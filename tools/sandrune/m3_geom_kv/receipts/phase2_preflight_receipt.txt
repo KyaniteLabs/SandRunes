@@ -1,0 +1,54 @@
+# Sandrune M3 Phase 2 Commit-Bound Gate Receipt (Post-Rebase origin/main 8f8e345 & Track 2B Closeout)
+timestamp_utc=2026-12-12T21:12:39Z
+origin_main_base=8f8e345b032de06a7f5ef8650e8f2015446606ad
+commit1_sha=c4cae3ba04cc2bbe0c9b4f510aedf474e3a743fa
+tree1_sha=f292d7c8795cab79fb3d6f61c75997d8d8d9f880
+phase1_report_sha256=a4eaedbc5fb091bfcbc106a87f32627c478ec8fb18dd67a6b292da10ac958e16
+phase2_report_sha256=7b036990deba484ed7f4a3638eae04022870e8fe281bcef3a566cf6890d09a1c
+viz_sha256=724d26cd0304eeaa06e5a64b19e46ae87f6ee311a133d3a983b84d63f8e0cc9c
+track2b_results_sha256=1a611e690e2187a15ee9d00a68a2ca58ee1960e4be9cba043776497a73f93307
+p1_01_stock_sha256=03b356375f9cb805969cf09f25b27e240efda7254e08209f338eef611f8d6006
+p1_01_coopmat_sha256=03b356375f9cb805969cf09f25b27e240efda7254e08209f338eef611f8d6006
+m21_receipt_sha256=c6bafc077cbc65bf1699835fd240bc0be6e90f4144fc3bdfbce65c7c4b7ec0dc
+m22_receipt_sha256=1a4a1d161e25ad96ed482b4a2ab0ae600c9db9335e5fd775d70ef9aa623b9336
+
+# Post-rebase Apple M1 Pro (G13S C0) hardware verification (Stock Honeykrisp & Mesa Coopmat 0x6f)
+test_backend_ops_stock=6820/6820 OK (CPY 271/271, SET_ROWS 405/405, FLASH_ATTN_EXT 6078/6078, MUL_MAT_HADAMARD 32/32, MUL_MAT_HADAMARD_SCALE 10/10, MUL_RESHAPE_FWHT 24/24)
+test_backend_ops_coopmat=6820/6820 OK (CPY 271/271, SET_ROWS 405/405, FLASH_ATTN_EXT 6078/6078, MUL_MAT_HADAMARD 32/32, MUL_MAT_HADAMARD_SCALE 10/10, MUL_RESHAPE_FWHT 24/24)
+ggml_vk_pipeline_stats=fwht_pre_scale_f32 (357..419 inst Stock, 363..425 inst Coopmat, 47 GPRs, 0 scratch/0 spills/0 fills, 1024 threads); fwht_post_scale_f32 (367..429 inst Stock, 373..435 inst Coopmat, 47 GPRs, 0 scratch/0 spills/0 fills, 1024 threads); set_rows_f32_sph3_kv_i64 (31 GPRs, 0 scratch/0 spills/0 fills, 1024 threads); set_rows_f32_sph2_kv_i64 (19 GPRs, 0 scratch/0 spills/0 fills, 1024 threads)
+test_kv_state_policy_stock=6/6 PASS (max_diff=0.000e+00 on same_policy_equil_iq4 & same_policy_sel_35b_roundtrip; 4/4 mismatch rejections & ISWA L08 rollback clean)
+test_kv_state_policy_coopmat=6/6 PASS (max_diff=0.000e+00 on same_policy_equil_iq4 & same_policy_sel_35b_roundtrip; 4/4 mismatch rejections & ISWA L08 rollback clean)
+cli_prompt_cache_mismatch=cli_load_exit_code=1 (logged state_read_data: incompatible KV cache policy/equilibration fingerprint)
+
+# Track 2B NVIDIA L4 Task Gate & Article 23 Kill-Gate Closeout
+track2b_gpu=NVIDIA L4
+track2b_telemetry=total_wall_s=955.69, active_compute_s=908.47 (95.06%), peak_vram_gib=12.146, passed=true, completion_audit_ok=true, stopped_early_wall_brake=false, identity_parity_max_diff=0.0 (lfm3 & qwen3)
+track2b_verdict=KILLED / CLOSED (Article 23 Type II; 0 D4 FlashAttention C++/GLSL lines written; Qwen3-4B 8192 NIAH collapses to 3/10 and MCQ to 2/12 vs equil_sandrune_rot_ll2_qk32 6/10 & 4/12)
+
+# Python unit test suite on Linux x86_64 host
+pytest_command=pytest -q tools/sandrune/m3_geom_kv/test_m3_unit.py
+pytest_result=20 passed, 4 warnings in 43.42s
+
+# Article 23 kill audit
+$ org-run-gate.py check-kill docs/sandrune/M3-GEOMETRIC-KV-PHASE2-REPORT.md
+org-run-gate: KILL-AUDIT PASS
+
+# Repo preflight suite (exit 0 on Commit 1)
+$ python3 tools/sandrune/preflight_check.py --base origin/main
+[PASS] Python AST parse (7 files)
+[PASS] pyflakes clean (7 files)
+[PASS] PKGBUILD syntax OK (pkgver base 0.6.0)
+[PASS] verify_formal.py (14/14 PASS)
+[PASS] verify_fwht_kq.py PASS
+[PASS] verify_q4_0_sb8.py PASS
+[PASS] verify_q5_0_fp16.py PASS
+[PASS] README.md dash hygiene (em=0, en=0)
+[PASS] Release version v0.6.0 synced across primary docs
+[PASS] Formal check count 14/14 synced across docs
+[PASS] IQ4_XS prescale constant (1/16) synced across shader and docs
+[PASS] No internal sprint labels in public docs
+[PASS] git diff --check clean
+[PASS] Added C/C++/GLSL lines are strictly ASCII
+
+=== SANDRUNE PREFLIGHT: ALL CHECKS PASSED ===
+preflight_rc=0
