@@ -610,6 +610,15 @@ def run_hypothesis_fuzz():
     assert not cli.AB_KEY_RE.match("FOO\n")
     assert not cli.HOSTNAME_RE.match("localhost\n")
     assert not cli.SHARD_RE.match("model-00001-of-00002.gguf\n")
+    try:
+        cli.validate_device_arg("Vulkan0\n")
+        raise AssertionError("Trailing newline in --device was NOT rejected!")
+    except SystemExit:
+        pass
+    assert cli.validate_device_arg("Vulkan0") == "Vulkan0"
+    assert cli.validate_device_arg(None) == "auto"
+    null_sel_lbl = cli._format_bench_on_label({"device": "unknown", "driver": "unknown", "selected_id": None}, bench_env={}, cm_active=False)
+    assert isinstance(null_sel_lbl, str) and "SANDRUNE ON" in null_sel_lbl
 
     # 4.9 Vulkan apiVersion parser handles both "1.4.350" and "4206843 (1.3.251)" formats
     @settings(max_examples=100)
