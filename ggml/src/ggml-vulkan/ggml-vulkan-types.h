@@ -289,6 +289,7 @@ enum class vk_soa_layout : uint8_t {
     IQ4_XS_SB2 = 3,
     Q6_K_SB8   = 4,
     Q4_0_SB8   = 5,
+    IQ4_NL_SB8 = 6,
 };
 
 struct vk_soa_range {
@@ -948,6 +949,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_q4_0_sb8;
     vk_pipeline pipeline_cpy_q4_0_sb8_f32;
 
+    vk_pipeline pipeline_get_rows_iq4_nl_sb8;
+    vk_pipeline pipeline_get_rows_iq4_nl_sb8_f32;
+    vk_pipeline pipeline_dequant_iq4_nl_sb8;
+    vk_pipeline pipeline_cpy_iq4_nl_sb8_f32;
+
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
     vk_pipeline pipeline_fa_kv_rows_copy;
@@ -982,6 +988,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_q4_0_sb8_id_f32[DMMV_WG_SIZE_COUNT];
     vk_pipeline pipeline_dequant_mul_mat_vec_q4_0_sb8_q8_1_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_q4_0_sb8_id_q8_1_f32[DMMV_WG_SIZE_COUNT];
+
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq4_nl_sb8_f32_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq4_nl_sb8_f16_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq4_nl_sb8_id_f32[DMMV_WG_SIZE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq4_nl_sb8_q8_1_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq4_nl_sb8_id_q8_1_f32[DMMV_WG_SIZE_COUNT];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;

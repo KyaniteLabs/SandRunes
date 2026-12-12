@@ -578,15 +578,189 @@ void test_p1_2_partial_transfers_for_type(
     printf("[PASS] P1-2 partial transfer & memset integrity (%s, A..E + MUL_MAT)\n", ggml_type_name(type));
 }
 
+bool detect_dp4a_q8_1_mmvq(
+        ggml_backend_t vk,
+        ggml_backend_buffer_type_t vk_buft) {
+    // Q5_1 uses pure FP32 dot on non-DP4A paths (exact -33554432 at b=32768),
+    // whereas DP4A Q8_1 MMVQ saturates block_q8_1.ds.y = fp16(32 * 32768) to +Inf.
+    const int64_t ne0 = 1024;
+    const int64_t ne1 = 64;
+    const int64_t ncols = 2;
+    std::vector<float> a_src((size_t)(ne0 * ne1), -1.0f);
+    std::vector<uint8_t> a_quant((size_t)ne1 * ggml_row_size(GGML_TYPE_Q5_1, ne0));
+    ggml_quantize_chunk(GGML_TYPE_Q5_1, a_src.data(), a_quant.data(), 0, ne1, ne0, nullptr);
+    const std::vector<float> b_data((size_t)(ne0 * ncols), 32768.0f);
+
+    ggml_init_params params = {
+        /* .mem_size = */ ggml_tensor_overhead() * 16 + ggml_graph_overhead(),
+        /* .mem_base = */ nullptr,
+        /* .no_alloc = */ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    ggml_tensor * a = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q5_1, ne0, ne1);
+    ggml_tensor * b = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, ne0, ncols);
+    ggml_tensor * out = ggml_mul_mat(ctx.get(), a, b);
+    ggml_backend_buffer_ptr buf(alloc_ctx_with_usage(ctx.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+    ggml_backend_tensor_set(a, a_quant.data(), 0, a_quant.size());
+    ggml_backend_tensor_set(b, b_data.data(), 0, b_data.size() * sizeof(float));
+
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, out);
+    GGML_ASSERT(ggml_backend_graph_compute(vk, gf) == GGML_STATUS_SUCCESS);
+
+    std::vector<float> res((size_t)(ne1 * ncols));
+    ggml_backend_tensor_get(out, res.data(), 0, res.size() * sizeof(float));
+    return !std::isfinite(res[0]);
+}
+
+void run_q5_0_case(
+        ggml_backend_t vk,
+        ggml_backend_t cpu,
+        ggml_backend_buffer_type_t vk_buft,
+        ggml_backend_buffer_type_t cpu_buft,
+        const char * label,
+        int64_t ne0,
+        int64_t ne1,
+        int64_t ncols,
+        bool alternating_sign,
+        float b_mag,
+        bool force_prec_f16) {
+    // Alternating weights (-1.0, +0.9375) quantize exactly at d=1/16 (q=0, q=31 -> w=-16, +15),
+    // and alternating B (+b_mag, -b_mag) cancels block_q8_1 sum(b) to 0 for DP4A paths while keeping
+    // the 4-term FP16 partial product magnitude above 65504 when |b_mag| >= 16384.
+    std::vector<float> a_src((size_t)(ne0 * ne1));
+    for (int64_t row = 0; row < ne1; ++row) {
+        for (int64_t col = 0; col < ne0; ++col) {
+            a_src[(size_t)(row * ne0 + col)] = (alternating_sign && (col & 1)) ? 0.9375f : -1.0f;
+        }
+    }
+    const size_t a_bytes = (size_t)ne1 * ggml_row_size(GGML_TYPE_Q5_0, ne0);
+    std::vector<uint8_t> a_quant(a_bytes);
+    ggml_quantize_chunk(GGML_TYPE_Q5_0, a_src.data(), a_quant.data(), 0, ne1, ne0, nullptr);
+
+    std::vector<float> b_data((size_t)(ne0 * ncols));
+    for (int64_t c = 0; c < ncols; ++c) {
+        for (int64_t col = 0; col < ne0; ++col) {
+            b_data[(size_t)(c * ne0 + col)] = (alternating_sign && (col & 1)) ? -b_mag : b_mag;
+        }
+    }
+
+    ggml_init_params params = {
+        /* .mem_size = */ ggml_tensor_overhead() * 16 + ggml_graph_overhead(),
+        /* .mem_base = */ nullptr,
+        /* .no_alloc = */ true,
+    };
+
+    ggml_context_ptr ctx_vk(ggml_init(params));
+    ggml_tensor * a_vk = ggml_new_tensor_2d(ctx_vk.get(), GGML_TYPE_Q5_0, ne0, ne1);
+    ggml_tensor * b_vk = ggml_new_tensor_2d(ctx_vk.get(), GGML_TYPE_F32, ne0, ncols);
+    ggml_tensor * out_vk = ggml_mul_mat(ctx_vk.get(), a_vk, b_vk);
+    if (force_prec_f16) {
+        GGML_ASSERT(ggml_prec_set_src(out_vk, GGML_PREC_F16, 1));
+    }
+    ggml_backend_buffer_ptr buf_vk(alloc_ctx_with_usage(ctx_vk.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+    ggml_backend_tensor_set(a_vk, a_quant.data(), 0, a_quant.size());
+    ggml_backend_tensor_set(b_vk, b_data.data(), 0, b_data.size() * sizeof(float));
+
+    ggml_cgraph * gf_vk = ggml_new_graph(ctx_vk.get());
+    ggml_build_forward_expand(gf_vk, out_vk);
+    GGML_ASSERT(ggml_backend_graph_compute(vk, gf_vk) == GGML_STATUS_SUCCESS);
+
+    std::vector<float> res_vk((size_t)(ne1 * ncols));
+    ggml_backend_tensor_get(out_vk, res_vk.data(), 0, res_vk.size() * sizeof(float));
+
+    ggml_context_ptr ctx_cpu(ggml_init(params));
+    ggml_tensor * a_cpu = ggml_new_tensor_2d(ctx_cpu.get(), GGML_TYPE_Q5_0, ne0, ne1);
+    ggml_tensor * b_cpu = ggml_new_tensor_2d(ctx_cpu.get(), GGML_TYPE_F32, ne0, ncols);
+    ggml_tensor * out_cpu = ggml_mul_mat(ctx_cpu.get(), a_cpu, b_cpu);
+    ggml_backend_buffer_ptr buf_cpu(alloc_ctx_with_usage(ctx_cpu.get(), cpu_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+    ggml_backend_tensor_set(a_cpu, a_quant.data(), 0, a_quant.size());
+    ggml_backend_tensor_set(b_cpu, b_data.data(), 0, b_data.size() * sizeof(float));
+
+    ggml_cgraph * gf_cpu = ggml_new_graph(ctx_cpu.get());
+    ggml_build_forward_expand(gf_cpu, out_cpu);
+    GGML_ASSERT(ggml_backend_graph_compute(cpu, gf_cpu) == GGML_STATUS_SUCCESS);
+
+    std::vector<float> res_cpu((size_t)(ne1 * ncols));
+    ggml_backend_tensor_get(out_cpu, res_cpu.data(), 0, res_cpu.size() * sizeof(float));
+
+    const double expected = alternating_sign
+        ? -(double)(ne0 / 2) * 1.9375 * (double)b_mag
+        : -(double)ne0 * (double)b_mag;
+    double max_rel = 0.0;
+    // CPU Q5_0xQ8_0 quantizes uniform |B| < 127 * 2^-14 (~0.00775) with an FP16 subnormal d_b
+    // (losing precision at 17*2^-18 and flushing to 0 at 2^-19), whereas Vulkan preserves both exact.
+    const bool check_cpu = std::abs(b_mag) >= 1.0f;
+    for (size_t i = 0; i < res_vk.size(); ++i) {
+        if (!std::isfinite(res_vk[i]) || (check_cpu && !std::isfinite(res_cpu[i]))) {
+            fprintf(stderr, "FAIL [%s] non-finite output at %zu (vk=%f cpu=%f)\n", label, i, res_vk[i], res_cpu[i]);
+            std::abort();
+        }
+        const double rel_exp = std::abs((double)res_vk[i] - expected) / std::max(1e-12, std::abs(expected));
+        const double rel_cpu = check_cpu
+            ? std::abs((double)res_vk[i] - (double)res_cpu[i]) / std::max(1e-12, std::abs((double)res_cpu[i]))
+            : 0.0;
+        max_rel = std::max(max_rel, std::max(rel_cpu, rel_exp));
+        if (rel_exp > 1e-5 || (check_cpu && rel_cpu > 5e-4)) {
+            fprintf(stderr, "FAIL [%s] mismatch at %zu: vk=%.9g cpu=%.9g expected=%.9g (rel_cpu=%.3e rel_exp=%.3e)\n",
+                    label, i, res_vk[i], res_cpu[i], expected, rel_cpu, rel_exp);
+            std::abort();
+        }
+    }
+    printf("[PASS] %s (max_rel=%.3e)\n", label, max_rel);
+}
+
+void test_q5_0_fp16_bounds_regression(
+        ggml_backend_t vk,
+        ggml_backend_t cpu,
+        ggml_backend_buffer_type_t vk_buft,
+        ggml_backend_buffer_type_t cpu_buft) {
+    struct q5_0_case {
+        const char * label;
+        int64_t ne0;
+        int64_t ne1;
+        int64_t ncols;
+        bool alternating_sign;
+        float b_mag;
+    };
+    const bool uses_dp4a_q8_1 = detect_dp4a_q8_1_mmvq(vk, vk_buft);
+    if (uses_dp4a_q8_1) {
+        printf("[INFO] DP4A Q8_1 MMVQ active: Group A runs default dispatch; Group B sets GGML_PREC_F16 on src1 to bypass upstream block_q8_1 FP16 ds.y/d saturation.\n");
+    }
+
+    const std::array<q5_0_case, 3> group_a = {{
+        { "Q5_0 alt-sign DP4A+FP32 trigger (b=+/-32512, n=2)",   1024, 1000, 2, true,  32512.0f },
+        { "Q5_0 alt-sign cast_y_f16 trigger (b=+/-32512, n=4)",  2048, 4096, 4, true,  32512.0f },
+        { "Q5_0 uniform max-exact Q8_1 (b=2032, n=2)",           1024, 1000, 2, false,  2032.0f },
+    }};
+    for (const q5_0_case & tc : group_a) {
+        run_q5_0_case(vk, cpu, vk_buft, cpu_buft, tc.label, tc.ne0, tc.ne1, tc.ncols, tc.alternating_sign, tc.b_mag, false);
+    }
+
+    const std::array<q5_0_case, 7> group_b = {{
+        { "Q5_0 exact overflow trigger (b=32768, f32_f32)",      1024, 1000, 2, false, 32768.0f },
+        { "Q5_0 above-FP16 F32 activation (b=100000, f32_f32)",  1024, 1000, 2, false, 100000.0f },
+        { "Q5_0 cast_y_f16 outlier (b=32768, f16_f32)",          2048, 4096, 4, false, 32768.0f },
+        { "Q5_0 cast_y_f16 max finite FP16 (b=65504, f16_f32)",  2048, 4096, 4, false, 65504.0f },
+        { "Q5_0 subnormal floor 2^-19 (f32_f32)",                1024, 1000, 2, false, 1.0f / 524288.0f },
+        { "Q5_0 subnormal floor 2^-19 (f16_f32 cast_y_f16)",     2048, 4096, 4, false, 1.0f / 524288.0f },
+        { "Q5_0 subnormal floor 17*2^-18 (f16_f32 cast_y_f16)",  2048, 4096, 4, false, 17.0f / 262144.0f },
+    }};
+    for (const q5_0_case & tc : group_b) {
+        run_q5_0_case(vk, cpu, vk_buft, cpu_buft, tc.label, tc.ne0, tc.ne1, tc.ncols, tc.alternating_sign, tc.b_mag, uses_dp4a_q8_1);
+    }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     ggml_backend_load_all();
 
-    ggml_backend_ptr vk(ggml_backend_init_by_name("Vulkan0", nullptr));
+    const char * dev_name = argc > 1 ? argv[1] : "Vulkan0";
+    ggml_backend_ptr vk(ggml_backend_init_by_name(dev_name, nullptr));
     if (!vk) {
-        printf("[SKIP] No Vulkan0 device available; skipping test-vk-soa-integrity\n");
+        printf("[SKIP] No %s device available; skipping test-vk-soa-integrity\n", dev_name);
         return 0;
     }
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
@@ -604,11 +778,15 @@ int main() {
     // P1-1: Quantized KV cache regression (width 1024 = 8 * 128)
     test_p1_kv_cache_regression(vk.get(), cpu.get(), vk_buft, cpu_buft, GGML_TYPE_Q4_0, rng);
     test_p1_kv_cache_regression(vk.get(), cpu.get(), vk_buft, cpu_buft, GGML_TYPE_Q8_0, rng);
+    test_p1_kv_cache_regression(vk.get(), cpu.get(), vk_buft, cpu_buft, GGML_TYPE_IQ4_NL, rng);
 
     // P1-2: Partial transfer & memset integrity across SB8/SB2 quant types
-    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL }) {
         test_p1_2_partial_transfers_for_type(vk.get(), cpu.get(), vk_buft, cpu_buft, type, rng);
     }
+
+    // Q5_0 overflow-safe accumulation & two-sided FP16 bounds regression
+    test_q5_0_fp16_bounds_regression(vk.get(), cpu.get(), vk_buft, cpu_buft);
 
     printf("ALL VK SOA INTEGRITY TESTS PASSED\n");
     return 0;

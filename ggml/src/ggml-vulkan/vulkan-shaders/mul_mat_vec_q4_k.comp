@@ -6,6 +6,7 @@
 #include "mul_mat_vec_base.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 3) const uint PHASED_B = 0u;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
@@ -98,6 +99,50 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
     const uint qw = q_offset >> 2u;
     const f16vec2 c1024 = f16vec2(-1024.0);
     const f16vec2 c64   = f16vec2(-64.0);
+
+    if (PHASED_B != 0u && NUM_COLS >= 5u) {
+        [[dont_unroll]] for (uint phase = 0u; phase < 2u; ++phase) {
+            f16vec2 b0_e[NUM_COLS], b0_o[NUM_COLS];
+            f16vec2 b32_e[NUM_COLS], b32_o[NUM_COLS];
+            const uint y_p = (phase == 0u) ? y1_idx : y2_idx;
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const uint bp = (j*p.batch_stride_b + b_offset + y_p) >> 2u;
+                const B_TYPEV4 by0  = data_b_v4[bp];
+                const B_TYPEV4 by32 = data_b_v4[bp + 8u];
+                b0_e[j]  = f16vec2(by0.xz);  b0_o[j]  = f16vec2(by0.yw);
+                b32_e[j] = f16vec2(by32.xz); b32_o[j] = f16vec2(by32.yw);
+            }
+            const uint qw_p = qw + phase * 16u;
+            const bool is_hi = (phase != 0u);
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
+                const uvec4 hdr = data_a_packed128[ib].q4k[0];
+                const vec2 dm = unpackHalf2x16(hdr.x);
+                const uint32_t sy = hdr.y >> sh;
+                const uint32_t mz = hdr.z >> sh;
+                const uint32_t wh = hdr.w >> sh;
+                const uint32_t sp = is_hi ? ((wh & 0x0F0Fu) | ((sy & 0xC0C0u) >> 2u)) : (sy & 0x3F3Fu);
+                const uint32_t mp = is_hi ? (((wh >> 4u) & 0x0F0Fu) | ((mz & 0xC0C0u) >> 2u)) : (mz & 0x3F3Fu);
+                const f16vec2 d0 = f16vec2(dm.x * float(sp & 63u));
+                const f16vec2 d1 = f16vec2(dm.x * float((sp >> 8u) & 63u));
+                const f16vec2 m0 = f16vec2(-dm.y * float(mp & 63u));
+                const f16vec2 m1 = f16vec2(-dm.y * float((mp >> 8u) & 63u));
+
+                const uint32_t qs_u32 = data_a_packed32[ib].qs[qw_p];
+                const uint32_t qs_8   = qs_u32 >> 8u;
+                const f16vec2 w_le = fma(unpackFloat2x16((qs_u32 & 0x000F000Fu) | 0x64006400u) + c1024, d0, m0);
+                const f16vec2 w_lo = fma(unpackFloat2x16((qs_8   & 0x000F000Fu) | 0x64006400u) + c1024, d0, m0);
+                const f16vec2 w_he = fma(unpackFloat2x16((qs_u32 & 0x00F000F0u) | 0x54005400u) + c64,   d1, m1);
+                const f16vec2 w_ho = fma(unpackFloat2x16((qs_8   & 0x00F000F0u) | 0x54005400u) + c64,   d1, m1);
+
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const f16vec2 acc = fma(w_le, b0_e[j], fma(w_lo, b0_o[j], fma(w_he, b32_e[j], w_ho * b32_o[j])));
+                    temp[j][n] += FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y);
+                }
+            }
+        }
+        return;
+    }
 
     f16vec2 b10_e[NUM_COLS], b10_o[NUM_COLS];
     f16vec2 b132_e[NUM_COLS], b132_o[NUM_COLS];

@@ -302,8 +302,17 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const uint ib = idx / 8;
     const uint iqs = idx & 0x07;
 
-    const FLOAT_TYPE d = FLOAT_TYPE(data_a_packed16[ib].d);
-    const uint vui = uint(data_a_packed16[ib].qs[iqs]);
+    FLOAT_TYPE d;
+    uint vui;
+    if (IQ4_NL_SB8 != 0u) {
+        const uint sb = ib >> 3u;
+        const uint bi = ib & 7u;
+        d = FLOAT_TYPE(data_a_iq4_nl_sb8_u16[sb].d[bi]);
+        vui = uint(data_a_iq4_nl_sb8_u16[sb].qs[(bi << 3u) | iqs]);
+    } else {
+        d = FLOAT_TYPE(data_a_packed16[ib].d);
+        vui = uint(data_a_packed16[ib].qs[iqs]);
+    }
 
     store_a(col, k_pair, d * FLOAT_TYPEV2(kvalues_iq4nl[vui & 0xF],
                                             kvalues_iq4nl[bitfieldExtract(vui, 8, 4)]));

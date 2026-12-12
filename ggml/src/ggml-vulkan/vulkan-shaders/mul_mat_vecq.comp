@@ -14,9 +14,9 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 #if defined(DATA_A_Q2_0) || defined(DATA_A_QUANT_K) || (defined(DATA_A_Q8_0) && defined(Q8_0_SB8))
 #define K_PER_ITER 16
-#elif defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)
+#elif (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))
 #define K_PER_ITER 32
-#elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
+#elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4) || defined(DATA_A_IQ4_NL)
 #define K_PER_ITER 8
 #elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ4_XS)
 #define K_PER_ITER 32
@@ -28,7 +28,7 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 // i-quants) or when 128-bit SoA loads keep a_tile compact. For the legacy AoS
 // 4/8-bit types the unpack is already cheap and the indexed a_tile array can
 // spill on some drivers, so keep those on the base per-column path.
-#if (defined(DATA_A_QUANT_LEGACY) && !(defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8))) || defined(DATA_A_MXFP4)
+#if (defined(DATA_A_QUANT_LEGACY) && !(defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8))) || defined(DATA_A_MXFP4) || (defined(DATA_A_IQ4_NL) && !(defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8)))
 #define MMVQ_USE_HOIST 0
 #else
 #define MMVQ_USE_HOIST 1
@@ -38,7 +38,7 @@ uint a_offset, b_offset, d_offset;
 
 int32_t cache_b_qs[K_PER_ITER / 4];
 vec2 cache_b_ds;
-#if defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)
+#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))
 layout (binding = 1) readonly buffer B_Q8_1_P128 { block_q8_1_x4_packed128 data_b_p128[]; };
 #endif
 
@@ -47,7 +47,7 @@ layout (binding = 1) readonly buffer B_Q8_1_P128 { block_q8_1_x4_packed128 data_
 void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col, const uint b_qs_idx) {
 #if MMVQ_USE_HOIST
     // Load and unpack the weight block once per row, then reuse it for all columns.
-#if defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)
+#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))
     const bool hoist_a = (NUM_COLS > 1u);
 #else
     const bool hoist_a = true;
@@ -84,7 +84,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         cache_b_qs[2] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 2];
         cache_b_qs[3] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 3];
 #elif K_PER_ITER == 32
-#if defined(DATA_A_Q4_0) && defined(Q4_0_SB8)
+#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8))
         const ivec4 bq0 = data_b_p128[b_block_idx_outer].qs[b_block_idx_inner * 2u     ];
         const ivec4 bq1 = data_b_p128[b_block_idx_outer].qs[b_block_idx_inner * 2u + 1u];
         cache_b_qs[0] = bq0.x; cache_b_qs[1] = bq0.y; cache_b_qs[2] = bq0.z; cache_b_qs[3] = bq0.w;

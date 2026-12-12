@@ -6,6 +6,7 @@
 #include "mul_mat_vec_base.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 3) const uint PHASED_B = 0u;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
@@ -108,36 +109,85 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
     const uint y1_idx = i * QUANT_K + y_offset;
     const uint y2_idx = y1_idx + 128;
     const uint sh = v_im * 16u;
+    const uint qw = q_offset >> 2u;
+    const uint qh_idx = l0 >> 2u;
+    const uint qh_sh = 2u * v_im;
     const f16vec2 c1024 = f16vec2(-1024.0);
+
+    if (PHASED_B != 0u && NUM_COLS >= 5u) {
+        [[dont_unroll]] for (uint phase = 0u; phase < 2u; ++phase) {
+            f16vec2 b0_e[NUM_COLS], b0_o[NUM_COLS];
+            f16vec2 b32_e[NUM_COLS], b32_o[NUM_COLS];
+            const uint y_p = (phase == 0u) ? y1_idx : y2_idx;
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const uint bp = (j*p.batch_stride_b + b_offset + y_p) >> 2u;
+                const B_TYPEV4 by0  = data_b_v4[bp];
+                const B_TYPEV4 by32 = data_b_v4[bp + 8u];
+                b0_e[j]  = f16vec2(by0.xz);  b0_o[j]  = f16vec2(by0.yw);
+                b32_e[j] = f16vec2(by32.xz); b32_o[j] = f16vec2(by32.yw);
+            }
+            const uint qw_p = qw + phase * 16u;
+            const bool is_hi = (phase != 0u);
+            const uint qh_bit_off = is_hi ? 4u : 0u;
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
+                const uvec4 hdr = data_a_packed128[ib].q5k[0];
+                const vec2 dm = unpackHalf2x16(hdr.x);
+                const uint32_t sy = hdr.y >> sh;
+                const uint32_t mz = hdr.z >> sh;
+                const uint32_t wh = hdr.w >> sh;
+                const uint32_t sp = is_hi ? ((wh & 0x0F0Fu) | ((sy & 0xC0C0u) >> 2u)) : (sy & 0x3F3Fu);
+                const uint32_t mp = is_hi ? (((wh >> 4u) & 0x0F0Fu) | ((mz & 0xC0C0u) >> 2u)) : (mz & 0x3F3Fu);
+
+                const f16vec2 d0 = f16vec2(dm.x * float(sp & 63u));
+                const f16vec2 d1 = f16vec2(dm.x * float((sp >> 8u) & 63u));
+                const f16vec2 m0 = f16vec2(-dm.y * float(mp & 63u));
+                const f16vec2 m1 = f16vec2(-dm.y * float((mp >> 8u) & 63u));
+
+                const uint32_t qs_u32 = data_a_packed32[ib].qs[qw_p];
+                const uint32_t qh_s   = data_a_packed32[ib].qh[qh_idx] >> (qh_sh + qh_bit_off);
+                const uint32_t q_lo   = (qs_u32 & 0x0F0F0F0Fu) | ((qh_s & 0x01010101u) << 4u);
+                const uint32_t q_hi   = ((qs_u32 >> 4u) & 0x0F0F0F0Fu) | ((qh_s & 0x02020202u) << 3u);
+
+                const f16vec2 w0_e = fma(unpackFloat2x16((q_lo & 0x001F001Fu) | 0x64006400u) + c1024, d0, m0);
+                const f16vec2 w0_o = fma(unpackFloat2x16(((q_lo >> 8u) & 0x001F001Fu) | 0x64006400u) + c1024, d0, m0);
+                const f16vec2 w1_e = fma(unpackFloat2x16((q_hi & 0x001F001Fu) | 0x64006400u) + c1024, d1, m1);
+                const f16vec2 w1_o = fma(unpackFloat2x16(((q_hi >> 8u) & 0x001F001Fu) | 0x64006400u) + c1024, d1, m1);
+
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const f16vec2 acc = fma(w0_e, b0_e[j], fma(w0_o, b0_o[j], fma(w1_e, b32_e[j], w1_o * b32_o[j])));
+                    temp[j][n] += FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y);
+                }
+            }
+        }
+        return;
+    }
 
     f16vec2 b10_e[NUM_COLS], b10_o[NUM_COLS];
     f16vec2 b132_e[NUM_COLS], b132_o[NUM_COLS];
     f16vec2 b20_e[NUM_COLS], b20_o[NUM_COLS];
     f16vec2 b232_e[NUM_COLS], b232_o[NUM_COLS];
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-        const uint b1 = (j*p.batch_stride_b + b_offset + y1_idx) >> 1u;
-        const uint b2 = (j*p.batch_stride_b + b_offset + y2_idx) >> 1u;
-        const B_TYPEV2 by10  = data_b_v2[b1];
-        const B_TYPEV2 by116 = data_b_v2[b1 + 8u];
-        const B_TYPEV2 by132 = data_b_v2[b1 + 16u];
-        const B_TYPEV2 by148 = data_b_v2[b1 + 24u];
-        const B_TYPEV2 by20  = data_b_v2[b2];
-        const B_TYPEV2 by216 = data_b_v2[b2 + 8u];
-        const B_TYPEV2 by232 = data_b_v2[b2 + 16u];
-        const B_TYPEV2 by248 = data_b_v2[b2 + 24u];
-        b10_e[j]  = f16vec2(by10.x,  by116.x); b10_o[j]  = f16vec2(by10.y,  by116.y);
-        b132_e[j] = f16vec2(by132.x, by148.x); b132_o[j] = f16vec2(by132.y, by148.y);
-        b20_e[j]  = f16vec2(by20.x,  by216.x); b20_o[j]  = f16vec2(by20.y,  by216.y);
-        b232_e[j] = f16vec2(by232.x, by248.x); b232_o[j] = f16vec2(by232.y, by248.y);
+        const uint b1 = (j*p.batch_stride_b + b_offset + y1_idx) >> 2u;
+        const uint b2 = (j*p.batch_stride_b + b_offset + y2_idx) >> 2u;
+        const B_TYPEV4 by10  = data_b_v4[b1];
+        const B_TYPEV4 by132 = data_b_v4[b1 + 8u];
+        const B_TYPEV4 by20  = data_b_v4[b2];
+        const B_TYPEV4 by232 = data_b_v4[b2 + 8u];
+        b10_e[j]  = f16vec2(by10.xz);  b10_o[j]  = f16vec2(by10.yw);
+        b132_e[j] = f16vec2(by132.xz); b132_o[j] = f16vec2(by132.yw);
+        b20_e[j]  = f16vec2(by20.xz);  b20_o[j]  = f16vec2(by20.yw);
+        b232_e[j] = f16vec2(by232.xz); b232_o[j] = f16vec2(by232.yw);
     }
 
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
-        const vec2 dm = vec2(data_a_packed32[ib].dm);
+        const uvec4 hdr = data_a_packed128[ib].q5k[0];
+        const vec2 dm = unpackHalf2x16(hdr.x);
 
-        const uint32_t sy = data_a_packed32[ib].scales[0] >> sh;
-        const uint32_t mz = data_a_packed32[ib].scales[1] >> sh;
-        const uint32_t wh = data_a_packed32[ib].scales[2] >> sh;
+        const uint32_t sy = hdr.y >> sh;
+        const uint32_t mz = hdr.z >> sh;
+        const uint32_t wh = hdr.w >> sh;
         const uint32_t s_hi = (wh & 0x0F0Fu) | ((sy & 0xC0C0u) >> 2u);
         const uint32_t m_hi = ((wh >> 4u) & 0x0F0Fu) | ((mz & 0xC0C0u) >> 2u);
 
@@ -150,15 +200,14 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
         const f16vec2 m4 = f16vec2(-dm.y * float(m_hi & 63u));
         const f16vec2 m5 = f16vec2(-dm.y * float((m_hi >> 8u) & 63u));
 
-        const uint32_t qs0_16_u32  = uint32_t(data_a_packed16[ib].qs[q_offset / 2]) | (uint32_t(data_a_packed16[ib].qs[q_offset / 2 + 8]) << 16);
-        const uint32_t qs64_80_u32 = uint32_t(data_a_packed16[ib].qs[q_offset / 2 + 32]) | (uint32_t(data_a_packed16[ib].qs[q_offset / 2 + 40]) << 16);
-        const uint32_t qh = pack32(u16vec2(data_a_packed16[ib].qh[l0 / 2], data_a_packed16[ib].qh[l0 / 2 + 8]));
-        const uint32_t qh_s = qh >> (2u * v_im);
+        const uint32_t qs0_u32  = data_a_packed32[ib].qs[qw];
+        const uint32_t qs64_u32 = data_a_packed32[ib].qs[qw + 16u];
+        const uint32_t qh_s     = data_a_packed32[ib].qh[qh_idx] >> qh_sh;
 
-        const uint32_t q0_u = (qs0_16_u32 & 0x0F0F0F0Fu) | ((qh_s & 0x01010101u) << 4u);
-        const uint32_t q1_u = ((qs0_16_u32 >> 4u) & 0x0F0F0F0Fu) | ((qh_s & 0x02020202u) << 3u);
-        const uint32_t q2_u = (qs64_80_u32 & 0x0F0F0F0Fu) | (qh_s & 0x10101010u);
-        const uint32_t q3_u = ((qs64_80_u32 >> 4u) & 0x0F0F0F0Fu) | ((qh_s & 0x20202020u) >> 1u);
+        const uint32_t q0_u = (qs0_u32 & 0x0F0F0F0Fu) | ((qh_s & 0x01010101u) << 4u);
+        const uint32_t q1_u = ((qs0_u32 >> 4u) & 0x0F0F0F0Fu) | ((qh_s & 0x02020202u) << 3u);
+        const uint32_t q2_u = (qs64_u32 & 0x0F0F0F0Fu) | (qh_s & 0x10101010u);
+        const uint32_t q3_u = ((qs64_u32 >> 4u) & 0x0F0F0F0Fu) | ((qh_s & 0x20202020u) >> 1u);
 
         const f16vec2 w0_e = fma(unpackFloat2x16((q0_u & 0x001F001Fu) | 0x64006400u) + c1024, d0, m0);
         const f16vec2 w0_o = fma(unpackFloat2x16(((q0_u >> 8u) & 0x001F001Fu) | 0x64006400u) + c1024, d0, m0);
@@ -217,13 +266,10 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 #else
         const uint it_size = gl_WorkGroupSize.x / 16u;
 #endif
-        const uint itid = tid % 16u;
-        const uint ix   = tid / 16u;
-        const uint il   = itid / 4u;
-        const uint ir   = itid - 4u * il;
-        const uint v_im = il / 2u;
-        const uint v_in = il % 2u;
-        const uint l0   = 2u * (2u * ir + v_in);
+        const uint itid = tid & 15u;
+        const uint ix   = tid >> 4u;
+        const uint v_im = itid >> 3u;
+        const uint l0   = (itid & 7u) * 4u;
         const uint q_offset = 32u * v_im + l0;
         const uint y_offset = 64u * v_im + l0;
         for (uint i = ix; i < num_blocks_per_row; i += it_size) {

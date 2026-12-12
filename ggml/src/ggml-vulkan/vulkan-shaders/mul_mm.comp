@@ -108,6 +108,13 @@ struct block_iq4_xs_sb2_v1 {
     uvec2    meta[2];
 };
 layout (binding = 0) readonly buffer A_IQ4_SB2 { block_iq4_xs_sb2_v1 data_a_iq4_sb2_v1[]; };
+#elif defined(DATA_A_IQ4_NL)
+layout (constant_id = 17) const uint IQ4_NL_SB8 = 0u;
+struct block_iq4_nl_sb8_u16 {
+    uint16_t  qs[64];
+    float16_t d[8];
+};
+layout (binding = 0) readonly buffer A_IQ4_NL_SB8 { block_iq4_nl_sb8_u16 data_a_iq4_nl_sb8_u16[]; };
 #endif
 #else
 // Unpacked struct aliases
@@ -248,6 +255,7 @@ layout(constant_id = 13) const bool APPLY_SLM_A_RESHAPE = false;
 #else
 const uint SHMEM_STRIDE_PAD = 1;
 const bool APPLY_SLM_A_RESHAPE = false;
+layout(constant_id = 14) const bool ROLL_SCALAR_K = false;
 #endif
 #ifndef MUL_MAT_ID
 layout(constant_id = 15) const bool stream_k = false;
@@ -513,38 +521,72 @@ void main() {
         }
 #endif
 #else
-        [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {
-            // Load from shared into cache
-            [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
-                [[unroll]] for (uint j = 0; j < TM; j++) {
-                #if defined(DATA_A_F32) || defined(DATA_A_F16)
-                    cache_a[wsir * TM + j].xy = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i    ];
-                    cache_a[wsir * TM + j].zw = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i + 1];
-                #else
-                    cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];
-                #endif
+        if (ROLL_SCALAR_K) {
+            [[dont_unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {
+                // Load from shared into cache
+                [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                    [[unroll]] for (uint j = 0; j < TM; j++) {
+                    #if defined(DATA_A_F32) || defined(DATA_A_F16)
+                        cache_a[wsir * TM + j].xy = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i    ];
+                        cache_a[wsir * TM + j].zw = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i + 1];
+                    #else
+                        cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];
+                    #endif
+                    }
                 }
-            }
 
-            [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
-                [[unroll]] for (uint cc = 0; cc < TN; cc++) {
-                #if defined(DATA_A_F32) || defined(DATA_A_F16)
-                    cache_b.xy = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i    ];
-                    cache_b.zw = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i + 1];
-                #else
-                    cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];
-                #endif
+                [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
+                    [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+                    #if defined(DATA_A_F32) || defined(DATA_A_F16)
+                        cache_b.xy = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i    ];
+                        cache_b.zw = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i + 1];
+                    #else
+                        cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];
+                    #endif
 
-                    [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
-                        [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
-                            // [WNITER][TN][WMITER][TM / 2] -> [wsic][cc][wsir][cr]
-                            const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
-                            sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2 * cr], cache_a[wsir * TM + 2 * cr + 1], cache_b, sums[sums_idx]);
+                        [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                            [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
+                                // [WNITER][TN][WMITER][TM / 2] -> [wsic][cc][wsir][cr]
+                                const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
+                                sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2 * cr], cache_a[wsir * TM + 2 * cr + 1], cache_b, sums[sums_idx]);
+                            }
                         }
                     }
                 }
             }
+        } else {
+            [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {
+                // Load from shared into cache
+                [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                    [[unroll]] for (uint j = 0; j < TM; j++) {
+                    #if defined(DATA_A_F32) || defined(DATA_A_F16)
+                        cache_a[wsir * TM + j].xy = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i    ];
+                        cache_a[wsir * TM + j].zw = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i + 1];
+                    #else
+                        cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];
+                    #endif
+                    }
+                }
 
+                [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
+                    [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+                    #if defined(DATA_A_F32) || defined(DATA_A_F16)
+                        cache_b.xy = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i    ];
+                        cache_b.zw = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i + 1];
+                    #else
+                        cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];
+                    #endif
+
+                        [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                            [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
+                                // [WNITER][TN][WMITER][TM / 2] -> [wsic][cc][wsir][cr]
+                                const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
+                                sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2 * cr], cache_a[wsir * TM + 2 * cr + 1], cache_b, sums[sums_idx]);
+                            }
+                        }
+                    }
+                }
+            }
         }
 #endif
 
