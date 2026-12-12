@@ -605,6 +605,28 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 #endif
 
 #if defined(DATA_A_IQ4_NL)
+#if defined(IQ4_NL_SB8)
+struct block_iq4_nl_sb8_bytes {
+    uint8_t   qs[128];
+    float16_t d[8];
+};
+layout (binding = 0) readonly buffer ASb8Iq4NlBytes { block_iq4_nl_sb8_bytes data_a_iq4_nl_sb8_b[]; };
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib;
+    const uint sb  = idx >> 3u;
+    const uint bi  = idx & 7u;
+    const uint vui = uint(data_a_iq4_nl_sb8_b[sb].qs[bi * 16u + iqs]);
+    return vec2(kvalues_iq4nl[vui & 0xFu], kvalues_iq4nl[vui >> 4u]);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib;
+    const uint sb  = idx >> 3u;
+    const uint bi  = idx & 7u;
+    const uint off = bi * 16u + iqs;
+    const uint vui = uint(data_a_iq4_nl_sb8_b[sb].qs[off]) | (uint(data_a_iq4_nl_sb8_b[sb].qs[off + 1u]) << 8u);
+    return vec4(kvalues_iq4nl[vui & 0xFu], kvalues_iq4nl[(vui >> 4u) & 0xFu], kvalues_iq4nl[(vui >> 8u) & 0xFu], kvalues_iq4nl[vui >> 12u]);
+}
+#else
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint vui = uint(data_a[a_offset + ib].qs[iqs]);
     return vec2(kvalues_iq4nl[vui & 0xF], kvalues_iq4nl[vui >> 4]);
@@ -613,6 +635,7 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     const uint vui = uint(data_a_packed16[a_offset + ib].qs[iqs/2]);
     return vec4(kvalues_iq4nl[vui & 0xF], kvalues_iq4nl[(vui >> 4) & 0xF], kvalues_iq4nl[(vui >> 8) & 0xF], kvalues_iq4nl[vui >> 12]);
 }
+#endif
 #endif
 
 #if defined(DATA_A_MXFP4)
@@ -725,6 +748,11 @@ vec2 get_dm(uint ib, uint a_offset) {
 vec2 get_dm(uint ib, uint a_offset) {
     const uint idx = a_offset + ib;
     return vec2(unpackHalf2x16(data_a_iq4_sb2_b[idx >> 1u].meta[idx & 1u].x).x, 0);
+}
+#elif defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8)
+vec2 get_dm(uint ib, uint a_offset) {
+    const uint idx = a_offset + ib;
+    return vec2(float(data_a_iq4_nl_sb8_b[idx >> 3u].d[idx & 7u]), 0);
 }
 #elif defined(DATA_A_Q2_0) || defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
 vec2 get_dm(uint ib, uint a_offset) {

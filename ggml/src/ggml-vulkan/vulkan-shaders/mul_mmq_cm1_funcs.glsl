@@ -159,9 +159,16 @@ struct block_a_prefetch {
 
 block_a_prefetch block_a_load(uint ib, uint loadr) {
     block_a_prefetch blk;
-    blk.qs = pack32(u16vec2(data_a_packed16[ib].qs[loadr * 2],
-                             data_a_packed16[ib].qs[loadr * 2 + 1]));
-    blk.d = data_a_packed16[ib].d;
+    if (IQ4_NL_SB8 != 0u) {
+        const uint sb = ib >> 3u;
+        const uint bi = ib & 7u;
+        blk.qs = data_a_iq4_nl_sb8_u32[sb].qs[(bi << 2u) | loadr];
+        blk.d  = data_a_iq4_nl_sb8_u32[sb].d[bi];
+    } else {
+        blk.qs = pack32(u16vec2(data_a_packed16[ib].qs[loadr * 2],
+                                 data_a_packed16[ib].qs[loadr * 2 + 1]));
+        blk.d = data_a_packed16[ib].d;
+    }
     return blk;
 }
 

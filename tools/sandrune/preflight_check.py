@@ -34,6 +34,7 @@ PY_FILES = [
     REPO / "tools/sandrune/verify_formal.py",
     REPO / "tools/sandrune/verify_fwht_kq.py",
     REPO / "tools/sandrune/verify_q4_0_sb8.py",
+    REPO / "tools/sandrune/verify_q5_0_fp16.py",
     REPO / "tools/sandrune/preflight_check.py",
 ]
 PUBLIC_DOCS = [
@@ -123,7 +124,7 @@ def check_formal(errors: list[str], skip_formal: bool) -> int | None:
     count = int(m.group(1)) if m else None
     ok(f"verify_formal.py ({count}/{count} PASS)" if count else "verify_formal.py PASS")
 
-    for extra_rel in ("tools/sandrune/verify_fwht_kq.py", "tools/sandrune/verify_q4_0_sb8.py"):
+    for extra_rel in ("tools/sandrune/verify_fwht_kq.py", "tools/sandrune/verify_q4_0_sb8.py", "tools/sandrune/verify_q5_0_fp16.py"):
         extra = REPO / extra_rel
         if shutil.which("uv"):
             ecmd = [
