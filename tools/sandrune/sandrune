@@ -652,6 +652,7 @@ def get_vulkan_summary(env: dict | None = None, device_selector: str = "auto") -
     res = {
         "device": "unknown",
         "driver": "unknown",
+        "driver_name": "",
         "api": "unknown",
         "push_descriptor": False,
         "coopmat": False,
@@ -705,6 +706,7 @@ def get_vulkan_summary(env: dict | None = None, device_selector: str = "auto") -
                 if txt is not None:
                     for pat, key in [
                         (r"deviceName\s*=\s*(.+)", "device"),
+                        (r"driverName\s*=\s*(.+)", "driver_name"),
                         (r"driverInfo\s*=\s*(.+)", "driver"),
                     ]:
                         m = re.search(pat, txt)
@@ -798,6 +800,7 @@ def _configure_vulkan_driver_env(
     env: dict,
     coopmat: bool = False,
     allow_env_coopmat: bool = True,
+    append_darwin_libs: bool = True,
 ) -> dict:
     icd = resolve_coopmat_icd(coopmat, allow_env=allow_env_coopmat)
     if sys.platform == "darwin":
@@ -814,7 +817,8 @@ def _configure_vulkan_driver_env(
                 kk = find_kosmickrisp_icd()
                 if kk is not None:
                     env["VK_DRIVER_FILES"] = str(kk)
-        _append_darwin_vulkan_lib_dirs(env)
+        if append_darwin_libs:
+            _append_darwin_vulkan_lib_dirs(env)
         return env
 
     if icd is not None:
@@ -866,7 +870,12 @@ def sandrune_env(
             existing = env.get(preload_env, "").strip()
             env[preload_env] = ":".join(preload_libs + ([existing] if existing else []))
 
-    _configure_vulkan_driver_env(env, coopmat=coopmat, allow_env_coopmat=allow_env_coopmat)
+    _configure_vulkan_driver_env(
+        env,
+        coopmat=coopmat,
+        allow_env_coopmat=allow_env_coopmat,
+        append_darwin_libs=False,
+    )
 
     if extra:
         env.update(extra)
@@ -881,9 +890,9 @@ def _cache_dir() -> Path:
 
 
 def validate_device_arg(dev: str | None) -> str:
-    raw = "auto" if dev is None else dev
+    raw = dev if dev else "auto"
     reject_control_chars(raw, "--device")
-    val = raw.strip() or "auto"
+    val = raw.strip()
     if not DEVICE_RE.match(val):
         raise SystemExit(f"ERROR: invalid --device {val!r} (expected auto, Vulkan0, Vulkan1, MTL0, CPU, or BLAS)")
     return val
@@ -1335,6 +1344,16 @@ def _validate_ablate_args(raw_list: list[str] | None) -> dict[str, str]:
     return ablate_env
 
 
+def _env_flag_nonzero(env_map: dict, key: str) -> bool:
+    raw = str(env_map.get(key) or "").strip()
+    if not raw:
+        return False
+    try:
+        return int(raw) != 0
+    except ValueError:
+        return False
+
+
 def _format_bench_on_label(
     vk: dict,
     bench_env: dict | None = None,
@@ -1347,15 +1366,18 @@ def _format_bench_on_label(
     if sys.platform == "darwin" and selected_id.startswith("MTL"):
         return f"SANDRUNE ON (macOS Metal {selected_id})"
     if sys.platform == "darwin" and is_apple:
-        drv_l = str(vk.get("driver") or "").lower()
+        drv_l = f"{vk.get('driver') or ''} {vk.get('driver_name') or ''}".lower()
         icd_l = str(env_map.get("VK_DRIVER_FILES") or env_map.get("VK_ICD_FILENAMES") or "").lower()
         is_kk = ("kosmickrisp" in drv_l) or ("kosmickrisp" in icd_l)
         is_mvk = ("moltenvk" in drv_l) or ("moltenvk" in icd_l)
         backend_lbl = "macOS KosmicKrisp Vulkan" if is_kk else ("macOS MoltenVK Vulkan" if is_mvk else "macOS Apple Vulkan")
         feats: list[str] = []
-        if vk.get("push_descriptor") and env_map.get("SANDRUNE_DISABLE_PUSH_DESCRIPTORS") != "1":
+        push_disabled = _env_flag_nonzero(env_map, "SANDRUNE_DISABLE_PUSH_DESCRIPTORS")
+        push_forced = _env_flag_nonzero(env_map, "SANDRUNE_PUSH_DESCRIPTORS")
+        cache_disabled = no_cache or _env_flag_nonzero(env_map, "SANDRUNE_DISABLE_PIPELINE_CACHE")
+        if vk.get("push_descriptor") and not push_disabled and (is_kk or push_forced):
             feats.append("push_desc")
-        if not no_cache and env_map.get("SANDRUNE_DISABLE_PIPELINE_CACHE") != "1":
+        if not cache_disabled:
             feats.append("cache")
         if cm_active and is_kk:
             feats.append("AGX tuning")
@@ -1388,7 +1410,20 @@ def cmd_bench(args):
 
     model_path = require_model_file(args.model)
     bdir = find_sandrune_bin("llama-bench")
-    probe_env = sandrune_env(bdir, coopmat=args.coopmat, allow_env_coopmat=True)
+    base_cache_env: dict[str, str] = {}
+    if getattr(args, "no_cache", False):
+        base_cache_env = {
+            "SANDRUNE_DISABLE_PIPELINE_CACHE": "1",
+            "MESA_SHADER_CACHE_DISABLE": "1",
+            "SANDRUNE_PROF": "0",
+        }
+    probe_env = sandrune_env(
+        bdir,
+        extra=base_cache_env,
+        coopmat=args.coopmat,
+        allow_env_coopmat=True,
+        clean_sandrune_flags=True,
+    )
     vk = get_vulkan_summary(env=probe_env, device_selector=dev_sel)
     vram_guard = get_live_vram_guard_gib(preferred_device=vk["device"])
     peak_bw = detect_peak_bw(vk["device"])
@@ -1420,14 +1455,6 @@ def cmd_bench(args):
             dev_flag = ["-dev", dev_sel]
         elif len(vk.get("all_devices", [])) > 1 and vk.get("selected_id"):
             dev_flag = ["-dev", vk["selected_id"]]
-
-    base_cache_env: dict[str, str] = {}
-    if getattr(args, "no_cache", False):
-        base_cache_env = {
-            "SANDRUNE_DISABLE_PIPELINE_CACHE": "1",
-            "MESA_SHADER_CACHE_DISABLE": "1",
-            "SANDRUNE_PROF": "0",
-        }
 
     def run_once(run_bdir: Path, label: str, extra_env: dict, use_coopmat: bool, allow_env_cm: bool) -> dict[str, float]:
         cmd = [
@@ -1598,7 +1625,7 @@ def cmd_prof(args):
         raise SystemExit("ERROR: --pp >= 0, --tg >= 0, and --timeout > 0 are required")
     model_path = require_model_file(args.model)
     bdir = find_sandrune_bin("llama-bench")
-    probe_env = sandrune_env(bdir, coopmat=args.coopmat, allow_env_coopmat=True)
+    probe_env = sandrune_env(bdir, coopmat=args.coopmat, allow_env_coopmat=True, clean_sandrune_flags=True)
     vk = get_vulkan_summary(env=probe_env, device_selector=dev_sel)
     extra = list(args.extra or [])
     if extra and extra[0] == "--":

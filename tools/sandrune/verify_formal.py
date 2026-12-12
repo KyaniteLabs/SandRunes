@@ -615,6 +615,11 @@ def run_hypothesis_fuzz():
         raise AssertionError("Trailing newline in --device was NOT rejected!")
     except SystemExit:
         pass
+    try:
+        cli.validate_device_arg("   ")
+        raise AssertionError("Whitespace-only --device was NOT rejected!")
+    except SystemExit:
+        pass
     assert cli.validate_device_arg("Vulkan0") == "Vulkan0"
     assert cli.validate_device_arg(None) == "auto"
     null_sel_lbl = cli._format_bench_on_label({"device": "unknown", "driver": "unknown", "selected_id": None}, bench_env={}, cm_active=False)
