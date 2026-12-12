@@ -67,6 +67,14 @@ void quantize_row_f8_e4m3(const float * GGML_RESTRICT x, void * GGML_RESTRICT y,
     quantize_row_f8_e4m3_ref(x, y, k);
 }
 
+void quantize_row_sph3_kv(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_sph3_kv_ref(x, y, k);
+}
+
+void quantize_row_sph2_kv(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_sph2_kv_ref(x, y, k);
+}
+
 //
 // 2-6 bit quantization in super-blocks
 //
@@ -397,6 +405,57 @@ void ggml_vec_dot_f8_e4m3_f32_generic(int n, float * GGML_RESTRICT s, size_t bs,
 #endif
     for (; pos < n; ++pos) {
         sumf += ggml_table_f32_f8_e4m3[x[pos].bits] * y[pos];
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_sph3_kv_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_SPH3_KV == 0);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_sph3_kv * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+    const int nb = n / QK_SPH3_KV;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        float block_sum = 0.0f;
+        for (int j = 0; j < QK_SPH3_KV; ++j) {
+            const uint32_t q_lo = (x[i].qs[j >> 2] >> (2 * (j & 3))) & 3u;
+            const uint32_t q_hi = (x[i].qh[j >> 3] >> (j & 7)) & 1u;
+            block_sum += kvalues_sph3[q_lo | (q_hi << 2)] * y[i*QK_SPH3_KV + j];
+        }
+        sumf += d * block_sum;
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_sph2_kv_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_SPH2_KV == 0);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_sph2_kv * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+    const int nb = n / QK_SPH2_KV;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        float block_sum = 0.0f;
+        for (int j = 0; j < QK_SPH2_KV; ++j) {
+            const uint32_t q = (x[i].qs[j >> 2] >> (2 * (j & 3))) & 3u;
+            block_sum += kvalues_sph2[q] * y[i*QK_SPH2_KV + j];
+        }
+        sumf += d * block_sum;
     }
     *s = sumf;
 }

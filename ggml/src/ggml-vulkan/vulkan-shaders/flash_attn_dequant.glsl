@@ -29,6 +29,10 @@ layout (binding = 1) readonly buffer K_PACKED_Q8_0 { block_q8_0_packed16 data[];
 layout (binding = 2) readonly buffer V_PACKED_Q8_0 { block_q8_0_packed16 data[]; } v_packed_q8_0;
 layout (binding = 1) readonly buffer K_PACKED_IQ4_NL { block_iq4_nl_packed16 data[]; } k_packed_iq4_nl;
 layout (binding = 2) readonly buffer V_PACKED_IQ4_NL { block_iq4_nl_packed16 data[]; } v_packed_iq4_nl;
+layout (binding = 1) readonly buffer K_PACKED_SPH3_KV { block_sph3_kv_packed16 data[]; } k_packed_sph3_kv;
+layout (binding = 2) readonly buffer V_PACKED_SPH3_KV { block_sph3_kv_packed16 data[]; } v_packed_sph3_kv;
+layout (binding = 1) readonly buffer K_PACKED_SPH2_KV { block_sph2_kv_packed16 data[]; } k_packed_sph2_kv;
+layout (binding = 2) readonly buffer V_PACKED_SPH2_KV { block_sph2_kv_packed16 data[]; } v_packed_sph2_kv;
 
 layout (binding = 1) readonly buffer K_PACKED_BF16 { u16vec4 data[]; } k_packed_bf16;
 layout (binding = 2) readonly buffer V_PACKED_BF16 { u16vec4 data[]; } v_packed_bf16;
@@ -118,6 +122,27 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
 #define FA_DEQUANT4_BF16(BUF) \
     return FLOAT_TYPEV4(bf16_to_fp32(uvec4(BUF.data[(a_offset + ib) / 4])));
 
+#define FA_DEQUANT4_SPH3_KV(BUF) {                                                                \
+    const uint bits_lo = uint(BUF.data[a_offset + ib].qs[iqs >> 3u]) >> ((iqs & 4u) << 1u);       \
+    const uint bits_hi = uint(BUF.data[a_offset + ib].qh[iqs >> 4u]) >> (iqs & 12u);              \
+    const uint q0 = (bits_lo & 3u) | ((bits_hi & 1u) << 2u);                                      \
+    const uint q1 = ((bits_lo >> 2u) & 3u) | ((bits_hi & 2u) << 1u);                              \
+    const uint q2 = ((bits_lo >> 4u) & 3u) | (bits_hi & 4u);                                      \
+    const uint q3 = ((bits_lo >> 6u) & 3u) | ((bits_hi & 8u) >> 1u);                              \
+    const FLOAT_TYPE d = FLOAT_TYPE(BUF.data[a_offset + ib].d);                                   \
+    return d * FLOAT_TYPEV4(FLOAT_TYPE(kvalues_sph3[q0]), FLOAT_TYPE(kvalues_sph3[q1]),          \
+                            FLOAT_TYPE(kvalues_sph3[q2]), FLOAT_TYPE(kvalues_sph3[q3]));          \
+}
+
+#define FA_DEQUANT4_SPH2_KV(BUF) {                                                                \
+    const uint bits = uint(BUF.data[a_offset + ib].qs[iqs >> 3u]) >> ((iqs & 4u) << 1u);          \
+    const FLOAT_TYPE d = FLOAT_TYPE(BUF.data[a_offset + ib].d);                                   \
+    return d * FLOAT_TYPEV4(FLOAT_TYPE(kvalues_sph2[bits & 3u]),                                  \
+                            FLOAT_TYPE(kvalues_sph2[(bits >> 2u) & 3u]),                          \
+                            FLOAT_TYPE(kvalues_sph2[(bits >> 4u) & 3u]),                          \
+                            FLOAT_TYPE(kvalues_sph2[(bits >> 6u) & 3u]));                         \
+}
+
 FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
     if (binding_idx == BINDING_IDX_K) {
         switch (FaTypeK) {
@@ -128,6 +153,8 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
             case GGML_TYPE_Q5_1: FA_DEQUANT4_Q5_1(k_packed_q5_1)
             case GGML_TYPE_Q8_0: FA_DEQUANT4_Q8_0(k_packed_q8_0)
             case GGML_TYPE_IQ4_NL: FA_DEQUANT4_IQ4_NL(k_packed_iq4_nl)
+            case GGML_TYPE_SPH3_KV: FA_DEQUANT4_SPH3_KV(k_packed_sph3_kv)
+            case GGML_TYPE_SPH2_KV: FA_DEQUANT4_SPH2_KV(k_packed_sph2_kv)
             case GGML_TYPE_BF16: FA_DEQUANT4_BF16(k_packed_bf16)
         }
     } else {
@@ -139,6 +166,8 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
             case GGML_TYPE_Q5_1: FA_DEQUANT4_Q5_1(v_packed_q5_1)
             case GGML_TYPE_Q8_0: FA_DEQUANT4_Q8_0(v_packed_q8_0)
             case GGML_TYPE_IQ4_NL: FA_DEQUANT4_IQ4_NL(v_packed_iq4_nl)
+            case GGML_TYPE_SPH3_KV: FA_DEQUANT4_SPH3_KV(v_packed_sph3_kv)
+            case GGML_TYPE_SPH2_KV: FA_DEQUANT4_SPH2_KV(v_packed_sph2_kv)
             case GGML_TYPE_BF16: FA_DEQUANT4_BF16(v_packed_bf16)
         }
     }

@@ -1,0 +1,651 @@
+{
+  "milestone": "2.1",
+  "host": "Apple M1 Pro (G13S C0)",
+  "model": "LFM3-1.7B-Q4_K_M.gguf",
+  "gate1_backend_ops": {
+    "mul_mat_flash_attn_set_rows_cpy_mul_stock": "9716/9716 OK",
+    "mul_mat_flash_attn_set_rows_cpy_mul_coopmat": "9716/9716 OK",
+    "mul_recheck_after_toggle": "149/149 OK",
+    "hadamard_and_scale_stock": [
+      "Backend 1/2: Vulkan0",
+      "42/42 tests passed",
+      "Backend Vulkan0: OK",
+      "Backend 2/2: CPU"
+    ],
+    "hadamard_and_scale_coopmat": [
+      "Backend 1/2: Vulkan0",
+      "42/42 tests passed",
+      "Backend Vulkan0: OK",
+      "Backend 2/2: CPU"
+    ]
+  },
+  "gate2_prof_spills": {
+    "fwht_pipelines": [
+      [
+        "fwht_pre_scale_f32",
+        "43",
+        "0",
+        "0"
+      ],
+      [
+        "fwht_pre_scale_f32",
+        "27",
+        "0",
+        "0"
+      ],
+      [
+        "fwht_post_scale_f32",
+        "29",
+        "0",
+        "0"
+      ]
+    ]
+  },
+  "gate3_greedy_parity": {
+    "base_vs_id": true,
+    "eq_f_vs_eq_u": true,
+    "mix_f_vs_mix_u": true
+  },
+  "gate3_ppl_parity": {
+    "base": {
+      "chunk1": 65.3138,
+      "chunk2": 67.3214,
+      "final_ppl": 67.3214,
+      "stddev": 11.86044
+    },
+    "id": {
+      "chunk1": 65.3138,
+      "chunk2": 67.3214,
+      "final_ppl": 67.3214,
+      "stddev": 11.86044
+    },
+    "eq_f": {
+      "chunk1": 65.3737,
+      "chunk2": 67.969,
+      "final_ppl": 67.969,
+      "stddev": 12.00423
+    },
+    "eq_u": {
+      "chunk1": 65.3737,
+      "chunk2": 67.969,
+      "final_ppl": 67.969,
+      "stddev": 12.00423
+    },
+    "mix_f": {
+      "chunk1": 65.3752,
+      "chunk2": 69.3778,
+      "final_ppl": 69.3778,
+      "stddev": 12.3155
+    },
+    "mix_u": {
+      "chunk1": 65.3752,
+      "chunk2": 69.3778,
+      "final_ppl": 69.3778,
+      "stddev": 12.3155
+    }
+  },
+  "gate4_abba_stock": {
+    "baseline": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "baseline_A1",
+            "avg_ts": 291.082443,
+            "stddev_ts": 2.25507,
+            "samples_ts": [
+              292.918,
+              288.565,
+              291.764
+            ]
+          },
+          {
+            "run": "baseline_A2",
+            "avg_ts": 290.521395,
+            "stddev_ts": 3.699358,
+            "samples_ts": [
+              292.89,
+              292.416,
+              286.259
+            ]
+          }
+        ],
+        "all_samples": [
+          292.918,
+          288.565,
+          291.764,
+          292.89,
+          292.416,
+          286.259
+        ],
+        "mean_ts": 290.802,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "baseline_A1",
+            "avg_ts": 52.913802,
+            "stddev_ts": 0.626915,
+            "samples_ts": [
+              53.6191,
+              52.7024,
+              52.4199
+            ]
+          },
+          {
+            "run": "baseline_A2",
+            "avg_ts": 46.981203,
+            "stddev_ts": 2.641468,
+            "samples_ts": [
+              50.0311,
+              45.4874,
+              45.4251
+            ]
+          }
+        ],
+        "all_samples": [
+          53.6191,
+          52.7024,
+          52.4199,
+          50.0311,
+          45.4874,
+          45.4251
+        ],
+        "mean_ts": 49.9475,
+        "n_samples": 6
+      }
+    },
+    "equil_fused": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "equil_fused_C1",
+            "avg_ts": 292.341615,
+            "stddev_ts": 0.461498,
+            "samples_ts": [
+              292.799,
+              292.349,
+              291.877
+            ]
+          },
+          {
+            "run": "equil_fused_C2",
+            "avg_ts": 291.127386,
+            "stddev_ts": 1.989134,
+            "samples_ts": [
+              292.995,
+              289.036,
+              291.352
+            ]
+          }
+        ],
+        "all_samples": [
+          292.799,
+          292.349,
+          291.877,
+          292.995,
+          289.036,
+          291.352
+        ],
+        "mean_ts": 291.7347,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "equil_fused_C1",
+            "avg_ts": 52.544719,
+            "stddev_ts": 0.403975,
+            "samples_ts": [
+              53.0097,
+              52.3449,
+              52.2796
+            ]
+          },
+          {
+            "run": "equil_fused_C2",
+            "avg_ts": 49.465836,
+            "stddev_ts": 3.943911,
+            "samples_ts": [
+              51.9118,
+              44.9161,
+              51.5696
+            ]
+          }
+        ],
+        "all_samples": [
+          53.0097,
+          52.3449,
+          52.2796,
+          51.9118,
+          44.9161,
+          51.5696
+        ],
+        "mean_ts": 51.0053,
+        "n_samples": 6
+      }
+    },
+    "equil_unfused": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "equil_unfused_B1",
+            "avg_ts": 291.727299,
+            "stddev_ts": 0.362303,
+            "samples_ts": [
+              292.114,
+              291.671,
+              291.396
+            ]
+          },
+          {
+            "run": "equil_unfused_B2",
+            "avg_ts": 291.414503,
+            "stddev_ts": 0.177585,
+            "samples_ts": [
+              291.524,
+              291.51,
+              291.21
+            ]
+          }
+        ],
+        "all_samples": [
+          292.114,
+          291.671,
+          291.396,
+          291.524,
+          291.51,
+          291.21
+        ],
+        "mean_ts": 291.5708,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "equil_unfused_B1",
+            "avg_ts": 51.905045,
+            "stddev_ts": 0.420342,
+            "samples_ts": [
+              52.3551,
+              51.5226,
+              51.8375
+            ]
+          },
+          {
+            "run": "equil_unfused_B2",
+            "avg_ts": 48.250034,
+            "stddev_ts": 1.678438,
+            "samples_ts": [
+              49.2053,
+              46.312,
+              49.2328
+            ]
+          }
+        ],
+        "all_samples": [
+          52.3551,
+          51.5226,
+          51.8375,
+          49.2053,
+          46.312,
+          49.2328
+        ],
+        "mean_ts": 50.0776,
+        "n_samples": 6
+      }
+    },
+    "sens_mixed": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "sens_mixed_D1",
+            "avg_ts": 294.005237,
+            "stddev_ts": 0.575193,
+            "samples_ts": [
+              294.542,
+              294.075,
+              293.398
+            ]
+          },
+          {
+            "run": "sens_mixed_D2",
+            "avg_ts": 290.365042,
+            "stddev_ts": 2.581972,
+            "samples_ts": [
+              293.146,
+              289.906,
+              288.043
+            ]
+          }
+        ],
+        "all_samples": [
+          294.542,
+          294.075,
+          293.398,
+          293.146,
+          289.906,
+          288.043
+        ],
+        "mean_ts": 292.185,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "sens_mixed_D1",
+            "avg_ts": 53.089453,
+            "stddev_ts": 0.243458,
+            "samples_ts": [
+              53.0459,
+              53.3518,
+              52.8707
+            ]
+          },
+          {
+            "run": "sens_mixed_D2",
+            "avg_ts": 48.125573,
+            "stddev_ts": 1.442599,
+            "samples_ts": [
+              49.5135,
+              46.6339,
+              48.2293
+            ]
+          }
+        ],
+        "all_samples": [
+          53.0459,
+          53.3518,
+          52.8707,
+          49.5135,
+          46.6339,
+          48.2293
+        ],
+        "mean_ts": 50.6075,
+        "n_samples": 6
+      }
+    }
+  },
+  "gate4_abba_coopmat": {
+    "baseline": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "baseline_A1",
+            "avg_ts": 757.068559,
+            "stddev_ts": 2.89267,
+            "samples_ts": [
+              759.351,
+              758.04,
+              753.815
+            ]
+          },
+          {
+            "run": "baseline_A2",
+            "avg_ts": 756.740212,
+            "stddev_ts": 1.8768,
+            "samples_ts": [
+              757.932,
+              757.712,
+              754.577
+            ]
+          }
+        ],
+        "all_samples": [
+          759.351,
+          758.04,
+          753.815,
+          757.932,
+          757.712,
+          754.577
+        ],
+        "mean_ts": 756.9045,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "baseline_A1",
+            "avg_ts": 52.501945,
+            "stddev_ts": 2.839833,
+            "samples_ts": [
+              49.2302,
+              53.9467,
+              54.3289
+            ]
+          },
+          {
+            "run": "baseline_A2",
+            "avg_ts": 47.938869,
+            "stddev_ts": 1.611468,
+            "samples_ts": [
+              49.7963,
+              47.1065,
+              46.9138
+            ]
+          }
+        ],
+        "all_samples": [
+          49.2302,
+          53.9467,
+          54.3289,
+          49.7963,
+          47.1065,
+          46.9138
+        ],
+        "mean_ts": 50.2204,
+        "n_samples": 6
+      }
+    },
+    "equil_fused": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "equil_fused_C1",
+            "avg_ts": 754.854313,
+            "stddev_ts": 4.202171,
+            "samples_ts": [
+              759.173,
+              754.611,
+              750.779
+            ]
+          },
+          {
+            "run": "equil_fused_C2",
+            "avg_ts": 755.003402,
+            "stddev_ts": 4.645423,
+            "samples_ts": [
+              758.946,
+              756.182,
+              749.882
+            ]
+          }
+        ],
+        "all_samples": [
+          759.173,
+          754.611,
+          750.779,
+          758.946,
+          756.182,
+          749.882
+        ],
+        "mean_ts": 754.9288,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "equil_fused_C1",
+            "avg_ts": 48.018665,
+            "stddev_ts": 1.868318,
+            "samples_ts": [
+              50.1649,
+              47.1353,
+              46.7559
+            ]
+          },
+          {
+            "run": "equil_fused_C2",
+            "avg_ts": 50.795353,
+            "stddev_ts": 3.958386,
+            "samples_ts": [
+              54.7845,
+              50.733,
+              46.8685
+            ]
+          }
+        ],
+        "all_samples": [
+          50.1649,
+          47.1353,
+          46.7559,
+          54.7845,
+          50.733,
+          46.8685
+        ],
+        "mean_ts": 49.407,
+        "n_samples": 6
+      }
+    },
+    "equil_unfused": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "equil_unfused_B1",
+            "avg_ts": 750.983393,
+            "stddev_ts": 2.814157,
+            "samples_ts": [
+              753.672,
+              751.22,
+              748.059
+            ]
+          },
+          {
+            "run": "equil_unfused_B2",
+            "avg_ts": 752.969908,
+            "stddev_ts": 2.518277,
+            "samples_ts": [
+              755.099,
+              753.62,
+              750.19
+            ]
+          }
+        ],
+        "all_samples": [
+          753.672,
+          751.22,
+          748.059,
+          755.099,
+          753.62,
+          750.19
+        ],
+        "mean_ts": 751.9767,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "equil_unfused_B1",
+            "avg_ts": 52.922724,
+            "stddev_ts": 1.171773,
+            "samples_ts": [
+              53.8971,
+              53.2486,
+              51.6225
+            ]
+          },
+          {
+            "run": "equil_unfused_B2",
+            "avg_ts": 52.581241,
+            "stddev_ts": 1.290718,
+            "samples_ts": [
+              51.1027,
+              53.4829,
+              53.1581
+            ]
+          }
+        ],
+        "all_samples": [
+          53.8971,
+          53.2486,
+          51.6225,
+          51.1027,
+          53.4829,
+          53.1581
+        ],
+        "mean_ts": 52.752,
+        "n_samples": 6
+      }
+    },
+    "sens_mixed": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "sens_mixed_D1",
+            "avg_ts": 757.137179,
+            "stddev_ts": 4.812537,
+            "samples_ts": [
+              761.659,
+              757.674,
+              752.079
+            ]
+          },
+          {
+            "run": "sens_mixed_D2",
+            "avg_ts": 761.180934,
+            "stddev_ts": 4.234351,
+            "samples_ts": [
+              764.468,
+              762.673,
+              756.403
+            ]
+          }
+        ],
+        "all_samples": [
+          761.659,
+          757.674,
+          752.079,
+          764.468,
+          762.673,
+          756.403
+        ],
+        "mean_ts": 759.1593,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "sens_mixed_D1",
+            "avg_ts": 52.883967,
+            "stddev_ts": 2.737664,
+            "samples_ts": [
+              49.7229,
+              54.4426,
+              54.4864
+            ]
+          },
+          {
+            "run": "sens_mixed_D2",
+            "avg_ts": 55.176474,
+            "stddev_ts": 0.589789,
+            "samples_ts": [
+              55.2953,
+              55.6978,
+              54.5363
+            ]
+          }
+        ],
+        "all_samples": [
+          49.7229,
+          54.4426,
+          54.4864,
+          55.2953,
+          55.6978,
+          54.5363
+        ],
+        "mean_ts": 54.0302,
+        "n_samples": 6
+      }
+    }
+  }
+}

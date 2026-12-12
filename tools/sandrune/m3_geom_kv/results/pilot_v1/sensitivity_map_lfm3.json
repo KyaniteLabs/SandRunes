@@ -1,0 +1,300 @@
+{
+  "probe_codec": "geom_rht_spherical_2b",
+  "probe_strata": [
+    "calib_prose",
+    "calib_code"
+  ],
+  "metric_name": "delta_kld_nats",
+  "median_delta_kld": 0.019168,
+  "safety_threshold_delta_kld": 0.049185,
+  "stopped_early_wall_brake": false,
+  "components": {
+    "layer_02_k": {
+      "layer_idx": 2,
+      "role": "k",
+      "layer_type": "partial_rope_full",
+      "delta_metric": 0.277279,
+      "head_rmse": [
+        0.6037402451038361,
+        0.8011389672756195,
+        0.6821074783802032,
+        0.5580979287624359
+      ],
+      "safe": false
+    },
+    "layer_02_v": {
+      "layer_idx": 2,
+      "role": "v",
+      "layer_type": "partial_rope_full",
+      "delta_metric": 0.142802,
+      "head_rmse": [
+        0.020953090861439705,
+        0.018777676858007908,
+        0.01721090078353882,
+        0.017085432074964046
+      ],
+      "safe": false
+    },
+    "layer_04_k": {
+      "layer_idx": 4,
+      "role": "k",
+      "layer_type": "sliding",
+      "delta_metric": 0.057915,
+      "head_rmse": [
+        0.45368243753910065,
+        0.4532489776611328,
+        0.5091436505317688,
+        0.5038546770811081
+      ],
+      "safe": false
+    },
+    "layer_04_v": {
+      "layer_idx": 4,
+      "role": "v",
+      "layer_type": "sliding",
+      "delta_metric": 0.045574,
+      "head_rmse": [
+        0.018282954581081867,
+        0.026254250667989254,
+        0.02215121127665043,
+        0.02366098016500473
+      ],
+      "safe": true
+    },
+    "layer_06_k": {
+      "layer_idx": 6,
+      "role": "k",
+      "layer_type": "partial_rope_full",
+      "delta_metric": 0.069324,
+      "head_rmse": [
+        0.7041426599025726,
+        0.7194875180721283,
+        0.684189647436142,
+        0.7091708481311798
+      ],
+      "safe": false
+    },
+    "layer_06_v": {
+      "layer_idx": 6,
+      "role": "v",
+      "layer_type": "partial_rope_full",
+      "delta_metric": 0.052597,
+      "head_rmse": [
+        0.029153017327189445,
+        0.02398501243442297,
+        0.028472967445850372,
+        0.026789006777107716
+      ],
+      "safe": false
+    },
+    "layer_08_k": {
+      "layer_idx": 8,
+      "role": "k",
+      "layer_type": "sliding",
+      "delta_metric": 0.01949,
+      "head_rmse": [
+        0.4720550626516342,
+        0.46677565574645996,
+        0.44318629801273346,
+        0.48708368837833405
+      ],
+      "safe": true
+    },
+    "layer_08_v": {
+      "layer_idx": 8,
+      "role": "v",
+      "layer_type": "sliding",
+      "delta_metric": 0.011823,
+      "head_rmse": [
+        0.022164691239595413,
+        0.02319191675633192,
+        0.030419648624956608,
+        0.022274423390626907
+      ],
+      "safe": true
+    },
+    "layer_10_k": {
+      "layer_idx": 10,
+      "role": "k",
+      "layer_type": "partial_rope_full",
+      "delta_metric": 0.033719,
+      "head_rmse": [
+        0.87929567694664,
+        0.8861947059631348,
+        0.7551612854003906,
+        0.9321306645870209
+      ],
+      "safe": true
+    },
+    "layer_10_v": {
+      "layer_idx": 10,
+      "role": "v",
+      "layer_type": "partial_rope_full",
+      "delta_metric": 0.015749,
+      "head_rmse": [
+        0.035225771367549896,
+        0.041445234790444374,
+        0.029573380015790462,
+        0.031059106811881065
+      ],
+      "safe": true
+    },
+    "layer_12_k": {
+      "layer_idx": 12,
+      "role": "k",
+      "layer_type": "sliding",
+      "delta_metric": 0.014259,
+      "head_rmse": [
+        0.5011696666479111,
+        0.5448266565799713,
+        0.4885075092315674,
+        0.48127201199531555
+      ],
+      "safe": true
+    },
+    "layer_12_v": {
+      "layer_idx": 12,
+      "role": "v",
+      "layer_type": "sliding",
+      "delta_metric": 0.010218,
+      "head_rmse": [
+        0.028051018714904785,
+        0.025361408479511738,
+        0.026522746309638023,
+        0.03187011554837227
+      ],
+      "safe": true
+    },
+    "layer_14_k": {
+      "layer_idx": 14,
+      "role": "k",
+      "layer_type": "partial_rope_full",
+      "delta_metric": 0.049185,
+      "head_rmse": [
+        0.8982097804546356,
+        0.8462271988391876,
+        0.902489185333252,
+        0.8704485297203064
+      ],
+      "safe": false
+    },
+    "layer_14_v": {
+      "layer_idx": 14,
+      "role": "v",
+      "layer_type": "partial_rope_full",
+      "delta_metric": 0.019168,
+      "head_rmse": [
+        0.020145238377153873,
+        0.02954475861042738,
+        0.025915605947375298,
+        0.02658621035516262
+      ],
+      "safe": true
+    },
+    "layer_16_k": {
+      "layer_idx": 16,
+      "role": "k",
+      "layer_type": "sliding",
+      "delta_metric": 0.006782,
+      "head_rmse": [
+        0.48599542677402496,
+        0.444912925362587,
+        0.48329639434814453,
+        0.4743838757276535
+      ],
+      "safe": true
+    },
+    "layer_16_v": {
+      "layer_idx": 16,
+      "role": "v",
+      "layer_type": "sliding",
+      "delta_metric": 0.005095,
+      "head_rmse": [
+        0.026345541700720787,
+        0.03557686321437359,
+        0.027953780256211758,
+        0.026199404150247574
+      ],
+      "safe": true
+    },
+    "layer_18_k": {
+      "layer_idx": 18,
+      "role": "k",
+      "layer_type": "partial_rope_full",
+      "delta_metric": 0.001354,
+      "head_rmse": [
+        0.2824331223964691,
+        0.2589137628674507,
+        0.20548968389630318,
+        0.2942616492509842
+      ],
+      "safe": true
+    },
+    "layer_18_v": {
+      "layer_idx": 18,
+      "role": "v",
+      "layer_type": "partial_rope_full",
+      "delta_metric": 0.001008,
+      "head_rmse": [
+        0.018722872249782085,
+        0.02346784435212612,
+        0.018353723920881748,
+        0.020819906145334244
+      ],
+      "safe": true
+    },
+    "layer_20_k": {
+      "layer_idx": 20,
+      "role": "k",
+      "layer_type": "sliding",
+      "delta_metric": 0.007767,
+      "head_rmse": [
+        0.4178278148174286,
+        0.45033563673496246,
+        0.39594191312789917,
+        0.464766263961792
+      ],
+      "safe": true
+    },
+    "layer_20_v": {
+      "layer_idx": 20,
+      "role": "v",
+      "layer_type": "sliding",
+      "delta_metric": 0.006882,
+      "head_rmse": [
+        0.030828487128019333,
+        0.019684581086039543,
+        0.03255896084010601,
+        0.028116591274738312
+      ],
+      "safe": true
+    },
+    "layer_22_k": {
+      "layer_idx": 22,
+      "role": "k",
+      "layer_type": "partial_rope_full",
+      "delta_metric": 0.033539,
+      "head_rmse": [
+        0.6380064785480499,
+        0.5915703177452087,
+        0.6719433665275574,
+        0.6372725963592529
+      ],
+      "safe": true
+    },
+    "layer_22_v": {
+      "layer_idx": 22,
+      "role": "v",
+      "layer_type": "partial_rope_full",
+      "delta_metric": 0.011858,
+      "head_rmse": [
+        0.021612063981592655,
+        0.011986270546913147,
+        0.02458145748823881,
+        0.022232715040445328
+      ],
+      "safe": true
+    }
+  },
+  "model": "LiquidAI/LFM3-1.7B"
+}

@@ -561,8 +561,9 @@ static constexpr uint32_t num_topk_pipelines = 11;
 // values per invocation, so widths above fwht_max_subgroup_n, or a subgroup narrow enough to
 // exceed fwht_max_subgroup_el_w values, use the shared-memory shader with one row per
 // workgroup instead.
-static constexpr uint32_t num_fwht_pipelines     = 8;
-static constexpr uint32_t fwht_max_subgroup_n    = 512;
+static constexpr uint32_t num_fwht_pipelines       = 8;
+static constexpr uint32_t num_fwht_scale_pipelines = 2; // 64, 128
+static constexpr uint32_t fwht_max_subgroup_n      = 512;
 static constexpr uint32_t fwht_max_subgroup_el_w = 64;
 static constexpr uint32_t fwht_rows              = 4;
 
@@ -625,11 +626,14 @@ static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern {
 
 static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
+static constexpr std::initializer_list<ggml_op> mul_reshape_fwht_pattern { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+static constexpr std::initializer_list<ggml_op> mul_fwht_pattern         { GGML_OP_MUL, GGML_OP_MUL_MAT };
+static constexpr std::initializer_list<ggml_op> fwht_reshape_mul_pattern { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_MUL };
+static constexpr std::initializer_list<ggml_op> fwht_mul_pattern         { GGML_OP_MUL_MAT, GGML_OP_MUL };
+
 // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
 static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 static constexpr std::initializer_list<ggml_op> scale_silu_pattern { GGML_OP_SCALE, GGML_OP_UNARY };
-
-static constexpr std::initializer_list<ggml_op> mul_reshape_fwht_pattern { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
 
 static constexpr std::initializer_list<std::array<int, 3>> mul_reshape_fwht_edges {
     { 1, 0, 0 }, // reshape->src[0] == mul
@@ -722,6 +726,12 @@ enum rms_norm_mode {
     RMS_NORM_MUL_ROPE_VIEW_SET_ROWS,
     RMS_NORM_VIEW_SET_ROWS,
     RMS_NORM_COUNT,
+};
+
+enum fwht_scale_mode {
+    FWHT_SCALE_NONE = 0,
+    FWHT_PRE_SCALE,
+    FWHT_POST_SCALE,
 };
 
 static constexpr std::initializer_list<std::array<int, 3>> rope_view_set_rows_edges {
@@ -1117,6 +1127,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_mul_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_mul_f16[num_fwht_pipelines];
+    vk_pipeline pipeline_fwht_pre_scale_f32[num_fwht_scale_pipelines];
+    vk_pipeline pipeline_fwht_pre_scale_f16[num_fwht_scale_pipelines];
+    vk_pipeline pipeline_fwht_post_scale_f32[num_fwht_scale_pipelines];
+    vk_pipeline pipeline_fwht_post_scale_f16[num_fwht_scale_pipelines];
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
     vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_cumsum_small_f32;
@@ -1215,6 +1229,7 @@ struct vk_device_struct {
     bool disable_fusion;
     bool disable_fwht_mul_fusion;
     bool disable_fwht_vec;
+    bool disable_fwht_scale_fusion;
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
@@ -1541,6 +1556,8 @@ struct ggml_backend_vk_context {
     bool fused_ssm_conv_gate {};
     bool fused_mul_fwht {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+    fwht_scale_mode fused_fwht_scale_mode {FWHT_SCALE_NONE};
+    const ggml_tensor * fused_fwht_scale_tensor {nullptr};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

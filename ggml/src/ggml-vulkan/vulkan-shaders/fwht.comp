@@ -32,7 +32,7 @@ layout(binding = 0, std430) readonly buffer A4 { uvec2 data_a_v4[]; };
 #else
 layout(binding = 0, std430) readonly buffer A4 { vec4 data_a_v4[]; };
 #endif
-#ifdef FWHT_MUL
+#if defined(FWHT_MUL) || defined(FWHT_PRE_SCALE) || defined(FWHT_POST_SCALE)
 layout(binding = 1, std430) readonly buffer S { float data_s[]; };
 layout(binding = 1, std430) readonly buffer S4 { vec4 data_s_v4[]; };
 layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
@@ -67,7 +67,7 @@ vec4 load_a_v4(const uint row_elem_off, const uint col_v4) {
         float(data_a[elem_base + 3u]));
 }
 
-#ifdef FWHT_MUL
+#if defined(FWHT_MUL) || defined(FWHT_PRE_SCALE) || defined(FWHT_POST_SCALE)
 vec4 load_s_v4(const uint sign_row_off, const uint col_v4) {
     const uint elem_base = sign_offset + sign_row_off + (col_v4 << 2u);
     if ((vec_flags & 4u) != 0u) {
@@ -79,7 +79,9 @@ vec4 load_s_v4(const uint sign_row_off, const uint col_v4) {
         data_s[elem_base + 2u],
         data_s[elem_base + 3u]);
 }
+#endif
 
+#ifdef FWHT_MUL
 vec4 mul_sign_round(const vec4 av, const vec4 sv) {
     const vec4 prod = av * sv;
 #ifdef A_IS_F16
@@ -127,6 +129,10 @@ void main() {
                     const uint sign_row = row % sign_blocks;
                     const vec4 sv = load_s_v4(sign_row * N, col_v4);
                     reg4[i] = mul_sign_round(av, sv) * scale;
+#elif defined(FWHT_PRE_SCALE)
+                    const uint scale_row = row % sign_blocks;
+                    const vec4 sv = load_s_v4(scale_row * N, col_v4);
+                    reg4[i] = (av * sv) * scale;
 #else
                     reg4[i] = av * scale;
 #endif
@@ -186,9 +192,17 @@ void main() {
             }
 
             if (valid) {
+#ifdef FWHT_POST_SCALE
+                const uint scale_row = row % sign_blocks;
+#endif
                 [[unroll]]
                 for (uint i = 0; i < EL_V4; ++i) {
-                    store_d_v4(row_offset, i * BLOCK_SIZE + tid, reg4[i]);
+                    const uint col_v4 = i * BLOCK_SIZE + tid;
+                    vec4 out_v = reg4[i];
+#ifdef FWHT_POST_SCALE
+                    out_v = out_v * load_s_v4(scale_row * N, col_v4);
+#endif
+                    store_d_v4(row_offset, col_v4, out_v);
                 }
             }
             barrier();
@@ -221,6 +235,10 @@ void main() {
                     const uint sign_row = row % sign_blocks;
                     const vec4 sv = load_s_v4(sign_row * N, col_v4);
                     reg4[i] = mul_sign_round(av, sv) * scale;
+#elif defined(FWHT_PRE_SCALE)
+                    const uint scale_row = row % sign_blocks;
+                    const vec4 sv = load_s_v4(scale_row * N, col_v4);
+                    reg4[i] = (av * sv) * scale;
 #else
                     reg4[i] = av * scale;
 #endif
@@ -265,9 +283,17 @@ void main() {
             }
 
             if (valid) {
+#ifdef FWHT_POST_SCALE
+                const uint scale_row = row % sign_blocks;
+#endif
                 [[unroll]]
                 for (uint i = 0; i < EL_V4; ++i) {
-                    store_d_v4(row_offset, i * LANES_PER_ROW + lane, reg4[i]);
+                    const uint col_v4 = i * LANES_PER_ROW + lane;
+                    vec4 out_v = reg4[i];
+#ifdef FWHT_POST_SCALE
+                    out_v = out_v * load_s_v4(scale_row * N, col_v4);
+#endif
+                    store_d_v4(row_offset, col_v4, out_v);
                 }
             }
         }
@@ -297,6 +323,9 @@ void main() {
 #endif
 
         float reg[EL_W];
+#ifdef FWHT_PRE_SCALE
+        const uint s_row_offset = sign_offset + (row % sign_blocks) * (EL_W * BLOCK_SIZE);
+#endif
 
 #ifdef FWHT_MUL
         const uint sign_base = sign_offset + (row % sign_blocks) * N;
@@ -313,7 +342,16 @@ void main() {
 #else
         [[unroll]]
         for (uint i = 0; i < EL_W; ++i) {
-            reg[i] = row < n_rows ? float(data_a[src_offset + row_offset + i * BLOCK_SIZE + tid]) * scale : 0.0;
+            const uint col = i * BLOCK_SIZE + tid;
+            precise float val = 0.0;
+            if (row < n_rows) {
+                precise float scaled = float(data_a[src_offset + row_offset + col]);
+#ifdef FWHT_PRE_SCALE
+                scaled = scaled * data_s[s_row_offset + col];
+#endif
+                val = scaled * scale;
+            }
+            reg[i] = val;
         }
 #endif
 
@@ -363,9 +401,17 @@ void main() {
 #ifdef FWHT_SHMEM
         if (row < n_rows) {
 #endif
+#ifdef FWHT_POST_SCALE
+            const uint s_row_offset = sign_offset + (row % sign_blocks) * (EL_W * BLOCK_SIZE);
+#endif
             [[unroll]]
             for (uint i = 0; i < EL_W; ++i) {
-                data_d[dst_offset + row_offset + i * BLOCK_SIZE + tid] = reg[i];
+                const uint col = i * BLOCK_SIZE + tid;
+                precise float out_val = reg[i];
+#ifdef FWHT_POST_SCALE
+                out_val = out_val * data_s[s_row_offset + col];
+#endif
+                data_d[dst_offset + row_offset + col] = out_val;
             }
 #ifdef FWHT_SHMEM
         }

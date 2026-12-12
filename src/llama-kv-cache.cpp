@@ -6,13 +6,308 @@
 #include "llama-context.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
+
+namespace {
+
+struct skv_layer_policy {
+    int32_t  type_k      = -1;
+    int32_t  type_v      = -1;
+    int32_t  n_rot_k     = -1;
+    int32_t  n_rot_v     = -1;
+    uint32_t n_head_kv_k = 0;
+    uint32_t head_dim_k  = 0;
+    uint32_t n_head_kv_v = 0;
+    uint32_t head_dim_v  = 0;
+    std::vector<float> d_k;
+    std::vector<float> d_v;
+};
+
+struct skv_policy {
+    std::vector<skv_layer_policy> layers;
+};
+
+template <typename T>
+static void skv_read_exact(std::ifstream & f, T & dst, const char * path, const char * what) {
+    if (!f.read(reinterpret_cast<char *>(&dst), sizeof(T))) {
+        throw std::runtime_error(format("failed reading %s from SANDRUNE_KV_POLICY '%s'", what, path));
+    }
+}
+
+static void skv_read_scales(
+        std::ifstream & f,
+        std::vector<float> & dst,
+        uint32_t n_head_kv,
+        uint32_t head_dim,
+        const char * path,
+        uint32_t il,
+        const char * kind) {
+    if (n_head_kv == 0 && head_dim == 0) {
+        return;
+    }
+    const size_t n_elem = size_t(n_head_kv) * size_t(head_dim);
+    dst.resize(n_elem);
+    if (!f.read(reinterpret_cast<char *>(dst.data()), std::streamsize(n_elem * sizeof(float)))) {
+        throw std::runtime_error(format("truncated %s scales at layer %u in SANDRUNE_KV_POLICY '%s'", kind, il, path));
+    }
+    for (float v : dst) {
+        if (!std::isfinite(v) || std::fabs(v) < 1e-6f || std::fabs(v) > 1e6f) {
+            throw std::runtime_error(format("invalid %s scale value (%g) at layer %u in SANDRUNE_KV_POLICY '%s'", kind, double(v), il, path));
+        }
+    }
+}
+
+static void skv_validate_layer_type(int32_t raw_type, uint32_t head_dim, uint32_t il, const char * kind, const char * path) {
+    if (raw_type == -1) {
+        return;
+    }
+    if (raw_type < 0 || raw_type >= int32_t(GGML_TYPE_COUNT)) {
+        throw std::runtime_error(format("invalid %s=%d at layer %u in SANDRUNE_KV_POLICY '%s'", kind, raw_type, il, path));
+    }
+    const ggml_type t = (ggml_type) raw_type;
+    const char * name = ggml_type_name(t);
+    const size_t tsize = ggml_type_size(t);
+    const int64_t bsize = ggml_blck_size(t);
+    if (name == nullptr || tsize == 0 || bsize <= 0 || (head_dim % uint32_t(bsize)) != 0) {
+        throw std::runtime_error(format("unsupported %s=%d (block_size=%lld, head_dim=%u) at layer %u in SANDRUNE_KV_POLICY '%s'",
+            kind, raw_type, (long long) bsize, head_dim, il, path));
+    }
+}
+
+static void skv_validate_n_rot(int32_t n_rot, uint32_t head_dim, uint32_t il, const char * kind, const char * path) {
+    if (n_rot == -1 || n_rot == 0) {
+        return;
+    }
+    if (n_rot < 64 || (uint32_t(n_rot) & (uint32_t(n_rot) - 1u)) != 0u || (head_dim % uint32_t(n_rot)) != 0) {
+        throw std::runtime_error(format("invalid %s=%d at layer %u in SANDRUNE_KV_POLICY '%s'", kind, n_rot, il, path));
+    }
+}
+
+static skv_policy load_skv_policy(const char * path, const llama_hparams & hparams) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        throw std::runtime_error(format("failed to open SANDRUNE_KV_POLICY '%s'", path));
+    }
+    const auto file_size = f.tellg();
+    if (file_size < 16) {
+        throw std::runtime_error(format("SANDRUNE_KV_POLICY '%s' is too small", path));
+    }
+    f.seekg(0, std::ios::beg);
+
+    char magic[4] = {};
+    uint32_t version = 0;
+    uint32_t n_layer = 0;
+    uint32_t flags   = 0;
+    skv_read_exact(f, magic,   path, "magic");
+    skv_read_exact(f, version, path, "version");
+    skv_read_exact(f, n_layer, path, "n_layer");
+    skv_read_exact(f, flags,   path, "flags");
+
+    if (std::memcmp(magic, "SKVP", 4) != 0 || version != 1 || flags > 3) {
+        throw std::runtime_error(format("invalid SKVP header in SANDRUNE_KV_POLICY '%s'", path));
+    }
+    if (n_layer != hparams.n_layer_all) {
+        throw std::runtime_error(format(
+            "SANDRUNE_KV_POLICY '%s' n_layer mismatch: got %u, model has %u", path, n_layer, hparams.n_layer_all));
+    }
+
+    skv_policy pol;
+    pol.layers.resize(n_layer);
+
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        auto & lp = pol.layers[il];
+        skv_read_exact(f, lp.type_k,      path, "type_k");
+        skv_read_exact(f, lp.type_v,      path, "type_v");
+        skv_read_exact(f, lp.n_rot_k,     path, "n_rot_k");
+        skv_read_exact(f, lp.n_rot_v,     path, "n_rot_v");
+        skv_read_exact(f, lp.n_head_kv_k, path, "n_head_kv_k");
+        skv_read_exact(f, lp.head_dim_k,  path, "head_dim_k");
+        skv_read_exact(f, lp.n_head_kv_v, path, "n_head_kv_v");
+        skv_read_exact(f, lp.head_dim_v,  path, "head_dim_v");
+
+        if (!hparams.has_kv(il)) {
+            if (lp.type_k != -1 || lp.type_v != -1) {
+                if (lp.type_k < -1 || lp.type_k >= int32_t(GGML_TYPE_COUNT) ||
+                    lp.type_v < -1 || lp.type_v >= int32_t(GGML_TYPE_COUNT)) {
+                    throw std::runtime_error(format("invalid ggml_type at non-KV layer %u in SANDRUNE_KV_POLICY '%s'", il, path));
+                }
+            }
+            if (lp.n_rot_k < -1 || lp.n_rot_v < -1) {
+                throw std::runtime_error(format("invalid n_rot at non-KV layer %u in SANDRUNE_KV_POLICY '%s'", il, path));
+            }
+            if (lp.n_head_kv_k != 0 || lp.head_dim_k != 0 || lp.n_head_kv_v != 0 || lp.head_dim_v != 0) {
+                throw std::runtime_error(format("non-KV layer %u cannot specify equilibration scales in '%s'", il, path));
+            }
+            continue;
+        }
+
+        const uint32_t h_kv = hparams.n_head_kv(il);
+        const uint32_t h_q  = hparams.n_head(il);
+        const uint32_t dk   = hparams.n_embd_head_k(il);
+        const uint32_t dv   = hparams.n_embd_head_v(il);
+
+        skv_validate_layer_type(lp.type_k, dk, il, "type_k", path);
+        skv_validate_layer_type(lp.type_v, dv, il, "type_v", path);
+        skv_validate_n_rot(lp.n_rot_k, dk, il, "n_rot_k", path);
+        skv_validate_n_rot(lp.n_rot_v, dv, il, "n_rot_v", path);
+
+        if ((lp.n_head_kv_k != 0 || lp.head_dim_k != 0) &&
+            (lp.n_head_kv_k != h_kv || lp.head_dim_k != dk || h_q == 0 || (h_q % h_kv) != 0)) {
+            throw std::runtime_error(format("d_k shape mismatch at layer %u in SANDRUNE_KV_POLICY '%s'", il, path));
+        }
+        if ((lp.n_head_kv_v != 0 || lp.head_dim_v != 0) &&
+            (lp.n_head_kv_v != h_kv || lp.head_dim_v != dv || h_q == 0 || (h_q % h_kv) != 0)) {
+            throw std::runtime_error(format("d_v shape mismatch at layer %u in SANDRUNE_KV_POLICY '%s'", il, path));
+        }
+
+        skv_read_scales(f, lp.d_k, lp.n_head_kv_k, lp.head_dim_k, path, il, "d_k");
+        skv_read_scales(f, lp.d_v, lp.n_head_kv_v, lp.head_dim_v, path, il, "d_v");
+    }
+
+    if (f.tellg() != file_size) {
+        throw std::runtime_error(format("trailing bytes in SANDRUNE_KV_POLICY '%s'", path));
+    }
+
+    return pol;
+}
+
+// FIPS 180-4 SHA-256 for binding serialized KV state to per-layer geometry/equilibration policies
+struct skv_sha256_ctx {
+    uint32_t state[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    };
+    uint64_t bit_len = 0;
+    uint8_t  buf[64] = {};
+    size_t   buf_len = 0;
+
+    static inline uint32_t rotr(uint32_t x, uint32_t n) {
+        return (x >> n) | (x << (32u - n));
+    }
+
+    void compress(const uint8_t block[64]) {
+        static constexpr uint32_t K[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+        };
+        uint32_t w[64] = {};
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (uint32_t(block[i * 4 + 0]) << 24) |
+                   (uint32_t(block[i * 4 + 1]) << 16) |
+                   (uint32_t(block[i * 4 + 2]) << 8)  |
+                   uint32_t(block[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7u) ^ rotr(w[i - 15], 18u) ^ (w[i - 15] >> 3u);
+            const uint32_t s1 = rotr(w[i - 2], 17u) ^ rotr(w[i - 2], 19u)  ^ (w[i - 2] >> 10u);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1  = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
+            const uint32_t ch  = (e & f) ^ ((~e) & g);
+            const uint32_t t1  = h + S1 + ch + K[i] + w[i];
+            const uint32_t S0  = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2  = S0 + maj;
+            h = g;
+            g = f;
+            f = e;
+            e = d + t1;
+            d = c;
+            c = b;
+            b = a;
+            a = t1 + t2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    }
+
+    void update(const void * data, size_t len) {
+        const auto * p = reinterpret_cast<const uint8_t *>(data);
+        bit_len += uint64_t(len) * 8u;
+        while (len > 0) {
+            const size_t take = std::min(len, sizeof(buf) - buf_len);
+            std::memcpy(buf + buf_len, p, take);
+            buf_len += take;
+            p += take;
+            len -= take;
+            if (buf_len == sizeof(buf)) {
+                compress(buf);
+                buf_len = 0;
+            }
+        }
+    }
+
+    void update_u32_le(uint32_t v) {
+        const uint8_t b[4] = {
+            uint8_t(v & 0xffu),
+            uint8_t((v >> 8) & 0xffu),
+            uint8_t((v >> 16) & 0xffu),
+            uint8_t((v >> 24) & 0xffu),
+        };
+        update(b, sizeof(b));
+    }
+
+    void update_i32_le(int32_t v) {
+        uint32_t u = 0;
+        std::memcpy(&u, &v, sizeof(u));
+        update_u32_le(u);
+    }
+
+    void update_f32_le(float v) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        if (bits == 0x80000000u) {
+            bits = 0u;
+        }
+        update_u32_le(bits);
+    }
+
+    std::array<uint8_t, 32> final() {
+        buf[buf_len++] = 0x80u;
+        if (buf_len > 56) {
+            while (buf_len < 64) {
+                buf[buf_len++] = 0u;
+            }
+            compress(buf);
+            buf_len = 0;
+        }
+        while (buf_len < 56) {
+            buf[buf_len++] = 0u;
+        }
+        for (int i = 0; i < 8; ++i) {
+            buf[56 + i] = uint8_t((bit_len >> (56 - i * 8)) & 0xffu);
+        }
+        compress(buf);
+        std::array<uint8_t, 32> out = {};
+        for (int i = 0; i < 8; ++i) {
+            out[i * 4 + 0] = uint8_t((state[i] >> 24) & 0xffu);
+            out[i * 4 + 1] = uint8_t((state[i] >> 16) & 0xffu);
+            out[i * 4 + 2] = uint8_t((state[i] >> 8) & 0xffu);
+            out[i * 4 + 3] = uint8_t(state[i] & 0xffu);
+        }
+        return out;
+    }
+};
+
+} // namespace
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -100,6 +395,17 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const uint32_t n_layer = hparams.n_layer_all;
+
+    std::unique_ptr<skv_policy> policy;
+    if (!other && !is_indexer) {
+        const char * env_policy = getenv("SANDRUNE_KV_POLICY");
+        if (env_policy != nullptr && env_policy[0] != '\0') {
+            policy = std::make_unique<skv_policy>(load_skv_policy(env_policy, hparams));
+            LLAMA_LOG_INFO("%s: loaded SANDRUNE_KV_POLICY from '%s'\n", __func__, env_policy);
+        }
+    } else if (other && !other->equil_data.empty()) {
+        equil_data = other->equil_data;
+    }
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -230,8 +536,42 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        ggml_type layer_type_k = type_k;
+        ggml_type layer_type_v = type_v;
+        if (policy) {
+            const auto & lp = policy->layers[il];
+            if (lp.type_k >= 0) {
+                layer_type_k = (ggml_type) lp.type_k;
+            }
+            if (lp.type_v >= 0) {
+                layer_type_v = (ggml_type) lp.type_v;
+            }
+            if ((hparams.n_embd_head_k(il) % ggml_blck_size(layer_type_k)) != 0) {
+                throw std::runtime_error(format("incompatible per-layer K type %s for head_dim=%u at layer %u",
+                    ggml_type_name(layer_type_k), hparams.n_embd_head_k(il), il));
+            }
+            if (has_v && (hparams.n_embd_head_v(il) % ggml_blck_size(layer_type_v)) != 0) {
+                throw std::runtime_error(format("incompatible per-layer V type %s for head_dim=%u at layer %u",
+                    ggml_type_name(layer_type_v), hparams.n_embd_head_v(il), il));
+            }
+            if (v_trans && has_v && ggml_is_quantized(layer_type_v)) {
+                throw std::runtime_error(format("quantized V cache (%s) at layer %u in SANDRUNE_KV_POLICY requires flash attention (-fa 1)",
+                    ggml_type_name(layer_type_v), il));
+            }
+            if (!lp.d_k.empty() || !lp.d_v.empty()) {
+                layer_kv_equil eq;
+                eq.n_head_kv_k = lp.n_head_kv_k;
+                eq.head_dim_k  = lp.head_dim_k;
+                eq.d_k         = lp.d_k;
+                eq.n_head_kv_v = lp.n_head_kv_v;
+                eq.head_dim_v  = lp.head_dim_v;
+                eq.d_v         = lp.d_v;
+                equil_data.emplace(il, std::move(eq));
+            }
+        }
+
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, layer_type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, layer_type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -297,6 +637,11 @@ llama_kv_cache::llama_kv_cache(
 
         n_rot_k = other->n_rot_k;
         n_rot_v = other->n_rot_v;
+        equil_data = other->equil_data;
+        for (size_t i = 0; i < layers.size() && i < other->layers.size(); ++i) {
+            layers[i].n_rot_k = other->layers[i].n_rot_k;
+            layers[i].n_rot_v = other->layers[i].n_rot_v;
+        }
     } else {
         // two knobs turn the same thing off: the environment variable, for the whole process, and
         //   the model setting, for the contexts of one model - see llama_model_set_attn_rot
@@ -308,49 +653,55 @@ llama_kv_cache::llama_kv_cache(
                     model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
         }
 
-        bool attn_rot_k =
-            !attn_rot_disable &&
-            n_embd_head_k_all > 0 &&
-            ggml_is_quantized(type_k) &&
-            hparams.n_embd_head_k() % 64 == 0;
+        if (!attn_rot_disable) {
+            for (auto & layer : layers) {
+                const uint32_t il = layer.il;
+                const skv_layer_policy * lp = policy ? &policy->layers[il] : nullptr;
 
-        // always create Hadamard rotation tensors for lightning indexer keys
-        if (model.lid_k_hdmd() && hparams.n_embd_head_k_full == hparams.indexer_head_size) {
-            attn_rot_k = true;
-        }
+                const bool lid_rot = model.lid_k_hdmd() && hparams.n_embd_head_k_full == hparams.indexer_head_size;
+                if (lp && lp->n_rot_k >= 0) {
+                    layer.n_rot_k = uint32_t(lp->n_rot_k);
+                } else if (n_embd_head_k_all > 0 && hparams.n_embd_head_k(il) % 64 == 0 &&
+                           (ggml_is_quantized(layer.k->type) || lid_rot)) {
+                    uint32_t r = 64;
+                    // TODO: investigate if using the smallest rotation matrix is beneficial also for K (similar as for V)
+                    // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4141323088
+                    while (n_embd_head_k_all % (2 * r) == 0) {
+                        r *= 2;
+                    }
+                    layer.n_rot_k = r;
+                }
 
-        const bool attn_rot_v =
-            !attn_rot_disable &&
-            n_embd_head_v_all > 0 &&
-            ggml_is_quantized(type_v) &&
-            hparams.n_embd_head_v() % 64 == 0;
+                if (layer.v) {
+                    if (lp && lp->n_rot_v >= 0) {
+                        layer.n_rot_v = uint32_t(lp->n_rot_v);
+                    } else if (n_embd_head_v_all > 0 && hparams.n_embd_head_v(il) % 64 == 0 &&
+                               ggml_is_quantized(layer.v->type)) {
+                        // using smaller rotation matrices for V seems beneficial
+                        // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4146397570
+                        layer.n_rot_v = 64;
+                    }
+                }
 
-        if (attn_rot_k) {
-            n_rot_k = 64;
-
-            // TODO: investigate if using the smallest rotation matrix is beneficial also for K (similar as for V)
-            // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4141323088
-            while (n_embd_head_k_all % (2*n_rot_k) == 0) {
-                n_rot_k *= 2;
+                n_rot_k = std::max(n_rot_k, layer.n_rot_k);
+                n_rot_v = std::max(n_rot_v, layer.n_rot_v);
             }
-        }
-        if (attn_rot_v) {
-            n_rot_v = 64;
-            // using smaller rotation matrices for V seems beneficial
-            // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4146397570
-            //while (hparams.n_embd_head_v() % (2*n_rot_v) == 0) {
-            //    n_rot_v *= 2;
-            //}
         }
     }
 
     LLAMA_LOG_INFO("%s: n_rot_k = %u, n_embd_head_k_all = %d\n", __func__, n_rot_k, n_embd_head_k_all);
-    LLAMA_LOG_INFO("%s: n_rot_v = %u, n_embd_head_k_all = %d\n", __func__, n_rot_v, n_embd_head_v_all);
+    LLAMA_LOG_INFO("%s: n_rot_v = %u, n_embd_head_v_all = %d\n", __func__, n_rot_v, n_embd_head_v_all);
+    if (!equil_data.empty() || policy) {
+        LLAMA_LOG_INFO("%s: active per-layer equilibration entries = %zu\n", __func__, equil_data.size());
+    }
 
-    // pre-compute the haramard matrices and keep them in host memory
-    if (n_rot_k || n_rot_v) {
-        for (int64_t n = 64; n <= std::max(n_embd_head_k_all, n_embd_head_v_all); n *= 2) {
-            attn_rot_hadamard[n] = std::vector<float>(n*n);
+    // pre-compute the hadamard matrices for every active rotation size and keep them in host memory
+    for (const auto & layer : layers) {
+        for (uint32_t n : { layer.n_rot_k, layer.n_rot_v }) {
+            if (n == 0 || attn_rot_hadamard.count(n)) {
+                continue;
+            }
+            attn_rot_hadamard[n] = std::vector<float>(size_t(n) * size_t(n));
 
             ggml_init_params params = {
                 /* .mem_size   = */ 1*ggml_tensor_overhead(),
@@ -368,38 +719,111 @@ llama_kv_cache::llama_kv_cache(
     }
 
     init_rotation(name_tag);
+    state_policy_fp = compute_state_policy_fingerprint();
 
     const char * LLAMA_KV_CACHE_DEBUG = getenv("LLAMA_KV_CACHE_DEBUG");
     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
 }
 
+std::array<uint8_t, 32> llama_kv_cache::compute_state_policy_fingerprint() const {
+    skv_sha256_ctx ctx;
+    static constexpr char k_domain[] = "SANDRUNE_KV_STATE_POLICY_V1";
+    ctx.update(k_domain, sizeof(k_domain));
+    ctx.update_u32_le(uint32_t(layers.size()));
+    for (const auto & layer : layers) {
+        ctx.update_u32_le(layer.il);
+        ctx.update_i32_le(layer.k ? int32_t(layer.k->type) : int32_t(-1));
+        ctx.update_i32_le(layer.v ? int32_t(layer.v->type) : int32_t(-1));
+        ctx.update_u32_le(layer.n_rot_k);
+        ctx.update_u32_le(layer.n_rot_v);
+        const auto eq_it = equil_data.find(layer.il);
+        if (eq_it == equil_data.end()) {
+            ctx.update_u32_le(0u);
+            ctx.update_u32_le(0u);
+            ctx.update_u32_le(0u);
+            ctx.update_u32_le(0u);
+            ctx.update_u32_le(0u);
+            ctx.update_u32_le(0u);
+        } else {
+            const auto & eq = eq_it->second;
+            ctx.update_u32_le(eq.n_head_kv_k);
+            ctx.update_u32_le(eq.head_dim_k);
+            ctx.update_u32_le(uint32_t(eq.d_k.size()));
+            for (float s : eq.d_k) {
+                ctx.update_f32_le(s);
+            }
+            ctx.update_u32_le(eq.n_head_kv_v);
+            ctx.update_u32_le(eq.head_dim_v);
+            ctx.update_u32_le(uint32_t(eq.d_v.size()));
+            for (float s : eq.d_v) {
+                ctx.update_f32_le(s);
+            }
+        }
+    }
+    return ctx.final();
+}
+
 void llama_kv_cache::init_rotation(const char * name_tag) {
-    if (!(n_rot_k || n_rot_v) || layers.empty()) {
+    if (layers.empty()) {
+        return;
+    }
+
+    const bool has_any = std::any_of(layers.begin(), layers.end(), [&](const kv_layer & l) {
+        return l.n_rot_k != 0 || l.n_rot_v != 0 || equil_data.count(l.il) != 0;
+    });
+    if (!has_any) {
         return;
     }
 
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
+    auto ensure_ctx = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto & ctx = ctx_map[buft];
+        if (!ctx) {
+            ggml_init_params params = { 7*layers.size()*ggml_tensor_overhead(), nullptr, true };
+            ctx.reset(ggml_init(params));
+            if (!ctx) {
+                throw std::runtime_error("failed to create ggml context for rotation matrices");
+            }
+        }
+        return ctx.get();
+    };
+
     for (auto & layer : layers) {
         for (bool is_k : { true, false }) {
-            const uint32_t n_rot = is_k ? n_rot_k : n_rot_v;
+            const uint32_t n_rot = is_k ? layer.n_rot_k : layer.n_rot_v;
             auto * cache = is_k ? layer.k : layer.v;
             if (!n_rot || !cache) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
-            auto & ctx = ctx_map[buft];
-            if (!ctx) {
-                ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
-                ctx.reset(ggml_init(params));
-                if (!ctx) {
-                    throw std::runtime_error("failed to create ggml context for rotation matrices");
-                }
-            }
-
-            auto * rot = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_rot, n_rot);
+            ggml_context * ctx = ensure_ctx(ggml_backend_buffer_get_type(cache->buffer));
+            auto * rot = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rot, n_rot);
             ggml_format_name(rot, "cache_%s%s_rot_l%d", name_tag, is_k ? "k" : "v", layer.il);
             (is_k ? layer.k_rot : layer.v_rot) = rot;
+        }
+
+        const auto eq_it = equil_data.find(layer.il);
+        if (eq_it == equil_data.end()) {
+            continue;
+        }
+        const auto & eq = eq_it->second;
+        const uint32_t n_head_q = hparams.n_head(layer.il);
+
+        if (layer.k && !eq.d_k.empty()) {
+            ggml_context * ctx = ensure_ctx(ggml_backend_buffer_get_type(layer.k->buffer));
+            layer.q_equil     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, eq.head_dim_k, n_head_q);
+            layer.k_equil_inv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, eq.head_dim_k, eq.n_head_kv_k);
+            layer.k_equil     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, eq.head_dim_k, eq.n_head_kv_k);
+            ggml_format_name(layer.q_equil,     "cache_%sq_eq_l%d",     name_tag, layer.il);
+            ggml_format_name(layer.k_equil_inv, "cache_%sk_eq_inv_l%d", name_tag, layer.il);
+            ggml_format_name(layer.k_equil,     "cache_%sk_eq_l%d",     name_tag, layer.il);
+        }
+        if (layer.v && !eq.d_v.empty()) {
+            ggml_context * ctx = ensure_ctx(ggml_backend_buffer_get_type(layer.v->buffer));
+            layer.v_equil_inv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, eq.head_dim_v, eq.n_head_kv_v);
+            layer.o_equil     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, int64_t(eq.head_dim_v) * int64_t(n_head_q));
+            ggml_format_name(layer.v_equil_inv, "cache_%sv_eq_inv_l%d", name_tag, layer.il);
+            ggml_format_name(layer.o_equil,     "cache_%so_eq_l%d",     name_tag, layer.il);
         }
     }
 
@@ -416,6 +840,46 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 if (t) {
                     ggml_backend_tensor_set(t, attn_rot_hadamard.at(t->ne[0]).data(), 0, ggml_nbytes(t));
                 }
+            }
+            const auto eq_it = equil_data.find(layer.il);
+            if (eq_it == equil_data.end()) {
+                continue;
+            }
+            const auto & eq = eq_it->second;
+            const uint32_t n_head_q = hparams.n_head(layer.il);
+
+            if (layer.q_equil && layer.k_equil_inv && layer.k_equil && !eq.d_k.empty()) {
+                const uint32_t gqa_k = n_head_q / eq.n_head_kv_k;
+                std::vector<float> q_buf(size_t(n_head_q) * size_t(eq.head_dim_k));
+                std::vector<float> k_inv_buf(eq.d_k.size());
+                for (uint32_t hq = 0; hq < n_head_q; ++hq) {
+                    const uint32_t hkv = hq / gqa_k;
+                    std::memcpy(&q_buf[size_t(hq) * eq.head_dim_k],
+                                &eq.d_k[size_t(hkv) * eq.head_dim_k],
+                                size_t(eq.head_dim_k) * sizeof(float));
+                }
+                for (size_t i = 0; i < eq.d_k.size(); ++i) {
+                    k_inv_buf[i] = 1.0f / eq.d_k[i];
+                }
+                ggml_backend_tensor_set(layer.q_equil,     q_buf.data(),     0, ggml_nbytes(layer.q_equil));
+                ggml_backend_tensor_set(layer.k_equil_inv, k_inv_buf.data(), 0, ggml_nbytes(layer.k_equil_inv));
+                ggml_backend_tensor_set(layer.k_equil,     eq.d_k.data(),    0, ggml_nbytes(layer.k_equil));
+            }
+            if (layer.v_equil_inv && layer.o_equil && !eq.d_v.empty()) {
+                const uint32_t gqa_v = n_head_q / eq.n_head_kv_v;
+                std::vector<float> v_inv_buf(eq.d_v.size());
+                std::vector<float> o_buf(size_t(n_head_q) * size_t(eq.head_dim_v));
+                for (size_t i = 0; i < eq.d_v.size(); ++i) {
+                    v_inv_buf[i] = 1.0f / eq.d_v[i];
+                }
+                for (uint32_t hq = 0; hq < n_head_q; ++hq) {
+                    const uint32_t hkv = hq / gqa_v;
+                    std::memcpy(&o_buf[size_t(hq) * eq.head_dim_v],
+                                &eq.d_v[size_t(hkv) * eq.head_dim_v],
+                                size_t(eq.head_dim_v) * sizeof(float));
+                }
+                ggml_backend_tensor_set(layer.v_equil_inv, v_inv_buf.data(), 0, ggml_nbytes(layer.v_equil_inv));
+                ggml_backend_tensor_set(layer.o_equil,     o_buf.data(),     0, ggml_nbytes(layer.o_equil));
             }
         }
     }
@@ -1475,21 +1939,19 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 }
 
 ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
-    if (!ggml_needs_scale(type_k())) {
+    const int32_t ikv = map_layer_ids.at(il);
+    if (!ggml_needs_scale(layers[ikv].k->type)) {
         return nullptr;
     }
-
-    const int32_t ikv = map_layer_ids.at(il);
 
     return layers[ikv].k_scale;
 }
 
 ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
-    if (!ggml_needs_scale(type_v())) {
+    const int32_t ikv = map_layer_ids.at(il);
+    if (!layers[ikv].v || !ggml_needs_scale(layers[ikv].v->type)) {
         return nullptr;
     }
-
-    const int32_t ikv = map_layer_ids.at(il);
 
     return layers[ikv].v_scale;
 }
@@ -1613,20 +2075,40 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
     return v_idxs;
 }
 
-std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
-    std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
+template <typename Getter>
+static std::vector<ggml_tensor *> kv_collect_layer_tensors(
+        uint32_t n_layer_all,
+        const std::unordered_map<int32_t, int32_t> & map_layer_ids,
+        Getter && getter) {
+    std::vector<ggml_tensor *> res(n_layer_all, nullptr);
     for (const auto & [il, idx] : map_layer_ids) {
-        res[il] = layers[idx].k_rot;
+        res[il] = getter(idx);
     }
     return res;
 }
 
+std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
+    return kv_collect_layer_tensors(hparams.n_layer_all, map_layer_ids, [&](int32_t idx) { return layers[idx].k_rot; });
+}
+
 std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
-    std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
-    for (const auto & [il, idx] : map_layer_ids) {
-        res[il] = layers[idx].v_rot;
-    }
-    return res;
+    return kv_collect_layer_tensors(hparams.n_layer_all, map_layer_ids, [&](int32_t idx) { return layers[idx].v_rot; });
+}
+
+std::vector<ggml_tensor *> llama_kv_cache::get_q_equil() const {
+    return kv_collect_layer_tensors(hparams.n_layer_all, map_layer_ids, [&](int32_t idx) { return layers[idx].q_equil; });
+}
+
+std::vector<ggml_tensor *> llama_kv_cache::get_k_equil_inv() const {
+    return kv_collect_layer_tensors(hparams.n_layer_all, map_layer_ids, [&](int32_t idx) { return layers[idx].k_equil_inv; });
+}
+
+std::vector<ggml_tensor *> llama_kv_cache::get_v_equil_inv() const {
+    return kv_collect_layer_tensors(hparams.n_layer_all, map_layer_ids, [&](int32_t idx) { return layers[idx].v_equil_inv; });
+}
+
+std::vector<ggml_tensor *> llama_kv_cache::get_o_equil() const {
+    return kv_collect_layer_tensors(hparams.n_layer_all, map_layer_ids, [&](int32_t idx) { return layers[idx].o_equil; });
 }
 
 void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
@@ -2251,6 +2733,8 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
                 ggml_tensor * k,
                 ggml_tensor * shift,
                 ggml_tensor * rot,
+                ggml_tensor * k_equil,
+                ggml_tensor * k_equil_inv,
                    uint32_t   il) const {
     const llama_rope_params rp = is_indexer ? model.get_rope_params_indexer(cparams, il) : model.get_rope_params(cparams, il);
 
@@ -2267,7 +2751,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
     const int64_t n_embd_head_k = hparams.n_embd_head_k(il);
     const int64_t n_cells       = ggml_nelements(k)/n_embd_k_gqa;
 
-    if (!ggml_is_quantized(k->type) && !ggml_needs_scale(k->type) && !rot && !rp.k_norm) {
+    if (!ggml_is_quantized(k->type) && !ggml_needs_scale(k->type) && !rot && !k_equil && !rp.k_norm) {
         // we rotate only the n_rot dimensions
         ggml_tensor * k_rope =
             ggml_view_3d(ctx, k,
@@ -2284,9 +2768,12 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
     // convert to f32 -> RoPE -> convert back, on whole rows as a head is not always a multiple of the block size
     ggml_tensor * tmp = ggml_reshape_3d(ctx, ggml_cast(ctx, k, GGML_TYPE_F32), n_embd_head_k, n_head_kv, n_cells);
 
-    // rotate back
+    // rotate back and un-equilibrate before RoPE
     if (rot) {
         tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+    }
+    if (k_equil) {
+        tmp = ggml_mul(ctx, tmp, k_equil);
     }
 
     // the RMS norm commutes with RoPE, but the weight does not
@@ -2305,7 +2792,10 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
         tmp = ggml_mul(ctx, tmp, rp.k_norm);
     }
 
-    // rotate fwd
+    // re-equilibrate and rotate fwd
+    if (k_equil_inv) {
+        tmp = ggml_mul(ctx, tmp, k_equil_inv);
+    }
     if (rot) {
         tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
     }
@@ -2354,7 +2844,7 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
             continue;
         }
 
-        ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, il);
+        ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, layer.k_equil, layer.k_equil_inv, il);
 
         ggml_build_forward_expand(gf, cur);
     }
@@ -2557,6 +3047,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     io.write(&n_layer, sizeof(n_layer));
     io.write(&n_rot_k, sizeof(n_rot_k));
     io.write(&n_rot_v, sizeof(n_rot_v));
+    io.write(state_policy_fp.data(), state_policy_fp.size());
 
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
@@ -2851,11 +3342,13 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     uint32_t n_layer;
     uint32_t n_rot_k_ref;
     uint32_t n_rot_v_ref;
+    std::array<uint8_t, 32> policy_fp_ref = {};
 
     io.read(&v_trans, sizeof(v_trans));
     io.read(&n_layer, sizeof(n_layer));
     io.read(&n_rot_k_ref, sizeof(n_rot_k_ref));
     io.read(&n_rot_v_ref, sizeof(n_rot_v_ref));
+    io.read(policy_fp_ref.data(), policy_fp_ref.size());
 
     if (n_layer != layers.size()) {
         LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, (uint32_t) layers.size());
@@ -2879,6 +3372,11 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
     if (n_rot_v_ref != n_rot_v) {
         LLAMA_LOG_ERROR("%s: incompatible value rotation (%u instead of %u)\n", __func__, n_rot_v_ref, n_rot_v);
+        return false;
+    }
+
+    if (policy_fp_ref != state_policy_fp) {
+        LLAMA_LOG_ERROR("%s: incompatible KV cache policy/equilibration fingerprint\n", __func__);
         return false;
     }
 
@@ -3237,6 +3735,22 @@ std::vector<ggml_tensor *> llama_kv_cache_context::get_k_rot() const {
 
 std::vector<ggml_tensor *> llama_kv_cache_context::get_v_rot() const {
     return kv->get_v_rot();
+}
+
+std::vector<ggml_tensor *> llama_kv_cache_context::get_q_equil() const {
+    return kv->get_q_equil();
+}
+
+std::vector<ggml_tensor *> llama_kv_cache_context::get_k_equil_inv() const {
+    return kv->get_k_equil_inv();
+}
+
+std::vector<ggml_tensor *> llama_kv_cache_context::get_v_equil_inv() const {
+    return kv->get_v_equil_inv();
+}
+
+std::vector<ggml_tensor *> llama_kv_cache_context::get_o_equil() const {
+    return kv->get_o_equil();
 }
 
 void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {

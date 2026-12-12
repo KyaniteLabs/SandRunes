@@ -1,0 +1,20 @@
+{
+  "calib_file": "corpora/m3_calib_corpus.txt",
+  "calib_bytes": 63800,
+  "calib_sha256": "fe28dc65954867113ff5e29e7ca8ed504f9eb764973f3e490aa842832f30a7d2",
+  "calib_tokens_approx": 14818,
+  "calib_split": {
+    "wikitext_train_tokens": 6234,
+    "codeparrot_even_tokens": 8584
+  },
+  "eval_file": "corpora/m3_eval_corpus.txt",
+  "eval_bytes": 67640,
+  "eval_sha256": "a4501786cbf43803e4f5127b88fab2123186ec3f75896f6fcc7bbb01bfa28874",
+  "eval_tokens_approx": 17441,
+  "eval_split": {
+    "wikitext_test_post8192_tokens": 8285,
+    "codeparrot_odd_post8192_tokens": 9156
+  },
+  "shingle_128_overlap": 0,
+  "doc_hash_overlap": 0
+}

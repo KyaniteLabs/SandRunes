@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sandrune M3 Phase 1 Wide Confirmation -- Geometric vs Rotated KV</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    background: transparent;
+    color: var(--foreground, #1f2328);
+    font-family: var(--font-sans, ui-sans-serif, system-ui, -apple-system, sans-serif);
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  .wrap { width: 100%; position: relative; }
+  .head { margin-bottom: 10px; }
+  .eyebrow {
+    font-family: var(--font-mono, ui-monospace, Menlo, monospace);
+    font-size: 10.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted-foreground, #6e7781);
+    margin-bottom: 3px;
+  }
+  h1 {
+    font-size: 15.5px;
+    font-weight: 600;
+    line-height: 1.25;
+    color: var(--foreground, #1f2328);
+    margin-bottom: 3px;
+  }
+  .sub {
+    font-size: 11.5px;
+    color: var(--muted-foreground, #6e7781);
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px 14px;
+    font-size: 11px;
+    color: var(--muted-foreground, #6e7781);
+    margin-bottom: 10px;
+  }
+  .leg-item { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; flex-shrink: 0; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 18px;
+    margin-bottom: 10px;
+  }
+  @media (max-width: 600px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+  figure { margin: 0; }
+  figcaption {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--foreground, #1f2328);
+    margin-bottom: 4px;
+  }
+  figcaption span {
+    font-weight: 400;
+    color: var(--muted-foreground, #6e7781);
+  }
+  svg { width: 100%; display: block; overflow: visible; }
+  svg text {
+    font-family: var(--font-sans, ui-sans-serif, system-ui, -apple-system, sans-serif);
+    font-size: 10px;
+    fill: var(--foreground, #1f2328);
+  }
+  svg .muted { fill: var(--muted-foreground, #6e7781); font-size: 9.5px; }
+  svg .num {
+    font-family: var(--font-mono, ui-monospace, Menlo, monospace);
+    font-size: 9.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  svg .axis { stroke: var(--border, #8c959f); stroke-width: 1; }
+  svg .ref { stroke: var(--border, #8c959f); stroke-width: 1; stroke-dasharray: 2.5 2.5; opacity: 0.7; }
+  .sep { border-top: 1px solid var(--border, #8c959f); opacity: 0.35; margin: 8px 0 10px; }
+  .prov {
+    font-size: 10.5px;
+    color: var(--muted-foreground, #6e7781);
+    margin-top: 4px;
+  }
+  .prov code {
+    font-family: var(--font-mono, ui-monospace, Menlo, monospace);
+    font-size: 10px;
+  }
+  .sr-clip {
+    position: relative;
+    width: 100%;
+    height: 0;
+    overflow: hidden;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="head">
+    <p class="eyebrow">Sandrune M3 Phase 1 Disjoint Confirmation &middot; NVIDIA L4 &middot; Calib/Seq Overlap = 0</p>
+    <h1>Equilibrated Rotated KV + Selective Geometry beat baselines across Qwen3-4B (8K) &amp; LFM3-1.7B (16K)</h1>
+    <p class="sub">Zero-baseline KLD (nats, lower is better) across held-out prose, code, and retrieval strata; analytical FA decode speedup vs Q4_0 below.</p>
+  </header>
+
+  <div class="legend" aria-label="Legend">
+    <span class="leg-item"><span class="swatch" style="background: var(--chart-1, #2f6b4f);"></span>Equilibrated / Selective Winner</span>
+    <span class="leg-item"><span class="swatch" style="background: var(--chart-3, #0e7490);"></span>Equilibrated 4D D4-2b (2.125 bpb)</span>
+    <span class="leg-item"><span class="swatch" style="background: var(--chart-2, #34557f);"></span>Existing Sandrune Rotated KV Baseline</span>
+    <span class="leg-item"><span class="swatch" style="background: var(--destructive, #c2410c);"></span>Collapsed Sub-4b / ALU-Limited</span>
+  </div>
+
+  <div class="grid">
+    <!-- Panel 1: Qwen3-4B @ 8,192 ctx. Label [0,128], Bar [132,258] width=126 -> 52.5 px/nat (max=2.40), Text [258..340] -->
+    <figure>
+      <figcaption>Qwen3-4B at 8,192 ctx <span>&middot; 9 windows, 0&ndash;2.40 nats (NIAH/10)</span></figcaption>
+      <svg viewBox="0 0 340 232" style="height:232px" role="img" aria-label="Qwen3-4B 8192 context KLD comparison across 4.5, 3.5, and 2.5 bpb tiers">
+        <line x1="132" y1="6" x2="132" y2="206" class="axis"/>
+
+        <text x="0" y="16">Equil Rot IQ4 (4.50b)</text>
+        <rect x="132" y="7" width="1.0" height="10.5" rx="1.5" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="137" y="16" class="num">0.0181 (10/10)</text>
+
+        <text x="0" y="33">Asym IQ4+Sph3 (3.81b)</text>
+        <rect x="132" y="24" width="1.4" height="10.5" rx="1.5" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="137" y="33" class="num">0.0271 (10/10)</text>
+
+        <text x="0" y="50">Rot Q4_0 base (4.50b)</text>
+        <rect x="132" y="41" width="3.1" height="10.5" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="139" y="50" class="num">0.0587 (10/10)</text>
+
+        <text x="0" y="67">Sel Safe IQ4+Sph (3.47b)</text>
+        <rect x="132" y="58" width="3.4" height="10.5" rx="1.5" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="139" y="67" class="num">0.0645 (10/10)</text>
+
+        <text x="0" y="84">Rot IQ4 base (4.50b)</text>
+        <rect x="132" y="75" width="4.6" height="10.5" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="141" y="84" class="num">0.0877 (10/10)</text>
+
+        <text x="0" y="101">Equil RHT LL3 (3.50b)</text>
+        <rect x="132" y="92" width="5.1" height="10.5" rx="1.5" fill="var(--chart-1, #2f6b4f)" opacity="0.78"/>
+        <text x="141" y="101" class="num">0.0979 (10/10)</text>
+
+        <text x="0" y="118">Equil Sph-3b (3.13b)</text>
+        <rect x="132" y="109" width="7.0" height="10.5" rx="1.5" fill="var(--chart-1, #2f6b4f)" opacity="0.78"/>
+        <text x="143" y="118" class="num">0.1325 (10/10)</text>
+
+        <text x="0" y="135">Rot U3 base (3.50b)</text>
+        <rect x="132" y="126" width="18.8" height="10.5" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="155" y="135" class="num">0.3574 (10/10)</text>
+
+        <text x="0" y="152">Equil D4-2b (2.13b)</text>
+        <rect x="132" y="143" width="29.5" height="10.5" rx="1.5" fill="var(--chart-3, #0e7490)"/>
+        <text x="166" y="152" class="num">0.5628</text>
+
+        <text x="0" y="169">Rot LL3 base (3.50b)</text>
+        <rect x="132" y="160" width="42.6" height="10.5" rx="1.5" fill="var(--destructive, #c2410c)"/>
+        <text x="179" y="169" class="num">0.8105 (4/10)</text>
+
+        <text x="0" y="186">Equil Sph-2b (2.13b)</text>
+        <rect x="132" y="177" width="57.6" height="10.5" rx="1.5" fill="var(--chart-1, #2f6b4f)" opacity="0.55"/>
+        <text x="194" y="186" class="num">1.0964</text>
+
+        <text x="0" y="203">Rot LL2 base (2.50b)</text>
+        <rect x="132" y="194" width="121.7" height="10.5" rx="1.5" fill="var(--destructive, #c2410c)"/>
+        <text x="258" y="203" class="num">2.3173 (0/10)</text>
+
+        <line x1="132" y1="210" x2="258" y2="210" class="axis"/>
+        <text x="132" y="224" text-anchor="middle" class="muted num">0</text>
+        <text x="195" y="224" text-anchor="middle" class="muted num">1.20</text>
+        <text x="258" y="224" text-anchor="middle" class="muted num">2.40 nats</text>
+      </svg>
+    </figure>
+
+    <!-- Panel 2: LFM3-1.7B @ 16,384 ctx. Label [0,128], Bar [132,258] width=126 -> 300.0 px/nat (max=0.42), Text [256..340] -->
+    <figure>
+      <figcaption>LFM3-1.7B at 16,384 ctx <span>&middot; 9 windows, 0&ndash;0.42 nats (8K NIAH)</span></figcaption>
+      <svg viewBox="0 0 340 232" style="height:232px" role="img" aria-label="LFM3-1.7B 16384 context KLD comparison across 4.5, 3.5, and 2.5 bpb tiers">
+        <line x1="132" y1="6" x2="132" y2="206" class="axis"/>
+
+        <text x="0" y="16">Equil-RC IQ4 (4.50b)</text>
+        <rect x="132" y="7" width="7.8" height="10.5" rx="1.5" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="144" y="16" class="num">0.0261 (8/10)</text>
+
+        <text x="0" y="33">Rot IQ4 base (4.50b)</text>
+        <rect x="132" y="24" width="7.9" height="10.5" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="144" y="33" class="num">0.0263 (8/10)</text>
+
+        <text x="0" y="50">Rot Q4_0 base (4.50b)</text>
+        <rect x="132" y="41" width="10.9" height="10.5" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="147" y="50" class="num">0.0364 (8/10)</text>
+
+        <text x="0" y="67">Equil Sph-4b (4.13b)</text>
+        <rect x="132" y="58" width="18.0" height="10.5" rx="1.5" fill="var(--chart-1, #2f6b4f)" opacity="0.65"/>
+        <text x="154" y="67" class="num">0.0601 (8/10)</text>
+
+        <text x="0" y="84">Sel Surgical (3.47b)</text>
+        <rect x="132" y="75" width="20.9" height="10.5" rx="1.5" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="157" y="84" class="num">0.0696 (8/10)</text>
+
+        <text x="0" y="101">Sel Safe IQ4+Sph (3.45b)</text>
+        <rect x="132" y="92" width="21.2" height="10.5" rx="1.5" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="157" y="101" class="num">0.0707 (9/10)</text>
+
+        <text x="0" y="118">Equil Rot LL3 (3.50b)</text>
+        <rect x="132" y="109" width="31.3" height="10.5" rx="1.5" fill="var(--chart-1, #2f6b4f)" opacity="0.78"/>
+        <text x="167" y="118" class="num">0.1043 (8/10)</text>
+
+        <text x="0" y="135">Rot LL3 base (3.50b)</text>
+        <rect x="132" y="126" width="34.4" height="10.5" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="170" y="135" class="num">0.1145 (8/10)</text>
+
+        <text x="0" y="152">Rot U3 base (3.50b)</text>
+        <rect x="132" y="143" width="37.7" height="10.5" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="174" y="152" class="num">0.1257 (8/10)</text>
+
+        <text x="0" y="169">Equil Sph-3b (3.13b)</text>
+        <rect x="132" y="160" width="40.7" height="10.5" rx="1.5" fill="var(--chart-1, #2f6b4f)" opacity="0.65"/>
+        <text x="177" y="169" class="num">0.1355 (9/10)</text>
+
+        <text x="0" y="186">Equil D4-2b (2.13b)</text>
+        <rect x="132" y="177" width="102.2" height="10.5" rx="1.5" fill="var(--chart-3, #0e7490)"/>
+        <text x="238" y="186" class="num">0.3406</text>
+
+        <text x="0" y="203">Rot LL2 base (2.50b)</text>
+        <rect x="132" y="194" width="120.2" height="10.5" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="256" y="203" class="num">0.4007 (8/10)</text>
+
+        <line x1="132" y1="210" x2="258" y2="210" class="axis"/>
+        <text x="132" y="224" text-anchor="middle" class="muted num">0</text>
+        <text x="195" y="224" text-anchor="middle" class="muted num">0.21</text>
+        <text x="258" y="224" text-anchor="middle" class="muted num">0.42 nats</text>
+      </svg>
+    </figure>
+  </div>
+
+  <div class="sep"></div>
+
+  <!-- Panel 3: Analytical Vulkan FA Decode Speedup across 5 GPUs. Scale 0..2.2x -> x in [168, 432] width=264 -> 120 px/x. 1.00x at x=288 -->
+  <figure>
+    <figcaption>Analytical Vulkan FlashAttention decode speedup vs Q4_0 <span>&middot; kv_len=8192, GQA=4 (pending compiled SPIR-V)</span></figcaption>
+    <svg viewBox="0 0 700 112" style="height:112px" role="img" aria-label="Analytical FlashAttention decode speedup relative to Q4_0 baseline across five GPUs">
+      <line x1="168" y1="6" x2="168" y2="84" class="axis"/>
+      <line x1="288" y1="6" x2="288" y2="86" class="ref"/>
+
+      <text x="0" y="19">Equil Rot IQ4_NL (4.50b, 0B LUT)</text>
+      <rect x="168" y="10" width="120.0" height="11" rx="1.5" fill="var(--chart-1, #2f6b4f)"/>
+      <text x="294" y="19" class="num">1.00x (M1/2060/L4/Arc) &middot; 0.975x Steam Deck</text>
+
+      <text x="0" y="38">Equil Sph-3b (3.13b, 16B LUT)</text>
+      <rect x="168" y="29" width="103.6" height="5" rx="1" fill="var(--destructive, #c2410c)"/>
+      <rect x="168" y="35" width="170.8" height="5" rx="1" fill="var(--chart-1, #2f6b4f)"/>
+      <text x="345" y="38" class="num">0.86x Deck / 0.93x M1 (ALU) &middot; 1.11x&ndash;1.42x Arc/2060/L4</text>
+
+      <text x="0" y="57">Equil D4-2b (2.13b, 1020B LUT)</text>
+      <rect x="168" y="48" width="122.6" height="5" rx="1" fill="var(--chart-3, #0e7490)"/>
+      <rect x="168" y="54" width="246.6" height="5" rx="1" fill="var(--chart-3, #0e7490)" opacity="0.65"/>
+      <text x="421" y="57" class="num">1.02x Deck / 1.21x M1 &middot; 1.45x&ndash;2.06x Arc/2060/L4</text>
+
+      <text x="0" y="76">Polar-3b [KILLED Type I]</text>
+      <rect x="168" y="67" width="22.4" height="9" rx="1.5" fill="var(--muted-foreground, #6e7781)" opacity="0.55"/>
+      <text x="196" y="76" class="num">0.19x M1 / 0.24x Deck / 0.71x L4 (36 trig ops/elem)</text>
+
+      <line x1="168" y1="88" x2="432" y2="88" class="axis"/>
+      <text x="168" y="102" text-anchor="middle" class="muted num">0</text>
+      <text x="288" y="102" text-anchor="middle" class="muted num">1.00x (Q4_0 ref)</text>
+      <text x="408" y="102" text-anchor="middle" class="muted num">2.00x</text>
+    </svg>
+  </figure>
+
+  <p class="prov">
+    Sources: <code>wide_v1/wide_results.json</code> (LFM3 4K/8K/16K, 0 audit issues), <code>wide_v1_qwen3/wide_results.json</code> (Qwen3 4K/8K, 0 audit issues), and <code>roofline_report.json</code>. Sph-3b &amp; D4-2b split bars show min (top) and peak L4 (bottom) GPU decode speedup; NIAH counts out of 10 needles.
+  </p>
+
+  <div class="sr-clip" aria-hidden="false">
+    <table>
+      <caption>Confirmed Wide Results (Qwen3 8K, LFM3 16K, and Roofline)</caption>
+      <thead>
+        <tr><th>Model</th><th>Ctx</th><th>Codec / Schedule</th><th>bpb</th><th>KLD mean</th><th>KLD p95</th><th>dPPL</th><th>NIAH</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Qwen3-4B</td><td>8192</td><td>equil_sandrune_rot_iq4_nl</td><td>4.500</td><td>0.01812</td><td>0.05785</td><td>+0.062</td><td>10/10</td></tr>
+        <tr><td>Qwen3-4B</td><td>8192</td><td>asym_k_eq_iq4_v_eq_sph3</td><td>3.8125</td><td>0.02707</td><td>0.09474</td><td>+0.097</td><td>10/10</td></tr>
+        <tr><td>Qwen3-4B</td><td>8192</td><td>sandrune_rot_q4_0</td><td>4.500</td><td>0.05868</td><td>0.21918</td><td>+0.187</td><td>10/10</td></tr>
+        <tr><td>Qwen3-4B</td><td>8192</td><td>selective_sens_safe_iq4_eq2_le3.5b</td><td>3.469</td><td>0.06445</td><td>0.24599</td><td>+0.209</td><td>10/10</td></tr>
+        <tr><td>Qwen3-4B</td><td>8192</td><td>sandrune_rot_iq4_nl</td><td>4.500</td><td>0.08773</td><td>0.35090</td><td>+0.097</td><td>10/10</td></tr>
+        <tr><td>Qwen3-4B</td><td>8192</td><td>equil_rht_ll3_qk32</td><td>3.500</td><td>0.09788</td><td>0.39394</td><td>+0.526</td><td>10/10</td></tr>
+        <tr><td>Qwen3-4B</td><td>8192</td><td>geom_equil_rht_sph_3b</td><td>3.125</td><td>0.13248</td><td>0.54425</td><td>+0.595</td><td>10/10</td></tr>
+        <tr><td>Qwen3-4B</td><td>8192</td><td>sandrune_rot_u3_qk32</td><td>3.500</td><td>0.35739</td><td>1.57275</td><td>+1.497</td><td>10/10</td></tr>
+        <tr><td>Qwen3-4B</td><td>8192</td><td>geom_equil_d4_2b</td><td>2.125</td><td>0.56275</td><td>2.46522</td><td>+3.381</td><td>-</td></tr>
+        <tr><td>Qwen3-4B</td><td>8192</td><td>sandrune_rot_ll3_qk32</td><td>3.500</td><td>0.81047</td><td>3.78709</td><td>+4.892</td><td>4/10</td></tr>
+        <tr><td>Qwen3-4B</td><td>8192</td><td>geom_equil_rht_sph_2b</td><td>2.125</td><td>1.09637</td><td>4.20509</td><td>+8.438</td><td>-</td></tr>
+        <tr><td>Qwen3-4B</td><td>8192</td><td>sandrune_rot_ll2_qk32</td><td>2.500</td><td>2.31727</td><td>7.93435</td><td>+37.442</td><td>0/10</td></tr>
+        <tr><td>LFM3-1.7B</td><td>16384</td><td>equil_rc_sandrune_rot_iq4_nl</td><td>4.500</td><td>0.02609</td><td>0.05636</td><td>+0.078</td><td>8/10 (8K)</td></tr>
+        <tr><td>LFM3-1.7B</td><td>16384</td><td>sandrune_rot_iq4_nl</td><td>4.500</td><td>0.02625</td><td>0.05977</td><td>+0.257</td><td>8/10 (8K)</td></tr>
+        <tr><td>LFM3-1.7B</td><td>16384</td><td>sandrune_rot_q4_0</td><td>4.500</td><td>0.03644</td><td>0.08031</td><td>+0.192</td><td>8/10 (8K)</td></tr>
+        <tr><td>LFM3-1.7B</td><td>16384</td><td>geom_equil_rht_sph_4b</td><td>4.125</td><td>0.06009</td><td>0.15595</td><td>+0.182</td><td>8/10 (8K)</td></tr>
+        <tr><td>LFM3-1.7B</td><td>16384</td><td>selective_surgical_top_le3.5b</td><td>3.471</td><td>0.06957</td><td>0.22547</td><td>+0.397</td><td>8/10 (8K)</td></tr>
+        <tr><td>LFM3-1.7B</td><td>16384</td><td>selective_sens_safe_iq4_eq2_le3.5b</td><td>3.446</td><td>0.07072</td><td>0.22121</td><td>+0.381</td><td>9/10 (8K)</td></tr>
+        <tr><td>LFM3-1.7B</td><td>16384</td><td>equil_sandrune_rot_ll3_qk32</td><td>3.500</td><td>0.10428</td><td>0.30406</td><td>+0.806</td><td>8/10 (8K)</td></tr>
+        <tr><td>LFM3-1.7B</td><td>16384</td><td>sandrune_rot_ll3_qk32</td><td>3.500</td><td>0.11454</td><td>0.32200</td><td>+0.477</td><td>8/10 (8K)</td></tr>
+        <tr><td>LFM3-1.7B</td><td>16384</td><td>sandrune_rot_u3_qk32</td><td>3.500</td><td>0.12571</td><td>0.36458</td><td>+0.687</td><td>8/10 (8K)</td></tr>
+        <tr><td>LFM3-1.7B</td><td>16384</td><td>geom_equil_rht_sph_3b</td><td>3.125</td><td>0.13551</td><td>0.40576</td><td>+0.236</td><td>9/10 (8K)</td></tr>
+        <tr><td>LFM3-1.7B</td><td>16384</td><td>geom_equil_d4_2b</td><td>2.125</td><td>0.34060</td><td>1.20006</td><td>+2.087</td><td>-</td></tr>
+        <tr><td>LFM3-1.7B</td><td>16384</td><td>sandrune_rot_ll2_qk32</td><td>2.500</td><td>0.40071</td><td>1.34346</td><td>+2.293</td><td>8/10 (8K)</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+</body>
+</html>

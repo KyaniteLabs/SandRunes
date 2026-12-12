@@ -260,6 +260,63 @@ struct block_q2_0_packed16
 #define DATA_A_QUANT_LEGACY
 #endif
 
+#define QUANT_K_SPH3_KV 128
+#define QUANT_R_SPH3_KV 1
+
+struct block_sph3_kv
+{
+    float16_t d;
+    uint8_t qs[QUANT_K_SPH3_KV / 4];
+    uint8_t qh[QUANT_K_SPH3_KV / 8];
+};
+
+struct block_sph3_kv_packed16
+{
+    float16_t d;
+    uint16_t qs[QUANT_K_SPH3_KV / 8];
+    uint16_t qh[QUANT_K_SPH3_KV / 16];
+};
+
+const float kvalues_sph3[8] = {
+    -0.188211977f, -0.117947802f, -0.0664424226f, -0.0215512309f,
+     0.0215512309f, 0.0664424226f,  0.117947802f,   0.188211977f
+};
+
+#if defined(DATA_A_SPH3_KV)
+#define QUANT_K QUANT_K_SPH3_KV
+#define QUANT_R QUANT_R_SPH3_KV
+#define QUANT_AUXF 1
+#define A_TYPE block_sph3_kv
+#define A_TYPE_PACKED16 block_sph3_kv_packed16
+#endif
+
+#define QUANT_K_SPH2_KV 128
+#define QUANT_R_SPH2_KV 1
+
+struct block_sph2_kv
+{
+    float16_t d;
+    uint8_t qs[QUANT_K_SPH2_KV / 4];
+};
+
+struct block_sph2_kv_packed16
+{
+    float16_t d;
+    uint16_t qs[QUANT_K_SPH2_KV / 8];
+};
+
+const float kvalues_sph2[4] = {
+    -0.133011907f, -0.0399770327f, 0.0399770327f, 0.133011907f
+};
+
+#if defined(DATA_A_SPH2_KV)
+#define QUANT_K QUANT_K_SPH2_KV
+#define QUANT_R QUANT_R_SPH2_KV
+#define QUANT_AUXF 1
+#define A_TYPE block_sph2_kv
+#define A_TYPE_PACKED16 block_sph2_kv_packed16
+#endif
+
 #define QUANT_K_Q8_1 32
 #define QUANT_R_Q8_1 1
 
