@@ -1368,8 +1368,15 @@ def _format_bench_on_label(
     if sys.platform == "darwin" and is_apple:
         drv_l = f"{vk.get('driver') or ''} {vk.get('driver_name') or ''}".lower()
         icd_l = str(env_map.get("VK_DRIVER_FILES") or env_map.get("VK_ICD_FILENAMES") or "").lower()
-        is_kk = ("kosmickrisp" in drv_l) or ("kosmickrisp" in icd_l)
-        is_mvk = ("moltenvk" in drv_l) or ("moltenvk" in icd_l)
+        if "kosmickrisp" in drv_l:
+            is_kk, is_mvk = True, False
+        elif "moltenvk" in drv_l:
+            is_kk, is_mvk = False, True
+        else:
+            has_kk = "kosmickrisp" in icd_l
+            has_mvk = "moltenvk" in icd_l
+            is_kk = has_kk and not has_mvk
+            is_mvk = has_mvk and not has_kk
         backend_lbl = "macOS KosmicKrisp Vulkan" if is_kk else ("macOS MoltenVK Vulkan" if is_mvk else "macOS Apple Vulkan")
         feats: list[str] = []
         push_disabled = _env_flag_nonzero(env_map, "SANDRUNE_DISABLE_PUSH_DESCRIPTORS")

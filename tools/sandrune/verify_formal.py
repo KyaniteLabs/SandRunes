@@ -624,6 +624,14 @@ def run_hypothesis_fuzz():
     assert cli.validate_device_arg(None) == "auto"
     null_sel_lbl = cli._format_bench_on_label({"device": "unknown", "driver": "unknown", "selected_id": None}, bench_env={}, cm_active=False)
     assert isinstance(null_sel_lbl, str) and "SANDRUNE ON" in null_sel_lbl
+    from unittest import mock as _mock
+    with _mock.patch.object(cli.sys, "platform", "darwin"):
+        mixed_mvk_lbl = cli._format_bench_on_label(
+            {"device": "Apple M4", "driver": "1.2", "driver_name": "MoltenVK", "selected_id": "Vulkan0", "push_descriptor": True},
+            bench_env={"VK_DRIVER_FILES": "MoltenVK_icd.json:libkosmickrisp_icd.json"},
+            cm_active=False,
+        )
+        assert mixed_mvk_lbl == "SANDRUNE ON (macOS MoltenVK Vulkan + cache)", mixed_mvk_lbl
 
     # 4.9 Vulkan apiVersion parser handles both "1.4.350" and "4206843 (1.3.251)" formats
     @settings(max_examples=100)
