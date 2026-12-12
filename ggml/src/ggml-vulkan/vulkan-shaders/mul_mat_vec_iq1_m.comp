@@ -83,22 +83,67 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
         }
     }
 #else
-    f16vec2 b00[NUM_COLS][2], b01[NUM_COLS][2], b10[NUM_COLS][2], b11[NUM_COLS][2];
-    float bsum[NUM_COLS][2];
-    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-        const uint base_b = (j * p.batch_stride_b + b_offset + y_idx) >> 2u;
+    if (NUM_COLS == 1u) {
+        f16vec2 b00[2], b01[2], b10[2], b11[2];
+        float bsum[2];
+        const uint base_b = (b_offset + y_idx) >> 2u;
         [[unroll]] for (uint l = 0; l < 2u; ++l) {
-            const vec4 bv0 = vec4(data_b_v4[base_b + 2u * l + 0u]);
-            const vec4 bv1 = vec4(data_b_v4[base_b + 2u * l + 1u]);
-            b00[j][l] = f16vec2(bv0.xy);
-            b01[j][l] = f16vec2(bv0.zw);
-            b10[j][l] = f16vec2(bv1.xy);
-            b11[j][l] = f16vec2(bv1.zw);
-            const vec4 s4 = bv0 + bv1;
-            bsum[j][l] = (s4.x + s4.y) + (s4.z + s4.w);
+            const B_TYPEV4 bv0 = data_b_v4[base_b + 2u * l + 0u];
+            const B_TYPEV4 bv1 = data_b_v4[base_b + 2u * l + 1u];
+            b00[l] = f16vec2(bv0.xy);
+            b01[l] = f16vec2(bv0.zw);
+            b10[l] = f16vec2(bv1.xy);
+            b11[l] = f16vec2(bv1.zw);
+            const vec4 s4 = vec4(bv0) + vec4(bv1);
+            bsum[l] = (s4.x + s4.y) + (s4.z + s4.w);
         }
+
+        uint ibi = a_offset + first_row * num_blocks_per_row + i;
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uint scales01 = data_a_packed32[ibi].scales[0];
+            const uint scales23 = data_a_packed32[ibi].scales[1];
+            const uint d_bits = ((scales01 >> 12u) & 0x000Fu)
+                              | ((scales01 >> 24u) & 0x00F0u)
+                              | ((scales23 >>  4u) & 0x0F00u)
+                              | ((scales23 >> 16u) & 0xF000u);
+            const float d = unpackHalf2x16(d_bits).x;
+            const uint sc_word = use_hi_sc_word ? scales23 : scales01;
+            const uint sc_u16  = use_hi_sc_u16 ? (sc_word >> 16u) : sc_word;
+            const uint sc_3b   = (sc_u16 >> sc_shift) & 7u;
+            const FLOAT_TYPE dl = FLOAT_TYPE(d * float(2u * sc_3b + 1u));
+            const uint qs16 = uint(data_a_packed16[ibi].qs[itid]);
+            const uint qh8  = uint(data_a[ibi].qh[itid]);
+            ibi += num_blocks_per_row;
+            const uint gidx0 = (qs16 & 0xFFu) | ((qh8 & 7u) << 8u);
+            const uint gidx1 = (qs16 >> 8u)   | ((qh8 & 0x70u) << 4u);
+            const uint g0 = uint(unpack16(iq_grid[IQ1S_GRID_OFFSET / 4 + (gidx0 >> 1u)])[gidx0 & 1u]);
+            const uint g1 = uint(unpack16(iq_grid[IQ1S_GRID_OFFSET / 4 + (gidx1 >> 1u)])[gidx1 & 1u]);
+
+            const f16vec4 w0_lo = sh_b2f[g0 & 0xFFu];
+            const f16vec4 w0_hi = sh_b2f[g0 >> 8u];
+            const f16vec4 w1_lo = sh_b2f[g1 & 0xFFu];
+            const f16vec4 w1_hi = sh_b2f[g1 >> 8u];
+
+            const float d0 = ((qh8 & 0x08u) != 0u) ? -IQ1M_DELTA : IQ1M_DELTA;
+            const float d1 = ((qh8 & 0x80u) != 0u) ? -IQ1M_DELTA : IQ1M_DELTA;
+
+            const f16vec2 acc = fma(b00[0], w0_lo.xy,
+                                fma(b01[0], w0_lo.zw,
+                                fma(b10[0], w0_hi.xy,
+                                fma(b11[0], w0_hi.zw,
+                                fma(b00[1], w1_lo.xy,
+                                fma(b01[1], w1_lo.zw,
+                                fma(b10[1], w1_hi.xy,
+                                    b11[1] * w1_hi.zw)))))));
+            const float sum16 = float(acc.x) + float(acc.y) + fma(d0, bsum[0], d1 * bsum[1]);
+            temp[0][n] = fma(dl, FLOAT_TYPE(sum16), temp[0][n]);
+        }
+        return;
     }
 
+    // Hoist compact per-row metadata once, then phase 8-weight B loads to halve live registers.
+    FLOAT_TYPE dls[NUM_ROWS];
+    uint qsh_w[NUM_ROWS];
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const uint scales01 = data_a_packed32[ibi].scales[0];
@@ -111,34 +156,45 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
         const uint sc_word = use_hi_sc_word ? scales23 : scales01;
         const uint sc_u16  = use_hi_sc_u16 ? (sc_word >> 16u) : sc_word;
         const uint sc_3b   = (sc_u16 >> sc_shift) & 7u;
-        const FLOAT_TYPE dl = FLOAT_TYPE(d * float(2u * sc_3b + 1u));
-        const uint qs16 = uint(data_a_packed16[ibi].qs[itid]);
-        const uint qh8  = uint(data_a[ibi].qh[itid]);
+        dls[n] = FLOAT_TYPE(d * float(2u * sc_3b + 1u));
+        qsh_w[n] = uint(data_a_packed16[ibi].qs[itid]) | (uint(data_a[ibi].qh[itid]) << 16u);
         ibi += num_blocks_per_row;
-        const uint gidx0 = (qs16 & 0xFFu) | ((qh8 & 7u) << 8u);
-        const uint gidx1 = (qs16 >> 8u)   | ((qh8 & 0x70u) << 4u);
-        const uint g0 = uint(unpack16(iq_grid[IQ1S_GRID_OFFSET / 4 + (gidx0 >> 1u)])[gidx0 & 1u]);
-        const uint g1 = uint(unpack16(iq_grid[IQ1S_GRID_OFFSET / 4 + (gidx1 >> 1u)])[gidx1 & 1u]);
+    }
 
-        const f16vec4 w0_lo = sh_b2f[g0 & 0xFFu];
-        const f16vec4 w0_hi = sh_b2f[g0 >> 8u];
-        const f16vec4 w1_lo = sh_b2f[g1 & 0xFFu];
-        const f16vec4 w1_hi = sh_b2f[g1 >> 8u];
-
-        const float d0 = ((qh8 & 0x08u) != 0u) ? -IQ1M_DELTA : IQ1M_DELTA;
-        const float d1 = ((qh8 & 0x80u) != 0u) ? -IQ1M_DELTA : IQ1M_DELTA;
-
+    [[dont_unroll]] for (uint l = 0u; l < 2u; ++l) {
+        f16vec2 b00[NUM_COLS], b01[NUM_COLS], b10[NUM_COLS], b11[NUM_COLS];
+        float bsum[NUM_COLS];
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            const f16vec2 acc = fma(b00[j][0], w0_lo.xy,
-                                fma(b01[j][0], w0_lo.zw,
-                                fma(b10[j][0], w0_hi.xy,
-                                fma(b11[j][0], w0_hi.zw,
-                                fma(b00[j][1], w1_lo.xy,
-                                fma(b01[j][1], w1_lo.zw,
-                                fma(b10[j][1], w1_hi.xy,
-                                    b11[j][1] * w1_hi.zw)))))));
-            const float sum16 = float(acc.x) + float(acc.y) + fma(d0, bsum[j][0], d1 * bsum[j][1]);
-            temp[j][n] = fma(dl, FLOAT_TYPE(sum16), temp[j][n]);
+            const uint base_b = ((j * p.batch_stride_b + b_offset + y_idx) >> 2u) + 2u * l;
+            const B_TYPEV4 bv0 = data_b_v4[base_b + 0u];
+            const B_TYPEV4 bv1 = data_b_v4[base_b + 1u];
+            b00[j] = f16vec2(bv0.xy);
+            b01[j] = f16vec2(bv0.zw);
+            b10[j] = f16vec2(bv1.xy);
+            b11[j] = f16vec2(bv1.zw);
+            const vec4 s4 = vec4(bv0) + vec4(bv1);
+            bsum[j] = (s4.x + s4.y) + (s4.z + s4.w);
+        }
+
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const FLOAT_TYPE dl = dls[n];
+            const uint qsh = qsh_w[n];
+            const uint q_byte = (qsh >> (8u * l)) & 0xFFu;
+            const uint qh4 = (qsh >> (16u + 4u * l)) & 0xFu;
+            const uint gidx = q_byte | ((qh4 & 7u) << 8u);
+            const uint g = uint(unpack16(iq_grid[IQ1S_GRID_OFFSET / 4 + (gidx >> 1u)])[gidx & 1u]);
+            const f16vec4 w_lo = sh_b2f[g & 0xFFu];
+            const f16vec4 w_hi = sh_b2f[g >> 8u];
+            const float delta = ((qh4 & 8u) != 0u) ? -IQ1M_DELTA : IQ1M_DELTA;
+
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const f16vec2 acc = fma(b00[j], w_lo.xy,
+                                    fma(b01[j], w_lo.zw,
+                                    fma(b10[j], w_hi.xy,
+                                        b11[j] * w_hi.zw)));
+                const float sum8 = float(acc.x) + float(acc.y) + delta * bsum[j];
+                temp[j][n] = fma(dl, FLOAT_TYPE(sum8), temp[j][n]);
+            }
         }
     }
 #endif

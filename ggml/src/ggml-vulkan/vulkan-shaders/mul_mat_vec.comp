@@ -4,6 +4,8 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 #include "mul_mat_vec_base.glsl"
+
+layout (constant_id = 3) const uint ROLL_K8_MULTI = 0u;
 #include "dequant_funcs.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
@@ -895,9 +897,17 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         i++;
     }
 #else
-#if defined(DATA_A_Q5_0)
-    // Avoid 4x unroll register pressure at NUM_COLS >= 3 with FP32 Q5_0 FMA accumulation.
+#if defined(DATA_A_Q5_0) || (defined(DATA_A_MXFP4) && !defined(MXFP4_SB16))
+    // Avoid 4x unroll register pressure and instruction bloat at NUM_COLS >= 3 for Q5_0 and AoS MXFP4.
     if (NUM_COLS >= 3u) {
+        while (i < num_iters) {
+            iter(temp, first_row, num_rows, tid, i*K_PER_ITER, true);
+            i++;
+        }
+    } else {
+#elif K_PER_ITER == 8
+    // On AGX, avoid 4x unroll register pressure at NUM_COLS >= 3; Intel Gen9 keeps unrolling for lastiter=false.
+    if (ROLL_K8_MULTI != 0u && NUM_COLS >= 3u) {
         while (i < num_iters) {
             iter(temp, first_row, num_rows, tid, i*K_PER_ITER, true);
             i++;
@@ -982,7 +992,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 #if K_PER_ITER == 4
     }
 #endif
-#if defined(DATA_A_Q5_0)
+#if defined(DATA_A_Q5_0) || (defined(DATA_A_MXFP4) && !defined(MXFP4_SB16)) || K_PER_ITER == 8
     }
 #endif
 #endif
