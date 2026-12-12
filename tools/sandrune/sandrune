@@ -67,16 +67,22 @@ KNOWN_GPU_BW_GBS = {
 }
 APPLE_SUSTAINED_BW_GBS = KNOWN_GPU_BW_GBS
 
-AB_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
-DEVICE_RE = re.compile(r"^(?:auto|Vulkan\d+|MTL\d+|CPU|BLAS)$")
+AB_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}\Z")
+DEVICE_RE = re.compile(r"^(?:auto|Vulkan\d+|MTL\d+|CPU|BLAS)\Z")
 
-ALIAS_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
-SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+ALIAS_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+HOSTNAME_RE = re.compile(r"^(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
+SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf\Z", re.IGNORECASE)
 COOPMAT_ICD_CANDIDATES = [
     str(Path.home() / ".local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json"),
     str(Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share")) / "sandrune/asahi_icd.json"),
     "/opt/sandrune/share/vulkan/icd.d/sandrune_asahi_icd.json",
+]
+KOSMICKRISP_ICD_NAMES = ("libkosmickrisp_icd.json", "kosmickrisp_icd.json")
+KOSMICKRISP_ICD_CANDIDATES = [
+    f"{d}/{n}"
+    for d in ("/usr/local/share/vulkan/icd.d", "/opt/homebrew/share/vulkan/icd.d")
+    for n in KOSMICKRISP_ICD_NAMES
 ]
 
 KV_TYPES_VALID = {"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"}
@@ -98,6 +104,8 @@ SANDRUNE_OVERRIDE_VARS = (
     "GGML_VK_MM_WIDE_P16",
     "GGML_VK_MOE_VEC_MAX_TPE",
     "GGML_VK_FORCE_FA_FLIP",
+    "GGML_VK_KOSMICKRISP_AGX_TUNING",
+    "SANDRUNE_KOSMICKRISP",
 )
 
 
@@ -161,10 +169,76 @@ def find_default_coopmat_icd() -> Path | None:
     return None
 
 
+def find_kosmickrisp_icd() -> Path | None:
+    explicit = os.environ.get("SANDRUNE_KOSMICKRISP_ICD", "").strip()
+    if explicit:
+        reject_control_chars(explicit, "SANDRUNE_KOSMICKRISP_ICD")
+        p = Path(explicit).expanduser()
+        return p if p.is_file() else None
+    vk_sdk = os.environ.get("VULKAN_SDK", "").strip()
+    cands: list[str] = []
+    if vk_sdk:
+        reject_control_chars(vk_sdk, "VULKAN_SDK")
+        sdk_icd_dir = Path(vk_sdk).expanduser() / "share/vulkan/icd.d"
+        for name in KOSMICKRISP_ICD_NAMES:
+            cands.append(str(sdk_icd_dir / name))
+    cands.extend(KOSMICKRISP_ICD_CANDIDATES)
+    for name in KOSMICKRISP_ICD_NAMES:
+        for sdk_match in sorted(glob.glob(str(Path.home() / f"VulkanSDK/*/macOS/share/vulkan/icd.d/{name}")), reverse=True):
+            cands.append(sdk_match)
+    for cand in cands:
+        p = Path(cand).expanduser()
+        if p.is_file():
+            return p.resolve()
+    return None
+
+
+def _darwin_vulkan_lib_dirs(env: dict) -> list[str]:
+    dirs: list[str] = []
+    vk_drivers = env.get("VK_DRIVER_FILES") or env.get("VK_ICD_FILENAMES") or ""
+    for raw in vk_drivers.split(":"):
+        s = raw.strip()
+        if not s:
+            continue
+        p = Path(s).expanduser()
+        # <sdk>/share/vulkan/icd.d/<file>.json -> <sdk>/lib
+        if len(p.parents) >= 4:
+            lib_dir = p.parents[3] / "lib"
+            if lib_dir.is_dir():
+                dirs.append(str(lib_dir))
+    vk_sdk = env.get("VULKAN_SDK", "").strip()
+    if vk_sdk:
+        lib_dir = Path(vk_sdk).expanduser() / "lib"
+        if lib_dir.is_dir():
+            dirs.append(str(lib_dir))
+    return list(dict.fromkeys(dirs))
+
+
+def _append_darwin_vulkan_lib_dirs(env: dict) -> None:
+    if sys.platform != "darwin":
+        return
+    vk_libs = _darwin_vulkan_lib_dirs(env)
+    if vk_libs:
+        cur_parts = [p for p in env.get("DYLD_LIBRARY_PATH", "").split(":") if p]
+        for d in vk_libs:
+            if d not in cur_parts:
+                cur_parts.append(d)
+        env["DYLD_LIBRARY_PATH"] = ":".join(cur_parts)
+
+
 def resolve_coopmat_icd(flag: bool, allow_env: bool = True) -> Path | None:
     env_flag = os.environ.get("SANDRUNE_COOPMAT", "").lower() in ("1", "true", "yes")
     if not (flag or (allow_env and env_flag)):
         return None
+    if sys.platform == "darwin":
+        kk = find_kosmickrisp_icd()
+        if kk is None:
+            raise SystemExit(
+                "ERROR: --coopmat requested on macOS but libkosmickrisp_icd.json / kosmickrisp_icd.json was not found "
+                "(install the LunarG macOS Vulkan SDK >= 1.4 or set SANDRUNE_KOSMICKRISP_ICD)"
+            )
+        reject_control_chars(str(kk), "SANDRUNE_KOSMICKRISP_ICD")
+        return kk
     explicit = os.environ.get("SANDRUNE_COOPMAT_ICD", "").strip()
     if explicit:
         reject_control_chars(explicit, "SANDRUNE_COOPMAT_ICD")
@@ -578,6 +652,7 @@ def get_vulkan_summary(env: dict | None = None, device_selector: str = "auto") -
     res = {
         "device": "unknown",
         "driver": "unknown",
+        "driver_name": "",
         "api": "unknown",
         "push_descriptor": False,
         "coopmat": False,
@@ -631,6 +706,7 @@ def get_vulkan_summary(env: dict | None = None, device_selector: str = "auto") -
                 if txt is not None:
                     for pat, key in [
                         (r"deviceName\s*=\s*(.+)", "device"),
+                        (r"driverName\s*=\s*(.+)", "driver_name"),
                         (r"driverInfo\s*=\s*(.+)", "driver"),
                     ]:
                         m = re.search(pat, txt)
@@ -720,6 +796,44 @@ def total_model_size_bytes(model_path: Path) -> tuple[int, int, int]:
     return (total_b or model_path.stat().st_size), present, expected
 
 
+def _configure_vulkan_driver_env(
+    env: dict,
+    coopmat: bool = False,
+    allow_env_coopmat: bool = True,
+    append_darwin_libs: bool = True,
+) -> dict:
+    icd = resolve_coopmat_icd(coopmat, allow_env=allow_env_coopmat)
+    if sys.platform == "darwin":
+        if icd is not None:
+            env["VK_DRIVER_FILES"] = str(icd)
+            env["GGML_VK_KOSMICKRISP_AGX_TUNING"] = "1"
+        else:
+            if not allow_env_coopmat:
+                env.pop("SANDRUNE_COOPMAT", None)
+                env.pop("HK_ENABLE_COOPMAT", None)
+                env.pop("GGML_VK_KOSMICKRISP_AGX_TUNING", None)
+            kk_pref = os.environ.get("SANDRUNE_KOSMICKRISP", "1").strip().lower() not in ("0", "false", "no")
+            if kk_pref and not env.get("VK_DRIVER_FILES") and not env.get("VK_ICD_FILENAMES"):
+                kk = find_kosmickrisp_icd()
+                if kk is not None:
+                    env["VK_DRIVER_FILES"] = str(kk)
+        if append_darwin_libs:
+            _append_darwin_vulkan_lib_dirs(env)
+        return env
+
+    if icd is not None:
+        env["VK_DRIVER_FILES"] = str(icd)
+        env["HK_ENABLE_COOPMAT"] = "1"
+    elif not allow_env_coopmat:
+        env.pop("SANDRUNE_COOPMAT", None)
+        env.pop("HK_ENABLE_COOPMAT", None)
+        env.pop("GGML_VK_KOSMICKRISP_AGX_TUNING", None)
+        default_icd = find_default_coopmat_icd()
+        if default_icd and env.get("VK_DRIVER_FILES") == str(default_icd.resolve()):
+            env.pop("VK_DRIVER_FILES", None)
+    return env
+
+
 def sandrune_env(
     bin_dir: Path,
     extra: dict | None = None,
@@ -738,34 +852,34 @@ def sandrune_env(
     lib_dir = bin_dir.parent / "lib"
     if lib_dir.is_dir():
         ld_parts.append(str(lib_dir))
-    if env.get("LD_LIBRARY_PATH"):
-        ld_parts.append(env["LD_LIBRARY_PATH"])
-    env["LD_LIBRARY_PATH"] = ":".join(ld_parts)
+    lib_env = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+    if env.get(lib_env):
+        ld_parts.append(env[lib_env])
+    env[lib_env] = ":".join(ld_parts)
 
     if add_preload:
         preload_libs = []
+        lib_names = ("libsandrune.dylib", "libggml-vulkan.dylib", "libggml-metal.dylib") if sys.platform == "darwin" else ("libsandrune.so", "libggml-vulkan.so")
+        preload_env = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
         for d in (bin_dir, lib_dir):
-            for name in ("libsandrune.so", "libggml-vulkan.so"):
+            for name in lib_names:
                 cand = d / name
                 if cand.is_file():
                     preload_libs.append(str(cand))
         if preload_libs:
-            existing = env.get("LD_PRELOAD", "").strip()
-            env["LD_PRELOAD"] = ":".join(preload_libs + ([existing] if existing else []))
+            existing = env.get(preload_env, "").strip()
+            env[preload_env] = ":".join(preload_libs + ([existing] if existing else []))
 
-    icd = resolve_coopmat_icd(coopmat, allow_env=allow_env_coopmat)
-    if icd is not None:
-        env["VK_DRIVER_FILES"] = str(icd)
-        env["HK_ENABLE_COOPMAT"] = "1"
-    elif not allow_env_coopmat:
-        env.pop("SANDRUNE_COOPMAT", None)
-        env.pop("HK_ENABLE_COOPMAT", None)
-        default_icd = find_default_coopmat_icd()
-        if default_icd and env.get("VK_DRIVER_FILES") == str(default_icd.resolve()):
-            env.pop("VK_DRIVER_FILES", None)
+    _configure_vulkan_driver_env(
+        env,
+        coopmat=coopmat,
+        allow_env_coopmat=allow_env_coopmat,
+        append_darwin_libs=False,
+    )
 
     if extra:
         env.update(extra)
+    _append_darwin_vulkan_lib_dirs(env)
     return env
 
 
@@ -776,8 +890,9 @@ def _cache_dir() -> Path:
 
 
 def validate_device_arg(dev: str | None) -> str:
-    val = (dev or "auto").strip()
-    reject_control_chars(val, "--device")
+    raw = dev if dev else "auto"
+    reject_control_chars(raw, "--device")
+    val = raw.strip()
     if not DEVICE_RE.match(val):
         raise SystemExit(f"ERROR: invalid --device {val!r} (expected auto, Vulkan0, Vulkan1, MTL0, CPU, or BLAS)")
     return val
@@ -803,12 +918,19 @@ def cmd_doctor(args):
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     mem = get_mem_info_gib()
     smc = get_macsmc_telemetry()
-    icd = resolve_coopmat_icd(getattr(args, "coopmat", False), allow_env=True)
+    try:
+        bdir = find_sandrune_bin("llama-bench")
+    except SystemExit:
+        bdir = None
     vk_env = None
-    if icd is not None:
-        vk_env = os.environ.copy()
-        vk_env["VK_DRIVER_FILES"] = str(icd)
-        vk_env["HK_ENABLE_COOPMAT"] = "1"
+    if bdir is not None:
+        vk_env = sandrune_env(bdir, coopmat=getattr(args, "coopmat", False), allow_env_coopmat=True)
+    else:
+        vk_env = _configure_vulkan_driver_env(
+            os.environ.copy(),
+            coopmat=getattr(args, "coopmat", False),
+            allow_env_coopmat=True,
+        )
     vk = get_vulkan_summary(env=vk_env, device_selector=dev_sel)
     vram_guard = get_live_vram_guard_gib(preferred_device=vk["device"])
     is_apple = _is_apple_device(vk["device"], vk["driver"])
@@ -870,6 +992,9 @@ def cmd_doctor(args):
     default_icd = find_default_coopmat_icd()
     if sys.platform == "darwin" and is_apple:
         print("  Metal Backend                        : ACTIVE (Apple Silicon macOS)")
+        kk_icd = find_kosmickrisp_icd()
+        kk_msg = str(kk_icd) if kk_icd is not None else "NOT FOUND (install LunarG macOS Vulkan SDK >= 1.4 for KosmicKrisp)"
+        print(f"  Mesa KosmicKrisp Vulkan 1.4 ICD      : {kk_msg}")
     elif is_apple_linux:
         coopmat_msg = "YES (active)" if vk["coopmat"] else (
             f"READY via --coopmat ({default_icd})" if default_icd is not None else "NO (build isolated Mesa Honeykrisp 0x6f ICD)"
@@ -1219,6 +1344,59 @@ def _validate_ablate_args(raw_list: list[str] | None) -> dict[str, str]:
     return ablate_env
 
 
+def _env_flag_nonzero(env_map: dict, key: str) -> bool:
+    raw = str(env_map.get(key) or "").strip()
+    if not raw:
+        return False
+    try:
+        return int(raw) != 0
+    except ValueError:
+        return False
+
+
+def _format_bench_on_label(
+    vk: dict,
+    bench_env: dict | None = None,
+    cm_active: bool = False,
+    no_cache: bool = False,
+) -> str:
+    env_map = bench_env if bench_env is not None else os.environ
+    selected_id = vk.get("selected_id") or ""
+    is_apple = _is_apple_device(vk.get("device", ""), vk.get("driver", ""))
+    if sys.platform == "darwin" and selected_id.startswith("MTL"):
+        return f"SANDRUNE ON (macOS Metal {selected_id})"
+    if sys.platform == "darwin" and is_apple:
+        drv_l = f"{vk.get('driver') or ''} {vk.get('driver_name') or ''}".lower()
+        icd_l = str(env_map.get("VK_DRIVER_FILES") or env_map.get("VK_ICD_FILENAMES") or "").lower()
+        if "kosmickrisp" in drv_l:
+            is_kk, is_mvk = True, False
+        elif "moltenvk" in drv_l:
+            is_kk, is_mvk = False, True
+        else:
+            has_kk = "kosmickrisp" in icd_l
+            has_mvk = "moltenvk" in icd_l
+            is_kk = has_kk and not has_mvk
+            is_mvk = has_mvk and not has_kk
+        backend_lbl = "macOS KosmicKrisp Vulkan" if is_kk else ("macOS MoltenVK Vulkan" if is_mvk else "macOS Apple Vulkan")
+        feats: list[str] = []
+        push_disabled = _env_flag_nonzero(env_map, "SANDRUNE_DISABLE_PUSH_DESCRIPTORS")
+        push_forced = _env_flag_nonzero(env_map, "SANDRUNE_PUSH_DESCRIPTORS")
+        cache_disabled = no_cache or _env_flag_nonzero(env_map, "SANDRUNE_DISABLE_PIPELINE_CACHE")
+        if vk.get("push_descriptor") and not push_disabled and (is_kk or push_forced):
+            feats.append("push_desc")
+        if not cache_disabled:
+            feats.append("cache")
+        if cm_active and is_kk:
+            feats.append("AGX tuning")
+        suffix = (" + " + " + ".join(feats)) if feats else ""
+        return f"SANDRUNE ON ({backend_lbl}{suffix})"
+    if is_apple:
+        return "SANDRUNE ON (full Honeykrisp + push_desc + cache" + (" + AGX 0x6f coopmat)" if cm_active else ")")
+    dev_lbl = vk.get("device") or "unknown"
+    dev_lbl = dev_lbl if dev_lbl != "unknown" else "Vulkan"
+    return f"SANDRUNE ON ({dev_lbl} tuned Vulkan)"
+
+
 def cmd_bench(args):
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     pp_arg = _parse_int_csv(args.pp, "--pp")
@@ -1239,7 +1417,21 @@ def cmd_bench(args):
 
     model_path = require_model_file(args.model)
     bdir = find_sandrune_bin("llama-bench")
-    vk = get_vulkan_summary(device_selector=dev_sel)
+    base_cache_env: dict[str, str] = {}
+    if getattr(args, "no_cache", False):
+        base_cache_env = {
+            "SANDRUNE_DISABLE_PIPELINE_CACHE": "1",
+            "MESA_SHADER_CACHE_DISABLE": "1",
+            "SANDRUNE_PROF": "0",
+        }
+    probe_env = sandrune_env(
+        bdir,
+        extra=base_cache_env,
+        coopmat=args.coopmat,
+        allow_env_coopmat=True,
+        clean_sandrune_flags=True,
+    )
+    vk = get_vulkan_summary(env=probe_env, device_selector=dev_sel)
     vram_guard = get_live_vram_guard_gib(preferred_device=vk["device"])
     peak_bw = detect_peak_bw(vk["device"])
     total_b, n_shards, exp_shards = total_model_size_bytes(model_path)
@@ -1270,14 +1462,6 @@ def cmd_bench(args):
             dev_flag = ["-dev", dev_sel]
         elif len(vk.get("all_devices", [])) > 1 and vk.get("selected_id"):
             dev_flag = ["-dev", vk["selected_id"]]
-
-    base_cache_env: dict[str, str] = {}
-    if getattr(args, "no_cache", False):
-        base_cache_env = {
-            "SANDRUNE_DISABLE_PIPELINE_CACHE": "1",
-            "MESA_SHADER_CACHE_DISABLE": "1",
-            "SANDRUNE_PROF": "0",
-        }
 
     def run_once(run_bdir: Path, label: str, extra_env: dict, use_coopmat: bool, allow_env_cm: bool) -> dict[str, float]:
         cmd = [
@@ -1325,11 +1509,7 @@ def cmd_bench(args):
 
     is_apple = _is_apple_device(vk["device"], vk["driver"])
     cm_active = args.coopmat or (resolve_coopmat_icd(False, allow_env=True) is not None)
-    if is_apple:
-        on_label = "SANDRUNE ON (full Honeykrisp + push_desc + cache" + (" + AGX 0x6f coopmat)" if cm_active else ")")
-    else:
-        dev_lbl = vk["device"] if vk["device"] != "unknown" else "Vulkan"
-        on_label = f"SANDRUNE ON ({dev_lbl} tuned Vulkan)"
+    on_label = _format_bench_on_label(vk, bench_env=probe_env, cm_active=cm_active, no_cache=getattr(args, "no_cache", False))
 
     arms: list[dict] = []
     if base_bdir is not None:
@@ -1373,6 +1553,11 @@ def cmd_bench(args):
                 "SANDRUNE_DISABLE_PUSH_DESCRIPTORS": "1",
                 "SANDRUNE_DISABLE_UMA_FADVISE": "1",
             }
+            if sys.platform == "darwin":
+                if probe_env.get("VK_DRIVER_FILES"):
+                    stock_env["VK_DRIVER_FILES"] = probe_env["VK_DRIVER_FILES"]
+                elif probe_env.get("VK_ICD_FILENAMES"):
+                    stock_env["VK_ICD_FILENAMES"] = probe_env["VK_ICD_FILENAMES"]
             stock_lbl = "SANDRUNE KERNELS OFF (same binary: AGX tuning, Q1_0/Q8_0 SB8, MMID, mm_norobust, push_desc, UMA fadvise, coopmat disabled)"
             stock_cm = False
             stock_allow_env_cm = False
@@ -1447,7 +1632,8 @@ def cmd_prof(args):
         raise SystemExit("ERROR: --pp >= 0, --tg >= 0, and --timeout > 0 are required")
     model_path = require_model_file(args.model)
     bdir = find_sandrune_bin("llama-bench")
-    vk = get_vulkan_summary(device_selector=dev_sel)
+    probe_env = sandrune_env(bdir, coopmat=args.coopmat, allow_env_coopmat=True, clean_sandrune_flags=True)
+    vk = get_vulkan_summary(env=probe_env, device_selector=dev_sel)
     extra = list(args.extra or [])
     if extra and extra[0] == "--":
         extra = extra[1:]
@@ -1653,16 +1839,18 @@ def cmd_preload(args):
         raise SystemExit("Usage: sandrune preload [--coopmat] -- <command> [args...]")
     bdir = None
     candidates = ([os.environ["SANDRUNE_BIN_DIR"]] if os.environ.get("SANDRUNE_BIN_DIR", "").strip() else []) + SANDRUNE_BIN_FALLBACKS
+    lib_names = ("libsandrune.dylib", "libggml-vulkan.dylib", "libggml-metal.dylib") if sys.platform == "darwin" else ("libsandrune.so", "libggml-vulkan.so")
+    preload_env = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
     for d in candidates:
         dp = Path(d).expanduser()
-        if any((dp / lib).is_file() or (dp.parent / "lib" / lib).is_file() for lib in ("libsandrune.so", "libggml-vulkan.so")):
+        if any((dp / lib).is_file() or (dp.parent / "lib" / lib).is_file() for lib in lib_names):
             bdir = dp.resolve()
             break
     if bdir is None:
         bdir = find_sandrune_bin("llama-bench")
     env = sandrune_env(bdir, coopmat=args.coopmat, add_preload=True)
-    if not env.get("LD_PRELOAD"):
-        print(f"WARNING: no libsandrune.so or libggml-vulkan.so found in {bdir}; running without LD_PRELOAD", file=sys.stderr)
+    if not env.get(preload_env):
+        print(f"WARNING: no shared Sandrune library found in {bdir}; running without {preload_env}", file=sys.stderr)
     try:
         os.execvpe(cmd[0], cmd, env)
     except OSError as exc:
