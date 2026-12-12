@@ -67,12 +67,12 @@ KNOWN_GPU_BW_GBS = {
 }
 APPLE_SUSTAINED_BW_GBS = KNOWN_GPU_BW_GBS
 
-AB_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
-DEVICE_RE = re.compile(r"^(?:auto|Vulkan\d+|MTL\d+|CPU|BLAS)$")
+AB_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}\Z")
+DEVICE_RE = re.compile(r"^(?:auto|Vulkan\d+|MTL\d+|CPU|BLAS)\Z")
 
-ALIAS_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
-SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+ALIAS_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+HOSTNAME_RE = re.compile(r"^(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
+SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf\Z", re.IGNORECASE)
 COOPMAT_ICD_CANDIDATES = [
     str(Path.home() / ".local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json"),
     str(Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share")) / "sandrune/asahi_icd.json"),

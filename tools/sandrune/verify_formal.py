@@ -605,6 +605,11 @@ def run_hypothesis_fuzz():
     assert cli._select_vulkan_gpu_block("GPU0:\n\tdeviceName = llvmpipe\nGPU1:\n\tdeviceName = NVIDIA RTX 2060\n", "Vulkan0", preferred_name="NVIDIA RTX 2060").startswith("GPU1:")
     assert cli._select_vulkan_gpu_block("GPU0:\n\tdeviceName = Foo\n", "Vulkan9") is None
     assert cli._select_vulkan_gpu_block("GPU0:\n\tdeviceName = Foo\n", "CPU") is None
+    assert not cli.ALIAS_RE.match("0\n")
+    assert not cli.DEVICE_RE.match("Vulkan0\n")
+    assert not cli.AB_KEY_RE.match("FOO\n")
+    assert not cli.HOSTNAME_RE.match("localhost\n")
+    assert not cli.SHARD_RE.match("model-00001-of-00002.gguf\n")
 
     # 4.9 Vulkan apiVersion parser handles both "1.4.350" and "4206843 (1.3.251)" formats
     @settings(max_examples=100)
