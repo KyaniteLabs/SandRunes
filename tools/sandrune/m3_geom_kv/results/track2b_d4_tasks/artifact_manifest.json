@@ -1,0 +1,10 @@
+{
+  "returncode": 0,
+  "artifacts": {
+    "task_gate_2b_results.json": {
+      "path": "task_gate_2b_results.json",
+      "bytes": 65531,
+      "sha256": "1a611e690e2187a15ee9d00a68a2ca58ee1960e4be9cba043776497a73f93307"
+    }
+  }
+}

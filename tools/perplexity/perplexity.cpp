@@ -7,13 +7,17 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <clocale>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <iomanip>
+#include <map>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -1986,6 +1990,273 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
     LOG("Same top p: %6.3lf ± %5.3lf %%\n", 100.0*same_top_p, 100.0*sqrt(same_top_p*(1.0 - same_top_p)/(kld.count - 1)));
 }
 
+// Native zero-overhead Sandrune M3 KV calibrator activated via SANDRUNE_KV_CALIB_OUT.
+struct skv_calib_layer {
+    int32_t dim_q   = 0;
+    int32_t h_q     = 0;
+    int64_t n_tok_q = 0;
+    std::vector<double> q2;
+
+    int32_t dim_k   = 0;
+    int32_t h_kv_k  = 0;
+    int64_t n_tok_k = 0;
+    std::vector<double> k2;
+
+    int32_t dim_v   = 0;
+    int32_t h_kv_v  = 0;
+    int64_t n_tok_v = 0;
+    std::vector<double> v2;
+};
+
+struct skv_calib_state {
+    std::mutex mtx;
+    std::map<int32_t, skv_calib_layer> layers;
+    std::vector<uint8_t> host_buf;
+};
+
+static bool skv_parse_calib_name(const char * name, char & role, int32_t & il) {
+    if (!name) {
+        return false;
+    }
+    if (std::strncmp(name, "skv_q_in-", 9) == 0) {
+        role = 'q';
+    } else if (std::strncmp(name, "skv_k_in-", 9) == 0) {
+        role = 'k';
+    } else if (std::strncmp(name, "skv_v_in-", 9) == 0) {
+        role = 'v';
+    } else {
+        return false;
+    }
+    const char * num = name + 9;
+    if (num[0] < '0' || num[0] > '9') {
+        return false;
+    }
+    char * endptr = nullptr;
+    errno = 0;
+    long val = std::strtol(num, &endptr, 10);
+    if (errno != 0 || endptr == num || *endptr != '\0' || val < 0 || val > 100000) {
+        return false;
+    }
+    il = static_cast<int32_t>(val);
+    return true;
+}
+
+static bool skv_calib_cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
+    char role = 0;
+    int32_t il = -1;
+    if (!skv_parse_calib_name(t ? t->name : nullptr, role, il)) {
+        return false;
+    }
+    if (ask) {
+        return true;
+    }
+
+    auto * state = static_cast<skv_calib_state *>(user_data);
+    if (!state || !ggml_is_contiguous(t)) {
+        return true;
+    }
+    if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) {
+        return true;
+    }
+
+    const int64_t D = t->ne[0];
+    const int64_t H = t->ne[1];
+    const int64_t T = t->ne[2] * t->ne[3];
+    if (D <= 0 || H <= 0 || T <= 0) {
+        return true;
+    }
+
+    const ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    const bool is_host = buf == nullptr || ggml_backend_buffer_is_host(buf);
+
+    std::lock_guard<std::mutex> lock(state->mtx);
+    const uint8_t * ptr = nullptr;
+    if (is_host) {
+        ptr = static_cast<const uint8_t *>(t->data);
+    } else {
+        const size_t nbytes = ggml_nbytes(t);
+        state->host_buf.resize(nbytes);
+        ggml_backend_tensor_get(t, state->host_buf.data(), 0, nbytes);
+        ptr = state->host_buf.data();
+    }
+
+    auto & L = state->layers[il];
+    auto accum = [&](int32_t & dim, int32_t & heads, int64_t & n_tok, std::vector<double> & sum_sq) {
+        if (dim == 0) {
+            dim = static_cast<int32_t>(D);
+            heads = static_cast<int32_t>(H);
+            sum_sq.assign(static_cast<size_t>(H * D), 0.0);
+        }
+        if (dim != D || heads != H) {
+            return;
+        }
+        const size_t hd = static_cast<size_t>(H * D);
+        if (t->type == GGML_TYPE_F32) {
+            const auto * fp = reinterpret_cast<const float *>(ptr);
+            for (int64_t tok = 0; tok < T; ++tok) {
+                const float * row = fp + static_cast<size_t>(tok) * hd;
+                for (size_t i = 0; i < hd; ++i) {
+                    const double v = static_cast<double>(row[i]);
+                    sum_sq[i] += v * v;
+                }
+            }
+        } else if (t->type == GGML_TYPE_F16) {
+            const auto * hp = reinterpret_cast<const ggml_fp16_t *>(ptr);
+            for (int64_t tok = 0; tok < T; ++tok) {
+                const ggml_fp16_t * row = hp + static_cast<size_t>(tok) * hd;
+                for (size_t i = 0; i < hd; ++i) {
+                    const double v = static_cast<double>(ggml_fp16_to_fp32(row[i]));
+                    sum_sq[i] += v * v;
+                }
+            }
+        } else {
+            const auto * bp = reinterpret_cast<const ggml_bf16_t *>(ptr);
+            for (int64_t tok = 0; tok < T; ++tok) {
+                const ggml_bf16_t * row = bp + static_cast<size_t>(tok) * hd;
+                for (size_t i = 0; i < hd; ++i) {
+                    const double v = static_cast<double>(ggml_bf16_to_fp32(row[i]));
+                    sum_sq[i] += v * v;
+                }
+            }
+        }
+        n_tok += T;
+    };
+
+    if (role == 'q') {
+        accum(L.dim_q, L.h_q, L.n_tok_q, L.q2);
+    } else if (role == 'k') {
+        accum(L.dim_k, L.h_kv_k, L.n_tok_k, L.k2);
+    } else {
+        accum(L.dim_v, L.h_kv_v, L.n_tok_v, L.v2);
+    }
+
+    return true;
+}
+
+static bool skv_calib_write_json(const skv_calib_state & state, const char * out_path) {
+    if (state.layers.empty()) {
+        LOG_ERR("%s: SANDRUNE_KV_CALIB_OUT requested, but 0 KV attention layers were captured\n", __func__);
+        return false;
+    }
+
+    const std::string tmp_path = std::string(out_path) + ".tmp";
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        LOG_ERR("%s: failed to open '%s' for writing\n", __func__, tmp_path.c_str());
+        return false;
+    }
+
+    ofs << std::setprecision(9);
+    ofs << "{\n";
+    ofs << "  \"version\": 1,\n";
+    ofs << "  \"source\": \"llama-perplexity-native-cb\",\n";
+    ofs << "  \"components\": {\n";
+
+    bool first_comp = true;
+    int written_layers = 0;
+    for (const auto & [il, L] : state.layers) {
+        if (L.n_tok_q <= 0 || L.n_tok_k <= 0 || L.n_tok_v <= 0) {
+            continue;
+        }
+        if (L.dim_q != L.dim_k || L.h_kv_k <= 0 || L.h_q < L.h_kv_k || (L.h_q % L.h_kv_k) != 0) {
+            LOG_ERR("%s: invalid captured KV geometry at layer %d\n", __func__, il);
+            ofs.close();
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+
+        const int32_t gqa = L.h_q / L.h_kv_k;
+        const int32_t dk_dim = L.dim_k;
+        std::vector<double> dk(static_cast<size_t>(L.h_kv_k * dk_dim));
+        std::vector<double> raw_k(static_cast<size_t>(dk_dim));
+
+        for (int32_t hkv = 0; hkv < L.h_kv_k; ++hkv) {
+            double log_sum = 0.0;
+            for (int32_t d = 0; d < dk_dim; ++d) {
+                double q2_avg = 0.0;
+                for (int32_t m = 0; m < gqa; ++m) {
+                    q2_avg += L.q2[static_cast<size_t>((hkv * gqa + m) * dk_dim + d)];
+                }
+                q2_avg /= static_cast<double>(gqa) * static_cast<double>(L.n_tok_q);
+                const double k2_avg = L.k2[static_cast<size_t>(hkv * dk_dim + d)] / static_cast<double>(L.n_tok_k);
+                const double rms_q = std::sqrt(std::max(q2_avg, 1e-8));
+                const double rms_k = std::sqrt(std::max(k2_avg, 1e-8));
+                const double r = std::sqrt(rms_k / rms_q);
+                raw_k[d] = r;
+                log_sum += std::log(std::max(r, 1e-6));
+            }
+            const double gm = std::exp(log_sum / static_cast<double>(dk_dim));
+            for (int32_t d = 0; d < dk_dim; ++d) {
+                dk[static_cast<size_t>(hkv * dk_dim + d)] = std::clamp(raw_k[d] / gm, 0.1, 10.0);
+            }
+        }
+
+        const int32_t dv_dim = L.dim_v;
+        std::vector<double> dv(static_cast<size_t>(L.h_kv_v * dv_dim));
+        std::vector<double> raw_v(static_cast<size_t>(dv_dim));
+
+        for (int32_t hkv = 0; hkv < L.h_kv_v; ++hkv) {
+            double log_sum = 0.0;
+            for (int32_t d = 0; d < dv_dim; ++d) {
+                const double v2_avg = L.v2[static_cast<size_t>(hkv * dv_dim + d)] / static_cast<double>(L.n_tok_v);
+                const double rms_v = std::sqrt(std::max(v2_avg, 1e-8));
+                const double r = std::sqrt(rms_v);
+                raw_v[d] = r;
+                log_sum += std::log(std::max(r, 1e-6));
+            }
+            const double gm = std::exp(log_sum / static_cast<double>(dv_dim));
+            for (int32_t d = 0; d < dv_dim; ++d) {
+                dv[static_cast<size_t>(hkv * dv_dim + d)] = std::clamp(raw_v[d] / gm, 0.1, 10.0);
+            }
+        }
+
+        auto write_comp = [&](char role_c, int32_t hkv, int32_t dim, int64_t n_tok, const std::vector<double> & scales) {
+            if (!first_comp) {
+                ofs << ",\n";
+            }
+            first_comp = false;
+            char key_buf[64];
+            std::snprintf(key_buf, sizeof(key_buf), "layer_%02d_%c", il, role_c);
+            ofs << "    \"" << key_buf << "\": {\n";
+            ofs << "      \"layer_idx\": " << il << ",\n";
+            ofs << "      \"role\": \"" << role_c << "\",\n";
+            ofs << "      \"n_head_kv\": " << hkv << ",\n";
+            ofs << "      \"head_dim\": " << dim << ",\n";
+            ofs << "      \"n_tokens\": " << n_tok << ",\n";
+            ofs << "      \"scales\": [";
+            for (size_t i = 0; i < scales.size(); ++i) {
+                if (i > 0) {
+                    ofs << ", ";
+                }
+                ofs << scales[i];
+            }
+            ofs << "]\n    }";
+        };
+
+        write_comp('k', L.h_kv_k, dk_dim, L.n_tok_k, dk);
+        write_comp('v', L.h_kv_v, dv_dim, L.n_tok_v, dv);
+        written_layers++;
+    }
+
+    ofs << "\n  }\n}\n";
+    ofs.flush();
+    const bool write_ok = ofs.good();
+    ofs.close();
+
+    if (!write_ok || written_layers == 0) {
+        std::remove(tmp_path.c_str());
+        LOG_ERR("%s: failed writing calibrated SKV scales (written_layers=%d)\n", __func__, written_layers);
+        return false;
+    }
+    if (std::rename(tmp_path.c_str(), out_path) != 0) {
+        std::remove(tmp_path.c_str());
+        LOG_ERR("%s: failed renaming '%s' to '%s'\n", __func__, tmp_path.c_str(), out_path);
+        return false;
+    }
+    LOG_INF("%s: wrote native KV equilibration scales for %d layers to '%s'\n", __func__, written_layers, out_path);
+    return true;
+}
+
 // satisfies -Wmissing-declarations
 int llama_perplexity(int argc, char ** argv);
 
@@ -2022,6 +2293,16 @@ int llama_perplexity(int argc, char ** argv) {
         LOG_INF("Will perform strided perplexity calculation -> adjusting context size from %d to %d\n",
                 params.n_ctx, params.n_ctx + params.ppl_stride/2);
         params.n_ctx += params.ppl_stride/2;
+    }
+
+    const char * calib_out = std::getenv("SANDRUNE_KV_CALIB_OUT");
+    const bool do_kv_calib = calib_out != nullptr && calib_out[0] != '\0';
+    skv_calib_state skv_calib;
+    if (do_kv_calib) {
+        params.warmup = false;
+        params.cb_eval = skv_calib_cb_eval;
+        params.cb_eval_user_data = &skv_calib;
+        LOG_INF("%s: SANDRUNE_KV_CALIB_OUT active -> '%s' (warmup disabled)\n", __func__, calib_out);
     }
 
     llama_backend_init();
@@ -2069,11 +2350,16 @@ int llama_perplexity(int argc, char ** argv) {
         results = perplexity(ctx, params, n_ctx);
     }
 
+    bool calib_ok = true;
+    if (do_kv_calib) {
+        calib_ok = skv_calib_write_json(skv_calib, calib_out);
+    }
+
     LOG("\n");
     llama_perf_context_print(ctx);
     common_memory_breakdown_print(ctx);
 
     llama_backend_free();
 
-    return 0;
+    return calib_ok ? 0 : 1;
 }

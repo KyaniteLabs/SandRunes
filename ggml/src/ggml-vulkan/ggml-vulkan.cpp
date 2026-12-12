@@ -1606,6 +1606,11 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
     FaCodePath path = device->coopmat2 ? FA_COOPMAT2 :
                       device->coopmat1_fa_support ? FA_COOPMAT1 : FA_SCALAR;
 
+    if (path == FA_COOPMAT2 && (k_type == GGML_TYPE_SPH3_KV || k_type == GGML_TYPE_SPH2_KV ||
+                               v_type == GGML_TYPE_SPH3_KV || v_type == GGML_TYPE_SPH2_KV)) {
+        path = device->coopmat1_fa_support ? FA_COOPMAT1 : FA_SCALAR;
+    }
+
     if (path == FA_COOPMAT2 && k_type == GGML_TYPE_BF16 && !device->coopmat2_bf16_support) {
         path = FA_COOPMAT1;
     }
@@ -5287,6 +5292,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_Q5_1], "cpy_f32_q5_1", cpy_f32_q5_1_len, cpy_f32_q5_1_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_Q8_0], "cpy_f32_q8_0", cpy_f32_q8_0_len, cpy_f32_q8_0_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_IQ4_NL], "cpy_f32_iq4_nl", cpy_f32_iq4_nl_len, cpy_f32_iq4_nl_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_SPH3_KV], "cpy_f32_sph3_kv", cpy_f32_sph3_kv_len, cpy_f32_sph3_kv_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_SPH2_KV], "cpy_f32_sph2_kv", cpy_f32_sph2_kv_len, cpy_f32_sph2_kv_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
 
 #define SET_ROWS(src_idx, src, itype) \
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_F32],  "set_rows_" #src "_f32" #itype,  set_rows_ ## src ## _f32 ## itype ## _len,  set_rows_ ## src ## _f32 ## itype ## _data,  "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
@@ -5299,7 +5306,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_Q5_0], "set_rows_" #src "_q5_0" #itype, set_rows_ ## src ## _q5_0 ## itype ## _len, set_rows_ ## src ## _q5_0 ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_Q5_1], "set_rows_" #src "_q5_1" #itype, set_rows_ ## src ## _q5_1 ## itype ## _len, set_rows_ ## src ## _q5_1 ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_Q8_0], "set_rows_" #src "_q8_0" #itype, set_rows_ ## src ## _q8_0 ## itype ## _len, set_rows_ ## src ## _q8_0 ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
-        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_IQ4_NL], "set_rows_" #src "_iq4_nl" #itype, set_rows_ ## src ## _iq4_nl ## itype ## _len, set_rows_ ## src ## _iq4_nl ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_IQ4_NL], "set_rows_" #src "_iq4_nl" #itype, set_rows_ ## src ## _iq4_nl ## itype ## _len, set_rows_ ## src ## _iq4_nl ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_SPH3_KV], "set_rows_" #src "_sph3_kv" #itype, set_rows_ ## src ## _sph3_kv ## itype ## _len, set_rows_ ## src ## _sph3_kv ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_SPH2_KV], "set_rows_" #src "_sph2_kv" #itype, set_rows_ ## src ## _sph2_kv ## itype ## _len, set_rows_ ## src ## _sph2_kv ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
 
     SET_ROWS(0, f32, _i32)
     SET_ROWS(0, f32, _i64)
@@ -5319,6 +5328,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_cpy_q8_0_sb8_f32,              "cpy_q8_0_sb8_f32", cpy_q8_0_sb8_f32_len, cpy_q8_0_sb8_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_Q8_0), 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_IQ4_NL], "cpy_iq4_nl_f32", cpy_iq4_nl_f32_len, cpy_iq4_nl_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_IQ4_NL), 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_iq4_nl_sb8_f32,              "cpy_iq4_nl_sb8_f32", cpy_iq4_nl_sb8_f32_len, cpy_iq4_nl_sb8_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_IQ4_NL), 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_SPH3_KV], "cpy_sph3_kv_f32", cpy_sph3_kv_f32_len, cpy_sph3_kv_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_SPH3_KV), 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_SPH2_KV], "cpy_sph2_kv_f32", cpy_sph2_kv_f32_len, cpy_sph2_kv_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_SPH2_KV), 1, 1}, {}, 1);
 
     auto get_suffix = [](bool src0_f16, bool src1_f16, bool dst_f16) {
         std::string s;
@@ -5600,6 +5611,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     ggml_vk_create_pipeline(device, device->pipeline_fwht_f16[idx], "fwht_f16", fwht_f16_len, fwht_f16_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows, lanes_per_row, vec4_spec }, 1, true, true, device->subgroup_size);
                     ggml_vk_create_pipeline(device, device->pipeline_fwht_mul_f32[idx], "fwht_mul_f32", fwht_mul_f32_len, fwht_mul_f32_data, "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows, lanes_per_row, vec4_spec }, 1, true, true, device->subgroup_size);
                     ggml_vk_create_pipeline(device, device->pipeline_fwht_mul_f16[idx], "fwht_mul_f16", fwht_mul_f16_len, fwht_mul_f16_data, "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows, lanes_per_row, vec4_spec }, 1, true, true, device->subgroup_size);
+                    if (idx < (int) num_fwht_scale_pipelines) {
+                        ggml_vk_create_pipeline(device, device->pipeline_fwht_pre_scale_f32[idx],  "fwht_pre_scale_f32",  fwht_pre_scale_f32_len,  fwht_pre_scale_f32_data,  "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows, lanes_per_row, vec4_spec }, 1, true, true, device->subgroup_size);
+                        ggml_vk_create_pipeline(device, device->pipeline_fwht_pre_scale_f16[idx],  "fwht_pre_scale_f16",  fwht_pre_scale_f16_len,  fwht_pre_scale_f16_data,  "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows, lanes_per_row, vec4_spec }, 1, true, true, device->subgroup_size);
+                        ggml_vk_create_pipeline(device, device->pipeline_fwht_post_scale_f32[idx], "fwht_post_scale_f32", fwht_post_scale_f32_len, fwht_post_scale_f32_data, "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows, lanes_per_row, vec4_spec }, 1, true, true, device->subgroup_size);
+                        ggml_vk_create_pipeline(device, device->pipeline_fwht_post_scale_f16[idx], "fwht_post_scale_f16", fwht_post_scale_f16_len, fwht_post_scale_f16_data, "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows, lanes_per_row, vec4_spec }, 1, true, true, device->subgroup_size);
+                    }
                     device->fwht_rows_per_wg[idx] = use_vec4 ? (fwht_rows * rows_per_sg) : fwht_rows;
                 }
             } else {
@@ -5618,6 +5635,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     ggml_vk_create_pipeline(device, device->pipeline_fwht_f16[idx], "fwht_shmem_f16", fwht_shmem_f16_len, fwht_shmem_f16_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows, lanes_spec, vec4_spec }, 1);
                     ggml_vk_create_pipeline(device, device->pipeline_fwht_mul_f32[idx], "fwht_mul_shmem_f32", fwht_mul_shmem_f32_len, fwht_mul_shmem_f32_data, "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows, lanes_spec, vec4_spec }, 1);
                     ggml_vk_create_pipeline(device, device->pipeline_fwht_mul_f16[idx], "fwht_mul_shmem_f16", fwht_mul_shmem_f16_len, fwht_mul_shmem_f16_data, "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows, lanes_spec, vec4_spec }, 1);
+                    if (idx < (int) num_fwht_scale_pipelines) {
+                        ggml_vk_create_pipeline(device, device->pipeline_fwht_pre_scale_f32[idx],  "fwht_pre_scale_shmem_f32",  fwht_pre_scale_shmem_f32_len,  fwht_pre_scale_shmem_f32_data,  "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows, lanes_spec, vec4_spec }, 1);
+                        ggml_vk_create_pipeline(device, device->pipeline_fwht_pre_scale_f16[idx],  "fwht_pre_scale_shmem_f16",  fwht_pre_scale_shmem_f16_len,  fwht_pre_scale_shmem_f16_data,  "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows, lanes_spec, vec4_spec }, 1);
+                        ggml_vk_create_pipeline(device, device->pipeline_fwht_post_scale_f32[idx], "fwht_post_scale_shmem_f32", fwht_post_scale_shmem_f32_len, fwht_post_scale_shmem_f32_data, "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows, lanes_spec, vec4_spec }, 1);
+                        ggml_vk_create_pipeline(device, device->pipeline_fwht_post_scale_f16[idx], "fwht_post_scale_shmem_f16", fwht_post_scale_shmem_f16_len, fwht_post_scale_shmem_f16_data, "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows, lanes_spec, vec4_spec }, 1);
+                    }
                     device->fwht_rows_per_wg[idx] = rows;
                 }
             }
@@ -7367,6 +7390,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->disable_fwht_mul_fusion = env_dfm != nullptr && env_dfm[0] != '\0' && strcmp(env_dfm, "0") != 0;
         const char * env_dfv = getenv("GGML_VK_DISABLE_FWHT_VEC");
         device->disable_fwht_vec = env_dfv != nullptr && env_dfv[0] != '\0' && strcmp(env_dfv, "0") != 0;
+        const char * disable_fwht_scale_env = getenv("GGML_VK_DISABLE_FWHT_SCALE_FUSION");
+        device->disable_fwht_scale_fusion = disable_fwht_scale_env != nullptr && atoi(disable_fwht_scale_env) != 0;
         device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
         device->force_stream_k = getenv("GGML_VK_FORCE_STREAM_K") != nullptr;
 
@@ -8888,6 +8913,8 @@ vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const ggml_t
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_SPH3_KV:
+        case GGML_TYPE_SPH2_KV:
             return ctx->device->pipeline_cpy_f32_quant[to];
         default:
             break;
@@ -8921,6 +8948,8 @@ vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const ggml_t
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_SPH3_KV:
+        case GGML_TYPE_SPH2_KV:
             return ctx->device->pipeline_cpy_quant_f32[src->type];
         default:
             break;
@@ -10217,6 +10246,236 @@ void ggml_vk_fwht_mul(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, signs_buf, dst_buf }, pc, { workgroups_x, 1, 1 });
 }
 
+static vk_pipeline ggml_vk_fwht_scale_pipeline(const ggml_backend_vk_context * ctx, ggml_type src_type, int idx, bool pre_scale) {
+    if (idx < 0 || idx >= (int) num_fwht_scale_pipelines) {
+        return nullptr;
+    }
+    if (src_type == GGML_TYPE_F16) {
+        return pre_scale ? ctx->device->pipeline_fwht_pre_scale_f16[idx] : ctx->device->pipeline_fwht_post_scale_f16[idx];
+    }
+    if (src_type == GGML_TYPE_F32) {
+        return pre_scale ? ctx->device->pipeline_fwht_pre_scale_f32[idx] : ctx->device->pipeline_fwht_post_scale_f32[idx];
+    }
+    return nullptr;
+}
+
+bool ggml_vk_can_fuse_fwht_scale(
+        ggml_backend_vk_context * ctx,
+        const struct ggml_cgraph * cgraph,
+        int node_idx,
+        bool pre_scale,
+        bool with_reshape,
+        const ggml_tensor ** scale_out) {
+    if (ctx->device->disable_fwht_scale_fusion) {
+        return false;
+    }
+    if (sizeof(vk_op_fwht_push_constants) > ctx->device->properties.limits.maxPushConstantsSize) {
+        return false;
+    }
+
+    const std::initializer_list<ggml_op> & pattern = pre_scale
+        ? (with_reshape ? mul_reshape_fwht_pattern : mul_fwht_pattern)
+        : (with_reshape ? fwht_reshape_mul_pattern : fwht_mul_pattern);
+    const int count = (int) pattern.size();
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, pattern, { node_idx + count - 1 })) {
+        return false;
+    }
+
+    const ggml_tensor * mul  = nullptr;
+    const ggml_tensor * resh = nullptr;
+    const ggml_tensor * mm   = nullptr;
+    const ggml_tensor * x    = nullptr;
+    const ggml_tensor * s    = nullptr;
+
+    if (pre_scale) {
+        mul  = cgraph->nodes[node_idx + 0];
+        resh = with_reshape ? cgraph->nodes[node_idx + 1] : nullptr;
+        mm   = cgraph->nodes[node_idx + (with_reshape ? 2 : 1)];
+
+        if (mul->src[0] == mul->src[1]) {
+            return false;
+        }
+        if (with_reshape) {
+            if (resh->src[0] != mul || resh->view_offs != 0 || mm->src[1] != resh) {
+                return false;
+            }
+        } else if (mm->src[1] != mul) {
+            return false;
+        }
+        if (mm->src[0] == mul || mm->src[0] == resh) {
+            return false;
+        }
+
+        const bool same0 = ggml_are_same_shape(mul, mul->src[0]);
+        const bool same1 = ggml_are_same_shape(mul, mul->src[1]);
+        if (!same0 && !same1) {
+            return false;
+        }
+        if (same0 && same1) {
+            if (mul->src[0]->op == GGML_OP_NONE && mul->src[1]->op != GGML_OP_NONE) {
+                s = mul->src[0];
+                x = mul->src[1];
+            } else {
+                x = mul->src[0];
+                s = mul->src[1];
+            }
+        } else if (same0) {
+            x = mul->src[0];
+            s = mul->src[1];
+        } else {
+            s = mul->src[0];
+            x = mul->src[1];
+        }
+    } else {
+        mm   = cgraph->nodes[node_idx + 0];
+        resh = with_reshape ? cgraph->nodes[node_idx + 1] : nullptr;
+        mul  = cgraph->nodes[node_idx + (with_reshape ? 2 : 1)];
+
+        const ggml_tensor * expected_in = with_reshape ? resh : mm;
+        if (with_reshape && (resh->src[0] != mm || resh->view_offs != 0)) {
+            return false;
+        }
+        if (mul->src[0] == mul->src[1]) {
+            return false;
+        }
+        if (mul->src[0] == expected_in) {
+            s = mul->src[1];
+        } else if (mul->src[1] == expected_in) {
+            s = mul->src[0];
+        } else {
+            return false;
+        }
+        if (s == mm || s == resh || mm->src[0] == mm->src[1]) {
+            return false;
+        }
+        x = mm->src[1];
+    }
+
+    if (ggml_get_op_params_i32(mm, 1) != GGML_HINT_SRC0_IS_HADAMARD) {
+        return false;
+    }
+
+    const int64_t fwht_n = mm->ne[0];
+    const int idx = ggml_vk_fwht_pipeline_idx(fwht_n);
+    if (idx < 0 || idx >= (int) num_fwht_scale_pipelines || ctx->device->fwht_rows_per_wg[idx] == 0) {
+        return false;
+    }
+    if (mm->src[1]->ne[0] != fwht_n || mm->type != GGML_TYPE_F32 || s->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!pre_scale && (x->ne[0] != fwht_n || mul->type != GGML_TYPE_F32)) {
+        return false;
+    }
+    if (pre_scale && mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (ggml_vk_fwht_scale_pipeline(ctx, x->type, idx, pre_scale) == nullptr) {
+        return false;
+    }
+
+    const ggml_tensor * final_dst = cgraph->nodes[node_idx + count - 1];
+    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(s) || !ggml_is_contiguous(mul) ||
+        !ggml_is_contiguous(mm) || !ggml_is_contiguous(final_dst)) {
+        return false;
+    }
+    if (resh && (!ggml_is_contiguous(resh) || ggml_nelements(resh) != ggml_nelements(final_dst))) {
+        return false;
+    }
+
+    const int64_t total_elem = ggml_nelements(final_dst);
+    const int64_t s_elem = ggml_nelements(s);
+    if (total_elem <= 0 || ggml_nelements(x) != total_elem || (total_elem % fwht_n) != 0) {
+        return false;
+    }
+    if (s_elem < fwht_n || (s_elem % fwht_n) != 0 || !ggml_can_repeat(s, mul)) {
+        return false;
+    }
+    if ((uint64_t) (total_elem / fwht_n) > std::numeric_limits<uint32_t>::max() ||
+        (uint64_t) (s_elem / fwht_n) > std::numeric_limits<uint32_t>::max()) {
+        return false;
+    }
+
+    // Require outer-only broadcasting so row % sign_blocks maps cleanly to data_s
+    bool prefix_ended = false;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        if (!prefix_ended) {
+            if (s->ne[d] == mul->ne[d]) {
+                continue;
+            }
+            if (s->ne[d] != 1) {
+                return false;
+            }
+            prefix_ended = true;
+        } else if (s->ne[d] != 1) {
+            return false;
+        }
+    }
+
+    if ((get_misalign_bytes(ctx, x) % ggml_type_size(x->type)) != 0 ||
+        (get_misalign_bytes(ctx, s) % ggml_type_size(s->type)) != 0 ||
+        (get_misalign_bytes(ctx, final_dst) % ggml_type_size(final_dst->type)) != 0) {
+        return false;
+    }
+
+    if (scale_out) {
+        *scale_out = s;
+    }
+    return true;
+}
+
+void ggml_vk_fwht_scale(
+        ggml_backend_vk_context * ctx,
+        vk_context& subctx,
+        const ggml_tensor * src,
+        const ggml_tensor * scale_tensor,
+        ggml_tensor * dst,
+        int64_t fwht_n,
+        bool pre_scale) {
+    const int idx = ggml_vk_fwht_pipeline_idx(fwht_n);
+    vk_pipeline pipeline = ggml_vk_fwht_scale_pipeline(ctx, src->type, idx, pre_scale);
+    GGML_ASSERT(pipeline != nullptr);
+
+    const uint32_t rows_per_workgroup = ctx->device->fwht_rows_per_wg[idx];
+    GGML_ASSERT(rows_per_workgroup > 0);
+    const uint32_t n_rows     = (uint32_t) (ggml_nelements(dst) / fwht_n);
+    const uint32_t scale_rows = (uint32_t) (ggml_nelements(scale_tensor) / fwht_n);
+    GGML_ASSERT(n_rows > 0 && scale_rows > 0);
+
+    const uint32_t max_workgroups_x = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
+    const uint32_t total_workgroups = CEIL_DIV(n_rows, rows_per_workgroup);
+    const uint32_t workgroups_x     = std::min(total_workgroups, max_workgroups_x);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer src_buf = ggml_vk_tensor_subbuffer(ctx, src, true);
+    const vk_subbuffer s_buf   = ggml_vk_tensor_subbuffer(ctx, scale_tensor, true);
+    const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    const uint64_t a_align = 4ull * ggml_type_size(src->type);
+    vk_op_fwht_push_constants pc = {
+        n_rows,
+        0,
+        0,
+        1.0f / std::sqrt((float) fwht_n),
+        0,
+        scale_rows,
+        0,
+    };
+    init_pushconst_tensor_offsets(ctx, pc, src, scale_tensor, nullptr, nullptr, dst);
+    if (!ctx->device->disable_fwht_vec) {
+        if ((src_buf.offset % a_align) == 0 && (pc.src_offset & 3u) == 0u) {
+            pc.vec_flags |= 1u;
+        }
+        if ((dst_buf.offset % 16u) == 0 && (pc.dst_offset & 3u) == 0u) {
+            pc.vec_flags |= 2u;
+        }
+        if ((s_buf.offset % 16u) == 0 && (pc.sign_offset & 3u) == 0u) {
+            pc.vec_flags |= 4u;
+        }
+    }
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, s_buf, dst_buf }, pc, { workgroups_x, 1, 1 });
+}
+
 static uint32_t ggml_vk_nb_elem(const ggml_tensor * t, int i) {
     return (uint32_t)(t->nb[i] / ggml_type_size(t->type));
 }
@@ -10435,6 +10694,9 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
 
             m_offset += cur_M_size;
         }
+    } else if (ctx->fused_fwht_scale_mode == FWHT_POST_SCALE) {
+        ggml_tensor * fused_dst = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+        ggml_vk_fwht_scale(ctx, subctx, src1, ctx->fused_fwht_scale_tensor, fused_dst, dst->ne[0], false);
     } else if (ggml_vk_can_use_fwht(ctx, src1, dst)) {
         ggml_vk_fwht(ctx, subctx, src1, dst);
     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && ggml_is_permuted(src0) && ggml_is_permuted(src1) && dst->ne[1] == 1 &&
@@ -16614,6 +16876,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     case GGML_OP_MUL:
         if (ctx->fused_mul_fwht) {
             ggml_vk_fwht_mul(ctx, compute_ctx, cgraph, node_idx);
+        } else if (ctx->fused_fwht_scale_mode == FWHT_PRE_SCALE) {
+            const ggml_tensor * mul = cgraph->nodes[node_idx];
+            const ggml_tensor * s   = ctx->fused_fwht_scale_tensor;
+            const ggml_tensor * x   = (mul->src[0] == s) ? mul->src[1] : mul->src[0];
+            ggml_tensor *       dst = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+            ggml_vk_fwht_scale(ctx, compute_ctx, x, s, dst, dst->ne[0], true);
         } else if (ctx->num_additional_fused_ops) {
             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
         } else {
@@ -19228,6 +19496,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_ssm_conv_gate = false;
         ctx->fused_mul_fwht = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+        ctx->fused_fwht_scale_mode = FWHT_SCALE_NONE;
+        ctx->fused_fwht_scale_tensor = nullptr;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
             uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
@@ -19385,6 +19655,26 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 // with a data dependency on that register. The overlap check still
                 // rejects partial overlaps (different base or size).
                 std::fill_n(op_srcs_fused_elementwise, 5, true);
+            } else if (ggml_vk_can_fuse_fwht_scale(ctx, cgraph, i, true, true, &ctx->fused_fwht_scale_tensor)) {
+                ctx->num_additional_fused_ops = 2;
+                ctx->fused_fwht_scale_mode = FWHT_PRE_SCALE;
+                fusion_string = "MUL_RESHAPE_FWHT";
+                std::fill_n(op_srcs_fused_elementwise, 3, false);
+            } else if (ggml_vk_can_fuse_fwht_scale(ctx, cgraph, i, true, false, &ctx->fused_fwht_scale_tensor)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_fwht_scale_mode = FWHT_PRE_SCALE;
+                fusion_string = "MUL_FWHT";
+                std::fill_n(op_srcs_fused_elementwise, 2, false);
+            } else if (ggml_vk_can_fuse_fwht_scale(ctx, cgraph, i, false, true, &ctx->fused_fwht_scale_tensor)) {
+                ctx->num_additional_fused_ops = 2;
+                ctx->fused_fwht_scale_mode = FWHT_POST_SCALE;
+                fusion_string = "FWHT_RESHAPE_MUL";
+                std::fill_n(op_srcs_fused_elementwise, 3, false);
+            } else if (ggml_vk_can_fuse_fwht_scale(ctx, cgraph, i, false, false, &ctx->fused_fwht_scale_tensor)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_fwht_scale_mode = FWHT_POST_SCALE;
+                fusion_string = "FWHT_MUL";
+                std::fill_n(op_srcs_fused_elementwise, 2, false);
             } else if (ggml_vk_can_fuse_topk_qsa(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = topk_qsa_pattern.size() - 1;
                 ctx->fused_topk_qsa = true;
@@ -19504,6 +19794,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_ssm_conv_gate = false;
                 ctx->fused_mul_fwht = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+                ctx->fused_fwht_scale_mode = FWHT_SCALE_NONE;
+                ctx->fused_fwht_scale_tensor = nullptr;
                 fusion_string = nullptr;
             }
         }
@@ -19802,6 +20094,25 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(scale_silu_pattern)) {
             continue;
         }
+        auto const &match_fwht_pattern = [&](const std::initializer_list<ggml_op> &pattern, int start, int mm_offset) -> bool {
+            return !ctx->device->disable_fwht_scale_fusion &&
+                   !ctx->device->disable_fusion &&
+                   match_pattern(pattern, start) &&
+                   ggml_get_op_params_i32(graph->nodes[start + mm_offset], 1) == GGML_HINT_SRC0_IS_HADAMARD;
+        };
+        auto const &keep_fwht_scale_pattern = [&](const std::initializer_list<ggml_op> &pattern, int mm_offset) -> bool {
+            if (!match_fwht_pattern(pattern, first_unused, mm_offset)) {
+                return false;
+            }
+            add_pattern_alloc_deps(pattern, first_unused + (int) pattern.size() - 1);
+            return keep_pattern(pattern);
+        };
+        if (keep_fwht_scale_pattern(mul_reshape_fwht_pattern, 2) ||
+            keep_fwht_scale_pattern(mul_fwht_pattern, 1) ||
+            keep_fwht_scale_pattern(fwht_reshape_mul_pattern, 0) ||
+            keep_fwht_scale_pattern(fwht_mul_pattern, 0)) {
+            continue;
+        }
 
         // First, grab the next unused node.
         current_set.push_back(first_unused);
@@ -19830,6 +20141,20 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 }
                 return false;
             };
+            auto const &in_fwht_scale_pattern = [&](int n) -> bool {
+                auto const &match_pat = [&](const std::initializer_list<ggml_op> &pat, int mm_off) -> bool {
+                    for (int o = 0; o < (int) pat.size(); ++o) {
+                        if (n - o >= 0 && match_fwht_pattern(pat, n - o, mm_off)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                return match_pat(mul_reshape_fwht_pattern, 2) ||
+                       match_pat(mul_fwht_pattern, 1) ||
+                       match_pat(fwht_reshape_mul_pattern, 0) ||
+                       match_pat(fwht_mul_pattern, 0);
+            };
             if (match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_EARLY_SOFTMAX_NORM), j) ||
                 match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SIGMOID_NORM_BIAS), j) ||
                 match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS), j) ||
@@ -19838,6 +20163,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(snake_pattern, j) ||
                 match_mul_reshape_fwht(j) ||
                 in_qsa_pattern(j) ||
+                in_fwht_scale_pattern(j) ||
                 match_pattern(rms_norm_sandwich_pattern, j) ||
                 match_pattern(add_rms_norm_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
@@ -20591,12 +20917,18 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_SPH3_KV:
+                    case GGML_TYPE_SPH2_KV:
                         return true;
                     default:
                         return false;
                     }
                 };
                 if (!fa_kv_ok(op->src[1]->type) || !fa_kv_ok(op->src[2]->type)) {
+                    return false;
+                }
+                if ((HSK % (uint32_t)ggml_blck_size(op->src[1]->type)) != 0 ||
+                    (HSV % (uint32_t)ggml_blck_size(op->src[2]->type)) != 0) {
                     return false;
                 }
                 if ((op->src[1]->type == GGML_TYPE_BF16) != (op->src[2]->type == GGML_TYPE_BF16)) {
@@ -20695,6 +21027,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
                     case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_SPH3_KV:
+                    case GGML_TYPE_SPH2_KV:
                         return true;
                     default:
                         return false;
@@ -20724,6 +21058,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
                     case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_SPH3_KV:
+                    case GGML_TYPE_SPH2_KV:
                         return true;
                     default:
                         break;
@@ -20748,6 +21084,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
                     case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_SPH3_KV:
+                    case GGML_TYPE_SPH2_KV:
                         return true;
                     default:
                         break;

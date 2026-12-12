@@ -2949,8 +2949,10 @@ uint32_t llama_context::graph_max_nodes() const {
     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
     // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
     // models with few tensors per layer (e.g. fused QKV)
-    if (cparams.kv_quantized) {
-        res += 16u*model.hparams.n_layer_all;
+    const char * env_kv_policy = std::getenv("SANDRUNE_KV_POLICY");
+    const bool has_kv_policy = env_kv_policy != nullptr && env_kv_policy[0] != '\0';
+    if (cparams.kv_quantized || has_kv_policy) {
+        res += (has_kv_policy ? 24u : 16u)*model.hparams.n_layer_all;
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling

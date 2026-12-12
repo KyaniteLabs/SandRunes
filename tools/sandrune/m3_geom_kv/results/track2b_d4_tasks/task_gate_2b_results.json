@@ -1,0 +1,1886 @@
+{
+  "mode": "task_gate_2b",
+  "passed": true,
+  "completion_audit": {
+    "ok": true,
+    "issues": []
+  },
+  "gpu_name": "NVIDIA L4",
+  "peak_vram_gib": 12.146,
+  "total_wall_s": 955.69,
+  "active_compute_s": 908.47,
+  "paid_resource_pct": 95.06,
+  "models": {
+    "lfm3": {
+      "model_key": "lfm3",
+      "hf_id": "LiquidAI/LFM3-1.7B",
+      "n_attn_layers": 11,
+      "partial_rope_layers": [
+        2,
+        6,
+        10,
+        14,
+        18,
+        22
+      ],
+      "sliding_layers": [
+        4,
+        8,
+        12,
+        16,
+        20
+      ],
+      "expected_seq_lens": [
+        4096,
+        8192
+      ],
+      "expected_windows_per_stratum": 0,
+      "expected_task_arms": [
+        "identity",
+        "sandrune_rot_ll2_qk32",
+        "equil_sandrune_rot_ll2_qk32",
+        "geom_equil_rht_sph_2b",
+        "geom_equil_d4_2b"
+      ],
+      "expected_mcq_n": 12,
+      "expected_niah_n": 10,
+      "identity_parity_max_diff": 0.0,
+      "load_s": 17.59,
+      "active_compute_s": 274.1,
+      "stopped_early_wall_brake": false,
+      "calibration_summary": {
+        "layers": {
+          "2": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 29731.61328125,
+            "v_channel_rms_ratio_max_min": 2.9416770935058594,
+            "k_kurtosis_mean": 2.6758148670196533,
+            "v_kurtosis_mean": 3.4330921173095703,
+            "wh_dc_energy_frac": 0.007925685495138168,
+            "rht_dc_energy_frac": 0.008167320862412453,
+            "wh_peak_energy_frac": 0.06276759132742882,
+            "rht_peak_energy_frac": 0.0628428477793932,
+            "rope_energy_frac": 0.5673238755057036,
+            "nope_energy_frac": 0.4326761244942963,
+            "is_partial_rope_layer": true
+          },
+          "4": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 5.959912300109863,
+            "v_channel_rms_ratio_max_min": 2.9510657787323,
+            "k_kurtosis_mean": 3.0655484199523926,
+            "v_kurtosis_mean": 3.5011680126190186,
+            "wh_dc_energy_frac": 0.007769647985696793,
+            "rht_dc_energy_frac": 0.007600742392241955,
+            "wh_peak_energy_frac": 0.062000107020139694,
+            "rht_peak_energy_frac": 0.062247208009163536,
+            "rope_energy_frac": 0.3728805218351747,
+            "nope_energy_frac": 0.6271194781648253,
+            "is_partial_rope_layer": false
+          },
+          "6": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 8.548508644104004,
+            "v_channel_rms_ratio_max_min": 3.672783374786377,
+            "k_kurtosis_mean": 2.75406551361084,
+            "v_kurtosis_mean": 3.856682300567627,
+            "wh_dc_energy_frac": 0.008374513126909733,
+            "rht_dc_energy_frac": 0.007045276463031769,
+            "wh_peak_energy_frac": 0.06227113679051399,
+            "rht_peak_energy_frac": 0.06223149411380291,
+            "rope_energy_frac": 0.2545087456579761,
+            "nope_energy_frac": 0.7454912543420239,
+            "is_partial_rope_layer": true
+          },
+          "8": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 17.57231903076172,
+            "v_channel_rms_ratio_max_min": 3.50736665725708,
+            "k_kurtosis_mean": 3.058089017868042,
+            "v_kurtosis_mean": 4.922886848449707,
+            "wh_dc_energy_frac": 0.007704668678343296,
+            "rht_dc_energy_frac": 0.007565748877823353,
+            "wh_peak_energy_frac": 0.06261438503861427,
+            "rht_peak_energy_frac": 0.0627347578605016,
+            "rope_energy_frac": 0.45833990421966425,
+            "nope_energy_frac": 0.5416600957803358,
+            "is_partial_rope_layer": false
+          },
+          "10": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 29.77273178100586,
+            "v_channel_rms_ratio_max_min": 4.29844856262207,
+            "k_kurtosis_mean": 3.2087512016296387,
+            "v_kurtosis_mean": 6.597302436828613,
+            "wh_dc_energy_frac": 0.008589155972003937,
+            "rht_dc_energy_frac": 0.0077322907745838165,
+            "wh_peak_energy_frac": 0.059711686645944916,
+            "rht_peak_energy_frac": 0.060040280843774475,
+            "rope_energy_frac": 0.09183429980465403,
+            "nope_energy_frac": 0.9081657001953459,
+            "is_partial_rope_layer": true
+          },
+          "12": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 33.48591995239258,
+            "v_channel_rms_ratio_max_min": 3.3460397720336914,
+            "k_kurtosis_mean": 2.9908761978149414,
+            "v_kurtosis_mean": 3.19126558303833,
+            "wh_dc_energy_frac": 0.007729816250503063,
+            "rht_dc_energy_frac": 0.007837502285838127,
+            "wh_peak_energy_frac": 0.06185259111225605,
+            "rht_peak_energy_frac": 0.06191096951564153,
+            "rope_energy_frac": 0.3156976341665028,
+            "nope_energy_frac": 0.6843023658334972,
+            "is_partial_rope_layer": false
+          },
+          "14": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 180.7855224609375,
+            "v_channel_rms_ratio_max_min": 3.4400527477264404,
+            "k_kurtosis_mean": 3.4684977531433105,
+            "v_kurtosis_mean": 3.454458475112915,
+            "wh_dc_energy_frac": 0.007512138690799475,
+            "rht_dc_energy_frac": 0.007586095482110977,
+            "wh_peak_energy_frac": 0.059097458298007645,
+            "rht_peak_energy_frac": 0.05907171033322811,
+            "rope_energy_frac": 0.07055621535778644,
+            "nope_energy_frac": 0.9294437846422136,
+            "is_partial_rope_layer": true
+          },
+          "16": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 38804.97265625,
+            "v_channel_rms_ratio_max_min": 3.1086623668670654,
+            "k_kurtosis_mean": 3.0738635063171387,
+            "v_kurtosis_mean": 3.5918359756469727,
+            "wh_dc_energy_frac": 0.008597442880272865,
+            "rht_dc_energy_frac": 0.008528623729944229,
+            "wh_peak_energy_frac": 0.06166709711154302,
+            "rht_peak_energy_frac": 0.06141944043338299,
+            "rope_energy_frac": 0.28867728806895293,
+            "nope_energy_frac": 0.7113227119310471,
+            "is_partial_rope_layer": false
+          },
+          "18": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 50318.1640625,
+            "v_channel_rms_ratio_max_min": 3.1161019802093506,
+            "k_kurtosis_mean": 1.73320472240448,
+            "v_kurtosis_mean": 2.55911922454834,
+            "wh_dc_energy_frac": 0.008068454451858997,
+            "rht_dc_energy_frac": 0.0055920397862792015,
+            "wh_peak_energy_frac": 0.02087066477785508,
+            "rht_peak_energy_frac": 0.020898031381269295,
+            "rope_energy_frac": 0.020127033064400085,
+            "nope_energy_frac": 0.9798729669355999,
+            "is_partial_rope_layer": true
+          },
+          "20": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 80.60435485839844,
+            "v_channel_rms_ratio_max_min": 3.897719144821167,
+            "k_kurtosis_mean": 3.133176326751709,
+            "v_kurtosis_mean": 4.489675521850586,
+            "wh_dc_energy_frac": 0.007371643092483282,
+            "rht_dc_energy_frac": 0.008166066370904446,
+            "wh_peak_energy_frac": 0.06266946469744046,
+            "rht_peak_energy_frac": 0.0625496885428826,
+            "rope_energy_frac": 0.3139354241729543,
+            "nope_energy_frac": 0.6860645758270457,
+            "is_partial_rope_layer": false
+          },
+          "22": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 30034.431640625,
+            "v_channel_rms_ratio_max_min": 2.1560685634613037,
+            "k_kurtosis_mean": 2.712801694869995,
+            "v_kurtosis_mean": 4.085473537445068,
+            "wh_dc_energy_frac": 0.007857335731387138,
+            "rht_dc_energy_frac": 0.008250071667134762,
+            "wh_peak_energy_frac": 0.06019303140540918,
+            "rht_peak_energy_frac": 0.06001751062770685,
+            "rope_energy_frac": 0.1572467568408158,
+            "nope_energy_frac": 0.8427532431591842,
+            "is_partial_rope_layer": true
+          }
+        }
+      },
+      "head_probe_summary": {},
+      "corpus_fingerprints": {
+        "eval_split": "wide_confirm",
+        "pilot_prefix_tokens_skipped": 8192,
+        "calib_eval_window_overlap": 0,
+        "cross_seq_len_window_overlap": 0,
+        "calib_window_hashes": [
+          "018398871967cf91",
+          "21650323b3810413",
+          "2e4ed3355e738257",
+          "a7295538da3a1df6",
+          "ce6de62785e0437d",
+          "dfacbcba61b86fec"
+        ],
+        "eval_window_hashes_by_seq": {
+          "4096": {
+            "prose_long": [],
+            "code_long": [],
+            "retrieval_long": []
+          },
+          "8192": {
+            "prose_long": [],
+            "code_long": [],
+            "retrieval_long": []
+          }
+        },
+        "longbench_mcq_ids_by_seq": {
+          "4096": [
+            "66ec56dd821e116aacb1cd0e",
+            "66ebd55f5a08c7b9b35e0698",
+            "670cf1c0bb02136c067d26e5",
+            "67239fd9bb02136c067d6ff7",
+            "66f39aa7821e116aacb2da76",
+            "66f958b3bb02136c067c5219",
+            "66f618f1bb02136c067c16f9",
+            "66f8d4b3bb02136c067c45c2",
+            "6724631ebb02136c067d7300",
+            "66fa3843bb02136c067c655d",
+            "670fb813bb02136c067d2bec",
+            "66ecfe1e821e116aacb1e41c"
+          ],
+          "8192": [
+            "66ec56dd821e116aacb1cd0e",
+            "66ebd55f5a08c7b9b35e0698",
+            "670cf1c0bb02136c067d26e5",
+            "67239fd9bb02136c067d6ff7",
+            "66f39aa7821e116aacb2da76",
+            "66f958b3bb02136c067c5219",
+            "66f618f1bb02136c067c16f9",
+            "66f8d4b3bb02136c067c45c2",
+            "6724631ebb02136c067d7300",
+            "66fa3843bb02136c067c655d",
+            "670fb813bb02136c067d2bec",
+            "66ecfe1e821e116aacb1e41c"
+          ]
+        },
+        "niah_prompt_hashes_by_seq": {
+          "4096": [
+            "5acbac6eb71dc6b2",
+            "efd54d688f910c8c",
+            "1aacb54bd09658f5",
+            "03452d8750b0c678",
+            "41f605a623cf5507",
+            "8a951fb45eda8c75",
+            "80e7a4fee55f1fba",
+            "afc0f70dff55b1e9",
+            "14539c77044d15c9",
+            "4fca73d80bd81a22"
+          ],
+          "8192": [
+            "77c35c8ed01db11b",
+            "d481996ff1d3dc95",
+            "97f7b7961ab1ea50",
+            "fdd0306e280578bd",
+            "108c084cbb0be11b",
+            "d517fcdb600b8312",
+            "3e1bd7246eb206f3",
+            "ca83304cd903a3bb",
+            "1ae574b807834bad",
+            "6d856abeb97d216c"
+          ]
+        }
+      },
+      "seq_len_results": {
+        "4096": {
+          "sandrune_rot_ll2_qk32": {
+            "description": "Sandrune H128/H64 + LloydMax-2b QK=32 (2.50 bpb)",
+            "family": "baseline",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.5,
+            "bpb_v": 2.5,
+            "bpb_avg": 2.5,
+            "bytes_k": 40.0,
+            "bytes_v": 40.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 3,
+                "accuracy": 0.25
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 8,
+                "accuracy": 0.8,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 2
+                  }
+                }
+              }
+            }
+          },
+          "equil_sandrune_rot_ll2_qk32": {
+            "description": "Equilibrated Sandrune H128/H64 + LloydMax-2b QK=32 (2.50 bpb)",
+            "family": "equil_baseline",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.5,
+            "bpb_v": 2.5,
+            "bpb_avg": 2.5,
+            "bytes_k": 40.0,
+            "bytes_v": 40.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 3,
+                "accuracy": 0.25
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 9,
+                "accuracy": 0.9,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 2
+                  }
+                }
+              }
+            }
+          },
+          "geom_equil_rht_sph_2b": {
+            "description": "Diagonal-equilibrated RHT + 2b Spherical",
+            "family": "G5a_equil_rht_sph",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.125,
+            "bpb_v": 2.125,
+            "bpb_avg": 2.125,
+            "bytes_k": 34.0,
+            "bytes_v": 34.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 4,
+                "accuracy": 0.3333333333333333
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 6,
+                "accuracy": 0.6,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 2
+                  }
+                }
+              }
+            }
+          },
+          "geom_equil_d4_2b": {
+            "description": "Diagonal-equilibrated RHT + 4D D4 spherical lattice VQ (2.125 bpb / 34.0 B)",
+            "family": "G4_equil_d4_lattice",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.125,
+            "bpb_v": 2.125,
+            "bpb_avg": 2.125,
+            "bytes_k": 34.0,
+            "bytes_v": 34.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 4,
+                "accuracy": 0.3333333333333333
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 9,
+                "accuracy": 0.9,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 2
+                  }
+                }
+              }
+            }
+          },
+          "identity": {
+            "family": "reference",
+            "tier_bpb": 16.0,
+            "bpb_avg": 16.0,
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 2,
+                "accuracy": 0.16666666666666666
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 9,
+                "accuracy": 0.9,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 2
+                  }
+                }
+              }
+            }
+          }
+        },
+        "8192": {
+          "sandrune_rot_ll2_qk32": {
+            "description": "Sandrune H128/H64 + LloydMax-2b QK=32 (2.50 bpb)",
+            "family": "baseline",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.5,
+            "bpb_v": 2.5,
+            "bpb_avg": 2.5,
+            "bytes_k": 40.0,
+            "bytes_v": 40.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 2,
+                "accuracy": 0.16666666666666666
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 8,
+                "accuracy": 0.8,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 2
+                  }
+                }
+              }
+            }
+          },
+          "equil_sandrune_rot_ll2_qk32": {
+            "description": "Equilibrated Sandrune H128/H64 + LloydMax-2b QK=32 (2.50 bpb)",
+            "family": "equil_baseline",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.5,
+            "bpb_v": 2.5,
+            "bpb_avg": 2.5,
+            "bytes_k": 40.0,
+            "bytes_v": 40.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 3,
+                "accuracy": 0.25
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 7,
+                "accuracy": 0.7,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 1
+                  }
+                }
+              }
+            }
+          },
+          "geom_equil_rht_sph_2b": {
+            "description": "Diagonal-equilibrated RHT + 2b Spherical",
+            "family": "G5a_equil_rht_sph",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.125,
+            "bpb_v": 2.125,
+            "bpb_avg": 2.125,
+            "bytes_k": 34.0,
+            "bytes_v": 34.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 4,
+                "accuracy": 0.3333333333333333
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 8,
+                "accuracy": 0.8,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 2
+                  }
+                }
+              }
+            }
+          },
+          "geom_equil_d4_2b": {
+            "description": "Diagonal-equilibrated RHT + 4D D4 spherical lattice VQ (2.125 bpb / 34.0 B)",
+            "family": "G4_equil_d4_lattice",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.125,
+            "bpb_v": 2.125,
+            "bpb_avg": 2.125,
+            "bytes_k": 34.0,
+            "bytes_v": 34.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 4,
+                "accuracy": 0.3333333333333333
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 9,
+                "accuracy": 0.9,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 2
+                  }
+                }
+              }
+            }
+          },
+          "identity": {
+            "family": "reference",
+            "tier_bpb": 16.0,
+            "bpb_avg": 16.0,
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 2,
+                "accuracy": 0.16666666666666666
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 8,
+                "accuracy": 0.8,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 2
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "qwen3": {
+      "model_key": "qwen3",
+      "hf_id": "Qwen/Qwen3-4B",
+      "n_attn_layers": 36,
+      "partial_rope_layers": [],
+      "sliding_layers": [],
+      "expected_seq_lens": [
+        4096,
+        8192
+      ],
+      "expected_windows_per_stratum": 0,
+      "expected_task_arms": [
+        "identity",
+        "sandrune_rot_ll2_qk32",
+        "equil_sandrune_rot_ll2_qk32",
+        "geom_equil_rht_sph_2b",
+        "geom_equil_d4_2b"
+      ],
+      "expected_mcq_n": 12,
+      "expected_niah_n": 10,
+      "identity_parity_max_diff": 0.0,
+      "load_s": 28.63,
+      "active_compute_s": 634.37,
+      "stopped_early_wall_brake": false,
+      "calibration_summary": {
+        "layers": {
+          "0": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 345.56048583984375,
+            "v_channel_rms_ratio_max_min": 5.530518531799316,
+            "k_kurtosis_mean": 4.0038251876831055,
+            "v_kurtosis_mean": 4.503053188323975,
+            "wh_dc_energy_frac": 0.007843895815312862,
+            "rht_dc_energy_frac": 0.0075003523379564285,
+            "wh_peak_energy_frac": 0.015113194473087788,
+            "rht_peak_energy_frac": 0.014985963702201843,
+            "rope_energy_frac": 0.015266277886915659,
+            "nope_energy_frac": 0.9847337221130843,
+            "is_partial_rope_layer": false
+          },
+          "1": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 71.57048034667969,
+            "v_channel_rms_ratio_max_min": 4.6587748527526855,
+            "k_kurtosis_mean": 2.8280720710754395,
+            "v_kurtosis_mean": 4.261349678039551,
+            "wh_dc_energy_frac": 0.007963862270116806,
+            "rht_dc_energy_frac": 0.006745905615389347,
+            "wh_peak_energy_frac": 0.036937059834599495,
+            "rht_peak_energy_frac": 0.03738594986498356,
+            "rope_energy_frac": 0.10858781040006109,
+            "nope_energy_frac": 0.891412189599939,
+            "is_partial_rope_layer": false
+          },
+          "2": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 21.071773529052734,
+            "v_channel_rms_ratio_max_min": 2.92305326461792,
+            "k_kurtosis_mean": 3.177952766418457,
+            "v_kurtosis_mean": 3.782933235168457,
+            "wh_dc_energy_frac": 0.009450678713619709,
+            "rht_dc_energy_frac": 0.009235162287950516,
+            "wh_peak_energy_frac": 0.055424559861421585,
+            "rht_peak_energy_frac": 0.05668844158450762,
+            "rope_energy_frac": 0.23703488031019662,
+            "nope_energy_frac": 0.7629651196898034,
+            "is_partial_rope_layer": false
+          },
+          "3": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 16.865121841430664,
+            "v_channel_rms_ratio_max_min": 3.5812883377075195,
+            "k_kurtosis_mean": 2.7581119537353516,
+            "v_kurtosis_mean": 3.48714542388916,
+            "wh_dc_energy_frac": 0.008292779326438904,
+            "rht_dc_energy_frac": 0.00694483146071434,
+            "wh_peak_energy_frac": 0.061994666854540505,
+            "rht_peak_energy_frac": 0.058099704484144844,
+            "rope_energy_frac": 0.24897879580326382,
+            "nope_energy_frac": 0.7510212041967362,
+            "is_partial_rope_layer": false
+          },
+          "4": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 52.6923713684082,
+            "v_channel_rms_ratio_max_min": 2.3585903644561768,
+            "k_kurtosis_mean": 2.9808106422424316,
+            "v_kurtosis_mean": 3.75400972366333,
+            "wh_dc_energy_frac": 0.011539878323674202,
+            "rht_dc_energy_frac": 0.006468302104622126,
+            "wh_peak_energy_frac": 0.04234254484375318,
+            "rht_peak_energy_frac": 0.04237036655346552,
+            "rope_energy_frac": 0.0767409630141859,
+            "nope_energy_frac": 0.9232590369858141,
+            "is_partial_rope_layer": false
+          },
+          "5": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 85.7536392211914,
+            "v_channel_rms_ratio_max_min": 3.398395299911499,
+            "k_kurtosis_mean": 2.8642354011535645,
+            "v_kurtosis_mean": 3.646686553955078,
+            "wh_dc_energy_frac": 0.007077308837324381,
+            "rht_dc_energy_frac": 0.006286898162215948,
+            "wh_peak_energy_frac": 0.04180504816273848,
+            "rht_peak_energy_frac": 0.04270411220689615,
+            "rope_energy_frac": 0.17485832252875383,
+            "nope_energy_frac": 0.8251416774712462,
+            "is_partial_rope_layer": false
+          },
+          "6": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 42.563819885253906,
+            "v_channel_rms_ratio_max_min": 2.4183223247528076,
+            "k_kurtosis_mean": 2.9045052528381348,
+            "v_kurtosis_mean": 4.121645927429199,
+            "wh_dc_energy_frac": 0.006294301711022854,
+            "rht_dc_energy_frac": 0.006804296746850014,
+            "wh_peak_energy_frac": 0.043879892056186996,
+            "rht_peak_energy_frac": 0.04377721001704534,
+            "rope_energy_frac": 0.14231058143016406,
+            "nope_energy_frac": 0.8576894185698359,
+            "is_partial_rope_layer": false
+          },
+          "7": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 16.391033172607422,
+            "v_channel_rms_ratio_max_min": 3.6733782291412354,
+            "k_kurtosis_mean": 2.782985210418701,
+            "v_kurtosis_mean": 3.4253740310668945,
+            "wh_dc_energy_frac": 0.007328876294195652,
+            "rht_dc_energy_frac": 0.006462751422077417,
+            "wh_peak_energy_frac": 0.060114745050668716,
+            "rht_peak_energy_frac": 0.060504283756017685,
+            "rope_energy_frac": 0.3575241143734407,
+            "nope_energy_frac": 0.6424758856265593,
+            "is_partial_rope_layer": false
+          },
+          "8": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 70.91604614257812,
+            "v_channel_rms_ratio_max_min": 2.578970432281494,
+            "k_kurtosis_mean": 2.8888988494873047,
+            "v_kurtosis_mean": 3.636904716491699,
+            "wh_dc_energy_frac": 0.0049803354777395725,
+            "rht_dc_energy_frac": 0.0100937495008111,
+            "wh_peak_energy_frac": 0.03785581203798453,
+            "rht_peak_energy_frac": 0.03805208827058474,
+            "rope_energy_frac": 0.08184812043493661,
+            "nope_energy_frac": 0.9181518795650634,
+            "is_partial_rope_layer": false
+          },
+          "9": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 14.510512351989746,
+            "v_channel_rms_ratio_max_min": 2.634986400604248,
+            "k_kurtosis_mean": 2.8799874782562256,
+            "v_kurtosis_mean": 3.4433209896087646,
+            "wh_dc_energy_frac": 0.009184680879116058,
+            "rht_dc_energy_frac": 0.005837979260832071,
+            "wh_peak_energy_frac": 0.06054797333975633,
+            "rht_peak_energy_frac": 0.06024326632420222,
+            "rope_energy_frac": 0.2130863225509998,
+            "nope_energy_frac": 0.7869136774490002,
+            "is_partial_rope_layer": false
+          },
+          "10": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 48.99879837036133,
+            "v_channel_rms_ratio_max_min": 2.842172622680664,
+            "k_kurtosis_mean": 2.8767237663269043,
+            "v_kurtosis_mean": 3.5455102920532227,
+            "wh_dc_energy_frac": 0.008444944396615028,
+            "rht_dc_energy_frac": 0.007151939906179905,
+            "wh_peak_energy_frac": 0.04648390722771486,
+            "rht_peak_energy_frac": 0.046024211371938385,
+            "rope_energy_frac": 0.11345894960518488,
+            "nope_energy_frac": 0.8865410503948151,
+            "is_partial_rope_layer": false
+          },
+          "11": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 48.78843688964844,
+            "v_channel_rms_ratio_max_min": 3.1971662044525146,
+            "k_kurtosis_mean": 2.8169684410095215,
+            "v_kurtosis_mean": 3.4996328353881836,
+            "wh_dc_energy_frac": 0.009194506332278252,
+            "rht_dc_energy_frac": 0.006629106123000383,
+            "wh_peak_energy_frac": 0.050057314336299896,
+            "rht_peak_energy_frac": 0.05018633417785168,
+            "rope_energy_frac": 0.13706903877405188,
+            "nope_energy_frac": 0.8629309612259481,
+            "is_partial_rope_layer": false
+          },
+          "12": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 51.1369514465332,
+            "v_channel_rms_ratio_max_min": 3.175032377243042,
+            "k_kurtosis_mean": 2.8232979774475098,
+            "v_kurtosis_mean": 3.3033406734466553,
+            "wh_dc_energy_frac": 0.008250081911683083,
+            "rht_dc_energy_frac": 0.007382409647107124,
+            "wh_peak_energy_frac": 0.05447357085843881,
+            "rht_peak_energy_frac": 0.054773605739076935,
+            "rope_energy_frac": 0.17490586374028907,
+            "nope_energy_frac": 0.825094136259711,
+            "is_partial_rope_layer": false
+          },
+          "13": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 283.4219970703125,
+            "v_channel_rms_ratio_max_min": 4.121323108673096,
+            "k_kurtosis_mean": 2.8779332637786865,
+            "v_kurtosis_mean": 3.85553240776062,
+            "wh_dc_energy_frac": 0.007245802320539951,
+            "rht_dc_energy_frac": 0.008222972974181175,
+            "wh_peak_energy_frac": 0.06045410347481569,
+            "rht_peak_energy_frac": 0.060376970718304314,
+            "rope_energy_frac": 0.2129634492728218,
+            "nope_energy_frac": 0.7870365507271783,
+            "is_partial_rope_layer": false
+          },
+          "14": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 55.230125427246094,
+            "v_channel_rms_ratio_max_min": 3.5314650535583496,
+            "k_kurtosis_mean": 2.8469533920288086,
+            "v_kurtosis_mean": 3.4092161655426025,
+            "wh_dc_energy_frac": 0.0070685530081391335,
+            "rht_dc_energy_frac": 0.008424279280006886,
+            "wh_peak_energy_frac": 0.05415070864061514,
+            "rht_peak_energy_frac": 0.05403933301568031,
+            "rope_energy_frac": 0.18164203245284663,
+            "nope_energy_frac": 0.8183579675471534,
+            "is_partial_rope_layer": false
+          },
+          "15": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 79.82987976074219,
+            "v_channel_rms_ratio_max_min": 4.0620927810668945,
+            "k_kurtosis_mean": 2.825833797454834,
+            "v_kurtosis_mean": 4.546551704406738,
+            "wh_dc_energy_frac": 0.0073685715906322,
+            "rht_dc_energy_frac": 0.0071203145198524,
+            "wh_peak_energy_frac": 0.05974551476538181,
+            "rht_peak_energy_frac": 0.060373260329167046,
+            "rope_energy_frac": 0.2492516026297328,
+            "nope_energy_frac": 0.7507483973702672,
+            "is_partial_rope_layer": false
+          },
+          "16": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 164.59315490722656,
+            "v_channel_rms_ratio_max_min": 2.925767421722412,
+            "k_kurtosis_mean": 2.95835280418396,
+            "v_kurtosis_mean": 6.578949928283691,
+            "wh_dc_energy_frac": 0.006861791480332613,
+            "rht_dc_energy_frac": 0.008895432576537132,
+            "wh_peak_energy_frac": 0.05966316039363543,
+            "rht_peak_energy_frac": 0.0581130130837361,
+            "rope_energy_frac": 0.20856257453573995,
+            "nope_energy_frac": 0.7914374254642601,
+            "is_partial_rope_layer": false
+          },
+          "17": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 113.96234130859375,
+            "v_channel_rms_ratio_max_min": 3.5850284099578857,
+            "k_kurtosis_mean": 3.063295841217041,
+            "v_kurtosis_mean": 6.391448020935059,
+            "wh_dc_energy_frac": 0.007951254956424236,
+            "rht_dc_energy_frac": 0.007557987701147795,
+            "wh_peak_energy_frac": 0.05814166118701299,
+            "rht_peak_energy_frac": 0.05917428868512312,
+            "rope_energy_frac": 0.13560562471993304,
+            "nope_energy_frac": 0.864394375280067,
+            "is_partial_rope_layer": false
+          },
+          "18": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 75.19379425048828,
+            "v_channel_rms_ratio_max_min": 3.2048964500427246,
+            "k_kurtosis_mean": 3.045999765396118,
+            "v_kurtosis_mean": 8.257009506225586,
+            "wh_dc_energy_frac": 0.00888250581920147,
+            "rht_dc_energy_frac": 0.00975002907216549,
+            "wh_peak_energy_frac": 0.05811353214085102,
+            "rht_peak_energy_frac": 0.05797935277223587,
+            "rope_energy_frac": 0.134254275098449,
+            "nope_energy_frac": 0.865745724901551,
+            "is_partial_rope_layer": false
+          },
+          "19": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 37.515480041503906,
+            "v_channel_rms_ratio_max_min": 3.3434741497039795,
+            "k_kurtosis_mean": 2.94407320022583,
+            "v_kurtosis_mean": 3.2511463165283203,
+            "wh_dc_energy_frac": 0.010846138931810856,
+            "rht_dc_energy_frac": 0.008448684588074684,
+            "wh_peak_energy_frac": 0.060300083830952644,
+            "rht_peak_energy_frac": 0.06032536365091801,
+            "rope_energy_frac": 0.17805690545278274,
+            "nope_energy_frac": 0.8219430945472173,
+            "is_partial_rope_layer": false
+          },
+          "20": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 114.275146484375,
+            "v_channel_rms_ratio_max_min": 3.281790018081665,
+            "k_kurtosis_mean": 3.083907127380371,
+            "v_kurtosis_mean": 3.230790615081787,
+            "wh_dc_energy_frac": 0.007800242863595486,
+            "rht_dc_energy_frac": 0.007027371786534786,
+            "wh_peak_energy_frac": 0.05985782419641813,
+            "rht_peak_energy_frac": 0.058790878082315125,
+            "rope_energy_frac": 0.1218183836794064,
+            "nope_energy_frac": 0.8781816163205937,
+            "is_partial_rope_layer": false
+          },
+          "21": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 199.35279846191406,
+            "v_channel_rms_ratio_max_min": 3.5516626834869385,
+            "k_kurtosis_mean": 3.024310827255249,
+            "v_kurtosis_mean": 3.2069759368896484,
+            "wh_dc_energy_frac": 0.007060629781335592,
+            "rht_dc_energy_frac": 0.007874010130763054,
+            "wh_peak_energy_frac": 0.05663685314357281,
+            "rht_peak_energy_frac": 0.05849252703289191,
+            "rope_energy_frac": 0.1382905481795064,
+            "nope_energy_frac": 0.8617094518204936,
+            "is_partial_rope_layer": false
+          },
+          "22": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 276.14776611328125,
+            "v_channel_rms_ratio_max_min": 2.7992541790008545,
+            "k_kurtosis_mean": 2.9966440200805664,
+            "v_kurtosis_mean": 3.333862781524658,
+            "wh_dc_energy_frac": 0.00519355246797204,
+            "rht_dc_energy_frac": 0.009187476709485054,
+            "wh_peak_energy_frac": 0.057622568060954414,
+            "rht_peak_energy_frac": 0.05993869031469027,
+            "rope_energy_frac": 0.14094255824666185,
+            "nope_energy_frac": 0.8590574417533382,
+            "is_partial_rope_layer": false
+          },
+          "23": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 306.8121032714844,
+            "v_channel_rms_ratio_max_min": 3.041916847229004,
+            "k_kurtosis_mean": 3.1061487197875977,
+            "v_kurtosis_mean": 3.4688401222229004,
+            "wh_dc_energy_frac": 0.010227318853139877,
+            "rht_dc_energy_frac": 0.007879963144659996,
+            "wh_peak_energy_frac": 0.05864177271723747,
+            "rht_peak_energy_frac": 0.056789799282948174,
+            "rope_energy_frac": 0.128680409173069,
+            "nope_energy_frac": 0.871319590826931,
+            "is_partial_rope_layer": false
+          },
+          "24": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 240.73065185546875,
+            "v_channel_rms_ratio_max_min": 2.9096293449401855,
+            "k_kurtosis_mean": 3.147493839263916,
+            "v_kurtosis_mean": 3.5977206230163574,
+            "wh_dc_energy_frac": 0.007001789752393961,
+            "rht_dc_energy_frac": 0.00763108441606164,
+            "wh_peak_energy_frac": 0.05919736561675867,
+            "rht_peak_energy_frac": 0.05950357889135679,
+            "rope_energy_frac": 0.13641474738006382,
+            "nope_energy_frac": 0.8635852526199361,
+            "is_partial_rope_layer": false
+          },
+          "25": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 356.1816101074219,
+            "v_channel_rms_ratio_max_min": 2.7655692100524902,
+            "k_kurtosis_mean": 3.0161118507385254,
+            "v_kurtosis_mean": 3.546786308288574,
+            "wh_dc_energy_frac": 0.00778832845389843,
+            "rht_dc_energy_frac": 0.010800591669976711,
+            "wh_peak_energy_frac": 0.062304494281609855,
+            "rht_peak_energy_frac": 0.058704860508441925,
+            "rope_energy_frac": 0.20439760188873674,
+            "nope_energy_frac": 0.7956023981112632,
+            "is_partial_rope_layer": false
+          },
+          "26": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 255.3251953125,
+            "v_channel_rms_ratio_max_min": 2.4210567474365234,
+            "k_kurtosis_mean": 3.248657703399658,
+            "v_kurtosis_mean": 3.6093430519104004,
+            "wh_dc_energy_frac": 0.010244782082736492,
+            "rht_dc_energy_frac": 0.010953345336019993,
+            "wh_peak_energy_frac": 0.06011039266983668,
+            "rht_peak_energy_frac": 0.06018918131788572,
+            "rope_energy_frac": 0.19279518202984505,
+            "nope_energy_frac": 0.807204817970155,
+            "is_partial_rope_layer": false
+          },
+          "27": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 456.86578369140625,
+            "v_channel_rms_ratio_max_min": 2.5674448013305664,
+            "k_kurtosis_mean": 3.1510965824127197,
+            "v_kurtosis_mean": 3.5680363178253174,
+            "wh_dc_energy_frac": 0.00771776819601655,
+            "rht_dc_energy_frac": 0.00785769522190094,
+            "wh_peak_energy_frac": 0.059296900406479836,
+            "rht_peak_energy_frac": 0.05873089904586474,
+            "rope_energy_frac": 0.23056885238118463,
+            "nope_energy_frac": 0.7694311476188154,
+            "is_partial_rope_layer": false
+          },
+          "28": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 15.727273941040039,
+            "v_channel_rms_ratio_max_min": 2.591437578201294,
+            "k_kurtosis_mean": 3.014573335647583,
+            "v_kurtosis_mean": 3.570600986480713,
+            "wh_dc_energy_frac": 0.0058292062021791935,
+            "rht_dc_energy_frac": 0.005435800179839134,
+            "wh_peak_energy_frac": 0.06060166098177433,
+            "rht_peak_energy_frac": 0.05970922919611136,
+            "rope_energy_frac": 0.21899327339932922,
+            "nope_energy_frac": 0.7810067266006708,
+            "is_partial_rope_layer": false
+          },
+          "29": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 494.09075927734375,
+            "v_channel_rms_ratio_max_min": 2.1735496520996094,
+            "k_kurtosis_mean": 3.2002105712890625,
+            "v_kurtosis_mean": 4.218494892120361,
+            "wh_dc_energy_frac": 0.006336659658700228,
+            "rht_dc_energy_frac": 0.007704127114266157,
+            "wh_peak_energy_frac": 0.05845784458021323,
+            "rht_peak_energy_frac": 0.05878104269504547,
+            "rope_energy_frac": 0.1436860721510243,
+            "nope_energy_frac": 0.8563139278489758,
+            "is_partial_rope_layer": false
+          },
+          "30": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 20.828941345214844,
+            "v_channel_rms_ratio_max_min": 3.3184123039245605,
+            "k_kurtosis_mean": 3.035071611404419,
+            "v_kurtosis_mean": 3.9511611461639404,
+            "wh_dc_energy_frac": 0.009600653313100338,
+            "rht_dc_energy_frac": 0.008081306703388691,
+            "wh_peak_energy_frac": 0.058325850715239845,
+            "rht_peak_energy_frac": 0.05609628868599733,
+            "rope_energy_frac": 0.18899422227420737,
+            "nope_energy_frac": 0.8110057777257926,
+            "is_partial_rope_layer": false
+          },
+          "31": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 200.06942749023438,
+            "v_channel_rms_ratio_max_min": 2.395451307296753,
+            "k_kurtosis_mean": 3.178363561630249,
+            "v_kurtosis_mean": 4.247020721435547,
+            "wh_dc_energy_frac": 0.008351326920092106,
+            "rht_dc_energy_frac": 0.006513414904475212,
+            "wh_peak_energy_frac": 0.05963483080267906,
+            "rht_peak_energy_frac": 0.05994258883098761,
+            "rope_energy_frac": 0.20501955677938727,
+            "nope_energy_frac": 0.7949804432206127,
+            "is_partial_rope_layer": false
+          },
+          "32": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 20.162212371826172,
+            "v_channel_rms_ratio_max_min": 2.3391220569610596,
+            "k_kurtosis_mean": 2.9375319480895996,
+            "v_kurtosis_mean": 4.2747650146484375,
+            "wh_dc_energy_frac": 0.0068617770448327065,
+            "rht_dc_energy_frac": 0.008343668654561043,
+            "wh_peak_energy_frac": 0.05875986069440842,
+            "rht_peak_energy_frac": 0.05912087050577005,
+            "rope_energy_frac": 0.2333826005343354,
+            "nope_energy_frac": 0.7666173994656645,
+            "is_partial_rope_layer": false
+          },
+          "33": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 17.846879959106445,
+            "v_channel_rms_ratio_max_min": 2.4283647537231445,
+            "k_kurtosis_mean": 3.333343982696533,
+            "v_kurtosis_mean": 4.721045017242432,
+            "wh_dc_energy_frac": 0.008244864642620087,
+            "rht_dc_energy_frac": 0.008379013277590275,
+            "wh_peak_energy_frac": 0.05985289501647154,
+            "rht_peak_energy_frac": 0.05950988456606865,
+            "rope_energy_frac": 0.14974455877363027,
+            "nope_energy_frac": 0.8502554412263698,
+            "is_partial_rope_layer": false
+          },
+          "34": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 19.033369064331055,
+            "v_channel_rms_ratio_max_min": 3.74752140045166,
+            "k_kurtosis_mean": 2.9577267169952393,
+            "v_kurtosis_mean": 4.241393089294434,
+            "wh_dc_energy_frac": 0.005388148128986359,
+            "rht_dc_energy_frac": 0.009377248585224152,
+            "wh_peak_energy_frac": 0.05862812635799249,
+            "rht_peak_energy_frac": 0.06055241636931896,
+            "rope_energy_frac": 0.20058240510581277,
+            "nope_energy_frac": 0.7994175948941872,
+            "is_partial_rope_layer": false
+          },
+          "35": {
+            "n_tokens": 12288,
+            "k_channel_rms_ratio_max_min": 93.79841613769531,
+            "v_channel_rms_ratio_max_min": 2.997520685195923,
+            "k_kurtosis_mean": 2.8942761421203613,
+            "v_kurtosis_mean": 4.472667694091797,
+            "wh_dc_energy_frac": 0.005991405341774225,
+            "rht_dc_energy_frac": 0.009382514283061028,
+            "wh_peak_energy_frac": 0.04564613662660122,
+            "rht_peak_energy_frac": 0.0454235952347517,
+            "rope_energy_frac": 0.12947747800874826,
+            "nope_energy_frac": 0.8705225219912517,
+            "is_partial_rope_layer": false
+          }
+        }
+      },
+      "head_probe_summary": {},
+      "corpus_fingerprints": {
+        "eval_split": "wide_confirm",
+        "pilot_prefix_tokens_skipped": 8192,
+        "calib_eval_window_overlap": 0,
+        "cross_seq_len_window_overlap": 0,
+        "calib_window_hashes": [
+          "045d77d1d0493333",
+          "1eddd8decf153ae5",
+          "439a58c53bd0ab0f",
+          "630e4f75aee21817",
+          "735a658d01cd2724",
+          "f6b7427578af7660"
+        ],
+        "eval_window_hashes_by_seq": {
+          "4096": {
+            "prose_long": [],
+            "code_long": [],
+            "retrieval_long": []
+          },
+          "8192": {
+            "prose_long": [],
+            "code_long": [],
+            "retrieval_long": []
+          }
+        },
+        "longbench_mcq_ids_by_seq": {
+          "4096": [
+            "66ec56dd821e116aacb1cd0e",
+            "66ebd55f5a08c7b9b35e0698",
+            "670cf1c0bb02136c067d26e5",
+            "67239fd9bb02136c067d6ff7",
+            "66f39aa7821e116aacb2da76",
+            "66f958b3bb02136c067c5219",
+            "66f618f1bb02136c067c16f9",
+            "66f8d4b3bb02136c067c45c2",
+            "6724631ebb02136c067d7300",
+            "66fa3843bb02136c067c655d",
+            "670fb813bb02136c067d2bec",
+            "66ecfe1e821e116aacb1e41c"
+          ],
+          "8192": [
+            "66ec56dd821e116aacb1cd0e",
+            "66ebd55f5a08c7b9b35e0698",
+            "670cf1c0bb02136c067d26e5",
+            "67239fd9bb02136c067d6ff7",
+            "66f39aa7821e116aacb2da76",
+            "66f958b3bb02136c067c5219",
+            "66f618f1bb02136c067c16f9",
+            "66f8d4b3bb02136c067c45c2",
+            "6724631ebb02136c067d7300",
+            "66fa3843bb02136c067c655d",
+            "670fb813bb02136c067d2bec",
+            "66ecfe1e821e116aacb1e41c"
+          ]
+        },
+        "niah_prompt_hashes_by_seq": {
+          "4096": [
+            "484a121e99782ae5",
+            "a0f0f1fde9fa2ad0",
+            "ddbbd4a7ac77a7fc",
+            "31bf60ba4c77a9a5",
+            "54c1aeb7e5d66159",
+            "35789ad6710189da",
+            "6a535ceb42c8ceff",
+            "e2d31a06f10d1911",
+            "431916818ee46207",
+            "70994e6345e736fe"
+          ],
+          "8192": [
+            "67fd537b143c59bf",
+            "c7ce698dc16f7502",
+            "80b61e28763d515b",
+            "61daba69acda7af2",
+            "1671e2221bb4015a",
+            "fd79a4fe540682b2",
+            "8c520b02874a14c6",
+            "7ad84a9534eb2138",
+            "ed91497ef20fabf1",
+            "1c5c96ce1f4380b8"
+          ]
+        }
+      },
+      "seq_len_results": {
+        "4096": {
+          "sandrune_rot_ll2_qk32": {
+            "description": "Sandrune H128/H64 + LloydMax-2b QK=32 (2.50 bpb)",
+            "family": "baseline",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.5,
+            "bpb_v": 2.5,
+            "bpb_avg": 2.5,
+            "bytes_k": 40.0,
+            "bytes_v": 40.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 4,
+                "accuracy": 0.3333333333333333
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 0,
+                "accuracy": 0.0,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 0
+                  }
+                }
+              }
+            }
+          },
+          "equil_sandrune_rot_ll2_qk32": {
+            "description": "Equilibrated Sandrune H128/H64 + LloydMax-2b QK=32 (2.50 bpb)",
+            "family": "equil_baseline",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.5,
+            "bpb_v": 2.5,
+            "bpb_avg": 2.5,
+            "bytes_k": 40.0,
+            "bytes_v": 40.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 5,
+                "accuracy": 0.4166666666666667
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 7,
+                "accuracy": 0.7,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 2
+                  }
+                }
+              }
+            }
+          },
+          "geom_equil_rht_sph_2b": {
+            "description": "Diagonal-equilibrated RHT + 2b Spherical",
+            "family": "G5a_equil_rht_sph",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.125,
+            "bpb_v": 2.125,
+            "bpb_avg": 2.125,
+            "bytes_k": 34.0,
+            "bytes_v": 34.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 3,
+                "accuracy": 0.25
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 0,
+                "accuracy": 0.0,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 0
+                  }
+                }
+              }
+            }
+          },
+          "geom_equil_d4_2b": {
+            "description": "Diagonal-equilibrated RHT + 4D D4 spherical lattice VQ (2.125 bpb / 34.0 B)",
+            "family": "G4_equil_d4_lattice",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.125,
+            "bpb_v": 2.125,
+            "bpb_avg": 2.125,
+            "bytes_k": 34.0,
+            "bytes_v": 34.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 3,
+                "accuracy": 0.25
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 10,
+                "accuracy": 1.0,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 2
+                  }
+                }
+              }
+            }
+          },
+          "identity": {
+            "family": "reference",
+            "tier_bpb": 16.0,
+            "bpb_avg": 16.0,
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 5,
+                "accuracy": 0.4166666666666667
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 10,
+                "accuracy": 1.0,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 2
+                  }
+                }
+              }
+            }
+          }
+        },
+        "8192": {
+          "sandrune_rot_ll2_qk32": {
+            "description": "Sandrune H128/H64 + LloydMax-2b QK=32 (2.50 bpb)",
+            "family": "baseline",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.5,
+            "bpb_v": 2.5,
+            "bpb_avg": 2.5,
+            "bytes_k": 40.0,
+            "bytes_v": 40.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 4,
+                "accuracy": 0.3333333333333333
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 0,
+                "accuracy": 0.0,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 0
+                  }
+                }
+              }
+            }
+          },
+          "equil_sandrune_rot_ll2_qk32": {
+            "description": "Equilibrated Sandrune H128/H64 + LloydMax-2b QK=32 (2.50 bpb)",
+            "family": "equil_baseline",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.5,
+            "bpb_v": 2.5,
+            "bpb_avg": 2.5,
+            "bytes_k": 40.0,
+            "bytes_v": 40.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 4,
+                "accuracy": 0.3333333333333333
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 6,
+                "accuracy": 0.6,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 0
+                  }
+                }
+              }
+            }
+          },
+          "geom_equil_rht_sph_2b": {
+            "description": "Diagonal-equilibrated RHT + 2b Spherical",
+            "family": "G5a_equil_rht_sph",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.125,
+            "bpb_v": 2.125,
+            "bpb_avg": 2.125,
+            "bytes_k": 34.0,
+            "bytes_v": 34.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 4,
+                "accuracy": 0.3333333333333333
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 0,
+                "accuracy": 0.0,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 0
+                  }
+                }
+              }
+            }
+          },
+          "geom_equil_d4_2b": {
+            "description": "Diagonal-equilibrated RHT + 4D D4 spherical lattice VQ (2.125 bpb / 34.0 B)",
+            "family": "G4_equil_d4_lattice",
+            "tier_bpb": 2.5,
+            "bpb_k": 2.125,
+            "bpb_v": 2.125,
+            "bpb_avg": 2.125,
+            "bytes_k": 34.0,
+            "bytes_v": 34.0,
+            "aborted": false,
+            "abort_reason": null,
+            "overall": {},
+            "per_stratum": {},
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 2,
+                "accuracy": 0.16666666666666666
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 3,
+                "accuracy": 0.3,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 0
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 1
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 1
+                  }
+                }
+              }
+            }
+          },
+          "identity": {
+            "family": "reference",
+            "tier_bpb": 16.0,
+            "bpb_avg": 16.0,
+            "tasks": {
+              "longbench_v2_mcq": {
+                "n": 12,
+                "expected_n": 12,
+                "hits": 4,
+                "accuracy": 0.3333333333333333
+              },
+              "niah": {
+                "n": 10,
+                "expected_n": 10,
+                "hits": 10,
+                "accuracy": 1.0,
+                "by_depth": {
+                  "10pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "30pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "50pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "70pct": {
+                    "n": 2,
+                    "hits": 2
+                  },
+                  "90pct": {
+                    "n": 2,
+                    "hits": 2
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

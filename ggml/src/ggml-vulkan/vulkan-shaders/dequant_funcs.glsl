@@ -232,6 +232,40 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_SPH3_KV)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint bits_lo = uint(data_a[a_offset + ib].qs[iqs >> 2u]) >> (2u * (iqs & 3u));
+    const uint bits_hi = uint(data_a[a_offset + ib].qh[iqs >> 3u]) >> (iqs & 7u);
+    const uint q0 = (bits_lo & 3u) | ((bits_hi & 1u) << 2u);
+    const uint q1 = ((bits_lo >> 2u) & 3u) | ((bits_hi & 2u) << 1u);
+    return vec2(kvalues_sph3[q0], kvalues_sph3[q1]);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint bits_lo = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
+    const uint bits_hi = uint(data_a[a_offset + ib].qh[iqs >> 3u]) >> (iqs & 4u);
+    const uint q0 = (bits_lo & 3u) | ((bits_hi & 1u) << 2u);
+    const uint q1 = ((bits_lo >> 2u) & 3u) | ((bits_hi & 2u) << 1u);
+    const uint q2 = ((bits_lo >> 4u) & 3u) | (bits_hi & 4u);
+    const uint q3 = ((bits_lo >> 6u) & 3u) | ((bits_hi & 8u) >> 1u);
+    return vec4(kvalues_sph3[q0], kvalues_sph3[q1], kvalues_sph3[q2], kvalues_sph3[q3]);
+}
+#endif
+
+#if defined(DATA_A_SPH2_KV)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint bits = uint(data_a[a_offset + ib].qs[iqs >> 2u]) >> (2u * (iqs & 3u));
+    return vec2(kvalues_sph2[bits & 3u], kvalues_sph2[(bits >> 2u) & 3u]);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint bits = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
+    return vec4(
+        kvalues_sph2[bits & 3u],
+        kvalues_sph2[(bits >> 2u) & 3u],
+        kvalues_sph2[(bits >> 4u) & 3u],
+        kvalues_sph2[bits >> 6u]);
+}
+#endif
+
 #if defined(DATA_A_IQ1_S)
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint ib32 = iqs / 32;
@@ -754,7 +788,7 @@ vec2 get_dm(uint ib, uint a_offset) {
     const uint idx = a_offset + ib;
     return vec2(float(data_a_iq4_nl_sb8_b[idx >> 3u].d[idx & 7u]), 0);
 }
-#elif defined(DATA_A_Q2_0) || defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
+#elif defined(DATA_A_Q2_0) || defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL) || defined(DATA_A_SPH3_KV) || defined(DATA_A_SPH2_KV)
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(float(data_a[a_offset + ib].d), 0);
 }

@@ -191,6 +191,21 @@ typedef struct {
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
 
+#define QK_SPH3_KV 128
+typedef struct {
+    ggml_half d;                // L2 norm scale
+    uint8_t qs[QK_SPH3_KV / 4]; // low 2 bits per element
+    uint8_t qh[QK_SPH3_KV / 8]; // high bit per element
+} block_sph3_kv;
+static_assert(sizeof(block_sph3_kv) == sizeof(ggml_half) + QK_SPH3_KV / 4 + QK_SPH3_KV / 8, "wrong sph3_kv block size/padding");
+
+#define QK_SPH2_KV 128
+typedef struct {
+    ggml_half d;                // L2 norm scale
+    uint8_t qs[QK_SPH2_KV / 4]; // 2 bits per element
+} block_sph2_kv;
+static_assert(sizeof(block_sph2_kv) == sizeof(ggml_half) + QK_SPH2_KV / 4, "wrong sph2_kv block size/padding");
+
 #define QK4_0 32
 typedef struct {
     ggml_half d;           // delta
@@ -1127,6 +1142,16 @@ GGML_TABLE_BEGIN(int8_t, kvalues_fp4, 16)
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
 GGML_TABLE_END()
 #define kvalues_mxfp4 kvalues_fp4
+
+// Analytical Beta(128) Lloyd-Max unit-sphere centroids for D=128 (matches codecs.py)
+GGML_TABLE_BEGIN(float, kvalues_sph3, 8)
+    -0.188211977f, -0.117947802f, -0.0664424226f, -0.0215512309f,
+     0.0215512309f, 0.0664424226f,  0.117947802f,   0.188211977f,
+GGML_TABLE_END()
+
+GGML_TABLE_BEGIN(float, kvalues_sph2, 4)
+    -0.133011907f, -0.0399770327f, 0.0399770327f, 0.133011907f,
+GGML_TABLE_END()
 
 #define NGRID_IQ1S 2048
 #define IQ1S_DELTA 0.125f

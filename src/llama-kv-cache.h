@@ -5,6 +5,8 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <array>
+#include <cstdint>
 #include <unordered_map>
 #include <vector>
 
@@ -242,6 +244,11 @@ public:
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
 
+    std::vector<ggml_tensor *> get_q_equil() const;
+    std::vector<ggml_tensor *> get_k_equil_inv() const;
+    std::vector<ggml_tensor *> get_v_equil_inv() const;
+    std::vector<ggml_tensor *> get_o_equil() const;
+
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
 
@@ -291,6 +298,15 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        uint32_t n_rot_k = 0;
+        uint32_t n_rot_v = 0;
+
+        ggml_tensor * q_equil     = nullptr;
+        ggml_tensor * k_equil_inv = nullptr;
+        ggml_tensor * k_equil     = nullptr;
+        ggml_tensor * v_equil_inv = nullptr;
+        ggml_tensor * o_equil     = nullptr;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -312,8 +328,26 @@ private:
     int32_t n_embd_head_k_all = 0;
     int32_t n_embd_head_v_all = 0;
 
-    // pre-computed hadamard martrices
+    struct layer_kv_equil {
+        uint32_t           n_head_kv_k = 0;
+        uint32_t           head_dim_k  = 0;
+        std::vector<float> d_k;
+
+        uint32_t           n_head_kv_v = 0;
+        uint32_t           head_dim_v  = 0;
+        std::vector<float> d_v;
+    };
+
+    // optional per-layer equilibration data keyed by model layer index il
+    std::unordered_map<uint32_t, layer_kv_equil> equil_data;
+
+    // pre-computed hadamard matrices
     std::unordered_map<int64_t, std::vector<float>> attn_rot_hadamard;
+
+    // cryptographic fingerprint binding persisted KV state to per-layer types, rotations, and equilibration scales
+    std::array<uint8_t, 32> state_policy_fp = {};
+
+    std::array<uint8_t, 32> compute_state_policy_fingerprint() const;
 
     // keep constants separate from mutable KV buffers
     llama_memory_bufs attn_rot_bufs;
@@ -362,6 +396,8 @@ private:
                     ggml_tensor * k,
                     ggml_tensor * shift,
                     ggml_tensor * rot,
+                    ggml_tensor * k_equil,
+                    ggml_tensor * k_equil_inv,
                        uint32_t   il) const;
 
     ggml_cgraph * build_graph_shift(
@@ -456,6 +492,11 @@ public:
 
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
+
+    std::vector<ggml_tensor *> get_q_equil() const;
+    std::vector<ggml_tensor *> get_k_equil_inv() const;
+    std::vector<ggml_tensor *> get_v_equil_inv() const;
+    std::vector<ggml_tensor *> get_o_equil() const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;

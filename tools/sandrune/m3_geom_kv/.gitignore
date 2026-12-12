@@ -1,0 +1,3 @@
+**/colab_*.log
+__pycache__/
+.pytest_cache/

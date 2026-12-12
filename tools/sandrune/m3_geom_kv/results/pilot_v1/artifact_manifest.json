@@ -1,0 +1,20 @@
+{
+  "returncode": 0,
+  "artifacts": {
+    "pilot_results.json": {
+      "path": "tools/sandrune/m3_geom_kv/results/pilot_v1/pilot_results.json",
+      "bytes": 198057,
+      "sha256": "9d97862aa719b69e6cd3f1b037625f571501edb837bb899e279cc826b8fa0bec"
+    },
+    "sensitivity_map_lfm3.json": {
+      "path": "tools/sandrune/m3_geom_kv/results/pilot_v1/sensitivity_map_lfm3.json",
+      "bytes": 6928,
+      "sha256": "16c61cdc99b76180d6aa86355a56810e093f9bba4f8e35f1269f5b7a80c398d5"
+    },
+    "sensitivity_map_qwen3.json": {
+      "path": "tools/sandrune/m3_geom_kv/results/pilot_v1/sensitivity_map_qwen3.json",
+      "bytes": 29275,
+      "sha256": "905c0f0d208f2d1679d70a8918886d279dacbc7d074bb9e30fcc769a086c6e4a"
+    }
+  }
+}

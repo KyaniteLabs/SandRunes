@@ -937,13 +937,13 @@ void process_shaders() {
     string_to_spv("cpy_transpose_02_16", "copy_transpose_02.comp", {{"A_TYPE", "uint16_t"}, {"D_TYPE", "uint16_t"}});
     string_to_spv("cpy_transpose_02_32", "copy_transpose_02.comp", {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}});
 
-    for (std::string t : {"q1_0", "q2_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl"}) {
+    for (std::string t : {"q1_0", "q2_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl", "sph3_kv", "sph2_kv"}) {
         string_to_spv("cpy_f32_" + t, "copy_to_quant.comp", {{"DATA_A_" + to_uppercase(t), "1"}, {"S_TYPE", "float"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
         string_to_spv("cpy_" + t + "_f32", "copy_from_quant.comp", {{"DATA_A_" + to_uppercase(t), "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
     }
 
     for (auto src : {std::pair{"f32", "float"}, std::pair{"f16", "float16_t"}}) {
-        for (std::string dst : {"f32", "f16", "bf16", "q1_0", "q2_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl"}) {
+        for (std::string dst : {"f32", "f16", "bf16", "q1_0", "q2_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl", "sph3_kv", "sph2_kv"}) {
             string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_i32", "copy_to_quant.comp", {{"SET_ROWS", "1"}, {"DATA_A_" + to_uppercase(dst), "1"}, {"B_TYPE", "uint"}, {"B_SIZE", "32"}, {"S_TYPE", src.second}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
             string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_i64", "copy_to_quant.comp", {{"SET_ROWS", "1"}, {"DATA_A_" + to_uppercase(dst), "1"}, {"B_TYPE", "uvec2"}, {"B_SIZE", "64"}, {"S_TYPE", src.second}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
         }
@@ -1293,6 +1293,14 @@ void process_shaders() {
     string_to_spv("fwht_mul_shmem_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SHMEM", "1"}, {"FWHT_MUL", "1"}});
     string_to_spv("fwht_mul_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"A_IS_F16", "1"}, {"FWHT_MUL", "1"}});
     string_to_spv("fwht_mul_shmem_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"A_IS_F16", "1"}, {"FWHT_SHMEM", "1"}, {"FWHT_MUL", "1"}});
+    string_to_spv("fwht_pre_scale_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_PRE_SCALE", "1"}});
+    string_to_spv("fwht_pre_scale_shmem_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SHMEM", "1"}, {"FWHT_PRE_SCALE", "1"}});
+    string_to_spv("fwht_pre_scale_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"A_IS_F16", "1"}, {"FWHT_PRE_SCALE", "1"}});
+    string_to_spv("fwht_pre_scale_shmem_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"A_IS_F16", "1"}, {"FWHT_SHMEM", "1"}, {"FWHT_PRE_SCALE", "1"}});
+    string_to_spv("fwht_post_scale_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_POST_SCALE", "1"}});
+    string_to_spv("fwht_post_scale_shmem_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SHMEM", "1"}, {"FWHT_POST_SCALE", "1"}});
+    string_to_spv("fwht_post_scale_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"A_IS_F16", "1"}, {"FWHT_POST_SCALE", "1"}});
+    string_to_spv("fwht_post_scale_shmem_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"A_IS_F16", "1"}, {"FWHT_SHMEM", "1"}, {"FWHT_POST_SCALE", "1"}});
     string_to_spv("count_equal_i32", "count_equal.comp", merge_maps(base_dict, {{"A_TYPE", "int"}, {"B_TYPE", "int"}, {"D_TYPE", "int"}}));
     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});

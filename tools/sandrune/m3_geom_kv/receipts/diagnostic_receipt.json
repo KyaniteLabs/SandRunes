@@ -1,0 +1,25 @@
+{
+  "run": "sandrune-m3-pilot-diagnostic",
+  "mode": "diagnostic",
+  "paid": false,
+  "cap": {
+    "usd": 0,
+    "hours": 0.42,
+    "enforced_in": "../eval_m3.py"
+  },
+  "tasks": 3,
+  "categories": [
+    "prose_long",
+    "code_long",
+    "retrieval_long"
+  ],
+  "early_stop": {
+    "enforced_in": "../eval_m3.py",
+    "max_wall_s": 1500,
+    "after_n": 2,
+    "min_passed": 1,
+    "stratified": true,
+    "min_strata_sampled": 2,
+    "abort_gauge": "abort arm if KLD > 2.0 nats across >= 2 strata or parity >= 1e-3"
+  }
+}

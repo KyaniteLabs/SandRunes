@@ -1,0 +1,33 @@
+{
+  "path": "policies/lfm3_cal_sel_35b.skv",
+  "bytes": 45840,
+  "version": 1,
+  "flags": 3,
+  "n_layer": 24,
+  "active_layers": 11,
+  "equil_layers": 11,
+  "type_k_hist": {
+    "iq4_nl": 4,
+    "sph3_kv": 6,
+    "sph2_kv": 1
+  },
+  "type_v_hist": {
+    "iq4_nl": 2,
+    "sph3_kv": 7,
+    "sph2_kv": 2
+  },
+  "effective_bpb_by_seq_len": {
+    "4096": {
+      "effective_bpb": 3.4387,
+      "sandrune_padded_bpb": 3.4229
+    },
+    "8192": {
+      "effective_bpb": 3.4432,
+      "sandrune_padded_bpb": 3.4345
+    },
+    "16384": {
+      "effective_bpb": 3.4455,
+      "sandrune_padded_bpb": 3.4409
+    }
+  }
+}

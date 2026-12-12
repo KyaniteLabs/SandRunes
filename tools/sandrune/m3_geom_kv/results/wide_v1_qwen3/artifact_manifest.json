@@ -1,0 +1,15 @@
+{
+  "returncode": 0,
+  "artifacts": {
+    "sensitivity_map_qwen3.json": {
+      "path": "tools/sandrune/m3_geom_kv/results/wide_v1_qwen3/sensitivity_map_qwen3.json",
+      "bytes": 29275,
+      "sha256": "905c0f0d208f2d1679d70a8918886d279dacbc7d074bb9e30fcc769a086c6e4a"
+    },
+    "wide_results.json": {
+      "path": "tools/sandrune/m3_geom_kv/results/wide_v1_qwen3/wide_results.json",
+      "bytes": 202799,
+      "sha256": "75eb33c7b7d627abe570161f7ca4efce7ee0e34d352ff239e4207c5887613f7c"
+    }
+  }
+}

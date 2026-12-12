@@ -238,6 +238,93 @@ void quantize(uint dst_idx, uint src_idx)
 }
 #endif
 
+#if defined(DATA_A_SPH3_KV)
+uint quantize_sph3(float u)
+{
+    uint q = (u >= 0.0f) ? 4u : 0u;
+    q += (u >= (q != 0u ? 0.0921951085f : -0.0921951085f)) ? 2u : 0u;
+    const float t = (q == 0u) ? -0.153079897f
+                  : (q == 2u) ? -0.0439968258f
+                  : (q == 4u) ?  0.0439968258f
+                              :  0.153079897f;
+    q += (u >= t) ? 1u : 0u;
+    return q;
+}
+
+void quantize(uint dst_idx, uint src_idx)
+{
+    float norm2 = 0.0f;
+
+    [[dont_unroll]] for (int j = 0; j < QUANT_K_SPH3_KV; ++j) {
+        const float v = float(data_s[src_idx + j]);
+        norm2 += v * v;
+    }
+
+    const float norm = sqrt(norm2);
+    const float inv_norm = 1.0f / max(norm, 1e-8f);
+
+    data_q[dst_idx].d = float16_t(norm);
+
+    // Pack 8 elements per iteration: 2 qs bytes (low 2 bits) + 1 qh byte (high bit)
+    [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH3_KV / 8; ++g) {
+        const int base = 8 * g;
+        const uint q0 = quantize_sph3(float(data_s[src_idx + base + 0]) * inv_norm);
+        const uint q1 = quantize_sph3(float(data_s[src_idx + base + 1]) * inv_norm);
+        const uint q2 = quantize_sph3(float(data_s[src_idx + base + 2]) * inv_norm);
+        const uint q3 = quantize_sph3(float(data_s[src_idx + base + 3]) * inv_norm);
+        const uint q4 = quantize_sph3(float(data_s[src_idx + base + 4]) * inv_norm);
+        const uint q5 = quantize_sph3(float(data_s[src_idx + base + 5]) * inv_norm);
+        const uint q6 = quantize_sph3(float(data_s[src_idx + base + 6]) * inv_norm);
+        const uint q7 = quantize_sph3(float(data_s[src_idx + base + 7]) * inv_norm);
+
+        data_q[dst_idx].qs[2 * g + 0] = uint8_t((q0 & 3u) | ((q1 & 3u) << 2u) | ((q2 & 3u) << 4u) | ((q3 & 3u) << 6u));
+        data_q[dst_idx].qs[2 * g + 1] = uint8_t((q4 & 3u) | ((q5 & 3u) << 2u) | ((q6 & 3u) << 4u) | ((q7 & 3u) << 6u));
+        data_q[dst_idx].qh[g] = uint8_t(
+            ((q0 >> 2u) & 1u)       |
+            (((q1 >> 2u) & 1u) << 1u) |
+            (((q2 >> 2u) & 1u) << 2u) |
+            (((q3 >> 2u) & 1u) << 3u) |
+            (((q4 >> 2u) & 1u) << 4u) |
+            (((q5 >> 2u) & 1u) << 5u) |
+            (((q6 >> 2u) & 1u) << 6u) |
+            (((q7 >> 2u) & 1u) << 7u));
+    }
+}
+#endif
+
+#if defined(DATA_A_SPH2_KV)
+uint quantize_sph2(float u)
+{
+    uint q = (u >= 0.0f) ? 2u : 0u;
+    q += (u >= (q != 0u ? 0.0864944682f : -0.0864944682f)) ? 1u : 0u;
+    return q;
+}
+
+void quantize(uint dst_idx, uint src_idx)
+{
+    float norm2 = 0.0f;
+
+    [[dont_unroll]] for (int j = 0; j < QUANT_K_SPH2_KV; ++j) {
+        const float v = float(data_s[src_idx + j]);
+        norm2 += v * v;
+    }
+
+    const float norm = sqrt(norm2);
+    const float inv_norm = 1.0f / max(norm, 1e-8f);
+
+    data_q[dst_idx].d = float16_t(norm);
+
+    [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH2_KV / 4; ++g) {
+        const int base = 4 * g;
+        const uint q0 = quantize_sph2(float(data_s[src_idx + base + 0]) * inv_norm);
+        const uint q1 = quantize_sph2(float(data_s[src_idx + base + 1]) * inv_norm);
+        const uint q2 = quantize_sph2(float(data_s[src_idx + base + 2]) * inv_norm);
+        const uint q3 = quantize_sph2(float(data_s[src_idx + base + 3]) * inv_norm);
+        data_q[dst_idx].qs[g] = uint8_t(q0 | (q1 << 2u) | (q2 << 4u) | (q3 << 6u));
+    }
+}
+#endif
+
 #if defined(DATA_A_IQ4_NL)
 uint best_index(float x) {
     if (x <= kvalues_iq4nl[0]) return 0;

@@ -1,0 +1,29 @@
+{
+  "path": "policies/lfm3_cal_equil_iq4.skv",
+  "bytes": 45840,
+  "version": 1,
+  "flags": 3,
+  "n_layer": 24,
+  "active_layers": 11,
+  "equil_layers": 11,
+  "type_k_hist": {
+    "iq4_nl": 11
+  },
+  "type_v_hist": {
+    "iq4_nl": 11
+  },
+  "effective_bpb_by_seq_len": {
+    "4096": {
+      "effective_bpb": 4.5,
+      "sandrune_padded_bpb": 4.5
+    },
+    "8192": {
+      "effective_bpb": 4.5,
+      "sandrune_padded_bpb": 4.5
+    },
+    "16384": {
+      "effective_bpb": 4.5,
+      "sandrune_padded_bpb": 4.5
+    }
+  }
+}

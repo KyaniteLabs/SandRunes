@@ -1,0 +1,1074 @@
+{
+  "depth": 0,
+  "kv_alloc_d4096": {
+    "f16": {
+      "vk_kv_buffer_mib": 58.5,
+      "vk_kv_buffer_parts_mib": [
+        51.0,
+        7.5
+      ],
+      "reported_size_mib": 51.0,
+      "reported_k_mib": 25.5,
+      "reported_v_mib": 25.5,
+      "raw_lines": [
+        "load: special tokens cache size = 140",
+        "load: token to piece cache size = 0.7667 MB",
+        "load_tensors:      Vulkan0 model buffer size =  1040.82 MiB",
+        "load_tensors:  Vulkan_Host model buffer size =   205.08 MiB",
+        "llama_context: Vulkan_Host  output buffer size =     0.49 MiB",
+        "llama_kv_cache_iswa: creating non-SWA KV cache, size = 4352 cells",
+        "llama_kv_cache:    Vulkan0 KV buffer size =    51.00 MiB",
+        "llama_kv_cache: size =   51.00 MiB (  4352 cells,   6 layers,  1/1 seqs), K (f16):   25.50 MiB, V (f16):   25.50 MiB",
+        "llama_kv_cache_iswa: creating     SWA KV cache, size = 768 cells",
+        "llama_kv_cache:    Vulkan0 KV buffer size =     7.50 MiB",
+        "llama_kv_cache: size =    7.50 MiB (   768 cells,   5 layers,  1/1 seqs), K (f16):    3.75 MiB, V (f16):    3.75 MiB",
+        "llama_memory_recurrent:    Vulkan0 RS buffer size =     0.61 MiB",
+        "llama_memory_recurrent: size =    0.61 MiB (     1 cells,  24 layers,  1 seqs  0 rs_seq), R (f32):    0.61 MiB, S (f32):    0.00 MiB, P (f32):    0.00 MiB",
+        "sched_reserve:    Vulkan0 compute buffer size =   271.02 MiB",
+        "sched_reserve: Vulkan_Host compute buffer size =    21.16 MiB"
+      ]
+    },
+    "q4_0": {
+      "vk_kv_buffer_mib": 16.45,
+      "vk_kv_buffer_parts_mib": [
+        14.34,
+        2.11
+      ],
+      "reported_size_mib": 14.34,
+      "reported_k_mib": 7.17,
+      "reported_v_mib": 7.17,
+      "raw_lines": [
+        "load: special tokens cache size = 140",
+        "load: token to piece cache size = 0.7667 MB",
+        "load_tensors:      Vulkan0 model buffer size =  1040.82 MiB",
+        "load_tensors:  Vulkan_Host model buffer size =   205.08 MiB",
+        "llama_context: Vulkan_Host  output buffer size =     0.49 MiB",
+        "llama_kv_cache_iswa: creating non-SWA KV cache, size = 4352 cells",
+        "llama_kv_cache:    Vulkan0 KV buffer size =    14.34 MiB",
+        "llama_kv_cache: size =   14.34 MiB (  4352 cells,   6 layers,  1/1 seqs), K (q4_0):    7.17 MiB, V (q4_0):    7.17 MiB",
+        "init_rotation:    Vulkan0 rotation buffer size =     0.47 MiB",
+        "llama_kv_cache_iswa: creating     SWA KV cache, size = 768 cells",
+        "llama_kv_cache:    Vulkan0 KV buffer size =     2.11 MiB",
+        "llama_kv_cache: size =    2.11 MiB (   768 cells,   5 layers,  1/1 seqs), K (q4_0):    1.05 MiB, V (q4_0):    1.05 MiB",
+        "init_rotation:    Vulkan0 rotation buffer size =     0.39 MiB",
+        "llama_memory_recurrent:    Vulkan0 RS buffer size =     0.61 MiB",
+        "llama_memory_recurrent: size =    0.61 MiB (     1 cells,  24 layers,  1 seqs  0 rs_seq), R (f32):    0.61 MiB, S (f32):    0.00 MiB, P (f32):    0.00 MiB",
+        "sched_reserve:    Vulkan0 compute buffer size =   271.02 MiB",
+        "sched_reserve: Vulkan_Host compute buffer size =    21.16 MiB"
+      ]
+    },
+    "iq4_nl": {
+      "vk_kv_buffer_mib": 16.45,
+      "vk_kv_buffer_parts_mib": [
+        14.34,
+        2.11
+      ],
+      "reported_size_mib": 14.34,
+      "reported_k_mib": 7.17,
+      "reported_v_mib": 7.17,
+      "raw_lines": [
+        "load: special tokens cache size = 140",
+        "load: token to piece cache size = 0.7667 MB",
+        "load_tensors:      Vulkan0 model buffer size =  1040.82 MiB",
+        "load_tensors:  Vulkan_Host model buffer size =   205.08 MiB",
+        "llama_context: Vulkan_Host  output buffer size =     0.49 MiB",
+        "llama_kv_cache_iswa: creating non-SWA KV cache, size = 4352 cells",
+        "llama_kv_cache:    Vulkan0 KV buffer size =    14.34 MiB",
+        "llama_kv_cache: size =   14.34 MiB (  4352 cells,   6 layers,  1/1 seqs), K (iq4_nl):    7.17 MiB, V (iq4_nl):    7.17 MiB",
+        "init_rotation:    Vulkan0 rotation buffer size =     0.47 MiB",
+        "llama_kv_cache_iswa: creating     SWA KV cache, size = 768 cells",
+        "llama_kv_cache:    Vulkan0 KV buffer size =     2.11 MiB",
+        "llama_kv_cache: size =    2.11 MiB (   768 cells,   5 layers,  1/1 seqs), K (iq4_nl):    1.05 MiB, V (iq4_nl):    1.05 MiB",
+        "init_rotation:    Vulkan0 rotation buffer size =     0.39 MiB",
+        "llama_memory_recurrent:    Vulkan0 RS buffer size =     0.61 MiB",
+        "llama_memory_recurrent: size =    0.61 MiB (     1 cells,  24 layers,  1 seqs  0 rs_seq), R (f32):    0.61 MiB, S (f32):    0.00 MiB, P (f32):    0.00 MiB",
+        "sched_reserve:    Vulkan0 compute buffer size =   271.02 MiB",
+        "sched_reserve: Vulkan_Host compute buffer size =    21.16 MiB"
+      ]
+    },
+    "equil_iq4": {
+      "vk_kv_buffer_mib": 16.45,
+      "vk_kv_buffer_parts_mib": [
+        14.34,
+        2.11
+      ],
+      "reported_size_mib": 14.34,
+      "reported_k_mib": 7.17,
+      "reported_v_mib": 7.17,
+      "raw_lines": [
+        "load: special tokens cache size = 140",
+        "load: token to piece cache size = 0.7667 MB",
+        "load_tensors:      Vulkan0 model buffer size =  1040.82 MiB",
+        "load_tensors:  Vulkan_Host model buffer size =   205.08 MiB",
+        "llama_context: Vulkan_Host  output buffer size =     0.49 MiB",
+        "llama_kv_cache_iswa: creating non-SWA KV cache, size = 4352 cells",
+        "llama_kv_cache:    Vulkan0 KV buffer size =    14.34 MiB",
+        "llama_kv_cache: size =   14.34 MiB (  4352 cells,   6 layers,  1/1 seqs), K (iq4_nl):    7.17 MiB, V (iq4_nl):    7.17 MiB",
+        "init_rotation:    Vulkan0 rotation buffer size =     0.60 MiB",
+        "llama_kv_cache_iswa: creating     SWA KV cache, size = 768 cells",
+        "llama_kv_cache:    Vulkan0 KV buffer size =     2.11 MiB",
+        "llama_kv_cache: size =    2.11 MiB (   768 cells,   5 layers,  1/1 seqs), K (iq4_nl):    1.05 MiB, V (iq4_nl):    1.05 MiB",
+        "init_rotation:    Vulkan0 rotation buffer size =     0.50 MiB",
+        "llama_memory_recurrent:    Vulkan0 RS buffer size =     0.61 MiB",
+        "llama_memory_recurrent: size =    0.61 MiB (     1 cells,  24 layers,  1 seqs  0 rs_seq), R (f32):    0.61 MiB, S (f32):    0.00 MiB, P (f32):    0.00 MiB",
+        "sched_reserve:    Vulkan0 compute buffer size =   271.02 MiB",
+        "sched_reserve: Vulkan_Host compute buffer size =    21.16 MiB"
+      ]
+    },
+    "asym_iq4_sph3": {
+      "vk_kv_buffer_mib": 13.94,
+      "vk_kv_buffer_parts_mib": [
+        12.15,
+        1.79
+      ],
+      "reported_size_mib": 12.15,
+      "reported_k_mib": 7.17,
+      "reported_v_mib": 4.98,
+      "raw_lines": [
+        "load: special tokens cache size = 140",
+        "load: token to piece cache size = 0.7667 MB",
+        "load_tensors:      Vulkan0 model buffer size =  1040.82 MiB",
+        "load_tensors:  Vulkan_Host model buffer size =   205.08 MiB",
+        "llama_context: Vulkan_Host  output buffer size =     0.49 MiB",
+        "llama_kv_cache_iswa: creating non-SWA KV cache, size = 4352 cells",
+        "llama_kv_cache:    Vulkan0 KV buffer size =    12.15 MiB",
+        "llama_kv_cache: size =   12.15 MiB (  4352 cells,   6 layers,  1/1 seqs), K (iq4_nl):    7.17 MiB, V (sph3_kv):    4.98 MiB",
+        "init_rotation:    Vulkan0 rotation buffer size =     0.88 MiB",
+        "llama_kv_cache_iswa: creating     SWA KV cache, size = 768 cells",
+        "llama_kv_cache:    Vulkan0 KV buffer size =     1.79 MiB",
+        "llama_kv_cache: size =    1.79 MiB (   768 cells,   5 layers,  1/1 seqs), K (iq4_nl):    1.05 MiB, V (sph3_kv):    0.73 MiB",
+        "init_rotation:    Vulkan0 rotation buffer size =     0.73 MiB",
+        "llama_memory_recurrent:    Vulkan0 RS buffer size =     0.61 MiB",
+        "llama_memory_recurrent: size =    0.61 MiB (     1 cells,  24 layers,  1 seqs  0 rs_seq), R (f32):    0.61 MiB, S (f32):    0.00 MiB, P (f32):    0.00 MiB",
+        "sched_reserve:    Vulkan0 compute buffer size =   271.02 MiB",
+        "sched_reserve: Vulkan_Host compute buffer size =    21.16 MiB"
+      ]
+    },
+    "sel_35b": {
+      "vk_kv_buffer_mib": 12.52,
+      "vk_kv_buffer_parts_mib": [
+        10.99,
+        1.53
+      ],
+      "reported_size_mib": 10.99,
+      "reported_k_mib": 5.81,
+      "reported_v_mib": 5.18,
+      "raw_lines": [
+        "load: special tokens cache size = 140",
+        "load: token to piece cache size = 0.7667 MB",
+        "load_tensors:      Vulkan0 model buffer size =  1040.82 MiB",
+        "load_tensors:  Vulkan_Host model buffer size =   205.08 MiB",
+        "llama_context: Vulkan_Host  output buffer size =     0.49 MiB",
+        "llama_kv_cache_iswa: creating non-SWA KV cache, size = 4352 cells",
+        "llama_kv_cache:    Vulkan0 KV buffer size =    10.99 MiB",
+        "llama_kv_cache: size =   10.99 MiB (  4352 cells,   6 layers,  1/1 seqs), K (iq4_nl):    5.81 MiB, V (iq4_nl):    5.18 MiB",
+        "init_rotation:    Vulkan0 rotation buffer size =     0.79 MiB",
+        "llama_kv_cache_iswa: creating     SWA KV cache, size = 768 cells",
+        "llama_kv_cache:    Vulkan0 KV buffer size =     1.53 MiB",
+        "llama_kv_cache: size =    1.53 MiB (   768 cells,   5 layers,  1/1 seqs), K (iq4_nl):    0.80 MiB, V (iq4_nl):    0.73 MiB",
+        "init_rotation:    Vulkan0 rotation buffer size =     0.73 MiB",
+        "llama_memory_recurrent:    Vulkan0 RS buffer size =     0.61 MiB",
+        "llama_memory_recurrent: size =    0.61 MiB (     1 cells,  24 layers,  1 seqs  0 rs_seq), R (f32):    0.61 MiB, S (f32):    0.00 MiB, P (f32):    0.00 MiB",
+        "sched_reserve:    Vulkan0 compute buffer size =   271.02 MiB",
+        "sched_reserve: Vulkan_Host compute buffer size =    21.16 MiB"
+      ]
+    },
+    "sph3": {
+      "vk_kv_buffer_mib": 11.42,
+      "vk_kv_buffer_parts_mib": [
+        9.96,
+        1.46
+      ],
+      "reported_size_mib": 9.96,
+      "reported_k_mib": 4.98,
+      "reported_v_mib": 4.98,
+      "raw_lines": [
+        "load: special tokens cache size = 140",
+        "load: token to piece cache size = 0.7667 MB",
+        "load_tensors:      Vulkan0 model buffer size =  1040.82 MiB",
+        "load_tensors:  Vulkan_Host model buffer size =   205.08 MiB",
+        "llama_context: Vulkan_Host  output buffer size =     0.49 MiB",
+        "llama_kv_cache_iswa: creating non-SWA KV cache, size = 4352 cells",
+        "llama_kv_cache:    Vulkan0 KV buffer size =     9.96 MiB",
+        "llama_kv_cache: size =    9.96 MiB (  4352 cells,   6 layers,  1/1 seqs), K (sph3_kv):    4.98 MiB, V (sph3_kv):    4.98 MiB",
+        "init_rotation:    Vulkan0 rotation buffer size =     0.88 MiB",
+        "llama_kv_cache_iswa: creating     SWA KV cache, size = 768 cells",
+        "llama_kv_cache:    Vulkan0 KV buffer size =     1.46 MiB",
+        "llama_kv_cache: size =    1.46 MiB (   768 cells,   5 layers,  1/1 seqs), K (sph3_kv):    0.73 MiB, V (sph3_kv):    0.73 MiB",
+        "init_rotation:    Vulkan0 rotation buffer size =     0.73 MiB",
+        "llama_memory_recurrent:    Vulkan0 RS buffer size =     0.61 MiB",
+        "llama_memory_recurrent: size =    0.61 MiB (     1 cells,  24 layers,  1 seqs  0 rs_seq), R (f32):    0.61 MiB, S (f32):    0.00 MiB, P (f32):    0.00 MiB",
+        "sched_reserve:    Vulkan0 compute buffer size =   271.02 MiB",
+        "sched_reserve: Vulkan_Host compute buffer size =    21.16 MiB"
+      ]
+    }
+  },
+  "stock": {
+    "q4_0": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "q4_0_1",
+            "avg_ts": 293.786517,
+            "stddev_ts": 1.209419,
+            "samples_ts": [
+              294.95,
+              293.873,
+              292.536
+            ]
+          },
+          {
+            "run": "q4_0_2",
+            "avg_ts": 294.851484,
+            "stddev_ts": 0.660988,
+            "samples_ts": [
+              295.462,
+              294.943,
+              294.15
+            ]
+          }
+        ],
+        "all_samples": [
+          294.95,
+          293.873,
+          292.536,
+          295.462,
+          294.943,
+          294.15
+        ],
+        "mean_ts": 294.319,
+        "stddev_ts": 1.0489,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "q4_0_1",
+            "avg_ts": 55.115834,
+            "stddev_ts": 0.599202,
+            "samples_ts": [
+              55.8033,
+              54.8394,
+              54.7047
+            ]
+          },
+          {
+            "run": "q4_0_2",
+            "avg_ts": 53.169948,
+            "stddev_ts": 3.516508,
+            "samples_ts": [
+              55.6358,
+              54.7308,
+              49.1432
+            ]
+          }
+        ],
+        "all_samples": [
+          55.8033,
+          54.8394,
+          54.7047,
+          55.6358,
+          54.7308,
+          49.1432
+        ],
+        "mean_ts": 54.1429,
+        "stddev_ts": 2.4952,
+        "n_samples": 6
+      }
+    },
+    "iq4_nl": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "iq4_nl_1",
+            "avg_ts": 292.500302,
+            "stddev_ts": 0.274436,
+            "samples_ts": [
+              292.661,
+              292.657,
+              292.183
+            ]
+          },
+          {
+            "run": "iq4_nl_2",
+            "avg_ts": 292.493148,
+            "stddev_ts": 0.674662,
+            "samples_ts": [
+              293.252,
+              292.267,
+              291.961
+            ]
+          }
+        ],
+        "all_samples": [
+          292.661,
+          292.657,
+          292.183,
+          293.252,
+          292.267,
+          291.961
+        ],
+        "mean_ts": 292.4968,
+        "stddev_ts": 0.4607,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "iq4_nl_1",
+            "avg_ts": 49.798161,
+            "stddev_ts": 3.210836,
+            "samples_ts": [
+              53.4324,
+              47.3456,
+              48.6165
+            ]
+          },
+          {
+            "run": "iq4_nl_2",
+            "avg_ts": 52.796538,
+            "stddev_ts": 0.792061,
+            "samples_ts": [
+              53.6599,
+              52.6261,
+              52.1036
+            ]
+          }
+        ],
+        "all_samples": [
+          53.4324,
+          47.3456,
+          48.6165,
+          53.6599,
+          52.6261,
+          52.1036
+        ],
+        "mean_ts": 51.2974,
+        "stddev_ts": 2.6593,
+        "n_samples": 6
+      }
+    },
+    "equil_iq4": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "equil_iq4_1",
+            "avg_ts": 292.157869,
+            "stddev_ts": 0.458297,
+            "samples_ts": [
+              292.684,
+              291.942,
+              291.847
+            ]
+          },
+          {
+            "run": "equil_iq4_2",
+            "avg_ts": 292.579547,
+            "stddev_ts": 0.398059,
+            "samples_ts": [
+              292.979,
+              292.576,
+              292.183
+            ]
+          }
+        ],
+        "all_samples": [
+          292.684,
+          291.942,
+          291.847,
+          292.979,
+          292.576,
+          292.183
+        ],
+        "mean_ts": 292.3685,
+        "stddev_ts": 0.448,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "equil_iq4_1",
+            "avg_ts": 52.944913,
+            "stddev_ts": 0.570489,
+            "samples_ts": [
+              53.6036,
+              52.6122,
+              52.6189
+            ]
+          },
+          {
+            "run": "equil_iq4_2",
+            "avg_ts": 52.826517,
+            "stddev_ts": 0.606153,
+            "samples_ts": [
+              53.5244,
+              52.5233,
+              52.4318
+            ]
+          }
+        ],
+        "all_samples": [
+          53.6036,
+          52.6122,
+          52.6189,
+          53.5244,
+          52.5233,
+          52.4318
+        ],
+        "mean_ts": 52.8857,
+        "stddev_ts": 0.5304,
+        "n_samples": 6
+      }
+    },
+    "asym_iq4_sph3": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "asym_iq4_sph3_1",
+            "avg_ts": 291.278922,
+            "stddev_ts": 0.551776,
+            "samples_ts": [
+              291.642,
+              291.55,
+              290.644
+            ]
+          },
+          {
+            "run": "asym_iq4_sph3_2",
+            "avg_ts": 291.30213,
+            "stddev_ts": 0.663346,
+            "samples_ts": [
+              291.968,
+              291.296,
+              290.642
+            ]
+          }
+        ],
+        "all_samples": [
+          291.642,
+          291.55,
+          290.644,
+          291.968,
+          291.296,
+          290.642
+        ],
+        "mean_ts": 291.2903,
+        "stddev_ts": 0.5456,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "asym_iq4_sph3_1",
+            "avg_ts": 52.235256,
+            "stddev_ts": 0.58107,
+            "samples_ts": [
+              52.9055,
+              51.927,
+              51.8733
+            ]
+          },
+          {
+            "run": "asym_iq4_sph3_2",
+            "avg_ts": 52.055028,
+            "stddev_ts": 0.603491,
+            "samples_ts": [
+              52.7472,
+              51.7786,
+              51.6393
+            ]
+          }
+        ],
+        "all_samples": [
+          52.9055,
+          51.927,
+          51.8733,
+          52.7472,
+          51.7786,
+          51.6393
+        ],
+        "mean_ts": 52.1452,
+        "stddev_ts": 0.5389,
+        "n_samples": 6
+      }
+    },
+    "sel_35b": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "sel_35b_1",
+            "avg_ts": 291.946374,
+            "stddev_ts": 0.197724,
+            "samples_ts": [
+              292.162,
+              291.903,
+              291.774
+            ]
+          },
+          {
+            "run": "sel_35b_2",
+            "avg_ts": 291.383508,
+            "stddev_ts": 0.611994,
+            "samples_ts": [
+              291.867,
+              291.588,
+              290.695
+            ]
+          }
+        ],
+        "all_samples": [
+          292.162,
+          291.903,
+          291.774,
+          291.867,
+          291.588,
+          290.695
+        ],
+        "mean_ts": 291.6648,
+        "stddev_ts": 0.5105,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "sel_35b_1",
+            "avg_ts": 48.71037,
+            "stddev_ts": 3.930728,
+            "samples_ts": [
+              52.9422,
+              48.0156,
+              45.1734
+            ]
+          },
+          {
+            "run": "sel_35b_2",
+            "avg_ts": 52.20936,
+            "stddev_ts": 0.543897,
+            "samples_ts": [
+              52.8343,
+              51.9508,
+              51.843
+            ]
+          }
+        ],
+        "all_samples": [
+          52.9422,
+          48.0156,
+          45.1734,
+          52.8343,
+          51.9508,
+          51.843
+        ],
+        "mean_ts": 50.4599,
+        "stddev_ts": 3.1578,
+        "n_samples": 6
+      }
+    },
+    "sph3": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "sph3_1",
+            "avg_ts": 290.818071,
+            "stddev_ts": 0.412118,
+            "samples_ts": [
+              291.171,
+              290.918,
+              290.365
+            ]
+          },
+          {
+            "run": "sph3_2",
+            "avg_ts": 290.75875,
+            "stddev_ts": 0.695459,
+            "samples_ts": [
+              291.363,
+              290.915,
+              289.999
+            ]
+          }
+        ],
+        "all_samples": [
+          291.171,
+          290.918,
+          290.365,
+          291.363,
+          290.915,
+          289.999
+        ],
+        "mean_ts": 290.7885,
+        "stddev_ts": 0.5122,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "sph3_1",
+            "avg_ts": 51.874904,
+            "stddev_ts": 0.565914,
+            "samples_ts": [
+              52.5227,
+              51.6254,
+              51.4766
+            ]
+          },
+          {
+            "run": "sph3_2",
+            "avg_ts": 51.799248,
+            "stddev_ts": 0.611127,
+            "samples_ts": [
+              52.5035,
+              51.4084,
+              51.4858
+            ]
+          }
+        ],
+        "all_samples": [
+          52.5227,
+          51.6254,
+          51.4766,
+          52.5035,
+          51.4084,
+          51.4858
+        ],
+        "mean_ts": 51.8371,
+        "stddev_ts": 0.5284,
+        "n_samples": 6
+      }
+    }
+  },
+  "coopmat": {
+    "q4_0": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "q4_0_1",
+            "avg_ts": 761.417642,
+            "stddev_ts": 3.682337,
+            "samples_ts": [
+              764.664,
+              762.172,
+              757.417
+            ]
+          },
+          {
+            "run": "q4_0_2",
+            "avg_ts": 760.871864,
+            "stddev_ts": 3.395203,
+            "samples_ts": [
+              763.445,
+              762.147,
+              757.024
+            ]
+          }
+        ],
+        "all_samples": [
+          764.664,
+          762.172,
+          757.417,
+          763.445,
+          762.147,
+          757.024
+        ],
+        "mean_ts": 761.1448,
+        "stddev_ts": 3.1816,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "q4_0_1",
+            "avg_ts": 56.58439,
+            "stddev_ts": 0.542392,
+            "samples_ts": [
+              57.2056,
+              56.343,
+              56.2046
+            ]
+          },
+          {
+            "run": "q4_0_2",
+            "avg_ts": 54.304439,
+            "stddev_ts": 4.222202,
+            "samples_ts": [
+              57.1929,
+              56.2617,
+              49.4588
+            ]
+          }
+        ],
+        "all_samples": [
+          57.2056,
+          56.343,
+          56.2046,
+          57.1929,
+          56.2617,
+          49.4588
+        ],
+        "mean_ts": 55.4444,
+        "stddev_ts": 2.9678,
+        "n_samples": 6
+      }
+    },
+    "iq4_nl": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "iq4_nl_1",
+            "avg_ts": 754.423982,
+            "stddev_ts": 5.526246,
+            "samples_ts": [
+              759.97,
+              754.384,
+              748.918
+            ]
+          },
+          {
+            "run": "iq4_nl_2",
+            "avg_ts": 757.458259,
+            "stddev_ts": 2.976405,
+            "samples_ts": [
+              760.446,
+              757.436,
+              754.493
+            ]
+          }
+        ],
+        "all_samples": [
+          759.97,
+          754.384,
+          748.918,
+          760.446,
+          757.436,
+          754.493
+        ],
+        "mean_ts": 755.9412,
+        "stddev_ts": 4.3036,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "iq4_nl_1",
+            "avg_ts": 54.722222,
+            "stddev_ts": 0.568305,
+            "samples_ts": [
+              55.3675,
+              54.5029,
+              54.2963
+            ]
+          },
+          {
+            "run": "iq4_nl_2",
+            "avg_ts": 54.581908,
+            "stddev_ts": 0.615722,
+            "samples_ts": [
+              55.2806,
+              54.3464,
+              54.1187
+            ]
+          }
+        ],
+        "all_samples": [
+          55.3675,
+          54.5029,
+          54.2963,
+          55.2806,
+          54.3464,
+          54.1187
+        ],
+        "mean_ts": 54.6521,
+        "stddev_ts": 0.5355,
+        "n_samples": 6
+      }
+    },
+    "equil_iq4": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "equil_iq4_1",
+            "avg_ts": 757.19768,
+            "stddev_ts": 2.781118,
+            "samples_ts": [
+              760.026,
+              757.1,
+              754.467
+            ]
+          },
+          {
+            "run": "equil_iq4_2",
+            "avg_ts": 757.679887,
+            "stddev_ts": 2.933963,
+            "samples_ts": [
+              760.369,
+              758.12,
+              754.551
+            ]
+          }
+        ],
+        "all_samples": [
+          760.026,
+          757.1,
+          754.467,
+          760.369,
+          758.12,
+          754.551
+        ],
+        "mean_ts": 757.4388,
+        "stddev_ts": 2.5702,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "equil_iq4_1",
+            "avg_ts": 52.267298,
+            "stddev_ts": 3.868635,
+            "samples_ts": [
+              54.9196,
+              54.0541,
+              47.8282
+            ]
+          },
+          {
+            "run": "equil_iq4_2",
+            "avg_ts": 54.415798,
+            "stddev_ts": 0.55934,
+            "samples_ts": [
+              55.0426,
+              54.2374,
+              53.9674
+            ]
+          }
+        ],
+        "all_samples": [
+          54.9196,
+          54.0541,
+          47.8282,
+          55.0426,
+          54.2374,
+          53.9674
+        ],
+        "mean_ts": 53.3415,
+        "stddev_ts": 2.738,
+        "n_samples": 6
+      }
+    },
+    "asym_iq4_sph3": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "asym_iq4_sph3_1",
+            "avg_ts": 754.810012,
+            "stddev_ts": 2.959964,
+            "samples_ts": [
+              757.568,
+              755.18,
+              751.683
+            ]
+          },
+          {
+            "run": "asym_iq4_sph3_2",
+            "avg_ts": 752.603361,
+            "stddev_ts": 2.107434,
+            "samples_ts": [
+              752.203,
+              754.882,
+              750.725
+            ]
+          }
+        ],
+        "all_samples": [
+          757.568,
+          755.18,
+          751.683,
+          752.203,
+          754.882,
+          750.725
+        ],
+        "mean_ts": 753.7068,
+        "stddev_ts": 2.5965,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "asym_iq4_sph3_1",
+            "avg_ts": 52.503472,
+            "stddev_ts": 3.318237,
+            "samples_ts": [
+              54.4752,
+              48.6725,
+              54.3627
+            ]
+          },
+          {
+            "run": "asym_iq4_sph3_2",
+            "avg_ts": 53.881487,
+            "stddev_ts": 0.595488,
+            "samples_ts": [
+              54.5542,
+              53.6685,
+              53.4218
+            ]
+          }
+        ],
+        "all_samples": [
+          54.4752,
+          48.6725,
+          54.3627,
+          54.5542,
+          53.6685,
+          53.4218
+        ],
+        "mean_ts": 53.1925,
+        "stddev_ts": 2.2618,
+        "n_samples": 6
+      }
+    },
+    "sel_35b": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "sel_35b_1",
+            "avg_ts": 755.105501,
+            "stddev_ts": 2.215916,
+            "samples_ts": [
+              756.899,
+              755.79,
+              752.628
+            ]
+          },
+          {
+            "run": "sel_35b_2",
+            "avg_ts": 753.146988,
+            "stddev_ts": 5.937508,
+            "samples_ts": [
+              756.312,
+              756.831,
+              746.298
+            ]
+          }
+        ],
+        "all_samples": [
+          756.899,
+          755.79,
+          752.628,
+          756.312,
+          756.831,
+          746.298
+        ],
+        "mean_ts": 754.1263,
+        "stddev_ts": 4.1491,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "sel_35b_1",
+            "avg_ts": 54.108003,
+            "stddev_ts": 0.538672,
+            "samples_ts": [
+              54.7217,
+              53.8891,
+              53.7132
+            ]
+          },
+          {
+            "run": "sel_35b_2",
+            "avg_ts": 54.175212,
+            "stddev_ts": 0.624301,
+            "samples_ts": [
+              54.8942,
+              53.8604,
+              53.771
+            ]
+          }
+        ],
+        "all_samples": [
+          54.7217,
+          53.8891,
+          53.7132,
+          54.8942,
+          53.8604,
+          53.771
+        ],
+        "mean_ts": 54.1416,
+        "stddev_ts": 0.5228,
+        "n_samples": 6
+      }
+    },
+    "sph3": {
+      "pp512": {
+        "runs": [
+          {
+            "run": "sph3_1",
+            "avg_ts": 752.406319,
+            "stddev_ts": 4.410324,
+            "samples_ts": [
+              756.544,
+              752.908,
+              747.766
+            ]
+          },
+          {
+            "run": "sph3_2",
+            "avg_ts": 752.713812,
+            "stddev_ts": 3.826528,
+            "samples_ts": [
+              756.685,
+              752.407,
+              749.05
+            ]
+          }
+        ],
+        "all_samples": [
+          756.544,
+          752.908,
+          747.766,
+          756.685,
+          752.407,
+          749.05
+        ],
+        "mean_ts": 752.56,
+        "stddev_ts": 3.6969,
+        "n_samples": 6
+      },
+      "tg64": {
+        "runs": [
+          {
+            "run": "sph3_1",
+            "avg_ts": 53.856777,
+            "stddev_ts": 0.583884,
+            "samples_ts": [
+              54.5296,
+              53.558,
+              53.4828
+            ]
+          },
+          {
+            "run": "sph3_2",
+            "avg_ts": 50.642094,
+            "stddev_ts": 3.874584,
+            "samples_ts": [
+              54.7747,
+              47.0914,
+              50.0601
+            ]
+          }
+        ],
+        "all_samples": [
+          54.5296,
+          53.558,
+          53.4828,
+          54.7747,
+          47.0914,
+          50.0601
+        ],
+        "mean_ts": 52.2494,
+        "stddev_ts": 3.04,
+        "n_samples": 6
+      }
+    }
+  }
+}

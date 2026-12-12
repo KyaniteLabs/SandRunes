@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sandrune M3 Pilot v1 -- Geometric vs Rotated KV (4K Held-Out)</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    background: transparent;
+    color: var(--foreground, #1f2328);
+    font-family: var(--font-sans, ui-sans-serif, system-ui, -apple-system, sans-serif);
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  .wrap { width: 100%; position: relative; }
+  .head { margin-bottom: 10px; }
+  .eyebrow {
+    font-family: var(--font-mono, ui-monospace, Menlo, monospace);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted-foreground, #6e7781);
+    margin-bottom: 3px;
+  }
+  h1 {
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 1.25;
+    color: var(--foreground, #1f2328);
+    margin-bottom: 4px;
+  }
+  .sub {
+    font-size: 12px;
+    color: var(--muted-foreground, #6e7781);
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 18px;
+    margin-bottom: 12px;
+  }
+  @media (max-width: 600px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+  figure { margin: 0; }
+  figcaption {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--foreground, #1f2328);
+    margin-bottom: 5px;
+  }
+  figcaption span {
+    font-weight: 400;
+    color: var(--muted-foreground, #6e7781);
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    font-size: 11px;
+    color: var(--muted-foreground, #6e7781);
+    margin-bottom: 10px;
+  }
+  .leg-item { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; flex-shrink: 0; }
+  svg { width: 100%; display: block; overflow: visible; }
+  svg text {
+    font-family: var(--font-sans, ui-sans-serif, system-ui, -apple-system, sans-serif);
+    font-size: 10.5px;
+    fill: var(--foreground, #1f2328);
+  }
+  svg .muted { fill: var(--muted-foreground, #6e7781); font-size: 10px; }
+  svg .num {
+    font-family: var(--font-mono, ui-monospace, Menlo, monospace);
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+  }
+  svg .axis { stroke: var(--border, #8c959f); stroke-width: 1; }
+  .sep { border-top: 1px solid var(--border, #8c959f); opacity: 0.35; margin: 8px 0 10px; }
+  .prov {
+    font-size: 11px;
+    color: var(--muted-foreground, #6e7781);
+    margin-top: 2px;
+  }
+  .prov code {
+    font-family: var(--font-mono, ui-monospace, Menlo, monospace);
+    font-size: 10.5px;
+  }
+  .sr-clip {
+    position: relative;
+    width: 100%;
+    height: 0;
+    overflow: hidden;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="head">
+    <p class="eyebrow">Sandrune M3 Pilot v1 &middot; NVIDIA L4 &middot; 4,096 ctx &middot; 23,040 held-out tokens/arm</p>
+    <h1>Equilibrated RHT beats Rotated KV on Qwen3-4B at fewer bits; LFM3-1.7B still favors QK=32 scales</h1>
+    <p class="sub">Zero-baseline KLD (nats, lower is better) across matched bit-per-element tiers and localized layer-head sensitivity probes (Law 23).</p>
+  </header>
+
+  <div class="legend" aria-label="Codec family legend">
+    <span class="leg-item"><span class="swatch" style="background: var(--chart-1, #2f6b4f);"></span>Geometric Equilibrated (RHT + Beta Sph)</span>
+    <span class="leg-item"><span class="swatch" style="background: var(--chart-2, #34557f);"></span>Existing Sandrune Rotated KV (llama-kv-cache.cpp)</span>
+    <span class="leg-item"><span class="swatch" style="background: var(--chart-4, #a06b2b);"></span>Un-equilibrated Geometric</span>
+    <span class="leg-item"><span class="swatch" style="background: var(--destructive, #c2410c);"></span>Outlier K/V (safe=false probe)</span>
+  </div>
+
+  <!-- Row 1: 4.5 bpb & 3.5 bpb shared-scale comparisons -->
+  <div class="grid">
+    <figure>
+      <figcaption>4.5 bpb tier <span>&middot; shared 0&ndash;0.24 nats scale</span></figcaption>
+      <svg viewBox="0 0 340 228" style="height:228px" role="img" aria-label="4.5 bpb tier KLD comparison for Qwen3-4B and LFM3-1.7B">
+        <!-- Scale x in [128, 300], max=0.24 -> 716.67 px/nat -->
+        <text x="0" y="12" class="muted" style="font-weight:600">QWEN3-4B (n=23,040 tok)</text>
+        <line x1="128" y1="18" x2="128" y2="106" class="axis"/>
+
+        <text x="0" y="30">Equil Sph-4b (4.13b)</text>
+        <rect x="128" y="20" width="27.3" height="12" rx="1.5" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="159" y="30" class="num">0.0382</text>
+
+        <text x="0" y="48">Rot Q4_0 (4.50b)</text>
+        <rect x="128" y="38" width="51.5" height="12" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="183" y="48" class="num">0.0718</text>
+
+        <text x="0" y="66">NoRot IQ4_NL (4.50b)</text>
+        <rect x="128" y="56" width="52.6" height="12" rx="1.5" fill="var(--muted-foreground, #6e7781)" opacity="0.6"/>
+        <text x="184" y="66" class="num">0.0734</text>
+
+        <text x="0" y="84">Rot IQ4_NL (4.50b)</text>
+        <rect x="128" y="74" width="65.6" height="12" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="197" y="84" class="num">0.0915</text>
+
+        <text x="0" y="102">RHT Sph-4b (4.13b)</text>
+        <rect x="128" y="92" width="163.2" height="12" rx="1.5" fill="var(--chart-4, #a06b2b)"/>
+        <text x="295" y="102" class="num">0.2277</text>
+
+        <text x="0" y="124" class="muted" style="font-weight:600">LFM3-1.7B (n=23,040 tok)</text>
+        <line x1="128" y1="130" x2="128" y2="206" class="axis"/>
+
+        <text x="0" y="143">Rot IQ4_NL (4.50b)</text>
+        <rect x="128" y="133" width="11.8" height="12" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="144" y="143" class="num">0.0165</text>
+
+        <text x="0" y="161">Rot Q4_0 (4.50b)</text>
+        <rect x="128" y="151" width="15.8" height="12" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="148" y="161" class="num">0.0221</text>
+
+        <text x="0" y="179">Polar-4b (4.47b)</text>
+        <rect x="128" y="169" width="24.7" height="12" rx="1.5" fill="var(--chart-4, #a06b2b)"/>
+        <text x="157" y="179" class="num">0.0344</text>
+
+        <text x="0" y="197">Equil Sph-4b (4.13b)</text>
+        <rect x="128" y="187" width="26.3" height="12" rx="1.5" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="158" y="197" class="num">0.0367</text>
+
+        <line x1="128" y1="210" x2="300" y2="210" class="axis"/>
+        <text x="128" y="224" text-anchor="middle" class="muted num">0</text>
+        <text x="214" y="224" text-anchor="middle" class="muted num">0.12</text>
+        <text x="300" y="224" text-anchor="middle" class="muted num">0.24 nats</text>
+      </svg>
+    </figure>
+
+    <figure>
+      <figcaption>3.5 bpb tier <span>&middot; shared 0&ndash;1.10 nats scale &amp; NIAH</span></figcaption>
+      <svg viewBox="0 0 340 228" style="height:228px" role="img" aria-label="3.5 bpb tier KLD comparison for Qwen3-4B and LFM3-1.7B">
+        <!-- Scale x in [128, 300], max=1.10 -> 156.36 px/nat -->
+        <text x="0" y="12" class="muted" style="font-weight:600">QWEN3-4B (n=23,040 tok)</text>
+        <line x1="128" y1="18" x2="128" y2="106" class="axis"/>
+
+        <text x="0" y="30">Equil Sph-3b (3.13b)</text>
+        <rect x="128" y="20" width="17.7" height="12" rx="1.5" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="150" y="30" class="num">0.1135 (5/5)</text>
+
+        <text x="0" y="48">Equil-RC Sph-3b (3.13b)</text>
+        <rect x="128" y="38" width="35.3" height="12" rx="1.5" fill="var(--chart-1, #2f6b4f)" opacity="0.72"/>
+        <text x="167" y="48" class="num">0.2258</text>
+
+        <text x="0" y="66">Rot U3 QK32 (3.50b)</text>
+        <rect x="128" y="56" width="55.5" height="12" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="188" y="66" class="num">0.3550</text>
+
+        <text x="0" y="84">Rot LL3 QK32 (3.50b)</text>
+        <rect x="128" y="74" width="110.1" height="12" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="242" y="84" class="num">0.7040 (2/5)</text>
+
+        <text x="0" y="102">RHT Sph-3b (3.13b)</text>
+        <rect x="128" y="92" width="164.7" height="12" rx="1.5" fill="var(--chart-4, #a06b2b)"/>
+        <text x="296" y="102" class="num">1.0531</text>
+
+        <text x="0" y="124" class="muted" style="font-weight:600">LFM3-1.7B (n=23,040 tok)</text>
+        <line x1="128" y1="130" x2="128" y2="206" class="axis"/>
+
+        <text x="0" y="143">Rot LL3 QK32 (3.50b)</text>
+        <rect x="128" y="133" width="11.7" height="12" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="144" y="143" class="num">0.0746 (5/5)</text>
+
+        <text x="0" y="161">Rot U3 QK32 (3.50b)</text>
+        <rect x="128" y="151" width="14.4" height="12" rx="1.5" fill="var(--chart-2, #34557f)"/>
+        <text x="146" y="161" class="num">0.0922</text>
+
+        <text x="0" y="179">Equil Sph-3b (3.13b)</text>
+        <rect x="128" y="169" width="14.9" height="12" rx="1.5" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="147" y="179" class="num">0.0953 (5/5)</text>
+
+        <text x="0" y="197">RHT Sph-3b (3.13b)</text>
+        <rect x="128" y="187" width="19.0" height="12" rx="1.5" fill="var(--chart-4, #a06b2b)"/>
+        <text x="151" y="197" class="num">0.1218 (5/5)</text>
+
+        <line x1="128" y1="210" x2="300" y2="210" class="axis"/>
+        <text x="128" y="224" text-anchor="middle" class="muted num">0</text>
+        <text x="214" y="224" text-anchor="middle" class="muted num">0.55</text>
+        <text x="300" y="224" text-anchor="middle" class="muted num">1.10 nats</text>
+      </svg>
+    </figure>
+  </div>
+
+  <div class="sep"></div>
+
+  <!-- Row 2: Localized per-component sensitivity residuals (axis at x=128) -->
+  <div class="grid">
+    <figure>
+      <figcaption>Qwen3-4B Law 23 <span>&middot; 18/72 unsafe (all K), med 0.0053</span></figcaption>
+      <svg viewBox="0 0 340 128" style="height:128px" role="img" aria-label="Qwen3-4B per-component sensitivity delta KLD under 2b probe">
+        <!-- Scale 0..1.20 -> x in [128, 296] width=168 -> 140.0 px/nat -->
+        <line x1="128" y1="6" x2="128" y2="104" class="axis"/>
+
+        <text x="0" y="17">L00 Key (347x RMS)</text>
+        <rect x="128" y="8" width="155.9" height="11" rx="1.5" fill="var(--destructive, #c2410c)"/>
+        <text x="288" y="17" class="num">1.1135</text>
+
+        <text x="0" y="34">L05 Key (86x RMS)</text>
+        <rect x="128" y="25" width="9.5" height="11" rx="1.5" fill="var(--destructive, #c2410c)"/>
+        <text x="142" y="34" class="num">0.0676</text>
+
+        <text x="0" y="51">L08 Key (unsafe)</text>
+        <rect x="128" y="42" width="3.7" height="11" rx="1.5" fill="var(--destructive, #c2410c)"/>
+        <text x="136" y="51" class="num">0.0261</text>
+
+        <text x="0" y="68">L01 Key (unsafe)</text>
+        <rect x="128" y="59" width="3.5" height="11" rx="1.5" fill="var(--destructive, #c2410c)"/>
+        <text x="136" y="68" class="num">0.0247</text>
+
+        <text x="0" y="85">L00 Value (safe)</text>
+        <rect x="128" y="76" width="1.2" height="11" rx="1.5" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="134" y="85" class="num">0.0061 (all 36 V safe)</text>
+
+        <text x="0" y="102">L29 Value (min)</text>
+        <rect x="128" y="93" width="1.0" height="11" rx="1.5" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="134" y="102" class="muted num">0.0009 (median 0.0053)</text>
+
+        <line x1="128" y1="108" x2="296" y2="108" class="axis"/>
+        <text x="128" y="122" text-anchor="middle" class="muted num">0</text>
+        <text x="212" y="122" text-anchor="middle" class="muted num">0.60</text>
+        <text x="296" y="122" text-anchor="middle" class="muted num">1.20 nats</text>
+      </svg>
+    </figure>
+
+    <figure>
+      <figcaption>LFM3-1.7B Law 23 <span>&middot; 6/22 unsafe (L02..L14), med 0.0192</span></figcaption>
+      <svg viewBox="0 0 340 128" style="height:128px" role="img" aria-label="LFM3-1.7B per-component sensitivity delta KLD under 2b probe">
+        <!-- Scale 0..0.32 -> x in [128, 296] width=168 -> 525.0 px/nat -->
+        <line x1="128" y1="6" x2="128" y2="104" class="axis"/>
+
+        <text x="0" y="17">L02 Key (full)</text>
+        <rect x="128" y="8" width="145.6" height="11" rx="1.5" fill="var(--destructive, #c2410c)"/>
+        <text x="278" y="17" class="num">0.2773</text>
+
+        <text x="0" y="34">L02 Value (full)</text>
+        <rect x="128" y="25" width="75.0" height="11" rx="1.5" fill="var(--destructive, #c2410c)"/>
+        <text x="207" y="34" class="num">0.1428</text>
+
+        <text x="0" y="51">L06 Key (full)</text>
+        <rect x="128" y="42" width="36.4" height="11" rx="1.5" fill="var(--destructive, #c2410c)"/>
+        <text x="168" y="51" class="num">0.0693</text>
+
+        <text x="0" y="68">L04 Key (sliding)</text>
+        <rect x="128" y="59" width="30.4" height="11" rx="1.5" fill="var(--destructive, #c2410c)"/>
+        <text x="162" y="68" class="num">0.0579</text>
+
+        <text x="0" y="85">L06 Value (full)</text>
+        <rect x="128" y="76" width="27.6" height="11" rx="1.5" fill="var(--destructive, #c2410c)"/>
+        <text x="160" y="85" class="num">0.0526</text>
+
+        <text x="0" y="102">L18 Value (min)</text>
+        <rect x="128" y="93" width="1.0" height="11" rx="1.5" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="134" y="102" class="muted num">0.0010 (median 0.0192)</text>
+
+        <line x1="128" y1="108" x2="296" y2="108" class="axis"/>
+        <text x="128" y="122" text-anchor="middle" class="muted num">0</text>
+        <text x="212" y="122" text-anchor="middle" class="muted num">0.16</text>
+        <text x="296" y="122" text-anchor="middle" class="muted num">0.32 nats</text>
+      </svg>
+    </figure>
+  </div>
+
+  <p class="prov">
+    Source: <code>pilot_results.json</code> &amp; <code>sensitivity_map_{qwen3,lfm3}.json</code> (NVIDIA L4, 767.75s, identity diff 0.0). TurboQuant-Prod falsified at pilot (Qwen3 KLD 3.35&ndash;7.51, early-stopped); NIAH hits/5 in parentheses where evaluated.
+  </p>
+
+  <div class="sr-clip" aria-hidden="false">
+    <table>
+      <caption>Pilot v1 Quantitative Results (4,096 context, 23,040 tokens/arm)</caption>
+      <thead>
+        <tr><th>Model</th><th>Tier</th><th>Codec</th><th>Effective bpb</th><th>KLD mean (nats)</th><th>KLD p95 (nats)</th><th>Top-1 Agree</th><th>NIAH</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Qwen3-4B</td><td>4.5b</td><td>geom_equil_rht_sph_4b</td><td>4.125</td><td>0.03815</td><td>0.11833</td><td>0.9403</td><td>-</td></tr>
+        <tr><td>Qwen3-4B</td><td>4.5b</td><td>sandrune_rot_q4_0</td><td>4.500</td><td>0.07180</td><td>0.27452</td><td>0.9202</td><td>5/5</td></tr>
+        <tr><td>Qwen3-4B</td><td>4.5b</td><td>norot_iq4_nl</td><td>4.500</td><td>0.07338</td><td>0.26249</td><td>0.9148</td><td>-</td></tr>
+        <tr><td>Qwen3-4B</td><td>4.5b</td><td>sandrune_rot_iq4_nl</td><td>4.500</td><td>0.09155</td><td>0.34037</td><td>0.9152</td><td>5/5</td></tr>
+        <tr><td>Qwen3-4B</td><td>4.5b</td><td>geom_rht_spherical_4b</td><td>4.125</td><td>0.22775</td><td>0.99430</td><td>0.8590</td><td>5/5</td></tr>
+        <tr><td>Qwen3-4B</td><td>3.5b</td><td>geom_equil_rht_sph_3b</td><td>3.125</td><td>0.11346</td><td>0.44702</td><td>0.8873</td><td>5/5</td></tr>
+        <tr><td>Qwen3-4B</td><td>3.5b</td><td>geom_equil_rc_sph_3b</td><td>3.125</td><td>0.22583</td><td>0.98565</td><td>0.8519</td><td>-</td></tr>
+        <tr><td>Qwen3-4B</td><td>3.5b</td><td>sandrune_rot_u3_qk32</td><td>3.500</td><td>0.35497</td><td>1.58705</td><td>0.8128</td><td>-</td></tr>
+        <tr><td>Qwen3-4B</td><td>3.5b</td><td>sandrune_rot_ll3_qk32</td><td>3.500</td><td>0.70400</td><td>3.36721</td><td>0.7399</td><td>2/5</td></tr>
+        <tr><td>Qwen3-4B</td><td>3.5b</td><td>geom_rht_spherical_3b</td><td>3.125</td><td>1.05306</td><td>5.19039</td><td>0.6840</td><td>3/5</td></tr>
+        <tr><td>LFM3-1.7B</td><td>4.5b</td><td>sandrune_rot_iq4_nl</td><td>4.500</td><td>0.01646</td><td>0.05491</td><td>0.9486</td><td>5/5</td></tr>
+        <tr><td>LFM3-1.7B</td><td>4.5b</td><td>sandrune_rot_q4_0</td><td>4.500</td><td>0.02208</td><td>0.07106</td><td>0.9391</td><td>5/5</td></tr>
+        <tr><td>LFM3-1.7B</td><td>4.5b</td><td>geom_polar_recursive_4b</td><td>4.469</td><td>0.03442</td><td>0.10928</td><td>0.9257</td><td>-</td></tr>
+        <tr><td>LFM3-1.7B</td><td>4.5b</td><td>geom_equil_rht_sph_4b</td><td>4.125</td><td>0.03668</td><td>0.11577</td><td>0.9272</td><td>-</td></tr>
+        <tr><td>LFM3-1.7B</td><td>3.5b</td><td>sandrune_rot_ll3_qk32</td><td>3.500</td><td>0.07462</td><td>0.26131</td><td>0.8943</td><td>5/5</td></tr>
+        <tr><td>LFM3-1.7B</td><td>3.5b</td><td>sandrune_rot_u3_qk32</td><td>3.500</td><td>0.09223</td><td>0.33221</td><td>0.8841</td><td>-</td></tr>
+        <tr><td>LFM3-1.7B</td><td>3.5b</td><td>geom_equil_rht_sph_3b</td><td>3.125</td><td>0.09529</td><td>0.33509</td><td>0.8779</td><td>5/5</td></tr>
+        <tr><td>LFM3-1.7B</td><td>3.5b</td><td>geom_rht_spherical_3b</td><td>3.125</td><td>0.12176</td><td>0.42701</td><td>0.8655</td><td>5/5</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+</body>
+</html>

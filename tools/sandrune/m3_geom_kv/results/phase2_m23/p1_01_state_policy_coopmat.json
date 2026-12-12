@@ -1,0 +1,14 @@
+{
+  "model": "LFM3-1.7B-Q4_K_M.gguf",
+  "n_pass": 6,
+  "n_total": 6,
+  "passed": true,
+  "cases": {
+    "same_policy_equil_iq4": {"passed": true, "detail": "8/8 tokens=1 max_diff(sess=0.000e+00, seq_file=0.000e+00, seq_buf=0.000e+00)"},
+    "reject_equil_to_unscaled_iq4": {"passed": true, "detail": "rejected=(sess:1,seq_file:1,seq_buf:1) clean=(1,1,1)"},
+    "reject_unscaled_to_equil_iq4": {"passed": true, "detail": "rejected=(sess:1,seq_file:1,seq_buf:1) clean=(1,1,1)"},
+    "reject_swa_only_perturbed_with_rollback": {"passed": true, "detail": "rejected=1 empty_sz=356 post_sz=356 fresh_pos0_ok=1"},
+    "reject_per_layer_rot_same_max": {"passed": true, "detail": "rejected=1 clean=1"},
+    "same_policy_sel_35b_roundtrip": {"passed": true, "detail": "8/8 tokens=1 max_diff=0.000e+00"}
+  }
+}

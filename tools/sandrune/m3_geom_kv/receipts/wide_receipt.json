@@ -1,0 +1,171 @@
+{
+  "run": "sandrune-m3-wide-v1",
+  "mode": "wide",
+  "paid": false,
+  "cap": {
+    "usd": 0,
+    "hours": 0.95,
+    "enforced_in": "../eval_m3.py"
+  },
+  "teardown": {
+    "copy_verified_before_destroy": true
+  },
+  "pilot": {
+    "finished": true,
+    "scored": true,
+    "result_path": "../results/pilot_v1/pilot_results.json"
+  },
+  "utilisation": {
+    "paid_resource_pct": 92.4
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "summary": "Pre-Colab Astra 6.3 math and fairness audit (high reasoning) found 11 items (2 blockers, 6 majors); all fixed and verified 14/14 on XPS.",
+      "lanes_expected": 1,
+      "lanes_delivered": 1,
+      "new_blockers": 2,
+      "new_majors": 6
+    },
+    {
+      "round": 2,
+      "summary": "Post-fix verification on Linux x86_64 host (14/14 pass) plus L4 pilot_v1 (passed=true, 92.4% active compute, 0 incomplete arms).",
+      "lanes_expected": 2,
+      "lanes_delivered": 2,
+      "new_blockers": 0,
+      "new_majors": 0
+    },
+    {
+      "round": 3,
+      "summary": "Astra 6.3 pre-wide real-surface audit found 7 items (2 blockers: LFM3 4.5b overrun & false RMSNorm weight-folding claim; 5 majors: component-level schedule mismatch, pilot-vs-wide prefix overlap, roofline op/Q-scale parity, Turbo proof wording, block-size ablation).",
+      "lanes_expected": 1,
+      "lanes_delivered": 1,
+      "new_blockers": 2,
+      "new_majors": 5
+    },
+    {
+      "round": 4,
+      "summary": "All 7 Astra findings remediated in codecs/attention_hook/corpora/eval_m3/roofline/wide_receipt; selective_sens_safe_* bind strictly to safe=true components and <=4.50/<=3.50 exact+padded budgets; verified 16/16 on XPS and org-run-gate GO.",
+      "lanes_expected": 2,
+      "lanes_delivered": 2,
+      "new_blockers": 0,
+      "new_majors": 0
+    }
+  ],
+  "categories": [
+    "prose_long",
+    "code_long",
+    "retrieval_long"
+  ],
+  "custom_knobs": [
+    {
+      "name": "qwen3_selective_sens_safe_le4.5b_and_le3.5b",
+      "executed_schedules": [
+        "selective_sens_safe_q8_eq3_le4.5b",
+        "selective_sens_safe_iq4_eq2_le3.5b"
+      ],
+      "provenance_note": "Pilot reference ratio uses uniform geom_equil_rht_sph_4b (0.038154 KLD) vs sandrune_rot_q4_0 (0.071802 KLD); selective_sens_safe_* only compress the 54 safe=true components below 4.50 bpb.",
+      "diagnostic_receipt": "../results/pilot_v1/pilot_results.json",
+      "scope": "measured_selective",
+      "sensitivity_map_path": "../results/pilot_v1/sensitivity_map_qwen3.json",
+      "changed_components": [
+        "layer_00_v",
+        "layer_01_v",
+        "layer_02_k",
+        "layer_02_v",
+        "layer_03_v",
+        "layer_04_v",
+        "layer_05_v",
+        "layer_06_v",
+        "layer_07_v",
+        "layer_08_v",
+        "layer_09_k",
+        "layer_09_v",
+        "layer_10_v",
+        "layer_11_v",
+        "layer_12_v",
+        "layer_13_v",
+        "layer_14_v",
+        "layer_15_v",
+        "layer_16_k",
+        "layer_16_v",
+        "layer_17_k",
+        "layer_17_v",
+        "layer_18_v",
+        "layer_19_k",
+        "layer_19_v",
+        "layer_20_k",
+        "layer_20_v",
+        "layer_21_v",
+        "layer_22_v",
+        "layer_23_v",
+        "layer_24_k",
+        "layer_24_v",
+        "layer_25_k",
+        "layer_25_v",
+        "layer_26_k",
+        "layer_26_v",
+        "layer_27_k",
+        "layer_27_v",
+        "layer_28_k",
+        "layer_28_v",
+        "layer_29_k",
+        "layer_29_v",
+        "layer_30_k",
+        "layer_30_v",
+        "layer_31_k",
+        "layer_31_v",
+        "layer_32_k",
+        "layer_32_v",
+        "layer_33_k",
+        "layer_33_v",
+        "layer_34_k",
+        "layer_34_v",
+        "layer_35_k",
+        "layer_35_v"
+      ],
+      "candidate_metric": 0.038154,
+      "control_metric": 0.071802
+    },
+    {
+      "name": "lfm3_selective_sens_safe_le4.5b_and_le3.5b",
+      "executed_schedules": [
+        "selective_sens_safe_q8_eq3_le4.5b",
+        "selective_sens_safe_iq4_eq2_le3.5b"
+      ],
+      "provenance_note": "Pilot reference ratio uses uniform geom_equil_rht_sph_3b (0.095289 KLD at 3.125 bpb) vs sandrune_rot_u3_qk32 (0.092225 KLD at 3.50 bpb); selective_sens_safe_* only compress the 16 safe=true components below 4.50 bpb and obey <=4.50/<=3.50 slot-weighted+padded budgets across 4K/8K/16K.",
+      "diagnostic_receipt": "../results/pilot_v1/pilot_results.json",
+      "scope": "measured_selective",
+      "sensitivity_map_path": "../results/pilot_v1/sensitivity_map_lfm3.json",
+      "changed_components": [
+        "layer_04_v",
+        "layer_08_k",
+        "layer_08_v",
+        "layer_10_k",
+        "layer_10_v",
+        "layer_12_k",
+        "layer_12_v",
+        "layer_14_v",
+        "layer_16_k",
+        "layer_16_v",
+        "layer_18_k",
+        "layer_18_v",
+        "layer_20_k",
+        "layer_20_v",
+        "layer_22_k",
+        "layer_22_v"
+      ],
+      "candidate_metric": 0.095289,
+      "control_metric": 0.092225
+    }
+  ],
+  "early_stop": {
+    "enforced_in": "../eval_m3.py",
+    "max_wall_s": 3300,
+    "after_n": 2,
+    "min_passed": 1,
+    "stratified": true,
+    "min_strata_sampled": 2,
+    "abort_gauge": "abort arm if KLD > 2.0 nats across >= 2 strata or parity >= 1e-3"
+  }
+}

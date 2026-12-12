@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sandrune M3 Phase 2 Track 2A Hardware Verification (Apple M1 Pro)</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    background: transparent;
+    color: var(--foreground, #1f2328);
+    font-family: var(--font-sans, ui-sans-serif, system-ui, -apple-system, sans-serif);
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  .wrap { width: 100%; position: relative; }
+  .head { margin-bottom: 10px; }
+  .eyebrow {
+    font-family: var(--font-mono, ui-monospace, Menlo, monospace);
+    font-size: 10.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted-foreground, #6e7781);
+    margin-bottom: 3px;
+  }
+  h1 {
+    font-size: 15.5px;
+    font-weight: 600;
+    line-height: 1.25;
+    color: var(--foreground, #1f2328);
+    margin-bottom: 3px;
+  }
+  .sub {
+    font-size: 11.5px;
+    color: var(--muted-foreground, #6e7781);
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px 14px;
+    font-size: 11px;
+    color: var(--muted-foreground, #6e7781);
+    margin-bottom: 10px;
+  }
+  .leg-item { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; flex-shrink: 0; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 18px;
+    margin-bottom: 10px;
+  }
+  @media (max-width: 600px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+  figure { margin: 0; }
+  figcaption {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--foreground, #1f2328);
+    margin-bottom: 4px;
+  }
+  figcaption span {
+    font-weight: 400;
+    color: var(--muted-foreground, #6e7781);
+  }
+  svg { width: 100%; display: block; overflow: visible; }
+  svg text {
+    font-family: var(--font-sans, ui-sans-serif, system-ui, -apple-system, sans-serif);
+    font-size: 10px;
+    fill: var(--foreground, #1f2328);
+  }
+  svg .muted { fill: var(--muted-foreground, #6e7781); font-size: 9.5px; }
+  svg .num {
+    font-family: var(--font-mono, ui-monospace, Menlo, monospace);
+    font-size: 9.2px;
+    font-variant-numeric: tabular-nums;
+  }
+  svg .axis { stroke: var(--border, #8c959f); stroke-width: 1; }
+  svg .err { stroke: var(--foreground, #1f2328); stroke-width: 1.25; }
+  .sep { border-top: 1px solid var(--border, #8c959f); opacity: 0.35; margin: 8px 0 10px; }
+  .prov {
+    font-size: 10.5px;
+    color: var(--muted-foreground, #6e7781);
+    margin-top: 6px;
+  }
+  .prov code {
+    font-family: var(--font-mono, ui-monospace, Menlo, monospace);
+    font-size: 10px;
+  }
+  details.tbl-toggle {
+    margin-top: 8px;
+    font-size: 11px;
+    color: var(--muted-foreground, #6e7781);
+  }
+  details.tbl-toggle summary {
+    cursor: pointer;
+    color: var(--foreground, #1f2328);
+    font-weight: 600;
+    font-size: 11px;
+    user-select: none;
+  }
+  table.parity {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 6px;
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  table.parity th, table.parity td {
+    padding: 3px 5px;
+    border-bottom: 1px solid var(--border, #8c959f);
+    text-align: right;
+  }
+  table.parity th:first-child, table.parity td:first-child { text-align: left; }
+  table.parity th { color: var(--muted-foreground, #6e7781); font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="head">
+    <p class="eyebrow">Sandrune M3 Phase 2 Track 2A &middot; Apple M1 Pro (G13S C0) &middot; LFM3-1.7B-Q4_K_M</p>
+    <h1>Compiled SKVP + SPH3/2 Shrinks Vulkan0 KV -23.9% at Equal Prefill Speed and 0 Spills</h1>
+    <p class="sub">Zero-baseline hardware metrics vs Sandrune IQ4_NL/Q4_0 baselines: -d 4096 KV MiB (4,352+768 cells), -c 2048 KLD &plusmn; SE (6,138 scored pos), ABBA throughput &plusmn; SD (n=6), and AGX GPR pressure (31/31 dumps).</p>
+  </header>
+
+  <div class="legend" aria-label="Legend">
+    <span class="leg-item"><span class="swatch" style="background: var(--chart-1, #2f6b4f);"></span>Phase 2 Equilibrated / Selective / Post-Fix (0 Spills)</span>
+    <span class="leg-item"><span class="swatch" style="background: var(--chart-3, #0e7490);"></span>Spherical 3b / Asymmetric KV (sph3 / asym)</span>
+    <span class="leg-item"><span class="swatch" style="background: var(--chart-2, #34557f);"></span>Rotated Baseline (iq4_nl / q4_0)</span>
+    <span class="leg-item"><span class="swatch" style="background: var(--destructive, #c2410c);"></span>Pre-Fix Spill / ALU-Bound Regress</span>
+  </div>
+
+  <!-- Row 1: Gate 3 & 4 KV Memory + Held-Out Quality -->
+  <div class="grid">
+    <!-- Panel 1A: d=4096 Vulkan0 KV MiB (0..18 MiB over 114px => 6.333 px/MiB) -->
+    <figure>
+      <figcaption>Panel 1A: Vulkan0 KV Size at d=4096 <span>&middot; MiB (F16 ref = 58.50 MiB)</span></figcaption>
+      <svg viewBox="0 0 356 178" style="height:178px" role="img" aria-label="Vulkan0 KV buffer size in MiB at d=4096 for q4_0, iq4_nl, equil_iq4, asym_iq4_sph3, sel_35b, and sph3">
+        <line x1="106" y1="6" x2="106" y2="152" class="axis"/>
+        <line x1="106" y1="152" x2="220" y2="152" class="axis"/>
+        <text x="106" y="166" text-anchor="middle" class="num muted">0</text>
+        <text x="169" y="166" text-anchor="middle" class="num muted">10</text>
+        <text x="220" y="166" text-anchor="middle" class="num muted">18 MiB</text>
+
+        <text x="100" y="21" text-anchor="end">q4_0 (4.50b)</text>
+        <rect x="106" y="10" width="104.2" height="14" rx="2" fill="var(--chart-2, #34557f)"/>
+        <text x="215" y="21" class="num">16.45 MiB (3.56x vs F16)</text>
+
+        <text x="100" y="45" text-anchor="end">iq4_nl (base)</text>
+        <rect x="106" y="34" width="104.2" height="14" rx="2" fill="var(--chart-2, #34557f)"/>
+        <text x="215" y="45" class="num">16.45 MiB (0.0%)</text>
+
+        <text x="100" y="69" text-anchor="end">equil_iq4 (4.50b)</text>
+        <rect x="106" y="58" width="104.2" height="14" rx="2" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="215" y="69" class="num">16.45 MiB (0.0%)</text>
+
+        <text x="100" y="93" text-anchor="end">asym_iq4_sph3</text>
+        <rect x="106" y="82" width="88.3" height="14" rx="2" fill="var(--chart-3, #0e7490)"/>
+        <text x="199" y="93" class="num">13.94 MiB (-15.3%)</text>
+
+        <text x="100" y="117" text-anchor="end" style="font-weight:600">sel_35b (3.44b)</text>
+        <rect x="106" y="106" width="79.3" height="14" rx="2" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="190" y="117" class="num" style="font-weight:600">12.52 MiB (-23.9%, 4.67x)</text>
+
+        <text x="100" y="141" text-anchor="end">sph3 (3.125b)</text>
+        <rect x="106" y="130" width="72.3" height="14" rx="2" fill="var(--chart-3, #0e7490)"/>
+        <text x="183" y="141" class="num">11.42 MiB (-30.6%, 5.12x)</text>
+      </svg>
+    </figure>
+
+    <!-- Panel 1B: Held-out KLD +- SE (0..0.080 nats over 112px => 1400 px/nat) -->
+    <figure>
+      <figcaption>Panel 1B: Held-Out KLD &plusmn; SE <span>&middot; nats, -c 2048 (6,138 pos; fused=unfused)</span></figcaption>
+      <svg viewBox="0 0 356 178" style="height:178px" role="img" aria-label="Held-out KL divergence vs F16 reference and perplexity on disjoint 12,288 token corpus">
+        <line x1="106" y1="6" x2="106" y2="152" class="axis"/>
+        <line x1="106" y1="152" x2="218" y2="152" class="axis"/>
+        <text x="106" y="166" text-anchor="middle" class="num muted">0</text>
+        <text x="162" y="166" text-anchor="middle" class="num muted">0.04</text>
+        <text x="218" y="166" text-anchor="middle" class="num muted">0.08 nats</text>
+
+        <text x="100" y="21" text-anchor="end">q4_0 (4.50b)</text>
+        <rect x="106" y="10" width="25.3" height="14" rx="2" fill="var(--chart-2, #34557f)"/>
+        <line x1="130.3" y1="17" x2="132.2" y2="17" class="err"/>
+        <text x="136" y="21" class="num">0.0180 &plusmn;.0007 | PPL 8.40</text>
+
+        <text x="100" y="45" text-anchor="end">iq4_nl (base)</text>
+        <rect x="106" y="34" width="20.1" height="14" rx="2" fill="var(--chart-2, #34557f)"/>
+        <line x1="125.4" y1="41" x2="126.8" y2="41" class="err"/>
+        <text x="131" y="45" class="num">0.0143 &plusmn;.0005 | PPL 8.40</text>
+
+        <text x="100" y="69" text-anchor="end" style="font-weight:600">equil_iq4</text>
+        <rect x="106" y="58" width="19.6" height="14" rx="2" fill="var(--chart-1, #2f6b4f)"/>
+        <line x1="124.9" y1="65" x2="126.3" y2="65" class="err"/>
+        <text x="131" y="69" class="num" style="font-weight:600">0.0140 &plusmn;.0005 | PPL 8.24</text>
+
+        <text x="100" y="93" text-anchor="end">asym_iq4_sph3</text>
+        <rect x="106" y="82" width="46.3" height="14" rx="2" fill="var(--chart-3, #0e7490)"/>
+        <line x1="151.1" y1="89" x2="153.5" y2="89" class="err"/>
+        <text x="158" y="93" class="num">0.0331 &plusmn;.0009 | PPL 8.25</text>
+
+        <text x="100" y="117" text-anchor="end" style="font-weight:600">sel_35b (3.44b)</text>
+        <rect x="106" y="106" width="58.4" height="14" rx="2" fill="var(--chart-1, #2f6b4f)"/>
+        <line x1="163.0" y1="113" x2="165.8" y2="113" class="err"/>
+        <text x="170" y="117" class="num" style="font-weight:600">0.0417 &plusmn;.0010 | PPL 8.29</text>
+
+        <text x="100" y="141" text-anchor="end">sph3 (3.125b)</text>
+        <rect x="106" y="130" width="98.5" height="14" rx="2" fill="var(--chart-3, #0e7490)"/>
+        <line x1="201.1" y1="137" x2="207.9" y2="137" class="err"/>
+        <text x="212" y="141" class="num">0.0704 &plusmn;.0024 | PPL 8.59</text>
+      </svg>
+    </figure>
+  </div>
+
+  <div class="sep"></div>
+
+  <!-- Row 2: Gate 4 ABBA d=4096 Throughput -->
+  <div class="grid">
+    <!-- Panel 2A: d=4096 Decode tg64 Stock (0..55 t/s over 110px => 2.0 px per t/s) -->
+    <figure>
+      <figcaption>Panel 2A: Decode tg64 at d=4096 <span>&middot; Stock Vulkan0, n=6 (&plusmn; SD)</span></figcaption>
+      <svg viewBox="0 0 356 178" style="height:178px" role="img" aria-label="Apple M1 Pro decode tg64 throughput at d=4096 on Stock Honeykrisp">
+        <line x1="106" y1="6" x2="106" y2="152" class="axis"/>
+        <line x1="106" y1="152" x2="216" y2="152" class="axis"/>
+        <text x="106" y="166" text-anchor="middle" class="num muted">0</text>
+        <text x="166" y="166" text-anchor="middle" class="num muted">30</text>
+        <text x="216" y="166" text-anchor="middle" class="num muted">55 t/s</text>
+
+        <text x="100" y="21" text-anchor="end">q4_0</text>
+        <rect x="106" y="10" width="89.7" height="14" rx="2" fill="var(--chart-2, #34557f)"/>
+        <line x1="190.0" y1="17" x2="201.4" y2="17" class="err"/>
+        <text x="206" y="21" class="num">44.85 &plusmn;2.84 (+0.8%)</text>
+
+        <text x="100" y="45" text-anchor="end">iq4_nl (base)</text>
+        <rect x="106" y="34" width="89.0" height="14" rx="2" fill="var(--chart-2, #34557f)"/>
+        <text x="200" y="45" class="num">44.49 &plusmn;0.07 (0.0%)</text>
+
+        <text x="100" y="69" text-anchor="end">equil_iq4</text>
+        <rect x="106" y="58" width="88.9" height="14" rx="2" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="200" y="69" class="num">44.46 &plusmn;0.09 (-0.1%)</text>
+
+        <text x="100" y="93" text-anchor="end">asym_iq4_sph3</text>
+        <rect x="106" y="82" width="84.0" height="14" rx="2" fill="var(--chart-3, #0e7490)"/>
+        <line x1="185.6" y1="89" x2="194.4" y2="89" class="err"/>
+        <text x="199" y="93" class="num">42.00 &plusmn;2.19 (-5.6%)</text>
+
+        <text x="100" y="117" text-anchor="end" style="font-weight:600">sel_35b</text>
+        <rect x="106" y="106" width="87.8" height="14" rx="2" fill="var(--chart-1, #2f6b4f)"/>
+        <text x="199" y="117" class="num" style="font-weight:600">43.92 &plusmn;0.12 (-1.3%)</text>
+
+        <text x="100" y="141" text-anchor="end">sph3 (ALU bound)</text>
+        <rect x="106" y="130" width="79.1" height="14" rx="2" fill="var(--destructive, #c2410c)"/>
+        <line x1="182.2" y1="137" x2="188.1" y2="137" class="err"/>
+        <text x="193" y="141" class="num">39.57 &plusmn;1.48 (-11.1%)</text>
+      </svg>
+    </figure>
+
+    <!-- Panel 2B: d=4096 Prefill pp512 Coopmat 0x6f (0..600 t/s over 114px => 0.19 px per t/s) -->
+    <figure>
+      <figcaption>Panel 2B: Prefill pp512 at d=4096 <span>&middot; Coopmat 0x6f, n=6 (&plusmn; SD)</span></figcaption>
+      <svg viewBox="0 0 356 178" style="height:178px" role="img" aria-label="Apple M1 Pro prefill pp512 throughput at d=4096 on Mesa Coopmat 0x6f across all six KV arms">
+        <line x1="106" y1="6" x2="106" y2="152" class="axis"/>
+        <line x1="106" y1="152" x2="220" y2="152" class="axis"/>
+        <text x="106" y="166" text-anchor="middle" class="num muted">0</text>
+        <text x="163" y="166" text-anchor="middle" class="num muted">300</text>
+        <text x="220" y="166" text-anchor="middle" class="num muted">600 t/s</text>
+
+        <text x="100" y="21" text-anchor="end">q4_0</text>
+        <rect x="106" y="10" width="105.9" height="14" rx="2" fill="var(--chart-2, #34557f)"/>
+        <line x1="210.3" y1="17" x2="213.5" y2="17" class="err"/>
+        <text x="217" y="21" class="num">557.52 &plusmn;8.41 (+4.7%)</text>
+
+        <text x="100" y="45" text-anchor="end">iq4_nl (base)</text>
+        <rect x="106" y="34" width="101.2" height="14" rx="2" fill="var(--chart-2, #34557f)"/>
+        <line x1="205.8" y1="41" x2="208.5" y2="41" class="err"/>
+        <text x="212" y="45" class="num">532.47 &plusmn;7.01 (0.0%)</text>
+
+        <text x="100" y="69" text-anchor="end">equil_iq4</text>
+        <rect x="106" y="58" width="101.6" height="14" rx="2" fill="var(--chart-1, #2f6b4f)"/>
+        <line x1="206.1" y1="65" x2="209.0" y2="65" class="err"/>
+        <text x="212" y="69" class="num">534.51 &plusmn;7.58 (+0.4%)</text>
+
+        <text x="100" y="93" text-anchor="end">asym_iq4_sph3</text>
+        <rect x="106" y="82" width="99.9" height="14" rx="2" fill="var(--chart-3, #0e7490)"/>
+        <line x1="204.7" y1="89" x2="207.2" y2="89" class="err"/>
+        <text x="211" y="93" class="num">526.05 &plusmn;6.67 (-1.2%)</text>
+
+        <text x="100" y="117" text-anchor="end" style="font-weight:600">sel_35b</text>
+        <rect x="106" y="106" width="101.1" height="14" rx="2" fill="var(--chart-1, #2f6b4f)"/>
+        <line x1="206.1" y1="113" x2="208.0" y2="113" class="err"/>
+        <text x="212" y="117" class="num" style="font-weight:600">532.05 &plusmn;5.04 (-0.1%)</text>
+
+        <text x="100" y="141" text-anchor="end">sph3</text>
+        <rect x="106" y="130" width="98.8" height="14" rx="2" fill="var(--chart-3, #0e7490)"/>
+        <line x1="203.7" y1="137" x2="205.9" y2="137" class="err"/>
+        <text x="209" y="141" class="num">520.08 &plusmn;5.71 (-2.3%)</text>
+      </svg>
+    </figure>
+  </div>
+
+  <div class="sep"></div>
+
+  <!-- Panel 3: Dedicated 0..260 GPR zero-baseline axis (0.7 px per GPR over 182px) -->
+  <figure>
+    <figcaption>Panel 3: Gate 2 AGX Register Spill Elimination in <code>copy_to_quant.comp</code> <span>&middot; 0..260 GPRs via <code>[[dont_unroll]]</code> (Coopmat &amp; Stock parity)</span></figcaption>
+    <svg viewBox="0 0 712 108" style="height:108px" role="img" aria-label="AGX GPU register reduction from 255 to 31 GPRs for sph3_kv and 255 to 19 GPRs for sph2_kv eliminating all spills and raising threads from 384 to 1024">
+      <line x1="178" y1="6" x2="178" y2="82" class="axis"/>
+      <line x1="178" y1="82" x2="360" y2="82" class="axis"/>
+      <text x="178" y="96" text-anchor="middle" class="num muted">0</text>
+      <text x="267.6" y="96" text-anchor="middle" class="num muted">128</text>
+      <text x="356.5" y="96" text-anchor="middle" class="num muted">255 GPRs</text>
+
+      <text x="172" y="18" text-anchor="end" class="muted">sph3_kv (before)</text>
+      <rect x="178" y="9" width="178.5" height="11" rx="2" fill="var(--destructive, #c2410c)" opacity="0.8"/>
+      <text x="362" y="18" class="num muted">255 GPRs | 40 B scratch | 10 spills / 10 fills | 384 thr</text>
+
+      <text x="172" y="34" text-anchor="end" style="font-weight:600">sph3_kv ([[dont_unroll]])</text>
+      <rect x="178" y="25" width="21.7" height="11" rx="2" fill="var(--chart-1, #2f6b4f)"/>
+      <text x="206" y="34" class="num" style="font-weight:600">31 GPRs | 0 B scratch | 0 spills | 1,024 thr (295 inst)</text>
+
+      <text x="172" y="54" text-anchor="end" class="muted">sph2_kv (before)</text>
+      <rect x="178" y="45" width="178.5" height="11" rx="2" fill="var(--destructive, #c2410c)" opacity="0.8"/>
+      <text x="362" y="54" class="num muted">255 GPRs | 36 B scratch | 9 spills / 9 fills | 384 thr</text>
+
+      <text x="172" y="70" text-anchor="end" style="font-weight:600">sph2_kv ([[dont_unroll]])</text>
+      <rect x="178" y="61" width="13.3" height="11" rx="2" fill="var(--chart-1, #2f6b4f)"/>
+      <text x="197" y="70" class="num" style="font-weight:600">19 GPRs | 0 B scratch | 0 spills | 1,024 thr (175 inst)</text>
+    </svg>
+  </figure>
+
+  <p class="prov">
+    Provenance: Apple M1 Pro G13S C0 receipts <code>m21_hardware_receipt.json</code>, <code>m22_hardware_receipt.json</code> &amp; <code>phase2_m23/p1_01_*</code> (P1-01 KV state-policy fingerprint verified). Post-rebase (<code>origin/main</code> <code>8f8e345</code>): <code>6,820/6,820</code> OK Stock &amp; Coopmat, unified <code>fwht_{pre,post}_scale_f32</code> (47 GPRs, 0 scratch/spills) &amp; <code>6/6</code> Stock &amp; Coopmat state-policy + CLI mismatch <code>exit=1</code>. Gate 2: <code>31/31</code> raw pipeline dumps across 8 archived logs (<code>93/93</code> zero checks; max <code>8,210</code> inst). Gate 3 (<code>-c 2048</code>, 6,138 scored pos, aggregate <code>exp(mean NLL)</code> PPL): disjoint overlap = 0. Track 2B (NVIDIA L4, <code>track2b_d4_tasks/task_gate_2b_results.json</code>, 955.69s, 12.146 GiB VRAM): <code>geom_equil_d4_2b</code> pruned under Article 23 Type II kill gate (Qwen3-4B 8K NIAH 3/10 &amp; MCQ 2/12 vs <code>equil_rot_ll2</code> 6/10 &amp; 4/12; 0 D4 shader lines written).
+  </p>
+
+  <details class="tbl-toggle">
+    <summary>Data table &amp; uncertainty (Track 2A Apple M1 Pro receipts + Gate 2 GPR table)</summary>
+    <table class="parity">
+      <thead>
+        <tr>
+          <th>Arm</th><th>bpb (d=4096)</th><th>KV MiB (-d 4096)</th><th>KLD &plusmn; SE (-c 2048)</th><th>Aggregate PPL (dPPL)</th><th>pp512 Coopmat</th><th>tg64 Stock</th><th>tg64 Coopmat</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>q4_0</td><td>4.500</td><td>16.45</td><td>0.01804 &plusmn;0.00067</td><td>8.402 (+0.091)</td><td>557.52 &plusmn;8.41</td><td>44.85 &plusmn;2.84</td><td>46.50 &plusmn;3.21</td></tr>
+        <tr><td>iq4_nl</td><td>4.500</td><td>16.45</td><td>0.01433 &plusmn;0.00051</td><td>8.397 (+0.086)</td><td>532.47 &plusmn;7.01</td><td>44.49 &plusmn;0.07</td><td>47.56 &plusmn;0.28</td></tr>
+        <tr><td>equil_iq4</td><td>4.500</td><td>16.45</td><td>0.01402 &plusmn;0.00050</td><td>8.236 (-0.075)</td><td>534.51 &plusmn;7.58</td><td>44.46 &plusmn;0.09</td><td>43.72 &plusmn;2.13</td></tr>
+        <tr><td>asym_iq4_sph3</td><td>3.8125</td><td>13.94</td><td>0.03309 &plusmn;0.00086</td><td>8.255 (-0.056)</td><td>526.05 &plusmn;6.67</td><td>42.00 &plusmn;2.19</td><td>43.84 &plusmn;2.34</td></tr>
+        <tr><td>sel_35b</td><td>3.4387</td><td>12.52</td><td>0.04171 &plusmn;0.00101</td><td>8.293 (-0.018)</td><td>532.05 &plusmn;5.04</td><td>43.92 &plusmn;0.12</td><td>46.31 &plusmn;2.32</td></tr>
+        <tr><td>sph3</td><td>3.125</td><td>11.42</td><td>0.07037 &plusmn;0.00242</td><td>8.588 (+0.277)</td><td>520.08 &plusmn;5.71</td><td>39.57 &plusmn;1.48</td><td>45.55 &plusmn;1.81</td></tr>
+      </tbody>
+    </table>
+    <table class="parity" style="margin-top:6px">
+      <thead>
+        <tr>
+          <th>Gate 2 Shader (Apple M1 Pro AGX)</th><th>GPRs (Before &rarr; After)</th><th>Scratch (B)</th><th>Spills / Fills</th><th>Threads</th><th>Instructions (Stock / Coopmat)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>set_rows_f32_sph3_kv_i64</td><td>255 &rarr; 31</td><td>40 &rarr; 0</td><td>10/10 &rarr; 0/0</td><td>384 &rarr; 1,024</td><td>2,760 &rarr; 271 / 295</td></tr>
+        <tr><td>set_rows_f32_sph2_kv_i64</td><td>255 &rarr; 19</td><td>36 &rarr; 0</td><td>9/9 &rarr; 0/0</td><td>384 &rarr; 1,024</td><td>1,588 &rarr; 151 / 175</td></tr>
+      </tbody>
+    </table>
+  </details>
+</div>
+</body>
+</html>

@@ -1,0 +1,24 @@
+# Sandrune M3 Phase 1 Commit-Bound Gate Receipt
+timestamp_utc=2026-12-12T11:18:43Z
+base_commit=991b1a13c0b2985dd9faf03a235a0ee9f085cdcf
+report_sha256=4fe220cc84353b4ef77d40940a439f85b80de0ab8330365c76304358372b5d9b
+
+$ org-run-gate.py check-kill docs/sandrune/M3-GEOMETRIC-KV-PHASE1-REPORT.md
+org-run-gate: KILL-AUDIT PASS
+kill_audit_rc=0
+
+$ python3 tools/sandrune/preflight_check.py
+[PASS] Python AST parse (4 files)
+[PASS] pyflakes clean (4 files)
+[PASS] PKGBUILD syntax OK (pkgver base 0.6.0)
+[PASS] verify_formal.py (14/14 PASS)
+[PASS] README.md dash hygiene (em=0, en=0)
+[PASS] Release version v0.6.0 synced across primary docs
+[PASS] Formal check count 14/14 synced across docs
+[PASS] IQ4_XS prescale constant (1/16) synced across shader and docs
+[PASS] No internal sprint labels in public docs
+[PASS] git diff --check clean
+[PASS] Added C/C++/GLSL lines are strictly ASCII
+
+=== SANDRUNE PREFLIGHT: ALL CHECKS PASSED ===
+preflight_rc=0

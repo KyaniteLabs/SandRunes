@@ -3479,6 +3479,11 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     inp->self_k_rot = mctx_cur->get_k_rot();
     inp->self_v_rot = mctx_cur->get_v_rot();
 
+    inp->self_q_equil     = mctx_cur->get_q_equil();
+    inp->self_k_equil_inv = mctx_cur->get_k_equil_inv();
+    inp->self_v_equil_inv = mctx_cur->get_v_equil_inv();
+    inp->self_o_equil     = mctx_cur->get_o_equil();
+
     return inp;
 }
 
@@ -3509,6 +3514,74 @@ static void build_attn_scale_kv_inputs(
     }
 }
 
+static void emit_skv_calib_nodes(
+        const llm_graph_context & gctx,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        int           il) {
+    if (!gctx.cparams.cb_eval) {
+        return;
+    }
+    auto emit_one = [&](ggml_tensor * t, const char * name) {
+        if (!t) {
+            return;
+        }
+        // Only copy via ggml_cont when cb_eval is active so strided fused-QKV views
+        // and RoPE outputs are contiguous and host-readable without renaming Q/K/V.
+        ggml_tensor * out = ggml_cont(gctx.ctx0, t);
+        gctx.cb(out, name, il);
+        ggml_build_forward_expand(gctx.gf, out);
+    };
+    emit_one(q_cur, "skv_q_in");
+    emit_one(k_cur, "skv_k_in");
+    emit_one(v_cur, "skv_v_in");
+}
+
+static void apply_pre_attn_equil_rot(
+        ggml_context * ctx0,
+        ggml_tensor * & q_cur,
+        ggml_tensor * & k_cur,
+        ggml_tensor * & v_cur,
+        ggml_tensor * q_equil,
+        ggml_tensor * k_equil_inv,
+        ggml_tensor * v_equil_inv,
+        ggml_tensor * k_rot,
+        ggml_tensor * v_rot) {
+    if (q_equil) {
+        q_cur = ggml_mul(ctx0, q_cur, q_equil);
+    }
+    if (k_cur && k_equil_inv) {
+        k_cur = ggml_mul(ctx0, k_cur, k_equil_inv);
+    }
+    if (k_rot) {
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
+        if (k_cur) {
+            k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
+        }
+    }
+    if (v_cur && v_equil_inv) {
+        v_cur = ggml_mul(ctx0, v_cur, v_equil_inv);
+    }
+    if (v_rot && v_cur) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
+    }
+}
+
+static ggml_tensor * apply_post_attn_rot_equil(
+        ggml_context * ctx0,
+        ggml_tensor * cur,
+        ggml_tensor * v_rot,
+        ggml_tensor * o_equil) {
+    if (v_rot) {
+        cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
+    }
+    if (o_equil) {
+        cur = ggml_mul(ctx0, cur, o_equil);
+    }
+    return cur;
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * wo,
@@ -3523,14 +3596,12 @@ ggml_tensor * llm_graph_context::build_attn(
             int       il) const {
     GGML_ASSERT(v_mla == nullptr);
 
-    if (inp->self_k_rot[il]) {
-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
-        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
-    }
+    emit_skv_calib_nodes(*this, q_cur, k_cur, v_cur, il);
 
-    if (inp->self_v_rot[il]) {
-        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
-    }
+    apply_pre_attn_equil_rot(
+            ctx0, q_cur, k_cur, v_cur,
+            inp->self_q_equil[il], inp->self_k_equil_inv[il], inp->self_v_equil_inv[il],
+            inp->self_k_rot[il], inp->self_v_rot[il]);
 
     const auto * mctx_cur = inp->mctx;
 
@@ -3572,9 +3643,7 @@ ggml_tensor * llm_graph_context::build_attn(
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 
-    if (inp->self_v_rot[il]) {
-        cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
-    }
+    cur = apply_post_attn_rot_equil(ctx0, cur, inp->self_v_rot[il], inp->self_o_equil[il]);
 
     if (wo) {
         cur = build_lora_mm(wo, cur);
@@ -3802,20 +3871,16 @@ static ggml_tensor * build_attn_iswa_impl(
 
     const bool is_swa = hparams.is_swa(il);
 
-    auto * k_rot = is_swa ? inp->self_k_rot_swa[il] : inp->self_k_rot[il];
-    auto * v_rot = is_swa ? inp->self_v_rot_swa[il] : inp->self_v_rot[il];
+    auto * k_rot       = is_swa ? inp->self_k_rot_swa[il]       : inp->self_k_rot[il];
+    auto * v_rot       = is_swa ? inp->self_v_rot_swa[il]       : inp->self_v_rot[il];
+    auto * q_equil     = is_swa ? inp->self_q_equil_swa[il]     : inp->self_q_equil[il];
+    auto * k_equil_inv = is_swa ? inp->self_k_equil_inv_swa[il] : inp->self_k_equil_inv[il];
+    auto * v_equil_inv = is_swa ? inp->self_v_equil_inv_swa[il] : inp->self_v_equil_inv[il];
+    auto * o_equil     = is_swa ? inp->self_o_equil_swa[il]     : inp->self_o_equil[il];
 
-    if (k_rot) {
-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
-        if (k_cur) {
-            k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
-        }
-    }
-    if (v_rot) {
-        if (v_cur) {
-            v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
-        }
-    }
+    emit_skv_calib_nodes(gctx, q_cur, k_cur, v_cur, il);
+
+    apply_pre_attn_equil_rot(ctx0, q_cur, k_cur, v_cur, q_equil, k_equil_inv, v_equil_inv, k_rot, v_rot);
 
     const auto * mctx_iswa = inp->mctx;
     const auto * mctx_cur = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
@@ -3863,9 +3928,7 @@ static ggml_tensor * build_attn_iswa_impl(
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     gctx.cb(cur, "kqv_out", il);
 
-    if (v_rot) {
-        cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
-    }
+    cur = apply_post_attn_rot_equil(ctx0, cur, v_rot, o_equil);
 
     if (wo) {
         cur = gctx.build_lora_mm(wo, cur);
@@ -4097,6 +4160,11 @@ llm_graph_input_attn_kv_msa * llm_graph_context::build_attn_inp_kv_msa(bool msa_
     inp->self_k_rot = mctx_base->get_k_rot();
     inp->self_v_rot = mctx_base->get_v_rot();
 
+    inp->self_q_equil     = mctx_base->get_q_equil();
+    inp->self_k_equil_inv = mctx_base->get_k_equil_inv();
+    inp->self_v_equil_inv = mctx_base->get_v_equil_inv();
+    inp->self_o_equil     = mctx_base->get_o_equil();
+
     if (msa_enabled) {
         inp->self_k_idxs_idx = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     }
@@ -4133,6 +4201,16 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
 
     inp->self_k_rot_swa = mctx_cur->get_swa()->get_k_rot();
     inp->self_v_rot_swa = mctx_cur->get_swa()->get_v_rot();
+
+    inp->self_q_equil     = mctx_cur->get_base()->get_q_equil();
+    inp->self_k_equil_inv = mctx_cur->get_base()->get_k_equil_inv();
+    inp->self_v_equil_inv = mctx_cur->get_base()->get_v_equil_inv();
+    inp->self_o_equil     = mctx_cur->get_base()->get_o_equil();
+
+    inp->self_q_equil_swa     = mctx_cur->get_swa()->get_q_equil();
+    inp->self_k_equil_inv_swa = mctx_cur->get_swa()->get_k_equil_inv();
+    inp->self_v_equil_inv_swa = mctx_cur->get_swa()->get_v_equil_inv();
+    inp->self_o_equil_swa     = mctx_cur->get_swa()->get_o_equil();
 
     return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));
 }
@@ -4486,6 +4564,16 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
     inp_attn->self_k_rot_swa = attn_ctx->get_swa()->get_k_rot();
     inp_attn->self_v_rot_swa = attn_ctx->get_swa()->get_v_rot();
 
+    inp_attn->self_q_equil     = attn_ctx->get_base()->get_q_equil();
+    inp_attn->self_k_equil_inv = attn_ctx->get_base()->get_k_equil_inv();
+    inp_attn->self_v_equil_inv = attn_ctx->get_base()->get_v_equil_inv();
+    inp_attn->self_o_equil     = attn_ctx->get_base()->get_o_equil();
+
+    inp_attn->self_q_equil_swa     = attn_ctx->get_swa()->get_q_equil();
+    inp_attn->self_k_equil_inv_swa = attn_ctx->get_swa()->get_k_equil_inv();
+    inp_attn->self_v_equil_inv_swa = attn_ctx->get_swa()->get_v_equil_inv();
+    inp_attn->self_o_equil_swa     = attn_ctx->get_swa()->get_o_equil();
+
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
     return (llm_graph_input_mem_hybrid_iswa *) res->add_input(std::move(inp));
@@ -4522,6 +4610,16 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     inp_attn->self_k_rot_swa = attn_ctx->get_swa()->get_k_rot();
     inp_attn->self_v_rot_swa = attn_ctx->get_swa()->get_v_rot();
+
+    inp_attn->self_q_equil     = attn_ctx->get_base()->get_q_equil();
+    inp_attn->self_k_equil_inv = attn_ctx->get_base()->get_k_equil_inv();
+    inp_attn->self_v_equil_inv = attn_ctx->get_base()->get_v_equil_inv();
+    inp_attn->self_o_equil     = attn_ctx->get_base()->get_o_equil();
+
+    inp_attn->self_q_equil_swa     = attn_ctx->get_swa()->get_q_equil();
+    inp_attn->self_k_equil_inv_swa = attn_ctx->get_swa()->get_k_equil_inv();
+    inp_attn->self_v_equil_inv_swa = attn_ctx->get_swa()->get_v_equil_inv();
+    inp_attn->self_o_equil_swa     = attn_ctx->get_swa()->get_o_equil();
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
 
