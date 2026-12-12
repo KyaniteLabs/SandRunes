@@ -78,9 +78,11 @@ COOPMAT_ICD_CANDIDATES = [
     str(Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share")) / "sandrune/asahi_icd.json"),
     "/opt/sandrune/share/vulkan/icd.d/sandrune_asahi_icd.json",
 ]
+KOSMICKRISP_ICD_NAMES = ("libkosmickrisp_icd.json", "kosmickrisp_icd.json")
 KOSMICKRISP_ICD_CANDIDATES = [
-    "/usr/local/share/vulkan/icd.d/kosmickrisp_icd.json",
-    "/opt/homebrew/share/vulkan/icd.d/kosmickrisp_icd.json",
+    f"{d}/{n}"
+    for d in ("/usr/local/share/vulkan/icd.d", "/opt/homebrew/share/vulkan/icd.d")
+    for n in KOSMICKRISP_ICD_NAMES
 ]
 
 KV_TYPES_VALID = {"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"}
@@ -177,15 +179,51 @@ def find_kosmickrisp_icd() -> Path | None:
     cands: list[str] = []
     if vk_sdk:
         reject_control_chars(vk_sdk, "VULKAN_SDK")
-        cands.append(str(Path(vk_sdk).expanduser() / "share/vulkan/icd.d/kosmickrisp_icd.json"))
+        sdk_icd_dir = Path(vk_sdk).expanduser() / "share/vulkan/icd.d"
+        for name in KOSMICKRISP_ICD_NAMES:
+            cands.append(str(sdk_icd_dir / name))
     cands.extend(KOSMICKRISP_ICD_CANDIDATES)
-    for sdk_match in sorted(glob.glob(str(Path.home() / "VulkanSDK/*/macOS/share/vulkan/icd.d/kosmickrisp_icd.json")), reverse=True):
-        cands.append(sdk_match)
+    for name in KOSMICKRISP_ICD_NAMES:
+        for sdk_match in sorted(glob.glob(str(Path.home() / f"VulkanSDK/*/macOS/share/vulkan/icd.d/{name}")), reverse=True):
+            cands.append(sdk_match)
     for cand in cands:
         p = Path(cand).expanduser()
         if p.is_file():
             return p.resolve()
     return None
+
+
+def _darwin_vulkan_lib_dirs(env: dict) -> list[str]:
+    dirs: list[str] = []
+    vk_drivers = env.get("VK_DRIVER_FILES") or env.get("VK_ICD_FILENAMES") or ""
+    for raw in vk_drivers.split(":"):
+        s = raw.strip()
+        if not s:
+            continue
+        p = Path(s).expanduser()
+        # <sdk>/share/vulkan/icd.d/<file>.json -> <sdk>/lib
+        if len(p.parents) >= 4:
+            lib_dir = p.parents[3] / "lib"
+            if lib_dir.is_dir():
+                dirs.append(str(lib_dir))
+    vk_sdk = env.get("VULKAN_SDK", "").strip()
+    if vk_sdk:
+        lib_dir = Path(vk_sdk).expanduser() / "lib"
+        if lib_dir.is_dir():
+            dirs.append(str(lib_dir))
+    return list(dict.fromkeys(dirs))
+
+
+def _append_darwin_vulkan_lib_dirs(env: dict) -> None:
+    if sys.platform != "darwin":
+        return
+    vk_libs = _darwin_vulkan_lib_dirs(env)
+    if vk_libs:
+        cur_parts = [p for p in env.get("DYLD_LIBRARY_PATH", "").split(":") if p]
+        for d in vk_libs:
+            if d not in cur_parts:
+                cur_parts.append(d)
+        env["DYLD_LIBRARY_PATH"] = ":".join(cur_parts)
 
 
 def resolve_coopmat_icd(flag: bool, allow_env: bool = True) -> Path | None:
@@ -196,7 +234,7 @@ def resolve_coopmat_icd(flag: bool, allow_env: bool = True) -> Path | None:
         kk = find_kosmickrisp_icd()
         if kk is None:
             raise SystemExit(
-                "ERROR: --coopmat requested on macOS but kosmickrisp_icd.json was not found "
+                "ERROR: --coopmat requested on macOS but libkosmickrisp_icd.json / kosmickrisp_icd.json was not found "
                 "(install the LunarG macOS Vulkan SDK >= 1.4 or set SANDRUNE_KOSMICKRISP_ICD)"
             )
         reject_control_chars(str(kk), "SANDRUNE_KOSMICKRISP_ICD")
@@ -813,6 +851,8 @@ def sandrune_env(
             if kk is not None:
                 env["VK_DRIVER_FILES"] = str(kk)
 
+    _append_darwin_vulkan_lib_dirs(env)
+
     if extra:
         env.update(extra)
     return env
@@ -852,20 +892,29 @@ def cmd_doctor(args):
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     mem = get_mem_info_gib()
     smc = get_macsmc_telemetry()
-    icd = resolve_coopmat_icd(getattr(args, "coopmat", False), allow_env=True)
+    try:
+        bdir = find_sandrune_bin("llama-bench")
+    except SystemExit:
+        bdir = None
     vk_env = None
-    if icd is not None:
-        vk_env = os.environ.copy()
-        vk_env["VK_DRIVER_FILES"] = str(icd)
-        if sys.platform == "darwin":
-            vk_env["GGML_VK_KOSMICKRISP_AGX_TUNING"] = "1"
-        else:
-            vk_env["HK_ENABLE_COOPMAT"] = "1"
-    elif sys.platform == "darwin":
-        kk = find_kosmickrisp_icd()
-        if kk is not None and not os.environ.get("VK_DRIVER_FILES") and not os.environ.get("VK_ICD_FILENAMES"):
+    if bdir is not None:
+        vk_env = sandrune_env(bdir, coopmat=getattr(args, "coopmat", False), allow_env_coopmat=True)
+    else:
+        icd = resolve_coopmat_icd(getattr(args, "coopmat", False), allow_env=True)
+        if icd is not None:
             vk_env = os.environ.copy()
-            vk_env["VK_DRIVER_FILES"] = str(kk)
+            vk_env["VK_DRIVER_FILES"] = str(icd)
+            if sys.platform == "darwin":
+                vk_env["GGML_VK_KOSMICKRISP_AGX_TUNING"] = "1"
+            else:
+                vk_env["HK_ENABLE_COOPMAT"] = "1"
+        elif sys.platform == "darwin":
+            kk = find_kosmickrisp_icd()
+            if kk is not None and not os.environ.get("VK_DRIVER_FILES") and not os.environ.get("VK_ICD_FILENAMES"):
+                vk_env = os.environ.copy()
+                vk_env["VK_DRIVER_FILES"] = str(kk)
+        if vk_env is not None:
+            _append_darwin_vulkan_lib_dirs(vk_env)
     vk = get_vulkan_summary(env=vk_env, device_selector=dev_sel)
     vram_guard = get_live_vram_guard_gib(preferred_device=vk["device"])
     is_apple = _is_apple_device(vk["device"], vk["driver"])

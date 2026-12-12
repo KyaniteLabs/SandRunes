@@ -199,9 +199,9 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
     uint w0s[NUM_ROWS], w1s[NUM_ROWS];
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const float d = float(data_a[ibi].d);
-        const uint sl = (data_a[ibi].scales_l[ib32 >> 1u] >> (4u * (ib32 & 1u))) & 0xFu;
-        const uint sh = (data_a[ibi].scales_h >> (2u * ib32)) & 3u;
+        const float d = float(data_a_packed32[ibi].d);
+        const uint sl = (data_a_packed32[ibi].scales_l >> (4u * ib32)) & 0xFu;
+        const uint sh = (uint(data_a_packed32[ibi].scales_h) >> (2u * ib32)) & 3u;
         dscales[n] = FLOAT_TYPE(d * 16.0 * float(int(sl | (sh << 4u)) - 32));
         w0s[n] = data_a_packed32[ibi].qs[4u * ib32 + l0];
         w1s[n] = data_a_packed32[ibi].qs[4u * ib32 + l0 + 1u];

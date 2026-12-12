@@ -4646,33 +4646,43 @@ void ggml_vec_dot_q2_K_q8_K_4rows(int n, float * GGML_RESTRICT s4, const void * 
             const ggml_uint8x16x2_t q2_2 = ggml_vld1q_u8_x2(xr[2][i].qs + j*32);
             const ggml_uint8x16x2_t q2_3 = ggml_vld1q_u8_x2(xr[3][i].qs + j*32);
 
-#define Q2K_4ROW_STEP(shift, k) do { \
+#define Q2K_4ROW_STEP_BODY(s00, s01, s10, s11, s20, s21, s30, s31, k) do { \
             const int8x16_t y0 = vld1q_s8(q8); \
             const int8x16_t y1 = vld1q_s8(q8 + 16); \
             q8 += 32; \
-            const int8x16_t a0 = vreinterpretq_s8_u8(vandq_u8((shift) ? vshrq_n_u8(q2_0.val[0], (shift)) : q2_0.val[0], m3)); \
-            const int8x16_t b0 = vreinterpretq_s8_u8(vandq_u8((shift) ? vshrq_n_u8(q2_0.val[1], (shift)) : q2_0.val[1], m3)); \
+            const int8x16_t a0 = vreinterpretq_s8_u8(vandq_u8((s00), m3)); \
+            const int8x16_t b0 = vreinterpretq_s8_u8(vandq_u8((s01), m3)); \
             vsum0 = vmlaq_n_s32(vsum0, ggml_vdotq_s32(vz, a0, y0), aux[0][is + (k)]); \
             vsum0 = vmlaq_n_s32(vsum0, ggml_vdotq_s32(vz, b0, y1), aux[0][is + (k) + 1]); \
-            const int8x16_t a1 = vreinterpretq_s8_u8(vandq_u8((shift) ? vshrq_n_u8(q2_1.val[0], (shift)) : q2_1.val[0], m3)); \
-            const int8x16_t b1 = vreinterpretq_s8_u8(vandq_u8((shift) ? vshrq_n_u8(q2_1.val[1], (shift)) : q2_1.val[1], m3)); \
+            const int8x16_t a1 = vreinterpretq_s8_u8(vandq_u8((s10), m3)); \
+            const int8x16_t b1 = vreinterpretq_s8_u8(vandq_u8((s11), m3)); \
             vsum1 = vmlaq_n_s32(vsum1, ggml_vdotq_s32(vz, a1, y0), aux[1][is + (k)]); \
             vsum1 = vmlaq_n_s32(vsum1, ggml_vdotq_s32(vz, b1, y1), aux[1][is + (k) + 1]); \
-            const int8x16_t a2 = vreinterpretq_s8_u8(vandq_u8((shift) ? vshrq_n_u8(q2_2.val[0], (shift)) : q2_2.val[0], m3)); \
-            const int8x16_t b2 = vreinterpretq_s8_u8(vandq_u8((shift) ? vshrq_n_u8(q2_2.val[1], (shift)) : q2_2.val[1], m3)); \
+            const int8x16_t a2 = vreinterpretq_s8_u8(vandq_u8((s20), m3)); \
+            const int8x16_t b2 = vreinterpretq_s8_u8(vandq_u8((s21), m3)); \
             vsum2 = vmlaq_n_s32(vsum2, ggml_vdotq_s32(vz, a2, y0), aux[2][is + (k)]); \
             vsum2 = vmlaq_n_s32(vsum2, ggml_vdotq_s32(vz, b2, y1), aux[2][is + (k) + 1]); \
-            const int8x16_t a3 = vreinterpretq_s8_u8(vandq_u8((shift) ? vshrq_n_u8(q2_3.val[0], (shift)) : q2_3.val[0], m3)); \
-            const int8x16_t b3 = vreinterpretq_s8_u8(vandq_u8((shift) ? vshrq_n_u8(q2_3.val[1], (shift)) : q2_3.val[1], m3)); \
+            const int8x16_t a3 = vreinterpretq_s8_u8(vandq_u8((s30), m3)); \
+            const int8x16_t b3 = vreinterpretq_s8_u8(vandq_u8((s31), m3)); \
             vsum3 = vmlaq_n_s32(vsum3, ggml_vdotq_s32(vz, a3, y0), aux[3][is + (k)]); \
             vsum3 = vmlaq_n_s32(vsum3, ggml_vdotq_s32(vz, b3, y1), aux[3][is + (k) + 1]); \
         } while (0)
+#define Q2K_4ROW_STEP0(k) \
+        Q2K_4ROW_STEP_BODY(q2_0.val[0], q2_0.val[1], q2_1.val[0], q2_1.val[1], \
+                           q2_2.val[0], q2_2.val[1], q2_3.val[0], q2_3.val[1], (k))
+#define Q2K_4ROW_STEP(shift, k) \
+        Q2K_4ROW_STEP_BODY(vshrq_n_u8(q2_0.val[0], (shift)), vshrq_n_u8(q2_0.val[1], (shift)), \
+                           vshrq_n_u8(q2_1.val[0], (shift)), vshrq_n_u8(q2_1.val[1], (shift)), \
+                           vshrq_n_u8(q2_2.val[0], (shift)), vshrq_n_u8(q2_2.val[1], (shift)), \
+                           vshrq_n_u8(q2_3.val[0], (shift)), vshrq_n_u8(q2_3.val[1], (shift)), (k))
 
-            Q2K_4ROW_STEP(0, 0);
+            Q2K_4ROW_STEP0(0);
             Q2K_4ROW_STEP(2, 2);
             Q2K_4ROW_STEP(4, 4);
             Q2K_4ROW_STEP(6, 6);
 #undef Q2K_4ROW_STEP
+#undef Q2K_4ROW_STEP0
+#undef Q2K_4ROW_STEP_BODY
         }
         const int32x4_t dot4 = vpaddq_s32(vpaddq_s32(vsum0, vsum1), vpaddq_s32(vsum2, vsum3));
         fsum4 = vfmaq_f32(fsum4, vld1q_f32(d_arr), vcvtq_f32_s32(dot4));
