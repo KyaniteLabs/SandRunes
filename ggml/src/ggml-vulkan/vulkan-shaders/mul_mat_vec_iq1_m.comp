@@ -47,8 +47,8 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
         const uint sc_u16  = use_hi_sc_u16 ? (sc_word >> 16u) : sc_word;
         const uint sc_3b   = (sc_u16 >> sc_shift) & 7u;
         const FLOAT_TYPE dl = FLOAT_TYPE(d * float(2u * sc_3b + 1u));
-        const uint qs16 = uint(data_a_packed16[ibi].qs[itid]);
-        const uint qh8  = uint(data_a[ibi].qh[itid]);
+        const uint qs16 = (data_a_packed32[ibi].qs[itid >> 1u] >> (16u * (itid & 1u))) & 0xFFFFu;
+        const uint qh8  = (data_a_packed32[ibi].qh[itid >> 2u] >> (8u * (itid & 3u))) & 0xFFu;
         ibi += num_blocks_per_row;
 
         const uint gidx0 = (qs16 & 0xFFu) | ((qh8 & 7u) << 8u);
@@ -111,8 +111,8 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
             const uint sc_u16  = use_hi_sc_u16 ? (sc_word >> 16u) : sc_word;
             const uint sc_3b   = (sc_u16 >> sc_shift) & 7u;
             const FLOAT_TYPE dl = FLOAT_TYPE(d * float(2u * sc_3b + 1u));
-            const uint qs16 = uint(data_a_packed16[ibi].qs[itid]);
-            const uint qh8  = uint(data_a[ibi].qh[itid]);
+            const uint qs16 = (data_a_packed32[ibi].qs[itid >> 1u] >> (16u * (itid & 1u))) & 0xFFFFu;
+            const uint qh8  = (data_a_packed32[ibi].qh[itid >> 2u] >> (8u * (itid & 3u))) & 0xFFu;
             ibi += num_blocks_per_row;
             const uint gidx0 = (qs16 & 0xFFu) | ((qh8 & 7u) << 8u);
             const uint gidx1 = (qs16 >> 8u)   | ((qh8 & 0x70u) << 4u);
@@ -157,7 +157,9 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
         const uint sc_u16  = use_hi_sc_u16 ? (sc_word >> 16u) : sc_word;
         const uint sc_3b   = (sc_u16 >> sc_shift) & 7u;
         dls[n] = FLOAT_TYPE(d * float(2u * sc_3b + 1u));
-        qsh_w[n] = uint(data_a_packed16[ibi].qs[itid]) | (uint(data_a[ibi].qh[itid]) << 16u);
+        const uint qs16 = (data_a_packed32[ibi].qs[itid >> 1u] >> (16u * (itid & 1u))) & 0xFFFFu;
+        const uint qh8  = (data_a_packed32[ibi].qh[itid >> 2u] >> (8u * (itid & 3u))) & 0xFFu;
+        qsh_w[n] = qs16 | (qh8 << 16u);
         ibi += num_blocks_per_row;
     }
 

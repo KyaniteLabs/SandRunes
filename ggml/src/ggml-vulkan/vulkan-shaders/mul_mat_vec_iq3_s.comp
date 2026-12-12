@@ -39,10 +39,10 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 #ifdef MUL_MAT_ID_BATCH
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
-        const float d = float(data_a[ibi].d);
-        const uint scale = (data_a[ibi].scales[ib32 >> 1u] >> (4u * (ib32 & 1u))) & 0xFu;
+        const float d = float(data_a_packed16[ibi].d);
+        const uint scale = (uint(data_a_packed16[ibi].scales[ib32 >> 2u]) >> (4u * (ib32 & 3u))) & 0xFu;
         const FLOAT_TYPE db = FLOAT_TYPE(d * float(1u + 2u * scale));
-        const uint qh = uint(data_a[ibi].qh[ib32]);
+        const uint qh = (uint(data_a_packed16[ibi].qh[ib32 >> 1u]) >> (8u * (ib32 & 1u))) & 0xFFu;
         const uint sgn16 = uint(data_a_packed16[ibi].signs[2u * ib32 + half_id]);
         const uint q_base = 4u * ib32 + 2u * half_id;
         const uint qw = pack32(u16vec2(
@@ -84,10 +84,10 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
     uint qs_w[NUM_ROWS];
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const float d = float(data_a[ibi].d);
-        const uint scale = (data_a[ibi].scales[ib32 >> 1u] >> (4u * (ib32 & 1u))) & 0xFu;
+        const float d = float(data_a_packed16[ibi].d);
+        const uint scale = (uint(data_a_packed16[ibi].scales[ib32 >> 2u]) >> (4u * (ib32 & 3u))) & 0xFu;
         dbs[n] = FLOAT_TYPE(d * float(1u + 2u * scale));
-        qh_s[n] = uint(data_a[ibi].qh[ib32]);
+        qh_s[n] = (uint(data_a_packed16[ibi].qh[ib32 >> 1u]) >> (8u * (ib32 & 1u))) & 0xFFu;
         sgn16_s[n] = uint(data_a_packed16[ibi].signs[2u * ib32 + half_id]);
         const uint q_base = 4u * ib32 + 2u * half_id;
         qs_w[n] = pack32(u16vec2(

@@ -84,7 +84,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         cache_b_qs[2] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 2];
         cache_b_qs[3] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 3];
 #elif K_PER_ITER == 32
-#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8))
+#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8)) || (defined(DATA_A_MXFP4) && defined(MXFP4_SB16))
         const ivec4 bq0 = data_b_p128[b_block_idx_outer].qs[b_block_idx_inner * 2u     ];
         const ivec4 bq1 = data_b_p128[b_block_idx_outer].qs[b_block_idx_inner * 2u + 1u];
         cache_b_qs[0] = bq0.x; cache_b_qs[1] = bq0.y; cache_b_qs[2] = bq0.z; cache_b_qs[3] = bq0.w;

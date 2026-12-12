@@ -751,6 +751,84 @@ void test_q5_0_fp16_bounds_regression(
     }
 }
 
+void run_mxfp4_sb16_bound_case(
+        ggml_backend_t vk,
+        ggml_backend_buffer_type_t vk_buft,
+        const char * label,
+        int64_t ne0,
+        int64_t ne1,
+        int64_t ncols,
+        uint8_t e_byte,
+        uint8_t q_byte,
+        float b_val,
+        double expected,
+        bool force_prec_f16) {
+    GGML_ASSERT((ne0 % 512) == 0);
+    const size_t n_blocks = (size_t)(ne0 / 32) * (size_t)ne1;
+    std::vector<uint8_t> a_quant(n_blocks * 17u);
+    for (size_t b = 0; b < n_blocks; ++b) {
+        a_quant[b * 17u] = e_byte;
+        memset(a_quant.data() + b * 17u + 1u, q_byte, 16u);
+    }
+    std::vector<float> b_data((size_t)(ne0 * ncols), b_val);
+
+    ggml_init_params params = { ggml_tensor_overhead() * 16u + ggml_graph_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(params));
+    ggml_tensor * a = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXFP4, ne0, ne1);
+    ggml_tensor * b = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, ne0, ncols);
+    ggml_tensor * out = ggml_mul_mat(ctx.get(), a, b);
+    if (force_prec_f16) {
+        GGML_ASSERT(ggml_prec_set_src(out, GGML_PREC_F16, 1));
+    }
+    ggml_backend_buffer_ptr buf(alloc_ctx_with_usage(ctx.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_WEIGHTS));
+    ggml_backend_tensor_set(a, a_quant.data(), 0, a_quant.size());
+    ggml_backend_tensor_set(b, b_data.data(), 0, b_data.size() * sizeof(float));
+
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, out);
+    GGML_ASSERT(ggml_backend_graph_compute(vk, gf) == GGML_STATUS_SUCCESS);
+
+    std::vector<float> res((size_t)(ne1 * ncols));
+    ggml_backend_tensor_get(out, res.data(), 0, res.size() * sizeof(float));
+
+    double max_rel = 0.0;
+    for (size_t i = 0; i < res.size(); ++i) {
+        if (!std::isfinite(res[i])) {
+            fprintf(stderr, "FAIL [%s] non-finite output at %zu: %f\n", label, i, res[i]);
+            std::abort();
+        }
+        const double err = std::abs((double)res[i] - expected);
+        const double rel = (expected == 0.0) ? err : err / std::abs(expected);
+        const double tol = force_prec_f16 ? 1e-3 : 1e-4;
+        max_rel = std::max(max_rel, rel);
+        if ((expected == 0.0 && err != 0.0) || (expected != 0.0 && rel > tol)) {
+            fprintf(stderr, "FAIL [%s] mismatch at %zu: vk=%.9g expected=%.9g (rel=%.3e)\n",
+                    label, i, res[i], expected, rel);
+            std::abort();
+        }
+    }
+    printf("[PASS] %s (max_rel=%.3e)\n", label, max_rel);
+}
+
+void test_mxfp4_sb16_bounds_regression(ggml_backend_t vk, ggml_backend_buffer_type_t vk_buft) {
+    // Max finite E8M0 (e=254 => d=2^127) with zero weights checks no Inf*0 NaN from premature d*32.
+    run_mxfp4_sb16_bound_case(vk, vk_buft, "MXFP4_SB16 e=254 zero weights (b=65504, n=1)",
+                              1024, 256, 1, 254u, 0x00u, 65504.0f, 0.0, true);
+    run_mxfp4_sb16_bound_case(vk, vk_buft, "MXFP4_SB16 e=254 zero weights cast_y_f16 (n=4)",
+                              2048, 4096, 4, 254u, 0x00u, 65504.0f, 0.0, true);
+    // High E8M0 (e=244 => d=2^117) uniform w=+0.5, b=1 verifies exact post-loop *32.0 scale (2^126).
+    run_mxfp4_sb16_bound_case(vk, vk_buft, "MXFP4_SB16 e=244 uniform w=+0.5, b=1 (n=1)",
+                              1024, 256, 1, 244u, 0x11u, 1.0f, std::ldexp(1.0, 126), true);
+    // Max weight (+6.0 via nibble 7 => +12 * 0.5) * max finite FP16 b=65504 checks no f16vec2 overflow.
+    run_mxfp4_sb16_bound_case(vk, vk_buft, "MXFP4_SB16 max w=+6, b=65504 (n=1)",
+                              1024, 256, 1, 127u, 0x77u, 65504.0f, 1024.0 * 6.0 * 65504.0, true);
+    run_mxfp4_sb16_bound_case(vk, vk_buft, "MXFP4_SB16 max w=+6, b=65504 cast_y_f16 (n=4)",
+                              2048, 4096, 4, 127u, 0x77u, 65504.0f, 2048.0 * 6.0 * 65504.0, true);
+    // Default precision DP4A/native path check within Q8_1 representable range (b=2032.0).
+    run_mxfp4_sb16_bound_case(vk, vk_buft, "MXFP4_SB16 default prec max w=+6, b=2032 (n=2)",
+                              1024, 256, 2, 127u, 0x77u, 2032.0f, 1024.0 * 6.0 * 2032.0, false);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -780,13 +858,16 @@ int main(int argc, char ** argv) {
     test_p1_kv_cache_regression(vk.get(), cpu.get(), vk_buft, cpu_buft, GGML_TYPE_Q8_0, rng);
     test_p1_kv_cache_regression(vk.get(), cpu.get(), vk_buft, cpu_buft, GGML_TYPE_IQ4_NL, rng);
 
-    // P1-2: Partial transfer & memset integrity across SB8/SB2 quant types
-    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL }) {
+    // P1-2: Partial transfer & memset integrity across SB8/SB2/SB16 quant types
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_MXFP4 }) {
         test_p1_2_partial_transfers_for_type(vk.get(), cpu.get(), vk_buft, cpu_buft, type, rng);
     }
 
     // Q5_0 overflow-safe accumulation & two-sided FP16 bounds regression
     test_q5_0_fp16_bounds_regression(vk.get(), cpu.get(), vk_buft, cpu_buft);
+
+    // MXFP4_SB16 E8M0 no-Inf*0-NaN & sh_agx_pair overflow safety regression
+    test_mxfp4_sb16_bounds_regression(vk.get(), vk_buft);
 
     printf("ALL VK SOA INTEGRITY TESTS PASSED\n");
     return 0;

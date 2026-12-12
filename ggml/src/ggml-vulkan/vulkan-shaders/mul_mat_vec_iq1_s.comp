@@ -49,8 +49,8 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 
         uint ibi = a_offset + first_row * num_blocks_per_row + i;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-            const float d = float(data_a[ibi].d);
-            const uint qh = uint(data_a[ibi].qh[ib32]);
+            const float d = float(data_a_packed16[ibi].d);
+            const uint qh = uint(data_a_packed16[ibi].qh[ib32]);
             const FLOAT_TYPE dl = FLOAT_TYPE(d * float(2u * ((qh >> 12u) & 7u) + 1u));
             const float delta = ((qh & 0x8000u) != 0u) ? -IQ1S_DELTA : IQ1S_DELTA;
 
@@ -87,8 +87,8 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
     uint qs16s[NUM_ROWS];
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const float d = float(data_a[ibi].d);
-        const uint qh = uint(data_a[ibi].qh[ib32]);
+        const float d = float(data_a_packed16[ibi].d);
+        const uint qh = uint(data_a_packed16[ibi].qh[ib32]);
         dls[n] = FLOAT_TYPE(d * float(2u * ((qh >> 12u) & 7u) + 1u));
         deltas[n] = ((qh & 0x8000u) != 0u) ? -IQ1S_DELTA : IQ1S_DELTA;
         qhs[n] = qh;

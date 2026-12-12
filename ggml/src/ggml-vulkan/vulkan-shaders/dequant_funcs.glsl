@@ -673,6 +673,25 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 #endif
 
 #if defined(DATA_A_MXFP4)
+#if defined(MXFP4_SB16)
+struct block_mxfp4_sb16_bytes {
+    uint8_t qs[256];
+    uint8_t e[16];
+};
+layout (binding = 0) readonly buffer ASb16Mxfp4Bytes { block_mxfp4_sb16_bytes data_a_mxfp4_sb16_b[]; };
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib;
+    const uint sb  = idx >> 4u;
+    const uint bi  = idx & 15u;
+    const uint vui = uint(data_a_mxfp4_sb16_b[sb].qs[(bi << 4u) + iqs]);
+    return vec2(kvalues_mxfp4[vui & 0xFu], kvalues_mxfp4[vui >> 4u]) * 0.5;
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    vec2 v0 = dequantize(ib, iqs, a_offset);
+    vec2 v1 = dequantize(ib, iqs + 1u, a_offset);
+    return vec4(v0.x, v0.y, v1.x, v1.y);
+}
+#else
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint vui = uint(data_a[a_offset + ib].qs[iqs]);
 #ifdef USE_OCP_FP4
@@ -692,6 +711,7 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     return vec4(v0.x, v0.y, v1.x, v1.y);
 #endif
 }
+#endif
 #endif
 
 #if defined(DATA_A_NVFP4)
@@ -807,9 +827,16 @@ vec2 get_dm(uint ib, uint a_offset) {
 #endif
 
 #if defined(DATA_A_MXFP4)
+#if defined(MXFP4_SB16)
+vec2 get_dm(uint ib, uint a_offset) {
+    const uint idx = a_offset + ib;
+    return vec2(e8m0_to_fp32(data_a_mxfp4_sb16_b[idx >> 4u].e[idx & 15u]), 0);
+}
+#else
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(e8m0_to_fp32(data_a[a_offset + ib].e), 0);
 }
+#endif
 #endif
 
 #if defined(DATA_A_NVFP4)

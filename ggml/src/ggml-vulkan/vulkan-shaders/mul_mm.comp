@@ -70,8 +70,10 @@ uint mm_load_vec_a() {
     case GGML_TYPE_Q2_K:
         return MM_WIDE_P16 ? 8u : 4u;
     case GGML_TYPE_Q1_0_SB8:
-    case GGML_TYPE_Q4_0_SB8:
         return 16u;
+    case GGML_TYPE_Q4_0_SB8:
+    case GGML_TYPE_MXFP4_SB16:
+        return MM_WIDE_P16 ? 16u : 8u;
     default:
         return 8u;
     }
@@ -126,14 +128,29 @@ struct block_q4_0_sb8 {
     uvec2     qs[16];
     float16_t d[8];
 };
+struct block_q4_0_sb8_u32 {
+    uint32_t  qs[32];
+    float16_t d[8];
+};
+struct block_mxfp4_sb16 {
+    uvec2     qs[32];
+    uint8_t   e[16];
+};
+struct block_mxfp4_sb16_u32 {
+    uint32_t  qs[64];
+    uint8_t   e[16];
+};
 struct block_q8_0_sb8 {
     uvec2     qs[32];
     float16_t d[8];
 };
 layout (binding = 0) readonly buffer BUF_Q1_0     { block_q1_0 data[];     } a_q1_0;
 layout (binding = 0) readonly buffer BUF_Q1_0_SB8 { block_q1_0_sb8 data[]; } a_q1_0_sb8;
-layout (binding = 0) readonly buffer BUF_Q4_0_SB8 { block_q4_0_sb8 data[]; } a_q4_0_sb8;
-layout (binding = 0) readonly buffer BUF_Q8_0_SB8 { block_q8_0_sb8 data[]; } a_q8_0_sb8;
+layout (binding = 0) readonly buffer BUF_Q4_0_SB8     { block_q4_0_sb8 data[];     } a_q4_0_sb8;
+layout (binding = 0) readonly buffer BUF_Q4_0_SB8_U32 { block_q4_0_sb8_u32 data[]; } a_q4_0_sb8_u32;
+layout (binding = 0) readonly buffer BUF_MXFP4_SB16     { block_mxfp4_sb16 data[];     } a_mxfp4_sb16;
+layout (binding = 0) readonly buffer BUF_MXFP4_SB16_U32 { block_mxfp4_sb16_u32 data[]; } a_mxfp4_sb16_u32;
+layout (binding = 0) readonly buffer BUF_Q8_0_SB8   { block_q8_0_sb8 data[];   } a_q8_0_sb8;
 layout (binding = 0) readonly buffer BUF_Q6_K_SB8_U64 { uvec2     data[]; } a_q6_k_sb8_u64;
 layout (binding = 0) readonly buffer BUF_Q6_K_SB8_U16 { uint16_t  data[]; } a_q6_k_sb8_u16;
 layout (binding = 0) readonly buffer BUF_Q6_K_SB8_I8  { int8_t    data[]; } a_q6_k_sb8_i8;

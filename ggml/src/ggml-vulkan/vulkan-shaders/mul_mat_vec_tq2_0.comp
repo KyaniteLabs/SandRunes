@@ -34,7 +34,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint q_offs
         uint ib = a_offset + first_row * num_blocks_per_row + i;
         [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
             const uint qs_u32 = pack32(u16vec2(data_a_packed16[ib].qs[q_idx], data_a_packed16[ib].qs[q_idx + 8u]));
-            const FLOAT_TYPE d = FLOAT_TYPE(data_a[ib].d);
+            const FLOAT_TYPE d = FLOAT_TYPE(data_a_packed16[ib].d);
             ib += num_blocks_per_row;
 
             const vec2 q0_e = vec2(unpackFloat2x16(( qs_u32        & 0x00030003u) | 0x64006400u) + c1025);
@@ -59,7 +59,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint q_offs
     uint qs_s[NUM_ROWS];
     uint ib = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
-        ds[n] = FLOAT_TYPE(data_a[ib].d);
+        ds[n] = FLOAT_TYPE(data_a_packed16[ib].d);
         qs_s[n] = pack32(u16vec2(data_a_packed16[ib].qs[q_idx], data_a_packed16[ib].qs[q_idx + 8u]));
         ib += num_blocks_per_row;
     }

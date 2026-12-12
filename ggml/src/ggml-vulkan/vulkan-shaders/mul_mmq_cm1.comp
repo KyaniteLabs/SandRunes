@@ -63,6 +63,12 @@ struct block_q6_K_sb8_u64 {
     float16_t     d[8];
 };
 layout (binding = 0) readonly buffer ASb8Q6U64 { block_q6_K_sb8_u64 data_a_q6_sb8_u64[]; };
+#elif defined(DATA_A_MXFP4)
+struct block_mxfp4_sb16_u32 {
+    uint32_t qs[64];
+    uint8_t  e[16];
+};
+layout (binding = 0) readonly buffer ASb16Mxfp4U32 { block_mxfp4_sb16_u32 data_a_mxfp4_sb16_u32[]; };
 #endif
 layout (binding = 1) readonly buffer B {block_q8_1_x4_packed128 data_b[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
@@ -122,6 +128,8 @@ layout (constant_id = 12) const uint IQ4_NL_SB8 = 0u;
 layout (constant_id = 12) const uint IQ4_XS_SB2 = 0u;
 #elif defined(DATA_A_Q6_K)
 layout (constant_id = 12) const uint Q6_K_SB8 = 0u;
+#elif defined(DATA_A_MXFP4)
+layout (constant_id = 12) const uint MXFP4_SB16 = 0u;
 #endif
 #define VK_ARCH_AMD_RDNA3 4u
 #define VK_ARCH_AMD_RDNA4 5u

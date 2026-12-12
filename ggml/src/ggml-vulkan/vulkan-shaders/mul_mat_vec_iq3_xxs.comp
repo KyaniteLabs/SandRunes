@@ -42,7 +42,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
     const uint y_idx = i * QUANT_K + 16u * itid;
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
-        const float d = float(data_a[ibi].d);
+        const float d = float(data_a_packed16[ibi].d);
         const uint signscale = pack32(u16vec2(
             data_a_packed16[ibi].qs[QUANT_K / 8u + 2u * ib32],
             data_a_packed16[ibi].qs[QUANT_K / 8u + 2u * ib32 + 1u]));
@@ -94,7 +94,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 
         uint ibi = a_offset + first_row * num_blocks_per_row + i;
         [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
-            const float d = float(data_a[ibi].d);
+            const float d = float(data_a_packed16[ibi].d);
             const uint signscale = pack32(u16vec2(
                 data_a_packed16[ibi].qs[QUANT_K / 8u + 2u * ib32],
                 data_a_packed16[ibi].qs[QUANT_K / 8u + 2u * ib32 + 1u]));
@@ -127,7 +127,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
     uint qs_w[NUM_ROWS];
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
-        const float d = float(data_a[ibi].d);
+        const float d = float(data_a_packed16[ibi].d);
         const uint signscale = pack32(u16vec2(
             data_a_packed16[ibi].qs[QUANT_K / 8u + 2u * ib32],
             data_a_packed16[ibi].qs[QUANT_K / 8u + 2u * ib32 + 1u]));

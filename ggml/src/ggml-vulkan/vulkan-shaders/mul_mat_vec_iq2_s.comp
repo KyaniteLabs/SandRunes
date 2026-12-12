@@ -36,11 +36,11 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 #ifdef MUL_MAT_ID_BATCH
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const float d = float(data_a[ibi].d);
-        const uint scale = (data_a[ibi].scales[ib32] >> nibble_shift) & 0xF;
+        const float d = float(data_a_packed16[ibi].d);
+        const uint scale = (uint(data_a_packed16[ibi].scales[ib32 >> 1u]) >> (8u * (ib32 & 1u) + nibble_shift)) & 0xFu;
         const FLOAT_TYPE db = FLOAT_TYPE(d * (0.5 + scale) * 0.25);
 
-        const uint qh = data_a[ibi].qh[ib32];
+        const uint qh = (uint(data_a_packed16[ibi].qh[ib32 >> 1u]) >> (8u * (ib32 & 1u))) & 0xFFu;
         const uint qs16 = uint(data_a_packed16[ibi].qs[itid]);
         const uint sign16 = uint(data_a_packed16[ibi].qs[QUANT_K / 16 + itid]);
         [[unroll]] for (uint l = 0; l < 2; ++l) {
@@ -88,11 +88,11 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 
         uint ibi = a_offset + first_row * num_blocks_per_row + i;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-            const float d = float(data_a[ibi].d);
-            const uint scale = (data_a[ibi].scales[ib32] >> nibble_shift) & 0xF;
+            const float d = float(data_a_packed16[ibi].d);
+            const uint scale = (uint(data_a_packed16[ibi].scales[ib32 >> 1u]) >> (8u * (ib32 & 1u) + nibble_shift)) & 0xFu;
             const FLOAT_TYPE db = FLOAT_TYPE(d * (0.5 + scale) * 0.25);
 
-            const uint qh = data_a[ibi].qh[ib32];
+            const uint qh = (uint(data_a_packed16[ibi].qh[ib32 >> 1u]) >> (8u * (ib32 & 1u))) & 0xFFu;
             const uint qs16 = uint(data_a_packed16[ibi].qs[itid]);
             const uint sign16 = uint(data_a_packed16[ibi].qs[QUANT_K / 16 + itid]);
             [[unroll]] for (uint l = 0; l < 2; ++l) {
@@ -136,11 +136,11 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 
         uint ibi = a_offset + first_row * num_blocks_per_row + i;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-            const float d = float(data_a[ibi].d);
-            const uint scale = (data_a[ibi].scales[ib32] >> nibble_shift) & 0xF;
+            const float d = float(data_a_packed16[ibi].d);
+            const uint scale = (uint(data_a_packed16[ibi].scales[ib32 >> 1u]) >> (8u * (ib32 & 1u) + nibble_shift)) & 0xFu;
             const FLOAT_TYPE db = FLOAT_TYPE(d * (0.5 + scale) * 0.25);
 
-            const uint qh = data_a[ibi].qh[ib32];
+            const uint qh = (uint(data_a_packed16[ibi].qh[ib32 >> 1u]) >> (8u * (ib32 & 1u))) & 0xFFu;
             const uint qs16 = uint(data_a_packed16[ibi].qs[itid]);
             const uint sign16 = uint(data_a_packed16[ibi].qs[QUANT_K / 16 + itid]);
             ibi += num_blocks_per_row;
