@@ -6,7 +6,7 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout (binding = 0) readonly buffer A {block_iq1_m data_a[];};
+layout (binding = 0) readonly buffer A {block_iq1_m_packed32 data_a[];};
 layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
 
 void main() {
@@ -23,18 +23,22 @@ void main() {
     const uint ib64 = ib32 / 2;
     const uint b_idx = 256 * ib + 32 * ib32;
 
-    const uint16_t[4] scales = data_a[ib].scales;
-    const u16vec4 s = u16vec4(scales[0], scales[1], scales[2], scales[3]) >> 12;
-    const float d = float(unpackHalf2x16(s.x | (s.y << 4) | (s.z << 8) | (s.w << 12)).x);
+    const uint sc0 = data_a[ib].scales[0];
+    const uint sc1 = data_a[ib].scales[1];
+    const uint d_bits = ((sc0 >> 12u) & 0xFu) | (((sc0 >> 28u) & 0xFu) << 4u) |
+                        (((sc1 >> 12u) & 0xFu) << 8u) | (((sc1 >> 28u) & 0xFu) << 12u);
+    const float d = float(unpackHalf2x16(d_bits).x);
 
-    const uint sc = data_a[ib].scales[ib64];
+    const uint sc_w = ((ib64 & 2u) != 0u) ? sc1 : sc0;
+    const uint sc = ((ib64 & 1u) != 0u) ? (sc_w >> 16u) : (sc_w & 0xFFFFu);
+    const uint qs_w = data_a[ib].qs[ib32];
     [[unroll]] for (int l = 0; l < 4; ++l) {
         const uint ib16 = 2 * ib32 + l / 2;
         const float dl = d * (2 * bitfieldExtract(sc, 3 * int(ib16 & 3), 3) + 1);
-        const uint qh = data_a[ib].qh[ib16] >> (4 * (l & 1));
-        const uint qs = data_a[ib].qs[4 * ib32 + l];
-        const float delta = ((qh & 8) != 0) ? -IQ1M_DELTA : IQ1M_DELTA;
-        const int16_t grid = int16_t(iq1s_grid[qs | ((qh & 7) << 8)]);
+        const uint qh = (data_a[ib].qh[ib16 >> 2u] >> (8u * (ib16 & 3u) + 4u * (uint(l) & 1u))) & 0xFu;
+        const uint qs = (qs_w >> (8u * uint(l))) & 0xFFu;
+        const float delta = ((qh & 8u) != 0u) ? -IQ1M_DELTA : IQ1M_DELTA;
+        const int16_t grid = int16_t(iq1s_grid[qs | ((qh & 7u) << 8u)]);
         [[unroll]] for (int j = 0; j < 8; ++j) {
             data_b[b_idx + 8 * l + j] = D_TYPE(dl * (bitfieldExtract(grid, 2*j, 2) + delta));
         }
