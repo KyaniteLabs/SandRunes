@@ -1600,5 +1600,293 @@ class TestRemediationPass2Regressions(unittest.TestCase):
             BootstrapIslandEvolutionDB.from_dict(bad_standalone_stale)
 
 
+class TestRemediationPass3Regressions(unittest.TestCase):
+    """Pass #3 regressions: slice_winners synchronization on eviction, replacement, and reset."""
+
+    @staticmethod
+    def _make_standalone_candidate(
+        candidate_id: str,
+        island: str,
+        shape_regime: str,
+        score: float,
+        kernel_family: str = "q4_0_sg2",
+    ) -> Any:
+        from tools.sandrune.sandrune_evolve import Candidate
+
+        return Candidate(
+            candidate_id=candidate_id,
+            island=island,
+            shape_regime=shape_regime,
+            kernel_family=kernel_family,
+            metrics={"island_score": float(score), "aggregate_score": float(score)},
+            cert_status="proved",
+            event_status="proved",
+            compiler_ok=True,
+            numerical_pass=True,
+            spills=0,
+            max_allowed_spills=0,
+            non_regression_pass=True,
+        )
+
+    @staticmethod
+    def _make_sealed_measurement(
+        candidate_id: str,
+        island: str,
+        shape_regime: str,
+        measured_us: float,
+        cert: Dict[str, Any],
+        trace: Any,
+        bindings: ArtifactBindings,
+        kernel_family: str = "q1_0_sb8_popcnt",
+    ) -> Dict[str, Any]:
+        return {
+            "candidate_id": candidate_id,
+            "island": island,
+            "shape_regime": shape_regime,
+            "kernel_family": kernel_family,
+            "cert": cert,
+            "trace": trace,
+            "measured_us": float(measured_us),
+            "bytes_moved": 7.68e6,
+            "flops": 1.0e8,
+            "bindings": bindings,
+        }
+
+    def _assert_db_synchronized_and_roundtrips(
+        self,
+        db: BootstrapIslandEvolutionDB,
+        island: str,
+        expected_ids: list[str],
+        expected_regimes: set[str],
+    ) -> BootstrapIslandEvolutionDB:
+        retained_ids = [c.candidate_id for c in db.islands[island]]
+        self.assertEqual(sorted(retained_ids), sorted(expected_ids))
+        island_winner_keys = {k for k in db.slice_winners if k[0] == island}
+        self.assertEqual(island_winner_keys, {(island, r) for r in expected_regimes})
+        self.assertEqual(set(db.slice_winners.keys()), db.recovered_slice_keys())
+        if db.islands[island]:
+            expected_mean = sum(c.island_score for c in db.islands[island]) / float(len(db.islands[island]))
+            self.assertAlmostEqual(db.island_mean_score(island), expected_mean, places=9)
+        snap = db.to_dict()
+        restored = BootstrapIslandEvolutionDB.from_dict(snap)
+        self.assertEqual(restored.to_dict(), snap)
+        return restored
+
+    def test_p3_01_capacity_one_eviction_higher_and_lower_score(self) -> None:
+        sealed = seal_runtime_profile(get_reference_probe("adreno830"))
+        gpu_prof, _, _, _ = verify_sealed_profile(sealed)
+        cert, bindings = _build_valid_proof_cert(target_profile="apple_agx_0x6f_coopmat", status="proved")
+        trace = _build_valid_trace(bindings.candidate_spv_sha256 or "")
+
+        # 1a. Sealed: second candidate has higher score (lower measured_us) -> evicts first
+        db_sealed_hi = build_bootstrap_evolution_db(
+            sealed,
+            capacity_per_island=1,
+            measurements=[
+                self._make_sealed_measurement("s_low", gpu_prof.name, "decode0", 200.0, cert, trace, bindings),
+                self._make_sealed_measurement("s_high", gpu_prof.name, "decode1", 100.0, cert, trace, bindings),
+            ],
+        )
+        restored_hi = self._assert_db_synchronized_and_roundtrips(
+            db_sealed_hi, gpu_prof.name, ["s_high"], {"decode1"}
+        )
+        self.assertIsNone(restored_hi.get_slice_winner(gpu_prof.name, "decode0"))
+        self.assertIsNotNone(restored_hi.get_slice_winner(gpu_prof.name, "decode1"))
+
+        # 1b. Sealed: second candidate has lower score (higher measured_us) -> second is evicted
+        db_sealed_lo = build_bootstrap_evolution_db(
+            sealed,
+            capacity_per_island=1,
+            measurements=[
+                self._make_sealed_measurement("s_high", gpu_prof.name, "decode0", 100.0, cert, trace, bindings),
+                self._make_sealed_measurement("s_low", gpu_prof.name, "decode1", 250.0, cert, trace, bindings),
+            ],
+        )
+        restored_lo = self._assert_db_synchronized_and_roundtrips(
+            db_sealed_lo, gpu_prof.name, ["s_high"], {"decode0"}
+        )
+        self.assertIsNotNone(restored_lo.get_slice_winner(gpu_prof.name, "decode0"))
+        self.assertIsNone(restored_lo.get_slice_winner(gpu_prof.name, "decode1"))
+
+        # 1c. Standalone: second candidate has higher score -> evicts first
+        db_std_hi = BootstrapIslandEvolutionDB(capacity_per_island=1)
+        db_std_hi.add(self._make_standalone_candidate("c_low", "agx_decode", "decode0", 40.0))
+        db_std_hi.add(self._make_standalone_candidate("c_high", "agx_decode", "decode1", 90.0))
+        self._assert_db_synchronized_and_roundtrips(db_std_hi, "agx_decode", ["c_high"], {"decode1"})
+
+        # 1d. Standalone: second candidate has lower score -> second is evicted
+        db_std_lo = BootstrapIslandEvolutionDB(capacity_per_island=1)
+        db_std_lo.add(self._make_standalone_candidate("c_high", "agx_decode", "decode0", 90.0))
+        db_std_lo.add(self._make_standalone_candidate("c_low", "agx_decode", "decode1", 40.0))
+        self._assert_db_synchronized_and_roundtrips(db_std_lo, "agx_decode", ["c_high"], {"decode0"})
+
+    def test_p3_02_capacity_five_six_distinct_regimes(self) -> None:
+        sealed = seal_runtime_profile(get_reference_probe("adreno830"))
+        gpu_prof, _, _, _ = verify_sealed_profile(sealed)
+        cert, bindings = _build_valid_proof_cert(target_profile="apple_agx_0x6f_coopmat", status="proved")
+        trace = _build_valid_trace(bindings.candidate_spv_sha256 or "")
+
+        # Sealed mode: 6 distinct regimes with capacity=5 (r2 is slowest at 300.0 us -> evicted)
+        us_by_regime = [100.0, 120.0, 300.0, 140.0, 160.0, 180.0]
+        sealed_meas = [
+            self._make_sealed_measurement(
+                f"s_r{i}", gpu_prof.name, f"decode{i}", us, cert, trace, bindings
+            )
+            for i, us in enumerate(us_by_regime)
+        ]
+        db_sealed = build_bootstrap_evolution_db(sealed, capacity_per_island=5, measurements=sealed_meas)
+        self._assert_db_synchronized_and_roundtrips(
+            db_sealed,
+            gpu_prof.name,
+            ["s_r0", "s_r1", "s_r3", "s_r4", "s_r5"],
+            {"decode0", "decode1", "decode3", "decode4", "decode5"},
+        )
+        self.assertIsNone(db_sealed.get_slice_winner(gpu_prof.name, "decode2"))
+
+        # Standalone mode: 6 distinct regimes with capacity=5 (c_r2 is lowest score -> evicted)
+        db_std = BootstrapIslandEvolutionDB(capacity_per_island=5)
+        scores = [95.0, 88.0, 20.0, 80.0, 72.0, 65.0]
+        for i, sc in enumerate(scores):
+            db_std.add(self._make_standalone_candidate(f"c_r{i}", "agx_decode", f"decode{i}", sc))
+        self._assert_db_synchronized_and_roundtrips(
+            db_std,
+            "agx_decode",
+            ["c_r0", "c_r1", "c_r3", "c_r4", "c_r5"],
+            {"decode0", "decode1", "decode3", "decode4", "decode5"},
+        )
+        self.assertIsNone(db_std.get_slice_winner("agx_decode", "decode2"))
+
+    def test_p3_03_repeated_candidate_id_cross_regime_and_same_regime(self) -> None:
+        sealed = seal_runtime_profile(get_reference_probe("adreno830"))
+        gpu_prof, _, _, _ = verify_sealed_profile(sealed)
+        cert, bindings = _build_valid_proof_cert(target_profile="apple_agx_0x6f_coopmat", status="proved")
+        trace = _build_valid_trace(bindings.candidate_spv_sha256 or "")
+
+        # 3a. Sealed: repeated candidate_id across 2 regimes -> 1 retained, 1 winner
+        db_sealed_cross = build_bootstrap_evolution_db(
+            sealed,
+            capacity_per_island=5,
+            measurements=[
+                self._make_sealed_measurement("dup_cand", gpu_prof.name, "decode0", 120.0, cert, trace, bindings),
+                self._make_sealed_measurement("dup_cand", gpu_prof.name, "decode1", 200.0, cert, trace, bindings),
+            ],
+        )
+        restored_sc = self._assert_db_synchronized_and_roundtrips(
+            db_sealed_cross, gpu_prof.name, ["dup_cand"], {"decode1"}
+        )
+        self.assertIsNone(restored_sc.get_slice_winner(gpu_prof.name, "decode0"))
+
+        # 3b. Sealed: repeated candidate_id in same regime with lower score -> 1 retained, updated winner
+        db_sealed_same = build_bootstrap_evolution_db(
+            sealed,
+            capacity_per_island=5,
+            measurements=[
+                self._make_sealed_measurement("dup_cand", gpu_prof.name, "decode0", 100.0, cert, trace, bindings),
+                self._make_sealed_measurement("dup_cand", gpu_prof.name, "decode0", 250.0, cert, trace, bindings),
+            ],
+        )
+        restored_ss = self._assert_db_synchronized_and_roundtrips(
+            db_sealed_same, gpu_prof.name, ["dup_cand"], {"decode0"}
+        )
+        win_ss = restored_ss.get_slice_winner(gpu_prof.name, "decode0")
+        self.assertIsNotNone(win_ss)
+        if win_ss is not None:
+            self.assertAlmostEqual(win_ss.metrics["measured_us"], 250.0, places=6)
+
+        # 3c. Standalone: repeated candidate_id across 2 regimes
+        db_std_cross = BootstrapIslandEvolutionDB(capacity_per_island=5)
+        db_std_cross.add(self._make_standalone_candidate("dup_cand", "agx_decode", "decode0", 85.0))
+        db_std_cross.add(self._make_standalone_candidate("dup_cand", "agx_decode", "decode1", 60.0))
+        restored_dc = self._assert_db_synchronized_and_roundtrips(
+            db_std_cross, "agx_decode", ["dup_cand"], {"decode1"}
+        )
+        self.assertIsNone(restored_dc.get_slice_winner("agx_decode", "decode0"))
+
+        # 3d. Standalone: repeated candidate_id in same regime with lower score
+        db_std_same = BootstrapIslandEvolutionDB(capacity_per_island=5)
+        db_std_same.add(self._make_standalone_candidate("dup_cand", "agx_decode", "decode0", 85.0))
+        db_std_same.add(self._make_standalone_candidate("dup_cand", "agx_decode", "decode0", 55.0))
+        restored_ds = self._assert_db_synchronized_and_roundtrips(
+            db_std_same, "agx_decode", ["dup_cand"], {"decode0"}
+        )
+        win_ds = restored_ds.get_slice_winner("agx_decode", "decode0")
+        self.assertIsNotNone(win_ds)
+        if win_ds is not None:
+            self.assertAlmostEqual(win_ds.island_score, 55.0, places=6)
+
+    def test_p3_04_reset_island_after_preserved_native_exceeds_capacity(self) -> None:
+        sealed = seal_runtime_profile(get_reference_probe("adreno830"))
+        gpu_prof, cpu_prof, _, _ = verify_sealed_profile(sealed)
+        cert, bindings = _build_valid_proof_cert(target_profile="apple_agx_0x6f_coopmat", status="proved")
+        trace = _build_valid_trace(bindings.candidate_spv_sha256 or "")
+
+        # 4a. Sealed mode: preserved_native > capacity_per_island during reset_island()
+        db_sealed = build_bootstrap_evolution_db(
+            sealed,
+            capacity_per_island=2,
+            measurements=[
+                self._make_sealed_measurement("s_top", gpu_prof.name, "decode0", 100.0, cert, trace, bindings),
+                self._make_sealed_measurement("s_mid", gpu_prof.name, "decode1", 150.0, cert, trace, bindings),
+                self._make_sealed_measurement("cpu_cand", cpu_prof.name, "decode0", 400.0, cert, trace, bindings, kernel_family="q1_0_neon_skvp"),
+            ],
+        )
+        # Inject an overflow winner in slice_winners (simulating len(preserved_native) == 3 > capacity == 2)
+        overflow_sealed = admit_evolved_candidate(
+            candidate_id="s_overflow_low",
+            island=gpu_prof.name,
+            shape_regime="decode2",
+            kernel_family="q1_0_sb8_popcnt",
+            profile=gpu_prof,
+            cert=cert,
+            trace=trace,
+            measured_us=300.0,
+            bytes_moved=7.68e6,
+            flops=1.0e8,
+            bindings=bindings,
+            gate=db_sealed.gate,
+        )
+        self.assertTrue(overflow_sealed.admitted)
+        self.assertIsNotNone(overflow_sealed.candidate)
+        if overflow_sealed.candidate is not None:
+            db_sealed.slice_winners[(gpu_prof.name, "decode2")] = overflow_sealed.candidate
+
+        evt_sealed = db_sealed.reset_island(gpu_prof.name, reason="overflow_reset")
+        self.assertEqual(len(evt_sealed["preserved_slice_winner_ids"]), 3)
+        self.assertEqual(evt_sealed["reseeded_ids"], ["s_top", "s_mid"])
+        self._assert_db_synchronized_and_roundtrips(
+            db_sealed, gpu_prof.name, ["s_top", "s_mid"], {"decode0", "decode1"}
+        )
+
+        # Verify reset_stagnant_or_worst_island() also stays synchronized and round-trips
+        evt_worst = db_sealed.reset_stagnant_or_worst_island()
+        self.assertIsNotNone(evt_worst)
+        if evt_worst is not None:
+            self.assertEqual(evt_worst["island"], cpu_prof.name)
+        restored_after_worst = BootstrapIslandEvolutionDB.from_dict(db_sealed.to_dict())
+        self.assertEqual(restored_after_worst.to_dict(), db_sealed.to_dict())
+
+        # 4b. Standalone mode: preserved_native > capacity_per_island during reset_island()
+        db_std = BootstrapIslandEvolutionDB(capacity_per_island=2)
+        db_std.add(self._make_standalone_candidate("c_top", "agx_decode", "decode0", 95.0))
+        db_std.add(self._make_standalone_candidate("c_mid", "agx_decode", "decode1", 75.0))
+        db_std.add(self._make_standalone_candidate("c_other", "agx_prefill", "prefill0", 50.0))
+        db_std.slice_winners[("agx_decode", "decode2")] = self._make_standalone_candidate(
+            "c_overflow_low", "agx_decode", "decode2", 30.0
+        )
+
+        evt_std = db_std.reset_island("agx_decode", reason="overflow_reset")
+        self.assertEqual(len(evt_std["preserved_slice_winner_ids"]), 3)
+        self.assertEqual(evt_std["reseeded_ids"], ["c_top", "c_mid"])
+        self._assert_db_synchronized_and_roundtrips(
+            db_std, "agx_decode", ["c_top", "c_mid"], {"decode0", "decode1"}
+        )
+
+        evt_std_worst = db_std.reset_stagnant_or_worst_island()
+        self.assertIsNotNone(evt_std_worst)
+        if evt_std_worst is not None:
+            self.assertEqual(evt_std_worst["island"], "agx_prefill")
+        self.assertEqual(BootstrapIslandEvolutionDB.from_dict(db_std.to_dict()).to_dict(), db_std.to_dict())
+
+
 if __name__ == "__main__":
     unittest.main()

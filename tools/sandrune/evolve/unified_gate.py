@@ -349,6 +349,21 @@ class BootstrapIslandEvolutionDB(sandrune_evolve.IslandEvolutionDB):
             evaluator_diagnostics=diagnostics,
         )
 
+    def _sync_slice_winners_for_island(self, island: str) -> None:
+        stale_keys = [key for key in self.slice_winners if key[0] == island]
+        for key in stale_keys:
+            del self.slice_winners[key]
+        for cand in self.islands[island]:
+            if cand.island != island:
+                continue
+            key = (cand.island, cand.shape_regime)
+            if sandrune_evolve._is_better_for_slice(cand, self.slice_winners.get(key)):
+                self.slice_winners[key] = cand
+
+    def _insert_into_island(self, island: str, candidate: sandrune_evolve.Candidate) -> None:
+        super()._insert_into_island(island, candidate)
+        self._sync_slice_winners_for_island(island)
+
     def reset_island(self, island: str, reason: str = "stagnant_or_worst") -> Dict[str, Any]:
         if island not in self.island_specs:
             raise ValueError(f"Unknown island: {island}")
@@ -381,6 +396,7 @@ class BootstrapIslandEvolutionDB(sandrune_evolve.IslandEvolutionDB):
                 break
 
         self.islands[island] = reseeded
+        self._sync_slice_winners_for_island(island)
         self.island_donor_inspirations[island] = donor_inspirations
         self.stagnation_counters[island] = 0
         self._last_reset_step[island] = self._step
