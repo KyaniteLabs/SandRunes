@@ -2,7 +2,7 @@
 pkgname=sandrune-git
 pkgver=0.6.0.r0.g0000000
 pkgrel=1
-pkgdesc='Multi-vendor Vulkan local AI stack for Apple Silicon (Honeykrisp AGX 0x6f), AMD RADV, NVIDIA & Intel ANV'
+pkgdesc='SandRunes: Multi-vendor Vulkan local AI stack for Apple Silicon (Honeykrisp AGX 0x6f), AMD RADV, NVIDIA & Intel ANV'
 arch=('aarch64' 'x86_64')
 url='https://github.com/KyaniteLabs/sandrune'
 license=('MIT')
@@ -26,7 +26,7 @@ makedepends=(
   'vulkan-headers'
 )
 optdepends=(
-  'waybar: live Sandrune status HUD module'
+  'waybar: live SandRunes status HUD module'
   'hyprland: floating sandrune-tui windowrule and Super+Shift+I binding'
   'xdg-terminal-exec: default Omarchy terminal launcher for sandrune-tui'
 )
@@ -47,7 +47,7 @@ pkgver() {
 build() {
   cd "${srcdir}/${pkgname}"
 
-  # Build Sandrune Vulkan-accelerated llama.cpp runtime for Apple Silicon (Honeykrisp / AGX)
+  # Build SandRunes Vulkan-accelerated llama.cpp runtime for Apple Silicon (Honeykrisp / AGX)
   cmake -S . -B build-sandrune -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/opt/sandrune \
@@ -74,9 +74,11 @@ package() {
   install -Dm755 build-sandrune/bin/llama-mtmd-cli "${pkgdir}/opt/sandrune/bin/llama-mtmd-cli"
   cp -a build-sandrune/bin/lib*.so* "${pkgdir}/opt/sandrune/lib/"
 
-  # Sandrune control plane CLI + zero-dep curses TUI
+  # SandRunes control plane CLI + zero-dep curses TUI (plus sandrunes* aliases)
   install -Dm755 tools/sandrune/sandrune     "${pkgdir}/usr/bin/sandrune"
   install -Dm755 tools/sandrune/sandrune-tui "${pkgdir}/usr/bin/sandrune-tui"
+  ln -sf sandrune     "${pkgdir}/usr/bin/sandrunes"
+  ln -sf sandrune-tui "${pkgdir}/usr/bin/sandrunes-tui"
 
   # Omarchy Waybar & Hyprland drop-in configs
   install -Dm644 tools/sandrune/omarchy/waybar-sandrune.jsonc  "${pkgdir}/usr/share/sandrune/omarchy/waybar-sandrune.jsonc"
@@ -90,7 +92,7 @@ package() {
   install -Dm644 tools/sandrune/recipes/16gb-mac-1bit-27b.toml   "${pkgdir}/usr/share/sandrune/recipes/16gb-mac-1bit-27b.toml"
   install -Dm644 tools/sandrune/recipes/16gb-mac-longctx-64k.toml "${pkgdir}/usr/share/sandrune/recipes/16gb-mac-longctx-64k.toml"
 
-  # Official Sandrune desktop icons (hicolor theme)
+  # Official SandRunes desktop icons (hicolor theme)
   install -Dm644 assets/branding/sandrune-512.png "${pkgdir}/usr/share/icons/hicolor/512x512/apps/sandrune.png"
   install -Dm644 assets/branding/sandrune-128.png "${pkgdir}/usr/share/icons/hicolor/128x128/apps/sandrune.png"
   install -Dm644 assets/branding/sandrune-32.png  "${pkgdir}/usr/share/icons/hicolor/32x32/apps/sandrune.png"

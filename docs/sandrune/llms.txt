@@ -1,11 +1,11 @@
-# Sandrune
+# SandRunes
 
 > Local AI inference stack for Apple Silicon (`M1`–`M4`) on Omarchy / Asahi Linux over Mesa Honeykrisp Vulkan, featuring AGX `0x6f` hardware cooperative matrix (`VK_KHR_cooperative_matrix`), Zero-`pcw` 1-bit `Q1_0` popcount + `144 B` SB8 kernels, MoE `MUL_MAT_ID` `prefer_f16_b`, Zero-Bounce UMA loading, corrupt-cache fallback on `vk_pipeline_cache_*.bin`, and a CLI/TUI control plane with per-unit systemd cgroup limits.
 
 ## Documentation
 
-- [Sandrune Engineering Docs Hub](INDEX.md): Master navigation hub with quick-lookup table mapping common engineering and ops questions to exact files and commands.
-- [Sandrune Master Parity Blueprint](MAC-PARITY-BLUEPRINT.md): Silicon inventory, Tier 1–2 optimization levers, model compatibility matrix, live M1 Pro hardware receipts (§7–§10), and Formal Verification, End-to-End QA & Multi-Pass Audit sign-off.
+- [SandRunes Engineering Docs Hub](INDEX.md): Master navigation hub with quick-lookup table mapping common engineering and ops questions to exact files and commands.
+- [SandRunes Master Parity Blueprint](MAC-PARITY-BLUEPRINT.md): Silicon inventory, Tier 1–2 optimization levers, model compatibility matrix, live M1 Pro hardware receipts (§7–§10), and Formal Verification, End-to-End QA & Multi-Pass Audit sign-off.
 - [Mesa Honeykrisp `VK_KHR_cooperative_matrix` RFC](MESA-HONEYKRISP-COOPMAT-RFC.md): Exact AGX `0x6f` lane bijection, 13-file (`+543/-5` lines) Mesa patch breakdown, 3 advertised configs (`8×8×8` & `16×16×16`), compiler/RA/pack guards, local build recipe, upstream MR items, and `drm/asahi` `VK_EXT_external_memory_host` roadmap.
 
 ## Patches
@@ -14,8 +14,8 @@
 
 ## CLI, TUI & Formal Verification
 
-- [Sandrune CLI (`sandrune`)](../../tools/sandrune/sandrune): Python control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve` with `--moe-k`/`--loop`/`--loop-passes`/`--engram`/`--coopmat`/`--profile`, and `preload`).
-- [Sandrune Terminal UI (`sandrune-tui`)](../../tools/sandrune/sandrune-tui): Zero-dependency `curses` dashboard inheriting the Omarchy 16-color palette (`--once` headless mode, UMA bar, `macsmc_hwmon` telemetry, systemd unit status, model inventory).
+- [SandRunes CLI (`sandrune` / `sandrunes`)](../../tools/sandrune/sandrune): Python control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve` with `--moe-k`/`--loop`/`--loop-passes`/`--engram`/`--coopmat`/`--profile`, and `preload`).
+- [SandRunes Terminal UI (`sandrune-tui` / `sandrunes-tui`)](../../tools/sandrune/sandrune-tui): Zero-dependency `curses` dashboard inheriting the Omarchy 16-color palette (`--once` headless mode, UMA bar, `macsmc_hwmon` telemetry, systemd unit status, model inventory).
 - [Verification & Property-Testing Suite (`verify_formal.py`)](../../tools/sandrune/verify_formal.py): 14/14 checks PASS (10 `Z3` equation models covering `0x6f`, zero-`i2f`, `COOPMAT_STAGE_ALIAS_BUF_A`, `COOPMAT_B_ROW_MAJOR`, `Q1_0_SB8`/`B4`/`B6`/`B8` zero-bias, `IQ4_XS` `1/16` (safe to `|b|=2,063`, exact at `2^-19`) & DP4A `uvec4` `packed128`, 1 abstract BFS `VkPipelineCache` protocol model, 2 `SymPy` analytical checks, 1 `Hypothesis` 2,500-case CLI input-hygiene fuzzer).
 
 ## Omarchy Desktop & Packaging
@@ -23,15 +23,15 @@
 - [Waybar Module Config](../../tools/sandrune/omarchy/waybar-sandrune.jsonc): Drop-in `custom/sandrune` Waybar module polling `sandrune waybar` and launching `sandrune-tui` on click.
 - [Waybar Module CSS](../../tools/sandrune/omarchy/waybar-sandrune.css): Omarchy theme-inheriting GTK3 styles for `.active`, `.idle`, and `.warn` states.
 - [Hyprland Drop-In Config](../../tools/sandrune/omarchy/hyprland-sandrune.conf): Floating centered window rules for `sandrune-tui` and `Super+Shift+I` keybind.
-- [Arch / Omarchy `PKGBUILD`](../../tools/sandrune/omarchy/PKGBUILD): `aarch64` `sandrune-git` package definition installing `/opt/sandrune`, `/usr/bin/sandrune`, `/usr/bin/sandrune-tui`, Omarchy configs, and recipes.
+- [Arch / Omarchy `PKGBUILD`](../../tools/sandrune/omarchy/PKGBUILD): `aarch64` `sandrune-git` package definition installing `/opt/sandrune`, `/usr/bin/sandrune`, `/usr/bin/sandrunes`, `/usr/bin/sandrune-tui`, `/usr/bin/sandrunes-tui`, Omarchy configs, and recipes.
 
 ## Declarative 16 GiB Mac Recipes
 
-- [Recipes Guide](../../tools/sandrune/recipes/README.md): Overview of Sandrune's four orthogonal tuning axes (`quant`, `--moe-k`, `--loop`, `--engram`) and XDG path conventions.
+- [Recipes Guide](../../tools/sandrune/recipes/README.md): Overview of SandRunes's four orthogonal tuning axes (`quant`, `--moe-k`, `--loop`, `--engram`) and XDG path conventions.
 - [16 GiB Mac Coding MoE Recipe](../../tools/sandrune/recipes/16gb-mac-coding-moe.toml): Profile for 15B sparse MoE (`Q4_K_M`, `q8_0` KV, `0x6f`, `--moe-k`, `.kloop` `T=2`).
 - [16 GiB Mac 1-Bit 27B Recipe](../../tools/sandrune/recipes/16gb-mac-1bit-27b.toml): Profile for 27B `Q1_0` 1-bit models (`5.22×` default / `5.75×` `B=4` Zero-`pcw` popcount, `O_DIRECT` Zero-Bounce UMA, stock Mesa 26.3.1).
 - [16 GiB Mac 64k Long-Context Recipe](../../tools/sandrune/recipes/16gb-mac-longctx-64k.toml): Profile for 2B–8B dense models with `64k` `q4_0` KV cache and battery-safe cgroup limits.
 
 ## Optional: Runtime Source Repository
 
-- [Sandrune Vulkan Backend (`ggml-vulkan.cpp`)](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp): Forked `llama.cpp` / `ggml-vulkan` engine (`v0.6.0`) containing 16-warp `128×128 BK=64` dense, 8-warp `128×32 BK=64` (`WM=16, WN=32`) and `128×64 BK=64` MoE `0x6f` tiles with Row-Major `buf_b_rm`, `COOPMAT_STAGE_ALIAS_BUF_A`, and subgroup `MUL_MAT_ID` store barrier, `Q1_0_SB8` native `mul_mm`, DP4A `uvec4 packed128` `Q4_K`/`Q5_K`, `RMS_NORM_SANDWICH`/`ADD_RMS_NORM_MUL`/`SSM_CONV_MUL` graph fusions, `RMS_NORM` subgroup reduction, 8-lane `uvec4` `Q4_K`/`Q5_K` + zero-`i2f` `Q2_K`/`Q3_K`/`Q8_0` + `IQ4_NL` pair-LUT decode, `Q1_0` popcount/SB8, auto M1–M4 core detection, `MMID_BATCH` + `prefer_f16_b`, `SANDRUNE_PROF=1`, and race-free atomic `vk_pipeline_cache_*.bin`.
+- [SandRunes Vulkan Backend (`ggml-vulkan.cpp`)](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp): Forked `llama.cpp` / `ggml-vulkan` engine (`v0.6.0`) containing 16-warp `128×128 BK=64` dense, 8-warp `128×32 BK=64` (`WM=16, WN=32`) and `128×64 BK=64` MoE `0x6f` tiles with Row-Major `buf_b_rm`, `COOPMAT_STAGE_ALIAS_BUF_A`, and subgroup `MUL_MAT_ID` store barrier, `Q1_0_SB8` native `mul_mm`, DP4A `uvec4 packed128` `Q4_K`/`Q5_K`, `RMS_NORM_SANDWICH`/`ADD_RMS_NORM_MUL`/`SSM_CONV_MUL` graph fusions, `RMS_NORM` subgroup reduction, 8-lane `uvec4` `Q4_K`/`Q5_K` + zero-`i2f` `Q2_K`/`Q3_K`/`Q8_0` + `IQ4_NL` pair-LUT decode, `Q1_0` popcount/SB8, auto M1–M4 core detection, `MMID_BATCH` + `prefer_f16_b`, `SANDRUNE_PROF=1`, and race-free atomic `vk_pipeline_cache_*.bin`.

@@ -1,17 +1,17 @@
-# Sandrune Master Blueprint: Full Apple Silicon Hardware Parity on Omarchy Linux
+# SandRunes Master Blueprint: Full Apple Silicon Hardware Parity on Omarchy Linux
 
 **North Star:** Make Omarchy Linux on Apple Silicon (`M1`/`M2`/`M3`/`M4`) exploit the full Mac hardware for local AI inference across LLMs, VLMs, Audio/Speech, Embeddings, and Diffusion — closing the remaining hardware gap with macOS Metal / MLX on open drivers.
 
 **Live Baseline Hardware Probed (`2026-12-10`):**
 - **Machine:** MacBook Pro M1 Pro (`G13S C0`), `15 GiB` UMA (`168.6 GB/s` peak DRAM BW), `6` Firestorm P-cores (`3.04 GHz`) + `2` Icestorm E-cores (`2.06 GHz`), `28 MiB` L2, `16 KiB` pages.
 - **OS / Driver:** Arch Linux ARM (Omarchy), `linux-asahi 7.2.12.asahi3-1`, `mesa 26.3.1-3` (`vulkan-asahi` / Honeykrisp `Vulkan 1.4.363`).
-- **Sandrune Repo:** `the Sandrune repo root` (`v0.4.0`, `HEAD = 29cdf48`, `4,934 / 4,934` `test-backend-ops` PASS on `Vulkan0`).
+- **SandRunes Repo:** `the SandRunes repo root` (`v0.4.0`, `HEAD = 29cdf48`, `4,934 / 4,934` `test-backend-ops` PASS on `Vulkan0`).
 
 ---
 
 ## 1. Silicon Block Inventory: What macOS Uses vs What Linux Can Touch Today
 
-| Silicon Block | macOS Stack | Omarchy / Asahi Linux (`7.2.12` + `Mesa 26.3.1`) | Sandrune Strategy |
+| Silicon Block | macOS Stack | Omarchy / Asahi Linux (`7.2.12` + `Mesa 26.3.1`) | SandRunes Strategy |
 | :--- | :--- | :--- | :--- |
 | **AGX GPU (`G13S`–`G16`)** | Metal 3 (`MTLCompute`) | **Mature:** Vulkan 1.4 via Honeykrisp (`subgroup=32`, `32 KiB` TG SRAM, `FP16`/`INT8`/`dot4`, `BDA`, `push_descriptor`, `sync2`, `timeline`, `calibrated_timestamps`, `pipeline_executable_properties`) | **Primary compute engine (~85% of macOS parity).** Optimize every shader, fusion, quant, and dispatch path specifically for AGX. |
 | **AGX `simdgroup_matrix` (`8×8` HW MMA)** | Metal `simdgroup_float8x8` / `half8x8` | **MISSING in Mesa 26.3.1:** `VK_KHR_cooperative_matrix` is NOT exposed yet. All prefill GEMM (`mul_mm`) & FlashAttention prefill fall back to scalar FP16/FP32 FMA. | **#1 driver-level gap.** Short-term: optimize scalar `s_warptile` + `split_k` + `B=6`/LUT4. Long-term: ship/contribute `VK_KHR_cooperative_matrix` in Mesa `asahi/agx`. |
@@ -25,11 +25,11 @@
 
 ## 2. All Hardware & Software Levers (Ranked by Impact)
 
-### Tier 1 — High-Impact Engine Levers (Pure `Sandrune` C++/GLSL, Zero Mesa/Kernel Fork Needed)
+### Tier 1 — High-Impact Engine Levers (Pure `SandRunes` C++/GLSL, Zero Mesa/Kernel Fork Needed)
 
-1. **Unify Sandrune Base with Latest `llama.cpp` (`+23` Architectures + `FP8` + `KLOP v2` + `Engram v2`)**
-   - **Finding:** Current `Sandrune` (`ba8becb`, Dec 4) is missing **23 architectures** already present in `Sandrune unified llama.cpp branch` (`MiniCPM5_MOE`, `LFM3`, `Kokoro`, `Moshi`, `Zonos3`, `Mistral-Large-4`, `Kimi-K3.1`, `HY-V4-Flash`, `Clover-MoE`, `Inkling2/Loop`, `Ricursive`, `Clef-Omni`, etc.) plus `dequant_f8_e4m3.comp` (`FP8`) and `KLOP v2` / `Engram v2`.
-   - **Payoff:** One single `Sandrune` engine powers EVERY modern model (including our `#1` `91.7%` coding model `MiniCPM5-15B-A2.5B`, `LFM3-Omni/VL/Audio`, and `Bonsai-27B-Q1_0`).
+1. **Unify SandRunes Base with Latest `llama.cpp` (`+23` Architectures + `FP8` + `KLOP v2` + `Engram v2`)**
+   - **Finding:** Current `SandRunes` (`ba8becb`, Dec 4) is missing **23 architectures** already present in `SandRunes unified llama.cpp branch` (`MiniCPM5_MOE`, `LFM3`, `Kokoro`, `Moshi`, `Zonos3`, `Mistral-Large-4`, `Kimi-K3.1`, `HY-V4-Flash`, `Clover-MoE`, `Inkling2/Loop`, `Ricursive`, `Clef-Omni`, etc.) plus `dequant_f8_e4m3.comp` (`FP8`) and `KLOP v2` / `Engram v2`.
+   - **Payoff:** One single `SandRunes` engine powers EVERY modern model (including our `#1` `91.7%` coding model `MiniCPM5-15B-A2.5B`, `LFM3-Omni/VL/Audio`, and `Bonsai-27B-Q1_0`).
 
 2. **Close the Massive `agx_sg_mult = 4` & `mul_mat_vecq` / `mul_mat_vec_id` Coverage Gap**
    - **Finding (verified in `ggml-vulkan.cpp` L3021–L3259):**
@@ -38,7 +38,7 @@
    - **Bandwidth Paradox Proof:** `MiniCPM5-15B-A2.5B-Q4_K_M` (`k=12/64`, `~2.15 GB/tok`) currently runs at **`28.5 t/s`** on `168.6 GB/s` M1 Pro (`~36%` of its `78.4 t/s` DRAM roofline) — slower than the `88 GB/s` Steam Deck (`37.8 t/s`).
    - **Target Payoff:** **`1.8×–2.8×` decode speedup** on MoE (`MiniCPM5-15B`: `28.5 → 55–70+ t/s`), `IQ`-quants, `Q5_K`, `MXFP4`/`NVFP4`, `BitNet TQ1_0/TQ2_0`, and `F16` VLMs/embeddings.
 
-3. **Port Missing macOS Metal Graph Fusions to Sandrune Vulkan**
+3. **Port Missing macOS Metal Graph Fusions to SandRunes Vulkan**
    - **Audit diff (`ggml-metal-fusion.cpp` vs `ggml-vulkan.cpp`):** Metal fuses 4 critical hot-path chains that Vulkan executes as separate kernels + memory round-trips + full pipeline barriers:
      - **`MOE_REDUCE`:** Fuses `MUL_MAT_ID` + router-weight `MUL` + expert sum `ADD_ID`/`SUM_ROWS` across `k=4..12` experts (cuts dispatch count and DRAM writes dramatically on `MiniCPM5`, `LFM2.5-24B`, `Qwen3/4-MoE`, `DeepSeek`, `Llama 4`).
      - **`MUL_MAT + ADD` (Residual Fusion):** Eliminates 2 barriers + 2 full hidden-state read/writes per transformer block (`80–128` dispatches saved per token!).
@@ -52,7 +52,7 @@
 
 5. **Build `sandrune-prof` Using Native Honeykrisp Hardware Telemetry**
    - Honeykrisp 26.3.1 natively supports **`VK_EXT_calibrated_timestamps`** (`timestampPeriod = 1`, `64-bit`) AND **`VK_KHR_pipeline_executable_properties`**.
-   - **Payoff:** Zero-distortion unserialized per-kernel GPU timeline (replaces `GGML_VK_PERF_LOGGER` which injected `+24%` false sync overhead) + direct inspection of compiled AGX register count, spill bytes, and occupancy on every Sandrune shader.
+   - **Payoff:** Zero-distortion unserialized per-kernel GPU timeline (replaces `GGML_VK_PERF_LOGGER` which injected `+24%` false sync overhead) + direct inspection of compiled AGX register count, spill bytes, and occupancy on every SandRunes shader.
 
 6. **Push 1-Bit / Sub-2-Bit (`Q1_0`, `TQ1_0`, `TQ2_0`, `IQ1_M`) from `32%` Toward `65%+` DRAM Roofline**
    - `Q1_0` achieves **`5.22×` (`B=8`) – `5.75×` (`B=4`, `1.01 TFLOPS`)** matvec speedup and **`15.53 t/s`** (`2.58×` vs upstream `6.03 t/s`) on `Bonsai-27B-Q1_0`, sitting at `~33%` of M1 Pro's `168.6 GB/s` bus (`~44 t/s` theoretical ceiling) because 8 bit-plane popcount passes are ALU-bound.
@@ -78,7 +78,7 @@
 9. **Mesa Honeykrisp `VK_KHR_cooperative_matrix` (`AGX simdgroup_matrix` 8×8 FP16/FP32)**
    - **Why it is the single biggest remaining gap vs macOS:** Without hardware MMA, Apple Silicon's `~5.2 TFLOPS` FP16 matrix pipes sit idle during prompt prefill (`pp512`–`pp8192`), FlashAttention prefill, Vision ViT encoders, Audio encoders, and Diffusion DiT/UNet.
    - **Expected Payoff:** **`2×–4×`** faster prefill, Vision/Audio encoding, and image generation across ALL Asahi/Omarchy Apple Silicon machines (`M1`–`M4`).
-   - **Execution Path:** Prototype as a standalone Mesa `asahi/agx` MR (or Sandrune COPR/AUR `mesa-sandrune` preview package while upstreaming to Mesa).
+   - **Execution Path:** Prototype as a standalone Mesa `asahi/agx` MR (or SandRunes COPR/AUR `mesa-sandrune` preview package while upstreaming to Mesa).
 
 10. **Mesa Honeykrisp `VK_EXT_external_memory_host`**
     - Enables true macOS Metal `newBufferWithBytesNoCopy` semantics: `<0.5s` cold model startup, instant multi-model hot-swapping, and zero duplicate RAM footprint.
@@ -87,28 +87,28 @@
 
 ## 3. Complete Model & Workload Compatibility Matrix
 
-Because **Sandrune** owns both the **GGML Vulkan backend (`libsandrune` / `libggml-vulkan.so`)** and the **unified server/CLI**, every model family in the GGML ecosystem maps cleanly onto Apple Silicon Linux:
+Because **SandRunes** owns both the **GGML Vulkan backend (`libsandrune` / `libggml-vulkan.so`)** and the **unified server/CLI**, every model family in the GGML ecosystem maps cleanly onto Apple Silicon Linux:
 
-| Model Family | Representative Models (Incl. On-Disk) | Current Sandrune Status | Target Parity Status & Key Lever |
+| Model Family | Representative Models (Incl. On-Disk) | Current SandRunes Status | Target Parity Status & Key Lever |
 | :--- | :--- | :--- | :--- |
 | **Dense LLMs** | `Llama 3/4`, `Qwen 2.5/3`, `Gemma 3/4`, `Mistral 3/4`, `SmolLM3` | Works (`Q4_K`/`Q6_K`/`Q8_0` tuned; `F16`/`Q5_K`/`IQ*`/`MXFP4` untuned) | Full quant `agx_sg_mult` + `MUL_MAT+ADD` fusion + `coopmat` prefill |
-| **Sparse MoE LLMs** | **`MiniCPM5-15B`**, **`LFM2.5-24B`**, `Qwen3/4-MoE`, `DeepSeek V3/V4`, `GLM-5`, `Llama 4` | `MiniCPM5_MOE` missing in `ba8becb`; `mul_mat_vec_id` has `agx_sg_mult=False` | Rebase onto Sandrune unified llama.cpp branch + `agx_sg_mult` on `mul_mat_vecq_id` + `MOE_REDUCE` fusion (`28.5 → 55–70+ t/s` target) |
+| **Sparse MoE LLMs** | **`MiniCPM5-15B`**, **`LFM2.5-24B`**, `Qwen3/4-MoE`, `DeepSeek V3/V4`, `GLM-5`, `Llama 4` | `MiniCPM5_MOE` missing in `ba8becb`; `mul_mat_vec_id` has `agx_sg_mult=False` | Rebase onto SandRunes unified llama.cpp branch + `agx_sg_mult` on `mul_mat_vecq_id` + `MOE_REDUCE` fusion (`28.5 → 55–70+ t/s` target) |
 | **Hybrid / SSM / Linear Attn** | **`Qwopus3.5-4B`**, `Qwen3.5`, `LFM2`, **`LFM3`**, `Mamba2`, `RWKV7`, `Kimi-Linear` | `LFM3` missing; GDN wave-32 tuned, `GDN_CACHE` unfused | Rebase (`LFM3`) + `GDN_CACHE` fusion + `ssm_conv`/`ssm_scan` AGX subgroup tuning |
 | **1-Bit & Ternary** | **`Bonsai-27B-Q1_0`**, `BitNet b1.58` (`TQ1_0`/`TQ2_0`), `IQ1_S`/`IQ1_M`, `PQ1_0`/`PTQ1_0` | `Q1_0` **`5.75×`** matvec win (`15.53 t/s`, `2.58×` vs upstream `6.03 t/s`); `TQ1_0` `+13.5%` | `B=6` tuning + extend SB8 popcount to `TQ1_0`/`TQ2_0`/`IQ1_M` |
-| **Looped & Memory-Aug** | **`KLOP v2` (`.kloop`)**, **`Engram v2` (`.keng`)**, `Inkling2-Loop` | Only in `Sandrune unified llama.cpp branch` / `loop-v5`, not yet in Sandrune | Unify `.kloop` + `.keng` (CPU Firestorm L2 + AGX GPU) directly into Sandrune |
+| **Looped & Memory-Aug** | **`KLOP v2` (`.kloop`)**, **`Engram v2` (`.keng`)**, `Inkling2-Loop` | Only in `SandRunes unified llama.cpp branch` / `loop-v5`, not yet in SandRunes | Unify `.kloop` + `.keng` (CPU Firestorm L2 + AGX GPU) directly into SandRunes |
 | **Multimodal VLM & Omni** | **`LFM3-Omni-2B`**, **`LFM3-VL-2B`**, **`LFM3-Audio-2B`**, `Qwen3-VL`, `Gemma4-VL`, `PaddleOCR` | `libmtmd` builds, `LFM3` missing, `F16`/`BF16` ViT encoder slow without `coopmat` | Rebase (`LFM3`) + `F16`/`BF16` `agx_sg_mult` + `conv2d` tuning + `coopmat` |
 | **Speech-to-Text (ASR)** | **`whisper.cpp`** (`voxtype.service` already live on `M1 Pro host`!) | Works via stock `ggml-vulkan` | Drop-in `libsandrune` (`F16`/`Q5_0`/`Q8_0` + `conv1d` + `flash_attn` tuning) |
-| **TTS & Real-Time Audio** | **`Kokoro`**, `Qwen3-TTS`, `PocketTTS`, **`Moshi`**, **`Zonos3`** | `Kokoro`/`Moshi`/`Zonos3` missing in `ba8becb` | Enabled automatically by Sandrune unified llama.cpp branch rebase + `conv_transpose_1d` AGX tuning |
+| **TTS & Real-Time Audio** | **`Kokoro`**, `Qwen3-TTS`, `PocketTTS`, **`Moshi`**, **`Zonos3`** | `Kokoro`/`Moshi`/`Zonos3` missing in `ba8becb` | Enabled automatically by SandRunes unified llama.cpp branch rebase + `conv_transpose_1d` AGX tuning |
 | **Embeddings & Rerankers** | **`embeddinggemma-2`**, `nomic-bert`, `jina-bert-v3`, `modern-bert` | Works (scalar prefill) | `F16`/`Q8_0` `agx_sg_mult` + `coopmat` for batch embedding throughput |
 | **Image / Video Diffusion** | **`stable-diffusion.cpp`** (Flux, SD3.5, Wan, Qwen-Image) | Works via stock `ggml-vulkan` (slow without `coopmat`) | Drop-in `libsandrune` + `conv2d`/`group_norm` tuning + `VK_KHR_cooperative_matrix` |
-| **MLX / Safetensors Ecosystem** | Hugging Face `.safetensors` / MLX models | Not native (MLX requires macOS Metal API) | **Planned v1.0:** 1-command `sandrune convert` + `sandrune pull` / `sandrune run` (HF → GGUF + Sandrune SB8 repack) for MLX-like DX |
+| **MLX / Safetensors Ecosystem** | Hugging Face `.safetensors` / MLX models | Not native (MLX requires macOS Metal API) | **Planned v1.0:** 1-command `sandrune convert` + `sandrune pull` / `sandrune run` (HF → GGUF + SandRunes SB8 repack) for MLX-like DX |
 
 ---
 
 ## 4. Phased Execution Roadmap (Verified Gate by Gate)
 
-- **Phase 1 — Unified Sandrune Engine + Quant/MoE Sweep (`v0.1 → v0.2`, pure C++/GLSL, highest immediate ROI):**
-  1. Rebase Sandrune's clean Honeykrisp + `Q1_0` SB8/popcount stack onto the latest `llama.cpp` / Sandrune unified llama.cpp branch base (`+23` archs: `MiniCPM5_MOE`, `LFM3`, `Kokoro`, `Moshi`, `Zonos3`, `FP8`, `KLOP v2`, `Engram v2`).
+- **Phase 1 — Unified SandRunes Engine + Quant/MoE Sweep (`v0.1 → v0.2`, pure C++/GLSL, highest immediate ROI):**
+  1. Rebase SandRunes's clean Honeykrisp + `Q1_0` SB8/popcount stack onto the latest `llama.cpp` / SandRunes unified llama.cpp branch base (`+23` archs: `MiniCPM5_MOE`, `LFM3`, `Kokoro`, `Moshi`, `Zonos3`, `FP8`, `KLOP v2`, `Engram v2`).
   2. Enable `agx_sg_mult` + Honeykrisp tuning across ALL `mul_mat_vec`, `mul_mat_vecq`, and `mul_mat_vec_id` quants (especially `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ*`/`MXFP4`/`NVFP4`/`TQ*`/`F16`).
   3. Add persistent `VkPipelineCache` + `VK_KHR_push_descriptor` + `sandrune-prof` (`VK_EXT_calibrated_timestamps` + `VK_KHR_pipeline_executable_properties`).
   4. **Benchmark Gate on `M1 Pro host`:** `test-backend-ops` 100% PASS + `MiniCPM5-15B` (`28.5 → 50–70+ t/s`), `Qwopus3.5-4B`, `LFM2.5-24B`, `LFM3-Omni-2B`, `Bonsai-27B-Q1_0`, and `embeddinggemma-2`.
@@ -128,7 +128,7 @@ Because **Sandrune** owns both the **GGML Vulkan backend (`libsandrune` / `libgg
 
 ## 7. Phase 1–3 Live Execution Receipts & Honest Falsifications (2026-12-10)
 
-All measurements below were captured live on **Apple M1 Pro (`G13S C0`, Mesa Honeykrisp `26.3.1`, Vulkan `1.4.363`, Asahi Linux `7.2.12`, 15.3 GiB UMA)** against branch `v0.4.0` (`b181265`, 9 commits on `~/src/sandrune`, synced locally to `the Sandrune repo root`).
+All measurements below were captured live on **Apple M1 Pro (`G13S C0`, Mesa Honeykrisp `26.3.1`, Vulkan `1.4.363`, Asahi Linux `7.2.12`, 15.3 GiB UMA)** against branch `v0.4.0` (`b181265`, 9 commits on `~/src/sandrune`, synced locally to `the SandRunes repo root`).
 
 ### 7.1 Correctness Verification (`test-backend-ops` on `Vulkan0`)
 - **Full unified op suite (`08a5057`):** **`4,943 / 4,943` PASS (`100%`)** with `VK_KHR_push_descriptor`, `agx_sg_mult = 4` across all 41 previously untuned quant pipelines, `Q1_0` SB8/popcount, `TQ1_0`/`TQ2_0` multi-subgroup, `GET_ROWS` `Q1_0` SB8 fix, and `L6695` Honeykrisp dispatch consolidation active:
@@ -138,7 +138,7 @@ All measurements below were captured live on **Apple M1 Pro (`G13S C0`, Mesa Hon
   - `Q4_K` & `Q5_K` (`nr=1, mult=4` occupancy fix): **`100%` PASS**.
 
 ### 7.2 Quant Roofline Shootout (`MUL_MAT m=4096, n=1, k=14336`, `Vulkan0`)
-| Quant / Kernel | Sandrune (`b181265`) | Stock OFF | Speedup / Verdict |
+| Quant / Kernel | SandRunes (`b181265`) | Stock OFF | Speedup / Verdict |
 |---|---:|---:|---|
 | **`q1_0` Popcount B=4** | **`116.14 us` (`1.01 TFLOPS`)** | `667.32 us` (`176.0 GFLOPS`) | **`5.75×` faster** (memory/L2-bound) |
 | **`q1_0` Popcount B=6** | **`120.43 us` (`975.2 GFLOPS`)** | `667.32 us` (`176.0 GFLOPS`) | **`5.54×` faster** |
@@ -154,12 +154,12 @@ All measurements below were captured live on **Apple M1 Pro (`G13S C0`, Mesa Hon
 1. **Zero-Bounce UMA (`posix_fadvise(POSIX_FADV_DONTNEED)` in `llama-model-loader.cpp`):**
    - Instrument: Linux `mincore()` on `~/models/lfm3/LFM3-Omni-2B-GGUF/LFM3-Omni-2B-Q4_K_M.gguf` (`1,048.7 MiB`, `67,117` 16K pages) after `llama-cli` default `mmap` load.
    - **Stock (`SANDRUNE_DISABLE_UMA_FADVISE=1`):** `7,401 / 67,117` pages (`115.6 MiB`) left pinned in Linux page cache (`819.0 MiB` on `llama-bench`).
-   - **Sandrune (default ON):** **`0 / 67,117` pages (`0.0 MiB / 1,048.7 MiB`)** — 100% duplicate page-cache elimination.
+   - **SandRunes (default ON):** **`0 / 67,117` pages (`0.0 MiB / 1,048.7 MiB`)** — 100% duplicate page-cache elimination.
 2. **Persistent Disk `VkPipelineCache` (`~/.cache/sandrune/vk_pipeline_cache_*.bin`):**
    - Eager flush in `ggml_backend_vk_free()` verified on disk: **`389 KiB`** after `test-backend-ops` (`936 ms` cold → `867 ms` warm), **`912 KiB`** after `llama-bench` on `LFM3-Omni-2B`.
 3. **`VK_KHR_push_descriptor` & `SANDRUNE_PROF=1`:**
    - Auto-enabled on Honeykrisp (`4,943/4,943` clean); `SANDRUNE_PROF=1` directly diagnosed `background server` concurrent GPU queue contention (`8.3 ms` inter-op stalls when a concurrent client was streaming simultaneously).
-4. **Sandrune CLI, TUI & Omarchy Control Plane (`tools/sandrune/sandrune`, `tools/sandrune/sandrune-tui`):**
+4. **SandRunes CLI, TUI & Omarchy Control Plane (`tools/sandrune/sandrune`, `tools/sandrune/sandrune-tui`):**
    - **Shipped subcommands:** `sandrune doctor [--coopmat]`, `sandrune models [dir]`, `sandrune advise <model>`, `sandrune waybar`, `sandrune bench [--compare-stock] [--coopmat]`, `sandrune prof [--coopmat]`, `sandrune serve [--profile auto|ac|battery --moe-k N --loop PATH --loop-passes T --engram PATH --mmproj PATH --kv-type TYPE --coopmat --dry-run|--start]` (uses `--load-mode dio` + dynamic cgroup `MemoryHigh`/`MemoryMax`/`MemorySwapMax`), and `sandrune preload [--coopmat] -- <cmd>`.
    - **Shipped Omarchy UI & Packaging:** `tools/sandrune/sandrune-tui` (`--once` headless snapshot + interactive curses UI), `tools/sandrune/omarchy/{waybar-sandrune.jsonc,waybar-sandrune.css,hyprland-sandrune.conf,PKGBUILD}`, and `tools/sandrune/recipes/*.toml`.
    - **Planned v1.0 roadmap (not yet in `tools/sandrune/sandrune`):** `sandrune pull`, `sandrune run`, `sandrune convert`, and OS-level CPU governor / heatpipe-wattage capping.
@@ -175,19 +175,19 @@ All measurements below were captured live on **Apple M1 Pro (`G13S C0`, Mesa Hon
 - **Unified architecture base:** 185 architectures compiled in (including `MiniCPM5_MOE`, `LFM3`, `Qwen3.5/3.8`, `Gemma4`, `Kokoro`, `Moshi`, `Zonos3`, `KLOP v2`, `Engram v2`).
 
 ### 7.5 Honest Falsifications & Platform Realities
-1. **T-MAC 4-bit LUT vs Bit-Plane Popcount on Apple AGX:** T-MAC LUT4 works (`75/75` PASS) and beats stock FP32 dequant by `2.27×`, **but** loses to Sandrune's Zero-`pcw` Bit-Plane Popcount (`127.72 us` vs `294.51 us` = `2.31×` slower) because Apple AGX `bitCount()` is 1-cycle register-only whereas LUT4 hits TG-SRAM bank conflicts + barriers. Kept opt-in (`GGML_VK_Q1_0_LUT4=1`), Popcount stays default.
+1. **T-MAC 4-bit LUT vs Bit-Plane Popcount on Apple AGX:** T-MAC LUT4 works (`75/75` PASS) and beats stock FP32 dequant by `2.27×`, **but** loses to SandRunes's Zero-`pcw` Bit-Plane Popcount (`127.72 us` vs `294.51 us` = `2.31×` slower) because Apple AGX `bitCount()` is 1-cycle register-only whereas LUT4 hits TG-SRAM bank conflicts + barriers. Kept opt-in (`GGML_VK_Q1_0_LUT4=1`), Popcount stays default.
 2. **`q4_K` `nr=2, mult=4` over-packing:** Caught empirically (`445.29 us` vs `399.40 us` stock = `-10.3%` regression), fixed immediately to `nr=1, mult=4` (`398.76 us`, beating stock).
 3. **`voxtype 1.3.1` on Omarchy:** Statically linked Rust binary (`ldd` verified) — `LD_LIBRARY_PATH` preload applies to dynamically linked `llama.cpp` / `mtmd` / `whisper.cpp` / `stable-diffusion.cpp` binaries, not static Rust builds.
 4. **Phase 3 Mesa Honeykrisp Driver Status (`docs/sandrune/MESA-HONEYKRISP-COOPMAT-RFC.md`):**
    - **`VK_KHR_cooperative_matrix`** (`8×8×8` native + `16×16×16` tiled via AGX opcode `0x6f`) is **100% userspace Mesa** — complete **13-file (`+543/-5` lines)** RFC patch exported at `docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch`, built and verified live in §8–§9 (with `agx_register_allocate.c` `s < 2` early-kill guard + `agx_pack.c` `pack_assert` overlap/alignment checks; pending `agx_disasm`/`agx_validate`/unit tests/3-commit split + `dEQP-VK.compute.cooperative_matrix.*` CTS for upstream Mesa MR).
-   - **`VK_EXT_external_memory_host`** is **kernel-blocked** in `drm/asahi` (no `DRM_IOCTL_ASAHI_GEM_USERPTR` / Rust `mmu_interval_notifier`), which is why Sandrune's userspace **Zero-Bounce UMA `posix_fadvise` + `--load-mode dio`** is the right production solution today.
+   - **`VK_EXT_external_memory_host`** is **kernel-blocked** in `drm/asahi` (no `DRM_IOCTL_ASAHI_GEM_USERPTR` / Rust `mmu_interval_notifier`), which is why SandRunes's userspace **Zero-Bounce UMA `posix_fadvise` + `--load-mode dio`** is the right production solution today.
 
 
 ---
 
-## 8. Live Hardware Receipts: Mesa AGX `0x6f` Matrix Cores + Sandrune `v0.4` MoE Batching & Tile Selection (`3c11970c`)
+## 8. Live Hardware Receipts: Mesa AGX `0x6f` Matrix Cores + SandRunes `v0.4` MoE Batching & Tile Selection (`3c11970c`)
 
-All measurements below were captured live on **Apple M1 Pro (`G13S C0`, Asahi Linux `7.2.12`)** using our isolated Mesa 27.0 Honeykrisp `VK_KHR_cooperative_matrix` ICD (`~/.local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json`, `HK_ENABLE_COOPMAT=1`, zero modification to system `/usr` Mesa) + Sandrune `v0.4` (`3c11970c`), even while sharing the single AGX GPU queue 50/50 with live `background server` (`MiniCPM5-15B` `concurrent background benchmark`).
+All measurements below were captured live on **Apple M1 Pro (`G13S C0`, Asahi Linux `7.2.12`)** using our isolated Mesa 27.0 Honeykrisp `VK_KHR_cooperative_matrix` ICD (`~/.local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json`, `HK_ENABLE_COOPMAT=1`, zero modification to system `/usr` Mesa) + SandRunes `v0.4` (`3c11970c`), even while sharing the single AGX GPU queue 50/50 with live `background server` (`MiniCPM5-15B` `concurrent background benchmark`).
 
 ### 8.1 Apple AGX `0x6f` Hardware Matrix Cores (`VK_KHR_cooperative_matrix`) — LIVE & VERIFIED ON LINUX
 - **Patch (`docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch`):** `13` files, `+543/-5` lines on Mesa `main` (`617/617` green in Debian Trixie ARM64 Docker):
@@ -216,7 +216,7 @@ All measurements below were captured live on **Apple M1 Pro (`G13S C0`, Asahi Li
     - `pp512`: `1,272.21 t/s` → **`2,287.74 t/s` (`+79.8%` / `1.80×`!)**
     - `pp2048`: `1,106.78 t/s` → **`1,621.27 t/s` (`+46.5%` / `1.46×`!)**
 
-### 8.2 Sandrune `v0.4` MoE `MUL_MAT_ID` Batching & Tile Selection (`3c11970c`, `q4_K`)
+### 8.2 SandRunes `v0.4` MoE `MUL_MAT_ID` Batching & Tile Selection (`3c11970c`, `q4_K`)
 - **Fixes shipped:**
   1. Auto-enabled `MMID_BATCH` (`group_experts_small`) on Honeykrisp (`114/114` PASS, opt-out `GGML_VK_DISABLE_MMID_BATCH=1`).
   2. Fixed MoE tile selection in `ggml_vk_mul_mat_id_q_f16`: pass avg tokens/expert `tpe = ceil(nei0 * nei1 / n_as)` instead of raw `nei1` (stops launching `bn=64/128` tiles for `8`-token experts).
@@ -245,7 +245,7 @@ All final checks below reflect the converged `v0.4.0` (`HEAD = 3ffd14c6`) C++/GL
 Executed via `uv run --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py` — **8/8 suites PASS (`0` counterexamples):**
 1. **Z3 Theorem 1.1:** `hk_nir_lower_cooperative_matrix.c` 32-lane → `8×8` tile mapping (`qid = lane >> 2`, `row = (qid & 4) | ((lane >> 1) & 3)`, `col0 = ((qid & 2) << 1) | ((lane & 1) << 1)`, `col1 = col0 + 1`) is a total bijection (`64/64` unique coords, even `col0`, coalesced row-major `vec2` addresses for strides `8..65536`).
 2. **Z3 Theorem 1.2:** `agx_pack.c` 64-bit `0x6f` encoder has `0` pairwise bitfield collisions and exact round-trip decode across all `256` registers.
-3. **Z3 Theorem 1.3:** Sandrune `Q1_0` Two's-Complement Zero-`pcw` Bit-Plane Popcount identity holds exact `∀ N ∈ ℕ` (`0` algebraic error).
+3. **Z3 Theorem 1.3:** SandRunes `Q1_0` Two's-Complement Zero-`pcw` Bit-Plane Popcount identity holds exact `∀ N ∈ ℕ` (`0` algebraic error).
 4. **Z3 Theorem 1.4:** `agx_register_allocate.c` `s < 2` early-kill guard proves `D` never overlaps `A` or `B` while preserving in-place accumulation `D == C`.
 5. **Z3 Theorem 1.5:** `sandrune serve` cgroup math satisfies `1 <= MemoryHigh < MemoryMax < MemTotal` across all `3..1024` GiB hosts.
 6. **Model Check 2.1 (Abstract BFS model):** Mutex-serialized `VkPipelineCache` `.tmp.<pid>.<seq>` + `rename()` + post-rename `dirty=false` protocol verified across `55` reachable states, `90` interleavings, and `55` concurrent reader observations (`0` torn reads, `0` double-writes, `0` orphan `.tmp` leaks in clean error exits; excludes `SIGKILL`/`fsync`).
@@ -261,7 +261,7 @@ Executed via `uv run --with z3-solver --with hypothesis --with sympy python3 too
 
 ---
 
-## 10. Live Hardware Receipts — Sandrune `v0.5.0` (2026-12-10 / 2026-12-11)
+## 10. Live Hardware Receipts — SandRunes `v0.5.0` (2026-12-10 / 2026-12-11)
 
 All measurements below were captured contention-free (`SLOT_BUSY=False` start & end) on **Apple MacBook Pro 14" M1 Pro (`G13S C0`, `15.3 GiB` UMA, Asahi / Omarchy Linux `7.2.12`, stock `Mesa 26.3.1` vs separate-prefix `Mesa 27.0-dev` `HK_ENABLE_COOPMAT=1`)**:
 
@@ -328,11 +328,11 @@ All measurements below were captured contention-free (`SLOT_BUSY=False` start & 
 
 ---
 
-## 11. Roadmap — Sandrune `v0.6`: Next Parity Targets
+## 11. Roadmap — SandRunes `v0.6`: Next Parity Targets
 
-- **Brand lock:** `Sandrune` / `sandrune` (clean spelling, no l33t; official Sphene x Fulgurite Elder Futhark icon at `assets/branding/`).
+- **Brand lock:** `SandRunes` (CLI/TUI: `sandrune` / `sandrunes`, `sandrune-tui` / `sandrunes-tui`; clean spelling, no l33t; official Sphene x Fulgurite Elder Futhark icon at `assets/branding/`).
 - **Remaining `v0.6` engineering targets:**
-  1. **Same-Machine macOS Metal vs Sandrune Benchmark Receipt:** Paired `llama-bench` shootout on identical M1 Pro hardware so any Metal parity/win claim carries direct empirical evidence.
+  1. **Same-Machine macOS Metal vs SandRunes Benchmark Receipt:** Paired `llama-bench` shootout on identical M1 Pro hardware so any Metal parity/win claim carries direct empirical evidence.
   2. **Khronos Vulkan CTS (`dEQP-VK.compute.cooperative_matrix.*`):** Full conformance pass + `F32*F32+F32` hardware validation ahead of upstream Mesa submission.
   3. **Extend Zero-Spill Decode & Metal-Style Fusions:** Port sequential-row `nr=2` / packed loads to `IQ4_XS` / `IQ4_NL` / `Q2_K`, plus `MUL_MAT + ADD` and `MOE_REDUCE` graph fusions.
   4. **Long-Context FlashAttention (`16k–64k`):** Profile `fa_split_k` and `Bc`/`Br` tile shapes on AGX `32 KiB` TG-SRAM without triggering register spills.

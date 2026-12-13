@@ -1,8 +1,8 @@
-# Sandrune Engineering Docs Hub — Apple Silicon Linux AI Inference (Asahi / Omarchy / Mesa Honeykrisp)
+# SandRunes Engineering Docs Hub — Apple Silicon Linux AI Inference (Asahi / Omarchy / Mesa Honeykrisp)
 
-Canonical documentation, driver RFC patches, formal verification proofs, CLI/TUI control plane, and Omarchy desktop integration for **Sandrune** (`v0.6.0`) across Apple Silicon (`M1`–`M4`) Linux, NVIDIA, AMD RADV, and Intel ANV Vulkan.
+Canonical documentation, driver RFC patches, formal verification proofs, CLI/TUI control plane, and Omarchy desktop integration for **SandRunes** (`v0.6.0`) across Apple Silicon (`M1`–`M4`) Linux, NVIDIA, AMD RADV, and Intel ANV Vulkan.
 
-> **Agent-First Manifest:** See [`docs/sandrune/llms.txt`](llms.txt) for an `llmstxt.org`-formatted index of every Sandrune document, patch, script, and recipe.
+> **Agent-First Manifest:** See [`docs/sandrune/llms.txt`](llms.txt) for an `llmstxt.org`-formatted index of every SandRunes document, patch, script, and recipe.
 
 ---
 
@@ -12,23 +12,23 @@ Canonical documentation, driver RFC patches, formal verification proofs, CLI/TUI
 | :--- | :--- | :--- |
 | **How do I enable AGX `0x6f` matrix cores?** | [`MESA-HONEYKRISP-COOPMAT-RFC.md`](MESA-HONEYKRISP-COOPMAT-RFC.md), [`mesa-honeykrisp-coopmat-rfc.patch`](patches/mesa-honeykrisp-coopmat-rfc.patch) | `HK_ENABLE_COOPMAT=1` + `VK_DRIVER_FILES=~/.local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json`, or `sandrune bench --coopmat <model>` / `sandrune serve --coopmat ...` |
 | **Where are the Z3, Model-Check, SymPy & Hypothesis proofs?** | [`tools/sandrune/verify_formal.py`](../../tools/sandrune/verify_formal.py) | `uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py` |
-| **How do I add Sandrune to Omarchy Waybar & Hyprland?** | [`waybar-sandrune.jsonc`](../../tools/sandrune/omarchy/waybar-sandrune.jsonc), [`waybar-sandrune.css`](../../tools/sandrune/omarchy/waybar-sandrune.css), [`hyprland-sandrune.conf`](../../tools/sandrune/omarchy/hyprland-sandrune.conf) | `sandrune waybar` (Waybar JSON), `Super+Shift+I` or click Waybar module to launch `sandrune-tui` |
-| **How do I open the Sandrune terminal dashboard?** | [`tools/sandrune/sandrune-tui`](../../tools/sandrune/sandrune-tui) | `tools/sandrune/sandrune-tui` (interactive curses) or `tools/sandrune/sandrune-tui --once` (headless snapshot) |
-| **How do I check Vulkan, UMA, cache & thermal health?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune) | `sandrune doctor --coopmat` |
+| **How do I add SandRunes to Omarchy Waybar & Hyprland?** | [`waybar-sandrune.jsonc`](../../tools/sandrune/omarchy/waybar-sandrune.jsonc), [`waybar-sandrune.css`](../../tools/sandrune/omarchy/waybar-sandrune.css), [`hyprland-sandrune.conf`](../../tools/sandrune/omarchy/hyprland-sandrune.conf) | `sandrune waybar` (Waybar JSON), `Super+Shift+I` or click Waybar module to launch `sandrune-tui` |
+| **How do I open the SandRunes terminal dashboard?** | [`tools/sandrune/sandrune-tui`](../../tools/sandrune/sandrune-tui) | `tools/sandrune/sandrune-tui` (interactive curses) or `tools/sandrune/sandrune-tui --once` (headless snapshot; alias: `sandrunes-tui`) |
+| **How do I check Vulkan, UMA, cache & thermal health?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune) | `sandrune doctor --coopmat` (or `sandrunes doctor --coopmat`) |
 | **How do I inventory local models & pick `--moe-k` / `--loop` / `--engram`?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune), [`recipes/README.md`](../../tools/sandrune/recipes/README.md) | `sandrune models` and `sandrune advise <model.gguf>` |
 | **How do I serve a model safely inside 15–16 GiB UMA?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune), [`16gb-mac-coding-moe.toml`](../../tools/sandrune/recipes/16gb-mac-coding-moe.toml) | `sandrune serve <model.gguf> --alias <name> --coopmat --dry-run` (or `--start`) |
-| **How do I benchmark Sandrune vs stock Vulkan + measure watts & BW%?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune) | `sandrune bench <model.gguf> --coopmat --compare-stock` |
+| **How do I benchmark SandRunes vs stock Vulkan + measure watts & BW%?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune) | `sandrune bench <model.gguf> --coopmat --compare-stock` |
 | **How do I profile AGX registers, spills & GPU timestamps?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune) | `sandrune prof <model.gguf> --coopmat` (`SANDRUNE_PROF=1`) |
-| **How do I accelerate `whisper.cpp` / `sd.cpp` with Sandrune?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune) | `sandrune preload [--coopmat] -- <command> [args...]` |
-| **How do I package Sandrune on Arch / Omarchy ARM64?** | [`tools/sandrune/omarchy/PKGBUILD`](../../tools/sandrune/omarchy/PKGBUILD) | `makepkg -si` inside [`tools/sandrune/omarchy/`](../../tools/sandrune/omarchy) |
+| **How do I accelerate `whisper.cpp` / `sd.cpp` with SandRunes?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune) | `sandrune preload [--coopmat] -- <command> [args...]` |
+| **How do I package SandRunes on Arch / Omarchy ARM64?** | [`tools/sandrune/omarchy/PKGBUILD`](../../tools/sandrune/omarchy/PKGBUILD) | `makepkg -si` inside [`tools/sandrune/omarchy/`](../../tools/sandrune/omarchy) |
 | **Where are the live M1 Pro benchmarks & Multi-Pass Audit receipts?** | [`MAC-PARITY-BLUEPRINT.md`](MAC-PARITY-BLUEPRINT.md) | See §7–§9 (`v0.4` receipts & audit) and §10 (`v0.5` receipts); `v0.6.0` summary in `README.md` §6 (`14 / 14` verification/fuzz checks) |
-| **Where is the Sandrune C++/GLSL Vulkan backend source?** | [`ggml-vulkan.cpp`](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp) | Repo root (`v0.6.0`) |
+| **Where is the SandRunes C++/GLSL Vulkan backend source?** | [`ggml-vulkan.cpp`](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp) | Repo root (`v0.6.0`) |
 
 ---
 
 ## Core Architecture & Engineering Documents
 
-- **[Sandrune Master Blueprint (`MAC-PARITY-BLUEPRINT.md`)](MAC-PARITY-BLUEPRINT.md)** — Full Apple Silicon (`M1`–`M4`) hardware inventory, Tier 1–2 optimization levers, model compatibility matrix, phased roadmap, live M1 Pro receipts (`§7`–`§10`), and Formal Verification, End-to-End QA & Multi-Pass Audit Sign-Off.
+- **[SandRunes Master Blueprint (`MAC-PARITY-BLUEPRINT.md`)](MAC-PARITY-BLUEPRINT.md)** — Full Apple Silicon (`M1`–`M4`) hardware inventory, Tier 1–2 optimization levers, model compatibility matrix, phased roadmap, live M1 Pro receipts (`§7`–`§10`), and Formal Verification, End-to-End QA & Multi-Pass Audit Sign-Off.
 - **[Mesa Honeykrisp `VK_KHR_cooperative_matrix` RFC (`MESA-HONEYKRISP-COOPMAT-RFC.md`)](MESA-HONEYKRISP-COOPMAT-RFC.md)** — Exact AGX `0x6f` hardware matrix architecture, Z3-proven 32-lane → `8×8` bijection, 13-file (`+543/-5` lines) Mesa patch breakdown, local build instructions without touching `/usr` Mesa, upstream MR checklist, and `drm/asahi` `VK_EXT_external_memory_host` / Zero-Bounce UMA analysis.
 - **[Mesa Honeykrisp `0x6f` Patch (`mesa-honeykrisp-coopmat-rfc.patch`)](patches/mesa-honeykrisp-coopmat-rfc.patch)** — Complete 13-file (`+543/-5` lines) patch against Mesa `main` (`a2ca0ac`) implementing `VK_KHR_cooperative_matrix` (`8×8×8` & `16×16×16` for `F16×F16+F16->F16`, `F16×F16+F32->F32`, `F32×F32+F32->F32`) behind `HK_ENABLE_COOPMAT=1`.
 
@@ -36,8 +36,8 @@ Canonical documentation, driver RFC patches, formal verification proofs, CLI/TUI
 
 ## CLI, TUI, Formal Verification & Omarchy Integration
 
-- **[`tools/sandrune/sandrune`](../../tools/sandrune/sandrune)** — Multi-GPU cross-platform control-plane CLI exposing `doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve` (with `--device`, `--moe-k`, `--moe-k-schedule`, `--loop`, `--loop-passes`, `--loop-repulsion-beta`, `--engram`, `--mmproj`, `--kv-type`, `--profile auto|ac|battery`, `--coopmat`, live VRAM/GTT pre-flight warnings, systemd cgroup limits), and `preload`. *(Planned v1.0 roadmap items not yet in `sandrune`: `pull`, `run`, `convert`, OS governor/wattage capping.)*
-- **[`tools/sandrune/sandrune-tui`](../../tools/sandrune/sandrune-tui)** — Pure-stdlib `curses` dashboard inheriting the Omarchy 16-color terminal palette, with `0x6f`/`CM` status badge, memory bar, vendor-agnostic `hwmon`/`nvidia-smi` watts/fans, active LLM systemd units, model inventory (`j`/`k` + `a` advise + `d` doctor + `r` refresh), and `--once` headless snapshot mode.
+- **[`tools/sandrune/sandrune`](../../tools/sandrune/sandrune)** — Multi-GPU cross-platform control-plane CLI (also aliased as `sandrunes`) exposing `doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve` (with `--device`, `--moe-k`, `--moe-k-schedule`, `--loop`, `--loop-passes`, `--loop-repulsion-beta`, `--engram`, `--mmproj`, `--kv-type`, `--profile auto|ac|battery`, `--coopmat`, live VRAM/GTT pre-flight warnings, systemd cgroup limits), and `preload`. *(Planned v1.0 roadmap items not yet in `sandrune`: `pull`, `run`, `convert`, OS governor/wattage capping.)*
+- **[`tools/sandrune/sandrune-tui`](../../tools/sandrune/sandrune-tui)** — Pure-stdlib `curses` dashboard (also aliased as `sandrunes-tui`) inheriting the Omarchy 16-color terminal palette, with `0x6f`/`CM` status badge, memory bar, vendor-agnostic `hwmon`/`nvidia-smi` watts/fans, active LLM systemd units, model inventory (`j`/`k` + `a` advise + `d` doctor + `r` refresh), and `--once` headless snapshot mode.
 - **[`tools/sandrune/verify_formal.py`](../../tools/sandrune/verify_formal.py)** — 14-part verification & fuzz suite (`Z3` Models `1.1`–`1.10`, explicit-state BFS `VkPipelineCache` model check `2.1`, `SymPy` `3.1`–`3.2`, and `Hypothesis` `4.1` 2,500-case CLI fuzzer).
 - **[`tools/sandrune/omarchy/`](../../tools/sandrune/omarchy)** — Drop-in Omarchy desktop files: [`waybar-sandrune.jsonc`](../../tools/sandrune/omarchy/waybar-sandrune.jsonc), [`waybar-sandrune.css`](../../tools/sandrune/omarchy/waybar-sandrune.css), [`hyprland-sandrune.conf`](../../tools/sandrune/omarchy/hyprland-sandrune.conf), and Arch/Omarchy [`PKGBUILD`](../../tools/sandrune/omarchy/PKGBUILD).
 - **[`tools/sandrune/recipes/`](../../tools/sandrune/recipes/README.md)** — Declarative 16 GiB Mac TOML recipes: [`16gb-mac-coding-moe.toml`](../../tools/sandrune/recipes/16gb-mac-coding-moe.toml), [`16gb-mac-1bit-27b.toml`](../../tools/sandrune/recipes/16gb-mac-1bit-27b.toml), and [`16gb-mac-longctx-64k.toml`](../../tools/sandrune/recipes/16gb-mac-longctx-64k.toml).

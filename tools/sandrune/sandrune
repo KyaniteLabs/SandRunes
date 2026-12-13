@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Sandrune CLI — Apple Silicon Linux (Omarchy / Asahi / Mesa Honeykrisp) Inference Control Plane.
+SandRunes CLI — Apple Silicon Linux (Omarchy / Asahi / Mesa Honeykrisp) Inference Control Plane.
 
-Subcommands:
+Subcommands (aliases: sandrune, sandrunes):
   sandrune doctor [--coopmat]         Hardware, Honeykrisp Vulkan, UMA, thermal & cache diagnostics
   sandrune models [dir]               Inventory local GGUF/kloop/keng/mmproj models with UMA fit verdict
   sandrune advise <model>             Inspect GGUF metadata + Mac UMA/BW -> quant, MoE k, loop & KV advice
@@ -10,7 +10,7 @@ Subcommands:
   sandrune bench <model> [opts]       Run llama-bench with live macsmc_hwmon watts + DRAM BW efficiency
   sandrune prof  <model> [opts]       Run SANDRUNE_PROF=1 (concurrent GPU timestamps + AGX reg/spill stats)
   sandrune serve <model> [opts]       Generate/start cgroup-safe systemd user unit (AC/battery + MoE k/loop)
-  sandrune preload [--coopmat] -- cmd Run any GGML app (whisper.cpp, sd.cpp, etc.) on Sandrune
+  sandrune preload [--coopmat] -- cmd Run any GGML app (whisper.cpp, sd.cpp, etc.) on SandRunes
 """
 
 import argparse
@@ -270,7 +270,7 @@ def find_sandrune_bin(binary: str = "llama-bench") -> Path:
         target = p / binary
         if target.is_file() and os.access(target, os.X_OK):
             return p.resolve()
-    raise SystemExit(f"ERROR: Sandrune executable '{binary}' not found. Set SANDRUNE_BIN_DIR or build Sandrune.")
+    raise SystemExit(f"ERROR: SandRunes executable '{binary}' not found. Set SANDRUNE_BIN_DIR or build SandRunes.")
 
 
 def read_text(path: str) -> str:
@@ -946,12 +946,12 @@ def cmd_doctor(args):
         except OSError as exc:
             print(f"Cache Warning   : broken cache entry {c}: {exc}", file=sys.stderr)
 
-    print("=== SANDRUNE HARDWARE & STACK DOCTOR ===")
+    print("=== SANDRUNES HARDWARE & STACK DOCTOR ===")
     try:
         bdir = find_sandrune_bin("llama-bench")
-        print(f"Sandrune Binaries : {bdir}")
+        print(f"SandRunes Binaries: {bdir}")
     except SystemExit as e:
-        print(f"Sandrune Binaries : MISSING ({e})")
+        print(f"SandRunes Binaries: MISSING ({e})")
     if vk["error"]:
         print(f"Vulkan Warning  : {vk['error']}")
     peak_bw = detect_peak_bw(vk["device"])
@@ -1258,7 +1258,7 @@ def cmd_advise(args):
     else:
         fit = "OOM_RISK"
 
-    print("=== SANDRUNE HARDWARE-AWARE MODEL ADVISOR ===")
+    print("=== SANDRUNES HARDWARE-AWARE MODEL ADVISOR ===")
     print(f"Model        : {model_path.name} ({model_gb:.2f} GiB" + (f", {n_shards}/{exp_shards} shards)" if exp_shards > 1 else ")"))
     print(f"Architecture : {arch} | layers={n_layers or '?'} | max_ctx={ctx_max or '?'} | MoE={f'{n_exp} experts (k={k_used})' if n_exp > 1 else 'dense'}")
     print(f"Memory Fit   : {fit} (safe budget ~{safe_budget:.1f} GiB on {mem_desc})")
@@ -1291,7 +1291,7 @@ def cmd_advise(args):
         print(f"  [WIDTH] Sparse MoE detected ({n_exp} experts, default k={k_used}) -> test `--moe-k {hi_k}` (or `--moe-k-schedule` on MiniCPM5) for higher accuracy with zero extra RAM.")
     siblings = list(model_path.parent.glob("*.kloop")) + list(model_path.parent.glob("*.keng"))
     if siblings:
-        print(f"  [DEPTH] Found local Sandrune adapters: {', '.join(s.name for s in siblings[:4])} -> attach with `--loop` / `--engram`.")
+        print(f"  [DEPTH] Found local SandRunes adapters: {', '.join(s.name for s in siblings[:4])} -> attach with `--loop` / `--engram`.")
     else:
         print("  [DEPTH] Supports zero-extra-VRAM `.kloop` v2 depth escalation (T=1 -> T=2) and CPU-resident Q8 `.keng` Engram v2 memory.")
 
@@ -1313,7 +1313,7 @@ def cmd_waybar(args):
     hp_tt = f"{smc['heatpipe_w']:.1f}W" if smc["heatpipe_w"] is not None else "n/a"
     vram_line = f"\nGPU Free : {vram_guard['free_gib']:.2f} / {vram_guard['total_gib']:.2f} GiB" if vram_guard["free_gib"] is not None else ""
     tooltip = (
-        f"Sandrune Vulkan ({tag})\n"
+        f"SandRunes Vulkan ({tag})\n"
         f"Services : {', '.join(active_units) if active_units else 'none'}\n"
         f"RAM Free : {mem['available']:.2f} / {mem['total']:.2f} GiB{vram_line}\n"
         f"Power    : sys={sys_s} | gpu/hp={hp_tt} | fans={smc['fan_rpms']}"
@@ -1789,7 +1789,7 @@ def cmd_serve(args):
     gpu_raw = vk["device"] if vk["device"] != "unknown" else "Vulkan"
     gpu_desc = re.sub(r"[\x00-\x1f\x7f]+", " ", gpu_raw).strip().replace("%", "%%")
     unit_text = f"""[Unit]
-Description=Sandrune ({args.alias}, profile={profile}) on {gpu_desc} (:{args.port})
+Description=SandRunes ({args.alias}, profile={profile}) on {gpu_desc} (:{args.port})
 After=network-online.target
 
 [Service]
@@ -1850,7 +1850,7 @@ def cmd_preload(args):
         bdir = find_sandrune_bin("llama-bench")
     env = sandrune_env(bdir, coopmat=args.coopmat, add_preload=True)
     if not env.get(preload_env):
-        print(f"WARNING: no shared Sandrune library found in {bdir}; running without {preload_env}", file=sys.stderr)
+        print(f"WARNING: no shared SandRunes library found in {bdir}; running without {preload_env}", file=sys.stderr)
     try:
         os.execvpe(cmd[0], cmd, env)
     except OSError as exc:
@@ -1858,11 +1858,16 @@ def cmd_preload(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="sandrune")
+    invoked = Path(sys.argv[0]).name if sys.argv else "sandrune"
+    prog_name = invoked if invoked in ("sandrune", "sandrunes") else "sandrune"
+    ap = argparse.ArgumentParser(
+        prog=prog_name,
+        description="SandRunes - Apple Silicon Linux (Omarchy / Asahi / Mesa Honeykrisp) Inference Control Plane (CLI: sandrune / sandrunes)",
+    )
     sub = ap.add_subparsers(dest="subcmd", required=True)
 
     pd = sub.add_parser("doctor")
-    pd.add_argument("--coopmat", action="store_true", help="Inspect Vulkan capabilities through Sandrune Mesa AGX 0x6f ICD")
+    pd.add_argument("--coopmat", action="store_true", help="Inspect Vulkan capabilities through SandRunes Mesa AGX 0x6f ICD")
     pd.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0, CPU)")
     pd.set_defaults(fn=cmd_doctor)
 
@@ -1891,7 +1896,7 @@ def main():
     pb.add_argument("--ab-pairs", type=int, default=2, help="Number of randomized paired rounds when using --ablate/--baseline-bin")
     pb.add_argument("--seed", type=int, default=42, help="RNG seed for randomized arm ordering in paired ablation")
     pb.add_argument("--no-cache", action="store_true", help="Disable VK/Mesa shader caches and force SANDRUNE_PROF=0")
-    pb.add_argument("--coopmat", action="store_true", help="Enable Sandrune Mesa Honeykrisp AGX 0x6f matrix cores")
+    pb.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
     pb.set_defaults(fn=cmd_bench)
 
     pp = sub.add_parser("prof")
@@ -1920,14 +1925,14 @@ def main():
     ps.add_argument("--loop-repulsion-beta", type=float, default=None, help="Cumulative cross-pass MoE expert repulsion beta (MINICPM5_LOOP_REPULSION_BETA)")
     ps.add_argument("--engram", default=None, help="Attach zero-VRAM CPU-resident .keng Engram v2 table")
     ps.add_argument("--profile", choices=["auto", "ac", "battery"], default="auto")
-    ps.add_argument("--coopmat", action="store_true", help="Enable Sandrune Mesa Honeykrisp AGX 0x6f matrix cores")
+    ps.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
     ps.add_argument("--force", action="store_true", help="Overwrite existing unit without creating .bak")
     ps.add_argument("--dry-run", action="store_true")
     ps.add_argument("--start", action="store_true")
     ps.set_defaults(fn=cmd_serve)
 
     pl = sub.add_parser("preload")
-    pl.add_argument("--coopmat", action="store_true", help="Enable Sandrune Mesa Honeykrisp AGX 0x6f matrix cores")
+    pl.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
     pl.add_argument("cmd", nargs=argparse.REMAINDER)
     pl.set_defaults(fn=cmd_preload)
 
