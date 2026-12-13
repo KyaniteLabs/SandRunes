@@ -41,7 +41,6 @@ from typing import Any, Sequence
 DEFAULT_VOCAB_LIMITS = (4096, 8192, 16384, 32768, 49152)
 DEFAULT_TEMPERATURES = (1.0, 0.7)
 QWEN4_LOGIT_BIAS = 1000.0
-ASTRA_ACCEPT_PP_BAR = 0.05  # +5.0 percentage points rejection-sampling acceptance
 ASTRA_TOKENS_REL_BAR = 0.10  # +10.0% relative expected accepted draft tokens
 
 
@@ -50,14 +49,71 @@ ASTRA_TOKENS_REL_BAR = 0.10  # +10.0% relative expected accepted draft tokens
 # =============================================================================
 
 
+def serialize_json_strict(payload: Any) -> str:
+    """Serialize payload as strict RFC 8259 JSON, rejecting NaN and Inf."""
+    return json.dumps(payload, indent=2, allow_nan=False)
+
+
+def _validate_prob_pair(
+    p: Sequence[float],
+    q: Sequence[float],
+) -> tuple[list[float], list[float]]:
+    """Validate paired discrete distributions: non-empty, equal-length, finite, non-negative."""
+    if len(p) != len(q):
+        raise ValueError(f"length mismatch: {len(p)} vs {len(q)}")
+    if len(p) == 0:
+        raise ValueError("distributions must be non-empty")
+    p_out: list[float] = []
+    q_out: list[float] = []
+    for idx, (pi, qi) in enumerate(zip(p, q)):
+        pf = float(pi)
+        qf = float(qi)
+        if not math.isfinite(pf) or pf < 0.0:
+            raise ValueError(f"p[{idx}] must be finite and >= 0, got {pi}")
+        if not math.isfinite(qf) or qf < 0.0:
+            raise ValueError(f"q[{idx}] must be finite and >= 0, got {qi}")
+        p_out.append(pf)
+        q_out.append(qf)
+    return p_out, q_out
+
+
+def validate_tvd_accept_identity(
+    tvd: float,
+    accept_prob: float,
+    tol: float = 1e-9,
+    label: str = "",
+) -> None:
+    """Fail closed (ValueError) if D_TV(p, q) + accept(p, q) != 1.0 or out of [0, 1]."""
+    prefix = f"{label}: " if label else ""
+    tvd_f = float(tvd)
+    acc_f = float(accept_prob)
+    if not (math.isfinite(tvd_f) and math.isfinite(acc_f)):
+        raise ValueError(f"{prefix}non-finite metrics tvd={tvd}, accept_prob={accept_prob}")
+    if tvd_f < -tol or tvd_f > 1.0 + tol:
+        raise ValueError(f"{prefix}tvd out of [0, 1]: {tvd_f}")
+    if acc_f < -tol or acc_f > 1.0 + tol:
+        raise ValueError(f"{prefix}accept_prob out of [0, 1]: {acc_f}")
+    residual = abs((tvd_f + acc_f) - 1.0)
+    if residual > tol:
+        raise ValueError(
+            f"{prefix}identity violation tvd + accept_prob = {tvd_f + acc_f:.12f} "
+            f"(residual={residual:.3e} > tol={tol:.3e})"
+        )
+
+
 def softmax_1d(logits: Sequence[float], temperature: float = 1.0) -> list[float]:
     """Numerically stable 1D softmax with positive temperature."""
-    if temperature <= 0.0:
-        raise ValueError(f"temperature must be > 0, got {temperature}")
+    if not math.isfinite(temperature) or temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0 and finite, got {temperature}")
     if not logits:
         raise ValueError("logits must be non-empty")
     inv_t = 1.0 / temperature
-    scaled = [float(z) * inv_t for z in logits]
+    scaled: list[float] = []
+    for idx, z in enumerate(logits):
+        zf = float(z)
+        if not math.isfinite(zf):
+            raise ValueError(f"logits[{idx}] must be finite, got {z}")
+        scaled.append(zf * inv_t)
     m = max(scaled)
     exps = [math.exp(z - m) for z in scaled]
     denom = sum(exps)
@@ -75,6 +131,8 @@ def apply_qwen4_vocab_limit_logits(
     Replicate src/models/qwen4exp.cpp lines 687-697:
       if (0 < M < V): slice [0..M-1], add +1000.0f bias, zero-pad [M..V-1].
     """
+    if not logits:
+        raise ValueError("logits must be non-empty")
     vocab_size = len(logits)
     if vocab_limit <= 0 or vocab_limit >= vocab_size:
         return [float(x) for x in logits]
@@ -83,38 +141,67 @@ def apply_qwen4_vocab_limit_logits(
     return active + tail
 
 
+def apply_qwen4_vocab_limit_logits_torch(
+    logits_act: Any,
+    vocab_size: int,
+    bias: float = QWEN4_LOGIT_BIAS,
+) -> Any:
+    """
+    Replicate src/models/qwen4exp.cpp lines 687-697 in PyTorch float64:
+      if (0 < M < V): add +bias on [0..M-1], zero-pad [M..V-1].
+    """
+    import torch
+
+    if vocab_size <= 0:
+        raise ValueError(f"vocab_size must be > 0, got {vocab_size}")
+    logits_f64 = logits_act.detach().to(torch.float64)
+    active_v = int(logits_f64.shape[-1])
+    if active_v <= 0:
+        raise ValueError(f"active vocab width must be > 0, got {active_v}")
+    if active_v >= vocab_size:
+        return logits_f64
+    full = torch.zeros((*logits_f64.shape[:-1], vocab_size), dtype=torch.float64, device=logits_f64.device)
+    full[..., :active_v] = logits_f64 + float(bias)
+    return full
+
+
 def exact_tvd(p: Sequence[float], q: Sequence[float]) -> float:
     """Exact Total Variation Distance D_TV(p, q) = 0.5 * sum_i |p_i - q_i|."""
-    if len(p) != len(q):
-        raise ValueError(f"length mismatch: {len(p)} vs {len(q)}")
-    return 0.5 * sum(abs(float(pi) - float(qi)) for pi, qi in zip(p, q))
+    p_vals, q_vals = _validate_prob_pair(p, q)
+    return 0.5 * sum(abs(pi - qi) for pi, qi in zip(p_vals, q_vals))
 
 
 def speculative_accept_prob(p: Sequence[float], q: Sequence[float]) -> float:
     """Exact speculative rejection-sampling acceptance sum_i min(p_i, q_i) == 1 - D_TV(p, q)."""
-    if len(p) != len(q):
-        raise ValueError(f"length mismatch: {len(p)} vs {len(q)}")
-    return sum(min(float(pi), float(qi)) for pi, qi in zip(p, q))
+    p_vals, q_vals = _validate_prob_pair(p, q)
+    return sum(min(pi, qi) for pi, qi in zip(p_vals, q_vals))
 
 
 def kl_divergence(p: Sequence[float], q: Sequence[float], eps: float = 1e-12) -> float:
     """Forward KL divergence KL(p || q) = sum_i p_i * log(p_i / max(q_i, eps))."""
-    if len(p) != len(q):
-        raise ValueError(f"length mismatch: {len(p)} vs {len(q)}")
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"eps must be finite and > 0, got {eps}")
+    p_vals, q_vals = _validate_prob_pair(p, q)
     total = 0.0
-    for pi, qi in zip(p, q):
-        pf = float(pi)
+    for pf, qi in zip(p_vals, q_vals):
         if pf > 0.0:
-            qf = max(float(qi), eps)
+            qf = max(qi, eps)
             total += pf * math.log(pf / qf)
     return total
 
 
 def cross_entropy_target(q: Sequence[float], target_id: int, eps: float = 1e-12) -> float:
     """Hard-label negative log-likelihood -log(max(q[target_id], eps))."""
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"eps must be finite and > 0, got {eps}")
+    if not q:
+        raise ValueError("q must be non-empty")
     if target_id < 0 or target_id >= len(q):
         raise IndexError(f"target_id {target_id} out of range [0, {len(q)})")
-    return -math.log(max(float(q[target_id]), eps))
+    qt = float(q[target_id])
+    if not math.isfinite(qt) or qt < 0.0:
+        raise ValueError(f"q[{target_id}] must be finite and >= 0, got {q[target_id]}")
+    return -math.log(max(qt, eps))
 
 
 def gemma4_tvd_loss(
@@ -138,10 +225,16 @@ def vocab_subset_metrics(p: Sequence[float], subset_ids: set[int] | Sequence[int
     """
     if not p:
         raise ValueError("p must be non-empty")
+    p_vals: list[float] = []
+    for idx, val in enumerate(p):
+        vf = float(val)
+        if not math.isfinite(vf) or vf < 0.0:
+            raise ValueError(f"p[{idx}] must be finite and >= 0, got {val}")
+        p_vals.append(vf)
     allowed = subset_ids if isinstance(subset_ids, set) else set(subset_ids)
-    mass = sum(float(p[i]) for i in allowed if 0 <= i < len(p))
+    mass = sum(p_vals[i] for i in allowed if 0 <= i < len(p_vals))
     mass = max(0.0, min(1.0, mass))
-    argmax_id = max(range(len(p)), key=lambda i: float(p[i]))
+    argmax_id = max(range(len(p_vals)), key=lambda i: p_vals[i])
     return {
         "subset_mass": mass,
         "excluded_tail_mass": 1.0 - mass,
@@ -188,30 +281,46 @@ def decide_astra_verdict(
 ) -> dict[str, Any]:
     """
     Evaluate Astra's PASS/KILL bar on held-out MTP distillation:
-      PASS if Gemma4_TVD improves over CE_only by >= +5.0 pp rejection-sampling
-      acceptance OR >= +10.0% relative expected accepted draft tokens (evaluated on
-      combined held-out across full vocab and/or restricted vocab arms).
+      PASS iff ALL evaluated arms in part_b_runs improve Gemma4_TVD over CE_only by
+      >= +10.0% relative expected accepted draft tokens (no full-vocab override, no
+      acceptance-pp bypass below +10% relative gain).
       Also classifies whether raw ID prefix QWEN4_MTP_VOCAB_LIMIT is tail-limited vs S_freq.
     """
     arm_verdicts: dict[str, Any] = {}
-    any_pass = False
     all_pass = True
 
     for vocab_key, arm in sorted(part_b_runs.items()):
         ce = arm["CE_only"]["combined"]
         tvd = arm["Gemma4_TVD"]["combined"]
-        accept_diff = float(tvd["accept_prob"]) - float(ce["accept_prob"])
-        ce_toks = max(float(ce["expected_accepted_tokens"]), 1e-12)
-        toks_rel_gain = (float(tvd["expected_accepted_tokens"]) - ce_toks) / ce_toks
-        passed = (accept_diff >= ASTRA_ACCEPT_PP_BAR) or (toks_rel_gain >= ASTRA_TOKENS_REL_BAR)
-        any_pass = any_pass or passed
+        ce_acc = float(ce["accept_prob"])
+        tvd_acc = float(tvd["accept_prob"])
+        ce_toks = float(ce["expected_accepted_tokens"])
+        tvd_toks = float(tvd["expected_accepted_tokens"])
+        for label, val in (
+            ("ce_accept_prob", ce_acc),
+            ("tvd_accept_prob", tvd_acc),
+            ("ce_expected_accepted_tokens", ce_toks),
+            ("tvd_expected_accepted_tokens", tvd_toks),
+        ):
+            if not math.isfinite(val):
+                raise ValueError(f"{vocab_key}: non-finite {label}={val}")
+
+        accept_diff = tvd_acc - ce_acc
+        if ce_toks <= 0.0:
+            toks_rel_gain = 0.0
+            passed = False
+        else:
+            toks_rel_gain = (tvd_toks - ce_toks) / ce_toks
+            passed = (toks_rel_gain >= ASTRA_TOKENS_REL_BAR) or math.isclose(
+                toks_rel_gain, ASTRA_TOKENS_REL_BAR, rel_tol=1e-12, abs_tol=1e-12
+            )
         all_pass = all_pass and passed
         arm_verdicts[vocab_key] = {
             "verdict": "PASS" if passed else "KILL",
             "accept_diff_pp": round(accept_diff * 100.0, 3),
             "expected_tokens_rel_gain_pct": round(toks_rel_gain * 100.0, 3),
-            "ce_accept_prob": round(float(ce["accept_prob"]), 6),
-            "tvd_accept_prob": round(float(tvd["accept_prob"]), 6),
+            "ce_accept_prob": round(ce_acc, 6),
+            "tvd_accept_prob": round(tvd_acc, 6),
         }
 
     tail_limited_info: dict[str, Any] = {}
@@ -234,19 +343,151 @@ def decide_astra_verdict(
                         }
             tail_limited_info[temp_key] = t_gaps
 
-    overall_verdict = "PASS" if all_pass and len(arm_verdicts) > 0 else "KILL"
-    if not all_pass and any_pass and "full" in arm_verdicts and arm_verdicts["full"]["verdict"] == "PASS":
-        overall_verdict = "PASS"
+    overall_verdict = "PASS" if (all_pass and len(arm_verdicts) > 0) else "KILL"
     return {
         "overall_verdict": overall_verdict,
         "all_arms_pass": all_pass and len(arm_verdicts) > 0,
         "criteria": {
-            "accept_pp_bar": ASTRA_ACCEPT_PP_BAR * 100.0,
             "expected_tokens_rel_pct_bar": ASTRA_TOKENS_REL_BAR * 100.0,
+            "all_arms_must_pass": True,
         },
         "arm_verdicts": arm_verdicts,
         "qwen4_prefix_tail_analysis": tail_limited_info,
     }
+
+
+def validate_receipt_consistency(
+    receipt: dict[str, Any],
+    rounded_tol: float = 1.01e-6,
+) -> None:
+    """
+    Independently verify structural, identity, aggregation, and verdict invariants
+    on a serialized sandrune.mtp_tvd_audit.v1 receipt (works identically under -O).
+    """
+    if not isinstance(receipt, dict):
+        raise ValueError("receipt must be a dict")
+
+    part_a = receipt.get("part_a_vocab_tail_ceiling")
+    if not isinstance(part_a, dict) or not part_a:
+        raise ValueError("part_a_vocab_tail_ceiling must be a non-empty dict")
+
+    for temp_key, temp_block in part_a.items():
+        if not isinstance(temp_block, dict):
+            raise ValueError(f"Part A {temp_key}: block must be a dict")
+        for dom in ("english", "code", "combined"):
+            if dom not in temp_block or not isinstance(temp_block[dom], dict):
+                raise ValueError(f"Part A {temp_key}: missing domain {dom}")
+        eng_block = temp_block["english"]
+        code_block = temp_block["code"]
+        comb_block = temp_block["combined"]
+        if set(eng_block.keys()) != set(code_block.keys()) or set(eng_block.keys()) != set(comb_block.keys()):
+            raise ValueError(f"Part A {temp_key}: domain limit keys mismatch")
+        for lkey in eng_block:
+            for dom in ("english", "code", "combined"):
+                lrow = temp_block[dom][lkey]
+                for strat in ("prefix", "freq"):
+                    if strat not in lrow:
+                        raise ValueError(f"Part A {temp_key}.{dom}.{lkey}: missing {strat}")
+                    row = lrow[strat]
+                    npos = row.get("n_positions")
+                    if not isinstance(npos, int) or npos <= 0:
+                        raise ValueError(f"Part A {temp_key}.{dom}.{lkey}.{strat}: bad n_positions={npos}")
+                    for field in ("max_accept_prob", "excluded_tail_mass", "greedy_top1_in_subset"):
+                        val = float(row[field])
+                        if not math.isfinite(val) or val < 0.0 or val > 1.0:
+                            raise ValueError(
+                                f"Part A {temp_key}.{dom}.{lkey}.{strat}.{field} out of [0,1]: {val}"
+                            )
+                    validate_tvd_accept_identity(
+                        float(row["excluded_tail_mass"]),
+                        float(row["max_accept_prob"]),
+                        tol=rounded_tol,
+                        label=f"Part A {temp_key}.{dom}.{lkey}.{strat}",
+                    )
+            for strat in ("prefix", "freq"):
+                e_row = eng_block[lkey][strat]
+                c_row = code_block[lkey][strat]
+                m_row = comb_block[lkey][strat]
+                n_e = int(e_row["n_positions"])
+                n_c = int(c_row["n_positions"])
+                n_m = int(m_row["n_positions"])
+                if n_m != n_e + n_c:
+                    raise ValueError(
+                        f"Part A {temp_key}.combined.{lkey}.{strat}: n_positions {n_m} != {n_e}+{n_c}"
+                    )
+                for field in ("max_accept_prob", "excluded_tail_mass", "greedy_top1_in_subset"):
+                    weighted = (float(e_row[field]) * n_e + float(c_row[field]) * n_c) / float(n_m)
+                    if abs(weighted - float(m_row[field])) > 2e-6:
+                        raise ValueError(
+                            f"Part A {temp_key}.combined.{lkey}.{strat}.{field}: "
+                            f"aggregation mismatch {m_row[field]} vs {weighted:.6f}"
+                        )
+
+    part_b = receipt.get("part_b_mtp_distillation")
+    if not isinstance(part_b, dict) or not part_b:
+        raise ValueError("part_b_mtp_distillation must be a non-empty dict")
+
+    for vkey, arm in part_b.items():
+        if not isinstance(arm, dict) or not arm:
+            raise ValueError(f"Part B {vkey}: arm must be a non-empty dict")
+        for obj, metrics in arm.items():
+            for dom in ("english", "code", "combined"):
+                if dom not in metrics:
+                    raise ValueError(f"Part B {vkey}.{obj}: missing domain {dom}")
+                row = metrics[dom]
+                npos = row.get("n_positions")
+                if not isinstance(npos, int) or npos <= 0:
+                    raise ValueError(f"Part B {vkey}.{obj}.{dom}: bad n_positions={npos}")
+                tvd_val = float(row["tvd"])
+                acc_val = float(row["accept_prob"])
+                toks_val = float(row["expected_accepted_tokens"])
+                top1_val = float(row["greedy_top1_agreement"])
+                ce_val = float(row["eval_ce_nats"])
+                for fname, val in (
+                    ("tvd", tvd_val),
+                    ("accept_prob", acc_val),
+                    ("expected_accepted_tokens", toks_val),
+                    ("greedy_top1_agreement", top1_val),
+                    ("eval_ce_nats", ce_val),
+                ):
+                    if not math.isfinite(val):
+                        raise ValueError(f"Part B {vkey}.{obj}.{dom}.{fname}: non-finite {val}")
+                if top1_val < 0.0 or top1_val > 1.0:
+                    raise ValueError(f"Part B {vkey}.{obj}.{dom}.greedy_top1_agreement out of [0,1]: {top1_val}")
+                if abs(toks_val - acc_val) > 1e-12:
+                    raise ValueError(
+                        f"Part B {vkey}.{obj}.{dom}: expected_accepted_tokens {toks_val} != accept_prob {acc_val}"
+                    )
+                validate_tvd_accept_identity(
+                    tvd_val,
+                    acc_val,
+                    tol=rounded_tol,
+                    label=f"Part B {vkey}.{obj}.{dom}",
+                )
+
+            e_row = metrics["english"]
+            c_row = metrics["code"]
+            m_row = metrics["combined"]
+            n_e = int(e_row["n_positions"])
+            n_c = int(c_row["n_positions"])
+            n_m = int(m_row["n_positions"])
+            if n_m != n_e + n_c:
+                raise ValueError(f"Part B {vkey}.{obj}.combined: n_positions {n_m} != {n_e}+{n_c}")
+            for field, tol in (
+                ("tvd", 2e-6),
+                ("accept_prob", 2e-6),
+                ("greedy_top1_agreement", 2e-6),
+                ("eval_ce_nats", 2e-4),
+            ):
+                weighted = (float(e_row[field]) * n_e + float(c_row[field]) * n_c) / float(n_m)
+                if abs(weighted - float(m_row[field])) > tol:
+                    raise ValueError(
+                        f"Part B {vkey}.{obj}.combined.{field}: aggregation mismatch {m_row[field]} vs {weighted}"
+                    )
+
+    expected_verdict = decide_astra_verdict(part_b, part_a)
+    if receipt.get("verdict") != expected_verdict:
+        raise ValueError("receipt verdict does not match decide_astra_verdict(part_b, part_a)")
 
 
 # =============================================================================
@@ -418,6 +659,7 @@ def train_linear_drafter_pure_python(
             q = softmax_1d(logits_act, temperature=1.0)
         tvd = exact_tvd(p, q)
         acc = speculative_accept_prob(p, q)
+        validate_tvd_accept_identity(tvd, acc, tol=1e-9, label="pure_python_eval")
         p_top = max(range(vocab_size), key=lambda i: p[i])
         q_top = max(range(vocab_size), key=lambda i: q[i])
         top1 = 1.0 if p_top == q_top else 0.0
@@ -430,10 +672,12 @@ def train_linear_drafter_pure_python(
     out: dict[str, Any] = {}
     for bucket, sums in by_dom.items():
         n = max(sums["n"], 1.0)
+        mean_tvd = sums["tvd"] / n
         mean_acc = sums["accept"] / n
+        validate_tvd_accept_identity(mean_tvd, mean_acc, tol=1e-9, label=f"pure_python_{bucket}")
         out[bucket] = {
             "n": int(sums["n"]),
-            "tvd": sums["tvd"] / n,
+            "tvd": mean_tvd,
             "accept_prob": mean_acc,
             "expected_accepted_tokens": mean_acc,
             "greedy_top1_agreement": sums["top1"] / n,
@@ -492,6 +736,159 @@ def run_offline_mock() -> dict[str, Any]:
 def _sha256_is_odd(text: str) -> bool:
     digest = hashlib.sha256(text.encode("utf-8", errors="ignore")).digest()
     return (digest[0] & 1) == 1
+
+
+def _canonical_json_sha256(obj: Any) -> str:
+    payload = json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def compute_windows_sha256(windows_by_domain: dict[str, list[list[int]]]) -> str:
+    """Compute a deterministic SHA-256 fingerprint of packed token windows per domain."""
+    normalized = {
+        dom: [[int(tok) for tok in win] for win in windows_by_domain[dom]]
+        for dom in sorted(windows_by_domain.keys())
+    }
+    return _canonical_json_sha256(normalized)
+
+
+def partition_code_contexts_disjoint(
+    code_rows: Sequence[dict[str, Any]],
+) -> tuple[list[str], list[str], dict[str, int]]:
+    """
+    Deduplicate code contexts by SHA-256 of whitespace-stripped text and partition
+    unique contexts into train (even hash parity) vs eval (odd hash parity).
+    """
+    seen_hashes: set[str] = set()
+    train_hashes: set[str] = set()
+    eval_hashes: set[str] = set()
+    code_train_texts: list[str] = []
+    code_eval_texts: list[str] = []
+    empty_skipped = 0
+    duplicates_skipped = 0
+
+    for row in code_rows:
+        ctx = str(row.get("context") or "")
+        norm = ctx.strip()
+        if not norm:
+            empty_skipped += 1
+            continue
+        ctx_hash = hashlib.sha256(norm.encode("utf-8", errors="ignore")).hexdigest()
+        if ctx_hash in seen_hashes:
+            duplicates_skipped += 1
+            continue
+        seen_hashes.add(ctx_hash)
+        if _sha256_is_odd(ctx_hash):
+            eval_hashes.add(ctx_hash)
+            code_eval_texts.append(ctx)
+        else:
+            train_hashes.add(ctx_hash)
+            code_train_texts.append(ctx)
+
+    if not train_hashes.isdisjoint(eval_hashes):
+        raise RuntimeError("Code context partition violated train/eval disjointness")
+
+    stats = {
+        "raw_rows": len(code_rows),
+        "empty_skipped": empty_skipped,
+        "unique_contexts": len(seen_hashes),
+        "duplicates_skipped": duplicates_skipped,
+        "train_contexts": len(code_train_texts),
+        "eval_contexts": len(code_eval_texts),
+    }
+    return code_train_texts, code_eval_texts, stats
+
+
+def build_cache_provenance(
+    model_config_dict: dict[str, Any],
+    corpora: dict[str, Any],
+    *,
+    vocab_size: int,
+    hidden_size: int,
+    seq_len: int,
+    warmup: int,
+    train_windows_per_domain: int,
+    eval_windows_per_domain: int,
+    dtype: str = "bfloat16",
+) -> dict[str, Any]:
+    """Build strict cache provenance metadata without embedding local filesystem paths."""
+    clean_cfg = {k: v for k, v in model_config_dict.items() if k != "_name_or_path"}
+    return {
+        "cache_schema_version": "sandrune.mtp_tvd_cache.v1",
+        "model_config_sha256": _canonical_json_sha256(clean_cfg),
+        "vocab_size": int(vocab_size),
+        "hidden_size": int(hidden_size),
+        "seq_len": int(seq_len),
+        "warmup": int(warmup),
+        "train_windows_per_domain": int(train_windows_per_domain),
+        "eval_windows_per_domain": int(eval_windows_per_domain),
+        "dtype": str(dtype),
+        "train_windows_sha256": compute_windows_sha256(corpora["train_windows"]),
+        "eval_windows_sha256": compute_windows_sha256(corpora["eval_windows"]),
+    }
+
+
+def validate_cache_payload(
+    cached: Any,
+    expected_provenance: dict[str, Any],
+) -> None:
+    """
+    Validate cached hidden-state payload provenance and tensor shapes; fail closed
+    with ValueError on any missing, stale, or mismatched metadata.
+    """
+    if not isinstance(cached, dict):
+        raise ValueError("cache payload must be a dict")
+    prov = cached.get("provenance")
+    if not isinstance(prov, dict):
+        raise ValueError("cache payload missing provenance metadata")
+
+    mismatches: list[str] = []
+    all_keys = sorted(set(expected_provenance.keys()) | set(prov.keys()))
+    for key in all_keys:
+        if key not in prov:
+            mismatches.append(f"missing:{key}")
+        elif key not in expected_provenance:
+            mismatches.append(f"unexpected:{key}")
+        elif prov[key] != expected_provenance[key]:
+            mismatches.append(f"{key}({prov[key]!r}!={expected_provenance[key]!r})")
+    if mismatches:
+        raise ValueError("cache provenance mismatch: " + ", ".join(mismatches))
+
+    positions_per_window = int(expected_provenance["seq_len"]) - int(expected_provenance["warmup"]) - 2
+    if positions_per_window <= 0:
+        raise ValueError(f"invalid positions_per_window={positions_per_window}")
+    expected_hidden = int(expected_provenance["hidden_size"])
+
+    for split_name, count_key in (
+        ("train_data", "train_windows_per_domain"),
+        ("eval_data", "eval_windows_per_domain"),
+    ):
+        split_obj = cached.get(split_name)
+        if not isinstance(split_obj, dict):
+            raise ValueError(f"cache missing {split_name} dict")
+        expected_rows = int(expected_provenance[count_key]) * positions_per_window
+        for dom in ("english", "code"):
+            dom_obj = split_obj.get(dom)
+            if not isinstance(dom_obj, dict):
+                raise ValueError(f"cache {split_name} missing domain {dom}")
+            expected_shapes = {
+                "h_t": (expected_rows, expected_hidden),
+                "h_next": (expected_rows, expected_hidden),
+                "y_next1": (expected_rows,),
+                "y_next2": (expected_rows,),
+            }
+            for tensor_key, exp_shape in expected_shapes.items():
+                if tensor_key not in dom_obj:
+                    raise ValueError(f"cache {split_name}.{dom} missing tensor {tensor_key}")
+                tensor = dom_obj[tensor_key]
+                if not hasattr(tensor, "shape"):
+                    raise ValueError(f"cache {split_name}.{dom}.{tensor_key} has no shape")
+                actual_shape = tuple(int(dim) for dim in tensor.shape)
+                if actual_shape != exp_shape:
+                    raise ValueError(
+                        f"cache {split_name}.{dom}.{tensor_key} shape mismatch: "
+                        f"{actual_shape} != {exp_shape}"
+                    )
 
 
 def _apply_transformers_compat_shims() -> None:
@@ -604,17 +1001,7 @@ def _load_disjoint_corpora(
         r for r in lb2
         if "Code" in str(r.get("domain", "")) or "Code" in str(r.get("sub_domain", ""))
     ]
-    code_train_texts: list[str] = []
-    code_eval_texts: list[str] = []
-    for row in code_rows:
-        key = str(row.get("_id") or row.get("context", "")[:256])
-        ctx = str(row.get("context") or "")
-        if not ctx.strip():
-            continue
-        if _sha256_is_odd(key):
-            code_eval_texts.append(ctx)
-        else:
-            code_train_texts.append(ctx)
+    code_train_texts, code_eval_texts, code_dedup_stats = partition_code_contexts_disjoint(code_rows)
 
     # Tokenize multi-repo calibration slice (up to 1M tokens/domain) for S_freq
     # and cap chars per repo so train/eval windows span multiple distinct repos.
@@ -639,6 +1026,7 @@ def _load_disjoint_corpora(
             "english": _pack_token_windows(eval_eng, seq_len, eval_windows_per_domain),
             "code": _pack_token_windows(eval_code, seq_len, eval_windows_per_domain),
         },
+        "code_dedup_stats": code_dedup_stats,
         "freq_counts_balanced": freq_counts,
         "freq_counts_english": eng_counts,
         "freq_counts_code": code_counts,
@@ -726,9 +1114,13 @@ def _run_part_a_audit(
     for temp in temperatures:
         tkey = f"T={temp:.1f}"
         results[tkey] = {}
+        domain_totals: dict[str, dict[str, dict[str, dict[str, float]]]] = {}
+        domain_counts: dict[str, int] = {}
+
         for dom in ("english", "code"):
             h_t = eval_data[dom]["h_t"].float()
             n_pos = int(h_t.shape[0])
+            domain_counts[dom] = n_pos
             accum: dict[str, dict[str, dict[str, float]]] = {}
             for lim in masks:
                 accum[str(lim)] = {
@@ -740,15 +1132,16 @@ def _run_part_a_audit(
                 "freq": {"mass": float(n_pos), "top1": float(n_pos)},
             }
 
-            chunk_size = 256
+            chunk_size = 128
             with torch.no_grad():
                 for start in range(0, n_pos, chunk_size):
                     hc = h_t[start : start + chunk_size]
-                    logits = F.linear(hc, w_f32)
+                    logits_f64 = F.linear(hc, w_f32).to(torch.float64)
                     if temp != 1.0:
-                        logits = logits / temp
-                    probs = F.softmax(logits, dim=-1)
-                    top1_ids = logits.argmax(dim=-1)
+                        logits_f64 = logits_f64 / float(temp)
+                    probs = F.softmax(logits_f64, dim=-1)
+                    probs = probs / probs.sum(dim=-1, keepdim=True)
+                    top1_ids = logits_f64.argmax(dim=-1)
 
                     for lim, mpair in masks.items():
                         lkey = str(lim)
@@ -759,36 +1152,80 @@ def _run_part_a_audit(
                             accum[lkey][strat]["mass"] += mass_sum
                             accum[lkey][strat]["top1"] += top1_hits
 
+            domain_totals[dom] = accum
             dom_out: dict[str, Any] = {}
             for lkey, strats in accum.items():
                 dom_out[lkey] = {}
                 for strat, sums in strats.items():
-                    mean_mass = sums["mass"] / n_pos
+                    raw_mass = sums["mass"] / float(n_pos)
+                    raw_top1 = sums["top1"] / float(n_pos)
+                    if raw_mass > 1.0 and raw_mass <= 1.0 + 1e-9:
+                        raw_mass = 1.0
+                    elif raw_mass < 0.0 and raw_mass >= -1e-9:
+                        raw_mass = 0.0
+                    if raw_top1 > 1.0 and raw_top1 <= 1.0 + 1e-9:
+                        raw_top1 = 1.0
+                    mean_mass = max(0.0, min(1.0, raw_mass))
+                    mean_tail = 1.0 - mean_mass
+                    validate_tvd_accept_identity(
+                        mean_tail,
+                        mean_mass,
+                        tol=1e-9,
+                        label=f"part_a.{tkey}.{dom}.{lkey}.{strat}",
+                    )
+                    r_mass = round(mean_mass, 6)
+                    r_tail = round(mean_tail, 6)
+                    validate_tvd_accept_identity(
+                        r_tail,
+                        r_mass,
+                        tol=1.01e-6,
+                        label=f"part_a.{tkey}.{dom}.{lkey}.{strat}.rounded",
+                    )
                     dom_out[lkey][strat] = {
                         "n_positions": n_pos,
-                        "max_accept_prob": round(mean_mass, 6),
-                        "excluded_tail_mass": round(1.0 - mean_mass, 6),
-                        "greedy_top1_in_subset": round(sums["top1"] / n_pos, 6),
+                        "max_accept_prob": r_mass,
+                        "excluded_tail_mass": r_tail,
+                        "greedy_top1_in_subset": round(max(0.0, min(1.0, raw_top1)), 6),
                     }
             results[tkey][dom] = dom_out
 
-        # Combined average across english + code
+        # Combined average directly from unrounded english + code sums
         combined_out: dict[str, Any] = {}
-        for lkey in results[tkey]["english"]:
+        n_e = domain_counts["english"]
+        n_c = domain_counts["code"]
+        n_tot = n_e + n_c
+        for lkey in domain_totals["english"]:
             combined_out[lkey] = {}
             for strat in ("prefix", "freq"):
-                e = results[tkey]["english"][lkey][strat]
-                c = results[tkey]["code"][lkey][strat]
-                n_e = e["n_positions"]
-                n_c = c["n_positions"]
-                n_tot = n_e + n_c
-                mean_mass = (e["max_accept_prob"] * n_e + c["max_accept_prob"] * n_c) / n_tot
-                mean_top1 = (e["greedy_top1_in_subset"] * n_e + c["greedy_top1_in_subset"] * n_c) / n_tot
+                e_sums = domain_totals["english"][lkey][strat]
+                c_sums = domain_totals["code"][lkey][strat]
+                raw_mass = (e_sums["mass"] + c_sums["mass"]) / float(n_tot)
+                raw_top1 = (e_sums["top1"] + c_sums["top1"]) / float(n_tot)
+                if raw_mass > 1.0 and raw_mass <= 1.0 + 1e-9:
+                    raw_mass = 1.0
+                elif raw_mass < 0.0 and raw_mass >= -1e-9:
+                    raw_mass = 0.0
+                mean_mass = max(0.0, min(1.0, raw_mass))
+                mean_tail = 1.0 - mean_mass
+                validate_tvd_accept_identity(
+                    mean_tail,
+                    mean_mass,
+                    tol=1e-9,
+                    label=f"part_a.{tkey}.combined.{lkey}.{strat}",
+                )
+                r_mass = round(mean_mass, 6)
+                r_tail = round(mean_tail, 6)
+                validate_tvd_accept_identity(
+                    r_tail,
+                    r_mass,
+                    tol=1.01e-6,
+                    label=f"part_a.{tkey}.combined.{lkey}.{strat}.rounded",
+                )
                 combined_out[lkey][strat] = {
                     "n_positions": n_tot,
-                    "max_accept_prob": round(mean_mass, 6),
-                    "excluded_tail_mass": round(1.0 - mean_mass, 6),
-                    "greedy_top1_in_subset": round(mean_top1, 6),
+                    "max_accept_prob": r_mass,
+                    "excluded_tail_mass": r_tail,
+                    "greedy_top1_in_subset": round(max(0.0, min(1.0, raw_top1)), 6),
                 }
         results[tkey]["combined"] = combined_out
 
@@ -928,7 +1365,7 @@ def _train_and_eval_mtp_adapter(
     comb_ce = 0.0
     comb_n = 0
 
-    chunk_size = 256
+    chunk_size = 128
     with torch.no_grad():
         for dom in ("english", "code"):
             eh = eval_data[dom]["h_t"].float()
@@ -946,24 +1383,31 @@ def _train_and_eval_mtp_adapter(
                 hnb = ehn[start : start + chunk_size]
                 yb = ey2[start : start + chunk_size]
 
-                p_logits = F.linear(hnb, w_full)
-                p_full = F.softmax(p_logits, dim=-1)
-                p_top1 = p_logits.argmax(dim=-1)
+                p_logits_f64 = F.linear(hnb, w_full).to(torch.float64)
+                p_full = F.softmax(p_logits_f64, dim=-1)
+                p_full = p_full / p_full.sum(dim=-1, keepdim=True)
+                p_top1 = p_logits_f64.argmax(dim=-1)
 
                 dh = adapter(hb)
                 q_logits_act = F.linear(dh, w_act)
-                if active_v < vocab_size:
-                    # Exact QWEN4_MTP_VOCAB_LIMIT semantics: +1000.0 bias on 0..M-1, 0.0 on M..V-1
-                    q_act = F.softmax(q_logits_act, dim=-1)
-                    q_full = F.pad(q_act, (0, vocab_size - active_v), value=0.0)
-                    q_top1 = q_logits_act.argmax(dim=-1)
-                else:
-                    q_full = F.softmax(q_logits_act, dim=-1)
-                    q_top1 = q_logits_act.argmax(dim=-1)
+                q_logits_full = apply_qwen4_vocab_limit_logits_torch(
+                    q_logits_act,
+                    vocab_size=vocab_size,
+                    bias=QWEN4_LOGIT_BIAS,
+                )
+                q_full = F.softmax(q_logits_full, dim=-1)
+                q_full = q_full / q_full.sum(dim=-1, keepdim=True)
+                q_top1 = q_logits_full.argmax(dim=-1)
 
                 tvd_vec = 0.5 * (p_full - q_full).abs().sum(dim=-1)
                 acc_vec = torch.minimum(p_full, q_full).sum(dim=-1)
-                top1_vec = (p_top1 == q_top1).float()
+                chunk_res = float((tvd_vec + acc_vec - 1.0).abs().max().item())
+                if not math.isfinite(chunk_res) or chunk_res > 1e-9:
+                    raise RuntimeError(
+                        f"Float64 TVD + accept identity gate failed ({dom}:{objective}): max_res={chunk_res}"
+                    )
+
+                top1_vec = (p_top1 == q_top1).to(torch.float64)
                 q_y = q_full.gather(1, yb.unsqueeze(1)).squeeze(1).clamp_min(1e-12)
                 ce_vec = -torch.log(q_y)
 
@@ -972,14 +1416,29 @@ def _train_and_eval_mtp_adapter(
                 s_top1 += float(top1_vec.sum().item())
                 s_ce += float(ce_vec.sum().item())
 
-            mean_acc = s_acc / n_ev
+            mean_tvd = s_tvd / float(n_ev)
+            mean_acc = s_acc / float(n_ev)
+            validate_tvd_accept_identity(
+                mean_tvd,
+                mean_acc,
+                tol=1e-9,
+                label=f"part_b.{active_v}.{objective}.{dom}",
+            )
+            r_tvd = round(mean_tvd, 6)
+            r_acc = round(mean_acc, 6)
+            validate_tvd_accept_identity(
+                r_tvd,
+                r_acc,
+                tol=1.01e-6,
+                label=f"part_b.{active_v}.{objective}.{dom}.rounded",
+            )
             eval_metrics[dom] = {
                 "n_positions": n_ev,
-                "tvd": round(s_tvd / n_ev, 6),
-                "accept_prob": round(mean_acc, 6),
-                "expected_accepted_tokens": round(mean_acc, 6),
-                "greedy_top1_agreement": round(s_top1 / n_ev, 6),
-                "eval_ce_nats": round(s_ce / n_ev, 4),
+                "tvd": r_tvd,
+                "accept_prob": r_acc,
+                "expected_accepted_tokens": r_acc,
+                "greedy_top1_agreement": round(s_top1 / float(n_ev), 6),
+                "eval_ce_nats": round(s_ce / float(n_ev), 4),
             }
             comb_tvd += s_tvd
             comb_acc += s_acc
@@ -987,14 +1446,29 @@ def _train_and_eval_mtp_adapter(
             comb_ce += s_ce
             comb_n += n_ev
 
-    mean_comb_acc = comb_acc / comb_n
+    mean_comb_tvd = comb_tvd / float(comb_n)
+    mean_comb_acc = comb_acc / float(comb_n)
+    validate_tvd_accept_identity(
+        mean_comb_tvd,
+        mean_comb_acc,
+        tol=1e-9,
+        label=f"part_b.{active_v}.{objective}.combined",
+    )
+    r_comb_tvd = round(mean_comb_tvd, 6)
+    r_comb_acc = round(mean_comb_acc, 6)
+    validate_tvd_accept_identity(
+        r_comb_tvd,
+        r_comb_acc,
+        tol=1.01e-6,
+        label=f"part_b.{active_v}.{objective}.combined.rounded",
+    )
     eval_metrics["combined"] = {
         "n_positions": comb_n,
-        "tvd": round(comb_tvd / comb_n, 6),
-        "accept_prob": round(mean_comb_acc, 6),
-        "expected_accepted_tokens": round(mean_comb_acc, 6),
-        "greedy_top1_agreement": round(comb_top1 / comb_n, 6),
-        "eval_ce_nats": round(comb_ce / comb_n, 4),
+        "tvd": r_comb_tvd,
+        "accept_prob": r_comb_acc,
+        "expected_accepted_tokens": r_comb_acc,
+        "greedy_top1_agreement": round(comb_top1 / float(comb_n), 6),
+        "eval_ce_nats": round(comb_ce / float(comb_n), 4),
     }
     return eval_metrics
 
@@ -1030,10 +1504,23 @@ def run_full_audit(args: argparse.Namespace) -> dict[str, Any]:
         vocab_size=vocab_size,
     )
 
+    expected_provenance = build_cache_provenance(
+        model.config.to_dict(),
+        corpora,
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        seq_len=args.seq_len,
+        warmup=args.warmup,
+        train_windows_per_domain=args.train_windows_per_domain,
+        eval_windows_per_domain=args.eval_windows_per_domain,
+        dtype="bfloat16",
+    )
+
     cache_file = Path(args.cache_file) if args.cache_file else None
     if cache_file and cache_file.is_file():
         print(f"[audit] Loading cached hidden states from {cache_file.name}", flush=True)
         cached = torch.load(cache_file, map_location="cpu", weights_only=True)
+        validate_cache_payload(cached, expected_provenance)
         train_data = cached["train_data"]
         eval_data = cached["eval_data"]
     else:
@@ -1043,7 +1530,10 @@ def run_full_audit(args: argparse.Namespace) -> dict[str, Any]:
         eval_data = _extract_hidden_states(model, corpora["eval_windows"], args.warmup, batch_size=args.extract_batch_size)
         if cache_file:
             cache_file.parent.mkdir(parents=True, exist_ok=True)
-            torch.save({"train_data": train_data, "eval_data": eval_data}, cache_file)
+            torch.save(
+                {"provenance": expected_provenance, "train_data": train_data, "eval_data": eval_data},
+                cache_file,
+            )
 
     lm_head_weight = model.lm_head.weight.detach().clone()
     del model
@@ -1099,8 +1589,13 @@ def run_full_audit(args: argparse.Namespace) -> dict[str, Any]:
             "corpora": {
                 "english_train": "Salesforce/wikitext:wikitext-2-raw-v1:train",
                 "english_eval": "Salesforce/wikitext:wikitext-2-raw-v1:test",
-                "code_train": "zai-org/LongBench-v2:Code_repo_QA:even_sha256",
-                "code_eval": "zai-org/LongBench-v2:Code_repo_QA:odd_sha256",
+                "code_train": "zai-org/LongBench-v2:Code_repo_QA:dedup_ctx_even_sha256",
+                "code_eval": "zai-org/LongBench-v2:Code_repo_QA:dedup_ctx_odd_sha256",
+            },
+            "code_dedup_stats": corpora["code_dedup_stats"],
+            "split_fingerprints": {
+                "train_windows_sha256": expected_provenance["train_windows_sha256"],
+                "eval_windows_sha256": expected_provenance["eval_windows_sha256"],
             },
             "eval_positions": {"english": n_eval_eng, "code": n_eval_code, "total": n_eval_eng + n_eval_code},
             "train_positions": {"english": n_train_eng, "code": n_train_code, "total": n_train_eng + n_train_code},
@@ -1117,6 +1612,7 @@ def run_full_audit(args: argparse.Namespace) -> dict[str, Any]:
         "part_b_mtp_distillation": part_b,
         "verdict": verdict,
     }
+    validate_receipt_consistency(receipt)
     return receipt
 
 
@@ -1147,14 +1643,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.offline_mock:
         res = run_offline_mock()
-        print(json.dumps(res, indent=2))
+        print(serialize_json_strict(res))
         return 0
 
     if args.run_audit:
         if not args.model_path:
             ap.error("--model-path is required with --run-audit")
         receipt = run_full_audit(args)
-        payload = json.dumps(receipt, indent=2) + "\n"
+        payload = serialize_json_strict(receipt) + "\n"
         if args.output:
             out_path = Path(args.output)
             out_path.parent.mkdir(parents=True, exist_ok=True)
