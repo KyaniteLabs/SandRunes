@@ -11,8 +11,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from .. import sandrune_evolve
 from ..verify_spirv import cert_checker, event_verifier
 from .bootstrap import (
-    _SHA256_RE,
     _assert_all_finite_json,
+    _is_valid_sha256_hex,
     _strict_dict,
     _validate_arbitration,
     canonical_json_dumps,
@@ -162,6 +162,26 @@ def compute_sol_score(
         bound_regime=bound_regime,
         headroom_pct=headroom_pct,
     )
+
+
+def _expected_bootstrap_extra_islands(
+    gpu_prof: DeviceProfile,
+    cpu_prof: DeviceProfile,
+) -> Dict[str, Dict[str, Any]]:
+    """Construct the exact canonical dynamic island specs for a verified sealed profile."""
+    extra_islands: Dict[str, Dict[str, Any]] = {}
+    if not gpu_prof.is_cpu:
+        extra_islands[gpu_prof.name] = {
+            "focus": f"Zero-knowledge GPU island ({gpu_prof.arch})",
+            "target_backend": gpu_prof.name,
+            "default_max_spills": 0,
+        }
+    extra_islands[cpu_prof.name] = {
+        "focus": f"CPU fallback island ({cpu_prof.name} Q1_0/TQ1_0 + SKVP)",
+        "target_backend": cpu_prof.name,
+        "default_max_spills": 0,
+    }
+    return extra_islands
 
 
 class BootstrapEligibilityGate(sandrune_evolve.EligibilityGate):
@@ -528,76 +548,118 @@ class BootstrapIslandEvolutionDB(sandrune_evolve.IslandEvolutionDB):
         sealed_sha: Optional[str] = None
         if sealed_sha_raw is not None:
             sealed_sha = _strict_str(sealed_sha_raw, "sealed_profile_sha256")
-            if not _SHA256_RE.match(sealed_sha):
+            if not _is_valid_sha256_hex(sealed_sha):
                 raise ValueError("sealed_profile_sha256 must be 64 lowercase hex characters")
 
+        islands_obj = _strict_dict(obj["islands"], "islands")
+        donors_obj = _strict_dict(obj["island_donor_inspirations"], "island_donor_inspirations")
+        stag_obj = _strict_dict(obj["stagnation_counters"], "stagnation_counters")
+        reset_step_obj = _strict_dict(obj["last_reset_step"], "last_reset_step")
         arb_obj = _strict_dict(obj["arbitration_routing"], "arbitration_routing")
-        if arb_obj:
-            _validate_arbitration(arb_obj)
-            if cpu_island is not None and arb_obj["cpu_island"] != cpu_island:
-                raise ValueError("arbitration_routing.cpu_island mismatch with cpu_island")
-            if gpu_island is not None and arb_obj["gpu_island"] != gpu_island:
-                raise ValueError("arbitration_routing.gpu_island mismatch with gpu_island")
 
+        raw_winners = obj["slice_winners"]
+        if type(raw_winners) is not list:
+            raise ValueError("slice_winners must be a list")
+        raw_rej = obj["rejected_log"]
+        if type(raw_rej) is not list:
+            raise ValueError("rejected_log must be a list")
+        raw_hist = obj["reset_history"]
+        if type(raw_hist) is not list:
+            raise ValueError("reset_history must be a list")
+
+        raw_extra = obj.get("extra_islands")
+        extra_map = _strict_dict(raw_extra, "extra_islands") if raw_extra is not None else None
         sealed_prof_obj = obj.get("sealed_profile")
+
+        static_set = set(sandrune_evolve.ISLANDS)
+        has_nonstatic_island = (
+            any(nm not in static_set for nm in seen_names)
+            or any(k not in static_set for k in islands_obj)
+            or any(k not in static_set for k in donors_obj)
+            or any(k not in static_set for k in stag_obj)
+            or any(k not in static_set for k in reset_step_obj)
+            or any(
+                isinstance(entry, Mapping)
+                and type(entry.get("island")) is str
+                and entry.get("island") not in static_set
+                for entry in raw_winners
+            )
+            or any(
+                isinstance(h_item, Mapping)
+                and type(h_item.get("island")) is str
+                and h_item.get("island") not in static_set
+                for h_item in raw_hist
+            )
+        )
+        is_sealed_bootstrap = (
+            sealed_prof_obj is not None
+            or sealed_sha_raw is not None
+            or gpu_island_raw is not None
+            or cpu_island_raw is not None
+            or bool(arb_obj)
+            or (extra_map is not None and len(extra_map) > 0)
+            or has_nonstatic_island
+        )
+
         sealed_prof_copy: Optional[Dict[str, Any]] = None
-        verified_gpu_prof: Optional[DeviceProfile] = None
-        verified_cpu_prof: Optional[DeviceProfile] = None
-        if sealed_prof_obj is not None:
+        extra_islands: Dict[str, Dict[str, Any]] = {}
+        if is_sealed_bootstrap:
+            if sealed_prof_obj is None:
+                raise ValueError("Sealed bootstrap archive missing sealed_profile")
             verified_gpu_prof, verified_cpu_prof, _, expected_arb = verify_sealed_profile(sealed_prof_obj)
             sealed_prof_copy = copy.deepcopy(dict(sealed_prof_obj))
-            if sealed_sha is not None and sealed_sha != sealed_prof_obj["profile_sha256"]:
+
+            if sealed_sha is None:
+                raise ValueError("Sealed bootstrap archive missing sealed_profile_sha256")
+            if sealed_sha != sealed_prof_obj["profile_sha256"]:
                 raise ValueError("sealed_profile_sha256 mismatch with sealed_profile.profile_sha256")
-            if cpu_island is not None and cpu_island != verified_cpu_prof.name:
+
+            if cpu_island is None:
+                raise ValueError("Sealed bootstrap archive missing cpu_island")
+            if cpu_island != verified_cpu_prof.name:
                 raise ValueError("cpu_island mismatch with sealed_profile cpu_fallback_profile.name")
+
             if verified_gpu_prof.is_cpu:
                 if gpu_island is not None:
                     raise ValueError("gpu_island must be None when sealed_profile GPU is CPU fallback")
-            elif gpu_island is not None and gpu_island != verified_gpu_prof.name:
-                raise ValueError("gpu_island mismatch with sealed_profile profile.name")
+            else:
+                if gpu_island is None:
+                    raise ValueError("Sealed bootstrap archive missing gpu_island")
+                if gpu_island != verified_gpu_prof.name:
+                    raise ValueError("gpu_island mismatch with sealed_profile profile.name")
+
+            _validate_arbitration(arb_obj)
             if arb_obj != expected_arb:
                 raise ValueError("arbitration_routing inconsistent with sealed_profile")
 
-        dynamic_islands = [isl for isl in island_names if isl not in sandrune_evolve.ISLAND_SPECS]
-        extra_islands: Dict[str, Dict[str, Any]] = {}
-        raw_extra = obj.get("extra_islands")
-        if raw_extra is not None:
-            extra_map = _strict_dict(raw_extra, "extra_islands")
-            if set(extra_map.keys()) != set(dynamic_islands):
+            expected_extra_islands = _expected_bootstrap_extra_islands(verified_gpu_prof, verified_cpu_prof)
+            if extra_map is None:
+                raise ValueError("Sealed bootstrap archive missing extra_islands")
+            if set(extra_map.keys()) != set(expected_extra_islands.keys()):
                 raise ValueError(
-                    f"extra_islands keys {sorted(extra_map.keys())} mismatch dynamic island_names {sorted(dynamic_islands)}"
+                    f"extra_islands keys {sorted(extra_map.keys())} mismatch expected {sorted(expected_extra_islands.keys())}"
                 )
-            for isl in dynamic_islands:
+            for isl, exp_spec in expected_extra_islands.items():
                 spec = _strict_dict(extra_map[isl], f"extra_islands[{isl!r}]")
-                req_spec = {"focus", "target_backend", "default_max_spills"}
-                if not req_spec.issubset(set(spec.keys())):
-                    raise ValueError(f"extra_islands[{isl!r}] missing required spec fields")
+                if set(spec.keys()) != {"focus", "target_backend", "default_max_spills"}:
+                    raise ValueError(f"extra_islands[{isl!r}] keys mismatch")
                 _strict_str(spec["focus"], f"extra_islands[{isl!r}].focus")
                 _strict_str(spec["target_backend"], f"extra_islands[{isl!r}].target_backend")
                 max_sp = _strict_int(spec["default_max_spills"], f"extra_islands[{isl!r}].default_max_spills")
-                if max_sp < 0:
-                    raise ValueError(f"extra_islands[{isl!r}].default_max_spills must be >= 0")
-                extra_islands[isl] = dict(spec)
+                if max_sp < 0 or spec != exp_spec:
+                    raise ValueError(f"extra_islands[{isl!r}] spec mismatch with sealed_profile")
+            extra_islands = {k: dict(v) for k, v in expected_extra_islands.items()}
+
+            expected_island_set = static_set | set(expected_extra_islands.keys())
+            if seen_names != expected_island_set:
+                raise ValueError(
+                    f"island_names {sorted(seen_names)} mismatch canonical sealed islands {sorted(expected_island_set)}"
+                )
         else:
-            for isl in dynamic_islands:
-                if verified_gpu_prof is not None and isl == verified_gpu_prof.name:
-                    extra_islands[isl] = {
-                        "focus": f"Zero-knowledge GPU island ({verified_gpu_prof.arch})",
-                        "target_backend": verified_gpu_prof.name,
-                        "default_max_spills": 0,
-                    }
-                elif verified_cpu_prof is not None and isl == verified_cpu_prof.name:
-                    extra_islands[isl] = {
-                        "focus": f"CPU fallback island ({verified_cpu_prof.name} Q1_0/TQ1_0 + SKVP)",
-                        "target_backend": verified_cpu_prof.name,
-                        "default_max_spills": 0,
-                    }
-                else:
-                    extra_islands[isl] = {
-                        "focus": f"Dynamic bootstrap island ({isl})",
-                        "target_backend": isl,
-                        "default_max_spills": 0,
-                    }
+            if seen_names != static_set:
+                raise ValueError(
+                    f"island_names {sorted(seen_names)} mismatch canonical static islands {sorted(static_set)}"
+                )
 
         db = cls(
             extra_islands=extra_islands,
@@ -651,11 +713,9 @@ class BootstrapIslandEvolutionDB(sandrune_evolve.IslandEvolutionDB):
             return cand
 
         registered_set = set(db.island_names)
-        islands_obj = _strict_dict(obj["islands"], "islands")
         if set(islands_obj.keys()) != registered_set:
             raise ValueError(f"islands keys {sorted(islands_obj.keys())} mismatch registered islands {sorted(registered_set)}")
 
-        donors_obj = _strict_dict(obj["island_donor_inspirations"], "island_donor_inspirations")
         if set(donors_obj.keys()) != registered_set:
             raise ValueError("island_donor_inspirations keys mismatch registered islands")
 
@@ -694,9 +754,6 @@ class BootstrapIslandEvolutionDB(sandrune_evolve.IslandEvolutionDB):
                 checked_donors.append(cand)
             db.island_donor_inspirations[isl] = checked_donors
 
-        raw_winners = obj["slice_winners"]
-        if type(raw_winners) is not list:
-            raise ValueError("slice_winners must be a list")
         for idx, entry in enumerate(raw_winners):
             entry_obj = _strict_dict(entry, f"slice_winners[{idx}]")
             if set(entry_obj.keys()) != {"island", "shape_regime", "candidate"}:
@@ -715,8 +772,22 @@ class BootstrapIslandEvolutionDB(sandrune_evolve.IslandEvolutionDB):
                 raise ValueError(f"Duplicate slice_winner key ({w_isl!r}, {w_shape!r})")
             db.slice_winners[(w_isl, w_shape)] = cand
 
-        stag_obj = _strict_dict(obj["stagnation_counters"], "stagnation_counters")
-        reset_step_obj = _strict_dict(obj["last_reset_step"], "last_reset_step")
+        expected_winners: Dict[Tuple[str, str], sandrune_evolve.Candidate] = {}
+        for isl in db.island_names:
+            for cand in db.islands[isl]:
+                key = (cand.island, cand.shape_regime)
+                incumbent = expected_winners.get(key)
+                if sandrune_evolve._is_better_for_slice(cand, incumbent):
+                    expected_winners[key] = cand
+
+        if set(db.slice_winners.keys()) != set(expected_winners.keys()):
+            raise ValueError(
+                f"slice_winners keys {sorted(db.slice_winners.keys())} inconsistent with retained candidates {sorted(expected_winners.keys())}"
+            )
+        for key, exp_cand in expected_winners.items():
+            if canonical_json_dumps(db.slice_winners[key].to_dict()) != canonical_json_dumps(exp_cand.to_dict()):
+                raise ValueError(f"slice_winners[{key!r}] inconsistent with best retained candidate")
+
         if set(stag_obj.keys()) != registered_set:
             raise ValueError("stagnation_counters keys mismatch registered islands")
         if set(reset_step_obj.keys()) != registered_set:
@@ -731,9 +802,6 @@ class BootstrapIslandEvolutionDB(sandrune_evolve.IslandEvolutionDB):
             db.stagnation_counters[isl] = sc
             db._last_reset_step[isl] = lrs
 
-        raw_rej = obj["rejected_log"]
-        if type(raw_rej) is not list:
-            raise ValueError("rejected_log must be a list")
         dec_req = {"candidate_id", "island", "shape_regime", "eligible"}
         dec_all = dec_req | {"reasons"}
         for idx, r_item in enumerate(raw_rej):
@@ -742,9 +810,6 @@ class BootstrapIslandEvolutionDB(sandrune_evolve.IslandEvolutionDB):
                 raise ValueError(f"rejected_log[{idx}] keys mismatch")
             db.rejected_log.append(sandrune_evolve.GateDecision.from_dict(robj))
 
-        raw_hist = obj["reset_history"]
-        if type(raw_hist) is not list:
-            raise ValueError("reset_history must be a list")
         for idx, h_item in enumerate(raw_hist):
             hobj = _strict_dict(h_item, f"reset_history[{idx}]")
             if "island" in hobj and hobj["island"] not in registered_set:
@@ -901,23 +966,31 @@ def admit_evolved_candidate(
         reasons.append(f"event_exception:{exc}")
 
     # Cross-check SPV SHA-256: require valid 64-hex lowercase trace.spv_sha256 matching cert and bindings
+    cert_arts = cert.get("artifacts") if isinstance(cert, Mapping) else None
+    if isinstance(cert_arts, Mapping):
+        for extra_sha_field in ("baseline_spv_sha256", "canonical_spec_sha256"):
+            if not _is_valid_sha256_hex(cert_arts.get(extra_sha_field)):
+                reasons.append(f"ERR_CERT_{extra_sha_field.upper()}_MALFORMED")
+
     if trace_obj is not None:
         trace_spv = trace_obj.spv_sha256
         if trace_spv is None or (type(trace_spv) is str and not trace_spv.strip()):
             reasons.append("ERR_MISSING_TRACE_SPV_SHA256")
-        elif type(trace_spv) is not str or not _SHA256_RE.match(trace_spv):
+        elif not _is_valid_sha256_hex(trace_spv):
             reasons.append("ERR_TRACE_SPV_SHA256_MALFORMED")
         else:
             if isinstance(cert, Mapping):
-                cert_arts = cert.get("artifacts")
                 cert_spv = cert_arts.get("candidate_spv_sha256") if isinstance(cert_arts, Mapping) else None
-                if type(cert_spv) is not str or not _SHA256_RE.match(cert_spv):
+                if not _is_valid_sha256_hex(cert_spv):
                     reasons.append("ERR_MISSING_CERT_SPV_SHA256")
                 elif trace_spv != cert_spv:
                     reasons.append("ERR_TRACE_SPV_SHA256_MISMATCH")
             if bindings is not None:
-                if bindings.candidate_spv_sha256 is not None and trace_spv != bindings.candidate_spv_sha256:
-                    reasons.append("ERR_TRACE_SPV_SHA256_MISMATCH")
+                if bindings.candidate_spv_sha256 is not None:
+                    if not _is_valid_sha256_hex(bindings.candidate_spv_sha256):
+                        reasons.append("ERR_BINDINGS_SPV_SHA256_MALFORMED")
+                    elif trace_spv != bindings.candidate_spv_sha256:
+                        reasons.append("ERR_TRACE_SPV_SHA256_MISMATCH")
                 if bindings.candidate_spv_bytes is not None:
                     bind_sha = hashlib.sha256(bindings.candidate_spv_bytes).hexdigest()
                     if trace_spv != bind_sha:
@@ -931,7 +1004,8 @@ def admit_evolved_candidate(
             reasons.append(f"event_cert_verdict_not_proved:{event_cert.get('verdict')}")
         elif trace_obj is not None:
             expected_trace_sha = event_verifier._sha256_canonical(trace_obj.to_dict())
-            if event_cert.get("trace_sha256") != expected_trace_sha:
+            ev_trace_sha = event_cert.get("trace_sha256")
+            if not _is_valid_sha256_hex(ev_trace_sha) or ev_trace_sha != expected_trace_sha:
                 reasons.append("event_cert_trace_sha256_mismatch")
 
     # 3. Optional static prefilter on KernelGenome
@@ -1105,18 +1179,7 @@ def build_bootstrap_evolution_db(
     """
     gpu_prof, cpu_prof, _, arbitration = verify_sealed_profile(sealed_profile)
 
-    extra_islands: Dict[str, Dict[str, Any]] = {}
-    if not gpu_prof.is_cpu:
-        extra_islands[gpu_prof.name] = {
-            "focus": f"Zero-knowledge GPU island ({gpu_prof.arch})",
-            "target_backend": gpu_prof.name,
-            "default_max_spills": 0,
-        }
-    extra_islands[cpu_prof.name] = {
-        "focus": f"CPU fallback island ({cpu_prof.name} Q1_0/TQ1_0 + SKVP)",
-        "target_backend": cpu_prof.name,
-        "default_max_spills": 0,
-    }
+    extra_islands = _expected_bootstrap_extra_islands(gpu_prof, cpu_prof)
 
     db = BootstrapIslandEvolutionDB(
         extra_islands=extra_islands,

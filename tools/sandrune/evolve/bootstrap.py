@@ -19,8 +19,13 @@ from .device_profiles import DeviceProfile, compute_occupancy
 PROBE_VERSION = "sandrunes.probe.v1"
 PROFILE_VERSION = "sandrunes.device_profile.v1"
 
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _SLUG_RE = re.compile(r"[^a-z0-9_]+")
+
+
+def _is_valid_sha256_hex(val: Any) -> bool:
+    """Return True iff val is an exact 64-char lowercase hexadecimal string."""
+    return type(val) is str and len(val) == 64 and _SHA256_RE.fullmatch(val) is not None
 
 # PCI / Khronos Vulkan vendor IDs (hardware standard, not chip-name lookup)
 _VENDOR_BY_ID: Dict[int, str] = {
@@ -1239,7 +1244,7 @@ def verify_sealed_profile(payload: Any) -> Tuple[DeviceProfile, DeviceProfile, R
         raise ValueError(f"Unsupported profile_version {ver!r}; expected {PROFILE_VERSION!r}")
 
     digest = _strict_str(obj["profile_sha256"], "profile_sha256")
-    if not _SHA256_RE.match(digest):
+    if not _is_valid_sha256_hex(digest):
         raise ValueError("profile_sha256 must be 64 lowercase hex characters")
 
     body = {k: v for k, v in obj.items() if k != "profile_sha256"}

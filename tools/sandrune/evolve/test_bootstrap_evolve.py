@@ -1326,5 +1326,279 @@ GPU0:
             self.assertEqual(mod._parse_tg_tps(sample), 40.3)
 
 
+class TestRemediationPass2Regressions(unittest.TestCase):
+    def test_p1_01_trailing_newline_sha256_rejected_without_bindings_and_via_cli(self) -> None:
+        sealed = seal_runtime_profile(get_reference_probe("apple_m4_kk"))
+        gpu_prof, _, _, _ = verify_sealed_profile(sealed)
+        cert, bindings = _build_valid_proof_cert(target_profile="apple_agx_0x6f_coopmat", status="proved")
+        valid_sha = bindings.candidate_spv_sha256 or ""
+        bad_sha = valid_sha + "\n"
+
+        # 1. Trailing LF in sealed_profile.profile_sha256 rejected
+        bad_sealed = copy.deepcopy(sealed)
+        bad_sealed["profile_sha256"] = str(sealed["profile_sha256"]) + "\n"
+        with self.assertRaises(ValueError):
+            verify_sealed_profile(bad_sealed)
+
+        # 2. Trailing LF in BOTH cert.artifacts.candidate_spv_sha256 and trace.spv_sha256 WITHOUT bindings
+        bad_cert_both = copy.deepcopy(cert)
+        bad_cert_both["artifacts"]["candidate_spv_sha256"] = bad_sha
+        bad_trace_both = replace(_build_valid_trace(valid_sha), spv_sha256=bad_sha)
+        v_both = admit_evolved_candidate(
+            candidate_id="cand_lf_both_nobind",
+            island=gpu_prof.name,
+            shape_regime="q1_0_decode_n1",
+            kernel_family="q1_0_sb8_popcnt",
+            profile=gpu_prof,
+            cert=bad_cert_both,
+            trace=bad_trace_both,
+            measured_us=120.0,
+            bytes_moved=8.0e6,
+            flops=1.0e8,
+            bindings=None,
+            expected_cert_profile="apple_agx_0x6f_coopmat",
+        )
+        self.assertFalse(v_both.admitted)
+        self.assertIn("ERR_TRACE_SPV_SHA256_MALFORMED", v_both.reasons)
+
+        # 3. Trailing LF in cert.artifacts.candidate_spv_sha256 only (valid trace) WITHOUT bindings
+        v_cert_only = admit_evolved_candidate(
+            candidate_id="cand_lf_cert_nobind",
+            island=gpu_prof.name,
+            shape_regime="q1_0_decode_n1",
+            kernel_family="q1_0_sb8_popcnt",
+            profile=gpu_prof,
+            cert=bad_cert_both,
+            trace=_build_valid_trace(valid_sha),
+            measured_us=120.0,
+            bytes_moved=8.0e6,
+            flops=1.0e8,
+            bindings=None,
+            expected_cert_profile="apple_agx_0x6f_coopmat",
+        )
+        self.assertFalse(v_cert_only.admitted)
+        self.assertIn("ERR_MISSING_CERT_SPV_SHA256", v_cert_only.reasons)
+
+        # 4. Trailing LF in baseline_spv_sha256 / canonical_spec_sha256 WITHOUT bindings
+        for extra_field in ("baseline_spv_sha256", "canonical_spec_sha256"):
+            bad_cert_extra = copy.deepcopy(cert)
+            bad_cert_extra["artifacts"][extra_field] = str(cert["artifacts"][extra_field]) + "\n"
+            v_extra = admit_evolved_candidate(
+                candidate_id=f"cand_lf_{extra_field}",
+                island=gpu_prof.name,
+                shape_regime="q1_0_decode_n1",
+                kernel_family="q1_0_sb8_popcnt",
+                profile=gpu_prof,
+                cert=bad_cert_extra,
+                trace=_build_valid_trace(valid_sha),
+                measured_us=120.0,
+                bytes_moved=8.0e6,
+                flops=1.0e8,
+                bindings=None,
+                expected_cert_profile="apple_agx_0x6f_coopmat",
+            )
+            self.assertFalse(v_extra.admitted)
+
+        # 5. CLI unified-gate and unified-evolve WITHOUT --candidate-spv reject trailing LF SHA-256
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            prof_p = td_p / "m4.profile.json"
+            cert_p = td_p / "cert_lf.json"
+            trace_p = td_p / "trace_lf.json"
+            save_sealed_profile(prof_p, sealed)
+            cert_p.write_text(json.dumps(bad_cert_both, allow_nan=False), encoding="utf-8")
+            trace_p.write_text(json.dumps(bad_trace_both.to_dict(), allow_nan=False), encoding="utf-8")
+
+            for subcmd in ("unified-gate", "unified-evolve"):
+                p_cli = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "tools.sandrune.evolve",
+                        subcmd,
+                        "--profile",
+                        str(prof_p),
+                        "--island",
+                        gpu_prof.name,
+                        "--cert",
+                        str(cert_p),
+                        "--trace",
+                        str(trace_p),
+                        "--measured-us",
+                        "120.0",
+                        "--bytes-moved",
+                        "8000000",
+                        "--flops",
+                        "100000000",
+                        "--expected-cert-profile",
+                        "apple_agx_0x6f_coopmat",
+                        "--json",
+                    ],
+                    cwd=REPO_ROOT,
+                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(p_cli.returncode, 1, msg=f"subcmd={subcmd} stdout={p_cli.stdout}")
+                out = json.loads(p_cli.stdout)
+                self.assertFalse(out["admitted"])
+                self.assertIn("ERR_TRACE_SPV_SHA256_MALFORMED", out["reasons"])
+
+    def test_p1_02_sealed_and_standalone_archive_restoration_invariants(self) -> None:
+        sealed = seal_runtime_profile(get_reference_probe("adreno830"))
+        gpu_prof, cpu_prof, _, _ = verify_sealed_profile(sealed)
+        cert, bindings = _build_valid_proof_cert(target_profile="apple_agx_0x6f_coopmat", status="proved")
+        trace = _build_valid_trace(bindings.candidate_spv_sha256 or "")
+
+        db = build_bootstrap_evolution_db(
+            sealed,
+            measurements=[
+                {
+                    "candidate_id": "gpu_win_p2",
+                    "island": gpu_prof.name,
+                    "shape_regime": "decode_q1",
+                    "kernel_family": "q1_0_sb8_popcnt",
+                    "cert": cert,
+                    "trace": trace,
+                    "measured_us": 100.0,
+                    "bytes_moved": 7.68e6,
+                    "flops": 1.0e8,
+                    "bindings": bindings,
+                },
+                {
+                    "candidate_id": "cpu_win_p2",
+                    "island": cpu_prof.name,
+                    "shape_regime": "decode_q1",
+                    "kernel_family": "q1_0_neon_skvp",
+                    "cert": cert,
+                    "trace": trace,
+                    "measured_us": 250.0,
+                    "bytes_moved": 7.68e6,
+                    "flops": 1.0e8,
+                    "bindings": bindings,
+                },
+            ],
+        )
+        snap = db.to_dict()
+
+        mutations = []
+
+        # 1a. Deleted sealed_profile
+        m1a = copy.deepcopy(snap)
+        del m1a["sealed_profile"]
+        mutations.append(("deleted_sealed_profile", m1a))
+
+        # 1b. Deleted sealed_profile + tampered arbitration_routing
+        m1b = copy.deepcopy(snap)
+        del m1b["sealed_profile"]
+        m1b["arbitration_routing"]["overall_winner"] = "not_registered"
+        mutations.append(("deleted_sealed_profile_tampered_arb", m1b))
+
+        # 2. None sealed_profile_sha256
+        m2 = copy.deepcopy(snap)
+        m2["sealed_profile_sha256"] = None
+        mutations.append(("none_sealed_profile_sha256", m2))
+
+        # 3. None gpu_island
+        m3 = copy.deepcopy(snap)
+        m3["gpu_island"] = None
+        mutations.append(("none_gpu_island", m3))
+
+        # 4. None cpu_island
+        m4 = copy.deepcopy(snap)
+        m4["cpu_island"] = None
+        mutations.append(("none_cpu_island", m4))
+
+        # 5. Modified dynamic island target_backend = "wrong"
+        m5 = copy.deepcopy(snap)
+        m5["extra_islands"][gpu_prof.name]["target_backend"] = "wrong"
+        mutations.append(("wrong_extra_island_target_backend", m5))
+
+        # 6a. Cleared slice_winners while retained candidates exist
+        m6a = copy.deepcopy(snap)
+        m6a["slice_winners"] = []
+        mutations.append(("cleared_slice_winners", m6a))
+
+        # 6b. Injected stale/mismatching slice_winner
+        m6b = copy.deepcopy(snap)
+        m6b["slice_winners"][0]["candidate"]["candidate_id"] = "stale_fake_winner"
+        mutations.append(("stale_slice_winner", m6b))
+
+        # 7. Removed extra_islands + injected "wrong" island in island_names/islands/donors/counters
+        m7 = copy.deepcopy(snap)
+        del m7["extra_islands"]
+        m7["island_names"].append("wrong")
+        m7["islands"]["wrong"] = []
+        m7["island_donor_inspirations"]["wrong"] = []
+        m7["stagnation_counters"]["wrong"] = 0
+        m7["last_reset_step"]["wrong"] = -1
+        mutations.append(("removed_extra_islands_injected_wrong_island", m7))
+
+        for label, bad_snap in mutations:
+            with self.subTest(mutation=label):
+                with self.assertRaises(ValueError):
+                    BootstrapIslandEvolutionDB.from_dict(bad_snap)
+
+        # Standalone unsealed DB round-trip still works cleanly and validates slice_winners
+        from tools.sandrune.sandrune_evolve import Candidate
+
+        standalone = BootstrapIslandEvolutionDB()
+        c_low = Candidate(
+            candidate_id="static_low",
+            island="agx_decode",
+            shape_regime="q4_0_decode",
+            kernel_family="q4_0_sg2",
+            metrics={"island_score": 50.0, "aggregate_score": 50.0},
+            cert_status="proved",
+            event_status="proved",
+            compiler_ok=True,
+            numerical_pass=True,
+            spills=0,
+            max_allowed_spills=0,
+            non_regression_pass=True,
+        )
+        c_high = Candidate(
+            candidate_id="static_high",
+            island="agx_decode",
+            shape_regime="q4_0_decode",
+            kernel_family="q4_0_sg2",
+            metrics={"island_score": 85.0, "aggregate_score": 85.0},
+            cert_status="proved",
+            event_status="proved",
+            compiler_ok=True,
+            numerical_pass=True,
+            spills=0,
+            max_allowed_spills=0,
+            non_regression_pass=True,
+        )
+        standalone.add(c_low)
+        standalone.add(c_high)
+        standalone_snap = standalone.to_dict()
+        restored_standalone = BootstrapIslandEvolutionDB.from_dict(standalone_snap)
+        self.assertEqual(restored_standalone.to_dict(), standalone_snap)
+        win = restored_standalone.get_slice_winner("agx_decode", "q4_0_decode")
+        self.assertIsNotNone(win)
+        if win is not None:
+            self.assertEqual(win.candidate_id, "static_high")
+
+        # Standalone without optional keys (extra_islands / sealed_profile) still restores cleanly
+        standalone_min = copy.deepcopy(standalone_snap)
+        del standalone_min["extra_islands"]
+        del standalone_min["sealed_profile"]
+        self.assertEqual(BootstrapIslandEvolutionDB.from_dict(standalone_min).to_dict(), standalone_snap)
+
+        # Standalone with cleared or downgraded slice_winners fails closed
+        bad_standalone_clear = copy.deepcopy(standalone_snap)
+        bad_standalone_clear["slice_winners"] = []
+        with self.assertRaises(ValueError):
+            BootstrapIslandEvolutionDB.from_dict(bad_standalone_clear)
+
+        bad_standalone_stale = copy.deepcopy(standalone_snap)
+        bad_standalone_stale["slice_winners"][0]["candidate"] = c_low.to_dict()
+        with self.assertRaises(ValueError):
+            BootstrapIslandEvolutionDB.from_dict(bad_standalone_stale)
+
+
 if __name__ == "__main__":
     unittest.main()
