@@ -1,0 +1,2519 @@
+{
+  "archive_capacity": 25,
+  "capacity_per_island": 5,
+  "checks": {
+    "corpus_eligible_ge_100": true,
+    "corpus_failing_ge_20": true,
+    "corpus_total_ge_120": true,
+    "deterministic_roundtrip_ok": true,
+    "equal_archive_capacity": true,
+    "held_out_coverage_gain_ge_20pct": true,
+    "replay_coverage_gain_ge_20pct": true,
+    "replay_winners_100pct_retained": true,
+    "zero_eligibility_failures_promoted": true
+  },
+  "corpus_summary": {
+    "eligible_total": 110,
+    "failing_total": 28,
+    "held_out_candidates": 55,
+    "held_out_eligible": 45,
+    "held_out_failing": 10,
+    "held_out_slices": 20,
+    "replay_candidates": 83,
+    "replay_eligible": 65,
+    "replay_failing": 18,
+    "replay_slices": 20,
+    "total_candidates": 138
+  },
+  "coverage_comparison": {
+    "held_out": {
+      "absolute_gain": 0.6,
+      "greedy_coverage": 0.4,
+      "greedy_dropped_winners": [
+        "agx_decode:iq4_nl_decode_n4_heldout:iq4_nl_sb8_k8",
+        "agx_decode:q1_0_decode_n4_heldout:q1_0_sb8_popcnt",
+        "agx_decode:q5k_decode_n1_heldout:q4k_uvec4_0x5400",
+        "agx_decode:q6k_decode_n4_heldout:q6k_sb8_agx",
+        "intel_anv:intel_gen9_iq3_s_n8_heldout:intel_gen9_nr1_cap",
+        "intel_anv:intel_iq4_nl_n8_heldout:intel_iq4nl_sb8_k8_f16b",
+        "intel_anv:intel_mxfp4_sb16_n4_heldout:intel_mxfp4_sb16_row_stream",
+        "intel_anv:intel_q6k_mmv_n4_heldout:intel_q6k_sb8",
+        "kosmickrisp_metal:kk_iq2_xs_mmid_heldout:kk_uniform_b0_iq2xs",
+        "kosmickrisp_metal:kk_iq3_s_mmid_heldout:kk_uniform_b0_iq3s",
+        "kosmickrisp_metal:kk_iq3_xxs_mmid_n8_heldout:kk_no_mmid_batch",
+        "kosmickrisp_metal:kk_tq1_0_mm_heldout:kk_uniform_b0_iq1m"
+      ],
+      "greedy_recovered": 8,
+      "island_db_coverage": 1.0,
+      "island_db_recovered": 20,
+      "relative_gain": 1.5,
+      "total_slices": 20
+    },
+    "replay": {
+      "absolute_gain": 0.6,
+      "greedy_coverage": 0.4,
+      "greedy_dropped_winners": [
+        "agx_decode:iq4_nl_decode_n1:iq4_nl_sb8_k8",
+        "agx_decode:q1_0_decode_n1:q1_0_sb8_popcnt",
+        "agx_decode:q4k_decode_n1:q4k_uvec4_0x5400",
+        "agx_decode:q6k_decode_n1:q6k_sb8_agx",
+        "intel_anv:intel_gen9_iq2_xs_n8:intel_gen9_nr1_cap",
+        "intel_anv:intel_iq4_nl_n1:intel_iq4nl_sb8_k8_f16b",
+        "intel_anv:intel_mxfp4_sb16_n8:intel_mxfp4_sb16_row_stream",
+        "intel_anv:intel_q6k_mmv_n1:intel_q6k_sb8",
+        "kosmickrisp_metal:kk_iq1_m_mm:kk_uniform_b0_iq1m",
+        "kosmickrisp_metal:kk_iq2_xs_mm:kk_uniform_b0_iq2xs",
+        "kosmickrisp_metal:kk_iq3_s_mm:kk_uniform_b0_iq3s",
+        "kosmickrisp_metal:kk_iq3_xxs_mmid_n4:kk_no_mmid_batch"
+      ],
+      "greedy_recovered": 8,
+      "island_db_coverage": 1.0,
+      "island_db_recovered": 20,
+      "relative_gain": 1.5,
+      "total_slices": 20
+    }
+  },
+  "deterministic_sha256": "1145c3ebf6fcf287e79ac80d2f9302913e61ade16af9cc671e54d3ba97d0a4ad",
+  "eligibility_gate": {
+    "failures_promoted": 0,
+    "ground_truth_ineligible_total": 28,
+    "held_out_false_accepts": [],
+    "held_out_false_rejects": [],
+    "rejected_candidates": [
+      {
+        "candidate_id": "fail_q4k_0x6400_fp16_overflow",
+        "eligible": false,
+        "island": "agx_decode",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "numerical_failed"
+        ],
+        "shape_regime": "q4k_decode_n1"
+      },
+      {
+        "candidate_id": "fail_q6k_8lane_unaligned",
+        "eligible": false,
+        "island": "agx_decode",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "q6k_decode_n1"
+      },
+      {
+        "candidate_id": "fail_q1_0_lut4_default",
+        "eligible": false,
+        "island": "agx_decode",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "q1_0_decode_n1"
+      },
+      {
+        "candidate_id": "fail_q4k_n4_phased_bsplit",
+        "eligible": false,
+        "island": "agx_decode",
+        "reasons": [
+          "spills_exceeded:12>0",
+          "non_regression_failed"
+        ],
+        "shape_regime": "q4k_decode_n1"
+      },
+      {
+        "candidate_id": "fail_bf16_mul_mat_l_241_spills",
+        "eligible": false,
+        "island": "agx_prefill",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "spills_exceeded:241>0",
+          "non_regression_failed"
+        ],
+        "shape_regime": "dense_f16_pp512"
+      },
+      {
+        "candidate_id": "fail_agx_loadc_b_oob_tail",
+        "eligible": false,
+        "island": "agx_prefill",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "numerical_failed"
+        ],
+        "shape_regime": "dense_q4_0_pp512"
+      },
+      {
+        "candidate_id": "fail_agx_4warp_128x128_spill",
+        "eligible": false,
+        "island": "agx_prefill",
+        "reasons": [
+          "spills_exceeded:48>0",
+          "non_regression_failed"
+        ],
+        "shape_regime": "dense_f16_pp512"
+      },
+      {
+        "candidate_id": "fail_agx_0x6f_reg_overlap",
+        "eligible": false,
+        "island": "agx_prefill",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "numerical_failed"
+        ],
+        "shape_regime": "dense_q4_0_pp512"
+      },
+      {
+        "candidate_id": "fail_q6k_sb8_turing_regression",
+        "eligible": false,
+        "island": "rtx_turing",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "cm1_mxfp4_n512"
+      },
+      {
+        "candidate_id": "fail_gdn_naive_fp16_state_drift",
+        "eligible": false,
+        "island": "rtx_turing",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "numerical_failed"
+        ],
+        "shape_regime": "gdn_chunk_n512"
+      },
+      {
+        "candidate_id": "fail_turing_cm1_bk64_36352b",
+        "eligible": false,
+        "island": "rtx_turing",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "cm1_mxfp4_n512"
+      },
+      {
+        "candidate_id": "fail_turing_gdn_flops_908_submits",
+        "eligible": false,
+        "island": "rtx_turing",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "gdn_chunk_n512"
+      },
+      {
+        "candidate_id": "fail_intel_gen9_nr2_n8_345_spills",
+        "eligible": false,
+        "island": "intel_anv",
+        "reasons": [
+          "spills_exceeded:345>140",
+          "non_regression_failed"
+        ],
+        "shape_regime": "intel_gen9_iq2_xs_n8"
+      },
+      {
+        "candidate_id": "fail_intel_aos_iq4_nl_cast_y_f16",
+        "eligible": false,
+        "island": "intel_anv",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "intel_iq4_nl_n1"
+      },
+      {
+        "candidate_id": "fail_intel_mxfp4_k32_270_spills",
+        "eligible": false,
+        "island": "intel_anv",
+        "reasons": [
+          "spills_exceeded:270>140",
+          "non_regression_failed"
+        ],
+        "shape_regime": "intel_mxfp4_sb16_n8"
+      },
+      {
+        "candidate_id": "fail_kk_iq2_xs_mixed_binding0",
+        "eligible": false,
+        "island": "kosmickrisp_metal",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "numerical_failed"
+        ],
+        "shape_regime": "kk_iq2_xs_mm"
+      },
+      {
+        "candidate_id": "fail_kk_iq3_s_mixed_binding0",
+        "eligible": false,
+        "island": "kosmickrisp_metal",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "numerical_failed"
+        ],
+        "shape_regime": "kk_iq3_s_mm"
+      },
+      {
+        "candidate_id": "fail_kk_unresolved_cert",
+        "eligible": false,
+        "island": "kosmickrisp_metal",
+        "reasons": [
+          "cert_status_not_proved:unresolved"
+        ],
+        "shape_regime": "kk_iq1_m_mm"
+      },
+      {
+        "candidate_id": "fail_ho_q5_0_pure_f16vec2_overflow",
+        "eligible": false,
+        "island": "agx_decode",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "numerical_failed"
+        ],
+        "shape_regime": "q5k_decode_n1_heldout"
+      },
+      {
+        "candidate_id": "fail_ho_mxfp4_agx_sg2_nr4",
+        "eligible": false,
+        "island": "agx_decode",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "iq4_nl_decode_n4_heldout"
+      },
+      {
+        "candidate_id": "fail_ho_fa_cm1_kvsep_227_spills",
+        "eligible": false,
+        "island": "agx_prefill",
+        "reasons": [
+          "spills_exceeded:227>0",
+          "non_regression_failed"
+        ],
+        "shape_regime": "dense_q8_0_pp512_heldout"
+      },
+      {
+        "candidate_id": "fail_ho_fa_double_br32",
+        "eligible": false,
+        "island": "agx_prefill",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "dense_q4_k_pp512_heldout"
+      },
+      {
+        "candidate_id": "fail_ho_mxfp4_e254_nan",
+        "eligible": false,
+        "island": "rtx_turing",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "numerical_failed"
+        ],
+        "shape_regime": "cm1_q4_0_mmid_n64_heldout"
+      },
+      {
+        "candidate_id": "fail_ho_fa_hsk256_q8_32688b",
+        "eligible": false,
+        "island": "rtx_turing",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "fa_scalar_kv20000_hsk128_heldout"
+      },
+      {
+        "candidate_id": "fail_ho_intel_q5_0_4x_unroll_201_spills",
+        "eligible": false,
+        "island": "intel_anv",
+        "reasons": [
+          "spills_exceeded:201>16",
+          "non_regression_failed"
+        ],
+        "shape_regime": "intel_iq4_nl_n8_heldout"
+      },
+      {
+        "candidate_id": "fail_ho_intel_fa_stage1",
+        "eligible": false,
+        "island": "intel_anv",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "intel_gen9_iq3_s_n8_heldout"
+      },
+      {
+        "candidate_id": "fail_ho_kk_mmid_batch_enabled",
+        "eligible": false,
+        "island": "kosmickrisp_metal",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "kk_iq3_xxs_mmid_n8_heldout"
+      },
+      {
+        "candidate_id": "fail_ho_kk_unsupported_event_compile",
+        "eligible": false,
+        "island": "kosmickrisp_metal",
+        "reasons": [
+          "event_status_not_proved:unsupported",
+          "compiler_failed"
+        ],
+        "shape_regime": "kk_tq1_0_mm_heldout"
+      }
+    ],
+    "rejection_rate": 1.0,
+    "replay_false_accepts": [],
+    "replay_false_rejects": [],
+    "total_rejected_all": 28,
+    "total_rejected_held_out": 10,
+    "total_rejected_replay": 18
+  },
+  "island_db_state": {
+    "capacity_per_island": 5,
+    "island_donor_inspirations": {
+      "agx_decode": [
+        {
+          "candidate_id": "agx_pre_q4_0_v3_16w_bk64",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "gprs": 81,
+            "notes": "2.70 TFLOPS q4_0, 0 spills",
+            "shmem_bytes": 32768
+          },
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_16warp_128x128_bk64",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_pre_q4_0_v2_bk32",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 95.6,
+            "island_score": 98.4
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "dense_q4_0_pp512",
+          "spills": 0
+        },
+        {
+          "candidate_id": "agx_pre_f16_v4_16w_128x128_bk64",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "gprs": 84,
+            "notes": "2.50 TFLOPS f16, 0 spills",
+            "shmem_bytes": 32768
+          },
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_16warp_128x128_bk64",
+          "lineage": {
+            "generation": 3,
+            "parent_id": "agx_pre_f16_v3_alias_pad",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 94.8,
+            "island_score": 97.6
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "dense_f16_pp512",
+          "spills": 0
+        },
+        {
+          "candidate_id": "agx_pre_moe_v3_8w_128x64_bk32",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "+24.8%..+37.9%, 2 WGs/core",
+            "shmem_bytes": 12544
+          },
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_8warp_128x64_bk32_id",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_pre_moe_v2_8w_128x64_bk32_s1",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 91.2,
+            "island_score": 96.0
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "moe_mmid_bk32_l",
+          "spills": 0
+        }
+      ],
+      "agx_prefill": [],
+      "intel_anv": [
+        {
+          "candidate_id": "rtx_cm1_mxfp4_v3_wide16_19456b",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "2 CTAs/SM, 12.58 TFLOPS, 0 spills",
+            "regs": 117,
+            "shmem_bytes": 19456
+          },
+          "event_status": "proved",
+          "island": "rtx_turing",
+          "kernel_family": "turing_cm1_wide16_19456b",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "rtx_cm1_mxfp4_v2_wide8",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 96.4,
+            "island_score": 98.9
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "cm1_mxfp4_n512",
+          "spills": 0
+        },
+        {
+          "candidate_id": "agx_pre_q4_0_v3_16w_bk64",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "gprs": 81,
+            "notes": "2.70 TFLOPS q4_0, 0 spills",
+            "shmem_bytes": 32768
+          },
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_16warp_128x128_bk64",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_pre_q4_0_v2_bk32",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 95.6,
+            "island_score": 98.4
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "dense_q4_0_pp512",
+          "spills": 0
+        },
+        {
+          "candidate_id": "agx_pre_f16_v4_16w_128x128_bk64",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "gprs": 84,
+            "notes": "2.50 TFLOPS f16, 0 spills",
+            "shmem_bytes": 32768
+          },
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_16warp_128x128_bk64",
+          "lineage": {
+            "generation": 3,
+            "parent_id": "agx_pre_f16_v3_alias_pad",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 94.8,
+            "island_score": 97.6
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "dense_f16_pp512",
+          "spills": 0
+        }
+      ],
+      "kosmickrisp_metal": [],
+      "rtx_turing": [
+        {
+          "candidate_id": "agx_pre_q4_0_v3_16w_bk64",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "gprs": 81,
+            "notes": "2.70 TFLOPS q4_0, 0 spills",
+            "shmem_bytes": 32768
+          },
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_16warp_128x128_bk64",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_pre_q4_0_v2_bk32",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 95.6,
+            "island_score": 98.4
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "dense_q4_0_pp512",
+          "spills": 0
+        },
+        {
+          "candidate_id": "agx_pre_f16_v4_16w_128x128_bk64",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "gprs": 84,
+            "notes": "2.50 TFLOPS f16, 0 spills",
+            "shmem_bytes": 32768
+          },
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_16warp_128x128_bk64",
+          "lineage": {
+            "generation": 3,
+            "parent_id": "agx_pre_f16_v3_alias_pad",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 94.8,
+            "island_score": 97.6
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "dense_f16_pp512",
+          "spills": 0
+        },
+        {
+          "candidate_id": "agx_dec_q4k_v3_0x5400_nr4",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "8-lane uvec4 nr=4 0x54005400u 115.1 GB/s"
+          },
+          "event_status": "proved",
+          "island": "agx_decode",
+          "kernel_family": "q4k_uvec4_0x5400",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_dec_q4k_v2_sg2_nr2",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 81.5,
+            "island_score": 96.2
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "q4k_decode_n1",
+          "spills": 0
+        }
+      ]
+    },
+    "islands": {
+      "agx_decode": [
+        {
+          "candidate_id": "agx_dec_q4k_v3_0x5400_nr4",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "8-lane uvec4 nr=4 0x54005400u 115.1 GB/s"
+          },
+          "event_status": "proved",
+          "island": "agx_decode",
+          "kernel_family": "q4k_uvec4_0x5400",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_dec_q4k_v2_sg2_nr2",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 81.5,
+            "island_score": 96.2
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "q4k_decode_n1",
+          "spills": 0
+        },
+        {
+          "candidate_id": "agx_dec_iq4nl_v3_sb8_k8_hoist2",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "gprs": 75,
+            "notes": "304.64 us, 75 GPRs, 0 spills"
+          },
+          "event_status": "proved",
+          "island": "agx_decode",
+          "kernel_family": "iq4_nl_sb8_k8",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_dec_iq4nl_v2_sb8_k8_nohoist",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 54.0,
+            "island_score": 95.8
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "iq4_nl_decode_n1",
+          "spills": 0
+        },
+        {
+          "candidate_id": "agx_dec_q6k_v3_sb8",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "Q6_K_SB8 on Honeykrisp, gated off on Turing"
+          },
+          "event_status": "proved",
+          "island": "agx_decode",
+          "kernel_family": "q6k_sb8_agx",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_dec_q6k_v2_16lane",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 51.2,
+            "island_score": 94.5
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "q6k_decode_n1",
+          "spills": 0
+        },
+        {
+          "candidate_id": "agx_dec_q1_0_v3_sb8_b8_popcnt",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "144B SB8 B=8 Z3 bit-exact popcount"
+          },
+          "event_status": "proved",
+          "island": "agx_decode",
+          "kernel_family": "q1_0_sb8_popcnt",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_dec_q1_0_v2_pc_b6",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 49.0,
+            "island_score": 93.4
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "q1_0_decode_n1",
+          "spills": 0
+        },
+        {
+          "candidate_id": "agx_dec_q4k_v4_nr4_alt",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {},
+          "event_status": "proved",
+          "island": "agx_decode",
+          "kernel_family": "q4k_uvec4_0x5400",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_dec_q4k_v2_sg2_nr2",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 79.4,
+            "island_score": 92.8
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "q4k_decode_n1",
+          "spills": 0
+        }
+      ],
+      "agx_prefill": [
+        {
+          "candidate_id": "agx_pre_q4_0_v3_16w_bk64",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "gprs": 81,
+            "notes": "2.70 TFLOPS q4_0, 0 spills",
+            "shmem_bytes": 32768
+          },
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_16warp_128x128_bk64",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_pre_q4_0_v2_bk32",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 95.6,
+            "island_score": 98.4
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "dense_q4_0_pp512",
+          "spills": 0
+        },
+        {
+          "candidate_id": "agx_pre_f16_v4_16w_128x128_bk64",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "gprs": 84,
+            "notes": "2.50 TFLOPS f16, 0 spills",
+            "shmem_bytes": 32768
+          },
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_16warp_128x128_bk64",
+          "lineage": {
+            "generation": 3,
+            "parent_id": "agx_pre_f16_v3_alias_pad",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 94.8,
+            "island_score": 97.6
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "dense_f16_pp512",
+          "spills": 0
+        },
+        {
+          "candidate_id": "agx_pre_moe_v3_8w_128x64_bk32",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "+24.8%..+37.9%, 2 WGs/core",
+            "shmem_bytes": 12544
+          },
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_8warp_128x64_bk32_id",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_pre_moe_v2_8w_128x64_bk32_s1",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 91.2,
+            "island_score": 96.0
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "moe_mmid_bk32_l",
+          "spills": 0
+        },
+        {
+          "candidate_id": "agx_pre_mxfp4_v3_l128_bk32",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "clamped BK=32 mul_mat_l 2.52 TFLOPS"
+          },
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_lut_bk32_mul_mat_l",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_pre_mxfp4_v2_m64_bk32",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 89.8,
+            "island_score": 95.8
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "lut_mxfp4_pp512",
+          "spills": 0
+        },
+        {
+          "candidate_id": "agx_pre_q4_0_v4_alt_prefetch",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {},
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_16warp_128x128_bk64",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_pre_q4_0_v2_bk32",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 93.2,
+            "island_score": 95.1
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "dense_q4_0_pp512",
+          "spills": 0
+        }
+      ],
+      "intel_anv": [
+        {
+          "candidate_id": "intel_q6k_v3_sb8",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "Q6_K_SB8 strong win on Intel UHD"
+          },
+          "event_status": "proved",
+          "island": "intel_anv",
+          "kernel_family": "intel_q6k_sb8",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "intel_q6k_v2_pack32",
+            "split": "replay"
+          },
+          "max_allowed_spills": 140,
+          "metrics": {
+            "aggregate_score": 46.8,
+            "island_score": 95.6
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "intel_q6k_mmv_n1",
+          "spills": 0
+        },
+        {
+          "candidate_id": "intel_iq4nl_v3_sb8_k8_f16b",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "2.74 ms, f16_b gated to IQ4_NL_SB8"
+          },
+          "event_status": "proved",
+          "island": "intel_anv",
+          "kernel_family": "intel_iq4nl_sb8_k8_f16b",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "intel_iq4nl_v2_sb8_k8_f32b",
+            "split": "replay"
+          },
+          "max_allowed_spills": 140,
+          "metrics": {
+            "aggregate_score": 49.2,
+            "island_score": 94.9
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "intel_iq4_nl_n1",
+          "spills": 0
+        },
+        {
+          "candidate_id": "intel_mxfp4_v3_sb16_k8_stream",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "NUM_ROWS==1 B-streaming 13.13 ms"
+          },
+          "event_status": "proved",
+          "island": "intel_anv",
+          "kernel_family": "intel_mxfp4_sb16_row_stream",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "intel_mxfp4_v2_sb16_k8_nostream",
+            "split": "replay"
+          },
+          "max_allowed_spills": 140,
+          "metrics": {
+            "aggregate_score": 47.1,
+            "island_score": 93.2
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "intel_mxfp4_sb16_n8",
+          "spills": 4
+        },
+        {
+          "candidate_id": "intel_iq2xs_v2_nr2_n34_nr1_n5",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "nr=2 at n=3..4, nr=1 cap at n>=5, 16.01 ms"
+          },
+          "event_status": "proved",
+          "island": "intel_anv",
+          "kernel_family": "intel_gen9_nr1_cap",
+          "lineage": {
+            "generation": 1,
+            "parent_id": "intel_iq2xs_v1_nr1_all",
+            "split": "replay"
+          },
+          "max_allowed_spills": 140,
+          "metrics": {
+            "aggregate_score": 41.5,
+            "island_score": 92.8
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "intel_gen9_iq2_xs_n8",
+          "spills": 136
+        }
+      ],
+      "kosmickrisp_metal": [
+        {
+          "candidate_id": "kk_iq3xxs_v2_no_mmid_batch",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "MMID_BATCH scoped off KosmicKrisp 1696.5 us"
+          },
+          "event_status": "proved",
+          "island": "kosmickrisp_metal",
+          "kernel_family": "kk_no_mmid_batch",
+          "lineage": {
+            "generation": 1,
+            "parent_id": "kk_iq3xxs_v1_default_mmid",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 53.6,
+            "island_score": 95.1
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "kk_iq3_xxs_mmid_n4",
+          "spills": 0
+        },
+        {
+          "candidate_id": "kk_iq3s_v2_packed16_b0",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "strictly uniform data_a_packed16 56/56"
+          },
+          "event_status": "proved",
+          "island": "kosmickrisp_metal",
+          "kernel_family": "kk_uniform_b0_iq3s",
+          "lineage": {
+            "generation": 1,
+            "parent_id": "kk_iq3s_v1_scalar_b0",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 52.4,
+            "island_score": 94.6
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "kk_iq3_s_mm",
+          "spills": 0
+        },
+        {
+          "candidate_id": "kk_iq2xs_v2_packed16_shsmask",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "uniform binding=0 + sh_smask TG-SRAM"
+          },
+          "event_status": "proved",
+          "island": "kosmickrisp_metal",
+          "kernel_family": "kk_uniform_b0_iq2xs",
+          "lineage": {
+            "generation": 1,
+            "parent_id": "kk_iq2xs_v1_scalar_b0",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 50.8,
+            "island_score": 93.8
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "kk_iq2_xs_mm",
+          "spills": 0
+        },
+        {
+          "candidate_id": "kk_iq1m_v2_uniform_b0",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "uniform binding=0 49/49 pass"
+          },
+          "event_status": "proved",
+          "island": "kosmickrisp_metal",
+          "kernel_family": "kk_uniform_b0_iq1m",
+          "lineage": {
+            "generation": 1,
+            "parent_id": "kk_iq1m_v1_scalar_b0",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 48.2,
+            "island_score": 92.4
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "kk_iq1_m_mm",
+          "spills": 0
+        },
+        {
+          "candidate_id": "kk_iq3xxs_v1_default_mmid",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {},
+          "event_status": "proved",
+          "island": "kosmickrisp_metal",
+          "kernel_family": "kk_no_mmid_batch",
+          "lineage": {
+            "generation": 0,
+            "parent_id": null,
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 44.5,
+            "island_score": 76.0
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "kk_iq3_xxs_mmid_n4",
+          "spills": 0
+        }
+      ],
+      "rtx_turing": [
+        {
+          "candidate_id": "rtx_cm1_mxfp4_v3_wide16_19456b",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "2 CTAs/SM, 12.58 TFLOPS, 0 spills",
+            "regs": 117,
+            "shmem_bytes": 19456
+          },
+          "event_status": "proved",
+          "island": "rtx_turing",
+          "kernel_family": "turing_cm1_wide16_19456b",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "rtx_cm1_mxfp4_v2_wide8",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 96.4,
+            "island_score": 98.9
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "cm1_mxfp4_n512",
+          "spills": 0
+        },
+        {
+          "candidate_id": "rtx_dp4a_q4k_v3_uvec4_maxtpe2",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "DP4A rows=4 uvec4 packed128 max_tpe=2"
+          },
+          "event_status": "proved",
+          "island": "rtx_turing",
+          "kernel_family": "turing_dp4a_uvec4",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "rtx_dp4a_q4k_v2_rows4_aos",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 92.6,
+            "island_score": 96.4
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "dp4a_mmvq_q4k_n1",
+          "spills": 0
+        },
+        {
+          "candidate_id": "rtx_gdn_v3_slm_split_sg8",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "USE_SLM_CHUNK split sg=8 1445 us",
+            "shmem_bytes": 8256
+          },
+          "event_status": "proved",
+          "island": "rtx_turing",
+          "kernel_family": "turing_gdn_slm_split_sg8",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "rtx_gdn_v2_slm_sg4",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 91.8,
+            "island_score": 95.2
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "gdn_chunk_n512",
+          "spills": 0
+        },
+        {
+          "candidate_id": "rtx_fa_v3_splitk4_hsk128",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "4x split_k guarded HSK<=128"
+          },
+          "event_status": "proved",
+          "island": "rtx_turing",
+          "kernel_family": "turing_fa_splitk4_guarded",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "rtx_fa_v2_splitk2",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 90.5,
+            "island_score": 94.8
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "fa_scalar_kv16384_hsk128",
+          "spills": 0
+        }
+      ]
+    },
+    "last_reset_step": {
+      "agx_decode": 25,
+      "agx_prefill": -1,
+      "intel_anv": 50,
+      "kosmickrisp_metal": -1,
+      "rtx_turing": 75
+    },
+    "rejected_log": [
+      {
+        "candidate_id": "fail_q4k_0x6400_fp16_overflow",
+        "eligible": false,
+        "island": "agx_decode",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "numerical_failed"
+        ],
+        "shape_regime": "q4k_decode_n1"
+      },
+      {
+        "candidate_id": "fail_q6k_8lane_unaligned",
+        "eligible": false,
+        "island": "agx_decode",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "q6k_decode_n1"
+      },
+      {
+        "candidate_id": "fail_q1_0_lut4_default",
+        "eligible": false,
+        "island": "agx_decode",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "q1_0_decode_n1"
+      },
+      {
+        "candidate_id": "fail_q4k_n4_phased_bsplit",
+        "eligible": false,
+        "island": "agx_decode",
+        "reasons": [
+          "spills_exceeded:12>0",
+          "non_regression_failed"
+        ],
+        "shape_regime": "q4k_decode_n1"
+      },
+      {
+        "candidate_id": "fail_bf16_mul_mat_l_241_spills",
+        "eligible": false,
+        "island": "agx_prefill",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "spills_exceeded:241>0",
+          "non_regression_failed"
+        ],
+        "shape_regime": "dense_f16_pp512"
+      },
+      {
+        "candidate_id": "fail_agx_loadc_b_oob_tail",
+        "eligible": false,
+        "island": "agx_prefill",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "numerical_failed"
+        ],
+        "shape_regime": "dense_q4_0_pp512"
+      },
+      {
+        "candidate_id": "fail_agx_4warp_128x128_spill",
+        "eligible": false,
+        "island": "agx_prefill",
+        "reasons": [
+          "spills_exceeded:48>0",
+          "non_regression_failed"
+        ],
+        "shape_regime": "dense_f16_pp512"
+      },
+      {
+        "candidate_id": "fail_agx_0x6f_reg_overlap",
+        "eligible": false,
+        "island": "agx_prefill",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "numerical_failed"
+        ],
+        "shape_regime": "dense_q4_0_pp512"
+      },
+      {
+        "candidate_id": "fail_q6k_sb8_turing_regression",
+        "eligible": false,
+        "island": "rtx_turing",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "cm1_mxfp4_n512"
+      },
+      {
+        "candidate_id": "fail_gdn_naive_fp16_state_drift",
+        "eligible": false,
+        "island": "rtx_turing",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "numerical_failed"
+        ],
+        "shape_regime": "gdn_chunk_n512"
+      },
+      {
+        "candidate_id": "fail_turing_cm1_bk64_36352b",
+        "eligible": false,
+        "island": "rtx_turing",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "cm1_mxfp4_n512"
+      },
+      {
+        "candidate_id": "fail_turing_gdn_flops_908_submits",
+        "eligible": false,
+        "island": "rtx_turing",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "gdn_chunk_n512"
+      },
+      {
+        "candidate_id": "fail_intel_gen9_nr2_n8_345_spills",
+        "eligible": false,
+        "island": "intel_anv",
+        "reasons": [
+          "spills_exceeded:345>140",
+          "non_regression_failed"
+        ],
+        "shape_regime": "intel_gen9_iq2_xs_n8"
+      },
+      {
+        "candidate_id": "fail_intel_aos_iq4_nl_cast_y_f16",
+        "eligible": false,
+        "island": "intel_anv",
+        "reasons": [
+          "non_regression_failed"
+        ],
+        "shape_regime": "intel_iq4_nl_n1"
+      },
+      {
+        "candidate_id": "fail_intel_mxfp4_k32_270_spills",
+        "eligible": false,
+        "island": "intel_anv",
+        "reasons": [
+          "spills_exceeded:270>140",
+          "non_regression_failed"
+        ],
+        "shape_regime": "intel_mxfp4_sb16_n8"
+      },
+      {
+        "candidate_id": "fail_kk_iq2_xs_mixed_binding0",
+        "eligible": false,
+        "island": "kosmickrisp_metal",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "numerical_failed"
+        ],
+        "shape_regime": "kk_iq2_xs_mm"
+      },
+      {
+        "candidate_id": "fail_kk_iq3_s_mixed_binding0",
+        "eligible": false,
+        "island": "kosmickrisp_metal",
+        "reasons": [
+          "cert_status_not_proved:falsified",
+          "numerical_failed"
+        ],
+        "shape_regime": "kk_iq3_s_mm"
+      },
+      {
+        "candidate_id": "fail_kk_unresolved_cert",
+        "eligible": false,
+        "island": "kosmickrisp_metal",
+        "reasons": [
+          "cert_status_not_proved:unresolved"
+        ],
+        "shape_regime": "kk_iq1_m_mm"
+      }
+    ],
+    "reset_history": [
+      {
+        "before_ids": [
+          "agx_dec_q4k_v3_0x5400_nr4",
+          "agx_dec_iq4nl_v3_sb8_k8_hoist2",
+          "agx_dec_q6k_v3_sb8",
+          "agx_dec_q1_0_v3_sb8_b8_popcnt",
+          "agx_dec_iq4nl_v2_sb8_k8_nohoist"
+        ],
+        "donor_inspiration_ids": [
+          "agx_pre_q4_0_v3_16w_bk64",
+          "agx_pre_f16_v4_16w_128x128_bk64",
+          "agx_pre_moe_v3_8w_128x64_bk32"
+        ],
+        "island": "agx_decode",
+        "preserved_slice_winner_ids": [
+          "agx_dec_q4k_v3_0x5400_nr4",
+          "agx_dec_iq4nl_v3_sb8_k8_hoist2",
+          "agx_dec_q6k_v3_sb8",
+          "agx_dec_q1_0_v3_sb8_b8_popcnt"
+        ],
+        "reason": "worst_island_mean_score",
+        "reseeded_ids": [
+          "agx_dec_q4k_v3_0x5400_nr4",
+          "agx_dec_iq4nl_v3_sb8_k8_hoist2",
+          "agx_dec_q6k_v3_sb8",
+          "agx_dec_q1_0_v3_sb8_b8_popcnt"
+        ],
+        "step": 25
+      },
+      {
+        "before_ids": [
+          "intel_q6k_v3_sb8",
+          "intel_iq4nl_v3_sb8_k8_f16b",
+          "intel_mxfp4_v3_sb16_k8_stream",
+          "intel_iq2xs_v2_nr2_n34_nr1_n5",
+          "intel_iq4nl_v2_sb8_k8_f32b"
+        ],
+        "donor_inspiration_ids": [
+          "rtx_cm1_mxfp4_v3_wide16_19456b",
+          "agx_pre_q4_0_v3_16w_bk64",
+          "agx_pre_f16_v4_16w_128x128_bk64"
+        ],
+        "island": "intel_anv",
+        "preserved_slice_winner_ids": [
+          "intel_q6k_v3_sb8",
+          "intel_iq4nl_v3_sb8_k8_f16b",
+          "intel_mxfp4_v3_sb16_k8_stream",
+          "intel_iq2xs_v2_nr2_n34_nr1_n5"
+        ],
+        "reason": "worst_island_mean_score",
+        "reseeded_ids": [
+          "intel_q6k_v3_sb8",
+          "intel_iq4nl_v3_sb8_k8_f16b",
+          "intel_mxfp4_v3_sb16_k8_stream",
+          "intel_iq2xs_v2_nr2_n34_nr1_n5"
+        ],
+        "step": 50
+      },
+      {
+        "before_ids": [
+          "rtx_cm1_mxfp4_v3_wide16_19456b",
+          "rtx_dp4a_q4k_v3_uvec4_maxtpe2",
+          "rtx_cm1_mxfp4_v4_alt_sched",
+          "rtx_gdn_v3_slm_split_sg8",
+          "rtx_fa_v3_splitk4_hsk128"
+        ],
+        "donor_inspiration_ids": [
+          "agx_pre_q4_0_v3_16w_bk64",
+          "agx_pre_f16_v4_16w_128x128_bk64",
+          "agx_dec_q4k_v3_0x5400_nr4"
+        ],
+        "island": "rtx_turing",
+        "preserved_slice_winner_ids": [
+          "rtx_cm1_mxfp4_v3_wide16_19456b",
+          "rtx_dp4a_q4k_v3_uvec4_maxtpe2",
+          "rtx_gdn_v3_slm_split_sg8",
+          "rtx_fa_v3_splitk4_hsk128"
+        ],
+        "reason": "stagnation_threshold_exceeded",
+        "reseeded_ids": [
+          "rtx_cm1_mxfp4_v3_wide16_19456b",
+          "rtx_dp4a_q4k_v3_uvec4_maxtpe2",
+          "rtx_gdn_v3_slm_split_sg8",
+          "rtx_fa_v3_splitk4_hsk128"
+        ],
+        "step": 75
+      }
+    ],
+    "seed": 20261213,
+    "slice_winners": [
+      {
+        "candidate": {
+          "candidate_id": "agx_dec_iq4nl_v3_sb8_k8_hoist2",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "gprs": 75,
+            "notes": "304.64 us, 75 GPRs, 0 spills"
+          },
+          "event_status": "proved",
+          "island": "agx_decode",
+          "kernel_family": "iq4_nl_sb8_k8",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_dec_iq4nl_v2_sb8_k8_nohoist",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 54.0,
+            "island_score": 95.8
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "iq4_nl_decode_n1",
+          "spills": 0
+        },
+        "island": "agx_decode",
+        "shape_regime": "iq4_nl_decode_n1"
+      },
+      {
+        "candidate": {
+          "candidate_id": "agx_dec_q1_0_v3_sb8_b8_popcnt",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "144B SB8 B=8 Z3 bit-exact popcount"
+          },
+          "event_status": "proved",
+          "island": "agx_decode",
+          "kernel_family": "q1_0_sb8_popcnt",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_dec_q1_0_v2_pc_b6",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 49.0,
+            "island_score": 93.4
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "q1_0_decode_n1",
+          "spills": 0
+        },
+        "island": "agx_decode",
+        "shape_regime": "q1_0_decode_n1"
+      },
+      {
+        "candidate": {
+          "candidate_id": "agx_dec_q4k_v3_0x5400_nr4",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "8-lane uvec4 nr=4 0x54005400u 115.1 GB/s"
+          },
+          "event_status": "proved",
+          "island": "agx_decode",
+          "kernel_family": "q4k_uvec4_0x5400",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_dec_q4k_v2_sg2_nr2",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 81.5,
+            "island_score": 96.2
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "q4k_decode_n1",
+          "spills": 0
+        },
+        "island": "agx_decode",
+        "shape_regime": "q4k_decode_n1"
+      },
+      {
+        "candidate": {
+          "candidate_id": "agx_dec_q6k_v3_sb8",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "Q6_K_SB8 on Honeykrisp, gated off on Turing"
+          },
+          "event_status": "proved",
+          "island": "agx_decode",
+          "kernel_family": "q6k_sb8_agx",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_dec_q6k_v2_16lane",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 51.2,
+            "island_score": 94.5
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "q6k_decode_n1",
+          "spills": 0
+        },
+        "island": "agx_decode",
+        "shape_regime": "q6k_decode_n1"
+      },
+      {
+        "candidate": {
+          "candidate_id": "agx_pre_f16_v4_16w_128x128_bk64",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "gprs": 84,
+            "notes": "2.50 TFLOPS f16, 0 spills",
+            "shmem_bytes": 32768
+          },
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_16warp_128x128_bk64",
+          "lineage": {
+            "generation": 3,
+            "parent_id": "agx_pre_f16_v3_alias_pad",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 94.8,
+            "island_score": 97.6
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "dense_f16_pp512",
+          "spills": 0
+        },
+        "island": "agx_prefill",
+        "shape_regime": "dense_f16_pp512"
+      },
+      {
+        "candidate": {
+          "candidate_id": "agx_pre_q4_0_v3_16w_bk64",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "gprs": 81,
+            "notes": "2.70 TFLOPS q4_0, 0 spills",
+            "shmem_bytes": 32768
+          },
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_16warp_128x128_bk64",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_pre_q4_0_v2_bk32",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 95.6,
+            "island_score": 98.4
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "dense_q4_0_pp512",
+          "spills": 0
+        },
+        "island": "agx_prefill",
+        "shape_regime": "dense_q4_0_pp512"
+      },
+      {
+        "candidate": {
+          "candidate_id": "agx_pre_mxfp4_v3_l128_bk32",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "clamped BK=32 mul_mat_l 2.52 TFLOPS"
+          },
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_lut_bk32_mul_mat_l",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_pre_mxfp4_v2_m64_bk32",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 89.8,
+            "island_score": 95.8
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "lut_mxfp4_pp512",
+          "spills": 0
+        },
+        "island": "agx_prefill",
+        "shape_regime": "lut_mxfp4_pp512"
+      },
+      {
+        "candidate": {
+          "candidate_id": "agx_pre_moe_v3_8w_128x64_bk32",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "+24.8%..+37.9%, 2 WGs/core",
+            "shmem_bytes": 12544
+          },
+          "event_status": "proved",
+          "island": "agx_prefill",
+          "kernel_family": "agx_8warp_128x64_bk32_id",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "agx_pre_moe_v2_8w_128x64_bk32_s1",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 91.2,
+            "island_score": 96.0
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "moe_mmid_bk32_l",
+          "spills": 0
+        },
+        "island": "agx_prefill",
+        "shape_regime": "moe_mmid_bk32_l"
+      },
+      {
+        "candidate": {
+          "candidate_id": "intel_iq2xs_v2_nr2_n34_nr1_n5",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "nr=2 at n=3..4, nr=1 cap at n>=5, 16.01 ms"
+          },
+          "event_status": "proved",
+          "island": "intel_anv",
+          "kernel_family": "intel_gen9_nr1_cap",
+          "lineage": {
+            "generation": 1,
+            "parent_id": "intel_iq2xs_v1_nr1_all",
+            "split": "replay"
+          },
+          "max_allowed_spills": 140,
+          "metrics": {
+            "aggregate_score": 41.5,
+            "island_score": 92.8
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "intel_gen9_iq2_xs_n8",
+          "spills": 136
+        },
+        "island": "intel_anv",
+        "shape_regime": "intel_gen9_iq2_xs_n8"
+      },
+      {
+        "candidate": {
+          "candidate_id": "intel_iq4nl_v3_sb8_k8_f16b",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "2.74 ms, f16_b gated to IQ4_NL_SB8"
+          },
+          "event_status": "proved",
+          "island": "intel_anv",
+          "kernel_family": "intel_iq4nl_sb8_k8_f16b",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "intel_iq4nl_v2_sb8_k8_f32b",
+            "split": "replay"
+          },
+          "max_allowed_spills": 140,
+          "metrics": {
+            "aggregate_score": 49.2,
+            "island_score": 94.9
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "intel_iq4_nl_n1",
+          "spills": 0
+        },
+        "island": "intel_anv",
+        "shape_regime": "intel_iq4_nl_n1"
+      },
+      {
+        "candidate": {
+          "candidate_id": "intel_mxfp4_v3_sb16_k8_stream",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "NUM_ROWS==1 B-streaming 13.13 ms"
+          },
+          "event_status": "proved",
+          "island": "intel_anv",
+          "kernel_family": "intel_mxfp4_sb16_row_stream",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "intel_mxfp4_v2_sb16_k8_nostream",
+            "split": "replay"
+          },
+          "max_allowed_spills": 140,
+          "metrics": {
+            "aggregate_score": 47.1,
+            "island_score": 93.2
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "intel_mxfp4_sb16_n8",
+          "spills": 4
+        },
+        "island": "intel_anv",
+        "shape_regime": "intel_mxfp4_sb16_n8"
+      },
+      {
+        "candidate": {
+          "candidate_id": "intel_q6k_v3_sb8",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "Q6_K_SB8 strong win on Intel UHD"
+          },
+          "event_status": "proved",
+          "island": "intel_anv",
+          "kernel_family": "intel_q6k_sb8",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "intel_q6k_v2_pack32",
+            "split": "replay"
+          },
+          "max_allowed_spills": 140,
+          "metrics": {
+            "aggregate_score": 46.8,
+            "island_score": 95.6
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "intel_q6k_mmv_n1",
+          "spills": 0
+        },
+        "island": "intel_anv",
+        "shape_regime": "intel_q6k_mmv_n1"
+      },
+      {
+        "candidate": {
+          "candidate_id": "kk_iq1m_v2_uniform_b0",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "uniform binding=0 49/49 pass"
+          },
+          "event_status": "proved",
+          "island": "kosmickrisp_metal",
+          "kernel_family": "kk_uniform_b0_iq1m",
+          "lineage": {
+            "generation": 1,
+            "parent_id": "kk_iq1m_v1_scalar_b0",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 48.2,
+            "island_score": 92.4
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "kk_iq1_m_mm",
+          "spills": 0
+        },
+        "island": "kosmickrisp_metal",
+        "shape_regime": "kk_iq1_m_mm"
+      },
+      {
+        "candidate": {
+          "candidate_id": "kk_iq2xs_v2_packed16_shsmask",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "uniform binding=0 + sh_smask TG-SRAM"
+          },
+          "event_status": "proved",
+          "island": "kosmickrisp_metal",
+          "kernel_family": "kk_uniform_b0_iq2xs",
+          "lineage": {
+            "generation": 1,
+            "parent_id": "kk_iq2xs_v1_scalar_b0",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 50.8,
+            "island_score": 93.8
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "kk_iq2_xs_mm",
+          "spills": 0
+        },
+        "island": "kosmickrisp_metal",
+        "shape_regime": "kk_iq2_xs_mm"
+      },
+      {
+        "candidate": {
+          "candidate_id": "kk_iq3s_v2_packed16_b0",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "strictly uniform data_a_packed16 56/56"
+          },
+          "event_status": "proved",
+          "island": "kosmickrisp_metal",
+          "kernel_family": "kk_uniform_b0_iq3s",
+          "lineage": {
+            "generation": 1,
+            "parent_id": "kk_iq3s_v1_scalar_b0",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 52.4,
+            "island_score": 94.6
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "kk_iq3_s_mm",
+          "spills": 0
+        },
+        "island": "kosmickrisp_metal",
+        "shape_regime": "kk_iq3_s_mm"
+      },
+      {
+        "candidate": {
+          "candidate_id": "kk_iq3xxs_v2_no_mmid_batch",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "MMID_BATCH scoped off KosmicKrisp 1696.5 us"
+          },
+          "event_status": "proved",
+          "island": "kosmickrisp_metal",
+          "kernel_family": "kk_no_mmid_batch",
+          "lineage": {
+            "generation": 1,
+            "parent_id": "kk_iq3xxs_v1_default_mmid",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 53.6,
+            "island_score": 95.1
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "kk_iq3_xxs_mmid_n4",
+          "spills": 0
+        },
+        "island": "kosmickrisp_metal",
+        "shape_regime": "kk_iq3_xxs_mmid_n4"
+      },
+      {
+        "candidate": {
+          "candidate_id": "rtx_cm1_mxfp4_v3_wide16_19456b",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "2 CTAs/SM, 12.58 TFLOPS, 0 spills",
+            "regs": 117,
+            "shmem_bytes": 19456
+          },
+          "event_status": "proved",
+          "island": "rtx_turing",
+          "kernel_family": "turing_cm1_wide16_19456b",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "rtx_cm1_mxfp4_v2_wide8",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 96.4,
+            "island_score": 98.9
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "cm1_mxfp4_n512",
+          "spills": 0
+        },
+        "island": "rtx_turing",
+        "shape_regime": "cm1_mxfp4_n512"
+      },
+      {
+        "candidate": {
+          "candidate_id": "rtx_dp4a_q4k_v3_uvec4_maxtpe2",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "DP4A rows=4 uvec4 packed128 max_tpe=2"
+          },
+          "event_status": "proved",
+          "island": "rtx_turing",
+          "kernel_family": "turing_dp4a_uvec4",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "rtx_dp4a_q4k_v2_rows4_aos",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 92.6,
+            "island_score": 96.4
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "dp4a_mmvq_q4k_n1",
+          "spills": 0
+        },
+        "island": "rtx_turing",
+        "shape_regime": "dp4a_mmvq_q4k_n1"
+      },
+      {
+        "candidate": {
+          "candidate_id": "rtx_fa_v3_splitk4_hsk128",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "4x split_k guarded HSK<=128"
+          },
+          "event_status": "proved",
+          "island": "rtx_turing",
+          "kernel_family": "turing_fa_splitk4_guarded",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "rtx_fa_v2_splitk2",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 90.5,
+            "island_score": 94.8
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "fa_scalar_kv16384_hsk128",
+          "spills": 0
+        },
+        "island": "rtx_turing",
+        "shape_regime": "fa_scalar_kv16384_hsk128"
+      },
+      {
+        "candidate": {
+          "candidate_id": "rtx_gdn_v3_slm_split_sg8",
+          "cert_status": "proved",
+          "compiler_ok": true,
+          "diagnostics": {
+            "notes": "USE_SLM_CHUNK split sg=8 1445 us",
+            "shmem_bytes": 8256
+          },
+          "event_status": "proved",
+          "island": "rtx_turing",
+          "kernel_family": "turing_gdn_slm_split_sg8",
+          "lineage": {
+            "generation": 2,
+            "parent_id": "rtx_gdn_v2_slm_sg4",
+            "split": "replay"
+          },
+          "max_allowed_spills": 0,
+          "metrics": {
+            "aggregate_score": 91.8,
+            "island_score": 95.2
+          },
+          "non_regression_pass": true,
+          "numerical_pass": true,
+          "shape_regime": "gdn_chunk_n512",
+          "spills": 0
+        },
+        "island": "rtx_turing",
+        "shape_regime": "gdn_chunk_n512"
+      }
+    ],
+    "stagnation_counters": {
+      "agx_decode": 1,
+      "agx_prefill": 4,
+      "intel_anv": 0,
+      "kosmickrisp_metal": 0,
+      "rtx_turing": 0
+    },
+    "stagnation_threshold": 4,
+    "step": 83
+  },
+  "parent_samples": {
+    "agx_decode": {
+      "evaluator_diagnostics": {
+        "island_focus": "bandwidth and register pressure",
+        "known_slices_on_island": [
+          "iq4_nl_decode_n1",
+          "q1_0_decode_n1",
+          "q4k_decode_n1",
+          "q6k_decode_n1"
+        ],
+        "max_allowed_spills": 0,
+        "parent_diagnostics": {
+          "notes": "Q6_K_SB8 on Honeykrisp, gated off on Turing"
+        },
+        "parent_score": 94.5,
+        "parent_spills": 0,
+        "recent_island_rejections": [
+          {
+            "candidate_id": "fail_q6k_8lane_unaligned",
+            "eligible": false,
+            "island": "agx_decode",
+            "reasons": [
+              "non_regression_failed"
+            ],
+            "shape_regime": "q6k_decode_n1"
+          },
+          {
+            "candidate_id": "fail_q1_0_lut4_default",
+            "eligible": false,
+            "island": "agx_decode",
+            "reasons": [
+              "non_regression_failed"
+            ],
+            "shape_regime": "q1_0_decode_n1"
+          },
+          {
+            "candidate_id": "fail_q4k_n4_phased_bsplit",
+            "eligible": false,
+            "island": "agx_decode",
+            "reasons": [
+              "spills_exceeded:12>0",
+              "non_regression_failed"
+            ],
+            "shape_regime": "q4k_decode_n1"
+          }
+        ],
+        "stagnation_counter": 1,
+        "target_island": "agx_decode"
+      },
+      "inspiration_ids": [
+        "agx_dec_q4k_v3_0x5400_nr4",
+        "agx_dec_iq4nl_v3_sb8_k8_hoist2"
+      ],
+      "island": "agx_decode",
+      "parent_family": "q6k_sb8_agx",
+      "parent_id": "agx_dec_q6k_v3_sb8",
+      "parent_shape_regime": "q6k_decode_n1"
+    },
+    "agx_prefill": {
+      "evaluator_diagnostics": {
+        "island_focus": "cooperative-matrix 0x6f utilization and TG-SRAM budget",
+        "known_slices_on_island": [
+          "dense_f16_pp512",
+          "dense_q4_0_pp512",
+          "lut_mxfp4_pp512",
+          "moe_mmid_bk32_l"
+        ],
+        "max_allowed_spills": 0,
+        "parent_diagnostics": {
+          "gprs": 81,
+          "notes": "2.70 TFLOPS q4_0, 0 spills",
+          "shmem_bytes": 32768
+        },
+        "parent_score": 98.4,
+        "parent_spills": 0,
+        "recent_island_rejections": [
+          {
+            "candidate_id": "fail_agx_loadc_b_oob_tail",
+            "eligible": false,
+            "island": "agx_prefill",
+            "reasons": [
+              "cert_status_not_proved:falsified",
+              "numerical_failed"
+            ],
+            "shape_regime": "dense_q4_0_pp512"
+          },
+          {
+            "candidate_id": "fail_agx_4warp_128x128_spill",
+            "eligible": false,
+            "island": "agx_prefill",
+            "reasons": [
+              "spills_exceeded:48>0",
+              "non_regression_failed"
+            ],
+            "shape_regime": "dense_f16_pp512"
+          },
+          {
+            "candidate_id": "fail_agx_0x6f_reg_overlap",
+            "eligible": false,
+            "island": "agx_prefill",
+            "reasons": [
+              "cert_status_not_proved:falsified",
+              "numerical_failed"
+            ],
+            "shape_regime": "dense_q4_0_pp512"
+          }
+        ],
+        "stagnation_counter": 4,
+        "target_island": "agx_prefill"
+      },
+      "inspiration_ids": [
+        "agx_pre_f16_v4_16w_128x128_bk64",
+        "agx_pre_moe_v3_8w_128x64_bk32"
+      ],
+      "island": "agx_prefill",
+      "parent_family": "agx_16warp_128x128_bk64",
+      "parent_id": "agx_pre_q4_0_v3_16w_bk64",
+      "parent_shape_regime": "dense_q4_0_pp512"
+    },
+    "intel_anv": {
+      "evaluator_diagnostics": {
+        "island_focus": "SIMD16 register spills and memory traffic",
+        "known_slices_on_island": [
+          "intel_gen9_iq2_xs_n8",
+          "intel_iq4_nl_n1",
+          "intel_mxfp4_sb16_n8",
+          "intel_q6k_mmv_n1"
+        ],
+        "max_allowed_spills": 140,
+        "parent_diagnostics": {
+          "notes": "Q6_K_SB8 strong win on Intel UHD"
+        },
+        "parent_score": 95.6,
+        "parent_spills": 0,
+        "recent_island_rejections": [
+          {
+            "candidate_id": "fail_intel_gen9_nr2_n8_345_spills",
+            "eligible": false,
+            "island": "intel_anv",
+            "reasons": [
+              "spills_exceeded:345>140",
+              "non_regression_failed"
+            ],
+            "shape_regime": "intel_gen9_iq2_xs_n8"
+          },
+          {
+            "candidate_id": "fail_intel_aos_iq4_nl_cast_y_f16",
+            "eligible": false,
+            "island": "intel_anv",
+            "reasons": [
+              "non_regression_failed"
+            ],
+            "shape_regime": "intel_iq4_nl_n1"
+          },
+          {
+            "candidate_id": "fail_intel_mxfp4_k32_270_spills",
+            "eligible": false,
+            "island": "intel_anv",
+            "reasons": [
+              "spills_exceeded:270>140",
+              "non_regression_failed"
+            ],
+            "shape_regime": "intel_mxfp4_sb16_n8"
+          }
+        ],
+        "stagnation_counter": 0,
+        "target_island": "intel_anv"
+      },
+      "inspiration_ids": [
+        "intel_iq4nl_v3_sb8_k8_f16b",
+        "intel_mxfp4_v3_sb16_k8_stream"
+      ],
+      "island": "intel_anv",
+      "parent_family": "intel_q6k_sb8",
+      "parent_id": "intel_q6k_v3_sb8",
+      "parent_shape_regime": "intel_q6k_mmv_n1"
+    },
+    "kosmickrisp_metal": {
+      "evaluator_diagnostics": {
+        "island_focus": "single-binding=0 lowering correctness and latency",
+        "known_slices_on_island": [
+          "kk_iq1_m_mm",
+          "kk_iq2_xs_mm",
+          "kk_iq3_s_mm",
+          "kk_iq3_xxs_mmid_n4"
+        ],
+        "max_allowed_spills": 0,
+        "parent_diagnostics": {
+          "notes": "uniform binding=0 49/49 pass"
+        },
+        "parent_score": 92.4,
+        "parent_spills": 0,
+        "recent_island_rejections": [
+          {
+            "candidate_id": "fail_kk_iq2_xs_mixed_binding0",
+            "eligible": false,
+            "island": "kosmickrisp_metal",
+            "reasons": [
+              "cert_status_not_proved:falsified",
+              "numerical_failed"
+            ],
+            "shape_regime": "kk_iq2_xs_mm"
+          },
+          {
+            "candidate_id": "fail_kk_iq3_s_mixed_binding0",
+            "eligible": false,
+            "island": "kosmickrisp_metal",
+            "reasons": [
+              "cert_status_not_proved:falsified",
+              "numerical_failed"
+            ],
+            "shape_regime": "kk_iq3_s_mm"
+          },
+          {
+            "candidate_id": "fail_kk_unresolved_cert",
+            "eligible": false,
+            "island": "kosmickrisp_metal",
+            "reasons": [
+              "cert_status_not_proved:unresolved"
+            ],
+            "shape_regime": "kk_iq1_m_mm"
+          }
+        ],
+        "stagnation_counter": 0,
+        "target_island": "kosmickrisp_metal"
+      },
+      "inspiration_ids": [
+        "kk_iq3xxs_v2_no_mmid_batch",
+        "kk_iq3s_v2_packed16_b0"
+      ],
+      "island": "kosmickrisp_metal",
+      "parent_family": "kk_uniform_b0_iq1m",
+      "parent_id": "kk_iq1m_v2_uniform_b0",
+      "parent_shape_regime": "kk_iq1_m_mm"
+    },
+    "rtx_turing": {
+      "evaluator_diagnostics": {
+        "island_focus": "DP4A, CTA/SM occupancy, and L2 locality",
+        "known_slices_on_island": [
+          "cm1_mxfp4_n512",
+          "dp4a_mmvq_q4k_n1",
+          "fa_scalar_kv16384_hsk128",
+          "gdn_chunk_n512"
+        ],
+        "max_allowed_spills": 0,
+        "parent_diagnostics": {
+          "notes": "DP4A rows=4 uvec4 packed128 max_tpe=2"
+        },
+        "parent_score": 96.4,
+        "parent_spills": 0,
+        "recent_island_rejections": [
+          {
+            "candidate_id": "fail_gdn_naive_fp16_state_drift",
+            "eligible": false,
+            "island": "rtx_turing",
+            "reasons": [
+              "cert_status_not_proved:falsified",
+              "numerical_failed"
+            ],
+            "shape_regime": "gdn_chunk_n512"
+          },
+          {
+            "candidate_id": "fail_turing_cm1_bk64_36352b",
+            "eligible": false,
+            "island": "rtx_turing",
+            "reasons": [
+              "non_regression_failed"
+            ],
+            "shape_regime": "cm1_mxfp4_n512"
+          },
+          {
+            "candidate_id": "fail_turing_gdn_flops_908_submits",
+            "eligible": false,
+            "island": "rtx_turing",
+            "reasons": [
+              "non_regression_failed"
+            ],
+            "shape_regime": "gdn_chunk_n512"
+          }
+        ],
+        "stagnation_counter": 0,
+        "target_island": "rtx_turing"
+      },
+      "inspiration_ids": [
+        "rtx_cm1_mxfp4_v3_wide16_19456b",
+        "rtx_gdn_v3_slm_split_sg8"
+      ],
+      "island": "rtx_turing",
+      "parent_family": "turing_dp4a_uvec4",
+      "parent_id": "rtx_dp4a_q4k_v3_uvec4_maxtpe2",
+      "parent_shape_regime": "dp4a_mmvq_q4k_n1"
+    }
+  },
+  "per_island_summary": {
+    "agx_decode": {
+      "active_count": 5,
+      "capacity": 5,
+      "db_held_out_recovered": 4,
+      "db_replay_recovered": 4,
+      "greedy_held_out_recovered": 0,
+      "greedy_replay_recovered": 0,
+      "held_out_slices_total": 4,
+      "mean_island_score": 94.975,
+      "replay_slices_total": 4
+    },
+    "agx_prefill": {
+      "active_count": 5,
+      "capacity": 5,
+      "db_held_out_recovered": 4,
+      "db_replay_recovered": 4,
+      "greedy_held_out_recovered": 4,
+      "greedy_replay_recovered": 4,
+      "held_out_slices_total": 4,
+      "mean_island_score": 96.95,
+      "replay_slices_total": 4
+    },
+    "intel_anv": {
+      "active_count": 4,
+      "capacity": 5,
+      "db_held_out_recovered": 4,
+      "db_replay_recovered": 4,
+      "greedy_held_out_recovered": 0,
+      "greedy_replay_recovered": 0,
+      "held_out_slices_total": 4,
+      "mean_island_score": 94.125,
+      "replay_slices_total": 4
+    },
+    "kosmickrisp_metal": {
+      "active_count": 5,
+      "capacity": 5,
+      "db_held_out_recovered": 4,
+      "db_replay_recovered": 4,
+      "greedy_held_out_recovered": 0,
+      "greedy_replay_recovered": 0,
+      "held_out_slices_total": 4,
+      "mean_island_score": 93.975,
+      "replay_slices_total": 4
+    },
+    "rtx_turing": {
+      "active_count": 4,
+      "capacity": 5,
+      "db_held_out_recovered": 4,
+      "db_replay_recovered": 4,
+      "greedy_held_out_recovered": 4,
+      "greedy_replay_recovered": 4,
+      "held_out_slices_total": 4,
+      "mean_island_score": 96.325,
+      "replay_slices_total": 4
+    }
+  },
+  "prototype": "Prototype #6: Sandrune-Evolve Eligibility-Gated 5-Island Archive Replay",
+  "reference_architecture": "google-deepmind/alphaevolve@c42694909d50",
+  "reset_history": [
+    {
+      "before_ids": [
+        "agx_dec_q4k_v3_0x5400_nr4",
+        "agx_dec_iq4nl_v3_sb8_k8_hoist2",
+        "agx_dec_q6k_v3_sb8",
+        "agx_dec_q1_0_v3_sb8_b8_popcnt",
+        "agx_dec_iq4nl_v2_sb8_k8_nohoist"
+      ],
+      "donor_inspiration_ids": [
+        "agx_pre_q4_0_v3_16w_bk64",
+        "agx_pre_f16_v4_16w_128x128_bk64",
+        "agx_pre_moe_v3_8w_128x64_bk32"
+      ],
+      "island": "agx_decode",
+      "preserved_slice_winner_ids": [
+        "agx_dec_q4k_v3_0x5400_nr4",
+        "agx_dec_iq4nl_v3_sb8_k8_hoist2",
+        "agx_dec_q6k_v3_sb8",
+        "agx_dec_q1_0_v3_sb8_b8_popcnt"
+      ],
+      "reason": "worst_island_mean_score",
+      "reseeded_ids": [
+        "agx_dec_q4k_v3_0x5400_nr4",
+        "agx_dec_iq4nl_v3_sb8_k8_hoist2",
+        "agx_dec_q6k_v3_sb8",
+        "agx_dec_q1_0_v3_sb8_b8_popcnt"
+      ],
+      "step": 25
+    },
+    {
+      "before_ids": [
+        "intel_q6k_v3_sb8",
+        "intel_iq4nl_v3_sb8_k8_f16b",
+        "intel_mxfp4_v3_sb16_k8_stream",
+        "intel_iq2xs_v2_nr2_n34_nr1_n5",
+        "intel_iq4nl_v2_sb8_k8_f32b"
+      ],
+      "donor_inspiration_ids": [
+        "rtx_cm1_mxfp4_v3_wide16_19456b",
+        "agx_pre_q4_0_v3_16w_bk64",
+        "agx_pre_f16_v4_16w_128x128_bk64"
+      ],
+      "island": "intel_anv",
+      "preserved_slice_winner_ids": [
+        "intel_q6k_v3_sb8",
+        "intel_iq4nl_v3_sb8_k8_f16b",
+        "intel_mxfp4_v3_sb16_k8_stream",
+        "intel_iq2xs_v2_nr2_n34_nr1_n5"
+      ],
+      "reason": "worst_island_mean_score",
+      "reseeded_ids": [
+        "intel_q6k_v3_sb8",
+        "intel_iq4nl_v3_sb8_k8_f16b",
+        "intel_mxfp4_v3_sb16_k8_stream",
+        "intel_iq2xs_v2_nr2_n34_nr1_n5"
+      ],
+      "step": 50
+    },
+    {
+      "before_ids": [
+        "rtx_cm1_mxfp4_v3_wide16_19456b",
+        "rtx_dp4a_q4k_v3_uvec4_maxtpe2",
+        "rtx_cm1_mxfp4_v4_alt_sched",
+        "rtx_gdn_v3_slm_split_sg8",
+        "rtx_fa_v3_splitk4_hsk128"
+      ],
+      "donor_inspiration_ids": [
+        "agx_pre_q4_0_v3_16w_bk64",
+        "agx_pre_f16_v4_16w_128x128_bk64",
+        "agx_dec_q4k_v3_0x5400_nr4"
+      ],
+      "island": "rtx_turing",
+      "preserved_slice_winner_ids": [
+        "rtx_cm1_mxfp4_v3_wide16_19456b",
+        "rtx_dp4a_q4k_v3_uvec4_maxtpe2",
+        "rtx_gdn_v3_slm_split_sg8",
+        "rtx_fa_v3_splitk4_hsk128"
+      ],
+      "reason": "stagnation_threshold_exceeded",
+      "reseeded_ids": [
+        "rtx_cm1_mxfp4_v3_wide16_19456b",
+        "rtx_dp4a_q4k_v3_uvec4_maxtpe2",
+        "rtx_gdn_v3_slm_split_sg8",
+        "rtx_fa_v3_splitk4_hsk128"
+      ],
+      "step": 75
+    }
+  ],
+  "seed": 20261213,
+  "verdict": "PASS"
+}
