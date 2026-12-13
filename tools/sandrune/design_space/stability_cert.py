@@ -28,6 +28,8 @@ Audits two concrete SandRunes stability surfaces:
 from __future__ import annotations
 
 import cmath
+from decimal import Decimal, localcontext
+from fractions import Fraction
 import math
 import sys
 from typing import Any, Sequence
@@ -317,49 +319,148 @@ def _is_exact_symmetric(mat: Sequence[Sequence[float]]) -> bool:
     return all(mat[i][j] == mat[j][i] for i in range(n) for j in range(i + 1, n))
 
 
+def _is_exact_normal_fraction(mat: Sequence[Sequence[float]]) -> bool:
+    """Return True iff square matrix satisfies M^T M == M M^T in exact rational arithmetic (n <= 8)."""
+    n = len(mat)
+    if n > 8:
+        return False
+    mf = [[Fraction(v) for v in row] for row in mat]
+    for i in range(n):
+        for j in range(i, n):
+            lhs = sum(mf[k][i] * mf[k][j] for k in range(n))
+            rhs = sum(mf[i][k] * mf[j][k] for k in range(n))
+            if lhs != rhs:
+                return False
+    return True
+
+
+def _dec_from_fraction(f: Fraction) -> Decimal:
+    return Decimal(f.numerator) / Decimal(f.denominator)
+
+
 def _eigenvalues_2x2_real(a: float, b: float, c: float, d: float) -> list[complex]:
-    """Cancellation-free eigenvalues of real 2x2 matrix [[a, b], [c, d]]."""
+    """Exact cancellation-free eigenvalues of real 2x2 matrix [[a, b], [c, d]]."""
     max_abs = max(abs(a), abs(b), abs(c), abs(d))
     if max_abs == 0.0:
         return [complex(0.0, 0.0), complex(0.0, 0.0)]
     if b == 0.0 or c == 0.0:
         return [complex(a, 0.0), complex(d, 0.0)]
-    half_tr = 0.5 * a + 0.5 * d
-    half_diff = 0.5 * a - 0.5 * d
-    bc = b * c
-    if not math.isfinite(bc):
-        sa, sb, sc, sd = a / max_abs, b / max_abs, c / max_abs, d / max_abs
-        scaled = _eigenvalues_2x2_real(sa, sb, sc, sd)
-        return [z * max_abs for z in scaled]
-    if bc >= 0.0:
-        root = math.hypot(half_diff, math.sqrt(bc))
-        return [complex(half_tr + root, 0.0), complex(half_tr - root, 0.0)]
-    disc = half_diff * half_diff + bc
-    if disc >= 0.0:
-        root = math.sqrt(disc)
-        return [complex(half_tr + root, 0.0), complex(half_tr - root, 0.0)]
-    imag = math.sqrt(-disc)
-    return [complex(half_tr, imag), complex(half_tr, -imag)]
+    fa, fb, fc, fd = Fraction(a), Fraction(b), Fraction(c), Fraction(d)
+    half_tr = (fa + fd) / 2
+    half_diff = (fa - fd) / 2
+    disc4 = half_diff * half_diff + fb * fc
+    with localcontext() as ctx:
+        ctx.prec = 100
+        ht_dec = _dec_from_fraction(half_tr)
+        if disc4 >= 0:
+            root_dec = _dec_from_fraction(disc4).sqrt() if disc4 > 0 else Decimal(0)
+            return [
+                complex(float(ht_dec + root_dec), 0.0),
+                complex(float(ht_dec - root_dec), 0.0),
+            ]
+        imag_dec = _dec_from_fraction(-disc4).sqrt()
+        im = float(imag_dec)
+        re = float(ht_dec)
+        return [complex(re, im), complex(re, -im)]
+
+
+def _eigenvalues_2x2_complex(
+    a00: complex, a01: complex, a10: complex, a11: complex
+) -> list[complex]:
+    """Cancellation-free closed-form eigenvalues of a complex 2x2 matrix."""
+    half_tr = 0.5 * (a00 + a11)
+    half_diff = 0.5 * (a00 - a11)
+    disc = cmath.sqrt(half_diff * half_diff + a01 * a10)
+    return [half_tr + disc, half_tr - disc]
+
+
+def _spectral_radius_2x2_real_exact(a: float, b: float, c: float, d: float) -> tuple[float, float]:
+    """
+    Cancellation-free certified (rho_lower, rho_upper) bounds for real 2x2 matrix [[a, b], [c, d]]
+    verified in exact Fraction + 100-digit Decimal arithmetic.
+    """
+    fa, fb, fc, fd = Fraction(a), Fraction(b), Fraction(c), Fraction(d)
+    half_tr = (fa + fd) / 2
+    half_diff = (fa - fd) / 2
+    disc4 = half_diff * half_diff + fb * fc
+    det = fa * fd - fb * fc
+
+    with localcontext() as ctx:
+        ctx.prec = 100
+        if disc4 >= 0:
+            root_dec = _dec_from_fraction(disc4).sqrt() if disc4 > 0 else Decimal(0)
+            rho_dec = abs(_dec_from_fraction(half_tr)) + root_dec
+        else:
+            rho_dec = _dec_from_fraction(det).sqrt() if det > 0 else Decimal(0)
+
+    if rho_dec == 0:
+        return 0.0, 0.0
+    rho_est = float(rho_dec)
+    if not math.isfinite(rho_est):
+        raise ValueError(f"Non-finite 2x2 spectral radius estimate: {rho_est!r}")
+
+    def _rho_gt_float(val: float) -> bool:
+        if val <= 0.0:
+            return rho_dec > 0
+        fv = Fraction(val)
+        if disc4 >= 0:
+            aht = abs(half_tr)
+            if aht > fv:
+                return True
+            gap = fv - aht
+            return disc4 > gap * gap
+        return det > fv * fv
+
+    def _rho_lt_float(val: float) -> bool:
+        if val <= 0.0:
+            return False
+        fv = Fraction(val)
+        if disc4 >= 0:
+            aht = abs(half_tr)
+            if aht >= fv:
+                return False
+            gap = fv - aht
+            return disc4 < gap * gap
+        return det < fv * fv
+
+    rho_lo = rho_est
+    if not _rho_gt_float(rho_lo) and _rho_lt_float(rho_lo):
+        rho_lo = max(0.0, math.nextafter(rho_lo, -math.inf))
+
+    rho_hi = rho_est
+    if _rho_gt_float(rho_hi):
+        rho_hi = math.nextafter(rho_hi, math.inf)
+
+    if not _rho_lt_float(1.0) and rho_hi < 1.0:
+        rho_hi = 1.0
+    if not _rho_gt_float(1.0) and not _rho_lt_float(1.0):
+        # Exact mathematical rho == 1.0
+        rho_lo = min(rho_lo, 1.0)
+        rho_hi = max(rho_hi, 1.0)
+
+    rho_lo = max(0.0, min(rho_lo, rho_hi))
+    return rho_lo, rho_hi
 
 
 def _hessenberg_complex(mat: Sequence[Sequence[float]]) -> list[list[complex]]:
     """Reduce square real matrix to complex upper Hessenberg form via Householder reflectors."""
     m = validate_finite_matrix(mat, "mat", square=True)
     n = len(m)
-    m_frob = safe_norm2([v for row in m for v in row])
-    zero_tol = 1e-15 * m_frob if m_frob > 0.0 else 0.0
     h = [[complex(val, 0.0) for val in row] for row in m]
     for k in range(n - 2):
+        # Preserve small subdiagonal couplings unless lower entries require elimination
+        if all(h[i][k] == 0.0 for i in range(k + 2, n)):
+            continue
         col = [h[i][k] for i in range(k + 1, n)]
         norm_x = math.sqrt(sum((z.real * z.real + z.imag * z.imag) for z in col))
-        if norm_x <= zero_tol:
+        if norm_x == 0.0:
             continue
         x0 = col[0]
         phase = x0 / abs(x0) if abs(x0) > 0.0 else complex(1.0, 0.0)
         u0 = x0 + phase * norm_x
         u = [u0] + col[1:]
         u_norm = math.sqrt(sum((z.real * z.real + z.imag * z.imag) for z in u))
-        if u_norm <= zero_tol:
+        if u_norm == 0.0:
             continue
         u = [z / u_norm for z in u]
         # Left multiply: H[k+1:, k:] -= 2 u (u^* H[k+1:, k:])
@@ -412,6 +513,9 @@ def complex_eigenvalues(
         if hi == 0:
             eigs.append(h[0][0])
             break
+        if hi == 1:
+            eigs.extend(_eigenvalues_2x2_complex(h[0][0], h[0][1], h[1][0], h[1][1]))
+            break
         subdiag = h[hi][hi - 1]
         if not (math.isfinite(subdiag.real) and math.isfinite(subdiag.imag)):
             raise RuntimeError(
@@ -419,7 +523,12 @@ def complex_eigenvalues(
             )
         diag_scale = abs(h[hi - 1][hi - 1]) + abs(h[hi][hi])
         deflate_scale = max(diag_scale, 1e-16 * m_frob)
-        if abs(subdiag) <= tol_val * deflate_scale:
+        superdiag = abs(h[hi - 1][hi])
+        # Ahues-Tisseur guard prevents premature deflation on coupled near-Jordan blocks
+        if abs(subdiag) == 0.0 or (
+            abs(subdiag) <= tol_val * deflate_scale
+            and abs(subdiag) * superdiag <= (tol_val * m_frob) ** 2
+        ):
             eigs.append(h[hi][hi])
             hi -= 1
             it = 0
@@ -483,11 +592,182 @@ def complex_eigenvalues(
     return eigs
 
 
+def _fraction_is_spd(mat_frac: list[list[Fraction]]) -> bool:
+    """Exact LDL^T positive-definiteness check over rational numbers (zero rounding error)."""
+    n = len(mat_frac)
+    if n == 0:
+        return False
+    l_mat = [[Fraction(0)] * n for _ in range(n)]
+    d_vec = [Fraction(0)] * n
+    for j in range(n):
+        s = mat_frac[j][j] - sum(l_mat[j][k] * l_mat[j][k] * d_vec[k] for k in range(j))
+        if s <= 0:
+            return False
+        d_vec[j] = s
+        l_mat[j][j] = Fraction(1)
+        for i in range(j + 1, n):
+            if mat_frac[i][j] != mat_frac[j][i]:
+                return False
+            num = mat_frac[i][j] - sum(l_mat[i][k] * l_mat[j][k] * d_vec[k] for k in range(j))
+            l_mat[i][j] = num / s
+    return True
+
+
+def _mat_mul_fraction(a: list[list[Fraction]], b: list[list[Fraction]]) -> list[list[Fraction]]:
+    n = len(a)
+    return [
+        [sum(a[i][k] * b[k][j] for k in range(n)) for j in range(n)]
+        for i in range(n)
+    ]
+
+
+def _lyapunov_certified_rho_upper(
+    mat: list[list[float]], m_frob: float
+) -> float | None:
+    """
+    Construct and independently certify a discrete-time Lyapunov witness P > 0 such that
+    r^2 P - M^T P M > 0 for some r < 1. Returns certified r < 1.0, or None (fail closed).
+    """
+    n = len(mat)
+    p_cur = mat_eye(n)
+    m_pow = [list(row) for row in mat]
+
+    for _ in range(16):
+        pow_frob = safe_norm2([v for row in m_pow for v in row])
+        if pow_frob > 1e20 or not math.isfinite(pow_frob):
+            return None
+        mt_p_m = mat_mul(mat_transpose(m_pow), mat_mul(p_cur, m_pow))
+        p_next = [
+            [p_cur[i][j] + mt_p_m[i][j] for j in range(n)]
+            for i in range(n)
+        ]
+        p_frob = safe_norm2([v for row in p_next for v in row])
+        if p_frob > 1e40 or not math.isfinite(p_frob):
+            return None
+        p_cur = p_next
+        if pow_frob < 1e-12:
+            break
+        m_next = mat_mul(m_pow, m_pow)
+        if any(not math.isfinite(v) for row in m_next for v in row):
+            return None
+        m_pow = m_next
+
+    p_frob = safe_norm2([v for row in p_cur for v in row])
+    if p_frob <= 0.0 or not math.isfinite(p_frob):
+        return None
+    p_norm = [
+        [0.5 * (p_cur[i][j] + p_cur[j][i]) / p_frob for j in range(n)]
+        for i in range(n)
+    ]
+    if any(not math.isfinite(v) for row in p_norm for v in row):
+        return None
+
+    if n <= 6:
+        scale_bits = 36
+        scale_int = 1 << scale_bits
+        p_frac = [[Fraction(0)] * n for _ in range(n)]
+        for i in range(n):
+            for j in range(i, n):
+                q_int = int(round(p_norm[i][j] * float(scale_int)))
+                val_f = Fraction(q_int, scale_int)
+                p_frac[i][j] = val_f
+                p_frac[j][i] = val_f
+        if not _fraction_is_spd(p_frac):
+            return None
+        m_frac = [[Fraction(v) for v in row] for row in mat]
+        mt_frac = [[m_frac[j][i] for j in range(n)] for i in range(n)]
+        g_frac = _mat_mul_fraction(mt_frac, _mat_mul_fraction(p_frac, m_frac))
+        q_frac = [[p_frac[i][j] - g_frac[i][j] for j in range(n)] for i in range(n)]
+        if not _fraction_is_spd(q_frac):
+            return None
+
+        # Quantitative upper bound r < 1 verified in exact Fraction LDL^T
+        p_fl = [[float(p_frac[i][j]) for j in range(n)] for i in range(n)]
+        q_fl = [[float(q_frac[i][j]) for j in range(n)] for i in range(n)]
+        p_ev, _, p_err = symmetric_eigen_bounds(p_fl)
+        q_ev, _, q_err = symmetric_eigen_bounds(q_fl)
+        p_hi = p_ev[0] + p_err
+        q_lo = max(0.0, q_ev[-1] - q_err)
+        est = (
+            math.sqrt(max(0.0, 1.0 - (q_lo / p_hi)))
+            if (p_hi > 0.0 and q_lo > 0.0)
+            else 1.0
+        )
+        cands: list[Fraction] = []
+        for margin in (1e-12, 1e-9, 1e-6, 1e-3):
+            r_fl = est + margin
+            if r_fl < 1.0:
+                cands.append(Fraction(math.ceil(r_fl * float(1 << 24)), 1 << 24))
+        cands.append(Fraction((1 << 32) - 1, 1 << 32))
+        cands.append(Fraction((1 << 44) - 1, 1 << 44))
+        for r_cand in sorted(set(cands)):
+            if not (Fraction(0) <= r_cand < Fraction(1)):
+                continue
+            r2 = r_cand * r_cand
+            q_r = [[r2 * p_frac[i][j] - g_frac[i][j] for j in range(n)] for i in range(n)]
+            if _fraction_is_spd(q_r):
+                r_out = math.nextafter(float(r_cand), math.inf)
+                if r_out < 1.0:
+                    return r_out
+                return float(r_cand)
+        return None
+
+    # Conservative floating-point Lyapunov verification for n > 6
+    p_ev, _, p_err = symmetric_eigen_bounds(p_norm)
+    mt_pm_f = mat_mul(mat_transpose(mat), mat_mul(p_norm, mat))
+    q_norm = [
+        [
+            0.5 * ((p_norm[i][j] - mt_pm_f[i][j]) + (p_norm[j][i] - mt_pm_f[j][i]))
+            for j in range(n)
+        ]
+        for i in range(n)
+    ]
+    q_ev, _, q_err = symmetric_eigen_bounds(q_norm)
+    p_norm_frob = safe_norm2([v for row in p_norm for v in row])
+    mm_err = float(4 * n + 8) * sys.float_info.epsilon * (1.0 + m_frob * m_frob) * p_norm_frob
+    p_min_lo = p_ev[-1] - p_err
+    p_max_hi = p_ev[0] + p_err
+    q_min_lo = q_ev[-1] - q_err - mm_err
+    if p_min_lo > 0.0 and p_max_hi > 0.0 and q_min_lo > 0.0:
+        r_hi = math.nextafter(math.sqrt(max(0.0, 1.0 - q_min_lo / p_max_hi)), math.inf)
+        if r_hi < 1.0:
+            return r_hi
+    return None
+
+
+def _trace_power_rho_lower(mat: list[list[float]], m_frob: float, rho_hi: float) -> float:
+    """Proved lower bound rho(M) >= max_k (|tr(M^k)| / n)^(1/k) over k in {1, 2}."""
+    n = len(mat)
+    if n <= 8:
+        mf = [[Fraction(v) for v in row] for row in mat]
+        tr1 = abs(sum(mf[i][i] for i in range(n))) / n
+        tr2 = abs(sum(mf[i][k] * mf[k][i] for i in range(n) for k in range(n))) / n
+        best = float(tr1)
+        if tr2 > 0:
+            with localcontext() as ctx:
+                ctx.prec = 80
+                b2 = float(_dec_from_fraction(tr2).sqrt())
+            best = max(best, b2)
+        return max(0.0, min(math.nextafter(best, -math.inf) if best > 0.0 else 0.0, rho_hi))
+
+    tr1_f = abs(math.fsum(mat[i][i] for i in range(n))) / float(n)
+    err1 = float(n) * sys.float_info.epsilon * m_frob
+    lo = max(0.0, tr1_f - err1)
+    tr2_f = abs(math.fsum(mat[i][k] * mat[k][i] for i in range(n) for k in range(n))) / float(n)
+    err2 = float(2 * n) * sys.float_info.epsilon * (m_frob * m_frob)
+    if tr2_f > err2:
+        lo = max(lo, math.sqrt(tr2_f - err2))
+    return max(0.0, min(lo, rho_hi))
+
+
 def spectral_radius_bounds(mat: Sequence[Sequence[float]]) -> tuple[float, float]:
     """
-    Conservative lower and upper bounds (rho_lower, rho_upper) on spectral radius rho(M).
-    Specializes exact symmetric matrices via symmetric_eigen_bounds() and uses
-    cancellation-free complex modulus math.hypot(half_tr, sqrt(-disc)) for 2x2 conjugate pairs.
+    Conservative certified lower and upper bounds (rho_lower, rho_upper) on spectral radius rho(M).
+    - Exact symmetric matrices: Weyl bounds from symmetric_eigen_bounds().
+    - 2x2 real matrices: exact Fraction + 100-digit Decimal brackets (zero cancellation).
+    - Exact normal matrices (M^T M == M M^T): exact equality rho(M) == ||M||_2.
+    - General nonsymmetric matrices (n >= 3): discrete-time Lyapunov rational/residual certification
+      failing closed to certified spectral_norm_bounds upper bound if stability cannot be proved.
     """
     m = validate_finite_matrix(mat, "mat", square=True)
     n = len(m)
@@ -503,27 +783,15 @@ def spectral_radius_bounds(mat: Sequence[Sequence[float]]) -> tuple[float, float
         return rho_lo, rho_hi
 
     if n == 2:
-        a, b = m[0][0], m[0][1]
-        c, d = m[1][0], m[1][1]
-        half_tr = 0.5 * a + 0.5 * d
-        half_diff = 0.5 * a - 0.5 * d
-        bc = b * c
-        if b == 0.0 or c == 0.0:
-            rho_est = max(abs(a), abs(d))
-        elif math.isfinite(bc) and bc < 0.0 and (half_diff * half_diff + bc) < 0.0:
-            disc = half_diff * half_diff + bc
-            rho_est = math.hypot(half_tr, math.sqrt(-disc))
-        else:
-            eigs = _eigenvalues_2x2_real(a, b, c, d)
-            rho_est = max(abs(z) for z in eigs)
-    else:
-        eigs = complex_eigenvalues(m)
-        rho_est = max(abs(z) for z in eigs)
+        return _spectral_radius_2x2_real_exact(m[0][0], m[0][1], m[1][0], m[1][1])
 
-    rho_margin = float(n + 2) * sys.float_info.epsilon * m_frob
+    if _is_exact_normal_fraction(m):
+        return spectral_norm_bounds(m)
+
     _, snorm_hi = spectral_norm_bounds(m)
-    rho_lo = max(0.0, rho_est - rho_margin)
-    rho_hi = min(snorm_hi, math.nextafter(rho_est + rho_margin, math.inf))
+    lyap_hi = _lyapunov_certified_rho_upper(m, m_frob)
+    rho_hi = min(snorm_hi, lyap_hi) if (lyap_hi is not None and lyap_hi < snorm_hi) else snorm_hi
+    rho_lo = _trace_power_rho_lower(m, m_frob, rho_hi)
     return rho_lo, rho_hi
 
 

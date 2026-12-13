@@ -74,9 +74,23 @@ def _validate_logits_3d(
 
 
 def _logsumexp(vals: Sequence[float]) -> float:
-    m = max(vals)
-    s = math.fsum(math.exp(v - m) for v in vals)
-    return m + math.log(s)
+    v_list = validate_nonempty_sequence(vals, "vals")
+    m = max(v_list)
+    if not math.isfinite(m):
+        raise ValueError(f"non-finite max in _logsumexp: {m!r}")
+    terms: list[float] = []
+    for v in v_list:
+        if not math.isfinite(v):
+            raise ValueError(f"non-finite element in _logsumexp: {v!r}")
+        diff = v - m
+        terms.append(0.0 if diff == -math.inf else math.exp(diff))
+    s = math.fsum(terms)
+    if s <= 0.0 or not math.isfinite(s):
+        raise ValueError(f"non-finite logsumexp accumulator: {s!r}")
+    out = m + math.log(s)
+    if not math.isfinite(out):
+        raise ValueError(f"non-finite logsumexp output: {out!r}")
+    return out
 
 
 def _softmax_subset(logits: Sequence[float], indices: Sequence[int]) -> list[float]:
@@ -221,19 +235,36 @@ def _route_sinkhorn_2switch(
     log_row_target = math.log(float(k))
     log_col_target = math.log(float(batch_size * k) / float(n_experts))
 
-    scaled = [[rows[b][e] / tau_f for e in range(n_experts)] for b in range(batch_size)]
+    max_abs = max(abs(x) for row in rows for x in row)
+    # Rescale extreme finite logits into a safe Sinkhorn dynamic range while preserving rank geometry
+    if max_abs > 0.0 and (max_abs / tau_f > 1e100 or not math.isfinite(max_abs / tau_f)):
+        norm_scale = max_abs / 1e6
+        scaled = [[(rows[b][e] / norm_scale) for e in range(n_experts)] for b in range(batch_size)]
+    else:
+        scaled = [[rows[b][e] / tau_f for e in range(n_experts)] for b in range(batch_size)]
     for _ in range(iters):
         for b in range(batch_size):
             lse = _logsumexp(scaled[b])
             shift = lse - log_row_target
             for e in range(n_experts):
-                scaled[b][e] -= shift
+                updated = scaled[b][e] - shift
+                if not math.isfinite(updated):
+                    updated = -1e100 if updated < 0.0 else 1e100
+                scaled[b][e] = max(-1e100, min(1e100, updated))
         for e in range(n_experts):
             col = [scaled[b][e] for b in range(batch_size)]
             lse = _logsumexp(col)
             shift = lse - log_col_target
             for b in range(batch_size):
-                scaled[b][e] -= shift
+                updated = scaled[b][e] - shift
+                if not math.isfinite(updated):
+                    updated = -1e100 if updated < 0.0 else 1e100
+                scaled[b][e] = max(-1e100, min(1e100, updated))
+
+    for b in range(batch_size):
+        for e in range(n_experts):
+            if not math.isfinite(scaled[b][e]):
+                raise ValueError(f"Non-finite Sinkhorn intermediate at ({b}, {e}): {scaled[b][e]!r}")
 
     sel: list[list[int]] = []
     loads = [0] * n_experts
@@ -302,16 +333,22 @@ def _route_expander_deepselect(
         cand = _build_expander_mask(n_experts, b, p_idx, degree)
         ranked = sorted(cand, key=lambda e: (-row[e], e))
         top_cands = ranked[:k]
-        kth_val = row[top_cands[-1]]
-        mean_top = math.fsum(row[e] for e in top_cands) / float(len(top_cands))
+        # Scale large logits into [-1, 1] before fsum averaging to prevent intermediate overflow
+        max_abs_top = max(abs(row[e]) for e in top_cands)
+        inv_scale = (1.0 / max_abs_top) if max_abs_top > 1e150 else 1.0
+        scaled_top = {e: row[e] * inv_scale for e in top_cands}
+        kth_val = scaled_top[top_cands[-1]]
+        mean_top = math.fsum(scaled_top[e] for e in top_cands) / float(len(top_cands))
         # Adaptive DeepSelect soft threshold prunes low-margin experts inside budget <= top_k
         half_diff = 0.5 * mean_top - 0.5 * kth_val
         tau = kth_val + 0.70 * max(0.0, half_diff)
-        kept = [e for e in top_cands if row[e] > tau]
+        kept = [e for e in top_cands if scaled_top[e] > tau]
         if not kept:
             kept = [top_cands[0]]
-        raw_act = [max(0.0, row[e] - tau) for e in kept]
+        raw_act = [max(0.0, scaled_top[e] - tau) for e in kept]
         act_sum = math.fsum(raw_act)
+        if not math.isfinite(act_sum):
+            raise ValueError(f"Non-finite DeepSelect activation sum: {act_sum!r}")
         if act_sum <= 1e-12:
             w = _softmax_subset(row, kept)
         else:

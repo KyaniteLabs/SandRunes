@@ -365,6 +365,30 @@ class TestStabilityCert325AndCrouzeix(unittest.TestCase):
         self.assertTrue(cert_diag_unit["uncertainty_straddles_threshold"])
         self.assertEqual(cert_diag_unit["certification_status"], "INDETERMINATE_FAIL_CLOSED")
 
+        # Pass #3 P1-03: nonsymmetric 2x2 discriminant 2^-58 & 3x3 QR 1e-16 coupling regressions
+        e = 2.0 ** -32
+        t = 2.0 ** -28
+        a1 = [
+            [1.5 - e, 1.0 + t],
+            [-(1.0 - t) / 4.0, 0.5 - e],
+        ]
+        self.assertGreater(stability_cert.spectral_radius(a1), 1.000000001)
+        cert_a1 = stability_cert.certify_transition_stability(a1, n_angles=180)
+        self.assertGreater(cert_a1["rho"], 1.000000001)
+        self.assertGreater(cert_a1["rho_upper"], 1.0)
+        self.assertFalse(cert_a1["is_asymptotically_stable"])
+
+        a2 = [
+            [0.999999999, 1.0, 0.0],
+            [1e-16, 0.999999999, 0.0],
+            [0.0, 0.0, 0.5],
+        ]
+        self.assertGreater(stability_cert.spectral_radius(a2), 1.000000008)
+        cert_a2 = stability_cert.certify_transition_stability(a2, n_angles=180)
+        self.assertGreater(cert_a2["rho"], 1.000000008)
+        self.assertGreater(cert_a2["rho_upper"], 1.0)
+        self.assertFalse(cert_a2["is_asymptotically_stable"])
+
     def test_gdn_schur_and_kloop_crouzeix_validation_and_dynamic_summary(self) -> None:
         with self.assertRaises(ValueError):
             stability_cert.build_gdn_transition(1.0, 1.0, [2.0, 0.0])  # non-unit k
@@ -570,6 +594,23 @@ class TestRoutingTopkLab(unittest.TestCase):
             scored = routing_topk_lab.score_router(router_name, extreme_logits, 1)
             self.assertTrue(math.isfinite(scored["retained_utility_ratio"]))
             self.assertEqual(scored["retained_utility_ratio"], 1.0)
+
+        # Pass #3 P2-11: DeepSelect fsum overflow + Sinkhorn -inf/NaN extreme logit geometry
+        ds_ext = routing_topk_lab.score_router(
+            "expander_deepselect", [[[1e308, 1e308, -1e308]]], 2
+        )
+        self.assertTrue(math.isfinite(ds_ext["retained_utility_ratio"]))
+        self.assertGreater(ds_ext["retained_utility_ratio"], 0.0)
+
+        m_ext = 1e308
+        sink_sel, _, _ = routing_topk_lab.route_sinkhorn_2switch(
+            [[-m_ext, 0.0, m_ext], [-m_ext, m_ext, 0.0]], 1
+        )
+        self.assertEqual(sink_sel, [[2], [1]])
+        sink_score = routing_topk_lab.score_router(
+            "sinkhorn_2switch", [[[-m_ext, 0.0, m_ext], [-m_ext, m_ext, 0.0]]], 1
+        )
+        self.assertEqual(sink_score["retained_utility_ratio"], 1.0)
 
 
 class TestMatrixMeceAndArtifactReproducibility(unittest.TestCase):
