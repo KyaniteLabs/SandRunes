@@ -1,5 +1,22 @@
 """Sandrune-Evolve: GF(2) linear memory-layout & constrained MAP-Elites auto-kernel engine."""
 
+from .bootstrap import (
+    PROBE_VERSION,
+    PROFILE_VERSION,
+    REFERENCE_PROBES,
+    RawProbeData,
+    arbitrate_cpu_fallback,
+    get_reference_probe,
+    load_probe_json,
+    load_sealed_profile,
+    probe_host_device,
+    run_bootstrap,
+    save_sealed_profile,
+    seal_runtime_profile,
+    synthesize_cpu_fallback_profile,
+    synthesize_device_profile,
+    verify_sealed_profile,
+)
 from .device_profiles import (
     DEVICE_PROFILES,
     DeviceProfile,
@@ -26,8 +43,39 @@ from .kernel_space import (
     mutate,
     sample_random_genome,
 )
+from .unified_gate import (
+    AdmissionVerdict,
+    BootstrapEligibilityGate,
+    BootstrapIslandEvolutionDB,
+    SOLScore,
+    admit_evolved_candidate,
+    build_bootstrap_evolution_db,
+    compute_sol_score,
+)
 
 __all__ = [
+    "PROBE_VERSION",
+    "PROFILE_VERSION",
+    "REFERENCE_PROBES",
+    "RawProbeData",
+    "arbitrate_cpu_fallback",
+    "get_reference_probe",
+    "load_probe_json",
+    "load_sealed_profile",
+    "probe_host_device",
+    "run_bootstrap",
+    "save_sealed_profile",
+    "seal_runtime_profile",
+    "synthesize_cpu_fallback_profile",
+    "synthesize_device_profile",
+    "verify_sealed_profile",
+    "AdmissionVerdict",
+    "BootstrapEligibilityGate",
+    "BootstrapIslandEvolutionDB",
+    "SOLScore",
+    "admit_evolved_candidate",
+    "build_bootstrap_evolution_db",
+    "compute_sol_score",
     "DEVICE_PROFILES",
     "DeviceProfile",
     "OccupancyEstimate",

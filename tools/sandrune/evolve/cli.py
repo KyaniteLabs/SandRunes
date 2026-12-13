@@ -7,6 +7,13 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from .bootstrap import (
+    REFERENCE_PROBES,
+    _reject_json_constant,
+    canonical_json_dumps,
+    load_sealed_profile,
+    run_bootstrap,
+)
 from .device_profiles import DEVICE_PROFILES, get_device_profile
 from .gf2_layout import (
     CuTeSwizzle,
@@ -26,9 +33,15 @@ from .map_elites import (
     run_static_prefilter_sweep,
 )
 from .static_prefilter import static_prefilter
+from .unified_gate import admit_evolved_candidate, unified_gate_json
 
 DEFAULT_RECEIPTS_DIR = Path(__file__).resolve().parent / "receipts"
 DEFAULT_Z3_RECEIPT_PATH = DEFAULT_RECEIPTS_DIR / "z3_gf2_proofs.json"
+
+
+def _require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise RuntimeError(msg)
 
 
 def _collect_archive_gf2_specs(archive: ConstrainedMapElitesArchive) -> List[Dict[str, Any]]:
@@ -113,28 +126,28 @@ def _cmd_self_test(_args: argparse.Namespace) -> int:
     rep_lin = simulate_shmem_bank_conflicts(lin, tur, 32, 32, 32, 4, vec_elems=1)
     rep_swz = simulate_shmem_bank_conflicts(swz, tur, 32, 32, 32, 4, vec_elems=1)
     rep_swz3 = simulate_shmem_bank_conflicts(swz3, tur, 32, 32, 32, 4, vec_elems=1)
-    assert rep_lin.read_conflicts > 0, "Expected linear PAD=0 bank conflicts on NVIDIA Turing"
-    assert rep_swz.read_conflicts == 0 and rep_swz.write_conflicts == 0, "Expected CuTeSwizzle(5,0,0) to eliminate conflicts"
-    assert rep_swz3.read_conflicts < rep_lin.read_conflicts, "Expected CuTeSwizzle(3,0,1) to reduce conflicts"
-    assert verify_layout_bijection_and_bounds(swz, use_z3=False).passed
-    assert verify_layout_bijection_and_bounds(swz3, use_z3=False).passed
+    _require(rep_lin.read_conflicts > 0, "Expected linear PAD=0 bank conflicts on NVIDIA Turing")
+    _require(rep_swz.read_conflicts == 0 and rep_swz.write_conflicts == 0, "Expected CuTeSwizzle(5,0,0) to eliminate conflicts")
+    _require(rep_swz3.read_conflicts < rep_lin.read_conflicts, "Expected CuTeSwizzle(3,0,1) to reduce conflicts")
+    _require(verify_layout_bijection_and_bounds(swz, use_z3=False).passed, "CuTeSwizzle(5,0,0) bijection check failed")
+    _require(verify_layout_bijection_and_bounds(swz3, use_z3=False).passed, "CuTeSwizzle(3,0,1) bijection check failed")
 
     # Confirm AGX known-falsified SLM swizzle is rejected
     bad_agx = baseline_genome(agx, "mul_mm_cm1", "q4_K", 4096, 512, 14336)
     from dataclasses import replace
 
     bad_agx_swz = replace(bad_agx, swizzle_a=CuTeSwizzle(1, 3, 4, 7, 5), origin="bad_agx_test")
-    assert is_falsified_on_device(bad_agx_swz, agx) is not None, "AGX swizzle falsification rule failed"
+    _require(is_falsified_on_device(bad_agx_swz, agx) is not None, "AGX swizzle falsification rule failed")
 
     # 2. Target safety & <150 MiB VRAM guard
     for bad_host in ("blocked-host", "localhost", "127.0.0.1", ""):
         try:
             assert_safe_target(bad_host, 1)
-            raise AssertionError(f"Expected target guard failure for {bad_host}")
+            raise RuntimeError(f"Expected target guard failure for {bad_host}")
         except RuntimeError:
             pass
-    assert estimate_vram_mib("mul_mm_cm1", "q4_K", 4096, 512, 14336) < 150.0
-    assert estimate_vram_mib("mul_mm_cm1", "f16", 4096, 512, 14336) > 150.0
+    _require(estimate_vram_mib("mul_mm_cm1", "q4_K", 4096, 512, 14336) < 150.0, "Q4_K VRAM estimate exceeded 150 MiB")
+    _require(estimate_vram_mib("mul_mm_cm1", "f16", 4096, 512, 14336) > 150.0, "F16 VRAM estimate unexpectedly below 150 MiB")
 
     # 3. Multi-vendor static prefilter + glslc/spirv-val baseline smoke across all 7 profiles
     smoke_ok = 0
@@ -149,9 +162,9 @@ def _cmd_self_test(_args: argparse.Namespace) -> int:
             g = baseline_genome(prof, op, qt, m, n, k)
             req_zero = not (prof.is_intel and not prof.coopmat_support and op == "mul_mm_scalar")
             v = static_prefilter(g, prof, m, n, k, compile_spirv=True, require_zero_spills=req_zero)
-            assert v.passed, f"Prefilter failed on {name}/{op}/{qt}: {v.reason}"
+            _require(v.passed, f"Prefilter failed on {name}/{op}/{qt}: {v.reason}")
             em = v.emitted if v.emitted is not None else emit_and_compile(g, prof)
-            assert em.spirv_valid, f"SPIR-V invalid on {name}/{op}/{qt}: {em.validation_msg}"
+            _require(em.spirv_valid, f"SPIR-V invalid on {name}/{op}/{qt}: {em.validation_msg}")
             smoke_ok += 1
 
     print(
@@ -338,8 +351,103 @@ def _cmd_verify_kill_gate(args: argparse.Namespace) -> int:
             receipt_path=Path(args.receipt) if args.receipt else DEFAULT_RECEIPT_PATH,
             skip_build=args.skip_build,
         )
-    print(json.dumps(receipt, indent=2))
+    print(json.dumps(receipt, indent=2, allow_nan=False))
     return 0 if receipt.get("kill_gate_passed", False) else 1
+
+
+def _cmd_bootstrap(args: argparse.Namespace) -> int:
+    try:
+        res = run_bootstrap(
+            probe_json=args.probe_json,
+            fixture=args.fixture,
+            out_profile=args.out_profile,
+            verify_profile=args.verify_profile,
+            cpu_arch=args.cpu_arch,
+        )
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        if args.json:
+            print(canonical_json_dumps({"verified": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"BOOTSTRAP ERROR: {exc}")
+        return 1
+
+    if args.json:
+        out_obj = dict(res)
+        if not args.include_sealed:
+            out_obj.pop("sealed_payload", None)
+        print(canonical_json_dumps(out_obj, indent=2))
+        return 0
+
+    if res["mode"] == "verify":
+        print(
+            f"VERIFIED {res['profile_path']} | version={res['profile_version']} "
+            f"| sha256={res['profile_sha256'][:16]}... | gpu={res['gpu_profile']} "
+            f"| cpu={res['cpu_island']} | winner={res['overall_winner']}"
+        )
+        return 0
+
+    gpu_p = res["gpu_profile"]
+    cpu_p = res["cpu_fallback_profile"]
+    arb = res["arbitration"]
+    print(f"=== SANDRUNES ZERO-KNOWLEDGE BOOTSTRAP ({res['source']}) ===")
+    print(f"Profile Name   : {gpu_p['name']} (vendor={gpu_p['vendor']}, arch={gpu_p['arch']})")
+    print(f"CPU Fallback   : {cpu_p['name']} (bw={cpu_p['peak_bw_gbs']:.1f} GB/s, fp16={cpu_p['peak_fp16_tflops']:.3f} TFLOPS)")
+    print(f"Overall Winner : {arb['overall_winner']} (cpu_fallback_active={arb['cpu_fallback_active']})")
+    for rname, rdata in arb["regimes"].items():
+        print(
+            f"  {rname:14s}: winner={rdata['winner']} "
+            f"(gpu={rdata['gpu_score']:.3f}, cpu={rdata['cpu_score']:.3f}, occ={rdata['gpu_occupancy']:.2f})"
+        )
+    print(f"Profile SHA256 : {res['profile_sha256']}")
+    if res["out_profile"]:
+        print(f"Sealed Saved   : {res['out_profile']}")
+    return 0
+
+
+def _cmd_unified_gate(args: argparse.Namespace) -> int:
+    from ..verify_spirv.cert_checker import ArtifactBindings
+
+    prof_arg = str(args.profile)
+    if prof_arg in DEVICE_PROFILES:
+        prof = get_device_profile(prof_arg)
+    else:
+        gpu_prof, cpu_prof, _, arb, _ = load_sealed_profile(prof_arg)
+        prof = cpu_prof if (args.island == cpu_prof.name or gpu_prof.is_cpu) else gpu_prof
+
+    cert = json.loads(Path(args.cert).read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+    trace = json.loads(Path(args.trace).read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+    bindings = None
+    if args.candidate_spv:
+        bindings = ArtifactBindings(
+            target_profile=args.expected_cert_profile,
+            candidate_spv_bytes=Path(args.candidate_spv).read_bytes(),
+        )
+    verdict = admit_evolved_candidate(
+        candidate_id=args.candidate_id,
+        island=args.island or prof.name,
+        shape_regime=args.shape_regime,
+        kernel_family=args.kernel_family,
+        profile=prof,
+        cert=cert,
+        trace=trace,
+        measured_us=args.measured_us,
+        bytes_moved=args.bytes_moved,
+        flops=args.flops,
+        baseline_us=args.baseline_us,
+        spills=args.spills,
+        max_allowed_spills=args.max_allowed_spills,
+        bindings=bindings,
+        expected_cert_profile=args.expected_cert_profile,
+    )
+    if args.json:
+        print(unified_gate_json(verdict, indent=2))
+    else:
+        tag = "ADMITTED" if verdict.admitted else "REJECTED"
+        sol_str = f"SOL={verdict.sol_score.sol_pct:.2f}% ({verdict.sol_score.bound_regime})" if verdict.sol_score else "SOL=N/A"
+        print(f"[{tag}] {verdict.candidate_id} island={verdict.island} {sol_str} cert={verdict.cert_status} event={verdict.event_status}")
+        for r in verdict.reasons:
+            print(f"  - {r}")
+    return 0 if verdict.admitted else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -395,6 +503,35 @@ def build_parser() -> argparse.ArgumentParser:
     sp_kg.add_argument("--receipt", default="")
     sp_kg.add_argument("--skip-build", action="store_true")
     sp_kg.set_defaults(func=_cmd_verify_kill_gate)
+
+    sp_bs = sub.add_parser("bootstrap", help="Zero-knowledge unseen-chip bootstrap + CPU NEON/AVX2 fallback arbitration")
+    sp_bs.add_argument("--probe-json", default=None, help="Path to RawProbeData JSON file")
+    sp_bs.add_argument("--fixture", default=None, choices=sorted(REFERENCE_PROBES), help="Synthetic unseen-chip reference probe")
+    sp_bs.add_argument("--out-profile", default=None, help="Write sealed sandrunes.device_profile.v1 JSON file")
+    sp_bs.add_argument("--verify-profile", default=None, help="Verify an existing sealed profile JSON fail-closed")
+    sp_bs.add_argument("--cpu-arch", default=None, choices=["auto", "neon", "avx2", "avx512", "sse4_2", "scalar"], help="Override CPU SIMD fallback ISA")
+    sp_bs.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    sp_bs.add_argument("--include-sealed", action="store_true", help="Include full sealed_payload in --json output")
+    sp_bs.set_defaults(func=_cmd_bootstrap)
+
+    sp_ug = sub.add_parser("unified-gate", aliases=["unified-evolve"], help="Run unified cert+event+SOL fail-closed candidate admission gate")
+    sp_ug.add_argument("--profile", required=True, help="Sealed profile JSON path or built-in DEVICE_PROFILES name")
+    sp_ug.add_argument("--cert", required=True, help="Path to sandrune.proof_cert.v1 JSON")
+    sp_ug.add_argument("--trace", required=True, help="Path to KernelTrace JSON")
+    sp_ug.add_argument("--measured-us", type=float, required=True)
+    sp_ug.add_argument("--bytes-moved", type=float, required=True)
+    sp_ug.add_argument("--flops", type=float, required=True)
+    sp_ug.add_argument("--baseline-us", type=float, default=None)
+    sp_ug.add_argument("--candidate-id", default="cli_candidate")
+    sp_ug.add_argument("--island", default="")
+    sp_ug.add_argument("--shape-regime", default="default")
+    sp_ug.add_argument("--kernel-family", default="evolved_kernel")
+    sp_ug.add_argument("--spills", type=int, default=0)
+    sp_ug.add_argument("--max-allowed-spills", type=int, default=0)
+    sp_ug.add_argument("--candidate-spv", default=None, help="Optional .spv file for ArtifactBindings hash check")
+    sp_ug.add_argument("--expected-cert-profile", default=None)
+    sp_ug.add_argument("--json", action="store_true")
+    sp_ug.set_defaults(func=_cmd_unified_gate)
 
     return p
 
