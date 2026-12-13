@@ -147,15 +147,19 @@ def read_text(path: str | Path) -> str:
 
 
 def find_sandrune_cli() -> Path | None:
-    sibling = Path(__file__).resolve().parent / "sandrune"
-    if sibling.is_file() and os.access(sibling, os.X_OK):
-        return sibling
-    which = shutil.which("sandrune")
-    if which:
-        return Path(which)
-    local = Path.home() / ".local/bin/sandrune"
-    if local.is_file() and os.access(local, os.X_OK):
-        return local
+    script_dir = Path(__file__).resolve().parent
+    for name in ("sandrune", "sandrunes"):
+        sibling = script_dir / name
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return sibling
+    for name in ("sandrune", "sandrunes"):
+        which = shutil.which(name)
+        if which:
+            return Path(which)
+    for name in ("sandrune", "sandrunes"):
+        local = Path.home() / ".local/bin" / name
+        if local.is_file() and os.access(local, os.X_OK):
+            return local
     return None
 
 
