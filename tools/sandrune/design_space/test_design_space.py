@@ -24,6 +24,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
@@ -80,6 +81,20 @@ class TestCommonAndFailClosedValidation(unittest.TestCase):
         for a, b in zip(x, hhx):
             self.assertAlmostEqual(a, b, places=11)
 
+    def test_overflow_safe_norm_and_cosine_p2_04(self) -> None:
+        big = [1e200, 1e200]
+        nrm = _common.safe_norm2(big)
+        self.assertTrue(math.isfinite(nrm))
+        self.assertAlmostEqual(nrm / 1e200, math.sqrt(2.0), places=12)
+        self.assertAlmostEqual(_common.l2_norm(big) / 1e200, math.sqrt(2.0), places=12)
+
+        cs = _common.cosine_similarity([1e200, 0.0], [1e200, 1e200])
+        self.assertTrue(math.isfinite(cs))
+        self.assertAlmostEqual(cs, 1.0 / math.sqrt(2.0), places=12)
+
+        with self.assertRaises(ValueError):
+            _common.safe_norm2([1e308, 1e308, 1e308, 1e308])
+
 
 class TestDependentRounding125(unittest.TestCase):
     def test_constant_vector_and_grid_validation(self) -> None:
@@ -94,6 +109,65 @@ class TestDependentRounding125(unittest.TestCase):
             dependent_rounding.compute_affine_grid([1.0, 2.0], bits=0)
         with self.assertRaises(ValueError):
             dependent_rounding.round_rtn([1.0, float("nan")], bits=2)
+        # P2-04: overflow span & subnormal/zero scale rejection
+        with self.assertRaises(ValueError):
+            dependent_rounding.compute_affine_grid([-1e308, 1e308], bits=2)
+        with self.assertRaises(ValueError):
+            dependent_rounding.compute_affine_grid([0.0, 5e-324], bits=2)
+        with self.assertRaises(ValueError):
+            dependent_rounding.compute_affine_grid([0.0, 1e-323], bits=2)
+
+    def test_empty_grid_invalid_seed_and_paired_sources_p2_03_05_06_07(self) -> None:
+        # P2-03: empty grids & invalid seeds fail closed
+        with self.assertRaises(ValueError):
+            dependent_rounding.run_benchmark(bits_list=[])
+        for bad_seed in (True, False, 1.5, float("nan"), "125"):
+            with self.assertRaises(ValueError):
+                dependent_rounding.run_benchmark(seed=bad_seed)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                dependent_rounding.estimate_pairwise_error_covariance([0.1, 0.9], bits=2, seed=bad_seed)  # type: ignore[arg-type]
+
+        # P2-05: dynamic summary changes with non-default parameters
+        res_default = dependent_rounding.run_benchmark(n_vectors=8, n_probes=8)
+        res_small = dependent_rounding.run_benchmark(dim=4, bits_list=[2], n_vectors=4, n_probes=4)
+        self.assertNotEqual(res_small["summary"], res_default["summary"])
+        self.assertIn("dim=4, n_vectors=4", res_small["summary"])
+        self.assertEqual(len(res_small["runs"]), 2)
+
+        # P2-07: paired multi-seed source isolation between Raw and FWHT regimes
+        raw_2b, fwht_2b = res_small["runs"]
+        self.assertEqual(raw_2b["paired_block_seed_base"], fwht_2b["paired_block_seed_base"])
+        self.assertEqual(raw_2b["paired_block_seed_count"], fwht_2b["paired_block_seed_count"])
+
+        # P2-06: full PASS gate requires >=5% on iso, smooth, AND cosine error vs BOTH RTN and ISR
+        self.assertEqual(
+            dependent_rounding.classify_pdr_regime_verdict(True, 0.06, 0.06, 0.06, 0.06, 0.06, 0.06),
+            "PASS",
+        )
+        # Missing cosine 5% vs RTN or ISR must NOT PASS
+        self.assertEqual(
+            dependent_rounding.classify_pdr_regime_verdict(True, 0.06, 0.06, 0.06, 0.06, 0.02, 0.06),
+            "MIXED",
+        )
+        self.assertEqual(
+            dependent_rounding.classify_pdr_regime_verdict(True, 0.06, 0.06, 0.06, 0.06, 0.06, 0.049),
+            "MIXED",
+        )
+        # Missing iso vs ISR must NOT PASS
+        self.assertEqual(
+            dependent_rounding.classify_pdr_regime_verdict(True, 0.06, 0.04, 0.06, 0.06, 0.06, 0.06),
+            "MIXED",
+        )
+        self.assertIn("pdr_cos_err_gain_vs_rtn_pct", raw_2b)
+        self.assertIn("pdr_cos_err_gain_vs_isr_pct", raw_2b)
+        for run in res_default["runs"]:
+            if run["verdict"] == "PASS":
+                self.assertGreaterEqual(run["pdr_iso_mse_gain_vs_rtn_pct"], 5.0)
+                self.assertGreaterEqual(run["pdr_iso_mse_gain_vs_isr_pct"], 5.0)
+                self.assertGreaterEqual(run["pdr_smooth_mse_gain_vs_rtn_pct"], 5.0)
+                self.assertGreaterEqual(run["pdr_smooth_mse_gain_vs_isr_pct"], 5.0)
+                self.assertGreaterEqual(run["pdr_cos_err_gain_vs_rtn_pct"], 5.0)
+                self.assertGreaterEqual(run["pdr_cos_err_gain_vs_isr_pct"], 5.0)
 
     def test_conservation_and_pair_bounds(self) -> None:
         rng = random.Random(125)
@@ -149,7 +223,27 @@ class TestStabilityCert325AndCrouzeix(unittest.TestCase):
         with self.assertRaises(ValueError):
             stability_cert.symmetric_eigen([[1.0, 2.0], [0.0, 1.0]])
 
-    def test_complex_eigenvalues_and_numerical_radius_exact_2x2(self) -> None:
+    def test_solver_controls_and_nonconvergence_p2_01(self) -> None:
+        dense_sym = [[4.0, 1.0, -2.0], [1.0, 3.0, 0.5], [-2.0, 0.5, 5.0]]
+        dense_gen = [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.2]]
+        for bad_iters in (0, -1, False, True, 1.5):
+            with self.assertRaises(ValueError):
+                stability_cert.symmetric_eigen(dense_sym, max_sweeps=bad_iters)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                stability_cert.complex_eigenvalues(dense_gen, max_iters=bad_iters)  # type: ignore[arg-type]
+        for bad_tol in (0.0, -1e-6, 1.0, 1.5, float("nan"), float("inf"), False, True):
+            with self.assertRaises(ValueError):
+                stability_cert.symmetric_eigen(dense_sym, tol=bad_tol)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                stability_cert.complex_eigenvalues(dense_gen, tol=bad_tol)  # type: ignore[arg-type]
+
+        # Exceeding max_sweeps / max_iters must raise RuntimeError, never fabricate eigenvalues
+        with self.assertRaises(RuntimeError):
+            stability_cert.symmetric_eigen(dense_sym, tol=1e-13, max_sweeps=1)
+        with self.assertRaises(RuntimeError):
+            stability_cert.complex_eigenvalues(dense_gen, max_iters=1)
+
+    def test_complex_eigenvalues_and_numerical_radius_bounds_2x2(self) -> None:
         # Pure 2D rotation by 60 degrees => eigenvalues cos(60) +- i sin(60), rho == 1
         c = math.cos(math.pi / 3.0)
         s = math.sin(math.pi / 3.0)
@@ -159,19 +253,91 @@ class TestStabilityCert325AndCrouzeix(unittest.TestCase):
         # Upper triangular 2x2 [[1, 2], [0, 1]]: W(A) is disk around 1 of radius |2|/2 = 1 => W(A) = 2
         jordan_2 = [[1.0, 2.0], [0.0, 1.0]]
         self.assertAlmostEqual(stability_cert.spectral_radius(jordan_2), 1.0, places=9)
-        self.assertAlmostEqual(stability_cert.numerical_radius(jordan_2), 2.0, places=6)
+        w_lo, w_hi = stability_cert.numerical_radius_bounds(jordan_2)
+        self.assertAlmostEqual(w_lo, 2.0, places=6)
+        self.assertGreaterEqual(w_hi, w_lo)
 
         # 3x3 rotation + scaling matrix
         mat3 = [[0.0, -0.5, 0.0], [0.5, 0.0, 0.0], [0.0, 0.0, -0.8]]
         self.assertAlmostEqual(stability_cert.spectral_radius(mat3), 0.8, places=9)
 
-    def test_gdn_schur_and_kloop_crouzeix_validation(self) -> None:
+    def test_gdn_damped_beta_gt2_and_boundary_p1_01(self) -> None:
+        # Sufficient |g|<=1, beta in [0,2] is NOT necessary:
+        # g=0.5, beta=2.5 -> ||G||_2 = 0.75 <= 1; beta=3.0 -> 1.0; beta=3.2 -> 1.1 > 1
+        self.assertTrue(stability_cert.is_gdn_contractive(0.5, 2.5))
+        self.assertTrue(stability_cert.is_gdn_contractive(0.5, 3.0))
+        self.assertFalse(stability_cert.is_gdn_contractive(0.5, 3.2))
+
+        k_unit = [1.0 / math.sqrt(2.0), 1.0 / math.sqrt(2.0)]
+        self.assertAlmostEqual(
+            stability_cert.spectral_norm(stability_cert.build_gdn_transition(0.5, 2.5, k_unit)),
+            0.75,
+            places=12,
+        )
+        self.assertAlmostEqual(
+            stability_cert.spectral_norm(stability_cert.build_gdn_transition(0.5, 3.0, k_unit)),
+            1.0,
+            places=12,
+        )
+        self.assertAlmostEqual(
+            stability_cert.spectral_norm(stability_cert.build_gdn_transition(0.5, 3.2, k_unit)),
+            1.1,
+            places=12,
+        )
+
+    def test_astra_normal_and_non_normal_counterexamples_p1_02_03(self) -> None:
+        # Direct assertion of exact Crouzeix-Palencia constant
+        self.assertEqual(stability_cert.CROUZEIX_PALENCIA_CONST, 1.0 + math.sqrt(2.0))
+
+        # P1-02 Astra normal counterexample: hidden peak near theta=0 despite f(pi)=1.0
+        a_norm = [
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.9999, -0.017],
+            [0.0, 0.017, 0.9999],
+        ]
+        rho_expected = math.hypot(0.9999, 0.017)
+        w_lo, w_hi = stability_cert.numerical_radius_bounds(a_norm, n_angles=180)
+        self.assertAlmostEqual(rho_expected, 1.0000445, places=6)
+        self.assertGreaterEqual(w_lo, rho_expected - 1e-12)
+        self.assertGreaterEqual(w_hi, w_lo)
+        self.assertGreater(w_lo, 1.0)
+        self.assertGreater(w_hi, 1.0)
+
+        cert_norm = stability_cert.certify_transition_stability(a_norm, n_angles=180)
+        self.assertFalse(cert_norm["is_asymptotically_stable"])
+        self.assertFalse(cert_norm["is_crouzeix_power_bounded"])
+        self.assertFalse(cert_norm["is_norm_contractive"])
+
+        # P1-03 Astra non-normal counterexample: A = [[0, 1.8], [0, 0]]
+        a_shear = [[0.0, 1.8], [0.0, 0.0]]
+        cert_shear = stability_cert.certify_transition_stability(a_shear, n_angles=180)
+        self.assertAlmostEqual(cert_shear["rho"], 0.0, places=12)
+        self.assertAlmostEqual(cert_shear["W_lower"], 0.9, places=9)
+        self.assertLessEqual(cert_shear["W_upper"], 1.0)
+        self.assertAlmostEqual(cert_shear["spectral_norm"], 1.8, places=9)
+        self.assertLessEqual(
+            cert_shear["spectral_norm"],
+            (1.0 + math.sqrt(2.0)) * cert_shear["W_upper"],
+        )
+        self.assertTrue(cert_shear["is_asymptotically_stable"])
+        self.assertTrue(cert_shear["is_crouzeix_power_bounded"])
+        self.assertFalse(cert_shear["is_norm_contractive"])
+
+    def test_gdn_schur_and_kloop_crouzeix_validation_and_dynamic_summary(self) -> None:
         with self.assertRaises(ValueError):
             stability_cert.build_gdn_transition(1.0, 1.0, [2.0, 0.0])  # non-unit k
         with self.assertRaises(ValueError):
             stability_cert.build_gdn_transition(float("nan"), 1.0, [1.0, 0.0])
         with self.assertRaises(ValueError):
             stability_cert.audit_kloop_crouzeix_surface(t_passes=[0])
+        with self.assertRaises(ValueError):
+            stability_cert.audit_kloop_crouzeix_surface(t_passes=[])
+        with self.assertRaises(ValueError):
+            stability_cert.audit_kloop_crouzeix_surface(cases=[])
+        with self.assertRaises(ValueError):
+            stability_cert.audit_gdn_decay_surface(g_values=[])
+        with self.assertRaises(ValueError):
+            stability_cert.audit_gdn_decay_surface(beta_values=[])
 
         res = stability_cert.run_benchmark()
         self.assertIn(res["overall_verdict"], VALID_VERDICTS)
@@ -180,17 +346,36 @@ class TestStabilityCert325AndCrouzeix(unittest.TestCase):
         self.assertEqual(kloop_surf["crouzeix_bound_violations"], 0)
         # Non-normal unprotected regime must blow up despite rho(Phi) < 1
         unprot = kloop_surf["regimes"][0]
-        self.assertTrue(unprot["schur_asymptotic_stable"])
-        self.assertGreater(unprot["W_Phi"], 1.0)
+        self.assertTrue(unprot["is_asymptotically_stable"])
+        self.assertFalse(unprot["is_crouzeix_power_bounded"])
+        self.assertFalse(unprot["is_norm_contractive"])
+        self.assertGreater(unprot["W_Phi_upper"], 1.0)
         self.assertGreater(unprot["peak_empirical_norm"], 10.0)
-        # Damped regime must contract across all T
+        # Damped regime must be norm-contractive across all T
         damped = kloop_surf["regimes"][2]
-        self.assertLessEqual(damped["W_Phi"], 1.0)
-        self.assertIsNone(damped["first_blowup_T"])
+        self.assertLessEqual(damped["W_Phi_upper"], 1.0)
+        self.assertTrue(damped["is_crouzeix_power_bounded"])
+        self.assertTrue(damped["is_norm_contractive"])
+        self.assertIsNone(damped["first_amplification_gt1_T"])
+        # Crouzeix-power-bounded non-contractive regime separates the two flags
+        crouzeix_only = kloop_surf["regimes"][3]
+        self.assertTrue(crouzeix_only["is_asymptotically_stable"])
+        self.assertTrue(crouzeix_only["is_crouzeix_power_bounded"])
+        self.assertFalse(crouzeix_only["is_norm_contractive"])
+        self.assertGreater(crouzeix_only["peak_empirical_norm"], 1.0)
+        self.assertLessEqual(crouzeix_only["peak_empirical_norm"], stability_cert.CROUZEIX_PALENCIA_CONST)
+
+        # P2-05: dynamic summary changes with non-default cases / t_passes
+        res_custom = stability_cert.run_benchmark(
+            t_passes=[1, 2],
+            cases=[{"regime": "custom_damped", "gamma": 2.6, "shear": 2.6, "alpha": 0.25}],
+        )
+        self.assertNotEqual(res_custom["summary"], res["summary"])
+        self.assertIn("0/2 Crouzeix bound violations across 1 regimes", res_custom["summary"])
 
 
 class TestDiscrepancyQuant097(unittest.TestCase):
-    def test_rejects_bad_directions_and_singular_system(self) -> None:
+    def test_rejects_bad_directions_lengths_empty_grids_and_seeds(self) -> None:
         with self.assertRaises(ValueError):
             discrepancy_quant.quantize_gram_schmidt_walk([1.0, 2.0], [[0.0, 0.0]], bits=2)
         with self.assertRaises(ValueError):
@@ -200,7 +385,22 @@ class TestDiscrepancyQuant097(unittest.TestCase):
         with self.assertRaises(ValueError):
             discrepancy_quant._solve_linear_system([[1.0, 1.0], [1.0, 1.0]], [1.0, 2.0])
 
-    def test_gsw_constant_and_directional_reduction(self) -> None:
+        # P2-04: evaluate_quant_errors length & empty direction checks
+        with self.assertRaises(ValueError):
+            discrepancy_quant.evaluate_quant_errors([1.0, 2.0], [1.0, 2.0, 3.0], [[1.0, 0.0]])
+        with self.assertRaises(ValueError):
+            discrepancy_quant.evaluate_quant_errors([1.0, 2.0], [1.0, 2.0], [[1.0, 0.0, 0.0]])
+        with self.assertRaises(ValueError):
+            discrepancy_quant.evaluate_quant_errors([1.0, 2.0], [1.0, 2.0], [])
+
+        # P2-03: empty bits_list & invalid seed
+        with self.assertRaises(ValueError):
+            discrepancy_quant.run_benchmark(bits_list=[])
+        for bad_seed in (True, False, 1.5, float("nan"), "97"):
+            with self.assertRaises(ValueError):
+                discrepancy_quant.run_benchmark(seed=bad_seed)  # type: ignore[arg-type]
+
+    def test_gsw_constant_paired_fwht_and_dynamic_summary(self) -> None:
         res_const = discrepancy_quant.quantize_gram_schmidt_walk(
             [2.0, 2.0, 2.0, 2.0],
             [[1.0, 0.0, 0.0, 0.0]],
@@ -215,11 +415,65 @@ class TestDiscrepancyQuant097(unittest.TestCase):
             r for r in bench["runs"]
             if r["regime"] == "correlated_block" and r["bits"] == 3
         ][0]
+        fwht_3b = [
+            r for r in bench["runs"]
+            if r["regime"] == "fwht_rotated_block" and r["bits"] == 3
+        ][0]
         self.assertGreater(corr_3b["gsw_proj_reduction_vs_rtn_pct"], 25.0)
         self.assertLessEqual(corr_3b["gsw_l2_ratio_vs_rtn"], 1.6)
+        # P2-07: paired source seed metadata matches
+        self.assertEqual(corr_3b["paired_block_seed_base"], fwht_3b["paired_block_seed_base"])
+        self.assertEqual(corr_3b["paired_block_seed_count"], fwht_3b["paired_block_seed_count"])
+
+        # P2-05: dynamic summary changes with non-default params
+        bench_small = discrepancy_quant.run_benchmark(dim=8, num_dirs=4, bits_list=[2], n_blocks=4)
+        self.assertNotEqual(bench_small["summary"], bench["summary"])
+        self.assertIn("dim=8, num_dirs=4, n_blocks=4", bench_small["summary"])
 
 
 class TestRoutingTopkLab(unittest.TestCase):
+    def test_rejects_malformed_logits_invalid_k_and_empty_grids_p2_02_03(self) -> None:
+        valid_2d = [[1.0, 0.5, -0.2], [0.1, 0.9, 0.3]]
+        # Empty batches, empty expert vectors, ragged rows, bool/NaN/Inf logits
+        bad_2d_inputs = [
+            [],
+            [[]],
+            [[1.0, 2.0], [3.0]],
+            [[True, 1.0, 0.0]],
+            [[float("nan"), 1.0, 0.0]],
+            [[float("inf"), 1.0, 0.0]],
+            [[float("-inf"), 1.0, 0.0]],
+        ]
+        for bad_logits in bad_2d_inputs:
+            with self.assertRaises(ValueError):
+                routing_topk_lab.route_topk_baseline(bad_logits, top_k=1)
+            with self.assertRaises(ValueError):
+                routing_topk_lab.route_sinkhorn_2switch(bad_logits, top_k=1)
+            with self.assertRaises(ValueError):
+                routing_topk_lab.route_expander_deepselect(bad_logits, pass_idx=0, top_k=1)
+            with self.assertRaises(ValueError):
+                routing_topk_lab._score_router("topk_baseline", [bad_logits], top_k=1)
+
+        # Invalid k: bool, non-int, k < 1, k > n_experts
+        for bad_k in (True, False, 1.5, 0, -1, 4):
+            with self.assertRaises(ValueError):
+                routing_topk_lab.route_topk_baseline(valid_2d, top_k=bad_k)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                routing_topk_lab.route_sinkhorn_2switch(valid_2d, top_k=bad_k)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                routing_topk_lab.route_expander_deepselect(valid_2d, pass_idx=0, top_k=bad_k)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                routing_topk_lab._score_router("topk_baseline", [valid_2d], top_k=bad_k)  # type: ignore[arg-type]
+
+        # Empty grids & invalid seed
+        with self.assertRaises(ValueError):
+            routing_topk_lab.run_benchmark(experts_list=[])
+        with self.assertRaises(ValueError):
+            routing_topk_lab.run_benchmark(passes_list=[])
+        for bad_seed in (True, False, 1.5, float("nan")):
+            with self.assertRaises(ValueError):
+                routing_topk_lab.run_benchmark(seed=bad_seed)  # type: ignore[arg-type]
+
     def test_expander_uniform_coverage_and_router_budgets(self) -> None:
         n_experts = 16
         degree = 6
@@ -237,7 +491,7 @@ class TestRoutingTopkLab(unittest.TestCase):
         with self.assertRaises(ValueError):
             routing_topk_lab.run_benchmark(experts_list=[4], top_k=4)
 
-    def test_sinkhorn_capacity_and_repulsion_diversity(self) -> None:
+    def test_sinkhorn_capacity_repulsion_and_dynamic_summary(self) -> None:
         res = routing_topk_lab.run_benchmark(experts_list=(16,), passes_list=(4,), batch_tokens=32)
         self.assertIn(res["overall_verdict"], VALID_VERDICTS)
         run0 = res["runs"][0]
@@ -250,6 +504,19 @@ class TestRoutingTopkLab(unittest.TestCase):
         )
         self.assertLess(by_name["expander_deepselect"]["mean_active_k"], 4.0)
 
+        # P2-05: non-divisible experts_list=[10] produces imbalance != 1.0000x and updates summary dynamically
+        res_nondiv = routing_topk_lab.run_benchmark(
+            experts_list=[10],
+            passes_list=[2],
+            top_k=4,
+            batch_tokens=16,
+        )
+        self.assertNotEqual(res_nondiv["summary"], res["summary"])
+        self.assertIn("configs (k=4, B=16)", res_nondiv["summary"])
+        sink_imbal = res_nondiv["runs"][0]["routers"][2]["max_to_mean_load_imbalance"]
+        self.assertGreater(sink_imbal, 1.0)
+        self.assertIn(f"{sink_imbal:.4f}x", res_nondiv["summary"])
+
 
 class TestMatrixMeceAndArtifactReproducibility(unittest.TestCase):
     def test_committed_artifacts_match_byte_for_byte(self) -> None:
@@ -257,7 +524,7 @@ class TestMatrixMeceAndArtifactReproducibility(unittest.TestCase):
         self.assertTrue(ok, f"Committed artifact verification failed: {errs}")
         self.assertEqual(matrix.main(["--verify-only"]), 0)
 
-    def test_mece_and_composition_invariants(self) -> None:
+    def test_mece_composition_and_catalan_correction_invariants(self) -> None:
         receipt = json.loads((matrix.DEFAULT_DIR / matrix.RECEIPT_FILENAME).read_text(encoding="ascii"))
         mat_doc = json.loads((matrix.DEFAULT_DIR / matrix.MATRIX_FILENAME).read_text(encoding="ascii"))
 
@@ -268,6 +535,13 @@ class TestMatrixMeceAndArtifactReproducibility(unittest.TestCase):
         body = {k: v for k, v in receipt.items() if k != "payload_sha256"}
         self.assertEqual(receipt["payload_sha256"], matrix._sha256_canonical(body))
         self.assertEqual(mat_doc["wave1_receipt_sha256"], receipt["payload_sha256"])
+
+        # Track B.1 #005 Catalan correction: FWHT cites #076/#130/#179/#238/#379, never attributing FWHT to #005
+        axis1 = [ax for ax in mat_doc["mece_axes"] if ax["axis_id"] == "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY"][0]
+        fwht_item = [it for it in axis1["items"] if it["item_id"] == "v07_soa_fwht_h64"][0]
+        for fam in ("#076", "#130", "#179", "#238", "#379"):
+            self.assertIn(fam, fwht_item["summary"])
+        self.assertIn("not #005 Catalan", fwht_item["summary"])
 
         # MECE 8 axes + PURE_MATH_NON_TRANSFERABLE, zero duplicates
         axes = mat_doc["mece_axes"]
@@ -298,17 +572,51 @@ class TestMatrixMeceAndArtifactReproducibility(unittest.TestCase):
                 self.assertEqual(cmat[pa][pb]["relation"], cmat[pb][pa]["relation"])
                 self.assertEqual(cmat[pa][pb]["rationale"], cmat[pb][pa]["rationale"])
 
-    def test_tamper_detection_and_temp_dir_write(self) -> None:
+    def test_tamper_crlf_digest_auth_and_atomic_write_p2_08_09_10(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             rc = matrix.main(["--write-artifacts", "--out-dir", str(tmp_dir)])
             self.assertEqual(rc, 0)
             self.assertEqual(matrix.main(["--verify-only", "--out-dir", str(tmp_dir)]), 0)
 
-            # Tamper with wave1_receipt.json -> verify-only must fail
+            # P2-10: no leftover temp files in out_dir
+            leftovers = [p for p in tmp_dir.iterdir() if ".tmp." in p.name]
+            self.assertEqual(leftovers, [])
+
+            # P2-08: CRLF \r\n tampering must fail closed under byte-exact verify_artifacts
             r_path = tmp_dir / matrix.RECEIPT_FILENAME
-            r_path.write_text(r_path.read_text(encoding="ascii") + " ", encoding="ascii")
+            orig_bytes = r_path.read_bytes()
+            r_path.write_bytes(orig_bytes.replace(b"\n", b"\r\n"))
+            ok, errs = matrix.verify_artifacts(tmp_dir)
+            self.assertFalse(ok)
+            self.assertTrue(any(matrix.RECEIPT_FILENAME in e for e in errs))
             self.assertEqual(matrix.main(["--verify-only", "--out-dir", str(tmp_dir)]), 1)
+            r_path.write_bytes(orig_bytes)
+
+            # Also test CRLF tampering on design_space_matrix.json
+            m_path = tmp_dir / matrix.MATRIX_FILENAME
+            m_orig = m_path.read_bytes()
+            m_path.write_bytes(m_orig.replace(b"\n", b"\r\n"))
+            self.assertEqual(matrix.main(["--verify-only", "--out-dir", str(tmp_dir)]), 1)
+            m_path.write_bytes(m_orig)
+
+            # P2-10: temp file cleaned up if os.replace fails
+            with mock.patch("tools.sandrune.design_space.matrix.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    matrix._atomic_write_ascii(tmp_dir / "atomic_fail.json", "{}\n")
+            self.assertEqual([p for p in tmp_dir.iterdir() if ".tmp." in p.name], [])
+
+        # P2-09: tampered payload_sha256 or body in receipt rejected by build_design_space_matrix
+        receipt = json.loads((matrix.DEFAULT_DIR / matrix.RECEIPT_FILENAME).read_text(encoding="ascii"))
+        bad_sha_receipt = dict(receipt)
+        bad_sha_receipt["payload_sha256"] = "0" * 64
+        with self.assertRaises(ValueError):
+            matrix.build_design_space_matrix(bad_sha_receipt)
+
+        bad_body_receipt = json.loads(json.dumps(receipt))
+        bad_body_receipt["verdict_counts"]["PASS"] = 99
+        with self.assertRaises(ValueError):
+            matrix.build_design_space_matrix(bad_body_receipt)
 
         with self.assertRaises(ValueError):
             matrix.validate_no_nonfinite_recursive({"nested": [1.0, float("nan")]})

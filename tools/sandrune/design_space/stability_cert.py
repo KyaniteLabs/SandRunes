@@ -1,19 +1,28 @@
 """
 Theorem #325 (GDN/KDA Schur Contraction Certificate) + Crouzeix W(A) .kloop T-Pass Diagnostic.
 
-Pure-Python stdlib exact matrix spectral analysis:
+Pure-Python stdlib matrix spectral analysis:
   - Real symmetric Jacobi eigensolver (eigenvalues & eigenvectors)
   - Spectral norm ||M||_2 = sqrt(lambda_max(M^T M))
   - General complex spectral radius rho(M) via complex Hessenberg + Wilkinson QR
-  - Exact numerical radius W(A) = max_theta lambda_max(0.5*(e^{i theta} A + e^{-i theta} A^T))
-    via 2n x 2n real symmetric embedding + golden-section refinement
+  - Numerical radius bounds (w_lower, w_upper) for W(A) = max_theta lambda_max(H(theta)):
+      * w_lower: multi-peak golden-section refinement across ALL local maxima of the
+        Hermitian-part angle sweep (never a single raw peak)
+      * w_upper: min(||A||_2, max_k f(theta_k) / cos(pi / M)) on uniform grid theta_k = 2*pi*k/M
 
 Audits two concrete SandRunes stability surfaces:
-  1. Surface 1 (GDN_DECAY): G = g * (I - beta * k k^T), ||k||_2 = 1
-     Certifies ||G||_2 <= 1 iff g in (0, 1] and beta in [0, 2], flagging beta > 2 / g > 1 blow-up.
-  2. Surface 2 (KLOOP_CROUZEIX): Phi^T = (I + alpha * A)^T across T in {1, 2, 4, 8, 16}
-     Computes exact W(A), W(Phi), Crouzeix-Palencia bound (1 + sqrt(2)) * W(Phi)^T,
-     and empirical ||Phi^T||_2, exposing non-normal transient blow-up even when rho(Phi) < 1.
+  1. Surface 1 (GDN_DECAY): G = g * (I - beta * k k^T), ||k||_2 = 1.
+     Eigenvalues are g (multiplicity d-1) and g * (1 - beta) (multiplicity 1).
+     Exact non-expansion condition: |g| * max(1, |1 - beta|) <= 1 + tol.
+     Note: |g| <= 1 and beta in [0, 2] is sufficient, NOT necessary (e.g., g = 0.5,
+     beta = 2.5 gives ||G||_2 = 0.75 <= 1 and beta = 3.0 gives ||G||_2 = 1.0 <= 1,
+     while beta = 3.2 gives ||G||_2 = 1.1 > 1).
+  2. Surface 2 (KLOOP_CROUZEIX): Phi^T = (I + alpha * A)^T across T in {1, 2, 4, 8, 16}.
+     Computes (w_lower, w_upper), rho(Phi), and ||Phi||_2, certifying three distinct properties:
+       - is_asymptotically_stable: rho(Phi) < 1.0
+       - is_crouzeix_power_bounded: w_upper(Phi) <= 1.0 (certifies uniform transient bound
+         ||Phi^T||_2 <= 1 + sqrt(2) ~= 2.4142, NOT zero transient amplification)
+       - is_norm_contractive: ||Phi||_2 <= 1.0 (certifies zero transient amplification <= 1.0).
 """
 
 from __future__ import annotations
@@ -27,6 +36,7 @@ from ._common import (
     validate_finite_float,
     validate_finite_matrix,
     validate_finite_vector,
+    validate_nonempty_sequence,
     validate_positive_int,
 )
 
@@ -85,6 +95,14 @@ def mat_pow(mat: Sequence[Sequence[float]], power: int) -> list[list[float]]:
     return res
 
 
+def _validate_solver_tol(tol: Any, label: str = "tol") -> float:
+    """Validate solver convergence tolerance in (0.0, 1.0), rejecting bool/NaN/Inf."""
+    tol_val = validate_finite_float(tol, label)
+    if tol_val <= 0.0 or tol_val >= 1.0:
+        raise ValueError(f"{label}: expected 0.0 < tol < 1.0, got {tol_val!r}")
+    return tol_val
+
+
 def symmetric_eigen(
     mat: Sequence[Sequence[float]],
     tol: float = 1e-13,
@@ -93,7 +111,10 @@ def symmetric_eigen(
     """
     Compute all eigenvalues (descending) and orthonormal eigenvectors (columns)
     of a real symmetric matrix via cyclic Jacobi rotations.
+    Raises RuntimeError if cyclic Jacobi fails to converge within max_sweeps.
     """
+    tol_val = _validate_solver_tol(tol, "tol")
+    sweeps = validate_positive_int(max_sweeps, "max_sweeps", minimum=1)
     m = validate_finite_matrix(mat, "mat", square=True)
     n = len(m)
     # Verify symmetry within tolerance before symmetrizing
@@ -117,8 +138,10 @@ def symmetric_eigen(
     if n == 1:
         return [a[0][0]], v
 
-    thresh = tol * scale
-    for _ in range(max_sweeps):
+    thresh = tol_val * scale
+    converged = False
+    max_off = 0.0
+    for _ in range(sweeps):
         max_off = 0.0
         for p in range(n - 1):
             for q in range(p + 1, n):
@@ -157,7 +180,21 @@ def symmetric_eigen(
                     v[r][p] = c * vrp - s * vrq
                     v[r][q] = s * vrp + c * vrq
         if max_off <= thresh:
+            converged = True
             break
+        max_off = max(
+            (abs(a[p][q]) for p in range(n - 1) for q in range(p + 1, n)),
+            default=0.0,
+        )
+        if max_off <= thresh:
+            converged = True
+            break
+
+    if not converged:
+        raise RuntimeError(
+            f"symmetric_eigen failed to converge within max_sweeps={sweeps} "
+            f"(max_off={max_off!r}, thresh={thresh!r})"
+        )
 
     pairs = [(a[i][i], [v[r][i] for r in range(n)]) for i in range(n)]
     pairs.sort(key=lambda pair: pair[0], reverse=True)
@@ -209,11 +246,18 @@ def _hessenberg_complex(mat: Sequence[Sequence[float]]) -> list[list[complex]]:
     return h
 
 
-def complex_eigenvalues(mat: Sequence[Sequence[float]], max_iters: int = 400) -> list[complex]:
+def complex_eigenvalues(
+    mat: Sequence[Sequence[float]],
+    max_iters: int = 400,
+    tol: float = 1e-13,
+) -> list[complex]:
     """
     Compute all eigenvalues of a general real square matrix via complex
     Hessenberg reduction + Wilkinson-shifted QR with deflation.
+    Raises RuntimeError if QR fails to deflate within max_iters.
     """
+    iters = validate_positive_int(max_iters, "max_iters", minimum=1)
+    tol_val = _validate_solver_tol(tol, "tol")
     m = validate_finite_matrix(mat, "mat", square=True)
     n = len(m)
     if n == 1:
@@ -232,23 +276,21 @@ def complex_eigenvalues(mat: Sequence[Sequence[float]], max_iters: int = 400) ->
         if hi == 0:
             eigs.append(h[0][0])
             break
-        if abs(h[hi][hi - 1]) <= 1e-13 * (abs(h[hi - 1][hi - 1]) + abs(h[hi][hi]) + 1e-15):
+        subdiag = h[hi][hi - 1]
+        if not (math.isfinite(subdiag.real) and math.isfinite(subdiag.imag)):
+            raise RuntimeError(
+                f"complex_eigenvalues encountered non-finite subdiagonal at hi={hi}"
+            )
+        if abs(subdiag) <= tol_val * (abs(h[hi - 1][hi - 1]) + abs(h[hi][hi]) + 1e-15):
             eigs.append(h[hi][hi])
             hi -= 1
             it = 0
             continue
-        if it >= max_iters:
-            # Extract trailing 2x2 eigenvalues cleanly as fallback
-            a00, a01 = h[hi - 1][hi - 1], h[hi - 1][hi]
-            a10, a11 = h[hi][hi - 1], h[hi][hi]
-            tr = a00 + a11
-            det = a00 * a11 - a01 * a10
-            disc = cmath.sqrt(tr * tr - 4.0 * det)
-            eigs.append(0.5 * (tr + disc))
-            eigs.append(0.5 * (tr - disc))
-            hi -= 2
-            it = 0
-            continue
+        if it >= iters:
+            raise RuntimeError(
+                f"complex_eigenvalues failed to converge at subproblem hi={hi} "
+                f"within max_iters={iters} (|subdiag|={abs(subdiag)!r})"
+            )
 
         # Wilkinson shift from trailing 2x2
         if it > 0 and it % 12 == 0:
@@ -334,37 +376,20 @@ def _hermitian_part_max_eval(
     return evals[0]
 
 
-def numerical_radius(mat: Sequence[Sequence[float]], n_angles: int = 180) -> float:
-    """
-    Exact numerical radius W(A) = max_{||v||=1} |v^* A v| = max_theta lambda_max(H(theta)),
-    computed via Hermitian-part angle sweep + golden-section peak refinement.
-    """
-    a = validate_finite_matrix(mat, "mat", square=True)
-    n = len(a)
-    angles = validate_positive_int(n_angles, "n_angles", minimum=16)
-
-    sym_part = [[0.5 * (a[i][j] + a[j][i]) for j in range(n)] for i in range(n)]
-    skew_part = [[0.5 * (a[i][j] - a[j][i]) for j in range(n)] for i in range(n)]
-
-    step = (2.0 * math.pi) / float(angles)
-    best_theta = 0.0
-    best_val = -math.inf
-    for k in range(angles):
-        theta = float(k) * step
-        val = _hermitian_part_max_eval(sym_part, skew_part, theta)
-        if val > best_val:
-            best_val = val
-            best_theta = theta
-
-    # Golden-section refinement on [best_theta - step, best_theta + step]
-    lo = best_theta - step
-    hi = best_theta + step
+def _golden_refine_peak(
+    sym_part: list[list[float]],
+    skew_part: list[list[float]],
+    lo: float,
+    hi: float,
+    iters: int = 40,
+) -> float:
+    """Refine a local maximum of lambda_max(H(theta)) on [lo, hi] via golden-section search."""
     phi = 0.5 * (math.sqrt(5.0) - 1.0)
     x1 = hi - phi * (hi - lo)
     x2 = lo + phi * (hi - lo)
     f1 = _hermitian_part_max_eval(sym_part, skew_part, x1)
     f2 = _hermitian_part_max_eval(sym_part, skew_part, x2)
-    for _ in range(36):
+    for _ in range(iters):
         if f1 < f2:
             lo = x1
             x1 = x2
@@ -377,8 +402,138 @@ def numerical_radius(mat: Sequence[Sequence[float]], n_angles: int = 180) -> flo
             f2 = f1
             x1 = hi - phi * (hi - lo)
             f1 = _hermitian_part_max_eval(sym_part, skew_part, x1)
-    refined = max(best_val, f1, f2, _hermitian_part_max_eval(sym_part, skew_part, 0.5 * (lo + hi)))
-    return max(0.0, refined)
+    f_mid = _hermitian_part_max_eval(sym_part, skew_part, 0.5 * (lo + hi))
+    return max(f1, f2, f_mid)
+
+
+def numerical_radius_bounds(
+    mat: Sequence[Sequence[float]],
+    n_angles: int = 180,
+    tol: float = 1e-9,
+) -> tuple[float, float]:
+    """
+    Compute certified numerical radius bounds (w_lower, w_upper) for W(A) = max_theta f(theta):
+      - w_lower: multi-peak golden-section refinement across ALL circular-grid local maxima
+        (never relies on a single tallest raw sample).
+      - w_upper: proved upper bound min(||A||_2, max_k f(theta_k) / cos(pi / M)) on the uniform
+        grid theta_k = 2*pi*k / M (M >= 16).
+    Verifies spectral consistency w_lower + tol >= rho(A) and w_upper + tol >= max(w_lower, rho(A)),
+    raising RuntimeError on inconsistent spectra.
+    """
+    a = validate_finite_matrix(mat, "mat", square=True)
+    n = len(a)
+    angles = validate_positive_int(n_angles, "n_angles", minimum=16)
+    tol_val = _validate_solver_tol(tol, "tol")
+
+    sym_part = [[0.5 * (a[i][j] + a[j][i]) for j in range(n)] for i in range(n)]
+    skew_part = [[0.5 * (a[i][j] - a[j][i]) for j in range(n)] for i in range(n)]
+
+    step = (2.0 * math.pi) / float(angles)
+    grid_vals = [
+        _hermitian_part_max_eval(sym_part, skew_part, float(k) * step)
+        for k in range(angles)
+    ]
+    grid_max = max(grid_vals)
+    best_idx = grid_vals.index(grid_max)
+
+    peak_indices: list[int] = []
+    for k in range(angles):
+        prev_v = grid_vals[(k - 1) % angles]
+        cur_v = grid_vals[k]
+        next_v = grid_vals[(k + 1) % angles]
+        if cur_v >= prev_v and cur_v >= next_v and not (cur_v == prev_v and cur_v == next_v):
+            peak_indices.append(k)
+    if best_idx not in peak_indices:
+        peak_indices.append(best_idx)
+
+    refined_max = grid_max
+    for k in peak_indices:
+        center = float(k) * step
+        val = _golden_refine_peak(sym_part, skew_part, center - step, center + step)
+        if val > refined_max:
+            refined_max = val
+
+    w_lower = max(0.0, grid_max, refined_max)
+    snorm = spectral_norm(a)
+    rho = spectral_radius(a)
+    grid_upper = max(0.0, grid_max) / math.cos(math.pi / float(angles))
+    w_upper = min(snorm, grid_upper)
+
+    if w_lower + tol_val < rho:
+        raise RuntimeError(
+            f"numerical_radius_bounds inconsistent: w_lower={w_lower!r} < rho={rho!r} (tol={tol_val!r})"
+        )
+    if w_upper + tol_val < max(w_lower, rho):
+        raise RuntimeError(
+            f"numerical_radius_bounds inconsistent: w_upper={w_upper!r} < max(w_lower={w_lower!r}, rho={rho!r}) "
+            f"(tol={tol_val!r})"
+        )
+
+    w_lower = max(w_lower, rho)
+    w_upper = max(w_upper, w_lower)
+    return w_lower, w_upper
+
+
+def numerical_radius(
+    mat: Sequence[Sequence[float]],
+    n_angles: int = 180,
+    tol: float = 1e-9,
+) -> float:
+    """
+    Multi-peak refined lower bound w_lower on W(A) = max_{||v||=1} |v^* A v|.
+    For safety decisions and certified upper bounds, use numerical_radius_bounds().
+    """
+    w_lower, _ = numerical_radius_bounds(mat, n_angles=n_angles, tol=tol)
+    return w_lower
+
+
+def gdn_exact_spectral_norm(g: float, beta: float) -> float:
+    """Analytic spectral norm ||g * (I - beta * k k^T)||_2 = |g| * max(1, |1 - beta|) for ||k||_2=1."""
+    gf = validate_finite_float(g, "g")
+    bf = validate_finite_float(beta, "beta")
+    return abs(gf) * max(1.0, abs(1.0 - bf))
+
+
+def is_gdn_contractive(g: float, beta: float, tol: float = 1e-12) -> bool:
+    """
+    Exact non-expansion predicate for G = g * (I - beta * k k^T) (||k||_2 = 1):
+      abs(g) * max(1.0, abs(1.0 - beta)) <= 1.0 + tol.
+    Note: |g| <= 1 and beta in [0, 2] is sufficient, NOT necessary (e.g. g=0.5, beta in [2, 3]).
+    """
+    tf = validate_finite_float(tol, "tol")
+    if tf < 0.0:
+        raise ValueError(f"tol must be >= 0.0, got {tf!r}")
+    return gdn_exact_spectral_norm(g, beta) <= 1.0 + tf
+
+
+def certify_transition_stability(
+    phi: Sequence[Sequence[float]],
+    n_angles: int = 180,
+    tol: float = 1e-9,
+) -> dict[str, Any]:
+    """
+    Certify three distinct stability properties of a linear transition Phi:
+      1. is_asymptotically_stable: rho(Phi) < 1.0
+      2. is_crouzeix_power_bounded: w_upper(Phi) <= 1.0 (uniform transient bound <= 1 + sqrt(2))
+      3. is_norm_contractive: spectral_norm(Phi) <= 1.0 (zero transient amplification <= 1.0)
+    """
+    w_lower, w_upper = numerical_radius_bounds(phi, n_angles=n_angles, tol=tol)
+    rho = spectral_radius(phi)
+    snorm = spectral_norm(phi)
+    is_asymp = rho < 1.0
+    is_crouzeix = w_upper <= 1.0
+    is_contractive = snorm <= 1.0
+    return {
+        "W_lower": w_lower,
+        "W_upper": w_upper,
+        "rho": rho,
+        "spectral_norm": snorm,
+        "crouzeix_constant": CROUZEIX_PALENCIA_CONST,
+        "crouzeix_uniform_bound": CROUZEIX_PALENCIA_CONST if is_crouzeix else None,
+        "is_asymptotically_stable": is_asymp,
+        "is_crouzeix_power_bounded": is_crouzeix,
+        "is_norm_contractive": is_contractive,
+    }
 
 
 def build_gdn_transition(g: float, beta: float, k_vec: Sequence[float]) -> list[list[float]]:
@@ -410,10 +565,17 @@ def build_kloop_shear_block(dim: int, gamma: float, shear: float) -> list[list[f
     return mat
 
 
-def audit_gdn_decay_surface() -> dict[str, Any]:
+def audit_gdn_decay_surface(
+    g_values: Sequence[float] = (0.5, 0.95, 1.0, 1.05),
+    beta_values: Sequence[float] = (0.5, 1.0, 1.5, 2.0, 2.2, 2.5, 3.0, 3.2),
+) -> dict[str, Any]:
     """
     Surface 1 (GDN_DECAY): Theorem #325 Schur contraction audit for G = g * (I - beta * k k^T).
+    Exact non-expansion condition: |g| * max(1, |1 - beta|) <= 1 + tol.
     """
+    gs = [validate_finite_float(v, "g") for v in validate_nonempty_sequence(g_values, "g_values")]
+    betas = [validate_finite_float(v, "beta") for v in validate_nonempty_sequence(beta_values, "beta_values")]
+
     dim = 8
     raw_k = [float(i + 1) for i in range(dim)]
     nk = l2_norm(raw_k)
@@ -425,14 +587,14 @@ def audit_gdn_decay_surface() -> dict[str, Any]:
     blowup_detected = 0
     blowup_total = 0
 
-    for g in (0.95, 1.0, 1.05):
-        for beta in (0.5, 1.0, 1.5, 2.0, 2.2, 2.5):
+    for g in gs:
+        for beta in betas:
             mat_g = build_gdn_transition(g, beta, k_unit)
             snorm = spectral_norm(mat_g)
             srad = spectral_radius(mat_g)
-            w_rad = numerical_radius(mat_g, n_angles=90)
-            analytic_norm = max(abs(g), abs(g * (1.0 - beta)))
-            expected_contractive = (0.0 < g <= 1.0) and (0.0 <= beta <= 2.0)
+            w_lower, w_upper = numerical_radius_bounds(mat_g, n_angles=90)
+            analytic_norm = gdn_exact_spectral_norm(g, beta)
+            expected_contractive = is_gdn_contractive(g, beta, tol=1e-9)
             is_contractive = snorm <= 1.0 + 1e-9
 
             if expected_contractive:
@@ -450,7 +612,8 @@ def audit_gdn_decay_surface() -> dict[str, Any]:
                     "beta": beta,
                     "spectral_norm": round(snorm, 8),
                     "spectral_radius": round(srad, 8),
-                    "numerical_radius": round(w_rad, 8),
+                    "numerical_radius_lower": round(w_lower, 8),
+                    "numerical_radius_upper": round(w_upper, 8),
                     "analytic_norm": round(analytic_norm, 8),
                     "expected_contractive": expected_contractive,
                     "contractive": is_contractive,
@@ -470,13 +633,19 @@ def audit_gdn_decay_surface() -> dict[str, Any]:
     }
 
 
-def audit_kloop_crouzeix_surface(t_passes: Sequence[int] = DEFAULT_T_PASSES) -> dict[str, Any]:
+def audit_kloop_crouzeix_surface(
+    t_passes: Sequence[int] = DEFAULT_T_PASSES,
+    cases: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """
     Surface 2 (KLOOP_CROUZEIX): Crouzeix W(A) T-pass stability audit for Phi^T = (I + alpha * A)^T.
+    Distinguishes asymptotic stability (rho < 1), Crouzeix power-boundedness (w_upper <= 1,
+    uniform bound <= 1 + sqrt(2)), and norm contraction (||Phi||_2 <= 1, zero transient amplification).
     """
-    pass_list = [validate_positive_int(t, "t_pass", minimum=1) for t in t_passes]
+    t_seq = validate_nonempty_sequence(t_passes, "t_passes")
+    pass_list = [validate_positive_int(t, "t_pass", minimum=1) for t in t_seq]
     dim = 4
-    configs = [
+    default_configs = [
         {
             "regime": "non_normal_shear_unprotected",
             "gamma": 0.35,
@@ -495,7 +664,14 @@ def audit_kloop_crouzeix_surface(t_passes: Sequence[int] = DEFAULT_T_PASSES) -> 
             "shear": 2.6,
             "alpha": 0.25,
         },
+        {
+            "regime": "crouzeix_power_bounded_transient_amp",
+            "gamma": 2.00,
+            "shear": 2.4,
+            "alpha": 0.50,
+        },
     ]
+    configs = default_configs if cases is None else validate_nonempty_sequence(cases, "cases")
 
     regimes_out: list[dict[str, Any]] = []
     bound_violations = 0
@@ -503,17 +679,22 @@ def audit_kloop_crouzeix_surface(t_passes: Sequence[int] = DEFAULT_T_PASSES) -> 
 
     for cfg in configs:
         mat_a = build_kloop_shear_block(dim, cfg["gamma"], cfg["shear"])
-        alpha = float(cfg["alpha"])
+        alpha = validate_finite_float(cfg["alpha"], "alpha")
         eye = mat_eye(dim)
         phi = [
             [eye[i][j] + alpha * mat_a[i][j] for j in range(dim)]
             for i in range(dim)
         ]
 
-        w_a = numerical_radius(mat_a, n_angles=180)
-        w_phi = numerical_radius(phi, n_angles=180)
-        rho_phi = spectral_radius(phi)
-        norm_phi = spectral_norm(phi)
+        w_a_lower, w_a_upper = numerical_radius_bounds(mat_a, n_angles=180)
+        cert = certify_transition_stability(phi, n_angles=180)
+        w_phi_lower = cert["W_lower"]
+        w_phi_upper = cert["W_upper"]
+        rho_phi = cert["rho"]
+        norm_phi = cert["spectral_norm"]
+        is_asymp = cert["is_asymptotically_stable"]
+        is_crouzeix = cert["is_crouzeix_power_bounded"]
+        is_contractive = cert["is_norm_contractive"]
 
         trajectory: list[dict[str, Any]] = []
         blowup_t: int | None = None
@@ -522,7 +703,7 @@ def audit_kloop_crouzeix_surface(t_passes: Sequence[int] = DEFAULT_T_PASSES) -> 
             total_rows += 1
             phi_t = mat_pow(phi, t)
             emp_norm = spectral_norm(phi_t)
-            crouzeix_ub = CROUZEIX_PALENCIA_CONST * (w_phi ** t)
+            crouzeix_ub = CROUZEIX_PALENCIA_CONST * (w_phi_upper ** t)
             bound_holds = emp_norm <= crouzeix_ub + 1e-8
             if not bound_holds:
                 bound_violations += 1
@@ -540,21 +721,29 @@ def audit_kloop_crouzeix_surface(t_passes: Sequence[int] = DEFAULT_T_PASSES) -> 
                 }
             )
 
-        # Safe damping envelope requires W(Phi) <= 1.0 and peak_norm <= CROUZEIX_PALENCIA_CONST
-        regime_verdict = "PASS" if (w_phi <= 1.0 + 1e-9 and blowup_t is None) else "KILL"
+        # Crouzeix power-boundedness certifies peak_norm <= 1 + sqrt(2);
+        # zero transient amplification (<= 1.0) requires is_norm_contractive.
+        regime_verdict = (
+            "PASS"
+            if (is_crouzeix and peak_norm <= CROUZEIX_PALENCIA_CONST + 1e-8)
+            else "KILL"
+        )
         regimes_out.append(
             {
-                "regime": cfg["regime"],
+                "regime": str(cfg["regime"]),
                 "gamma": cfg["gamma"],
                 "shear": cfg["shear"],
                 "alpha": alpha,
-                "W_A": round(w_a, 8),
-                "W_Phi": round(w_phi, 8),
+                "W_A_lower": round(w_a_lower, 8),
+                "W_A_upper": round(w_a_upper, 8),
+                "W_Phi_lower": round(w_phi_lower, 8),
+                "W_Phi_upper": round(w_phi_upper, 8),
                 "rho_Phi": round(rho_phi, 8),
                 "norm_Phi_T1": round(norm_phi, 8),
-                "schur_asymptotic_stable": rho_phi < 1.0,
-                "crouzeix_envelope_safe": w_phi <= 1.0 + 1e-9,
-                "first_blowup_T": blowup_t,
+                "is_asymptotically_stable": is_asymp,
+                "is_crouzeix_power_bounded": is_crouzeix,
+                "is_norm_contractive": is_contractive,
+                "first_amplification_gt1_T": blowup_t,
                 "peak_empirical_norm": round(peak_norm, 6),
                 "trajectory": trajectory,
                 "verdict": regime_verdict,
@@ -581,10 +770,13 @@ def audit_kloop_crouzeix_surface(t_passes: Sequence[int] = DEFAULT_T_PASSES) -> 
     }
 
 
-def run_benchmark() -> dict[str, Any]:
+def run_benchmark(
+    t_passes: Sequence[int] = DEFAULT_T_PASSES,
+    cases: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Run both #325 GDN Schur and Crouzeix .kloop stability diagnostic surfaces."""
     s1 = audit_gdn_decay_surface()
-    s2 = audit_kloop_crouzeix_surface()
+    s2 = audit_kloop_crouzeix_surface(t_passes=t_passes, cases=cases)
 
     v_set = {s1["verdict"], s2["verdict"]}
     if v_set == {"PASS"}:
@@ -594,19 +786,41 @@ def run_benchmark() -> dict[str, Any]:
     else:
         overall = "MIXED"
 
+    violations = s2["crouzeix_bound_violations"]
+    total_traj = s2["total_trajectories"]
+    transient_amp = [
+        r["regime"]
+        for r in s2["regimes"]
+        if r["is_asymptotically_stable"] and not r["is_norm_contractive"]
+    ]
+    crouzeix_bounded = [
+        r["regime"] for r in s2["regimes"] if r["is_crouzeix_power_bounded"]
+    ]
+    norm_contractive = [
+        r["regime"] for r in s2["regimes"] if r["is_norm_contractive"]
+    ]
+
     return {
         "prototype_id": "wave1_325_stability_cert",
         "axis": "AXIS_2_LINEAR_RNN_GDN_AND_LOOP_STABILITY",
         "pre_registered_bar": {
-            "gdn_schur": "Exact ||G||_2 <= 1 certification for beta in [0,2], g in (0,1] and exact detection of beta > 2 blow-up",
-            "kloop_crouzeix": "0 Crouzeix upper-bound violations across all T; identify transient blow-up when rho(Phi)<1<W(Phi) vs contractive damping when W(Phi)<=1",
+            "gdn_schur": (
+                "Exact ||G||_2 = |g|*max(1, |1-beta|) <= 1+tol certification "
+                "(sufficient |g|<=1, beta in [0,2], plus damped beta>2 regimes) and blow-up detection"
+            ),
+            "kloop_crouzeix": (
+                "0 Crouzeix upper-bound violations using certified w_upper(Phi); "
+                "separate asymptotic stability (rho<1), Crouzeix power-boundedness "
+                "(w_upper<=1 => ||Phi^T||_2 <= 1+sqrt(2)), and norm contraction (||Phi||_2<=1)"
+            ),
         },
         "surfaces": [s1, s2],
         "overall_verdict": overall,
         "summary": (
             f"Overall {overall}: Surface 1 (GDN_DECAY)={s1['verdict']} "
             f"(contraction={s1['contraction_envelope_verified']}, blowup={s1['blowup_boundary_detected']}); "
-            f"Surface 2 (KLOOP_CROUZEIX)={s2['verdict']} (0/{s2['total_trajectories']} Crouzeix bound violations; "
-            "exposes non-normal transient blow-up despite rho(Phi)<1 when W(Phi)>1, cured when W(Phi)<=1)."
+            f"Surface 2 (KLOOP_CROUZEIX)={s2['verdict']} ({violations}/{total_traj} Crouzeix bound violations "
+            f"across {len(s2['regimes'])} regimes; asymp_stable_with_transient_amp={transient_amp}, "
+            f"crouzeix_power_bounded={crouzeix_bounded}, norm_contractive={norm_contractive})."
         ),
     }

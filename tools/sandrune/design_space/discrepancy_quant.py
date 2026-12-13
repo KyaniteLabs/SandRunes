@@ -1,17 +1,19 @@
 """
-Theorem #097 + DiscQuant: Gram-Schmidt Walk Discrepancy Quantization vs RTN & GreedySequential.
+Deterministic Discrepancy-Minimization Quantization Heuristic (inspired by #097 / DiscQuant).
 
-Pure-Python stdlib deterministic discrepancy-balanced coordinate rounding against
-calibration activation covariance / Hessian eigenvector directions {v_i}:
+Note on scope: this module implements a pure-Python deterministic discrepancy-minimization
+heuristic (regularized least-squares pivot walk + minimax sign/step selection) inspired by
+#097 (Gram-Schmidt Walk) and DiscQuant, NOT an empirical implementation of randomized #097
+Theorem 1.1 or DiscQuant's GPU kernel.
+
+Compares three affine coordinate rounding rules against calibration directions {v_i}:
   - RTN: Deterministic Round-to-Nearest
   - GreedySequential: coordinate-by-coordinate greedy minimax projection rounding
-  - GramSchmidtWalk (#097): joint fractional-to-integral discrepancy walk solving
-    the minimum-L2-norm nullspace / orthogonal projection direction at each pivot step
-    until all coordinates reach {0, 1}.
+  - GramSchmidtWalk: deterministic regularized-LS + minimax pivot discrepancy walk
+    solving min ||b_p + M z||_2^2 + reg ||z||_2^2 at each pivot step until {0, 1}.
 
-Evaluates 2-bit and 3-bit quantization on d=32, m=16 calibration directions across
-correlated and FWHT-rotated synthetic blocks, measuring worst-case directional
-projection error max_i |<v_i, q - w>| / ||v_i||_2 and L2 error ||q - w||_2.
+Evaluates 2-bit and 3-bit quantization on correlated blocks and paired FWHT-rotated blocks,
+measuring worst-case directional projection error max_i |<v_i, q - w>| / ||v_i||_2 and ||q - w||_2.
 """
 
 from __future__ import annotations
@@ -26,9 +28,11 @@ from ._common import (
     fwht_normalized,
     l2_norm,
     validate_finite_vector,
+    validate_int,
+    validate_nonempty_sequence,
     validate_positive_int,
 )
-from .dependent_rounding import compute_affine_grid, round_rtn
+from .dependent_rounding import _validate_bits, compute_affine_grid, round_rtn
 
 DEFAULT_DIM = 32
 DEFAULT_NUM_DIRS = 16
@@ -85,10 +89,9 @@ def _solve_linear_system(a_mat: list[list[float]], b_vec: list[float]) -> list[f
 
 def _normalize_directions(directions: Sequence[Sequence[float]], dim: int) -> list[list[float]]:
     """Validate and L2-normalize m calibration direction vectors of length dim."""
-    if isinstance(directions, (str, bytes)) or not directions:
-        raise ValueError("directions must be a non-empty sequence of vectors")
+    dirs_seq = validate_nonempty_sequence(directions, "directions")
     normed: list[list[float]] = []
-    for idx, v in enumerate(directions):
+    for idx, v in enumerate(dirs_seq):
         vec = validate_finite_vector(v, f"directions[{idx}]", min_len=dim)
         if len(vec) != dim:
             raise ValueError(f"directions[{idx}] length {len(vec)} != weight dim {dim}")
@@ -105,11 +108,27 @@ def evaluate_quant_errors(
     unit_directions: Sequence[Sequence[float]],
 ) -> tuple[float, float]:
     """Return (worst_proj_err, l2_err) for quantized vector q vs source w."""
-    diff = [q - w for q, w in zip(dequantized, source)]
+    ws = validate_finite_vector(source, "source", min_len=1)
+    qs = validate_finite_vector(dequantized, "dequantized", min_len=1)
+    if len(ws) != len(qs):
+        raise ValueError(
+            f"evaluate_quant_errors: source length {len(ws)} != dequantized length {len(qs)}"
+        )
+    dirs_seq = validate_nonempty_sequence(unit_directions, "unit_directions")
+    validated_dirs: list[list[float]] = []
+    for idx, v_hat in enumerate(dirs_seq):
+        vh = validate_finite_vector(v_hat, f"unit_directions[{idx}]", min_len=1)
+        if len(vh) != len(ws):
+            raise ValueError(
+                f"evaluate_quant_errors: unit_directions[{idx}] length {len(vh)} != source length {len(ws)}"
+            )
+        validated_dirs.append(vh)
+
+    diff = [q - w for q, w in zip(qs, ws)]
     l2_err = l2_norm(diff, "quant_diff")
     worst_proj = 0.0
-    for v_hat in unit_directions:
-        proj = abs(dot_product(v_hat, diff))
+    for vh in validated_dirs:
+        proj = abs(dot_product(vh, diff))
         if proj > worst_proj:
             worst_proj = proj
     return worst_proj, l2_err
@@ -221,8 +240,10 @@ def quantize_gram_schmidt_walk(
     bits: int,
 ) -> DiscrepancyResult:
     """
-    Deterministic Gram-Schmidt Walk (#097 / DiscQuant) discrepancy quantization.
+    Deterministic discrepancy-minimization quantization heuristic inspired by #097 / DiscQuant.
 
+    Note: uses a deterministic regularized least-squares walk direction and minimax sign/step
+    selection (not randomized #097 Theorem 1.1 or DiscQuant's GPU kernel).
     Maintains fractional coordinates x in [0, 1]^d initialized to f = u - floor(u).
     At each step, computes the minimum-L2-norm projection/nullspace walk direction
     over active fractional indices and takes the maximal feasible boundary step
@@ -361,15 +382,20 @@ def _evaluate_regime(
     n_blocks: int,
     seed: int,
 ) -> dict[str, Any]:
-    """Run RTN vs GreedySequential vs GramSchmidtWalk benchmark for one (regime, bits) pair."""
-    rng = random.Random(seed)
+    """
+    Run RTN vs GreedySequential vs GramSchmidtWalk on a paired multi-seed source suite.
+    Both correlated_block and fwht_rotated_block use identical per-block seeds (seed + idx)
+    for (w_raw, dirs_raw), isolating the orthonormal FWHT rotation cleanly.
+    """
+    block_seed_base = seed
     worst_proj_sums = {"RTN": 0.0, "GreedySequential": 0.0, "GramSchmidtWalk": 0.0}
     l2_sums = {"RTN": 0.0, "GreedySequential": 0.0, "GramSchmidtWalk": 0.0}
     max_worst_proj = {"RTN": 0.0, "GreedySequential": 0.0, "GramSchmidtWalk": 0.0}
 
-    for _ in range(n_blocks):
-        w_raw = _generate_correlated_block(dim, rng)
-        dirs_raw = _generate_calibration_directions(dim, num_dirs, rng)
+    for idx in range(n_blocks):
+        rng_k = random.Random(block_seed_base + idx)
+        w_raw = _generate_correlated_block(dim, rng_k)
+        dirs_raw = _generate_calibration_directions(dim, num_dirs, rng_k)
         if rotated:
             w = fwht_normalized(w_raw)
             dirs = [fwht_normalized(v) for v in dirs_raw]
@@ -421,6 +447,8 @@ def _evaluate_regime(
         "dim": dim,
         "num_calibration_dirs": num_dirs,
         "n_blocks": n_blocks,
+        "paired_block_seed_base": block_seed_base,
+        "paired_block_seed_count": n_blocks,
         "mean_worst_proj_err": {k: round(v, 8) for k, v in mean_wp.items()},
         "peak_worst_proj_err": {k: round(v, 8) for k, v in max_worst_proj.items()},
         "mean_l2_err": {k: round(v, 8) for k, v in mean_l2.items()},
@@ -438,16 +466,19 @@ def run_benchmark(
     n_blocks: int = 24,
     seed: int = DEFAULT_SEED,
 ) -> dict[str, Any]:
-    """Run #097 Gram-Schmidt Walk Discrepancy Quantization benchmark."""
+    """Run deterministic discrepancy-minimization heuristic benchmark (inspired by #097 / DiscQuant)."""
     d = validate_positive_int(dim, "dim", minimum=4)
     if d & (d - 1) != 0:
         raise ValueError(f"dim must be a power of 2 for FWHT regime, got {d}")
     m = validate_positive_int(num_dirs, "num_dirs", minimum=1)
     nb = validate_positive_int(n_blocks, "n_blocks", minimum=4)
+    seed_i = validate_int(seed, "seed")
+    bits_seq = validate_nonempty_sequence(bits_list, "bits_list")
 
     runs: list[dict[str, Any]] = []
-    for b in bits_list:
-        bits_i = validate_positive_int(b, "bits", minimum=1)
+    for b in bits_seq:
+        bits_i = _validate_bits(b)
+        paired_seed = seed_i + bits_i * 10000
         runs.append(
             _evaluate_regime(
                 regime_name="correlated_block",
@@ -456,7 +487,7 @@ def run_benchmark(
                 dim=d,
                 num_dirs=m,
                 n_blocks=nb,
-                seed=seed + bits_i * 100,
+                seed=paired_seed,
             )
         )
         runs.append(
@@ -467,7 +498,7 @@ def run_benchmark(
                 dim=d,
                 num_dirs=m,
                 n_blocks=nb,
-                seed=seed + bits_i * 100 + 50,
+                seed=paired_seed,
             )
         )
 
@@ -483,6 +514,10 @@ def run_benchmark(
     mixed_r = [f"{r['regime']}@{r['bits']}b" for r in runs if r["verdict"] == "MIXED"]
     kill_r = [f"{r['regime']}@{r['bits']}b" for r in runs if r["verdict"] == "KILL"]
 
+    rtn_reds = [r["gsw_proj_reduction_vs_rtn_pct"] for r in runs]
+    greedy_reds = [r["gsw_proj_reduction_vs_greedy_pct"] for r in runs]
+    l2_ratios = [r["gsw_l2_ratio_vs_rtn"] for r in runs]
+
     return {
         "prototype_id": "wave1_097_discrepancy_quant",
         "axis": "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY",
@@ -493,8 +528,10 @@ def run_benchmark(
         "runs": runs,
         "overall_verdict": overall,
         "summary": (
-            f"Overall {overall} (PASS={pass_r}, MIXED={mixed_r}, KILL={kill_r}): "
-            "GSW beats both RTN (+34..39%) and GreedySequential (+3.6..9.3%) on correlated blocks "
-            "with ~1.35x L2 overhead, while losing its mean margin over GreedySequential after FWHT rotation."
+            f"Overall {overall} across {len(runs)} paired runs (dim={d}, num_dirs={m}, n_blocks={nb}, "
+            f"PASS={pass_r}, MIXED={mixed_r}, KILL={kill_r}): "
+            f"GSW proj reduction vs RTN [{min(rtn_reds):+.2f}%, {max(rtn_reds):+.2f}%], "
+            f"vs GreedySequential [{min(greedy_reds):+.2f}%, {max(greedy_reds):+.2f}%], "
+            f"L2 ratio vs RTN [{min(l2_ratios):.3f}x, {max(l2_ratios):.3f}x]."
         ),
     }

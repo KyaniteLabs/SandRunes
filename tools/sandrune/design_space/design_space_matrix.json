@@ -2,7 +2,7 @@
   "schema_version": "sandrunes.design_space.v1",
   "track": "Track B.2 (PR #17 Prep)",
   "base_commit": "4cfab37e366ede5cf4eb512f21b112bf3019fa92",
-  "wave1_receipt_sha256": "c5ab8e4699031d9cc6d02048e019805cf85098af89ca2056b1a9dd113edcd7a3",
+  "wave1_receipt_sha256": "90e1fccc64b5eb71f6ff987deea9b276e3d8b2d687e218fdc804e417734b26a4",
   "mece_axes": [
     {
       "axis_id": "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY",
@@ -21,7 +21,7 @@
           "pr": "PR #7 / PR #8 / PR #11",
           "status": "implemented",
           "artifact": "tools/sandrune/verify_fwht_kq.py",
-          "summary": "Cross-vendor Q4_0_SB8, IQ4_NL_SB8, MXFP4_SB16 SoA + H64 FWHT."
+          "summary": "Cross-vendor Q4_0_SB8, IQ4_NL_SB8, MXFP4_SB16 SoA + H64 FWHT (binary-transform families #076, #130, #179, #238, #379; not #005 Catalan)."
         },
         {
           "item_id": "m3_skvp_v1",
@@ -42,7 +42,7 @@
           "pr": "PR #17 Prep (Track B.2)",
           "status": "wave1_mixed",
           "artifact": "tools/sandrune/design_space/discrepancy_quant.py",
-          "summary": "Theorem #097 Gram-Schmidt Walk discrepancy quantization vs RTN and GreedySequential."
+          "summary": "Deterministic discrepancy-minimization heuristic (regularized LS + minimax pivot step) inspired by #097 / DiscQuant vs RTN and GreedySequential."
         }
       ],
       "wave1_candidates": [
@@ -81,7 +81,7 @@
       "wave1_candidates": [
         "wave1_325_stability_cert"
       ],
-      "pre_registered_gate": "Exact ||G||_2 <= 1 certification on beta in [0,2] and 0 Crouzeix bound violations across T=1..16."
+      "pre_registered_gate": "Exact |g|*max(1,|1-beta|) <= 1+tol certification and 0 Crouzeix bound violations using certified w_upper across T=1..16."
     },
     {
       "axis_id": "AXIS_3_MOE_ROUTING_AND_CAPACITY_BALANCE",
@@ -269,7 +269,7 @@
       "pr_track": "PR #17 Prep (Track B.2)",
       "pre_registered_bar": {
         "conservation_invariant": "100% blocks satisfy |sum(q) - sum(x)| <= scale and pair |du| <= 1 ulp",
-        "pass_bar": "Beat BOTH RTN and ISR by >= 5.0% on BOTH isotropic and smooth probe MSE + cosine error",
+        "pass_bar": "Beat BOTH RTN and ISR by >= 5.0% on isotropic probe MSE, smooth probe MSE, AND mean cosine error",
         "mixed_bar": "100% conservation + beat BOTH RTN and ISR by >= 5.0% on smooth/low-freq probe MSE"
       },
       "verdict": "MIXED",
@@ -279,36 +279,44 @@
             "regime": "Regime_A_raw_heavy_tailed_outlier",
             "bits": 2,
             "pdr_conservation_rate": "48/48",
-            "pdr_iso_mse_gain_vs_rtn_pct": -1163.999,
-            "pdr_smooth_mse_gain_vs_rtn_pct": -175.528,
-            "pdr_smooth_mse_gain_vs_isr_pct": 17.992,
+            "pdr_iso_mse_gain_vs_rtn_pct": -1020.961,
+            "pdr_smooth_mse_gain_vs_rtn_pct": -204.484,
+            "pdr_smooth_mse_gain_vs_isr_pct": 9.227,
+            "pdr_cos_err_gain_vs_rtn_pct": -833.534,
+            "pdr_cos_err_gain_vs_isr_pct": -8.348,
             "verdict": "KILL"
           },
           {
             "regime": "Regime_B_fwht_rotated",
             "bits": 2,
             "pdr_conservation_rate": "48/48",
-            "pdr_iso_mse_gain_vs_rtn_pct": -178.357,
-            "pdr_smooth_mse_gain_vs_rtn_pct": -35.809,
-            "pdr_smooth_mse_gain_vs_isr_pct": 54.186,
+            "pdr_iso_mse_gain_vs_rtn_pct": -205.981,
+            "pdr_smooth_mse_gain_vs_rtn_pct": -37.758,
+            "pdr_smooth_mse_gain_vs_isr_pct": 52.908,
+            "pdr_cos_err_gain_vs_rtn_pct": -1302.814,
+            "pdr_cos_err_gain_vs_isr_pct": -10.892,
             "verdict": "KILL"
           },
           {
             "regime": "Regime_A_raw_heavy_tailed_outlier",
             "bits": 3,
             "pdr_conservation_rate": "48/48",
-            "pdr_iso_mse_gain_vs_rtn_pct": -238.846,
-            "pdr_smooth_mse_gain_vs_rtn_pct": 26.145,
-            "pdr_smooth_mse_gain_vs_isr_pct": 35.592,
+            "pdr_iso_mse_gain_vs_rtn_pct": -362.067,
+            "pdr_smooth_mse_gain_vs_rtn_pct": 31.253,
+            "pdr_smooth_mse_gain_vs_isr_pct": 31.907,
+            "pdr_cos_err_gain_vs_rtn_pct": -271.305,
+            "pdr_cos_err_gain_vs_isr_pct": 0.233,
             "verdict": "MIXED"
           },
           {
             "regime": "Regime_B_fwht_rotated",
             "bits": 3,
             "pdr_conservation_rate": "48/48",
-            "pdr_iso_mse_gain_vs_rtn_pct": -57.731,
-            "pdr_smooth_mse_gain_vs_rtn_pct": 40.164,
-            "pdr_smooth_mse_gain_vs_isr_pct": 60.126,
+            "pdr_iso_mse_gain_vs_rtn_pct": -87.499,
+            "pdr_smooth_mse_gain_vs_rtn_pct": 39.062,
+            "pdr_smooth_mse_gain_vs_isr_pct": 62.737,
+            "pdr_cos_err_gain_vs_rtn_pct": -87.065,
+            "pdr_cos_err_gain_vs_isr_pct": -4.64,
             "verdict": "MIXED"
           }
         ]
@@ -320,34 +328,61 @@
       "axis": "AXIS_2_LINEAR_RNN_GDN_AND_LOOP_STABILITY",
       "pr_track": "PR #17 Prep (Track B.2)",
       "pre_registered_bar": {
-        "gdn_schur": "Exact ||G||_2 <= 1 certification for beta in [0,2], g in (0,1] and exact detection of beta > 2 blow-up",
-        "kloop_crouzeix": "0 Crouzeix upper-bound violations across all T; identify transient blow-up when rho(Phi)<1<W(Phi) vs contractive damping when W(Phi)<=1"
+        "gdn_schur": "Exact ||G||_2 = |g|*max(1, |1-beta|) <= 1+tol certification (sufficient |g|<=1, beta in [0,2], plus damped beta>2 regimes) and blow-up detection",
+        "kloop_crouzeix": "0 Crouzeix upper-bound violations using certified w_upper(Phi); separate asymptotic stability (rho<1), Crouzeix power-boundedness (w_upper<=1 => ||Phi^T||_2 <= 1+sqrt(2)), and norm contraction (||Phi||_2<=1)"
       },
       "verdict": "MIXED",
       "key_metrics": {
-        "gdn_contraction_verified": "8/8",
-        "gdn_blowup_detected": "10/10",
+        "gdn_contraction_verified": "15/15",
+        "gdn_blowup_detected": "17/17",
         "kloop_crouzeix_violations": 0,
         "kloop_regimes": [
           {
             "regime": "non_normal_shear_unprotected",
-            "W_Phi": 2.05206651,
+            "W_Phi_lower": 2.05206651,
+            "W_Phi_upper": 2.0523791,
             "rho_Phi": 0.79,
+            "norm_Phi_T1": 2.21394855,
+            "is_asymptotically_stable": true,
+            "is_crouzeix_power_bounded": false,
+            "is_norm_contractive": false,
             "peak_empirical_norm": 100.415064,
             "verdict": "KILL"
           },
           {
             "regime": "non_normal_moderate_step",
-            "W_Phi": 1.35068884,
+            "W_Phi_lower": 1.35068884,
+            "W_Phi_upper": 1.35089458,
             "rho_Phi": 0.93,
+            "norm_Phi_T1": 1.37467302,
+            "is_asymptotically_stable": true,
+            "is_crouzeix_power_bounded": false,
+            "is_norm_contractive": false,
             "peak_empirical_norm": 35.1623,
             "verdict": "KILL"
           },
           {
             "regime": "crouzeix_damped_envelope",
-            "W_Phi": 0.87586105,
+            "W_Phi_lower": 0.87586105,
+            "W_Phi_upper": 0.87599446,
             "rho_Phi": 0.35,
+            "norm_Phi_T1": 0.94132745,
+            "is_asymptotically_stable": true,
+            "is_crouzeix_power_bounded": true,
+            "is_norm_contractive": true,
             "peak_empirical_norm": 0.941327,
+            "verdict": "PASS"
+          },
+          {
+            "regime": "crouzeix_power_bounded_transient_amp",
+            "W_Phi_lower": 0.97082039,
+            "W_Phi_upper": 0.97096828,
+            "rho_Phi": 0.0,
+            "norm_Phi_T1": 1.2,
+            "is_asymptotically_stable": true,
+            "is_crouzeix_power_bounded": true,
+            "is_norm_contractive": false,
+            "peak_empirical_norm": 1.44,
             "verdict": "PASS"
           }
         ]
@@ -368,34 +403,34 @@
           {
             "regime": "correlated_block",
             "bits": 2,
-            "gsw_proj_reduction_vs_rtn_pct": 34.243,
-            "gsw_proj_reduction_vs_greedy_pct": 9.342,
-            "gsw_l2_ratio_vs_rtn": 1.3513,
+            "gsw_proj_reduction_vs_rtn_pct": 37.02,
+            "gsw_proj_reduction_vs_greedy_pct": 15.942,
+            "gsw_l2_ratio_vs_rtn": 1.3996,
             "verdict": "PASS"
           },
           {
             "regime": "fwht_rotated_block",
             "bits": 2,
-            "gsw_proj_reduction_vs_rtn_pct": 20.916,
-            "gsw_proj_reduction_vs_greedy_pct": -0.389,
-            "gsw_l2_ratio_vs_rtn": 1.2963,
-            "verdict": "KILL"
+            "gsw_proj_reduction_vs_rtn_pct": 25.971,
+            "gsw_proj_reduction_vs_greedy_pct": -1.486,
+            "gsw_l2_ratio_vs_rtn": 1.3059,
+            "verdict": "MIXED"
           },
           {
             "regime": "correlated_block",
             "bits": 3,
-            "gsw_proj_reduction_vs_rtn_pct": 39.294,
-            "gsw_proj_reduction_vs_greedy_pct": 3.621,
-            "gsw_l2_ratio_vs_rtn": 1.3446,
+            "gsw_proj_reduction_vs_rtn_pct": 30.034,
+            "gsw_proj_reduction_vs_greedy_pct": 8.199,
+            "gsw_l2_ratio_vs_rtn": 1.3299,
             "verdict": "PASS"
           },
           {
             "regime": "fwht_rotated_block",
             "bits": 3,
-            "gsw_proj_reduction_vs_rtn_pct": 25.671,
-            "gsw_proj_reduction_vs_greedy_pct": -2.627,
-            "gsw_l2_ratio_vs_rtn": 1.3334,
-            "verdict": "MIXED"
+            "gsw_proj_reduction_vs_rtn_pct": 24.014,
+            "gsw_proj_reduction_vs_greedy_pct": 5.811,
+            "gsw_l2_ratio_vs_rtn": 1.2814,
+            "verdict": "KILL"
           }
         ]
       }

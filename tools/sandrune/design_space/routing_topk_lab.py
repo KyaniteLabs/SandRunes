@@ -16,13 +16,61 @@ import math
 import random
 from typing import Any, Sequence
 
-from ._common import validate_finite_float, validate_positive_int
+from ._common import (
+    validate_finite_float,
+    validate_finite_matrix,
+    validate_finite_vector,
+    validate_int,
+    validate_nonempty_sequence,
+    validate_positive_int,
+)
 
 DEFAULT_EXPERTS = (16, 32)
 DEFAULT_TOP_K = 4
 DEFAULT_PASSES = (4, 8)
 DEFAULT_BATCH_TOKENS = 64
 DEFAULT_SEED = 131113
+
+
+def _validate_logits_2d(
+    logits_t: Sequence[Sequence[float]],
+    top_k: int,
+    label: str = "logits_t",
+) -> tuple[list[list[float]], int]:
+    """
+    Validate [batch_size][n_experts] finite logits and 1 <= top_k <= n_experts.
+    Rejects empty batches, ragged rows, empty expert vectors, bool/NaN/Inf logits,
+    and invalid top_k with ValueError.
+    """
+    rows = validate_finite_matrix(logits_t, label, square=False)
+    n_experts = len(rows[0])
+    k = validate_positive_int(top_k, "top_k", minimum=1)
+    if k > n_experts:
+        raise ValueError(f"top_k ({k}) must be <= n_experts ({n_experts})")
+    return rows, k
+
+
+def _validate_logits_3d(
+    logits_all: Sequence[Sequence[Sequence[float]]],
+    top_k: int,
+    label: str = "logits_all",
+) -> tuple[list[list[list[float]]], int]:
+    """Validate [n_passes][batch_size][n_experts] finite non-ragged logits and top_k."""
+    passes_raw = validate_nonempty_sequence(logits_all, label)
+    k = validate_positive_int(top_k, "top_k", minimum=1)
+    passes: list[list[list[float]]] = []
+    expected_shape: tuple[int, int] | None = None
+    for t_idx, logits_t in enumerate(passes_raw):
+        rows, _ = _validate_logits_2d(logits_t, k, f"{label}[{t_idx}]")
+        shape = (len(rows), len(rows[0]))
+        if expected_shape is None:
+            expected_shape = shape
+        elif shape != expected_shape:
+            raise ValueError(
+                f"{label}[{t_idx}] shape {shape} != expected {expected_shape}"
+            )
+        passes.append(rows)
+    return passes, k
 
 
 def _logsumexp(vals: Sequence[float]) -> float:
@@ -32,9 +80,15 @@ def _logsumexp(vals: Sequence[float]) -> float:
 
 
 def _softmax_subset(logits: Sequence[float], indices: Sequence[int]) -> list[float]:
-    if not indices:
-        raise ValueError("indices must be non-empty")
-    vals = [logits[i] for i in indices]
+    row = validate_finite_vector(logits, "logits", min_len=1)
+    idx_list = validate_nonempty_sequence(indices, "indices")
+    n_exp = len(row)
+    vals: list[float] = []
+    for idx in idx_list:
+        i = validate_positive_int(idx, "index", minimum=0)
+        if i >= n_exp:
+            raise ValueError(f"index {i} out of bounds for n_experts={n_exp}")
+        vals.append(row[i])
     m = max(vals)
     exps = [math.exp(v - m) for v in vals]
     denom = math.fsum(exps)
@@ -108,29 +162,38 @@ def _build_expander_mask(
 
 
 def _route_topk_baseline(
-    logits_t: list[list[float]],
+    logits_t: Sequence[Sequence[float]],
     top_k: int,
 ) -> tuple[list[list[int]], list[list[float]]]:
+    rows, k = _validate_logits_2d(logits_t, top_k, "logits_t")
     sel: list[list[int]] = []
     wts: list[list[float]] = []
-    for row in logits_t:
-        ranked = sorted(range(len(row)), key=lambda e: (-row[e], e))[:top_k]
+    for row in rows:
+        ranked = sorted(range(len(row)), key=lambda e: (-row[e], e))[:k]
         sel.append(ranked)
         wts.append(_softmax_subset(row, ranked))
     return sel, wts
 
 
 def _route_cumulative_repulsion(
-    logits_t: list[list[float]],
+    logits_t: Sequence[Sequence[float]],
     top_k: int,
     cum_counts: list[list[int]],
     beta: float = 0.85,
 ) -> tuple[list[list[int]], list[list[float]]]:
+    rows, k = _validate_logits_2d(logits_t, top_k, "logits_t")
+    bf = validate_finite_float(beta, "beta")
+    batch_size = len(rows)
+    n_experts = len(rows[0])
+    if len(cum_counts) != batch_size or any(len(c) != n_experts for c in cum_counts):
+        raise ValueError(
+            f"cum_counts shape must match ({batch_size}, {n_experts})"
+        )
     sel: list[list[int]] = []
     wts: list[list[float]] = []
-    for b, row in enumerate(logits_t):
-        penalized = [row[e] - beta * float(cum_counts[b][e]) for e in range(len(row))]
-        ranked = sorted(range(len(row)), key=lambda e: (-penalized[e], e))[:top_k]
+    for b, row in enumerate(rows):
+        penalized = [row[e] - bf * float(cum_counts[b][e]) for e in range(n_experts)]
+        ranked = sorted(range(n_experts), key=lambda e: (-penalized[e], e))[:k]
         for e in ranked:
             cum_counts[b][e] += 1
         sel.append(ranked)
@@ -139,7 +202,7 @@ def _route_cumulative_repulsion(
 
 
 def _route_sinkhorn_2switch(
-    logits_t: list[list[float]],
+    logits_t: Sequence[Sequence[float]],
     top_k: int,
     n_iters: int = 20,
     tau: float = 1.0,
@@ -147,13 +210,19 @@ def _route_sinkhorn_2switch(
     """
     #113 Log-domain Sinkhorn doubly-stochastic logit scaling + bounded 2-edge swap capacity repair.
     """
-    batch_size = len(logits_t)
-    n_experts = len(logits_t[0])
-    log_row_target = math.log(float(top_k))
-    log_col_target = math.log(float(batch_size * top_k) / float(n_experts))
+    rows, k = _validate_logits_2d(logits_t, top_k, "logits_t")
+    iters = validate_positive_int(n_iters, "n_iters", minimum=1)
+    tau_f = validate_finite_float(tau, "tau")
+    if tau_f <= 0.0:
+        raise ValueError(f"tau must be > 0.0, got {tau_f!r}")
 
-    scaled = [[logits_t[b][e] / tau for e in range(n_experts)] for b in range(batch_size)]
-    for _ in range(n_iters):
+    batch_size = len(rows)
+    n_experts = len(rows[0])
+    log_row_target = math.log(float(k))
+    log_col_target = math.log(float(batch_size * k) / float(n_experts))
+
+    scaled = [[rows[b][e] / tau_f for e in range(n_experts)] for b in range(batch_size)]
+    for _ in range(iters):
         for b in range(batch_size):
             lse = _logsumexp(scaled[b])
             shift = lse - log_row_target
@@ -169,14 +238,14 @@ def _route_sinkhorn_2switch(
     sel: list[list[int]] = []
     loads = [0] * n_experts
     for b in range(batch_size):
-        ranked = sorted(range(n_experts), key=lambda e: (-scaled[b][e], e))[:top_k]
+        ranked = sorted(range(n_experts), key=lambda e: (-scaled[b][e], e))[:k]
         sel.append(ranked)
         for e in ranked:
             loads[e] += 1
 
-    cap = math.ceil(float(batch_size * top_k) / float(n_experts))
+    cap = math.ceil(float(batch_size * k) / float(n_experts))
     swaps_done = 0
-    max_swaps = batch_size * top_k
+    max_swaps = batch_size * k
 
     while swaps_done < max_swaps:
         over = [e for e in range(n_experts) if loads[e] > cap]
@@ -197,7 +266,7 @@ def _route_sinkhorn_2switch(
                 continue
             for eo in cand_over:
                 for eu in cand_under:
-                    cost = logits_t[b][eo] - logits_t[b][eu]
+                    cost = rows[b][eo] - rows[b][eu]
                     if cost < best_cost:
                         best_cost = cost
                         best_move = (b, eo, eu)
@@ -210,27 +279,29 @@ def _route_sinkhorn_2switch(
         loads[eu_mv] += 1
         swaps_done += 1
 
-    wts = [_softmax_subset(logits_t[b], sel[b]) for b in range(batch_size)]
+    wts = [_softmax_subset(rows[b], sel[b]) for b in range(batch_size)]
     return sel, wts, swaps_done
 
 
 def _route_expander_deepselect(
-    logits_t: list[list[float]],
+    logits_t: Sequence[Sequence[float]],
     pass_idx: int,
     top_k: int,
 ) -> tuple[list[list[int]], list[list[float]]]:
     """
     #131 Bounded-overlap expander mask + DeepSelect adaptive soft-threshold sparsity.
     """
-    n_experts = len(logits_t[0])
-    degree = min(n_experts, top_k + 2 if n_experts <= 16 else top_k + 4)
+    rows, k = _validate_logits_2d(logits_t, top_k, "logits_t")
+    p_idx = validate_positive_int(pass_idx, "pass_idx", minimum=0)
+    n_experts = len(rows[0])
+    degree = min(n_experts, k + 2 if n_experts <= 16 else k + 4)
     sel: list[list[int]] = []
     wts: list[list[float]] = []
 
-    for b, row in enumerate(logits_t):
-        cand = _build_expander_mask(n_experts, b, pass_idx, degree)
+    for b, row in enumerate(rows):
+        cand = _build_expander_mask(n_experts, b, p_idx, degree)
         ranked = sorted(cand, key=lambda e: (-row[e], e))
-        top_cands = ranked[:top_k]
+        top_cands = ranked[:k]
         kth_val = row[top_cands[-1]]
         mean_top = math.fsum(row[e] for e in top_cands) / float(len(top_cands))
         # Adaptive DeepSelect soft threshold prunes low-margin experts inside budget <= top_k
@@ -251,14 +322,15 @@ def _route_expander_deepselect(
 
 def _score_router(
     router_name: str,
-    logits_all: list[list[list[float]]],
+    logits_all: Sequence[Sequence[Sequence[float]]],
     top_k: int,
 ) -> dict[str, Any]:
     """Evaluate one router over all T passes and B tokens."""
-    n_passes = len(logits_all)
-    batch_size = len(logits_all[0])
-    n_experts = len(logits_all[0][0])
-    cap = math.ceil(float(batch_size * top_k) / float(n_experts))
+    passes, k = _validate_logits_3d(logits_all, top_k, "logits_all")
+    n_passes = len(passes)
+    batch_size = len(passes[0])
+    n_experts = len(passes[0][0])
+    cap = math.ceil(float(batch_size * k) / float(n_experts))
 
     cum_counts = [[0] * n_experts for _ in range(batch_size)]
     global_loads = [0] * n_experts
@@ -271,16 +343,16 @@ def _score_router(
     swaps_total = 0
 
     for t in range(n_passes):
-        logits_t = logits_all[t]
+        logits_t = passes[t]
         if router_name == "topk_baseline":
-            sel, wts = _route_topk_baseline(logits_t, top_k)
+            sel, wts = _route_topk_baseline(logits_t, k)
         elif router_name == "cumulative_repulsion":
-            sel, wts = _route_cumulative_repulsion(logits_t, top_k, cum_counts, beta=0.85)
+            sel, wts = _route_cumulative_repulsion(logits_t, k, cum_counts, beta=0.85)
         elif router_name == "sinkhorn_2switch":
-            sel, wts, swaps = _route_sinkhorn_2switch(logits_t, top_k)
+            sel, wts, swaps = _route_sinkhorn_2switch(logits_t, k)
             swaps_total += swaps
         elif router_name == "expander_deepselect":
-            sel, wts = _route_expander_deepselect(logits_t, t, top_k)
+            sel, wts = _route_expander_deepselect(logits_t, t, k)
         else:
             raise ValueError(f"Unknown router: {router_name}")
 
@@ -288,13 +360,17 @@ def _score_router(
         for b in range(batch_size):
             row = logits_t[b]
             min_r = min(row)
-            oracle_idx = sorted(range(n_experts), key=lambda e: (-row[e], e))[:top_k]
+            oracle_idx = sorted(range(n_experts), key=lambda e: (-row[e], e))[:k]
             oracle_w = _softmax_subset(row, oracle_idx)
             oracle_u = math.fsum(w * (row[e] - min_r) for e, w in zip(oracle_idx, oracle_w))
 
             chosen = sel[b]
             chosen_w = wts[b]
-            if 1 <= len(chosen) <= top_k and len(set(chosen)) == len(chosen):
+            if len(chosen) != len(chosen_w):
+                raise ValueError(
+                    f"router {router_name}: len(chosen)={len(chosen)} != len(chosen_w)={len(chosen_w)}"
+                )
+            if 1 <= len(chosen) <= k and len(set(chosen)) == len(chosen):
                 budget_ok += 1
             active_ks.append(len(chosen))
             for e in chosen:
@@ -313,7 +389,7 @@ def _score_router(
     mean_load = math.fsum(global_loads) / float(n_experts)
     max_to_mean = float(max(global_loads)) / mean_load if mean_load > 0.0 else 1.0
     mean_unique = math.fsum(float(len(s)) for s in token_visited) / float(batch_size)
-    max_possible_unique = float(min(n_experts, n_passes * top_k))
+    max_possible_unique = float(min(n_experts, n_passes * k))
 
     return {
         "router": router_name,
@@ -326,6 +402,42 @@ def _score_router(
         "capacity_violated_expert_passes": cap_violations,
         "repair_swaps_total": swaps_total,
     }
+
+
+def route_topk_baseline(
+    logits_t: Sequence[Sequence[float]],
+    top_k: int,
+) -> tuple[list[list[int]], list[list[float]]]:
+    """Public validated naive top-k router."""
+    return _route_topk_baseline(logits_t, top_k)
+
+
+def route_sinkhorn_2switch(
+    logits_t: Sequence[Sequence[float]],
+    top_k: int,
+    n_iters: int = 20,
+    tau: float = 1.0,
+) -> tuple[list[list[int]], list[list[float]], int]:
+    """Public validated #113 Sinkhorn + 2-edge swap capacity repair router."""
+    return _route_sinkhorn_2switch(logits_t, top_k, n_iters=n_iters, tau=tau)
+
+
+def route_expander_deepselect(
+    logits_t: Sequence[Sequence[float]],
+    pass_idx: int,
+    top_k: int,
+) -> tuple[list[list[int]], list[list[float]]]:
+    """Public validated #131 Expander + DeepSelect adaptive sparsity router."""
+    return _route_expander_deepselect(logits_t, pass_idx, top_k)
+
+
+def score_router(
+    router_name: str,
+    logits_all: Sequence[Sequence[Sequence[float]]],
+    top_k: int,
+) -> dict[str, Any]:
+    """Public validated router scorer across T passes and B tokens."""
+    return _score_router(router_name, logits_all, top_k)
 
 
 def _evaluate_config(
@@ -393,12 +505,15 @@ def run_benchmark(
     """Run MoE Routing & Multi-Pass .kloop Repulsion comparison across (N, T) grid."""
     k = validate_positive_int(top_k, "top_k", minimum=1)
     b = validate_positive_int(batch_tokens, "batch_tokens", minimum=8)
+    seed_i = validate_int(seed, "seed")
+    experts_seq = validate_nonempty_sequence(experts_list, "experts_list")
+    passes_seq = validate_nonempty_sequence(passes_list, "passes_list")
     _ = validate_finite_float(0.85, "beta")
 
     runs: list[dict[str, Any]] = []
-    for n_exp in experts_list:
+    for n_exp in experts_seq:
         ne = validate_positive_int(n_exp, "n_experts", minimum=k + 2)
-        for t_pass in passes_list:
+        for t_pass in passes_seq:
             tp = validate_positive_int(t_pass, "n_passes", minimum=1)
             runs.append(
                 _evaluate_config(
@@ -406,7 +521,7 @@ def run_benchmark(
                     n_passes=tp,
                     top_k=k,
                     batch_tokens=b,
-                    seed=seed + ne * 100 + tp,
+                    seed=seed_i + ne * 100 + tp,
                 )
             )
 
@@ -418,6 +533,17 @@ def run_benchmark(
     else:
         overall = "MIXED"
 
+    by_cfg = [{r["router"]: r for r in cfg["routers"]} for cfg in runs]
+    sink_viols = sum(m["sinkhorn_2switch"]["capacity_violated_expert_passes"] for m in by_cfg)
+    sink_imbals = [m["sinkhorn_2switch"]["max_to_mean_load_imbalance"] for m in by_cfg]
+    sink_utils = [m["sinkhorn_2switch"]["retained_utility_ratio"] for m in by_cfg]
+    base_imbals = [m["topk_baseline"]["max_to_mean_load_imbalance"] for m in by_cfg]
+    rep_uniqs = [m["cumulative_repulsion"]["mean_unique_experts_per_token"] for m in by_cfg]
+    exp_ks = [m["expander_deepselect"]["mean_active_k"] for m in by_cfg]
+    exp_utils = [m["expander_deepselect"]["retained_utility_ratio"] for m in by_cfg]
+    sink_passes = sum(1 for cfg in runs if cfg["sinkhorn_2switch_gate_pass"])
+    exp_passes = sum(1 for cfg in runs if cfg["expander_deepselect_gate_pass"])
+
     return {
         "prototype_id": "wave1_routing_topk_lab",
         "axis": "AXIS_3_MOE_ROUTING_AND_CAPACITY_BALANCE",
@@ -428,8 +554,12 @@ def run_benchmark(
         "runs": runs,
         "overall_verdict": overall,
         "summary": (
-            f"Overall {overall}: sinkhorn_2switch eliminates 100% of capacity violations (1.00x max/mean); "
-            "cumulative_repulsion maximizes cross-pass expert diversity; expander_deepselect cuts hot-spot "
-            "imbalance and active compute k_eff at an explicit Zipfian utility cost."
+            f"Overall {overall} across {len(runs)} configs (k={k}, B={b}): "
+            f"sinkhorn_2switch gate {sink_passes}/{len(runs)} pass, {sink_viols} capacity violations, "
+            f"max/mean [{min(sink_imbals):.4f}x, {max(sink_imbals):.4f}x] vs baseline [{min(base_imbals):.4f}x, {max(base_imbals):.4f}x], "
+            f"utility [{min(sink_utils):.4f}, {max(sink_utils):.4f}]; "
+            f"cumulative_repulsion mean unique [{min(rep_uniqs):.2f}, {max(rep_uniqs):.2f}]; "
+            f"expander_deepselect gate {exp_passes}/{len(runs)} pass, k_eff [{min(exp_ks):.2f}, {max(exp_ks):.2f}], "
+            f"utility [{min(exp_utils):.4f}, {max(exp_utils):.4f}]."
         ),
     }

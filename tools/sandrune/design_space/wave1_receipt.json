@@ -14,7 +14,7 @@
       "axis": "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY",
       "pre_registered_bar": {
         "conservation_invariant": "100% blocks satisfy |sum(q) - sum(x)| <= scale and pair |du| <= 1 ulp",
-        "pass_bar": "Beat BOTH RTN and ISR by >= 5.0% on BOTH isotropic and smooth probe MSE + cosine error",
+        "pass_bar": "Beat BOTH RTN and ISR by >= 5.0% on isotropic probe MSE, smooth probe MSE, AND mean cosine error",
         "mixed_bar": "100% conservation + beat BOTH RTN and ISR by >= 5.0% on smooth/low-freq probe MSE"
       },
       "runs": [
@@ -25,37 +25,42 @@
           "dim": 64,
           "n_vectors": 48,
           "n_probes_per_suite": 24,
-          "mean_scale": 5.44853506,
+          "paired_block_seed_base": 325001,
+          "paired_block_seed_count": 48,
+          "mean_scale": 5.44852222,
           "isotropic_probe_dot_mse": {
-            "RTN": 0.14007622,
-            "ISR": 1.62293786,
-            "PDR": 1.77056248
+            "RTN": 0.15894529,
+            "ISR": 1.66719553,
+            "PDR": 1.78171542
           },
           "smooth_probe_dot_mse": {
-            "RTN": 0.51128862,
-            "ISR": 1.71780694,
-            "PDR": 1.40874403
+            "RTN": 0.45885068,
+            "ISR": 1.53913368,
+            "PDR": 1.39712519
           },
           "mean_cosine_error": {
-            "RTN": 0.01746119,
-            "ISR": 0.16169391,
-            "PDR": 0.16389144
+            "RTN": 0.01729149,
+            "ISR": 0.14898487,
+            "PDR": 0.16142195
           },
           "mean_abs_group_sum_error": {
-            "RTN": 21.84601926,
-            "ISR": 7.97680462,
-            "PDR": 1.81890502
+            "RTN": 21.61344101,
+            "ISR": 8.40684892,
+            "PDR": 2.25244285
           },
           "pairwise_error_covariance": {
-            "isr_pair_cov": -0.02402187,
-            "pdr_pair_cov": -0.07808461
+            "isr_pair_cov": 0.00947421,
+            "pdr_pair_cov": -0.15443131
           },
+          "pdr_conserved_count": 48,
           "pdr_conservation_rate": "48/48",
           "pdr_pair_ulp_bounded_rate": "48/48",
-          "pdr_iso_mse_gain_vs_rtn_pct": -1163.999,
-          "pdr_iso_mse_gain_vs_isr_pct": -9.096,
-          "pdr_smooth_mse_gain_vs_rtn_pct": -175.528,
-          "pdr_smooth_mse_gain_vs_isr_pct": 17.992,
+          "pdr_iso_mse_gain_vs_rtn_pct": -1020.961,
+          "pdr_iso_mse_gain_vs_isr_pct": -6.869,
+          "pdr_smooth_mse_gain_vs_rtn_pct": -204.484,
+          "pdr_smooth_mse_gain_vs_isr_pct": 9.227,
+          "pdr_cos_err_gain_vs_rtn_pct": -833.534,
+          "pdr_cos_err_gain_vs_isr_pct": -8.348,
           "verdict": "KILL"
         },
         {
@@ -65,37 +70,42 @@
           "dim": 64,
           "n_vectors": 48,
           "n_probes_per_suite": 24,
-          "mean_scale": 1.51804095,
+          "paired_block_seed_base": 325001,
+          "paired_block_seed_count": 48,
+          "mean_scale": 1.51296885,
           "isotropic_probe_dot_mse": {
-            "RTN": 0.12744351,
-            "ISR": 0.34302671,
-            "PDR": 0.35474845
+            "RTN": 0.12467417,
+            "ISR": 0.32658255,
+            "PDR": 0.38147967
           },
           "smooth_probe_dot_mse": {
-            "RTN": 0.11332588,
-            "ISR": 0.33593469,
-            "PDR": 0.1539064
+            "RTN": 0.11643817,
+            "ISR": 0.34061718,
+            "PDR": 0.1604031
           },
           "mean_cosine_error": {
-            "RTN": 0.00304774,
-            "ISR": 0.0399834,
-            "PDR": 0.03949265
+            "RTN": 0.00315586,
+            "ISR": 0.03992244,
+            "PDR": 0.04427082
           },
           "mean_abs_group_sum_error": {
-            "RTN": 2.2438706,
-            "ISR": 3.51182951,
-            "PDR": 0.45180338
+            "RTN": 2.17966845,
+            "ISR": 3.45884284,
+            "PDR": 0.45749651
           },
           "pairwise_error_covariance": {
-            "isr_pair_cov": 0.00707241,
-            "pdr_pair_cov": -0.28133442
+            "isr_pair_cov": 0.00156675,
+            "pdr_pair_cov": -0.08502349
           },
+          "pdr_conserved_count": 48,
           "pdr_conservation_rate": "48/48",
           "pdr_pair_ulp_bounded_rate": "48/48",
-          "pdr_iso_mse_gain_vs_rtn_pct": -178.357,
-          "pdr_iso_mse_gain_vs_isr_pct": -3.417,
-          "pdr_smooth_mse_gain_vs_rtn_pct": -35.809,
-          "pdr_smooth_mse_gain_vs_isr_pct": 54.186,
+          "pdr_iso_mse_gain_vs_rtn_pct": -205.981,
+          "pdr_iso_mse_gain_vs_isr_pct": -16.81,
+          "pdr_smooth_mse_gain_vs_rtn_pct": -37.758,
+          "pdr_smooth_mse_gain_vs_isr_pct": 52.908,
+          "pdr_cos_err_gain_vs_rtn_pct": -1302.814,
+          "pdr_cos_err_gain_vs_isr_pct": -10.892,
           "verdict": "KILL"
         },
         {
@@ -105,37 +115,42 @@
           "dim": 64,
           "n_vectors": 48,
           "n_probes_per_suite": 24,
-          "mean_scale": 2.33504377,
+          "paired_block_seed_base": 425001,
+          "paired_block_seed_count": 48,
+          "mean_scale": 2.34041487,
           "isotropic_probe_dot_mse": {
-            "RTN": 0.19910507,
-            "ISR": 0.68336731,
-            "PDR": 0.67465959
+            "RTN": 0.1637293,
+            "ISR": 0.72105361,
+            "PDR": 0.75653853
           },
           "smooth_probe_dot_mse": {
-            "RTN": 0.63202355,
-            "ISR": 0.72472244,
-            "PDR": 0.46678017
+            "RTN": 0.72023542,
+            "ISR": 0.72715407,
+            "PDR": 0.49514222
           },
           "mean_cosine_error": {
-            "RTN": 0.0171328,
-            "ISR": 0.07910602,
-            "PDR": 0.07151278
+            "RTN": 0.02083526,
+            "ISR": 0.07754323,
+            "PDR": 0.07736243
           },
           "mean_abs_group_sum_error": {
-            "RTN": 21.57552327,
-            "ISR": 5.63188395,
-            "PDR": 0.75434578
+            "RTN": 24.06712555,
+            "ISR": 5.69092239,
+            "PDR": 0.80946261
           },
           "pairwise_error_covariance": {
-            "isr_pair_cov": -0.02382253,
-            "pdr_pair_cov": -0.13105026
+            "isr_pair_cov": 0.01352493,
+            "pdr_pair_cov": -0.12141718
           },
+          "pdr_conserved_count": 48,
           "pdr_conservation_rate": "48/48",
           "pdr_pair_ulp_bounded_rate": "48/48",
-          "pdr_iso_mse_gain_vs_rtn_pct": -238.846,
-          "pdr_iso_mse_gain_vs_isr_pct": 1.274,
-          "pdr_smooth_mse_gain_vs_rtn_pct": 26.145,
-          "pdr_smooth_mse_gain_vs_isr_pct": 35.592,
+          "pdr_iso_mse_gain_vs_rtn_pct": -362.067,
+          "pdr_iso_mse_gain_vs_isr_pct": -4.921,
+          "pdr_smooth_mse_gain_vs_rtn_pct": 31.253,
+          "pdr_smooth_mse_gain_vs_isr_pct": 31.907,
+          "pdr_cos_err_gain_vs_rtn_pct": -271.305,
+          "pdr_cos_err_gain_vs_isr_pct": 0.233,
           "verdict": "MIXED"
         },
         {
@@ -145,64 +160,166 @@
           "dim": 64,
           "n_vectors": 48,
           "n_probes_per_suite": 24,
-          "mean_scale": 0.63593355,
+          "paired_block_seed_base": 425001,
+          "paired_block_seed_count": 48,
+          "mean_scale": 0.62908791,
           "isotropic_probe_dot_mse": {
-            "RTN": 0.04522605,
-            "ISR": 0.08053844,
-            "PDR": 0.07133559
+            "RTN": 0.04341994,
+            "ISR": 0.0788274,
+            "PDR": 0.08141198
           },
           "smooth_probe_dot_mse": {
-            "RTN": 0.04885167,
-            "ISR": 0.07330913,
-            "PDR": 0.02923105
+            "RTN": 0.04730544,
+            "ISR": 0.07736052,
+            "PDR": 0.0288271
           },
           "mean_cosine_error": {
-            "RTN": 0.00545715,
-            "ISR": 0.00971907,
-            "PDR": 0.0096294
+            "RTN": 0.00519557,
+            "ISR": 0.00928812,
+            "PDR": 0.0097191
           },
           "mean_abs_group_sum_error": {
-            "RTN": 2.09182013,
-            "ISR": 2.01014347,
-            "PDR": 0.21122123
+            "RTN": 2.21587026,
+            "ISR": 1.87956691,
+            "PDR": 0.21514238
           },
           "pairwise_error_covariance": {
-            "isr_pair_cov": 0.00138483,
-            "pdr_pair_cov": -0.04850581
+            "isr_pair_cov": 0.00078661,
+            "pdr_pair_cov": -0.05700845
           },
+          "pdr_conserved_count": 48,
           "pdr_conservation_rate": "48/48",
           "pdr_pair_ulp_bounded_rate": "48/48",
-          "pdr_iso_mse_gain_vs_rtn_pct": -57.731,
-          "pdr_iso_mse_gain_vs_isr_pct": 11.427,
-          "pdr_smooth_mse_gain_vs_rtn_pct": 40.164,
-          "pdr_smooth_mse_gain_vs_isr_pct": 60.126,
+          "pdr_iso_mse_gain_vs_rtn_pct": -87.499,
+          "pdr_iso_mse_gain_vs_isr_pct": -3.279,
+          "pdr_smooth_mse_gain_vs_rtn_pct": 39.062,
+          "pdr_smooth_mse_gain_vs_isr_pct": 62.737,
+          "pdr_cos_err_gain_vs_rtn_pct": -87.065,
+          "pdr_cos_err_gain_vs_isr_pct": -4.64,
           "verdict": "MIXED"
         }
       ],
       "overall_verdict": "MIXED",
-      "summary": "Overall MIXED (PASS=[], MIXED=['Regime_A_raw_heavy_tailed_outlier@3b', 'Regime_B_fwht_rotated@3b'], KILL=['Regime_A_raw_heavy_tailed_outlier@2b', 'Regime_B_fwht_rotated@2b']). PDR enforces <=1 ulp group-sum conservation and negative pair covariance across all blocks, loses single-shot isotropic MSE to RTN due to 2x stochastic rounding variance, and wins on FWHT-rotated smooth/DC probes where RTN accumulates correlated bias."
+      "summary": "Overall MIXED across 4 paired runs (dim=64, n_vectors=48, PASS=[], MIXED=['Regime_A_raw_heavy_tailed_outlier@3b', 'Regime_B_fwht_rotated@3b'], KILL=['Regime_A_raw_heavy_tailed_outlier@2b', 'Regime_B_fwht_rotated@2b']): sum conserved 192/192 blocks, negative pair covariance in 4/4 runs; best smooth gain=Regime_B_fwht_rotated@3b (+39.06% vs RTN, +62.74% vs ISR), worst iso gain=Regime_A_raw_heavy_tailed_outlier@2b (-1020.96% vs RTN), best cosine gain=Regime_B_fwht_rotated@3b (-87.06% vs RTN)."
     },
     "wave1_325_stability_cert": {
       "prototype_id": "wave1_325_stability_cert",
       "axis": "AXIS_2_LINEAR_RNN_GDN_AND_LOOP_STABILITY",
       "pre_registered_bar": {
-        "gdn_schur": "Exact ||G||_2 <= 1 certification for beta in [0,2], g in (0,1] and exact detection of beta > 2 blow-up",
-        "kloop_crouzeix": "0 Crouzeix upper-bound violations across all T; identify transient blow-up when rho(Phi)<1<W(Phi) vs contractive damping when W(Phi)<=1"
+        "gdn_schur": "Exact ||G||_2 = |g|*max(1, |1-beta|) <= 1+tol certification (sufficient |g|<=1, beta in [0,2], plus damped beta>2 regimes) and blow-up detection",
+        "kloop_crouzeix": "0 Crouzeix upper-bound violations using certified w_upper(Phi); separate asymptotic stability (rho<1), Crouzeix power-boundedness (w_upper<=1 => ||Phi^T||_2 <= 1+sqrt(2)), and norm contraction (||Phi||_2<=1)"
       },
       "surfaces": [
         {
           "surface": "GDN_DECAY",
           "theorem": "#325 Schur Contraction Certificate",
           "dim": 8,
-          "contraction_envelope_verified": "8/8",
-          "blowup_boundary_detected": "10/10",
+          "contraction_envelope_verified": "15/15",
+          "blowup_boundary_detected": "17/17",
           "rows": [
+            {
+              "g": 0.5,
+              "beta": 0.5,
+              "spectral_norm": 0.5,
+              "spectral_radius": 0.5,
+              "numerical_radius_lower": 0.5,
+              "numerical_radius_upper": 0.5,
+              "analytic_norm": 0.5,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.5,
+              "beta": 1.0,
+              "spectral_norm": 0.5,
+              "spectral_radius": 0.5,
+              "numerical_radius_lower": 0.5,
+              "numerical_radius_upper": 0.5,
+              "analytic_norm": 0.5,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.5,
+              "beta": 1.5,
+              "spectral_norm": 0.5,
+              "spectral_radius": 0.5,
+              "numerical_radius_lower": 0.5,
+              "numerical_radius_upper": 0.5,
+              "analytic_norm": 0.5,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.5,
+              "beta": 2.0,
+              "spectral_norm": 0.5,
+              "spectral_radius": 0.5,
+              "numerical_radius_lower": 0.5,
+              "numerical_radius_upper": 0.5,
+              "analytic_norm": 0.5,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.5,
+              "beta": 2.2,
+              "spectral_norm": 0.6,
+              "spectral_radius": 0.6,
+              "numerical_radius_lower": 0.6,
+              "numerical_radius_upper": 0.6,
+              "analytic_norm": 0.6,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.5,
+              "beta": 2.5,
+              "spectral_norm": 0.75,
+              "spectral_radius": 0.75,
+              "numerical_radius_lower": 0.75,
+              "numerical_radius_upper": 0.75,
+              "analytic_norm": 0.75,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.5,
+              "beta": 3.0,
+              "spectral_norm": 1.0,
+              "spectral_radius": 1.0,
+              "numerical_radius_lower": 1.0,
+              "numerical_radius_upper": 1.0,
+              "analytic_norm": 1.0,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.5,
+              "beta": 3.2,
+              "spectral_norm": 1.1,
+              "spectral_radius": 1.1,
+              "numerical_radius_lower": 1.1,
+              "numerical_radius_upper": 1.1,
+              "analytic_norm": 1.1,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
             {
               "g": 0.95,
               "beta": 0.5,
               "spectral_norm": 0.95,
               "spectral_radius": 0.95,
-              "numerical_radius": 0.95,
+              "numerical_radius_lower": 0.95,
+              "numerical_radius_upper": 0.95,
               "analytic_norm": 0.95,
               "expected_contractive": true,
               "contractive": true,
@@ -213,7 +330,8 @@
               "beta": 1.0,
               "spectral_norm": 0.95,
               "spectral_radius": 0.95,
-              "numerical_radius": 0.95,
+              "numerical_radius_lower": 0.95,
+              "numerical_radius_upper": 0.95,
               "analytic_norm": 0.95,
               "expected_contractive": true,
               "contractive": true,
@@ -224,7 +342,8 @@
               "beta": 1.5,
               "spectral_norm": 0.95,
               "spectral_radius": 0.95,
-              "numerical_radius": 0.95,
+              "numerical_radius_lower": 0.95,
+              "numerical_radius_upper": 0.95,
               "analytic_norm": 0.95,
               "expected_contractive": true,
               "contractive": true,
@@ -235,7 +354,8 @@
               "beta": 2.0,
               "spectral_norm": 0.95,
               "spectral_radius": 0.95,
-              "numerical_radius": 0.95,
+              "numerical_radius_lower": 0.95,
+              "numerical_radius_upper": 0.95,
               "analytic_norm": 0.95,
               "expected_contractive": true,
               "contractive": true,
@@ -246,7 +366,8 @@
               "beta": 2.2,
               "spectral_norm": 1.14,
               "spectral_radius": 1.14,
-              "numerical_radius": 1.14,
+              "numerical_radius_lower": 1.14,
+              "numerical_radius_upper": 1.14,
               "analytic_norm": 1.14,
               "expected_contractive": false,
               "contractive": false,
@@ -257,8 +378,33 @@
               "beta": 2.5,
               "spectral_norm": 1.425,
               "spectral_radius": 1.425,
-              "numerical_radius": 1.425,
+              "numerical_radius_lower": 1.425,
+              "numerical_radius_upper": 1.425,
               "analytic_norm": 1.425,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 0.95,
+              "beta": 3.0,
+              "spectral_norm": 1.9,
+              "spectral_radius": 1.9,
+              "numerical_radius_lower": 1.9,
+              "numerical_radius_upper": 1.9,
+              "analytic_norm": 1.9,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 0.95,
+              "beta": 3.2,
+              "spectral_norm": 2.09,
+              "spectral_radius": 2.09,
+              "numerical_radius_lower": 2.09,
+              "numerical_radius_upper": 2.09,
+              "analytic_norm": 2.09,
               "expected_contractive": false,
               "contractive": false,
               "verdict": "KILL"
@@ -268,7 +414,8 @@
               "beta": 0.5,
               "spectral_norm": 1.0,
               "spectral_radius": 1.0,
-              "numerical_radius": 1.0,
+              "numerical_radius_lower": 1.0,
+              "numerical_radius_upper": 1.0,
               "analytic_norm": 1.0,
               "expected_contractive": true,
               "contractive": true,
@@ -279,7 +426,8 @@
               "beta": 1.0,
               "spectral_norm": 1.0,
               "spectral_radius": 1.0,
-              "numerical_radius": 1.0,
+              "numerical_radius_lower": 1.0,
+              "numerical_radius_upper": 1.0,
               "analytic_norm": 1.0,
               "expected_contractive": true,
               "contractive": true,
@@ -290,7 +438,8 @@
               "beta": 1.5,
               "spectral_norm": 1.0,
               "spectral_radius": 1.0,
-              "numerical_radius": 1.0,
+              "numerical_radius_lower": 1.0,
+              "numerical_radius_upper": 1.0,
               "analytic_norm": 1.0,
               "expected_contractive": true,
               "contractive": true,
@@ -301,7 +450,8 @@
               "beta": 2.0,
               "spectral_norm": 1.0,
               "spectral_radius": 1.0,
-              "numerical_radius": 1.0,
+              "numerical_radius_lower": 1.0,
+              "numerical_radius_upper": 1.0,
               "analytic_norm": 1.0,
               "expected_contractive": true,
               "contractive": true,
@@ -312,7 +462,8 @@
               "beta": 2.2,
               "spectral_norm": 1.2,
               "spectral_radius": 1.2,
-              "numerical_radius": 1.2,
+              "numerical_radius_lower": 1.2,
+              "numerical_radius_upper": 1.2,
               "analytic_norm": 1.2,
               "expected_contractive": false,
               "contractive": false,
@@ -323,8 +474,33 @@
               "beta": 2.5,
               "spectral_norm": 1.5,
               "spectral_radius": 1.5,
-              "numerical_radius": 1.5,
+              "numerical_radius_lower": 1.5,
+              "numerical_radius_upper": 1.5,
               "analytic_norm": 1.5,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.0,
+              "beta": 3.0,
+              "spectral_norm": 2.0,
+              "spectral_radius": 2.0,
+              "numerical_radius_lower": 2.0,
+              "numerical_radius_upper": 2.0,
+              "analytic_norm": 2.0,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.0,
+              "beta": 3.2,
+              "spectral_norm": 2.2,
+              "spectral_radius": 2.2,
+              "numerical_radius_lower": 2.2,
+              "numerical_radius_upper": 2.2,
+              "analytic_norm": 2.2,
               "expected_contractive": false,
               "contractive": false,
               "verdict": "KILL"
@@ -334,7 +510,8 @@
               "beta": 0.5,
               "spectral_norm": 1.05,
               "spectral_radius": 1.05,
-              "numerical_radius": 1.05,
+              "numerical_radius_lower": 1.05,
+              "numerical_radius_upper": 1.05,
               "analytic_norm": 1.05,
               "expected_contractive": false,
               "contractive": false,
@@ -345,7 +522,8 @@
               "beta": 1.0,
               "spectral_norm": 1.05,
               "spectral_radius": 1.05,
-              "numerical_radius": 1.05,
+              "numerical_radius_lower": 1.05,
+              "numerical_radius_upper": 1.05,
               "analytic_norm": 1.05,
               "expected_contractive": false,
               "contractive": false,
@@ -356,7 +534,8 @@
               "beta": 1.5,
               "spectral_norm": 1.05,
               "spectral_radius": 1.05,
-              "numerical_radius": 1.05,
+              "numerical_radius_lower": 1.05,
+              "numerical_radius_upper": 1.05,
               "analytic_norm": 1.05,
               "expected_contractive": false,
               "contractive": false,
@@ -367,7 +546,8 @@
               "beta": 2.0,
               "spectral_norm": 1.05,
               "spectral_radius": 1.05,
-              "numerical_radius": 1.05,
+              "numerical_radius_lower": 1.05,
+              "numerical_radius_upper": 1.05,
               "analytic_norm": 1.05,
               "expected_contractive": false,
               "contractive": false,
@@ -378,7 +558,8 @@
               "beta": 2.2,
               "spectral_norm": 1.26,
               "spectral_radius": 1.26,
-              "numerical_radius": 1.26,
+              "numerical_radius_lower": 1.26,
+              "numerical_radius_upper": 1.26,
               "analytic_norm": 1.26,
               "expected_contractive": false,
               "contractive": false,
@@ -389,8 +570,33 @@
               "beta": 2.5,
               "spectral_norm": 1.575,
               "spectral_radius": 1.575,
-              "numerical_radius": 1.575,
+              "numerical_radius_lower": 1.575,
+              "numerical_radius_upper": 1.575,
               "analytic_norm": 1.575,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 3.0,
+              "spectral_norm": 2.1,
+              "spectral_radius": 2.1,
+              "numerical_radius_lower": 2.1,
+              "numerical_radius_upper": 2.1,
+              "analytic_norm": 2.1,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 3.2,
+              "spectral_norm": 2.31,
+              "spectral_radius": 2.31,
+              "numerical_radius_lower": 2.31,
+              "numerical_radius_upper": 2.31,
+              "analytic_norm": 2.31,
               "expected_contractive": false,
               "contractive": false,
               "verdict": "KILL"
@@ -402,7 +608,7 @@
           "surface": "KLOOP_CROUZEIX",
           "theorem": "Crouzeix W(A) .kloop T-Pass Stability Diagnostic",
           "crouzeix_constant": 2.41421356,
-          "total_trajectories": 15,
+          "total_trajectories": 20,
           "crouzeix_bound_violations": 0,
           "regimes": [
             {
@@ -410,47 +616,50 @@
               "gamma": 0.35,
               "shear": 2.6,
               "alpha": 0.6,
-              "W_A": 2.45344419,
-              "W_Phi": 2.05206651,
+              "W_A_lower": 2.45344419,
+              "W_A_upper": 2.45381791,
+              "W_Phi_lower": 2.05206651,
+              "W_Phi_upper": 2.0523791,
               "rho_Phi": 0.79,
               "norm_Phi_T1": 2.21394855,
-              "schur_asymptotic_stable": true,
-              "crouzeix_envelope_safe": false,
-              "first_blowup_T": 1,
+              "is_asymptotically_stable": true,
+              "is_crouzeix_power_bounded": false,
+              "is_norm_contractive": false,
+              "first_amplification_gt1_T": 1,
               "peak_empirical_norm": 100.415064,
               "trajectory": [
                 {
                   "T": 1,
                   "empirical_norm": 2.213949,
-                  "crouzeix_upper_bound": 4.954127,
+                  "crouzeix_upper_bound": 4.954881,
                   "crouzeix_bound_holds": true,
                   "amplified_gt_1": true
                 },
                 {
                   "T": 2,
                   "empirical_norm": 4.77049,
-                  "crouzeix_upper_bound": 10.166198,
+                  "crouzeix_upper_bound": 10.169295,
                   "crouzeix_bound_holds": true,
                   "amplified_gt_1": true
                 },
                 {
                   "T": 4,
                   "empirical_norm": 18.12799,
-                  "crouzeix_upper_bound": 42.809624,
+                  "crouzeix_upper_bound": 42.835715,
                   "crouzeix_bound_holds": true,
                   "amplified_gt_1": true
                 },
                 {
                   "T": 8,
                   "empirical_norm": 69.586975,
-                  "crouzeix_upper_bound": 759.114259,
+                  "crouzeix_upper_bound": 760.039827,
                   "crouzeix_bound_holds": true,
                   "amplified_gt_1": true
                 },
                 {
                   "T": 16,
                   "empirical_norm": 100.415064,
-                  "crouzeix_upper_bound": 238692.411673,
+                  "crouzeix_upper_bound": 239274.829545,
                   "crouzeix_bound_holds": true,
                   "amplified_gt_1": true
                 }
@@ -462,47 +671,50 @@
               "gamma": 0.35,
               "shear": 2.6,
               "alpha": 0.2,
-              "W_A": 2.45344419,
-              "W_Phi": 1.35068884,
+              "W_A_lower": 2.45344419,
+              "W_A_upper": 2.45381791,
+              "W_Phi_lower": 1.35068884,
+              "W_Phi_upper": 1.35089458,
               "rho_Phi": 0.93,
               "norm_Phi_T1": 1.37467302,
-              "schur_asymptotic_stable": true,
-              "crouzeix_envelope_safe": false,
-              "first_blowup_T": 1,
+              "is_asymptotically_stable": true,
+              "is_crouzeix_power_bounded": false,
+              "is_norm_contractive": false,
+              "first_amplification_gt1_T": 1,
               "peak_empirical_norm": 35.1623,
               "trajectory": [
                 {
                   "T": 1,
                   "empirical_norm": 1.374673,
-                  "crouzeix_upper_bound": 3.260851,
+                  "crouzeix_upper_bound": 3.261348,
                   "crouzeix_bound_holds": true,
                   "amplified_gt_1": true
                 },
                 {
                   "T": 2,
                   "empirical_norm": 1.882102,
-                  "crouzeix_upper_bound": 4.404395,
+                  "crouzeix_upper_bound": 4.405737,
                   "crouzeix_bound_holds": true,
                   "amplified_gt_1": true
                 },
                 {
                   "T": 4,
                   "empirical_norm": 3.442063,
-                  "crouzeix_upper_bound": 8.035204,
+                  "crouzeix_upper_bound": 8.040101,
                   "crouzeix_bound_holds": true,
                   "amplified_gt_1": true
                 },
                 {
                   "T": 8,
                   "empirical_norm": 9.703503,
-                  "crouzeix_upper_bound": 26.743495,
+                  "crouzeix_upper_bound": 26.776103,
                   "crouzeix_bound_holds": true,
                   "amplified_gt_1": true
                 },
                 {
                   "T": 16,
                   "empirical_norm": 35.1623,
-                  "crouzeix_upper_bound": 296.251566,
+                  "crouzeix_upper_bound": 296.97443,
                   "crouzeix_bound_holds": true,
                   "amplified_gt_1": true
                 }
@@ -514,47 +726,105 @@
               "gamma": 2.6,
               "shear": 2.6,
               "alpha": 0.25,
-              "W_A": 4.70344419,
-              "W_Phi": 0.87586105,
+              "W_A_lower": 4.70344419,
+              "W_A_upper": 4.70416065,
+              "W_Phi_lower": 0.87586105,
+              "W_Phi_upper": 0.87599446,
               "rho_Phi": 0.35,
               "norm_Phi_T1": 0.94132745,
-              "schur_asymptotic_stable": true,
-              "crouzeix_envelope_safe": true,
-              "first_blowup_T": null,
+              "is_asymptotically_stable": true,
+              "is_crouzeix_power_bounded": true,
+              "is_norm_contractive": true,
+              "first_amplification_gt1_T": null,
               "peak_empirical_norm": 0.941327,
               "trajectory": [
                 {
                   "T": 1,
                   "empirical_norm": 0.941327,
-                  "crouzeix_upper_bound": 2.114516,
+                  "crouzeix_upper_bound": 2.114838,
                   "crouzeix_bound_holds": true,
                   "amplified_gt_1": false
                 },
                 {
                   "T": 2,
                   "empirical_norm": 0.863543,
-                  "crouzeix_upper_bound": 1.852022,
+                  "crouzeix_upper_bound": 1.852586,
                   "crouzeix_bound_holds": true,
                   "amplified_gt_1": false
                 },
                 {
                   "T": 4,
                   "empirical_norm": 0.604605,
-                  "crouzeix_upper_bound": 1.420746,
+                  "crouzeix_upper_bound": 1.421612,
                   "crouzeix_bound_holds": true,
                   "amplified_gt_1": false
                 },
                 {
                   "T": 8,
                   "empirical_norm": 0.086589,
-                  "crouzeix_upper_bound": 0.836098,
+                  "crouzeix_upper_bound": 0.837118,
                   "crouzeix_bound_holds": true,
                   "amplified_gt_1": false
                 },
                 {
                   "T": 16,
                   "empirical_norm": 0.000184,
-                  "crouzeix_upper_bound": 0.28956,
+                  "crouzeix_upper_bound": 0.290267,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                }
+              ],
+              "verdict": "PASS"
+            },
+            {
+              "regime": "crouzeix_power_bounded_transient_amp",
+              "gamma": 2.0,
+              "shear": 2.4,
+              "alpha": 0.5,
+              "W_A_lower": 3.94164079,
+              "W_A_upper": 3.94224121,
+              "W_Phi_lower": 0.97082039,
+              "W_Phi_upper": 0.97096828,
+              "rho_Phi": 0.0,
+              "norm_Phi_T1": 1.2,
+              "is_asymptotically_stable": true,
+              "is_crouzeix_power_bounded": true,
+              "is_norm_contractive": false,
+              "first_amplification_gt1_T": 1,
+              "peak_empirical_norm": 1.44,
+              "trajectory": [
+                {
+                  "T": 1,
+                  "empirical_norm": 1.2,
+                  "crouzeix_upper_bound": 2.344125,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 2,
+                  "empirical_norm": 1.44,
+                  "crouzeix_upper_bound": 2.276071,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 4,
+                  "empirical_norm": 0.0,
+                  "crouzeix_upper_bound": 2.145833,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                },
+                {
+                  "T": 8,
+                  "empirical_norm": 0.0,
+                  "crouzeix_upper_bound": 1.907287,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                },
+                {
+                  "T": 16,
+                  "empirical_norm": 0.0,
+                  "crouzeix_upper_bound": 1.506803,
                   "crouzeix_bound_holds": true,
                   "amplified_gt_1": false
                 }
@@ -566,7 +836,7 @@
         }
       ],
       "overall_verdict": "MIXED",
-      "summary": "Overall MIXED: Surface 1 (GDN_DECAY)=PASS (contraction=8/8, blowup=10/10); Surface 2 (KLOOP_CROUZEIX)=MIXED (0/15 Crouzeix bound violations; exposes non-normal transient blow-up despite rho(Phi)<1 when W(Phi)>1, cured when W(Phi)<=1)."
+      "summary": "Overall MIXED: Surface 1 (GDN_DECAY)=PASS (contraction=15/15, blowup=17/17); Surface 2 (KLOOP_CROUZEIX)=MIXED (0/20 Crouzeix bound violations across 4 regimes; asymp_stable_with_transient_amp=['non_normal_shear_unprotected', 'non_normal_moderate_step', 'crouzeix_power_bounded_transient_amp'], crouzeix_power_bounded=['crouzeix_damped_envelope', 'crouzeix_power_bounded_transient_amp'], norm_contractive=['crouzeix_damped_envelope'])."
     },
     "wave1_097_discrepancy_quant": {
       "prototype_id": "wave1_097_discrepancy_quant",
@@ -583,24 +853,26 @@
           "dim": 32,
           "num_calibration_dirs": 16,
           "n_blocks": 24,
+          "paired_block_seed_base": 117001,
+          "paired_block_seed_count": 24,
           "mean_worst_proj_err": {
-            "RTN": 0.66862711,
-            "GreedySequential": 0.48497488,
-            "GramSchmidtWalk": 0.43966928
+            "RTN": 0.68726927,
+            "GreedySequential": 0.51492861,
+            "GramSchmidtWalk": 0.4328393
           },
           "peak_worst_proj_err": {
-            "RTN": 1.19632862,
-            "GreedySequential": 0.79758023,
-            "GramSchmidtWalk": 0.84277688
+            "RTN": 1.16403999,
+            "GreedySequential": 0.83347721,
+            "GramSchmidtWalk": 0.99539737
           },
           "mean_l2_err": {
-            "RTN": 1.85716748,
-            "GreedySequential": 2.40009385,
-            "GramSchmidtWalk": 2.50962393
+            "RTN": 1.93070315,
+            "GreedySequential": 2.3588724,
+            "GramSchmidtWalk": 2.70218232
           },
-          "gsw_proj_reduction_vs_rtn_pct": 34.243,
-          "gsw_proj_reduction_vs_greedy_pct": 9.342,
-          "gsw_l2_ratio_vs_rtn": 1.3513,
+          "gsw_proj_reduction_vs_rtn_pct": 37.02,
+          "gsw_proj_reduction_vs_greedy_pct": 15.942,
+          "gsw_l2_ratio_vs_rtn": 1.3996,
           "verdict": "PASS"
         },
         {
@@ -610,25 +882,27 @@
           "dim": 32,
           "num_calibration_dirs": 16,
           "n_blocks": 24,
+          "paired_block_seed_base": 117001,
+          "paired_block_seed_count": 24,
           "mean_worst_proj_err": {
-            "RTN": 0.89393957,
-            "GreedySequential": 0.70422186,
-            "GramSchmidtWalk": 0.70695963
+            "RTN": 0.99570918,
+            "GreedySequential": 0.72631639,
+            "GramSchmidtWalk": 0.73710923
           },
           "peak_worst_proj_err": {
-            "RTN": 1.40050395,
-            "GreedySequential": 1.26894947,
-            "GramSchmidtWalk": 1.16390403
+            "RTN": 2.32250535,
+            "GreedySequential": 1.57507317,
+            "GramSchmidtWalk": 1.76876433
           },
           "mean_l2_err": {
-            "RTN": 2.61587221,
-            "GreedySequential": 3.39500064,
-            "GramSchmidtWalk": 3.39091144
+            "RTN": 2.67481616,
+            "GreedySequential": 3.64803133,
+            "GramSchmidtWalk": 3.49298344
           },
-          "gsw_proj_reduction_vs_rtn_pct": 20.916,
-          "gsw_proj_reduction_vs_greedy_pct": -0.389,
-          "gsw_l2_ratio_vs_rtn": 1.2963,
-          "verdict": "KILL"
+          "gsw_proj_reduction_vs_rtn_pct": 25.971,
+          "gsw_proj_reduction_vs_greedy_pct": -1.486,
+          "gsw_l2_ratio_vs_rtn": 1.3059,
+          "verdict": "MIXED"
         },
         {
           "regime": "correlated_block",
@@ -637,24 +911,26 @@
           "dim": 32,
           "num_calibration_dirs": 16,
           "n_blocks": 24,
+          "paired_block_seed_base": 127001,
+          "paired_block_seed_count": 24,
           "mean_worst_proj_err": {
-            "RTN": 0.29813024,
-            "GreedySequential": 0.18778183,
-            "GramSchmidtWalk": 0.18098166
+            "RTN": 0.26797897,
+            "GreedySequential": 0.20423814,
+            "GramSchmidtWalk": 0.18749347
           },
           "peak_worst_proj_err": {
-            "RTN": 0.46936527,
-            "GreedySequential": 0.31013113,
-            "GramSchmidtWalk": 0.2742561
+            "RTN": 0.48488473,
+            "GreedySequential": 0.2968015,
+            "GramSchmidtWalk": 0.31345882
           },
           "mean_l2_err": {
-            "RTN": 0.77179975,
-            "GreedySequential": 0.98327958,
-            "GramSchmidtWalk": 1.03773576
+            "RTN": 0.76172987,
+            "GreedySequential": 0.97969889,
+            "GramSchmidtWalk": 1.01299365
           },
-          "gsw_proj_reduction_vs_rtn_pct": 39.294,
-          "gsw_proj_reduction_vs_greedy_pct": 3.621,
-          "gsw_l2_ratio_vs_rtn": 1.3446,
+          "gsw_proj_reduction_vs_rtn_pct": 30.034,
+          "gsw_proj_reduction_vs_greedy_pct": 8.199,
+          "gsw_l2_ratio_vs_rtn": 1.3299,
           "verdict": "PASS"
         },
         {
@@ -664,29 +940,31 @@
           "dim": 32,
           "num_calibration_dirs": 16,
           "n_blocks": 24,
+          "paired_block_seed_base": 127001,
+          "paired_block_seed_count": 24,
           "mean_worst_proj_err": {
-            "RTN": 0.39867855,
-            "GreedySequential": 0.28874852,
-            "GramSchmidtWalk": 0.29633258
+            "RTN": 0.31796027,
+            "GreedySequential": 0.25651269,
+            "GramSchmidtWalk": 0.24160598
           },
           "peak_worst_proj_err": {
-            "RTN": 0.85830371,
-            "GreedySequential": 0.57514987,
-            "GramSchmidtWalk": 0.56224815
+            "RTN": 0.65810943,
+            "GreedySequential": 0.47760202,
+            "GramSchmidtWalk": 0.41329472
           },
           "mean_l2_err": {
-            "RTN": 1.12439281,
-            "GreedySequential": 1.45099899,
-            "GramSchmidtWalk": 1.49929971
+            "RTN": 0.94558661,
+            "GreedySequential": 1.25127917,
+            "GramSchmidtWalk": 1.21165253
           },
-          "gsw_proj_reduction_vs_rtn_pct": 25.671,
-          "gsw_proj_reduction_vs_greedy_pct": -2.627,
-          "gsw_l2_ratio_vs_rtn": 1.3334,
-          "verdict": "MIXED"
+          "gsw_proj_reduction_vs_rtn_pct": 24.014,
+          "gsw_proj_reduction_vs_greedy_pct": 5.811,
+          "gsw_l2_ratio_vs_rtn": 1.2814,
+          "verdict": "KILL"
         }
       ],
       "overall_verdict": "MIXED",
-      "summary": "Overall MIXED (PASS=['correlated_block@2b', 'correlated_block@3b'], MIXED=['fwht_rotated_block@3b'], KILL=['fwht_rotated_block@2b']): GSW beats both RTN (+34..39%) and GreedySequential (+3.6..9.3%) on correlated blocks with ~1.35x L2 overhead, while losing its mean margin over GreedySequential after FWHT rotation."
+      "summary": "Overall MIXED across 4 paired runs (dim=32, num_dirs=16, n_blocks=24, PASS=['correlated_block@2b', 'correlated_block@3b'], MIXED=['fwht_rotated_block@2b'], KILL=['fwht_rotated_block@3b']): GSW proj reduction vs RTN [+24.01%, +37.02%], vs GreedySequential [-1.49%, +15.94%], L2 ratio vs RTN [1.281x, 1.400x]."
     },
     "wave1_routing_topk_lab": {
       "prototype_id": "wave1_routing_topk_lab",
@@ -918,8 +1196,8 @@
         }
       ],
       "overall_verdict": "MIXED",
-      "summary": "Overall MIXED: sinkhorn_2switch eliminates 100% of capacity violations (1.00x max/mean); cumulative_repulsion maximizes cross-pass expert diversity; expander_deepselect cuts hot-spot imbalance and active compute k_eff at an explicit Zipfian utility cost."
+      "summary": "Overall MIXED across 4 configs (k=4, B=64): sinkhorn_2switch gate 0/4 pass, 0 capacity violations, max/mean [1.0000x, 1.0000x] vs baseline [3.9922x, 8.0000x], utility [0.7380, 0.7937]; cumulative_repulsion mean unique [11.31, 23.67]; expander_deepselect gate 4/4 pass, k_eff [2.48, 2.55], utility [0.7570, 0.8481]."
     }
   },
-  "payload_sha256": "c5ab8e4699031d9cc6d02048e019805cf85098af89ca2056b1a9dd113edcd7a3"
+  "payload_sha256": "90e1fccc64b5eb71f6ff987deea9b276e3d8b2d687e218fdc804e417734b26a4"
 }

@@ -4,8 +4,8 @@ Live MECE Design-Space Matrix & Wave 1 Math Prototype Receipt Builder (Track B.2
 
 Builds and validates two deterministic, RFC 8259 strict JSON artifacts:
   1. wave1_receipt.json: empirical CPU-only benchmarks for all 4 Wave 1 prototypes
-     (#125 dependent_rounding, #325+Crouzeix stability_cert, #097 discrepancy_quant,
-      DeepSelect+#131+#113 routing_topk_lab).
+     (#125 dependent_rounding, #325+Crouzeix stability_cert, discrepancy_quant
+      heuristic inspired by #097/DiscQuant, DeepSelect+#131+#113 routing_topk_lab).
   2. design_space_matrix.json: live MECE ledger of all 8 SandRunes mathematical axes
      plus PURE_MATH_NON_TRANSFERABLE, tracking implemented PR #14/#15/#16/#17 items,
      Wave 1 candidates, pre-registered pass/kill gates, and the symmetric Wave 1
@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -191,6 +192,43 @@ def _build_composition_matrix() -> dict[str, Any]:
     }
 
 
+def _verify_receipt_digest_and_structure(receipt: dict[str, Any]) -> dict[str, Any]:
+    """Validate receipt structure, non-finite safety, and canonical payload_sha256 digest."""
+    if not isinstance(receipt, dict):
+        raise ValueError(f"receipt must be a dict, got {type(receipt).__name__}")
+    validate_no_nonfinite_recursive(receipt, "receipt")
+
+    claimed_sha = receipt.get("payload_sha256")
+    if not isinstance(claimed_sha, str) or len(claimed_sha) != 64:
+        raise ValueError(f"receipt missing valid 64-char payload_sha256: {claimed_sha!r}")
+    try:
+        int(claimed_sha, 16)
+    except ValueError as exc:
+        raise ValueError(f"receipt payload_sha256 is not hex: {claimed_sha!r}") from exc
+    if claimed_sha != claimed_sha.lower():
+        raise ValueError(f"receipt payload_sha256 must be lowercase hex: {claimed_sha!r}")
+
+    body = {k: v for k, v in receipt.items() if k != "payload_sha256"}
+    expected_sha = _sha256_canonical(body)
+    if claimed_sha != expected_sha:
+        raise ValueError(
+            f"receipt payload_sha256 mismatch: claimed={claimed_sha} != expected={expected_sha}"
+        )
+
+    protos = receipt.get("prototypes")
+    if not isinstance(protos, dict):
+        raise ValueError("receipt.prototypes must be a dict")
+    for pid in WAVE1_PROTOTYPE_IDS:
+        if pid not in protos or not isinstance(protos[pid], dict):
+            raise ValueError(f"receipt.prototypes missing valid entry for {pid!r}")
+        p_doc = protos[pid]
+        if p_doc.get("overall_verdict") not in VALID_VERDICTS:
+            raise ValueError(f"receipt.prototypes[{pid!r}] invalid overall_verdict: {p_doc.get('overall_verdict')!r}")
+        if p_doc.get("axis") not in EIGHT_MATH_AXES:
+            raise ValueError(f"receipt.prototypes[{pid!r}] invalid axis: {p_doc.get('axis')!r}")
+    return protos
+
+
 def _extract_wave1_summary(receipt: dict[str, Any]) -> list[dict[str, Any]]:
     protos = receipt["prototypes"]
     p125 = protos["wave1_125_dependent_rounding"]
@@ -215,6 +253,8 @@ def _extract_wave1_summary(receipt: dict[str, Any]) -> list[dict[str, Any]]:
                         "pdr_iso_mse_gain_vs_rtn_pct": r["pdr_iso_mse_gain_vs_rtn_pct"],
                         "pdr_smooth_mse_gain_vs_rtn_pct": r["pdr_smooth_mse_gain_vs_rtn_pct"],
                         "pdr_smooth_mse_gain_vs_isr_pct": r["pdr_smooth_mse_gain_vs_isr_pct"],
+                        "pdr_cos_err_gain_vs_rtn_pct": r["pdr_cos_err_gain_vs_rtn_pct"],
+                        "pdr_cos_err_gain_vs_isr_pct": r["pdr_cos_err_gain_vs_isr_pct"],
                         "verdict": r["verdict"],
                     }
                     for r in p125["runs"]
@@ -235,8 +275,13 @@ def _extract_wave1_summary(receipt: dict[str, Any]) -> list[dict[str, Any]]:
                 "kloop_regimes": [
                     {
                         "regime": reg["regime"],
-                        "W_Phi": reg["W_Phi"],
+                        "W_Phi_lower": reg["W_Phi_lower"],
+                        "W_Phi_upper": reg["W_Phi_upper"],
                         "rho_Phi": reg["rho_Phi"],
+                        "norm_Phi_T1": reg["norm_Phi_T1"],
+                        "is_asymptotically_stable": reg["is_asymptotically_stable"],
+                        "is_crouzeix_power_bounded": reg["is_crouzeix_power_bounded"],
+                        "is_norm_contractive": reg["is_norm_contractive"],
                         "peak_empirical_norm": reg["peak_empirical_norm"],
                         "verdict": reg["verdict"],
                     }
@@ -289,8 +334,8 @@ def _extract_wave1_summary(receipt: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def build_design_space_matrix(receipt: dict[str, Any]) -> dict[str, Any]:
-    """Build the MECE 8-axis + PURE_MATH_NON_TRANSFERABLE ledger linked to wave1_receipt."""
-    protos = receipt["prototypes"]
+    """Build the MECE 8-axis + PURE_MATH_NON_TRANSFERABLE ledger linked to verified wave1_receipt."""
+    protos = _verify_receipt_digest_and_structure(receipt)
 
     mece_axes: list[dict[str, Any]] = [
         {
@@ -310,7 +355,10 @@ def build_design_space_matrix(receipt: dict[str, Any]) -> dict[str, Any]:
                     "pr": "PR #7 / PR #8 / PR #11",
                     "status": "implemented",
                     "artifact": "tools/sandrune/verify_fwht_kq.py",
-                    "summary": "Cross-vendor Q4_0_SB8, IQ4_NL_SB8, MXFP4_SB16 SoA + H64 FWHT.",
+                    "summary": (
+                        "Cross-vendor Q4_0_SB8, IQ4_NL_SB8, MXFP4_SB16 SoA + H64 FWHT "
+                        "(binary-transform families #076, #130, #179, #238, #379; not #005 Catalan)."
+                    ),
                 },
                 {
                     "item_id": "m3_skvp_v1",
@@ -331,7 +379,10 @@ def build_design_space_matrix(receipt: dict[str, Any]) -> dict[str, Any]:
                     "pr": "PR #17 Prep (Track B.2)",
                     "status": f"wave1_{protos['wave1_097_discrepancy_quant']['overall_verdict'].lower()}",
                     "artifact": "tools/sandrune/design_space/discrepancy_quant.py",
-                    "summary": "Theorem #097 Gram-Schmidt Walk discrepancy quantization vs RTN and GreedySequential.",
+                    "summary": (
+                        "Deterministic discrepancy-minimization heuristic (regularized LS + minimax pivot step) "
+                        "inspired by #097 / DiscQuant vs RTN and GreedySequential."
+                    ),
                 },
             ],
             "wave1_candidates": ["wave1_125_dependent_rounding", "wave1_097_discrepancy_quant"],
@@ -365,7 +416,10 @@ def build_design_space_matrix(receipt: dict[str, Any]) -> dict[str, Any]:
                 },
             ],
             "wave1_candidates": ["wave1_325_stability_cert"],
-            "pre_registered_gate": "Exact ||G||_2 <= 1 certification on beta in [0,2] and 0 Crouzeix bound violations across T=1..16.",
+            "pre_registered_gate": (
+                "Exact |g|*max(1,|1-beta|) <= 1+tol certification and 0 Crouzeix bound violations "
+                "using certified w_upper across T=1..16."
+            ),
         },
         {
             "axis_id": "AXIS_3_MOE_ROUTING_AND_CAPACITY_BALANCE",
@@ -588,8 +642,40 @@ def build_design_space_matrix(receipt: dict[str, Any]) -> dict[str, Any]:
     return matrix_doc
 
 
+def _atomic_write_ascii(target_path: Path, text: str) -> None:
+    """
+    Atomically write strict ASCII text to target_path via a hidden same-directory
+    temp file (.<name>.tmp.<pid>), flush + os.fsync(), and os.replace().
+    Cleans up the temp file on any write/sync/replace failure.
+    """
+    raw = text.encode("ascii")
+    tmp_path = target_path.parent / f".{target_path.name}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def write_artifacts(out_dir: Path = DEFAULT_DIR) -> tuple[Path, Path]:
-    """Generate and atomically write wave1_receipt.json and design_space_matrix.json."""
+    """
+    Generate and atomically write wave1_receipt.json and design_space_matrix.json.
+
+    Consistency contract:
+      - Each file is written to a hidden same-directory temp file, fsynced, and
+        replaced via os.replace(), preventing torn/partial JSON writes.
+      - wave1_receipt.json is committed before design_space_matrix.json so the
+        matrix's wave1_receipt_sha256 digest always references an existing receipt
+        or an older pair; verify_artifacts() verifies strict byte-exact pair match.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     receipt = build_wave1_receipt()
     matrix_doc = build_design_space_matrix(receipt)
@@ -599,15 +685,16 @@ def write_artifacts(out_dir: Path = DEFAULT_DIR) -> tuple[Path, Path]:
 
     receipt_path = out_dir / RECEIPT_FILENAME
     matrix_path = out_dir / MATRIX_FILENAME
-    receipt_path.write_text(receipt_text, encoding="ascii")
-    matrix_path.write_text(matrix_text, encoding="ascii")
+    _atomic_write_ascii(receipt_path, receipt_text)
+    _atomic_write_ascii(matrix_path, matrix_text)
     return matrix_path, receipt_path
 
 
 def verify_artifacts(out_dir: Path = DEFAULT_DIR) -> tuple[bool, list[str]]:
     """
-    Regenerate receipt & matrix in memory and verify exact byte-for-byte match
-    against on-disk JSON artifacts plus MECE and composition invariants.
+    Regenerate receipt & matrix in memory and verify exact raw byte-for-byte match
+    against on-disk JSON artifacts (rejecting CRLF or whitespace tampering) plus
+    MECE and composition invariants.
     """
     errors: list[str] = []
     receipt_path = out_dir / RECEIPT_FILENAME
@@ -621,16 +708,16 @@ def verify_artifacts(out_dir: Path = DEFAULT_DIR) -> tuple[bool, list[str]]:
 
     expected_receipt = build_wave1_receipt()
     expected_matrix = build_design_space_matrix(expected_receipt)
-    expected_receipt_text = serialize_json_strict(expected_receipt)
-    expected_matrix_text = serialize_json_strict(expected_matrix)
+    expected_receipt_bytes = serialize_json_strict(expected_receipt).encode("ascii")
+    expected_matrix_bytes = serialize_json_strict(expected_matrix).encode("ascii")
 
-    disk_receipt_text = receipt_path.read_text(encoding="ascii")
-    disk_matrix_text = matrix_path.read_text(encoding="ascii")
+    disk_receipt_bytes = receipt_path.read_bytes()
+    disk_matrix_bytes = matrix_path.read_bytes()
 
-    if disk_receipt_text != expected_receipt_text:
-        errors.append(f"{RECEIPT_FILENAME} differs from deterministic regeneration")
-    if disk_matrix_text != expected_matrix_text:
-        errors.append(f"{MATRIX_FILENAME} differs from deterministic regeneration")
+    if disk_receipt_bytes != expected_receipt_bytes:
+        errors.append(f"{RECEIPT_FILENAME} differs byte-for-byte from deterministic regeneration")
+    if disk_matrix_bytes != expected_matrix_bytes:
+        errors.append(f"{MATRIX_FILENAME} differs byte-for-byte from deterministic regeneration")
 
     return len(errors) == 0, errors
 

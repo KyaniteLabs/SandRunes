@@ -4,7 +4,7 @@ SandRunes Design-Space Wave 1 Math Prototypes & Live MECE Matrix (Track B.2 / PR
 Pure Python stdlib, CPU-only, deterministic mathematical prototypes and falsification harnesses:
   - dependent_rounding (#125 Paired Pipage Dependent Rounding)
   - stability_cert (#325 GDN/KDA Schur Contraction + Crouzeix W(A) .kloop T-pass diagnostic)
-  - discrepancy_quant (#097 Gram-Schmidt Walk Discrepancy Quantization)
+  - discrepancy_quant (deterministic discrepancy-minimization heuristic inspired by #097 / DiscQuant)
   - routing_topk_lab (DeepSelect + #131 Expander + #113 Sinkhorn 2-Edge Switch MoE Routing)
   - matrix (MECE 8-axis + PURE_MATH_NON_TRANSFERABLE ledger & Wave 1 receipt builder)
 """

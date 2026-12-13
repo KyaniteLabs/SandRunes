@@ -33,6 +33,8 @@ from ._common import (
     mean_std,
     validate_finite_float,
     validate_finite_vector,
+    validate_int,
+    validate_nonempty_sequence,
     validate_positive_int,
 )
 
@@ -75,13 +77,21 @@ def compute_affine_grid(
     x_min = min(xs)
     x_max = max(xs)
     span = x_max - x_min
+    if not math.isfinite(span):
+        raise ValueError(f"affine grid span overflowed float range: [{x_min!r}, {x_max!r}]")
     if span <= 0.0:
         return 0.0, x_min, qmax, [0.0] * len(xs)
     scale = span / float(qmax)
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"affine grid scale underflowed or non-finite: span={span!r}, qmax={qmax}")
     inv_scale = 1.0 / scale
+    if not math.isfinite(inv_scale):
+        raise ValueError(f"affine grid scale is not invertible (subnormal): scale={scale!r}")
     u_coords: list[float] = []
     for x in xs:
         u = (x - x_min) * inv_scale
+        if not math.isfinite(u):
+            raise ValueError(f"affine grid coordinate non-finite for x={x!r}, scale={scale!r}")
         if u < 0.0:
             u = 0.0
         elif u > float(qmax):
@@ -250,7 +260,13 @@ def check_conservation_invariant(
 ) -> dict[str, Any]:
     """Verify exact group sum conservation |sum(q) - sum(x)| <= scale + tol_extra and pair bounds."""
     xs = validate_finite_vector(source, "source", min_len=2)
-    if len(xs) != len(result.dequantized):
+    if len(xs) % 2 != 0:
+        raise ValueError(f"source length must be even, got {len(xs)}")
+    if (
+        len(xs) != len(result.dequantized)
+        or len(xs) != len(result.codes)
+        or len(xs) != len(result.u_coords)
+    ):
         raise ValueError("source and result lengths differ")
     qmax = (1 << result.bits) - 1
     codes_valid = all(0 <= c <= qmax for c in result.codes)
@@ -288,9 +304,13 @@ def estimate_pairwise_error_covariance(
 ) -> dict[str, float]:
     """Estimate adjacent-pair rounding error covariance Cov(e_0, e_1) for ISR vs PDR."""
     xs = validate_finite_vector(values, "values", min_len=2)
+    if len(xs) % 2 != 0:
+        raise ValueError(f"values length must be even, got {len(xs)}")
+    b = _validate_bits(bits)
     n_trials = validate_positive_int(trials, "trials", minimum=8)
-    rng_isr = random.Random(seed)
-    rng_pdr = random.Random(seed)
+    seed_i = validate_int(seed, "seed")
+    rng_isr = random.Random(seed_i)
+    rng_pdr = random.Random(seed_i)
 
     def _cov_for(method: str) -> float:
         pair_prods: list[float] = []
@@ -298,7 +318,7 @@ def estimate_pairwise_error_covariance(
         e1_all: list[float] = []
         rng = rng_isr if method == "ISR" else rng_pdr
         for _ in range(n_trials):
-            res = round_isr(xs, bits, rng) if method == "ISR" else round_pdr(xs, bits, rng)
+            res = round_isr(xs, b, rng) if method == "ISR" else round_pdr(xs, b, rng)
             for j in range(0, len(xs), 2):
                 e0 = res.dequantized[j] - xs[j]
                 e1 = res.dequantized[j + 1] - xs[j + 1]
@@ -358,6 +378,41 @@ def _generate_probe_suites(
     return iso_probes, smooth_probes
 
 
+def classify_pdr_regime_verdict(
+    conserved_ok: bool,
+    iso_gain_vs_rtn: float,
+    iso_gain_vs_isr: float,
+    smooth_gain_vs_rtn: float,
+    smooth_gain_vs_isr: float,
+    cos_gain_vs_rtn: float,
+    cos_gain_vs_isr: float,
+) -> str:
+    """
+    Classify PDR regime verdict against the pre-registered bar:
+      - PASS: 100% conservation AND >= 5.0% gain vs BOTH RTN and ISR on
+        isotropic MSE, smooth MSE, AND cosine error.
+      - MIXED: 100% conservation AND >= 5.0% gain vs BOTH RTN and ISR on smooth MSE.
+      - KILL: otherwise.
+    """
+    beats_iso = (
+        iso_gain_vs_rtn >= PROBE_MSE_GAIN_BAR
+        and iso_gain_vs_isr >= PROBE_MSE_GAIN_BAR
+    )
+    beats_smooth = (
+        smooth_gain_vs_rtn >= PROBE_MSE_GAIN_BAR
+        and smooth_gain_vs_isr >= PROBE_MSE_GAIN_BAR
+    )
+    beats_cos = (
+        cos_gain_vs_rtn >= PROBE_MSE_GAIN_BAR
+        and cos_gain_vs_isr >= PROBE_MSE_GAIN_BAR
+    )
+    if conserved_ok and beats_iso and beats_smooth and beats_cos:
+        return "PASS"
+    if conserved_ok and beats_smooth:
+        return "MIXED"
+    return "KILL"
+
+
 def _evaluate_regime(
     regime_name: str,
     rotated: bool,
@@ -367,11 +422,18 @@ def _evaluate_regime(
     n_probes: int,
     seed: int,
 ) -> dict[str, Any]:
-    """Run deterministic RTN vs ISR vs PDR evaluation for a single (regime, bits) configuration."""
-    rng_data = random.Random(seed)
-    rng_isr = random.Random(seed + 101)
-    rng_pdr = random.Random(seed + 202)
-    iso_probes, smooth_probes = _generate_probe_suites(dim, n_probes, random.Random(seed + 303))
+    """
+    Run deterministic RTN vs ISR vs PDR evaluation on a paired multi-seed source suite.
+    Both Raw and FWHT regimes share identical per-block source seeds (seed + idx),
+    paired probe seeds, and paired ISR/PDR rounding seeds to isolate the FWHT rotation.
+    """
+    block_seed_base = seed
+    rng_isr = random.Random(seed + 10101)
+    rng_pdr = random.Random(seed + 20202)
+    iso_probes_raw, smooth_probes = _generate_probe_suites(
+        dim, n_probes, random.Random(seed + 30303)
+    )
+    iso_probes = [fwht_normalized(w) for w in iso_probes_raw] if rotated else iso_probes_raw
 
     iso_err_sq: dict[str, list[float]] = {"RTN": [], "ISR": [], "PDR": []}
     smooth_err_sq: dict[str, list[float]] = {"RTN": [], "ISR": [], "PDR": []}
@@ -381,8 +443,8 @@ def _evaluate_regime(
     pdr_pair_bounded_count = 0
     scales: list[float] = []
 
-    for _ in range(n_vectors):
-        raw = _generate_heavy_tailed_block(dim, rng_data)
+    for idx in range(n_vectors):
+        raw = _generate_heavy_tailed_block(dim, random.Random(block_seed_base + idx))
         x = fwht_normalized(raw) if rotated else raw
 
         res_rtn = round_rtn(x, bits)
@@ -414,13 +476,12 @@ def _evaluate_regime(
     smooth_mse = {k: math.fsum(v) / float(len(v)) for k, v in smooth_err_sq.items()}
     mean_cos_err = {k: math.fsum(v) / float(len(v)) for k, v in cos_err.items()}
     mean_sum_err = {k: math.fsum(v) / float(len(v)) for k, v in sum_err.items()}
+    cov_raw = _generate_heavy_tailed_block(dim, random.Random(seed + 40404))
     cov_stats = estimate_pairwise_error_covariance(
-        fwht_normalized(_generate_heavy_tailed_block(dim, random.Random(seed + 404)))
-        if rotated
-        else _generate_heavy_tailed_block(dim, random.Random(seed + 404)),
+        fwht_normalized(cov_raw) if rotated else cov_raw,
         bits=bits,
         trials=128,
-        seed=seed + 505,
+        seed=seed + 50505,
     )
 
     iso_gain_vs_rtn = (iso_mse["RTN"] - iso_mse["PDR"]) / iso_mse["RTN"] if iso_mse["RTN"] > 0.0 else 0.0
@@ -431,23 +492,27 @@ def _evaluate_regime(
     smooth_gain_vs_isr = (
         (smooth_mse["ISR"] - smooth_mse["PDR"]) / smooth_mse["ISR"] if smooth_mse["ISR"] > 0.0 else 0.0
     )
+    cos_gain_vs_rtn = (
+        (mean_cos_err["RTN"] - mean_cos_err["PDR"]) / mean_cos_err["RTN"]
+        if mean_cos_err["RTN"] > 0.0
+        else 0.0
+    )
+    cos_gain_vs_isr = (
+        (mean_cos_err["ISR"] - mean_cos_err["PDR"]) / mean_cos_err["ISR"]
+        if mean_cos_err["ISR"] > 0.0
+        else 0.0
+    )
 
     conserved_ok = (pdr_conserved_count == n_vectors) and (pdr_pair_bounded_count == n_vectors)
-    beats_iso = (
-        iso_gain_vs_rtn >= PROBE_MSE_GAIN_BAR
-        and iso_gain_vs_isr >= PROBE_MSE_GAIN_BAR
-        and mean_cos_err["PDR"] < mean_cos_err["RTN"]
+    verdict = classify_pdr_regime_verdict(
+        conserved_ok=conserved_ok,
+        iso_gain_vs_rtn=iso_gain_vs_rtn,
+        iso_gain_vs_isr=iso_gain_vs_isr,
+        smooth_gain_vs_rtn=smooth_gain_vs_rtn,
+        smooth_gain_vs_isr=smooth_gain_vs_isr,
+        cos_gain_vs_rtn=cos_gain_vs_rtn,
+        cos_gain_vs_isr=cos_gain_vs_isr,
     )
-    beats_smooth = (
-        smooth_gain_vs_rtn >= PROBE_MSE_GAIN_BAR
-        and smooth_gain_vs_isr >= PROBE_MSE_GAIN_BAR
-    )
-    if conserved_ok and beats_iso and beats_smooth:
-        verdict = "PASS"
-    elif conserved_ok and beats_smooth:
-        verdict = "MIXED"
-    else:
-        verdict = "KILL"
 
     return {
         "regime": regime_name,
@@ -456,18 +521,23 @@ def _evaluate_regime(
         "dim": dim,
         "n_vectors": n_vectors,
         "n_probes_per_suite": n_probes,
+        "paired_block_seed_base": block_seed_base,
+        "paired_block_seed_count": n_vectors,
         "mean_scale": round(math.fsum(scales) / float(len(scales)), 8),
         "isotropic_probe_dot_mse": {k: round(v, 8) for k, v in iso_mse.items()},
         "smooth_probe_dot_mse": {k: round(v, 8) for k, v in smooth_mse.items()},
         "mean_cosine_error": {k: round(v, 8) for k, v in mean_cos_err.items()},
         "mean_abs_group_sum_error": {k: round(v, 8) for k, v in mean_sum_err.items()},
         "pairwise_error_covariance": {k: round(v, 8) for k, v in cov_stats.items()},
+        "pdr_conserved_count": pdr_conserved_count,
         "pdr_conservation_rate": f"{pdr_conserved_count}/{n_vectors}",
         "pdr_pair_ulp_bounded_rate": f"{pdr_pair_bounded_count}/{n_vectors}",
         "pdr_iso_mse_gain_vs_rtn_pct": round(iso_gain_vs_rtn * 100.0, 3),
         "pdr_iso_mse_gain_vs_isr_pct": round(iso_gain_vs_isr * 100.0, 3),
         "pdr_smooth_mse_gain_vs_rtn_pct": round(smooth_gain_vs_rtn * 100.0, 3),
         "pdr_smooth_mse_gain_vs_isr_pct": round(smooth_gain_vs_isr * 100.0, 3),
+        "pdr_cos_err_gain_vs_rtn_pct": round(cos_gain_vs_rtn * 100.0, 3),
+        "pdr_cos_err_gain_vs_isr_pct": round(cos_gain_vs_isr * 100.0, 3),
         "verdict": verdict,
     }
 
@@ -479,17 +549,20 @@ def run_benchmark(
     n_probes: int = 24,
     seed: int = DEFAULT_SEED,
 ) -> dict[str, Any]:
-    """Run full #125 Dependent Rounding Wave 1 benchmark across raw and FWHT regimes."""
+    """Run full #125 Dependent Rounding Wave 1 benchmark across paired raw and FWHT regimes."""
     d = validate_positive_int(dim, "dim", minimum=2)
     if d & (d - 1) != 0:
         raise ValueError(f"dim must be a power of 2 for FWHT comparison, got {d}")
     nv = validate_positive_int(n_vectors, "n_vectors", minimum=4)
     np_ = validate_positive_int(n_probes, "n_probes", minimum=4)
+    seed_i = validate_int(seed, "seed")
+    bits_seq = validate_nonempty_sequence(bits_list, "bits_list")
     _ = validate_finite_float(PROBE_MSE_GAIN_BAR, "PROBE_MSE_GAIN_BAR")
 
     runs: list[dict[str, Any]] = []
-    for bits in bits_list:
+    for bits in bits_seq:
         b = _validate_bits(bits)
+        paired_seed = seed_i + b * 100000
         runs.append(
             _evaluate_regime(
                 regime_name="Regime_A_raw_heavy_tailed_outlier",
@@ -498,7 +571,7 @@ def run_benchmark(
                 dim=d,
                 n_vectors=nv,
                 n_probes=np_,
-                seed=seed + b * 1000,
+                seed=paired_seed,
             )
         )
         runs.append(
@@ -509,7 +582,7 @@ def run_benchmark(
                 dim=d,
                 n_vectors=nv,
                 n_probes=np_,
-                seed=seed + b * 1000 + 500,
+                seed=paired_seed,
             )
         )
 
@@ -525,20 +598,33 @@ def run_benchmark(
     mixed_regimes = [f"{r['regime']}@{r['bits']}b" for r in runs if r["verdict"] == "MIXED"]
     kill_regimes = [f"{r['regime']}@{r['bits']}b" for r in runs if r["verdict"] == "KILL"]
 
+    total_blocks = sum(r["n_vectors"] for r in runs)
+    conserved_blocks = sum(r["pdr_conserved_count"] for r in runs)
+    neg_cov_runs = sum(1 for r in runs if r["pairwise_error_covariance"]["pdr_pair_cov"] < 0.0)
+    best_smooth = max(runs, key=lambda r: r["pdr_smooth_mse_gain_vs_rtn_pct"])
+    worst_iso = min(runs, key=lambda r: r["pdr_iso_mse_gain_vs_rtn_pct"])
+    best_cos = max(runs, key=lambda r: r["pdr_cos_err_gain_vs_rtn_pct"])
+
     return {
         "prototype_id": "wave1_125_dependent_rounding",
         "axis": "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY",
         "pre_registered_bar": {
             "conservation_invariant": "100% blocks satisfy |sum(q) - sum(x)| <= scale and pair |du| <= 1 ulp",
-            "pass_bar": "Beat BOTH RTN and ISR by >= 5.0% on BOTH isotropic and smooth probe MSE + cosine error",
+            "pass_bar": "Beat BOTH RTN and ISR by >= 5.0% on isotropic probe MSE, smooth probe MSE, AND mean cosine error",
             "mixed_bar": "100% conservation + beat BOTH RTN and ISR by >= 5.0% on smooth/low-freq probe MSE",
         },
         "runs": runs,
         "overall_verdict": overall,
         "summary": (
-            f"Overall {overall} (PASS={pass_regimes}, MIXED={mixed_regimes}, KILL={kill_regimes}). "
-            "PDR enforces <=1 ulp group-sum conservation and negative pair covariance across all blocks, "
-            "loses single-shot isotropic MSE to RTN due to 2x stochastic rounding variance, "
-            "and wins on FWHT-rotated smooth/DC probes where RTN accumulates correlated bias."
+            f"Overall {overall} across {len(runs)} paired runs (dim={d}, n_vectors={nv}, "
+            f"PASS={pass_regimes}, MIXED={mixed_regimes}, KILL={kill_regimes}): "
+            f"sum conserved {conserved_blocks}/{total_blocks} blocks, negative pair covariance in "
+            f"{neg_cov_runs}/{len(runs)} runs; best smooth gain={best_smooth['regime']}@{best_smooth['bits']}b "
+            f"({best_smooth['pdr_smooth_mse_gain_vs_rtn_pct']:+.2f}% vs RTN, "
+            f"{best_smooth['pdr_smooth_mse_gain_vs_isr_pct']:+.2f}% vs ISR), "
+            f"worst iso gain={worst_iso['regime']}@{worst_iso['bits']}b "
+            f"({worst_iso['pdr_iso_mse_gain_vs_rtn_pct']:+.2f}% vs RTN), "
+            f"best cosine gain={best_cos['regime']}@{best_cos['bits']}b "
+            f"({best_cos['pdr_cos_err_gain_vs_rtn_pct']:+.2f}% vs RTN)."
         ),
     }

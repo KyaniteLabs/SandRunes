@@ -34,13 +34,32 @@ def validate_finite_float(value: Any, label: str = "value") -> float:
     return out
 
 
+def validate_int(value: Any, label: str = "int_value") -> int:
+    """Validate an integer of any sign, rejecting bool and floats."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{label}: expected int, got {value!r}")
+    return value
+
+
 def validate_positive_int(value: Any, label: str = "int_value", minimum: int = 1) -> int:
     """Validate an integer >= minimum, rejecting bool and floats."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{label}: expected int >= {minimum}, got {value!r}")
-    if value < minimum:
-        raise ValueError(f"{label}: expected >= {minimum}, got {value}")
-    return value
+    val = validate_int(value, label)
+    if val < minimum:
+        raise ValueError(f"{label}: expected >= {minimum}, got {val}")
+    return val
+
+
+def validate_nonempty_sequence(seq: Any, label: str = "sequence") -> list[Any]:
+    """Validate a non-empty non-string sequence/iterable and return it as a list."""
+    if isinstance(seq, (str, bytes)) or seq is None:
+        raise ValueError(f"{label}: expected non-empty sequence, got {type(seq).__name__}")
+    try:
+        items = list(seq)
+    except TypeError as exc:
+        raise ValueError(f"{label}: expected iterable sequence, got {type(seq).__name__}") from exc
+    if not items:
+        raise ValueError(f"{label}: must be non-empty")
+    return items
 
 
 def validate_finite_vector(
@@ -86,23 +105,39 @@ def dot_product(a: Sequence[float], b: Sequence[float], label: str = "dot") -> f
     return math.fsum(x * y for x, y in zip(va, vb))
 
 
-def l2_norm(vec: Sequence[float], label: str = "l2_norm") -> float:
-    """Euclidean L2 norm using math.fsum."""
+def safe_norm2(vec: Sequence[float], label: str = "l2_norm") -> float:
+    """Overflow- and underflow-safe Euclidean L2 norm using max-abs scaling + math.fsum."""
     vals = validate_finite_vector(vec, label)
-    return math.sqrt(math.fsum(x * x for x in vals))
+    max_abs = max(abs(x) for x in vals)
+    if max_abs == 0.0:
+        return 0.0
+    inv_scale = 1.0 / max_abs
+    if math.isfinite(inv_scale) and inv_scale > 0.0:
+        scaled = [x * inv_scale for x in vals]
+    else:
+        scaled = [x / max_abs for x in vals]
+    norm = max_abs * math.sqrt(math.fsum(s * s for s in scaled))
+    if not math.isfinite(norm):
+        raise ValueError(f"{label}: L2 norm overflowed finite float range")
+    return norm
+
+
+def l2_norm(vec: Sequence[float], label: str = "l2_norm") -> float:
+    """Euclidean L2 norm (overflow-safe)."""
+    return safe_norm2(vec, label)
 
 
 def cosine_similarity(a: Sequence[float], b: Sequence[float], label: str = "cosine") -> float:
-    """Cosine similarity in [-1, 1], failing closed on zero-norm vectors."""
+    """Cosine similarity in [-1, 1], overflow-safe and failing closed on zero-norm vectors."""
     va = validate_finite_vector(a, f"{label}.a")
     vb = validate_finite_vector(b, f"{label}.b")
     if len(va) != len(vb):
         raise ValueError(f"{label}: length mismatch {len(va)} vs {len(vb)}")
-    na = math.sqrt(math.fsum(x * x for x in va))
-    nb = math.sqrt(math.fsum(y * y for y in vb))
+    na = safe_norm2(va, f"{label}.a")
+    nb = safe_norm2(vb, f"{label}.b")
     if na <= 0.0 or nb <= 0.0:
         raise ValueError(f"{label}: zero-norm vector (na={na}, nb={nb})")
-    raw = math.fsum(x * y for x, y in zip(va, vb)) / (na * nb)
+    raw = math.fsum((x / na) * (y / nb) for x, y in zip(va, vb))
     if raw > 1.0:
         return 1.0
     if raw < -1.0:
