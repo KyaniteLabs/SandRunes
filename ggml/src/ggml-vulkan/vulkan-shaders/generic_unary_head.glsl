@@ -17,11 +17,13 @@ layout (push_constant) uniform parameter
     uint ne1_012mp; uint ne1_01mp;  uint ne1_0mp;  uint ne1_Ls;
 } p;
 
+#if !defined(DATA_A_IQ1_M) && !defined(DATA_A_IQ1_S) && !defined(DATA_A_IQ2_XXS) && !defined(DATA_A_IQ2_XS) && !defined(DATA_A_IQ2_S) && !defined(DATA_A_IQ3_XXS) && !defined(DATA_A_IQ3_S) && !(defined(DATA_A_IQ4_XS) && !defined(IQ4_XS_SB2))
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
-#if defined(A_TYPE_PACKED16)
+#endif
+#if defined(A_TYPE_PACKED16) && !defined(DATA_A_IQ1_M)
 layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16[];};
 #endif
-#if defined(A_TYPE_PACKED32)
+#if defined(A_TYPE_PACKED32) && !(defined(DATA_A_IQ4_XS) && !defined(IQ4_XS_SB2))
 layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
 #endif
 
