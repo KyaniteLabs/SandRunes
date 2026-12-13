@@ -177,54 +177,393 @@ _CEGIS_TO_SPV_OP: dict[int, int] = {
 }
 _SPV_CEGIS_ALU_OPS = frozenset(_CEGIS_TO_SPV_OP.values())
 
+# Pure-stdlib exact symbolic Boolean-function equivalence evaluator for CEGIS targets.
+_MAX_SYM_SUPPORT = 12
+_BF_ZERO: tuple[tuple[int, ...], int] = ((), 0)
+_BF_ONE: tuple[tuple[int, ...], int] = ((), 1)
+
+
+class _SymSupportExceeded(Exception):
+    """Raised when a symbolic output bit exceeds the tractable variable support bound."""
+
+
+def _bf_reduce(vars_t: tuple[int, ...], tt: int) -> tuple[tuple[int, ...], int]:
+    for pos in range(len(vars_t) - 1, -1, -1):
+        stride = 1 << pos
+        period = stride << 1
+        n_chunks = 1 << (len(vars_t) - 1 - pos)
+        chunk_mask = (1 << stride) - 1
+        redundant = True
+        new_tt = 0
+        for c in range(n_chunks):
+            base = c * period
+            lo = (tt >> base) & chunk_mask
+            hi = (tt >> (base + stride)) & chunk_mask
+            if lo != hi:
+                redundant = False
+                break
+            new_tt |= lo << (c * stride)
+        if redundant:
+            vars_t = vars_t[:pos] + vars_t[pos + 1:]
+            tt = new_tt
+    return (vars_t, tt)
+
+
+def _bf_lift(bf: tuple[tuple[int, ...], int], target_vars: tuple[int, ...]) -> int:
+    src_vars, tt = bf
+    if src_vars == target_vars:
+        return tt
+    src_idx = 0
+    src_len = len(src_vars)
+    n_active = src_len
+    for pos, v in enumerate(target_vars):
+        if src_idx < src_len and src_vars[src_idx] == v:
+            src_idx += 1
+            continue
+        stride = 1 << pos
+        chunk_mask = (1 << stride) - 1
+        n_chunks = 1 << (n_active - pos)
+        expanded = 0
+        for c in range(n_chunks):
+            ch = (tt >> (c * stride)) & chunk_mask
+            expanded |= (ch | (ch << stride)) << (c * (stride << 1))
+        tt = expanded
+        n_active += 1
+    return tt
+
+
+def _bf_not(bf: tuple[tuple[int, ...], int]) -> tuple[tuple[int, ...], int]:
+    vars_t, tt = bf
+    mask = (1 << (1 << len(vars_t))) - 1
+    return (vars_t, tt ^ mask)
+
+
+def _bf_binop(
+    a: tuple[tuple[int, ...], int],
+    b: tuple[tuple[int, ...], int],
+    op_kind: str,
+) -> tuple[tuple[int, ...], int]:
+    if a == _BF_ZERO:
+        if op_kind == "and":
+            return _BF_ZERO
+        return b
+    if b == _BF_ZERO:
+        if op_kind == "and":
+            return _BF_ZERO
+        return a
+    if a == _BF_ONE:
+        if op_kind == "and":
+            return b
+        if op_kind == "or":
+            return _BF_ONE
+        return _bf_not(b)
+    if b == _BF_ONE:
+        if op_kind == "and":
+            return a
+        if op_kind == "or":
+            return _BF_ONE
+        return _bf_not(a)
+    if a[0] == b[0]:
+        merged = a[0]
+        ta, tb = a[1], b[1]
+    else:
+        merged = tuple(sorted(set(a[0]) | set(b[0])))
+        if len(merged) > _MAX_SYM_SUPPORT:
+            raise _SymSupportExceeded(
+                f"Symbolic bit support {len(merged)} > {_MAX_SYM_SUPPORT}"
+            )
+        ta = _bf_lift(a, merged)
+        tb = _bf_lift(b, merged)
+    if op_kind == "and":
+        res = ta & tb
+    elif op_kind == "or":
+        res = ta | tb
+    else:
+        res = ta ^ tb
+    return _bf_reduce(merged, res)
+
+
+def _bf_extract_cex(
+    a: tuple[tuple[int, ...], int],
+    b: tuple[tuple[int, ...], int],
+) -> int:
+    diff_vars, diff_tt = _bf_binop(a, b, "xor")
+    if diff_tt == 0:
+        return 0
+    low_bit = diff_tt & -diff_tt
+    idx = low_bit.bit_length() - 1
+    x = 0
+    for pos, v in enumerate(diff_vars):
+        if (idx >> pos) & 1:
+            x |= 1 << v
+    return x
+
+
+def _sym_add_vec(
+    a_vec: list[tuple[tuple[int, ...], int]],
+    b_vec: list[tuple[tuple[int, ...], int]],
+) -> list[tuple[tuple[int, ...], int]]:
+    out: list[tuple[tuple[int, ...], int]] = []
+    carry = _BF_ZERO
+    for j in range(32):
+        axb = _bf_binop(a_vec[j], b_vec[j], "xor")
+        out.append(_bf_binop(axb, carry, "xor"))
+        if j < 31:
+            ab = _bf_binop(a_vec[j], b_vec[j], "and")
+            c_ab = _bf_binop(carry, axb, "and")
+            carry = _bf_binop(ab, c_ab, "or")
+    return out
+
+
+def _sym_mul_imm_vec(
+    a_vec: list[tuple[tuple[int, ...], int]],
+    imm: int,
+) -> list[tuple[tuple[int, ...], int]]:
+    imm_u32 = imm & 0xFFFFFFFF
+    if imm_u32 == 0:
+        return [_BF_ZERO] * 32
+    acc: list[tuple[tuple[int, ...], int]] | None = None
+    for shift in range(32):
+        if (imm_u32 >> shift) & 1:
+            term = ([_BF_ZERO] * shift + a_vec)[:32]
+            if acc is None:
+                acc = term
+            else:
+                acc = _sym_add_vec(acc, term)
+    return acc if acc is not None else [_BF_ZERO] * 32
+
+
+def _eval_cegis_symbolic(
+    insns: list[dict[str, Any]],
+    zero_mask: int,
+) -> list[tuple[tuple[int, ...], int]]:
+    x_vec = [
+        _BF_ZERO if ((zero_mask >> i) & 1) else ((i,), 0b10)
+        for i in range(32)
+    ]
+    regs: list[list[tuple[tuple[int, ...], int]]] = [x_vec]
+    for ins in insns:
+        op = ins["op"]
+        a_vec = regs[ins["src1"]]
+        arg2 = ins["src2_or_imm"]
+        if op == _CEGIS_OP_AND_IMM:
+            out_vec = [
+                a_vec[j] if ((arg2 >> j) & 1) else _BF_ZERO
+                for j in range(32)
+            ]
+        elif op == _CEGIS_OP_OR_IMM:
+            out_vec = [
+                _BF_ONE if ((arg2 >> j) & 1) else a_vec[j]
+                for j in range(32)
+            ]
+        elif op == _CEGIS_OP_XOR_IMM:
+            out_vec = [
+                _bf_not(a_vec[j]) if ((arg2 >> j) & 1) else a_vec[j]
+                for j in range(32)
+            ]
+        elif op == _CEGIS_OP_SHL_IMM:
+            s = arg2 & 31
+            out_vec = ([_BF_ZERO] * s + a_vec)[:32]
+        elif op == _CEGIS_OP_LSHR_IMM:
+            s = arg2 & 31
+            out_vec = (a_vec[s:] + [_BF_ZERO] * s)[:32]
+        elif op == _CEGIS_OP_ADD_IMM:
+            imm_vec = [_BF_ONE if ((arg2 >> j) & 1) else _BF_ZERO for j in range(32)]
+            out_vec = _sym_add_vec(a_vec, imm_vec)
+        elif op == _CEGIS_OP_MUL_IMM:
+            out_vec = _sym_mul_imm_vec(a_vec, arg2)
+        else:
+            b_vec = regs[arg2]
+            op_kind = "or" if op == _CEGIS_OP_OR_REG else ("and" if op == _CEGIS_OP_AND_REG else "xor")
+            out_vec = [_bf_binop(a_vec[j], b_vec[j], op_kind) for j in range(32)]
+        regs.append(out_vec)
+    return regs[-1]
+
+
+def _const_byte_sym(val: int) -> list[tuple[tuple[int, ...], int]]:
+    return [_BF_ONE if ((val >> j) & 1) else _BF_ZERO for j in range(8)]
+
+
+def _build_q8_spec_sym(exp_byte: int) -> list[tuple[tuple[int, ...], int]]:
+    exp_bits = _const_byte_sym(exp_byte)
+    return (
+        [((j,), 0b10) for j in range(7)]
+        + [((7,), 0b01)]
+        + exp_bits
+        + [((8 + j,), 0b10) for j in range(7)]
+        + [((15,), 0b01)]
+        + exp_bits
+    )
+
+
+def _build_q4k_mm_q23_spec_sym() -> list[tuple[tuple[int, ...], int]]:
+    exp_bits = _const_byte_sym(0x64)
+    return (
+        [((16 + j,), 0b10) for j in range(6)]
+        + [_BF_ZERO, _BF_ZERO]
+        + exp_bits
+        + [((24 + j,), 0b10) for j in range(6)]
+        + [_BF_ZERO, _BF_ZERO]
+        + exp_bits
+    )
+
+
+def _build_q5_qh_scatter_spec_sym() -> list[tuple[tuple[int, ...], int]]:
+    vec = [_BF_ZERO] * 32
+    vec[4] = ((0,), 0b10)
+    vec[12] = ((1,), 0b10)
+    vec[20] = ((2,), 0b10)
+    vec[28] = ((3,), 0b10)
+    return vec
+
+
+def _build_q1_sign_pair_spec_sym() -> list[tuple[tuple[int, ...], int]]:
+    vec = [_BF_ZERO] * 32
+    for base, bit_idx in ((0, 0), (16, 1)):
+        for k in range(10, 14):
+            vec[base + k] = _BF_ONE
+        vec[base + 15] = ((bit_idx,), 0b01)
+    return vec
+
+
+def _verify_cegis_symbolic_equiv(
+    target_name: str,
+    spec_oracle: dict[str, Any],
+    insns: list[dict[str, Any]],
+    bias_bv16: int | None,
+    failures: list[RejectionDetail],
+) -> None:
+    """Prove exact bit-vector equivalence across the full legal domain or fail closed."""
+    zero_mask = int(spec_oracle["zero_mask"])
+    try:
+        out_vec = _eval_cegis_symbolic(insns, zero_mask)
+    except _SymSupportExceeded as exc:
+        failures.append(RejectionDetail(
+            code="ERR_CEGIS_EQUIV_UNPROVEN",
+            message=f"Symbolic equivalence unproven for {target_name!r}: {exc}",
+            witness_index={"section": "witnesses", "field": "cegis_witness.instructions"},
+        ))
+        return
+
+    if spec_oracle["kind"] == "u32":
+        spec_vec = spec_oracle["sym_spec"]()
+        for j in range(32):
+            if out_vec[j] != spec_vec[j]:
+                cex_x = _bf_extract_cex(out_vec[j], spec_vec[j])
+                got_u32 = _eval_cegis_concrete(insns, cex_x)
+                oracle_u32 = spec_oracle["spec"](cex_x) & 0xFFFFFFFF
+                failures.append(RejectionDetail(
+                    code="ERR_CEGIS_SPEC_MISMATCH",
+                    message=(
+                        f"Symbolic bit {j} mismatch for {target_name!r} at "
+                        f"x=0x{cex_x:08x}: program=0x{got_u32:08x}, oracle=0x{oracle_u32:08x}"
+                    ),
+                    witness_index={"section": "witnesses", "field": "cegis_witness.instructions"},
+                ))
+                return
+        return
+
+    # fp16_pair (`q4_k_hi_nibble_fp16`): prove non-nibble input independence + exhaustive 4-bit nibbles
+    if bias_bv16 is None:
+        failures.append(RejectionDetail(
+            code="ERR_CEGIS_SPEC_MISMATCH",
+            message=f"Spec {target_name!r} requires bias_bv16",
+            witness_index={"section": "witnesses", "field": "cegis_witness.bias_bv16"},
+        ))
+        return
+
+    lo_allowed = frozenset({4, 5, 6, 7})
+    hi_allowed = frozenset({20, 21, 22, 23})
+    for lane_name, bit_range, allowed_vars in (
+        ("lo16", range(0, 16), lo_allowed),
+        ("hi16", range(16, 32), hi_allowed),
+    ):
+        for j in bit_range:
+            leaked = sorted(set(out_vec[j][0]) - allowed_vars)
+            if leaked:
+                cex_x = 1 << leaked[0]
+                failures.append(RejectionDetail(
+                    code="ERR_CEGIS_SPEC_MISMATCH",
+                    message=(
+                        f"Symbolic support leak in {target_name!r} {lane_name} bit {j}: "
+                        f"non-nibble input bit {leaked[0]} affects output (cex x=0x{cex_x:08x})"
+                    ),
+                    witness_index={"section": "witnesses", "field": "cegis_witness.instructions"},
+                ))
+                return
+
+    for nib in range(16):
+        probe_x = (nib << 4) | (nib << 20)
+        got_u32 = _eval_cegis_concrete(insns, probe_x)
+        got_lo = _fp16_add_bv16(got_u32 & 0xFFFF, bias_bv16)
+        got_hi = _fp16_add_bv16((got_u32 >> 16) & 0xFFFF, bias_bv16)
+        oracle_lo, oracle_hi = spec_oracle["spec"](probe_x)
+        if (got_lo, got_hi) != (oracle_lo, oracle_hi):
+            failures.append(RejectionDetail(
+                code="ERR_CEGIS_SPEC_MISMATCH",
+                message=(
+                    f"Exhaustive nibble check failed {target_name!r} at "
+                    f"x=0x{probe_x:08x}: got ({got_lo:#x},{got_hi:#x}), "
+                    f"oracle ({oracle_lo:#x},{oracle_hi:#x})"
+                ),
+                witness_index={"section": "witnesses", "field": "cegis_witness.instructions"},
+            ))
+            return
+
+
 _CEGIS_SPEC_ORACLES: dict[str, dict[str, Any]] = {
     "q8_0_matvec_unpack": {
         "kind": "u32",
+        "zero_mask": 0xFFFF0000,
         "precond": lambda x: (x & 0xFFFF0000) == 0,
         "spec": lambda x: (
             (((0x48 << 8) | (((x >> 8) & 0xFF) ^ 0x80)) << 16)
             | ((0x48 << 8) | ((x & 0xFF) ^ 0x80))
         ),
-        "probes": (0x0000, 0x0001, 0x007F, 0x0080, 0x00FF, 0x0100, 0x7F80, 0x8000, 0xFF01, 0xFFFF, 0x1234, 0xA55A),
+        "sym_spec": lambda: _build_q8_spec_sym(0x48),
     },
     "q8_0_mm_unpack": {
         "kind": "u32",
+        "zero_mask": 0xFFFF0000,
         "precond": lambda x: (x & 0xFFFF0000) == 0,
         "spec": lambda x: (
             (((0x64 << 8) | (((x >> 8) & 0xFF) ^ 0x80)) << 16)
             | ((0x64 << 8) | ((x & 0xFF) ^ 0x80))
         ),
-        "probes": (0x0000, 0x0001, 0x007F, 0x0080, 0x00FF, 0x0100, 0x7F80, 0x8000, 0xFF01, 0xFFFF, 0xABCD, 0x5A3C),
+        "sym_spec": lambda: _build_q8_spec_sym(0x64),
     },
     "q4_k_hi_nibble_fp16": {
         "kind": "fp16_pair",
+        "zero_mask": 0,
         "precond": lambda _x: True,
         "spec": lambda x: (
             struct.unpack("<H", struct.pack("<e", float((x >> 4) & 0xF)))[0],
             struct.unpack("<H", struct.pack("<e", float((x >> 20) & 0xF)))[0],
         ),
-        "probes": (0x00000000, 0x00000010, 0x000000F0, 0x00100000, 0x00F000F0, 0x005000A0, 0xFFF0FFF0, 0x12345678, 0x87654321, 0x00E00030),
     },
     "q4_k_mm_q23_pair": {
         "kind": "u32",
+        "zero_mask": 0xC0C0C0C0,
         "precond": lambda x: (x & 0xC0C0C0C0) == 0,
         "spec": lambda x: (
             (((0x64 << 8) | ((x >> 24) & 0xFF)) << 16)
             | ((0x64 << 8) | ((x >> 16) & 0xFF))
         ),
-        "probes": (0x00000000, 0x00010000, 0x01000000, 0x3F003F00, 0x003F003F, 0x3F3F3F3F, 0x152A0000, 0x22113300, 0x01020304, 0x3A15250A),
+        "sym_spec": _build_q4k_mm_q23_spec_sym,
     },
     "q5_0_qh_scatter": {
         "kind": "u32",
+        "zero_mask": 0,
         "precond": lambda _x: True,
         "spec": lambda x: ((x & 1) << 4) | ((x & 2) << 11) | ((x & 4) << 18) | ((x & 8) << 25),
-        "probes": tuple(range(16)) + (0xFFFFFFF0, 0xFFFFFFF5, 0xFFFFFFFF),
+        "sym_spec": _build_q5_qh_scatter_spec_sym,
     },
     "q1_0_sign_pair_branchless": {
         "kind": "u32",
+        "zero_mask": 0,
         "precond": lambda _x: True,
         "spec": lambda x: ((0x3C00 if (x & 2) else 0xBC00) << 16) | (0x3C00 if (x & 1) else 0xBC00),
-        "probes": (0, 1, 2, 3, 4, 5, 6, 7, 0xFFFC, 0xFFFFFFFD, 0xFFFFFFFE, 0xFFFFFFFF),
+        "sym_spec": _build_q1_sign_pair_spec_sym,
     },
 }
 
@@ -1656,43 +1995,7 @@ def _verify_cegis_witness(
             ))
 
     if spec_oracle is not None:
-        if spec_oracle["kind"] == "fp16_pair" and bias_bv16 is None:
-            failures.append(RejectionDetail(
-                code="ERR_CEGIS_SPEC_MISMATCH",
-                message=f"Spec {target_name!r} requires bias_bv16",
-                witness_index={"section": "witnesses", "field": "cegis_witness.bias_bv16"},
-            ))
-        else:
-            for probe_x in spec_oracle["probes"]:
-                if not spec_oracle["precond"](probe_x):
-                    continue
-                got_u32 = _eval_cegis_concrete(insns, probe_x)
-                if spec_oracle["kind"] == "u32":
-                    oracle_u32 = spec_oracle["spec"](probe_x) & 0xFFFFFFFF
-                    if got_u32 != oracle_u32:
-                        failures.append(RejectionDetail(
-                            code="ERR_CEGIS_SPEC_MISMATCH",
-                            message=(
-                                f"CEGIS canonical probe 0x{probe_x:08x} failed {target_name!r}: "
-                                f"got 0x{got_u32:08x}, oracle 0x{oracle_u32:08x}"
-                            ),
-                            witness_index={"section": "witnesses", "field": "cegis_witness.instructions"},
-                        ))
-                        break
-                elif bias_bv16 is not None:
-                    got_lo = _fp16_add_bv16(got_u32 & 0xFFFF, bias_bv16)
-                    got_hi = _fp16_add_bv16((got_u32 >> 16) & 0xFFFF, bias_bv16)
-                    oracle_lo, oracle_hi = spec_oracle["spec"](probe_x)
-                    if (got_lo, got_hi) != (oracle_lo, oracle_hi):
-                        failures.append(RejectionDetail(
-                            code="ERR_CEGIS_SPEC_MISMATCH",
-                            message=(
-                                f"CEGIS FP16 canonical probe 0x{probe_x:08x} failed {target_name!r}: "
-                                f"got ({got_lo:#x},{got_hi:#x}), oracle ({oracle_lo:#x},{oracle_hi:#x})"
-                            ),
-                            witness_index={"section": "witnesses", "field": "cegis_witness.instructions"},
-                        ))
-                        break
+        _verify_cegis_symbolic_equiv(target_name, spec_oracle, insns, bias_bv16, failures)
 
     if bindings is not None and bindings.candidate_spv_bytes is not None:
         _verify_cegis_against_spv(insns, bindings.candidate_spv_bytes, failures)

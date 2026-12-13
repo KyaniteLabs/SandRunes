@@ -1332,6 +1332,170 @@ class TestCertificateChecker(unittest.TestCase):
         self.assertFalse(v_swapped.ok)
         self.assertIn("ERR_CEGIS_SPV_MISMATCH", v_swapped.rejection_codes)
 
+        # 4. Exact Astra Pass #2 P1-1 attack: q4_k_hi_nibble_fp16 final AND imm
+        # mutated by 0x2 / 0x20000 / 0x20002 with matching vectors AND regenerated SPIR-V!
+        q4_target = next(t for t in cegis.build_cegis_targets() if t.name == "q4_k_hi_nibble_fp16")
+        real_q4_insns = [
+            cegis.SynthInsn(cegis.OP_OR_IMM, 0, 0xF7007D09),
+            cegis.SynthInsn(cegis.OP_AND_IMM, 1, 0x54F054F0),
+        ]
+        real_q4_res = cegis.CegisResult(
+            name=q4_target.name,
+            description=q4_target.description,
+            shader_ref=q4_target.shader_ref,
+            cost_model=q4_target.cost_model,
+            proven=True,
+            minimal_unsat_len=1,
+            synthesized_len=2,
+            instructions=real_q4_insns,
+            glsl_expr="",
+            bias_fp16=-64.0,
+            bias_bv16=0xD400,
+            baseline_glsl_expr=q4_target.baseline_glsl_expr,
+            baseline_bias_expr=q4_target.baseline_bias_expr,
+            cegis_iters=1,
+            counterexamples=[],
+            synth_elapsed_ms=10.0,
+        )
+        valid_q4_cert, valid_q4_bind = _build_cegis_control(real_q4_res, q4_target)
+        self.assertTrue(verify_certificate(valid_q4_cert, bindings=valid_q4_bind).ok)
+        self.assertTrue(verify_certificate(valid_q4_cert, bindings=None).ok)
+
+        for leak_mask in (0x2, 0x20000, 0x20002):
+            with self.subTest(q4k_leak_mask=hex(leak_mask)):
+                bad_cert = copy.deepcopy(valid_q4_cert)
+                bad_cert["witnesses"]["cegis_witness"]["instructions"][1]["src2_or_imm"] = (
+                    0x54F054F0 | leak_mask
+                )
+                # All 6 seed vectors still evaluate cleanly, yet symbolic equiv rejects!
+                v_orig = verify_certificate(bad_cert, bindings=valid_q4_bind)
+                self.assertFalse(v_orig.ok)
+                self.assertIn("ERR_CEGIS_SPEC_MISMATCH", v_orig.rejection_codes)
+                self.assertIn("ERR_CEGIS_SPV_MISMATCH", v_orig.rejection_codes)
+
+                v_none = verify_certificate(bad_cert, bindings=None)
+                self.assertFalse(v_none.ok)
+                self.assertIn("ERR_CEGIS_SPEC_MISMATCH", v_none.rejection_codes)
+
+                bad_insns = [
+                    cegis.SynthInsn(cegis.OP_OR_IMM, 0, 0xF7007D09),
+                    cegis.SynthInsn(cegis.OP_AND_IMM, 1, 0x54F054F0 | leak_mask),
+                ]
+                regen_spv = _build_minimal_cegis_spv(bad_insns, q4_target.seed_examples[0], name="main")
+                regen_sha = hashlib.sha256(regen_spv).hexdigest()
+                bad_cert_regen = copy.deepcopy(bad_cert)
+                bad_cert_regen["artifacts"]["candidate_spv_sha256"] = regen_sha
+                bad_cert_regen["artifacts"]["candidate_spv_size_bytes"] = len(regen_spv)
+                regen_bind = ArtifactBindings(
+                    spec_id=valid_q4_bind.spec_id,
+                    target_profile=valid_q4_bind.target_profile,
+                    candidate_spv_sha256=regen_sha,
+                    baseline_spv_sha256=valid_q4_bind.baseline_spv_sha256,
+                    canonical_spec_sha256=valid_q4_bind.canonical_spec_sha256,
+                    candidate_spv_bytes=regen_spv,
+                    baseline_spv_bytes=valid_q4_bind.baseline_spv_bytes,
+                    canonical_spec_bytes=valid_q4_bind.canonical_spec_bytes,
+                )
+                v_regen = verify_certificate(bad_cert_regen, bindings=regen_bind)
+                self.assertFalse(v_regen.ok)
+                self.assertIn("ERR_CEGIS_SPEC_MISMATCH", v_regen.rejection_codes)
+
+        # 5. MUL_IMM target (`q5_0_qh_scatter`): valid accepted, 1-bit mask leak & high-support fail closed
+        q5_target = next(t for t in cegis.build_cegis_targets() if t.name == "q5_0_qh_scatter")
+        real_q5_insns = [
+            cegis.SynthInsn(cegis.OP_AND_IMM, 0, 0xF),
+            cegis.SynthInsn(cegis.OP_MUL_IMM, 1, 0x02040810),
+            cegis.SynthInsn(cegis.OP_AND_IMM, 2, 0xB0931417),
+        ]
+        real_q5_res = cegis.CegisResult(
+            name=q5_target.name,
+            description=q5_target.description,
+            shader_ref=q5_target.shader_ref,
+            cost_model=q5_target.cost_model,
+            proven=True,
+            minimal_unsat_len=2,
+            synthesized_len=3,
+            instructions=real_q5_insns,
+            glsl_expr="",
+            bias_fp16=None,
+            bias_bv16=None,
+            baseline_glsl_expr=q5_target.baseline_glsl_expr,
+            baseline_bias_expr=None,
+            cegis_iters=1,
+            counterexamples=[],
+            synth_elapsed_ms=10.0,
+        )
+        valid_q5_cert, valid_q5_bind = _build_cegis_control(real_q5_res, q5_target)
+        self.assertTrue(verify_certificate(valid_q5_cert, bindings=valid_q5_bind).ok)
+
+        # 1-bit mask leak (0x1f leaks input bit 4) rejected even with matching regenerated SPIR-V
+        q5_leak_cert = copy.deepcopy(valid_q5_cert)
+        q5_leak_insns = [
+            cegis.SynthInsn(cegis.OP_AND_IMM, 0, 0x1F),
+            cegis.SynthInsn(cegis.OP_MUL_IMM, 1, 0x02040810),
+            cegis.SynthInsn(cegis.OP_AND_IMM, 2, 0xB0931417),
+        ]
+        q5_leak_cw = q5_leak_cert["witnesses"]["cegis_witness"]
+        q5_leak_cw["instructions"] = [
+            {"op": i.op, "src1": i.src1, "src2_or_imm": i.src2_or_imm}
+            for i in q5_leak_insns
+        ]
+        q5_leak_cw["test_vectors"] = [
+            {"x": tv["x"], "expected_u32": cegis._eval_prog_concrete(q5_leak_insns, tv["x"])}
+            for tv in q5_leak_cw["test_vectors"]
+        ]
+        q5_leak_spv = _build_minimal_cegis_spv(q5_leak_insns, q5_target.seed_examples[0], name="main")
+        q5_leak_sha = hashlib.sha256(q5_leak_spv).hexdigest()
+        q5_leak_cert["artifacts"]["candidate_spv_sha256"] = q5_leak_sha
+        q5_leak_cert["artifacts"]["candidate_spv_size_bytes"] = len(q5_leak_spv)
+        q5_leak_bind = ArtifactBindings(
+            spec_id=valid_q5_bind.spec_id,
+            target_profile=valid_q5_bind.target_profile,
+            candidate_spv_sha256=q5_leak_sha,
+            baseline_spv_sha256=valid_q5_bind.baseline_spv_sha256,
+            canonical_spec_sha256=valid_q5_bind.canonical_spec_sha256,
+            candidate_spv_bytes=q5_leak_spv,
+            baseline_spv_bytes=valid_q5_bind.baseline_spv_bytes,
+            canonical_spec_bytes=valid_q5_bind.canonical_spec_bytes,
+        )
+        v_q5_leak = verify_certificate(q5_leak_cert, bindings=q5_leak_bind)
+        self.assertFalse(v_q5_leak.ok)
+        self.assertIn("ERR_CEGIS_SPEC_MISMATCH", v_q5_leak.rejection_codes)
+
+        # High-fan-in unmasked MUL_IMM exceeds _MAX_SYM_SUPPORT -> ERR_CEGIS_EQUIV_UNPROVEN
+        high_fanin_cert = copy.deepcopy(valid_q5_cert)
+        high_fanin_insns = [
+            cegis.SynthInsn(cegis.OP_OR_IMM, 0, 0x0),
+            cegis.SynthInsn(cegis.OP_MUL_IMM, 1, 0x1FFFFFFF),
+            cegis.SynthInsn(cegis.OP_AND_IMM, 2, 0xFFFFFFFF),
+        ]
+        hf_cw = high_fanin_cert["witnesses"]["cegis_witness"]
+        hf_cw["instructions"] = [
+            {"op": i.op, "src1": i.src1, "src2_or_imm": i.src2_or_imm}
+            for i in high_fanin_insns
+        ]
+        hf_cw["test_vectors"] = [
+            {"x": tv["x"], "expected_u32": cegis._eval_prog_concrete(high_fanin_insns, tv["x"])}
+            for tv in hf_cw["test_vectors"]
+        ]
+        hf_spv = _build_minimal_cegis_spv(high_fanin_insns, q5_target.seed_examples[0], name="main")
+        hf_sha = hashlib.sha256(hf_spv).hexdigest()
+        high_fanin_cert["artifacts"]["candidate_spv_sha256"] = hf_sha
+        high_fanin_cert["artifacts"]["candidate_spv_size_bytes"] = len(hf_spv)
+        hf_bind = ArtifactBindings(
+            spec_id=valid_q5_bind.spec_id,
+            target_profile=valid_q5_bind.target_profile,
+            candidate_spv_sha256=hf_sha,
+            baseline_spv_sha256=valid_q5_bind.baseline_spv_sha256,
+            canonical_spec_sha256=valid_q5_bind.canonical_spec_sha256,
+            candidate_spv_bytes=hf_spv,
+            baseline_spv_bytes=valid_q5_bind.baseline_spv_bytes,
+            canonical_spec_bytes=valid_q5_bind.canonical_spec_bytes,
+        )
+        v_hf = verify_certificate(high_fanin_cert, bindings=hf_bind)
+        self.assertFalse(v_hf.ok)
+        self.assertIn("ERR_CEGIS_EQUIV_UNPROVEN", v_hf.rejection_codes)
+
 
 def run_falsification_report() -> None:
     controls, search_ms = _generate_valid_controls()

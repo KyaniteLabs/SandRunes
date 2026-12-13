@@ -1181,6 +1181,12 @@ def _check_memory_event_properties(
             )
 
     if kclass == "mul_mm_tail":
+        def _strict_int(v: Any) -> bool:
+            return type(v) is int
+
+        def _pos_int(v: Any) -> bool:
+            return type(v) is int and v > 0
+
         needs_tail_meta = (ev.space == "storage") or (ev.space == "shared" and ev.op == "store")
         if ev.logical_coords is None:
             if needs_tail_meta:
@@ -1222,56 +1228,130 @@ def _check_memory_event_properties(
             )
             return
 
-        has_col_pair = "loadc_b" in lc and "l" in lc
-        has_partial_loadc = ("loadc_b" in lc) != ("l" in lc)
-        has_any_tail_key = (
-            has_col_pair
-            or ("col_b" in lc)
-            or ("dst_col_b" in lc)
-            or ("k_local" in lc)
-            or ("global_n" in lc)
-            or ("global_k" in lc)
-            or ("global_m" in lc)
+        recognized_keys = (
+            "loadc_b",
+            "l",
+            "col_b",
+            "dst_col_b",
+            "dst_row_a",
+            "loadr_a",
+            "k_local",
+            "global_n",
+            "global_k",
+            "global_m",
         )
-        if has_partial_loadc or (needs_tail_meta and not has_any_tail_key):
-            issues.append(
-                EventIssue(
-                    code="MISSING_PROOF_METADATA",
-                    verdict_impact="unsupported",
-                    workgroup_id=ev.workgroup_id,
-                    subgroup_id=ev.subgroup_id,
-                    lane_id=ev.lane_id,
-                    byte_offset=ev.byte_offset,
-                    access_bytes=ev.access_bytes,
-                    bound_bytes=bound_bytes,
-                    binding_or_region=target_label,
-                    barrier_phase=ev.barrier_phase,
-                    source_location=ev.source_loc,
-                    message="mul_mm_tail event missing proof-critical coordinate metadata",
-                )
-            )
-            if not has_any_tail_key:
-                return
+        missing_items: list[str] = []
+        for k in recognized_keys:
+            if k in lc and not _strict_int(lc[k]):
+                missing_items.append(f"invalid_coord_type:{k}")
 
+        has_col_pair = (
+            "loadc_b" in lc
+            and "l" in lc
+            and _strict_int(lc["loadc_b"])
+            and _strict_int(lc["l"])
+        )
+        if ("loadc_b" in lc) != ("l" in lc):
+            missing_items.append("incomplete_loadc_b_l_pair")
+
+        bm = params.get("BM")
         bn = params.get("BN")
         bk = params.get("BK")
         n_dim = params.get("N")
         k_dim = params.get("K")
         m_dim = params.get("M")
 
-        missing_params: list[str] = []
-        if has_col_pair or ("col_b" in lc) or ("dst_col_b" in lc):
-            if bn is None:
-                missing_params.append("BN")
-        if "k_local" in lc and bk is None:
-            missing_params.append("BK")
-        if "global_n" in lc and n_dim is None:
-            missing_params.append("N")
-        if "global_k" in lc and k_dim is None:
-            missing_params.append("K")
-        if "global_m" in lc and m_dim is None:
-            missing_params.append("M")
-        if missing_params:
+        if ev.space == "shared" and ev.op == "store":
+            is_a_tile = (
+                (region_obj is not None and region_obj.name == "buf_a")
+                or ("dst_row_a" in lc)
+                or ("loadr_a" in lc)
+            )
+            if is_a_tile:
+                if not (
+                    ("dst_row_a" in lc and _strict_int(lc["dst_row_a"]))
+                    or ("loadr_a" in lc and _strict_int(lc["loadr_a"]))
+                ):
+                    missing_items.append("dst_row_a|loadr_a")
+                if not _pos_int(bm):
+                    missing_items.append("param:BM")
+            else:
+                if not (
+                    has_col_pair
+                    or ("col_b" in lc and _strict_int(lc["col_b"]))
+                    or ("dst_col_b" in lc and _strict_int(lc["dst_col_b"]))
+                ):
+                    missing_items.append("loadc_b+l|col_b|dst_col_b")
+                if not _pos_int(bn):
+                    missing_items.append("param:BN")
+            if not ("k_local" in lc and _strict_int(lc["k_local"])):
+                missing_items.append("k_local")
+            if not _pos_int(bk):
+                missing_items.append("param:BK")
+
+        elif ev.space == "storage" and ev.op == "load":
+            is_a_load = (
+                (binding_obj is not None and binding_obj.view_name.startswith("data_a"))
+                or ev.binding == 0
+                or "global_m" in lc
+            )
+            if is_a_load:
+                if not ("global_m" in lc and _strict_int(lc["global_m"])):
+                    missing_items.append("global_m")
+                if not _pos_int(m_dim):
+                    missing_items.append("param:M")
+                if not ("global_k" in lc and _strict_int(lc["global_k"])):
+                    missing_items.append("global_k")
+                if not _pos_int(k_dim):
+                    missing_items.append("param:K")
+                if not ("k_local" in lc and _strict_int(lc["k_local"])):
+                    missing_items.append("k_local")
+                if not _pos_int(bk):
+                    missing_items.append("param:BK")
+            else:
+                if not (has_col_pair or ("col_b" in lc and _strict_int(lc["col_b"]))):
+                    missing_items.append("loadc_b+l|col_b")
+                if not _pos_int(bn):
+                    missing_items.append("param:BN")
+                if not ("k_local" in lc and _strict_int(lc["k_local"])):
+                    missing_items.append("k_local")
+                if not _pos_int(bk):
+                    missing_items.append("param:BK")
+                if not ("global_n" in lc and _strict_int(lc["global_n"])):
+                    missing_items.append("global_n")
+                if not _pos_int(n_dim):
+                    missing_items.append("param:N")
+                if not ("global_k" in lc and _strict_int(lc["global_k"])):
+                    missing_items.append("global_k")
+                if not _pos_int(k_dim):
+                    missing_items.append("param:K")
+
+        elif ev.space == "storage" and ev.op == "store":
+            if not ("global_m" in lc and _strict_int(lc["global_m"])):
+                missing_items.append("global_m")
+            if not _pos_int(m_dim):
+                missing_items.append("param:M")
+            if not ("global_n" in lc and _strict_int(lc["global_n"])):
+                missing_items.append("global_n")
+            if not _pos_int(n_dim):
+                missing_items.append("param:N")
+
+        # Also fail closed if any present optional tail coord lacks a positive int dim param.
+        if (has_col_pair or "col_b" in lc or "dst_col_b" in lc) and not _pos_int(bn):
+            missing_items.append("param:BN")
+        if ("dst_row_a" in lc or "loadr_a" in lc) and not _pos_int(bm):
+            missing_items.append("param:BM")
+        if "k_local" in lc and not _pos_int(bk):
+            missing_items.append("param:BK")
+        if "global_n" in lc and not _pos_int(n_dim):
+            missing_items.append("param:N")
+        if "global_k" in lc and not _pos_int(k_dim):
+            missing_items.append("param:K")
+        if "global_m" in lc and not _pos_int(m_dim):
+            missing_items.append("param:M")
+
+        if missing_items:
+            dedup_missing = list(dict.fromkeys(missing_items))
             issues.append(
                 EventIssue(
                     code="MISSING_PROOF_METADATA",
@@ -1285,11 +1365,11 @@ def _check_memory_event_properties(
                     binding_or_region=target_label,
                     barrier_phase=ev.barrier_phase,
                     source_location=ev.source_loc,
-                    message=f"mul_mm_tail missing required dim params {','.join(missing_params)}",
+                    message=f"mul_mm_tail missing proof-critical metadata: {','.join(dedup_missing)}",
                 )
             )
 
-        if has_col_pair and bn is not None:
+        if has_col_pair and _pos_int(bn):
             col = lc["loadc_b"] + lc["l"]
             if col < 0 or col >= int(bn):
                 issues.append(
@@ -1308,7 +1388,7 @@ def _check_memory_event_properties(
                         message=f"loadc_b + l = {col} violates 0 <= loadc_b + l < BN ({int(bn)})",
                     )
                 )
-        elif "col_b" in lc and bn is not None:
+        elif "col_b" in lc and _strict_int(lc["col_b"]) and _pos_int(bn):
             col = lc["col_b"]
             if col < 0 or col >= int(bn):
                 issues.append(
@@ -1328,7 +1408,7 @@ def _check_memory_event_properties(
                     )
                 )
 
-        if "dst_col_b" in lc and bn is not None:
+        if "dst_col_b" in lc and _strict_int(lc["dst_col_b"]) and _pos_int(bn):
             if lc["dst_col_b"] < 0 or lc["dst_col_b"] >= int(bn):
                 issues.append(
                     EventIssue(
@@ -1347,7 +1427,27 @@ def _check_memory_event_properties(
                     )
                 )
 
-        if "k_local" in lc and bk is not None:
+        for row_key in ("dst_row_a", "loadr_a"):
+            if row_key in lc and _strict_int(lc[row_key]) and _pos_int(bm):
+                if lc[row_key] < 0 or lc[row_key] >= int(bm):
+                    issues.append(
+                        EventIssue(
+                            code="MUL_MM_SHMEM_TAIL_OOB",
+                            verdict_impact="failed",
+                            workgroup_id=ev.workgroup_id,
+                            subgroup_id=ev.subgroup_id,
+                            lane_id=ev.lane_id,
+                            byte_offset=ev.byte_offset,
+                            access_bytes=ev.access_bytes,
+                            bound_bytes=bound_bytes,
+                            binding_or_region=target_label,
+                            barrier_phase=ev.barrier_phase,
+                            source_location=ev.source_loc,
+                            message=f"{row_key} = {lc[row_key]} out of [0, BM={int(bm)})",
+                        )
+                    )
+
+        if "k_local" in lc and _strict_int(lc["k_local"]) and _pos_int(bk):
             if lc["k_local"] < 0 or lc["k_local"] >= int(bk):
                 issues.append(
                     EventIssue(
@@ -1366,7 +1466,7 @@ def _check_memory_event_properties(
                     )
                 )
 
-        if "global_n" in lc and n_dim is not None and (lc["global_n"] < 0 or lc["global_n"] >= int(n_dim)):
+        if "global_n" in lc and _strict_int(lc["global_n"]) and _pos_int(n_dim) and (lc["global_n"] < 0 or lc["global_n"] >= int(n_dim)):
             issues.append(
                 EventIssue(
                     code="MUL_MM_GLOBAL_TAIL_OOB",
@@ -1383,7 +1483,7 @@ def _check_memory_event_properties(
                     message=f"global_n = {lc['global_n']} out of [0, N={int(n_dim)})",
                 )
             )
-        if "global_k" in lc and k_dim is not None and (lc["global_k"] < 0 or lc["global_k"] >= int(k_dim)):
+        if "global_k" in lc and _strict_int(lc["global_k"]) and _pos_int(k_dim) and (lc["global_k"] < 0 or lc["global_k"] >= int(k_dim)):
             issues.append(
                 EventIssue(
                     code="MUL_MM_GLOBAL_TAIL_OOB",
@@ -1400,7 +1500,7 @@ def _check_memory_event_properties(
                     message=f"global_k = {lc['global_k']} out of [0, K={int(k_dim)})",
                 )
             )
-        if "global_m" in lc and m_dim is not None and (lc["global_m"] < 0 or lc["global_m"] >= int(m_dim)):
+        if "global_m" in lc and _strict_int(lc["global_m"]) and _pos_int(m_dim) and (lc["global_m"] < 0 or lc["global_m"] >= int(m_dim)):
             issues.append(
                 EventIssue(
                     code="MUL_MM_GLOBAL_TAIL_OOB",

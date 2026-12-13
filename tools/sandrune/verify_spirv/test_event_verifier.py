@@ -225,7 +225,7 @@ def build_valid_traces() -> dict[str, KernelTrace]:
         shared_regions=[SharedMemRegion("buf_b_rm", 0, 64 * 128 * 2, elem_align=2)],
         params={"BM": 128, "BN": 128, "BK": 64, "N": 100, "K": 64, "M": 128},
         events=[
-            _mem("load", "storage", 99 * 4, 4, 4, 507, lane=3, binding=1, view_name="data_b", logical_coords={"loadc_b": 96, "l": 3, "global_n": 99, "k_local": 0}),
+            _mem("load", "storage", 99 * 4, 4, 4, 507, lane=3, binding=1, view_name="data_b", logical_coords={"loadc_b": 96, "l": 3, "global_n": 99, "global_k": 0, "k_local": 0}),
             _mem("store", "shared", 99 * 2, 2, 2, 507, lane=3, region_name="buf_b_rm", logical_coords={"loadc_b": 96, "l": 3, "dst_col_b": 99, "k_local": 0}, owner_lane_id=3),
             # Tail lane >= N or >= BN predicated off
             _mem("store", "shared", 128 * 2, 2, 2, 507, lane=31, region_name="buf_b_rm", predicate=False, logical_coords={"loadc_b": 128, "l": 0}),
@@ -842,12 +842,100 @@ class EventVerifierFalsificationTests(unittest.TestCase):
                 _mem("load", "storage", 0, 4, 4, 507, lane=0, binding=1, view_name="data_b", logical_coords=None),
             ],
         )
+        # Case 5: Exact Astra Pass #2 P1-3 bypass #1 -- shared store preserving ONLY k_local=0
+        shared_store_only_k_local = KernelTrace(
+            launch=base.launch,
+            bindings=base.bindings,
+            shared_regions=base.shared_regions,
+            params=base.params,
+            events=[
+                _mem("store", "shared", 127 * 2, 2, 2, 504, lane=15, region_name="buf_b_rm", logical_coords={"k_local": 0}),
+            ],
+        )
+        # Case 6: Shared store preserving ONLY loadc_b/l (missing k_local)
+        shared_store_missing_k_local = KernelTrace(
+            launch=base.launch,
+            bindings=base.bindings,
+            shared_regions=base.shared_regions,
+            params=base.params,
+            events=[
+                _mem("store", "shared", 0, 2, 2, 504, lane=0, region_name="buf_b_rm", logical_coords={"loadc_b": 0, "l": 0}),
+            ],
+        )
+        # Case 7: Exact Astra Pass #2 P1-3 bypass #2 -- storage B-load with ONLY global_n removed
+        storage_load_missing_global_n = KernelTrace(
+            launch=base.launch,
+            bindings=[BufferBinding(1, "data_b", "float16_t", 2, 2, 64 * 100 * 2)],
+            shared_regions=base.shared_regions,
+            params={"BM": 128, "BN": 128, "BK": 64, "N": 100, "K": 64},
+            events=[
+                _mem("load", "storage", 0, 4, 2, 507, lane=3, binding=1, view_name="data_b", logical_coords={"loadc_b": 96, "l": 3, "k_local": 0, "global_k": 0}),
+            ],
+        )
+        # Case 8: Storage B-load missing ONLY global_k
+        storage_load_missing_global_k = KernelTrace(
+            launch=base.launch,
+            bindings=[BufferBinding(1, "data_b", "float16_t", 2, 2, 64 * 100 * 2)],
+            shared_regions=base.shared_regions,
+            params={"BM": 128, "BN": 128, "BK": 64, "N": 100, "K": 64},
+            events=[
+                _mem("load", "storage", 0, 4, 2, 507, lane=3, binding=1, view_name="data_b", logical_coords={"loadc_b": 96, "l": 3, "k_local": 0, "global_n": 99}),
+            ],
+        )
+        # Case 9: Storage B-load missing ONLY k_local
+        storage_load_missing_k_local = KernelTrace(
+            launch=base.launch,
+            bindings=[BufferBinding(1, "data_b", "float16_t", 2, 2, 64 * 100 * 2)],
+            shared_regions=base.shared_regions,
+            params={"BM": 128, "BN": 128, "BK": 64, "N": 100, "K": 64},
+            events=[
+                _mem("load", "storage", 0, 4, 2, 507, lane=3, binding=1, view_name="data_b", logical_coords={"loadc_b": 96, "l": 3, "global_n": 99, "global_k": 0}),
+            ],
+        )
+        # Case 10: Storage B-load missing ONLY loadc_b/l
+        storage_load_missing_col_b = KernelTrace(
+            launch=base.launch,
+            bindings=[BufferBinding(1, "data_b", "float16_t", 2, 2, 64 * 100 * 2)],
+            shared_regions=base.shared_regions,
+            params={"BM": 128, "BN": 128, "BK": 64, "N": 100, "K": 64},
+            events=[
+                _mem("load", "storage", 0, 4, 2, 507, lane=3, binding=1, view_name="data_b", logical_coords={"k_local": 0, "global_n": 99, "global_k": 0}),
+            ],
+        )
+        # Case 11: Storage store missing global_m
+        storage_store_missing_global_m = KernelTrace(
+            launch=base.launch,
+            bindings=[BufferBinding(2, "data_d", "float", 4, 4, 128 * 100 * 4)],
+            shared_regions=[],
+            params={"BM": 128, "BN": 128, "BK": 64, "N": 100, "K": 64, "M": 128},
+            events=[
+                _mem("store", "storage", 0, 4, 4, 580, lane=0, binding=2, view_name="data_d", logical_coords={"global_n": 10}),
+            ],
+        )
+        # Case 12: Zero / bool dimension param BN
+        invalid_bn_zero = KernelTrace(
+            launch=base.launch,
+            bindings=base.bindings,
+            shared_regions=base.shared_regions,
+            params={"BM": 128, "BN": 0, "BK": 64, "N": 100, "K": 64},
+            events=[
+                _mem("store", "shared", 0, 2, 2, 504, lane=0, region_name="buf_b_rm", logical_coords={"loadc_b": 0, "l": 0, "k_local": 0}),
+            ],
+        )
 
         for label, tr in (
             ("none", stripped_none),
             ("empty", stripped_empty),
             ("missing_bn", missing_bn),
             ("storage_none", storage_no_coords),
+            ("shared_store_only_k_local", shared_store_only_k_local),
+            ("shared_store_missing_k_local", shared_store_missing_k_local),
+            ("storage_load_missing_global_n", storage_load_missing_global_n),
+            ("storage_load_missing_global_k", storage_load_missing_global_k),
+            ("storage_load_missing_k_local", storage_load_missing_k_local),
+            ("storage_load_missing_col_b", storage_load_missing_col_b),
+            ("storage_store_missing_global_m", storage_store_missing_global_m),
+            ("invalid_bn_zero", invalid_bn_zero),
         ):
             with self.subTest(case=label):
                 fast = verify_trace_fast(tr)
@@ -858,6 +946,20 @@ class EventVerifierFalsificationTests(unittest.TestCase):
                 self.assertEqual(res.verdict, "unsupported")
                 self.assertTrue(res.holds_par_eq and res.issues_with_eq)
                 self.assertTrue(any(i.code == "MISSING_PROOF_METADATA" for i in res.issues))
+
+        # Positive control: storage store with both valid global_m & global_n proves cleanly
+        valid_store = KernelTrace(
+            launch=base.launch,
+            bindings=[BufferBinding(2, "data_d", "float", 4, 4, 128 * 100 * 4)],
+            shared_regions=[],
+            params={"BM": 128, "BN": 128, "BK": 64, "N": 100, "K": 64, "M": 128},
+            events=[
+                _mem("store", "storage", 0, 4, 4, 580, lane=0, binding=2, view_name="data_d", logical_coords={"global_m": 12, "global_n": 10}),
+            ],
+        )
+        res_valid_store = verify_trace(valid_store)
+        self.assertEqual(res_valid_store.verdict, "proved")
+        self.assertTrue(res_valid_store.holds_par_eq and res_valid_store.issues_with_eq)
 
     def test_randomized_multi_lane_trace_parity(self) -> None:
         rng = random.Random(20261213)
