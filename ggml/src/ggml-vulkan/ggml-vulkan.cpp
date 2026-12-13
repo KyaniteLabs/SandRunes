@@ -1463,7 +1463,12 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 
     result.d_split = std::min(std::min(result.subgroup_size, 8u), D_lsb / 4);
 
-    result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ? 1 : 0;
+    const bool kv_f16_or_f32 = (k_type == GGML_TYPE_F16 || k_type == GGML_TYPE_F32) &&
+                               (v_type == GGML_TYPE_F16 || v_type == GGML_TYPE_F32);
+    result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+                            ((hsk < 256 && hsv < 256) ||
+                             (n_rows > 1 && hsk <= 256 && hsv <= 256 &&
+                              result.block_cols == 32 && device->fp16 && kv_f16_or_f32))) ? 1 : 0;
 
     if (!reduce_block_rows && result.block_rows > 1 && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
         result.block_rows /= 2;
@@ -5945,18 +5950,62 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 gdn_data = (const void *)gated_delta_net_f32_shmem_data;
             }
 
-            const uint32_t cols_per_wg = gdn_subgroup_size / lanes_per_column;
-            const std::array<uint32_t, 3> wg_denoms = {1u, 1u, cols_per_wg};
-
-            for (uint32_t kda = 0; kda < 2; kda++) {
-                for (uint32_t rep = 0; rep < 2; rep++) {
-                    const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_rep" : "");
-                    ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][rep],
-                        name.c_str(), gdn_len, gdn_data, "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
-                        wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep}, 1, true, use_subgroup_ops, gdn_subgroup_size);
+            const uint32_t base_cols_per_wg = gdn_subgroup_size / lanes_per_column;
+            uint32_t base_prefill_sg = 1u;
+            if (S_V == 128u && use_subgroup_ops && device->subgroup_require_full_support) {
+                if (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control &&
+                    gdn_subgroup_size == 16u && lanes_per_column == 16u) {
+                    base_prefill_sg = 16u;
+                } else if (device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+                           (device->subgroup_size_control || gdn_subgroup_size == device->subgroup_size) &&
+                           gdn_subgroup_size == 32u && lanes_per_column == 8u) {
+                    base_prefill_sg = 8u;
                 }
             }
-            if (S_V >= 128u && ggml_vk_is_apple_agx_tuned(device->driver_id) && !ggml_vk_agx_tuning_disabled() && gdn_subgroup_size == 32u && device->subgroup_arithmetic) {
+            const uint32_t gdn_max_invoc = std::min(device->properties.limits.maxComputeWorkGroupInvocations,
+                                                    device->properties.limits.maxComputeWorkGroupSize[0]);
+            const uint32_t gdn_max_shmem = device->properties.limits.maxComputeSharedMemorySize;
+            const bool agx_dec_active = S_V >= 128u && ggml_vk_is_apple_agx_tuned(device->driver_id) &&
+                !ggml_vk_agx_tuning_disabled() && gdn_subgroup_size == 32u && device->subgroup_arithmetic;
+
+            bool need_multi_sg_decode = false;
+            for (uint32_t kda = 0; kda < 2; kda++) {
+                uint32_t prefill_sg = base_prefill_sg;
+                const uint32_t slm_bytes = (kda != 0u ? (3u * 8u * S_V + 8u) : (2u * 8u * S_V + 16u)) * (uint32_t)sizeof(float);
+                if (slm_bytes > gdn_max_shmem) {
+                    prefill_sg = 1u;
+                }
+                while (prefill_sg > 1u) {
+                    const uint32_t wg_sz = prefill_sg * gdn_subgroup_size;
+                    const uint32_t c_per_wg = wg_sz / lanes_per_column;
+                    if (wg_sz <= gdn_max_invoc && c_per_wg > 0u && (S_V % c_per_wg) == 0u) {
+                        break;
+                    }
+                    prefill_sg >>= 1u;
+                }
+                const uint32_t wg_size = prefill_sg * gdn_subgroup_size;
+                const uint32_t cols_per_wg = wg_size / lanes_per_column;
+                const std::array<uint32_t, 3> wg_denoms = {1u, 1u, cols_per_wg};
+                if (prefill_sg > 1u) {
+                    need_multi_sg_decode = true;
+                }
+                const size_t prefill_len = prefill_sg > 1u
+                    ? (use_clustered_reduce ? gated_delta_net_f32_slm_len : gated_delta_net_f32_nocluster_slm_len)
+                    : gdn_len;
+                const void * prefill_data = prefill_sg > 1u
+                    ? (use_clustered_reduce ? (const void *)gated_delta_net_f32_slm_data : (const void *)gated_delta_net_f32_nocluster_slm_data)
+                    : gdn_data;
+                for (uint32_t rep = 0; rep < 2; rep++) {
+                    const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_rep" : "");
+                    const std::vector<uint32_t> spec = prefill_sg > 1u
+                        ? std::vector<uint32_t>{S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep, wg_size}
+                        : std::vector<uint32_t>{S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep};
+                    ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][rep],
+                        name.c_str(), prefill_len, prefill_data, "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
+                        wg_denoms, spec, 1, true, use_subgroup_ops, gdn_subgroup_size);
+                }
+            }
+            if (agx_dec_active) {
                 const uint32_t dec_lanes = 32u;
                 const std::array<uint32_t, 3> dec_wg_denoms = {1u, 1u, 1u};
                 for (uint32_t kda = 0; kda < 2; kda++) {
@@ -5966,6 +6015,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             name.c_str(), gated_delta_net_f32_nocluster_len, (const void *)gated_delta_net_f32_nocluster_data,
                             "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
                             dec_wg_denoms, {S_V, kda, gdn_subgroup_size, dec_lanes, 0u, rep}, 1, true, true, gdn_subgroup_size);
+                    }
+                }
+            } else if (need_multi_sg_decode) {
+                const std::array<uint32_t, 3> dec_wg_denoms = {1u, 1u, base_cols_per_wg};
+                for (uint32_t kda = 0; kda < 2; kda++) {
+                    for (uint32_t rep = 0; rep < 2; rep++) {
+                        const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_dec_rep" : "_dec");
+                        ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_decode[si][kda][rep],
+                            name.c_str(), gdn_len, gdn_data,
+                            "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
+                            dec_wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep}, 1, true, use_subgroup_ops, gdn_subgroup_size);
                     }
                 }
             }
@@ -12221,6 +12281,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         split_k = CEIL_DIV(total_blocks, per_blocks);
     } else if (gqa_ratio > 1) {
         split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
+        if (ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && tuning_params.path == FA_SCALAR &&
+            N <= 16 && KV >= 16384 && std::max(HSK, HSV) <= 128) {
+            const uint32_t kv_blocks = CEIL_DIV(KV, Bc);
+            const uint32_t max_split_k = std::min(32u, std::max(1u, kv_blocks / 16u));
+            const uint32_t opt_split_k = std::min(shader_core_count * 4 / (workgroups_x * workgroups_y * workgroups_z), max_split_k);
+            split_k = std::max(split_k, opt_split_k);
+        }
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
         if (total_wgs_no_split < shader_core_count * 2) {

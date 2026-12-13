@@ -10,17 +10,19 @@
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
 
+#if defined(MMQ) || (!defined(DATA_A_IQ1_M) && !defined(DATA_A_IQ1_S) && !defined(DATA_A_IQ2_XXS) && !defined(DATA_A_IQ2_XS) && !defined(DATA_A_IQ2_S) && !defined(DATA_A_IQ3_XXS) && !defined(DATA_A_IQ3_S))
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+#endif
 #if defined(A_TYPEV4)
 layout (binding = 0) readonly buffer AV4 {A_TYPEV4 data_a_v4[];};
 #endif
-#if defined(A_TYPE_PACKED16)
+#if defined(A_TYPE_PACKED16) && (defined(MMQ) || !defined(DATA_A_IQ1_M))
 layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16[];};
 #endif
 #if defined(A_TYPE_PACKED32)
 layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
 #endif
-#if defined(A_TYPE_PACKED64)
+#if defined(A_TYPE_PACKED64) && (defined(MMQ) || !defined(DATA_A_IQ1_M))
 layout (binding = 0) readonly buffer A_PACKED64 {A_TYPE_PACKED64 data_a_packed64[];};
 #endif
 #if defined(A_TYPE_PACKED128)

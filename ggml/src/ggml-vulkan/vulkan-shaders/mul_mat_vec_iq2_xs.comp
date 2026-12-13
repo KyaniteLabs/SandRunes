@@ -37,11 +37,11 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 #ifdef MUL_MAT_ID_BATCH
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const float d = float(data_a[ibi].d);
-        const uint scale = (data_a[ibi].scales[ib32] >> nibble_shift) & 0xFu;
+        const float d = float(data_a_packed16[ibi].d);
+        const uint scale = (uint(data_a_packed16[ibi].scales[ib32 >> 1u]) >> (8u * (ib32 & 1u) + nibble_shift)) & 0xFu;
         const FLOAT_TYPE db = FLOAT_TYPE(d * (0.125 + float(scale) * 0.25));
         [[unroll]] for (uint l = 0; l < 2u; ++l) {
-            const uint qs = uint(data_a[ibi].qs[2u * itid + l]);
+            const uint qs = uint(data_a_packed16[ibi].qs[2u * itid + l]);
             const uint s7 = qs >> 9u;
             const uint sign = s7 | ((bitCount(s7) & 1u) << 7u);
             const uvec2 grid = iq_grid[IQ2XS_GRID_OFFSET / 8 + (qs & 511u)];
@@ -86,11 +86,11 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 
         uint ibi = a_offset + first_row * num_blocks_per_row + i;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-            const float d = float(data_a[ibi].d);
-            const uint scale = (data_a[ibi].scales[ib32] >> nibble_shift) & 0xFu;
+            const float d = float(data_a_packed16[ibi].d);
+            const uint scale = (uint(data_a_packed16[ibi].scales[ib32 >> 1u]) >> (8u * (ib32 & 1u) + nibble_shift)) & 0xFu;
             const FLOAT_TYPE db = FLOAT_TYPE(d * (0.125 + float(scale) * 0.25));
             [[unroll]] for (uint l = 0u; l < 2u; ++l) {
-                const uint qs = uint(data_a[ibi].qs[2u * itid + l]);
+                const uint qs = uint(data_a_packed16[ibi].qs[2u * itid + l]);
                 const uint s7 = qs >> 9u;
                 const uvec4 sm = sh_smask[s7];
 #ifdef AGX_NO_IQ_SHMEM
@@ -130,10 +130,10 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 
         uint ibi = a_offset + first_row * num_blocks_per_row + i;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-            const float d = float(data_a[ibi].d);
-            const uint scale = (data_a[ibi].scales[ib32] >> nibble_shift) & 0xFu;
+            const float d = float(data_a_packed16[ibi].d);
+            const uint scale = (uint(data_a_packed16[ibi].scales[ib32 >> 1u]) >> (8u * (ib32 & 1u) + nibble_shift)) & 0xFu;
             const FLOAT_TYPE db = FLOAT_TYPE(d * (0.125 + float(scale) * 0.25));
-            const uint qs = uint(data_a[ibi].qs[2u * itid + l]);
+            const uint qs = uint(data_a_packed16[ibi].qs[2u * itid + l]);
             ibi += num_blocks_per_row;
             const uvec4 sm = sh_smask[qs >> 9u];
 #ifdef AGX_NO_IQ_SHMEM

@@ -1,10 +1,12 @@
 #version 450
 
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
 #include "dequant_head.glsl"
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout (binding = 0) readonly buffer A {block_iq2_xs data_a[];};
+layout (binding = 0) readonly buffer A {block_iq2_xs_packed16 data_a[];};
 layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
 
 void main() {
@@ -21,7 +23,8 @@ void main() {
     const uint b_idx = 256 * ib + 32 * ib32;
 
     const float d = float(data_a[ib].d);
-    const vec2 scale = vec2(data_a[ib].scales[ib32] & 0xf, data_a[ib].scales[ib32] >> 4);
+    const uint sc_byte = (uint(data_a[ib].scales[ib32 >> 1u]) >> (8u * (ib32 & 1u))) & 0xFFu;
+    const vec2 scale = vec2(sc_byte & 0xFu, sc_byte >> 4u);
     const vec2 db = d * (0.5 + scale) * 0.25;
 
     [[unroll]] for (uint l = 0; l < 4; ++l) {
