@@ -46,6 +46,7 @@ STRONG_BARRIER_SEMANTICS = frozenset(
         "all_memory",
     }
 )
+STORAGE_BARRIER_SEMANTICS = frozenset({"storage_and_shared", "all_memory"})
 WEAK_BARRIER_SEMANTICS = frozenset({"", "none", "relaxed", "subgroup_only"})
 
 CERT_SCHEMA_V1 = "sandrune.event_trace_cert.v1"
@@ -1179,15 +1180,116 @@ def _check_memory_event_properties(
                 )
             )
 
-    if kclass == "mul_mm_tail" and ev.logical_coords is not None:
+    if kclass == "mul_mm_tail":
+        needs_tail_meta = (ev.space == "storage") or (ev.space == "shared" and ev.op == "store")
+        if ev.logical_coords is None:
+            if needs_tail_meta:
+                issues.append(
+                    EventIssue(
+                        code="MISSING_PROOF_METADATA",
+                        verdict_impact="unsupported",
+                        workgroup_id=ev.workgroup_id,
+                        subgroup_id=ev.subgroup_id,
+                        lane_id=ev.lane_id,
+                        byte_offset=ev.byte_offset,
+                        access_bytes=ev.access_bytes,
+                        bound_bytes=bound_bytes,
+                        binding_or_region=target_label,
+                        barrier_phase=ev.barrier_phase,
+                        source_location=ev.source_loc,
+                        message="mul_mm_tail active storage/shared-store event missing logical_coords",
+                    )
+                )
+            return
+
         lc = ev.logical_coords
+        if not isinstance(lc, dict):
+            issues.append(
+                EventIssue(
+                    code="MISSING_PROOF_METADATA",
+                    verdict_impact="unsupported",
+                    workgroup_id=ev.workgroup_id,
+                    subgroup_id=ev.subgroup_id,
+                    lane_id=ev.lane_id,
+                    byte_offset=ev.byte_offset,
+                    access_bytes=ev.access_bytes,
+                    bound_bytes=bound_bytes,
+                    binding_or_region=target_label,
+                    barrier_phase=ev.barrier_phase,
+                    source_location=ev.source_loc,
+                    message="mul_mm_tail logical_coords must be a mapping",
+                )
+            )
+            return
+
+        has_col_pair = "loadc_b" in lc and "l" in lc
+        has_partial_loadc = ("loadc_b" in lc) != ("l" in lc)
+        has_any_tail_key = (
+            has_col_pair
+            or ("col_b" in lc)
+            or ("dst_col_b" in lc)
+            or ("k_local" in lc)
+            or ("global_n" in lc)
+            or ("global_k" in lc)
+            or ("global_m" in lc)
+        )
+        if has_partial_loadc or (needs_tail_meta and not has_any_tail_key):
+            issues.append(
+                EventIssue(
+                    code="MISSING_PROOF_METADATA",
+                    verdict_impact="unsupported",
+                    workgroup_id=ev.workgroup_id,
+                    subgroup_id=ev.subgroup_id,
+                    lane_id=ev.lane_id,
+                    byte_offset=ev.byte_offset,
+                    access_bytes=ev.access_bytes,
+                    bound_bytes=bound_bytes,
+                    binding_or_region=target_label,
+                    barrier_phase=ev.barrier_phase,
+                    source_location=ev.source_loc,
+                    message="mul_mm_tail event missing proof-critical coordinate metadata",
+                )
+            )
+            if not has_any_tail_key:
+                return
+
         bn = params.get("BN")
         bk = params.get("BK")
         n_dim = params.get("N")
         k_dim = params.get("K")
         m_dim = params.get("M")
 
-        if "loadc_b" in lc and "l" in lc and bn is not None:
+        missing_params: list[str] = []
+        if has_col_pair or ("col_b" in lc) or ("dst_col_b" in lc):
+            if bn is None:
+                missing_params.append("BN")
+        if "k_local" in lc and bk is None:
+            missing_params.append("BK")
+        if "global_n" in lc and n_dim is None:
+            missing_params.append("N")
+        if "global_k" in lc and k_dim is None:
+            missing_params.append("K")
+        if "global_m" in lc and m_dim is None:
+            missing_params.append("M")
+        if missing_params:
+            issues.append(
+                EventIssue(
+                    code="MISSING_PROOF_METADATA",
+                    verdict_impact="unsupported",
+                    workgroup_id=ev.workgroup_id,
+                    subgroup_id=ev.subgroup_id,
+                    lane_id=ev.lane_id,
+                    byte_offset=ev.byte_offset,
+                    access_bytes=ev.access_bytes,
+                    bound_bytes=bound_bytes,
+                    binding_or_region=target_label,
+                    barrier_phase=ev.barrier_phase,
+                    source_location=ev.source_loc,
+                    message=f"mul_mm_tail missing required dim params {','.join(missing_params)}",
+                )
+            )
+
+        if has_col_pair and bn is not None:
             col = lc["loadc_b"] + lc["l"]
             if col < 0 or col >= int(bn):
                 issues.append(
@@ -1317,12 +1419,22 @@ def _check_memory_event_properties(
             )
 
 
+def _storage_accesses_synchronized(
+    wg_a: tuple[int, int, int],
+    epoch_a: int,
+    wg_b: tuple[int, int, int],
+    epoch_b: int,
+) -> bool:
+    """Only same-workgroup storage accesses separated by a storage-capable barrier are ordered."""
+    return wg_a == wg_b and epoch_a != epoch_b
+
+
 def _race_code_and_msg(
     space: str,
     earlier_op: str,
     later_op: str,
-    earlier_tid: tuple[int, int],
-    later_tid: tuple[int, int],
+    earlier_tid: tuple[tuple[int, int, int], int, int],
+    later_tid: tuple[tuple[int, int, int], int, int],
     phys_start: int,
     phys_end: int,
     phase: int,
@@ -1335,10 +1447,16 @@ def _race_code_and_msg(
     else:
         kind = "WAR"
     code = f"{prefix}_{kind}_RACE"
+    e_wg, e_sg, e_lane = earlier_tid
+    l_wg, l_sg, l_lane = later_tid
+    if space == "storage" and e_wg != l_wg:
+        scope_note = "across distinct workgroups without global synchronization"
+    else:
+        scope_note = f"in phase {phase} without intervening barrier"
     msg = (
-        f"{prefix} {kind} hazard in phase {phase} over bytes [{phys_start}, {phys_end}): "
-        f"thread (sg={earlier_tid[0]}, lane={earlier_tid[1]}) {earlier_op} vs "
-        f"thread (sg={later_tid[0]}, lane={later_tid[1]}) {later_op} without intervening barrier"
+        f"{prefix} {kind} hazard {scope_note} over bytes [{phys_start}, {phys_end}): "
+        f"thread (wg={e_wg}, sg={e_sg}, lane={e_lane}) {earlier_op} vs "
+        f"thread (wg={l_wg}, sg={l_sg}, lane={l_lane}) {later_op}"
     )
     return code, msg
 
@@ -1355,7 +1473,8 @@ class _FastAccessRec:
     phys_end: int
     op: str
     space: str
-    thread_id: tuple[int, int]
+    thread_id: tuple[tuple[int, int, int], int, int]
+    storage_epoch: int
     event: MemoryEvent
     bound_bytes: int
     target_label: str
@@ -1500,11 +1619,12 @@ def verify_trace_fast(trace: KernelTrace) -> VerificationResult:
     for seq_idx, ev in enumerate(trace.events):
         wg_events.setdefault(ev.workgroup_id, []).append((seq_idx, ev))
 
-    grouped_accesses: dict[tuple[tuple[int, int, int], int, str, str], list[_FastAccessRec]] = {}
+    grouped_accesses: dict[tuple[tuple[int, int, int] | None, int, str, str], list[_FastAccessRec]] = {}
     alias_groups: dict[tuple[tuple[int, int, int], int, str], list[tuple[int, MemoryEvent, str]]] = {}
 
     for wg_id, items in wg_events.items():
         cur_phase = 0
+        cur_storage_epoch = 0
         for seq_idx, ev in items:
             if isinstance(ev, UnknownOpEvent):
                 issues.append(
@@ -1583,6 +1703,8 @@ def verify_trace_fast(trace: KernelTrace) -> VerificationResult:
                     )
                 if ev.barrier_phase_after > cur_phase:
                     cur_phase = ev.barrier_phase_after
+                if ev.memory_semantics in STORAGE_BARRIER_SEMANTICS:
+                    cur_storage_epoch += 1
                 continue
 
             # MemoryEvent
@@ -1672,7 +1794,7 @@ def verify_trace_fast(trace: KernelTrace) -> VerificationResult:
                 _check_memory_event_properties(trace, ev, b_obj, None, issues)
                 if ev.access_bytes > 0:
                     target_key = f"binding:{b_obj.binding}"
-                    gkey = (ev.workgroup_id, ev.barrier_phase, "storage", target_key)
+                    gkey = (None, -1, "storage", target_key)
                     grouped_accesses.setdefault(gkey, []).append(
                         _FastAccessRec(
                             seq_idx=seq_idx,
@@ -1680,7 +1802,8 @@ def verify_trace_fast(trace: KernelTrace) -> VerificationResult:
                             phys_end=ev.byte_offset + ev.access_bytes,
                             op=ev.op,
                             space="storage",
-                            thread_id=(ev.subgroup_id, ev.lane_id),
+                            thread_id=(ev.workgroup_id, ev.subgroup_id, ev.lane_id),
+                            storage_epoch=cur_storage_epoch,
                             event=ev,
                             bound_bytes=b_obj.byte_size,
                             target_label=f"binding:{b_obj.binding} ({b_obj.view_name})",
@@ -1721,7 +1844,8 @@ def verify_trace_fast(trace: KernelTrace) -> VerificationResult:
                             phys_end=phys_start + ev.access_bytes,
                             op=ev.op,
                             space="shared",
-                            thread_id=(ev.subgroup_id, ev.lane_id),
+                            thread_id=(ev.workgroup_id, ev.subgroup_id, ev.lane_id),
+                            storage_epoch=0,
                             event=ev,
                             bound_bytes=r_obj.byte_size,
                             target_label=f"shared:{r_obj.name}",
@@ -1755,8 +1879,8 @@ def verify_trace_fast(trace: KernelTrace) -> VerificationResult:
                     )
                 )
 
-    # Pass 3b: Interval sweep-line race detector per (workgroup_id, barrier_phase, space, target)
-    for (wg_id, phase, space, _target), recs in grouped_accesses.items():
+    # Pass 3b: Interval sweep-line race detector per (wg_or_global, phase_or_global, space, target)
+    for (_wg_id_key, _phase_key, space, _target), recs in grouped_accesses.items():
         by_seq = {r.seq_idx: r for r in recs}
         ordered = sorted(recs, key=lambda r: (r.phys_start, r.phys_end, r.seq_idx))
         active: list[_FastAccessRec] = []
@@ -1769,6 +1893,13 @@ def verify_trace_fast(trace: KernelTrace) -> VerificationResult:
                     continue
                 if prev.op == "load" and cur.op == "load":
                     continue
+                if space == "storage" and _storage_accesses_synchronized(
+                    prev.event.workgroup_id,
+                    prev.storage_epoch,
+                    cur.event.workgroup_id,
+                    cur.storage_epoch,
+                ):
+                    continue
                 earlier, later = (prev, cur) if prev.seq_idx < cur.seq_idx else (cur, prev)
                 ov_start = max(earlier.phys_start, later.phys_start)
                 ov_end = min(earlier.phys_end, later.phys_end)
@@ -1780,7 +1911,7 @@ def verify_trace_fast(trace: KernelTrace) -> VerificationResult:
                     later.thread_id,
                     ov_start,
                     ov_end,
-                    phase,
+                    later.event.barrier_phase,
                 )
                 ck = (later.seq_idx, code)
                 if ck not in earliest_conflict or earlier.seq_idx < earliest_conflict[ck][0]:
@@ -1794,14 +1925,14 @@ def verify_trace_fast(trace: KernelTrace) -> VerificationResult:
                 EventIssue(
                     code=code,
                     verdict_impact="failed",
-                    workgroup_id=wg_id,
+                    workgroup_id=ev.workgroup_id,
                     subgroup_id=ev.subgroup_id,
                     lane_id=ev.lane_id,
                     byte_offset=ev.byte_offset,
                     access_bytes=ev.access_bytes,
                     bound_bytes=rec.bound_bytes,
                     binding_or_region=rec.target_label,
-                    barrier_phase=phase,
+                    barrier_phase=ev.barrier_phase,
                     source_location=ev.source_loc,
                     message=msg,
                 )
@@ -1962,7 +2093,11 @@ def verify_trace_reference(trace: KernelTrace) -> VerificationResult:
 
     # Naive sequential event-by-event simulator
     wg_phase: dict[tuple[int, int, int], int] = {}
-    history: dict[tuple[tuple[int, int, int], int, str, str], list[tuple[int, int, str, tuple[int, int]]]] = {}
+    wg_storage_epoch: dict[tuple[int, int, int], int] = {}
+    history: dict[
+        tuple[tuple[int, int, int] | None, int, str, str],
+        list[tuple[int, int, str, tuple[tuple[int, int, int], int, int], int]],
+    ] = {}
     alias_first_region: dict[tuple[tuple[int, int, int], int, str], str] = {}
 
     for ev in trace.events:
@@ -2045,6 +2180,8 @@ def verify_trace_reference(trace: KernelTrace) -> VerificationResult:
                 )
             if ev.barrier_phase_after > cur_phase:
                 wg_phase[wg_id] = ev.barrier_phase_after
+            if ev.memory_semantics in STORAGE_BARRIER_SEMANTICS:
+                wg_storage_epoch[wg_id] = wg_storage_epoch.get(wg_id, 0) + 1
             continue
 
         # MemoryEvent
@@ -2136,7 +2273,7 @@ def verify_trace_reference(trace: KernelTrace) -> VerificationResult:
                 continue
             phys_start = ev.byte_offset
             phys_end = ev.byte_offset + ev.access_bytes
-            hkey = (wg_id, ev.barrier_phase, "storage", f"binding:{b_obj.binding}")
+            hkey = (None, -1, "storage", f"binding:{b_obj.binding}")
             bound_bytes = b_obj.byte_size
             target_label = f"binding:{b_obj.binding} ({b_obj.view_name})"
         else:
@@ -2194,13 +2331,18 @@ def verify_trace_reference(trace: KernelTrace) -> VerificationResult:
             bound_bytes = r_obj.byte_size
             target_label = f"shared:{r_obj.name}"
 
-        tid = (ev.subgroup_id, ev.lane_id)
+        tid = (ev.workgroup_id, ev.subgroup_id, ev.lane_id)
+        cur_storage_epoch = wg_storage_epoch.get(wg_id, 0)
         prior_list = history.setdefault(hkey, [])
         recorded_codes: set[str] = set()
-        for p_start, p_end, p_op, p_tid in prior_list:
+        for p_start, p_end, p_op, p_tid, p_epoch in prior_list:
             if p_tid == tid:
                 continue
             if p_op == "load" and ev.op == "load":
+                continue
+            if ev.space == "storage" and _storage_accesses_synchronized(
+                p_tid[0], p_epoch, wg_id, cur_storage_epoch
+            ):
                 continue
             if p_start < phys_end and phys_start < p_end:
                 ov_start = max(p_start, phys_start)
@@ -2221,7 +2363,7 @@ def verify_trace_reference(trace: KernelTrace) -> VerificationResult:
                         EventIssue(
                             code=code,
                             verdict_impact="failed",
-                            workgroup_id=wg_id,
+                            workgroup_id=ev.workgroup_id,
                             subgroup_id=ev.subgroup_id,
                             lane_id=ev.lane_id,
                             byte_offset=ev.byte_offset,
@@ -2233,7 +2375,7 @@ def verify_trace_reference(trace: KernelTrace) -> VerificationResult:
                             message=msg,
                         )
                     )
-        prior_list.append((phys_start, phys_end, ev.op, tid))
+        prior_list.append((phys_start, phys_end, ev.op, tid, cur_storage_epoch if ev.space == "storage" else 0))
 
     sorted_issues = _sort_issues(issues)
     return VerificationResult(

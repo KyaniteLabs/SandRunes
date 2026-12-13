@@ -189,6 +189,83 @@ class IslandEvolutionDBTests(unittest.TestCase):
         reloaded_tampered = se.IslandEvolutionDB.from_dict(tampered)
         self.assertEqual(len(reloaded_tampered.islands["agx_decode"]), 0)
 
+    def test_strict_deserialization_rejects_coerced_types_and_fractional_spills(self) -> None:
+        base_cand = _valid_candidate().to_dict()
+        bad_cand_mutations = [
+            ("string_false_compiler_ok", {"compiler_ok": "false"}),
+            ("string_false_numerical_pass", {"numerical_pass": "false"}),
+            ("int_one_non_regression_pass", {"non_regression_pass": 1}),
+            ("fractional_spills", {"spills": 0.5}),
+            ("string_spills", {"spills": "0"}),
+            ("bool_as_int_spills", {"spills": True}),
+            ("fractional_max_spills", {"max_allowed_spills": 1.5}),
+            ("bool_metric", {"metrics": {"island_score": True, "aggregate_score": 80.0}}),
+        ]
+        for label, patch in bad_cand_mutations:
+            with self.subTest(case=label):
+                payload = json.loads(json.dumps(base_cand))
+                payload.update(patch)
+                with self.assertRaises(ValueError):
+                    se.Candidate.from_dict(payload)
+
+                # Also rejected when embedded inside IslandEvolutionDB.from_dict
+                db = se.IslandEvolutionDB(capacity_per_island=2, seed=7)
+                db.add(_valid_candidate())
+                snap = db.to_dict()
+                snap["islands"]["agx_decode"][0].update(patch)
+                with self.assertRaises(ValueError):
+                    se.IslandEvolutionDB.from_dict(snap)
+
+        dec = se.GateDecision("c1", "agx_decode", "r1", True, ()).to_dict()
+        for bad_eligible in ("false", "true", 1, 0, None):
+            bad_dec = dict(dec)
+            bad_dec["eligible"] = bad_eligible
+            with self.assertRaises(ValueError):
+                se.GateDecision.from_dict(bad_dec)
+
+    def test_broken_gate_accepting_ground_truth_failing_held_out_or_replay_triggers_kill(self) -> None:
+        class PermissiveHeldOutGate(se.EligibilityGate):
+            def evaluate(self, candidate: se.Candidate) -> se.GateDecision:
+                if candidate.candidate_id == "fail_ho_kk_unsupported_event_compile":
+                    return se.GateDecision(
+                        candidate_id=candidate.candidate_id,
+                        island=candidate.island,
+                        shape_regime=candidate.shape_regime,
+                        eligible=True,
+                        reasons=(),
+                    )
+                return super().evaluate(candidate)
+
+        receipt_ho = se.run_benchmark(capacity_per_island=5, seed=20261213, gate=PermissiveHeldOutGate())
+        self.assertEqual(receipt_ho["verdict"], "KILL")
+        self.assertFalse(receipt_ho["checks"]["zero_eligibility_failures_promoted"])
+        self.assertEqual(
+            receipt_ho["eligibility_gate"]["held_out_false_accepts"],
+            ["fail_ho_kk_unsupported_event_compile"],
+        )
+        self.assertGreaterEqual(receipt_ho["eligibility_gate"]["failures_promoted"], 1)
+        self.assertLess(receipt_ho["eligibility_gate"]["rejection_rate"], 1.0)
+
+        class PermissiveReplayGate(se.EligibilityGate):
+            def evaluate(self, candidate: se.Candidate) -> se.GateDecision:
+                if candidate.candidate_id == "fail_q4k_0x6400_fp16_overflow":
+                    return se.GateDecision(
+                        candidate_id=candidate.candidate_id,
+                        island=candidate.island,
+                        shape_regime=candidate.shape_regime,
+                        eligible=True,
+                        reasons=(),
+                    )
+                return super().evaluate(candidate)
+
+        receipt_rep = se.run_benchmark(capacity_per_island=5, seed=20261213, gate=PermissiveReplayGate())
+        self.assertEqual(receipt_rep["verdict"], "KILL")
+        self.assertFalse(receipt_rep["checks"]["zero_eligibility_failures_promoted"])
+        self.assertEqual(
+            receipt_rep["eligibility_gate"]["replay_false_accepts"],
+            ["fail_q4k_0x6400_fp16_overflow"],
+        )
+
 
 class HistoricalReplayBenchmarkTests(unittest.TestCase):
     def test_corpus_size_and_disjoint_replay_held_out_slices(self) -> None:

@@ -73,9 +73,12 @@
       "total_slices": 20
     }
   },
-  "deterministic_sha256": "0105f367eb6135b02a4167fab7ae899524ed313608c6f087cbb53802a641e4cb",
+  "deterministic_sha256": "1145c3ebf6fcf287e79ac80d2f9302913e61ade16af9cc671e54d3ba97d0a4ad",
   "eligibility_gate": {
     "failures_promoted": 0,
+    "ground_truth_ineligible_total": 28,
+    "held_out_false_accepts": [],
+    "held_out_false_rejects": [],
     "rejected_candidates": [
       {
         "candidate_id": "fail_q4k_0x6400_fp16_overflow",
@@ -348,6 +351,8 @@
       }
     ],
     "rejection_rate": 1.0,
+    "replay_false_accepts": [],
+    "replay_false_rejects": [],
     "total_rejected_all": 28,
     "total_rejected_held_out": 10,
     "total_rejected_replay": 18

@@ -151,11 +151,13 @@ def gdn_sequential_ref(
     S = np.array(inp.s0, dtype=dt, copy=True)
 
     snaps, written = _init_snapshots(inp.K, sv, dt, inp.initial_snapshots)
-    has_replay = inp.pk is not None and inp.n_pend > 0
+    has_replay = any(buf is not None for buf in (inp.pk, inp.pv, inp.pg, inp.p_beta)) or (int(inp.n_pend) > 0)
     n_r = min(max(int(inp.n_rep), 0), int(inp.n_pend)) if has_replay else 0
 
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-        if has_replay:
+        if has_replay and n_r > 0:
+            if inp.pk is None or inp.pv is None or inp.pg is None or inp.p_beta is None:
+                raise RuntimeError("Pending replay tensors (pk, pv, pg, p_beta) must not be None when n_r > 0")
             pk = np.asarray(inp.pk, dtype=dt)
             pv = np.asarray(inp.pv, dtype=dt)
             pg = np.asarray(inp.pg, dtype=dt)
@@ -553,7 +555,7 @@ def gdn_chunked(
     # agx_0x6f_hybrid keeps S in fp32; naive_fp16 keeps S in fp16.
     S = np.array(inp.s0, dtype=state_dt, copy=True)
 
-    has_replay = inp.pk is not None and inp.n_pend > 0
+    has_replay = any(buf is not None for buf in (inp.pk, inp.pv, inp.pg, inp.p_beta)) or (int(inp.n_pend) > 0)
     n_r = min(max(int(inp.n_rep), 0), int(inp.n_pend)) if has_replay else 0
 
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):

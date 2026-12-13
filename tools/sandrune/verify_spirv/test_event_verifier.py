@@ -695,6 +695,170 @@ class EventVerifierFalsificationTests(unittest.TestCase):
         impacts = {i.verdict_impact for i in res.issues}
         self.assertEqual(impacts, {"failed", "unsupported"})
 
+    def test_cross_workgroup_storage_races_and_global_synchronization(self) -> None:
+        # Cross-workgroup WAW/RAW/WAR on SSBO must FAIL even across distinct wg barrier phases
+        for label, op0, op1, extra_barriers, expected_code in (
+            ("cross_wg_waw_same_phase", "store", "store", False, "STORAGE_WAW_RACE"),
+            ("cross_wg_raw_diff_phase", "store", "load", True, "STORAGE_RAW_RACE"),
+            ("cross_wg_war_diff_phase", "load", "store", True, "STORAGE_WAR_RACE"),
+        ):
+            with self.subTest(case=label):
+                events: list[MemoryEvent | BarrierEvent] = [
+                    _mem(op0, "storage", 16, 4, 4, 80, wg=(0, 0, 0), sg=0, lane=1, binding=2, view_name="data_d", phase=0),
+                ]
+                wg1_phase = 0
+                if extra_barriers:
+                    events.append(_bar(0, 1, 84, wg=(1, 0, 0), semantics="storage_and_shared"))
+                    wg1_phase = 1
+                events.append(
+                    _mem(op1, "storage", 16, 4, 4, 90, wg=(1, 0, 0), sg=0, lane=1, binding=2, view_name="data_d", phase=wg1_phase)
+                )
+                trace = KernelTrace(
+                    launch=KernelLaunchConfig("cross_wg_ssbo", "iq_packed_view", (2, 1, 1), (32, 1, 1), 32),
+                    bindings=[
+                        BufferBinding(0, "data_a_packed16", "block_iq2_xs_packed16", 66, 66, 66 * 4),
+                        BufferBinding(2, "data_d", "float", 4, 4, 256),
+                    ],
+                    shared_regions=[],
+                    events=events,
+                )
+                fast = verify_trace_fast(trace)
+                ref = verify_trace_reference(trace)
+                res = verify_trace(trace)
+                self.assertEqual(fast.verdict, "failed")
+                self.assertEqual(ref.verdict, "failed")
+                self.assertEqual(res.verdict, "failed")
+                self.assertTrue(res.holds_par_eq and res.issues_with_eq)
+                self.assertTrue(any(i.code == expected_code for i in res.issues), msg=res.issues)
+                self.assertTrue(any(i.workgroup_id == (1, 0, 0) and i.barrier_phase == wg1_phase for i in res.issues))
+
+        # Disjoint cross-workgroup SSBO stores must PROVE cleanly
+        disjoint = KernelTrace(
+            launch=KernelLaunchConfig("cross_wg_disjoint", "iq_packed_view", (2, 1, 1), (32, 1, 1), 32),
+            bindings=[
+                BufferBinding(0, "data_a_packed16", "block_iq2_xs_packed16", 66, 66, 66 * 4),
+                BufferBinding(2, "data_d", "float", 4, 4, 256),
+            ],
+            shared_regions=[],
+            events=[
+                _mem("store", "storage", 0, 4, 4, 80, wg=(0, 0, 0), sg=0, lane=0, binding=2, view_name="data_d", phase=0),
+                _mem("store", "storage", 4, 4, 4, 80, wg=(1, 0, 0), sg=0, lane=0, binding=2, view_name="data_d", phase=0),
+            ],
+        )
+        res_disjoint = verify_trace(disjoint)
+        self.assertEqual(res_disjoint.verdict, "proved")
+
+        # Same-workgroup storage store->load: storage_and_shared proves; workgroup_shared fails
+        for sem, expected_verdict in (("storage_and_shared", "proved"), ("workgroup_shared", "failed")):
+            with self.subTest(same_wg_barrier=sem):
+                same_wg = KernelTrace(
+                    launch=KernelLaunchConfig("same_wg_ssbo", "iq_packed_view", (1, 1, 1), (64, 1, 1), 32),
+                    bindings=[
+                        BufferBinding(0, "data_a_packed16", "block_iq2_xs_packed16", 66, 66, 66 * 4),
+                        BufferBinding(2, "data_d", "float", 4, 4, 256),
+                    ],
+                    shared_regions=[],
+                    events=[
+                        _mem("store", "storage", 8, 4, 4, 80, wg=(0, 0, 0), sg=0, lane=0, binding=2, view_name="data_d", phase=0),
+                        _bar(0, 1, 85, wg=(0, 0, 0), semantics=sem),
+                        _mem("load", "storage", 8, 4, 4, 92, wg=(0, 0, 0), sg=1, lane=0, binding=2, view_name="data_d", phase=1),
+                    ],
+                )
+                r = verify_trace(same_wg)
+                self.assertEqual(r.verdict, expected_verdict)
+                self.assertTrue(r.holds_par_eq and r.issues_with_eq)
+
+    def test_mul_mm_tail_missing_metadata_fails_closed_as_unsupported(self) -> None:
+        base = build_corrupt_traces()["corrupt_mul_mm_tail_loadc_b_ge_bn"]
+
+        # Case 1: Exact P1-3 bypass (remove logical_coords=None from active shared-store event)
+        ev0 = base.events[0]
+        assert isinstance(ev0, MemoryEvent)
+        stripped_none = KernelTrace(
+            launch=base.launch,
+            bindings=base.bindings,
+            shared_regions=base.shared_regions,
+            params=base.params,
+            events=[
+                _mem(
+                    ev0.op,
+                    ev0.space,
+                    ev0.byte_offset,
+                    ev0.access_bytes,
+                    ev0.align_bytes,
+                    ev0.source_loc.line,
+                    wg=ev0.workgroup_id,
+                    sg=ev0.subgroup_id,
+                    lane=ev0.lane_id,
+                    binding=ev0.binding,
+                    view_name=ev0.view_name,
+                    region_name=ev0.region_name,
+                    phase=ev0.barrier_phase,
+                    logical_coords=None,
+                )
+            ],
+        )
+        # Case 2: Empty logical_coords={}
+        stripped_empty = KernelTrace(
+            launch=base.launch,
+            bindings=base.bindings,
+            shared_regions=base.shared_regions,
+            params=base.params,
+            events=[
+                _mem(
+                    ev0.op,
+                    ev0.space,
+                    ev0.byte_offset,
+                    ev0.access_bytes,
+                    ev0.align_bytes,
+                    ev0.source_loc.line,
+                    wg=ev0.workgroup_id,
+                    sg=ev0.subgroup_id,
+                    lane=ev0.lane_id,
+                    binding=ev0.binding,
+                    view_name=ev0.view_name,
+                    region_name=ev0.region_name,
+                    phase=ev0.barrier_phase,
+                    logical_coords={},
+                )
+            ],
+        )
+        # Case 3: Present logical_coords but missing BN param
+        params_no_bn = {k: v for k, v in base.params.items() if k != "BN"}
+        missing_bn = KernelTrace(
+            launch=base.launch,
+            bindings=base.bindings,
+            shared_regions=base.shared_regions,
+            params=params_no_bn,
+            events=base.events,
+        )
+        # Case 4: Active storage load without logical_coords
+        storage_no_coords = KernelTrace(
+            launch=base.launch,
+            bindings=base.bindings,
+            shared_regions=base.shared_regions,
+            params=base.params,
+            events=[
+                _mem("load", "storage", 0, 4, 4, 507, lane=0, binding=1, view_name="data_b", logical_coords=None),
+            ],
+        )
+
+        for label, tr in (
+            ("none", stripped_none),
+            ("empty", stripped_empty),
+            ("missing_bn", missing_bn),
+            ("storage_none", storage_no_coords),
+        ):
+            with self.subTest(case=label):
+                fast = verify_trace_fast(tr)
+                ref = verify_trace_reference(tr)
+                res = verify_trace(tr)
+                self.assertEqual(fast.verdict, "unsupported")
+                self.assertEqual(ref.verdict, "unsupported")
+                self.assertEqual(res.verdict, "unsupported")
+                self.assertTrue(res.holds_par_eq and res.issues_with_eq)
+                self.assertTrue(any(i.code == "MISSING_PROOF_METADATA" for i in res.issues))
+
     def test_randomized_multi_lane_trace_parity(self) -> None:
         rng = random.Random(20261213)
         for trial in range(15):

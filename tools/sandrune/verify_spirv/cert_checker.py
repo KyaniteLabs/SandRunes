@@ -158,6 +158,76 @@ _CEGIS_OP_XOR_REG = 9
 _CEGIS_REG_OPS = frozenset({_CEGIS_OP_OR_REG, _CEGIS_OP_AND_REG, _CEGIS_OP_XOR_REG})
 _CEGIS_ALL_OPS = frozenset(range(10))
 
+# SPIR-V opcodes mirrored strictly as integer constants for zero-search SPV checking.
+_SPV_OP_TYPE_INT = 21
+_SPV_OP_CONSTANT = 43
+_SPV_OP_FUNCTION = 54
+_SPV_OP_FUNCTION_END = 56
+_CEGIS_TO_SPV_OP: dict[int, int] = {
+    _CEGIS_OP_AND_IMM: 199,
+    _CEGIS_OP_OR_IMM: 197,
+    _CEGIS_OP_XOR_IMM: 198,
+    _CEGIS_OP_SHL_IMM: 196,
+    _CEGIS_OP_LSHR_IMM: 194,
+    _CEGIS_OP_ADD_IMM: 128,
+    _CEGIS_OP_MUL_IMM: 132,
+    _CEGIS_OP_OR_REG: 197,
+    _CEGIS_OP_AND_REG: 199,
+    _CEGIS_OP_XOR_REG: 198,
+}
+_SPV_CEGIS_ALU_OPS = frozenset(_CEGIS_TO_SPV_OP.values())
+
+_CEGIS_SPEC_ORACLES: dict[str, dict[str, Any]] = {
+    "q8_0_matvec_unpack": {
+        "kind": "u32",
+        "precond": lambda x: (x & 0xFFFF0000) == 0,
+        "spec": lambda x: (
+            (((0x48 << 8) | (((x >> 8) & 0xFF) ^ 0x80)) << 16)
+            | ((0x48 << 8) | ((x & 0xFF) ^ 0x80))
+        ),
+        "probes": (0x0000, 0x0001, 0x007F, 0x0080, 0x00FF, 0x0100, 0x7F80, 0x8000, 0xFF01, 0xFFFF, 0x1234, 0xA55A),
+    },
+    "q8_0_mm_unpack": {
+        "kind": "u32",
+        "precond": lambda x: (x & 0xFFFF0000) == 0,
+        "spec": lambda x: (
+            (((0x64 << 8) | (((x >> 8) & 0xFF) ^ 0x80)) << 16)
+            | ((0x64 << 8) | ((x & 0xFF) ^ 0x80))
+        ),
+        "probes": (0x0000, 0x0001, 0x007F, 0x0080, 0x00FF, 0x0100, 0x7F80, 0x8000, 0xFF01, 0xFFFF, 0xABCD, 0x5A3C),
+    },
+    "q4_k_hi_nibble_fp16": {
+        "kind": "fp16_pair",
+        "precond": lambda _x: True,
+        "spec": lambda x: (
+            struct.unpack("<H", struct.pack("<e", float((x >> 4) & 0xF)))[0],
+            struct.unpack("<H", struct.pack("<e", float((x >> 20) & 0xF)))[0],
+        ),
+        "probes": (0x00000000, 0x00000010, 0x000000F0, 0x00100000, 0x00F000F0, 0x005000A0, 0xFFF0FFF0, 0x12345678, 0x87654321, 0x00E00030),
+    },
+    "q4_k_mm_q23_pair": {
+        "kind": "u32",
+        "precond": lambda x: (x & 0xC0C0C0C0) == 0,
+        "spec": lambda x: (
+            (((0x64 << 8) | ((x >> 24) & 0xFF)) << 16)
+            | ((0x64 << 8) | ((x >> 16) & 0xFF))
+        ),
+        "probes": (0x00000000, 0x00010000, 0x01000000, 0x3F003F00, 0x003F003F, 0x3F3F3F3F, 0x152A0000, 0x22113300, 0x01020304, 0x3A15250A),
+    },
+    "q5_0_qh_scatter": {
+        "kind": "u32",
+        "precond": lambda _x: True,
+        "spec": lambda x: ((x & 1) << 4) | ((x & 2) << 11) | ((x & 4) << 18) | ((x & 8) << 25),
+        "probes": tuple(range(16)) + (0xFFFFFFF0, 0xFFFFFFF5, 0xFFFFFFFF),
+    },
+    "q1_0_sign_pair_branchless": {
+        "kind": "u32",
+        "precond": lambda _x: True,
+        "spec": lambda x: ((0x3C00 if (x & 2) else 0xBC00) << 16) | (0x3C00 if (x & 1) else 0xBC00),
+        "probes": (0, 1, 2, 3, 4, 5, 6, 7, 0xFFFC, 0xFFFFFFFD, 0xFFFFFFFE, 0xFFFFFFFF),
+    },
+}
+
 
 @dataclass(frozen=True)
 class ArithmeticProfileSpec:
@@ -1229,12 +1299,156 @@ def _fp16_add_bv16(a_bv16: int, b_bv16: int) -> int:
     return struct.unpack("<H", struct.pack("<e", fa + fb))[0]
 
 
-def _verify_cegis_witness(cw: Any, failures: list[RejectionDetail]) -> None:
+def _verify_cegis_against_spv(
+    insns: list[dict[str, Any]],
+    spv_bytes: bytes,
+    failures: list[RejectionDetail],
+) -> None:
+    """Verify serialized CEGIS instructions match ALU ops and constants in bound SPIR-V binary."""
+    if len(spv_bytes) < 20 or (len(spv_bytes) % 4) != 0:
+        return
+    n_words = len(spv_bytes) // 4
+    words = struct.unpack(f"<{n_words}I", spv_bytes)
+    if words[0] != SPIRV_MAGIC:
+        return
+
+    int32_types: set[int] = set()
+    consts: dict[int, int] = {}
+    spv_alus: list[tuple[int, int, int, int]] = []
+    in_func = False
+    idx = 5
+    while idx < n_words:
+        head = words[idx]
+        wc = (head >> 16) & 0xFFFF
+        op = head & 0xFFFF
+        if wc < 1 or idx + wc > n_words:
+            failures.append(RejectionDetail(
+                code="ERR_CEGIS_SPV_MISMATCH",
+                message="Malformed SPIR-V instruction while verifying CEGIS binary binding",
+                witness_index={"section": "witnesses", "field": "cegis_witness.instructions"},
+            ))
+            return
+        if op == _SPV_OP_TYPE_INT and wc == 4 and words[idx + 2] == 32:
+            int32_types.add(words[idx + 1])
+        elif op == _SPV_OP_CONSTANT and wc == 4 and words[idx + 1] in int32_types:
+            consts[words[idx + 2]] = words[idx + 3] & 0xFFFFFFFF
+        elif op == _SPV_OP_FUNCTION:
+            in_func = True
+        elif op == _SPV_OP_FUNCTION_END:
+            in_func = False
+        elif in_func and op in _SPV_CEGIS_ALU_OPS and wc == 5:
+            spv_alus.append((op, words[idx + 2], words[idx + 3], words[idx + 4]))
+        idx += wc
+
+    if len(spv_alus) != len(insns):
+        failures.append(RejectionDetail(
+            code="ERR_CEGIS_SPV_MISMATCH",
+            message=(
+                f"Bound candidate SPIR-V has {len(spv_alus)} CEGIS ALU ops, "
+                f"expected {len(insns)}"
+            ),
+            witness_index={"section": "witnesses", "field": "cegis_witness.instructions"},
+        ))
+        return
+
+    if not insns:
+        return
+
+    regs = [spv_alus[0][2]]
+    for ins_idx, (ins, (spv_op, rid, op1, op2)) in enumerate(zip(insns, spv_alus)):
+        exp_spv_op = _CEGIS_TO_SPV_OP[ins["op"]]
+        if spv_op != exp_spv_op:
+            failures.append(RejectionDetail(
+                code="ERR_CEGIS_SPV_MISMATCH",
+                message=(
+                    f"SPIR-V ALU opcode mismatch at insn[{ins_idx}]: "
+                    f"got {spv_op}, expected {exp_spv_op}"
+                ),
+                witness_index={"section": "witnesses", "insn_index": ins_idx},
+            ))
+            return
+        if op1 != regs[ins["src1"]]:
+            failures.append(RejectionDetail(
+                code="ERR_CEGIS_SPV_MISMATCH",
+                message=f"SPIR-V SSA src1 mismatch at insn[{ins_idx}]",
+                witness_index={"section": "witnesses", "insn_index": ins_idx},
+            ))
+            return
+        if ins["op"] in _CEGIS_REG_OPS:
+            if op2 != regs[ins["src2_or_imm"]]:
+                failures.append(RejectionDetail(
+                    code="ERR_CEGIS_SPV_MISMATCH",
+                    message=f"SPIR-V SSA src2 mismatch at insn[{ins_idx}]",
+                    witness_index={"section": "witnesses", "insn_index": ins_idx},
+                ))
+                return
+        else:
+            exp_imm = ins["src2_or_imm"] & 0xFFFFFFFF
+            if op2 not in consts or consts[op2] != exp_imm:
+                got_imm = consts.get(op2)
+                failures.append(RejectionDetail(
+                    code="ERR_CEGIS_SPV_MISMATCH",
+                    message=(
+                        f"SPIR-V immediate mismatch at insn[{ins_idx}]: "
+                        f"got {got_imm!r}, expected 0x{exp_imm:08x}"
+                    ),
+                    witness_index={"section": "witnesses", "insn_index": ins_idx},
+                ))
+                return
+        regs.append(rid)
+
+
+def _verify_cegis_witness(
+    cw: Any,
+    spec_id: Any,
+    bindings: ArtifactBindings | None,
+    failures: list[RejectionDetail],
+) -> None:
     req = {"target_name", "cost_model", "allowed_ops", "synthesized_len", "minimal_unsat_len", "instructions", "test_vectors"}
     allowed = req | {"bias_bv16", "cegis_iters"}
     if not _check_dict_keys(cw, req, allowed, "witnesses.cegis_witness", failures):
         if not isinstance(cw, dict):
             return
+
+    target_name = cw.get("target_name")
+    if not isinstance(target_name, str) or not target_name.strip():
+        failures.append(RejectionDetail(
+            code="ERR_CEGIS_WITNESS",
+            message="cegis_witness.target_name must be a non-empty string",
+            witness_index={"section": "witnesses", "field": "cegis_witness.target_name"},
+        ))
+        return
+
+    if isinstance(spec_id, str) and target_name != spec_id:
+        failures.append(RejectionDetail(
+            code="ERR_CEGIS_SPEC_MISMATCH",
+            message=f"cegis_witness.target_name {target_name!r} != artifacts.spec_id {spec_id!r}",
+            witness_index={"section": "witnesses", "field": "cegis_witness.target_name"},
+        ))
+
+    if bindings is not None and bindings.canonical_spec_bytes is not None:
+        try:
+            canon_obj = json.loads(bindings.canonical_spec_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            canon_obj = None
+        if isinstance(canon_obj, dict) and isinstance(canon_obj.get("target_name"), str):
+            if canon_obj["target_name"] != target_name:
+                failures.append(RejectionDetail(
+                    code="ERR_CEGIS_SPEC_MISMATCH",
+                    message=(
+                        f"cegis_witness.target_name {target_name!r} != "
+                        f"canonical_spec.target_name {canon_obj['target_name']!r}"
+                    ),
+                    witness_index={"section": "witnesses", "field": "cegis_witness.target_name"},
+                ))
+
+    spec_oracle = _CEGIS_SPEC_ORACLES.get(target_name)
+    if spec_oracle is None:
+        failures.append(RejectionDetail(
+            code="ERR_UNKNOWN_CEGIS_SPEC",
+            message=f"Unknown CEGIS specification target_name={target_name!r}",
+            witness_index={"section": "witnesses", "field": "cegis_witness.target_name"},
+        ))
 
     if cw.get("cost_model") not in ("bitwise_only", "spirv_alu"):
         failures.append(RejectionDetail(
@@ -1347,14 +1561,77 @@ def _verify_cegis_witness(cw: Any, failures: list[RejectionDetail]) -> None:
                 witness_index={"section": "witnesses", "vector_index": tv_idx},
             ))
             return
-        got_u32 = _eval_cegis_concrete(insns, tv["x"])
-        if "expected_u32" in tv:
+        x_in = tv["x"] & 0xFFFFFFFF
+        got_u32 = _eval_cegis_concrete(insns, x_in)
+        if spec_oracle is not None and spec_oracle["kind"] == "u32":
+            if "expected_u32" not in tv:
+                failures.append(RejectionDetail(
+                    code="ERR_CEGIS_WITNESS",
+                    message=f"cegis_witness.test_vectors[{tv_idx}] missing expected_u32",
+                    witness_index={"section": "witnesses", "vector_index": tv_idx},
+                ))
+                continue
             exp_u32 = tv["expected_u32"]
             if not _is_strict_int(exp_u32) or got_u32 != (exp_u32 & 0xFFFFFFFF):
                 failures.append(RejectionDetail(
                     code="ERR_CEGIS_EVAL_MISMATCH",
                     message=(
-                        f"CEGIS witness eval mismatch at vector {tv_idx} (x=0x{tv['x']:08x}): "
+                        f"CEGIS witness eval mismatch at vector {tv_idx} (x=0x{x_in:08x}): "
+                        f"got 0x{got_u32:08x}, expected 0x{exp_u32 & 0xFFFFFFFF:08x}"
+                    ),
+                    witness_index={"section": "witnesses", "vector_index": tv_idx},
+                ))
+            if spec_oracle["precond"](x_in):
+                oracle_u32 = spec_oracle["spec"](x_in) & 0xFFFFFFFF
+                if got_u32 != oracle_u32 or (exp_u32 & 0xFFFFFFFF) != oracle_u32:
+                    failures.append(RejectionDetail(
+                        code="ERR_CEGIS_SPEC_MISMATCH",
+                        message=(
+                            f"CEGIS spec oracle mismatch at vector {tv_idx} (x=0x{x_in:08x}): "
+                            f"program=0x{got_u32:08x}, claimed=0x{exp_u32 & 0xFFFFFFFF:08x}, "
+                            f"oracle=0x{oracle_u32:08x}"
+                        ),
+                        witness_index={"section": "witnesses", "vector_index": tv_idx},
+                    ))
+        elif spec_oracle is not None and spec_oracle["kind"] == "fp16_pair":
+            if "expected_lo_bv16" not in tv or "expected_hi_bv16" not in tv or bias_bv16 is None:
+                failures.append(RejectionDetail(
+                    code="ERR_CEGIS_WITNESS",
+                    message=f"cegis_witness.test_vectors[{tv_idx}] missing expected FP16 output or bias_bv16",
+                    witness_index={"section": "witnesses", "vector_index": tv_idx},
+                ))
+                continue
+            got_lo = _fp16_add_bv16(got_u32 & 0xFFFF, bias_bv16)
+            got_hi = _fp16_add_bv16((got_u32 >> 16) & 0xFFFF, bias_bv16)
+            exp_lo = tv["expected_lo_bv16"]
+            exp_hi = tv["expected_hi_bv16"]
+            if got_lo != exp_lo or got_hi != exp_hi:
+                failures.append(RejectionDetail(
+                    code="ERR_CEGIS_EVAL_MISMATCH",
+                    message=(
+                        f"CEGIS FP16 bias eval mismatch at vector {tv_idx}: "
+                        f"got ({got_lo:#x}, {got_hi:#x}), expected ({exp_lo:#x}, {exp_hi:#x})"
+                    ),
+                    witness_index={"section": "witnesses", "vector_index": tv_idx},
+                ))
+            if spec_oracle["precond"](x_in):
+                oracle_lo, oracle_hi = spec_oracle["spec"](x_in)
+                if (got_lo, got_hi) != (oracle_lo, oracle_hi) or (exp_lo, exp_hi) != (oracle_lo, oracle_hi):
+                    failures.append(RejectionDetail(
+                        code="ERR_CEGIS_SPEC_MISMATCH",
+                        message=(
+                            f"CEGIS FP16 spec oracle mismatch at vector {tv_idx} (x=0x{x_in:08x}): "
+                            f"program=({got_lo:#x},{got_hi:#x}), oracle=({oracle_lo:#x},{oracle_hi:#x})"
+                        ),
+                        witness_index={"section": "witnesses", "vector_index": tv_idx},
+                    ))
+        elif "expected_u32" in tv:
+            exp_u32 = tv["expected_u32"]
+            if not _is_strict_int(exp_u32) or got_u32 != (exp_u32 & 0xFFFFFFFF):
+                failures.append(RejectionDetail(
+                    code="ERR_CEGIS_EVAL_MISMATCH",
+                    message=(
+                        f"CEGIS witness eval mismatch at vector {tv_idx} (x=0x{x_in:08x}): "
                         f"got 0x{got_u32:08x}, expected 0x{exp_u32 & 0xFFFFFFFF:08x}"
                     ),
                     witness_index={"section": "witnesses", "vector_index": tv_idx},
@@ -1378,12 +1655,56 @@ def _verify_cegis_witness(cw: Any, failures: list[RejectionDetail]) -> None:
                 witness_index={"section": "witnesses", "vector_index": tv_idx},
             ))
 
+    if spec_oracle is not None:
+        if spec_oracle["kind"] == "fp16_pair" and bias_bv16 is None:
+            failures.append(RejectionDetail(
+                code="ERR_CEGIS_SPEC_MISMATCH",
+                message=f"Spec {target_name!r} requires bias_bv16",
+                witness_index={"section": "witnesses", "field": "cegis_witness.bias_bv16"},
+            ))
+        else:
+            for probe_x in spec_oracle["probes"]:
+                if not spec_oracle["precond"](probe_x):
+                    continue
+                got_u32 = _eval_cegis_concrete(insns, probe_x)
+                if spec_oracle["kind"] == "u32":
+                    oracle_u32 = spec_oracle["spec"](probe_x) & 0xFFFFFFFF
+                    if got_u32 != oracle_u32:
+                        failures.append(RejectionDetail(
+                            code="ERR_CEGIS_SPEC_MISMATCH",
+                            message=(
+                                f"CEGIS canonical probe 0x{probe_x:08x} failed {target_name!r}: "
+                                f"got 0x{got_u32:08x}, oracle 0x{oracle_u32:08x}"
+                            ),
+                            witness_index={"section": "witnesses", "field": "cegis_witness.instructions"},
+                        ))
+                        break
+                elif bias_bv16 is not None:
+                    got_lo = _fp16_add_bv16(got_u32 & 0xFFFF, bias_bv16)
+                    got_hi = _fp16_add_bv16((got_u32 >> 16) & 0xFFFF, bias_bv16)
+                    oracle_lo, oracle_hi = spec_oracle["spec"](probe_x)
+                    if (got_lo, got_hi) != (oracle_lo, oracle_hi):
+                        failures.append(RejectionDetail(
+                            code="ERR_CEGIS_SPEC_MISMATCH",
+                            message=(
+                                f"CEGIS FP16 canonical probe 0x{probe_x:08x} failed {target_name!r}: "
+                                f"got ({got_lo:#x},{got_hi:#x}), oracle ({oracle_lo:#x},{oracle_hi:#x})"
+                            ),
+                            witness_index={"section": "witnesses", "field": "cegis_witness.instructions"},
+                        ))
+                        break
+
+    if bindings is not None and bindings.candidate_spv_bytes is not None:
+        _verify_cegis_against_spv(insns, bindings.candidate_spv_bytes, failures)
+
 
 def _verify_status_and_witnesses(
     status: Any,
     witness_kind: Any,
     witnesses: Any,
     partition_counts: dict[str, int],
+    spec_id: Any,
+    bindings: ArtifactBindings | None,
     failures: list[RejectionDetail],
 ) -> bool:
     """Validate status & witness taxonomy. Returns True iff taxonomy itself is consistent."""
@@ -1442,9 +1763,9 @@ def _verify_status_and_witnesses(
             ))
             well_formed = False
         else:
-            _verify_cegis_witness(witnesses.get("cegis_witness"), failures)
+            _verify_cegis_witness(witnesses.get("cegis_witness"), spec_id, bindings, failures)
     elif witnesses.get("cegis_witness") is not None:
-        _verify_cegis_witness(witnesses.get("cegis_witness"), failures)
+        _verify_cegis_witness(witnesses.get("cegis_witness"), spec_id, bindings, failures)
 
     n_unres_parts = partition_counts["unresolved"]
     n_fail_parts = partition_counts["failed"]
@@ -1607,7 +1928,9 @@ def verify_certificate(
     status = cert.get("status")
     status_str = status if isinstance(status, str) else ""
 
-    _verify_artifacts(cert.get("artifacts"), bindings, failures)
+    artifacts_obj = cert.get("artifacts")
+    spec_id = artifacts_obj.get("spec_id") if isinstance(artifacts_obj, dict) else None
+    _verify_artifacts(artifacts_obj, bindings, failures)
     _verify_gf2_layout(
         cert.get("gf2_layout"),
         require_full_rank=(status_str in ("proved", "host_guarded")),
@@ -1627,6 +1950,8 @@ def verify_certificate(
         witness_kind,
         cert.get("witnesses"),
         part_counts,
+        spec_id,
+        bindings,
         failures,
     )
 

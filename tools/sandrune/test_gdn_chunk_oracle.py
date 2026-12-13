@@ -196,6 +196,56 @@ class TestGDNChunkOracle(unittest.TestCase):
         self.assertLess(compute_error_metrics(out_p.snapshots[:3], ref_p.snapshots[:3])["max_abs_err"], 1e-12)
         self.assertTrue(np.array_equal(out_p.snapshots[3:], caller_snaps[3:]))
 
+    def test_empty_pending_replay_keep_preserves_initial_state(self) -> None:
+        rng = np.random.default_rng(777)
+        n_tokens = 16
+        sv = 32
+        s0 = rng.normal(0.0, 0.25, size=(sv, sv)).astype(np.float64)
+        for kda in (0, 1):
+            base = make_synthetic_inputs(
+                n_tokens=n_tokens,
+                sv=sv,
+                kda=kda,
+                decay_regime="weak",
+                seed=7000 + kda,
+                nonzero_s0=True,
+                K=1,
+            )
+            pg_empty = np.empty((0,) if kda == 0 else (0, sv), dtype=np.float64)
+            inp = GDNInputs(
+                q=base.q,
+                k=base.k,
+                v=base.v,
+                g=base.g,
+                beta=base.beta,
+                s0=s0,
+                scale=base.scale,
+                kda=kda,
+                pk=np.empty((0, sv), dtype=np.float64),
+                pv=np.empty((0, sv), dtype=np.float64),
+                pg=pg_empty,
+                p_beta=np.empty((0,), dtype=np.float64),
+                n_pend=0,
+                n_rep=0,
+                keep=True,
+                K=1,
+            )
+            ref = gdn_sequential_ref(inp, dtype=np.float64)
+            self.assertTrue(np.array_equal(ref.post_replay_state, s0))
+            self.assertTrue(np.array_equal(ref.state_out, s0))
+            self.assertTrue(np.array_equal(ref.snapshots[0], s0))
+            self.assertFalse(np.array_equal(ref.final_state, s0))
+
+            for C in (8, 16):
+                out64 = gdn_chunked(inp, chunk_size=C, regime="fp64_chunk")
+                out32 = gdn_chunked(inp, chunk_size=C, regime="fp32_chunk")
+                self.assertTrue(np.array_equal(out64.post_replay_state, s0))
+                self.assertTrue(np.array_equal(out64.state_out, s0))
+                self.assertTrue(np.array_equal(out64.snapshots[0], s0))
+                self.assertEqual(compute_error_metrics(out32.state_out, s0.astype(np.float32))["max_abs_err"], 0.0)
+                self.assertLess(compute_error_metrics(out64.attn_out, ref.attn_out)["max_abs_err"], 1e-12)
+                self.assertLess(compute_error_metrics(out32.attn_out, ref.attn_out)["max_abs_err"], 1e-5)
+
     def test_prefix_difference_vs_naive_reciprocal_extreme_decay(self) -> None:
         for C in (8, 16):
             for kda in (0, 1):

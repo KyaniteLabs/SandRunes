@@ -18,7 +18,7 @@ import math
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import AbstractSet, Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 ISLANDS: Tuple[str, ...] = (
     "agx_decode",
@@ -60,11 +60,50 @@ DEFAULT_RECEIPT_PATH = Path(__file__).resolve().parent / "sandrune_evolve_receip
 
 
 def _is_strict_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+    return type(value) is int
 
 
 def _is_finite_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+    return type(value) in (int, float) and math.isfinite(float(value))
+
+
+def _strict_str(value: Any, field_name: str) -> str:
+    if type(value) is not str:
+        raise ValueError(f"{field_name} must be a strict str, got {type(value).__name__}")
+    return value
+
+
+def _strict_bool(value: Any, field_name: str) -> bool:
+    if type(value) is not bool:
+        raise ValueError(f"{field_name} must be a strict bool, got {type(value).__name__}")
+    return value
+
+
+def _strict_int(value: Any, field_name: str) -> int:
+    if type(value) is not int:
+        raise ValueError(f"{field_name} must be a strict int, got {type(value).__name__}")
+    return value
+
+
+def _strict_float(value: Any, field_name: str) -> float:
+    if type(value) not in (int, float):
+        raise ValueError(f"{field_name} must be int or float, got {type(value).__name__}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    return fval
+
+
+def _strict_dict(value: Any, field_name: str) -> Dict[str, Any]:
+    if type(value) is not dict:
+        raise ValueError(f"{field_name} must be a dict, got {type(value).__name__}")
+    return value
+
+
+def _strict_list(value: Any, field_name: str) -> List[Any]:
+    if type(value) is not list:
+        raise ValueError(f"{field_name} must be a list, got {type(value).__name__}")
+    return value
 
 
 @dataclass(frozen=True)
@@ -118,21 +157,29 @@ class Candidate:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Candidate":
+        obj = _strict_dict(data, "Candidate")
+        raw_metrics = _strict_dict(obj["metrics"], "Candidate.metrics")
+        metrics = {
+            _strict_str(k, "Candidate.metrics key"): _strict_float(v, f"Candidate.metrics[{k!r}]")
+            for k, v in raw_metrics.items()
+        }
+        lineage = _strict_dict(obj.get("lineage", {}), "Candidate.lineage")
+        diagnostics = _strict_dict(obj.get("diagnostics", {}), "Candidate.diagnostics")
         return cls(
-            candidate_id=str(data["candidate_id"]),
-            island=str(data["island"]),
-            shape_regime=str(data["shape_regime"]),
-            kernel_family=str(data["kernel_family"]),
-            metrics={str(k): float(v) for k, v in dict(data["metrics"]).items()},
-            cert_status=str(data["cert_status"]),
-            event_status=str(data["event_status"]),
-            compiler_ok=bool(data["compiler_ok"]),
-            numerical_pass=bool(data["numerical_pass"]),
-            spills=int(data["spills"]),
-            max_allowed_spills=int(data["max_allowed_spills"]),
-            non_regression_pass=bool(data["non_regression_pass"]),
-            lineage=dict(data.get("lineage", {})),
-            diagnostics=dict(data.get("diagnostics", {})),
+            candidate_id=_strict_str(obj["candidate_id"], "Candidate.candidate_id"),
+            island=_strict_str(obj["island"], "Candidate.island"),
+            shape_regime=_strict_str(obj["shape_regime"], "Candidate.shape_regime"),
+            kernel_family=_strict_str(obj["kernel_family"], "Candidate.kernel_family"),
+            metrics=metrics,
+            cert_status=_strict_str(obj["cert_status"], "Candidate.cert_status"),
+            event_status=_strict_str(obj["event_status"], "Candidate.event_status"),
+            compiler_ok=_strict_bool(obj["compiler_ok"], "Candidate.compiler_ok"),
+            numerical_pass=_strict_bool(obj["numerical_pass"], "Candidate.numerical_pass"),
+            spills=_strict_int(obj["spills"], "Candidate.spills"),
+            max_allowed_spills=_strict_int(obj["max_allowed_spills"], "Candidate.max_allowed_spills"),
+            non_regression_pass=_strict_bool(obj["non_regression_pass"], "Candidate.non_regression_pass"),
+            lineage=dict(lineage),
+            diagnostics=dict(diagnostics),
         )
 
 
@@ -157,12 +204,14 @@ class GateDecision:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "GateDecision":
+        obj = _strict_dict(data, "GateDecision")
+        raw_reasons = _strict_list(obj.get("reasons", []), "GateDecision.reasons")
         return cls(
-            candidate_id=str(data["candidate_id"]),
-            island=str(data["island"]),
-            shape_regime=str(data["shape_regime"]),
-            eligible=bool(data["eligible"]),
-            reasons=tuple(str(r) for r in data.get("reasons", [])),
+            candidate_id=_strict_str(obj["candidate_id"], "GateDecision.candidate_id"),
+            island=_strict_str(obj["island"], "GateDecision.island"),
+            shape_regime=_strict_str(obj["shape_regime"], "GateDecision.shape_regime"),
+            eligible=_strict_bool(obj["eligible"], "GateDecision.eligible"),
+            reasons=tuple(_strict_str(r, "GateDecision.reasons[]") for r in raw_reasons),
         )
 
 
@@ -191,9 +240,9 @@ class EligibilityGate:
             reasons.append(f"cert_status_not_proved:{candidate.cert_status}")
         if candidate.event_status != "proved":
             reasons.append(f"event_status_not_proved:{candidate.event_status}")
-        if candidate.compiler_ok is not True:
+        if type(candidate.compiler_ok) is not bool or candidate.compiler_ok is not True:
             reasons.append("compiler_failed")
-        if candidate.numerical_pass is not True:
+        if type(candidate.numerical_pass) is not bool or candidate.numerical_pass is not True:
             reasons.append("numerical_failed")
 
         if not _is_strict_int(candidate.spills) or candidate.spills < 0:
@@ -205,7 +254,7 @@ class EligibilityGate:
                 f"spills_exceeded:{candidate.spills}>{candidate.max_allowed_spills}"
             )
 
-        if candidate.non_regression_pass is not True:
+        if type(candidate.non_regression_pass) is not bool or candidate.non_regression_pass is not True:
             reasons.append("non_regression_failed")
 
         island_score = candidate.metrics.get("island_score")
@@ -642,14 +691,17 @@ class IslandEvolutionDB:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "IslandEvolutionDB":
+        obj = _strict_dict(data, "IslandEvolutionDB")
         db = cls(
-            capacity_per_island=int(data["capacity_per_island"]),
-            seed=int(data["seed"]),
-            stagnation_threshold=int(data["stagnation_threshold"]),
+            capacity_per_island=_strict_int(obj["capacity_per_island"], "capacity_per_island"),
+            seed=_strict_int(obj["seed"], "seed"),
+            stagnation_threshold=_strict_int(obj["stagnation_threshold"], "stagnation_threshold"),
         )
-        db._step = int(data.get("step", 0))
+        db._step = _strict_int(obj.get("step", 0), "step")
+        islands_obj = _strict_dict(obj.get("islands", {}), "islands")
+        donors_obj = _strict_dict(obj.get("island_donor_inspirations", {}), "island_donor_inspirations")
         for isl in ISLANDS:
-            raw_list = data.get("islands", {}).get(isl, [])
+            raw_list = _strict_list(islands_obj.get(isl, []), f"islands[{isl!r}]")
             checked: List[Candidate] = []
             for item in raw_list:
                 cand = Candidate.from_dict(item)
@@ -657,7 +709,7 @@ class IslandEvolutionDB:
                     checked.append(cand)
             db.islands[isl] = checked[: db.capacity_per_island]
 
-            donor_list = data.get("island_donor_inspirations", {}).get(isl, [])
+            donor_list = _strict_list(donors_obj.get(isl, []), f"island_donor_inspirations[{isl!r}]")
             checked_donors: List[Candidate] = []
             for item in donor_list:
                 cand = Candidate.from_dict(item)
@@ -665,17 +717,25 @@ class IslandEvolutionDB:
                     checked_donors.append(cand)
             db.island_donor_inspirations[isl] = checked_donors
 
-        for entry in data.get("slice_winners", []):
-            cand = Candidate.from_dict(entry["candidate"])
+        for entry in _strict_list(obj.get("slice_winners", []), "slice_winners"):
+            entry_obj = _strict_dict(entry, "slice_winners[]")
+            cand = Candidate.from_dict(entry_obj["candidate"])
             if db.gate.evaluate(cand).eligible:
-                db.slice_winners[(str(entry["island"]), str(entry["shape_regime"]))] = cand
+                db.slice_winners[
+                    (
+                        _strict_str(entry_obj["island"], "slice_winners[].island"),
+                        _strict_str(entry_obj["shape_regime"], "slice_winners[].shape_regime"),
+                    )
+                ] = cand
 
+        stag_obj = _strict_dict(obj.get("stagnation_counters", {}), "stagnation_counters")
+        reset_step_obj = _strict_dict(obj.get("last_reset_step", {}), "last_reset_step")
         for isl in ISLANDS:
-            db.stagnation_counters[isl] = int(data.get("stagnation_counters", {}).get(isl, 0))
-            db._last_reset_step[isl] = int(data.get("last_reset_step", {}).get(isl, -1))
+            db.stagnation_counters[isl] = _strict_int(stag_obj.get(isl, 0), f"stagnation_counters[{isl!r}]")
+            db._last_reset_step[isl] = _strict_int(reset_step_obj.get(isl, -1), f"last_reset_step[{isl!r}]")
 
-        db.rejected_log = [GateDecision.from_dict(r) for r in data.get("rejected_log", [])]
-        db.reset_history = list(data.get("reset_history", []))
+        db.rejected_log = [GateDecision.from_dict(r) for r in _strict_list(obj.get("rejected_log", []), "rejected_log")]
+        db.reset_history = [dict(_strict_dict(h, "reset_history[]")) for h in _strict_list(obj.get("reset_history", []), "reset_history")]
         return db
 
 
@@ -1028,15 +1088,19 @@ def build_historical_replay_corpus() -> Dict[str, List[Candidate]]:
         "replay": replay_all,
         "held_out": held_out_all,
         "all": replay_all + held_out_all,
+        "ground_truth_eligible_replay_ids": frozenset(c.candidate_id for c in replay),
+        "ground_truth_ineligible_replay_ids": frozenset(c.candidate_id for c in failing_replay),
+        "ground_truth_eligible_held_out_ids": frozenset(c.candidate_id for c in held_out),
+        "ground_truth_ineligible_held_out_ids": frozenset(c.candidate_id for c in failing_held_out),
     }
 
 
-def _compute_oracle_winners(
-    candidates: Sequence[Candidate], gate: EligibilityGate
+def _compute_ground_truth_oracle_winners(
+    candidates: Sequence[Candidate], expected_eligible_ids: AbstractSet[str]
 ) -> Dict[Tuple[str, str], Candidate]:
     winners: Dict[Tuple[str, str], Candidate] = {}
     for cand in candidates:
-        if not gate.evaluate(cand).eligible:
+        if cand.candidate_id not in expected_eligible_ids:
             continue
         key = cand.slice_key
         if _is_better_for_slice(cand, winners.get(key)):
@@ -1082,31 +1146,39 @@ def evaluate_pass_kill_verdict(
 def run_benchmark(
     capacity_per_island: int = 5,
     seed: int = 20261213,
+    gate: Optional[EligibilityGate] = None,
 ) -> Dict[str, Any]:
     """
     Execute deterministic 5-island vs greedy-baseline replay benchmark and
-    evaluate PASS/KILL criteria.
+    evaluate PASS/KILL criteria against corpus ground-truth eligibility.
     """
     corpus = build_historical_replay_corpus()
     replay_items = corpus["replay"]
     held_out_items = corpus["held_out"]
     all_items = corpus["all"]
 
-    gate = EligibilityGate()
-    eligible_replay, rejected_replay = gate.filter_candidates(replay_items)
-    eligible_held_out, rejected_held_out = gate.filter_candidates(held_out_items)
-    eligible_all, rejected_all = gate.filter_candidates(all_items)
+    gt_elig_replay = corpus["ground_truth_eligible_replay_ids"]
+    gt_inelig_replay = corpus["ground_truth_ineligible_replay_ids"]
+    gt_elig_ho = corpus["ground_truth_eligible_held_out_ids"]
+    gt_inelig_ho = corpus["ground_truth_ineligible_held_out_ids"]
+    gt_elig_all = gt_elig_replay | gt_elig_ho
+    gt_inelig_all = gt_inelig_replay | gt_inelig_ho
 
-    replay_oracles = _compute_oracle_winners(replay_items, gate)
-    held_out_oracles = _compute_oracle_winners(held_out_items, gate)
+    gate_impl = gate if gate is not None else EligibilityGate()
+    eligible_replay, rejected_replay = gate_impl.filter_candidates(replay_items)
+    eligible_held_out, rejected_held_out = gate_impl.filter_candidates(held_out_items)
+    eligible_all, rejected_all = gate_impl.filter_candidates(all_items)
+
+    replay_oracles = _compute_ground_truth_oracle_winners(replay_items, gt_elig_replay)
+    held_out_oracles = _compute_ground_truth_oracle_winners(held_out_items, gt_elig_ho)
 
     db = IslandEvolutionDB(
         capacity_per_island=capacity_per_island,
         seed=seed,
         stagnation_threshold=4,
-        gate=gate,
+        gate=gate_impl,
     )
-    greedy = GreedyArchiveBaseline(capacity=db.total_capacity, gate=gate)
+    greedy = GreedyArchiveBaseline(capacity=db.total_capacity, gate=gate_impl)
 
     # Replay phase: ingest ONLY replay_items into both equal-capacity archives.
     for idx, cand in enumerate(replay_items):
@@ -1120,18 +1192,35 @@ def run_benchmark(
     # Final parent sample diagnostics across all 5 islands.
     parent_samples = {isl: db.sample_parent(island=isl).to_dict() for isl in ISLANDS}
 
-    # Verify zero eligibility failures leaked into either archive.
+    accepted_replay_ids = {c.candidate_id for c in eligible_replay}
+    accepted_ho_ids = {c.candidate_id for c in eligible_held_out}
+    rejected_replay_ids = {d.candidate_id for d in rejected_replay}
+    rejected_ho_ids = {d.candidate_id for d in rejected_held_out}
+
+    replay_false_accepts = sorted(accepted_replay_ids & gt_inelig_replay)
+    held_out_false_accepts = sorted(accepted_ho_ids & gt_inelig_ho)
+    replay_false_rejects = sorted(rejected_replay_ids & gt_elig_replay)
+    held_out_false_rejects = sorted(rejected_ho_ids & gt_elig_ho)
+
+    # Verify zero eligibility failures leaked into either archive or slipped past gate.
     db_rejected_promoted = sum(
-        1 for c in db.retained_candidates() if not gate.evaluate(c).eligible
+        1 for c in db.retained_candidates()
+        if c.candidate_id in gt_inelig_all or not gate_impl.evaluate(c).eligible
     )
     db_slice_winners_invalid = sum(
-        1 for c in db.slice_winners.values() if not gate.evaluate(c).eligible
+        1 for c in db.slice_winners.values()
+        if c.candidate_id in gt_inelig_all or not gate_impl.evaluate(c).eligible
     )
     greedy_rejected_promoted = sum(
-        1 for c in greedy.entries if not gate.evaluate(c).eligible
+        1 for c in greedy.entries
+        if c.candidate_id in gt_inelig_all or not gate_impl.evaluate(c).eligible
     )
     total_failures_promoted = (
-        db_rejected_promoted + db_slice_winners_invalid + greedy_rejected_promoted
+        db_rejected_promoted
+        + db_slice_winners_invalid
+        + greedy_rejected_promoted
+        + len(replay_false_accepts)
+        + len(held_out_false_accepts)
     )
 
     # Evaluate replay slice winner recovery (both active island buffer and slice_winners).
@@ -1184,13 +1273,25 @@ def run_benchmark(
         else 0.0
     )
 
-    # Also verify held-out rejected candidates are strictly blocked if submitted to gate.
+    # Verify rejection accounting strictly against ground-truth ineligible IDs.
+    db_rejected_log_ids = {d.candidate_id for d in db.rejected_log}
+    all_rejected_ids = {d.candidate_id for d in rejected_all}
+    gt_inelig_caught = len(all_rejected_ids & gt_inelig_all)
+    rejection_rate = (
+        round(gt_inelig_caught / float(len(gt_inelig_all)), 6)
+        if gt_inelig_all
+        else 0.0
+    )
     held_out_rejections_logged = len(rejected_held_out)
     replay_rejections_logged = len(db.rejected_log)
     all_failing_rejected = (
-        replay_rejections_logged == len(rejected_replay)
-        and held_out_rejections_logged == len(rejected_held_out)
-        and len(rejected_all) == (len(rejected_replay) + len(rejected_held_out))
+        len(replay_false_accepts) == 0
+        and len(held_out_false_accepts) == 0
+        and len(replay_false_rejects) == 0
+        and len(held_out_false_rejects) == 0
+        and db_rejected_log_ids == gt_inelig_replay
+        and rejected_replay_ids == gt_inelig_replay
+        and rejected_ho_ids == gt_inelig_ho
     )
 
     # Serialization round-trip determinism check
@@ -1201,8 +1302,8 @@ def run_benchmark(
     # Strict PASS / KILL criteria
     replay_winner_retention_rate = len(db_slice_table_retained) / float(n_replay_slices)
     checks, verdict = evaluate_pass_kill_verdict(
-        eligible_count=len(eligible_all),
-        failing_count=len(rejected_all),
+        eligible_count=len(gt_elig_all),
+        failing_count=len(gt_inelig_all),
         total_count=len(all_items),
         db_total_capacity=db.total_capacity,
         greedy_capacity=greedy.capacity,
@@ -1265,23 +1366,28 @@ def run_benchmark(
         "capacity_per_island": capacity_per_island,
         "corpus_summary": {
             "total_candidates": len(all_items),
-            "eligible_total": len(eligible_all),
-            "failing_total": len(rejected_all),
+            "eligible_total": len(gt_elig_all),
+            "failing_total": len(gt_inelig_all),
             "replay_candidates": len(replay_items),
-            "replay_eligible": len(eligible_replay),
-            "replay_failing": len(rejected_replay),
+            "replay_eligible": len(gt_elig_replay),
+            "replay_failing": len(gt_inelig_replay),
             "held_out_candidates": len(held_out_items),
-            "held_out_eligible": len(eligible_held_out),
-            "held_out_failing": len(rejected_held_out),
+            "held_out_eligible": len(gt_elig_ho),
+            "held_out_failing": len(gt_inelig_ho),
             "replay_slices": n_replay_slices,
             "held_out_slices": n_held_out_slices,
         },
         "eligibility_gate": {
+            "ground_truth_ineligible_total": len(gt_inelig_all),
             "total_rejected_replay": replay_rejections_logged,
             "total_rejected_held_out": held_out_rejections_logged,
             "total_rejected_all": len(rejected_all),
             "failures_promoted": total_failures_promoted,
-            "rejection_rate": 1.0 if all_failing_rejected else 0.0,
+            "rejection_rate": rejection_rate,
+            "replay_false_accepts": replay_false_accepts,
+            "held_out_false_accepts": held_out_false_accepts,
+            "replay_false_rejects": replay_false_rejects,
+            "held_out_false_rejects": held_out_false_rejects,
             "rejected_candidates": [d.to_dict() for d in rejected_all],
         },
         "coverage_comparison": {

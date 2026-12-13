@@ -1241,6 +1241,97 @@ class TestCertificateChecker(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertIn("ZERO_SEARCH_KERNEL_OK", proc.stdout)
 
+    def test_self_attested_cegis_forgery_and_spv_mismatch_rejected(self) -> None:
+        for cert, bindings in self.controls:
+            if cert["witness_kind"] != "cegis":
+                continue
+            spec_name = cert["witnesses"]["cegis_witness"]["target_name"]
+            with self.subTest(target=spec_name):
+                # 1. Exact P1-1 attack: tamper final XOR/OR immediate AND recompute matching expected outputs
+                forged = copy.deepcopy(cert)
+                cw = forged["witnesses"]["cegis_witness"]
+                cw["instructions"][-1]["src2_or_imm"] ^= 0x1
+                for tv in cw["test_vectors"]:
+                    out_u32 = cegis._eval_prog_concrete(
+                        [cegis.SynthInsn(i["op"], i["src1"], i["src2_or_imm"]) for i in cw["instructions"]],
+                        tv["x"],
+                    )
+                    if "expected_u32" in tv:
+                        tv["expected_u32"] = out_u32
+                    else:
+                        bias = cw["bias_bv16"]
+                        tv["expected_lo_bv16"] = struct.unpack(
+                            "<H",
+                            struct.pack(
+                                "<e",
+                                struct.unpack("<e", struct.pack("<H", out_u32 & 0xFFFF))[0]
+                                + struct.unpack("<e", struct.pack("<H", bias))[0],
+                            ),
+                        )[0]
+                        tv["expected_hi_bv16"] = struct.unpack(
+                            "<H",
+                            struct.pack(
+                                "<e",
+                                struct.unpack("<e", struct.pack("<H", (out_u32 >> 16) & 0xFFFF))[0]
+                                + struct.unpack("<e", struct.pack("<H", bias))[0],
+                            ),
+                        )[0]
+
+                v_bound = verify_certificate(forged, bindings=bindings)
+                self.assertFalse(v_bound.ok)
+                self.assertIn("ERR_CEGIS_SPEC_MISMATCH", v_bound.rejection_codes)
+                self.assertIn("ERR_CEGIS_SPV_MISMATCH", v_bound.rejection_codes)
+
+                # Without external bindings, independent spec oracle STILL rejects self-attested forgery
+                v_unbound = verify_certificate(forged, bindings=None)
+                self.assertFalse(v_unbound.ok)
+                self.assertIn("ERR_CEGIS_SPEC_MISMATCH", v_unbound.rejection_codes)
+
+        # 2. Unknown CEGIS specification target_name rejected
+        cegis_cert, cegis_bind = self.controls[0]
+        unk = copy.deepcopy(cegis_cert)
+        unk["artifacts"]["spec_id"] = "unregistered_spec"
+        unk["witnesses"]["cegis_witness"]["target_name"] = "unregistered_spec"
+        unk_bind = copy.deepcopy(cegis_bind)
+        unk_spec_bytes = b'{"target_name":"unregistered_spec"}'
+        unk["artifacts"]["canonical_spec_sha256"] = hashlib.sha256(unk_spec_bytes).hexdigest()
+        unk_bind = ArtifactBindings(
+            spec_id="unregistered_spec",
+            target_profile=cegis_cert["target_profile"],
+            candidate_spv_sha256=cegis_bind.candidate_spv_sha256,
+            baseline_spv_sha256=cegis_bind.baseline_spv_sha256,
+            canonical_spec_sha256=unk["artifacts"]["canonical_spec_sha256"],
+            candidate_spv_bytes=cegis_bind.candidate_spv_bytes,
+            baseline_spv_bytes=cegis_bind.baseline_spv_bytes,
+            canonical_spec_bytes=unk_spec_bytes,
+        )
+        v_unk = verify_certificate(unk, bindings=unk_bind)
+        self.assertFalse(v_unk.ok)
+        self.assertIn("ERR_UNKNOWN_CEGIS_SPEC", v_unk.rejection_codes)
+
+        # 3. Valid semantic equivalent instructions paired with mismatched valid SPIR-V bytes
+        swapped_insns = [
+            cegis.SynthInsn(cegis.OP_XOR_IMM, 0, 0x0),
+        ]
+        swapped_spv = _build_minimal_cegis_spv(swapped_insns, seed_x=0)
+        swapped_cert = copy.deepcopy(cegis_cert)
+        swapped_sha = hashlib.sha256(swapped_spv).hexdigest()
+        swapped_cert["artifacts"]["candidate_spv_sha256"] = swapped_sha
+        swapped_cert["artifacts"]["candidate_spv_size_bytes"] = len(swapped_spv)
+        swapped_bind = ArtifactBindings(
+            spec_id=cegis_bind.spec_id,
+            target_profile=cegis_bind.target_profile,
+            candidate_spv_sha256=swapped_sha,
+            baseline_spv_sha256=cegis_bind.baseline_spv_sha256,
+            canonical_spec_sha256=cegis_bind.canonical_spec_sha256,
+            candidate_spv_bytes=swapped_spv,
+            baseline_spv_bytes=cegis_bind.baseline_spv_bytes,
+            canonical_spec_bytes=cegis_bind.canonical_spec_bytes,
+        )
+        v_swapped = verify_certificate(swapped_cert, bindings=swapped_bind)
+        self.assertFalse(v_swapped.ok)
+        self.assertIn("ERR_CEGIS_SPV_MISMATCH", v_swapped.rejection_codes)
+
 
 def run_falsification_report() -> None:
     controls, search_ms = _generate_valid_controls()
