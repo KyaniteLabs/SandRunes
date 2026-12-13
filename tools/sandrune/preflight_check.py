@@ -206,16 +206,26 @@ def check_doc_sync(errors: list[str], pkg_ver: str | None, formal_count: int | N
 
 
 def check_git_diff_and_ascii(errors: list[str], base: str) -> None:
-    res = run(["git", "diff", "--check"])
-    if res.returncode != 0:
-        fail(errors, f"git diff --check failed:\n{res.stdout}{res.stderr}".strip())
-    else:
-        ok("git diff --check clean")
+    ref_res = run(["git", "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"])
+    if ref_res.returncode != 0:
+        fail(errors, f"Invalid --base git ref: {base}")
+        return
 
-    # Check added C/C++/GLSL lines relative to base (or unstaged/staged if on base)
+    diff_check_cmds = [["git", "diff", "--check"], ["git", "diff", "--cached", "--check"]]
+    if base != "HEAD":
+        diff_check_cmds.insert(0, ["git", "diff", "--check", base, "HEAD"])
+    for cmd in diff_check_cmds:
+        res = run(cmd)
+        if res.returncode != 0:
+            fail(errors, f"{' '.join(cmd)} failed:\n{res.stdout}{res.stderr}".strip())
+            return
+    ok(f"git diff --check clean (base={base})")
+
+    # Check added C/C++/GLSL lines strictly against validated base ref
     diff_res = run(["git", "diff", "-U0", base, "--", "*.c", "*.cpp", "*.h", "*.hpp", "*.comp", "*.glsl"])
     if diff_res.returncode != 0:
-        diff_res = run(["git", "diff", "-U0", "--", "*.c", "*.cpp", "*.h", "*.hpp", "*.comp", "*.glsl"])
+        fail(errors, f"git diff -U0 {base} failed:\n{diff_res.stderr}".strip())
+        return
 
     bad_files: list[str] = []
     cur_file = ""

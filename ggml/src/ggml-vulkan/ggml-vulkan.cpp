@@ -1463,10 +1463,12 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 
     result.d_split = std::min(std::min(result.subgroup_size, 8u), D_lsb / 4);
 
+    const bool kv_f16_or_f32 = (k_type == GGML_TYPE_F16 || k_type == GGML_TYPE_F32) &&
+                               (v_type == GGML_TYPE_F16 || v_type == GGML_TYPE_F32);
     result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA &&
                             ((hsk < 256 && hsv < 256) ||
                              (n_rows > 1 && hsk <= 256 && hsv <= 256 &&
-                              !ggml_is_quantized(k_type) && !ggml_is_quantized(v_type)))) ? 1 : 0;
+                              result.block_cols == 32 && device->fp16 && kv_f16_or_f32))) ? 1 : 0;
 
     if (!reduce_block_rows && result.block_rows > 1 && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
         result.block_rows /= 2;
