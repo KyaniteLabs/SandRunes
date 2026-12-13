@@ -1887,6 +1887,122 @@ class TestRemediationPass3Regressions(unittest.TestCase):
             self.assertEqual(evt_std_worst["island"], "agx_prefill")
         self.assertEqual(BootstrapIslandEvolutionDB.from_dict(db_std.to_dict()).to_dict(), db_std.to_dict())
 
+    def test_p4_01_reset_history_and_rejected_log_fail_closed_validation(self) -> None:
+        from tools.sandrune.sandrune_evolve import Candidate
+
+        # Prepare both a sealed DB with real reset_history + rejected_log and a standalone DB
+        sealed = seal_runtime_profile(get_reference_probe("apple_m4_kk"))
+        gpu_prof, _, _, _ = verify_sealed_profile(sealed)
+        cert, bindings = _build_valid_proof_cert()
+        trace = _build_valid_trace(bindings.candidate_spv_sha256)
+
+        db_sealed = build_bootstrap_evolution_db(
+            sealed,
+            [
+                {
+                    "candidate_id": "m4_good",
+                    "island": gpu_prof.name,
+                    "shape_regime": "decode_q1",
+                    "kernel_family": "q1_0",
+                    "cert": cert,
+                    "trace": trace,
+                    "bindings": bindings,
+                    "measured_us": 100.0,
+                    "bytes_moved": 8_000_000.0,
+                    "flops": 100_000_000.0,
+                }
+            ],
+        )
+        db_sealed.reset_island(gpu_prof.name, reason="manual_reset")
+        db_sealed.add(
+            Candidate(
+                candidate_id="m4_rej",
+                island=gpu_prof.name,
+                shape_regime="decode_q1",
+                kernel_family="q1_0",
+                metrics={"island_score": 10.0, "aggregate_score": 10.0},
+                cert_status="failed",
+                event_status="proved",
+                compiler_ok=True,
+                numerical_pass=True,
+                spills=0,
+                max_allowed_spills=0,
+                non_regression_pass=True,
+            )
+        )
+        valid_sealed = json.loads(json.dumps(db_sealed.to_dict(), allow_nan=False))
+        self.assertEqual(BootstrapIslandEvolutionDB.from_dict(valid_sealed).to_dict(), valid_sealed)
+
+        db_std = BootstrapIslandEvolutionDB(capacity_per_island=2)
+        db_std.add(self._make_standalone_candidate("std_good", "agx_decode", "decode0", 80.0))
+        db_std.reset_island("agx_decode", reason="manual_std_reset")
+        db_std.add(
+            Candidate(
+                candidate_id="std_rej",
+                island="agx_decode",
+                shape_regime="decode0",
+                kernel_family="q1_0",
+                metrics={"island_score": 10.0, "aggregate_score": 10.0},
+                cert_status="failed",
+                event_status="proved",
+                compiler_ok=True,
+                numerical_pass=True,
+                spills=0,
+                max_allowed_spills=0,
+                non_regression_pass=True,
+            )
+        )
+        valid_std = json.loads(json.dumps(db_std.to_dict(), allow_nan=False))
+        self.assertEqual(BootstrapIslandEvolutionDB.from_dict(valid_std).to_dict(), valid_std)
+
+        for label, base_snap in (("sealed", valid_sealed), ("standalone", valid_std)):
+            # Exhaustively cover Astra P2-01 malformed reset_history cases (must raise ValueError, never TypeError)
+            bad_hist_cases = [
+                [{}],
+                [{**base_snap["reset_history"][0], "step": "oops"}],
+                [{**base_snap["reset_history"][0], "step": True}],
+                [{**base_snap["reset_history"][0], "step": -1}],
+                [{**base_snap["reset_history"][0], "step": base_snap["step"] + 1}],
+                [{**base_snap["reset_history"][0], "reseeded_ids": False}],
+                [{**base_snap["reset_history"][0], "reseeded_ids": [123]}],
+                [{**base_snap["reset_history"][0], "before_ids": "not_a_list"}],
+                [{**base_snap["reset_history"][0], "preserved_slice_winner_ids": [False]}],
+                [{**base_snap["reset_history"][0], "donor_inspiration_ids": [None]}],
+                [{**base_snap["reset_history"][0], "island": []}],
+                [{**base_snap["reset_history"][0], "island": "unknown_island"}],
+                [{**base_snap["reset_history"][0], "reason": ""}],
+                [{k: v for k, v in base_snap["reset_history"][0].items() if k != "reason"}],
+                [{**base_snap["reset_history"][0], "extra_key": 1}],
+            ]
+            for idx, bad_hist in enumerate(bad_hist_cases):
+                mut = copy.deepcopy(base_snap)
+                mut["reset_history"] = bad_hist
+                with self.subTest(mode=label, hist_case=idx):
+                    with self.assertRaises(ValueError):
+                        BootstrapIslandEvolutionDB.from_dict(mut)
+
+            # Malformed rejected_log & out-of-range last_reset_step cases
+            bad_rej_cases = [
+                [{**base_snap["rejected_log"][0], "eligible": True}],
+                [{**base_snap["rejected_log"][0], "reasons": "not_a_list"}],
+                [{**base_snap["rejected_log"][0], "reasons": []}],
+                [{**base_snap["rejected_log"][0], "reasons": [123]}],
+                [{k: v for k, v in base_snap["rejected_log"][0].items() if k != "reasons"}],
+            ]
+            for idx, bad_rej in enumerate(bad_rej_cases):
+                mut = copy.deepcopy(base_snap)
+                mut["rejected_log"] = bad_rej
+                with self.subTest(mode=label, rej_case=idx):
+                    with self.assertRaises(ValueError):
+                        BootstrapIslandEvolutionDB.from_dict(mut)
+
+            mut_lrs = copy.deepcopy(base_snap)
+            first_isl = next(iter(mut_lrs["last_reset_step"].keys()))
+            mut_lrs["last_reset_step"][first_isl] = mut_lrs["step"] + 1
+            with self.subTest(mode=label, case="last_reset_step_gt_step"):
+                with self.assertRaises(ValueError):
+                    BootstrapIslandEvolutionDB.from_dict(mut_lrs)
+
 
 if __name__ == "__main__":
     unittest.main()

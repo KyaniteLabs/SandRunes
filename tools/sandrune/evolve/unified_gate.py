@@ -813,8 +813,8 @@ class BootstrapIslandEvolutionDB(sandrune_evolve.IslandEvolutionDB):
             if sc < 0:
                 raise ValueError(f"stagnation_counters[{isl!r}] must be >= 0")
             lrs = _strict_int(reset_step_obj[isl], f"last_reset_step[{isl!r}]")
-            if lrs < -1:
-                raise ValueError(f"last_reset_step[{isl!r}] must be >= -1")
+            if lrs < -1 or lrs > step:
+                raise ValueError(f"last_reset_step[{isl!r}] must satisfy -1 <= val <= step ({step})")
             db.stagnation_counters[isl] = sc
             db._last_reset_step[isl] = lrs
 
@@ -824,13 +824,54 @@ class BootstrapIslandEvolutionDB(sandrune_evolve.IslandEvolutionDB):
             robj = _strict_dict(r_item, f"rejected_log[{idx}]")
             if not dec_req.issubset(set(robj.keys())) or set(robj.keys()) - dec_all:
                 raise ValueError(f"rejected_log[{idx}] keys mismatch")
+            for k in ("candidate_id", "island", "shape_regime"):
+                if type(robj[k]) is not str:
+                    raise ValueError(f"rejected_log[{idx}].{k} must be str, got {type(robj[k]).__name__}")
+            elig = _strict_bool(robj["eligible"], f"rejected_log[{idx}].eligible")
+            if elig is not False:
+                raise ValueError(f"rejected_log[{idx}].eligible must be False")
+            if "reasons" not in robj or type(robj["reasons"]) is not list or not robj["reasons"]:
+                raise ValueError(f"rejected_log[{idx}].reasons must be a non-empty list")
+            for r_i, r_val in enumerate(robj["reasons"]):
+                _strict_str(r_val, f"rejected_log[{idx}].reasons[{r_i}]")
             db.rejected_log.append(sandrune_evolve.GateDecision.from_dict(robj))
 
+        hist_id_keys = (
+            "before_ids",
+            "preserved_slice_winner_ids",
+            "reseeded_ids",
+            "donor_inspiration_ids",
+        )
+        hist_keys = {"step", "island", "reason"} | set(hist_id_keys)
         for idx, h_item in enumerate(raw_hist):
             hobj = _strict_dict(h_item, f"reset_history[{idx}]")
-            if "island" in hobj and hobj["island"] not in registered_set:
-                raise ValueError(f"reset_history[{idx}] unknown island {hobj['island']!r}")
-            db.reset_history.append(dict(hobj))
+            if set(hobj.keys()) != hist_keys:
+                raise ValueError(
+                    f"reset_history[{idx}] keys {sorted(hobj.keys())} mismatch expected {sorted(hist_keys)}"
+                )
+            h_step = _strict_int(hobj["step"], f"reset_history[{idx}].step")
+            if h_step < 0 or h_step > step:
+                raise ValueError(f"reset_history[{idx}].step={h_step} out of [0, {step}]")
+            h_isl = _strict_str(hobj["island"], f"reset_history[{idx}].island")
+            if h_isl not in registered_set:
+                raise ValueError(f"reset_history[{idx}] unknown island {h_isl!r}")
+            h_reason = _strict_str(hobj["reason"], f"reset_history[{idx}].reason")
+            sanitized: Dict[str, Any] = {
+                "step": h_step,
+                "island": h_isl,
+                "reason": h_reason,
+            }
+            for lk in hist_id_keys:
+                raw_ids = hobj[lk]
+                if type(raw_ids) is not list:
+                    raise ValueError(
+                        f"reset_history[{idx}].{lk} must be a list, got {type(raw_ids).__name__}"
+                    )
+                sanitized[lk] = [
+                    _strict_str(cid, f"reset_history[{idx}].{lk}[{c_idx}]")
+                    for c_idx, cid in enumerate(raw_ids)
+                ]
+            db.reset_history.append(sanitized)
 
         return db
 
