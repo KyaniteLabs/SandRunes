@@ -169,10 +169,10 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const uint ib32 = (idx % 32) / 4;
     const uint ib8 = idx % 4;
 
-    const float d = float(data_a[ib].d);
-    const uint scale = (data_a[ib].scales[ib32] >> (2 * (ib8 & 2))) & 0xf;
+    const float d = float(data_a_packed16[ib].d);
+    const uint scale = (uint(data_a_packed16[ib].scales[ib32 >> 1u]) >> (8u * (ib32 & 1u) + 2u * (ib8 & 2u))) & 0xFu;
     const FLOAT_TYPE db = FLOAT_TYPE(d * 0.25 * (0.5 + scale));
-    const uint qs = data_a[ib].qs[4 * ib32 + ib8];
+    const uint qs = uint(data_a_packed16[ib].qs[4u * ib32 + ib8]);
     const uint sign7 = qs >> 9;
     const uint sign = sign7 | (bitCount(sign7) << 7);
     const uvec2 grid = iq2xs_grid[qs & 511];

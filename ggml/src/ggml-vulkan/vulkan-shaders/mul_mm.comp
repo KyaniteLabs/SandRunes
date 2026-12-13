@@ -87,7 +87,7 @@ uint mm_load_vec_a() {
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 #ifndef MULMAT_QUANT
-#if !defined(DATA_A_IQ1_M) && !defined(DATA_A_IQ2_S) && !defined(DATA_A_IQ3_XXS) && !defined(DATA_A_IQ3_S)
+#if !defined(DATA_A_IQ1_M) && !defined(DATA_A_IQ2_XS) && !defined(DATA_A_IQ2_S) && !defined(DATA_A_IQ3_XXS) && !defined(DATA_A_IQ3_S)
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 #endif
 #if defined(DATA_A_F32)
