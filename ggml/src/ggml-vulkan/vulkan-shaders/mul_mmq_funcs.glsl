@@ -283,14 +283,14 @@ void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
         buf_a[buf_ib].qs[iqs + 4] = mmq_a_store(pack32(i8vec4(kvalues_mxfp4[i_a1.x], kvalues_mxfp4[i_a1.y], kvalues_mxfp4[i_a1.z], kvalues_mxfp4[i_a1.w])));
 
         if (iqs == 0) {
-            buf_a[buf_ib].d = FLOAT_TYPE(e8m0_to_fp32(e) * 0.5);
+            buf_a[buf_ib].d = e8m0_to_fp32(e) * 0.5f;
         }
     } else {
         buf_a[buf_ib].qs[iqs] = 0;
         buf_a[buf_ib].qs[iqs + 4] = 0;
 
         if (iqs == 0) {
-            buf_a[buf_ib].d = FLOAT_TYPE(0.0f);
+            buf_a[buf_ib].d = 0.0f;
         }
     }
 }
@@ -315,7 +315,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
     }
 
     precise float q_scaled = float(q_sum) * float(cache_b.ds.x);
-    return ACC_TYPE(q_scaled * float(cache_a[ib_a].d));
+    return ACC_TYPE(q_scaled * cache_a[ib_a].d);
 }
 #endif
 

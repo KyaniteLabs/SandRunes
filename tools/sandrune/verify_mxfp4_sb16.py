@@ -223,11 +223,34 @@ def proof_6_dp4a_q8_1_scale_order():
 
     assert float(max_q_scaled) == 49152.0 * 0.5 * 65504.0 < flt_max, f"Unexpected max |q_scaled|: {max_q_scaled}"
     assert min_nonzero_q_scaled == np.float32(2.0 ** -25) > flt_min_norm
-    # Contrast: naive da * dsb.x overflows to +Inf for (e=254, dsb=16) and (e=251, dsb=16)
+    # MMQ stages d = e8m0_to_fp32(e) * 0.5 in FP32 and forms (q_sum * dsb.x) before multiplying d.
+    max_q_scaled_mmq = np.float32(0.0)
+    for e in range(255):
+        da_half = np.float32(np.float32(e8m0_to_fp32(e)) * np.float32(0.5))
+        assert np.isfinite(da_half), f"Non-finite FP32 staged da_half at e={e}: {da_half}"
+    for q in q_bounds:
+        for dsb in dsb_bounds:
+            q_scaled_mmq = np.float32(np.float32(q) * dsb)
+            assert np.isfinite(q_scaled_mmq), f"Non-finite q_scaled_mmq at q={q}, dsb={dsb}"
+            a_qm = np.float32(abs(float(q_scaled_mmq)))
+            if a_qm > max_q_scaled_mmq:
+                max_q_scaled_mmq = a_qm
+            for e in range(255):
+                da_half = np.float32(np.float32(e8m0_to_fp32(e)) * np.float32(0.5))
+                with np.errstate(over="ignore"):
+                    out_mmq = np.float32(q_scaled_mmq * da_half)
+                if q == 0 or dsb == 0.0:
+                    assert np.isfinite(out_mmq) and out_mmq == 0.0, f"MMQ Inf*0 NaN at q={q}, dsb={dsb}, e={e}: {out_mmq}"
+                if e == 251 and q == 1 and dsb == np.float32(16.0):
+                    assert np.isfinite(out_mmq) and out_mmq == np.float32(2.0 ** 127), f"Expected 2^127, got {out_mmq}"
+    assert float(max_q_scaled_mmq) == 49152.0 * 65504.0 < flt_max, f"Unexpected max |q_scaled_mmq|: {max_q_scaled_mmq}"
+    # Contrast: naive da * dsb.x or FP16-staged block_a_cache.d overflows to +Inf for e=254 and e=251
     with np.errstate(over="ignore"):
         assert np.isinf(np.float32(np.float32(e8m0_to_fp32(254)) * np.float32(16.0)))
         assert np.isinf(np.float32(np.float32(e8m0_to_fp32(251)) * np.float32(16.0)))
-    print(f"  [PASS] (q_sum*0.5)*dsb.x bounded [{float(min_nonzero_q_scaled):.3e}, {float(max_q_scaled):.4e}] << FLT_MAX; e=254/251 DP4A finite.")
+        assert np.isinf(np.float16(e8m0_to_fp32(254) * 0.5))
+        assert np.isinf(np.float16(e8m0_to_fp32(251) * 0.5))
+    print(f"  [PASS] (q_sum*0.5)*dsb.x bounded [{float(min_nonzero_q_scaled):.3e}, {float(max_q_scaled):.4e}] and MMQ FP32 staging max={float(max_q_scaled_mmq):.4e} << FLT_MAX; e=254/251 DP4A & MMQ finite.")
 
 
 def main():
