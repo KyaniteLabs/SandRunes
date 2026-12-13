@@ -1,4 +1,4 @@
-# Sandrune Code Review Checklist
+# SandRunes Code Review Checklist
 
 Consult this checklist during **review** of Vulkan C++/GLSL, fusion, numerical, or CLI changes. Mechanical checks (syntax, lint, dashes, version sync, formal suite, ASCII) belong in `python3 tools/sandrune/preflight_check.py`; this document covers **judgement calls** that deterministic linters miss.
 

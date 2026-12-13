@@ -1,8 +1,8 @@
-# Sandrune
+# SandRunes
 
 > Apple Silicon Linux local AI inference engine (`KyaniteLabs/sandrune`) built on `llama.cpp` + Mesa Honeykrisp Vulkan 1.4 with live Apple AGX `0x6f` hardware matrix cores (`VK_KHR_cooperative_matrix`), 1-bit `Q1_0` Zero-`pcw` Bit-Plane Popcount, MoE `MUL_MAT_ID` batching, and Zero-Bounce UMA loading.
 
-Sandrune `v0.6.0` supports 185 model architectures across all 30 GGUF data types on Asahi and Omarchy Linux ARM64 plus NVIDIA, AMD RADV, and Intel ANV Vulkan, verified by full all-op `test-backend-ops` sweeps under both stock Mesa 26.3.1 and live `HK_ENABLE_COOPMAT=1` plus a 14-check verification & property-testing suite (10 Z3 SMT equation models, explicit-state BFS model checking, 2 SymPy checks, and 2,500 Hypothesis CLI fuzz cases).
+SandRunes `v0.6.0` supports 185 model architectures across all 30 GGUF data types on Asahi and Omarchy Linux ARM64 plus NVIDIA, AMD RADV, and Intel ANV Vulkan, verified by full all-op `test-backend-ops` sweeps under both stock Mesa 26.3.1 and live `HK_ENABLE_COOPMAT=1` plus a 14-check verification & property-testing suite (10 Z3 SMT equation models, explicit-state BFS model checking, 2 SymPy checks, and 2,500 Hypothesis CLI fuzz cases).
 
 ## Core Documentation
 
@@ -16,7 +16,7 @@ Sandrune `v0.6.0` supports 185 model architectures across all 30 GGUF data types
 
 ## Source Code & Shaders
 
-- [ggml/src/ggml-vulkan/ggml-vulkan.cpp](ggml/src/ggml-vulkan/ggml-vulkan.cpp): Sandrune GGML Vulkan backend (`v0.6.0`) — 16-warp `128x128 BK=64` dense, 8-warp `128x32 BK=64` (`WM=16, WN=32`) and `128x64 BK=64` MoE AGX `0x6f` coopmat tiles with subgroup `MUL_MAT_ID` store barrier, native `Q1_0_SB8` `mul_mm`, DP4A `uvec4 packed128` `Q4_K`/`Q5_K`, `RMS_NORM_SANDWICH`/`ADD_RMS_NORM_MUL`/`SSM_CONV_MUL` graph fusions, `RMS_NORM` subgroup reduction, per-quant AGX matvec dispatch (`sg2_nr4`/`sg2_nr6`, `MMID_BATCH`, `tpe` tile selection, `prefer_f16_b`), auto M1–M4 core detection, `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, and `SANDRUNE_PROF=1`.
+- [ggml/src/ggml-vulkan/ggml-vulkan.cpp](ggml/src/ggml-vulkan/ggml-vulkan.cpp): SandRunes GGML Vulkan backend (`v0.6.0`) — 16-warp `128x128 BK=64` dense, 8-warp `128x32 BK=64` (`WM=16, WN=32`) and `128x64 BK=64` MoE AGX `0x6f` coopmat tiles with subgroup `MUL_MAT_ID` store barrier, native `Q1_0_SB8` `mul_mm`, DP4A `uvec4 packed128` `Q4_K`/`Q5_K`, `RMS_NORM_SANDWICH`/`ADD_RMS_NORM_MUL`/`SSM_CONV_MUL` graph fusions, `RMS_NORM` subgroup reduction, per-quant AGX matvec dispatch (`sg2_nr4`/`sg2_nr6`, `MMID_BATCH`, `tpe` tile selection, `prefer_f16_b`), auto M1–M4 core detection, `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, and `SANDRUNE_PROF=1`.
 - [ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp): Cooperative-matrix matmul shader with Row-Major `buf_b_rm` (`COOPMAT_B_ROW_MAJOR`) and safe `COOPMAT_STAGE_ALIAS_BUF_A` shared-memory aliasing (`32.0 KiB` exact at `128x128 BK=64`).
 - [ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl](ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl): Prefill dequantization kernels including single-`uvec4` `Q4_K`/`Q5_K` headers, zero-`i2f` FP16 bit-cast dequant (`Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`), and `BK=64` support for `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`F8_E4M3`.
 - [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp): 8-lane 128-bit `uvec4` coalesced `Q4_K` decode shader using zero-`i2f` `0x6400`/`0x5400` FP16 bit-casting (`286.96 us`, `115.1 GB/s`) and portable `gl_Subgroup*` math.
@@ -46,13 +46,13 @@ Sandrune `v0.6.0` supports 185 model architectures across all 30 GGUF data types
 
 ## Omarchy & CLI Integration
 
-- [tools/sandrune/sandrune](tools/sandrune/sandrune): Apple Silicon Linux control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `preload`) with cgroup v2 OOM guardrails, `macsmc_hwmon` AC/battery telemetry, `--coopmat`, `--moe-k`, `--loop`, and `--engram`.
-- [tools/sandrune/sandrune-tui](tools/sandrune/sandrune-tui): Zero-dependency Python `curses` terminal UI inheriting the Omarchy ANSI palette, with `--once` headless snapshot mode.
+- [tools/sandrune/sandrune](tools/sandrune/sandrune): Apple Silicon Linux control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `preload`; alias: `sandrunes`) with cgroup v2 OOM guardrails, `macsmc_hwmon` AC/battery telemetry, `--coopmat`, `--moe-k`, `--loop`, and `--engram`.
+- [tools/sandrune/sandrune-tui](tools/sandrune/sandrune-tui): Zero-dependency Python `curses` terminal UI inheriting the Omarchy ANSI palette, with `--once` headless snapshot mode (alias: `sandrunes-tui`).
 
 ## Upstream Patches & Attribution
 
 - [docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch](docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch): 13-file (`+543/-5` LOC) Mesa 27.0 Honeykrisp `VK_KHR_cooperative_matrix` (`0x6f`) patch for isolated local ICD builds.
-- [LICENSE](LICENSE): MIT License covering Sandrune and its upstream `ggml-org/llama.cpp` base.
+- [LICENSE](LICENSE): MIT License covering SandRunes and its upstream `ggml-org/llama.cpp` base.
 - [CONTRIBUTING.md](CONTRIBUTING.md): Upstream contribution guidelines and review standards.
 
 ## Optional
@@ -61,4 +61,4 @@ Sandrune `v0.6.0` supports 185 model architectures across all 30 GGUF data types
 - [Omarchy Hyprland Rules](tools/sandrune/omarchy/hyprland-sandrune.conf): Floating `980x640` windowrule and `Super+Shift+I` keybind.
 - [Arch AUR PKGBUILD](tools/sandrune/omarchy/PKGBUILD): Arch ARM packaging template for `sandrune-git` (`vulkan-asahi`, `openssl`, `llama-mtmd-cli`).
 - [Reference TOML Presets](tools/sandrune/recipes/README.md): 16 GiB MacBook presets for 15B MoE, 27B 1-bit `Q1_0`, and 64K long-context.
-- [Sandrune Docs Index](docs/sandrune/INDEX.md): Cross-document navigation hub for humans and AI agents.
+- [SandRunes Docs Index](docs/sandrune/INDEX.md): Cross-document navigation hub for humans and AI agents.
