@@ -77,6 +77,20 @@ def _validate_prob_pair(
     return p_out, q_out
 
 
+def _clamp_unit_metric(value: float, label: str, tol: float = 1e-9) -> float:
+    """Reject non-finite or out-of-range values before clamping <= tol boundary noise into [0, 1]."""
+    vf = float(value)
+    if not math.isfinite(vf):
+        raise ValueError(f"{label}: non-finite metric {value}")
+    if vf < -tol or vf > 1.0 + tol:
+        raise ValueError(f"{label}: metric out of [0, 1]: {vf}")
+    if vf < 0.0:
+        return 0.0
+    if vf > 1.0:
+        return 1.0
+    return vf
+
+
 def validate_tvd_accept_identity(
     tvd: float,
     accept_prob: float,
@@ -196,12 +210,13 @@ def cross_entropy_target(q: Sequence[float], target_id: int, eps: float = 1e-12)
         raise ValueError(f"eps must be finite and > 0, got {eps}")
     if not q:
         raise ValueError("q must be non-empty")
+    for idx, val in enumerate(q):
+        qf = float(val)
+        if not math.isfinite(qf) or qf < 0.0:
+            raise ValueError(f"q[{idx}] must be finite and >= 0, got {val}")
     if target_id < 0 or target_id >= len(q):
         raise IndexError(f"target_id {target_id} out of range [0, {len(q)})")
-    qt = float(q[target_id])
-    if not math.isfinite(qt) or qt < 0.0:
-        raise ValueError(f"q[{target_id}] must be finite and >= 0, got {q[target_id]}")
-    return -math.log(max(qt, eps))
+    return -math.log(max(float(q[target_id]), eps))
 
 
 def gemma4_tvd_loss(
@@ -233,7 +248,7 @@ def vocab_subset_metrics(p: Sequence[float], subset_ids: set[int] | Sequence[int
         p_vals.append(vf)
     allowed = subset_ids if isinstance(subset_ids, set) else set(subset_ids)
     mass = sum(p_vals[i] for i in allowed if 0 <= i < len(p_vals))
-    mass = max(0.0, min(1.0, mass))
+    mass = _clamp_unit_metric(mass, "vocab_subset_metrics.mass")
     argmax_id = max(range(len(p_vals)), key=lambda i: p_vals[i])
     return {
         "subset_mass": mass,
@@ -325,16 +340,24 @@ def decide_astra_verdict(
 
     tail_limited_info: dict[str, Any] = {}
     if part_a_summary:
-        # Check prefix vs frequency ceiling gap across practical limits (16384, 32768)
+        # Validate every Part A tail entry and check prefix vs freq gaps at practical limits (16384, 32768)
         for temp_key, temp_block in part_a_summary.items():
+            if not isinstance(temp_block, dict):
+                raise ValueError(f"part_a_summary.{temp_key} must be a dict")
             t_gaps: dict[str, Any] = {}
-            for dom in ("english", "code"):
-                dom_rows = temp_block.get(dom, {})
-                for lim_key in ("16384", "32768"):
-                    if lim_key in dom_rows:
-                        row = dom_rows[lim_key]
-                        pref_tail = float(row["prefix"]["excluded_tail_mass"])
-                        freq_tail = float(row["freq"]["excluded_tail_mass"])
+            for dom, dom_rows in temp_block.items():
+                if not isinstance(dom_rows, dict):
+                    raise ValueError(f"part_a_summary.{temp_key}.{dom} must be a dict")
+                for lim_key, row in dom_rows.items():
+                    pref_tail = float(row["prefix"]["excluded_tail_mass"])
+                    freq_tail = float(row["freq"]["excluded_tail_mass"])
+                    for strat_name, tval in (("prefix", pref_tail), ("freq", freq_tail)):
+                        if not math.isfinite(tval) or tval < 0.0 or tval > 1.0:
+                            raise ValueError(
+                                f"part_a_summary.{temp_key}.{dom}.{lim_key}.{strat_name}: "
+                                f"invalid excluded_tail_mass={tval}"
+                            )
+                    if dom in ("english", "code") and lim_key in ("16384", "32768"):
                         t_gaps[f"{dom}_M{lim_key}"] = {
                             "prefix_tail_mass": round(pref_tail, 6),
                             "freq_tail_mass": round(freq_tail, 6),
@@ -1120,6 +1143,8 @@ def _run_part_a_audit(
         for dom in ("english", "code"):
             h_t = eval_data[dom]["h_t"].float()
             n_pos = int(h_t.shape[0])
+            if n_pos <= 0:
+                raise ValueError(f"part_a.{tkey}.{dom}: empty eval_data")
             domain_counts[dom] = n_pos
             accum: dict[str, dict[str, dict[str, float]]] = {}
             for lim in masks:
@@ -1141,6 +1166,12 @@ def _run_part_a_audit(
                         logits_f64 = logits_f64 / float(temp)
                     probs = F.softmax(logits_f64, dim=-1)
                     probs = probs / probs.sum(dim=-1, keepdim=True)
+                    if (
+                        not bool(torch.isfinite(hc).all().item())
+                        or not bool(torch.isfinite(logits_f64).all().item())
+                        or not bool(torch.isfinite(probs).all().item())
+                    ):
+                        raise ValueError(f"part_a.{tkey}.{dom}: non-finite hidden state, logits, or probs")
                     top1_ids = logits_f64.argmax(dim=-1)
 
                     for lim, mpair in masks.items():
@@ -1159,13 +1190,14 @@ def _run_part_a_audit(
                 for strat, sums in strats.items():
                     raw_mass = sums["mass"] / float(n_pos)
                     raw_top1 = sums["top1"] / float(n_pos)
-                    if raw_mass > 1.0 and raw_mass <= 1.0 + 1e-9:
-                        raw_mass = 1.0
-                    elif raw_mass < 0.0 and raw_mass >= -1e-9:
-                        raw_mass = 0.0
-                    if raw_top1 > 1.0 and raw_top1 <= 1.0 + 1e-9:
-                        raw_top1 = 1.0
-                    mean_mass = max(0.0, min(1.0, raw_mass))
+                    mean_mass = _clamp_unit_metric(
+                        raw_mass,
+                        label=f"part_a.{tkey}.{dom}.{lkey}.{strat}.mass",
+                    )
+                    mean_top1 = _clamp_unit_metric(
+                        raw_top1,
+                        label=f"part_a.{tkey}.{dom}.{lkey}.{strat}.top1",
+                    )
                     mean_tail = 1.0 - mean_mass
                     validate_tvd_accept_identity(
                         mean_tail,
@@ -1185,7 +1217,7 @@ def _run_part_a_audit(
                         "n_positions": n_pos,
                         "max_accept_prob": r_mass,
                         "excluded_tail_mass": r_tail,
-                        "greedy_top1_in_subset": round(max(0.0, min(1.0, raw_top1)), 6),
+                        "greedy_top1_in_subset": round(mean_top1, 6),
                     }
             results[tkey][dom] = dom_out
 
@@ -1201,11 +1233,14 @@ def _run_part_a_audit(
                 c_sums = domain_totals["code"][lkey][strat]
                 raw_mass = (e_sums["mass"] + c_sums["mass"]) / float(n_tot)
                 raw_top1 = (e_sums["top1"] + c_sums["top1"]) / float(n_tot)
-                if raw_mass > 1.0 and raw_mass <= 1.0 + 1e-9:
-                    raw_mass = 1.0
-                elif raw_mass < 0.0 and raw_mass >= -1e-9:
-                    raw_mass = 0.0
-                mean_mass = max(0.0, min(1.0, raw_mass))
+                mean_mass = _clamp_unit_metric(
+                    raw_mass,
+                    label=f"part_a.{tkey}.combined.{lkey}.{strat}.mass",
+                )
+                mean_top1 = _clamp_unit_metric(
+                    raw_top1,
+                    label=f"part_a.{tkey}.combined.{lkey}.{strat}.top1",
+                )
                 mean_tail = 1.0 - mean_mass
                 validate_tvd_accept_identity(
                     mean_tail,
@@ -1225,7 +1260,7 @@ def _run_part_a_audit(
                     "n_positions": n_tot,
                     "max_accept_prob": r_mass,
                     "excluded_tail_mass": r_tail,
-                    "greedy_top1_in_subset": round(max(0.0, min(1.0, raw_top1)), 6),
+                    "greedy_top1_in_subset": round(mean_top1, 6),
                 }
         results[tkey]["combined"] = combined_out
 
@@ -1398,6 +1433,17 @@ def _train_and_eval_mtp_adapter(
                 q_full = F.softmax(q_logits_full, dim=-1)
                 q_full = q_full / q_full.sum(dim=-1, keepdim=True)
                 q_top1 = q_logits_full.argmax(dim=-1)
+                if (
+                    not bool(torch.isfinite(hb).all().item())
+                    or not bool(torch.isfinite(hnb).all().item())
+                    or not bool(torch.isfinite(p_logits_f64).all().item())
+                    or not bool(torch.isfinite(q_logits_full).all().item())
+                    or not bool(torch.isfinite(p_full).all().item())
+                    or not bool(torch.isfinite(q_full).all().item())
+                ):
+                    raise ValueError(
+                        f"part_b.{active_v}.{objective}.{dom}: non-finite hidden state, logits, or probs"
+                    )
 
                 tvd_vec = 0.5 * (p_full - q_full).abs().sum(dim=-1)
                 acc_vec = torch.minimum(p_full, q_full).sum(dim=-1)

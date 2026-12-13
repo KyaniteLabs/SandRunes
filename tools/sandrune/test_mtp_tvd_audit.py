@@ -285,8 +285,13 @@ class TestMtpTvdMathAndBounds(unittest.TestCase):
             mta.kl_divergence([0.5, float("inf")], [0.5, 0.5])
         with self.assertRaises(ValueError):
             mta.cross_entropy_target([float("nan"), 1.0], 0)
+        for bad_non_target in (float("nan"), float("inf"), float("-inf"), -0.1):
+            with self.assertRaises(ValueError):
+                mta.cross_entropy_target([1.0, bad_non_target], 0)
         with self.assertRaises(ValueError):
             mta.vocab_subset_metrics([-0.1, 1.0], {1})
+        with self.assertRaises(ValueError):
+            mta.vocab_subset_metrics([0.5, float("nan")], {0})
         with self.assertRaises(ValueError):
             mta.softmax_1d([1.0, float("inf")])
 
@@ -463,6 +468,57 @@ class TestMtpTvdMathAndBounds(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 mta.validate_receipt_consistency(spoof_verdict)
+
+    def test_part_a_tail_validation_and_nan_clamping_rejection(self) -> None:
+        """Reject non-finite/out-of-range Part A tail inputs in verdict and NaN hidden states."""
+        valid_part_b = {
+            "full": {
+                "CE_only": {"combined": {"accept_prob": 0.20, "expected_accepted_tokens": 0.20}},
+                "Gemma4_TVD": {"combined": {"accept_prob": 0.22, "expected_accepted_tokens": 0.22}},
+            }
+        }
+        for strat in ("prefix", "freq"):
+            for bad_tail in (float("nan"), float("inf"), float("-inf"), -0.01, 1.05):
+                other = 0.05 if strat == "prefix" else 0.10
+                bad_part_a = {
+                    "T=1.0": {
+                        "english": {
+                            "16384": {
+                                "prefix": {"excluded_tail_mass": bad_tail if strat == "prefix" else other},
+                                "freq": {"excluded_tail_mass": bad_tail if strat == "freq" else other},
+                            }
+                        }
+                    }
+                }
+                with self.assertRaises(ValueError):
+                    mta.decide_astra_verdict(valid_part_b, bad_part_a)
+
+        self.assertEqual(mta._clamp_unit_metric(0.0, "ok"), 0.0)
+        self.assertEqual(mta._clamp_unit_metric(0.5, "ok"), 0.5)
+        self.assertEqual(mta._clamp_unit_metric(1.0, "ok"), 1.0)
+        self.assertEqual(mta._clamp_unit_metric(-1e-12, "ok"), 0.0)
+        self.assertEqual(mta._clamp_unit_metric(1.0 + 1e-12, "ok"), 1.0)
+        for bad_val in (float("nan"), float("inf"), float("-inf"), -0.01, 1.01):
+            with self.assertRaises(ValueError):
+                mta._clamp_unit_metric(bad_val, "bad")
+
+        try:
+            import torch
+        except ImportError:
+            return
+
+        w = torch.randn((8, 4), dtype=torch.float32)
+        nan_h = torch.tensor([[0.1, 0.2, 0.3, 0.4], [0.1, float("nan"), 0.3, 0.4]], dtype=torch.float32)
+        ok_h = torch.tensor([[0.1, 0.2, 0.3, 0.4], [0.2, 0.1, 0.4, 0.3]], dtype=torch.float32)
+        eval_data = {"english": {"h_t": nan_h}, "code": {"h_t": ok_h}}
+        with self.assertRaises(ValueError):
+            mta._run_part_a_audit(
+                w,
+                eval_data,
+                Counter({0: 5, 1: 4, 2: 3, 3: 2}),
+                vocab_limits=(4,),
+                temperatures=(1.0,),
+            )
 
 
 if __name__ == "__main__":
