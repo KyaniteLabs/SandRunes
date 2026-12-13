@@ -244,11 +244,18 @@ struct block_a_prefetch {
 
 block_a_prefetch block_a_load(uint ib, uint loadr) {
     block_a_prefetch blk;
-    blk.qs = pack32(u8vec4(data_a[ib].qs[loadr * 4],
-                            data_a[ib].qs[loadr * 4 + 1],
-                            data_a[ib].qs[loadr * 4 + 2],
-                            data_a[ib].qs[loadr * 4 + 3]));
-    blk.e = data_a[ib].e;
+    if (MXFP4_SB16 != 0u) {
+        const uint sb = ib >> 4u;
+        const uint bi = ib & 15u;
+        blk.qs = data_a_mxfp4_sb16_u32[sb].qs[(bi << 2u) | loadr];
+        blk.e  = (loadr == 0) ? data_a_mxfp4_sb16_u32[sb].e[bi] : uint8_t(0);
+    } else {
+        blk.qs = pack32(u8vec4(data_a[ib].qs[loadr * 4],
+                                data_a[ib].qs[loadr * 4 + 1],
+                                data_a[ib].qs[loadr * 4 + 2],
+                                data_a[ib].qs[loadr * 4 + 3]));
+        blk.e = data_a[ib].e;
+    }
     return blk;
 }
 

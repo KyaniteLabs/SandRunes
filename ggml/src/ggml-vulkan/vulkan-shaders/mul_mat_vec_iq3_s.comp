@@ -36,16 +36,58 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
     const uint half_id = itid & 1u;
     const uint y_idx = i * QUANT_K + 32u * ib32 + 16u * half_id;
 
+#ifdef MUL_MAT_ID_BATCH
+    uint ibi = a_offset + first_row * num_blocks_per_row + i;
+    [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
+        const float d = float(data_a_packed16[ibi].d);
+        const uint scale = (uint(data_a_packed16[ibi].scales[ib32 >> 2u]) >> (4u * (ib32 & 3u))) & 0xFu;
+        const FLOAT_TYPE db = FLOAT_TYPE(d * float(1u + 2u * scale));
+        const uint qh = (uint(data_a_packed16[ibi].qh[ib32 >> 1u]) >> (8u * (ib32 & 1u))) & 0xFFu;
+        const uint sgn16 = uint(data_a_packed16[ibi].signs[2u * ib32 + half_id]);
+        const uint q_base = 4u * ib32 + 2u * half_id;
+        const uint qw = pack32(u16vec2(
+            data_a_packed16[ibi].qs[q_base],
+            data_a_packed16[ibi].qs[q_base + 1u]));
+        ibi += num_blocks_per_row;
+        [[unroll]] for (uint l = 0u; l < 2u; ++l) {
+            const uint ll = 2u * half_id + l;
+            const uint qs0 = ((qw >> (16u * l)) & 0xFFu) | (((qh >> (2u * ll)) & 1u) << 8u);
+            const uint qs1 = ((qw >> (16u * l + 8u)) & 0xFFu) | (((qh >> (2u * ll + 1u)) & 1u) << 8u);
+            const uint sign = (sgn16 >> (8u * l)) & 0xFFu;
+            const f16vec4 g0 = sh_g3s[qs0];
+            const f16vec4 g1 = sh_g3s[qs1];
+            const uvec2 sm0 = sh_smask16[sign & 15u];
+            const uvec2 sm4 = sh_smask16[sign >> 4u];
+            const f16vec2 w0_e = unpackFloat2x16(packFloat2x16(g0.xy) ^ sm0.x);
+            const f16vec2 w0_o = unpackFloat2x16(packFloat2x16(g0.zw) ^ sm0.y);
+            const f16vec2 w1_e = unpackFloat2x16(packFloat2x16(g1.xy) ^ sm4.x);
+            const f16vec2 w1_o = unpackFloat2x16(packFloat2x16(g1.zw) ^ sm4.y);
+
+            [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+                if (j < batch_n_cols) {
+                    const uint base_b = ((batch_b_off[j] + y_idx) >> 2u) + 2u * l;
+                    const vec4 b0 = vec4(data_b_v4[base_b + 0u]);
+                    const vec4 b4 = vec4(data_b_v4[base_b + 1u]);
+                    const f16vec2 acc = fma(f16vec2(b0.xz), w0_e,
+                                        fma(f16vec2(b0.yw), w0_o,
+                                        fma(f16vec2(b4.xz), w1_e,
+                                            f16vec2(b4.yw) * w1_o)));
+                    temp[j][n] = fma(db, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
+                }
+            }
+        }
+    }
+#else
     FLOAT_TYPE dbs[NUM_ROWS];
     uint qh_s[NUM_ROWS];
     uint sgn16_s[NUM_ROWS];
     uint qs_w[NUM_ROWS];
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const float d = float(data_a[ibi].d);
-        const uint scale = (data_a[ibi].scales[ib32 >> 1u] >> (4u * (ib32 & 1u))) & 0xFu;
+        const float d = float(data_a_packed16[ibi].d);
+        const uint scale = (uint(data_a_packed16[ibi].scales[ib32 >> 2u]) >> (4u * (ib32 & 3u))) & 0xFu;
         dbs[n] = FLOAT_TYPE(d * float(1u + 2u * scale));
-        qh_s[n] = uint(data_a[ibi].qh[ib32]);
+        qh_s[n] = (uint(data_a_packed16[ibi].qh[ib32 >> 1u]) >> (8u * (ib32 & 1u))) & 0xFFu;
         sgn16_s[n] = uint(data_a_packed16[ibi].signs[2u * ib32 + half_id]);
         const uint q_base = 4u * ib32 + 2u * half_id;
         qs_w[n] = pack32(u16vec2(
@@ -130,11 +172,16 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
             }
         }
     }
+#endif
 }
 
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
-    uint a_offset, b_offset, d_offset;
+    uint a_offset, b_offset = 0u, d_offset = 0u;
+#ifdef MUL_MAT_ID_BATCH
+    get_offsets_batch(a_offset);
+#else
     get_offsets(a_offset, b_offset, d_offset);
+#endif
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
@@ -153,13 +200,26 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     }
 
+#ifdef MUL_MAT_ID_BATCH
+    if (!expert_skip) {
+        for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
+            calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+    }
+    reduce_result_batch(temp, first_row, num_rows, tid);
+#else
     for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
         calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
+#endif
 }
 
 void main() {
+#ifdef MUL_MAT_ID_BATCH
+    if (gl_WorkGroupID.y >= uint(data_ids[0])) {
+        return;
+    }
+#endif
     init_agx_iq3s_luts();
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
     const uint sg_per_wg = gl_NumSubgroups;

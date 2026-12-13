@@ -254,13 +254,27 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 #endif
 
 #if defined(DATA_A_MXFP4)
-// 1-byte loads for mxfp4 blocks (17 bytes)
+// 4-byte aligned SoA loads when MXFP4_SB16 != 0, else 1-byte AoS loads (17 bytes)
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
-        const uint32_t qs = pack32(u8vec4(data_a[ib].qs[iqs * 4    ],
-                                          data_a[ib].qs[iqs * 4 + 1],
-                                          data_a[ib].qs[iqs * 4 + 2],
-                                          data_a[ib].qs[iqs * 4 + 3]));
+        uint32_t qs;
+        uint8_t e = uint8_t(0);
+        if (MXFP4_SB16 != 0u) {
+            const uint sb = ib >> 4u;
+            const uint bi = ib & 15u;
+            qs = data_a_mxfp4_sb16_u32[sb].qs[(bi << 2u) | iqs];
+            if (iqs == 0) {
+                e = data_a_mxfp4_sb16_u32[sb].e[bi];
+            }
+        } else {
+            qs = pack32(u8vec4(data_a[ib].qs[iqs * 4    ],
+                               data_a[ib].qs[iqs * 4 + 1],
+                               data_a[ib].qs[iqs * 4 + 2],
+                               data_a[ib].qs[iqs * 4 + 3]));
+            if (iqs == 0) {
+                e = data_a[ib].e;
+            }
+        }
 
         const u8vec4 i_a0 = unpack8( qs       & 0x0F0F0F0F);
         const u8vec4 i_a1 = unpack8((qs >> 4) & 0x0F0F0F0F);
@@ -269,14 +283,14 @@ void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
         buf_a[buf_ib].qs[iqs + 4] = mmq_a_store(pack32(i8vec4(kvalues_mxfp4[i_a1.x], kvalues_mxfp4[i_a1.y], kvalues_mxfp4[i_a1.z], kvalues_mxfp4[i_a1.w])));
 
         if (iqs == 0) {
-            buf_a[buf_ib].d = FLOAT_TYPE(e8m0_to_fp32(data_a[ib].e) * 0.5);
+            buf_a[buf_ib].d = e8m0_to_fp32(e) * 0.5f;
         }
     } else {
         buf_a[buf_ib].qs[iqs] = 0;
         buf_a[buf_ib].qs[iqs + 4] = 0;
 
         if (iqs == 0) {
-            buf_a[buf_ib].d = FLOAT_TYPE(0.0f);
+            buf_a[buf_ib].d = 0.0f;
         }
     }
 }
@@ -300,7 +314,8 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
     }
 
-    return ACC_TYPE(float(cache_a[ib_a].d) * float(cache_b.ds.x) * float(q_sum));
+    precise float q_scaled = float(q_sum) * float(cache_b.ds.x);
+    return ACC_TYPE(q_scaled * cache_a[ib_a].d);
 }
 #endif
 
@@ -359,7 +374,8 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
     }
 
-    return ACC_TYPE(float(cache_a[ib_a].d) * float(cache_b.ds.x) * float(q_sum));
+    precise float q_scaled = float(q_sum) * float(cache_b.ds.x);
+    return ACC_TYPE(q_scaled * float(cache_a[ib_a].d));
 }
 #endif
 
@@ -724,7 +740,8 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
     }
 
-    return ACC_TYPE(float(cache_a[ib_a].d) * float(cache_b.ds.x) * float(q_sum));
+    precise float q_scaled = float(q_sum) * float(cache_b.ds.x);
+    return ACC_TYPE(q_scaled * float(cache_a[ib_a].d));
 }
 #endif
 

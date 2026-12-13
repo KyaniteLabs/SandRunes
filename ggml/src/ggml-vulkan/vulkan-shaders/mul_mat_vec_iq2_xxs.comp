@@ -9,9 +9,9 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
-shared f16vec4 sh_g0[256]; // (g0_e.x, g0_e.y, g0_o.x, g0_o.y)
-shared f16vec4 sh_g1[256]; // (g1_e.x, g1_e.y, g1_o.x, g1_o.y)
-shared uvec4 sh_smask[128];
+shared f16vec4 sh_g0[256];   // 4 KB pre-decoded (g0_e.x, g0_e.y, g0_o.x, g0_o.y)
+shared f16vec4 sh_g1[256];   // 4 KB pre-decoded (g1_e.x, g1_e.y, g1_o.x, g1_o.y)
+shared uvec4 sh_smask[128];  // 2 KB pre-decoded 7-bit + parity sign masks
 
 void init_agx_iq2xxs_luts() {
     const uint lid = gl_LocalInvocationID.x;
@@ -47,7 +47,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 #ifdef MUL_MAT_ID_BATCH
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const float d = float(data_a[ibi].d);
+        const float d = float(data_a_packed16[ibi].d);
         const uint signscale = pack32(u16vec2(
             data_a_packed16[ibi].qs[4u * ib32 + 2u],
             data_a_packed16[ibi].qs[4u * ib32 + 3u]));
@@ -80,6 +80,57 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
         }
     }
 #else
+    if (NUM_COLS >= 2u && NUM_ROWS <= 2u) {
+        // Weight-outer j-streamed phase eliminates B[NUM_COLS] pressure and multi-col SIMD16 spills.
+        FLOAT_TYPE dbs[NUM_ROWS];
+        uint sscales[NUM_ROWS];
+        uint qs_w[NUM_ROWS];
+        uint ibi = a_offset + first_row * num_blocks_per_row + i;
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const float d = float(data_a_packed16[ibi].d);
+            const uint signscale = pack32(u16vec2(
+                data_a_packed16[ibi].qs[4u * ib32 + 2u],
+                data_a_packed16[ibi].qs[4u * ib32 + 3u]));
+            dbs[n] = FLOAT_TYPE(d * 0.25 * (0.5 + float(signscale >> 28u)));
+            sscales[n] = signscale;
+            qs_w[n] = uint(data_a_packed16[ibi].qs[4u * ib32 + half_id]);
+            ibi += num_blocks_per_row;
+        }
+
+        [[dont_unroll]] for (uint l = 0u; l < 2u; ++l) {
+            f16vec2 w0_e[NUM_ROWS], w0_o[NUM_ROWS], w1_e[NUM_ROWS], w1_o[NUM_ROWS];
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const uint qs = (qs_w[n] >> (8u * l)) & 0xFFu;
+                const uint s7 = bitfieldExtract(sscales[n], int(7u * (2u * half_id + l)), 7);
+                const f16vec4 g0 = sh_g0[qs];
+                const f16vec4 g1 = sh_g1[qs];
+                const uvec4 sm = sh_smask[s7];
+                w0_e[n] = unpackFloat2x16(packFloat2x16(g0.xy) ^ sm.x);
+                w0_o[n] = unpackFloat2x16(packFloat2x16(g0.zw) ^ sm.y);
+                w1_e[n] = unpackFloat2x16(packFloat2x16(g1.xy) ^ sm.z);
+                w1_o[n] = unpackFloat2x16(packFloat2x16(g1.zw) ^ sm.w);
+            }
+
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const uint base_b = ((j * p.batch_stride_b + b_offset + y_idx) >> 2u) + 2u * l;
+                const B_TYPEV4 b0 = data_b_v4[base_b + 0u];
+                const B_TYPEV4 b4 = data_b_v4[base_b + 1u];
+                const f16vec2 b0_e = f16vec2(b0.xz);
+                const f16vec2 b0_o = f16vec2(b0.yw);
+                const f16vec2 b4_e = f16vec2(b4.xz);
+                const f16vec2 b4_o = f16vec2(b4.yw);
+                [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                    const f16vec2 acc = fma(b0_e, w0_e[n],
+                                        fma(b0_o, w0_o[n],
+                                        fma(b4_e, w1_e[n],
+                                            b4_o * w1_o[n])));
+                    temp[j][n] = fma(dbs[n], FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
+                }
+            }
+        }
+        return;
+    }
+
     uint32_t b0_eu[NUM_COLS][2], b0_ou[NUM_COLS][2];
     uint32_t b4_eu[NUM_COLS][2], b4_ou[NUM_COLS][2];
     [[unroll]] for (uint l = 0; l < 2u; ++l) {
@@ -96,7 +147,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const float d = float(data_a[ibi].d);
+        const float d = float(data_a_packed16[ibi].d);
         const uint signscale = pack32(u16vec2(
             data_a_packed16[ibi].qs[4u * ib32 + 2u],
             data_a_packed16[ibi].qs[4u * ib32 + 3u]));
