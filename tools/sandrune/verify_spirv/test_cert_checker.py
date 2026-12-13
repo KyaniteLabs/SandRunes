@@ -1496,6 +1496,53 @@ class TestCertificateChecker(unittest.TestCase):
         self.assertFalse(v_hf.ok)
         self.assertIn("ERR_CEGIS_EQUIV_UNPROVEN", v_hf.rejection_codes)
 
+        # 6. Astra Pass #3 P1-1 boundary: 11/12/13-var candidate vs 1-var q5_0_qh_scatter spec
+        # (bit 4 depends on 11, 12, or 13 variables -> 12 must NOT raise _SymSupportExceeded!)
+        for n_vars, mask, add_lsb, expected_code in (
+            (11, 0xFFE00000, 0x00200000, "ERR_CEGIS_SPEC_MISMATCH"),
+            (12, 0xFFF00000, 0x00100000, "ERR_CEGIS_SPEC_MISMATCH"),
+            (13, 0xFFF80000, 0x00080000, "ERR_CEGIS_EQUIV_UNPROVEN"),
+        ):
+            with self.subTest(boundary_support=n_vars):
+                b_cert = copy.deepcopy(valid_q5_cert)
+                b_insns = [
+                    cegis.SynthInsn(cegis.OP_AND_IMM, 0, mask),
+                    cegis.SynthInsn(cegis.OP_ADD_IMM, 1, add_lsb),
+                    cegis.SynthInsn(cegis.OP_LSHR_IMM, 2, 27),
+                    cegis.SynthInsn(cegis.OP_AND_IMM, 3, 16),
+                ]
+                b_cw = b_cert["witnesses"]["cegis_witness"]
+                b_cw["synthesized_len"] = len(b_insns)
+                b_cw["instructions"] = [
+                    {"op": i.op, "src1": i.src1, "src2_or_imm": i.src2_or_imm}
+                    for i in b_insns
+                ]
+                b_cw["test_vectors"] = [
+                    {"x": tv["x"], "expected_u32": cegis._eval_prog_concrete(b_insns, tv["x"])}
+                    for tv in b_cw["test_vectors"]
+                ]
+                b_spv = _build_minimal_cegis_spv(b_insns, q5_target.seed_examples[0], name="main")
+                b_sha = hashlib.sha256(b_spv).hexdigest()
+                b_cert["artifacts"]["candidate_spv_sha256"] = b_sha
+                b_cert["artifacts"]["candidate_spv_size_bytes"] = len(b_spv)
+                b_bind = ArtifactBindings(
+                    spec_id=valid_q5_bind.spec_id,
+                    target_profile=valid_q5_bind.target_profile,
+                    candidate_spv_sha256=b_sha,
+                    baseline_spv_sha256=valid_q5_bind.baseline_spv_sha256,
+                    canonical_spec_sha256=valid_q5_bind.canonical_spec_sha256,
+                    candidate_spv_bytes=b_spv,
+                    baseline_spv_bytes=valid_q5_bind.baseline_spv_bytes,
+                    canonical_spec_bytes=valid_q5_bind.canonical_spec_bytes,
+                )
+                v_bound = verify_certificate(b_cert, bindings=b_bind)
+                self.assertFalse(v_bound.ok)
+                self.assertIn(expected_code, v_bound.rejection_codes)
+
+                v_unbound = verify_certificate(b_cert, bindings=None)
+                self.assertFalse(v_unbound.ok)
+                self.assertIn(expected_code, v_unbound.rejection_codes)
+
 
 def run_falsification_report() -> None:
     controls, search_ms = _generate_valid_controls()

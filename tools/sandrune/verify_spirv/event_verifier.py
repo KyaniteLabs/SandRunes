@@ -1261,13 +1261,22 @@ def _check_memory_event_properties(
         k_dim = params.get("K")
         m_dim = params.get("M")
 
+        a_only_coords = ("dst_row_a", "loadr_a", "global_m")
+        b_only_coords = ("loadc_b", "l", "col_b", "dst_col_b", "global_n")
+        d_forbidden_coords = (
+            "loadc_b",
+            "l",
+            "col_b",
+            "dst_col_b",
+            "dst_row_a",
+            "loadr_a",
+            "k_local",
+            "global_k",
+        )
+
         if ev.space == "shared" and ev.op == "store":
-            is_a_tile = (
-                (region_obj is not None and region_obj.name == "buf_a")
-                or ("dst_row_a" in lc)
-                or ("loadr_a" in lc)
-            )
-            if is_a_tile:
+            rname = region_obj.name if region_obj is not None else (ev.region_name or "")
+            if rname == "buf_a" or rname.startswith("buf_a_"):
                 if not (
                     ("dst_row_a" in lc and _strict_int(lc["dst_row_a"]))
                     or ("loadr_a" in lc and _strict_int(lc["loadr_a"]))
@@ -1275,7 +1284,14 @@ def _check_memory_event_properties(
                     missing_items.append("dst_row_a|loadr_a")
                 if not _pos_int(bm):
                     missing_items.append("param:BM")
-            else:
+                if not ("k_local" in lc and _strict_int(lc["k_local"])):
+                    missing_items.append("k_local")
+                if not _pos_int(bk):
+                    missing_items.append("param:BK")
+                for bad_k in b_only_coords:
+                    if bad_k in lc:
+                        missing_items.append(f"contradictory_coord_for_a_tile:{bad_k}")
+            elif rname in ("buf_b", "buf_b_rm") or rname.startswith("buf_b_"):
                 if not (
                     has_col_pair
                     or ("col_b" in lc and _strict_int(lc["col_b"]))
@@ -1284,18 +1300,21 @@ def _check_memory_event_properties(
                     missing_items.append("loadc_b+l|col_b|dst_col_b")
                 if not _pos_int(bn):
                     missing_items.append("param:BN")
-            if not ("k_local" in lc and _strict_int(lc["k_local"])):
-                missing_items.append("k_local")
-            if not _pos_int(bk):
-                missing_items.append("param:BK")
+                if not ("k_local" in lc and _strict_int(lc["k_local"])):
+                    missing_items.append("k_local")
+                if not _pos_int(bk):
+                    missing_items.append("param:BK")
+                for bad_k in a_only_coords:
+                    if bad_k in lc:
+                        missing_items.append(f"contradictory_coord_for_b_tile:{bad_k}")
+            else:
+                missing_items.append(f"unrecognized_tail_shared_region:{rname}")
 
         elif ev.space == "storage" and ev.op == "load":
-            is_a_load = (
-                (binding_obj is not None and binding_obj.view_name.startswith("data_a"))
-                or ev.binding == 0
-                or "global_m" in lc
-            )
-            if is_a_load:
+            vname = binding_obj.view_name if binding_obj is not None else ev.view_name
+            is_a_view = vname == "data_a" or vname.startswith("data_a_") or vname.startswith("a_")
+            is_b_view = vname == "data_b" or vname.startswith("data_b_") or vname.startswith("b_")
+            if is_a_view or (not is_b_view and vname == "" and ev.binding == 0):
                 if not ("global_m" in lc and _strict_int(lc["global_m"])):
                     missing_items.append("global_m")
                 if not _pos_int(m_dim):
@@ -1308,7 +1327,10 @@ def _check_memory_event_properties(
                     missing_items.append("k_local")
                 if not _pos_int(bk):
                     missing_items.append("param:BK")
-            else:
+                for bad_k in b_only_coords:
+                    if bad_k in lc:
+                        missing_items.append(f"contradictory_coord_for_a_load:{bad_k}")
+            elif is_b_view or (not is_a_view and vname == "" and ev.binding == 1):
                 if not (has_col_pair or ("col_b" in lc and _strict_int(lc["col_b"]))):
                     missing_items.append("loadc_b+l|col_b")
                 if not _pos_int(bn):
@@ -1325,8 +1347,21 @@ def _check_memory_event_properties(
                     missing_items.append("global_k")
                 if not _pos_int(k_dim):
                     missing_items.append("param:K")
+                for bad_k in a_only_coords:
+                    if bad_k in lc:
+                        missing_items.append(f"contradictory_coord_for_b_load:{bad_k}")
+            else:
+                missing_items.append(f"unrecognized_tail_storage_load_target:{ev.binding}:{vname}")
 
         elif ev.space == "storage" and ev.op == "store":
+            vname = binding_obj.view_name if binding_obj is not None else ev.view_name
+            is_d_view = (
+                vname == "data_d"
+                or vname.startswith("data_d_")
+                or (vname == "" and ev.binding == 2)
+            )
+            if not is_d_view:
+                missing_items.append(f"unrecognized_tail_storage_store_target:{ev.binding}:{vname}")
             if not ("global_m" in lc and _strict_int(lc["global_m"])):
                 missing_items.append("global_m")
             if not _pos_int(m_dim):
@@ -1335,6 +1370,9 @@ def _check_memory_event_properties(
                 missing_items.append("global_n")
             if not _pos_int(n_dim):
                 missing_items.append("param:N")
+            for bad_k in d_forbidden_coords:
+                if bad_k in lc:
+                    missing_items.append(f"contradictory_coord_for_d_store:{bad_k}")
 
         # Also fail closed if any present optional tail coord lacks a positive int dim param.
         if (has_col_pair or "col_b" in lc or "dst_col_b" in lc) and not _pos_int(bn):

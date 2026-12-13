@@ -923,7 +923,54 @@ class EventVerifierFalsificationTests(unittest.TestCase):
             ],
         )
 
-        for label, tr in (
+        # Case 13..20: Astra Pass #3 P1-3 operand-role impersonation & contradictory metadata
+        full_b_params = {"BM": 128, "BN": 128, "BK": 64, "N": 100, "K": 64, "M": 128}
+        full_b_bindings = [
+            BufferBinding(0, "data_a", "float16_t", 2, 2, 128 * 64 * 2),
+            BufferBinding(1, "data_b", "float16_t", 2, 2, 64 * 100 * 2),
+            BufferBinding(2, "data_d", "float", 4, 4, 128 * 100 * 4),
+        ]
+        full_b_regions = [
+            SharedMemRegion("buf_a", 0, 128 * 64 * 2, elem_align=2),
+            SharedMemRegion("buf_b_rm", 16384, 64 * 128 * 2, elem_align=2),
+            SharedMemRegion("buf_unknown", 32768, 1024, elem_align=4),
+        ]
+        role_spoof_cases = [
+            (
+                "buf_b_store_loadr_a_spoof",
+                _mem("store", "shared", 0, 2, 2, 504, lane=0, region_name="buf_b_rm", logical_coords={"k_local": 0, "loadr_a": 0}),
+            ),
+            (
+                "buf_b_store_dst_row_a_spoof",
+                _mem("store", "shared", 0, 2, 2, 504, lane=0, region_name="buf_b_rm", logical_coords={"k_local": 0, "dst_row_a": 0}),
+            ),
+            (
+                "data_b_load_global_m_only_spoof",
+                _mem("load", "storage", 0, 4, 2, 507, lane=0, binding=1, view_name="data_b", logical_coords={"k_local": 0, "global_m": 0, "global_k": 0}),
+            ),
+            (
+                "data_b_load_missing_global_n_with_global_m",
+                _mem("load", "storage", 0, 4, 2, 507, lane=0, binding=1, view_name="data_b", logical_coords={"loadc_b": 96, "l": 3, "k_local": 0, "global_k": 0, "global_m": 0}),
+            ),
+            (
+                "data_b_load_missing_col_with_global_m",
+                _mem("load", "storage", 0, 4, 2, 507, lane=0, binding=1, view_name="data_b", logical_coords={"k_local": 0, "global_k": 0, "global_n": 99, "global_m": 0}),
+            ),
+            (
+                "data_b_load_contradictory_all_b_plus_global_m",
+                _mem("load", "storage", 0, 4, 2, 507, lane=0, binding=1, view_name="data_b", logical_coords={"loadc_b": 96, "l": 3, "k_local": 0, "global_k": 0, "global_n": 99, "global_m": 0}),
+            ),
+            (
+                "data_a_load_b_coords_spoof",
+                _mem("load", "storage", 0, 4, 2, 480, lane=0, binding=0, view_name="data_a", logical_coords={"loadc_b": 0, "l": 0, "k_local": 0, "global_n": 0, "global_k": 0}),
+            ),
+            (
+                "unrecognized_shared_region_store",
+                _mem("store", "shared", 0, 4, 4, 505, lane=0, region_name="buf_unknown", logical_coords={"k_local": 0, "loadc_b": 0, "l": 0}),
+            ),
+        ]
+
+        all_unsup_cases = [
             ("none", stripped_none),
             ("empty", stripped_empty),
             ("missing_bn", missing_bn),
@@ -936,7 +983,21 @@ class EventVerifierFalsificationTests(unittest.TestCase):
             ("storage_load_missing_col_b", storage_load_missing_col_b),
             ("storage_store_missing_global_m", storage_store_missing_global_m),
             ("invalid_bn_zero", invalid_bn_zero),
-        ):
+        ] + [
+            (
+                lbl,
+                KernelTrace(
+                    launch=base.launch,
+                    bindings=full_b_bindings,
+                    shared_regions=full_b_regions,
+                    params=full_b_params,
+                    events=[ev_obj],
+                ),
+            )
+            for lbl, ev_obj in role_spoof_cases
+        ]
+
+        for label, tr in all_unsup_cases:
             with self.subTest(case=label):
                 fast = verify_trace_fast(tr)
                 ref = verify_trace_reference(tr)
@@ -947,17 +1008,19 @@ class EventVerifierFalsificationTests(unittest.TestCase):
                 self.assertTrue(res.holds_par_eq and res.issues_with_eq)
                 self.assertTrue(any(i.code == "MISSING_PROOF_METADATA" for i in res.issues))
 
-        # Positive control: storage store with both valid global_m & global_n proves cleanly
-        valid_store = KernelTrace(
+        # Positive controls: valid A-load, buf_a store, and data_d store prove cleanly
+        valid_a_and_d = KernelTrace(
             launch=base.launch,
-            bindings=[BufferBinding(2, "data_d", "float", 4, 4, 128 * 100 * 4)],
-            shared_regions=[],
-            params={"BM": 128, "BN": 128, "BK": 64, "N": 100, "K": 64, "M": 128},
+            bindings=full_b_bindings,
+            shared_regions=full_b_regions,
+            params=full_b_params,
             events=[
+                _mem("load", "storage", 0, 4, 2, 480, lane=0, binding=0, view_name="data_a", logical_coords={"global_m": 0, "global_k": 0, "k_local": 0}),
+                _mem("store", "shared", 0, 2, 2, 491, lane=0, region_name="buf_a", logical_coords={"dst_row_a": 0, "k_local": 0}),
                 _mem("store", "storage", 0, 4, 4, 580, lane=0, binding=2, view_name="data_d", logical_coords={"global_m": 12, "global_n": 10}),
             ],
         )
-        res_valid_store = verify_trace(valid_store)
+        res_valid_store = verify_trace(valid_a_and_d)
         self.assertEqual(res_valid_store.verdict, "proved")
         self.assertTrue(res_valid_store.holds_par_eq and res_valid_store.issues_with_eq)
 

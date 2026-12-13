@@ -283,20 +283,66 @@ def _bf_binop(
     return _bf_reduce(merged, res)
 
 
+def _bf_eval(bf: tuple[tuple[int, ...], int], x: int) -> int:
+    vars_t, tt = bf
+    idx = 0
+    for pos, v in enumerate(vars_t):
+        if (x >> v) & 1:
+            idx |= 1 << pos
+    return (tt >> idx) & 1
+
+
 def _bf_extract_cex(
     a: tuple[tuple[int, ...], int],
     b: tuple[tuple[int, ...], int],
-) -> int:
-    diff_vars, diff_tt = _bf_binop(a, b, "xor")
-    if diff_tt == 0:
+) -> int | None:
+    if a == b:
         return 0
-    low_bit = diff_tt & -diff_tt
-    idx = low_bit.bit_length() - 1
-    x = 0
-    for pos, v in enumerate(diff_vars):
-        if (idx >> pos) & 1:
-            x |= 1 << v
-    return x
+    if len(set(a[0]) | set(b[0])) <= _MAX_SYM_SUPPORT:
+        diff_vars, diff_tt = _bf_binop(a, b, "xor")
+        if diff_tt == 0:
+            return 0
+        low_bit = diff_tt & -diff_tt
+        idx = low_bit.bit_length() - 1
+        x = 0
+        for pos, v in enumerate(diff_vars):
+            if (idx >> pos) & 1:
+                x |= 1 << v
+        return x
+
+    # Supports exceed _MAX_SYM_SUPPORT only together; a variable in only one
+    # canonical function must affect its output while leaving the other constant.
+    diff_a = sorted(set(a[0]) - set(b[0]))
+    if diff_a:
+        primary, target_v = a, diff_a[0]
+    else:
+        diff_b = sorted(set(b[0]) - set(a[0]))
+        if not diff_b:
+            return None
+        primary, target_v = b, diff_b[0]
+
+    p_vars, p_tt = primary
+    pos = p_vars.index(target_v)
+    stride = 1 << pos
+    period = stride << 1
+    n_chunks = 1 << (len(p_vars) - 1 - pos)
+    chunk_mask = (1 << stride) - 1
+    for c in range(n_chunks):
+        base = c * period
+        lo_val = (p_tt >> base) & chunk_mask
+        hi_val = (p_tt >> (base + stride)) & chunk_mask
+        xor_val = lo_val ^ hi_val
+        if xor_val:
+            low_off = (xor_val & -xor_val).bit_length() - 1
+            idx0 = base + low_off
+            x0 = 0
+            for p_i, pv in enumerate(p_vars):
+                if (idx0 >> p_i) & 1:
+                    x0 |= 1 << pv
+            if _bf_eval(a, x0) != _bf_eval(b, x0):
+                return x0
+            return x0 | (1 << target_v)
+    return None
 
 
 def _sym_add_vec(
@@ -449,15 +495,25 @@ def _verify_cegis_symbolic_equiv(
         spec_vec = spec_oracle["sym_spec"]()
         for j in range(32):
             if out_vec[j] != spec_vec[j]:
-                cex_x = _bf_extract_cex(out_vec[j], spec_vec[j])
-                got_u32 = _eval_cegis_concrete(insns, cex_x)
-                oracle_u32 = spec_oracle["spec"](cex_x) & 0xFFFFFFFF
-                failures.append(RejectionDetail(
-                    code="ERR_CEGIS_SPEC_MISMATCH",
-                    message=(
+                try:
+                    cex_x = _bf_extract_cex(out_vec[j], spec_vec[j])
+                except _SymSupportExceeded:
+                    cex_x = None
+                if cex_x is not None:
+                    got_u32 = _eval_cegis_concrete(insns, cex_x)
+                    oracle_u32 = spec_oracle["spec"](cex_x) & 0xFFFFFFFF
+                    msg = (
                         f"Symbolic bit {j} mismatch for {target_name!r} at "
                         f"x=0x{cex_x:08x}: program=0x{got_u32:08x}, oracle=0x{oracle_u32:08x}"
-                    ),
+                    )
+                else:
+                    msg = (
+                        f"Symbolic bit {j} mismatch for {target_name!r}: "
+                        "canonical Boolean functions differ"
+                    )
+                failures.append(RejectionDetail(
+                    code="ERR_CEGIS_SPEC_MISMATCH",
+                    message=msg,
                     witness_index={"section": "witnesses", "field": "cegis_witness.instructions"},
                 ))
                 return
