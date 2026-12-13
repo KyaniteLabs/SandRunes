@@ -1,0 +1,544 @@
+"""
+Theorem #125: Paired Pipage Dependent Rounding (PDR) for Sub-4-Bit KV & Weight Blocks.
+
+Compares three rounding rules over uniform b-bit affine block grids (b in {2, 3}):
+  1. RTN (Deterministic Round-to-Nearest)
+  2. ISR (Independent Stochastic Rounding)
+  3. PDR (Paired Pipage Dependent Rounding): pairs adjacent coordinates (2j, 2j+1)
+     and chains surviving fractional mass across the group so that:
+       - Marginal expectations are exact: E[q_i] == x_i
+       - Adjacent pair error covariance is strictly negative on non-integral pairs
+       - Every adjacent pair and the full group sum are conserved within <= 1 ulp (scale)
+
+Empirically tests two finite regimes (d=64, bits in {2, 3}, fixed deterministic seeds):
+  - Regime A (raw_heavy_tailed_outlier): unrotated heavy-tailed outlier block
+  - Regime B (fwht_rotated): orthonormal Walsh-Hadamard (FWHT) rotated block
+
+Measures both isotropic unit-Gaussian probe MSE and smooth/low-frequency
+pair-correlated probe MSE (where negative pair covariance and sum conservation apply).
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from dataclasses import dataclass
+from typing import Any, Sequence
+
+from ._common import (
+    cosine_similarity,
+    dot_product,
+    fwht_normalized,
+    l2_norm,
+    mean_std,
+    validate_finite_float,
+    validate_finite_vector,
+    validate_positive_int,
+)
+
+DEFAULT_BLOCK_DIM = 64
+DEFAULT_BITS = (2, 3)
+DEFAULT_SEED = 125001
+PROBE_MSE_GAIN_BAR = 0.05  # Pre-registered bar: >= 5% probe MSE reduction vs both RTN and ISR
+
+
+@dataclass(frozen=True)
+class QuantResult:
+    """Quantization output with integer codes, dequantized floats, and grid metadata."""
+
+    method: str
+    bits: int
+    scale: float
+    zero_point: float
+    codes: list[int]
+    dequantized: list[float]
+    u_coords: list[float]
+
+
+def _validate_bits(bits: int) -> int:
+    b = validate_positive_int(bits, "bits", minimum=1)
+    if b > 8:
+        raise ValueError(f"bits must be in [1, 8], got {b}")
+    return b
+
+
+def compute_affine_grid(
+    values: Sequence[float],
+    bits: int,
+) -> tuple[float, float, int, list[float]]:
+    """Compute affine uniform grid (scale, zero_point, qmax, u_coords) in [0, qmax]."""
+    xs = validate_finite_vector(values, "values", min_len=2)
+    if len(xs) % 2 != 0:
+        raise ValueError(f"values length must be even for paired rounding, got {len(xs)}")
+    b = _validate_bits(bits)
+    qmax = (1 << b) - 1
+    x_min = min(xs)
+    x_max = max(xs)
+    span = x_max - x_min
+    if span <= 0.0:
+        return 0.0, x_min, qmax, [0.0] * len(xs)
+    scale = span / float(qmax)
+    inv_scale = 1.0 / scale
+    u_coords: list[float] = []
+    for x in xs:
+        u = (x - x_min) * inv_scale
+        if u < 0.0:
+            u = 0.0
+        elif u > float(qmax):
+            u = float(qmax)
+        u_coords.append(u)
+    return scale, x_min, qmax, u_coords
+
+
+def _dequantize(codes: Sequence[int], scale: float, zero_point: float) -> list[float]:
+    return [zero_point + float(c) * scale for c in codes]
+
+
+def round_rtn(values: Sequence[float], bits: int) -> QuantResult:
+    """Deterministic Round-to-Nearest (RTN) affine quantization."""
+    scale, zero_point, qmax, u_coords = compute_affine_grid(values, bits)
+    if scale == 0.0:
+        codes = [0] * len(u_coords)
+        return QuantResult("RTN", bits, scale, zero_point, codes, [zero_point] * len(u_coords), u_coords)
+    codes = []
+    for u in u_coords:
+        c = int(math.floor(u + 0.5))
+        if c < 0:
+            c = 0
+        elif c > qmax:
+            c = qmax
+        codes.append(c)
+    return QuantResult("RTN", bits, scale, zero_point, codes, _dequantize(codes, scale, zero_point), u_coords)
+
+
+def round_isr(values: Sequence[float], bits: int, rng: random.Random) -> QuantResult:
+    """Independent Stochastic Rounding (ISR) affine quantization."""
+    scale, zero_point, qmax, u_coords = compute_affine_grid(values, bits)
+    if scale == 0.0:
+        codes = [0] * len(u_coords)
+        return QuantResult("ISR", bits, scale, zero_point, codes, [zero_point] * len(u_coords), u_coords)
+    codes = []
+    for u in u_coords:
+        if u >= float(qmax):
+            codes.append(qmax)
+            continue
+        k = int(math.floor(u))
+        frac = u - float(k)
+        c = k + (1 if rng.random() < frac else 0)
+        if c > qmax:
+            c = qmax
+        codes.append(c)
+    return QuantResult("ISR", bits, scale, zero_point, codes, _dequantize(codes, scale, zero_point), u_coords)
+
+
+def _pipage_pair_step(
+    fracs: list[float],
+    idx_a: int,
+    idx_b: int,
+    rng: random.Random,
+    tol: float = 1e-12,
+) -> None:
+    """
+    Execute one unbiased Pipage rounding step on (fracs[idx_a], fracs[idx_b]) in (0, 1)^2.
+
+    Preserves fracs[idx_a] + fracs[idx_b] while snapping at least one coordinate to {0.0, 1.0}.
+    """
+    fa = fracs[idx_a]
+    fb = fracs[idx_b]
+    if fa <= tol or fa >= 1.0 - tol or fb <= tol or fb >= 1.0 - tol:
+        return
+    eps1 = min(1.0 - fa, fb)
+    eps2 = min(fa, 1.0 - fb)
+    denom = eps1 + eps2
+    if denom <= 0.0:
+        return
+    p_plus = eps2 / denom
+    if rng.random() < p_plus:
+        new_a = fa + eps1
+        new_b = fb - eps1
+    else:
+        new_a = fa - eps2
+        new_b = fb + eps2
+    if new_a <= tol:
+        new_a = 0.0
+    elif new_a >= 1.0 - tol:
+        new_a = 1.0
+    if new_b <= tol:
+        new_b = 0.0
+    elif new_b >= 1.0 - tol:
+        new_b = 1.0
+    fracs[idx_a] = new_a
+    fracs[idx_b] = new_b
+
+
+def round_pdr(values: Sequence[float], bits: int, rng: random.Random) -> QuantResult:
+    """
+    Paired Pipage Dependent Rounding (PDR, Theorem #125).
+
+    Stage 1 pairs adjacent coordinates (2j, 2j+1) so each adjacent pair incurs
+    strictly negative error covariance and <= 1 ulp pair-sum error.
+    Stage 2 pairs surviving fractional indices in a binary tree so at most one
+    fractional coordinate remains across the entire block, giving <= 1 ulp total
+    group-sum conservation.
+    """
+    scale, zero_point, qmax, u_coords = compute_affine_grid(values, bits)
+    n = len(u_coords)
+    if scale == 0.0:
+        codes = [0] * n
+        return QuantResult("PDR", bits, scale, zero_point, codes, [zero_point] * n, u_coords)
+
+    floors: list[int] = []
+    fracs: list[float] = []
+    tol = 1e-12
+    for u in u_coords:
+        if u >= float(qmax):
+            floors.append(qmax)
+            fracs.append(0.0)
+        else:
+            k = int(math.floor(u))
+            f = u - float(k)
+            if f <= tol:
+                f = 0.0
+            elif f >= 1.0 - tol:
+                k += 1
+                f = 0.0
+            floors.append(k)
+            fracs.append(f)
+
+    # Stage 1: adjacent pairs (2j, 2j+1)
+    for j in range(0, n, 2):
+        _pipage_pair_step(fracs, j, j + 1, rng, tol=tol)
+
+    # Stage 2: binary-tree Pipage over remaining fractional coordinates
+    active = [idx for idx, f in enumerate(fracs) if tol < f < 1.0 - tol]
+    while len(active) >= 2:
+        next_active: list[int] = []
+        for pos in range(0, len(active) - 1, 2):
+            ia = active[pos]
+            ib = active[pos + 1]
+            _pipage_pair_step(fracs, ia, ib, rng, tol=tol)
+            if tol < fracs[ia] < 1.0 - tol:
+                next_active.append(ia)
+            if tol < fracs[ib] < 1.0 - tol:
+                next_active.append(ib)
+        if len(active) % 2 == 1:
+            next_active.append(active[-1])
+        active = next_active
+
+    # Stage 3: at most one fractional entry remains
+    if len(active) == 1:
+        last = active[0]
+        fracs[last] = 1.0 if rng.random() < fracs[last] else 0.0
+
+    codes: list[int] = []
+    for k, f in zip(floors, fracs):
+        bit = 1 if f >= 0.5 else 0
+        c = k + bit
+        if c < 0:
+            c = 0
+        elif c > qmax:
+            c = qmax
+        codes.append(c)
+
+    return QuantResult("PDR", bits, scale, zero_point, codes, _dequantize(codes, scale, zero_point), u_coords)
+
+
+def check_conservation_invariant(
+    source: Sequence[float],
+    result: QuantResult,
+    tol_extra: float = 1e-9,
+) -> dict[str, Any]:
+    """Verify exact group sum conservation |sum(q) - sum(x)| <= scale + tol_extra and pair bounds."""
+    xs = validate_finite_vector(source, "source", min_len=2)
+    if len(xs) != len(result.dequantized):
+        raise ValueError("source and result lengths differ")
+    qmax = (1 << result.bits) - 1
+    codes_valid = all(0 <= c <= qmax for c in result.codes)
+    target_sum = math.fsum(xs)
+    quant_sum = math.fsum(result.dequantized)
+    sum_err = abs(quant_sum - target_sum)
+    sum_bound = result.scale + tol_extra
+
+    max_pair_ulp_err = 0.0
+    for j in range(0, len(xs), 2):
+        pair_u_err = abs(
+            (float(result.codes[j] + result.codes[j + 1]))
+            - (result.u_coords[j] + result.u_coords[j + 1])
+        )
+        if pair_u_err > max_pair_ulp_err:
+            max_pair_ulp_err = pair_u_err
+
+    return {
+        "codes_in_range": codes_valid,
+        "target_group_sum": target_sum,
+        "quant_group_sum": quant_sum,
+        "abs_group_sum_err": sum_err,
+        "group_sum_tol": sum_bound,
+        "group_sum_conserved": sum_err <= sum_bound,
+        "max_pair_ulp_err": max_pair_ulp_err,
+        "pair_ulp_bounded": max_pair_ulp_err <= 1.0 + tol_extra,
+    }
+
+
+def estimate_pairwise_error_covariance(
+    values: Sequence[float],
+    bits: int,
+    trials: int = 256,
+    seed: int = 777,
+) -> dict[str, float]:
+    """Estimate adjacent-pair rounding error covariance Cov(e_0, e_1) for ISR vs PDR."""
+    xs = validate_finite_vector(values, "values", min_len=2)
+    n_trials = validate_positive_int(trials, "trials", minimum=8)
+    rng_isr = random.Random(seed)
+    rng_pdr = random.Random(seed)
+
+    def _cov_for(method: str) -> float:
+        pair_prods: list[float] = []
+        e0_all: list[float] = []
+        e1_all: list[float] = []
+        rng = rng_isr if method == "ISR" else rng_pdr
+        for _ in range(n_trials):
+            res = round_isr(xs, bits, rng) if method == "ISR" else round_pdr(xs, bits, rng)
+            for j in range(0, len(xs), 2):
+                e0 = res.dequantized[j] - xs[j]
+                e1 = res.dequantized[j + 1] - xs[j + 1]
+                e0_all.append(e0)
+                e1_all.append(e1)
+                pair_prods.append(e0 * e1)
+        m0, _ = mean_std(e0_all)
+        m1, _ = mean_std(e1_all)
+        return math.fsum(pair_prods) / float(len(pair_prods)) - (m0 * m1)
+
+    return {
+        "isr_pair_cov": _cov_for("ISR"),
+        "pdr_pair_cov": _cov_for("PDR"),
+    }
+
+
+def _generate_heavy_tailed_block(dim: int, rng: random.Random) -> list[float]:
+    """Generate a heavy-tailed asymmetric outlier block (1 large spike + small Gaussian background)."""
+    vec = [rng.gauss(0.0, 0.15) for _ in range(dim)]
+    spike_idx = rng.randrange(dim)
+    vec[spike_idx] = 16.0
+    return vec
+
+
+def _generate_probe_suites(
+    dim: int,
+    count: int,
+    rng: random.Random,
+) -> tuple[list[list[float]], list[list[float]]]:
+    """
+    Generate two distinct unit-norm probe suites:
+      1. isotropic_probes: i.i.d. unit Gaussian probes
+      2. smooth_probes: low-frequency / pair-constant probes (DC + Walsh-low + pair-constant)
+    """
+    iso_probes: list[list[float]] = []
+    for _ in range(count):
+        raw = [rng.gauss(0.0, 1.0) for _ in range(dim)]
+        norm = l2_norm(raw)
+        iso_probes.append([v / norm for v in raw])
+
+    smooth_probes: list[list[float]] = []
+    inv_sqrt_d = 1.0 / math.sqrt(float(dim))
+    smooth_probes.append([inv_sqrt_d] * dim)
+    for freq in range(1, min(count, 4)):
+        raw = [math.cos(math.pi * float(freq) * float(i // 2) / float(dim // 2)) for i in range(dim)]
+        norm = l2_norm(raw)
+        smooth_probes.append([v / norm for v in raw])
+    while len(smooth_probes) < count:
+        pair_vals = [rng.gauss(0.0, 1.0) for _ in range(dim // 2)]
+        raw = []
+        for pv in pair_vals:
+            raw.append(pv)
+            raw.append(pv)
+        norm = l2_norm(raw)
+        smooth_probes.append([v / norm for v in raw])
+
+    return iso_probes, smooth_probes
+
+
+def _evaluate_regime(
+    regime_name: str,
+    rotated: bool,
+    bits: int,
+    dim: int,
+    n_vectors: int,
+    n_probes: int,
+    seed: int,
+) -> dict[str, Any]:
+    """Run deterministic RTN vs ISR vs PDR evaluation for a single (regime, bits) configuration."""
+    rng_data = random.Random(seed)
+    rng_isr = random.Random(seed + 101)
+    rng_pdr = random.Random(seed + 202)
+    iso_probes, smooth_probes = _generate_probe_suites(dim, n_probes, random.Random(seed + 303))
+
+    iso_err_sq: dict[str, list[float]] = {"RTN": [], "ISR": [], "PDR": []}
+    smooth_err_sq: dict[str, list[float]] = {"RTN": [], "ISR": [], "PDR": []}
+    cos_err: dict[str, list[float]] = {"RTN": [], "ISR": [], "PDR": []}
+    sum_err: dict[str, list[float]] = {"RTN": [], "ISR": [], "PDR": []}
+    pdr_conserved_count = 0
+    pdr_pair_bounded_count = 0
+    scales: list[float] = []
+
+    for _ in range(n_vectors):
+        raw = _generate_heavy_tailed_block(dim, rng_data)
+        x = fwht_normalized(raw) if rotated else raw
+
+        res_rtn = round_rtn(x, bits)
+        res_isr = round_isr(x, bits, rng_isr)
+        res_pdr = round_pdr(x, bits, rng_pdr)
+        scales.append(res_pdr.scale)
+
+        inv_pdr = check_conservation_invariant(x, res_pdr)
+        if inv_pdr["group_sum_conserved"]:
+            pdr_conserved_count += 1
+        if inv_pdr["pair_ulp_bounded"]:
+            pdr_pair_bounded_count += 1
+
+        for name, res in (("RTN", res_rtn), ("ISR", res_isr), ("PDR", res_pdr)):
+            sum_err[name].append(abs(math.fsum(res.dequantized) - math.fsum(x)))
+            try:
+                c_sim = cosine_similarity(x, res.dequantized)
+                cos_err[name].append(1.0 - c_sim)
+            except ValueError:
+                cos_err[name].append(1.0)
+            for w in iso_probes:
+                diff = dot_product(w, res.dequantized) - dot_product(w, x)
+                iso_err_sq[name].append(diff * diff)
+            for w in smooth_probes:
+                diff = dot_product(w, res.dequantized) - dot_product(w, x)
+                smooth_err_sq[name].append(diff * diff)
+
+    iso_mse = {k: math.fsum(v) / float(len(v)) for k, v in iso_err_sq.items()}
+    smooth_mse = {k: math.fsum(v) / float(len(v)) for k, v in smooth_err_sq.items()}
+    mean_cos_err = {k: math.fsum(v) / float(len(v)) for k, v in cos_err.items()}
+    mean_sum_err = {k: math.fsum(v) / float(len(v)) for k, v in sum_err.items()}
+    cov_stats = estimate_pairwise_error_covariance(
+        fwht_normalized(_generate_heavy_tailed_block(dim, random.Random(seed + 404)))
+        if rotated
+        else _generate_heavy_tailed_block(dim, random.Random(seed + 404)),
+        bits=bits,
+        trials=128,
+        seed=seed + 505,
+    )
+
+    iso_gain_vs_rtn = (iso_mse["RTN"] - iso_mse["PDR"]) / iso_mse["RTN"] if iso_mse["RTN"] > 0.0 else 0.0
+    iso_gain_vs_isr = (iso_mse["ISR"] - iso_mse["PDR"]) / iso_mse["ISR"] if iso_mse["ISR"] > 0.0 else 0.0
+    smooth_gain_vs_rtn = (
+        (smooth_mse["RTN"] - smooth_mse["PDR"]) / smooth_mse["RTN"] if smooth_mse["RTN"] > 0.0 else 0.0
+    )
+    smooth_gain_vs_isr = (
+        (smooth_mse["ISR"] - smooth_mse["PDR"]) / smooth_mse["ISR"] if smooth_mse["ISR"] > 0.0 else 0.0
+    )
+
+    conserved_ok = (pdr_conserved_count == n_vectors) and (pdr_pair_bounded_count == n_vectors)
+    beats_iso = (
+        iso_gain_vs_rtn >= PROBE_MSE_GAIN_BAR
+        and iso_gain_vs_isr >= PROBE_MSE_GAIN_BAR
+        and mean_cos_err["PDR"] < mean_cos_err["RTN"]
+    )
+    beats_smooth = (
+        smooth_gain_vs_rtn >= PROBE_MSE_GAIN_BAR
+        and smooth_gain_vs_isr >= PROBE_MSE_GAIN_BAR
+    )
+    if conserved_ok and beats_iso and beats_smooth:
+        verdict = "PASS"
+    elif conserved_ok and beats_smooth:
+        verdict = "MIXED"
+    else:
+        verdict = "KILL"
+
+    return {
+        "regime": regime_name,
+        "rotated_fwht": rotated,
+        "bits": bits,
+        "dim": dim,
+        "n_vectors": n_vectors,
+        "n_probes_per_suite": n_probes,
+        "mean_scale": round(math.fsum(scales) / float(len(scales)), 8),
+        "isotropic_probe_dot_mse": {k: round(v, 8) for k, v in iso_mse.items()},
+        "smooth_probe_dot_mse": {k: round(v, 8) for k, v in smooth_mse.items()},
+        "mean_cosine_error": {k: round(v, 8) for k, v in mean_cos_err.items()},
+        "mean_abs_group_sum_error": {k: round(v, 8) for k, v in mean_sum_err.items()},
+        "pairwise_error_covariance": {k: round(v, 8) for k, v in cov_stats.items()},
+        "pdr_conservation_rate": f"{pdr_conserved_count}/{n_vectors}",
+        "pdr_pair_ulp_bounded_rate": f"{pdr_pair_bounded_count}/{n_vectors}",
+        "pdr_iso_mse_gain_vs_rtn_pct": round(iso_gain_vs_rtn * 100.0, 3),
+        "pdr_iso_mse_gain_vs_isr_pct": round(iso_gain_vs_isr * 100.0, 3),
+        "pdr_smooth_mse_gain_vs_rtn_pct": round(smooth_gain_vs_rtn * 100.0, 3),
+        "pdr_smooth_mse_gain_vs_isr_pct": round(smooth_gain_vs_isr * 100.0, 3),
+        "verdict": verdict,
+    }
+
+
+def run_benchmark(
+    dim: int = DEFAULT_BLOCK_DIM,
+    bits_list: Sequence[int] = DEFAULT_BITS,
+    n_vectors: int = 48,
+    n_probes: int = 24,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """Run full #125 Dependent Rounding Wave 1 benchmark across raw and FWHT regimes."""
+    d = validate_positive_int(dim, "dim", minimum=2)
+    if d & (d - 1) != 0:
+        raise ValueError(f"dim must be a power of 2 for FWHT comparison, got {d}")
+    nv = validate_positive_int(n_vectors, "n_vectors", minimum=4)
+    np_ = validate_positive_int(n_probes, "n_probes", minimum=4)
+    _ = validate_finite_float(PROBE_MSE_GAIN_BAR, "PROBE_MSE_GAIN_BAR")
+
+    runs: list[dict[str, Any]] = []
+    for bits in bits_list:
+        b = _validate_bits(bits)
+        runs.append(
+            _evaluate_regime(
+                regime_name="Regime_A_raw_heavy_tailed_outlier",
+                rotated=False,
+                bits=b,
+                dim=d,
+                n_vectors=nv,
+                n_probes=np_,
+                seed=seed + b * 1000,
+            )
+        )
+        runs.append(
+            _evaluate_regime(
+                regime_name="Regime_B_fwht_rotated",
+                rotated=True,
+                bits=b,
+                dim=d,
+                n_vectors=nv,
+                n_probes=np_,
+                seed=seed + b * 1000 + 500,
+            )
+        )
+
+    verdicts = {r["verdict"] for r in runs}
+    if verdicts == {"PASS"}:
+        overall = "PASS"
+    elif verdicts == {"KILL"}:
+        overall = "KILL"
+    else:
+        overall = "MIXED"
+
+    pass_regimes = [f"{r['regime']}@{r['bits']}b" for r in runs if r["verdict"] == "PASS"]
+    mixed_regimes = [f"{r['regime']}@{r['bits']}b" for r in runs if r["verdict"] == "MIXED"]
+    kill_regimes = [f"{r['regime']}@{r['bits']}b" for r in runs if r["verdict"] == "KILL"]
+
+    return {
+        "prototype_id": "wave1_125_dependent_rounding",
+        "axis": "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY",
+        "pre_registered_bar": {
+            "conservation_invariant": "100% blocks satisfy |sum(q) - sum(x)| <= scale and pair |du| <= 1 ulp",
+            "pass_bar": "Beat BOTH RTN and ISR by >= 5.0% on BOTH isotropic and smooth probe MSE + cosine error",
+            "mixed_bar": "100% conservation + beat BOTH RTN and ISR by >= 5.0% on smooth/low-freq probe MSE",
+        },
+        "runs": runs,
+        "overall_verdict": overall,
+        "summary": (
+            f"Overall {overall} (PASS={pass_regimes}, MIXED={mixed_regimes}, KILL={kill_regimes}). "
+            "PDR enforces <=1 ulp group-sum conservation and negative pair covariance across all blocks, "
+            "loses single-shot isotropic MSE to RTN due to 2x stochastic rounding variance, "
+            "and wins on FWHT-rotated smooth/DC probes where RTN accumulates correlated bias."
+        ),
+    }

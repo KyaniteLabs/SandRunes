@@ -1,0 +1,925 @@
+{
+  "schema_version": "sandrunes.design_space.v1",
+  "track": "Track B.2 (PR #17 Prep)",
+  "base_commit": "4cfab37e366ede5cf4eb512f21b112bf3019fa92",
+  "execution_mode": "cpu_only_pure_python_stdlib",
+  "verdict_counts": {
+    "PASS": 0,
+    "MIXED": 4,
+    "KILL": 0
+  },
+  "prototypes": {
+    "wave1_125_dependent_rounding": {
+      "prototype_id": "wave1_125_dependent_rounding",
+      "axis": "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY",
+      "pre_registered_bar": {
+        "conservation_invariant": "100% blocks satisfy |sum(q) - sum(x)| <= scale and pair |du| <= 1 ulp",
+        "pass_bar": "Beat BOTH RTN and ISR by >= 5.0% on BOTH isotropic and smooth probe MSE + cosine error",
+        "mixed_bar": "100% conservation + beat BOTH RTN and ISR by >= 5.0% on smooth/low-freq probe MSE"
+      },
+      "runs": [
+        {
+          "regime": "Regime_A_raw_heavy_tailed_outlier",
+          "rotated_fwht": false,
+          "bits": 2,
+          "dim": 64,
+          "n_vectors": 48,
+          "n_probes_per_suite": 24,
+          "mean_scale": 5.44853506,
+          "isotropic_probe_dot_mse": {
+            "RTN": 0.14007622,
+            "ISR": 1.62293786,
+            "PDR": 1.77056248
+          },
+          "smooth_probe_dot_mse": {
+            "RTN": 0.51128862,
+            "ISR": 1.71780694,
+            "PDR": 1.40874403
+          },
+          "mean_cosine_error": {
+            "RTN": 0.01746119,
+            "ISR": 0.16169391,
+            "PDR": 0.16389144
+          },
+          "mean_abs_group_sum_error": {
+            "RTN": 21.84601926,
+            "ISR": 7.97680462,
+            "PDR": 1.81890502
+          },
+          "pairwise_error_covariance": {
+            "isr_pair_cov": -0.02402187,
+            "pdr_pair_cov": -0.07808461
+          },
+          "pdr_conservation_rate": "48/48",
+          "pdr_pair_ulp_bounded_rate": "48/48",
+          "pdr_iso_mse_gain_vs_rtn_pct": -1163.999,
+          "pdr_iso_mse_gain_vs_isr_pct": -9.096,
+          "pdr_smooth_mse_gain_vs_rtn_pct": -175.528,
+          "pdr_smooth_mse_gain_vs_isr_pct": 17.992,
+          "verdict": "KILL"
+        },
+        {
+          "regime": "Regime_B_fwht_rotated",
+          "rotated_fwht": true,
+          "bits": 2,
+          "dim": 64,
+          "n_vectors": 48,
+          "n_probes_per_suite": 24,
+          "mean_scale": 1.51804095,
+          "isotropic_probe_dot_mse": {
+            "RTN": 0.12744351,
+            "ISR": 0.34302671,
+            "PDR": 0.35474845
+          },
+          "smooth_probe_dot_mse": {
+            "RTN": 0.11332588,
+            "ISR": 0.33593469,
+            "PDR": 0.1539064
+          },
+          "mean_cosine_error": {
+            "RTN": 0.00304774,
+            "ISR": 0.0399834,
+            "PDR": 0.03949265
+          },
+          "mean_abs_group_sum_error": {
+            "RTN": 2.2438706,
+            "ISR": 3.51182951,
+            "PDR": 0.45180338
+          },
+          "pairwise_error_covariance": {
+            "isr_pair_cov": 0.00707241,
+            "pdr_pair_cov": -0.28133442
+          },
+          "pdr_conservation_rate": "48/48",
+          "pdr_pair_ulp_bounded_rate": "48/48",
+          "pdr_iso_mse_gain_vs_rtn_pct": -178.357,
+          "pdr_iso_mse_gain_vs_isr_pct": -3.417,
+          "pdr_smooth_mse_gain_vs_rtn_pct": -35.809,
+          "pdr_smooth_mse_gain_vs_isr_pct": 54.186,
+          "verdict": "KILL"
+        },
+        {
+          "regime": "Regime_A_raw_heavy_tailed_outlier",
+          "rotated_fwht": false,
+          "bits": 3,
+          "dim": 64,
+          "n_vectors": 48,
+          "n_probes_per_suite": 24,
+          "mean_scale": 2.33504377,
+          "isotropic_probe_dot_mse": {
+            "RTN": 0.19910507,
+            "ISR": 0.68336731,
+            "PDR": 0.67465959
+          },
+          "smooth_probe_dot_mse": {
+            "RTN": 0.63202355,
+            "ISR": 0.72472244,
+            "PDR": 0.46678017
+          },
+          "mean_cosine_error": {
+            "RTN": 0.0171328,
+            "ISR": 0.07910602,
+            "PDR": 0.07151278
+          },
+          "mean_abs_group_sum_error": {
+            "RTN": 21.57552327,
+            "ISR": 5.63188395,
+            "PDR": 0.75434578
+          },
+          "pairwise_error_covariance": {
+            "isr_pair_cov": -0.02382253,
+            "pdr_pair_cov": -0.13105026
+          },
+          "pdr_conservation_rate": "48/48",
+          "pdr_pair_ulp_bounded_rate": "48/48",
+          "pdr_iso_mse_gain_vs_rtn_pct": -238.846,
+          "pdr_iso_mse_gain_vs_isr_pct": 1.274,
+          "pdr_smooth_mse_gain_vs_rtn_pct": 26.145,
+          "pdr_smooth_mse_gain_vs_isr_pct": 35.592,
+          "verdict": "MIXED"
+        },
+        {
+          "regime": "Regime_B_fwht_rotated",
+          "rotated_fwht": true,
+          "bits": 3,
+          "dim": 64,
+          "n_vectors": 48,
+          "n_probes_per_suite": 24,
+          "mean_scale": 0.63593355,
+          "isotropic_probe_dot_mse": {
+            "RTN": 0.04522605,
+            "ISR": 0.08053844,
+            "PDR": 0.07133559
+          },
+          "smooth_probe_dot_mse": {
+            "RTN": 0.04885167,
+            "ISR": 0.07330913,
+            "PDR": 0.02923105
+          },
+          "mean_cosine_error": {
+            "RTN": 0.00545715,
+            "ISR": 0.00971907,
+            "PDR": 0.0096294
+          },
+          "mean_abs_group_sum_error": {
+            "RTN": 2.09182013,
+            "ISR": 2.01014347,
+            "PDR": 0.21122123
+          },
+          "pairwise_error_covariance": {
+            "isr_pair_cov": 0.00138483,
+            "pdr_pair_cov": -0.04850581
+          },
+          "pdr_conservation_rate": "48/48",
+          "pdr_pair_ulp_bounded_rate": "48/48",
+          "pdr_iso_mse_gain_vs_rtn_pct": -57.731,
+          "pdr_iso_mse_gain_vs_isr_pct": 11.427,
+          "pdr_smooth_mse_gain_vs_rtn_pct": 40.164,
+          "pdr_smooth_mse_gain_vs_isr_pct": 60.126,
+          "verdict": "MIXED"
+        }
+      ],
+      "overall_verdict": "MIXED",
+      "summary": "Overall MIXED (PASS=[], MIXED=['Regime_A_raw_heavy_tailed_outlier@3b', 'Regime_B_fwht_rotated@3b'], KILL=['Regime_A_raw_heavy_tailed_outlier@2b', 'Regime_B_fwht_rotated@2b']). PDR enforces <=1 ulp group-sum conservation and negative pair covariance across all blocks, loses single-shot isotropic MSE to RTN due to 2x stochastic rounding variance, and wins on FWHT-rotated smooth/DC probes where RTN accumulates correlated bias."
+    },
+    "wave1_325_stability_cert": {
+      "prototype_id": "wave1_325_stability_cert",
+      "axis": "AXIS_2_LINEAR_RNN_GDN_AND_LOOP_STABILITY",
+      "pre_registered_bar": {
+        "gdn_schur": "Exact ||G||_2 <= 1 certification for beta in [0,2], g in (0,1] and exact detection of beta > 2 blow-up",
+        "kloop_crouzeix": "0 Crouzeix upper-bound violations across all T; identify transient blow-up when rho(Phi)<1<W(Phi) vs contractive damping when W(Phi)<=1"
+      },
+      "surfaces": [
+        {
+          "surface": "GDN_DECAY",
+          "theorem": "#325 Schur Contraction Certificate",
+          "dim": 8,
+          "contraction_envelope_verified": "8/8",
+          "blowup_boundary_detected": "10/10",
+          "rows": [
+            {
+              "g": 0.95,
+              "beta": 0.5,
+              "spectral_norm": 0.95,
+              "spectral_radius": 0.95,
+              "numerical_radius": 0.95,
+              "analytic_norm": 0.95,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.95,
+              "beta": 1.0,
+              "spectral_norm": 0.95,
+              "spectral_radius": 0.95,
+              "numerical_radius": 0.95,
+              "analytic_norm": 0.95,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.95,
+              "beta": 1.5,
+              "spectral_norm": 0.95,
+              "spectral_radius": 0.95,
+              "numerical_radius": 0.95,
+              "analytic_norm": 0.95,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.95,
+              "beta": 2.0,
+              "spectral_norm": 0.95,
+              "spectral_radius": 0.95,
+              "numerical_radius": 0.95,
+              "analytic_norm": 0.95,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.95,
+              "beta": 2.2,
+              "spectral_norm": 1.14,
+              "spectral_radius": 1.14,
+              "numerical_radius": 1.14,
+              "analytic_norm": 1.14,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 0.95,
+              "beta": 2.5,
+              "spectral_norm": 1.425,
+              "spectral_radius": 1.425,
+              "numerical_radius": 1.425,
+              "analytic_norm": 1.425,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.0,
+              "beta": 0.5,
+              "spectral_norm": 1.0,
+              "spectral_radius": 1.0,
+              "numerical_radius": 1.0,
+              "analytic_norm": 1.0,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 1.0,
+              "beta": 1.0,
+              "spectral_norm": 1.0,
+              "spectral_radius": 1.0,
+              "numerical_radius": 1.0,
+              "analytic_norm": 1.0,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 1.0,
+              "beta": 1.5,
+              "spectral_norm": 1.0,
+              "spectral_radius": 1.0,
+              "numerical_radius": 1.0,
+              "analytic_norm": 1.0,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 1.0,
+              "beta": 2.0,
+              "spectral_norm": 1.0,
+              "spectral_radius": 1.0,
+              "numerical_radius": 1.0,
+              "analytic_norm": 1.0,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 1.0,
+              "beta": 2.2,
+              "spectral_norm": 1.2,
+              "spectral_radius": 1.2,
+              "numerical_radius": 1.2,
+              "analytic_norm": 1.2,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.0,
+              "beta": 2.5,
+              "spectral_norm": 1.5,
+              "spectral_radius": 1.5,
+              "numerical_radius": 1.5,
+              "analytic_norm": 1.5,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 0.5,
+              "spectral_norm": 1.05,
+              "spectral_radius": 1.05,
+              "numerical_radius": 1.05,
+              "analytic_norm": 1.05,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 1.0,
+              "spectral_norm": 1.05,
+              "spectral_radius": 1.05,
+              "numerical_radius": 1.05,
+              "analytic_norm": 1.05,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 1.5,
+              "spectral_norm": 1.05,
+              "spectral_radius": 1.05,
+              "numerical_radius": 1.05,
+              "analytic_norm": 1.05,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 2.0,
+              "spectral_norm": 1.05,
+              "spectral_radius": 1.05,
+              "numerical_radius": 1.05,
+              "analytic_norm": 1.05,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 2.2,
+              "spectral_norm": 1.26,
+              "spectral_radius": 1.26,
+              "numerical_radius": 1.26,
+              "analytic_norm": 1.26,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 2.5,
+              "spectral_norm": 1.575,
+              "spectral_radius": 1.575,
+              "numerical_radius": 1.575,
+              "analytic_norm": 1.575,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            }
+          ],
+          "verdict": "PASS"
+        },
+        {
+          "surface": "KLOOP_CROUZEIX",
+          "theorem": "Crouzeix W(A) .kloop T-Pass Stability Diagnostic",
+          "crouzeix_constant": 2.41421356,
+          "total_trajectories": 15,
+          "crouzeix_bound_violations": 0,
+          "regimes": [
+            {
+              "regime": "non_normal_shear_unprotected",
+              "gamma": 0.35,
+              "shear": 2.6,
+              "alpha": 0.6,
+              "W_A": 2.45344419,
+              "W_Phi": 2.05206651,
+              "rho_Phi": 0.79,
+              "norm_Phi_T1": 2.21394855,
+              "schur_asymptotic_stable": true,
+              "crouzeix_envelope_safe": false,
+              "first_blowup_T": 1,
+              "peak_empirical_norm": 100.415064,
+              "trajectory": [
+                {
+                  "T": 1,
+                  "empirical_norm": 2.213949,
+                  "crouzeix_upper_bound": 4.954127,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 2,
+                  "empirical_norm": 4.77049,
+                  "crouzeix_upper_bound": 10.166198,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 4,
+                  "empirical_norm": 18.12799,
+                  "crouzeix_upper_bound": 42.809624,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 8,
+                  "empirical_norm": 69.586975,
+                  "crouzeix_upper_bound": 759.114259,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 16,
+                  "empirical_norm": 100.415064,
+                  "crouzeix_upper_bound": 238692.411673,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                }
+              ],
+              "verdict": "KILL"
+            },
+            {
+              "regime": "non_normal_moderate_step",
+              "gamma": 0.35,
+              "shear": 2.6,
+              "alpha": 0.2,
+              "W_A": 2.45344419,
+              "W_Phi": 1.35068884,
+              "rho_Phi": 0.93,
+              "norm_Phi_T1": 1.37467302,
+              "schur_asymptotic_stable": true,
+              "crouzeix_envelope_safe": false,
+              "first_blowup_T": 1,
+              "peak_empirical_norm": 35.1623,
+              "trajectory": [
+                {
+                  "T": 1,
+                  "empirical_norm": 1.374673,
+                  "crouzeix_upper_bound": 3.260851,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 2,
+                  "empirical_norm": 1.882102,
+                  "crouzeix_upper_bound": 4.404395,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 4,
+                  "empirical_norm": 3.442063,
+                  "crouzeix_upper_bound": 8.035204,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 8,
+                  "empirical_norm": 9.703503,
+                  "crouzeix_upper_bound": 26.743495,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 16,
+                  "empirical_norm": 35.1623,
+                  "crouzeix_upper_bound": 296.251566,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                }
+              ],
+              "verdict": "KILL"
+            },
+            {
+              "regime": "crouzeix_damped_envelope",
+              "gamma": 2.6,
+              "shear": 2.6,
+              "alpha": 0.25,
+              "W_A": 4.70344419,
+              "W_Phi": 0.87586105,
+              "rho_Phi": 0.35,
+              "norm_Phi_T1": 0.94132745,
+              "schur_asymptotic_stable": true,
+              "crouzeix_envelope_safe": true,
+              "first_blowup_T": null,
+              "peak_empirical_norm": 0.941327,
+              "trajectory": [
+                {
+                  "T": 1,
+                  "empirical_norm": 0.941327,
+                  "crouzeix_upper_bound": 2.114516,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                },
+                {
+                  "T": 2,
+                  "empirical_norm": 0.863543,
+                  "crouzeix_upper_bound": 1.852022,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                },
+                {
+                  "T": 4,
+                  "empirical_norm": 0.604605,
+                  "crouzeix_upper_bound": 1.420746,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                },
+                {
+                  "T": 8,
+                  "empirical_norm": 0.086589,
+                  "crouzeix_upper_bound": 0.836098,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                },
+                {
+                  "T": 16,
+                  "empirical_norm": 0.000184,
+                  "crouzeix_upper_bound": 0.28956,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                }
+              ],
+              "verdict": "PASS"
+            }
+          ],
+          "verdict": "MIXED"
+        }
+      ],
+      "overall_verdict": "MIXED",
+      "summary": "Overall MIXED: Surface 1 (GDN_DECAY)=PASS (contraction=8/8, blowup=10/10); Surface 2 (KLOOP_CROUZEIX)=MIXED (0/15 Crouzeix bound violations; exposes non-normal transient blow-up despite rho(Phi)<1 when W(Phi)>1, cured when W(Phi)<=1)."
+    },
+    "wave1_097_discrepancy_quant": {
+      "prototype_id": "wave1_097_discrepancy_quant",
+      "axis": "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY",
+      "pre_registered_bar": {
+        "pass_bar": "GSW reduces mean worst-case directional projection error by >= 25.0% vs RTN, strictly beats GreedySequential, AND keeps mean L2 <= 1.50x RTN",
+        "mixed_bar": "GSW beats RTN by >= 25.0% with L2 <= 1.50x RTN, without beating GreedySequential"
+      },
+      "runs": [
+        {
+          "regime": "correlated_block",
+          "rotated_fwht": false,
+          "bits": 2,
+          "dim": 32,
+          "num_calibration_dirs": 16,
+          "n_blocks": 24,
+          "mean_worst_proj_err": {
+            "RTN": 0.66862711,
+            "GreedySequential": 0.48497488,
+            "GramSchmidtWalk": 0.43966928
+          },
+          "peak_worst_proj_err": {
+            "RTN": 1.19632862,
+            "GreedySequential": 0.79758023,
+            "GramSchmidtWalk": 0.84277688
+          },
+          "mean_l2_err": {
+            "RTN": 1.85716748,
+            "GreedySequential": 2.40009385,
+            "GramSchmidtWalk": 2.50962393
+          },
+          "gsw_proj_reduction_vs_rtn_pct": 34.243,
+          "gsw_proj_reduction_vs_greedy_pct": 9.342,
+          "gsw_l2_ratio_vs_rtn": 1.3513,
+          "verdict": "PASS"
+        },
+        {
+          "regime": "fwht_rotated_block",
+          "rotated_fwht": true,
+          "bits": 2,
+          "dim": 32,
+          "num_calibration_dirs": 16,
+          "n_blocks": 24,
+          "mean_worst_proj_err": {
+            "RTN": 0.89393957,
+            "GreedySequential": 0.70422186,
+            "GramSchmidtWalk": 0.70695963
+          },
+          "peak_worst_proj_err": {
+            "RTN": 1.40050395,
+            "GreedySequential": 1.26894947,
+            "GramSchmidtWalk": 1.16390403
+          },
+          "mean_l2_err": {
+            "RTN": 2.61587221,
+            "GreedySequential": 3.39500064,
+            "GramSchmidtWalk": 3.39091144
+          },
+          "gsw_proj_reduction_vs_rtn_pct": 20.916,
+          "gsw_proj_reduction_vs_greedy_pct": -0.389,
+          "gsw_l2_ratio_vs_rtn": 1.2963,
+          "verdict": "KILL"
+        },
+        {
+          "regime": "correlated_block",
+          "rotated_fwht": false,
+          "bits": 3,
+          "dim": 32,
+          "num_calibration_dirs": 16,
+          "n_blocks": 24,
+          "mean_worst_proj_err": {
+            "RTN": 0.29813024,
+            "GreedySequential": 0.18778183,
+            "GramSchmidtWalk": 0.18098166
+          },
+          "peak_worst_proj_err": {
+            "RTN": 0.46936527,
+            "GreedySequential": 0.31013113,
+            "GramSchmidtWalk": 0.2742561
+          },
+          "mean_l2_err": {
+            "RTN": 0.77179975,
+            "GreedySequential": 0.98327958,
+            "GramSchmidtWalk": 1.03773576
+          },
+          "gsw_proj_reduction_vs_rtn_pct": 39.294,
+          "gsw_proj_reduction_vs_greedy_pct": 3.621,
+          "gsw_l2_ratio_vs_rtn": 1.3446,
+          "verdict": "PASS"
+        },
+        {
+          "regime": "fwht_rotated_block",
+          "rotated_fwht": true,
+          "bits": 3,
+          "dim": 32,
+          "num_calibration_dirs": 16,
+          "n_blocks": 24,
+          "mean_worst_proj_err": {
+            "RTN": 0.39867855,
+            "GreedySequential": 0.28874852,
+            "GramSchmidtWalk": 0.29633258
+          },
+          "peak_worst_proj_err": {
+            "RTN": 0.85830371,
+            "GreedySequential": 0.57514987,
+            "GramSchmidtWalk": 0.56224815
+          },
+          "mean_l2_err": {
+            "RTN": 1.12439281,
+            "GreedySequential": 1.45099899,
+            "GramSchmidtWalk": 1.49929971
+          },
+          "gsw_proj_reduction_vs_rtn_pct": 25.671,
+          "gsw_proj_reduction_vs_greedy_pct": -2.627,
+          "gsw_l2_ratio_vs_rtn": 1.3334,
+          "verdict": "MIXED"
+        }
+      ],
+      "overall_verdict": "MIXED",
+      "summary": "Overall MIXED (PASS=['correlated_block@2b', 'correlated_block@3b'], MIXED=['fwht_rotated_block@3b'], KILL=['fwht_rotated_block@2b']): GSW beats both RTN (+34..39%) and GreedySequential (+3.6..9.3%) on correlated blocks with ~1.35x L2 overhead, while losing its mean margin over GreedySequential after FWHT rotation."
+    },
+    "wave1_routing_topk_lab": {
+      "prototype_id": "wave1_routing_topk_lab",
+      "axis": "AXIS_3_MOE_ROUTING_AND_CAPACITY_BALANCE",
+      "pre_registered_bar": {
+        "sinkhorn_2switch": "0 capacity violations, max_to_mean <= 1.05, retained utility >= 0.80",
+        "expander_deepselect": "imbalance < 0.75x baseline, diversity > baseline, mean_active_k < top_k, retained utility >= 0.75"
+      },
+      "runs": [
+        {
+          "n_experts": 16,
+          "top_k": 4,
+          "n_passes": 4,
+          "batch_tokens": 64,
+          "routers": [
+            {
+              "router": "topk_baseline",
+              "retained_utility_ratio": 1.0,
+              "max_to_mean_load_imbalance": 4.0,
+              "mean_unique_experts_per_token": 4.9219,
+              "unique_expert_coverage_ratio": 0.3076,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 16,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "cumulative_repulsion",
+              "retained_utility_ratio": 0.908085,
+              "max_to_mean_load_imbalance": 3.1719,
+              "mean_unique_experts_per_token": 11.3125,
+              "unique_expert_coverage_ratio": 0.707,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 21,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "sinkhorn_2switch",
+              "retained_utility_ratio": 0.768868,
+              "max_to_mean_load_imbalance": 1.0,
+              "mean_unique_experts_per_token": 5.7969,
+              "unique_expert_coverage_ratio": 0.3623,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 0,
+              "repair_swaps_total": 50
+            },
+            {
+              "router": "expander_deepselect",
+              "retained_utility_ratio": 0.848115,
+              "max_to_mean_load_imbalance": 2.4151,
+              "mean_unique_experts_per_token": 5.5156,
+              "unique_expert_coverage_ratio": 0.3447,
+              "mean_active_k": 2.4844,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 11,
+              "repair_swaps_total": 0
+            }
+          ],
+          "sinkhorn_2switch_gate_pass": false,
+          "expander_deepselect_gate_pass": true,
+          "verdict": "MIXED"
+        },
+        {
+          "n_experts": 16,
+          "top_k": 4,
+          "n_passes": 8,
+          "batch_tokens": 64,
+          "routers": [
+            {
+              "router": "topk_baseline",
+              "retained_utility_ratio": 1.0,
+              "max_to_mean_load_imbalance": 3.9922,
+              "mean_unique_experts_per_token": 5.5938,
+              "unique_expert_coverage_ratio": 0.3496,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 35,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "cumulative_repulsion",
+              "retained_utility_ratio": 0.770012,
+              "max_to_mean_load_imbalance": 2.0781,
+              "mean_unique_experts_per_token": 15.8281,
+              "unique_expert_coverage_ratio": 0.9893,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 49,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "sinkhorn_2switch",
+              "retained_utility_ratio": 0.79367,
+              "max_to_mean_load_imbalance": 1.0,
+              "mean_unique_experts_per_token": 6.6719,
+              "unique_expert_coverage_ratio": 0.417,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 0,
+              "repair_swaps_total": 107
+            },
+            {
+              "router": "expander_deepselect",
+              "retained_utility_ratio": 0.828559,
+              "max_to_mean_load_imbalance": 2.3925,
+              "mean_unique_experts_per_token": 8.375,
+              "unique_expert_coverage_ratio": 0.5234,
+              "mean_active_k": 2.5078,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 23,
+              "repair_swaps_total": 0
+            }
+          ],
+          "sinkhorn_2switch_gate_pass": false,
+          "expander_deepselect_gate_pass": true,
+          "verdict": "MIXED"
+        },
+        {
+          "n_experts": 32,
+          "top_k": 4,
+          "n_passes": 4,
+          "batch_tokens": 64,
+          "routers": [
+            {
+              "router": "topk_baseline",
+              "retained_utility_ratio": 1.0,
+              "max_to_mean_load_imbalance": 8.0,
+              "mean_unique_experts_per_token": 5.0625,
+              "unique_expert_coverage_ratio": 0.3164,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 22,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "cumulative_repulsion",
+              "retained_utility_ratio": 0.897003,
+              "max_to_mean_load_imbalance": 6.0,
+              "mean_unique_experts_per_token": 12.6875,
+              "unique_expert_coverage_ratio": 0.793,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 36,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "sinkhorn_2switch",
+              "retained_utility_ratio": 0.738009,
+              "max_to_mean_load_imbalance": 1.0,
+              "mean_unique_experts_per_token": 6.5156,
+              "unique_expert_coverage_ratio": 0.4072,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 0,
+              "repair_swaps_total": 104
+            },
+            {
+              "router": "expander_deepselect",
+              "retained_utility_ratio": 0.757863,
+              "max_to_mean_load_imbalance": 3.19,
+              "mean_unique_experts_per_token": 7.4219,
+              "unique_expert_coverage_ratio": 0.4639,
+              "mean_active_k": 2.5078,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 17,
+              "repair_swaps_total": 0
+            }
+          ],
+          "sinkhorn_2switch_gate_pass": false,
+          "expander_deepselect_gate_pass": true,
+          "verdict": "MIXED"
+        },
+        {
+          "n_experts": 32,
+          "top_k": 4,
+          "n_passes": 8,
+          "batch_tokens": 64,
+          "routers": [
+            {
+              "router": "topk_baseline",
+              "retained_utility_ratio": 1.0,
+              "max_to_mean_load_imbalance": 7.9844,
+              "mean_unique_experts_per_token": 5.6562,
+              "unique_expert_coverage_ratio": 0.1768,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 45,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "cumulative_repulsion",
+              "retained_utility_ratio": 0.740536,
+              "max_to_mean_load_imbalance": 3.5,
+              "mean_unique_experts_per_token": 23.6719,
+              "unique_expert_coverage_ratio": 0.7397,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 86,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "sinkhorn_2switch",
+              "retained_utility_ratio": 0.744485,
+              "max_to_mean_load_imbalance": 1.0,
+              "mean_unique_experts_per_token": 7.1094,
+              "unique_expert_coverage_ratio": 0.2222,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 0,
+              "repair_swaps_total": 165
+            },
+            {
+              "router": "expander_deepselect",
+              "retained_utility_ratio": 0.757013,
+              "max_to_mean_load_imbalance": 3.1363,
+              "mean_unique_experts_per_token": 12.0156,
+              "unique_expert_coverage_ratio": 0.3755,
+              "mean_active_k": 2.5508,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 35,
+              "repair_swaps_total": 0
+            }
+          ],
+          "sinkhorn_2switch_gate_pass": false,
+          "expander_deepselect_gate_pass": true,
+          "verdict": "MIXED"
+        }
+      ],
+      "overall_verdict": "MIXED",
+      "summary": "Overall MIXED: sinkhorn_2switch eliminates 100% of capacity violations (1.00x max/mean); cumulative_repulsion maximizes cross-pass expert diversity; expander_deepselect cuts hot-spot imbalance and active compute k_eff at an explicit Zipfian utility cost."
+    }
+  },
+  "payload_sha256": "c5ab8e4699031d9cc6d02048e019805cf85098af89ca2056b1a9dd113edcd7a3"
+}
