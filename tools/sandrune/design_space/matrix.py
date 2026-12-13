@@ -667,14 +667,18 @@ def _atomic_write_ascii(target_path: Path, text: str) -> None:
 
 def write_artifacts(out_dir: Path = DEFAULT_DIR) -> tuple[Path, Path]:
     """
-    Generate and atomically write wave1_receipt.json and design_space_matrix.json.
+    Generate and write wave1_receipt.json and design_space_matrix.json.
 
     Consistency contract:
-      - Each file is written to a hidden same-directory temp file, fsynced, and
-        replaced via os.replace(), preventing torn/partial JSON writes.
-      - wave1_receipt.json is committed before design_space_matrix.json so the
-        matrix's wave1_receipt_sha256 digest always references an existing receipt
-        or an older pair; verify_artifacts() verifies strict byte-exact pair match.
+      - Each individual file is replaced atomically via a hidden same-directory
+        temp file (temp + flush + os.fsync + os.replace), preventing torn/partial
+        JSON writes and cleaning up orphan temp files on failure.
+      - Cross-file replacement across wave1_receipt.json and design_space_matrix.json
+        is NOT a cross-file OS atomic transaction: a failure between the two
+        os.replace() calls leaves an inconsistent pair on disk.
+      - Cross-file consistency is authenticated via wave1_receipt_sha256 and
+        detected fail-closed by verify_artifacts() (byte-for-byte pair match),
+        with deterministic recovery by re-running `matrix.py --write-artifacts`.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     receipt = build_wave1_receipt()

@@ -17,6 +17,7 @@ Run:
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import math
 import random
@@ -134,10 +135,28 @@ class TestDependentRounding125(unittest.TestCase):
         self.assertIn("dim=4, n_vectors=4", res_small["summary"])
         self.assertEqual(len(res_small["runs"]), 2)
 
-        # P2-07: paired multi-seed source isolation between Raw and FWHT regimes
+        # P2-07: paired multi-seed source and probe isolation between Raw and FWHT regimes
         raw_2b, fwht_2b = res_small["runs"]
         self.assertEqual(raw_2b["paired_block_seed_base"], fwht_2b["paired_block_seed_base"])
         self.assertEqual(raw_2b["paired_block_seed_count"], fwht_2b["paired_block_seed_count"])
+        raw_blocks, raw_iso, raw_smooth = dependent_rounding.prepare_paired_regime_inputs(
+            dim=16, n_vectors=8, n_probes=8, seed=125001, apply_fwht=False
+        )
+        fwht_blocks, fwht_iso, fwht_smooth = dependent_rounding.prepare_paired_regime_inputs(
+            dim=16, n_vectors=8, n_probes=8, seed=125001, apply_fwht=True
+        )
+        self.assertEqual(len(raw_blocks), len(fwht_blocks))
+        self.assertEqual(len(raw_iso), len(fwht_iso))
+        self.assertEqual(len(raw_smooth), len(fwht_smooth))
+        for blk_raw, blk_fwht in zip(raw_blocks, fwht_blocks):
+            for a, b in zip(dependent_rounding.fwht_normalized(blk_raw), blk_fwht):
+                self.assertAlmostEqual(a, b, places=12)
+        for p_raw, p_fwht in zip(raw_iso, fwht_iso):
+            for a, b in zip(dependent_rounding.fwht_normalized(p_raw), p_fwht):
+                self.assertAlmostEqual(a, b, places=12)
+        for p_raw, p_fwht in zip(raw_smooth, fwht_smooth):
+            for a, b in zip(dependent_rounding.fwht_normalized(p_raw), p_fwht):
+                self.assertAlmostEqual(a, b, places=12)
 
         # P2-06: full PASS gate requires >=5% on iso, smooth, AND cosine error vs BOTH RTN and ISR
         self.assertEqual(
@@ -322,6 +341,29 @@ class TestStabilityCert325AndCrouzeix(unittest.TestCase):
         self.assertTrue(cert_shear["is_asymptotically_stable"])
         self.assertTrue(cert_shear["is_crouzeix_power_bounded"])
         self.assertFalse(cert_shear["is_norm_contractive"])
+
+        # Pass #2 P1-02: Jordan block with 9e-14 shear (must fail closed, no 1e-13 skip / 1e-9 slack)
+        a_jordan_tiny = [[1.0, 9e-14], [0.0, 1.0]]
+        cert_jordan = stability_cert.certify_transition_stability(a_jordan_tiny, n_angles=180)
+        self.assertGreater(cert_jordan["w_upper"], 1.0)
+        self.assertGreater(cert_jordan["spectral_norm_upper"], 1.0)
+        self.assertFalse(cert_jordan["is_crouzeix_power_bounded"])
+        self.assertFalse(cert_jordan["is_norm_contractive"])
+        self.assertFalse(cert_jordan["is_asymptotically_stable"])
+
+        # Pass #2 P1-03: cancellation-free 2x2 eigenvalues & conservative rho_upper
+        a_sym_border = [[0.999999999, 5e-9], [5e-9, 0.999999999]]
+        self.assertGreaterEqual(stability_cert.spectral_radius(a_sym_border), 1.000000004 - 1e-15)
+        cert_sym_border = stability_cert.certify_transition_stability(a_sym_border, n_angles=180)
+        self.assertGreaterEqual(cert_sym_border["rho"], 1.000000004 - 1e-15)
+        self.assertFalse(cert_sym_border["is_asymptotically_stable"])
+
+        a_diag_unit = [[1.0, 0.0], [0.0, 1.0 - (2.0 ** -28)]]
+        cert_diag_unit = stability_cert.certify_transition_stability(a_diag_unit, n_angles=180)
+        self.assertGreaterEqual(cert_diag_unit["rho_upper"], 1.0)
+        self.assertFalse(cert_diag_unit["is_asymptotically_stable"])
+        self.assertTrue(cert_diag_unit["uncertainty_straddles_threshold"])
+        self.assertEqual(cert_diag_unit["certification_status"], "INDETERMINATE_FAIL_CLOSED")
 
     def test_gdn_schur_and_kloop_crouzeix_validation_and_dynamic_summary(self) -> None:
         with self.assertRaises(ValueError):
@@ -517,6 +559,18 @@ class TestRoutingTopkLab(unittest.TestCase):
         self.assertGreater(sink_imbal, 1.0)
         self.assertIn(f"{sink_imbal:.4f}x", res_nondiv["summary"])
 
+        # P2-11: overflow-safe utility scoring for extreme finite logits
+        extreme_logits = [[[1e308, -1e308]]]
+        for router_name in (
+            "topk_baseline",
+            "cumulative_repulsion",
+            "sinkhorn_2switch",
+            "expander_deepselect",
+        ):
+            scored = routing_topk_lab.score_router(router_name, extreme_logits, 1)
+            self.assertTrue(math.isfinite(scored["retained_utility_ratio"]))
+            self.assertEqual(scored["retained_utility_ratio"], 1.0)
+
 
 class TestMatrixMeceAndArtifactReproducibility(unittest.TestCase):
     def test_committed_artifacts_match_byte_for_byte(self) -> None:
@@ -600,11 +654,20 @@ class TestMatrixMeceAndArtifactReproducibility(unittest.TestCase):
             self.assertEqual(matrix.main(["--verify-only", "--out-dir", str(tmp_dir)]), 1)
             m_path.write_bytes(m_orig)
 
-            # P2-10: temp file cleaned up if os.replace fails
+            # P2-10: per-file replacement cleans up temp file if os.replace fails
             with mock.patch("tools.sandrune.design_space.matrix.os.replace", side_effect=OSError("disk full")):
                 with self.assertRaises(OSError):
                     matrix._atomic_write_ascii(tmp_dir / "atomic_fail.json", "{}\n")
             self.assertEqual([p for p in tmp_dir.iterdir() if ".tmp." in p.name], [])
+
+            # P2-10: crash between receipt and matrix write leaves detectable pair mismatch;
+            # verify_artifacts() fails closed and --write-artifacts recovers cleanly.
+            m_path.write_text('{"wave1_receipt_sha256": "stale"}\n', encoding="ascii")
+            ok_pair, pair_errs = matrix.verify_artifacts(tmp_dir)
+            self.assertFalse(ok_pair)
+            self.assertTrue(any(matrix.MATRIX_FILENAME in e for e in pair_errs))
+            self.assertEqual(matrix.main(["--write-artifacts", "--out-dir", str(tmp_dir)]), 0)
+            self.assertEqual(matrix.main(["--verify-only", "--out-dir", str(tmp_dir)]), 0)
 
         # P2-09: tampered payload_sha256 or body in receipt rejected by build_design_space_matrix
         receipt = json.loads((matrix.DEFAULT_DIR / matrix.RECEIPT_FILENAME).read_text(encoding="ascii"))
@@ -613,7 +676,7 @@ class TestMatrixMeceAndArtifactReproducibility(unittest.TestCase):
         with self.assertRaises(ValueError):
             matrix.build_design_space_matrix(bad_sha_receipt)
 
-        bad_body_receipt = json.loads(json.dumps(receipt))
+        bad_body_receipt = copy.deepcopy(receipt)
         bad_body_receipt["verdict_counts"]["PASS"] = 99
         with self.assertRaises(ValueError):
             matrix.build_design_space_matrix(bad_body_receipt)
@@ -621,7 +684,7 @@ class TestMatrixMeceAndArtifactReproducibility(unittest.TestCase):
         with self.assertRaises(ValueError):
             matrix.validate_no_nonfinite_recursive({"nested": [1.0, float("nan")]})
 
-    def test_zero_bare_asserts_and_strict_ascii_in_prod_modules(self) -> None:
+    def test_zero_bare_asserts_strict_ascii_and_allow_nan_false(self) -> None:
         prod_files = [
             p for p in sorted(matrix.DEFAULT_DIR.glob("*.py"))
             if not p.name.startswith("test_")
@@ -633,14 +696,34 @@ class TestMatrixMeceAndArtifactReproducibility(unittest.TestCase):
             raw_bytes = py_path.read_bytes()
             for idx, b in enumerate(raw_bytes):
                 self.assertLess(b, 128, f"Non-ASCII byte at offset {idx} in {py_path.name}")
-            if py_path in prod_files:
+            if py_path.suffix == ".py":
                 tree = ast.parse(raw_bytes.decode("ascii"), filename=str(py_path))
                 for node in ast.walk(tree):
-                    self.assertNotIsInstance(
-                        node,
-                        ast.Assert,
-                        f"Bare assert statement found in prod module {py_path.name}",
-                    )
+                    if py_path in prod_files:
+                        self.assertNotIsInstance(
+                            node,
+                            ast.Assert,
+                            f"Bare assert statement found in prod module {py_path.name}",
+                        )
+                    if isinstance(node, ast.Call):
+                        fn = node.func
+                        fn_name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
+                        if fn_name in ("dump", "dumps"):
+                            allow_nan_kws = [
+                                kw for kw in node.keywords if kw.arg == "allow_nan"
+                            ]
+                            self.assertEqual(
+                                len(allow_nan_kws),
+                                1,
+                                f"{py_path.name}:{node.lineno} json.{fn_name} missing allow_nan=False",
+                            )
+                            val_node = allow_nan_kws[0].value
+                            self.assertIsInstance(val_node, ast.Constant)
+                            self.assertIs(
+                                val_node.value,
+                                False,
+                                f"{py_path.name}:{node.lineno} json.{fn_name} allow_nan must be False",
+                            )
 
 
 if __name__ == "__main__":

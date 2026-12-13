@@ -79,9 +79,9 @@
             "PDR": 0.38147967
           },
           "smooth_probe_dot_mse": {
-            "RTN": 0.11643817,
-            "ISR": 0.34061718,
-            "PDR": 0.1604031
+            "RTN": 0.12227271,
+            "ISR": 0.34282279,
+            "PDR": 0.40989851
           },
           "mean_cosine_error": {
             "RTN": 0.00315586,
@@ -102,8 +102,8 @@
           "pdr_pair_ulp_bounded_rate": "48/48",
           "pdr_iso_mse_gain_vs_rtn_pct": -205.981,
           "pdr_iso_mse_gain_vs_isr_pct": -16.81,
-          "pdr_smooth_mse_gain_vs_rtn_pct": -37.758,
-          "pdr_smooth_mse_gain_vs_isr_pct": 52.908,
+          "pdr_smooth_mse_gain_vs_rtn_pct": -235.233,
+          "pdr_smooth_mse_gain_vs_isr_pct": -19.566,
           "pdr_cos_err_gain_vs_rtn_pct": -1302.814,
           "pdr_cos_err_gain_vs_isr_pct": -10.892,
           "verdict": "KILL"
@@ -169,9 +169,9 @@
             "PDR": 0.08141198
           },
           "smooth_probe_dot_mse": {
-            "RTN": 0.04730544,
-            "ISR": 0.07736052,
-            "PDR": 0.0288271
+            "RTN": 0.04588791,
+            "ISR": 0.07525107,
+            "PDR": 0.07638809
           },
           "mean_cosine_error": {
             "RTN": 0.00519557,
@@ -192,15 +192,15 @@
           "pdr_pair_ulp_bounded_rate": "48/48",
           "pdr_iso_mse_gain_vs_rtn_pct": -87.499,
           "pdr_iso_mse_gain_vs_isr_pct": -3.279,
-          "pdr_smooth_mse_gain_vs_rtn_pct": 39.062,
-          "pdr_smooth_mse_gain_vs_isr_pct": 62.737,
+          "pdr_smooth_mse_gain_vs_rtn_pct": -66.467,
+          "pdr_smooth_mse_gain_vs_isr_pct": -1.511,
           "pdr_cos_err_gain_vs_rtn_pct": -87.065,
           "pdr_cos_err_gain_vs_isr_pct": -4.64,
-          "verdict": "MIXED"
+          "verdict": "KILL"
         }
       ],
       "overall_verdict": "MIXED",
-      "summary": "Overall MIXED across 4 paired runs (dim=64, n_vectors=48, PASS=[], MIXED=['Regime_A_raw_heavy_tailed_outlier@3b', 'Regime_B_fwht_rotated@3b'], KILL=['Regime_A_raw_heavy_tailed_outlier@2b', 'Regime_B_fwht_rotated@2b']): sum conserved 192/192 blocks, negative pair covariance in 4/4 runs; best smooth gain=Regime_B_fwht_rotated@3b (+39.06% vs RTN, +62.74% vs ISR), worst iso gain=Regime_A_raw_heavy_tailed_outlier@2b (-1020.96% vs RTN), best cosine gain=Regime_B_fwht_rotated@3b (-87.06% vs RTN)."
+      "summary": "Overall MIXED across 4 paired runs (dim=64, n_vectors=48, PASS=[], MIXED=['Regime_A_raw_heavy_tailed_outlier@3b'], KILL=['Regime_A_raw_heavy_tailed_outlier@2b', 'Regime_B_fwht_rotated@2b', 'Regime_B_fwht_rotated@3b']): sum conserved 192/192 blocks, negative pair covariance in 4/4 runs; best smooth gain=Regime_A_raw_heavy_tailed_outlier@3b (+31.25% vs RTN, +31.91% vs ISR), worst iso gain=Regime_A_raw_heavy_tailed_outlier@2b (-1020.96% vs RTN), best cosine gain=Regime_B_fwht_rotated@3b (-87.06% vs RTN)."
     },
     "wave1_325_stability_cert": {
       "prototype_id": "wave1_325_stability_cert",
@@ -1199,5 +1199,5 @@
       "summary": "Overall MIXED across 4 configs (k=4, B=64): sinkhorn_2switch gate 0/4 pass, 0 capacity violations, max/mean [1.0000x, 1.0000x] vs baseline [3.9922x, 8.0000x], utility [0.7380, 0.7937]; cumulative_repulsion mean unique [11.31, 23.67]; expander_deepselect gate 4/4 pass, k_eff [2.48, 2.55], utility [0.7570, 0.8481]."
     }
   },
-  "payload_sha256": "90e1fccc64b5eb71f6ff987deea9b276e3d8b2d687e218fdc804e417734b26a4"
+  "payload_sha256": "49490391bea9bd7f5ab54db5885264414f3ec59b02c1b140bf6b41b578e6d0f6"
 }

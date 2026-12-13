@@ -413,6 +413,36 @@ def classify_pdr_regime_verdict(
     return "KILL"
 
 
+def prepare_paired_regime_inputs(
+    dim: int,
+    n_vectors: int,
+    n_probes: int,
+    seed: int,
+    apply_fwht: bool = False,
+) -> tuple[list[list[float]], list[list[float]], list[list[float]]]:
+    """
+    Generate paired source blocks, isotropic probes, and smooth probes.
+    When apply_fwht=True, applies fwht_normalized to source blocks, isotropic probes,
+    AND smooth probes from the exact same unrotated inputs to isolate basis rotation.
+    """
+    iso_probes_raw, smooth_probes_raw = _generate_probe_suites(
+        dim, n_probes, random.Random(seed + 30303)
+    )
+    raw_blocks = [
+        _generate_heavy_tailed_block(dim, random.Random(seed + idx))
+        for idx in range(n_vectors)
+    ]
+    if apply_fwht:
+        source_blocks = [fwht_normalized(blk) for blk in raw_blocks]
+        iso_probes = [fwht_normalized(w) for w in iso_probes_raw]
+        smooth_probes = [fwht_normalized(w) for w in smooth_probes_raw]
+    else:
+        source_blocks = raw_blocks
+        iso_probes = iso_probes_raw
+        smooth_probes = smooth_probes_raw
+    return source_blocks, iso_probes, smooth_probes
+
+
 def _evaluate_regime(
     regime_name: str,
     rotated: bool,
@@ -430,10 +460,9 @@ def _evaluate_regime(
     block_seed_base = seed
     rng_isr = random.Random(seed + 10101)
     rng_pdr = random.Random(seed + 20202)
-    iso_probes_raw, smooth_probes = _generate_probe_suites(
-        dim, n_probes, random.Random(seed + 30303)
+    source_blocks, iso_probes, smooth_probes = prepare_paired_regime_inputs(
+        dim, n_vectors, n_probes, block_seed_base, apply_fwht=rotated
     )
-    iso_probes = [fwht_normalized(w) for w in iso_probes_raw] if rotated else iso_probes_raw
 
     iso_err_sq: dict[str, list[float]] = {"RTN": [], "ISR": [], "PDR": []}
     smooth_err_sq: dict[str, list[float]] = {"RTN": [], "ISR": [], "PDR": []}
@@ -443,10 +472,7 @@ def _evaluate_regime(
     pdr_pair_bounded_count = 0
     scales: list[float] = []
 
-    for idx in range(n_vectors):
-        raw = _generate_heavy_tailed_block(dim, random.Random(block_seed_base + idx))
-        x = fwht_normalized(raw) if rotated else raw
-
+    for x in source_blocks:
         res_rtn = round_rtn(x, bits)
         res_isr = round_isr(x, bits, rng_isr)
         res_pdr = round_pdr(x, bits, rng_pdr)

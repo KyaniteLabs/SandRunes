@@ -29,10 +29,12 @@ from __future__ import annotations
 
 import cmath
 import math
+import sys
 from typing import Any, Sequence
 
 from ._common import (
     l2_norm,
+    safe_norm2,
     validate_finite_float,
     validate_finite_matrix,
     validate_finite_vector,
@@ -105,26 +107,25 @@ def _validate_solver_tol(tol: Any, label: str = "tol") -> float:
 
 def symmetric_eigen(
     mat: Sequence[Sequence[float]],
-    tol: float = 1e-13,
+    tol: float = 1e-15,
     max_sweeps: int = 80,
 ) -> tuple[list[float], list[list[float]]]:
     """
     Compute all eigenvalues (descending) and orthonormal eigenvectors (columns)
-    of a real symmetric matrix via cyclic Jacobi rotations.
+    of a real symmetric matrix via exact analytic formula for n <= 2 and
+    cyclic Jacobi rotations (default tol <= 1e-15) for n >= 3.
     Raises RuntimeError if cyclic Jacobi fails to converge within max_sweeps.
     """
     tol_val = _validate_solver_tol(tol, "tol")
     sweeps = validate_positive_int(max_sweeps, "max_sweeps", minimum=1)
     m = validate_finite_matrix(mat, "mat", square=True)
     n = len(m)
+    max_abs = max((abs(m[i][j]) for i in range(n) for j in range(n)), default=0.0)
+    if max_abs == 0.0:
+        return [0.0] * n, mat_eye(n)
+
     # Verify symmetry within tolerance before symmetrizing
-    scale = 1.0
-    for i in range(n):
-        for j in range(n):
-            av = abs(m[i][j])
-            if av > scale:
-                scale = av
-    sym_tol = 1e-9 * scale
+    sym_tol = 1e-9 * max_abs
     for i in range(n):
         for j in range(i + 1, n):
             if abs(m[i][j] - m[j][i]) > sym_tol:
@@ -133,12 +134,36 @@ def symmetric_eigen(
                     f"M[{i}][{j}]={m[i][j]} != M[{j}][{i}]={m[j][i]}"
                 )
 
-    a = [[0.5 * (m[i][j] + m[j][i]) for j in range(n)] for i in range(n)]
-    v = mat_eye(n)
+    a = [[0.5 * m[i][j] + 0.5 * m[j][i] for j in range(n)] for i in range(n)]
     if n == 1:
-        return [a[0][0]], v
+        return [a[0][0]], mat_eye(1)
 
-    thresh = tol_val * scale
+    if n == 2:
+        a00 = a[0][0]
+        a01 = a[0][1]
+        a11 = a[1][1]
+        if a01 == 0.0:
+            if a00 >= a11:
+                return [a00, a11], [[1.0, 0.0], [0.0, 1.0]]
+            return [a11, a00], [[0.0, 1.0], [1.0, 0.0]]
+        mid = 0.5 * a00 + 0.5 * a11
+        half_diff = 0.5 * a00 - 0.5 * a11
+        rad = math.hypot(half_diff, a01)
+        lam1 = mid + rad
+        lam2 = mid - rad
+        if half_diff >= 0.0:
+            u0 = half_diff + rad
+            u1 = a01
+        else:
+            u0 = a01
+            u1 = rad - half_diff
+        u_norm = math.hypot(u0, u1)
+        v0 = u0 / u_norm
+        v1 = u1 / u_norm
+        return [lam1, lam2], [[v0, -v1], [v1, v0]]
+
+    v = mat_eye(n)
+    thresh = tol_val * max_abs
     converged = False
     max_off = 0.0
     for _ in range(sweeps):
@@ -154,11 +179,12 @@ def symmetric_eigen(
                 app = a[p][p]
                 aqq = a[q][q]
                 tau = (aqq - app) / (2.0 * apq)
+                hyp = math.hypot(1.0, tau)
                 if tau >= 0.0:
-                    t = 1.0 / (tau + math.sqrt(1.0 + tau * tau))
+                    t = 1.0 / (tau + hyp)
                 else:
-                    t = -1.0 / (-tau + math.sqrt(1.0 + tau * tau))
-                c = 1.0 / math.sqrt(1.0 + t * t)
+                    t = -1.0 / (-tau + hyp)
+                c = 1.0 / math.hypot(1.0, t)
                 s = t * c
                 a[p][p] = app - t * apq
                 a[q][q] = aqq + t * apq
@@ -204,8 +230,80 @@ def symmetric_eigen(
     return evals, evecs
 
 
+def symmetric_eigen_bounds(
+    mat: Sequence[Sequence[float]],
+    tol: float = 1e-15,
+    max_sweeps: int = 80,
+) -> tuple[list[float], list[list[float]], float]:
+    """
+    Compute symmetric eigenvalues/eigenvectors plus a rigorous Weyl + Ostrowski
+    perturbation error bound:
+      |lambda_k(M_sym) - evals[k]| <= ||A_sym - V diag(evals) V^T||_F
+                                      + max|evals| * ||V^T V - I||_F
+                                      + (n + 2) * eps_mach * ||A_sym||_F
+                                      + ||0.5 * (M - M^T)||_F.
+    """
+    m = validate_finite_matrix(mat, "mat", square=True)
+    n = len(m)
+    evals, evecs = symmetric_eigen(m, tol=tol, max_sweeps=max_sweeps)
+    a_sym = [[0.5 * m[i][j] + 0.5 * m[j][i] for j in range(n)] for i in range(n)]
+    h_frob = safe_norm2([a_sym[i][j] for i in range(n) for j in range(n)])
+    if h_frob == 0.0:
+        return evals, evecs, 0.0
+
+    asym_entries = [
+        0.5 * m[i][j] - 0.5 * m[j][i]
+        for i in range(n)
+        for j in range(i + 1, n)
+    ]
+    asym_frob = math.sqrt(2.0) * safe_norm2(asym_entries) if asym_entries else 0.0
+
+    recon_diffs = [
+        a_sym[i][j] - math.fsum(evecs[i][k] * evals[k] * evecs[j][k] for k in range(n))
+        for i in range(n)
+        for j in range(n)
+    ]
+    recon_err = safe_norm2(recon_diffs)
+
+    orth_diffs = [
+        math.fsum(evecs[r][i] * evecs[r][j] for r in range(n)) - (1.0 if i == j else 0.0)
+        for i in range(n)
+        for j in range(n)
+    ]
+    orth_err = safe_norm2(orth_diffs)
+    if orth_err >= 0.5:
+        raise RuntimeError(
+            f"symmetric_eigen_bounds: eigenvector matrix not orthonormal (orth_err={orth_err!r})"
+        )
+
+    max_abs_eval = max((abs(ev) for ev in evals), default=0.0)
+    round_err = float(n + 2) * sys.float_info.epsilon * h_frob
+    err_bound = recon_err + max_abs_eval * orth_err + round_err + asym_frob
+    if not math.isfinite(err_bound):
+        raise RuntimeError("symmetric_eigen_bounds: non-finite residual bound")
+    return evals, evecs, err_bound
+
+
+def spectral_norm_bounds(mat: Sequence[Sequence[float]]) -> tuple[float, float]:
+    """Conservative certified bounds (snorm_lower, snorm_upper) on ||M||_2."""
+    m = validate_finite_matrix(mat, "mat")
+    m_frob = safe_norm2([v for row in m for v in row])
+    if m_frob == 0.0:
+        return 0.0, 0.0
+    mt = mat_transpose(m)
+    gram = mat_mul(mt, m)
+    evals, _, err_bound = symmetric_eigen_bounds(gram)
+    gram_round_err = sys.float_info.epsilon * (m_frob * m_frob)
+    total_err = err_bound + gram_round_err
+    eig_lo = max(0.0, evals[0] - total_err)
+    eig_hi = max(0.0, evals[0] + total_err)
+    snorm_lo = max(0.0, math.nextafter(math.sqrt(eig_lo), -math.inf)) if eig_lo > 0.0 else 0.0
+    snorm_hi = math.nextafter(math.sqrt(eig_hi), math.inf) if eig_hi > 0.0 else 0.0
+    return snorm_lo, snorm_hi
+
+
 def spectral_norm(mat: Sequence[Sequence[float]]) -> float:
-    """Exact spectral norm ||M||_2 = sqrt(lambda_max(M^T M))."""
+    """Spectral norm ||M||_2 = sqrt(lambda_max(M^T M))."""
     m = validate_finite_matrix(mat, "mat")
     mt = mat_transpose(m)
     gram = mat_mul(mt, m)
@@ -213,22 +311,55 @@ def spectral_norm(mat: Sequence[Sequence[float]]) -> float:
     return math.sqrt(max(0.0, evals[0]))
 
 
+def _is_exact_symmetric(mat: Sequence[Sequence[float]]) -> bool:
+    """Return True iff square matrix satisfies M[i][j] == M[j][i] for all i < j."""
+    n = len(mat)
+    return all(mat[i][j] == mat[j][i] for i in range(n) for j in range(i + 1, n))
+
+
+def _eigenvalues_2x2_real(a: float, b: float, c: float, d: float) -> list[complex]:
+    """Cancellation-free eigenvalues of real 2x2 matrix [[a, b], [c, d]]."""
+    max_abs = max(abs(a), abs(b), abs(c), abs(d))
+    if max_abs == 0.0:
+        return [complex(0.0, 0.0), complex(0.0, 0.0)]
+    if b == 0.0 or c == 0.0:
+        return [complex(a, 0.0), complex(d, 0.0)]
+    half_tr = 0.5 * a + 0.5 * d
+    half_diff = 0.5 * a - 0.5 * d
+    bc = b * c
+    if not math.isfinite(bc):
+        sa, sb, sc, sd = a / max_abs, b / max_abs, c / max_abs, d / max_abs
+        scaled = _eigenvalues_2x2_real(sa, sb, sc, sd)
+        return [z * max_abs for z in scaled]
+    if bc >= 0.0:
+        root = math.hypot(half_diff, math.sqrt(bc))
+        return [complex(half_tr + root, 0.0), complex(half_tr - root, 0.0)]
+    disc = half_diff * half_diff + bc
+    if disc >= 0.0:
+        root = math.sqrt(disc)
+        return [complex(half_tr + root, 0.0), complex(half_tr - root, 0.0)]
+    imag = math.sqrt(-disc)
+    return [complex(half_tr, imag), complex(half_tr, -imag)]
+
+
 def _hessenberg_complex(mat: Sequence[Sequence[float]]) -> list[list[complex]]:
     """Reduce square real matrix to complex upper Hessenberg form via Householder reflectors."""
     m = validate_finite_matrix(mat, "mat", square=True)
     n = len(m)
+    m_frob = safe_norm2([v for row in m for v in row])
+    zero_tol = 1e-15 * m_frob if m_frob > 0.0 else 0.0
     h = [[complex(val, 0.0) for val in row] for row in m]
     for k in range(n - 2):
         col = [h[i][k] for i in range(k + 1, n)]
         norm_x = math.sqrt(sum((z.real * z.real + z.imag * z.imag) for z in col))
-        if norm_x <= 1e-15:
+        if norm_x <= zero_tol:
             continue
         x0 = col[0]
         phase = x0 / abs(x0) if abs(x0) > 0.0 else complex(1.0, 0.0)
         u0 = x0 + phase * norm_x
         u = [u0] + col[1:]
         u_norm = math.sqrt(sum((z.real * z.real + z.imag * z.imag) for z in u))
-        if u_norm <= 1e-15:
+        if u_norm <= zero_tol:
             continue
         u = [z / u_norm for z in u]
         # Left multiply: H[k+1:, k:] -= 2 u (u^* H[k+1:, k:])
@@ -249,11 +380,13 @@ def _hessenberg_complex(mat: Sequence[Sequence[float]]) -> list[list[complex]]:
 def complex_eigenvalues(
     mat: Sequence[Sequence[float]],
     max_iters: int = 400,
-    tol: float = 1e-13,
+    tol: float = 1e-15,
 ) -> list[complex]:
     """
-    Compute all eigenvalues of a general real square matrix via complex
-    Hessenberg reduction + Wilkinson-shifted QR with deflation.
+    Compute all eigenvalues of a general real square matrix.
+    Specializes exact symmetric matrices (calling symmetric_eigen directly),
+    uses cancellation-free 2x2 algebra, and runs complex Hessenberg +
+    Wilkinson-shifted QR with deflation for general n >= 3.
     Raises RuntimeError if QR fails to deflate within max_iters.
     """
     iters = validate_positive_int(max_iters, "max_iters", minimum=1)
@@ -262,12 +395,15 @@ def complex_eigenvalues(
     n = len(m)
     if n == 1:
         return [complex(m[0][0], 0.0)]
+    if _is_exact_symmetric(m):
+        evals, _ = symmetric_eigen(m, tol=tol_val)
+        return [complex(ev, 0.0) for ev in evals]
     if n == 2:
-        tr = m[0][0] + m[1][1]
-        det = m[0][0] * m[1][1] - m[0][1] * m[1][0]
-        disc = cmath.sqrt(complex(tr * tr - 4.0 * det, 0.0))
-        return [0.5 * (tr + disc), 0.5 * (tr - disc)]
+        return _eigenvalues_2x2_real(m[0][0], m[0][1], m[1][0], m[1][1])
 
+    m_frob = safe_norm2([v for row in m for v in row])
+    if m_frob == 0.0:
+        return [complex(0.0, 0.0)] * n
     h = _hessenberg_complex(m)
     eigs: list[complex] = []
     hi = n - 1
@@ -281,7 +417,9 @@ def complex_eigenvalues(
             raise RuntimeError(
                 f"complex_eigenvalues encountered non-finite subdiagonal at hi={hi}"
             )
-        if abs(subdiag) <= tol_val * (abs(h[hi - 1][hi - 1]) + abs(h[hi][hi]) + 1e-15):
+        diag_scale = abs(h[hi - 1][hi - 1]) + abs(h[hi][hi])
+        deflate_scale = max(diag_scale, 1e-16 * m_frob)
+        if abs(subdiag) <= tol_val * deflate_scale:
             eigs.append(h[hi][hi])
             hi -= 1
             it = 0
@@ -292,17 +430,17 @@ def complex_eigenvalues(
                 f"within max_iters={iters} (|subdiag|={abs(subdiag)!r})"
             )
 
-        # Wilkinson shift from trailing 2x2
+        # Cancellation-free Wilkinson shift from trailing 2x2
         if it > 0 and it % 12 == 0:
             shift = complex(abs(h[hi][hi - 1]) * 0.75, abs(h[hi][hi - 1]) * 0.5)
         else:
             a00, a01 = h[hi - 1][hi - 1], h[hi - 1][hi]
             a10, a11 = h[hi][hi - 1], h[hi][hi]
-            tr = a00 + a11
-            det = a00 * a11 - a01 * a10
-            disc = cmath.sqrt(tr * tr - 4.0 * det)
-            l1 = 0.5 * (tr + disc)
-            l2 = 0.5 * (tr - disc)
+            half_tr = 0.5 * (a00 + a11)
+            half_diff = 0.5 * (a00 - a11)
+            disc = cmath.sqrt(half_diff * half_diff + a01 * a10)
+            l1 = half_tr + disc
+            l2 = half_tr - disc
             shift = l1 if abs(l1 - a11) <= abs(l2 - a11) else l2
 
         for i in range(hi + 1):
@@ -315,7 +453,7 @@ def complex_eigenvalues(
             x = h[i][i]
             y = h[i + 1][i]
             r = math.hypot(abs(x), abs(y))
-            if r <= 1e-18:
+            if r <= 1e-30 * m_frob:
                 c = complex(1.0, 0.0)
                 s = complex(0.0, 0.0)
             else:
@@ -345,10 +483,86 @@ def complex_eigenvalues(
     return eigs
 
 
+def spectral_radius_bounds(mat: Sequence[Sequence[float]]) -> tuple[float, float]:
+    """
+    Conservative lower and upper bounds (rho_lower, rho_upper) on spectral radius rho(M).
+    Specializes exact symmetric matrices via symmetric_eigen_bounds() and uses
+    cancellation-free complex modulus math.hypot(half_tr, sqrt(-disc)) for 2x2 conjugate pairs.
+    """
+    m = validate_finite_matrix(mat, "mat", square=True)
+    n = len(m)
+    m_frob = safe_norm2([v for row in m for v in row])
+    if m_frob == 0.0:
+        return 0.0, 0.0
+
+    if _is_exact_symmetric(m):
+        evals, _, err_bound = symmetric_eigen_bounds(m)
+        max_abs_ev = max(abs(ev) for ev in evals)
+        rho_lo = max(0.0, max_abs_ev - err_bound)
+        rho_hi = max_abs_ev + err_bound
+        return rho_lo, rho_hi
+
+    if n == 2:
+        a, b = m[0][0], m[0][1]
+        c, d = m[1][0], m[1][1]
+        half_tr = 0.5 * a + 0.5 * d
+        half_diff = 0.5 * a - 0.5 * d
+        bc = b * c
+        if b == 0.0 or c == 0.0:
+            rho_est = max(abs(a), abs(d))
+        elif math.isfinite(bc) and bc < 0.0 and (half_diff * half_diff + bc) < 0.0:
+            disc = half_diff * half_diff + bc
+            rho_est = math.hypot(half_tr, math.sqrt(-disc))
+        else:
+            eigs = _eigenvalues_2x2_real(a, b, c, d)
+            rho_est = max(abs(z) for z in eigs)
+    else:
+        eigs = complex_eigenvalues(m)
+        rho_est = max(abs(z) for z in eigs)
+
+    rho_margin = float(n + 2) * sys.float_info.epsilon * m_frob
+    _, snorm_hi = spectral_norm_bounds(m)
+    rho_lo = max(0.0, rho_est - rho_margin)
+    rho_hi = min(snorm_hi, math.nextafter(rho_est + rho_margin, math.inf))
+    return rho_lo, rho_hi
+
+
 def spectral_radius(mat: Sequence[Sequence[float]]) -> float:
     """Spectral radius rho(M) = max_i |lambda_i(M)|."""
-    eigs = complex_eigenvalues(mat)
+    m = validate_finite_matrix(mat, "mat", square=True)
+    if _is_exact_symmetric(m):
+        evals, _ = symmetric_eigen(m)
+        return max(abs(ev) for ev in evals)
+    eigs = complex_eigenvalues(m)
     return max(abs(z) for z in eigs)
+
+
+def _hermitian_part_max_eval_bounds(
+    sym_part: list[list[float]],
+    skew_part: list[list[float]],
+    theta: float,
+    a_frob: float,
+) -> tuple[float, float]:
+    """
+    Compute certified (lambda_max_lower, lambda_max_upper) of
+    cos(theta)*S + i*sin(theta)*K using the 2n x 2n real symmetric embedding.
+    """
+    n = len(sym_part)
+    ct = math.cos(theta)
+    st = math.sin(theta)
+    emb = [[0.0] * (2 * n) for _ in range(2 * n)]
+    for i in range(n):
+        for j in range(n):
+            c_ij = ct * sym_part[i][j]
+            d_ij = st * skew_part[i][j]
+            emb[i][j] = c_ij
+            emb[n + i][n + j] = c_ij
+            emb[i][n + j] = -d_ij
+            emb[n + i][j] = d_ij
+    evals, _, err_bound = symmetric_eigen_bounds(emb)
+    trig_round = 4.0 * sys.float_info.epsilon * a_frob
+    total_err = err_bound + trig_round
+    return evals[0] - total_err, evals[0] + total_err
 
 
 def _hermitian_part_max_eval(
@@ -376,33 +590,34 @@ def _hermitian_part_max_eval(
     return evals[0]
 
 
-def _golden_refine_peak(
+def _golden_refine_peak_lower(
     sym_part: list[list[float]],
     skew_part: list[list[float]],
     lo: float,
     hi: float,
+    a_frob: float,
     iters: int = 40,
 ) -> float:
-    """Refine a local maximum of lambda_max(H(theta)) on [lo, hi] via golden-section search."""
+    """Refine a lower bound on local maximum of lambda_max(H(theta)) on [lo, hi]."""
     phi = 0.5 * (math.sqrt(5.0) - 1.0)
     x1 = hi - phi * (hi - lo)
     x2 = lo + phi * (hi - lo)
-    f1 = _hermitian_part_max_eval(sym_part, skew_part, x1)
-    f2 = _hermitian_part_max_eval(sym_part, skew_part, x2)
+    f1, _ = _hermitian_part_max_eval_bounds(sym_part, skew_part, x1, a_frob)
+    f2, _ = _hermitian_part_max_eval_bounds(sym_part, skew_part, x2, a_frob)
     for _ in range(iters):
         if f1 < f2:
             lo = x1
             x1 = x2
             f1 = f2
             x2 = lo + phi * (hi - lo)
-            f2 = _hermitian_part_max_eval(sym_part, skew_part, x2)
+            f2, _ = _hermitian_part_max_eval_bounds(sym_part, skew_part, x2, a_frob)
         else:
             hi = x2
             x2 = x1
             f2 = f1
             x1 = hi - phi * (hi - lo)
-            f1 = _hermitian_part_max_eval(sym_part, skew_part, x1)
-    f_mid = _hermitian_part_max_eval(sym_part, skew_part, 0.5 * (lo + hi))
+            f1, _ = _hermitian_part_max_eval_bounds(sym_part, skew_part, x1, a_frob)
+    f_mid, _ = _hermitian_part_max_eval_bounds(sym_part, skew_part, 0.5 * (lo + hi), a_frob)
     return max(f1, f2, f_mid)
 
 
@@ -414,10 +629,10 @@ def numerical_radius_bounds(
     """
     Compute certified numerical radius bounds (w_lower, w_upper) for W(A) = max_theta f(theta):
       - w_lower: multi-peak golden-section refinement across ALL circular-grid local maxima
-        (never relies on a single tallest raw sample).
-      - w_upper: proved upper bound min(||A||_2, max_k f(theta_k) / cos(pi / M)) on the uniform
-        grid theta_k = 2*pi*k / M (M >= 16).
-    Verifies spectral consistency w_lower + tol >= rho(A) and w_upper + tol >= max(w_lower, rho(A)),
+        using rigorous Weyl lower bounds at each evaluation.
+      - w_upper: proved upper bound min(snorm_upper, max_k f_upper(theta_k) / cos(pi / M)) on
+        the uniform grid theta_k = 2*pi*k / M (M >= 16) with residual accounting.
+    Verifies spectral consistency w_lower + tol >= rho_lower and w_upper >= max(w_lower, rho_lower),
     raising RuntimeError on inconsistent spectra.
     """
     a = validate_finite_matrix(mat, "mat", square=True)
@@ -425,51 +640,64 @@ def numerical_radius_bounds(
     angles = validate_positive_int(n_angles, "n_angles", minimum=16)
     tol_val = _validate_solver_tol(tol, "tol")
 
-    sym_part = [[0.5 * (a[i][j] + a[j][i]) for j in range(n)] for i in range(n)]
-    skew_part = [[0.5 * (a[i][j] - a[j][i]) for j in range(n)] for i in range(n)]
+    a_frob = safe_norm2([v for row in a for v in row])
+    if a_frob == 0.0:
+        return 0.0, 0.0
+
+    sym_part = [[0.5 * a[i][j] + 0.5 * a[j][i] for j in range(n)] for i in range(n)]
+    skew_part = [[0.5 * a[i][j] - 0.5 * a[j][i] for j in range(n)] for i in range(n)]
 
     step = (2.0 * math.pi) / float(angles)
-    grid_vals = [
-        _hermitian_part_max_eval(sym_part, skew_part, float(k) * step)
+    grid_bounds = [
+        _hermitian_part_max_eval_bounds(sym_part, skew_part, float(k) * step, a_frob)
         for k in range(angles)
     ]
-    grid_max = max(grid_vals)
-    best_idx = grid_vals.index(grid_max)
+    grid_vals_lo = [lo for lo, _ in grid_bounds]
+    grid_vals_hi = [hi for _, hi in grid_bounds]
+    grid_max_lo = max(grid_vals_lo)
+    grid_max_hi = max(grid_vals_hi)
+    best_idx = grid_vals_lo.index(grid_max_lo)
 
     peak_indices: list[int] = []
     for k in range(angles):
-        prev_v = grid_vals[(k - 1) % angles]
-        cur_v = grid_vals[k]
-        next_v = grid_vals[(k + 1) % angles]
+        prev_v = grid_vals_lo[(k - 1) % angles]
+        cur_v = grid_vals_lo[k]
+        next_v = grid_vals_lo[(k + 1) % angles]
         if cur_v >= prev_v and cur_v >= next_v and not (cur_v == prev_v and cur_v == next_v):
             peak_indices.append(k)
     if best_idx not in peak_indices:
         peak_indices.append(best_idx)
 
-    refined_max = grid_max
+    refined_max_lo = grid_max_lo
     for k in peak_indices:
         center = float(k) * step
-        val = _golden_refine_peak(sym_part, skew_part, center - step, center + step)
-        if val > refined_max:
-            refined_max = val
-
-    w_lower = max(0.0, grid_max, refined_max)
-    snorm = spectral_norm(a)
-    rho = spectral_radius(a)
-    grid_upper = max(0.0, grid_max) / math.cos(math.pi / float(angles))
-    w_upper = min(snorm, grid_upper)
-
-    if w_lower + tol_val < rho:
-        raise RuntimeError(
-            f"numerical_radius_bounds inconsistent: w_lower={w_lower!r} < rho={rho!r} (tol={tol_val!r})"
+        val_lo = _golden_refine_peak_lower(
+            sym_part, skew_part, center - step, center + step, a_frob
         )
-    if w_upper + tol_val < max(w_lower, rho):
+        if val_lo > refined_max_lo:
+            refined_max_lo = val_lo
+
+    w_lower = max(0.0, grid_max_lo, refined_max_lo)
+    _, snorm_upper = spectral_norm_bounds(a)
+    rho_lower, _ = spectral_radius_bounds(a)
+    cos_half = math.cos(math.pi / float(angles))
+    grid_upper = (
+        math.nextafter(max(0.0, grid_max_hi) / cos_half, math.inf)
+        if grid_max_hi > 0.0
+        else 0.0
+    )
+    w_upper = min(snorm_upper, grid_upper)
+
+    if w_lower + tol_val < rho_lower:
         raise RuntimeError(
-            f"numerical_radius_bounds inconsistent: w_upper={w_upper!r} < max(w_lower={w_lower!r}, rho={rho!r}) "
-            f"(tol={tol_val!r})"
+            f"numerical_radius_bounds inconsistent: w_lower={w_lower!r} < rho_lower={rho_lower!r} (tol={tol_val!r})"
+        )
+    if w_upper < max(w_lower, rho_lower):
+        raise RuntimeError(
+            f"numerical_radius_bounds inconsistent: w_upper={w_upper!r} < max(w_lower={w_lower!r}, rho_lower={rho_lower!r})"
         )
 
-    w_lower = max(w_lower, rho)
+    w_lower = max(w_lower, rho_lower)
     w_upper = max(w_upper, w_lower)
     return w_lower, w_upper
 
@@ -512,27 +740,52 @@ def certify_transition_stability(
     tol: float = 1e-9,
 ) -> dict[str, Any]:
     """
-    Certify three distinct stability properties of a linear transition Phi:
-      1. is_asymptotically_stable: rho(Phi) < 1.0
+    Certify three distinct stability properties of a linear transition Phi strictly fail-closed:
+      1. is_asymptotically_stable: rho_upper(Phi) < 1.0
       2. is_crouzeix_power_bounded: w_upper(Phi) <= 1.0 (uniform transient bound <= 1 + sqrt(2))
-      3. is_norm_contractive: spectral_norm(Phi) <= 1.0 (zero transient amplification <= 1.0)
+      3. is_norm_contractive: spectral_norm_upper(Phi) <= 1.0 (zero transient amplification <= 1.0)
     """
     w_lower, w_upper = numerical_radius_bounds(phi, n_angles=n_angles, tol=tol)
     rho = spectral_radius(phi)
+    rho_lower, rho_upper = spectral_radius_bounds(phi)
     snorm = spectral_norm(phi)
-    is_asymp = rho < 1.0
-    is_crouzeix = w_upper <= 1.0
-    is_contractive = snorm <= 1.0
+    snorm_lower, snorm_upper = spectral_norm_bounds(phi)
+
+    is_asymp = bool(rho_upper < 1.0)
+    is_crouzeix = bool(w_upper <= 1.0)
+    is_contractive = bool(snorm_upper <= 1.0)
+
+    straddles_asymp = bool(rho_lower < 1.0 <= rho_upper)
+    straddles_crouzeix = bool(w_lower <= 1.0 < w_upper)
+    straddles_contractive = bool(snorm_lower <= 1.0 < snorm_upper)
+    uncertainty_straddles = bool(
+        straddles_asymp or straddles_crouzeix or straddles_contractive
+    )
+    if uncertainty_straddles:
+        cert_status = "INDETERMINATE_FAIL_CLOSED"
+    elif is_asymp and is_crouzeix:
+        cert_status = "CERTIFIED_PASS"
+    else:
+        cert_status = "CERTIFIED_FAIL"
+
     return {
         "W_lower": w_lower,
         "W_upper": w_upper,
+        "w_lower": w_lower,
+        "w_upper": w_upper,
         "rho": rho,
+        "rho_lower": rho_lower,
+        "rho_upper": rho_upper,
         "spectral_norm": snorm,
+        "spectral_norm_lower": snorm_lower,
+        "spectral_norm_upper": snorm_upper,
         "crouzeix_constant": CROUZEIX_PALENCIA_CONST,
         "crouzeix_uniform_bound": CROUZEIX_PALENCIA_CONST if is_crouzeix else None,
         "is_asymptotically_stable": is_asymp,
         "is_crouzeix_power_bounded": is_crouzeix,
         "is_norm_contractive": is_contractive,
+        "uncertainty_straddles_threshold": uncertainty_straddles,
+        "certification_status": cert_status,
     }
 
 
@@ -703,13 +956,14 @@ def audit_kloop_crouzeix_surface(
             total_rows += 1
             phi_t = mat_pow(phi, t)
             emp_norm = spectral_norm(phi_t)
+            emp_norm_lo, emp_norm_hi = spectral_norm_bounds(phi_t)
             crouzeix_ub = CROUZEIX_PALENCIA_CONST * (w_phi_upper ** t)
-            bound_holds = emp_norm <= crouzeix_ub + 1e-8
+            bound_holds = emp_norm_hi <= crouzeix_ub
             if not bound_holds:
                 bound_violations += 1
             if emp_norm > peak_norm:
                 peak_norm = emp_norm
-            if blowup_t is None and emp_norm > 1.0 + 1e-6:
+            if blowup_t is None and emp_norm_lo > 1.0:
                 blowup_t = t
             trajectory.append(
                 {
@@ -717,7 +971,7 @@ def audit_kloop_crouzeix_surface(
                     "empirical_norm": round(emp_norm, 6),
                     "crouzeix_upper_bound": round(crouzeix_ub, 6),
                     "crouzeix_bound_holds": bound_holds,
-                    "amplified_gt_1": emp_norm > 1.0 + 1e-6,
+                    "amplified_gt_1": emp_norm_lo > 1.0,
                 }
             )
 
@@ -725,7 +979,7 @@ def audit_kloop_crouzeix_surface(
         # zero transient amplification (<= 1.0) requires is_norm_contractive.
         regime_verdict = (
             "PASS"
-            if (is_crouzeix and peak_norm <= CROUZEIX_PALENCIA_CONST + 1e-8)
+            if (is_crouzeix and peak_norm <= CROUZEIX_PALENCIA_CONST)
             else "KILL"
         )
         regimes_out.append(

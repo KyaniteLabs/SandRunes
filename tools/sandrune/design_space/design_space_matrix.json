@@ -2,7 +2,7 @@
   "schema_version": "sandrunes.design_space.v1",
   "track": "Track B.2 (PR #17 Prep)",
   "base_commit": "4cfab37e366ede5cf4eb512f21b112bf3019fa92",
-  "wave1_receipt_sha256": "90e1fccc64b5eb71f6ff987deea9b276e3d8b2d687e218fdc804e417734b26a4",
+  "wave1_receipt_sha256": "49490391bea9bd7f5ab54db5885264414f3ec59b02c1b140bf6b41b578e6d0f6",
   "mece_axes": [
     {
       "axis_id": "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY",
@@ -291,8 +291,8 @@
             "bits": 2,
             "pdr_conservation_rate": "48/48",
             "pdr_iso_mse_gain_vs_rtn_pct": -205.981,
-            "pdr_smooth_mse_gain_vs_rtn_pct": -37.758,
-            "pdr_smooth_mse_gain_vs_isr_pct": 52.908,
+            "pdr_smooth_mse_gain_vs_rtn_pct": -235.233,
+            "pdr_smooth_mse_gain_vs_isr_pct": -19.566,
             "pdr_cos_err_gain_vs_rtn_pct": -1302.814,
             "pdr_cos_err_gain_vs_isr_pct": -10.892,
             "verdict": "KILL"
@@ -313,11 +313,11 @@
             "bits": 3,
             "pdr_conservation_rate": "48/48",
             "pdr_iso_mse_gain_vs_rtn_pct": -87.499,
-            "pdr_smooth_mse_gain_vs_rtn_pct": 39.062,
-            "pdr_smooth_mse_gain_vs_isr_pct": 62.737,
+            "pdr_smooth_mse_gain_vs_rtn_pct": -66.467,
+            "pdr_smooth_mse_gain_vs_isr_pct": -1.511,
             "pdr_cos_err_gain_vs_rtn_pct": -87.065,
             "pdr_cos_err_gain_vs_isr_pct": -4.64,
-            "verdict": "MIXED"
+            "verdict": "KILL"
           }
         ]
       }

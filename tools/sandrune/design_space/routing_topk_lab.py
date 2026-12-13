@@ -266,7 +266,7 @@ def _route_sinkhorn_2switch(
                 continue
             for eo in cand_over:
                 for eu in cand_under:
-                    cost = rows[b][eo] - rows[b][eu]
+                    cost = 0.5 * rows[b][eo] - 0.5 * rows[b][eu]
                     if cost < best_cost:
                         best_cost = cost
                         best_move = (b, eo, eu)
@@ -305,7 +305,8 @@ def _route_expander_deepselect(
         kth_val = row[top_cands[-1]]
         mean_top = math.fsum(row[e] for e in top_cands) / float(len(top_cands))
         # Adaptive DeepSelect soft threshold prunes low-margin experts inside budget <= top_k
-        tau = kth_val + 0.35 * max(0.0, mean_top - kth_val)
+        half_diff = 0.5 * mean_top - 0.5 * kth_val
+        tau = kth_val + 0.70 * max(0.0, half_diff)
         kept = [e for e in top_cands if row[e] > tau]
         if not kept:
             kept = [top_cands[0]]
@@ -318,6 +319,46 @@ def _route_expander_deepselect(
         sel.append(kept)
         wts.append(w)
     return sel, wts
+
+
+def _compute_retained_utility_ratio(
+    row: Sequence[float],
+    min_r: float,
+    span: float,
+    oracle_idx: Sequence[int],
+    oracle_w: Sequence[float],
+    chosen: Sequence[int],
+    chosen_w: Sequence[float],
+) -> float:
+    """Compute actual_u / oracle_u safely without float64 span or sum overflow."""
+    if math.isfinite(span):
+        oracle_u = math.fsum(w * (row[e] - min_r) for e, w in zip(oracle_idx, oracle_w))
+        actual_u = math.fsum(w * (row[e] - min_r) for e, w in zip(chosen, chosen_w))
+        if math.isfinite(oracle_u) and math.isfinite(actual_u):
+            ratio = actual_u / oracle_u if oracle_u > 1e-12 else 1.0
+            if not math.isfinite(ratio):
+                raise ValueError(f"Non-finite utility ratio: {ratio!r}")
+            return ratio
+
+    scale = max(abs(x) for x in row)
+    if scale <= 0.0 or not math.isfinite(scale):
+        return 1.0
+    oracle_u_scaled = math.fsum(
+        w * (0.5 * (row[e] / scale) - 0.5 * (min_r / scale))
+        for e, w in zip(oracle_idx, oracle_w)
+    )
+    actual_u_scaled = math.fsum(
+        w * (0.5 * (row[e] / scale) - 0.5 * (min_r / scale))
+        for e, w in zip(chosen, chosen_w)
+    )
+    if not (math.isfinite(oracle_u_scaled) and math.isfinite(actual_u_scaled)):
+        raise ValueError(
+            f"Non-finite scaled utility: oracle={oracle_u_scaled!r}, actual={actual_u_scaled!r}"
+        )
+    ratio = actual_u_scaled / oracle_u_scaled if oracle_u_scaled > 0.0 else 1.0
+    if not math.isfinite(ratio):
+        raise ValueError(f"Non-finite scaled utility ratio: {ratio!r}")
+    return ratio
 
 
 def _score_router(
@@ -360,9 +401,10 @@ def _score_router(
         for b in range(batch_size):
             row = logits_t[b]
             min_r = min(row)
+            max_r = max(row)
+            span = max_r - min_r
             oracle_idx = sorted(range(n_experts), key=lambda e: (-row[e], e))[:k]
             oracle_w = _softmax_subset(row, oracle_idx)
-            oracle_u = math.fsum(w * (row[e] - min_r) for e, w in zip(oracle_idx, oracle_w))
 
             chosen = sel[b]
             chosen_w = wts[b]
@@ -378,8 +420,15 @@ def _score_router(
                 global_loads[e] += 1
                 token_visited[b].add(e)
 
-            actual_u = math.fsum(w * (row[e] - min_r) for e, w in zip(chosen, chosen_w))
-            ratio = actual_u / oracle_u if oracle_u > 1e-12 else 1.0
+            ratio = _compute_retained_utility_ratio(
+                row=row,
+                min_r=min_r,
+                span=span,
+                oracle_idx=oracle_idx,
+                oracle_w=oracle_w,
+                chosen=chosen,
+                chosen_w=chosen_w,
+            )
             utility_ratios.append(ratio)
 
         for ld in pass_loads:
@@ -390,14 +439,28 @@ def _score_router(
     max_to_mean = float(max(global_loads)) / mean_load if mean_load > 0.0 else 1.0
     mean_unique = math.fsum(float(len(s)) for s in token_visited) / float(batch_size)
     max_possible_unique = float(min(n_experts, n_passes * k))
+    retained_utility_ratio = validate_finite_float(
+        math.fsum(utility_ratios) / float(len(utility_ratios)),
+        "retained_utility_ratio",
+    )
+    max_to_mean = validate_finite_float(max_to_mean, "max_to_mean_load_imbalance")
+    mean_unique = validate_finite_float(mean_unique, "mean_unique_experts_per_token")
+    unique_cov = validate_finite_float(
+        mean_unique / max_possible_unique,
+        "unique_expert_coverage_ratio",
+    )
+    mean_active_k = validate_finite_float(
+        math.fsum(active_ks) / float(len(active_ks)),
+        "mean_active_k",
+    )
 
     return {
         "router": router_name,
-        "retained_utility_ratio": round(math.fsum(utility_ratios) / float(len(utility_ratios)), 6),
+        "retained_utility_ratio": round(retained_utility_ratio, 6),
         "max_to_mean_load_imbalance": round(max_to_mean, 4),
         "mean_unique_experts_per_token": round(mean_unique, 4),
-        "unique_expert_coverage_ratio": round(mean_unique / max_possible_unique, 4),
-        "mean_active_k": round(math.fsum(active_ks) / float(len(active_ks)), 4),
+        "unique_expert_coverage_ratio": round(unique_cov, 4),
+        "mean_active_k": round(mean_active_k, 4),
         "budget_satisfied_rate": f"{budget_ok}/{total_decisions}",
         "capacity_violated_expert_passes": cap_violations,
         "repair_swaps_total": swaps_total,
