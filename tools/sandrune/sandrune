@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-SandRunes CLI — Apple Silicon Linux (Omarchy / Asahi / Mesa Honeykrisp) Inference Control Plane.
+SandRunes CLI -- Apple Silicon Linux (Omarchy / Asahi / Mesa Honeykrisp) Inference Control Plane.
 
 Subcommands (aliases: sandrune, sandrunes):
   sandrune doctor [--coopmat]         Hardware, Honeykrisp Vulkan, UMA, thermal & cache diagnostics
@@ -11,6 +11,7 @@ Subcommands (aliases: sandrune, sandrunes):
   sandrune prof  <model> [opts]       Run SANDRUNE_PROF=1 (concurrent GPU timestamps + AGX reg/spill stats)
   sandrune serve <model> [opts]       Generate/start cgroup-safe systemd user unit (AC/battery + MoE k/loop)
   sandrune preload [--coopmat] -- cmd Run any GGML app (whisper.cpp, sd.cpp, etc.) on SandRunes
+  sandrune bootstrap [opts]           Zero-knowledge unseen-chip probe + CPU NEON/AVX2 arbitration
 """
 
 import argparse
@@ -1096,7 +1097,7 @@ def _parse_bench_metrics(stdout: str) -> dict[str, float]:
     metrics: dict[str, float] = {}
     for line in stdout.splitlines():
         m_test = re.search(r"\|\s*((?:pp|tg)\d+)\s*\|", line)
-        m_val = re.search(r"\|\s*([0-9]+(?:\.[0-9]+)?)\s*±", line)
+        m_val = re.search(r"\|\s*([0-9]+(?:\.[0-9]+)?)\s*" + "\u00b1", line)
         if m_test and m_val:
             metrics[m_test.group(1)] = float(m_val.group(1))
     return metrics
@@ -1106,7 +1107,7 @@ def _parse_tg_tps(stdout: str) -> float | None:
     """Extract tg* tokens/sec from llama-bench markdown table."""
     for line in stdout.splitlines():
         if "| tg" in line:
-            m = re.search(r"\|\s*([0-9]+(?:\.[0-9]+)?)\s*±", line)
+            m = re.search(r"\|\s*([0-9]+(?:\.[0-9]+)?)\s*" + "\u00b1", line)
             if m:
                 return float(m.group(1))
     return None
@@ -1308,7 +1309,7 @@ def cmd_waybar(args):
     tag = "0x6f" if has_0x6f else "vk"
     svc = active_units[0] if active_units else "idle"
     cls = "warn" if mem["available"] < 2.0 else ("active" if active_units else "idle")
-    text = f"◆ {tag} {svc} {mem['available']:.1f}G{hp_s}"
+    text = f"\u25c6 {tag} {svc} {mem['available']:.1f}G{hp_s}"
     sys_s = f"{smc['system_w']:.1f}W" if smc["system_w"] is not None else "n/a"
     hp_tt = f"{smc['heatpipe_w']:.1f}W" if smc["heatpipe_w"] is not None else "n/a"
     vram_line = f"\nGPU Free : {vram_guard['free_gib']:.2f} / {vram_guard['total_gib']:.2f} GiB" if vram_guard["free_gib"] is not None else ""
@@ -1318,7 +1319,7 @@ def cmd_waybar(args):
         f"RAM Free : {mem['available']:.2f} / {mem['total']:.2f} GiB{vram_line}\n"
         f"Power    : sys={sys_s} | gpu/hp={hp_tt} | fans={smc['fan_rpms']}"
     )
-    print(json.dumps({"text": text, "tooltip": tooltip, "class": cls}))
+    print(json.dumps({"text": text, "tooltip": tooltip, "class": cls}, allow_nan=False))
 
 
 def _parse_int_csv(val: str, label: str) -> str:
@@ -1857,6 +1858,94 @@ def cmd_preload(args):
         raise SystemExit(f"ERROR: failed to exec {cmd[0]!r}: {exc}")
 
 
+def _load_evolve_bootstrap():
+    candidates = []
+    env_py_dir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+    if env_py_dir:
+        env_p = Path(env_py_dir).expanduser()
+        if env_p.is_dir():
+            candidates.append(env_p)
+    candidates.extend([
+        _REPO_ROOT,
+        Path(__file__).resolve().parent.parent / "share" / "sandrune" / "python",
+        Path("/usr/share/sandrune/python"),
+        Path("/opt/sandrune/share/sandrune/python"),
+    ])
+    for root in candidates:
+        if (root / "tools" / "sandrune" / "evolve" / "bootstrap.py").is_file():
+            root_s = str(root.resolve())
+            if root_s not in sys.path:
+                sys.path.insert(0, root_s)
+            from tools.sandrune.evolve import bootstrap as evolve_bootstrap
+            return evolve_bootstrap
+    raise RuntimeError(
+        "SandRunes bootstrap Python modules not found; set SANDRUNE_PYTHON_DIR or install under share/sandrune/python"
+    )
+
+
+def cmd_bootstrap(args):
+    for lbl, val in (
+        ("--probe-json", args.probe_json),
+        ("--out-profile", args.out_profile),
+        ("--verify-profile", args.verify_profile),
+    ):
+        if val is not None:
+            reject_control_chars(str(val), lbl)
+    try:
+        eb = _load_evolve_bootstrap()
+        res = eb.run_bootstrap(
+            probe_json=args.probe_json,
+            fixture=args.fixture,
+            out_profile=args.out_profile,
+            verify_profile=args.verify_profile,
+            cpu_arch=args.cpu_arch,
+        )
+    except (OSError, ValueError, KeyError, json.JSONDecodeError, ImportError, RuntimeError) as exc:
+        if args.json:
+            print(
+                json.dumps(
+                    {"verified": False, "error": str(exc)},
+                    indent=2,
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                )
+            )
+        else:
+            print(f"ERROR: bootstrap failed: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+
+    if args.json:
+        out_obj = dict(res)
+        out_obj.pop("sealed_payload", None)
+        print(eb.canonical_json_dumps(out_obj, indent=2))
+        return
+
+    if res["mode"] == "verify":
+        print(
+            f"VERIFIED {res['profile_path']} | version={res['profile_version']} "
+            f"| sha256={res['profile_sha256'][:16]}... | gpu={res['gpu_profile']} "
+            f"| cpu={res['cpu_island']} | winner={res['overall_winner']}"
+        )
+        return
+
+    gpu_p = res["gpu_profile"]
+    cpu_p = res["cpu_fallback_profile"]
+    arb = res["arbitration"]
+    print(f"=== SANDRUNES ZERO-KNOWLEDGE BOOTSTRAP ({res['source']}) ===")
+    print(f"Profile Name   : {gpu_p['name']} (vendor={gpu_p['vendor']}, arch={gpu_p['arch']})")
+    print(f"CPU Fallback   : {cpu_p['name']} (bw={cpu_p['peak_bw_gbs']:.1f} GB/s, fp16={cpu_p['peak_fp16_tflops']:.3f} TFLOPS)")
+    print(f"Overall Winner : {arb['overall_winner']} (cpu_fallback_active={arb['cpu_fallback_active']})")
+    for rname, rdata in arb["regimes"].items():
+        print(
+            f"  {rname:14s}: winner={rdata['winner']} "
+            f"(gpu={rdata['gpu_score']:.3f}, cpu={rdata['cpu_score']:.3f}, occ={rdata['gpu_occupancy']:.2f})"
+        )
+    print(f"Profile SHA256 : {res['profile_sha256']}")
+    if res["out_profile"]:
+        print(f"Sealed Saved   : {res['out_profile']}")
+
+
 def main():
     invoked = Path(sys.argv[0]).name if sys.argv else "sandrune"
     prog_name = invoked if invoked in ("sandrune", "sandrunes") else "sandrune"
@@ -1935,6 +2024,20 @@ def main():
     pl.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
     pl.add_argument("cmd", nargs=argparse.REMAINDER)
     pl.set_defaults(fn=cmd_preload)
+
+    pbs = sub.add_parser("bootstrap")
+    pbs.add_argument("--probe-json", default=None, help="Load raw unseen-chip probe JSON")
+    pbs.add_argument(
+        "--fixture",
+        default=None,
+        choices=["adreno830", "mali_immortalis_g720", "rabbit_r1_pvr", "apple_m4_kk"],
+        help="Synthetic unseen-chip fixture",
+    )
+    pbs.add_argument("--out-profile", default=None, help="Write sealed sandrunes.device_profile.v1 JSON")
+    pbs.add_argument("--verify-profile", default=None, help="Verify an existing sealed profile JSON (fail-closed)")
+    pbs.add_argument("--cpu-arch", default=None, choices=["auto", "neon", "avx2", "avx512", "sse4_2", "scalar"], help="Override CPU SIMD fallback ISA")
+    pbs.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    pbs.set_defaults(fn=cmd_bootstrap)
 
     argv = sys.argv[1:]
     if argv and argv[0] in ("bench", "prof"):

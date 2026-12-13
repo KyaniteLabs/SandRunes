@@ -80,6 +80,19 @@ package() {
   ln -sf sandrune     "${pkgdir}/usr/bin/sandrunes"
   ln -sf sandrune-tui "${pkgdir}/usr/bin/sandrunes-tui"
 
+  # SandRunes Python runtime modules for `sandrune bootstrap`
+  install -dm755 "${pkgdir}/usr/share/sandrune/python/tools/sandrune/evolve"
+  install -dm755 "${pkgdir}/usr/share/sandrune/python/tools/sandrune/verify_spirv"
+  install -Dm644 tools/sandrune/sandrune_evolve.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/sandrune_evolve.py"
+  for pyf in tools/sandrune/evolve/*.py; do
+    [[ "$(basename "$pyf")" == test_* ]] && continue
+    install -Dm644 "$pyf" "${pkgdir}/usr/share/sandrune/python/${pyf}"
+  done
+  for pyf in tools/sandrune/verify_spirv/*.py; do
+    [[ "$(basename "$pyf")" == test_* ]] && continue
+    install -Dm644 "$pyf" "${pkgdir}/usr/share/sandrune/python/${pyf}"
+  done
+
   # Omarchy Waybar & Hyprland drop-in configs
   install -Dm644 tools/sandrune/omarchy/waybar-sandrune.jsonc  "${pkgdir}/usr/share/sandrune/omarchy/waybar-sandrune.jsonc"
   install -Dm644 tools/sandrune/omarchy/waybar-sandrune.css    "${pkgdir}/usr/share/sandrune/omarchy/waybar-sandrune.css"
