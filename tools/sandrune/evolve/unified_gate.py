@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -9,7 +11,10 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from .. import sandrune_evolve
 from ..verify_spirv import cert_checker, event_verifier
 from .bootstrap import (
+    _SHA256_RE,
     _assert_all_finite_json,
+    _strict_dict,
+    _validate_arbitration,
     canonical_json_dumps,
     verify_sealed_profile,
 )
@@ -112,8 +117,17 @@ def compute_sol_score(
     if pk_tf <= 0.0:
         raise ValueError(f"profile.peak_fp16_tflops must be > 0, got {pk_tf}")
 
-    mem_bound_us = b_moved / (pk_bw * 1e3)
-    compute_bound_us = n_flops / (pk_tf * 1e6)
+    bw_scale = pk_bw * 1e3
+    tf_scale = pk_tf * 1e6
+    if not math.isfinite(bw_scale) or bw_scale <= 0.0:
+        raise ValueError("profile.peak_bw_gbs scale must be finite and > 0")
+    if not math.isfinite(tf_scale) or tf_scale <= 0.0:
+        raise ValueError("profile.peak_fp16_tflops scale must be finite and > 0")
+
+    mem_bound_us = b_moved / bw_scale
+    compute_bound_us = n_flops / tf_scale
+    if not math.isfinite(mem_bound_us) or not math.isfinite(compute_bound_us):
+        raise ValueError("mem_bound_us and compute_bound_us must be finite")
     roofline_us = max(mem_bound_us, compute_bound_us)
     if not math.isfinite(roofline_us) or roofline_us <= 0.0:
         raise ValueError("roofline_us must be finite and > 0")
@@ -125,6 +139,16 @@ def compute_sol_score(
     sol_pct = sol_ratio * 100.0
     bound_regime = "memory_bound" if mem_bound_us >= compute_bound_us else "compute_bound"
     headroom_pct = max(0.0, (1.0 - sol_ratio) * 100.0)
+    for fname, fval in (
+        ("mem_bound_us", mem_bound_us),
+        ("compute_bound_us", compute_bound_us),
+        ("roofline_us", roofline_us),
+        ("sol_ratio", sol_ratio),
+        ("sol_pct", sol_pct),
+        ("headroom_pct", headroom_pct),
+    ):
+        if not math.isfinite(fval):
+            raise ValueError(f"{fname} must be finite, got {fval!r}")
 
     return SOLScore(
         measured_us=m_us,
@@ -238,6 +262,7 @@ class BootstrapIslandEvolutionDB(sandrune_evolve.IslandEvolutionDB):
         self.gpu_island: Optional[str] = None
         self.cpu_island: Optional[str] = None
         self.sealed_profile_sha256: Optional[str] = None
+        self.sealed_profile: Optional[Dict[str, Any]] = None
 
     @property
     def total_capacity(self) -> int:
@@ -351,6 +376,29 @@ class BootstrapIslandEvolutionDB(sandrune_evolve.IslandEvolutionDB):
         self.reset_history.append(event)
         return event
 
+    def reset_stagnant_or_worst_island(self) -> Optional[Dict[str, Any]]:
+        """Reset any stagnant island, or else the populated island with lowest mean score."""
+        stagnant = [
+            isl
+            for isl in self.island_names
+            if self.islands[isl] and self.stagnation_counters[isl] >= self.stagnation_threshold
+        ]
+        if stagnant:
+            target = max(
+                stagnant,
+                key=lambda i: (self.stagnation_counters[i], -self.island_mean_score(i)),
+            )
+            return self.reset_island(target, reason="stagnation_threshold_exceeded")
+
+        populated = [isl for isl in self.island_names if self.islands[isl]]
+        if not populated:
+            return None
+        target = min(
+            populated,
+            key=lambda i: (self.island_mean_score(i), self._last_reset_step[i], i),
+        )
+        return self.reset_island(target, reason="worst_island_mean_score")
+
     def retained_candidates(self) -> List[sandrune_evolve.Candidate]:
         out: List[sandrune_evolve.Candidate] = []
         for isl in self.island_names:
@@ -366,12 +414,18 @@ class BootstrapIslandEvolutionDB(sandrune_evolve.IslandEvolutionDB):
         }
 
     def to_dict(self) -> Dict[str, Any]:
+        extra_islands = {
+            isl: dict(self.island_specs[isl])
+            for isl in self.island_names
+            if isl not in sandrune_evolve.ISLAND_SPECS
+        }
         d = {
             "capacity_per_island": self.capacity_per_island,
             "seed": self.seed,
             "stagnation_threshold": self.stagnation_threshold,
             "step": self._step,
             "island_names": list(self.island_names),
+            "extra_islands": extra_islands,
             "islands": {
                 isl: [c.to_dict() for c in self.islands[isl]] for isl in self.island_names
             },
@@ -394,10 +448,310 @@ class BootstrapIslandEvolutionDB(sandrune_evolve.IslandEvolutionDB):
             "gpu_island": self.gpu_island,
             "cpu_island": self.cpu_island,
             "sealed_profile_sha256": self.sealed_profile_sha256,
+            "sealed_profile": copy.deepcopy(self.sealed_profile) if self.sealed_profile is not None else None,
             "arbitration_routing": dict(self.arbitration_routing),
         }
         _assert_all_finite_json(d, "BootstrapIslandEvolutionDB")
         return d
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "BootstrapIslandEvolutionDB":
+        if not isinstance(data, Mapping):
+            raise ValueError(f"BootstrapIslandEvolutionDB must be a mapping, got {type(data).__name__}")
+        obj = dict(data)
+        _assert_all_finite_json(obj, "BootstrapIslandEvolutionDB")
+
+        req_keys = {
+            "capacity_per_island",
+            "seed",
+            "stagnation_threshold",
+            "step",
+            "island_names",
+            "islands",
+            "island_donor_inspirations",
+            "slice_winners",
+            "stagnation_counters",
+            "last_reset_step",
+            "rejected_log",
+            "reset_history",
+            "gpu_island",
+            "cpu_island",
+            "sealed_profile_sha256",
+            "arbitration_routing",
+        }
+        opt_keys = {"extra_islands", "sealed_profile"}
+        missing = sorted(req_keys - set(obj.keys()))
+        extra = sorted(set(obj.keys()) - (req_keys | opt_keys))
+        if missing:
+            raise ValueError(f"BootstrapIslandEvolutionDB missing keys: {missing}")
+        if extra:
+            raise ValueError(f"BootstrapIslandEvolutionDB unexpected keys: {extra}")
+
+        cap = _strict_int(obj["capacity_per_island"], "capacity_per_island")
+        seed = _strict_int(obj["seed"], "seed")
+        stag_thresh = _strict_int(obj["stagnation_threshold"], "stagnation_threshold")
+        step = _strict_int(obj["step"], "step")
+        if cap < 1:
+            raise ValueError(f"capacity_per_island must be >= 1, got {cap}")
+        if stag_thresh < 1:
+            raise ValueError(f"stagnation_threshold must be >= 1, got {stag_thresh}")
+        if step < 0:
+            raise ValueError(f"step must be >= 0, got {step}")
+
+        raw_names = obj["island_names"]
+        if type(raw_names) is not list:
+            raise ValueError("island_names must be a list")
+        island_names: List[str] = []
+        seen_names = set()
+        for idx, nm in enumerate(raw_names):
+            s = _strict_str(nm, f"island_names[{idx}]")
+            if s in seen_names:
+                raise ValueError(f"Duplicate island name in island_names: {s!r}")
+            seen_names.add(s)
+            island_names.append(s)
+
+        for static_isl in sandrune_evolve.ISLANDS:
+            if static_isl not in seen_names:
+                raise ValueError(f"Missing static island {static_isl!r} in island_names")
+
+        gpu_island_raw = obj["gpu_island"]
+        gpu_island = None if gpu_island_raw is None else _strict_str(gpu_island_raw, "gpu_island")
+        if gpu_island is not None and gpu_island not in seen_names:
+            raise ValueError(f"gpu_island {gpu_island!r} not in island_names")
+
+        cpu_island_raw = obj["cpu_island"]
+        cpu_island = None if cpu_island_raw is None else _strict_str(cpu_island_raw, "cpu_island")
+        if cpu_island is not None and cpu_island not in seen_names:
+            raise ValueError(f"cpu_island {cpu_island!r} not in island_names")
+
+        sealed_sha_raw = obj["sealed_profile_sha256"]
+        sealed_sha: Optional[str] = None
+        if sealed_sha_raw is not None:
+            sealed_sha = _strict_str(sealed_sha_raw, "sealed_profile_sha256")
+            if not _SHA256_RE.match(sealed_sha):
+                raise ValueError("sealed_profile_sha256 must be 64 lowercase hex characters")
+
+        arb_obj = _strict_dict(obj["arbitration_routing"], "arbitration_routing")
+        if arb_obj:
+            _validate_arbitration(arb_obj)
+            if cpu_island is not None and arb_obj["cpu_island"] != cpu_island:
+                raise ValueError("arbitration_routing.cpu_island mismatch with cpu_island")
+            if gpu_island is not None and arb_obj["gpu_island"] != gpu_island:
+                raise ValueError("arbitration_routing.gpu_island mismatch with gpu_island")
+
+        sealed_prof_obj = obj.get("sealed_profile")
+        sealed_prof_copy: Optional[Dict[str, Any]] = None
+        verified_gpu_prof: Optional[DeviceProfile] = None
+        verified_cpu_prof: Optional[DeviceProfile] = None
+        if sealed_prof_obj is not None:
+            verified_gpu_prof, verified_cpu_prof, _, expected_arb = verify_sealed_profile(sealed_prof_obj)
+            sealed_prof_copy = copy.deepcopy(dict(sealed_prof_obj))
+            if sealed_sha is not None and sealed_sha != sealed_prof_obj["profile_sha256"]:
+                raise ValueError("sealed_profile_sha256 mismatch with sealed_profile.profile_sha256")
+            if cpu_island is not None and cpu_island != verified_cpu_prof.name:
+                raise ValueError("cpu_island mismatch with sealed_profile cpu_fallback_profile.name")
+            if verified_gpu_prof.is_cpu:
+                if gpu_island is not None:
+                    raise ValueError("gpu_island must be None when sealed_profile GPU is CPU fallback")
+            elif gpu_island is not None and gpu_island != verified_gpu_prof.name:
+                raise ValueError("gpu_island mismatch with sealed_profile profile.name")
+            if arb_obj != expected_arb:
+                raise ValueError("arbitration_routing inconsistent with sealed_profile")
+
+        dynamic_islands = [isl for isl in island_names if isl not in sandrune_evolve.ISLAND_SPECS]
+        extra_islands: Dict[str, Dict[str, Any]] = {}
+        raw_extra = obj.get("extra_islands")
+        if raw_extra is not None:
+            extra_map = _strict_dict(raw_extra, "extra_islands")
+            if set(extra_map.keys()) != set(dynamic_islands):
+                raise ValueError(
+                    f"extra_islands keys {sorted(extra_map.keys())} mismatch dynamic island_names {sorted(dynamic_islands)}"
+                )
+            for isl in dynamic_islands:
+                spec = _strict_dict(extra_map[isl], f"extra_islands[{isl!r}]")
+                req_spec = {"focus", "target_backend", "default_max_spills"}
+                if not req_spec.issubset(set(spec.keys())):
+                    raise ValueError(f"extra_islands[{isl!r}] missing required spec fields")
+                _strict_str(spec["focus"], f"extra_islands[{isl!r}].focus")
+                _strict_str(spec["target_backend"], f"extra_islands[{isl!r}].target_backend")
+                max_sp = _strict_int(spec["default_max_spills"], f"extra_islands[{isl!r}].default_max_spills")
+                if max_sp < 0:
+                    raise ValueError(f"extra_islands[{isl!r}].default_max_spills must be >= 0")
+                extra_islands[isl] = dict(spec)
+        else:
+            for isl in dynamic_islands:
+                if verified_gpu_prof is not None and isl == verified_gpu_prof.name:
+                    extra_islands[isl] = {
+                        "focus": f"Zero-knowledge GPU island ({verified_gpu_prof.arch})",
+                        "target_backend": verified_gpu_prof.name,
+                        "default_max_spills": 0,
+                    }
+                elif verified_cpu_prof is not None and isl == verified_cpu_prof.name:
+                    extra_islands[isl] = {
+                        "focus": f"CPU fallback island ({verified_cpu_prof.name} Q1_0/TQ1_0 + SKVP)",
+                        "target_backend": verified_cpu_prof.name,
+                        "default_max_spills": 0,
+                    }
+                else:
+                    extra_islands[isl] = {
+                        "focus": f"Dynamic bootstrap island ({isl})",
+                        "target_backend": isl,
+                        "default_max_spills": 0,
+                    }
+
+        db = cls(
+            extra_islands=extra_islands,
+            capacity_per_island=cap,
+            seed=seed,
+            stagnation_threshold=stag_thresh,
+        )
+        if list(db.island_names) != island_names:
+            raise ValueError("island_names order/membership mismatch with reconstructed island registry")
+
+        db._step = step
+        db.gpu_island = gpu_island
+        db.cpu_island = cpu_island
+        db.sealed_profile_sha256 = sealed_sha
+        db.sealed_profile = sealed_prof_copy
+        db.arbitration_routing = copy.deepcopy(arb_obj)
+
+        cand_req_fields = {
+            "candidate_id",
+            "island",
+            "shape_regime",
+            "kernel_family",
+            "metrics",
+            "cert_status",
+            "event_status",
+            "compiler_ok",
+            "numerical_pass",
+            "spills",
+            "max_allowed_spills",
+            "non_regression_pass",
+        }
+        cand_all_fields = set(sandrune_evolve.Candidate.__dataclass_fields__.keys())
+
+        def _parse_strict_candidate(raw_item: Any, ctx: str) -> sandrune_evolve.Candidate:
+            cobj = _strict_dict(raw_item, ctx)
+            c_missing = sorted(cand_req_fields - set(cobj.keys()))
+            c_extra = sorted(set(cobj.keys()) - cand_all_fields)
+            if c_missing:
+                raise ValueError(f"{ctx} missing fields: {c_missing}")
+            if c_extra:
+                raise ValueError(f"{ctx} unexpected fields: {c_extra}")
+            cand = sandrune_evolve.Candidate.from_dict(cobj)
+            _strict_str(cand.candidate_id, f"{ctx}.candidate_id")
+            _strict_str(cand.island, f"{ctx}.island")
+            _strict_str(cand.shape_regime, f"{ctx}.shape_regime")
+            _strict_str(cand.kernel_family, f"{ctx}.kernel_family")
+            _strict_str(cand.cert_status, f"{ctx}.cert_status")
+            _strict_str(cand.event_status, f"{ctx}.event_status")
+            if cand.spills < 0 or cand.max_allowed_spills < 0:
+                raise ValueError(f"{ctx} negative spill count")
+            return cand
+
+        registered_set = set(db.island_names)
+        islands_obj = _strict_dict(obj["islands"], "islands")
+        if set(islands_obj.keys()) != registered_set:
+            raise ValueError(f"islands keys {sorted(islands_obj.keys())} mismatch registered islands {sorted(registered_set)}")
+
+        donors_obj = _strict_dict(obj["island_donor_inspirations"], "island_donor_inspirations")
+        if set(donors_obj.keys()) != registered_set:
+            raise ValueError("island_donor_inspirations keys mismatch registered islands")
+
+        for isl in db.island_names:
+            raw_list = islands_obj[isl]
+            if type(raw_list) is not list:
+                raise ValueError(f"islands[{isl!r}] must be a list")
+            if len(raw_list) > db.capacity_per_island:
+                raise ValueError(f"islands[{isl!r}] exceeds capacity_per_island={db.capacity_per_island}")
+            checked: List[sandrune_evolve.Candidate] = []
+            seen_cids = set()
+            for idx, item in enumerate(raw_list):
+                cand = _parse_strict_candidate(item, f"islands[{isl!r}][{idx}]")
+                if cand.island != isl:
+                    raise ValueError(f"Candidate {cand.candidate_id!r} island {cand.island!r} != bucket {isl!r}")
+                if cand.candidate_id in seen_cids:
+                    raise ValueError(f"Duplicate candidate_id {cand.candidate_id!r} in island {isl!r}")
+                dec = db.gate.evaluate(cand)
+                if not dec.eligible:
+                    raise ValueError(f"Ineligible candidate {cand.candidate_id!r} in island {isl!r}: {dec.reasons}")
+                seen_cids.add(cand.candidate_id)
+                checked.append(cand)
+            db.islands[isl] = checked
+
+            donor_list = donors_obj[isl]
+            if type(donor_list) is not list:
+                raise ValueError(f"island_donor_inspirations[{isl!r}] must be a list")
+            checked_donors: List[sandrune_evolve.Candidate] = []
+            for idx, item in enumerate(donor_list):
+                cand = _parse_strict_candidate(item, f"island_donor_inspirations[{isl!r}][{idx}]")
+                if cand.island not in registered_set:
+                    raise ValueError(f"Donor candidate {cand.candidate_id!r} unknown island {cand.island!r}")
+                dec = db.gate.evaluate(cand)
+                if not dec.eligible:
+                    raise ValueError(f"Ineligible donor {cand.candidate_id!r} in {isl!r}: {dec.reasons}")
+                checked_donors.append(cand)
+            db.island_donor_inspirations[isl] = checked_donors
+
+        raw_winners = obj["slice_winners"]
+        if type(raw_winners) is not list:
+            raise ValueError("slice_winners must be a list")
+        for idx, entry in enumerate(raw_winners):
+            entry_obj = _strict_dict(entry, f"slice_winners[{idx}]")
+            if set(entry_obj.keys()) != {"island", "shape_regime", "candidate"}:
+                raise ValueError(f"slice_winners[{idx}] keys mismatch")
+            w_isl = _strict_str(entry_obj["island"], f"slice_winners[{idx}].island")
+            w_shape = _strict_str(entry_obj["shape_regime"], f"slice_winners[{idx}].shape_regime")
+            if w_isl not in registered_set:
+                raise ValueError(f"slice_winners[{idx}] unknown island {w_isl!r}")
+            cand = _parse_strict_candidate(entry_obj["candidate"], f"slice_winners[{idx}].candidate")
+            if cand.island != w_isl or cand.shape_regime != w_shape:
+                raise ValueError(f"slice_winners[{idx}] candidate slice mismatch")
+            dec = db.gate.evaluate(cand)
+            if not dec.eligible:
+                raise ValueError(f"Ineligible slice_winner {cand.candidate_id!r}: {dec.reasons}")
+            if (w_isl, w_shape) in db.slice_winners:
+                raise ValueError(f"Duplicate slice_winner key ({w_isl!r}, {w_shape!r})")
+            db.slice_winners[(w_isl, w_shape)] = cand
+
+        stag_obj = _strict_dict(obj["stagnation_counters"], "stagnation_counters")
+        reset_step_obj = _strict_dict(obj["last_reset_step"], "last_reset_step")
+        if set(stag_obj.keys()) != registered_set:
+            raise ValueError("stagnation_counters keys mismatch registered islands")
+        if set(reset_step_obj.keys()) != registered_set:
+            raise ValueError("last_reset_step keys mismatch registered islands")
+        for isl in db.island_names:
+            sc = _strict_int(stag_obj[isl], f"stagnation_counters[{isl!r}]")
+            if sc < 0:
+                raise ValueError(f"stagnation_counters[{isl!r}] must be >= 0")
+            lrs = _strict_int(reset_step_obj[isl], f"last_reset_step[{isl!r}]")
+            if lrs < -1:
+                raise ValueError(f"last_reset_step[{isl!r}] must be >= -1")
+            db.stagnation_counters[isl] = sc
+            db._last_reset_step[isl] = lrs
+
+        raw_rej = obj["rejected_log"]
+        if type(raw_rej) is not list:
+            raise ValueError("rejected_log must be a list")
+        dec_req = {"candidate_id", "island", "shape_regime", "eligible"}
+        dec_all = dec_req | {"reasons"}
+        for idx, r_item in enumerate(raw_rej):
+            robj = _strict_dict(r_item, f"rejected_log[{idx}]")
+            if not dec_req.issubset(set(robj.keys())) or set(robj.keys()) - dec_all:
+                raise ValueError(f"rejected_log[{idx}] keys mismatch")
+            db.rejected_log.append(sandrune_evolve.GateDecision.from_dict(robj))
+
+        raw_hist = obj["reset_history"]
+        if type(raw_hist) is not list:
+            raise ValueError("reset_history must be a list")
+        for idx, h_item in enumerate(raw_hist):
+            hobj = _strict_dict(h_item, f"reset_history[{idx}]")
+            if "island" in hobj and hobj["island"] not in registered_set:
+                raise ValueError(f"reset_history[{idx}] unknown island {hobj['island']!r}")
+            db.reset_history.append(dict(hobj))
+
+        return db
 
 
 @dataclass(frozen=True)
@@ -504,6 +858,11 @@ def admit_evolved_candidate(
         k_fam = ""
         reasons.append(f"invalid_kernel_family:{exc}")
 
+    island_bound_ok = True
+    if isl and isl != profile.name:
+        reasons.append(f"island_profile_mismatch:{isl}!={profile.name}")
+        island_bound_ok = False
+
     # 1. Certificate check (strict status == "proved"; host_guarded/unresolved/failed rejected)
     cert_status = "failed"
     try:
@@ -541,14 +900,28 @@ def admit_evolved_candidate(
     except Exception as exc:
         reasons.append(f"event_exception:{exc}")
 
-    # Cross-check SPV SHA-256 between cert and trace when both exist
-    if trace_obj is not None and isinstance(cert, Mapping):
-        cert_arts = cert.get("artifacts")
-        if isinstance(cert_arts, Mapping):
-            cert_spv = cert_arts.get("candidate_spv_sha256")
-            if trace_obj.spv_sha256 is not None and cert_spv is not None:
-                if trace_obj.spv_sha256 != cert_spv:
-                    reasons.append("spv_sha256_mismatch_cert_vs_trace")
+    # Cross-check SPV SHA-256: require valid 64-hex lowercase trace.spv_sha256 matching cert and bindings
+    if trace_obj is not None:
+        trace_spv = trace_obj.spv_sha256
+        if trace_spv is None or (type(trace_spv) is str and not trace_spv.strip()):
+            reasons.append("ERR_MISSING_TRACE_SPV_SHA256")
+        elif type(trace_spv) is not str or not _SHA256_RE.match(trace_spv):
+            reasons.append("ERR_TRACE_SPV_SHA256_MALFORMED")
+        else:
+            if isinstance(cert, Mapping):
+                cert_arts = cert.get("artifacts")
+                cert_spv = cert_arts.get("candidate_spv_sha256") if isinstance(cert_arts, Mapping) else None
+                if type(cert_spv) is not str or not _SHA256_RE.match(cert_spv):
+                    reasons.append("ERR_MISSING_CERT_SPV_SHA256")
+                elif trace_spv != cert_spv:
+                    reasons.append("ERR_TRACE_SPV_SHA256_MISMATCH")
+            if bindings is not None:
+                if bindings.candidate_spv_sha256 is not None and trace_spv != bindings.candidate_spv_sha256:
+                    reasons.append("ERR_TRACE_SPV_SHA256_MISMATCH")
+                if bindings.candidate_spv_bytes is not None:
+                    bind_sha = hashlib.sha256(bindings.candidate_spv_bytes).hexdigest()
+                    if trace_spv != bind_sha:
+                        reasons.append("ERR_TRACE_SPV_SHA256_MISMATCH")
 
     # Optional serialized event_trace_cert.v1 check
     if event_cert is not None:
@@ -563,7 +936,7 @@ def admit_evolved_candidate(
 
     # 3. Optional static prefilter on KernelGenome
     prefilter_passed: Optional[bool] = None
-    if genome is not None:
+    if genome is not None and island_bound_ok:
         req_zero = (type(max_allowed_spills) is int and max_allowed_spills == 0)
         pf: PrefilterVerdict = static_prefilter(
             genome,
@@ -620,10 +993,11 @@ def admit_evolved_candidate(
 
     # 5. SOL-ExecBench scoring & baseline non-regression
     sol_score: Optional[SOLScore] = None
-    try:
-        sol_score = compute_sol_score(measured_us, bytes_moved, flops, profile)
-    except ValueError as exc:
-        reasons.append(f"invalid_sol_score:{exc}")
+    if island_bound_ok:
+        try:
+            sol_score = compute_sol_score(measured_us, bytes_moved, flops, profile)
+        except ValueError as exc:
+            reasons.append(f"invalid_sol_score:{exc}")
 
     baseline_ok = True
     if baseline_us is not None:
@@ -650,7 +1024,7 @@ def admit_evolved_candidate(
     # 6. Construct Candidate & run EligibilityGate
     cand: Optional[sandrune_evolve.Candidate] = None
     gate_decision: Optional[sandrune_evolve.GateDecision] = None
-    if sol_score is not None and spills_ok and cid and isl and s_reg and k_fam:
+    if island_bound_ok and sol_score is not None and spills_ok and cid and isl and s_reg and k_fam:
         active_gate = gate
         if active_gate is None:
             if isl in sandrune_evolve.ISLAND_SPECS:
@@ -752,6 +1126,7 @@ def build_bootstrap_evolution_db(
     db.gpu_island = None if gpu_prof.is_cpu else gpu_prof.name
     db.cpu_island = cpu_prof.name
     db.sealed_profile_sha256 = str(sealed_profile["profile_sha256"])
+    db.sealed_profile = copy.deepcopy(dict(sealed_profile))
     db.arbitration_routing = dict(arbitration)
 
     if measurements:
@@ -760,8 +1135,17 @@ def build_bootstrap_evolution_db(
             profile_by_island[gpu_prof.name] = gpu_prof
 
         for rec in measurements:
-            isl = str(rec.get("island", db.cpu_island if gpu_prof.is_cpu else gpu_prof.name))
-            target_prof = profile_by_island.get(isl, cpu_prof if isl == cpu_prof.name else gpu_prof)
+            if not isinstance(rec, Mapping):
+                raise ValueError(f"measurement record must be a mapping, got {type(rec).__name__}")
+            if "island" in rec:
+                isl = _strict_str(rec["island"], "measurement.island")
+            else:
+                isl = db.cpu_island if gpu_prof.is_cpu else gpu_prof.name
+            if isl not in profile_by_island:
+                raise ValueError(
+                    f"Unauthorized island {isl!r} for sealed profile; expected one of {sorted(profile_by_island)}"
+                )
+            target_prof = profile_by_island[isl]
             verdict = admit_evolved_candidate(
                 candidate_id=rec["candidate_id"],
                 island=isl,

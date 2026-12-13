@@ -19,6 +19,8 @@ from tools.sandrune.evolve.bootstrap import (
     PROBE_VERSION,
     PROFILE_VERSION,
     REFERENCE_PROBES,
+    RawProbeData,
+    _parse_vulkaninfo_summary,
     arbitrate_cpu_fallback,
     get_reference_probe,
     load_probe_json,
@@ -32,6 +34,7 @@ from tools.sandrune.evolve.bootstrap import (
 from tools.sandrune.evolve.device_profiles import compute_occupancy
 from tools.sandrune.evolve.gf2_layout import WarpLanePermGF2
 from tools.sandrune.evolve.unified_gate import (
+    BootstrapIslandEvolutionDB,
     admit_evolved_candidate,
     build_bootstrap_evolution_db,
     compute_sol_score,
@@ -104,7 +107,11 @@ def _build_valid_proof_cert(
     cand_spv = _minimal_spv_bytes(xor_imm=mat.rows[0] ^ 1 or 1)
     base_spv = _minimal_spv_bytes(xor_imm=0)
     params = {"lane_bits": lp.lane_bits, "warp_size": 32}
-    spec_bytes = json.dumps({"name": "lane_perm_test", "kind": "warp_lane_perm", "params": params}, sort_keys=True).encode("utf-8")
+    spec_bytes = json.dumps(
+        {"name": "lane_perm_test", "kind": "warp_lane_perm", "params": params},
+        sort_keys=True,
+        allow_nan=False,
+    ).encode("utf-8")
 
     cand_sha = hashlib.sha256(cand_spv).hexdigest()
     base_sha = hashlib.sha256(base_spv).hexdigest()
@@ -406,7 +413,7 @@ class TestZeroKnowledgeBootstrap(unittest.TestCase):
 
             probe_nan_path = Path(td) / "probe_inf.json"
             probe_dict = probe.to_dict()
-            probe_txt = json.dumps(probe_dict).replace("76.8", "Infinity", 1)
+            probe_txt = json.dumps(probe_dict, allow_nan=False).replace("76.8", "Infinity", 1)
             probe_nan_path.write_text(probe_txt, encoding="utf-8")
             with self.assertRaises(ValueError):
                 load_probe_json(probe_nan_path)
@@ -858,6 +865,465 @@ class TestBootstrapCLIs(unittest.TestCase):
             self.assertTrue(ug_res["admitted"])
             self.assertEqual(ug_res["cert_status"], "proved")
             self.assertEqual(ug_res["event_status"], "proved")
+
+
+class TestRemediationPass1Regressions(unittest.TestCase):
+    def test_p1_01_missing_malformed_or_mismatched_trace_spv_sha256_rejected(self) -> None:
+        sealed = seal_runtime_profile(get_reference_probe("apple_m4_kk"))
+        gpu_prof, _, _, _ = verify_sealed_profile(sealed)
+        cert, bindings = _build_valid_proof_cert(target_profile="apple_agx_0x6f_coopmat", status="proved")
+        valid_sha = bindings.candidate_spv_sha256 or ""
+
+        for bad_sha, expected_code in (
+            (None, "ERR_MISSING_TRACE_SPV_SHA256"),
+            ("", "ERR_MISSING_TRACE_SPV_SHA256"),
+            ("   ", "ERR_MISSING_TRACE_SPV_SHA256"),
+            ("not-a-sha256", "ERR_TRACE_SPV_SHA256_MALFORMED"),
+            (valid_sha.upper(), "ERR_TRACE_SPV_SHA256_MALFORMED"),
+            ("a" * 64, "ERR_TRACE_SPV_SHA256_MISMATCH"),
+        ):
+            with self.subTest(bad_sha=bad_sha):
+                bad_trace = replace(_build_valid_trace(valid_sha), spv_sha256=bad_sha)
+                verdict = admit_evolved_candidate(
+                    candidate_id="cand_p1_01",
+                    island=gpu_prof.name,
+                    shape_regime="q1_0_decode_n1",
+                    kernel_family="q1_0_sb8_popcnt",
+                    profile=gpu_prof,
+                    cert=cert,
+                    trace=bad_trace,
+                    measured_us=120.0,
+                    bytes_moved=8.0e6,
+                    flops=1.0e8,
+                    bindings=bindings,
+                    expected_cert_profile="apple_agx_0x6f_coopmat",
+                )
+                self.assertFalse(verdict.admitted)
+                self.assertIn(expected_code, verdict.reasons)
+
+        # Also reject if trace matches cert but bindings specifies a different candidate_spv_sha256
+        mismatch_bindings = replace(bindings, candidate_spv_sha256="b" * 64)
+        v_bind = admit_evolved_candidate(
+            candidate_id="cand_p1_01_bind",
+            island=gpu_prof.name,
+            shape_regime="q1_0_decode_n1",
+            kernel_family="q1_0_sb8_popcnt",
+            profile=gpu_prof,
+            cert=cert,
+            trace=_build_valid_trace(valid_sha),
+            measured_us=120.0,
+            bytes_moved=8.0e6,
+            flops=1.0e8,
+            bindings=mismatch_bindings,
+            expected_cert_profile="apple_agx_0x6f_coopmat",
+        )
+        self.assertFalse(v_bind.admitted)
+
+    def test_p1_02_archive_roundtrip_and_strict_validation(self) -> None:
+        sealed = seal_runtime_profile(get_reference_probe("adreno830"))
+        gpu_prof, cpu_prof, _, _ = verify_sealed_profile(sealed)
+        cert, bindings = _build_valid_proof_cert(target_profile="apple_agx_0x6f_coopmat", status="proved")
+        trace = _build_valid_trace(bindings.candidate_spv_sha256 or "")
+
+        db = build_bootstrap_evolution_db(
+            sealed,
+            measurements=[
+                {
+                    "candidate_id": "gpu_win_1",
+                    "island": gpu_prof.name,
+                    "shape_regime": "decode_q1",
+                    "kernel_family": "q1_0_sb8_popcnt",
+                    "cert": cert,
+                    "trace": trace,
+                    "measured_us": 100.0,
+                    "bytes_moved": 7.68e6,
+                    "flops": 1.0e8,
+                    "bindings": bindings,
+                },
+                {
+                    "candidate_id": "cpu_win_1",
+                    "island": cpu_prof.name,
+                    "shape_regime": "decode_q1",
+                    "kernel_family": "q1_0_neon_skvp",
+                    "cert": cert,
+                    "trace": trace,
+                    "measured_us": 250.0,
+                    "bytes_moved": 7.68e6,
+                    "flops": 1.0e8,
+                    "bindings": bindings,
+                },
+            ],
+        )
+
+        snap = db.to_dict()
+        restored = BootstrapIslandEvolutionDB.from_dict(snap)
+        self.assertEqual(restored.to_dict(), snap)
+        self.assertEqual(restored.gpu_island, gpu_prof.name)
+        self.assertEqual(restored.cpu_island, cpu_prof.name)
+        self.assertEqual(len(restored.islands[gpu_prof.name]), 1)
+        self.assertEqual(len(restored.islands[cpu_prof.name]), 1)
+        self.assertIsNotNone(restored.get_slice_winner(gpu_prof.name, "decode_q1"))
+        self.assertIsNotNone(restored.get_slice_winner(cpu_prof.name, "decode_q1"))
+
+        bad_mutations = []
+        m_str_bool = copy.deepcopy(snap)
+        m_str_bool["islands"][gpu_prof.name][0]["compiler_ok"] = "false"
+        bad_mutations.append(("string_bool", m_str_bool))
+
+        m_frac_spills = copy.deepcopy(snap)
+        m_frac_spills["islands"][gpu_prof.name][0]["spills"] = 1.5
+        bad_mutations.append(("fractional_spills", m_frac_spills))
+
+        m_nan = copy.deepcopy(snap)
+        m_nan["islands"][gpu_prof.name][0]["metrics"]["island_score"] = float("nan")
+        bad_mutations.append(("nan_metric", m_nan))
+
+        m_unk_isl = copy.deepcopy(snap)
+        m_unk_isl["islands"]["rogue_island"] = []
+        bad_mutations.append(("unknown_island_key", m_unk_isl))
+
+        m_missing = copy.deepcopy(snap)
+        del m_missing["slice_winners"]
+        bad_mutations.append(("missing_top_key", m_missing))
+
+        m_inelig = copy.deepcopy(snap)
+        m_inelig["islands"][gpu_prof.name][0]["numerical_pass"] = False
+        bad_mutations.append(("ineligible_candidate", m_inelig))
+
+        m_bad_bucket = copy.deepcopy(snap)
+        m_bad_bucket["islands"][gpu_prof.name][0]["island"] = cpu_prof.name
+        bad_mutations.append(("wrong_bucket_island", m_bad_bucket))
+
+        m_bad_sha = copy.deepcopy(snap)
+        m_bad_sha["sealed_profile_sha256"] = "0" * 64
+        bad_mutations.append(("sealed_sha_mismatch", m_bad_sha))
+
+        for label, bad_snap in bad_mutations:
+            with self.subTest(mutation=label):
+                with self.assertRaises(ValueError):
+                    BootstrapIslandEvolutionDB.from_dict(bad_snap)
+
+    def test_p1_03_strict_island_to_profile_binding(self) -> None:
+        sealed = seal_runtime_profile(get_reference_probe("adreno830"))
+        gpu_prof, _, _, _ = verify_sealed_profile(sealed)
+        cert, bindings = _build_valid_proof_cert(target_profile="apple_agx_0x6f_coopmat", status="proved")
+        trace = _build_valid_trace(bindings.candidate_spv_sha256 or "")
+
+        for bad_island in ("rtx_turing", "wrong"):
+            v = admit_evolved_candidate(
+                candidate_id="cand_bad_isl",
+                island=bad_island,
+                shape_regime="decode_q1",
+                kernel_family="q1_0_sb8_popcnt",
+                profile=gpu_prof,
+                cert=cert,
+                trace=trace,
+                measured_us=100.0,
+                bytes_moved=8.0e6,
+                flops=1.0e8,
+                bindings=bindings,
+            )
+            self.assertFalse(v.admitted)
+            self.assertIsNone(v.sol_score)
+            self.assertTrue(any(r.startswith("island_profile_mismatch:") for r in v.reasons))
+
+            with self.assertRaises(ValueError):
+                build_bootstrap_evolution_db(
+                    sealed,
+                    measurements=[
+                        {
+                            "candidate_id": "cand_bad_db",
+                            "island": bad_island,
+                            "shape_regime": "decode_q1",
+                            "kernel_family": "q1_0_sb8_popcnt",
+                            "cert": cert,
+                            "trace": trace,
+                            "measured_us": 100.0,
+                            "bytes_moved": 8.0e6,
+                            "flops": 1.0e8,
+                            "bindings": bindings,
+                        }
+                    ],
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            prof_p = td_p / "adreno.profile.json"
+            cert_p = td_p / "cert.json"
+            trace_p = td_p / "trace.json"
+            save_sealed_profile(prof_p, sealed)
+            cert_p.write_text(json.dumps(cert, allow_nan=False), encoding="utf-8")
+            trace_p.write_text(json.dumps(trace.to_dict(), allow_nan=False), encoding="utf-8")
+
+            for subcmd in ("unified-gate", "unified-evolve"):
+                for bad_island in ("rtx_turing", "wrong"):
+                    p_cli = subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "tools.sandrune.evolve",
+                            subcmd,
+                            "--profile",
+                            str(prof_p),
+                            "--island",
+                            bad_island,
+                            "--cert",
+                            str(cert_p),
+                            "--trace",
+                            str(trace_p),
+                            "--measured-us",
+                            "100.0",
+                            "--bytes-moved",
+                            "8000000",
+                            "--flops",
+                            "100000000",
+                            "--json",
+                        ],
+                        cwd=REPO_ROOT,
+                        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                        text=True,
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(p_cli.returncode, 0)
+                    out = json.loads(p_cli.stdout)
+                    self.assertFalse(out["admitted"])
+                    self.assertIsNone(out["sol_score"])
+                    self.assertIn(f"unauthorized_island:{bad_island}", out["reasons"])
+
+    def test_p1_04_vulkaninfo_per_line_feature_parsing(self) -> None:
+        vk_txt = """
+GPU0:
+VkPhysicalDeviceProperties:
+    deviceName = Mock Unseen GPU
+    vendorID = 0x13b5
+    deviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+    driverName = mockdrv
+    apiVersion = 1.3.280
+VkPhysicalDeviceLimits:
+    maxComputeWorkGroupInvocations = 512
+    maxComputeSharedMemorySize = 32768
+VkPhysicalDeviceSubgroupProperties:
+    subgroupSize = 16
+VkPhysicalDeviceFeatures:
+    shaderFloat16 = false
+    shaderIntegerDotProduct = false
+    other = true
+"""
+        parsed = _parse_vulkaninfo_summary(vk_txt)
+        self.assertIsNotNone(parsed)
+        if parsed is not None:
+            self.assertFalse(parsed["fp16_support"])
+            self.assertFalse(parsed["int_dot_product"])
+            self.assertFalse(parsed["coopmat_support"])
+
+        vk_txt_enabled = """
+GPU0:
+    deviceName = Mock Coopmat GPU
+    vendorID = 0x10de
+    deviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+    shaderFloat16 : 1
+    shaderIntegerDotProduct : true
+    VK_KHR_cooperative_matrix : extension revision 1
+    cooperativeMatrix = false
+"""
+        parsed_en = _parse_vulkaninfo_summary(vk_txt_enabled)
+        self.assertIsNotNone(parsed_en)
+        if parsed_en is not None:
+            self.assertTrue(parsed_en["fp16_support"])
+            self.assertTrue(parsed_en["int_dot_product"])
+            self.assertFalse(parsed_en["coopmat_support"])
+
+    def test_p1_05_packaged_cli_isolated_execution_and_missing_modules(self) -> None:
+        import shutil
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            usr_bin = td_p / "usr" / "bin"
+            py_root = td_p / "usr" / "share" / "sandrune" / "python" / "tools" / "sandrune"
+            (py_root / "evolve").mkdir(parents=True, exist_ok=True)
+            (py_root / "verify_spirv").mkdir(parents=True, exist_ok=True)
+            usr_bin.mkdir(parents=True, exist_ok=True)
+
+            staged_cli = usr_bin / "sandrune"
+            shutil.copy2(REPO_ROOT / "tools" / "sandrune" / "sandrune", staged_cli)
+            shutil.copy2(
+                REPO_ROOT / "tools" / "sandrune" / "sandrune_evolve.py",
+                py_root / "sandrune_evolve.py",
+            )
+            for sub in ("evolve", "verify_spirv"):
+                for pyf in (REPO_ROOT / "tools" / "sandrune" / sub).glob("*.py"):
+                    if pyf.name.startswith("test_"):
+                        continue
+                    shutil.copy2(pyf, py_root / sub / pyf.name)
+
+            # Isolated -IB execution from /tmp (cwd != repo root)
+            p_iso = subprocess.run(
+                [sys.executable, "-IB", str(staged_cli), "bootstrap", "--fixture", "rabbit_r1_pvr", "--json"],
+                cwd=tempfile.gettempdir(),
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(p_iso.returncode, 0, msg=f"stderr={p_iso.stderr}\nstdout={p_iso.stdout}")
+            iso_res = json.loads(p_iso.stdout)
+            self.assertTrue(iso_res["verified"])
+            self.assertEqual(iso_res["arbitration"]["overall_winner"], "cpu_neon")
+
+            # Missing python modules fail cleanly with exit 1 and zero raw traceback
+            empty_usr_bin = td_p / "empty_pkg" / "usr" / "bin"
+            empty_usr_bin.mkdir(parents=True, exist_ok=True)
+            isolated_missing_cli = empty_usr_bin / "sandrune"
+            shutil.copy2(REPO_ROOT / "tools" / "sandrune" / "sandrune", isolated_missing_cli)
+            p_miss = subprocess.run(
+                [sys.executable, "-IB", str(isolated_missing_cli), "bootstrap", "--fixture", "rabbit_r1_pvr", "--json"],
+                cwd=tempfile.gettempdir(),
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(p_miss.returncode, 1)
+            self.assertNotIn("Traceback (most recent call last)", p_miss.stderr)
+            miss_res = json.loads(p_miss.stdout)
+            self.assertFalse(miss_res["verified"])
+
+    def test_p2_01_reset_stagnant_or_worst_island_covers_dynamic_islands(self) -> None:
+        sealed = seal_runtime_profile(get_reference_probe("adreno830"))
+        gpu_prof, cpu_prof, _, _ = verify_sealed_profile(sealed)
+        cert, bindings = _build_valid_proof_cert(target_profile="apple_agx_0x6f_coopmat", status="proved")
+        trace = _build_valid_trace(bindings.candidate_spv_sha256 or "")
+
+        db = build_bootstrap_evolution_db(
+            sealed,
+            measurements=[
+                {
+                    "candidate_id": "dyn_gpu_cand",
+                    "island": gpu_prof.name,
+                    "shape_regime": "decode_q1",
+                    "kernel_family": "q1_0_sb8_popcnt",
+                    "cert": cert,
+                    "trace": trace,
+                    "measured_us": 100.0,
+                    "bytes_moved": 7.68e6,
+                    "flops": 1.0e8,
+                    "bindings": bindings,
+                },
+                {
+                    "candidate_id": "dyn_cpu_cand",
+                    "island": cpu_prof.name,
+                    "shape_regime": "decode_q1",
+                    "kernel_family": "q1_0_neon_skvp",
+                    "cert": cert,
+                    "trace": trace,
+                    "measured_us": 500.0,
+                    "bytes_moved": 7.68e6,
+                    "flops": 1.0e8,
+                    "bindings": bindings,
+                },
+            ],
+        )
+        evt = db.reset_stagnant_or_worst_island()
+        self.assertIsNotNone(evt)
+        if evt is not None:
+            self.assertIn(evt["island"], (gpu_prof.name, cpu_prof.name))
+            self.assertEqual(evt["reason"], "worst_island_mean_score")
+        self.assertIsNotNone(db.get_slice_winner(gpu_prof.name, "decode_q1"))
+        self.assertIsNotNone(db.get_slice_winner(cpu_prof.name, "decode_q1"))
+
+        db.stagnation_counters[gpu_prof.name] = db.stagnation_threshold + 1
+        evt_stag = db.reset_stagnant_or_worst_island()
+        self.assertIsNotNone(evt_stag)
+        if evt_stag is not None:
+            self.assertEqual(evt_stag["island"], gpu_prof.name)
+            self.assertEqual(evt_stag["reason"], "stagnation_threshold_exceeded")
+
+    def test_p2_02_verify_sealed_profile_semantic_arbitration_consistency(self) -> None:
+        sealed_r1 = seal_runtime_profile(get_reference_probe("rabbit_r1_pvr"))
+
+        bad_winner = copy.deepcopy(sealed_r1)
+        bad_winner["arbitration"]["overall_winner"] = "not_registered"
+        with self.assertRaises(ValueError):
+            verify_sealed_profile(_resign_sealed(bad_winner))
+
+        bad_flip = copy.deepcopy(sealed_r1)
+        bad_flip["arbitration"]["overall_winner"] = "gpu"
+        with self.assertRaises(ValueError):
+            verify_sealed_profile(_resign_sealed(bad_flip))
+
+        bad_flag = copy.deepcopy(sealed_r1)
+        bad_flag["arbitration"]["cpu_fallback_active"] = False
+        with self.assertRaises(ValueError):
+            verify_sealed_profile(_resign_sealed(bad_flag))
+
+        bad_regime = copy.deepcopy(sealed_r1)
+        bad_regime["arbitration"]["regimes"]["decode_q1"]["winner"] = "gpu"
+        with self.assertRaises(ValueError):
+            verify_sealed_profile(_resign_sealed(bad_regime))
+
+    def test_p2_03_reject_zero_shared_memory_capacity(self) -> None:
+        probe = get_reference_probe("adreno830")
+        bad_probe_dict = probe.to_dict()
+        bad_probe_dict["max_shmem_bytes"] = 0
+        with self.assertRaises(ValueError):
+            RawProbeData.from_dict(bad_probe_dict)
+
+        with self.assertRaises(ValueError):
+            synthesize_device_profile(replace(probe, max_shmem_bytes=0))
+
+        sealed = seal_runtime_profile(probe)
+        bad_gpu_shm = copy.deepcopy(sealed)
+        bad_gpu_shm["profile"]["max_shmem_bytes"] = 0
+        with self.assertRaises(ValueError):
+            verify_sealed_profile(_resign_sealed(bad_gpu_shm))
+
+        bad_cpu_shm = copy.deepcopy(sealed)
+        bad_cpu_shm["cpu_fallback_profile"]["max_shmem_bytes"] = 0
+        with self.assertRaises(ValueError):
+            verify_sealed_profile(_resign_sealed(bad_cpu_shm))
+
+        # Documented zero sentinels remain valid
+        sentinel_probe = replace(
+            probe,
+            warp_size=0,
+            coopmat_support=False,
+            coopmat_m=0,
+            coopmat_n=0,
+            coopmat_k=0,
+            vram_guard_mib=0.0,
+        )
+        sentinel_prof = synthesize_device_profile(sentinel_probe)
+        self.assertGreater(sentinel_prof.max_shmem_bytes, 0)
+
+    def test_p2_04_compute_sol_score_overflow_inf_guard(self) -> None:
+        prof = synthesize_device_profile(get_reference_probe("adreno830"))
+        tiny_prof = replace(prof, peak_bw_gbs=1e-3, peak_fp16_tflops=1e-6)
+        with self.assertRaises(ValueError):
+            compute_sol_score(
+                measured_us=1.0,
+                bytes_moved=1e307,
+                flops=1.0,
+                profile=tiny_prof,
+            )
+
+    def test_p2_06_sandrune_cli_bench_parser_and_ascii_runtime(self) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        cli_path = REPO_ROOT / "tools" / "sandrune" / "sandrune"
+        loader = importlib.machinery.SourceFileLoader("sandrune_cli_mod", str(cli_path))
+        spec = importlib.util.spec_from_loader("sandrune_cli_mod", loader)
+        self.assertIsNotNone(spec)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            sample = (
+                "| model | size | params | backend | test | t/s |\n"
+                "| qwen3 | 2.5 GiB | 4B | Vulkan0 | pp512 | 294.4 \u00b1 1.2 |\n"
+                "| qwen3 | 2.5 GiB | 4B | Vulkan0 | tg64 | 40.3 \u00b1 0.1 |\n"
+            )
+            parsed = mod._parse_bench_metrics(sample)
+            self.assertEqual(parsed, {"pp512": 294.4, "tg64": 40.3})
+            self.assertEqual(mod._parse_tg_tps(sample), 40.3)
 
 
 if __name__ == "__main__":

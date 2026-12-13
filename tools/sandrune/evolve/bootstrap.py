@@ -446,8 +446,8 @@ def validate_probe_bounds(probe: RawProbeData) -> None:
         raise ValueError("warp_size must be >= 0")
     if probe.warp_size > 0 and not (probe.min_subgroup_size <= probe.warp_size <= probe.max_subgroup_size):
         raise ValueError("warp_size must fall within [min_subgroup_size, max_subgroup_size]")
-    if probe.max_shmem_bytes < 0:
-        raise ValueError("max_shmem_bytes must be >= 0")
+    if probe.max_shmem_bytes <= 0:
+        raise ValueError("max_shmem_bytes must be > 0")
     if probe.shmem_banks <= 0 or probe.shmem_bank_width_bytes <= 0:
         raise ValueError("shmem_banks and shmem_bank_width_bytes must be > 0")
     if probe.regs_per_sm <= 0 or probe.max_warps_per_sm <= 0 or probe.max_blocks_per_sm <= 0:
@@ -509,8 +509,8 @@ def validate_device_profile_bounds(profile: DeviceProfile) -> None:
             raise ValueError(f"profile.{fname} must be > 0, got {val}")
 
     _strict_int(profile.max_shmem_bytes, "profile.max_shmem_bytes")
-    if profile.max_shmem_bytes < 0:
-        raise ValueError("profile.max_shmem_bytes must be >= 0")
+    if profile.max_shmem_bytes <= 0:
+        raise ValueError("profile.max_shmem_bytes must be > 0")
 
     if profile.max_subgroup_size < profile.min_subgroup_size:
         raise ValueError("profile.max_subgroup_size < profile.min_subgroup_size")
@@ -649,6 +649,30 @@ def _parse_vulkaninfo_summary(txt: str) -> Optional[Dict[str, Any]]:
     if max_sg < min_sg:
         max_sg = min_sg
 
+    features: Dict[str, bool] = {}
+    for raw_line in sel.splitlines():
+        feat_m = re.match(r"^\s*([A-Za-z0-9_]+)\s*(?:=|:)\s*(.+?)\s*$", raw_line)
+        if not feat_m:
+            continue
+        fkey = feat_m.group(1)
+        fval = feat_m.group(2).strip().lower()
+        if fval in ("true", "1"):
+            if fkey not in features:
+                features[fkey] = True
+        elif fval in ("false", "0"):
+            features[fkey] = False
+
+    if "VK_KHR_cooperative_matrix" in features:
+        coopmat_support = features["VK_KHR_cooperative_matrix"]
+    elif re.search(
+        r"^\s*VK_KHR_cooperative_matrix\b(?:\s*:\s*extension\s+revision\b|\s*$)",
+        sel,
+        re.MULTILINE,
+    ):
+        coopmat_support = features.get("cooperativeMatrix", True)
+    else:
+        coopmat_support = features.get("cooperativeMatrix", False)
+
     return {
         "device_name": name_m.group(1).strip() if name_m else "Unknown Vulkan Device",
         "vulkan_vendor_id": vendor_id,
@@ -660,9 +684,9 @@ def _parse_vulkaninfo_summary(txt: str) -> Optional[Dict[str, Any]]:
         "max_subgroup_size": max(4, max_sg),
         "warp_size": max(min_sg, min(sg, max_sg)),
         "max_shmem_bytes": max(0, int(sh_m.group(1))) if sh_m else 32768,
-        "int_dot_product": ("shaderIntegerDotProduct" in sel and "true" in sel.lower()),
-        "fp16_support": ("shaderFloat16" in sel),
-        "coopmat_support": ("VK_KHR_cooperative_matrix" in sel),
+        "int_dot_product": features.get("shaderIntegerDotProduct", False),
+        "fp16_support": features.get("shaderFloat16", False),
+        "coopmat_support": coopmat_support,
     }
 
 
@@ -1229,7 +1253,35 @@ def verify_sealed_profile(payload: Any) -> Tuple[DeviceProfile, DeviceProfile, R
         raise ValueError("cpu_fallback_profile must have vendor='cpu'")
     probe = RawProbeData.from_dict(obj["probe"], strict_floats=True)
     _validate_arbitration(obj["arbitration"])
-    return gpu_profile, cpu_profile, probe, dict(obj["arbitration"])
+
+    cpu_arch_map = {
+        "cpu_neon": "neon",
+        "cpu_avx2": "avx2",
+        "cpu_scalar": "scalar",
+    }
+    derived_cpu_arch = cpu_arch_map.get(cpu_profile.name)
+    if derived_cpu_arch is None:
+        raise ValueError(f"Unsupported cpu_fallback_profile name: {cpu_profile.name!r}")
+
+    expected_gpu = synthesize_device_profile(probe)
+    if gpu_profile != expected_gpu:
+        raise ValueError("gpu profile inconsistent with sealed probe")
+    expected_cpu = synthesize_cpu_fallback_profile(probe, cpu_arch=derived_cpu_arch)
+    if cpu_profile != expected_cpu:
+        raise ValueError("cpu_fallback_profile inconsistent with sealed probe")
+
+    arb = obj["arbitration"]
+    valid_winners = {cpu_profile.name} if gpu_profile.is_cpu else {"gpu", cpu_profile.name}
+    if arb["overall_winner"] not in valid_winners:
+        raise ValueError(
+            f"arbitration.overall_winner {arb['overall_winner']!r} not in valid winners {sorted(valid_winners)}"
+        )
+
+    expected_arb = arbitrate_cpu_fallback(gpu_profile, probe, cpu_arch=derived_cpu_arch)
+    if arb != expected_arb:
+        raise ValueError("arbitration payload inconsistent with arbitrate_cpu_fallback")
+
+    return gpu_profile, cpu_profile, probe, dict(arb)
 
 
 def save_sealed_profile(path: Union[str, Path], sealed_payload: Mapping[str, Any]) -> Path:

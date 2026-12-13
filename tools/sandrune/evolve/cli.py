@@ -33,7 +33,7 @@ from .map_elites import (
     run_static_prefilter_sweep,
 )
 from .static_prefilter import static_prefilter
-from .unified_gate import admit_evolved_candidate, unified_gate_json
+from .unified_gate import AdmissionVerdict, admit_evolved_candidate, unified_gate_json
 
 DEFAULT_RECEIPTS_DIR = Path(__file__).resolve().parent / "receipts"
 DEFAULT_Z3_RECEIPT_PATH = DEFAULT_RECEIPTS_DIR / "z3_gf2_proofs.json"
@@ -225,7 +225,7 @@ def _cmd_prefilter_sweep(args: argparse.Namespace) -> int:
         specs = _collect_archive_gf2_specs(archive)
         z3_summary = run_remote_z3_proofs(specs)
         DEFAULT_RECEIPTS_DIR.mkdir(parents=True, exist_ok=True)
-        DEFAULT_Z3_RECEIPT_PATH.write_text(json.dumps(z3_summary, indent=2), encoding="utf-8")
+        DEFAULT_Z3_RECEIPT_PATH.write_text(json.dumps(z3_summary, indent=2, allow_nan=False), encoding="utf-8")
         passed_cnt = sum(
             1 for r in z3_summary["results"]
             if r["bijection_unsat"] and r["inverse_unsat"] and r.get("bounds_unsat", True) and r.get("frag_contiguity_unsat", True)
@@ -260,7 +260,7 @@ def _cmd_evolve(args: argparse.Namespace) -> int:
         archive_path=archive_path,
     )
     archive.save(archive_path)
-    print(json.dumps(receipt, indent=2))
+    print(json.dumps(receipt, indent=2, allow_nan=False))
     return 0
 
 
@@ -302,7 +302,7 @@ def _cmd_verify_z3(args: argparse.Namespace) -> int:
     z3_summary = run_remote_z3_proofs(specs)
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(z3_summary, indent=2), encoding="utf-8")
+    out_path.write_text(json.dumps(z3_summary, indent=2, allow_nan=False), encoding="utf-8")
     passed_cnt = sum(
         1 for r in z3_summary["results"]
         if r["bijection_unsat"] and r["inverse_unsat"] and r.get("bounds_unsat", True) and r.get("frag_contiguity_unsat", True)
@@ -409,10 +409,43 @@ def _cmd_unified_gate(args: argparse.Namespace) -> int:
 
     prof_arg = str(args.profile)
     if prof_arg in DEVICE_PROFILES:
-        prof = get_device_profile(prof_arg)
+        base_prof = get_device_profile(prof_arg)
+        authorized_profiles = {base_prof.name: base_prof}
+        target_island = args.island or base_prof.name
     else:
         gpu_prof, cpu_prof, _, arb, _ = load_sealed_profile(prof_arg)
-        prof = cpu_prof if (args.island == cpu_prof.name or gpu_prof.is_cpu) else gpu_prof
+        authorized_profiles = {cpu_prof.name: cpu_prof}
+        if not gpu_prof.is_cpu:
+            authorized_profiles[gpu_prof.name] = gpu_prof
+        default_island = cpu_prof.name if gpu_prof.is_cpu else gpu_prof.name
+        target_island = args.island or default_island
+
+    if target_island not in authorized_profiles:
+        verdict = AdmissionVerdict(
+            admitted=False,
+            candidate_id=str(args.candidate_id),
+            island=target_island,
+            shape_regime=str(args.shape_regime),
+            reasons=(f"unauthorized_island:{target_island}",),
+            cert_status="skipped",
+            event_status="skipped",
+            prefilter_passed=None,
+            sol_score=None,
+            candidate=None,
+            gate_decision=None,
+        )
+        if args.json:
+            print(unified_gate_json(verdict, indent=2))
+        else:
+            print(
+                f"[REJECTED] {verdict.candidate_id} island={verdict.island} "
+                f"SOL=N/A cert={verdict.cert_status} event={verdict.event_status}"
+            )
+            for r in verdict.reasons:
+                print(f"  - {r}")
+        return 1
+
+    prof = authorized_profiles[target_island]
 
     cert = json.loads(Path(args.cert).read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
     trace = json.loads(Path(args.trace).read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
@@ -424,7 +457,7 @@ def _cmd_unified_gate(args: argparse.Namespace) -> int:
         )
     verdict = admit_evolved_candidate(
         candidate_id=args.candidate_id,
-        island=args.island or prof.name,
+        island=target_island,
         shape_regime=args.shape_regime,
         kernel_family=args.kernel_family,
         profile=prof,
