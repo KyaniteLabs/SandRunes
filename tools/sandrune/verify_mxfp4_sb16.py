@@ -30,7 +30,7 @@ def sb16_offset_to_aos(pos: int) -> int:
 
 
 def proof_1_layout_bijection():
-    print("[1/4] Z3 bijection & byte roundtrip for 272-byte MXFP4 <-> MXFP4_SB16...")
+    print("[1/6] Z3 bijection & byte roundtrip for 272-byte MXFP4 <-> MXFP4_SB16...")
     # Z3 proof on Int indices over [0, 272)
     def z3_pack(pos):
         bi = pos / 17
@@ -74,7 +74,7 @@ def proof_1_layout_bijection():
 
 
 def proof_2_std430_aliasing():
-    print("[2/4] Z3 std430 subword aliasing (v4/v2/v1/u16/bytes)...")
+    print("[2/6] Z3 std430 subword aliasing (v4/v2/v1/u16/bytes)...")
     s = z3.Solver()
     bi = z3.Int("bi")
     iq = z3.Int("iq")
@@ -97,7 +97,7 @@ def proof_2_std430_aliasing():
 
 
 def proof_3_sh_agx_pair_bounds():
-    print("[3/4] Exhaustive sh_agx_pair (2^-6) & 65,536 FP16 activation bounds...")
+    print("[3/6] Exhaustive sh_agx_pair (2^-6) & 65,536 FP16 activation bounds...")
     vals = np.frombuffer(np.arange(65536, dtype=np.uint16).tobytes(), dtype=np.float16)
     finite_vals = vals[np.isfinite(vals)]
     b_max = float(np.max(np.abs(finite_vals)))
@@ -136,7 +136,7 @@ def proof_3_sh_agx_pair_bounds():
 
 
 def proof_4_e8m0_no_premature_inf():
-    print("[4/4] Exhaustive finite E8M0 (e=0..254) unscaled-d + post-loop *32 check...")
+    print("[4/6] Exhaustive finite E8M0 (e=0..254) unscaled-d + post-loop *32 check...")
     for e in range(255):
         d = np.float32(e8m0_to_fp32(e))
         assert np.isfinite(d), f"E8M0 e={e} produced non-finite d!"
@@ -166,7 +166,7 @@ def proof_4_e8m0_no_premature_inf():
 
 
 def proof_5_nibble_lut_packed():
-    print("[5/5] Exhaustive zero-i2f IEEE-754 E2M1 nibble check (0..15)...")
+    print("[5/6] Exhaustive zero-i2f IEEE-754 E2M1 nibble check (0..15)...")
     for n in range(16):
         k = n & 7
         if k == 0:
@@ -183,13 +183,61 @@ def proof_5_nibble_lut_packed():
     print("  [PASS] All 16 MXFP4 E2M1 nibbles match IEEE-754 float32 kvalues_mxfp4 bit-exact.")
 
 
+def proof_6_dp4a_q8_1_scale_order():
+    print("[6/6] Z3 + exhaustive FP32 Q8_1 DP4A scale-order bounds...")
+    # Q8_1 stores 32-element activations in int8 [-127, 127] with FP16 scale dsb = amax / 127.
+    # Weight dot integer sum |q_sum| <= 32 * 12 * 127 = 48,768 (strictly < 49,152 = 3 * 16384).
+    s = z3.Solver()
+    q_abs, dsb_val = z3.Reals("q_abs dsb_val")
+    s.add(q_abs >= 0, q_abs <= 49152, dsb_val >= 0, dsb_val <= 65504)
+    s.add(q_abs * z3.RealVal("0.5") * dsb_val >= z3.RealVal("3.4e38"))
+    assert s.check() == z3.unsat
+
+    # Exhaustive FP32 simulation over all e in 0..254, boundary q_sum, and boundary FP16 dsb
+    flt_max = float(np.finfo(np.float32).max)
+    flt_min_norm = float(np.finfo(np.float32).tiny)
+    dsb_bounds = [np.float32(0.0), np.float32(2.0 ** -24), np.float32(1.0), np.float32(16.0), np.float32(65504.0)]
+    q_bounds = [0, 1, -1, 12, -12, 49152, -49152]
+
+    max_q_scaled = np.float32(0.0)
+    min_nonzero_q_scaled = np.float32(flt_max)
+    for q in q_bounds:
+        q_half = np.float32(np.float32(q) * np.float32(0.5))
+        for dsb in dsb_bounds:
+            q_scaled = np.float32(q_half * dsb)
+            assert np.isfinite(q_scaled), f"Non-finite q_scaled at q={q}, dsb={dsb}"
+            if q != 0 and dsb != 0.0:
+                a_qs = np.float32(abs(float(q_scaled)))
+                if a_qs > max_q_scaled:
+                    max_q_scaled = a_qs
+                if a_qs < min_nonzero_q_scaled:
+                    min_nonzero_q_scaled = a_qs
+            for e in range(255):
+                da = np.float32(e8m0_to_fp32(e))
+                with np.errstate(over="ignore"):
+                    out = np.float32(q_scaled * da)
+                if q == 0 or dsb == 0.0:
+                    assert np.isfinite(out) and out == 0.0, f"Inf*0 NaN at q={q}, dsb={dsb}, e={e}: {out}"
+                if e == 251 and q == 1 and dsb == np.float32(16.0):
+                    assert np.isfinite(out) and out == np.float32(2.0 ** 127), f"Expected 2^127, got {out}"
+
+    assert float(max_q_scaled) == 49152.0 * 0.5 * 65504.0 < flt_max, f"Unexpected max |q_scaled|: {max_q_scaled}"
+    assert min_nonzero_q_scaled == np.float32(2.0 ** -25) > flt_min_norm
+    # Contrast: naive da * dsb.x overflows to +Inf for (e=254, dsb=16) and (e=251, dsb=16)
+    with np.errstate(over="ignore"):
+        assert np.isinf(np.float32(np.float32(e8m0_to_fp32(254)) * np.float32(16.0)))
+        assert np.isinf(np.float32(np.float32(e8m0_to_fp32(251)) * np.float32(16.0)))
+    print(f"  [PASS] (q_sum*0.5)*dsb.x bounded [{float(min_nonzero_q_scaled):.3e}, {float(max_q_scaled):.4e}] << FLT_MAX; e=254/251 DP4A finite.")
+
+
 def main():
     proof_1_layout_bijection()
     proof_2_std430_aliasing()
     proof_3_sh_agx_pair_bounds()
     proof_4_e8m0_no_premature_inf()
     proof_5_nibble_lut_packed()
-    print("=== MXFP4_SB16 FORMAL VERIFICATION: ALL 5 CHECKS PASSED ===")
+    proof_6_dp4a_q8_1_scale_order()
+    print("=== MXFP4_SB16 FORMAL VERIFICATION: ALL 6 CHECKS PASSED ===")
 
 
 if __name__ == "__main__":

@@ -314,7 +314,8 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
     }
 
-    return ACC_TYPE(float(cache_a[ib_a].d) * float(cache_b.ds.x) * float(q_sum));
+    precise float q_scaled = float(q_sum) * float(cache_b.ds.x);
+    return ACC_TYPE(q_scaled * float(cache_a[ib_a].d));
 }
 #endif
 
@@ -373,7 +374,8 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
     }
 
-    return ACC_TYPE(float(cache_a[ib_a].d) * float(cache_b.ds.x) * float(q_sum));
+    precise float q_scaled = float(q_sum) * float(cache_b.ds.x);
+    return ACC_TYPE(q_scaled * float(cache_a[ib_a].d));
 }
 #endif
 
@@ -738,7 +740,8 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
     }
 
-    return ACC_TYPE(float(cache_a[ib_a].d) * float(cache_b.ds.x) * float(q_sum));
+    precise float q_scaled = float(q_sum) * float(cache_b.ds.x);
+    return ACC_TYPE(q_scaled * float(cache_a[ib_a].d));
 }
 #endif
 

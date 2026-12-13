@@ -824,9 +824,72 @@ void test_mxfp4_sb16_bounds_regression(ggml_backend_t vk, ggml_backend_buffer_ty
                               1024, 256, 1, 127u, 0x77u, 65504.0f, 1024.0 * 6.0 * 65504.0, true);
     run_mxfp4_sb16_bound_case(vk, vk_buft, "MXFP4_SB16 max w=+6, b=65504 cast_y_f16 (n=4)",
                               2048, 4096, 4, 127u, 0x77u, 65504.0f, 2048.0 * 6.0 * 65504.0, true);
-    // Default precision DP4A/native path check within Q8_1 representable range (b=2032.0).
+    // Default precision DP4A/native path checks within Q8_1 representable range (b=2032.0).
     run_mxfp4_sb16_bound_case(vk, vk_buft, "MXFP4_SB16 default prec max w=+6, b=2032 (n=2)",
                               1024, 256, 2, 127u, 0x77u, 2032.0f, 1024.0 * 6.0 * 2032.0, false);
+    // Max finite E8M0 (e=254 => d=2^127) with zero weights under default precision (Q8_1 dsb=16):
+    // must multiply (q_sum * 0.5 * dsb) before da so da * dsb does not overflow to Inf * 0 = NaN.
+    run_mxfp4_sb16_bound_case(vk, vk_buft, "MXFP4_SB16 default prec e=254 zero weights, b=2032 (n=2)",
+                              1024, 256, 2, 254u, 0x00u, 2032.0f, 0.0, false);
+    // Sparse finite E8M0 (e=251 => d=2^124, w[0]=+0.5, b[0]=16, dsb=16) under default precision:
+    // true output 2^127 is finite even though naive da * dsb = 2^128 overflows FP32 to +Inf.
+    {
+        const int64_t ne0 = 1024;
+        const int64_t ne1 = 256;
+        const int64_t ncols = 2;
+        const size_t n_blocks_per_row = (size_t)(ne0 / 32);
+        const size_t n_blocks = n_blocks_per_row * (size_t)ne1;
+        std::vector<uint8_t> a_quant(n_blocks * 17u, 0u);
+        for (int64_t r = 0; r < ne1; ++r) {
+            for (size_t blk = 0; blk < n_blocks_per_row; ++blk) {
+                a_quant[(size_t)r * n_blocks_per_row * 17u + blk * 17u] = 251u;
+            }
+            a_quant[(size_t)r * n_blocks_per_row * 17u + 1u] = 0x01u; // elem 0 = +0.5, elem 16 = 0
+        }
+        std::vector<float> b_data((size_t)(ne0 * ncols), 2032.0f);
+        for (int64_t c = 0; c < ncols; ++c) {
+            float * col = b_data.data() + (size_t)c * (size_t)ne0;
+            for (int64_t i = 2; i < 32; ++i) {
+                col[i] = 0.0f;
+            }
+            col[0] = 16.0f;
+            col[1] = 2032.0f;
+        }
+
+        ggml_init_params params = { ggml_tensor_overhead() * 16u + ggml_graph_overhead(), nullptr, true };
+        ggml_context_ptr ctx(ggml_init(params));
+        ggml_tensor * a = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXFP4, ne0, ne1);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, ne0, ncols);
+        ggml_tensor * out = ggml_mul_mat(ctx.get(), a, b);
+        ggml_backend_buffer_ptr buf(alloc_ctx_with_usage(ctx.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_WEIGHTS));
+        ggml_backend_tensor_set(a, a_quant.data(), 0, a_quant.size());
+        ggml_backend_tensor_set(b, b_data.data(), 0, b_data.size() * sizeof(float));
+
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, out);
+        GGML_ASSERT(ggml_backend_graph_compute(vk, gf) == GGML_STATUS_SUCCESS);
+
+        std::vector<float> res((size_t)(ne1 * ncols));
+        ggml_backend_tensor_get(out, res.data(), 0, res.size() * sizeof(float));
+
+        const double expected = std::ldexp(1.0, 127);
+        double max_rel = 0.0;
+        const char * label = "MXFP4_SB16 default prec e=251 sparse finite 2^127 (n=2)";
+        for (size_t i = 0; i < res.size(); ++i) {
+            if (!std::isfinite(res[i])) {
+                fprintf(stderr, "FAIL [%s] non-finite output at %zu: %f\n", label, i, res[i]);
+                std::abort();
+            }
+            const double rel = std::abs((double)res[i] - expected) / expected;
+            max_rel = std::max(max_rel, rel);
+            if (rel > 1e-4) {
+                fprintf(stderr, "FAIL [%s] mismatch at %zu: vk=%.9g expected=%.9g (rel=%.3e)\n",
+                        label, i, res[i], expected, rel);
+                std::abort();
+            }
+        }
+        printf("[PASS] %s (max_rel=%.3e)\n", label, max_rel);
+    }
 }
 
 } // namespace

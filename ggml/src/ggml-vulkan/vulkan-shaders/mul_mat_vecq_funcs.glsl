@@ -232,7 +232,11 @@ i32vec2 repack(uint ib, uint iqs) {
 #endif
 
 FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const int32_t sum_divisor) {
-    return FLOAT_TYPE(da * dsb.x * float(q_sum) * 0.5);
+    // Scale integer dot product by 0.5 and finite Q8_1 scale before E8M0 da so da * dsb.x cannot
+    // prematurely overflow FP32 (e.g. e=254 zero weights or e=251 finite products).
+    precise float q_half = float(q_sum) * 0.5f;
+    precise float q_scaled = q_half * dsb.x;
+    return FLOAT_TYPE(q_scaled * da);
 }
 #endif
 
