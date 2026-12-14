@@ -711,6 +711,154 @@ def _build_mmvq_defines(genome: KernelGenome) -> List[str]:
     return defs
 
 
+def _build_mmvq_interleaved_iter(stride: int) -> str:
+    """Emit round-robin multi-row ILP iter() body breaking intra-row RAW dependency chains."""
+    hoist_loads = "\n".join(
+        f"                const uint ilp_ib_{s} = ((first_row + base_r + {s}u) * p.ncols + col) / QUANT_K_Q8_1 + a_offset;\n"
+        f"                a_tiles[base_r + {s}u] = load_a_tile(ilp_ib_{s}, b_qs_idx);"
+        for s in range(stride)
+    )
+    hoist_dots = "\n".join(
+        f"                const FLOAT_TYPE ilp_acc_{s} = dot_a_tile(a_tiles[base_r + {s}u]);"
+        for s in range(stride)
+    )
+    hoist_accs = "\n".join(
+        f"                temp[j][base_r + {s}u] += ilp_acc_{s};"
+        for s in range(stride)
+    )
+    direct_idxs = "\n".join(
+        f"                const uint ilp_a_idx_{s} = ((first_row + base_r + {s}u) * p.ncols + col) / QUANT_K_Q8_1 + a_offset;"
+        for s in range(stride)
+    )
+    direct_loads = "\n".join(
+        f"                const a_tile ilp_t_{s} = load_a_tile(ilp_a_idx_{s}, b_qs_idx);"
+        for s in range(stride)
+    )
+    direct_dots = "\n".join(
+        f"                const FLOAT_TYPE ilp_acc_{s} = dot_a_tile(ilp_t_{s});"
+        for s in range(stride)
+    )
+    direct_accs = "\n".join(
+        f"                temp[j][base_r + {s}u] += ilp_acc_{s};"
+        for s in range(stride)
+    )
+    return f"""#define ROW_INTERLEAVE_STRIDE {stride}u
+void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col, const uint b_qs_idx) {{
+    const bool use_ilp_interleave = (num_rows >= ROW_INTERLEAVE_STRIDE) && ((num_rows % ROW_INTERLEAVE_STRIDE) == 0u);
+#if MMVQ_USE_HOIST
+#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))
+    const bool hoist_a = (NUM_COLS > 1u);
+#else
+    const bool hoist_a = true;
+#endif
+    a_tile a_tiles[NUM_ROWS];
+    if (hoist_a) {{
+        if (use_ilp_interleave) {{
+            [[unroll]] for (uint base_r = 0u; base_r < num_rows; base_r += ROW_INTERLEAVE_STRIDE) {{
+{hoist_loads}
+            }}
+        }} else {{
+            uint ibi = first_row * p.ncols;
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {{
+                const uint a_block_idx = (ibi + col) / QUANT_K_Q8_1 + a_offset;
+                ibi += p.ncols;
+                a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);
+            }}
+        }}
+    }}
+#endif
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {{
+        const uint b_block_idx = (j * p.batch_stride_b + col) / QUANT_K_Q8_1 + b_offset;
+        const uint b_block_idx_outer = b_block_idx / 4;
+        const uint b_block_idx_inner = b_block_idx % 4;
+        cache_b_ds = vec2(data_b[b_block_idx_outer].ds[b_block_idx_inner]);
+
+#if QUANT_R == 2 && K_PER_ITER == 8
+        cache_b_qs[0] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx];
+        cache_b_qs[1] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx + 4];
+#else
+#if K_PER_ITER == 8
+        cache_b_qs[0] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 2];
+        cache_b_qs[1] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 2 + 1];
+#elif K_PER_ITER == 16
+        cache_b_qs[0] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4    ];
+        cache_b_qs[1] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 1];
+        cache_b_qs[2] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 2];
+        cache_b_qs[3] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 3];
+#elif K_PER_ITER == 32
+#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8)) || (defined(DATA_A_MXFP4) && defined(MXFP4_SB16))
+        const ivec4 bq0 = data_b_p128[b_block_idx_outer].qs[b_block_idx_inner * 2u     ];
+        const ivec4 bq1 = data_b_p128[b_block_idx_outer].qs[b_block_idx_inner * 2u + 1u];
+        cache_b_qs[0] = bq0.x; cache_b_qs[1] = bq0.y; cache_b_qs[2] = bq0.z; cache_b_qs[3] = bq0.w;
+        cache_b_qs[4] = bq1.x; cache_b_qs[5] = bq1.y; cache_b_qs[6] = bq1.z; cache_b_qs[7] = bq1.w;
+#else
+        cache_b_qs[0] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8    ];
+        cache_b_qs[1] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 1];
+        cache_b_qs[2] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 2];
+        cache_b_qs[3] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 3];
+        cache_b_qs[4] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 4];
+        cache_b_qs[5] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 5];
+        cache_b_qs[6] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 6];
+        cache_b_qs[7] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 7];
+#endif
+#else
+#error unimplemented
+#endif
+#endif
+
+#if MMVQ_USE_HOIST
+        if (hoist_a) {{
+            if (use_ilp_interleave) {{
+                [[unroll]] for (uint base_r = 0u; base_r < num_rows; base_r += ROW_INTERLEAVE_STRIDE) {{
+{hoist_dots}
+{hoist_accs}
+                }}
+            }} else {{
+                [[unroll]] for (uint n = 0; n < num_rows; ++n) {{
+                    temp[j][n] += dot_a_tile(a_tiles[n]);
+                }}
+            }}
+        }} else {{
+            if (use_ilp_interleave) {{
+                [[unroll]] for (uint base_r = 0u; base_r < num_rows; base_r += ROW_INTERLEAVE_STRIDE) {{
+{direct_idxs}
+{direct_loads}
+{direct_dots}
+{direct_accs}
+                }}
+            }} else {{
+                uint ibi = first_row * p.ncols;
+                [[unroll]] for (uint n = 0; n < num_rows; ++n) {{
+                    const uint a_block_idx = (ibi + col) / QUANT_K_Q8_1 + a_offset;
+                    ibi += p.ncols;
+                    temp[j][n] += dot_a_tile(load_a_tile(a_block_idx, b_qs_idx));
+                }}
+            }}
+        }}
+#else
+        if (use_ilp_interleave) {{
+            [[unroll]] for (uint base_r = 0u; base_r < num_rows; base_r += ROW_INTERLEAVE_STRIDE) {{
+{direct_idxs}
+{direct_loads}
+{direct_dots}
+{direct_accs}
+            }}
+        }} else {{
+            uint ibi = first_row * p.ncols;
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {{
+                const uint a_block_idx = (ibi + col) / QUANT_K_Q8_1 + a_offset;
+                ibi += p.ncols;
+                temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);
+            }}
+        }}
+#endif
+    }}
+}}
+
+"""
+
+
 def _emit_evolved_mmvq_glsl(
     genome: KernelGenome,
     include_dir: Path = SHADERS_DIR,
@@ -720,15 +868,25 @@ def _emit_evolved_mmvq_glsl(
       - Multi-subgroup independent rows under USE_SUBGROUP_ADD_NO_SHMEM (gl_NumSubgroups, gl_SubgroupID, gl_SubgroupSize)
       - Configurable K_UNROLL (1, 2, 4) to avoid 64-VGPR occupancy cliffs
       - Configurable MMVQ_USE_HOIST (0 or 1) + tail safety for arbitrary NUM_ROWS
+      - Configurable ROW_INTERLEAVE_STRIDE (1, 2, 4) round-robin multi-row ILP interleaving
       - GF(2) invertible warp lane permutation
       - Optional 32-bit aligned QS load for Q8_0 (instead of two 16-bit loads)
     When pure Sandrune baseline, returns unmodified Sandrune mul_mat_vecq.comp!
     """
+    stride = getattr(genome, "row_interleave_stride", 1)
+    if stride not in (1, 2, 4):
+        raise ValueError(f"Invalid row_interleave_stride {stride!r}; expected 1, 2, or 4")
+    if stride > 1 and (genome.num_rows < 2 or stride > genome.num_rows or (genome.num_rows % stride) != 0):
+        raise ValueError(
+            f"row_interleave_stride={stride} incompatible with num_rows={genome.num_rows}"
+        )
+
     orig_mmvq = (include_dir / "mul_mat_vecq.comp").read_text(encoding="utf-8")
     is_pure_baseline = (
         genome.origin == "baseline_sandrune_v06"
         and genome.k_unroll == 4
         and genome.q8_0_load_u32 == 0
+        and stride == 1
         and (genome.lane_perm is None or genome.lane_perm.matrix.is_identity())
         and (
             (genome.quant_type in ("q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "mxfp4") and genome.use_hoist == 0)
@@ -827,6 +985,11 @@ def _emit_evolved_mmvq_glsl(
         col += col_stride;
         num_iters--;
     }"""
+
+    if stride > 1:
+        iter_start = src.index("void iter(")
+        iter_end = src.index("void compute_outputs(", iter_start)
+        src = src[:iter_start] + _build_mmvq_interleaved_iter(stride) + src[iter_end:]
 
     old_compute = src[src.index("void compute_outputs(") :]
     new_compute = f"""void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {{
@@ -1155,6 +1318,10 @@ def emit_glsl_source(
     include_dir: Path = SHADERS_DIR,
 ) -> Tuple[str, List[str], str, bool]:
     """Emit evolved GLSL source, preprocessor defines, target env, and default -O setting."""
+    if genome.row_interleave_stride > 1 and genome.op != "mul_mat_vecq":
+        raise ValueError(
+            f"row_interleave_stride={genome.row_interleave_stride} is only supported for op='mul_mat_vecq', got op={genome.op!r}"
+        )
     prof = resolve_device_profile(genome.device_profile, profile=profile)
     if genome.op in ("mul_mm_cm1", "mul_mm_scalar"):
         glsl_src = _emit_evolved_mul_mm_glsl(genome, prof, include_dir=include_dir)

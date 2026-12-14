@@ -1951,5 +1951,382 @@ ggml_vulkan: pipeline stats for matmul_quant_f32_f16acc_aligned_1:
         self.assertIsNone(select_intel_gen9_winner(a_wrong_qt, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
 
 
+class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
+    def test_vk_runner_persistent_cb_baab_aa_and_strict_compile(self) -> None:
+        import json
+        import shutil
+        import subprocess
+        from unittest import mock
+        from tools.sandrune.evolve.glsl_emitter import emit_and_compile
+        from tools.sandrune.evolve.hardware_eval import calibrate_aa_noise_floor, parse_abba_result_json
+
+        repo_root = Path(__file__).resolve().parents[3]
+        vk_cpp = repo_root / "tools" / "sandrune" / "evolve" / "vk_runner.cpp"
+        vk_src = vk_cpp.read_text(encoding="utf-8")
+
+        for tok in (
+            "VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT",
+            "record_persistent_batch_cmd",
+            "run_recorded_batch_us",
+            "--auto-min-leg-ms",
+            '\\"baab_alternation\\":true',
+            '\\"effective_iters\\":',
+            '\\"aa_noise_floor_pct\\":',
+            '\\"ci95_width_pct\\":',
+            "(r % 2) == 0",
+        ):
+            self.assertIn(tok, vk_src)
+
+        gxx = shutil.which("g++")
+        if gxx is not None:
+            with tempfile.TemporaryDirectory() as td:
+                out_bin = Path(td) / "vk_runner_strict"
+                comp = subprocess.run(
+                    [gxx, "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Wshadow", "-std=c++17", str(vk_cpp), "-ldl", "-o", str(out_bin)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(comp.returncode, 0, comp.stderr)
+                self.assertEqual(comp.stderr.strip(), "", f"Expected zero warnings, got:\n{comp.stderr}")
+
+                bad_mode = subprocess.run([str(out_bin), "--mode", "bogus", "--spv", "/nonexistent.spv"], capture_output=True, text=True, check=False)
+                self.assertEqual(bad_mode.returncode, 2)
+                self.assertIn("--mode must be eval, abba, or aa", bad_mode.stderr)
+
+                missing_spv = subprocess.run([str(out_bin), "--mode", "aa"], capture_output=True, text=True, check=False)
+                self.assertEqual(missing_spv.returncode, 2)
+                self.assertIn("--spv required", missing_spv.stderr)
+
+        # Backwards compatibility when effective_iters/baab_alternation omitted, and populated when present
+        ab_legacy = parse_abba_result_json(
+            {
+                "ab_parity_ok": True, "max_ab_diff": 0.0, "speedup_pct": 1.25,
+                "samples_a_us": [101.0, 102.0], "samples_b_us": [100.0, 100.5],
+                "a": {"parity_ok": True, "nmse": 0.0, "median_us": 101.5, "gflops": 100.0},
+                "b": {"parity_ok": True, "nmse": 0.0, "median_us": 100.25, "gflops": 101.2},
+            },
+            est_mib=10.0,
+        )
+        self.assertIsNone(ab_legacy.effective_iters)
+        self.assertFalse(ab_legacy.baab_alternation)
+
+        ab_new = parse_abba_result_json(
+            {
+                "ab_parity_ok": True, "max_ab_diff": 0.0, "speedup_pct": 0.2,
+                "effective_iters": 160, "baab_alternation": True,
+                "samples_a_us": [100.2, 100.4], "samples_b_us": [100.0, 100.2],
+                "a": {"parity_ok": True, "nmse": 0.0, "median_us": 100.3, "gflops": 100.0},
+                "b": {"parity_ok": True, "nmse": 0.0, "median_us": 100.1, "gflops": 100.2},
+            },
+            est_mib=10.0,
+        )
+        self.assertEqual(ab_new.effective_iters, 160)
+        self.assertTrue(ab_new.baab_alternation)
+
+        tur = get_device_profile("nvidia_turing")
+        g_vec = replace(baseline_genome(tur, "mul_mat_vecq", "q8_0", 4096, 1, 14336), k_unroll=2)
+        with tempfile.TemporaryDirectory() as td:
+            em = emit_and_compile(g_vec, tur, out_dir=Path(td))
+            self.assertTrue(em.spirv_valid, em.validation_msg)
+            aa_json = json.dumps({
+                "mode": "aa",
+                "effective_iters": 128,
+                "baab_alternation": True,
+                "aa_noise_floor_pct": 0.15,
+                "device_name": "NVIDIA GeForce RTX 2060",
+                "vram_peak_mib": 16.0,
+                "ab_parity_ok": True,
+                "max_ab_diff": 0.0,
+                "speedup_pct": -0.15,
+                "a": {"parity_ok": True, "nmse": 1e-6, "median_us": 100.0, "gflops": 100.0},
+                "b": {"parity_ok": True, "nmse": 1e-6, "median_us": 100.15, "gflops": 99.85},
+                "samples_a_us": [100.0, 100.1, 99.9, 100.0],
+                "samples_b_us": [100.1, 100.2, 100.1, 100.15],
+            })
+            captured_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                captured_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout=aa_json, stderr="")
+
+            with mock.patch("tools.sandrune.evolve.hardware_eval.ensure_remote_vk_runner", return_value="/tmp/vk_runner"), \
+                 mock.patch("tools.sandrune.evolve.hardware_eval._upload_spv", return_value="/tmp/a.spv"), \
+                 mock.patch("tools.sandrune.evolve.hardware_eval.subprocess.run", side_effect=fake_run):
+                nf, ci_lo, ci_hi = calibrate_aa_noise_floor(
+                    g_vec, em, 4096, 1, 14336, gpu_index=1, auto_min_leg_ms=10.0, profile=tur,
+                )
+            self.assertAlmostEqual(nf, 0.15, places=6)
+            self.assertLessEqual(ci_lo, ci_hi)
+            self.assertTrue(captured_cmds)
+            self.assertIn("--mode aa", captured_cmds[0][-1])
+            self.assertIn("--auto-min-leg-ms 10.000", captured_cmds[0][-1])
+
+    def test_spirv_feature_extractor_and_online_ridge_surrogate(self) -> None:
+        import math
+        import random
+        from tools.sandrune.evolve.glsl_emitter import emit_and_compile, find_glslc
+        from tools.sandrune.evolve.static_prefilter import (
+            OnlineRidgeSurrogate,
+            SpirvStaticFeatureExtractor,
+            static_prefilter,
+        )
+
+        # 1. Fail-closed on <10 obs and invalid inputs
+        sur = OnlineRidgeSurrogate(min_observations=10)
+        for i in range(9):
+            sur.add_observation([float(i), float(i * 2 + 1), 1.0], float(3 * i + 2))
+        self.assertFalse(sur.fit())
+        self.assertFalse(sur.is_fitted)
+        self.assertIsNone(sur.predict([1.0, 3.0, 1.0]))
+
+        for bad_val in (float("nan"), float("inf"), float("-inf"), True, "1.0"):
+            with self.assertRaises(ValueError):
+                sur.add_observation([1.0, 2.0, bad_val], 5.0)  # type: ignore[list-item]
+            with self.assertRaises(ValueError):
+                sur.add_observation([1.0, 2.0, 3.0], bad_val)  # type: ignore[arg-type]
+
+        # 2. 5-fold CV accuracy on synthetic multi-feature dataset (>=12 observations)
+        rng = random.Random(7)
+        sur_ok = OnlineRidgeSurrogate(min_observations=10, n_folds=5, seed=7)
+        for _ in range(30):
+            x0 = rng.uniform(0.5, 5.0)
+            x1 = rng.uniform(-3.0, 3.0)
+            x2 = rng.uniform(1.0, 10.0)
+            y = 12.0 * x0 - 4.5 * x1 + 2.0 * x2 + 7.5 + rng.gauss(0.0, 0.05)
+            sur_ok.add_observation([x0, x1, x2], y)
+        self.assertTrue(sur_ok.fit())
+        self.assertTrue(sur_ok.is_fitted)
+        self.assertIn(sur_ok.best_alpha, OnlineRidgeSurrogate.DEFAULT_ALPHAS)
+        self.assertIsNotNone(sur_ok.cv_mse)
+        self.assertLess(sur_ok.cv_mse, 0.1)  # type: ignore[arg-type]
+        pred = sur_ok.predict([2.0, -1.0, 4.0])
+        self.assertIsNotNone(pred)
+        self.assertAlmostEqual(pred, 12.0 * 2.0 - 4.5 * (-1.0) + 2.0 * 4.0 + 7.5, delta=0.5)  # type: ignore[arg-type]
+        self.assertIsNone(sur_ok.predict([2.0, float("nan"), 4.0]))
+        self.assertIsNone(sur_ok.predict([2.0, -1.0]))
+
+        # Singular linear system fails closed cleanly (via _solve_linear_system)
+        self.assertIsNone(OnlineRidgeSurrogate._solve_linear_system([[1.0, 2.0], [2.0, 4.0]], [3.0, 6.0]))
+        self.assertIsNone(OnlineRidgeSurrogate._solve_linear_system([[float("nan"), 0.0], [0.0, 1.0]], [1.0, 1.0]))
+
+        # 3. Real SPIR-V feature extraction + static_prefilter surrogate integration & fallback
+        tur = get_device_profile("nvidia_turing")
+        if find_glslc() is not None:
+            with tempfile.TemporaryDirectory() as td:
+                g_mm = baseline_genome(tur, "mul_mm_cm1", "q4_K", 4096, 512, 14336)
+                em_mm = emit_and_compile(g_mm, tur, out_dir=Path(td))
+                self.assertTrue(em_mm.spirv_valid, em_mm.validation_msg)
+                fdict = SpirvStaticFeatureExtractor.extract_dict(spv_path=em_mm.spv_path, genome=g_mm)
+                fvec = SpirvStaticFeatureExtractor.extract_vector(spv_path=em_mm.spv_path, genome=g_mm)
+                self.assertEqual(len(fvec), len(SpirvStaticFeatureExtractor.FEATURE_NAMES))
+                self.assertTrue(all(math.isfinite(v) for v in fvec))
+                self.assertGreater(fdict["spv_words"], 100.0)
+                self.assertGreater(fdict["op_load"], 0.0)
+                self.assertGreater(fdict["op_store"], 0.0)
+                self.assertGreater(fdict["op_constant"], 0.0)
+                self.assertGreater(fdict["op_barrier"], 0.0)
+
+                with self.assertRaises(ValueError):
+                    SpirvStaticFeatureExtractor.parse_spirv_word_counts(b"bad!")
+
+                # Unfitted surrogate falls back to exact analytical static_score
+                v_base = static_prefilter(g_mm, tur, compile_spirv=True, out_dir=Path(td))
+                v_unfit = static_prefilter(g_mm, tur, compile_spirv=True, out_dir=Path(td), surrogate=sur)
+                self.assertTrue(v_base.passed and v_unfit.passed)
+                self.assertIsNone(v_unfit.surrogate_score)
+                self.assertAlmostEqual(v_unfit.static_score, v_base.static_score, places=9)
+
+                # Fitted surrogate ranks candidates when >=10 observations present
+                sur_spv = OnlineRidgeSurrogate(min_observations=10, n_folds=5, seed=11)
+                for idx_obs in range(12):
+                    g_obs = replace(g_mm, shmem_pad=(idx_obs % 4) * 2)
+                    fv = SpirvStaticFeatureExtractor.extract_vector(spv_bytes=em_mm.spv_path.read_bytes(), genome=g_obs)
+                    sur_spv.add_observation(fv, 500.0 + 10.0 * (idx_obs % 4))
+                self.assertTrue(sur_spv.fit())
+                v_fit = static_prefilter(g_mm, tur, compile_spirv=True, out_dir=Path(td), surrogate=sur_spv)
+                self.assertTrue(v_fit.passed)
+                self.assertIsNotNone(v_fit.surrogate_score)
+                self.assertEqual(v_fit.static_score, v_fit.surrogate_score)
+
+    def test_row_interleave_stride_ilp_and_ast_assert_zero(self) -> None:
+        import ast
+        import random
+        from tools.sandrune.evolve.glsl_emitter import emit_and_compile, emit_glsl_source, find_glslc
+        from tools.sandrune.evolve.kernel_space import KernelGenome, mutate
+        from tools.sandrune.evolve.static_prefilter import static_prefilter
+
+        # 1. Validation in __post_init__, backwards-compatible from_dict, and genome_id invariance for stride=1
+        for bad_stride in (0, 3, 8, -1, True, "2", None):
+            with self.assertRaises(ValueError):
+                KernelGenome(
+                    op="mul_mat_vecq", quant_type="q4_K", device_profile="amd_rdna2",
+                    num_rows=4, row_interleave_stride=bad_stride,  # type: ignore[arg-type]
+                )
+
+        amd = get_device_profile("amd_rdna2")
+        tur = get_device_profile("nvidia_turing")
+        g_base_mmv = baseline_genome(amd, "mul_mat_vecq", "q4_K", 4096, 1, 14336)
+        self.assertEqual(g_base_mmv.row_interleave_stride, 1)
+        legacy_dict = g_base_mmv.to_dict()
+        legacy_dict.pop("row_interleave_stride", None)
+        g_rt = KernelGenome.from_dict(legacy_dict)
+        self.assertEqual(g_rt.row_interleave_stride, 1)
+        self.assertEqual(g_rt.genome_id(), g_base_mmv.genome_id())
+
+        # Incompatible num_rows / op rejected by static_prefilter and emitter
+        g_bad_rows = replace(g_base_mmv, num_rows=3, row_interleave_stride=2, origin="mutated")
+        self.assertFalse(static_prefilter(g_bad_rows, amd, compile_spirv=False).passed)
+        with self.assertRaises(ValueError):
+            emit_glsl_source(g_bad_rows, amd)
+        g_bad_op = replace(baseline_genome(tur, "mul_mm_cm1", "q4_K", 4096, 512, 14336), row_interleave_stride=2, origin="mutated")
+        self.assertFalse(static_prefilter(g_bad_op, tur, compile_spirv=False).passed)
+
+        # 2. Mutation explores row_interleave_stride in {2, 4} when num_rows >= 2
+        g_nr4 = replace(g_base_mmv, num_rows=4, origin="mutated")
+        seen_strides = {mutate(g_nr4, random.Random(s), amd, n_cols=1).row_interleave_stride for s in range(128)}
+        self.assertTrue({2, 4}.issubset(seen_strides), f"Expected strides {{2, 4}}, got {seen_strides}")
+
+        # 3. GLSL baseline bit-identity for stride=1 and real SPIR-V SHA-256 diff + spirv-val for stride=2, 4
+        if find_glslc() is not None:
+            with tempfile.TemporaryDirectory() as td:
+                for prof, qt in ((amd, "q4_0"), (amd, "q4_K"), (tur, "q8_0")):
+                    base_orig = baseline_genome(prof, "mul_mat_vecq", qt, 4096, 1, 14336)
+                    src_orig, _, _, _ = emit_glsl_source(base_orig, prof)
+                    self.assertNotIn("ROW_INTERLEAVE_STRIDE", src_orig)
+
+                    g1 = replace(base_orig, num_rows=4, row_interleave_stride=1, origin="mutated")
+                    g2 = replace(g1, row_interleave_stride=2)
+                    g4 = replace(g1, row_interleave_stride=4)
+                    src1, _, _, _ = emit_glsl_source(g1, prof)
+                    src2, _, _, _ = emit_glsl_source(g2, prof)
+                    src4, _, _, _ = emit_glsl_source(g4, prof)
+                    self.assertNotIn("ROW_INTERLEAVE_STRIDE", src1)
+                    self.assertIn("#define ROW_INTERLEAVE_STRIDE 2u", src2)
+                    self.assertIn("#define ROW_INTERLEAVE_STRIDE 4u", src4)
+
+                    em1 = emit_and_compile(g1, prof, out_dir=Path(td))
+                    em2 = emit_and_compile(g2, prof, out_dir=Path(td))
+                    em4 = emit_and_compile(g4, prof, out_dir=Path(td))
+                    self.assertTrue(em1.spirv_valid, em1.validation_msg)
+                    self.assertTrue(em2.spirv_valid, em2.validation_msg)
+                    self.assertTrue(em4.spirv_valid, em4.validation_msg)
+                    self.assertEqual(len({em1.spv_sha256, em2.spv_sha256, em4.spv_sha256}), 3)
+
+        # 4. Zero bare assert statements across all production modules under tools/sandrune/evolve/
+        evolve_dir = Path(__file__).resolve().parent
+        for py_file in sorted(evolve_dir.glob("*.py")):
+            if py_file.name.startswith("test_"):
+                continue
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            assert_lines = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+            self.assertEqual(assert_lines, [], f"Bare assert found in {py_file.name} at lines {assert_lines}")
+
+    def test_pr33_pass1_audit_regressions(self) -> None:
+        import json as _json
+        import shutil
+        import subprocess
+        from unittest import mock
+        from tools.sandrune.evolve.glsl_emitter import emit_glsl_source, find_glslc
+        from tools.sandrune.evolve.hardware_eval import EvalResult
+        from tools.sandrune.evolve.map_elites import ConstrainedMapElitesArchive, run_evolution_campaign
+        from tools.sandrune.evolve.static_prefilter import OnlineRidgeSurrogate
+
+        # P2-4: OnlineRidgeSurrogate fails closed on extreme 1e200 inputs (no OverflowError)
+        sur_ovf = OnlineRidgeSurrogate(min_observations=10, n_folds=5, seed=7)
+        for i in range(12):
+            sur_ovf.add_observation([1e200 if i % 2 == 0 else -1e200, float(i)], 100.0 + float(i))
+        self.assertFalse(sur_ovf.fit())
+        self.assertFalse(sur_ovf.is_fitted)
+
+        sur_ovf_y = OnlineRidgeSurrogate(min_observations=10, n_folds=5, seed=7)
+        for i in range(12):
+            sur_ovf_y.add_observation([float(i), float(i * 2)], 1e200 if i % 2 == 0 else -1e200)
+        self.assertFalse(sur_ovf_y.fit())
+        self.assertFalse(sur_ovf_y.is_fitted)
+
+        # P2-6: emit_glsl_source rejects row_interleave_stride > 1 on non-mul_mat_vecq ops
+        tur = get_device_profile("nvidia_turing")
+        intel = get_device_profile("intel_uhd_gen9")
+        g_mm_cm1 = replace(baseline_genome(tur, "mul_mm_cm1", "q4_K", 4096, 512, 14336), row_interleave_stride=2, origin="mutated")
+        with self.assertRaises(ValueError):
+            emit_glsl_source(g_mm_cm1, tur)
+        g_mm_scalar = replace(baseline_genome(intel, "mul_mm_scalar", "q4_K", 4096, 64, 4096), row_interleave_stride=2, origin="mutated")
+        with self.assertRaises(ValueError):
+            emit_glsl_source(g_mm_scalar, intel)
+
+        # P2-7: run_evolution_campaign feeds observations into OnlineRidgeSurrogate and fits it
+        if find_glslc() is not None:
+            sur_live = OnlineRidgeSurrogate(min_observations=3, n_folds=3, seed=3)
+            arch = ConstrainedMapElitesArchive()
+            call_idx = [0]
+
+            def _fake_eval(g, em, **kwargs):
+                call_idx[0] += 1
+                return EvalResult(
+                    ok=True,
+                    parity_ok=True,
+                    nmse=1e-7,
+                    max_abs=1e-4,
+                    max_rel=1e-4,
+                    nan_inf=0,
+                    reg_count=64,
+                    shmem_bytes=4096,
+                    stack_bytes=0,
+                    local_mem_bytes=0,
+                    binary_size=4096,
+                    median_us=100.0 + float(call_idx[0]),
+                    gflops=500.0 + float(call_idx[0]) * 5.0,
+                    vram_peak_mib=32.0,
+                    samples_us=(100.0,),
+                    spill_count=0,
+                    fill_count=0,
+                    dispatch_width=32,
+                )
+
+            from tools.sandrune.evolve.map_elites import _seed_structured_candidates as _orig_seeds
+
+            with mock.patch("tools.sandrune.evolve.map_elites.run_remote_eval", side_effect=_fake_eval), \
+                 mock.patch("tools.sandrune.evolve.map_elites.run_remote_abba", return_value=None), \
+                 mock.patch("tools.sandrune.evolve.map_elites._seed_structured_candidates", side_effect=lambda *a, **kw: _orig_seeds(*a, **kw)[:4]):
+                run_evolution_campaign(
+                    arch,
+                    intel,
+                    "mul_mm_scalar",
+                    "q4_K",
+                    4096,
+                    64,
+                    4096,
+                    budget=4,
+                    compare_random=False,
+                    surrogate=sur_live,
+                )
+            self.assertGreaterEqual(sur_live.observation_count, 3)
+            self.assertTrue(sur_live.is_fitted)
+
+        # P1-3 & P2-5: vk_runner CLI rejects bad numeric args and mismatched --mode aa with exit 2 + JSON (never SIGABRT)
+        cxx = shutil.which("g++") or shutil.which("clang++")
+        if cxx is not None:
+            runner_src = Path(__file__).resolve().parent / "vk_runner.cpp"
+            with tempfile.TemporaryDirectory() as td:
+                runner_bin = Path(td) / "vk_runner_test"
+                comp = subprocess.run(
+                    [cxx, "-O2", "-std=c++17", "-Wall", "-Wextra", str(runner_src), "-o", str(runner_bin), "-ldl"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(comp.returncode, 0, comp.stderr)
+                bad_cases = [
+                    ["--mode", "eval", "--spv", "/nonexistent", "--auto-min-leg-ms", "notanumber"],
+                    ["--mode", "eval", "--spv", "/nonexistent", "--iters", "10abc"],
+                    ["--mode", "eval", "--spv", "/nonexistent", "--auto-min-leg-ms", "NaN"],
+                    ["--mode", "aa", "--spv", "a.spv", "--spv-b", "b.spv"],
+                    ["--mode", "aa", "--spv", "a.spv", "--spec-b", "1,2,3"],
+                ]
+                for args in bad_cases:
+                    proc = subprocess.run([str(runner_bin), *args], capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 2, f"args={args} rc={proc.returncode} stderr={proc.stderr!r}")
+                    payload = _json.loads(proc.stderr.strip())
+                    self.assertIn("error", payload)
+
+
 if __name__ == "__main__":
     unittest.main()

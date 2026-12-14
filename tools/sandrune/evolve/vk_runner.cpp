@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -101,6 +102,7 @@ constexpr uint32_t VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR = 0x00000040;
 constexpr uint32_t VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT = 0x00000002;
 constexpr uint32_t VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT = 0x00000002;
 constexpr uint32_t VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT = 0x00000001;
+constexpr uint32_t VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT = 0x00000004;
 constexpr uint32_t VK_QUERY_TYPE_TIMESTAMP = 2;
 constexpr uint32_t VK_QUERY_RESULT_64_BIT = 0x00000001;
 constexpr uint32_t VK_QUERY_RESULT_WAIT_BIT = 0x00000002;
@@ -1342,16 +1344,64 @@ static ParityStats verify_parity(
     return ps;
 }
 
-static double time_batch_us(
+static double time_parity_dispatch_us(
     VkApi& vk, VkDevice dev, VkQueue q, VkCommandBuffer cmd, VkFence fence,
     VkQueryPool qp, float ts_period, bool use_gpu_ts, uint64_t ts_mask,
+    const BuiltPipeline& bp, VkDescriptorSet ds,
+    const void* pc_data, uint32_t pc_size,
+    uint32_t wg0, uint32_t wg1, uint32_t wg2
+) {
+    VK_TRY(vk.vkResetFences(dev, 1, &fence));
+    VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    VK_TRY(vk.vkBeginCommandBuffer(cmd, &cbi));
+    if (use_gpu_ts) {
+        vk.vkCmdResetQueryPool(cmd, qp, 0, 2);
+    }
+    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bp.pipeline);
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bp.layout, 0, 1, &ds, 0, nullptr);
+    vk.vkCmdPushConstants(cmd, bp.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_size, pc_data);
+    if (use_gpu_ts) {
+        vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 0);
+    }
+    vk.vkCmdDispatch(cmd, wg0, wg1, wg2);
+    if (use_gpu_ts) {
+        vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 1);
+    }
+    VK_TRY(vk.vkEndCommandBuffer(cmd));
+
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+    auto t0 = std::chrono::steady_clock::now();
+    VK_TRY(vk.vkQueueSubmit(q, 1, &si, fence));
+    VK_TRY(vk.vkWaitForFences(dev, 1, &fence, 1, ~0ULL));
+    auto t1 = std::chrono::steady_clock::now();
+
+    if (use_gpu_ts) {
+        uint64_t ts[2] = {0, 0};
+        VK_TRY(vk.vkGetQueryPoolResults(dev, qp, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        uint64_t diff = (ts[1] - ts[0]) & ts_mask;
+        if (diff == 0) {
+            throw std::runtime_error("GPU timestamp delta was zero");
+        }
+        double ns = double(diff) * double(ts_period);
+        return ns / 1000.0;
+    }
+    return std::chrono::duration<double, std::micro>(t1 - t0).count();
+}
+
+static void record_persistent_batch_cmd(
+    VkApi& vk, VkCommandBuffer cmd,
+    VkQueryPool qp, bool use_gpu_ts,
     const BuiltPipeline& bp, VkDescriptorSet ds,
     const void* pc_data, uint32_t pc_size,
     uint32_t wg0, uint32_t wg1, uint32_t wg2,
     int iters
 ) {
-    VK_TRY(vk.vkResetFences(dev, 1, &fence));
-    VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    VkCommandBufferBeginInfo cbi{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        nullptr,
+        VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+        nullptr
+    };
     VK_TRY(vk.vkBeginCommandBuffer(cmd, &cbi));
     if (use_gpu_ts) {
         vk.vkCmdResetQueryPool(cmd, qp, 0, 2);
@@ -1370,7 +1420,13 @@ static double time_batch_us(
         vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 1);
     }
     VK_TRY(vk.vkEndCommandBuffer(cmd));
+}
 
+static double run_recorded_batch_us(
+    VkApi& vk, VkDevice dev, VkQueue q, VkCommandBuffer cmd, VkFence fence,
+    VkQueryPool qp, float ts_period, bool use_gpu_ts, uint64_t ts_mask, int iters
+) {
+    VK_TRY(vk.vkResetFences(dev, 1, &fence));
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
     auto t0 = std::chrono::steady_clock::now();
     VK_TRY(vk.vkQueueSubmit(q, 1, &si, fence));
@@ -1391,27 +1447,77 @@ static double time_batch_us(
     return wall_us / double(iters);
 }
 
+static int parse_strict_int(const std::string& s, const char* flag) {
+    if (s.empty() || std::isspace(static_cast<unsigned char>(s[0]))) {
+        throw std::runtime_error(std::string("Invalid integer for ") + flag + ": " + s);
+    }
+    size_t pos = 0;
+    long v = std::stol(s, &pos, 10);
+    if (pos != s.size() || v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) {
+        throw std::runtime_error(std::string("Invalid integer for ") + flag + ": " + s);
+    }
+    return int(v);
+}
+
+static uint32_t parse_strict_u32(const std::string& s, const char* flag) {
+    if (s.empty() || std::isspace(static_cast<unsigned char>(s[0])) || s[0] == '-') {
+        throw std::runtime_error(std::string("Invalid uint32 for ") + flag + ": " + s);
+    }
+    size_t pos = 0;
+    unsigned long v = std::stoul(s, &pos, 10);
+    if (pos != s.size() || v > std::numeric_limits<uint32_t>::max()) {
+        throw std::runtime_error(std::string("Invalid uint32 for ") + flag + ": " + s);
+    }
+    return uint32_t(v);
+}
+
+static double parse_strict_double(const std::string& s, const char* flag) {
+    if (s.empty() || std::isspace(static_cast<unsigned char>(s[0]))) {
+        throw std::runtime_error(std::string("Invalid float for ") + flag + ": " + s);
+    }
+    size_t pos = 0;
+    double v = std::stod(s, &pos);
+    if (pos != s.size() || !std::isfinite(v)) {
+        throw std::runtime_error(std::string("Invalid float for ") + flag + ": " + s);
+    }
+    return v;
+}
+
 static std::vector<uint32_t> parse_csv_u32(const std::string& s) {
     std::vector<uint32_t> out;
     std::stringstream ss(s);
     std::string tok;
     while (std::getline(ss, tok, ',')) {
-        if (!tok.empty()) out.push_back(uint32_t(std::stoul(tok)));
+        if (!tok.empty()) out.push_back(parse_strict_u32(tok, "csv"));
     }
     return out;
 }
 
 static void parse_wg3(const std::string& s, uint32_t& x, uint32_t& y, uint32_t& z) {
     auto v = parse_csv_u32(s);
-    if (v.size() != 3) throw std::runtime_error("Expected 3 comma-separated ints, got: " + s);
+    if (v.size() != 3 || v[0] == 0 || v[1] == 0 || v[2] == 0) {
+        throw std::runtime_error("Expected 3 positive comma-separated ints, got: " + s);
+    }
     x = v[0]; y = v[1]; z = v[2];
 }
 
 static std::string json_escape(const std::string& s) {
     std::string out;
-    for (char c : s) {
-        if (c == '"' || c == '\\') out += '\\';
-        out += c;
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += char(c);
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c == '\t') {
+            out += "\\t";
+        } else if (c < 0x20u) {
+            out += ' ';
+        } else {
+            out += char(c);
+        }
     }
     return out;
 }
@@ -1421,6 +1527,31 @@ static double median_vec(std::vector<double> v) {
     std::sort(v.begin(), v.end());
     size_t n = v.size();
     return (n % 2) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+
+static std::pair<double, double> bootstrap_ci95_speedup(
+    const std::vector<double>& sa, const std::vector<double>& sb, uint32_t ci_seed = 1234u
+) {
+    if (sa.empty() || sa.size() != sb.size()) return {0.0, 0.0};
+    std::mt19937 rng(ci_seed);
+    std::uniform_int_distribution<size_t> dist(0, sa.size() - 1);
+    const size_t n = sa.size();
+    std::vector<double> spds;
+    spds.reserve(1000);
+    std::vector<double> ba(n), bb(n);
+    for (int b = 0; b < 1000; ++b) {
+        for (size_t idx_i = 0; idx_i < n; ++idx_i) {
+            size_t pick = dist(rng);
+            ba[idx_i] = sa[pick];
+            bb[idx_i] = sb[pick];
+        }
+        double ma = median_vec(ba);
+        double mb = median_vec(bb);
+        double spd = (ma > 0.0 && mb > 0.0) ? ((ma - mb) / mb * 100.0) : 0.0;
+        spds.push_back(spd);
+    }
+    std::sort(spds.begin(), spds.end());
+    return {spds[25], spds[std::min(spds.size() - 1, size_t(975))]};
 }
 
 int main(int argc, char** argv) {
@@ -1435,44 +1566,60 @@ int main(int argc, char** argv) {
     int warmup = 3;
     int iters = 10;
     int rounds = 6;
+    double auto_min_leg_ms = 0.0;
     uint32_t seed = 42;
 
     PipelineSpec spec_a, spec_b;
     bool has_b = false;
+    bool has_b_override = false;
 
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        auto need = [&](const char* flag) -> std::string {
-            if (i + 1 >= argc) throw std::runtime_error(std::string("Missing arg for ") + flag);
-            return argv[++i];
-        };
-        if (a == "--mode") mode = need("--mode");
-        else if (a == "--op") op = need("--op");
-        else if (a == "--quant") quant_type = need("--quant");
-        else if (a == "--b-type") b_type_arg = need("--b-type");
-        else if (a == "--m") M = std::stoi(need("--m"));
-        else if (a == "--n") N = std::stoi(need("--n"));
-        else if (a == "--k") K = std::stoi(need("--k"));
-        else if (a == "--max-vram-mib") max_vram_mib = std::stod(need("--max-vram-mib"));
-        else if (a == "--device-index") device_index = std::stoi(need("--device-index"));
-        else if (a == "--device-match") device_match = need("--device-match");
-        else if (a == "--warmup") warmup = std::stoi(need("--warmup"));
-        else if (a == "--iters") iters = std::stoi(need("--iters"));
-        else if (a == "--rounds") rounds = std::stoi(need("--rounds"));
-        else if (a == "--seed") seed = uint32_t(std::stoul(need("--seed")));
-        else if (a == "--spv") spec_a.spv_path = need("--spv");
-        else if (a == "--spec") spec_a.specs = parse_csv_u32(need("--spec"));
-        else if (a == "--wg-denoms") parse_wg3(need("--wg-denoms"), spec_a.wg_denom_0, spec_a.wg_denom_1, spec_a.wg_denom_2);
-        else if (a == "--req-sg") spec_a.required_subgroup_size = uint32_t(std::stoul(need("--req-sg")));
-        else if (a == "--full-sg") spec_a.require_full_subgroups = (std::stoi(need("--full-sg")) != 0);
-        else if (a == "--spv-b") { spec_b.spv_path = need("--spv-b"); has_b = true; }
-        else if (a == "--spec-b") spec_b.specs = parse_csv_u32(need("--spec-b"));
-        else if (a == "--wg-denoms-b") parse_wg3(need("--wg-denoms-b"), spec_b.wg_denom_0, spec_b.wg_denom_1, spec_b.wg_denom_2);
-        else if (a == "--req-sg-b") spec_b.required_subgroup_size = uint32_t(std::stoul(need("--req-sg-b")));
-        else if (a == "--full-sg-b") spec_b.require_full_subgroups = (std::stoi(need("--full-sg-b")) != 0);
-        else throw std::runtime_error("Unknown arg: " + a);
+    try {
+        for (int i = 1; i < argc; ++i) {
+            std::string a = argv[i];
+            auto need = [&](const char* flag) -> std::string {
+                if (i + 1 >= argc) throw std::runtime_error(std::string("Missing arg for ") + flag);
+                return argv[++i];
+            };
+            if (a == "--mode") mode = need("--mode");
+            else if (a == "--op") op = need("--op");
+            else if (a == "--quant") quant_type = need("--quant");
+            else if (a == "--b-type") b_type_arg = need("--b-type");
+            else if (a == "--m") M = parse_strict_int(need("--m"), "--m");
+            else if (a == "--n") N = parse_strict_int(need("--n"), "--n");
+            else if (a == "--k") K = parse_strict_int(need("--k"), "--k");
+            else if (a == "--max-vram-mib") max_vram_mib = parse_strict_double(need("--max-vram-mib"), "--max-vram-mib");
+            else if (a == "--device-index") device_index = parse_strict_int(need("--device-index"), "--device-index");
+            else if (a == "--device-match") device_match = need("--device-match");
+            else if (a == "--warmup") warmup = parse_strict_int(need("--warmup"), "--warmup");
+            else if (a == "--iters") iters = parse_strict_int(need("--iters"), "--iters");
+            else if (a == "--rounds") rounds = parse_strict_int(need("--rounds"), "--rounds");
+            else if (a == "--auto-min-leg-ms") auto_min_leg_ms = parse_strict_double(need("--auto-min-leg-ms"), "--auto-min-leg-ms");
+            else if (a == "--seed") seed = parse_strict_u32(need("--seed"), "--seed");
+            else if (a == "--spv" || a == "--spv-a") spec_a.spv_path = need(a.c_str());
+            else if (a == "--spec") spec_a.specs = parse_csv_u32(need("--spec"));
+            else if (a == "--wg-denoms") parse_wg3(need("--wg-denoms"), spec_a.wg_denom_0, spec_a.wg_denom_1, spec_a.wg_denom_2);
+            else if (a == "--req-sg") spec_a.required_subgroup_size = parse_strict_u32(need("--req-sg"), "--req-sg");
+            else if (a == "--full-sg") spec_a.require_full_subgroups = (parse_strict_int(need("--full-sg"), "--full-sg") != 0);
+            else if (a == "--spv-b") { spec_b.spv_path = need("--spv-b"); has_b = true; }
+            else if (a == "--spec-b") { spec_b.specs = parse_csv_u32(need("--spec-b")); has_b_override = true; }
+            else if (a == "--wg-denoms-b") { parse_wg3(need("--wg-denoms-b"), spec_b.wg_denom_0, spec_b.wg_denom_1, spec_b.wg_denom_2); has_b_override = true; }
+            else if (a == "--req-sg-b") { spec_b.required_subgroup_size = parse_strict_u32(need("--req-sg-b"), "--req-sg-b"); has_b_override = true; }
+            else if (a == "--full-sg-b") { spec_b.require_full_subgroups = (parse_strict_int(need("--full-sg-b"), "--full-sg-b") != 0); has_b_override = true; }
+            else throw std::runtime_error("Unknown arg: " + a);
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "{\"error\":\"" << json_escape(e.what()) << "\"}\n";
+        return 2;
     }
 
+    if (mode != "eval" && mode != "abba" && mode != "aa") {
+        std::cerr << "{\"error\":\"--mode must be eval, abba, or aa\"}\n";
+        return 2;
+    }
+    if (warmup < 0 || iters < 1 || rounds < 1 || !std::isfinite(auto_min_leg_ms) || auto_min_leg_ms < 0.0) {
+        std::cerr << "{\"error\":\"Invalid warmup/iters/rounds/auto-min-leg-ms\"}\n";
+        return 2;
+    }
     if (spec_a.spv_path.empty()) {
         std::cerr << "{\"error\":\"--spv required\"}\n";
         return 2;
@@ -1480,6 +1627,25 @@ int main(int argc, char** argv) {
     if (mode == "abba" && !has_b) {
         std::cerr << "{\"error\":\"--spv-b required in abba mode\"}\n";
         return 2;
+    }
+    if (mode == "aa") {
+        if (has_b || has_b_override) {
+            bool same_spec = (has_b &&
+                              spec_b.spv_path == spec_a.spv_path &&
+                              spec_b.specs == spec_a.specs &&
+                              spec_b.wg_denom_0 == spec_a.wg_denom_0 &&
+                              spec_b.wg_denom_1 == spec_a.wg_denom_1 &&
+                              spec_b.wg_denom_2 == spec_a.wg_denom_2 &&
+                              spec_b.required_subgroup_size == spec_a.required_subgroup_size &&
+                              spec_b.require_full_subgroups == spec_a.require_full_subgroups);
+            if (!same_spec) {
+                std::cerr << "{\"error\":\"--mode aa requires identical A and B pipeline specs (or omit --spv-b)\"}\n";
+                return 2;
+            }
+        } else {
+            spec_b = spec_a;
+            has_b = true;
+        }
     }
 
     try {
@@ -1635,9 +1801,12 @@ int main(int argc, char** argv) {
         VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, comp_qf};
         VkCommandPool cmd_pool = nullptr;
         VK_TRY(vk.vkCreateCommandPool(dev, &cpci, nullptr, &cmd_pool));
-        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool, 0, 1};
-        VkCommandBuffer cmd = nullptr;
-        VK_TRY(vk.vkAllocateCommandBuffers(dev, &cbai, &cmd));
+        VkCommandBuffer cmds[3] = {nullptr, nullptr, nullptr};
+        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool, 0, 3};
+        VK_TRY(vk.vkAllocateCommandBuffers(dev, &cbai, cmds));
+        VkCommandBuffer cmd = cmds[0];
+        VkCommandBuffer cmd_a = cmds[1];
+        VkCommandBuffer cmd_b = cmds[2];
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
         VkFence fence = nullptr;
         VK_TRY(vk.vkCreateFence(dev, &fci, nullptr, &fence));
@@ -1768,7 +1937,7 @@ int main(int argc, char** argv) {
         poison_device_buf(vk, dev, q, cmd, fence, buf_d, d_bytes);
         if (use_gpu_ts) {
             try {
-                time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, true, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], 1);
+                time_parity_dispatch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, true, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2]);
             } catch (const std::runtime_error& e) {
                 if (std::string(e.what()).find("timestamp delta was zero") != std::string::npos) {
                     use_gpu_ts = false;
@@ -1777,7 +1946,7 @@ int main(int argc, char** argv) {
                 }
             }
         } else {
-            time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, false, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], 1);
+            time_parity_dispatch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, false, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2]);
         }
         std::vector<float> out_a(size_t(M) * N, 0.0f);
         download_device_buf(vk, dev, q, cmd, fence, mp, vt, buf_d, out_a.data(), d_bytes);
@@ -1786,21 +1955,39 @@ int main(int argc, char** argv) {
         auto opt_u32_json = [](bool present, uint64_t val) -> std::string {
             return present ? std::to_string(val) : "null";
         };
+        auto scale_effective_iters = [&](VkCommandBuffer probe_cmd, int cur_iters) -> int {
+            if (auto_min_leg_ms <= 0.0 || cur_iters >= 512) return cur_iters;
+            double probe_per_iter_us = run_recorded_batch_us(
+                vk, dev, q, probe_cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, cur_iters);
+            double leg_ms = (probe_per_iter_us * double(cur_iters)) / 1000.0;
+            if (probe_per_iter_us <= 0.0 || leg_ms >= auto_min_leg_ms) return cur_iters;
+            double raw_needed = std::ceil((auto_min_leg_ms * 1000.0) / probe_per_iter_us);
+            int target = (raw_needed >= 512.0) ? 512 : int(raw_needed);
+            return std::min(512, std::max(cur_iters, target));
+        };
 
         double gflops_work = 2.0 * double(M) * double(N) * double(K);
 
         if (mode == "eval") {
+            int effective_iters = iters;
+            record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters);
+            int scaled = scale_effective_iters(cmd_a, effective_iters);
+            if (scaled != effective_iters) {
+                effective_iters = scaled;
+                record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters);
+            }
             for (int w = 0; w < warmup; ++w) {
-                time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], iters);
+                run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
             }
             std::vector<double> samples;
             for (int r = 0; r < rounds; ++r) {
-                samples.push_back(time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], iters));
+                samples.push_back(run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters));
             }
             double med = median_vec(samples);
             double gflops = (med > 0.0) ? (gflops_work / (med * 1e3)) : 0.0;
             std::cout << "{"
                       << "\"mode\":\"eval\""
+                      << ",\"effective_iters\":" << effective_iters
                       << ",\"device_name\":\"" << json_escape(pd_props.deviceName) << "\""
                       << ",\"max_shmem_bytes\":" << pd_props.limits.maxComputeSharedMemorySize
                       << ",\"timestamp_period\":" << pd_props.limits.timestampPeriod
@@ -1830,7 +2017,7 @@ int main(int argc, char** argv) {
             auto wgs_b = calc_wgs(spec_b);
 
             poison_device_buf(vk, dev, q, cmd, fence, buf_d, d_bytes);
-            time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], 1);
+            time_parity_dispatch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2]);
             std::vector<float> out_b(size_t(M) * N, 0.0f);
             download_device_buf(vk, dev, q, cmd, fence, mp, vt, buf_d, out_b.data(), d_bytes);
             ParityStats par_b = verify_parity(quant_type, a_host, b_f64, out_b, M, N, K);
@@ -1850,19 +2037,38 @@ int main(int argc, char** argv) {
             double ab_tol = (op == "mul_mat_vecq") ? std::max(1e-3, 1e-4 * max_out_abs) : std::max(0.05, 5e-3 * max_out_abs);
             bool ab_parity_ok = par_a.ok && par_b.ok && std::isfinite(max_ab_diff) && (max_ab_diff <= ab_tol);
 
-            // Warmup interleaved
-            for (int w = 0; w < warmup; ++w) {
-                time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], iters);
-                time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], iters);
+            // Pre-record 2 persistent command buffers (A and B) once before warmup
+            int effective_iters = iters;
+            record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters);
+            record_persistent_batch_cmd(vk, cmd_b, qp, use_gpu_ts, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], effective_iters);
+            int scaled = scale_effective_iters(cmd_a, effective_iters);
+            if (scaled != effective_iters) {
+                effective_iters = scaled;
+                record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters);
+                record_persistent_batch_cmd(vk, cmd_b, qp, use_gpu_ts, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], effective_iters);
             }
 
-            // Interleaved A-B-B-A rounds
+            // Warmup interleaved using persistent CBs
+            for (int w = 0; w < warmup; ++w) {
+                run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+            }
+
+            // Interleaved ABBA (even rounds) / BAAB (odd rounds)
             std::vector<double> samples_a, samples_b;
             for (int r = 0; r < rounds; ++r) {
-                double ta1 = time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], iters);
-                double tb1 = time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], iters);
-                double tb2 = time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], iters);
-                double ta2 = time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], iters);
+                double ta1 = 0.0, tb1 = 0.0, tb2 = 0.0, ta2 = 0.0;
+                if ((r % 2) == 0) {
+                    ta1 = run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                    tb1 = run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                    tb2 = run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                    ta2 = run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                } else {
+                    tb1 = run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                    ta1 = run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                    ta2 = run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                    tb2 = run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                }
                 samples_a.push_back(0.5 * (ta1 + ta2));
                 samples_b.push_back(0.5 * (tb1 + tb2));
             }
@@ -1871,9 +2077,20 @@ int main(int argc, char** argv) {
             double speedup_pct = (med_a > 0.0 && med_b > 0.0) ? ((med_a - med_b) / med_b * 100.0) : 0.0;
             double gflops_a = (med_a > 0.0) ? (gflops_work / (med_a * 1e3)) : 0.0;
             double gflops_b = (med_b > 0.0) ? (gflops_work / (med_b * 1e3)) : 0.0;
+            auto ci95 = bootstrap_ci95_speedup(samples_a, samples_b);
+            double ci95_low_pct = ci95.first;
+            double ci95_high_pct = ci95.second;
+            double ci95_width_pct = ci95_high_pct - ci95_low_pct;
+            double aa_noise_floor_pct = std::abs(speedup_pct);
 
             std::cout << "{"
-                      << "\"mode\":\"abba\""
+                      << "\"mode\":\"" << mode << "\""
+                      << ",\"effective_iters\":" << effective_iters
+                      << ",\"baab_alternation\":true"
+                      << ",\"aa_noise_floor_pct\":" << aa_noise_floor_pct
+                      << ",\"ci95_low_pct\":" << ci95_low_pct
+                      << ",\"ci95_high_pct\":" << ci95_high_pct
+                      << ",\"ci95_width_pct\":" << ci95_width_pct
                       << ",\"device_name\":\"" << json_escape(pd_props.deviceName) << "\""
                       << ",\"timing_source\":\"" << (use_gpu_ts ? "gpu_timestamp" : "host_wall_clock") << "\""
                       << ",\"vram_peak_mib\":" << (double(vt.peak_bytes) / 1048576.0)

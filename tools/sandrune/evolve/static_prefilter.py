@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+import random
+import struct
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .device_profiles import DeviceProfile, OccupancyEstimate, compute_occupancy
 from .gf2_layout import (
@@ -35,6 +37,492 @@ class PrefilterVerdict:
     coalesce_report: Optional[CoalescingReport]
     emitted: Optional[EmittedShader]
     static_score: float
+    surrogate_score: Optional[float] = None
+
+
+class SpirvStaticFeatureExtractor:
+    """Pure-Python binary SPIR-V IR + genome feature extractor for surrogate ranking."""
+
+    SPIRV_MAGIC = 0x07230203
+    OP_EXT_INST_IMPORT = 11
+    OP_EXT_INST = 12
+    OP_CONSTANT = 43
+    OP_LOAD = 61
+    OP_STORE = 62
+    OP_FADD = 129
+    OP_FMUL = 133
+    OP_CONTROL_BARRIER = 224
+    OP_PHI = 245
+    OP_BRANCH = 249
+    OP_BRANCH_CONDITIONAL = 250
+    OP_SWITCH = 251
+    OP_SDOT = 4450
+    OP_UDOT = 4451
+    OP_SUDOT = 4452
+    GLSL_STD_450_FMA = 50
+
+    FEATURE_NAMES: Tuple[str, ...] = (
+        "spv_words",
+        "op_fmul",
+        "op_fadd",
+        "op_fma",
+        "op_dot",
+        "op_load",
+        "op_store",
+        "op_barrier",
+        "op_branch",
+        "op_phi",
+        "op_constant",
+        "block_size",
+        "warp_size",
+        "bm",
+        "bn",
+        "bk",
+        "num_rows",
+        "num_cols",
+        "k_unroll",
+        "row_interleave_stride",
+        "shmem_pad",
+        "arith_to_mem_ratio",
+    )
+
+    @classmethod
+    def parse_spirv_word_counts(cls, spv_bytes: bytes) -> Dict[str, int]:
+        """Parse binary SPIR-V words directly and count physical IR instruction classes."""
+        if len(spv_bytes) < 20 or (len(spv_bytes) % 4) != 0:
+            raise ValueError("Invalid SPIR-V binary length")
+        word_count = len(spv_bytes) // 4
+        words = struct.unpack(f"<{word_count}I", spv_bytes)
+        if words[0] != cls.SPIRV_MAGIC:
+            raise ValueError(f"Invalid SPIR-V magic: 0x{words[0]:08x}")
+
+        counts: Dict[str, int] = {
+            "spv_words": word_count,
+            "op_fmul": 0,
+            "op_fadd": 0,
+            "op_fma": 0,
+            "op_dot": 0,
+            "op_load": 0,
+            "op_store": 0,
+            "op_barrier": 0,
+            "op_branch": 0,
+            "op_phi": 0,
+            "op_constant": 0,
+        }
+        glsl_std_ids: set[int] = set()
+        idx = 5
+        while idx < word_count:
+            w0 = words[idx]
+            opcode = w0 & 0xFFFF
+            wc = w0 >> 16
+            if wc < 1 or idx + wc > word_count:
+                raise ValueError(f"Malformed SPIR-V instruction at word {idx}: wc={wc}")
+
+            if opcode == cls.OP_EXT_INST_IMPORT and wc >= 3:
+                raw_name = struct.pack(f"<{wc - 2}I", *words[idx + 2 : idx + wc])
+                name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+                if name == "GLSL.std.450":
+                    glsl_std_ids.add(words[idx + 1])
+            elif opcode == cls.OP_EXT_INST and wc >= 5:
+                if words[idx + 3] in glsl_std_ids and words[idx + 4] == cls.GLSL_STD_450_FMA:
+                    counts["op_fma"] += 1
+            elif opcode == cls.OP_FMUL:
+                counts["op_fmul"] += 1
+            elif opcode == cls.OP_FADD:
+                counts["op_fadd"] += 1
+            elif opcode in (cls.OP_SDOT, cls.OP_UDOT, cls.OP_SUDOT):
+                counts["op_dot"] += 1
+            elif opcode == cls.OP_LOAD:
+                counts["op_load"] += 1
+            elif opcode == cls.OP_STORE:
+                counts["op_store"] += 1
+            elif opcode == cls.OP_CONTROL_BARRIER:
+                counts["op_barrier"] += 1
+            elif opcode in (cls.OP_BRANCH, cls.OP_BRANCH_CONDITIONAL, cls.OP_SWITCH):
+                counts["op_branch"] += 1
+            elif opcode == cls.OP_PHI:
+                counts["op_phi"] += 1
+            elif opcode == cls.OP_CONSTANT:
+                counts["op_constant"] += 1
+
+            idx += wc
+        return counts
+
+    @classmethod
+    def extract_dict(
+        cls,
+        *,
+        spv_bytes: Optional[bytes] = None,
+        spv_path: Optional[Path] = None,
+        genome: Optional[KernelGenome] = None,
+    ) -> Dict[str, float]:
+        """Extract strictly finite float feature dictionary from SPIR-V bytes/path and optional genome."""
+        if spv_bytes is None and spv_path is not None:
+            spv_bytes = Path(spv_path).read_bytes()
+        if spv_bytes is not None:
+            ir_counts = cls.parse_spirv_word_counts(spv_bytes)
+        else:
+            ir_counts = {
+                "spv_words": 0,
+                "op_fmul": 0,
+                "op_fadd": 0,
+                "op_fma": 0,
+                "op_dot": 0,
+                "op_load": 0,
+                "op_store": 0,
+                "op_barrier": 0,
+                "op_branch": 0,
+                "op_phi": 0,
+                "op_constant": 0,
+            }
+
+        feats: Dict[str, float] = {k: float(v) for k, v in ir_counts.items()}
+        if genome is not None:
+            feats.update({
+                "block_size": float(genome.block_size),
+                "warp_size": float(genome.warp_size),
+                "bm": float(genome.bm),
+                "bn": float(genome.bn),
+                "bk": float(genome.bk),
+                "num_rows": float(genome.num_rows),
+                "num_cols": float(genome.num_cols),
+                "k_unroll": float(genome.k_unroll),
+                "row_interleave_stride": float(getattr(genome, "row_interleave_stride", 1)),
+                "shmem_pad": float(genome.shmem_pad),
+            })
+        else:
+            feats.update({
+                "block_size": 0.0,
+                "warp_size": 0.0,
+                "bm": 0.0,
+                "bn": 0.0,
+                "bk": 0.0,
+                "num_rows": 0.0,
+                "num_cols": 0.0,
+                "k_unroll": 0.0,
+                "row_interleave_stride": 0.0,
+                "shmem_pad": 0.0,
+            })
+
+        arith = feats["op_fmul"] + feats["op_fadd"] + feats["op_fma"] + feats["op_dot"]
+        mem = max(1.0, feats["op_load"] + feats["op_store"])
+        feats["arith_to_mem_ratio"] = arith / mem
+        for name, val in feats.items():
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite extracted feature {name}: {val!r}")
+        return feats
+
+    @classmethod
+    def extract_vector(
+        cls,
+        *,
+        spv_bytes: Optional[bytes] = None,
+        spv_path: Optional[Path] = None,
+        genome: Optional[KernelGenome] = None,
+    ) -> List[float]:
+        """Extract ordered feature vector matching FEATURE_NAMES."""
+        d = cls.extract_dict(spv_bytes=spv_bytes, spv_path=spv_path, genome=genome)
+        return [d[name] for name in cls.FEATURE_NAMES]
+
+
+class OnlineRidgeSurrogate:
+    """Pure-Python 5-fold CV standardized Ridge regression surrogate with fail-closed fallback."""
+
+    DEFAULT_ALPHAS: Tuple[float, ...] = (0.01, 0.1, 1.0, 10.0, 100.0)
+
+    def __init__(
+        self,
+        alphas: Sequence[float] = DEFAULT_ALPHAS,
+        min_observations: int = 10,
+        n_folds: int = 5,
+        seed: int = 42,
+    ) -> None:
+        if not alphas:
+            raise ValueError("alphas must be non-empty")
+        validated_alphas: List[float] = []
+        for alpha in alphas:
+            fa = self._require_finite_float(alpha, "alpha")
+            if fa <= 0.0:
+                raise ValueError(f"alpha must be > 0, got {fa}")
+            validated_alphas.append(fa)
+        if type(min_observations) is not int or min_observations < 2:
+            raise ValueError(f"min_observations must be int >= 2, got {min_observations!r}")
+        if type(n_folds) is not int or n_folds < 2:
+            raise ValueError(f"n_folds must be int >= 2, got {n_folds!r}")
+
+        self.alphas: Tuple[float, ...] = tuple(validated_alphas)
+        self.min_observations: int = min_observations
+        self.n_folds: int = n_folds
+        self.seed: int = int(seed)
+
+        self._x: List[List[float]] = []
+        self._y: List[float] = []
+        self._feature_dim: Optional[int] = None
+
+        self.is_fitted: bool = False
+        self.best_alpha: Optional[float] = None
+        self.cv_mse: Optional[float] = None
+        self.weights: Tuple[float, ...] = ()
+        self.bias: float = 0.0
+        self.means: Tuple[float, ...] = ()
+        self.stds: Tuple[float, ...] = ()
+
+    @staticmethod
+    def _require_finite_float(val: Any, name: str) -> float:
+        if type(val) not in (int, float):
+            raise ValueError(f"{name} must be int or float, got {val!r} ({type(val).__name__})")
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"{name} must be finite, got {val!r}")
+        return fval
+
+    @property
+    def observation_count(self) -> int:
+        return len(self._y)
+
+    def add_observation(self, features: Sequence[float], target: float) -> None:
+        """Record one validated finite feature vector and measured hardware target."""
+        if not features:
+            raise ValueError("features must be non-empty")
+        vec = [self._require_finite_float(v, f"features[{i}]") for i, v in enumerate(features)]
+        y_val = self._require_finite_float(target, "target")
+        if self._feature_dim is None:
+            self._feature_dim = len(vec)
+        elif len(vec) != self._feature_dim:
+            raise ValueError(f"Feature dimension mismatch: expected {self._feature_dim}, got {len(vec)}")
+        self._x.append(vec)
+        self._y.append(y_val)
+
+    @staticmethod
+    def _solve_linear_system(a_mat: List[List[float]], b_vec: List[float]) -> Optional[List[float]]:
+        """Solve dense square system A x = b via Gaussian elimination with partial pivoting."""
+        d = len(b_vec)
+        if d == 0 or len(a_mat) != d:
+            return None
+        a = [list(row) for row in a_mat]
+        b = list(b_vec)
+
+        for col in range(d):
+            piv_row = max(range(col, d), key=lambda r: abs(a[r][col]) if math.isfinite(a[r][col]) else -1.0)
+            piv_val = a[piv_row][col]
+            if not math.isfinite(piv_val) or abs(piv_val) <= 1e-12:
+                return None
+            if piv_row != col:
+                a[col], a[piv_row] = a[piv_row], a[col]
+                b[col], b[piv_row] = b[piv_row], b[col]
+
+            inv_piv = 1.0 / a[col][col]
+            if not math.isfinite(inv_piv):
+                return None
+            for row in range(col + 1, d):
+                factor = a[row][col] * inv_piv
+                if not math.isfinite(factor):
+                    return None
+                a[row][col] = 0.0
+                for k_col in range(col + 1, d):
+                    a[row][k_col] -= factor * a[col][k_col]
+                b[row] -= factor * b[col]
+
+        x = [0.0] * d
+        for row in range(d - 1, -1, -1):
+            acc = b[row]
+            for k_col in range(row + 1, d):
+                acc -= a[row][k_col] * x[k_col]
+            diag = a[row][row]
+            if not math.isfinite(diag) or abs(diag) <= 1e-12:
+                return None
+            val = acc / diag
+            if not math.isfinite(val):
+                return None
+            x[row] = val
+        return x
+
+    @classmethod
+    def _fit_ridge(
+        cls,
+        train_x: List[List[float]],
+        train_y: List[float],
+        alpha: float,
+    ) -> Optional[Tuple[List[float], float, List[float], List[float]]]:
+        """Standardize train_x, center train_y, and solve (Z^T Z + alpha I) w = Z^T yc."""
+        n = len(train_x)
+        if n == 0 or len(train_y) != n:
+            return None
+        d = len(train_x[0])
+        if d == 0:
+            return None
+
+        try:
+            means = [sum(row[j] for row in train_x) / float(n) for j in range(d)]
+            if not all(math.isfinite(mv) for mv in means):
+                return None
+            stds: List[float] = []
+            for j in range(d):
+                var = sum((row[j] - means[j]) ** 2 for row in train_x) / float(n)
+                if not math.isfinite(var):
+                    return None
+                if var <= 1e-24:
+                    stds.append(0.0)
+                else:
+                    stds.append(math.sqrt(var))
+
+            z_rows: List[List[float]] = []
+            for row in train_x:
+                z_row = [
+                    ((row[j] - means[j]) / stds[j]) if stds[j] > 0.0 else 0.0
+                    for j in range(d)
+                ]
+                if not all(math.isfinite(zv) for zv in z_row):
+                    return None
+                z_rows.append(z_row)
+
+            y_mean = sum(train_y) / float(n)
+            if not math.isfinite(y_mean):
+                return None
+            yc = [y - y_mean for y in train_y]
+            if not all(math.isfinite(yv) for yv in yc):
+                return None
+
+            a_mat = [[0.0] * d for _ in range(d)]
+            rhs = [0.0] * d
+            for i in range(n):
+                zi = z_rows[i]
+                yi = yc[i]
+                for j in range(d):
+                    zij = zi[j]
+                    if zij == 0.0:
+                        continue
+                    rhs[j] += zij * yi
+                    for k_col in range(j, d):
+                        a_mat[j][k_col] += zij * zi[k_col]
+
+            for j in range(d):
+                a_mat[j][j] += alpha
+                if not math.isfinite(rhs[j]):
+                    return None
+                for k_col in range(j):
+                    a_mat[j][k_col] = a_mat[k_col][j]
+                if not all(math.isfinite(v) for v in a_mat[j]):
+                    return None
+        except OverflowError:
+            return None
+
+        weights = cls._solve_linear_system(a_mat, rhs)
+        if weights is None:
+            return None
+        if not all(math.isfinite(w) for w in weights):
+            return None
+        return weights, y_mean, means, stds
+
+    @staticmethod
+    def _predict_raw(
+        row: Sequence[float],
+        weights: Sequence[float],
+        bias: float,
+        means: Sequence[float],
+        stds: Sequence[float],
+    ) -> Optional[float]:
+        acc = bias
+        for j, val in enumerate(row):
+            if stds[j] > 0.0:
+                acc += weights[j] * ((val - means[j]) / stds[j])
+        return acc if math.isfinite(acc) else None
+
+    def fit(self) -> bool:
+        """Fit standardized Ridge regression with 5-fold CV; fail closed on <10 obs or singularity."""
+        self.is_fitted = False
+        self.best_alpha = None
+        self.cv_mse = None
+        self.weights = ()
+        self.bias = 0.0
+        self.means = ()
+        self.stds = ()
+
+        n = len(self._y)
+        if n < self.min_observations or self._feature_dim is None:
+            return False
+
+        for row, y_val in zip(self._x, self._y):
+            if len(row) != self._feature_dim or not math.isfinite(y_val) or not all(math.isfinite(v) for v in row):
+                return False
+
+        indices = list(range(n))
+        random.Random(self.seed).shuffle(indices)
+        k_folds = min(self.n_folds, n)
+        folds: List[List[int]] = [indices[f::k_folds] for f in range(k_folds)]
+
+        best_alpha: Optional[float] = None
+        best_mse: Optional[float] = None
+
+        for alpha in self.alphas:
+            total_sq_err = 0.0
+            valid_count = 0
+            fold_failed = False
+            for val_idxs in folds:
+                val_set = set(val_idxs)
+                tr_x = [self._x[i] for i in indices if i not in val_set]
+                tr_y = [self._y[i] for i in indices if i not in val_set]
+                fitted = self._fit_ridge(tr_x, tr_y, alpha)
+                if fitted is None:
+                    fold_failed = True
+                    break
+                w, b, means, stds = fitted
+                for vi in val_idxs:
+                    pred = self._predict_raw(self._x[vi], w, b, means, stds)
+                    if pred is None:
+                        fold_failed = True
+                        break
+                    diff = pred - self._y[vi]
+                    total_sq_err += diff * diff
+                    valid_count += 1
+                if fold_failed:
+                    break
+            if fold_failed or valid_count != n:
+                continue
+            mse = total_sq_err / float(valid_count)
+            if not math.isfinite(mse):
+                continue
+            if best_mse is None or mse < best_mse:
+                best_mse = mse
+                best_alpha = alpha
+
+        if best_alpha is None or best_mse is None:
+            return False
+
+        full_fit = self._fit_ridge(self._x, self._y, best_alpha)
+        if full_fit is None:
+            return False
+        w, b, means, stds = full_fit
+        self.weights = tuple(w)
+        self.bias = b
+        self.means = tuple(means)
+        self.stds = tuple(stds)
+        self.best_alpha = best_alpha
+        self.cv_mse = best_mse
+        self.is_fitted = True
+        return True
+
+    def predict(self, features: Sequence[float]) -> Optional[float]:
+        """Predict target score for features, returning None when unfitted or invalid."""
+        if not self.is_fitted or self._feature_dim is None or len(features) != self._feature_dim:
+            return None
+        vec: List[float] = []
+        for val in features:
+            if type(val) not in (int, float):
+                return None
+            fval = float(val)
+            if not math.isfinite(fval):
+                return None
+            vec.append(fval)
+        return self._predict_raw(vec, self.weights, self.bias, self.means, self.stds)
+
+    def rank_score(self, features: Optional[Sequence[float]], fallback_score: float) -> float:
+        """Return surrogate prediction when fitted & finite, otherwise fallback_score."""
+        if features is not None and self.is_fitted:
+            pred = self.predict(features)
+            if pred is not None and math.isfinite(pred):
+                return pred
+        return fallback_score
 
 
 def compute_exact_shmem_bytes(genome: KernelGenome, profile: DeviceProfile) -> int:
@@ -119,7 +607,8 @@ def _estimate_kernel_vgprs(genome: KernelGenome, profile: DeviceProfile, em: Opt
         unroll_extra = {1: 0, 2: 3, 4: 8}[max(1, min(4, genome.k_unroll))]
         shmem_extra = 0 if genome.reduction == "subgroup_no_shmem" else 4
         cols_extra = max(0, genome.num_cols - 1) * 3
-        return max(26, min(160, 20 + genome.num_rows * per_row + unroll_extra + shmem_extra + cols_extra))
+        ilp_extra = max(0, getattr(genome, "row_interleave_stride", 1) - 1) * (2 if genome.use_hoist else 3)
+        return max(26, min(160, 20 + genome.num_rows * per_row + unroll_extra + shmem_extra + cols_extra + ilp_extra))
 
     if genome.op == "mul_mm_scalar":
         if profile.is_cpu:
@@ -142,6 +631,14 @@ def _stage1_algebraic_invariants(genome: KernelGenome, profile: DeviceProfile) -
     fals = is_falsified_on_device(genome, profile)
     if fals:
         return fals
+
+    if genome.row_interleave_stride not in (1, 2, 4):
+        return f"Invalid row_interleave_stride {genome.row_interleave_stride!r}"
+    if genome.row_interleave_stride > 1:
+        if genome.op != "mul_mat_vecq":
+            return f"row_interleave_stride {genome.row_interleave_stride} only supported for mul_mat_vecq"
+        if genome.num_rows < 2 or genome.row_interleave_stride > genome.num_rows or (genome.num_rows % genome.row_interleave_stride) != 0:
+            return f"row_interleave_stride {genome.row_interleave_stride} incompatible with num_rows {genome.num_rows}"
 
     if genome.block_size <= 0 or genome.block_size > profile.max_workgroup_size:
         return f"block_size {genome.block_size} outside 1..{profile.max_workgroup_size}"
@@ -260,6 +757,7 @@ def static_prefilter(
     require_zero_spills: bool = True,
     use_glslc_opt: Optional[bool] = None,
     out_dir: Optional[Path] = None,
+    surrogate: Optional[OnlineRidgeSurrogate] = None,
 ) -> PrefilterVerdict:
     """
     Run the 4-stage static pre-filter on a candidate KernelGenome.
@@ -433,6 +931,24 @@ def static_prefilter(
             - reg_pen
         )
 
+    surrogate_score: Optional[float] = None
+    effective_score = score
+    if surrogate is not None and surrogate.is_fitted:
+        spv_bytes: Optional[bytes] = None
+        if emitted is not None and emitted.spv_path.is_file():
+            try:
+                spv_bytes = emitted.spv_path.read_bytes()
+            except OSError:
+                spv_bytes = None
+        try:
+            feats = SpirvStaticFeatureExtractor.extract_vector(spv_bytes=spv_bytes, genome=genome)
+            pred = surrogate.predict(feats)
+        except ValueError:
+            pred = None
+        if pred is not None and math.isfinite(pred):
+            surrogate_score = pred
+            effective_score = pred
+
     return PrefilterVerdict(
         passed=True,
         stage_failed="none",
@@ -445,7 +961,8 @@ def static_prefilter(
         bank_report_b=bank_b,
         coalesce_report=coal,
         emitted=emitted,
-        static_score=score,
+        static_score=effective_score,
+        surrogate_score=surrogate_score,
     )
 
 
@@ -457,10 +974,21 @@ def batch_prefilter(
     k: int = 14336,
     compile_spirv: bool = True,
     max_workers: int = 4,
+    surrogate: Optional[OnlineRidgeSurrogate] = None,
 ) -> List[PrefilterVerdict]:
     """Run static_prefilter across candidates capped at <= 4 workers."""
     workers = max(1, min(4, max_workers))
     if workers == 1 or len(genomes) <= 1:
-        return [static_prefilter(g, profile, m=m, n=n, k=k, compile_spirv=compile_spirv) for g in genomes]
+        return [
+            static_prefilter(g, profile, m=m, n=n, k=k, compile_spirv=compile_spirv, surrogate=surrogate)
+            for g in genomes
+        ]
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        return list(ex.map(lambda g: static_prefilter(g, profile, m=m, n=n, k=k, compile_spirv=compile_spirv), genomes))
+        return list(
+            ex.map(
+                lambda g: static_prefilter(
+                    g, profile, m=m, n=n, k=k, compile_spirv=compile_spirv, surrogate=surrogate
+                ),
+                genomes,
+            )
+        )
