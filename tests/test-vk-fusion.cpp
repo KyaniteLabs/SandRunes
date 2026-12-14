@@ -1,0 +1,1092 @@
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+static constexpr uint32_t CANARY_WORD = 0xDEADBEEFu;
+static constexpr int64_t CANARY_FLOATS = 256; // 1024 bytes (>= maxVulkanMinOffsetAlignment)
+
+struct ggml_context_ptr {
+    ggml_context * ctx {};
+    explicit ggml_context_ptr(ggml_context * c = nullptr) : ctx(c) {}
+    ~ggml_context_ptr() {
+        if (ctx) {
+            ggml_free(ctx);
+        }
+    }
+    ggml_context * get() const { return ctx; }
+    ggml_context_ptr(const ggml_context_ptr &) = delete;
+    ggml_context_ptr & operator=(const ggml_context_ptr &) = delete;
+};
+
+struct ggml_backend_ptr {
+    ggml_backend_t backend {};
+    explicit ggml_backend_ptr(ggml_backend_t b = nullptr) : backend(b) {}
+    ~ggml_backend_ptr() {
+        if (backend) {
+            ggml_backend_free(backend);
+        }
+    }
+    ggml_backend_t get() const { return backend; }
+    operator bool() const { return backend != nullptr; }
+    ggml_backend_ptr(const ggml_backend_ptr &) = delete;
+    ggml_backend_ptr & operator=(const ggml_backend_ptr &) = delete;
+};
+
+struct ggml_backend_buffer_ptr {
+    ggml_backend_buffer_t buf {};
+    explicit ggml_backend_buffer_ptr(ggml_backend_buffer_t b = nullptr) : buf(b) {}
+    ~ggml_backend_buffer_ptr() {
+        if (buf) {
+            ggml_backend_buffer_free(buf);
+        }
+    }
+    ggml_backend_buffer_t get() const { return buf; }
+    ggml_backend_buffer_ptr(const ggml_backend_buffer_ptr &) = delete;
+    ggml_backend_buffer_ptr & operator=(const ggml_backend_buffer_ptr &) = delete;
+};
+
+typedef void * (*fusion_get_t)(ggml_backend_dev_t);
+typedef void (*fusion_stats_init_t)(void *);
+typedef void (*fusion_stats_reset_t)(void *);
+typedef int (*fusion_stats_get_t)(void *, const char **, uint64_t *, int);
+
+struct fusion_probe {
+    void * finfo {};
+    fusion_stats_init_t init {};
+    fusion_stats_reset_t reset {};
+    fusion_stats_get_t get {};
+    bool available = false;
+
+    explicit fusion_probe(ggml_backend_dev_t dev) {
+        auto * reg = ggml_backend_dev_backend_reg(dev);
+        auto fn_get = (fusion_get_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_get");
+        init  = (fusion_stats_init_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_init");
+        reset = (fusion_stats_reset_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_reset");
+        get   = (fusion_stats_get_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_get");
+        if (fn_get && init && reset && get) {
+            finfo = fn_get(dev);
+            if (finfo) {
+                init(finfo);
+                available = true;
+            }
+        }
+    }
+
+    void clear() const {
+        if (available) {
+            reset(finfo);
+        }
+    }
+
+    uint64_t count(const char * label) const {
+        if (!available) {
+            return 0;
+        }
+        int n = get(finfo, nullptr, nullptr, 0);
+        if (n <= 0) {
+            return 0;
+        }
+        std::vector<const char *> labels((size_t) n);
+        std::vector<uint64_t> counts((size_t) n);
+        int got = get(finfo, labels.data(), counts.data(), n);
+        for (int i = 0; i < got; ++i) {
+            if (labels[i] && std::strcmp(labels[i], label) == 0) {
+                return counts[i];
+            }
+        }
+        return 0;
+    }
+};
+
+ggml_backend_buffer_t alloc_ctx(ggml_context * ctx, ggml_backend_buffer_type_t buft, enum ggml_backend_buffer_usage usage) {
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    GGML_ASSERT(buf != nullptr);
+    ggml_backend_buffer_set_usage(buf, usage);
+    return buf;
+}
+
+std::vector<float> make_random_floats(size_t n, float scale, std::mt19937 & rng) {
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<float> out(n);
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = dist(rng);
+    }
+    return out;
+}
+
+std::vector<uint8_t> make_weight_bytes(ggml_type type, int64_t k, int64_t m, std::mt19937 & rng) {
+    const float std_scale = 1.2f / std::sqrt((float) std::max<int64_t>(k, 1));
+    std::vector<float> f32 = make_random_floats((size_t) (k * m), std_scale, rng);
+    if (type == GGML_TYPE_F32) {
+        std::vector<uint8_t> bytes(f32.size() * sizeof(float));
+        std::memcpy(bytes.data(), f32.data(), bytes.size());
+        return bytes;
+    }
+    std::vector<uint8_t> out(ggml_row_size(type, k) * (size_t) m);
+    ggml_quantize_chunk(type, f32.data(), out.data(), 0, m, k, nullptr);
+    return out;
+}
+
+void init_canary_buffer(ggml_tensor * backing, int64_t total_floats) {
+    std::vector<uint32_t> pattern((size_t) total_floats, CANARY_WORD);
+    ggml_backend_tensor_set(backing, pattern.data(), 0, pattern.size() * sizeof(uint32_t));
+}
+
+std::vector<float> read_guarded_floats(ggml_tensor * backing, int64_t m, const char * tag) {
+    const int64_t total = CANARY_FLOATS + m + CANARY_FLOATS;
+    std::vector<uint32_t> raw((size_t) total);
+    ggml_backend_tensor_get(backing, raw.data(), 0, raw.size() * sizeof(uint32_t));
+    for (int64_t i = 0; i < CANARY_FLOATS; ++i) {
+        if (raw[(size_t) i] != CANARY_WORD) {
+            std::fprintf(stderr, "FAIL [%s] pre-canary corrupted at word %lld: 0x%08x\n",
+                tag, (long long) i, raw[(size_t) i]);
+            std::abort();
+        }
+        const int64_t tail_idx = CANARY_FLOATS + m + i;
+        if (raw[(size_t) tail_idx] != CANARY_WORD) {
+            std::fprintf(stderr, "FAIL [%s] post-canary corrupted at word %lld: 0x%08x\n",
+                tag, (long long) i, raw[(size_t) tail_idx]);
+            std::abort();
+        }
+    }
+    std::vector<float> res((size_t) m);
+    std::memcpy(res.data(), raw.data() + CANARY_FLOATS, (size_t) m * sizeof(float));
+    return res;
+}
+
+void check_vectors_close(const std::vector<float> & got, const std::vector<float> & ref, ggml_type wtype, const char * tag) {
+    GGML_ASSERT(got.size() == ref.size());
+    double err2 = 0.0;
+    double ref2 = 0.0;
+    float max_abs = 0.0f;
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
+            std::fprintf(stderr, "FAIL [%s] non-finite output at %zu (got=%f ref=%f)\n",
+                tag, i, got[i], ref[i]);
+            std::abort();
+        }
+        const double d = (double) got[i] - (double) ref[i];
+        err2 += d * d;
+        ref2 += (double) ref[i] * (double) ref[i];
+        max_abs = std::max(max_abs, std::fabs(got[i] - ref[i]));
+    }
+    const double nmse = ref2 > 1e-6 ? (err2 / ref2) : err2;
+    const double max_nmse = (wtype == GGML_TYPE_F32 || wtype == GGML_TYPE_F16) ? 2e-5 : 1e-3;
+    const float max_err = (wtype == GGML_TYPE_F32 || wtype == GGML_TYPE_F16) ? 2e-3f : 2e-1f;
+    if (nmse > max_nmse || max_abs > max_err) {
+        std::fprintf(stderr, "FAIL [%s] parity mismatch: nmse=%.6e (limit %.1e) max_abs=%.6g (limit %.3g)\n",
+            tag, nmse, max_nmse, max_abs, max_err);
+        std::abort();
+    }
+}
+
+void run_qkv_case(
+        ggml_backend_t vk,
+        ggml_backend_t cpu,
+        ggml_backend_buffer_type_t vk_buft,
+        ggml_backend_buffer_type_t cpu_buft,
+        const fusion_probe & probe,
+        bool expect_fused,
+        ggml_type wtype,
+        enum ggml_backend_buffer_usage wusage,
+        int64_t k,
+        int64_t m0,
+        int64_t m1,
+        int64_t m2,
+        std::mt19937 & rng,
+        const char * label) {
+    auto w0_bytes = make_weight_bytes(wtype, k, m0, rng);
+    auto w1_bytes = make_weight_bytes(wtype, k, m1, rng);
+    auto w2_bytes = make_weight_bytes(wtype, k, m2, rng);
+    auto x_floats = make_random_floats((size_t) k, 1.0f, rng);
+
+    ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+
+    // CPU reference
+    ggml_context_ptr ctx_c(ggml_init(params));
+    ggml_tensor * cw0 = ggml_new_tensor_2d(ctx_c.get(), wtype, k, m0);
+    ggml_tensor * cw1 = ggml_new_tensor_2d(ctx_c.get(), wtype, k, m1);
+    ggml_tensor * cw2 = ggml_new_tensor_2d(ctx_c.get(), wtype, k, m2);
+    ggml_tensor * cx  = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_F32, k, 1);
+    ggml_tensor * cd0 = ggml_mul_mat(ctx_c.get(), cw0, cx);
+    ggml_tensor * cd1 = ggml_mul_mat(ctx_c.get(), cw1, cx);
+    ggml_tensor * cd2 = ggml_mul_mat(ctx_c.get(), cw2, cx);
+    ggml_backend_buffer_ptr cbuf(alloc_ctx(ctx_c.get(), cpu_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+    ggml_backend_tensor_set(cw0, w0_bytes.data(), 0, w0_bytes.size());
+    ggml_backend_tensor_set(cw1, w1_bytes.data(), 0, w1_bytes.size());
+    ggml_backend_tensor_set(cw2, w2_bytes.data(), 0, w2_bytes.size());
+    ggml_backend_tensor_set(cx,  x_floats.data(), 0, x_floats.size() * sizeof(float));
+
+    ggml_cgraph * gf_c = ggml_new_graph(ctx_c.get());
+    ggml_build_forward_expand(gf_c, cd0);
+    ggml_build_forward_expand(gf_c, cd1);
+    ggml_build_forward_expand(gf_c, cd2);
+    GGML_ASSERT(ggml_backend_graph_compute(cpu, gf_c) == GGML_STATUS_SUCCESS);
+
+    std::vector<float> ref0((size_t) m0), ref1((size_t) m1), ref2((size_t) m2);
+    ggml_backend_tensor_get(cd0, ref0.data(), 0, ref0.size() * sizeof(float));
+    ggml_backend_tensor_get(cd1, ref1.data(), 0, ref1.size() * sizeof(float));
+    ggml_backend_tensor_get(cd2, ref2.data(), 0, ref2.size() * sizeof(float));
+
+    // Vulkan with canary-guarded output backing tensors
+    ggml_context_ptr ctx_vw(ggml_init(params));
+    ggml_tensor * vw0 = ggml_new_tensor_2d(ctx_vw.get(), wtype, k, m0);
+    ggml_tensor * vw1 = ggml_new_tensor_2d(ctx_vw.get(), wtype, k, m1);
+    ggml_tensor * vw2 = ggml_new_tensor_2d(ctx_vw.get(), wtype, k, m2);
+    ggml_backend_buffer_ptr vbuf_w(alloc_ctx(ctx_vw.get(), vk_buft, wusage));
+    ggml_backend_tensor_set(vw0, w0_bytes.data(), 0, w0_bytes.size());
+    ggml_backend_tensor_set(vw1, w1_bytes.data(), 0, w1_bytes.size());
+    ggml_backend_tensor_set(vw2, w2_bytes.data(), 0, w2_bytes.size());
+
+    ggml_context_ptr ctx_va(ggml_init(params));
+    ggml_tensor * vx = ggml_new_tensor_2d(ctx_va.get(), GGML_TYPE_F32, k, 1);
+    ggml_tensor * vpad0 = ggml_new_tensor_1d(ctx_va.get(), GGML_TYPE_F32, CANARY_FLOATS + m0 + CANARY_FLOATS);
+    ggml_tensor * vpad1 = ggml_new_tensor_1d(ctx_va.get(), GGML_TYPE_F32, CANARY_FLOATS + m1 + CANARY_FLOATS);
+    ggml_tensor * vpad2 = ggml_new_tensor_1d(ctx_va.get(), GGML_TYPE_F32, CANARY_FLOATS + m2 + CANARY_FLOATS);
+    ggml_tensor * g0 = ggml_view_2d(ctx_va.get(), vpad0, m0, 1, (size_t) m0 * sizeof(float), (size_t) CANARY_FLOATS * sizeof(float));
+    ggml_tensor * g1 = ggml_view_2d(ctx_va.get(), vpad1, m1, 1, (size_t) m1 * sizeof(float), (size_t) CANARY_FLOATS * sizeof(float));
+    ggml_tensor * g2 = ggml_view_2d(ctx_va.get(), vpad2, m2, 1, (size_t) m2 * sizeof(float), (size_t) CANARY_FLOATS * sizeof(float));
+    g0->op = GGML_OP_MUL_MAT; g0->src[0] = vw0; g0->src[1] = vx;
+    g1->op = GGML_OP_MUL_MAT; g1->src[0] = vw1; g1->src[1] = vx;
+    g2->op = GGML_OP_MUL_MAT; g2->src[0] = vw2; g2->src[1] = vx;
+
+    ggml_backend_buffer_ptr vbuf_a(alloc_ctx(ctx_va.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+    ggml_backend_tensor_set(vx, x_floats.data(), 0, x_floats.size() * sizeof(float));
+    init_canary_buffer(vpad0, CANARY_FLOATS + m0 + CANARY_FLOATS);
+    init_canary_buffer(vpad1, CANARY_FLOATS + m1 + CANARY_FLOATS);
+    init_canary_buffer(vpad2, CANARY_FLOATS + m2 + CANARY_FLOATS);
+
+    ggml_cgraph * gf_v = ggml_new_graph(ctx_va.get());
+    ggml_build_forward_expand(gf_v, g0);
+    ggml_build_forward_expand(gf_v, g1);
+    ggml_build_forward_expand(gf_v, g2);
+
+    probe.clear();
+    GGML_ASSERT(ggml_backend_graph_compute(vk, gf_v) == GGML_STATUS_SUCCESS);
+    const uint64_t hits = probe.count("QKV_MMV");
+    if (expect_fused && hits != 1) {
+        std::fprintf(stderr, "FAIL [%s] expected QKV_MMV=1, got %llu\n", label, (unsigned long long) hits);
+        std::abort();
+    }
+    if (!expect_fused && hits != 0) {
+        std::fprintf(stderr, "FAIL [%s] expected QKV_MMV=0, got %llu\n", label, (unsigned long long) hits);
+        std::abort();
+    }
+
+    auto got0 = read_guarded_floats(vpad0, m0, label);
+    auto got1 = read_guarded_floats(vpad1, m1, label);
+    auto got2 = read_guarded_floats(vpad2, m2, label);
+    check_vectors_close(got0, ref0, wtype, label);
+    check_vectors_close(got1, ref1, wtype, label);
+    check_vectors_close(got2, ref2, wtype, label);
+    std::printf("[PASS] QKV %s (%s hits=%llu)\n", label, expect_fused ? "fused" : "unfused", (unsigned long long) hits);
+}
+
+enum swiglu_graph_kind {
+    SW_B1_GLU_GU = 0,
+    SW_B1_GLU_UG = 1,
+    SW_B2A_GU    = 2,
+    SW_B2A_UG    = 3,
+    SW_B2B       = 4,
+};
+
+ggml_tensor * build_swiglu_subgraph(
+        ggml_context * ctx,
+        swiglu_graph_kind kind,
+        ggml_tensor * w_gate,
+        ggml_tensor * w_up,
+        ggml_tensor * x,
+        ggml_tensor ** out_gate = nullptr) {
+    ggml_tensor * mm0 = nullptr;
+    ggml_tensor * mm1 = nullptr;
+    ggml_tensor * out = nullptr;
+    switch (kind) {
+        case SW_B1_GLU_GU:
+            mm0 = ggml_mul_mat(ctx, w_gate, x);
+            mm1 = ggml_mul_mat(ctx, w_up, x);
+            out = ggml_swiglu_split(ctx, mm0, mm1);
+            if (out_gate) *out_gate = mm0;
+            return out;
+        case SW_B1_GLU_UG:
+            mm0 = ggml_mul_mat(ctx, w_up, x);
+            mm1 = ggml_mul_mat(ctx, w_gate, x);
+            out = ggml_swiglu_split(ctx, mm1, mm0);
+            if (out_gate) *out_gate = mm1;
+            return out;
+        case SW_B2A_GU: {
+            mm0 = ggml_mul_mat(ctx, w_gate, x);
+            mm1 = ggml_mul_mat(ctx, w_up, x);
+            ggml_tensor * s = ggml_silu(ctx, mm0);
+            out = ggml_mul(ctx, s, mm1);
+            if (out_gate) *out_gate = mm0;
+            return out;
+        }
+        case SW_B2A_UG: {
+            mm0 = ggml_mul_mat(ctx, w_up, x);
+            mm1 = ggml_mul_mat(ctx, w_gate, x);
+            ggml_tensor * s = ggml_silu(ctx, mm1);
+            out = ggml_mul(ctx, mm0, s);
+            if (out_gate) *out_gate = mm1;
+            return out;
+        }
+        case SW_B2B: {
+            mm0 = ggml_mul_mat(ctx, w_gate, x);
+            ggml_tensor * s = ggml_silu(ctx, mm0);
+            mm1 = ggml_mul_mat(ctx, w_up, x);
+            out = ggml_mul(ctx, s, mm1);
+            if (out_gate) *out_gate = mm0;
+            return out;
+        }
+    }
+    return nullptr;
+}
+
+void run_swiglu_case(
+        ggml_backend_t vk,
+        ggml_backend_t cpu,
+        ggml_backend_buffer_type_t vk_buft,
+        ggml_backend_buffer_type_t cpu_buft,
+        const fusion_probe & probe,
+        bool expect_fused,
+        swiglu_graph_kind kind,
+        ggml_type wtype,
+        enum ggml_backend_buffer_usage wusage,
+        int64_t k,
+        int64_t m,
+        std::mt19937 & rng,
+        const char * label) {
+    auto wg_bytes = make_weight_bytes(wtype, k, m, rng);
+    auto wu_bytes = make_weight_bytes(wtype, k, m, rng);
+    auto x_floats = make_random_floats((size_t) k, 1.0f, rng);
+
+    ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+
+    ggml_context_ptr ctx_c(ggml_init(params));
+    ggml_tensor * cwg = ggml_new_tensor_2d(ctx_c.get(), wtype, k, m);
+    ggml_tensor * cwu = ggml_new_tensor_2d(ctx_c.get(), wtype, k, m);
+    ggml_tensor * cx  = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_F32, k, 1);
+    ggml_tensor * cd  = build_swiglu_subgraph(ctx_c.get(), kind, cwg, cwu, cx);
+    ggml_backend_buffer_ptr cbuf(alloc_ctx(ctx_c.get(), cpu_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+    ggml_backend_tensor_set(cwg, wg_bytes.data(), 0, wg_bytes.size());
+    ggml_backend_tensor_set(cwu, wu_bytes.data(), 0, wu_bytes.size());
+    ggml_backend_tensor_set(cx,  x_floats.data(), 0, x_floats.size() * sizeof(float));
+
+    ggml_cgraph * gf_c = ggml_new_graph(ctx_c.get());
+    ggml_build_forward_expand(gf_c, cd);
+    GGML_ASSERT(ggml_backend_graph_compute(cpu, gf_c) == GGML_STATUS_SUCCESS);
+
+    std::vector<float> ref((size_t) m);
+    ggml_backend_tensor_get(cd, ref.data(), 0, ref.size() * sizeof(float));
+
+    ggml_context_ptr ctx_vw(ggml_init(params));
+    ggml_tensor * vwg = ggml_new_tensor_2d(ctx_vw.get(), wtype, k, m);
+    ggml_tensor * vwu = ggml_new_tensor_2d(ctx_vw.get(), wtype, k, m);
+    ggml_backend_buffer_ptr vbuf_w(alloc_ctx(ctx_vw.get(), vk_buft, wusage));
+    ggml_backend_tensor_set(vwg, wg_bytes.data(), 0, wg_bytes.size());
+    ggml_backend_tensor_set(vwu, wu_bytes.data(), 0, wu_bytes.size());
+
+    ggml_context_ptr ctx_va(ggml_init(params));
+    ggml_tensor * vx   = ggml_new_tensor_2d(ctx_va.get(), GGML_TYPE_F32, k, 1);
+    ggml_tensor * vpad = ggml_new_tensor_1d(ctx_va.get(), GGML_TYPE_F32, CANARY_FLOATS + m + CANARY_FLOATS);
+    ggml_tensor * vd   = build_swiglu_subgraph(ctx_va.get(), kind, vwg, vwu, vx);
+
+    // Put output inside canary-surrounded backing tensor while keeping exact op/src structure
+    ggml_tensor * vd_guard = ggml_view_2d(ctx_va.get(), vpad, m, 1, (size_t) m * sizeof(float), (size_t) CANARY_FLOATS * sizeof(float));
+    vd_guard->op = vd->op;
+    vd_guard->flags = vd->flags;
+    std::memcpy(vd_guard->op_params, vd->op_params, sizeof(vd->op_params));
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        vd_guard->src[s] = vd->src[s];
+    }
+
+    ggml_backend_buffer_ptr vbuf_a(alloc_ctx(ctx_va.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+    ggml_backend_tensor_set(vx, x_floats.data(), 0, x_floats.size() * sizeof(float));
+    init_canary_buffer(vpad, CANARY_FLOATS + m + CANARY_FLOATS);
+
+    ggml_cgraph * gf_v = ggml_new_graph(ctx_va.get());
+    ggml_build_forward_expand(gf_v, vd_guard);
+
+    probe.clear();
+    GGML_ASSERT(ggml_backend_graph_compute(vk, gf_v) == GGML_STATUS_SUCCESS);
+    const uint64_t hits = probe.count("SWIGLU_MMV");
+    if (expect_fused && hits != 1) {
+        std::fprintf(stderr, "FAIL [%s] expected SWIGLU_MMV=1, got %llu\n", label, (unsigned long long) hits);
+        std::abort();
+    }
+    if (!expect_fused && hits != 0) {
+        std::fprintf(stderr, "FAIL [%s] expected SWIGLU_MMV=0, got %llu\n", label, (unsigned long long) hits);
+        std::abort();
+    }
+
+    auto got = read_guarded_floats(vpad, m, label);
+    check_vectors_close(got, ref, wtype, label);
+    std::printf("[PASS] SwiGLU %s (%s hits=%llu)\n", label, expect_fused ? "fused" : "unfused", (unsigned long long) hits);
+}
+
+void run_negative_safety_tests(
+        ggml_backend_t vk,
+        ggml_backend_t cpu,
+        ggml_backend_buffer_type_t vk_buft,
+        ggml_backend_buffer_type_t cpu_buft,
+        const fusion_probe & probe,
+        std::mt19937 & rng) {
+    const int64_t k = 512;
+    const int64_t m = 256;
+    ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+
+    auto w0_b = make_weight_bytes(GGML_TYPE_Q4_0, k, m, rng);
+    auto w1_b = make_weight_bytes(GGML_TYPE_Q4_0, k, m, rng);
+    auto w2_b = make_weight_bytes(GGML_TYPE_Q4_0, k, m, rng);
+    auto wq8_b = make_weight_bytes(GGML_TYPE_Q8_0, k, m, rng);
+    auto x0_f = make_random_floats((size_t) k, 1.0f, rng);
+    auto x1_f = make_random_floats((size_t) k, 1.0f, rng);
+
+    // 1. SwiGLU intermediate marked OUTPUT / externally consumed -> must refuse SWIGLU_MMV
+    {
+        ggml_context_ptr ctx_c(ggml_init(params)), ctx_v(ggml_init(params));
+        ggml_tensor * cwg = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * cwu = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * cx  = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * cg  = nullptr;
+        ggml_tensor * cd  = build_swiglu_subgraph(ctx_c.get(), SW_B1_GLU_GU, cwg, cwu, cx, &cg);
+        ggml_tensor * cextra = ggml_scale(ctx_c.get(), cg, 1.0f);
+        ggml_backend_buffer_ptr cbuf(alloc_ctx(ctx_c.get(), cpu_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(cwg, w0_b.data(), 0, w0_b.size());
+        ggml_backend_tensor_set(cwu, w1_b.data(), 0, w1_b.size());
+        ggml_backend_tensor_set(cx,  x0_f.data(), 0, x0_f.size() * sizeof(float));
+        ggml_cgraph * gf_c = ggml_new_graph(ctx_c.get());
+        ggml_build_forward_expand(gf_c, cd);
+        ggml_build_forward_expand(gf_c, cextra);
+        GGML_ASSERT(ggml_backend_graph_compute(cpu, gf_c) == GGML_STATUS_SUCCESS);
+
+        ggml_tensor * vwg = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * vwu = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * vx  = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * vg  = nullptr;
+        ggml_tensor * vd  = build_swiglu_subgraph(ctx_v.get(), SW_B1_GLU_GU, vwg, vwu, vx, &vg);
+        ggml_tensor * vextra = ggml_scale(ctx_v.get(), vg, 1.0f);
+        ggml_backend_buffer_ptr vbuf(alloc_ctx(ctx_v.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(vwg, w0_b.data(), 0, w0_b.size());
+        ggml_backend_tensor_set(vwu, w1_b.data(), 0, w1_b.size());
+        ggml_backend_tensor_set(vx,  x0_f.data(), 0, x0_f.size() * sizeof(float));
+        ggml_cgraph * gf_v = ggml_new_graph(ctx_v.get());
+        ggml_build_forward_expand(gf_v, vd);
+        ggml_build_forward_expand(gf_v, vextra);
+        probe.clear();
+        GGML_ASSERT(ggml_backend_graph_compute(vk, gf_v) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(probe.count("SWIGLU_MMV") == 0);
+
+        std::vector<float> ref_d(m), got_d(m), ref_e(m), got_e(m);
+        ggml_backend_tensor_get(cd, ref_d.data(), 0, ref_d.size() * sizeof(float));
+        ggml_backend_tensor_get(vd, got_d.data(), 0, got_d.size() * sizeof(float));
+        ggml_backend_tensor_get(cextra, ref_e.data(), 0, ref_e.size() * sizeof(float));
+        ggml_backend_tensor_get(vextra, got_e.data(), 0, got_e.size() * sizeof(float));
+        check_vectors_close(got_d, ref_d, GGML_TYPE_Q4_0, "neg_swiglu_external_d");
+        check_vectors_close(got_e, ref_e, GGML_TYPE_Q4_0, "neg_swiglu_external_g");
+        std::printf("[PASS] NEG swiglu_external_use (hits=0)\n");
+    }
+
+    // 2a. Pairwise Output Overlap WAW: d2 aliases d0 -> must refuse QKV_MMV and preserve serial semantics
+    {
+        ggml_context_ptr ctx_c(ggml_init(params)), ctx_v(ggml_init(params));
+        ggml_tensor * cw0 = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * cw1 = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * cw2 = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * cx  = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * cd0 = ggml_mul_mat(ctx_c.get(), cw0, cx);
+        ggml_tensor * cd1 = ggml_mul_mat(ctx_c.get(), cw1, cx);
+        ggml_tensor * cd2 = ggml_view_2d(ctx_c.get(), cd0, m, 1, (size_t) m * sizeof(float), 0);
+        cd2->op = GGML_OP_MUL_MAT; cd2->src[0] = cw2; cd2->src[1] = cx;
+        ggml_backend_buffer_ptr cbuf(alloc_ctx(ctx_c.get(), cpu_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(cw0, w0_b.data(), 0, w0_b.size());
+        ggml_backend_tensor_set(cw1, w1_b.data(), 0, w1_b.size());
+        ggml_backend_tensor_set(cw2, w2_b.data(), 0, w2_b.size());
+        ggml_backend_tensor_set(cx,  x0_f.data(), 0, x0_f.size() * sizeof(float));
+        ggml_cgraph * gf_c = ggml_new_graph(ctx_c.get());
+        ggml_build_forward_expand(gf_c, cd0);
+        ggml_build_forward_expand(gf_c, cd1);
+        ggml_build_forward_expand(gf_c, cd2);
+        GGML_ASSERT(ggml_backend_graph_compute(cpu, gf_c) == GGML_STATUS_SUCCESS);
+
+        ggml_tensor * vw0 = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * vw1 = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * vw2 = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * vx  = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * vd0 = ggml_mul_mat(ctx_v.get(), vw0, vx);
+        ggml_tensor * vd1 = ggml_mul_mat(ctx_v.get(), vw1, vx);
+        ggml_tensor * vd2 = ggml_view_2d(ctx_v.get(), vd0, m, 1, (size_t) m * sizeof(float), 0);
+        vd2->op = GGML_OP_MUL_MAT; vd2->src[0] = vw2; vd2->src[1] = vx;
+        ggml_backend_buffer_ptr vbuf(alloc_ctx(ctx_v.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(vw0, w0_b.data(), 0, w0_b.size());
+        ggml_backend_tensor_set(vw1, w1_b.data(), 0, w1_b.size());
+        ggml_backend_tensor_set(vw2, w2_b.data(), 0, w2_b.size());
+        ggml_backend_tensor_set(vx,  x0_f.data(), 0, x0_f.size() * sizeof(float));
+        ggml_cgraph * gf_v = ggml_new_graph(ctx_v.get());
+        ggml_build_forward_expand(gf_v, vd0);
+        ggml_build_forward_expand(gf_v, vd1);
+        ggml_build_forward_expand(gf_v, vd2);
+        probe.clear();
+        GGML_ASSERT(ggml_backend_graph_compute(vk, gf_v) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(probe.count("QKV_MMV") == 0);
+
+        std::vector<float> ref1(m), got1(m), ref2(m), got2(m);
+        ggml_backend_tensor_get(cd1, ref1.data(), 0, ref1.size() * sizeof(float));
+        ggml_backend_tensor_get(vd1, got1.data(), 0, got1.size() * sizeof(float));
+        ggml_backend_tensor_get(cd2, ref2.data(), 0, ref2.size() * sizeof(float));
+        ggml_backend_tensor_get(vd2, got2.data(), 0, got2.size() * sizeof(float));
+        check_vectors_close(got1, ref1, GGML_TYPE_Q4_0, "neg_qkv_waw_d1");
+        check_vectors_close(got2, ref2, GGML_TYPE_Q4_0, "neg_qkv_waw_d2");
+        std::printf("[PASS] NEG qkv_pairwise_output_waw (hits=0)\n");
+    }
+
+    // 2b. OP_NONE Leaf Input Overlap WAR: d2 aliases w0 (F32 weight read by m0) -> must refuse QKV_MMV
+    {
+        auto f0_b = make_weight_bytes(GGML_TYPE_F32, k, m, rng);
+        auto f1_b = make_weight_bytes(GGML_TYPE_F32, k, m, rng);
+        auto f2_b = make_weight_bytes(GGML_TYPE_F32, k, m, rng);
+
+        ggml_context_ptr ctx_c(ggml_init(params)), ctx_v(ggml_init(params));
+        ggml_tensor * cw0 = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_F32, k, m);
+        ggml_tensor * cw1 = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_F32, k, m);
+        ggml_tensor * cw2 = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_F32, k, m);
+        ggml_tensor * cx  = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * cd0 = ggml_mul_mat(ctx_c.get(), cw0, cx);
+        ggml_tensor * cd1 = ggml_mul_mat(ctx_c.get(), cw1, cx);
+        ggml_tensor * cd2 = ggml_view_2d(ctx_c.get(), cw0, m, 1, (size_t) m * sizeof(float), 0);
+        cd2->op = GGML_OP_MUL_MAT; cd2->src[0] = cw2; cd2->src[1] = cx;
+        ggml_backend_buffer_ptr cbuf(alloc_ctx(ctx_c.get(), cpu_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(cw0, f0_b.data(), 0, f0_b.size());
+        ggml_backend_tensor_set(cw1, f1_b.data(), 0, f1_b.size());
+        ggml_backend_tensor_set(cw2, f2_b.data(), 0, f2_b.size());
+        ggml_backend_tensor_set(cx,  x0_f.data(), 0, x0_f.size() * sizeof(float));
+        ggml_cgraph * gf_c = ggml_new_graph(ctx_c.get());
+        ggml_build_forward_expand(gf_c, cd0);
+        ggml_build_forward_expand(gf_c, cd1);
+        ggml_build_forward_expand(gf_c, cd2);
+        GGML_ASSERT(ggml_backend_graph_compute(cpu, gf_c) == GGML_STATUS_SUCCESS);
+
+        ggml_tensor * vw0 = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, k, m);
+        ggml_tensor * vw1 = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, k, m);
+        ggml_tensor * vw2 = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, k, m);
+        ggml_tensor * vx  = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * vd0 = ggml_mul_mat(ctx_v.get(), vw0, vx);
+        ggml_tensor * vd1 = ggml_mul_mat(ctx_v.get(), vw1, vx);
+        ggml_tensor * vd2 = ggml_view_2d(ctx_v.get(), vw0, m, 1, (size_t) m * sizeof(float), 0);
+        vd2->op = GGML_OP_MUL_MAT; vd2->src[0] = vw2; vd2->src[1] = vx;
+        ggml_backend_buffer_ptr vbuf(alloc_ctx(ctx_v.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(vw0, f0_b.data(), 0, f0_b.size());
+        ggml_backend_tensor_set(vw1, f1_b.data(), 0, f1_b.size());
+        ggml_backend_tensor_set(vw2, f2_b.data(), 0, f2_b.size());
+        ggml_backend_tensor_set(vx,  x0_f.data(), 0, x0_f.size() * sizeof(float));
+        ggml_cgraph * gf_v = ggml_new_graph(ctx_v.get());
+        ggml_build_forward_expand(gf_v, vd0);
+        ggml_build_forward_expand(gf_v, vd1);
+        ggml_build_forward_expand(gf_v, vd2);
+        probe.clear();
+        GGML_ASSERT(ggml_backend_graph_compute(vk, gf_v) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(probe.count("QKV_MMV") == 0);
+
+        std::vector<float> ref0(m), got0(m), ref1(m), got1(m), ref2(m), got2(m);
+        ggml_backend_tensor_get(cd0, ref0.data(), 0, ref0.size() * sizeof(float));
+        ggml_backend_tensor_get(vd0, got0.data(), 0, got0.size() * sizeof(float));
+        ggml_backend_tensor_get(cd1, ref1.data(), 0, ref1.size() * sizeof(float));
+        ggml_backend_tensor_get(vd1, got1.data(), 0, got1.size() * sizeof(float));
+        ggml_backend_tensor_get(cd2, ref2.data(), 0, ref2.size() * sizeof(float));
+        ggml_backend_tensor_get(vd2, got2.data(), 0, got2.size() * sizeof(float));
+        check_vectors_close(got0, ref0, GGML_TYPE_F32, "neg_qkv_war_w0_d0");
+        check_vectors_close(got1, ref1, GGML_TYPE_F32, "neg_qkv_war_w0_d1");
+        check_vectors_close(got2, ref2, GGML_TYPE_F32, "neg_qkv_war_w0_d2");
+        std::printf("[PASS] NEG qkv_op_none_w0_war (hits=0)\n");
+    }
+
+    // 3a. Mismatched weight types (Q4_0 + Q8_0 + Q4_0) -> must refuse QKV_MMV
+    {
+        ggml_context_ptr ctx_v(ggml_init(params));
+        ggml_tensor * vw0 = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * vw1 = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_Q8_0, k, m);
+        ggml_tensor * vw2 = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * vx0 = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * m0  = ggml_mul_mat(ctx_v.get(), vw0, vx0);
+        ggml_tensor * m1  = ggml_mul_mat(ctx_v.get(), vw1, vx0);
+        ggml_tensor * m2  = ggml_mul_mat(ctx_v.get(), vw2, vx0);
+        ggml_backend_buffer_ptr vbuf(alloc_ctx(ctx_v.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(vw0, w0_b.data(), 0, w0_b.size());
+        ggml_backend_tensor_set(vw1, wq8_b.data(), 0, wq8_b.size());
+        ggml_backend_tensor_set(vw2, w2_b.data(), 0, w2_b.size());
+        ggml_backend_tensor_set(vx0, x0_f.data(), 0, x0_f.size() * sizeof(float));
+        ggml_cgraph * gf_v = ggml_new_graph(ctx_v.get());
+        ggml_build_forward_expand(gf_v, m0);
+        ggml_build_forward_expand(gf_v, m1);
+        ggml_build_forward_expand(gf_v, m2);
+        probe.clear();
+        GGML_ASSERT(ggml_backend_graph_compute(vk, gf_v) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(probe.count("QKV_MMV") == 0);
+    }
+
+    // 3b. Mismatched src[1] activation vectors -> must refuse QKV_MMV
+    {
+        ggml_context_ptr ctx_v(ggml_init(params));
+        ggml_tensor * vw0 = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * vw1 = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * vw2 = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * vx0 = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * vx1 = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * p0  = ggml_mul_mat(ctx_v.get(), vw0, vx0);
+        ggml_tensor * p1  = ggml_mul_mat(ctx_v.get(), vw1, vx0);
+        ggml_tensor * p2  = ggml_mul_mat(ctx_v.get(), vw2, vx1);
+        ggml_backend_buffer_ptr vbuf(alloc_ctx(ctx_v.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(vw0, w0_b.data(), 0, w0_b.size());
+        ggml_backend_tensor_set(vw1, w1_b.data(), 0, w1_b.size());
+        ggml_backend_tensor_set(vw2, w2_b.data(), 0, w2_b.size());
+        ggml_backend_tensor_set(vx0, x0_f.data(), 0, x0_f.size() * sizeof(float));
+        ggml_backend_tensor_set(vx1, x1_f.data(), 0, x1_f.size() * sizeof(float));
+        ggml_cgraph * gf_v = ggml_new_graph(ctx_v.get());
+        ggml_build_forward_expand(gf_v, p0);
+        ggml_build_forward_expand(gf_v, p1);
+        ggml_build_forward_expand(gf_v, p2);
+        probe.clear();
+        GGML_ASSERT(ggml_backend_graph_compute(vk, gf_v) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(probe.count("QKV_MMV") == 0);
+    }
+
+    // 3c. Non-SwiGLU (GEGLU) split GLU -> must refuse SWIGLU_MMV
+    {
+        ggml_context_ptr ctx_v(ggml_init(params));
+        ggml_tensor * vw0   = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * vw1   = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * vx0   = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * g0    = ggml_mul_mat(ctx_v.get(), vw0, vx0);
+        ggml_tensor * g1    = ggml_mul_mat(ctx_v.get(), vw1, vx0);
+        ggml_tensor * geglu = ggml_geglu_split(ctx_v.get(), g0, g1);
+        ggml_backend_buffer_ptr vbuf(alloc_ctx(ctx_v.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(vw0, w0_b.data(), 0, w0_b.size());
+        ggml_backend_tensor_set(vw1, w1_b.data(), 0, w1_b.size());
+        ggml_backend_tensor_set(vx0, x0_f.data(), 0, x0_f.size() * sizeof(float));
+        ggml_cgraph * gf_v = ggml_new_graph(ctx_v.get());
+        ggml_build_forward_expand(gf_v, geglu);
+        probe.clear();
+        GGML_ASSERT(ggml_backend_graph_compute(vk, gf_v) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(probe.count("QKV_MMV") == 0);
+        GGML_ASSERT(probe.count("SWIGLU_MMV") == 0);
+        std::printf("[PASS] NEG mixed_type + diff_src1 + geglu (hits=0)\n");
+    }
+
+    // 4. Non-contiguous X view (0-byte offset avoids driver alignment assert; nb[0] != sizeof(float) prevents fusion)
+    {
+        ggml_context_ptr ctx_v(ggml_init(params));
+        ggml_tensor * vw0   = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, k, m);
+        ggml_tensor * vw1   = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, k, m);
+        ggml_tensor * vw2   = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, k, m);
+        ggml_tensor * x_2d  = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, 2, k);
+        ggml_tensor * x_col = ggml_view_2d(ctx_v.get(), x_2d, 1, k, x_2d->nb[1], 0);
+        ggml_tensor * vx_nc = ggml_transpose(ctx_v.get(), x_col);
+
+        ggml_tensor * d0 = ggml_mul_mat(ctx_v.get(), vw0, vx_nc);
+        ggml_tensor * d1 = ggml_mul_mat(ctx_v.get(), vw1, vx_nc);
+        ggml_tensor * d2 = ggml_mul_mat(ctx_v.get(), vw2, vx_nc);
+
+        ggml_backend_buffer_ptr vbuf(alloc_ctx(ctx_v.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        auto f0 = make_weight_bytes(GGML_TYPE_F32, k, m, rng);
+        auto f1 = make_weight_bytes(GGML_TYPE_F32, k, m, rng);
+        auto f2 = make_weight_bytes(GGML_TYPE_F32, k, m, rng);
+        auto fx = make_random_floats((size_t) (2 * k), 1.0f, rng);
+        ggml_backend_tensor_set(vw0, f0.data(), 0, f0.size());
+        ggml_backend_tensor_set(vw1, f1.data(), 0, f1.size());
+        ggml_backend_tensor_set(vw2, f2.data(), 0, f2.size());
+        ggml_backend_tensor_set(x_2d, fx.data(), 0, fx.size() * sizeof(float));
+
+        ggml_cgraph * gf_v = ggml_new_graph(ctx_v.get());
+        ggml_build_forward_expand(gf_v, d0);
+        ggml_build_forward_expand(gf_v, d1);
+        ggml_build_forward_expand(gf_v, d2);
+
+        probe.clear();
+        GGML_ASSERT(ggml_backend_graph_compute(vk, gf_v) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(probe.count("QKV_MMV") == 0);
+
+        std::vector<float> out0((size_t) m);
+        ggml_backend_tensor_get(d0, out0.data(), 0, out0.size() * sizeof(float));
+        const float * w0_f = reinterpret_cast<const float *>(f0.data());
+        for (int64_t r = 0; r < m; ++r) {
+            double ref = 0.0;
+            for (int64_t c = 0; c < k; ++c) {
+                ref += (double) w0_f[r * k + c] * (double) fx[(size_t) (2 * c)];
+            }
+            GGML_ASSERT(std::isfinite(out0[(size_t) r]));
+            GGML_ASSERT(std::fabs((double) out0[(size_t) r] - ref) < 1e-2);
+        }
+        std::printf("[PASS] NEG noncontig_x_view (hits=0)\n");
+    }
+
+    // 5. Production ggml_backend_sched + graph_optimize + add_alloc_dep + gallocr parity test
+    {
+        ggml_context_ptr ctx_w(ggml_init(params)), ctx_c(ggml_init(params)), ctx_g(ggml_init(params));
+        ggml_tensor * vw0 = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * vw1 = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_Q4_0, k, m / 2);
+        ggml_tensor * vw2 = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_Q4_0, k, m / 2);
+        ggml_tensor * vwg = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * vwu = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_backend_buffer_ptr vbuf_w(alloc_ctx(ctx_w.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_WEIGHTS));
+
+        ggml_tensor * cw0 = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * cw1 = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_Q4_0, k, m / 2);
+        ggml_tensor * cw2 = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_Q4_0, k, m / 2);
+        ggml_tensor * cwg = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * cwu = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_Q4_0, k, m);
+        ggml_tensor * cx  = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * cd0 = ggml_mul_mat(ctx_c.get(), cw0, cx);
+        ggml_tensor * cd1 = ggml_mul_mat(ctx_c.get(), cw1, cx);
+        ggml_tensor * cd2 = ggml_mul_mat(ctx_c.get(), cw2, cx);
+        ggml_tensor * csw = build_swiglu_subgraph(ctx_c.get(), SW_B2B, cwg, cwu, cx);
+        ggml_backend_buffer_ptr cbuf(alloc_ctx(ctx_c.get(), cpu_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+
+        ggml_backend_tensor_set(vw0, w0_b.data(), 0, w0_b.size());
+        ggml_backend_tensor_set(vw1, w1_b.data(), 0, w1_b.size() / 2);
+        ggml_backend_tensor_set(vw2, w2_b.data(), 0, w2_b.size() / 2);
+        ggml_backend_tensor_set(vwg, w0_b.data(), 0, w0_b.size());
+        ggml_backend_tensor_set(vwu, w1_b.data(), 0, w1_b.size());
+
+        ggml_backend_tensor_set(cw0, w0_b.data(), 0, w0_b.size());
+        ggml_backend_tensor_set(cw1, w1_b.data(), 0, w1_b.size() / 2);
+        ggml_backend_tensor_set(cw2, w2_b.data(), 0, w2_b.size() / 2);
+        ggml_backend_tensor_set(cwg, w0_b.data(), 0, w0_b.size());
+        ggml_backend_tensor_set(cwu, w1_b.data(), 0, w1_b.size());
+        ggml_backend_tensor_set(cx,  x0_f.data(), 0, x0_f.size() * sizeof(float));
+
+        ggml_cgraph * gf_c = ggml_new_graph(ctx_c.get());
+        ggml_build_forward_expand(gf_c, cd0);
+        ggml_build_forward_expand(gf_c, cd1);
+        ggml_build_forward_expand(gf_c, cd2);
+        ggml_build_forward_expand(gf_c, csw);
+        GGML_ASSERT(ggml_backend_graph_compute(cpu, gf_c) == GGML_STATUS_SUCCESS);
+
+        ggml_tensor * x = ggml_new_tensor_2d(ctx_g.get(), GGML_TYPE_F32, k, 1);
+        ggml_backend_buffer_ptr xbuf(alloc_ctx(ctx_g.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(x, x0_f.data(), 0, x0_f.size() * sizeof(float));
+
+        ggml_tensor * d0 = ggml_mul_mat(ctx_g.get(), vw0, x);
+        ggml_tensor * d1 = ggml_mul_mat(ctx_g.get(), vw1, x);
+        ggml_tensor * d2 = ggml_mul_mat(ctx_g.get(), vw2, x);
+        ggml_tensor * sw = build_swiglu_subgraph(ctx_g.get(), SW_B2B, vwg, vwu, x);
+        ggml_set_output(d0);
+        ggml_set_output(d1);
+        ggml_set_output(d2);
+        ggml_set_output(sw);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx_g.get());
+        ggml_build_forward_expand(gf, d0);
+        ggml_build_forward_expand(gf, d1);
+        ggml_build_forward_expand(gf, d2);
+        ggml_build_forward_expand(gf, sw);
+
+        ggml_backend_t sched_backends[2] = { vk, cpu };
+        ggml_backend_buffer_type_t sched_bufts[2] = { vk_buft, cpu_buft };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(sched_backends, sched_bufts, 2, GGML_DEFAULT_GRAPH_SIZE, false, false);
+        GGML_ASSERT(sched != nullptr);
+        ggml_backend_sched_set_tensor_backend(sched, d0, vk);
+        ggml_backend_sched_set_tensor_backend(sched, d1, vk);
+        ggml_backend_sched_set_tensor_backend(sched, d2, vk);
+        ggml_backend_sched_set_tensor_backend(sched, sw, vk);
+        const int n_nodes = ggml_graph_n_nodes(gf);
+        for (int idx = 0; idx < n_nodes; ++idx) {
+            ggml_backend_sched_set_tensor_backend(sched, ggml_graph_node(gf, idx), vk);
+        }
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, gf));
+
+        const char * fqkv_env = std::getenv("GGML_VK_FUSE_QKV_MMV");
+        const char * fsw_env  = std::getenv("GGML_VK_FUSE_SWIGLU_MMV");
+        const bool eq = fqkv_env && fqkv_env[0] != '\0' && std::strcmp(fqkv_env, "0") != 0;
+        const bool es = fsw_env  && fsw_env[0]  != '\0' && std::strcmp(fsw_env,  "0") != 0;
+
+        probe.clear();
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(probe.count("QKV_MMV") == (eq ? 1u : 0u));
+        GGML_ASSERT(probe.count("SWIGLU_MMV") == (es ? 1u : 0u));
+
+        std::vector<float> r0(m), g0(m), r1(m / 2), g1(m / 2), r2(m / 2), g2(m / 2), rsw(m), gsw(m);
+        ggml_backend_tensor_get(cd0, r0.data(),  0, r0.size()  * sizeof(float));
+        ggml_backend_tensor_get(d0,  g0.data(),  0, g0.size()  * sizeof(float));
+        ggml_backend_tensor_get(cd1, r1.data(),  0, r1.size()  * sizeof(float));
+        ggml_backend_tensor_get(d1,  g1.data(),  0, g1.size()  * sizeof(float));
+        ggml_backend_tensor_get(cd2, r2.data(),  0, r2.size()  * sizeof(float));
+        ggml_backend_tensor_get(d2,  g2.data(),  0, g2.size()  * sizeof(float));
+        ggml_backend_tensor_get(csw, rsw.data(), 0, rsw.size() * sizeof(float));
+        ggml_backend_tensor_get(sw,  gsw.data(), 0, gsw.size() * sizeof(float));
+        check_vectors_close(g0,  r0,  GGML_TYPE_Q4_0, "sched_qkv_d0");
+        check_vectors_close(g1,  r1,  GGML_TYPE_Q4_0, "sched_qkv_d1");
+        check_vectors_close(g2,  r2,  GGML_TYPE_Q4_0, "sched_qkv_d2");
+        check_vectors_close(gsw, rsw, GGML_TYPE_Q4_0, "sched_swiglu");
+        ggml_backend_sched_free(sched);
+        std::printf("[PASS] SCHED + graph_optimize + alloc_dep parity (QKV=%llu SWIGLU=%llu)\n",
+            (unsigned long long) probe.count("QKV_MMV"),
+            (unsigned long long) probe.count("SWIGLU_MMV"));
+    }
+}
+
+void run_bench(ggml_backend_t vk, ggml_backend_buffer_type_t vk_buft, const fusion_probe & probe, std::mt19937 & rng) {
+    size_t free_mem = 0, total_mem = 0;
+    ggml_backend_dev_memory(ggml_backend_get_device(vk), &free_mem, &total_mem);
+    const bool compact_vram = (free_mem > 0 && free_mem < (1024ull << 20));
+    std::printf("[INFO] Bench free_mem=%.1f MiB total_mem=%.1f MiB (compact_vram=%d)\n",
+        (double) free_mem / (1024.0 * 1024.0), (double) total_mem / (1024.0 * 1024.0), compact_vram ? 1 : 0);
+
+    struct bench_qkv_cfg {
+        const char * name;
+        ggml_type type;
+        int64_t k, m0, m1, m2;
+    };
+    const bench_qkv_cfg qkv_cfgs_full[] = {
+        { "QKV_Q4_0_4096_1024_1024", GGML_TYPE_Q4_0, 4096, 4096, 1024, 1024 },
+        { "QKV_Q8_0_4096_1024_1024", GGML_TYPE_Q8_0, 4096, 4096, 1024, 1024 },
+        { "QKV_Q4_K_4096_1024_1024", GGML_TYPE_Q4_K, 4096, 4096, 1024, 1024 },
+        { "QKV_F16_4096_1024_1024",  GGML_TYPE_F16,  4096, 4096, 1024, 1024 },
+    };
+    const bench_qkv_cfg qkv_cfgs_compact[] = {
+        { "QKV_Q4_0_2048_512_512", GGML_TYPE_Q4_0, 2048, 2048, 512, 512 },
+        { "QKV_Q8_0_2048_512_512", GGML_TYPE_Q8_0, 2048, 2048, 512, 512 },
+        { "QKV_Q4_K_2048_512_512", GGML_TYPE_Q4_K, 2048, 2048, 512, 512 },
+        { "QKV_F16_2048_512_512",  GGML_TYPE_F16,  2048, 2048, 512, 512 },
+    };
+    const auto & qkv_cfgs = compact_vram ? qkv_cfgs_compact : qkv_cfgs_full;
+    ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+    const int warmup = 20;
+    const int n_batches = 5;
+    const int batch_iters = 40;
+
+    for (const auto & c : qkv_cfgs) {
+        ggml_context_ptr ctx(ggml_init(params));
+        ggml_tensor * w0 = ggml_new_tensor_2d(ctx.get(), c.type, c.k, c.m0);
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx.get(), c.type, c.k, c.m1);
+        ggml_tensor * w2 = ggml_new_tensor_2d(ctx.get(), c.type, c.k, c.m2);
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, c.k, 1);
+        ggml_backend_buffer_ptr wbuf(alloc_ctx(ctx.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_WEIGHTS));
+        auto b0 = make_weight_bytes(c.type, c.k, c.m0, rng);
+        auto b1 = make_weight_bytes(c.type, c.k, c.m1, rng);
+        auto b2 = make_weight_bytes(c.type, c.k, c.m2, rng);
+        auto bx = make_random_floats((size_t) c.k, 1.0f, rng);
+        ggml_backend_tensor_set(w0, b0.data(), 0, b0.size());
+        ggml_backend_tensor_set(w1, b1.data(), 0, b1.size());
+        ggml_backend_tensor_set(w2, b2.data(), 0, b2.size());
+        ggml_backend_tensor_set(x,  bx.data(), 0, bx.size() * sizeof(float));
+
+        ggml_context_ptr gctx(ggml_init(params));
+        ggml_tensor * d0 = ggml_mul_mat(gctx.get(), w0, x);
+        ggml_tensor * d1 = ggml_mul_mat(gctx.get(), w1, x);
+        ggml_tensor * d2 = ggml_mul_mat(gctx.get(), w2, x);
+        ggml_backend_buffer_ptr obuf(alloc_ctx(gctx.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_cgraph * gf = ggml_new_graph(gctx.get());
+        ggml_build_forward_expand(gf, d0);
+        ggml_build_forward_expand(gf, d1);
+        ggml_build_forward_expand(gf, d2);
+
+        for (int i = 0; i < warmup; ++i) {
+            GGML_ASSERT(ggml_backend_graph_compute(vk, gf) == GGML_STATUS_SUCCESS);
+        }
+        probe.clear();
+        std::vector<double> samples;
+        for (int b = 0; b < n_batches; ++b) {
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < batch_iters; ++i) {
+                GGML_ASSERT(ggml_backend_graph_compute(vk, gf) == GGML_STATUS_SUCCESS);
+            }
+            ggml_backend_synchronize(vk);
+            auto t1 = std::chrono::steady_clock::now();
+            double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / batch_iters;
+            samples.push_back(us);
+        }
+        std::sort(samples.begin(), samples.end());
+        std::printf("BENCH %-28s median_us=%.2f QKV_hits=%llu\n",
+            c.name, samples[samples.size() / 2], (unsigned long long) probe.count("QKV_MMV"));
+    }
+
+    struct bench_sw_cfg {
+        const char * name;
+        ggml_type type;
+        int64_t k, m;
+    };
+    const bench_sw_cfg sw_cfgs_full[] = {
+        { "SWIGLU_Q4_0_4096_11008", GGML_TYPE_Q4_0, 4096, 11008 },
+        { "SWIGLU_Q8_0_4096_11008", GGML_TYPE_Q8_0, 4096, 11008 },
+        { "SWIGLU_Q4_K_4096_11008", GGML_TYPE_Q4_K, 4096, 11008 },
+        { "SWIGLU_F16_2048_6144",   GGML_TYPE_F16,  2048,  6144 },
+    };
+    const bench_sw_cfg sw_cfgs_compact[] = {
+        { "SWIGLU_Q4_0_2048_4096", GGML_TYPE_Q4_0, 2048, 4096 },
+        { "SWIGLU_Q8_0_2048_4096", GGML_TYPE_Q8_0, 2048, 4096 },
+        { "SWIGLU_Q4_K_2048_4096", GGML_TYPE_Q4_K, 2048, 4096 },
+        { "SWIGLU_F16_2048_4096",  GGML_TYPE_F16,  2048, 4096 },
+    };
+    const auto & sw_cfgs = compact_vram ? sw_cfgs_compact : sw_cfgs_full;
+    for (const auto & c : sw_cfgs) {
+        ggml_context_ptr ctx(ggml_init(params));
+        ggml_tensor * wg = ggml_new_tensor_2d(ctx.get(), c.type, c.k, c.m);
+        ggml_tensor * wu = ggml_new_tensor_2d(ctx.get(), c.type, c.k, c.m);
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, c.k, 1);
+        ggml_backend_buffer_ptr wbuf(alloc_ctx(ctx.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_WEIGHTS));
+        auto bg = make_weight_bytes(c.type, c.k, c.m, rng);
+        auto bu = make_weight_bytes(c.type, c.k, c.m, rng);
+        auto bx = make_random_floats((size_t) c.k, 1.0f, rng);
+        ggml_backend_tensor_set(wg, bg.data(), 0, bg.size());
+        ggml_backend_tensor_set(wu, bu.data(), 0, bu.size());
+        ggml_backend_tensor_set(x,  bx.data(), 0, bx.size() * sizeof(float));
+
+        ggml_context_ptr gctx(ggml_init(params));
+        ggml_tensor * out = build_swiglu_subgraph(gctx.get(), SW_B1_GLU_GU, wg, wu, x);
+        ggml_backend_buffer_ptr obuf(alloc_ctx(gctx.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_cgraph * gf = ggml_new_graph(gctx.get());
+        ggml_build_forward_expand(gf, out);
+
+        for (int i = 0; i < warmup; ++i) {
+            GGML_ASSERT(ggml_backend_graph_compute(vk, gf) == GGML_STATUS_SUCCESS);
+        }
+        probe.clear();
+        std::vector<double> samples;
+        for (int b = 0; b < n_batches; ++b) {
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < batch_iters; ++i) {
+                GGML_ASSERT(ggml_backend_graph_compute(vk, gf) == GGML_STATUS_SUCCESS);
+            }
+            ggml_backend_synchronize(vk);
+            auto t1 = std::chrono::steady_clock::now();
+            double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / batch_iters;
+            samples.push_back(us);
+        }
+        std::sort(samples.begin(), samples.end());
+        std::printf("BENCH %-28s median_us=%.2f SWIGLU_hits=%llu\n",
+            c.name, samples[samples.size() / 2], (unsigned long long) probe.count("SWIGLU_MMV"));
+    }
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+
+    std::string dev_name = "Vulkan0";
+    std::string mode = "all";
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
+            std::string arg = argv[++i];
+            if (arg.rfind("Vulkan", 0) == 0) {
+                dev_name = arg;
+            } else {
+                dev_name = "Vulkan" + arg;
+            }
+        } else if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+            mode = argv[++i];
+        } else if (std::strcmp(argv[i], "--bench") == 0) {
+            mode = "bench";
+        } else if (std::strcmp(argv[i], "--parity") == 0) {
+            mode = "parity";
+        } else if (argv[i][0] != '-') {
+            dev_name = argv[i];
+        }
+    }
+
+    // Default to enabled when running this test standalone unless caller explicitly set 0/1.
+    if (std::getenv("GGML_VK_FUSE_QKV_MMV") == nullptr) {
+        setenv("GGML_VK_FUSE_QKV_MMV", "1", 0);
+    }
+    if (std::getenv("GGML_VK_FUSE_SWIGLU_MMV") == nullptr) {
+        setenv("GGML_VK_FUSE_SWIGLU_MMV", "1", 0);
+    }
+    const char * env_qkv = std::getenv("GGML_VK_FUSE_QKV_MMV");
+    const char * env_sw  = std::getenv("GGML_VK_FUSE_SWIGLU_MMV");
+    const bool expect_qkv_fused    = env_qkv && env_qkv[0] != '\0' && std::strcmp(env_qkv, "0") != 0;
+    const bool expect_swiglu_fused = env_sw  && env_sw[0]  != '\0' && std::strcmp(env_sw,  "0") != 0;
+
+    ggml_backend_load_all();
+    ggml_backend_ptr vk(ggml_backend_init_by_name(dev_name.c_str(), nullptr));
+    if (!vk) {
+        std::printf("[SKIP] %s not found\n", dev_name.c_str());
+        return 0;
+    }
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    GGML_ASSERT(cpu);
+
+    ggml_backend_dev_t vk_dev = ggml_backend_get_device(vk.get());
+    fusion_probe probe(vk_dev);
+    ggml_backend_buffer_type_t vk_buft  = ggml_backend_get_default_buffer_type(vk.get());
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_get_default_buffer_type(cpu.get());
+
+    std::printf("Testing QKV+SwiGLU decode fusion on %s (%s) [qkv_env=%d swiglu_env=%d mode=%s]\n",
+        ggml_backend_dev_name(vk_dev), ggml_backend_dev_description(vk_dev),
+        expect_qkv_fused ? 1 : 0, expect_swiglu_fused ? 1 : 0, mode.c_str());
+
+    std::mt19937 rng(20261214u);
+
+    if (mode == "all" || mode == "parity") {
+        // Part A: QKV symmetric, asymmetric GQA, and odd-tail shapes across AoS + SoA layouts
+        for (ggml_type wt : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+            std::string tname = ggml_type_name(wt);
+            run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, wt, GGML_BACKEND_BUFFER_USAGE_ANY,
+                         512, 512, 128, 128, rng, (tname + "_gqa_512").c_str());
+            run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, wt, GGML_BACKEND_BUFFER_USAGE_ANY,
+                         512, 513, 129, 65, rng, (tname + "_odd_513_129_65").c_str());
+            run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, wt, GGML_BACKEND_BUFFER_USAGE_ANY,
+                         256, 17, 3, 1, rng, (tname + "_odd_17_3_1").c_str());
+        }
+        // SoA weight buffers (Q4_0_SB8, Q8_0_SB8, Q6_K_SB8 when eligible)
+        for (ggml_type wt : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K }) {
+            std::string tname = std::string(ggml_type_name(wt)) + "_weights";
+            run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, wt, GGML_BACKEND_BUFFER_USAGE_WEIGHTS,
+                         1024, 256, 64, 64, rng, (tname + "_sb8_1024").c_str());
+        }
+        // Short-K coverage (K=32 for Q4_0/Q8_0, K=20 for F32/F16)
+        run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, GGML_TYPE_Q4_0, GGML_BACKEND_BUFFER_USAGE_ANY,
+                     32, 33, 19, 7, rng, "q4_0_shortk32");
+        run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, GGML_TYPE_Q8_0, GGML_BACKEND_BUFFER_USAGE_ANY,
+                     32, 33, 19, 7, rng, "q8_0_shortk32");
+        run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, GGML_TYPE_F32, GGML_BACKEND_BUFFER_USAGE_ANY,
+                     20, 19, 11, 5, rng, "f32_shortk20");
+        run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, GGML_TYPE_F16, GGML_BACKEND_BUFFER_USAGE_ANY,
+                     20, 19, 11, 5, rng, "f16_shortk20");
+
+        // Part B: SwiGLU B1/B2a/B2b + operand order permutations across all types
+        for (ggml_type wt : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+            std::string tname = ggml_type_name(wt);
+            run_swiglu_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_swiglu_fused, SW_B1_GLU_GU, wt,
+                            GGML_BACKEND_BUFFER_USAGE_ANY, 512, 512, rng, (tname + "_b1_gu_512").c_str());
+            run_swiglu_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_swiglu_fused, SW_B1_GLU_UG, wt,
+                            GGML_BACKEND_BUFFER_USAGE_ANY, 512, 513, rng, (tname + "_b1_ug_513").c_str());
+            run_swiglu_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_swiglu_fused, SW_B2A_GU, wt,
+                            GGML_BACKEND_BUFFER_USAGE_ANY, 512, 513, rng, (tname + "_b2a_gu_513").c_str());
+            run_swiglu_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_swiglu_fused, SW_B2A_UG, wt,
+                            GGML_BACKEND_BUFFER_USAGE_ANY, 512, 257, rng, (tname + "_b2a_ug_257").c_str());
+            run_swiglu_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_swiglu_fused, SW_B2B, wt,
+                            GGML_BACKEND_BUFFER_USAGE_ANY, 512, 513, rng, (tname + "_b2b_513").c_str());
+        }
+        // SoA SB8 SwiGLU tests
+        for (ggml_type wt : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K }) {
+            std::string tname = std::string(ggml_type_name(wt)) + "_weights";
+            run_swiglu_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_swiglu_fused, SW_B1_GLU_GU, wt,
+                            GGML_BACKEND_BUFFER_USAGE_WEIGHTS, 1024, 256, rng, (tname + "_sb8_b1_1024").c_str());
+            run_swiglu_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_swiglu_fused, SW_B2B, wt,
+                            GGML_BACKEND_BUFFER_USAGE_WEIGHTS, 1024, 256, rng, (tname + "_sb8_b2b_1024").c_str());
+        }
+
+        run_negative_safety_tests(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, rng);
+        std::printf("ALL VK FUSION PARITY & SAFETY TESTS PASSED\n");
+    }
+
+    if (mode == "all" || mode == "bench") {
+        run_bench(vk.get(), vk_buft, probe, rng);
+    }
+
+    return 0;
+}

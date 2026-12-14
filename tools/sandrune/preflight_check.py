@@ -40,6 +40,7 @@ PY_FILES = [
     REPO / "tools/sandrune/verify_batch3.py",
     REPO / "tools/sandrune/verify_gdn_chunk16.py",
     REPO / "tools/sandrune/verify_agx_pipeline.py",
+    REPO / "tools/sandrune/verify_vk_fusion.py",
     REPO / "tools/sandrune/preflight_check.py",
 ]
 PUBLIC_DOCS = [
@@ -138,6 +139,7 @@ def check_formal(errors: list[str], skip_formal: bool) -> int | None:
         "tools/sandrune/verify_batch3.py",
         "tools/sandrune/verify_gdn_chunk16.py",
         "tools/sandrune/verify_agx_pipeline.py",
+        "tools/sandrune/verify_vk_fusion.py",
     ):
         extra = REPO / extra_rel
         if shutil.which("uv"):

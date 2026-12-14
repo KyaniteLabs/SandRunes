@@ -764,6 +764,31 @@ static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {
     GGML_TYPE_IQ4_NL,
 };
 
+enum fused_mmv_mode {
+    FUSED_MMV_NONE = 0,
+    FUSED_MMV_QKV,
+    FUSED_MMV_SWIGLU,
+};
+
+enum fused_mmv_kind {
+    FUSED_MMV_KIND_QKV = 0,
+    FUSED_MMV_KIND_SWIGLU = 1,
+    FUSED_MMV_KIND_COUNT = 2,
+};
+
+enum fused_mmv_layout {
+    FUSED_MMV_LAYOUT_F32 = 0,
+    FUSED_MMV_LAYOUT_F16 = 1,
+    FUSED_MMV_LAYOUT_Q4_0 = 2,
+    FUSED_MMV_LAYOUT_Q4_0_SB8 = 3,
+    FUSED_MMV_LAYOUT_Q8_0 = 4,
+    FUSED_MMV_LAYOUT_Q8_0_SB8 = 5,
+    FUSED_MMV_LAYOUT_Q4_K = 6,
+    FUSED_MMV_LAYOUT_Q6_K = 7,
+    FUSED_MMV_LAYOUT_Q6_K_SB8 = 8,
+    FUSED_MMV_LAYOUT_COUNT = 9,
+};
+
 class vk_memory_logger;
 
 struct vk_device_struct {
@@ -1016,6 +1041,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_mxfp4_sb16_q8_1_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_mxfp4_sb16_id_q8_1_f32[DMMV_WG_SIZE_COUNT];
 
+    vk_pipeline pipeline_mul_mat_vec_fused_f32[FUSED_MMV_KIND_COUNT][DMMV_WG_SIZE_COUNT][FUSED_MMV_LAYOUT_COUNT];
+    vk_pipeline pipeline_mul_mat_vec_fused_q8_1[FUSED_MMV_KIND_COUNT][DMMV_WG_SIZE_COUNT][FUSED_MMV_LAYOUT_COUNT];
+
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
     vk_pipeline pipeline_get_rows[GGML_TYPE_COUNT];
@@ -1242,6 +1270,8 @@ struct vk_device_struct {
     bool disable_fwht_mul_fusion;
     bool disable_fwht_vec;
     bool disable_fwht_scale_fusion;
+    bool fuse_qkv_mmv = false;
+    bool fuse_swiglu_mmv = false;
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
@@ -1570,6 +1600,9 @@ struct ggml_backend_vk_context {
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     fwht_scale_mode fused_fwht_scale_mode {FWHT_SCALE_NONE};
     const ggml_tensor * fused_fwht_scale_tensor {nullptr};
+    fused_mmv_mode fused_mul_mat_vec_mode {FUSED_MMV_NONE};
+    int fused_mmv_gate_idx {};
+    int fused_mmv_up_idx {};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
