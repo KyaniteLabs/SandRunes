@@ -226,10 +226,12 @@ void main() {
             const uint c_o = sg * TN;
             coopmat<float, SG, C, TN, MACC> ks = coopmat<float, SG, C, TN, MACC>(0.0);
             [[unroll]] for (uint kk = 0u; kk < D; kk += KT) {
-                coopmat<float16_t, SG, C, KT, MUA> kh, kl;
+                coopmat<float16_t, SG, C, KT, MUA> kh;
+                coopmat<float16_t, SG, C, KT, MUA> kl;
                 coopMatLoad(kh, sh_kh, kk, LDP, ROW);
                 coopMatLoad(kl, sh_kl, kk, LDP, ROW);
-                coopmat<float16_t, SG, KT, TN, MUB> sbh, sbl;
+                coopmat<float16_t, SG, KT, TN, MUB> sbh;
+                coopmat<float16_t, SG, KT, TN, MUB> sbl;
                 coopMatLoad(sbh, sh_sh, c_o * LDP + kk, LDP, COL);
                 coopMatLoad(sbl, sh_sl, c_o * LDP + kk, LDP, COL);
                 PRODUCT(ks, kh, kl, sbh, sbl);
@@ -247,10 +249,12 @@ void main() {
             const uint c_o = (sg - 2u) * TN;
             coopmat<float, SG, C, TN, MACC> qs = coopmat<float, SG, C, TN, MACC>(0.0);
             [[unroll]] for (uint kk = 0u; kk < D; kk += KT) {
-                coopmat<float16_t, SG, C, KT, MUA> qh, ql;
+                coopmat<float16_t, SG, C, KT, MUA> qh;
+                coopmat<float16_t, SG, C, KT, MUA> ql;
                 coopMatLoad(qh, sh_qh, kk, LDP, ROW);
                 coopMatLoad(ql, sh_ql, kk, LDP, ROW);
-                coopmat<float16_t, SG, KT, TN, MUB> sbh, sbl;
+                coopmat<float16_t, SG, KT, TN, MUB> sbh;
+                coopmat<float16_t, SG, KT, TN, MUB> sbl;
                 coopMatLoad(sbh, sh_sh, c_o * LDP + kk, LDP, COL);
                 coopMatLoad(sbl, sh_sl, c_o * LDP + kk, LDP, COL);
                 PRODUCT(qs, qh, ql, sbh, sbl);
@@ -269,7 +273,8 @@ void main() {
             coopmat<float, SG, C, C, MACC> gp = coopmat<float, SG, C, C, MACC>(0.0);
             [[unroll]] for (uint gk = 0u; gk < 4u; ++gk) {
                 const uint kk = kk_start + gk * KT;
-                coopmat<float16_t, SG, C, KT, MUA> ah, al;
+                coopmat<float16_t, SG, C, KT, MUA> ah;
+                coopmat<float16_t, SG, C, KT, MUA> al;
                 if (is_pmat) {
                     coopMatLoad(ah, sh_qh, kk, LDP, ROW);
                     coopMatLoad(al, sh_ql, kk, LDP, ROW);
@@ -277,7 +282,8 @@ void main() {
                     coopMatLoad(ah, sh_kh, kk, LDP, ROW);
                     coopMatLoad(al, sh_kl, kk, LDP, ROW);
                 }
-                coopmat<float16_t, SG, KT, C, MUB> kth, ktl;
+                coopmat<float16_t, SG, KT, C, MUB> kth;
+                coopmat<float16_t, SG, KT, C, MUB> ktl;
                 coopMatLoad(kth, sh_kh, kk, LDP, COL);
                 coopMatLoad(ktl, sh_kl, kk, LDP, COL);
                 PRODUCT(gp, ah, al, kth, ktl);
@@ -351,10 +357,12 @@ void main() {
             const uint c_o = (sg - 2u) * TN;
             coopmat<float, SG, C, TN, MACC> O;
             coopMatLoad(O, sh_stage_f32, sg * 256u, TN, ROW);
-            coopmat<float16_t, SG, C, C, MUA> ph, pl;
+            coopmat<float16_t, SG, C, C, MUA> ph;
+            coopmat<float16_t, SG, C, C, MUA> pl;
             coopMatLoad(ph, sh_ph, 0u, C, ROW);
             coopMatLoad(pl, sh_pl, 0u, C, ROW);
-            coopmat<float16_t, SG, C, TN, MUB> soh, sol;
+            coopmat<float16_t, SG, C, TN, MUB> soh;
+            coopmat<float16_t, SG, C, TN, MUB> sol;
             coopMatLoad(soh, sh_sh, c_o, V, ROW);
             coopMatLoad(sol, sh_sl, c_o, V, ROW);
             PRODUCT(O, ph, pl, soh, sol);
@@ -372,11 +380,13 @@ void main() {
         }
 
         const float cdecay = exp(sh_prefix[valid - 1u]);
-        coopmat<float16_t, SG, TM, C, MUA> kth, ktl;
+        coopmat<float16_t, SG, TM, C, MUA> kth;
+        coopmat<float16_t, SG, TM, C, MUA> ktl;
         coopMatLoad(kth, sh_kh, r_base, LDP, COL);
         coopMatLoad(ktl, sh_kl, r_base, LDP, COL);
         [[unroll]] for (uint c = 0u; c < VT; ++c) {
-            coopmat<float16_t, SG, C, TN, MUB> dh, dl;
+            coopmat<float16_t, SG, C, TN, MUB> dh;
+            coopmat<float16_t, SG, C, TN, MUB> dl;
             coopMatLoad(dh, sh_sh, C * V + c * TN, V, ROW);
             coopMatLoad(dl, sh_sl, C * V + c * TN, V, ROW);
             state[c] *= cdecay;

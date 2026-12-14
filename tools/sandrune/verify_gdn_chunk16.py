@@ -388,6 +388,18 @@ def verify_shader_hygiene(sh_src: str, gen_src: str) -> None:
     require("layout(constant_id = 0) const uint SPEC_WGS = WGS;" in sh_src, "Missing SPEC_WGS spec constant")
     require("#ifdef GDN_REPLAY" in sh_src, "Missing GDN_REPLAY support")
 
+    # glslang 14.0 (Ubuntu 24.04 shaderc 2023.8) drops MatrixUseB on the 2nd declarator of
+    # comma-separated coopmat declarations, emitting invalid SPIR-V.
+    for m_cm in re.finditer(r"(?:^|[;{}])\s*coopmat\s*<[^>]+>\s+([^;{}]+);", sh_code):
+        depth = 0
+        for ch in m_cm.group(1):
+            if ch in "([<":
+                depth += 1
+            elif ch in ")]>":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                require(False, f"Multi-declarator coopmat triggers glslang 14 UseB bug: {m_cm.group(0).strip()!r}")
+
     # Verify shader shared declarations equal exact 47360 bytes
     sh_bytes = (
         (2 * defs["C"] * defs["LDP"] * 2)  # sh_kh, sh_kl
@@ -1629,6 +1641,9 @@ def proof_6_shader_hygiene_and_mutations() -> None:
         ("re-introduced subgroupBroadcast", "subgroupShuffle(acc, valid - 1u)", "subgroupBroadcast(acc, valid - 1u)"),
         ("removed 0xFFFFE000u bitmask", "0xFFFFE000u", "0xFFFF0000u"),
         ("removed precise qualifier in SPLIT16", "precise float rem_ = x_ - hf_;", "float rem_ = x_ - hf_;"),
+        ("comma-separated MUB coopmat declarator",
+         "coopmat<float16_t, SG, KT, TN, MUB> sbh;\n                coopmat<float16_t, SG, KT, TN, MUB> sbl;",
+         "coopmat<float16_t, SG, KT, TN, MUB> sbh, sbl;"),
     ]
     for desc, old_s, new_s in sh_muts:
         require(old_s in sh_src, f"Expected pattern for shader mutation: {desc}")
