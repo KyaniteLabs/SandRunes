@@ -56,7 +56,6 @@ from tools.sandrune.verify_spirv.spv_parser import SpvModule, parse_spirv_bytes 
 SHMEM_CAP_BYTES = 32768
 SHADER_DIR = REPO / "ggml/src/ggml-vulkan/vulkan-shaders"
 DEFAULT_CACHE_DIR = Path(os.environ.get("TMPDIR", "/tmp")) / "sandrune-verify-spirv-cache"
-FALLBACK_TOOL_BIN = Path("/tmp/srverify.xEF392Gf/usr/bin")
 
 # ggml_type enum IDs matching ggml/include/ggml.h and ggml_type_ids.glsl
 GGML_TYPES: dict[str, int] = {
@@ -132,16 +131,20 @@ def expect_runtime_error(fn: Callable[[], None], desc: str) -> None:
 # ---------------------------------------------------------------------------
 
 def _find_tool(name: str) -> str:
-    fb = FALLBACK_TOOL_BIN / name
-    if fb.is_file() and os.access(fb, os.X_OK):
-        return str(fb)
+    env_dir = os.environ.get("SANDRUNE_SPIRV_BIN_DIR")
+    if env_dir:
+        cand = Path(env_dir) / name
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
     found = shutil.which(name)
     if found:
         return found
     usr_bin = Path("/usr/bin") / name
     if usr_bin.is_file() and os.access(usr_bin, os.X_OK):
         return str(usr_bin)
-    raise RuntimeError(f"Required SPIR-V tool {name!r} not found in {FALLBACK_TOOL_BIN}, PATH, or /usr/bin")
+    raise RuntimeError(
+        f"Required SPIR-V tool {name!r} not found in SANDRUNE_SPIRV_BIN_DIR, PATH, or /usr/bin"
+    )
 
 
 def _run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -2035,7 +2038,7 @@ def _extract_spv_cfg_and_trace(
     a_bank_elems = (bd_shmem["buf_a"] // 4) // 2
     b_bank_elems = (bd_shmem["buf_b_rm"] // 2) // 2
 
-    def eval_spv_loop_banks(init_read_bank: int) -> tuple[int, int, int, int]:
+    def eval_spv_loop_banks(init_read_bank: int) -> tuple[int, int, int, int, int]:
         """Symbolically evaluate bank index of buf_a/buf_b_rm store & load directly from SPIR-V SSA."""
         var_state: dict[int, Any] = {}
         ssa_val: dict[int, Any] = dict(const_vals)
@@ -2131,21 +2134,32 @@ def _extract_spv_cfg_and_trace(
                 "Failed to resolve SPIR-V bank indices for Exp B stores/loads")
         require(len(set(store_a_banks)) == 1 and len(set(store_b_banks)) == 1, "Inconsistent write banks in Exp B")
         require(len(set(load_a_banks)) == 1 and len(set(load_b_banks)) == 1, "Inconsistent read banks in Exp B")
-        return store_a_banks[0], store_b_banks[0], load_a_banks[0], load_b_banks[0]
+        next_read_bank = var_state.get(read_bank_var)
+        require(isinstance(next_read_bank, int), "Failed to resolve next_read_bank in Exp B")
+        return store_a_banks[0], store_b_banks[0], load_a_banks[0], load_b_banks[0], next_read_bank  # type: ignore[return-value]
 
-    sb_a0, sb_b0, lb_a0, lb_b0 = eval_spv_loop_banks(0)
-    sb_a1, sb_b1, lb_a1, lb_b1 = eval_spv_loop_banks(1)
+    sb_a0, sb_b0, lb_a0, lb_b0, nb0 = eval_spv_loop_banks(0)
+    sb_a1, sb_b1, lb_a1, lb_b1, nb1 = eval_spv_loop_banks(1)
     # Z3 check on extracted SPIR-V bank mappings
     s_bank = z3.Solver()
     w_expr = z3.If(sym_read_bank == 0, sb_a0, sb_a1)
     r_expr = z3.If(sym_read_bank == 0, lb_a0, lb_a1)
     wb_expr = z3.If(sym_read_bank == 0, sb_b0, sb_b1)
     rb_expr = z3.If(sym_read_bank == 0, lb_b0, lb_b1)
+    next_r_expr = z3.If(sym_read_bank == 0, nb0, nb1)
     s_bank.add(z3.Or(sym_read_bank == 0, sym_read_bank == 1))
-    s_bank.add(z3.Or(w_expr == r_expr, wb_expr == rb_expr, w_expr != 1 - sym_read_bank, r_expr != sym_read_bank))
+    s_bank.add(
+        z3.Or(
+            w_expr == r_expr,
+            wb_expr == rb_expr,
+            w_expr != 1 - sym_read_bank,
+            r_expr != sym_read_bank,
+            next_r_expr != 1 - sym_read_bank,
+        )
+    )
     require(
         s_bank.check() == z3.unsat,
-        f"SPIR-V bank XOR broken: read=0 -> (w={sb_a0}, r={lb_a0}), read=1 -> (w={sb_a1}, r={lb_a1})",
+        f"SPIR-V bank XOR broken: read=0 -> (w={sb_a0}, r={lb_a0}, next={nb0}), read=1 -> (w={sb_a1}, r={lb_a1}, next={nb1})",
     )
 
     # Build KernelTrace directly from extracted prologue + 2 K-loop iterations + epilogue
@@ -2697,9 +2711,11 @@ def run_negative_mutation_tests(mm_src: str, funcs_src: str, cpp_src: str) -> No
     f16_defs = _f16acc_defines({"DATA_A_F16": "1", "LOAD_VEC_A": "8"})
 
     def _apply_sub(src: str, old: str, new: str, desc: str) -> str:
-        require(old in src, f"Mutation target not found for '{desc}': {old!r}")
+        if old not in src:
+            raise LookupError(f"Mutation target not found for '{desc}': {old!r}")
         out = src.replace(old, new, 1)
-        require(out != src, f"Mutation became a no-op: {desc}")
+        if out == src:
+            raise LookupError(f"Mutation became a no-op: {desc}")
         return out
 
     # --- P1-1 Real SPIR-V Barrier & Bank-XOR Mutations ---
@@ -2767,6 +2783,22 @@ def run_negative_mutation_tests(mm_src: str, funcs_src: str, cpp_src: str) -> No
         res = event_verifier.verify_trace(trace)
         require(res.verdict == "proved", f"Bank collision caught: {res.issues}")
 
+    def _mut_drop_read_bank_swap() -> None:
+        m_mm = _apply_sub(
+            mm_src,
+            "                barrier();\n                read_bank = write_bank;",
+            "                barrier();",
+            "drop Exp B read_bank = write_bank; swap",
+        )
+        _, _, mod, sha = compile_mul_mm_spv(
+            m_mm, funcs_src, f16_defs,
+            {0: 512, 1: 128, 2: 128, 3: 32, 4: 32, 5: 32, 6: 2, 7: 8, 8: 8, 9: 8, 10: 32, 11: 1, 12: 0, 13: 0, 18: 0, 19: 1},
+            optimize_spec=True,
+        )
+        trace, _ = _extract_spv_cfg_and_trace(mod, sha, mode="exp_b")
+        res = event_verifier.verify_trace(trace)
+        require(res.verdict == "proved", f"Missing read_bank swap caught: {res.issues}")
+
     # --- P1-2 Prefetch Loader Mutations ---
     def _mut_relax_loadc_b_lt_bn() -> None:
         m_mm = _apply_sub(
@@ -2812,8 +2844,8 @@ def run_negative_mutation_tests(mm_src: str, funcs_src: str, cpp_src: str) -> No
     def _mut_mxfp4_sb16_pingpong_leak() -> None:
         m_mm = _apply_sub(
             mm_src,
-            "    (MmTypeA != GGML_TYPE_NVFP4) &&\n    (MmTypeA != GGML_TYPE_MXFP4_SB16);",
-            "    (MmTypeA != GGML_TYPE_NVFP4);",
+            "    (MmTypeA != GGML_TYPE_MXFP4) && (MmTypeA != GGML_TYPE_NVFP4) &&\n    (MmTypeA != GGML_TYPE_MXFP4_SB16);",
+            "    (MmTypeA != GGML_TYPE_MXFP4) && (MmTypeA != GGML_TYPE_NVFP4);",
             "remove MXFP4_SB16 exclusion in AGX_PINGPONG_TYPE_ALLOWED",
         )
         prove_shmem_and_shader_matrix(m_mm, funcs_src)
@@ -2913,6 +2945,7 @@ def run_negative_mutation_tests(mm_src: str, funcs_src: str, cpp_src: str) -> No
         ("P1-1: Drop Exp A tail barrier (real SPIR-V)", _mut_drop_exp_a_tail_barrier),
         ("P1-1: Drop Exp B tail barrier (real SPIR-V)", _mut_drop_exp_b_tail_barrier),
         ("P1-1: Break Exp B bank XOR stage^1 -> stage (real SPIR-V)", _mut_break_bank_xor),
+        ("P2-A: Drop Exp B read_bank = write_bank swap (real SPIR-V)", _mut_drop_read_bank_swap),
         ("P1-2: Relax loadc_b < BN prefetch guard (AST->Z3)", _mut_relax_loadc_b_lt_bn),
         ("P1-2: Relax block + BK < end_k prefetch guard (AST->Z3)", _mut_relax_block_bk_lt_endk),
         ("P1-2: Relax loadc_b + l < BN remaining guard (AST->Z3)", _mut_relax_rem_col_guard),
