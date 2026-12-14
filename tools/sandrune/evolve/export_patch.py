@@ -4,9 +4,25 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import math
+import re
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+
+def _require_anchor(cond: bool, msg: str) -> None:
+    if not cond:
+        raise RuntimeError(msg)
+
+
+def _replace_exact(src: str, old: str, new: str, expected_count: int, label: str) -> str:
+    actual = src.count(old)
+    if actual != expected_count:
+        raise RuntimeError(
+            f"Expected {expected_count} match(es) for {label}, found {actual}"
+        )
+    return src.replace(old, new)
 
 from .device_profiles import get_device_profile
 from .kernel_space import KernelGenome, baseline_genome
@@ -42,6 +58,120 @@ def _unified_diff(rel_path: str, old_text: str, new_text: str) -> str:
     return "".join(lines)
 
 
+def _strict_finite_float(val: Any) -> Optional[float]:
+    if type(val) not in (int, float):
+        return None
+    fval = float(val)
+    if not math.isfinite(fval):
+        return None
+    return fval
+
+
+_FORBIDDEN_EVAL_SOURCE_SUBSTRS = (
+    "replay",
+    "unit_test",
+    "unittest",
+    "self_test",
+    "selftest",
+    "mock",
+    "stub",
+    "fake",
+    "dry_run",
+    "dryrun",
+    "synthetic",
+    "simulated",
+    "simulator",
+)
+_FORBIDDEN_EVAL_SOURCE_TOKENS = frozenset({
+    "test",
+    "tests",
+    "testing",
+    "sim",
+    "mock",
+    "stub",
+    "fake",
+    "replay",
+    "unittest",
+    "selftest",
+    "synthetic",
+    "dry",
+})
+
+
+def _is_valid_hardware_eval_source(eval_source: Any) -> bool:
+    if not isinstance(eval_source, str) or not eval_source or not eval_source.isascii():
+        return False
+    if eval_source != eval_source.strip():
+        return False
+    if any(ch.isspace() or ord(ch) < 32 for ch in eval_source):
+        return False
+    if not eval_source.startswith(("remote_ssh:", "hardware:")):
+        return False
+    _, suffix = eval_source.split(":", 1)
+    if not suffix or suffix != suffix.strip():
+        return False
+    low_src = eval_source.lower()
+    if any(tok in low_src for tok in _FORBIDDEN_EVAL_SOURCE_SUBSTRS):
+        return False
+    tokens = [t for t in re.split(r"[^a-z0-9]+", suffix.lower()) if t]
+    if not tokens:
+        return False
+    for tok in tokens:
+        if tok in _FORBIDDEN_EVAL_SOURCE_TOKENS or re.fullmatch(r"(?:test|sim)\d*", tok):
+            return False
+    return True
+
+
+def _matches_target_metadata(
+    mapping: Mapping[str, Any],
+    *,
+    device_name: str,
+    op: str,
+    quant: str,
+    rk: str,
+) -> bool:
+    if "regime" in mapping:
+        rval = mapping["regime"]
+        if not isinstance(rval, str) or rval != rk:
+            return False
+    for dkey in ("device", "target_device", "device_profile"):
+        if dkey in mapping:
+            dval = mapping[dkey]
+            if not isinstance(dval, str) or dval != device_name:
+                return False
+    for qkey in ("quant", "quant_type"):
+        if qkey in mapping:
+            qval = mapping[qkey]
+            if not isinstance(qval, str) or qval != quant:
+                return False
+    if "op" in mapping:
+        oval = mapping["op"]
+        if not isinstance(oval, str) or oval != op:
+            return False
+    return True
+
+
+def _abba_has_strict_parity(abba: Mapping[str, Any]) -> bool:
+    has_parity_field = False
+    if "parity_ok" in abba:
+        has_parity_field = True
+        if abba.get("parity_ok") is not True:
+            return False
+    if "parity" in abba:
+        has_parity_field = True
+        if abba.get("parity") is not True:
+            return False
+    if any(k in abba for k in ("a_parity_ok", "b_parity_ok", "ab_parity_ok")):
+        has_parity_field = True
+        if not (
+            abba.get("a_parity_ok") is True
+            and abba.get("b_parity_ok") is True
+            and abba.get("ab_parity_ok") is True
+        ):
+            return False
+    return has_parity_field
+
+
 def select_device_winner(
     archive: ConstrainedMapElitesArchive,
     device_name: str,
@@ -51,29 +181,67 @@ def select_device_winner(
     n: int,
     k: int,
     min_speedup_pct: float = 5.0,
+    *,
+    require_hardware: bool = False,
 ) -> Optional[Tuple[KernelGenome, float, float, str]]:
     """
     Strictly require an ABBA-verified receipt bound to the SAME genome ID, full differential
-    parity (a_parity_ok && b_parity_ok && ab_parity_ok), completed equal-budget random
-    search control, and speedup_pct >= min_speedup_pct beating random search.
+    parity (a_parity_ok && b_parity_ok && ab_parity_ok), real confidence bounds, completed
+    equal-budget random search control, and finite speedup_pct >= min_speedup_pct beating random search.
     Returns (winner_genome, abba_speedup_pct, rnd_speedup_pct, regime_key) or None.
     """
-    rk = regime_key(device_name, op, quant, m, n, k)
-    rcpt = archive.abba_receipts.get(rk)
-    if not rcpt:
-        return None
-    ma = rcpt.get("map_elites_abba")
-    rnd = rcpt.get("random_search_control") or {}
-    if not ma or not rnd.get("completed", False):
-        return None
-    if not (ma.get("ok") and ma.get("a_parity_ok") and ma.get("b_parity_ok") and ma.get("ab_parity_ok")):
+    min_spd = _strict_finite_float(min_speedup_pct)
+    if min_spd is None:
         return None
 
-    me_best_dict = rcpt.get("map_elites_best") or {}
-    me_genome_dict = me_best_dict.get("genome")
-    if not me_genome_dict:
+    rk = regime_key(device_name, op, quant, m, n, k)
+    rcpt = archive.abba_receipts.get(rk)
+    if not isinstance(rcpt, dict) or not rcpt:
         return None
-    winner = KernelGenome.from_dict(me_genome_dict)
+    if not _matches_target_metadata(rcpt, device_name=device_name, op=op, quant=quant, rk=rk):
+        return None
+
+    rcpt_eval_kind = rcpt.get("eval_kind")
+    if rcpt_eval_kind == "static":
+        return None
+    if require_hardware:
+        if rcpt_eval_kind != "hardware":
+            return None
+        if not _is_valid_hardware_eval_source(rcpt.get("eval_source")):
+            return None
+
+    ma = rcpt.get("map_elites_abba")
+    rnd = rcpt.get("random_search_control")
+    if not isinstance(ma, dict) or not isinstance(rnd, dict):
+        return None
+    if rnd.get("completed") is not True:
+        return None
+    if not (
+        ma.get("ok") is True
+        and ma.get("a_parity_ok") is True
+        and ma.get("b_parity_ok") is True
+        and ma.get("ab_parity_ok") is True
+    ):
+        return None
+    if "parity_ok" in ma and ma.get("parity_ok") is not True:
+        return None
+
+    me_best_dict = rcpt.get("map_elites_best")
+    if not isinstance(me_best_dict, dict):
+        return None
+    if not _matches_target_metadata(me_best_dict, device_name=device_name, op=op, quant=quant, rk=rk):
+        return None
+    me_genome_dict = me_best_dict.get("genome")
+    if not isinstance(me_genome_dict, dict) or not me_genome_dict:
+        return None
+    if not _matches_target_metadata(me_genome_dict, device_name=device_name, op=op, quant=quant, rk=rk):
+        return None
+    try:
+        winner = KernelGenome.from_dict(me_genome_dict)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if winner.device_profile != device_name or winner.quant_type != quant or winner.op != op:
+        return None
 
     prof = get_device_profile(device_name)
     base = baseline_genome(prof, op, quant, m, n, k)
@@ -84,16 +252,95 @@ def select_device_winner(
     if isinstance(e2e_kg, dict) and e2e_kg.get("genome_id") == winner.genome_id() and e2e_kg.get("passed") is False:
         return None
 
-    # Bind archive elite ID cleanly when archive regime contains matching hardware entry
+    # Bind archive elite ID cleanly; require matching non-empty hardware-verified archive regime when require_hardware=True
+    regime_grid = archive.regimes.get(rk)
     arch_best = archive.best_entry(rk, feasible_only=True)
-    if arch_best is not None and arch_best.eval_kind == "hardware":
-        if arch_best.genome.genome_id() != winner.genome_id():
+    if arch_best is not None:
+        if (
+            arch_best.genome.device_profile != device_name
+            or arch_best.genome.quant_type != quant
+            or arch_best.genome.op != op
+        ):
+            return None
+        for d_attr in ("device", "target_device", "device_profile"):
+            if hasattr(arch_best, d_attr) and getattr(arch_best, d_attr) != device_name:
+                return None
+        for q_attr in ("quant", "quant_type"):
+            if hasattr(arch_best, q_attr) and getattr(arch_best, q_attr) != quant:
+                return None
+    if require_hardware:
+        if not regime_grid or arch_best is None:
+            return None
+        if not arch_best.feasible or arch_best.eval_kind != "hardware" or arch_best.genome.genome_id() != winner.genome_id():
+            return None
+    elif arch_best is not None:
+        if arch_best.eval_kind == "static":
+            return None
+        if arch_best.eval_kind in ("hardware", "replay") and arch_best.genome.genome_id() != winner.genome_id():
             return None
 
-    spd = float(ma.get("speedup_pct", 0.0))
-    rnd_abba = rnd.get("abba_vs_baseline") or {}
-    rnd_spd = float(rnd_abba.get("speedup_pct", 0.0)) if rnd_abba else 0.0
-    if spd < min_speedup_pct or spd <= rnd_spd:
+    spd = _strict_finite_float(ma.get("speedup_pct"))
+    if spd is None:
+        return None
+    ci_lo = _strict_finite_float(ma.get("ci95_low_pct"))
+    ci_hi = _strict_finite_float(ma.get("ci95_high_pct"))
+    if ci_lo is None or ci_hi is None or ci_lo > ci_hi:
+        return None
+
+    rnd_abba = rnd.get("abba_vs_baseline")
+    if require_hardware:
+        if not isinstance(rnd_abba, dict):
+            return None
+        if rnd_abba.get("ok") is not True or not _abba_has_strict_parity(rnd_abba):
+            return None
+        rnd_spd = _strict_finite_float(rnd_abba.get("speedup_pct"))
+        if rnd_spd is None:
+            return None
+
+        evals_vals: List[int] = []
+        for ekey in ("evals_used", "n_evals"):
+            if ekey in rnd:
+                ev = rnd[ekey]
+                if type(ev) is not int or ev <= 0:
+                    return None
+                evals_vals.append(ev)
+        if not evals_vals or len(set(evals_vals)) != 1:
+            return None
+        rnd_evals = evals_vals[0]
+
+        budget_vals: List[int] = []
+        for container in (rnd, rcpt):
+            for bkey in ("budget", "eval_budget", "evolve_evals"):
+                if bkey in container:
+                    bv = container[bkey]
+                    if type(bv) is not int or bv <= 0:
+                        return None
+                    budget_vals.append(bv)
+        for rkey in ("evals_used", "n_evals"):
+            if rkey in rcpt:
+                rv = rcpt[rkey]
+                if type(rv) is not int or rv <= 0:
+                    return None
+                budget_vals.append(rv)
+        if not budget_vals or len(set(budget_vals)) != 1:
+            return None
+        if rnd_evals != budget_vals[0]:
+            return None
+
+        if "candidates_sampled" in rnd:
+            cs_val = rnd["candidates_sampled"]
+            if type(cs_val) is not int or cs_val <= 0:
+                return None
+    elif isinstance(rnd_abba, dict) and "speedup_pct" in rnd_abba:
+        rnd_spd = _strict_finite_float(rnd_abba.get("speedup_pct"))
+        if rnd_spd is None:
+            return None
+    elif rnd_abba is None or rnd_abba == {}:
+        rnd_spd = 0.0
+    else:
+        return None
+
+    if spd < min_spd or spd <= rnd_spd:
         return None
     return winner, spd, rnd_spd, rk
 
@@ -106,8 +353,13 @@ def select_turing_winner(
     n: int,
     k: int,
     min_speedup_pct: float = 5.0,
+    *,
+    require_hardware: bool = False,
 ) -> Optional[Tuple[KernelGenome, float, float, str]]:
-    return select_device_winner(archive, "nvidia_turing", op, quant, m, n, k, min_speedup_pct=min_speedup_pct)
+    return select_device_winner(
+        archive, "nvidia_turing", op, quant, m, n, k,
+        min_speedup_pct=min_speedup_pct, require_hardware=require_hardware,
+    )
 
 
 def select_intel_gen9_winner(
@@ -118,13 +370,20 @@ def select_intel_gen9_winner(
     n: int,
     k: int,
     min_speedup_pct: float = 5.0,
+    *,
+    require_hardware: bool = False,
 ) -> Optional[Tuple[KernelGenome, float, float, str]]:
-    return select_device_winner(archive, "intel_uhd_gen9", op, quant, m, n, k, min_speedup_pct=min_speedup_pct)
+    return select_device_winner(
+        archive, "intel_uhd_gen9", op, quant, m, n, k,
+        min_speedup_pct=min_speedup_pct, require_hardware=require_hardware,
+    )
 
 
 def get_verified_intel_gen9_winners(
     archive: ConstrainedMapElitesArchive,
     min_speedup_pct: float = 5.0,
+    *,
+    require_hardware: bool = False,
 ) -> Dict[str, Tuple[KernelGenome, float, float, str]]:
     """Return all hardware-verified Intel UHD Gen9 winners across target regimes."""
     specs = [
@@ -134,7 +393,10 @@ def get_verified_intel_gen9_winners(
     ]
     out: Dict[str, Tuple[KernelGenome, float, float, str]] = {}
     for slot, op, qt, m, n, k in specs:
-        res = select_intel_gen9_winner(archive, op, qt, m, n, k, min_speedup_pct=min_speedup_pct)
+        res = select_intel_gen9_winner(
+            archive, op, qt, m, n, k,
+            min_speedup_pct=min_speedup_pct, require_hardware=require_hardware,
+        )
         if res is not None:
             out[slot] = res
     return out
@@ -143,6 +405,8 @@ def get_verified_intel_gen9_winners(
 def get_verified_turing_winners(
     archive: ConstrainedMapElitesArchive,
     min_speedup_pct: float = 5.0,
+    *,
+    require_hardware: bool = False,
 ) -> Dict[str, Tuple[KernelGenome, float, float, str]]:
     """Return all hardware-verified NVIDIA Turing winners across target regimes."""
     specs = [
@@ -156,7 +420,10 @@ def get_verified_turing_winners(
     ]
     out: Dict[str, Tuple[KernelGenome, float, float, str]] = {}
     for slot, op, qt, m, n, k in specs:
-        res = select_turing_winner(archive, op, qt, m, n, k, min_speedup_pct=min_speedup_pct)
+        res = select_turing_winner(
+            archive, op, qt, m, n, k,
+            min_speedup_pct=min_speedup_pct, require_hardware=require_hardware,
+        )
         if res is not None:
             out[slot] = res
     return out
@@ -188,8 +455,15 @@ def _patch_ggml_vulkan_cpp(
             f"        m_mmq_wg_denoms  = {{ {g.bm}, {g.bn}, 1 }};",
         ])
     if turing_tile_lines:
-        anchor = "        if (ggml_vk_is_honeykrisp(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {"
-        assert anchor in src, "Cannot locate honeykrisp tuning anchor in ggml-vulkan.cpp"
+        anchor = None
+        for cand_anchor in (
+            "        if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {",
+            "        if (ggml_vk_is_honeykrisp(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {",
+        ):
+            if cand_anchor in src:
+                anchor = cand_anchor
+                break
+        _require_anchor(anchor is not None, "Cannot locate AGX tuning anchor in ggml-vulkan.cpp")
         block = (
             "        if (!ggml_vk_agx_tuning_disabled() &&\n"
             "            device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
@@ -197,9 +471,9 @@ def _patch_ggml_vulkan_cpp(
             "            device->coopmat_support) {\n"
             + "\n".join(turing_tile_lines)
             + "\n        }\n\n"
-            + anchor
+            + str(anchor)
         )
-        src = src.replace(anchor, block, 1)
+        src = _replace_exact(src, str(anchor), block, 1, "AGX tuning anchor in ggml-vulkan.cpp")
 
     # 2. Inject narrow-N coopmat tile overrides strictly gated to NVIDIA_TURING Q4_K
     mm_n32 = winners.get("mm_n32")
@@ -211,7 +485,6 @@ def _patch_ggml_vulkan_cpp(
             "        const uint32_t subgroup_count = (bm / wm) * (bn / wn);\n"
             "        const uint32_t workgroup_size = subgroup_count * subgroup_size;"
         )
-        assert n_anchor in src, "Cannot locate add_narrow_n_cm1_tile anchor in ggml-vulkan.cpp"
         overrides: List[str] = []
         for target_bn, pair in ((32, mm_n32), (16, mm_n16)):
             if pair is None:
@@ -228,14 +501,14 @@ def _patch_ggml_vulkan_cpp(
                 f"            return;\n"
                 f"        }}"
             )
-        src = src.replace(n_anchor, "\n".join(overrides) + "\n" + n_anchor, 1)
+        src = _replace_exact(src, n_anchor, "\n".join(overrides) + "\n" + n_anchor, 1, "add_narrow_n_cm1_tile anchor in ggml-vulkan.cpp")
 
     # 3. Localized mul_mat_vecq rows override strictly scoped to NVIDIA_TURING
     mv_q8 = winners.get("mv_q8")
     mv_q4k_n1 = winners.get("mv_q4k_n1")
     mv_q4k_n4 = winners.get("mv_q4k_n4")
 
-    q8_rows = mv_q8[0].num_rows if (mv_q8 is not None and mv_q8[0].num_rows != 1) else None
+    q8_rows = mv_q8[0].num_rows if (mv_q8 is not None and mv_q8[0].num_rows != 2) else None
     q4k_n1_rows = mv_q4k_n1[0].num_rows if (mv_q4k_n1 is not None and mv_q4k_n1[0].num_rows != 4) else None
     q4k_n4_rows = mv_q4k_n4[0].num_rows if (mv_q4k_n4 is not None and mv_q4k_n4[0].num_rows != 4) else None
 
@@ -245,14 +518,19 @@ def _patch_ggml_vulkan_cpp(
             "                        // Empirically tuned on Turing (RTX 2060): amortizes Q8_1 loads across rows\n"
             "                        // (+13%..+58% n=1, +42% K=4096, 2.16x..2.17x n=4..8 batched decode).\n"
             "                        if (shader.type == GGML_TYPE_Q4_K || shader.type == GGML_TYPE_Q5_K ||\n"
+            "                            shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q6_K ||\n"
+            "                            shader.type == GGML_TYPE_IQ3_XXS || shader.type == GGML_TYPE_IQ3_S ||\n"
             "                            shader.type == GGML_TYPE_IQ4_XS || shader.type == GGML_TYPE_MXFP4) {\n"
             "                            rows = 4u;\n"
-            "                        } else if (shader.type == GGML_TYPE_Q4_0) {\n"
+            "                        } else if ((shader.type == GGML_TYPE_Q5_0 || shader.type == GGML_TYPE_IQ4_NL ||\n"
+            "                                    shader.type == GGML_TYPE_Q2_K || shader.type == GGML_TYPE_Q8_0) && i > 0) {\n"
+            "                            rows = 4u;\n"
+            "                        } else if (shader.type == GGML_TYPE_Q4_0 || shader.type == GGML_TYPE_IQ4_NL ||\n"
+            "                                   shader.type == GGML_TYPE_Q8_0) {\n"
             "                            rows = 2u;\n"
             "                        }\n"
             "                    }"
         )
-        assert old_rows in src, "Cannot locate nv_turing_plus_dmmv rows anchor"
         turing_lines = [
             old_rows,
             "                    if (nv_turing_plus_dmmv && device->architecture == vk_device_architecture::NVIDIA_TURING) {",
@@ -275,7 +553,7 @@ def _patch_ggml_vulkan_cpp(
                 turing_lines.append(f"                            rows = {q4k_n4_rows}u;")
                 turing_lines.append("                        }")
         turing_lines.append("                    }")
-        src = src.replace(old_rows, "\n".join(turing_lines), 1)
+        src = _replace_exact(src, old_rows, "\n".join(turing_lines), 1, "nv_turing_plus_dmmv rows anchor")
 
     # 4. Consolidated WG size & spec-constant override in pipeline_dequant_mul_mat_vec_q8_1_f32 creation
     multisg_branches: List[str] = []
@@ -289,7 +567,8 @@ def _patch_ggml_vulkan_cpp(
         g = pair[0]
         w_macro = "DMMV_WG_SIZE_SUBGROUP" if g.reduction == "subgroup_no_shmem" else "DMMV_WG_SIZE_LARGE"
         needs_wg = (g.reduction == "subgroup_no_shmem" and g.block_size != g.warp_size)
-        needs_spec = (g.k_unroll != 4 or (g.use_hoist == 0 and g.quant_type == "q4_K"))
+        needs_q8_hoist = (g.quant_type == "q8_0" and g.use_hoist == 1)
+        needs_spec = (g.k_unroll != 4 or (g.use_hoist == 0 and g.quant_type == "q4_K") or needs_q8_hoist)
         if not needs_wg and not needs_spec:
             continue
         kw = "if" if not multisg_branches else "} else if"
@@ -302,9 +581,11 @@ def _patch_ggml_vulkan_cpp(
             branch.append(f"                        mmvq_spec[0] = {g.block_size}u;")
             branch.append(f"                        den_rows = rows * {sg_mult}u;")
         if needs_spec:
-            allow_hoist = 1 if (g.use_hoist != 0 or g.quant_type == "q8_0") else 0
+            allow_hoist = 1 if g.use_hoist != 0 else 0
             branch.append(f"                        mmvq_spec.push_back({g.k_unroll}u);")
             branch.append(f"                        mmvq_spec.push_back({allow_hoist}u);")
+            if needs_q8_hoist:
+                branch.append("                        mmvq_spec.push_back(1u);")
         multisg_branches.append("\n".join(branch))
     if multisg_branches:
         create_anchor = (
@@ -313,7 +594,6 @@ def _patch_ggml_vulkan_cpp(
             "                                            sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1},\n"
             "                                            1, true, use_subgroups, subgroup_size_int);"
         )
-        assert create_anchor in src, "Cannot locate q8_1 pipeline create anchor"
         replacement = (
             "                    uint32_t den_rows = rows;\n"
             "                    std::vector<uint32_t> mmvq_spec = { wg_size_subgroup_int, rows, i + 1 };\n"
@@ -324,7 +604,7 @@ def _patch_ggml_vulkan_cpp(
             "                                            sizeof(vk_mat_vec_push_constants), {den_rows, 1, 1}, mmvq_spec,\n"
             "                                            1, true, use_subgroups, subgroup_size_int);"
         )
-        src = src.replace(create_anchor, replacement, 1)
+        src = _replace_exact(src, create_anchor, replacement, 1, "q8_1 pipeline create anchor")
 
     # 5. Subgroup no-shmem workgroup selector strictly AFTER dmmv_wg assignment (NVIDIA_TURING only)
     sg_overrides: List[str] = []
@@ -367,9 +647,14 @@ def _patch_ggml_vulkan_cpp(
             "        }\n"
             "    }\n"
             "\n"
-            "    if (b_type == GGML_TYPE_Q8_1) {"
+            "    if (b_type == GGML_TYPE_Q8_1) {\n"
+            "        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {\n"
+            "            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;\n"
+            "        }\n"
+            "        if (soa_layout == vk_soa_layout::Q8_0_SB8) {\n"
+            "            return ctx->device->pipeline_dequant_mul_mat_vec_q8_0_sb8_q8_1_f32[dmmv_wg][num_cols-1];\n"
+            "        }"
         )
-        assert wg_anchor in src, "Cannot locate post-declaration dmmv_wg Q8_1 anchor"
         wg_replacement = (
             "        } else {\n"
             "            if (m <= 8192 && k >= 1024) {\n"
@@ -379,9 +664,15 @@ def _patch_ggml_vulkan_cpp(
             "    }\n"
             "\n"
             + "\n".join(sg_overrides)
-            + "\n\n    if (b_type == GGML_TYPE_Q8_1) {"
+            + "\n\n    if (b_type == GGML_TYPE_Q8_1) {\n"
+            "        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {\n"
+            "            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;\n"
+            "        }\n"
+            "        if (soa_layout == vk_soa_layout::Q8_0_SB8) {\n"
+            "            return ctx->device->pipeline_dequant_mul_mat_vec_q8_0_sb8_q8_1_f32[dmmv_wg][num_cols-1];\n"
+            "        }"
         )
-        src = src.replace(wg_anchor, wg_replacement, 1)
+        src = _replace_exact(src, wg_anchor, wg_replacement, 1, "post-declaration ordinary dmmv_wg Q8_1 anchor")
 
     return src
 
@@ -397,11 +688,13 @@ def _patch_mul_mat_vecq_comp(
          MMVQ_ALLOW_HOIST (default 1u) so non-Turing GPUs retain identical 3-constant defaults.
     """
     mv_winners = [winners.get(s) for s in ("mv_q8", "mv_q4k_n1", "mv_q4k_n4") if winners.get(s) is not None]
+    mv_q8 = winners.get("mv_q8")
     needs_multisg = any(
         w[0].reduction == "subgroup_no_shmem" and w[0].block_size > w[0].warp_size
         for w in mv_winners  # type: ignore[union-attr]
     )
-    needs_spec = any(
+    needs_q8_hoist = (mv_q8 is not None and mv_q8[0].use_hoist == 1)
+    needs_spec = needs_q8_hoist or any(
         w[0].k_unroll != 4 or (w[0].use_hoist == 0 and w[0].quant_type == "q4_K")
         for w in mv_winners  # type: ignore[union-attr]
     )
@@ -420,13 +713,11 @@ def _patch_mul_mat_vecq_comp(
             "    const uint eff_bs = BLOCK_SIZE;\n"
             "#endif"
         )
-        assert old_tid in src, "Cannot locate tid in mul_mat_vecq.comp"
-        src = src.replace(old_tid, new_tid, 1)
+        src = _replace_exact(src, old_tid, new_tid, 1, "tid in mul_mat_vecq.comp")
 
         old_stride = "    const uint col_stride = K_PER_ITER * BLOCK_SIZE;"
         new_stride = "    const uint col_stride = K_PER_ITER * eff_bs;"
-        assert old_stride in src, "Cannot locate col_stride in mul_mat_vecq.comp"
-        src = src.replace(old_stride, new_stride, 1)
+        src = _replace_exact(src, old_stride, new_stride, 1, "col_stride in mul_mat_vecq.comp")
 
         old_first_row = "    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);"
         new_first_row = (
@@ -436,36 +727,34 @@ def _patch_mul_mat_vecq_comp(
             "    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);\n"
             "#endif"
         )
-        assert old_first_row in src, "Cannot locate first_row in mul_mat_vecq.comp"
-        src = src.replace(old_first_row, new_first_row, 1)
+        src = _replace_exact(src, old_first_row, new_first_row, 1, "first_row in mul_mat_vecq.comp")
 
     if needs_spec:
+        if needs_q8_hoist:
+            old_hoist_if = "#if (defined(DATA_A_QUANT_LEGACY) && !(defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8))) || defined(DATA_A_MXFP4) || (defined(DATA_A_IQ4_NL) && !(defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8)))"
+            new_hoist_if = "#if (defined(DATA_A_QUANT_LEGACY) && !defined(DATA_A_Q8_0) && !(defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8))) || defined(DATA_A_MXFP4) || (defined(DATA_A_IQ4_NL) && !(defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8)))"
+            src = _replace_exact(src, old_hoist_if, new_hoist_if, 1, "MMVQ_USE_HOIST Q8_0 guard in mul_mat_vecq.comp")
+
         old_ls = "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;"
         new_ls = (
             "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;\n"
             "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;\n"
             "layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"
         )
-        assert old_ls in src, "Cannot locate local_size_x_id in mul_mat_vecq.comp"
-        src = src.replace(old_ls, new_ls, 1)
+        if needs_q8_hoist:
+            new_ls += "\nlayout(constant_id = 5) const uint MMVQ_Q8_HOIST = 0u;"
+        src = _replace_exact(src, old_ls, new_ls, 1, "local_size_x_id in mul_mat_vecq.comp")
 
         old_iter_hoist = (
             "#if MMVQ_USE_HOIST\n"
             "    // Load and unpack the weight block once per row, then reuse it for all columns.\n"
+            "#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))\n"
+            "    const bool hoist_a = (NUM_COLS > 1u);\n"
+            "#else\n"
+            "    const bool hoist_a = true;\n"
+            "#endif\n"
             "    a_tile a_tiles[NUM_ROWS];\n"
-            "    uint ibi = first_row*p.ncols;\n"
-            "    [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
-            "        const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
-            "        ibi += p.ncols;\n"
-            "        a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);\n"
-            "    }\n"
-            "#endif"
-        )
-        new_iter_hoist = (
-            "#if MMVQ_USE_HOIST\n"
-            "    a_tile a_tiles[NUM_ROWS];\n"
-            "    if (MMVQ_ALLOW_HOIST != 0u) {\n"
-            "        // Load and unpack the weight block once per row, then reuse it for all columns.\n"
+            "    if (hoist_a) {\n"
             "        uint ibi = first_row*p.ncols;\n"
             "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
             "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
@@ -475,13 +764,47 @@ def _patch_mul_mat_vecq_comp(
             "    }\n"
             "#endif"
         )
-        assert old_iter_hoist in src, "Cannot locate iter hoist block in mul_mat_vecq.comp"
-        src = src.replace(old_iter_hoist, new_iter_hoist, 1)
+        q8_hoist_branch = (
+            "#elif defined(DATA_A_Q8_0) && !defined(Q8_0_SB8)\n"
+            "    const bool hoist_a = (MMVQ_Q8_HOIST != 0u);\n"
+            if needs_q8_hoist
+            else ""
+        )
+        new_iter_hoist = (
+            "#if MMVQ_USE_HOIST\n"
+            "    // Load and unpack the weight block once per row, then reuse it for all columns.\n"
+            "#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))\n"
+            "    const bool hoist_a = (NUM_COLS > 1u);\n"
+            + q8_hoist_branch
+            + "#else\n"
+            "    const bool hoist_a = true;\n"
+            "#endif\n"
+            "    a_tile a_tiles[NUM_ROWS];\n"
+            "    if (hoist_a && MMVQ_ALLOW_HOIST != 0u) {\n"
+            "        uint ibi = first_row*p.ncols;\n"
+            "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+            "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+            "            ibi += p.ncols;\n"
+            "            a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);\n"
+            "        }\n"
+            "    }\n"
+            "#endif"
+        )
+        src = _replace_exact(src, old_iter_hoist, new_iter_hoist, 1, "iter hoist block in mul_mat_vecq.comp")
 
         old_iter_dot = (
             "#if MMVQ_USE_HOIST\n"
-            "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
-            "            temp[j][n] += dot_a_tile(a_tiles[n]);\n"
+            "        if (hoist_a) {\n"
+            "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+            "                temp[j][n] += dot_a_tile(a_tiles[n]);\n"
+            "            }\n"
+            "        } else {\n"
+            "            uint ibi = first_row*p.ncols;\n"
+            "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+            "                const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+            "                ibi += p.ncols;\n"
+            "                temp[j][n] += dot_a_tile(load_a_tile(a_block_idx, b_qs_idx));\n"
+            "            }\n"
             "        }\n"
             "#else\n"
             "        uint ibi = first_row*p.ncols;\n"
@@ -494,7 +817,7 @@ def _patch_mul_mat_vecq_comp(
         )
         new_iter_dot = (
             "#if MMVQ_USE_HOIST\n"
-            "        if (MMVQ_ALLOW_HOIST != 0u) {\n"
+            "        if (hoist_a && MMVQ_ALLOW_HOIST != 0u) {\n"
             "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
             "                temp[j][n] += dot_a_tile(a_tiles[n]);\n"
             "            }\n"
@@ -503,7 +826,7 @@ def _patch_mul_mat_vecq_comp(
             "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
             "                const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
             "                ibi += p.ncols;\n"
-            "                temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);\n"
+            "                temp[j][n] += dot_a_tile(load_a_tile(a_block_idx, b_qs_idx));\n"
             "            }\n"
             "        }\n"
             "#else\n"
@@ -515,8 +838,7 @@ def _patch_mul_mat_vecq_comp(
             "        }\n"
             "#endif"
         )
-        assert old_iter_dot in src, "Cannot locate iter dot block in mul_mat_vecq.comp"
-        src = src.replace(old_iter_dot, new_iter_dot, 1)
+        src = _replace_exact(src, old_iter_dot, new_iter_dot, 1, "iter dot block in mul_mat_vecq.comp")
 
         old_loop = (
             "    while (num_iters >= 4) {\n"
@@ -585,8 +907,7 @@ def _patch_mul_mat_vecq_comp(
             "        }\n"
             "    }"
         )
-        assert old_loop in src, "Cannot locate K loop in mul_mat_vecq.comp"
-        src = src.replace(old_loop, new_loop, 1)
+        src = _replace_exact(src, old_loop, new_loop, 1, "K loop in mul_mat_vecq.comp")
 
         old_tail = (
             "#if MMVQ_USE_HOIST\n"
@@ -598,8 +919,7 @@ def _patch_mul_mat_vecq_comp(
             "        // Pass the known tail size to allow unrolling.\n"
             "        if (MMVQ_ALLOW_HOIST != 0u && NUM_ROWS == 2u) {"
         )
-        assert old_tail in src, "Cannot locate tail guard in mul_mat_vecq.comp"
-        src = src.replace(old_tail, new_tail, 1)
+        src = _replace_exact(src, old_tail, new_tail, 1, "tail guard in mul_mat_vecq.comp")
 
     return src
 
@@ -608,10 +928,14 @@ def export_turing_patch(
     archive_path: Path = DEFAULT_ARCHIVE_PATH,
     out_patch: Path = DEFAULT_PATCH_PATH,
     min_speedup_pct: float = 5.0,
+    *,
+    require_hardware: bool = False,
 ) -> Path:
     """Inspect hardware-verified archive entries and emit a per-device localized unified diff."""
     archive = ConstrainedMapElitesArchive.load(archive_path)
-    winners = get_verified_turing_winners(archive, min_speedup_pct=min_speedup_pct)
+    winners = get_verified_turing_winners(
+        archive, min_speedup_pct=min_speedup_pct, require_hardware=require_hardware,
+    )
     if not winners:
         raise RuntimeError(f"No verified NVIDIA Turing winners (>= {min_speedup_pct}% ABBA speedup & parity OK & > Random Search) in {archive_path}")
 
@@ -674,6 +998,43 @@ def exported_production_genome(genome: KernelGenome) -> KernelGenome:
     return genome
 
 
+def _split_intel_warptile_sections(block_body: str) -> Tuple[List[str], List[str], List[str]]:
+    """Partition an existing Intel non-coopmat warptile block into (small, medium_f16, medium_q4k) lines."""
+    small_lines: List[str] = []
+    med_f16_lines: List[str] = []
+    med_q_lines: List[str] = []
+    pending_comment: Optional[str] = None
+    for raw_ln in block_body.splitlines():
+        stripped = raw_ln.strip()
+        if not stripped or "Evolved by Sandrune-Evolve:" in stripped:
+            continue
+        if stripped.startswith("// Small tile"):
+            pending_comment = raw_ln
+            continue
+        if stripped.startswith("// Medium F16"):
+            pending_comment = raw_ln
+            continue
+        if stripped.startswith("// Medium quant"):
+            pending_comment = raw_ln
+            continue
+        if stripped.startswith(("s_warptile", "s_mmq_wg_denoms", "s_align")):
+            if pending_comment is not None:
+                small_lines.append(pending_comment)
+                pending_comment = None
+            small_lines.append(raw_ln)
+        elif stripped.startswith(("m_warptile ", "m_warptile=", "m_warptile_id", "m_wg_denoms")):
+            if pending_comment is not None:
+                med_f16_lines.append(pending_comment)
+                pending_comment = None
+            med_f16_lines.append(raw_ln)
+        elif stripped.startswith(("m_warptile_mmq", "m_warptile_mmqid", "m_mmq_wg_denoms", "m_align")):
+            if pending_comment is not None:
+                med_q_lines.append(pending_comment)
+                pending_comment = None
+            med_q_lines.append(raw_ln)
+    return small_lines, med_f16_lines, med_q_lines
+
+
 def _patch_intel_ggml_vulkan_cpp(
     cpp_src: str,
     winners: Dict[str, Tuple[KernelGenome, float, float, str]],
@@ -682,6 +1043,18 @@ def _patch_intel_ggml_vulkan_cpp(
     mm_m_q4k = winners.get("mm_m_q4k")
     mm_s_q4k = winners.get("mm_s_q4k")
     mm_m_f16 = winners.get("mm_m_f16")
+
+    existing_warptile_re = re.compile(
+        r"        if \(device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled\(\)\) \{\n(.*?)\n        \}",
+        re.DOTALL,
+    )
+    existing_matches = list(existing_warptile_re.finditer(src))
+    existing_s: List[str] = []
+    existing_m_f16: List[str] = []
+    existing_m_q: List[str] = []
+    if existing_matches:
+        _require_anchor(len(existing_matches) == 1, f"Expected 1 existing Intel non-coopmat tuning block, found {len(existing_matches)}")
+        existing_s, existing_m_f16, existing_m_q = _split_intel_warptile_sections(existing_matches[0].group(1))
 
     lines: List[str] = [
         "        if (device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled()) {",
@@ -700,6 +1073,9 @@ def _patch_intel_ggml_vulkan_cpp(
             f"            s_mmq_wg_denoms  = s_wg_denoms = {{ {g.bm}, {g.bn}, 1 }};",
             "            s_align          = 32;",
         ])
+    elif existing_s:
+        lines.extend(existing_s)
+
     if mm_m_f16 is not None:
         g, spd, _, _ = mm_m_f16
         needs_roll = needs_roll or (g.k_loop_unroll == 0)
@@ -709,6 +1085,9 @@ def _patch_intel_ggml_vulkan_cpp(
             f"            m_warptile_id    = {{ {g.block_size}, {g.bm}, {g.bn}, 32, {g.wm}, {g.wn}, {g.wmiter}, {g.tm}, {g.tn}, 1, {g.warp_size} }};",
             f"            m_wg_denoms      = {{ {g.bm}, {g.bn}, 1 }};",
         ])
+    elif existing_m_f16:
+        lines.extend(existing_m_f16)
+
     if mm_m_q4k is not None:
         g, spd, _, _ = mm_m_q4k
         needs_roll = needs_roll or (g.k_loop_unroll == 0)
@@ -719,35 +1098,95 @@ def _patch_intel_ggml_vulkan_cpp(
             f"            m_mmq_wg_denoms  = {{ {g.bm}, {g.bn}, 1 }};",
             "            m_align          = 32;",
         ])
+    elif existing_m_q:
+        lines.extend(existing_m_q)
+
     lines.append("        }")
 
-    anchor = "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {"
-    assert anchor in src, "Cannot locate Intel coopmat tuning anchor in ggml-vulkan.cpp"
-    src = src.replace(anchor, "\n".join(lines) + "\n\n" + anchor, 1)
+    warptile_block = "\n".join(lines)
+    if existing_matches:
+        src, n_rep = existing_warptile_re.subn(lambda _m: warptile_block, src)
+        _require_anchor(n_rep == 1, "Failed to update existing Intel non-coopmat tuning block in ggml-vulkan.cpp")
+    else:
+        anchor = "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {"
+        src = _replace_exact(src, anchor, warptile_block + "\n\n" + anchor, 1, "Intel coopmat tuning anchor in ggml-vulkan.cpp")
 
     if (mm_m_q4k is not None and mm_m_q4k[0].bk == 64) or (mm_s_q4k is not None and mm_s_q4k[0].bk == 64):
         # Clamp BK=64 -> 32 for non-bk64-safe LUT quants (block_k constraints) and keep align=64 for BK=64 quants.
-        old_hk_clamp = (
-            "            if (device->coopmat_support && ggml_vk_is_honeykrisp(device->driver_id) &&\n"
-            "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {"
-        )
-        new_hk_clamp = (
+        intel_bk64_guard = (
             "            if (device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled() &&\n"
-            "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {\n"
-            "                if (!ggml_vk_agx_bk64_safe(key.type_a)) {\n"
-            "                    tc.warptile[3] = 32;\n"
-            "                    tc.align = 32;\n"
-            "                } else {\n"
-            "                    tc.align = 64;\n"
-            "                }\n"
-            "            }\n"
-            "            if (device->coopmat_support && ggml_vk_is_honeykrisp(device->driver_id) &&\n"
             "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {"
         )
-        assert old_hk_clamp in src, "Cannot locate create_mm_pipelines BK=64 clamp anchor in ggml-vulkan.cpp"
-        src = src.replace(old_hk_clamp, new_hk_clamp, 1)
+        if intel_bk64_guard in src:
+            _require_anchor(
+                src.count(intel_bk64_guard) == 1 and "ggml_vk_agx_bk64_safe(key.type_a)" in src,
+                "Existing Intel BK=64 guard missing or duplicated",
+            )
+        else:
+            old_hk_clamp = None
+            for cand_clamp in (
+                "            if (device->coopmat_support && ggml_vk_is_apple_agx_tuned(device->driver_id) &&\n"
+                "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {",
+                "            if (device->coopmat_support && ggml_vk_is_honeykrisp(device->driver_id) &&\n"
+                "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {",
+            ):
+                if cand_clamp in src:
+                    old_hk_clamp = cand_clamp
+                    break
+            _require_anchor(old_hk_clamp is not None, "Cannot locate create_mm_pipelines BK=64 clamp anchor in ggml-vulkan.cpp")
+            new_hk_clamp = (
+                "            if (device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled() &&\n"
+                "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {\n"
+                "                if (!ggml_vk_agx_bk64_safe(key.type_a)) {\n"
+                "                    tc.warptile[3] = 32;\n"
+                "                    tc.align = 32;\n"
+                "                } else {\n"
+                "                    tc.align = 64;\n"
+                "                }\n"
+                "            }\n"
+                + str(old_hk_clamp)
+            )
+            src = _replace_exact(src, str(old_hk_clamp), new_hk_clamp, 1, "create_mm_pipelines BK=64 clamp anchor")
 
-    if needs_roll:
+    quant_wins = [w[0] for k, w in winners.items() if k in ("mm_m_q4k", "mm_s_q4k")]
+    roll_quant = any(g.k_loop_unroll == 0 for g in quant_wins) if quant_wins else False
+    roll_f16 = (mm_m_f16[0].k_loop_unroll == 0) if mm_m_f16 is not None else roll_quant
+
+    intel_roll_decl = (
+        "    const bool intel_roll_scalar_k = device->vendor_id == VK_VENDOR_ID_INTEL && "
+        "!device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled();"
+    )
+    if intel_roll_decl in src:
+        _require_anchor(
+            src.count(intel_roll_decl) == 1
+            and "spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true" in src
+            and "spec.push_back(intel_roll_scalar_k ? 1u : 0u);  // constantID=14: APPLY_SLM_A_RESHAPE / ROLL_SCALAR_K" in src,
+            "Existing intel_roll_scalar_k decl missing ROLL_SCALAR_K spec wiring in ggml-vulkan.cpp",
+        )
+        if not roll_f16:
+            old_f16_roll = (
+                "        } else if (intel_roll_scalar_k) {\n"
+                "            if (spec.size() <= 14) spec.resize(15, 0u);\n"
+                "            spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true\n"
+                "        }"
+            )
+            new_f16_roll = (
+                "        } else if (intel_roll_scalar_k) {\n"
+                "            if (spec.size() <= 14) spec.resize(15, 0u);\n"
+                "            spec[14] = 0u;  // constantID=14: ROLL_SCALAR_K = false\n"
+                "        }"
+            )
+            src = _replace_exact(src, old_f16_roll, new_f16_roll, 1, "ggml_vk_mul_mm_spec ROLL_SCALAR_K in ggml-vulkan.cpp")
+        if not roll_quant:
+            old_q_cap = "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp, intel_roll_scalar_k, mm_wide_p16]"
+            new_q_cap = "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp, mm_wide_p16]"
+            src = _replace_exact(src, old_q_cap, new_q_cap, 1, "ggml_vk_mul_mm_spec_quant capture in ggml-vulkan.cpp")
+            old_q_roll = "            spec.push_back(intel_roll_scalar_k ? 1u : 0u);  // constantID=14: APPLY_SLM_A_RESHAPE / ROLL_SCALAR_K"
+            new_q_roll = "            spec.push_back(0u);  // constantID=14: APPLY_SLM_A_RESHAPE / ROLL_SCALAR_K = false"
+            src = _replace_exact(src, old_q_roll, new_q_roll, 1, "ggml_vk_mul_mm_spec_quant ROLL_SCALAR_K in ggml-vulkan.cpp")
+    elif roll_f16 or roll_quant:
+        f16_val = "1u;  // constantID=14: ROLL_SCALAR_K = true" if roll_f16 else "0u;  // constantID=14: ROLL_SCALAR_K = false"
+        q_val = "1u;  // constantID=14: ROLL_SCALAR_K = true" if roll_quant else "0u;  // constantID=14: ROLL_SCALAR_K = false"
         old_spec = (
             "    auto const &ggml_vk_mul_mm_spec = [&device, agx_pad0_sp](std::vector<uint32_t> spec, bool aligned) {\n"
             "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
@@ -777,8 +1216,7 @@ def _patch_intel_ggml_vulkan_cpp(
             "    };"
         )
         new_spec = (
-            "    const bool intel_roll_scalar_k = device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled();\n"
-            "\n"
+            f"{intel_roll_decl}\n\n"
             "    auto const &ggml_vk_mul_mm_spec = [&device, agx_pad0_sp, intel_roll_scalar_k](std::vector<uint32_t> spec, bool aligned) {\n"
             "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
             "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
@@ -790,7 +1228,7 @@ def _patch_intel_ggml_vulkan_cpp(
             "            spec.push_back(0u);\n"
             "        } else if (intel_roll_scalar_k) {\n"
             "            if (spec.size() <= 14) spec.resize(15, 0u);\n"
-            "            spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true\n"
+            f"            spec[14] = {f16_val}\n"
             "        }\n"
             "        return spec;\n"
             "    };\n"
@@ -807,13 +1245,139 @@ def _patch_intel_ggml_vulkan_cpp(
             "            spec.push_back(0u);\n"
             "        } else if (intel_roll_scalar_k) {\n"
             "            if (spec.size() <= 14) spec.resize(15, 0u);\n"
-            "            spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true\n"
+            f"            spec[14] = {q_val}\n"
             "        }\n"
             "        return spec;\n"
             "    };"
         )
-        assert old_spec in src, "Cannot locate ggml_vk_mul_mm_spec anchors in ggml-vulkan.cpp"
-        src = src.replace(old_spec, new_spec, 1)
+        src = _replace_exact(src, old_spec, new_spec, 1, "ggml_vk_mul_mm_spec anchors in ggml-vulkan.cpp")
+
+    return src
+
+
+def _subn_exact(
+    pattern: re.Pattern[str],
+    repl: Any,
+    src: str,
+    expected_count: int,
+    label: str,
+) -> str:
+    out, actual = pattern.subn(repl, src)
+    if actual != expected_count:
+        raise RuntimeError(f"Expected {expected_count} regex match(es) for {label}, found {actual}")
+    return out
+
+
+_INTEL_Q4K_SHADER_GUARD = "(defined(MULMAT_QUANT) || defined(DATA_A_Q4_K))"
+
+
+def _extract_intel_mut_group(
+    ordered: Sequence[Tuple[KernelGenome, float, float, str]],
+) -> Tuple[Optional[Any], Optional[Any], bool, Optional[int]]:
+    swz_a = next((w[0].swizzle_a for w in ordered if w[0].swizzle_a is not None and w[0].swizzle_a.b_bits > 0), None)
+    swz_b = next((w[0].swizzle_b for w in ordered if w[0].swizzle_b is not None and w[0].swizzle_b.b_bits > 0), None)
+    needs_roll_b_load = any(w[0].load_unroll == 0 for w in ordered)
+    pad_vals = [w[0].shmem_pad for w in ordered if w[0].shmem_pad != 1]
+    target_pad = pad_vals[0] if pad_vals else None
+    return swz_a, swz_b, needs_roll_b_load, target_pad
+
+
+def _select_intel_shader_mutations(
+    winners: Dict[str, Tuple[KernelGenome, float, float, str]],
+) -> Tuple[
+    Tuple[Optional[Any], Optional[Any], bool, Optional[int]],
+    Tuple[Optional[Any], Optional[Any], bool, Optional[int]],
+]:
+    q4k_ordered = [winners[k] for k in ("mm_m_q4k", "mm_s_q4k") if k in winners]
+    f16_ordered = [winners["mm_m_f16"]] if "mm_m_f16" in winners else []
+    return _extract_intel_mut_group(q4k_ordered), _extract_intel_mut_group(f16_ordered)
+
+
+def _patch_mul_mm_funcs_intel(
+    funcs_src: str,
+    winners: Dict[str, Tuple[KernelGenome, float, float, str]],
+) -> str:
+    (q4k_swz_a, q4k_swz_b, _, _), (f16_swz_a, f16_swz_b, _, _) = _select_intel_shader_mutations(winners)
+    src = funcs_src
+
+    if q4k_swz_a is not None or f16_swz_a is not None:
+        old_fn = (
+            "uint a_shmem_index(uint m, uint k_pair) {\n"
+            "    if (APPLY_SLM_A_RESHAPE) {\n"
+            "        const uint tile_width = TK / 2;\n"
+            "        return (k_pair / tile_width) * BM * tile_width\n"
+            "             + m * tile_width\n"
+            "             + k_pair % tile_width;\n"
+            "    }\n"
+            "    return m * SHMEM_STRIDE + k_pair;\n"
+            "}"
+        )
+        fn_lines = ["uint a_shmem_index(uint m, uint k_pair) {"]
+        first_branch = True
+        if q4k_swz_a is not None and q4k_swz_a.b_bits > 0:
+            fn_lines.extend([
+                f"#if !defined(COOPMAT) && {_INTEL_Q4K_SHADER_GUARD}",
+                f"    const uint skp = {q4k_swz_a.to_glsl_col_expr('m', 'k_pair')};",
+                "    return m * SHMEM_STRIDE + skp;",
+            ])
+            first_branch = False
+        if f16_swz_a is not None and f16_swz_a.b_bits > 0:
+            directive = "#if" if first_branch else "#elif"
+            fn_lines.extend([
+                f"{directive} !defined(COOPMAT) && defined(DATA_A_F16)",
+                f"    const uint skp = {f16_swz_a.to_glsl_col_expr('m', 'k_pair')};",
+                "    return m * SHMEM_STRIDE + skp;",
+            ])
+        fn_lines.extend([
+            "#else",
+            "    if (APPLY_SLM_A_RESHAPE) {",
+            "        const uint tile_width = TK / 2;",
+            "        return (k_pair / tile_width) * BM * tile_width",
+            "             + m * tile_width",
+            "             + k_pair % tile_width;",
+            "    }",
+            "    return m * SHMEM_STRIDE + k_pair;",
+            "#endif",
+            "}",
+        ])
+        src = _replace_exact(src, old_fn, "\n".join(fn_lines), 1, "a_shmem_index in mul_mm_funcs.glsl")
+
+    if q4k_swz_b is not None or f16_swz_b is not None:
+        old_sb = (
+            "void store_b(uint n, uint k_pair, FLOAT_TYPEV2 value) {\n"
+            "#ifdef COOPMAT_B_ROW_MAJOR\n"
+            "    const uint k = k_pair * 2;\n"
+            "    buf_b_rm[k * B_RM_STRIDE + n] = value.x;\n"
+            "    buf_b_rm[(k + 1) * B_RM_STRIDE + n] = value.y;\n"
+            "#else\n"
+            "    buf_b[n * SHMEM_STRIDE + k_pair] = value;\n"
+            "#endif\n"
+            "}"
+        )
+        sb_lines = [
+            "void store_b(uint n, uint k_pair, FLOAT_TYPEV2 value) {",
+            "#ifdef COOPMAT_B_ROW_MAJOR",
+            "    const uint k = k_pair * 2;",
+            "    buf_b_rm[k * B_RM_STRIDE + n] = value.x;",
+            "    buf_b_rm[(k + 1) * B_RM_STRIDE + n] = value.y;",
+        ]
+        if q4k_swz_b is not None and q4k_swz_b.b_bits > 0:
+            sb_lines.extend([
+                f"#elif !defined(COOPMAT) && {_INTEL_Q4K_SHADER_GUARD}",
+                f"    buf_b[n * SHMEM_STRIDE + {q4k_swz_b.to_glsl_col_expr('n', 'k_pair')}] = value;",
+            ])
+        if f16_swz_b is not None and f16_swz_b.b_bits > 0:
+            sb_lines.extend([
+                "#elif !defined(COOPMAT) && defined(DATA_A_F16)",
+                f"    buf_b[n * SHMEM_STRIDE + {f16_swz_b.to_glsl_col_expr('n', 'k_pair')}] = value;",
+            ])
+        sb_lines.extend([
+            "#else",
+            "    buf_b[n * SHMEM_STRIDE + k_pair] = value;",
+            "#endif",
+            "}",
+        ])
+        src = _replace_exact(src, old_sb, "\n".join(sb_lines), 1, "store_b in mul_mm_funcs.glsl")
 
     return src
 
@@ -823,75 +1387,243 @@ def _patch_mul_mm_comp_intel(
     winners: Dict[str, Tuple[KernelGenome, float, float, str]],
 ) -> str:
     needs_roll = any(w[0].k_loop_unroll == 0 for w in winners.values())
-    if not needs_roll:
-        return mm_src
+    (q4k_swz_a, q4k_swz_b, q4k_roll_b_load, q4k_pad), (f16_swz_a, f16_swz_b, f16_roll_b_load, f16_pad) = (
+        _select_intel_shader_mutations(winners)
+    )
 
     src = mm_src
-    old_decls = (
-        "#else\n"
-        "const uint SHMEM_STRIDE_PAD = 1;\n"
-        "const bool APPLY_SLM_A_RESHAPE = false;\n"
-        "#endif"
-    )
-    new_decls = (
-        "#else\n"
-        "const uint SHMEM_STRIDE_PAD = 1;\n"
-        "const bool APPLY_SLM_A_RESHAPE = false;\n"
-        "layout(constant_id = 14) const bool ROLL_SCALAR_K = false;\n"
-        "#endif"
-    )
-    assert old_decls in src, "Cannot locate scalar decls in mul_mm.comp"
-    src = src.replace(old_decls, new_decls, 1)
+    roll_decl = "layout(constant_id = 14) const bool ROLL_SCALAR_K = false;"
+    if needs_roll:
+        if roll_decl in src:
+            _require_anchor("if (ROLL_SCALAR_K) {" in src, "ROLL_SCALAR_K decl present without scalar branch in mul_mm.comp")
+        else:
+            old_decls = (
+                "#else\n"
+                "const uint SHMEM_STRIDE_PAD = 1;\n"
+                "const bool APPLY_SLM_A_RESHAPE = false;\n"
+                "#endif"
+            )
+            new_decls = (
+                "#else\n"
+                "const uint SHMEM_STRIDE_PAD = 1;\n"
+                "const bool APPLY_SLM_A_RESHAPE = false;\n"
+                "layout(constant_id = 14) const bool ROLL_SCALAR_K = false;\n"
+                "#endif"
+            )
+            src = _replace_exact(src, old_decls, new_decls, 1, "scalar decls in mul_mm.comp")
 
-    old_loop = (
-        "        [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {\n"
-        "            // Load from shared into cache\n"
-        "            [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {\n"
-        "                [[unroll]] for (uint j = 0; j < TM; j++) {\n"
-        "                #if defined(DATA_A_F32) || defined(DATA_A_F16)\n"
-        "                    cache_a[wsir * TM + j].xy = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i    ];\n"
-        "                    cache_a[wsir * TM + j].zw = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i + 1];\n"
-        "                #else\n"
-        "                    cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];\n"
-        "                #endif\n"
-        "                }\n"
-        "            }\n"
-        "\n"
-        "            [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {\n"
-        "                [[unroll]] for (uint cc = 0; cc < TN; cc++) {\n"
-        "                #if defined(DATA_A_F32) || defined(DATA_A_F16)\n"
-        "                    cache_b.xy = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i    ];\n"
-        "                    cache_b.zw = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i + 1];\n"
-        "                #else\n"
-        "                    cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];\n"
-        "                #endif\n"
-        "\n"
-        "                    [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {\n"
-        "                        [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {\n"
-        "                            // [WNITER][TN][WMITER][TM / 2] -> [wsic][cc][wsir][cr]\n"
-        "                            const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;\n"
-        "                            sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2 * cr], cache_a[wsir * TM + 2 * cr + 1], cache_b, sums[sums_idx]);\n"
-        "                        }\n"
-        "                    }\n"
-        "                }\n"
-        "            }\n"
-        "\n"
-        "        }"
-    )
-    body_lines = "\n".join(old_loop.splitlines()[1:-1])
-    new_loop = (
-        "        if (ROLL_SCALAR_K) {\n"
-        "            [[dont_unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {\n"
-        f"{body_lines}\n"
-        "            }\n"
-        "        } else {\n"
-        "            [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {\n"
-        f"{body_lines}\n"
-        "            }\n"
-        "        }"
-    )
-    assert old_loop in src, "Cannot locate scalar inner K loop in mul_mm.comp"
-    src = src.replace(old_loop, new_loop, 1)
+            old_loop = (
+                "        [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {\n"
+                "            // Load from shared into cache\n"
+                "            [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {\n"
+                "                [[unroll]] for (uint j = 0; j < TM; j++) {\n"
+                "                #if defined(DATA_A_F32) || defined(DATA_A_F16)\n"
+                "                    cache_a[wsir * TM + j].xy = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i    ];\n"
+                "                    cache_a[wsir * TM + j].zw = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i + 1];\n"
+                "                #else\n"
+                "                    cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];\n"
+                "                #endif\n"
+                "                }\n"
+                "            }\n"
+                "\n"
+                "            [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {\n"
+                "                [[unroll]] for (uint cc = 0; cc < TN; cc++) {\n"
+                "                #if defined(DATA_A_F32) || defined(DATA_A_F16)\n"
+                "                    cache_b.xy = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i    ];\n"
+                "                    cache_b.zw = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i + 1];\n"
+                "                #else\n"
+                "                    cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];\n"
+                "                #endif\n"
+                "\n"
+                "                    [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {\n"
+                "                        [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {\n"
+                "                            // [WNITER][TN][WMITER][TM / 2] -> [wsic][cc][wsir][cr]\n"
+                "                            const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;\n"
+                "                            sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2 * cr], cache_a[wsir * TM + 2 * cr + 1], cache_b, sums[sums_idx]);\n"
+                "                        }\n"
+                "                    }\n"
+                "                }\n"
+                "            }\n"
+                "\n"
+                "        }"
+            )
+            body_lines = "\n".join(old_loop.splitlines()[1:-1])
+            new_loop = (
+                "        if (ROLL_SCALAR_K) {\n"
+                "            [[dont_unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {\n"
+                f"{body_lines}\n"
+                "            }\n"
+                "        } else {\n"
+                "            [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {\n"
+                f"{body_lines}\n"
+                "            }\n"
+                "        }"
+            )
+            _require_anchor(old_loop in src, "Cannot locate scalar inner K loop in mul_mm.comp")
+            src = src.replace(old_loop, new_loop, 1)
+
+    has_q4k_pad = q4k_pad is not None and q4k_pad != 1
+    has_f16_pad = f16_pad is not None and f16_pad != 1
+    if has_q4k_pad or has_f16_pad:
+        old_pad = "#else\nconst uint SHMEM_STRIDE_PAD = 1;\nconst bool APPLY_SLM_A_RESHAPE = false;"
+        pad_lines = ["#else"]
+        first_p = True
+        if has_q4k_pad:
+            pad_lines.extend([
+                f"#if {_INTEL_Q4K_SHADER_GUARD}",
+                f"const uint SHMEM_STRIDE_PAD = {int(q4k_pad)}u;",
+            ])
+            first_p = False
+        if has_f16_pad:
+            directive = "#if" if first_p else "#elif"
+            pad_lines.extend([
+                f"{directive} defined(DATA_A_F16)",
+                f"const uint SHMEM_STRIDE_PAD = {int(f16_pad)}u;",
+            ])
+        pad_lines.extend([
+            "#else",
+            "const uint SHMEM_STRIDE_PAD = 1;",
+            "#endif",
+            "const bool APPLY_SLM_A_RESHAPE = false;",
+        ])
+        src = _replace_exact(src, old_pad, "\n".join(pad_lines), 1, "scalar SHMEM_STRIDE_PAD in mul_mm.comp")
+
+    if f16_swz_b is not None and f16_swz_b.b_bits > 0:
+        b_row = "(warp_c * WN + wsic * WSUBN + tiwc * TN + cc)"
+        col_b_0 = f16_swz_b.to_glsl_col_expr(b_row, "(2u * i)")
+        col_b_1 = f16_swz_b.to_glsl_col_expr(b_row, "(2u * i + 1u)")
+        pat_sc_b_fp = re.compile(
+            r"^([ \t]*)#if defined\(DATA_A_F32\) \|\| defined\(DATA_A_F16\)\n"
+            r"([ \t]*)cache_b\.xy = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ 2 \* i\s*\];\n"
+            r"\2cache_b\.zw = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ 2 \* i \+ 1\];",
+            re.MULTILINE,
+        )
+        src = _subn_exact(
+            pat_sc_b_fp,
+            lambda m: (
+                f"{m.group(1)}#if defined(DATA_A_F32)\n"
+                f"{m.group(2)}cache_b.xy = buf_b[{b_row} * SHMEM_STRIDE + 2 * i    ];\n"
+                f"{m.group(2)}cache_b.zw = buf_b[{b_row} * SHMEM_STRIDE + 2 * i + 1];\n"
+                f"{m.group(1)}#elif defined(DATA_A_F16)\n"
+                f"{m.group(2)}cache_b.xy = buf_b[{b_row} * SHMEM_STRIDE + {col_b_0}];\n"
+                f"{m.group(2)}cache_b.zw = buf_b[{b_row} * SHMEM_STRIDE + {col_b_1}];"
+            ),
+            src,
+            2,
+            "scalar F16 cache_b load (both ROLL_SCALAR_K branches) in mul_mm.comp",
+        )
+
+    if q4k_swz_b is not None and q4k_swz_b.b_bits > 0:
+        b_row = "(warp_c * WN + wsic * WSUBN + tiwc * TN + cc)"
+        col_expr = q4k_swz_b.to_glsl_col_expr(b_row, "i")
+        pat_sc_b = re.compile(
+            r"^([ \t]*)#else\n"
+            r"([ \t]*)cache_b = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ i\];\n"
+            r"\1#endif",
+            re.MULTILINE,
+        )
+        src = _subn_exact(
+            pat_sc_b,
+            lambda m: (
+                f"{m.group(1)}#elif {_INTEL_Q4K_SHADER_GUARD}\n"
+                f"{m.group(2)}cache_b = buf_b[{b_row} * SHMEM_STRIDE + {col_expr}];\n"
+                f"{m.group(1)}#else\n"
+                f"{m.group(2)}cache_b = buf_b[{b_row} * SHMEM_STRIDE + i];\n"
+                f"{m.group(1)}#endif"
+            ),
+            src,
+            2,
+            "scalar quant cache_b load (both ROLL_SCALAR_K branches) in mul_mm.comp",
+        )
+
+    if f16_swz_a is not None and f16_swz_a.b_bits > 0:
+        a_row = "(warp_r * WM + wsir * WSUBM + tiwr * TM + j)"
+        col_a_0 = f16_swz_a.to_glsl_col_expr(a_row, "(2u * i)")
+        col_a_1 = f16_swz_a.to_glsl_col_expr(a_row, "(2u * i + 1u)")
+        pat_sc_a_fp = re.compile(
+            r"^([ \t]*)#if defined\(DATA_A_F32\) \|\| defined\(DATA_A_F16\)\n"
+            r"([ \t]*)cache_a\[wsir \* TM \+ j\]\.xy = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ 2 \* i\s*\];\n"
+            r"\2cache_a\[wsir \* TM \+ j\]\.zw = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ 2 \* i \+ 1\];",
+            re.MULTILINE,
+        )
+        src = _subn_exact(
+            pat_sc_a_fp,
+            lambda m: (
+                f"{m.group(1)}#if defined(DATA_A_F32)\n"
+                f"{m.group(2)}cache_a[wsir * TM + j].xy = buf_a[{a_row} * SHMEM_STRIDE + 2 * i    ];\n"
+                f"{m.group(2)}cache_a[wsir * TM + j].zw = buf_a[{a_row} * SHMEM_STRIDE + 2 * i + 1];\n"
+                f"{m.group(1)}#elif defined(DATA_A_F16)\n"
+                f"{m.group(2)}cache_a[wsir * TM + j].xy = buf_a[{a_row} * SHMEM_STRIDE + {col_a_0}];\n"
+                f"{m.group(2)}cache_a[wsir * TM + j].zw = buf_a[{a_row} * SHMEM_STRIDE + {col_a_1}];"
+            ),
+            src,
+            2,
+            "scalar F16 cache_a load (both ROLL_SCALAR_K branches) in mul_mm.comp",
+        )
+
+    if q4k_swz_a is not None and q4k_swz_a.b_bits > 0:
+        a_row = "(warp_r * WM + wsir * WSUBM + tiwr * TM + j)"
+        col_expr = q4k_swz_a.to_glsl_col_expr(a_row, "i")
+        pat_sc_a = re.compile(
+            r"^([ \t]*)#else\n"
+            r"([ \t]*)cache_a\[wsir \* TM \+ j\] = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ i\];\n"
+            r"\1#endif",
+            re.MULTILINE,
+        )
+        src = _subn_exact(
+            pat_sc_a,
+            lambda m: (
+                f"{m.group(1)}#elif {_INTEL_Q4K_SHADER_GUARD}\n"
+                f"{m.group(2)}cache_a[wsir * TM + j] = buf_a[{a_row} * SHMEM_STRIDE + {col_expr}];\n"
+                f"{m.group(1)}#else\n"
+                f"{m.group(2)}cache_a[wsir * TM + j] = buf_a[{a_row} * SHMEM_STRIDE + i];\n"
+                f"{m.group(1)}#endif"
+            ),
+            src,
+            2,
+            "scalar quant cache_a load (both ROLL_SCALAR_K branches) in mul_mm.comp",
+        )
+
+    if q4k_roll_b_load or f16_roll_b_load:
+        if q4k_roll_b_load and f16_roll_b_load:
+            roll_b_cond = f"!defined(COOPMAT) && ({_INTEL_Q4K_SHADER_GUARD} || defined(DATA_A_F16))"
+        elif q4k_roll_b_load:
+            roll_b_cond = f"!defined(COOPMAT) && {_INTEL_Q4K_SHADER_GUARD}"
+        else:
+            roll_b_cond = "!defined(COOPMAT) && defined(DATA_A_F16)"
+
+        old_b_id = (
+            "        if (gl_LocalInvocationID.x < required_work_items) {\n"
+            "            [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
+            "                if (loadc_b + l < _ne1) {"
+        )
+        new_b_id = (
+            "        if (gl_LocalInvocationID.x < required_work_items) {\n"
+            f"#if {roll_b_cond}\n"
+            "            [[dont_unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
+            "#else\n"
+            "            [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
+            "#endif\n"
+            "                if (loadc_b + l < _ne1) {"
+        )
+        src = _replace_exact(src, old_b_id, new_b_id, 1, "load_b ID branch in mul_mm.comp")
+
+        old_b_dense = (
+            "#else\n"
+            "        [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
+            "            if (loadc_b + l < BN) {"
+        )
+        new_b_dense = (
+            "#else\n"
+            f"#if {roll_b_cond}\n"
+            "        [[dont_unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
+            "#else\n"
+            "        [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
+            "#endif\n"
+            "            if (loadc_b + l < BN) {"
+        )
+        src = _replace_exact(src, old_b_dense, new_b_dense, 1, "load_b dense branch in mul_mm.comp")
+
     return src
 
 
@@ -899,10 +1631,14 @@ def export_intel_gen9_patch(
     archive_path: Path = DEFAULT_ARCHIVE_PATH,
     out_patch: Path = DEFAULT_INTEL_PATCH_PATH,
     min_speedup_pct: float = 5.0,
+    *,
+    require_hardware: bool = False,
 ) -> Path:
     """Inspect hardware-verified Intel UHD Gen9 archive entries and emit a localized unified diff."""
     archive = ConstrainedMapElitesArchive.load(archive_path)
-    winners = get_verified_intel_gen9_winners(archive, min_speedup_pct=min_speedup_pct)
+    winners = get_verified_intel_gen9_winners(
+        archive, min_speedup_pct=min_speedup_pct, require_hardware=require_hardware,
+    )
     if not winners:
         raise RuntimeError(f"No verified Intel UHD Gen9 winners (>= {min_speedup_pct}% ABBA & > Random Search) in {archive_path}")
 
@@ -923,6 +1659,14 @@ def export_intel_gen9_patch(
     mm_diff = _unified_diff(mm_rel, old_mm, new_mm)
     if mm_diff:
         diffs.append(mm_diff)
+
+    funcs_rel = "ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl"
+    funcs_path = REPO_ROOT / funcs_rel
+    old_funcs = funcs_path.read_text(encoding="utf-8")
+    new_funcs = _patch_mul_mm_funcs_intel(old_funcs, winners)
+    funcs_diff = _unified_diff(funcs_rel, old_funcs, new_funcs)
+    if funcs_diff:
+        diffs.append(funcs_diff)
 
     full_patch = "".join(diffs)
     if not full_patch.strip():

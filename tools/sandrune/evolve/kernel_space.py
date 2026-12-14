@@ -262,22 +262,25 @@ def baseline_genome(
             )
         ws = profile.warp_size
         if profile.is_intel and not profile.coopmat_support:
-            # Exact ggml-vulkan.cpp:2498-2503 + 3793-3796 on Intel UHD Gen9 (mul_mat_l disabled)
+            # Exact ggml-vulkan.cpp:3244-3259 evolved Gen9 baselines on Intel UHD (1ba10d7)
             if m <= 32 or n <= 32:
                 return KernelGenome(
                     op=op, quant_type=quant_type, device_profile=profile.name,
-                    block_size=32, warp_size=ws, bm=32, bn=32, bk=32,
-                    wm=32, wn=32, wmiter=2, tm=2, tn=2, tk=1,
+                    block_size=128, warp_size=16, bm=128, bn=32, bk=32,
+                    wm=16, wn=32, wmiter=1, tm=4, tn=2, tk=1,
                     shmem_pad=1, b_row_major=0, stage_alias_buf_a=0,
                     f16acc=1 if profile.fp16_support else 0, aligned=1,
+                    k_loop_unroll=0, load_unroll=1,
                     origin="baseline_sandrune_v06",
                 )
             return KernelGenome(
                 op=op, quant_type=quant_type, device_profile=profile.name,
-                block_size=128, warp_size=ws, bm=64, bn=64, bk=32,
-                wm=32, wn=32, wmiter=2, tm=4, tn=2, tk=1,
+                block_size=256, warp_size=ws, bm=128, bn=64,
+                bk=32 if quant_type in ("f16", "f32") else 64,
+                wm=16, wn=64, wmiter=1, tm=4, tn=4, tk=1,
                 shmem_pad=1, b_row_major=0, stage_alias_buf_a=0,
                 f16acc=1 if profile.fp16_support else 0, aligned=1,
+                k_loop_unroll=0, load_unroll=1,
                 origin="baseline_sandrune_v06",
             )
         bm = 64 if n >= 64 else 32
@@ -325,9 +328,11 @@ def baseline_genome(
         bs = profile.warp_size * (4 if use_large else 1)
         reduc = "hybrid" if use_large else "subgroup_no_shmem"
         rows = 1
-        if profile.is_nvidia and quant_type in ("q4_K", "q5_K", "iq4_xs", "mxfp4"):
+        if profile.is_nvidia and quant_type in ("q4_K", "q5_K", "q3_K", "q6_K", "iq4_xs", "mxfp4"):
             rows = 4
-        elif profile.is_nvidia and quant_type == "q4_0":
+        elif profile.is_nvidia and quant_type in ("q5_0", "iq4_nl", "q2_K", "q8_0") and n > 1:
+            rows = 4
+        elif profile.is_nvidia and quant_type in ("q4_0", "iq4_nl", "q8_0"):
             rows = 2
         elif quant_type in ("q2_0", "q2_K"):
             rows = 2

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List, Optional, Sequence
 
 from .device_profiles import DeviceProfile, OccupancyEstimate, compute_occupancy
@@ -193,10 +194,18 @@ def _stage1_algebraic_invariants(genome: KernelGenome, profile: DeviceProfile) -
                     return "swizzle_b varies inside a single TK cols fragment for coopMatLoad"
         if genome.quant_type in ("f16", "f32"):
             load_vec_a = 8 if (genome.quant_type == "f16" and (genome.op == "mul_mm_cm1" or profile.fp16_support)) else 4
+        elif genome.quant_type in ("q4_K", "q5_K", "q4_0", "q4_1", "q5_1"):
+            load_vec_a = 8
+        elif genome.quant_type in ("q3_K", "q6_K", "tq2_0"):
+            load_vec_a = 2 if profile.is_nvidia else 8
+        elif genome.quant_type in ("q2_0", "q5_0", "q8_0", "q2_K"):
+            load_vec_a = 4 if profile.is_nvidia else 8
+        elif genome.quant_type == "q1_0":
+            load_vec_a = 16
         else:
-            load_vec_a = 8 if (genome.use_uvec4_q4k_a == 1 and genome.quant_type == "q4_K") else (
-                4 if genome.quant_type in ("q4_K", "q5_K", "q8_0", "q2_K") else 2
-            )
+            load_vec_a = 8
+        if genome.use_uvec4_q4k_a != 0:
+            return "use_uvec4_q4k_a is retired (mainline already uses 8-weight uvec4 Q4_K loading)"
         if genome.bk < load_vec_a or (genome.bk % load_vec_a) != 0 or (genome.block_size * load_vec_a) < genome.bk or ((genome.block_size * load_vec_a) % genome.bk) != 0:
             return "loadstride_a invalid"
         load_vec_b = 8 if (genome.op == "mul_mm_cm1" or profile.fp16_support) else 4
@@ -250,6 +259,7 @@ def static_prefilter(
     compile_spirv: bool = True,
     require_zero_spills: bool = True,
     use_glslc_opt: Optional[bool] = None,
+    out_dir: Optional[Path] = None,
 ) -> PrefilterVerdict:
     """
     Run the 4-stage static pre-filter on a candidate KernelGenome.
@@ -328,7 +338,7 @@ def static_prefilter(
     # Stage 4: Compile GLSL -> SPIR-V, spirv-val, static IR + VGPR/occupancy roofline
     emitted: Optional[EmittedShader] = None
     if compile_spirv and not profile.is_cpu:
-        emitted = emit_and_compile(genome, profile=profile, use_glslc_opt=use_glslc_opt)
+        emitted = emit_and_compile(genome, profile=profile, use_glslc_opt=use_glslc_opt, out_dir=out_dir)
         if not emitted.spirv_valid:
             return PrefilterVerdict(
                 passed=False, stage_failed="stage4_spirv",
