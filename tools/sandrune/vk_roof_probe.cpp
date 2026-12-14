@@ -102,6 +102,7 @@ constexpr VkFlags VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT = 0x00000800u;
 constexpr VkFlags VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT = 0x00002000u;
 constexpr VkFlags VK_ACCESS_SHADER_READ_BIT = 0x00000020u;
 constexpr VkFlags VK_ACCESS_SHADER_WRITE_BIT = 0x00000040u;
+constexpr VkFlags VK_ACCESS_TRANSFER_READ_BIT = 0x00000800u;
 constexpr VkFlags VK_ACCESS_TRANSFER_WRITE_BIT = 0x00001000u;
 
 struct VkExtensionProperties {
@@ -411,6 +412,15 @@ struct VkQueryPoolCreateInfo { VkStructureType sType; const void* pNext; VkFlags
 
 struct VkApi {
     void* lib = nullptr;
+    VkApi() = default;
+    VkApi(const VkApi&) = delete;
+    VkApi& operator=(const VkApi&) = delete;
+    ~VkApi() {
+        if (lib) {
+            dlclose(lib);
+            lib = nullptr;
+        }
+    }
     VkResult (*vkCreateInstance)(const VkInstanceCreateInfo*, const void*, VkInstance*) = nullptr;
     void (*vkDestroyInstance)(VkInstance, const void*) = nullptr;
     void* (*vkGetInstanceProcAddr)(VkInstance, const char*) = nullptr;
@@ -602,6 +612,139 @@ struct BuiltPipeline {
     VkPipeline pipeline = nullptr;
 };
 
+struct VkInstanceGuard {
+    VkApi& vk;
+    VkInstance h = nullptr;
+    explicit VkInstanceGuard(VkApi& v) : vk(v) {}
+    VkInstanceGuard(const VkInstanceGuard&) = delete;
+    VkInstanceGuard& operator=(const VkInstanceGuard&) = delete;
+    ~VkInstanceGuard() {
+        if (h && vk.vkDestroyInstance) {
+            vk.vkDestroyInstance(h, nullptr);
+        }
+    }
+};
+
+struct VkDeviceGuard {
+    VkApi& vk;
+    VkDevice h = nullptr;
+    explicit VkDeviceGuard(VkApi& v) : vk(v) {}
+    VkDeviceGuard(const VkDeviceGuard&) = delete;
+    VkDeviceGuard& operator=(const VkDeviceGuard&) = delete;
+    ~VkDeviceGuard() {
+        if (h && vk.vkDestroyDevice) {
+            vk.vkDestroyDevice(h, nullptr);
+        }
+    }
+};
+
+template <typename Handle, typename DestroyFn>
+struct VkChildGuard {
+    VkDevice dev = nullptr;
+    Handle h = nullptr;
+    DestroyFn destroy_fn{};
+    VkChildGuard(VkDevice d, DestroyFn fn) : dev(d), destroy_fn(fn) {}
+    VkChildGuard(const VkChildGuard&) = delete;
+    VkChildGuard& operator=(const VkChildGuard&) = delete;
+    ~VkChildGuard() {
+        if (dev && h && destroy_fn) {
+            destroy_fn(dev, h, nullptr);
+        }
+    }
+};
+
+template <typename Handle, typename DestroyFn>
+static VkChildGuard<Handle, DestroyFn> make_child_guard(VkDevice dev, DestroyFn fn) {
+    return VkChildGuard<Handle, DestroyFn>(dev, fn);
+}
+
+struct ScopedGpuBuf {
+    VkApi* vk = nullptr;
+    VkDevice dev = nullptr;
+    GpuBuf data{};
+    ScopedGpuBuf() = default;
+    ScopedGpuBuf(VkApi& v, VkDevice d) : vk(&v), dev(d) {}
+    ScopedGpuBuf(const ScopedGpuBuf&) = delete;
+    ScopedGpuBuf& operator=(const ScopedGpuBuf&) = delete;
+    ScopedGpuBuf(ScopedGpuBuf&& o) noexcept : vk(o.vk), dev(o.dev), data(o.data) {
+        o.vk = nullptr;
+        o.dev = nullptr;
+        o.data = {};
+    }
+    ScopedGpuBuf& operator=(ScopedGpuBuf&& o) noexcept {
+        if (this != &o) {
+            reset();
+            vk = o.vk;
+            dev = o.dev;
+            data = o.data;
+            o.vk = nullptr;
+            o.dev = nullptr;
+            o.data = {};
+        }
+        return *this;
+    }
+    ~ScopedGpuBuf() { reset(); }
+    void reset() {
+        if (vk && dev) {
+            if (data.buf && vk->vkDestroyBuffer) vk->vkDestroyBuffer(dev, data.buf, nullptr);
+            if (data.mem && vk->vkFreeMemory) vk->vkFreeMemory(dev, data.mem, nullptr);
+        }
+        data = {};
+    }
+    const GpuBuf& get() const { return data; }
+};
+
+struct ScopedPipeline {
+    VkApi* vk = nullptr;
+    VkDevice dev = nullptr;
+    BuiltPipeline data{};
+    ScopedPipeline() = default;
+    ScopedPipeline(VkApi& v, VkDevice d) : vk(&v), dev(d) {}
+    ScopedPipeline(const ScopedPipeline&) = delete;
+    ScopedPipeline& operator=(const ScopedPipeline&) = delete;
+    ScopedPipeline(ScopedPipeline&& o) noexcept : vk(o.vk), dev(o.dev), data(o.data) {
+        o.vk = nullptr;
+        o.dev = nullptr;
+        o.data = {};
+    }
+    ScopedPipeline& operator=(ScopedPipeline&& o) noexcept {
+        if (this != &o) {
+            reset();
+            vk = o.vk;
+            dev = o.dev;
+            data = o.data;
+            o.vk = nullptr;
+            o.dev = nullptr;
+            o.data = {};
+        }
+        return *this;
+    }
+    ~ScopedPipeline() { reset(); }
+    void reset() {
+        if (vk && dev) {
+            if (data.pipeline && vk->vkDestroyPipeline) vk->vkDestroyPipeline(dev, data.pipeline, nullptr);
+            if (data.module && vk->vkDestroyShaderModule) vk->vkDestroyShaderModule(dev, data.module, nullptr);
+        }
+        data = {};
+    }
+    VkPipeline pipeline() const { return data.pipeline; }
+};
+
+struct ScopedMappedMemory {
+    VkApi& vk;
+    VkDevice dev;
+    VkDeviceMemory mem;
+    void* ptr = nullptr;
+    ScopedMappedMemory(VkApi& v, VkDevice d, VkDeviceMemory m) : vk(v), dev(d), mem(m) {}
+    ScopedMappedMemory(const ScopedMappedMemory&) = delete;
+    ScopedMappedMemory& operator=(const ScopedMappedMemory&) = delete;
+    ~ScopedMappedMemory() {
+        if (ptr && vk.vkUnmapMemory) {
+            vk.vkUnmapMemory(dev, mem);
+        }
+    }
+};
+
 struct TimingStats {
     double median_us = 0.0;
     double iqr_us = 0.0;
@@ -617,27 +760,96 @@ struct ProbeArgs {
     int iters = 3;
 };
 
+template <size_t N>
+static std::string cstr_bounded(const char (&arr)[N]) {
+    return std::string(arr, ::strnlen(arr, sizeof(arr)));
+}
+
 static std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20 || c >= 0x7f) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", unsigned(c));
-                    out += buf;
-                } else {
-                    out += char(c);
-                }
+    auto emit_u16 = [&](uint32_t u) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "\\u%04x", unsigned(u & 0xFFFFu));
+        out += buf;
+    };
+    auto emit_cp = [&](uint32_t cp) {
+        if (cp <= 0xFFFFu) {
+            emit_u16(cp);
+        } else {
+            uint32_t v = cp - 0x10000u;
+            emit_u16(0xD800u + ((v >> 10) & 0x3FFu));
+            emit_u16(0xDC00u + (v & 0x3FFu));
         }
+    };
+
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80u) {
+            switch (c) {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20u || c == 0x7Fu) {
+                        emit_u16(c);
+                    } else {
+                        out += static_cast<char>(c);
+                    }
+            }
+            ++i;
+            continue;
+        }
+        auto is_cont = [](unsigned char b) -> bool {
+            return (b & 0xC0u) == 0x80u;
+        };
+        if (c >= 0xC2u && c <= 0xDFu && i + 1 < n) {
+            unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            if (is_cont(c1)) {
+                uint32_t cp = (uint32_t(c & 0x1Fu) << 6) | uint32_t(c1 & 0x3Fu);
+                emit_cp(cp);
+                i += 2;
+                continue;
+            }
+        } else if (c >= 0xE0u && c <= 0xEFu && i + 2 < n) {
+            unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+            bool valid_lead = is_cont(c1) && is_cont(c2) &&
+                              !(c == 0xE0u && c1 < 0xA0u) &&
+                              !(c == 0xEDu && c1 > 0x9Fu);
+            if (valid_lead) {
+                uint32_t cp = (uint32_t(c & 0x0Fu) << 12) |
+                              (uint32_t(c1 & 0x3Fu) << 6) |
+                              uint32_t(c2 & 0x3Fu);
+                emit_cp(cp);
+                i += 3;
+                continue;
+            }
+        } else if (c >= 0xF0u && c <= 0xF4u && i + 3 < n) {
+            unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+            unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
+            bool valid_lead = is_cont(c1) && is_cont(c2) && is_cont(c3) &&
+                              !(c == 0xF0u && c1 < 0x90u) &&
+                              !(c == 0xF4u && c1 > 0x8Fu);
+            if (valid_lead) {
+                uint32_t cp = (uint32_t(c & 0x07u) << 18) |
+                              (uint32_t(c1 & 0x3Fu) << 12) |
+                              (uint32_t(c2 & 0x3Fu) << 6) |
+                              uint32_t(c3 & 0x3Fu);
+                emit_cp(cp);
+                i += 4;
+                continue;
+            }
+        }
+        emit_cp(0xFFFDu);
+        ++i;
     }
     return out;
 }
@@ -760,17 +972,17 @@ static uint32_t find_mem_type(const VkPhysicalDeviceMemoryProperties& mp, uint32
     throw std::runtime_error("No suitable Vulkan memoryType found");
 }
 
-static GpuBuf create_buf(
+static ScopedGpuBuf create_buf(
     VkApi& vk, VkDevice dev, const VkPhysicalDeviceMemoryProperties& mp,
     VkDeviceSize size, VkFlags usage, VkFlags mem_flags, bool allow_host_fallback
 ) {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, size, usage, 0, 0, nullptr};
-    GpuBuf out;
-    out.logical_size = size;
-    VK_TRY(vk.vkCreateBuffer(dev, &bi, nullptr, &out.buf));
+    ScopedGpuBuf out(vk, dev);
+    out.data.logical_size = size;
+    VK_TRY(vk.vkCreateBuffer(dev, &bi, nullptr, &out.data.buf));
     VkMemoryRequirements mr{};
-    vk.vkGetBufferMemoryRequirements(dev, out.buf, &mr);
-    out.alloc_size = mr.size;
+    vk.vkGetBufferMemoryRequirements(dev, out.data.buf, &mr);
+    out.data.alloc_size = mr.size;
     uint32_t mt = 0;
     bool found = false;
     for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
@@ -785,22 +997,15 @@ static GpuBuf create_buf(
         found = true;
     }
     if (!found) {
-        vk.vkDestroyBuffer(dev, out.buf, nullptr);
         throw std::runtime_error("No compatible Vulkan memory type for requested flags");
     }
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
-    VK_TRY(vk.vkAllocateMemory(dev, &mai, nullptr, &out.mem));
-    VK_TRY(vk.vkBindBufferMemory(dev, out.buf, out.mem, 0));
+    VK_TRY(vk.vkAllocateMemory(dev, &mai, nullptr, &out.data.mem));
+    VK_TRY(vk.vkBindBufferMemory(dev, out.data.buf, out.data.mem, 0));
     return out;
 }
 
-static void destroy_buf(VkApi& vk, VkDevice dev, GpuBuf& b) {
-    if (b.buf) vk.vkDestroyBuffer(dev, b.buf, nullptr);
-    if (b.mem) vk.vkFreeMemory(dev, b.mem, nullptr);
-    b = {};
-}
-
-static BuiltPipeline load_compute_pipeline(
+static ScopedPipeline load_compute_pipeline(
     VkApi& vk, VkDevice dev, VkPipelineLayout layout, const std::string& spv_path
 ) {
     std::ifstream ifs(spv_path, std::ios::binary | std::ios::ate);
@@ -818,16 +1023,16 @@ static BuiltPipeline load_compute_pipeline(
         throw std::runtime_error("Failed reading SPIR-V file: " + spv_path);
     }
 
-    BuiltPipeline bp{};
+    ScopedPipeline bp(vk, dev);
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sz, code.data()};
-    VK_TRY(vk.vkCreateShaderModule(dev, &smci, nullptr, &bp.module));
+    VK_TRY(vk.vkCreateShaderModule(dev, &smci, nullptr, &bp.data.module));
 
     VkPipelineShaderStageCreateInfo ssci{
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
         nullptr,
         0,
         VK_SHADER_STAGE_COMPUTE_BIT,
-        bp.module,
+        bp.data.module,
         "main",
         nullptr,
     };
@@ -840,14 +1045,8 @@ static BuiltPipeline load_compute_pipeline(
         nullptr,
         -1,
     };
-    VK_TRY(vk.vkCreateComputePipelines(dev, nullptr, 1, &cpci, nullptr, &bp.pipeline));
+    VK_TRY(vk.vkCreateComputePipelines(dev, nullptr, 1, &cpci, nullptr, &bp.data.pipeline));
     return bp;
-}
-
-static void destroy_pipeline(VkApi& vk, VkDevice dev, BuiltPipeline& bp) {
-    if (bp.pipeline) vk.vkDestroyPipeline(dev, bp.pipeline, nullptr);
-    if (bp.module) vk.vkDestroyShaderModule(dev, bp.module, nullptr);
-    bp = {};
 }
 
 static uint32_t read_sink_xor(
@@ -858,6 +1057,23 @@ static uint32_t read_sink_xor(
     VkCommandBufferBeginInfo cbi{
         VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     VK_TRY(vk.vkBeginCommandBuffer(cmd, &cbi));
+    VkMemoryBarrier mb{
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        nullptr,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT,
+    };
+    vk.vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0,
+        1,
+        &mb,
+        0,
+        nullptr,
+        0,
+        nullptr);
     VkBufferCopy copy{0, 0, sink_bytes};
     vk.vkCmdCopyBuffer(cmd, sink_dev.buf, sink_stg.buf, 1, &copy);
     VK_TRY(vk.vkEndCommandBuffer(cmd));
@@ -865,16 +1081,23 @@ static uint32_t read_sink_xor(
     VK_TRY(vk.vkQueueSubmit(q, 1, &si, fence));
     VK_TRY(vk.vkWaitForFences(dev, 1, &fence, 1, ~0ULL));
 
-    void* ptr = nullptr;
-    VK_TRY(vk.vkMapMemory(dev, sink_stg.mem, 0, sink_bytes, 0, &ptr));
-    const uint32_t* words = reinterpret_cast<const uint32_t*>(ptr);
+    ScopedMappedMemory mapped(vk, dev, sink_stg.mem);
+    VK_TRY(vk.vkMapMemory(dev, sink_stg.mem, 0, sink_bytes, 0, &mapped.ptr));
+    const uint32_t* words = reinterpret_cast<const uint32_t*>(mapped.ptr);
     size_t n_words = sink_bytes / sizeof(uint32_t);
-    uint32_t xr = 0;
+    bool any_nonzero = false;
+    uint32_t h = 2166136261u;
     for (size_t i = 0; i < n_words; ++i) {
-        xr ^= words[i];
+        uint32_t w = words[i];
+        if (w != 0u) {
+            any_nonzero = true;
+        }
+        h = (h ^ w) * 16777619u;
     }
-    vk.vkUnmapMemory(dev, sink_stg.mem);
-    return xr;
+    if (!any_nonzero) {
+        return 0u;
+    }
+    return (h == 0u) ? 1u : h;
 }
 
 static void clear_sink(
@@ -899,11 +1122,42 @@ static void clear_sink(
     VK_TRY(vk.vkWaitForFences(dev, 1, &fence, 1, ~0ULL));
 }
 
+static void barrier_compute_to_compute(
+    VkApi& vk, VkDevice dev, VkQueue q, VkCommandBuffer cmd, VkFence fence
+) {
+    VK_TRY(vk.vkResetFences(dev, 1, &fence));
+    VkCommandBufferBeginInfo cbi{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    VK_TRY(vk.vkBeginCommandBuffer(cmd, &cbi));
+    VkMemoryBarrier mb{
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        nullptr,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT,
+    };
+    vk.vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0,
+        1,
+        &mb,
+        0,
+        nullptr,
+        0,
+        nullptr);
+    VK_TRY(vk.vkEndCommandBuffer(cmd));
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+    VK_TRY(vk.vkQueueSubmit(q, 1, &si, fence));
+    VK_TRY(vk.vkWaitForFences(dev, 1, &fence, 1, ~0ULL));
+}
+
 static double dispatch_timed_us(
     VkApi& vk, VkDevice dev, VkQueue q, VkCommandBuffer cmd, VkFence fence,
     VkQueryPool qp, bool use_gpu_ts, uint64_t ts_mask, float ts_period_ns,
     VkPipelineLayout layout, VkPipeline pipe, VkDescriptorSet ds,
-    const RoofPushConstants& pc, uint32_t wg_x, int iters
+    const RoofPushConstants& pc, uint32_t wg_x, int iters,
+    uint64_t* out_ts_delta = nullptr
 ) {
     VK_TRY(vk.vkResetFences(dev, 1, &fence));
     VkCommandBufferBeginInfo cbi{
@@ -956,10 +1210,22 @@ static double dispatch_timed_us(
         VK_TRY(vk.vkGetQueryPoolResults(
             dev, qp, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         uint64_t delta = (ts[1] - ts[0]) & ts_mask;
-        if (delta > 0) {
-            double ns = double(delta) * double(ts_period_ns);
-            return (ns / 1000.0) / double(iters);
+        if (out_ts_delta) {
+            *out_ts_delta = delta;
         }
+        if (delta == 0) {
+            if (out_ts_delta) {
+                double wall_us = std::chrono::duration<double, std::micro>(wall1 - wall0).count();
+                return wall_us / double(iters);
+            }
+            throw std::runtime_error(
+                "GPU timestamp query returned delta == 0 while gpu_timestamp timing is active");
+        }
+        double ns = double(delta) * double(ts_period_ns);
+        return (ns / 1000.0) / double(iters);
+    }
+    if (out_ts_delta) {
+        *out_ts_delta = 0;
     }
     double wall_us = std::chrono::duration<double, std::micro>(wall1 - wall0).count();
     return wall_us / double(iters);
@@ -997,6 +1263,30 @@ static TimingStats benchmark_kernel(
     return summarize_samples(std::move(samples));
 }
 
+static long long parse_strict_ll(
+    const std::string& s, const char* flag, long long min_val, long long max_val
+) {
+    if (s.empty() || !(s[0] == '-' || (s[0] >= '0' && s[0] <= '9'))) {
+        throw std::runtime_error(std::string("Invalid integer for ") + flag + ": '" + s + "'");
+    }
+    size_t pos = 0;
+    long long v = 0;
+    try {
+        v = std::stoll(s, &pos, 10);
+    } catch (const std::exception&) {
+        throw std::runtime_error(std::string("Invalid or out-of-range integer for ") + flag + ": '" + s + "'");
+    }
+    if (pos != s.size()) {
+        throw std::runtime_error(std::string("Trailing junk in integer for ") + flag + ": '" + s + "'");
+    }
+    if (v < min_val || v > max_val) {
+        std::ostringstream msg;
+        msg << flag << " value " << v << " out of range [" << min_val << ", " << max_val << "]";
+        throw std::runtime_error(msg.str());
+    }
+    return v;
+}
+
 static ProbeArgs parse_args(int argc, char** argv) {
     ProbeArgs a;
     for (int i = 1; i < argc; ++i) {
@@ -1008,24 +1298,21 @@ static ProbeArgs parse_args(int argc, char** argv) {
             return argv[++i];
         };
         if (arg == "--device") {
-            long v = std::stol(need_val("--device"));
-            if (v < 0) throw std::runtime_error("--device must be >= 0");
+            long long v = parse_strict_ll(
+                need_val("--device"), "--device", 0LL,
+                static_cast<long long>(std::numeric_limits<uint32_t>::max()));
             a.device_idx = uint32_t(v);
         } else if (arg == "--spv-dir") {
             a.spv_dir = need_val("--spv-dir");
         } else if (arg == "--size-mib") {
-            long long v = std::stoll(need_val("--size-mib"));
-            if (v < 4 || v > 2048) throw std::runtime_error("--size-mib must be in [4, 2048]");
+            long long v = parse_strict_ll(need_val("--size-mib"), "--size-mib", 4LL, 2048LL);
             a.size_mib = uint64_t(v);
         } else if (arg == "--reps") {
-            a.reps = std::stoi(need_val("--reps"));
-            if (a.reps < 3 || a.reps > 200) throw std::runtime_error("--reps must be in [3, 200]");
+            a.reps = int(parse_strict_ll(need_val("--reps"), "--reps", 3LL, 200LL));
         } else if (arg == "--warmup") {
-            a.warmup = std::stoi(need_val("--warmup"));
-            if (a.warmup < 0 || a.warmup > 50) throw std::runtime_error("--warmup must be in [0, 50]");
+            a.warmup = int(parse_strict_ll(need_val("--warmup"), "--warmup", 0LL, 50LL));
         } else if (arg == "--iters") {
-            a.iters = std::stoi(need_val("--iters"));
-            if (a.iters < 1 || a.iters > 64) throw std::runtime_error("--iters must be in [1, 64]");
+            a.iters = int(parse_strict_ll(need_val("--iters"), "--iters", 1LL, 64LL));
         } else {
             throw std::runtime_error("Unknown argument: " + arg);
         }
@@ -1054,8 +1341,9 @@ int main(int argc, char** argv) {
         };
         VkInstanceCreateInfo ici{
             VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, 0, nullptr};
-        VkInstance inst = nullptr;
-        VK_TRY(vk.vkCreateInstance(&ici, nullptr, &inst));
+        VkInstanceGuard inst_guard(vk);
+        VK_TRY(vk.vkCreateInstance(&ici, nullptr, &inst_guard.h));
+        VkInstance inst = inst_guard.h;
         vk.init_instance_ext(inst);
 
         uint32_t n_devs = 0;
@@ -1082,9 +1370,10 @@ int main(int argc, char** argv) {
         bool has_driver_props_ext = false;
         bool has_mem_budget_ext = false;
         for (const auto& ep : exts) {
-            if (std::strcmp(ep.extensionName, "VK_KHR_driver_properties") == 0) {
+            std::string ext_name = cstr_bounded(ep.extensionName);
+            if (ext_name == "VK_KHR_driver_properties") {
                 has_driver_props_ext = true;
-            } else if (std::strcmp(ep.extensionName, "VK_EXT_memory_budget") == 0) {
+            } else if (ext_name == "VK_EXT_memory_budget") {
                 has_mem_budget_ext = true;
             }
         }
@@ -1114,11 +1403,13 @@ int main(int argc, char** argv) {
                 device_uuid = hex_uuid(id_props.deviceUUID);
             }
             if (id_props.pNext) {
-                if (drv_props.driverName[0] != '\0') {
-                    driver_name = drv_props.driverName;
+                std::string dname = cstr_bounded(drv_props.driverName);
+                std::string dinfo = cstr_bounded(drv_props.driverInfo);
+                if (!dname.empty()) {
+                    driver_name = dname;
                 }
-                if (drv_props.driverInfo[0] != '\0') {
-                    driver_info = drv_props.driverInfo;
+                if (!dinfo.empty()) {
+                    driver_info = dinfo;
                 }
             }
         }
@@ -1163,6 +1454,15 @@ int main(int argc, char** argv) {
         if (size_bytes < 16384ULL) {
             throw std::runtime_error("Effective buffer size too small");
         }
+        if (props.limits.maxStorageBufferRange > 0u &&
+            size_bytes > uint64_t(props.limits.maxStorageBufferRange)) {
+            std::ostringstream msg;
+            msg << "Buffer size_bytes=" << size_bytes
+                << " exceeds device limits.maxStorageBufferRange=" << props.limits.maxStorageBufferRange
+                << " bytes (size_mib=" << args.size_mib
+                << "). Retry with smaller --size-mib.";
+            throw std::runtime_error(msg.str());
+        }
         const uint64_t sink_bytes = 4096ULL;
         const uint64_t requested_dev_bytes = 2ULL * size_bytes + (4ULL * 1024ULL * 1024ULL);
         const uint64_t budget_base = mem_budget_used ? dev_local_avail : dev_local_total;
@@ -1200,7 +1500,9 @@ int main(int argc, char** argv) {
             throw std::runtime_error("No compute-capable Vulkan queue family found");
         }
         const uint32_t ts_valid_bits = qfs[qf_idx].timestampValidBits;
-        const bool use_gpu_ts = (ts_valid_bits > 0 && props.limits.timestampPeriod > 0.0f);
+        bool use_gpu_ts = (ts_valid_bits > 0 &&
+                           std::isfinite(props.limits.timestampPeriod) &&
+                           props.limits.timestampPeriod > 0.0f);
         const uint64_t ts_mask = (ts_valid_bits >= 64)
             ? ~0ULL
             : ((ts_valid_bits > 0) ? ((1ULL << ts_valid_bits) - 1ULL) : 0ULL);
@@ -1209,8 +1511,9 @@ int main(int argc, char** argv) {
         VkDeviceQueueCreateInfo dqci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, qf_idx, 1, &q_prio};
         VkDeviceCreateInfo dci{
             VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &dqci, 0, nullptr, 0, nullptr, nullptr};
-        VkDevice dev = nullptr;
-        VK_TRY(vk.vkCreateDevice(pd, &dci, nullptr, &dev));
+        VkDeviceGuard dev_guard(vk);
+        VK_TRY(vk.vkCreateDevice(pd, &dci, nullptr, &dev_guard.h));
+        VkDevice dev = dev_guard.h;
 
         VkQueue q = nullptr;
         vk.vkGetDeviceQueue(dev, qf_idx, 0, &q);
@@ -1218,11 +1521,11 @@ int main(int argc, char** argv) {
         // Allocate device buffers: src (size_bytes), dst (size_bytes), sink_dev + sink_stg.
         const VkFlags dev_usage =
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        GpuBuf buf_src = create_buf(vk, dev, mp, size_bytes, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
-        GpuBuf buf_dst = create_buf(vk, dev, mp, size_bytes, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
-        GpuBuf buf_sink = create_buf(
+        ScopedGpuBuf buf_src_guard = create_buf(vk, dev, mp, size_bytes, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+        ScopedGpuBuf buf_dst_guard = create_buf(vk, dev, mp, size_bytes, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+        ScopedGpuBuf buf_sink_guard = create_buf(
             vk, dev, mp, sink_bytes, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
-        GpuBuf buf_sink_stg = create_buf(
+        ScopedGpuBuf buf_sink_stg_guard = create_buf(
             vk,
             dev,
             mp,
@@ -1230,6 +1533,10 @@ int main(int argc, char** argv) {
             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             false);
+        const GpuBuf& buf_src = buf_src_guard.get();
+        const GpuBuf& buf_dst = buf_dst_guard.get();
+        const GpuBuf& buf_sink = buf_sink_guard.get();
+        const GpuBuf& buf_sink_stg = buf_sink_stg_guard.get();
 
         // Descriptor layout with 3 storage buffers shared cleanly across all 5 probe shaders.
         std::array<VkDescriptorSetLayoutBinding, 3> bindings{{
@@ -1239,19 +1546,22 @@ int main(int argc, char** argv) {
         }};
         VkDescriptorSetLayoutCreateInfo dslci{
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, uint32_t(bindings.size()), bindings.data()};
-        VkDescriptorSetLayout dsl = nullptr;
-        VK_TRY(vk.vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl));
+        auto dsl_guard = make_child_guard<VkDescriptorSetLayout>(dev, vk.vkDestroyDescriptorSetLayout);
+        VK_TRY(vk.vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl_guard.h));
+        VkDescriptorSetLayout dsl = dsl_guard.h;
 
         VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(RoofPushConstants)};
         VkPipelineLayoutCreateInfo plci{
             VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 1, &pcr};
-        VkPipelineLayout pipe_layout = nullptr;
-        VK_TRY(vk.vkCreatePipelineLayout(dev, &plci, nullptr, &pipe_layout));
+        auto pipe_layout_guard = make_child_guard<VkPipelineLayout>(dev, vk.vkDestroyPipelineLayout);
+        VK_TRY(vk.vkCreatePipelineLayout(dev, &plci, nullptr, &pipe_layout_guard.h));
+        VkPipelineLayout pipe_layout = pipe_layout_guard.h;
 
         VkDescriptorPoolSize dp_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6};
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 1, &dp_size};
-        VkDescriptorPool dpool = nullptr;
-        VK_TRY(vk.vkCreateDescriptorPool(dev, &dpci, nullptr, &dpool));
+        auto dpool_guard = make_child_guard<VkDescriptorPool>(dev, vk.vkDestroyDescriptorPool);
+        VK_TRY(vk.vkCreateDescriptorPool(dev, &dpci, nullptr, &dpool_guard.h));
+        VkDescriptorPool dpool = dpool_guard.h;
 
         std::array<VkDescriptorSetLayout, 2> dsls{dsl, dsl};
         VkDescriptorSetAllocateInfo dsai{
@@ -1276,45 +1586,54 @@ int main(int argc, char** argv) {
 
         VkCommandPoolCreateInfo cpci{
             VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qf_idx};
-        VkCommandPool cpool = nullptr;
-        VK_TRY(vk.vkCreateCommandPool(dev, &cpci, nullptr, &cpool));
+        auto cpool_guard = make_child_guard<VkCommandPool>(dev, vk.vkDestroyCommandPool);
+        VK_TRY(vk.vkCreateCommandPool(dev, &cpci, nullptr, &cpool_guard.h));
+        VkCommandPool cpool = cpool_guard.h;
 
         VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cpool, 0, 1};
         VkCommandBuffer cmd = nullptr;
         VK_TRY(vk.vkAllocateCommandBuffers(dev, &cbai, &cmd));
 
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
-        VkFence fence = nullptr;
-        VK_TRY(vk.vkCreateFence(dev, &fci, nullptr, &fence));
+        auto fence_guard = make_child_guard<VkFence>(dev, vk.vkDestroyFence);
+        VK_TRY(vk.vkCreateFence(dev, &fci, nullptr, &fence_guard.h));
+        VkFence fence = fence_guard.h;
 
-        VkQueryPool qp = nullptr;
+        auto qp_guard = make_child_guard<VkQueryPool>(dev, vk.vkDestroyQueryPool);
         if (use_gpu_ts) {
             VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0};
-            VK_TRY(vk.vkCreateQueryPool(dev, &qpci, nullptr, &qp));
+            VK_TRY(vk.vkCreateQueryPool(dev, &qpci, nullptr, &qp_guard.h));
         }
+        VkQueryPool qp = qp_guard.h;
 
-        BuiltPipeline p_fill = load_compute_pipeline(vk, dev, pipe_layout, args.spv_dir + "/fill_entropy.spv");
-        BuiltPipeline p_read = load_compute_pipeline(vk, dev, pipe_layout, args.spv_dir + "/stream_read_uvec4.spv");
-        BuiltPipeline p_copy = load_compute_pipeline(vk, dev, pipe_layout, args.spv_dir + "/stream_copy_uvec4.spv");
-        BuiltPipeline p_strided = load_compute_pipeline(vk, dev, pipe_layout, args.spv_dir + "/strided_qblock_read.spv");
-        BuiltPipeline p_fma = load_compute_pipeline(vk, dev, pipe_layout, args.spv_dir + "/fma_intensity_sweep.spv");
+        ScopedPipeline p_fill = load_compute_pipeline(vk, dev, pipe_layout, args.spv_dir + "/fill_entropy.spv");
+        ScopedPipeline p_read = load_compute_pipeline(vk, dev, pipe_layout, args.spv_dir + "/stream_read_uvec4.spv");
+        ScopedPipeline p_copy = load_compute_pipeline(vk, dev, pipe_layout, args.spv_dir + "/stream_copy_uvec4.spv");
+        ScopedPipeline p_strided = load_compute_pipeline(vk, dev, pipe_layout, args.spv_dir + "/strided_qblock_read.spv");
+        ScopedPipeline p_fma = load_compute_pipeline(vk, dev, pipe_layout, args.spv_dir + "/fma_intensity_sweep.spv");
 
         const uint32_t max_wg_x = std::max<uint32_t>(1u, std::min<uint32_t>(65535u, props.limits.maxComputeWorkGroupCount[0]));
 
         // Initialize src buffer with high-entropy finite FP32 values in [0.5, 1.0) to defeat memory compression.
+        // Also probes GPU timestamp query delta pre-measurement so broken timestamps switch cleanly to host_wall_clock.
         uint32_t cksum_fill = 0;
         {
             uint32_t n_words = uint32_t(size_bytes / 4ULL);
             uint32_t wg_x = std::min<uint32_t>(max_wg_x, std::max<uint32_t>(1u, (n_words + 1023u) / 1024u));
             RoofPushConstants pc{n_words, 0, 0, 0, 0x9e3779b9u, 0.0f, 0.0f, 0.0f};
             clear_sink(vk, dev, q, cmd, fence, buf_sink, sink_bytes);
+            uint64_t fill_ts_delta = 0;
             (void)dispatch_timed_us(
                 vk, dev, q, cmd, fence, qp, use_gpu_ts, ts_mask, props.limits.timestampPeriod,
-                pipe_layout, p_fill.pipeline, dsets[0], pc, wg_x, 1);
+                pipe_layout, p_fill.pipeline(), dsets[0], pc, wg_x, 1, &fill_ts_delta);
+            if (use_gpu_ts && fill_ts_delta == 0) {
+                use_gpu_ts = false;
+            }
             cksum_fill = read_sink_xor(vk, dev, q, cmd, fence, buf_sink, buf_sink_stg, sink_bytes);
             if (cksum_fill == 0u) {
                 throw std::runtime_error("fill_entropy produced zero checksum");
             }
+            barrier_compute_to_compute(vk, dev, q, cmd, fence);
         }
 
         // Control 1: Raw contiguous uvec4 streaming read roof.
@@ -1324,7 +1643,7 @@ int main(int argc, char** argv) {
         RoofPushConstants pc_read{uint32_t(n_uvec4), 0, 0, 0, 1u, 0.0f, 0.0f, 0.0f};
         TimingStats st_read = benchmark_kernel(
             vk, dev, q, cmd, fence, qp, use_gpu_ts, ts_mask, props.limits.timestampPeriod,
-            pipe_layout, p_read.pipeline, dsets[0], pc_read, wg_stream, args.warmup, args.reps, args.iters,
+            pipe_layout, p_read.pipeline(), dsets[0], pc_read, wg_stream, args.warmup, args.reps, args.iters,
             buf_sink, buf_sink_stg, sink_bytes, &cksum_read);
         const double stream_read_gbs = (double(size_bytes) / st_read.median_us) / 1000.0;
 
@@ -1334,7 +1653,7 @@ int main(int argc, char** argv) {
         RoofPushConstants pc_copy{uint32_t(n_uvec4), 0, 0, 0, 1u, 0.0f, 0.0f, 0.0f};
         TimingStats st_copy = benchmark_kernel(
             vk, dev, q, cmd, fence, qp, use_gpu_ts, ts_mask, props.limits.timestampPeriod,
-            pipe_layout, p_copy.pipeline, dsets[0], pc_copy, wg_stream, args.warmup, args.reps, args.iters,
+            pipe_layout, p_copy.pipeline(), dsets[0], pc_copy, wg_stream, args.warmup, args.reps, args.iters,
             buf_sink, buf_sink_stg, sink_bytes, &cksum_copy);
         const double stream_copy_gbs = (double(copy_bytes) / st_copy.median_us) / 1000.0;
 
@@ -1363,7 +1682,7 @@ int main(int argc, char** argv) {
         std::vector<StridedResult> strided_results;
         const uint32_t num_rows = (args.size_mib >= 16) ? 4096u : 2048u;
         const uint64_t safe_bytes = size_bytes - 256ULL;
-        uint32_t cksum_strided_xor = 0;
+        uint32_t cksum_strided_xor = 2166136261u;
         for (const auto& sp : strided_specs) {
             uint64_t per_row_budget = safe_bytes / num_rows;
             uint32_t blocks_per_row = uint32_t(per_row_budget / sp.block_bytes);
@@ -1376,13 +1695,16 @@ int main(int argc, char** argv) {
             RoofPushConstants pc_s{0u, sp.mode, num_rows, blocks_per_row, 1u, 0.0f, 0.0f, 0.0f};
             TimingStats st = benchmark_kernel(
                 vk, dev, q, cmd, fence, qp, use_gpu_ts, ts_mask, props.limits.timestampPeriod,
-                pipe_layout, p_strided.pipeline, dsets[1], pc_s, wg_s, args.warmup, args.reps, args.iters,
+                pipe_layout, p_strided.pipeline(), dsets[1], pc_s, wg_s, args.warmup, args.reps, args.iters,
                 buf_sink, buf_sink_stg, sink_bytes, &ck);
-            cksum_strided_xor ^= ck;
+            cksum_strided_xor = (cksum_strided_xor * 16777619u) ^ ck;
             double eff_gbs = (double(logical_bytes) / st.median_us) / 1000.0;
             double eff_pct = (eff_gbs / stream_read_gbs) * 100.0;
             strided_results.push_back({
                 sp.name, sp.block_bytes, num_rows, blocks_per_row, logical_bytes, st, eff_gbs, eff_pct});
+        }
+        if (cksum_strided_xor == 0u) {
+            cksum_strided_xor = 1u;
         }
 
         // Control 4: Compute-to-bandwidth arithmetic intensity knee sweep (FLOP/B = 1..64).
@@ -1398,7 +1720,7 @@ int main(int argc, char** argv) {
         std::vector<FmaResult> fma_results;
         const uint64_t n_quad_vec4 = size_bytes / 64ULL;
         const uint32_t wg_fma = std::min<uint32_t>(max_wg_x, std::max<uint32_t>(1u, uint32_t(n_quad_vec4 / 256ULL)));
-        uint32_t cksum_fma_xor = 0;
+        uint32_t cksum_fma_xor = 2166136261u;
         double peak_fp32_gflops = 0.0;
         for (uint32_t fpb : fma_intensities) {
             uint64_t total_flops = size_bytes * uint64_t(fpb);
@@ -1406,13 +1728,16 @@ int main(int argc, char** argv) {
             uint32_t ck = 0;
             TimingStats st = benchmark_kernel(
                 vk, dev, q, cmd, fence, qp, use_gpu_ts, ts_mask, props.limits.timestampPeriod,
-                pipe_layout, p_fma.pipeline, dsets[0], pc_f, wg_fma, args.warmup, args.reps, args.iters,
+                pipe_layout, p_fma.pipeline(), dsets[0], pc_f, wg_fma, args.warmup, args.reps, args.iters,
                 buf_sink, buf_sink_stg, sink_bytes, &ck);
-            cksum_fma_xor ^= ck;
+            cksum_fma_xor = (cksum_fma_xor * 16777619u) ^ ck;
             double gbs = (double(size_bytes) / st.median_us) / 1000.0;
             double gflops = (double(total_flops) / st.median_us) / 1000.0;
             peak_fp32_gflops = std::max(peak_fp32_gflops, gflops);
             fma_results.push_back({fpb, size_bytes, total_flops, st, gbs, gflops});
+        }
+        if (cksum_fma_xor == 0u) {
+            cksum_fma_xor = 1u;
         }
         const double ridge_flop_per_byte = peak_fp32_gflops / stream_read_gbs;
 
@@ -1422,13 +1747,18 @@ int main(int argc, char** argv) {
         const double sb8_vs_aos18 = sb8_gbs / aos18_gbs;
         const double sb8_vs_aos34 = sb8_gbs / aos34_gbs;
 
+        const double reported_ts_period_ns =
+            (std::isfinite(props.limits.timestampPeriod) && props.limits.timestampPeriod >= 0.0f)
+                ? double(props.limits.timestampPeriod)
+                : 0.0;
+
         // Emit strict machine-readable JSON.
         std::cout << "{\n";
         std::cout << "  \"schema_version\": \"sandrunes.silicon_roof.v1\",\n";
         std::cout << "  \"units\": \"GB/s (1e9 B/s), GFLOP/s (1e9 FLOP/s), FLOP/B\",\n";
         std::cout << "  \"device\": {\n";
         std::cout << "    \"index\": " << args.device_idx << ",\n";
-        std::cout << "    \"name\": \"" << json_escape(props.deviceName) << "\",\n";
+        std::cout << "    \"name\": \"" << json_escape(cstr_bounded(props.deviceName)) << "\",\n";
         std::cout << "    \"vendor_id\": " << props.vendorID << ",\n";
         std::cout << "    \"vendor\": \"" << vendor_name(props.vendorID) << "\",\n";
         std::cout << "    \"device_id\": " << props.deviceID << ",\n";
@@ -1439,7 +1769,7 @@ int main(int argc, char** argv) {
         std::cout << "    \"driver_info\": \"" << json_escape(driver_info) << "\",\n";
         std::cout << "    \"device_uuid\": \"" << device_uuid << "\",\n";
         std::cout << "    \"timing_source\": \"" << (use_gpu_ts ? "gpu_timestamp" : "host_wall_clock") << "\",\n";
-        std::cout << "    \"timestamp_period_ns\": " << fmt_f(double(props.limits.timestampPeriod), 6) << ",\n";
+        std::cout << "    \"timestamp_period_ns\": " << fmt_f(reported_ts_period_ns, 6) << ",\n";
         std::cout << "    \"timestamp_valid_bits\": " << ts_valid_bits << ",\n";
         std::cout << "    \"device_local_total_bytes\": " << dev_local_total << ",\n";
         std::cout << "    \"device_local_available_bytes\": " << dev_local_avail << ",\n";
@@ -1520,24 +1850,6 @@ int main(int argc, char** argv) {
         std::cout << "  \"peak_fp32_gflops\": " << fmt_f(peak_fp32_gflops, 6) << ",\n";
         std::cout << "  \"ridge_flop_per_byte\": " << fmt_f(ridge_flop_per_byte, 6) << "\n";
         std::cout << "}\n";
-
-        destroy_pipeline(vk, dev, p_fma);
-        destroy_pipeline(vk, dev, p_strided);
-        destroy_pipeline(vk, dev, p_copy);
-        destroy_pipeline(vk, dev, p_read);
-        destroy_pipeline(vk, dev, p_fill);
-        if (qp) vk.vkDestroyQueryPool(dev, qp, nullptr);
-        vk.vkDestroyFence(dev, fence, nullptr);
-        vk.vkDestroyCommandPool(dev, cpool, nullptr);
-        vk.vkDestroyDescriptorPool(dev, dpool, nullptr);
-        vk.vkDestroyPipelineLayout(dev, pipe_layout, nullptr);
-        vk.vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
-        destroy_buf(vk, dev, buf_sink_stg);
-        destroy_buf(vk, dev, buf_sink);
-        destroy_buf(vk, dev, buf_dst);
-        destroy_buf(vk, dev, buf_src);
-        vk.vkDestroyDevice(dev, nullptr);
-        vk.vkDestroyInstance(inst, nullptr);
         return 0;
     } catch (const std::exception& exc) {
         std::fprintf(stderr, "vk_roof_probe error: %s\n", exc.what());

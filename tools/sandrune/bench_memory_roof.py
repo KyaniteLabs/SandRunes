@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -79,10 +80,14 @@ void main() {
     }
     if (lid == 0u) {
         uint val = sh_xor[0];
-        if (gl_WorkGroupID.x == 0u && val == 0u) {
-            val = 0x80000001u;
+        uint h = val ^ (pc.iter_salt * 2654435761u);
+        h ^= h >> 16u;
+        h *= 0x7feb352du;
+        h ^= h >> 15u;
+        if (gl_WorkGroupID.x == 0u && h == 0u) {
+            h = 0x80000001u;
         }
-        atomicXor(sink_words[gl_WorkGroupID.x & 255u], val);
+        atomicAdd(sink_words[gl_WorkGroupID.x & 255u], h);
     }
 }
 """,
@@ -135,10 +140,14 @@ void main() {
     }
     if (lid == 0u) {
         uint val = sh_xor[0];
-        if (gl_WorkGroupID.x == 0u && val == 0u) {
-            val = 0x80000001u;
+        uint h = val ^ (pc.iter_salt * 2654435761u);
+        h ^= h >> 16u;
+        h *= 0x7feb352du;
+        h ^= h >> 15u;
+        if (gl_WorkGroupID.x == 0u && h == 0u) {
+            h = 0x80000001u;
         }
-        atomicXor(sink_words[gl_WorkGroupID.x & 255u], val);
+        atomicAdd(sink_words[gl_WorkGroupID.x & 255u], h);
     }
 }
 """,
@@ -194,7 +203,14 @@ void main() {
 
     if (gl_GlobalInvocationID.x == 0u) {
         uint val = (sample_v.x ^ sample_v.y ^ sample_v.z ^ sample_v.w) | 1u;
-        atomicXor(sink_words[0], val);
+        uint h = val ^ (pc.iter_salt * 2654435761u);
+        h ^= h >> 16u;
+        h *= 0x7feb352du;
+        h ^= h >> 15u;
+        if (gl_WorkGroupID.x == 0u && h == 0u) {
+            h = 0x80000001u;
+        }
+        atomicAdd(sink_words[gl_WorkGroupID.x & 255u], h);
     }
 }
 """,
@@ -296,10 +312,14 @@ void main() {
     }
     if (lid == 0u) {
         uint val = sh_xor[0];
-        if (gl_WorkGroupID.x == 0u && val == 0u) {
-            val = 0x80000001u;
+        uint h = val ^ (pc.iter_salt * 2654435761u);
+        h ^= h >> 16u;
+        h *= 0x7feb352du;
+        h ^= h >> 15u;
+        if (gl_WorkGroupID.x == 0u && h == 0u) {
+            h = 0x80000001u;
         }
-        atomicXor(sink_words[gl_WorkGroupID.x & 255u], val);
+        atomicAdd(sink_words[gl_WorkGroupID.x & 255u], h);
     }
 }
 """,
@@ -364,10 +384,14 @@ void main() {
     }
     if (lid == 0u) {
         uint val = sh_xor[0];
-        if (gl_WorkGroupID.x == 0u && val == 0u) {
-            val = 0x80000001u;
+        uint h = val ^ (pc.iter_salt * 2654435761u);
+        h ^= h >> 16u;
+        h *= 0x7feb352du;
+        h ^= h >> 15u;
+        if (gl_WorkGroupID.x == 0u && h == 0u) {
+            h = 0x80000001u;
         }
-        atomicXor(sink_words[gl_WorkGroupID.x & 255u], val);
+        atomicAdd(sink_words[gl_WorkGroupID.x & 255u], h);
     }
 }
 """,
@@ -522,20 +546,33 @@ def validate_silicon_roof_receipt(obj: Any) -> dict[str, Any]:
     idx = _strict_int(dev.get("index"), "device.index")
     require(idx >= 0, f"device.index must be >= 0, got {idx}")
     _strict_str(dev.get("name"), "device.name")
-    _strict_int(dev.get("vendor_id"), "device.vendor_id")
+    vendor_id = _strict_int(dev.get("vendor_id"), "device.vendor_id")
+    require(vendor_id >= 0, f"device.vendor_id must be >= 0, got {vendor_id}")
     _strict_str(dev.get("vendor"), "device.vendor")
-    _strict_int(dev.get("device_id"), "device.device_id")
+    device_id = _strict_int(dev.get("device_id"), "device.device_id")
+    require(device_id >= 0, f"device.device_id must be >= 0, got {device_id}")
     _strict_str(dev.get("device_type"), "device.device_type")
     _strict_str(dev.get("api_version"), "device.api_version")
     _strict_str(dev.get("driver_version"), "device.driver_version", allow_empty=True)
     _strict_str(dev.get("driver_name"), "device.driver_name", allow_empty=True)
     _strict_str(dev.get("driver_info"), "device.driver_info", allow_empty=True)
-    _strict_str(dev.get("device_uuid"), "device.device_uuid")
+    dev_uuid = _strict_str(dev.get("device_uuid"), "device.device_uuid")
+    require(
+        re.fullmatch(r"\A[0-9a-fA-F]{32}\Z", dev_uuid) is not None,
+        f"device.device_uuid must be exactly 32 hex chars, got {dev_uuid!r}",
+    )
     ts_src = _strict_str(dev.get("timing_source"), "device.timing_source")
     require(ts_src in ALLOWED_TIMING_SOURCES, f"Invalid timing_source {ts_src!r}")
     ts_period = _strict_number(dev.get("timestamp_period_ns"), "device.timestamp_period_ns")
     require(ts_period >= 0.0, f"device.timestamp_period_ns must be >= 0, got {ts_period}")
-    _strict_int(dev.get("timestamp_valid_bits"), "device.timestamp_valid_bits")
+    ts_valid_bits = _strict_int(dev.get("timestamp_valid_bits"), "device.timestamp_valid_bits")
+    require(0 <= ts_valid_bits <= 64, f"device.timestamp_valid_bits must be in [0, 64], got {ts_valid_bits}")
+    if ts_src == "gpu_timestamp":
+        require(
+            ts_valid_bits > 0 and ts_period > 0.0,
+            f"gpu_timestamp timing_source requires timestamp_valid_bits > 0 and timestamp_period_ns > 0, "
+            f"got bits={ts_valid_bits}, period={ts_period}",
+        )
     dev_total = _strict_int(dev.get("device_local_total_bytes"), "device.device_local_total_bytes")
     require(dev_total > 0, f"device.device_local_total_bytes must be > 0, got {dev_total}")
     dev_avail = _strict_int(dev.get("device_local_available_bytes"), "device.device_local_available_bytes")
@@ -548,11 +585,19 @@ def validate_silicon_roof_receipt(obj: Any) -> dict[str, Any]:
     reps = _strict_int(cfg.get("reps"), "config.reps")
     warmup = _strict_int(cfg.get("warmup"), "config.warmup")
     iters = _strict_int(cfg.get("iters"), "config.iters")
+    alloc_limit_bytes = _strict_int(cfg.get("alloc_limit_bytes"), "config.alloc_limit_bytes")
+    requested_dev_bytes = _strict_int(cfg.get("requested_device_bytes"), "config.requested_device_bytes")
     require(4 <= size_mib <= 2048, f"config.size_mib out of range [4, 2048]: {size_mib}")
     require(size_bytes >= 16384, f"config.size_bytes must be >= 16384, got {size_bytes}")
     require(reps >= 3, f"config.reps must be >= 3, got {reps}")
     require(warmup >= 0, f"config.warmup must be >= 0, got {warmup}")
     require(iters >= 1, f"config.iters must be >= 1, got {iters}")
+    require(alloc_limit_bytes > 0, f"config.alloc_limit_bytes must be > 0, got {alloc_limit_bytes}")
+    require(requested_dev_bytes > 0, f"config.requested_device_bytes must be > 0, got {requested_dev_bytes}")
+    require(
+        requested_dev_bytes <= alloc_limit_bytes,
+        f"config.requested_device_bytes ({requested_dev_bytes}) exceeds config.alloc_limit_bytes ({alloc_limit_bytes})",
+    )
 
     ck = _strict_dict(root.get("checksums"), "receipt.checksums")
     for name in SHADER_NAMES:
@@ -638,7 +683,9 @@ def compute_physics_saturation(
     require(sr > 0.0, f"stream_read_gbs must be > 0, got {sr}")
 
     pct_empirical = 100.0 * (m / sr)
+    require(math.isfinite(pct_empirical), f"Non-finite pct_of_empirical_roof computed from {m} / {sr}")
     headroom = sr - m
+    require(math.isfinite(headroom), f"Non-finite headroom_to_empirical_gbs computed from {sr} - {m}")
     exceeds_empirical = m > sr
     if pct_empirical > 102.0:
         band = "cache_resident_or_overcounted"
@@ -668,11 +715,15 @@ def compute_physics_saturation(
         require(sp > 0.0, f"spec_gbs must be > 0, got {sp}")
         pct_spec = (100.0 * m) / sp
         roof_to_spec = (100.0 * sr) / sp
+        spec_gap = pct_empirical - pct_spec
+        require(math.isfinite(pct_spec), f"Non-finite pct_of_spec_bw computed from {m} / {sp}")
+        require(math.isfinite(roof_to_spec), f"Non-finite roof_to_spec_ratio_pct computed from {sr} / {sp}")
+        require(math.isfinite(spec_gap), f"Non-finite spec_vs_empirical_gap_pct computed from {pct_empirical} - {pct_spec}")
         out.update({
             "spec_gbs": sp,
             "pct_of_spec_bw": pct_spec,
             "roof_to_spec_ratio_pct": roof_to_spec,
-            "spec_vs_empirical_gap_pct": pct_empirical - pct_spec,
+            "spec_vs_empirical_gap_pct": spec_gap,
         })
     return out
 
@@ -698,6 +749,14 @@ def run_probe(
     validate_spirv: bool = False,
 ) -> dict[str, Any]:
     require(type(device) is int and device >= 0, f"device must be non-negative int, got {device!r}")
+    require(type(size_mib) is int and 4 <= size_mib <= 2048, f"size_mib must be int in [4, 2048], got {size_mib!r}")
+    require(type(reps) is int and 3 <= reps <= 200, f"reps must be int in [3, 200], got {reps!r}")
+    require(type(warmup) is int and 0 <= warmup <= 50, f"warmup must be int in [0, 50], got {warmup!r}")
+    require(type(iters) is int and 1 <= iters <= 64, f"iters must be int in [1, 64], got {iters!r}")
+    if spec_gbs is not None:
+        require(_strict_number(spec_gbs, "spec_gbs") > 0.0, f"spec_gbs must be > 0, got {spec_gbs!r}")
+    if measured_gbs is not None:
+        require(_strict_number(measured_gbs, "measured_gbs") > 0.0, f"measured_gbs must be > 0, got {measured_gbs!r}")
     default_src = Path(__file__).resolve().parent / "vk_roof_probe.cpp"
     src_path = Path(probe_src).resolve() if probe_src is not None else default_src
 

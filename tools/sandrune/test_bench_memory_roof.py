@@ -185,11 +185,20 @@ def test_zero_bare_asserts_and_clean_paths() -> None:
     asserts = [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
     check(len(asserts) == 0, f"Found disallowed ast.Assert in bench_memory_roof.py: lines {[a.lineno for a in asserts]}")
 
-    for fname, content in (("bench_memory_roof.py", bmr_text), ("vk_roof_probe.cpp", cpp_text)):
+    for fname, content in (
+        ("bench_memory_roof.py", bmr_text),
+        ("vk_roof_probe.cpp", cpp_text),
+        ("test_bench_memory_roof.py", (THIS_DIR / "test_bench_memory_roof.py").read_text(encoding="utf-8")),
+    ):
         for idx, ch in enumerate(content):
             check(ord(ch) < 128, f"Non-ASCII char {ord(ch)} in {fname} at offset {idx}")
-        leak_m = re.search(r"(?:/home/|/Users/|/tmp/|\.cache/)", content)
-        check(leak_m is None, f"Hardcoded host/tmp path leaked in {fname}: {leak_m.group(0) if leak_m else ''}")
+        if fname != "test_bench_memory_roof.py":
+            leak_m = re.search(r"(?:/home/|/Users/|/tmp/|\.cache/)", content)
+            check(leak_m is None, f"Hardcoded host/tmp path leaked in {fname}: {leak_m.group(0) if leak_m else ''}")
+        else:
+            # Verify test file also has no host/tmp path leaks.
+            leak_m = re.search(r"(?:/home/|/Users/|/tmp/|\.cache/)", content.split("def test_zero_bare_asserts_and_clean_paths")[0] + content.split("def test_resolve_spirv_tool_precedence")[1])
+            check(leak_m is None, f"Hardcoded host/tmp path leaked in {fname}: {leak_m.group(0) if leak_m else ''}")
 
 
 def test_resolve_spirv_tool_precedence() -> None:
@@ -253,6 +262,39 @@ def test_receipt_validation_and_negative_mutations() -> None:
     mutate(lambda m: m.__setitem__("stream_read_gbs", 0.0) or m["stream_read_uvec4"].__setitem__("gbs", 0.0), "zero gbs")
     mutate(lambda m: m["checksums"].__setitem__("stream_read_uvec4", 0), "zero checksum")
     mutate(lambda m: m["device"].__setitem__("timing_source", "bogus"), "invalid timing_source")
+    mutate(lambda m: m["device"].__setitem__("vendor_id", -1), "negative vendor_id")
+    mutate(lambda m: m["device"].__setitem__("device_id", -1), "negative device_id")
+    mutate(lambda m: m["device"].__setitem__("timestamp_valid_bits", -1), "negative timestamp_valid_bits")
+    mutate(lambda m: m["device"].__setitem__("timestamp_valid_bits", 65), "timestamp_valid_bits > 64")
+    mutate(
+        lambda m: m["device"].__setitem__("timestamp_valid_bits", 0),
+        "gpu_timestamp with timestamp_valid_bits == 0",
+    )
+    mutate(
+        lambda m: m["device"].__setitem__("timestamp_period_ns", 0.0),
+        "gpu_timestamp with timestamp_period_ns == 0",
+    )
+    mutate(lambda m: m["device"].__setitem__("device_uuid", "00112233"), "short device_uuid")
+    mutate(lambda m: m["device"].__setitem__("device_uuid", "g" * 32), "non-hex device_uuid")
+    mutate(
+        lambda m: m["device"].__setitem__("device_uuid", "00112233445566778899aabbccddeeff\n"),
+        "device_uuid with trailing newline",
+    )
+    mutate(lambda m: m["config"].__setitem__("alloc_limit_bytes", 0), "zero alloc_limit_bytes")
+    mutate(lambda m: m["config"].__setitem__("requested_device_bytes", 0), "zero requested_device_bytes")
+    mutate(
+        lambda m: m["config"].__setitem__("requested_device_bytes", m["config"]["alloc_limit_bytes"] + 1),
+        "requested_device_bytes > alloc_limit_bytes",
+    )
+
+    wall_valid = copy.deepcopy(valid)
+    wall_valid["device"]["timing_source"] = "host_wall_clock"
+    wall_valid["device"]["timestamp_valid_bits"] = 0
+    wall_valid["device"]["timestamp_period_ns"] = 0.0
+    check(
+        bmr.validate_silicon_roof_receipt(wall_valid)["device"]["timing_source"] == "host_wall_clock",
+        "host_wall_clock with zero timestamp bits/period should validate",
+    )
 
 
 def test_physics_saturation_calibration() -> None:
@@ -283,6 +325,26 @@ def test_physics_saturation_calibration() -> None:
     expect_raises(lambda: bmr.compute_physics_saturation(10.0, -1.0), "stream_read_gbs < 0")
     expect_raises(lambda: bmr.compute_physics_saturation(10.0, 32.0, float("nan")), "spec_gbs NaN")
     expect_raises(lambda: bmr.compute_physics_saturation(True, 32.0), "bool measured_gbs")
+    expect_raises(lambda: bmr.compute_physics_saturation(1e308, 1e-308), "overflow 1e308 / 1e-308 -> inf")
+    expect_raises(lambda: bmr.compute_physics_saturation(10.0, 32.0, 1e-308), "overflow spec_gbs 1e-308 -> inf")
+
+    # Early run_probe validation must reject invalid spec_gbs/measured_gbs before compiling anything.
+    expect_raises(
+        lambda: bmr.run_probe(
+            probe_src=Path("nonexistent_probe_should_not_compile.cpp"),
+            spv_dir=Path("nonexistent_spv_dir"),
+            spec_gbs=float("nan"),
+        ),
+        "run_probe(spec_gbs=NaN) must fail before compile",
+    )
+    expect_raises(
+        lambda: bmr.run_probe(
+            probe_src=Path("nonexistent_probe_should_not_compile.cpp"),
+            spv_dir=Path("nonexistent_spv_dir"),
+            measured_gbs=-1.0,
+        ),
+        "run_probe(measured_gbs=-1) must fail before compile",
+    )
 
 
 def test_fake_probe_cli_e2e() -> None:
@@ -378,6 +440,53 @@ def test_real_cpp_and_shader_compile() -> None:
             help_res = subprocess.run([str(out_bin), "--bad-flag"], text=True, capture_output=True)
             check(help_res.returncode != 0 and "Unknown argument" in help_res.stderr, "Probe CLI flag error check failed")
 
+            spv_stub = root / "spv_stub"
+            spv_stub.mkdir()
+            for bad_args, label in (
+                (["--device", "4294967296", "--spv-dir", str(spv_stub)], "device uint32 overflow"),
+                (["--device", "99999999999999999999999", "--spv-dir", str(spv_stub)], "device stoll overflow"),
+                (["--size-mib", "64garbage", "--spv-dir", str(spv_stub)], "size-mib trailing junk"),
+                (["--size-mib", " 64", "--spv-dir", str(spv_stub)], "size-mib leading whitespace"),
+                (["--reps", "-1", "--spv-dir", str(spv_stub)], "negative reps"),
+                (["--iters", "65", "--spv-dir", str(spv_stub)], "iters > 64"),
+            ):
+                bad_res = subprocess.run([str(out_bin), *bad_args], text=True, capture_output=True)
+                check(bad_res.returncode != 0, f"Probe CLI should reject {label}: {bad_args}")
+
+            # Verify UTF-8 json_escape (including TM, 4-byte emoji, invalid byte -> U+FFFD) and bounded cstr_bounded.
+            harness = root / "utf8_harness.cpp"
+            probe_src_abs = str((THIS_DIR / "vk_roof_probe.cpp").resolve())
+            harness.write_text(
+                f'#define main vk_roof_probe_main\n'
+                f'#include "{probe_src_abs}"\n'
+                f'#undef main\n'
+                f'int main() {{\n'
+                f'    std::string tm("GPU\\xe2\\x84\\xa2");\n'
+                f'    std::string em("A\\xf0\\x9f\\x9a\\x80" "B");\n'
+                f'    std::string bad("X\\xffY");\n'
+                f'    char full[256];\n'
+                f'    std::memset(full, \'Z\', sizeof(full));\n'
+                f'    std::string bounded = cstr_bounded(full);\n'
+                f'    if (bounded.size() != 256) return 2;\n'
+                f'    std::cout << "{{\\"tm\\":\\"" << json_escape(tm) << "\\",\\"em\\":\\"" << json_escape(em) << "\\",\\"bad\\":\\"" << json_escape(bad) << "\\"}}\\n";\n'
+                f'    return 0;\n'
+                f'}}\n',
+                encoding="ascii",
+            )
+            harness_bin = root / "utf8_harness"
+            h_compile = subprocess.run(
+                ["g++", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Wshadow", "-std=c++17", str(harness), "-ldl", "-o", str(harness_bin)],
+                text=True,
+                capture_output=True,
+            )
+            check(h_compile.returncode == 0, f"Harness compile failed: {h_compile.stderr}")
+            h_run = subprocess.run([str(harness_bin)], text=True, capture_output=True)
+            check(h_run.returncode == 0, f"Harness run failed: {h_run.stderr}")
+            h_json = json.loads(h_run.stdout)
+            check(h_json["tm"] == "GPU\u2122", f"Expected GPU TM, got {h_json['tm']!r}")
+            check(h_json["em"] == "A\U0001f680B", f"Expected 4-byte emoji roundtrip, got {h_json['em']!r}")
+            check(h_json["bad"] == "X\ufffdY", f"Expected replacement char, got {h_json['bad']!r}")
+
         try:
             _ = bmr.resolve_spirv_tool("glslc")
         except RuntimeError:
@@ -387,6 +496,19 @@ def test_real_cpp_and_shader_compile() -> None:
         for name, p in spvs.items():
             raw = p.read_bytes()
             check(len(raw) >= 16 and raw[:4] == b"\x03\x02\x23\x07", f"Invalid SPIR-V magic in {name}.spv")
+        try:
+            spirv_dis = bmr.resolve_spirv_tool("spirv-dis")
+        except RuntimeError:
+            return
+        for name in bmr.SHADER_NAMES:
+            dres = subprocess.run([str(spirv_dis), str(spvs[name])], text=True, capture_output=True)
+            check(dres.returncode == 0, f"spirv-dis failed for {name}")
+            check("OpAtomicIAdd" in dres.stdout, f"{name}.spv missing OpAtomicIAdd after -O")
+            check("OpAtomicXor" not in dres.stdout, f"{name}.spv still uses OpAtomicXor")
+            check(
+                "2654435761" in dres.stdout and "%int_4" in dres.stdout,
+                f"{name}.spv missing iter_salt mix after -O",
+            )
 
 
 def main() -> int:
