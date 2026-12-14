@@ -3681,17 +3681,13 @@ struct test_cpy_view_offset : public test_case {
         }
 
         ggml_tensor * dst;
+        ggml_tensor * dst_buf = nullptr;
         if (offset_dst) {
-            ggml_tensor * dst_buf = ggml_new_tensor_2d(ctx, type_dst, 128, 3);
+            dst_buf = ggml_new_tensor_2d(ctx, type_dst, 128, 3);
             ggml_set_param(dst_buf);
             ggml_set_name(dst_buf, "dst_buf");
             dst = ggml_view_2d(ctx, dst_buf, 128, 2, dst_buf->nb[1], dst_buf->nb[1]);
             ggml_set_name(dst, "dst_view");
-            if (mode == MODE_TEST) {
-                ggml_tensor * row0 = ::ggml_view_2d(ctx, dst_buf, 128, 1, dst_buf->nb[1], 0);
-                ggml_set_name(row0, "row0_sentinel");
-                sentinels.push_back(row0);
-            }
         } else {
             dst = ggml_new_tensor_2d(ctx, type_dst, 128, 2);
             ggml_set_name(dst, "dst");
@@ -3699,6 +3695,16 @@ struct test_cpy_view_offset : public test_case {
 
         ggml_tensor * out = ggml_cpy(ctx, src, dst);
         ggml_set_name(out, "out");
+        if (mode == MODE_TEST && offset_dst && gf != nullptr) {
+            // Non-view readback of block 0 runs after `out` so ggml_backend_compare_graph_backend
+            // verifies both `dst_view` and untouched block-0 bytes without being skipped by ggml_is_view_op.
+            ggml_build_forward_expand(gf, out);
+            ggml_tensor * row0_view = ggml_view_2d(ctx, dst_buf, 128, 1, dst_buf->nb[1], 0);
+            ggml_set_name(row0_view, "row0_view");
+            ggml_tensor * row0_check = ggml_cpy(ctx, row0_view, ggml_new_tensor_2d(ctx, type_dst, 128, 1));
+            ggml_set_name(row0_check, "row0_check");
+            ggml_build_forward_expand(gf, row0_check);
+        }
         return out;
     }
 

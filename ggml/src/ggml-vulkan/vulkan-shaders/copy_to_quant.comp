@@ -328,16 +328,26 @@ void quantize(uint dst_idx, uint src_idx)
 #if defined(DATA_A_SPH3_PAIR64) || defined(DATA_A_SPH2_PAIR16)
 // Quantized block norm contract (matches ggml-quants.c):
 // - Non-finite (NaN/Inf) or zero-norm blocks encode deterministically as a zero block (d = 0, qs/qh = 0).
-// - Finite L2 norm is computed via max_abs-scaled sum-of-squares (immune to FP32 x*x overflow up to FLT_MAX)
-//   and saturated to FP16 max finite 65504.0f (0x7bff) while normalizing direction by the true unsaturated norm.
-// - CPU uses float64 accumulation; GPU uses float32 scaled accumulation (possible 1-ULP FP16 scale tie difference).
-bool sph_pair_compute_scale(uint src_idx, int qk, out float out_sat_norm, out float out_inv_max, out float out_inv_root) {
+// - Finite L2 norm scales inputs by exact power-of-two exponent via frexp/ldexp (zero FTZ subnormal
+//   underflow near FLT_MAX) and saturates stored FP16 scale to 65504.0f (0x7bff), while normalizing
+//   pair direction by the true unsaturated norm.
+// - CPU uses float64 accumulation + direct IEEE-754 binary16 rounding; GPU uses float32 exponent-scaled accumulation.
+float sph_pair_ldexp2(float x, int s0, int s1) {
+    return ldexp(ldexp(x, s0), s1);
+}
+
+vec2 sph_pair_ldexp2_v2(vec2 x, int s0, int s1) {
+    return vec2(sph_pair_ldexp2(x.x, s0, s1), sph_pair_ldexp2(x.y, s0, s1));
+}
+
+bool sph_pair_compute_scale(uint src_idx, int qk, out float out_sat_norm, out int out_s0, out int out_s1, out float out_inv_root) {
     float max_abs = 0.0f;
     [[dont_unroll]] for (int j = 0; j < qk; ++j) {
         const float v = float(data_s[src_idx + j]);
         if (isnan(v) || isinf(v)) {
             out_sat_norm = 0.0f;
-            out_inv_max  = 0.0f;
+            out_s0 = 0;
+            out_s1 = 0;
             out_inv_root = 0.0f;
             return false;
         }
@@ -345,19 +355,24 @@ bool sph_pair_compute_scale(uint src_idx, int qk, out float out_sat_norm, out fl
     }
     if (max_abs == 0.0f) {
         out_sat_norm = 0.0f;
-        out_inv_max  = 0.0f;
+        out_s0 = 0;
+        out_s1 = 0;
         out_inv_root = 0.0f;
         return false;
     }
-    const float inv_max = 1.0f / max_abs;
+    int norm_exp = 0;
+    frexp(max_abs, norm_exp);
+    const int s0 = -norm_exp / 2;
+    const int s1 = -norm_exp - s0;
     float sum_sq = 0.0f;
     [[dont_unroll]] for (int j = 0; j < qk; ++j) {
-        const float r = float(data_s[src_idx + j]) * inv_max;
+        const float r = sph_pair_ldexp2(float(data_s[src_idx + j]), s0, s1);
         sum_sq += r * r;
     }
     const float root = sqrt(sum_sq);
-    out_sat_norm = (max_abs > (65504.0f / root)) ? 65504.0f : (max_abs * root);
-    out_inv_max  = inv_max;
+    out_sat_norm = (norm_exp >= 17) ? 65504.0f : min(sph_pair_ldexp2(root, -s0, -s1), 65504.0f);
+    out_s0 = s0;
+    out_s1 = s1;
     out_inv_root = 1.0f / max(root, 1e-8f);
     return true;
 }
@@ -380,9 +395,10 @@ uint quantize_sph3_pair64(vec2 u_pair) {
 
 void quantize(uint dst_idx, uint src_idx) {
     float sat_norm = 0.0f;
-    float inv_max  = 0.0f;
+    int s0 = 0;
+    int s1 = 0;
     float inv_root = 0.0f;
-    const bool valid = sph_pair_compute_scale(src_idx, QUANT_K_SPH3_PAIR64, sat_norm, inv_max, inv_root);
+    const bool valid = sph_pair_compute_scale(src_idx, QUANT_K_SPH3_PAIR64, sat_norm, s0, s1, inv_root);
     data_q[dst_idx].d = float16_t(sat_norm);
     if (!valid) {
         [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH3_PAIR64 / 8; ++g) {
@@ -395,10 +411,10 @@ void quantize(uint dst_idx, uint src_idx) {
 
     [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH3_PAIR64 / 8; ++g) {
         const int base = 8 * g;
-        const uint q0 = quantize_sph3_pair64((vec2(float(data_s[src_idx + base + 0]), float(data_s[src_idx + base + 1])) * inv_max) * inv_root);
-        const uint q1 = quantize_sph3_pair64((vec2(float(data_s[src_idx + base + 2]), float(data_s[src_idx + base + 3])) * inv_max) * inv_root);
-        const uint q2 = quantize_sph3_pair64((vec2(float(data_s[src_idx + base + 4]), float(data_s[src_idx + base + 5])) * inv_max) * inv_root);
-        const uint q3 = quantize_sph3_pair64((vec2(float(data_s[src_idx + base + 6]), float(data_s[src_idx + base + 7])) * inv_max) * inv_root);
+        const uint q0 = quantize_sph3_pair64(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 0]), float(data_s[src_idx + base + 1])), s0, s1) * inv_root);
+        const uint q1 = quantize_sph3_pair64(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 2]), float(data_s[src_idx + base + 3])), s0, s1) * inv_root);
+        const uint q2 = quantize_sph3_pair64(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 4]), float(data_s[src_idx + base + 5])), s0, s1) * inv_root);
+        const uint q3 = quantize_sph3_pair64(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 6]), float(data_s[src_idx + base + 7])), s0, s1) * inv_root);
         data_q[dst_idx].qs[2 * g + 0] = uint8_t((q0 & 0xFu) | ((q1 & 0xFu) << 4u));
         data_q[dst_idx].qs[2 * g + 1] = uint8_t((q2 & 0xFu) | ((q3 & 0xFu) << 4u));
         data_q[dst_idx].qh[g] = uint8_t(((q0 >> 4u) & 3u) | (((q1 >> 4u) & 3u) << 2u) | (((q2 >> 4u) & 3u) << 4u) | (((q3 >> 4u) & 3u) << 6u));
@@ -423,9 +439,10 @@ uint quantize_sph2_pair16(vec2 u_pair) {
 
 void quantize(uint dst_idx, uint src_idx) {
     float sat_norm = 0.0f;
-    float inv_max  = 0.0f;
+    int s0 = 0;
+    int s1 = 0;
     float inv_root = 0.0f;
-    const bool valid = sph_pair_compute_scale(src_idx, QUANT_K_SPH2_PAIR16, sat_norm, inv_max, inv_root);
+    const bool valid = sph_pair_compute_scale(src_idx, QUANT_K_SPH2_PAIR16, sat_norm, s0, s1, inv_root);
     data_q[dst_idx].d = float16_t(sat_norm);
     if (!valid) {
         [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH2_PAIR16 / 4; ++g) {
@@ -436,8 +453,8 @@ void quantize(uint dst_idx, uint src_idx) {
 
     [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH2_PAIR16 / 4; ++g) {
         const int base = 4 * g;
-        const uint q0 = quantize_sph2_pair16((vec2(float(data_s[src_idx + base + 0]), float(data_s[src_idx + base + 1])) * inv_max) * inv_root);
-        const uint q1 = quantize_sph2_pair16((vec2(float(data_s[src_idx + base + 2]), float(data_s[src_idx + base + 3])) * inv_max) * inv_root);
+        const uint q0 = quantize_sph2_pair16(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 0]), float(data_s[src_idx + base + 1])), s0, s1) * inv_root);
+        const uint q1 = quantize_sph2_pair16(sph_pair_ldexp2_v2(vec2(float(data_s[src_idx + base + 2]), float(data_s[src_idx + base + 3])), s0, s1) * inv_root);
         data_q[dst_idx].qs[g] = uint8_t((q0 & 0xFu) | ((q1 & 0xFu) << 4u));
     }
 }

@@ -173,17 +173,66 @@ void quantize_row_sph2_kv_ref(const float * GGML_RESTRICT x, block_sph2_kv * GGM
     }
 }
 
+// Exact IEEE-754 binary64 -> binary16 round-to-nearest-even without float32 double rounding,
+// saturating values >= 65504.0 to max finite FP16 (0x7bff).
+static inline ggml_half sph_double_to_fp16_sat(double x) {
+    uint64_t bits = 0;
+    memcpy(&bits, &x, sizeof(bits));
+    const uint16_t sign = (uint16_t)((bits >> 48) & 0x8000u);
+    const uint64_t abs_bits = bits & 0x7FFFFFFFFFFFFFFFULL;
+    if (abs_bits == 0) {
+        return (ggml_half)sign;
+    }
+    const int biased_exp = (int)((abs_bits >> 52) & 0x7FFu);
+    if (biased_exp == 0x7FF || fabs(x) >= 65504.0) {
+        return (ggml_half)(sign | 0x7BFFu);
+    }
+    if (biased_exp == 0) {
+        return (ggml_half)sign;
+    }
+    const int exp = biased_exp - 1023;
+    const uint64_t mant = (abs_bits & ((1ULL << 52) - 1ULL)) | (1ULL << 52);
+    int e16 = exp + 15;
+    if (e16 >= 1) {
+        uint64_t frac = (mant >> 42) & 0x3FFULL;
+        const uint64_t rem = mant & ((1ULL << 42) - 1ULL);
+        const uint64_t half = 1ULL << 41;
+        if (rem > half || (rem == half && (frac & 1ULL) != 0ULL)) {
+            ++frac;
+            if (frac == 0x400ULL) {
+                frac = 0;
+                ++e16;
+            }
+        }
+        return (ggml_half)(sign | ((uint16_t)e16 << 10) | (uint16_t)frac);
+    }
+    if (exp < -25) {
+        return (ggml_half)sign;
+    }
+    const int shift = 42 + (1 - e16);
+    uint64_t frac = mant >> shift;
+    const uint64_t rem = mant & ((1ULL << shift) - 1ULL);
+    const uint64_t half = 1ULL << (shift - 1);
+    if (rem > half || (rem == half && (frac & 1ULL) != 0ULL)) {
+        ++frac;
+        if (frac == 0x400ULL) {
+            return (ggml_half)(sign | 0x0400u);
+        }
+    }
+    return (ggml_half)(sign | (uint16_t)frac);
+}
+
 // Quantized block norm contract (matches copy_to_quant.comp):
 // - Any non-finite (NaN/Inf) or zero-norm block encodes deterministically as a zero block (d = 0, qs/qh = 0).
 // - Finite L2 norm accumulates max_abs-scaled squares in float64 (immune to float32 x*x overflow and
-//   exact against float64 Python reference) and saturates stored FP16 scale to 65504.0 (0x7bff),
+//   exact against float64 Python reference) and converts directly to binary16 saturated at 65504.0 (0x7bff),
 //   while normalizing pair direction by the true unsaturated norm.
 static inline double sph_pair_block_inv_norm(const float * GGML_RESTRICT blk, int qk, ggml_half * out_d) {
     double max_abs = 0.0;
     for (int j = 0; j < qk; ++j) {
         const double v = (double)blk[j];
         if (!isfinite(v)) {
-            *out_d = GGML_FP32_TO_FP16(0.0f);
+            *out_d = 0;
             return -1.0;
         }
         const double av = fabs(v);
@@ -192,7 +241,7 @@ static inline double sph_pair_block_inv_norm(const float * GGML_RESTRICT blk, in
         }
     }
     if (max_abs == 0.0) {
-        *out_d = GGML_FP32_TO_FP16(0.0f);
+        *out_d = 0;
         return -1.0;
     }
 
@@ -203,8 +252,7 @@ static inline double sph_pair_block_inv_norm(const float * GGML_RESTRICT blk, in
         sum_sq += r * r;
     }
     const double norm = max_abs * sqrt(sum_sq);
-    const double sat_norm = norm > 65504.0 ? 65504.0 : norm;
-    *out_d = GGML_FP32_TO_FP16((float)sat_norm);
+    *out_d = sph_double_to_fp16_sat(norm);
     return 1.0 / norm;
 }
 
