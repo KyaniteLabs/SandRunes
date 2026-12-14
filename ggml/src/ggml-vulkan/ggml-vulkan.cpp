@@ -4775,7 +4775,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 const uint32_t wg_q2 = (is_agx_sg && kq_n1) ? wg_size_agx2 : wg_size_agx;
                 const uint32_t nr_q2 = is_agx_sg ? (kq_n1 ? 4u : 2u) : rm_kq;
                 const uint32_t nr_q3 = is_agx_sg ? (kq_n1 ? 6u : 2u) : rm_kq;
-                const uint32_t nr_q45 = (is_agx_hk && kq_n1) ? 4u : (is_agx_sg ? 2u : (intel_nodp4a_kq ? 8u : (is_intel_nodp4a && i >= 4u ? std::min(rm_kq, 2u) : rm_kq)));
+                const bool is_rdna2_tuned = !ggml_vk_agx_tuning_disabled() && device->architecture == vk_device_architecture::AMD_RDNA2;
+                const uint32_t nr_q45 = (is_agx_hk && kq_n1) ? 4u : (is_agx_sg ? 2u : (is_rdna2_tuned ? 4u : (intel_nodp4a_kq ? 8u : (is_intel_nodp4a && i >= 4u ? std::min(rm_kq, 2u) : rm_kq))));
                 const uint32_t phased_kq = (subgroup_size16 <= 16u) ? 1u : 0u;
                 const uint32_t nr_q6 = is_agx_sg ? 2u : rm_kq;
                 const uint32_t nr_q6_sb8 = (is_agx_hk && kq_n1) ? 4u : (is_agx_sg ? 2u : (intel_nodp4a_kq ? 4u : rm_kq));
@@ -4858,7 +4859,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 const uint32_t wg_q2 = (is_agx_sg && kq_n1) ? wg_size_agx2 : wg_size_agx;
                 const uint32_t nr_q2 = is_agx_sg ? (kq_n1 ? 4u : 2u) : rm_kq;
                 const uint32_t nr_q3 = is_agx_sg ? (kq_n1 ? 6u : 2u) : rm_kq;
-                const uint32_t nr_q45 = (is_agx_hk && kq_n1) ? 4u : (is_agx_sg ? 2u : (intel_nodp4a_kq ? 8u : (is_intel_nodp4a && i >= 4u ? std::min(rm_kq, 2u) : rm_kq)));
+                const bool is_rdna2_tuned = !ggml_vk_agx_tuning_disabled() && device->architecture == vk_device_architecture::AMD_RDNA2;
+                const uint32_t nr_q45 = (is_agx_hk && kq_n1) ? 4u : (is_agx_sg ? 2u : (is_rdna2_tuned ? 4u : (intel_nodp4a_kq ? 8u : (is_intel_nodp4a && i >= 4u ? std::min(rm_kq, 2u) : rm_kq))));
                 const uint32_t phased_kq = (subgroup_size16 <= 16u) ? 1u : 0u;
                 const uint32_t nr_q6 = is_agx_sg ? 2u : rm_kq;
                 const uint32_t nr_q6_sb8 = (is_agx_hk && kq_n1) ? 4u : (is_agx_sg ? 2u : (intel_nodp4a_kq ? 4u : rm_kq));
