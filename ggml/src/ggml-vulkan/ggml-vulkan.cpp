@@ -562,6 +562,18 @@ static inline uint32_t ggml_vk_agx_id_bk() {
     return bk;
 }
 
+static inline bool ggml_vk_agx_prefetch_b_enabled() {
+    static const bool enabled =
+        getenv("GGML_VK_AGX_PREFETCH_B") != nullptr && atoi(getenv("GGML_VK_AGX_PREFETCH_B")) != 0;
+    return enabled;
+}
+
+static inline bool ggml_vk_agx_bk32_pingpong_enabled() {
+    static const bool enabled =
+        getenv("GGML_VK_AGX_BK32_PINGPONG") != nullptr && atoi(getenv("GGML_VK_AGX_BK32_PINGPONG")) != 0;
+    return enabled;
+}
+
 static inline bool ggml_vk_q1_0_popcnt_disabled() {
     static const bool disabled =
         (getenv("GGML_VK_Q1_0_POPCNT") != nullptr && atoi(getenv("GGML_VK_Q1_0_POPCNT")) == 0) ||
@@ -1991,6 +2003,64 @@ static constexpr uint32_t ggml_vk_ssm_scan_prefill_shmem_size() {
     return 2 * T * (2 * d_state + rows + 1) * sizeof(float);
 }
 
+static bool ggml_vk_agx_bk32_pingpong_eligible(
+    const vk_device& device,
+    const std::vector<uint32_t>& warptile,
+    bool mul_mat_id,
+    bool f16acc,
+    ggml_type type_a,
+    ggml_type type_b
+) {
+    if (!ggml_vk_agx_bk32_pingpong_enabled()) {
+        return false;
+    }
+    if (!device->coopmat_support || device->coopmat2 || !device->fp16) {
+        return false;
+    }
+    if (!ggml_vk_is_apple_agx_tuned(device->driver_id) || ggml_vk_agx_tuning_disabled()) {
+        return false;
+    }
+    if (!f16acc || mul_mat_id || type_a == GGML_TYPE_BF16 ||
+        type_b == GGML_TYPE_Q8_1 || type_b == GGML_TYPE_BF16 ||
+        !ggml_vk_agx_bk64_safe(type_a)) {
+        return false;
+    }
+    if (warptile.size() <= 3) {
+        return false;
+    }
+    const bool is_dense_square =
+        (warptile[1] == 128 && warptile[2] == 128) ||
+        (warptile[1] == 64  && warptile[2] == 64);
+    return is_dense_square && (warptile[3] == 64 || warptile[3] == 32);
+}
+
+static bool ggml_vk_agx_prefetch_b_eligible(
+    const vk_device& device,
+    const std::vector<uint32_t>& warptile,
+    bool mul_mat_id,
+    bool f16acc,
+    ggml_type type_a,
+    ggml_type type_b
+) {
+    if (!ggml_vk_agx_prefetch_b_enabled()) {
+        return false;
+    }
+    if (!device->coopmat_support || device->coopmat2 || !device->fp16) {
+        return false;
+    }
+    if (!ggml_vk_is_apple_agx_tuned(device->driver_id) || ggml_vk_agx_tuning_disabled()) {
+        return false;
+    }
+    if (ggml_vk_agx_bk32_pingpong_eligible(device, warptile, mul_mat_id, f16acc, type_a, type_b)) {
+        return false;
+    }
+    if (mul_mat_id || type_a == GGML_TYPE_BF16 ||
+        type_b == GGML_TYPE_Q8_1 || type_b == GGML_TYPE_BF16) {
+        return false;
+    }
+    return warptile.size() > 3 && warptile[3] >= 32;
+}
+
 static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
 
     uint32_t lut_size = 0;
@@ -2037,8 +2107,12 @@ static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vec
     const uint32_t bank_conflict_offset = intel_shmem_stride_pad_zero ? 0 : (device->coopmat_support ? 8 : 1);
     const uint32_t type_size = device->fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
     const uint32_t warps = warptile[0] / warptile[10];
-    // Mirror create_mm_pipelines BK=64 -> 32 clamp for LUT quants and f32acc 128x128 tiles.
-    const uint32_t eff_bk_f16 = (agx_pad0_sh && warptile[3] == 64 && !ggml_vk_agx_bk64_safe(src0_type)) ? 32u : warptile[3];
+    // Mirror create_mm_pipelines BK=64 -> 32 clamp for LUT quants, f32acc 128x128, and opt-in BK32 ping-pong.
+    const bool pingpong_f16 = ggml_vk_agx_bk32_pingpong_eligible(
+        device, warptile, mul_mat_id, /*f16acc=*/true, src0_type, GGML_TYPE_F16);
+    const uint32_t eff_bk_f16 = pingpong_f16
+        ? 32u
+        : ((agx_pad0_sh && warptile[3] == 64 && !ggml_vk_agx_bk64_safe(src0_type)) ? 32u : warptile[3]);
     const bool is_128x128 = (warptile[1] == 128 && warptile[2] == 128);
     const uint32_t eff_bk_f32 = (agx_pad0_sh && eff_bk_f16 == 64 && is_128x128) ? 32u : eff_bk_f16;
 
@@ -2048,17 +2122,17 @@ static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vec
                                agx_pad0_sh && lut_size == 0;
     const uint32_t mmid_row_ids = mul_mat_id ? (warptile[2] * 2 * sizeof(uint16_t)) : 0;
 
-    auto calc_total_shmem = [&](uint32_t bk, bool use_alias, uint32_t stage_bytes) {
-        const uint32_t ba_base = warptile[1] * (bk + bank_conflict_offset) * type_size;
+    auto calc_total_shmem = [&](uint32_t bk, bool use_alias, uint32_t stage_bytes, uint32_t banks) {
+        const uint32_t ba_base = banks * warptile[1] * (bk + bank_conflict_offset) * type_size;
         const uint32_t ba_sz   = use_alias ? std::max(ba_base, stage_f16) : ba_base;
         const uint32_t bb_sz   = (device->coopmat_support && device->fp16)
-                                     ? (bk * (warptile[2] + bank_conflict_offset) * type_size)
+                                     ? (banks * bk * (warptile[2] + bank_conflict_offset) * type_size)
                                      : (warptile[2] * (bk + bank_conflict_offset) * type_size);
         return ba_sz + bb_sz + mmid_row_ids + stage_bytes + lut_size;
     };
 
-    const uint32_t total_f16 = calc_total_shmem(eff_bk_f16, alias_buf_a, alias_buf_a ? 0u : stage_f32);
-    const uint32_t total_f32 = calc_total_shmem(eff_bk_f32, false, stage_f32);
+    const uint32_t total_f16 = calc_total_shmem(eff_bk_f16, alias_buf_a, alias_buf_a ? 0u : stage_f32, pingpong_f16 ? 2u : 1u);
+    const uint32_t total_f32 = calc_total_shmem(eff_bk_f32, false, stage_f32, 1u);
     const uint32_t total_size = std::max(total_f16, total_f32);
     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
 
@@ -3703,6 +3777,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     tc.align = 32;
                 }
             }
+            const bool agx_bk32_pp = ggml_vk_agx_bk32_pingpong_eligible(
+                device, tc.warptile, key.mul_mat_id, key.f16acc, key.type_a, key.type_b);
+            const bool agx_prefetch_b = ggml_vk_agx_prefetch_b_eligible(
+                device, tc.warptile, key.mul_mat_id, key.f16acc, key.type_a, key.type_b);
+            if (agx_bk32_pp) {
+                tc.warptile[3] = 32;
+                tc.align = 32;
+            }
             if (tc.narrow_n_max != 0 && (key.mul_mat_id || device->disable_narrow_mul_mat)) {
                 continue;
             }
@@ -3729,11 +3811,28 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 vec.push_back(pair);
             }
 
+            auto apply_agx_pipe_spec = [&](std::vector<uint32_t>& spec) {
+                if (agx_bk32_pp) {
+                    if (spec.size() < 20) {
+                        spec.resize(20, 0u);
+                    }
+                    spec[18] = 0u;
+                    spec[19] = 1u;
+                } else if (agx_prefetch_b) {
+                    if (spec.size() < 19) {
+                        spec.resize(19, 0u);
+                    }
+                    spec[18] = 1u;
+                }
+            };
+
             if (!key.stream_k) {
+                auto spec = spec_fn(tc.warptile, false);
+                apply_agx_pipe_spec(spec);
                 ggml_vk_create_pipeline(device, vec[i].unaligned,
                     vec[i].unaligned->name.empty() ? (shader_name + "_" + std::to_string(i)).c_str() : vec[i].unaligned->name.c_str(),
                     spv_len, spv_data, "main", param_count, push_constant_size,
-                    tc.wg_denoms, spec_fn(tc.warptile, false), 1,
+                    tc.wg_denoms, spec, 1,
                     disable_robustness, rfs, rsgs);
             }
 
@@ -3745,6 +3844,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     }
                     spec[stream_k_spec_id] = 1;
                 }
+                apply_agx_pipe_spec(spec);
                 const std::string name = shader_name + (key.stream_k ? "_stream_k_" : "_aligned_") + std::to_string(i);
                 ggml_vk_create_pipeline(device, vec[i].aligned,
                     vec[i].aligned->name.empty() ? name.c_str() : vec[i].aligned->name.c_str(),
