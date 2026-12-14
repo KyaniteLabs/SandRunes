@@ -1,0 +1,887 @@
+#!/usr/bin/env python3
+"""
+Portable true-silicon Vulkan memory-roof microbenchmark & roofline calibrator.
+
+Compiles standalone Vulkan 1.1+ compute shaders + dlopen-based C++ probe
+(vk_roof_probe.cpp) and validates sandrunes.silicon_roof.v1 telemetry,
+explicitly distinguishing theoretical DRAM spec bandwidth from true empirical
+stream_read_gbs achieved on actual hardware.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+SCHEMA_VERSION = "sandrunes.silicon_roof.v1"
+STRIDED_MODES: tuple[str, ...] = ("sb8_144b", "aos_18b", "aos_34b", "aos_144b")
+FMA_SWEEP_POINTS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
+ALLOWED_TIMING_SOURCES = frozenset({"gpu_timestamp", "host_wall_clock"})
+SHADER_NAMES: tuple[str, ...] = (
+    "fill_entropy",
+    "stream_read_uvec4",
+    "stream_copy_uvec4",
+    "strided_qblock_read",
+    "fma_intensity_sweep",
+)
+
+SHADERS: dict[str, str] = {
+    "fill_entropy": """#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer SrcWords {
+    uint src_words[];
+};
+layout(std430, binding = 2) buffer SinkBuf {
+    uint sink_words[];
+};
+layout(push_constant) uniform PushConstants {
+    uint count;
+    uint param0;
+    uint param1;
+    uint param2;
+    uint iter_salt;
+    float mul;
+    float add;
+    float pad;
+} pc;
+
+shared uint sh_xor[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * 256u;
+    uint acc = 0u;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.count; i += stride) {
+        uint h = i * 747796405u + 2891336453u + pc.iter_salt;
+        h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+        h = (h >> 22u) ^ h;
+        uint w = 0x3F000000u | (h & 0x007FFFFFu);
+        src_words[i] = w;
+        acc ^= w;
+    }
+    sh_xor[lid] = acc;
+    barrier();
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            sh_xor[lid] ^= sh_xor[lid + off];
+        }
+        barrier();
+    }
+    if (lid == 0u) {
+        uint val = sh_xor[0];
+        uint h = val ^ (pc.iter_salt * 2654435761u);
+        h ^= h >> 16u;
+        h *= 0x7feb352du;
+        h ^= h >> 15u;
+        if (gl_WorkGroupID.x == 0u && h == 0u) {
+            h = 0x80000001u;
+        }
+        atomicAdd(sink_words[gl_WorkGroupID.x & 255u], h);
+    }
+}
+""",
+    "stream_read_uvec4": """#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcBuf {
+    uvec4 src_data[];
+};
+layout(std430, binding = 2) buffer SinkBuf {
+    uint sink_words[];
+};
+layout(push_constant) uniform PushConstants {
+    uint count;
+    uint param0;
+    uint param1;
+    uint param2;
+    uint iter_salt;
+    float mul;
+    float add;
+    float pad;
+} pc;
+
+shared uint sh_xor[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint base = gl_WorkGroupID.x * 1024u + lid;
+    uint step_n = gl_NumWorkGroups.x * 1024u;
+    uvec4 acc0 = uvec4(0u);
+    uvec4 acc1 = uvec4(0u);
+    uvec4 acc2 = uvec4(0u);
+    uvec4 acc3 = uvec4(0u);
+
+    for (uint idx = base; idx < pc.count; idx += step_n) {
+        acc0 ^= src_data[idx];
+        acc1 ^= (idx + 256u < pc.count) ? src_data[idx + 256u] : uvec4(0u);
+        acc2 ^= (idx + 512u < pc.count) ? src_data[idx + 512u] : uvec4(0u);
+        acc3 ^= (idx + 768u < pc.count) ? src_data[idx + 768u] : uvec4(0u);
+    }
+
+    uvec4 v = acc0 ^ acc1 ^ acc2 ^ acc3;
+    sh_xor[lid] = v.x ^ v.y ^ v.z ^ v.w;
+    barrier();
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            sh_xor[lid] ^= sh_xor[lid + off];
+        }
+        barrier();
+    }
+    if (lid == 0u) {
+        uint val = sh_xor[0];
+        uint h = val ^ (pc.iter_salt * 2654435761u);
+        h ^= h >> 16u;
+        h *= 0x7feb352du;
+        h ^= h >> 15u;
+        if (gl_WorkGroupID.x == 0u && h == 0u) {
+            h = 0x80000001u;
+        }
+        atomicAdd(sink_words[gl_WorkGroupID.x & 255u], h);
+    }
+}
+""",
+    "stream_copy_uvec4": """#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcBuf {
+    uvec4 src_data[];
+};
+layout(std430, binding = 1) writeonly buffer DstBuf {
+    uvec4 dst_data[];
+};
+layout(std430, binding = 2) buffer SinkBuf {
+    uint sink_words[];
+};
+layout(push_constant) uniform PushConstants {
+    uint count;
+    uint param0;
+    uint param1;
+    uint param2;
+    uint iter_salt;
+    float mul;
+    float add;
+    float pad;
+} pc;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint base = gl_WorkGroupID.x * 1024u + lid;
+    uint step_n = gl_NumWorkGroups.x * 1024u;
+    uvec4 sample_v = uvec4(0u);
+
+    for (uint idx = base; idx < pc.count; idx += step_n) {
+        if (idx + 768u < pc.count) {
+            uvec4 v0 = src_data[idx];
+            uvec4 v1 = src_data[idx + 256u];
+            uvec4 v2 = src_data[idx + 512u];
+            uvec4 v3 = src_data[idx + 768u];
+            dst_data[idx] = v0;
+            dst_data[idx + 256u] = v1;
+            dst_data[idx + 512u] = v2;
+            dst_data[idx + 768u] = v3;
+            sample_v ^= v0;
+        } else {
+            uvec4 v0 = src_data[idx];
+            dst_data[idx] = v0;
+            sample_v ^= v0;
+            if (idx + 256u < pc.count) dst_data[idx + 256u] = src_data[idx + 256u];
+            if (idx + 512u < pc.count) dst_data[idx + 512u] = src_data[idx + 512u];
+            if (idx + 768u < pc.count) dst_data[idx + 768u] = src_data[idx + 768u];
+        }
+    }
+
+    if (gl_GlobalInvocationID.x == 0u) {
+        uint val = (sample_v.x ^ sample_v.y ^ sample_v.z ^ sample_v.w) | 1u;
+        uint h = val ^ (pc.iter_salt * 2654435761u);
+        h ^= h >> 16u;
+        h *= 0x7feb352du;
+        h ^= h >> 15u;
+        if (gl_WorkGroupID.x == 0u && h == 0u) {
+            h = 0x80000001u;
+        }
+        atomicAdd(sink_words[gl_WorkGroupID.x & 255u], h);
+    }
+}
+""",
+    "strided_qblock_read": """#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcVec4 {
+    uvec4 src_u4[];
+};
+layout(std430, binding = 1) readonly buffer SrcWords {
+    uint src_w[];
+};
+layout(std430, binding = 2) buffer SinkBuf {
+    uint sink_words[];
+};
+layout(push_constant) uniform PushConstants {
+    uint count;
+    uint param0;
+    uint param1;
+    uint param2;
+    uint iter_salt;
+    float mul;
+    float add;
+    float pad;
+} pc;
+
+shared uint sh_xor[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint mode = pc.param0;
+    uint num_rows = pc.param1;
+    uint blocks_per_row = pc.param2;
+
+    uint acc = 0u;
+    uvec4 acc4 = uvec4(0u);
+
+    for (uint r = gl_WorkGroupID.x; r < num_rows; r += gl_NumWorkGroups.x) {
+        if (mode == 0u) {
+            uint row_u4 = blocks_per_row * 9u;
+            uint base_u4 = r * row_u4;
+            for (uint u = lid; u < row_u4; u += 256u) {
+                acc4 ^= src_u4[base_u4 + u];
+            }
+        } else if (mode == 1u) {
+            uint row_base_b = r * blocks_per_row * 18u;
+            for (uint b = lid; b < blocks_per_row; b += 256u) {
+                uint byte_off = row_base_b + b * 18u;
+                uint wi = byte_off >> 2u;
+                uint sh = (byte_off & 3u) * 8u;
+                uint w0 = src_w[wi];
+                uint w1 = src_w[wi + 1u];
+                uint w2 = src_w[wi + 2u];
+                uint w3 = src_w[wi + 3u];
+                uint w4 = src_w[wi + 4u];
+                uint d_bits = (w0 >> sh) & 0xFFFFu;
+                uint q0 = (sh == 0u) ? ((w0 >> 16u) | (w1 << 16u)) : w1;
+                uint q1 = (sh == 0u) ? ((w1 >> 16u) | (w2 << 16u)) : w2;
+                uint q2 = (sh == 0u) ? ((w2 >> 16u) | (w3 << 16u)) : w3;
+                uint q3 = (sh == 0u) ? ((w3 >> 16u) | (w4 << 16u)) : w4;
+                acc ^= (d_bits ^ q0 ^ q1 ^ q2 ^ q3);
+            }
+        } else if (mode == 2u) {
+            uint row_base_b = r * blocks_per_row * 34u;
+            for (uint b = lid; b < blocks_per_row; b += 256u) {
+                uint byte_off = row_base_b + b * 34u;
+                uint wi = byte_off >> 2u;
+                uint sh = (byte_off & 3u) * 8u;
+                uint prev = src_w[wi];
+                uint d_bits = (prev >> sh) & 0xFFFFu;
+                acc ^= d_bits;
+                for (uint j = 0u; j < 8u; ++j) {
+                    uint cur = src_w[wi + 1u + j];
+                    uint qw = (sh == 0u) ? ((prev >> 16u) | (cur << 16u)) : cur;
+                    acc ^= qw;
+                    prev = cur;
+                }
+            }
+        } else {
+            uint row_base_w = r * blocks_per_row * 36u;
+            for (uint b = lid; b < blocks_per_row; b += 256u) {
+                uint wi = row_base_w + b * 36u;
+                uint b_acc = 0u;
+                for (uint j = 0u; j < 36u; ++j) {
+                    b_acc ^= src_w[wi + j];
+                }
+                acc ^= b_acc;
+            }
+        }
+    }
+
+    sh_xor[lid] = acc ^ acc4.x ^ acc4.y ^ acc4.z ^ acc4.w;
+    barrier();
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            sh_xor[lid] ^= sh_xor[lid + off];
+        }
+        barrier();
+    }
+    if (lid == 0u) {
+        uint val = sh_xor[0];
+        uint h = val ^ (pc.iter_salt * 2654435761u);
+        h ^= h >> 16u;
+        h *= 0x7feb352du;
+        h ^= h >> 15u;
+        if (gl_WorkGroupID.x == 0u && h == 0u) {
+            h = 0x80000001u;
+        }
+        atomicAdd(sink_words[gl_WorkGroupID.x & 255u], h);
+    }
+}
+""",
+    "fma_intensity_sweep": """#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcF4 {
+    vec4 src_f4[];
+};
+layout(std430, binding = 2) buffer SinkBuf {
+    uint sink_words[];
+};
+layout(push_constant) uniform PushConstants {
+    uint count;
+    uint param0;
+    uint param1;
+    uint param2;
+    uint iter_salt;
+    float mul;
+    float add;
+    float pad;
+} pc;
+
+shared uint sh_xor[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint total_v4 = pc.count * 4u;
+    uint base = gl_WorkGroupID.x * 1024u + lid;
+    uint step_n = gl_NumWorkGroups.x * 1024u;
+    vec4 mul4 = vec4(pc.mul);
+    vec4 add4 = vec4(pc.add);
+    vec4 acc = vec4(0.0);
+
+    for (uint idx = base; idx < total_v4; idx += step_n) {
+        vec4 v0 = src_f4[idx];
+        vec4 v1 = (idx + 256u < total_v4) ? src_f4[idx + 256u] : vec4(0.5);
+        vec4 v2 = (idx + 512u < total_v4) ? src_f4[idx + 512u] : vec4(0.5);
+        vec4 v3 = (idx + 768u < total_v4) ? src_f4[idx + 768u] : vec4(0.5);
+
+        for (uint k = 0u; k < pc.param0; ++k) {
+            v0 = fma(v0, mul4, add4);
+            v1 = fma(v1, mul4, add4);
+            v2 = fma(v2, mul4, add4);
+            v3 = fma(v3, mul4, add4);
+            v0 = fma(v0, mul4, add4);
+            v1 = fma(v1, mul4, add4);
+            v2 = fma(v2, mul4, add4);
+            v3 = fma(v3, mul4, add4);
+        }
+        acc += (v0 + v1) + (v2 + v3);
+    }
+
+    uvec4 bits = floatBitsToUint(acc);
+    sh_xor[lid] = bits.x ^ bits.y ^ bits.z ^ bits.w;
+    barrier();
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            sh_xor[lid] ^= sh_xor[lid + off];
+        }
+        barrier();
+    }
+    if (lid == 0u) {
+        uint val = sh_xor[0];
+        uint h = val ^ (pc.iter_salt * 2654435761u);
+        h ^= h >> 16u;
+        h *= 0x7feb352du;
+        h ^= h >> 15u;
+        if (gl_WorkGroupID.x == 0u && h == 0u) {
+            h = 0x80000001u;
+        }
+        atomicAdd(sink_words[gl_WorkGroupID.x & 255u], h);
+    }
+}
+""",
+}
+
+
+def require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise RuntimeError(msg)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise RuntimeError(f"Non-finite JSON constant rejected: {token!r}")
+
+
+def _strict_str(val: Any, name: str, *, allow_empty: bool = False) -> str:
+    require(type(val) is str, f"{name} must be a strict str, got {type(val).__name__}")
+    if not allow_empty:
+        require(len(val.strip()) > 0, f"{name} must be non-empty")
+    return val
+
+
+def _strict_bool(val: Any, name: str) -> bool:
+    require(type(val) is bool, f"{name} must be a strict bool, got {type(val).__name__}")
+    return val
+
+
+def _strict_int(val: Any, name: str) -> int:
+    require(type(val) is int, f"{name} must be a strict int (not bool), got {type(val).__name__}")
+    return val
+
+
+def _strict_number(val: Any, name: str) -> float:
+    require(type(val) in (int, float), f"{name} must be int or float (not bool), got {type(val).__name__}")
+    fval = float(val)
+    require(math.isfinite(fval), f"{name} must be finite, got {val!r}")
+    return fval
+
+
+def _strict_dict(val: Any, name: str) -> Mapping[str, Any]:
+    require(isinstance(val, dict), f"{name} must be a JSON object, got {type(val).__name__}")
+    return val
+
+
+def _check_all_finite_json(obj: Any, path: str = "root") -> None:
+    if isinstance(obj, float):
+        require(math.isfinite(obj), f"Non-finite float at {path}: {obj!r}")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            require(type(k) is str, f"JSON key at {path} must be str, got {type(k).__name__}")
+            _check_all_finite_json(v, f"{path}.{k}")
+    elif isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            _check_all_finite_json(item, f"{path}[{idx}]")
+
+
+def canonical_json_dumps(obj: Any, *, indent: int | None = None) -> str:
+    _check_all_finite_json(obj)
+    return json.dumps(obj, allow_nan=False, indent=indent, sort_keys=True)
+
+
+def resolve_spirv_tool(name: str) -> Path:
+    require(bool(name) and "/" not in name and "\\" not in name, f"Invalid tool name: {name!r}")
+    override_dir = os.environ.get("SANDRUNE_SPIRV_BIN_DIR", "").strip()
+    if override_dir:
+        candidate = Path(override_dir) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which(name)
+    if found:
+        cand_path = Path(found)
+        if cand_path.is_file() and os.access(cand_path, os.X_OK):
+            return cand_path
+    usr_cand = Path("/usr/bin") / name
+    if usr_cand.is_file() and os.access(usr_cand, os.X_OK):
+        return usr_cand
+    raise RuntimeError(
+        f"Required SPIR-V tool {name!r} not found in SANDRUNE_SPIRV_BIN_DIR, PATH, or /usr/bin"
+    )
+
+
+def compile_shaders(out_dir: Path, *, validate_spirv: bool = False) -> dict[str, Path]:
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    glslc = resolve_spirv_tool("glslc")
+    spirv_val: Path | None = None
+    if validate_spirv:
+        spirv_val = resolve_spirv_tool("spirv-val")
+
+    compiled: dict[str, Path] = {}
+    for shader_name in SHADER_NAMES:
+        comp_path = out_dir / f"{shader_name}.comp"
+        spv_path = out_dir / f"{shader_name}.spv"
+        comp_path.write_text(SHADERS[shader_name], encoding="ascii")
+        res = subprocess.run(
+            [str(glslc), "-O", "--target-env=vulkan1.1", "-fshader-stage=compute", str(comp_path), "-o", str(spv_path)],
+            text=True,
+            capture_output=True,
+        )
+        require(
+            res.returncode == 0,
+            f"glslc failed compiling {comp_path.name}: {res.stdout}\n{res.stderr}".strip(),
+        )
+        require(spv_path.is_file() and spv_path.stat().st_size > 0, f"Missing or empty SPV: {spv_path}")
+        if spirv_val is not None:
+            vres = subprocess.run(
+                [str(spirv_val), "--target-env", "vulkan1.1", str(spv_path)],
+                text=True,
+                capture_output=True,
+            )
+            require(
+                vres.returncode == 0,
+                f"spirv-val failed for {spv_path.name}: {vres.stdout}\n{vres.stderr}".strip(),
+            )
+        compiled[shader_name] = spv_path
+    return compiled
+
+
+def compile_probe_binary(src_path: Path, out_bin: Path, cxx: str = "g++") -> Path:
+    src_path = Path(src_path)
+    out_bin = Path(out_bin)
+    require(src_path.is_file(), f"Probe C++ source not found: {src_path}")
+    out_bin.parent.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(
+        [cxx, "-O2", "-std=c++17", str(src_path), "-ldl", "-o", str(out_bin)],
+        text=True,
+        capture_output=True,
+    )
+    require(res.returncode == 0, f"Failed compiling {src_path.name}: {res.stdout}\n{res.stderr}".strip())
+    require(out_bin.is_file() and os.access(out_bin, os.X_OK), f"Built binary not executable: {out_bin}")
+    return out_bin
+
+
+def _validate_timing_block(obj: Mapping[str, Any], name: str) -> tuple[float, float, float]:
+    med = _strict_number(obj.get("median_us"), f"{name}.median_us")
+    iqr = _strict_number(obj.get("iqr_us"), f"{name}.iqr_us")
+    p95 = _strict_number(obj.get("p95_us"), f"{name}.p95_us")
+    require(med > 0.0, f"{name}.median_us must be > 0, got {med}")
+    require(iqr >= 0.0, f"{name}.iqr_us must be >= 0, got {iqr}")
+    require(p95 + 1e-9 >= med, f"{name}.p95_us ({p95}) must be >= median_us ({med})")
+    return med, iqr, p95
+
+
+def validate_silicon_roof_receipt(obj: Any) -> dict[str, Any]:
+    root = _strict_dict(obj, "receipt")
+    _check_all_finite_json(root)
+    schema = _strict_str(root.get("schema_version"), "receipt.schema_version")
+    require(schema == SCHEMA_VERSION, f"Unexpected schema_version {schema!r}; expected {SCHEMA_VERSION!r}")
+    _strict_str(root.get("units"), "receipt.units")
+
+    dev = _strict_dict(root.get("device"), "receipt.device")
+    idx = _strict_int(dev.get("index"), "device.index")
+    require(idx >= 0, f"device.index must be >= 0, got {idx}")
+    _strict_str(dev.get("name"), "device.name")
+    vendor_id = _strict_int(dev.get("vendor_id"), "device.vendor_id")
+    require(vendor_id >= 0, f"device.vendor_id must be >= 0, got {vendor_id}")
+    _strict_str(dev.get("vendor"), "device.vendor")
+    device_id = _strict_int(dev.get("device_id"), "device.device_id")
+    require(device_id >= 0, f"device.device_id must be >= 0, got {device_id}")
+    _strict_str(dev.get("device_type"), "device.device_type")
+    _strict_str(dev.get("api_version"), "device.api_version")
+    _strict_str(dev.get("driver_version"), "device.driver_version", allow_empty=True)
+    _strict_str(dev.get("driver_name"), "device.driver_name", allow_empty=True)
+    _strict_str(dev.get("driver_info"), "device.driver_info", allow_empty=True)
+    dev_uuid = _strict_str(dev.get("device_uuid"), "device.device_uuid")
+    require(
+        re.fullmatch(r"\A[0-9a-fA-F]{32}\Z", dev_uuid) is not None,
+        f"device.device_uuid must be exactly 32 hex chars, got {dev_uuid!r}",
+    )
+    ts_src = _strict_str(dev.get("timing_source"), "device.timing_source")
+    require(ts_src in ALLOWED_TIMING_SOURCES, f"Invalid timing_source {ts_src!r}")
+    ts_period = _strict_number(dev.get("timestamp_period_ns"), "device.timestamp_period_ns")
+    require(ts_period >= 0.0, f"device.timestamp_period_ns must be >= 0, got {ts_period}")
+    ts_valid_bits = _strict_int(dev.get("timestamp_valid_bits"), "device.timestamp_valid_bits")
+    require(0 <= ts_valid_bits <= 64, f"device.timestamp_valid_bits must be in [0, 64], got {ts_valid_bits}")
+    if ts_src == "gpu_timestamp":
+        require(
+            ts_valid_bits > 0 and ts_period > 0.0,
+            f"gpu_timestamp timing_source requires timestamp_valid_bits > 0 and timestamp_period_ns > 0, "
+            f"got bits={ts_valid_bits}, period={ts_period}",
+        )
+    dev_total = _strict_int(dev.get("device_local_total_bytes"), "device.device_local_total_bytes")
+    require(dev_total > 0, f"device.device_local_total_bytes must be > 0, got {dev_total}")
+    dev_avail = _strict_int(dev.get("device_local_available_bytes"), "device.device_local_available_bytes")
+    require(dev_avail >= 0, f"device.device_local_available_bytes must be >= 0, got {dev_avail}")
+    _strict_bool(dev.get("memory_budget_supported"), "device.memory_budget_supported")
+
+    cfg = _strict_dict(root.get("config"), "receipt.config")
+    size_mib = _strict_int(cfg.get("size_mib"), "config.size_mib")
+    size_bytes = _strict_int(cfg.get("size_bytes"), "config.size_bytes")
+    reps = _strict_int(cfg.get("reps"), "config.reps")
+    warmup = _strict_int(cfg.get("warmup"), "config.warmup")
+    iters = _strict_int(cfg.get("iters"), "config.iters")
+    alloc_limit_bytes = _strict_int(cfg.get("alloc_limit_bytes"), "config.alloc_limit_bytes")
+    requested_dev_bytes = _strict_int(cfg.get("requested_device_bytes"), "config.requested_device_bytes")
+    require(4 <= size_mib <= 2048, f"config.size_mib out of range [4, 2048]: {size_mib}")
+    require(size_bytes >= 16384, f"config.size_bytes must be >= 16384, got {size_bytes}")
+    require(reps >= 3, f"config.reps must be >= 3, got {reps}")
+    require(warmup >= 0, f"config.warmup must be >= 0, got {warmup}")
+    require(iters >= 1, f"config.iters must be >= 1, got {iters}")
+    require(alloc_limit_bytes > 0, f"config.alloc_limit_bytes must be > 0, got {alloc_limit_bytes}")
+    require(requested_dev_bytes > 0, f"config.requested_device_bytes must be > 0, got {requested_dev_bytes}")
+    require(
+        requested_dev_bytes <= alloc_limit_bytes,
+        f"config.requested_device_bytes ({requested_dev_bytes}) exceeds config.alloc_limit_bytes ({alloc_limit_bytes})",
+    )
+
+    ck = _strict_dict(root.get("checksums"), "receipt.checksums")
+    for name in SHADER_NAMES:
+        cval = _strict_int(ck.get(name), f"checksums.{name}")
+        require(cval > 0, f"checksums.{name} must be > 0, got {cval}")
+
+    s_read = _strict_dict(root.get("stream_read_uvec4"), "receipt.stream_read_uvec4")
+    require(_strict_int(s_read.get("bytes"), "stream_read_uvec4.bytes") > 0, "stream_read_uvec4.bytes <= 0")
+    _validate_timing_block(s_read, "stream_read_uvec4")
+    sr_blk_gbs = _strict_number(s_read.get("gbs"), "stream_read_uvec4.gbs")
+    require(sr_blk_gbs > 0.0, "stream_read_uvec4.gbs must be > 0")
+
+    s_copy = _strict_dict(root.get("stream_copy_uvec4"), "receipt.stream_copy_uvec4")
+    require(_strict_int(s_copy.get("bytes"), "stream_copy_uvec4.bytes") > 0, "stream_copy_uvec4.bytes <= 0")
+    _validate_timing_block(s_copy, "stream_copy_uvec4")
+    sc_blk_gbs = _strict_number(s_copy.get("gbs"), "stream_copy_uvec4.gbs")
+    require(sc_blk_gbs > 0.0, "stream_copy_uvec4.gbs must be > 0")
+
+    stream_read_gbs = _strict_number(root.get("stream_read_gbs"), "receipt.stream_read_gbs")
+    stream_copy_gbs = _strict_number(root.get("stream_copy_gbs"), "receipt.stream_copy_gbs")
+    require(stream_read_gbs > 0.0, "stream_read_gbs must be > 0")
+    require(stream_copy_gbs > 0.0, "stream_copy_gbs must be > 0")
+    require(abs(stream_read_gbs - sr_blk_gbs) <= 1e-4, "stream_read_gbs disagrees with stream_read_uvec4.gbs")
+    require(abs(stream_copy_gbs - sc_blk_gbs) <= 1e-4, "stream_copy_gbs disagrees with stream_copy_uvec4.gbs")
+
+    s_modes = _strict_dict(root.get("strided_modes"), "receipt.strided_modes")
+    eff_map = _strict_dict(root.get("layout_efficiency_pct"), "receipt.layout_efficiency_pct")
+    require(set(s_modes.keys()) == set(STRIDED_MODES), f"strided_modes keys mismatch: {sorted(s_modes.keys())}")
+    require(set(eff_map.keys()) == set(STRIDED_MODES), f"layout_efficiency_pct keys mismatch: {sorted(eff_map.keys())}")
+    for mode in STRIDED_MODES:
+        md = _strict_dict(s_modes[mode], f"strided_modes.{mode}")
+        require(_strict_int(md.get("block_bytes"), f"strided_modes.{mode}.block_bytes") > 0, f"{mode}.block_bytes <= 0")
+        require(_strict_int(md.get("num_rows"), f"strided_modes.{mode}.num_rows") > 0, f"{mode}.num_rows <= 0")
+        require(_strict_int(md.get("blocks_per_row"), f"strided_modes.{mode}.blocks_per_row") > 0, f"{mode}.blocks_per_row <= 0")
+        require(_strict_int(md.get("logical_bytes"), f"strided_modes.{mode}.logical_bytes") > 0, f"{mode}.logical_bytes <= 0")
+        _validate_timing_block(md, f"strided_modes.{mode}")
+        eff_gbs = _strict_number(md.get("effective_gbs"), f"strided_modes.{mode}.effective_gbs")
+        require(eff_gbs > 0.0, f"strided_modes.{mode}.effective_gbs must be > 0")
+        eff_pct = _strict_number(md.get("layout_efficiency_pct"), f"strided_modes.{mode}.layout_efficiency_pct")
+        require(eff_pct > 0.0, f"strided_modes.{mode}.layout_efficiency_pct must be > 0")
+        map_pct = _strict_number(eff_map[mode], f"layout_efficiency_pct.{mode}")
+        require(abs(eff_pct - map_pct) <= 1e-2, f"layout_efficiency_pct.{mode} mismatch")
+
+    require(_strict_number(root.get("sb8_vs_aos18_ratio"), "sb8_vs_aos18_ratio") > 0.0, "sb8_vs_aos18_ratio <= 0")
+    require(_strict_number(root.get("sb8_vs_aos34_ratio"), "sb8_vs_aos34_ratio") > 0.0, "sb8_vs_aos34_ratio <= 0")
+
+    fma_list = root.get("fma_sweep")
+    require(isinstance(fma_list, list), "receipt.fma_sweep must be a list")
+    require(len(fma_list) == len(FMA_SWEEP_POINTS), f"Expected {len(FMA_SWEEP_POINTS)} fma_sweep entries")
+    seen_fpb: list[int] = []
+    for i, entry in enumerate(fma_list):
+        ed = _strict_dict(entry, f"fma_sweep[{i}]")
+        fpb = _strict_int(ed.get("flops_per_byte"), f"fma_sweep[{i}].flops_per_byte")
+        seen_fpb.append(fpb)
+        require(_strict_int(ed.get("bytes"), f"fma_sweep[{i}].bytes") > 0, f"fma_sweep[{i}].bytes <= 0")
+        require(_strict_int(ed.get("flops"), f"fma_sweep[{i}].flops") > 0, f"fma_sweep[{i}].flops <= 0")
+        _validate_timing_block(ed, f"fma_sweep[{i}]")
+        require(_strict_number(ed.get("achieved_gbs"), f"fma_sweep[{i}].achieved_gbs") > 0.0, "achieved_gbs <= 0")
+        require(_strict_number(ed.get("achieved_gflops"), f"fma_sweep[{i}].achieved_gflops") > 0.0, "achieved_gflops <= 0")
+    require(tuple(seen_fpb) == FMA_SWEEP_POINTS, f"fma_sweep points {seen_fpb!r} != {FMA_SWEEP_POINTS!r}")
+
+    peak_gflops = _strict_number(root.get("peak_fp32_gflops"), "receipt.peak_fp32_gflops")
+    ridge = _strict_number(root.get("ridge_flop_per_byte"), "receipt.ridge_flop_per_byte")
+    require(peak_gflops > 0.0, "peak_fp32_gflops must be > 0")
+    require(ridge > 0.0, "ridge_flop_per_byte must be > 0")
+    return dict(root)
+
+
+def compute_physics_saturation(
+    measured_gbs: float,
+    stream_read_gbs: float,
+    spec_gbs: float | None = None,
+) -> dict[str, Any]:
+    """
+    Compute saturation relative to TRUE empirical DRAM read roof vs datasheet spec.
+
+    Always reports pct_of_empirical_roof separately from pct_of_spec_bw so
+    loose nominal spec numbers never masquerade as true silicon saturation.
+    """
+    m = _strict_number(measured_gbs, "measured_gbs")
+    sr = _strict_number(stream_read_gbs, "stream_read_gbs")
+    require(m > 0.0, f"measured_gbs must be > 0, got {m}")
+    require(sr > 0.0, f"stream_read_gbs must be > 0, got {sr}")
+
+    pct_empirical = 100.0 * (m / sr)
+    require(math.isfinite(pct_empirical), f"Non-finite pct_of_empirical_roof computed from {m} / {sr}")
+    headroom = sr - m
+    require(math.isfinite(headroom), f"Non-finite headroom_to_empirical_gbs computed from {sr} - {m}")
+    exceeds_empirical = m > sr
+    if pct_empirical > 102.0:
+        band = "cache_resident_or_overcounted"
+    elif pct_empirical >= 95.0:
+        band = "silicon_saturated"
+    elif pct_empirical >= 85.0:
+        band = "near_roof"
+    elif pct_empirical >= 60.0:
+        band = "memory_or_layout_gap"
+    else:
+        band = "severe_bottleneck"
+
+    out: dict[str, Any] = {
+        "measured_gbs": m,
+        "stream_read_gbs": sr,
+        "pct_of_empirical_roof": pct_empirical,
+        "headroom_to_empirical_gbs": headroom,
+        "exceeds_empirical_roof": exceeds_empirical,
+        "saturation_band": band,
+        "spec_gbs": None,
+        "pct_of_spec_bw": None,
+        "roof_to_spec_ratio_pct": None,
+        "spec_vs_empirical_gap_pct": None,
+    }
+    if spec_gbs is not None:
+        sp = _strict_number(spec_gbs, "spec_gbs")
+        require(sp > 0.0, f"spec_gbs must be > 0, got {sp}")
+        pct_spec = (100.0 * m) / sp
+        roof_to_spec = (100.0 * sr) / sp
+        spec_gap = pct_empirical - pct_spec
+        require(math.isfinite(pct_spec), f"Non-finite pct_of_spec_bw computed from {m} / {sp}")
+        require(math.isfinite(roof_to_spec), f"Non-finite roof_to_spec_ratio_pct computed from {sr} / {sp}")
+        require(math.isfinite(spec_gap), f"Non-finite spec_vs_empirical_gap_pct computed from {pct_empirical} - {pct_spec}")
+        out.update({
+            "spec_gbs": sp,
+            "pct_of_spec_bw": pct_spec,
+            "roof_to_spec_ratio_pct": roof_to_spec,
+            "spec_vs_empirical_gap_pct": spec_gap,
+        })
+    return out
+
+
+def load_receipt_json(path: Path) -> dict[str, Any]:
+    raw = Path(path).read_text(encoding="utf-8")
+    parsed = json.loads(raw, parse_constant=_reject_json_constant)
+    return validate_silicon_roof_receipt(parsed)
+
+
+def run_probe(
+    *,
+    device: int = 0,
+    size_mib: int = 64,
+    reps: int = 11,
+    warmup: int = 3,
+    iters: int = 3,
+    probe_bin: Path | None = None,
+    probe_src: Path | None = None,
+    spv_dir: Path | None = None,
+    spec_gbs: float | None = None,
+    measured_gbs: float | None = None,
+    validate_spirv: bool = False,
+) -> dict[str, Any]:
+    require(type(device) is int and device >= 0, f"device must be non-negative int, got {device!r}")
+    require(type(size_mib) is int and 4 <= size_mib <= 2048, f"size_mib must be int in [4, 2048], got {size_mib!r}")
+    require(type(reps) is int and 3 <= reps <= 200, f"reps must be int in [3, 200], got {reps!r}")
+    require(type(warmup) is int and 0 <= warmup <= 50, f"warmup must be int in [0, 50], got {warmup!r}")
+    require(type(iters) is int and 1 <= iters <= 64, f"iters must be int in [1, 64], got {iters!r}")
+    if spec_gbs is not None:
+        require(_strict_number(spec_gbs, "spec_gbs") > 0.0, f"spec_gbs must be > 0, got {spec_gbs!r}")
+    if measured_gbs is not None:
+        require(_strict_number(measured_gbs, "measured_gbs") > 0.0, f"measured_gbs must be > 0, got {measured_gbs!r}")
+    default_src = Path(__file__).resolve().parent / "vk_roof_probe.cpp"
+    src_path = Path(probe_src).resolve() if probe_src is not None else default_src
+
+    with tempfile.TemporaryDirectory(prefix="sandrune_roof_") as tmp:
+        tmp_path = Path(tmp)
+        if spv_dir is not None:
+            resolved_spv = Path(spv_dir).resolve()
+            for name in SHADER_NAMES:
+                require((resolved_spv / f"{name}.spv").is_file(), f"Missing SPV {name}.spv in {resolved_spv}")
+        else:
+            resolved_spv = tmp_path / "spv"
+            compile_shaders(resolved_spv, validate_spirv=validate_spirv)
+
+        if probe_bin is not None:
+            resolved_bin = Path(probe_bin).resolve()
+            require(resolved_bin.is_file(), f"Probe binary not found: {resolved_bin}")
+        else:
+            resolved_bin = compile_probe_binary(src_path, tmp_path / "vk_roof_probe")
+
+        cmd = [
+            str(resolved_bin),
+            "--device", str(device),
+            "--spv-dir", str(resolved_spv),
+            "--size-mib", str(size_mib),
+            "--reps", str(reps),
+            "--warmup", str(warmup),
+            "--iters", str(iters),
+        ]
+        res = subprocess.run(cmd, text=True, capture_output=True)
+        require(
+            res.returncode == 0,
+            f"vk_roof_probe failed (rc={res.returncode}): {res.stderr.strip() or res.stdout.strip()}",
+        )
+        parsed = json.loads(res.stdout, parse_constant=_reject_json_constant)
+        receipt = validate_silicon_roof_receipt(parsed)
+
+    if spec_gbs is not None or measured_gbs is not None:
+        target_gbs = (
+            measured_gbs
+            if measured_gbs is not None
+            else receipt["strided_modes"]["sb8_144b"]["effective_gbs"]
+        )
+        receipt["calibration"] = {
+            "empirical_roof_vs_spec": compute_physics_saturation(
+                receipt["stream_read_gbs"], receipt["stream_read_gbs"], spec_gbs
+            ),
+            "target_workload": compute_physics_saturation(
+                target_gbs, receipt["stream_read_gbs"], spec_gbs
+            ),
+            "target_label": "measured_gbs" if measured_gbs is not None else "strided_sb8_144b",
+        }
+    return receipt
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Portable Vulkan true-silicon memory roof probe")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    spv_p = sub.add_parser("emit-spv", help="Compile standalone GLSL probe shaders to SPIR-V")
+    spv_p.add_argument("--out-dir", type=Path, required=True)
+    spv_p.add_argument("--validate", action="store_true", help="Run spirv-val --target-env vulkan1.1")
+
+    run_p = sub.add_parser("run", help="Run Vulkan silicon memory roof probe and emit JSON receipt")
+    run_p.add_argument("--device", type=int, default=0)
+    run_p.add_argument("--size-mib", type=int, default=64)
+    run_p.add_argument("--reps", type=int, default=11)
+    run_p.add_argument("--warmup", type=int, default=3)
+    run_p.add_argument("--iters", type=int, default=3)
+    run_p.add_argument("--probe-bin", type=Path, default=None)
+    run_p.add_argument("--probe-src", type=Path, default=None)
+    run_p.add_argument("--spv-dir", type=Path, default=None)
+    run_p.add_argument("--spec-gbs", type=float, default=None)
+    run_p.add_argument("--measured-gbs", type=float, default=None)
+    run_p.add_argument("--validate-spirv", action="store_true")
+    run_p.add_argument("--out", type=Path, default=None)
+
+    cal_p = sub.add_parser("calibrate", help="Calibrate measured GB/s against a silicon roof receipt")
+    cal_p.add_argument("--receipt", type=Path, required=True)
+    cal_p.add_argument("--measured-gbs", type=float, required=True)
+    cal_p.add_argument("--spec-gbs", type=float, default=None)
+
+    args = ap.parse_args(list(argv) if argv is not None else None)
+    if args.cmd == "emit-spv":
+        paths = compile_shaders(args.out_dir, validate_spirv=args.validate)
+        manifest = {k: {"path": str(v), "sha256": _sha256_file(v)} for k, v in paths.items()}
+        print(canonical_json_dumps({"out_dir": str(args.out_dir), "shaders": manifest}, indent=2))
+        return 0
+    if args.cmd == "run":
+        receipt = run_probe(
+            device=args.device,
+            size_mib=args.size_mib,
+            reps=args.reps,
+            warmup=args.warmup,
+            iters=args.iters,
+            probe_bin=args.probe_bin,
+            probe_src=args.probe_src,
+            spv_dir=args.spv_dir,
+            spec_gbs=args.spec_gbs,
+            measured_gbs=args.measured_gbs,
+            validate_spirv=args.validate_spirv,
+        )
+        text = canonical_json_dumps(receipt, indent=2)
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(text + "\n", encoding="ascii")
+        print(text)
+        return 0
+    if args.cmd == "calibrate":
+        receipt = load_receipt_json(args.receipt)
+        cal = compute_physics_saturation(args.measured_gbs, receipt["stream_read_gbs"], args.spec_gbs)
+        print(canonical_json_dumps(cal, indent=2))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
