@@ -1559,6 +1559,7 @@ struct test_case {
             test_case * tc;
             ggml_backend_t backend1;
             ggml_backend_t backend2;
+            std::vector<uint8_t> row0_before;
         };
 
         callback_userdata ud {
@@ -1566,6 +1567,7 @@ struct test_case {
             this,
             backend1,
             backend2,
+            {},
         };
 
         auto callback = [](int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) -> bool {
@@ -1573,8 +1575,10 @@ struct test_case {
             const char * bn1 = ggml_backend_name(ud->backend1);
             const char * bn2 = ggml_backend_name(ud->backend2);
 
-            if (t1->op == GGML_OP_NONE) {
-                // sentinels must be unchanged
+            const bool is_row0_before = strcmp(t1->name, "row0_before") == 0;
+            const bool is_row0_check  = strcmp(t1->name, "row0_check") == 0;
+            if (t1->op == GGML_OP_NONE || is_row0_before || is_row0_check) {
+                // sentinels and row0 guards must be bit-identical
                 std::vector<uint8_t> t1_data(ggml_nbytes(t1));
                 std::vector<uint8_t> t2_data(ggml_nbytes(t2));
                 ggml_backend_tensor_get(t1, t1_data.data(), 0, ggml_nbytes(t1));
@@ -1584,6 +1588,16 @@ struct test_case {
                     printf("sentinel mismatch: %s ", t1->name);
                     ud->ok = false;
                     return true;
+                }
+                if (is_row0_before) {
+                    ud->row0_before = std::move(t1_data);
+                } else if (is_row0_check && !ud->row0_before.empty()) {
+                    if (ud->row0_before.size() != t1_data.size() ||
+                        memcmp(ud->row0_before.data(), t1_data.data(), t1_data.size()) != 0) {
+                        printf("sentinel mismatch (before vs after): %s ", t1->name);
+                        ud->ok = false;
+                        return true;
+                    }
                 }
             }
 
@@ -2899,16 +2913,17 @@ struct test_set_rows : public test_case {
         if (type_dst == GGML_TYPE_Q2_0 || type_dst == GGML_TYPE_Q4_0 || type_dst == GGML_TYPE_Q4_1 ||
             type_dst == GGML_TYPE_IQ4_NL ||
             type_dst == GGML_TYPE_SPH3_KV || type_dst == GGML_TYPE_SPH2_KV ||
+            type_dst == GGML_TYPE_SPH3_PAIR64 || type_dst == GGML_TYPE_SPH2_PAIR16 ||
             type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1 || type_dst == GGML_TYPE_Q8_0) {
             // estimate what the max nmse error would be if one quantized value is
             // off by one. The test values are distributed in [-1,1], so it'll be
             // roughly (2.0 / 2^bits)^2, divided by the mean square value of the reference,
             // which is roughly 0.25 times the number of elements.
             double err_estimate = 1.0f/8.0f;
-            if (type_dst == GGML_TYPE_SPH3_KV) {
+            if (type_dst == GGML_TYPE_SPH3_KV || type_dst == GGML_TYPE_SPH3_PAIR64) {
                 err_estimate *= 2.0f;
             }
-            if (type_dst == GGML_TYPE_SPH2_KV || (type_src == GGML_TYPE_F16 && type_dst == GGML_TYPE_Q2_0)) {
+            if (type_dst == GGML_TYPE_SPH2_KV || type_dst == GGML_TYPE_SPH2_PAIR16 || (type_src == GGML_TYPE_F16 && type_dst == GGML_TYPE_Q2_0)) {
                 err_estimate *= 4.0f;
             }
             if (type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1) {
@@ -3535,17 +3550,18 @@ struct test_cpy : public test_case {
         }
         if (type_dst == GGML_TYPE_Q4_0 || type_dst == GGML_TYPE_Q4_1 || type_dst == GGML_TYPE_IQ4_NL ||
             type_dst == GGML_TYPE_SPH3_KV || type_dst == GGML_TYPE_SPH2_KV ||
+            type_dst == GGML_TYPE_SPH3_PAIR64 || type_dst == GGML_TYPE_SPH2_PAIR16 ||
             type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1 || type_dst == GGML_TYPE_Q8_0) {
             // estimate what the max nmse error would be if one quantized value is
             // off by one. The test values are distributed in [-150,150], so it'll be
             // roughly (150*2.0 / 2^bits)^2, divided by the mean square value of the reference,
             // which is roughly 0.25*150^2 times the number of elements.
             double err_estimate = 1.0f/8.0f * 150.0f;
-            if (type_dst == GGML_TYPE_IQ4_NL || type_dst == GGML_TYPE_SPH3_KV) {
+            if (type_dst == GGML_TYPE_IQ4_NL || type_dst == GGML_TYPE_SPH3_KV || type_dst == GGML_TYPE_SPH3_PAIR64) {
                 // iq4_nl/sph3 values are non-uniform
                 err_estimate *= 2.0f;
             }
-            if (type_dst == GGML_TYPE_SPH2_KV) {
+            if (type_dst == GGML_TYPE_SPH2_KV || type_dst == GGML_TYPE_SPH2_PAIR16) {
                 err_estimate *= 4.0f;
             }
             if (type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1) {
@@ -3624,6 +3640,93 @@ struct test_cpy : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             // test extended range of values to check if casting between f32 and i32 is consistent
+            init_tensor_uniform(t, -150.f, 150.f);
+        }
+    }
+};
+
+// Offset-view CPY test: exercises sub-alignment byte offsets (34B / 50B) in Vulkan CPY
+// and verifies preceding block 0 remains untouched via a row-0 sentinel.
+struct test_cpy_view_offset : public test_case {
+    const ggml_type type_src;
+    const ggml_type type_dst;
+    const bool      offset_dst;
+
+    std::string vars() override {
+        return VARS_TO_STR3(type_src, type_dst, offset_dst);
+    }
+
+    double max_nmse_err() override {
+        if (type_src == type_dst) {
+            return 0.0;
+        }
+        const ggml_type qtype = ggml_is_quantized(type_dst) ? type_dst : type_src;
+        double err_estimate = 1.0f/8.0f * 150.0f;
+        if (qtype == GGML_TYPE_SPH3_PAIR64 || qtype == GGML_TYPE_SPH3_KV) {
+            err_estimate *= 2.0f;
+        }
+        if (qtype == GGML_TYPE_SPH2_PAIR16 || qtype == GGML_TYPE_SPH2_KV) {
+            err_estimate *= 4.0f;
+        }
+        err_estimate *= err_estimate;
+        err_estimate /= (150.0f*150.0f*0.25f) * float(128 * 2);
+        return err_estimate;
+    }
+
+    size_t op_size(ggml_tensor * t) override {
+        return ggml_nbytes(t) + ggml_nbytes(t->src[0]);
+    }
+
+    test_cpy_view_offset(ggml_type type_src, ggml_type type_dst, bool offset_dst)
+        : type_src(type_src), type_dst(type_dst), offset_dst(offset_dst) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * src;
+        if (!offset_dst) {
+            ggml_tensor * src_buf = ggml_new_tensor_2d(ctx, type_src, 128, 3);
+            ggml_set_param(src_buf);
+            ggml_set_name(src_buf, "src_buf");
+            src = ggml_view_2d(ctx, src_buf, 128, 2, src_buf->nb[1], src_buf->nb[1]);
+            ggml_set_name(src, "src_view");
+        } else {
+            src = ggml_new_tensor_2d(ctx, type_src, 128, 2);
+            ggml_set_param(src);
+            ggml_set_name(src, "src");
+        }
+
+        ggml_tensor * dst;
+        ggml_tensor * dst_buf = nullptr;
+        if (offset_dst) {
+            dst_buf = ggml_new_tensor_2d(ctx, type_dst, 128, 3);
+            ggml_set_param(dst_buf);
+            ggml_set_name(dst_buf, "dst_buf");
+            dst = ggml_view_2d(ctx, dst_buf, 128, 2, dst_buf->nb[1], dst_buf->nb[1]);
+            ggml_set_name(dst, "dst_view");
+        } else {
+            dst = ggml_new_tensor_2d(ctx, type_dst, 128, 2);
+            ggml_set_name(dst, "dst");
+        }
+
+        ggml_tensor * out = ggml_cpy(ctx, src, dst);
+        ggml_set_name(out, "out");
+        if (mode == MODE_TEST && offset_dst && gf != nullptr) {
+            // Capture row 0 before `out` and verify raw bytes after `out` with byte-exact memcmp
+            // (both before->after and backend1->backend2), so a 1-bit overwrite in row 0 fails immediately.
+            ggml_tensor * row0_view = ggml_view_2d(ctx, dst_buf, 128, 1, dst_buf->nb[1], 0);
+            ggml_set_name(row0_view, "row0_view");
+            ggml_tensor * row0_before = ggml_cpy(ctx, row0_view, ggml_new_tensor_2d(ctx, type_dst, 128, 1));
+            ggml_set_name(row0_before, "row0_before");
+            ggml_build_forward_expand(gf, row0_before);
+            ggml_build_forward_expand(gf, out);
+            ggml_tensor * row0_check = ggml_cpy(ctx, row0_view, ggml_new_tensor_2d(ctx, type_dst, 128, 1));
+            ggml_set_name(row0_check, "row0_check");
+            ggml_build_forward_expand(gf, row0_check);
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             init_tensor_uniform(t, -150.f, 150.f);
         }
     }
@@ -12829,6 +12932,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type, 128));
     }
+    for (ggml_type type : {GGML_TYPE_SPH3_PAIR64, GGML_TYPE_SPH2_PAIR16}) {
+        for (int b : {1, 7}) {
+            for (bool v : {false, true}) {
+                for (bool vs0 : {false, true}) {
+                    test_cases.emplace_back(new test_get_rows(type, 256, 5, 4, b, 1, v, vs0));
+                }
+            }
+        }
+    }
     for (ggml_type type : all_types) {
         for (int b : {1, 7}) {
             for (bool v : {false, true}) {
@@ -12894,7 +13006,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_set_rows(GGML_TYPE_BF16, type, GGML_TYPE_I64, { 256, 11, 1, 1 }, { 2, 3, }, 7, true));
     }
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1, }, 1, false));
-    for (ggml_type type : {GGML_TYPE_SPH3_KV, GGML_TYPE_SPH2_KV}) {
+    for (ggml_type type : {GGML_TYPE_SPH3_KV, GGML_TYPE_SPH2_KV, GGML_TYPE_SPH3_PAIR64, GGML_TYPE_SPH2_PAIR16}) {
         for (ggml_type src_type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
             for (ggml_type idx_type : {GGML_TYPE_I32, GGML_TYPE_I64}) {
                 for (bool v : {false, true}) {
@@ -13484,7 +13596,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_cpy(type_src, type_dst, {256, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3})); // cpy by rows
         }
     }
-    for (ggml_type type : {GGML_TYPE_SPH3_KV, GGML_TYPE_SPH2_KV}) {
+    for (ggml_type type : {GGML_TYPE_SPH3_KV, GGML_TYPE_SPH2_KV, GGML_TYPE_SPH3_PAIR64, GGML_TYPE_SPH2_PAIR16}) {
         const auto nk = ggml_blck_size(type);
         for (int k : {1, 2}) {
             test_cases.emplace_back(new test_cpy(type, type, {k*nk, 2, 3, 4}));
@@ -13494,6 +13606,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, type, {256, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3}));
         test_cases.emplace_back(new test_cpy(type, GGML_TYPE_F32, {256, 4, 4, 4}));
         test_cases.emplace_back(new test_cpy(type, GGML_TYPE_F32, {256, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_cpy_view_offset(GGML_TYPE_F32, type, true));
+        test_cases.emplace_back(new test_cpy_view_offset(type, GGML_TYPE_F32, false));
+        test_cases.emplace_back(new test_cpy_view_offset(type, type, true));
+        test_cases.emplace_back(new test_cpy_view_offset(type, type, false));
     }
     for (ggml_type type_src : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (ggml_type type_dst : {GGML_TYPE_F16, GGML_TYPE_F32}) {
@@ -15666,12 +15782,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
-    // Sandrune M3 spherical KV cache types (D=128): uniform & asymmetric K/V across decode & prefill
+    // Sandrune M3/M3.5 spherical KV cache types (D=128): uniform & asymmetric K/V across decode & prefill
     for (auto kv_pair : std::vector<std::pair<ggml_type, ggml_type>>{
-            {GGML_TYPE_SPH3_KV, GGML_TYPE_SPH3_KV},
-            {GGML_TYPE_SPH2_KV, GGML_TYPE_SPH2_KV},
-            {GGML_TYPE_IQ4_NL,  GGML_TYPE_SPH3_KV},
-            {GGML_TYPE_IQ4_NL,  GGML_TYPE_SPH2_KV},
+            {GGML_TYPE_SPH3_KV,     GGML_TYPE_SPH3_KV},
+            {GGML_TYPE_SPH2_KV,     GGML_TYPE_SPH2_KV},
+            {GGML_TYPE_IQ4_NL,      GGML_TYPE_SPH3_KV},
+            {GGML_TYPE_IQ4_NL,      GGML_TYPE_SPH2_KV},
+            {GGML_TYPE_SPH3_PAIR64, GGML_TYPE_SPH3_PAIR64},
+            {GGML_TYPE_SPH2_PAIR16, GGML_TYPE_SPH2_PAIR16},
+            {GGML_TYPE_IQ4_NL,      GGML_TYPE_SPH3_PAIR64},
+            {GGML_TYPE_IQ4_NL,      GGML_TYPE_SPH2_PAIR16},
         }) {
         for (int nr2 : {1, 4}) {
             for (int kv : {64, 512}) {

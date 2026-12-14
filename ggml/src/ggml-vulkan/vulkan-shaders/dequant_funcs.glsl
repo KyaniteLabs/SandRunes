@@ -266,6 +266,36 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_SPH3_PAIR64)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint p = iqs >> 1u;
+    const uint lo = (uint(data_a[a_offset + ib].qs[p >> 1u]) >> (4u * (p & 1u))) & 15u;
+    const uint hi = (uint(data_a[a_offset + ib].qh[p >> 2u]) >> (2u * (p & 3u))) & 3u;
+    return unpackHalf2x16(KVALUES_SPH3_PAIR64_PACKED[lo | (hi << 4u)]);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint lo = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
+    const uint hi = (uint(data_a[a_offset + ib].qh[iqs >> 3u]) >> (iqs & 4u)) & 15u;
+    const uint i0 = (lo & 15u) | ((hi & 3u) << 4u);
+    const uint i1 = (lo >> 4u) | ((hi >> 2u) << 4u);
+    return vec4(unpackHalf2x16(KVALUES_SPH3_PAIR64_PACKED[i0]),
+                unpackHalf2x16(KVALUES_SPH3_PAIR64_PACKED[i1]));
+}
+#endif
+
+#if defined(DATA_A_SPH2_PAIR16)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint p = iqs >> 1u;
+    const uint q = (uint(data_a[a_offset + ib].qs[p >> 1u]) >> (4u * (p & 1u))) & 15u;
+    return unpackHalf2x16(KVALUES_SPH2_PAIR16_PACKED[q]);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint lo = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
+    return vec4(unpackHalf2x16(KVALUES_SPH2_PAIR16_PACKED[lo & 15u]),
+                unpackHalf2x16(KVALUES_SPH2_PAIR16_PACKED[lo >> 4u]));
+}
+#endif
+
 #if defined(DATA_A_IQ1_S)
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint ib32 = iqs / 32u;
@@ -832,7 +862,7 @@ vec2 get_dm(uint ib, uint a_offset) {
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(float(data_a_packed16[a_offset + ib].d), 0);
 }
-#elif defined(DATA_A_Q2_0) || defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ4_NL) || defined(DATA_A_SPH3_KV) || defined(DATA_A_SPH2_KV)
+#elif defined(DATA_A_Q2_0) || defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ4_NL) || defined(DATA_A_SPH3_KV) || defined(DATA_A_SPH2_KV) || defined(DATA_A_SPH3_PAIR64) || defined(DATA_A_SPH2_PAIR16)
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(float(data_a[a_offset + ib].d), 0);
 }

@@ -75,6 +75,14 @@ void quantize_row_sph2_kv(const float * GGML_RESTRICT x, void * GGML_RESTRICT y,
     quantize_row_sph2_kv_ref(x, y, k);
 }
 
+void quantize_row_sph3_pair64(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_sph3_pair64_ref(x, y, k);
+}
+
+void quantize_row_sph2_pair16(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_sph2_pair16_ref(x, y, k);
+}
+
 //
 // 2-6 bit quantization in super-blocks
 //
@@ -454,6 +462,61 @@ void ggml_vec_dot_sph2_kv_f32(int n, float * GGML_RESTRICT s, size_t bs, const v
         for (int j = 0; j < QK_SPH2_KV; ++j) {
             const uint32_t q = (x[i].qs[j >> 2] >> (2 * (j & 3))) & 3u;
             block_sum += kvalues_sph2[q] * y[i*QK_SPH2_KV + j];
+        }
+        sumf += d * block_sum;
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_sph3_pair64_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_SPH3_PAIR64 == 0);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_sph3_pair64 * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+    const int nb = n / QK_SPH3_PAIR64;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        float block_sum = 0.0f;
+        for (int p = 0; p < QK_SPH3_PAIR64 / 2; ++p) {
+            const uint32_t lo = (x[i].qs[p >> 1] >> (4u * (p & 1))) & 0xFu;
+            const uint32_t hi = (x[i].qh[p >> 2] >> (2u * (p & 3))) & 3u;
+            const uint32_t w = kvalues_sph3_pair64_packed[lo | (hi << 4u)];
+            block_sum += GGML_CPU_FP16_TO_FP32((ggml_half)(w & 0xFFFFu)) * y[i*QK_SPH3_PAIR64 + 2*p + 0]
+                       + GGML_CPU_FP16_TO_FP32((ggml_half)(w >> 16u))    * y[i*QK_SPH3_PAIR64 + 2*p + 1];
+        }
+        sumf += d * block_sum;
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_sph2_pair16_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_SPH2_PAIR16 == 0);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_sph2_pair16 * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+    const int nb = n / QK_SPH2_PAIR16;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        float block_sum = 0.0f;
+        for (int p = 0; p < QK_SPH2_PAIR16 / 2; ++p) {
+            const uint32_t q = (x[i].qs[p >> 1] >> (4u * (p & 1))) & 0xFu;
+            const uint32_t w = kvalues_sph2_pair16_packed[q];
+            block_sum += GGML_CPU_FP16_TO_FP32((ggml_half)(w & 0xFFFFu)) * y[i*QK_SPH2_PAIR16 + 2*p + 0]
+                       + GGML_CPU_FP16_TO_FP32((ggml_half)(w >> 16u))    * y[i*QK_SPH2_PAIR16 + 2*p + 1];
         }
         sumf += d * block_sum;
     }

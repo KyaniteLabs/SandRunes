@@ -33,6 +33,10 @@ layout (binding = 1) readonly buffer K_PACKED_SPH3_KV { block_sph3_kv_packed16 d
 layout (binding = 2) readonly buffer V_PACKED_SPH3_KV { block_sph3_kv_packed16 data[]; } v_packed_sph3_kv;
 layout (binding = 1) readonly buffer K_PACKED_SPH2_KV { block_sph2_kv_packed16 data[]; } k_packed_sph2_kv;
 layout (binding = 2) readonly buffer V_PACKED_SPH2_KV { block_sph2_kv_packed16 data[]; } v_packed_sph2_kv;
+layout (binding = 1) readonly buffer K_PACKED_SPH3_PAIR64 { block_sph3_pair64_p16 data[]; } k_packed_sph3_pair64;
+layout (binding = 2) readonly buffer V_PACKED_SPH3_PAIR64 { block_sph3_pair64_p16 data[]; } v_packed_sph3_pair64;
+layout (binding = 1) readonly buffer K_PACKED_SPH2_PAIR16 { block_sph2_pair16_p16 data[]; } k_packed_sph2_pair16;
+layout (binding = 2) readonly buffer V_PACKED_SPH2_PAIR16 { block_sph2_pair16_p16 data[]; } v_packed_sph2_pair16;
 
 layout (binding = 1) readonly buffer K_PACKED_BF16 { u16vec4 data[]; } k_packed_bf16;
 layout (binding = 2) readonly buffer V_PACKED_BF16 { u16vec4 data[]; } v_packed_bf16;
@@ -143,6 +147,23 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
                             FLOAT_TYPE(kvalues_sph2[(bits >> 6u) & 3u]));                         \
 }
 
+#define FA_DEQUANT4_SPH3_PAIR64(BUF) {                                                            \
+    const uint lo = (uint(BUF.data[a_offset + ib].qs[iqs >> 3u]) >> ((iqs & 4u) << 1u)) & 255u;  \
+    const uint hi = (uint(BUF.data[a_offset + ib].qh[iqs >> 4u]) >> (iqs & 12u)) & 15u;           \
+    const uint i0 = (lo & 15u) | ((hi & 3u) << 4u);                                               \
+    const uint i1 = (lo >> 4u) | ((hi >> 2u) << 4u);                                              \
+    const FLOAT_TYPE d = FLOAT_TYPE(BUF.data[a_offset + ib].d);                                   \
+    return d * FLOAT_TYPEV4(vec4(unpackHalf2x16(KVALUES_SPH3_PAIR64_PACKED[i0]),                  \
+                                 unpackHalf2x16(KVALUES_SPH3_PAIR64_PACKED[i1])));                \
+}
+
+#define FA_DEQUANT4_SPH2_PAIR16(BUF) {                                                            \
+    const uint lo = (uint(BUF.data[a_offset + ib].qs[iqs >> 3u]) >> ((iqs & 4u) << 1u)) & 255u;  \
+    const FLOAT_TYPE d = FLOAT_TYPE(BUF.data[a_offset + ib].d);                                   \
+    return d * FLOAT_TYPEV4(vec4(unpackHalf2x16(KVALUES_SPH2_PAIR16_PACKED[lo & 15u]),            \
+                                 unpackHalf2x16(KVALUES_SPH2_PAIR16_PACKED[lo >> 4u])));          \
+}
+
 FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
     if (binding_idx == BINDING_IDX_K) {
         switch (FaTypeK) {
@@ -155,6 +176,8 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
             case GGML_TYPE_IQ4_NL: FA_DEQUANT4_IQ4_NL(k_packed_iq4_nl)
             case GGML_TYPE_SPH3_KV: FA_DEQUANT4_SPH3_KV(k_packed_sph3_kv)
             case GGML_TYPE_SPH2_KV: FA_DEQUANT4_SPH2_KV(k_packed_sph2_kv)
+            case GGML_TYPE_SPH3_PAIR64: FA_DEQUANT4_SPH3_PAIR64(k_packed_sph3_pair64)
+            case GGML_TYPE_SPH2_PAIR16: FA_DEQUANT4_SPH2_PAIR16(k_packed_sph2_pair16)
             case GGML_TYPE_BF16: FA_DEQUANT4_BF16(k_packed_bf16)
         }
     } else {
@@ -168,6 +191,8 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
             case GGML_TYPE_IQ4_NL: FA_DEQUANT4_IQ4_NL(v_packed_iq4_nl)
             case GGML_TYPE_SPH3_KV: FA_DEQUANT4_SPH3_KV(v_packed_sph3_kv)
             case GGML_TYPE_SPH2_KV: FA_DEQUANT4_SPH2_KV(v_packed_sph2_kv)
+            case GGML_TYPE_SPH3_PAIR64: FA_DEQUANT4_SPH3_PAIR64(v_packed_sph3_pair64)
+            case GGML_TYPE_SPH2_PAIR16: FA_DEQUANT4_SPH2_PAIR16(v_packed_sph2_pair16)
             case GGML_TYPE_BF16: FA_DEQUANT4_BF16(v_packed_bf16)
         }
     }
