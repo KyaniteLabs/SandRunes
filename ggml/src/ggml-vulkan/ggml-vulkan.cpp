@@ -13946,8 +13946,18 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     vk_subbuffer src3_buf = use_src3 ? ggml_vk_tensor_subbuffer(ctx, src3, true) : vk_subbuffer{};
     vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
 
-    // Compute misalignment offset for descriptors and store it in in push constants.
+    // Compute misalignment offset for descriptors and store it in push constants.
     init_pushconst_tensor_offsets(ctx, pc, src0, src1, src2, src3, dst);
+    if constexpr (std::is_same_v<PC, vk_op_unary_push_constants>) {
+        if (op == GGML_OP_CPY && ggml_is_quantized(src0->type) && ggml_is_quantized(dst->type)) {
+            // Same-type quantized CPY runs copy_16 / copy_32 in 2B or 4B word units, not quant-block units.
+            const uint32_t unit_size = (ggml_type_size(src0->type) % 4) == 0 ? 4u : 2u;
+            const uint32_t a_offset = get_misalign_bytes(ctx, src0) / unit_size;
+            const uint32_t d_offset = get_misalign_bytes(ctx, dst)  / unit_size;
+            GGML_ASSERT(a_offset <= 0xFFFF && d_offset <= 0xFFFF);
+            pc.misalign_offsets = (a_offset << 16) | d_offset;
+        }
+    }
 
     std::array<uint32_t, 3> elements;
     uint32_t split_k = 1;

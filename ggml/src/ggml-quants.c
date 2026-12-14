@@ -173,15 +173,39 @@ void quantize_row_sph2_kv_ref(const float * GGML_RESTRICT x, block_sph2_kv * GGM
     }
 }
 
-static inline float sph_pair_block_inv_norm(const float * GGML_RESTRICT blk, int qk, ggml_half * out_d) {
-    float norm2 = 0.0f;
+// Quantized block norm contract (matches copy_to_quant.comp):
+// - Any non-finite (NaN/Inf) or zero-norm block encodes deterministically as a zero block (d = 0, qs/qh = 0).
+// - Finite L2 norm accumulates max_abs-scaled squares in float64 (immune to float32 x*x overflow and
+//   exact against float64 Python reference) and saturates stored FP16 scale to 65504.0 (0x7bff),
+//   while normalizing pair direction by the true unsaturated norm.
+static inline double sph_pair_block_inv_norm(const float * GGML_RESTRICT blk, int qk, ggml_half * out_d) {
+    double max_abs = 0.0;
     for (int j = 0; j < qk; ++j) {
-        const float v = blk[j];
-        norm2 += v * v;
+        const double v = (double)blk[j];
+        if (!isfinite(v)) {
+            *out_d = GGML_FP32_TO_FP16(0.0f);
+            return -1.0;
+        }
+        const double av = fabs(v);
+        if (av > max_abs) {
+            max_abs = av;
+        }
     }
-    const float norm = sqrtf(norm2);
-    *out_d = GGML_FP32_TO_FP16(norm);
-    return 1.0f / (norm > 1e-8f ? norm : 1e-8f);
+    if (max_abs == 0.0) {
+        *out_d = GGML_FP32_TO_FP16(0.0f);
+        return -1.0;
+    }
+
+    const double inv_max = 1.0 / max_abs;
+    double sum_sq = 0.0;
+    for (int j = 0; j < qk; ++j) {
+        const double r = (double)blk[j] * inv_max;
+        sum_sq += r * r;
+    }
+    const double norm = max_abs * sqrt(sum_sq);
+    const double sat_norm = norm > 65504.0 ? 65504.0 : norm;
+    *out_d = GGML_FP32_TO_FP16((float)sat_norm);
+    return 1.0 / norm;
 }
 
 static inline uint32_t sph_pair_best_centroid(float u0, float u1, const uint32_t * packed, int n_centroids) {
@@ -209,14 +233,19 @@ void quantize_row_sph3_pair64_ref(const float * GGML_RESTRICT x, block_sph3_pair
 
     for (int i = 0; i < nb; ++i) {
         const float * blk = x + i * qk;
-        const float inv_norm = sph_pair_block_inv_norm(blk, qk, &y[i].d);
+        const double inv_norm = sph_pair_block_inv_norm(blk, qk, &y[i].d);
+        if (inv_norm < 0.0) {
+            memset(y[i].qs, 0, sizeof(y[i].qs));
+            memset(y[i].qh, 0, sizeof(y[i].qh));
+            continue;
+        }
 
         for (int g = 0; g < qk / 8; ++g) {
             const int base = 8 * g;
-            const uint32_t q0 = sph_pair_best_centroid(blk[base + 0] * inv_norm, blk[base + 1] * inv_norm, kvalues_sph3_pair64_packed, 64);
-            const uint32_t q1 = sph_pair_best_centroid(blk[base + 2] * inv_norm, blk[base + 3] * inv_norm, kvalues_sph3_pair64_packed, 64);
-            const uint32_t q2 = sph_pair_best_centroid(blk[base + 4] * inv_norm, blk[base + 5] * inv_norm, kvalues_sph3_pair64_packed, 64);
-            const uint32_t q3 = sph_pair_best_centroid(blk[base + 6] * inv_norm, blk[base + 7] * inv_norm, kvalues_sph3_pair64_packed, 64);
+            const uint32_t q0 = sph_pair_best_centroid((float)((double)blk[base + 0] * inv_norm), (float)((double)blk[base + 1] * inv_norm), kvalues_sph3_pair64_packed, 64);
+            const uint32_t q1 = sph_pair_best_centroid((float)((double)blk[base + 2] * inv_norm), (float)((double)blk[base + 3] * inv_norm), kvalues_sph3_pair64_packed, 64);
+            const uint32_t q2 = sph_pair_best_centroid((float)((double)blk[base + 4] * inv_norm), (float)((double)blk[base + 5] * inv_norm), kvalues_sph3_pair64_packed, 64);
+            const uint32_t q3 = sph_pair_best_centroid((float)((double)blk[base + 6] * inv_norm), (float)((double)blk[base + 7] * inv_norm), kvalues_sph3_pair64_packed, 64);
             y[i].qs[2 * g + 0] = (uint8_t)((q0 & 0xFu) | ((q1 & 0xFu) << 4u));
             y[i].qs[2 * g + 1] = (uint8_t)((q2 & 0xFu) | ((q3 & 0xFu) << 4u));
             y[i].qh[g] = (uint8_t)(((q0 >> 4u) & 3u) | (((q1 >> 4u) & 3u) << 2u) | (((q2 >> 4u) & 3u) << 4u) | (((q3 >> 4u) & 3u) << 6u));
@@ -233,12 +262,16 @@ void quantize_row_sph2_pair16_ref(const float * GGML_RESTRICT x, block_sph2_pair
 
     for (int i = 0; i < nb; ++i) {
         const float * blk = x + i * qk;
-        const float inv_norm = sph_pair_block_inv_norm(blk, qk, &y[i].d);
+        const double inv_norm = sph_pair_block_inv_norm(blk, qk, &y[i].d);
+        if (inv_norm < 0.0) {
+            memset(y[i].qs, 0, sizeof(y[i].qs));
+            continue;
+        }
 
         for (int g = 0; g < qk / 4; ++g) {
             const int base = 4 * g;
-            const uint32_t q0 = sph_pair_best_centroid(blk[base + 0] * inv_norm, blk[base + 1] * inv_norm, kvalues_sph2_pair16_packed, 16);
-            const uint32_t q1 = sph_pair_best_centroid(blk[base + 2] * inv_norm, blk[base + 3] * inv_norm, kvalues_sph2_pair16_packed, 16);
+            const uint32_t q0 = sph_pair_best_centroid((float)((double)blk[base + 0] * inv_norm), (float)((double)blk[base + 1] * inv_norm), kvalues_sph2_pair16_packed, 16);
+            const uint32_t q1 = sph_pair_best_centroid((float)((double)blk[base + 2] * inv_norm), (float)((double)blk[base + 3] * inv_norm), kvalues_sph2_pair16_packed, 16);
             y[i].qs[g] = (uint8_t)((q0 & 0xFu) | ((q1 & 0xFu) << 4u));
         }
     }

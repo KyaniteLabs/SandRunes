@@ -3631,6 +3631,84 @@ struct test_cpy : public test_case {
     }
 };
 
+// Offset-view CPY test: exercises sub-alignment byte offsets (34B / 50B) in Vulkan CPY
+// and verifies preceding block 0 remains untouched via a row-0 sentinel.
+struct test_cpy_view_offset : public test_case {
+    const ggml_type type_src;
+    const ggml_type type_dst;
+    const bool      offset_dst;
+
+    std::string vars() override {
+        return VARS_TO_STR3(type_src, type_dst, offset_dst);
+    }
+
+    double max_nmse_err() override {
+        if (type_src == type_dst) {
+            return 0.0;
+        }
+        const ggml_type qtype = ggml_is_quantized(type_dst) ? type_dst : type_src;
+        double err_estimate = 1.0f/8.0f * 150.0f;
+        if (qtype == GGML_TYPE_SPH3_PAIR64 || qtype == GGML_TYPE_SPH3_KV) {
+            err_estimate *= 2.0f;
+        }
+        if (qtype == GGML_TYPE_SPH2_PAIR16 || qtype == GGML_TYPE_SPH2_KV) {
+            err_estimate *= 4.0f;
+        }
+        err_estimate *= err_estimate;
+        err_estimate /= (150.0f*150.0f*0.25f) * float(128 * 2);
+        return err_estimate;
+    }
+
+    size_t op_size(ggml_tensor * t) override {
+        return ggml_nbytes(t) + ggml_nbytes(t->src[0]);
+    }
+
+    test_cpy_view_offset(ggml_type type_src, ggml_type type_dst, bool offset_dst)
+        : type_src(type_src), type_dst(type_dst), offset_dst(offset_dst) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * src;
+        if (!offset_dst) {
+            ggml_tensor * src_buf = ggml_new_tensor_2d(ctx, type_src, 128, 3);
+            ggml_set_param(src_buf);
+            ggml_set_name(src_buf, "src_buf");
+            src = ggml_view_2d(ctx, src_buf, 128, 2, src_buf->nb[1], src_buf->nb[1]);
+            ggml_set_name(src, "src_view");
+        } else {
+            src = ggml_new_tensor_2d(ctx, type_src, 128, 2);
+            ggml_set_param(src);
+            ggml_set_name(src, "src");
+        }
+
+        ggml_tensor * dst;
+        if (offset_dst) {
+            ggml_tensor * dst_buf = ggml_new_tensor_2d(ctx, type_dst, 128, 3);
+            ggml_set_param(dst_buf);
+            ggml_set_name(dst_buf, "dst_buf");
+            dst = ggml_view_2d(ctx, dst_buf, 128, 2, dst_buf->nb[1], dst_buf->nb[1]);
+            ggml_set_name(dst, "dst_view");
+            if (mode == MODE_TEST) {
+                ggml_tensor * row0 = ::ggml_view_2d(ctx, dst_buf, 128, 1, dst_buf->nb[1], 0);
+                ggml_set_name(row0, "row0_sentinel");
+                sentinels.push_back(row0);
+            }
+        } else {
+            dst = ggml_new_tensor_2d(ctx, type_dst, 128, 2);
+            ggml_set_name(dst, "dst");
+        }
+
+        ggml_tensor * out = ggml_cpy(ctx, src, dst);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -150.f, 150.f);
+        }
+    }
+};
+
 // GGML_OP_CONT
 // permute = {0, 0, 0, 0} means no permutation: the source is transposed (or
 // view-sliced). A non-identity permute applies ggml_permute before ggml_cont.
@@ -12865,15 +12943,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 1, 8, 2, 1, false));
     test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 1, 70000, 4, 1, false)); // row count > CUDA grid-y limit (65535)
-    for (ggml_type type : {GGML_TYPE_SPH3_PAIR64, GGML_TYPE_SPH2_PAIR16}) {
-        for (int b : {1, 7}) {
-            for (bool v : {false, true}) {
-                for (bool vs0 : {false, true}) {
-                    test_cases.emplace_back(new test_get_rows(type, 256, 5, 4, b, 1, v, vs0));
-                }
-            }
-        }
-    }
     for (ggml_type type : all_types) {
         for (bool v : {false, true}) {
             test_cases.emplace_back(new test_get_rows_back(type, 256, 5, 4, 1, v));
@@ -12889,16 +12958,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_I64, { 1024, 5, 1, 1 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_I64, { 1024, 5, 1, 1 }, { 1, 1 }, 2, false));
     for (ggml_type src_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
-        for (ggml_type type : {GGML_TYPE_SPH3_PAIR64, GGML_TYPE_SPH2_PAIR16}) {
-        for (int b : {1, 7}) {
-            for (bool v : {false, true}) {
-                for (bool vs0 : {false, true}) {
-                    test_cases.emplace_back(new test_get_rows(type, 256, 5, 4, b, 1, v, vs0));
-                }
-            }
-        }
-    }
-    for (ggml_type type : all_types) {
+        for (ggml_type type : all_types) {
             for (int b : {1, 7}) {
                 for (bool v : {false, true}) {
                     test_cases.emplace_back(new test_set_rows(src_type, type, GGML_TYPE_I64, { 256, 5,  b, 3 }, { 1, 1, }, 1, v));
@@ -12919,15 +12979,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, true));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, true));
     // BF16 source: one case per type covers batch dims, broadcast indices and gaps between rows
-    for (ggml_type type : {GGML_TYPE_SPH3_PAIR64, GGML_TYPE_SPH2_PAIR16}) {
-        for (int b : {1, 7}) {
-            for (bool v : {false, true}) {
-                for (bool vs0 : {false, true}) {
-                    test_cases.emplace_back(new test_get_rows(type, 256, 5, 4, b, 1, v, vs0));
-                }
-            }
-        }
-    }
     for (ggml_type type : all_types) {
         test_cases.emplace_back(new test_set_rows(GGML_TYPE_BF16, type, GGML_TYPE_I64, { 256, 11, 1, 1 }, { 2, 3, }, 7, true));
     }
@@ -13500,15 +13551,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // same-type copy
-    for (ggml_type type : {GGML_TYPE_SPH3_PAIR64, GGML_TYPE_SPH2_PAIR16}) {
-        for (int b : {1, 7}) {
-            for (bool v : {false, true}) {
-                for (bool vs0 : {false, true}) {
-                    test_cases.emplace_back(new test_get_rows(type, 256, 5, 4, b, 1, v, vs0));
-                }
-            }
-        }
-    }
     for (ggml_type type : all_types) {
         const auto nk = ggml_blck_size(type);
 
@@ -13541,6 +13583,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, type, {256, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3}));
         test_cases.emplace_back(new test_cpy(type, GGML_TYPE_F32, {256, 4, 4, 4}));
         test_cases.emplace_back(new test_cpy(type, GGML_TYPE_F32, {256, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_cpy_view_offset(GGML_TYPE_F32, type, true));
+        test_cases.emplace_back(new test_cpy_view_offset(type, GGML_TYPE_F32, false));
+        test_cases.emplace_back(new test_cpy_view_offset(type, type, true));
+        test_cases.emplace_back(new test_cpy_view_offset(type, type, false));
     }
     for (ggml_type type_src : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (ggml_type type_dst : {GGML_TYPE_F16, GGML_TYPE_F32}) {

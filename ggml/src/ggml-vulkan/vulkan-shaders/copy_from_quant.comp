@@ -26,7 +26,7 @@ void main() {
     }
 
     uint dst_idx = get_doffset() + dst_idx(idx);
-    uint src_idx = src0_idx_quant(idx, QUANT_K);
+    uint src_idx = get_aoffset() + src0_idx_quant(idx, QUANT_K);
 
     const uint a_offset = 0;
     const uint ib = src_idx;

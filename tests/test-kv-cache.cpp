@@ -2,6 +2,9 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -241,6 +244,86 @@ int main() {
             GGML_ASSERT(kv.seq_pos_max(0) == pos && kv.seq_pos_max(1) == pos);
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
+        }
+    }
+
+    // M3.5: enforce per-head quantized K divisibility even with -fa off (head_k=64, n_head_kv=2 -> 128 total)
+    {
+        std::string errors;
+        llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+            if (level == GGML_LOG_LEVEL_ERROR) {
+                *static_cast<std::string *>(user_data) += text;
+            }
+        }, &errors);
+
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+        init_model(*model, 1);
+        model->hparams.n_embd_head_k_full = 64;
+        model->hparams.n_embd_head_v_full = 64;
+        model->hparams.n_head_arr.fill(2);
+        model->hparams.n_head_kv_arr.fill(2);
+
+        for (ggml_type type_k : { GGML_TYPE_SPH3_PAIR64, GGML_TYPE_SPH2_PAIR16 }) {
+            auto params = llama_context_default_params();
+            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            params.type_k = type_k;
+            params.type_v = GGML_TYPE_F16;
+            errors.clear();
+            llama_context * ctx = llama_init_from_model(model.get(), params);
+            GGML_ASSERT(ctx == nullptr);
+            GGML_ASSERT(errors.find("does not divide n_embd_head_k=64") != std::string::npos);
+        }
+
+        llama_log_set(nullptr, nullptr);
+    }
+
+    // M3.5 pair codec boundary invariants: FP16 finite saturation, FLT_MAX safety, float64 scale precision, NaN/Inf zeroing
+    {
+        std::vector<float> blk_6000(128, 6000.0f);
+        std::vector<float> blk_1e20(128, 1e20f);
+        std::vector<float> blk_00481(128, 0.0481f);
+        std::vector<float> blk_nan(128, 1.0f);
+        blk_nan[17] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> blk_inf(128, 1.0f);
+        blk_inf[63] = std::numeric_limits<float>::infinity();
+        std::vector<float> blk_ninf(128, 1.0f);
+        blk_ninf[127] = -std::numeric_limits<float>::infinity();
+
+        for (ggml_type t : { GGML_TYPE_SPH3_PAIR64, GGML_TYPE_SPH2_PAIR16 }) {
+            const auto * tt = ggml_get_type_traits(t);
+            const size_t bbytes = ggml_type_size(t);
+            std::vector<uint8_t> q_6000(bbytes), q_1e20(bbytes), q_00481(bbytes), q_nan(bbytes), q_inf(bbytes), q_ninf(bbytes);
+            std::vector<float> dq(128);
+
+            tt->from_float_ref(blk_6000.data(), q_6000.data(), 128);
+            tt->from_float_ref(blk_1e20.data(), q_1e20.data(), 128);
+            tt->from_float_ref(blk_00481.data(), q_00481.data(), 128);
+            tt->from_float_ref(blk_nan.data(), q_nan.data(), 128);
+            tt->from_float_ref(blk_inf.data(), q_inf.data(), 128);
+            tt->from_float_ref(blk_ninf.data(), q_ninf.data(), 128);
+
+            uint16_t d_6000 = 0, d_1e20 = 0, d_00481 = 0;
+            std::memcpy(&d_6000, q_6000.data(), sizeof(d_6000));
+            std::memcpy(&d_1e20, q_1e20.data(), sizeof(d_1e20));
+            std::memcpy(&d_00481, q_00481.data(), sizeof(d_00481));
+            GGML_ASSERT(d_6000 == 0x7bff);
+            GGML_ASSERT(d_1e20 == 0x7bff);
+            GGML_ASSERT(q_6000 == q_1e20);
+            GGML_ASSERT(d_00481 == 0x385a);
+
+            tt->to_float(q_6000.data(), dq.data(), 128);
+            for (float v : dq) {
+                GGML_ASSERT(std::isfinite(v));
+            }
+
+            std::vector<uint8_t> zero_blk(bbytes, 0);
+            GGML_ASSERT(q_nan == zero_blk);
+            GGML_ASSERT(q_inf == zero_blk);
+            GGML_ASSERT(q_ninf == zero_blk);
+            tt->to_float(q_nan.data(), dq.data(), 128);
+            for (float v : dq) {
+                GGML_ASSERT(v == 0.0f);
+            }
         }
     }
 
