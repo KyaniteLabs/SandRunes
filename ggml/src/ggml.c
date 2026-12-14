@@ -798,6 +798,22 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_sph2_kv,
         .from_float_ref           = (ggml_from_float_t) quantize_row_sph2_kv_ref,
     },
+    [GGML_TYPE_SPH3_PAIR64] = {
+        .type_name                = "sph3_pair64",
+        .blck_size                = QK_SPH3_PAIR64,
+        .type_size                = sizeof(block_sph3_pair64),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_sph3_pair64,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_sph3_pair64_ref,
+    },
+    [GGML_TYPE_SPH2_PAIR16] = {
+        .type_name                = "sph2_pair16",
+        .blck_size                = QK_SPH2_PAIR16,
+        .type_size                = sizeof(block_sph2_pair16),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_sph2_pair16,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_sph2_pair16_ref,
+    },
     [GGML_TYPE_Q2_K] = {
         .type_name                = "q2_K",
         .blck_size                = QK_K,
@@ -8370,8 +8386,10 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_MXFP4:   result = quantize_mxfp4  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_NVFP4:   result = quantize_nvfp4  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_F8_E4M3: result = quantize_f8_e4m3(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
-        case GGML_TYPE_SPH3_KV: result = quantize_sph3_kv(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
-        case GGML_TYPE_SPH2_KV: result = quantize_sph2_kv(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_SPH3_KV:     result = quantize_sph3_kv    (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_SPH2_KV:     result = quantize_sph2_kv    (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_SPH3_PAIR64: result = quantize_sph3_pair64(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_SPH2_PAIR16: result = quantize_sph2_pair16(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q2_K:    result = quantize_q2_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q3_K:    result = quantize_q3_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q4_K:    result = quantize_q4_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

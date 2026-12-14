@@ -317,6 +317,80 @@ const float kvalues_sph2[4] = {
 #define A_TYPE_PACKED16 block_sph2_kv_packed16
 #endif
 
+#define QUANT_K_SPH3_PAIR64 128
+#define QUANT_R_SPH3_PAIR64 1
+
+struct block_sph3_pair64
+{
+    float16_t d;
+    uint8_t qs[QUANT_K_SPH3_PAIR64 / 4];
+    uint8_t qh[QUANT_K_SPH3_PAIR64 / 8];
+};
+
+struct block_sph3_pair64_p16
+{
+    float16_t d;
+    uint16_t qs[QUANT_K_SPH3_PAIR64 / 8];
+    uint16_t qh[QUANT_K_SPH3_PAIR64 / 16];
+};
+
+const uint KVALUES_SPH3_PAIR64_PACKED[64] = uint[64](
+    0x22BD0E7Fu, 0xA60325C0u, 0xA656A469u, 0x227B2986u,
+    0x2389A90Au, 0x2AD0A5DDu, 0x2A452499u, 0xAC189417u,
+    0xA5A2AB1Fu, 0xA5E92C48u, 0xABC52958u, 0xABEEA9AAu,
+    0x2A51AC38u, 0x2A722BEBu, 0x2DF79C70u, 0x24232DD3u,
+    0x2000AD5Du, 0x2D7028C2u, 0x2E0FAA21u, 0xAEC6A785u,
+    0xAECC248Au, 0xA99EADC3u, 0xABE82DD9u, 0xA4CF2F7Du,
+    0xA109B00Bu, 0x2BAA2EC3u, 0x2990AF65u, 0xAE5E2C0Cu,
+    0xADF0AD08u, 0x2DABADEDu, 0x2E812CF5u, 0x308DA77Bu,
+    0x302F271Cu, 0x2824B16Bu, 0x28B630CAu, 0xB1059DCBu,
+    0x310A2D16u, 0x309AAD86u, 0xB0C2AC37u, 0xB0DC2AE1u,
+    0xAC9C3097u, 0xAC72B036u, 0xAFF2AFEEu, 0xAFAF2EFEu,
+    0xA47E3160u, 0xA87CB199u, 0x2E45B099u, 0x2EC8303Bu,
+    0x2E513266u, 0x2E0FB2E8u, 0xB22CB05Eu, 0xB23C2F5Eu,
+    0x31DE2111u, 0x31C130D3u, 0x31AEB0DBu, 0x338E2B63u,
+    0x32FCAB86u, 0x9E20B3ACu, 0x25CB3344u, 0xB309AA26u,
+    0xB31E2881u, 0xAEF9B273u, 0xB07531BCu, 0xAC46330Bu
+);
+
+#if defined(DATA_A_SPH3_PAIR64)
+#define QUANT_K QUANT_K_SPH3_PAIR64
+#define QUANT_R QUANT_R_SPH3_PAIR64
+#define QUANT_AUXF 1
+#define A_TYPE block_sph3_pair64
+#define A_TYPE_PACKED16 block_sph3_pair64_p16
+#endif
+
+#define QUANT_K_SPH2_PAIR16 128
+#define QUANT_R_SPH2_PAIR16 1
+
+struct block_sph2_pair16
+{
+    float16_t d;
+    uint8_t qs[QUANT_K_SPH2_PAIR16 / 4];
+};
+
+struct block_sph2_pair16_p16
+{
+    float16_t d;
+    uint16_t qs[QUANT_K_SPH2_PAIR16 / 8];
+};
+
+const uint KVALUES_SPH2_PAIR16_PACKED[16] = uint[16](
+    0x0C458256u, 0xAC9A2980u, 0xAC60A8F0u, 0x162E2D0Cu,
+    0x93A5AD6Au, 0x2C5AA92Eu, 0x2CBD2946u, 0xB12EA613u,
+    0x9B83B1A3u, 0xAB5C30EAu, 0xB0D62DB3u, 0xAED0AFFFu,
+    0x2E84B023u, 0x30E62D92u, 0x3130A759u, 0x2B8430ECu
+);
+
+#if defined(DATA_A_SPH2_PAIR16)
+#define QUANT_K QUANT_K_SPH2_PAIR16
+#define QUANT_R QUANT_R_SPH2_PAIR16
+#define QUANT_AUXF 1
+#define A_TYPE block_sph2_pair16
+#define A_TYPE_PACKED16 block_sph2_pair16_p16
+#endif
+
 #define QUANT_K_Q8_1 32
 #define QUANT_R_Q8_1 1
 

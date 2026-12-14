@@ -325,6 +325,80 @@ void quantize(uint dst_idx, uint src_idx)
 }
 #endif
 
+#if defined(DATA_A_SPH3_PAIR64) || defined(DATA_A_SPH2_PAIR16)
+float sph_pair_compute_inv_norm(uint src_idx, int qk, out float out_norm) {
+    float norm2 = 0.0;
+    [[dont_unroll]] for (int j = 0; j < qk; ++j) {
+        const float v = float(data_s[src_idx + j]);
+        norm2 += v * v;
+    }
+    out_norm = sqrt(norm2);
+    return 1.0f / max(out_norm, 1e-8f);
+}
+#endif
+
+#if defined(DATA_A_SPH3_PAIR64)
+uint quantize_sph3_pair64(vec2 u_pair) {
+    uint best_idx = 0u;
+    float best_score = -1e30f;
+    [[dont_unroll]] for (int c = 0; c < 64; ++c) {
+        const vec2 cv = unpackHalf2x16(KVALUES_SPH3_PAIR64_PACKED[c]);
+        const float score = 2.0f * dot(u_pair, cv) - dot(cv, cv);
+        if (score > best_score) {
+            best_score = score;
+            best_idx = uint(c);
+        }
+    }
+    return best_idx;
+}
+
+void quantize(uint dst_idx, uint src_idx) {
+    float norm = 0.0;
+    const float inv_norm = sph_pair_compute_inv_norm(src_idx, QUANT_K_SPH3_PAIR64, norm);
+    data_q[dst_idx].d = float16_t(norm);
+
+    [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH3_PAIR64 / 8; ++g) {
+        const int base = 8 * g;
+        const uint q0 = quantize_sph3_pair64(vec2(float(data_s[src_idx + base + 0]), float(data_s[src_idx + base + 1])) * inv_norm);
+        const uint q1 = quantize_sph3_pair64(vec2(float(data_s[src_idx + base + 2]), float(data_s[src_idx + base + 3])) * inv_norm);
+        const uint q2 = quantize_sph3_pair64(vec2(float(data_s[src_idx + base + 4]), float(data_s[src_idx + base + 5])) * inv_norm);
+        const uint q3 = quantize_sph3_pair64(vec2(float(data_s[src_idx + base + 6]), float(data_s[src_idx + base + 7])) * inv_norm);
+        data_q[dst_idx].qs[2 * g + 0] = uint8_t((q0 & 0xFu) | ((q1 & 0xFu) << 4u));
+        data_q[dst_idx].qs[2 * g + 1] = uint8_t((q2 & 0xFu) | ((q3 & 0xFu) << 4u));
+        data_q[dst_idx].qh[g] = uint8_t(((q0 >> 4u) & 3u) | (((q1 >> 4u) & 3u) << 2u) | (((q2 >> 4u) & 3u) << 4u) | (((q3 >> 4u) & 3u) << 6u));
+    }
+}
+#endif
+
+#if defined(DATA_A_SPH2_PAIR16)
+uint quantize_sph2_pair16(vec2 u_pair) {
+    uint best_idx = 0u;
+    float best_score = -1e30f;
+    [[dont_unroll]] for (int c = 0; c < 16; ++c) {
+        const vec2 cv = unpackHalf2x16(KVALUES_SPH2_PAIR16_PACKED[c]);
+        const float score = 2.0f * dot(u_pair, cv) - dot(cv, cv);
+        if (score > best_score) {
+            best_score = score;
+            best_idx = uint(c);
+        }
+    }
+    return best_idx;
+}
+
+void quantize(uint dst_idx, uint src_idx) {
+    float norm = 0.0;
+    const float inv_norm = sph_pair_compute_inv_norm(src_idx, QUANT_K_SPH2_PAIR16, norm);
+    data_q[dst_idx].d = float16_t(norm);
+
+    [[dont_unroll]] for (int g = 0; g < QUANT_K_SPH2_PAIR16 / 4; ++g) {
+        const int base = 4 * g;
+        const uint q0 = quantize_sph2_pair16(vec2(float(data_s[src_idx + base + 0]), float(data_s[src_idx + base + 1])) * inv_norm);
+        const uint q1 = quantize_sph2_pair16(vec2(float(data_s[src_idx + base + 2]), float(data_s[src_idx + base + 3])) * inv_norm);
+        data_q[dst_idx].qs[g] = uint8_t((q0 & 0xFu) | ((q1 & 0xFu) << 4u));
+    }
+}
+#endif
+
 #if defined(DATA_A_IQ4_NL)
 uint best_index(float x) {
     if (x <= kvalues_iq4nl[0]) return 0;

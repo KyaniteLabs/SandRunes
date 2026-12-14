@@ -173,6 +173,77 @@ void quantize_row_sph2_kv_ref(const float * GGML_RESTRICT x, block_sph2_kv * GGM
     }
 }
 
+static inline float sph_pair_block_inv_norm(const float * GGML_RESTRICT blk, int qk, ggml_half * out_d) {
+    float norm2 = 0.0f;
+    for (int j = 0; j < qk; ++j) {
+        const float v = blk[j];
+        norm2 += v * v;
+    }
+    const float norm = sqrtf(norm2);
+    *out_d = GGML_FP32_TO_FP16(norm);
+    return 1.0f / (norm > 1e-8f ? norm : 1e-8f);
+}
+
+static inline uint32_t sph_pair_best_centroid(float u0, float u1, const uint32_t * packed, int n_centroids) {
+    uint32_t best_idx = 0u;
+    float best_score = -1e30f;
+    for (int c = 0; c < n_centroids; ++c) {
+        const uint32_t w = packed[c];
+        const float cx = GGML_FP16_TO_FP32((ggml_half)(w & 0xFFFFu));
+        const float cy = GGML_FP16_TO_FP32((ggml_half)(w >> 16u));
+        const float score = 2.0f * (u0 * cx + u1 * cy) - (cx * cx + cy * cy);
+        if (score > best_score) {
+            best_score = score;
+            best_idx = (uint32_t)c;
+        }
+    }
+    return best_idx;
+}
+
+void quantize_row_sph3_pair64_ref(const float * GGML_RESTRICT x, block_sph3_pair64 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_SPH3_PAIR64;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; ++i) {
+        const float * blk = x + i * qk;
+        const float inv_norm = sph_pair_block_inv_norm(blk, qk, &y[i].d);
+
+        for (int g = 0; g < qk / 8; ++g) {
+            const int base = 8 * g;
+            const uint32_t q0 = sph_pair_best_centroid(blk[base + 0] * inv_norm, blk[base + 1] * inv_norm, kvalues_sph3_pair64_packed, 64);
+            const uint32_t q1 = sph_pair_best_centroid(blk[base + 2] * inv_norm, blk[base + 3] * inv_norm, kvalues_sph3_pair64_packed, 64);
+            const uint32_t q2 = sph_pair_best_centroid(blk[base + 4] * inv_norm, blk[base + 5] * inv_norm, kvalues_sph3_pair64_packed, 64);
+            const uint32_t q3 = sph_pair_best_centroid(blk[base + 6] * inv_norm, blk[base + 7] * inv_norm, kvalues_sph3_pair64_packed, 64);
+            y[i].qs[2 * g + 0] = (uint8_t)((q0 & 0xFu) | ((q1 & 0xFu) << 4u));
+            y[i].qs[2 * g + 1] = (uint8_t)((q2 & 0xFu) | ((q3 & 0xFu) << 4u));
+            y[i].qh[g] = (uint8_t)(((q0 >> 4u) & 3u) | (((q1 >> 4u) & 3u) << 2u) | (((q2 >> 4u) & 3u) << 4u) | (((q3 >> 4u) & 3u) << 6u));
+        }
+    }
+}
+
+void quantize_row_sph2_pair16_ref(const float * GGML_RESTRICT x, block_sph2_pair16 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_SPH2_PAIR16;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; ++i) {
+        const float * blk = x + i * qk;
+        const float inv_norm = sph_pair_block_inv_norm(blk, qk, &y[i].d);
+
+        for (int g = 0; g < qk / 4; ++g) {
+            const int base = 4 * g;
+            const uint32_t q0 = sph_pair_best_centroid(blk[base + 0] * inv_norm, blk[base + 1] * inv_norm, kvalues_sph2_pair16_packed, 16);
+            const uint32_t q1 = sph_pair_best_centroid(blk[base + 2] * inv_norm, blk[base + 3] * inv_norm, kvalues_sph2_pair16_packed, 16);
+            y[i].qs[g] = (uint8_t)((q0 & 0xFu) | ((q1 & 0xFu) << 4u));
+        }
+    }
+}
+
 // reference implementation for deterministic creation of model files
 void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK4_0;
@@ -557,6 +628,45 @@ void dequantize_row_sph2_kv(const block_sph2_kv * GGML_RESTRICT x, float * GGML_
         for (int j = 0; j < qk; ++j) {
             const uint32_t q = (x[i].qs[j >> 2] >> (2 * (j & 3))) & 3u;
             y[i*qk + j] = d * kvalues_sph2[q];
+        }
+    }
+}
+
+void dequantize_row_sph3_pair64(const block_sph3_pair64 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_SPH3_PAIR64;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+
+        for (int p = 0; p < qk / 2; ++p) {
+            const uint32_t lo = (x[i].qs[p >> 1] >> (4u * (p & 1))) & 0xFu;
+            const uint32_t hi = (x[i].qh[p >> 2] >> (2u * (p & 3))) & 3u;
+            const uint32_t w = kvalues_sph3_pair64_packed[lo | (hi << 4u)];
+            y[i*qk + 2*p + 0] = d * GGML_FP16_TO_FP32((ggml_half)(w & 0xFFFFu));
+            y[i*qk + 2*p + 1] = d * GGML_FP16_TO_FP32((ggml_half)(w >> 16u));
+        }
+    }
+}
+
+void dequantize_row_sph2_pair16(const block_sph2_pair16 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_SPH2_PAIR16;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+
+        for (int p = 0; p < qk / 2; ++p) {
+            const uint32_t q = (x[i].qs[p >> 1] >> (4u * (p & 1))) & 0xFu;
+            const uint32_t w = kvalues_sph2_pair16_packed[q];
+            y[i*qk + 2*p + 0] = d * GGML_FP16_TO_FP32((ggml_half)(w & 0xFFFFu));
+            y[i*qk + 2*p + 1] = d * GGML_FP16_TO_FP32((ggml_half)(w >> 16u));
         }
     }
 }
@@ -2247,6 +2357,18 @@ size_t quantize_sph2_kv(const float * GGML_RESTRICT src, void * GGML_RESTRICT ds
     UNUSED(quant_weights);
     quantize_row_sph2_kv_ref(src, dst, (int64_t)nrow*n_per_row);
     return nrow * ggml_row_size(GGML_TYPE_SPH2_KV, n_per_row);
+}
+
+size_t quantize_sph3_pair64(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    UNUSED(quant_weights);
+    quantize_row_sph3_pair64_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_SPH3_PAIR64, n_per_row);
+}
+
+size_t quantize_sph2_pair16(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    UNUSED(quant_weights);
+    quantize_row_sph2_pair16_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_SPH2_PAIR16, n_per_row);
 }
 
 size_t quantize_q4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
@@ -5753,6 +5875,14 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_SPH2_KV:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_sph2_kv, data, nb);
+            } break;
+        case GGML_TYPE_SPH3_PAIR64:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_sph3_pair64, data, nb);
+            } break;
+        case GGML_TYPE_SPH2_PAIR16:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_sph2_pair16, data, nb);
             } break;
         case GGML_TYPE_Q4_0:
             {

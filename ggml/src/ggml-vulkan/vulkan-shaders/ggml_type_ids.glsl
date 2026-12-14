@@ -30,8 +30,10 @@
 #define GGML_TYPE_NVFP4   40u
 #define GGML_TYPE_Q1_0     41u
 #define GGML_TYPE_Q2_0     42u
-#define GGML_TYPE_SPH3_KV  44u
-#define GGML_TYPE_SPH2_KV  45u
+#define GGML_TYPE_SPH3_KV     44u
+#define GGML_TYPE_SPH2_KV     45u
+#define GGML_TYPE_SPH3_PAIR64 46u
+#define GGML_TYPE_SPH2_PAIR16 47u
 // Virtual shader-only MmTypeA ID for 8-block SoA superblock Q1_0 (144B aligned).
 #define GGML_TYPE_Q1_0_SB8 141u
 // Virtual shader-only MmTypeA ID for 8-block SoA superblock Q8_0 (272B aligned).

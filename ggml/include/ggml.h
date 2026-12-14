@@ -260,9 +260,11 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_SPH3_KV = 44,
-        GGML_TYPE_SPH2_KV = 45,
-        GGML_TYPE_COUNT   = 46,
+        GGML_TYPE_SPH3_KV     = 44,
+        GGML_TYPE_SPH2_KV     = 45,
+        GGML_TYPE_SPH3_PAIR64 = 46,
+        GGML_TYPE_SPH2_PAIR16 = 47,
+        GGML_TYPE_COUNT       = 48,
     };
 
     // [TAG_GGML_PREC]

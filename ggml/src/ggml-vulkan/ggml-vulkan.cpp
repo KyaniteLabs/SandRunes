@@ -1624,7 +1624,9 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
                       device->coopmat1_fa_support ? FA_COOPMAT1 : FA_SCALAR;
 
     if (path == FA_COOPMAT2 && (k_type == GGML_TYPE_SPH3_KV || k_type == GGML_TYPE_SPH2_KV ||
-                               v_type == GGML_TYPE_SPH3_KV || v_type == GGML_TYPE_SPH2_KV)) {
+                               k_type == GGML_TYPE_SPH3_PAIR64 || k_type == GGML_TYPE_SPH2_PAIR16 ||
+                               v_type == GGML_TYPE_SPH3_KV || v_type == GGML_TYPE_SPH2_KV ||
+                               v_type == GGML_TYPE_SPH3_PAIR64 || v_type == GGML_TYPE_SPH2_PAIR16)) {
         path = device->coopmat1_fa_support ? FA_COOPMAT1 : FA_SCALAR;
     }
 
@@ -5574,6 +5576,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_IQ4_NL], "cpy_f32_iq4_nl", cpy_f32_iq4_nl_len, cpy_f32_iq4_nl_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_SPH3_KV], "cpy_f32_sph3_kv", cpy_f32_sph3_kv_len, cpy_f32_sph3_kv_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_SPH2_KV], "cpy_f32_sph2_kv", cpy_f32_sph2_kv_len, cpy_f32_sph2_kv_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_SPH3_PAIR64], "cpy_f32_sph3_pair64", cpy_f32_sph3_pair64_len, cpy_f32_sph3_pair64_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_SPH2_PAIR16], "cpy_f32_sph2_pair16", cpy_f32_sph2_pair16_len, cpy_f32_sph2_pair16_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
 
 #define SET_ROWS(src_idx, src, itype) \
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_F32],  "set_rows_" #src "_f32" #itype,  set_rows_ ## src ## _f32 ## itype ## _len,  set_rows_ ## src ## _f32 ## itype ## _data,  "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
@@ -5588,7 +5592,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_Q8_0], "set_rows_" #src "_q8_0" #itype, set_rows_ ## src ## _q8_0 ## itype ## _len, set_rows_ ## src ## _q8_0 ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_IQ4_NL], "set_rows_" #src "_iq4_nl" #itype, set_rows_ ## src ## _iq4_nl ## itype ## _len, set_rows_ ## src ## _iq4_nl ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_SPH3_KV], "set_rows_" #src "_sph3_kv" #itype, set_rows_ ## src ## _sph3_kv ## itype ## _len, set_rows_ ## src ## _sph3_kv ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
-        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_SPH2_KV], "set_rows_" #src "_sph2_kv" #itype, set_rows_ ## src ## _sph2_kv ## itype ## _len, set_rows_ ## src ## _sph2_kv ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_SPH2_KV], "set_rows_" #src "_sph2_kv" #itype, set_rows_ ## src ## _sph2_kv ## itype ## _len, set_rows_ ## src ## _sph2_kv ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_SPH3_PAIR64], "set_rows_" #src "_sph3_pair64" #itype, set_rows_ ## src ## _sph3_pair64 ## itype ## _len, set_rows_ ## src ## _sph3_pair64 ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_SPH2_PAIR16], "set_rows_" #src "_sph2_pair16" #itype, set_rows_ ## src ## _sph2_pair16 ## itype ## _len, set_rows_ ## src ## _sph2_pair16 ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
 
     SET_ROWS(0, f32, _i32)
     SET_ROWS(0, f32, _i64)
@@ -5610,6 +5616,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_cpy_iq4_nl_sb8_f32,              "cpy_iq4_nl_sb8_f32", cpy_iq4_nl_sb8_f32_len, cpy_iq4_nl_sb8_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_IQ4_NL), 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_SPH3_KV], "cpy_sph3_kv_f32", cpy_sph3_kv_f32_len, cpy_sph3_kv_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_SPH3_KV), 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_SPH2_KV], "cpy_sph2_kv_f32", cpy_sph2_kv_f32_len, cpy_sph2_kv_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_SPH2_KV), 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_SPH3_PAIR64], "cpy_sph3_pair64_f32", cpy_sph3_pair64_f32_len, cpy_sph3_pair64_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_SPH3_PAIR64), 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_SPH2_PAIR16], "cpy_sph2_pair16_f32", cpy_sph2_pair16_f32_len, cpy_sph2_pair16_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_SPH2_PAIR16), 1, 1}, {}, 1);
 
     auto get_suffix = [](bool src0_f16, bool src1_f16, bool dst_f16) {
         std::string s;
@@ -9293,6 +9301,8 @@ vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const ggml_t
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_SPH3_KV:
         case GGML_TYPE_SPH2_KV:
+        case GGML_TYPE_SPH3_PAIR64:
+        case GGML_TYPE_SPH2_PAIR16:
             return ctx->device->pipeline_cpy_f32_quant[to];
         default:
             break;
@@ -9328,6 +9338,8 @@ vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const ggml_t
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_SPH3_KV:
         case GGML_TYPE_SPH2_KV:
+        case GGML_TYPE_SPH3_PAIR64:
+        case GGML_TYPE_SPH2_PAIR16:
             return ctx->device->pipeline_cpy_quant_f32[src->type];
         default:
             break;
@@ -21326,6 +21338,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_SPH3_KV:
                     case GGML_TYPE_SPH2_KV:
+                    case GGML_TYPE_SPH3_PAIR64:
+                    case GGML_TYPE_SPH2_PAIR16:
                         return true;
                     default:
                         return false;
@@ -21436,6 +21450,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_SPH3_KV:
                     case GGML_TYPE_SPH2_KV:
+                    case GGML_TYPE_SPH3_PAIR64:
+                    case GGML_TYPE_SPH2_PAIR16:
                         return true;
                     default:
                         return false;
@@ -21467,6 +21483,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_SPH3_KV:
                     case GGML_TYPE_SPH2_KV:
+                    case GGML_TYPE_SPH3_PAIR64:
+                    case GGML_TYPE_SPH2_PAIR16:
                         return true;
                     default:
                         break;
@@ -21493,6 +21511,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_SPH3_KV:
                     case GGML_TYPE_SPH2_KV:
+                    case GGML_TYPE_SPH3_PAIR64:
+                    case GGML_TYPE_SPH2_PAIR16:
                         return true;
                     default:
                         break;

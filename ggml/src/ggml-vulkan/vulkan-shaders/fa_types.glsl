@@ -18,6 +18,8 @@ uint fa_block_elems(uint ty) {
         case GGML_TYPE_IQ4_NL: return uint(QUANT_K_IQ4_NL);
         case GGML_TYPE_SPH3_KV: return uint(QUANT_K_SPH3_KV);
         case GGML_TYPE_SPH2_KV: return uint(QUANT_K_SPH2_KV);
+        case GGML_TYPE_SPH3_PAIR64: return uint(QUANT_K_SPH3_PAIR64);
+        case GGML_TYPE_SPH2_PAIR16: return uint(QUANT_K_SPH2_PAIR16);
         case GGML_TYPE_BF16: return 1u;
         default:           return 1u;
     }
