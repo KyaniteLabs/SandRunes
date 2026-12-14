@@ -1083,6 +1083,241 @@ class TestFlywheelController(unittest.TestCase):
             self.assertTrue(any("ERR_CORRUPT_CACHED_SPIRV" in r for r in fg_trunc.reasons), fg_trunc.reasons)
             _ = cert_checker
 
+    def test_macos_portability_roof_calibration_and_missing_pipeline_stats(self) -> None:
+        from tools.sandrune.evolve import hardware_eval
+        from tools.sandrune.evolve.bootstrap import (
+            RawProbeData,
+            calibrate_probe_with_roof,
+            seal_runtime_profile,
+        )
+
+        # 1. Empirical roof calibration replaces analytic TFLOPS/BW guesses and rejects malformed schemas
+        raw_apple = RawProbeData(
+            device_name="Apple M1",
+            vulkan_vendor_id=0x106B,
+            device_type="integrated_gpu",
+            driver_name="MoltenVK",
+            api_version="1.4.357",
+            max_workgroup_size=1024,
+            min_subgroup_size=4,
+            max_subgroup_size=32,
+            warp_size=32,
+            max_shmem_bytes=32768,
+            broadcast_tg_sram=True,
+            sm_count=8,
+            int_dot_product=True,
+            fp16_support=True,
+            peak_bw_gbs=38.4,
+            peak_fp16_tflops=0.5,
+            uma=True,
+            cpu_arch="arm64",
+            cpu_isa="neon",
+            cpu_cores=8,
+        )
+        roof_payload = {
+            "schema_version": "sandrunes.silicon_roof.v1",
+            "stream_read_gbs": 35.29,
+            "peak_fp32_gflops": 1809.84,
+        }
+        cal_apple = calibrate_probe_with_roof(raw_apple, roof_payload)
+        self.assertAlmostEqual(cal_apple.peak_bw_gbs, 35.29, places=2)
+        self.assertAlmostEqual(cal_apple.peak_fp16_tflops, 1.80984, places=4)
+        with self.assertRaises(ValueError):
+            calibrate_probe_with_roof(raw_apple, {"schema_version": "bad", "stream_read_gbs": 35.0, "peak_fp32_gflops": 1800.0})
+        with self.assertRaises(ValueError):
+            calibrate_probe_with_roof(raw_apple, {"schema_version": "sandrunes.silicon_roof.v1", "stream_read_gbs": 0.0, "peak_fp32_gflops": 1800.0})
+
+        # 2. measured_peak_tflops prevents false ceiling_reached on uncalibrated analytic TFLOPS
+        sealed_uncal = seal_runtime_profile(raw_apple)
+        prof_uncal, _, _, _ = flywheel.verify_sealed_profile(sealed_uncal)
+        diag_uncal = flywheel.diagnose_ceiling_gap(prof_uncal, "mul_mm_scalar", "q4_K", 2048, 64, 2048, 611.33, target_sol_ratio=0.95)
+        self.assertTrue(diag_uncal.ceiling_reached)
+        diag_cal = flywheel.diagnose_ceiling_gap(
+            prof_uncal, "mul_mm_scalar", "q4_K", 2048, 64, 2048, 611.33, target_sol_ratio=0.95, measured_peak_tflops=1.81
+        )
+        self.assertFalse(diag_cal.ceiling_reached)
+        self.assertLess(diag_cal.sol_score.sol_ratio, 0.55)
+
+        # 3. Portable hardware_eval dispatch for non-Intel/non-NVIDIA UMA devices (Apple M1)
+        vk_env, dev_args = hardware_eval._vk_env_and_device_args(0, profile=prof_uncal)
+        self.assertEqual(vk_env, "")
+        self.assertEqual(dev_args, ["--device-match", "Apple"])
+        self.assertEqual(hardware_eval._expected_vendor_token(0, prof_uncal), "Apple")
+        self.assertIn("sysctl -n hw.memsize", hardware_eval._uma_mem_probe_cmd())
+        self.assertIn(r"sub(/^.*\//", hardware_eval._ps_conflict_filter(0))
+
+        # 4. allow_missing_pipeline_stats=True admits verified CI95>0 winners while keeping reg_count=None honest
+        sealed_cal = seal_runtime_profile(cal_apple)
+        prof_cal, _, _, _ = flywheel.verify_sealed_profile(sealed_cal)
+        base_m1 = baseline_genome(prof_cal, "mul_mm_scalar", "q4_K", 2048, 64, 2048)
+        cand_m1 = flywheel.FlywheelCandidate(
+            candidate_id="m1_missing_stats_win",
+            axis="glsl_variant",
+            genome=replace(base_m1, block_size=512, bm=128, bn=64, bk=64, wm=64, wn=8, wmiter=2, tm=2, tn=2, f16acc=1, load_unroll=1),
+            generation=0,
+            rationale="Apple MoltenVK test candidate without VK_KHR_pipeline_executable_properties",
+        )
+        diag_m1 = flywheel.diagnose_ceiling_gap(prof_cal, "mul_mm_scalar", "q4_K", 2048, 64, 2048, 611.33, target_sol_ratio=0.95)
+        meas_missing_stats = flywheel.AbbaMeasurement(
+            ok=True,
+            baseline_us=611.33,
+            candidate_us=503.20,
+            a_parity_ok=True,
+            b_parity_ok=True,
+            ab_parity_ok=True,
+            spills=None,
+            reg_count=None,
+            shmem_bytes=None,
+            stack_bytes=None,
+            nmse=4e-5,
+            max_abs=0.002,
+            gflops=1067.0,
+            ci95_low_pct=8.73,
+            ci95_high_pct=21.32,
+            random_control_speedup_pct=0.0,
+            random_control_completed=True,
+            random_control_budget=18,
+            eval_source="remote_ssh:gpu-node-01:gpu0",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            spv_dir = Path(td)
+            # Default allow_missing_pipeline_stats=False remains strictly fail-closed
+            cfg_strict = flywheel.FlywheelConfig(
+                op="mul_mm_scalar", quant_type="q4_K", m=2048, n=64, k=2048,
+                baseline_us=611.33, min_speedup_pct=2.0, compile_spirv=True,
+            )
+            db_s = flywheel.build_bootstrap_evolution_db(sealed_cal, seed=11)
+            arch_s = flywheel.ConstrainedMapElitesArchive()
+            rep_s, _, _, _ = flywheel.run_flywheel_generation(
+                generation=0, candidates=[cand_m1], profile=prof_cal, db=db_s, archive=arch_s,
+                diagnosis=diag_m1, config=cfg_strict, base_genome=base_m1,
+                evaluator=lambda *_a: meas_missing_stats, out_dir=spv_dir,
+            )
+            self.assertEqual(rep_s.admitted_count, 0)
+            self.assertIn("unknown_spill_counter", rep_s.outcomes[0].reasons)
+
+            # Explicit allow_missing_pipeline_stats=True admits CI95>0 + 0-est-spill winner with honest reg_count=None
+            cfg_molten = flywheel.FlywheelConfig(
+                op="mul_mm_scalar", quant_type="q4_K", m=2048, n=64, k=2048,
+                baseline_us=611.33, min_speedup_pct=2.0, compile_spirv=True,
+                allow_missing_pipeline_stats=True,
+            )
+            db_m = flywheel.build_bootstrap_evolution_db(sealed_cal, seed=11)
+            arch_m = flywheel.ConstrainedMapElitesArchive()
+            rep_m, _, _, _ = flywheel.run_flywheel_generation(
+                generation=0, candidates=[cand_m1], profile=prof_cal, db=db_m, archive=arch_m,
+                diagnosis=diag_m1, config=cfg_molten, base_genome=base_m1,
+                evaluator=lambda *_a: meas_missing_stats, out_dir=spv_dir,
+            )
+            self.assertEqual(rep_m.admitted_count, 1)
+            arch_p = spv_dir / "arch_m1.json"
+            arch_m.save(arch_p)
+            reloaded = flywheel.ConstrainedMapElitesArchive.load(arch_p)
+            rk = flywheel.regime_key(prof_cal.name, "mul_mm_scalar", "q4_K", 2048, 64, 2048)
+            best_e = reloaded.best_entry(rk)
+            self.assertIsNotNone(best_e)
+            self.assertIsNone(best_e.reg_count)  # type: ignore[union-attr]
+            self.assertIsNone(best_e.stack_bytes)  # type: ignore[union-attr]
+
+            # Negative: even with allow_missing_pipeline_stats=True, ci95_low_pct <= 0 is rejected
+            meas_noisy = replace(meas_missing_stats, ci95_low_pct=-0.5)
+            db_n = flywheel.build_bootstrap_evolution_db(sealed_cal, seed=11)
+            arch_n = flywheel.ConstrainedMapElitesArchive()
+            rep_n, _, _, _ = flywheel.run_flywheel_generation(
+                generation=0, candidates=[cand_m1], profile=prof_cal, db=db_n, archive=arch_n,
+                diagnosis=diag_m1, config=cfg_molten, base_genome=base_m1,
+                evaluator=lambda *_a: meas_noisy, out_dir=spv_dir,
+            )
+            self.assertEqual(rep_n.admitted_count, 0)
+
+            # P2-8: non-zero stack_bytes blocks allow_missing_pipeline_stats admission
+            meas_stack = replace(meas_missing_stats, stack_bytes=16)
+            db_st = flywheel.build_bootstrap_evolution_db(sealed_cal, seed=11)
+            arch_st = flywheel.ConstrainedMapElitesArchive()
+            rep_st, _, _, _ = flywheel.run_flywheel_generation(
+                generation=0, candidates=[cand_m1], profile=prof_cal, db=db_st, archive=arch_st,
+                diagnosis=diag_m1, config=cfg_molten, base_genome=base_m1,
+                evaluator=lambda *_a: meas_stack, out_dir=spv_dir,
+            )
+            self.assertEqual(rep_st.admitted_count, 0)
+
+        # P1-3: measured_peak_tflops preserves distinct spec vs measured denominators and does NOT trigger premature ceiling stop
+        self.assertAlmostEqual(diag_cal.spec_fp16_tflops, 0.5, places=4)
+        self.assertAlmostEqual(diag_cal.measured_peak_tflops, 1.81, places=4)  # type: ignore[arg-type]
+        self.assertEqual(diag_cal.sol_denominator_basis, "measured_peak_tflops_roofline")
+        self.assertGreater(diag_cal.achieved_vs_spec_compute_pct, 170.0)
+        self.assertLess(diag_cal.achieved_vs_measured_compute_pct, 55.0)  # type: ignore[operator]
+        cfg_cal_loop = flywheel.FlywheelConfig(
+            op="mul_mm_scalar", quant_type="q4_K", m=2048, n=64, k=2048,
+            baseline_us=611.33, target_sol_ratio=0.95, min_speedup_pct=2.0,
+            max_generations=3, candidates_per_generation=1, stagnation_limit=3,
+            compile_spirv=True, measured_peak_tflops=1.81, allow_missing_pipeline_stats=True,
+        )
+        res_cal_loop = flywheel.run_flywheel_loop(
+            cfg_cal_loop,
+            sealed_profile=sealed_uncal,
+            evaluator=lambda *_a: meas_missing_stats,
+        )
+        self.assertNotEqual(res_cal_loop.stopped_reason, "ceiling_reached")
+        self.assertLess(res_cal_loop.best_sol_ratio, 0.95)
+
+        # P0-1 & P0-2: _run_remote_random_control fails closed on ABBA failure, runs equal-budget trials, and populates export_patch receipt fields
+        cfg_rc = flywheel.FlywheelConfig(
+            op="mul_mm_scalar", quant_type="q4_K", m=2048, n=64, k=2048,
+            baseline_us=611.33, min_speedup_pct=2.0, max_generations=1,
+            candidates_per_generation=2, compile_spirv=True,
+            eval_host=hardware_eval.REMOTE_HOST, eval_gpu_index=0,
+        )
+        fail_abba = hardware_eval.AbbaResult(
+            False, False, False, False, 1.0, 1.0, 1.0, None, None, None, None,
+            600.0, 600.0, 100.0, 100.0, 0.0, -1.0, 1.0, 10.0, "forced_fail",
+        )
+        with tempfile.TemporaryDirectory() as td_rc:
+            with mock.patch("tools.sandrune.evolve.flywheel.run_remote_abba", return_value=fail_abba):
+                rc_fail = flywheel._run_remote_random_control(
+                    profile=prof_cal, base_genome=base_m1, config=cfg_rc, out_dir=Path(td_rc),
+                )
+            self.assertIsNone(rc_fail)
+            ok_abba = hardware_eval.AbbaResult(
+                True, True, True, True, 1e-5, 1e-5, 1e-4, 64, 60, 4096, 4096,
+                600.0, 590.0, 100.0, 101.7, 1.7, 0.5, 2.5, 10.0, "", 0, 0, 0, 0, 32, 32,
+            )
+            with mock.patch("tools.sandrune.evolve.flywheel.run_remote_abba", return_value=ok_abba) as m_abba:
+                rc_ok = flywheel._run_remote_random_control(
+                    profile=prof_cal, base_genome=base_m1, config=cfg_rc, out_dir=Path(td_rc),
+                )
+            self.assertIsNotNone(rc_ok)
+            self.assertEqual(m_abba.call_count, 2)  # exact equal-budget rc_budget = 1 * 2
+            self.assertTrue(rc_ok.completed and rc_ok.ok and rc_ok.parity_ok)  # type: ignore[union-attr]
+            self.assertEqual(rc_ok.evals_used, 2)  # type: ignore[union-attr]
+            self.assertEqual(rc_ok.budget, 2)  # type: ignore[union-attr]
+
+        # P1-5: hardware_eval shlex quoting, vendor/index routing, and --device-index flag
+        orig_icd = hardware_eval.REMOTE_VK_ICD
+        try:
+            hardware_eval.REMOTE_VK_ICD = "/Library/Application Support/icd.json; id"
+            env_q, args_q = hardware_eval._vk_env_and_device_args(0, profile=prof_cal)
+            self.assertIn("'/Library/Application Support/icd.json; id'", env_q)
+            self.assertEqual(args_q, ["--device-match", "Apple"])
+            hardware_eval.REMOTE_VK_ICD = ""
+            nv_prof = flywheel.get_device_profile("nvidia_turing")
+            env_nv0, args_nv0 = hardware_eval._vk_env_and_device_args(0, profile=nv_prof)
+            self.assertIn("nvidia_icd.json", env_nv0)
+            self.assertEqual(args_nv0, ["--device-match", "NVIDIA"])
+            self.assertEqual(hardware_eval._expected_vendor_token(0, nv_prof), "NVIDIA")
+            env_ap1, args_ap1 = hardware_eval._vk_env_and_device_args(1, profile=prof_cal)
+            self.assertEqual(env_ap1, "")
+            self.assertEqual(args_ap1, ["--device-match", "Apple"])
+            self.assertEqual(hardware_eval._expected_vendor_token(1, prof_cal), "Apple")
+        finally:
+            hardware_eval.REMOTE_VK_ICD = orig_icd
+        self.assertNotIn("Pages purgeable", hardware_eval._uma_mem_probe_cmd())
+
+        # P2-6: 5th load_b prefetch tail loop is also unrolled -> dont_unroll under load_unroll=0
+        src_lu0, _, _, _ = glsl_emitter.emit_glsl_source(replace(base_m1, load_unroll=0), prof_cal)
+        self.assertEqual(src_lu0.count("[[unroll]] for (uint l = loadstride_b; l < BN; l += loadstride_b)"), 0)
+        self.assertEqual(src_lu0.count("[[dont_unroll]] for (uint l = loadstride_b; l < BN; l += loadstride_b)"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
