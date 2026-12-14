@@ -121,6 +121,19 @@ static std::string sha256_hex(const std::array<uint8_t, 32> & digest) {
     return s;
 }
 
+static std::string sha256_hex_i32(const std::vector<int32_t> & ids) {
+    std::vector<uint8_t> le_bytes(ids.size() * 4u);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        uint32_t u = 0;
+        std::memcpy(&u, &ids[i], sizeof(u));
+        le_bytes[i * 4u + 0u] = uint8_t((u >> 0) & 0xFFu);
+        le_bytes[i * 4u + 1u] = uint8_t((u >> 8) & 0xFFu);
+        le_bytes[i * 4u + 2u] = uint8_t((u >> 16) & 0xFFu);
+        le_bytes[i * 4u + 3u] = uint8_t((u >> 24) & 0xFFu);
+    }
+    return sha256_hex(sha256_bytes(le_bytes.data(), le_bytes.size()));
+}
+
 static bool parse_u64_strict(const std::string & tok, uint64_t & out) {
     if (tok.empty()) {
         return false;
@@ -335,16 +348,7 @@ static bool parse_vocab_ids_text(const std::vector<uint8_t> & bytes, int64_t n_v
         return false;
     }
     if (has_meta_sha256) {
-        std::vector<uint8_t> le_bytes(out_ids.size() * 4u);
-        for (size_t i = 0; i < out_ids.size(); ++i) {
-            uint32_t u = 0;
-            std::memcpy(&u, &out_ids[i], sizeof(u));
-            le_bytes[i * 4u + 0u] = uint8_t((u >> 0) & 0xFFu);
-            le_bytes[i * 4u + 1u] = uint8_t((u >> 8) & 0xFFu);
-            le_bytes[i * 4u + 2u] = uint8_t((u >> 16) & 0xFFu);
-            le_bytes[i * 4u + 3u] = uint8_t((u >> 24) & 0xFFu);
-        }
-        const std::string actual_hex = sha256_hex(sha256_bytes(le_bytes.data(), le_bytes.size()));
+        const std::string actual_hex = sha256_hex_i32(out_ids);
         if (actual_hex != meta_sha256) {
             err = "text vocab map payload_sha256 mismatch";
             return false;
@@ -356,6 +360,7 @@ static bool parse_vocab_ids_text(const std::vector<uint8_t> & bytes, int64_t n_v
 struct CachedVocabMap {
     bool                 valid = false;
     std::vector<int32_t> ids;
+    std::string          ids_sha256;
 };
 
 static std::string make_cache_key(const std::string & path, int64_t n_vocab, int64_t vocab_limit) {
@@ -363,7 +368,7 @@ static std::string make_cache_key(const std::string & path, int64_t n_vocab, int
 }
 
 static bool load_vocab_ids_cached(const char * path_cstr, int64_t n_vocab, int64_t vocab_limit,
-        std::vector<int32_t> & out_ids) {
+        std::vector<int32_t> & out_ids, std::string * out_sha256 = nullptr) {
     if (!path_cstr || path_cstr[0] == '\0' || n_vocab <= 0) {
         return false;
     }
@@ -379,6 +384,9 @@ static bool load_vocab_ids_cached(const char * path_cstr, int64_t n_vocab, int64
     if (it != cache.end()) {
         if (it->second.valid) {
             out_ids = it->second.ids;
+            if (out_sha256 != nullptr) {
+                *out_sha256 = it->second.ids_sha256;
+            }
             return true;
         }
         return false;
@@ -419,8 +427,9 @@ static bool load_vocab_ids_cached(const char * path_cstr, int64_t n_vocab, int64
                         }
                         LLAMA_LOG_INFO("%s: loaded %zu/%zu frequency-sorted MTP vocab IDs from '%s' (n_vocab=%" PRId64 ")\n",
                                 __func__, parsed.size(), raw_count, path_cstr, n_vocab);
-                        entry.valid = true;
-                        entry.ids   = std::move(parsed);
+                        entry.valid      = true;
+                        entry.ids        = std::move(parsed);
+                        entry.ids_sha256 = sha256_hex_i32(entry.ids);
                     }
                 }
             }
@@ -435,6 +444,9 @@ static bool load_vocab_ids_cached(const char * path_cstr, int64_t n_vocab, int64
     cache.emplace(key, entry);
     if (entry.valid) {
         out_ids = entry.ids;
+        if (out_sha256 != nullptr) {
+            *out_sha256 = entry.ids_sha256;
+        }
         return true;
     }
     return false;
@@ -804,6 +816,175 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
+struct llama_model_qwen4exp::mtp_vocab_cache {
+    std::mutex              mu;
+    bool                    attempted  = false;
+    bool                    valid      = false;
+    const ggml_tensor *     src_output = nullptr;
+    int64_t                 m_vocab    = 0;
+    std::string             ids_sha256;
+    ggml_context_ptr        ctx;
+    ggml_backend_buffer_ptr buf; // declared after ctx so backend buffer frees before ggml_free(ctx)
+    ggml_tensor *           sub_output = nullptr;
+};
+
+llama_model_qwen4exp::llama_model_qwen4exp(const struct llama_model_params & params) :
+    llama_model_base(params),
+    mtp_vocab_cache_ptr(std::make_unique<mtp_vocab_cache>()) {
+}
+
+llama_model_qwen4exp::~llama_model_qwen4exp() = default;
+
+ggml_tensor * llama_model_qwen4exp::get_or_build_mtp_sub_output(
+        const std::vector<int32_t> & ids,
+        const std::string          & ids_sha256) const {
+    if (!mtp_vocab_cache_ptr || ids.empty() || output == nullptr) {
+        return nullptr;
+    }
+    if (no_alloc() || output->data == nullptr) {
+        return nullptr;
+    }
+    if (ggml_n_dims(output) > 2 || output->ne[2] != 1 || output->ne[3] != 1 || !ggml_is_contiguous(output)) {
+        return nullptr;
+    }
+    if (w_scales.get(output) != nullptr || w_scales.get_input(output) != nullptr ||
+        hdmd.rot.count(output) > 0 || !loras.empty() ||
+        prec_policy.prec_acc.count(output) > 0 || prec_policy.prec_src1.count(output) > 0) {
+        return nullptr;
+    }
+
+    const int64_t n_embd  = output->ne[0];
+    const int64_t n_vocab = output->ne[1];
+    const int64_t m_vocab = (int64_t) ids.size();
+    if (n_embd <= 0 || n_vocab <= 0 || m_vocab <= 0 || m_vocab >= n_vocab) {
+        return nullptr;
+    }
+
+    const size_t row_bytes = ggml_row_size(output->type, n_embd);
+    if (row_bytes == 0 || (size_t) output->nb[1] != row_bytes) {
+        return nullptr;
+    }
+    if (size_t(m_vocab) > SIZE_MAX / row_bytes) {
+        return nullptr;
+    }
+
+    ggml_backend_buffer_t src_buf = output->view_src ? output->view_src->buffer : output->buffer;
+    if (src_buf == nullptr) {
+        return nullptr;
+    }
+
+    auto & cache = *mtp_vocab_cache_ptr;
+    std::lock_guard<std::mutex> lock(cache.mu);
+    if (cache.attempted && cache.src_output == output && cache.m_vocab == m_vocab && cache.ids_sha256 == ids_sha256) {
+        return cache.valid ? cache.sub_output : nullptr;
+    }
+
+    cache.sub_output = nullptr;
+    cache.buf.reset();
+    cache.ctx.reset();
+    cache.attempted  = true;
+    cache.valid      = false;
+    cache.src_output = output;
+    cache.m_vocab    = m_vocab;
+    cache.ids_sha256 = ids_sha256;
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src_buf);
+    if (!buft) {
+        return nullptr;
+    }
+    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            buft = ggml_backend_dev_buffer_type(dev);
+        }
+    }
+    if (!buft) {
+        return nullptr;
+    }
+
+    for (int64_t k = 0; k < m_vocab; ++k) {
+        if (ids[(size_t) k] < 0 || int64_t(ids[(size_t) k]) >= n_vocab) {
+            return nullptr;
+        }
+    }
+
+    const size_t total_bytes = size_t(m_vocab) * row_bytes;
+    std::vector<uint8_t> gathered(total_bytes);
+
+    if (ggml_backend_buffer_is_host(src_buf)) {
+        const uint8_t * base = static_cast<const uint8_t *>(output->data);
+        for (int64_t k = 0; k < m_vocab; ++k) {
+            const int64_t row_id = ids[(size_t) k];
+            std::memcpy(gathered.data() + size_t(k) * row_bytes, base + size_t(row_id) * row_bytes, row_bytes);
+        }
+    } else {
+        std::vector<std::pair<int64_t, int64_t>> sorted_rows((size_t) m_vocab);
+        for (int64_t k = 0; k < m_vocab; ++k) {
+            sorted_rows[(size_t) k] = { int64_t(ids[(size_t) k]), k };
+        }
+        std::sort(sorted_rows.begin(), sorted_rows.end());
+
+        constexpr size_t kSlabMaxBytes = 64ULL * 1024ULL * 1024ULL;
+        int64_t slab_rows = int64_t(kSlabMaxBytes / row_bytes);
+        if (slab_rows >= 8) {
+            slab_rows &= ~7LL;
+        } else {
+            slab_rows = std::max<int64_t>(1, slab_rows);
+        }
+        slab_rows = std::min(slab_rows, n_vocab);
+
+        std::vector<uint8_t> slab(size_t(slab_rows) * row_bytes);
+        int64_t slab_row0 = -1;
+        int64_t slab_row1 = -1;
+
+        for (const auto & [row_id, dst_idx] : sorted_rows) {
+            if (row_id < slab_row0 || row_id >= slab_row1) {
+                slab_row0 = (row_id / slab_rows) * slab_rows;
+                const int64_t slab_n = std::min(slab_rows, n_vocab - slab_row0);
+                slab_row1 = slab_row0 + slab_n;
+                ggml_backend_tensor_get(output, slab.data(), size_t(slab_row0) * row_bytes, size_t(slab_n) * row_bytes);
+            }
+            std::memcpy(
+                    gathered.data() + size_t(dst_idx) * row_bytes,
+                    slab.data() + size_t(row_id - slab_row0) * row_bytes,
+                    row_bytes);
+        }
+    }
+
+    ggml_init_params init_params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr sub_ctx { ggml_init(init_params) };
+    if (!sub_ctx) {
+        LLAMA_LOG_WARN("%s: failed to allocate ggml context for cached MTP sub-output; falling back to ggml_get_rows\n", __func__);
+        return nullptr;
+    }
+
+    ggml_tensor * sub_tensor = ggml_new_tensor_2d(sub_ctx.get(), output->type, n_embd, m_vocab);
+    ggml_set_name(sub_tensor, "output_mtp_sfreq.weight");
+
+    ggml_backend_buffer_ptr sub_buf { ggml_backend_alloc_ctx_tensors_from_buft(sub_ctx.get(), buft) };
+    if (!sub_buf) {
+        LLAMA_LOG_WARN("%s: failed to allocate %s buffer (%.2f MiB) for cached MTP sub-output; falling back to ggml_get_rows\n",
+                __func__, ggml_backend_buft_name(buft), double(total_bytes) / (1024.0 * 1024.0));
+        return nullptr;
+    }
+
+    ggml_backend_buffer_set_usage(sub_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(sub_tensor, gathered.data(), 0, total_bytes);
+
+    cache.ctx        = std::move(sub_ctx);
+    cache.buf        = std::move(sub_buf);
+    cache.sub_output = sub_tensor;
+    cache.valid      = true;
+
+    LLAMA_LOG_INFO("%s: cached quantized MTP sub-output [%s, %" PRId64 " x %" PRId64 "] (%.2f MiB on %s)\n",
+            __func__, ggml_type_name(output->type), n_embd, m_vocab,
+            double(total_bytes) / (1024.0 * 1024.0), ggml_backend_buft_name(buft));
+    return cache.sub_output;
+}
+
 std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
         return std::make_unique<graph_mtp>(params);
@@ -1157,11 +1338,17 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     const bool skip_logits          = cparams.embeddings && pooling_type != LLAMA_POOLING_TYPE_NONE;
 
     std::vector<int32_t> mtp_vocab_ids;
+    std::string          mtp_vocab_sha256;
     if (env_vocab_ids_path && env_vocab_ids_path[0] != '\0') {
         if (!skip_logits &&
-            qwen4exp_mtp_vocab::load_vocab_ids_cached(env_vocab_ids_path, n_vocab, mtp_vocab_limit, mtp_vocab_ids) &&
+            qwen4exp_mtp_vocab::load_vocab_ids_cached(env_vocab_ids_path, n_vocab, mtp_vocab_limit, mtp_vocab_ids, &mtp_vocab_sha256) &&
             !mtp_vocab_ids.empty() && (int64_t) mtp_vocab_ids.size() < n_vocab) {
             const int64_t m_vocab = (int64_t) mtp_vocab_ids.size();
+
+            const auto * qwen4_model = dynamic_cast<const llama_model_qwen4exp *>(&model);
+            ggml_tensor * cached_sub_output = qwen4_model
+                ? qwen4_model->get_or_build_mtp_sub_output(mtp_vocab_ids, mtp_vocab_sha256)
+                : nullptr;
 
             auto vocab_inp = std::make_unique<llm_graph_input_qwen4exp_vocab_ids>(
                     std::move(mtp_vocab_ids), n_vocab, mtp_vocab_limit);
@@ -1170,11 +1357,16 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             ggml_tensor * ids_tensor = vocab_inp->ids;
             res->add_input(std::move(vocab_inp));
 
-            // Gather and project only the M selected rows of model.output, then scatter back into
-            // [n_vocab, n_outputs] with -INFINITY at excluded positions so softmax, greedy argmax,
-            // and rejection sampling never select an uncomputed token.
-            ggml_tensor * sub_output = ggml_get_rows(ctx0, model.output, ids_tensor);
-            cur = build_lora_mm(sub_output, cur);
+            // Project only the M selected rows of model.output (preferring the pre-gathered
+            // quantized sub-matrix in model.output->type to avoid per-step F32 dequantization),
+            // then scatter back into [n_vocab, n_outputs] with -INFINITY at excluded positions
+            // so softmax, greedy argmax, and rejection sampling never select uncomputed tokens.
+            if (cached_sub_output != nullptr) {
+                cur = build_lora_mm(cached_sub_output, cur);
+            } else {
+                ggml_tensor * sub_output = ggml_get_rows(ctx0, model.output, ids_tensor);
+                cur = build_lora_mm(sub_output, cur);
+            }
 
             const int64_t n_outputs = cur->ne[1];
             ggml_tensor * logits_full = ggml_fill(ctx0,
