@@ -253,6 +253,10 @@ static inline double sph_pair_block_inv_norm(const float * GGML_RESTRICT blk, in
     }
     const double norm = max_abs * sqrt(sum_sq);
     *out_d = sph_double_to_fp16_sat(norm);
+    if ((*out_d & 0x7FFFu) == 0u) {
+        *out_d = 0;
+        return -1.0;
+    }
     return 1.0 / norm;
 }
 

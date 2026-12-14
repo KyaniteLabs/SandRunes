@@ -283,6 +283,7 @@ int main() {
         std::vector<float> blk_6000(128, 6000.0f);
         std::vector<float> blk_1e20(128, 1e20f);
         std::vector<float> blk_fltmax(128, FLT_MAX);
+        std::vector<float> blk_truemin(128, FLT_TRUE_MIN);
         std::vector<float> blk_00481(128, 0.0481f);
         std::vector<float> blk_tie(128, 0.0f);
         blk_tie[0] = 1.0f + std::ldexp(1.0f, -11);
@@ -297,13 +298,14 @@ int main() {
         for (ggml_type t : { GGML_TYPE_SPH3_PAIR64, GGML_TYPE_SPH2_PAIR16 }) {
             const auto * tt = ggml_get_type_traits(t);
             const size_t bbytes = ggml_type_size(t);
-            std::vector<uint8_t> q_6000(bbytes), q_1e20(bbytes), q_fltmax(bbytes), q_00481(bbytes), q_tie(bbytes);
+            std::vector<uint8_t> q_6000(bbytes), q_1e20(bbytes), q_fltmax(bbytes), q_truemin(bbytes), q_00481(bbytes), q_tie(bbytes);
             std::vector<uint8_t> q_nan(bbytes), q_inf(bbytes), q_ninf(bbytes);
             std::vector<float> dq(128);
 
             tt->from_float_ref(blk_6000.data(), q_6000.data(), 128);
             tt->from_float_ref(blk_1e20.data(), q_1e20.data(), 128);
             tt->from_float_ref(blk_fltmax.data(), q_fltmax.data(), 128);
+            tt->from_float_ref(blk_truemin.data(), q_truemin.data(), 128);
             tt->from_float_ref(blk_00481.data(), q_00481.data(), 128);
             tt->from_float_ref(blk_tie.data(), q_tie.data(), 128);
             tt->from_float_ref(blk_nan.data(), q_nan.data(), 128);
@@ -330,6 +332,7 @@ int main() {
             }
 
             std::vector<uint8_t> zero_blk(bbytes, 0);
+            GGML_ASSERT(q_truemin == zero_blk);
             GGML_ASSERT(q_nan == zero_blk);
             GGML_ASSERT(q_inf == zero_blk);
             GGML_ASSERT(q_ninf == zero_blk);

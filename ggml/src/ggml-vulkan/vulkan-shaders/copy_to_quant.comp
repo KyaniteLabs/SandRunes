@@ -371,6 +371,13 @@ bool sph_pair_compute_scale(uint src_idx, int qk, out float out_sat_norm, out in
     }
     const float root = sqrt(sum_sq);
     out_sat_norm = (norm_exp >= 17) ? 65504.0f : min(sph_pair_ldexp2(root, -s0, -s1), 65504.0f);
+    if (packHalf2x16(vec2(out_sat_norm, 0.0f)) == 0u) {
+        out_sat_norm = 0.0f;
+        out_s0 = 0;
+        out_s1 = 0;
+        out_inv_root = 0.0f;
+        return false;
+    }
     out_s0 = s0;
     out_s1 = s1;
     out_inv_root = 1.0f / max(root, 1e-8f);

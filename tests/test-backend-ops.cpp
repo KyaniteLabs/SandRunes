@@ -1559,6 +1559,7 @@ struct test_case {
             test_case * tc;
             ggml_backend_t backend1;
             ggml_backend_t backend2;
+            std::vector<uint8_t> row0_before;
         };
 
         callback_userdata ud {
@@ -1566,6 +1567,7 @@ struct test_case {
             this,
             backend1,
             backend2,
+            {},
         };
 
         auto callback = [](int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) -> bool {
@@ -1573,8 +1575,10 @@ struct test_case {
             const char * bn1 = ggml_backend_name(ud->backend1);
             const char * bn2 = ggml_backend_name(ud->backend2);
 
-            if (t1->op == GGML_OP_NONE) {
-                // sentinels must be unchanged
+            const bool is_row0_before = strcmp(t1->name, "row0_before") == 0;
+            const bool is_row0_check  = strcmp(t1->name, "row0_check") == 0;
+            if (t1->op == GGML_OP_NONE || is_row0_before || is_row0_check) {
+                // sentinels and row0 guards must be bit-identical
                 std::vector<uint8_t> t1_data(ggml_nbytes(t1));
                 std::vector<uint8_t> t2_data(ggml_nbytes(t2));
                 ggml_backend_tensor_get(t1, t1_data.data(), 0, ggml_nbytes(t1));
@@ -1584,6 +1588,16 @@ struct test_case {
                     printf("sentinel mismatch: %s ", t1->name);
                     ud->ok = false;
                     return true;
+                }
+                if (is_row0_before) {
+                    ud->row0_before = std::move(t1_data);
+                } else if (is_row0_check && !ud->row0_before.empty()) {
+                    if (ud->row0_before.size() != t1_data.size() ||
+                        memcmp(ud->row0_before.data(), t1_data.data(), t1_data.size()) != 0) {
+                        printf("sentinel mismatch (before vs after): %s ", t1->name);
+                        ud->ok = false;
+                        return true;
+                    }
                 }
             }
 
@@ -3696,11 +3710,14 @@ struct test_cpy_view_offset : public test_case {
         ggml_tensor * out = ggml_cpy(ctx, src, dst);
         ggml_set_name(out, "out");
         if (mode == MODE_TEST && offset_dst && gf != nullptr) {
-            // Non-view readback of block 0 runs after `out` so ggml_backend_compare_graph_backend
-            // verifies both `dst_view` and untouched block-0 bytes without being skipped by ggml_is_view_op.
-            ggml_build_forward_expand(gf, out);
+            // Capture row 0 before `out` and verify raw bytes after `out` with byte-exact memcmp
+            // (both before->after and backend1->backend2), so a 1-bit overwrite in row 0 fails immediately.
             ggml_tensor * row0_view = ggml_view_2d(ctx, dst_buf, 128, 1, dst_buf->nb[1], 0);
             ggml_set_name(row0_view, "row0_view");
+            ggml_tensor * row0_before = ggml_cpy(ctx, row0_view, ggml_new_tensor_2d(ctx, type_dst, 128, 1));
+            ggml_set_name(row0_before, "row0_before");
+            ggml_build_forward_expand(gf, row0_before);
+            ggml_build_forward_expand(gf, out);
             ggml_tensor * row0_check = ggml_cpy(ctx, row0_view, ggml_new_tensor_2d(ctx, type_dst, 128, 1));
             ggml_set_name(row0_check, "row0_check");
             ggml_build_forward_expand(gf, row0_check);
