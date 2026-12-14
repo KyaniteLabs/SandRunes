@@ -1,0 +1,206 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Standalone M3.5 Vulkan 1.3 Compute Shader Prototype:
+//   SPH2_PAIR16: 16 x f16vec2 LUT (64 B), 34 B/vec (2 B fp16 d + 32 B qs), 2.125 bpb
+//   SPH3_PAIR64: 64 x f16vec2 LUT (256 B), 50 B/vec (2 B fp16 d + 32 B qs + 16 B qh), 3.125 bpb
+//
+// Mode push constant:
+//   0u = SPH2_PAIR16 encode (data_f -> data_p2)
+//   1u = SPH2_PAIR16 decode (data_p2 -> data_f)
+//   2u = SPH3_PAIR64 encode (data_f -> data_p3)
+//   3u = SPH3_PAIR64 decode (data_p3 -> data_f)
+
+#define HEAD_DIM 128u
+#define NUM_PAIRS 64u
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct block_sph2_pair16 {
+    float16_t d;
+    uint8_t qs[32];
+};
+
+struct block_sph3_pair64 {
+    float16_t d;
+    uint8_t qs[32];
+    uint8_t qh[16];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint n_rows;
+    uint mode;
+} pc;
+
+layout(std430, binding = 0) buffer FloatVecs {
+    float data_f[];
+};
+
+layout(std430, binding = 1) buffer Sph2Pair16Blocks {
+    block_sph2_pair16 data_p2[];
+};
+
+layout(std430, binding = 2) buffer Sph3Pair64Blocks {
+    block_sph3_pair64 data_p3[];
+};
+
+// Exact IEEE-754 binary16 packed f16vec2 LUT for SPH2_PAIR16 (16 * 4 B = 64 B)
+const uint KVALUES_SPH2_PAIR16_PACKED[16] = uint[16](
+    0x0C458256u, 0xAC9A2980u, 0xAC60A8F0u, 0x162E2D0Cu,
+    0x93A5AD6Au, 0x2C5AA92Eu, 0x2CBD2946u, 0xB12EA613u,
+    0x9B83B1A3u, 0xAB5C30EAu, 0xB0D62DB3u, 0xAED0AFFFu,
+    0x2E84B023u, 0x30E62D92u, 0x3130A759u, 0x2B8430ECu
+);
+
+// Exact IEEE-754 binary16 packed f16vec2 LUT for SPH3_PAIR64 (64 * 4 B = 256 B)
+const uint KVALUES_SPH3_PAIR64_PACKED[64] = uint[64](
+    0x22BD0E7Fu, 0xA60325C0u, 0xA656A469u, 0x227B2986u,
+    0x2389A90Au, 0x2AD0A5DDu, 0x2A452499u, 0xAC189417u,
+    0xA5A2AB1Fu, 0xA5E92C48u, 0xABC52958u, 0xABEEA9AAu,
+    0x2A51AC38u, 0x2A722BEBu, 0x2DF79C70u, 0x24232DD3u,
+    0x2000AD5Du, 0x2D7028C2u, 0x2E0FAA21u, 0xAEC6A785u,
+    0xAECC248Au, 0xA99EADC3u, 0xABE82DD9u, 0xA4CF2F7Du,
+    0xA109B00Bu, 0x2BAA2EC3u, 0x2990AF65u, 0xAE5E2C0Cu,
+    0xADF0AD08u, 0x2DABADEDu, 0x2E812CF5u, 0x308DA77Bu,
+    0x302F271Cu, 0x2824B16Bu, 0x28B630CAu, 0xB1059DCBu,
+    0x310A2D16u, 0x309AAD86u, 0xB0C2AC37u, 0xB0DC2AE1u,
+    0xAC9C3097u, 0xAC72B036u, 0xAFF2AFEEu, 0xAFAF2EFEu,
+    0xA47E3160u, 0xA87CB199u, 0x2E45B099u, 0x2EC8303Bu,
+    0x2E513266u, 0x2E0FB2E8u, 0xB22CB05Eu, 0xB23C2F5Eu,
+    0x31DE2111u, 0x31C130D3u, 0x31AEB0DBu, 0x338E2B63u,
+    0x32FCAB86u, 0x9E20B3ACu, 0x25CB3344u, 0xB309AA26u,
+    0xB31E2881u, 0xAEF9B273u, 0xB07531BCu, 0xAC46330Bu
+);
+
+shared vec2 sh_lut[64];
+shared float sh_lut_n2[64];
+
+uint quantize_sph_pair(vec2 u_pair, uint n_lut) {
+    uint best_idx = 0u;
+    vec2 c0 = sh_lut[0];
+    float best_score = 2.0f * dot(u_pair, c0) - sh_lut_n2[0];
+    [[dont_unroll]] for (uint c = 1u; c < n_lut; ++c) {
+        vec2 cc = sh_lut[c];
+        float score = 2.0f * dot(u_pair, cc) - sh_lut_n2[c];
+        if (score > best_score) {
+            best_score = score;
+            best_idx = c;
+        }
+    }
+    return best_idx;
+}
+
+float compute_inv_norm(uint src_base, out float out_norm) {
+    float norm2 = 0.0f;
+    [[dont_unroll]] for (uint j = 0u; j < HEAD_DIM; ++j) {
+        float v = data_f[src_base + j];
+        norm2 += v * v;
+    }
+    out_norm = sqrt(norm2);
+    return 1.0f / max(out_norm, 1e-8f);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    bool use_p3 = (pc.mode >= 2u);
+    if (use_p3) {
+        vec2 c = unpackHalf2x16(KVALUES_SPH3_PAIR64_PACKED[lid]);
+        sh_lut[lid] = c;
+        sh_lut_n2[lid] = dot(c, c);
+    } else if (lid < 16u) {
+        vec2 c = unpackHalf2x16(KVALUES_SPH2_PAIR16_PACKED[lid]);
+        sh_lut[lid] = c;
+        sh_lut_n2[lid] = dot(c, c);
+    }
+    barrier();
+
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.n_rows) {
+        return;
+    }
+
+    uint src_base = row * HEAD_DIM;
+
+    if (pc.mode == 0u) {
+        // SPH2_PAIR16 encode (34 B/vec)
+        float norm = 0.0f;
+        float inv_norm = compute_inv_norm(src_base, norm);
+        data_p2[row].d = float16_t(norm);
+        [[dont_unroll]] for (uint g = 0u; g < 32u; ++g) {
+            uint e = src_base + 4u * g;
+            vec2 u0 = vec2(data_f[e + 0u], data_f[e + 1u]) * inv_norm;
+            vec2 u1 = vec2(data_f[e + 2u], data_f[e + 3u]) * inv_norm;
+            uint i0 = quantize_sph_pair(u0, 16u);
+            uint i1 = quantize_sph_pair(u1, 16u);
+            data_p2[row].qs[g] = uint8_t((i0 & 0xFu) | ((i1 & 0xFu) << 4u));
+        }
+    } else if (pc.mode == 1u) {
+        // SPH2_PAIR16 decode (34 B/vec -> 128 floats)
+        float d = float(data_p2[row].d);
+        [[dont_unroll]] for (uint g = 0u; g < 32u; ++g) {
+            uint b = uint(data_p2[row].qs[g]);
+            vec2 c0 = sh_lut[b & 0xFu] * d;
+            vec2 c1 = sh_lut[(b >> 4u) & 0xFu] * d;
+            uint e = src_base + 4u * g;
+            data_f[e + 0u] = c0.x;
+            data_f[e + 1u] = c0.y;
+            data_f[e + 2u] = c1.x;
+            data_f[e + 3u] = c1.y;
+        }
+    } else if (pc.mode == 2u) {
+        // SPH3_PAIR64 encode (50 B/vec)
+        float norm = 0.0f;
+        float inv_norm = compute_inv_norm(src_base, norm);
+        data_p3[row].d = float16_t(norm);
+        [[dont_unroll]] for (uint h = 0u; h < 16u; ++h) {
+            uint e = src_base + 8u * h;
+            uint i0 = quantize_sph_pair(vec2(data_f[e + 0u], data_f[e + 1u]) * inv_norm, 64u);
+            uint i1 = quantize_sph_pair(vec2(data_f[e + 2u], data_f[e + 3u]) * inv_norm, 64u);
+            uint i2 = quantize_sph_pair(vec2(data_f[e + 4u], data_f[e + 5u]) * inv_norm, 64u);
+            uint i3 = quantize_sph_pair(vec2(data_f[e + 6u], data_f[e + 7u]) * inv_norm, 64u);
+
+            data_p3[row].qs[2u * h + 0u] = uint8_t((i0 & 0xFu) | ((i1 & 0xFu) << 4u));
+            data_p3[row].qs[2u * h + 1u] = uint8_t((i2 & 0xFu) | ((i3 & 0xFu) << 4u));
+            data_p3[row].qh[h] = uint8_t(
+                ((i0 >> 4u) & 3u)
+                | (((i1 >> 4u) & 3u) << 2u)
+                | (((i2 >> 4u) & 3u) << 4u)
+                | (((i3 >> 4u) & 3u) << 6u)
+            );
+        }
+    } else if (pc.mode == 3u) {
+        // SPH3_PAIR64 decode (50 B/vec -> 128 floats)
+        float d = float(data_p3[row].d);
+        [[dont_unroll]] for (uint h = 0u; h < 16u; ++h) {
+            uint b0 = uint(data_p3[row].qs[2u * h + 0u]);
+            uint b1 = uint(data_p3[row].qs[2u * h + 1u]);
+            uint qb = uint(data_p3[row].qh[h]);
+
+            uint i0 = (b0 & 0xFu) | ((qb & 3u) << 4u);
+            uint i1 = ((b0 >> 4u) & 0xFu) | (((qb >> 2u) & 3u) << 4u);
+            uint i2 = (b1 & 0xFu) | (((qb >> 4u) & 3u) << 4u);
+            uint i3 = ((b1 >> 4u) & 0xFu) | (((qb >> 6u) & 3u) << 4u);
+
+            vec2 c0 = sh_lut[i0] * d;
+            vec2 c1 = sh_lut[i1] * d;
+            vec2 c2 = sh_lut[i2] * d;
+            vec2 c3 = sh_lut[i3] * d;
+
+            uint e = src_base + 8u * h;
+            data_f[e + 0u] = c0.x;
+            data_f[e + 1u] = c0.y;
+            data_f[e + 2u] = c1.x;
+            data_f[e + 3u] = c1.y;
+            data_f[e + 4u] = c2.x;
+            data_f[e + 5u] = c2.y;
+            data_f[e + 6u] = c3.x;
+            data_f[e + 7u] = c3.y;
+        }
+    }
+}

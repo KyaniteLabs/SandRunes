@@ -23,6 +23,10 @@ import torch
 import torch.nn.functional as F
 
 from . import HEAD_DIM, KVALUES_IQ4NL
+from .discquant_kv_bridge import SPH2_PAIR16_CENTROIDS, SPH3_PAIR64_CENTROIDS
+
+KVALUES_SPH2_PAIR16 = SPH2_PAIR16_CENTROIDS
+KVALUES_SPH3_PAIR64 = SPH3_PAIR64_CENTROIDS
 
 
 @dataclasses.dataclass(frozen=True)
@@ -414,6 +418,32 @@ def spherical_mse_quant(y_rot: torch.Tensor, bits: int) -> torch.Tensor:
     centroids = beta_sphere_codebook(bits, head_dim=d, device=y_rot.device, dtype=torch.float32)
     u_hat = _nearest_codebook_quantize(u, centroids)
     return r_fp16 * u_hat
+
+
+def spherical_pair_quant(y_rot: torch.Tensor, bits: int) -> torch.Tensor:
+    """Quantize already-rotated 128-dim vectors via locked M3.5 SPH2_PAIR16 (2b) / SPH3_PAIR64 (3b)."""
+    if y_rot.shape[-1] != HEAD_DIM:
+        raise ValueError(f"Expected last dim {HEAD_DIM} for pair VQ, got {y_rot.shape[-1]}")
+    if bits == 2:
+        cb_vals = KVALUES_SPH2_PAIR16
+    elif bits == 3:
+        cb_vals = KVALUES_SPH3_PAIR64
+    else:
+        raise ValueError(f"spherical_pair_quant supports bits in (2, 3), got {bits}")
+
+    yf = y_rot.float()
+    norm = torch.linalg.vector_norm(yf, dim=-1, keepdim=True)
+    r_fp16 = norm.to(torch.float16).float()
+    u = yf / norm.clamp_min(1e-8)
+
+    orig_shape = u.shape
+    u_pairs = u.reshape(-1, 2)
+    cb = torch.tensor(cb_vals, device=y_rot.device, dtype=torch.float32)
+    cb_n2 = (cb * cb).sum(dim=-1)
+    scores = 2.0 * (u_pairs @ cb.t()) - cb_n2.unsqueeze(0)
+    idx = scores.argmax(dim=-1)
+    u_hat = cb[idx].reshape(orig_shape)
+    return (r_fp16 * u_hat).to(y_rot.dtype)
 
 
 def turbo_prod_quant(
@@ -891,6 +921,8 @@ class GeometricKVCodec(BaseKVCodec):
 
         if self.mode in ("spherical", "equil_sph", "split_rope_nope"):
             y_hat = spherical_mse_quant(y, bits=bits)
+        elif self.mode in ("sph_pair", "equil_sph_pair"):
+            y_hat = spherical_pair_quant(y, bits=bits)
         elif self.mode in ("turbo_prod", "equil_turbo_prod"):
             if use_turbo:
                 y_hat = turbo_prod_quant(y, bits=bits, layer_idx=layer_idx, tag=f"shared_qjl_{kind}")
@@ -1082,6 +1114,21 @@ def build_codec(
                 name, "G5b_split_rope_nope", "split_rope_nope", bits, bits, tier_budget[bits], bk, bv,
                 partial_rope_layers=partial_rope_layers,
                 desc=f"Block-split H64 RoPE/NoPE RHT + {bits}b Spherical",
+            )
+
+    # M3.5 locked 2D Pair-VQ (SPH2_PAIR16: 34 B/vec, SPH3_PAIR64: 50 B/vec)
+    for bits, cname in ((2, "SPH2_PAIR16"), (3, "SPH3_PAIR64")):
+        b_vec = 2.0 + 16.0 * bits
+        if name == f"geom_sph_pair_{bits}b":
+            return GeometricKVCodec(
+                name, "M35_sph_pair", "sph_pair", bits, bits, tier_budget[bits], b_vec, b_vec,
+                desc=f"M3.5 RHT + {cname} ({int(b_vec)} B/vec)",
+            )
+        if name == f"geom_equil_sph_pair_{bits}b":
+            return GeometricKVCodec(
+                name, "M35_equil_sph_pair", "equil_sph_pair", bits, bits, tier_budget[bits], b_vec, b_vec,
+                calib_scales_k=calib_scales_k, calib_scales_v=calib_scales_v,
+                desc=f"M3.5 Equilibrated RHT + {cname} ({int(b_vec)} B/vec)",
             )
 
     raise ValueError(f"Unknown codec name: {name!r}")
