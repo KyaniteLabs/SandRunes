@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,7 +26,18 @@ FORBIDDEN_HOST_TOKENS = tuple(
 )
 MAX_RTX2060_VRAM_MIB = 150.0
 MAX_INTEL_UMA_MIB = 512.0
-MIN_INTEL_HOST_AVAIL_MIB = int(os.environ.get("SANDRUNE_EVOLVE_MIN_UMA_AVAIL_MIB", "2000"))
+def _parse_min_uma_avail_mib() -> int:
+    raw = os.environ.get("SANDRUNE_EVOLVE_MIN_UMA_AVAIL_MIB", "2000").strip()
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"SANDRUNE_EVOLVE_MIN_UMA_AVAIL_MIB must be positive int, got {raw!r}") from exc
+    if val < 256:
+        raise ValueError(f"SANDRUNE_EVOLVE_MIN_UMA_AVAIL_MIB must be >= 256 MiB, got {val}")
+    return val
+
+
+MIN_INTEL_HOST_AVAIL_MIB = _parse_min_uma_avail_mib()
 REMOTE_VK_ICD = os.environ.get("SANDRUNE_EVOLVE_VK_ICD", "").strip()
 REMOTE_FORWARDED_ENV_KEYS: frozenset[str] = frozenset()
 
@@ -225,7 +237,7 @@ def _uma_mem_probe_cmd() -> str:
         'tot=$(( $(sysctl -n hw.memsize) / 1048576 )); '
         'psize=$(pagesize); '
         'avail=$(vm_stat | awk -v ps="$psize" \''
-        '/Pages free|Pages inactive|Pages speculative|Pages purgeable/ {gsub(/\\./, "", $NF); sum += $NF} '
+        '/Pages free|Pages inactive|Pages speculative/ {gsub(/\\./, "", $NF); sum += $NF} '
         'END {printf "%d", (sum * ps) / 1048576}\'); '
         'echo "${tot},${avail}"'
     )
@@ -376,8 +388,6 @@ def _runner_flags(genome: KernelGenome, emitted: EmittedShader, prefix: str = ""
 
 
 def _expected_vendor_token(gpu_index: int, profile: Optional[DeviceProfile] = None) -> str:
-    if gpu_index == 1 and not REMOTE_VK_ICD:
-        return "NVIDIA"
     if profile is not None:
         v = (profile.vendor or "").strip().lower()
         if v == "nvidia":
@@ -388,29 +398,29 @@ def _expected_vendor_token(gpu_index: int, profile: Optional[DeviceProfile] = No
             return "Apple"
         if v == "amd":
             return "AMD"
-        if v == "qualcomm":
-            return "Qualcomm"
         if v == "arm":
             return "ARM"
+        if v == "qualcomm" and (gpu_index == 0 or bool(REMOTE_VK_ICD)):
+            return "Qualcomm"
     return "NVIDIA" if gpu_index == 1 else "Intel"
 
 
 def _vk_env_and_device_args(gpu_index: int, profile: Optional[DeviceProfile] = None) -> Tuple[str, List[str]]:
     """Return loader-isolated ICD env + device match args so libvulkan picks the intended GPU."""
     vendor = (profile.vendor or "").strip().lower() if profile is not None else ""
+    tok = _expected_vendor_token(gpu_index, profile)
     if REMOTE_VK_ICD:
-        env = f"VK_DRIVER_FILES={REMOTE_VK_ICD} VK_ICD_FILENAMES={REMOTE_VK_ICD}"
-        tok = _expected_vendor_token(gpu_index, profile)
-        return env, ["--device-match", tok] if tok else ["--device", str(gpu_index)]
-    if profile is not None and vendor not in ("", "intel", "nvidia"):
-        tok = _expected_vendor_token(gpu_index, profile)
-        return "", ["--device-match", tok] if tok else ["--device", str(gpu_index)]
-    if gpu_index == 1:
+        q_icd = shlex.quote(REMOTE_VK_ICD)
+        env = f"VK_DRIVER_FILES={q_icd} VK_ICD_FILENAMES={q_icd}"
+        return env, ["--device-match", tok] if tok else ["--device-index", str(gpu_index)]
+    if vendor in ("apple", "amd", "arm") or (vendor == "qualcomm" and gpu_index == 0):
+        return "", ["--device-match", tok] if tok else ["--device-index", str(gpu_index)]
+    if vendor == "nvidia" or (vendor == "" and gpu_index == 1) or (vendor == "qualcomm" and gpu_index == 1):
         icd = "/usr/share/vulkan/icd.d/nvidia_icd.json"
-        env = f"VK_DRIVER_FILES={icd} VK_ICD_FILENAMES={icd} GGML_VK_VISIBLE_DEVICES=1"
+        env = f"VK_DRIVER_FILES={icd} VK_ICD_FILENAMES={icd} GGML_VK_VISIBLE_DEVICES={gpu_index}"
         return env, ["--device-match", "NVIDIA"]
     icd = "/usr/share/vulkan/icd.d/intel_icd.json"
-    env = f"VK_DRIVER_FILES={icd} VK_ICD_FILENAMES={icd} GGML_VK_VISIBLE_DEVICES=0"
+    env = f"VK_DRIVER_FILES={icd} VK_ICD_FILENAMES={icd} GGML_VK_VISIBLE_DEVICES={gpu_index}"
     return env, ["--device-match", "Intel"]
 
 

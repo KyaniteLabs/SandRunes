@@ -548,34 +548,41 @@ struct VkApi {
     }
 
     void init_global() {
-        std::vector<std::string> candidates;
         if (const char* env_lib = std::getenv("SANDRUNE_VULKAN_LIB"); env_lib && env_lib[0] != '\0') {
-            candidates.emplace_back(env_lib);
+            lib = dlopen(env_lib, RTLD_NOW | RTLD_LOCAL);
+            if (!lib) {
+                const char* err = dlerror();
+                throw std::runtime_error(
+                    std::string("dlopen SANDRUNE_VULKAN_LIB='") + env_lib + "' failed: " + (err ? err : "unknown"));
+            }
+        } else {
+            std::vector<std::string> candidates;
+            if (const char* sdk = std::getenv("VULKAN_SDK"); sdk && sdk[0] != '\0') {
+                candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.1.dylib");
+                candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.so.1");
+            }
+            for (const char* name : {
+                     "libvulkan.so.1",
+                     "libvulkan.so",
+                     "libvulkan.1.dylib",
+                     "libvulkan.dylib",
+                     "/opt/homebrew/lib/libvulkan.1.dylib",
+                     "/usr/local/lib/libvulkan.1.dylib",
+                     "libMoltenVK.dylib",
+                     "/opt/homebrew/lib/libMoltenVK.dylib",
+                     "/usr/local/lib/libMoltenVK.dylib",
+                 }) {
+                candidates.emplace_back(name);
+            }
+            std::string last_err;
+            for (const std::string& name : candidates) {
+                lib = dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
+                if (lib) break;
+                const char* err = dlerror();
+                if (err) last_err = err;
+            }
+            if (!lib) throw std::runtime_error(std::string("dlopen Vulkan loader failed: ") + last_err);
         }
-        if (const char* sdk = std::getenv("VULKAN_SDK"); sdk && sdk[0] != '\0') {
-            candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.1.dylib");
-            candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.so.1");
-        }
-        for (const char* name : {
-                 "libvulkan.so.1",
-                 "libvulkan.so",
-                 "libvulkan.1.dylib",
-                 "libvulkan.dylib",
-                 "/opt/homebrew/lib/libvulkan.1.dylib",
-                 "/usr/local/lib/libvulkan.1.dylib",
-                 "libMoltenVK.dylib",
-                 "/opt/homebrew/lib/libMoltenVK.dylib",
-             }) {
-            candidates.emplace_back(name);
-        }
-        std::string last_err;
-        for (const std::string& name : candidates) {
-            lib = dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
-            if (lib) break;
-            const char* err = dlerror();
-            if (err) last_err = err;
-        }
-        if (!lib) throw std::runtime_error(std::string("dlopen Vulkan loader failed: ") + last_err);
         load(vkCreateInstance, "vkCreateInstance");
         load(vkDestroyInstance, "vkDestroyInstance");
         load(vkEnumerateInstanceExtensionProperties, "vkEnumerateInstanceExtensionProperties");
@@ -1372,13 +1379,13 @@ static double time_batch_us(
 
     if (use_gpu_ts) {
         uint64_t ts[2] = {0, 0};
-        if (vk.vkGetQueryPoolResults(dev, qp, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-            uint64_t diff = (ts[1] - ts[0]) & ts_mask;
-            if (diff > 0) {
-                double ns = double(diff) * double(ts_period);
-                return (ns / 1000.0) / double(iters);
-            }
+        VK_TRY(vk.vkGetQueryPoolResults(dev, qp, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        uint64_t diff = (ts[1] - ts[0]) & ts_mask;
+        if (diff == 0) {
+            throw std::runtime_error("GPU timestamp delta was zero");
         }
+        double ns = double(diff) * double(ts_period);
+        return (ns / 1000.0) / double(iters);
     }
     double wall_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
     return wall_us / double(iters);
@@ -1559,13 +1566,17 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 
+        const uint32_t eff_api = std::min(app.apiVersion, pd_props.apiVersion);
         void* next_ptr = nullptr;
         if (has_ext("VK_KHR_pipeline_executable_properties")) { exec_feat.pNext = next_ptr; next_ptr = &exec_feat; }
         if (has_ext("VK_KHR_cooperative_matrix")) { cm_feat.pNext = next_ptr; next_ptr = &cm_feat; }
-        if (pd_props.apiVersion >= VK_API_VERSION_1_3) { vk13_feat.pNext = next_ptr; next_ptr = &vk13_feat; }
-        if (pd_props.apiVersion >= VK_API_VERSION_1_2) { vk12_feat.pNext = next_ptr; next_ptr = &vk12_feat; }
-        vk11_feat.pNext = next_ptr;
-        f2.pNext = &vk11_feat;
+        if (eff_api >= VK_API_VERSION_1_3) { vk13_feat.pNext = next_ptr; next_ptr = &vk13_feat; }
+        if (eff_api >= VK_API_VERSION_1_2) {
+            vk12_feat.pNext = next_ptr;
+            vk11_feat.pNext = &vk12_feat;
+            next_ptr = &vk11_feat;
+        }
+        f2.pNext = next_ptr;
         vk.vkGetPhysicalDeviceFeatures2(pd, &f2);
 
         uint32_t qf_count = 0;
@@ -1583,7 +1594,7 @@ int main(int argc, char** argv) {
         }
         if (comp_qf == UINT32_MAX) throw std::runtime_error("No compute queue family");
         const uint32_t ts_valid_bits = qfs[comp_qf].timestampValidBits;
-        const bool use_gpu_ts = (ts_valid_bits > 0 && std::isfinite(pd_props.limits.timestampPeriod) && pd_props.limits.timestampPeriod > 0.0f);
+        bool use_gpu_ts = (ts_valid_bits > 0 && std::isfinite(pd_props.limits.timestampPeriod) && pd_props.limits.timestampPeriod > 0.0f);
         const uint64_t ts_mask = (ts_valid_bits >= 64) ? ~0ULL : ((ts_valid_bits > 0) ? ((1ULL << ts_valid_bits) - 1ULL) : 0ULL);
 
         std::vector<const char*> dev_exts;
@@ -1752,9 +1763,22 @@ int main(int argc, char** argv) {
         BuiltPipeline pipe_a = build_pipeline(vk, dev, spec_a, num_bindings, pc_size, has_exec_stats, has_sg_ctrl, sg_min, sg_max, bind_bufs, &ds_a, dpool);
         auto wgs_a = calc_wgs(spec_a);
 
-        // Parity run A (poison destination buffer with NaN first to catch missing writes)
+        // Parity run A (poison destination buffer with NaN first to catch missing writes);
+        // probe timestamp usability once up front so timed rounds never mix GPU and CPU clocks.
         poison_device_buf(vk, dev, q, cmd, fence, buf_d, d_bytes);
-        time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], 1);
+        if (use_gpu_ts) {
+            try {
+                time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, true, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], 1);
+            } catch (const std::runtime_error& e) {
+                if (std::string(e.what()).find("timestamp delta was zero") != std::string::npos) {
+                    use_gpu_ts = false;
+                } else {
+                    throw;
+                }
+            }
+        } else {
+            time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, false, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], 1);
+        }
         std::vector<float> out_a(size_t(M) * N, 0.0f);
         download_device_buf(vk, dev, q, cmd, fence, mp, vt, buf_d, out_a.data(), d_bytes);
         ParityStats par_a = verify_parity(quant_type, a_host, b_f64, out_a, M, N, K);
@@ -1780,6 +1804,7 @@ int main(int argc, char** argv) {
                       << ",\"device_name\":\"" << json_escape(pd_props.deviceName) << "\""
                       << ",\"max_shmem_bytes\":" << pd_props.limits.maxComputeSharedMemorySize
                       << ",\"timestamp_period\":" << pd_props.limits.timestampPeriod
+                      << ",\"timing_source\":\"" << (use_gpu_ts ? "gpu_timestamp" : "host_wall_clock") << "\""
                       << ",\"vram_peak_mib\":" << (double(vt.peak_bytes) / 1048576.0)
                       << ",\"parity_ok\":" << (par_a.ok ? "true" : "false")
                       << ",\"nmse\":" << par_a.nmse
@@ -1850,6 +1875,7 @@ int main(int argc, char** argv) {
             std::cout << "{"
                       << "\"mode\":\"abba\""
                       << ",\"device_name\":\"" << json_escape(pd_props.deviceName) << "\""
+                      << ",\"timing_source\":\"" << (use_gpu_ts ? "gpu_timestamp" : "host_wall_clock") << "\""
                       << ",\"vram_peak_mib\":" << (double(vt.peak_bytes) / 1048576.0)
                       << ",\"ab_parity_ok\":" << (ab_parity_ok ? "true" : "false")
                       << ",\"max_ab_diff\":" << (std::isfinite(max_ab_diff) ? max_ab_diff : 1e30)

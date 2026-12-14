@@ -675,6 +675,13 @@ def _emit_evolved_mul_mm_glsl(
             4,
             "load_b loop in mul_mm.comp",
         )
+        mm_src = _replace_exact(
+            mm_src,
+            "[[unroll]] for (uint l = loadstride_b; l < BN; l += loadstride_b)",
+            "[[dont_unroll]] for (uint l = loadstride_b; l < BN; l += loadstride_b)",
+            1,
+            "load_b prefetch tail loop in mul_mm.comp",
+        )
 
     # Inline patched mul_mm_funcs.glsl right where #include "mul_mm_funcs.glsl" appears
     mm_src = _replace_exact(

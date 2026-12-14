@@ -488,39 +488,46 @@ struct VkApi {
     }
 
     void init_global() {
-        std::vector<std::string> candidates;
         if (const char* env_lib = std::getenv("SANDRUNE_VULKAN_LIB"); env_lib && env_lib[0] != '\0') {
-            candidates.emplace_back(env_lib);
-        }
-        if (const char* sdk = std::getenv("VULKAN_SDK"); sdk && sdk[0] != '\0') {
-            candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.1.dylib");
-            candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.so.1");
-        }
-        for (const char* name : {
-                 "libvulkan.so.1",
-                 "libvulkan.so",
-                 "libvulkan.1.dylib",
-                 "libvulkan.dylib",
-                 "/opt/homebrew/lib/libvulkan.1.dylib",
-                 "/usr/local/lib/libvulkan.1.dylib",
-                 "libMoltenVK.dylib",
-                 "/opt/homebrew/lib/libMoltenVK.dylib",
-             }) {
-            candidates.emplace_back(name);
-        }
-        std::string last_err;
-        for (const std::string& name : candidates) {
-            lib = dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
-            if (lib) {
-                break;
+            lib = dlopen(env_lib, RTLD_NOW | RTLD_LOCAL);
+            if (!lib) {
+                const char* err = dlerror();
+                throw std::runtime_error(
+                    std::string("dlopen SANDRUNE_VULKAN_LIB='") + env_lib + "' failed: " + (err ? err : "unknown"));
             }
-            const char* err = dlerror();
-            if (err) {
-                last_err = err;
+        } else {
+            std::vector<std::string> candidates;
+            if (const char* sdk = std::getenv("VULKAN_SDK"); sdk && sdk[0] != '\0') {
+                candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.1.dylib");
+                candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.so.1");
             }
-        }
-        if (!lib) {
-            throw std::runtime_error(std::string("dlopen Vulkan loader failed: ") + last_err);
+            for (const char* name : {
+                     "libvulkan.so.1",
+                     "libvulkan.so",
+                     "libvulkan.1.dylib",
+                     "libvulkan.dylib",
+                     "/opt/homebrew/lib/libvulkan.1.dylib",
+                     "/usr/local/lib/libvulkan.1.dylib",
+                     "libMoltenVK.dylib",
+                     "/opt/homebrew/lib/libMoltenVK.dylib",
+                     "/usr/local/lib/libMoltenVK.dylib",
+                 }) {
+                candidates.emplace_back(name);
+            }
+            std::string last_err;
+            for (const std::string& name : candidates) {
+                lib = dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
+                if (lib) {
+                    break;
+                }
+                const char* err = dlerror();
+                if (err) {
+                    last_err = err;
+                }
+            }
+            if (!lib) {
+                throw std::runtime_error(std::string("dlopen Vulkan loader failed: ") + last_err);
+            }
         }
         load(vkCreateInstance, "vkCreateInstance");
         load(vkDestroyInstance, "vkDestroyInstance");
