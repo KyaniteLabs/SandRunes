@@ -8,7 +8,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .device_profiles import get_device_profile
 from .glsl_emitter import EmittedShader, mul_mm_b_type
@@ -38,9 +38,9 @@ class EvalResult:
     max_abs: float
     max_rel: float
     nan_inf: int
-    reg_count: int
+    reg_count: Optional[int]
     shmem_bytes: int
-    stack_bytes: int
+    stack_bytes: Optional[int]
     local_mem_bytes: int
     binary_size: int
     median_us: float
@@ -48,9 +48,9 @@ class EvalResult:
     vram_peak_mib: float
     samples_us: Tuple[float, ...]
     error: str = ""
-    spill_count: int = 0
-    fill_count: int = 0
-    dispatch_width: int = 0
+    spill_count: Optional[int] = None
+    fill_count: Optional[int] = None
+    dispatch_width: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -62,8 +62,8 @@ class AbbaResult:
     a_nmse: float
     b_nmse: float
     max_ab_diff: float
-    a_reg_count: int
-    b_reg_count: int
+    a_reg_count: Optional[int]
+    b_reg_count: Optional[int]
     a_shmem_bytes: int
     b_shmem_bytes: int
     a_median_us: float
@@ -75,12 +75,45 @@ class AbbaResult:
     ci95_high_pct: float
     vram_peak_mib: float
     error: str = ""
-    a_spill_count: int = 0
-    b_spill_count: int = 0
-    a_stack_bytes: int = 0
-    b_stack_bytes: int = 0
-    a_dispatch_width: int = 0
-    b_dispatch_width: int = 0
+    a_spill_count: Optional[int] = None
+    b_spill_count: Optional[int] = None
+    a_stack_bytes: Optional[int] = None
+    b_stack_bytes: Optional[int] = None
+    a_dispatch_width: Optional[int] = None
+    b_dispatch_width: Optional[int] = None
+
+
+def _opt_int(d: Mapping[str, Any], key: str) -> Optional[int]:
+    if key not in d or d[key] is None:
+        return None
+    val = d[key]
+    if type(val) is bool or not isinstance(val, int):
+        raise ValueError(f"Counter {key!r} must be strict int or None, got {type(val).__name__}")
+    return val
+
+
+def parse_eval_result_json(data: Mapping[str, Any], est_mib: float) -> EvalResult:
+    """Parse runner JSON output while keeping omitted hardware counters as None (unknown)."""
+    return EvalResult(
+        ok=True,
+        parity_ok=bool(data["parity_ok"]),
+        nmse=float(data["nmse"]),
+        max_abs=float(data["max_abs"]),
+        max_rel=float(data["max_rel"]),
+        nan_inf=int(data["nan_inf"]),
+        reg_count=_opt_int(data, "reg_count"),
+        shmem_bytes=int(data["shmem_bytes"]),
+        stack_bytes=_opt_int(data, "stack_bytes"),
+        local_mem_bytes=int(data.get("local_mem_bytes", 0)),
+        binary_size=int(data.get("binary_size", 0)),
+        median_us=float(data["median_us"]),
+        gflops=float(data["gflops"]),
+        vram_peak_mib=float(data.get("vram_peak_mib", est_mib)),
+        samples_us=tuple(float(x) for x in data["samples_us"]),
+        spill_count=_opt_int(data, "spill_count"),
+        fill_count=_opt_int(data, "fill_count"),
+        dispatch_width=_opt_int(data, "dispatch_width"),
+    )
 
 
 def assert_safe_target(host: str, gpu_index: int) -> None:
@@ -328,33 +361,14 @@ def run_remote_eval(
         raise RuntimeError(f"Memory safety guard failed on {host}: {res.stderr.strip()}")
     if res.returncode != 0:
         err = res.stderr.strip() or res.stdout.strip()
-        return EvalResult(False, False, 1.0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, est_mib, (), err)
+        return EvalResult(False, False, 1.0, 0.0, 0.0, 0, None, 0, None, 0, 0, 0.0, 0.0, est_mib, (), err)
 
     data = json.loads(res.stdout.strip().splitlines()[-1])
     dev_name = str(data.get("device_name", ""))
     expected_tok = "NVIDIA" if gpu_index == 1 else "Intel"
     if expected_tok.lower() not in dev_name.lower():
         raise RuntimeError(f"Expected {expected_tok} device for gpu_index={gpu_index}, got {dev_name!r}")
-    return EvalResult(
-        ok=True,
-        parity_ok=bool(data["parity_ok"]),
-        nmse=float(data["nmse"]),
-        max_abs=float(data["max_abs"]),
-        max_rel=float(data["max_rel"]),
-        nan_inf=int(data["nan_inf"]),
-        reg_count=int(data["reg_count"]),
-        shmem_bytes=int(data["shmem_bytes"]),
-        stack_bytes=int(data["stack_bytes"]),
-        local_mem_bytes=int(data["local_mem_bytes"]),
-        binary_size=int(data["binary_size"]),
-        median_us=float(data["median_us"]),
-        gflops=float(data["gflops"]),
-        vram_peak_mib=float(data["vram_peak_mib"]),
-        samples_us=tuple(float(x) for x in data["samples_us"]),
-        spill_count=int(data.get("spill_count", 0)),
-        fill_count=int(data.get("fill_count", 0)),
-        dispatch_width=int(data.get("dispatch_width", 0)),
-    )
+    return parse_eval_result_json(data, est_mib)
 
 
 def _bootstrap_ci_speedup(samples_a: List[float], samples_b: List[float], seed: int = 1234) -> Tuple[float, float]:
@@ -374,6 +388,41 @@ def _bootstrap_ci_speedup(samples_a: List[float], samples_b: List[float], seed: 
             spds.append((ma - mb) / mb * 100.0)
     spds.sort()
     return (spds[25], spds[min(len(spds) - 1, 975)])
+
+
+def parse_abba_result_json(data: Mapping[str, Any], est_mib: float) -> AbbaResult:
+    """Parse ABBA JSON output while keeping absent spill/VGPR/stack/dispatch counters as None."""
+    sa = [float(x) for x in data["samples_a_us"]]
+    sb = [float(x) for x in data["samples_b_us"]]
+    ci_lo, ci_hi = _bootstrap_ci_speedup(sa, sb)
+    a, b = data["a"], data["b"]
+    return AbbaResult(
+        ok=True,
+        a_parity_ok=bool(a["parity_ok"]),
+        b_parity_ok=bool(b["parity_ok"]),
+        ab_parity_ok=bool(data.get("ab_parity_ok", False)),
+        a_nmse=float(a["nmse"]),
+        b_nmse=float(b["nmse"]),
+        max_ab_diff=float(data["max_ab_diff"]),
+        a_reg_count=_opt_int(a, "reg_count"),
+        b_reg_count=_opt_int(b, "reg_count"),
+        a_shmem_bytes=int(a["shmem_bytes"]),
+        b_shmem_bytes=int(b["shmem_bytes"]),
+        a_median_us=float(a["median_us"]),
+        b_median_us=float(b["median_us"]),
+        a_gflops=float(a["gflops"]),
+        b_gflops=float(b["gflops"]),
+        speedup_pct=float(data["speedup_pct"]),
+        ci95_low_pct=ci_lo,
+        ci95_high_pct=ci_hi,
+        vram_peak_mib=float(data.get("vram_peak_mib", est_mib)),
+        a_spill_count=_opt_int(a, "spill_count"),
+        b_spill_count=_opt_int(b, "spill_count"),
+        a_stack_bytes=_opt_int(a, "stack_bytes"),
+        b_stack_bytes=_opt_int(b, "stack_bytes"),
+        a_dispatch_width=_opt_int(a, "dispatch_width"),
+        b_dispatch_width=_opt_int(b, "dispatch_width"),
+    )
 
 
 def run_remote_abba(
@@ -429,44 +478,14 @@ def run_remote_abba(
         raise RuntimeError(f"Memory safety guard failed on {host}: {res.stderr.strip()}")
     if res.returncode != 0:
         err = res.stderr.strip() or res.stdout.strip()
-        return AbbaResult(False, False, False, False, 1.0, 1.0, 0.0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, est_mib, err)
+        return AbbaResult(False, False, False, False, 1.0, 1.0, 0.0, None, None, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, est_mib, err)
 
     data = json.loads(res.stdout.strip().splitlines()[-1])
     dev_name = str(data.get("device_name", ""))
     expected_tok = "NVIDIA" if gpu_index == 1 else "Intel"
     if expected_tok.lower() not in dev_name.lower():
         raise RuntimeError(f"Expected {expected_tok} device for gpu_index={gpu_index}, got {dev_name!r}")
-    sa = [float(x) for x in data["samples_a_us"]]
-    sb = [float(x) for x in data["samples_b_us"]]
-    ci_lo, ci_hi = _bootstrap_ci_speedup(sa, sb)
-    a, b = data["a"], data["b"]
-    return AbbaResult(
-        ok=True,
-        a_parity_ok=bool(a["parity_ok"]),
-        b_parity_ok=bool(b["parity_ok"]),
-        ab_parity_ok=bool(data.get("ab_parity_ok", False)),
-        a_nmse=float(a["nmse"]),
-        b_nmse=float(b["nmse"]),
-        max_ab_diff=float(data["max_ab_diff"]),
-        a_reg_count=int(a["reg_count"]),
-        b_reg_count=int(b["reg_count"]),
-        a_shmem_bytes=int(a["shmem_bytes"]),
-        b_shmem_bytes=int(b["shmem_bytes"]),
-        a_median_us=float(a["median_us"]),
-        b_median_us=float(b["median_us"]),
-        a_gflops=float(a["gflops"]),
-        b_gflops=float(b["gflops"]),
-        speedup_pct=float(data["speedup_pct"]),
-        ci95_low_pct=ci_lo,
-        ci95_high_pct=ci_hi,
-        vram_peak_mib=float(data["vram_peak_mib"]),
-        a_spill_count=int(a.get("spill_count", 0)),
-        b_spill_count=int(b.get("spill_count", 0)),
-        a_stack_bytes=int(a.get("stack_bytes", 0)),
-        b_stack_bytes=int(b.get("stack_bytes", 0)),
-        a_dispatch_width=int(a.get("dispatch_width", 0)),
-        b_dispatch_width=int(b.get("dispatch_width", 0)),
-    )
+    return parse_abba_result_json(data, est_mib)
 
 
 def run_remote_z3_proofs(swizzle_specs: List[Dict[str, Any]], host: str = REMOTE_HOST) -> Dict[str, Any]:

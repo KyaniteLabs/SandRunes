@@ -4,9 +4,24 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+def _require_anchor(cond: bool, msg: str) -> None:
+    if not cond:
+        raise RuntimeError(msg)
+
+
+def _replace_exact(src: str, old: str, new: str, expected_count: int, label: str) -> str:
+    actual = src.count(old)
+    if actual != expected_count:
+        raise RuntimeError(
+            f"Expected {expected_count} match(es) for {label}, found {actual}"
+        )
+    return src.replace(old, new)
 
 from .device_profiles import get_device_profile
 from .kernel_space import KernelGenome, baseline_genome
@@ -188,8 +203,15 @@ def _patch_ggml_vulkan_cpp(
             f"        m_mmq_wg_denoms  = {{ {g.bm}, {g.bn}, 1 }};",
         ])
     if turing_tile_lines:
-        anchor = "        if (ggml_vk_is_honeykrisp(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {"
-        assert anchor in src, "Cannot locate honeykrisp tuning anchor in ggml-vulkan.cpp"
+        anchor = None
+        for cand_anchor in (
+            "        if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {",
+            "        if (ggml_vk_is_honeykrisp(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {",
+        ):
+            if cand_anchor in src:
+                anchor = cand_anchor
+                break
+        _require_anchor(anchor is not None, "Cannot locate AGX tuning anchor in ggml-vulkan.cpp")
         block = (
             "        if (!ggml_vk_agx_tuning_disabled() &&\n"
             "            device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
@@ -197,9 +219,9 @@ def _patch_ggml_vulkan_cpp(
             "            device->coopmat_support) {\n"
             + "\n".join(turing_tile_lines)
             + "\n        }\n\n"
-            + anchor
+            + str(anchor)
         )
-        src = src.replace(anchor, block, 1)
+        src = _replace_exact(src, str(anchor), block, 1, "AGX tuning anchor in ggml-vulkan.cpp")
 
     # 2. Inject narrow-N coopmat tile overrides strictly gated to NVIDIA_TURING Q4_K
     mm_n32 = winners.get("mm_n32")
@@ -211,7 +233,6 @@ def _patch_ggml_vulkan_cpp(
             "        const uint32_t subgroup_count = (bm / wm) * (bn / wn);\n"
             "        const uint32_t workgroup_size = subgroup_count * subgroup_size;"
         )
-        assert n_anchor in src, "Cannot locate add_narrow_n_cm1_tile anchor in ggml-vulkan.cpp"
         overrides: List[str] = []
         for target_bn, pair in ((32, mm_n32), (16, mm_n16)):
             if pair is None:
@@ -228,14 +249,14 @@ def _patch_ggml_vulkan_cpp(
                 f"            return;\n"
                 f"        }}"
             )
-        src = src.replace(n_anchor, "\n".join(overrides) + "\n" + n_anchor, 1)
+        src = _replace_exact(src, n_anchor, "\n".join(overrides) + "\n" + n_anchor, 1, "add_narrow_n_cm1_tile anchor in ggml-vulkan.cpp")
 
     # 3. Localized mul_mat_vecq rows override strictly scoped to NVIDIA_TURING
     mv_q8 = winners.get("mv_q8")
     mv_q4k_n1 = winners.get("mv_q4k_n1")
     mv_q4k_n4 = winners.get("mv_q4k_n4")
 
-    q8_rows = mv_q8[0].num_rows if (mv_q8 is not None and mv_q8[0].num_rows != 1) else None
+    q8_rows = mv_q8[0].num_rows if (mv_q8 is not None and mv_q8[0].num_rows != 2) else None
     q4k_n1_rows = mv_q4k_n1[0].num_rows if (mv_q4k_n1 is not None and mv_q4k_n1[0].num_rows != 4) else None
     q4k_n4_rows = mv_q4k_n4[0].num_rows if (mv_q4k_n4 is not None and mv_q4k_n4[0].num_rows != 4) else None
 
@@ -245,14 +266,19 @@ def _patch_ggml_vulkan_cpp(
             "                        // Empirically tuned on Turing (RTX 2060): amortizes Q8_1 loads across rows\n"
             "                        // (+13%..+58% n=1, +42% K=4096, 2.16x..2.17x n=4..8 batched decode).\n"
             "                        if (shader.type == GGML_TYPE_Q4_K || shader.type == GGML_TYPE_Q5_K ||\n"
+            "                            shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q6_K ||\n"
+            "                            shader.type == GGML_TYPE_IQ3_XXS || shader.type == GGML_TYPE_IQ3_S ||\n"
             "                            shader.type == GGML_TYPE_IQ4_XS || shader.type == GGML_TYPE_MXFP4) {\n"
             "                            rows = 4u;\n"
-            "                        } else if (shader.type == GGML_TYPE_Q4_0) {\n"
+            "                        } else if ((shader.type == GGML_TYPE_Q5_0 || shader.type == GGML_TYPE_IQ4_NL ||\n"
+            "                                    shader.type == GGML_TYPE_Q2_K || shader.type == GGML_TYPE_Q8_0) && i > 0) {\n"
+            "                            rows = 4u;\n"
+            "                        } else if (shader.type == GGML_TYPE_Q4_0 || shader.type == GGML_TYPE_IQ4_NL ||\n"
+            "                                   shader.type == GGML_TYPE_Q8_0) {\n"
             "                            rows = 2u;\n"
             "                        }\n"
             "                    }"
         )
-        assert old_rows in src, "Cannot locate nv_turing_plus_dmmv rows anchor"
         turing_lines = [
             old_rows,
             "                    if (nv_turing_plus_dmmv && device->architecture == vk_device_architecture::NVIDIA_TURING) {",
@@ -275,7 +301,7 @@ def _patch_ggml_vulkan_cpp(
                 turing_lines.append(f"                            rows = {q4k_n4_rows}u;")
                 turing_lines.append("                        }")
         turing_lines.append("                    }")
-        src = src.replace(old_rows, "\n".join(turing_lines), 1)
+        src = _replace_exact(src, old_rows, "\n".join(turing_lines), 1, "nv_turing_plus_dmmv rows anchor")
 
     # 4. Consolidated WG size & spec-constant override in pipeline_dequant_mul_mat_vec_q8_1_f32 creation
     multisg_branches: List[str] = []
@@ -313,7 +339,6 @@ def _patch_ggml_vulkan_cpp(
             "                                            sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1},\n"
             "                                            1, true, use_subgroups, subgroup_size_int);"
         )
-        assert create_anchor in src, "Cannot locate q8_1 pipeline create anchor"
         replacement = (
             "                    uint32_t den_rows = rows;\n"
             "                    std::vector<uint32_t> mmvq_spec = { wg_size_subgroup_int, rows, i + 1 };\n"
@@ -324,7 +349,7 @@ def _patch_ggml_vulkan_cpp(
             "                                            sizeof(vk_mat_vec_push_constants), {den_rows, 1, 1}, mmvq_spec,\n"
             "                                            1, true, use_subgroups, subgroup_size_int);"
         )
-        src = src.replace(create_anchor, replacement, 1)
+        src = _replace_exact(src, create_anchor, replacement, 1, "q8_1 pipeline create anchor")
 
     # 5. Subgroup no-shmem workgroup selector strictly AFTER dmmv_wg assignment (NVIDIA_TURING only)
     sg_overrides: List[str] = []
@@ -367,9 +392,14 @@ def _patch_ggml_vulkan_cpp(
             "        }\n"
             "    }\n"
             "\n"
-            "    if (b_type == GGML_TYPE_Q8_1) {"
+            "    if (b_type == GGML_TYPE_Q8_1) {\n"
+            "        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {\n"
+            "            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;\n"
+            "        }\n"
+            "        if (soa_layout == vk_soa_layout::Q8_0_SB8) {\n"
+            "            return ctx->device->pipeline_dequant_mul_mat_vec_q8_0_sb8_q8_1_f32[dmmv_wg][num_cols-1];\n"
+            "        }"
         )
-        assert wg_anchor in src, "Cannot locate post-declaration dmmv_wg Q8_1 anchor"
         wg_replacement = (
             "        } else {\n"
             "            if (m <= 8192 && k >= 1024) {\n"
@@ -379,9 +409,15 @@ def _patch_ggml_vulkan_cpp(
             "    }\n"
             "\n"
             + "\n".join(sg_overrides)
-            + "\n\n    if (b_type == GGML_TYPE_Q8_1) {"
+            + "\n\n    if (b_type == GGML_TYPE_Q8_1) {\n"
+            "        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {\n"
+            "            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;\n"
+            "        }\n"
+            "        if (soa_layout == vk_soa_layout::Q8_0_SB8) {\n"
+            "            return ctx->device->pipeline_dequant_mul_mat_vec_q8_0_sb8_q8_1_f32[dmmv_wg][num_cols-1];\n"
+            "        }"
         )
-        src = src.replace(wg_anchor, wg_replacement, 1)
+        src = _replace_exact(src, wg_anchor, wg_replacement, 1, "post-declaration ordinary dmmv_wg Q8_1 anchor")
 
     return src
 
@@ -420,13 +456,11 @@ def _patch_mul_mat_vecq_comp(
             "    const uint eff_bs = BLOCK_SIZE;\n"
             "#endif"
         )
-        assert old_tid in src, "Cannot locate tid in mul_mat_vecq.comp"
-        src = src.replace(old_tid, new_tid, 1)
+        src = _replace_exact(src, old_tid, new_tid, 1, "tid in mul_mat_vecq.comp")
 
         old_stride = "    const uint col_stride = K_PER_ITER * BLOCK_SIZE;"
         new_stride = "    const uint col_stride = K_PER_ITER * eff_bs;"
-        assert old_stride in src, "Cannot locate col_stride in mul_mat_vecq.comp"
-        src = src.replace(old_stride, new_stride, 1)
+        src = _replace_exact(src, old_stride, new_stride, 1, "col_stride in mul_mat_vecq.comp")
 
         old_first_row = "    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);"
         new_first_row = (
@@ -436,8 +470,7 @@ def _patch_mul_mat_vecq_comp(
             "    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);\n"
             "#endif"
         )
-        assert old_first_row in src, "Cannot locate first_row in mul_mat_vecq.comp"
-        src = src.replace(old_first_row, new_first_row, 1)
+        src = _replace_exact(src, old_first_row, new_first_row, 1, "first_row in mul_mat_vecq.comp")
 
     if needs_spec:
         old_ls = "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;"
@@ -446,26 +479,18 @@ def _patch_mul_mat_vecq_comp(
             "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;\n"
             "layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"
         )
-        assert old_ls in src, "Cannot locate local_size_x_id in mul_mat_vecq.comp"
-        src = src.replace(old_ls, new_ls, 1)
+        src = _replace_exact(src, old_ls, new_ls, 1, "local_size_x_id in mul_mat_vecq.comp")
 
         old_iter_hoist = (
             "#if MMVQ_USE_HOIST\n"
             "    // Load and unpack the weight block once per row, then reuse it for all columns.\n"
+            "#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))\n"
+            "    const bool hoist_a = (NUM_COLS > 1u);\n"
+            "#else\n"
+            "    const bool hoist_a = true;\n"
+            "#endif\n"
             "    a_tile a_tiles[NUM_ROWS];\n"
-            "    uint ibi = first_row*p.ncols;\n"
-            "    [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
-            "        const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
-            "        ibi += p.ncols;\n"
-            "        a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);\n"
-            "    }\n"
-            "#endif"
-        )
-        new_iter_hoist = (
-            "#if MMVQ_USE_HOIST\n"
-            "    a_tile a_tiles[NUM_ROWS];\n"
-            "    if (MMVQ_ALLOW_HOIST != 0u) {\n"
-            "        // Load and unpack the weight block once per row, then reuse it for all columns.\n"
+            "    if (hoist_a) {\n"
             "        uint ibi = first_row*p.ncols;\n"
             "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
             "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
@@ -475,13 +500,40 @@ def _patch_mul_mat_vecq_comp(
             "    }\n"
             "#endif"
         )
-        assert old_iter_hoist in src, "Cannot locate iter hoist block in mul_mat_vecq.comp"
-        src = src.replace(old_iter_hoist, new_iter_hoist, 1)
+        new_iter_hoist = (
+            "#if MMVQ_USE_HOIST\n"
+            "    // Load and unpack the weight block once per row, then reuse it for all columns.\n"
+            "#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))\n"
+            "    const bool hoist_a = (NUM_COLS > 1u);\n"
+            "#else\n"
+            "    const bool hoist_a = true;\n"
+            "#endif\n"
+            "    a_tile a_tiles[NUM_ROWS];\n"
+            "    if (hoist_a && MMVQ_ALLOW_HOIST != 0u) {\n"
+            "        uint ibi = first_row*p.ncols;\n"
+            "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+            "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+            "            ibi += p.ncols;\n"
+            "            a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);\n"
+            "        }\n"
+            "    }\n"
+            "#endif"
+        )
+        src = _replace_exact(src, old_iter_hoist, new_iter_hoist, 1, "iter hoist block in mul_mat_vecq.comp")
 
         old_iter_dot = (
             "#if MMVQ_USE_HOIST\n"
-            "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
-            "            temp[j][n] += dot_a_tile(a_tiles[n]);\n"
+            "        if (hoist_a) {\n"
+            "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+            "                temp[j][n] += dot_a_tile(a_tiles[n]);\n"
+            "            }\n"
+            "        } else {\n"
+            "            uint ibi = first_row*p.ncols;\n"
+            "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+            "                const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+            "                ibi += p.ncols;\n"
+            "                temp[j][n] += dot_a_tile(load_a_tile(a_block_idx, b_qs_idx));\n"
+            "            }\n"
             "        }\n"
             "#else\n"
             "        uint ibi = first_row*p.ncols;\n"
@@ -494,7 +546,7 @@ def _patch_mul_mat_vecq_comp(
         )
         new_iter_dot = (
             "#if MMVQ_USE_HOIST\n"
-            "        if (MMVQ_ALLOW_HOIST != 0u) {\n"
+            "        if (hoist_a && MMVQ_ALLOW_HOIST != 0u) {\n"
             "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
             "                temp[j][n] += dot_a_tile(a_tiles[n]);\n"
             "            }\n"
@@ -503,7 +555,7 @@ def _patch_mul_mat_vecq_comp(
             "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
             "                const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
             "                ibi += p.ncols;\n"
-            "                temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);\n"
+            "                temp[j][n] += dot_a_tile(load_a_tile(a_block_idx, b_qs_idx));\n"
             "            }\n"
             "        }\n"
             "#else\n"
@@ -515,8 +567,7 @@ def _patch_mul_mat_vecq_comp(
             "        }\n"
             "#endif"
         )
-        assert old_iter_dot in src, "Cannot locate iter dot block in mul_mat_vecq.comp"
-        src = src.replace(old_iter_dot, new_iter_dot, 1)
+        src = _replace_exact(src, old_iter_dot, new_iter_dot, 1, "iter dot block in mul_mat_vecq.comp")
 
         old_loop = (
             "    while (num_iters >= 4) {\n"
@@ -585,8 +636,7 @@ def _patch_mul_mat_vecq_comp(
             "        }\n"
             "    }"
         )
-        assert old_loop in src, "Cannot locate K loop in mul_mat_vecq.comp"
-        src = src.replace(old_loop, new_loop, 1)
+        src = _replace_exact(src, old_loop, new_loop, 1, "K loop in mul_mat_vecq.comp")
 
         old_tail = (
             "#if MMVQ_USE_HOIST\n"
@@ -598,8 +648,7 @@ def _patch_mul_mat_vecq_comp(
             "        // Pass the known tail size to allow unrolling.\n"
             "        if (MMVQ_ALLOW_HOIST != 0u && NUM_ROWS == 2u) {"
         )
-        assert old_tail in src, "Cannot locate tail guard in mul_mat_vecq.comp"
-        src = src.replace(old_tail, new_tail, 1)
+        src = _replace_exact(src, old_tail, new_tail, 1, "tail guard in mul_mat_vecq.comp")
 
     return src
 
@@ -721,99 +770,134 @@ def _patch_intel_ggml_vulkan_cpp(
         ])
     lines.append("        }")
 
-    anchor = "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {"
-    assert anchor in src, "Cannot locate Intel coopmat tuning anchor in ggml-vulkan.cpp"
-    src = src.replace(anchor, "\n".join(lines) + "\n\n" + anchor, 1)
+    existing_warptile_re = re.compile(
+        r"        if \(device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled\(\)\) \{\n.*?\n        \}",
+        re.DOTALL,
+    )
+    warptile_block = "\n".join(lines)
+    if existing_warptile_re.search(src):
+        matches = list(existing_warptile_re.finditer(src))
+        _require_anchor(len(matches) == 1, f"Expected 1 existing Intel non-coopmat tuning block, found {len(matches)}")
+        src, n_rep = existing_warptile_re.subn(lambda _m: warptile_block, src)
+        _require_anchor(n_rep == 1, "Failed to update existing Intel non-coopmat tuning block in ggml-vulkan.cpp")
+    else:
+        anchor = "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {"
+        src = _replace_exact(src, anchor, warptile_block + "\n\n" + anchor, 1, "Intel coopmat tuning anchor in ggml-vulkan.cpp")
 
     if (mm_m_q4k is not None and mm_m_q4k[0].bk == 64) or (mm_s_q4k is not None and mm_s_q4k[0].bk == 64):
         # Clamp BK=64 -> 32 for non-bk64-safe LUT quants (block_k constraints) and keep align=64 for BK=64 quants.
-        old_hk_clamp = (
-            "            if (device->coopmat_support && ggml_vk_is_honeykrisp(device->driver_id) &&\n"
-            "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {"
-        )
-        new_hk_clamp = (
+        intel_bk64_guard = (
             "            if (device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled() &&\n"
-            "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {\n"
-            "                if (!ggml_vk_agx_bk64_safe(key.type_a)) {\n"
-            "                    tc.warptile[3] = 32;\n"
-            "                    tc.align = 32;\n"
-            "                } else {\n"
-            "                    tc.align = 64;\n"
-            "                }\n"
-            "            }\n"
-            "            if (device->coopmat_support && ggml_vk_is_honeykrisp(device->driver_id) &&\n"
             "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {"
         )
-        assert old_hk_clamp in src, "Cannot locate create_mm_pipelines BK=64 clamp anchor in ggml-vulkan.cpp"
-        src = src.replace(old_hk_clamp, new_hk_clamp, 1)
+        if intel_bk64_guard in src:
+            _require_anchor(
+                src.count(intel_bk64_guard) == 1 and "ggml_vk_agx_bk64_safe(key.type_a)" in src,
+                "Existing Intel BK=64 guard missing or duplicated",
+            )
+        else:
+            old_hk_clamp = None
+            for cand_clamp in (
+                "            if (device->coopmat_support && ggml_vk_is_apple_agx_tuned(device->driver_id) &&\n"
+                "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {",
+                "            if (device->coopmat_support && ggml_vk_is_honeykrisp(device->driver_id) &&\n"
+                "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {",
+            ):
+                if cand_clamp in src:
+                    old_hk_clamp = cand_clamp
+                    break
+            _require_anchor(old_hk_clamp is not None, "Cannot locate create_mm_pipelines BK=64 clamp anchor in ggml-vulkan.cpp")
+            new_hk_clamp = (
+                "            if (device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled() &&\n"
+                "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {\n"
+                "                if (!ggml_vk_agx_bk64_safe(key.type_a)) {\n"
+                "                    tc.warptile[3] = 32;\n"
+                "                    tc.align = 32;\n"
+                "                } else {\n"
+                "                    tc.align = 64;\n"
+                "                }\n"
+                "            }\n"
+                + str(old_hk_clamp)
+            )
+            src = _replace_exact(src, str(old_hk_clamp), new_hk_clamp, 1, "create_mm_pipelines BK=64 clamp anchor")
 
     if needs_roll:
-        old_spec = (
-            "    auto const &ggml_vk_mul_mm_spec = [&device, agx_pad0_sp](std::vector<uint32_t> spec, bool aligned) {\n"
-            "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
-            "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
-            "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
-            "            spec.push_back(0u);  // constantID=12: SHMEM_STRIDE_PAD = 0\n"
-            "            spec.push_back(1u);  // constantID=13: APPLY_SLM_A_RESHAPE = true\n"
-            "        } else if (agx_pad0_sp) {\n"
-            "            spec.push_back(0u);\n"
-            "            spec.push_back(0u);\n"
-            "        }\n"
-            "        return spec;\n"
-            "    };\n"
-            "\n"
-            "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp](std::vector<uint32_t> spec, bool aligned, uint32_t type) {\n"
-            "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
-            "        spec.push_back(type);               // constantID=12: MmTypeA\n"
-            "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
-            "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
-            "            spec.push_back(0u);  // constantID=13: SHMEM_STRIDE_PAD = 0\n"
-            "            spec.push_back(1u);  // constantID=14: APPLY_SLM_A_RESHAPE = true\n"
-            "        } else if (agx_pad0_sp) {\n"
-            "            spec.push_back(0u);\n"
-            "            spec.push_back(0u);\n"
-            "        }\n"
-            "        return spec;\n"
-            "    };"
+        intel_roll_decl = (
+            "    const bool intel_roll_scalar_k = device->vendor_id == VK_VENDOR_ID_INTEL && "
+            "!device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled();"
         )
-        new_spec = (
-            "    const bool intel_roll_scalar_k = device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled();\n"
-            "\n"
-            "    auto const &ggml_vk_mul_mm_spec = [&device, agx_pad0_sp, intel_roll_scalar_k](std::vector<uint32_t> spec, bool aligned) {\n"
-            "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
-            "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
-            "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
-            "            spec.push_back(0u);  // constantID=12: SHMEM_STRIDE_PAD = 0\n"
-            "            spec.push_back(1u);  // constantID=13: APPLY_SLM_A_RESHAPE = true\n"
-            "        } else if (agx_pad0_sp) {\n"
-            "            spec.push_back(0u);\n"
-            "            spec.push_back(0u);\n"
-            "        } else if (intel_roll_scalar_k) {\n"
-            "            if (spec.size() <= 14) spec.resize(15, 0u);\n"
-            "            spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true\n"
-            "        }\n"
-            "        return spec;\n"
-            "    };\n"
-            "\n"
-            "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp, intel_roll_scalar_k](std::vector<uint32_t> spec, bool aligned, uint32_t type) {\n"
-            "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
-            "        spec.push_back(type);               // constantID=12: MmTypeA\n"
-            "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
-            "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
-            "            spec.push_back(0u);  // constantID=13: SHMEM_STRIDE_PAD = 0\n"
-            "            spec.push_back(1u);  // constantID=14: APPLY_SLM_A_RESHAPE = true\n"
-            "        } else if (agx_pad0_sp) {\n"
-            "            spec.push_back(0u);\n"
-            "            spec.push_back(0u);\n"
-            "        } else if (intel_roll_scalar_k) {\n"
-            "            if (spec.size() <= 14) spec.resize(15, 0u);\n"
-            "            spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true\n"
-            "        }\n"
-            "        return spec;\n"
-            "    };"
-        )
-        assert old_spec in src, "Cannot locate ggml_vk_mul_mm_spec anchors in ggml-vulkan.cpp"
-        src = src.replace(old_spec, new_spec, 1)
+        if intel_roll_decl in src:
+            _require_anchor(
+                src.count(intel_roll_decl) == 1
+                and "spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true" in src
+                and "ROLL_SCALAR_K" in src,
+                "Existing intel_roll_scalar_k decl missing ROLL_SCALAR_K spec wiring in ggml-vulkan.cpp",
+            )
+        else:
+            old_spec = (
+                "    auto const &ggml_vk_mul_mm_spec = [&device, agx_pad0_sp](std::vector<uint32_t> spec, bool aligned) {\n"
+                "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
+                "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
+                "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
+                "            spec.push_back(0u);  // constantID=12: SHMEM_STRIDE_PAD = 0\n"
+                "            spec.push_back(1u);  // constantID=13: APPLY_SLM_A_RESHAPE = true\n"
+                "        } else if (agx_pad0_sp) {\n"
+                "            spec.push_back(0u);\n"
+                "            spec.push_back(0u);\n"
+                "        }\n"
+                "        return spec;\n"
+                "    };\n"
+                "\n"
+                "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp](std::vector<uint32_t> spec, bool aligned, uint32_t type) {\n"
+                "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
+                "        spec.push_back(type);               // constantID=12: MmTypeA\n"
+                "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
+                "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
+                "            spec.push_back(0u);  // constantID=13: SHMEM_STRIDE_PAD = 0\n"
+                "            spec.push_back(1u);  // constantID=14: APPLY_SLM_A_RESHAPE = true\n"
+                "        } else if (agx_pad0_sp) {\n"
+                "            spec.push_back(0u);\n"
+                "            spec.push_back(0u);\n"
+                "        }\n"
+                "        return spec;\n"
+                "    };"
+            )
+            new_spec = (
+                f"{intel_roll_decl}\n\n"
+                "    auto const &ggml_vk_mul_mm_spec = [&device, agx_pad0_sp, intel_roll_scalar_k](std::vector<uint32_t> spec, bool aligned) {\n"
+                "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
+                "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
+                "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
+                "            spec.push_back(0u);  // constantID=12: SHMEM_STRIDE_PAD = 0\n"
+                "            spec.push_back(1u);  // constantID=13: APPLY_SLM_A_RESHAPE = true\n"
+                "        } else if (agx_pad0_sp) {\n"
+                "            spec.push_back(0u);\n"
+                "            spec.push_back(0u);\n"
+                "        } else if (intel_roll_scalar_k) {\n"
+                "            if (spec.size() <= 14) spec.resize(15, 0u);\n"
+                "            spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true\n"
+                "        }\n"
+                "        return spec;\n"
+                "    };\n"
+                "\n"
+                "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp, intel_roll_scalar_k](std::vector<uint32_t> spec, bool aligned, uint32_t type) {\n"
+                "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
+                "        spec.push_back(type);               // constantID=12: MmTypeA\n"
+                "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
+                "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
+                "            spec.push_back(0u);  // constantID=13: SHMEM_STRIDE_PAD = 0\n"
+                "            spec.push_back(1u);  // constantID=14: APPLY_SLM_A_RESHAPE = true\n"
+                "        } else if (agx_pad0_sp) {\n"
+                "            spec.push_back(0u);\n"
+                "            spec.push_back(0u);\n"
+                "        } else if (intel_roll_scalar_k) {\n"
+                "            if (spec.size() <= 14) spec.resize(15, 0u);\n"
+                "            spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true\n"
+                "        }\n"
+                "        return spec;\n"
+                "    };"
+            )
+            src = _replace_exact(src, old_spec, new_spec, 1, "ggml_vk_mul_mm_spec anchors in ggml-vulkan.cpp")
 
     return src
 
@@ -827,6 +911,11 @@ def _patch_mul_mm_comp_intel(
         return mm_src
 
     src = mm_src
+    roll_decl = "layout(constant_id = 14) const bool ROLL_SCALAR_K = false;"
+    if roll_decl in src:
+        _require_anchor("if (ROLL_SCALAR_K) {" in src, "ROLL_SCALAR_K decl present without scalar branch in mul_mm.comp")
+        return src
+
     old_decls = (
         "#else\n"
         "const uint SHMEM_STRIDE_PAD = 1;\n"
@@ -840,8 +929,7 @@ def _patch_mul_mm_comp_intel(
         "layout(constant_id = 14) const bool ROLL_SCALAR_K = false;\n"
         "#endif"
     )
-    assert old_decls in src, "Cannot locate scalar decls in mul_mm.comp"
-    src = src.replace(old_decls, new_decls, 1)
+    src = _replace_exact(src, old_decls, new_decls, 1, "scalar decls in mul_mm.comp")
 
     old_loop = (
         "        [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {\n"
@@ -890,7 +978,7 @@ def _patch_mul_mm_comp_intel(
         "            }\n"
         "        }"
     )
-    assert old_loop in src, "Cannot locate scalar inner K loop in mul_mm.comp"
+    _require_anchor(old_loop in src, "Cannot locate scalar inner K loop in mul_mm.comp")
     src = src.replace(old_loop, new_loop, 1)
     return src
 

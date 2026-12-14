@@ -157,6 +157,12 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
 
     def test_glsl_emitter_ascii_and_roundtrip_mutation(self) -> None:
         import random
+        from tools.sandrune.evolve.glsl_emitter import find_glslc, find_spirv_dis, find_spirv_val
+
+        compiler_bin = find_glslc()
+        self.assertIsNotNone(compiler_bin)
+        self.assertIsNotNone(find_spirv_val(compiler_bin))
+        self.assertIsNotNone(find_spirv_dis(compiler_bin))
 
         rng = random.Random(7)
         tur = get_device_profile("nvidia_turing")
@@ -323,6 +329,7 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
         arch.abba_receipts[rk_q8]["random_search_control"]["completed"] = True
 
         with tempfile.TemporaryDirectory() as td:
+            import subprocess
             arch_p = Path(td) / "mock_arch.json"
             patch_p = Path(td) / "mock.patch"
             arch.save(arch_p)
@@ -342,6 +349,15 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
                 ptxt.index("+        dmmv_wg = DMMV_WG_SIZE_SUBGROUP;"),
                 ptxt.index("dmmv_wg = DMMV_WG_SIZE_LARGE;"),
             )
+            repo_root = Path(__file__).resolve().parents[3]
+            chk = subprocess.run(
+                ["git", "apply", "--check", str(patch_p)],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stderr)
 
     def test_export_patch_rejects_e2e_falsified_surrogate(self) -> None:
         from tools.sandrune.evolve.export_patch import (
@@ -454,19 +470,37 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
         self.assertEqual(intel.warp_size, 32)
         self.assertEqual(intel.max_regs_per_thread, 128)
 
-        # Stock Intel Gen9 baselines match exact Vulkan0 shmem (4352 B and 8704 B) and flag spill risk (>128 GRFs)
-        g_s = baseline_genome(intel, "mul_mm_scalar", "q4_K", 4096, 32, 4096)
-        g_m = baseline_genome(intel, "mul_mm_scalar", "q4_K", 4096, 64, 4096)
-        self.assertEqual(compute_exact_shmem_bytes(g_s, intel), 4352)
-        self.assertEqual(compute_exact_shmem_bytes(g_m, intel), 8704)
-        self.assertEqual(mul_mm_b_type(g_m, intel), "f32")
+        # Legacy pre-evolve Intel Gen9 32x32 / 64x64 tiles match historical shmem (4352 B and 8704 B) and flag spill risk (>128 GRFs)
+        legacy_s = KernelGenome(
+            op="mul_mm_scalar", quant_type="q4_K", device_profile="intel_uhd_gen9",
+            block_size=32, warp_size=32, bm=32, bn=32, bk=32,
+            wm=32, wn=32, wmiter=2, tm=2, tn=2, tk=1,
+            shmem_pad=1, b_row_major=0, stage_alias_buf_a=0, f16acc=1, aligned=1,
+        )
+        legacy_m = KernelGenome(
+            op="mul_mm_scalar", quant_type="q4_K", device_profile="intel_uhd_gen9",
+            block_size=128, warp_size=32, bm=64, bn=64, bk=32,
+            wm=32, wn=32, wmiter=2, tm=4, tn=2, tk=1,
+            shmem_pad=1, b_row_major=0, stage_alias_buf_a=0, f16acc=1, aligned=1,
+        )
+        self.assertEqual(compute_exact_shmem_bytes(legacy_s, intel), 4352)
+        self.assertEqual(compute_exact_shmem_bytes(legacy_m, intel), 8704)
+        self.assertEqual(mul_mm_b_type(legacy_m, intel), "f32")
 
-        vs = static_prefilter(g_s, intel, 4096, 32, 4096, compile_spirv=False, require_zero_spills=True)
-        vm = static_prefilter(g_m, intel, 4096, 64, 4096, compile_spirv=False, require_zero_spills=True)
+        vs = static_prefilter(legacy_s, intel, 4096, 32, 4096, compile_spirv=False, require_zero_spills=True)
+        vm = static_prefilter(legacy_m, intel, 4096, 64, 4096, compile_spirv=False, require_zero_spills=True)
         self.assertFalse(vs.passed)
         self.assertFalse(vm.passed)
         self.assertEqual(vs.stage_failed, "stage4_spills")
         self.assertEqual(vm.stage_failed, "stage4_spills")
+
+        # Synced origin/main Intel Gen9 baselines use zero-spill 128x32 / 128x64 tiles with k_loop_unroll=0
+        g_s = baseline_genome(intel, "mul_mm_scalar", "q4_K", 4096, 32, 4096)
+        g_m = baseline_genome(intel, "mul_mm_scalar", "q4_K", 4096, 64, 4096)
+        self.assertEqual((g_s.bm, g_s.bn, g_s.bk, g_s.k_loop_unroll), (128, 32, 32, 0))
+        self.assertEqual((g_m.bm, g_m.bn, g_m.bk, g_m.k_loop_unroll), (128, 64, 64, 0))
+        self.assertTrue(static_prefilter(g_s, intel, 4096, 32, 4096, compile_spirv=False, require_zero_spills=True).passed)
+        self.assertTrue(static_prefilter(g_m, intel, 4096, 64, 4096, compile_spirv=False, require_zero_spills=True).passed)
 
         # Lowered zero-spill 8-warp 64x64 candidate passes prefilter, glslc, and spirv-val cleanly
         low_reg = KernelGenome(
@@ -505,6 +539,8 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
     def test_intel_uhd_gen9_sg_slm_ai_export_and_anv_prof_parsing(self) -> None:
         import subprocess
         from tools.sandrune.evolve.export_patch import (
+            _patch_intel_ggml_vulkan_cpp,
+            _patch_mul_mm_comp_intel,
             export_intel_gen9_patch,
             exported_production_genome,
             get_verified_intel_gen9_winners,
@@ -549,12 +585,26 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
         self.assertIsNone(projected.swizzle_a)
         self.assertIsNone(projected.swizzle_b)
 
-        # Synthetic Intel Gen9 archive exports localized patch with ROLL_SCALAR_K, BK=64->32 clamp, and clean git apply
+        # Synthetic Intel Gen9 archive exports net-new distinct winners with ROLL_SCALAR_K, BK=64->32 clamp, and clean git apply
+        # First confirm repeating baseline_genome is rejected as non-novel
+        bal_alt = KernelGenome(
+            op="mul_mm_scalar", quant_type="q4_K", device_profile="intel_uhd_gen9",
+            block_size=256, warp_size=32, bm=128, bn=64, bk=64,
+            wm=32, wn=32, wmiter=1, tm=4, tn=2, tk=1,
+            shmem_pad=1, b_row_major=0, stage_alias_buf_a=0,
+            f16acc=1, aligned=1, k_loop_unroll=0, load_unroll=1,
+        )
+        small_alt = replace(
+            bal_alt, block_size=128, warp_size=16, bm=128, bn=32, bk=32, wm=32, wn=16, wmiter=2, tm=2, tn=2
+        )
+        self.assertTrue(static_prefilter(bal_alt, intel, 4096, 64, 4096, compile_spirv=False).passed)
+        self.assertTrue(static_prefilter(small_alt, intel, 4096, 32, 4096, compile_spirv=False).passed)
+
         arch = ConstrainedMapElitesArchive()
         for slot_q, m, n, k, w_g, spd in [
-            ("q4_K", 4096, 64, 4096, bal, 92.85),
-            ("q4_K", 4096, 32, 4096, replace(bal, block_size=128, warp_size=16, bm=128, bn=32, bk=32, wm=16, wn=32, tm=4, tn=2), 134.08),
-            ("f16", 4096, 64, 4096, replace(bal, quant_type="f16", bk=32), 83.39),
+            ("q4_K", 4096, 64, 4096, bal_alt, 92.85),
+            ("q4_K", 4096, 32, 4096, small_alt, 134.08),
+            ("f16", 4096, 64, 4096, replace(bal_alt, quant_type="f16", bk=32), 83.39),
         ]:
             rk = regime_key("intel_uhd_gen9", "mul_mm_scalar", slot_q, m, n, k)
             base_g = baseline_genome(intel, "mul_mm_scalar", slot_q, m, n, k)
@@ -570,19 +620,36 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
                 "map_elites_abba": {"ok": True, "speedup_pct": spd, "a_parity_ok": True, "b_parity_ok": True, "ab_parity_ok": True},
                 "random_search_control": {"completed": True, "abba_vs_baseline": {"speedup_pct": 10.0}},
             }
-        self.assertEqual(set(get_verified_intel_gen9_winners(arch).keys()), {"mm_m_q4k", "mm_s_q4k", "mm_m_f16"})
+        winners_map = get_verified_intel_gen9_winners(arch)
+        self.assertEqual(set(winners_map.keys()), {"mm_m_q4k", "mm_s_q4k", "mm_m_f16"})
+
+        from tools.sandrune.evolve.export_patch import select_intel_gen9_winner
+        base_arch = ConstrainedMapElitesArchive()
+        rk_same = regime_key("intel_uhd_gen9", "mul_mm_scalar", "q4_K", 4096, 64, 4096)
+        base_same = baseline_genome(intel, "mul_mm_scalar", "q4_K", 4096, 64, 4096)
+        base_arch.abba_receipts[rk_same] = {
+            "map_elites_best": {"genome": base_same.to_dict()},
+            "map_elites_abba": {"ok": True, "speedup_pct": 25.0, "a_parity_ok": True, "b_parity_ok": True, "ab_parity_ok": True},
+            "random_search_control": {"completed": True, "abba_vs_baseline": {"speedup_pct": 10.0}},
+        }
+        self.assertIsNone(select_intel_gen9_winner(base_arch, "mul_mm_scalar", "q4_K", 4096, 64, 4096))
+        intel_guard = "device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled()"
         with tempfile.TemporaryDirectory() as td:
             arch_path = Path(td) / "archive.json"
             arch.save(arch_path)
             out_patch = Path(td) / "intel_test.patch"
             res_patch = export_intel_gen9_patch(archive_path=arch_path, out_patch=out_patch)
             patch_txt = res_patch.read_text(encoding="utf-8")
-            intel_guard = "device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled()"
-            self.assertEqual(patch_txt.count(intel_guard), 3)
-            self.assertIn("ROLL_SCALAR_K", patch_txt)
-            self.assertIn("ggml_vk_agx_bk64_safe(key.type_a)", patch_txt)
+            self.assertIn(intel_guard, patch_txt)
             self.assertIn("s_align          = 32;", patch_txt)
+            self.assertIn("+            // Small tile (ABBA +134.08% on Intel UHD 630):", patch_txt)
             repo_root = Path(__file__).resolve().parents[3]
+            live_cpp = (repo_root / "ggml" / "src" / "ggml-vulkan" / "ggml-vulkan.cpp").read_text(encoding="utf-8")
+            live_mm = (repo_root / "ggml" / "src" / "ggml-vulkan" / "vulkan-shaders" / "mul_mm.comp").read_text(encoding="utf-8")
+            self.assertEqual(live_cpp.count(intel_guard), 3)
+            self.assertIn("ggml_vk_agx_bk64_safe(key.type_a)", live_cpp)
+            self.assertIn("ROLL_SCALAR_K", live_cpp)
+            self.assertIn("ROLL_SCALAR_K", live_mm)
             chk = subprocess.run(
                 ["git", "apply", "--check", str(out_patch)],
                 cwd=str(repo_root),
@@ -591,6 +658,87 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        # Fresh unpatched tree test: all 3 Intel Gen9 guards + ROLL_SCALAR_K are emitted cleanly
+        unpatched_cpp = (
+            "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {\n"
+            "        }\n"
+            "    auto const &ggml_vk_mul_mm_spec = [&device, agx_pad0_sp](std::vector<uint32_t> spec, bool aligned) {\n"
+            "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
+            "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
+            "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
+            "            spec.push_back(0u);  // constantID=12: SHMEM_STRIDE_PAD = 0\n"
+            "            spec.push_back(1u);  // constantID=13: APPLY_SLM_A_RESHAPE = true\n"
+            "        } else if (agx_pad0_sp) {\n"
+            "            spec.push_back(0u);\n"
+            "            spec.push_back(0u);\n"
+            "        }\n"
+            "        return spec;\n"
+            "    };\n"
+            "\n"
+            "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp](std::vector<uint32_t> spec, bool aligned, uint32_t type) {\n"
+            "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
+            "        spec.push_back(type);               // constantID=12: MmTypeA\n"
+            "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
+            "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
+            "            spec.push_back(0u);  // constantID=13: SHMEM_STRIDE_PAD = 0\n"
+            "            spec.push_back(1u);  // constantID=14: APPLY_SLM_A_RESHAPE = true\n"
+            "        } else if (agx_pad0_sp) {\n"
+            "            spec.push_back(0u);\n"
+            "            spec.push_back(0u);\n"
+            "        }\n"
+            "        return spec;\n"
+            "    };\n"
+            "            if (device->coopmat_support && ggml_vk_is_apple_agx_tuned(device->driver_id) &&\n"
+            "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {\n"
+            "            }\n"
+        )
+        patched_cpp = _patch_intel_ggml_vulkan_cpp(unpatched_cpp, winners_map)
+        self.assertEqual(patched_cpp.count(intel_guard), 3)
+        self.assertIn("ggml_vk_agx_bk64_safe(key.type_a)", patched_cpp)
+        self.assertIn("ROLL_SCALAR_K", patched_cpp)
+        unpatched_mm = (
+            "#else\n"
+            "const uint SHMEM_STRIDE_PAD = 1;\n"
+            "const bool APPLY_SLM_A_RESHAPE = false;\n"
+            "#endif\n"
+            "        [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {\n"
+            "            // Load from shared into cache\n"
+            "            [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {\n"
+            "                [[unroll]] for (uint j = 0; j < TM; j++) {\n"
+            "                #if defined(DATA_A_F32) || defined(DATA_A_F16)\n"
+            "                    cache_a[wsir * TM + j].xy = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i    ];\n"
+            "                    cache_a[wsir * TM + j].zw = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i + 1];\n"
+            "                #else\n"
+            "                    cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];\n"
+            "                #endif\n"
+            "                }\n"
+            "            }\n"
+            "\n"
+            "            [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {\n"
+            "                [[unroll]] for (uint cc = 0; cc < TN; cc++) {\n"
+            "                #if defined(DATA_A_F32) || defined(DATA_A_F16)\n"
+            "                    cache_b.xy = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i    ];\n"
+            "                    cache_b.zw = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i + 1];\n"
+            "                #else\n"
+            "                    cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];\n"
+            "                #endif\n"
+            "\n"
+            "                    [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {\n"
+            "                        [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {\n"
+            "                            // [WNITER][TN][WMITER][TM / 2] -> [wsic][cc][wsir][cr]\n"
+            "                            const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;\n"
+            "                            sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2 * cr], cache_a[wsir * TM + 2 * cr + 1], cache_b, sums[sums_idx]);\n"
+            "                        }\n"
+            "                    }\n"
+            "                }\n"
+            "            }\n"
+            "\n"
+            "        }\n"
+        )
+        patched_mm = _patch_mul_mm_comp_intel(unpatched_mm, winners_map)
+        self.assertIn("layout(constant_id = 14) const bool ROLL_SCALAR_K = false;", patched_mm)
+        self.assertIn("if (ROLL_SCALAR_K) {", patched_mm)
 
         # Build provenance hash invalidates --skip-build if either the patch OR an included Vulkan shader changes
         with tempfile.TemporaryDirectory() as td:
@@ -635,6 +783,186 @@ ggml_vulkan: pipeline stats for matmul_quant_f32_f16acc_aligned_1:
         self.assertEqual(p0["spill_count"], 75)
         self.assertEqual(p0["fill_count"], 159)
         self.assertEqual(p0["dispatch_width"], 8)
+
+    def test_mutation_observability_and_cache_provenance(self) -> None:
+        import hashlib
+        from tools.sandrune.evolve.glsl_emitter import (
+            compute_transitive_includes_sha256,
+            emit_glsl_source,
+        )
+        from tools.sandrune.evolve.hardware_eval import (
+            parse_abba_result_json,
+            parse_eval_result_json,
+        )
+
+        tur = get_device_profile("nvidia_turing")
+        intel = get_device_profile("intel_uhd_gen9")
+
+        with tempfile.TemporaryDirectory() as td:
+            out_d = Path(td)
+
+            # 1. Q8_0 MMVQ use_hoist=1 vs use_hoist=0 changes both GLSL source and compiled SPIR-V
+            q8_base = baseline_genome(tur, "mul_mat_vecq", "q8_0", 4096, 1, 14336)
+            q8_hoist = replace(q8_base, use_hoist=1, origin="mutated")
+            src_h0, _, _, _ = emit_glsl_source(q8_base, tur)
+            src_h1, _, _, _ = emit_glsl_source(q8_hoist, tur)
+            self.assertNotEqual(src_h0, src_h1)
+            self.assertIn("#define MMVQ_USE_HOIST 1", src_h1)
+            self.assertNotIn("#define MMVQ_USE_HOIST 0", src_h1)
+            self.assertEqual(src_h1.count("#define MMVQ_USE_HOIST "), 1)
+            em_h0 = emit_and_compile(q8_base, tur, out_dir=out_d)
+            em_h1 = emit_and_compile(q8_hoist, tur, out_dir=out_d)
+            self.assertTrue(em_h0.spirv_valid and em_h1.spirv_valid)
+            sha_h0 = hashlib.sha256(em_h0.spv_path.read_bytes()).hexdigest()
+            sha_h1 = hashlib.sha256(em_h1.spv_path.read_bytes()).hexdigest()
+            self.assertNotEqual(sha_h0, sha_h1)
+
+            # 2. load_unroll=0 updates BOTH dense and ID B-load loops and changes SPIR-V
+            sc_base = replace(
+                baseline_genome(intel, "mul_mm_scalar", "q4_K", 4096, 64, 4096),
+                k_loop_unroll=1,
+                load_unroll=1,
+                origin="mutated",
+            )
+            sc_no_lu = replace(sc_base, load_unroll=0)
+            src_lu1, _, _, _ = emit_glsl_source(sc_base, intel)
+            src_lu0, _, _, _ = emit_glsl_source(sc_no_lu, intel)
+            self.assertNotEqual(src_lu1, src_lu0)
+            self.assertEqual(src_lu0.count("[[unroll]] for (uint l = 0; l < BN; l += loadstride_b)"), 0)
+            self.assertEqual(src_lu0.count("[[dont_unroll]] for (uint l = 0; l < BN; l += loadstride_b)"), 2)
+            em_lu1 = emit_and_compile(sc_base, intel, out_dir=out_d)
+            em_lu0 = emit_and_compile(sc_no_lu, intel, out_dir=out_d)
+            self.assertTrue(em_lu1.spirv_valid and em_lu0.spirv_valid)
+            self.assertNotEqual(
+                hashlib.sha256(em_lu1.spv_path.read_bytes()).hexdigest(),
+                hashlib.sha256(em_lu0.spv_path.read_bytes()).hexdigest(),
+            )
+
+            # 3. Scalar swizzles rewrite BOTH ROLL_SCALAR_K branches and change compiled SPIR-V
+            swz_both = replace(
+                sc_base,
+                bm=64, bn=64, bk=32, wm=16, wn=32, wmiter=1, tm=4, tn=2, shmem_pad=0,
+                swizzle_a=CuTeSwizzle(3, 0, 1, 6, 4),
+                swizzle_b=CuTeSwizzle(3, 0, 1, 6, 4),
+            )
+            noswz_same = replace(swz_both, swizzle_a=None, swizzle_b=None)
+            src_swz, _, _, _ = emit_glsl_source(swz_both, intel)
+            self.assertNotIn(
+                "cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];",
+                src_swz,
+            )
+            self.assertNotIn(
+                "cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];",
+                src_swz,
+            )
+            self.assertNotIn(
+                "cache_a[wsir * TM + j].xy = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i",
+                src_swz,
+            )
+            self.assertNotIn(
+                "cache_b.xy = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i",
+                src_swz,
+            )
+            em_noswz = emit_and_compile(noswz_same, intel, out_dir=out_d)
+            em_swz = emit_and_compile(swz_both, intel, out_dir=out_d)
+            self.assertTrue(em_noswz.spirv_valid and em_swz.spirv_valid)
+            self.assertNotEqual(
+                hashlib.sha256(em_noswz.spv_path.read_bytes()).hexdigest(),
+                hashlib.sha256(em_swz.spv_path.read_bytes()).hexdigest(),
+            )
+
+            # 4. Retired use_uvec4_q4k_a=1 fails closed
+            retired = replace(sc_base, use_uvec4_q4k_a=1)
+            self.assertFalse(static_prefilter(retired, intel, compile_spirv=False).passed)
+            with self.assertRaises(ValueError):
+                emit_glsl_source(retired, intel)
+
+            # 5. Transitive #include edit invalidates SPIR-V cache key & compiled binary
+            inc_dir = out_d / "shaders"
+            inc_dir.mkdir(parents=True, exist_ok=True)
+            (inc_dir / "helper_a.glsl").write_text('#include "helper_b.glsl"\n', encoding="utf-8")
+            (inc_dir / "helper_b.glsl").write_text("const uint INC_VAL = 1u;\n", encoding="utf-8")
+            (inc_dir / "mul_mat_vec.comp").write_text(
+                '#version 450\n'
+                'layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;\n'
+                '#include "helper_a.glsl"\n'
+                'layout(std430, binding = 0) buffer Out { uint out_v[]; };\n'
+                'void main() { out_v[0] = INC_VAL; }\n',
+                encoding="utf-8",
+            )
+            toy_g = replace(baseline_genome(intel, "mul_mat_vec_fp", "f32", 128, 1, 128))
+            h_before = compute_transitive_includes_sha256(
+                (inc_dir / "mul_mat_vec.comp").read_text(encoding="utf-8"),
+                include_dir=inc_dir,
+            )
+            em_inc1 = emit_and_compile(toy_g, intel, out_dir=out_d / "c1", include_dir=inc_dir)
+            (inc_dir / "helper_b.glsl").write_text("const uint INC_VAL = 2u;\n", encoding="utf-8")
+            h_after = compute_transitive_includes_sha256(
+                (inc_dir / "mul_mat_vec.comp").read_text(encoding="utf-8"),
+                include_dir=inc_dir,
+            )
+            em_inc2 = emit_and_compile(toy_g, intel, out_dir=out_d / "c1", include_dir=inc_dir)
+            self.assertNotEqual(h_before, h_after)
+            self.assertTrue(em_inc1.spirv_valid and em_inc2.spirv_valid)
+            self.assertNotEqual(em_inc1.spv_path, em_inc2.spv_path)
+            self.assertNotEqual(
+                hashlib.sha256(em_inc1.spv_path.read_bytes()).hexdigest(),
+                hashlib.sha256(em_inc2.spv_path.read_bytes()).hexdigest(),
+            )
+
+            # 6. Absent hardware counters remain None (unknown), NEVER coerced to 0
+            ev_missing = parse_eval_result_json(
+                {
+                    "parity_ok": True,
+                    "nmse": 0.0,
+                    "max_abs": 0.0,
+                    "max_rel": 0.0,
+                    "nan_inf": 0,
+                    "shmem_bytes": 1024,
+                    "median_us": 100.0,
+                    "gflops": 100.0,
+                    "samples_us": [100.0],
+                },
+                est_mib=10.0,
+            )
+            self.assertIsNone(ev_missing.reg_count)
+            self.assertIsNone(ev_missing.spill_count)
+            self.assertIsNone(ev_missing.stack_bytes)
+            self.assertIsNone(ev_missing.dispatch_width)
+            ab_missing = parse_abba_result_json(
+                {
+                    "ab_parity_ok": True,
+                    "max_ab_diff": 0.0,
+                    "speedup_pct": 12.0,
+                    "samples_a_us": [112.0],
+                    "samples_b_us": [100.0],
+                    "a": {"parity_ok": True, "nmse": 0.0, "shmem_bytes": 1024, "median_us": 112.0, "gflops": 90.0},
+                    "b": {"parity_ok": True, "nmse": 0.0, "shmem_bytes": 1024, "median_us": 100.0, "gflops": 100.0},
+                },
+                est_mib=10.0,
+            )
+            self.assertIsNone(ab_missing.a_reg_count)
+            self.assertIsNone(ab_missing.b_reg_count)
+            self.assertIsNone(ab_missing.a_spill_count)
+            self.assertIsNone(ab_missing.b_spill_count)
+            self.assertIsNone(ab_missing.a_stack_bytes)
+            self.assertIsNone(ab_missing.b_dispatch_width)
+            with self.assertRaises(ValueError):
+                parse_eval_result_json(
+                    {
+                        "parity_ok": True,
+                        "nmse": 0.0,
+                        "max_abs": 0.0,
+                        "max_rel": 0.0,
+                        "nan_inf": 0,
+                        "shmem_bytes": 1024,
+                        "median_us": 100.0,
+                        "gflops": 100.0,
+                        "samples_us": [100.0],
+                        "spill_count": False,
+                    },
+                    est_mib=10.0,
+                )
 
 
 if __name__ == "__main__":

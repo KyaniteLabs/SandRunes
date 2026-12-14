@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import os
 import re
@@ -9,7 +10,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .device_profiles import DeviceProfile, get_device_profile
 from .kernel_space import KernelGenome
@@ -18,9 +19,162 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 SHADERS_DIR = REPO_ROOT / "ggml" / "src" / "ggml-vulkan" / "vulkan-shaders"
 BUILD_CACHE_DIR = Path("/tmp/sandrune-evolve-shaders")
 
-GLSLC_BIN = shutil.which("glslc") or "/usr/bin/glslc"
-SPIRV_VAL_BIN = shutil.which("spirv-val") or "/usr/bin/spirv-val"
-SPIRV_DIS_BIN = shutil.which("spirv-dis") or "/usr/bin/spirv-dis"
+_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
+_COMPILER_VERSION_CACHE: Dict[Tuple[str, int, int], str] = {}
+
+
+def _is_executable_file(path: Optional[str]) -> Optional[str]:
+    if not path:
+        return None
+    cand = os.path.expanduser(path)
+    if os.path.isfile(cand) and os.access(cand, os.X_OK):
+        return cand
+    return None
+
+
+def find_glslc() -> Optional[str]:
+    """Discover a working GLSL-to-SPIR-V compiler (`glslc` preferred, `glslangValidator` fallback)."""
+    candidates: List[Optional[str]] = [
+        os.environ.get("SANDRUNE_GLSLC"),
+        shutil.which("glslc"),
+    ]
+    candidates.extend(sorted(glob.glob("/opt/cs-vulkan-toolchain-*/bin/glslc"), reverse=True))
+    candidates.extend([
+        "/usr/local/bin/glslc",
+        "/usr/bin/glslc",
+        str(Path.home() / ".local" / "bin" / "glslc"),
+        os.environ.get("SANDRUNE_GLSLANG"),
+        shutil.which("glslangValidator"),
+    ])
+    candidates.extend(sorted(glob.glob("/opt/cs-vulkan-toolchain-*/bin/glslangValidator"), reverse=True))
+    candidates.extend([
+        "/usr/local/bin/glslangValidator",
+        "/usr/bin/glslangValidator",
+        str(Path.home() / ".local" / "bin" / "glslangValidator"),
+    ])
+    for cand in candidates:
+        ok = _is_executable_file(cand)
+        if ok is not None:
+            return ok
+    return None
+
+
+def _find_spirv_tool(env_var: str, tool_name: str, glslc_path: Optional[str] = None) -> Optional[str]:
+    candidates: List[Optional[str]] = [
+        os.environ.get(env_var),
+        shutil.which(tool_name),
+    ]
+    if glslc_path:
+        gpath = Path(os.path.expanduser(glslc_path))
+        candidates.append(str(gpath.parent / tool_name))
+        try:
+            candidates.append(str(gpath.resolve().parent / tool_name))
+        except OSError:
+            pass
+    candidates.extend(sorted(glob.glob(f"/opt/cs-vulkan-toolchain-*/bin/{tool_name}"), reverse=True))
+    candidates.extend([
+        f"/usr/local/bin/{tool_name}",
+        f"/usr/bin/{tool_name}",
+        str(Path.home() / ".local" / "bin" / tool_name),
+    ])
+    for cand in candidates:
+        ok = _is_executable_file(cand)
+        if ok is not None:
+            return ok
+    return None
+
+
+def find_spirv_val(glslc_path: Optional[str] = None) -> Optional[str]:
+    """Discover `spirv-val`, preferring explicit overrides and siblings of `glslc`."""
+    return _find_spirv_tool("SANDRUNE_SPIRV_VAL", "spirv-val", glslc_path=glslc_path)
+
+
+def find_spirv_dis(glslc_path: Optional[str] = None) -> Optional[str]:
+    """Discover `spirv-dis`, preferring explicit overrides and siblings of `glslc`."""
+    return _find_spirv_tool("SANDRUNE_SPIRV_DIS", "spirv-dis", glslc_path=glslc_path)
+
+
+def _require_anchor(cond: bool, msg: str) -> None:
+    if not cond:
+        raise RuntimeError(msg)
+
+
+def _replace_exact(src: str, old: str, new: str, expected_count: int, label: str) -> str:
+    actual = src.count(old)
+    if actual != expected_count:
+        raise RuntimeError(
+            f"Expected {expected_count} match(es) for {label}, found {actual}"
+        )
+    return src.replace(old, new)
+
+
+def _subn_exact(
+    pattern: re.Pattern[str],
+    repl: Any,
+    src: str,
+    expected_count: int,
+    label: str,
+) -> str:
+    out, actual = pattern.subn(repl, src)
+    if actual != expected_count:
+        raise RuntimeError(
+            f"Expected {expected_count} regex match(es) for {label}, found {actual}"
+        )
+    return out
+
+
+def compiler_version_fingerprint(compiler_bin: str) -> str:
+    """Return deterministic fingerprint capturing resolved compiler binary version, size, and mtime."""
+    resolved = str(Path(os.path.expanduser(compiler_bin)).resolve())
+    st = os.stat(resolved)
+    cache_k = (resolved, int(st.st_mtime_ns), int(st.st_size))
+    cached = _COMPILER_VERSION_CACHE.get(cache_k)
+    if cached is not None:
+        return cached
+    res = subprocess.run([resolved, "--version"], text=True, capture_output=True)
+    blob = f"rc={res.returncode}|{res.stdout.strip()}|{res.stderr.strip()}|size={st.st_size}|mtime={st.st_mtime_ns}"
+    digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+    _COMPILER_VERSION_CACHE[cache_k] = digest
+    return digest
+
+
+def compute_transitive_includes_sha256(
+    glsl_src: str,
+    include_dir: Path = SHADERS_DIR,
+) -> str:
+    """Hash all transitively `#include`d local GLSL headers so edits never hit stale SPIR-V cache."""
+    seen: Dict[str, bytes] = {}
+    queue: List[str] = list(_INCLUDE_RE.findall(glsl_src))
+    visited: set[str] = set()
+    while queue:
+        rel = queue.pop(0)
+        if rel in visited:
+            continue
+        visited.add(rel)
+        inc_path = (include_dir / rel).resolve()
+        if not inc_path.is_file():
+            raise FileNotFoundError(f"Included GLSL header not found: {inc_path}")
+        raw = inc_path.read_bytes()
+        seen[rel] = raw
+        try:
+            inc_txt = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            inc_txt = ""
+        for nested in _INCLUDE_RE.findall(inc_txt):
+            if nested not in visited:
+                queue.append(nested)
+    h = hashlib.sha256()
+    for rel in sorted(seen):
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(hashlib.sha256(seen[rel]).hexdigest().encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()[:16]
+
+
+GLSLC_BIN = find_glslc() or "glslc"
+SPIRV_VAL_BIN = find_spirv_val(GLSLC_BIN) or "spirv-val"
+SPIRV_DIS_BIN = find_spirv_dis(GLSLC_BIN) or "spirv-dis"
 
 GGML_TYPE_IDS: Dict[str, int] = {
     "f32": 0,
@@ -172,18 +326,26 @@ def _build_mul_mm_defines(genome: KernelGenome, profile: DeviceProfile) -> Tuple
     return defs, (genome.quant_type not in ("f16", "f32", "iq4_xs", "iq4_nl", "mxfp4"))
 
 
-def _emit_evolved_mul_mm_glsl(genome: KernelGenome, profile: DeviceProfile) -> str:
+def _emit_evolved_mul_mm_glsl(
+    genome: KernelGenome,
+    profile: DeviceProfile,
+    include_dir: Path = SHADERS_DIR,
+) -> str:
     """
     Create a self-contained evolved mul_mm.comp source delegating to Sandrune's exact
     mul_mm.comp / mul_mm_funcs.glsl while optionally patching:
       - GF(2) swizzle on buf_a and buf_b / buf_b_rm
       - COOPMAT_STAGE_ALIAS_BUF_A on non-AGX targets when requested
       - B row-major vs column-major toggle
-      - Optional unroll hints & Q4_K fast header decode
+      - Optional unroll hints (explicitly scoped across dense + ID paths)
     When genome.origin == 'baseline_sandrune_v06' and no swizzle/alias/unroll mutation is active,
     returns unmodified Sandrune mul_mm.comp verbatim!
     """
-    orig_mm = (SHADERS_DIR / "mul_mm.comp").read_text(encoding="utf-8")
+    if genome.use_uvec4_q4k_a != 0:
+        raise ValueError(
+            "use_uvec4_q4k_a is retired: mainline mul_mm_funcs.glsl already implements 8-weight uvec4 Q4_K loading with src_col"
+        )
+    orig_mm = (include_dir / "mul_mm.comp").read_text(encoding="utf-8")
     expected_pad = genome.shmem_pad if genome.op == "mul_mm_cm1" else 1
     expected_alias = (1 if (genome.f16acc == 1 and genome.quant_type != "bf16") else 0) if genome.op == "mul_mm_cm1" else 0
     expected_b_rm = 1 if genome.op == "mul_mm_cm1" else 0
@@ -201,7 +363,7 @@ def _emit_evolved_mul_mm_glsl(genome: KernelGenome, profile: DeviceProfile) -> s
     if is_pure_baseline:
         return orig_mm
 
-    orig_funcs = (SHADERS_DIR / "mul_mm_funcs.glsl").read_text(encoding="utf-8")
+    orig_funcs = (include_dir / "mul_mm_funcs.glsl").read_text(encoding="utf-8")
 
     # Patch mul_mm_funcs.glsl inline so original repo files remain 100% untouched.
     funcs_src = orig_funcs
@@ -230,8 +392,7 @@ def _emit_evolved_mul_mm_glsl(genome: KernelGenome, profile: DeviceProfile) -> s
             "    return m * SHMEM_STRIDE + skp;\n"
             "}"
         )
-        assert old_fn in funcs_src, "Could not locate a_shmem_index in mul_mm_funcs.glsl"
-        funcs_src = funcs_src.replace(old_fn, new_fn, 1)
+        funcs_src = _replace_exact(funcs_src, old_fn, new_fn, 1, "a_shmem_index in mul_mm_funcs.glsl")
 
     if genome.swizzle_b is not None and genome.swizzle_b.b_bits > 0:
         if genome.b_row_major and genome.op == "mul_mm_cm1":
@@ -283,155 +444,174 @@ def _emit_evolved_mul_mm_glsl(genome: KernelGenome, profile: DeviceProfile) -> s
                 "#endif\n"
                 "}"
             )
-        assert old_sb in funcs_src, "Could not locate store_b in mul_mm_funcs.glsl"
-        funcs_src = funcs_src.replace(old_sb, new_sb, 1)
+        funcs_src = _replace_exact(funcs_src, old_sb, new_sb, 1, "store_b in mul_mm_funcs.glsl")
 
     mm_src = orig_mm
 
     # Optional COOPMAT_STAGE_ALIAS_BUF_A override (disabled by default in mul_mm.comp unless ACC_TYPE_MAX & FLOAT16)
     if genome.stage_alias_buf_a == 0:
-        mm_src = mm_src.replace(
+        mm_src = _replace_exact(
+            mm_src,
             "#if defined(COOPMAT) && defined(ACC_TYPE_MAX) && defined(FLOAT16) && !defined(DATA_A_BF16)",
             "#if 0",
             1,
+            "COOPMAT_STAGE_ALIAS_BUF_A guard in mul_mm.comp",
         )
 
     # Optional B row-major override
     if genome.b_row_major == 0:
-        mm_src = mm_src.replace("#if defined(COOPMAT) && defined(FLOAT16)\n#define COOPMAT_B_ROW_MAJOR 1", "#if 0\n#define COOPMAT_B_ROW_MAJOR 1", 1)
+        mm_src = _replace_exact(
+            mm_src,
+            "#if defined(COOPMAT) && defined(FLOAT16)\n#define COOPMAT_B_ROW_MAJOR 1",
+            "#if 0\n#define COOPMAT_B_ROW_MAJOR 1",
+            1,
+            "COOPMAT_B_ROW_MAJOR guard in mul_mm.comp",
+        )
 
     # Scalar path uses compile-time const SHMEM_STRIDE_PAD = 1; allow evolution over 0, 1, 2, 4.
     if genome.op != "mul_mm_cm1" and genome.shmem_pad != 1:
-        old_scalar_pad = "#else\nconst uint SHMEM_STRIDE_PAD = 1;\nconst bool APPLY_SLM_A_RESHAPE = false;\n#endif"
-        new_scalar_pad = f"#else\nconst uint SHMEM_STRIDE_PAD = {int(genome.shmem_pad)}u;\nconst bool APPLY_SLM_A_RESHAPE = false;\n#endif"
-        assert old_scalar_pad in mm_src, "Cannot locate scalar SHMEM_STRIDE_PAD in mul_mm.comp"
-        mm_src = mm_src.replace(old_scalar_pad, new_scalar_pad, 1)
+        old_scalar_pad = "#else\nconst uint SHMEM_STRIDE_PAD = 1;\nconst bool APPLY_SLM_A_RESHAPE = false;"
+        new_scalar_pad = f"#else\nconst uint SHMEM_STRIDE_PAD = {int(genome.shmem_pad)}u;\nconst bool APPLY_SLM_A_RESHAPE = false;"
+        mm_src = _replace_exact(mm_src, old_scalar_pad, new_scalar_pad, 1, "scalar SHMEM_STRIDE_PAD in mul_mm.comp")
 
-    # Apply swizzle on reads in mul_mm.comp
+    # Apply swizzle on reads in mul_mm.comp (both ROLL_SCALAR_K branches for scalar path)
     if genome.swizzle_b is not None and genome.swizzle_b.b_bits > 0:
         if genome.b_row_major and genome.op == "mul_mm_cm1":
             old_cb = "coopMatLoad(cache_b_col[cm_col], buf_b_rm, i * B_RM_STRIDE + warp_c * WN + cm_col * TN, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);"
             col_expr = genome.swizzle_b.to_glsl_col_expr("i", "(warp_c * WN + cm_col * TN)")
             new_cb = f"coopMatLoad(cache_b_col[cm_col], buf_b_rm, i * B_RM_STRIDE + {col_expr}, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);"
-            assert old_cb in mm_src
-            mm_src = mm_src.replace(old_cb, new_cb, 1)
+            mm_src = _replace_exact(mm_src, old_cb, new_cb, 1, "coopMatLoad cache_b_col in mul_mm.comp")
         elif not genome.b_row_major and genome.op != "mul_mm_cm1":
             b_row = "(warp_c * WN + wsic * WSUBN + tiwc * TN + cc)"
-            old_sc_b_fp = (
-                "                    cache_b.xy = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i    ];\n"
-                "                    cache_b.zw = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i + 1];"
-            )
             col_b_0 = genome.swizzle_b.to_glsl_col_expr(b_row, "(2u * i)")
             col_b_1 = genome.swizzle_b.to_glsl_col_expr(b_row, "(2u * i + 1u)")
-            new_sc_b_fp = (
-                f"                    cache_b.xy = buf_b[{b_row} * SHMEM_STRIDE + {col_b_0}];\n"
-                f"                    cache_b.zw = buf_b[{b_row} * SHMEM_STRIDE + {col_b_1}];"
+            pat_sc_b_fp = re.compile(
+                r"^([ \t]*)cache_b\.xy = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ 2 \* i\s*\];\n"
+                r"\1cache_b\.zw = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ 2 \* i \+ 1\];",
+                re.MULTILINE,
             )
-            assert old_sc_b_fp in mm_src, "Could not locate scalar FP cache_b load in mul_mm.comp"
-            mm_src = mm_src.replace(old_sc_b_fp, new_sc_b_fp, 1)
+            mm_src = _subn_exact(
+                pat_sc_b_fp,
+                lambda m: (
+                    f"{m.group(1)}cache_b.xy = buf_b[{b_row} * SHMEM_STRIDE + {col_b_0}];\n"
+                    f"{m.group(1)}cache_b.zw = buf_b[{b_row} * SHMEM_STRIDE + {col_b_1}];"
+                ),
+                mm_src,
+                2,
+                "scalar FP cache_b load (both ROLL_SCALAR_K branches) in mul_mm.comp",
+            )
 
-            old_sc_b = "cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];"
             col_expr = genome.swizzle_b.to_glsl_col_expr(b_row, "i")
-            new_sc_b = f"cache_b = buf_b[{b_row} * SHMEM_STRIDE + {col_expr}];"
-            assert old_sc_b in mm_src, "Could not locate scalar quant cache_b load in mul_mm.comp"
-            mm_src = mm_src.replace(old_sc_b, new_sc_b, 1)
+            pat_sc_b = re.compile(
+                r"^([ \t]*)cache_b = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ i\];",
+                re.MULTILINE,
+            )
+            mm_src = _subn_exact(
+                pat_sc_b,
+                lambda m: f"{m.group(1)}cache_b = buf_b[{b_row} * SHMEM_STRIDE + {col_expr}];",
+                mm_src,
+                2,
+                "scalar quant cache_b load (both ROLL_SCALAR_K branches) in mul_mm.comp",
+            )
 
     if genome.swizzle_a is not None and genome.swizzle_a.b_bits > 0 and genome.op != "mul_mm_cm1":
         a_row = "(warp_r * WM + wsir * WSUBM + tiwr * TM + j)"
-        old_sc_a_fp = (
-            "                    cache_a[wsir * TM + j].xy = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i    ];\n"
-            "                    cache_a[wsir * TM + j].zw = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i + 1];"
-        )
         col_a_0 = genome.swizzle_a.to_glsl_col_expr(a_row, "(2u * i)")
         col_a_1 = genome.swizzle_a.to_glsl_col_expr(a_row, "(2u * i + 1u)")
-        new_sc_a_fp = (
-            f"                    cache_a[wsir * TM + j].xy = buf_a[{a_row} * SHMEM_STRIDE + {col_a_0}];\n"
-            f"                    cache_a[wsir * TM + j].zw = buf_a[{a_row} * SHMEM_STRIDE + {col_a_1}];"
+        pat_sc_a_fp = re.compile(
+            r"^([ \t]*)cache_a\[wsir \* TM \+ j\]\.xy = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ 2 \* i\s*\];\n"
+            r"\1cache_a\[wsir \* TM \+ j\]\.zw = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ 2 \* i \+ 1\];",
+            re.MULTILINE,
         )
-        assert old_sc_a_fp in mm_src, "Could not locate scalar FP cache_a load in mul_mm.comp"
-        mm_src = mm_src.replace(old_sc_a_fp, new_sc_a_fp, 1)
+        mm_src = _subn_exact(
+            pat_sc_a_fp,
+            lambda m: (
+                f"{m.group(1)}cache_a[wsir * TM + j].xy = buf_a[{a_row} * SHMEM_STRIDE + {col_a_0}];\n"
+                f"{m.group(1)}cache_a[wsir * TM + j].zw = buf_a[{a_row} * SHMEM_STRIDE + {col_a_1}];"
+            ),
+            mm_src,
+            2,
+            "scalar FP cache_a load (both ROLL_SCALAR_K branches) in mul_mm.comp",
+        )
 
-        old_sc_a = "cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];"
         col_expr = genome.swizzle_a.to_glsl_col_expr(a_row, "i")
-        new_sc_a = f"cache_a[wsir * TM + j] = buf_a[{a_row} * SHMEM_STRIDE + {col_expr}];"
-        assert old_sc_a in mm_src, "Could not locate scalar quant cache_a load in mul_mm.comp"
-        mm_src = mm_src.replace(old_sc_a, new_sc_a, 1)
+        pat_sc_a = re.compile(
+            r"^([ \t]*)cache_a\[wsir \* TM \+ j\] = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ i\];",
+            re.MULTILINE,
+        )
+        mm_src = _subn_exact(
+            pat_sc_a,
+            lambda m: f"{m.group(1)}cache_a[wsir * TM + j] = buf_a[{a_row} * SHMEM_STRIDE + {col_expr}];",
+            mm_src,
+            2,
+            "scalar quant cache_a load (both ROLL_SCALAR_K branches) in mul_mm.comp",
+        )
 
     # Optional loop unroll controls (reduce VGPR spills on high-pressure coopmat and scalar tiles)
     if genome.k_loop_unroll == 0:
         if genome.op == "mul_mm_cm1":
-            mm_src = mm_src.replace("[[unroll]] for (uint i = 0; i < BK; i += TK)", "[[dont_unroll]] for (uint i = 0; i < BK; i += TK)", 1)
+            mm_src = _replace_exact(
+                mm_src,
+                "[[unroll]] for (uint i = 0; i < BK; i += TK)",
+                "[[dont_unroll]] for (uint i = 0; i < BK; i += TK)",
+                1,
+                "cm1 inner K loop in mul_mm.comp",
+            )
         else:
-            mm_src = mm_src.replace("[[unroll]] for (uint i = 0; i < BK / BK_STEP; i++)", "[[dont_unroll]] for (uint i = 0; i < BK / BK_STEP; i++)", 1)
+            mm_src = _replace_exact(
+                mm_src,
+                "layout(constant_id = 14) const bool ROLL_SCALAR_K = false;",
+                "layout(constant_id = 14) const bool ROLL_SCALAR_K = true;",
+                1,
+                "ROLL_SCALAR_K decl in mul_mm.comp",
+            )
+            mm_src = _replace_exact(
+                mm_src,
+                "[[unroll]] for (uint i = 0; i < BK / BK_STEP; i++)",
+                "[[dont_unroll]] for (uint i = 0; i < BK / BK_STEP; i++)",
+                1,
+                "scalar else inner K loop in mul_mm.comp",
+            )
     if genome.load_unroll == 0:
-        mm_src = mm_src.replace("[[unroll]] for (uint l = 0; l < BM; l += loadstride_a)", "[[dont_unroll]] for (uint l = 0; l < BM; l += loadstride_a)", 1)
-        mm_src = mm_src.replace("[[unroll]] for (uint l = 0; l < BN; l += loadstride_b)", "[[dont_unroll]] for (uint l = 0; l < BN; l += loadstride_b)", 1)
-
-    # Optional fused 8-weight Q4_K loader (halves hdr loads, scale decodes, and load_a_to_shmem iters)
-    if genome.use_uvec4_q4k_a == 1 and genome.quant_type == "q4_K":
-        mm_src = mm_src.replace(
-            "    case GGML_TYPE_Q2_0:\n    case GGML_TYPE_Q5_0:\n    case GGML_TYPE_Q8_0:\n    case GGML_TYPE_Q2_K:\n    case GGML_TYPE_Q4_K:",
-            "    case GGML_TYPE_Q4_K:\n        return 8u;\n    case GGML_TYPE_Q2_0:\n    case GGML_TYPE_Q5_0:\n    case GGML_TYPE_Q8_0:\n    case GGML_TYPE_Q2_K:",
+        mm_src = _replace_exact(
+            mm_src,
+            "[[unroll]] for (uint l = 0; l < BM; l += loadstride_a)",
+            "[[dont_unroll]] for (uint l = 0; l < BM; l += loadstride_a)",
             1,
+            "load_a loop in mul_mm.comp",
         )
-        old_q4k_start = "    } else if (MmTypeA == GGML_TYPE_Q4_K) {\n"
-        old_q4k_end = "    } else if (MmTypeA == GGML_TYPE_Q5_K) {\n"
-        i0 = funcs_src.index(old_q4k_start)
-        i1 = funcs_src.index(old_q4k_end)
-        new_q4k = """    } else if (MmTypeA == GGML_TYPE_Q4_K) {
-        const uint idx = pos_a + col * p.stride_a / 8u + row;
-        const uint k_pair = row * 4u;
+        old_b_id = (
+            "        if (gl_LocalInvocationID.x < required_work_items) {\n"
+            "            [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
+            "                if (loadc_b + l < _ne1) {"
+        )
+        new_b_id = (
+            "        if (gl_LocalInvocationID.x < required_work_items) {\n"
+            "            [[dont_unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
+            "                if (loadc_b + l < _ne1) {"
+        )
+        mm_src = _replace_exact(mm_src, old_b_id, new_b_id, 1, "load_b ID branch in mul_mm.comp")
 
-        const uint ib = idx >> 5u;
-        const uint iqs8 = idx & 31u;
-        const uint n = iqs8 >> 3u;
-        const uint b = (iqs8 >> 2u) & 1u;
-        const uint is = (n << 1u) | b;
-        const uint qs_base = (n << 3u) | ((iqs8 & 3u) << 1u);
-
-        const uvec4 hdr = a_q4_k_p128.data[ib].q4k[0];
-        const vec2 loadd = unpackHalf2x16(hdr.x);
-        const uvec3 scales = hdr.yzw;
-        const uint scalesoffs = (is & 3u) << 3u;
-
-        const uint scidx0 = (is < 4u) ? 0u : 2u;
-        const uint scidxshift1 = (is < 4u) ? scalesoffs : scalesoffs + 2u;
-        const uint mbidx0 = (is < 4u) ? 1u : 2u;
-        const uint mbidxshift0 = (is < 4u) ? scalesoffs : scalesoffs + 4u;
-        const uint mbidxshift1 = (is < 4u) ? scalesoffs : scalesoffs + 2u;
-
-        const uint sc    = ((scales[scidx0] >> scalesoffs) & 0xFu) | ((scales[0] >> scidxshift1) & 0x30u);
-        const uint mbyte = ((scales[mbidx0] >> mbidxshift0) & 0xFu) | ((scales[1] >> mbidxshift1) & 0x30u);
-
-        const uint bsh = b << 2u;
-        const uint qw0 = (a_q4_k_p32.data[ib].qs[qs_base     ] >> bsh) & 0x0F0F0F0Fu;
-        const uint qw1 = (a_q4_k_p32.data[ib].qs[qs_base + 1u] >> bsh) & 0x0F0F0F0Fu;
-#if defined(FLOAT16) && defined(ACC_TYPE_MAX)
-        const f16vec2 d = f16vec2(loadd.x * float(sc));
-        const f16vec2 m = f16vec2(-loadd.y * float(mbyte));
-        const f16vec2 q01 = unpackFloat2x16(((qw0 & 0x00FFu) | ((qw0 & 0xFF00u) << 8u)) | 0x64006400u) - f16vec2(1024.0);
-        const f16vec2 q23 = unpackFloat2x16((((qw0 >> 16u) & 0x00FFu) | ((qw0 >> 8u) & 0xFF0000u)) | 0x64006400u) - f16vec2(1024.0);
-        const f16vec2 q45 = unpackFloat2x16(((qw1 & 0x00FFu) | ((qw1 & 0xFF00u) << 8u)) | 0x64006400u) - f16vec2(1024.0);
-        const f16vec2 q67 = unpackFloat2x16((((qw1 >> 16u) & 0x00FFu) | ((qw1 >> 8u) & 0xFF0000u)) | 0x64006400u) - f16vec2(1024.0);
-        store_a(col, k_pair,      fma(d, q01, m));
-        store_a(col, k_pair + 1u, fma(d, q23, m));
-        store_a(col, k_pair + 2u, fma(d, q45, m));
-        store_a(col, k_pair + 3u, fma(d, q67, m));
-#else
-        const float d = loadd.x * float(sc);
-        const float m = -loadd.y * float(mbyte);
-        const vec4 q0 = vec4(unpack8(qw0));
-        const vec4 q1 = vec4(unpack8(qw1));
-        store_a(col, k_pair,      FLOAT_TYPEV2(fma(d, q0.x, m), fma(d, q0.y, m)));
-        store_a(col, k_pair + 1u, FLOAT_TYPEV2(fma(d, q0.z, m), fma(d, q0.w, m)));
-        store_a(col, k_pair + 2u, FLOAT_TYPEV2(fma(d, q1.x, m), fma(d, q1.y, m)));
-        store_a(col, k_pair + 3u, FLOAT_TYPEV2(fma(d, q1.z, m), fma(d, q1.w, m)));
-#endif
-"""
-        funcs_src = funcs_src[:i0] + new_q4k + funcs_src[i1:]
+        old_b_dense = (
+            "#else\n"
+            "        [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
+            "            if (loadc_b + l < BN) {"
+        )
+        new_b_dense = (
+            "#else\n"
+            "        [[dont_unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
+            "            if (loadc_b + l < BN) {"
+        )
+        mm_src = _replace_exact(mm_src, old_b_dense, new_b_dense, 1, "load_b dense branch in mul_mm.comp")
 
     # Inline patched mul_mm_funcs.glsl right where #include "mul_mm_funcs.glsl" appears
-    mm_src = mm_src.replace('#include "mul_mm_funcs.glsl"', f"// --- EVOLVED mul_mm_funcs.glsl ---\n{funcs_src}\n// --- END mul_mm_funcs.glsl ---", 1)
+    mm_src = _replace_exact(
+        mm_src,
+        '#include "mul_mm_funcs.glsl"',
+        f"// --- EVOLVED mul_mm_funcs.glsl ---\n{funcs_src}\n// --- END mul_mm_funcs.glsl ---",
+        1,
+        'mul_mm_funcs.glsl include in mul_mm.comp',
+    )
     _ensure_ascii(mm_src, "mul_mm.comp")
     return mm_src
 
@@ -452,7 +632,10 @@ def _build_mmvq_defines(genome: KernelGenome) -> List[str]:
     return defs
 
 
-def _emit_evolved_mmvq_glsl(genome: KernelGenome) -> str:
+def _emit_evolved_mmvq_glsl(
+    genome: KernelGenome,
+    include_dir: Path = SHADERS_DIR,
+) -> str:
     """
     Emit mul_mat_vecq.comp preserving exact push constants/bindings while supporting:
       - Multi-subgroup independent rows under USE_SUBGROUP_ADD_NO_SHMEM (gl_NumSubgroups, gl_SubgroupID, gl_SubgroupSize)
@@ -462,7 +645,7 @@ def _emit_evolved_mmvq_glsl(genome: KernelGenome) -> str:
       - Optional 32-bit aligned QS load for Q8_0 (instead of two 16-bit loads)
     When pure Sandrune baseline, returns unmodified Sandrune mul_mat_vecq.comp!
     """
-    orig_mmvq = (SHADERS_DIR / "mul_mat_vecq.comp").read_text(encoding="utf-8")
+    orig_mmvq = (include_dir / "mul_mat_vecq.comp").read_text(encoding="utf-8")
     is_pure_baseline = (
         genome.origin == "baseline_sandrune_v06"
         and genome.k_unroll == 4
@@ -479,16 +662,20 @@ def _emit_evolved_mmvq_glsl(genome: KernelGenome) -> str:
 
     src = orig_mmvq
 
-    # 1. Explicit MMVQ_USE_HOIST control
-    src = re.sub(
-        r"#if defined\(DATA_A_QUANT_LEGACY\) \|\| defined\(DATA_A_MXFP4\)\n#define MMVQ_USE_HOIST 0\n#else\n#define MMVQ_USE_HOIST 1\n#endif",
+    # 1. Explicit MMVQ_USE_HOIST control (fail closed unless exact 1 match across entire file)
+    mmvq_hoist_pat = re.compile(
+        r"#if[^\n]*DATA_A_QUANT_LEGACY[^\n]*\n#define MMVQ_USE_HOIST 0\n#else\n#define MMVQ_USE_HOIST 1\n#endif"
+    )
+    src = _subn_exact(
+        mmvq_hoist_pat,
         f"#define MMVQ_USE_HOIST {1 if genome.use_hoist else 0}",
         src,
-        count=1,
+        1,
+        "MMVQ_USE_HOIST block in mul_mat_vecq.comp",
     )
 
     # 2. Optional 32-bit Q8_0 qs load inlined from mul_mat_vecq_funcs.glsl
-    funcs_src = (SHADERS_DIR / "mul_mat_vecq_funcs.glsl").read_text(encoding="utf-8")
+    funcs_src = (include_dir / "mul_mat_vecq_funcs.glsl").read_text(encoding="utf-8")
     if genome.q8_0_load_u32 == 1 and genome.quant_type == "q8_0":
         old_q8 = (
             "int32_t repack(uint ib, uint iqs) {\n"
@@ -505,9 +692,14 @@ def _emit_evolved_mmvq_glsl(genome: KernelGenome) -> str:
             "    return int32_t(q0 | (q1 << 16u));\n"
             "}"
         )
-        assert old_q8 in funcs_src
-        funcs_src = funcs_src.replace(old_q8, new_q8, 1)
-    src = src.replace('#include "mul_mat_vecq_funcs.glsl"', f"// --- INLINED mul_mat_vecq_funcs.glsl ---\n{funcs_src}\n// --- END ---", 1)
+        funcs_src = _replace_exact(funcs_src, old_q8, new_q8, 1, "Q8_0 repack in mul_mat_vecq_funcs.glsl")
+    src = _replace_exact(
+        src,
+        '#include "mul_mat_vecq_funcs.glsl"',
+        f"// --- INLINED mul_mat_vecq_funcs.glsl ---\n{funcs_src}\n// --- END ---",
+        1,
+        'mul_mat_vecq_funcs.glsl include in mul_mat_vecq.comp',
+    )
 
     # 3. Multi-subgroup independent rows under USE_SUBGROUP_ADD_NO_SHMEM + GF(2) lane perm + K_UNROLL
     lane_perm_expr = (
@@ -676,13 +868,16 @@ def _spec_constants_for_genome(genome: KernelGenome, profile: DeviceProfile) -> 
     return spec, (genome.num_rows * sg_per_wg, 1, 1)
 
 
-def inspect_spirv_static(spv_path: Path) -> Optional[SpirvStaticStats]:
+def inspect_spirv_static(spv_path: Path, *, spirv_dis_bin: Optional[str] = None) -> Optional[SpirvStaticStats]:
     """Disassemble SPIR-V with spirv-dis and extract exact static instruction & shmem metrics."""
     if not spv_path.is_file():
         return None
+    dis_bin = spirv_dis_bin or find_spirv_dis()
+    if not dis_bin:
+        return None
     spv_bytes = spv_path.stat().st_size
     spv_words = spv_bytes // 4
-    res = subprocess.run([SPIRV_DIS_BIN, "--no-header", str(spv_path)], text=True, capture_output=True)
+    res = subprocess.run([dis_bin, "--no-header", str(spv_path)], text=True, capture_output=True)
     if res.returncode != 0:
         return None
 
@@ -798,25 +993,20 @@ def inspect_spirv_static(spv_path: Path) -> Optional[SpirvStaticStats]:
 _SPIRV_VAL_CACHE: Dict[str, Tuple[bool, str, Optional[SpirvStaticStats]]] = {}
 
 
-def emit_and_compile(
+def emit_glsl_source(
     genome: KernelGenome,
     profile: Optional[DeviceProfile] = None,
-    use_glslc_opt: Optional[bool] = None,
-    out_dir: Optional[Path] = None,
-    with_stats: bool = True,
-) -> EmittedShader:
-    """Emit evolved GLSL shader, compile with glslc, validate with spirv-val, and inspect SPIR-V."""
+    *,
+    include_dir: Path = SHADERS_DIR,
+) -> Tuple[str, List[str], str, bool]:
+    """Emit evolved GLSL source, preprocessor defines, target env, and default -O setting."""
     prof = profile or get_device_profile(genome.device_profile)
-    work_dir = out_dir or BUILD_CACHE_DIR
-    work_dir.mkdir(parents=True, exist_ok=True)
-
     if genome.op in ("mul_mm_cm1", "mul_mm_scalar"):
-        glsl_src = _emit_evolved_mul_mm_glsl(genome, prof)
+        glsl_src = _emit_evolved_mul_mm_glsl(genome, prof, include_dir=include_dir)
         defines, _ = _build_mul_mm_defines(genome, prof)
-        target_env = "vulkan1.2"
-        glslc_opt = (genome.op != "mul_mm_cm1") if use_glslc_opt is None else use_glslc_opt
-    elif genome.op == "mul_mmq":
-        glsl_src = (SHADERS_DIR / "mul_mmq.comp").read_text(encoding="utf-8")
+        return glsl_src, defines, "vulkan1.2", (genome.op != "mul_mm_cm1")
+    if genome.op == "mul_mmq":
+        glsl_src = (include_dir / "mul_mmq.comp").read_text(encoding="utf-8")
         defines = [
             f"DATA_A_{genome.quant_type.upper()}=1",
             "D_TYPE=float",
@@ -824,45 +1014,69 @@ def emit_and_compile(
             "FLOAT_TYPEV2=f16vec2" if prof.fp16_support else "FLOAT_TYPEV2=vec2",
             "FLOAT16=1" if prof.fp16_support else "FLOAT16=0",
         ]
-        target_env = "vulkan1.2"
-        glslc_opt = True if use_glslc_opt is None else use_glslc_opt
-    elif genome.op == "mul_mat_vecq":
-        glsl_src = _emit_evolved_mmvq_glsl(genome)
+        return glsl_src, defines, "vulkan1.2", True
+    if genome.op == "mul_mat_vecq":
+        glsl_src = _emit_evolved_mmvq_glsl(genome, include_dir=include_dir)
         defines = _build_mmvq_defines(genome)
-        target_env = "vulkan1.2"
-        glslc_opt = True if use_glslc_opt is None else use_glslc_opt
-    else:
-        shader_name = f"mul_mat_vec_{genome.quant_type.lower()}.comp"
-        if not (SHADERS_DIR / shader_name).is_file():
-            shader_name = "mul_mat_vec.comp"
-        glsl_src = (SHADERS_DIR / shader_name).read_text(encoding="utf-8")
-        defines = [
-            f"DATA_A_{genome.quant_type.upper()}=1",
-            "FLOAT_TYPE=float",
-            "FLOAT_TYPEV2=vec2",
-            "B_TYPE=float",
-            "B_TYPEV2=vec2",
-            "B_TYPEV4=vec4",
-            "D_TYPE=float",
-        ]
-        if genome.reduction == "subgroup_no_shmem":
-            defines.append("USE_SUBGROUP_ADD_NO_SHMEM=1")
-        elif genome.reduction == "hybrid":
-            defines.append("USE_SUBGROUP_ADD=1")
-        target_env = "vulkan1.2"
-        glslc_opt = True if use_glslc_opt is None else use_glslc_opt
+        return glsl_src, defines, "vulkan1.2", True
+    shader_name = f"mul_mat_vec_{genome.quant_type.lower()}.comp"
+    if not (include_dir / shader_name).is_file():
+        shader_name = "mul_mat_vec.comp"
+    glsl_src = (include_dir / shader_name).read_text(encoding="utf-8")
+    defines = [
+        f"DATA_A_{genome.quant_type.upper()}=1",
+        "FLOAT_TYPE=float",
+        "FLOAT_TYPEV2=vec2",
+        "B_TYPE=float",
+        "B_TYPEV2=vec2",
+        "B_TYPEV4=vec4",
+        "D_TYPE=float",
+    ]
+    if genome.reduction == "subgroup_no_shmem":
+        defines.append("USE_SUBGROUP_ADD_NO_SHMEM=1")
+    elif genome.reduction == "hybrid":
+        defines.append("USE_SUBGROUP_ADD=1")
+    return glsl_src, defines, "vulkan1.2", True
+
+
+def emit_and_compile(
+    genome: KernelGenome,
+    profile: Optional[DeviceProfile] = None,
+    use_glslc_opt: Optional[bool] = None,
+    out_dir: Optional[Path] = None,
+    with_stats: bool = True,
+    include_dir: Path = SHADERS_DIR,
+) -> EmittedShader:
+    """Emit evolved GLSL shader, compile with glslc, validate with spirv-val, and inspect SPIR-V."""
+    prof = profile or get_device_profile(genome.device_profile)
+    work_dir = out_dir or BUILD_CACHE_DIR
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    glsl_src, defines, target_env, default_opt = emit_glsl_source(genome, prof, include_dir=include_dir)
+    glslc_opt = default_opt if use_glslc_opt is None else use_glslc_opt
+
+    compiler_bin = find_glslc()
+    spirv_val_bin = find_spirv_val(compiler_bin)
+    spirv_dis_bin = find_spirv_dis(compiler_bin)
+
+    inc_sha = compute_transitive_includes_sha256(glsl_src, include_dir=include_dir)
+    comp_fp = compiler_version_fingerprint(compiler_bin) if compiler_bin else "no_compiler"
+    val_fp = compiler_version_fingerprint(spirv_val_bin) if spirv_val_bin else "no_spirv_val"
 
     spec_consts, wg_denoms = _spec_constants_for_genome(genome, prof)
-    # Key compiled SPIR-V solely by (GLSL source + preprocessor defines + target_env + -O),
+    # Key compiled SPIR-V by (GLSL source + transitive includes + defines + target_env + -O + compiler/validator versions),
     # because spec constants (BM/BN/BK/WM/WN/...) specialize the same SPIR-V module at pipeline creation!
     b_type_tag = mul_mm_b_type(genome, prof) if genome.op in ("mul_mm_cm1", "mul_mm_scalar") else "na"
-    key_blob = f"{glsl_src}|{','.join(defines)}|{target_env}|opt={int(glslc_opt)}|bt={b_type_tag}"
+    key_blob = (
+        f"{glsl_src}|inc={inc_sha}|{','.join(defines)}|{target_env}|"
+        f"opt={int(glslc_opt)}|bt={b_type_tag}|comp={comp_fp}|val={val_fp}"
+    )
     tag = hashlib.sha256(key_blob.encode("utf-8")).hexdigest()[:16]
 
     glsl_path = work_dir / f"{genome.op}_{genome.quant_type}_{tag}.comp"
     spv_path = work_dir / f"{genome.op}_{genome.quant_type}_{tag}.spv"
 
-    cache_key = f"{spv_path}|{with_stats}"
+    cache_key = f"{spv_path}|{with_stats}|{compiler_bin}|{spirv_val_bin}|{comp_fp}|{val_fp}|{inc_sha}"
     if cache_key in _SPIRV_VAL_CACHE and spv_path.is_file():
         valid, msg, cached_stats = _SPIRV_VAL_CACHE[cache_key]
         return EmittedShader(
@@ -879,24 +1093,72 @@ def emit_and_compile(
             stats=cached_stats,
         )
 
+    if not compiler_bin:
+        glsl_path.write_text(glsl_src, encoding="utf-8")
+        return EmittedShader(
+            genome_id=genome.genome_id(),
+            spv_path=spv_path,
+            glsl_path=glsl_path,
+            spec_constants=spec_consts,
+            workgroup_size=(genome.block_size, 1, 1),
+            wg_denoms=wg_denoms,
+            target_env=target_env,
+            glslc_opt=glslc_opt,
+            spirv_valid=False,
+            validation_msg="No glslc or glslangValidator binary found (set SANDRUNE_GLSLC or PATH)",
+            stats=None,
+        )
+
+    if not spirv_val_bin:
+        glsl_path.write_text(glsl_src, encoding="utf-8")
+        return EmittedShader(
+            genome_id=genome.genome_id(),
+            spv_path=spv_path,
+            glsl_path=glsl_path,
+            spec_constants=spec_consts,
+            workgroup_size=(genome.block_size, 1, 1),
+            wg_denoms=wg_denoms,
+            target_env=target_env,
+            glslc_opt=glslc_opt,
+            spirv_valid=False,
+            validation_msg="No spirv-val binary found (fail-closed: set SANDRUNE_SPIRV_VAL or PATH)",
+            stats=None,
+        )
+
     if not spv_path.is_file() or not glsl_path.is_file():
         glsl_path.write_text(glsl_src, encoding="utf-8")
-        cmd = [
-            GLSLC_BIN,
-            "-fshader-stage=compute",
-            f"--target-env={target_env}",
-            "-I",
-            str(SHADERS_DIR),
-        ]
-        if glslc_opt:
-            cmd.append("-O")
-        for d in defines:
-            cmd.append(f"-D{d}")
-        cmd.extend([str(glsl_path), "-o", str(spv_path)])
+        is_glslang = Path(compiler_bin).name.lower().startswith("glslangvalidator")
+        if is_glslang:
+            cmd = [
+                compiler_bin,
+                "-V",
+                "-S",
+                "comp",
+                "--target-env",
+                target_env,
+                f"-I{include_dir}",
+            ]
+            for d in defines:
+                cmd.append(f"-D{d}")
+            cmd.extend(["-o", str(spv_path), str(glsl_path)])
+        else:
+            cmd = [
+                compiler_bin,
+                "-fshader-stage=compute",
+                f"--target-env={target_env}",
+                "-I",
+                str(include_dir),
+            ]
+            if glslc_opt:
+                cmd.append("-O")
+            for d in defines:
+                cmd.append(f"-D{d}")
+            cmd.extend([str(glsl_path), "-o", str(spv_path)])
         comp = subprocess.run(cmd, text=True, capture_output=True)
         if comp.returncode != 0 or not spv_path.is_file():
             if spv_path.is_file():
                 os.unlink(spv_path)
+            err_txt = comp.stderr.strip() or comp.stdout.strip()
             return EmittedShader(
                 genome_id=genome.genome_id(),
                 spv_path=spv_path,
@@ -907,11 +1169,11 @@ def emit_and_compile(
                 target_env=target_env,
                 glslc_opt=glslc_opt,
                 spirv_valid=False,
-                validation_msg=f"glslc failed ({comp.returncode}): {comp.stderr.strip()}",
+                validation_msg=f"glslc failed ({comp.returncode}): {err_txt}",
                 stats=None,
             )
 
-    val = subprocess.run([SPIRV_VAL_BIN, "--target-env", target_env, str(spv_path)], text=True, capture_output=True)
+    val = subprocess.run([spirv_val_bin, "--target-env", target_env, str(spv_path)], text=True, capture_output=True)
     if val.returncode != 0:
         msg = f"spirv-val failed: {val.stderr.strip()}"
         _SPIRV_VAL_CACHE[cache_key] = (False, msg, None)
@@ -929,7 +1191,7 @@ def emit_and_compile(
             stats=None,
         )
 
-    stats = inspect_spirv_static(spv_path) if with_stats else None
+    stats = inspect_spirv_static(spv_path, spirv_dis_bin=spirv_dis_bin) if with_stats else None
     _SPIRV_VAL_CACHE[cache_key] = (True, "ok", stats)
     return EmittedShader(
         genome_id=genome.genome_id(),
