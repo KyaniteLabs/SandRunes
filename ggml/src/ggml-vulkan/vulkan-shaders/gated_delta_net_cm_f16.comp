@@ -1,0 +1,409 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_cooperative_matrix : enable
+
+// Portable VK_KHR_cooperative_matrix V-parallel chunk-16 GATED_DELTA_NET prefill (non-KDA, D = S_V = 128, K = 1).
+// Uses single-pass K=128 (47,360 B shmem, NSUB=8), balanced 36/36/36/36 subcore HMMA scheduling, inline bitmask
+// SPLIT16 (LO_SCALE=1.0) into single-accumulator PRODUCT() ops, prefix-difference decay exp(G_r - G_c) in [0, 1],
+// and 4-subcore parallel exact FP32 8x8+8x8+8x8 forward substitution.
+#define C        16
+#define D        128
+#define TM       16
+#define TN       16
+#define KT       16
+#define V        32
+#define PAD      8
+#define LDP      (D + PAD)
+#define NSUB     8
+#define K_SLICES (D / TM)
+#define VT       (V / TN)
+#define WGS      (NSUB * 32)
+
+layout(constant_id = 0) const uint SPEC_WGS = WGS;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+#include "gated_delta_net_cm.glsl"
+
+shared float16_t sh_kh[C * LDP], sh_kl[C * LDP];
+shared float16_t sh_qh[C * LDP], sh_ql[C * LDP];
+// State mirror [D x V] column-major in Phases 1-2; reused for U [0..511] and U*carry [512..1023] in Phases 4-5.
+shared float16_t sh_sh[V * LDP], sh_sl[V * LDP];
+shared float     sh_stage_f32[NSUB * 256];
+shared float     sh_delta_f32[C * V];
+shared float     sh_lower[C * C];
+shared float16_t sh_ph[C * C], sh_pl[C * C];
+shared float     sh_prefix[C], sh_ep[C], sh_beta[C], sh_carry[C];
+
+#define SG   gl_ScopeSubgroup
+#define MUA  gl_MatrixUseA
+#define MUB  gl_MatrixUseB
+#define MACC gl_MatrixUseAccumulator
+#define ROW  gl_CooperativeMatrixLayoutRowMajor
+#define COL  gl_CooperativeMatrixLayoutColumnMajor
+
+#define SPLIT16(x_in, h_out, l_out) { \
+    const float x_ = (x_in); \
+    const float hf_ = (abs(x_) >= 6.103515625e-5) ? uintBitsToFloat(floatBitsToUint(x_) & 0xFFFFE000u) : 0.0; \
+    precise float rem_ = x_ - hf_; \
+    (h_out) = float16_t(hf_); \
+    (l_out) = float16_t(rem_); \
+}
+
+#define PRODUCT(acc, ah, al, bh, bl) \
+    acc = coopMatMulAdd(al, bh, acc); \
+    acc = coopMatMulAdd(ah, bl, acc); \
+    acc = coopMatMulAdd(ah, bh, acc);
+
+void sg_shmem_barrier() {
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+}
+
+#ifdef GDN_REPLAY
+void replay(inout coopmat<float, SG, TM, TN, MACC> state[VT],
+            const uint seq_id, const uint head_id, const uint iq1, const uint v0) {
+    const uint sg     = gl_SubgroupID;
+    const uint lid    = gl_SubgroupInvocationID;
+    const uint tid    = gl_LocalInvocationID.x;
+    const uint n_rep  = replay_count(seq_id);
+    const uint lc     = lid & 15u;
+    const uint half_r = lid >> 4u;
+
+    [[dont_unroll]] for (uint t = 0u; t < n_rep; ++t) {
+        uint k_off, v_off;
+        float decay, beta;
+        replay_inputs(seq_id, head_id, iq1, t, k_off, v_off, decay, beta);
+
+        if (tid < D) {
+            sh_lower[tid] = data_pk[k_off + tid];
+        }
+        if (tid < V) {
+            sh_lower[D + tid] = data_pv[v_off + v0 + tid];
+        }
+        barrier();
+
+        const uint r_base = sg * TM;
+        [[unroll]] for (uint c = 0u; c < VT; ++c) {
+            state[c] *= decay;
+            coopMatStore(state[c], sh_stage_f32, sg * 256u, TM, COL);
+            sg_shmem_barrier();
+
+            float ps = 0.0;
+            const uint base_col = sg * 256u + lc * TM + half_r * 8u;
+            [[unroll]] for (uint m = 0u; m < 8u; ++m) {
+                ps += sh_stage_f32[base_col + m] * sh_lower[r_base + half_r * 8u + m];
+            }
+            const float col_dot = ps + subgroupShuffleXor(ps, 16u);
+            if (lid < TN) {
+                sh_delta_f32[256u + (c * K_SLICES + sg) * TN + lc] = col_dot;
+            }
+            sg_shmem_barrier();
+        }
+        barrier();
+
+        if (tid < V) {
+            const uint ct = tid / TN;
+            const uint col_l = tid % TN;
+            float dot_v = 0.0;
+            [[unroll]] for (uint ks = 0u; ks < K_SLICES; ++ks) {
+                dot_v += sh_delta_f32[256u + (ct * K_SLICES + ks) * TN + col_l];
+            }
+            sh_delta_f32[tid] = beta * (sh_lower[D + tid] - dot_v);
+        }
+        barrier();
+
+        [[unroll]] for (uint c = 0u; c < VT; ++c) {
+            coopMatStore(state[c], sh_stage_f32, sg * 256u, TM, COL);
+            sg_shmem_barrier();
+
+            const float dv = sh_delta_f32[c * TN + lc];
+            const uint base_col = sg * 256u + lc * TM + half_r * 8u;
+            [[unroll]] for (uint m = 0u; m < 8u; ++m) {
+                sh_stage_f32[base_col + m] += sh_lower[r_base + half_r * 8u + m] * dv;
+            }
+            sg_shmem_barrier();
+            coopMatLoad(state[c], sh_stage_f32, sg * 256u, TM, COL);
+            if (c + 1u < VT) {
+                sg_shmem_barrier();
+            }
+        }
+        barrier();
+    }
+}
+#endif
+
+void main() {
+    const uint head_id = gl_WorkGroupID.z;
+    const uint seq_id  = gl_WorkGroupID.y;
+    const uint sg      = gl_SubgroupID;
+    const uint lid     = gl_SubgroupInvocationID;
+    const uint tid     = gl_LocalInvocationID.x;
+    const uint v0      = gl_WorkGroupID.x * V;
+
+    const uint iq1 = head_id % p.neq1;
+    const uint iq3 = seq_id / p.rq3;
+    const uint state_base = (seq_id * p.H + head_id) * (D * D);
+    const uint out_base_head = (seq_id * p.n_tokens * p.H + head_id) * D + v0;
+    const uint r_base = sg * TM;
+
+    coopmat<float, SG, TM, TN, MACC> state[VT];
+    [[unroll]] for (uint c = 0u; c < VT; ++c) {
+        coopMatLoad(state[c], data_state, state_base + (v0 + c * TN) * D + r_base, D, COL);
+    }
+
+#ifdef GDN_REPLAY
+    replay(state, seq_id, head_id, iq1, v0);
+#endif
+
+    for (uint t0 = 0u; t0 < p.n_tokens; t0 += C) {
+        const uint valid = min(C, p.n_tokens - t0);
+
+        // Phase 1: Load Q, K, V, gate vectors, and mirror S to sh_sh/sh_sl
+        for (uint j = tid; j < C * D; j += WGS) {
+            const uint tr = j / D;
+            const uint d  = j % D;
+            const uint pi = tr * LDP + d;
+            float qv = 0.0;
+            float kv = 0.0;
+            if (tr < valid) {
+                const uint q_off = iq3 * p.sq3 + (t0 + tr) * p.sq2 + iq1 * p.sq1 + d;
+                const uint k_off = iq3 * p.sk3 + (t0 + tr) * p.sk2 + iq1 * p.sk1 + d;
+                qv = data_q[q_off];
+                kv = data_k[k_off];
+            }
+            SPLIT16(qv, sh_qh[pi], sh_ql[pi]);
+            SPLIT16(kv, sh_kh[pi], sh_kl[pi]);
+        }
+
+        for (uint i = tid; i < C * V; i += WGS) {
+            const uint tr = i / V;
+            const uint vc = i % V;
+            float vv = 0.0;
+            if (tr < valid) {
+                const uint v_off = seq_id * p.sv3 + (t0 + tr) * p.sv2 + head_id * p.sv1 + v0 + vc;
+                vv = data_v[v_off];
+            }
+            sh_delta_f32[i] = vv;
+        }
+
+        if (sg == 0u) {
+            const float gv = (lid < valid) ? data_g[seq_id * p.sb3 + (t0 + lid) * p.sb2 + head_id * p.sb1] : 0.0;
+            const float bv = (lid < valid) ? data_beta[seq_id * p.sb3 + (t0 + lid) * p.sb2 + head_id * p.sb1] : 0.0;
+            const float acc = subgroupInclusiveAdd(gv);
+            const float plast = subgroupShuffle(acc, valid - 1u);
+            if (lid < C) {
+                sh_prefix[lid] = acc;
+                sh_ep[lid]     = (lid < valid) ? exp(acc) : 0.0;
+                sh_beta[lid]   = bv;
+                sh_carry[lid]  = (lid < valid) ? exp(plast - acc) : 0.0;
+            }
+        }
+
+        [[unroll]] for (uint c = 0u; c < VT; ++c) {
+            coopMatStore(state[c], sh_stage_f32, sg * 256u, TM, COL);
+            sg_shmem_barrier();
+
+            for (uint i = lid; i < 256u; i += 32u) {
+                const uint dst_i = (c * TN + (i >> 4u)) * LDP + r_base + (i & 15u);
+                SPLIT16(sh_stage_f32[sg * 256u + i], sh_sh[dst_i], sh_sl[dst_i]);
+            }
+            if (c + 1u < VT) {
+                sg_shmem_barrier();
+            }
+        }
+        barrier();
+
+        // Phase 2: 36/36/36/36 subcore-balanced GEMMs across all 8 subgroups (single accumulator PRODUCT)
+        if (sg < 2u) {
+            const uint c_o = sg * TN;
+            coopmat<float, SG, C, TN, MACC> ks = coopmat<float, SG, C, TN, MACC>(0.0);
+            [[unroll]] for (uint kk = 0u; kk < D; kk += KT) {
+                coopmat<float16_t, SG, C, KT, MUA> kh, kl;
+                coopMatLoad(kh, sh_kh, kk, LDP, ROW);
+                coopMatLoad(kl, sh_kl, kk, LDP, ROW);
+                coopmat<float16_t, SG, KT, TN, MUB> sbh, sbl;
+                coopMatLoad(sbh, sh_sh, c_o * LDP + kk, LDP, COL);
+                coopMatLoad(sbl, sh_sl, c_o * LDP + kk, LDP, COL);
+                PRODUCT(ks, kh, kl, sbh, sbl);
+            }
+            coopMatStore(ks, sh_stage_f32, sg * 256u, TN, ROW);
+            sg_shmem_barrier();
+
+            for (uint i = lid; i < 256u; i += 32u) {
+                const uint tr = i / TN;
+                const uint lc = i % TN;
+                const uint di = tr * V + c_o + lc;
+                sh_delta_f32[di] = sh_beta[tr] * (sh_delta_f32[di] - sh_ep[tr] * sh_stage_f32[sg * 256u + i]);
+            }
+        } else if (sg < 4u) {
+            const uint c_o = (sg - 2u) * TN;
+            coopmat<float, SG, C, TN, MACC> qs = coopmat<float, SG, C, TN, MACC>(0.0);
+            [[unroll]] for (uint kk = 0u; kk < D; kk += KT) {
+                coopmat<float16_t, SG, C, KT, MUA> qh, ql;
+                coopMatLoad(qh, sh_qh, kk, LDP, ROW);
+                coopMatLoad(ql, sh_ql, kk, LDP, ROW);
+                coopmat<float16_t, SG, KT, TN, MUB> sbh, sbl;
+                coopMatLoad(sbh, sh_sh, c_o * LDP + kk, LDP, COL);
+                coopMatLoad(sbl, sh_sl, c_o * LDP + kk, LDP, COL);
+                PRODUCT(qs, qh, ql, sbh, sbl);
+            }
+            coopMatStore(qs, sh_stage_f32, sg * 256u, TN, ROW);
+            sg_shmem_barrier();
+
+            for (uint i = lid; i < 256u; i += 32u) {
+                const uint si = sg * 256u + i;
+                const uint tr = i / TN;
+                sh_stage_f32[si] = sh_stage_f32[si] * sh_ep[tr] * p.scale;
+            }
+        } else {
+            const uint kk_start = (sg >= 6u) ? 64u : 0u;
+            const bool is_pmat  = (sg & 1u) != 0u;
+            coopmat<float, SG, C, C, MACC> gp = coopmat<float, SG, C, C, MACC>(0.0);
+            [[unroll]] for (uint gk = 0u; gk < 4u; ++gk) {
+                const uint kk = kk_start + gk * KT;
+                coopmat<float16_t, SG, C, KT, MUA> ah, al;
+                if (is_pmat) {
+                    coopMatLoad(ah, sh_qh, kk, LDP, ROW);
+                    coopMatLoad(al, sh_ql, kk, LDP, ROW);
+                } else {
+                    coopMatLoad(ah, sh_kh, kk, LDP, ROW);
+                    coopMatLoad(al, sh_kl, kk, LDP, ROW);
+                }
+                coopmat<float16_t, SG, KT, C, MUB> kth, ktl;
+                coopMatLoad(kth, sh_kh, kk, LDP, COL);
+                coopMatLoad(ktl, sh_kl, kk, LDP, COL);
+                PRODUCT(gp, ah, al, kth, ktl);
+            }
+            coopMatStore(gp, sh_stage_f32, sg * 256u, C, ROW);
+        }
+        barrier();
+
+        // Phase 3: 4-subcore parallel Gram/Pmat reduction (sg 4,6 -> sh_lower, sg 5,7 -> sh_ph/sh_pl)
+        if (sg == 4u || sg == 6u) {
+            const uint row_off = (sg == 6u) ? 128u : 0u;
+            for (uint i = row_off + lid; i < row_off + 128u; i += 32u) {
+                const uint tr = i / C;
+                const uint lc = i % C;
+                const float gval = sh_stage_f32[1024u + i] + sh_stage_f32[1536u + i];
+                const float dec = (lc < tr && tr < valid) ? exp(sh_prefix[tr] - sh_prefix[lc]) : 0.0;
+                sh_lower[i] = gval * dec * sh_beta[tr];
+            }
+        } else if (sg == 5u || sg == 7u) {
+            const uint row_off = (sg == 7u) ? 128u : 0u;
+            for (uint i = row_off + lid; i < row_off + 128u; i += 32u) {
+                const uint tr = i / C;
+                const uint lc = i % C;
+                const float pval = sh_stage_f32[1280u + i] + sh_stage_f32[1792u + i];
+                const float pv = (lc <= tr && tr < valid)
+                    ? (pval * p.scale * exp(sh_prefix[tr] - sh_prefix[lc]))
+                    : 0.0;
+                SPLIT16(pv, sh_ph[i], sh_pl[i]);
+            }
+        }
+        barrier();
+
+        // Phase 4: 4-subcore parallel exact FP32 two-8x8 + 8x8 off-diag forward substitution -> sh_sh/sh_sl
+        if (lid < 4u) {
+            const uint vc = sg * 4u + lid;
+            float u[C];
+            [[unroll]] for (uint r = 0u; r < C; ++r) {
+                u[r] = sh_delta_f32[r * V + vc];
+            }
+            [[unroll]] for (uint r = 1u; r < 8u; ++r) {
+                float acc = u[r];
+                [[unroll]] for (uint s = 0u; s < r; ++s) {
+                    acc = fma(-sh_lower[r * C + s], u[s], acc);
+                }
+                u[r] = acc;
+            }
+            [[unroll]] for (uint r = 8u; r < 16u; ++r) {
+                float acc = u[r];
+                [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+                    acc = fma(-sh_lower[r * C + s], u[s], acc);
+                }
+                u[r] = acc;
+            }
+            [[unroll]] for (uint r = 9u; r < 16u; ++r) {
+                float acc = u[r];
+                [[unroll]] for (uint s = 8u; s < r; ++s) {
+                    acc = fma(-sh_lower[r * C + s], u[s], acc);
+                }
+                u[r] = acc;
+            }
+            [[unroll]] for (uint r = 0u; r < C; ++r) {
+                const uint oi = r * V + vc;
+                SPLIT16(u[r], sh_sh[oi], sh_sl[oi]);
+                SPLIT16(u[r] * sh_carry[r], sh_sh[C * V + oi], sh_sl[C * V + oi]);
+            }
+        }
+        barrier();
+
+        // Phase 5: Overlap Output O = base + P @ U (sg 2..3 direct GMEM store) with 8-way State Update
+        if (sg == 2u || sg == 3u) {
+            const uint c_o = (sg - 2u) * TN;
+            coopmat<float, SG, C, TN, MACC> O;
+            coopMatLoad(O, sh_stage_f32, sg * 256u, TN, ROW);
+            coopmat<float16_t, SG, C, C, MUA> ph, pl;
+            coopMatLoad(ph, sh_ph, 0u, C, ROW);
+            coopMatLoad(pl, sh_pl, 0u, C, ROW);
+            coopmat<float16_t, SG, C, TN, MUB> soh, sol;
+            coopMatLoad(soh, sh_sh, c_o, V, ROW);
+            coopMatLoad(sol, sh_sl, c_o, V, ROW);
+            PRODUCT(O, ph, pl, soh, sol);
+            sg_shmem_barrier();
+            coopMatStore(O, sh_stage_f32, sg * 256u, TN, ROW);
+            sg_shmem_barrier();
+
+            for (uint i = lid; i < 256u; i += 32u) {
+                const uint tr = i / TN;
+                const uint lc = i % TN;
+                if (tr < valid) {
+                    data_dst[out_base_head + (t0 + tr) * (D * p.H) + c_o + lc] = sh_stage_f32[sg * 256u + i];
+                }
+            }
+        }
+
+        const float cdecay = exp(sh_prefix[valid - 1u]);
+        coopmat<float16_t, SG, TM, C, MUA> kth, ktl;
+        coopMatLoad(kth, sh_kh, r_base, LDP, COL);
+        coopMatLoad(ktl, sh_kl, r_base, LDP, COL);
+        [[unroll]] for (uint c = 0u; c < VT; ++c) {
+            coopmat<float16_t, SG, C, TN, MUB> dh, dl;
+            coopMatLoad(dh, sh_sh, C * V + c * TN, V, ROW);
+            coopMatLoad(dl, sh_sl, C * V + c * TN, V, ROW);
+            state[c] *= cdecay;
+            PRODUCT(state[c], kth, ktl, dh, dl);
+        }
+        barrier();
+    }
+
+#ifdef GDN_REPLAY
+    if (p.K == 1u && p.keep == 0u) {
+#else
+    if (p.K == 1u) {
+#endif
+        const uint lc = lid & 15u;
+        const uint half_r = lid >> 4u;
+        [[unroll]] for (uint c = 0u; c < VT; ++c) {
+            coopMatStore(state[c], sh_stage_f32, sg * 256u, TM, COL);
+            sg_shmem_barrier();
+
+            const uint dst_col_base = p.s_off + state_base + (v0 + c * TN + lc) * D + r_base + half_r * 8u;
+            const uint sh_col_base  = sg * 256u + lc * TM + half_r * 8u;
+            [[unroll]] for (uint m = 0u; m < 8u; ++m) {
+                data_dst[dst_col_base + m] = sh_stage_f32[sh_col_base + m];
+            }
+            if (c + 1u < VT) {
+                sg_shmem_barrier();
+            }
+        }
+    }
+}
