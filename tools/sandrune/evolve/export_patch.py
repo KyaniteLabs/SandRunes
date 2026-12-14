@@ -310,15 +310,21 @@ def select_device_winner(
 
         budget_vals: List[int] = []
         for container in (rnd, rcpt):
-            for bkey in ("budget", "eval_budget"):
+            for bkey in ("budget", "eval_budget", "evolve_evals"):
                 if bkey in container:
                     bv = container[bkey]
                     if type(bv) is not int or bv <= 0:
                         return None
                     budget_vals.append(bv)
-        if not budget_vals:
+        for rkey in ("evals_used", "n_evals"):
+            if rkey in rcpt:
+                rv = rcpt[rkey]
+                if type(rv) is not int or rv <= 0:
+                    return None
+                budget_vals.append(rv)
+        if not budget_vals or len(set(budget_vals)) != 1:
             return None
-        if rnd_evals < max(budget_vals):
+        if rnd_evals != budget_vals[0]:
             return None
 
         if "candidates_sampled" in rnd:

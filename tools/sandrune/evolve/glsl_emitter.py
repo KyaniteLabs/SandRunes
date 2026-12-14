@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -1202,6 +1203,46 @@ def emit_glsl_source(
     return glsl_src, defines, "vulkan1.2", True
 
 
+def _compile_glsl_to_spv(
+    compiler_bin: str,
+    glsl_path: Path,
+    out_spv_path: Path,
+    *,
+    include_dir: Path,
+    target_env: str,
+    defines: List[str],
+    glslc_opt: bool,
+) -> subprocess.CompletedProcess[str]:
+    is_glslang = Path(compiler_bin).name.lower().startswith("glslangvalidator")
+    if is_glslang:
+        cmd = [
+            compiler_bin,
+            "-V",
+            "-S",
+            "comp",
+            "--target-env",
+            target_env,
+            f"-I{include_dir}",
+        ]
+        for d in defines:
+            cmd.append(f"-D{d}")
+        cmd.extend(["-o", str(out_spv_path), str(glsl_path)])
+    else:
+        cmd = [
+            compiler_bin,
+            "-fshader-stage=compute",
+            f"--target-env={target_env}",
+            "-I",
+            str(include_dir),
+        ]
+        if glslc_opt:
+            cmd.append("-O")
+        for d in defines:
+            cmd.append(f"-D{d}")
+        cmd.extend([str(glsl_path), "-o", str(out_spv_path)])
+    return subprocess.run(cmd, text=True, capture_output=True)
+
+
 def emit_and_compile(
     genome: KernelGenome,
     profile: Optional[DeviceProfile] = None,
@@ -1316,6 +1357,55 @@ def emit_and_compile(
             return _corrupt_cached_result(f"{sidecar_err} for {spv_path.name}")
 
         if cached_entry is None:
+            if not compiler_bin:
+                return EmittedShader(
+                    genome_id=genome.genome_id(),
+                    spv_path=spv_path,
+                    glsl_path=glsl_path,
+                    spec_constants=spec_consts,
+                    workgroup_size=(genome.block_size, 1, 1),
+                    wg_denoms=wg_denoms,
+                    target_env=target_env,
+                    glslc_opt=glslc_opt,
+                    spirv_valid=False,
+                    validation_msg="No glslc or glslangValidator binary found (set SANDRUNE_GLSLC or PATH)",
+                    stats=None,
+                    spv_sha256="",
+                )
+            with tempfile.TemporaryDirectory(dir=work_dir, prefix=f".{spv_path.stem}.verify.") as verify_td:
+                verify_dir = Path(verify_td)
+                verify_glsl_path = verify_dir / glsl_path.name
+                verify_spv_path = verify_dir / spv_path.name
+                verify_glsl_path.write_text(glsl_src, encoding="utf-8")
+                comp = _compile_glsl_to_spv(
+                    compiler_bin,
+                    verify_glsl_path,
+                    verify_spv_path,
+                    include_dir=include_dir,
+                    target_env=target_env,
+                    defines=defines,
+                    glslc_opt=glslc_opt,
+                )
+                if comp.returncode != 0 or not verify_spv_path.is_file():
+                    err_txt = comp.stderr.strip() or comp.stdout.strip()
+                    return EmittedShader(
+                        genome_id=genome.genome_id(),
+                        spv_path=spv_path,
+                        glsl_path=glsl_path,
+                        spec_constants=spec_consts,
+                        workgroup_size=(genome.block_size, 1, 1),
+                        wg_denoms=wg_denoms,
+                        target_env=target_env,
+                        glslc_opt=glslc_opt,
+                        spirv_valid=False,
+                        validation_msg=f"glslc failed ({comp.returncode}): {err_txt}",
+                        stats=None,
+                        spv_sha256="",
+                    )
+                fresh_sha = hashlib.sha256(verify_spv_path.read_bytes()).hexdigest()
+            if fresh_sha != actual_sha:
+                return _corrupt_cached_result("cached SPIR-V diverges from source compile")
+
             cached_stats = inspect_spirv_static(spv_path, spirv_dis_bin=spirv_dis_bin) if with_stats else None
             _SPIRV_VAL_CACHE[cache_key] = (True, "ok", cached_stats, actual_sha)
 
@@ -1374,34 +1464,15 @@ def emit_and_compile(
         os.unlink(tmp_spv_path)
     except OSError:
         pass
-    is_glslang = Path(compiler_bin).name.lower().startswith("glslangvalidator")
-    if is_glslang:
-        cmd = [
-            compiler_bin,
-            "-V",
-            "-S",
-            "comp",
-            "--target-env",
-            target_env,
-            f"-I{include_dir}",
-        ]
-        for d in defines:
-            cmd.append(f"-D{d}")
-        cmd.extend(["-o", str(tmp_spv_path), str(glsl_path)])
-    else:
-        cmd = [
-            compiler_bin,
-            "-fshader-stage=compute",
-            f"--target-env={target_env}",
-            "-I",
-            str(include_dir),
-        ]
-        if glslc_opt:
-            cmd.append("-O")
-        for d in defines:
-            cmd.append(f"-D{d}")
-        cmd.extend([str(glsl_path), "-o", str(tmp_spv_path)])
-    comp = subprocess.run(cmd, text=True, capture_output=True)
+    comp = _compile_glsl_to_spv(
+        compiler_bin,
+        glsl_path,
+        tmp_spv_path,
+        include_dir=include_dir,
+        target_env=target_env,
+        defines=defines,
+        glslc_opt=glslc_opt,
+    )
     if comp.returncode != 0 or not tmp_spv_path.is_file():
         try:
             os.unlink(tmp_spv_path)

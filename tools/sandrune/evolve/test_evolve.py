@@ -1561,6 +1561,7 @@ ggml_vulkan: pipeline stats for matmul_quant_f32_f16acc_aligned_1:
                     self.assertEqual(v_f16.returncode, 0, v_f16.stderr)
 
     def test_astra_pass3_p1_regressions(self) -> None:
+        import hashlib
         import json
         import shutil
         import struct
@@ -1655,6 +1656,79 @@ ggml_vulkan: pipeline stats for matmul_quant_f32_f16acc_aligned_1:
                 self.assertIn("ERR_CORRUPT_CACHED_SPIRV", em_no_sidecar.validation_msg)
                 self.assertFalse(em_rebuilt2.spv_path.exists())
 
+                # Cold-cache simultaneous .spv + .spv.sha256 forgery defense (Astra Pass 4):
+                # Mutate OpConstant 255 -> 254 in .spv AND rewrite .spv.sha256 with forged digest,
+                # clear _SPIRV_VAL_CACHE, and confirm emit_and_compile + formal_gate fail closed.
+                def _forge_opconst_255_to_254(spv_p: Path) -> Path:
+                    raw_b = spv_p.read_bytes()
+                    spv_words = list(struct.unpack(f"<{len(raw_b) // 4}I", raw_b))
+                    c255_i = None
+                    w_i = 5
+                    while w_i < len(spv_words):
+                        op_code = spv_words[w_i] & 0xFFFF
+                        wc_len = spv_words[w_i] >> 16
+                        if wc_len == 0:
+                            break
+                        if op_code == 43 and wc_len == 4 and spv_words[w_i + 3] == 255:
+                            c255_i = w_i + 3
+                            break
+                        w_i += wc_len
+                    self.assertIsNotNone(c255_i, f"Expected OpConstant 255 in {spv_p.name}")
+                    spv_words[c255_i] = 254  # type: ignore[index]
+                    forged_b = struct.pack(f"<{len(spv_words)}I", *spv_words)
+                    forged_hex = hashlib.sha256(forged_b).hexdigest()
+                    spv_p.write_bytes(forged_b)
+                    sc_p = _spv_sidecar_path(spv_p)
+                    sc_meta = json.loads(sc_p.read_text(encoding="utf-8"))
+                    sc_meta["spv_sha256"] = forged_hex
+                    sc_p.write_text(json.dumps(sc_meta, sort_keys=True) + "\n", encoding="utf-8")
+                    return sc_p
+
+                em_rebuilt3 = emit_and_compile(q4k_cand, intel, out_dir=cache_d)
+                self.assertTrue(em_rebuilt3.spirv_valid, em_rebuilt3.validation_msg)
+                sidecar3_p = _forge_opconst_255_to_254(em_rebuilt3.spv_path)
+
+                sv_forged = subprocess.run(
+                    [sval_bin, "--target-env", em_rebuilt3.target_env, str(em_rebuilt3.spv_path)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(sv_forged.returncode, 0, sv_forged.stderr)
+
+                _SPIRV_VAL_CACHE.clear()
+                em_forged = emit_and_compile(q4k_cand, intel, out_dir=cache_d)
+                self.assertFalse(em_forged.spirv_valid)
+                self.assertIn("ERR_CORRUPT_CACHED_SPIRV", em_forged.validation_msg)
+                self.assertFalse(em_rebuilt3.spv_path.exists())
+                self.assertFalse(sidecar3_p.exists())
+
+                # Verify formal_gate (verify_candidate_static_and_formal) also fails closed on the same forgery
+                # using a candidate with distinct GLSL (shmem_pad=0 + swizzle_a) so base_genome doesn't share its .spv path.
+                from tools.sandrune.evolve.flywheel import FlywheelCandidate, verify_candidate_static_and_formal
+                q4k_swz = replace(q4k_cand, shmem_pad=0, swizzle_a=CuTeSwizzle(3, 0, 1, 6, 4))
+                em_rebuilt4 = emit_and_compile(q4k_swz, intel, out_dir=cache_d)
+                self.assertTrue(em_rebuilt4.spirv_valid, em_rebuilt4.validation_msg)
+                sidecar4_p = _forge_opconst_255_to_254(em_rebuilt4.spv_path)
+                _SPIRV_VAL_CACHE.clear()
+                fg_forged = verify_candidate_static_and_formal(
+                    FlywheelCandidate(
+                        candidate_id="cand_forged_spv",
+                        axis="glsl_variant",
+                        genome=q4k_swz,
+                        rationale="forgery check",
+                    ),
+                    intel,
+                    base_genome=baseline_genome(intel, "mul_mm_scalar", "q4_K", 4096, 64, 4096),
+                    m=4096, n=64, k=4096, out_dir=cache_d,
+                )
+                self.assertFalse(fg_forged.passed)
+                self.assertNotEqual(fg_forged.cert_status, "proved")
+                self.assertTrue(
+                    any("ERR_CORRUPT_CACHED_SPIRV" in r for r in fg_forged.reasons),
+                    fg_forged.reasons,
+                )
+                self.assertFalse(em_rebuilt4.spv_path.exists())
+                self.assertFalse(sidecar4_p.exists())
+
         # P1-5 (Astra Pass 3): vk_runner.cpp NEVER fabricates binary_size from Instruction Count,
         # and abba mode emits local_mem_bytes + binary_size via opt_u32_json.
         vk_src = (repo_root / "tools" / "sandrune" / "evolve" / "vk_runner.cpp").read_text(encoding="utf-8")
@@ -1738,7 +1812,7 @@ ggml_vulkan: pipeline stats for matmul_quant_f32_f16acc_aligned_1:
                 "quant": "q4_K",
                 "op": "mul_mm_scalar",
                 "eval_kind": "hardware",
-                "eval_source": "remote_ssh:simon-gpu:gpu0",
+                "eval_source": "remote_ssh:gpu-node-01:gpu0",
                 "budget": 8,
                 "map_elites_best": {"genome": win_q4k.to_dict(), "gflops": 240.0},
                 "map_elites_abba": {
@@ -1812,6 +1886,38 @@ ggml_vulkan: pipeline stats for matmul_quant_f32_f16acc_aligned_1:
         del a_nobudget.abba_receipts[rk_i]["budget"]
         del a_nobudget.abba_receipts[rk_i]["random_search_control"]["budget"]
         self.assertIsNone(select_intel_gen9_winner(a_nobudget, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
+
+        # Astra Pass 4: Reject unequal evaluation budgets across receipt & random_search_control
+        a_mismatch_eb = _valid_hw_p3()
+        a_mismatch_eb.abba_receipts[rk_i]["eval_budget"] = 16
+        self.assertIsNone(select_intel_gen9_winner(a_mismatch_eb, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
+
+        a_mismatch_b = _valid_hw_p3()
+        a_mismatch_b.abba_receipts[rk_i]["budget"] = 16
+        a_mismatch_b.abba_receipts[rk_i]["random_search_control"]["evals_used"] = 16
+        self.assertIsNone(select_intel_gen9_winner(a_mismatch_b, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
+
+        a_over_evals = _valid_hw_p3()
+        a_over_evals.abba_receipts[rk_i]["random_search_control"]["evals_used"] = 12
+        self.assertIsNone(select_intel_gen9_winner(a_over_evals, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
+
+        for extra_key in ("eval_budget", "evolve_evals", "evals_used", "n_evals"):
+            a_extra_bad = _valid_hw_p3()
+            a_extra_bad.abba_receipts[rk_i][extra_key] = 12
+            self.assertIsNone(select_intel_gen9_winner(a_extra_bad, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True), extra_key)
+            for bad_val in (0, -4, True, "8"):
+                a_extra_type = _valid_hw_p3()
+                a_extra_type.abba_receipts[rk_i][extra_key] = bad_val
+                self.assertIsNone(select_intel_gen9_winner(a_extra_type, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True), (extra_key, bad_val))
+
+        a_equal_all = _valid_hw_p3()
+        a_equal_all.abba_receipts[rk_i]["eval_budget"] = 8
+        a_equal_all.abba_receipts[rk_i]["evolve_evals"] = 8
+        a_equal_all.abba_receipts[rk_i]["evals_used"] = 8
+        a_equal_all.abba_receipts[rk_i]["n_evals"] = 8
+        a_equal_all.abba_receipts[rk_i]["random_search_control"]["eval_budget"] = 8
+        a_equal_all.abba_receipts[rk_i]["random_search_control"]["n_evals"] = 8
+        self.assertIsNotNone(select_intel_gen9_winner(a_equal_all, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
 
         # Reject device/quant mismatch on receipt top-level, matched archive elite, and candidate genome
         a_bad_dev = _valid_hw_p3()
