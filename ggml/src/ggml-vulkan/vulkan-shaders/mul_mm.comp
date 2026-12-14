@@ -282,16 +282,51 @@ layout(constant_id = 15) const bool stream_k = false;
 #define SHMEM_STRIDE (BK / 2 + SHMEM_STRIDE_PAD)
 #define NUM_WARPS (BLOCK_SIZE / WARP)
 
+#if defined(COOPMAT) && defined(FLOAT16) && !defined(MUL_MAT_ID) && !defined(DATA_A_BF16) && !defined(DATA_B_BF16) && (LOAD_VEC_B == 8)
+#define AGX_CAN_PREFETCH_B 1
+layout(constant_id = 18) const bool AGX_PREFETCH_B = false;
+#else
+const bool AGX_PREFETCH_B = false;
+#endif
+
+#if defined(COOPMAT) && defined(ACC_F16) && defined(ACC_TYPE_MAX) && defined(FLOAT16) && !defined(DATA_A_BF16) && !defined(MUL_MAT_ID) && !defined(NEEDS_INIT_IQ_SHMEM) && !defined(DATA_A_MXFP4) && !defined(DATA_A_NVFP4)
+#define AGX_CAN_BK32_PINGPONG 1
+layout(constant_id = 19) const uint AGX_BK32_PINGPONG = 0u;
+#ifdef MULMAT_QUANT
+const bool AGX_PINGPONG_TYPE_ALLOWED =
+    (MmTypeA != GGML_TYPE_BF16) &&
+    (MmTypeA != GGML_TYPE_IQ1_S) && (MmTypeA != GGML_TYPE_IQ1_M) &&
+    (MmTypeA != GGML_TYPE_IQ2_XXS) && (MmTypeA != GGML_TYPE_IQ2_XS) && (MmTypeA != GGML_TYPE_IQ2_S) &&
+    (MmTypeA != GGML_TYPE_IQ3_XXS) && (MmTypeA != GGML_TYPE_IQ3_S) &&
+    (MmTypeA != GGML_TYPE_IQ4_NL) && (MmTypeA != GGML_TYPE_IQ4_XS) &&
+    (MmTypeA != GGML_TYPE_MXFP4) && (MmTypeA != GGML_TYPE_NVFP4) &&
+    (MmTypeA != GGML_TYPE_MXFP4_SB16);
+#else
+const bool AGX_PINGPONG_TYPE_ALLOWED = true;
+#endif
+const bool AGX_PINGPONG_ACTIVE = (AGX_BK32_PINGPONG != 0u) && AGX_PINGPONG_TYPE_ALLOWED;
+const uint AGX_SHMEM_BANKS = AGX_PINGPONG_ACTIVE ? 2u : 1u;
+const uint BUF_A_BANK_STRIDE = BM * SHMEM_STRIDE;
+uint agx_write_bank = 0u;
+#else
+const uint AGX_BK32_PINGPONG = 0u;
+const bool AGX_PINGPONG_ACTIVE = false;
+const uint AGX_SHMEM_BANKS = 1u;
+#endif
+
 #if defined(COOPMAT) && defined(ACC_TYPE_MAX) && defined(FLOAT16) && !defined(DATA_A_BF16)
 #define COOPMAT_STAGE_ALIAS_BUF_A 1
-shared FLOAT_TYPEV2 buf_a[(BM * SHMEM_STRIDE >= NUM_WARPS * (TM * TN / 2)) ? (BM * SHMEM_STRIDE) : (NUM_WARPS * (TM * TN / 2))];
+shared FLOAT_TYPEV2 buf_a[(AGX_SHMEM_BANKS * BM * SHMEM_STRIDE >= NUM_WARPS * (TM * TN / 2)) ? (AGX_SHMEM_BANKS * BM * SHMEM_STRIDE) : (NUM_WARPS * (TM * TN / 2))];
 #else
-shared FLOAT_TYPEV2 buf_a[BM * SHMEM_STRIDE];
+shared FLOAT_TYPEV2 buf_a[AGX_SHMEM_BANKS * BM * SHMEM_STRIDE];
 #endif
 #if defined(COOPMAT) && defined(FLOAT16)
 #define COOPMAT_B_ROW_MAJOR 1
 #define B_RM_STRIDE (BN + 2 * SHMEM_STRIDE_PAD)
-shared FLOAT_TYPE buf_b_rm[BK * B_RM_STRIDE];
+#ifdef AGX_CAN_BK32_PINGPONG
+const uint BUF_B_RM_BANK_STRIDE = BK * B_RM_STRIDE;
+#endif
+shared FLOAT_TYPE buf_b_rm[AGX_SHMEM_BANKS * BK * B_RM_STRIDE];
 #else
 shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
 #endif
@@ -483,6 +518,9 @@ void main() {
     const uint max_col_b = min(BN - 1u, p.N - 1u - ic * BN);
 #endif
 
+#if defined(AGX_CAN_PREFETCH_B) || defined(AGX_CAN_BK32_PINGPONG)
+    if (!AGX_PINGPONG_ACTIVE && !AGX_PREFETCH_B) {
+#endif
     for (uint block = start_k; block < end_k; block += BK) {
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
             if (loadc_a + l < BM) {
@@ -611,6 +649,141 @@ void main() {
 
         barrier();
     }
+#if defined(AGX_CAN_PREFETCH_B) || defined(AGX_CAN_BK32_PINGPONG)
+    }
+#ifdef AGX_CAN_BK32_PINGPONG
+    else if (AGX_PINGPONG_ACTIVE) {
+        if (start_k < end_k) {
+            agx_write_bank = 0u;
+            [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
+                if (loadc_a + l < BM) {
+                    const uint dst_col_a = loadc_a + l;
+                    const uint src_col_a = min(dst_col_a, max_col_a);
+                    load_a_to_shmem(pos_a, loadr_a, dst_col_a, src_col_a, ir * BM + dst_col_a, start_k, end_k);
+                }
+            }
+            [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {
+                if (loadc_b + l < BN) {
+                    const uint dst_col_b = loadc_b + l;
+                    const uint src_col_b = min(dst_col_b, max_col_b);
+                    load_b_to_shmem(pos_b, loadr_b, dst_col_b, src_col_b, ic * BN + dst_col_b, start_k, end_k);
+                }
+            }
+            barrier();
+            pos_a += BK / LOAD_VEC_A_EFF;
+            pos_b += BK / LOAD_VEC_B_EFF;
+
+            uint read_bank = 0u;
+            for (uint block = start_k; block < end_k; block += BK) {
+                const uint next_block = block + BK;
+                const bool has_next = (next_block < end_k);
+                const uint write_bank = read_bank ^ 1u;
+                if (has_next) {
+                    agx_write_bank = write_bank;
+                    [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
+                        if (loadc_a + l < BM) {
+                            const uint dst_col_a = loadc_a + l;
+                            const uint src_col_a = min(dst_col_a, max_col_a);
+                            load_a_to_shmem(pos_a, loadr_a, dst_col_a, src_col_a, ir * BM + dst_col_a, next_block, end_k);
+                        }
+                    }
+                    [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {
+                        if (loadc_b + l < BN) {
+                            const uint dst_col_b = loadc_b + l;
+                            const uint src_col_b = min(dst_col_b, max_col_b);
+                            load_b_to_shmem(pos_b, loadr_b, dst_col_b, src_col_b, ic * BN + dst_col_b, next_block, end_k);
+                        }
+                    }
+                    pos_a += BK / LOAD_VEC_A_EFF;
+                    pos_b += BK / LOAD_VEC_B_EFF;
+                }
+
+                const uint a_bank_off = read_bank * BUF_A_BANK_STRIDE;
+                const uint b_bank_off = read_bank * BUF_B_RM_BANK_STRIDE;
+                [[unroll]] for (uint i = 0; i < BK; i += TK) {
+                    coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b_col[cms_per_col];
+                    [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+                        coopMatLoad(cache_b_col[cm_col], buf_b_rm, b_bank_off + i * B_RM_STRIDE + warp_c * WN + cm_col * TN, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                    [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                        coopMatLoad(cache_a, buf_a, a_bank_off + a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
+                        [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+                            sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b_col[cm_col], sums[cm_col * cms_per_row + cm_row]);
+                        }
+                    }
+                }
+                barrier();
+                read_bank = write_bank;
+            }
+        }
+    }
+#endif
+#ifdef AGX_CAN_PREFETCH_B
+    else {
+        bool has_prefetched_b = false;
+        FLOAT_TYPEV8 pref_b_aligned;
+        FLOAT_TYPEV2 pref_b_unaligned;
+        const uint src_col_b0 = min(loadc_b, max_col_b);
+
+        for (uint block = start_k; block < end_k; block += BK) {
+            if (loadc_b < BN) {
+                if (has_prefetched_b) {
+                    if (ALIGNED != 0) {
+                        publish_b_vec_aligned(loadr_b, loadc_b, pref_b_aligned);
+                    } else {
+                        publish_b_vec_unaligned(loadr_b, loadc_b, pref_b_unaligned);
+                    }
+                } else {
+                    load_b_to_shmem(pos_b, loadr_b, loadc_b, src_col_b0, ic * BN + loadc_b, block, end_k);
+                }
+            }
+            [[unroll]] for (uint l = loadstride_b; l < BN; l += loadstride_b) {
+                if (loadc_b + l < BN) {
+                    const uint dst_col_b = loadc_b + l;
+                    const uint src_col_b = min(dst_col_b, max_col_b);
+                    load_b_to_shmem(pos_b, loadr_b, dst_col_b, src_col_b, ic * BN + dst_col_b, block, end_k);
+                }
+            }
+            [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
+                if (loadc_a + l < BM) {
+                    const uint dst_col_a = loadc_a + l;
+                    const uint src_col_a = min(dst_col_a, max_col_a);
+                    load_a_to_shmem(pos_a, loadr_a, dst_col_a, src_col_a, ir * BM + dst_col_a, block, end_k);
+                }
+            }
+
+            barrier();
+
+            pos_a += BK / LOAD_VEC_A_EFF;
+            pos_b += BK / LOAD_VEC_B_EFF;
+
+            const bool do_prefetch_next_b = (block + BK < end_k) && (loadc_b < BN);
+            [[unroll]] for (uint i = 0; i < BK; i += TK) {
+                coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b_col[cms_per_col];
+                [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+                    coopMatLoad(cache_b_col[cm_col], buf_b_rm, i * B_RM_STRIDE + warp_c * WN + cm_col * TN, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                }
+                if (i + TK >= BK && do_prefetch_next_b) {
+                    if (ALIGNED != 0) {
+                        pref_b_aligned = load_b_vec_aligned(pos_b, loadr_b, src_col_b0);
+                    } else {
+                        pref_b_unaligned = load_b_vec_unaligned(pos_b, loadr_b, src_col_b0, ic * BN + loadc_b, block + BK, end_k);
+                    }
+                }
+                [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                    coopMatLoad(cache_a, buf_a, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+                        sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b_col[cm_col], sums[cm_col * cms_per_row + cm_row]);
+                    }
+                }
+            }
+
+            has_prefetched_b = (block + BK < end_k);
+            barrier();
+        }
+    }
+#endif
+#endif
 
 #if defined(ACC_TYPE_MAX)
 #ifdef COOPMAT

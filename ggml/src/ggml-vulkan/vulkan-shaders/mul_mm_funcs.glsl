@@ -17,6 +17,17 @@ void store_a(uint m, uint k_pair, FLOAT_TYPEV2 value) {
     buf_a[a_shmem_index(m, k_pair)] = value;
 }
 
+#ifdef AGX_CAN_BK32_PINGPONG
+void store_a_agx(uint m, uint k_pair, FLOAT_TYPEV2 value) {
+    if (AGX_PINGPONG_ACTIVE) {
+        buf_a[agx_write_bank * BUF_A_BANK_STRIDE + a_shmem_index(m, k_pair)] = value;
+        return;
+    }
+    store_a(m, k_pair, value);
+}
+#define store_a store_a_agx
+#endif
+
 #ifdef MULMAT_QUANT
 float mxfp4_nib_val(const uint n) {
     const uint k = n & 7u;
@@ -1279,7 +1290,61 @@ void store_b(uint n, uint k_pair, FLOAT_TYPEV2 value) {
 #endif
 }
 
+#ifdef AGX_CAN_BK32_PINGPONG
+void store_b_agx(uint n, uint k_pair, FLOAT_TYPEV2 value) {
+    if (AGX_PINGPONG_ACTIVE) {
+#ifdef COOPMAT_B_ROW_MAJOR
+        const uint k = k_pair * 2;
+        buf_b_rm[agx_write_bank * BUF_B_RM_BANK_STRIDE + k * B_RM_STRIDE + n] = value.x;
+        buf_b_rm[agx_write_bank * BUF_B_RM_BANK_STRIDE + (k + 1) * B_RM_STRIDE + n] = value.y;
+#else
+        buf_b[n * SHMEM_STRIDE + k_pair] = value;
+#endif
+        return;
+    }
+    store_b(n, k_pair, value);
+}
+#define store_b store_b_agx
+#endif
+
 #if !defined(MUL_MAT_ID)
+#ifdef AGX_CAN_PREFETCH_B
+FLOAT_TYPEV8 load_b_vec_aligned(const uint pos_b, const uint row, const uint src_col) {
+    const uint idx = pos_b + src_col * p.stride_b / LOAD_VEC_B + row;
+    return FLOAT_TYPEV8(data_b[idx]);
+}
+
+void publish_b_vec_aligned(const uint row, const uint col, const FLOAT_TYPEV8 bb) {
+    const uint k_pair = row * LOAD_VEC_B / 2;
+    store_b(col, k_pair + 0, bb[0].xy);
+    store_b(col, k_pair + 1, bb[0].zw);
+    store_b(col, k_pair + 2, bb[1].xy);
+    store_b(col, k_pair + 3, bb[1].zw);
+}
+
+FLOAT_TYPEV2 load_b_vec_unaligned(const uint pos_b, const uint row, const uint src_col, const uint idx_n, const uint block, const uint end_k) {
+    const uint idx = pos_b + src_col * p.stride_b + row * 2;
+    if (idx_n < p.N && block + row * 2 + 1 < end_k) {
+        return FLOAT_TYPEV2(TO_FLOAT_TYPE(data_b_scalar[idx]),
+                            TO_FLOAT_TYPE(data_b_scalar[idx + 1]));
+    } else if (idx_n < p.N && block + row * 2 < end_k) {
+        return FLOAT_TYPEV2(TO_FLOAT_TYPE(data_b_scalar[idx]), 0.0f);
+    }
+    return FLOAT_TYPEV2(0.0f);
+}
+
+void publish_b_vec_unaligned(const uint row, const uint col, const FLOAT_TYPEV2 bv) {
+    store_b(col, row, bv);
+}
+
+void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uint src_col, const uint idx_n, const uint block, const uint end_k) {
+    if (ALIGNED != 0) {
+        publish_b_vec_aligned(row, col, load_b_vec_aligned(pos_b, row, src_col));
+        return;
+    }
+    publish_b_vec_unaligned(row, col, load_b_vec_unaligned(pos_b, row, src_col, idx_n, block, end_k));
+}
+#else
 void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uint src_col, const uint idx_n, const uint block, const uint end_k) {
 #if LOAD_VEC_B == 8
     if (ALIGNED != 0) {
@@ -1317,6 +1382,7 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
         store_b(col, row, FLOAT_TYPEV2(0.0f));
     }
 }
+#endif
 #else
 void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uint ic, const uint _ne1, const uint block, const uint end_k) {
 #if LOAD_VEC_B == 8
@@ -1361,4 +1427,9 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
         store_b(col, row, FLOAT_TYPEV2(0.0f));
     }
 }
+#endif
+
+#ifdef AGX_CAN_BK32_PINGPONG
+#undef store_a
+#undef store_b
 #endif
