@@ -96,6 +96,8 @@ class AbbaResult:
     b_stack_bytes: Optional[int] = None
     a_dispatch_width: Optional[int] = None
     b_dispatch_width: Optional[int] = None
+    effective_iters: Optional[int] = None
+    baab_alternation: bool = False
 
 
 def _opt_int(d: Mapping[str, Any], key: str) -> Optional[int]:
@@ -471,7 +473,7 @@ def run_remote_eval(
         "--spv", remote_spv,
         *_runner_flags(genome, emitted, ""),
     ]
-    run_part = (f"{vk_env} " if vk_env else "") + " ".join(args)
+    run_part = (f"{vk_env} " if vk_env else "") + " ".join(shlex.quote(a) for a in args)
     env_cmd = _inline_safety_prefix(gpu_index, vram_cap) + run_part
     res = subprocess.run(["ssh", "-o", "BatchMode=yes", host, env_cmd], text=True, capture_output=True)
     if res.returncode == 91:
@@ -544,7 +546,86 @@ def parse_abba_result_json(data: Mapping[str, Any], est_mib: float) -> AbbaResul
         b_stack_bytes=_opt_int(b, "stack_bytes"),
         a_dispatch_width=_opt_int(a, "dispatch_width"),
         b_dispatch_width=_opt_int(b, "dispatch_width"),
+        effective_iters=_opt_int(data, "effective_iters"),
+        baab_alternation=_opt_strict_bool(data, "baab_alternation", default=False),
     )
+
+
+def _run_remote_paired_runner(
+    mode: str,
+    genome_a: KernelGenome,
+    emitted_a: EmittedShader,
+    genome_b: KernelGenome,
+    emitted_b: EmittedShader,
+    m: int,
+    n: int,
+    k: int,
+    *,
+    host: str,
+    gpu_index: int,
+    max_vram_mib: Optional[float],
+    warmup: int,
+    iters: int,
+    rounds: int,
+    seed: int,
+    auto_min_leg_ms: float,
+    profile: Optional[DeviceProfile],
+    env_overrides: Tuple[Tuple[str, str], ...],
+) -> Tuple[Optional[Dict[str, Any]], float, str]:
+    """Execute vk_runner in paired 'abba' or 'aa' mode with strict safety & device checks."""
+    assert_safe_target(host, gpu_index)
+    min_leg_ms = _req_finite_float(auto_min_leg_ms, "auto_min_leg_ms", min_val=0.0)
+    if env_overrides:
+        unsupported = [k_env for k_env, _ in env_overrides if k_env not in REMOTE_FORWARDED_ENV_KEYS]
+        if unsupported:
+            raise ValueError(f"Remote vk_runner adapter does not forward env_overrides: {unsupported}")
+    vram_cap = float(MAX_RTX2060_VRAM_MIB if gpu_index == 1 else MAX_INTEL_UMA_MIB) if max_vram_mib is None else float(max_vram_mib)
+    prof = resolve_device_profile(genome_a.device_profile, profile=profile)
+    b_type = mul_mm_b_type(genome_a, prof)
+    est_mib = estimate_vram_mib(genome_a.op, genome_a.quant_type, m, n, k, b_type=b_type)
+    if est_mib > vram_cap:
+        return None, est_mib, f"VRAM {est_mib:.1f} > {vram_cap:.1f}"
+
+    remote_bin = ensure_remote_vk_runner(host)
+    remote_spv_a = _upload_spv(host, emitted_a.spv_path)
+    remote_spv_b = remote_spv_a if emitted_b.spv_path == emitted_a.spv_path else _upload_spv(host, emitted_b.spv_path)
+    vk_env, dev_args = _vk_env_and_device_args(gpu_index, profile=prof)
+
+    args = [
+        remote_bin,
+        "--mode", mode,
+        "--op", _runner_op_name(genome_a),
+        "--quant", genome_a.quant_type,
+        "--b-type", b_type,
+        "--m", str(m), "--n", str(n), "--k", str(k),
+        "--max-vram-mib", f"{vram_cap:.1f}",
+        *dev_args,
+        "--warmup", str(warmup), "--iters", str(iters), "--rounds", str(rounds), "--seed", str(seed),
+    ]
+    if min_leg_ms > 0.0:
+        args.extend(["--auto-min-leg-ms", f"{min_leg_ms:.3f}"])
+    args.extend([
+        "--spv", remote_spv_a,
+        *_runner_flags(genome_a, emitted_a, ""),
+        "--spv-b", remote_spv_b,
+        *_runner_flags(genome_b, emitted_b, "-b"),
+    ])
+    run_part = (f"{vk_env} " if vk_env else "") + " ".join(shlex.quote(a) for a in args)
+    env_cmd = _inline_safety_prefix(gpu_index, vram_cap) + run_part
+    res = subprocess.run(["ssh", "-o", "BatchMode=yes", host, env_cmd], text=True, capture_output=True)
+    if res.returncode == 91:
+        raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {res.stderr.strip()}")
+    if res.returncode == 92:
+        raise RuntimeError(f"Memory safety guard failed on {host}: {res.stderr.strip()}")
+    if res.returncode != 0:
+        return None, est_mib, res.stderr.strip() or res.stdout.strip()
+
+    data = json.loads(res.stdout.strip().splitlines()[-1])
+    dev_name = str(data.get("device_name", ""))
+    expected_tok = _expected_vendor_token(gpu_index, prof)
+    if expected_tok and expected_tok.lower() not in dev_name.lower():
+        raise RuntimeError(f"Expected {expected_tok} device for gpu_index={gpu_index}, got {dev_name!r}")
+    return data, est_mib, ""
 
 
 def run_remote_abba(
@@ -564,57 +645,52 @@ def run_remote_abba(
     seed: int = 42,
     profile: Optional[DeviceProfile] = None,
     env_overrides: Tuple[Tuple[str, str], ...] = (),
+    auto_min_leg_ms: float = 0.0,
 ) -> AbbaResult:
-    """Run interleaved A-B-B-A verification + timing on identical GPU buffers."""
-    assert_safe_target(host, gpu_index)
-    if env_overrides:
-        unsupported = [k_env for k_env, _ in env_overrides if k_env not in REMOTE_FORWARDED_ENV_KEYS]
-        if unsupported:
-            raise ValueError(f"Remote vk_runner adapter does not forward env_overrides: {unsupported}")
-    vram_cap = float(MAX_RTX2060_VRAM_MIB if gpu_index == 1 else MAX_INTEL_UMA_MIB) if max_vram_mib is None else float(max_vram_mib)
-    prof = resolve_device_profile(genome_a.device_profile, profile=profile)
-    b_type = mul_mm_b_type(genome_a, prof)
-    est_mib = estimate_vram_mib(genome_a.op, genome_a.quant_type, m, n, k, b_type=b_type)
-    if est_mib > vram_cap:
-        return AbbaResult(False, False, False, False, 1.0, 1.0, 0.0, None, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, est_mib, f"VRAM {est_mib:.1f} > {vram_cap:.1f}")
-
-    remote_bin = ensure_remote_vk_runner(host)
-    remote_spv_a = _upload_spv(host, emitted_a.spv_path)
-    remote_spv_b = _upload_spv(host, emitted_b.spv_path)
-    vk_env, dev_args = _vk_env_and_device_args(gpu_index, profile=prof)
-
-    args = [
-        remote_bin,
-        "--mode", "abba",
-        "--op", _runner_op_name(genome_a),
-        "--quant", genome_a.quant_type,
-        "--b-type", b_type,
-        "--m", str(m), "--n", str(n), "--k", str(k),
-        "--max-vram-mib", f"{vram_cap:.1f}",
-        *dev_args,
-        "--warmup", str(warmup), "--iters", str(iters), "--rounds", str(rounds), "--seed", str(seed),
-        "--spv", remote_spv_a,
-        *_runner_flags(genome_a, emitted_a, ""),
-        "--spv-b", remote_spv_b,
-        *_runner_flags(genome_b, emitted_b, "-b"),
-    ]
-    run_part = (f"{vk_env} " if vk_env else "") + " ".join(args)
-    env_cmd = _inline_safety_prefix(gpu_index, vram_cap) + run_part
-    res = subprocess.run(["ssh", "-o", "BatchMode=yes", host, env_cmd], text=True, capture_output=True)
-    if res.returncode == 91:
-        raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {res.stderr.strip()}")
-    if res.returncode == 92:
-        raise RuntimeError(f"Memory safety guard failed on {host}: {res.stderr.strip()}")
-    if res.returncode != 0:
-        err = res.stderr.strip() or res.stdout.strip()
+    """Run interleaved A-B-B-A / B-A-A-B verification + timing on identical GPU buffers."""
+    data, est_mib, err = _run_remote_paired_runner(
+        "abba", genome_a, emitted_a, genome_b, emitted_b, m, n, k,
+        host=host, gpu_index=gpu_index, max_vram_mib=max_vram_mib,
+        warmup=warmup, iters=iters, rounds=rounds, seed=seed,
+        auto_min_leg_ms=auto_min_leg_ms, profile=profile, env_overrides=env_overrides,
+    )
+    if data is None:
         return AbbaResult(False, False, False, False, 1.0, 1.0, 0.0, None, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, est_mib, err)
-
-    data = json.loads(res.stdout.strip().splitlines()[-1])
-    dev_name = str(data.get("device_name", ""))
-    expected_tok = _expected_vendor_token(gpu_index, prof)
-    if expected_tok and expected_tok.lower() not in dev_name.lower():
-        raise RuntimeError(f"Expected {expected_tok} device for gpu_index={gpu_index}, got {dev_name!r}")
     return parse_abba_result_json(data, est_mib)
+
+
+def calibrate_aa_noise_floor(
+    genome: KernelGenome,
+    emitted: EmittedShader,
+    m: int,
+    n: int,
+    k: int,
+    host: str = REMOTE_HOST,
+    gpu_index: int = 1,
+    max_vram_mib: Optional[float] = None,
+    warmup: int = 3,
+    iters: int = 10,
+    rounds: int = 6,
+    seed: int = 42,
+    auto_min_leg_ms: float = 0.0,
+    profile: Optional[DeviceProfile] = None,
+    env_overrides: Tuple[Tuple[str, str], ...] = (),
+) -> Tuple[float, float, float]:
+    """Run A/A self-calibration via vk_runner and return (noise_floor_pct, ci95_low_pct, ci95_high_pct)."""
+    data, est_mib, err = _run_remote_paired_runner(
+        "aa", genome, emitted, genome, emitted, m, n, k,
+        host=host, gpu_index=gpu_index, max_vram_mib=max_vram_mib,
+        warmup=warmup, iters=iters, rounds=rounds, seed=seed,
+        auto_min_leg_ms=auto_min_leg_ms, profile=profile, env_overrides=env_overrides,
+    )
+    if data is None:
+        raise RuntimeError(f"A/A calibration failed on {host}: {err}")
+    parsed = parse_abba_result_json(data, est_mib)
+    if "aa_noise_floor_pct" in data and data["aa_noise_floor_pct"] is not None:
+        noise_floor_pct = _req_finite_float(data["aa_noise_floor_pct"], "aa_noise_floor_pct", min_val=0.0)
+    else:
+        noise_floor_pct = abs(parsed.speedup_pct)
+    return (float(noise_floor_pct), float(parsed.ci95_low_pct), float(parsed.ci95_high_pct))
 
 
 def run_remote_z3_proofs(swizzle_specs: List[Dict[str, Any]], host: str = REMOTE_HOST) -> Dict[str, Any]:

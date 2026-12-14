@@ -22,7 +22,7 @@ from .kernel_space import (
     mutate,
     sample_random_genome,
 )
-from .static_prefilter import PrefilterVerdict, static_prefilter
+from .static_prefilter import OnlineRidgeSurrogate, PrefilterVerdict, static_prefilter
 
 DEFAULT_ARCHIVE_PATH = Path(__file__).resolve().parent / "archive" / "map_elites_archive.json"
 
@@ -419,6 +419,7 @@ def run_static_prefilter_sweep(
     n: int = 512,
     k: int = 14336,
     compile_spirv: bool = True,
+    surrogate: Optional[OnlineRidgeSurrogate] = None,
 ) -> Dict[str, Any]:
     """Populate MAP-Elites static archive across a device/op/quant/shape regime."""
     seeds = _seed_structured_candidates(profile, op, quant_type, m, n, k)
@@ -426,7 +427,7 @@ def run_static_prefilter_sweep(
     passed = 0
     inserted = 0
     for g in seeds:
-        v = static_prefilter(g, profile, m=m, n=n, k=k, compile_spirv=compile_spirv)
+        v = static_prefilter(g, profile, m=m, n=n, k=k, compile_spirv=compile_spirv, surrogate=surrogate)
         if not v.passed:
             continue
         passed += 1
@@ -473,6 +474,7 @@ def run_evolution_campaign(
     rounds: int = 5,
     abba_rounds: int = 6,
     archive_path: Optional[Path] = None,
+    surrogate: Optional[OnlineRidgeSurrogate] = None,
 ) -> Dict[str, Any]:
     """
     Run Constrained MAP-Elites with GF(2) + static pre-filtering against equal-budget
@@ -510,6 +512,25 @@ def run_evolution_campaign(
             )
             hw_evals_used += 1
             eval_cache[gid] = (res, v)
+            if (
+                surrogate is not None
+                and res.ok
+                and res.parity_ok
+                and res.nan_inf == 0
+                and res.gflops > 0.0
+                and v.emitted is not None
+                and v.emitted.spv_path.is_file()
+            ):
+                from .static_prefilter import SpirvStaticFeatureExtractor
+
+                try:
+                    feats = SpirvStaticFeatureExtractor.extract_vector(
+                        spv_bytes=v.emitted.spv_path.read_bytes(), genome=g
+                    )
+                    surrogate.add_observation(feats, float(res.gflops))
+                    surrogate.fit()
+                except (OSError, ValueError):
+                    pass
         feasible = (
             res.ok
             and res.parity_ok
@@ -557,7 +578,7 @@ def run_evolution_campaign(
     surviving_by_bd: Dict[Tuple[int, int, int], List[Tuple[KernelGenome, PrefilterVerdict]]] = {}
     for g in raw_seeds:
         prefilter_checked += 1
-        v = static_prefilter(g, profile, m=m, n=n, k=k, compile_spirv=True)
+        v = static_prefilter(g, profile, m=m, n=n, k=k, compile_spirv=True, surrogate=surrogate)
         if not v.passed:
             prefilter_rejected += 1
             continue
@@ -616,7 +637,7 @@ def run_evolution_campaign(
         if child.genome_id() in eval_cache:
             continue
         prefilter_checked += 1
-        v = static_prefilter(child, profile, m=m, n=n, k=k, compile_spirv=True)
+        v = static_prefilter(child, profile, m=m, n=n, k=k, compile_spirv=True, surrogate=surrogate)
         if not v.passed:
             prefilter_rejected += 1
             continue

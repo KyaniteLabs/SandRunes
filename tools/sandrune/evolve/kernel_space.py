@@ -81,6 +81,7 @@ class KernelGenome:
     use_hoist: int = 1
     q8_0_load_u32: int = 0
     lanes_per_block: int = 8
+    row_interleave_stride: int = 1
     lane_perm: Optional[WarpLanePermGF2] = None
     # Metadata
     origin: str = "evolved"
@@ -93,11 +94,17 @@ class KernelGenome:
             raise ValueError(f"Unsupported quant_type {self.quant_type!r}")
         if self.reduction not in ("subgroup_no_shmem", "hybrid", "shmem"):
             raise ValueError(f"Invalid reduction {self.reduction!r}")
+        if type(self.row_interleave_stride) is not int or self.row_interleave_stride not in (1, 2, 4):
+            raise ValueError(
+                f"Invalid row_interleave_stride {self.row_interleave_stride!r}; must be 1, 2, or 4"
+            )
 
     def canonical_dict(self) -> Dict[str, Any]:
         d = asdict(self)
         d.pop("origin", None)
         d.pop("extra", None)
+        if d.get("row_interleave_stride", 1) == 1:
+            d.pop("row_interleave_stride", None)
         return d
 
     def genome_id(self) -> str:
@@ -659,9 +666,16 @@ def mutate(genome: KernelGenome, rng: random.Random, profile: DeviceProfile, n_c
         else:
             ws = profile.warp_size
             lane_bits = int(math.log2(max(2, ws)))
-            choice = rng.choice(["rows", "wg", "reduction", "unroll", "hoist", "lane_perm", "q8_u32"])
+            choices = ["rows", "wg", "reduction", "unroll", "hoist", "lane_perm", "q8_u32"]
+            if genome.op == "mul_mat_vecq" and genome.num_rows >= 2:
+                choices.append("row_interleave")
+            choice = rng.choice(choices)
             if choice == "rows":
-                d["num_rows"] = rng.choice([1, 2, 3, 4, 6, 8])
+                new_rows = rng.choice([1, 2, 3, 4, 6, 8])
+                d["num_rows"] = new_rows
+                cur_stride = int(d.get("row_interleave_stride", 1))
+                if cur_stride > new_rows or (new_rows % cur_stride) != 0:
+                    d["row_interleave_stride"] = 1
             elif choice == "wg":
                 d["block_size"] = ws * rng.choice([1, 2, 4])
             elif choice == "reduction":
@@ -672,6 +686,11 @@ def mutate(genome: KernelGenome, rng: random.Random, profile: DeviceProfile, n_c
                 d["use_hoist"] = 1 - int(genome.use_hoist)
             elif choice == "q8_u32" and genome.quant_type == "q8_0":
                 d["q8_0_load_u32"] = 1 - int(genome.q8_0_load_u32)
+            elif choice == "row_interleave":
+                nr = int(d["num_rows"])
+                valid_strides = [s for s in (1, 2, 4) if s <= nr and (nr % s) == 0]
+                if valid_strides:
+                    d["row_interleave_stride"] = rng.choice(valid_strides)
             else:
                 if rng.random() < 0.3:
                     lp = WarpLanePermGF2.identity(lane_bits)
@@ -693,7 +712,7 @@ def crossover(g1: KernelGenome, g2: KernelGenome, rng: random.Random, profile: D
     keys = (
         ("bk", "shmem_pad", "stage_alias_buf_a", "k_loop_unroll", "load_unroll")
         if g1.op.startswith("mul_mm")
-        else ("num_rows", "block_size", "reduction", "k_unroll", "use_hoist", "q8_0_load_u32")
+        else ("num_rows", "block_size", "reduction", "k_unroll", "use_hoist", "q8_0_load_u32", "row_interleave_stride")
     )
     out = dict(d1)
     for k in keys:
@@ -703,8 +722,13 @@ def crossover(g1: KernelGenome, g2: KernelGenome, rng: random.Random, profile: D
         if (out["bm"], out["bn"], out["bk"], out["b_row_major"], out["warp_size"]) != (g1.bm, g1.bn, g1.bk, g1.b_row_major, g1.warp_size):
             out["swizzle_a"] = None
             out["swizzle_b"] = None
-    elif out.get("warp_size") != g1.warp_size:
-        out["lane_perm"] = None
+    else:
+        if out.get("warp_size") != g1.warp_size:
+            out["lane_perm"] = None
+        nr = int(out.get("num_rows", 1))
+        stride = int(out.get("row_interleave_stride", 1))
+        if g1.op != "mul_mat_vecq" or nr < 2 or stride > nr or (nr % stride) != 0:
+            out["row_interleave_stride"] = 1
     out["origin"] = "crossover"
     cand = KernelGenome.from_dict(out)
     if is_falsified_on_device(cand, profile) is None:
