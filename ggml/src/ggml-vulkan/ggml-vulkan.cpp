@@ -2459,10 +2459,18 @@ static bool ggml_vk_q6_k_shape_sb8_eligible(const vk_device & dev, const ggml_te
 static bool ggml_vk_q4_0_shape_sb8_eligible(const vk_device & dev, const ggml_tensor * tensor) {
     static const bool disable_q4_sb8 =
         getenv("GGML_VK_DISABLE_Q4_0_SB8") != nullptr && atoi(getenv("GGML_VK_DISABLE_Q4_0_SB8")) != 0;
+    static const bool force_q4_sb8 =
+        getenv("GGML_VK_FORCE_Q4_0_SB8") != nullptr && atoi(getenv("GGML_VK_FORCE_Q4_0_SB8")) != 0;
     if (disable_q4_sb8 || !tensor || !dev) {
         return false;
     }
     if (dev->coopmat2 || !dev->fp16) {
+        return false;
+    }
+    // RDNA2 (e.g. Steam Deck RADV Vangogh) hits 56 VGPRs / 18 waves-per-SIMD in Q4_0_SB8 n=1
+    // (-34% decode) and regresses n=512 prefill (-14%) and MUL_MAT_ID (-25..-42%); gate off by
+    // default unless GGML_VK_FORCE_Q4_0_SB8=1 is set.
+    if (!force_q4_sb8 && dev->architecture == vk_device_architecture::AMD_RDNA2) {
         return false;
     }
     const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
