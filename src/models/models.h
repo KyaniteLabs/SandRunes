@@ -3331,9 +3331,15 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
 };
 
 struct llama_model_qwen4exp : public llama_model_base {
-    llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
+    llama_model_qwen4exp(const struct llama_model_params & params);
+    ~llama_model_qwen4exp() override;
 
+    struct mtp_vocab_cache;
     class llm_graph_input_kpool;
+
+    ggml_tensor * get_or_build_mtp_sub_output(
+            const std::vector<int32_t> & ids,
+            const std::string          & ids_sha256) const;
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
@@ -3446,6 +3452,9 @@ struct llama_model_qwen4exp : public llama_model_base {
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+private:
+    mutable std::unique_ptr<mtp_vocab_cache> mtp_vocab_cache_ptr;
 };
 
 struct llama_model_qwen35moe : public llama_model_base {
