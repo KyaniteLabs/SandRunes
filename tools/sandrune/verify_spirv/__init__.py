@@ -19,4 +19,8 @@ __all__ = [
     "verifiers",
     "cegis",
     "remote",
+    "cert_checker",
+    "event_verifier",
+    "cross_stage",
+    "dag_cache",
 ]
