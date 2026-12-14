@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import itertools
 import json
 import math
 import random
@@ -388,6 +389,108 @@ class TestStabilityCert325AndCrouzeix(unittest.TestCase):
         self.assertGreater(cert_a2["rho"], 1.000000008)
         self.assertGreater(cert_a2["rho_upper"], 1.0)
         self.assertFalse(cert_a2["is_asymptotically_stable"])
+
+    def test_pass4_embedded_2x2_and_cyclic_jordan_p2_13_14(self) -> None:
+        # P2-13: Embedded / permuted / upper-triangular 2x2 A1 must preserve exact discriminant
+        e = 2.0 ** -32
+        t = 2.0 ** -28
+        a1 = [
+            [1.5 - e, 1.0 + t],
+            [-(1.0 - t) / 4.0, 0.5 - e],
+        ]
+        rho_a1 = stability_cert.spectral_radius(a1)
+        self.assertAlmostEqual(rho_a1, 1.0000000016298145, places=14)
+
+        diag_emb_a = [
+            [a1[0][0], a1[0][1], 0.0],
+            [a1[1][0], a1[1][1], 0.0],
+            [0.0, 0.0, 0.5],
+        ]
+        diag_emb_b = [
+            [0.5, 0.0, 0.0],
+            [0.0, a1[0][0], a1[0][1]],
+            [0.0, a1[1][0], a1[1][1]],
+        ]
+        perm_emb = [
+            [a1[0][0], 0.0, a1[0][1]],
+            [0.0, 0.5, 0.0],
+            [a1[1][0], 0.0, a1[1][1]],
+        ]
+        utri_emb = [
+            [a1[0][0], a1[0][1], 3.0],
+            [a1[1][0], a1[1][1], -2.0],
+            [0.0, 0.0, 0.5],
+        ]
+        for emb in (diag_emb_a, diag_emb_b, perm_emb, utri_emb):
+            self.assertAlmostEqual(stability_cert.spectral_radius(emb), rho_a1, places=14)
+            cert_emb = stability_cert.certify_transition_stability(emb, n_angles=180)
+            self.assertAlmostEqual(cert_emb["rho"], rho_a1, places=14)
+            self.assertGreater(cert_emb["rho_upper"], 1.0)
+            self.assertFalse(cert_emb["is_asymptotically_stable"])
+
+        # Direct test of complex 2x2 cancellation-free solver with ill-conditioned discriminant
+        eigs_c = stability_cert._eigenvalues_2x2_complex(
+            complex(a1[0][0], 0.0),
+            complex(a1[0][1], 0.0),
+            complex(a1[1][0], 0.0),
+            complex(a1[1][1], 0.0),
+        )
+        self.assertAlmostEqual(max(abs(z) for z in eigs_c), rho_a1, places=14)
+
+        # P2-14: Cyclic permutations of 3x3 Jordan + tiny feedback and higher-order cycles
+        d3 = 0.999999
+        j3_exp = d3 + 1e-5
+        j3_perms = [
+            [[d3, 0.0, 1.0], [1.0, d3, 0.0], [0.0, 1e-15, d3]],
+            [[d3, 1e-15, 0.0], [0.0, d3, 1.0], [1.0, 0.0, d3]],
+            [[d3, 1.0, 0.0], [0.0, d3, 1.0], [1e-15, 0.0, d3]],
+        ]
+        for j3 in j3_perms:
+            rho_j3 = stability_cert.spectral_radius(j3)
+            self.assertAlmostEqual(rho_j3, j3_exp, places=11)
+            cert_j3 = stability_cert.certify_transition_stability(j3, n_angles=180)
+            self.assertAlmostEqual(cert_j3["rho"], j3_exp, places=11)
+            self.assertGreater(cert_j3["rho_upper"], 1.0)
+            self.assertFalse(cert_j3["is_asymptotically_stable"])
+
+        # Coupled 4x4 cyclic Jordan (0.999^... with 1e-24 -> +1e-6) and 5x5 (1e-40 -> +1e-8)
+        j4 = [
+            [0.999, 0.0, 0.0, 1.0],
+            [1.0, 0.999, 0.0, 0.0],
+            [0.0, 1.0, 0.999, 0.0],
+            [0.0, 0.0, 1e-24, 0.999],
+        ]
+        self.assertAlmostEqual(stability_cert.spectral_radius(j4), 0.999 + 1e-6, places=7)
+
+        j5 = [
+            [0.99, 0.0, 0.0, 0.0, 1.0],
+            [1.0, 0.99, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.99, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.99, 0.0],
+            [0.0, 0.0, 0.0, 1e-40, 0.99],
+        ]
+        self.assertAlmostEqual(stability_cert.spectral_radius(j5), 0.99 + 1e-8, places=12)
+
+    def test_cyclic_feedback_survives_scaling_and_permutation(self) -> None:
+        diagonal = 0.999999
+        cycle = [[diagonal, 0.0, 1.0], [1.0, diagonal, 0.0], [0.0, 1e-15, diagonal]]
+        for exponent in (-960, -600, 600, 960):
+            for order in itertools.permutations(range(3)):
+                with self.subTest(exponent=exponent, order=order):
+                    scaled = [[math.ldexp(cycle[row][col], exponent) for col in order] for row in order]
+                    radius = stability_cert.spectral_radius(scaled)
+                    self.assertAlmostEqual(math.ldexp(radius, -exponent), diagonal + 1e-5, places=11)
+
+    def test_tiny_positive_edge_does_not_hide_unstable_cycle(self) -> None:
+        diagonal = 0.999999995
+        for edge in (1e-300, 1e-310, math.ulp(0.0)):
+            cycle = [[diagonal, 1.0, edge], [0.0, diagonal, 1.0], [1e-24, 0.0, diagonal]]
+            for order in itertools.permutations(range(3)):
+                with self.subTest(edge=edge, order=order):
+                    matrix = [[cycle[row][col] for col in order] for row in order]
+                    radius = stability_cert.spectral_radius(matrix)
+                    self.assertGreater(radius, 1.0)
+                    self.assertAlmostEqual(radius, diagonal + 1e-8, places=12)
 
     def test_gdn_schur_and_kloop_crouzeix_validation_and_dynamic_summary(self) -> None:
         with self.assertRaises(ValueError):

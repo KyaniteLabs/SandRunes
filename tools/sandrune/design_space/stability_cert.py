@@ -27,7 +27,6 @@ Audits two concrete SandRunes stability surfaces:
 
 from __future__ import annotations
 
-import cmath
 from decimal import Decimal, localcontext
 from fractions import Fraction
 import math
@@ -46,6 +45,7 @@ from ._common import (
 
 CROUZEIX_PALENCIA_CONST = 1.0 + math.sqrt(2.0)
 DEFAULT_T_PASSES = (1, 2, 4, 8, 16)
+_BALANCE_EXP_LIMIT = 900
 
 
 def mat_eye(n: int) -> list[list[float]]:
@@ -367,11 +367,172 @@ def _eigenvalues_2x2_real(a: float, b: float, c: float, d: float) -> list[comple
 def _eigenvalues_2x2_complex(
     a00: complex, a01: complex, a10: complex, a11: complex
 ) -> list[complex]:
-    """Cancellation-free closed-form eigenvalues of a complex 2x2 matrix."""
-    half_tr = 0.5 * (a00 + a11)
-    half_diff = 0.5 * (a00 - a11)
-    disc = cmath.sqrt(half_diff * half_diff + a01 * a10)
-    return [half_tr + disc, half_tr - disc]
+    """Exact Fraction + 100-digit Decimal closed-form eigenvalues of a complex 2x2 matrix."""
+    if a01 == 0.0 or a10 == 0.0:
+        return [complex(a00), complex(a11)]
+    ar0, ai0 = Fraction(a00.real), Fraction(a00.imag)
+    ar1, ai1 = Fraction(a01.real), Fraction(a01.imag)
+    br0, bi0 = Fraction(a10.real), Fraction(a10.imag)
+    br1, bi1 = Fraction(a11.real), Fraction(a11.imag)
+    ht_r = (ar0 + br1) / 2
+    ht_i = (ai0 + bi1) / 2
+    hd_r = (ar0 - br1) / 2
+    hd_i = (ai0 - bi1) / 2
+    disc_r = hd_r * hd_r - hd_i * hd_i + ar1 * br0 - ai1 * bi0
+    disc_i = 2 * hd_r * hd_i + ar1 * bi0 + ai1 * br0
+    with localcontext() as ctx:
+        ctx.prec = 100
+        htr_d = _dec_from_fraction(ht_r)
+        hti_d = _dec_from_fraction(ht_i)
+        dr_d = _dec_from_fraction(disc_r)
+        di_d = _dec_from_fraction(disc_i)
+        if disc_i == 0:
+            if disc_r >= 0:
+                sr = dr_d.sqrt() if disc_r > 0 else Decimal(0)
+                si = Decimal(0)
+            else:
+                sr = Decimal(0)
+                si = (-dr_d).sqrt()
+        else:
+            rad = (dr_d * dr_d + di_d * di_d).sqrt()
+            two = Decimal(2)
+            if disc_r >= 0:
+                sr = ((rad + dr_d) / two).sqrt()
+                si = di_d / (two * sr)
+            else:
+                si_mag = ((rad - dr_d) / two).sqrt()
+                si = si_mag if disc_i > 0 else -si_mag
+                sr = abs(di_d) / (two * si_mag)
+        return [
+            complex(float(htr_d + sr), float(hti_d + si)),
+            complex(float(htr_d - sr), float(hti_d - si)),
+        ]
+
+
+def _tarjan_scc_blocks(mat: Sequence[Sequence[float]]) -> list[list[int]]:
+    """
+    Partition directed sparsity graph (mat[i][j] != 0.0) into strongly connected
+    components via iterative Tarjan's algorithm so block-reducible / permuted
+    matrices decompose cleanly before Hessenberg + QR.
+    """
+    n = len(mat)
+    adj = [
+        [w for w in range(n) if mat[v][w] != 0.0 and w != v]
+        for v in range(n)
+    ]
+    index = 0
+    indices = [-1] * n
+    lowlink = [0] * n
+    on_stack = [False] * n
+    tarjan_stack: list[int] = []
+    sccs: list[list[int]] = []
+
+    for start in range(n):
+        if indices[start] != -1:
+            continue
+        call_stack: list[tuple[int, int]] = [(start, 0)]
+        indices[start] = index
+        lowlink[start] = index
+        index += 1
+        tarjan_stack.append(start)
+        on_stack[start] = True
+        while call_stack:
+            v, next_pos = call_stack[-1]
+            nbrs = adj[v]
+            if next_pos < len(nbrs):
+                call_stack[-1] = (v, next_pos + 1)
+                w = nbrs[next_pos]
+                if indices[w] == -1:
+                    indices[w] = index
+                    lowlink[w] = index
+                    index += 1
+                    tarjan_stack.append(w)
+                    on_stack[w] = True
+                    call_stack.append((w, 0))
+                elif on_stack[w]:
+                    if indices[w] < lowlink[v]:
+                        lowlink[v] = indices[w]
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[v] < lowlink[parent]:
+                        lowlink[parent] = lowlink[v]
+                if lowlink[v] == indices[v]:
+                    comp: list[int] = []
+                    while True:
+                        node = tarjan_stack.pop()
+                        on_stack[node] = False
+                        comp.append(node)
+                        if node == v:
+                            break
+                    comp.sort()
+                    sccs.append(comp)
+    return sccs
+
+
+def _balance_radix2(mat: Sequence[Sequence[float]], max_sweeps: int = 256) -> list[list[float]]:
+    """
+    Exact power-of-2 Parlett-Reinsch diagonal similarity balancing (M -> D^-1 M D)
+    using binary-exponent shifts only (zero mantissa rounding error) to expose
+    tiny cyclic / permutation couplings before Hessenberg + QR.
+    """
+    n = len(mat)
+    a = [list(row) for row in mat]
+    scale_exp = [0] * n
+    for _ in range(max_sweeps):
+        converged = True
+        for i in range(n):
+            c_orig = math.fsum(abs(a[j][i]) for j in range(n) if j != i)
+            r_orig = math.fsum(abs(a[i][j]) for j in range(n) if j != i)
+            if c_orig == 0.0 or r_orig == 0.0:
+                continue
+            if not (math.isfinite(c_orig) and math.isfinite(r_orig)):
+                continue
+            s_orig = c_orig + r_orig
+            mc, ec = math.frexp(c_orig)
+            mr, er = math.frexp(r_orig)
+            log2_r = float(er) + math.log2(mr)
+            log2_c = float(ec) + math.log2(mc)
+            f_exp = int(round(0.5 * (log2_r - log2_c)))
+            if f_exp == 0:
+                continue
+            f_exp = max(-400, min(400, f_exp))
+            if max(abs(ec + f_exp), abs(er - f_exp)) > _BALANCE_EXP_LIMIT:
+                continue
+            new_exp = scale_exp[i] + f_exp
+            if abs(new_exp) > _BALANCE_EXP_LIMIT:
+                continue
+            try:
+                c_new = math.ldexp(c_orig, f_exp)
+                r_new = math.ldexp(r_orig, -f_exp)
+            except OverflowError:
+                continue
+            if not (math.isfinite(c_new) and math.isfinite(r_new)):
+                continue
+            if (c_new + r_new) >= 0.95 * s_orig:
+                continue
+            try:
+                updates = [
+                    (other, math.ldexp(a[i][other], -f_exp), math.ldexp(a[other][i], f_exp))
+                    for other in range(n) if other != i
+                ]
+                if any(
+                    math.ldexp(row_value, f_exp) != a[i][other]
+                    or math.ldexp(col_value, -f_exp) != a[other][i]
+                    for other, row_value, col_value in updates
+                ):
+                    continue
+            except OverflowError:
+                continue
+            converged = False
+            scale_exp[i] = new_exp
+            for other, row_value, col_value in updates:
+                a[i][other] = row_value
+                a[other][i] = col_value
+        if converged:
+            break
+    return a
 
 
 def _spectral_radius_2x2_real_exact(a: float, b: float, c: float, d: float) -> tuple[float, float]:
@@ -452,14 +613,14 @@ def _hessenberg_complex(mat: Sequence[Sequence[float]]) -> list[list[complex]]:
         if all(h[i][k] == 0.0 for i in range(k + 2, n)):
             continue
         col = [h[i][k] for i in range(k + 1, n)]
-        norm_x = math.sqrt(sum((z.real * z.real + z.imag * z.imag) for z in col))
+        norm_x = math.hypot(*(abs(entry) for entry in col))
         if norm_x == 0.0:
             continue
         x0 = col[0]
         phase = x0 / abs(x0) if abs(x0) > 0.0 else complex(1.0, 0.0)
         u0 = x0 + phase * norm_x
         u = [u0] + col[1:]
-        u_norm = math.sqrt(sum((z.real * z.real + z.imag * z.imag) for z in u))
+        u_norm = math.hypot(*(abs(entry) for entry in u))
         if u_norm == 0.0:
             continue
         u = [z / u_norm for z in u]
@@ -485,9 +646,11 @@ def complex_eigenvalues(
 ) -> list[complex]:
     """
     Compute all eigenvalues of a general real square matrix.
-    Specializes exact symmetric matrices (calling symmetric_eigen directly),
-    uses cancellation-free 2x2 algebra, and runs complex Hessenberg +
-    Wilkinson-shifted QR with deflation for general n >= 3.
+    Decomposes block-reducible/permuted sparsity components via Tarjan SCC,
+    specializes symmetric matrices and cancellation-free exact 2x2 blocks,
+    applies exact radix-2 similarity balancing to irreducible blocks (n >= 3),
+    and runs complex Hessenberg + Wilkinson-shifted QR with full upper-right
+    Ahues-Tisseur coupling deflation guards.
     Raises RuntimeError if QR fails to deflate within max_iters.
     """
     iters = validate_positive_int(max_iters, "max_iters", minimum=1)
@@ -502,92 +665,136 @@ def complex_eigenvalues(
     if n == 2:
         return _eigenvalues_2x2_real(m[0][0], m[0][1], m[1][0], m[1][1])
 
-    m_frob = safe_norm2([v for row in m for v in row])
+    sccs = _tarjan_scc_blocks(m)
+    if len(sccs) > 1:
+        block_eigs: list[complex] = []
+        for comp in sccs:
+            sub = [[m[i][j] for j in comp] for i in comp]
+            block_eigs.extend(complex_eigenvalues(sub, max_iters=iters, tol=tol_val))
+        return block_eigs
+
+    magnitudes = [abs(value) for row in m for value in row if value]
+    smallest = math.frexp(min(magnitudes))[1]
+    largest = math.frexp(max(magnitudes))[1]
+    exponent = (smallest + largest) // 2 if largest - smallest <= 2 * _BALANCE_EXP_LIMIT else 0
+    scaled = [[math.ldexp(value, -exponent) for value in row] for row in m]
+    roots = _irreducible_eigenvalues(scaled, iters, tol_val)
+    return [complex(math.ldexp(root.real, exponent), math.ldexp(root.imag, exponent)) for root in roots]
+
+
+def _irreducible_eigenvalues(
+    matrix: list[list[float]], iters: int, tol_val: float
+) -> list[complex]:
+    n = len(matrix)
+    mb = _balance_radix2(matrix)
+    if _is_exact_symmetric(mb):
+        evals, _ = symmetric_eigen(mb, tol=tol_val)
+        return [complex(ev, 0.0) for ev in evals]
+
+    m_frob = safe_norm2([v for row in mb for v in row])
     if m_frob == 0.0:
         return [complex(0.0, 0.0)] * n
-    h = _hessenberg_complex(m)
+    h = _hessenberg_complex(mb)
     eigs: list[complex] = []
-    hi = n - 1
-    it = 0
-    while hi >= 0:
-        if hi == 0:
-            eigs.append(h[0][0])
-            break
-        if hi == 1:
-            eigs.extend(_eigenvalues_2x2_complex(h[0][0], h[0][1], h[1][0], h[1][1]))
-            break
-        subdiag = h[hi][hi - 1]
-        if not (math.isfinite(subdiag.real) and math.isfinite(subdiag.imag)):
-            raise RuntimeError(
-                f"complex_eigenvalues encountered non-finite subdiagonal at hi={hi}"
-            )
-        diag_scale = abs(h[hi - 1][hi - 1]) + abs(h[hi][hi])
-        deflate_scale = max(diag_scale, 1e-16 * m_frob)
-        superdiag = abs(h[hi - 1][hi])
-        # Ahues-Tisseur guard prevents premature deflation on coupled near-Jordan blocks
-        if abs(subdiag) == 0.0 or (
-            abs(subdiag) <= tol_val * deflate_scale
-            and abs(subdiag) * superdiag <= (tol_val * m_frob) ** 2
-        ):
-            eigs.append(h[hi][hi])
-            hi -= 1
-            it = 0
-            continue
-        if it >= iters:
-            raise RuntimeError(
-                f"complex_eigenvalues failed to converge at subproblem hi={hi} "
-                f"within max_iters={iters} (|subdiag|={abs(subdiag)!r})"
-            )
+    blocks: list[tuple[int, int]] = [(0, n - 1)]
+    while blocks:
+        lo, hi = blocks.pop()
+        it = 0
+        while hi >= lo:
+            if hi == lo:
+                eigs.append(h[lo][lo])
+                break
+            if hi == lo + 1:
+                eigs.extend(_eigenvalues_2x2_complex(h[lo][lo], h[lo][hi], h[hi][lo], h[hi][hi]))
+                break
 
-        # Cancellation-free Wilkinson shift from trailing 2x2
-        if it > 0 and it % 12 == 0:
-            shift = complex(abs(h[hi][hi - 1]) * 0.75, abs(h[hi][hi - 1]) * 0.5)
-        else:
-            a00, a01 = h[hi - 1][hi - 1], h[hi - 1][hi]
-            a10, a11 = h[hi][hi - 1], h[hi][hi]
-            half_tr = 0.5 * (a00 + a11)
-            half_diff = 0.5 * (a00 - a11)
-            disc = cmath.sqrt(half_diff * half_diff + a01 * a10)
-            l1 = half_tr + disc
-            l2 = half_tr - disc
-            shift = l1 if abs(l1 - a11) <= abs(l2 - a11) else l2
+            split_idx = -1
+            for k in range(hi, lo, -1):
+                subdiag = h[k][k - 1]
+                if not (math.isfinite(subdiag.real) and math.isfinite(subdiag.imag)):
+                    raise RuntimeError(
+                        f"complex_eigenvalues encountered non-finite subdiagonal at k={k}"
+                    )
+                if abs(subdiag) == 0.0:
+                    split_idx = k
+                    break
+                diag_scale = abs(h[k - 1][k - 1]) + abs(h[k][k])
+                deflate_scale = max(diag_scale, 1e-16 * m_frob)
+                if abs(subdiag) <= tol_val * deflate_scale:
+                    # Guard against premature deflation across full upper-right block [lo..k-1, k..hi]
+                    max_ur = 0.0
+                    for r_idx in range(lo, k):
+                        for c_idx in range(k, hi + 1):
+                            val_abs = abs(h[r_idx][c_idx])
+                            if val_abs > max_ur:
+                                max_ur = val_abs
+                    if (abs(subdiag) / m_frob) * (max_ur / m_frob) <= tol_val ** 2:
+                        split_idx = k
+                        break
 
-        for i in range(hi + 1):
-            h[i][i] -= shift
+            if split_idx != -1:
+                h[split_idx][split_idx - 1] = complex(0.0, 0.0)
+                if split_idx == hi:
+                    eigs.append(h[hi][hi])
+                    hi -= 1
+                    it = 0
+                    continue
+                blocks.append((lo, split_idx - 1))
+                lo = split_idx
+                it = 0
+                continue
 
-        # Givens QR step on upper Hessenberg H[0..hi, 0..hi]
-        cs: list[complex] = []
-        ss: list[complex] = []
-        for i in range(hi):
-            x = h[i][i]
-            y = h[i + 1][i]
-            r = math.hypot(abs(x), abs(y))
-            if r <= 1e-30 * m_frob:
-                c = complex(1.0, 0.0)
-                s = complex(0.0, 0.0)
+            if it >= iters:
+                raise RuntimeError(
+                    f"complex_eigenvalues failed to converge at subproblem [{lo}..{hi}] "
+                    f"within max_iters={iters} (|subdiag|={abs(h[hi][hi - 1])!r})"
+                )
+
+            # Exact Wilkinson shift from trailing 2x2
+            if it > 0 and it % 12 == 0:
+                shift = complex(abs(h[hi][hi - 1]) * 0.75, abs(h[hi][hi - 1]) * 0.5)
             else:
-                c = x / r
-                s = y / r
-            cs.append(c)
-            ss.append(s)
-            for j in range(i, hi + 1):
-                t1 = c.conjugate() * h[i][j] + s.conjugate() * h[i + 1][j]
-                t2 = -s * h[i][j] + c * h[i + 1][j]
-                h[i][j] = t1
-                h[i + 1][j] = t2
+                l1, l2 = _eigenvalues_2x2_complex(
+                    h[hi - 1][hi - 1], h[hi - 1][hi], h[hi][hi - 1], h[hi][hi]
+                )
+                shift = l1 if abs(l1 - h[hi][hi]) <= abs(l2 - h[hi][hi]) else l2
 
-        for i in range(hi):
-            c = cs[i]
-            s = ss[i]
-            for j in range(0, min(hi + 1, i + 2)):
-                t1 = h[j][i] * c + h[j][i + 1] * s
-                t2 = -h[j][i] * s.conjugate() + h[j][i + 1] * c.conjugate()
-                h[j][i] = t1
-                h[j][i + 1] = t2
+            for i in range(lo, hi + 1):
+                h[i][i] -= shift
 
-        for i in range(hi + 1):
-            h[i][i] += shift
-        it += 1
+            # Givens QR step on active upper Hessenberg subblock H[lo..hi, lo..hi]
+            cs: list[complex] = []
+            ss: list[complex] = []
+            for i in range(lo, hi):
+                x = h[i][i]
+                y = h[i + 1][i]
+                r = math.hypot(abs(x), abs(y))
+                if r <= 1e-30 * m_frob:
+                    c = complex(1.0, 0.0)
+                    s = complex(0.0, 0.0)
+                else:
+                    c = x / r
+                    s = y / r
+                cs.append(c)
+                ss.append(s)
+                for j in range(i, hi + 1):
+                    t1 = c.conjugate() * h[i][j] + s.conjugate() * h[i + 1][j]
+                    t2 = -s * h[i][j] + c * h[i + 1][j]
+                    h[i][j] = t1
+                    h[i + 1][j] = t2
+
+            for idx_g, i in enumerate(range(lo, hi)):
+                c = cs[idx_g]
+                s = ss[idx_g]
+                for j in range(lo, min(hi + 1, i + 2)):
+                    t1 = h[j][i] * c + h[j][i + 1] * s
+                    t2 = -h[j][i] * s.conjugate() + h[j][i + 1] * c.conjugate()
+                    h[j][i] = t1
+                    h[j][i + 1] = t2
+
+            for i in range(lo, hi + 1):
+                h[i][i] += shift
+            it += 1
 
     return eigs
 
