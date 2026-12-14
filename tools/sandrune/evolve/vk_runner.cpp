@@ -1226,10 +1226,8 @@ static BuiltPipeline build_pipeline(
                     } else if (std::strcmp(s.name, "Local Memory Size") == 0) {
                         bp.local_mem_bytes = v;
                         bp.has_local_mem_bytes = true;
-                    } else if (std::strcmp(s.name, "Binary Size") == 0 || std::strcmp(s.name, "Code size") == 0) {
-                        bp.binary_size = v;
-                        bp.has_binary_size = true;
-                    } else if (std::strcmp(s.name, "Instruction Count") == 0 && (!bp.has_binary_size || bp.binary_size == 0)) {
+                    } else if (std::strcmp(s.name, "Binary Size") == 0 || std::strcmp(s.name, "Code size") == 0 ||
+                               std::strcmp(s.name, "Code Size") == 0 || std::strcmp(s.name, "Shader Size") == 0) {
                         bp.binary_size = v;
                         bp.has_binary_size = true;
                     }
@@ -1778,11 +1776,19 @@ int main(int argc, char** argv) {
                       << ",\"a\":{\"parity_ok\":" << (par_a.ok ? "true" : "false") << ",\"nmse\":" << par_a.nmse
                       << ",\"reg_count\":" << opt_u32_json(pipe_a.has_reg_count, pipe_a.reg_count) << ",\"shmem_bytes\":" << opt_u32_json(pipe_a.has_shmem_bytes, pipe_a.shmem_bytes)
                       << ",\"stack_bytes\":" << opt_u32_json(pipe_a.has_stack_bytes, pipe_a.stack_bytes) << ",\"spill_count\":" << opt_u32_json(pipe_a.has_spill_count, pipe_a.spill_count)
-                      << ",\"dispatch_width\":" << opt_u32_json(pipe_a.has_dispatch_width, pipe_a.dispatch_width) << ",\"median_us\":" << med_a << ",\"gflops\":" << gflops_a << "}"
+                      << ",\"fill_count\":" << opt_u32_json(pipe_a.has_fill_count, pipe_a.fill_count)
+                      << ",\"dispatch_width\":" << opt_u32_json(pipe_a.has_dispatch_width, pipe_a.dispatch_width)
+                      << ",\"local_mem_bytes\":" << opt_u32_json(pipe_a.has_local_mem_bytes, pipe_a.local_mem_bytes)
+                      << ",\"binary_size\":" << opt_u32_json(pipe_a.has_binary_size, pipe_a.binary_size)
+                      << ",\"median_us\":" << med_a << ",\"gflops\":" << gflops_a << "}"
                       << ",\"b\":{\"parity_ok\":" << (par_b.ok ? "true" : "false") << ",\"nmse\":" << par_b.nmse
                       << ",\"reg_count\":" << opt_u32_json(pipe_b.has_reg_count, pipe_b.reg_count) << ",\"shmem_bytes\":" << opt_u32_json(pipe_b.has_shmem_bytes, pipe_b.shmem_bytes)
                       << ",\"stack_bytes\":" << opt_u32_json(pipe_b.has_stack_bytes, pipe_b.stack_bytes) << ",\"spill_count\":" << opt_u32_json(pipe_b.has_spill_count, pipe_b.spill_count)
-                      << ",\"dispatch_width\":" << opt_u32_json(pipe_b.has_dispatch_width, pipe_b.dispatch_width) << ",\"median_us\":" << med_b << ",\"gflops\":" << gflops_b << "}"
+                      << ",\"fill_count\":" << opt_u32_json(pipe_b.has_fill_count, pipe_b.fill_count)
+                      << ",\"dispatch_width\":" << opt_u32_json(pipe_b.has_dispatch_width, pipe_b.dispatch_width)
+                      << ",\"local_mem_bytes\":" << opt_u32_json(pipe_b.has_local_mem_bytes, pipe_b.local_mem_bytes)
+                      << ",\"binary_size\":" << opt_u32_json(pipe_b.has_binary_size, pipe_b.binary_size)
+                      << ",\"median_us\":" << med_b << ",\"gflops\":" << gflops_b << "}"
                       << ",\"samples_a_us\":[";
             for (size_t i = 0; i < samples_a.size(); ++i) std::cout << (i ? "," : "") << samples_a[i];
             std::cout << "],\"samples_b_us\":[";

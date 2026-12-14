@@ -8,7 +8,7 @@ import math
 import re
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 
 def _require_anchor(cond: bool, msg: str) -> None:
@@ -67,6 +67,111 @@ def _strict_finite_float(val: Any) -> Optional[float]:
     return fval
 
 
+_FORBIDDEN_EVAL_SOURCE_SUBSTRS = (
+    "replay",
+    "unit_test",
+    "unittest",
+    "self_test",
+    "selftest",
+    "mock",
+    "stub",
+    "fake",
+    "dry_run",
+    "dryrun",
+    "synthetic",
+    "simulated",
+    "simulator",
+)
+_FORBIDDEN_EVAL_SOURCE_TOKENS = frozenset({
+    "test",
+    "tests",
+    "testing",
+    "sim",
+    "mock",
+    "stub",
+    "fake",
+    "replay",
+    "unittest",
+    "selftest",
+    "synthetic",
+    "dry",
+})
+
+
+def _is_valid_hardware_eval_source(eval_source: Any) -> bool:
+    if not isinstance(eval_source, str) or not eval_source or not eval_source.isascii():
+        return False
+    if eval_source != eval_source.strip():
+        return False
+    if any(ch.isspace() or ord(ch) < 32 for ch in eval_source):
+        return False
+    if not eval_source.startswith(("remote_ssh:", "hardware:")):
+        return False
+    _, suffix = eval_source.split(":", 1)
+    if not suffix or suffix != suffix.strip():
+        return False
+    low_src = eval_source.lower()
+    if any(tok in low_src for tok in _FORBIDDEN_EVAL_SOURCE_SUBSTRS):
+        return False
+    tokens = [t for t in re.split(r"[^a-z0-9]+", suffix.lower()) if t]
+    if not tokens:
+        return False
+    for tok in tokens:
+        if tok in _FORBIDDEN_EVAL_SOURCE_TOKENS or re.fullmatch(r"(?:test|sim)\d*", tok):
+            return False
+    return True
+
+
+def _matches_target_metadata(
+    mapping: Mapping[str, Any],
+    *,
+    device_name: str,
+    op: str,
+    quant: str,
+    rk: str,
+) -> bool:
+    if "regime" in mapping:
+        rval = mapping["regime"]
+        if not isinstance(rval, str) or rval != rk:
+            return False
+    for dkey in ("device", "target_device", "device_profile"):
+        if dkey in mapping:
+            dval = mapping[dkey]
+            if not isinstance(dval, str) or dval != device_name:
+                return False
+    for qkey in ("quant", "quant_type"):
+        if qkey in mapping:
+            qval = mapping[qkey]
+            if not isinstance(qval, str) or qval != quant:
+                return False
+    if "op" in mapping:
+        oval = mapping["op"]
+        if not isinstance(oval, str) or oval != op:
+            return False
+    return True
+
+
+def _abba_has_strict_parity(abba: Mapping[str, Any]) -> bool:
+    has_parity_field = False
+    if "parity_ok" in abba:
+        has_parity_field = True
+        if abba.get("parity_ok") is not True:
+            return False
+    if "parity" in abba:
+        has_parity_field = True
+        if abba.get("parity") is not True:
+            return False
+    if any(k in abba for k in ("a_parity_ok", "b_parity_ok", "ab_parity_ok")):
+        has_parity_field = True
+        if not (
+            abba.get("a_parity_ok") is True
+            and abba.get("b_parity_ok") is True
+            and abba.get("ab_parity_ok") is True
+        ):
+            return False
+    return has_parity_field
+
+
 def select_device_winner(
     archive: ConstrainedMapElitesArchive,
     device_name: str,
@@ -91,7 +196,9 @@ def select_device_winner(
 
     rk = regime_key(device_name, op, quant, m, n, k)
     rcpt = archive.abba_receipts.get(rk)
-    if not rcpt:
+    if not isinstance(rcpt, dict) or not rcpt:
+        return None
+    if not _matches_target_metadata(rcpt, device_name=device_name, op=op, quant=quant, rk=rk):
         return None
 
     rcpt_eval_kind = rcpt.get("eval_kind")
@@ -100,13 +207,7 @@ def select_device_winner(
     if require_hardware:
         if rcpt_eval_kind != "hardware":
             return None
-        rcpt_eval_source = rcpt.get("eval_source")
-        if not isinstance(rcpt_eval_source, str) or not rcpt_eval_source.strip():
-            return None
-        low_src = rcpt_eval_source.strip().lower()
-        if any(tok in low_src for tok in ("replay", "unit_test", "self_test", "mock", "stub", "fake", "dry_run")):
-            return None
-        if not rcpt_eval_source.startswith(("remote_ssh:", "hardware:")):
+        if not _is_valid_hardware_eval_source(rcpt.get("eval_source")):
             return None
 
     ma = rcpt.get("map_elites_abba")
@@ -122,12 +223,25 @@ def select_device_winner(
         and ma.get("ab_parity_ok") is True
     ):
         return None
-
-    me_best_dict = rcpt.get("map_elites_best") or {}
-    me_genome_dict = me_best_dict.get("genome")
-    if not me_genome_dict:
+    if "parity_ok" in ma and ma.get("parity_ok") is not True:
         return None
-    winner = KernelGenome.from_dict(me_genome_dict)
+
+    me_best_dict = rcpt.get("map_elites_best")
+    if not isinstance(me_best_dict, dict):
+        return None
+    if not _matches_target_metadata(me_best_dict, device_name=device_name, op=op, quant=quant, rk=rk):
+        return None
+    me_genome_dict = me_best_dict.get("genome")
+    if not isinstance(me_genome_dict, dict) or not me_genome_dict:
+        return None
+    if not _matches_target_metadata(me_genome_dict, device_name=device_name, op=op, quant=quant, rk=rk):
+        return None
+    try:
+        winner = KernelGenome.from_dict(me_genome_dict)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if winner.device_profile != device_name or winner.quant_type != quant or winner.op != op:
+        return None
 
     prof = get_device_profile(device_name)
     base = baseline_genome(prof, op, quant, m, n, k)
@@ -141,10 +255,23 @@ def select_device_winner(
     # Bind archive elite ID cleanly; require matching non-empty hardware-verified archive regime when require_hardware=True
     regime_grid = archive.regimes.get(rk)
     arch_best = archive.best_entry(rk, feasible_only=True)
+    if arch_best is not None:
+        if (
+            arch_best.genome.device_profile != device_name
+            or arch_best.genome.quant_type != quant
+            or arch_best.genome.op != op
+        ):
+            return None
+        for d_attr in ("device", "target_device", "device_profile"):
+            if hasattr(arch_best, d_attr) and getattr(arch_best, d_attr) != device_name:
+                return None
+        for q_attr in ("quant", "quant_type"):
+            if hasattr(arch_best, q_attr) and getattr(arch_best, q_attr) != quant:
+                return None
     if require_hardware:
         if not regime_grid or arch_best is None:
             return None
-        if arch_best.eval_kind != "hardware" or arch_best.genome.genome_id() != winner.genome_id():
+        if not arch_best.feasible or arch_best.eval_kind != "hardware" or arch_best.genome.genome_id() != winner.genome_id():
             return None
     elif arch_best is not None:
         if arch_best.eval_kind == "static":
@@ -160,19 +287,49 @@ def select_device_winner(
     if ci_lo is None or ci_hi is None or ci_lo > ci_hi:
         return None
 
-    if require_hardware:
-        for bkey in ("evals_used", "budget", "candidates_sampled"):
-            if bkey in rnd:
-                bval = rnd[bkey]
-                if type(bval) is not int or bval <= 0:
-                    return None
-
     rnd_abba = rnd.get("abba_vs_baseline")
-    if isinstance(rnd_abba, dict) and "speedup_pct" in rnd_abba:
+    if require_hardware:
+        if not isinstance(rnd_abba, dict):
+            return None
+        if rnd_abba.get("ok") is not True or not _abba_has_strict_parity(rnd_abba):
+            return None
         rnd_spd = _strict_finite_float(rnd_abba.get("speedup_pct"))
         if rnd_spd is None:
             return None
-    elif not require_hardware and (rnd_abba is None or rnd_abba == {}):
+
+        evals_vals: List[int] = []
+        for ekey in ("evals_used", "n_evals"):
+            if ekey in rnd:
+                ev = rnd[ekey]
+                if type(ev) is not int or ev <= 0:
+                    return None
+                evals_vals.append(ev)
+        if not evals_vals or len(set(evals_vals)) != 1:
+            return None
+        rnd_evals = evals_vals[0]
+
+        budget_vals: List[int] = []
+        for container in (rnd, rcpt):
+            for bkey in ("budget", "eval_budget"):
+                if bkey in container:
+                    bv = container[bkey]
+                    if type(bv) is not int or bv <= 0:
+                        return None
+                    budget_vals.append(bv)
+        if not budget_vals:
+            return None
+        if rnd_evals < max(budget_vals):
+            return None
+
+        if "candidates_sampled" in rnd:
+            cs_val = rnd["candidates_sampled"]
+            if type(cs_val) is not int or cs_val <= 0:
+                return None
+    elif isinstance(rnd_abba, dict) and "speedup_pct" in rnd_abba:
+        rnd_spd = _strict_finite_float(rnd_abba.get("speedup_pct"))
+        if rnd_spd is None:
+            return None
+    elif rnd_abba is None or rnd_abba == {}:
         rnd_spd = 0.0
     else:
         return None

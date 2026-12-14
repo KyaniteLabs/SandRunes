@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -1077,6 +1078,82 @@ def inspect_spirv_static(spv_path: Path, *, spirv_dis_bin: Optional[str] = None)
 
 
 _SPIRV_VAL_CACHE: Dict[str, Tuple[bool, str, Optional[SpirvStaticStats], str]] = {}
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _spv_sidecar_path(spv_path: Path) -> Path:
+    return spv_path.with_name(spv_path.name + ".sha256")
+
+
+def _unlink_cached_spv(spv_path: Path, sidecar_path: Path) -> None:
+    spv_prefix = f"{spv_path}|"
+    for k in [k for k in _SPIRV_VAL_CACHE if k == str(spv_path) or k.startswith(spv_prefix)]:
+        _SPIRV_VAL_CACHE.pop(k, None)
+    for path in (spv_path, sidecar_path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _write_spv_sidecar(
+    sidecar_path: Path,
+    *,
+    spv_sha256: str,
+    comp_sha256: str,
+    key_sha256: str,
+    tag: str,
+    target_env: str,
+) -> None:
+    payload = {
+        "comp_sha256": comp_sha256,
+        "key_sha256": key_sha256,
+        "spv_sha256": spv_sha256,
+        "tag": tag,
+        "target_env": target_env,
+    }
+    tmp_path = sidecar_path.with_name(f".{sidecar_path.name}.tmp.{os.getpid()}")
+    try:
+        tmp_path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp_path, sidecar_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _verify_spv_sidecar(
+    sidecar_path: Path,
+    *,
+    actual_spv_sha: str,
+    expected_comp_sha: str,
+    expected_key_sha: str,
+    expected_tag: str,
+    expected_target_env: str,
+) -> Optional[str]:
+    if not sidecar_path.is_file():
+        return "missing .spv.sha256 sidecar"
+    try:
+        raw_txt = sidecar_path.read_text(encoding="utf-8")
+        meta = json.loads(raw_txt)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return f"unreadable or malformed .spv.sha256 sidecar: {exc}"
+    if not isinstance(meta, dict):
+        return "malformed .spv.sha256 sidecar (expected JSON object)"
+    sidecar_spv_sha = meta.get("spv_sha256")
+    if not isinstance(sidecar_spv_sha, str) or not _SHA256_HEX_RE.match(sidecar_spv_sha):
+        return "malformed spv_sha256 in .spv.sha256 sidecar"
+    if sidecar_spv_sha != actual_spv_sha:
+        return "spv_sha256 mismatch vs .spv.sha256 sidecar"
+    if meta.get("comp_sha256") != expected_comp_sha:
+        return "comp_sha256 mismatch vs .spv.sha256 sidecar"
+    if meta.get("key_sha256") != expected_key_sha or meta.get("tag") != expected_tag:
+        return "cache key mismatch vs .spv.sha256 sidecar"
+    if meta.get("target_env") != expected_target_env:
+        return "target_env mismatch vs .spv.sha256 sidecar"
+    return None
 
 
 def emit_glsl_source(
@@ -1157,18 +1234,47 @@ def emit_and_compile(
         f"{glsl_src}|inc={inc_sha}|{','.join(defines)}|{target_env}|"
         f"opt={int(glslc_opt)}|bt={b_type_tag}|comp={comp_fp}|val={val_fp}"
     )
-    tag = hashlib.sha256(key_blob.encode("utf-8")).hexdigest()[:16]
+    key_sha = hashlib.sha256(key_blob.encode("utf-8")).hexdigest()
+    comp_sha = hashlib.sha256(glsl_src.encode("utf-8")).hexdigest()
+    tag = key_sha[:16]
 
     glsl_path = work_dir / f"{genome.op}_{genome.quant_type}_{tag}.comp"
     spv_path = work_dir / f"{genome.op}_{genome.quant_type}_{tag}.spv"
+    spv_sidecar_path = _spv_sidecar_path(spv_path)
 
     cache_key = f"{spv_path}|{with_stats}|{compiler_bin}|{spirv_val_bin}|{comp_fp}|{val_fp}|{inc_sha}"
-    if cache_key in _SPIRV_VAL_CACHE and spv_path.is_file():
-        valid, msg, cached_stats, cached_sha = _SPIRV_VAL_CACHE[cache_key]
-        raw_spv = spv_path.read_bytes()
+
+    def _corrupt_cached_result(reason: str) -> EmittedShader:
+        _unlink_cached_spv(spv_path, spv_sidecar_path)
+        return EmittedShader(
+            genome_id=genome.genome_id(),
+            spv_path=spv_path,
+            glsl_path=glsl_path,
+            spec_constants=spec_consts,
+            workgroup_size=(genome.block_size, 1, 1),
+            wg_denoms=wg_denoms,
+            target_env=target_env,
+            glslc_opt=glslc_opt,
+            spirv_valid=False,
+            validation_msg=f"ERR_CORRUPT_CACHED_SPIRV: {reason}",
+            stats=None,
+            spv_sha256="",
+        )
+
+    # Pre-existing .spv on disk MUST pass header, spirv-val, digest sidecar, and in-memory cache checks
+    # BEFORE inspecting whether companion .comp exists or recompiling.
+    if spv_path.is_file():
+        try:
+            raw_spv = spv_path.read_bytes()
+        except OSError as exc:
+            return _corrupt_cached_result(f"failed reading cached SPIR-V {spv_path.name}: {exc}")
+
+        if not is_valid_spirv_bytes(raw_spv):
+            return _corrupt_cached_result(f"invalid or truncated cached SPIR-V at {spv_path.name}")
+
         actual_sha = hashlib.sha256(raw_spv).hexdigest()
-        header_ok = is_valid_spirv_bytes(raw_spv)
-        if header_ok and cached_sha and actual_sha == cached_sha and valid:
+
+        if not spirv_val_bin:
             return EmittedShader(
                 genome_id=genome.genome_id(),
                 spv_path=spv_path,
@@ -1178,40 +1284,41 @@ def emit_and_compile(
                 wg_denoms=wg_denoms,
                 target_env=target_env,
                 glslc_opt=glslc_opt,
-                spirv_valid=True,
-                validation_msg=msg,
-                stats=cached_stats,
-                spv_sha256=actual_sha,
+                spirv_valid=False,
+                validation_msg="No spirv-val binary found (fail-closed: set SANDRUNE_SPIRV_VAL or PATH)",
+                stats=None,
+                spv_sha256="",
             )
-        # Fail closed on corrupt, truncated, SHA-mismatched, or previously invalid cached .spv
-        _SPIRV_VAL_CACHE.pop(cache_key, None)
-        try:
-            os.unlink(spv_path)
-        except OSError:
-            pass
-        return EmittedShader(
-            genome_id=genome.genome_id(),
-            spv_path=spv_path,
-            glsl_path=glsl_path,
-            spec_constants=spec_consts,
-            workgroup_size=(genome.block_size, 1, 1),
-            wg_denoms=wg_denoms,
-            target_env=target_env,
-            glslc_opt=glslc_opt,
-            spirv_valid=False,
-            validation_msg=(
-                f"ERR_CORRUPT_CACHED_SPIRV: cached SPIR-V integrity failure for {spv_path.name} "
-                f"(header_ok={header_ok}, sha_match={bool(cached_sha and actual_sha == cached_sha)}, prev_valid={valid}: {msg})"
-            ),
-            stats=None,
-            spv_sha256="",
-        )
 
-    if spv_path.is_file() and not is_valid_spirv_bytes(spv_path.read_bytes()):
-        try:
-            os.unlink(spv_path)
-        except OSError:
-            pass
+        cached_entry = _SPIRV_VAL_CACHE.get(cache_key)
+        if cached_entry is not None:
+            valid, msg, cached_stats, cached_sha = cached_entry
+            if not valid or not cached_sha or actual_sha != cached_sha:
+                return _corrupt_cached_result(
+                    f"cached SPIR-V integrity failure for {spv_path.name} "
+                    f"(sha_match={bool(cached_sha and actual_sha == cached_sha)}, prev_valid={valid}: {msg})"
+                )
+        else:
+            val = subprocess.run([spirv_val_bin, "--target-env", target_env, str(spv_path)], text=True, capture_output=True)
+            if val.returncode != 0:
+                return _corrupt_cached_result(f"cached SPIR-V failed spirv-val: {val.stderr.strip()}")
+            cached_stats = None
+
+        sidecar_err = _verify_spv_sidecar(
+            spv_sidecar_path,
+            actual_spv_sha=actual_sha,
+            expected_comp_sha=comp_sha,
+            expected_key_sha=key_sha,
+            expected_tag=tag,
+            expected_target_env=target_env,
+        )
+        if sidecar_err is not None:
+            return _corrupt_cached_result(f"{sidecar_err} for {spv_path.name}")
+
+        if cached_entry is None:
+            cached_stats = inspect_spirv_static(spv_path, spirv_dis_bin=spirv_dis_bin) if with_stats else None
+            _SPIRV_VAL_CACHE[cache_key] = (True, "ok", cached_stats, actual_sha)
+
         return EmittedShader(
             genome_id=genome.genome_id(),
             spv_path=spv_path,
@@ -1221,10 +1328,10 @@ def emit_and_compile(
             wg_denoms=wg_denoms,
             target_env=target_env,
             glslc_opt=glslc_opt,
-            spirv_valid=False,
-            validation_msg=f"ERR_CORRUPT_CACHED_SPIRV: invalid or truncated cached SPIR-V at {spv_path.name}",
-            stats=None,
-            spv_sha256="",
+            spirv_valid=True,
+            validation_msg="ok",
+            stats=cached_stats,
+            spv_sha256=actual_sha,
         )
 
     if not compiler_bin:
@@ -1261,58 +1368,67 @@ def emit_and_compile(
             spv_sha256="",
         )
 
-    preexisting_cached_spv = spv_path.is_file() and glsl_path.is_file()
-    if not spv_path.is_file() or not glsl_path.is_file():
-        glsl_path.write_text(glsl_src, encoding="utf-8")
-        is_glslang = Path(compiler_bin).name.lower().startswith("glslangvalidator")
-        if is_glslang:
-            cmd = [
-                compiler_bin,
-                "-V",
-                "-S",
-                "comp",
-                "--target-env",
-                target_env,
-                f"-I{include_dir}",
-            ]
-            for d in defines:
-                cmd.append(f"-D{d}")
-            cmd.extend(["-o", str(spv_path), str(glsl_path)])
-        else:
-            cmd = [
-                compiler_bin,
-                "-fshader-stage=compute",
-                f"--target-env={target_env}",
-                "-I",
-                str(include_dir),
-            ]
-            if glslc_opt:
-                cmd.append("-O")
-            for d in defines:
-                cmd.append(f"-D{d}")
-            cmd.extend([str(glsl_path), "-o", str(spv_path)])
-        comp = subprocess.run(cmd, text=True, capture_output=True)
-        if comp.returncode != 0 or not spv_path.is_file():
-            if spv_path.is_file():
-                os.unlink(spv_path)
-            err_txt = comp.stderr.strip() or comp.stdout.strip()
-            return EmittedShader(
-                genome_id=genome.genome_id(),
-                spv_path=spv_path,
-                glsl_path=glsl_path,
-                spec_constants=spec_consts,
-                workgroup_size=(genome.block_size, 1, 1),
-                wg_denoms=wg_denoms,
-                target_env=target_env,
-                glslc_opt=glslc_opt,
-                spirv_valid=False,
-                validation_msg=f"glslc failed ({comp.returncode}): {err_txt}",
-                stats=None,
-                spv_sha256="",
-            )
+    glsl_path.write_text(glsl_src, encoding="utf-8")
+    tmp_spv_path = spv_path.with_name(f".{spv_path.stem}.tmp.{os.getpid()}.spv")
+    try:
+        os.unlink(tmp_spv_path)
+    except OSError:
+        pass
+    is_glslang = Path(compiler_bin).name.lower().startswith("glslangvalidator")
+    if is_glslang:
+        cmd = [
+            compiler_bin,
+            "-V",
+            "-S",
+            "comp",
+            "--target-env",
+            target_env,
+            f"-I{include_dir}",
+        ]
+        for d in defines:
+            cmd.append(f"-D{d}")
+        cmd.extend(["-o", str(tmp_spv_path), str(glsl_path)])
+    else:
+        cmd = [
+            compiler_bin,
+            "-fshader-stage=compute",
+            f"--target-env={target_env}",
+            "-I",
+            str(include_dir),
+        ]
+        if glslc_opt:
+            cmd.append("-O")
+        for d in defines:
+            cmd.append(f"-D{d}")
+        cmd.extend([str(glsl_path), "-o", str(tmp_spv_path)])
+    comp = subprocess.run(cmd, text=True, capture_output=True)
+    if comp.returncode != 0 or not tmp_spv_path.is_file():
+        try:
+            os.unlink(tmp_spv_path)
+        except OSError:
+            pass
+        err_txt = comp.stderr.strip() or comp.stdout.strip()
+        return EmittedShader(
+            genome_id=genome.genome_id(),
+            spv_path=spv_path,
+            glsl_path=glsl_path,
+            spec_constants=spec_consts,
+            workgroup_size=(genome.block_size, 1, 1),
+            wg_denoms=wg_denoms,
+            target_env=target_env,
+            glslc_opt=glslc_opt,
+            spirv_valid=False,
+            validation_msg=f"glslc failed ({comp.returncode}): {err_txt}",
+            stats=None,
+            spv_sha256="",
+        )
 
-    raw_bytes = spv_path.read_bytes()
+    raw_bytes = tmp_spv_path.read_bytes()
     if not is_valid_spirv_bytes(raw_bytes):
+        try:
+            os.unlink(tmp_spv_path)
+        except OSError:
+            pass
         msg = "Invalid SPIR-V header or truncated binary"
         return EmittedShader(
             genome_id=genome.genome_id(),
@@ -1330,18 +1446,14 @@ def emit_and_compile(
         )
 
     spv_sha = hashlib.sha256(raw_bytes).hexdigest()
-    val = subprocess.run([spirv_val_bin, "--target-env", target_env, str(spv_path)], text=True, capture_output=True)
+    val = subprocess.run([spirv_val_bin, "--target-env", target_env, str(tmp_spv_path)], text=True, capture_output=True)
     if val.returncode != 0:
-        if preexisting_cached_spv:
-            _SPIRV_VAL_CACHE.pop(cache_key, None)
-            try:
-                os.unlink(spv_path)
-            except OSError:
-                pass
-            msg = f"ERR_CORRUPT_CACHED_SPIRV: cached SPIR-V failed spirv-val: {val.stderr.strip()}"
-        else:
-            msg = f"spirv-val failed: {val.stderr.strip()}"
-            _SPIRV_VAL_CACHE[cache_key] = (False, msg, None, spv_sha)
+        try:
+            os.unlink(tmp_spv_path)
+        except OSError:
+            pass
+        msg = f"spirv-val failed: {val.stderr.strip()}"
+        _SPIRV_VAL_CACHE[cache_key] = (False, msg, None, spv_sha)
         return EmittedShader(
             genome_id=genome.genome_id(),
             spv_path=spv_path,
@@ -1356,6 +1468,16 @@ def emit_and_compile(
             stats=None,
             spv_sha256="",
         )
+
+    os.replace(tmp_spv_path, spv_path)
+    _write_spv_sidecar(
+        spv_sidecar_path,
+        spv_sha256=spv_sha,
+        comp_sha256=comp_sha,
+        key_sha256=key_sha,
+        tag=tag,
+        target_env=target_env,
+    )
 
     stats = inspect_spirv_static(spv_path, spirv_dis_bin=spirv_dis_bin) if with_stats else None
     _SPIRV_VAL_CACHE[cache_key] = (True, "ok", stats, spv_sha)

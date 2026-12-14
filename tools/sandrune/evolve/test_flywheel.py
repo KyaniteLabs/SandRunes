@@ -52,6 +52,10 @@ def _make_meas(
     stack_bytes: int | None = 0,
     random_control_speedup_pct: float = 2.0,
     random_control_completed: bool = True,
+    random_control_evals: int | None = None,
+    random_control_budget: int | None = None,
+    random_control_ok: bool | None = None,
+    random_control_parity_ok: bool | None = None,
     ci95_low_pct: float | None = None,
     ci95_high_pct: float | None = None,
     omit_ci: bool = False,
@@ -79,6 +83,10 @@ def _make_meas(
         ci95_high_pct=eff_hi,
         random_control_speedup_pct=random_control_speedup_pct,
         random_control_completed=random_control_completed,
+        random_control_evals=random_control_evals,
+        random_control_budget=random_control_budget,
+        random_control_ok=random_control_ok,
+        random_control_parity_ok=random_control_parity_ok,
         eval_source=eval_source,
     )
 
@@ -999,8 +1007,28 @@ class TestFlywheelController(unittest.TestCase):
             self.assertEqual(rep_cor.formal_rejected_count, 1)
             self.assertTrue(any("ERR_CORRUPT_CACHED_SPIRV" in r for r in rep_cor.outcomes[0].reasons), rep_cor.outcomes[0].reasons)
 
-            # Astra Pass 2 P1-7: require_hardware=True rejects incomplete/forged receipts on flywheel archive
-            hw_meas = _make_meas(diag_i, reg_count=84, stack_bytes=None, eval_source="remote_ssh:gpu-worker:gpu0")
+            # Astra Pass 2 & 3 P1-7: require_hardware=True rejects incomplete/forged receipts on flywheel archive
+            hw_incomplete = _make_meas(diag_i, reg_count=84, stack_bytes=None, eval_source="remote_ssh:gpu-worker:gpu0")
+            db_hw_inc = flywheel.build_bootstrap_evolution_db(sealed_i, seed=cfg_ok.seed)
+            arch_hw_inc = flywheel.ConstrainedMapElitesArchive()
+            rep_hw_inc, _, _, _ = flywheel.run_flywheel_generation(
+                generation=0, candidates=[cand_i], profile=prof_i, db=db_hw_inc, archive=arch_hw_inc,
+                diagnosis=diag_i, config=cfg_ok, base_genome=base_i,
+                evaluator=lambda *_a: hw_incomplete, out_dir=spv_dir,
+            )
+            self.assertEqual(rep_hw_inc.admitted_count, 1)
+            self.assertIsNone(select_intel_gen9_winner(arch_hw_inc, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
+
+            hw_meas = _make_meas(
+                diag_i,
+                reg_count=84,
+                stack_bytes=None,
+                eval_source="remote_ssh:gpu-worker:gpu0",
+                random_control_evals=8,
+                random_control_budget=8,
+                random_control_ok=True,
+                random_control_parity_ok=True,
+            )
             db_hw = flywheel.build_bootstrap_evolution_db(sealed_i, seed=cfg_ok.seed)
             arch_hw = flywheel.ConstrainedMapElitesArchive()
             rep_hw, _, _, _ = flywheel.run_flywheel_generation(
@@ -1012,6 +1040,47 @@ class TestFlywheelController(unittest.TestCase):
             self.assertIsNotNone(select_intel_gen9_winner(arch_hw, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
             arch_hw.abba_receipts[rk_i]["random_search_control"] = {"completed": True}
             self.assertIsNone(select_intel_gen9_winner(arch_hw, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
+
+            # Astra Pass 3 P1-4: Cold-cache valid-SPIR-V OpConstant flip and truncated .spv + deleted .comp
+            # both fail verify_candidate_static_and_formal closed (never cert_status=="proved").
+            import struct
+            em_fw = glsl_emitter.emit_and_compile(cand_i.genome, profile=prof_i, out_dir=spv_dir)
+            self.assertTrue(em_fw.spirv_valid)
+            orig_fw = em_fw.spv_path.read_bytes()
+            fw_words = list(struct.unpack(f"<{len(orig_fw) // 4}I", orig_fw))
+            w_idx = 5
+            flipped_idx = None
+            while w_idx < len(fw_words):
+                op_w = fw_words[w_idx] & 0xFFFF
+                wc = fw_words[w_idx] >> 16
+                if wc == 0:
+                    break
+                if op_w == 43 and wc == 4:
+                    flipped_idx = w_idx + 3
+                    break
+                w_idx += wc
+            self.assertIsNotNone(flipped_idx)
+            fw_words[flipped_idx] = fw_words[flipped_idx] ^ 1  # type: ignore[index]
+            em_fw.spv_path.write_bytes(struct.pack(f"<{len(fw_words)}I", *fw_words))
+            glsl_emitter._SPIRV_VAL_CACHE.clear()
+            fg_flip = flywheel.verify_candidate_static_and_formal(
+                cand_i, prof_i, base_genome=base_i, m=4096, n=64, k=4096, out_dir=spv_dir,
+            )
+            self.assertFalse(fg_flip.passed)
+            self.assertNotEqual(fg_flip.cert_status, "proved")
+            self.assertTrue(any("ERR_CORRUPT_CACHED_SPIRV" in r for r in fg_flip.reasons), fg_flip.reasons)
+
+            em_fw2 = glsl_emitter.emit_and_compile(cand_i.genome, profile=prof_i, out_dir=spv_dir)
+            self.assertTrue(em_fw2.spirv_valid)
+            em_fw2.spv_path.write_bytes(orig_fw[:-4])
+            em_fw2.glsl_path.unlink()
+            glsl_emitter._SPIRV_VAL_CACHE.clear()
+            fg_trunc = flywheel.verify_candidate_static_and_formal(
+                cand_i, prof_i, base_genome=base_i, m=4096, n=64, k=4096, out_dir=spv_dir,
+            )
+            self.assertFalse(fg_trunc.passed)
+            self.assertNotEqual(fg_trunc.cert_status, "proved")
+            self.assertTrue(any("ERR_CORRUPT_CACHED_SPIRV" in r for r in fg_trunc.reasons), fg_trunc.reasons)
             _ = cert_checker
 
 

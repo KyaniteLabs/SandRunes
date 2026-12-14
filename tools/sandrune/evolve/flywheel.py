@@ -392,6 +392,10 @@ class AbbaMeasurement:
     random_control_speedup_pct: float = 0.0
     eval_source: str = "replay"
     random_control_completed: bool = False
+    random_control_evals: Optional[int] = None
+    random_control_budget: Optional[int] = None
+    random_control_ok: Optional[bool] = None
+    random_control_parity_ok: Optional[bool] = None
 
     def speedup_pct(self) -> float:
         return ((self.baseline_us - self.candidate_us) / self.candidate_us) * 100.0
@@ -416,6 +420,10 @@ class AbbaMeasurement:
             "ci95_high_pct": self.ci95_high_pct,
             "random_control_speedup_pct": self.random_control_speedup_pct,
             "random_control_completed": self.random_control_completed,
+            "random_control_evals": self.random_control_evals,
+            "random_control_budget": self.random_control_budget,
+            "random_control_ok": self.random_control_ok,
+            "random_control_parity_ok": self.random_control_parity_ok,
             "eval_source": self.eval_source,
         }
         _assert_all_finite_json(out, "AbbaMeasurement")
@@ -447,6 +455,14 @@ def validate_abba_measurement(meas: AbbaMeasurement) -> AbbaMeasurement:
         raise ValueError(f"measurement.ci95_low_pct ({ci_lo}) > ci95_high_pct ({ci_hi})")
     _strict_non_bool_float(meas.random_control_speedup_pct, "measurement.random_control_speedup_pct")
     _strict_bool(meas.random_control_completed, "measurement.random_control_completed")
+    if meas.random_control_evals is not None:
+        _strict_non_bool_int(meas.random_control_evals, "measurement.random_control_evals", min_val=1)
+    if meas.random_control_budget is not None:
+        _strict_non_bool_int(meas.random_control_budget, "measurement.random_control_budget", min_val=1)
+    if meas.random_control_ok is not None:
+        _strict_bool(meas.random_control_ok, "measurement.random_control_ok")
+    if meas.random_control_parity_ok is not None:
+        _strict_bool(meas.random_control_parity_ok, "measurement.random_control_parity_ok")
     _strict_str(meas.eval_source, "measurement.eval_source")
     return meas
 
@@ -2038,7 +2054,24 @@ def run_flywheel_generation(
             archive.regimes[rkey] = dict(sorted(archive.regimes[rkey].items()))
             arch_best = archive.best_entry(rkey, feasible_only=True)
             if arch_best is not None and arch_best.genome.genome_id() == arch_genome.genome_id():
-                archive.abba_receipts[rkey] = {
+                rnd_abba_rcpt: Dict[str, Any] = {"speedup_pct": meas.random_control_speedup_pct}
+                if meas.random_control_ok is not None:
+                    rnd_abba_rcpt["ok"] = meas.random_control_ok
+                if meas.random_control_parity_ok is not None:
+                    rnd_abba_rcpt["parity_ok"] = meas.random_control_parity_ok
+                rnd_rcpt: Dict[str, Any] = {
+                    "completed": bool(meas.random_control_completed),
+                    "abba_vs_baseline": rnd_abba_rcpt,
+                }
+                if meas.random_control_evals is not None:
+                    rnd_rcpt["evals_used"] = meas.random_control_evals
+                if meas.random_control_budget is not None:
+                    rnd_rcpt["budget"] = meas.random_control_budget
+                rcpt_payload: Dict[str, Any] = {
+                    "regime": rkey,
+                    "device": arch_dev,
+                    "quant": config.quant_type,
+                    "op": config.op,
                     "eval_kind": eval_kind,
                     "eval_source": meas.eval_source,
                     "baseline": {"genome": arch_base.to_dict()},
@@ -2052,12 +2085,12 @@ def run_flywheel_generation(
                         "ci95_low_pct": meas.ci95_low_pct,
                         "ci95_high_pct": meas.ci95_high_pct,
                     },
-                    "random_search_control": {
-                        "completed": bool(meas.random_control_completed),
-                        "abba_vs_baseline": {"speedup_pct": meas.random_control_speedup_pct},
-                    },
+                    "random_search_control": rnd_rcpt,
                     "spv_sha256": fg.candidate_spv_sha256,
                 }
+                if meas.random_control_budget is not None:
+                    rcpt_payload["budget"] = meas.random_control_budget
+                archive.abba_receipts[rkey] = rcpt_payload
             out_item = CandidateOutcome(
                 candidate=cand,
                 formal_gate=fg,
