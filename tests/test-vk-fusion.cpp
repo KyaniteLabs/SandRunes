@@ -810,8 +810,8 @@ void run_negative_safety_tests(
 
         const char * fqkv_env = std::getenv("GGML_VK_FUSE_QKV_MMV");
         const char * fsw_env  = std::getenv("GGML_VK_FUSE_SWIGLU_MMV");
-        const bool eq = fqkv_env && std::strcmp(fqkv_env, "0") != 0;
-        const bool es = fsw_env  && std::strcmp(fsw_env,  "0") != 0;
+        const bool eq = fqkv_env && fqkv_env[0] != '\0' && std::strcmp(fqkv_env, "0") != 0;
+        const bool es = fsw_env  && fsw_env[0]  != '\0' && std::strcmp(fsw_env,  "0") != 0;
 
         probe.clear();
         GGML_ASSERT(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);

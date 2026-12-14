@@ -64,6 +64,16 @@ def _check_ascii(path: pathlib.Path, text: str) -> None:
                 raise RuntimeError(f"Non-ASCII character {repr(ch)} at {path}:{lineno}")
 
 
+def _parse_struct_fields(brace_block: str, label: str) -> list[str]:
+    inner = brace_block.strip()
+    require(inner.startswith("{") and inner.endswith("}"), f"Malformed brace block for {label}")
+    body = inner[1:-1].strip()
+    require(bool(body) and body.endswith(";"), f"Malformed or empty field list in {label}")
+    raw_stmts = [s.strip() for s in body[:-1].split(";")]
+    require(all(bool(s) for s in raw_stmts), f"Empty or stray semicolon in {label}")
+    return [re.sub(r"\s+", " ", s) for s in raw_stmts]
+
+
 def verify_source_contracts(sources: dict[str, str]) -> None:
     pc_h = _strip_cpp_comments(sources["push_constants"])
     types_h = _strip_cpp_comments(sources["types"])
@@ -73,10 +83,20 @@ def verify_source_contracts(sources: dict[str, str]) -> None:
     sh_q8 = _strip_cpp_comments(sources["shader_q8"])
     swiglu_ref = _strip_cpp_comments(sources["swiglu_comp"])
 
-    # 1. Push constant and types contracts
+    # 1. Push constant and types contracts (exact 6-field 24 B layout, zero extra fields)
     pc_block = _extract_brace_block(pc_h, r"struct\s+vk_mat_vec_fused_push_constants\s*\{", "vk_mat_vec_fused_push_constants")
-    for field in ("uint32_t ncols;", "uint32_t nrows0;", "uint32_t nrows1;", "uint32_t nrows2;", "uint32_t max_nrows;", "uint32_t flags;"):
-        require(field in pc_block, f"Missing field {field} in vk_mat_vec_fused_push_constants")
+    pc_fields = _parse_struct_fields(pc_block, "vk_mat_vec_fused_push_constants")
+    expected_cpp_pc = [
+        "uint32_t ncols",
+        "uint32_t nrows0",
+        "uint32_t nrows1",
+        "uint32_t nrows2",
+        "uint32_t max_nrows",
+        "uint32_t flags",
+    ]
+    require(pc_fields == expected_cpp_pc, f"vk_mat_vec_fused_push_constants fields mismatch: {pc_fields}")
+    require(len(pc_fields) * 4 == 24 and len(pc_fields) * 4 <= 128,
+            "vk_mat_vec_fused_push_constants byte size must be 24 <= 128")
     require("static_assert(sizeof(vk_mat_vec_fused_push_constants) <= 128);" in pc_h,
             "Missing push constant size static_assert")
 
@@ -97,9 +117,45 @@ def verify_source_contracts(sources: dict[str, str]) -> None:
     for mode_frag in ('{"qkv", "FUSE_QKV"}', '{"swiglu", "FUSE_SWIGLU"}'):
         require(mode_frag in gen_cpp, f"vulkan-shaders-gen missing mode {mode_frag}")
 
-    # 3. Single buffer view per weight binding & numerical invariants in both fused shaders
+    # 3. Single buffer view per weight binding, exact push_constant + main() row clamps, & numerical invariants
+    expected_glsl_pc = [
+        "uint ncols",
+        "uint nrows0",
+        "uint nrows1",
+        "uint nrows2",
+        "uint max_nrows",
+        "uint flags",
+    ]
+    expected_sw_clamp = (
+        "const uint n0 = (first_row < p.nrows0) ? min(NUM_ROWS, p.nrows0 - first_row) : 0u; "
+        "const uint n1 = n0; "
+        "const uint n2 = 0u; "
+        "if (n0 == 0u) { return; }"
+    )
+    expected_qkv_clamp = (
+        "const uint n0 = (first_row < p.nrows0) ? min(NUM_ROWS, p.nrows0 - first_row) : 0u; "
+        "const uint n1 = (first_row < p.nrows1) ? min(NUM_ROWS, p.nrows1 - first_row) : 0u; "
+        "const uint n2 = (first_row < p.nrows2) ? min(NUM_ROWS, p.nrows2 - first_row) : 0u; "
+        "if (n0 == 0u && n1 == 0u && n2 == 0u) { return; }"
+    )
     for sname, sh in (("mul_mat_vec_fused.comp", sh_f32), ("mul_mat_vecq_fused.comp", sh_q8)):
         require("#if !defined(FUSE_QKV) && !defined(FUSE_SWIGLU)" in sh, f"{sname}: missing FUSE mode guard")
+        glsl_pc_block = _extract_brace_block(
+            sh, r"layout\s*\(\s*push_constant\s*\)\s*uniform\s+parameter\s*\{", f"{sname} push_constant"
+        )
+        glsl_pc_fields = _parse_struct_fields(glsl_pc_block, f"{sname} push_constant")
+        require(glsl_pc_fields == expected_glsl_pc, f"{sname}: push_constant fields mismatch: {glsl_pc_fields}")
+        require(len(glsl_pc_fields) * 4 == 24 and len(glsl_pc_fields) * 4 <= 128,
+                f"{sname}: push_constant byte size must be 24 <= 128")
+
+        main_block = _extract_brace_block(sh, r"void\s+main\s*\(\s*\)\s*\{", f"{sname}::main")
+        m_ifdef = re.search(r"#ifdef\s+FUSE_SWIGLU\b(.*?)#else\b(.*?)#endif\b", main_block, flags=re.S)
+        require(m_ifdef is not None, f"{sname}::main missing #ifdef FUSE_SWIGLU ... #else ... #endif row clamps")
+        sw_clamp_src = re.sub(r"\s+", " ", m_ifdef.group(1)).strip()
+        qkv_clamp_src = re.sub(r"\s+", " ", m_ifdef.group(2)).strip()
+        require(sw_clamp_src == expected_sw_clamp, f"{sname}::main SwiGLU row clamp mismatch: {sw_clamp_src}")
+        require(qkv_clamp_src == expected_qkv_clamp, f"{sname}::main QKV row clamp mismatch: {qkv_clamp_src}")
+
         bindings = re.findall(r"layout\s*\(\s*binding\s*=\s*(\d+)\s*\)\s*(?:readonly|writeonly)?\s*buffer\s+\w+", sh)
         require(len(bindings) == len(set(bindings)), f"{sname}: duplicate storage buffer view on same binding: {bindings}")
         for b_req in ("0", "1", "2", "3", "4", "5", "6"):
@@ -130,12 +186,54 @@ def verify_source_contracts(sources: dict[str, str]) -> None:
     require("0x00F000F0u) | 0x64006400u" not in sh_f32,
             "mul_mat_vec_fused.comp must never apply 0x64006400u to high Q4_K nibbles")
 
-    # 4. C++ env parsing (opt-in default false)
+    # 4. C++ env parsing (opt-in default false, reject empty string and boolean bypasses) + fp16 pipeline gating
     get_dev = _extract_brace_block(vk_cpp, r"vk_device\s+ggml_vk_get_device\s*\([^)]*\)\s*\{", "ggml_vk_get_device")
-    require('getenv("GGML_VK_FUSE_QKV_MMV")' in get_dev and 'strcmp(env_fqkv, "0") != 0' in get_dev,
-            "GGML_VK_FUSE_QKV_MMV opt-in env toggle missing or not gated != '0'")
-    require('getenv("GGML_VK_FUSE_SWIGLU_MMV")' in get_dev and 'strcmp(env_fswiglu, "0") != 0' in get_dev,
-            "GGML_VK_FUSE_SWIGLU_MMV opt-in env toggle missing or not gated != '0'")
+    require(
+        re.search(
+            r'const\s+char\s*\*\s*env_fqkv\s*=\s*getenv\(\s*"GGML_VK_FUSE_QKV_MMV"\s*\)\s*;\s*'
+            r"device->fuse_qkv_mmv\s*=\s*env_fqkv\s*!=\s*nullptr\s*&&\s*env_fqkv\[0\]\s*!=\s*'\\0'\s*&&\s*strcmp\(\s*env_fqkv\s*,\s*\"0\"\s*\)\s*!=\s*0\s*;",
+            get_dev,
+            flags=re.S,
+        ) is not None,
+        "GGML_VK_FUSE_QKV_MMV opt-in env parsing missing or weakened",
+    )
+    require(
+        re.search(
+            r'const\s+char\s*\*\s*env_fswiglu\s*=\s*getenv\(\s*"GGML_VK_FUSE_SWIGLU_MMV"\s*\)\s*;\s*'
+            r"device->fuse_swiglu_mmv\s*=\s*env_fswiglu\s*!=\s*nullptr\s*&&\s*env_fswiglu\[0\]\s*!=\s*'\\0'\s*&&\s*strcmp\(\s*env_fswiglu\s*,\s*\"0\"\s*\)\s*!=\s*0\s*;",
+            get_dev,
+            flags=re.S,
+        ) is not None,
+        "GGML_VK_FUSE_SWIGLU_MMV opt-in env parsing missing or weakened",
+    )
+
+    load_sh = _extract_brace_block(vk_cpp, r"void\s+ggml_vk_load_shaders\s*\([^)]*\)\s*\{", "ggml_vk_load_shaders")
+    f32_loop = _extract_brace_block(load_sh, r"for\s*\(\s*const\s+auto\s*&\s*d\s*:\s*fused_f32_descs\s*\)\s*\{", "fused_f32_descs_loop")
+    require(
+        re.search(
+            r"if\s*\(\s*!device->fp16\s*&&\s*\(\s*"
+            r"d\.layout\s*==\s*FUSED_MMV_LAYOUT_Q4_K\s*\|\|\s*"
+            r"d\.layout\s*==\s*FUSED_MMV_LAYOUT_Q6_K\s*\|\|\s*"
+            r"d\.layout\s*==\s*FUSED_MMV_LAYOUT_Q6_K_SB8\s*"
+            r"\)\s*\)\s*\{\s*continue\s*;\s*\}",
+            f32_loop,
+            flags=re.S,
+        ) is not None,
+        "ggml_vk_load_shaders must gate fused f32 Q4_K/Q6_K/Q6_K_SB8 pipeline creation on device->fp16",
+    )
+    get_pipe = _extract_brace_block(vk_cpp, r"static\s+vk_pipeline\s+ggml_vk_get_fused_mmv_pipeline\s*\([^)]*\)\s*\{", "ggml_vk_get_fused_mmv_pipeline")
+    require(
+        re.search(
+            r"if\s*\(\s*!ctx->device->fp16\s*&&\s*\(\s*"
+            r"lay\s*==\s*FUSED_MMV_LAYOUT_Q4_K\s*\|\|\s*"
+            r"lay\s*==\s*FUSED_MMV_LAYOUT_Q6_K\s*\|\|\s*"
+            r"lay\s*==\s*FUSED_MMV_LAYOUT_Q6_K_SB8\s*"
+            r"\)\s*\)\s*\{\s*return\s+nullptr\s*;\s*\}",
+            get_pipe,
+            flags=re.S,
+        ) is not None,
+        "ggml_vk_get_fused_mmv_pipeline must return nullptr for f32 Q4_K/Q6_K/Q6_K_SB8 when !ctx->device->fp16",
+    )
 
     # 5. Overlap helper (fail-closed + UMA + Vulkan buffer)
     ov = _extract_brace_block(vk_cpp, r"static\s+bool\s+ggml_vk_fused_tensors_overlap\s*\([^)]*\)\s*\{", "ggml_vk_fused_tensors_overlap")
@@ -149,42 +247,76 @@ def verify_source_contracts(sources: dict[str, str]) -> None:
     # 6. Matvec eligibility helper (exact clause/condition matching to block boolean bypasses)
     mat_ok = _extract_brace_block(vk_cpp, r"static\s+bool\s+ggml_vk_fused_mmv_mat_ok\s*\([^)]*\)\s*\{", "ggml_vk_fused_mmv_mat_ok")
     for pattern, msg in (
-        (r"if\s*\(\s*!mm\s*\|\|\s*mm->op\s*!=\s*GGML_OP_MUL_MAT\s*\|\|\s*!mm->src\[0\]\s*\|\|\s*!mm->src\[1\]\s*\|\|\s*mm->src\[2\]\s*!=\s*nullptr\s*\)", "src[2] == nullptr check"),
-        (r"if\s*\(\s*ggml_get_op_params_i32\(mm,\s*1\)\s*==\s*GGML_HINT_SRC0_IS_HADAMARD\s*\)", "Hadamard weight exclusion"),
-        (r"if\s*\(\s*mm->type\s*!=\s*GGML_TYPE_F32\s*\|\|\s*src1->type\s*!=\s*GGML_TYPE_F32\s*\)", "F32 output/input check"),
-        (r"if\s*\(\s*mm->ne\[1\]\s*!=\s*1\b", "ne[1]==1 decode check"),
-        (r"if\s*\(\s*!ggml_is_contiguous\(src0\)\s*\|\|\s*!ggml_is_contiguous\(src1\)\s*\|\|\s*!ggml_is_contiguous\(mm\)\s*\)", "contiguity check"),
-        (r"if\s*\(\s*get_misalign_bytes\(ctx,\s*src0\)\s*!=\s*0\s*\|\|\s*get_misalign_bytes\(ctx,\s*src1\)\s*!=\s*0\s*\|\|\s*get_misalign_bytes\(ctx,\s*mm\)\s*!=\s*0\s*\)", "misalign_bytes == 0 check"),
-        (r"ggml_vk_fused_mmv_ptr_align\(out_lay\)", "weight pointer alignment check"),
-        (r"\(ggml_vk_tensor_buffer_offset\(ctx,\s*src1\)\s*%\s*16u\)\s*!=\s*0", "16-byte X buffer alignment check"),
-        (r"\(src0->view_offs\s*%\s*sb_bytes\)\s*!=\s*0", "SoA superblock view_offs check"),
-        (r"\(src0->ne\[0\]\s*\*\s*src0->ne\[1\]\)\s*%\s*2048", "Q6_K_SB8 2048-element divisibility check"),
+        (r"if\s*\(\s*!mm\s*\|\|\s*mm->op\s*!=\s*GGML_OP_MUL_MAT\s*\|\|\s*!mm->src\[0\]\s*\|\|\s*!mm->src\[1\]\s*\|\|\s*mm->src\[2\]\s*!=\s*nullptr\s*\)\s*\{\s*return\s+false\s*;\s*\}", "src[2] == nullptr check"),
+        (r"if\s*\(\s*ggml_get_op_params_i32\(\s*mm\s*,\s*1\s*\)\s*==\s*GGML_HINT_SRC0_IS_HADAMARD\s*\)\s*\{\s*return\s+false\s*;\s*\}", "Hadamard weight exclusion"),
+        (r"if\s*\(\s*mm->type\s*!=\s*GGML_TYPE_F32\s*\|\|\s*src1->type\s*!=\s*GGML_TYPE_F32\s*\)\s*\{\s*return\s+false\s*;\s*\}", "F32 output/input check"),
+        (r"if\s*\(\s*mm->ne\[1\]\s*!=\s*1\s*\|\|\s*mm->ne\[2\]\s*!=\s*1\s*\|\|\s*mm->ne\[3\]\s*!=\s*1\s*\|\|\s*"
+         r"src1->ne\[1\]\s*!=\s*1\s*\|\|\s*src1->ne\[2\]\s*!=\s*1\s*\|\|\s*src1->ne\[3\]\s*!=\s*1\s*\|\|\s*"
+         r"src0->ne\[2\]\s*!=\s*1\s*\|\|\s*src0->ne\[3\]\s*!=\s*1\s*\|\|\s*"
+         r"src0->ne\[0\]\s*!=\s*src1->ne\[0\]\s*\|\|\s*mm->ne\[0\]\s*!=\s*src0->ne\[1\]\s*\)\s*\{\s*return\s+false\s*;\s*\}", "decode shape and non-broadcast check"),
+        (r"if\s*\(\s*!ggml_is_contiguous\(\s*src0\s*\)\s*\|\|\s*!ggml_is_contiguous\(\s*src1\s*\)\s*\|\|\s*!ggml_is_contiguous\(\s*mm\s*\)\s*\)\s*\{\s*return\s+false\s*;\s*\}", "contiguity check"),
+        (r"if\s*\(\s*get_misalign_bytes\(\s*ctx\s*,\s*src0\s*\)\s*!=\s*0\s*\|\|\s*get_misalign_bytes\(\s*ctx\s*,\s*src1\s*\)\s*!=\s*0\s*\|\|\s*get_misalign_bytes\(\s*ctx\s*,\s*mm\s*\)\s*!=\s*0\s*\)\s*\{\s*return\s+false\s*;\s*\}", "misalign_bytes == 0 check"),
+        (r"const\s+uint64_t\s+max_range\s*=\s*std::min<uint64_t>\(\s*ctx->device->properties\.limits\.maxStorageBufferRange\s*,\s*0xFFFF0000ull\s*\)\s*;\s*"
+         r"if\s*\(\s*ggml_nbytes\(\s*src0\s*\)\s*>\s*max_range\s*\|\|\s*ggml_nbytes\(\s*src1\s*\)\s*>\s*max_range\s*\|\|\s*ggml_nbytes\(\s*mm\s*\)\s*>\s*max_range\s*\)\s*\{\s*return\s+false\s*;\s*\}", "maxStorageBufferRange check"),
+        (r"const\s+uint32_t\s+k_align\s*=\s*ggml_vk_fused_mmv_k_align\(\s*out_lay\s*\)\s*;\s*"
+         r"if\s*\(\s*k_align\s*==\s*0\s*\|\|\s*\(\s*\(uint64_t\)\s*src0->ne\[0\]\s*%\s*k_align\s*\)\s*!=\s*0\s*\)\s*\{\s*return\s+false\s*;\s*\}", "k_align check"),
+        (r"if\s*\(\s*\(\s*ggml_vk_tensor_buffer_offset\(\s*ctx\s*,\s*src1\s*\)\s*%\s*16u\s*\)\s*!=\s*0\s*\|\|\s*"
+         r"\(\s*ggml_vk_tensor_buffer_offset\(\s*ctx\s*,\s*mm\s*\)\s*%\s*4u\s*\)\s*!=\s*0\s*\|\|\s*"
+         r"\(\s*ggml_vk_tensor_buffer_offset\(\s*ctx\s*,\s*src0\s*\)\s*%\s*ggml_vk_fused_mmv_ptr_align\(\s*out_lay\s*\)\s*\)\s*!=\s*0\s*\)\s*\{\s*return\s+false\s*;\s*\}", "buffer offset alignment check"),
+        (r"if\s*\(\s*sb_bytes\s*==\s*0\s*\|\|\s*\(\s*src0->view_offs\s*%\s*sb_bytes\s*\)\s*!=\s*0\s*\)\s*\{\s*return\s+false\s*;\s*\}", "SoA superblock view_offs check"),
+        (r"if\s*\(\s*out_soa\s*==\s*vk_soa_layout::Q6_K_SB8\s*&&\s*\(\s*\(\s*src0->ne\[0\]\s*\*\s*src0->ne\[1\]\s*\)\s*%\s*2048\s*\)\s*!=\s*0\s*\)\s*\{\s*return\s+false\s*;\s*\}", "Q6_K_SB8 2048-element divisibility check"),
     ):
         require(re.search(pattern, mat_ok, flags=re.S) is not None, f"ggml_vk_fused_mmv_mat_ok missing guard: {msg}")
 
     # 7. QKV matcher
     qkv_ok = _extract_brace_block(vk_cpp, r"static\s+bool\s+ggml_vk_can_fuse_qkv_mmv\s*\([^)]*\)\s*\{", "ggml_vk_can_fuse_qkv_mmv")
     for pattern, msg in (
-        (r"if\s*\(\s*!ctx->device->fuse_qkv_mmv\s*\|\|\s*ctx->device->disable_fusion\s*\)", "fuse_qkv_mmv opt-in check"),
-        (r"ggml_can_fuse_subgraph\([^;]*\{\s*node_idx\s*,\s*node_idx\s*\+\s*1\s*,\s*node_idx\s*\+\s*2\s*\}", "3-output subgraph check"),
-        (r"if\s*\(\s*m0->src\[1\]\s*!=\s*m1->src\[1\]\s*\|\|\s*m0->src\[1\]\s*!=\s*m2->src\[1\]\s*\)", "shared X src[1] check"),
-        (r"soa0\s*!=\s*soa1\s*\|\|\s*soa0\s*!=\s*soa2\s*\|\|\s*lay0\s*!=\s*lay1\s*\|\|\s*lay0\s*!=\s*lay2", "matching layout check"),
-        (r"if\s*\(\s*ggml_vk_fused_tensors_overlap\(ctx,\s*outs\[a\],\s*outs\[b\]\)\s*\)\s*\{\s*return\s+false;", "pairwise output overlap check"),
-        (r"if\s*\(\s*ins\[s\]\s*==\s*outs\[a\]\s*\|\|\s*ggml_vk_fused_tensors_overlap\(ctx,\s*ins\[s\],\s*outs\[a\]\)\s*\)\s*\{\s*return\s+false;", "input/output overlap check"),
+        (r"if\s*\(\s*!ctx->device->fuse_qkv_mmv\s*\|\|\s*ctx->device->disable_fusion\s*\)\s*\{\s*return\s+false\s*;\s*\}", "fuse_qkv_mmv opt-in check"),
+        (r"if\s*\(\s*sizeof\(\s*vk_mat_vec_fused_push_constants\s*\)\s*>\s*ctx->device->properties\.limits\.maxPushConstantsSize\s*\|\|\s*"
+         r"ctx->device->properties\.limits\.maxPerStageDescriptorStorageBuffers\s*<\s*7u\s*\)\s*\{\s*return\s+false\s*;\s*\}", "QKV push constant & maxPerStageDescriptorStorageBuffers >= 7 check"),
+        (r"if\s*\(\s*!ggml_can_fuse_subgraph\(\s*cgraph\s*,\s*node_idx\s*,\s*\{\s*GGML_OP_MUL_MAT\s*,\s*GGML_OP_MUL_MAT\s*,\s*GGML_OP_MUL_MAT\s*\}\s*,\s*\{\s*node_idx\s*,\s*node_idx\s*\+\s*1\s*,\s*node_idx\s*\+\s*2\s*\}\s*\)\s*\)\s*\{\s*return\s+false\s*;\s*\}", "3-output subgraph check"),
+        (r"if\s*\(\s*m0->src\[1\]\s*!=\s*m1->src\[1\]\s*\|\|\s*m0->src\[1\]\s*!=\s*m2->src\[1\]\s*\)\s*\{\s*return\s+false\s*;\s*\}", "shared X src[1] check"),
+        (r"if\s*\(\s*m0->src\[0\]->type\s*!=\s*m1->src\[0\]->type\s*\|\|\s*m0->src\[0\]->type\s*!=\s*m2->src\[0\]->type\s*\|\|\s*"
+         r"soa0\s*!=\s*soa1\s*\|\|\s*soa0\s*!=\s*soa2\s*\|\|\s*lay0\s*!=\s*lay1\s*\|\|\s*lay0\s*!=\s*lay2\s*\)\s*\{\s*return\s+false\s*;\s*\}", "matching layout check"),
+        (r"const\s+vk_pipeline\s+pipeline\s*=\s*ggml_vk_get_fused_mmv_pipeline\(\s*ctx\s*,\s*FUSED_MMV_KIND_QKV\s*,\s*lay0\s*,\s*false\s*,\s*max_nrows\s*,\s*ncols\s*,\s*m0->src\[0\]->type\s*\)\s*;\s*"
+         r"if\s*\(\s*pipeline\s*==\s*nullptr\s*\)\s*\{\s*return\s+false\s*;\s*\}\s*"
+         r"const\s+uint64_t\s+max_rows_dispatch\s*=\s*"
+         r"uint64_t\(\s*ctx->device->properties\.limits\.maxComputeWorkGroupCount\[0\]\s*\)\s*\*\s*64ull\s*\*\s*std::max<uint64_t>\(\s*1ull\s*,\s*pipeline->wg_denoms\[0\]\s*\)\s*;\s*"
+         r"if\s*\(\s*uint64_t\(\s*max_nrows\s*\)\s*>\s*max_rows_dispatch\s*\|\|\s*"
+         r"\(\s*max_nrows\s*>\s*ctx->device->properties\.limits\.maxComputeWorkGroupCount\[0\]\s*&&\s*"
+         r"ctx->device->properties\.limits\.maxComputeWorkGroupCount\[2\]\s*<\s*64u\s*\)\s*\)\s*\{\s*return\s+false\s*;\s*\}", "QKV pipeline & maxComputeWorkGroupCount[0] cap"),
+        (r"if\s*\(\s*ggml_vk_fused_tensors_overlap\(\s*ctx\s*,\s*outs\[a\]\s*,\s*outs\[b\]\s*\)\s*\)\s*\{\s*return\s+false\s*;\s*\}", "pairwise output overlap check"),
+        (r"if\s*\(\s*ins\[s\]\s*==\s*outs\[a\]\s*\|\|\s*ggml_vk_fused_tensors_overlap\(\s*ctx\s*,\s*ins\[s\]\s*,\s*outs\[a\]\s*\)\s*\)\s*\{\s*return\s+false\s*;\s*\}", "input/output overlap check"),
     ):
         require(re.search(pattern, qkv_ok, flags=re.S) is not None, f"ggml_vk_can_fuse_qkv_mmv missing guard: {msg}")
 
     # 8. SwiGLU matcher
     sw_ok = _extract_brace_block(vk_cpp, r"static\s+bool\s+ggml_vk_can_fuse_swiglu_mmv\s*\([^)]*\)\s*\{", "ggml_vk_can_fuse_swiglu_mmv")
     for pattern, msg in (
-        (r"if\s*\(\s*!ctx->device->fuse_swiglu_mmv\s*\|\|\s*ctx->device->disable_fusion\s*\)", "fuse_swiglu_mmv opt-in check"),
-        (r"ggml_get_glu_op\(glu\)\s*==\s*GGML_GLU_OP_SWIGLU\s*&&\s*glu->src\[1\]\s*!=\s*nullptr", "split SWIGLU check"),
+        (r"if\s*\(\s*!ctx->device->fuse_swiglu_mmv\s*\|\|\s*ctx->device->disable_fusion\s*\)\s*\{\s*return\s+false\s*;\s*\}", "fuse_swiglu_mmv opt-in check"),
+        (r"if\s*\(\s*sizeof\(\s*vk_mat_vec_fused_push_constants\s*\)\s*>\s*ctx->device->properties\.limits\.maxPushConstantsSize\s*\|\|\s*"
+         r"ctx->device->properties\.limits\.maxPerStageDescriptorStorageBuffers\s*<\s*4u\s*\)\s*\{\s*return\s+false\s*;\s*\}", "SwiGLU push constant & maxPerStageDescriptorStorageBuffers >= 4 check"),
+        (r"if\s*\(\s*ggml_can_fuse_subgraph\(\s*cgraph\s*,\s*node_idx\s*,\s*\{\s*GGML_OP_MUL_MAT\s*,\s*GGML_OP_MUL_MAT\s*,\s*GGML_OP_GLU\s*\}\s*,\s*\{\s*node_idx\s*\+\s*2\s*\}\s*\)\s*\)", "SwiGLU B1 subgraph branch"),
+        (r"else\s+if\s*\(\s*ggml_can_fuse_subgraph\(\s*cgraph\s*,\s*node_idx\s*,\s*\{\s*GGML_OP_MUL_MAT\s*,\s*GGML_OP_MUL_MAT\s*,\s*GGML_OP_UNARY\s*,\s*GGML_OP_MUL\s*\}\s*,\s*\{\s*node_idx\s*\+\s*3\s*\}\s*\)\s*\)", "SwiGLU B2a subgraph branch"),
+        (r"else\s+if\s*\(\s*ggml_can_fuse_subgraph\(\s*cgraph\s*,\s*node_idx\s*,\s*\{\s*GGML_OP_MUL_MAT\s*,\s*GGML_OP_UNARY\s*,\s*GGML_OP_MUL_MAT\s*,\s*GGML_OP_MUL\s*\}\s*,\s*\{\s*node_idx\s*\+\s*3\s*\}\s*\)\s*\)", "SwiGLU B2b subgraph branch"),
+        (r"ggml_get_glu_op\(\s*glu\s*\)\s*==\s*GGML_GLU_OP_SWIGLU\s*&&\s*glu->src\[1\]\s*!=\s*nullptr", "split SWIGLU check"),
         (r"GGML_UNARY_OP_SILU", "SILU unary op check"),
-        (r"\{\s*node_idx\s*\+\s*2\s*\}", "B1 output index"),
-        (r"\{\s*node_idx\s*\+\s*3\s*\}", "B2 output index"),
-        (r"gate->src\[1\]\s*!=\s*up->src\[1\]", "shared X check"),
-        (r"gate->ne\[0\]\s*!=\s*up->ne\[0\]", "equal output row dimension check"),
-        (r"ggml_vk_fused_tensors_overlap\(ctx,\s*ins\[s\],\s*out\)", "input/output overlap check"),
+        (r"if\s*\(\s*gate->src\[1\]\s*!=\s*up->src\[1\]\s*\|\|\s*gate->src\[0\]->type\s*!=\s*up->src\[0\]->type\s*\|\|\s*"
+         r"soa_g\s*!=\s*soa_u\s*\|\|\s*lay_g\s*!=\s*lay_u\s*\|\|\s*gate->ne\[0\]\s*!=\s*up->ne\[0\]\s*\)\s*\{\s*return\s+false\s*;\s*\}", "shared X / type / layout / row dimension check"),
+        (r"if\s*\(\s*out->type\s*!=\s*GGML_TYPE_F32\s*\|\|\s*!ggml_are_same_shape\(\s*gate\s*,\s*out\s*\)\s*\|\|\s*!ggml_is_contiguous\(\s*out\s*\)\s*\|\|\s*"
+         r"get_misalign_bytes\(\s*ctx\s*,\s*out\s*\)\s*!=\s*0\s*\|\|\s*\(\s*ggml_vk_tensor_buffer_offset\(\s*ctx\s*,\s*out\s*\)\s*%\s*4u\s*\)\s*!=\s*0\s*\)\s*\{\s*return\s+false\s*;\s*\}", "SwiGLU out type/shape/contiguity/misalign check"),
+        (r"const\s+uint64_t\s+max_range\s*=\s*std::min<uint64_t>\(\s*ctx->device->properties\.limits\.maxStorageBufferRange\s*,\s*0xFFFF0000ull\s*\)\s*;\s*"
+         r"if\s*\(\s*ggml_nbytes\(\s*out\s*\)\s*>\s*max_range\s*\)\s*\{\s*return\s+false\s*;\s*\}", "SwiGLU out maxStorageBufferRange check"),
+        (r"const\s+vk_pipeline\s+pipeline\s*=\s*ggml_vk_get_fused_mmv_pipeline\(\s*ctx\s*,\s*FUSED_MMV_KIND_SWIGLU\s*,\s*lay_g\s*,\s*false\s*,\s*max_nrows\s*,\s*\(uint32_t\)\s*gate->src\[0\]->ne\[0\]\s*,\s*gate->src\[0\]->type\s*\)\s*;\s*"
+         r"if\s*\(\s*pipeline\s*==\s*nullptr\s*\)\s*\{\s*return\s+false\s*;\s*\}\s*"
+         r"const\s+uint64_t\s+max_rows_dispatch\s*=\s*"
+         r"uint64_t\(\s*ctx->device->properties\.limits\.maxComputeWorkGroupCount\[0\]\s*\)\s*\*\s*64ull\s*\*\s*std::max<uint64_t>\(\s*1ull\s*,\s*pipeline->wg_denoms\[0\]\s*\)\s*;\s*"
+         r"if\s*\(\s*uint64_t\(\s*max_nrows\s*\)\s*>\s*max_rows_dispatch\s*\|\|\s*"
+         r"\(\s*max_nrows\s*>\s*ctx->device->properties\.limits\.maxComputeWorkGroupCount\[0\]\s*&&\s*"
+         r"ctx->device->properties\.limits\.maxComputeWorkGroupCount\[2\]\s*<\s*64u\s*\)\s*\)\s*\{\s*return\s+false\s*;\s*\}", "SwiGLU pipeline & maxComputeWorkGroupCount[0] cap"),
+        (r"const\s+ggml_tensor\s*\*\s*ins\[3\]\s*=\s*\{\s*gate->src\[0\]\s*,\s*up->src\[0\]\s*,\s*gate->src\[1\]\s*\}\s*;\s*"
+         r"for\s*\(\s*int\s+s\s*=\s*0\s*;\s*s\s*<\s*3\s*;\s*\+\+s\s*\)\s*\{\s*"
+         r"if\s*\(\s*ins\[s\]\s*==\s*gate\s*\|\|\s*ins\[s\]\s*==\s*up\s*\|\|\s*ins\[s\]\s*==\s*out\s*\|\|\s*ggml_vk_fused_tensors_overlap\(\s*ctx\s*,\s*ins\[s\]\s*,\s*out\s*\)\s*\)\s*\{\s*return\s+false\s*;\s*\}\s*\}", "SwiGLU input/output alias & overlap check"),
     ):
         require(re.search(pattern, sw_ok, flags=re.S) is not None, f"ggml_vk_can_fuse_swiglu_mmv missing guard: {msg}")
 
@@ -375,21 +507,68 @@ def z3_verify_layout_bounds_and_math() -> None:
     require(s_q6.check() == z3.unsat, "Q6_K_SB8 superblock divisibility check failed")
 
 
-def run_negative_mutation_self_tests(base_sources: dict[str, str]) -> None:
-    """Verify verify_source_contracts fails closed on >= 12 concrete source-level regressions."""
+def run_negative_mutation_self_tests(base_sources: dict[str, str]) -> int:
+    """Verify verify_source_contracts fails closed on concrete source-level regressions."""
     mutations: list[tuple[str, str, str, str]] = [
         ("types", "bool fuse_qkv_mmv = false;", "bool fuse_qkv_mmv = true;", "default_fuse_qkv_true"),
         ("types", "bool fuse_swiglu_mmv = false;", "bool fuse_swiglu_mmv = true;", "default_fuse_swiglu_true"),
+        ("push_constants", "    uint32_t flags;\n};", "    uint32_t flags;\n    uint32_t bloat[32];\n};", "cpp_push_constants_bloat"),
+        ("shader_f32", "    uint flags;\n} p;", "    uint flags;\n    uint bloat[32];\n} p;", "f32_shader_push_constants_bloat"),
+        ("shader_q8", "    uint flags;\n} p;", "    uint flags;\n    uint bloat[32];\n} p;", "q8_shader_push_constants_bloat"),
+        ("shader_f32", "const uint n1 = (first_row < p.nrows1) ? min(NUM_ROWS, p.nrows1 - first_row) : 0u;",
+                       "const uint n1 = NUM_ROWS;", "f32_shader_qkv_clamp_removed"),
+        ("shader_q8", "const uint n0 = (first_row < p.nrows0) ? min(NUM_ROWS, p.nrows0 - first_row) : 0u;\n    const uint n1 = n0;",
+                      "const uint n0 = NUM_ROWS;\n    const uint n1 = n0;", "q8_shader_swiglu_clamp_removed"),
         ("shader_f32", "0x54005400u) + c64", "0x64006400u) + c64", "q4k_hi_nibble_fp16_overflow"),
         ("shader_f32", "layout (binding = 3) readonly buffer A1 { FUSED_A_TYPE data_a1[]; };",
                        "layout (binding = 0) readonly buffer A1 { FUSED_A_TYPE data_a1[]; };", "duplicate_binding_0"),
         ("shader_q8", "if (r < n1) {", "if (r < n0) {", "q8_row1_guard_typo"),
+        ("ggml_vulkan", "device->fuse_qkv_mmv = env_fqkv != nullptr && env_fqkv[0] != '\\0' && strcmp(env_fqkv, \"0\") != 0;",
+                        "device->fuse_qkv_mmv = env_fqkv == nullptr || env_fqkv[0] != '\\0' && strcmp(env_fqkv, \"0\") != 0;", "env_fqkv_inverted_nullptr"),
+        ("ggml_vulkan", "device->fuse_swiglu_mmv = env_fswiglu != nullptr && env_fswiglu[0] != '\\0' && strcmp(env_fswiglu, \"0\") != 0;",
+                        "device->fuse_swiglu_mmv = true || (env_fswiglu != nullptr && env_fswiglu[0] != '\\0' && strcmp(env_fswiglu, \"0\") != 0);", "env_fswiglu_true_bypass"),
+        ("ggml_vulkan", "if (!device->fp16 &&\n                        (d.layout == FUSED_MMV_LAYOUT_Q4_K ||\n                         d.layout == FUSED_MMV_LAYOUT_Q6_K ||\n                         d.layout == FUSED_MMV_LAYOUT_Q6_K_SB8)) {",
+                        "if (false && !device->fp16 &&\n                        (d.layout == FUSED_MMV_LAYOUT_Q4_K ||\n                         d.layout == FUSED_MMV_LAYOUT_Q6_K ||\n                         d.layout == FUSED_MMV_LAYOUT_Q6_K_SB8)) {",
+                        "load_shaders_fp16_gate_bypass"),
+        ("ggml_vulkan", "if (!ctx->device->fp16 &&\n        (lay == FUSED_MMV_LAYOUT_Q4_K ||\n         lay == FUSED_MMV_LAYOUT_Q6_K ||\n         lay == FUSED_MMV_LAYOUT_Q6_K_SB8)) {\n        return nullptr;\n    }",
+                        "if (false && !ctx->device->fp16 &&\n        (lay == FUSED_MMV_LAYOUT_Q4_K ||\n         lay == FUSED_MMV_LAYOUT_Q6_K ||\n         lay == FUSED_MMV_LAYOUT_Q6_K_SB8)) {\n        return nullptr;\n    }",
+                        "get_pipeline_fp16_gate_bypass"),
         ("ggml_vulkan", "mm->src[2] != nullptr", "false && mm->src[2] != nullptr", "src2_scale_bypass"),
+        ("ggml_vulkan", "src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||\n        src0->ne[2] != 1 || src0->ne[3] != 1 ||",
+                        "false && src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||\n        src0->ne[2] != 1 || src0->ne[3] != 1 ||",
+                        "broadcast_check_bypass"),
+        ("ggml_vulkan", "if (ggml_nbytes(src0) > max_range || ggml_nbytes(src1) > max_range || ggml_nbytes(mm) > max_range) {",
+                        "if (false && (ggml_nbytes(src0) > max_range || ggml_nbytes(src1) > max_range || ggml_nbytes(mm) > max_range)) {",
+                        "max_storage_buffer_range_bypass"),
+        ("ggml_vulkan", "if (k_align == 0 || ((uint64_t) src0->ne[0] % k_align) != 0) {",
+                        "if (false && (k_align == 0 || ((uint64_t) src0->ne[0] % k_align) != 0)) {",
+                        "k_align_bypass"),
         ("ggml_vulkan", "get_misalign_bytes(ctx, mm) != 0", "false", "misalign_guard_removed"),
         ("ggml_vulkan", "(src0->view_offs % sb_bytes) != 0", "false", "soa_view_offs_guard_removed"),
         ("ggml_vulkan", "if (!resolve(a, buf_a, a_start, a_end) || !resolve(b, buf_b, b_start, b_end)) {\n        return true;\n    }",
                         "if (!resolve(a, buf_a, a_start, a_end) || !resolve(b, buf_b, b_start, b_end)) {\n        return false;\n    }",
                         "overlap_fail_open"),
+        ("ggml_vulkan", "ctx->device->properties.limits.maxPerStageDescriptorStorageBuffers < 7u",
+                        "ctx->device->properties.limits.maxPerStageDescriptorStorageBuffers < 4u",
+                        "qkv_storage_buffer_limit_bypass"),
+        ("ggml_vulkan", "ctx->device->properties.limits.maxPerStageDescriptorStorageBuffers < 4u",
+                        "false",
+                        "swiglu_storage_buffer_limit_bypass"),
+        ("ggml_vulkan", "const vk_pipeline pipeline = ggml_vk_get_fused_mmv_pipeline(ctx, FUSED_MMV_KIND_QKV, lay0, false, max_nrows, ncols, m0->src[0]->type);\n    if (pipeline == nullptr) {\n        return false;\n    }\n    const uint64_t max_rows_dispatch =\n        uint64_t(ctx->device->properties.limits.maxComputeWorkGroupCount[0]) * 64ull * std::max<uint64_t>(1ull, pipeline->wg_denoms[0]);\n    if (uint64_t(max_nrows) > max_rows_dispatch ||",
+                        "const vk_pipeline pipeline = ggml_vk_get_fused_mmv_pipeline(ctx, FUSED_MMV_KIND_QKV, lay0, false, max_nrows, ncols, m0->src[0]->type);\n    if (pipeline == nullptr) {\n        return false;\n    }\n    const uint64_t max_rows_dispatch =\n        uint64_t(ctx->device->properties.limits.maxComputeWorkGroupCount[0]) * 64ull * std::max<uint64_t>(1ull, pipeline->wg_denoms[0]);\n    if (false && (uint64_t(max_nrows) > max_rows_dispatch ||",
+                        "qkv_workgroup_count_cap_bypass"),
+        ("ggml_vulkan", "const vk_pipeline pipeline = ggml_vk_get_fused_mmv_pipeline(ctx, FUSED_MMV_KIND_SWIGLU, lay_g, false, max_nrows, (uint32_t) gate->src[0]->ne[0], gate->src[0]->type);\n    if (pipeline == nullptr) {\n        return false;\n    }\n    const uint64_t max_rows_dispatch =\n        uint64_t(ctx->device->properties.limits.maxComputeWorkGroupCount[0]) * 64ull * std::max<uint64_t>(1ull, pipeline->wg_denoms[0]);\n    if (uint64_t(max_nrows) > max_rows_dispatch ||",
+                        "const vk_pipeline pipeline = ggml_vk_get_fused_mmv_pipeline(ctx, FUSED_MMV_KIND_SWIGLU, lay_g, false, max_nrows, (uint32_t) gate->src[0]->ne[0], gate->src[0]->type);\n    if (pipeline == nullptr) {\n        return false;\n    }\n    const uint64_t max_rows_dispatch =\n        uint64_t(ctx->device->properties.limits.maxComputeWorkGroupCount[0]) * 64ull * std::max<uint64_t>(1ull, pipeline->wg_denoms[0]);\n    if (false && (uint64_t(max_nrows) > max_rows_dispatch ||",
+                        "swiglu_workgroup_count_cap_bypass"),
+        ("ggml_vulkan", "} else if (ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL }, { node_idx + 3 })) {",
+                        "} else if (true || ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL }, { node_idx + 3 })) {",
+                        "swiglu_subgraph_branch_bypass"),
+        ("ggml_vulkan", "if (out->type != GGML_TYPE_F32 || !ggml_are_same_shape(gate, out) || !ggml_is_contiguous(out) ||\n        get_misalign_bytes(ctx, out) != 0 || (ggml_vk_tensor_buffer_offset(ctx, out) % 4u) != 0) {",
+                        "if (out->type != GGML_TYPE_F32 || !ggml_are_same_shape(gate, out) ||\n        get_misalign_bytes(ctx, out) != 0 || (ggml_vk_tensor_buffer_offset(ctx, out) % 4u) != 0) {",
+                        "swiglu_out_contiguity_removed"),
+        ("ggml_vulkan", "if (ins[s] == gate || ins[s] == up || ins[s] == out || ggml_vk_fused_tensors_overlap(ctx, ins[s], out)) {",
+                        "if (ggml_vk_fused_tensors_overlap(ctx, ins[s], out)) {",
+                        "swiglu_ins_identity_alias_bypass"),
         ("ggml_vulkan", "GGML_GLU_OP_SWIGLU && glu->src[1] != nullptr", "GGML_GLU_OP_SWIGLU", "glu_single_tensor_admitted"),
         ("ggml_vulkan", "static constexpr int max_fused_outputs = 3;", "static constexpr int max_fused_outputs = 2;", "max_fused_outputs_2"),
         ("ggml_vulkan", "if (ggml_vk_tensors_overlap(output_nodes[a], output_nodes[b], false)) {",
@@ -400,7 +579,8 @@ def run_negative_mutation_self_tests(base_sources: dict[str, str]) -> None:
     ]
     for key, old, new, label in mutations:
         mut = dict(base_sources)
-        require(old in mut[key], f"Mutation anchor missing for {label} in {key}")
+        if old not in mut[key]:
+            raise LookupError(f"Mutation anchor missing for {label} in {key}")
         mut[key] = mut[key].replace(old, new, 1)
         rejected = False
         try:
@@ -408,6 +588,7 @@ def run_negative_mutation_self_tests(base_sources: dict[str, str]) -> None:
         except RuntimeError:
             rejected = True
         require(rejected, f"Negative mutation {label} escaped verify_source_contracts!")
+    return len(mutations)
 
 
 def main() -> int:
@@ -437,7 +618,7 @@ def main() -> int:
     z3_verify_dispatch_bijection_and_oob()
     z3_verify_overlap_soundness()
     z3_verify_layout_bounds_and_math()
-    run_negative_mutation_self_tests(sources)
+    n_mutations = run_negative_mutation_self_tests(sources)
 
     # Sanity check test coverage alignment
     for sym in ("QKV_MMV", "SWIGLU_MMV", "CANARY_WORD", "GGML_VK_FUSE_QKV_MMV", "GGML_VK_FUSE_SWIGLU_MMV"):
@@ -445,7 +626,7 @@ def main() -> int:
 
     # Verify floating equivalence constant matches ref math
     require(math.isclose(1.0 / (1.0 + math.exp(-0.0)) * 2.0, 1.0, rel_tol=1e-12), "SiLU zero sanity")
-    print("verify_vk_fusion: ALL 5 PROOF SUITES + 13 NEGATIVE MUTATIONS PASSED")
+    print(f"verify_vk_fusion: ALL 5 PROOF SUITES + {n_mutations} NEGATIVE MUTATIONS PASSED")
     return 0
 
 

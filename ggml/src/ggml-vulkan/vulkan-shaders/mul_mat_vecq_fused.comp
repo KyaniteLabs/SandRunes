@@ -306,9 +306,9 @@ void FN(const uint first_row, const uint nrows, const uint num_sb, const uint sb
         const uvec4 qv  = (BUF[ib].q4k[1u + (qs_idx >> 2u)] >> qs_shift) & uvec4(0x0F0F0F0Fu); \
         ib += num_sb; \
         const uvec3 scales = hdr.yzw; \
-        const uint8_t sc    = uint8_t(((scales[scidx0] >> scalesoffs) & 0xFu) | ((scales[0] >> scidxshift1) & 0x30u)); \
-        const uint8_t mbyte = uint8_t(((scales[mbidx0] >> mbidxshift0) & 0xFu) | ((scales[1] >> mbidxshift1) & 0x30u)); \
-        const vec2 dm_scale = vec2(unpackHalf2x16(hdr.x)) * vec2(u8vec2(sc, mbyte)); \
+        const uint32_t sc    = ((scales[scidx0] >> scalesoffs) & 0xFu) | ((scales[0] >> scidxshift1) & 0x30u); \
+        const uint32_t mbyte = ((scales[mbidx0] >> mbidxshift0) & 0xFu) | ((scales[1] >> mbidxshift1) & 0x30u); \
+        const vec2 dm_scale = vec2(unpackHalf2x16(hdr.x)) * vec2(float(sc), float(mbyte)); \
         int32_t q_sum = 0; \
         q_sum += dotPacked4x8EXT(int32_t(qv.x), bq0); \
         q_sum += dotPacked4x8EXT(int32_t(qv.y), bq1); \

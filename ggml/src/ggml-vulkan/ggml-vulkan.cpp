@@ -5249,6 +5249,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             for (int kind = 0; kind < FUSED_MMV_KIND_COUNT; ++kind) {
                 const uint32_t nb = (kind == FUSED_MMV_KIND_QKV) ? 7u : 4u;
                 for (const auto & d : fused_f32_descs) {
+                    if (!device->fp16 &&
+                        (d.layout == FUSED_MMV_LAYOUT_Q4_K ||
+                         d.layout == FUSED_MMV_LAYOUT_Q6_K ||
+                         d.layout == FUSED_MMV_LAYOUT_Q6_K_SB8)) {
+                        continue;
+                    }
                     ggml_vk_create_pipeline(
                         device,
                         device->pipeline_mul_mat_vec_fused_f32[kind][w][d.layout],
@@ -11232,6 +11238,12 @@ static vk_pipeline ggml_vk_get_fused_mmv_pipeline(
         }
         return ctx->device->pipeline_mul_mat_vec_fused_q8_1[kind][wg][lay];
     }
+    if (!ctx->device->fp16 &&
+        (lay == FUSED_MMV_LAYOUT_Q4_K ||
+         lay == FUSED_MMV_LAYOUT_Q6_K ||
+         lay == FUSED_MMV_LAYOUT_Q6_K_SB8)) {
+        return nullptr;
+    }
     return ctx->device->pipeline_mul_mat_vec_fused_f32[kind][wg][lay];
 }
 
@@ -11279,8 +11291,10 @@ static void ggml_vk_mul_mat_vec_fused(
         ggml_vk_should_use_mmvq(ctx->device, max_nrows, 1u, ncols, w0->type, soa0) &&
         y_sz <= ctx->device->properties.limits.maxStorageBufferRange) {
         to_q8_1 = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1);
+        const vk_pipeline q8_pipeline = ggml_vk_get_fused_mmv_pipeline(ctx, kind, lay, true, max_nrows, ncols, w0->type);
         if (to_q8_1 != nullptr &&
-            ggml_vk_get_fused_mmv_pipeline(ctx, kind, lay, true, max_nrows, ncols, w0->type) != nullptr) {
+            q8_pipeline != nullptr &&
+            uint64_t(max_nrows) <= uint64_t(ctx->device->properties.limits.maxComputeWorkGroupCount[0]) * 64ull * std::max<uint64_t>(1ull, q8_pipeline->wg_denoms[0])) {
             use_q8_1 = true;
         }
     }
@@ -19994,7 +20008,8 @@ static bool ggml_vk_can_fuse_qkv_mmv(
     if (!ctx->device->fuse_qkv_mmv || ctx->device->disable_fusion) {
         return false;
     }
-    if (sizeof(vk_mat_vec_fused_push_constants) > ctx->device->properties.limits.maxPushConstantsSize) {
+    if (sizeof(vk_mat_vec_fused_push_constants) > ctx->device->properties.limits.maxPushConstantsSize ||
+        ctx->device->properties.limits.maxPerStageDescriptorStorageBuffers < 7u) {
         return false;
     }
     if (!ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT },
@@ -20025,7 +20040,15 @@ static bool ggml_vk_can_fuse_qkv_mmv(
 
     const uint32_t ncols = (uint32_t) m0->src[0]->ne[0];
     const uint32_t max_nrows = (uint32_t) std::max(m0->ne[0], std::max(m1->ne[0], m2->ne[0]));
-    if (ggml_vk_get_fused_mmv_pipeline(ctx, FUSED_MMV_KIND_QKV, lay0, false, max_nrows, ncols, m0->src[0]->type) == nullptr) {
+    const vk_pipeline pipeline = ggml_vk_get_fused_mmv_pipeline(ctx, FUSED_MMV_KIND_QKV, lay0, false, max_nrows, ncols, m0->src[0]->type);
+    if (pipeline == nullptr) {
+        return false;
+    }
+    const uint64_t max_rows_dispatch =
+        uint64_t(ctx->device->properties.limits.maxComputeWorkGroupCount[0]) * 64ull * std::max<uint64_t>(1ull, pipeline->wg_denoms[0]);
+    if (uint64_t(max_nrows) > max_rows_dispatch ||
+        (max_nrows > ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
+         ctx->device->properties.limits.maxComputeWorkGroupCount[2] < 64u)) {
         return false;
     }
 
@@ -20052,7 +20075,8 @@ static bool ggml_vk_can_fuse_swiglu_mmv(
     if (!ctx->device->fuse_swiglu_mmv || ctx->device->disable_fusion) {
         return false;
     }
-    if (sizeof(vk_mat_vec_fused_push_constants) > ctx->device->properties.limits.maxPushConstantsSize) {
+    if (sizeof(vk_mat_vec_fused_push_constants) > ctx->device->properties.limits.maxPushConstantsSize ||
+        ctx->device->properties.limits.maxPerStageDescriptorStorageBuffers < 4u) {
         return false;
     }
 
@@ -20138,7 +20162,16 @@ static bool ggml_vk_can_fuse_swiglu_mmv(
     if (ggml_nbytes(out) > max_range) {
         return false;
     }
-    if (ggml_vk_get_fused_mmv_pipeline(ctx, FUSED_MMV_KIND_SWIGLU, lay_g, false, (uint32_t) gate->ne[0], (uint32_t) gate->src[0]->ne[0], gate->src[0]->type) == nullptr) {
+    const uint32_t max_nrows = (uint32_t) gate->ne[0];
+    const vk_pipeline pipeline = ggml_vk_get_fused_mmv_pipeline(ctx, FUSED_MMV_KIND_SWIGLU, lay_g, false, max_nrows, (uint32_t) gate->src[0]->ne[0], gate->src[0]->type);
+    if (pipeline == nullptr) {
+        return false;
+    }
+    const uint64_t max_rows_dispatch =
+        uint64_t(ctx->device->properties.limits.maxComputeWorkGroupCount[0]) * 64ull * std::max<uint64_t>(1ull, pipeline->wg_denoms[0]);
+    if (uint64_t(max_nrows) > max_rows_dispatch ||
+        (max_nrows > ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
+         ctx->device->properties.limits.maxComputeWorkGroupCount[2] < 64u)) {
         return false;
     }
 
