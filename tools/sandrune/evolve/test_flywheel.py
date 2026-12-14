@@ -51,9 +51,16 @@ def _make_meas(
     shmem_bytes: int = 4096,
     stack_bytes: int | None = 0,
     random_control_speedup_pct: float = 2.0,
+    random_control_completed: bool = True,
+    ci95_low_pct: float | None = None,
+    ci95_high_pct: float | None = None,
+    omit_ci: bool = False,
+    eval_source: str = "unit_test_replay",
 ) -> flywheel.AbbaMeasurement:
     factor = 1.0 + speedup_pct / 100.0
     cand_us = diag.baseline_us / factor if factor > 0.0 else diag.baseline_us * 1.5
+    eff_lo = None if omit_ci else (round(speedup_pct - 0.8, 2) if ci95_low_pct is None else ci95_low_pct)
+    eff_hi = None if omit_ci else (round(speedup_pct + 0.8, 2) if ci95_high_pct is None else ci95_high_pct)
     return flywheel.AbbaMeasurement(
         ok=ok,
         baseline_us=diag.baseline_us,
@@ -68,8 +75,11 @@ def _make_meas(
         nmse=1e-6,
         max_abs=1e-4,
         gflops=diag.flops / (cand_us * 1e3),
+        ci95_low_pct=eff_lo,
+        ci95_high_pct=eff_hi,
         random_control_speedup_pct=random_control_speedup_pct,
-        eval_source="unit_test_replay",
+        random_control_completed=random_control_completed,
+        eval_source=eval_source,
     )
 
 
@@ -189,8 +199,9 @@ class TestFlywheelController(unittest.TestCase):
             res = flywheel.run_flywheel_loop(cfg, evaluator=evaluator, sealed_profile=sealed)
 
             self.assertGreaterEqual(res.db_admitted_count, 1)
-            winner = select_turing_winner(res.archive, "mul_mat_vecq", "q8_0", 4096, 1, 14336, min_speedup_pct=5.0)
+            winner = select_turing_winner(res.archive, "mul_mat_vecq", "q8_0", 4096, 1, 14336, min_speedup_pct=5.0, require_hardware=False)
             self.assertIsNotNone(winner)
+            self.assertIsNone(select_turing_winner(res.archive, "mul_mat_vecq", "q8_0", 4096, 1, 14336, min_speedup_pct=5.0, require_hardware=True))
             self.assertTrue(res.git_apply_check_ok)
             self.assertTrue(patch_p.is_file())
             self.assertEqual(len(res.exported_patch_sha256 or ""), 64)
@@ -690,6 +701,267 @@ class TestFlywheelController(unittest.TestCase):
             self.assertGreaterEqual(payload["db_admitted_count"], 1)
             self.assertTrue(payload["git_apply_check_ok"])
             self.assertEqual(len(payload["exported_patch_sha256"]), 64)
+
+    def test_p1_p2_astra_flywheel_regressions(self) -> None:
+        from tools.sandrune.evolve import hardware_eval
+        from tools.sandrune.evolve.bootstrap import get_reference_probe
+        from tools.sandrune.evolve.device_profiles import resolve_device_profile
+        from tools.sandrune.verify_spirv import cert_checker
+
+        sealed_i, _ = _intel_sealed()
+        _, prof_i, _, _ = flywheel.bootstrap_target_profile(sealed_profile=sealed_i)
+
+        # P2-2: Strict FlywheelConfig validation for max_vram_mib and use_glslc_opt
+        for bad_vram in (float("nan"), float("inf"), float("-inf"), True, False, 0.0, -10.0):
+            with self.assertRaises(ValueError):
+                flywheel.FlywheelConfig(
+                    op="mul_mm_scalar", quant_type="q4_K", m=4096, n=64, k=4096,
+                    baseline_us=18000.0, max_vram_mib=bad_vram,  # type: ignore[arg-type]
+                )
+        for bad_opt in ("false", "true", 1, 0):
+            with self.assertRaises(ValueError):
+                flywheel.FlywheelConfig(
+                    op="mul_mm_scalar", quant_type="q4_K", m=4096, n=64, k=4096,
+                    baseline_us=18000.0, use_glslc_opt=bad_opt,  # type: ignore[arg-type]
+                )
+        cfg_ok = flywheel.FlywheelConfig(
+            op="mul_mm_scalar", quant_type="q4_K", m=4096, n=64, k=4096,
+            baseline_us=18000.0, max_vram_mib=140.0, use_glslc_opt=True,
+        )
+        self.assertEqual(cfg_ok.max_vram_mib, 140.0)
+        self.assertIs(cfg_ok.use_glslc_opt, True)
+
+        # P1-1: Remote evaluation resolves bootstrapped unseen_* profiles without KeyError
+        adreno_sealed = seal_runtime_profile(get_reference_probe("adreno830"))
+        _, adreno_prof, _, _ = flywheel.bootstrap_target_profile(sealed_profile=adreno_sealed)
+        self.assertTrue(adreno_prof.name.startswith("unseen_"))
+        self.assertEqual(resolve_device_profile(adreno_prof.name).name, adreno_prof.name)
+        adreno_base = baseline_genome(adreno_prof, "mul_mm_scalar", "q4_K", 1024, 32, 1024)
+        adreno_cand = replace(adreno_base, k_loop_unroll=0, origin="seeded")
+        fake_em = glsl_emitter.EmittedShader(
+            genome_id=adreno_cand.genome_id(),
+            spv_path=Path("/tmp/fake_unseen.spv"),
+            glsl_path=Path("/tmp/fake_unseen.comp"),
+            spec_constants=[128, 32, 32, 32, 16, 16, 1, 2, 2, 1, 64, 1, 12],
+            workgroup_size=(128, 1, 1),
+            wg_denoms=(32, 32, 1),
+            target_env="vulkan1.2",
+            glslc_opt=True,
+            spirv_valid=True,
+            validation_msg="ok",
+            stats=None,
+            spv_sha256="a" * 64,
+        )
+        mock_abba_json = json.dumps({
+            "mode": "abba",
+            "device_name": "NVIDIA GeForce RTX 2060",
+            "vram_peak_mib": 32.0,
+            "ab_parity_ok": True,
+            "max_ab_diff": 0.001,
+            "speedup_pct": 15.0,
+            "a": {"parity_ok": True, "nmse": 1e-6, "reg_count": 64, "shmem_bytes": 4096, "stack_bytes": 0, "spill_count": 0, "dispatch_width": 32, "median_us": 1150.0, "gflops": 100.0},
+            "b": {"parity_ok": True, "nmse": 1e-6, "reg_count": 56, "shmem_bytes": 4096, "stack_bytes": 0, "spill_count": 0, "dispatch_width": 32, "median_us": 1000.0, "gflops": 115.0},
+            "samples_a_us": [1150.0, 1152.0],
+            "samples_b_us": [1000.0, 1001.0],
+        })
+        with mock.patch("tools.sandrune.evolve.hardware_eval.ensure_remote_vk_runner", return_value="/tmp/vk_runner"), \
+             mock.patch("tools.sandrune.evolve.hardware_eval._upload_spv", return_value="/tmp/fake.spv"), \
+             mock.patch("tools.sandrune.evolve.hardware_eval.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=mock_abba_json, stderr="")):
+            ab_unseen = hardware_eval.run_remote_abba(
+                adreno_base, fake_em, adreno_cand, fake_em, 1024, 32, 1024, profile=adreno_prof
+            )
+            self.assertTrue(ab_unseen.ok)
+            self.assertAlmostEqual(ab_unseen.speedup_pct, 15.0)
+            # Also resolves without explicit profile= via bootstrap registration
+            ab_unseen2 = hardware_eval.run_remote_abba(adreno_base, fake_em, adreno_cand, fake_em, 1024, 32, 1024)
+            self.assertTrue(ab_unseen2.ok)
+
+        # P1-6: Malformed JSON measurements and <=0/NaN medians reject fail-closed (never substitute baseline)
+        with self.assertRaises(ValueError):
+            hardware_eval.parse_abba_result_json(
+                {
+                    "ab_parity_ok": "false",
+                    "max_ab_diff": 0.0,
+                    "speedup_pct": 20.0,
+                    "samples_a_us": [1000.0],
+                    "samples_b_us": [800.0],
+                    "a": {"parity_ok": True, "nmse": 0.0, "shmem_bytes": 1024, "median_us": 1000.0, "gflops": 10.0},
+                    "b": {"parity_ok": True, "nmse": 0.0, "shmem_bytes": 1024, "median_us": 800.0, "gflops": 12.0},
+                },
+                est_mib=10.0,
+            )
+        with self.assertRaises(ValueError):
+            hardware_eval.parse_abba_result_json(
+                {
+                    "ab_parity_ok": True,
+                    "max_ab_diff": 0.0,
+                    "speedup_pct": 20.0,
+                    "samples_a_us": [1000.0],
+                    "samples_b_us": [800.0],
+                    "a": {"parity_ok": True, "nmse": 0.0, "shmem_bytes": True, "median_us": 1000.0, "gflops": 10.0},
+                    "b": {"parity_ok": True, "nmse": 0.0, "shmem_bytes": 1024, "median_us": 800.0, "gflops": 12.0},
+                },
+                est_mib=10.0,
+            )
+        with self.assertRaises(ValueError):
+            hardware_eval.parse_abba_result_json(
+                {
+                    "ab_parity_ok": True,
+                    "max_ab_diff": 0.0,
+                    "speedup_pct": 20.0,
+                    "samples_a_us": [0.0],
+                    "samples_b_us": [800.0],
+                    "a": {"parity_ok": True, "nmse": 0.0, "shmem_bytes": 1024, "median_us": 0.0, "gflops": 10.0},
+                    "b": {"parity_ok": True, "nmse": 0.0, "shmem_bytes": 1024, "median_us": 800.0, "gflops": 12.0},
+                },
+                est_mib=10.0,
+            )
+
+        diag_i = flywheel.diagnose_ceiling_gap(prof_i, "mul_mm_scalar", "q4_K", 4096, 64, 4096, 18000.0)
+        base_i = baseline_genome(prof_i, "mul_mm_scalar", "q4_K", 4096, 64, 4096)
+        cand_i = flywheel.FlywheelCandidate(
+            candidate_id="cand_valid",
+            axis="glsl_variant",
+            genome=replace(base_i, block_size=256, warp_size=32, bm=128, bn=64, bk=64, wm=32, wn=32, wmiter=1, tm=4, tn=2, k_loop_unroll=0, origin="seeded"),
+        )
+        fg_stub = flywheel.FormalGateResult(
+            candidate_id="cand_valid", passed=True, reasons=(), prefilter=None,
+            emitted=fake_em, baseline_emitted=fake_em, cert=None, bindings=None,
+            trace=None, event_cert=None, cert_status="proved", event_status="proved",
+            candidate_spv_sha256="a" * 64, baseline_spv_sha256="a" * 64,
+        )
+        for bad_med_a, bad_med_b in ((0.0, 900.0), (1000.0, -5.0), (float("nan"), 900.0)):
+            bad_abba = hardware_eval.AbbaResult(
+                True, True, True, True, 1e-6, 1e-6, 0.0, 64, 56, 4096, 4096,
+                bad_med_a, bad_med_b, 100.0, 120.0, 10.0, 9.0, 11.0, 32.0, "", 0, 0, 0, 0, 32, 32,
+            )
+            with mock.patch("tools.sandrune.evolve.flywheel.run_remote_abba", return_value=bad_abba):
+                with self.assertRaises(ValueError):
+                    flywheel._eval_candidate_remote_abba(cand_i, fg_stub, diag_i, cfg_ok, base_i, profile=prof_i)
+
+        # P1-2: Unapplicable / unforwarded env overrides fail closed before evaluation
+        with self.assertRaises(ValueError):
+            hardware_eval.run_remote_abba(
+                base_i, fake_em, cand_i.genome, fake_em, 4096, 64, 4096,
+                profile=prof_i, env_overrides=(("GGML_VK_MM_WIDE_P16", "0"),),
+            )
+
+        if not HAS_GLSLC:
+            return
+
+        with tempfile.TemporaryDirectory() as td:
+            spv_dir = Path(td) / "spv"
+            eval_calls = 0
+
+            def fail_if_called(*_a: Any, **_k: Any) -> flywheel.AbbaMeasurement:
+                nonlocal eval_calls
+                eval_calls += 1
+                raise AssertionError("Formal gate must block evaluator")
+
+            def run_one(
+                c: flywheel.FlywheelCandidate,
+                *,
+                qtype: str = "q4_K",
+                cert_builder: Any = None,
+                forwarded: Any = None,
+            ) -> flywheel.CandidateOutcome:
+                bg = baseline_genome(prof_i, "mul_mm_scalar", qtype, 4096, 64, 4096)
+                c_cfg = flywheel.FlywheelConfig(
+                    op="mul_mm_scalar", quant_type=qtype, m=4096, n=64, k=4096,
+                    baseline_us=18000.0, max_generations=1, candidates_per_generation=1,
+                )
+                d = flywheel.diagnose_ceiling_gap(prof_i, "mul_mm_scalar", qtype, 4096, 64, 4096, 18000.0)
+                db = flywheel.build_bootstrap_evolution_db(sealed_i, seed=c_cfg.seed)
+                arch = flywheel.ConstrainedMapElitesArchive()
+                rep, _, _, _ = flywheel.run_flywheel_generation(
+                    generation=0, candidates=[c], profile=prof_i, db=db, archive=arch,
+                    diagnosis=d, config=c_cfg, base_genome=bg, evaluator=fail_if_called,
+                    cert_builder=cert_builder, out_dir=spv_dir, forwarded_env_keys=forwarded,
+                )
+                self.assertEqual(rep.evaluated_count, 0)
+                self.assertEqual(rep.formal_rejected_count, 1)
+                return rep.outcomes[0]
+
+            # P1-2: GGML_VK_AGX_ID_BK on Intel rejected; MM_WIDE_P16 on q4_K rejected; MM_WIDE_P16 unforwarded on q8_0 rejected
+            out_agx_env = run_one(flywheel.FlywheelCandidate(
+                candidate_id="bad_agx_env", axis="dispatch_env", genome=base_i,
+                env_overrides=(("GGML_VK_AGX_ID_BK", "64"),),
+            ))
+            self.assertTrue(any("unapplicable_env_override" in r for r in out_agx_env.reasons))
+
+            out_q4k_wide = run_one(flywheel.FlywheelCandidate(
+                candidate_id="bad_q4k_wide", axis="dispatch_env", genome=base_i,
+                env_overrides=(("GGML_VK_MM_WIDE_P16", "0"),),
+            ), forwarded={"GGML_VK_MM_WIDE_P16"})
+            self.assertTrue(any("unapplicable_env_override" in r for r in out_q4k_wide.reasons))
+
+            base_q8 = baseline_genome(prof_i, "mul_mm_scalar", "q8_0", 4096, 64, 4096)
+            out_unfwd = run_one(flywheel.FlywheelCandidate(
+                candidate_id="bad_unfwd_wide", axis="dispatch_env", genome=base_q8,
+                env_overrides=(("GGML_VK_MM_WIDE_P16", "0"),),
+            ), qtype="q8_0", forwarded=frozenset())
+            self.assertTrue(any("unforwarded_env_override" in r for r in out_unfwd.reasons))
+
+            # P1-3: Swapped cert_builder returning consistent cert+bindings for WRONG SPIR-V bytes fails BEFORE eval
+            def swapped_cert_builder(g: KernelGenome, p: DeviceProfile, _cb: bytes, _bb: bytes):
+                fake_c = b"\x03\x02\x23\x07\x00\x00\x01\x00" + b"\x11" * 32
+                fake_b = b"\x03\x02\x23\x07\x00\x00\x01\x00" + b"\x22" * 32
+                return flywheel.build_candidate_proof_cert(g, p, fake_c, fake_b)
+
+            out_swap = run_one(cand_i, cert_builder=swapped_cert_builder)
+            self.assertTrue(any("cert_rejected" in r for r in out_swap.reasons))
+
+            # P1-4: Corrupt cached SPIR-V bytes cannot pass formal gate
+            fake_corrupt = spv_dir / "corrupt_stub.spv"
+            fake_corrupt.parent.mkdir(parents=True, exist_ok=True)
+            fake_corrupt.write_bytes(b"\x03\x02\x23\x07\x00\x00\x00\x00")
+            corrupt_em = glsl_emitter.EmittedShader(
+                genome_id=cand_i.genome.genome_id(), spv_path=fake_corrupt,
+                glsl_path=spv_dir / "corrupt_stub.comp", spec_constants=[1],
+                workgroup_size=(256, 1, 1), wg_denoms=(128, 64, 1),
+                target_env="vulkan1.2", glslc_opt=True, spirv_valid=True,
+                validation_msg="ok", stats=None, spv_sha256="b" * 64,
+            )
+            with mock.patch("tools.sandrune.evolve.flywheel.emit_and_compile", return_value=corrupt_em):
+                out_corrupt = run_one(cand_i)
+            self.assertTrue(any("corrupt_or_mismatched_spv" in r for r in out_corrupt.reasons))
+
+            self.assertEqual(eval_calls, 0)
+
+            # P1-5 & P1-7: reg_count==0, missing CI bounds, and random_control_completed=False are all rejected;
+            # replay provenance is NEVER stamped as eval_kind="hardware"
+            for bad_tag, bad_m in (
+                ("invalid_zero_reg_counter", _make_meas(diag_i, reg_count=0)),
+                ("missing_ci95_bounds", _make_meas(diag_i, omit_ci=True)),
+                ("random_control_not_completed", _make_meas(diag_i, random_control_completed=False)),
+            ):
+                db = flywheel.build_bootstrap_evolution_db(sealed_i, seed=cfg_ok.seed)
+                arch = flywheel.ConstrainedMapElitesArchive()
+                rep, _, _, _ = flywheel.run_flywheel_generation(
+                    generation=0, candidates=[cand_i], profile=prof_i, db=db, archive=arch,
+                    diagnosis=diag_i, config=cfg_ok, base_genome=base_i,
+                    evaluator=lambda *_a, m=bad_m: m, out_dir=spv_dir,
+                )
+                self.assertEqual(rep.admitted_count, 0)
+                self.assertTrue(any(bad_tag in r for r in rep.outcomes[0].reasons), rep.outcomes[0].reasons)
+
+            # Valid replay evaluator records eval_kind="replay" (not "hardware")
+            db_rep = flywheel.build_bootstrap_evolution_db(sealed_i, seed=cfg_ok.seed)
+            arch_rep = flywheel.ConstrainedMapElitesArchive()
+            rep_ok, _, _, _ = flywheel.run_flywheel_generation(
+                generation=0, candidates=[cand_i], profile=prof_i, db=db_rep, archive=arch_rep,
+                diagnosis=diag_i, config=cfg_ok, base_genome=base_i,
+                evaluator=lambda *_a: _make_meas(diag_i, reg_count=84), out_dir=spv_dir,
+            )
+            self.assertEqual(rep_ok.admitted_count, 1)
+            rk_i = regime_key("intel_uhd_gen9", "mul_mm_scalar", "q4_K", 4096, 64, 4096)
+            best_rep = arch_rep.best_entry(rk_i)
+            self.assertIsNotNone(best_rep)
+            self.assertEqual(best_rep.eval_kind, "replay")  # type: ignore[union-attr]
+            self.assertEqual(arch_rep.abba_receipts[rk_i]["eval_kind"], "replay")
+            self.assertIsNone(select_intel_gen9_winner(arch_rep, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
+            self.assertIsNotNone(select_intel_gen9_winner(arch_rep, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=False))
+            _ = cert_checker
 
 
 if __name__ == "__main__":

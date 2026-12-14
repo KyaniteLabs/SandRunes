@@ -22,7 +22,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import AbstractSet, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..sandrune_evolve import GateDecision
 from ..verify_spirv import cert_checker, event_verifier
@@ -52,8 +52,10 @@ from .glsl_emitter import (
     emit_and_compile,
     emit_glsl_source,
     find_glslc,
+    is_valid_spirv_bytes,
 )
 from .hardware_eval import (
+    REMOTE_FORWARDED_ENV_KEYS,
     REMOTE_HOST,
     AbbaResult,
     estimate_vram_mib,
@@ -61,6 +63,7 @@ from .hardware_eval import (
 )
 from .kernel_space import (
     QUANT_SPECS,
+    VALID_OPS,
     KernelGenome,
     _valid_scalar_warp_tiles,
     baseline_genome,
@@ -93,6 +96,62 @@ SAFE_RUNTIME_ENV_TOGGLES: Dict[str, Tuple[str, ...]] = {
     "GGML_VK_MOE_VEC_MAX_TPE": ("2", "4", "8"),
     "GGML_VK_AGX_SMALL_M_LARGE": ("0", "1"),
 }
+
+_MM_WIDE_P16_QUANTS: frozenset[str] = frozenset({
+    "q2_0",
+    "q5_0",
+    "q8_0",
+    "q2_K",
+    "q3_K",
+    "q6_K",
+    "tq2_0",
+})
+
+
+def validate_env_overrides_for_target(
+    env_overrides: Tuple[Tuple[str, str], ...],
+    genome: KernelGenome,
+    profile: DeviceProfile,
+    *,
+    forwarded_env_keys: Optional[AbstractSet[str]] = None,
+) -> Tuple[bool, str]:
+    """Verify every env override is device/op/quant-applicable, non-default, and forwarded by the adapter."""
+    if not env_overrides:
+        return True, "no_env_overrides"
+    eff_forwarded = REMOTE_FORWARDED_ENV_KEYS if forwarded_env_keys is None else forwarded_env_keys
+    seen_keys: set[str] = set()
+    for key, val in env_overrides:
+        if key in seen_keys:
+            return False, f"duplicate_env_override:{key}"
+        seen_keys.add(key)
+        if key not in SAFE_RUNTIME_ENV_TOGGLES:
+            return False, f"disallowed_env_override:{key}"
+        if val not in SAFE_RUNTIME_ENV_TOGGLES[key]:
+            return False, f"disallowed_env_value:{key}={val}"
+        if key == "GGML_VK_MM_WIDE_P16":
+            if genome.op not in ("mul_mm_cm1", "mul_mm_scalar") or profile.is_cpu:
+                return False, f"unapplicable_env_override:{key}:op={genome.op}"
+            if genome.quant_type not in _MM_WIDE_P16_QUANTS:
+                return False, f"unapplicable_env_override:{key}:quant={genome.quant_type}"
+            default_wide = "0" if profile.is_nvidia else "1"
+            if val == default_wide:
+                return False, f"noop_env_override:{key}={val}_matches_default"
+        elif key == "GGML_VK_AGX_ID_BK":
+            if not profile.is_agx or "id" not in genome.op:
+                return False, f"unapplicable_env_override:{key}"
+            if val == "32":
+                return False, f"noop_env_override:{key}=32_matches_default"
+        elif key == "GGML_VK_AGX_SMALL_M_LARGE":
+            if not profile.is_agx or genome.op not in ("mul_mat_vecq", "mul_mat_vec_fp"):
+                return False, f"unapplicable_env_override:{key}"
+            if val == "1":
+                return False, f"noop_env_override:{key}=1_matches_default"
+        elif key == "GGML_VK_MOE_VEC_MAX_TPE":
+            if "id" not in genome.op:
+                return False, f"unapplicable_env_override:{key}"
+        if key not in eff_forwarded:
+            return False, f"unforwarded_env_override:{key}"
+    return True, "ok"
 
 _GLSL_MUTATING_MM_FIELDS = (
     "op",
@@ -332,6 +391,7 @@ class AbbaMeasurement:
     ci95_high_pct: Optional[float] = None
     random_control_speedup_pct: float = 0.0
     eval_source: str = "replay"
+    random_control_completed: bool = False
 
     def speedup_pct(self) -> float:
         return ((self.baseline_us - self.candidate_us) / self.candidate_us) * 100.0
@@ -355,6 +415,7 @@ class AbbaMeasurement:
             "ci95_low_pct": self.ci95_low_pct,
             "ci95_high_pct": self.ci95_high_pct,
             "random_control_speedup_pct": self.random_control_speedup_pct,
+            "random_control_completed": self.random_control_completed,
             "eval_source": self.eval_source,
         }
         _assert_all_finite_json(out, "AbbaMeasurement")
@@ -379,9 +440,12 @@ def validate_abba_measurement(meas: AbbaMeasurement) -> AbbaMeasurement:
     _strict_non_bool_float(meas.nmse, "measurement.nmse", min_val=0.0)
     _strict_non_bool_float(meas.max_abs, "measurement.max_abs", min_val=0.0)
     _strict_non_bool_float(meas.gflops, "measurement.gflops", min_val=0.0)
-    _strict_optional_float(meas.ci95_low_pct, "measurement.ci95_low_pct")
-    _strict_optional_float(meas.ci95_high_pct, "measurement.ci95_high_pct")
+    ci_lo = _strict_optional_float(meas.ci95_low_pct, "measurement.ci95_low_pct")
+    ci_hi = _strict_optional_float(meas.ci95_high_pct, "measurement.ci95_high_pct")
+    if ci_lo is not None and ci_hi is not None and ci_lo > ci_hi:
+        raise ValueError(f"measurement.ci95_low_pct ({ci_lo}) > ci95_high_pct ({ci_hi})")
     _strict_non_bool_float(meas.random_control_speedup_pct, "measurement.random_control_speedup_pct")
+    _strict_bool(meas.random_control_completed, "measurement.random_control_completed")
     _strict_str(meas.eval_source, "measurement.eval_source")
     return meas
 
@@ -471,11 +535,19 @@ class FlywheelConfig:
 
     def __post_init__(self) -> None:
         _strict_str(self.op, "config.op")
+        if self.op not in VALID_OPS:
+            raise ValueError(f"Unsupported config.op {self.op!r}")
         _strict_str(self.quant_type, "config.quant_type")
+        if self.quant_type not in QUANT_SPECS:
+            raise ValueError(f"Unsupported config.quant_type {self.quant_type!r}")
         _strict_non_bool_int(self.m, "config.m", min_val=1)
         _strict_non_bool_int(self.n, "config.n", min_val=1)
         _strict_non_bool_int(self.k, "config.k", min_val=1)
         _strict_non_bool_float(self.baseline_us, "config.baseline_us", strictly_positive=True)
+        if self.reference_probe_name is not None:
+            _strict_str(self.reference_probe_name, "config.reference_probe_name")
+        if self.probe_json is not None and not isinstance(self.probe_json, (Path, str)):
+            raise ValueError(f"config.probe_json must be Path or str, got {type(self.probe_json).__name__}")
         _strict_non_bool_float(self.target_sol_ratio, "config.target_sol_ratio", strictly_positive=True)
         _strict_non_bool_float(self.min_speedup_pct, "config.min_speedup_pct", min_val=0.0)
         _strict_non_bool_int(self.max_generations, "config.max_generations", min_val=1)
@@ -484,9 +556,20 @@ class FlywheelConfig:
         _strict_non_bool_int(self.max_allowed_spills, "config.max_allowed_spills", min_val=0)
         _strict_non_bool_int(self.seed, "config.seed")
         _strict_bool(self.compile_spirv, "config.compile_spirv")
+        if self.use_glslc_opt is not None:
+            _strict_bool(self.use_glslc_opt, "config.use_glslc_opt")
+        if self.out_dir is not None and not isinstance(self.out_dir, Path):
+            raise ValueError(f"config.out_dir must be Path or None, got {type(self.out_dir).__name__}")
+        if not isinstance(self.include_dir, Path):
+            raise ValueError(f"config.include_dir must be Path, got {type(self.include_dir).__name__}")
+        if self.export_patch_path is not None and not isinstance(self.export_patch_path, Path):
+            raise ValueError(f"config.export_patch_path must be Path or None, got {type(self.export_patch_path).__name__}")
         _strict_optional_float(self.measured_stream_bw_gbs, "config.measured_stream_bw_gbs", strictly_positive=True)
         _strict_optional_float(self.native_roof_bw_gbs, "config.native_roof_bw_gbs", strictly_positive=True)
+        if self.eval_host is not None:
+            _strict_str(self.eval_host, "config.eval_host")
         _strict_non_bool_int(self.eval_gpu_index, "config.eval_gpu_index", min_val=0)
+        _strict_optional_float(self.max_vram_mib, "config.max_vram_mib", strictly_positive=True)
         _strict_non_bool_int(self.warmup, "config.warmup", min_val=0)
         _strict_non_bool_int(self.iters, "config.iters", min_val=1)
         _strict_non_bool_int(self.rounds, "config.rounds", min_val=1)
@@ -1133,12 +1216,22 @@ def verify_candidate_static_and_formal(
     include_dir: Path = SHADERS_DIR,
     cert_builder: Optional[Callable[[KernelGenome, DeviceProfile, bytes, bytes], Tuple[Dict[str, Any], cert_checker.ArtifactBindings, str]]] = None,
     trace_builder: Optional[Callable[[KernelGenome, DeviceProfile, str, int], event_verifier.KernelTrace]] = None,
+    forwarded_env_keys: Optional[AbstractSet[str]] = None,
 ) -> FormalGateResult:
     """Run static prefilter, GLSL/SPIR-V observability check, cert_checker, and event_verifier."""
     reasons: List[str] = []
     prefilter_v: Optional[PrefilterVerdict] = None
     em_cand: Optional[EmittedShader] = None
     em_base: Optional[EmittedShader] = None
+
+    env_ok, env_reason = validate_env_overrides_for_target(
+        candidate.env_overrides,
+        candidate.genome,
+        profile,
+        forwarded_env_keys=forwarded_env_keys,
+    )
+    if not env_ok:
+        reasons.append(env_reason)
 
     req_zero = (max_allowed_spills == 0)
     prefilter_v = static_prefilter(
@@ -1221,25 +1314,40 @@ def verify_candidate_static_and_formal(
             msg = "baseline_spirv_missing" if em_base is None else em_base.validation_msg
             reasons.append(f"baseline_spirv_failed:{msg}")
         else:
-            base_spv_bytes = em_base.spv_path.read_bytes()
-            base_sha = hashlib.sha256(base_spv_bytes).hexdigest()
+            raw_base = em_base.spv_path.read_bytes()
+            actual_base_sha = hashlib.sha256(raw_base).hexdigest()
+            if not is_valid_spirv_bytes(raw_base) or (em_base.spv_sha256 and actual_base_sha != em_base.spv_sha256):
+                reasons.append("baseline_spirv_failed:corrupt_or_mismatched_spv")
+            else:
+                base_spv_bytes = raw_base
+                base_sha = actual_base_sha
 
         if em_cand is None or not em_cand.spirv_valid or not em_cand.spv_path.is_file():
             msg = "candidate_spirv_missing" if em_cand is None else em_cand.validation_msg
             reasons.append(f"candidate_spirv_failed:{msg}")
         else:
-            cand_spv_bytes = em_cand.spv_path.read_bytes()
-            cand_sha = hashlib.sha256(cand_spv_bytes).hexdigest()
+            raw_cand = em_cand.spv_path.read_bytes()
+            actual_cand_sha = hashlib.sha256(raw_cand).hexdigest()
+            if not is_valid_spirv_bytes(raw_cand) or (em_cand.spv_sha256 and actual_cand_sha != em_cand.spv_sha256):
+                reasons.append("candidate_spirv_failed:corrupt_or_mismatched_spv")
+            else:
+                cand_spv_bytes = raw_cand
+                cand_sha = actual_cand_sha
 
         # Observability guard: reject silent no-op mutations
         glsl_expected = _glsl_mutation_expected(candidate.genome, base_genome)
         if glsl_expected and (cand_glsl == base_glsl or (cand_sha and base_sha and cand_sha == base_sha)):
             reasons.append("unobservable_mutation:glsl_mutated_flag_produced_identical_shader")
         elif em_cand is not None and em_base is not None:
-            same_env = len(candidate.env_overrides) == 0
-            same_spec = (em_cand.spec_constants == em_base.spec_constants) and (em_cand.workgroup_size == em_base.workgroup_size)
+            has_effective_env = bool(candidate.env_overrides) and env_ok
+            same_glsl = (cand_glsl == base_glsl)
+            same_spec = (
+                em_cand.spec_constants == em_base.spec_constants
+                and em_cand.workgroup_size == em_base.workgroup_size
+                and em_cand.wg_denoms == em_base.wg_denoms
+            )
             same_spv = bool(cand_sha and base_sha and cand_sha == base_sha)
-            if same_env and same_spec and same_spv:
+            if same_glsl and same_spec and same_spv and not has_effective_env:
                 reasons.append("unobservable_mutation:identical_to_baseline")
     else:
         reasons.append("compile_spirv_required_for_formal_gate")
@@ -1249,6 +1357,7 @@ def verify_candidate_static_and_formal(
     cert_status = "failed"
     if cand_spv_bytes and base_spv_bytes:
         try:
+            actual_cert_profile = cert_profile_for_device(profile)
             if cert_builder is not None:
                 cert_obj, bindings, expected_prof = cert_builder(
                     candidate.genome, profile, cand_spv_bytes, base_spv_bytes
@@ -1261,13 +1370,49 @@ def verify_candidate_static_and_formal(
                     base_spv_bytes,
                     env_overrides=candidate.env_overrides,
                 )
-            cv = cert_checker.verify_certificate(cert_obj, bindings=bindings, expected_profile=expected_prof)
+            if expected_prof != actual_cert_profile:
+                reasons.append(f"cert_rejected:expected_profile_mismatch:{expected_prof}!={actual_cert_profile}")
+            if bindings is None:
+                reasons.append("cert_rejected:missing_bindings")
+                verify_bindings = cert_checker.ArtifactBindings(
+                    spec_id=f"{candidate.genome.op}_{candidate.genome.quant_type}_{candidate.genome.genome_id()}",
+                    target_profile=actual_cert_profile,
+                    candidate_spv_sha256=cand_sha,
+                    baseline_spv_sha256=base_sha,
+                    candidate_spv_bytes=cand_spv_bytes,
+                    baseline_spv_bytes=base_spv_bytes,
+                )
+            else:
+                if bindings.candidate_spv_sha256 != cand_sha:
+                    reasons.append("cert_rejected:bindings_candidate_spv_sha256_mismatch")
+                if bindings.baseline_spv_sha256 != base_sha:
+                    reasons.append("cert_rejected:bindings_baseline_spv_sha256_mismatch")
+                if bindings.candidate_spv_bytes is not None and hashlib.sha256(bindings.candidate_spv_bytes).hexdigest() != cand_sha:
+                    reasons.append("cert_rejected:bindings_candidate_spv_bytes_mismatch")
+                if bindings.baseline_spv_bytes is not None and hashlib.sha256(bindings.baseline_spv_bytes).hexdigest() != base_sha:
+                    reasons.append("cert_rejected:bindings_baseline_spv_bytes_mismatch")
+                if bindings.target_profile is not None and bindings.target_profile != actual_cert_profile:
+                    reasons.append("cert_rejected:bindings_target_profile_mismatch")
+                verify_bindings = replace(
+                    bindings,
+                    target_profile=actual_cert_profile,
+                    candidate_spv_sha256=cand_sha,
+                    baseline_spv_sha256=base_sha,
+                    candidate_spv_bytes=cand_spv_bytes,
+                    baseline_spv_bytes=base_spv_bytes,
+                )
+            cv = cert_checker.verify_certificate(
+                cert_obj,
+                bindings=verify_bindings,
+                expected_profile=actual_cert_profile,
+            )
             cert_status = cv.status or "failed"
             if not cv.ok:
                 codes = ",".join(cv.rejection_codes) or "check_failed"
                 reasons.append(f"cert_rejected:{codes}")
             if cv.status != "proved":
                 reasons.append(f"cert_status_not_proved:{cv.status}")
+            bindings = verify_bindings
         except Exception as exc:
             reasons.append(f"cert_exception:{exc}")
     else:
@@ -1341,6 +1486,7 @@ def generate_flywheel_candidates(
     seen_signatures: set[str],
     budget: int,
     seed: int,
+    forwarded_env_keys: Optional[AbstractSet[str]] = None,
 ) -> List[FlywheelCandidate]:
     """Generate bounded, deduplicated candidates across dispatch/env, GLSL variants, and crossover."""
     _strict_non_bool_int(generation, "generation", min_val=0)
@@ -1475,32 +1621,32 @@ def generate_flywheel_candidates(
                 "Coopmat rolled global-to-shmem B/A loads",
             ))
 
-        # Axis 2: Safe runtime dispatch/env toggles
-        if op.startswith("mul_mm") and not profile.is_cpu:
+        # Axis 2: Safe runtime dispatch/env toggles (only when applicable AND forwarded by adapter)
+        if op.startswith("mul_mm") and not profile.is_cpu and quant_type in _MM_WIDE_P16_QUANTS:
             cur_wide = "1" if not profile.is_nvidia else "0"
             alt_wide = "0" if cur_wide == "1" else "1"
-            raw_pool.append((
-                "dispatch_env",
-                base_g,
-                (("GGML_VK_MM_WIDE_P16", alt_wide),),
-                base_g.genome_id(),
-                f"Toggle GGML_VK_MM_WIDE_P16={alt_wide} for sector-replay/BW balance",
-            ))
+            cand_env = (("GGML_VK_MM_WIDE_P16", alt_wide),)
+            ok_env, _ = validate_env_overrides_for_target(
+                cand_env, base_g, profile, forwarded_env_keys=forwarded_env_keys
+            )
+            if ok_env:
+                raw_pool.append((
+                    "dispatch_env",
+                    base_g,
+                    cand_env,
+                    base_g.genome_id(),
+                    f"Toggle GGML_VK_MM_WIDE_P16={alt_wide} for sector-replay/BW balance",
+                ))
         if profile.is_agx:
-            raw_pool.append((
-                "dispatch_env",
-                base_g,
-                (("GGML_VK_AGX_ID_BK", "64"),),
-                base_g.genome_id(),
-                "Test AGX MoE BK=64 dispatch override",
-            ))
-            raw_pool.append((
-                "dispatch_env",
-                base_g,
-                (("GGML_VK_AGX_SMALL_M_LARGE", "0"),),
-                base_g.genome_id(),
-                "Test AGX small-M subgroup vs large-WG tradeoff",
-            ))
+            for env_pair, env_desc in (
+                ((("GGML_VK_AGX_ID_BK", "64"),), "Test AGX MoE BK=64 dispatch override"),
+                ((("GGML_VK_AGX_SMALL_M_LARGE", "0"),), "Test AGX small-M subgroup vs large-WG tradeoff"),
+            ):
+                ok_env, _ = validate_env_overrides_for_target(
+                    env_pair, base_g, profile, forwarded_env_keys=forwarded_env_keys
+                )
+                if ok_env:
+                    raw_pool.append(("dispatch_env", base_g, env_pair, base_g.genome_id(), env_desc))
 
     # Iterative evolution from elites + baseline via mutate & crossover
     parents: List[FlywheelCandidate] = list(elites) or [
@@ -1581,10 +1727,16 @@ def _eval_candidate_remote_abba(
     diagnosis: CeilingDiagnosis,
     config: FlywheelConfig,
     base_genome: KernelGenome,
+    *,
+    profile: Optional[DeviceProfile] = None,
 ) -> AbbaMeasurement:
     """Adapter bridging hardware_eval.run_remote_abba into Flywheel AbbaMeasurement."""
     if formal_gate.emitted is None or formal_gate.baseline_emitted is None:
         raise RuntimeError("Missing compiled EmittedShader for remote ABBA evaluation")
+    if cand.env_overrides:
+        unsupported = [k_env for k_env, _ in cand.env_overrides if k_env not in REMOTE_FORWARDED_ENV_KEYS]
+        if unsupported:
+            raise ValueError(f"Remote adapter does not forward env_overrides: {unsupported}")
     res: AbbaResult = run_remote_abba(
         base_genome,
         formal_gate.baseline_emitted,
@@ -1600,14 +1752,18 @@ def _eval_candidate_remote_abba(
         iters=config.iters,
         rounds=config.rounds,
         seed=config.seed + cand.generation,
+        profile=profile,
+        env_overrides=cand.env_overrides,
     )
+    a_us = _strict_non_bool_float(res.a_median_us, "abba.a_median_us", strictly_positive=True)
+    b_us = _strict_non_bool_float(res.b_median_us, "abba.b_median_us", strictly_positive=True)
     spills: Optional[int] = res.b_spill_count
     if res.b_stack_bytes is not None and res.b_stack_bytes > 0:
         spills = (spills or 0) + max(1, res.b_stack_bytes // 4)
     return AbbaMeasurement(
         ok=res.ok,
-        baseline_us=res.a_median_us if res.a_median_us > 0 else diagnosis.baseline_us,
-        candidate_us=res.b_median_us if res.b_median_us > 0 else diagnosis.baseline_us,
+        baseline_us=a_us,
+        candidate_us=b_us,
         a_parity_ok=res.a_parity_ok,
         b_parity_ok=res.b_parity_ok,
         ab_parity_ok=res.ab_parity_ok,
@@ -1621,6 +1777,7 @@ def _eval_candidate_remote_abba(
         ci95_low_pct=res.ci95_low_pct,
         ci95_high_pct=res.ci95_high_pct,
         random_control_speedup_pct=0.0,
+        random_control_completed=False,
         eval_source=f"remote_ssh:{config.eval_host or REMOTE_HOST}:gpu{config.eval_gpu_index}",
     )
 
@@ -1640,19 +1797,32 @@ def export_verified_flywheel_patch(
     *,
     min_speedup_pct: float = 5.0,
     repo_root: Path = REPO_ROOT,
+    require_hardware: bool = True,
 ) -> Tuple[Optional[Path], Optional[str], Optional[bool]]:
     """Export verified archive winners to a git-apply-checked unified diff if supported."""
     exported_path: Optional[Path] = None
-    if profile.is_intel and not profile.coopmat_support and get_verified_intel_gen9_winners(archive, min_speedup_pct=min_speedup_pct):
+    if (
+        profile.is_intel
+        and not profile.coopmat_support
+        and get_verified_intel_gen9_winners(
+            archive, min_speedup_pct=min_speedup_pct, require_hardware=require_hardware
+        )
+    ):
         with tempfile.TemporaryDirectory() as td:
             arch_p = Path(td) / "archive.json"
             archive.save(arch_p)
-            exported_path = export_intel_gen9_patch(arch_p, out_patch, min_speedup_pct=min_speedup_pct)
-    elif profile.is_nvidia and get_verified_turing_winners(archive, min_speedup_pct=min_speedup_pct):
+            exported_path = export_intel_gen9_patch(
+                arch_p, out_patch, min_speedup_pct=min_speedup_pct, require_hardware=require_hardware
+            )
+    elif profile.is_nvidia and get_verified_turing_winners(
+        archive, min_speedup_pct=min_speedup_pct, require_hardware=require_hardware
+    ):
         with tempfile.TemporaryDirectory() as td:
             arch_p = Path(td) / "archive.json"
             archive.save(arch_p)
-            exported_path = export_turing_patch(arch_p, out_patch, min_speedup_pct=min_speedup_pct)
+            exported_path = export_turing_patch(
+                arch_p, out_patch, min_speedup_pct=min_speedup_pct, require_hardware=require_hardware
+            )
     else:
         return None, None, None
 
@@ -1686,6 +1856,7 @@ def run_flywheel_generation(
     cert_builder: Optional[Callable[[KernelGenome, DeviceProfile, bytes, bytes], Tuple[Dict[str, Any], cert_checker.ArtifactBindings, str]]] = None,
     trace_builder: Optional[Callable[[KernelGenome, DeviceProfile, str, int], event_verifier.KernelTrace]] = None,
     out_dir: Optional[Path] = None,
+    forwarded_env_keys: Optional[AbstractSet[str]] = None,
 ) -> Tuple[GenerationReport, Optional[CandidateOutcome], float, float]:
     """Execute one complete compile -> prove -> eval -> admit generation."""
     outcomes: List[CandidateOutcome] = []
@@ -1716,6 +1887,7 @@ def run_flywheel_generation(
             include_dir=config.include_dir,
             cert_builder=cert_builder,
             trace_builder=trace_builder,
+            forwarded_env_keys=forwarded_env_keys,
         )
         if not fg.passed:
             formal_rejected += 1
@@ -1745,7 +1917,7 @@ def run_flywheel_generation(
         if evaluator is not None:
             meas_raw = evaluator(cand, fg, diagnosis)
         elif config.eval_host is not None:
-            meas_raw = _eval_candidate_remote_abba(cand, fg, diagnosis, config, base_genome)
+            meas_raw = _eval_candidate_remote_abba(cand, fg, diagnosis, config, base_genome, profile=profile)
         else:
             raise RuntimeError("No ABBA evaluator or eval_host configured for flywheel run")
 
@@ -1761,6 +1933,15 @@ def run_flywheel_generation(
             reasons.append("unknown_spill_counter")
         if meas.reg_count is None:
             reasons.append("unknown_reg_counter")
+        elif meas.reg_count <= 0:
+            reasons.append("invalid_zero_reg_counter")
+
+        if meas.ci95_low_pct is None or meas.ci95_high_pct is None:
+            reasons.append("missing_ci95_bounds")
+        elif meas.ci95_low_pct > meas.ci95_high_pct:
+            reasons.append("invalid_ci95_bounds")
+        if not meas.random_control_completed:
+            reasons.append("random_control_not_completed")
 
         spd = meas.speedup_pct()
         if spd < config.min_speedup_pct:
@@ -1773,6 +1954,7 @@ def run_flywheel_generation(
         spills_val = meas.spills if meas.spills is not None else (config.max_allowed_spills + 1)
         parity_all = bool(meas.a_parity_ok and meas.b_parity_ok and meas.ab_parity_ok and meas.ok)
         non_reg = bool(meas.candidate_us <= meas.baseline_us and len(reasons) == 0)
+        eval_kind = "hardware" if meas.eval_source.startswith(("remote_ssh:", "hardware:")) else "replay"
 
         verdict = admit_evolved_candidate(
             candidate_id=cand.candidate_id,
@@ -1806,6 +1988,8 @@ def run_flywheel_generation(
                 "spv_sha256": fg.candidate_spv_sha256,
                 "reg_count": meas.reg_count,
                 "speedup_pct": spd,
+                "eval_kind": eval_kind,
+                "eval_source": meas.eval_source,
             },
         )
         for r in verdict.reasons:
@@ -1814,7 +1998,15 @@ def run_flywheel_generation(
 
         admitted = bool(verdict.admitted and len(reasons) == 0 and verdict.candidate is not None)
         inserted = False
-        if admitted and verdict.candidate is not None and meas.reg_count is not None:
+        if (
+            admitted
+            and verdict.candidate is not None
+            and meas.reg_count is not None
+            and meas.reg_count > 0
+            and meas.ci95_low_pct is not None
+            and meas.ci95_high_pct is not None
+            and meas.random_control_completed
+        ):
             db.add(verdict.candidate)
             admitted_count += 1
             sol_r = verdict.sol_score.sol_ratio if verdict.sol_score is not None else 0.0
@@ -1826,7 +2018,7 @@ def run_flywheel_generation(
             entry = ArchiveEntry(
                 genome=arch_genome,
                 feasible=True,
-                eval_kind="hardware",
+                eval_kind=eval_kind,
                 fitness=eff_gflops,
                 median_us=meas.candidate_us,
                 gflops=eff_gflops,
@@ -1843,6 +2035,8 @@ def run_flywheel_generation(
             arch_best = archive.best_entry(rkey, feasible_only=True)
             if arch_best is not None and arch_best.genome.genome_id() == arch_genome.genome_id():
                 archive.abba_receipts[rkey] = {
+                    "eval_kind": eval_kind,
+                    "eval_source": meas.eval_source,
                     "baseline": {"genome": arch_base.to_dict()},
                     "map_elites_best": {"genome": arch_genome.to_dict(), "gflops": eff_gflops},
                     "map_elites_abba": {
@@ -1851,11 +2045,11 @@ def run_flywheel_generation(
                         "b_parity_ok": meas.b_parity_ok,
                         "ab_parity_ok": meas.ab_parity_ok,
                         "speedup_pct": spd,
-                        "ci95_low_pct": spd - 0.5 if meas.ci95_low_pct is None else meas.ci95_low_pct,
-                        "ci95_high_pct": spd + 0.5 if meas.ci95_high_pct is None else meas.ci95_high_pct,
+                        "ci95_low_pct": meas.ci95_low_pct,
+                        "ci95_high_pct": meas.ci95_high_pct,
                     },
                     "random_search_control": {
-                        "completed": True,
+                        "completed": bool(meas.random_control_completed),
                         "abba_vs_baseline": {"speedup_pct": meas.random_control_speedup_pct},
                     },
                     "spv_sha256": fg.candidate_spv_sha256,
@@ -1923,6 +2117,7 @@ def run_flywheel_loop(
     trace_builder: Optional[Callable[[KernelGenome, DeviceProfile, str, int], event_verifier.KernelTrace]] = None,
     e2e_kill_gate_entries: Optional[Sequence[Dict[str, Any]]] = None,
     e2e_kill_gate_evaluator: Optional[Callable[[ConstrainedMapElitesArchive], Sequence[Dict[str, Any]]]] = None,
+    forwarded_env_keys: Optional[AbstractSet[str]] = None,
 ) -> FlywheelResult:
     """Execute full closed-loop bootstrap -> diagnose -> generate -> compile+prove -> eval -> admit -> export."""
     raw_sealed, gpu_prof, _, _ = bootstrap_target_profile(
@@ -1990,6 +2185,7 @@ def run_flywheel_loop(
                 seen_signatures=seen_signatures,
                 budget=config.candidates_per_generation,
                 seed=config.seed,
+                forwarded_env_keys=forwarded_env_keys,
             )
             if not cands:
                 stopped_reason = "no_feasible_candidates"
@@ -2008,6 +2204,7 @@ def run_flywheel_loop(
                 cert_builder=cert_builder,
                 trace_builder=trace_builder,
                 out_dir=eff_out_dir,
+                forwarded_env_keys=forwarded_env_keys,
             )
             improved = (gen_best is not None and gen_spd > global_best_speedup)
             if improved and gen_best is not None:
@@ -2047,6 +2244,7 @@ def run_flywheel_loop(
             gpu_prof,
             config.export_patch_path,
             min_speedup_pct=config.min_speedup_pct,
+            require_hardware=(evaluator is None),
         )
         if exp_p is not None:
             exp_path_str = str(exp_p)
@@ -2086,6 +2284,7 @@ def _deterministic_self_test_evaluator(
     else:
         gain = 1.07
     cand_us = diag.baseline_us / gain
+    spd = ((diag.baseline_us - cand_us) / cand_us) * 100.0
     return AbbaMeasurement(
         ok=True,
         baseline_us=diag.baseline_us,
@@ -2100,7 +2299,10 @@ def _deterministic_self_test_evaluator(
         nmse=1e-6,
         max_abs=1e-4,
         gflops=diag.flops / (cand_us * 1e3),
+        ci95_low_pct=round(spd - 0.8, 2),
+        ci95_high_pct=round(spd + 0.8, 2),
         random_control_speedup_pct=2.0,
+        random_control_completed=True,
         eval_source="self_test_replay",
     )
 

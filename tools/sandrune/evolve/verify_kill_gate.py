@@ -107,7 +107,8 @@ def _sync_and_build_remote(
         stderr=subprocess.PIPE,
         text=True,
     )
-    assert p_tar.stdout is not None
+    if p_tar.stdout is None:
+        raise RuntimeError("tar stdout pipe missing")
     p_tar.stdout.close()
     _out, err = p_ssh.communicate()
     rc_tar = p_tar.wait()

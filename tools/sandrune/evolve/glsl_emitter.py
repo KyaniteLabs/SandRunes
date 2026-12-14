@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .device_profiles import DeviceProfile, get_device_profile
+from .device_profiles import DeviceProfile, resolve_device_profile
 from .kernel_space import KernelGenome
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -21,6 +21,7 @@ BUILD_CACHE_DIR = Path("/tmp/sandrune-evolve-shaders")
 
 _INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
 _COMPILER_VERSION_CACHE: Dict[Tuple[str, int, int], str] = {}
+_COMPILER_PROBE_CACHE: Dict[Tuple[str, int, int], Tuple[bool, Tuple[int, ...]]] = {}
 
 
 def _is_executable_file(path: Optional[str]) -> Optional[str]:
@@ -32,31 +33,102 @@ def _is_executable_file(path: Optional[str]) -> Optional[str]:
     return None
 
 
+def _probe_compiler_capability(compiler_bin: str) -> Tuple[bool, Tuple[int, ...]]:
+    """Return (supports_int_dot_product, parsed_version_tuple) cached by file identity."""
+    resolved = str(Path(os.path.expanduser(compiler_bin)).resolve())
+    try:
+        st = os.stat(resolved)
+    except OSError:
+        return (False, ())
+    cache_k = (resolved, int(st.st_mtime_ns), int(st.st_size))
+    cached = _COMPILER_PROBE_CACHE.get(cache_k)
+    if cached is not None:
+        return cached
+
+    ver_res = subprocess.run([resolved, "--version"], text=True, capture_output=True)
+    ver_text = (ver_res.stdout or "") + "\n" + (ver_res.stderr or "")
+    nums: Tuple[int, ...] = ()
+    m_shaderc = re.search(r"shaderc\s+v?(\d+(?:\.\d+)+)", ver_text, re.IGNORECASE)
+    if m_shaderc:
+        nums = tuple(int(x) for x in m_shaderc.group(1).split("."))
+    else:
+        m_gen = re.search(r"(\d+(?:\.\d+)+)", ver_text)
+        if m_gen:
+            nums = tuple(int(x) for x in m_gen.group(1).split("."))
+
+    is_glslang = Path(resolved).name.lower().startswith("glslangvalidator")
+    probe_src = (
+        "#version 450\n"
+        "#extension GL_EXT_integer_dot_product : require\n"
+        "void main() { int a = dotPacked4x8EXT(0, 0); }\n"
+    )
+    if is_glslang:
+        cmd = [resolved, "--stdin", "-S", "comp", "-V", "--target-env", "vulkan1.2", "-o", os.devnull]
+    else:
+        cmd = [resolved, "-fshader-stage=compute", "--target-env=vulkan1.2", "-", "-o", os.devnull]
+    try:
+        res = subprocess.run(cmd, input=probe_src, text=True, capture_output=True, timeout=5)
+        supports_int_dot = (res.returncode == 0)
+    except (OSError, subprocess.SubprocessError):
+        supports_int_dot = False
+
+    out = (supports_int_dot, nums)
+    _COMPILER_PROBE_CACHE[cache_k] = out
+    return out
+
+
 def find_glslc() -> Optional[str]:
-    """Discover a working GLSL-to-SPIR-V compiler (`glslc` preferred, `glslangValidator` fallback)."""
-    candidates: List[Optional[str]] = [
-        os.environ.get("SANDRUNE_GLSLC"),
-        shutil.which("glslc"),
-    ]
-    candidates.extend(sorted(glob.glob("/opt/cs-vulkan-toolchain-*/bin/glslc"), reverse=True))
-    candidates.extend([
+    """Discover a working GLSL-to-SPIR-V compiler, preferring newest GL_EXT_integer_dot_product-capable glslc."""
+    explicit_glslc = _is_executable_file(os.environ.get("SANDRUNE_GLSLC"))
+    if explicit_glslc is not None:
+        return explicit_glslc
+
+    raw_candidates: List[Optional[str]] = []
+    for pdir in os.environ.get("PATH", "").split(os.pathsep):
+        if pdir:
+            raw_candidates.append(str(Path(pdir) / "glslc"))
+    raw_candidates.extend(sorted(glob.glob("/opt/cs-vulkan-toolchain-*/bin/glslc"), reverse=True))
+    raw_candidates.extend([
         "/usr/local/bin/glslc",
         "/usr/bin/glslc",
         str(Path.home() / ".local" / "bin" / "glslc"),
-        os.environ.get("SANDRUNE_GLSLANG"),
-        shutil.which("glslangValidator"),
     ])
-    candidates.extend(sorted(glob.glob("/opt/cs-vulkan-toolchain-*/bin/glslangValidator"), reverse=True))
-    candidates.extend([
+
+    explicit_glslang = _is_executable_file(os.environ.get("SANDRUNE_GLSLANG"))
+    if explicit_glslang is not None and not any(_is_executable_file(c) is not None for c in raw_candidates):
+        return explicit_glslang
+
+    for pdir in os.environ.get("PATH", "").split(os.pathsep):
+        if pdir:
+            raw_candidates.append(str(Path(pdir) / "glslangValidator"))
+    raw_candidates.extend(sorted(glob.glob("/opt/cs-vulkan-toolchain-*/bin/glslangValidator"), reverse=True))
+    raw_candidates.extend([
         "/usr/local/bin/glslangValidator",
         "/usr/bin/glslangValidator",
         str(Path.home() / ".local" / "bin" / "glslangValidator"),
     ])
-    for cand in candidates:
+
+    found: List[Tuple[Tuple[int, int, Tuple[int, ...], int], str]] = []
+    seen_real: set[str] = set()
+    for idx, cand in enumerate(raw_candidates):
         ok = _is_executable_file(cand)
-        if ok is not None:
-            return ok
-    return None
+        if ok is None:
+            continue
+        try:
+            real = str(Path(ok).resolve())
+        except OSError:
+            real = ok
+        if real in seen_real:
+            continue
+        seen_real.add(real)
+        supports_int_dot, ver_tuple = _probe_compiler_capability(ok)
+        is_glslc = 0 if Path(ok).name.lower().startswith("glslangvalidator") else 1
+        found.append(((int(supports_int_dot), is_glslc, ver_tuple, -idx), ok))
+
+    if not found:
+        return None
+    found.sort(key=lambda item: item[0], reverse=True)
+    return found[0][1]
 
 
 def _find_spirv_tool(env_var: str, tool_name: str, glslc_path: Optional[str] = None) -> Optional[str]:
@@ -142,27 +214,33 @@ def compute_transitive_includes_sha256(
     glsl_src: str,
     include_dir: Path = SHADERS_DIR,
 ) -> str:
-    """Hash all transitively `#include`d local GLSL headers so edits never hit stale SPIR-V cache."""
+    """Hash all transitively `#include`d local GLSL headers using glslc directory-first semantics."""
+    root_dir = include_dir.resolve()
     seen: Dict[str, bytes] = {}
-    queue: List[str] = list(_INCLUDE_RE.findall(glsl_src))
-    visited: set[str] = set()
+    queue: List[Tuple[str, Path]] = [(rel, root_dir) for rel in _INCLUDE_RE.findall(glsl_src)]
+    visited: set[Path] = set()
     while queue:
-        rel = queue.pop(0)
-        if rel in visited:
-            continue
-        visited.add(rel)
-        inc_path = (include_dir / rel).resolve()
+        rel, search_dir = queue.pop(0)
+        cand_local = (search_dir / rel).resolve()
+        cand_root = (root_dir / rel).resolve()
+        inc_path = cand_local if cand_local.is_file() else cand_root
         if not inc_path.is_file():
-            raise FileNotFoundError(f"Included GLSL header not found: {inc_path}")
+            raise FileNotFoundError(f"Included GLSL header not found: {cand_local}")
+        if inc_path in visited:
+            continue
+        visited.add(inc_path)
         raw = inc_path.read_bytes()
-        seen[rel] = raw
+        try:
+            key = str(inc_path.relative_to(root_dir)).replace("\\", "/")
+        except ValueError:
+            key = str(inc_path)
+        seen[key] = raw
         try:
             inc_txt = raw.decode("utf-8")
         except UnicodeDecodeError:
             inc_txt = ""
         for nested in _INCLUDE_RE.findall(inc_txt):
-            if nested not in visited:
-                queue.append(nested)
+            queue.append((nested, inc_path.parent))
     h = hashlib.sha256()
     for rel in sorted(seen):
         h.update(rel.encode("utf-8"))
@@ -230,6 +308,14 @@ class EmittedShader:
     spirv_valid: bool
     validation_msg: str
     stats: Optional[SpirvStaticStats]
+    spv_sha256: str = ""
+
+
+def is_valid_spirv_bytes(raw: bytes) -> bool:
+    """Verify minimum SPIR-V header length (20 bytes), 4-byte word alignment, and magic 0x07230203."""
+    if len(raw) < 20 or (len(raw) % 4) != 0:
+        return False
+    return int.from_bytes(raw[:4], "little") == 0x07230203
 
 
 def _ensure_ascii(src: str, context: str) -> None:
@@ -990,7 +1076,7 @@ def inspect_spirv_static(spv_path: Path, *, spirv_dis_bin: Optional[str] = None)
     )
 
 
-_SPIRV_VAL_CACHE: Dict[str, Tuple[bool, str, Optional[SpirvStaticStats]]] = {}
+_SPIRV_VAL_CACHE: Dict[str, Tuple[bool, str, Optional[SpirvStaticStats], str]] = {}
 
 
 def emit_glsl_source(
@@ -1000,7 +1086,7 @@ def emit_glsl_source(
     include_dir: Path = SHADERS_DIR,
 ) -> Tuple[str, List[str], str, bool]:
     """Emit evolved GLSL source, preprocessor defines, target env, and default -O setting."""
-    prof = profile or get_device_profile(genome.device_profile)
+    prof = resolve_device_profile(genome.device_profile, profile=profile)
     if genome.op in ("mul_mm_cm1", "mul_mm_scalar"):
         glsl_src = _emit_evolved_mul_mm_glsl(genome, prof, include_dir=include_dir)
         defines, _ = _build_mul_mm_defines(genome, prof)
@@ -1048,7 +1134,7 @@ def emit_and_compile(
     include_dir: Path = SHADERS_DIR,
 ) -> EmittedShader:
     """Emit evolved GLSL shader, compile with glslc, validate with spirv-val, and inspect SPIR-V."""
-    prof = profile or get_device_profile(genome.device_profile)
+    prof = resolve_device_profile(genome.device_profile, profile=profile)
     work_dir = out_dir or BUILD_CACHE_DIR
     work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1078,20 +1164,32 @@ def emit_and_compile(
 
     cache_key = f"{spv_path}|{with_stats}|{compiler_bin}|{spirv_val_bin}|{comp_fp}|{val_fp}|{inc_sha}"
     if cache_key in _SPIRV_VAL_CACHE and spv_path.is_file():
-        valid, msg, cached_stats = _SPIRV_VAL_CACHE[cache_key]
-        return EmittedShader(
-            genome_id=genome.genome_id(),
-            spv_path=spv_path,
-            glsl_path=glsl_path,
-            spec_constants=spec_consts,
-            workgroup_size=(genome.block_size, 1, 1),
-            wg_denoms=wg_denoms,
-            target_env=target_env,
-            glslc_opt=glslc_opt,
-            spirv_valid=valid,
-            validation_msg=msg,
-            stats=cached_stats,
-        )
+        valid, msg, cached_stats, cached_sha = _SPIRV_VAL_CACHE[cache_key]
+        raw_spv = spv_path.read_bytes()
+        actual_sha = hashlib.sha256(raw_spv).hexdigest()
+        header_ok = is_valid_spirv_bytes(raw_spv)
+        if header_ok and cached_sha and actual_sha == cached_sha and valid:
+            return EmittedShader(
+                genome_id=genome.genome_id(),
+                spv_path=spv_path,
+                glsl_path=glsl_path,
+                spec_constants=spec_consts,
+                workgroup_size=(genome.block_size, 1, 1),
+                wg_denoms=wg_denoms,
+                target_env=target_env,
+                glslc_opt=glslc_opt,
+                spirv_valid=True,
+                validation_msg=msg,
+                stats=cached_stats,
+                spv_sha256=actual_sha,
+            )
+        # Cache mismatch, truncation, or prior failure: invalidate and remove corrupt artifact
+        _SPIRV_VAL_CACHE.pop(cache_key, None)
+        if not header_ok or actual_sha != cached_sha:
+            try:
+                os.unlink(spv_path)
+            except OSError:
+                pass
 
     if not compiler_bin:
         glsl_path.write_text(glsl_src, encoding="utf-8")
@@ -1107,6 +1205,7 @@ def emit_and_compile(
             spirv_valid=False,
             validation_msg="No glslc or glslangValidator binary found (set SANDRUNE_GLSLC or PATH)",
             stats=None,
+            spv_sha256="",
         )
 
     if not spirv_val_bin:
@@ -1123,7 +1222,14 @@ def emit_and_compile(
             spirv_valid=False,
             validation_msg="No spirv-val binary found (fail-closed: set SANDRUNE_SPIRV_VAL or PATH)",
             stats=None,
+            spv_sha256="",
         )
+
+    if spv_path.is_file() and not is_valid_spirv_bytes(spv_path.read_bytes()):
+        try:
+            os.unlink(spv_path)
+        except OSError:
+            pass
 
     if not spv_path.is_file() or not glsl_path.is_file():
         glsl_path.write_text(glsl_src, encoding="utf-8")
@@ -1171,12 +1277,12 @@ def emit_and_compile(
                 spirv_valid=False,
                 validation_msg=f"glslc failed ({comp.returncode}): {err_txt}",
                 stats=None,
+                spv_sha256="",
             )
 
-    val = subprocess.run([spirv_val_bin, "--target-env", target_env, str(spv_path)], text=True, capture_output=True)
-    if val.returncode != 0:
-        msg = f"spirv-val failed: {val.stderr.strip()}"
-        _SPIRV_VAL_CACHE[cache_key] = (False, msg, None)
+    raw_bytes = spv_path.read_bytes()
+    if not is_valid_spirv_bytes(raw_bytes):
+        msg = "Invalid SPIR-V header or truncated binary"
         return EmittedShader(
             genome_id=genome.genome_id(),
             spv_path=spv_path,
@@ -1189,10 +1295,31 @@ def emit_and_compile(
             spirv_valid=False,
             validation_msg=msg,
             stats=None,
+            spv_sha256="",
+        )
+
+    spv_sha = hashlib.sha256(raw_bytes).hexdigest()
+    val = subprocess.run([spirv_val_bin, "--target-env", target_env, str(spv_path)], text=True, capture_output=True)
+    if val.returncode != 0:
+        msg = f"spirv-val failed: {val.stderr.strip()}"
+        _SPIRV_VAL_CACHE[cache_key] = (False, msg, None, spv_sha)
+        return EmittedShader(
+            genome_id=genome.genome_id(),
+            spv_path=spv_path,
+            glsl_path=glsl_path,
+            spec_constants=spec_consts,
+            workgroup_size=(genome.block_size, 1, 1),
+            wg_denoms=wg_denoms,
+            target_env=target_env,
+            glslc_opt=glslc_opt,
+            spirv_valid=False,
+            validation_msg=msg,
+            stats=None,
+            spv_sha256="",
         )
 
     stats = inspect_spirv_static(spv_path, spirv_dis_bin=spirv_dis_bin) if with_stats else None
-    _SPIRV_VAL_CACHE[cache_key] = (True, "ok", stats)
+    _SPIRV_VAL_CACHE[cache_key] = (True, "ok", stats, spv_sha)
     return EmittedShader(
         genome_id=genome.genome_id(),
         spv_path=spv_path,
@@ -1205,4 +1332,5 @@ def emit_and_compile(
         spirv_valid=True,
         validation_msg="ok",
         stats=stats,
+        spv_sha256=spv_sha,
     )

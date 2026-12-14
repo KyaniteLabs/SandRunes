@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -10,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from .device_profiles import get_device_profile
+from .device_profiles import DeviceProfile, resolve_device_profile
 from .glsl_emitter import EmittedShader, mul_mm_b_type
 from .kernel_space import QUANT_SPECS, KernelGenome
 
@@ -25,6 +26,7 @@ FORBIDDEN_HOST_TOKENS = tuple(
 MAX_RTX2060_VRAM_MIB = 150.0
 MAX_INTEL_UMA_MIB = 512.0
 MIN_INTEL_HOST_AVAIL_MIB = 2000
+REMOTE_FORWARDED_ENV_KEYS: frozenset[str] = frozenset()
 
 _RUNNER_READY_HOSTS: set[str] = set()
 _UPLOADED_SPVS: set[Tuple[str, str, int]] = set()
@@ -87,29 +89,87 @@ def _opt_int(d: Mapping[str, Any], key: str) -> Optional[int]:
     if key not in d or d[key] is None:
         return None
     val = d[key]
-    if type(val) is bool or not isinstance(val, int):
-        raise ValueError(f"Counter {key!r} must be strict int or None, got {type(val).__name__}")
+    if type(val) is not int or val < 0:
+        raise ValueError(f"Counter {key!r} must be strict non-negative int or None, got {val!r} ({type(val).__name__})")
     return val
+
+
+def _req_strict_bool(d: Mapping[str, Any], key: str) -> bool:
+    if key not in d or type(d[key]) is not bool:
+        got = None if key not in d else f"{d[key]!r} ({type(d[key]).__name__})"
+        raise ValueError(f"Flag {key!r} must be strict bool, got {got}")
+    return d[key]
+
+
+def _opt_strict_bool(d: Mapping[str, Any], key: str, default: bool = False) -> bool:
+    if key not in d:
+        return default
+    if type(d[key]) is not bool:
+        raise ValueError(f"Flag {key!r} must be strict bool, got {d[key]!r} ({type(d[key]).__name__})")
+    return d[key]
+
+
+def _req_strict_int(d: Mapping[str, Any], key: str, *, min_val: int = 0) -> int:
+    if key not in d or type(d[key]) is not int:
+        got = None if key not in d else f"{d[key]!r} ({type(d[key]).__name__})"
+        raise ValueError(f"Integer {key!r} must be strict int, got {got}")
+    val = d[key]
+    if val < min_val:
+        raise ValueError(f"Integer {key!r} must be >= {min_val}, got {val}")
+    return val
+
+
+def _opt_strict_int(d: Mapping[str, Any], key: str, default: int = 0, *, min_val: int = 0) -> int:
+    if key not in d:
+        return default
+    return _req_strict_int(d, key, min_val=min_val)
+
+
+def _req_finite_float(
+    val: Any,
+    name: str,
+    *,
+    min_val: Optional[float] = None,
+    strictly_positive: bool = False,
+) -> float:
+    if type(val) not in (int, float):
+        raise ValueError(f"{name} must be int or float, got {val!r} ({type(val).__name__})")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    if strictly_positive and fval <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {fval}")
+    if min_val is not None and fval < min_val:
+        raise ValueError(f"{name} must be >= {min_val}, got {fval}")
+    return fval
+
+
+def _strict_samples(d: Mapping[str, Any], key: str) -> List[float]:
+    raw = d.get(key)
+    if not isinstance(raw, list) or len(raw) == 0:
+        raise ValueError(f"{key!r} must be a non-empty list of positive finite numbers")
+    return [_req_finite_float(x, f"{key}[{i}]", strictly_positive=True) for i, x in enumerate(raw)]
 
 
 def parse_eval_result_json(data: Mapping[str, Any], est_mib: float) -> EvalResult:
     """Parse runner JSON output while keeping omitted hardware counters as None (unknown)."""
+    samples = _strict_samples(data, "samples_us")
     return EvalResult(
         ok=True,
-        parity_ok=bool(data["parity_ok"]),
-        nmse=float(data["nmse"]),
-        max_abs=float(data["max_abs"]),
-        max_rel=float(data["max_rel"]),
-        nan_inf=int(data["nan_inf"]),
+        parity_ok=_req_strict_bool(data, "parity_ok"),
+        nmse=_req_finite_float(data["nmse"], "nmse", min_val=0.0),
+        max_abs=_req_finite_float(data["max_abs"], "max_abs", min_val=0.0),
+        max_rel=_req_finite_float(data["max_rel"], "max_rel", min_val=0.0),
+        nan_inf=_req_strict_int(data, "nan_inf", min_val=0),
         reg_count=_opt_int(data, "reg_count"),
-        shmem_bytes=int(data["shmem_bytes"]),
+        shmem_bytes=_req_strict_int(data, "shmem_bytes", min_val=0),
         stack_bytes=_opt_int(data, "stack_bytes"),
-        local_mem_bytes=int(data.get("local_mem_bytes", 0)),
-        binary_size=int(data.get("binary_size", 0)),
-        median_us=float(data["median_us"]),
-        gflops=float(data["gflops"]),
-        vram_peak_mib=float(data.get("vram_peak_mib", est_mib)),
-        samples_us=tuple(float(x) for x in data["samples_us"]),
+        local_mem_bytes=_opt_strict_int(data, "local_mem_bytes", 0, min_val=0),
+        binary_size=_opt_strict_int(data, "binary_size", 0, min_val=0),
+        median_us=_req_finite_float(data["median_us"], "median_us", strictly_positive=True),
+        gflops=_req_finite_float(data["gflops"], "gflops", min_val=0.0),
+        vram_peak_mib=_req_finite_float(data.get("vram_peak_mib", est_mib), "vram_peak_mib", min_val=0.0),
+        samples_us=tuple(samples),
         spill_count=_opt_int(data, "spill_count"),
         fill_count=_opt_int(data, "fill_count"),
         dispatch_width=_opt_int(data, "dispatch_width"),
@@ -325,16 +385,22 @@ def run_remote_eval(
     iters: int = 8,
     rounds: int = 5,
     seed: int = 42,
+    profile: Optional[DeviceProfile] = None,
+    env_overrides: Tuple[Tuple[str, str], ...] = (),
 ) -> EvalResult:
     """Safely evaluate one compiled SPIR-V kernel on remote GPU via vk_runner."""
     assert_safe_target(host, gpu_index)
+    if env_overrides:
+        unsupported = [k_env for k_env, _ in env_overrides if k_env not in REMOTE_FORWARDED_ENV_KEYS]
+        if unsupported:
+            raise ValueError(f"Remote vk_runner adapter does not forward env_overrides: {unsupported}")
     vram_cap = float(MAX_RTX2060_VRAM_MIB if gpu_index == 1 else MAX_INTEL_UMA_MIB) if max_vram_mib is None else float(max_vram_mib)
-    prof = get_device_profile(genome.device_profile)
+    prof = resolve_device_profile(genome.device_profile, profile=profile)
     b_type = mul_mm_b_type(genome, prof)
     runner_op = _runner_op_name(genome)
     est_mib = estimate_vram_mib(genome.op, genome.quant_type, m, n, k, b_type=b_type)
     if est_mib > vram_cap:
-        return EvalResult(False, False, 1.0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, est_mib, (), f"Estimated VRAM {est_mib:.1f} MiB > guard {vram_cap:.1f} MiB")
+        return EvalResult(False, False, 1.0, 0.0, 0.0, 0, None, 0, None, 0, 0, 0.0, 0.0, est_mib, (), f"Estimated VRAM {est_mib:.1f} MiB > guard {vram_cap:.1f} MiB")
 
     remote_bin = ensure_remote_vk_runner(host)
     remote_spv = _upload_spv(host, emitted.spv_path)
@@ -376,7 +442,7 @@ def _bootstrap_ci_speedup(samples_a: List[float], samples_b: List[float], seed: 
     import random
 
     if not samples_a or len(samples_a) != len(samples_b):
-        return (0.0, 0.0)
+        raise ValueError("samples_a_us and samples_b_us must be non-empty and equal length")
     rng = random.Random(seed)
     n = len(samples_a)
     spds: List[float] = []
@@ -384,38 +450,41 @@ def _bootstrap_ci_speedup(samples_a: List[float], samples_b: List[float], seed: 
         idxs = [rng.randrange(n) for _ in range(n)]
         ma = sorted(samples_a[i] for i in idxs)[n // 2]
         mb = sorted(samples_b[i] for i in idxs)[n // 2]
-        if mb > 0:
-            spds.append((ma - mb) / mb * 100.0)
+        if mb <= 0.0 or not math.isfinite(ma) or not math.isfinite(mb):
+            raise ValueError("Sample medians must be finite and > 0")
+        spds.append((ma - mb) / mb * 100.0)
     spds.sort()
     return (spds[25], spds[min(len(spds) - 1, 975)])
 
 
 def parse_abba_result_json(data: Mapping[str, Any], est_mib: float) -> AbbaResult:
     """Parse ABBA JSON output while keeping absent spill/VGPR/stack/dispatch counters as None."""
-    sa = [float(x) for x in data["samples_a_us"]]
-    sb = [float(x) for x in data["samples_b_us"]]
+    sa = _strict_samples(data, "samples_a_us")
+    sb = _strict_samples(data, "samples_b_us")
     ci_lo, ci_hi = _bootstrap_ci_speedup(sa, sb)
     a, b = data["a"], data["b"]
+    if not isinstance(a, Mapping) or not isinstance(b, Mapping):
+        raise ValueError("ABBA JSON fields 'a' and 'b' must be mappings")
     return AbbaResult(
         ok=True,
-        a_parity_ok=bool(a["parity_ok"]),
-        b_parity_ok=bool(b["parity_ok"]),
-        ab_parity_ok=bool(data.get("ab_parity_ok", False)),
-        a_nmse=float(a["nmse"]),
-        b_nmse=float(b["nmse"]),
-        max_ab_diff=float(data["max_ab_diff"]),
+        a_parity_ok=_req_strict_bool(a, "parity_ok"),
+        b_parity_ok=_req_strict_bool(b, "parity_ok"),
+        ab_parity_ok=_opt_strict_bool(data, "ab_parity_ok", default=False),
+        a_nmse=_req_finite_float(a["nmse"], "a.nmse", min_val=0.0),
+        b_nmse=_req_finite_float(b["nmse"], "b.nmse", min_val=0.0),
+        max_ab_diff=_req_finite_float(data["max_ab_diff"], "max_ab_diff", min_val=0.0),
         a_reg_count=_opt_int(a, "reg_count"),
         b_reg_count=_opt_int(b, "reg_count"),
-        a_shmem_bytes=int(a["shmem_bytes"]),
-        b_shmem_bytes=int(b["shmem_bytes"]),
-        a_median_us=float(a["median_us"]),
-        b_median_us=float(b["median_us"]),
-        a_gflops=float(a["gflops"]),
-        b_gflops=float(b["gflops"]),
-        speedup_pct=float(data["speedup_pct"]),
-        ci95_low_pct=ci_lo,
-        ci95_high_pct=ci_hi,
-        vram_peak_mib=float(data.get("vram_peak_mib", est_mib)),
+        a_shmem_bytes=_req_strict_int(a, "shmem_bytes", min_val=0),
+        b_shmem_bytes=_req_strict_int(b, "shmem_bytes", min_val=0),
+        a_median_us=_req_finite_float(a["median_us"], "a.median_us", strictly_positive=True),
+        b_median_us=_req_finite_float(b["median_us"], "b.median_us", strictly_positive=True),
+        a_gflops=_req_finite_float(a["gflops"], "a.gflops", min_val=0.0),
+        b_gflops=_req_finite_float(b["gflops"], "b.gflops", min_val=0.0),
+        speedup_pct=_req_finite_float(data["speedup_pct"], "speedup_pct"),
+        ci95_low_pct=_req_finite_float(ci_lo, "ci95_low_pct"),
+        ci95_high_pct=_req_finite_float(ci_hi, "ci95_high_pct"),
+        vram_peak_mib=_req_finite_float(data.get("vram_peak_mib", est_mib), "vram_peak_mib", min_val=0.0),
         a_spill_count=_opt_int(a, "spill_count"),
         b_spill_count=_opt_int(b, "spill_count"),
         a_stack_bytes=_opt_int(a, "stack_bytes"),
@@ -440,15 +509,21 @@ def run_remote_abba(
     iters: int = 10,
     rounds: int = 6,
     seed: int = 42,
+    profile: Optional[DeviceProfile] = None,
+    env_overrides: Tuple[Tuple[str, str], ...] = (),
 ) -> AbbaResult:
     """Run interleaved A-B-B-A verification + timing on identical GPU buffers."""
     assert_safe_target(host, gpu_index)
+    if env_overrides:
+        unsupported = [k_env for k_env, _ in env_overrides if k_env not in REMOTE_FORWARDED_ENV_KEYS]
+        if unsupported:
+            raise ValueError(f"Remote vk_runner adapter does not forward env_overrides: {unsupported}")
     vram_cap = float(MAX_RTX2060_VRAM_MIB if gpu_index == 1 else MAX_INTEL_UMA_MIB) if max_vram_mib is None else float(max_vram_mib)
-    prof = get_device_profile(genome_a.device_profile)
+    prof = resolve_device_profile(genome_a.device_profile, profile=profile)
     b_type = mul_mm_b_type(genome_a, prof)
     est_mib = estimate_vram_mib(genome_a.op, genome_a.quant_type, m, n, k, b_type=b_type)
     if est_mib > vram_cap:
-        return AbbaResult(False, False, False, False, 1.0, 1.0, 0.0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, est_mib, f"VRAM {est_mib:.1f} > {vram_cap:.1f}")
+        return AbbaResult(False, False, False, False, 1.0, 1.0, 0.0, None, None, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, est_mib, f"VRAM {est_mib:.1f} > {vram_cap:.1f}")
 
     remote_bin = ensure_remote_vk_runner(host)
     remote_spv_a = _upload_spv(host, emitted_a.spv_path)

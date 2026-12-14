@@ -942,11 +942,17 @@ struct BuiltPipeline {
     VkPipeline pipeline = nullptr;
     VkDescriptorSetLayout dsl = nullptr;
     uint32_t reg_count = 0;
+    bool has_reg_count = false;
     uint32_t shmem_bytes = 0;
+    bool has_shmem_bytes = false;
     uint32_t stack_bytes = 0;
+    bool has_stack_bytes = false;
     uint32_t spill_count = 0;
+    bool has_spill_count = false;
     uint32_t fill_count = 0;
+    bool has_fill_count = false;
     uint32_t dispatch_width = 0;
+    bool has_dispatch_width = false;
     uint64_t local_mem_bytes = 0;
     uint64_t binary_size = 0;
     uint32_t subgroup_size = 0;
@@ -1197,18 +1203,24 @@ static BuiltPipeline build_pipeline(
                     if (std::strcmp(s.name, "Register Count") == 0 || std::strcmp(s.name, "GPRs") == 0 ||
                         std::strcmp(s.name, "GRF count") == 0 || std::strcmp(s.name, "Max live registers") == 0) {
                         bp.reg_count = uint32_t(v);
+                        bp.has_reg_count = true;
                     } else if (std::strcmp(s.name, "Shared Memory Size") == 0 || std::strcmp(s.name, "LDS Size") == 0 ||
                                std::strcmp(s.name, "Workgroup Memory Size") == 0) {
                         bp.shmem_bytes = uint32_t(v);
+                        bp.has_shmem_bytes = true;
                     } else if (std::strcmp(s.name, "Stack Size") == 0 || std::strcmp(s.name, "Spills") == 0 ||
                                std::strcmp(s.name, "Scratch Memory Size") == 0) {
                         bp.stack_bytes = uint32_t(v);
+                        bp.has_stack_bytes = true;
                     } else if (std::strcmp(s.name, "Spill Count") == 0) {
                         bp.spill_count = uint32_t(v);
+                        bp.has_spill_count = true;
                     } else if (std::strcmp(s.name, "Fill Count") == 0) {
                         bp.fill_count = uint32_t(v);
+                        bp.has_fill_count = true;
                     } else if (std::strcmp(s.name, "Max dispatch width") == 0) {
                         bp.dispatch_width = uint32_t(v);
+                        bp.has_dispatch_width = true;
                     } else if (std::strcmp(s.name, "Local Memory Size") == 0) {
                         bp.local_mem_bytes = v;
                     } else if (std::strcmp(s.name, "Binary Size") == 0 || std::strcmp(s.name, "Code size") == 0) {
@@ -1663,6 +1675,10 @@ int main(int argc, char** argv) {
         download_device_buf(vk, dev, q, cmd, fence, mp, vt, buf_d, out_a.data(), d_bytes);
         ParityStats par_a = verify_parity(quant_type, a_host, b_f64, out_a, M, N, K);
 
+        auto opt_u32_json = [](bool present, uint32_t val) -> std::string {
+            return present ? std::to_string(val) : "null";
+        };
+
         double gflops_work = 2.0 * double(M) * double(N) * double(K);
 
         if (mode == "eval") {
@@ -1687,12 +1703,12 @@ int main(int argc, char** argv) {
                       << ",\"max_rel\":" << par_a.max_rel
                       << ",\"nan_inf\":" << par_a.nan_inf
                       << ",\"checked_elems\":" << par_a.checked_elems
-                      << ",\"reg_count\":" << pipe_a.reg_count
+                      << ",\"reg_count\":" << opt_u32_json(pipe_a.has_reg_count, pipe_a.reg_count)
                       << ",\"shmem_bytes\":" << pipe_a.shmem_bytes
-                      << ",\"stack_bytes\":" << pipe_a.stack_bytes
-                      << ",\"spill_count\":" << pipe_a.spill_count
-                      << ",\"fill_count\":" << pipe_a.fill_count
-                      << ",\"dispatch_width\":" << pipe_a.dispatch_width
+                      << ",\"stack_bytes\":" << opt_u32_json(pipe_a.has_stack_bytes, pipe_a.stack_bytes)
+                      << ",\"spill_count\":" << opt_u32_json(pipe_a.has_spill_count, pipe_a.spill_count)
+                      << ",\"fill_count\":" << opt_u32_json(pipe_a.has_fill_count, pipe_a.fill_count)
+                      << ",\"dispatch_width\":" << opt_u32_json(pipe_a.has_dispatch_width, pipe_a.dispatch_width)
                       << ",\"local_mem_bytes\":" << pipe_a.local_mem_bytes
                       << ",\"binary_size\":" << pipe_a.binary_size
                       << ",\"median_us\":" << med
@@ -1755,13 +1771,13 @@ int main(int argc, char** argv) {
                       << ",\"max_ab_diff\":" << (std::isfinite(max_ab_diff) ? max_ab_diff : 1e30)
                       << ",\"speedup_pct\":" << speedup_pct
                       << ",\"a\":{\"parity_ok\":" << (par_a.ok ? "true" : "false") << ",\"nmse\":" << par_a.nmse
-                      << ",\"reg_count\":" << pipe_a.reg_count << ",\"shmem_bytes\":" << pipe_a.shmem_bytes
-                      << ",\"stack_bytes\":" << pipe_a.stack_bytes << ",\"spill_count\":" << pipe_a.spill_count
-                      << ",\"dispatch_width\":" << pipe_a.dispatch_width << ",\"median_us\":" << med_a << ",\"gflops\":" << gflops_a << "}"
+                      << ",\"reg_count\":" << opt_u32_json(pipe_a.has_reg_count, pipe_a.reg_count) << ",\"shmem_bytes\":" << pipe_a.shmem_bytes
+                      << ",\"stack_bytes\":" << opt_u32_json(pipe_a.has_stack_bytes, pipe_a.stack_bytes) << ",\"spill_count\":" << opt_u32_json(pipe_a.has_spill_count, pipe_a.spill_count)
+                      << ",\"dispatch_width\":" << opt_u32_json(pipe_a.has_dispatch_width, pipe_a.dispatch_width) << ",\"median_us\":" << med_a << ",\"gflops\":" << gflops_a << "}"
                       << ",\"b\":{\"parity_ok\":" << (par_b.ok ? "true" : "false") << ",\"nmse\":" << par_b.nmse
-                      << ",\"reg_count\":" << pipe_b.reg_count << ",\"shmem_bytes\":" << pipe_b.shmem_bytes
-                      << ",\"stack_bytes\":" << pipe_b.stack_bytes << ",\"spill_count\":" << pipe_b.spill_count
-                      << ",\"dispatch_width\":" << pipe_b.dispatch_width << ",\"median_us\":" << med_b << ",\"gflops\":" << gflops_b << "}"
+                      << ",\"reg_count\":" << opt_u32_json(pipe_b.has_reg_count, pipe_b.reg_count) << ",\"shmem_bytes\":" << pipe_b.shmem_bytes
+                      << ",\"stack_bytes\":" << opt_u32_json(pipe_b.has_stack_bytes, pipe_b.stack_bytes) << ",\"spill_count\":" << opt_u32_json(pipe_b.has_spill_count, pipe_b.spill_count)
+                      << ",\"dispatch_width\":" << opt_u32_json(pipe_b.has_dispatch_width, pipe_b.dispatch_width) << ",\"median_us\":" << med_b << ",\"gflops\":" << gflops_b << "}"
                       << ",\"samples_a_us\":[";
             for (size_t i = 0; i < samples_a.size(); ++i) std::cout << (i ? "," : "") << samples_a[i];
             std::cout << "],\"samples_b_us\":[";

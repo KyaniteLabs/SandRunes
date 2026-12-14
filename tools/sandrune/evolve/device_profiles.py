@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict
+from typing import Dict, Optional
 
 
 @dataclass(frozen=True)
@@ -311,6 +311,34 @@ def get_device_profile(name: str) -> DeviceProfile:
         valid = ", ".join(sorted(DEVICE_PROFILES))
         raise KeyError(f"Unknown device profile {name!r}; expected one of: {valid}")
     return DEVICE_PROFILES[name]
+
+
+_BOOTSTRAPPED_PROFILES: Dict[str, DeviceProfile] = {}
+
+
+def register_bootstrapped_profile(profile: DeviceProfile) -> DeviceProfile:
+    """Register a synthesized unseen-* DeviceProfile in the runtime lookup table."""
+    if not isinstance(profile, DeviceProfile):
+        raise TypeError(f"profile must be a DeviceProfile, got {type(profile).__name__}")
+    if profile.name not in DEVICE_PROFILES:
+        _BOOTSTRAPPED_PROFILES[profile.name] = profile
+    return profile
+
+
+def resolve_device_profile(name: str, profile: Optional[DeviceProfile] = None) -> DeviceProfile:
+    """Resolve either a static DEVICE_PROFILES entry, a bootstrapped unseen-* profile, or an explicit DeviceProfile."""
+    if profile is not None:
+        if not isinstance(profile, DeviceProfile):
+            raise TypeError(f"profile must be a DeviceProfile, got {type(profile).__name__}")
+        if name and profile.name != name:
+            raise ValueError(f"DeviceProfile name mismatch: expected {name!r}, got {profile.name!r}")
+        return profile
+    if name in DEVICE_PROFILES:
+        return DEVICE_PROFILES[name]
+    if name in _BOOTSTRAPPED_PROFILES:
+        return _BOOTSTRAPPED_PROFILES[name]
+    valid = ", ".join(sorted(DEVICE_PROFILES))
+    raise KeyError(f"Unknown device profile {name!r}; expected one of: {valid} (or register bootstrapped profile)")
 
 
 @dataclass(frozen=True)

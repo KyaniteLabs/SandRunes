@@ -120,11 +120,18 @@ class ConstrainedMapElitesArchive:
         return f"{bd[0]},{bd[1]},{bd[2]}"
 
     @staticmethod
+    def _eval_rank(eval_kind: str) -> int:
+        if eval_kind == "hardware":
+            return 2
+        if eval_kind == "replay":
+            return 1
+        return 0
+
+    @staticmethod
     def _dominates(cand: ArchiveEntry, cur: ArchiveEntry) -> bool:
-        if cand.eval_kind == "hardware" and cur.eval_kind == "static":
-            return True
-        if cand.eval_kind == "static" and cur.eval_kind == "hardware":
-            return False
+        cr, ur = ConstrainedMapElitesArchive._eval_rank(cand.eval_kind), ConstrainedMapElitesArchive._eval_rank(cur.eval_kind)
+        if cr != ur:
+            return cr > ur
         if cand.feasible != cur.feasible:
             return cand.feasible
         if abs(cand.fitness - cur.fitness) > 1e-6:
@@ -147,7 +154,7 @@ class ConstrainedMapElitesArchive:
         cands = [e for e in grid.values() if (not feasible_only or e.feasible)]
         if not cands:
             return None
-        return max(cands, key=lambda e: (1 if e.eval_kind == "hardware" else 0, e.fitness, -e.reg_count))
+        return max(cands, key=lambda e: (self._eval_rank(e.eval_kind), e.fitness, -e.reg_count))
 
     def populated_entries(self, rkey: str) -> List[ArchiveEntry]:
         return list(self.regimes.get(rkey, {}).values())
@@ -484,14 +491,23 @@ def run_evolution_campaign(
         else:
             if hw_evals_used >= budget:
                 return None
-            assert v.emitted is not None
+            if v.emitted is None:
+                raise RuntimeError(f"Expected compiled SPIR-V for {gid}")
             res = run_remote_eval(
                 g, v.emitted, m=m, n=n, k=k, gpu_index=gpu_index,
-                warmup=2, iters=iters, rounds=rounds, seed=seed,
+                warmup=2, iters=iters, rounds=rounds, seed=seed, profile=profile,
             )
             hw_evals_used += 1
             eval_cache[gid] = (res, v)
-        feasible = res.ok and res.parity_ok and res.nan_inf == 0 and res.stack_bytes == 0 and res.spill_count == 0
+        feasible = (
+            res.ok
+            and res.parity_ok
+            and res.nan_inf == 0
+            and res.reg_count is not None
+            and res.reg_count > 0
+            and res.stack_bytes == 0
+            and res.spill_count == 0
+        )
         # Real SM occupancy from measured register count!
         from .device_profiles import compute_occupancy
 
@@ -504,9 +520,9 @@ def run_evolution_campaign(
             fitness=res.gflops if feasible else -1e6,
             median_us=res.median_us,
             gflops=res.gflops,
-            reg_count=res.reg_count,
+            reg_count=res.reg_count or 0,
             shmem_bytes=res.shmem_bytes,
-            stack_bytes=res.stack_bytes,
+            stack_bytes=res.stack_bytes or 0,
             nmse=res.nmse,
             occupancy=real_occ.occupancy,
             bd=bd,
@@ -520,7 +536,8 @@ def run_evolution_campaign(
     # 1. Evaluate exact Sandrune baseline first (counts as 1 eval of budget)
     t0 = time.time()
     base_entry = evaluate_on_hw(base_g, base_ver)
-    assert base_entry is not None
+    if base_entry is None:
+        raise RuntimeError("Baseline evaluation failed to produce an archive entry")
     base_eval_res = eval_cache[base_g.genome_id()][0]
 
     # 2. Pre-filter initial structured + GF(2) seed pool, select diverse high-score seeds across niches
@@ -599,7 +616,7 @@ def run_evolution_campaign(
     if me_best.genome.genome_id() != base_g.genome_id():
         me_abba = run_remote_abba(
             base_g, base_ver.emitted, me_best.genome, me_em,
-            m=m, n=n, k=k, gpu_index=gpu_index, warmup=3, iters=iters, rounds=abba_rounds, seed=seed,
+            m=m, n=n, k=k, gpu_index=gpu_index, warmup=3, iters=iters, rounds=abba_rounds, seed=seed, profile=profile,
         )
     me_wall_s = time.time() - t0
 
@@ -643,10 +660,18 @@ def run_evolution_campaign(
                 continue
             rres = run_remote_eval(
                 rg, rem, m=m, n=n, k=k, gpu_index=gpu_index,
-                warmup=2, iters=iters, rounds=rounds, seed=seed,
+                warmup=2, iters=iters, rounds=rounds, seed=seed, profile=profile,
             )
             rnd_evals += 1
-            r_feas = (rres.ok and rres.parity_ok and rres.nan_inf == 0 and rres.stack_bytes == 0 and rres.spill_count == 0)
+            r_feas = (
+                rres.ok
+                and rres.parity_ok
+                and rres.nan_inf == 0
+                and rres.reg_count is not None
+                and rres.reg_count > 0
+                and rres.stack_bytes == 0
+                and rres.spill_count == 0
+            )
             if r_feas and ((not rnd_best_feas) or rres.gflops > rnd_best_res.gflops):
                 rnd_best_g = rg
                 rnd_best_res = rres
@@ -657,7 +682,7 @@ def run_evolution_campaign(
         if rnd_best_g.genome_id() != base_g.genome_id():
             rnd_abba = run_remote_abba(
                 base_g, base_ver.emitted, rnd_best_g, rnd_best_em,
-                m=m, n=n, k=k, gpu_index=gpu_index, warmup=3, iters=iters, rounds=abba_rounds, seed=seed,
+                m=m, n=n, k=k, gpu_index=gpu_index, warmup=3, iters=iters, rounds=abba_rounds, seed=seed, profile=profile,
             )
         rnd_summary = {
             "completed": True,

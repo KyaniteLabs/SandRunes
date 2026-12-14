@@ -379,6 +379,8 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
                 "b_parity_ok": True,
                 "ab_parity_ok": True,
                 "speedup_pct": 17.98,
+                "ci95_low_pct": 17.1,
+                "ci95_high_pct": 18.8,
             },
             "random_search_control": {
                 "completed": True,
@@ -617,7 +619,15 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
             arch.abba_receipts[rk] = {
                 "baseline": {"genome": base_g.to_dict()},
                 "map_elites_best": {"genome": w_g.to_dict()},
-                "map_elites_abba": {"ok": True, "speedup_pct": spd, "a_parity_ok": True, "b_parity_ok": True, "ab_parity_ok": True},
+                "map_elites_abba": {
+                    "ok": True,
+                    "speedup_pct": spd,
+                    "ci95_low_pct": spd - 1.0,
+                    "ci95_high_pct": spd + 1.0,
+                    "a_parity_ok": True,
+                    "b_parity_ok": True,
+                    "ab_parity_ok": True,
+                },
                 "random_search_control": {"completed": True, "abba_vs_baseline": {"speedup_pct": 10.0}},
             }
         winners_map = get_verified_intel_gen9_winners(arch)
@@ -963,6 +973,285 @@ ggml_vulkan: pipeline stats for matmul_quant_f32_f16acc_aligned_1:
                     },
                     est_mib=10.0,
                 )
+
+    def test_p1_p2_export_cache_include_and_counter_regressions(self) -> None:
+        import hashlib
+        import shutil
+        import subprocess
+        from unittest import mock
+        from tools.sandrune.evolve.export_patch import (
+            _patch_intel_ggml_vulkan_cpp,
+            _patch_mul_mat_vecq_comp,
+            _patch_mul_mm_comp_intel,
+            _patch_mul_mm_funcs_intel,
+            export_intel_gen9_patch,
+            export_turing_patch,
+            select_intel_gen9_winner,
+            select_turing_winner,
+        )
+        from tools.sandrune.evolve.glsl_emitter import (
+            SHADERS_DIR,
+            compute_transitive_includes_sha256,
+            find_glslc,
+            find_spirv_val,
+        )
+        from tools.sandrune.evolve.hardware_eval import run_remote_abba, run_remote_eval
+
+        repo_root = Path(__file__).resolve().parents[3]
+        tur = get_device_profile("nvidia_turing")
+        intel = get_device_profile("intel_uhd_gen9")
+
+        # P1-5: vk_runner.cpp tracks has_* booleans and emits null; over-cap returns keep None
+        vk_runner_src = (repo_root / "tools" / "sandrune" / "evolve" / "vk_runner.cpp").read_text(encoding="utf-8")
+        for tok in ("has_reg_count", "has_spill_count", "has_stack_bytes", "has_dispatch_width", "opt_u32_json"):
+            self.assertIn(tok, vk_runner_src)
+        gxx = shutil.which("g++")
+        if gxx is not None:
+            syn = subprocess.run(
+                [gxx, "-std=c++17", "-fsyntax-only", str(repo_root / "tools" / "sandrune" / "evolve" / "vk_runner.cpp")],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(syn.returncode, 0, syn.stderr)
+
+        g_big = baseline_genome(tur, "mul_mm_cm1", "f16", 4096, 512, 14336)
+        em_stub = emit_and_compile(replace(baseline_genome(tur, "mul_mat_vecq", "q8_0", 4096, 1, 14336), k_unroll=2))
+        over_ev = run_remote_eval(g_big, em_stub, 4096, 512, 14336, max_vram_mib=10.0)
+        self.assertFalse(over_ev.ok)
+        self.assertIsNone(over_ev.reg_count)
+        self.assertIsNone(over_ev.stack_bytes)
+        over_ab = run_remote_abba(g_big, em_stub, g_big, em_stub, 4096, 512, 14336, max_vram_mib=10.0)
+        self.assertFalse(over_ab.ok)
+        self.assertIsNone(over_ab.a_reg_count)
+        self.assertIsNone(over_ab.b_reg_count)
+
+        # P1-10: NaN / Inf / bool receipts rejected by both Intel and Turing winner selectors
+        for prof_name, selector, op, qt, n_col, k_dim in (
+            ("intel_uhd_gen9", select_intel_gen9_winner, "mul_mm_scalar", "q4_K", 64, 4096),
+            ("nvidia_turing", select_turing_winner, "mul_mat_vecq", "q8_0", 1, 14336),
+        ):
+            prof = get_device_profile(prof_name)
+            base_g = baseline_genome(prof, op, qt, 4096, n_col, k_dim)
+            win_g = replace(base_g, k_loop_unroll=1 if op == "mul_mm_scalar" else base_g.k_loop_unroll,
+                            num_rows=4 if op == "mul_mat_vecq" else base_g.num_rows,
+                            bm=64 if op == "mul_mm_scalar" else base_g.bm,
+                            wm=16 if op == "mul_mm_scalar" else base_g.wm,
+                            wn=32 if op == "mul_mm_scalar" else base_g.wn,
+                            tm=4 if op == "mul_mm_scalar" else base_g.tm,
+                            tn=2 if op == "mul_mm_scalar" else base_g.tn,
+                            bk=32 if op == "mul_mm_scalar" else base_g.bk,
+                            origin="mutated")
+            rk = regime_key(prof_name, op, qt, 4096, n_col, k_dim)
+            for bad_spd, bad_lo, bad_hi, bad_rnd in (
+                (float("nan"), 10.0, 12.0, 1.0),
+                (float("inf"), 10.0, 12.0, 1.0),
+                (True, 10.0, 12.0, 1.0),
+                (20.0, float("nan"), 21.0, 1.0),
+                (20.0, 19.0, float("inf"), 1.0),
+                (20.0, 22.0, 18.0, 1.0),
+                (20.0, 19.0, 21.0, float("nan")),
+            ):
+                arch = ConstrainedMapElitesArchive()
+                arch.insert(rk, ArchiveEntry(win_g, True, "hardware", 300.0, 500.0, 300.0, 64, 4096, 0, 1e-6, 0.7, (2, 1, 1), 300.0))
+                arch.abba_receipts[rk] = {
+                    "map_elites_best": {"genome": win_g.to_dict(), "gflops": 300.0},
+                    "map_elites_abba": {
+                        "ok": True,
+                        "a_parity_ok": True,
+                        "b_parity_ok": True,
+                        "ab_parity_ok": True,
+                        "speedup_pct": bad_spd,
+                        "ci95_low_pct": bad_lo,
+                        "ci95_high_pct": bad_hi,
+                    },
+                    "random_search_control": {
+                        "completed": True,
+                        "abba_vs_baseline": {"speedup_pct": bad_rnd},
+                    },
+                }
+                self.assertIsNone(selector(arch, op, qt, 4096, n_col, k_dim))
+
+        # P1-8: Intel export preserves unrelated s_* / m_warptile settings AND emits swizzle + rolled B-load
+        swz_win = KernelGenome(
+            op="mul_mm_scalar", quant_type="q4_K", device_profile="intel_uhd_gen9",
+            block_size=256, warp_size=32, bm=64, bn=64, bk=32,
+            wm=16, wn=32, wmiter=1, tm=4, tn=2, tk=1,
+            shmem_pad=0, b_row_major=0, stage_alias_buf_a=0,
+            f16acc=1, aligned=1, k_loop_unroll=1, load_unroll=0,
+            swizzle_a=CuTeSwizzle(3, 0, 1, 6, 4),
+            swizzle_b=CuTeSwizzle(3, 0, 1, 6, 4),
+            origin="gf2_seed",
+        )
+        arch_i = ConstrainedMapElitesArchive()
+        rk_i = regime_key("intel_uhd_gen9", "mul_mm_scalar", "q4_K", 4096, 64, 4096)
+        arch_i.insert(rk_i, ArchiveEntry(swz_win, True, "hardware", 240.0, 8000.0, 240.0, 88, 4096, 0, 1e-6, 0.75, (2, 1, 2), 310.0))
+        arch_i.abba_receipts[rk_i] = {
+            "map_elites_best": {"genome": swz_win.to_dict(), "gflops": 240.0},
+            "map_elites_abba": {
+                "ok": True, "a_parity_ok": True, "b_parity_ok": True, "ab_parity_ok": True,
+                "speedup_pct": 25.0, "ci95_low_pct": 24.0, "ci95_high_pct": 26.0,
+            },
+            "random_search_control": {"completed": True, "abba_vs_baseline": {"speedup_pct": 5.0}},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            arch_p = Path(td) / "intel_swz_arch.json"
+            patch_p = Path(td) / "intel_swz.patch"
+            arch_i.save(arch_p)
+            export_intel_gen9_patch(archive_path=arch_p, out_patch=patch_p)
+            ptxt = patch_p.read_text(encoding="utf-8")
+            self.assertNotIn("-            s_warptile", ptxt)
+            self.assertNotIn("-            m_warptile       =", ptxt)
+            self.assertIn("m_warptile_mmq   = { 256, 64, 64, 32, 16, 32, 1, 4, 2, 1, 32 };", ptxt)
+            self.assertIn("mul_mm.comp", ptxt)
+            self.assertIn("mul_mm_funcs.glsl", ptxt)
+            self.assertIn("[[dont_unroll]] for (uint l = 0; l < BN; l += loadstride_b)", ptxt)
+            self.assertIn("const uint SHMEM_STRIDE_PAD = 0u;", ptxt)
+            self.assertIn("const uint skp =", ptxt)
+            chk = subprocess.run(
+                ["git", "apply", "--check", str(patch_p)],
+                cwd=str(repo_root), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+
+            # Also verify patched cpp keeps s_warptile & m_warptile intact
+            live_cpp = (repo_root / "ggml" / "src" / "ggml-vulkan" / "ggml-vulkan.cpp").read_text(encoding="utf-8")
+            patched_cpp_i = _patch_intel_ggml_vulkan_cpp(live_cpp, {"mm_m_q4k": (swz_win, 25.0, 5.0, rk_i)})
+            self.assertIn("s_warptile       = { 128, 128, 32, 32, 16, 32, 1, 4, 2, 1, 16 };", patched_cpp_i)
+            self.assertIn("m_warptile       = { 256, 128, 64, 32, 16, 64, 1, 4, 4, 1, 32 };", patched_cpp_i)
+
+            # Verify patched Intel shaders compile cleanly with glslc + spirv-val
+            glslc_bin = find_glslc()
+            sval_bin = find_spirv_val(glslc_bin)
+            if glslc_bin is not None and sval_bin is not None:
+                sh_dir = Path(td) / "patched_intel_shaders"
+                shutil.copytree(SHADERS_DIR, sh_dir)
+                wmap = {"mm_m_q4k": (swz_win, 25.0, 5.0, rk_i)}
+                (sh_dir / "mul_mm.comp").write_text(
+                    _patch_mul_mm_comp_intel((SHADERS_DIR / "mul_mm.comp").read_text(encoding="utf-8"), wmap),
+                    encoding="utf-8",
+                )
+                (sh_dir / "mul_mm_funcs.glsl").write_text(
+                    _patch_mul_mm_funcs_intel((SHADERS_DIR / "mul_mm_funcs.glsl").read_text(encoding="utf-8"), wmap),
+                    encoding="utf-8",
+                )
+                spv_i = Path(td) / "intel_swz.spv"
+                c_res = subprocess.run(
+                    [
+                        glslc_bin, "-fshader-stage=compute", "--target-env=vulkan1.2", "-O",
+                        "-I", str(sh_dir), "-DFLOAT16=1", "-DACC_TYPE=float16_t",
+                        "-DACC_TYPEV2=f16vec2", "-DACC_TYPE_VEC4=f16vec4", "-DACC_TYPE_MAX=float16_t(65504.0)",
+                        "-DACC_F16=1", "-DFLOAT_TYPE=float16_t", "-DFLOAT_TYPEV2=f16vec2",
+                        "-DFLOAT_TYPEV4=f16vec4", "-DFLOAT_TYPEV8=f16mat2x4", "-DLOAD_VEC_B=8",
+                        "-DB_TYPE=mat2x4", "-DB_TYPE_SCALAR=float", "-DB_TYPEV4=vec4",
+                        "-DD_TYPE=float", "-DMULMAT_QUANT=1",
+                        str(sh_dir / "mul_mm.comp"), "-o", str(spv_i),
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(c_res.returncode, 0, c_res.stderr)
+                v_res = subprocess.run([sval_bin, "--target-env", "vulkan1.2", str(spv_i)], capture_output=True, text=True, check=False)
+                self.assertEqual(v_res.returncode, 0, v_res.stderr)
+
+        # P1-9: Turing Q8_0 use_hoist=1 export preserves a_tiles in glslc -E
+        for ku in (2, 4):
+            base_q8 = baseline_genome(tur, "mul_mat_vecq", "q8_0", 4096, 1, 14336)
+            win_q8_hoist = replace(base_q8, block_size=64, num_rows=4, reduction="subgroup_no_shmem", k_unroll=ku, use_hoist=1)
+            arch_t = ConstrainedMapElitesArchive()
+            rk_t = regime_key("nvidia_turing", "mul_mat_vecq", "q8_0", 4096, 1, 14336)
+            arch_t.insert(rk_t, ArchiveEntry(win_q8_hoist, True, "hardware", 450.0, 220.0, 450.0, 48, 0, 0, 1e-8, 0.9, (3, 0, 2), 450.0))
+            arch_t.abba_receipts[rk_t] = {
+                "map_elites_best": {"genome": win_q8_hoist.to_dict(), "gflops": 450.0},
+                "map_elites_abba": {
+                    "ok": True, "a_parity_ok": True, "b_parity_ok": True, "ab_parity_ok": True,
+                    "speedup_pct": 18.0, "ci95_low_pct": 17.0, "ci95_high_pct": 19.0,
+                },
+                "random_search_control": {"completed": True, "abba_vs_baseline": {"speedup_pct": 5.0}},
+            }
+            with tempfile.TemporaryDirectory() as td:
+                arch_tp = Path(td) / "turing_hoist.json"
+                patch_tp = Path(td) / "turing_hoist.patch"
+                arch_t.save(arch_tp)
+                export_turing_patch(archive_path=arch_tp, out_patch=patch_tp)
+                t_ptxt = patch_tp.read_text(encoding="utf-8")
+                self.assertIn("MMVQ_Q8_HOIST", t_ptxt)
+                self.assertIn("!defined(DATA_A_Q8_0)", t_ptxt)
+                chk_t = subprocess.run(
+                    ["git", "apply", "--check", str(patch_tp)],
+                    cwd=str(repo_root), capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(chk_t.returncode, 0, chk_t.stderr)
+
+                patched_mv = _patch_mul_mat_vecq_comp(
+                    (SHADERS_DIR / "mul_mat_vecq.comp").read_text(encoding="utf-8"),
+                    {"mv_q8": (win_q8_hoist, 18.0, 5.0, rk_t)},
+                )
+                glslc_bin = find_glslc()
+                sval_bin = find_spirv_val(glslc_bin)
+                if glslc_bin is not None:
+                    mv_p = Path(td) / "mul_mat_vecq.comp"
+                    mv_p.write_text(patched_mv, encoding="utf-8")
+                    pre_res = subprocess.run(
+                        [
+                            glslc_bin, "-E", "-fshader-stage=compute", "--target-env=vulkan1.2",
+                            "-I", str(SHADERS_DIR), "-DDATA_A_Q8_0=1", "-DD_TYPE=float",
+                            "-DFLOAT_TYPE=float", "-DFLOAT_TYPEV2=vec2", "-DACC_TYPE=float",
+                            "-DUSE_SUBGROUP_ADD_NO_SHMEM=1", str(mv_p),
+                        ],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(pre_res.returncode, 0, pre_res.stderr)
+                    self.assertGreater(pre_res.stdout.count("a_tiles"), 0)
+
+                    spv_t = Path(td) / "turing_q8_hoist.spv"
+                    comp_t = subprocess.run(
+                        [
+                            glslc_bin, "-fshader-stage=compute", "--target-env=vulkan1.2", "-O",
+                            "-I", str(SHADERS_DIR), "-DDATA_A_Q8_0=1", "-DD_TYPE=float",
+                            "-DFLOAT_TYPE=float", "-DFLOAT_TYPEV2=vec2", "-DACC_TYPE=float",
+                            "-DUSE_SUBGROUP_ADD_NO_SHMEM=1", str(mv_p), "-o", str(spv_t),
+                        ],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(comp_t.returncode, 0, comp_t.stderr)
+                    if sval_bin is not None:
+                        val_t = subprocess.run([sval_bin, "--target-env", "vulkan1.2", str(spv_t)], capture_output=True, text=True, check=False)
+                        self.assertEqual(val_t.returncode, 0, val_t.stderr)
+
+        # P2-1 & P1-4: Nested #include directory-first resolution and compile-cache corruption rejection
+        with tempfile.TemporaryDirectory() as td:
+            inc_dir = Path(td) / "shaders"
+            (inc_dir / "sub").mkdir(parents=True, exist_ok=True)
+            (inc_dir / "b.glsl").write_text("const uint INC_VAL = 1u;\n", encoding="utf-8")
+            (inc_dir / "sub" / "a.glsl").write_text('#include "b.glsl"\n', encoding="utf-8")
+            main_src = (
+                '#version 450\n'
+                'layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;\n'
+                '#include "sub/a.glsl"\n'
+                'layout(std430, binding = 0) buffer Out { uint out_v[]; };\n'
+                'void main() { out_v[0] = INC_VAL; }\n'
+            )
+            (inc_dir / "mul_mat_vec.comp").write_text(main_src, encoding="utf-8")
+            h_before = compute_transitive_includes_sha256(main_src, include_dir=inc_dir)
+            toy_g = baseline_genome(intel, "mul_mat_vec_fp", "f32", 128, 1, 128)
+            em_before = emit_and_compile(toy_g, intel, out_dir=Path(td) / "c1", include_dir=inc_dir)
+
+            # Introduce sub/b.glsl shadowing root b.glsl (must match glslc directory-first order)
+            (inc_dir / "sub" / "b.glsl").write_text("const uint INC_VAL = 2u;\n", encoding="utf-8")
+            h_after = compute_transitive_includes_sha256(main_src, include_dir=inc_dir)
+            em_after = emit_and_compile(toy_g, intel, out_dir=Path(td) / "c1", include_dir=inc_dir)
+            self.assertNotEqual(h_before, h_after)
+            if find_glslc() is not None:
+                self.assertTrue(em_before.spirv_valid and em_after.spirv_valid)
+                self.assertNotEqual(em_before.spv_sha256, em_after.spv_sha256)
+
+                # P1-4: Corrupt cached .spv on disk while in-memory cache is warm -> fails closed without compiler,
+                # or invalidates and recompiles cleanly with compiler
+                em_after.spv_path.write_bytes(b"\x03\x02\x23\x07\x00\x00\x00\x00")
+                with mock.patch("tools.sandrune.evolve.glsl_emitter.find_glslc", return_value=None):
+                    em_corrupt = emit_and_compile(toy_g, intel, out_dir=Path(td) / "c1", include_dir=inc_dir)
+                    self.assertFalse(em_corrupt.spirv_valid)
+                em_rebuilt = emit_and_compile(toy_g, intel, out_dir=Path(td) / "c1", include_dir=inc_dir)
+                self.assertTrue(em_rebuilt.spirv_valid)
+                self.assertEqual(hashlib.sha256(em_rebuilt.spv_path.read_bytes()).hexdigest(), em_after.spv_sha256)
 
 
 if __name__ == "__main__":

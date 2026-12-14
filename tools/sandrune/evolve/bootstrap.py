@@ -14,7 +14,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple, Union
 
-from .device_profiles import DeviceProfile, compute_occupancy
+from .device_profiles import (
+    DeviceProfile,
+    compute_occupancy,
+    register_bootstrapped_profile,
+)
 
 PROBE_VERSION = "sandrunes.probe.v1"
 PROFILE_VERSION = "sandrunes.device_profile.v1"
@@ -899,7 +903,7 @@ def synthesize_device_profile(probe: RawProbeData) -> DeviceProfile:
         notes=probe.notes or f"Synthesized zero-knowledge profile for vendor={vendor}.",
     )
     validate_device_profile_bounds(prof)
-    return prof
+    return register_bootstrapped_profile(prof)
 
 
 def synthesize_cpu_fallback_profile(
@@ -959,7 +963,7 @@ def synthesize_cpu_fallback_profile(
         notes=f"CPU {isa.upper()} fallback island for Q1_0/TQ1_0 + SKVP arbitration.",
     )
     validate_device_profile_bounds(prof)
-    return prof
+    return register_bootstrapped_profile(prof)
 
 
 def _aligned_block_size(profile: DeviceProfile, desired: int) -> int:
@@ -1166,7 +1170,7 @@ def profile_from_dict(data: Mapping[str, Any]) -> DeviceProfile:
         notes=_strict_str(obj["notes"], "profile.notes", allow_empty=True),
     )
     validate_device_profile_bounds(prof)
-    return prof
+    return register_bootstrapped_profile(prof)
 
 
 def seal_runtime_profile(
@@ -1286,6 +1290,7 @@ def verify_sealed_profile(payload: Any) -> Tuple[DeviceProfile, DeviceProfile, R
     if arb != expected_arb:
         raise ValueError("arbitration payload inconsistent with arbitrate_cpu_fallback")
 
+    register_bootstrapped_profile(gpu_profile)
     return gpu_profile, cpu_profile, probe, dict(arb)
 
 
