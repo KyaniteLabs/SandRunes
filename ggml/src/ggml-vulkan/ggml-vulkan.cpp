@@ -4949,6 +4949,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     const bool use_default_rows = rdna4_amd_prop &&
                         (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
                     uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
+                    const bool rdna2_q4_0_multicol = !ggml_vk_agx_tuning_disabled() &&
+                                                     device->architecture == vk_device_architecture::AMD_RDNA2 &&
+                                                     shader.type == GGML_TYPE_Q4_0 && i > 0;
+                    if (rdna2_q4_0_multicol) {
+                        rows = (i >= 3) ? 4u : 2u;
+                    }
                     if (nv_turing_plus_dmmv) {
                         // Empirically tuned on Turing (RTX 2060): amortizes Q8_1 loads across rows
                         // (+13%..+58% n=1, +42% K=4096, 2.16x..2.17x n=4..8 batched decode).
@@ -9822,10 +9828,9 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         }
 
         if (!ggml_vk_agx_tuning_disabled() && device->architecture == vk_device_architecture::AMD_RDNA2) {
-            // RDNA2 (fp16: dot2) FP16 dequant + zero-i2f beats DP4A MMVQ on these quants at n=1
-            // (IQ4_XS +60.6%, Q4_0 +24.7%, Q3_K +18.7%, MXFP4 +5.4%), while Q2_K/Q4_K/Q5_K keep MMVQ.
-            if (src0_type == GGML_TYPE_IQ4_XS || src0_type == GGML_TYPE_Q4_0 ||
-                src0_type == GGML_TYPE_Q3_K || src0_type == GGML_TYPE_MXFP4) {
+            // RDNA2 (fp16: dot2) FP16 dequant + zero-i2f beats DP4A MMVQ on IQ4_XS/MXFP4 at n=1,
+            // whereas modern shaderc integer-dot MMVQ wins cleanly on Q4_0 and Q3_K at n=1.
+            if (src0_type == GGML_TYPE_IQ4_XS || src0_type == GGML_TYPE_MXFP4) {
                 return false;
             }
         }
