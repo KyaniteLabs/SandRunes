@@ -841,7 +841,7 @@ ggml_vulkan: pipeline stats for matmul_quant_f32_f16acc_aligned_1:
             src_lu0, _, _, _ = emit_glsl_source(sc_no_lu, intel)
             self.assertNotEqual(src_lu1, src_lu0)
             self.assertEqual(src_lu0.count("[[unroll]] for (uint l = 0; l < BN; l += loadstride_b)"), 0)
-            self.assertEqual(src_lu0.count("[[dont_unroll]] for (uint l = 0; l < BN; l += loadstride_b)"), 2)
+            self.assertEqual(src_lu0.count("[[dont_unroll]] for (uint l = 0; l < BN; l += loadstride_b)"), 4)
             em_lu1 = emit_and_compile(sc_base, intel, out_dir=out_d)
             em_lu0 = emit_and_compile(sc_no_lu, intel, out_dir=out_d)
             self.assertTrue(em_lu1.spirv_valid and em_lu0.spirv_valid)

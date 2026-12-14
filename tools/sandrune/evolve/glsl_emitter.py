@@ -642,7 +642,7 @@ def _emit_evolved_mul_mm_glsl(
                 mm_src,
                 "[[unroll]] for (uint i = 0; i < BK; i += TK)",
                 "[[dont_unroll]] for (uint i = 0; i < BK; i += TK)",
-                1,
+                3,
                 "cm1 inner K loop in mul_mm.comp",
             )
         else:
@@ -665,32 +665,16 @@ def _emit_evolved_mul_mm_glsl(
             mm_src,
             "[[unroll]] for (uint l = 0; l < BM; l += loadstride_a)",
             "[[dont_unroll]] for (uint l = 0; l < BM; l += loadstride_a)",
-            1,
+            4,
             "load_a loop in mul_mm.comp",
         )
-        old_b_id = (
-            "        if (gl_LocalInvocationID.x < required_work_items) {\n"
-            "            [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
-            "                if (loadc_b + l < _ne1) {"
+        mm_src = _replace_exact(
+            mm_src,
+            "[[unroll]] for (uint l = 0; l < BN; l += loadstride_b)",
+            "[[dont_unroll]] for (uint l = 0; l < BN; l += loadstride_b)",
+            4,
+            "load_b loop in mul_mm.comp",
         )
-        new_b_id = (
-            "        if (gl_LocalInvocationID.x < required_work_items) {\n"
-            "            [[dont_unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
-            "                if (loadc_b + l < _ne1) {"
-        )
-        mm_src = _replace_exact(mm_src, old_b_id, new_b_id, 1, "load_b ID branch in mul_mm.comp")
-
-        old_b_dense = (
-            "#else\n"
-            "        [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
-            "            if (loadc_b + l < BN) {"
-        )
-        new_b_dense = (
-            "#else\n"
-            "        [[dont_unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
-            "            if (loadc_b + l < BN) {"
-        )
-        mm_src = _replace_exact(mm_src, old_b_dense, new_b_dense, 1, "load_b dense branch in mul_mm.comp")
 
     # Inline patched mul_mm_funcs.glsl right where #include "mul_mm_funcs.glsl" appears
     mm_src = _replace_exact(

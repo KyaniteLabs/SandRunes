@@ -55,7 +55,7 @@ class ArchiveEntry:
     fitness: float  # gflops (hardware) or static_score (static)
     median_us: float
     gflops: float
-    reg_count: int
+    reg_count: Optional[int]
     shmem_bytes: Optional[int]
     stack_bytes: Optional[int]
     nmse: float
@@ -89,7 +89,7 @@ class ArchiveEntry:
             fitness=float(d["fitness"]),
             median_us=float(d["median_us"]),
             gflops=float(d["gflops"]),
-            reg_count=int(d["reg_count"]),
+            reg_count=None if d.get("reg_count") is None else int(d["reg_count"]),
             shmem_bytes=None if d.get("shmem_bytes") is None else int(d["shmem_bytes"]),
             stack_bytes=None if d.get("stack_bytes") is None else int(d["stack_bytes"]),
             nmse=float(d["nmse"]),
@@ -136,8 +136,10 @@ class ConstrainedMapElitesArchive:
             return cand.feasible
         if abs(cand.fitness - cur.fitness) > 1e-6:
             return cand.fitness > cur.fitness
-        if cand.reg_count != cur.reg_count:
+        if cand.reg_count is not None and cur.reg_count is not None and cand.reg_count != cur.reg_count:
             return cand.reg_count < cur.reg_count
+        if (cand.reg_count is not None) != (cur.reg_count is not None):
+            return cand.reg_count is not None
         if cand.shmem_bytes is not None and cur.shmem_bytes is not None:
             return cand.shmem_bytes < cur.shmem_bytes
         return cand.shmem_bytes is not None
@@ -156,7 +158,14 @@ class ConstrainedMapElitesArchive:
         cands = [e for e in grid.values() if (not feasible_only or e.feasible)]
         if not cands:
             return None
-        return max(cands, key=lambda e: (self._eval_rank(e.eval_kind), e.fitness, -e.reg_count))
+        return max(
+            cands,
+            key=lambda e: (
+                self._eval_rank(e.eval_kind),
+                e.fitness,
+                -(e.reg_count if e.reg_count is not None else 10**9),
+            ),
+        )
 
     def populated_entries(self, rkey: str) -> List[ArchiveEntry]:
         return list(self.regimes.get(rkey, {}).values())

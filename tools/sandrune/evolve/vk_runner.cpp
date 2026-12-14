@@ -484,6 +484,7 @@ struct VkApi {
     void* lib = nullptr;
     VkResult (*vkCreateInstance)(const VkInstanceCreateInfo*, const void*, VkInstance*) = nullptr;
     void (*vkDestroyInstance)(VkInstance, const void*) = nullptr;
+    VkResult (*vkEnumerateInstanceExtensionProperties)(const char*, uint32_t*, VkExtensionProperties*) = nullptr;
     void* (*vkGetInstanceProcAddr)(VkInstance, const char*) = nullptr;
     VkResult (*vkEnumeratePhysicalDevices)(VkInstance, uint32_t*, VkPhysicalDevice*) = nullptr;
     void (*vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties*) = nullptr;
@@ -547,10 +548,37 @@ struct VkApi {
     }
 
     void init_global() {
-        lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-        if (!lib) throw std::runtime_error(std::string("dlopen libvulkan.so.1 failed: ") + dlerror());
+        std::vector<std::string> candidates;
+        if (const char* env_lib = std::getenv("SANDRUNE_VULKAN_LIB"); env_lib && env_lib[0] != '\0') {
+            candidates.emplace_back(env_lib);
+        }
+        if (const char* sdk = std::getenv("VULKAN_SDK"); sdk && sdk[0] != '\0') {
+            candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.1.dylib");
+            candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.so.1");
+        }
+        for (const char* name : {
+                 "libvulkan.so.1",
+                 "libvulkan.so",
+                 "libvulkan.1.dylib",
+                 "libvulkan.dylib",
+                 "/opt/homebrew/lib/libvulkan.1.dylib",
+                 "/usr/local/lib/libvulkan.1.dylib",
+                 "libMoltenVK.dylib",
+                 "/opt/homebrew/lib/libMoltenVK.dylib",
+             }) {
+            candidates.emplace_back(name);
+        }
+        std::string last_err;
+        for (const std::string& name : candidates) {
+            lib = dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (lib) break;
+            const char* err = dlerror();
+            if (err) last_err = err;
+        }
+        if (!lib) throw std::runtime_error(std::string("dlopen Vulkan loader failed: ") + last_err);
         load(vkCreateInstance, "vkCreateInstance");
         load(vkDestroyInstance, "vkDestroyInstance");
+        load(vkEnumerateInstanceExtensionProperties, "vkEnumerateInstanceExtensionProperties");
         load(vkGetInstanceProcAddr, "vkGetInstanceProcAddr");
         load(vkEnumeratePhysicalDevices, "vkEnumeratePhysicalDevices");
         load(vkGetPhysicalDeviceProperties, "vkGetPhysicalDeviceProperties");
@@ -1309,7 +1337,7 @@ static ParityStats verify_parity(
 
 static double time_batch_us(
     VkApi& vk, VkDevice dev, VkQueue q, VkCommandBuffer cmd, VkFence fence,
-    VkQueryPool qp, float ts_period,
+    VkQueryPool qp, float ts_period, bool use_gpu_ts, uint64_t ts_mask,
     const BuiltPipeline& bp, VkDescriptorSet ds,
     const void* pc_data, uint32_t pc_size,
     uint32_t wg0, uint32_t wg1, uint32_t wg2,
@@ -1318,26 +1346,42 @@ static double time_batch_us(
     VK_TRY(vk.vkResetFences(dev, 1, &fence));
     VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     VK_TRY(vk.vkBeginCommandBuffer(cmd, &cbi));
-    vk.vkCmdResetQueryPool(cmd, qp, 0, 2);
+    if (use_gpu_ts) {
+        vk.vkCmdResetQueryPool(cmd, qp, 0, 2);
+    }
     vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bp.pipeline);
     vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bp.layout, 0, 1, &ds, 0, nullptr);
     vk.vkCmdPushConstants(cmd, bp.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_size, pc_data);
-    vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 0);
+    if (use_gpu_ts) {
+        vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 0);
+    }
     // Match ggml-vulkan's unserialized back-to-back node dispatch model (single-dispatch parity already verified).
     for (int it = 0; it < iters; ++it) {
         vk.vkCmdDispatch(cmd, wg0, wg1, wg2);
     }
-    vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 1);
+    if (use_gpu_ts) {
+        vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 1);
+    }
     VK_TRY(vk.vkEndCommandBuffer(cmd));
 
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+    auto t0 = std::chrono::steady_clock::now();
     VK_TRY(vk.vkQueueSubmit(q, 1, &si, fence));
     VK_TRY(vk.vkWaitForFences(dev, 1, &fence, 1, ~0ULL));
+    auto t1 = std::chrono::steady_clock::now();
 
-    uint64_t ts[2] = {0, 0};
-    VK_TRY(vk.vkGetQueryPoolResults(dev, qp, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
-    double ns = double(ts[1] - ts[0]) * double(ts_period);
-    return (ns / 1000.0) / double(iters);
+    if (use_gpu_ts) {
+        uint64_t ts[2] = {0, 0};
+        if (vk.vkGetQueryPoolResults(dev, qp, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            uint64_t diff = (ts[1] - ts[0]) & ts_mask;
+            if (diff > 0) {
+                double ns = double(diff) * double(ts_period);
+                return (ns / 1000.0) / double(iters);
+            }
+        }
+    }
+    double wall_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    return wall_us / double(iters);
 }
 
 static std::vector<uint32_t> parse_csv_u32(const std::string& s) {
@@ -1436,12 +1480,38 @@ int main(int argc, char** argv) {
         vk.init_global();
 
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "sandrune-evolve-runner", 1, "sandrune", 1, VK_API_VERSION_1_3};
-        const char* inst_exts[] = {"VK_KHR_get_physical_device_properties2"};
-        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, 1, inst_exts};
+        bool has_iext_props2 = false;
+        bool has_iext_portability = false;
+        {
+            uint32_t n_iext = 0;
+            if (vk.vkEnumerateInstanceExtensionProperties(nullptr, &n_iext, nullptr) == VK_SUCCESS && n_iext > 0) {
+                std::vector<VkExtensionProperties> iexts(n_iext);
+                if (vk.vkEnumerateInstanceExtensionProperties(nullptr, &n_iext, iexts.data()) == VK_SUCCESS) {
+                    for (const auto& ep : iexts) {
+                        if (std::strcmp(ep.extensionName, "VK_KHR_get_physical_device_properties2") == 0) has_iext_props2 = true;
+                        if (std::strcmp(ep.extensionName, "VK_KHR_portability_enumeration") == 0) has_iext_portability = true;
+                    }
+                }
+            }
+        }
+        std::vector<const char*> inst_exts;
+        VkFlags inst_flags = 0;
+        if (has_iext_props2) inst_exts.push_back("VK_KHR_get_physical_device_properties2");
+        if (has_iext_portability) {
+            inst_exts.push_back("VK_KHR_portability_enumeration");
+            inst_flags |= 0x00000001u;  // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+        }
+        VkInstanceCreateInfo ici{
+            VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, inst_flags, &app, 0, nullptr,
+            uint32_t(inst_exts.size()), inst_exts.empty() ? nullptr : inst_exts.data()
+        };
         VkInstance inst = nullptr;
         if (vk.vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) {
             app.apiVersion = VK_API_VERSION_1_2;
-            ici.enabledExtensionCount = 0;
+            inst_exts.clear();
+            if (has_iext_portability) inst_exts.push_back("VK_KHR_portability_enumeration");
+            ici.enabledExtensionCount = uint32_t(inst_exts.size());
+            ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
             VK_TRY(vk.vkCreateInstance(&ici, nullptr, &inst));
         }
         vk.init_instance_ext(inst);
@@ -1492,9 +1562,9 @@ int main(int argc, char** argv) {
         void* next_ptr = nullptr;
         if (has_ext("VK_KHR_pipeline_executable_properties")) { exec_feat.pNext = next_ptr; next_ptr = &exec_feat; }
         if (has_ext("VK_KHR_cooperative_matrix")) { cm_feat.pNext = next_ptr; next_ptr = &cm_feat; }
-        vk13_feat.pNext = next_ptr;
-        vk12_feat.pNext = &vk13_feat;
-        vk11_feat.pNext = &vk12_feat;
+        if (pd_props.apiVersion >= VK_API_VERSION_1_3) { vk13_feat.pNext = next_ptr; next_ptr = &vk13_feat; }
+        if (pd_props.apiVersion >= VK_API_VERSION_1_2) { vk12_feat.pNext = next_ptr; next_ptr = &vk12_feat; }
+        vk11_feat.pNext = next_ptr;
         f2.pNext = &vk11_feat;
         vk.vkGetPhysicalDeviceFeatures2(pd, &f2);
 
@@ -1504,12 +1574,21 @@ int main(int argc, char** argv) {
         vk.vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs.data());
         uint32_t comp_qf = UINT32_MAX;
         for (uint32_t i = 0; i < qf_count; ++i) {
-            if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { comp_qf = i; break; }
+            if ((qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qfs[i].timestampValidBits > 0) { comp_qf = i; break; }
+        }
+        if (comp_qf == UINT32_MAX) {
+            for (uint32_t i = 0; i < qf_count; ++i) {
+                if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { comp_qf = i; break; }
+            }
         }
         if (comp_qf == UINT32_MAX) throw std::runtime_error("No compute queue family");
+        const uint32_t ts_valid_bits = qfs[comp_qf].timestampValidBits;
+        const bool use_gpu_ts = (ts_valid_bits > 0 && std::isfinite(pd_props.limits.timestampPeriod) && pd_props.limits.timestampPeriod > 0.0f);
+        const uint64_t ts_mask = (ts_valid_bits >= 64) ? ~0ULL : ((ts_valid_bits > 0) ? ((1ULL << ts_valid_bits) - 1ULL) : 0ULL);
 
         std::vector<const char*> dev_exts;
         for (const char* cand : {
+                "VK_KHR_portability_subset",
                 "VK_KHR_16bit_storage",
                 "VK_KHR_8bit_storage",
                 "VK_KHR_shader_float16_int8",
@@ -1551,9 +1630,11 @@ int main(int argc, char** argv) {
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
         VkFence fence = nullptr;
         VK_TRY(vk.vkCreateFence(dev, &fci, nullptr, &fence));
-        VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0};
         VkQueryPool qp = nullptr;
-        VK_TRY(vk.vkCreateQueryPool(dev, &qpci, nullptr, &qp));
+        if (use_gpu_ts) {
+            VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0};
+            VK_TRY(vk.vkCreateQueryPool(dev, &qpci, nullptr, &qp));
+        }
 
         // Generate inputs & allocate device buffers under strict VRAM guard
         std::vector<uint8_t> a_host, b_host;
@@ -1673,7 +1754,7 @@ int main(int argc, char** argv) {
 
         // Parity run A (poison destination buffer with NaN first to catch missing writes)
         poison_device_buf(vk, dev, q, cmd, fence, buf_d, d_bytes);
-        time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], 1);
+        time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], 1);
         std::vector<float> out_a(size_t(M) * N, 0.0f);
         download_device_buf(vk, dev, q, cmd, fence, mp, vt, buf_d, out_a.data(), d_bytes);
         ParityStats par_a = verify_parity(quant_type, a_host, b_f64, out_a, M, N, K);
@@ -1686,11 +1767,11 @@ int main(int argc, char** argv) {
 
         if (mode == "eval") {
             for (int w = 0; w < warmup; ++w) {
-                time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], iters);
+                time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], iters);
             }
             std::vector<double> samples;
             for (int r = 0; r < rounds; ++r) {
-                samples.push_back(time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], iters));
+                samples.push_back(time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], iters));
             }
             double med = median_vec(samples);
             double gflops = (med > 0.0) ? (gflops_work / (med * 1e3)) : 0.0;
@@ -1724,7 +1805,7 @@ int main(int argc, char** argv) {
             auto wgs_b = calc_wgs(spec_b);
 
             poison_device_buf(vk, dev, q, cmd, fence, buf_d, d_bytes);
-            time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], 1);
+            time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], 1);
             std::vector<float> out_b(size_t(M) * N, 0.0f);
             download_device_buf(vk, dev, q, cmd, fence, mp, vt, buf_d, out_b.data(), d_bytes);
             ParityStats par_b = verify_parity(quant_type, a_host, b_f64, out_b, M, N, K);
@@ -1746,17 +1827,17 @@ int main(int argc, char** argv) {
 
             // Warmup interleaved
             for (int w = 0; w < warmup; ++w) {
-                time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], iters);
-                time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], iters);
+                time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], iters);
+                time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], iters);
             }
 
             // Interleaved A-B-B-A rounds
             std::vector<double> samples_a, samples_b;
             for (int r = 0; r < rounds; ++r) {
-                double ta1 = time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], iters);
-                double tb1 = time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], iters);
-                double tb2 = time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], iters);
-                double ta2 = time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], iters);
+                double ta1 = time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], iters);
+                double tb1 = time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], iters);
+                double tb2 = time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], iters);
+                double ta2 = time_batch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], iters);
                 samples_a.push_back(0.5 * (ta1 + ta2));
                 samples_b.push_back(0.5 * (tb1 + tb2));
             }
@@ -1803,7 +1884,7 @@ int main(int argc, char** argv) {
         destroy_buf(vk, dev, vt, buf_d);
         destroy_buf(vk, dev, vt, buf_b);
         destroy_buf(vk, dev, vt, buf_a);
-        vk.vkDestroyQueryPool(dev, qp, nullptr);
+        if (qp) vk.vkDestroyQueryPool(dev, qp, nullptr);
         vk.vkDestroyFence(dev, fence, nullptr);
         vk.vkDestroyCommandPool(dev, cmd_pool, nullptr);
         vk.vkDestroyDevice(dev, nullptr);

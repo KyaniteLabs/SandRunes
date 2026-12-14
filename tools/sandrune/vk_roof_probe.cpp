@@ -423,6 +423,7 @@ struct VkApi {
     }
     VkResult (*vkCreateInstance)(const VkInstanceCreateInfo*, const void*, VkInstance*) = nullptr;
     void (*vkDestroyInstance)(VkInstance, const void*) = nullptr;
+    VkResult (*vkEnumerateInstanceExtensionProperties)(const char*, uint32_t*, VkExtensionProperties*) = nullptr;
     void* (*vkGetInstanceProcAddr)(VkInstance, const char*) = nullptr;
     VkResult (*vkEnumeratePhysicalDevices)(VkInstance, uint32_t*, VkPhysicalDevice*) = nullptr;
     void (*vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties*) = nullptr;
@@ -487,15 +488,29 @@ struct VkApi {
     }
 
     void init_global() {
-        const char* candidates[] = {
-            "libvulkan.so.1",
-            "libvulkan.so",
-            "libvulkan.1.dylib",
-            "libMoltenVK.dylib",
-        };
+        std::vector<std::string> candidates;
+        if (const char* env_lib = std::getenv("SANDRUNE_VULKAN_LIB"); env_lib && env_lib[0] != '\0') {
+            candidates.emplace_back(env_lib);
+        }
+        if (const char* sdk = std::getenv("VULKAN_SDK"); sdk && sdk[0] != '\0') {
+            candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.1.dylib");
+            candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.so.1");
+        }
+        for (const char* name : {
+                 "libvulkan.so.1",
+                 "libvulkan.so",
+                 "libvulkan.1.dylib",
+                 "libvulkan.dylib",
+                 "/opt/homebrew/lib/libvulkan.1.dylib",
+                 "/usr/local/lib/libvulkan.1.dylib",
+                 "libMoltenVK.dylib",
+                 "/opt/homebrew/lib/libMoltenVK.dylib",
+             }) {
+            candidates.emplace_back(name);
+        }
         std::string last_err;
-        for (const char* name : candidates) {
-            lib = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+        for (const std::string& name : candidates) {
+            lib = dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
             if (lib) {
                 break;
             }
@@ -509,6 +524,7 @@ struct VkApi {
         }
         load(vkCreateInstance, "vkCreateInstance");
         load(vkDestroyInstance, "vkDestroyInstance");
+        load(vkEnumerateInstanceExtensionProperties, "vkEnumerateInstanceExtensionProperties");
         load(vkGetInstanceProcAddr, "vkGetInstanceProcAddr");
         load(vkEnumeratePhysicalDevices, "vkEnumeratePhysicalDevices");
         load(vkGetPhysicalDeviceProperties, "vkGetPhysicalDeviceProperties");
@@ -1339,8 +1355,33 @@ int main(int argc, char** argv) {
             1,
             VK_API_VERSION_1_1,
         };
+        std::vector<const char*> inst_exts;
+        VkFlags inst_flags = 0;
+        {
+            uint32_t n_iext = 0;
+            if (vk.vkEnumerateInstanceExtensionProperties(nullptr, &n_iext, nullptr) == VK_SUCCESS && n_iext > 0) {
+                std::vector<VkExtensionProperties> iexts(n_iext);
+                if (vk.vkEnumerateInstanceExtensionProperties(nullptr, &n_iext, iexts.data()) == VK_SUCCESS) {
+                    for (const auto& ep : iexts) {
+                        if (cstr_bounded(ep.extensionName) == "VK_KHR_portability_enumeration") {
+                            inst_exts.push_back("VK_KHR_portability_enumeration");
+                            inst_flags |= 0x00000001u;  // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         VkInstanceCreateInfo ici{
-            VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, 0, nullptr};
+            VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            nullptr,
+            inst_flags,
+            &app,
+            0,
+            nullptr,
+            uint32_t(inst_exts.size()),
+            inst_exts.empty() ? nullptr : inst_exts.data(),
+        };
         VkInstanceGuard inst_guard(vk);
         VK_TRY(vk.vkCreateInstance(&ici, nullptr, &inst_guard.h));
         VkInstance inst = inst_guard.h;
@@ -1369,12 +1410,15 @@ int main(int argc, char** argv) {
         }
         bool has_driver_props_ext = false;
         bool has_mem_budget_ext = false;
+        bool has_portability_subset_ext = false;
         for (const auto& ep : exts) {
             std::string ext_name = cstr_bounded(ep.extensionName);
             if (ext_name == "VK_KHR_driver_properties") {
                 has_driver_props_ext = true;
             } else if (ext_name == "VK_EXT_memory_budget") {
                 has_mem_budget_ext = true;
+            } else if (ext_name == "VK_KHR_portability_subset") {
+                has_portability_subset_ext = true;
             }
         }
 
@@ -1509,8 +1553,22 @@ int main(int argc, char** argv) {
 
         float q_prio = 1.0f;
         VkDeviceQueueCreateInfo dqci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, qf_idx, 1, &q_prio};
+        std::vector<const char*> dev_exts;
+        if (has_portability_subset_ext) {
+            dev_exts.push_back("VK_KHR_portability_subset");
+        }
         VkDeviceCreateInfo dci{
-            VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &dqci, 0, nullptr, 0, nullptr, nullptr};
+            VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            nullptr,
+            0,
+            1,
+            &dqci,
+            0,
+            nullptr,
+            uint32_t(dev_exts.size()),
+            dev_exts.empty() ? nullptr : dev_exts.data(),
+            nullptr,
+        };
         VkDeviceGuard dev_guard(vk);
         VK_TRY(vk.vkCreateDevice(pd, &dci, nullptr, &dev_guard.h));
         VkDevice dev = dev_guard.h;

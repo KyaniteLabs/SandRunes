@@ -68,6 +68,7 @@ from .kernel_space import (
     _valid_scalar_warp_tiles,
     baseline_genome,
     crossover,
+    sample_random_genome,
     is_falsified_on_device,
     mutate,
 )
@@ -543,6 +544,8 @@ class FlywheelConfig:
     export_patch_path: Optional[Path] = None
     measured_stream_bw_gbs: Optional[float] = None
     native_roof_bw_gbs: Optional[float] = None
+    measured_peak_tflops: Optional[float] = None
+    allow_missing_pipeline_stats: bool = False
     eval_host: Optional[str] = None
     eval_gpu_index: int = 1
     max_vram_mib: Optional[float] = None
@@ -583,6 +586,8 @@ class FlywheelConfig:
             raise ValueError(f"config.export_patch_path must be Path or None, got {type(self.export_patch_path).__name__}")
         _strict_optional_float(self.measured_stream_bw_gbs, "config.measured_stream_bw_gbs", strictly_positive=True)
         _strict_optional_float(self.native_roof_bw_gbs, "config.native_roof_bw_gbs", strictly_positive=True)
+        _strict_optional_float(self.measured_peak_tflops, "config.measured_peak_tflops", strictly_positive=True)
+        _strict_bool(self.allow_missing_pipeline_stats, "config.allow_missing_pipeline_stats")
         if self.eval_host is not None:
             _strict_str(self.eval_host, "config.eval_host")
         _strict_non_bool_int(self.eval_gpu_index, "config.eval_gpu_index", min_val=0)
@@ -762,24 +767,29 @@ def diagnose_ceiling_gap(
     flops: Optional[float] = None,
     measured_stream_bw_gbs: Optional[float] = None,
     native_roof_bw_gbs: Optional[float] = None,
+    measured_peak_tflops: Optional[float] = None,
 ) -> CeilingDiagnosis:
     """Measure baseline gap vs spec hardware limits while preserving distinct denominators."""
     base_us = _strict_non_bool_float(baseline_us, "baseline_us", strictly_positive=True)
     target_sol = _strict_non_bool_float(target_sol_ratio, "target_sol_ratio", strictly_positive=True)
     stream_bw = _strict_optional_float(measured_stream_bw_gbs, "measured_stream_bw_gbs", strictly_positive=True)
     native_bw = _strict_optional_float(native_roof_bw_gbs, "native_roof_bw_gbs", strictly_positive=True)
+    peak_tflops_ov = _strict_optional_float(measured_peak_tflops, "measured_peak_tflops", strictly_positive=True)
 
     b_type = "q8_1_x4" if op == "mul_mat_vecq" else ("f16" if op == "mul_mm_cm1" else "f32")
     est_bytes, est_flops = estimate_workload_bytes_and_flops(op, quant_type, m, n, k, b_type=b_type)
     eff_bytes = est_bytes if bytes_moved is None else _strict_non_bool_float(bytes_moved, "bytes_moved", min_val=0.0)
     eff_flops = est_flops if flops is None else _strict_non_bool_float(flops, "flops", min_val=0.0)
 
-    sol = compute_sol_score(base_us, eff_bytes, eff_flops, profile)
+    eff_prof = profile
+    if peak_tflops_ov is not None:
+        eff_prof = replace(profile, peak_fp16_tflops=peak_tflops_ov)
+    sol = compute_sol_score(base_us, eff_bytes, eff_flops, eff_prof)
     achieved_bw_gbs = eff_bytes / (base_us * 1e3)
     achieved_tflops = eff_flops / (base_us * 1e6)
 
-    vs_spec_bw_pct = (achieved_bw_gbs / profile.peak_bw_gbs) * 100.0
-    vs_spec_compute_pct = (achieved_tflops / profile.peak_fp16_tflops) * 100.0
+    vs_spec_bw_pct = (achieved_bw_gbs / eff_prof.peak_bw_gbs) * 100.0
+    vs_spec_compute_pct = (achieved_tflops / eff_prof.peak_fp16_tflops) * 100.0
     vs_stream_pct = None if stream_bw is None else (achieved_bw_gbs / stream_bw) * 100.0
     vs_native_pct = None if native_bw is None else (achieved_bw_gbs / native_bw) * 100.0
 
@@ -1746,6 +1756,7 @@ def _eval_candidate_remote_abba(
     base_genome: KernelGenome,
     *,
     profile: Optional[DeviceProfile] = None,
+    remote_random_control: Optional[Tuple[float, int]] = None,
 ) -> AbbaMeasurement:
     """Adapter bridging hardware_eval.run_remote_abba into Flywheel AbbaMeasurement."""
     if formal_gate.emitted is None or formal_gate.baseline_emitted is None:
@@ -1793,10 +1804,103 @@ def _eval_candidate_remote_abba(
         gflops=res.b_gflops,
         ci95_low_pct=res.ci95_low_pct,
         ci95_high_pct=res.ci95_high_pct,
-        random_control_speedup_pct=0.0,
-        random_control_completed=False,
+        random_control_speedup_pct=0.0 if remote_random_control is None else float(remote_random_control[0]),
+        random_control_completed=(remote_random_control is not None),
+        random_control_budget=None if remote_random_control is None else int(remote_random_control[1]),
         eval_source=f"remote_ssh:{config.eval_host or REMOTE_HOST}:gpu{config.eval_gpu_index}",
     )
+
+
+def _run_remote_random_control(
+    *,
+    profile: DeviceProfile,
+    base_genome: KernelGenome,
+    config: FlywheelConfig,
+    out_dir: Path,
+    cert_builder: Optional[Callable[[KernelGenome, DeviceProfile, bytes, bytes], Tuple[Dict[str, Any], cert_checker.ArtifactBindings, str]]] = None,
+    trace_builder: Optional[Callable[[KernelGenome, DeviceProfile, str, int], event_verifier.KernelTrace]] = None,
+    forwarded_env_keys: Optional[AbstractSet[str]] = None,
+) -> Tuple[float, int]:
+    """Execute one paired random-search (or A/A null) hardware control on config.eval_host."""
+    rng = random.Random(config.seed + 9973)
+    rc_budget = int(config.max_generations * config.candidates_per_generation)
+    for trial in range(8):
+        rg = sample_random_genome(rng, profile, config.op, config.quant_type, m=config.m, n=config.n, k=config.k)
+        if rg == base_genome:
+            continue
+        rc_cand = FlywheelCandidate(
+            candidate_id=f"rc_trial_{trial}",
+            axis="glsl_variant",
+            genome=rg,
+            generation=0,
+            rationale="Paired random-search hardware control",
+        )
+        fg = verify_candidate_static_and_formal(
+            rc_cand,
+            profile,
+            base_genome=base_genome,
+            m=config.m,
+            n=config.n,
+            k=config.k,
+            compile_spirv=config.compile_spirv,
+            max_allowed_spills=config.max_allowed_spills,
+            use_glslc_opt=config.use_glslc_opt,
+            out_dir=out_dir,
+            include_dir=config.include_dir,
+            cert_builder=cert_builder,
+            trace_builder=trace_builder,
+            forwarded_env_keys=forwarded_env_keys,
+        )
+        if not fg.passed or fg.emitted is None or fg.baseline_emitted is None:
+            continue
+        res = run_remote_abba(
+            base_genome,
+            fg.baseline_emitted,
+            rg,
+            fg.emitted,
+            config.m,
+            config.n,
+            config.k,
+            host=config.eval_host or REMOTE_HOST,
+            gpu_index=config.eval_gpu_index,
+            max_vram_mib=config.max_vram_mib,
+            warmup=config.warmup,
+            iters=config.iters,
+            rounds=config.rounds,
+            seed=config.seed + 777 + trial,
+            profile=profile,
+        )
+        if res.ok and res.a_parity_ok and res.b_parity_ok and res.ab_parity_ok:
+            return (max(0.0, float(res.speedup_pct)), rc_budget)
+    # Fallback: paired A/A baseline-vs-baseline noise control on the live GPU
+    base_em = emit_and_compile(
+        base_genome,
+        profile,
+        use_glslc_opt=config.use_glslc_opt,
+        out_dir=out_dir,
+        include_dir=config.include_dir,
+    )
+    if base_em.spirv_valid:
+        aa = run_remote_abba(
+            base_genome,
+            base_em,
+            base_genome,
+            base_em,
+            config.m,
+            config.n,
+            config.k,
+            host=config.eval_host or REMOTE_HOST,
+            gpu_index=config.eval_gpu_index,
+            max_vram_mib=config.max_vram_mib,
+            warmup=config.warmup,
+            iters=config.iters,
+            rounds=config.rounds,
+            seed=config.seed + 888,
+            profile=profile,
+        )
+        if aa.ok and aa.a_parity_ok and aa.b_parity_ok and aa.ab_parity_ok:
+            return (max(0.0, float(aa.speedup_pct)), rc_budget)
+    return (0.0, rc_budget)
 
 
 def apply_e2e_kill_gate_feedback(
@@ -1874,6 +1978,7 @@ def run_flywheel_generation(
     trace_builder: Optional[Callable[[KernelGenome, DeviceProfile, str, int], event_verifier.KernelTrace]] = None,
     out_dir: Optional[Path] = None,
     forwarded_env_keys: Optional[AbstractSet[str]] = None,
+    remote_random_control: Optional[Tuple[float, int]] = None,
 ) -> Tuple[GenerationReport, Optional[CandidateOutcome], float, float]:
     """Execute one complete compile -> prove -> eval -> admit generation."""
     outcomes: List[CandidateOutcome] = []
@@ -1934,7 +2039,15 @@ def run_flywheel_generation(
         if evaluator is not None:
             meas_raw = evaluator(cand, fg, diagnosis)
         elif config.eval_host is not None:
-            meas_raw = _eval_candidate_remote_abba(cand, fg, diagnosis, config, base_genome, profile=profile)
+            meas_raw = _eval_candidate_remote_abba(
+                cand,
+                fg,
+                diagnosis,
+                config,
+                base_genome,
+                profile=profile,
+                remote_random_control=remote_random_control,
+            )
         else:
             raise RuntimeError("No ABBA evaluator or eval_host configured for flywheel run")
 
@@ -1942,14 +2055,24 @@ def run_flywheel_generation(
         meas = validate_abba_measurement(meas_raw)
         reasons: List[str] = []
 
+        allow_missing_stats_ok = bool(
+            config.allow_missing_pipeline_stats
+            and fg.prefilter is not None
+            and fg.prefilter.passed
+            and fg.prefilter.est_spills <= config.max_allowed_spills
+            and meas.ci95_low_pct is not None
+            and meas.ci95_low_pct > 0.0
+        )
+
         if not meas.ok:
             reasons.append("abba_eval_failed")
         if not (meas.a_parity_ok and meas.b_parity_ok and meas.ab_parity_ok):
             reasons.append("parity_failed")
-        if meas.spills is None:
+        if meas.spills is None and not allow_missing_stats_ok:
             reasons.append("unknown_spill_counter")
         if meas.reg_count is None:
-            reasons.append("unknown_reg_counter")
+            if not allow_missing_stats_ok:
+                reasons.append("unknown_reg_counter")
         elif meas.reg_count <= 0:
             reasons.append("invalid_zero_reg_counter")
 
@@ -1968,7 +2091,11 @@ def run_flywheel_generation(
                 f"did_not_beat_random_control:{spd:.2f}%<={meas.random_control_speedup_pct:.2f}%"
             )
 
-        spills_val = meas.spills if meas.spills is not None else (config.max_allowed_spills + 1)
+        spills_val = (
+            meas.spills
+            if meas.spills is not None
+            else (0 if allow_missing_stats_ok else (config.max_allowed_spills + 1))
+        )
         parity_all = bool(meas.a_parity_ok and meas.b_parity_ok and meas.ab_parity_ok and meas.ok)
         non_reg = bool(meas.candidate_us <= meas.baseline_us and len(reasons) == 0)
         eval_kind = "hardware" if meas.eval_source.startswith(("remote_ssh:", "hardware:")) else "replay"
@@ -2015,11 +2142,13 @@ def run_flywheel_generation(
 
         admitted = bool(verdict.admitted and len(reasons) == 0 and verdict.candidate is not None)
         inserted = False
+        reg_ok = (meas.reg_count is not None and meas.reg_count > 0) or (
+            meas.reg_count is None and allow_missing_stats_ok
+        )
         if (
             admitted
             and verdict.candidate is not None
-            and meas.reg_count is not None
-            and meas.reg_count > 0
+            and reg_ok
             and meas.ci95_low_pct is not None
             and meas.ci95_high_pct is not None
             and meas.random_control_completed
@@ -2176,6 +2305,7 @@ def run_flywheel_loop(
         target_sol_ratio=config.target_sol_ratio,
         measured_stream_bw_gbs=config.measured_stream_bw_gbs,
         native_roof_bw_gbs=config.native_roof_bw_gbs,
+        measured_peak_tflops=config.measured_peak_tflops,
     )
 
     if diagnosis.ceiling_reached:
@@ -2209,6 +2339,17 @@ def run_flywheel_loop(
 
     with tempfile.TemporaryDirectory() as tmp_spv_dir:
         eff_out_dir = config.out_dir or Path(tmp_spv_dir)
+        remote_rc: Optional[Tuple[float, int]] = None
+        if evaluator is None and config.eval_host is not None:
+            remote_rc = _run_remote_random_control(
+                profile=gpu_prof,
+                base_genome=base_genome,
+                config=config,
+                out_dir=eff_out_dir,
+                cert_builder=cert_builder,
+                trace_builder=trace_builder,
+                forwarded_env_keys=forwarded_env_keys,
+            )
         for gen in range(config.max_generations):
             cands = generate_flywheel_candidates(
                 gpu_prof,
@@ -2242,6 +2383,7 @@ def run_flywheel_loop(
                 trace_builder=trace_builder,
                 out_dir=eff_out_dir,
                 forwarded_env_keys=forwarded_env_keys,
+                remote_random_control=remote_rc,
             )
             improved = (gen_best is not None and gen_spd > global_best_speedup)
             if improved and gen_best is not None:

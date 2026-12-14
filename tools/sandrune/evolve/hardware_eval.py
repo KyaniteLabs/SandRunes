@@ -25,7 +25,8 @@ FORBIDDEN_HOST_TOKENS = tuple(
 )
 MAX_RTX2060_VRAM_MIB = 150.0
 MAX_INTEL_UMA_MIB = 512.0
-MIN_INTEL_HOST_AVAIL_MIB = 2000
+MIN_INTEL_HOST_AVAIL_MIB = int(os.environ.get("SANDRUNE_EVOLVE_MIN_UMA_AVAIL_MIB", "2000"))
+REMOTE_VK_ICD = os.environ.get("SANDRUNE_EVOLVE_VK_ICD", "").strip()
 REMOTE_FORWARDED_ENV_KEYS: frozenset[str] = frozenset()
 
 _RUNNER_READY_HOSTS: set[str] = set()
@@ -208,7 +209,7 @@ def estimate_vram_mib(op: str, quant_type: str, m: int, n: int, k: int, b_type: 
 
 def _ps_conflict_filter(gpu_index: int) -> str:
     """Return shell pipeline matching conflicting benchmarks by comm name for target gpu_index."""
-    base = "ps -eo pid=,comm=,args= | awk '$2 ~ /^(test-backend-op|llama-bench|llama-completio|vk_runner)/'"
+    base = "ps -eo pid=,comm=,args= | awk '{c=$2; sub(/^.*\\//, \"\", c); if (c ~ /^(test-backend-op|llama-bench|llama-completio|vk_runner)/) print}'"
     if gpu_index == 1:
         # Ignore processes explicitly pinned to Intel UHD (Vulkan0); still block Vulkan1 and unfiltered runs.
         return f"{base} | grep -vE '(-b|-dev)[[:space:]]+Vulkan0([[:space:]]|$)' || true"
@@ -216,6 +217,19 @@ def _ps_conflict_filter(gpu_index: int) -> str:
         # Ignore processes explicitly pinned to NVIDIA (Vulkan1); still block Vulkan0 and unfiltered runs.
         return f"{base} | grep -vE '(-b|-dev)[[:space:]]+Vulkan1([[:space:]]|$)' || true"
     return f"{base} || true"
+
+
+def _uma_mem_probe_cmd() -> str:
+    """Portable Linux + macOS shell command printing '<total_mib>,<avail_mib>'."""
+    darwin_awk = (
+        'tot=$(( $(sysctl -n hw.memsize) / 1048576 )); '
+        'psize=$(pagesize); '
+        'avail=$(vm_stat | awk -v ps="$psize" \''
+        '/Pages free|Pages inactive|Pages speculative|Pages purgeable/ {gsub(/\\./, "", $NF); sum += $NF} '
+        'END {printf "%d", (sum * ps) / 1048576}\'); '
+        'echo "${tot},${avail}"'
+    )
+    return f"if command -v free >/dev/null 2>&1; then free -m | awk '/^Mem:/ {{print $2 \",\" $7}}'; else {darwin_awk}; fi"
 
 
 def check_remote_safety(host: str = REMOTE_HOST, gpu_index: int = 1, max_vram_mib: Optional[float] = None) -> Dict[str, Any]:
@@ -235,7 +249,7 @@ def check_remote_safety(host: str = REMOTE_HOST, gpu_index: int = 1, max_vram_mi
     else:
         probe = (
             "uptime && "
-            "free -m | awk '/^Mem:/ {print $2 \",\" $7}' && "
+            f"({_uma_mem_probe_cmd()}) && "
             "echo __APPS__ && "
             "echo __PROCS__ && "
             f"({ps_pipe})"
@@ -313,7 +327,7 @@ def _upload_spv(host: str, spv_path: Path) -> str:
         return remote_spv
 
     chk = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", host, f"[ -s {remote_spv} ] && stat -c %s {remote_spv} || echo 0"],
+        ["ssh", "-o", "BatchMode=yes", host, f"[ -s {remote_spv} ] && wc -c < {remote_spv} | tr -d ' ' || echo 0"],
         text=True, capture_output=True,
     )
     if chk.returncode != 0 or chk.stdout.strip() != str(local_sz):
@@ -339,7 +353,7 @@ def _inline_safety_prefix(gpu_index: int, max_vram_mib: float) -> str:
         ])
     else:
         parts.extend([
-            "AVAIL_MIB=$(free -m | awk '/^Mem:/ {print $7}')",
+            f"AVAIL_MIB=$({_uma_mem_probe_cmd()} | cut -d, -f2)",
             f'if [ -z "$AVAIL_MIB" ] || [ "$AVAIL_MIB" -lt {MIN_INTEL_HOST_AVAIL_MIB} ]; then echo "RAM_LOW:$AVAIL_MIB" >&2; exit 92; fi',
         ])
     return "; ".join(parts) + "; "
@@ -361,8 +375,36 @@ def _runner_flags(genome: KernelGenome, emitted: EmittedShader, prefix: str = ""
     ]
 
 
-def _vk_env_and_device_args(gpu_index: int) -> Tuple[str, List[str]]:
+def _expected_vendor_token(gpu_index: int, profile: Optional[DeviceProfile] = None) -> str:
+    if gpu_index == 1 and not REMOTE_VK_ICD:
+        return "NVIDIA"
+    if profile is not None:
+        v = (profile.vendor or "").strip().lower()
+        if v == "nvidia":
+            return "NVIDIA"
+        if v == "intel":
+            return "Intel"
+        if v == "apple":
+            return "Apple"
+        if v == "amd":
+            return "AMD"
+        if v == "qualcomm":
+            return "Qualcomm"
+        if v == "arm":
+            return "ARM"
+    return "NVIDIA" if gpu_index == 1 else "Intel"
+
+
+def _vk_env_and_device_args(gpu_index: int, profile: Optional[DeviceProfile] = None) -> Tuple[str, List[str]]:
     """Return loader-isolated ICD env + device match args so libvulkan picks the intended GPU."""
+    vendor = (profile.vendor or "").strip().lower() if profile is not None else ""
+    if REMOTE_VK_ICD:
+        env = f"VK_DRIVER_FILES={REMOTE_VK_ICD} VK_ICD_FILENAMES={REMOTE_VK_ICD}"
+        tok = _expected_vendor_token(gpu_index, profile)
+        return env, ["--device-match", tok] if tok else ["--device", str(gpu_index)]
+    if profile is not None and vendor not in ("", "intel", "nvidia"):
+        tok = _expected_vendor_token(gpu_index, profile)
+        return "", ["--device-match", tok] if tok else ["--device", str(gpu_index)]
     if gpu_index == 1:
         icd = "/usr/share/vulkan/icd.d/nvidia_icd.json"
         env = f"VK_DRIVER_FILES={icd} VK_ICD_FILENAMES={icd} GGML_VK_VISIBLE_DEVICES=1"
@@ -404,7 +446,7 @@ def run_remote_eval(
 
     remote_bin = ensure_remote_vk_runner(host)
     remote_spv = _upload_spv(host, emitted.spv_path)
-    vk_env, dev_args = _vk_env_and_device_args(gpu_index)
+    vk_env, dev_args = _vk_env_and_device_args(gpu_index, profile=prof)
 
     args = [
         remote_bin,
@@ -419,7 +461,8 @@ def run_remote_eval(
         "--spv", remote_spv,
         *_runner_flags(genome, emitted, ""),
     ]
-    env_cmd = _inline_safety_prefix(gpu_index, vram_cap) + f"{vk_env} " + " ".join(args)
+    run_part = (f"{vk_env} " if vk_env else "") + " ".join(args)
+    env_cmd = _inline_safety_prefix(gpu_index, vram_cap) + run_part
     res = subprocess.run(["ssh", "-o", "BatchMode=yes", host, env_cmd], text=True, capture_output=True)
     if res.returncode == 91:
         raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {res.stderr.strip()}")
@@ -431,8 +474,8 @@ def run_remote_eval(
 
     data = json.loads(res.stdout.strip().splitlines()[-1])
     dev_name = str(data.get("device_name", ""))
-    expected_tok = "NVIDIA" if gpu_index == 1 else "Intel"
-    if expected_tok.lower() not in dev_name.lower():
+    expected_tok = _expected_vendor_token(gpu_index, prof)
+    if expected_tok and expected_tok.lower() not in dev_name.lower():
         raise RuntimeError(f"Expected {expected_tok} device for gpu_index={gpu_index}, got {dev_name!r}")
     return parse_eval_result_json(data, est_mib)
 
@@ -528,7 +571,7 @@ def run_remote_abba(
     remote_bin = ensure_remote_vk_runner(host)
     remote_spv_a = _upload_spv(host, emitted_a.spv_path)
     remote_spv_b = _upload_spv(host, emitted_b.spv_path)
-    vk_env, dev_args = _vk_env_and_device_args(gpu_index)
+    vk_env, dev_args = _vk_env_and_device_args(gpu_index, profile=prof)
 
     args = [
         remote_bin,
@@ -545,7 +588,8 @@ def run_remote_abba(
         "--spv-b", remote_spv_b,
         *_runner_flags(genome_b, emitted_b, "-b"),
     ]
-    env_cmd = _inline_safety_prefix(gpu_index, vram_cap) + f"{vk_env} " + " ".join(args)
+    run_part = (f"{vk_env} " if vk_env else "") + " ".join(args)
+    env_cmd = _inline_safety_prefix(gpu_index, vram_cap) + run_part
     res = subprocess.run(["ssh", "-o", "BatchMode=yes", host, env_cmd], text=True, capture_output=True)
     if res.returncode == 91:
         raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {res.stderr.strip()}")
@@ -557,8 +601,8 @@ def run_remote_abba(
 
     data = json.loads(res.stdout.strip().splitlines()[-1])
     dev_name = str(data.get("device_name", ""))
-    expected_tok = "NVIDIA" if gpu_index == 1 else "Intel"
-    if expected_tok.lower() not in dev_name.lower():
+    expected_tok = _expected_vendor_token(gpu_index, prof)
+    if expected_tok and expected_tok.lower() not in dev_name.lower():
         raise RuntimeError(f"Expected {expected_tok} device for gpu_index={gpu_index}, got {dev_name!r}")
     return parse_abba_result_json(data, est_mib)
 
