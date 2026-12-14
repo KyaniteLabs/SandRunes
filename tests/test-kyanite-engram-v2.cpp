@@ -297,12 +297,73 @@ void test_active_pass_count_and_zero_alpha_skip() {
     }
 }
 
+void test_outer_pass0_only_bounds_and_edge_cases() {
+    // P1-1 & P1-2: outer layer with alpha=[0.0, 0.5, 0.0] under outer_pass0_only=true
+    // must report effective_pass_count==0, perform 0 lookups, leave KV empty, and
+    // apply_layer_cpu(outer_lid, 1, ...) must safely copy input without OOB reads.
+    SyntheticEngramFixture outer_fix;
+    outer_fix.init({{0.0f, 0.5f, 0.0f}}, {0}); // layer 0 is outside core [2, 6)
+    outer_fix.rt.core_start = 2;
+    outer_fix.rt.core_end   = 6;
+
+    fail_if(outer_fix.rt.active_pass_count(0) != 2, "expected unconstrained active_pass_count==2");
+    fail_if(outer_fix.rt.effective_pass_count(0, true) != 0,
+            "expected outer_pass0_only effective_pass_count==0 when pass 0 alpha is 0");
+    fail_if(outer_fix.rt.effective_pass_count(0, false) != 2,
+            "expected outer_pass0_only=false effective_pass_count==2");
+
+    const std::vector<int32_t> toks = {10, 20};
+    PassKVCache cache;
+    outer_fix.rt.lookup_count.store(0);
+    outer_fix.rt.prepare_batch(toks.data(), 2, nullptr, nullptr, nullptr, cache, false, /*outer_pass0_only=*/true);
+    fail_if(outer_fix.rt.lookup_count.load() != 0, "outer inactive pass 0 must perform 0 lookups");
+    fail_if(!cache.layers[0].keys.empty() || !cache.layers[0].value.empty(),
+            "outer inactive pass 0 must leave KV empty");
+
+    const std::vector<float> hin((size_t) 2 * (size_t) outer_fix.rt.hidden_size, 0.75f);
+    std::vector<float> hout(hin.size(), 0.0f);
+    outer_fix.rt.apply_layer_cpu(0, 1, hin.data(), hout.data(), cache);
+    fail_if(hout != hin, "apply_layer_cpu must safely bypass when lkv.keys lacks pass 1");
+
+    // Also verify outer layer with alpha=[0.3, 0.5, 0.0] under outer_pass0_only=true
+    // allocates 1 pass and safely guards apply_layer_cpu(..., pass_idx=1, ...).
+    SyntheticEngramFixture outer_p0;
+    outer_p0.init({{0.3f, 0.5f, 0.0f}}, {0});
+    outer_p0.rt.core_start = 2;
+    outer_p0.rt.core_end   = 6;
+    fail_if(outer_p0.rt.effective_pass_count(0, true) != 1, "expected effective_pass_count==1");
+    PassKVCache cache_p0;
+    outer_p0.rt.prepare_batch(toks.data(), 2, nullptr, nullptr, nullptr, cache_p0, false, /*outer_pass0_only=*/true);
+    fail_if(cache_p0.layers[0].keys.size() != (size_t) 1 * 2 * (size_t) outer_p0.rt.hidden_size,
+            "expected 1 pass in outer_pass0_only keys");
+    std::fill(hout.begin(), hout.end(), 0.0f);
+    outer_p0.rt.apply_layer_cpu(0, 1, hin.data(), hout.data(), cache_p0);
+    fail_if(hout != hin, "apply_layer_cpu must safely guard pass 1 OOB when keys hold 1 pass");
+
+    // P2-1: clamp active_pass_count against max_passes and ignore NaN entries
+    SyntheticEngramFixture clamp_fix;
+    clamp_fix.init({{0.0f, 0.5f, 0.0f}}, {2});
+    clamp_fix.rt.max_passes = 2;
+    clamp_fix.rt.layers[0].tanh_alpha = {0.0f, std::numeric_limits<float>::quiet_NaN(), 0.5f, 0.5f};
+    fail_if(clamp_fix.rt.active_pass_count(0) != 0,
+            "active_pass_count must clamp to max_passes and ignore NaN");
+
+    // P2-2: INT32_MIN position must not trigger signed integer overflow UB
+    TokenHistoryCache hist;
+    int32_t prev[3] = {1, 2, 3};
+    hist.record_and_get_prev(0, std::numeric_limits<int32_t>::min(), 42, 3, prev);
+    for (int i = 0; i < 3; ++i) {
+        fail_if(prev[i] != DSV41_ENGRAM_DEAD, "INT32_MIN must yield DSV41_ENGRAM_DEAD");
+    }
+}
+
 } // namespace
 
 int main() {
     test_token_history_lcp_rollback_and_clear();
     test_hash_lcp_rollback_bit_identical();
     test_active_pass_count_and_zero_alpha_skip();
+    test_outer_pass0_only_bounds_and_edge_cases();
     std::printf("ALL KYANITE ENGRAM V2 UNIT TESTS PASSED\n");
     return 0;
 }
