@@ -2017,7 +2017,7 @@ static bool ggml_vk_agx_bk32_pingpong_eligible(
     if (!device->coopmat_support || device->coopmat2 || !device->fp16) {
         return false;
     }
-    if (!ggml_vk_is_apple_agx_tuned(device->driver_id) || ggml_vk_agx_tuning_disabled()) {
+    if (!ggml_vk_is_honeykrisp(device->driver_id) || ggml_vk_agx_tuning_disabled()) {
         return false;
     }
     if (!f16acc || mul_mat_id || type_a == GGML_TYPE_BF16 ||
@@ -2048,7 +2048,7 @@ static bool ggml_vk_agx_prefetch_b_eligible(
     if (!device->coopmat_support || device->coopmat2 || !device->fp16) {
         return false;
     }
-    if (!ggml_vk_is_apple_agx_tuned(device->driver_id) || ggml_vk_agx_tuning_disabled()) {
+    if (!ggml_vk_is_honeykrisp(device->driver_id) || ggml_vk_agx_tuning_disabled()) {
         return false;
     }
     if (ggml_vk_agx_bk32_pingpong_eligible(device, warptile, mul_mat_id, f16acc, type_a, type_b)) {
@@ -2110,11 +2110,10 @@ static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vec
     // Mirror create_mm_pipelines BK=64 -> 32 clamp for LUT quants, f32acc 128x128, and opt-in BK32 ping-pong.
     const bool pingpong_f16 = ggml_vk_agx_bk32_pingpong_eligible(
         device, warptile, mul_mat_id, /*f16acc=*/true, src0_type, GGML_TYPE_F16);
-    const uint32_t eff_bk_f16 = pingpong_f16
-        ? 32u
-        : ((agx_pad0_sh && warptile[3] == 64 && !ggml_vk_agx_bk64_safe(src0_type)) ? 32u : warptile[3]);
+    const uint32_t base_bk = (agx_pad0_sh && warptile[3] == 64 && !ggml_vk_agx_bk64_safe(src0_type)) ? 32u : warptile[3];
+    const uint32_t eff_bk_f16 = pingpong_f16 ? 32u : base_bk;
     const bool is_128x128 = (warptile[1] == 128 && warptile[2] == 128);
-    const uint32_t eff_bk_f32 = (agx_pad0_sh && eff_bk_f16 == 64 && is_128x128) ? 32u : eff_bk_f16;
+    const uint32_t eff_bk_f32 = (agx_pad0_sh && base_bk == 64 && is_128x128) ? 32u : base_bk;
 
     const uint32_t stage_f16 = warptile[7] * warptile[8] * warps * sizeof(ggml_fp16_t);
     const uint32_t stage_f32 = device->coopmat_support ? warptile[7] * warptile[8] * warps * sizeof(float) : 0;

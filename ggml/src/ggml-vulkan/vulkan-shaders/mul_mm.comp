@@ -292,11 +292,25 @@ const bool AGX_PREFETCH_B = false;
 #if defined(COOPMAT) && defined(ACC_F16) && defined(ACC_TYPE_MAX) && defined(FLOAT16) && !defined(DATA_A_BF16) && !defined(MUL_MAT_ID) && !defined(NEEDS_INIT_IQ_SHMEM) && !defined(DATA_A_MXFP4) && !defined(DATA_A_NVFP4)
 #define AGX_CAN_BK32_PINGPONG 1
 layout(constant_id = 19) const uint AGX_BK32_PINGPONG = 0u;
-const uint AGX_SHMEM_BANKS = (AGX_BK32_PINGPONG != 0u) ? 2u : 1u;
+#ifdef MULMAT_QUANT
+const bool AGX_PINGPONG_TYPE_ALLOWED =
+    (MmTypeA != GGML_TYPE_BF16) &&
+    (MmTypeA != GGML_TYPE_IQ1_S) && (MmTypeA != GGML_TYPE_IQ1_M) &&
+    (MmTypeA != GGML_TYPE_IQ2_XXS) && (MmTypeA != GGML_TYPE_IQ2_XS) && (MmTypeA != GGML_TYPE_IQ2_S) &&
+    (MmTypeA != GGML_TYPE_IQ3_XXS) && (MmTypeA != GGML_TYPE_IQ3_S) &&
+    (MmTypeA != GGML_TYPE_IQ4_NL) && (MmTypeA != GGML_TYPE_IQ4_XS) &&
+    (MmTypeA != GGML_TYPE_MXFP4) && (MmTypeA != GGML_TYPE_NVFP4) &&
+    (MmTypeA != GGML_TYPE_MXFP4_SB16);
+#else
+const bool AGX_PINGPONG_TYPE_ALLOWED = true;
+#endif
+const bool AGX_PINGPONG_ACTIVE = (AGX_BK32_PINGPONG != 0u) && AGX_PINGPONG_TYPE_ALLOWED;
+const uint AGX_SHMEM_BANKS = AGX_PINGPONG_ACTIVE ? 2u : 1u;
 const uint BUF_A_BANK_STRIDE = BM * SHMEM_STRIDE;
 uint agx_write_bank = 0u;
 #else
 const uint AGX_BK32_PINGPONG = 0u;
+const bool AGX_PINGPONG_ACTIVE = false;
 const uint AGX_SHMEM_BANKS = 1u;
 #endif
 
@@ -505,7 +519,7 @@ void main() {
 #endif
 
 #if defined(AGX_CAN_PREFETCH_B) || defined(AGX_CAN_BK32_PINGPONG)
-    if (AGX_BK32_PINGPONG == 0u && !AGX_PREFETCH_B) {
+    if (!AGX_PINGPONG_ACTIVE && !AGX_PREFETCH_B) {
 #endif
     for (uint block = start_k; block < end_k; block += BK) {
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
@@ -638,7 +652,7 @@ void main() {
 #if defined(AGX_CAN_PREFETCH_B) || defined(AGX_CAN_BK32_PINGPONG)
     }
 #ifdef AGX_CAN_BK32_PINGPONG
-    else if (AGX_BK32_PINGPONG != 0u) {
+    else if (AGX_PINGPONG_ACTIVE) {
         if (start_k < end_k) {
             agx_write_bank = 0u;
             [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {

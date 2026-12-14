@@ -19,7 +19,7 @@ void store_a(uint m, uint k_pair, FLOAT_TYPEV2 value) {
 
 #ifdef AGX_CAN_BK32_PINGPONG
 void store_a_agx(uint m, uint k_pair, FLOAT_TYPEV2 value) {
-    if (AGX_BK32_PINGPONG != 0u) {
+    if (AGX_PINGPONG_ACTIVE) {
         buf_a[agx_write_bank * BUF_A_BANK_STRIDE + a_shmem_index(m, k_pair)] = value;
         return;
     }
@@ -1292,7 +1292,7 @@ void store_b(uint n, uint k_pair, FLOAT_TYPEV2 value) {
 
 #ifdef AGX_CAN_BK32_PINGPONG
 void store_b_agx(uint n, uint k_pair, FLOAT_TYPEV2 value) {
-    if (AGX_BK32_PINGPONG != 0u) {
+    if (AGX_PINGPONG_ACTIVE) {
 #ifdef COOPMAT_B_ROW_MAJOR
         const uint k = k_pair * 2;
         buf_b_rm[agx_write_bank * BUF_B_RM_BANK_STRIDE + k * B_RM_STRIDE + n] = value.x;
