@@ -41,10 +41,10 @@ class EvalResult:
     max_rel: float
     nan_inf: int
     reg_count: Optional[int]
-    shmem_bytes: int
+    shmem_bytes: Optional[int]
     stack_bytes: Optional[int]
-    local_mem_bytes: int
-    binary_size: int
+    local_mem_bytes: Optional[int]
+    binary_size: Optional[int]
     median_us: float
     gflops: float
     vram_peak_mib: float
@@ -66,8 +66,8 @@ class AbbaResult:
     max_ab_diff: float
     a_reg_count: Optional[int]
     b_reg_count: Optional[int]
-    a_shmem_bytes: int
-    b_shmem_bytes: int
+    a_shmem_bytes: Optional[int]
+    b_shmem_bytes: Optional[int]
     a_median_us: float
     b_median_us: float
     a_gflops: float
@@ -162,10 +162,10 @@ def parse_eval_result_json(data: Mapping[str, Any], est_mib: float) -> EvalResul
         max_rel=_req_finite_float(data["max_rel"], "max_rel", min_val=0.0),
         nan_inf=_req_strict_int(data, "nan_inf", min_val=0),
         reg_count=_opt_int(data, "reg_count"),
-        shmem_bytes=_req_strict_int(data, "shmem_bytes", min_val=0),
+        shmem_bytes=_opt_int(data, "shmem_bytes"),
         stack_bytes=_opt_int(data, "stack_bytes"),
-        local_mem_bytes=_opt_strict_int(data, "local_mem_bytes", 0, min_val=0),
-        binary_size=_opt_strict_int(data, "binary_size", 0, min_val=0),
+        local_mem_bytes=_opt_int(data, "local_mem_bytes"),
+        binary_size=_opt_int(data, "binary_size"),
         median_us=_req_finite_float(data["median_us"], "median_us", strictly_positive=True),
         gflops=_req_finite_float(data["gflops"], "gflops", min_val=0.0),
         vram_peak_mib=_req_finite_float(data.get("vram_peak_mib", est_mib), "vram_peak_mib", min_val=0.0),
@@ -400,7 +400,7 @@ def run_remote_eval(
     runner_op = _runner_op_name(genome)
     est_mib = estimate_vram_mib(genome.op, genome.quant_type, m, n, k, b_type=b_type)
     if est_mib > vram_cap:
-        return EvalResult(False, False, 1.0, 0.0, 0.0, 0, None, 0, None, 0, 0, 0.0, 0.0, est_mib, (), f"Estimated VRAM {est_mib:.1f} MiB > guard {vram_cap:.1f} MiB")
+        return EvalResult(False, False, 1.0, 0.0, 0.0, 0, None, None, None, None, None, 0.0, 0.0, est_mib, (), f"Estimated VRAM {est_mib:.1f} MiB > guard {vram_cap:.1f} MiB")
 
     remote_bin = ensure_remote_vk_runner(host)
     remote_spv = _upload_spv(host, emitted.spv_path)
@@ -427,7 +427,7 @@ def run_remote_eval(
         raise RuntimeError(f"Memory safety guard failed on {host}: {res.stderr.strip()}")
     if res.returncode != 0:
         err = res.stderr.strip() or res.stdout.strip()
-        return EvalResult(False, False, 1.0, 0.0, 0.0, 0, None, 0, None, 0, 0, 0.0, 0.0, est_mib, (), err)
+        return EvalResult(False, False, 1.0, 0.0, 0.0, 0, None, None, None, None, None, 0.0, 0.0, est_mib, (), err)
 
     data = json.loads(res.stdout.strip().splitlines()[-1])
     dev_name = str(data.get("device_name", ""))
@@ -475,8 +475,8 @@ def parse_abba_result_json(data: Mapping[str, Any], est_mib: float) -> AbbaResul
         max_ab_diff=_req_finite_float(data["max_ab_diff"], "max_ab_diff", min_val=0.0),
         a_reg_count=_opt_int(a, "reg_count"),
         b_reg_count=_opt_int(b, "reg_count"),
-        a_shmem_bytes=_req_strict_int(a, "shmem_bytes", min_val=0),
-        b_shmem_bytes=_req_strict_int(b, "shmem_bytes", min_val=0),
+        a_shmem_bytes=_opt_int(a, "shmem_bytes"),
+        b_shmem_bytes=_opt_int(b, "shmem_bytes"),
         a_median_us=_req_finite_float(a["median_us"], "a.median_us", strictly_positive=True),
         b_median_us=_req_finite_float(b["median_us"], "b.median_us", strictly_positive=True),
         a_gflops=_req_finite_float(a["gflops"], "a.gflops", min_val=0.0),
@@ -523,7 +523,7 @@ def run_remote_abba(
     b_type = mul_mm_b_type(genome_a, prof)
     est_mib = estimate_vram_mib(genome_a.op, genome_a.quant_type, m, n, k, b_type=b_type)
     if est_mib > vram_cap:
-        return AbbaResult(False, False, False, False, 1.0, 1.0, 0.0, None, None, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, est_mib, f"VRAM {est_mib:.1f} > {vram_cap:.1f}")
+        return AbbaResult(False, False, False, False, 1.0, 1.0, 0.0, None, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, est_mib, f"VRAM {est_mib:.1f} > {vram_cap:.1f}")
 
     remote_bin = ensure_remote_vk_runner(host)
     remote_spv_a = _upload_spv(host, emitted_a.spv_path)
@@ -553,7 +553,7 @@ def run_remote_abba(
         raise RuntimeError(f"Memory safety guard failed on {host}: {res.stderr.strip()}")
     if res.returncode != 0:
         err = res.stderr.strip() or res.stdout.strip()
-        return AbbaResult(False, False, False, False, 1.0, 1.0, 0.0, None, None, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, est_mib, err)
+        return AbbaResult(False, False, False, False, 1.0, 1.0, 0.0, None, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, est_mib, err)
 
     data = json.loads(res.stdout.strip().splitlines()[-1])
     dev_name = str(data.get("device_name", ""))

@@ -97,11 +97,20 @@ def select_device_winner(
     rcpt_eval_kind = rcpt.get("eval_kind")
     if rcpt_eval_kind == "static":
         return None
-    if require_hardware and rcpt_eval_kind is not None and rcpt_eval_kind != "hardware":
-        return None
+    if require_hardware:
+        if rcpt_eval_kind != "hardware":
+            return None
+        rcpt_eval_source = rcpt.get("eval_source")
+        if not isinstance(rcpt_eval_source, str) or not rcpt_eval_source.strip():
+            return None
+        low_src = rcpt_eval_source.strip().lower()
+        if any(tok in low_src for tok in ("replay", "unit_test", "self_test", "mock", "stub", "fake", "dry_run")):
+            return None
+        if not rcpt_eval_source.startswith(("remote_ssh:", "hardware:")):
+            return None
 
     ma = rcpt.get("map_elites_abba")
-    rnd = rcpt.get("random_search_control") or {}
+    rnd = rcpt.get("random_search_control")
     if not isinstance(ma, dict) or not isinstance(rnd, dict):
         return None
     if rnd.get("completed") is not True:
@@ -129,12 +138,16 @@ def select_device_winner(
     if isinstance(e2e_kg, dict) and e2e_kg.get("genome_id") == winner.genome_id() and e2e_kg.get("passed") is False:
         return None
 
-    # Bind archive elite ID cleanly when archive regime contains matching verified entry
+    # Bind archive elite ID cleanly; require matching non-empty hardware-verified archive regime when require_hardware=True
+    regime_grid = archive.regimes.get(rk)
     arch_best = archive.best_entry(rk, feasible_only=True)
-    if arch_best is not None:
-        if arch_best.eval_kind == "static":
+    if require_hardware:
+        if not regime_grid or arch_best is None:
             return None
-        if require_hardware and arch_best.eval_kind != "hardware":
+        if arch_best.eval_kind != "hardware" or arch_best.genome.genome_id() != winner.genome_id():
+            return None
+    elif arch_best is not None:
+        if arch_best.eval_kind == "static":
             return None
         if arch_best.eval_kind in ("hardware", "replay") and arch_best.genome.genome_id() != winner.genome_id():
             return None
@@ -147,12 +160,19 @@ def select_device_winner(
     if ci_lo is None or ci_hi is None or ci_lo > ci_hi:
         return None
 
+    if require_hardware:
+        for bkey in ("evals_used", "budget", "candidates_sampled"):
+            if bkey in rnd:
+                bval = rnd[bkey]
+                if type(bval) is not int or bval <= 0:
+                    return None
+
     rnd_abba = rnd.get("abba_vs_baseline")
     if isinstance(rnd_abba, dict) and "speedup_pct" in rnd_abba:
         rnd_spd = _strict_finite_float(rnd_abba.get("speedup_pct"))
         if rnd_spd is None:
             return None
-    elif rnd_abba is None or rnd_abba == {}:
+    elif not require_hardware and (rnd_abba is None or rnd_abba == {}):
         rnd_spd = 0.0
     else:
         return None
@@ -965,83 +985,109 @@ def _patch_intel_ggml_vulkan_cpp(
             )
             src = _replace_exact(src, str(old_hk_clamp), new_hk_clamp, 1, "create_mm_pipelines BK=64 clamp anchor")
 
-    if needs_roll:
-        intel_roll_decl = (
-            "    const bool intel_roll_scalar_k = device->vendor_id == VK_VENDOR_ID_INTEL && "
-            "!device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled();"
+    quant_wins = [w[0] for k, w in winners.items() if k in ("mm_m_q4k", "mm_s_q4k")]
+    roll_quant = any(g.k_loop_unroll == 0 for g in quant_wins) if quant_wins else False
+    roll_f16 = (mm_m_f16[0].k_loop_unroll == 0) if mm_m_f16 is not None else roll_quant
+
+    intel_roll_decl = (
+        "    const bool intel_roll_scalar_k = device->vendor_id == VK_VENDOR_ID_INTEL && "
+        "!device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled();"
+    )
+    if intel_roll_decl in src:
+        _require_anchor(
+            src.count(intel_roll_decl) == 1
+            and "spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true" in src
+            and "spec.push_back(intel_roll_scalar_k ? 1u : 0u);  // constantID=14: APPLY_SLM_A_RESHAPE / ROLL_SCALAR_K" in src,
+            "Existing intel_roll_scalar_k decl missing ROLL_SCALAR_K spec wiring in ggml-vulkan.cpp",
         )
-        if intel_roll_decl in src:
-            _require_anchor(
-                src.count(intel_roll_decl) == 1
-                and "spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true" in src
-                and "ROLL_SCALAR_K" in src,
-                "Existing intel_roll_scalar_k decl missing ROLL_SCALAR_K spec wiring in ggml-vulkan.cpp",
-            )
-        else:
-            old_spec = (
-                "    auto const &ggml_vk_mul_mm_spec = [&device, agx_pad0_sp](std::vector<uint32_t> spec, bool aligned) {\n"
-                "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
-                "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
-                "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
-                "            spec.push_back(0u);  // constantID=12: SHMEM_STRIDE_PAD = 0\n"
-                "            spec.push_back(1u);  // constantID=13: APPLY_SLM_A_RESHAPE = true\n"
-                "        } else if (agx_pad0_sp) {\n"
-                "            spec.push_back(0u);\n"
-                "            spec.push_back(0u);\n"
-                "        }\n"
-                "        return spec;\n"
-                "    };\n"
-                "\n"
-                "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp](std::vector<uint32_t> spec, bool aligned, uint32_t type) {\n"
-                "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
-                "        spec.push_back(type);               // constantID=12: MmTypeA\n"
-                "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
-                "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
-                "            spec.push_back(0u);  // constantID=13: SHMEM_STRIDE_PAD = 0\n"
-                "            spec.push_back(1u);  // constantID=14: APPLY_SLM_A_RESHAPE = true\n"
-                "        } else if (agx_pad0_sp) {\n"
-                "            spec.push_back(0u);\n"
-                "            spec.push_back(0u);\n"
-                "        }\n"
-                "        return spec;\n"
-                "    };"
-            )
-            new_spec = (
-                f"{intel_roll_decl}\n\n"
-                "    auto const &ggml_vk_mul_mm_spec = [&device, agx_pad0_sp, intel_roll_scalar_k](std::vector<uint32_t> spec, bool aligned) {\n"
-                "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
-                "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
-                "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
-                "            spec.push_back(0u);  // constantID=12: SHMEM_STRIDE_PAD = 0\n"
-                "            spec.push_back(1u);  // constantID=13: APPLY_SLM_A_RESHAPE = true\n"
-                "        } else if (agx_pad0_sp) {\n"
-                "            spec.push_back(0u);\n"
-                "            spec.push_back(0u);\n"
+        if not roll_f16:
+            old_f16_roll = (
                 "        } else if (intel_roll_scalar_k) {\n"
                 "            if (spec.size() <= 14) spec.resize(15, 0u);\n"
                 "            spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true\n"
-                "        }\n"
-                "        return spec;\n"
-                "    };\n"
-                "\n"
-                "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp, intel_roll_scalar_k](std::vector<uint32_t> spec, bool aligned, uint32_t type) {\n"
-                "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
-                "        spec.push_back(type);               // constantID=12: MmTypeA\n"
-                "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
-                "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
-                "            spec.push_back(0u);  // constantID=13: SHMEM_STRIDE_PAD = 0\n"
-                "            spec.push_back(1u);  // constantID=14: APPLY_SLM_A_RESHAPE = true\n"
-                "        } else if (agx_pad0_sp) {\n"
-                "            spec.push_back(0u);\n"
-                "            spec.push_back(0u);\n"
+                "        }"
+            )
+            new_f16_roll = (
                 "        } else if (intel_roll_scalar_k) {\n"
                 "            if (spec.size() <= 14) spec.resize(15, 0u);\n"
-                "            spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true\n"
-                "        }\n"
-                "        return spec;\n"
-                "    };"
+                "            spec[14] = 0u;  // constantID=14: ROLL_SCALAR_K = false\n"
+                "        }"
             )
-            src = _replace_exact(src, old_spec, new_spec, 1, "ggml_vk_mul_mm_spec anchors in ggml-vulkan.cpp")
+            src = _replace_exact(src, old_f16_roll, new_f16_roll, 1, "ggml_vk_mul_mm_spec ROLL_SCALAR_K in ggml-vulkan.cpp")
+        if not roll_quant:
+            old_q_cap = "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp, intel_roll_scalar_k, mm_wide_p16]"
+            new_q_cap = "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp, mm_wide_p16]"
+            src = _replace_exact(src, old_q_cap, new_q_cap, 1, "ggml_vk_mul_mm_spec_quant capture in ggml-vulkan.cpp")
+            old_q_roll = "            spec.push_back(intel_roll_scalar_k ? 1u : 0u);  // constantID=14: APPLY_SLM_A_RESHAPE / ROLL_SCALAR_K"
+            new_q_roll = "            spec.push_back(0u);  // constantID=14: APPLY_SLM_A_RESHAPE / ROLL_SCALAR_K = false"
+            src = _replace_exact(src, old_q_roll, new_q_roll, 1, "ggml_vk_mul_mm_spec_quant ROLL_SCALAR_K in ggml-vulkan.cpp")
+    elif roll_f16 or roll_quant:
+        f16_val = "1u;  // constantID=14: ROLL_SCALAR_K = true" if roll_f16 else "0u;  // constantID=14: ROLL_SCALAR_K = false"
+        q_val = "1u;  // constantID=14: ROLL_SCALAR_K = true" if roll_quant else "0u;  // constantID=14: ROLL_SCALAR_K = false"
+        old_spec = (
+            "    auto const &ggml_vk_mul_mm_spec = [&device, agx_pad0_sp](std::vector<uint32_t> spec, bool aligned) {\n"
+            "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
+            "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
+            "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
+            "            spec.push_back(0u);  // constantID=12: SHMEM_STRIDE_PAD = 0\n"
+            "            spec.push_back(1u);  // constantID=13: APPLY_SLM_A_RESHAPE = true\n"
+            "        } else if (agx_pad0_sp) {\n"
+            "            spec.push_back(0u);\n"
+            "            spec.push_back(0u);\n"
+            "        }\n"
+            "        return spec;\n"
+            "    };\n"
+            "\n"
+            "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp](std::vector<uint32_t> spec, bool aligned, uint32_t type) {\n"
+            "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
+            "        spec.push_back(type);               // constantID=12: MmTypeA\n"
+            "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
+            "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
+            "            spec.push_back(0u);  // constantID=13: SHMEM_STRIDE_PAD = 0\n"
+            "            spec.push_back(1u);  // constantID=14: APPLY_SLM_A_RESHAPE = true\n"
+            "        } else if (agx_pad0_sp) {\n"
+            "            spec.push_back(0u);\n"
+            "            spec.push_back(0u);\n"
+            "        }\n"
+            "        return spec;\n"
+            "    };"
+        )
+        new_spec = (
+            f"{intel_roll_decl}\n\n"
+            "    auto const &ggml_vk_mul_mm_spec = [&device, agx_pad0_sp, intel_roll_scalar_k](std::vector<uint32_t> spec, bool aligned) {\n"
+            "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
+            "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
+            "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
+            "            spec.push_back(0u);  // constantID=12: SHMEM_STRIDE_PAD = 0\n"
+            "            spec.push_back(1u);  // constantID=13: APPLY_SLM_A_RESHAPE = true\n"
+            "        } else if (agx_pad0_sp) {\n"
+            "            spec.push_back(0u);\n"
+            "            spec.push_back(0u);\n"
+            "        } else if (intel_roll_scalar_k) {\n"
+            "            if (spec.size() <= 14) spec.resize(15, 0u);\n"
+            f"            spec[14] = {f16_val}\n"
+            "        }\n"
+            "        return spec;\n"
+            "    };\n"
+            "\n"
+            "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp, intel_roll_scalar_k](std::vector<uint32_t> spec, bool aligned, uint32_t type) {\n"
+            "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
+            "        spec.push_back(type);               // constantID=12: MmTypeA\n"
+            "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
+            "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
+            "            spec.push_back(0u);  // constantID=13: SHMEM_STRIDE_PAD = 0\n"
+            "            spec.push_back(1u);  // constantID=14: APPLY_SLM_A_RESHAPE = true\n"
+            "        } else if (agx_pad0_sp) {\n"
+            "            spec.push_back(0u);\n"
+            "            spec.push_back(0u);\n"
+            "        } else if (intel_roll_scalar_k) {\n"
+            "            if (spec.size() <= 14) spec.resize(15, 0u);\n"
+            f"            spec[14] = {q_val}\n"
+            "        }\n"
+            "        return spec;\n"
+            "    };"
+        )
+        src = _replace_exact(src, old_spec, new_spec, 1, "ggml_vk_mul_mm_spec anchors in ggml-vulkan.cpp")
 
     return src
 
@@ -1059,10 +1105,12 @@ def _subn_exact(
     return out
 
 
-def _select_intel_shader_mutations(
-    winners: Dict[str, Tuple[KernelGenome, float, float, str]],
+_INTEL_Q4K_SHADER_GUARD = "(defined(MULMAT_QUANT) || defined(DATA_A_Q4_K))"
+
+
+def _extract_intel_mut_group(
+    ordered: Sequence[Tuple[KernelGenome, float, float, str]],
 ) -> Tuple[Optional[Any], Optional[Any], bool, Optional[int]]:
-    ordered = [winners[k] for k in ("mm_m_q4k", "mm_s_q4k", "mm_m_f16") if k in winners]
     swz_a = next((w[0].swizzle_a for w in ordered if w[0].swizzle_a is not None and w[0].swizzle_a.b_bits > 0), None)
     swz_b = next((w[0].swizzle_b for w in ordered if w[0].swizzle_b is not None and w[0].swizzle_b.b_bits > 0), None)
     needs_roll_b_load = any(w[0].load_unroll == 0 for w in ordered)
@@ -1071,15 +1119,25 @@ def _select_intel_shader_mutations(
     return swz_a, swz_b, needs_roll_b_load, target_pad
 
 
+def _select_intel_shader_mutations(
+    winners: Dict[str, Tuple[KernelGenome, float, float, str]],
+) -> Tuple[
+    Tuple[Optional[Any], Optional[Any], bool, Optional[int]],
+    Tuple[Optional[Any], Optional[Any], bool, Optional[int]],
+]:
+    q4k_ordered = [winners[k] for k in ("mm_m_q4k", "mm_s_q4k") if k in winners]
+    f16_ordered = [winners["mm_m_f16"]] if "mm_m_f16" in winners else []
+    return _extract_intel_mut_group(q4k_ordered), _extract_intel_mut_group(f16_ordered)
+
+
 def _patch_mul_mm_funcs_intel(
     funcs_src: str,
     winners: Dict[str, Tuple[KernelGenome, float, float, str]],
 ) -> str:
-    swz_a, swz_b, _, _ = _select_intel_shader_mutations(winners)
+    (q4k_swz_a, q4k_swz_b, _, _), (f16_swz_a, f16_swz_b, _, _) = _select_intel_shader_mutations(winners)
     src = funcs_src
 
-    if swz_a is not None and swz_a.b_bits > 0:
-        swz_a_expr = swz_a.to_glsl_col_expr("m", "k_pair")
+    if q4k_swz_a is not None or f16_swz_a is not None:
         old_fn = (
             "uint a_shmem_index(uint m, uint k_pair) {\n"
             "    if (APPLY_SLM_A_RESHAPE) {\n"
@@ -1091,26 +1149,37 @@ def _patch_mul_mm_funcs_intel(
             "    return m * SHMEM_STRIDE + k_pair;\n"
             "}"
         )
-        new_fn = (
-            "uint a_shmem_index(uint m, uint k_pair) {\n"
-            "#ifndef COOPMAT\n"
-            f"    const uint skp = {swz_a_expr};\n"
-            "    return m * SHMEM_STRIDE + skp;\n"
-            "#else\n"
-            "    if (APPLY_SLM_A_RESHAPE) {\n"
-            "        const uint tile_width = TK / 2;\n"
-            "        return (k_pair / tile_width) * BM * tile_width\n"
-            "             + m * tile_width\n"
-            "             + k_pair % tile_width;\n"
-            "    }\n"
-            "    return m * SHMEM_STRIDE + k_pair;\n"
-            "#endif\n"
-            "}"
-        )
-        src = _replace_exact(src, old_fn, new_fn, 1, "a_shmem_index in mul_mm_funcs.glsl")
+        fn_lines = ["uint a_shmem_index(uint m, uint k_pair) {"]
+        first_branch = True
+        if q4k_swz_a is not None and q4k_swz_a.b_bits > 0:
+            fn_lines.extend([
+                f"#if !defined(COOPMAT) && {_INTEL_Q4K_SHADER_GUARD}",
+                f"    const uint skp = {q4k_swz_a.to_glsl_col_expr('m', 'k_pair')};",
+                "    return m * SHMEM_STRIDE + skp;",
+            ])
+            first_branch = False
+        if f16_swz_a is not None and f16_swz_a.b_bits > 0:
+            directive = "#if" if first_branch else "#elif"
+            fn_lines.extend([
+                f"{directive} !defined(COOPMAT) && defined(DATA_A_F16)",
+                f"    const uint skp = {f16_swz_a.to_glsl_col_expr('m', 'k_pair')};",
+                "    return m * SHMEM_STRIDE + skp;",
+            ])
+        fn_lines.extend([
+            "#else",
+            "    if (APPLY_SLM_A_RESHAPE) {",
+            "        const uint tile_width = TK / 2;",
+            "        return (k_pair / tile_width) * BM * tile_width",
+            "             + m * tile_width",
+            "             + k_pair % tile_width;",
+            "    }",
+            "    return m * SHMEM_STRIDE + k_pair;",
+            "#endif",
+            "}",
+        ])
+        src = _replace_exact(src, old_fn, "\n".join(fn_lines), 1, "a_shmem_index in mul_mm_funcs.glsl")
 
-    if swz_b is not None and swz_b.b_bits > 0:
-        swz_b_expr = swz_b.to_glsl_col_expr("n", "k_pair")
+    if q4k_swz_b is not None or f16_swz_b is not None:
         old_sb = (
             "void store_b(uint n, uint k_pair, FLOAT_TYPEV2 value) {\n"
             "#ifdef COOPMAT_B_ROW_MAJOR\n"
@@ -1122,20 +1191,30 @@ def _patch_mul_mm_funcs_intel(
             "#endif\n"
             "}"
         )
-        new_sb = (
-            "void store_b(uint n, uint k_pair, FLOAT_TYPEV2 value) {\n"
-            "#ifdef COOPMAT_B_ROW_MAJOR\n"
-            "    const uint k = k_pair * 2;\n"
-            "    buf_b_rm[k * B_RM_STRIDE + n] = value.x;\n"
-            "    buf_b_rm[(k + 1) * B_RM_STRIDE + n] = value.y;\n"
-            "#elif !defined(COOPMAT)\n"
-            f"    buf_b[n * SHMEM_STRIDE + {swz_b_expr}] = value;\n"
-            "#else\n"
-            "    buf_b[n * SHMEM_STRIDE + k_pair] = value;\n"
-            "#endif\n"
-            "}"
-        )
-        src = _replace_exact(src, old_sb, new_sb, 1, "store_b in mul_mm_funcs.glsl")
+        sb_lines = [
+            "void store_b(uint n, uint k_pair, FLOAT_TYPEV2 value) {",
+            "#ifdef COOPMAT_B_ROW_MAJOR",
+            "    const uint k = k_pair * 2;",
+            "    buf_b_rm[k * B_RM_STRIDE + n] = value.x;",
+            "    buf_b_rm[(k + 1) * B_RM_STRIDE + n] = value.y;",
+        ]
+        if q4k_swz_b is not None and q4k_swz_b.b_bits > 0:
+            sb_lines.extend([
+                f"#elif !defined(COOPMAT) && {_INTEL_Q4K_SHADER_GUARD}",
+                f"    buf_b[n * SHMEM_STRIDE + {q4k_swz_b.to_glsl_col_expr('n', 'k_pair')}] = value;",
+            ])
+        if f16_swz_b is not None and f16_swz_b.b_bits > 0:
+            sb_lines.extend([
+                "#elif !defined(COOPMAT) && defined(DATA_A_F16)",
+                f"    buf_b[n * SHMEM_STRIDE + {f16_swz_b.to_glsl_col_expr('n', 'k_pair')}] = value;",
+            ])
+        sb_lines.extend([
+            "#else",
+            "    buf_b[n * SHMEM_STRIDE + k_pair] = value;",
+            "#endif",
+            "}",
+        ])
+        src = _replace_exact(src, old_sb, "\n".join(sb_lines), 1, "store_b in mul_mm_funcs.glsl")
 
     return src
 
@@ -1145,7 +1224,9 @@ def _patch_mul_mm_comp_intel(
     winners: Dict[str, Tuple[KernelGenome, float, float, str]],
 ) -> str:
     needs_roll = any(w[0].k_loop_unroll == 0 for w in winners.values())
-    swz_a, swz_b, needs_roll_b_load, target_pad = _select_intel_shader_mutations(winners)
+    (q4k_swz_a, q4k_swz_b, q4k_roll_b_load, q4k_pad), (f16_swz_a, f16_swz_b, f16_roll_b_load, f16_pad) = (
+        _select_intel_shader_mutations(winners)
+    )
 
     src = mm_src
     roll_decl = "layout(constant_id = 14) const bool ROLL_SCALAR_K = false;"
@@ -1218,76 +1299,136 @@ def _patch_mul_mm_comp_intel(
             _require_anchor(old_loop in src, "Cannot locate scalar inner K loop in mul_mm.comp")
             src = src.replace(old_loop, new_loop, 1)
 
-    if target_pad is not None and target_pad != 1:
+    has_q4k_pad = q4k_pad is not None and q4k_pad != 1
+    has_f16_pad = f16_pad is not None and f16_pad != 1
+    if has_q4k_pad or has_f16_pad:
         old_pad = "#else\nconst uint SHMEM_STRIDE_PAD = 1;\nconst bool APPLY_SLM_A_RESHAPE = false;"
-        new_pad = f"#else\nconst uint SHMEM_STRIDE_PAD = {int(target_pad)}u;\nconst bool APPLY_SLM_A_RESHAPE = false;"
-        src = _replace_exact(src, old_pad, new_pad, 1, "scalar SHMEM_STRIDE_PAD in mul_mm.comp")
+        pad_lines = ["#else"]
+        first_p = True
+        if has_q4k_pad:
+            pad_lines.extend([
+                f"#if {_INTEL_Q4K_SHADER_GUARD}",
+                f"const uint SHMEM_STRIDE_PAD = {int(q4k_pad)}u;",
+            ])
+            first_p = False
+        if has_f16_pad:
+            directive = "#if" if first_p else "#elif"
+            pad_lines.extend([
+                f"{directive} defined(DATA_A_F16)",
+                f"const uint SHMEM_STRIDE_PAD = {int(f16_pad)}u;",
+            ])
+        pad_lines.extend([
+            "#else",
+            "const uint SHMEM_STRIDE_PAD = 1;",
+            "#endif",
+            "const bool APPLY_SLM_A_RESHAPE = false;",
+        ])
+        src = _replace_exact(src, old_pad, "\n".join(pad_lines), 1, "scalar SHMEM_STRIDE_PAD in mul_mm.comp")
 
-    if swz_b is not None and swz_b.b_bits > 0:
+    if f16_swz_b is not None and f16_swz_b.b_bits > 0:
         b_row = "(warp_c * WN + wsic * WSUBN + tiwc * TN + cc)"
-        col_b_0 = swz_b.to_glsl_col_expr(b_row, "(2u * i)")
-        col_b_1 = swz_b.to_glsl_col_expr(b_row, "(2u * i + 1u)")
+        col_b_0 = f16_swz_b.to_glsl_col_expr(b_row, "(2u * i)")
+        col_b_1 = f16_swz_b.to_glsl_col_expr(b_row, "(2u * i + 1u)")
         pat_sc_b_fp = re.compile(
-            r"^([ \t]*)cache_b\.xy = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ 2 \* i\s*\];\n"
-            r"\1cache_b\.zw = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ 2 \* i \+ 1\];",
+            r"^([ \t]*)#if defined\(DATA_A_F32\) \|\| defined\(DATA_A_F16\)\n"
+            r"([ \t]*)cache_b\.xy = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ 2 \* i\s*\];\n"
+            r"\2cache_b\.zw = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ 2 \* i \+ 1\];",
             re.MULTILINE,
         )
         src = _subn_exact(
             pat_sc_b_fp,
             lambda m: (
-                f"{m.group(1)}cache_b.xy = buf_b[{b_row} * SHMEM_STRIDE + {col_b_0}];\n"
-                f"{m.group(1)}cache_b.zw = buf_b[{b_row} * SHMEM_STRIDE + {col_b_1}];"
+                f"{m.group(1)}#if defined(DATA_A_F32)\n"
+                f"{m.group(2)}cache_b.xy = buf_b[{b_row} * SHMEM_STRIDE + 2 * i    ];\n"
+                f"{m.group(2)}cache_b.zw = buf_b[{b_row} * SHMEM_STRIDE + 2 * i + 1];\n"
+                f"{m.group(1)}#elif defined(DATA_A_F16)\n"
+                f"{m.group(2)}cache_b.xy = buf_b[{b_row} * SHMEM_STRIDE + {col_b_0}];\n"
+                f"{m.group(2)}cache_b.zw = buf_b[{b_row} * SHMEM_STRIDE + {col_b_1}];"
             ),
             src,
             2,
-            "scalar FP cache_b load (both ROLL_SCALAR_K branches) in mul_mm.comp",
+            "scalar F16 cache_b load (both ROLL_SCALAR_K branches) in mul_mm.comp",
         )
-        col_expr = swz_b.to_glsl_col_expr(b_row, "i")
+
+    if q4k_swz_b is not None and q4k_swz_b.b_bits > 0:
+        b_row = "(warp_c * WN + wsic * WSUBN + tiwc * TN + cc)"
+        col_expr = q4k_swz_b.to_glsl_col_expr(b_row, "i")
         pat_sc_b = re.compile(
-            r"^([ \t]*)cache_b = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ i\];",
+            r"^([ \t]*)#else\n"
+            r"([ \t]*)cache_b = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ i\];\n"
+            r"\1#endif",
             re.MULTILINE,
         )
         src = _subn_exact(
             pat_sc_b,
-            lambda m: f"{m.group(1)}cache_b = buf_b[{b_row} * SHMEM_STRIDE + {col_expr}];",
+            lambda m: (
+                f"{m.group(1)}#elif {_INTEL_Q4K_SHADER_GUARD}\n"
+                f"{m.group(2)}cache_b = buf_b[{b_row} * SHMEM_STRIDE + {col_expr}];\n"
+                f"{m.group(1)}#else\n"
+                f"{m.group(2)}cache_b = buf_b[{b_row} * SHMEM_STRIDE + i];\n"
+                f"{m.group(1)}#endif"
+            ),
             src,
             2,
             "scalar quant cache_b load (both ROLL_SCALAR_K branches) in mul_mm.comp",
         )
 
-    if swz_a is not None and swz_a.b_bits > 0:
+    if f16_swz_a is not None and f16_swz_a.b_bits > 0:
         a_row = "(warp_r * WM + wsir * WSUBM + tiwr * TM + j)"
-        col_a_0 = swz_a.to_glsl_col_expr(a_row, "(2u * i)")
-        col_a_1 = swz_a.to_glsl_col_expr(a_row, "(2u * i + 1u)")
+        col_a_0 = f16_swz_a.to_glsl_col_expr(a_row, "(2u * i)")
+        col_a_1 = f16_swz_a.to_glsl_col_expr(a_row, "(2u * i + 1u)")
         pat_sc_a_fp = re.compile(
-            r"^([ \t]*)cache_a\[wsir \* TM \+ j\]\.xy = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ 2 \* i\s*\];\n"
-            r"\1cache_a\[wsir \* TM \+ j\]\.zw = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ 2 \* i \+ 1\];",
+            r"^([ \t]*)#if defined\(DATA_A_F32\) \|\| defined\(DATA_A_F16\)\n"
+            r"([ \t]*)cache_a\[wsir \* TM \+ j\]\.xy = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ 2 \* i\s*\];\n"
+            r"\2cache_a\[wsir \* TM \+ j\]\.zw = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ 2 \* i \+ 1\];",
             re.MULTILINE,
         )
         src = _subn_exact(
             pat_sc_a_fp,
             lambda m: (
-                f"{m.group(1)}cache_a[wsir * TM + j].xy = buf_a[{a_row} * SHMEM_STRIDE + {col_a_0}];\n"
-                f"{m.group(1)}cache_a[wsir * TM + j].zw = buf_a[{a_row} * SHMEM_STRIDE + {col_a_1}];"
+                f"{m.group(1)}#if defined(DATA_A_F32)\n"
+                f"{m.group(2)}cache_a[wsir * TM + j].xy = buf_a[{a_row} * SHMEM_STRIDE + 2 * i    ];\n"
+                f"{m.group(2)}cache_a[wsir * TM + j].zw = buf_a[{a_row} * SHMEM_STRIDE + 2 * i + 1];\n"
+                f"{m.group(1)}#elif defined(DATA_A_F16)\n"
+                f"{m.group(2)}cache_a[wsir * TM + j].xy = buf_a[{a_row} * SHMEM_STRIDE + {col_a_0}];\n"
+                f"{m.group(2)}cache_a[wsir * TM + j].zw = buf_a[{a_row} * SHMEM_STRIDE + {col_a_1}];"
             ),
             src,
             2,
-            "scalar FP cache_a load (both ROLL_SCALAR_K branches) in mul_mm.comp",
+            "scalar F16 cache_a load (both ROLL_SCALAR_K branches) in mul_mm.comp",
         )
-        col_expr = swz_a.to_glsl_col_expr(a_row, "i")
+
+    if q4k_swz_a is not None and q4k_swz_a.b_bits > 0:
+        a_row = "(warp_r * WM + wsir * WSUBM + tiwr * TM + j)"
+        col_expr = q4k_swz_a.to_glsl_col_expr(a_row, "i")
         pat_sc_a = re.compile(
-            r"^([ \t]*)cache_a\[wsir \* TM \+ j\] = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ i\];",
+            r"^([ \t]*)#else\n"
+            r"([ \t]*)cache_a\[wsir \* TM \+ j\] = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ i\];\n"
+            r"\1#endif",
             re.MULTILINE,
         )
         src = _subn_exact(
             pat_sc_a,
-            lambda m: f"{m.group(1)}cache_a[wsir * TM + j] = buf_a[{a_row} * SHMEM_STRIDE + {col_expr}];",
+            lambda m: (
+                f"{m.group(1)}#elif {_INTEL_Q4K_SHADER_GUARD}\n"
+                f"{m.group(2)}cache_a[wsir * TM + j] = buf_a[{a_row} * SHMEM_STRIDE + {col_expr}];\n"
+                f"{m.group(1)}#else\n"
+                f"{m.group(2)}cache_a[wsir * TM + j] = buf_a[{a_row} * SHMEM_STRIDE + i];\n"
+                f"{m.group(1)}#endif"
+            ),
             src,
             2,
             "scalar quant cache_a load (both ROLL_SCALAR_K branches) in mul_mm.comp",
         )
 
-    if needs_roll_b_load:
+    if q4k_roll_b_load or f16_roll_b_load:
+        if q4k_roll_b_load and f16_roll_b_load:
+            roll_b_cond = f"!defined(COOPMAT) && ({_INTEL_Q4K_SHADER_GUARD} || defined(DATA_A_F16))"
+        elif q4k_roll_b_load:
+            roll_b_cond = f"!defined(COOPMAT) && {_INTEL_Q4K_SHADER_GUARD}"
+        else:
+            roll_b_cond = "!defined(COOPMAT) && defined(DATA_A_F16)"
+
         old_b_id = (
             "        if (gl_LocalInvocationID.x < required_work_items) {\n"
             "            [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
@@ -1295,10 +1436,10 @@ def _patch_mul_mm_comp_intel(
         )
         new_b_id = (
             "        if (gl_LocalInvocationID.x < required_work_items) {\n"
-            "#ifdef COOPMAT\n"
-            "            [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
-            "#else\n"
+            f"#if {roll_b_cond}\n"
             "            [[dont_unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
+            "#else\n"
+            "            [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
             "#endif\n"
             "                if (loadc_b + l < _ne1) {"
         )
@@ -1311,10 +1452,10 @@ def _patch_mul_mm_comp_intel(
         )
         new_b_dense = (
             "#else\n"
-            "#ifdef COOPMAT\n"
-            "        [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
-            "#else\n"
+            f"#if {roll_b_cond}\n"
             "        [[dont_unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
+            "#else\n"
+            "        [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {\n"
             "#endif\n"
             "            if (loadc_b + l < BN) {"
         )

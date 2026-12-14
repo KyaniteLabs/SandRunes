@@ -978,7 +978,6 @@ ggml_vulkan: pipeline stats for matmul_quant_f32_f16acc_aligned_1:
         import hashlib
         import shutil
         import subprocess
-        from unittest import mock
         from tools.sandrune.evolve.export_patch import (
             _patch_intel_ggml_vulkan_cpp,
             _patch_mul_mat_vecq_comp,
@@ -1243,15 +1242,311 @@ ggml_vulkan: pipeline stats for matmul_quant_f32_f16acc_aligned_1:
                 self.assertTrue(em_before.spirv_valid and em_after.spirv_valid)
                 self.assertNotEqual(em_before.spv_sha256, em_after.spv_sha256)
 
-                # P1-4: Corrupt cached .spv on disk while in-memory cache is warm -> fails closed without compiler,
-                # or invalidates and recompiles cleanly with compiler
+                # P1-4: Corrupt cached .spv on disk -> MUST fail closed with ERR_CORRUPT_CACHED_SPIRV
+                # even when glslc is available (never silently recompile and return proved),
+                # and unlink the corrupt artifact so a subsequent clean call can rebuild.
+                from tools.sandrune.evolve.glsl_emitter import _SPIRV_VAL_CACHE
                 em_after.spv_path.write_bytes(b"\x03\x02\x23\x07\x00\x00\x00\x00")
-                with mock.patch("tools.sandrune.evolve.glsl_emitter.find_glslc", return_value=None):
-                    em_corrupt = emit_and_compile(toy_g, intel, out_dir=Path(td) / "c1", include_dir=inc_dir)
-                    self.assertFalse(em_corrupt.spirv_valid)
+                em_corrupt = emit_and_compile(toy_g, intel, out_dir=Path(td) / "c1", include_dir=inc_dir)
+                self.assertFalse(em_corrupt.spirv_valid)
+                self.assertIn("ERR_CORRUPT_CACHED_SPIRV", em_corrupt.validation_msg)
+                self.assertFalse(em_corrupt.spv_path.exists())
+
                 em_rebuilt = emit_and_compile(toy_g, intel, out_dir=Path(td) / "c1", include_dir=inc_dir)
                 self.assertTrue(em_rebuilt.spirv_valid)
                 self.assertEqual(hashlib.sha256(em_rebuilt.spv_path.read_bytes()).hexdigest(), em_after.spv_sha256)
+
+                # SHA-256 mismatch with valid SPIR-V bytes from another build also fails closed
+                em_rebuilt.spv_path.write_bytes(em_before.spv_path.read_bytes())
+                em_sha_bad = emit_and_compile(toy_g, intel, out_dir=Path(td) / "c1", include_dir=inc_dir)
+                self.assertFalse(em_sha_bad.spirv_valid)
+                self.assertIn("ERR_CORRUPT_CACHED_SPIRV", em_sha_bad.validation_msg)
+                self.assertFalse(em_sha_bad.spv_path.exists())
+
+                # Cold in-memory cache + invalid header on disk fails closed
+                em_rebuilt2 = emit_and_compile(toy_g, intel, out_dir=Path(td) / "c1", include_dir=inc_dir)
+                self.assertTrue(em_rebuilt2.spirv_valid)
+                _SPIRV_VAL_CACHE.clear()
+                em_rebuilt2.spv_path.write_bytes(b"\x03\x02\x23\x07\x00\x00\x00\x00")
+                em_cold_hdr = emit_and_compile(toy_g, intel, out_dir=Path(td) / "c1", include_dir=inc_dir)
+                self.assertFalse(em_cold_hdr.spirv_valid)
+                self.assertIn("ERR_CORRUPT_CACHED_SPIRV", em_cold_hdr.validation_msg)
+
+                # Cold in-memory cache + valid magic header (>=20B) but invalid SPIR-V body fails spirv-val closed
+                _SPIRV_VAL_CACHE.clear()
+                em_rebuilt2.spv_path.write_bytes(b"\x03\x02\x23\x07\x00\x00\x01\x00" + b"\x00" * 24)
+                em_cold_val = emit_and_compile(toy_g, intel, out_dir=Path(td) / "c1", include_dir=inc_dir)
+                self.assertFalse(em_cold_val.spirv_valid)
+                self.assertIn("ERR_CORRUPT_CACHED_SPIRV", em_cold_val.validation_msg)
+
+    def test_astra_pass2_p1_regressions(self) -> None:
+        import json
+        import shutil
+        import subprocess
+        from tools.sandrune.evolve.export_patch import (
+            _patch_intel_ggml_vulkan_cpp,
+            _patch_mul_mm_comp_intel,
+            _patch_mul_mm_funcs_intel,
+            export_intel_gen9_patch,
+            select_intel_gen9_winner,
+        )
+        from tools.sandrune.evolve.glsl_emitter import (
+            SHADERS_DIR,
+            _build_mul_mm_defines,
+            find_glslc,
+            find_spirv_val,
+        )
+        from tools.sandrune.evolve.hardware_eval import (
+            parse_abba_result_json,
+            parse_eval_result_json,
+            run_remote_abba,
+            run_remote_eval,
+        )
+
+        repo_root = Path(__file__).resolve().parents[3]
+        tur = get_device_profile("nvidia_turing")
+        intel = get_device_profile("intel_uhd_gen9")
+
+        # P1-5: vk_runner.cpp serializes shmem_bytes, local_mem_bytes, binary_size via opt_u32_json(has_*, ...),
+        # and hardware_eval preserves None on missing/over-cap counters.
+        vk_src = (repo_root / "tools" / "sandrune" / "evolve" / "vk_runner.cpp").read_text(encoding="utf-8")
+        for tok in (
+            "has_shmem_bytes",
+            "has_local_mem_bytes",
+            "has_binary_size",
+            "opt_u32_json(pipe_a.has_shmem_bytes, pipe_a.shmem_bytes)",
+            "opt_u32_json(pipe_a.has_local_mem_bytes, pipe_a.local_mem_bytes)",
+            "opt_u32_json(pipe_a.has_binary_size, pipe_a.binary_size)",
+            "opt_u32_json(pipe_b.has_shmem_bytes, pipe_b.shmem_bytes)",
+        ):
+            self.assertIn(tok, vk_src)
+
+        gxx = shutil.which("g++")
+        if gxx is not None:
+            with tempfile.TemporaryDirectory() as td:
+                # Extract BuiltPipeline struct and verify default-constructed JSON emits null for unavailable counters
+                s_idx = vk_src.index("struct BuiltPipeline {")
+                e_idx = vk_src.index("};", s_idx) + 2
+                bp_struct = vk_src[s_idx:e_idx].replace("VkShaderModule", "void*").replace("VkPipelineLayout", "void*").replace("VkPipeline", "void*").replace("VkDescriptorSetLayout", "void*")
+                probe_cpp = Path(td) / "probe_bp.cpp"
+                probe_bin = Path(td) / "probe_bp"
+                probe_cpp.write_text(
+                    "#include <cstdint>\n#include <iostream>\n#include <string>\n"
+                    + bp_struct
+                    + "\nint main() {\n"
+                    "  BuiltPipeline pipe_a;\n"
+                    "  auto opt_u32_json = [](bool present, uint64_t val) -> std::string { return present ? std::to_string(val) : \"null\"; };\n"
+                    "  std::cout << \"{\\\"shmem_bytes\\\":\" << opt_u32_json(pipe_a.has_shmem_bytes, pipe_a.shmem_bytes)\n"
+                    "            << \",\\\"local_mem_bytes\\\":\" << opt_u32_json(pipe_a.has_local_mem_bytes, pipe_a.local_mem_bytes)\n"
+                    "            << \",\\\"binary_size\\\":\" << opt_u32_json(pipe_a.has_binary_size, pipe_a.binary_size) << \"}\\n\";\n"
+                    "  return 0;\n}\n",
+                    encoding="utf-8",
+                )
+                comp = subprocess.run([gxx, "-std=c++17", str(probe_cpp), "-o", str(probe_bin)], capture_output=True, text=True, check=False)
+                self.assertEqual(comp.returncode, 0, comp.stderr)
+                run_p = subprocess.run([str(probe_bin)], capture_output=True, text=True, check=True)
+                bp_json = json.loads(run_p.stdout.strip())
+                self.assertIsNone(bp_json["shmem_bytes"])
+                self.assertIsNone(bp_json["local_mem_bytes"])
+                self.assertIsNone(bp_json["binary_size"])
+
+        ev_null = parse_eval_result_json(
+            {
+                "parity_ok": True, "nmse": 0.0, "max_abs": 0.0, "max_rel": 0.0, "nan_inf": 0,
+                "shmem_bytes": None, "local_mem_bytes": None, "binary_size": None,
+                "median_us": 100.0, "gflops": 100.0, "samples_us": [100.0],
+            },
+            est_mib=10.0,
+        )
+        self.assertIsNone(ev_null.shmem_bytes)
+        self.assertIsNone(ev_null.local_mem_bytes)
+        self.assertIsNone(ev_null.binary_size)
+        ab_null = parse_abba_result_json(
+            {
+                "ab_parity_ok": True, "max_ab_diff": 0.0, "speedup_pct": 10.0,
+                "samples_a_us": [110.0], "samples_b_us": [100.0],
+                "a": {"parity_ok": True, "nmse": 0.0, "shmem_bytes": None, "median_us": 110.0, "gflops": 90.0},
+                "b": {"parity_ok": True, "nmse": 0.0, "shmem_bytes": None, "median_us": 100.0, "gflops": 100.0},
+            },
+            est_mib=10.0,
+        )
+        self.assertIsNone(ab_null.a_shmem_bytes)
+        self.assertIsNone(ab_null.b_shmem_bytes)
+
+        g_big = baseline_genome(tur, "mul_mm_cm1", "f16", 4096, 512, 14336)
+        em_stub = emit_and_compile(replace(baseline_genome(tur, "mul_mat_vecq", "q8_0", 4096, 1, 14336), k_unroll=2))
+        over_ev = run_remote_eval(g_big, em_stub, 4096, 512, 14336, max_vram_mib=10.0)
+        self.assertIsNone(over_ev.shmem_bytes)
+        self.assertIsNone(over_ev.local_mem_bytes)
+        self.assertIsNone(over_ev.binary_size)
+        over_ab = run_remote_abba(g_big, em_stub, g_big, em_stub, 4096, 512, 14336, max_vram_mib=10.0)
+        self.assertIsNone(over_ab.a_shmem_bytes)
+        self.assertIsNone(over_ab.b_shmem_bytes)
+
+        # P1-7: require_hardware=True fails closed on missing eval_kind, empty regime, replay eval_source, or fake random_search_control
+        rk_i = regime_key("intel_uhd_gen9", "mul_mm_scalar", "q4_K", 4096, 64, 4096)
+        win_q4k = KernelGenome(
+            op="mul_mm_scalar", quant_type="q4_K", device_profile="intel_uhd_gen9",
+            block_size=256, warp_size=32, bm=64, bn=64, bk=32,
+            wm=16, wn=32, wmiter=1, tm=4, tn=2, tk=1,
+            shmem_pad=0, b_row_major=0, stage_alias_buf_a=0,
+            f16acc=1, aligned=1, k_loop_unroll=1, load_unroll=0,
+            swizzle_a=CuTeSwizzle(3, 0, 1, 6, 4),
+            swizzle_b=CuTeSwizzle(3, 0, 1, 6, 4),
+            origin="gf2_seed",
+        )
+
+        def _valid_hw_arch() -> ConstrainedMapElitesArchive:
+            a = ConstrainedMapElitesArchive()
+            a.insert(rk_i, ArchiveEntry(win_q4k, True, "hardware", 240.0, 8000.0, 240.0, 88, 4096, None, 1e-6, 0.75, (2, 1, 2), 310.0))
+            a.abba_receipts[rk_i] = {
+                "eval_kind": "hardware",
+                "eval_source": "remote_ssh:gpu-worker:gpu0",
+                "map_elites_best": {"genome": win_q4k.to_dict(), "gflops": 240.0},
+                "map_elites_abba": {
+                    "ok": True, "a_parity_ok": True, "b_parity_ok": True, "ab_parity_ok": True,
+                    "speedup_pct": 25.0, "ci95_low_pct": 24.0, "ci95_high_pct": 26.0,
+                },
+                "random_search_control": {
+                    "completed": True,
+                    "evals_used": 16,
+                    "abba_vs_baseline": {"speedup_pct": 5.0},
+                },
+            }
+            return a
+
+        self.assertIsNotNone(select_intel_gen9_winner(_valid_hw_arch(), "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
+
+        # (a) missing or non-hardware eval_kind
+        a_no_kind = _valid_hw_arch()
+        del a_no_kind.abba_receipts[rk_i]["eval_kind"]
+        self.assertIsNone(select_intel_gen9_winner(a_no_kind, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
+        a_rep_kind = _valid_hw_arch()
+        a_rep_kind.abba_receipts[rk_i]["eval_kind"] = "replay"
+        self.assertIsNone(select_intel_gen9_winner(a_rep_kind, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
+
+        # (b) missing or empty archive regime entry
+        a_no_reg = _valid_hw_arch()
+        a_no_reg.regimes.clear()
+        self.assertIsNone(select_intel_gen9_winner(a_no_reg, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
+        a_empty_reg = _valid_hw_arch()
+        a_empty_reg.regimes[rk_i] = {}
+        self.assertIsNone(select_intel_gen9_winner(a_empty_reg, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
+
+        # (c) replay or missing eval_source
+        for bad_src in ("unit_test_replay", "self_test_replay", "replay", "hardware:unit_test_replay", "", None):
+            a_bad_src = _valid_hw_arch()
+            if bad_src is None:
+                a_bad_src.abba_receipts[rk_i].pop("eval_source", None)
+            else:
+                a_bad_src.abba_receipts[rk_i]["eval_source"] = bad_src
+            self.assertIsNone(select_intel_gen9_winner(a_bad_src, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
+
+        # (d) fake random_search_control without measured speedup or with invalid budget
+        for bad_rnd in (
+            {"completed": True},
+            {"completed": True, "abba_vs_baseline": {}},
+            {"completed": True, "abba_vs_baseline": None},
+            {"completed": True, "evals_used": 16},
+            {"completed": True, "evals_used": 0, "abba_vs_baseline": {"speedup_pct": 5.0}},
+            {"completed": True, "budget": False, "abba_vs_baseline": {"speedup_pct": 5.0}},
+        ):
+            a_bad_rnd = _valid_hw_arch()
+            a_bad_rnd.abba_receipts[rk_i]["random_search_control"] = bad_rnd
+            self.assertIsNone(select_intel_gen9_winner(a_bad_rnd, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
+
+        # P1-8: Q4_K shader mutations are strictly guarded so F16 glslc -E is 100% unchanged,
+        # AND k_loop_unroll=1 is honored in Intel host C++.
+        win_f16_unrolled = replace(
+            baseline_genome(intel, "mul_mm_scalar", "f16", 4096, 64, 4096),
+            block_size=256, warp_size=32, bm=128, bn=64, bk=32,
+            wm=16, wn=64, wmiter=1, tm=4, tn=4, k_loop_unroll=1, load_unroll=1, shmem_pad=1,
+            origin="seeded",
+        )
+        live_cpp = (repo_root / "ggml" / "src" / "ggml-vulkan" / "ggml-vulkan.cpp").read_text(encoding="utf-8")
+        patched_cpp_unrolled = _patch_intel_ggml_vulkan_cpp(
+            live_cpp,
+            {"mm_m_q4k": (win_q4k, 25.0, 5.0, rk_i), "mm_m_f16": (win_f16_unrolled, 20.0, 5.0, regime_key("intel_uhd_gen9", "mul_mm_scalar", "f16", 4096, 64, 4096))},
+        )
+        self.assertIn("spec[14] = 0u;  // constantID=14: ROLL_SCALAR_K = false", patched_cpp_unrolled)
+        self.assertIn("spec.push_back(0u);  // constantID=14: APPLY_SLM_A_RESHAPE / ROLL_SCALAR_K = false", patched_cpp_unrolled)
+        self.assertNotIn("spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true", patched_cpp_unrolled)
+        self.assertNotIn("intel_roll_scalar_k ? 1u : 0u", patched_cpp_unrolled)
+
+        win_q4k_rolled = replace(win_q4k, k_loop_unroll=0)
+        patched_cpp_mixed = _patch_intel_ggml_vulkan_cpp(
+            live_cpp,
+            {"mm_m_q4k": (win_q4k_rolled, 25.0, 5.0, rk_i), "mm_m_f16": (win_f16_unrolled, 20.0, 5.0, regime_key("intel_uhd_gen9", "mul_mm_scalar", "f16", 4096, 64, 4096))},
+        )
+        self.assertIn("spec[14] = 0u;  // constantID=14: ROLL_SCALAR_K = false", patched_cpp_mixed)
+        self.assertIn("spec.push_back(intel_roll_scalar_k ? 1u : 0u);", patched_cpp_mixed)
+
+        # Also check export_intel_gen9_patch end-to-end with require_hardware=True
+        arch_hw = _valid_hw_arch()
+        with tempfile.TemporaryDirectory() as td:
+            ap = Path(td) / "hw_arch.json"
+            pp = Path(td) / "hw_intel.patch"
+            arch_hw.save(ap)
+            export_intel_gen9_patch(archive_path=ap, out_patch=pp, require_hardware=True)
+            ptxt = pp.read_text(encoding="utf-8")
+            self.assertIn("spec[14] = 0u;  // constantID=14: ROLL_SCALAR_K = false", ptxt)
+            self.assertIn("spec.push_back(0u);  // constantID=14: APPLY_SLM_A_RESHAPE / ROLL_SCALAR_K = false", ptxt)
+            chk = subprocess.run(["git", "apply", "--check", str(pp)], cwd=str(repo_root), capture_output=True, text=True, check=False)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+
+            glslc_bin = find_glslc()
+            sval_bin = find_spirv_val(glslc_bin)
+            if glslc_bin is not None:
+                sh_dir = Path(td) / "sh_p1_8"
+                shutil.copytree(SHADERS_DIR, sh_dir)
+                wmap = {"mm_m_q4k": (win_q4k, 25.0, 5.0, rk_i)}
+                (sh_dir / "mul_mm.comp").write_text(
+                    _patch_mul_mm_comp_intel((SHADERS_DIR / "mul_mm.comp").read_text(encoding="utf-8"), wmap),
+                    encoding="utf-8",
+                )
+                (sh_dir / "mul_mm_funcs.glsl").write_text(
+                    _patch_mul_mm_funcs_intel((SHADERS_DIR / "mul_mm_funcs.glsl").read_text(encoding="utf-8"), wmap),
+                    encoding="utf-8",
+                )
+                f16_defs, _ = _build_mul_mm_defines(win_f16_unrolled, intel)
+                f16_flags = [f"-D{d}" for d in f16_defs]
+
+                def _pp_norm(inc: Path) -> list[str]:
+                    res = subprocess.run(
+                        [glslc_bin, "-E", "-fshader-stage=compute", "--target-env=vulkan1.2", "-I", str(inc), *f16_flags, str(inc / "mul_mm.comp")],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    return [ln for ln in res.stdout.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+
+                orig_f16_pp = _pp_norm(SHADERS_DIR)
+                patched_f16_pp = _pp_norm(sh_dir)
+                self.assertEqual(orig_f16_pp, patched_f16_pp)
+                patched_f16_txt = "\n".join(patched_f16_pp)
+                self.assertNotIn("^", patched_f16_txt)
+                self.assertIn("const uint SHMEM_STRIDE_PAD = 1;", patched_f16_txt)
+                self.assertEqual(patched_f16_txt.count("[[dont_unroll]] for (uint l = 0;"), 0)
+
+                q4k_defs, _ = _build_mul_mm_defines(win_q4k, intel)
+                q4k_flags = [f"-D{d}" for d in q4k_defs]
+                q4k_pp = subprocess.run(
+                    [glslc_bin, "-E", "-fshader-stage=compute", "--target-env=vulkan1.2", "-I", str(sh_dir), *q4k_flags, str(sh_dir / "mul_mm.comp")],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(q4k_pp.returncode, 0, q4k_pp.stderr)
+                self.assertIn("const uint SHMEM_STRIDE_PAD = 0u;", q4k_pp.stdout)
+                self.assertIn("[[dont_unroll]] for (uint l = 0;", q4k_pp.stdout)
+                self.assertIn("^", q4k_pp.stdout)
+
+                if sval_bin is not None:
+                    f16_spv = Path(td) / "f16_unmodified.spv"
+                    c_f16 = subprocess.run(
+                        [glslc_bin, "-fshader-stage=compute", "--target-env=vulkan1.2", "-O", "-I", str(sh_dir), *f16_flags, str(sh_dir / "mul_mm.comp"), "-o", str(f16_spv)],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(c_f16.returncode, 0, c_f16.stderr)
+                    v_f16 = subprocess.run([sval_bin, "--target-env", "vulkan1.2", str(f16_spv)], capture_output=True, text=True, check=False)
+                    self.assertEqual(v_f16.returncode, 0, v_f16.stderr)
 
 
 if __name__ == "__main__":

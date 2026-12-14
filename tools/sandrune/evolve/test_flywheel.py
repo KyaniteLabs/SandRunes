@@ -961,6 +961,57 @@ class TestFlywheelController(unittest.TestCase):
             self.assertEqual(arch_rep.abba_receipts[rk_i]["eval_kind"], "replay")
             self.assertIsNone(select_intel_gen9_winner(arch_rep, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
             self.assertIsNotNone(select_intel_gen9_winner(arch_rep, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=False))
+
+            # Astra Pass 2 P1-5: stack_bytes=None and shmem_bytes=None are preserved in ArchiveEntry (never coerced to 0)
+            db_null = flywheel.build_bootstrap_evolution_db(sealed_i, seed=cfg_ok.seed)
+            arch_null = flywheel.ConstrainedMapElitesArchive()
+            rep_null, _, _, _ = flywheel.run_flywheel_generation(
+                generation=0, candidates=[cand_i], profile=prof_i, db=db_null, archive=arch_null,
+                diagnosis=diag_i, config=cfg_ok, base_genome=base_i,
+                evaluator=lambda *_a: _make_meas(diag_i, reg_count=84, stack_bytes=None, shmem_bytes=None),  # type: ignore[arg-type]
+                out_dir=spv_dir,
+            )
+            self.assertEqual(rep_null.admitted_count, 1)
+            best_null = arch_null.best_entry(rk_i)
+            self.assertIsNotNone(best_null)
+            self.assertIsNone(best_null.stack_bytes)  # type: ignore[union-attr]
+            self.assertIsNone(best_null.shmem_bytes)  # type: ignore[union-attr]
+            null_arch_path = Path(td) / "null_counters_arch.json"
+            arch_null.save(null_arch_path)
+            arch_null_rt = flywheel.ConstrainedMapElitesArchive.load(null_arch_path)
+            best_null_rt = arch_null_rt.best_entry(rk_i)
+            self.assertIsNotNone(best_null_rt)
+            self.assertIsNone(best_null_rt.stack_bytes)  # type: ignore[union-attr]
+            self.assertIsNone(best_null_rt.shmem_bytes)  # type: ignore[union-attr]
+
+            # Astra Pass 2 P1-4: Corrupt cached .spv on disk fails closed in run_flywheel_generation with ERR_CORRUPT_CACHED_SPIRV
+            em_live = glsl_emitter.emit_and_compile(cand_i.genome, profile=prof_i, out_dir=spv_dir)
+            self.assertTrue(em_live.spirv_valid)
+            em_live.spv_path.write_bytes(b"\x03\x02\x23\x07\x00\x00\x00\x00")
+            db_cor = flywheel.build_bootstrap_evolution_db(sealed_i, seed=cfg_ok.seed)
+            arch_cor = flywheel.ConstrainedMapElitesArchive()
+            rep_cor, _, _, _ = flywheel.run_flywheel_generation(
+                generation=0, candidates=[cand_i], profile=prof_i, db=db_cor, archive=arch_cor,
+                diagnosis=diag_i, config=cfg_ok, base_genome=base_i,
+                evaluator=fail_if_called, out_dir=spv_dir,
+            )
+            self.assertEqual(rep_cor.evaluated_count, 0)
+            self.assertEqual(rep_cor.formal_rejected_count, 1)
+            self.assertTrue(any("ERR_CORRUPT_CACHED_SPIRV" in r for r in rep_cor.outcomes[0].reasons), rep_cor.outcomes[0].reasons)
+
+            # Astra Pass 2 P1-7: require_hardware=True rejects incomplete/forged receipts on flywheel archive
+            hw_meas = _make_meas(diag_i, reg_count=84, stack_bytes=None, eval_source="remote_ssh:gpu-worker:gpu0")
+            db_hw = flywheel.build_bootstrap_evolution_db(sealed_i, seed=cfg_ok.seed)
+            arch_hw = flywheel.ConstrainedMapElitesArchive()
+            rep_hw, _, _, _ = flywheel.run_flywheel_generation(
+                generation=0, candidates=[cand_i], profile=prof_i, db=db_hw, archive=arch_hw,
+                diagnosis=diag_i, config=cfg_ok, base_genome=base_i,
+                evaluator=lambda *_a: hw_meas, out_dir=spv_dir,
+            )
+            self.assertEqual(rep_hw.admitted_count, 1)
+            self.assertIsNotNone(select_intel_gen9_winner(arch_hw, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
+            arch_hw.abba_receipts[rk_i]["random_search_control"] = {"completed": True}
+            self.assertIsNone(select_intel_gen9_winner(arch_hw, "mul_mm_scalar", "q4_K", 4096, 64, 4096, require_hardware=True))
             _ = cert_checker
 
 

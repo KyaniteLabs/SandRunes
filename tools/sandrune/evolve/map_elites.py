@@ -56,8 +56,8 @@ class ArchiveEntry:
     median_us: float
     gflops: float
     reg_count: int
-    shmem_bytes: int
-    stack_bytes: int
+    shmem_bytes: Optional[int]
+    stack_bytes: Optional[int]
     nmse: float
     occupancy: float
     bd: Tuple[int, int, int]  # (occ_bin, shmem_bin, layout_class)
@@ -90,8 +90,8 @@ class ArchiveEntry:
             median_us=float(d["median_us"]),
             gflops=float(d["gflops"]),
             reg_count=int(d["reg_count"]),
-            shmem_bytes=int(d["shmem_bytes"]),
-            stack_bytes=int(d["stack_bytes"]),
+            shmem_bytes=None if d.get("shmem_bytes") is None else int(d["shmem_bytes"]),
+            stack_bytes=None if d.get("stack_bytes") is None else int(d["stack_bytes"]),
             nmse=float(d["nmse"]),
             occupancy=float(d["occupancy"]),
             bd=tuple(int(x) for x in d["bd"]),  # type: ignore[arg-type]
@@ -138,7 +138,9 @@ class ConstrainedMapElitesArchive:
             return cand.fitness > cur.fitness
         if cand.reg_count != cur.reg_count:
             return cand.reg_count < cur.reg_count
-        return cand.shmem_bytes < cur.shmem_bytes
+        if cand.shmem_bytes is not None and cur.shmem_bytes is not None:
+            return cand.shmem_bytes < cur.shmem_bytes
+        return cand.shmem_bytes is not None
 
     def insert(self, rkey: str, entry: ArchiveEntry) -> bool:
         grid = self.regimes.setdefault(rkey, {})
@@ -511,8 +513,9 @@ def run_evolution_campaign(
         # Real SM occupancy from measured register count!
         from .device_profiles import compute_occupancy
 
-        real_occ = compute_occupancy(profile, g.block_size, res.reg_count or v.est_vgprs, res.shmem_bytes, g.warp_size)
-        bd = (occupancy_bin(real_occ.occupancy), shmem_bin(res.shmem_bytes), g.layout_class_bin())
+        eff_shmem = res.shmem_bytes if res.shmem_bytes is not None else v.shmem_bytes
+        real_occ = compute_occupancy(profile, g.block_size, res.reg_count or v.est_vgprs, eff_shmem, g.warp_size)
+        bd = (occupancy_bin(real_occ.occupancy), shmem_bin(eff_shmem), g.layout_class_bin())
         ent = ArchiveEntry(
             genome=g,
             feasible=feasible,
@@ -522,7 +525,7 @@ def run_evolution_campaign(
             gflops=res.gflops,
             reg_count=res.reg_count or 0,
             shmem_bytes=res.shmem_bytes,
-            stack_bytes=res.stack_bytes or 0,
+            stack_bytes=res.stack_bytes,
             nmse=res.nmse,
             occupancy=real_occ.occupancy,
             bd=bd,

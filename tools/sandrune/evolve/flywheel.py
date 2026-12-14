@@ -382,8 +382,8 @@ class AbbaMeasurement:
     ab_parity_ok: bool
     spills: Optional[int]
     reg_count: Optional[int]
-    shmem_bytes: int
-    stack_bytes: Optional[int] = 0
+    shmem_bytes: Optional[int]
+    stack_bytes: Optional[int] = None
     nmse: float = 0.0
     max_abs: float = 0.0
     gflops: float = 0.0
@@ -434,7 +434,8 @@ def validate_abba_measurement(meas: AbbaMeasurement) -> AbbaMeasurement:
         _strict_non_bool_int(meas.spills, "measurement.spills", min_val=0)
     if meas.reg_count is not None:
         _strict_non_bool_int(meas.reg_count, "measurement.reg_count", min_val=0)
-    _strict_non_bool_int(meas.shmem_bytes, "measurement.shmem_bytes", min_val=0)
+    if meas.shmem_bytes is not None:
+        _strict_non_bool_int(meas.shmem_bytes, "measurement.shmem_bytes", min_val=0)
     if meas.stack_bytes is not None:
         _strict_non_bool_int(meas.stack_bytes, "measurement.stack_bytes", min_val=0)
     _strict_non_bool_float(meas.nmse, "measurement.nmse", min_val=0.0)
@@ -2014,7 +2015,10 @@ def run_flywheel_generation(
             stat_sc = fg.prefilter.static_score if fg.prefilter is not None else 1.0
             eff_gflops = meas.gflops if meas.gflops > 0.0 else (diagnosis.flops / (meas.candidate_us * 1e3))
             arch_genome = replace(cand.genome, device_profile=arch_dev)
-            bd = (occupancy_bin(occ_val), shmem_bin(meas.shmem_bytes), arch_genome.layout_class_bin())
+            bd_shmem = meas.shmem_bytes if meas.shmem_bytes is not None else (
+                fg.prefilter.shmem_bytes if fg.prefilter is not None else 0
+            )
+            bd = (occupancy_bin(occ_val), shmem_bin(bd_shmem), arch_genome.layout_class_bin())
             entry = ArchiveEntry(
                 genome=arch_genome,
                 feasible=True,
@@ -2024,7 +2028,7 @@ def run_flywheel_generation(
                 gflops=eff_gflops,
                 reg_count=meas.reg_count,
                 shmem_bytes=meas.shmem_bytes,
-                stack_bytes=meas.stack_bytes or 0,
+                stack_bytes=meas.stack_bytes,
                 nmse=meas.nmse,
                 occupancy=occ_val,
                 bd=bd,
