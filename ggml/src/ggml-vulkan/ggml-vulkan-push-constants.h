@@ -73,6 +73,16 @@ struct vk_mat_vec_push_constants {
     uint32_t broadcast3;
 };
 
+struct vk_mat_vec_fused_push_constants {
+    uint32_t ncols;
+    uint32_t nrows0;
+    uint32_t nrows1;
+    uint32_t nrows2;
+    uint32_t max_nrows;
+    uint32_t flags;
+};
+static_assert(sizeof(vk_mat_vec_fused_push_constants) <= 128);
+
 struct vk_mat_vec_p021_push_constants {
     uint32_t ncols_x;
     uint32_t nrows_x;
