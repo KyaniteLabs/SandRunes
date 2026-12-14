@@ -1,5 +1,7 @@
 """Sandrune-Evolve: GF(2) linear memory-layout & constrained MAP-Elites auto-kernel engine."""
 
+import importlib
+
 from .bootstrap import (
     PROBE_VERSION,
     PROFILE_VERSION,
@@ -53,6 +55,39 @@ from .unified_gate import (
     compute_sol_score,
 )
 
+_AUTO_TUNE_EXPORTS = frozenset({
+    "AUTOTUNE_RECEIPT_VERSION",
+    "ABBACandidateSweep",
+    "ABBAEvaluationResult",
+    "ABBARegimeResult",
+    "ABBARegimeSample",
+    "ChipDiagnosis",
+    "GateRecommendation",
+    "KernelFinding",
+    "ProfRecord",
+    "TuningHypothesis",
+    "build_adreno830_mobile_replay",
+    "build_rabbit_r1_mobile_replay",
+    "build_steamdeck_rdna2_replay",
+    "diagnose_unseen_chip",
+    "evaluate_abba_sweep",
+    "load_autotune_receipt",
+    "parse_prof_records",
+    "run_unseen_chip_autotune",
+    "save_autotune_receipt",
+    "verify_autotune_receipt",
+})
+
+
+def __getattr__(name: str):
+    if name in _AUTO_TUNE_EXPORTS:
+        mod = importlib.import_module(".auto_tune", __name__)
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "PROBE_VERSION",
     "PROFILE_VERSION",
@@ -96,4 +131,24 @@ __all__ = [
     "is_falsified_on_device",
     "mutate",
     "sample_random_genome",
+    "AUTOTUNE_RECEIPT_VERSION",
+    "ABBACandidateSweep",
+    "ABBAEvaluationResult",
+    "ABBARegimeResult",
+    "ABBARegimeSample",
+    "ChipDiagnosis",
+    "GateRecommendation",
+    "KernelFinding",
+    "ProfRecord",
+    "TuningHypothesis",
+    "build_adreno830_mobile_replay",
+    "build_rabbit_r1_mobile_replay",
+    "build_steamdeck_rdna2_replay",
+    "diagnose_unseen_chip",
+    "evaluate_abba_sweep",
+    "load_autotune_receipt",
+    "parse_prof_records",
+    "run_unseen_chip_autotune",
+    "save_autotune_receipt",
+    "verify_autotune_receipt",
 ]
