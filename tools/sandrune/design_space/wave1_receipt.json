@@ -1,0 +1,1203 @@
+{
+  "schema_version": "sandrunes.design_space.v1",
+  "track": "Track B.2 (PR #17 Prep)",
+  "base_commit": "4cfab37e366ede5cf4eb512f21b112bf3019fa92",
+  "execution_mode": "cpu_only_pure_python_stdlib",
+  "verdict_counts": {
+    "PASS": 0,
+    "MIXED": 4,
+    "KILL": 0
+  },
+  "prototypes": {
+    "wave1_125_dependent_rounding": {
+      "prototype_id": "wave1_125_dependent_rounding",
+      "axis": "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY",
+      "pre_registered_bar": {
+        "conservation_invariant": "100% blocks satisfy |sum(q) - sum(x)| <= scale and pair |du| <= 1 ulp",
+        "pass_bar": "Beat BOTH RTN and ISR by >= 5.0% on isotropic probe MSE, smooth probe MSE, AND mean cosine error",
+        "mixed_bar": "100% conservation + beat BOTH RTN and ISR by >= 5.0% on smooth/low-freq probe MSE"
+      },
+      "runs": [
+        {
+          "regime": "Regime_A_raw_heavy_tailed_outlier",
+          "rotated_fwht": false,
+          "bits": 2,
+          "dim": 64,
+          "n_vectors": 48,
+          "n_probes_per_suite": 24,
+          "paired_block_seed_base": 325001,
+          "paired_block_seed_count": 48,
+          "mean_scale": 5.44852222,
+          "isotropic_probe_dot_mse": {
+            "RTN": 0.15894529,
+            "ISR": 1.66719553,
+            "PDR": 1.78171542
+          },
+          "smooth_probe_dot_mse": {
+            "RTN": 0.45885068,
+            "ISR": 1.53913368,
+            "PDR": 1.39712519
+          },
+          "mean_cosine_error": {
+            "RTN": 0.01729149,
+            "ISR": 0.14898487,
+            "PDR": 0.16142195
+          },
+          "mean_abs_group_sum_error": {
+            "RTN": 21.61344101,
+            "ISR": 8.40684892,
+            "PDR": 2.25244285
+          },
+          "pairwise_error_covariance": {
+            "isr_pair_cov": 0.00947421,
+            "pdr_pair_cov": -0.15443131
+          },
+          "pdr_conserved_count": 48,
+          "pdr_conservation_rate": "48/48",
+          "pdr_pair_ulp_bounded_rate": "48/48",
+          "pdr_iso_mse_gain_vs_rtn_pct": -1020.961,
+          "pdr_iso_mse_gain_vs_isr_pct": -6.869,
+          "pdr_smooth_mse_gain_vs_rtn_pct": -204.484,
+          "pdr_smooth_mse_gain_vs_isr_pct": 9.227,
+          "pdr_cos_err_gain_vs_rtn_pct": -833.534,
+          "pdr_cos_err_gain_vs_isr_pct": -8.348,
+          "verdict": "KILL"
+        },
+        {
+          "regime": "Regime_B_fwht_rotated",
+          "rotated_fwht": true,
+          "bits": 2,
+          "dim": 64,
+          "n_vectors": 48,
+          "n_probes_per_suite": 24,
+          "paired_block_seed_base": 325001,
+          "paired_block_seed_count": 48,
+          "mean_scale": 1.51296885,
+          "isotropic_probe_dot_mse": {
+            "RTN": 0.12467417,
+            "ISR": 0.32658255,
+            "PDR": 0.38147967
+          },
+          "smooth_probe_dot_mse": {
+            "RTN": 0.12227271,
+            "ISR": 0.34282279,
+            "PDR": 0.40989851
+          },
+          "mean_cosine_error": {
+            "RTN": 0.00315586,
+            "ISR": 0.03992244,
+            "PDR": 0.04427082
+          },
+          "mean_abs_group_sum_error": {
+            "RTN": 2.17966845,
+            "ISR": 3.45884284,
+            "PDR": 0.45749651
+          },
+          "pairwise_error_covariance": {
+            "isr_pair_cov": 0.00156675,
+            "pdr_pair_cov": -0.08502349
+          },
+          "pdr_conserved_count": 48,
+          "pdr_conservation_rate": "48/48",
+          "pdr_pair_ulp_bounded_rate": "48/48",
+          "pdr_iso_mse_gain_vs_rtn_pct": -205.981,
+          "pdr_iso_mse_gain_vs_isr_pct": -16.81,
+          "pdr_smooth_mse_gain_vs_rtn_pct": -235.233,
+          "pdr_smooth_mse_gain_vs_isr_pct": -19.566,
+          "pdr_cos_err_gain_vs_rtn_pct": -1302.814,
+          "pdr_cos_err_gain_vs_isr_pct": -10.892,
+          "verdict": "KILL"
+        },
+        {
+          "regime": "Regime_A_raw_heavy_tailed_outlier",
+          "rotated_fwht": false,
+          "bits": 3,
+          "dim": 64,
+          "n_vectors": 48,
+          "n_probes_per_suite": 24,
+          "paired_block_seed_base": 425001,
+          "paired_block_seed_count": 48,
+          "mean_scale": 2.34041487,
+          "isotropic_probe_dot_mse": {
+            "RTN": 0.1637293,
+            "ISR": 0.72105361,
+            "PDR": 0.75653853
+          },
+          "smooth_probe_dot_mse": {
+            "RTN": 0.72023542,
+            "ISR": 0.72715407,
+            "PDR": 0.49514222
+          },
+          "mean_cosine_error": {
+            "RTN": 0.02083526,
+            "ISR": 0.07754323,
+            "PDR": 0.07736243
+          },
+          "mean_abs_group_sum_error": {
+            "RTN": 24.06712555,
+            "ISR": 5.69092239,
+            "PDR": 0.80946261
+          },
+          "pairwise_error_covariance": {
+            "isr_pair_cov": 0.01352493,
+            "pdr_pair_cov": -0.12141718
+          },
+          "pdr_conserved_count": 48,
+          "pdr_conservation_rate": "48/48",
+          "pdr_pair_ulp_bounded_rate": "48/48",
+          "pdr_iso_mse_gain_vs_rtn_pct": -362.067,
+          "pdr_iso_mse_gain_vs_isr_pct": -4.921,
+          "pdr_smooth_mse_gain_vs_rtn_pct": 31.253,
+          "pdr_smooth_mse_gain_vs_isr_pct": 31.907,
+          "pdr_cos_err_gain_vs_rtn_pct": -271.305,
+          "pdr_cos_err_gain_vs_isr_pct": 0.233,
+          "verdict": "MIXED"
+        },
+        {
+          "regime": "Regime_B_fwht_rotated",
+          "rotated_fwht": true,
+          "bits": 3,
+          "dim": 64,
+          "n_vectors": 48,
+          "n_probes_per_suite": 24,
+          "paired_block_seed_base": 425001,
+          "paired_block_seed_count": 48,
+          "mean_scale": 0.62908791,
+          "isotropic_probe_dot_mse": {
+            "RTN": 0.04341994,
+            "ISR": 0.0788274,
+            "PDR": 0.08141198
+          },
+          "smooth_probe_dot_mse": {
+            "RTN": 0.04588791,
+            "ISR": 0.07525107,
+            "PDR": 0.07638809
+          },
+          "mean_cosine_error": {
+            "RTN": 0.00519557,
+            "ISR": 0.00928812,
+            "PDR": 0.0097191
+          },
+          "mean_abs_group_sum_error": {
+            "RTN": 2.21587026,
+            "ISR": 1.87956691,
+            "PDR": 0.21514238
+          },
+          "pairwise_error_covariance": {
+            "isr_pair_cov": 0.00078661,
+            "pdr_pair_cov": -0.05700845
+          },
+          "pdr_conserved_count": 48,
+          "pdr_conservation_rate": "48/48",
+          "pdr_pair_ulp_bounded_rate": "48/48",
+          "pdr_iso_mse_gain_vs_rtn_pct": -87.499,
+          "pdr_iso_mse_gain_vs_isr_pct": -3.279,
+          "pdr_smooth_mse_gain_vs_rtn_pct": -66.467,
+          "pdr_smooth_mse_gain_vs_isr_pct": -1.511,
+          "pdr_cos_err_gain_vs_rtn_pct": -87.065,
+          "pdr_cos_err_gain_vs_isr_pct": -4.64,
+          "verdict": "KILL"
+        }
+      ],
+      "overall_verdict": "MIXED",
+      "summary": "Overall MIXED across 4 paired runs (dim=64, n_vectors=48, PASS=[], MIXED=['Regime_A_raw_heavy_tailed_outlier@3b'], KILL=['Regime_A_raw_heavy_tailed_outlier@2b', 'Regime_B_fwht_rotated@2b', 'Regime_B_fwht_rotated@3b']): sum conserved 192/192 blocks, negative pair covariance in 4/4 runs; best smooth gain=Regime_A_raw_heavy_tailed_outlier@3b (+31.25% vs RTN, +31.91% vs ISR), worst iso gain=Regime_A_raw_heavy_tailed_outlier@2b (-1020.96% vs RTN), best cosine gain=Regime_B_fwht_rotated@3b (-87.06% vs RTN)."
+    },
+    "wave1_325_stability_cert": {
+      "prototype_id": "wave1_325_stability_cert",
+      "axis": "AXIS_2_LINEAR_RNN_GDN_AND_LOOP_STABILITY",
+      "pre_registered_bar": {
+        "gdn_schur": "Exact ||G||_2 = |g|*max(1, |1-beta|) <= 1+tol certification (sufficient |g|<=1, beta in [0,2], plus damped beta>2 regimes) and blow-up detection",
+        "kloop_crouzeix": "0 Crouzeix upper-bound violations using certified w_upper(Phi); separate asymptotic stability (rho<1), Crouzeix power-boundedness (w_upper<=1 => ||Phi^T||_2 <= 1+sqrt(2)), and norm contraction (||Phi||_2<=1)"
+      },
+      "surfaces": [
+        {
+          "surface": "GDN_DECAY",
+          "theorem": "#325 Schur Contraction Certificate",
+          "dim": 8,
+          "contraction_envelope_verified": "15/15",
+          "blowup_boundary_detected": "17/17",
+          "rows": [
+            {
+              "g": 0.5,
+              "beta": 0.5,
+              "spectral_norm": 0.5,
+              "spectral_radius": 0.5,
+              "numerical_radius_lower": 0.5,
+              "numerical_radius_upper": 0.5,
+              "analytic_norm": 0.5,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.5,
+              "beta": 1.0,
+              "spectral_norm": 0.5,
+              "spectral_radius": 0.5,
+              "numerical_radius_lower": 0.5,
+              "numerical_radius_upper": 0.5,
+              "analytic_norm": 0.5,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.5,
+              "beta": 1.5,
+              "spectral_norm": 0.5,
+              "spectral_radius": 0.5,
+              "numerical_radius_lower": 0.5,
+              "numerical_radius_upper": 0.5,
+              "analytic_norm": 0.5,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.5,
+              "beta": 2.0,
+              "spectral_norm": 0.5,
+              "spectral_radius": 0.5,
+              "numerical_radius_lower": 0.5,
+              "numerical_radius_upper": 0.5,
+              "analytic_norm": 0.5,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.5,
+              "beta": 2.2,
+              "spectral_norm": 0.6,
+              "spectral_radius": 0.6,
+              "numerical_radius_lower": 0.6,
+              "numerical_radius_upper": 0.6,
+              "analytic_norm": 0.6,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.5,
+              "beta": 2.5,
+              "spectral_norm": 0.75,
+              "spectral_radius": 0.75,
+              "numerical_radius_lower": 0.75,
+              "numerical_radius_upper": 0.75,
+              "analytic_norm": 0.75,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.5,
+              "beta": 3.0,
+              "spectral_norm": 1.0,
+              "spectral_radius": 1.0,
+              "numerical_radius_lower": 1.0,
+              "numerical_radius_upper": 1.0,
+              "analytic_norm": 1.0,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.5,
+              "beta": 3.2,
+              "spectral_norm": 1.1,
+              "spectral_radius": 1.1,
+              "numerical_radius_lower": 1.1,
+              "numerical_radius_upper": 1.1,
+              "analytic_norm": 1.1,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 0.95,
+              "beta": 0.5,
+              "spectral_norm": 0.95,
+              "spectral_radius": 0.95,
+              "numerical_radius_lower": 0.95,
+              "numerical_radius_upper": 0.95,
+              "analytic_norm": 0.95,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.95,
+              "beta": 1.0,
+              "spectral_norm": 0.95,
+              "spectral_radius": 0.95,
+              "numerical_radius_lower": 0.95,
+              "numerical_radius_upper": 0.95,
+              "analytic_norm": 0.95,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.95,
+              "beta": 1.5,
+              "spectral_norm": 0.95,
+              "spectral_radius": 0.95,
+              "numerical_radius_lower": 0.95,
+              "numerical_radius_upper": 0.95,
+              "analytic_norm": 0.95,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.95,
+              "beta": 2.0,
+              "spectral_norm": 0.95,
+              "spectral_radius": 0.95,
+              "numerical_radius_lower": 0.95,
+              "numerical_radius_upper": 0.95,
+              "analytic_norm": 0.95,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 0.95,
+              "beta": 2.2,
+              "spectral_norm": 1.14,
+              "spectral_radius": 1.14,
+              "numerical_radius_lower": 1.14,
+              "numerical_radius_upper": 1.14,
+              "analytic_norm": 1.14,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 0.95,
+              "beta": 2.5,
+              "spectral_norm": 1.425,
+              "spectral_radius": 1.425,
+              "numerical_radius_lower": 1.425,
+              "numerical_radius_upper": 1.425,
+              "analytic_norm": 1.425,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 0.95,
+              "beta": 3.0,
+              "spectral_norm": 1.9,
+              "spectral_radius": 1.9,
+              "numerical_radius_lower": 1.9,
+              "numerical_radius_upper": 1.9,
+              "analytic_norm": 1.9,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 0.95,
+              "beta": 3.2,
+              "spectral_norm": 2.09,
+              "spectral_radius": 2.09,
+              "numerical_radius_lower": 2.09,
+              "numerical_radius_upper": 2.09,
+              "analytic_norm": 2.09,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.0,
+              "beta": 0.5,
+              "spectral_norm": 1.0,
+              "spectral_radius": 1.0,
+              "numerical_radius_lower": 1.0,
+              "numerical_radius_upper": 1.0,
+              "analytic_norm": 1.0,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 1.0,
+              "beta": 1.0,
+              "spectral_norm": 1.0,
+              "spectral_radius": 1.0,
+              "numerical_radius_lower": 1.0,
+              "numerical_radius_upper": 1.0,
+              "analytic_norm": 1.0,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 1.0,
+              "beta": 1.5,
+              "spectral_norm": 1.0,
+              "spectral_radius": 1.0,
+              "numerical_radius_lower": 1.0,
+              "numerical_radius_upper": 1.0,
+              "analytic_norm": 1.0,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 1.0,
+              "beta": 2.0,
+              "spectral_norm": 1.0,
+              "spectral_radius": 1.0,
+              "numerical_radius_lower": 1.0,
+              "numerical_radius_upper": 1.0,
+              "analytic_norm": 1.0,
+              "expected_contractive": true,
+              "contractive": true,
+              "verdict": "PASS"
+            },
+            {
+              "g": 1.0,
+              "beta": 2.2,
+              "spectral_norm": 1.2,
+              "spectral_radius": 1.2,
+              "numerical_radius_lower": 1.2,
+              "numerical_radius_upper": 1.2,
+              "analytic_norm": 1.2,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.0,
+              "beta": 2.5,
+              "spectral_norm": 1.5,
+              "spectral_radius": 1.5,
+              "numerical_radius_lower": 1.5,
+              "numerical_radius_upper": 1.5,
+              "analytic_norm": 1.5,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.0,
+              "beta": 3.0,
+              "spectral_norm": 2.0,
+              "spectral_radius": 2.0,
+              "numerical_radius_lower": 2.0,
+              "numerical_radius_upper": 2.0,
+              "analytic_norm": 2.0,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.0,
+              "beta": 3.2,
+              "spectral_norm": 2.2,
+              "spectral_radius": 2.2,
+              "numerical_radius_lower": 2.2,
+              "numerical_radius_upper": 2.2,
+              "analytic_norm": 2.2,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 0.5,
+              "spectral_norm": 1.05,
+              "spectral_radius": 1.05,
+              "numerical_radius_lower": 1.05,
+              "numerical_radius_upper": 1.05,
+              "analytic_norm": 1.05,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 1.0,
+              "spectral_norm": 1.05,
+              "spectral_radius": 1.05,
+              "numerical_radius_lower": 1.05,
+              "numerical_radius_upper": 1.05,
+              "analytic_norm": 1.05,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 1.5,
+              "spectral_norm": 1.05,
+              "spectral_radius": 1.05,
+              "numerical_radius_lower": 1.05,
+              "numerical_radius_upper": 1.05,
+              "analytic_norm": 1.05,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 2.0,
+              "spectral_norm": 1.05,
+              "spectral_radius": 1.05,
+              "numerical_radius_lower": 1.05,
+              "numerical_radius_upper": 1.05,
+              "analytic_norm": 1.05,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 2.2,
+              "spectral_norm": 1.26,
+              "spectral_radius": 1.26,
+              "numerical_radius_lower": 1.26,
+              "numerical_radius_upper": 1.26,
+              "analytic_norm": 1.26,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 2.5,
+              "spectral_norm": 1.575,
+              "spectral_radius": 1.575,
+              "numerical_radius_lower": 1.575,
+              "numerical_radius_upper": 1.575,
+              "analytic_norm": 1.575,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 3.0,
+              "spectral_norm": 2.1,
+              "spectral_radius": 2.1,
+              "numerical_radius_lower": 2.1,
+              "numerical_radius_upper": 2.1,
+              "analytic_norm": 2.1,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            },
+            {
+              "g": 1.05,
+              "beta": 3.2,
+              "spectral_norm": 2.31,
+              "spectral_radius": 2.31,
+              "numerical_radius_lower": 2.31,
+              "numerical_radius_upper": 2.31,
+              "analytic_norm": 2.31,
+              "expected_contractive": false,
+              "contractive": false,
+              "verdict": "KILL"
+            }
+          ],
+          "verdict": "PASS"
+        },
+        {
+          "surface": "KLOOP_CROUZEIX",
+          "theorem": "Crouzeix W(A) .kloop T-Pass Stability Diagnostic",
+          "crouzeix_constant": 2.41421356,
+          "total_trajectories": 20,
+          "crouzeix_bound_violations": 0,
+          "regimes": [
+            {
+              "regime": "non_normal_shear_unprotected",
+              "gamma": 0.35,
+              "shear": 2.6,
+              "alpha": 0.6,
+              "W_A_lower": 2.45344419,
+              "W_A_upper": 2.45381791,
+              "W_Phi_lower": 2.05206651,
+              "W_Phi_upper": 2.0523791,
+              "rho_Phi": 0.79,
+              "norm_Phi_T1": 2.21394855,
+              "is_asymptotically_stable": true,
+              "is_crouzeix_power_bounded": false,
+              "is_norm_contractive": false,
+              "first_amplification_gt1_T": 1,
+              "peak_empirical_norm": 100.415064,
+              "trajectory": [
+                {
+                  "T": 1,
+                  "empirical_norm": 2.213949,
+                  "crouzeix_upper_bound": 4.954881,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 2,
+                  "empirical_norm": 4.77049,
+                  "crouzeix_upper_bound": 10.169295,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 4,
+                  "empirical_norm": 18.12799,
+                  "crouzeix_upper_bound": 42.835715,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 8,
+                  "empirical_norm": 69.586975,
+                  "crouzeix_upper_bound": 760.039827,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 16,
+                  "empirical_norm": 100.415064,
+                  "crouzeix_upper_bound": 239274.829545,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                }
+              ],
+              "verdict": "KILL"
+            },
+            {
+              "regime": "non_normal_moderate_step",
+              "gamma": 0.35,
+              "shear": 2.6,
+              "alpha": 0.2,
+              "W_A_lower": 2.45344419,
+              "W_A_upper": 2.45381791,
+              "W_Phi_lower": 1.35068884,
+              "W_Phi_upper": 1.35089458,
+              "rho_Phi": 0.93,
+              "norm_Phi_T1": 1.37467302,
+              "is_asymptotically_stable": true,
+              "is_crouzeix_power_bounded": false,
+              "is_norm_contractive": false,
+              "first_amplification_gt1_T": 1,
+              "peak_empirical_norm": 35.1623,
+              "trajectory": [
+                {
+                  "T": 1,
+                  "empirical_norm": 1.374673,
+                  "crouzeix_upper_bound": 3.261348,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 2,
+                  "empirical_norm": 1.882102,
+                  "crouzeix_upper_bound": 4.405737,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 4,
+                  "empirical_norm": 3.442063,
+                  "crouzeix_upper_bound": 8.040101,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 8,
+                  "empirical_norm": 9.703503,
+                  "crouzeix_upper_bound": 26.776103,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 16,
+                  "empirical_norm": 35.1623,
+                  "crouzeix_upper_bound": 296.97443,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                }
+              ],
+              "verdict": "KILL"
+            },
+            {
+              "regime": "crouzeix_damped_envelope",
+              "gamma": 2.6,
+              "shear": 2.6,
+              "alpha": 0.25,
+              "W_A_lower": 4.70344419,
+              "W_A_upper": 4.70416065,
+              "W_Phi_lower": 0.87586105,
+              "W_Phi_upper": 0.87599446,
+              "rho_Phi": 0.35,
+              "norm_Phi_T1": 0.94132745,
+              "is_asymptotically_stable": true,
+              "is_crouzeix_power_bounded": true,
+              "is_norm_contractive": true,
+              "first_amplification_gt1_T": null,
+              "peak_empirical_norm": 0.941327,
+              "trajectory": [
+                {
+                  "T": 1,
+                  "empirical_norm": 0.941327,
+                  "crouzeix_upper_bound": 2.114838,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                },
+                {
+                  "T": 2,
+                  "empirical_norm": 0.863543,
+                  "crouzeix_upper_bound": 1.852586,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                },
+                {
+                  "T": 4,
+                  "empirical_norm": 0.604605,
+                  "crouzeix_upper_bound": 1.421612,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                },
+                {
+                  "T": 8,
+                  "empirical_norm": 0.086589,
+                  "crouzeix_upper_bound": 0.837118,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                },
+                {
+                  "T": 16,
+                  "empirical_norm": 0.000184,
+                  "crouzeix_upper_bound": 0.290267,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                }
+              ],
+              "verdict": "PASS"
+            },
+            {
+              "regime": "crouzeix_power_bounded_transient_amp",
+              "gamma": 2.0,
+              "shear": 2.4,
+              "alpha": 0.5,
+              "W_A_lower": 3.94164079,
+              "W_A_upper": 3.94224121,
+              "W_Phi_lower": 0.97082039,
+              "W_Phi_upper": 0.97096828,
+              "rho_Phi": 0.0,
+              "norm_Phi_T1": 1.2,
+              "is_asymptotically_stable": true,
+              "is_crouzeix_power_bounded": true,
+              "is_norm_contractive": false,
+              "first_amplification_gt1_T": 1,
+              "peak_empirical_norm": 1.44,
+              "trajectory": [
+                {
+                  "T": 1,
+                  "empirical_norm": 1.2,
+                  "crouzeix_upper_bound": 2.344125,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 2,
+                  "empirical_norm": 1.44,
+                  "crouzeix_upper_bound": 2.276071,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": true
+                },
+                {
+                  "T": 4,
+                  "empirical_norm": 0.0,
+                  "crouzeix_upper_bound": 2.145833,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                },
+                {
+                  "T": 8,
+                  "empirical_norm": 0.0,
+                  "crouzeix_upper_bound": 1.907287,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                },
+                {
+                  "T": 16,
+                  "empirical_norm": 0.0,
+                  "crouzeix_upper_bound": 1.506803,
+                  "crouzeix_bound_holds": true,
+                  "amplified_gt_1": false
+                }
+              ],
+              "verdict": "PASS"
+            }
+          ],
+          "verdict": "MIXED"
+        }
+      ],
+      "overall_verdict": "MIXED",
+      "summary": "Overall MIXED: Surface 1 (GDN_DECAY)=PASS (contraction=15/15, blowup=17/17); Surface 2 (KLOOP_CROUZEIX)=MIXED (0/20 Crouzeix bound violations across 4 regimes; asymp_stable_with_transient_amp=['non_normal_shear_unprotected', 'non_normal_moderate_step', 'crouzeix_power_bounded_transient_amp'], crouzeix_power_bounded=['crouzeix_damped_envelope', 'crouzeix_power_bounded_transient_amp'], norm_contractive=['crouzeix_damped_envelope'])."
+    },
+    "wave1_097_discrepancy_quant": {
+      "prototype_id": "wave1_097_discrepancy_quant",
+      "axis": "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY",
+      "pre_registered_bar": {
+        "pass_bar": "GSW reduces mean worst-case directional projection error by >= 25.0% vs RTN, strictly beats GreedySequential, AND keeps mean L2 <= 1.50x RTN",
+        "mixed_bar": "GSW beats RTN by >= 25.0% with L2 <= 1.50x RTN, without beating GreedySequential"
+      },
+      "runs": [
+        {
+          "regime": "correlated_block",
+          "rotated_fwht": false,
+          "bits": 2,
+          "dim": 32,
+          "num_calibration_dirs": 16,
+          "n_blocks": 24,
+          "paired_block_seed_base": 117001,
+          "paired_block_seed_count": 24,
+          "mean_worst_proj_err": {
+            "RTN": 0.68726927,
+            "GreedySequential": 0.51492861,
+            "GramSchmidtWalk": 0.4328393
+          },
+          "peak_worst_proj_err": {
+            "RTN": 1.16403999,
+            "GreedySequential": 0.83347721,
+            "GramSchmidtWalk": 0.99539737
+          },
+          "mean_l2_err": {
+            "RTN": 1.93070315,
+            "GreedySequential": 2.3588724,
+            "GramSchmidtWalk": 2.70218232
+          },
+          "gsw_proj_reduction_vs_rtn_pct": 37.02,
+          "gsw_proj_reduction_vs_greedy_pct": 15.942,
+          "gsw_l2_ratio_vs_rtn": 1.3996,
+          "verdict": "PASS"
+        },
+        {
+          "regime": "fwht_rotated_block",
+          "rotated_fwht": true,
+          "bits": 2,
+          "dim": 32,
+          "num_calibration_dirs": 16,
+          "n_blocks": 24,
+          "paired_block_seed_base": 117001,
+          "paired_block_seed_count": 24,
+          "mean_worst_proj_err": {
+            "RTN": 0.99570918,
+            "GreedySequential": 0.72631639,
+            "GramSchmidtWalk": 0.73710923
+          },
+          "peak_worst_proj_err": {
+            "RTN": 2.32250535,
+            "GreedySequential": 1.57507317,
+            "GramSchmidtWalk": 1.76876433
+          },
+          "mean_l2_err": {
+            "RTN": 2.67481616,
+            "GreedySequential": 3.64803133,
+            "GramSchmidtWalk": 3.49298344
+          },
+          "gsw_proj_reduction_vs_rtn_pct": 25.971,
+          "gsw_proj_reduction_vs_greedy_pct": -1.486,
+          "gsw_l2_ratio_vs_rtn": 1.3059,
+          "verdict": "MIXED"
+        },
+        {
+          "regime": "correlated_block",
+          "rotated_fwht": false,
+          "bits": 3,
+          "dim": 32,
+          "num_calibration_dirs": 16,
+          "n_blocks": 24,
+          "paired_block_seed_base": 127001,
+          "paired_block_seed_count": 24,
+          "mean_worst_proj_err": {
+            "RTN": 0.26797897,
+            "GreedySequential": 0.20423814,
+            "GramSchmidtWalk": 0.18749347
+          },
+          "peak_worst_proj_err": {
+            "RTN": 0.48488473,
+            "GreedySequential": 0.2968015,
+            "GramSchmidtWalk": 0.31345882
+          },
+          "mean_l2_err": {
+            "RTN": 0.76172987,
+            "GreedySequential": 0.97969889,
+            "GramSchmidtWalk": 1.01299365
+          },
+          "gsw_proj_reduction_vs_rtn_pct": 30.034,
+          "gsw_proj_reduction_vs_greedy_pct": 8.199,
+          "gsw_l2_ratio_vs_rtn": 1.3299,
+          "verdict": "PASS"
+        },
+        {
+          "regime": "fwht_rotated_block",
+          "rotated_fwht": true,
+          "bits": 3,
+          "dim": 32,
+          "num_calibration_dirs": 16,
+          "n_blocks": 24,
+          "paired_block_seed_base": 127001,
+          "paired_block_seed_count": 24,
+          "mean_worst_proj_err": {
+            "RTN": 0.31796027,
+            "GreedySequential": 0.25651269,
+            "GramSchmidtWalk": 0.24160598
+          },
+          "peak_worst_proj_err": {
+            "RTN": 0.65810943,
+            "GreedySequential": 0.47760202,
+            "GramSchmidtWalk": 0.41329472
+          },
+          "mean_l2_err": {
+            "RTN": 0.94558661,
+            "GreedySequential": 1.25127917,
+            "GramSchmidtWalk": 1.21165253
+          },
+          "gsw_proj_reduction_vs_rtn_pct": 24.014,
+          "gsw_proj_reduction_vs_greedy_pct": 5.811,
+          "gsw_l2_ratio_vs_rtn": 1.2814,
+          "verdict": "KILL"
+        }
+      ],
+      "overall_verdict": "MIXED",
+      "summary": "Overall MIXED across 4 paired runs (dim=32, num_dirs=16, n_blocks=24, PASS=['correlated_block@2b', 'correlated_block@3b'], MIXED=['fwht_rotated_block@2b'], KILL=['fwht_rotated_block@3b']): GSW proj reduction vs RTN [+24.01%, +37.02%], vs GreedySequential [-1.49%, +15.94%], L2 ratio vs RTN [1.281x, 1.400x]."
+    },
+    "wave1_routing_topk_lab": {
+      "prototype_id": "wave1_routing_topk_lab",
+      "axis": "AXIS_3_MOE_ROUTING_AND_CAPACITY_BALANCE",
+      "pre_registered_bar": {
+        "sinkhorn_2switch": "0 capacity violations, max_to_mean <= 1.05, retained utility >= 0.80",
+        "expander_deepselect": "imbalance < 0.75x baseline, diversity > baseline, mean_active_k < top_k, retained utility >= 0.75"
+      },
+      "runs": [
+        {
+          "n_experts": 16,
+          "top_k": 4,
+          "n_passes": 4,
+          "batch_tokens": 64,
+          "routers": [
+            {
+              "router": "topk_baseline",
+              "retained_utility_ratio": 1.0,
+              "max_to_mean_load_imbalance": 4.0,
+              "mean_unique_experts_per_token": 4.9219,
+              "unique_expert_coverage_ratio": 0.3076,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 16,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "cumulative_repulsion",
+              "retained_utility_ratio": 0.908085,
+              "max_to_mean_load_imbalance": 3.1719,
+              "mean_unique_experts_per_token": 11.3125,
+              "unique_expert_coverage_ratio": 0.707,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 21,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "sinkhorn_2switch",
+              "retained_utility_ratio": 0.768868,
+              "max_to_mean_load_imbalance": 1.0,
+              "mean_unique_experts_per_token": 5.7969,
+              "unique_expert_coverage_ratio": 0.3623,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 0,
+              "repair_swaps_total": 50
+            },
+            {
+              "router": "expander_deepselect",
+              "retained_utility_ratio": 0.848115,
+              "max_to_mean_load_imbalance": 2.4151,
+              "mean_unique_experts_per_token": 5.5156,
+              "unique_expert_coverage_ratio": 0.3447,
+              "mean_active_k": 2.4844,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 11,
+              "repair_swaps_total": 0
+            }
+          ],
+          "sinkhorn_2switch_gate_pass": false,
+          "expander_deepselect_gate_pass": true,
+          "verdict": "MIXED"
+        },
+        {
+          "n_experts": 16,
+          "top_k": 4,
+          "n_passes": 8,
+          "batch_tokens": 64,
+          "routers": [
+            {
+              "router": "topk_baseline",
+              "retained_utility_ratio": 1.0,
+              "max_to_mean_load_imbalance": 3.9922,
+              "mean_unique_experts_per_token": 5.5938,
+              "unique_expert_coverage_ratio": 0.3496,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 35,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "cumulative_repulsion",
+              "retained_utility_ratio": 0.770012,
+              "max_to_mean_load_imbalance": 2.0781,
+              "mean_unique_experts_per_token": 15.8281,
+              "unique_expert_coverage_ratio": 0.9893,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 49,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "sinkhorn_2switch",
+              "retained_utility_ratio": 0.79367,
+              "max_to_mean_load_imbalance": 1.0,
+              "mean_unique_experts_per_token": 6.6719,
+              "unique_expert_coverage_ratio": 0.417,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 0,
+              "repair_swaps_total": 107
+            },
+            {
+              "router": "expander_deepselect",
+              "retained_utility_ratio": 0.828559,
+              "max_to_mean_load_imbalance": 2.3925,
+              "mean_unique_experts_per_token": 8.375,
+              "unique_expert_coverage_ratio": 0.5234,
+              "mean_active_k": 2.5078,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 23,
+              "repair_swaps_total": 0
+            }
+          ],
+          "sinkhorn_2switch_gate_pass": false,
+          "expander_deepselect_gate_pass": true,
+          "verdict": "MIXED"
+        },
+        {
+          "n_experts": 32,
+          "top_k": 4,
+          "n_passes": 4,
+          "batch_tokens": 64,
+          "routers": [
+            {
+              "router": "topk_baseline",
+              "retained_utility_ratio": 1.0,
+              "max_to_mean_load_imbalance": 8.0,
+              "mean_unique_experts_per_token": 5.0625,
+              "unique_expert_coverage_ratio": 0.3164,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 22,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "cumulative_repulsion",
+              "retained_utility_ratio": 0.897003,
+              "max_to_mean_load_imbalance": 6.0,
+              "mean_unique_experts_per_token": 12.6875,
+              "unique_expert_coverage_ratio": 0.793,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 36,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "sinkhorn_2switch",
+              "retained_utility_ratio": 0.738009,
+              "max_to_mean_load_imbalance": 1.0,
+              "mean_unique_experts_per_token": 6.5156,
+              "unique_expert_coverage_ratio": 0.4072,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 0,
+              "repair_swaps_total": 104
+            },
+            {
+              "router": "expander_deepselect",
+              "retained_utility_ratio": 0.757863,
+              "max_to_mean_load_imbalance": 3.19,
+              "mean_unique_experts_per_token": 7.4219,
+              "unique_expert_coverage_ratio": 0.4639,
+              "mean_active_k": 2.5078,
+              "budget_satisfied_rate": "256/256",
+              "capacity_violated_expert_passes": 17,
+              "repair_swaps_total": 0
+            }
+          ],
+          "sinkhorn_2switch_gate_pass": false,
+          "expander_deepselect_gate_pass": true,
+          "verdict": "MIXED"
+        },
+        {
+          "n_experts": 32,
+          "top_k": 4,
+          "n_passes": 8,
+          "batch_tokens": 64,
+          "routers": [
+            {
+              "router": "topk_baseline",
+              "retained_utility_ratio": 1.0,
+              "max_to_mean_load_imbalance": 7.9844,
+              "mean_unique_experts_per_token": 5.6562,
+              "unique_expert_coverage_ratio": 0.1768,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 45,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "cumulative_repulsion",
+              "retained_utility_ratio": 0.740536,
+              "max_to_mean_load_imbalance": 3.5,
+              "mean_unique_experts_per_token": 23.6719,
+              "unique_expert_coverage_ratio": 0.7397,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 86,
+              "repair_swaps_total": 0
+            },
+            {
+              "router": "sinkhorn_2switch",
+              "retained_utility_ratio": 0.744485,
+              "max_to_mean_load_imbalance": 1.0,
+              "mean_unique_experts_per_token": 7.1094,
+              "unique_expert_coverage_ratio": 0.2222,
+              "mean_active_k": 4.0,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 0,
+              "repair_swaps_total": 165
+            },
+            {
+              "router": "expander_deepselect",
+              "retained_utility_ratio": 0.757013,
+              "max_to_mean_load_imbalance": 3.1363,
+              "mean_unique_experts_per_token": 12.0156,
+              "unique_expert_coverage_ratio": 0.3755,
+              "mean_active_k": 2.5508,
+              "budget_satisfied_rate": "512/512",
+              "capacity_violated_expert_passes": 35,
+              "repair_swaps_total": 0
+            }
+          ],
+          "sinkhorn_2switch_gate_pass": false,
+          "expander_deepselect_gate_pass": true,
+          "verdict": "MIXED"
+        }
+      ],
+      "overall_verdict": "MIXED",
+      "summary": "Overall MIXED across 4 configs (k=4, B=64): sinkhorn_2switch gate 0/4 pass, 0 capacity violations, max/mean [1.0000x, 1.0000x] vs baseline [3.9922x, 8.0000x], utility [0.7380, 0.7937]; cumulative_repulsion mean unique [11.31, 23.67]; expander_deepselect gate 4/4 pass, k_eff [2.48, 2.55], utility [0.7570, 0.8481]."
+    }
+  },
+  "payload_sha256": "49490391bea9bd7f5ab54db5885264414f3ec59b02c1b140bf6b41b578e6d0f6"
+}

@@ -1,0 +1,577 @@
+{
+  "schema_version": "sandrunes.design_space.v1",
+  "track": "Track B.2 (PR #17 Prep)",
+  "base_commit": "4cfab37e366ede5cf4eb512f21b112bf3019fa92",
+  "wave1_receipt_sha256": "49490391bea9bd7f5ab54db5885264414f3ec59b02c1b140bf6b41b578e6d0f6",
+  "mece_axes": [
+    {
+      "axis_id": "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY",
+      "title": "Sub-4-Bit Quantization, FWHT Rotation & Discrepancy Rounding",
+      "domain": "1-4 bit block encodings, SoA superblocks, FWHT preconditioning, dependent & discrepancy rounding.",
+      "items": [
+        {
+          "item_id": "q1_0_sb8_popcnt",
+          "pr": "PR #4 / v0.5",
+          "status": "implemented",
+          "artifact": "ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_pc.comp",
+          "summary": "Zero-pcw two's-complement bit-plane popcount matvec on 144B SB8 blocks."
+        },
+        {
+          "item_id": "v07_soa_fwht_h64",
+          "pr": "PR #7 / PR #8 / PR #11",
+          "status": "implemented",
+          "artifact": "tools/sandrune/verify_fwht_kq.py",
+          "summary": "Cross-vendor Q4_0_SB8, IQ4_NL_SB8, MXFP4_SB16 SoA + H64 FWHT (binary-transform families #076, #130, #179, #238, #379; not #005 Catalan)."
+        },
+        {
+          "item_id": "m3_skvp_v1",
+          "pr": "PR #10",
+          "status": "implemented",
+          "artifact": "tools/sandrune/m3_geom_kv/codecs.py",
+          "summary": "Equilibrated geometric KV SKVP v1 and SPH3/2 codecs."
+        },
+        {
+          "item_id": "wave1_125_dependent_rounding",
+          "pr": "PR #17 Prep (Track B.2)",
+          "status": "wave1_mixed",
+          "artifact": "tools/sandrune/design_space/dependent_rounding.py",
+          "summary": "Theorem #125 Paired Pipage Dependent Rounding vs RTN and ISR."
+        },
+        {
+          "item_id": "wave1_097_discrepancy_quant",
+          "pr": "PR #17 Prep (Track B.2)",
+          "status": "wave1_mixed",
+          "artifact": "tools/sandrune/design_space/discrepancy_quant.py",
+          "summary": "Deterministic discrepancy-minimization heuristic (regularized LS + minimax pivot step) inspired by #097 / DiscQuant vs RTN and GreedySequential."
+        }
+      ],
+      "wave1_candidates": [
+        "wave1_125_dependent_rounding",
+        "wave1_097_discrepancy_quant"
+      ],
+      "pre_registered_gate": "100% conservation/bounds; >=5% smooth probe MSE gain (#125) and >=25% worst-proj reduction vs RTN (#097)."
+    },
+    {
+      "axis_id": "AXIS_2_LINEAR_RNN_GDN_AND_LOOP_STABILITY",
+      "title": "Linear RNN / GDN / KDA & Recurrent .kloop Stability",
+      "domain": "Gated Delta Net chunked WY solves, Schur contraction certificates, and Crouzeix numerical-radius bounds.",
+      "items": [
+        {
+          "item_id": "gdn_slm_prefill",
+          "pr": "PR #12",
+          "status": "implemented",
+          "artifact": "ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp",
+          "summary": "Beat 3 GDN SLM prefill shader."
+        },
+        {
+          "item_id": "gdn_chunk_16_oracle",
+          "pr": "PR #14",
+          "status": "implemented",
+          "artifact": "tools/sandrune/gdn_chunk_oracle.py",
+          "summary": "Chunk-16 FlashKDA numerical oracle matching AGX 0x6f 8x8x8 tiling."
+        },
+        {
+          "item_id": "wave1_325_stability_cert",
+          "pr": "PR #17 Prep (Track B.2)",
+          "status": "wave1_mixed",
+          "artifact": "tools/sandrune/design_space/stability_cert.py",
+          "summary": "Theorem #325 GDN Schur contraction + Crouzeix W(A) .kloop T-pass diagnostic."
+        }
+      ],
+      "wave1_candidates": [
+        "wave1_325_stability_cert"
+      ],
+      "pre_registered_gate": "Exact |g|*max(1,|1-beta|) <= 1+tol certification and 0 Crouzeix bound violations using certified w_upper across T=1..16."
+    },
+    {
+      "axis_id": "AXIS_3_MOE_ROUTING_AND_CAPACITY_BALANCE",
+      "title": "MoE Top-K Routing, Cross-Pass Repulsion & Capacity Balance",
+      "domain": "Sparse gate selection, cumulative loop repulsion, Sinkhorn 2-switch repair, expander masks, and DeepSelect.",
+      "items": [
+        {
+          "item_id": "minicpm5_loop_repulsion",
+          "pr": "v0.5 / v0.6",
+          "status": "implemented",
+          "artifact": "src/models/minicpm5-moe.cpp",
+          "summary": "MINICPM5_LOOP_REPULSION_BETA and per-layer MINICPM5_LAYER_K_SCHEDULE."
+        },
+        {
+          "item_id": "wave1_routing_topk_lab",
+          "pr": "PR #17 Prep (Track B.2)",
+          "status": "wave1_mixed",
+          "artifact": "tools/sandrune/design_space/routing_topk_lab.py",
+          "summary": "4-router Zipf benchmark: topk_baseline vs cumulative_repulsion vs #113 Sinkhorn vs #131+DeepSelect."
+        }
+      ],
+      "wave1_candidates": [
+        "wave1_routing_topk_lab"
+      ],
+      "pre_registered_gate": "0 capacity violations + max/mean <= 1.05 + utility >= 0.80 (#113); <0.75x imbalance + k_eff < top_k + utility >= 0.75 (#131+DeepSelect)."
+    },
+    {
+      "axis_id": "AXIS_4_SPECULATIVE_MTP_AND_SCHEDULING",
+      "title": "Speculative Multi-Token Prediction (MTP) & Draft Scheduling",
+      "domain": "TVD rejection-sampling bounds, vocabulary-tail truncation, and variable-length draft tree scheduling.",
+      "items": [
+        {
+          "item_id": "mtp_varlen_scheduler",
+          "pr": "PR #14",
+          "status": "implemented",
+          "artifact": "tools/sandrune/mtp_varlen_scheduler.py",
+          "summary": "Variable-length MTP draft scheduler with deterministic replay receipt."
+        },
+        {
+          "item_id": "mtp_tvd_vocab_tail_audit",
+          "pr": "PR #15",
+          "status": "implemented",
+          "artifact": "tools/sandrune/mtp_tvd_audit.py",
+          "summary": "Gemma4 TVD distillation & QWEN4_MTP_VOCAB_LIMIT tail audit (commit 4cfab37)."
+        }
+      ],
+      "wave1_candidates": [],
+      "pre_registered_gate": ">= +10.0% relative expected accepted draft tokens across all splits."
+    },
+    {
+      "axis_id": "AXIS_5_GPU_TILE_LAYOUT_AND_GF2_ALGEBRA",
+      "title": "GPU Cooperative Matrix Tiling, GF(2) Swizzles & Schedule Search",
+      "domain": "AGX 0x6f / KHR_coopmat tile geometry, GF(2) bank-conflict swizzles, and MAP-Elites island search.",
+      "items": [
+        {
+          "item_id": "evolve_gf2_map_elites",
+          "pr": "PR #5",
+          "status": "implemented",
+          "artifact": "tools/sandrune/evolve/gf2_layout.py",
+          "summary": "GF(2) layout search, constrained MAP-Elites, and Kill Gate."
+        },
+        {
+          "item_id": "sandrune_evolve_islands",
+          "pr": "PR #14",
+          "status": "implemented",
+          "artifact": "tools/sandrune/sandrune_evolve.py",
+          "summary": "Island evolution archive & deterministic replay receipt."
+        },
+        {
+          "item_id": "evolve_v2_unseen_chip_track",
+          "pr": "PR #16 (Track B.1)",
+          "status": "planned",
+          "artifact": "tools/sandrune/sandrune_evolve.py",
+          "summary": "Reserved Track B.1 unseen-chip schedule bootstrap track preceding PR #17."
+        }
+      ],
+      "wave1_candidates": [],
+      "pre_registered_gate": "0 TG-SRAM bank conflicts / spills + verified outperformance over stock tile baseline."
+    },
+    {
+      "axis_id": "AXIS_6_FORMAL_VERIFICATION_AND_COMPILER_CERTS",
+      "title": "Formal Verification, SPIR-V Symbolic Proofs & Event Order Certs",
+      "domain": "Z3 bit-domain/FP16 equivalence, zero-search SPIR-V certificate checking, and event-order verifiers.",
+      "items": [
+        {
+          "item_id": "verify_formal_suite",
+          "pr": "v0.6 / PR #6",
+          "status": "implemented",
+          "artifact": "tools/sandrune/verify_formal.py",
+          "summary": "14/14 formal verification suite (Z3, BFS model checker, SymPy, Hypothesis)."
+        },
+        {
+          "item_id": "spirv_cert_and_event_verifiers",
+          "pr": "PR #14",
+          "status": "implemented",
+          "artifact": "tools/sandrune/verify_spirv/cert_checker.py",
+          "summary": "Standalone SPIR-V proof-record checker & barrier/event verifier."
+        }
+      ],
+      "wave1_candidates": [],
+      "pre_registered_gate": "Zero-search deterministic pass/fail certificate verification with sound symbolic bounds."
+    },
+    {
+      "axis_id": "AXIS_7_ATTENTION_SOFTMAX_AND_LONG_CONTEXT",
+      "title": "FlashAttention, Online Softmax Geometry & Offload Tiers",
+      "domain": "FlashAttention cooperative/scalar kernels, geometric KV norms, and zero-VRAM CPU Engram tables.",
+      "items": [
+        {
+          "item_id": "fa_coopmat_and_scalar",
+          "pr": "PR #12",
+          "status": "implemented",
+          "artifact": "ggml/src/ggml-vulkan/ggml-vulkan.cpp",
+          "summary": "Honeykrisp coopmat FA + NVIDIA scalar FA improvements."
+        },
+        {
+          "item_id": "kyanite_engram_v2_cpu",
+          "pr": "v0.5",
+          "status": "implemented",
+          "artifact": "src/models/kyanite_engram_v2.hpp",
+          "summary": "Zero-VRAM CPU-resident .keng lookup runtime."
+        }
+      ],
+      "wave1_candidates": [],
+      "pre_registered_gate": "Exact online softmax invariance and bounded attention relative error."
+    },
+    {
+      "axis_id": "AXIS_8_SYSTEMS_CONTROL_PLANE_AND_MEMORY_BOUNDS",
+      "title": "Systems Control Plane, UMA Zero-Bounce & Memory Guardrails",
+      "domain": "UMA posix_fadvise streaming, atomic VkPipelineCache, cgroup limits, and pre-PR lint gates.",
+      "items": [
+        {
+          "item_id": "uma_fadvise_and_atomic_cache",
+          "pr": "v0.5 / v0.6",
+          "status": "implemented",
+          "artifact": "src/llama-model-loader.cpp",
+          "summary": "POSIX_FADV_DONTNEED zero-bounce UMA and race-free atomic VkPipelineCache."
+        },
+        {
+          "item_id": "sandrune_preflight_guardrails",
+          "pr": "PR #2 / v0.6",
+          "status": "implemented",
+          "artifact": "tools/sandrune/preflight_check.py",
+          "summary": "Pre-PR formal, pyflakes, dash, version, and ASCII checks."
+        }
+      ],
+      "wave1_candidates": [],
+      "pre_registered_gate": "55/55 reachable pipeline cache states safe; strict CLI validation and cgroup bounds."
+    },
+    {
+      "axis_id": "PURE_MATH_NON_TRANSFERABLE",
+      "title": "Pure-Math Non-Transferable Constructions (Explicitly Excluded)",
+      "domain": "Asymptotic or infinite-precision mathematical constructions that cannot transfer to finite FP16/GPU/UMA hardware.",
+      "items": [
+        {
+          "item_id": "non_transferable_galactic_matmul",
+          "pr": "N/A",
+          "status": "excluded",
+          "artifact": "N/A",
+          "summary": "Asymptotic omega<2.372 fast matrix multiplication (galactic constants incompatible with BM<=128 SRAM tiles)."
+        },
+        {
+          "item_id": "non_transferable_real_ram_exact_pivoting",
+          "pr": "N/A",
+          "status": "excluded",
+          "artifact": "N/A",
+          "summary": "Infinite-precision real-RAM unguarded pivoting (violates FP16 saturation / GPU subnormal contracts)."
+        },
+        {
+          "item_id": "non_transferable_uncoalesced_random_lsh",
+          "pr": "N/A",
+          "status": "excluded",
+          "artifact": "N/A",
+          "summary": "Unstructured pointer-chasing LSH tables (breaks sequential 128-bit uvec4 GPU/UMA coalescing)."
+        }
+      ],
+      "wave1_candidates": [],
+      "pre_registered_gate": "Excluded unless finite-precision stability and O(1)/coalesced hardware memory access are demonstrated."
+    }
+  ],
+  "wave1_prototypes": [
+    {
+      "prototype_id": "wave1_125_dependent_rounding",
+      "module": "tools/sandrune/design_space/dependent_rounding.py",
+      "axis": "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY",
+      "pr_track": "PR #17 Prep (Track B.2)",
+      "pre_registered_bar": {
+        "conservation_invariant": "100% blocks satisfy |sum(q) - sum(x)| <= scale and pair |du| <= 1 ulp",
+        "pass_bar": "Beat BOTH RTN and ISR by >= 5.0% on isotropic probe MSE, smooth probe MSE, AND mean cosine error",
+        "mixed_bar": "100% conservation + beat BOTH RTN and ISR by >= 5.0% on smooth/low-freq probe MSE"
+      },
+      "verdict": "MIXED",
+      "key_metrics": {
+        "runs": [
+          {
+            "regime": "Regime_A_raw_heavy_tailed_outlier",
+            "bits": 2,
+            "pdr_conservation_rate": "48/48",
+            "pdr_iso_mse_gain_vs_rtn_pct": -1020.961,
+            "pdr_smooth_mse_gain_vs_rtn_pct": -204.484,
+            "pdr_smooth_mse_gain_vs_isr_pct": 9.227,
+            "pdr_cos_err_gain_vs_rtn_pct": -833.534,
+            "pdr_cos_err_gain_vs_isr_pct": -8.348,
+            "verdict": "KILL"
+          },
+          {
+            "regime": "Regime_B_fwht_rotated",
+            "bits": 2,
+            "pdr_conservation_rate": "48/48",
+            "pdr_iso_mse_gain_vs_rtn_pct": -205.981,
+            "pdr_smooth_mse_gain_vs_rtn_pct": -235.233,
+            "pdr_smooth_mse_gain_vs_isr_pct": -19.566,
+            "pdr_cos_err_gain_vs_rtn_pct": -1302.814,
+            "pdr_cos_err_gain_vs_isr_pct": -10.892,
+            "verdict": "KILL"
+          },
+          {
+            "regime": "Regime_A_raw_heavy_tailed_outlier",
+            "bits": 3,
+            "pdr_conservation_rate": "48/48",
+            "pdr_iso_mse_gain_vs_rtn_pct": -362.067,
+            "pdr_smooth_mse_gain_vs_rtn_pct": 31.253,
+            "pdr_smooth_mse_gain_vs_isr_pct": 31.907,
+            "pdr_cos_err_gain_vs_rtn_pct": -271.305,
+            "pdr_cos_err_gain_vs_isr_pct": 0.233,
+            "verdict": "MIXED"
+          },
+          {
+            "regime": "Regime_B_fwht_rotated",
+            "bits": 3,
+            "pdr_conservation_rate": "48/48",
+            "pdr_iso_mse_gain_vs_rtn_pct": -87.499,
+            "pdr_smooth_mse_gain_vs_rtn_pct": -66.467,
+            "pdr_smooth_mse_gain_vs_isr_pct": -1.511,
+            "pdr_cos_err_gain_vs_rtn_pct": -87.065,
+            "pdr_cos_err_gain_vs_isr_pct": -4.64,
+            "verdict": "KILL"
+          }
+        ]
+      }
+    },
+    {
+      "prototype_id": "wave1_325_stability_cert",
+      "module": "tools/sandrune/design_space/stability_cert.py",
+      "axis": "AXIS_2_LINEAR_RNN_GDN_AND_LOOP_STABILITY",
+      "pr_track": "PR #17 Prep (Track B.2)",
+      "pre_registered_bar": {
+        "gdn_schur": "Exact ||G||_2 = |g|*max(1, |1-beta|) <= 1+tol certification (sufficient |g|<=1, beta in [0,2], plus damped beta>2 regimes) and blow-up detection",
+        "kloop_crouzeix": "0 Crouzeix upper-bound violations using certified w_upper(Phi); separate asymptotic stability (rho<1), Crouzeix power-boundedness (w_upper<=1 => ||Phi^T||_2 <= 1+sqrt(2)), and norm contraction (||Phi||_2<=1)"
+      },
+      "verdict": "MIXED",
+      "key_metrics": {
+        "gdn_contraction_verified": "15/15",
+        "gdn_blowup_detected": "17/17",
+        "kloop_crouzeix_violations": 0,
+        "kloop_regimes": [
+          {
+            "regime": "non_normal_shear_unprotected",
+            "W_Phi_lower": 2.05206651,
+            "W_Phi_upper": 2.0523791,
+            "rho_Phi": 0.79,
+            "norm_Phi_T1": 2.21394855,
+            "is_asymptotically_stable": true,
+            "is_crouzeix_power_bounded": false,
+            "is_norm_contractive": false,
+            "peak_empirical_norm": 100.415064,
+            "verdict": "KILL"
+          },
+          {
+            "regime": "non_normal_moderate_step",
+            "W_Phi_lower": 1.35068884,
+            "W_Phi_upper": 1.35089458,
+            "rho_Phi": 0.93,
+            "norm_Phi_T1": 1.37467302,
+            "is_asymptotically_stable": true,
+            "is_crouzeix_power_bounded": false,
+            "is_norm_contractive": false,
+            "peak_empirical_norm": 35.1623,
+            "verdict": "KILL"
+          },
+          {
+            "regime": "crouzeix_damped_envelope",
+            "W_Phi_lower": 0.87586105,
+            "W_Phi_upper": 0.87599446,
+            "rho_Phi": 0.35,
+            "norm_Phi_T1": 0.94132745,
+            "is_asymptotically_stable": true,
+            "is_crouzeix_power_bounded": true,
+            "is_norm_contractive": true,
+            "peak_empirical_norm": 0.941327,
+            "verdict": "PASS"
+          },
+          {
+            "regime": "crouzeix_power_bounded_transient_amp",
+            "W_Phi_lower": 0.97082039,
+            "W_Phi_upper": 0.97096828,
+            "rho_Phi": 0.0,
+            "norm_Phi_T1": 1.2,
+            "is_asymptotically_stable": true,
+            "is_crouzeix_power_bounded": true,
+            "is_norm_contractive": false,
+            "peak_empirical_norm": 1.44,
+            "verdict": "PASS"
+          }
+        ]
+      }
+    },
+    {
+      "prototype_id": "wave1_097_discrepancy_quant",
+      "module": "tools/sandrune/design_space/discrepancy_quant.py",
+      "axis": "AXIS_1_SUB4BIT_QUANT_AND_DISCREPANCY",
+      "pr_track": "PR #17 Prep (Track B.2)",
+      "pre_registered_bar": {
+        "pass_bar": "GSW reduces mean worst-case directional projection error by >= 25.0% vs RTN, strictly beats GreedySequential, AND keeps mean L2 <= 1.50x RTN",
+        "mixed_bar": "GSW beats RTN by >= 25.0% with L2 <= 1.50x RTN, without beating GreedySequential"
+      },
+      "verdict": "MIXED",
+      "key_metrics": {
+        "runs": [
+          {
+            "regime": "correlated_block",
+            "bits": 2,
+            "gsw_proj_reduction_vs_rtn_pct": 37.02,
+            "gsw_proj_reduction_vs_greedy_pct": 15.942,
+            "gsw_l2_ratio_vs_rtn": 1.3996,
+            "verdict": "PASS"
+          },
+          {
+            "regime": "fwht_rotated_block",
+            "bits": 2,
+            "gsw_proj_reduction_vs_rtn_pct": 25.971,
+            "gsw_proj_reduction_vs_greedy_pct": -1.486,
+            "gsw_l2_ratio_vs_rtn": 1.3059,
+            "verdict": "MIXED"
+          },
+          {
+            "regime": "correlated_block",
+            "bits": 3,
+            "gsw_proj_reduction_vs_rtn_pct": 30.034,
+            "gsw_proj_reduction_vs_greedy_pct": 8.199,
+            "gsw_l2_ratio_vs_rtn": 1.3299,
+            "verdict": "PASS"
+          },
+          {
+            "regime": "fwht_rotated_block",
+            "bits": 3,
+            "gsw_proj_reduction_vs_rtn_pct": 24.014,
+            "gsw_proj_reduction_vs_greedy_pct": 5.811,
+            "gsw_l2_ratio_vs_rtn": 1.2814,
+            "verdict": "KILL"
+          }
+        ]
+      }
+    },
+    {
+      "prototype_id": "wave1_routing_topk_lab",
+      "module": "tools/sandrune/design_space/routing_topk_lab.py",
+      "axis": "AXIS_3_MOE_ROUTING_AND_CAPACITY_BALANCE",
+      "pr_track": "PR #17 Prep (Track B.2)",
+      "pre_registered_bar": {
+        "sinkhorn_2switch": "0 capacity violations, max_to_mean <= 1.05, retained utility >= 0.80",
+        "expander_deepselect": "imbalance < 0.75x baseline, diversity > baseline, mean_active_k < top_k, retained utility >= 0.75"
+      },
+      "verdict": "MIXED",
+      "key_metrics": {
+        "configs": [
+          {
+            "n_experts": 16,
+            "n_passes": 4,
+            "sinkhorn_gate_pass": false,
+            "expander_deepselect_gate_pass": true,
+            "verdict": "MIXED"
+          },
+          {
+            "n_experts": 16,
+            "n_passes": 8,
+            "sinkhorn_gate_pass": false,
+            "expander_deepselect_gate_pass": true,
+            "verdict": "MIXED"
+          },
+          {
+            "n_experts": 32,
+            "n_passes": 4,
+            "sinkhorn_gate_pass": false,
+            "expander_deepselect_gate_pass": true,
+            "verdict": "MIXED"
+          },
+          {
+            "n_experts": 32,
+            "n_passes": 8,
+            "sinkhorn_gate_pass": false,
+            "expander_deepselect_gate_pass": true,
+            "verdict": "MIXED"
+          }
+        ]
+      }
+    }
+  ],
+  "composition_matrix": {
+    "prototypes": [
+      "wave1_125_dependent_rounding",
+      "wave1_325_stability_cert",
+      "wave1_097_discrepancy_quant",
+      "wave1_routing_topk_lab"
+    ],
+    "allowed_relations": [
+      "CONFLICT",
+      "ORTHOGONAL",
+      "SYNERGY"
+    ],
+    "matrix": {
+      "wave1_125_dependent_rounding": {
+        "wave1_125_dependent_rounding": {
+          "relation": "ORTHOGONAL",
+          "rationale": "Self-identity entry (single prototype)."
+        },
+        "wave1_325_stability_cert": {
+          "relation": "SYNERGY",
+          "rationale": "Schur/Crouzeix perturbation bounds identify which recurrent blocks tolerate 2-3 bit FWHT + PDR rounding."
+        },
+        "wave1_097_discrepancy_quant": {
+          "relation": "CONFLICT",
+          "rationale": "Both own the fractional rounding step f_j -> {0, 1}; independent pipage overwrites GSW calibration nullspace cancellation."
+        },
+        "wave1_routing_topk_lab": {
+          "relation": "ORTHOGONAL",
+          "rationale": "Sub-4-bit block quantization operates on tensor weights/KV storage while MoE routing operates on gate logits."
+        }
+      },
+      "wave1_325_stability_cert": {
+        "wave1_125_dependent_rounding": {
+          "relation": "SYNERGY",
+          "rationale": "Schur/Crouzeix perturbation bounds identify which recurrent blocks tolerate 2-3 bit FWHT + PDR rounding."
+        },
+        "wave1_325_stability_cert": {
+          "relation": "ORTHOGONAL",
+          "rationale": "Self-identity entry (single prototype)."
+        },
+        "wave1_097_discrepancy_quant": {
+          "relation": "SYNERGY",
+          "rationale": "High-gain non-normal singular directions from stability_cert supply the calibration directions {v_i} for #097 GSW."
+        },
+        "wave1_routing_topk_lab": {
+          "relation": "SYNERGY",
+          "rationale": "Cross-pass .kloop Crouzeix stability pairs with #131/repulsion/#113 routing diversity to prevent T-pass expert collapse."
+        }
+      },
+      "wave1_097_discrepancy_quant": {
+        "wave1_125_dependent_rounding": {
+          "relation": "CONFLICT",
+          "rationale": "Both own the fractional rounding step f_j -> {0, 1}; independent pipage overwrites GSW calibration nullspace cancellation."
+        },
+        "wave1_325_stability_cert": {
+          "relation": "SYNERGY",
+          "rationale": "High-gain non-normal singular directions from stability_cert supply the calibration directions {v_i} for #097 GSW."
+        },
+        "wave1_097_discrepancy_quant": {
+          "relation": "ORTHOGONAL",
+          "rationale": "Self-identity entry (single prototype)."
+        },
+        "wave1_routing_topk_lab": {
+          "relation": "ORTHOGONAL",
+          "rationale": "Hessian-direction discrepancy rounding of expert tensors is decoupled from token-to-expert capacity assignment."
+        }
+      },
+      "wave1_routing_topk_lab": {
+        "wave1_125_dependent_rounding": {
+          "relation": "ORTHOGONAL",
+          "rationale": "Sub-4-bit block quantization operates on tensor weights/KV storage while MoE routing operates on gate logits."
+        },
+        "wave1_325_stability_cert": {
+          "relation": "SYNERGY",
+          "rationale": "Cross-pass .kloop Crouzeix stability pairs with #131/repulsion/#113 routing diversity to prevent T-pass expert collapse."
+        },
+        "wave1_097_discrepancy_quant": {
+          "relation": "ORTHOGONAL",
+          "rationale": "Hessian-direction discrepancy rounding of expert tensors is decoupled from token-to-expert capacity assignment."
+        },
+        "wave1_routing_topk_lab": {
+          "relation": "ORTHOGONAL",
+          "rationale": "Self-identity entry (single prototype)."
+        }
+      }
+    }
+  },
+  "mece_validation": {
+    "axis_count": 8,
+    "non_transferable_present": true,
+    "total_categories": 9,
+    "unique_item_count": 24,
+    "duplicate_items": 0,
+    "symmetric_composition_verified": true
+  }
+}
