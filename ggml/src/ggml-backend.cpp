@@ -1392,15 +1392,37 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
         GGML_ABORT("pre-allocated tensor (%s) in a buffer (%s) that cannot run the operation (%s)", tensor->name, ggml_backend_buffer_name(buffer), ggml_op_name(tensor->op));
     }
 
-    // GGML_OP_CHECKED_FINITE atomically updates src[1] (status) in place; keep it on status's backend when pre-allocated
+    // GGML_OP_CHECKED_FINITE atomically updates src[1] (status) in place; keep it on status's backend
     if (tensor->op == GGML_OP_CHECKED_FINITE && tensor->src[1] != NULL) {
-        const struct ggml_tensor * status = tensor->src[1];
+        struct ggml_tensor * status = tensor->src[1];
         if (status->buffer || (status->view_src && status->view_src->buffer)) {
             int status_backend_id = ggml_backend_sched_backend_from_buffer(sched, status, tensor);
-            if (status_backend_id != -1) {
-                SET_CAUSE(tensor, "1.status");
+            if (status_backend_id == -1) {
+                ggml_backend_buffer_t buffer = status->view_src ? status->view_src->buffer : status->buffer;
+                GGML_ABORT("pre-allocated status tensor (%s) in a buffer (%s) that cannot run the operation (%s)",
+                           status->name, ggml_backend_buffer_name(buffer), ggml_op_name(tensor->op));
+            }
+            SET_CAUSE(tensor, "1.status");
+            return status_backend_id;
+        }
+        int status_backend_id = tensor_backend_id(status);
+        if (status_backend_id == -1 && status->view_src != NULL) {
+            status_backend_id = tensor_backend_id(status->view_src);
+        }
+        if (status_backend_id != -1) {
+            if (ggml_backend_supports_op(sched->backends[status_backend_id], tensor)) {
+                SET_CAUSE(tensor, "1.status_id");
                 return status_backend_id;
             }
+            for (int b = 0; b < sched->n_backends; b++) {
+                if (ggml_backend_supports_buft(sched->backends[b], sched->bufts[status_backend_id]) &&
+                    ggml_backend_supports_op(sched->backends[b], tensor)) {
+                    SET_CAUSE(tensor, "1.status_buft");
+                    return b;
+                }
+            }
+            GGML_ABORT("status tensor (%s) on backend %s cannot run the operation (%s) in place",
+                       status->name, ggml_backend_name(sched->backends[status_backend_id]), ggml_op_name(tensor->op));
         }
     }
 
@@ -1757,6 +1779,30 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         GGML_ASSERT(*cur_backend_id != -1);
     }
 
+    // pass 4b: reconcile GGML_OP_CHECKED_FINITE with its mutated src[1] (status) owner so
+    // multiple checked_finite nodes or late-assigned status producers never silently shadow-copy status
+    for (int i = 0; i < graph->n_nodes; i++) {
+        struct ggml_tensor * node = graph->nodes[i];
+        if (node->op != GGML_OP_CHECKED_FINITE || node->src[1] == NULL) {
+            continue;
+        }
+        struct ggml_tensor * status = node->src[1];
+        int * cur_backend_id = &tensor_backend_id(node);
+        int status_backend_id = tensor_backend_id(status);
+        if (status_backend_id == -1 && status->view_src != NULL) {
+            status_backend_id = tensor_backend_id(status->view_src);
+        }
+        if (status_backend_id != -1 &&
+            *cur_backend_id != status_backend_id &&
+            !ggml_backend_sched_buffer_supported(sched, status, *cur_backend_id)) {
+            if (node->buffer == NULL && (node->view_src == NULL || node->view_src->buffer == NULL) &&
+                ggml_backend_supports_op(sched->backends[status_backend_id], node)) {
+                *cur_backend_id = status_backend_id;
+                SET_CAUSE(node, "4b.status");
+            }
+        }
+    }
+
     // pass 5: split graph, find tensors that need to be copied
     {
         int i_split = 0;
@@ -1839,6 +1885,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 GGML_ASSERT(src_backend_id != -1); // all inputs should be assigned by now
 
                 if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
+                    if (node->op == GGML_OP_CHECKED_FINITE && j == 1) {
+                        GGML_ABORT("%s: GGML_OP_CHECKED_FINITE (%s) on backend %s cannot mutate status tensor (%s) owned by incompatible backend %s",
+                                   __func__, node->name, ggml_backend_name(sched->backends[cur_backend_id]),
+                                   src->name, ggml_backend_name(sched->backends[src_backend_id]));
+                    }
                     // create a copy of the input in the split's backend
                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];

@@ -2113,6 +2113,336 @@ static void test_patch3_p0_1_hard_exclusion_and_iso_coverage(const std::vector<B
     }
 }
 
+static void test_patch3_scheduler_and_vk_graph_optimize_status(const std::vector<BackendFixture> & backends) {
+    ggml_backend_t cpu = nullptr;
+    ggml_backend_t vk  = nullptr;
+    for (const auto & bf : backends) {
+        if (bf.name == "CPU") {
+            cpu = bf.backend;
+        } else if (vk == nullptr && bf.name.rfind("Vulkan", 0) == 0) {
+            vk = bf.backend;
+        }
+    }
+    CHECK(cpu != nullptr);
+    if (vk == nullptr) {
+        return;
+    }
+
+    const float qnan    = std::numeric_limits<float>::quiet_NaN();
+    const float pos_inf = std::numeric_limits<float>::infinity();
+
+    // ------------------------------------------------------------------------
+    // Bug 1 Regression A: CPU-preallocated status (= 8) + Vulkan-computed a (NaN)
+    // ggml_backend_sched MUST NOT copy status to a discarded Vulkan temp buffer;
+    // caller's CPU-owned status MUST become 9!
+    // ------------------------------------------------------------------------
+    {
+        ggml_backend_t sched_backends[2] = { vk, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(sched_backends, nullptr, 2, 1024, false, true);
+        CHECK(sched != nullptr);
+
+        ggml_init_params wp{ 2 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx_vk  = ggml_init(wp);
+        ggml_context * ctx_cpu = ggml_init(wp);
+        ggml_context * ctx_g   = ggml_init(wp);
+
+        ggml_tensor * w_x    = ggml_new_tensor_1d(ctx_vk,  GGML_TYPE_F32, 8);
+        ggml_tensor * w_y    = ggml_new_tensor_1d(ctx_vk,  GGML_TYPE_F32, 8);
+        ggml_tensor * status = ggml_new_tensor_1d(ctx_cpu, GGML_TYPE_I32, 1);
+        ggml_set_name(w_x, "w_x");
+        ggml_set_name(w_y, "w_y");
+        ggml_set_name(status, "cpu_status");
+
+        ggml_backend_buffer_t buf_vk  = ggml_backend_alloc_ctx_tensors(ctx_vk, vk);
+        ggml_backend_buffer_t buf_cpu = ggml_backend_alloc_ctx_tensors(ctx_cpu, cpu);
+        CHECK(buf_vk != nullptr && buf_cpu != nullptr);
+        ggml_backend_buffer_set_usage(buf_vk, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        std::vector<float> hx(8, 1.0f), hy(8, 2.0f);
+        hx[3] = qnan;
+        int32_t init_s = 8;
+        ggml_backend_tensor_set(w_x, hx.data(), 0, hx.size() * sizeof(float));
+        ggml_backend_tensor_set(w_y, hy.data(), 0, hy.size() * sizeof(float));
+        ggml_backend_tensor_set(status, &init_s, 0, sizeof(init_s));
+
+        ggml_tensor * sum     = ggml_add(ctx_g, w_x, w_y);
+        ggml_tensor * checked = ggml_checked_finite(ctx_g, sum, status);
+        ggml_set_output(checked);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, checked);
+
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, sum) == vk);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, checked) == cpu);
+        CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+
+        int32_t got_s = -1;
+        std::vector<float> got_c(8, 0.0f);
+        ggml_backend_tensor_get(status, &got_s, 0, sizeof(got_s));
+        ggml_backend_tensor_get(checked, got_c.data(), 0, got_c.size() * sizeof(float));
+        CHECK(got_s == 9);
+        CHECK(f32_bits(got_c[3]) == 0xff7fffffu);
+        CHECK(got_c[0] == 3.0f);
+
+        ggml_backend_sched_free(sched);
+        ggml_backend_buffer_free(buf_vk);
+        ggml_backend_buffer_free(buf_cpu);
+        ggml_free(ctx_g);
+        ggml_free(ctx_vk);
+        ggml_free(ctx_cpu);
+    }
+
+    // ------------------------------------------------------------------------
+    // Bug 1 Regression B: ggml_set_input(status) (unallocated CPU-assigned leaf)
+    // + Vulkan-computed non-finite a -> status MUST become 9!
+    // ------------------------------------------------------------------------
+    {
+        ggml_backend_t sched_backends[2] = { vk, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(sched_backends, nullptr, 2, 1024, false, true);
+        CHECK(sched != nullptr);
+
+        ggml_init_params wp{ 2 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx_vk = ggml_init(wp);
+        ggml_context * ctx_g  = ggml_init(wp);
+
+        ggml_tensor * w_x = ggml_new_tensor_1d(ctx_vk, GGML_TYPE_F32, 8);
+        ggml_tensor * w_y = ggml_new_tensor_1d(ctx_vk, GGML_TYPE_F32, 8);
+        ggml_backend_buffer_t buf_vk = ggml_backend_alloc_ctx_tensors(ctx_vk, vk);
+        CHECK(buf_vk != nullptr);
+        ggml_backend_buffer_set_usage(buf_vk, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        std::vector<float> hx(8, 1.0f), hy(8, 2.0f);
+        hx[5] = pos_inf;
+        ggml_backend_tensor_set(w_x, hx.data(), 0, hx.size() * sizeof(float));
+        ggml_backend_tensor_set(w_y, hy.data(), 0, hy.size() * sizeof(float));
+
+        ggml_tensor * status = ggml_new_tensor_1d(ctx_g, GGML_TYPE_I32, 1);
+        ggml_set_name(status, "input_status");
+        ggml_set_input(status);
+
+        ggml_tensor * sum     = ggml_add(ctx_g, w_x, w_y);
+        ggml_tensor * checked = ggml_checked_finite(ctx_g, sum, status);
+        ggml_set_output(checked);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, checked);
+
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+        int32_t init_s = 8;
+        ggml_backend_tensor_set(status, &init_s, 0, sizeof(init_s));
+        CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+
+        int32_t got_s = -1;
+        ggml_backend_tensor_get(status, &got_s, 0, sizeof(got_s));
+        CHECK(got_s == 9);
+
+        ggml_backend_sched_free(sched);
+        ggml_backend_buffer_free(buf_vk);
+        ggml_free(ctx_g);
+        ggml_free(ctx_vk);
+    }
+
+    // ------------------------------------------------------------------------
+    // Bug 1 Regression C: Vulkan-owned status + mixed-backend chained checks
+    // ------------------------------------------------------------------------
+    {
+        ggml_backend_t sched_backends[2] = { vk, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(sched_backends, nullptr, 2, 1024, false, true);
+        CHECK(sched != nullptr);
+
+        ggml_init_params wp{ 2 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx_vk  = ggml_init(wp);
+        ggml_context * ctx_cpu = ggml_init(wp);
+        ggml_context * ctx_g   = ggml_init(wp);
+
+        ggml_tensor * w_vk   = ggml_new_tensor_1d(ctx_vk,  GGML_TYPE_F32, 8);
+        ggml_tensor * w_cpu  = ggml_new_tensor_1d(ctx_cpu, GGML_TYPE_F32, 8);
+        ggml_tensor * status = ggml_new_tensor_1d(ctx_vk,  GGML_TYPE_I32, 1);
+        ggml_backend_buffer_t buf_vk  = ggml_backend_alloc_ctx_tensors(ctx_vk, vk);
+        ggml_backend_buffer_t buf_cpu = ggml_backend_alloc_ctx_tensors(ctx_cpu, cpu);
+        CHECK(buf_vk != nullptr && buf_cpu != nullptr);
+        ggml_backend_buffer_set_usage(buf_vk, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_buffer_set_usage(buf_cpu, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        std::vector<float> hvk(8, 1.0f), hcpu(8, 2.0f);
+        hcpu[2] = pos_inf;
+        int32_t init_s = 8;
+        ggml_backend_tensor_set(w_vk,  hvk.data(),  0, hvk.size()  * sizeof(float));
+        ggml_backend_tensor_set(w_cpu, hcpu.data(), 0, hcpu.size() * sizeof(float));
+        ggml_backend_tensor_set(status, &init_s, 0, sizeof(init_s));
+
+        ggml_tensor * c0 = ggml_checked_finite(ctx_g, ggml_scale(ctx_g, w_vk, 1.0f), status);
+        ggml_tensor * c1 = ggml_checked_finite(ctx_g, ggml_scale(ctx_g, w_cpu, 1.0f), status);
+        ggml_tensor * out = ggml_add(ctx_g, c0, c1);
+        ggml_set_output(out);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, out);
+
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, c0) == vk);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, c1) == vk);
+        CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+
+        int32_t got_s = -1;
+        ggml_backend_tensor_get(status, &got_s, 0, sizeof(got_s));
+        CHECK(got_s == 9);
+
+        ggml_backend_sched_free(sched);
+        ggml_backend_buffer_free(buf_vk);
+        ggml_backend_buffer_free(buf_cpu);
+        ggml_free(ctx_g);
+        ggml_free(ctx_vk);
+        ggml_free(ctx_cpu);
+    }
+
+    // ------------------------------------------------------------------------
+    // Bug 2 Regression: Vulkan ggml_vk_graph_optimize MUST NOT reorder a
+    // downstream read of status (CPY / CAST+ADD) ahead of GGML_OP_CHECKED_FINITE!
+    // ------------------------------------------------------------------------
+    {
+        ggml_backend_t sched_backends[2] = { vk, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(sched_backends, nullptr, 2, 1024, false, true);
+        CHECK(sched != nullptr);
+
+        ggml_init_params wp{ 4 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx_vk = ggml_init(wp);
+        ggml_context * ctx_g  = ggml_init(wp);
+
+        ggml_tensor * x_vk    = ggml_new_tensor_1d(ctx_vk, GGML_TYPE_F32, 16);
+        ggml_tensor * y_vk    = ggml_new_tensor_1d(ctx_vk, GGML_TYPE_F32, 16);
+        ggml_tensor * one_vk  = ggml_new_tensor_1d(ctx_vk, GGML_TYPE_F32, 1);
+        ggml_tensor * status  = ggml_new_tensor_1d(ctx_vk, GGML_TYPE_I32, 1);
+        ggml_tensor * cpy_dst = ggml_new_tensor_1d(ctx_vk, GGML_TYPE_I32, 1);
+        ggml_set_name(status, "vk_status");
+        ggml_set_name(cpy_dst, "vk_status_cpy_dst");
+
+        ggml_backend_buffer_t buf_vk = ggml_backend_alloc_ctx_tensors(ctx_vk, vk);
+        CHECK(buf_vk != nullptr);
+        ggml_backend_buffer_set_usage(buf_vk, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        std::vector<float> hx(16, 1.0f), hy(16, 2.0f);
+        hx[7] = qnan;
+        const float one_val = 1.0f;
+        const int32_t init_s = 8;
+        const int32_t init_cpy = -1;
+        ggml_backend_tensor_set(x_vk,    hx.data(), 0, hx.size() * sizeof(float));
+        ggml_backend_tensor_set(y_vk,    hy.data(), 0, hy.size() * sizeof(float));
+        ggml_backend_tensor_set(one_vk,  &one_val,  0, sizeof(one_val));
+        ggml_backend_tensor_set(status,  &init_s,   0, sizeof(init_s));
+        ggml_backend_tensor_set(cpy_dst, &init_cpy, 0, sizeof(init_cpy));
+
+        // Node 0: prep = ADD(x_vk, y_vk) (contains NaN at [7])
+        ggml_tensor * prep = ggml_add(ctx_g, x_vk, y_vk);
+        // Node 1: checked = CHECKED_FINITE(prep, status) -> mutates status 8 -> 9
+        ggml_tensor * checked = ggml_checked_finite(ctx_g, prep, status);
+        // Independent downstream reads of status placed AFTER checked in the graph:
+        // Without Bug 2's fix, ggml_vk_graph_optimize pulled these ahead of checked!
+        ggml_tensor * status_cpy  = ggml_cpy(ctx_g, status, cpy_dst);
+        ggml_tensor * status_f32  = ggml_cast(ctx_g, status, GGML_TYPE_F32);
+        ggml_tensor * status_plus = ggml_add(ctx_g, status_f32, one_vk);
+        ggml_set_output(checked);
+        ggml_set_output(status_cpy);
+        ggml_set_output(status_plus);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, checked);
+        ggml_build_forward_expand(gf, status_cpy);
+        ggml_build_forward_expand(gf, status_plus);
+
+        // ggml_backend_sched_alloc_graph invokes ggml_vk_graph_optimize!
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, checked) == vk);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, status_cpy) == vk);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, status_plus) == vk);
+        CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+
+        int32_t got_s = -1;
+        int32_t got_cpy = -1;
+        float   got_plus = 0.0f;
+        std::vector<float> got_c(16, 0.0f);
+        ggml_backend_tensor_get(status,      &got_s,       0, sizeof(got_s));
+        ggml_backend_tensor_get(cpy_dst,     &got_cpy,     0, sizeof(got_cpy));
+        ggml_backend_tensor_get(status_plus, &got_plus,    0, sizeof(got_plus));
+        ggml_backend_tensor_get(checked,     got_c.data(), 0, got_c.size() * sizeof(float));
+
+        CHECK(got_s == 9);
+        CHECK(got_cpy == 9);
+        CHECK(std::fabs(got_plus - 10.0f) < 1e-6f);
+        CHECK(f32_bits(got_c[7]) == 0xff7fffffu);
+        CHECK(got_c[0] == 3.0f);
+
+        ggml_backend_sched_free(sched);
+        ggml_backend_buffer_free(buf_vk);
+        ggml_free(ctx_g);
+        ggml_free(ctx_vk);
+    }
+
+    // ------------------------------------------------------------------------
+    // Bug 2 Regression B: graph-owned compute status with WAW (reset CPY ->
+    // CHECKED_FINITE) and RAW (CHECKED_FINITE -> status_read) under
+    // ggml_vk_graph_optimize enabled!
+    // ------------------------------------------------------------------------
+    {
+        ggml_backend_t sched_backends[2] = { vk, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(sched_backends, nullptr, 2, 1024, false, true);
+        CHECK(sched != nullptr);
+
+        ggml_init_params wp{ 4 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx_vk = ggml_init(wp);
+        ggml_context * ctx_g  = ggml_init(wp);
+
+        ggml_tensor * x_vk      = ggml_new_tensor_1d(ctx_vk, GGML_TYPE_F32, 16);
+        ggml_tensor * y_vk      = ggml_new_tensor_1d(ctx_vk, GGML_TYPE_F32, 16);
+        ggml_tensor * init_val  = ggml_new_tensor_1d(ctx_vk, GGML_TYPE_I32, 1);
+        ggml_tensor * status    = ggml_new_tensor_1d(ctx_vk, GGML_TYPE_I32, 1);
+        ggml_backend_buffer_t buf_vk = ggml_backend_alloc_ctx_tensors(ctx_vk, vk);
+        CHECK(buf_vk != nullptr);
+        ggml_backend_buffer_set_usage(buf_vk, GGML_BACKEND_BUFFER_USAGE_ANY);
+
+        std::vector<float> hx(16, 1.0f), hy(16, 2.0f);
+        hx[4] = pos_inf;
+        const int32_t reset_to = 8;
+        const int32_t stale_s  = 0x7f; // must be overwritten by reset_cpy BEFORE checked_finite!
+        ggml_backend_tensor_set(x_vk,     hx.data(), 0, hx.size() * sizeof(float));
+        ggml_backend_tensor_set(y_vk,     hy.data(), 0, hy.size() * sizeof(float));
+        ggml_backend_tensor_set(init_val, &reset_to, 0, sizeof(reset_to));
+        ggml_backend_tensor_set(status,   &stale_s,  0, sizeof(stale_s));
+
+        ggml_tensor * prep      = ggml_add(ctx_g, x_vk, y_vk);
+        ggml_tensor * reset_cpy = ggml_cpy(ctx_g, init_val, status);
+        ggml_tensor * checked   = ggml_checked_finite(ctx_g, prep, status);
+        ggml_tensor * read_f32  = ggml_cast(ctx_g, status, GGML_TYPE_F32);
+        ggml_set_output(checked);
+        ggml_set_output(read_f32);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, prep);
+        ggml_build_forward_expand(gf, reset_cpy);
+        ggml_build_forward_expand(gf, checked);
+        ggml_build_forward_expand(gf, read_f32);
+
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, reset_cpy) == vk);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, checked) == vk);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, read_f32) == vk);
+        CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+
+        int32_t got_s = -1;
+        float   got_f = 0.0f;
+        ggml_backend_tensor_get(status,   &got_s, 0, sizeof(got_s));
+        ggml_backend_tensor_get(read_f32, &got_f, 0, sizeof(got_f));
+        CHECK(got_s == 9);
+        CHECK(std::fabs(got_f - 9.0f) < 1e-6f);
+
+        ggml_backend_sched_free(sched);
+        ggml_backend_buffer_free(buf_vk);
+        ggml_free(ctx_g);
+        ggml_free(ctx_vk);
+    }
+}
+
 #ifdef SANDRUNE_TEST_INTERNAL_GRAPH
 struct test_moe_graph_builder : public llm_graph_context {
     using llm_graph_context::llm_graph_context;
@@ -2373,6 +2703,7 @@ int main() {
     auto backends = open_test_backends();
     test_patch3_stable_topk_and_checked_finite(backends);
     test_patch3_p0_1_hard_exclusion_and_iso_coverage(backends);
+    test_patch3_scheduler_and_vk_graph_optimize_status(backends);
 #ifdef SANDRUNE_TEST_INTERNAL_GRAPH
     test_patch3_variable_k_build_moe_ffn(backends);
 #endif

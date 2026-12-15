@@ -22646,7 +22646,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 }
                 if (!ggml_op_is_empty(r->op)) {
                     add_root(run_write_roots, r);
-                    if (r->op == GGML_OP_CPY && r->src[1]) {
+                    if ((r->op == GGML_OP_CPY || r->op == GGML_OP_CHECKED_FINITE) && r->src[1]) {
                         add_root(run_write_roots, r->src[1]);
                     }
                 }
@@ -22664,7 +22664,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     if (has_root(run_read_roots, t) || has_root(run_write_roots, t)) {
                         return false;
                     }
-                    if (t->op == GGML_OP_CPY && t->src[1] &&
+                    if ((t->op == GGML_OP_CPY || t->op == GGML_OP_CHECKED_FINITE) && t->src[1] &&
                             (has_root(run_read_roots, t->src[1]) || has_root(run_write_roots, t->src[1]))) {
                         return false;
                     }
@@ -22776,8 +22776,19 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
 
     auto const &is_src_of = [&is_empty](const ggml_tensor *dst, const ggml_tensor *src) -> bool {
         auto const &base = [](const ggml_tensor * tensor) {
-            return tensor->view_src ? tensor->view_src : tensor;
+            while (tensor->view_src) {
+                tensor = tensor->view_src;
+            }
+            return tensor;
         };
+        auto const &extra_write_base = [&base](const ggml_tensor * tensor) -> const ggml_tensor * {
+            if ((tensor->op == GGML_OP_CHECKED_FINITE || tensor->op == GGML_OP_CPY) && tensor->src[1]) {
+                return base(tensor->src[1]);
+            }
+            return nullptr;
+        };
+        const ggml_tensor * src_w2 = extra_write_base(src);
+        const ggml_tensor * dst_w2 = extra_write_base(dst);
         for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
             if (dst->src[s] == src) {
                 return true;
@@ -22789,8 +22800,29 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             if (dst->src[s] && base(dst->src[s]) == base(src)) {
                 return true;
             }
+            // A source of dst may read storage mutated in place via src's extra write target (e.g. CHECKED_FINITE status).
+            if (dst->src[s] && src_w2 && base(dst->src[s]) == src_w2) {
+                return true;
+            }
             // Moving dst forward may overwrite storage still read through a view by src.
             if (src->src[s] && base(dst) == base(src->src[s])) {
+                return true;
+            }
+            // Moving dst forward may mutate its extra write target (e.g. CHECKED_FINITE status) still read by src.
+            if (src->src[s] && dst_w2 && dst_w2 == base(src->src[s])) {
+                return true;
+            }
+        }
+        // Keep views of an in-place mutated target ordered after the mutating op.
+        if (src_w2 && dst->view_src && base(dst->view_src) == src_w2) {
+            return true;
+        }
+        // WAW hazards involving extra write targets (e.g. reset -> CHECKED_FINITE, or chained CHECKED_FINITE).
+        if (!is_empty(dst) && !is_empty(src)) {
+            if (src_w2 && (base(dst) == src_w2 || (dst_w2 && dst_w2 == src_w2))) {
+                return true;
+            }
+            if (dst_w2 && base(src) == dst_w2) {
                 return true;
             }
         }
@@ -23172,6 +23204,17 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             if (ok) {
                 current_set.push_back(j);
 
+                auto const &has_unscheduled_dep = [&](int k_idx) -> bool {
+                    for (int c = first_unused; c < k_idx; ++c) {
+                        if (!used[c] &&
+                            std::find(current_set.begin(), current_set.end(), c) == current_set.end() &&
+                            is_src_of(graph->nodes[k_idx], graph->nodes[c])) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+
                 int rope_idx = j;
 
                 // When we've found RMS_NORM + MUL, try to find a ROPE that uses it
@@ -23183,7 +23226,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                             graph->nodes[k]->src[0] == graph->nodes[j] &&
                             // Check that other srcs are already valid
                             graph->nodes[k]->src[1]->op == GGML_OP_NONE &&
-                            (graph->nodes[k]->src[2] == nullptr || graph->nodes[k]->src[2]->op == GGML_OP_NONE)) {
+                            (graph->nodes[k]->src[2] == nullptr || graph->nodes[k]->src[2]->op == GGML_OP_NONE) &&
+                            !has_unscheduled_dep(k)) {
                             rope_idx = k;
                             current_set.push_back(rope_idx);
                             used[rope_idx] = true;
@@ -23236,7 +23280,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                         if (graph->nodes[k]->op == GGML_OP_MUL &&
                             graph->nodes[k]->src[0] == graph->nodes[j] &&
                             // src1 must either be weights or already processed
-                            (graph->nodes[k]->src[1]->op == GGML_OP_NONE || used_node_set.find(graph->nodes[k]->src[1]) != used_node_set.end())) {
+                            (graph->nodes[k]->src[1]->op == GGML_OP_NONE || used_node_set.find(graph->nodes[k]->src[1]) != used_node_set.end()) &&
+                            !has_unscheduled_dep(k)) {
                             current_set.push_back(k);
                             used[k] = true;
                             break;
@@ -23251,7 +23296,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                         if (graph->nodes[k]->op == GGML_OP_ADD &&
                             graph->nodes[k]->src[0] == graph->nodes[j] &&
                             // src1 must either be weights or already processed
-                            (graph->nodes[k]->src[1]->op == GGML_OP_NONE || used_node_set.find(graph->nodes[k]->src[1]) != used_node_set.end())) {
+                            (graph->nodes[k]->src[1]->op == GGML_OP_NONE || used_node_set.find(graph->nodes[k]->src[1]) != used_node_set.end()) &&
+                            !has_unscheduled_dep(k)) {
                             current_set.push_back(k);
                             used[k] = true;
                             break;
@@ -23264,7 +23310,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     graph->nodes[j-1]->op == GGML_OP_SSM_CONV) {
                     for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
                         if (graph->nodes[k]->op == GGML_OP_UNARY &&
-                            graph->nodes[k]->src[0] == graph->nodes[j]) {
+                            graph->nodes[k]->src[0] == graph->nodes[j] &&
+                            !has_unscheduled_dep(k)) {
                             current_set.push_back(k);
                             used[k] = true;
                             break;
@@ -23287,7 +23334,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                         if (!ggml_vk_can_fuse_unary_mul(graph, j, k)) {
                             continue;
                         }
-                        if (match_mul_reshape_fwht(k)) {
+                        if (match_mul_reshape_fwht(k) || has_unscheduled_dep(k)) {
                             continue;
                         }
                         current_set.push_back(k);
