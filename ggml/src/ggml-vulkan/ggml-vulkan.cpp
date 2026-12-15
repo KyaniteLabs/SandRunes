@@ -4272,19 +4272,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #endif
         for (const auto type : non_lut_quant_types) {
             const std::vector<vk_tile_config> * tc_q = &tc_mmq;
-            std::vector<vk_tile_config> tc_mmq_q8_nv;
-            if (type == GGML_TYPE_Q8_0 && !ggml_vk_agx_tuning_disabled() &&
+            std::vector<vk_tile_config> tc_mmq_nv_l;
+            if ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) &&
+                !ggml_vk_agx_tuning_disabled() &&
                 device->vendor_id == VK_VENDOR_ID_NVIDIA &&
                 device->architecture != vk_device_architecture::NVIDIA_PRE_TURING &&
                 device->coopmat_m == 16u && device->coopmat_n == 16u && device->coopmat_k == 16u &&
-                mm_warp_8 == 32u) {
-                const std::vector<uint32_t> wt_q8_l = { 256u, 128u, 128u, 64u, 32u, 64u, 2u, 16u, 16u, 16u, 32u };
-                if (ggml_vk_matmul_shmem_support(device, wt_q8_l, false, GGML_TYPE_Q8_0)) {
-                    tc_mmq_q8_nv = tc_mmq;
-                    // Evolved by Sandrune-Evolve (ABBA +14.26% on RTX 2060: 9.07 -> 10.37 TFLOPS, 162 -> 104 regs, max_diff=0.0):
-                    // 8-warp (256t) 128x128 BK=64 WM=32 WN=64 doubles occupancy and cuts register pressure for Q8_0.
-                    tc_mmq_q8_nv[2] = { wt_q8_l, { 128u, 128u, 1u }, 64u };
-                    tc_q = &tc_mmq_q8_nv;
+                mm_warp_8 == 32u && tc_mmq.size() > 2u) {
+                const std::vector<uint32_t> wt_nv_l = { 256u, 128u, 128u, 64u, 32u, 64u, 2u, 16u, 16u, 16u, 32u };
+                if (ggml_vk_matmul_shmem_support(device, wt_nv_l, false, type)) {
+                    tc_mmq_nv_l = tc_mmq;
+                    // Evolved by Sandrune-Evolve on RTX 2060 (all max_diff=0.0):
+                    // Q8_0 +14.26% (9.07 -> 10.37 TF), Q4_K +22.83% (11.86 TF), Q5_K +74.30% (11.38 TF).
+                    // 8-warp (256t) 128x128 BK=64 WM=32 WN=64 doubles occupancy and cuts register pressure
+                    // (35.0 KiB f16acc with COOPMAT_STAGE_ALIAS_BUF_A, 43.0 KiB f32acc <= 48 KiB Turing shmem).
+                    tc_mmq_nv_l[2] = { wt_nv_l, { 128u, 128u, 1u }, 64u };
+                    tc_q = &tc_mmq_nv_l;
                 }
             }
             if (device->coopmat_acc_f16_support) {

@@ -94,6 +94,7 @@ def run_qemu_and_verify(
     expect_rc: int | None = None,
     expect_cpu_path: str | None = None,
     expect_smp_cores: int | None = None,
+    expect_pci_min_devs: int | None = None,
 ) -> dict[str, object]:
     if arch not in ("x86_64", "aarch64"):
         raise QemuError(f"Unsupported arch: {arch!r}")
@@ -226,6 +227,7 @@ def run_qemu_and_verify(
                     serial_log,
                     expect_cpu_path=expect_cpu_path,
                     expect_smp_cores=expect_smp_cores,
+                    expect_pci_min_devs=expect_pci_min_devs,
                 )
             except compare.CompareError as exc:
                 raise QemuError(f"Comparison failed: {exc}") from exc

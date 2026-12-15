@@ -15,15 +15,22 @@ static const EFI_GUID GUID_FILE_INFO = {
 
 #define BM_MAX_FILE_BYTES (512ull * 1024ull * 1024ull)
 
-static EFI_STATUS read_esp_file(
+static EFI_STATUS read_esp_file_ex(
     EFI_FILE_PROTOCOL * root,
     const uint16_t * path,
     uint64_t * out_phys,
-    uint64_t * out_size)
+    uint64_t * out_size,
+    uint32_t * out_fw_status)
 {
+    if (out_fw_status) {
+        *out_fw_status = BM_FW_IO_ERR;
+    }
     EFI_FILE_PROTOCOL * fh = NULL;
     EFI_STATUS st = root->Open(root, &fh, path, EFI_FILE_MODE_READ, 0ull);
     if (st != EFI_SUCCESS || !fh) {
+        if (out_fw_status) {
+            *out_fw_status = (st == EFI_NOT_FOUND) ? BM_FW_MISSING : BM_FW_IO_ERR;
+        }
         return (st != EFI_SUCCESS) ? st : EFI_NOT_FOUND;
     }
 
@@ -38,6 +45,9 @@ static EFI_STATUS read_esp_file(
     const EFI_FILE_INFO * fi = (const EFI_FILE_INFO *)info_buf;
     uint64_t fsize = fi->FileSize;
     if (fsize == 0ull || fsize > BM_MAX_FILE_BYTES) {
+        if (out_fw_status) {
+            *out_fw_status = (fsize == 0ull) ? BM_FW_EMPTY : BM_FW_OVERSIZE;
+        }
         fh->Close(fh);
         return EFI_BAD_BUFFER_SIZE;
     }
@@ -46,6 +56,9 @@ static EFI_STATUS read_esp_file(
     EFI_PHYSICAL_ADDRESS phys = 0;
     st = g_st->BootServices->AllocatePages(AllocateAnyPages, EfiLoaderData, (uintptr_t)pages, &phys);
     if (st != EFI_SUCCESS || phys == 0ull) {
+        if (out_fw_status) {
+            *out_fw_status = BM_FW_OOM;
+        }
         fh->Close(fh);
         return (st != EFI_SUCCESS) ? st : EFI_OUT_OF_RESOURCES;
     }
@@ -68,7 +81,19 @@ static EFI_STATUS read_esp_file(
     fh->Close(fh);
     *out_phys = phys;
     *out_size = fsize;
+    if (out_fw_status) {
+        *out_fw_status = BM_FW_LOADED;
+    }
     return EFI_SUCCESS;
+}
+
+static EFI_STATUS read_esp_file(
+    EFI_FILE_PROTOCOL * root,
+    const uint16_t * path,
+    uint64_t * out_phys,
+    uint64_t * out_size)
+{
+    return read_esp_file_ex(root, path, out_phys, out_size, NULL);
 }
 
 EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) {
@@ -100,6 +125,7 @@ EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) {
 
     static const uint16_t path_model[] = { '\\','M','O','D','E','L','.','G','G','U','F', 0 };
     static const uint16_t path_run[]   = { '\\','R','U','N','.','B','I','N', 0 };
+    static const uint16_t path_fw[]    = { '\\','S','A','N','D','R','U','N','E','\\','F','W','\\','G','P','U','.','B','I','N', 0 };
 
     st = read_esp_file(root, path_model, &b->model_phys, &b->model_size);
     if (st != EFI_SUCCESS) {
@@ -109,11 +135,19 @@ EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) {
     }
 
     st = read_esp_file(root, path_run, &b->run_phys, &b->run_size);
-    root->Close(root);
     if (st != EFI_SUCCESS) {
+        root->Close(root);
         bm_uart_puts("BM1 ERROR stage=read_run code=BM_ERR_IO\n");
         return st;
     }
+
+    /* Optional GPU firmware blob (ESP:\SANDRUNE\FW\GPU.BIN); missing/invalid blob falls back to SMP CPU */
+    b->gpu_fw_status = BM_FW_MISSING;
+    if (read_esp_file_ex(root, path_fw, &b->gpu_fw_phys, &b->gpu_fw_size, &b->gpu_fw_status) == EFI_SUCCESS) {
+        bm_sha256((const uint8_t *)(uintptr_t)b->gpu_fw_phys, (size_t)b->gpu_fw_size, b->gpu_fw_sha256);
+        b->gpu_fw_present = 1u;
+    }
+    root->Close(root);
 
     /* Validate GGUF, RUN.BIN, and exact combined arena plan BEFORE ExitBootServices */
     bm_sha256((const uint8_t *)(uintptr_t)b->model_phys, (size_t)b->model_size, b->model_sha256);

@@ -90,8 +90,24 @@ def _inspect_pe32plus(efi_path: Path, arch: str, ci_mode: bool) -> dict[str, obj
             if re.search(r"\boutl\b|\$0xf4\b", dres.stdout, re.IGNORECASE):
                 raise SystemExit(f"ERROR: production {efi_path} contains forbidden debug exit outl/$0xf4")
         elif arch == "aarch64":
-            if re.search(r"\b(?:hvc|smc)\b", dres.stdout, re.IGNORECASE):
-                raise SystemExit(f"ERROR: production {efi_path} contains forbidden debug exit hvc/smc")
+            if re.search(r"#0x8400\b|\bhlt\s+#0xf000\b", dres.stdout, re.IGNORECASE):
+                raise SystemExit(f"ERROR: production {efi_path} contains forbidden debug exit PSCI_SYSTEM_OFF/hlt")
+            dis_lines = dres.stdout.splitlines()
+            psci_cpu_on_count = 0
+            for idx, ln in enumerate(dis_lines):
+                if re.search(r"\b(?:hvc|smc)\b", ln, re.IGNORECASE):
+                    prev1 = dis_lines[idx - 1] if idx >= 1 else ""
+                    prev2 = dis_lines[idx - 2] if idx >= 2 else ""
+                    is_cpu_on = (
+                        bool(re.search(r"\bmov\s+[xw]0,\s*#0x3\b", prev2, re.IGNORECASE))
+                        and bool(re.search(r"\bmovk\s+[xw]0,\s*#0xc400,\s*lsl\s*#16\b", prev1, re.IGNORECASE))
+                        and bool(re.search(r"\b(?:hvc|smc)\s+#(?:0x)?0\b", ln, re.IGNORECASE))
+                    )
+                    if not is_cpu_on:
+                        raise SystemExit(f"ERROR: production {efi_path} contains forbidden debug exit hvc/smc")
+                    psci_cpu_on_count += 1
+            if psci_cpu_on_count > 2:
+                raise SystemExit(f"ERROR: production {efi_path} has unexpected hvc/smc count ({psci_cpu_on_count})")
 
     return {"efi": str(efi_path), "arch": arch, "sections": len(sec_blocks), "pe_ok": True}
 
@@ -143,14 +159,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if report["ready"] else 1
 
 
-def _build_efi(out_dir: Path, ci_mode: bool, arch: str = "x86_64") -> Path:
-    sub_out = out_dir / f"efi-{arch}-{'ci' if ci_mode else 'prod'}"
+def _build_efi(out_dir: Path, ci_mode: bool, arch: str = "x86_64", target: str = "generic") -> Path:
+    if target == "steamdeck" and arch != "x86_64":
+        raise SystemExit(f"ERROR: --target steamdeck requires --arch x86_64 (got {arch!r})")
+    sub_out = out_dir / f"efi-{arch}-{'ci' if ci_mode else 'prod'}-{target}"
     sub_out.mkdir(parents=True, exist_ok=True)
     _run_checked([
         "make", "-C", str(_BM_ROOT),
         f"ARCH={arch}",
         f"OUT={sub_out.resolve()}",
         f"BM_CI={1 if ci_mode else 0}",
+        f"BM_TARGET={target}",
     ])
     efi_name = "BOOTX64.EFI" if arch == "x86_64" else "BOOTAA64.EFI"
     efi_path = sub_out / efi_name
@@ -176,18 +195,91 @@ def _build_host_oracle(out_dir: Path) -> Path:
 
 
 def cmd_build(args: argparse.Namespace) -> int:
+    target = getattr(args, "target", "generic")
     arch = args.arch
+    if target == "steamdeck" and arch != "x86_64":
+        raise SystemExit(f"ERROR: --target steamdeck requires --arch x86_64 (got {arch!r})")
+    model_arg = getattr(args, "model", None)
+    model_path: Path | None = None
+    prompt = getattr(args, "prompt", "Once")
+    tokens = int(getattr(args, "tokens", 32))
+    ctx = int(getattr(args, "ctx", 256))
+    if model_arg is not None:
+        model_path = _require_ordinary_file(Path(model_arg).resolve(), "--model")
+        model_size = model_path.stat().st_size
+        if model_size > image.BM_GUEST_MAX_FILE_BYTES:
+            raise SystemExit(
+                f"ERROR: --model exceeds bare-metal guest 512 MiB max file size "
+                f"({image.BM_GUEST_MAX_FILE_BYTES} bytes, got {model_size} bytes): {model_path}"
+            )
+        _reject_ctrl(prompt, "--prompt")
+        if tokens < 1 or tokens > 256:
+            raise SystemExit("ERROR: --tokens must be in 1..256")
+        if ctx < 8 or ctx > 2048:
+            raise SystemExit("ERROR: --ctx must be in 8..2048")
+
     out_dir = _require_writable_dir(Path(args.out).resolve(), "--out")
-    efi_prod = _build_efi(out_dir, ci_mode=False, arch=arch)
-    efi_ci = _build_efi(out_dir, ci_mode=True, arch=arch)
+    img_out: Path | None = None
+    if model_path is not None:
+        img_name = "sandrune-steamdeck.img" if target == "steamdeck" else "sandrune-bm.img"
+        img_out = out_dir / img_name
+        if img_out.exists():
+            raise SystemExit(f"ERROR: output image already exists (require fresh output): {img_out}")
+
+    efi_prod = _build_efi(out_dir, ci_mode=False, arch=arch, target=target)
+    efi_ci = _build_efi(out_dir, ci_mode=True, arch=arch, target=target)
     ref_bin = _build_host_oracle(out_dir)
-    print(f"BUILD_OK arch={arch} prod_efi={efi_prod} ci_efi={efi_ci} oracle={ref_bin}")
+
+    if model_path is not None and img_out is not None:
+        run_bin = out_dir / "RUN.BIN"
+        ref_out = out_dir / "ref.bin"
+        _run_checked([
+            str(ref_bin), "--quiet",
+            "--model", str(model_path),
+            "--prompt", prompt,
+            "--ctx", str(ctx),
+            "--tokens", str(tokens),
+            "--run-out", str(run_bin),
+            "--ref-out", str(ref_out),
+        ])
+        image.build_esp_image(efi_prod, model_path, run_bin, img_out, arch=arch)
+
+    if target == "steamdeck":
+        manifest = {
+            "target": "steamdeck",
+            "arch": arch,
+            "cpu_profile": "AMD Zen 2 4C/8T AVX2+FMA SMP",
+            "gpu_probe": "AMD Van Gogh RDNA2 (1002:163f) PCIe ECAM + UC MMIO + SMP CPU fallback",
+            "display": "UEFI GOP 1280x800 / 800x1280 linear framebuffer",
+            "prod_efi": str(efi_prod),
+            "prod_efi_sha256": image.sha256_file(efi_prod),
+            "ci_efi": str(efi_ci),
+            "ci_efi_sha256": image.sha256_file(efi_ci),
+            "oracle": str(ref_bin),
+            "usb_image": str(img_out) if img_out is not None else None,
+            "usb_image_sha256": image.sha256_file(img_out) if img_out is not None else None,
+            "boot_instructions": "Flash image to USB drive, power off Steam Deck, hold Vol- + press Power, select USB EFI device.",
+            "docs": "baremetal/docs/STEAMDECK-BAREMETAL.md",
+        }
+        (out_dir / "steamdeck-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    extra = f" usb_image={img_out}" if img_out is not None else ""
+    print(f"BUILD_OK target={target} arch={arch} prod_efi={efi_prod} ci_efi={efi_ci} oracle={ref_bin}{extra}")
     return 0
 
 
 def cmd_image(args: argparse.Namespace) -> int:
+    target = getattr(args, "target", "generic")
     arch = args.arch
+    if target == "steamdeck" and arch != "x86_64":
+        raise SystemExit(f"ERROR: --target steamdeck requires --arch x86_64 (got {arch!r})")
     model_path = _require_ordinary_file(Path(args.model).resolve(), "--model")
+    model_size = model_path.stat().st_size
+    if model_size > image.BM_GUEST_MAX_FILE_BYTES:
+        raise SystemExit(
+            f"ERROR: --model exceeds bare-metal guest 512 MiB max file size "
+            f"({image.BM_GUEST_MAX_FILE_BYTES} bytes, got {model_size} bytes): {model_path}"
+        )
     _reject_ctrl(args.prompt, "--prompt")
     if args.tokens < 1 or args.tokens > 256:
         raise SystemExit("ERROR: --tokens must be in 1..256")
@@ -195,11 +287,12 @@ def cmd_image(args: argparse.Namespace) -> int:
         raise SystemExit("ERROR: --ctx must be in 8..2048")
     out_dir = _require_writable_dir(Path(args.out).resolve(), "--out")
 
-    img_out = out_dir / "sandrune-bm.img"
+    img_name = "sandrune-steamdeck.img" if target == "steamdeck" else "sandrune-bm.img"
+    img_out = out_dir / img_name
     if img_out.exists():
         raise SystemExit(f"ERROR: output image already exists (require fresh output): {img_out}")
 
-    efi_path = _build_efi(out_dir, ci_mode=bool(args.ci), arch=arch)
+    efi_path = _build_efi(out_dir, ci_mode=bool(args.ci), arch=arch, target=target)
     ref_bin = _build_host_oracle(out_dir)
     run_bin = out_dir / "RUN.BIN"
     ref_out = out_dir / "ref.bin"
@@ -213,7 +306,7 @@ def cmd_image(args: argparse.Namespace) -> int:
         "--ref-out", str(ref_out),
     ])
     info = image.build_esp_image(efi_path, model_path, run_bin, img_out, arch=arch)
-    print(f"IMAGE_READY arch={arch} path={info['image']} sha256={image.sha256_file(img_out)}")
+    print(f"IMAGE_READY target={target} arch={arch} path={info['image']} sha256={image.sha256_file(img_out)}")
     return 0
 
 
@@ -248,7 +341,11 @@ def _run_hosted_core_tests(out_dir: Path, cases: list[tuple[Path, Path, Path]]) 
         _BM_ROOT / "core" / "llama.c",
         _BM_ROOT / "core" / "quant.c",
         _BM_ROOT / "core" / "console.c",
+        _BM_ROOT / "gpu" / "gpu.c",
         _BM_ROOT / "arch" / "x86_64" / "acpi.c",
+        _BM_ROOT / "arch" / "x86_64" / "pci.c",
+        _BM_ROOT / "arch" / "x86_64" / "paging.c",
+        _BM_ROOT / "arch" / "aarch64" / "acpi_fdt.c",
         _BM_ROOT / "kernels" / "x86_64" / "avx2.c",
         _BM_ROOT / "efi" / "entry.c",
     ]
@@ -380,6 +477,7 @@ def cmd_test(args: argparse.Namespace) -> int:
                 expect_rc=33,
                 expect_cpu_path=exp_path,
                 expect_smp_cores=smp_n,
+                expect_pci_min_devs=1,
             )
             results[label] = res
 
@@ -447,14 +545,20 @@ def cmd_test(args: argparse.Namespace) -> int:
         neg_summary = {"bad_hash_rc": neg_res["qemu_rc"], "missing_model_rc": miss_res["qemu_rc"]}
     else:
         qemu_runs = [
-            ("arm64_f32_max_el1", "f32_once", "max", 1, "NEON", False),
-            ("arm64_f32_max_el2", "f32_once", "max", 1, "NEON", True),
-            ("arm64_f32_a72_el1", "f32_once", "cortex-a72", 1, "NEON", False),
-            ("arm64_mixed_max_el1", "mixed_once", "max", 1, "NEON", False),
-            ("arm64_q8_0_max_el1", "q8_0_once", "max", 1, "NEON", False),
-            ("arm64_q4_k_max_el1", "q4_k_once", "max", 1, "NEON", False),
-            ("arm64_q6_k_max_el1", "q6_k_once", "max", 1, "NEON", False),
-            ("arm64_q6_k_max_el2", "q6_k_once", "max", 1, "NEON", True),
+            ("arm64_f32_max_el1_smp1", "f32_once", "max", 1, "NEON", False),
+            ("arm64_f32_max_el1_smp4", "f32_once", "max", 4, "NEON", False),
+            ("arm64_f32_max_el2_smp1", "f32_once", "max", 1, "NEON", True),
+            ("arm64_f32_max_el2_smp4", "f32_once", "max", 4, "NEON", True),
+            ("arm64_f32_a72_el1_smp4", "f32_once", "cortex-a72", 4, "NEON", False),
+            ("arm64_mixed_max_el1_smp1", "mixed_once", "max", 1, "NEON", False),
+            ("arm64_mixed_max_el1_smp4", "mixed_once", "max", 4, "NEON", False),
+            ("arm64_q8_0_max_el1_smp1", "q8_0_once", "max", 1, "NEON", False),
+            ("arm64_q8_0_max_el1_smp4", "q8_0_once", "max", 4, "NEON", False),
+            ("arm64_q4_k_max_el1_smp1", "q4_k_once", "max", 1, "NEON", False),
+            ("arm64_q4_k_max_el1_smp4", "q4_k_once", "max", 4, "NEON", False),
+            ("arm64_q6_k_max_el1_smp1", "q6_k_once", "max", 1, "NEON", False),
+            ("arm64_q6_k_max_el1_smp4", "q6_k_once", "max", 4, "NEON", False),
+            ("arm64_q6_k_max_el2_smp4", "q6_k_once", "max", 4, "NEON", True),
         ]
         for label, cname, cpu_model, smp_n, exp_path, virt_el2 in qemu_runs:
             _, _, ref_p, img_p = case_dirs[cname]
@@ -471,9 +575,25 @@ def cmd_test(args: argparse.Namespace) -> int:
                 timeout_s=30.0,
                 expect_rc=0,
                 expect_cpu_path=exp_path,
-                expect_smp_cores=1,
+                expect_smp_cores=smp_n,
             )
             results[label] = res
+
+        # Verify exact ARM64 -smp 1 vs -smp 4 logit parity (NMSE < 1e-12) across EL1, EL2 & all quant families
+        for pair_name, s1_lbl, s4_lbl in (
+            ("arm64_f32_el1", "arm64_f32_max_el1_smp1", "arm64_f32_max_el1_smp4"),
+            ("arm64_f32_el2", "arm64_f32_max_el2_smp1", "arm64_f32_max_el2_smp4"),
+            ("arm64_mixed_el1", "arm64_mixed_max_el1_smp1", "arm64_mixed_max_el1_smp4"),
+            ("arm64_q8_0_el1", "arm64_q8_0_max_el1_smp1", "arm64_q8_0_max_el1_smp4"),
+            ("arm64_q4_k_el1", "arm64_q4_k_max_el1_smp1", "arm64_q4_k_max_el1_smp4"),
+            ("arm64_q6_k_el1", "arm64_q6_k_max_el1_smp1", "arm64_q6_k_max_el1_smp4"),
+            ("arm64_q6_k_el2", "arm64_q6_k_max_el1_smp1", "arm64_q6_k_max_el2_smp4"),
+        ):
+            smp_parity[pair_name] = compare.compare_serial_logits(
+                out_dir / f"{s1_lbl}.serial.log",
+                out_dir / f"{s4_lbl}.serial.log",
+                nmse_limit=1e-12,
+            )
         neg_summary = {}
 
     summary = {
@@ -507,11 +627,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     pb = sub.add_parser("build", help="Build production & CI EFI image + host CPU oracle")
     pb.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
+    pb.add_argument("--target", default="generic", choices=["generic", "steamdeck"])
+    pb.add_argument("--model", default=None, help="Optional GGUF model to also emit a bootable USB ESP image")
+    pb.add_argument("--prompt", default="Once")
+    pb.add_argument("--ctx", type=int, default=256)
+    pb.add_argument("--tokens", type=int, default=32)
     pb.add_argument("--out", required=True)
     pb.set_defaults(fn=cmd_build)
 
     pi = sub.add_parser("image", help="Build a bootable GPT+FAT32 ESP disk image")
     pi.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
+    pi.add_argument("--target", default="generic", choices=["generic", "steamdeck"])
     pi.add_argument("--model", required=True)
     pi.add_argument("--prompt", default="Once")
     pi.add_argument("--ctx", type=int, default=64)
