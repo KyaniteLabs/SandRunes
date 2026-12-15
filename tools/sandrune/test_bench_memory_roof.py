@@ -208,22 +208,34 @@ def test_resolve_spirv_tool_precedence() -> None:
         path_dir = root / "pathbin"
         override_dir.mkdir()
         path_dir.mkdir()
-        tool_ovr = override_dir / "dummy_spv_tool"
-        tool_path = path_dir / "dummy_spv_tool"
-        tool_ovr.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
-        tool_path.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
-        os.chmod(tool_ovr, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
-        os.chmod(tool_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+        if sys.platform == "win32":
+            tool_ovr = override_dir / "dummy_spv_tool.exe"
+            tool_path = path_dir / "dummy_spv_tool.exe"
+            tool_ovr.write_bytes(b"MZ")
+            tool_path.write_bytes(b"MZ")
+        else:
+            tool_ovr = override_dir / "dummy_spv_tool"
+            tool_path = path_dir / "dummy_spv_tool"
+            tool_ovr.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            tool_path.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            os.chmod(tool_ovr, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+            os.chmod(tool_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
 
         old_ovr = os.environ.get("SANDRUNE_SPIRV_BIN_DIR")
         old_path = os.environ.get("PATH", "")
         try:
-            os.environ["PATH"] = f"{path_dir}:{old_path}"
+            os.environ["PATH"] = f"{path_dir}{os.pathsep}{old_path}" if old_path else str(path_dir)
             os.environ["SANDRUNE_SPIRV_BIN_DIR"] = str(override_dir)
-            check(bmr.resolve_spirv_tool("dummy_spv_tool") == tool_ovr, "SANDRUNE_SPIRV_BIN_DIR should win over PATH")
+            check(
+                bmr.resolve_spirv_tool("dummy_spv_tool").resolve() == tool_ovr.resolve(),
+                "SANDRUNE_SPIRV_BIN_DIR should win over PATH",
+            )
 
             os.environ["SANDRUNE_SPIRV_BIN_DIR"] = str(root / "nonexistent")
-            check(bmr.resolve_spirv_tool("dummy_spv_tool") == tool_path, "PATH should win when override absent")
+            check(
+                bmr.resolve_spirv_tool("dummy_spv_tool").resolve() == tool_path.resolve(),
+                "PATH should win when override absent",
+            )
 
             os.environ["PATH"] = str(root / "empty_path")
             expect_raises(lambda: bmr.resolve_spirv_tool("definitely_missing_spirv_tool"), "missing spirv tool")
@@ -361,7 +373,16 @@ def test_fake_probe_cli_e2e() -> None:
             f"#!/usr/bin/env python3\nimport sys\nprint({receipt_json!r})\n",
             encoding="ascii",
         )
-        os.chmod(fake_probe, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+        if sys.platform == "win32":
+            fake_probe_cmd = root / "fake_probe.cmd"
+            fake_probe_cmd.write_text(
+                f'@echo off\r\n"{sys.executable}" "{fake_probe}" %*\r\n',
+                encoding="ascii",
+            )
+            probe_arg = f".{os.sep}fake_probe.cmd"
+        else:
+            os.chmod(fake_probe, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+            probe_arg = "./fake_probe.py"
 
         out_file = root / "out_receipt.json"
         res = subprocess.run(
@@ -370,7 +391,7 @@ def test_fake_probe_cli_e2e() -> None:
                 str(THIS_DIR / "bench_memory_roof.py"),
                 "run",
                 "--probe-bin",
-                "./fake_probe.py",
+                probe_arg,
                 "--spv-dir",
                 "./spv",
                 "--spec-gbs",
@@ -435,7 +456,8 @@ def test_fake_probe_cli_e2e() -> None:
 def test_real_cpp_and_shader_compile() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        if shutil.which("g++"):
+        cxx_cands = ("cl.exe", "cl", "clang++.exe", "clang++", "g++.exe", "g++") if sys.platform == "win32" else ("g++",)
+        if any(shutil.which(c) for c in cxx_cands):
             out_bin = bmr.compile_probe_binary(THIS_DIR / "vk_roof_probe.cpp", root / "vk_roof_probe")
             help_res = subprocess.run([str(out_bin), "--bad-flag"], text=True, capture_output=True)
             check(help_res.returncode != 0 and "Unknown argument" in help_res.stderr, "Probe CLI flag error check failed")
@@ -455,7 +477,7 @@ def test_real_cpp_and_shader_compile() -> None:
 
             # Verify UTF-8 json_escape (including TM, 4-byte emoji, invalid byte -> U+FFFD) and bounded cstr_bounded.
             harness = root / "utf8_harness.cpp"
-            probe_src_abs = str((THIS_DIR / "vk_roof_probe.cpp").resolve())
+            probe_src_abs = (THIS_DIR / "vk_roof_probe.cpp").resolve().as_posix()
             harness.write_text(
                 f'#define main vk_roof_probe_main\n'
                 f'#include "{probe_src_abs}"\n'
@@ -473,13 +495,19 @@ def test_real_cpp_and_shader_compile() -> None:
                 f'}}\n',
                 encoding="ascii",
             )
-            harness_bin = root / "utf8_harness"
-            h_compile = subprocess.run(
-                ["g++", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Wshadow", "-std=c++17", str(harness), "-ldl", "-o", str(harness_bin)],
-                text=True,
-                capture_output=True,
-            )
-            check(h_compile.returncode == 0, f"Harness compile failed: {h_compile.stderr}")
+            h_cmd, harness_bin = bmr.build_probe_compile_cmd(harness, root / "utf8_harness")
+            if "-O2" in h_cmd:
+                h_cmd = [h_cmd[0], "-Wall", "-Wextra", "-Wpedantic", "-Wshadow", *h_cmd[1:]]
+            obj_paths = [Path(arg[4:]) for arg in h_cmd if arg.startswith("/Fo:")]
+            try:
+                h_compile = subprocess.run(h_cmd, text=True, capture_output=True)
+                check(h_compile.returncode == 0, f"Harness compile failed: {h_compile.stdout}\n{h_compile.stderr}")
+            finally:
+                for obj_path in obj_paths:
+                    try:
+                        obj_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             h_run = subprocess.run([str(harness_bin)], text=True, capture_output=True)
             check(h_run.returncode == 0, f"Harness run failed: {h_run.stderr}")
             h_json = json.loads(h_run.stdout)
