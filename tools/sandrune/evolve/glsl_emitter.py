@@ -508,6 +508,36 @@ def _emit_evolved_mul_mm_glsl(
                 "#endif\n"
                 "}"
             )
+            old_sb_agx = (
+                "void store_b_agx(uint n, uint k_pair, FLOAT_TYPEV2 value) {\n"
+                "    if (AGX_PINGPONG_ACTIVE) {\n"
+                "#ifdef COOPMAT_B_ROW_MAJOR\n"
+                "        const uint k = k_pair * 2;\n"
+                "        buf_b_rm[agx_write_bank * BUF_B_RM_BANK_STRIDE + k * B_RM_STRIDE + n] = value.x;\n"
+                "        buf_b_rm[agx_write_bank * BUF_B_RM_BANK_STRIDE + (k + 1) * B_RM_STRIDE + n] = value.y;\n"
+                "#else\n"
+                "        buf_b[n * SHMEM_STRIDE + k_pair] = value;\n"
+                "#endif\n"
+                "        return;\n"
+                "    }\n"
+                "    store_b(n, k_pair, value);\n"
+                "}"
+            )
+            new_sb_agx = (
+                "void store_b_agx(uint n, uint k_pair, FLOAT_TYPEV2 value) {\n"
+                "    if (AGX_PINGPONG_ACTIVE) {\n"
+                "#ifdef COOPMAT_B_ROW_MAJOR\n"
+                "        const uint k = k_pair * 2u;\n"
+                f"        buf_b_rm[agx_write_bank * BUF_B_RM_BANK_STRIDE + k * B_RM_STRIDE + {swz_b_expr_0}] = value.x;\n"
+                f"        buf_b_rm[agx_write_bank * BUF_B_RM_BANK_STRIDE + (k + 1u) * B_RM_STRIDE + {swz_b_expr_1}] = value.y;\n"
+                "#else\n"
+                "        buf_b[n * SHMEM_STRIDE + k_pair] = value;\n"
+                "#endif\n"
+                "        return;\n"
+                "    }\n"
+                "    store_b(n, k_pair, value);\n"
+                "}"
+            )
         else:
             swz_b_expr = genome.swizzle_b.to_glsl_col_expr("n", "k_pair")
             old_sb = (
@@ -532,7 +562,39 @@ def _emit_evolved_mul_mm_glsl(
                 "#endif\n"
                 "}"
             )
+            old_sb_agx = (
+                "void store_b_agx(uint n, uint k_pair, FLOAT_TYPEV2 value) {\n"
+                "    if (AGX_PINGPONG_ACTIVE) {\n"
+                "#ifdef COOPMAT_B_ROW_MAJOR\n"
+                "        const uint k = k_pair * 2;\n"
+                "        buf_b_rm[agx_write_bank * BUF_B_RM_BANK_STRIDE + k * B_RM_STRIDE + n] = value.x;\n"
+                "        buf_b_rm[agx_write_bank * BUF_B_RM_BANK_STRIDE + (k + 1) * B_RM_STRIDE + n] = value.y;\n"
+                "#else\n"
+                "        buf_b[n * SHMEM_STRIDE + k_pair] = value;\n"
+                "#endif\n"
+                "        return;\n"
+                "    }\n"
+                "    store_b(n, k_pair, value);\n"
+                "}"
+            )
+            new_sb_agx = (
+                "void store_b_agx(uint n, uint k_pair, FLOAT_TYPEV2 value) {\n"
+                "    if (AGX_PINGPONG_ACTIVE) {\n"
+                "#ifdef COOPMAT_B_ROW_MAJOR\n"
+                "        const uint k = k_pair * 2;\n"
+                "        buf_b_rm[agx_write_bank * BUF_B_RM_BANK_STRIDE + k * B_RM_STRIDE + n] = value.x;\n"
+                "        buf_b_rm[agx_write_bank * BUF_B_RM_BANK_STRIDE + (k + 1) * B_RM_STRIDE + n] = value.y;\n"
+                "#else\n"
+                f"        buf_b[n * SHMEM_STRIDE + {swz_b_expr}] = value;\n"
+                "#endif\n"
+                "        return;\n"
+                "    }\n"
+                "    store_b(n, k_pair, value);\n"
+                "}"
+            )
         funcs_src = _replace_exact(funcs_src, old_sb, new_sb, 1, "store_b in mul_mm_funcs.glsl")
+        if old_sb_agx in funcs_src:
+            funcs_src = _replace_exact(funcs_src, old_sb_agx, new_sb_agx, 1, "store_b_agx in mul_mm_funcs.glsl")
 
     mm_src = orig_mm
 
@@ -568,7 +630,10 @@ def _emit_evolved_mul_mm_glsl(
             old_cb = "coopMatLoad(cache_b_col[cm_col], buf_b_rm, i * B_RM_STRIDE + warp_c * WN + cm_col * TN, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);"
             col_expr = genome.swizzle_b.to_glsl_col_expr("i", "(warp_c * WN + cm_col * TN)")
             new_cb = f"coopMatLoad(cache_b_col[cm_col], buf_b_rm, i * B_RM_STRIDE + {col_expr}, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);"
-            mm_src = _replace_exact(mm_src, old_cb, new_cb, 1, "coopMatLoad cache_b_col in mul_mm.comp")
+            mm_src = _replace_exact(mm_src, old_cb, new_cb, 2, "coopMatLoad cache_b_col in mul_mm.comp")
+            old_cb_pp = "coopMatLoad(cache_b_col[cm_col], buf_b_rm, b_bank_off + i * B_RM_STRIDE + warp_c * WN + cm_col * TN, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);"
+            new_cb_pp = f"coopMatLoad(cache_b_col[cm_col], buf_b_rm, b_bank_off + i * B_RM_STRIDE + {col_expr}, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);"
+            mm_src = _replace_exact(mm_src, old_cb_pp, new_cb_pp, 1, "coopMatLoad cache_b_col pingpong in mul_mm.comp")
         elif not genome.b_row_major and genome.op != "mul_mm_cm1":
             b_row = "(warp_c * WN + wsic * WSUBN + tiwc * TN + cc)"
             col_b_0 = genome.swizzle_b.to_glsl_col_expr(b_row, "(2u * i)")

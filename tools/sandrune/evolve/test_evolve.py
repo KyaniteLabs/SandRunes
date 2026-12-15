@@ -2327,6 +2327,261 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
                     payload = _json.loads(proc.stderr.strip())
                     self.assertIn("error", payload)
 
+    def test_pr41_swizzle_b_radv_aco_feasibility_and_exporters(self) -> None:
+        import subprocess
+        from unittest import mock
+        from tools.sandrune.evolve.export_patch import (
+            export_amd_rdna2_patch,
+            export_turing_patch,
+            get_verified_amd_rdna2_winners,
+            get_verified_turing_winners,
+        )
+        from tools.sandrune.evolve.glsl_emitter import emit_and_compile, emit_glsl_source, find_glslc
+        from tools.sandrune.evolve.hardware_eval import EvalResult
+        from tools.sandrune.evolve.map_elites import _is_zero_spill_feasible, run_evolution_campaign
+
+        repo_root = Path(__file__).resolve().parents[3]
+        tur = get_device_profile("nvidia_turing")
+        rdna2 = get_device_profile("amd_rdna2")
+
+        # 1. Bug 1: mul_mm_cm1 swizzle_b emission updates all buf_b_rm sites and passes glslc + spirv-val
+        base_cm1 = baseline_genome(tur, "mul_mm_cm1", "q8_0", 4096, 512, 14336)
+        swz_b = CuTeSwizzle(b_bits=2, m_base=4, s_shift=4, row_bits=6, col_bits=7)
+        swz_g = replace(
+            base_cm1,
+            block_size=256,
+            bm=128,
+            bn=128,
+            bk=64,
+            wm=32,
+            wn=64,
+            wmiter=2,
+            b_row_major=1,
+            swizzle_b=swz_b,
+            origin="mutated",
+        )
+        glsl_src, _, _, _ = emit_glsl_source(swz_g, tur)
+        self.assertIn("coopMatLoad(cache_b_col[cm_col], buf_b_rm,", glsl_src)
+        self.assertIn("^", glsl_src)
+        if find_glslc() is not None:
+            em = emit_and_compile(swz_g, tur)
+            self.assertTrue(em.spirv_valid, f"swizzle_b SPIR-V failed: {em.validation_msg}")
+            self.assertIsNotNone(em.spv_path)
+
+        # 2. Bug 2: vk_runner parses RADV ACO stat names + map_elites accepts NVIDIA stack_bytes==0, spill_count=None
+        runner_src = (Path(__file__).resolve().parent / "vk_runner.cpp").read_text(encoding="utf-8")
+        self.assertIn('"VGPRs"', runner_src)
+        self.assertIn('"Spilled VGPRs"', runner_src)
+        self.assertIn('"Scratch Size"', runner_src)
+
+        def _mk_eval(
+            *,
+            reg_count: int | None = 104,
+            stack_bytes: int | None = 0,
+            spill_count: int | None = None,
+            ok: bool = True,
+            parity_ok: bool = True,
+        ) -> EvalResult:
+            return EvalResult(
+                ok=ok,
+                parity_ok=parity_ok,
+                nmse=0.0,
+                max_abs=0.0,
+                max_rel=0.0,
+                nan_inf=0,
+                reg_count=reg_count,
+                shmem_bytes=35840,
+                stack_bytes=stack_bytes,
+                local_mem_bytes=0,
+                binary_size=4096,
+                median_us=5800.45,
+                gflops=10366.4,
+                vram_peak_mib=64.0,
+                samples_us=(5800.45,),
+                spill_count=spill_count,
+                fill_count=None,
+                dispatch_width=32,
+            )
+
+        self.assertTrue(_is_zero_spill_feasible(_mk_eval(stack_bytes=0, spill_count=None)))
+        self.assertTrue(_is_zero_spill_feasible(_mk_eval(stack_bytes=0, spill_count=0)))
+        self.assertTrue(_is_zero_spill_feasible(_mk_eval(stack_bytes=None, spill_count=0)))
+        self.assertFalse(_is_zero_spill_feasible(_mk_eval(stack_bytes=16, spill_count=None)))
+        self.assertFalse(_is_zero_spill_feasible(_mk_eval(stack_bytes=0, spill_count=4)))
+        self.assertFalse(_is_zero_spill_feasible(_mk_eval(stack_bytes=None, spill_count=None)))
+        self.assertFalse(_is_zero_spill_feasible(_mk_eval(stack_bytes=-1, spill_count=0)))
+        self.assertFalse(_is_zero_spill_feasible(_mk_eval(reg_count=0, stack_bytes=0, spill_count=None)))
+
+        # Live campaign loop marks NVIDIA stack_bytes=0, spill_count=None as feasible
+        if find_glslc() is not None:
+            nv_arch = ConstrainedMapElitesArchive()
+            with mock.patch("tools.sandrune.evolve.map_elites.run_remote_eval", return_value=_mk_eval(stack_bytes=0, spill_count=None)), \
+                 mock.patch("tools.sandrune.evolve.map_elites.run_remote_abba", return_value=None), \
+                 mock.patch("tools.sandrune.evolve.map_elites._seed_structured_candidates", return_value=[]):
+                run_evolution_campaign(
+                    nv_arch, tur, "mul_mm_cm1", "q8_0", 4096, 512, 14336,
+                    budget=1, compare_random=False,
+                )
+            nv_rk = regime_key("nvidia_turing", "mul_mm_cm1", "q8_0", 4096, 512, 14336)
+            nv_best = nv_arch.best_entry(nv_rk, feasible_only=True)
+            self.assertIsNotNone(nv_best)
+            self.assertTrue(nv_best.feasible)  # type: ignore[union-attr]
+            self.assertGreater(nv_best.fitness, 0.0)  # type: ignore[union-attr]
+
+        # 3. Bug 3: Turing mm_l_q8 winner + export_amd_rdna2_patch produce valid git-apply-checked diffs
+        def _add_win(
+            arch_obj: ConstrainedMapElitesArchive,
+            dev_name: str,
+            op: str,
+            quant: str,
+            m: int,
+            n: int,
+            k: int,
+            win_g: KernelGenome,
+            spd: float,
+            gflops: float,
+        ) -> None:
+            rk = regime_key(dev_name, op, quant, m, n, k)
+            arch_obj.insert(
+                rk,
+                ArchiveEntry(win_g, True, "hardware", gflops, 1000.0, gflops, 96, 24960, 0, 0.0, 0.75, (2, 1, 1), gflops),
+            )
+            arch_obj.abba_receipts[rk] = {
+                "eval_kind": "hardware",
+                "eval_source": f"remote_ssh:{dev_name}-box:gpu0",
+                "budget": 20,
+                "map_elites_best": {"genome": win_g.to_dict(), "gflops": gflops},
+                "map_elites_abba": {
+                    "ok": True,
+                    "a_parity_ok": True,
+                    "b_parity_ok": True,
+                    "ab_parity_ok": True,
+                    "speedup_pct": spd,
+                    "ci95_low_pct": spd - 1.0,
+                    "ci95_high_pct": spd + 1.0,
+                },
+                "random_search_control": {
+                    "completed": True,
+                    "evals_used": 20,
+                    "budget": 20,
+                    "abba_vs_baseline": {
+                        "ok": True,
+                        "a_parity_ok": True,
+                        "b_parity_ok": True,
+                        "ab_parity_ok": True,
+                        "speedup_pct": 0.0,
+                    },
+                },
+            }
+
+        tur_arch = ConstrainedMapElitesArchive()
+        win_q8_l = replace(
+            base_cm1,
+            block_size=256,
+            bm=128,
+            bn=128,
+            bk=64,
+            wm=32,
+            wn=64,
+            wmiter=2,
+            stage_alias_buf_a=0,
+            origin="crossover",
+        )
+        _add_win(tur_arch, "nvidia_turing", "mul_mm_cm1", "q8_0", 4096, 512, 14336, win_q8_l, 14.26, 10366.4)
+        tur_wins = get_verified_turing_winners(tur_arch, min_speedup_pct=5.0, require_hardware=True)
+        self.assertIn("mm_l_q8", tur_wins)
+
+        rdna2_arch = ConstrainedMapElitesArchive()
+        base_r2_mm_q4k = baseline_genome(rdna2, "mul_mm_scalar", "q4_K", 4096, 64, 4096)
+        win_r2_mm_q4k = replace(
+            base_r2_mm_q4k,
+            block_size=256,
+            bm=128,
+            bn=64,
+            bk=64,
+            wm=32,
+            wn=32,
+            wmiter=1,
+            tm=4,
+            tn=4,
+            tk=1,
+            k_loop_unroll=0,
+            origin="seeded",
+        )
+        base_r2_mm_q8 = baseline_genome(rdna2, "mul_mm_scalar", "q8_0", 4096, 64, 4096)
+        win_r2_mm_q8 = replace(win_r2_mm_q4k, quant_type="q8_0", k_loop_unroll=1)
+        base_r2_mv_q4k = baseline_genome(rdna2, "mul_mat_vecq", "q4_K", 4096, 1, 14336)
+        win_r2_mv_q4k = replace(
+            base_r2_mv_q4k,
+            block_size=128,
+            num_rows=6,
+            k_unroll=1,
+            reduction="hybrid",
+            origin="seeded",
+        )
+        _add_win(rdna2_arch, "amd_rdna2", "mul_mm_scalar", "q4_K", 4096, 64, 4096, win_r2_mm_q4k, 15.37, 1382.0)
+        _add_win(rdna2_arch, "amd_rdna2", "mul_mm_scalar", "q8_0", 4096, 64, 4096, win_r2_mm_q8, 3.44, 1439.0)
+        _add_win(rdna2_arch, "amd_rdna2", "mul_mat_vecq", "q4_K", 4096, 1, 14336, win_r2_mv_q4k, 6.49, 269.12)
+        r2_wins = get_verified_amd_rdna2_winners(rdna2_arch, min_speedup_pct=3.0, require_hardware=True)
+        self.assertIn("mm_m_q4k", r2_wins)
+        self.assertIn("mm_m_q8", r2_wins)
+        self.assertIn("mv_q4k_n1", r2_wins)
+
+        with tempfile.TemporaryDirectory() as td:
+            tur_arch_p = Path(td) / "tur_q8.json"
+            tur_patch_p = Path(td) / "tur_q8.patch"
+            tur_arch.save(tur_arch_p)
+            export_turing_patch(tur_arch_p, tur_patch_p, min_speedup_pct=5.0, require_hardware=True)
+            tur_ptxt = tur_patch_p.read_text(encoding="utf-8")
+            self.assertIn("GGML_TYPE_Q8_0", tur_ptxt)
+            self.assertIn("256u, 128u, 128u, 64u, 32u, 64u", tur_ptxt)
+            chk_tur = subprocess.run(
+                ["git", "apply", "--check", str(tur_patch_p)],
+                cwd=str(repo_root), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(chk_tur.returncode, 0, chk_tur.stderr)
+
+            r2_arch_p = Path(td) / "rdna2.json"
+            r2_patch_p = Path(td) / "rdna2.patch"
+            rdna2_arch.save(r2_arch_p)
+            export_amd_rdna2_patch(r2_arch_p, r2_patch_p, min_speedup_pct=3.0, require_hardware=True)
+            r2_ptxt = r2_patch_p.read_text(encoding="utf-8")
+            self.assertIn("AMD_RDNA2", r2_ptxt)
+            self.assertIn("ROLL_SCALAR_K", r2_ptxt)
+            self.assertIn("den_rows = 6u;", r2_ptxt)
+            self.assertNotIn("                        rows = 6u;", r2_ptxt)
+            self.assertNotIn("MMVQ_ALLOW_HOIST", r2_ptxt)
+            self.assertIn("DMMV_WG_SIZE_LARGE", r2_ptxt)
+            chk_r2 = subprocess.run(
+                ["git", "apply", "--check", str(r2_patch_p)],
+                cwd=str(repo_root), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(chk_r2.returncode, 0, chk_r2.stderr)
+
+            # PR #41 P1-2 / P2-2: Re-exporting unrolled mm_m_q4k removes stale ROLL_SCALAR_K,
+            # and re-exporting mv_q4k_n1 replaces (never duplicates) the RDNA2 q8_1 pipeline block.
+            rdna2_unroll_arch = ConstrainedMapElitesArchive()
+            win_r2_mm_q4k_u1 = replace(win_r2_mm_q4k, k_loop_unroll=1)
+            win_r2_mv_q4k_r4 = replace(win_r2_mv_q4k, num_rows=4, k_unroll=2)
+            _add_win(rdna2_unroll_arch, "amd_rdna2", "mul_mm_scalar", "q4_K", 4096, 64, 4096, win_r2_mm_q4k_u1, 16.0, 1400.0)
+            _add_win(rdna2_unroll_arch, "amd_rdna2", "mul_mat_vecq", "q4_K", 4096, 1, 14336, win_r2_mv_q4k_r4, 7.5, 272.0)
+            r2_u1_p = Path(td) / "rdna2_u1.json"
+            r2_u1_patch_p = Path(td) / "rdna2_u1.patch"
+            rdna2_unroll_arch.save(r2_u1_p)
+            export_amd_rdna2_patch(r2_u1_p, r2_u1_patch_p, min_speedup_pct=3.0, require_hardware=True)
+            r2_u1_txt = r2_u1_patch_p.read_text(encoding="utf-8")
+            self.assertIn("-            spec[14] = 1u;  // constantID=14: RDNA2 ROLL_SCALAR_K", r2_u1_txt)
+            self.assertNotIn("+            spec[14] = 1u;", r2_u1_txt)
+            self.assertIn("-                        den_rows = 6u;", r2_u1_txt)
+            self.assertIn("+                        den_rows = 4u;", r2_u1_txt)
+            self.assertNotIn("                        rows = 4u;", r2_u1_txt)
+            self.assertNotIn("MMVQ_ALLOW_HOIST", r2_u1_txt)
+            chk_r2_u1 = subprocess.run(
+                ["git", "apply", "--check", str(r2_u1_patch_p)],
+                cwd=str(repo_root), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(chk_r2_u1.returncode, 0, chk_r2_u1.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
