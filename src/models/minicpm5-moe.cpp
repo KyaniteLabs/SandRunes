@@ -14,9 +14,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+static_assert(kyanite::minicpm5_kloop_v3::KLOOP_V3_MAX_LAYERS  == LLAMA_MAX_LAYERS,
+              "KLOOP_V3_MAX_LAYERS must match LLAMA_MAX_LAYERS");
+static_assert(kyanite::minicpm5_kloop_v3::KLOOP_V3_MAX_EXPERTS == LLAMA_MAX_EXPERTS,
+              "KLOOP_V3_MAX_EXPERTS must match LLAMA_MAX_EXPERTS");
 
 static thread_local int32_t g_minicpm5_active_passes_override = 0;
 
@@ -41,6 +47,24 @@ static const char * getenv_minicpm5_or_lfm2(const char * primary, const char * f
         return v;
     }
     return nullptr;
+}
+
+static bool env_is_nonblank(const char * name) {
+    const char * v = std::getenv(name);
+    if (!v) {
+        return false;
+    }
+    while (*v != '\0') {
+        if (!std::isspace(static_cast<unsigned char>(*v))) {
+            return true;
+        }
+        ++v;
+    }
+    return false;
+}
+
+static bool env_either_nonblank(const char * primary, const char * fallback) {
+    return env_is_nonblank(primary) || env_is_nonblank(fallback);
 }
 
 // Legacy 40-byte KLOOP4 (v4) header: struct.pack("<8sIIIIIIII", ...)
@@ -362,7 +386,6 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale);
     ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm);
     ml.get_key(LLM_KV_EXPERT_GATING_FUNC,         hparams.expert_gating_func, false);
-    kyanite_minicpm5_layer_k::apply_if_configured(hparams, __func__);
 
     if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
         hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
@@ -373,6 +396,152 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
     type = LLM_TYPE_UNKNOWN;
 
     const char * env_adapter = getenv_minicpm5_or_lfm2("MINICPM5_LOOP_ADAPTER", "LFM2_LOOP_ADAPTER");
+
+    // Dispatch KLOP v3 before legacy env parsing and before the passes >= 2 branch.
+    // A malformed or incompatible v3 never enters v2 or the stock graph.
+    bool is_kloop_v3 = false;
+    if (env_adapter != nullptr) {
+        std::ifstream peek_in(env_adapter, std::ios::binary);
+        if (peek_in) {
+            uint8_t peek8[8] = {};
+            peek_in.read(reinterpret_cast<char *>(peek8), sizeof(peek8));
+            if (peek_in.gcount() == 8 &&
+                kyanite::minicpm5_kloop_v3::detect_kloop_format(peek8, sizeof(peek8)) ==
+                    kyanite::minicpm5_kloop_v3::KloopFormat::KLOP_V3) {
+                is_kloop_v3 = true;
+            }
+        }
+    }
+
+    if (is_kloop_v3) {
+        namespace kv3 = kyanite::minicpm5_kloop_v3;
+
+        kv3::EnvOverrides env_ov;
+        env_ov.has_layer_k_schedule = env_is_nonblank("MINICPM5_LAYER_K_SCHEDULE");
+        env_ov.has_loop_passes      = env_either_nonblank("MINICPM5_LOOP_PASSES", "LFM2_LOOP_PASSES");
+        env_ov.has_repulsion_beta   = env_is_nonblank("MINICPM5_LOOP_REPULSION_BETA");
+        env_ov.has_loop_cd_omega    = env_either_nonblank("MINICPM5_LOOP_CD_OMEGA", "LFM2_LOOP_CD_OMEGA");
+        env_ov.has_router_deltas    = env_either_nonblank("MINICPM5_LOOP_ROUTER_DELTAS", "LFM2_LOOP_ROUTER_DELTAS");
+        env_ov.has_early_exit       = env_either_nonblank("MINICPM5_LOOP_EARLY_EXIT", "LFM2_LOOP_EARLY_EXIT");
+        env_ov.has_halt_thresh      = env_either_nonblank("MINICPM5_LOOP_HALT_THRESH", "LFM2_LOOP_HALT_THRESH");
+        env_ov.tls_passes_override  = g_minicpm5_active_passes_override;
+        kv3::reject_conflicting_v3_env(env_ov);
+
+        // Single private snapshot retained through load_arch_tensors (no reopen).
+        std::vector<uint8_t> snapshot = kv3::read_file_snapshot(env_adapter);
+        auto parsed_bundle = std::make_shared<kv3::KloopV3Bundle>(kv3::parse_kloop_v3(snapshot));
+
+        // Verify physical GGUF uniformity & full-GQA compatibility before mutating hparams
+        const uint32_t n_phys = hparams.n_layer();
+        bool full_gqa = true;
+        for (uint32_t il = 0u; il < n_phys; ++il) {
+            if (hparams.is_swa(il) || hparams.is_recr(il) ||
+                hparams.n_head_kv(il) == 0u || hparams.kv_source_impl[il] != il) {
+                full_gqa = false;
+                break;
+            }
+        }
+        uint32_t baseline_k = 0u;
+        if (hparams.n_layer_dense_lead < n_phys) {
+            baseline_k = hparams.n_expert_used(hparams.n_layer_dense_lead);
+            for (uint32_t il = hparams.n_layer_dense_lead; il < n_phys; ++il) {
+                if (hparams.n_expert_used(il) != baseline_k) {
+                    throw std::runtime_error(
+                        "MINICPM5_LOOP_ADAPTER: .kloop v3 requires uniform physical baseline n_expert_used across MoE layers");
+                }
+            }
+        }
+
+        kv3::ModelCompatibility compat;
+        compat.n_layer              = n_phys;
+        compat.n_embd               = hparams.n_embd;
+        compat.n_expert             = hparams.n_expert;
+        compat.n_expert_used        = baseline_k;
+        compat.n_layer_dense_lead   = hparams.n_layer_dense_lead;
+        compat.n_expert_groups      = hparams.n_expert_groups;
+        compat.is_sigmoid_gating    = (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID);
+        compat.expert_weights_norm  = hparams.expert_weights_norm;
+        compat.expert_weights_scale = hparams.expert_weights_scale;
+        compat.is_full_gqa          = full_gqa;
+        kv3::validate_against_model(*parsed_bundle, compat);
+
+        const kv3::PassSpecSelection pass_spec = kv3::parse_pass_spec(
+            std::getenv("MINICPM5_LOOP_PASS_SPEC"),
+            parsed_bundle->header.Q,
+            parsed_bundle->header.scoring);
+
+        // Take physical snapshot before mutating hparams arrays
+        const auto phys_n_head        = hparams.n_head_arr;
+        const auto phys_n_head_kv     = hparams.n_head_kv_arr;
+        const auto phys_n_ff          = hparams.n_ff_arr;
+        const auto phys_n_ff_exp      = hparams.n_ff_exp_arr;
+        const auto phys_rope_pattern  = hparams.rope_pattern;
+        const auto phys_is_swa        = hparams.is_swa_impl;
+        const auto phys_is_recr       = hparams.is_recr_impl;
+
+        const uint32_t logical_count = parsed_bundle->logical_count;
+        GGML_ASSERT(logical_count <= LLAMA_MAX_LAYERS);
+
+        for (uint32_t slot = n_phys; slot < logical_count; ++slot) {
+            const uint32_t phys = parsed_bundle->slot_to_physical[slot];
+            hparams.n_head_arr[slot]       = phys_n_head[phys];
+            hparams.n_head_kv_arr[slot]    = phys_n_head_kv[phys];
+            hparams.n_ff_arr[slot]         = phys_n_ff[phys];
+            hparams.n_ff_exp_arr[slot]     = phys_n_ff_exp[phys];
+            hparams.rope_pattern[slot]     = phys_rope_pattern[phys];
+            hparams.is_swa_impl[slot]      = phys_is_swa[phys];
+            hparams.is_recr_impl[slot]     = phys_is_recr[phys];
+            hparams.kv_source_impl[slot]   = slot;
+        }
+        for (uint32_t slot = 0u; slot < logical_count; ++slot) {
+            const uint32_t phys = parsed_bundle->slot_to_physical[slot];
+            if (phys >= parsed_bundle->header.A && phys < parsed_bundle->header.Z) {
+                hparams.n_expert_used_arr[slot] = parsed_bundle->slot_max_k[slot];
+            } else {
+                hparams.n_expert_used_arr[slot] = parsed_bundle->header.B;
+            }
+        }
+        hparams.n_layer_all             = logical_count;
+        hparams.expert_weights_norm_eps = 1e-20f;
+
+        // Publish validated immutable metadata & retained snapshot
+        loop_adapter_path     = env_adapter;
+        loop_core_start       = (int) parsed_bundle->header.A;
+        loop_core_end         = (int) parsed_bundle->header.Z;
+        loop_mixer_rank       = (int) parsed_bundle->header.R;
+        loop_max_passes       = (int) parsed_bundle->header.P;
+        loop_depth_scale_mode = parsed_bundle->header.decay;
+        loop_flags            = parsed_bundle->header.flags;
+        loop_format_version   = parsed_bundle->header.version;
+        loop_is_legacy_v4     = false;
+        loop_delta_rms_match  = parsed_bundle->header.has_delta_rms_match();
+        loop_v3_pass_spec     = pass_spec;
+        loop_v3_snapshot      = std::move(snapshot);
+        loop_v3_bundle        = std::move(parsed_bundle);
+
+        LLAMA_LOG_INFO(
+            "%s: .kloop v3 parsed & compiled: adapter=%s flags=0x%x Q=%u scoring=%u P=%u "
+            "core=[%u,%u) phys=%u -> logical=%u sha256=%s\n",
+            __func__,
+            loop_adapter_path.c_str(),
+            loop_v3_bundle->header.flags,
+            loop_v3_bundle->header.Q,
+            loop_v3_bundle->header.scoring,
+            loop_v3_bundle->header.P,
+            loop_v3_bundle->header.A,
+            loop_v3_bundle->header.Z,
+            loop_v3_bundle->header.N,
+            loop_v3_bundle->logical_count,
+            kv3::sha256_hex(loop_v3_bundle->header.full_file_sha256).c_str());
+        return;
+    }
+
+    if (env_is_nonblank("MINICPM5_LOOP_PASS_SPEC")) {
+        throw std::runtime_error("MINICPM5_LOOP_PASS_SPEC requires a .kloop v3 adapter");
+    }
+
+    kyanite_minicpm5_layer_k::apply_if_configured(hparams, __func__);
+
     if (env_adapter != nullptr) {
         int passes = 2;
         if (const char * env_p = getenv_minicpm5_or_lfm2("MINICPM5_LOOP_PASSES", "LFM2_LOOP_PASSES")) {
@@ -530,7 +699,242 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
     }
 
     // Share physical weights across virtual loop/LoopCD slots; each slot keeps isolated full-attention KV cache.
-    if (loop_active()) {
+    if (loop_v3_active()) {
+        namespace kv3 = kyanite::minicpm5_kloop_v3;
+        const auto & bundle = *loop_v3_bundle;
+        const auto & hdr    = bundle.header;
+
+        if (loop_v3_snapshot.size() != hdr.file_length) {
+            throw std::runtime_error("MINICPM5_LOOP_ADAPTER: missing retained v3 snapshot during tensor upload");
+        }
+
+        for (uint32_t slot = static_cast<uint32_t>(n_phys); slot < bundle.logical_count; ++slot) {
+            const uint32_t phys = bundle.slot_to_physical[slot];
+            layers[slot] = layers[phys];
+        }
+
+        const int64_t D = static_cast<int64_t>(hdr.D);
+        const int64_t R = static_cast<int64_t>(hdr.R);
+        const int64_t P = static_cast<int64_t>(hdr.P);
+        const int64_t S = static_cast<int64_t>(hdr.pass_slots());
+        const int64_t L = static_cast<int64_t>(hdr.L);
+        const int64_t E = static_cast<int64_t>(hdr.E);
+        const int64_t r = static_cast<int64_t>(hdr.r);
+
+        const size_t n_mix = bundle.mixers.size();
+        const size_t n_tensors =
+            n_mix * 5u
+            + (bundle.router.present ? static_cast<size_t>(S * L) : 0u)
+            + (bundle.router.has_lora ? static_cast<size_t>(S + S * L) : 0u)
+            + (bundle.halting_head.present ? 3u : 0u)
+            + (bundle.skip_bridge.present ? static_cast<size_t>(P + S) : 0u)
+            + 16u;
+
+        ggml_init_params gp = {
+            /*.mem_size   =*/ n_tensors * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx_guard(ggml_init(gp), &ggml_free);
+        if (!ctx_guard) {
+            throw std::runtime_error("MINICPM5_LOOP_ADAPTER: ggml_init failed for .kloop v3");
+        }
+
+        minicpm5_v5_mixer              new_entry_mixer{};
+        std::vector<minicpm5_v5_mixer> new_layer_mixers(static_cast<size_t>(n_phys), minicpm5_v5_mixer{});
+        std::vector<minicpm5_v5_mixer *> targets;
+        targets.reserve(n_mix);
+
+        for (size_t m = 0u; m < n_mix; ++m) {
+            const auto & md = bundle.mixers[m];
+            minicpm5_v5_mixer * dst = (md.layer_id == -1)
+                ? &new_entry_mixer
+                : &new_layer_mixers[static_cast<size_t>(md.layer_id)];
+            dst->layer_id         = md.layer_id;
+            dst->tanh_delta_scale = md.tanh_delta_scale;
+            dst->pass_scales      = md.pass_scales;
+            dst->norm_h           = ggml_new_tensor_1d(ctx_guard.get(), GGML_TYPE_F32, D);
+            dst->norm_s           = ggml_new_tensor_1d(ctx_guard.get(), GGML_TYPE_F32, D);
+            dst->w_down           = ggml_new_tensor_2d(ctx_guard.get(), GGML_TYPE_F32, 2 * D, R);
+            dst->w_up             = ggml_new_tensor_2d(ctx_guard.get(), GGML_TYPE_F32, R, D);
+            dst->tanh_gate        = ggml_new_tensor_1d(ctx_guard.get(), GGML_TYPE_F32, D);
+            ggml_format_name(dst->norm_h,    "kloop.v3.m%d.norm_h",    md.layer_id);
+            ggml_format_name(dst->norm_s,    "kloop.v3.m%d.norm_s",    md.layer_id);
+            ggml_format_name(dst->w_down,    "kloop.v3.m%d.w_down",    md.layer_id);
+            ggml_format_name(dst->w_up,      "kloop.v3.m%d.w_up",      md.layer_id);
+            ggml_format_name(dst->tanh_gate, "kloop.v3.m%d.tanh_gate", md.layer_id);
+            targets.push_back(dst);
+        }
+
+        minicpm5_router_deltas new_router{};
+        if (bundle.router.present) {
+            new_router.max_pass_slots    = static_cast<int32_t>(S);
+            new_router.num_moe_layers    = static_cast<int32_t>(L);
+            new_router.num_experts       = static_cast<int32_t>(E);
+            new_router.router_delta_rank = bundle.router.has_lora ? static_cast<int32_t>(r) : 0;
+            new_router.phys_to_moe_idx.assign(static_cast<size_t>(n_phys), -1);
+            for (int64_t li = 0; li < L; ++li) {
+                const int32_t lid = bundle.router.moe_layer_ids[static_cast<size_t>(li)];
+                new_router.phys_to_moe_idx[static_cast<size_t>(lid)] = static_cast<int32_t>(li);
+            }
+            new_router.bias.resize(static_cast<size_t>(S * L), nullptr);
+            for (int64_t p = 0; p < S; ++p) {
+                for (int64_t li = 0; li < L; ++li) {
+                    const size_t flat = static_cast<size_t>(p * L + li);
+                    ggml_tensor * tb = ggml_new_tensor_1d(ctx_guard.get(), GGML_TYPE_F32, E);
+                    ggml_format_name(tb, "kloop.v3.r_bias.p%lld.l%d",
+                        (long long) (p + 1), bundle.router.moe_layer_ids[static_cast<size_t>(li)]);
+                    new_router.bias[flat] = tb;
+                }
+            }
+            if (bundle.router.has_lora) {
+                new_router.lora_down.resize(static_cast<size_t>(S), nullptr);
+                new_router.lora_up.resize(static_cast<size_t>(S * L), nullptr);
+                for (int64_t p = 0; p < S; ++p) {
+                    ggml_tensor * td = ggml_new_tensor_2d(ctx_guard.get(), GGML_TYPE_F32, D, r);
+                    ggml_format_name(td, "kloop.v3.r_lora_down.p%lld", (long long) (p + 1));
+                    new_router.lora_down[static_cast<size_t>(p)] = td;
+                    for (int64_t li = 0; li < L; ++li) {
+                        const size_t flat = static_cast<size_t>(p * L + li);
+                        ggml_tensor * tu = ggml_new_tensor_2d(ctx_guard.get(), GGML_TYPE_F32, r, E);
+                        ggml_format_name(tu, "kloop.v3.r_lora_up.p%lld.l%d",
+                            (long long) (p + 1), bundle.router.moe_layer_ids[static_cast<size_t>(li)]);
+                        new_router.lora_up[flat] = tu;
+                    }
+                }
+            }
+        }
+
+        minicpm5_halting_head new_halt{};
+        if (bundle.halting_head.present) {
+            new_halt.loaded         = true;
+            new_halt.enabled        = false;
+            new_halt.halt_threshold = hdr.halt_threshold;
+            new_halt.norm_weight    = ggml_new_tensor_1d(ctx_guard.get(), GGML_TYPE_F32, D);
+            new_halt.proj_weight    = ggml_new_tensor_2d(ctx_guard.get(), GGML_TYPE_F32, D, 1);
+            new_halt.proj_bias      = ggml_new_tensor_1d(ctx_guard.get(), GGML_TYPE_F32, 1);
+            ggml_set_name(new_halt.norm_weight, "kloop.v3.halt.norm_weight");
+            ggml_set_name(new_halt.proj_weight, "kloop.v3.halt.proj_weight");
+            ggml_set_name(new_halt.proj_bias,   "kloop.v3.halt.proj_bias");
+        }
+
+        minicpm5_skip_bridge new_bridge{};
+        if (bundle.skip_bridge.present) {
+            new_bridge.loaded           = true;
+            new_bridge.max_passes       = hdr.P;
+            new_bridge.pass_res_scale   = bundle.skip_bridge.pass_res_scale;
+            new_bridge.skip_norm_gate   = bundle.skip_bridge.skip_norm_gate;
+            new_bridge.pass_entry_blend = bundle.skip_bridge.pass_entry_blend;
+            new_bridge.skip_norm_weights.resize(static_cast<size_t>(P), nullptr);
+            for (int64_t p = 0; p < P; ++p) {
+                ggml_tensor * tw = ggml_new_tensor_1d(ctx_guard.get(), GGML_TYPE_F32, D);
+                ggml_format_name(tw, "kloop.v3.bridge.skip_norm.p%lld", (long long) p);
+                new_bridge.skip_norm_weights[static_cast<size_t>(p)] = tw;
+            }
+            new_bridge.pass_bridge_norm_weights.resize(static_cast<size_t>(S), nullptr);
+            for (int64_t s = 0; s < S; ++s) {
+                ggml_tensor * tw = ggml_new_tensor_1d(ctx_guard.get(), GGML_TYPE_F32, D);
+                ggml_format_name(tw, "kloop.v3.bridge.entry_norm.p%lld", (long long) (s + 1));
+                new_bridge.pass_bridge_norm_weights[static_cast<size_t>(s)] = tw;
+            }
+        }
+
+        auto * dev  = dev_layer(loop_core_start);
+        auto * buft = dev ? ggml_backend_dev_buffer_type(dev) : ggml_backend_cpu_buffer_type();
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buf_guard(
+            ggml_backend_alloc_ctx_tensors_from_buft(ctx_guard.get(), buft),
+            &ggml_backend_buffer_free);
+        if (!buf_guard) {
+            throw std::runtime_error("MINICPM5_LOOP_ADAPTER: backend tensor alloc failed for .kloop v3");
+        }
+        ggml_backend_buffer_set_usage(buf_guard.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        std::vector<float> tmp;
+        const uint8_t * snap_ptr = loop_v3_snapshot.data();
+        const size_t    snap_len = loop_v3_snapshot.size();
+        auto upload_span = [&](ggml_tensor * t, const kv3::TensorSpan & span) {
+            kv3::decode_f32_span(snap_ptr, snap_len, span, tmp);
+            ggml_backend_tensor_set(t, tmp.data(), 0, tmp.size() * sizeof(float));
+        };
+        auto upload_slice = [&](ggml_tensor * t, const kv3::TensorSpan & base, uint64_t elem_off, uint64_t elem_cnt) {
+            kv3::TensorSpan sub;
+            sub.byte_offset = base.byte_offset + elem_off * 4u;
+            sub.byte_length = elem_cnt * 4u;
+            sub.n_elements  = elem_cnt;
+            upload_span(t, sub);
+        };
+
+        for (size_t m = 0u; m < n_mix; ++m) {
+            const auto & md = bundle.mixers[m];
+            minicpm5_v5_mixer * dst = targets[m];
+            upload_span(dst->norm_h,    md.norm_h);
+            upload_span(dst->norm_s,    md.norm_s);
+            upload_span(dst->w_down,    md.w_down);
+            upload_span(dst->w_up,      md.w_up);
+            upload_span(dst->tanh_gate, md.tanh_gate);
+        }
+
+        if (bundle.router.present) {
+            for (int64_t p = 0; p < S; ++p) {
+                for (int64_t li = 0; li < L; ++li) {
+                    const size_t flat = static_cast<size_t>(p * L + li);
+                    upload_slice(new_router.bias[flat], bundle.router.bias,
+                        static_cast<uint64_t>(flat) * static_cast<uint64_t>(E), static_cast<uint64_t>(E));
+                }
+            }
+            if (bundle.router.has_lora) {
+                for (int64_t p = 0; p < S; ++p) {
+                    upload_slice(new_router.lora_down[static_cast<size_t>(p)], bundle.router.lora_down,
+                        static_cast<uint64_t>(p) * static_cast<uint64_t>(r * D), static_cast<uint64_t>(r * D));
+                    for (int64_t li = 0; li < L; ++li) {
+                        const size_t flat = static_cast<size_t>(p * L + li);
+                        upload_slice(new_router.lora_up[flat], bundle.router.lora_up,
+                            static_cast<uint64_t>(flat) * static_cast<uint64_t>(E * r), static_cast<uint64_t>(E * r));
+                    }
+                }
+            }
+        }
+
+        if (bundle.halting_head.present) {
+            upload_span(new_halt.norm_weight, bundle.halting_head.norm_weight);
+            upload_span(new_halt.proj_weight, bundle.halting_head.proj_weight);
+            upload_span(new_halt.proj_bias,   bundle.halting_head.proj_bias);
+        }
+
+        if (bundle.skip_bridge.present) {
+            for (int64_t p = 0; p < P; ++p) {
+                upload_slice(new_bridge.skip_norm_weights[static_cast<size_t>(p)],
+                    bundle.skip_bridge.skip_norm_weights,
+                    static_cast<uint64_t>(p) * static_cast<uint64_t>(D), static_cast<uint64_t>(D));
+            }
+            for (int64_t s = 0; s < S; ++s) {
+                upload_slice(new_bridge.pass_bridge_norm_weights[static_cast<size_t>(s)],
+                    bundle.skip_bridge.pass_bridge_norm_weights,
+                    static_cast<uint64_t>(s) * static_cast<uint64_t>(D), static_cast<uint64_t>(D));
+            }
+        }
+
+        // Atomic publication after full upload succeeds
+        loop_entry_mixer  = std::move(new_entry_mixer);
+        loop_layer_mixers = std::move(new_layer_mixers);
+        loop_router       = std::move(new_router);
+        loop_halt         = std::move(new_halt);
+        loop_v3_bridge    = std::move(new_bridge);
+        loop_ctx          = ctx_guard.release();
+        loop_buf          = buf_guard.release();
+
+        loop_v3_snapshot.clear();
+        loop_v3_snapshot.shrink_to_fit();
+
+        LLAMA_LOG_INFO(
+            "%s: uploaded .kloop v3 tensors: mixers=%zu router=%d (lora_r=%lld) halt=%d bridge=%d total=%.2f MiB on %s\n",
+            __func__, n_mix, bundle.router.present ? 1 : 0,
+            (long long) (bundle.router.has_lora ? r : 0),
+            bundle.halting_head.present ? 1 : 0,
+            bundle.skip_bridge.present ? 1 : 0,
+            ggml_backend_buffer_get_size(loop_buf) / (1024.0 * 1024.0),
+            ggml_backend_buffer_name(loop_buf));
+    } else if (loop_active()) {
         for (int p = 1; p < loop_passes; ++p) {
             for (int il = loop_core_start; il < loop_core_end; ++il) {
                 layers[loop_core_slot(p, il)] = layers[il];
@@ -797,6 +1201,11 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_minicpm5_moe::build_arch_graph(const llm_graph_params & params) const {
+    if (loop_v3_active()) {
+        throw std::runtime_error(
+            "MINICPM5_LOOP_ADAPTER: .kloop v3 runtime graph execution is disabled until Patch 3/4 lands "
+            "(fail-closed; refusing v2 or stock fallback)");
+    }
     return std::make_unique<graph>(params);
 }
 
