@@ -592,6 +592,21 @@ void main() {
                     }
                 }
 
+                #if defined(ACC_F16) && !defined(DOT2_F16) && defined(MULMAT_QUANT)
+                // Hoist packed f16vec2 row-pair transpose outside the BN column loop
+                // (avoids repeating the A swizzle WNITER*TN times per K-step).
+                ACC_TYPEV2 a_k0[WMITER * (TM / 2)];
+                ACC_TYPEV2 a_k1[WMITER * (TM / 2)];
+                [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                    [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
+                        const FLOAT_TYPEV2 a0 = cache_a[wsir * TM + 2 * cr];
+                        const FLOAT_TYPEV2 a1 = cache_a[wsir * TM + 2 * cr + 1];
+                        a_k0[wsir * (TM / 2) + cr] = ACC_TYPEV2(a0.x, a1.x);
+                        a_k1[wsir * (TM / 2) + cr] = ACC_TYPEV2(a0.y, a1.y);
+                    }
+                }
+                #endif
+
                 [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
                     [[unroll]] for (uint cc = 0; cc < TN; cc++) {
                     #if defined(DATA_A_F32) || defined(DATA_A_F16)
@@ -605,7 +620,12 @@ void main() {
                             [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
                                 // [WNITER][TN][WMITER][TM / 2] -> [wsic][cc][wsir][cr]
                                 const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
+                            #if defined(ACC_F16) && !defined(DOT2_F16) && defined(MULMAT_QUANT)
+                                ACC_TYPEV2 acc = fma(a_k1[wsir * (TM / 2) + cr], ACC_TYPEV2(cache_b.y), sums[sums_idx]);
+                                sums[sums_idx] = fma(a_k0[wsir * (TM / 2) + cr], ACC_TYPEV2(cache_b.x), acc);
+                            #else
                                 sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2 * cr], cache_a[wsir * TM + 2 * cr + 1], cache_b, sums[sums_idx]);
+                            #endif
                             }
                         }
                     }
@@ -625,6 +645,19 @@ void main() {
                     }
                 }
 
+                #if defined(ACC_F16) && !defined(DOT2_F16) && defined(MULMAT_QUANT)
+                ACC_TYPEV2 a_k0[WMITER * (TM / 2)];
+                ACC_TYPEV2 a_k1[WMITER * (TM / 2)];
+                [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                    [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
+                        const FLOAT_TYPEV2 a0 = cache_a[wsir * TM + 2 * cr];
+                        const FLOAT_TYPEV2 a1 = cache_a[wsir * TM + 2 * cr + 1];
+                        a_k0[wsir * (TM / 2) + cr] = ACC_TYPEV2(a0.x, a1.x);
+                        a_k1[wsir * (TM / 2) + cr] = ACC_TYPEV2(a0.y, a1.y);
+                    }
+                }
+                #endif
+
                 [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
                     [[unroll]] for (uint cc = 0; cc < TN; cc++) {
                     #if defined(DATA_A_F32) || defined(DATA_A_F16)
@@ -638,7 +671,12 @@ void main() {
                             [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
                                 // [WNITER][TN][WMITER][TM / 2] -> [wsic][cc][wsir][cr]
                                 const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
+                            #if defined(ACC_F16) && !defined(DOT2_F16) && defined(MULMAT_QUANT)
+                                ACC_TYPEV2 acc = fma(a_k1[wsir * (TM / 2) + cr], ACC_TYPEV2(cache_b.y), sums[sums_idx]);
+                                sums[sums_idx] = fma(a_k0[wsir * (TM / 2) + cr], ACC_TYPEV2(cache_b.x), acc);
+                            #else
                                 sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2 * cr], cache_a[wsir * TM + 2 * cr + 1], cache_b, sums[sums_idx]);
+                            #endif
                             }
                         }
                     }
