@@ -2692,52 +2692,56 @@ static void test_patch3_pass2_audit_regressions(const std::vector<BackendFixture
     // P2-5: Vulkan supports_op must reject misaligned view offsets for GGML_OP_ARGSORT
     // instead of returning true and aborting in ggml_vk_tensor_subbuffer.
     if (vk != nullptr) {
+        const size_t buft_align = ggml_backend_buft_get_alignment(ggml_backend_get_default_buffer_type(vk));
+        const size_t align = std::max<size_t>(sizeof(float), buft_align);
+        CHECK(align % sizeof(float) == 0);
+        const size_t align_elem = align / sizeof(float);
+        const size_t n_elems = std::max<size_t>(64, align_elem + 8);
+
         ggml_init_params p{ 1024 * 1024, nullptr, true };
         ggml_context * ctx = ggml_init(p);
-        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) n_elems);
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, vk);
         CHECK(buf != nullptr);
 
-        std::vector<float> h_base(64, 0.0f);
-        // Place tied values starting at byte offset 16 (element 4) and at alignment offset
-        for (int i = 0; i < 64; ++i) {
+        std::vector<float> h_base(n_elems, 0.0f);
+        for (size_t i = 0; i < n_elems; ++i) {
             h_base[i] = float(i % 3);
         }
-        h_base[4] = 1.0f; h_base[5] = 5.0f; h_base[6] = 5.0f; h_base[7] = 2.0f;
+        // Place tied values starting at byte offset `align` (works for 4, 16, 64, 256, etc.)
+        h_base[align_elem + 0] = 1.0f;
+        h_base[align_elem + 1] = 5.0f;
+        h_base[align_elem + 2] = 5.0f;
+        h_base[align_elem + 3] = 2.0f;
         ggml_backend_tensor_set(base, h_base.data(), 0, h_base.size() * sizeof(float));
 
         ggml_init_params pg{ 2 * 1024 * 1024, nullptr, true };
         ggml_context * ctx_g = ggml_init(pg);
 
-        // Byte offset 4 is strictly misaligned on every Vulkan GPU with minStorageBufferOffsetAlignment > 4
-        ggml_tensor * v4 = ggml_view_1d(ctx_g, base, 4, 4);
-        ggml_tensor * s4 = ggml_argsort_top_k_stable_desc(ctx_g, v4, 2);
-        CHECK(!ggml_backend_supports_op(vk, s4->view_src));
-
-        // Byte offset 16 (llvmpipe minStorageBufferOffsetAlignment == 16) or buft alignment must succeed and run
-        ggml_tensor * v16 = ggml_view_1d(ctx_g, base, 4, 16);
-        ggml_tensor * s16 = ggml_argsort_top_k_stable_desc(ctx_g, v16, 2);
-        if (ggml_backend_supports_op(vk, s16->view_src)) {
-            ggml_set_output(s16);
-            ggml_cgraph * gf = ggml_new_graph(ctx_g);
-            ggml_build_forward_expand(gf, s16);
-            ggml_gallocr_t gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(vk));
-            CHECK(ggml_gallocr_alloc_graph(gallocr, gf));
-            CHECK(ggml_backend_graph_compute(vk, gf) == GGML_STATUS_SUCCESS);
-
-            int32_t got[2] = { -1, -1 };
-            ggml_backend_tensor_get(s16, got, 0, sizeof(got));
-            // [1.0, 5.0, 5.0, 2.0] -> stable desc top-2 = [1, 2]
-            CHECK(got[0] == 1 && got[1] == 2);
-            ggml_gallocr_free(gallocr);
-        } else {
-            // On GPUs with minStorageBufferOffsetAlignment > 16 (e.g. 64/256), test at buft alignment
-            const size_t align = ggml_backend_buft_get_alignment(ggml_backend_get_default_buffer_type(vk));
-            CHECK(align > 16 && align <= 240);
-            ggml_tensor * va = ggml_view_1d(ctx_g, base, 4, align);
-            ggml_tensor * sa = ggml_argsort_top_k_stable_desc(ctx_g, va, 2);
-            CHECK(ggml_backend_supports_op(vk, sa->view_src));
+        // Sub-alignment byte offset must be rejected cleanly by supports_op
+        if (buft_align > 1) {
+            const size_t bad_off = (buft_align > sizeof(float)) ? sizeof(float) : (buft_align / 2);
+            ggml_tensor * v_bad = ggml_view_1d(ctx_g, base, 4, bad_off);
+            ggml_tensor * s_bad = ggml_argsort_top_k_stable_desc(ctx_g, v_bad, 2);
+            CHECK(!ggml_backend_supports_op(vk, s_bad->view_src));
         }
+
+        // Byte offset == reported buffer-type alignment must be supported and execute cleanly
+        ggml_tensor * va = ggml_view_1d(ctx_g, base, 4, align);
+        ggml_tensor * sa = ggml_argsort_top_k_stable_desc(ctx_g, va, 2);
+        CHECK(ggml_backend_supports_op(vk, sa->view_src));
+        ggml_set_output(sa);
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, sa);
+        ggml_gallocr_t gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(vk));
+        CHECK(ggml_gallocr_alloc_graph(gallocr, gf));
+        CHECK(ggml_backend_graph_compute(vk, gf) == GGML_STATUS_SUCCESS);
+
+        int32_t got[2] = { -1, -1 };
+        ggml_backend_tensor_get(sa, got, 0, sizeof(got));
+        // [1.0, 5.0, 5.0, 2.0] -> stable desc top-2 = [1, 2]
+        CHECK(got[0] == 1 && got[1] == 2);
+        ggml_gallocr_free(gallocr);
 
         // Also verify GGML_OP_CHECKED_FINITE rejects sub-4-byte misaligned view offsets cleanly
         ggml_tensor * bad_view = ggml_view_1d(ctx_g, base, 4, 2);
