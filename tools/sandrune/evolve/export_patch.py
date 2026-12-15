@@ -35,6 +35,7 @@ from .map_elites import (
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_PATCH_PATH = Path(__file__).resolve().parent / "patches" / "rtx2060_evolved_winners.patch"
 DEFAULT_INTEL_PATCH_PATH = Path(__file__).resolve().parent / "patches" / "intel_uhd_gen9_evolved_winners.patch"
+DEFAULT_AMD_RDNA2_PATCH_PATH = Path(__file__).resolve().parent / "patches" / "amd_rdna2_evolved_winners.patch"
 
 
 def _ensure_ascii(text: str, label: str) -> None:
@@ -402,6 +403,48 @@ def get_verified_intel_gen9_winners(
     return out
 
 
+def select_amd_rdna2_winner(
+    archive: ConstrainedMapElitesArchive,
+    op: str,
+    quant: str,
+    m: int,
+    n: int,
+    k: int,
+    min_speedup_pct: float = 5.0,
+    *,
+    require_hardware: bool = False,
+) -> Optional[Tuple[KernelGenome, float, float, str]]:
+    return select_device_winner(
+        archive, "amd_rdna2", op, quant, m, n, k,
+        min_speedup_pct=min_speedup_pct, require_hardware=require_hardware,
+    )
+
+
+def get_verified_amd_rdna2_winners(
+    archive: ConstrainedMapElitesArchive,
+    min_speedup_pct: float = 5.0,
+    *,
+    require_hardware: bool = False,
+) -> Dict[str, Tuple[KernelGenome, float, float, str]]:
+    """Return all hardware-verified AMD RDNA2 (Van Gogh / RADV) winners across target regimes."""
+    specs = [
+        ("mm_m_q4k", "mul_mm_scalar", "q4_K", 4096, 64, 4096),
+        ("mm_m_q8", "mul_mm_scalar", "q8_0", 4096, 64, 4096),
+        ("mv_q4k_n1", "mul_mat_vecq", "q4_K", 4096, 1, 14336),
+        ("mv_q40_n1", "mul_mat_vecq", "q4_0", 4096, 1, 14336),
+        ("mv_q8_n1", "mul_mat_vecq", "q8_0", 4096, 1, 14336),
+    ]
+    out: Dict[str, Tuple[KernelGenome, float, float, str]] = {}
+    for slot, op, qt, m, n, k in specs:
+        res = select_amd_rdna2_winner(
+            archive, op, qt, m, n, k,
+            min_speedup_pct=min_speedup_pct, require_hardware=require_hardware,
+        )
+        if res is not None:
+            out[slot] = res
+    return out
+
+
 def get_verified_turing_winners(
     archive: ConstrainedMapElitesArchive,
     min_speedup_pct: float = 5.0,
@@ -411,6 +454,7 @@ def get_verified_turing_winners(
     """Return all hardware-verified NVIDIA Turing winners across target regimes."""
     specs = [
         ("mm_l", "mul_mm_cm1", "q4_K", 4096, 512, 14336),
+        ("mm_l_q8", "mul_mm_cm1", "q8_0", 4096, 512, 14336),
         ("mm_m", "mul_mm_cm1", "q4_K", 4096, 64, 14336),
         ("mm_n32", "mul_mm_cm1", "q4_K", 4096, 32, 14336),
         ("mm_n16", "mul_mm_cm1", "q4_K", 4096, 16, 14336),
@@ -474,6 +518,66 @@ def _patch_ggml_vulkan_cpp(
             + str(anchor)
         )
         src = _replace_exact(src, str(anchor), block, 1, "AGX tuning anchor in ggml-vulkan.cpp")
+
+    # 1b. Localized NVIDIA Turing+ Q8_0 large coopmat1 tile override (isolated to GGML_TYPE_Q8_0)
+    mm_l_q8 = winners.get("mm_l_q8")
+    if mm_l_q8 is not None:
+        g, spd, _, _ = mm_l_q8
+        q8_block = (
+            "        for (const auto type : non_lut_quant_types) {\n"
+            "            const std::vector<vk_tile_config> * tc_q = &tc_mmq;\n"
+            "            std::vector<vk_tile_config> tc_mmq_q8_nv;\n"
+            "            if (type == GGML_TYPE_Q8_0 && !ggml_vk_agx_tuning_disabled() &&\n"
+            "                device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
+            "                device->architecture != vk_device_architecture::NVIDIA_PRE_TURING &&\n"
+            f"                device->coopmat_m == {g.tm}u && device->coopmat_n == {g.tn}u && device->coopmat_k == {g.tk}u &&\n"
+            f"                mm_warp_8 == {g.warp_size}u) {{\n"
+            f"                const std::vector<uint32_t> wt_q8_l = {{ {g.block_size}u, {g.bm}u, {g.bn}u, {g.bk}u, {g.wm}u, {g.wn}u, {g.wmiter}u, {g.tm}u, {g.tn}u, {g.tk}u, {g.warp_size}u }};\n"
+            "                if (ggml_vk_matmul_shmem_support(device, wt_q8_l, false, GGML_TYPE_Q8_0)) {\n"
+            "                    tc_mmq_q8_nv = tc_mmq;\n"
+            f"                    // Evolved by Sandrune-Evolve (ABBA +{spd:.2f}% on RTX 2060):\n"
+            f"                    tc_mmq_q8_nv[2] = {{ wt_q8_l, {{ {g.bm}u, {g.bn}u, 1u }}, {max(g.bk, 32)}u }};\n"
+            "                    tc_q = &tc_mmq_q8_nv;\n"
+            "                }\n"
+            "            }\n"
+            "            if (device->coopmat_acc_f16_support) {\n"
+            "                cm1_create_quant({type, GGML_TYPE_F32, false, true},  *tc_q, \"matmul_quant_f32_f16acc\", matmul_quant_f32_f16acc_cm1_len, matmul_quant_f32_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n"
+            "                cm1_create_quant({type, GGML_TYPE_F16, false, true},  *tc_q, \"matmul_quant_f16_f16acc\", matmul_quant_f16_f16acc_cm1_len, matmul_quant_f16_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n"
+            "            }\n"
+            "            if (device->coopmat_acc_f32_support) {\n"
+            "                cm1_create_quant({type, GGML_TYPE_F32, false, false}, *tc_q, \"matmul_quant_f32\",        matmul_quant_f32_cm1_len,        matmul_quant_f32_cm1_data,        sizeof(vk_mat_mat_push_constants), 3);\n"
+            "                cm1_create_quant({type, GGML_TYPE_F16, false, false}, *tc_q, \"matmul_quant_f16\",        matmul_quant_f16_cm1_len,        matmul_quant_f16_cm1_data,        sizeof(vk_mat_mat_push_constants), 3);\n"
+            "            }\n"
+            "        }"
+        )
+        existing_q8_re = re.compile(
+            r"        for \(const auto type : non_lut_quant_types\) \{\n"
+            r"            const std::vector<vk_tile_config> \* tc_q = &tc_mmq;\n"
+            r"            std::vector<vk_tile_config> tc_mmq_q8_nv;.*?"
+            r"            if \(device->coopmat_acc_f32_support\) \{\n"
+            r"                cm1_create_quant\(\{type, GGML_TYPE_F32, false, false\}, \*tc_q, \"matmul_quant_f32\",        matmul_quant_f32_cm1_len,        matmul_quant_f32_cm1_data,        sizeof\(vk_mat_mat_push_constants\), 3\);\n"
+            r"                cm1_create_quant\(\{type, GGML_TYPE_F16, false, false\}, \*tc_q, \"matmul_quant_f16\",        matmul_quant_f16_cm1_len,        matmul_quant_f16_cm1_data,        sizeof\(vk_mat_mat_push_constants\), 3\);\n"
+            r"            \}\n"
+            r"        \}",
+            re.DOTALL,
+        )
+        if existing_q8_re.search(src):
+            src, n_rep = existing_q8_re.subn(lambda _m: q8_block, src)
+            _require_anchor(n_rep == 1, f"Expected 1 existing Turing Q8_0 cm1 block, found {n_rep}")
+        else:
+            q8_anchor = (
+                "        for (const auto type : non_lut_quant_types) {\n"
+                "            if (device->coopmat_acc_f16_support) {\n"
+                "                cm1_create_quant({type, GGML_TYPE_F32, false, true},  tc_mmq, \"matmul_quant_f32_f16acc\", matmul_quant_f32_f16acc_cm1_len, matmul_quant_f32_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n"
+                "                cm1_create_quant({type, GGML_TYPE_F16, false, true},  tc_mmq, \"matmul_quant_f16_f16acc\", matmul_quant_f16_f16acc_cm1_len, matmul_quant_f16_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n"
+                "            }\n"
+                "            if (device->coopmat_acc_f32_support) {\n"
+                "                cm1_create_quant({type, GGML_TYPE_F32, false, false}, tc_mmq, \"matmul_quant_f32\",        matmul_quant_f32_cm1_len,        matmul_quant_f32_cm1_data,        sizeof(vk_mat_mat_push_constants), 3);\n"
+                "                cm1_create_quant({type, GGML_TYPE_F16, false, false}, tc_mmq, \"matmul_quant_f16\",        matmul_quant_f16_cm1_len,        matmul_quant_f16_cm1_data,        sizeof(vk_mat_mat_push_constants), 3);\n"
+                "            }\n"
+                "        }"
+            )
+            src = _replace_exact(src, q8_anchor, q8_block, 1, "cm1 non_lut_quant_types loop anchor in ggml-vulkan.cpp")
 
     # 2. Inject narrow-N coopmat tile overrides strictly gated to NVIDIA_TURING Q4_K
     mm_n32 = winners.get("mm_n32")
@@ -588,23 +692,37 @@ def _patch_ggml_vulkan_cpp(
                 branch.append("                        mmvq_spec.push_back(1u);")
         multisg_branches.append("\n".join(branch))
     if multisg_branches:
-        create_anchor = (
+        create_anchor_modern = (
+            "                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],\n"
+            "                                            shader.name, shader.spv_size, shader.spv_data, \"main\", mul_mat_vec_num_bindings,\n"
+            "                                            sizeof(vk_mat_vec_push_constants), {den_rows, 1, 1}, mmvq_spec,\n"
+            "                                            1, true, use_subgroups, req_sg_int);"
+        )
+        create_anchor_legacy = (
             "                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],\n"
             "                                            shader.name, shader.spv_size, shader.spv_data, \"main\", mul_mat_vec_num_bindings,\n"
             "                                            sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1},\n"
             "                                            1, true, use_subgroups, subgroup_size_int);"
         )
-        replacement = (
-            "                    uint32_t den_rows = rows;\n"
-            "                    std::vector<uint32_t> mmvq_spec = { wg_size_subgroup_int, rows, i + 1 };\n"
-            + "\n".join(multisg_branches)
-            + "\n                    }\n"
-            "                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],\n"
-            "                                            shader.name, shader.spv_size, shader.spv_data, \"main\", mul_mat_vec_num_bindings,\n"
-            "                                            sizeof(vk_mat_vec_push_constants), {den_rows, 1, 1}, mmvq_spec,\n"
-            "                                            1, true, use_subgroups, subgroup_size_int);"
-        )
-        src = _replace_exact(src, create_anchor, replacement, 1, "q8_1 pipeline create anchor")
+        if create_anchor_modern in src:
+            replacement = (
+                "\n".join(multisg_branches)
+                + "\n                    }\n"
+                + create_anchor_modern
+            )
+            src = _replace_exact(src, create_anchor_modern, replacement, 1, "q8_1 pipeline create anchor")
+        else:
+            replacement = (
+                "                    uint32_t den_rows = rows;\n"
+                "                    std::vector<uint32_t> mmvq_spec = { wg_size_subgroup_int, rows, i + 1 };\n"
+                + "\n".join(multisg_branches)
+                + "\n                    }\n"
+                "                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],\n"
+                "                                            shader.name, shader.spv_size, shader.spv_data, \"main\", mul_mat_vec_num_bindings,\n"
+                "                                            sizeof(vk_mat_vec_push_constants), {den_rows, 1, 1}, mmvq_spec,\n"
+                "                                            1, true, use_subgroups, subgroup_size_int);"
+            )
+            src = _replace_exact(src, create_anchor_legacy, replacement, 1, "q8_1 pipeline create anchor")
 
     # 5. Subgroup no-shmem workgroup selector strictly AFTER dmmv_wg assignment (NVIDIA_TURING only)
     sg_overrides: List[str] = []
@@ -687,8 +805,12 @@ def _patch_mul_mat_vecq_comp(
       2) Optional Vulkan SPIR-V specialization constants MMVQ_K_UNROLL (default 4u) and
          MMVQ_ALLOW_HOIST (default 1u) so non-Turing GPUs retain identical 3-constant defaults.
     """
-    mv_winners = [winners.get(s) for s in ("mv_q8", "mv_q4k_n1", "mv_q4k_n4") if winners.get(s) is not None]
-    mv_q8 = winners.get("mv_q8")
+    mv_winners = [
+        winners.get(s)
+        for s in ("mv_q8", "mv_q4k_n1", "mv_q4k_n4", "mv_q40_n1", "mv_q8_n1")
+        if winners.get(s) is not None
+    ]
+    mv_q8 = winners.get("mv_q8") or winners.get("mv_q8_n1")
     needs_multisg = any(
         w[0].reduction == "subgroup_no_shmem" and w[0].block_size > w[0].warp_size
         for w in mv_winners  # type: ignore[union-attr]
@@ -735,12 +857,24 @@ def _patch_mul_mat_vecq_comp(
             new_hoist_if = "#if (defined(DATA_A_QUANT_LEGACY) && !defined(DATA_A_Q8_0) && !(defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8))) || defined(DATA_A_MXFP4) || (defined(DATA_A_IQ4_NL) && !(defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8)))"
             src = _replace_exact(src, old_hoist_if, new_hoist_if, 1, "MMVQ_USE_HOIST Q8_0 guard in mul_mat_vecq.comp")
 
-        old_ls = "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;"
-        new_ls = (
-            "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;\n"
-            "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;\n"
-            "layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"
-        )
+        has_ku_decl = "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;" in src
+        if has_ku_decl:
+            old_ls = (
+                "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;\n"
+                "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;"
+            )
+            new_ls = (
+                "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;\n"
+                "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;\n"
+                "layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"
+            )
+        else:
+            old_ls = "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;"
+            new_ls = (
+                "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;\n"
+                "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;\n"
+                "layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"
+            )
         if needs_q8_hoist:
             new_ls += "\nlayout(constant_id = 5) const uint MMVQ_Q8_HOIST = 0u;"
         src = _replace_exact(src, old_ls, new_ls, 1, "local_size_x_id in mul_mat_vecq.comp")
@@ -840,74 +974,75 @@ def _patch_mul_mat_vecq_comp(
         )
         src = _replace_exact(src, old_iter_dot, new_iter_dot, 1, "iter dot block in mul_mat_vecq.comp")
 
-        old_loop = (
-            "    while (num_iters >= 4) {\n"
-            "        // Manually partially unroll the loop\n"
-            "        [[unroll]] for (uint k = 0; k < 4; ++k) {\n"
-            "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
-            "            col += col_stride;\n"
-            "        }\n"
-            "\n"
-            "        num_iters -= 4;\n"
-            "    }\n"
-            "\n"
-            "    if (num_iters >= 2) {\n"
-            "        // Manually partially unroll the loop\n"
-            "        iter(temp, first_row, num_rows, col, b_qs_idx);\n"
-            "        col += col_stride;\n"
-            "        iter(temp, first_row, num_rows, col, b_qs_idx);\n"
-            "        col += col_stride;\n"
-            "        num_iters -= 2;\n"
-            "    }\n"
-            "\n"
-            "    if (num_iters > 0) {\n"
-            "        iter(temp, first_row, num_rows, col, b_qs_idx);\n"
-            "    }"
-        )
-        new_loop = (
-            "    if (MMVQ_K_UNROLL == 1u) {\n"
-            "        while (num_iters > 0u) {\n"
-            "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
-            "            col += col_stride;\n"
-            "            num_iters--;\n"
-            "        }\n"
-            "    } else if (MMVQ_K_UNROLL == 2u) {\n"
-            "        while (num_iters >= 2u) {\n"
-            "            [[unroll]] for (uint k = 0; k < 2; ++k) {\n"
-            "                iter(temp, first_row, num_rows, col, b_qs_idx);\n"
-            "                col += col_stride;\n"
-            "            }\n"
-            "            num_iters -= 2u;\n"
-            "        }\n"
-            "        if (num_iters > 0u) {\n"
-            "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
-            "        }\n"
-            "    } else {\n"
-            "        while (num_iters >= 4) {\n"
-            "            // Manually partially unroll the loop\n"
-            "            [[unroll]] for (uint k = 0; k < 4; ++k) {\n"
-            "                iter(temp, first_row, num_rows, col, b_qs_idx);\n"
-            "                col += col_stride;\n"
-            "            }\n"
-            "\n"
-            "            num_iters -= 4;\n"
-            "        }\n"
-            "\n"
-            "        if (num_iters >= 2) {\n"
-            "            // Manually partially unroll the loop\n"
-            "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
-            "            col += col_stride;\n"
-            "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
-            "            col += col_stride;\n"
-            "            num_iters -= 2;\n"
-            "        }\n"
-            "\n"
-            "        if (num_iters > 0) {\n"
-            "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
-            "        }\n"
-            "    }"
-        )
-        src = _replace_exact(src, old_loop, new_loop, 1, "K loop in mul_mat_vecq.comp")
+        if "if (MMVQ_K_UNROLL == 1u) {" not in src:
+            old_loop = (
+                "    while (num_iters >= 4) {\n"
+                "        // Manually partially unroll the loop\n"
+                "        [[unroll]] for (uint k = 0; k < 4; ++k) {\n"
+                "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+                "            col += col_stride;\n"
+                "        }\n"
+                "\n"
+                "        num_iters -= 4;\n"
+                "    }\n"
+                "\n"
+                "    if (num_iters >= 2) {\n"
+                "        // Manually partially unroll the loop\n"
+                "        iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+                "        col += col_stride;\n"
+                "        iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+                "        col += col_stride;\n"
+                "        num_iters -= 2;\n"
+                "    }\n"
+                "\n"
+                "    if (num_iters > 0) {\n"
+                "        iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+                "    }"
+            )
+            new_loop = (
+                "    if (MMVQ_K_UNROLL == 1u) {\n"
+                "        while (num_iters > 0u) {\n"
+                "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+                "            col += col_stride;\n"
+                "            num_iters--;\n"
+                "        }\n"
+                "    } else if (MMVQ_K_UNROLL == 2u) {\n"
+                "        while (num_iters >= 2u) {\n"
+                "            [[unroll]] for (uint k = 0; k < 2; ++k) {\n"
+                "                iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+                "                col += col_stride;\n"
+                "            }\n"
+                "            num_iters -= 2u;\n"
+                "        }\n"
+                "        if (num_iters > 0u) {\n"
+                "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+                "        }\n"
+                "    } else {\n"
+                "        while (num_iters >= 4) {\n"
+                "            // Manually partially unroll the loop\n"
+                "            [[unroll]] for (uint k = 0; k < 4; ++k) {\n"
+                "                iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+                "                col += col_stride;\n"
+                "            }\n"
+                "\n"
+                "            num_iters -= 4;\n"
+                "        }\n"
+                "\n"
+                "        if (num_iters >= 2) {\n"
+                "            // Manually partially unroll the loop\n"
+                "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+                "            col += col_stride;\n"
+                "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+                "            col += col_stride;\n"
+                "            num_iters -= 2;\n"
+                "        }\n"
+                "\n"
+                "        if (num_iters > 0) {\n"
+                "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+                "        }\n"
+                "    }"
+            )
+            src = _replace_exact(src, old_loop, new_loop, 1, "K loop in mul_mat_vecq.comp")
 
         old_tail = (
             "#if MMVQ_USE_HOIST\n"
@@ -1672,6 +1807,246 @@ def export_intel_gen9_patch(
     if not full_patch.strip():
         raise RuntimeError("Exported Intel Gen9 patch is unexpectedly empty")
     _ensure_ascii(full_patch, "exported Intel Gen9 patch")
+    out_patch.parent.mkdir(parents=True, exist_ok=True)
+    out_patch.write_text(full_patch, encoding="utf-8")
+    return out_patch
+
+
+def _patch_amd_rdna2_ggml_vulkan_cpp(
+    cpp_src: str,
+    winners: Dict[str, Tuple[KernelGenome, float, float, str]],
+) -> str:
+    """Emit localized AMD RDNA2 (Van Gogh / RADV) overrides in ggml-vulkan.cpp."""
+    src = cpp_src
+    mm_m_q4k = winners.get("mm_m_q4k")
+    mm_m_q8 = winners.get("mm_m_q8")
+    mv_q4k = winners.get("mv_q4k_n1")
+    mv_q40 = winners.get("mv_q40_n1")
+    mv_q8 = winners.get("mv_q8_n1")
+
+    # 1. AMD RDNA2 non-coopmat scalar mul_mm medium tile override (Q4_K / Q8_0)
+    if mm_m_q4k is not None or mm_m_q8 is not None:
+        mm_branches: List[str] = []
+        for enum_str, pair in (("GGML_TYPE_Q4_K", mm_m_q4k), ("GGML_TYPE_Q8_0", mm_m_q8)):
+            if pair is None:
+                continue
+            g, spd, _, _ = pair
+            kw = "if" if not mm_branches else "} else if"
+            mm_branches.append(
+                f"                {kw} (type == {enum_str} && !ggml_vk_agx_tuning_disabled() &&\n"
+                "                    device->vendor_id == VK_VENDOR_ID_AMD &&\n"
+                "                    device->architecture == vk_device_architecture::AMD_RDNA2 &&\n"
+                "                    !device->coopmat_support) {\n"
+                f"                    const std::vector<uint32_t> wt_rdna2_m = {{ {g.block_size}u, {g.bm}u, {g.bn}u, {g.bk}u, {g.wm}u, {g.wn}u, {g.wmiter}u, {g.tm}u, {g.tn}u, 1u, {g.warp_size}u }};\n"
+                "                    if (ggml_vk_matmul_shmem_support(device, wt_rdna2_m, false, type)) {\n"
+                "                        tc_mmq_rdna2 = tc_mmq;\n"
+                f"                        // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +{spd:.2f}%):\n"
+                f"                        tc_mmq_rdna2[1] = {{ wt_rdna2_m, {{ {g.bm}u, {g.bn}u, 1u }}, {max(g.bk, 32)}u }};\n"
+                "                        tc_q = &tc_mmq_rdna2;\n"
+                "                    }"
+            )
+        rdna2_mm_block = (
+            "            for (const auto type : non_lut_quant_types) {\n"
+            "                const std::vector<vk_tile_config> * tc_q = &tc_mmq;\n"
+            "                std::vector<vk_tile_config> tc_mmq_rdna2;\n"
+            + "\n".join(mm_branches)
+            + "\n                }\n"
+            "                sg_create_quant({type, GGML_TYPE_F32, false, true},  *tc_q, \"matmul_quant_f32_f16acc\", SPV_DOT2_F16ACC(matmul_quant_f32), sizeof(vk_mat_mat_push_constants), 3);\n"
+            "                sg_create_quant({type, GGML_TYPE_F32, false, false}, *tc_q, \"matmul_quant_f32\",        SPV_DOT2(matmul_quant_f32),        sizeof(vk_mat_mat_push_constants), 3);\n"
+            "            }"
+        )
+        existing_rdna2_mm_re = re.compile(
+            r"            for \(const auto type : non_lut_quant_types\) \{\n"
+            r"                const std::vector<vk_tile_config> \* tc_q = &tc_mmq;\n"
+            r"                std::vector<vk_tile_config> tc_mmq_rdna2;.*?"
+            r"                sg_create_quant\(\{type, GGML_TYPE_F32, false, false\}, \*tc_q, \"matmul_quant_f32\",        SPV_DOT2\(matmul_quant_f32\),        sizeof\(vk_mat_mat_push_constants\), 3\);\n"
+            r"            \}",
+            re.DOTALL,
+        )
+        if existing_rdna2_mm_re.search(src):
+            src, n_rep = existing_rdna2_mm_re.subn(lambda _m: rdna2_mm_block, src)
+            _require_anchor(n_rep == 1, f"Expected 1 existing RDNA2 scalar mul_mm block, found {n_rep}")
+        else:
+            legacy_mm_anchor = (
+                "            for (const auto type : non_lut_quant_types) {\n"
+                "                sg_create_quant({type, GGML_TYPE_F32, false, true},  tc_mmq, \"matmul_quant_f32_f16acc\", SPV_DOT2_F16ACC(matmul_quant_f32), sizeof(vk_mat_mat_push_constants), 3);\n"
+                "                sg_create_quant({type, GGML_TYPE_F32, false, false}, tc_mmq, \"matmul_quant_f32\",        SPV_DOT2(matmul_quant_f32),        sizeof(vk_mat_mat_push_constants), 3);\n"
+                "            }"
+            )
+            src = _replace_exact(src, legacy_mm_anchor, rdna2_mm_block, 1, "sg_create_quant loop anchor in ggml-vulkan.cpp")
+
+        # Update ROLL_SCALAR_K spec constant wiring for RDNA2 scalar quant types that rolled K
+        roll_conds: List[str] = []
+        for enum_str, pair in (("GGML_TYPE_Q4_K", mm_m_q4k), ("GGML_TYPE_Q8_0", mm_m_q8)):
+            if pair is not None and pair[0].k_loop_unroll == 0:
+                roll_conds.append(f"(type == (uint32_t){enum_str} && spec[3] == {pair[0].bk}u)")
+        existing_roll_re = re.compile(
+            r"        if \(device->vendor_id == VK_VENDOR_ID_AMD &&\n"
+            r"            device->architecture == vk_device_architecture::AMD_RDNA2 &&\n"
+            r"            !device->coopmat_support && !ggml_vk_agx_tuning_disabled\(\) &&.*?\n"
+            r"            spec\[14\] = 1u;  // constantID=14: RDNA2 ROLL_SCALAR_K\n"
+            r"        \}\n",
+            re.DOTALL,
+        )
+        if roll_conds:
+            roll_block = (
+                "        if (device->vendor_id == VK_VENDOR_ID_AMD &&\n"
+                "            device->architecture == vk_device_architecture::AMD_RDNA2 &&\n"
+                "            !device->coopmat_support && !ggml_vk_agx_tuning_disabled() &&\n"
+                f"            spec.size() > 14 && ({' || '.join(roll_conds)})) {{\n"
+                "            // Evolved by Sandrune-Evolve on AMD RDNA2: rolled scalar K-loop\n"
+                "            spec[14] = 1u;  // constantID=14: RDNA2 ROLL_SCALAR_K\n"
+                "        }\n"
+            )
+            if existing_roll_re.search(src):
+                src, n_rep = existing_roll_re.subn(lambda _m: roll_block, src)
+                _require_anchor(n_rep == 1, f"Expected 1 existing RDNA2 ROLL_SCALAR_K block, found {n_rep}")
+            else:
+                spec_anchor = "        spec.push_back(0u);                     // constantID=15: stream_k"
+                src = _replace_exact(src, spec_anchor, roll_block + spec_anchor, 1, "ggml_vk_mul_mm_spec_quant stream_k anchor")
+
+    # 2. AMD RDNA2 mul_mat_vecq overrides (rows, block_size, MMVQ_K_UNROLL, dmmv_wg)
+    mv_items = [
+        ("GGML_TYPE_Q4_K", mv_q4k),
+        ("GGML_TYPE_Q4_0", mv_q40),
+        ("GGML_TYPE_Q8_0", mv_q8),
+    ]
+    mv_active = [(e, p) for e, p in mv_items if p is not None]
+    if mv_active:
+        pipe_branches: List[str] = []
+        wg_branches: List[str] = []
+        for enum_str, pair in mv_active:
+            g, spd, _, _ = pair
+            w_macro = "DMMV_WG_SIZE_SUBGROUP" if g.reduction == "subgroup_no_shmem" else "DMMV_WG_SIZE_LARGE"
+            allow_hoist = 1 if g.use_hoist != 0 else 0
+            needs_q8_hoist = (g.quant_type == "q8_0" and g.use_hoist == 1)
+            needs_hoist_spec = (g.use_hoist == 0 and g.quant_type == "q4_K") or needs_q8_hoist
+            sg_mult = max(1, g.block_size // max(1, g.warp_size)) if g.reduction == "subgroup_no_shmem" else 1
+            kw = "if" if not pipe_branches else "} else if"
+            b_lines = [
+                f"                    {kw} (!ggml_vk_agx_tuning_disabled() &&",
+                "                        device->vendor_id == VK_VENDOR_ID_AMD &&",
+                "                        device->architecture == vk_device_architecture::AMD_RDNA2 &&",
+                f"                        ((device->subgroup_size == {g.warp_size}u) || (device->subgroup_size_control && device->subgroup_min_size <= {g.warp_size}u && device->subgroup_max_size >= {g.warp_size}u)) &&",
+                f"                        w == {w_macro} && i == 0 && shader.type == {enum_str}) {{",
+                f"                        // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +{spd:.2f}%):",
+                f"                        rows = {g.num_rows}u;",
+                f"                        den_rows = {g.num_rows * sg_mult}u;",
+                f"                        req_sg_int = {g.warp_size}u;",
+                f"                        mmvq_spec = {{ {g.block_size}u, {g.num_rows}u, i + 1, {g.k_unroll}u }};",
+            ]
+            if needs_hoist_spec:
+                b_lines.append(f"                        mmvq_spec.push_back({allow_hoist}u);")
+                if needs_q8_hoist:
+                    b_lines.append("                        mmvq_spec.push_back(1u);")
+            pipe_branches.append("\n".join(b_lines))
+
+            wg_branches.append(
+                "        if (!ggml_vk_agx_tuning_disabled() &&\n"
+                "            ctx->device->vendor_id == VK_VENDOR_ID_AMD &&\n"
+                "            ctx->device->architecture == vk_device_architecture::AMD_RDNA2 &&\n"
+                f"            a_type == {enum_str} && num_cols == 1u &&\n"
+                "            m <= 8192u && k >= 1024u) {\n"
+                f"            // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +{spd:.2f}%):\n"
+                f"            dmmv_wg = {w_macro};\n"
+                "        }"
+            )
+
+        create_anchor_modern = (
+            "                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],\n"
+            "                                            shader.name, shader.spv_size, shader.spv_data, \"main\", mul_mat_vec_num_bindings,\n"
+            "                                            sizeof(vk_mat_vec_push_constants), {den_rows, 1, 1}, mmvq_spec,\n"
+            "                                            1, true, use_subgroups, req_sg_int);"
+        )
+        create_anchor_legacy = (
+            "                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],\n"
+            "                                            shader.name, shader.spv_size, shader.spv_data, \"main\", mul_mat_vec_num_bindings,\n"
+            "                                            sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1},\n"
+            "                                            1, true, use_subgroups, subgroup_size_int);"
+        )
+        if create_anchor_modern in src:
+            src = _replace_exact(
+                src,
+                create_anchor_modern,
+                "\n".join(pipe_branches) + "\n                    }\n" + create_anchor_modern,
+                1,
+                "RDNA2 q8_1 pipeline create anchor",
+            )
+        else:
+            rep = (
+                "                    uint32_t den_rows = rows;\n"
+                "                    uint32_t req_sg_int = subgroup_size_int;\n"
+                "                    std::vector<uint32_t> mmvq_spec = { wg_size_subgroup_int, rows, i + 1 };\n"
+                + "\n".join(pipe_branches)
+                + "\n                    }\n"
+                "                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],\n"
+                "                                            shader.name, shader.spv_size, shader.spv_data, \"main\", mul_mat_vec_num_bindings,\n"
+                "                                            sizeof(vk_mat_vec_push_constants), {den_rows, 1, 1}, mmvq_spec,\n"
+                "                                            1, true, use_subgroups, req_sg_int);"
+            )
+            src = _replace_exact(src, create_anchor_legacy, rep, 1, "RDNA2 q8_1 legacy pipeline create anchor")
+
+        ret_anchor = "        return ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[dmmv_wg][a_type][num_cols-1];"
+        existing_rdna2_wg_re = re.compile(
+            r"        if \(!ggml_vk_agx_tuning_disabled\(\) &&\n"
+            r"            ctx->device->vendor_id == VK_VENDOR_ID_AMD &&\n"
+            r"            ctx->device->architecture == vk_device_architecture::AMD_RDNA2 &&.*?\n"
+            r"            dmmv_wg = DMMV_WG_SIZE_(?:LARGE|SUBGROUP);\n"
+            r"        \}\n"
+            r"        return ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32\[dmmv_wg\]\[a_type\]\[num_cols-1\];",
+            re.DOTALL,
+        )
+        wg_replacement = "\n".join(wg_branches) + "\n" + ret_anchor
+        if existing_rdna2_wg_re.search(src):
+            src, n_rep = existing_rdna2_wg_re.subn(lambda _m: wg_replacement, src)
+            _require_anchor(n_rep == 1, f"Expected 1 existing RDNA2 dmmv_wg block, found {n_rep}")
+        else:
+            src = _replace_exact(src, ret_anchor, wg_replacement, 1, "RDNA2 dmmv_wg return anchor")
+
+    return src
+
+
+def export_amd_rdna2_patch(
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+    out_patch: Path = DEFAULT_AMD_RDNA2_PATCH_PATH,
+    min_speedup_pct: float = 5.0,
+    *,
+    require_hardware: bool = False,
+) -> Path:
+    """Inspect hardware-verified AMD RDNA2 archive entries and emit a localized unified diff."""
+    archive = ConstrainedMapElitesArchive.load(archive_path)
+    winners = get_verified_amd_rdna2_winners(
+        archive, min_speedup_pct=min_speedup_pct, require_hardware=require_hardware,
+    )
+    if not winners:
+        raise RuntimeError(
+            f"No verified AMD RDNA2 winners (>= {min_speedup_pct}% ABBA speedup & parity OK & > Random Search) in {archive_path}"
+        )
+
+    diffs: List[str] = []
+
+    cpp_rel = "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
+    cpp_path = REPO_ROOT / cpp_rel
+    old_cpp = cpp_path.read_text(encoding="utf-8")
+    new_cpp = _patch_amd_rdna2_ggml_vulkan_cpp(old_cpp, winners)
+    cpp_diff = _unified_diff(cpp_rel, old_cpp, new_cpp)
+    if cpp_diff:
+        diffs.append(cpp_diff)
+
+    mv_winners = {k: v for k, v in winners.items() if k.startswith("mv_")}
+    if mv_winners:
+        mv_rel = "ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp"
+        mv_path = REPO_ROOT / mv_rel
+        old_mv = mv_path.read_text(encoding="utf-8")
+        new_mv = _patch_mul_mat_vecq_comp(old_mv, mv_winners)
+        mv_diff = _unified_diff(mv_rel, old_mv, new_mv)
+        if mv_diff:
+            diffs.append(mv_diff)
+
+    full_patch = "".join(diffs)
+    if not full_patch.strip():
+        raise RuntimeError("Exported AMD RDNA2 patch is unexpectedly empty despite verified winners")
+    _ensure_ascii(full_patch, "exported AMD RDNA2 patch")
     out_patch.parent.mkdir(parents=True, exist_ok=True)
     out_patch.write_text(full_patch, encoding="utf-8")
     return out_patch
