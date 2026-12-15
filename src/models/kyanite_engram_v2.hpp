@@ -54,6 +54,19 @@
 #define KYANITE_ENGRAM_HAS_POSIX_MMAP 0
 #endif
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX 1
+#endif
+#include <windows.h>
+#define KYANITE_ENGRAM_HAS_WIN32_MMAP 1
+#else
+#define KYANITE_ENGRAM_HAS_WIN32_MMAP 0
+#endif
+
 namespace kyanite {
 namespace engram_v2 {
 
@@ -479,6 +492,83 @@ public:
         mapped_ptr_  = static_cast<const uint8_t *>(ptr);
         mapped_size_ = fsize;
         is_mmap_     = true;
+#elif KYANITE_ENGRAM_HAS_WIN32_MMAP
+        if (path.empty()) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: empty path");
+        }
+        auto to_wide = [](const std::string & s, UINT cp, DWORD flags) -> std::wstring {
+            const int n = ::MultiByteToWideChar(cp, flags, s.c_str(), -1, nullptr, 0);
+            if (n <= 1) {
+                return {};
+            }
+            std::wstring w(static_cast<size_t>(n), L'\0');
+            const int written = ::MultiByteToWideChar(cp, flags, s.c_str(), -1, w.data(), n);
+            if (written <= 1 || written > n) {
+                return {};
+            }
+            w.resize(static_cast<size_t>(written - 1));
+            return w;
+        };
+        std::wstring wpath = to_wide(path, CP_UTF8, MB_ERR_INVALID_CHARS);
+        if (wpath.empty()) {
+            wpath = to_wide(path, CP_ACP, 0);
+        }
+        if (wpath.empty()) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: invalid path encoding for " + path);
+        }
+        HANDLE fh = ::CreateFileW(
+            wpath.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS,
+            nullptr);
+        if (fh == INVALID_HANDLE_VALUE) {
+            const DWORD err = ::GetLastError();
+            throw std::runtime_error(
+                "KYANITE_ENGRAM_PATH: CreateFileW failed for " + path +
+                " (Win32 error " + std::to_string(err) + ")");
+        }
+        LARGE_INTEGER fsz{};
+        if (!::GetFileSizeEx(fh, &fsz)) {
+            const DWORD err = ::GetLastError();
+            ::CloseHandle(fh);
+            throw std::runtime_error(
+                "KYANITE_ENGRAM_PATH: GetFileSizeEx failed for " + path +
+                " (Win32 error " + std::to_string(err) + ")");
+        }
+        if (fsz.QuadPart <= 0) {
+            ::CloseHandle(fh);
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: empty file " + path);
+        }
+        if (static_cast<uint64_t>(fsz.QuadPart) > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            ::CloseHandle(fh);
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: file too large to map for " + path);
+        }
+        const size_t fsize = static_cast<size_t>(fsz.QuadPart);
+        HANDLE mh = ::CreateFileMappingW(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (mh == nullptr) {
+            const DWORD err = ::GetLastError();
+            ::CloseHandle(fh);
+            throw std::runtime_error(
+                "KYANITE_ENGRAM_PATH: CreateFileMappingW failed for " + path +
+                " (Win32 error " + std::to_string(err) + ")");
+        }
+        void * ptr = ::MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+        if (ptr == nullptr) {
+            const DWORD err = ::GetLastError();
+            ::CloseHandle(mh);
+            ::CloseHandle(fh);
+            throw std::runtime_error(
+                "KYANITE_ENGRAM_PATH: MapViewOfFile failed for " + path +
+                " (Win32 error " + std::to_string(err) + ")");
+        }
+        win_file_handle_ = fh;
+        win_map_handle_  = mh;
+        mapped_ptr_      = static_cast<const uint8_t *>(ptr);
+        mapped_size_     = fsize;
+        is_mmap_         = true;
 #else
         std::ifstream in(path, std::ios::binary | std::ios::ate);
         if (!in) {
@@ -508,6 +598,18 @@ private:
         if (is_mmap_ && mapped_ptr_ != nullptr) {
             ::munmap(const_cast<uint8_t *>(mapped_ptr_), mapped_size_);
         }
+#elif KYANITE_ENGRAM_HAS_WIN32_MMAP
+        if (is_mmap_ && mapped_ptr_ != nullptr) {
+            ::UnmapViewOfFile(mapped_ptr_);
+        }
+        if (win_map_handle_ != nullptr) {
+            ::CloseHandle(win_map_handle_);
+            win_map_handle_ = nullptr;
+        }
+        if (win_file_handle_ != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(win_file_handle_);
+            win_file_handle_ = INVALID_HANDLE_VALUE;
+        }
 #endif
         mapped_ptr_  = nullptr;
         mapped_size_ = 0;
@@ -515,6 +617,10 @@ private:
         owned_buf_.clear();
     }
 
+#if KYANITE_ENGRAM_HAS_WIN32_MMAP
+    HANDLE               win_file_handle_ = INVALID_HANDLE_VALUE;
+    HANDLE               win_map_handle_  = nullptr;
+#endif
     const uint8_t *      mapped_ptr_  = nullptr;
     size_t               mapped_size_ = 0;
     bool                 is_mmap_     = false;
@@ -1240,17 +1346,62 @@ public:
         return rt;
     }
 
-    static std::shared_ptr<EngramV2Runtime> load_from_env(int64_t expected_hidden = -1, int64_t expected_vocab = -1) {
-        const char * env_path = std::getenv("KYANITE_ENGRAM_PATH");
-        if (!env_path || env_path[0] == '\0') {
-            env_path = std::getenv("LFM2_ENGRAM_ADAPTER");
+    static std::string getenv_utf8(const char * name) {
+#if defined(_WIN32)
+        if (!name || name[0] == '\0') {
+            return {};
         }
-        if (!env_path || env_path[0] == '\0') {
+        const int wname_n = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, nullptr, 0);
+        if (wname_n <= 1) {
+            return {};
+        }
+        std::wstring wname(static_cast<size_t>(wname_n), L'\0');
+        const int wname_written = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wname.data(), wname_n);
+        if (wname_written <= 1 || wname_written > wname_n) {
+            return {};
+        }
+        wname.resize(static_cast<size_t>(wname_written - 1));
+
+        const DWORD wlen = ::GetEnvironmentVariableW(wname.c_str(), nullptr, 0);
+        if (wlen == 0) {
+            return {};
+        }
+        std::wstring wval(static_cast<size_t>(wlen), L'\0');
+        const DWORD written = ::GetEnvironmentVariableW(wname.c_str(), wval.data(), wlen);
+        if (written == 0 || written >= wlen) {
+            return {};
+        }
+        wval.resize(static_cast<size_t>(written));
+
+        const int n = ::WideCharToMultiByte(CP_UTF8, 0, wval.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        if (n <= 1) {
+            return {};
+        }
+        std::string out(static_cast<size_t>(n), '\0');
+        const int out_written = ::WideCharToMultiByte(CP_UTF8, 0, wval.c_str(), -1, out.data(), n, nullptr, nullptr);
+        if (out_written <= 1 || out_written > n) {
+            return {};
+        }
+        out.resize(static_cast<size_t>(out_written - 1));
+        return out;
+#else
+        const char * v = std::getenv(name);
+        return (v && v[0] != '\0') ? std::string(v) : std::string();
+#endif
+    }
+
+    static std::shared_ptr<EngramV2Runtime> load_from_env(int64_t expected_hidden = -1, int64_t expected_vocab = -1) {
+        std::string env_path = getenv_utf8("KYANITE_ENGRAM_PATH");
+        if (env_path.empty()) {
+            env_path = getenv_utf8("LFM2_ENGRAM_ADAPTER");
+        }
+        if (env_path.empty()) {
             return nullptr;
         }
         bool verify = true;
-        if (const char * env_v = std::getenv("KYANITE_ENGRAM_VERIFY_SHA256")) {
-            if (env_v[0] == '0') verify = false;
+        const std::string env_v = getenv_utf8("KYANITE_ENGRAM_VERIFY_SHA256");
+        if (!env_v.empty() && env_v[0] == '0') {
+            verify = false;
         }
         auto rt = load_file(env_path, verify);
         if (expected_hidden > 0 && rt->hidden_size != (int) expected_hidden) {
