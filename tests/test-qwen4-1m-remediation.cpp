@@ -7,6 +7,8 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "llama.h"
+#include "common.h"
+#include "speculative.h"
 
 #include <cmath>
 #include <cstdio>
@@ -241,6 +243,44 @@ static void test_qwen4_qkv_layouts_and_memory_api(const fs::path & dir) {
             GGML_ASSERT(llama_memory_trim_window(m1, 0, 2, 1, 256, 16, 4, &cut));
             GGML_ASSERT(cut == 0);
             llama_free(ctx2);
+
+            // P1-6: 4096 cells / 2048 batch / 4 proposals full-eviction trim must succeed cleanly (seq_pos_min == -1)
+            llama_context_params cp_trim = llama_context_default_params();
+            cp_trim.n_ctx       = 4096;
+            cp_trim.n_batch     = 2048;
+            cp_trim.n_ubatch    = 2048;
+            cp_trim.offload_kqv = false;
+            llama_context * ctx_trim = llama_init_from_model(model, cp_trim);
+            GGML_ASSERT(ctx_trim != nullptr);
+            llama_memory_t m_trim = llama_get_memory(ctx_trim);
+            std::vector<llama_token> batch_toks(2048, 1);
+            llama_batch b1 = llama_batch_get_one(batch_toks.data(), 2048);
+            GGML_ASSERT(llama_decode(ctx_trim, b1) == 0);
+            GGML_ASSERT(llama_memory_seq_pos_max(m_trim, 0) == 2047);
+
+            llama_pos full_cut = 0;
+            GGML_ASSERT(llama_memory_trim_window(m_trim, 0, 2048, 2048, 4096, 2048, 4, &full_cut));
+            GGML_ASSERT(full_cut == 2048);
+            GGML_ASSERT(llama_memory_seq_pos_min(m_trim, 0) == -1);
+            GGML_ASSERT(llama_memory_seq_pos_max(m_trim, 0) == -1);
+            // Decode second full batch at absolute positions [2048..4095] after full eviction
+            llama_batch b2 = llama_batch_init(2048, 0, 1);
+            b2.n_tokens = 2048;
+            for (int i = 0; i < 2048; ++i) {
+                b2.token[i]     = 1;
+                b2.pos[i]       = 2048 + i;
+                b2.n_seq_id[i]  = 1;
+                b2.seq_id[i][0] = 0;
+                b2.logits[i]    = (i == 2047) ? 1 : 0;
+            }
+            GGML_ASSERT(llama_decode(ctx_trim, b2) == 0);
+            llama_batch_free(b2);
+            GGML_ASSERT(llama_memory_seq_pos_max(m_trim, 0) == 4095);
+            // Proposal step fits without extra trim
+            llama_pos prop_cut = -1;
+            GGML_ASSERT(llama_memory_trim_window(m_trim, 0, 4096, 4, 4096, 2048, 4, &prop_cut));
+            GGML_ASSERT(prop_cut == 0);
+            llama_free(ctx_trim);
         }
 
         llama_free(ctx);
@@ -310,6 +350,150 @@ static void test_invalid_embedded_container_cleanup(const fs::path & dir) {
     std::printf("[PASS] test_invalid_embedded_container_cleanup (::mtp and ::dflash RAII cleanup)\n");
 }
 
+// P1-6: Mismatched draft architecture (mellum MTP draft paired with qwen4exp target) must NOT shrink draft KV window,
+//       while a matching qwen4exp MTP draft DOES accept the compact 4096-cell window.
+static void test_compact_mtp_mismatched_draft_arch_rejected(const fs::path & dir) {
+    const uint32_t n_vocab = 64, n_embd = 64, n_head = 2, n_head_kv = 1, head_dim = 32, n_ff = 128;
+    fs::path tgt_path      = dir / "qwen4_tgt_for_arch_check.gguf";
+    fs::path dft_match     = dir / "qwen4_dft_match.gguf";
+    fs::path dft_mismatch  = dir / "mellum_dft_mismatch.gguf";
+
+    {
+        gguf_builder b;
+        b.add_qwen4_base_kv(2, 0, n_vocab, n_embd, n_head, n_head_kv, head_dim, n_ff);
+        b.add_f32("token_embd.weight", n_embd, n_vocab);
+        b.add_f32("output_hc_norm.weight", n_embd, 2, 1, 1.0f);
+        b.add_f32("output_hc_down.weight", 2 * n_embd, 16);
+        b.add_f32("output_hc_up.weight",   16, 2 * n_embd);
+        b.add_f32("output.weight", n_embd, n_vocab);
+        b.add_recr_block(0, n_embd, n_head, n_head_kv, head_dim, n_ff);
+        b.add_full_attn_block(1, n_embd, n_head, n_head_kv, head_dim, n_ff, 0);
+        GGML_ASSERT(b.write(tgt_path));
+    }
+    {
+        gguf_builder b;
+        b.add_qwen4_base_kv(2, 1, n_vocab, n_embd, n_head, n_head_kv, head_dim, n_ff);
+        b.add_f32("token_embd.weight", n_embd, n_vocab);
+        b.add_f32("output.weight",     n_embd, n_vocab);
+        b.add_full_attn_block(2, n_embd, n_head, n_head_kv, head_dim, n_ff, 0);
+        b.add_f32("blk.2.nextn.eh_proj.weight",      2 * n_embd, n_embd);
+        b.add_f32("blk.2.nextn.enorm.weight",        n_embd, 1, 1, 1.0f);
+        b.add_f32("blk.2.nextn.hnorm.weight",        2 * n_embd, 1, 1, 1.0f);
+        b.add_f32("blk.2.nextn.hc_head_norm.weight", n_embd, 2, 1, 1.0f);
+        b.add_f32("blk.2.nextn.hc_head_down.weight", 2 * n_embd, 16);
+        b.add_f32("blk.2.nextn.hc_head_up.weight",   16, 2 * n_embd);
+        GGML_ASSERT(b.write(dft_match));
+    }
+    {
+        // Real non-qwen4exp MTP architecture (mellum with 1 trunk + 1 nextn layer)
+        const uint32_t n_expert = 2, n_expert_used = 1, n_ff_exp = 32;
+        gguf_builder b;
+        gguf_set_val_str(b.gctx, "general.architecture", "mellum");
+        gguf_set_val_str(b.gctx, "general.name", "mellum-mismatch-draft");
+        gguf_set_val_u32(b.gctx, "mellum.context_length", 8192);
+        gguf_set_val_u32(b.gctx, "mellum.embedding_length", n_embd);
+        gguf_set_val_u32(b.gctx, "mellum.block_count", 2);
+        gguf_set_val_u32(b.gctx, "mellum.nextn_predict_layers", 1);
+        gguf_set_val_u32(b.gctx, "mellum.feed_forward_length", n_ff);
+        gguf_set_val_u32(b.gctx, "mellum.expert_count", n_expert);
+        gguf_set_val_u32(b.gctx, "mellum.expert_used_count", n_expert_used);
+        gguf_set_val_u32(b.gctx, "mellum.expert_feed_forward_length", n_ff_exp);
+        gguf_set_val_u32(b.gctx, "mellum.attention.head_count", n_head);
+        gguf_set_val_u32(b.gctx, "mellum.attention.head_count_kv", n_head_kv);
+        gguf_set_val_f32(b.gctx, "mellum.attention.layer_norm_rms_epsilon", 1e-6f);
+        gguf_set_val_u32(b.gctx, "mellum.rope.dimension_count", head_dim);
+        gguf_set_val_f32(b.gctx, "mellum.rope.freq_base", 10000.0f);
+        std::vector<std::string> toks;
+        std::vector<const char *> tok_ptrs;
+        std::vector<float> scores(n_vocab, 0.0f);
+        std::vector<int32_t> ttypes(n_vocab, 1);
+        for (uint32_t i = 0; i < n_vocab; ++i) {
+            toks.push_back("t" + std::to_string(i));
+            tok_ptrs.push_back(toks.back().c_str());
+        }
+        gguf_set_val_str(b.gctx, "tokenizer.ggml.model", "llama");
+        gguf_set_arr_str(b.gctx, "tokenizer.ggml.tokens", tok_ptrs.data(), tok_ptrs.size());
+        gguf_set_arr_data(b.gctx, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+        gguf_set_arr_data(b.gctx, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, ttypes.data(), ttypes.size());
+        b.add_f32("token_embd.weight", n_embd, n_vocab);
+        b.add_f32("output_norm.weight", n_embd, 1, 1, 1.0f);
+        b.add_f32("output.weight", n_embd, n_vocab);
+        for (int il = 0; il < 2; ++il) {
+            std::string p = "blk." + std::to_string(il) + ".";
+            b.add_f32((p + "attn_norm.weight").c_str(),     n_embd, 1, 1, 1.0f);
+            b.add_f32((p + "attn_q.weight").c_str(),        n_embd, head_dim * n_head);
+            b.add_f32((p + "attn_k.weight").c_str(),        n_embd, head_dim * n_head_kv);
+            b.add_f32((p + "attn_v.weight").c_str(),        n_embd, head_dim * n_head_kv);
+            b.add_f32((p + "attn_output.weight").c_str(),   head_dim * n_head, n_embd);
+            b.add_f32((p + "attn_k_norm.weight").c_str(),   head_dim, 1, 1, 1.0f);
+            b.add_f32((p + "attn_q_norm.weight").c_str(),   head_dim, 1, 1, 1.0f);
+            b.add_f32((p + "ffn_norm.weight").c_str(),      n_embd, 1, 1, 1.0f);
+            b.add_f32((p + "ffn_gate_inp.weight").c_str(),  n_embd, n_expert);
+            b.add_f32((p + "ffn_gate_exps.weight").c_str(), n_embd, n_ff_exp, n_expert);
+            b.add_f32((p + "ffn_down_exps.weight").c_str(), n_ff_exp, n_embd, n_expert);
+            b.add_f32((p + "ffn_up_exps.weight").c_str(),   n_embd, n_ff_exp, n_expert);
+        }
+        b.add_f32("blk.1.nextn.eh_proj.weight",          2 * n_embd, n_embd);
+        b.add_f32("blk.1.nextn.enorm.weight",            n_embd, 1, 1, 1.0f);
+        b.add_f32("blk.1.nextn.hnorm.weight",            n_embd, 1, 1, 1.0f);
+        b.add_f32("blk.1.nextn.shared_head_norm.weight", n_embd, 1, 1, 1.0f);
+        GGML_ASSERT(b.write(dft_mismatch));
+    }
+
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t cpu_devs[2] = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr };
+    mp.devices = cpu_devs;
+    mp.n_gpu_layers = 0;
+    llama_model * model_tgt = llama_model_load_from_file(tgt_path.string().c_str(), mp);
+    GGML_ASSERT(model_tgt != nullptr);
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx       = 8192;
+    cp.n_batch     = 512;
+    cp.n_ubatch    = 512;
+    cp.offload_kqv = false;
+    llama_context * ctx_tgt = llama_init_from_model(model_tgt, cp);
+    GGML_ASSERT(ctx_tgt != nullptr);
+
+    common_params params;
+    params.n_ctx                 = 8192;
+    params.n_batch               = 512;
+    params.n_ubatch              = 512;
+    params.n_parallel            = 1;
+    params.n_gpu_layers          = 0;
+    params.no_kv_offload         = true;
+    params.devices               = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) };
+    params.speculative.types     = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    params.speculative.draft.n_max        = 4;
+    params.speculative.draft.n_gpu_layers = 0;
+    params.speculative.draft.devices      = params.devices;
+
+    // Negative control: mismatched draft architecture ('mellum' != 'qwen4exp') MUST keep full 8192 window
+    params.speculative.draft.mparams.path = dft_mismatch.string();
+    set_env_var("SANDRUNE_MTP_CELLS", "4096");
+    {
+        common_speculative_init_result init_mismatch(params, model_tgt, ctx_tgt);
+        GGML_ASSERT(init_mismatch.context() != nullptr);
+        GGML_ASSERT(llama_n_ctx(init_mismatch.context()) == 8192);
+    }
+
+    // Positive control: matching 'qwen4exp' MTP draft MUST accept compact 4096-cell window
+    params.speculative.draft.mparams.path = dft_match.string();
+    {
+        common_speculative_init_result init_match(params, model_tgt, ctx_tgt);
+        GGML_ASSERT(init_match.context() != nullptr);
+        GGML_ASSERT(llama_n_ctx(init_match.context()) == 4096);
+    }
+    set_env_var("SANDRUNE_MTP_CELLS", nullptr);
+
+    llama_free(ctx_tgt);
+    llama_model_free(model_tgt);
+    fs::remove(tgt_path);
+    fs::remove(dft_match);
+    fs::remove(dft_mismatch);
+    std::printf("[PASS] test_compact_mtp_mismatched_draft_arch_rejected (mellum kept 8192; qwen4exp accepted 4096)\n");
+}
+
 int main() {
     llama_backend_init();
 
@@ -324,6 +508,7 @@ int main() {
     test_qwen4_qkv_layouts_and_memory_api(dir);
     test_mtp_share_embd_tensor_count(dir);
     test_invalid_embedded_container_cleanup(dir);
+    test_compact_mtp_mismatched_draft_arch_rejected(dir);
 
     fs::remove_all(dir);
     llama_backend_free();

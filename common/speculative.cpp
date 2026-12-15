@@ -3601,25 +3601,7 @@ common_speculative_init_result::common_speculative_init_result(
 
     // the draft context holds as many tokens per sequence as the target context
     cparams.n_ctx = llama_n_ctx(ctx_tgt);
-    if (const int mtp_cells = common_speculative_impl_draft_mtp::get_mtp_cells_env(); mtp_cells != 0) {
-        char arch[64] = {};
-        const int arch_len = model_tgt ? llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) : -1;
-        const bool is_qwen4 = arch_len > 0 && std::string(arch) == "qwen4exp";
-        const int32_t n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
-        const int32_t n_max_req   = std::max(1, params.speculative.draft.n_max);
-        const bool aligned_ok     = mtp_cells >= 4096 && (mtp_cells % 256) == 0;
-        const bool headroom_ok    = n_batch_tgt > 0 && (n_batch_tgt % 4) == 0 && (int64_t) n_batch_tgt + n_max_req < (int64_t) mtp_cells;
-        if (!aligned_ok || !has_draft || !spec_mtp || !is_qwen4 || params.n_parallel != 1 ||
-                !headroom_ok || (uint32_t) mtp_cells >= cparams.n_ctx ||
-                !llama_memory_can_trim_window(llama_get_memory(ctx_tgt))) {
-            LOG_WRN("%s: ignoring SANDRUNE_MTP_CELLS=%d (requires qwen4exp standalone MTP draft, n_parallel=1, multiple of 256 >= 4096, n_batch(%d)%%4==0, n_batch+n_max(%d) < cells < target n_ctx=%u)\n",
-                    __func__, mtp_cells, n_batch_tgt, n_batch_tgt + n_max_req, cparams.n_ctx);
-        } else {
-            cparams.n_ctx = (uint32_t) mtp_cells;
-            LOG_INF("%s: compact MTP draft context window enabled: %u cells (target n_ctx=%u)\n",
-                    __func__, cparams.n_ctx, llama_n_ctx(ctx_tgt));
-        }
-    }
+    const int mtp_cells = common_speculative_impl_draft_mtp::get_mtp_cells_env();
 
     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
     //       the extra memory for small models is likely negligible?
@@ -3639,6 +3621,30 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->model.reset(model_dft);
 
+        // Validate BOTH target and draft architectures, alignment, and proposal headroom before shrinking draft KV window
+        if (mtp_cells != 0) {
+            char arch_tgt[64] = {};
+            char arch_dft[64] = {};
+            const int len_tgt = model_tgt ? llama_model_meta_val_str(model_tgt, "general.architecture", arch_tgt, sizeof(arch_tgt)) : -1;
+            const int len_dft = llama_model_meta_val_str(model_dft, "general.architecture", arch_dft, sizeof(arch_dft));
+            const bool is_qwen4_tgt = len_tgt > 0 && std::string(arch_tgt) == "qwen4exp";
+            const bool is_qwen4_dft = len_dft > 0 && std::string(arch_dft) == "qwen4exp";
+            const int32_t n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
+            const int32_t n_max_req   = std::max(1, params.speculative.draft.n_max);
+            const bool aligned_ok     = mtp_cells >= 4096 && (mtp_cells % 256) == 0;
+            const bool headroom_ok    = n_batch_tgt > 0 && (n_batch_tgt % 4) == 0 && (int64_t) n_batch_tgt + n_max_req < (int64_t) mtp_cells;
+            if (!aligned_ok || !spec_mtp || !is_qwen4_tgt || !is_qwen4_dft || params.n_parallel != 1 ||
+                    !headroom_ok || (uint32_t) mtp_cells >= cparams.n_ctx ||
+                    !llama_memory_can_trim_window(llama_get_memory(ctx_tgt))) {
+                LOG_WRN("%s: ignoring SANDRUNE_MTP_CELLS=%d (requires qwen4exp target+draft standalone MTP, n_parallel=1, multiple of 256 >= 4096, n_batch(%d)%%4==0, n_batch+n_max(%d) < cells < target n_ctx=%u)\n",
+                        __func__, mtp_cells, n_batch_tgt, n_batch_tgt + n_max_req, cparams.n_ctx);
+            } else {
+                cparams.n_ctx = (uint32_t) mtp_cells;
+                LOG_INF("%s: compact MTP draft context window enabled: %u cells (target n_ctx=%u)\n",
+                        __func__, cparams.n_ctx, llama_n_ctx(ctx_tgt));
+            }
+        }
+
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create MTP context\n", __func__);
@@ -3647,6 +3653,9 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->context.reset(ctx_dft);
     } else if (spec_mtp) {
+        if (mtp_cells != 0) {
+            LOG_WRN("%s: ignoring SANDRUNE_MTP_CELLS=%d (requires a standalone MTP draft model)\n", __func__, mtp_cells);
+        }
         model_path = params.model.path;
 
         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());

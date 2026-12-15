@@ -1980,6 +1980,14 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     if (sched_share_mtx) {
         share_lock = std::unique_lock<std::recursive_mutex>(*sched_share_mtx);
     }
+    struct shared_sched_sync_guard {
+        llama_context * self;
+        ~shared_sched_sync_guard() {
+            if (self && self->sched_buffers_shared.load(std::memory_order_acquire)) {
+                self->synchronize();
+            }
+        }
+    } shared_sync_guard { sched_share_mtx ? this : nullptr };
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2246,6 +2254,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (sched_share_mtx) {
         share_lock = std::unique_lock<std::recursive_mutex>(*sched_share_mtx);
     }
+    struct shared_sched_sync_guard {
+        llama_context * self;
+        ~shared_sched_sync_guard() {
+            if (self && self->sched_buffers_shared.load(std::memory_order_acquire)) {
+                self->synchronize();
+            }
+        }
+    } shared_sync_guard { sched_share_mtx ? this : nullptr };
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -5158,19 +5174,21 @@ bool llama_memory_trim_window(
             return false;
         }
     }
-    if (!(start == 0 || (start > dropped_before && last >= start - 1))) {
+    if (!(start == 0 || (dropped_before < 0 && last < 0) || (start > dropped_before && last >= start - 1))) {
         return false;
     }
     const int64_t excess = (int64_t) start + count + n_max - cap;
     const llama_pos cut = excess > 0 ? (llama_pos) (((excess + stride - 1) / stride) * stride) : 0;
-    if (cut > 0 && cut > dropped_before) {
+    if (cut > 0 && dropped_before >= 0 && cut > dropped_before) {
         if (!m->seq_rm(seq_id, 0, cut)) {
             return false;
         }
-        if (m->get_mem_attn()->seq_pos_min(seq_id) != cut) {
+        // When cut > last (e.g. cap=4096, stride=2048, n_max=4 on batch 2), all existing cells are evicted cleanly.
+        const llama_pos expected_min = (last >= cut) ? cut : -1;
+        if (m->get_mem_attn()->seq_pos_min(seq_id) != expected_min) {
             return false;
         }
-        if (m->get_mem_idx() && m->get_mem_idx()->seq_pos_min(seq_id) != cut) {
+        if (m->get_mem_idx() && m->get_mem_idx()->seq_pos_min(seq_id) != expected_min) {
             return false;
         }
         if (cut_out) {

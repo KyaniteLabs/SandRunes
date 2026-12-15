@@ -371,7 +371,11 @@ extern "C" {
 
     // Make sched the user of its compute buffers, see ggml_backend_sched_share_buffers
     // Returns true if the graph allocated by the last ggml_backend_sched_alloc_graph is still allocated, false if there is none,
-    // or if a scheduler that shares the buffers reallocated them since
+    // or if a scheduler that shares the buffers reallocated them since.
+    // When sharing buffers across threads, ggml_backend_sched_acquire (returning true), ggml_backend_sched_alloc_graph
+    // (returning true), and ggml_backend_sched_graph_compute_async acquire exclusive ownership of the shared compute buffers
+    // for the calling thread until ggml_backend_sched_synchronize (called by ggml_backend_sched_graph_compute),
+    // ggml_backend_sched_reset, or ggml_backend_sched_free releases it.
     GGML_API bool                 ggml_backend_sched_acquire(ggml_backend_sched_t sched);
 
     GGML_API int                  ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched);

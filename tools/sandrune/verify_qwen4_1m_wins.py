@@ -275,11 +275,21 @@ def proof_8_audit_remediation_invariants() -> None:
     alloc_c = (REPO / "ggml/src/ggml-alloc.c").read_text(encoding="utf-8")
     backend_cpp = (REPO / "ggml/src/ggml-backend.cpp").read_text(encoding="utf-8")
 
-    # P1-1, P1-2, P1-3: allocator OOM recovery, stale-gen rejection, mutex ownership
+    # P1-1, P1-2, P1-3, error-path sync: allocator OOM recovery, sticky stale-gen rejection, exclusive thread lease, unconditional sync
     require("galloc->buffers[i] == NULL" in alloc_c and "galloc->alloc_gen = UINT64_MAX;" in alloc_c,
             "ggml-alloc.c missing NULL-buffer invalidation/recovery guard")
-    require("!ggml_gallocr_alloc_is_valid(sched->galloc)" in backend_cpp and "std::recursive_mutex mtx;" in backend_cpp,
-            "ggml-backend.cpp missing stale-generation check or shared mutex")
+    require("!ggml_gallocr_alloc_is_valid(sched->galloc)" in backend_cpp and "ggml_backend_sched_wait_lease_locked" in backend_cpp,
+            "ggml-backend.cpp missing stale-generation check or exclusive thread lease")
+    # Ensure stale rejection keeps is_alloc sticky (does NOT reset sched->is_alloc = false)
+    stale_idx = backend_cpp.index("!ggml_gallocr_alloc_is_valid(sched->galloc)")
+    stale_block = backend_cpp[stale_idx:stale_idx + 350]
+    require("sched->is_alloc = false" not in stale_block,
+            "ggml-backend.cpp clears is_alloc on stale rejection, allowing unsafe retry")
+    # Ensure graph_compute synchronizes unconditionally even on error
+    gc_idx = backend_cpp.index("enum ggml_status ggml_backend_sched_graph_compute(")
+    gc_block = backend_cpp[gc_idx:gc_idx + 300]
+    require("if (err == GGML_STATUS_SUCCESS)" not in gc_block and "ggml_backend_sched_synchronize(sched);" in gc_block,
+            "ggml-backend.cpp graph_compute must synchronize unconditionally on error paths")
 
     # P1-4, P1-5, P2-13: packed QK/QKV support, TENSOR_SKIP embedding sharing, RAII ctx adoption
     require("n_embd_qk = n_embd_q + n_embd_k_gqa" in qwen4_cpp and "if (model.layers[il].wqkv)" in qwen4_cpp,
@@ -289,11 +299,14 @@ def proof_8_audit_remediation_invariants() -> None:
     require("ggml_context_ptr draft_ctx_guard(draft_ctx);" in loader_cpp and "embedded DFlash container requires dflash" in loader_cpp,
             "llama-model-loader.cpp missing RAII draft_ctx guard or DFlash wording")
 
-    # P1-6, P1-9: no private src/ includes in common/speculative.cpp; aligned compact MTP headroom check
+    # P1-6, P1-9: no private src/ includes in common/speculative.cpp; target+draft arch check & full-evict trim
+    ctx_cpp = (REPO / "src/llama-context.cpp").read_text(encoding="utf-8")
     require('../src/llama-memory-hybrid-idx.h' not in spec_cpp,
             "common/speculative.cpp still includes private src/ header across DLL boundary")
-    require("(mtp_cells % 256) == 0" in spec_cpp and "llama_memory_trim_window(" in spec_cpp,
-            "common/speculative.cpp missing compact MTP alignment/headroom validation or LLAMA_API call")
+    require("(mtp_cells % 256) == 0" in spec_cpp and "is_qwen4_tgt" in spec_cpp and "is_qwen4_dft" in spec_cpp and "llama_memory_trim_window(" in spec_cpp,
+            "common/speculative.cpp missing compact MTP target+draft arch/alignment/headroom validation")
+    require("const llama_pos expected_min = (last >= cut) ? cut : -1;" in ctx_cpp,
+            "src/llama-context.cpp llama_memory_trim_window missing empty-after-evict handling")
 
     # P1-7, P1-8, P2-11, P2-14, P2-15: elided-input rejection, WAR root checks, F16 align, CUDA smpb, full subgroups
     require("run_read_roots" in vk_cpp and "run_write_roots" in vk_cpp,
