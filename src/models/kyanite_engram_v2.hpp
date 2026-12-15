@@ -44,7 +44,7 @@
 #define KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH 0
 #endif
 
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(__unix__) || defined(__APPLE__) || defined(__ANDROID__)
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>

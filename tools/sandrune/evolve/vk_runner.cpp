@@ -559,6 +559,10 @@ struct VkApi {
             }
         } else {
             std::vector<std::string> candidates;
+#ifdef __ANDROID__
+            // Android NDK exposes the Vulkan loader as libvulkan.so with no .1 soname.
+            candidates.emplace_back("libvulkan.so");
+#endif
             if (const char* sdk = std::getenv("VULKAN_SDK"); sdk && sdk[0] != '\0') {
                 candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.1.dylib");
                 candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.so.1");

@@ -7649,6 +7649,15 @@ vk_device ggml_vk_get_device(size_t idx) {
                     } else if (const char * home = getenv("HOME"); home && home[0] != 0) {
                         base_dir = std::string(home) + "/.cache/sandrune";
                     }
+#ifdef __ANDROID__
+                    if (base_dir.empty()) {
+                        if (const char * tmpdir = getenv("TMPDIR"); tmpdir && tmpdir[0] != 0) {
+                            base_dir = std::string(tmpdir) + "/sandrune";
+                        } else {
+                            base_dir = "/data/local/tmp/sandrune";
+                        }
+                    }
+#endif
                     if (!base_dir.empty()) {
                         char uuid_hex[33] = {0};
                         for (int ui = 0; ui < 16; ++ui) {
