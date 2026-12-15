@@ -431,6 +431,28 @@ class TestWindowsPortability(unittest.TestCase):
                 self.assertEqual(bmr.resolve_spirv_tool("glslc"), glslc_exe)
                 self.assertEqual(bmr.resolve_spirv_tool("spirv-val"), spirv_val_exe)
 
+    def test_tui_safe_stdout_handles_strict_cp1252(self) -> None:
+        class _StrictCp1252Stream:
+            encoding = "cp1252"
+
+            def __init__(self) -> None:
+                self.chunks: list[str] = []
+
+            def write(self, data: str) -> int:
+                data.encode("cp1252", errors="strict")
+                self.chunks.append(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+        stream = _StrictCp1252Stream()
+        with mock.patch.object(sys, "stdout", stream):
+            sandrune_tui._safe_stdout_print("\u25c6 SANDRUNES \u2500\u2500 OK")
+        rendered = "".join(stream.chunks)
+        self.assertIn("SANDRUNES", rendered)
+        self.assertIn("OK", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
