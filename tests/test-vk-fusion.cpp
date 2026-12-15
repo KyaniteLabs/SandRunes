@@ -438,6 +438,115 @@ void run_swiglu_case(
     std::printf("[PASS] SwiGLU %s (%s hits=%llu)\n", label, expect_fused ? "fused" : "unfused", (unsigned long long) hits);
 }
 
+void run_q4k_outlier_swiglu_test(
+        ggml_backend_t vk,
+        ggml_backend_t cpu,
+        ggml_backend_buffer_type_t vk_buft,
+        ggml_backend_buffer_type_t cpu_buft,
+        const fusion_probe & probe,
+        bool expect_fused) {
+    // Regression test for fused Q4_K SwiGLU partial-accumulator FP16 overflow:
+    // with d = 2^-10 (0x1400), dmin = 0, sc = 1, and all 4-bit weights = 15 (0xFF),
+    // 8-product lane sums at activation = +/-600 / +1024 reach +/-72,000 / 122,880 > 65,504
+    // BEFORE multiplying by d, producing Inf/NaN if partial sums use f16vec2.
+    const int64_t k = 256;
+    const int64_t m = 64;
+    const size_t row_bytes = ggml_row_size(GGML_TYPE_Q4_K, k); // 144 bytes per 256-weight superblock
+    GGML_ASSERT(row_bytes == 144u);
+    std::vector<uint8_t> w_bytes(row_bytes * (size_t) m, 0u);
+    for (int64_t row = 0; row < m; ++row) {
+        uint8_t * blk = w_bytes.data() + (size_t) row * row_bytes;
+        // fp16 d = 2^-10 (0x1400, little-endian), dmin = 0.0 (0x0000)
+        blk[0] = 0x00u;
+        blk[1] = 0x14u;
+        blk[2] = 0x00u;
+        blk[3] = 0x00u;
+        // scales[0..3] = 1 (sc0..sc3 = 1, upper bits of sc4..sc7 = 0),
+        // scales[4..7] = 0 (m0..m3 = 0), scales[8..11] = 1 (low nibble sc4..sc7 = 1, m4..m7 = 0)
+        for (int i = 0; i < 4; ++i) {
+            blk[4 + i]  = 0x01u;
+            blk[8 + i]  = 0x00u;
+            blk[12 + i] = 0x01u;
+        }
+        // all 128 quant bytes = 0xFF -> every low/high nibble = 15
+        std::memset(blk + 16, 0xFF, 128);
+    }
+
+    const float outlier_vals[] = { 600.0f, 1024.0f, -600.0f };
+    ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+    for (float act_val : outlier_vals) {
+        std::vector<float> x_floats((size_t) k, act_val);
+        char label[64];
+        std::snprintf(label, sizeof(label), "q4_K_outlier_swiglu_x%.0f", act_val);
+
+        // CPU reference
+        ggml_context_ptr ctx_c(ggml_init(params));
+        ggml_tensor * cwg = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_Q4_K, k, m);
+        ggml_tensor * cwu = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_Q4_K, k, m);
+        ggml_tensor * cx  = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * cd  = build_swiglu_subgraph(ctx_c.get(), SW_B1_GLU_GU, cwg, cwu, cx);
+        ggml_backend_buffer_ptr cbuf(alloc_ctx(ctx_c.get(), cpu_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(cwg, w_bytes.data(), 0, w_bytes.size());
+        ggml_backend_tensor_set(cwu, w_bytes.data(), 0, w_bytes.size());
+        ggml_backend_tensor_set(cx,  x_floats.data(), 0, x_floats.size() * sizeof(float));
+        ggml_cgraph * gf_c = ggml_new_graph(ctx_c.get());
+        ggml_build_forward_expand(gf_c, cd);
+        GGML_ASSERT(ggml_backend_graph_compute(cpu, gf_c) == GGML_STATUS_SUCCESS);
+        std::vector<float> ref((size_t) m);
+        ggml_backend_tensor_get(cd, ref.data(), 0, ref.size() * sizeof(float));
+
+        // Vulkan fused path
+        ggml_context_ptr ctx_vw(ggml_init(params)), ctx_va(ggml_init(params));
+        ggml_tensor * vwg  = ggml_new_tensor_2d(ctx_vw.get(), GGML_TYPE_Q4_K, k, m);
+        ggml_tensor * vwu  = ggml_new_tensor_2d(ctx_vw.get(), GGML_TYPE_Q4_K, k, m);
+        ggml_tensor * vx   = ggml_new_tensor_2d(ctx_va.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * vpad = ggml_new_tensor_1d(ctx_va.get(), GGML_TYPE_F32, CANARY_FLOATS + m + CANARY_FLOATS);
+        ggml_tensor * vd   = build_swiglu_subgraph(ctx_va.get(), SW_B1_GLU_GU, vwg, vwu, vx);
+        ggml_tensor * vd_guard = ggml_view_2d(ctx_va.get(), vpad, m, 1, (size_t) m * sizeof(float),
+                                              (size_t) CANARY_FLOATS * sizeof(float));
+        vd_guard->op = vd->op;
+        vd_guard->src[0] = vd->src[0];
+        vd_guard->src[1] = vd->src[1];
+        std::memcpy(vd_guard->op_params, vd->op_params, sizeof(vd->op_params));
+
+        ggml_backend_buffer_ptr vwbuf(alloc_ctx(ctx_vw.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_WEIGHTS));
+        ggml_backend_buffer_ptr vabuf(alloc_ctx(ctx_va.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(vwg, w_bytes.data(), 0, w_bytes.size());
+        ggml_backend_tensor_set(vwu, w_bytes.data(), 0, w_bytes.size());
+        ggml_backend_tensor_set(vx,  x_floats.data(), 0, x_floats.size() * sizeof(float));
+        init_canary_buffer(vpad, CANARY_FLOATS + m + CANARY_FLOATS);
+
+        ggml_cgraph * gf_v = ggml_new_graph(ctx_va.get());
+        ggml_build_forward_expand(gf_v, vd_guard);
+
+        probe.clear();
+        GGML_ASSERT(ggml_backend_graph_compute(vk, gf_v) == GGML_STATUS_SUCCESS);
+        const uint64_t hits = probe.count("SWIGLU_MMV");
+        if (expect_fused && hits != 1) {
+            std::fprintf(stderr, "FAIL [%s] expected SWIGLU_MMV=1, got %llu\n", label, (unsigned long long) hits);
+            std::abort();
+        }
+
+        auto got = read_guarded_floats(vpad, m, label);
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
+                std::fprintf(stderr, "FAIL [%s] non-finite output at %zu (got=%f ref=%f)\n",
+                    label, i, got[i], ref[i]);
+                std::abort();
+            }
+            const float denom = std::max(1.0f, std::fabs(ref[i]));
+            const float rel = std::fabs(got[i] - ref[i]) / denom;
+            if (rel > 1e-4f) {
+                std::fprintf(stderr, "FAIL [%s] outlier mismatch at %zu: got=%.6g ref=%.6g rel=%.6g\n",
+                    label, i, got[i], ref[i], rel);
+                std::abort();
+            }
+        }
+        std::printf("[PASS] SwiGLU %s (got[0]=%.2f ref[0]=%.2f hits=%llu)\n",
+            label, got[0], ref[0], (unsigned long long) hits);
+    }
+}
+
 void run_negative_safety_tests(
         ggml_backend_t vk,
         ggml_backend_t cpu,
@@ -1079,6 +1188,7 @@ int main(int argc, char ** argv) {
             run_swiglu_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_swiglu_fused, SW_B2B, wt,
                             GGML_BACKEND_BUFFER_USAGE_WEIGHTS, 1024, 256, rng, (tname + "_sb8_b2b_1024").c_str());
         }
+        run_q4k_outlier_swiglu_test(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_swiglu_fused);
 
         run_negative_safety_tests(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, rng);
         std::printf("ALL VK FUSION PARITY & SAFETY TESTS PASSED\n");

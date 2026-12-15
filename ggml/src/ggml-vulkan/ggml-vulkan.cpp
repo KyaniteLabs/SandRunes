@@ -2164,7 +2164,9 @@ static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vec
     const bool agx_pad0_sh = ggml_vk_is_apple_agx_tuned(device->driver_id) && device->coopmat_support && !ggml_vk_agx_tuning_disabled();
     const bool intel_shmem_stride_pad_zero = (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
                                               device->driver_id == vk::DriverId::eIntelProprietaryWindows) || agx_pad0_sh;
-    const uint32_t bank_conflict_offset = intel_shmem_stride_pad_zero ? 0 : (device->coopmat_support ? 8 : 1);
+    // SHMEM_STRIDE = BK / 2 + SHMEM_STRIDE_PAD in FLOAT_TYPEV2 units -> 2 * SHMEM_STRIDE_PAD scalar elements
+    // (coopmat: SHMEM_STRIDE_PAD=4 -> 8 elements; scalar: SHMEM_STRIDE_PAD=1 -> 2 elements).
+    const uint32_t bank_conflict_offset = intel_shmem_stride_pad_zero ? 0 : (device->coopmat_support ? 8 : 2);
     const uint32_t type_size = device->fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
     const uint32_t warps = warptile[0] / warptile[10];
     // Mirror create_mm_pipelines BK=64 -> 32 clamp for LUT quants, f32acc 128x128, and opt-in BK32 ping-pong.
@@ -4467,18 +4469,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 key.type_b == GGML_TYPE_F32 && device->fp16 &&
                 !device->coopmat_support && !ggml_vk_agx_tuning_disabled() &&
                 device->subgroup_size == 32u && tc_base.size() >= 2u) {
-                if (ggml_vk_is_kosmickrisp_apple(device)) {
+                const uint32_t max_wg_inv = device->properties.limits.maxComputeWorkGroupInvocations;
+                const uint32_t max_wg_x   = device->properties.limits.maxComputeWorkGroupSize[0];
+                if (ggml_vk_is_kosmickrisp_apple(device) && max_wg_inv >= 128u && max_wg_x >= 128u) {
                     // KosmicKrisp NIR->AGX spills heavily when WMITER > 1 or WNITER > 1 (71 GFLOPS F16, 282 GFLOPS IQ4_NL);
                     // 4-warp (128t) 64x128 BK=32 (WMITER=1, WNITER=1, TM=8, TN=8, 12.75 KiB = 2 WGs/core) hits ~1.0-1.09 TFLOPS.
                     const std::vector<uint32_t> wt_kk = key.mul_mat_id
                         ? std::vector<uint32_t>{ 128u, 128u, 64u, 32u, 64u, 32u, 1u, 8u, 8u, 1u, 32u }
                         : std::vector<uint32_t>{ 128u, 64u, 128u, 32u, 32u, 64u, 1u, 8u, 8u, 1u, 32u };
-                    if (ggml_vk_matmul_shmem_support(device, wt_kk, false, key.type_a)) {
+                    if (ggml_vk_matmul_shmem_support(device, wt_kk, key.mul_mat_id, key.type_a)) {
                         tc_apple_macos = tc_base;
                         tc_apple_macos[1] = { wt_kk, { wt_kk[1], wt_kk[2], 1u }, 32u };
                         tc_eff = &tc_apple_macos;
                     }
                 } else if (!key.mul_mat_id && ggml_is_quantized(key.type_a) &&
+                           max_wg_inv >= 256u && max_wg_x >= 256u &&
                            ggml_vk_is_moltenvk_apple(device)) {
                     // MoltenVK LUT quants (IQ4_NL/IQ4_XS/MXFP4/etc.): keep BK=32 (LUT loaders assume BK=32)
                     // with 8-warp 128x128 8x8 tile.
@@ -4522,30 +4527,33 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     !device->coopmat_support && !ggml_vk_agx_tuning_disabled() &&
                     device->subgroup_size == 32u &&
                     tc_base.size() >= 2u) {
+                    const uint32_t max_wg_inv = device->properties.limits.maxComputeWorkGroupInvocations;
+                    const uint32_t max_wg_x   = device->properties.limits.maxComputeWorkGroupSize[0];
                     if (!k.mul_mat_id &&
-                        device->properties.limits.maxComputeWorkGroupInvocations >= 512u &&
                         ggml_vk_is_moltenvk_apple(device)) {
                         // Apple M1 MoltenVK: 16-warp (512t) 64x128 BK=64 WM=16 WN=32 TM=4 TN=4 hits 1.35-1.36 TFLOPS
                         // across Q4_K/Q5_K/Q6_K/Q8_0/Q4_0 (+20% on Q5_K/Q6_K/Q4_0, +7.5% E2E pp512);
                         // fall back to 8-warp 128x128 BK=32 8x8 if LUT shmem exceeds 32 KiB at BK=64.
                         const std::vector<uint32_t> wt_mvk_m = { 512u, 64u, 128u, 64u, 16u, 32u, 1u, 4u, 4u, 1u, 32u };
                         const std::vector<uint32_t> wt_mvk_fb = { 256u, 128u, 128u, 32u, 64u, 32u, 1u, 8u, 8u, 1u, 32u };
-                        if (ggml_vk_matmul_shmem_support(device, wt_mvk_m, false, k.type_a)) {
+                        if (max_wg_inv >= 512u && max_wg_x >= 512u &&
+                            ggml_vk_matmul_shmem_support(device, wt_mvk_m, false, k.type_a)) {
                             tc_apple_macos = tc_base;
                             tc_apple_macos[1] = { wt_mvk_m, { 64u, 128u, 1u }, 64u };
                             tc_eff = &tc_apple_macos;
-                        } else if (ggml_vk_matmul_shmem_support(device, wt_mvk_fb, false, k.type_a)) {
+                        } else if (max_wg_inv >= 256u && max_wg_x >= 256u &&
+                                   ggml_vk_matmul_shmem_support(device, wt_mvk_fb, false, k.type_a)) {
                             tc_apple_macos = tc_base;
                             tc_apple_macos[1] = { wt_mvk_fb, { 128u, 128u, 1u }, 32u };
                             tc_eff = &tc_apple_macos;
                         }
-                    } else if (ggml_vk_is_kosmickrisp_apple(device)) {
+                    } else if (ggml_vk_is_kosmickrisp_apple(device) && max_wg_inv >= 128u && max_wg_x >= 128u) {
                         // Apple M1 KosmicKrisp: WMITER=1 WNITER=1 8x8 BK=32 (12.75 KiB = 2 WGs/core) avoids NIR->AGX
                         // register spills and lifts all quants from 276-760 GFLOPS to 0.99-1.02 TFLOPS (+32%-3.6x).
                         const std::vector<uint32_t> wt_kk_m = k.mul_mat_id
                             ? std::vector<uint32_t>{ 128u, 128u, 64u, 32u, 64u, 32u, 1u, 8u, 8u, 1u, 32u }
                             : std::vector<uint32_t>{ 128u, 64u, 128u, 32u, 32u, 64u, 1u, 8u, 8u, 1u, 32u };
-                        if (ggml_vk_matmul_shmem_support(device, wt_kk_m, false, k.type_a)) {
+                        if (ggml_vk_matmul_shmem_support(device, wt_kk_m, k.mul_mat_id, k.type_a)) {
                             tc_apple_macos = tc_base;
                             tc_apple_macos[1] = { wt_kk_m, { wt_kk_m[1], wt_kk_m[2], 1u }, 32u };
                             tc_eff = &tc_apple_macos;
@@ -5013,10 +5021,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                               SHADER_REDUCTION_MODE_SHMEM;
 
         const bool is_intel_nodp4a = (device->vendor_id == VK_VENDOR_ID_INTEL && !device->integer_dot_product);
+        const uint32_t dmmv_max_wg_inv = device->properties.limits.maxComputeWorkGroupInvocations;
+        const uint32_t dmmv_max_wg_x   = device->properties.limits.maxComputeWorkGroupSize[0];
         const bool is_mvk_apple = !ggml_vk_agx_tuning_disabled() && ggml_vk_is_moltenvk_apple(device) &&
-                                  use_subgroups && use_subgroups16 && subgroup_size == 32u && subgroup_size16 == 32u;
+                                  use_subgroups && use_subgroups16 && subgroup_size == 32u && subgroup_size16 == 32u &&
+                                  dmmv_max_wg_inv >= 128u && dmmv_max_wg_x >= 128u;
         const bool is_kk_apple  = !ggml_vk_agx_tuning_disabled() && ggml_vk_is_kosmickrisp_apple(device) &&
-                                  use_subgroups && use_subgroups16 && subgroup_size == 32u && subgroup_size16 == 32u;
+                                  use_subgroups && use_subgroups16 && subgroup_size == 32u && subgroup_size16 == 32u &&
+                                  dmmv_max_wg_inv >= 128u && dmmv_max_wg_x >= 128u;
         const bool is_mvk_sg = is_mvk_apple && (w == DMMV_WG_SIZE_SUBGROUP);
         const bool is_kk_sg  = is_kk_apple  && (w == DMMV_WG_SIZE_SUBGROUP);
         const bool is_kk_lg  = is_kk_apple  && (w == DMMV_WG_SIZE_LARGE);
@@ -5030,6 +5042,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             shader_reduction_mode red;
         };
         auto mk_ovr = [&](uint32_t wg, uint32_t nr, shader_reduction_mode red) -> apple_dmmv_ovr {
+            if (wg > dmmv_max_wg_inv || wg > dmmv_max_wg_x) {
+                return { false, 0u, 0u, 0u, SHADER_REDUCTION_MODE_SHMEM };
+            }
             const uint32_t mult = (red == SHADER_REDUCTION_MODE_SUBGROUP) ? (wg / 32u) : 1u;
             return { true, wg, nr, mult * nr, red };
         };
