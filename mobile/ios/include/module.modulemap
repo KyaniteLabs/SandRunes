@@ -1,0 +1,4 @@
+module Sandrune {
+    header "sandrune_ios.h"
+    export *
+}

@@ -1,0 +1,7 @@
+# Local iOS / SwiftPM build artifacts
+.build/
+.swiftpm/
+build/
+*.xcframework/
+*.xcodeproj/
+DerivedData/

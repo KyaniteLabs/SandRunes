@@ -1,0 +1,170 @@
+name: Sandrune iOS CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "mobile/ios/**"
+      - "src/models/kyanite_engram_v2.hpp"
+      - "src/llama-model-loader.cpp"
+      - "ggml/src/ggml-metal/**"
+      - "tools/sandrune/test_ios_portability.py"
+      - ".github/workflows/sandrune-ios.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "mobile/ios/**"
+      - "src/models/kyanite_engram_v2.hpp"
+      - "src/llama-model-loader.cpp"
+      - "ggml/src/ggml-metal/**"
+      - "tools/sandrune/test_ios_portability.py"
+      - ".github/workflows/sandrune-ios.yml"
+  workflow_dispatch:
+
+jobs:
+  ios-xcframework-and-tests:
+    runs-on: macos-15
+    defaults:
+      run:
+        shell: bash -euo pipefail {0}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Inspect Xcode and CMake toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphonesimulator --show-sdk-path
+          cmake --version
+          swift --version
+
+      - name: Validate build script syntax and dry-run plan
+        run: |
+          bash -n mobile/ios/build_xcframework.sh
+          mobile/ios/build_xcframework.sh --dry-run
+
+      - name: Build Sandrune.xcframework (OS64 + SIMULATORARM64)
+        run: |
+          mobile/ios/build_xcframework.sh \
+            --deployment-target 16.0 \
+            --build-dir mobile/ios/build \
+            --output mobile/ios/build/Sandrune.xcframework
+
+      - name: Verify XCFramework slices, lipo architectures, and exported C ABI
+        run: |
+          XCF="mobile/ios/build/Sandrune.xcframework"
+          OS64_LIB="${XCF}/ios-arm64/libsandrune.a"
+          SIM_LIB="${XCF}/ios-arm64-simulator/libsandrune.a"
+
+          test -f "${XCF}/Info.plist"
+          test -f "${OS64_LIB}"
+          test -f "${SIM_LIB}"
+          test -f "${XCF}/ios-arm64/Headers/sandrune_ios.h"
+          test -f "${XCF}/ios-arm64/Headers/module.modulemap"
+          test -f "${XCF}/ios-arm64-simulator/Headers/sandrune_ios.h"
+          test -f "${XCF}/ios-arm64-simulator/Headers/module.modulemap"
+
+          OS64_INFO="$(lipo -info "${OS64_LIB}")"
+          SIM_INFO="$(lipo -info "${SIM_LIB}")"
+          echo "OS64 lipo: ${OS64_INFO}"
+          echo "SIMULATORARM64 lipo: ${SIM_INFO}"
+          [[ "${OS64_INFO}" == *"arm64"* ]]
+          [[ "${SIM_INFO}" == *"arm64"* ]]
+
+          for sym in _sandrune_ios_default_config _sandrune_ios_memory_budget _sandrune_ios_init _sandrune_ios_generate _sandrune_ios_free _sandrune_ios_status_string; do
+            nm -gU "${OS64_LIB}" | grep -F "${sym}" >/dev/null
+            nm -gU "${SIM_LIB}" | grep -F "${sym}" >/dev/null
+          done
+          if nm -gU "${OS64_LIB}" | grep -E ' _main$| _info_compiler$' >/dev/null; then
+            echo "error: forbidden symbol (_main or _info_compiler) in ${OS64_LIB}" >&2
+            exit 1
+          fi
+          if nm -gU "${SIM_LIB}" | grep -E ' _main$| _info_compiler$' >/dev/null; then
+            echo "error: forbidden symbol (_main or _info_compiler) in ${SIM_LIB}" >&2
+            exit 1
+          fi
+          echo "XCFRAMEWORK_SLICES_AND_ABI_OK"
+
+      - name: Validate SwiftPM manifest (swift package dump-package)
+        run: |
+          cd mobile/ios
+          swift package dump-package | python3 -c '
+          import json, sys
+          pkg = json.load(sys.stdin)
+          pkg_name = pkg.get("name")
+          if pkg_name != "SandruneKit":
+              raise SystemExit(f"Unexpected SwiftPM package name: {pkg_name}")
+          targets = {t["name"]: t for t in pkg.get("targets", [])}
+          expected = {"Sandrune", "SandruneKit", "SandruneKitTests"}
+          missing = expected - set(targets)
+          if missing:
+              raise SystemExit(f"Missing SwiftPM targets: {sorted(missing)}")
+          bin_type = targets["Sandrune"].get("type")
+          if bin_type != "binary":
+              raise SystemExit(f"Expected binary target for Sandrune, got: {bin_type}")
+          print("SWIFTPM_DUMP_PACKAGE_OK", sorted(targets))
+          '
+
+      - name: Build and test SandruneKit (xcodebuild iOS Simulator)
+        run: |
+          cd mobile/ios
+          xcodebuild build-for-testing \
+            -scheme SandruneKit \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "${RUNNER_TEMP}/SandruneKitDerivedData" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES
+
+          SIM_UDID="$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for runtime, devs in data.get("devices", {}).items():
+              m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)(?:-(\d+))?", runtime)
+              if not m:
+                  continue
+              ver = tuple(int(g) for g in m.groups() if g is not None)
+              for dev in devs:
+                  if not dev.get("isAvailable", False):
+                      continue
+                  name = dev.get("name", "")
+                  udid = dev.get("udid", "")
+                  if "iPhone" in name and udid:
+                      candidates.append((ver, name, udid))
+          if candidates:
+              candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+              print(candidates[0][2])
+          ')"
+
+          if [[ -z "${SIM_UDID}" ]]; then
+            echo "error: no available iPhone Simulator runtime found on runner" >&2
+            exit 1
+          fi
+          echo "Running SandruneKitTests on iPhone Simulator UDID=${SIM_UDID}"
+          xcodebuild test-without-building \
+            -scheme SandruneKit \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -derivedDataPath "${RUNNER_TEMP}/SandruneKitDerivedData" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES
+
+      - name: Build and run Engram v2 unit tests (Apple Clang)
+        run: |
+          clang++ -O2 -Wall -Wextra -Wpedantic -Wshadow -std=c++17 \
+            -Isrc/models tests/test-kyanite-engram-v2.cpp -pthread \
+            -o "${RUNNER_TEMP}/test-kyanite-engram-v2"
+          "${RUNNER_TEMP}/test-kyanite-engram-v2"
+
+      - name: Run host iOS portability unit tests (python3 and python3 -O)
+        run: |
+          python3 -m unittest -v tools/sandrune/test_ios_portability.py
+          python3 -O -m unittest -v tools/sandrune/test_ios_portability.py
