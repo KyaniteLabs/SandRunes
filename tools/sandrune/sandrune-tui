@@ -1272,6 +1272,22 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def _safe_stdout_print(text: str) -> None:
+    """Print UTF-8 text safely even on legacy Windows cp1252 consoles."""
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     if args.interval <= 0:
@@ -1281,7 +1297,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.once or not HAS_CURSES or not (sys.stdin.isatty() and sys.stdout.isatty()):
         snap = collect_snapshot(args.models_dir, cached_vulkan=None)
         use_color = (not args.no_color) and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
-        print(render_once(snap, use_color=use_color))
+        _safe_stdout_print(render_once(snap, use_color=use_color))
         if not HAS_CURSES and not args.once and sys.stdin.isatty() and sys.stdout.isatty():
             print(
                 "\nNOTE: Python 'curses' is unavailable on this platform; printed static snapshot. "
