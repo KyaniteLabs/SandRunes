@@ -589,7 +589,7 @@ static inline bool ggml_vk_is_kosmickrisp_apple(const vk_device & device) {
 static inline bool ggml_vk_is_apple_m4(const vk_device & device) {
     return device &&
            device->vendor_id == VK_VENDOR_ID_APPLE &&
-           strstr(device->name.c_str(), "Apple M4") != nullptr;
+           strstr(device->properties.deviceName.data(), "Apple M4") != nullptr;
 }
 
 static inline bool ggml_vk_agx_tuning_disabled() {
@@ -3900,7 +3900,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             } else if (ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device) && spec[3] == 32u &&
                        (type == (uint32_t)GGML_TYPE_Q2_K || type == (uint32_t)GGML_TYPE_Q3_K ||
                         type == (uint32_t)GGML_TYPE_Q4_K || type == (uint32_t)GGML_TYPE_Q5_K ||
-                        type == (uint32_t)GGML_TYPE_Q6_K)) {
+                        type == (uint32_t)GGML_TYPE_Q6_K || type == 143u /* GGML_TYPE_Q6_K_SB8 */)) {
                 // Apple M4 MoltenVK K-quant 8-warp 128x128 BK=32 8x8 tile benefits from rolled scalar K-loop.
                 spec[14] = 1u;
             }
@@ -5346,8 +5346,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_BF16][i], "mul_mat_vec_bf16_f32_f32", arr_dmmv_bf16_f32_f32_len[reduc], arr_dmmv_bf16_f32_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {agx_sg_mult*2, 1, 1}, {wg_size_agx_std, 2, i+1}, 1, false, use_subgroups, force_subgroup_size);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q1_0][i], "mul_mat_vec_q1_0_f32_f32", arr_dmmv_q1_0_f32_f32_len[reduc16], arr_dmmv_q1_0_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {agx_sg_mult*(2*rm_stdq), 1, 1}, {wg_size_agx, 2*rm_stdq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q2_0][i], "mul_mat_vec_q2_0_f32_f32", arr_dmmv_q2_0_f32_f32_len[reduc], arr_dmmv_q2_0_f32_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {agx_sg_mult*(2*rm_stdq), 1, 1}, {wg_size_agx_std, 2*rm_stdq, i+1}, 1, true, use_subgroups, force_subgroup_size);
-            const uint32_t roll_k8_q4_0 = (roll_k8_multi || (is_kk_sg && is_apple_m4 && i == 0)) ? 1u : 0u;
-            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q4_0][i], "mul_mat_vec_q4_0_f32_f32", arr_dmmv_q4_0_f32_f32_len[ov_q4_0.active ? ov_q4_0.red : reduc], arr_dmmv_q4_0_f32_f32_data[ov_q4_0.active ? ov_q4_0.red : reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {ov_q4_0.active ? ov_q4_0.rows_wg : ((is_agx_sg && i == 0) ? agx_sg2_mult*4u : agx_sg_mult*2*rm_stdq), 1, 1}, {ov_q4_0.active ? ov_q4_0.wg : ((is_agx_sg && i == 0) ? wg_size_agx2_std : wg_size_agx_std), ov_q4_0.active ? ov_q4_0.nr : ((is_agx_sg && i == 0) ? 4u : 2*rm_stdq), i+1, roll_k8_q4_0}, 1, true, use_subgroups, force_subgroup_size);
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q4_0][i], "mul_mat_vec_q4_0_f32_f32", arr_dmmv_q4_0_f32_f32_len[ov_q4_0.active ? ov_q4_0.red : reduc], arr_dmmv_q4_0_f32_f32_data[ov_q4_0.active ? ov_q4_0.red : reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {ov_q4_0.active ? ov_q4_0.rows_wg : ((is_agx_sg && i == 0) ? agx_sg2_mult*4u : agx_sg_mult*2*rm_stdq), 1, 1}, {ov_q4_0.active ? ov_q4_0.wg : ((is_agx_sg && i == 0) ? wg_size_agx2_std : wg_size_agx_std), ov_q4_0.active ? ov_q4_0.nr : ((is_agx_sg && i == 0) ? 4u : 2*rm_stdq), i+1, roll_k8_multi}, 1, true, use_subgroups, force_subgroup_size);
             {
                 const bool q4_sb8_k8 = (i > 0) || (is_intel_gen9_lg && i == 0);
                 const uint32_t nr_q4_sb8 = ov_q4_0.active ? ov_q4_0.nr : ((is_agx_sg && i == 0) ? 4u : (is_agx_sg ? 2u : (i < 4 ? 2*rm_stdq : std::min(2*rm_stdq, 2u))));
