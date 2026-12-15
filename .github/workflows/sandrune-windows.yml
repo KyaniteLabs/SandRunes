@@ -107,13 +107,23 @@ jobs:
             cmake --install $spirvBld
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          $spirvCfg = Get-ChildItem -Path $sdkRoot -Recurse -Filter "SPIRV-HeadersConfig.cmake" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $spirvCfg) {
+            throw "SPIRV-HeadersConfig.cmake not found under $sdkRoot after install"
+          }
+          $spirvDir = ($spirvCfg.DirectoryName -replace '\\', '/')
+          "SPIRV_HEADERS_DIR=$spirvDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Found SPIRV-HeadersConfig.cmake at $spirvDir"
 
       - name: Configure and build Sandrune Vulkan targets (MSVC x64)
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          $vkSdkPosix = ($env:VULKAN_SDK -replace '\\', '/')
           cmake -B build-sandrune -G "Visual Studio 17 2022" -A x64 `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_PREFIX_PATH="$vkSdkPosix" `
+            -D"SPIRV-Headers_DIR=$env:SPIRV_HEADERS_DIR" `
             -DGGML_VULKAN=ON `
             -DBUILD_SHARED_LIBS=ON `
             -DLLAMA_BUILD_TESTS=ON
