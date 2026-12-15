@@ -1,4 +1,5 @@
 #include "internal-ops.cuh"
+#include "top-k-mask.cuh"
 
 #define CUDA_SAXPY_BLOCK_SIZE 256
 
@@ -41,8 +42,15 @@ struct ggml_cuda_internal_op {
     void (*forward)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 };
 
+// see ggml_compute_forward_top_k_rows: top_k, score, blocks, extra -> cell lists (I32) or their masks (F16, F32)
+static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
+    return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
+        (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
+}
+
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
-    { "ggml_internal_saxpy", ggml_cuda_internal_saxpy_supported, ggml_cuda_internal_saxpy },
+    { "ggml_internal_saxpy",      ggml_cuda_internal_saxpy_supported,      ggml_cuda_internal_saxpy },
+    { "ggml_internal_top_k_rows", ggml_cuda_internal_top_k_rows_supported, ggml_cuda_op_top_k_rows  },
 };
 
 static const ggml_cuda_internal_op * ggml_cuda_internal_op_find(const ggml_tensor * op) {

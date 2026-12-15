@@ -6426,6 +6426,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f32, "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
 
+    uint32_t top_k_rows_wg = 256u;
+    while (top_k_rows_wg > 64u &&
+            (top_k_rows_wg > device->properties.limits.maxComputeWorkGroupInvocations ||
+             top_k_rows_wg > device->properties.limits.maxComputeWorkGroupSize[0])) {
+        top_k_rows_wg >>= 1u;
+    }
+    ggml_vk_create_pipeline(device, device->pipeline_top_k_rows_i32, "top_k_rows_i32", top_k_rows_i32_len, top_k_rows_i32_data, "main", 5, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {top_k_rows_wg}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_top_k_rows_f16, "top_k_rows_f16", top_k_rows_f16_len, top_k_rows_f16_data, "main", 5, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {top_k_rows_wg}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_top_k_rows_f32, "top_k_rows_f32", top_k_rows_f32_len, top_k_rows_f32_data, "main", 5, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {top_k_rows_wg}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_top_k_rows_grouped_i32, "top_k_rows_grouped_i32", top_k_rows_grouped_i32_len, top_k_rows_grouped_i32_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {top_k_rows_wg}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_top_k_rows_grouped_f16, "top_k_rows_grouped_f16", top_k_rows_grouped_f16_len, top_k_rows_grouped_f16_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {top_k_rows_wg}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_top_k_rows_grouped_f32, "top_k_rows_grouped_f32", top_k_rows_grouped_f32_len, top_k_rows_grouped_f32_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {top_k_rows_wg}, 1);
+
     for (auto &s : device->pipeline_solve_tri_f32) {
         const vk_solve_tri_pipeline_state &state = s.first;
 
@@ -11588,6 +11601,93 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { m_buf, k_buf, s_buf, b_buf, e_buf, d_buf }, pc,
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
+}
+
+void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * top_k  = dst->src[0];
+    const ggml_tensor * score  = dst->src[1];
+    const ggml_tensor * blocks = dst->src[2];
+    const ggml_tensor * extra  = dst->src[3];
+
+    const int32_t n_kv    = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const int32_t n_group = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const int64_t n_pick  = blocks ? blocks->ne[1] : (score ? score->ne[0] : (int64_t) n_kv);
+    const int64_t n_grp1  = (top_k->ne[1] + n_group - 1) / n_group;
+    const bool    grouped = n_group > 1;
+
+    vk_pipeline pipeline = nullptr;
+    if (grouped) {
+        if      (dst->type == GGML_TYPE_I32) pipeline = ctx->device->pipeline_top_k_rows_grouped_i32;
+        else if (dst->type == GGML_TYPE_F16) pipeline = ctx->device->pipeline_top_k_rows_grouped_f16;
+        else                                 pipeline = ctx->device->pipeline_top_k_rows_grouped_f32;
+    } else {
+        if      (dst->type == GGML_TYPE_I32) pipeline = ctx->device->pipeline_top_k_rows_i32;
+        else if (dst->type == GGML_TYPE_F16) pipeline = ctx->device->pipeline_top_k_rows_f16;
+        else                                 pipeline = ctx->device->pipeline_top_k_rows_f32;
+    }
+    GGML_ASSERT(pipeline != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer k_buf = ggml_vk_tensor_subbuffer(ctx, top_k, true);
+    const vk_subbuffer s_buf = score  ? ggml_vk_tensor_subbuffer(ctx, score,  true) : k_buf;
+    const vk_subbuffer b_buf = blocks ? ggml_vk_tensor_subbuffer(ctx, blocks, true) : k_buf;
+    const vk_subbuffer e_buf = extra  ? ggml_vk_tensor_subbuffer(ctx, extra,  true) : k_buf;
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,   true);
+
+    vk_op_top_k_rows_push_constants pc = {
+        (uint32_t) n_kv,
+        (uint32_t) dst->ne[0],
+        (uint32_t) top_k->ne[0],
+        (uint32_t) n_pick,
+        blocks ? (uint32_t) blocks->ne[0] : 0u,
+        extra  ? (uint32_t) extra->ne[0]  : 0u,
+        (uint32_t) n_group,
+        score  ? 1u : 0u,
+
+        (uint32_t) top_k->ne[1],
+        (uint32_t) n_grp1,
+        (uint32_t) top_k->ne[2],
+        0u,
+
+        ggml_vk_nb_elem(dst, 1),   ggml_vk_nb_elem(dst, 2),   ggml_vk_nb_elem(dst, 3),
+        ggml_vk_nb_elem(top_k, 1), ggml_vk_nb_elem(top_k, 2), ggml_vk_nb_elem(top_k, 3),
+        score  ? ggml_vk_nb_elem(score, 1)  : 0u,
+        score  ? ggml_vk_nb_elem(score, 2)  : 0u,
+        score  ? ggml_vk_nb_elem(score, 3)  : 0u,
+        blocks ? ggml_vk_nb_elem(blocks, 1) : 0u,
+        extra  ? ggml_vk_nb_elem(extra, 1)  : 0u,
+        extra  ? ggml_vk_nb_elem(extra, 2)  : 0u,
+        extra  ? ggml_vk_nb_elem(extra, 3)  : 0u,
+
+        0u, 0u, 0u, 0u, 0u,
+    };
+    init_pushconst_tensor_offsets(ctx, pc, top_k, score, blocks, extra, dst);
+
+    if (grouped) {
+        const uint64_t n_groups   = (uint64_t) n_grp1 * (uint64_t) top_k->ne[2] * (uint64_t) top_k->ne[3];
+        const uint64_t rows_of_sz = n_groups * (uint64_t) n_pick * sizeof(uint32_t);
+        if (rows_of_sz > ctx->device->properties.limits.maxStorageBufferRange) {
+            GGML_ABORT("ggml_vk_top_k_rows scratch exceeds maxStorageBufferRange");
+        }
+        if (rows_of_sz > 0 && ctx->prealloc_size_split_k < rows_of_sz) {
+            ctx->prealloc_size_split_k = rows_of_sz;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (rows_of_sz > 0 && ctx->prealloc_split_k_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        const vk_subbuffer r_buf = rows_of_sz > 0
+            ? vk_subbuffer{ ctx->prealloc_split_k, 0, rows_of_sz }
+            : k_buf;
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { k_buf, s_buf, b_buf, e_buf, d_buf, r_buf }, pc,
+            { (uint32_t) n_grp1, (uint32_t) top_k->ne[2], (uint32_t) top_k->ne[3] });
+        if (rows_of_sz > 0) {
+            ctx->prealloc_split_k_need_sync = true;
+        }
+    } else {
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { k_buf, s_buf, b_buf, e_buf, d_buf }, pc,
+            { (uint32_t) dst->ne[1], (uint32_t) dst->ne[2], (uint32_t) dst->ne[3] });
+    }
 }
 
 static int ggml_vk_fused_mmv_layout(ggml_type type, vk_soa_layout soa) {
@@ -18407,6 +18507,16 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
 
+    case GGML_OP_CUSTOM:
+        {
+            const char * op_id = ggml_internal_op_id(node);
+            if (op_id && strcmp(op_id, "ggml_internal_top_k_rows") == 0) {
+                ggml_vk_top_k_rows(ctx, compute_ctx, node);
+                break;
+            }
+            return false;
+        }
+
     case GGML_OP_GATED_DELTA_NET:
         ggml_vk_gated_delta_net(ctx, compute_ctx, node);
 
@@ -23032,6 +23142,54 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 }
                 for (int i = 1; i <= 4; ++i) {
                     if (op->src[i] && !ggml_is_contiguous(op->src[i])) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        case GGML_OP_CUSTOM:
+            {
+                const char * op_id = ggml_internal_op_id(op);
+                if (!op_id || strcmp(op_id, "ggml_internal_top_k_rows") != 0) {
+                    return false;
+                }
+                const ggml_tensor * top_k  = op->src[0];
+                const ggml_tensor * score  = op->src[1];
+                const ggml_tensor * blocks = op->src[2];
+                const ggml_tensor * extra  = op->src[3];
+                if (!top_k || top_k->type != GGML_TYPE_I32) {
+                    return false;
+                }
+                if (op->type != GGML_TYPE_I32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                if (op->nb[0] != ggml_type_size(op->type) || top_k->nb[0] != ggml_type_size(top_k->type)) {
+                    return false;
+                }
+                if (score && (score->type != GGML_TYPE_F32 || score->nb[0] != sizeof(float))) {
+                    return false;
+                }
+                if (blocks && (blocks->type != GGML_TYPE_I32 || blocks->nb[0] != sizeof(int32_t))) {
+                    return false;
+                }
+                if (extra && (extra->type != GGML_TYPE_I32 || extra->nb[0] != sizeof(int32_t))) {
+                    return false;
+                }
+                const int32_t n_kv    = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+                const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+                if (n_kv <= 0 || n_group < 1 || n_group > 32) {
+                    return false;
+                }
+                const int64_t n_grp1 = (top_k->ne[1] + n_group - 1) / n_group;
+                const auto & max_wg = device->properties.limits.maxComputeWorkGroupCount;
+                const int64_t wg_x = n_group > 1 ? n_grp1 : op->ne[1];
+                if (wg_x > max_wg[0] || top_k->ne[2] > max_wg[1] || top_k->ne[3] > max_wg[2]) {
+                    return false;
+                }
+                if (n_group > 1) {
+                    const int64_t n_pick = blocks ? blocks->ne[1] : (score ? score->ne[0] : (int64_t) n_kv);
+                    const uint64_t n_groups = (uint64_t) n_grp1 * (uint64_t) top_k->ne[2] * (uint64_t) top_k->ne[3];
+                    if (n_pick > 0 && n_groups > device->properties.limits.maxStorageBufferRange / ((uint64_t) n_pick * sizeof(uint32_t))) {
                         return false;
                     }
                 }
