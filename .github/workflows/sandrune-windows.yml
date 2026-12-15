@@ -85,6 +85,28 @@ jobs:
           "$sdkRoot\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & "$sdkRoot\Bin\glslc.exe" --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $existingSpirv = Get-ChildItem -Path $sdkRoot -Recurse -Filter "SPIRV-HeadersConfig.cmake" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $existingSpirv) {
+            $spirvCommit = "09913f088a1197aba4aefd300a876b2ebbaa3391"
+            $spirvSrc = Join-Path $env:RUNNER_TEMP "SPIRV-Headers"
+            $spirvBld = Join-Path $env:RUNNER_TEMP "SPIRV-Headers-build"
+            git init $spirvSrc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git -C $spirvSrc remote add origin https://github.com/KhronosGroup/SPIRV-Headers.git
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git -C $spirvSrc fetch --depth 1 origin $spirvCommit
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git -C $spirvSrc checkout --detach $spirvCommit
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $actualCommit = (git -C $spirvSrc rev-parse HEAD).Trim()
+            if ($actualCommit -ne $spirvCommit) {
+              throw "SPIRV-Headers commit mismatch: expected $spirvCommit, got $actualCommit"
+            }
+            cmake -S $spirvSrc -B $spirvBld -DCMAKE_INSTALL_PREFIX="$sdkRoot" -DSPIRV_HEADERS_ENABLE_TESTS=OFF
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cmake --install $spirvBld
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Configure and build Sandrune Vulkan targets (MSVC x64)
         run: |
