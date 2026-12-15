@@ -2136,6 +2136,70 @@ def cmd_bootstrap(args):
         print(f"Sealed Saved   : {res['out_profile']}")
 
 
+def _bm_require_ordinary_file(raw_path, label):
+    reject_control_chars(raw_path, label)
+    p = Path(raw_path).expanduser()
+    if not p.exists() or not p.is_file():
+        raise SystemExit(f"ERROR: {label} must be an existing ordinary file: {p}")
+    return str(p.resolve())
+
+
+def _bm_require_writable_out_dir(raw_path, label, fresh_file_name=None):
+    reject_control_chars(raw_path, label)
+    if raw_path.startswith("/dev/"):
+        raise SystemExit(f"ERROR: {label} cannot target a device path: {raw_path}")
+    d = Path(raw_path).expanduser()
+    if d.exists() and not d.is_dir():
+        raise SystemExit(f"ERROR: {label} must be a directory: {d}")
+    d.mkdir(parents=True, exist_ok=True)
+    if not os.access(d, os.W_OK):
+        raise SystemExit(f"ERROR: {label} is not writable: {d}")
+    if fresh_file_name is not None and (d / fresh_file_name).exists():
+        raise SystemExit(f"ERROR: fresh output required; already exists: {d / fresh_file_name}")
+    return str(d.resolve())
+
+
+def cmd_baremetal(args):
+    helper = _REPO_ROOT / "baremetal" / "cli.py"
+    if not helper.is_file():
+        raise SystemExit(
+            "ERROR: optional baremetal source tree not found at "
+            f"{helper}. Run from a SandRunes source checkout (KyaniteLabs/sandrune) "
+            "or install the baremetal/ directory beside tools/sandrune/."
+        )
+
+    bm_argv = [args.bm_cmd]
+    if args.bm_cmd == "doctor":
+        if args.json:
+            bm_argv.append("--json")
+    elif args.bm_cmd == "build":
+        out_dir = _bm_require_writable_out_dir(args.out, "--out")
+        bm_argv.extend(["--arch", args.arch, "--out", out_dir])
+    elif args.bm_cmd == "image":
+        model_p = _bm_require_ordinary_file(args.model, "--model")
+        reject_control_chars(args.prompt, "--prompt")
+        out_dir = _bm_require_writable_out_dir(args.out, "--out", fresh_file_name="sandrune-bm.img")
+        bm_argv.extend([
+            "--model", model_p,
+            "--prompt", args.prompt,
+            "--ctx", str(args.ctx),
+            "--tokens", str(args.tokens),
+            "--out", out_dir,
+        ])
+        if args.ci:
+            bm_argv.append("--ci")
+    elif args.bm_cmd == "test":
+        fixture_p = _bm_require_ordinary_file(args.fixture, "--fixture")
+        out_dir = _bm_require_writable_out_dir(args.out, "--out")
+        bm_argv.extend(["--arch", args.arch, "--fixture", fixture_p, "--out", out_dir])
+    else:
+        raise SystemExit(f"ERROR: unknown baremetal subcommand {args.bm_cmd!r}")
+
+    res = subprocess.run([sys.executable, str(helper), *bm_argv], check=False)
+    if res.returncode != 0:
+        raise SystemExit(res.returncode)
+
+
 def main():
     invoked = Path(sys.argv[0]).name if sys.argv else "sandrune"
     prog_name = invoked if invoked in ("sandrune", "sandrunes") else "sandrune"
@@ -2229,6 +2293,33 @@ def main():
     pbs.add_argument("--cpu-arch", default=None, choices=["auto", "neon", "avx2", "avx512", "sse4_2", "scalar"], help="Override CPU SIMD fallback ISA")
     pbs.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     pbs.set_defaults(fn=cmd_bootstrap)
+
+    pbm = sub.add_parser("baremetal", help="Bootable x86-64 UEFI OS-less bare-metal mode")
+    bm_sub = pbm.add_subparsers(dest="bm_cmd", required=True)
+
+    pbm_doc = bm_sub.add_parser("doctor", help="Check bare-metal toolchain and QEMU/OVMF availability")
+    pbm_doc.add_argument("--json", action="store_true")
+    pbm_doc.set_defaults(fn=cmd_baremetal)
+
+    pbm_bld = bm_sub.add_parser("build", help="Build bare-metal EFI payload and host CPU oracle")
+    pbm_bld.add_argument("--arch", default="x86_64", choices=["x86_64"])
+    pbm_bld.add_argument("--out", required=True)
+    pbm_bld.set_defaults(fn=cmd_baremetal)
+
+    pbm_img = bm_sub.add_parser("image", help="Build bootable GPT+FAT32 ESP image")
+    pbm_img.add_argument("--model", required=True)
+    pbm_img.add_argument("--prompt", default="Once")
+    pbm_img.add_argument("--ctx", type=int, default=64)
+    pbm_img.add_argument("--tokens", type=int, default=4)
+    pbm_img.add_argument("--ci", action="store_true")
+    pbm_img.add_argument("--out", required=True)
+    pbm_img.set_defaults(fn=cmd_baremetal)
+
+    pbm_tst = bm_sub.add_parser("test", help="Run full bare-metal parity and QEMU/OVMF test matrix")
+    pbm_tst.add_argument("--arch", default="x86_64", choices=["x86_64"])
+    pbm_tst.add_argument("--fixture", required=True)
+    pbm_tst.add_argument("--out", required=True)
+    pbm_tst.set_defaults(fn=cmd_baremetal)
 
     argv = sys.argv[1:]
     if argv and argv[0] in ("bench", "prof"):
