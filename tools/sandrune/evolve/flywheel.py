@@ -1677,10 +1677,9 @@ def generate_flywheel_candidates(
                 and profile.coopmat_k == 16
             ):
                 alias_ok = 1 if (base_g.f16acc == 1 and quant_type != "bf16") else 0
-                for bk_s, ku_s, desc in (
-                    (64, 1, "Turing 8-warp 128x128 BK=64 WM=32 WN=64 coopmat tile"),
-                    (32, 1, "Turing 8-warp 128x128 BK=32 WM=32 WN=64 coopmat tile"),
-                    (64, 0, "Turing 8-warp 128x128 BK=64 WM=32 WN=64 rolled K-loop"),
+                for bk_s, desc in (
+                    (64, "Turing 8-warp 128x128 BK=64 WM=32 WN=64 coopmat tile"),
+                    (32, "Turing 8-warp 128x128 BK=32 WM=32 WN=64 coopmat tile"),
                 ):
                     raw_pool.append((
                         "glsl_variant",
@@ -1697,7 +1696,9 @@ def generate_flywheel_candidates(
                             b_row_major=1,
                             stage_alias_buf_a=alias_ok,
                             load_unroll=1,
-                            k_loop_unroll=ku_s,
+                            k_loop_unroll=1,
+                            swizzle_a=None,
+                            swizzle_b=None,
                             origin="turing_cm1_8warp_seed",
                         ),
                         (),
@@ -1910,16 +1911,15 @@ def _run_remote_random_control(
     """Execute an equal-budget paired random-search hardware control on config.eval_host (fail-closed)."""
     rng = random.Random(config.seed + 9973)
     rc_budget = int(config.max_generations * config.candidates_per_generation)
-    evals_used = 0
     valid_evals = 0
     best_speedup = 0.0
-    baseline_failed = False
-    aa_failed = False
+    b_parity_failures = 0
     seen_random: List[KernelGenome] = []
-    max_attempts = max(rc_budget * 4, 16)
+    max_attempts = max(rc_budget * 4, 24)
+    max_b_parity_failures = max(rc_budget, 2)
 
     for trial in range(max_attempts):
-        if evals_used >= rc_budget:
+        if valid_evals >= rc_budget:
             break
         rg = sample_random_genome(rng, profile, config.op, config.quant_type, m=config.m, n=config.n, k=config.k)
         if rg == base_genome or rg in seen_random:
@@ -1967,15 +1967,24 @@ def _run_remote_random_control(
             seed=config.seed + 777 + trial,
             profile=profile,
         )
-        evals_used += 1
-        if res.ok and res.a_parity_ok and res.b_parity_ok and res.ab_parity_ok:
-            valid_evals += 1
-            best_speedup = max(best_speedup, float(res.speedup_pct))
-        elif res.ok and not res.a_parity_ok:
-            baseline_failed = True
+        # Fail closed immediately on any runner/SSH/OOM/timeout failure or baseline A parity failure.
+        if not res.ok or not res.a_parity_ok:
+            return None
+        # Do not count failed B/AB-parity random mutations toward equal-budget evals_used;
+        # draw replacement random candidates instead (fail closed if retries are exhausted).
+        if not (res.b_parity_ok and res.ab_parity_ok):
+            b_parity_failures += 1
+            if b_parity_failures >= max_b_parity_failures:
+                return None
+            continue
+        valid_evals += 1
+        best_speedup = max(best_speedup, float(res.speedup_pct))
 
-    # If the feasible random space was smaller than rc_budget, fill remaining slots with paired A/A null controls.
-    if evals_used < rc_budget:
+    # Fall back to paired A/A null controls ONLY if the feasible random space was smaller than
+    # rc_budget without B-parity failures masking missing random evaluations.
+    if valid_evals < rc_budget:
+        if b_parity_failures > 0:
+            return None
         base_em = emit_and_compile(
             base_genome,
             profile,
@@ -1985,7 +1994,7 @@ def _run_remote_random_control(
         )
         if not base_em.spirv_valid:
             return None
-        while evals_used < rc_budget:
+        while valid_evals < rc_budget:
             aa = run_remote_abba(
                 base_genome,
                 base_em,
@@ -2000,23 +2009,21 @@ def _run_remote_random_control(
                 warmup=config.warmup,
                 iters=config.iters,
                 rounds=config.rounds,
-                seed=config.seed + 888 + evals_used,
+                seed=config.seed + 888 + valid_evals,
                 profile=profile,
             )
-            evals_used += 1
-            if aa.ok and aa.a_parity_ok and aa.b_parity_ok and aa.ab_parity_ok:
-                valid_evals += 1
-                best_speedup = max(best_speedup, float(aa.speedup_pct))
-            else:
-                aa_failed = True
+            if not (aa.ok and aa.a_parity_ok and aa.b_parity_ok and aa.ab_parity_ok):
+                return None
+            valid_evals += 1
+            best_speedup = max(best_speedup, float(aa.speedup_pct))
 
-    if evals_used != rc_budget or valid_evals == 0 or baseline_failed or aa_failed:
+    if valid_evals != rc_budget:
         return None
     return RemoteRandomControlResult(
         completed=True,
         ok=True,
         parity_ok=True,
-        evals_used=evals_used,
+        evals_used=valid_evals,
         budget=rc_budget,
         speedup_pct=best_speedup,
     )

@@ -929,6 +929,9 @@ static void dequant_row(const std::string& qtype, const uint8_t* row_ptr, int K,
             }
         }
     } else if (qtype == "q6_K") {
+        if (K <= 0 || (K % 256) != 0) {
+            throw std::runtime_error("K must be positive and divisible by 256 for q6_K");
+        }
         const BlockQ6_K* b = reinterpret_cast<const BlockQ6_K*>(row_ptr);
         for (int ib = 0; ib < K / 256; ++ib) {
             const double d = double(f16_to_f32(b[ib].d));
@@ -964,7 +967,12 @@ static size_t quant_row_bytes(const std::string& qtype, int K) {
     if (qtype == "q8_0") return size_t(K / 32) * sizeof(BlockQ8_0);
     if (qtype == "q4_K") return size_t(K / 256) * sizeof(BlockQ4_K);
     if (qtype == "q5_K") return size_t(K / 256) * sizeof(BlockQ5_K);
-    if (qtype == "q6_K") return size_t(K / 256) * sizeof(BlockQ6_K);
+    if (qtype == "q6_K") {
+        if (K <= 0 || (K % 256) != 0) {
+            throw std::runtime_error("K must be positive and divisible by 256 for q6_K");
+        }
+        return size_t(K / 256) * sizeof(BlockQ6_K);
+    }
     throw std::runtime_error("Unsupported quant_type: " + qtype);
 }
 
