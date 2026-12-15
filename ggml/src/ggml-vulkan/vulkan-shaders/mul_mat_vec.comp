@@ -6,6 +6,10 @@
 #include "mul_mat_vec_base.glsl"
 
 layout (constant_id = 3) const uint ROLL_K8_MULTI = 0u;
+#if defined(DATA_A_F16)
+layout (constant_id = 4) const uint F16_VEC8 = 0u;
+layout (binding = 0) readonly buffer A128F16 { uvec4 data_a_f16_v8[]; };
+#endif
 #include "dequant_funcs.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
@@ -951,6 +955,29 @@ void iter_aligned_nonquant(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint
 }
 #endif
 
+#if defined(DATA_A_F16)
+void iter_aligned_f16_v8(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const uint i)
+{
+    const uint col = i * AGX_EFF_BS + 8u * tid;
+    vec4 bs0[NUM_COLS], bs1[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint boff = (j * p.batch_stride_b + b_offset + col) >> 2u;
+        bs0[j] = vec4(data_b_v4[boff]);
+        bs1[j] = vec4(data_b_v4[boff + 1u]);
+    }
+    uint ibi = a_offset + first_row * p.ncols + col;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uvec4 raw = data_a_f16_v8[ibi >> 3u];
+        ibi += p.ncols;
+        const vec4 v0 = vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+        const vec4 v1 = vec4(unpackHalf2x16(raw.z), unpackHalf2x16(raw.w));
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            temp[j][n] += dot(v0, bs0[j]) + dot(v1, bs1[j]);
+        }
+    }
+}
+#endif
+
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
     const uint tid = gl_SubgroupInvocationID;
@@ -973,6 +1000,31 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
             temp[j][i] = FLOAT_TYPE(0);
         }
     }
+
+#if defined(DATA_A_F16)
+    if (F16_VEC8 != 0u &&
+        ((p.ncols | a_offset | b_offset | p.batch_stride_b) & 7u) == 0u &&
+        (AGX_EFF_BS & 3u) == 0u) {
+        uint num_iters8 = p.ncols / (8u * AGX_EFF_BS);
+        if (num_iters8 * 8u * AGX_EFF_BS + 8u * tid < p.ncols) {
+            num_iters8++;
+        }
+        uint i8 = 0u;
+        const uint unrolled8 = num_iters8 & ~3u;
+        while (i8 < unrolled8) {
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                iter_aligned_f16_v8(temp, first_row, num_rows, tid, i8 * 8u);
+                i8++;
+            }
+        }
+        while (i8 < num_iters8) {
+            iter_aligned_f16_v8(temp, first_row, num_rows, tid, i8 * 8u);
+            i8++;
+        }
+        reduce_result(temp, d_offset, first_row, num_rows, tid);
+        return;
+    }
+#endif
 
     uint num_iters = p.ncols / (K_PER_ITER * AGX_EFF_BS);
     if (num_iters * K_PER_ITER * AGX_EFF_BS + K_PER_ITER*tid < p.ncols) {
