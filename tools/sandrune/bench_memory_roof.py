@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import math
+import ntpath
 import os
 import re
 import shutil
@@ -455,21 +456,34 @@ def canonical_json_dumps(obj: Any, *, indent: int | None = None) -> str:
 
 def resolve_spirv_tool(name: str) -> Path:
     require(bool(name) and "/" not in name and "\\" not in name, f"Invalid tool name: {name!r}")
+    names = [name]
+    if sys.platform == "win32" and not name.lower().endswith(".exe"):
+        names = [f"{name}.exe", name]
     override_dir = os.environ.get("SANDRUNE_SPIRV_BIN_DIR", "").strip()
     if override_dir:
-        candidate = Path(override_dir) / name
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
-    found = shutil.which(name)
-    if found:
-        cand_path = Path(found)
-        if cand_path.is_file() and os.access(cand_path, os.X_OK):
-            return cand_path
-    usr_cand = Path("/usr/bin") / name
-    if usr_cand.is_file() and os.access(usr_cand, os.X_OK):
-        return usr_cand
+        for nm in names:
+            candidate = Path(override_dir) / nm
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+    for nm in names:
+        found = shutil.which(nm)
+        if found:
+            cand_path = Path(found)
+            if cand_path.is_file() and os.access(cand_path, os.X_OK):
+                return cand_path
+    vk_sdk = os.environ.get("VULKAN_SDK", "").strip()
+    if vk_sdk:
+        sdk_sub = "Bin" if sys.platform == "win32" else "bin"
+        for nm in names:
+            sdk_cand = Path(vk_sdk) / sdk_sub / nm
+            if sdk_cand.is_file() and os.access(sdk_cand, os.X_OK):
+                return sdk_cand
+    if sys.platform != "win32":
+        usr_cand = Path("/usr/bin") / name
+        if usr_cand.is_file() and os.access(usr_cand, os.X_OK):
+            return usr_cand
     raise RuntimeError(
-        f"Required SPIR-V tool {name!r} not found in SANDRUNE_SPIRV_BIN_DIR, PATH, or /usr/bin"
+        f"Required SPIR-V tool {name!r} not found in SANDRUNE_SPIRV_BIN_DIR, PATH, VULKAN_SDK, or /usr/bin"
     )
 
 
@@ -510,19 +524,60 @@ def compile_shaders(out_dir: Path, *, validate_spirv: bool = False) -> dict[str,
     return compiled
 
 
-def compile_probe_binary(src_path: Path, out_bin: Path, cxx: str = "g++") -> Path:
+def build_probe_compile_cmd(
+    src_path: Path,
+    out_bin: Path,
+    cxx: str | None = None,
+    *,
+    platform_name: str | None = None,
+) -> tuple[list[str], Path]:
+    plat = sys.platform if platform_name is None else platform_name
+    if plat == "win32":
+        resolved_out = out_bin if out_bin.suffix.lower() == ".exe" else out_bin.with_suffix(".exe")
+        compiler = cxx
+        if compiler is None:
+            for cand in ("cl.exe", "cl", "clang++.exe", "clang++", "g++.exe", "g++"):
+                found = shutil.which(cand)
+                if found:
+                    compiler = found
+                    break
+            if compiler is None:
+                compiler = "cl.exe"
+        stem = ntpath.splitext(ntpath.basename(compiler))[0].lower()
+        if stem in ("cl", "clang-cl"):
+            obj_path = resolved_out.with_suffix(".obj")
+            cmd = [
+                compiler,
+                "/nologo",
+                "/O2",
+                "/W4",
+                "/EHsc",
+                "/std:c++17",
+                str(src_path),
+                f"/Fe:{resolved_out}",
+                f"/Fo:{obj_path}",
+            ]
+        else:
+            cmd = [compiler, "-O2", "-std=c++17", str(src_path), "-o", str(resolved_out)]
+        return cmd, resolved_out
+    compiler = cxx if cxx is not None else "g++"
+    return [compiler, "-O2", "-std=c++17", str(src_path), "-ldl", "-o", str(out_bin)], out_bin
+
+
+def compile_probe_binary(src_path: Path, out_bin: Path, cxx: str | None = None) -> Path:
     src_path = Path(src_path)
     out_bin = Path(out_bin)
     require(src_path.is_file(), f"Probe C++ source not found: {src_path}")
-    out_bin.parent.mkdir(parents=True, exist_ok=True)
+    cmd, resolved_out = build_probe_compile_cmd(src_path, out_bin, cxx=cxx)
+    resolved_out.parent.mkdir(parents=True, exist_ok=True)
     res = subprocess.run(
-        [cxx, "-O2", "-std=c++17", str(src_path), "-ldl", "-o", str(out_bin)],
+        cmd,
         text=True,
         capture_output=True,
     )
     require(res.returncode == 0, f"Failed compiling {src_path.name}: {res.stdout}\n{res.stderr}".strip())
-    require(out_bin.is_file() and os.access(out_bin, os.X_OK), f"Built binary not executable: {out_bin}")
-    return out_bin
+    require(resolved_out.is_file() and os.access(resolved_out, os.X_OK), f"Built binary not executable: {resolved_out}")
+    return resolved_out
 
 
 def _validate_timing_block(obj: Mapping[str, Any], name: str) -> tuple[float, float, float]:

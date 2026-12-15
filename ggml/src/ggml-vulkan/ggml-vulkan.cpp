@@ -1,13 +1,44 @@
 #include "ggml-vulkan-common.h"
 #include <fstream>
 #include <filesystem>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <process.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX 1
+#endif
+#include <windows.h>
+#else
 #include <unistd.h>
 #endif
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
+
+#if defined(_WIN32)
+static std::string ggml_vk_win32_getenv_utf8(const wchar_t * name) {
+    const DWORD wlen = GetEnvironmentVariableW(name, nullptr, 0);
+    if (wlen == 0) {
+        return {};
+    }
+    std::wstring wval(static_cast<size_t>(wlen), L'\0');
+    const DWORD written = GetEnvironmentVariableW(name, wval.data(), wlen);
+    if (written == 0 || written >= wlen) {
+        return {};
+    }
+    wval.resize(static_cast<size_t>(written));
+    const int n = WideCharToMultiByte(CP_UTF8, 0, wval.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wval.c_str(), -1, out.data(), n, nullptr, nullptr);
+    return out;
+}
+#endif
 
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
@@ -7640,6 +7671,25 @@ vk_device ggml_vk_get_device(size_t idx) {
             const bool disable_pc = getenv("SANDRUNE_DISABLE_PIPELINE_CACHE") && atoi(getenv("SANDRUNE_DISABLE_PIPELINE_CACHE")) != 0;
             if (!disable_pc) {
                 std::string cache_path;
+#if defined(_WIN32)
+                if (std::string env_path = ggml_vk_win32_getenv_utf8(L"SANDRUNE_PIPELINE_CACHE"); !env_path.empty()) {
+                    cache_path = std::move(env_path);
+                } else {
+                    std::string base_dir;
+                    if (std::string local_app = ggml_vk_win32_getenv_utf8(L"LOCALAPPDATA"); !local_app.empty()) {
+                        base_dir = local_app + "\\sandrune";
+                    } else if (std::string user_prof = ggml_vk_win32_getenv_utf8(L"USERPROFILE"); !user_prof.empty()) {
+                        base_dir = user_prof + "\\.cache\\sandrune";
+                    }
+                    if (!base_dir.empty()) {
+                        char uuid_hex[33] = {0};
+                        for (int ui = 0; ui < 16; ++ui) {
+                            snprintf(uuid_hex + ui * 2, 3, "%02x", (unsigned)device->properties.pipelineCacheUUID[ui]);
+                        }
+                        cache_path = base_dir + "\\vk_pipeline_cache_" + uuid_hex + ".bin";
+                    }
+                }
+#else
                 if (const char * env_path = getenv("SANDRUNE_PIPELINE_CACHE"); env_path && env_path[0] != 0) {
                     cache_path = env_path;
                 } else {
@@ -7657,10 +7707,15 @@ vk_device ggml_vk_get_device(size_t idx) {
                         cache_path = base_dir + "/vk_pipeline_cache_" + uuid_hex + ".bin";
                     }
                 }
+#endif
                 std::vector<uint8_t> init_data;
                 if (!cache_path.empty()) {
                     device->pipeline_cache_path = cache_path;
+#if defined(_WIN32)
+                    std::ifstream ifs(std::filesystem::u8path(cache_path), std::ios::binary | std::ios::ate);
+#else
                     std::ifstream ifs(cache_path, std::ios::binary | std::ios::ate);
+#endif
                     if (ifs.is_open()) {
                         std::streamsize sz = ifs.tellg();
                         if (sz > 0 && sz < (256ll * 1024ll * 1024ll)) {
@@ -18693,20 +18748,34 @@ static void ggml_vk_save_pipeline_cache(vk_device_struct * dev) {
         if (data.empty()) {
             return;
         }
+#if defined(_WIN32)
+        std::filesystem::path p = std::filesystem::u8path(dev->pipeline_cache_path);
+#else
         std::filesystem::path p(dev->pipeline_cache_path);
+#endif
         std::error_code ec;
         if (!p.parent_path().empty()) {
             std::filesystem::create_directories(p.parent_path(), ec);
             if (ec) {
                 GGML_LOG_WARN("ggml_vulkan: cannot create pipeline cache dir %s: %s\n",
-                              p.parent_path().c_str(), ec.message().c_str());
+                              p.parent_path().string().c_str(), ec.message().c_str());
                 return;
             }
         }
         static std::atomic<uint64_t> tmp_seq{0};
-        tmp_path = dev->pipeline_cache_path + ".tmp." + std::to_string((unsigned long long)getpid()) +
+#if defined(_WIN32)
+        const unsigned long long pid_val = (unsigned long long)_getpid();
+#else
+        const unsigned long long pid_val = (unsigned long long)getpid();
+#endif
+        tmp_path = dev->pipeline_cache_path + ".tmp." + std::to_string(pid_val) +
                    "." + std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
+#if defined(_WIN32)
+        std::filesystem::path tmp_fs_path = std::filesystem::u8path(tmp_path);
+        std::ofstream ofs(tmp_fs_path, std::ios::binary | std::ios::trunc);
+#else
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+#endif
         if (!ofs.is_open()) {
             GGML_LOG_WARN("ggml_vulkan: cannot open temp pipeline cache %s for write\n", tmp_path.c_str());
             return;
@@ -18716,9 +18785,25 @@ static void ggml_vk_save_pipeline_cache(vk_device_struct * dev) {
         if (!ofs) {
             GGML_LOG_WARN("ggml_vulkan: failed writing pipeline cache %s\n", tmp_path.c_str());
             std::error_code rm_ec;
+#if defined(_WIN32)
+            std::filesystem::remove(tmp_fs_path, rm_ec);
+#else
             std::filesystem::remove(tmp_path, rm_ec);
+#endif
             return;
         }
+#if defined(_WIN32)
+        const std::wstring tmp_w = tmp_fs_path.wstring();
+        const std::wstring dst_w = p.wstring();
+        if (!MoveFileExW(tmp_w.c_str(), dst_w.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            const DWORD win_err = GetLastError();
+            GGML_LOG_WARN("ggml_vulkan: failed renaming pipeline cache %s -> %s (Win32 error %lu)\n",
+                          tmp_path.c_str(), dev->pipeline_cache_path.c_str(), (unsigned long)win_err);
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_fs_path, rm_ec);
+            return;
+        }
+#else
         std::filesystem::rename(tmp_path, dev->pipeline_cache_path, ec);
         if (ec) {
             GGML_LOG_WARN("ggml_vulkan: failed renaming pipeline cache %s -> %s: %s\n",
@@ -18727,12 +18812,17 @@ static void ggml_vk_save_pipeline_cache(vk_device_struct * dev) {
             std::filesystem::remove(tmp_path, rm_ec);
             return;
         }
+#endif
         dev->pipeline_cache_saved_gen = gen;
     } catch (const std::exception & e) {
         GGML_LOG_WARN("ggml_vulkan: pipeline cache save failed (%s)\n", e.what());
         if (!tmp_path.empty()) {
             std::error_code rm_ec;
+#if defined(_WIN32)
+            std::filesystem::remove(std::filesystem::u8path(tmp_path), rm_ec);
+#else
             std::filesystem::remove(tmp_path, rm_ec);
+#endif
         }
     }
 }

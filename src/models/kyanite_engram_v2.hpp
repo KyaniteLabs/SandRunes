@@ -54,6 +54,19 @@
 #define KYANITE_ENGRAM_HAS_POSIX_MMAP 0
 #endif
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX 1
+#endif
+#include <windows.h>
+#define KYANITE_ENGRAM_HAS_WIN32_MMAP 1
+#else
+#define KYANITE_ENGRAM_HAS_WIN32_MMAP 0
+#endif
+
 namespace kyanite {
 namespace engram_v2 {
 
@@ -479,6 +492,77 @@ public:
         mapped_ptr_  = static_cast<const uint8_t *>(ptr);
         mapped_size_ = fsize;
         is_mmap_     = true;
+#elif KYANITE_ENGRAM_HAS_WIN32_MMAP
+        if (path.empty()) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: empty path");
+        }
+        auto to_wide = [](const std::string & s, UINT cp, DWORD flags) -> std::wstring {
+            const int n = ::MultiByteToWideChar(cp, flags, s.c_str(), -1, nullptr, 0);
+            if (n <= 1) {
+                return {};
+            }
+            std::wstring w(static_cast<size_t>(n - 1), L'\0');
+            if (::MultiByteToWideChar(cp, flags, s.c_str(), -1, &w[0], n) <= 0) {
+                return {};
+            }
+            return w;
+        };
+        std::wstring wpath = to_wide(path, CP_UTF8, MB_ERR_INVALID_CHARS);
+        if (wpath.empty()) {
+            wpath = to_wide(path, CP_ACP, 0);
+        }
+        if (wpath.empty()) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: invalid path encoding for " + path);
+        }
+        HANDLE fh = ::CreateFileW(
+            wpath.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS,
+            nullptr);
+        if (fh == INVALID_HANDLE_VALUE) {
+            const DWORD err = ::GetLastError();
+            throw std::runtime_error(
+                "KYANITE_ENGRAM_PATH: CreateFileW failed for " + path +
+                " (Win32 error " + std::to_string(err) + ")");
+        }
+        LARGE_INTEGER fsz{};
+        if (!::GetFileSizeEx(fh, &fsz) || fsz.QuadPart <= 0) {
+            const DWORD err = ::GetLastError();
+            ::CloseHandle(fh);
+            throw std::runtime_error(
+                "KYANITE_ENGRAM_PATH: invalid file size for " + path +
+                " (Win32 error " + std::to_string(err) + ")");
+        }
+        if (static_cast<uint64_t>(fsz.QuadPart) > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            ::CloseHandle(fh);
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: file too large to map for " + path);
+        }
+        const size_t fsize = static_cast<size_t>(fsz.QuadPart);
+        HANDLE mh = ::CreateFileMappingW(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (mh == nullptr) {
+            const DWORD err = ::GetLastError();
+            ::CloseHandle(fh);
+            throw std::runtime_error(
+                "KYANITE_ENGRAM_PATH: CreateFileMappingW failed for " + path +
+                " (Win32 error " + std::to_string(err) + ")");
+        }
+        void * ptr = ::MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+        if (ptr == nullptr) {
+            const DWORD err = ::GetLastError();
+            ::CloseHandle(mh);
+            ::CloseHandle(fh);
+            throw std::runtime_error(
+                "KYANITE_ENGRAM_PATH: MapViewOfFile failed for " + path +
+                " (Win32 error " + std::to_string(err) + ")");
+        }
+        win_file_handle_ = fh;
+        win_map_handle_  = mh;
+        mapped_ptr_      = static_cast<const uint8_t *>(ptr);
+        mapped_size_     = fsize;
+        is_mmap_         = true;
 #else
         std::ifstream in(path, std::ios::binary | std::ios::ate);
         if (!in) {
@@ -508,6 +592,18 @@ private:
         if (is_mmap_ && mapped_ptr_ != nullptr) {
             ::munmap(const_cast<uint8_t *>(mapped_ptr_), mapped_size_);
         }
+#elif KYANITE_ENGRAM_HAS_WIN32_MMAP
+        if (is_mmap_ && mapped_ptr_ != nullptr) {
+            ::UnmapViewOfFile(mapped_ptr_);
+        }
+        if (win_map_handle_ != nullptr) {
+            ::CloseHandle(win_map_handle_);
+            win_map_handle_ = nullptr;
+        }
+        if (win_file_handle_ != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(win_file_handle_);
+            win_file_handle_ = INVALID_HANDLE_VALUE;
+        }
 #endif
         mapped_ptr_  = nullptr;
         mapped_size_ = 0;
@@ -515,6 +611,10 @@ private:
         owned_buf_.clear();
     }
 
+#if KYANITE_ENGRAM_HAS_WIN32_MMAP
+    HANDLE               win_file_handle_ = INVALID_HANDLE_VALUE;
+    HANDLE               win_map_handle_  = nullptr;
+#endif
     const uint8_t *      mapped_ptr_  = nullptr;
     size_t               mapped_size_ = 0;
     bool                 is_mmap_     = false;

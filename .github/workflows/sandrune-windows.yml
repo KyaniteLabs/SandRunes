@@ -1,0 +1,116 @@
+name: Sandrune Windows CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ggml/src/ggml-vulkan/**"
+      - "src/models/kyanite_engram_v2.hpp"
+      - "tools/sandrune/**"
+      - "tests/test-kyanite-engram-v2.cpp"
+      - ".github/workflows/sandrune-windows.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "ggml/src/ggml-vulkan/**"
+      - "src/models/kyanite_engram_v2.hpp"
+      - "tools/sandrune/**"
+      - "tests/test-kyanite-engram-v2.cpp"
+      - ".github/workflows/sandrune-windows.yml"
+  workflow_dispatch:
+
+jobs:
+  windows-build-and-test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Setup MSVC x64 toolchain
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found" }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio x64 C++ tools not found" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found at $vcvars" }
+          cmd.exe /c "`"$vcvars`" && set" | ForEach-Object {
+            if ($_ -match "^([^=]+)=(.*)$") {
+              $k = $matches[1]
+              $v = $matches[2]
+              if ($k -ieq "PATH") {
+                $v -split ';' | Where-Object { $_ } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              } elseif ($k -in @("INCLUDE", "LIB", "LIBPATH", "VCToolsInstallDir", "VCINSTALLDIR", "WindowsSdkDir", "WindowsSDKVersion")) {
+                "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              }
+            }
+          }
+
+      - name: Install LunarG Vulkan SDK (verified SHA-256)
+        run: |
+          $ver = "1.4.309.0"
+          $expectedSha = "48B132169B64FE65CDB0F20970195335A65354E73F1EA5373032C2A8BBAD4297"
+          $sdkRoot = "C:\VulkanSDK\$ver"
+          $url = "https://sdk.lunarg.com/sdk/download/$ver/windows/VulkanSDK-$ver-Installer.exe"
+          $installer = Join-Path $env:RUNNER_TEMP "VulkanSDK-$ver-Installer.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $actualSha = (Get-FileHash -Path $installer -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "Vulkan SDK SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+          $proc = Start-Process -FilePath $installer -ArgumentList "--root", $sdkRoot, "--accept-licenses", "--default-answer", "--confirm-command", "install" -NoNewWindow -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Vulkan SDK installer exited with $($proc.ExitCode)"
+          }
+          Remove-Item -Force $installer
+          "VULKAN_SDK=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$sdkRoot\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$sdkRoot\Bin\glslc.exe" --version
+
+      - name: Configure and build Sandrune Vulkan targets (MSVC x64)
+        run: |
+          cmake -B build-sandrune -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DGGML_VULKAN=ON `
+            -DBUILD_SHARED_LIBS=ON `
+            -DLLAMA_BUILD_TESTS=ON
+          cmake --build build-sandrune --config Release --parallel --target llama-bench llama-server test-backend-ops
+          if (-not (Test-Path "build-sandrune\bin\Release\llama-bench.exe")) { throw "Missing llama-bench.exe" }
+          if (-not (Test-Path "build-sandrune\bin\Release\llama-server.exe")) { throw "Missing llama-server.exe" }
+          if (-not (Test-Path "build-sandrune\bin\Release\test-backend-ops.exe")) { throw "Missing test-backend-ops.exe" }
+
+      - name: Compile standalone Windows C++17 tools and Engram v2 test with MSVC /W4
+        run: |
+          New-Item -ItemType Directory -Force -Path build-win-tools | Out-Null
+          cl.exe /nologo /O2 /W4 /EHsc /std:c++17 /Isrc/models tests/test-kyanite-engram-v2.cpp /Fe:build-win-tools/test-kyanite-engram-v2.exe /Fo:build-win-tools/test-kyanite-engram-v2.obj
+          cl.exe /nologo /O2 /W4 /EHsc /std:c++17 tools/sandrune/vk_roof_probe.cpp /Fe:build-win-tools/vk_roof_probe.exe /Fo:build-win-tools/vk_roof_probe.obj
+          cl.exe /nologo /O2 /W4 /EHsc /std:c++17 tools/sandrune/evolve/vk_runner.cpp /Fe:build-win-tools/vk_runner.exe /Fo:build-win-tools/vk_runner.obj
+
+      - name: Run Engram v2 Win32 mmap unit tests and tool CLI checks
+        run: |
+          .\build-win-tools\test-kyanite-engram-v2.exe
+
+          # Verify vk_roof_probe.exe and vk_runner.exe handle invalid/missing arguments cleanly without crashing
+          $p1 = Start-Process -FilePath ".\build-win-tools\vk_roof_probe.exe" -ArgumentList "--bad-flag" -NoNewWindow -Wait -PassThru
+          if ($p1.ExitCode -eq 0) { throw "vk_roof_probe.exe unexpectedly succeeded on --bad-flag" }
+          $p2 = Start-Process -FilePath ".\build-win-tools\vk_runner.exe" -ArgumentList "--bad-flag" -NoNewWindow -Wait -PassThru
+          if ($p2.ExitCode -eq 0) { throw "vk_runner.exe unexpectedly succeeded on --bad-flag" }
+
+          # Verify SPIR-V shader compilation and validation with Windows Vulkan SDK
+          python tools/sandrune/bench_memory_roof.py emit-spv --out-dir build-win-tools/spv --validate
+
+      - name: Run Windows portability and memory-roof Python test suites
+        run: |
+          python -m unittest -v tools/sandrune/test_windows_portability.py
+          python -O -m unittest -v tools/sandrune/test_windows_portability.py
+          python tools/sandrune/test_bench_memory_roof.py
+          python -O tools/sandrune/test_bench_memory_roof.py
+          python tools/sandrune/sandrune-tui --once --no-color

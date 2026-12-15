@@ -357,6 +357,34 @@ void test_outer_pass0_only_bounds_and_edge_cases() {
     }
 }
 
+void test_keng_mmap_file_readonly() {
+    const std::string path = "test_kyanite_engram_v2_mmap_fixture.bin";
+    const std::vector<uint8_t> payload = {0x4b, 0x45, 0x4e, 0x47, 0x01, 0x02, 0x03, 0xfe};
+    {
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        fail_if(!ofs.is_open(), "failed to create temp mmap fixture");
+        ofs.write(reinterpret_cast<const char *>(payload.data()), static_cast<std::streamsize>(payload.size()));
+        fail_if(!ofs, "failed to write temp mmap fixture");
+    }
+    {
+        kyanite::engram_v2::KengMmapFile mf;
+        mf.open_file(path);
+        fail_if(mf.size() != payload.size(), "KengMmapFile size mismatch");
+        fail_if(mf.data() == nullptr, "KengMmapFile data() returned null");
+        fail_if(std::memcmp(mf.data(), payload.data(), payload.size()) != 0, "KengMmapFile payload mismatch");
+
+        bool threw_missing = false;
+        try {
+            kyanite::engram_v2::KengMmapFile missing;
+            missing.open_file("nonexistent_keng_fixture_does_not_exist.bin");
+        } catch (const std::runtime_error &) {
+            threw_missing = true;
+        }
+        fail_if(!threw_missing, "KengMmapFile must throw on missing file");
+    }
+    std::remove(path.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -364,6 +392,7 @@ int main() {
     test_hash_lcp_rollback_bit_identical();
     test_active_pass_count_and_zero_alpha_skip();
     test_outer_pass0_only_bounds_and_edge_cases();
+    test_keng_mmap_file_readonly();
     std::printf("ALL KYANITE ENGRAM V2 UNIT TESTS PASSED\n");
     return 0;
 }

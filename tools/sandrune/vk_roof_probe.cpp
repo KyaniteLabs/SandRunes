@@ -1,5 +1,6 @@
 // Standalone zero-header Vulkan 1.1+ true-silicon memory roof & compute-intensity probe.
-// Dynamically loads libvulkan at runtime via dlopen() and enforces strict VRAM budget guards.
+// Dynamically loads Vulkan at runtime via dlopen() (POSIX) or LoadLibraryA() (Windows)
+// and enforces strict VRAM budget guards.
 
 #include <algorithm>
 #include <array>
@@ -9,7 +10,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX 1
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -20,8 +31,14 @@
 #include <vector>
 
 // =============================================================================
-// Minimal Vulkan 1.1/1.2/1.3 C ABI (LP64 POSIX, zero external header dependencies)
+// Minimal Vulkan 1.1/1.2/1.3 C ABI (64-bit LP64/LLP64, zero external headers)
 // =============================================================================
+#if defined(_WIN32) && !defined(_WIN64)
+#define VKAPI_PTR __stdcall
+#else
+#define VKAPI_PTR
+#endif
+static_assert(sizeof(void*) == 8, "64-bit pointer size required for minimal Vulkan C ABI");
 using VkBool32 = uint32_t;
 using VkFlags = uint32_t;
 using VkDeviceSize = uint64_t;
@@ -410,86 +427,152 @@ struct VkSubmitInfo {
 struct VkFenceCreateInfo { VkStructureType sType; const void* pNext; VkFlags flags; };
 struct VkQueryPoolCreateInfo { VkStructureType sType; const void* pNext; VkFlags flags; uint32_t queryType; uint32_t queryCount; VkFlags pipelineStatistics; };
 
+static std::string safe_getenv(const char* name) {
+#if defined(_WIN32)
+    DWORD len = GetEnvironmentVariableA(name, nullptr, 0);
+    if (len == 0) {
+        return {};
+    }
+    std::string val(len - 1, '\0');
+    DWORD written = GetEnvironmentVariableA(name, val.data(), len);
+    if (written == 0 || written >= len) {
+        return {};
+    }
+    val.resize(written);
+    return val;
+#else
+    const char* v = std::getenv(name);
+    return (v && v[0] != '\0') ? std::string(v) : std::string();
+#endif
+}
+
 struct VkApi {
+#if defined(_WIN32)
+    HMODULE lib = nullptr;
+#else
     void* lib = nullptr;
+#endif
     VkApi() = default;
     VkApi(const VkApi&) = delete;
     VkApi& operator=(const VkApi&) = delete;
     ~VkApi() {
         if (lib) {
+#if defined(_WIN32)
+            FreeLibrary(lib);
+#else
             dlclose(lib);
+#endif
             lib = nullptr;
         }
     }
-    VkResult (*vkCreateInstance)(const VkInstanceCreateInfo*, const void*, VkInstance*) = nullptr;
-    void (*vkDestroyInstance)(VkInstance, const void*) = nullptr;
-    VkResult (*vkEnumerateInstanceExtensionProperties)(const char*, uint32_t*, VkExtensionProperties*) = nullptr;
-    void* (*vkGetInstanceProcAddr)(VkInstance, const char*) = nullptr;
-    VkResult (*vkEnumeratePhysicalDevices)(VkInstance, uint32_t*, VkPhysicalDevice*) = nullptr;
-    void (*vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties*) = nullptr;
-    void (*vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*) = nullptr;
-    void (*vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t*, VkQueueFamilyProperties*) = nullptr;
-    VkResult (*vkEnumerateDeviceExtensionProperties)(VkPhysicalDevice, const char*, uint32_t*, VkExtensionProperties*) = nullptr;
-    void (*vkGetPhysicalDeviceProperties2)(VkPhysicalDevice, VkPhysicalDeviceProperties2*) = nullptr;
-    void (*vkGetPhysicalDeviceMemoryProperties2)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2*) = nullptr;
-    VkResult (*vkCreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo*, const void*, VkDevice*) = nullptr;
-    void (*vkDestroyDevice)(VkDevice, const void*) = nullptr;
-    void (*vkGetDeviceQueue)(VkDevice, uint32_t, uint32_t, VkQueue*) = nullptr;
-    VkResult (*vkCreateBuffer)(VkDevice, const VkBufferCreateInfo*, const void*, VkBuffer*) = nullptr;
-    void (*vkDestroyBuffer)(VkDevice, VkBuffer, const void*) = nullptr;
-    void (*vkGetBufferMemoryRequirements)(VkDevice, VkBuffer, VkMemoryRequirements*) = nullptr;
-    VkResult (*vkAllocateMemory)(VkDevice, const VkMemoryAllocateInfo*, const void*, VkDeviceMemory*) = nullptr;
-    void (*vkFreeMemory)(VkDevice, VkDeviceMemory, const void*) = nullptr;
-    VkResult (*vkBindBufferMemory)(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) = nullptr;
-    VkResult (*vkMapMemory)(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, void**) = nullptr;
-    void (*vkUnmapMemory)(VkDevice, VkDeviceMemory) = nullptr;
-    VkResult (*vkCreateShaderModule)(VkDevice, const VkShaderModuleCreateInfo*, const void*, VkShaderModule*) = nullptr;
-    void (*vkDestroyShaderModule)(VkDevice, VkShaderModule, const void*) = nullptr;
-    VkResult (*vkCreateDescriptorSetLayout)(VkDevice, const VkDescriptorSetLayoutCreateInfo*, const void*, VkDescriptorSetLayout*) = nullptr;
-    void (*vkDestroyDescriptorSetLayout)(VkDevice, VkDescriptorSetLayout, const void*) = nullptr;
-    VkResult (*vkCreatePipelineLayout)(VkDevice, const VkPipelineLayoutCreateInfo*, const void*, VkPipelineLayout*) = nullptr;
-    void (*vkDestroyPipelineLayout)(VkDevice, VkPipelineLayout, const void*) = nullptr;
-    VkResult (*vkCreateComputePipelines)(VkDevice, void*, uint32_t, const VkComputePipelineCreateInfo*, const void*, VkPipeline*) = nullptr;
-    void (*vkDestroyPipeline)(VkDevice, VkPipeline, const void*) = nullptr;
-    VkResult (*vkCreateDescriptorPool)(VkDevice, const VkDescriptorPoolCreateInfo*, const void*, VkDescriptorPool*) = nullptr;
-    void (*vkDestroyDescriptorPool)(VkDevice, VkDescriptorPool, const void*) = nullptr;
-    VkResult (*vkAllocateDescriptorSets)(VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet*) = nullptr;
-    void (*vkUpdateDescriptorSets)(VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t, const void*) = nullptr;
-    VkResult (*vkCreateCommandPool)(VkDevice, const VkCommandPoolCreateInfo*, const void*, VkCommandPool*) = nullptr;
-    void (*vkDestroyCommandPool)(VkDevice, VkCommandPool, const void*) = nullptr;
-    VkResult (*vkAllocateCommandBuffers)(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer*) = nullptr;
-    VkResult (*vkBeginCommandBuffer)(VkCommandBuffer, const VkCommandBufferBeginInfo*) = nullptr;
-    VkResult (*vkEndCommandBuffer)(VkCommandBuffer) = nullptr;
-    void (*vkCmdBindPipeline)(VkCommandBuffer, uint32_t, VkPipeline) = nullptr;
-    void (*vkCmdBindDescriptorSets)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*) = nullptr;
-    void (*vkCmdPushConstants)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void*) = nullptr;
-    void (*vkCmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t) = nullptr;
-    void (*vkCmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy*) = nullptr;
-    void (*vkCmdFillBuffer)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t) = nullptr;
-    void (*vkCmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const VkMemoryBarrier*, uint32_t, const void*, uint32_t, const void*) = nullptr;
-    void (*vkCmdResetQueryPool)(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t) = nullptr;
-    void (*vkCmdWriteTimestamp)(VkCommandBuffer, VkFlags, VkQueryPool, uint32_t) = nullptr;
-    VkResult (*vkCreateQueryPool)(VkDevice, const VkQueryPoolCreateInfo*, const void*, VkQueryPool*) = nullptr;
-    void (*vkDestroyQueryPool)(VkDevice, VkQueryPool, const void*) = nullptr;
-    VkResult (*vkGetQueryPoolResults)(VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void*, VkDeviceSize, VkFlags) = nullptr;
-    VkResult (*vkCreateFence)(VkDevice, const VkFenceCreateInfo*, const void*, VkFence*) = nullptr;
-    void (*vkDestroyFence)(VkDevice, VkFence, const void*) = nullptr;
-    VkResult (*vkWaitForFences)(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) = nullptr;
-    VkResult (*vkResetFences)(VkDevice, uint32_t, const VkFence*) = nullptr;
-    VkResult (*vkQueueSubmit)(VkQueue, uint32_t, const VkSubmitInfo*, VkFence) = nullptr;
-    VkResult (*vkQueueWaitIdle)(VkQueue) = nullptr;
+    VkResult (VKAPI_PTR *vkCreateInstance)(const VkInstanceCreateInfo*, const void*, VkInstance*) = nullptr;
+    void (VKAPI_PTR *vkDestroyInstance)(VkInstance, const void*) = nullptr;
+    VkResult (VKAPI_PTR *vkEnumerateInstanceExtensionProperties)(const char*, uint32_t*, VkExtensionProperties*) = nullptr;
+    void* (VKAPI_PTR *vkGetInstanceProcAddr)(VkInstance, const char*) = nullptr;
+    VkResult (VKAPI_PTR *vkEnumeratePhysicalDevices)(VkInstance, uint32_t*, VkPhysicalDevice*) = nullptr;
+    void (VKAPI_PTR *vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties*) = nullptr;
+    void (VKAPI_PTR *vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*) = nullptr;
+    void (VKAPI_PTR *vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t*, VkQueueFamilyProperties*) = nullptr;
+    VkResult (VKAPI_PTR *vkEnumerateDeviceExtensionProperties)(VkPhysicalDevice, const char*, uint32_t*, VkExtensionProperties*) = nullptr;
+    void (VKAPI_PTR *vkGetPhysicalDeviceProperties2)(VkPhysicalDevice, VkPhysicalDeviceProperties2*) = nullptr;
+    void (VKAPI_PTR *vkGetPhysicalDeviceMemoryProperties2)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2*) = nullptr;
+    VkResult (VKAPI_PTR *vkCreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo*, const void*, VkDevice*) = nullptr;
+    void (VKAPI_PTR *vkDestroyDevice)(VkDevice, const void*) = nullptr;
+    void (VKAPI_PTR *vkGetDeviceQueue)(VkDevice, uint32_t, uint32_t, VkQueue*) = nullptr;
+    VkResult (VKAPI_PTR *vkCreateBuffer)(VkDevice, const VkBufferCreateInfo*, const void*, VkBuffer*) = nullptr;
+    void (VKAPI_PTR *vkDestroyBuffer)(VkDevice, VkBuffer, const void*) = nullptr;
+    void (VKAPI_PTR *vkGetBufferMemoryRequirements)(VkDevice, VkBuffer, VkMemoryRequirements*) = nullptr;
+    VkResult (VKAPI_PTR *vkAllocateMemory)(VkDevice, const VkMemoryAllocateInfo*, const void*, VkDeviceMemory*) = nullptr;
+    void (VKAPI_PTR *vkFreeMemory)(VkDevice, VkDeviceMemory, const void*) = nullptr;
+    VkResult (VKAPI_PTR *vkBindBufferMemory)(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) = nullptr;
+    VkResult (VKAPI_PTR *vkMapMemory)(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, void**) = nullptr;
+    void (VKAPI_PTR *vkUnmapMemory)(VkDevice, VkDeviceMemory) = nullptr;
+    VkResult (VKAPI_PTR *vkCreateShaderModule)(VkDevice, const VkShaderModuleCreateInfo*, const void*, VkShaderModule*) = nullptr;
+    void (VKAPI_PTR *vkDestroyShaderModule)(VkDevice, VkShaderModule, const void*) = nullptr;
+    VkResult (VKAPI_PTR *vkCreateDescriptorSetLayout)(VkDevice, const VkDescriptorSetLayoutCreateInfo*, const void*, VkDescriptorSetLayout*) = nullptr;
+    void (VKAPI_PTR *vkDestroyDescriptorSetLayout)(VkDevice, VkDescriptorSetLayout, const void*) = nullptr;
+    VkResult (VKAPI_PTR *vkCreatePipelineLayout)(VkDevice, const VkPipelineLayoutCreateInfo*, const void*, VkPipelineLayout*) = nullptr;
+    void (VKAPI_PTR *vkDestroyPipelineLayout)(VkDevice, VkPipelineLayout, const void*) = nullptr;
+    VkResult (VKAPI_PTR *vkCreateComputePipelines)(VkDevice, void*, uint32_t, const VkComputePipelineCreateInfo*, const void*, VkPipeline*) = nullptr;
+    void (VKAPI_PTR *vkDestroyPipeline)(VkDevice, VkPipeline, const void*) = nullptr;
+    VkResult (VKAPI_PTR *vkCreateDescriptorPool)(VkDevice, const VkDescriptorPoolCreateInfo*, const void*, VkDescriptorPool*) = nullptr;
+    void (VKAPI_PTR *vkDestroyDescriptorPool)(VkDevice, VkDescriptorPool, const void*) = nullptr;
+    VkResult (VKAPI_PTR *vkAllocateDescriptorSets)(VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet*) = nullptr;
+    void (VKAPI_PTR *vkUpdateDescriptorSets)(VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t, const void*) = nullptr;
+    VkResult (VKAPI_PTR *vkCreateCommandPool)(VkDevice, const VkCommandPoolCreateInfo*, const void*, VkCommandPool*) = nullptr;
+    void (VKAPI_PTR *vkDestroyCommandPool)(VkDevice, VkCommandPool, const void*) = nullptr;
+    VkResult (VKAPI_PTR *vkAllocateCommandBuffers)(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer*) = nullptr;
+    VkResult (VKAPI_PTR *vkBeginCommandBuffer)(VkCommandBuffer, const VkCommandBufferBeginInfo*) = nullptr;
+    VkResult (VKAPI_PTR *vkEndCommandBuffer)(VkCommandBuffer) = nullptr;
+    void (VKAPI_PTR *vkCmdBindPipeline)(VkCommandBuffer, uint32_t, VkPipeline) = nullptr;
+    void (VKAPI_PTR *vkCmdBindDescriptorSets)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*) = nullptr;
+    void (VKAPI_PTR *vkCmdPushConstants)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void*) = nullptr;
+    void (VKAPI_PTR *vkCmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t) = nullptr;
+    void (VKAPI_PTR *vkCmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy*) = nullptr;
+    void (VKAPI_PTR *vkCmdFillBuffer)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t) = nullptr;
+    void (VKAPI_PTR *vkCmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const VkMemoryBarrier*, uint32_t, const void*, uint32_t, const void*) = nullptr;
+    void (VKAPI_PTR *vkCmdResetQueryPool)(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t) = nullptr;
+    void (VKAPI_PTR *vkCmdWriteTimestamp)(VkCommandBuffer, VkFlags, VkQueryPool, uint32_t) = nullptr;
+    VkResult (VKAPI_PTR *vkCreateQueryPool)(VkDevice, const VkQueryPoolCreateInfo*, const void*, VkQueryPool*) = nullptr;
+    void (VKAPI_PTR *vkDestroyQueryPool)(VkDevice, VkQueryPool, const void*) = nullptr;
+    VkResult (VKAPI_PTR *vkGetQueryPoolResults)(VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void*, VkDeviceSize, VkFlags) = nullptr;
+    VkResult (VKAPI_PTR *vkCreateFence)(VkDevice, const VkFenceCreateInfo*, const void*, VkFence*) = nullptr;
+    void (VKAPI_PTR *vkDestroyFence)(VkDevice, VkFence, const void*) = nullptr;
+    VkResult (VKAPI_PTR *vkWaitForFences)(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) = nullptr;
+    VkResult (VKAPI_PTR *vkResetFences)(VkDevice, uint32_t, const VkFence*) = nullptr;
+    VkResult (VKAPI_PTR *vkQueueSubmit)(VkQueue, uint32_t, const VkSubmitInfo*, VkFence) = nullptr;
+    VkResult (VKAPI_PTR *vkQueueWaitIdle)(VkQueue) = nullptr;
 
     template <typename Fn>
     void load(Fn& out, const char* sym) {
+#if defined(_WIN32)
+        FARPROC proc = GetProcAddress(lib, sym);
+        if (!proc) {
+            throw std::runtime_error(std::string("GetProcAddress failed for ") + sym);
+        }
+        out = reinterpret_cast<Fn>(proc);
+#else
         out = reinterpret_cast<Fn>(dlsym(lib, sym));
         if (!out) {
             throw std::runtime_error(std::string("dlsym failed for ") + sym);
         }
+#endif
     }
 
     void init_global() {
-        if (const char* env_lib = std::getenv("SANDRUNE_VULKAN_LIB"); env_lib && env_lib[0] != '\0') {
-            lib = dlopen(env_lib, RTLD_NOW | RTLD_LOCAL);
+        const std::string env_lib = safe_getenv("SANDRUNE_VULKAN_LIB");
+#if defined(_WIN32)
+        if (!env_lib.empty()) {
+            lib = LoadLibraryA(env_lib.c_str());
+            if (!lib) {
+                const DWORD err = GetLastError();
+                throw std::runtime_error(
+                    std::string("LoadLibraryA SANDRUNE_VULKAN_LIB='") + env_lib +
+                    "' failed (Win32 error " + std::to_string(err) + ")");
+            }
+        } else {
+            std::vector<std::string> candidates;
+            candidates.emplace_back("vulkan-1.dll");
+            const std::string sdk = safe_getenv("VULKAN_SDK");
+            if (!sdk.empty()) {
+                candidates.emplace_back(sdk + "\\Bin\\vulkan-1.dll");
+            }
+            DWORD last_err = 0;
+            for (const std::string& name : candidates) {
+                lib = LoadLibraryA(name.c_str());
+                if (lib) {
+                    break;
+                }
+                last_err = GetLastError();
+            }
+            if (!lib) {
+                throw std::runtime_error(
+                    std::string("LoadLibraryA Vulkan loader failed (Win32 error ") + std::to_string(last_err) + ")");
+            }
+        }
+#else
+        if (!env_lib.empty()) {
+            lib = dlopen(env_lib.c_str(), RTLD_NOW | RTLD_LOCAL);
             if (!lib) {
                 const char* err = dlerror();
                 throw std::runtime_error(
@@ -497,9 +580,10 @@ struct VkApi {
             }
         } else {
             std::vector<std::string> candidates;
-            if (const char* sdk = std::getenv("VULKAN_SDK"); sdk && sdk[0] != '\0') {
-                candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.1.dylib");
-                candidates.emplace_back(std::string(sdk) + "/lib/libvulkan.so.1");
+            const std::string sdk = safe_getenv("VULKAN_SDK");
+            if (!sdk.empty()) {
+                candidates.emplace_back(sdk + "/lib/libvulkan.1.dylib");
+                candidates.emplace_back(sdk + "/lib/libvulkan.so.1");
             }
             for (const char* name : {
                      "libvulkan.so.1",
@@ -529,6 +613,7 @@ struct VkApi {
                 throw std::runtime_error(std::string("dlopen Vulkan loader failed: ") + last_err);
             }
         }
+#endif
         load(vkCreateInstance, "vkCreateInstance");
         load(vkDestroyInstance, "vkDestroyInstance");
         load(vkEnumerateInstanceExtensionProperties, "vkEnumerateInstanceExtensionProperties");

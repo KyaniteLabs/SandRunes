@@ -18,7 +18,7 @@ Supports `--once` for non-interactive headless / CI snapshots without a TTY.
 from __future__ import annotations
 
 import argparse
-import curses
+import ctypes
 import glob
 import os
 import re
@@ -28,6 +28,13 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+try:
+    import curses
+    HAS_CURSES = True
+except ImportError:
+    curses = None  # type: ignore[assignment]
+    HAS_CURSES = False
 
 SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 
@@ -139,6 +146,12 @@ class Snapshot:
     sandrune_cli: Path | None
 
 
+def _exe_name(binary: str) -> str:
+    if sys.platform == "win32" and not binary.lower().endswith(".exe"):
+        return f"{binary}.exe"
+    return binary
+
+
 def read_text(path: str | Path) -> str:
     try:
         return Path(path).read_text(encoding="utf-8", errors="replace").strip()
@@ -148,15 +161,16 @@ def read_text(path: str | Path) -> str:
 
 def find_sandrune_cli() -> Path | None:
     script_dir = Path(__file__).resolve().parent
-    for name in ("sandrune", "sandrunes"):
+    names = ("sandrune.exe", "sandrunes.exe", "sandrune", "sandrunes") if sys.platform == "win32" else ("sandrune", "sandrunes")
+    for name in names:
         sibling = script_dir / name
         if sibling.is_file() and os.access(sibling, os.X_OK):
             return sibling
-    for name in ("sandrune", "sandrunes"):
+    for name in names:
         which = shutil.which(name)
         if which:
             return Path(which)
-    for name in ("sandrune", "sandrunes"):
+    for name in names:
         local = Path.home() / ".local/bin" / name
         if local.is_file() and os.access(local, os.X_OK):
             return local
@@ -168,6 +182,10 @@ def default_coopmat_icd_candidates() -> list[Path]:
     env_icd = os.environ.get("SANDRUNE_COOPMAT_ICD", "").strip()
     if env_icd:
         candidates.append(Path(env_icd).expanduser())
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            candidates.append(Path(local_app) / "sandrune/models")
     xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
     data_base = Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local/share")
     candidates.extend([
@@ -193,7 +211,47 @@ def detect_coopmat_icd() -> Path | None:
     return None
 
 
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+def _win32_mem_info() -> MemInfo:
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return MemInfo()
+    try:
+        stat = _MEMORYSTATUSEX()
+        stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if not windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            return MemInfo()
+        gib = 1024.0 ** 3
+        total = float(stat.ullTotalPhys) / gib
+        avail = float(stat.ullAvailPhys) / gib
+        swap_tot = max(0.0, float(stat.ullTotalPageFile) - float(stat.ullTotalPhys)) / gib
+        swap_free = max(0.0, float(stat.ullAvailPageFile) - float(stat.ullAvailPhys)) / gib
+        return MemInfo(
+            total_gib=total,
+            available_gib=avail,
+            swap_total_gib=swap_tot,
+            swap_free_gib=swap_free,
+        )
+    except (OSError, AttributeError, ValueError, TypeError):
+        return MemInfo()
+
+
 def get_mem_info() -> MemInfo:
+    if sys.platform == "win32":
+        return _win32_mem_info()
     vals: dict[str, float] = {}
     meminfo = read_text("/proc/meminfo")
     if meminfo:
@@ -308,10 +366,11 @@ def get_thermal_info() -> ThermalInfo:
             if _is_ascii_uint(pn) and int(pn) > 0:
                 info.system_w = int(pn) / 1e6
                 break
-    if info.heatpipe_w is None and shutil.which("nvidia-smi"):
+    nv_smi = shutil.which(_exe_name("nvidia-smi"))
+    if info.heatpipe_w is None and nv_smi:
         try:
             nv = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits"],
+                [nv_smi, "--query-gpu=power.draw", "--format=csv,noheader,nounits"],
                 stderr=subprocess.DEVNULL, text=True, timeout=2,
             ).strip().splitlines()
             if nv:
@@ -356,10 +415,17 @@ def get_vulkan_info() -> VulkanInfo:
         vk.coopmat_status = "READY" if icd is not None else "OFF"
         return vk
 
-    if shutil.which("vulkaninfo"):
+    vkinfo_bin = shutil.which(_exe_name("vulkaninfo"))
+    if not vkinfo_bin and sys.platform == "win32":
+        vk_sdk = os.environ.get("VULKAN_SDK", "").strip()
+        if vk_sdk:
+            cand_vkinfo = Path(vk_sdk) / "Bin" / "vulkaninfo.exe"
+            if cand_vkinfo.is_file():
+                vkinfo_bin = str(cand_vkinfo)
+    if vkinfo_bin:
         try:
             proc = subprocess.run(
-                ["vulkaninfo"],
+                [vkinfo_bin],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -390,28 +456,41 @@ def get_vulkan_info() -> VulkanInfo:
     else:
         vk.error = "vulkaninfo not found in PATH"
 
-    # Fallback to llama-bench --list-devices when vulkaninfo is unavailable (e.g. hybrid Linux/macOS)
+    # Fallback to llama-bench --list-devices when vulkaninfo is unavailable (e.g. hybrid Linux/macOS/Windows)
     if vk.device == "unknown":
         cli_path = find_sandrune_cli()
         env_bin = os.environ.get("SANDRUNE_BIN_DIR", "").strip()
+        lb_name = _exe_name("llama-bench")
         cand_bins: list[Path] = []
         if env_bin:
-            cand_bins.append(Path(env_bin).expanduser() / "llama-bench")
+            cand_bins.append(Path(env_bin).expanduser() / lb_name)
         if cli_path is not None:
             resolved_cli = cli_path.resolve()
             if len(resolved_cli.parents) >= 3:
-                cand_bins.append(resolved_cli.parents[2] / "build-sandrune/bin/llama-bench")
-        cand_bins.extend([Path.cwd() / "build-sandrune/bin/llama-bench", Path("/opt/sandrune/bin/llama-bench")])
+                cand_bins.append(resolved_cli.parents[2] / "build-sandrune/bin" / lb_name)
+                if sys.platform == "win32":
+                    cand_bins.append(resolved_cli.parents[2] / "build-sandrune/bin/Release" / lb_name)
+        cand_bins.extend([Path.cwd() / "build-sandrune/bin" / lb_name, Path("/opt/sandrune/bin") / lb_name])
+        if sys.platform == "win32":
+            cand_bins.append(Path.cwd() / "build-sandrune/bin/Release" / lb_name)
         for lb in cand_bins:
             if lb.is_file() and os.access(lb, os.X_OK):
                 try:
                     env_lb = os.environ.copy()
-                    ld_parts = [str(lb.parent)]
-                    if (lb.parent.parent / "lib").is_dir():
-                        ld_parts.append(str(lb.parent.parent / "lib"))
-                    if env_lb.get("LD_LIBRARY_PATH"):
-                        ld_parts.append(env_lb["LD_LIBRARY_PATH"])
-                    env_lb["LD_LIBRARY_PATH"] = ":".join(ld_parts)
+                    if sys.platform == "win32":
+                        p_parts = [str(lb.parent)]
+                        if (lb.parent.parent / "lib").is_dir():
+                            p_parts.append(str(lb.parent.parent / "lib"))
+                        if env_lb.get("PATH"):
+                            p_parts.append(env_lb["PATH"])
+                        env_lb["PATH"] = ";".join(p_parts)
+                    else:
+                        ld_parts = [str(lb.parent)]
+                        if (lb.parent.parent / "lib").is_dir():
+                            ld_parts.append(str(lb.parent.parent / "lib"))
+                        if env_lb.get("LD_LIBRARY_PATH"):
+                            ld_parts.append(env_lb["LD_LIBRARY_PATH"])
+                        env_lb["LD_LIBRARY_PATH"] = ":".join(ld_parts)
                     p = subprocess.run([str(lb), "--list-devices"], env=env_lb, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8)
                     comb = (p.stdout or "") + "\n" + (p.stderr or "")
                     devs = re.findall(r"^\s*(Vulkan\d+|MTL\d+):\s*(.+?)\s*\((\d+)\s*MiB,", comb, flags=re.MULTILINE)
@@ -504,6 +583,10 @@ def resolve_model_dirs(explicit_dir: str | None) -> list[Path]:
             if item.strip():
                 candidates.append(Path(item.strip()).expanduser())
 
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            candidates.append(Path(local_app) / "sandrune/models")
     xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
     data_base = Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local/share")
     xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
@@ -632,8 +715,11 @@ def run_sandrune_subcmd(cli: Path | None, subcmd: list[str], timeout_s: int = 15
             + "`."
         )
     try:
+        cmd_argv = [str(cli), *subcmd]
+        if sys.platform == "win32" and cli.suffix.lower() not in (".exe", ".bat", ".cmd"):
+            cmd_argv = [sys.executable, str(cli), *subcmd]
         proc = subprocess.run(
-            [str(cli), *subcmd],
+            cmd_argv,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1196,10 +1282,16 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --interval must be > 0", file=sys.stderr)
         return 2
 
-    if args.once or not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if args.once or not HAS_CURSES or not (sys.stdin.isatty() and sys.stdout.isatty()):
         snap = collect_snapshot(args.models_dir, cached_vulkan=None)
         use_color = (not args.no_color) and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
         print(render_once(snap, use_color=use_color))
+        if not HAS_CURSES and not args.once and sys.stdin.isatty() and sys.stdout.isatty():
+            print(
+                "\nNOTE: Python 'curses' is unavailable on this platform; printed static snapshot. "
+                "Install 'windows-curses' for interactive TUI mode.",
+                file=sys.stderr,
+            )
         return 0
 
     try:
