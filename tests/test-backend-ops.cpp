@@ -1697,14 +1697,20 @@ struct test_case {
         ggml_context_ptr ctx_weights(use_weights ? ggml_init(params) : nullptr);
         GGML_ASSERT(!use_weights || ctx_weights);
 
+        const bool whole_graph = run_whole_graph();
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
+        this->gf = whole_graph ? gf : nullptr;
+
         ggml_tensor * out             = build_graph(ctx.get(), ctx_weights.get());
         current_op_name               = op_desc(out);
         if (!matches_filter(out, op_names_filter)) {
+            this->gf = nullptr;
             //printf("  %s: skipping\n", op_desc(out).c_str());
             return true;
         }
 
         if (!ggml_backend_supports_op(backend, out)) {
+            this->gf = nullptr;
             // Create test result for unsupported performance test
             test_result result(ggml_backend_name(backend), current_op_name, vars(), "perf", false, false,
                                "not supported");
@@ -1718,6 +1724,7 @@ struct test_case {
         if (ctx_weights) {
             buf_weights.reset(ggml_backend_alloc_ctx_tensors(ctx_weights.get(), backend));
             if (buf_weights == NULL) {
+                this->gf = nullptr;
                 printf("failed to allocate weight tensors\n");
                 return false;
             }
@@ -1728,6 +1735,7 @@ struct test_case {
         ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend)); // smart ptr
 
         if (buf == NULL) {
+            this->gf = nullptr;
             printf("failed to allocate tensors\n");
             return false;
         }
@@ -1739,12 +1747,15 @@ struct test_case {
         }
 
         // build graph
-        ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
         ggml_build_forward_expand(gf, out);
+        if (whole_graph) {
+            ggml_backend_graph_optimize(backend, gf);
+        }
 
         // warmup run
         ggml_status status = ggml_backend_graph_compute(backend, gf);
         if (status != GGML_STATUS_SUCCESS) {
+            this->gf = nullptr;
             fprintf(stderr, "%s: ggml_backend_graph_compute failed. status=%s \n", __func__, ggml_status_to_string(status));
             return false;
         }
@@ -1752,7 +1763,10 @@ struct test_case {
         // determine number of runs
         int n_runs;
         bool is_cpu = ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
-        if (op_flops(out) > 0) {
+        if (whole_graph) {
+            // Benchmark the complete optimized graph end-to-end (including fusions & all dispatches).
+            n_runs = 1;
+        } else if (op_flops(out) > 0) {
             // based on flops
             const uint64_t GFLOP = 1000 * 1000 * 1000;
             const uint64_t target_flops_cpu =   8ULL * GFLOP;
@@ -1768,7 +1782,7 @@ struct test_case {
             n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - ggml_graph_n_nodes(gf), target_size / op_size(out)) + 1;
         }
 
-        // duplicate the op
+        // duplicate the op (single-op perf mode only)
         for (int i = 1; i < n_runs; i++) {
             ggml_graph_add_node(gf, out);
         }
@@ -1827,6 +1841,7 @@ struct test_case {
             output_printer->print_test_result(result);
         }
 
+        this->gf = nullptr;
         return true;
     }
 

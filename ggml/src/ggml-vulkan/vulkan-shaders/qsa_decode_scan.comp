@@ -1,39 +1,43 @@
 #version 450
 
 #extension GL_EXT_control_flow_attributes : require
+#if !BY_DESC
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
 #if USE_SUBGROUP_CLUSTERED
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_clustered : enable
 #endif
 
-// Fused QSA decode scan over quantized pooled keys (width = 128, n_heads = 4, n_tokens in 1..4).
-// Uses 16-bit storage addressing (k_row_stride & k_off in uint16 units = bytes / 2)
-// so any 2-byte aligned view offset (such as pooled keys at +72 B) works safely on every GPU.
-// Eliminates materializing [128, n_pool] F32 via GET_ROWS before LIGHTNING_INDEXER:
-//   Q4_0 reads 72 B/pool once across all 4 heads & 1..4 queries (13.5x less memory traffic).
+// Fused QSA decode scan v2 over quantized pooled keys (width = 128, n_heads = 4, n_tokens in 1..4).
+// Physics optimizations:
+//   1. Workgroup-cooperative Q + W staging into shared vec4 sh_q[512] (8 KiB): 32 pools share one Q load.
+//   2. Coalesced 32-bit uint storage loads for K (Q4_0 = 5 u32/blk, Q8_0 = 9 u32/blk, F16 = 16 u32/lane)
+//      using 4-byte addressing (72/136/256 B rows and view offsets are always 4-byte aligned).
+//   3. Single-pass K decode before the (t, h) loop (bit-exact unpackUnorm4x8 for Q4_0), so the inner
+//      scoring loop is pure 1-cycle TG-SRAM vec4 dot products across all 4 heads and 1..4 queries.
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Parameters {
     uint pools;
     uint n_tokens;
     uint k_cells;
-    uint k_row_stride;  // in uint16 units (bytes / 2)
+    uint k_row_stride;  // in uint32 units (bytes / 4)
     uint q_head_stride; // in floats
     uint q_tok_stride;  // in floats
     uint q_off;         // in floats
-    uint k_off;         // in uint16 units (bytes / 2)
+    uint k_off;         // in uint32 units (bytes / 4)
     uint w_off;         // in floats
     uint m_off;         // MaskBuf (uint16 elems) or DescBuf (int32 elems)
     uint ids_off;       // IdsBuf (int32 elems), unused when BY_DESC == 1
     uint dst_off;       // in floats
 };
 
-layout(binding = 0, std430) readonly buffer QBuf { float    data_q[]; };
-layout(binding = 1, std430) readonly buffer KBuf { uint16_t data_k[]; };
-layout(binding = 2, std430) readonly buffer WBuf { float    data_w[]; };
+layout(binding = 0, std430) readonly buffer QBuf { float data_q[]; };
+layout(binding = 1, std430) readonly buffer KBuf { uint  data_k[]; };
+layout(binding = 2, std430) readonly buffer WBuf { float data_w[]; };
 #if BY_DESC
 layout(binding = 3, std430) readonly buffer DescBuf { int      data_desc[]; };
 #else
@@ -42,8 +46,13 @@ layout(binding = 3, std430) readonly buffer MaskBuf { uint16_t data_m[];    };
 layout(binding = 4, std430) readonly  buffer IdsBuf { int   data_ids[]; };
 layout(binding = 5, std430) writeonly buffer DstBuf { float data_dst[]; };
 
+shared vec4  sh_q[4 * 4 * 32]; // [n_tokens <= 4][n_heads = 4][32 vec4 = 128 floats] = 8 KiB
+shared float sh_w[16];         // [n_tokens <= 4][n_heads = 4]
+#if BY_DESC
+shared uint  sh_vis[4];
+#endif
 #if !USE_SUBGROUP_CLUSTERED
-shared float sh_dot[64];
+shared float sh_dot[128];
 #endif
 
 float reduce4(float v, uint tid) {
@@ -62,22 +71,39 @@ float reduce4(float v, uint tid) {
 void main() {
     const uint tid  = gl_LocalInvocationID.x;
     const uint lane = tid & 3u;
-    const uint p    = gl_WorkGroupID.x * 16u + (tid >> 2u);
-    const bool in_range = p < pools;
+    const uint p    = gl_WorkGroupID.x * 32u + (tid >> 2u);
 
+    // Stage Q, W (and visibility counts when BY_DESC == 1) once per 32-pool workgroup.
+    const uint total_q_v4 = n_tokens * 128u; // n_tokens * 4 heads * 32 vec4
+    for (uint idx = tid; idx < total_q_v4; idx += 128u) {
+        const uint t   = idx >> 7u;
+        const uint rem = idx & 127u;
+        const uint h   = rem >> 5u;
+        const uint v4  = rem & 31u;
+        const uint qb  = q_off + t * q_tok_stride + h * q_head_stride + (v4 << 2u);
+        sh_q[idx] = vec4(data_q[qb + 0u], data_q[qb + 1u], data_q[qb + 2u], data_q[qb + 3u]);
+    }
+    if (tid < n_tokens * 4u) {
+        sh_w[tid] = data_w[w_off + tid];
+    }
+#if BY_DESC
+    if (tid < n_tokens) {
+        sh_vis[tid] = uint(data_desc[m_off + 135u + tid]);
+    }
+#endif
+    barrier();
+
+    const bool in_range = p < pools;
     bool visible = in_range;
 #if BY_DESC
     if (in_range) {
         visible = false;
         for (uint t = 0u; t < n_tokens; ++t) {
-            if (p < uint(data_desc[m_off + 135u + t])) {
+            if (p < sh_vis[t]) {
                 visible = true;
             }
         }
     }
-#endif
-
-#if BY_DESC
     if (in_range && !visible && lane == 0u) {
         const float ninf = uintBitsToFloat(0xFF800000u);
         for (uint t = 0u; t < n_tokens; ++t) {
@@ -105,85 +131,113 @@ void main() {
 #endif
     }
 
-    // Load this lane's 32-element block of K[cell] once into registers.
-#if defined(DATA_A_Q4_0)
-    float d_k = 0.0;
-    uint16_t qs_k[8];
-    if (visible) {
-        const uint blk = k_off + cell * k_row_stride + lane * 9u;
-        d_k = unpackHalf2x16(uint(data_k[blk])).x;
-        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-            qs_k[j] = data_k[blk + 1u + j];
-        }
-    }
-#elif defined(DATA_A_Q8_0)
-    float d_k = 0.0;
-    uint16_t qs_k[16];
-    if (visible) {
-        const uint blk = k_off + cell * k_row_stride + lane * 17u;
-        d_k = unpackHalf2x16(uint(data_k[blk])).x;
-        [[unroll]] for (uint j = 0u; j < 16u; ++j) {
-            qs_k[j] = data_k[blk + 1u + j];
-        }
-    }
-#elif defined(DATA_A_F16)
-    float kv[32];
-    if (visible) {
-        const uint base_k = k_off + cell * k_row_stride + lane * 32u;
-        [[unroll]] for (uint j = 0u; j < 32u; ++j) {
-            kv[j] = unpackHalf2x16(uint(data_k[base_k + j])).x;
-        }
-    }
-#endif
+    // Load and decode this lane's 32-element block of K[cell] ONCE into 8 vec4 registers.
+    vec4 k0 = vec4(0.0);
+    vec4 k1 = vec4(0.0);
+    vec4 k2 = vec4(0.0);
+    vec4 k3 = vec4(0.0);
+    vec4 k4 = vec4(0.0);
+    vec4 k5 = vec4(0.0);
+    vec4 k6 = vec4(0.0);
+    vec4 k7 = vec4(0.0);
+    float d_k = 1.0;
 
+    if (visible) {
+        const uint row_u32 = k_off + cell * k_row_stride;
+#if defined(DATA_A_Q4_0)
+        // 2 blocks = 36 B = 9 uint32. Even lane at +0, odd lane at +4 (scale in high 16 bits of +4).
+        const uint pair_base = row_u32 + (lane >> 1u) * 9u;
+        uint q0, q1, q2, q3;
+        if ((lane & 1u) == 0u) {
+            const uint w0 = data_k[pair_base + 0u];
+            const uint w1 = data_k[pair_base + 1u];
+            const uint w2 = data_k[pair_base + 2u];
+            const uint w3 = data_k[pair_base + 3u];
+            const uint w4 = data_k[pair_base + 4u];
+            d_k = unpackHalf2x16(w0).x;
+            q0 = (w0 >> 16u) | (w1 << 16u);
+            q1 = (w1 >> 16u) | (w2 << 16u);
+            q2 = (w2 >> 16u) | (w3 << 16u);
+            q3 = (w3 >> 16u) | (w4 << 16u);
+        } else {
+            const uint w4 = data_k[pair_base + 4u];
+            d_k = unpackHalf2x16(w4).y;
+            q0 = data_k[pair_base + 5u];
+            q1 = data_k[pair_base + 6u];
+            q2 = data_k[pair_base + 7u];
+            q3 = data_k[pair_base + 8u];
+        }
+        const vec4 c255 = vec4(255.0);
+        const vec4 cm8  = vec4(-8.0);
+        k0 = fma(unpackUnorm4x8(q0 & 0x0F0F0F0Fu), c255, cm8);
+        k1 = fma(unpackUnorm4x8(q1 & 0x0F0F0F0Fu), c255, cm8);
+        k2 = fma(unpackUnorm4x8(q2 & 0x0F0F0F0Fu), c255, cm8);
+        k3 = fma(unpackUnorm4x8(q3 & 0x0F0F0F0Fu), c255, cm8);
+        k4 = fma(unpackUnorm4x8((q0 >> 4u) & 0x0F0F0F0Fu), c255, cm8);
+        k5 = fma(unpackUnorm4x8((q1 >> 4u) & 0x0F0F0F0Fu), c255, cm8);
+        k6 = fma(unpackUnorm4x8((q2 >> 4u) & 0x0F0F0F0Fu), c255, cm8);
+        k7 = fma(unpackUnorm4x8((q3 >> 4u) & 0x0F0F0F0Fu), c255, cm8);
+#elif defined(DATA_A_Q8_0)
+        // 2 blocks = 68 B = 17 uint32. Even lane at +0, odd lane at +8 (scale in high 16 bits of +8).
+        const uint pair_base = row_u32 + (lane >> 1u) * 17u;
+        uint q[8];
+        if ((lane & 1u) == 0u) {
+            uint prev = data_k[pair_base + 0u];
+            d_k = unpackHalf2x16(prev).x;
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                const uint cur = data_k[pair_base + 1u + j];
+                q[j] = (prev >> 16u) | (cur << 16u);
+                prev = cur;
+            }
+        } else {
+            d_k = unpackHalf2x16(data_k[pair_base + 8u]).y;
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                q[j] = data_k[pair_base + 9u + j];
+            }
+        }
+        k0 = vec4(bitfieldExtract(int(q[0]), 0, 8), bitfieldExtract(int(q[0]), 8, 8), bitfieldExtract(int(q[0]), 16, 8), bitfieldExtract(int(q[0]), 24, 8));
+        k1 = vec4(bitfieldExtract(int(q[1]), 0, 8), bitfieldExtract(int(q[1]), 8, 8), bitfieldExtract(int(q[1]), 16, 8), bitfieldExtract(int(q[1]), 24, 8));
+        k2 = vec4(bitfieldExtract(int(q[2]), 0, 8), bitfieldExtract(int(q[2]), 8, 8), bitfieldExtract(int(q[2]), 16, 8), bitfieldExtract(int(q[2]), 24, 8));
+        k3 = vec4(bitfieldExtract(int(q[3]), 0, 8), bitfieldExtract(int(q[3]), 8, 8), bitfieldExtract(int(q[3]), 16, 8), bitfieldExtract(int(q[3]), 24, 8));
+        k4 = vec4(bitfieldExtract(int(q[4]), 0, 8), bitfieldExtract(int(q[4]), 8, 8), bitfieldExtract(int(q[4]), 16, 8), bitfieldExtract(int(q[4]), 24, 8));
+        k5 = vec4(bitfieldExtract(int(q[5]), 0, 8), bitfieldExtract(int(q[5]), 8, 8), bitfieldExtract(int(q[5]), 16, 8), bitfieldExtract(int(q[5]), 24, 8));
+        k6 = vec4(bitfieldExtract(int(q[6]), 0, 8), bitfieldExtract(int(q[6]), 8, 8), bitfieldExtract(int(q[6]), 16, 8), bitfieldExtract(int(q[6]), 24, 8));
+        k7 = vec4(bitfieldExtract(int(q[7]), 0, 8), bitfieldExtract(int(q[7]), 8, 8), bitfieldExtract(int(q[7]), 16, 8), bitfieldExtract(int(q[7]), 24, 8));
+#elif defined(DATA_A_F16)
+        const uint base_k = row_u32 + lane * 16u;
+        k0 = vec4(unpackHalf2x16(data_k[base_k +  0u]), unpackHalf2x16(data_k[base_k +  1u]));
+        k1 = vec4(unpackHalf2x16(data_k[base_k +  2u]), unpackHalf2x16(data_k[base_k +  3u]));
+        k2 = vec4(unpackHalf2x16(data_k[base_k +  4u]), unpackHalf2x16(data_k[base_k +  5u]));
+        k3 = vec4(unpackHalf2x16(data_k[base_k +  6u]), unpackHalf2x16(data_k[base_k +  7u]));
+        k4 = vec4(unpackHalf2x16(data_k[base_k +  8u]), unpackHalf2x16(data_k[base_k +  9u]));
+        k5 = vec4(unpackHalf2x16(data_k[base_k + 10u]), unpackHalf2x16(data_k[base_k + 11u]));
+        k6 = vec4(unpackHalf2x16(data_k[base_k + 12u]), unpackHalf2x16(data_k[base_k + 13u]));
+        k7 = vec4(unpackHalf2x16(data_k[base_k + 14u]), unpackHalf2x16(data_k[base_k + 15u]));
+#endif
+    }
+
+    const uint lane_q_off = lane * 8u;
     for (uint t = 0u; t < n_tokens; ++t) {
         float score = 0.0;
         [[unroll]] for (uint h = 0u; h < 4u; ++h) {
             float dot_blk = 0.0;
             if (visible) {
-                const uint q_base = q_off + t * q_tok_stride + h * q_head_stride + lane * 32u;
-#if defined(DATA_A_Q4_0)
-                float acc = 0.0;
-                [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-                    const uint w = uint(qs_k[j]);
-                    const float q_lo0 = data_q[q_base + 2u * j];
-                    const float q_lo1 = data_q[q_base + 2u * j + 1u];
-                    const float q_hi0 = data_q[q_base + 16u + 2u * j];
-                    const float q_hi1 = data_q[q_base + 16u + 2u * j + 1u];
-                    acc = fma(q_lo0, float(int(w & 0xFu) - 8), acc);
-                    acc = fma(q_lo1, float(int((w >> 8u) & 0xFu) - 8), acc);
-                    acc = fma(q_hi0, float(int((w >> 4u) & 0xFu) - 8), acc);
-                    acc = fma(q_hi1, float(int((w >> 12u) & 0xFu) - 8), acc);
-                }
+                const uint qb = ((t * 4u + h) << 5u) + lane_q_off;
+                float acc = dot(sh_q[qb + 0u], k0) + dot(sh_q[qb + 1u], k1)
+                          + dot(sh_q[qb + 2u], k2) + dot(sh_q[qb + 3u], k3)
+                          + dot(sh_q[qb + 4u], k4) + dot(sh_q[qb + 5u], k5)
+                          + dot(sh_q[qb + 6u], k6) + dot(sh_q[qb + 7u], k7);
                 dot_blk = acc * d_k;
-#elif defined(DATA_A_Q8_0)
-                float acc = 0.0;
-                [[unroll]] for (uint j = 0u; j < 16u; ++j) {
-                    const uint w = uint(qs_k[j]);
-                    const int s0 = (int(w & 0xFFu) << 24) >> 24;
-                    const int s1 = (int(w >> 8u) << 24) >> 24;
-                    acc = fma(data_q[q_base + 2u * j],      float(s0), acc);
-                    acc = fma(data_q[q_base + 2u * j + 1u], float(s1), acc);
-                }
-                dot_blk = acc * d_k;
-#elif defined(DATA_A_F16)
-                float acc = 0.0;
-                [[unroll]] for (uint j = 0u; j < 32u; ++j) {
-                    acc = fma(data_q[q_base + j], kv[j], acc);
-                }
-                dot_blk = acc;
-#endif
             }
-
             const float sum = reduce4(dot_blk, tid);
             if (visible && lane == 0u) {
-                score += max(sum, 0.0) * data_w[w_off + 4u * t + h];
+                score += max(sum, 0.0) * sh_w[t * 4u + h];
             }
         }
 
         if (visible && lane == 0u) {
 #if BY_DESC
-            const float m_val = (p < uint(data_desc[m_off + 135u + t])) ? 0.0 : uintBitsToFloat(0xFF800000u);
+            const float m_val = (p < sh_vis[t]) ? 0.0 : uintBitsToFloat(0xFF800000u);
 #else
             const float m_val = unpackHalf2x16(uint(data_m[m_off + t * pools + p])).x;
 #endif

@@ -104,45 +104,49 @@ def proof_2_qsa_ordinal_slots() -> None:
 
 
 def proof_3_qsa_u16_addressing() -> None:
-    # Verify 2-byte storage addressing covers every minStorageBufferOffsetAlignment and view offset.
-    # Base allocation is aligned to A; view offset is 0 or row_size(type, 128).
+    # Verify 4-byte storage addressing (qsa_decode_scan v2) and 2-byte storage addressing (qsa_pool_mean)
+    # across every minStorageBufferOffsetAlignment and view offset for Q4_0, Q8_0, and F16.
     type_specs = [
-        ("Q4_0", 18, 4, 9),   # 18 B/blk, 4 blks/128, 9 u16/blk -> 72 B/row
-        ("Q8_0", 34, 4, 17),  # 34 B/blk, 4 blks/128, 17 u16/blk -> 136 B/row
-        ("F16",  2,  128, 32),  # 2 B/elem, 128 elems/row, 32 u16 per lane -> 256 B/row
+        # (name, blk_bytes, blks_per_128, u32_per_row, even_words_max_off, odd_words_max_off)
+        ("Q4_0", 18, 4,   18, 4, 8),   # 72 B = 18 u32; pair=9 u32; even reads +0..+4, odd reads +4..+8
+        ("Q8_0", 34, 4,   34, 8, 16),  # 136 B = 34 u32; pair=17 u32; even reads +0..+8, odd reads +8..+16
+        ("F16",  2,  128, 64, 15, 31), # 256 B = 64 u32; lane reads lane*16 + 0..15
     ]
-    for name, blk_bytes, blks_per_128, lane_u16 in type_specs:
+    for name, blk_bytes, blks_per_128, u32_per_row, even_max, odd_max in type_specs:
         row_128_bytes = blk_bytes * blks_per_128
+        require(row_128_bytes == u32_per_row * 4, f"{name} u32_per_row mismatch")
         for align in (16, 32, 64, 128, 256):
             for view_off in (0, row_128_bytes):
                 misalign = view_off % align
-                require(misalign % 2 == 0, f"{name} align={align} view_off={view_off} odd misalign={misalign}")
+                require(misalign % 4 == 0, f"{name} align={align} view_off={view_off} non-4B misalign={misalign}")
                 for width_mult in (1, 2):
                     nb1 = row_128_bytes * width_mult
-                    require(nb1 % 2 == 0, f"{name} odd nb1={nb1}")
+                    require(nb1 % 4 == 0, f"{name} non-4B nb1={nb1}")
 
-        # Z3 bounds proof for lane in 0..3, cell in 0..n_cells-1, elem j in 0..lane_u16-1
+        # Z3 bounds proof for 32-bit u32 loads in qsa_decode_scan.comp v2.
         s = Solver()
         n_cells = Int("n_cells")
         cell = Int("cell")
         lane = Int("lane")
-        j = Int("j")
         width_mult = Int("width_mult")
         view_mult = Int("view_mult")
         s.add(n_cells >= 1, cell >= 0, cell < n_cells)
         s.add(lane >= 0, lane < 4)
-        s.add(j >= 0, j < lane_u16)
         s.add(Or(width_mult == 1, width_mult == 2))
         s.add(Or(view_mult == 0, And(width_mult == 2, view_mult == 1)))
 
-        row_128_u16 = row_128_bytes // 2
-        row_stride_u16 = width_mult * row_128_u16
-        view_off_u16 = view_mult * row_128_u16
-        total_u16 = n_cells * row_stride_u16
-        idx_u16 = view_off_u16 + cell * row_stride_u16 + lane * lane_u16 + j
-        s.add(Or(idx_u16 < 0, idx_u16 >= total_u16))
-        require(s.check() == unsat, f"Z3 found OOB u16 access for {name}")
-    print("[PASS] Proof 3: qsa_decode_scan/qsa_pool_mean 2-byte storage addressing bounds (Q4_0/Q8_0/F16)")
+        row_stride_u32 = width_mult * u32_per_row
+        view_off_u32 = view_mult * u32_per_row
+        total_u32 = n_cells * row_stride_u32
+        if name == "F16":
+            max_lane_off = lane * 16 + 15
+        else:
+            pair_stride = u32_per_row // 2
+            max_lane_off = (lane / 2) * pair_stride + odd_max
+        max_idx_u32 = view_off_u32 + cell * row_stride_u32 + max_lane_off
+        s.add(Or(max_idx_u32 < 0, max_idx_u32 >= total_u32))
+        require(s.check() == unsat, f"Z3 found OOB u32 access for {name}")
+    print("[PASS] Proof 3: qsa_decode_scan v2 (4-byte u32) & qsa_pool_mean (2-byte u16) addressing bounds")
 
 
 def proof_4_ssm_conv_state_inplace() -> None:

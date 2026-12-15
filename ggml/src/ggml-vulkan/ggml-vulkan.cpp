@@ -11812,24 +11812,24 @@ void ggml_vk_qsa_decode_scan(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
 
     const size_t k_mis = get_misalign_bytes(ctx, k);
-    GGML_ASSERT((k_mis & 1u) == 0 && (k->nb[1] & 1u) == 0);
+    GGML_ASSERT((k_mis & 3u) == 0 && (k->nb[1] & 3u) == 0);
 
     const uint32_t pools = (uint32_t) dst->ne[0];
     vk_op_qsa_decode_scan_push_constants pc = {
         pools,
         (uint32_t) dst->ne[1],
         (uint32_t) k->ne[1],
-        (uint32_t) (k->nb[1] / 2u),
+        (uint32_t) (k->nb[1] / 4u),
         (uint32_t) (q->nb[1] / sizeof(float)),
         (uint32_t) (q->nb[2] / sizeof(float)),
         (uint32_t) (get_misalign_bytes(ctx, q) / sizeof(float)),
-        (uint32_t) (k_mis / 2u),
+        (uint32_t) (k_mis / 4u),
         (uint32_t) (get_misalign_bytes(ctx, w) / sizeof(float)),
         (uint32_t) (get_misalign_bytes(ctx, m) / (by_desc ? sizeof(int32_t) : sizeof(uint16_t))),
         (uint32_t) (by_desc ? 0u : (get_misalign_bytes(ctx, ids) / sizeof(int32_t))),
         (uint32_t) (get_misalign_bytes(ctx, dst) / sizeof(float)),
     };
-    const uint32_t wg = (pools + 15u) / 16u;
+    const uint32_t wg = (pools + 31u) / 32u;
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { q_buf, k_buf, w_buf, m_buf, ids_buf, dst_buf }, pc, { wg, 1u, 1u });
 }
 
