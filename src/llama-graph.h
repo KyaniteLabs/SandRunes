@@ -1002,6 +1002,12 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.kloop_v3_plan_index  != other.cparams.kloop_v3_plan_index ||
+            cparams.kloop_v3_role        != other.cparams.kloop_v3_role       ||
+            cparams.kloop_v3_plan_digest != other.cparams.kloop_v3_plan_digest) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
@@ -1037,6 +1043,7 @@ public:
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_embd_span()   const { return t_embd_span; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
+    ggml_tensor * get_kloop_status() const { return t_kloop_status; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
 
@@ -1079,8 +1086,9 @@ public:
     ggml_tensor * t_logits      = nullptr;
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
-    ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
-    ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_embd_span    = nullptr; // [n_embd_out or 1, n_pooled], one row per span
+    ggml_tensor * t_h_nextn      = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_kloop_status = nullptr; // [1] I32 graph-owned checked_finite status word for .kloop v3
 
     std::vector<ggml_tensor *> t_layer_inp;
 

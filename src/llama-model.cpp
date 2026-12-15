@@ -2015,12 +2015,58 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // assign the repeating layers to the devices according to the splits
     pimpl->dev_layer.resize(n_layer_all);
-    for (int il = 0; il < n_layer_all; ++il) {
-        pimpl->dev_layer[il] = get_layer_buft_list(il);
-    }
+    if (is_kloop_v3_active()) {
+        for (int il = 0; il < n_layer_all; ++il) {
+            const int32_t phys = kloop_v3_physical_layer(il);
+            GGML_ASSERT(phys >= 0 && phys <= il && phys < n_layer_all);
+            pimpl->dev_layer[il] = (phys == il) ? get_layer_buft_list(il) : pimpl->dev_layer[phys];
+        }
 
-    // assign the output layer
-    pimpl->dev_output = get_layer_buft_list(n_layer_all);
+        // assign the output layer
+        pimpl->dev_output = get_layer_buft_list(n_layer_all);
+
+        const bool want_gpu = (n_gpu_layers > 0 && !devices.empty());
+        if (want_gpu) {
+            if (n_gpu_layers <= n_layer_all) {
+                throw std::runtime_error(format(
+                    "minicpm5 .kloop v3 requires full GPU offload across all %d logical slots plus output "
+                    "(got n_gpu_layers=%d; set n_gpu_layers >= %d or use n_gpu_layers=0 for CPU reference)",
+                    n_layer_all, n_gpu_layers, n_layer_all + 1));
+            }
+            if (pimpl->has_tensor_overrides) {
+                throw std::runtime_error(
+                    "minicpm5 .kloop v3 forbids tensor buffer overrides (-ot) in GPU-native mode");
+            }
+            auto * dev0 = pimpl->dev_layer[0].dev;
+            if (dev0 == nullptr || ggml_backend_dev_type(dev0) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                throw std::runtime_error(
+                    "minicpm5 .kloop v3 GPU offload requires a single resident non-CPU device");
+            }
+            for (int il = 1; il < n_layer_all; ++il) {
+                if (pimpl->dev_layer[il].dev != dev0) {
+                    throw std::runtime_error(format(
+                        "minicpm5 .kloop v3 requires a single resident GPU device across all layers "
+                        "(layer %d assigned to %s vs layer 0 on %s)",
+                        il,
+                        pimpl->dev_layer[il].dev ? ggml_backend_dev_name(pimpl->dev_layer[il].dev) : "null",
+                        ggml_backend_dev_name(dev0)));
+                }
+            }
+            if (pimpl->dev_output.dev != dev0) {
+                throw std::runtime_error(format(
+                    "minicpm5 .kloop v3 requires output layer on the same resident GPU device (%s vs %s)",
+                    pimpl->dev_output.dev ? ggml_backend_dev_name(pimpl->dev_output.dev) : "null",
+                    ggml_backend_dev_name(dev0)));
+            }
+        }
+    } else {
+        for (int il = 0; il < n_layer_all; ++il) {
+            pimpl->dev_layer[il] = get_layer_buft_list(il);
+        }
+
+        // assign the output layer
+        pimpl->dev_output = get_layer_buft_list(n_layer_all);
+    }
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
@@ -3707,6 +3753,22 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
                     }
 
+                    if (is_kloop_v3_active()) {
+                        if (params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+                            throw std::runtime_error(
+                                "minicpm5 .kloop v3 forbids auxiliary non-default memory contexts");
+                        }
+                        if (cparams.kloop_v3_plan_index < 0 ||
+                            static_cast<uint32_t>(cparams.kloop_v3_plan_index) >= kloop_v3_num_plans()) {
+                            throw std::runtime_error(format(
+                                "minicpm5 .kloop v3 invalid context plan_index=%d (Q=%u)",
+                                cparams.kloop_v3_plan_index, kloop_v3_num_plans()));
+                        }
+                        filter = [this, plan_idx = cparams.kloop_v3_plan_index, role = cparams.kloop_v3_role](uint32_t il) {
+                            return this->kloop_v3_slot_active(plan_idx, role, il);
+                        };
+                    }
+
                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
                         GGML_ASSERT(hparams.is_swa_any());
 
@@ -3776,7 +3838,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 nullptr,
                                 filter,
                                 nullptr,
-                                nullptr);
+                                nullptr,
+                                "",
+                                false,
+                                is_kloop_v3_active() ? &cparams.kloop_v3_plan_digest : nullptr);
                     }
                 }
             }
