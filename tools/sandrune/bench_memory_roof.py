@@ -17,14 +17,22 @@ import math
 import ntpath
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 SCHEMA_VERSION = "sandrunes.silicon_roof.v1"
+ADB_REMOTE_ROOT = "/data/local/tmp/sandrune-evolve"
+ADB_ROOF_DIR = f"{ADB_REMOTE_ROOT}/roof"
+ADB_LOCAL_PROBE_ENV = "SANDRUNE_ANDROID_VK_ROOF_PROBE"
+_ADB_SERIAL_RE = re.compile(r"\A[A-Za-z0-9._:@-]{1,128}\Z")
+_ADB_SAFE_PATH_RE = re.compile(r"\A/[A-Za-z0-9._/-]{1,240}\Z")
+_ADB_RC_RE = re.compile(r"(?m)^__SANDRUNE_RC__=(\d+)\r?$")
 STRIDED_MODES: tuple[str, ...] = ("sb8_144b", "aos_18b", "aos_34b", "aos_144b")
 FMA_SWEEP_POINTS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
 ALLOWED_TIMING_SOURCES = frozenset({"gpu_timestamp", "host_wall_clock"})
@@ -797,6 +805,279 @@ def load_receipt_json(path: Path) -> dict[str, Any]:
     return validate_silicon_roof_receipt(parsed)
 
 
+def is_adb_target(target: str | None) -> bool:
+    return isinstance(target, str) and target.startswith("adb:")
+
+
+def parse_adb_target(target: str) -> str | None:
+    """Validate 'adb:<serial>' or 'adb:default' and return serial (None for default)."""
+    require(isinstance(target, str) and target.startswith("adb:"), f"Expected adb:<serial> or adb:default, got {target!r}")
+    require(
+        not any(ord(ch) < 32 or ord(ch) == 127 for ch in target),
+        f"ADB target contains disallowed control characters: {target!r}",
+    )
+    spec = target[4:]
+    require(
+        bool(spec) and not spec.startswith("-") and ".." not in spec and _ADB_SERIAL_RE.fullmatch(spec) is not None,
+        f"Invalid ADB target serial {spec!r}; rejecting potential shell or option injection",
+    )
+    return None if spec == "default" else spec
+
+
+def _adb_base_cmd(target: str) -> list[str]:
+    serial = parse_adb_target(target)
+    return ["adb"] if serial is None else ["adb", "-s", serial]
+
+
+def _validate_adb_remote_dir(remote_dir: str) -> str:
+    require(isinstance(remote_dir, str) and bool(remote_dir), "remote_dir must be a non-empty string")
+    require(
+        not any(ord(ch) < 32 or ord(ch) == 127 for ch in remote_dir),
+        f"remote_dir contains disallowed control characters: {remote_dir!r}",
+    )
+    cleaned = remote_dir.rstrip("/")
+    require(
+        ".." not in cleaned
+        and _ADB_SAFE_PATH_RE.fullmatch(cleaned) is not None
+        and (cleaned == ADB_REMOTE_ROOT or cleaned.startswith(ADB_REMOTE_ROOT + "/")),
+        f"remote_dir must reside under {ADB_REMOTE_ROOT}, got {remote_dir!r}",
+    )
+    return cleaned
+
+
+def _resolve_android_probe_bin(probe_bin: Path | None) -> Path:
+    if probe_bin is not None:
+        cand = Path(probe_bin).resolve()
+    else:
+        env_bin = os.environ.get(ADB_LOCAL_PROBE_ENV, "").strip()
+        if env_bin:
+            require(
+                not any(ord(ch) < 32 or ord(ch) == 127 for ch in env_bin),
+                f"{ADB_LOCAL_PROBE_ENV} contains disallowed control characters",
+            )
+            cand = Path(env_bin).resolve()
+        else:
+            repo_root = Path(__file__).resolve().parents[2]
+            cand = (repo_root / "mobile/android/build-arm64-v8a/bin/vk_roof_probe").resolve()
+    require(
+        cand.is_file(),
+        f"Android arm64-v8a vk_roof_probe binary not found at {cand}; "
+        f"build with mobile/android/build_android.sh or pass --probe-bin / set {ADB_LOCAL_PROBE_ENV}",
+    )
+    return cand
+
+
+def _parse_adb_shell_rc(proc_rc: int, stdout: str) -> tuple[int, str, bool]:
+    """Parse fail-closed __SANDRUNE_RC__=<int> sentinel from adb shell stdout."""
+    matches = list(_ADB_RC_RE.finditer(stdout))
+    clean_out = _ADB_RC_RE.sub("", stdout)
+    if not matches:
+        return (proc_rc if proc_rc != 0 else 1), clean_out, False
+    remote_rc = int(matches[-1].group(1))
+    if proc_rc == 0:
+        return remote_rc, clean_out, True
+    return (remote_rc if remote_rc != 0 else proc_rc), clean_out, True
+
+
+def _adb_health_probe_cmd() -> str:
+    return (
+        "mt=0; ma=0; mf=0; ha=0; "
+        "while IFS=' ' read -r k v _; do "
+        "case \"$k\" in "
+        "MemTotal:) case \"$v\" in ''|*[!0-9]*) ;; *) mt=$((v / 1024));; esac;; "
+        "MemAvailable:) case \"$v\" in ''|*[!0-9]*) ;; *) ma=$((v / 1024)); ha=1;; esac;; "
+        "MemFree:) case \"$v\" in ''|*[!0-9]*) ;; *) mf=$((v / 1024));; esac;; "
+        "esac; "
+        "done < /proc/meminfo; "
+        "if [ \"$ha\" -eq 0 ]; then ma=$mf; fi; "
+        "MAX_MC=-1; "
+        "for tf in /sys/class/thermal/thermal_zone*/temp; do "
+        "[ -r \"$tf\" ] || continue; "
+        "v=$(head -n 1 \"$tf\" 2>/dev/null | tr -d ' \\t\\r\\n'); "
+        "case \"$v\" in ''|'-'|*[!0-9-]*|?*-*) continue;; esac; "
+        "if [ \"$v\" -gt 0 ] && [ \"$v\" -lt 150 ]; then v=$((v * 1000)); fi; "
+        "if [ \"$v\" -ge 1000 ] && [ \"$v\" -le 150000 ] && [ \"$v\" -gt \"$MAX_MC\" ]; then MAX_MC=$v; fi; "
+        "done; "
+        "printf '%d,%d\\nTEMP_MC=%s\\n' \"$mt\" \"$ma\" \"$MAX_MC\""
+    )
+
+
+def check_adb_device_health(
+    adb_target: str,
+    *,
+    min_avail_mib: int = 512,
+    max_temp_c: float = 55.0,
+) -> dict[str, Any]:
+    """Check Android device /proc/meminfo MemAvailable and thermal_zone*/temp before benchmarking."""
+    require(type(min_avail_mib) is int and min_avail_mib >= 128, f"min_avail_mib must be int >= 128, got {min_avail_mib!r}")
+    max_tc = _strict_number(max_temp_c, "max_temp_c")
+    require(30.0 <= max_tc <= 90.0, f"max_temp_c must be in [30.0, 90.0], got {max_tc}")
+
+    adb = _adb_base_cmd(adb_target)
+    res = subprocess.run([*adb, "shell", _adb_health_probe_cmd()], text=True, capture_output=True)
+    require(res.returncode == 0, f"ADB health probe failed on {adb_target}: {res.stderr.strip() or res.stdout.strip()}")
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    require(len(lines) >= 2, f"Unexpected ADB health output on {adb_target}: {res.stdout!r}")
+
+    m_mem = re.match(r"^(\d+),\s*(\d+)$", lines[0])
+    require(m_mem is not None, f"Cannot parse Android /proc/meminfo output: {lines[0]!r}")
+    mem_total_mib = int(m_mem.group(1))
+    mem_avail_mib = int(m_mem.group(2))
+
+    m_temp = re.match(r"^TEMP_MC=(-?\d+)$", lines[1])
+    require(m_temp is not None, f"Cannot parse Android thermal telemetry output: {lines[1]!r}")
+    raw_mc = int(m_temp.group(1))
+    measured_temp_c: float | None = (raw_mc / 1000.0) if raw_mc >= 0 else None
+
+    require(
+        mem_avail_mib >= min_avail_mib,
+        f"Android MemAvailable {mem_avail_mib} MiB < {min_avail_mib} MiB floor (total={mem_total_mib} MiB)",
+    )
+    if measured_temp_c is not None:
+        require(
+            measured_temp_c <= max_tc,
+            f"Android thermal guard triggered on {adb_target}: {measured_temp_c:.1f} C > {max_tc:.1f} C ceiling",
+        )
+    return {
+        "adb_target": adb_target,
+        "mem_total_mib": mem_total_mib,
+        "mem_available_mib": mem_avail_mib,
+        "max_temp_c": measured_temp_c,
+    }
+
+
+def run_probe_adb(
+    adb_target: str,
+    *,
+    device: int = 0,
+    size_mib: int = 64,
+    reps: int = 11,
+    warmup: int = 3,
+    iters: int = 3,
+    probe_bin: Path | None = None,
+    spv_dir: Path | None = None,
+    spec_gbs: float | None = None,
+    measured_gbs: float | None = None,
+    validate_spirv: bool = False,
+    min_avail_mib: int = 512,
+    max_temp_c: float = 55.0,
+    remote_dir: str = ADB_ROOF_DIR,
+) -> dict[str, Any]:
+    """Push Android vk_roof_probe + SPIR-V shaders via adb, execute with thermal/mem guards, and pull JSON receipt."""
+    require(type(device) is int and device >= 0, f"device must be non-negative int, got {device!r}")
+    require(type(size_mib) is int and 4 <= size_mib <= 2048, f"size_mib must be int in [4, 2048], got {size_mib!r}")
+    require(type(reps) is int and 3 <= reps <= 200, f"reps must be int in [3, 200], got {reps!r}")
+    require(type(warmup) is int and 0 <= warmup <= 50, f"warmup must be int in [0, 50], got {warmup!r}")
+    require(type(iters) is int and 1 <= iters <= 64, f"iters must be int in [1, 64], got {iters!r}")
+    if spec_gbs is not None:
+        require(_strict_number(spec_gbs, "spec_gbs") > 0.0, f"spec_gbs must be > 0, got {spec_gbs!r}")
+    if measured_gbs is not None:
+        require(_strict_number(measured_gbs, "measured_gbs") > 0.0, f"measured_gbs must be > 0, got {measured_gbs!r}")
+
+    adb = _adb_base_cmd(adb_target)
+    rem_base = _validate_adb_remote_dir(remote_dir)
+    rem_spv_dir = _validate_adb_remote_dir(f"{rem_base}/spv")
+    rem_bin = f"{rem_base}/vk_roof_probe"
+    run_id = uuid.uuid4().hex[:12]
+    rem_json = f"{rem_base}/receipt_{run_id}.json"
+
+    resolved_bin = _resolve_android_probe_bin(probe_bin)
+    check_adb_device_health(adb_target, min_avail_mib=min_avail_mib, max_temp_c=max_temp_c)
+
+    with tempfile.TemporaryDirectory(prefix="sandrune_roof_adb_") as tmp:
+        tmp_path = Path(tmp)
+        if spv_dir is not None:
+            resolved_spv = Path(spv_dir).resolve()
+            for name in SHADER_NAMES:
+                require((resolved_spv / f"{name}.spv").is_file(), f"Missing SPV {name}.spv in {resolved_spv}")
+        else:
+            resolved_spv = tmp_path / "spv"
+            compile_shaders(resolved_spv, validate_spirv=validate_spirv)
+
+        mkdir_res = subprocess.run(
+            [*adb, "shell", f"mkdir -p {shlex.quote(rem_base)} {shlex.quote(rem_spv_dir)}"],
+            text=True,
+            capture_output=True,
+        )
+        require(mkdir_res.returncode == 0, f"adb mkdir failed: {mkdir_res.stderr.strip() or mkdir_res.stdout.strip()}")
+
+        push_bin = subprocess.run([*adb, "push", str(resolved_bin), rem_bin], text=True, capture_output=True)
+        require(push_bin.returncode == 0, f"adb push vk_roof_probe failed: {push_bin.stderr.strip() or push_bin.stdout.strip()}")
+
+        chmod_res = subprocess.run(
+            [*adb, "shell", f"chmod 755 {shlex.quote(rem_bin)}"],
+            text=True,
+            capture_output=True,
+        )
+        require(chmod_res.returncode == 0, f"adb chmod failed: {chmod_res.stderr.strip() or chmod_res.stdout.strip()}")
+
+        for name in SHADER_NAMES:
+            local_spv = resolved_spv / f"{name}.spv"
+            rem_spv = f"{rem_spv_dir}/{name}.spv"
+            push_spv = subprocess.run([*adb, "push", str(local_spv), rem_spv], text=True, capture_output=True)
+            require(push_spv.returncode == 0, f"adb push {name}.spv failed: {push_spv.stderr.strip() or push_spv.stdout.strip()}")
+
+        probe_argv = [
+            rem_bin,
+            "--device", str(device),
+            "--spv-dir", rem_spv_dir,
+            "--size-mib", str(size_mib),
+            "--reps", str(reps),
+            "--warmup", str(warmup),
+            "--iters", str(iters),
+        ]
+        q_json = shlex.quote(rem_json)
+        shell_cmd = (
+            "( "
+            + " ".join(shlex.quote(a) for a in probe_argv)
+            + f" > {q_json}"
+            + " ); __sr_rc=$?; printf '\\n__SANDRUNE_RC__=%d\\n' \"$__sr_rc\"; exit \"$__sr_rc\""
+        )
+        try:
+            run_res = subprocess.run([*adb, "shell", shell_cmd], text=True, capture_output=True)
+            eff_rc, clean_out, sentinel_ok = _parse_adb_shell_rc(run_res.returncode, run_res.stdout)
+            require(
+                sentinel_ok or run_res.returncode != 0,
+                f"Missing __SANDRUNE_RC__ sentinel in Android vk_roof_probe output: "
+                f"{run_res.stderr.strip() or clean_out.strip()}",
+            )
+            require(
+                eff_rc == 0,
+                f"Android vk_roof_probe failed (rc={eff_rc}): {run_res.stderr.strip() or clean_out.strip()}",
+            )
+
+            local_json = tmp_path / f"receipt_{run_id}.json"
+            pull_res = subprocess.run([*adb, "pull", rem_json, str(local_json)], text=True, capture_output=True)
+            require(
+                pull_res.returncode == 0 and local_json.is_file(),
+                f"adb pull receipt failed: {pull_res.stderr.strip() or pull_res.stdout.strip()}",
+            )
+            parsed = json.loads(local_json.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+            receipt = validate_silicon_roof_receipt(parsed)
+        finally:
+            try:
+                subprocess.run([*adb, "shell", f"rm -f {q_json}"], text=True, capture_output=True)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    if spec_gbs is not None or measured_gbs is not None:
+        target_gbs = (
+            measured_gbs
+            if measured_gbs is not None
+            else receipt["strided_modes"]["sb8_144b"]["effective_gbs"]
+        )
+        receipt["calibration"] = {
+            "empirical_roof_vs_spec": compute_physics_saturation(
+                receipt["stream_read_gbs"], receipt["stream_read_gbs"], spec_gbs
+            ),
+            "target_workload": compute_physics_saturation(
+                target_gbs, receipt["stream_read_gbs"], spec_gbs
+            ),
+            "target_label": "measured_gbs" if measured_gbs is not None else "strided_sb8_144b",
+        }
+    return receipt
+
+
 def run_probe(
     *,
     device: int = 0,
@@ -810,7 +1091,26 @@ def run_probe(
     spec_gbs: float | None = None,
     measured_gbs: float | None = None,
     validate_spirv: bool = False,
+    adb_target: str | None = None,
+    min_avail_mib: int = 512,
+    max_temp_c: float = 55.0,
 ) -> dict[str, Any]:
+    if adb_target is not None:
+        return run_probe_adb(
+            adb_target,
+            device=device,
+            size_mib=size_mib,
+            reps=reps,
+            warmup=warmup,
+            iters=iters,
+            probe_bin=probe_bin,
+            spv_dir=spv_dir,
+            spec_gbs=spec_gbs,
+            measured_gbs=measured_gbs,
+            validate_spirv=validate_spirv,
+            min_avail_mib=min_avail_mib,
+            max_temp_c=max_temp_c,
+        )
     require(type(device) is int and device >= 0, f"device must be non-negative int, got {device!r}")
     require(type(size_mib) is int and 4 <= size_mib <= 2048, f"size_mib must be int in [4, 2048], got {size_mib!r}")
     require(type(reps) is int and 3 <= reps <= 200, f"reps must be int in [3, 200], got {reps!r}")
@@ -905,6 +1205,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_p.add_argument("--spec-gbs", type=float, default=None)
     run_p.add_argument("--measured-gbs", type=float, default=None)
     run_p.add_argument("--validate-spirv", action="store_true")
+    run_p.add_argument("--adb-target", type=str, default=None, help="Android adb target (adb:default or adb:<serial>)")
+    run_p.add_argument("--min-avail-mib", type=int, default=512, help="Android /proc/meminfo MemAvailable floor (MiB)")
+    run_p.add_argument("--max-temp-c", type=float, default=55.0, help="Android thermal_zone max temperature ceiling (C)")
     run_p.add_argument("--out", type=Path, default=None)
 
     cal_p = sub.add_parser("calibrate", help="Calibrate measured GB/s against a silicon roof receipt")
@@ -931,6 +1234,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             spec_gbs=args.spec_gbs,
             measured_gbs=args.measured_gbs,
             validate_spirv=args.validate_spirv,
+            adb_target=args.adb_target,
+            min_avail_mib=args.min_avail_mib,
+            max_temp_c=args.max_temp_c,
         )
         text = canonical_json_dumps(receipt, indent=2)
         if args.out is not None:

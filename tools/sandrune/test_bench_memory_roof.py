@@ -193,11 +193,11 @@ def test_zero_bare_asserts_and_clean_paths() -> None:
         for idx, ch in enumerate(content):
             check(ord(ch) < 128, f"Non-ASCII char {ord(ch)} in {fname} at offset {idx}")
         if fname != "test_bench_memory_roof.py":
-            leak_m = re.search(r"(?:/home/|/Users/|/tmp/|\.cache/)", content)
+            leak_m = re.search(r"(?:/home/|/Users/|(?<!/data/local)/tmp/|\.cache/)", content)
             check(leak_m is None, f"Hardcoded host/tmp path leaked in {fname}: {leak_m.group(0) if leak_m else ''}")
         else:
             # Verify test file also has no host/tmp path leaks.
-            leak_m = re.search(r"(?:/home/|/Users/|/tmp/|\.cache/)", content.split("def test_zero_bare_asserts_and_clean_paths")[0] + content.split("def test_resolve_spirv_tool_precedence")[1])
+            leak_m = re.search(r"(?:/home/|/Users/|(?<!/data/local)/tmp/|\.cache/)", content.split("def test_zero_bare_asserts_and_clean_paths")[0] + content.split("def test_resolve_spirv_tool_precedence")[1])
             check(leak_m is None, f"Hardcoded host/tmp path leaked in {fname}: {leak_m.group(0) if leak_m else ''}")
 
 

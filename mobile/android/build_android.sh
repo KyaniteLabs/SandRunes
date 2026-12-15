@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+ANDROID_ABI="arm64-v8a"
+ANDROID_PLATFORM="android-28"
+BUILD_TYPE="Release"
+BUILD_DIR=""
+NDK_DIR=""
+DRY_RUN=0
+PROBES_ONLY=0
+JOBS=""
+
+usage() {
+    cat <<'EOF'
+Usage: build_android.sh [options]
+
+Build Sandrune Android native artifacts (libsandrune_jni.so, vk_runner, vk_roof_probe)
+targeting arm64-v8a with Vulkan 1.3/1.4 support via the Android NDK.
+
+Options:
+  --ndk <path>         Android NDK root (default: ANDROID_NDK_LATEST_HOME / ANDROID_NDK_HOME)
+  --abi <abi>          Target Android ABI (default: arm64-v8a)
+  --platform <api>     Android API level (default: android-28)
+  --build-dir <path>   CMake build directory (default: mobile/android/build-<abi>)
+  --build-type <type>  CMake build type (default: Release)
+  --jobs <N>           Parallel build jobs (default: nproc)
+  --probes-only        Build standalone vk_runner and vk_roof_probe only
+  --dry-run            Print resolved CMake configure/build commands without executing
+  -h, --help           Show this help message
+EOF
+}
+
+reject_unsafe_value() {
+    local label="$1"
+    local value="$2"
+    if [[ -z "${value}" ]]; then
+        echo "ERROR: ${label} must not be empty" >&2
+        exit 2
+    fi
+    if [[ "${value}" =~ [[:cntrl:]] ]]; then
+        echo "ERROR: ${label} contains disallowed control characters" >&2
+        exit 2
+    fi
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --ndk)
+            [[ $# -ge 2 ]] || { echo "ERROR: --ndk requires a value" >&2; exit 2; }
+            NDK_DIR="$2"
+            shift 2
+            ;;
+        --abi)
+            [[ $# -ge 2 ]] || { echo "ERROR: --abi requires a value" >&2; exit 2; }
+            ANDROID_ABI="$2"
+            shift 2
+            ;;
+        --platform)
+            [[ $# -ge 2 ]] || { echo "ERROR: --platform requires a value" >&2; exit 2; }
+            ANDROID_PLATFORM="$2"
+            shift 2
+            ;;
+        --build-dir)
+            [[ $# -ge 2 ]] || { echo "ERROR: --build-dir requires a value" >&2; exit 2; }
+            BUILD_DIR="$2"
+            shift 2
+            ;;
+        --build-type)
+            [[ $# -ge 2 ]] || { echo "ERROR: --build-type requires a value" >&2; exit 2; }
+            BUILD_TYPE="$2"
+            shift 2
+            ;;
+        --jobs)
+            [[ $# -ge 2 ]] || { echo "ERROR: --jobs requires a value" >&2; exit 2; }
+            JOBS="$2"
+            shift 2
+            ;;
+        --probes-only)
+            PROBES_ONLY=1
+            shift
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown argument: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "${ANDROID_ABI}" in
+    arm64-v8a|armeabi-v7a|x86_64) ;;
+    *)
+        echo "ERROR: unsupported Android ABI '${ANDROID_ABI}' (expected arm64-v8a, armeabi-v7a, or x86_64)" >&2
+        exit 2
+        ;;
+esac
+
+if [[ ! "${ANDROID_PLATFORM}" =~ ^android-[0-9]+$ ]]; then
+    echo "ERROR: invalid Android platform '${ANDROID_PLATFORM}' (expected android-<api>, e.g. android-28)" >&2
+    exit 2
+fi
+
+API_NUM="${ANDROID_PLATFORM#android-}"
+if (( API_NUM < 24 || API_NUM > 99 )); then
+    echo "ERROR: Android API level must be between 24 and 99 (Vulkan requires API 24+, recommended 28+)" >&2
+    exit 2
+fi
+
+case "${BUILD_TYPE}" in
+    Release|Debug|RelWithDebInfo|MinSizeRel) ;;
+    *)
+        echo "ERROR: unsupported build type '${BUILD_TYPE}'" >&2
+        exit 2
+        ;;
+esac
+
+if [[ -z "${JOBS}" ]]; then
+    if command -v nproc >/dev/null 2>&1; then
+        JOBS="$(nproc)"
+    else
+        JOBS="4"
+    fi
+fi
+if [[ ! "${JOBS}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: --jobs must be a positive integer, got '${JOBS}'" >&2
+    exit 2
+fi
+
+if [[ -z "${NDK_DIR}" ]]; then
+    NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${NDK_HOME:-}}}}"
+fi
+
+if [[ -z "${NDK_DIR}" ]]; then
+    if (( DRY_RUN == 1 )); then
+        NDK_DIR="/opt/android-ndk"
+    else
+        echo "ERROR: Android NDK not found. Set ANDROID_NDK_LATEST_HOME / ANDROID_NDK_HOME or pass --ndk <path>." >&2
+        exit 1
+    fi
+fi
+reject_unsafe_value "NDK_DIR" "${NDK_DIR}"
+
+if [[ -z "${BUILD_DIR}" ]]; then
+    BUILD_DIR="${SCRIPT_DIR}/build-${ANDROID_ABI}"
+fi
+reject_unsafe_value "BUILD_DIR" "${BUILD_DIR}"
+
+TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake"
+if (( DRY_RUN == 0 )) && [[ ! -f "${TOOLCHAIN_FILE}" ]]; then
+    echo "ERROR: Android CMake toolchain file not found: ${TOOLCHAIN_FILE}" >&2
+    exit 1
+fi
+
+BUILD_JNI_FLAG="ON"
+TARGETS=("sandrune_jni" "vk_runner" "vk_roof_probe")
+if (( PROBES_ONLY == 1 )); then
+    BUILD_JNI_FLAG="OFF"
+    TARGETS=("vk_runner" "vk_roof_probe")
+fi
+
+CONFIGURE_CMD=(
+    cmake
+    -S "${SCRIPT_DIR}"
+    -B "${BUILD_DIR}"
+    "-DCMAKE_TOOLCHAIN_FILE=${TOOLCHAIN_FILE}"
+    "-DANDROID_ABI=${ANDROID_ABI}"
+    "-DANDROID_PLATFORM=${ANDROID_PLATFORM}"
+    "-DANDROID_STL=c++_shared"
+    "-DCMAKE_BUILD_TYPE=${BUILD_TYPE}"
+    "-DGGML_VULKAN=ON"
+    "-DBUILD_SHARED_LIBS=ON"
+    "-DSANDRUNE_ANDROID_BUILD_JNI=${BUILD_JNI_FLAG}"
+    "-DSANDRUNE_ANDROID_BUILD_PROBES=ON"
+)
+
+BUILD_CMD=(
+    cmake
+    --build "${BUILD_DIR}"
+    -j "${JOBS}"
+    --target "${TARGETS[@]}"
+)
+
+if (( DRY_RUN == 1 )); then
+    printf '[dry-run] configure:'
+    printf ' %q' "${CONFIGURE_CMD[@]}"
+    printf '\n'
+    printf '[dry-run] build:'
+    printf ' %q' "${BUILD_CMD[@]}"
+    printf '\n'
+    exit 0
+fi
+
+"${CONFIGURE_CMD[@]}"
+"${BUILD_CMD[@]}"

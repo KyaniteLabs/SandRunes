@@ -8,6 +8,8 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -19,6 +21,11 @@ from .kernel_space import QUANT_SPECS, KernelGenome
 REMOTE_HOST = os.environ.get("SANDRUNE_EVOLVE_HOST", "gpu-worker")
 REMOTE_BIN_DIR = "/tmp/sandrune-evolve-bin"
 REMOTE_SPV_DIR = "/tmp/sandrune-evolve-spv"
+ADB_REMOTE_DIR = "/data/local/tmp/sandrune-evolve"
+ADB_REMOTE_BIN_DIR = f"{ADB_REMOTE_DIR}/bin"
+ADB_REMOTE_SPV_DIR = f"{ADB_REMOTE_DIR}/spv"
+ADB_REMOTE_OUT_DIR = f"{ADB_REMOTE_DIR}/out"
+ADB_LOCAL_BIN_ENV = "SANDRUNE_ANDROID_VK_RUNNER"
 FORBIDDEN_HOST_TOKENS = tuple(
     t.strip().lower()
     for t in os.environ.get("SANDRUNE_EVOLVE_FORBIDDEN_HOSTS", "localhost,127.0.0.1,blocked-host").split(",")
@@ -26,6 +33,13 @@ FORBIDDEN_HOST_TOKENS = tuple(
 )
 MAX_RTX2060_VRAM_MIB = 150.0
 MAX_INTEL_UMA_MIB = 512.0
+MAX_ANDROID_VRAM_MIB = 256.0
+_ADB_SERIAL_RE = re.compile(r"\A[A-Za-z0-9._:@-]{1,128}\Z")
+_ADB_SAFE_PATH_RE = re.compile(r"\A/[A-Za-z0-9._/-]{1,240}\Z")
+_SAFE_FILENAME_RE = re.compile(r"\A[A-Za-z0-9._-]{1,200}\Z")
+_ADB_RC_RE = re.compile(r"(?m)^__SANDRUNE_RC__=(\d+)\r?$")
+
+
 def _parse_min_uma_avail_mib() -> int:
     raw = os.environ.get("SANDRUNE_EVOLVE_MIN_UMA_AVAIL_MIB", "2000").strip()
     try:
@@ -37,7 +51,31 @@ def _parse_min_uma_avail_mib() -> int:
     return val
 
 
+def _parse_adb_min_avail_mib() -> int:
+    raw = os.environ.get("SANDRUNE_ADB_MIN_AVAIL_MIB", "512").strip()
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"SANDRUNE_ADB_MIN_AVAIL_MIB must be positive int, got {raw!r}") from exc
+    if val < 128:
+        raise ValueError(f"SANDRUNE_ADB_MIN_AVAIL_MIB must be >= 128 MiB, got {val}")
+    return val
+
+
+def _parse_adb_max_temp_c() -> float:
+    raw = os.environ.get("SANDRUNE_ADB_MAX_TEMP_C", "55.0").strip()
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"SANDRUNE_ADB_MAX_TEMP_C must be finite float, got {raw!r}") from exc
+    if not math.isfinite(val) or val < 30.0 or val > 90.0:
+        raise ValueError(f"SANDRUNE_ADB_MAX_TEMP_C must be in [30.0, 90.0], got {val}")
+    return val
+
+
 MIN_INTEL_HOST_AVAIL_MIB = _parse_min_uma_avail_mib()
+ADB_MIN_AVAIL_MIB = _parse_adb_min_avail_mib()
+ADB_MAX_TEMP_C = _parse_adb_max_temp_c()
 REMOTE_VK_ICD = os.environ.get("SANDRUNE_EVOLVE_VK_ICD", "").strip()
 REMOTE_FORWARDED_ENV_KEYS: frozenset[str] = frozenset()
 
@@ -191,7 +229,202 @@ def parse_eval_result_json(data: Mapping[str, Any], est_mib: float) -> EvalResul
     )
 
 
+def is_adb_target(host: str) -> bool:
+    """Return True if host specifies an Android adb transport target ('adb:default' or 'adb:<serial>')."""
+    return isinstance(host, str) and host.startswith("adb:")
+
+
+def parse_adb_target(host: str) -> Optional[str]:
+    """Validate an 'adb:<serial>' or 'adb:default' target and return the serial (or None for default)."""
+    if not isinstance(host, str) or not host.startswith("adb:"):
+        raise ValueError(f"Expected adb:<serial> or adb:default target, got {host!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in host):
+        raise ValueError(f"ADB target contains disallowed control characters: {host!r}")
+    spec = host[4:]
+    if not spec or spec.startswith("-") or ".." in spec or not _ADB_SERIAL_RE.fullmatch(spec):
+        raise ValueError(f"Invalid ADB target serial {spec!r}; rejecting potential shell or option injection")
+    return None if spec == "default" else spec
+
+
+def _adb_base_cmd(host: str) -> List[str]:
+    serial = parse_adb_target(host)
+    return ["adb"] if serial is None else ["adb", "-s", serial]
+
+
+def _validate_safe_filename(name: str, label: str = "filename") -> str:
+    if not isinstance(name, str) or not _SAFE_FILENAME_RE.fullmatch(name) or ".." in name:
+        raise ValueError(f"Unsafe {label}: {name!r}")
+    return name
+
+
+def _validate_adb_remote_path(path: str) -> str:
+    if not isinstance(path, str) or not path or any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        raise ValueError(f"Unsafe Android remote path: {path!r}")
+    cleaned = path.rstrip("/")
+    if (
+        ".." in cleaned
+        or _ADB_SAFE_PATH_RE.fullmatch(cleaned) is None
+        or not (cleaned == ADB_REMOTE_DIR or cleaned.startswith(ADB_REMOTE_DIR + "/"))
+    ):
+        raise ValueError(f"Android remote path must reside under {ADB_REMOTE_DIR}: {path!r}")
+    return cleaned
+
+
+def _parse_adb_shell_rc(proc_rc: int, stdout: str) -> Tuple[int, str, bool]:
+    """Parse fail-closed __SANDRUNE_RC__=<int> sentinel from adb shell stdout."""
+    matches = list(_ADB_RC_RE.finditer(stdout))
+    clean_out = _ADB_RC_RE.sub("", stdout)
+    if not matches:
+        return (proc_rc if proc_rc != 0 else 1), clean_out, False
+    remote_rc = int(matches[-1].group(1))
+    if proc_rc == 0:
+        return remote_rc, clean_out, True
+    return (remote_rc if remote_rc != 0 else proc_rc), clean_out, True
+
+
+def _resolve_local_android_runner(local_bin: Optional[Path] = None) -> Path:
+    if local_bin is not None:
+        cand = Path(local_bin)
+    else:
+        env_bin = os.environ.get(ADB_LOCAL_BIN_ENV, "").strip()
+        if env_bin:
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in env_bin):
+                raise ValueError(f"{ADB_LOCAL_BIN_ENV} contains disallowed control characters")
+            cand = Path(env_bin)
+        else:
+            repo_root = Path(__file__).resolve().parents[3]
+            cand = repo_root / "mobile/android/build-arm64-v8a/bin/vk_runner"
+    if not cand.is_file():
+        raise RuntimeError(
+            f"Android arm64-v8a vk_runner binary not found at {cand}; "
+            f"build it with mobile/android/build_android.sh or set {ADB_LOCAL_BIN_ENV}"
+        )
+    return cand
+
+
+def _adb_mem_and_thermal_probe_cmd() -> str:
+    """Android /system/bin/sh probe emitting /proc/meminfo, thermal_zone max temp, and active vk_runner procs."""
+    return (
+        "UP=$(uptime 2>/dev/null || echo 'up unknown'); "
+        "mt=0; ma=0; mf=0; ha=0; "
+        "while IFS=' ' read -r k v _; do "
+        "case \"$k\" in "
+        "MemTotal:) case \"$v\" in ''|*[!0-9]*) ;; *) mt=$((v / 1024));; esac;; "
+        "MemAvailable:) case \"$v\" in ''|*[!0-9]*) ;; *) ma=$((v / 1024)); ha=1;; esac;; "
+        "MemFree:) case \"$v\" in ''|*[!0-9]*) ;; *) mf=$((v / 1024));; esac;; "
+        "esac; "
+        "done < /proc/meminfo; "
+        "if [ \"$ha\" -eq 0 ]; then ma=$mf; fi; "
+        "MAX_MC=-1; "
+        "for tf in /sys/class/thermal/thermal_zone*/temp; do "
+        "[ -r \"$tf\" ] || continue; "
+        "v=$(head -n 1 \"$tf\" 2>/dev/null | tr -d ' \\t\\r\\n'); "
+        "case \"$v\" in ''|'-'|*[!0-9-]*|?*-*) continue;; esac; "
+        "if [ \"$v\" -gt 0 ] && [ \"$v\" -lt 150 ]; then v=$((v * 1000)); fi; "
+        "if [ \"$v\" -ge 1000 ] && [ \"$v\" -le 150000 ] && [ \"$v\" -gt \"$MAX_MC\" ]; then MAX_MC=$v; fi; "
+        "done; "
+        "printf '%s\\n%d,%d\\nTEMP_MC=%s\\n__PROCS__\\n' \"$UP\" \"$mt\" \"$ma\" \"$MAX_MC\"; "
+        "{ ps -A 2>/dev/null || ps; } | grep '[v]k_runner' || true"
+    )
+
+
+def _adb_inline_safety_prefix(min_avail_mib: int, max_temp_c: float) -> str:
+    """Inline Android shell guard executed right before vk_runner."""
+    max_mc = int(round(max_temp_c * 1000.0))
+    return (
+        "ACTIVE=$({ ps -A 2>/dev/null || ps; } | grep '[v]k_runner' || true); "
+        'if [ -n "$ACTIVE" ]; then echo "CONFLICT:$ACTIVE" >&2; exit 91; fi; '
+        "ma=0; mf=0; ha=0; "
+        "while IFS=' ' read -r k v _; do "
+        "case \"$k\" in "
+        "MemAvailable:) case \"$v\" in ''|*[!0-9]*) ;; *) ma=$((v / 1024)); ha=1;; esac;; "
+        "MemFree:) case \"$v\" in ''|*[!0-9]*) ;; *) mf=$((v / 1024));; esac;; "
+        "esac; "
+        "done < /proc/meminfo; "
+        "if [ \"$ha\" -eq 0 ]; then ma=$mf; fi; "
+        f'if [ -z "$ma" ] || [ "$ma" -lt {int(min_avail_mib)} ]; then '
+        'echo "RAM_LOW:$ma" >&2; exit 92; fi; '
+        "MAX_MC=-1; "
+        "for tf in /sys/class/thermal/thermal_zone*/temp; do "
+        "[ -r \"$tf\" ] || continue; "
+        "v=$(head -n 1 \"$tf\" 2>/dev/null | tr -d ' \\t\\r\\n'); "
+        "case \"$v\" in ''|'-'|*[!0-9-]*|?*-*) continue;; esac; "
+        "if [ \"$v\" -gt 0 ] && [ \"$v\" -lt 150 ]; then v=$((v * 1000)); fi; "
+        "if [ \"$v\" -ge 1000 ] && [ \"$v\" -le 150000 ] && [ \"$v\" -gt \"$MAX_MC\" ]; then MAX_MC=$v; fi; "
+        "done; "
+        f'if [ "$MAX_MC" -gt {max_mc} ]; then echo "THERMAL_HIGH:$MAX_MC" >&2; exit 93; fi; '
+    )
+
+
+def _adb_run_and_pull_json(
+    host: str,
+    run_cmd: str,
+    *,
+    min_avail_mib: int,
+    max_temp_c: float,
+) -> Tuple[int, str, str, Optional[Dict[str, Any]]]:
+    """Run guarded command via adb shell, redirect JSON stdout to device file, and adb pull it back."""
+    adb = _adb_base_cmd(host)
+    run_id = uuid.uuid4().hex[:12]
+    remote_json = _validate_adb_remote_path(f"{ADB_REMOTE_OUT_DIR}/runner_{run_id}.json")
+    q_out_dir = shlex.quote(ADB_REMOTE_OUT_DIR)
+    q_json = shlex.quote(remote_json)
+    shell_cmd = (
+        "( "
+        + _adb_inline_safety_prefix(min_avail_mib, max_temp_c)
+        + f"mkdir -p {q_out_dir} && {run_cmd} > {q_json}"
+        + " ); __sr_rc=$?; printf '\\n__SANDRUNE_RC__=%d\\n' \"$__sr_rc\"; exit \"$__sr_rc\""
+    )
+    try:
+        res = subprocess.run([*adb, "shell", shell_cmd], text=True, capture_output=True)
+        eff_rc, clean_out, sentinel_ok = _parse_adb_shell_rc(res.returncode, res.stdout)
+        if not sentinel_ok and res.returncode == 0:
+            err = res.stderr.strip() or clean_out.strip()
+            msg = "Missing __SANDRUNE_RC__ sentinel in adb shell output"
+            if err:
+                msg = f"{msg}: {err}"
+            return eff_rc, clean_out, msg, None
+        if eff_rc != 0:
+            return eff_rc, clean_out, res.stderr, None
+        with tempfile.TemporaryDirectory(prefix="sandrune_adb_pull_") as td:
+            local_json = Path(td) / f"runner_{run_id}.json"
+            pull = subprocess.run([*adb, "pull", remote_json, str(local_json)], text=True, capture_output=True)
+            if pull.returncode != 0 or not local_json.is_file():
+                err = pull.stderr.strip() or pull.stdout.strip() or f"adb pull failed for {remote_json}"
+                return 1, clean_out, err, None
+            raw = local_json.read_text(encoding="utf-8").strip()
+            if not raw:
+                return 1, "", f"Empty JSON output pulled from {remote_json}", None
+            data = json.loads(raw.splitlines()[-1])
+            return 0, raw, res.stderr, data
+    finally:
+        try:
+            subprocess.run([*adb, "shell", f"rm -f {q_json}"], text=True, capture_output=True)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def _vendor_matches_device_name(expected_tok: str, dev_name: str, *, is_adb: bool) -> bool:
+    if not expected_tok:
+        return True
+    low_dev = dev_name.lower()
+    low_tok = expected_tok.lower()
+    if not is_adb:
+        return low_tok in low_dev
+    aliases = {
+        "qualcomm": ("qualcomm", "adreno"),
+        "arm": ("arm", "mali", "immortalis"),
+        "amd": ("amd", "xclipse", "radeon"),
+    }
+    return any(tok in low_dev for tok in aliases.get(low_tok, (low_tok,)))
+
+
 def assert_safe_target(host: str, gpu_index: int) -> None:
+    if is_adb_target(host):
+        parse_adb_target(host)
+        if gpu_index not in (0, 1):
+            raise RuntimeError(f"Invalid GPU index {gpu_index}")
+        return
     low = host.lower().strip()
     for tok in FORBIDDEN_HOST_TOKENS:
         if tok == low or low.startswith(tok + "."):
@@ -246,9 +479,63 @@ def _uma_mem_probe_cmd() -> str:
     return f"if command -v free >/dev/null 2>&1; then free -m | awk '/^Mem:/ {{print $2 \",\" $7}}'; else {darwin_awk}; fi"
 
 
-def check_remote_safety(host: str = REMOTE_HOST, gpu_index: int = 1, max_vram_mib: Optional[float] = None) -> Dict[str, Any]:
-    """Verify remote uptime, active benchmarks on target GPU, and memory bounds before running."""
+def check_remote_safety(
+    host: str = REMOTE_HOST,
+    gpu_index: int = 1,
+    max_vram_mib: Optional[float] = None,
+    *,
+    min_avail_mib: Optional[int] = None,
+    max_temp_c: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Verify remote uptime, active benchmarks on target GPU, and memory/thermal bounds before running."""
     assert_safe_target(host, gpu_index)
+    if is_adb_target(host):
+        avail_floor = ADB_MIN_AVAIL_MIB if min_avail_mib is None else int(min_avail_mib)
+        temp_ceil = ADB_MAX_TEMP_C if max_temp_c is None else float(max_temp_c)
+        res = subprocess.run(
+            [*_adb_base_cmd(host), "shell", _adb_mem_and_thermal_probe_cmd()],
+            text=True,
+            capture_output=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"ADB preflight failed on {host}: {res.stderr.strip() or res.stdout.strip()}")
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        if len(lines) < 4 or "__PROCS__" not in lines:
+            raise RuntimeError(f"Unexpected ADB preflight output on {host}: {res.stdout!r}")
+        uptime_line = lines[0]
+        m_mem = re.match(r"^(\d+),\s*(\d+)$", lines[1])
+        if not m_mem:
+            raise RuntimeError(f"Cannot parse Android /proc/meminfo output: {lines[1]!r}")
+        mem_total_mib = int(m_mem.group(1))
+        mem_avail_mib = int(m_mem.group(2))
+        temp_line = lines[2]
+        m_temp = re.match(r"^TEMP_MC=(-?\d+)$", temp_line)
+        if not m_temp:
+            raise RuntimeError(f"Cannot parse Android thermal telemetry output: {temp_line!r}")
+        raw_mc = int(m_temp.group(1))
+        max_measured_c: Optional[float] = (raw_mc / 1000.0) if raw_mc >= 0 else None
+        idx_procs = lines.index("__PROCS__")
+        active_procs = [x for x in lines[idx_procs + 1 :] if x]
+        if active_procs:
+            raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {active_procs}")
+        if mem_avail_mib < avail_floor:
+            raise RuntimeError(
+                f"Android MemAvailable {mem_avail_mib} MiB < {avail_floor} MiB floor (total={mem_total_mib} MiB)"
+            )
+        if max_measured_c is not None and max_measured_c > temp_ceil:
+            raise RuntimeError(
+                f"Android thermal guard triggered on {host}: {max_measured_c:.1f} C > {temp_ceil:.1f} C ceiling"
+            )
+        return {
+            "transport": "adb",
+            "uptime": uptime_line,
+            "vram_used_mib": max(0, mem_total_mib - mem_avail_mib),
+            "vram_free_mib": mem_avail_mib,
+            "ram_total_mib": mem_total_mib,
+            "ram_avail_mib": mem_avail_mib,
+            "max_temp_c": max_measured_c,
+            "active_procs": active_procs,
+        }
     vram_cap = float(MAX_RTX2060_VRAM_MIB if gpu_index == 1 else MAX_INTEL_UMA_MIB) if max_vram_mib is None else float(max_vram_mib)
     ps_pipe = _ps_conflict_filter(gpu_index)
     if gpu_index == 1:
@@ -302,8 +589,28 @@ def check_remote_safety(host: str = REMOTE_HOST, gpu_index: int = 1, max_vram_mi
     }
 
 
-def ensure_remote_vk_runner(host: str = REMOTE_HOST, force_rebuild: bool = False) -> str:
-    """Copy vk_runner.cpp to remote /tmp and compile with g++ -O2 -std=c++17 -ldl."""
+def ensure_remote_vk_runner(
+    host: str = REMOTE_HOST,
+    force_rebuild: bool = False,
+    local_bin: Optional[Path] = None,
+) -> str:
+    """Deploy vk_runner to remote SSH host (compiling from source) or Android adb target (pushing NDK binary)."""
+    if is_adb_target(host):
+        assert_safe_target(host, 0)
+        remote_bin = _validate_adb_remote_path(f"{ADB_REMOTE_BIN_DIR}/vk_runner")
+        if not force_rebuild and host in _RUNNER_READY_HOSTS:
+            return remote_bin
+        if force_rebuild:
+            _RUNNER_READY_HOSTS.discard(host)
+        android_bin = _resolve_local_android_runner(local_bin)
+        adb = _adb_base_cmd(host)
+        mkdir_cmd = f"mkdir -p {shlex.quote(ADB_REMOTE_BIN_DIR)} {shlex.quote(ADB_REMOTE_SPV_DIR)}"
+        subprocess.run([*adb, "shell", mkdir_cmd], check=True, text=True, capture_output=True)
+        subprocess.run([*adb, "push", str(android_bin), remote_bin], check=True, text=True, capture_output=True)
+        subprocess.run([*adb, "shell", f"chmod 755 {shlex.quote(remote_bin)}"], check=True, text=True, capture_output=True)
+        _RUNNER_READY_HOSTS.add(host)
+        return remote_bin
+
     assert_safe_target(host, 1)
     remote_cpp = f"{REMOTE_BIN_DIR}/vk_runner.cpp"
     remote_bin = f"{REMOTE_BIN_DIR}/vk_runner"
@@ -334,9 +641,26 @@ def ensure_remote_vk_runner(host: str = REMOTE_HOST, force_rebuild: bool = False
 
 
 def _upload_spv(host: str, spv_path: Path) -> str:
-    remote_spv = f"{REMOTE_SPV_DIR}/{spv_path.name}"
     local_sz = spv_path.stat().st_size
     cache_key = (host, spv_path.name, local_sz)
+    if is_adb_target(host):
+        safe_name = _validate_safe_filename(spv_path.name, "spv filename")
+        remote_spv = _validate_adb_remote_path(f"{ADB_REMOTE_SPV_DIR}/{safe_name}")
+        if cache_key in _UPLOADED_SPVS:
+            return remote_spv
+        adb = _adb_base_cmd(host)
+        q_spv = shlex.quote(remote_spv)
+        chk = subprocess.run(
+            [*adb, "shell", f"[ -s {q_spv} ] && wc -c < {q_spv} | tr -d ' \\r\\n' || echo 0"],
+            text=True,
+            capture_output=True,
+        )
+        if chk.returncode != 0 or chk.stdout.strip() != str(local_sz):
+            subprocess.run([*adb, "push", str(spv_path), remote_spv], check=True, text=True, capture_output=True)
+        _UPLOADED_SPVS.add(cache_key)
+        return remote_spv
+
+    remote_spv = f"{REMOTE_SPV_DIR}/{spv_path.name}"
     if cache_key in _UPLOADED_SPVS:
         return remote_spv
 
@@ -448,7 +772,9 @@ def run_remote_eval(
         unsupported = [k_env for k_env, _ in env_overrides if k_env not in REMOTE_FORWARDED_ENV_KEYS]
         if unsupported:
             raise ValueError(f"Remote vk_runner adapter does not forward env_overrides: {unsupported}")
-    vram_cap = float(MAX_RTX2060_VRAM_MIB if gpu_index == 1 else MAX_INTEL_UMA_MIB) if max_vram_mib is None else float(max_vram_mib)
+    adb_mode = is_adb_target(host)
+    default_cap = MAX_ANDROID_VRAM_MIB if adb_mode else (MAX_RTX2060_VRAM_MIB if gpu_index == 1 else MAX_INTEL_UMA_MIB)
+    vram_cap = float(default_cap) if max_vram_mib is None else float(max_vram_mib)
     prof = resolve_device_profile(genome.device_profile, profile=profile)
     b_type = mul_mm_b_type(genome, prof)
     runner_op = _runner_op_name(genome)
@@ -458,7 +784,11 @@ def run_remote_eval(
 
     remote_bin = ensure_remote_vk_runner(host)
     remote_spv = _upload_spv(host, emitted.spv_path)
-    vk_env, dev_args = _vk_env_and_device_args(gpu_index, profile=prof)
+    if adb_mode:
+        vk_env = ""
+        dev_args = ["--device-index", str(gpu_index)]
+    else:
+        vk_env, dev_args = _vk_env_and_device_args(gpu_index, profile=prof)
 
     args = [
         remote_bin,
@@ -474,20 +804,35 @@ def run_remote_eval(
         *_runner_flags(genome, emitted, ""),
     ]
     run_part = (f"{vk_env} " if vk_env else "") + " ".join(shlex.quote(a) for a in args)
-    env_cmd = _inline_safety_prefix(gpu_index, vram_cap) + run_part
-    res = subprocess.run(["ssh", "-o", "BatchMode=yes", host, env_cmd], text=True, capture_output=True)
-    if res.returncode == 91:
-        raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {res.stderr.strip()}")
-    if res.returncode == 92:
-        raise RuntimeError(f"Memory safety guard failed on {host}: {res.stderr.strip()}")
-    if res.returncode != 0:
-        err = res.stderr.strip() or res.stdout.strip()
-        return EvalResult(False, False, 1.0, 0.0, 0.0, 0, None, None, None, None, None, 0.0, 0.0, est_mib, (), err)
+    if adb_mode:
+        rc, out_s, err_s, pulled_data = _adb_run_and_pull_json(
+            host, run_part, min_avail_mib=ADB_MIN_AVAIL_MIB, max_temp_c=ADB_MAX_TEMP_C
+        )
+        if rc == 91:
+            raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {err_s.strip()}")
+        if rc == 92:
+            raise RuntimeError(f"Memory safety guard failed on {host}: {err_s.strip()}")
+        if rc == 93:
+            raise RuntimeError(f"Thermal safety guard failed on {host}: {err_s.strip()}")
+        if rc != 0 or pulled_data is None:
+            err = err_s.strip() or out_s.strip()
+            return EvalResult(False, False, 1.0, 0.0, 0.0, 0, None, None, None, None, None, 0.0, 0.0, est_mib, (), err)
+        data = pulled_data
+    else:
+        env_cmd = _inline_safety_prefix(gpu_index, vram_cap) + run_part
+        res = subprocess.run(["ssh", "-o", "BatchMode=yes", host, env_cmd], text=True, capture_output=True)
+        if res.returncode == 91:
+            raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {res.stderr.strip()}")
+        if res.returncode == 92:
+            raise RuntimeError(f"Memory safety guard failed on {host}: {res.stderr.strip()}")
+        if res.returncode != 0:
+            err = res.stderr.strip() or res.stdout.strip()
+            return EvalResult(False, False, 1.0, 0.0, 0.0, 0, None, None, None, None, None, 0.0, 0.0, est_mib, (), err)
+        data = json.loads(res.stdout.strip().splitlines()[-1])
 
-    data = json.loads(res.stdout.strip().splitlines()[-1])
     dev_name = str(data.get("device_name", ""))
     expected_tok = _expected_vendor_token(gpu_index, prof)
-    if expected_tok and expected_tok.lower() not in dev_name.lower():
+    if expected_tok and not _vendor_matches_device_name(expected_tok, dev_name, is_adb=adb_mode):
         raise RuntimeError(f"Expected {expected_tok} device for gpu_index={gpu_index}, got {dev_name!r}")
     return parse_eval_result_json(data, est_mib)
 
@@ -579,7 +924,9 @@ def _run_remote_paired_runner(
         unsupported = [k_env for k_env, _ in env_overrides if k_env not in REMOTE_FORWARDED_ENV_KEYS]
         if unsupported:
             raise ValueError(f"Remote vk_runner adapter does not forward env_overrides: {unsupported}")
-    vram_cap = float(MAX_RTX2060_VRAM_MIB if gpu_index == 1 else MAX_INTEL_UMA_MIB) if max_vram_mib is None else float(max_vram_mib)
+    adb_mode = is_adb_target(host)
+    default_cap = MAX_ANDROID_VRAM_MIB if adb_mode else (MAX_RTX2060_VRAM_MIB if gpu_index == 1 else MAX_INTEL_UMA_MIB)
+    vram_cap = float(default_cap) if max_vram_mib is None else float(max_vram_mib)
     prof = resolve_device_profile(genome_a.device_profile, profile=profile)
     b_type = mul_mm_b_type(genome_a, prof)
     est_mib = estimate_vram_mib(genome_a.op, genome_a.quant_type, m, n, k, b_type=b_type)
@@ -589,7 +936,11 @@ def _run_remote_paired_runner(
     remote_bin = ensure_remote_vk_runner(host)
     remote_spv_a = _upload_spv(host, emitted_a.spv_path)
     remote_spv_b = remote_spv_a if emitted_b.spv_path == emitted_a.spv_path else _upload_spv(host, emitted_b.spv_path)
-    vk_env, dev_args = _vk_env_and_device_args(gpu_index, profile=prof)
+    if adb_mode:
+        vk_env = ""
+        dev_args = ["--device-index", str(gpu_index)]
+    else:
+        vk_env, dev_args = _vk_env_and_device_args(gpu_index, profile=prof)
 
     args = [
         remote_bin,
@@ -611,19 +962,33 @@ def _run_remote_paired_runner(
         *_runner_flags(genome_b, emitted_b, "-b"),
     ])
     run_part = (f"{vk_env} " if vk_env else "") + " ".join(shlex.quote(a) for a in args)
-    env_cmd = _inline_safety_prefix(gpu_index, vram_cap) + run_part
-    res = subprocess.run(["ssh", "-o", "BatchMode=yes", host, env_cmd], text=True, capture_output=True)
-    if res.returncode == 91:
-        raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {res.stderr.strip()}")
-    if res.returncode == 92:
-        raise RuntimeError(f"Memory safety guard failed on {host}: {res.stderr.strip()}")
-    if res.returncode != 0:
-        return None, est_mib, res.stderr.strip() or res.stdout.strip()
+    if adb_mode:
+        rc, out_s, err_s, pulled_data = _adb_run_and_pull_json(
+            host, run_part, min_avail_mib=ADB_MIN_AVAIL_MIB, max_temp_c=ADB_MAX_TEMP_C
+        )
+        if rc == 91:
+            raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {err_s.strip()}")
+        if rc == 92:
+            raise RuntimeError(f"Memory safety guard failed on {host}: {err_s.strip()}")
+        if rc == 93:
+            raise RuntimeError(f"Thermal safety guard failed on {host}: {err_s.strip()}")
+        if rc != 0 or pulled_data is None:
+            return None, est_mib, err_s.strip() or out_s.strip()
+        data = pulled_data
+    else:
+        env_cmd = _inline_safety_prefix(gpu_index, vram_cap) + run_part
+        res = subprocess.run(["ssh", "-o", "BatchMode=yes", host, env_cmd], text=True, capture_output=True)
+        if res.returncode == 91:
+            raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {res.stderr.strip()}")
+        if res.returncode == 92:
+            raise RuntimeError(f"Memory safety guard failed on {host}: {res.stderr.strip()}")
+        if res.returncode != 0:
+            return None, est_mib, res.stderr.strip() or res.stdout.strip()
+        data = json.loads(res.stdout.strip().splitlines()[-1])
 
-    data = json.loads(res.stdout.strip().splitlines()[-1])
     dev_name = str(data.get("device_name", ""))
     expected_tok = _expected_vendor_token(gpu_index, prof)
-    if expected_tok and expected_tok.lower() not in dev_name.lower():
+    if expected_tok and not _vendor_matches_device_name(expected_tok, dev_name, is_adb=adb_mode):
         raise RuntimeError(f"Expected {expected_tok} device for gpu_index={gpu_index}, got {dev_name!r}")
     return data, est_mib, ""
 
