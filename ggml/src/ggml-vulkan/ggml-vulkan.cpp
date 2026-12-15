@@ -5131,21 +5131,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     if (rdna2_q4_0_multicol) {
                         rows = (i >= 3) ? 4u : 2u;
                     }
-                    const bool rdna2_wave32_ok = (device->subgroup_size == 32u) ||
-                                                 (device->subgroup_size_control &&
-                                                  device->subgroup_min_size <= 32u &&
-                                                  device->subgroup_max_size >= 32u);
-                    const bool rdna2_q4_k_n1_large = !ggml_vk_agx_tuning_disabled() &&
-                                                     device->vendor_id == VK_VENDOR_ID_AMD &&
-                                                     device->architecture == vk_device_architecture::AMD_RDNA2 &&
-                                                     rdna2_wave32_ok &&
-                                                     w == DMMV_WG_SIZE_LARGE &&
-                                                     shader.type == GGML_TYPE_Q4_K && i == 0;
-                    if (rdna2_q4_k_n1_large) {
-                        // Evolved by Sandrune-Evolve (ABBA +6.49% on Steam Deck RDNA2: 71.14 -> 75.76 GB/s,
-                        // 90.0% BW roof, max_diff=0.0): 128t wave32 hybrid reduction, rows=6, MMVQ_K_UNROLL=1.
-                        rows = 6u;
-                    }
                     if (nv_turing_plus_dmmv) {
                         // Empirically tuned on Turing (RTX 2060): amortizes Q8_1 loads across rows
                         // (+13%..+58% n=1, +42% K=4096, 2.16x..2.17x n=4..8 batched decode).
@@ -5166,10 +5151,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     uint32_t den_rows = rows;
                     uint32_t req_sg_int = subgroup_size_int;
                     std::vector<uint32_t> mmvq_spec = { wg_size_subgroup_int, rows, i + 1 };
-                    if (rdna2_q4_k_n1_large) {
-                        mmvq_spec[0] = 128u;
-                        mmvq_spec.push_back(1u); // constantID=3: MMVQ_K_UNROLL = 1
+                    if (!ggml_vk_agx_tuning_disabled() &&
+                        device->vendor_id == VK_VENDOR_ID_AMD &&
+                        device->architecture == vk_device_architecture::AMD_RDNA2 &&
+                        ((device->subgroup_size == 32u) || (device->subgroup_size_control && device->subgroup_min_size <= 32u && device->subgroup_max_size >= 32u)) &&
+                        w == DMMV_WG_SIZE_LARGE && i == 0 && shader.type == GGML_TYPE_Q4_K) {
+                        // Evolved by Sandrune-Evolve (ABBA +6.49% on Steam Deck RDNA2: 71.14 -> 75.76 GB/s,
+                        // 90.0% BW roof, max_diff=0.0): 128t wave32 hybrid reduction, rows=6, MMVQ_K_UNROLL=1.
+                        den_rows = 6u;
                         req_sg_int = 32u;
+                        mmvq_spec = { 128u, 6u, i + 1, 1u }; // constantID=3: MMVQ_K_UNROLL = 1
                     }
                     ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],
                                             shader.name, shader.spv_size, shader.spv_data, "main", mul_mat_vec_num_bindings,
@@ -8771,6 +8762,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         if (!ggml_vk_agx_tuning_disabled() &&
             ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
             ctx->device->architecture == vk_device_architecture::AMD_RDNA2 &&
+            ((ctx->device->subgroup_size == 32u) || (ctx->device->subgroup_size_control && ctx->device->subgroup_min_size <= 32u && ctx->device->subgroup_max_size >= 32u)) &&
             a_type == GGML_TYPE_Q4_K && num_cols == 1u &&
             m <= 8192u && k >= 1024u) {
             // Evolved by Sandrune-Evolve (ABBA +6.49% on Steam Deck RDNA2: 71.14 -> 75.76 GB/s, 90.0% roof):

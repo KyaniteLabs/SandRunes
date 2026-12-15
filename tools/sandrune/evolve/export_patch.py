@@ -816,11 +816,14 @@ def _patch_mul_mat_vecq_comp(
         for w in mv_winners  # type: ignore[union-attr]
     )
     needs_q8_hoist = (mv_q8 is not None and mv_q8[0].use_hoist == 1)
-    needs_spec = needs_q8_hoist or any(
-        w[0].k_unroll != 4 or (w[0].use_hoist == 0 and w[0].quant_type == "q4_K")
+    needs_ku_spec = any(w[0].k_unroll != 4 for w in mv_winners)  # type: ignore[union-attr]
+    needs_hoist_spec = needs_q8_hoist or any(
+        w[0].use_hoist == 0 and w[0].quant_type == "q4_K"
         for w in mv_winners  # type: ignore[union-attr]
     )
-    if not needs_multisg and not needs_spec:
+    has_ku_decl = "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;" in mv_src
+    needs_ku_patch = needs_ku_spec and not has_ku_decl
+    if not needs_multisg and not needs_ku_patch and not needs_hoist_spec:
         return mv_src
 
     src = mv_src
@@ -851,128 +854,133 @@ def _patch_mul_mat_vecq_comp(
         )
         src = _replace_exact(src, old_first_row, new_first_row, 1, "first_row in mul_mat_vecq.comp")
 
-    if needs_spec:
+    if needs_ku_patch or needs_hoist_spec:
         if needs_q8_hoist:
             old_hoist_if = "#if (defined(DATA_A_QUANT_LEGACY) && !(defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8))) || defined(DATA_A_MXFP4) || (defined(DATA_A_IQ4_NL) && !(defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8)))"
             new_hoist_if = "#if (defined(DATA_A_QUANT_LEGACY) && !defined(DATA_A_Q8_0) && !(defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8))) || defined(DATA_A_MXFP4) || (defined(DATA_A_IQ4_NL) && !(defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8)))"
             src = _replace_exact(src, old_hoist_if, new_hoist_if, 1, "MMVQ_USE_HOIST Q8_0 guard in mul_mat_vecq.comp")
 
-        has_ku_decl = "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;" in src
         if has_ku_decl:
-            old_ls = (
-                "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;\n"
-                "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;"
-            )
-            new_ls = (
-                "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;\n"
-                "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;\n"
-                "layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"
-            )
+            if needs_hoist_spec:
+                old_ls = (
+                    "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;\n"
+                    "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;"
+                )
+                new_ls = (
+                    "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;\n"
+                    "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;\n"
+                    "layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"
+                )
+                if needs_q8_hoist:
+                    new_ls += "\nlayout(constant_id = 5) const uint MMVQ_Q8_HOIST = 0u;"
+                src = _replace_exact(src, old_ls, new_ls, 1, "local_size_x_id in mul_mat_vecq.comp")
         else:
             old_ls = "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;"
             new_ls = (
                 "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;\n"
-                "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;\n"
-                "layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"
+                "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;"
             )
-        if needs_q8_hoist:
-            new_ls += "\nlayout(constant_id = 5) const uint MMVQ_Q8_HOIST = 0u;"
-        src = _replace_exact(src, old_ls, new_ls, 1, "local_size_x_id in mul_mat_vecq.comp")
+            if needs_hoist_spec:
+                new_ls += "\nlayout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"
+            if needs_q8_hoist:
+                new_ls += "\nlayout(constant_id = 5) const uint MMVQ_Q8_HOIST = 0u;"
+            src = _replace_exact(src, old_ls, new_ls, 1, "local_size_x_id in mul_mat_vecq.comp")
 
-        old_iter_hoist = (
-            "#if MMVQ_USE_HOIST\n"
-            "    // Load and unpack the weight block once per row, then reuse it for all columns.\n"
-            "#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))\n"
-            "    const bool hoist_a = (NUM_COLS > 1u);\n"
-            "#else\n"
-            "    const bool hoist_a = true;\n"
-            "#endif\n"
-            "    a_tile a_tiles[NUM_ROWS];\n"
-            "    if (hoist_a) {\n"
-            "        uint ibi = first_row*p.ncols;\n"
-            "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
-            "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
-            "            ibi += p.ncols;\n"
-            "            a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);\n"
-            "        }\n"
-            "    }\n"
-            "#endif"
-        )
-        q8_hoist_branch = (
-            "#elif defined(DATA_A_Q8_0) && !defined(Q8_0_SB8)\n"
-            "    const bool hoist_a = (MMVQ_Q8_HOIST != 0u);\n"
-            if needs_q8_hoist
-            else ""
-        )
-        new_iter_hoist = (
-            "#if MMVQ_USE_HOIST\n"
-            "    // Load and unpack the weight block once per row, then reuse it for all columns.\n"
-            "#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))\n"
-            "    const bool hoist_a = (NUM_COLS > 1u);\n"
-            + q8_hoist_branch
-            + "#else\n"
-            "    const bool hoist_a = true;\n"
-            "#endif\n"
-            "    a_tile a_tiles[NUM_ROWS];\n"
-            "    if (hoist_a && MMVQ_ALLOW_HOIST != 0u) {\n"
-            "        uint ibi = first_row*p.ncols;\n"
-            "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
-            "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
-            "            ibi += p.ncols;\n"
-            "            a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);\n"
-            "        }\n"
-            "    }\n"
-            "#endif"
-        )
-        src = _replace_exact(src, old_iter_hoist, new_iter_hoist, 1, "iter hoist block in mul_mat_vecq.comp")
+        if needs_hoist_spec:
+            old_iter_hoist = (
+                "#if MMVQ_USE_HOIST\n"
+                "    // Load and unpack the weight block once per row, then reuse it for all columns.\n"
+                "#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))\n"
+                "    const bool hoist_a = (NUM_COLS > 1u);\n"
+                "#else\n"
+                "    const bool hoist_a = true;\n"
+                "#endif\n"
+                "    a_tile a_tiles[NUM_ROWS];\n"
+                "    if (hoist_a) {\n"
+                "        uint ibi = first_row*p.ncols;\n"
+                "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+                "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+                "            ibi += p.ncols;\n"
+                "            a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);\n"
+                "        }\n"
+                "    }\n"
+                "#endif"
+            )
+            q8_hoist_branch = (
+                "#elif defined(DATA_A_Q8_0) && !defined(Q8_0_SB8)\n"
+                "    const bool hoist_a = (MMVQ_Q8_HOIST != 0u);\n"
+                if needs_q8_hoist
+                else ""
+            )
+            new_iter_hoist = (
+                "#if MMVQ_USE_HOIST\n"
+                "    // Load and unpack the weight block once per row, then reuse it for all columns.\n"
+                "#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))\n"
+                "    const bool hoist_a = (NUM_COLS > 1u);\n"
+                + q8_hoist_branch
+                + "#else\n"
+                "    const bool hoist_a = true;\n"
+                "#endif\n"
+                "    a_tile a_tiles[NUM_ROWS];\n"
+                "    if (hoist_a && MMVQ_ALLOW_HOIST != 0u) {\n"
+                "        uint ibi = first_row*p.ncols;\n"
+                "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+                "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+                "            ibi += p.ncols;\n"
+                "            a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);\n"
+                "        }\n"
+                "    }\n"
+                "#endif"
+            )
+            src = _replace_exact(src, old_iter_hoist, new_iter_hoist, 1, "iter hoist block in mul_mat_vecq.comp")
 
-        old_iter_dot = (
-            "#if MMVQ_USE_HOIST\n"
-            "        if (hoist_a) {\n"
-            "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
-            "                temp[j][n] += dot_a_tile(a_tiles[n]);\n"
-            "            }\n"
-            "        } else {\n"
-            "            uint ibi = first_row*p.ncols;\n"
-            "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
-            "                const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
-            "                ibi += p.ncols;\n"
-            "                temp[j][n] += dot_a_tile(load_a_tile(a_block_idx, b_qs_idx));\n"
-            "            }\n"
-            "        }\n"
-            "#else\n"
-            "        uint ibi = first_row*p.ncols;\n"
-            "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
-            "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
-            "            ibi += p.ncols;\n"
-            "            temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);\n"
-            "        }\n"
-            "#endif"
-        )
-        new_iter_dot = (
-            "#if MMVQ_USE_HOIST\n"
-            "        if (hoist_a && MMVQ_ALLOW_HOIST != 0u) {\n"
-            "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
-            "                temp[j][n] += dot_a_tile(a_tiles[n]);\n"
-            "            }\n"
-            "        } else {\n"
-            "            uint ibi = first_row*p.ncols;\n"
-            "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
-            "                const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
-            "                ibi += p.ncols;\n"
-            "                temp[j][n] += dot_a_tile(load_a_tile(a_block_idx, b_qs_idx));\n"
-            "            }\n"
-            "        }\n"
-            "#else\n"
-            "        uint ibi = first_row*p.ncols;\n"
-            "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
-            "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
-            "            ibi += p.ncols;\n"
-            "            temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);\n"
-            "        }\n"
-            "#endif"
-        )
-        src = _replace_exact(src, old_iter_dot, new_iter_dot, 1, "iter dot block in mul_mat_vecq.comp")
+            old_iter_dot = (
+                "#if MMVQ_USE_HOIST\n"
+                "        if (hoist_a) {\n"
+                "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+                "                temp[j][n] += dot_a_tile(a_tiles[n]);\n"
+                "            }\n"
+                "        } else {\n"
+                "            uint ibi = first_row*p.ncols;\n"
+                "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+                "                const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+                "                ibi += p.ncols;\n"
+                "                temp[j][n] += dot_a_tile(load_a_tile(a_block_idx, b_qs_idx));\n"
+                "            }\n"
+                "        }\n"
+                "#else\n"
+                "        uint ibi = first_row*p.ncols;\n"
+                "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+                "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+                "            ibi += p.ncols;\n"
+                "            temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);\n"
+                "        }\n"
+                "#endif"
+            )
+            new_iter_dot = (
+                "#if MMVQ_USE_HOIST\n"
+                "        if (hoist_a && MMVQ_ALLOW_HOIST != 0u) {\n"
+                "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+                "                temp[j][n] += dot_a_tile(a_tiles[n]);\n"
+                "            }\n"
+                "        } else {\n"
+                "            uint ibi = first_row*p.ncols;\n"
+                "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+                "                const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+                "                ibi += p.ncols;\n"
+                "                temp[j][n] += dot_a_tile(load_a_tile(a_block_idx, b_qs_idx));\n"
+                "            }\n"
+                "        }\n"
+                "#else\n"
+                "        uint ibi = first_row*p.ncols;\n"
+                "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+                "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+                "            ibi += p.ncols;\n"
+                "            temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);\n"
+                "        }\n"
+                "#endif"
+            )
+            src = _replace_exact(src, old_iter_dot, new_iter_dot, 1, "iter dot block in mul_mat_vecq.comp")
 
         if "if (MMVQ_K_UNROLL == 1u) {" not in src:
             old_loop = (
@@ -1904,6 +1912,9 @@ def _patch_amd_rdna2_ggml_vulkan_cpp(
             else:
                 spec_anchor = "        spec.push_back(0u);                     // constantID=15: stream_k"
                 src = _replace_exact(src, spec_anchor, roll_block + spec_anchor, 1, "ggml_vk_mul_mm_spec_quant stream_k anchor")
+        elif existing_roll_re.search(src):
+            src, n_rep = existing_roll_re.subn("", src)
+            _require_anchor(n_rep == 1, f"Expected 1 existing RDNA2 ROLL_SCALAR_K block to remove, found {n_rep}")
 
     # 2. AMD RDNA2 mul_mat_vecq overrides (rows, block_size, MMVQ_K_UNROLL, dmmv_wg)
     mv_items = [
@@ -1930,7 +1941,6 @@ def _patch_amd_rdna2_ggml_vulkan_cpp(
                 f"                        ((device->subgroup_size == {g.warp_size}u) || (device->subgroup_size_control && device->subgroup_min_size <= {g.warp_size}u && device->subgroup_max_size >= {g.warp_size}u)) &&",
                 f"                        w == {w_macro} && i == 0 && shader.type == {enum_str}) {{",
                 f"                        // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +{spd:.2f}%):",
-                f"                        rows = {g.num_rows}u;",
                 f"                        den_rows = {g.num_rows * sg_mult}u;",
                 f"                        req_sg_int = {g.warp_size}u;",
                 f"                        mmvq_spec = {{ {g.block_size}u, {g.num_rows}u, i + 1, {g.k_unroll}u }};",
@@ -1945,6 +1955,7 @@ def _patch_amd_rdna2_ggml_vulkan_cpp(
                 "        if (!ggml_vk_agx_tuning_disabled() &&\n"
                 "            ctx->device->vendor_id == VK_VENDOR_ID_AMD &&\n"
                 "            ctx->device->architecture == vk_device_architecture::AMD_RDNA2 &&\n"
+                f"            ((ctx->device->subgroup_size == {g.warp_size}u) || (ctx->device->subgroup_size_control && ctx->device->subgroup_min_size <= {g.warp_size}u && ctx->device->subgroup_max_size >= {g.warp_size}u)) &&\n"
                 f"            a_type == {enum_str} && num_cols == 1u &&\n"
                 "            m <= 8192u && k >= 1024u) {\n"
                 f"            // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +{spd:.2f}%):\n"
@@ -1958,17 +1969,29 @@ def _patch_amd_rdna2_ggml_vulkan_cpp(
             "                                            sizeof(vk_mat_vec_push_constants), {den_rows, 1, 1}, mmvq_spec,\n"
             "                                            1, true, use_subgroups, req_sg_int);"
         )
+        existing_rdna2_pipe_re = re.compile(
+            r"                    if \(!ggml_vk_agx_tuning_disabled\(\) &&\n"
+            r"                        device->vendor_id == VK_VENDOR_ID_AMD &&\n"
+            r"                        device->architecture == vk_device_architecture::AMD_RDNA2 &&.*?\n"
+            r"                    \}\n"
+            + re.escape(create_anchor_modern),
+            re.DOTALL,
+        )
+        pipe_replacement = "\n".join(pipe_branches) + "\n                    }\n" + create_anchor_modern
         create_anchor_legacy = (
             "                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],\n"
             "                                            shader.name, shader.spv_size, shader.spv_data, \"main\", mul_mat_vec_num_bindings,\n"
             "                                            sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1},\n"
             "                                            1, true, use_subgroups, subgroup_size_int);"
         )
-        if create_anchor_modern in src:
+        if existing_rdna2_pipe_re.search(src):
+            src, n_rep = existing_rdna2_pipe_re.subn(lambda _m: pipe_replacement, src)
+            _require_anchor(n_rep == 1, f"Expected 1 existing RDNA2 q8_1 pipeline block, found {n_rep}")
+        elif create_anchor_modern in src:
             src = _replace_exact(
                 src,
                 create_anchor_modern,
-                "\n".join(pipe_branches) + "\n                    }\n" + create_anchor_modern,
+                pipe_replacement,
                 1,
                 "RDNA2 q8_1 pipeline create anchor",
             )

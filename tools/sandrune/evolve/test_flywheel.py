@@ -1318,6 +1318,62 @@ class TestFlywheelController(unittest.TestCase):
         self.assertEqual(src_lu0.count("[[unroll]] for (uint l = loadstride_b; l < BN; l += loadstride_b)"), 0)
         self.assertEqual(src_lu0.count("[[dont_unroll]] for (uint l = loadstride_b; l < BN; l += loadstride_b)"), 1)
 
+        # PR #41 P1-1: _eval_candidate_remote_abba normalizes NVIDIA (stack_bytes==0, spill_count=None) to spills=0
+        # while keeping (None, None) -> None (fail closed) and stack_bytes > 0 -> positive spills.
+        nv_prof_eval = flywheel.get_device_profile("nvidia_turing")
+        base_nv_q8 = baseline_genome(nv_prof_eval, "mul_mm_cm1", "q8_0", 4096, 512, 14336)
+        cfg_nv_eval = flywheel.FlywheelConfig(
+            op="mul_mm_cm1", quant_type="q8_0", m=4096, n=512, k=14336,
+            baseline_us=1000.0, eval_host=hardware_eval.REMOTE_HOST, eval_gpu_index=0,
+        )
+        cand_nv_eval = flywheel.FlywheelCandidate(
+            candidate_id="cand_nv_spills", axis="glsl_variant", genome=base_nv_q8, rationale="test",
+        )
+        dummy_emitted = mock.MagicMock()
+        fg_nv = flywheel.FormalGateResult(
+            candidate_id="cand_nv_spills",
+            passed=True,
+            reasons=(),
+            prefilter=None,
+            emitted=dummy_emitted,
+            baseline_emitted=dummy_emitted,
+            cert=None,
+            bindings=None,
+            trace=None,
+            event_cert=None,
+            cert_status="proved",
+            event_status="proved",
+            candidate_spv_sha256="a" * 64,
+            baseline_spv_sha256="b" * 64,
+        )
+        diag_nv = mock.MagicMock()
+
+        def _nv_abba(stack_b: Optional[int], spill_c: Optional[int]) -> hardware_eval.AbbaResult:
+            return hardware_eval.AbbaResult(
+                True, True, True, True, 1e-6, 1e-6, 0.0, 162, 104, 32768, 35840,
+                1000.0, 875.0, 9000.0, 10285.0, 14.28, 12.0, 16.0, 5.0, "",
+                0, spill_c, 0, stack_b, 32, 32,
+            )
+
+        with mock.patch("tools.sandrune.evolve.flywheel.run_remote_abba", return_value=_nv_abba(0, None)):
+            m_zero = flywheel._eval_candidate_remote_abba(
+                cand_nv_eval, fg_nv, diag_nv, cfg_nv_eval, base_nv_q8, profile=nv_prof_eval,
+            )
+        self.assertEqual(m_zero.spills, 0)
+        self.assertEqual(m_zero.stack_bytes, 0)
+
+        with mock.patch("tools.sandrune.evolve.flywheel.run_remote_abba", return_value=_nv_abba(None, None)):
+            m_unk = flywheel._eval_candidate_remote_abba(
+                cand_nv_eval, fg_nv, diag_nv, cfg_nv_eval, base_nv_q8, profile=nv_prof_eval,
+            )
+        self.assertIsNone(m_unk.spills)
+
+        with mock.patch("tools.sandrune.evolve.flywheel.run_remote_abba", return_value=_nv_abba(16, None)):
+            m_pos = flywheel._eval_candidate_remote_abba(
+                cand_nv_eval, fg_nv, diag_nv, cfg_nv_eval, base_nv_q8, profile=nv_prof_eval,
+            )
+        self.assertEqual(m_pos.spills, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

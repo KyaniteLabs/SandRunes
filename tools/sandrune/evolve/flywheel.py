@@ -1809,6 +1809,8 @@ def _eval_candidate_remote_abba(
     spills: Optional[int] = res.b_spill_count
     if res.b_stack_bytes is not None and res.b_stack_bytes > 0:
         spills = (spills or 0) + max(1, res.b_stack_bytes // 4)
+    elif spills is None and res.b_stack_bytes == 0:
+        spills = 0
     return AbbaMeasurement(
         ok=res.ok,
         baseline_us=a_us,

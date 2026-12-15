@@ -2548,13 +2548,39 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
             r2_ptxt = r2_patch_p.read_text(encoding="utf-8")
             self.assertIn("AMD_RDNA2", r2_ptxt)
             self.assertIn("ROLL_SCALAR_K", r2_ptxt)
-            self.assertIn("rows = 6u", r2_ptxt)
+            self.assertIn("den_rows = 6u;", r2_ptxt)
+            self.assertNotIn("                        rows = 6u;", r2_ptxt)
+            self.assertNotIn("MMVQ_ALLOW_HOIST", r2_ptxt)
             self.assertIn("DMMV_WG_SIZE_LARGE", r2_ptxt)
             chk_r2 = subprocess.run(
                 ["git", "apply", "--check", str(r2_patch_p)],
                 cwd=str(repo_root), capture_output=True, text=True, check=False,
             )
             self.assertEqual(chk_r2.returncode, 0, chk_r2.stderr)
+
+            # PR #41 P1-2 / P2-2: Re-exporting unrolled mm_m_q4k removes stale ROLL_SCALAR_K,
+            # and re-exporting mv_q4k_n1 replaces (never duplicates) the RDNA2 q8_1 pipeline block.
+            rdna2_unroll_arch = ConstrainedMapElitesArchive()
+            win_r2_mm_q4k_u1 = replace(win_r2_mm_q4k, k_loop_unroll=1)
+            win_r2_mv_q4k_r4 = replace(win_r2_mv_q4k, num_rows=4, k_unroll=2)
+            _add_win(rdna2_unroll_arch, "amd_rdna2", "mul_mm_scalar", "q4_K", 4096, 64, 4096, win_r2_mm_q4k_u1, 16.0, 1400.0)
+            _add_win(rdna2_unroll_arch, "amd_rdna2", "mul_mat_vecq", "q4_K", 4096, 1, 14336, win_r2_mv_q4k_r4, 7.5, 272.0)
+            r2_u1_p = Path(td) / "rdna2_u1.json"
+            r2_u1_patch_p = Path(td) / "rdna2_u1.patch"
+            rdna2_unroll_arch.save(r2_u1_p)
+            export_amd_rdna2_patch(r2_u1_p, r2_u1_patch_p, min_speedup_pct=3.0, require_hardware=True)
+            r2_u1_txt = r2_u1_patch_p.read_text(encoding="utf-8")
+            self.assertIn("-            spec[14] = 1u;  // constantID=14: RDNA2 ROLL_SCALAR_K", r2_u1_txt)
+            self.assertNotIn("+            spec[14] = 1u;", r2_u1_txt)
+            self.assertIn("-                        den_rows = 6u;", r2_u1_txt)
+            self.assertIn("+                        den_rows = 4u;", r2_u1_txt)
+            self.assertNotIn("                        rows = 4u;", r2_u1_txt)
+            self.assertNotIn("MMVQ_ALLOW_HOIST", r2_u1_txt)
+            chk_r2_u1 = subprocess.run(
+                ["git", "apply", "--check", str(r2_u1_patch_p)],
+                cwd=str(repo_root), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(chk_r2_u1.returncode, 0, chk_r2_u1.stderr)
 
 
 if __name__ == "__main__":
