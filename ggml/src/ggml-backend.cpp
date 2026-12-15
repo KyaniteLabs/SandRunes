@@ -2715,11 +2715,7 @@ void ggml_backend_sched_share_buffers(ggml_backend_sched_t sched, ggml_backend_s
             src->shared->user   = src;
         }
     }
-    std::unique_lock<std::mutex> lock(src->shared->mtx);
-    const std::thread::id self = std::this_thread::get_id();
-    src->shared->cv.wait(lock, [&]() {
-        return (!src->shared->owner_active && src->shared->lease_depth == 0) || src->shared->owner_thread == self;
-    });
+    ggml_backend_sched_lease_scope lease(src);
     if (sched->shared == src->shared) {
         return;
     }
@@ -2728,10 +2724,13 @@ void ggml_backend_sched_share_buffers(ggml_backend_sched_t sched, ggml_backend_s
     ggml_backend_sched_synchronize_locked(sched);
     ggml_gallocr_share_buffers(sched->galloc, src->galloc);
 
-    sched->shared = src->shared;
-    sched->shared->n_refs++;
-    sched->buffers_borrowed = true;
-    sched->is_alloc = false;
+    {
+        std::lock_guard<std::mutex> lock(src->shared->mtx);
+        sched->shared = src->shared;
+        sched->shared->n_refs++;
+        sched->buffers_borrowed = true;
+        sched->is_alloc = false;
+    }
 }
 
 bool ggml_backend_sched_acquire(ggml_backend_sched_t sched) {
