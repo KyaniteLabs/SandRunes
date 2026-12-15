@@ -5,6 +5,7 @@
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "ggml.h"
+#include "ggml-common.h"
 #include "ggml-qsa.h"
 #include "unary-ops.h"
 #include "vec.h"
