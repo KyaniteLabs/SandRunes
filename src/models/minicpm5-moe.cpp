@@ -397,20 +397,13 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
 
     const char * env_adapter = getenv_minicpm5_or_lfm2("MINICPM5_LOOP_ADAPTER", "LFM2_LOOP_ADAPTER");
 
-    // Dispatch KLOP v3 before legacy env parsing and before the passes >= 2 branch.
-    // A malformed or incompatible v3 never enters v2 or the stock graph.
+    // Probe adapter header magic before any legacy pass-count branching:
+    // unreadable, truncated (< 8 B), unrecognized, or unsupported adapter files fail closed
+    // immediately and NEVER silently fall through to stock execution (even if LOOP_PASSES=1).
     bool is_kloop_v3 = false;
     if (env_adapter != nullptr) {
-        std::ifstream peek_in(env_adapter, std::ios::binary);
-        if (peek_in) {
-            uint8_t peek8[8] = {};
-            peek_in.read(reinterpret_cast<char *>(peek8), sizeof(peek8));
-            if (peek_in.gcount() == 8 &&
-                kyanite::minicpm5_kloop_v3::detect_kloop_format(peek8, sizeof(peek8)) ==
-                    kyanite::minicpm5_kloop_v3::KloopFormat::KLOP_V3) {
-                is_kloop_v3 = true;
-            }
-        }
+        const auto adapter_fmt = kyanite::minicpm5_kloop_v3::probe_kloop_adapter_file(env_adapter);
+        is_kloop_v3 = (adapter_fmt == kyanite::minicpm5_kloop_v3::KloopFormat::KLOP_V3);
     }
 
     if (is_kloop_v3) {
@@ -426,6 +419,16 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
         env_ov.has_halt_thresh      = env_either_nonblank("MINICPM5_LOOP_HALT_THRESH", "LFM2_LOOP_HALT_THRESH");
         env_ov.tls_passes_override  = g_minicpm5_active_passes_override;
         kv3::reject_conflicting_v3_env(env_ov);
+
+        // Reject explicit --override-kv mutations of physical GGUF hyperparameters validated by v3.
+        if (!ml.kv_overrides.empty()) {
+            std::vector<std::string> override_keys;
+            override_keys.reserve(ml.kv_overrides.size());
+            for (const auto & kv : ml.kv_overrides) {
+                override_keys.push_back(kv.first);
+            }
+            kv3::reject_conflicting_v3_kv_overrides(override_keys);
+        }
 
         // Single private snapshot retained through load_arch_tensors (no reopen).
         std::vector<uint8_t> snapshot = kv3::read_file_snapshot(env_adapter);
@@ -448,6 +451,38 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
                 if (hparams.n_expert_used(il) != baseline_k) {
                     throw std::runtime_error(
                         "MINICPM5_LOOP_ADAPTER: .kloop v3 requires uniform physical baseline n_expert_used across MoE layers");
+                }
+            }
+        }
+
+        // Defense-in-depth: also verify baseline_k directly against un-overridden GGUF metadata.
+        if (ml.metadata != nullptr) {
+            const std::string exp_used_key = ml.llm_kv(LLM_KV_EXPERT_USED_COUNT);
+            const int exp_used_kid = gguf_find_key(ml.metadata, exp_used_key.c_str());
+            if (exp_used_kid >= 0) {
+                const enum gguf_type kv_t = gguf_get_kv_type(ml.metadata, exp_used_kid);
+                if (kv_t == GGUF_TYPE_UINT32) {
+                    const uint32_t raw_k = gguf_get_val_u32(ml.metadata, exp_used_kid);
+                    if (raw_k != baseline_k) {
+                        throw std::runtime_error(
+                            "MINICPM5_LOOP_ADAPTER: physical GGUF expert_used_count mismatch against overridden hparams");
+                    }
+                } else if (kv_t == GGUF_TYPE_INT32) {
+                    const int32_t raw_k = gguf_get_val_i32(ml.metadata, exp_used_kid);
+                    if (raw_k <= 0 || static_cast<uint32_t>(raw_k) != baseline_k) {
+                        throw std::runtime_error(
+                            "MINICPM5_LOOP_ADAPTER: physical GGUF expert_used_count mismatch against overridden hparams");
+                    }
+                } else if (kv_t == GGUF_TYPE_ARRAY &&
+                           gguf_get_arr_type(ml.metadata, exp_used_kid) == GGUF_TYPE_UINT32 &&
+                           gguf_get_arr_n(ml.metadata, exp_used_kid) == n_phys) {
+                    const auto * raw_arr = static_cast<const uint32_t *>(gguf_get_arr_data(ml.metadata, exp_used_kid));
+                    for (uint32_t il = hparams.n_layer_dense_lead; il < n_phys; ++il) {
+                        if (raw_arr[il] != baseline_k) {
+                            throw std::runtime_error(
+                                "MINICPM5_LOOP_ADAPTER: physical GGUF expert_used_count array mismatch against overridden hparams");
+                        }
+                    }
                 }
             }
         }

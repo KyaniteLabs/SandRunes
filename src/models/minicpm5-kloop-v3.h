@@ -173,6 +173,7 @@ struct KloopV3Pass {
 struct KloopV3Plan {
     uint32_t        plan_index = 0;
     uint32_t        T          = 0;
+    uint32_t        n_phys     = 0; // stored physical layer stride (N)
     LoopPlanMode    mode       = LoopPlanMode::EXPERT_ISO_COVERAGE;
     RepulsionPolicy policy     = RepulsionPolicy::HARD;
     float           beta       = 0.0f;
@@ -184,12 +185,23 @@ struct KloopV3Plan {
     std::vector<uint8_t>               active_slot_mask; // [logical_count], 1 if active
     uint32_t                           total_core_visits = 0;
 
-    int32_t slot_for(uint32_t pass_idx, uint32_t phys_layer, uint32_t n_phys) const {
-        if (pass_idx >= T || phys_layer >= n_phys) {
+    int32_t slot_for(uint32_t pass_idx, uint32_t phys_layer) const {
+        if (n_phys == 0u || pass_idx >= T || phys_layer >= n_phys) {
             return -1;
         }
-        return pass_layer_slot[static_cast<size_t>(pass_idx) * static_cast<size_t>(n_phys) +
-                               static_cast<size_t>(phys_layer)];
+        const size_t idx = static_cast<size_t>(pass_idx) * static_cast<size_t>(n_phys) +
+                           static_cast<size_t>(phys_layer);
+        if (idx >= pass_layer_slot.size()) {
+            return -1;
+        }
+        return pass_layer_slot[idx];
+    }
+
+    int32_t slot_for(uint32_t pass_idx, uint32_t phys_layer, uint32_t expected_n_phys) const {
+        if (expected_n_phys != n_phys) {
+            return -1;
+        }
+        return slot_for(pass_idx, phys_layer);
     }
 };
 
@@ -284,6 +296,11 @@ std::string             sha256_hex(const std::array<uint8_t, 32> & digest);
 KloopFormat detect_kloop_format(const uint8_t * data, size_t len, uint32_t * out_version = nullptr);
 KloopFormat detect_kloop_format_file(const std::string & path, uint32_t * out_version = nullptr);
 
+// Fail-closed adapter header probe used before any legacy pass-count branching:
+// rejects unreadable files, < 8 B truncations, unrecognized magics, and unsupported versions.
+KloopFormat probe_kloop_adapter_header(const uint8_t * data, size_t len, const std::string & source_desc);
+KloopFormat probe_kloop_adapter_file(const std::string & path);
+
 // Single private snapshot reader bounded to KLOOP_V3_MAX_FILE_BYTES (512 MiB)
 std::vector<uint8_t> read_file_snapshot(const std::string & path);
 
@@ -297,9 +314,10 @@ void decode_f32_span(const uint8_t * data, size_t len, const TensorSpan & span, 
 // Validate bundle compatibility against physical GGUF hyperparameters
 void validate_against_model(const KloopV3Bundle & bundle, const ModelCompatibility & model);
 
-// Validate MINICPM5_LOOP_PASS_SPEC and reject conflicting legacy env / TLS overrides
+// Validate MINICPM5_LOOP_PASS_SPEC and reject conflicting legacy env / TLS / KV overrides
 PassSpecSelection parse_pass_spec(const char * raw_spec, uint32_t num_plans, uint32_t scoring);
 void              reject_conflicting_v3_env(const EnvOverrides & env);
+void              reject_conflicting_v3_kv_overrides(const std::vector<std::string> & override_keys);
 
 } // namespace minicpm5_kloop_v3
 } // namespace kyanite

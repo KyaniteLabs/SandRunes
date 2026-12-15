@@ -2,6 +2,7 @@
 // fail-closed validator, and virtual KV-slot compiler (Astra 6.3 Patch 2).
 
 #include "minicpm5-kloop-v3.h"
+#include "kyanite_sha256.hpp"
 
 #include <array>
 #include <cmath>
@@ -13,9 +14,15 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace kv3 = kyanite::minicpm5_kloop_v3;
 
@@ -54,6 +61,94 @@ void require_throws(Fn && fn, const char * desc, const char * substr, const char
 }
 
 #define CHECK_THROWS(expr, substr) require_throws([&]() { (expr); }, #expr, (substr), __FILE__, __LINE__)
+
+// Exclusive RAII temporary directory/file helper (never touches pre-existing files)
+class ScopedTempDir {
+public:
+    ScopedTempDir() {
+        const std::filesystem::path base = std::filesystem::temp_directory_path();
+#if defined(__unix__) || defined(__APPLE__)
+        std::string tmpl = (base / "sandrune_kloop_v3_test_XXXXXX").string();
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        char * created = ::mkdtemp(buf.data());
+        if (created == nullptr) {
+            throw std::runtime_error("ScopedTempDir: mkdtemp failed");
+        }
+        dir_ = std::filesystem::path(created);
+#else
+        std::random_device rd;
+        std::mt19937_64 gen(rd());
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            const uint64_t r = gen();
+            const auto candidate = base / ("sandrune_kloop_v3_test_" + std::to_string(r));
+            std::error_code ec;
+            if (std::filesystem::create_directory(candidate, ec) && !ec) {
+                dir_ = candidate;
+                return;
+            }
+        }
+        throw std::runtime_error("ScopedTempDir: failed to create unique temp directory");
+#endif
+    }
+
+    ~ScopedTempDir() {
+        if (!dir_.empty()) {
+            std::error_code ec;
+            for (const auto & f : created_files_) {
+                std::filesystem::remove(f, ec);
+            }
+            std::filesystem::remove(dir_, ec);
+        }
+    }
+
+    ScopedTempDir(const ScopedTempDir &) = delete;
+    ScopedTempDir & operator=(const ScopedTempDir &) = delete;
+
+    std::filesystem::path write_exclusive(const std::string & name, const uint8_t * data, size_t len) {
+        const std::filesystem::path p = dir_ / name;
+#if defined(__unix__) || defined(__APPLE__)
+        const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) {
+            throw std::runtime_error("ScopedTempDir: exclusive open failed for " + p.string());
+        }
+        size_t off = 0u;
+        while (off < len) {
+            const ssize_t n = ::write(fd, data + off, len - off);
+            if (n <= 0) {
+                ::close(fd);
+                std::error_code ec;
+                std::filesystem::remove(p, ec);
+                throw std::runtime_error("ScopedTempDir: write failed for " + p.string());
+            }
+            off += static_cast<size_t>(n);
+        }
+        ::close(fd);
+#else
+        if (std::filesystem::exists(p)) {
+            throw std::runtime_error("ScopedTempDir: target file already exists: " + p.string());
+        }
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            throw std::runtime_error("ScopedTempDir: open failed for " + p.string());
+        }
+        if (len > 0u) {
+            ofs.write(reinterpret_cast<const char *>(data), static_cast<std::streamsize>(len));
+        }
+        if (!ofs) {
+            throw std::runtime_error("ScopedTempDir: write failed for " + p.string());
+        }
+#endif
+        created_files_.push_back(p);
+        return p;
+    }
+
+    const std::filesystem::path & path() const { return dir_; }
+
+private:
+    std::filesystem::path              dir_;
+    std::vector<std::filesystem::path> created_files_;
+};
 
 // Explicit little-endian writers for building test wire images in memory
 void push_bytes(std::vector<uint8_t> & buf, const void * src, size_t n) {
@@ -500,18 +595,20 @@ void test_golden_wire_vector() {
     kv3::decode_f32_span(wire.data(), wire.size(), b.mixers[0].norm_h, nh);
     CHECK(nh == std::vector<float>({ 1.0f, 1.0f, 1.0f, 1.0f }));
 
-    // File snapshot round-trip test
-    const auto tmp_path = std::filesystem::temp_directory_path() / "sandrune_test_golden_v3.kloop";
+    // File snapshot round-trip test (exclusive unique temp path with RAII cleanup)
+    std::filesystem::path created_dir;
     {
-        std::ofstream ofs(tmp_path, std::ios::binary);
-        ofs.write(reinterpret_cast<const char *>(wire.data()), static_cast<std::streamsize>(wire.size()));
+        ScopedTempDir tmp;
+        created_dir = tmp.path();
+        const auto tmp_path = tmp.write_exclusive("golden_v3.kloop", wire.data(), wire.size());
+        uint32_t detected_ver = 0u;
+        CHECK(kv3::detect_kloop_format_file(tmp_path.string(), &detected_ver) == kv3::KloopFormat::KLOP_V3);
+        CHECK(detected_ver == 3u);
+        CHECK(kv3::probe_kloop_adapter_file(tmp_path.string()) == kv3::KloopFormat::KLOP_V3);
+        const auto snap = kv3::read_file_snapshot(tmp_path.string());
+        CHECK(snap == wire);
     }
-    uint32_t detected_ver = 0u;
-    CHECK(kv3::detect_kloop_format_file(tmp_path.string(), &detected_ver) == kv3::KloopFormat::KLOP_V3);
-    CHECK(detected_ver == 3u);
-    const auto snap = kv3::read_file_snapshot(tmp_path.string());
-    CHECK(snap == wire);
-    std::filesystem::remove(tmp_path);
+    CHECK(!std::filesystem::exists(created_dir));
 }
 
 // ----------------------------------------------------------------------------
@@ -1221,6 +1318,140 @@ void test_legacy_format_boundary() {
     CHECK_THROWS(kv3::parse_kloop_v3(leg_pad), "magic");
 }
 
+// ----------------------------------------------------------------------------
+// 5. Targeted Audit Regression Tests (P1-1, P1-2, P2-3, P2-4, P2-5)
+// ----------------------------------------------------------------------------
+void test_p1_1_truncated_adapter_probe_fail_closed() {
+    const auto golden = build_wire_image(make_golden_config());
+    ScopedTempDir tmp;
+
+    // 0-byte, 4-byte, and 7-byte truncated prefixes of golden v3 MUST be rejected immediately
+    // by probe_kloop_adapter_file BEFORE any MINICPM5_LOOP_PASSES=1 branch can skip them.
+    for (size_t cut : { size_t(0), size_t(4), size_t(7) }) {
+        const auto p = tmp.write_exclusive(
+            "trunc_" + std::to_string(cut) + ".kloop", golden.data(), cut);
+        CHECK_THROWS(kv3::probe_kloop_adapter_file(p.string()), "truncated");
+    }
+
+    // Unrecognized magic, unsupported KLOP version (v9), and missing file must also fail closed
+    {
+        const uint8_t bogus[8] = { 'N', 'O', 'P', 'E', 1, 0, 0, 0 };
+        const auto p = tmp.write_exclusive("bogus.kloop", bogus, sizeof(bogus));
+        CHECK_THROWS(kv3::probe_kloop_adapter_file(p.string()), "unrecognized");
+    }
+    {
+        const uint8_t v9[8] = { 'K', 'L', 'O', 'P', 9, 0, 0, 0 };
+        const auto p = tmp.write_exclusive("v9.kloop", v9, sizeof(v9));
+        CHECK_THROWS(kv3::probe_kloop_adapter_file(p.string()), "unsupported KLOP version");
+    }
+    CHECK_THROWS(kv3::probe_kloop_adapter_file((tmp.path() / "does_not_exist.kloop").string()), "cannot open");
+
+    // 8-byte prefix of golden v3 identifies KLOP_V3 -> dispatches to v3 where both
+    // MINICPM5_LOOP_PASSES=1 and truncated header fail closed (never falls back to stock).
+    {
+        const auto p8 = tmp.write_exclusive("trunc_8.kloop", golden.data(), 8u);
+        CHECK(kv3::probe_kloop_adapter_file(p8.string()) == kv3::KloopFormat::KLOP_V3);
+        kv3::EnvOverrides passes1;
+        passes1.has_loop_passes = true;
+        CHECK_THROWS(kv3::reject_conflicting_v3_env(passes1), "MINICPM5_LOOP_PASSES");
+        CHECK_THROWS(kv3::parse_kloop_v3(kv3::read_file_snapshot(p8.string())), "shorter than 192");
+    }
+
+    // Valid legacy KLOOP4, KLOP v1, KLOP v2 headers pass the format probe cleanly
+    {
+        const uint8_t k4[8] = { 'K', 'L', 'O', 'O', 'P', '4', 0, 0 };
+        const uint8_t v1[8] = { 'K', 'L', 'O', 'P', 1, 0, 0, 0 };
+        const uint8_t v2[8] = { 'K', 'L', 'O', 'P', 2, 0, 0, 0 };
+        CHECK(kv3::probe_kloop_adapter_header(k4, sizeof(k4), "k4") == kv3::KloopFormat::LEGACY_V4);
+        CHECK(kv3::probe_kloop_adapter_header(v1, sizeof(v1), "v1") == kv3::KloopFormat::KLOP_V1);
+        CHECK(kv3::probe_kloop_adapter_header(v2, sizeof(v2), "v2") == kv3::KloopFormat::KLOP_V2);
+    }
+}
+
+void test_p1_2_kv_override_rejection() {
+    // Benign unrelated overrides are allowed
+    kv3::reject_conflicting_v3_kv_overrides({});
+    kv3::reject_conflicting_v3_kv_overrides({ "general.name", "minicpm5_moe.context_length" });
+
+    // Explicit --override-kv on expert_used_count and all v3-validated GGUF baseline keys MUST fail
+    const std::vector<std::string> forbidden_keys = {
+        "minicpm5_moe.expert_used_count",
+        "minicpm5_moe.expert_count",
+        "minicpm5_moe.block_count",
+        "minicpm5_moe.embedding_length",
+        "minicpm5_moe.leading_dense_block_count",
+        "minicpm5_moe.expert_group_count",
+        "minicpm5_moe.expert_group_used_count",
+        "minicpm5_moe.expert_weights_scale",
+        "minicpm5_moe.expert_weights_norm",
+        "minicpm5_moe.expert_gating_func",
+    };
+    for (const std::string & key : forbidden_keys) {
+        CHECK_THROWS(kv3::reject_conflicting_v3_kv_overrides({ "general.name", key }), "kv_override");
+    }
+}
+
+void test_p2_3_slot_lookup_internal_stride() {
+    const kv3::KloopV3Bundle b = kv3::parse_kloop_v3(build_wire_image(make_golden_config()));
+    const auto & plan = b.plans[0];
+
+    CHECK(plan.n_phys == 4u);
+    CHECK(plan.slot_for(0u, 1u) == 1);
+    CHECK(plan.slot_for(1u, 1u) == 4);
+    CHECK(plan.slot_for(1u, 1u, 4u) == 4);
+
+    // Mismatched external stride (exact reproducer: stride 5 on N=4 golden bundle) MUST return -1
+    CHECK(plan.slot_for(1u, 1u, 5u) == -1);
+    CHECK(plan.slot_for(1u, 1u, 3u) == -1);
+    CHECK(plan.slot_for(1u, 1u, 0u) == -1);
+
+    // Out-of-bounds pass / layer and preamble/coda lookups return -1
+    CHECK(plan.slot_for(1u, 4u) == -1);
+    CHECK(plan.slot_for(2u, 1u) == -1);
+    CHECK(plan.slot_for(0u, 0u) == -1);
+    CHECK(plan.slot_for(0u, 3u) == -1);
+}
+
+void test_p2_4_noncanonical_headless_halt_threshold() {
+    // Exact reproducer: mutate golden offset 52 (HAS_HALTING_HEAD clear) to 0.75f and recompute SHA-256
+    for (float bad_thresh : { 0.75f, 0.0f, 1.0f, 0.500001f, -0.0f }) {
+        auto buf = build_wire_image(make_golden_config());
+        patch_f32_le(buf, 52u, bad_thresh);
+        recompute_v3_checksum(buf);
+        CHECK_THROWS(kv3::parse_kloop_v3(buf), "canonical 0.5");
+    }
+
+    // With HAS_HALTING_HEAD set, valid thresholds in [0, 1] such as 0.75f ARE accepted
+    {
+        auto cfg = make_golden_config();
+        cfg.flags |= kv3::KLOOP_V3_FLAG_HAS_HALTING_HEAD;
+        cfg.halt_threshold = 0.75f;
+        const auto wire = build_wire_image(cfg);
+        const auto b    = kv3::parse_kloop_v3(wire);
+        CHECK(b.halting_head.present);
+        CHECK(b.header.halt_threshold == 0.75f);
+
+        auto bad = wire;
+        patch_f32_le(bad, 52u, 1.01f);
+        recompute_v3_checksum(bad);
+        CHECK_THROWS(kv3::parse_kloop_v3(bad), "halt_threshold");
+    }
+}
+
+void test_p2_5_shared_sha256_parity() {
+    // Verify kyanite::sha256 shared header matches FIPS 180-4 test vectors and kv3 wrapper
+    const auto empty_shared = kyanite::sha256::sha256_hex(kyanite::sha256::sha256_bytes(nullptr, 0u));
+    const auto empty_kv3    = kv3::sha256_hex(kv3::sha256_bytes(nullptr, 0u));
+    CHECK(empty_shared == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(empty_shared == empty_kv3);
+
+    const uint8_t abc[3] = { 'a', 'b', 'c' };
+    const auto abc_shared = kyanite::sha256::sha256_hex(kyanite::sha256::sha256_bytes(abc, 3u));
+    const auto abc_kv3    = kv3::sha256_hex(kv3::sha256_bytes(abc, 3u));
+    CHECK(abc_shared == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(abc_shared == abc_kv3);
+}
+
 } // namespace
 
 int main() {
@@ -1233,6 +1464,11 @@ int main() {
     test_semantic_rejections_with_valid_checksums();
     test_model_compat_pass_spec_and_env_conflicts();
     test_legacy_format_boundary();
+    test_p1_1_truncated_adapter_probe_fail_closed();
+    test_p1_2_kv_override_rejection();
+    test_p2_3_slot_lookup_internal_stride();
+    test_p2_4_noncanonical_headless_halt_threshold();
+    test_p2_5_shared_sha256_parity();
 
     if (g_tests_failed != 0) {
         std::cerr << "FAILED: " << g_tests_failed << " / " << g_tests_run << " checks failed\n";
