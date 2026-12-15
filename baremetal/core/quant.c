@@ -54,10 +54,28 @@ uint16_t bm_f32_to_fp16(float f) {
 }
 
 static inline int8_t round_q8_elem(float v) {
-    int32_t r = (v >= 0.0f) ? (int32_t)(v + 0.5f) : (int32_t)(v - 0.5f);
-    if (r > 127) r = 127;
-    if (r < -127) r = -127;
-    return (int8_t)r;
+    /* IEEE-754 round-half-to-even matching x86 ggml quantize_row_q8_0 */
+    if (v != v) {
+        return 0;
+    }
+    if (v >= 127.0f) {
+        return 127;
+    }
+    if (v <= -127.0f) {
+        return -127;
+    }
+    const int neg = (v < 0.0f);
+    const float av = neg ? -v : v;
+    const int32_t fl = (int32_t)av;
+    const float frac = av - (float)fl;
+    int32_t r = fl;
+    if (frac > 0.5f || (frac == 0.5f && (fl & 1) != 0)) {
+        r = fl + 1;
+    }
+    if (r > 127) {
+        r = 127;
+    }
+    return (int8_t)(neg ? -r : r);
 }
 
 void bm_quantize_row_q8_0(const float * x, struct bm_block_q8_0 * y, uint32_t k) {
@@ -71,7 +89,7 @@ void bm_quantize_row_q8_0(const float * x, struct bm_block_q8_0 * y, uint32_t k)
             if (v > amax) amax = v;
         }
         const float d = amax / 127.0f;
-        const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        const float id = (amax != 0.0f) ? (127.0f / amax) : 0.0f;
         y[i].d = bm_f32_to_fp16(d);
         for (uint32_t j = 0; j < BM_QK_32; ++j) {
             y[i].qs[j] = round_q8_elem(xb[j] * id);

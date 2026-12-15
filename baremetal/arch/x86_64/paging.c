@@ -5,8 +5,14 @@
 #define PTE_PS  (1ull << 7)
 #define PTE_NX  (1ull << 63)
 
+#define MSR_IA32_MTRRCAP      0x000000FEu
+#define MSR_IA32_MTRR_BASE0   0x00000200u
+#define MSR_IA32_MTRR_MASK0   0x00000201u
 #define MSR_IA32_PAT          0x00000277u
 #define MSR_IA32_MTRR_DEFTYPE 0x000002FFu
+
+#define MTRR_TYPE_UC 0x00u
+#define MTRR_TYPE_WC 0x01u
 
 static inline uint64_t rdmsr_u64(uint32_t msr) {
     uint32_t lo = 0, hi = 0;
@@ -36,7 +42,108 @@ static inline uint64_t pat_bits_2m(uint32_t idx) {
     return bits;
 }
 
-static int select_pat_indices(struct bm_boot * b) {
+static uint64_t align_down_u64(uint64_t v, uint64_t a) {
+    return v & ~(a - 1ull);
+}
+
+static uint64_t align_up_u64(uint64_t v, uint64_t a) {
+    uint64_t t = 0;
+    if (!bm_checked_add_u64(v, a - 1ull, &t)) return 0;
+    return t & ~(a - 1ull);
+}
+
+static int fb_mtrr_permits_wc(uint64_t fb_phys, uint64_t fb_size, uint64_t max_phys) {
+    if (fb_size == 0ull || fb_phys < 0x100000ull || max_phys <= BM_PAGE_SIZE) {
+        return 0;
+    }
+    uint64_t fb_end_raw = 0;
+    if (!bm_checked_add_u64(fb_phys, fb_size, &fb_end_raw) || fb_end_raw > max_phys) {
+        return 0;
+    }
+    uint64_t fb_start = align_down_u64(fb_phys, BM_PAGE_SIZE);
+    uint64_t fb_end   = align_up_u64(fb_end_raw, BM_PAGE_SIZE);
+    if (fb_end <= fb_start || ((fb_end - fb_start) / BM_PAGE_SIZE) > 65536ull) {
+        return 0;
+    }
+
+    uint32_t eax1 = 0, ebx1 = 0, ecx1 = 0, edx1 = 0;
+    cpuid_u32(1u, &eax1, &ebx1, &ecx1, &edx1);
+    if ((edx1 & (1u << 12)) == 0u) {
+        return 0; /* MTRRs unsupported */
+    }
+
+    uint64_t cap = rdmsr_u64(MSR_IA32_MTRRCAP);
+    uint32_t vcnt = (uint32_t)(cap & 0xFFu);
+    int wc_cap = (cap & (1ull << 10)) != 0ull;
+    if (!wc_cap || vcnt == 0u) {
+        return 0;
+    }
+    if (vcnt > 64u) {
+        vcnt = 64u;
+    }
+
+    uint64_t def = rdmsr_u64(MSR_IA32_MTRR_DEFTYPE);
+    int mtrr_enabled = (def & (1ull << 11)) != 0ull;
+    uint8_t def_type = (uint8_t)(def & 0xFFu);
+    if (!mtrr_enabled) {
+        return 0;
+    }
+
+    const uint64_t addr_mask = (max_phys - 1ull) & ~0xFFFull;
+    uint8_t  m_type[64];
+    uint64_t m_base[64];
+    uint64_t m_mask[64];
+    uint32_t n_valid = 0u;
+
+    for (uint32_t i = 0; i < vcnt; ++i) {
+        uint64_t base = rdmsr_u64(MSR_IA32_MTRR_BASE0 + 2u * i);
+        uint64_t mask = rdmsr_u64(MSR_IA32_MTRR_MASK0 + 2u * i);
+        if ((mask & (1ull << 11)) == 0ull) {
+            continue;
+        }
+        uint64_t pm = mask & addr_mask;
+        uint64_t pb = base & addr_mask;
+        if (pm == 0ull) {
+            return 0;
+        }
+        m_type[n_valid] = (uint8_t)(base & 0xFFu);
+        m_base[n_valid] = pb;
+        m_mask[n_valid] = pm;
+        ++n_valid;
+    }
+
+    for (uint64_t p = fb_start; p < fb_end; p += BM_PAGE_SIZE) {
+        int matched = 0;
+        int saw_wc = 0;
+        int saw_uc = 0;
+        int saw_other = 0;
+        for (uint32_t i = 0; i < n_valid; ++i) {
+            if ((p & m_mask[i]) == (m_base[i] & m_mask[i])) {
+                matched = 1;
+                if (m_type[i] == MTRR_TYPE_WC) {
+                    saw_wc = 1;
+                } else if (m_type[i] == MTRR_TYPE_UC) {
+                    saw_uc = 1;
+                } else {
+                    saw_other = 1;
+                }
+            }
+        }
+        if (saw_uc || saw_other) {
+            return 0;
+        }
+        if (!matched) {
+            if (def_type != MTRR_TYPE_WC) {
+                return 0;
+            }
+        } else if (!saw_wc) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int select_pat_indices(struct bm_boot * b, uint64_t max_phys) {
     uint64_t pat = rdmsr_u64(MSR_IA32_PAT);
     b->pat_msr = pat;
     int wb = -1, uc = -1, wc = -1;
@@ -49,12 +156,12 @@ static int select_pat_indices(struct bm_boot * b) {
     if (wb < 0 || uc < 0) {
         return 0;
     }
-    /* Select WC only if IA32_PAT already exposes WC and MTRRs are enabled/compatible */
-    uint64_t mtrr_def = rdmsr_u64(MSR_IA32_MTRR_DEFTYPE);
-    int mtrr_enabled = (mtrr_def & (1ull << 11)) != 0ull;
+    /* Select WC only if IA32_PAT exposes WC and effective MTRRs explicitly permit WC without UC/uncached aliasing */
     b->pat_wb_idx = (uint32_t)wb;
     b->pat_uc_idx = (uint32_t)uc;
-    b->pat_wc_idx = (wc >= 0 && mtrr_enabled) ? (uint32_t)wc : (uint32_t)uc;
+    b->pat_wc_idx = (wc >= 0 && fb_mtrr_permits_wc(b->gop.fb_phys, b->gop.fb_size, max_phys))
+                  ? (uint32_t)wc
+                  : (uint32_t)uc;
     return 1;
 }
 
@@ -145,16 +252,6 @@ static int range_contains(uint64_t addr, uint64_t start, uint64_t end) {
 
 static int ranges_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) {
     return a0 < a1 && b0 < b1 && a0 < b1 && b0 < a1;
-}
-
-static uint64_t align_down_u64(uint64_t v, uint64_t a) {
-    return v & ~(a - 1ull);
-}
-
-static uint64_t align_up_u64(uint64_t v, uint64_t a) {
-    uint64_t t = 0;
-    if (!bm_checked_add_u64(v, a - 1ull, &t)) return 0;
-    return t & ~(a - 1ull);
 }
 
 static int addr_in_wb_ram(const struct bm_boot * b, uint64_t addr, uint64_t size) {
@@ -270,10 +367,6 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
         return BM_ERR_MMU;
     }
 
-    if (!select_pat_indices(b)) {
-        return BM_ERR_MMU;
-    }
-
     uint32_t max_ext = 0, eb = 0, ec = 0, ed = 0;
     cpuid_u32(0x80000000u, &max_ext, &eb, &ec, &ed);
     uint32_t phys_bits = 36u;
@@ -284,6 +377,10 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
         if (phys_bits < 32u || phys_bits > 52u) phys_bits = 36u;
     }
     const uint64_t max_phys = (phys_bits >= 52u) ? (1ull << 52) : (1ull << phys_bits);
+
+    if (!select_pat_indices(b, max_phys)) {
+        return BM_ERR_MMU;
+    }
 
     /* Validate transition & allocation ranges against physical address width and overlap */
     uint64_t fb_end = 0;

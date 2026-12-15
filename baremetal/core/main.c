@@ -79,27 +79,19 @@ static void uart_put_escaped_piece(const uint8_t * p, uint32_t len) {
     bm_uart_putc('"');
 }
 
-static uint32_t argmax_f32(const float * v, uint32_t n) {
-    uint32_t best_i = 0;
-    float best_v = v[0];
-    for (uint32_t i = 1; i < n; ++i) {
-        if (v[i] > best_v) {
-            best_v = v[i];
-            best_i = i;
-        }
-    }
-    return best_i;
-}
-
 static _Noreturn void fail_and_exit(const struct bm_boot * b, const char * stage, int err) {
     bm_uart_puts("BM1 ERROR stage=");
     bm_uart_puts(stage);
     bm_uart_puts(" code=");
     bm_uart_puts(bm_err_name(err));
     bm_uart_puts("\n");
+#ifdef BM_CI
     if (b && b->ci_mode) {
         bm_ci_exit(0x21u);
     }
+#else
+    (void)b;
+#endif
     bm_halt_forever();
 }
 
@@ -124,9 +116,8 @@ static void emit_token_rec(
     uint32_t pos,
     uint32_t tok_id)
 {
-    uint32_t p0 = 0, p1 = 0;
-    bm_memcpy(&p0, run->piece_offsets + tok_id, 4);
-    bm_memcpy(&p1, run->piece_offsets + tok_id + 1u, 4);
+    uint32_t p0 = bm_read_le32(run->piece_offsets + (size_t)tok_id * 4u);
+    uint32_t p1 = bm_read_le32(run->piece_offsets + ((size_t)tok_id + 1u) * 4u);
     uint32_t plen = p1 - p0;
     const uint8_t * pbytes = run->piece_bytes + p0;
     uint32_t is_eog = run->eog_table[tok_id] ? 1u : 0u;
@@ -146,6 +137,21 @@ static void emit_token_rec(
             bm_console_putc(con, (char)pbytes[i]);
         }
     }
+}
+
+struct bm_emit_ctx {
+    struct bm_console * con;
+    const struct bm_run * run;
+};
+
+static void on_gen_logits(void * user, uint32_t pos, uint32_t n_vocab, const float * logits) {
+    (void)user;
+    emit_step_logits(pos, n_vocab, logits);
+}
+
+static void on_gen_token(void * user, uint32_t pos, uint32_t tok_id) {
+    struct bm_emit_ctx * ec = (struct bm_emit_ctx *)user;
+    emit_token_rec(ec->con, ec->run, pos, tok_id);
 }
 
 _Noreturn void bm_main(const struct bm_boot * b) {
@@ -179,7 +185,7 @@ _Noreturn void bm_main(const struct bm_boot * b) {
     bm_uart_put_u64(b->pat_uc_idx);
     bm_uart_puts(" wc=");
     bm_uart_put_u64(b->pat_wc_idx);
-    bm_uart_putc('\n');
+    bm_uart_puts(" large_2m=1 guard_ok=1 nx_ok=1 wp_ok=1\n");
 
     struct bm_console con;
     int gop_rc = bm_console_init(&con, &b->gop);
@@ -246,45 +252,19 @@ _Noreturn void bm_main(const struct bm_boot * b) {
         fail_and_exit(b, "logits_alloc", BM_ERR_OOM);
     }
 
-    uint32_t pos = 0;
-    uint32_t last_tok = 0;
-    uint32_t steps_done = 0;
-    uint32_t tokens_gen = 0;
-
-    for (uint32_t i = 0; i < run.n_prompt; ++i) {
-        uint32_t ptok = 0;
-        bm_memcpy(&ptok, run.prompt_ids + i, 4);
-        int frc = bm_forward(&ctx, ptok, pos, logits);
-        if (frc != BM_OK) {
-            fail_and_exit(b, "forward_prompt", frc);
-        }
-        if (b->ci_mode) {
-            emit_step_logits(pos, model.n_vocab, logits);
-        }
-        last_tok = argmax_f32(logits, model.n_vocab);
-        ++pos;
-        ++steps_done;
-    }
-
-    emit_token_rec(&con, &run, pos - 1u, last_tok);
-    ++tokens_gen;
-
-    for (uint32_t g = 1; g < run.n_gen; ++g) {
-        if (!b->ci_mode && run.eog_table[last_tok] != 0u) {
-            break;
-        }
-        int frc = bm_forward(&ctx, last_tok, pos, logits);
-        if (frc != BM_OK) {
-            fail_and_exit(b, "forward_gen", frc);
-        }
-        if (b->ci_mode) {
-            emit_step_logits(pos, model.n_vocab, logits);
-        }
-        last_tok = argmax_f32(logits, model.n_vocab);
-        emit_token_rec(&con, &run, pos, last_tok);
-        ++pos;
-        ++steps_done;
-        ++tokens_gen;
+    struct bm_emit_ctx emit_ctx = { &con, &run };
+    struct bm_gen_stats gen_stats;
+    int gen_rc = bm_generate(
+        &ctx,
+        &run,
+        logits,
+        b->ci_mode ? 0u : 1u,
+        b->ci_mode ? on_gen_logits : NULL,
+        on_gen_token,
+        &emit_ctx,
+        &gen_stats);
+    if (gen_rc != BM_OK) {
+        fail_and_exit(b, gen_stats.fail_stage ? gen_stats.fail_stage : "generate", gen_rc);
     }
 
     bm_console_puts(&con, "\n");
@@ -295,13 +275,15 @@ _Noreturn void bm_main(const struct bm_boot * b) {
     bm_uart_putc('\n');
 
     bm_uart_puts("BM1 DONE steps=");
-    bm_uart_put_u64(steps_done);
+    bm_uart_put_u64(gen_stats.steps_done);
     bm_uart_puts(" tokens=");
-    bm_uart_put_u64(tokens_gen);
+    bm_uart_put_u64(gen_stats.tokens_gen);
     bm_uart_putc('\n');
 
+#ifdef BM_CI
     if (b->ci_mode) {
         bm_ci_exit(0x10u);
     }
+#endif
     bm_halt_forever();
 }

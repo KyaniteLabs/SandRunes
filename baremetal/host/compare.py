@@ -90,6 +90,9 @@ def parse_ref_bin(path: Path) -> dict[str, object]:
         off += 8
         logits = list(struct.unpack_from(f"<{n_vocab}f", data, off))
         off += n_vocab * 4
+        for vi, val in enumerate(logits):
+            if not math.isfinite(val):
+                raise CompareError(f"Non-finite reference logit at pos={pos}, idx={vi}: {val}")
         steps.append({"pos": pos, "token_in": tok_in, "logits": logits})
 
     if off != len(data):
@@ -110,6 +113,11 @@ def parse_ref_bin(path: Path) -> dict[str, object]:
 
 
 def _argmax_and_margin(vec: list[float]) -> tuple[int, float]:
+    if not vec:
+        raise CompareError("Empty logit vector")
+    for vi, v in enumerate(vec):
+        if not math.isfinite(v):
+            raise CompareError(f"Non-finite logit at idx={vi}: {v}")
     best_i = 0
     best_v = vec[0]
     second_v = -math.inf
@@ -135,6 +143,30 @@ def _parse_kv_fields(parts: list[str]) -> dict[str, str]:
             raise CompareError(f"Invalid or duplicate key {k!r}")
         out[k] = v
     return out
+
+
+def _validate_map_ok(map_ok: dict[str, str]) -> None:
+    required_keys = ("cr3", "pat", "wb", "uc", "wc", "large_2m", "guard_ok", "nx_ok", "wp_ok")
+    for k in required_keys:
+        if k not in map_ok:
+            raise CompareError(f"Missing mandatory BM1 MAP_OK field: {k}")
+
+    for hex_key in ("cr3", "pat"):
+        val_s = map_ok[hex_key]
+        if not re.fullmatch(r"0x[0-9a-fA-F]+", val_s):
+            raise CompareError(f"Invalid BM1 MAP_OK {hex_key}={val_s!r}")
+    cr3_val = int(map_ok["cr3"], 16)
+    if cr3_val == 0 or (cr3_val & 0xFFF) != 0:
+        raise CompareError(f"Invalid BM1 MAP_OK cr3 address: {map_ok['cr3']!r}")
+
+    for idx_key in ("wb", "uc", "wc"):
+        val_s = map_ok[idx_key]
+        if not re.fullmatch(r"[0-7]", val_s):
+            raise CompareError(f"Invalid BM1 MAP_OK PAT index {idx_key}={val_s!r}")
+
+    for bool_key in ("large_2m", "guard_ok", "nx_ok", "wp_ok"):
+        if map_ok[bool_key] != "1":
+            raise CompareError(f"BM1 MAP_OK invariant {bool_key} failed: {map_ok[bool_key]!r}")
 
 
 def parse_bm1_serial(serial_text: str) -> dict[str, object]:
@@ -172,15 +204,21 @@ def parse_bm1_serial(serial_text: str) -> dict[str, object]:
     post_ebs = _parse_kv_fields(take_next("POST_EBS"))
     cpu_path = _parse_kv_fields(take_next("CPU_PATH"))
     map_ok = _parse_kv_fields(take_next("MAP_OK"))
+    _validate_map_ok(map_ok)
     model_sha_kv = _parse_kv_fields(take_next("MODEL_SHA"))
 
     logits_recs = []
     token_recs = []
+    events: list[tuple[str, int]] = []
+    last_tag: str | None = None
+    last_logits_pos: int | None = None
     gop_kv: dict[str, str] | None = None
     done_kv: dict[str, str] | None = None
 
     while idx < len(bm_lines):
         parts = bm_lines[idx].split(" ")
+        if len(parts) < 2:
+            raise CompareError(f"Malformed BM1 line: {bm_lines[idx]}")
         tag = parts[1]
         if tag == "ERROR" or tag == "TRAP":
             raise CompareError(f"Guest failure during execution: {bm_lines[idx]}")
@@ -191,6 +229,10 @@ def parse_bm1_serial(serial_text: str) -> dict[str, object]:
                 raise CompareError(f"Malformed BM1 LOGITS line: {bm_lines[idx]}")
             pos = int(parts[2])
             vocab = int(parts[3])
+            if pos != len(logits_recs):
+                raise CompareError(f"Out-of-order BM1 LOGITS pos={pos}, expected {len(logits_recs)}")
+            if vocab <= 0:
+                raise CompareError(f"Invalid vocab size in BM1 LOGITS: {vocab}")
             try:
                 raw = base64.b64decode(parts[4], validate=True)
             except Exception as exc:
@@ -208,6 +250,9 @@ def parse_bm1_serial(serial_text: str) -> dict[str, object]:
                 if not math.isfinite(val):
                     raise CompareError(f"Non-finite guest logit at pos={pos}, idx={vi}: {val}")
             logits_recs.append({"pos": pos, "vocab": vocab, "logits": vec})
+            events.append(("LOGITS", pos))
+            last_tag = "LOGITS"
+            last_logits_pos = pos
             idx += 1
         elif tag == "TOKEN":
             if gop_kv is not None or done_kv is not None:
@@ -215,17 +260,24 @@ def parse_bm1_serial(serial_text: str) -> dict[str, object]:
             if len(parts) != 6:
                 raise CompareError(f"Malformed BM1 TOKEN line: {bm_lines[idx]}")
             pos = int(parts[2])
+            if last_tag != "LOGITS" or last_logits_pos is None:
+                raise CompareError(f"BM1 TOKEN pos={pos} did not immediately follow BM1 LOGITS")
+            if pos != last_logits_pos:
+                raise CompareError(f"BM1 TOKEN pos={pos} mismatched preceding LOGITS pos={last_logits_pos}")
             tok_id = int(parts[3])
             piece = parts[4]
             eog_kv = _parse_kv_fields([parts[5]])
             if "eog" not in eog_kv or eog_kv["eog"] not in ("0", "1"):
                 raise CompareError(f"Malformed eog field in BM1 TOKEN: {parts[5]!r}")
             token_recs.append({"pos": pos, "id": tok_id, "piece": piece, "eog": int(eog_kv["eog"])})
+            events.append(("TOKEN", pos))
+            last_tag = "TOKEN"
             idx += 1
         elif tag == "GOP_DIGEST":
             if gop_kv is not None:
                 raise CompareError("Duplicate BM1 GOP_DIGEST record")
             gop_kv = _parse_kv_fields(parts[2:])
+            last_tag = "GOP_DIGEST"
             idx += 1
         elif tag == "DONE":
             if gop_kv is None:
@@ -233,6 +285,7 @@ def parse_bm1_serial(serial_text: str) -> dict[str, object]:
             if done_kv is not None:
                 raise CompareError("Duplicate BM1 DONE record")
             done_kv = _parse_kv_fields(parts[2:])
+            last_tag = "DONE"
             idx += 1
             if idx != len(bm_lines):
                 raise CompareError("Extra BM1 records after BM1 DONE")
@@ -249,6 +302,7 @@ def parse_bm1_serial(serial_text: str) -> dict[str, object]:
         "model_sha": model_sha_kv,
         "logits": logits_recs,
         "tokens": token_recs,
+        "events": events,
         "gop_digest": gop_kv,
         "done": done_kv,
     }
@@ -305,6 +359,10 @@ def compare_run(
         step_max_abs = 0.0
         step_worst_i = 0
         for vi, (gval, rval) in enumerate(zip(gv, rv)):
+            if not math.isfinite(gval):
+                raise CompareError(f"Non-finite guest logit at pos={rs['pos']}, idx={vi}: {gval}")
+            if not math.isfinite(rval):
+                raise CompareError(f"Non-finite reference logit at pos={rs['pos']}, idx={vi}: {rval}")
             diff = float(gval) - float(rval)
             num += diff * diff
             den += float(rval) * float(rval)
@@ -318,6 +376,8 @@ def compare_run(
             nmse = 0.0
         else:
             nmse = num / den
+        if not math.isfinite(nmse) or not math.isfinite(step_max_abs):
+            raise CompareError(f"Non-finite error metric at pos={rs['pos']}: nmse={nmse}, max_abs={step_max_abs}")
 
         g_id, g_margin = _argmax_and_margin(gv)
         r_id, r_margin = _argmax_and_margin(rv)
@@ -356,7 +416,18 @@ def compare_run(
     g_tokens = guest["tokens"]
     if len(g_tokens) != len(ref["gen_ids"]):
         raise CompareError(f"Generated token count mismatch: guest={len(g_tokens)} ref={len(ref['gen_ids'])}")
+    n_prompt = int(ref["n_prompt"])
+    expected_events: list[tuple[str, int]] = []
+    for p in range(len(r_steps)):
+        expected_events.append(("LOGITS", p))
+        if p >= n_prompt - 1:
+            expected_events.append(("TOKEN", p))
+    if guest["events"] != expected_events:
+        raise CompareError(f"BM1 LOGITS/TOKEN frame sequence mismatch: got={guest['events']} expected={expected_events}")
     for idx, (gt, exp_id, exp_eog) in enumerate(zip(g_tokens, ref["gen_ids"], ref["gen_eog"])):
+        exp_pos = (n_prompt - 1) + idx
+        if gt["pos"] != exp_pos:
+            raise CompareError(f"BM1 TOKEN step index mismatch at gen[{idx}]: guest pos={gt['pos']} expected={exp_pos}")
         if gt["id"] != exp_id or gt["eog"] != exp_eog:
             raise CompareError(
                 f"BM1 TOKEN mismatch at gen[{idx}]: guest=({gt['id']}, eog={gt['eog']}) "

@@ -377,8 +377,11 @@ def cmd_test(args: argparse.Namespace) -> int:
     neg_res = run_qemu.run_qemu_and_verify(
         neg_img, None, neg_ser, cpu="max", mem_mb=512, timeout_s=15.0, expect_rc=67
     )
-    if "BM_ERR_HASH" not in neg_ser.read_text(encoding="utf-8", errors="replace"):
+    neg_ser_txt = neg_ser.read_text(encoding="utf-8", errors="replace")
+    if "BM_ERR_HASH" not in neg_ser_txt:
         raise SystemExit("ERROR: negative bad-hash QEMU boot did not report BM_ERR_HASH")
+    if "BM_ERR_EBS" in neg_ser_txt:
+        raise SystemExit("ERROR: negative bad-hash QEMU boot emitted misleading BM_ERR_EBS")
 
     # Negative QEMU test: missing MODEL.GGUF on ESP
     miss_dir = _require_writable_dir(out_dir / "neg_missing_model", "neg_missing_model")
@@ -392,8 +395,11 @@ def cmd_test(args: argparse.Namespace) -> int:
     miss_res = run_qemu.run_qemu_and_verify(
         miss_img, None, miss_ser, cpu="max", mem_mb=512, timeout_s=15.0, expect_rc=67
     )
-    if "BM_ERR_IO" not in miss_ser.read_text(encoding="utf-8", errors="replace"):
+    miss_ser_txt = miss_ser.read_text(encoding="utf-8", errors="replace")
+    if "BM_ERR_IO" not in miss_ser_txt:
         raise SystemExit("ERROR: negative missing-file QEMU boot did not report BM_ERR_IO")
+    if "BM_ERR_EBS" in miss_ser_txt:
+        raise SystemExit("ERROR: negative missing-file QEMU boot emitted misleading BM_ERR_EBS")
 
     summary = {
         "full_job_wall_s": round(time.monotonic() - t_job0, 4),

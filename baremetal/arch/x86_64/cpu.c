@@ -232,6 +232,8 @@ static int sw_walk_check(uint64_t cr3_phys, uint64_t addr, int * out_present, in
 }
 
 int bm_cpu_verify_priv_and_state(const struct bm_boot * b) {
+    if (!b || b->map_ok != 1u) return BM_ERR_MMU;
+
     uint16_t cs = 0;
     __asm__ __volatile__("mov %%cs, %0" : "=r"(cs));
     if ((cs & 3u) != 0u) return BM_ERR_MMU;
@@ -276,5 +278,9 @@ _Noreturn void bm_trap(struct bm_trap_frame * f) {
     bm_uart_puts(" cr2=");
     bm_uart_put_hex(cr2);
     bm_uart_putc('\n');
+#ifdef BM_CI
     bm_ci_exit(0x22u);
+#else
+    bm_halt_forever();
+#endif
 }

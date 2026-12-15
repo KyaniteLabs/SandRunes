@@ -64,18 +64,74 @@ static inline int needs_q8(const struct bm_tensor_view * w) {
     return w->dtype == BM_TYPE_Q4_0 || w->dtype == BM_TYPE_Q8_0;
 }
 
-size_t bm_ctx_scratch_bytes(const struct bm_model * m, uint32_t n_ctx) {
-    if (!m || n_ctx == 0u) {
+static size_t align_up_sz(size_t v, size_t align, int * ok) {
+    size_t mask = align - 1u;
+    size_t tmp = 0;
+    if (!*ok || !bm_checked_add_sz(v, mask, &tmp)) {
+        *ok = 0;
         return 0u;
     }
-    const size_t kv_floats = (size_t)2u * (size_t)n_ctx * (size_t)m->n_layer * (size_t)m->n_head_kv * (size_t)m->head_dim;
-    const size_t rope_pairs = (size_t)n_ctx * ((size_t)m->n_rot / 2u);
+    return tmp & ~mask;
+}
+
+static void add_arena_alloc_sz(size_t * total, size_t bytes, size_t align, int * ok) {
+    size_t aligned = align_up_sz(bytes, align, ok);
+    size_t sum = 0;
+    if (!*ok || !bm_checked_add_sz(*total, aligned, &sum)) {
+        *ok = 0;
+        return;
+    }
+    *total = sum;
+}
+
+size_t bm_ctx_scratch_bytes(const struct bm_model * m, uint32_t n_ctx) {
+    if (!m || n_ctx == 0u || m->n_head == 0u || m->n_head_kv == 0u || m->head_dim == 0u) {
+        return 0u;
+    }
+    uint64_t kv_floats = 0;
+    if (!bm_checked_mul_u64(2ull, n_ctx, &kv_floats) ||
+        !bm_checked_mul_u64(kv_floats, m->n_layer, &kv_floats) ||
+        !bm_checked_mul_u64(kv_floats, m->n_head_kv, &kv_floats) ||
+        !bm_checked_mul_u64(kv_floats, m->head_dim, &kv_floats) ||
+        kv_floats > SIZE_MAX / sizeof(float)) {
+        return 0u;
+    }
+
+    size_t q_dim = 0, kv_dim = 0, rope_elems = 0;
+    if (!bm_checked_mul_sz((size_t)m->n_head, (size_t)m->head_dim, &q_dim) ||
+        !bm_checked_mul_sz((size_t)m->n_head_kv, (size_t)m->head_dim, &kv_dim) ||
+        !bm_checked_mul_sz((size_t)n_ctx, (size_t)(m->n_rot / 2u), &rope_elems)) {
+        return 0u;
+    }
+    size_t q_bytes = 0, kv_bytes = 0, embd_bytes = 0, ff_bytes = 0, ctx_bytes = 0, rope_bytes = 0, q8_bytes = 0;
     const size_t q8_blocks = (size_t)m->max_cols / BM_QK_32 + 1u;
-    return (kv_floats * sizeof(float))
-         + ((size_t)m->n_embd * 4u + (size_t)m->n_head_kv * (size_t)m->head_dim * 2u
-            + (size_t)m->n_ff * 2u + (size_t)n_ctx + rope_pairs * 2u) * sizeof(float)
-         + q8_blocks * sizeof(struct bm_block_q8_0)
-         + 4096u;
+    if (!bm_checked_mul_sz(q_dim, sizeof(float), &q_bytes) ||
+        !bm_checked_mul_sz(kv_dim, sizeof(float), &kv_bytes) ||
+        !bm_checked_mul_sz((size_t)m->n_embd, sizeof(float), &embd_bytes) ||
+        !bm_checked_mul_sz((size_t)m->n_ff, sizeof(float), &ff_bytes) ||
+        !bm_checked_mul_sz((size_t)n_ctx, sizeof(float), &ctx_bytes) ||
+        !bm_checked_mul_sz(rope_elems, sizeof(float), &rope_bytes) ||
+        !bm_checked_mul_sz(q8_blocks, sizeof(struct bm_block_q8_0), &q8_bytes)) {
+        return 0u;
+    }
+
+    int ok = 1;
+    size_t total = 31u; /* worst-case initial arena->used % 32 alignment slack */
+    add_arena_alloc_sz(&total, (size_t)kv_floats * sizeof(float), 32u, &ok);
+    add_arena_alloc_sz(&total, embd_bytes, 32u, &ok); /* x */
+    add_arena_alloc_sz(&total, embd_bytes, 32u, &ok); /* xb */
+    add_arena_alloc_sz(&total, embd_bytes, 32u, &ok); /* xb2 */
+    add_arena_alloc_sz(&total, q_bytes, 32u, &ok);    /* q */
+    add_arena_alloc_sz(&total, kv_bytes, 32u, &ok);   /* k */
+    add_arena_alloc_sz(&total, kv_bytes, 32u, &ok);   /* v */
+    add_arena_alloc_sz(&total, q_bytes, 32u, &ok);    /* att_out */
+    add_arena_alloc_sz(&total, ff_bytes, 32u, &ok);   /* hb */
+    add_arena_alloc_sz(&total, ff_bytes, 32u, &ok);   /* hb2 */
+    add_arena_alloc_sz(&total, ctx_bytes, 32u, &ok);  /* att_scores */
+    add_arena_alloc_sz(&total, rope_bytes, 32u, &ok); /* rope_cos */
+    add_arena_alloc_sz(&total, rope_bytes, 32u, &ok); /* rope_sin */
+    add_arena_alloc_sz(&total, q8_bytes, 32u, &ok);   /* q8_act */
+    return ok ? total : 0u;
 }
 
 int bm_ctx_init(struct bm_ctx * ctx, const struct bm_model * m, uint32_t n_ctx, uint32_t use_avx2, struct bm_arena * a) {
@@ -281,5 +337,104 @@ int bm_forward(struct bm_ctx * ctx, uint32_t token, uint32_t pos, float * logits
         bm_quantize_row_q8_0(ctx->xb, ctx->q8_act, n_embd);
     }
     bm_gemv_dispatch(&m->output, ctx->xb, ctx->q8_act, logits, 0u, m->n_vocab, ctx->use_avx2);
+    return BM_OK;
+}
+
+uint32_t bm_argmax_f32(const float * v, uint32_t n) {
+    if (!v || n == 0u) {
+        return 0u;
+    }
+    uint32_t best_i = 0u;
+    float best_v = v[0];
+    for (uint32_t i = 1u; i < n; ++i) {
+        if (v[i] > best_v) {
+            best_v = v[i];
+            best_i = i;
+        }
+    }
+    return best_i;
+}
+
+int bm_generate(
+    struct bm_ctx * ctx,
+    const struct bm_run * run,
+    float * logits,
+    uint32_t stop_on_eog,
+    bm_logits_cb on_logits,
+    bm_token_cb on_token,
+    void * cb_user,
+    struct bm_gen_stats * out_stats)
+{
+    if (!ctx || !ctx->model || !run || !logits ||
+        run->n_prompt == 0u || run->n_gen == 0u || ctx->model->n_vocab == 0u) {
+        return BM_ERR_ARG;
+    }
+    if (out_stats) {
+        bm_memset(out_stats, 0, sizeof(*out_stats));
+    }
+
+    const uint32_t n_vocab = ctx->model->n_vocab;
+    uint32_t pos = 0u;
+    uint32_t last_tok = 0u;
+    uint32_t steps_done = 0u;
+    uint32_t tokens_gen = 0u;
+
+    for (uint32_t i = 0u; i < run->n_prompt; ++i) {
+        uint32_t ptok = bm_read_le32(run->prompt_ids + (size_t)i * 4u);
+        int frc = bm_forward(ctx, ptok, pos, logits);
+        if (frc != BM_OK) {
+            if (out_stats) {
+                out_stats->steps_done = steps_done;
+                out_stats->tokens_gen = tokens_gen;
+                out_stats->last_tok = last_tok;
+                out_stats->fail_stage = "forward_prompt";
+            }
+            return frc;
+        }
+        if (on_logits) {
+            on_logits(cb_user, pos, n_vocab, logits);
+        }
+        last_tok = bm_argmax_f32(logits, n_vocab);
+        ++pos;
+        ++steps_done;
+    }
+
+    if (on_token) {
+        on_token(cb_user, pos - 1u, last_tok);
+    }
+    ++tokens_gen;
+
+    for (uint32_t g = 1u; g < run->n_gen; ++g) {
+        if (stop_on_eog && run->eog_table && run->eog_table[last_tok] != 0u) {
+            break;
+        }
+        int frc = bm_forward(ctx, last_tok, pos, logits);
+        if (frc != BM_OK) {
+            if (out_stats) {
+                out_stats->steps_done = steps_done;
+                out_stats->tokens_gen = tokens_gen;
+                out_stats->last_tok = last_tok;
+                out_stats->fail_stage = "forward_gen";
+            }
+            return frc;
+        }
+        if (on_logits) {
+            on_logits(cb_user, pos, n_vocab, logits);
+        }
+        last_tok = bm_argmax_f32(logits, n_vocab);
+        if (on_token) {
+            on_token(cb_user, pos, last_tok);
+        }
+        ++pos;
+        ++steps_done;
+        ++tokens_gen;
+    }
+
+    if (out_stats) {
+        out_stats->steps_done = steps_done;
+        out_stats->tokens_gen = tokens_gen;
+        out_stats->last_tok = last_tok;
+        out_stats->fail_stage = NULL;
+    }
     return BM_OK;
 }

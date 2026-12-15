@@ -157,6 +157,13 @@ struct bm_trap_frame {
     uint64_t ss;
 };
 
+static inline uint32_t bm_read_le32(const uint8_t * p) {
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
 /* Memory & overflow helpers */
 void * bm_memcpy(void * dst, const void * src, size_t n);
 void * bm_memmove(void * dst, const void * src, size_t n);
@@ -188,7 +195,9 @@ void bm_uart_puts(const char * s);
 void bm_uart_put_u64(uint64_t v);
 void bm_uart_put_hex(uint64_t v);
 void bm_uart_put_hex32(uint32_t v);
+#ifdef BM_CI
 _Noreturn void bm_ci_exit(uint32_t code);
+#endif
 _Noreturn void bm_halt_forever(void);
 
 uint32_t bm_cpu_init_simd(void);

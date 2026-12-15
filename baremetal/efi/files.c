@@ -73,24 +73,28 @@ static EFI_STATUS read_esp_file(
 
 EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) {
     if (!g_st || !g_st->BootServices || !b) {
+        bm_uart_puts("BM1 ERROR stage=read_inputs_arg code=BM_ERR_ARG\n");
         return EFI_INVALID_PARAMETER;
     }
 
     EFI_LOADED_IMAGE_PROTOCOL * li = NULL;
     EFI_STATUS st = g_st->BootServices->HandleProtocol(image, &GUID_LOADED_IMAGE, (void **)&li);
     if (st != EFI_SUCCESS || !li || !li->DeviceHandle) {
+        bm_uart_puts("BM1 ERROR stage=loaded_image code=BM_ERR_IO\n");
         return (st != EFI_SUCCESS) ? st : EFI_NOT_FOUND;
     }
 
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL * sfs = NULL;
     st = g_st->BootServices->HandleProtocol(li->DeviceHandle, &GUID_SIMPLE_FS, (void **)&sfs);
     if (st != EFI_SUCCESS || !sfs) {
+        bm_uart_puts("BM1 ERROR stage=simple_fs code=BM_ERR_IO\n");
         return (st != EFI_SUCCESS) ? st : EFI_NOT_FOUND;
     }
 
     EFI_FILE_PROTOCOL * root = NULL;
     st = sfs->OpenVolume(sfs, &root);
     if (st != EFI_SUCCESS || !root) {
+        bm_uart_puts("BM1 ERROR stage=open_volume code=BM_ERR_IO\n");
         return (st != EFI_SUCCESS) ? st : EFI_DEVICE_ERROR;
     }
 
@@ -118,6 +122,7 @@ EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) {
     EFI_PHYSICAL_ADDRESS tmp_phys = 0;
     st = g_st->BootServices->AllocatePages(AllocateAnyPages, EfiLoaderData, tmp_pages, &tmp_phys);
     if (st != EFI_SUCCESS) {
+        bm_uart_puts("BM1 ERROR stage=pre_alloc_tmp code=BM_ERR_OOM\n");
         return st;
     }
 
@@ -157,6 +162,7 @@ EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) {
     if (!bm_checked_add_sz(scratch_need, logits_need, &total_arena) ||
         !bm_checked_add_sz(total_arena, meta_need, &total_arena)) {
         g_st->BootServices->FreePages(tmp_phys, tmp_pages);
+        bm_uart_puts("BM1 ERROR stage=arena_size code=BM_ERR_OOM\n");
         return EFI_OUT_OF_RESOURCES;
     }
     g_st->BootServices->FreePages(tmp_phys, tmp_pages);

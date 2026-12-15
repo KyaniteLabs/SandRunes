@@ -72,8 +72,8 @@ def _validate_output_path(out_path: Path) -> Path:
     reject_control_chars(str(out_path), "--out")
     if str(out_path).startswith("/dev/"):
         raise ImageError(f"Refusing to write to device node: {out_path}")
-    if out_path.exists() and not out_path.is_file():
-        raise ImageError(f"Output path exists and is not a regular file: {out_path}")
+    if out_path.exists() or out_path.is_symlink():
+        raise ImageError(f"Output path already exists (fresh output required): {out_path}")
     if not out_path.parent.exists():
         raise ImageError(f"Output parent directory does not exist: {out_path.parent}")
     if not os.access(out_path.parent, os.W_OK):
@@ -119,18 +119,26 @@ def _verify_gpt_copies(img_path: Path, total_sectors: int, esp_end_lba: int) -> 
         if len(backup) != 512 or backup[0:8] != b"EFI PART":
             raise ImageError("Missing backup GPT header")
         b_hdr_size = struct.unpack_from("<I", backup, 12)[0]
+        if b_hdr_size < 92 or b_hdr_size > 512:
+            raise ImageError(f"Invalid backup GPT header size: {b_hdr_size}")
         b_stored_crc = struct.unpack_from("<I", backup, 16)[0]
         backup[16:20] = b"\x00\x00\x00\x00"
         if (zlib.crc32(backup[:b_hdr_size]) & 0xFFFFFFFF) != b_stored_crc:
             raise ImageError("Backup GPT header CRC32 mismatch")
-        b_cur_lba, b_alt_lba = struct.unpack_from("<QQ", backup, 24)
+        b_cur_lba, b_alt_lba, b_first_u, b_last_u = struct.unpack_from("<QQQQ", backup, 24)
         if b_cur_lba != total_sectors - 1 or b_alt_lba != 1:
             raise ImageError("Backup GPT LBA pointers invalid")
+        if b_first_u != first_u or b_last_u != last_u or primary[56:72] != backup[56:72]:
+            raise ImageError("Primary and backup GPT disk metadata mismatch")
         b_part_lba, b_num, b_sz, b_pcrc = struct.unpack_from("<QIII", backup, 72)
+        if b_num != num_parts or b_sz != part_sz:
+            raise ImageError(f"Primary and backup GPT entry layout mismatch: ({num_parts},{part_sz}) vs ({b_num},{b_sz})")
         f.seek(b_part_lba * SECTOR_SIZE)
         b_entries = f.read(b_num * b_sz)
         if (zlib.crc32(b_entries) & 0xFFFFFFFF) != b_pcrc:
             raise ImageError("Backup GPT partition table CRC32 mismatch")
+        if b_entries != entries:
+            raise ImageError("Primary and backup GPT partition entry arrays do not match")
 
 
 def build_esp_image(efi_path: Path, model_path: Path, run_path: Path, out_img: Path) -> dict[str, object]:
@@ -153,13 +161,12 @@ def build_esp_image(efi_path: Path, model_path: Path, run_path: Path, out_img: P
     esp_bytes = esp_sectors * SECTOR_SIZE
 
     tmp_img = out_img.with_name(f".{out_img.name}.tmp.{os.getpid()}")
-    if tmp_img.exists():
-        tmp_img.unlink()
 
     mtools_env = {**os.environ, "MTOOLS_SKIP_CHECK": "1"}
 
     try:
-        with tmp_img.open("wb") as f:
+        fd = os.open(tmp_img, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, "wb") as f:
             f.truncate(img_bytes)
 
         _run_tool([
@@ -212,7 +219,10 @@ def build_esp_image(efi_path: Path, model_path: Path, run_path: Path, out_img: P
                 raise ImageError(f"ESP hash mismatch for {img_p}: expected {expected}, got {actual}")
             hashes[img_p] = actual
 
-        os.replace(tmp_img, out_img)
+        try:
+            os.link(tmp_img, out_img)
+        except FileExistsError as exc:
+            raise ImageError(f"Output path already exists (fresh output required): {out_img}") from exc
     finally:
         if tmp_img.exists():
             tmp_img.unlink()

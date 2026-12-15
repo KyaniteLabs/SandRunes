@@ -166,10 +166,12 @@ static EFI_STATUS alloc_loader_pages(uintptr_t pages, uint64_t * out_phys) {
     return EFI_SUCCESS;
 }
 
-static void ci_fail_pre_ebs(const char * stage) {
+static void ci_fail_pre_ebs(const char * stage, int err) {
     bm_uart_puts("BM1 ERROR stage=");
     bm_uart_puts(stage);
-    bm_uart_puts(" code=BM_ERR_EBS\n");
+    bm_uart_puts(" code=");
+    bm_uart_puts(bm_err_name(err));
+    bm_uart_putc('\n');
 #ifdef BM_CI
     bm_ci_exit(0x21u);
 #endif
@@ -180,7 +182,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE * st) {
     bm_uart_init();
 
     if (!st || !st->BootServices) {
-        ci_fail_pre_ebs("systable");
+        ci_fail_pre_ebs("systable", BM_ERR_ARG);
         return EFI_INVALID_PARAMETER;
     }
 
@@ -197,19 +199,22 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE * st) {
     EFI_LOADED_IMAGE_PROTOCOL * li = NULL;
     EFI_STATUS status = st->BootServices->HandleProtocol(image, &GUID_LOADED_IMAGE, (void **)&li);
     if (status != EFI_SUCCESS || !li || !parse_pe_sections((uint64_t)(uintptr_t)li->ImageBase, li->ImageSize, &g_boot)) {
-        ci_fail_pre_ebs("pe_sections");
+        ci_fail_pre_ebs("pe_sections", BM_ERR_ARG);
         return EFI_LOAD_ERROR;
     }
 
     status = bm_read_inputs(image, &g_boot);
     if (status != EFI_SUCCESS) {
-        ci_fail_pre_ebs("read_inputs");
+        /* bm_read_inputs already emitted the specific BM1 ERROR record */
+#ifdef BM_CI
+        bm_ci_exit(0x21u);
+#endif
         return status;
     }
 
     status = bm_capture_gop(&g_boot);
     if (status != EFI_SUCCESS) {
-        ci_fail_pre_ebs("capture_gop");
+        ci_fail_pre_ebs("capture_gop", BM_ERR_GOP);
         return status;
     }
 
@@ -225,7 +230,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE * st) {
         alloc_loader_pages(1u, &tbl_phys) != EFI_SUCCESS ||
         alloc_loader_pages(pt_pages, &pt_phys) != EFI_SUCCESS ||
         alloc_loader_pages(ll_pages, &ll_region) != EFI_SUCCESS) {
-        ci_fail_pre_ebs("alloc_sys");
+        ci_fail_pre_ebs("alloc_sys", BM_ERR_OOM);
         return EFI_OUT_OF_RESOURCES;
     }
 

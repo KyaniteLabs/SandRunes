@@ -18,9 +18,9 @@ jobs:
   unit-and-cli:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
@@ -28,12 +28,13 @@ jobs:
         run: |
           python3 -m py_compile baremetal/cli.py baremetal/host/image.py baremetal/host/compare.py baremetal/host/run_qemu.py
           python3 -m unittest discover -s baremetal/tests -p "test_*.py" -v
+          python3 -O -m unittest discover -s baremetal/tests -p "test_*.py" -v
           python3 tools/sandrune/preflight_check.py --skip-formal
 
   uefi-qemu-parity:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install bare-metal toolchain and QEMU/OVMF
         run: |
@@ -41,6 +42,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ca-certificates clang lld llvm make cmake ninja-build g++ python3 \
             qemu-system-x86 ovmf mtools dosfstools gdisk
+          dpkg-query -W -f='${Package}=${Version}\n' \
+            ca-certificates clang lld llvm make cmake ninja-build g++ python3 \
+            qemu-system-x86 ovmf mtools dosfstools gdisk
+          sha256sum /usr/share/OVMF/*.fd
 
       - name: Doctor & PE32+ build check
         run: |
@@ -65,8 +70,11 @@ jobs:
           dst = Path("/tmp") / lock["name"]
           urllib.request.urlretrieve(url, dst)
           data = dst.read_bytes()
-          assert len(data) == lock["size_bytes"], len(data)
-          assert hashlib.sha256(data).hexdigest() == lock["sha256"]
+          if len(data) != lock["size_bytes"]:
+              raise SystemExit(f"Fixture byte size mismatch: {len(data)} != {lock['size_bytes']}")
+          actual_sha = hashlib.sha256(data).hexdigest()
+          if actual_sha != lock["sha256"]:
+              raise SystemExit(f"Fixture SHA-256 mismatch: {actual_sha} != {lock['sha256']}")
           EOF
           mkdir -p /tmp/bm-test
           python3 tools/sandrune/sandrune baremetal test --arch x86_64 --fixture /tmp/stories260K.gguf --out /tmp/bm-test

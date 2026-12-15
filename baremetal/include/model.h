@@ -85,9 +85,9 @@ struct bm_run {
     uint32_t n_prompt;
     uint32_t n_gen;
     uint32_t n_vocab;
-    const uint32_t * prompt_ids;
+    const uint8_t * prompt_ids;
     const uint8_t * eog_table;
-    const uint32_t * piece_offsets;
+    const uint8_t * piece_offsets;
     const uint8_t * piece_bytes;
     uint32_t piece_bytes_len;
 };
@@ -123,6 +123,27 @@ int bm_run_parse(
 size_t bm_ctx_scratch_bytes(const struct bm_model * m, uint32_t n_ctx);
 int bm_ctx_init(struct bm_ctx * ctx, const struct bm_model * m, uint32_t n_ctx, uint32_t use_avx2, struct bm_arena * a);
 int bm_forward(struct bm_ctx * ctx, uint32_t token, uint32_t pos, float * logits);
+
+typedef void (*bm_logits_cb)(void * user, uint32_t pos, uint32_t n_vocab, const float * logits);
+typedef void (*bm_token_cb)(void * user, uint32_t pos, uint32_t tok_id);
+
+struct bm_gen_stats {
+    uint32_t steps_done;
+    uint32_t tokens_gen;
+    uint32_t last_tok;
+    const char * fail_stage;
+};
+
+uint32_t bm_argmax_f32(const float * v, uint32_t n);
+int bm_generate(
+    struct bm_ctx * ctx,
+    const struct bm_run * run,
+    float * logits,
+    uint32_t stop_on_eog,
+    bm_logits_cb on_logits,
+    bm_token_cb on_token,
+    void * cb_user,
+    struct bm_gen_stats * out_stats);
 
 /* Quantization & dot product kernels */
 float bm_fp16_to_f32(uint16_t h);

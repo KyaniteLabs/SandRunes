@@ -66,6 +66,11 @@ static int str_eq_c(const uint8_t * s, uint32_t len, const char * lit) {
     return len == l && bm_memcmp(s, lit, l) == 0;
 }
 
+static int str_starts_with_c(const uint8_t * s, uint32_t len, const char * pre) {
+    size_t pl = bm_strlen(pre);
+    return len >= pl && bm_memcmp(s, pre, pl) == 0;
+}
+
 static int str_ends_with_c(const uint8_t * s, uint32_t len, const char * suf) {
     size_t sl = bm_strlen(suf);
     return len >= sl && bm_memcmp(s + (len - sl), suf, sl) == 0;
@@ -372,6 +377,14 @@ int bm_gguf_open(struct bm_span file, struct bm_model * m, struct bm_arena * a) 
             uint32_t vl = 0;
             if (vtype != GGUF_T_STRING || !rd_str(&c, &vp, &vl)) return BM_ERR_GGUF;
             if (!str_eq_c(vp, vl, "none")) return BM_ERR_TYPE;
+        } else if (str_eq_c(kptr, klen, "llama.rope.scaling.factor") ||
+                   str_eq_c(kptr, klen, "llama.rope.scale_linear")) {
+            float factor = 0.0f;
+            if (vtype != GGUF_T_FLOAT32 || !rd_f32(&c, &factor)) return BM_ERR_GGUF;
+            if (!is_f32_finite(factor) || factor != 1.0f) return BM_ERR_TYPE;
+        } else if (str_starts_with_c(kptr, klen, "llama.rope.scaling.")) {
+            if (!skip_scalar(&c, vtype, 0)) return BM_ERR_GGUF;
+            return BM_ERR_TYPE;
         } else if (str_eq_c(kptr, klen, "llama.attention.key_length") ||
                    str_eq_c(kptr, klen, "llama.attention.value_length")) {
             uint32_t kv_len = 0;
@@ -451,6 +464,11 @@ int bm_gguf_open(struct bm_span file, struct bm_model * m, struct bm_arena * a) 
 
     const size_t data_len = file.size - data_off;
     for (uint32_t i = 0; i < n_tensors; ++i) {
+        uint64_t abs_off = 0;
+        if (!bm_checked_add_u64((uint64_t)data_off, raw_ts[i].offset, &abs_off) ||
+            (abs_off & (uint64_t)align_mask) != 0ull) {
+            return BM_ERR_GGUF;
+        }
         uint64_t end_i = 0;
         if (!bm_checked_add_u64(raw_ts[i].offset, raw_ts[i].nbytes, &end_i) || end_i > data_len) {
             return BM_ERR_TRUNCATED;
@@ -599,30 +617,27 @@ int bm_run_parse(
         return BM_ERR_TRUNCATED;
     }
 
-    out->prompt_ids = (const uint32_t *)(file.data + off);
+    out->prompt_ids = file.data + off;
     off += prompt_bytes;
     out->eog_table = file.data + off;
     off += eog_bytes;
-    out->piece_offsets = (const uint32_t *)(file.data + off);
+    out->piece_offsets = file.data + off;
     off += offs_bytes;
     out->piece_bytes = file.data + off;
 
     for (uint32_t i = 0; i < out->n_prompt; ++i) {
-        uint32_t tid = 0;
-        bm_memcpy(&tid, out->prompt_ids + i, 4);
+        uint32_t tid = bm_read_le32(out->prompt_ids + (size_t)i * 4u);
         if (tid >= out->n_vocab) {
             return BM_ERR_ARG;
         }
     }
 
-    uint32_t prev_off = 0;
-    bm_memcpy(&prev_off, out->piece_offsets, 4);
+    uint32_t prev_off = bm_read_le32(out->piece_offsets);
     if (prev_off != 0u) {
         return BM_ERR_ARG;
     }
     for (uint32_t i = 1; i <= out->n_vocab; ++i) {
-        uint32_t cur_off = 0;
-        bm_memcpy(&cur_off, out->piece_offsets + i, 4);
+        uint32_t cur_off = bm_read_le32(out->piece_offsets + (size_t)i * 4u);
         if (cur_off < prev_off || cur_off > file.size - off) {
             return BM_ERR_TRUNCATED;
         }
