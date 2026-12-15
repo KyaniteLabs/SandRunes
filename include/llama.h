@@ -567,6 +567,53 @@ extern "C" {
                      struct llama_model * model,
             struct llama_context_params   params);
 
+    // MiniCPM5 .kloop v3 compounding sparse-loop plan-pinned and prompt-probe contexts.
+    // Creates a production context pinned strictly to `plan_index` in [0, Q) of the loaded .kloop v3 catalog.
+    // Fails closed (returns NULL) on invalid plan_index, missing .kloop v3 adapter, or admission/allocation failure.
+    LLAMA_API struct llama_context * llama_init_from_model_with_loop_plan(
+                     struct llama_model * model,
+            struct llama_context_params   params,
+                                int32_t   plan_index);
+
+    // Creates an isolated scratch probe context (role = PROBE) for an auto-capable .kloop v3 model
+    // (Q == 3, scoring mode 1 or 2). Allocates ONLY probe active slots (first visits + outer layers)
+    // in an isolated KV namespace that can never be restored into a production context.
+    LLAMA_API struct llama_context * llama_init_from_model_for_loop_probe(
+                     struct llama_model * model,
+            struct llama_context_params   params);
+
+    // Prompt-only difficulty probe for .kloop v3 auto routing.
+    // Evaluates ONLY the trusted prompt prefix [0, U) where U = min(n_prompt, cap) using plan 0's real p=0
+    // semantics (never stock T=1 TLS bypass, never completion/target tokens).
+    // For U == 1, selects medium (plan 1) deterministically with *out_score = easy_threshold and zero forward pass.
+    // For U >= 2, evaluates positions 0..U-2 and clears scratch probe KV on both success and every error path.
+    // Returns 0 on success, negative error code on failure.
+    LLAMA_API int32_t llama_minicpm5_probe_prompt(
+            struct llama_context * probe_ctx,
+               const llama_token * tokens,
+                         int32_t   n_prompt,
+                           float * out_score,
+                         int32_t * out_plan);
+
+    // Extended probe variant allowing explicit control over bounded single-shape padding (`pad_to_cap`).
+    LLAMA_API int32_t llama_minicpm5_probe_prompt_ex(
+            struct llama_context * probe_ctx,
+               const llama_token * tokens,
+                         int32_t   n_prompt,
+                            bool   pad_to_cap,
+                           float * out_score,
+                         int32_t * out_plan);
+
+    // Read-only .kloop v3 model & context metadata queries.
+    LLAMA_API bool     llama_model_kloop_v3_is_active     (const struct llama_model * model);
+    LLAMA_API bool     llama_model_kloop_v3_is_auto       (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_kloop_v3_num_plans     (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_kloop_v3_scoring_mode  (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_kloop_v3_probe_cap     (const struct llama_model * model);
+    LLAMA_API int32_t  llama_context_kloop_v3_plan_index  (const struct llama_context * ctx);
+    LLAMA_API uint8_t  llama_context_kloop_v3_role        (const struct llama_context * ctx);
+    LLAMA_API bool     llama_context_kloop_v3_plan_digest (const struct llama_context * ctx, uint8_t out_digest[32]);
+
     // Frees all allocated memory
     LLAMA_API void llama_free(struct llama_context * ctx);
 

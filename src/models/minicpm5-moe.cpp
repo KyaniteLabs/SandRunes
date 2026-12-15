@@ -507,10 +507,52 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
         compat.is_full_gqa          = full_gqa;
         kv3::validate_against_model(*parsed_bundle, compat);
 
-        const kv3::PassSpecSelection pass_spec = kv3::parse_pass_spec(
+        kv3::PassSpecSelection pass_spec = kv3::parse_pass_spec(
             std::getenv("MINICPM5_LOOP_PASS_SPEC"),
             parsed_bundle->header.Q,
             parsed_bundle->header.scoring);
+
+        // Respect explicit MINICPM5_LOOP_PLAN_IDX pin consistently across model queries,
+        // llama_init_from_model, and llama-server (never treat a pinned model as auto).
+        {
+            const char * env_idx = std::getenv("MINICPM5_LOOP_PLAN_IDX");
+            if (env_idx != nullptr) {
+                std::string s(env_idx);
+                size_t a = 0;
+                while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) {
+                    ++a;
+                }
+                size_t b = s.size();
+                while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) {
+                    --b;
+                }
+                if (a < b) {
+                    const std::string tok = s.substr(a, b - a);
+                    uint64_t parsed = 0u;
+                    for (char ch : tok) {
+                        if (ch < '0' || ch > '9') {
+                            throw std::runtime_error("MINICPM5_LOOP_PLAN_IDX: invalid integer '" + tok + "'");
+                        }
+                        parsed = parsed * 10u + static_cast<uint64_t>(ch - '0');
+                        if (parsed >= parsed_bundle->header.Q) {
+                            throw std::runtime_error(
+                                "MINICPM5_LOOP_PLAN_IDX: plan index " + tok + " out of range for Q=" +
+                                std::to_string(parsed_bundle->header.Q));
+                        }
+                    }
+                    if (pass_spec.kind == kv3::PassSpecKind::TIER &&
+                        static_cast<uint32_t>(parsed) != pass_spec.plan_index) {
+                        throw std::runtime_error(
+                            "MINICPM5_LOOP_PLAN_IDX conflicts with MINICPM5_LOOP_PASS_SPEC=tier=" +
+                            std::to_string(pass_spec.plan_index));
+                    }
+                    if (pass_spec.kind == kv3::PassSpecKind::AUTO) {
+                        pass_spec.kind       = kv3::PassSpecKind::TIER;
+                        pass_spec.plan_index = static_cast<uint32_t>(parsed);
+                    }
+                }
+            }
+        }
 
         // Take physical snapshot before mutating hparams arrays
         const auto phys_n_head        = hparams.n_head_arr;
@@ -1437,6 +1479,62 @@ void llama_model_minicpm5_moe::post_load_tensors_data(llama_model_loader & ml) {
     loop_v3_model_fp = hasher.finalize();
 }
 
+bool llama_model_minicpm5_moe::kloop_v3_is_auto() const {
+    if (!kloop_v3_can_probe()) {
+        return false;
+    }
+    if (env_is_nonblank("MINICPM5_LOOP_PLAN_IDX")) {
+        return false;
+    }
+    return loop_v3_pass_spec.kind == kyanite::minicpm5_kloop_v3::PassSpecKind::AUTO;
+}
+
+bool llama_model_minicpm5_moe::kloop_v3_can_probe() const {
+    if (!loop_v3_active()) {
+        return false;
+    }
+    namespace kv3 = kyanite::minicpm5_kloop_v3;
+    const auto & hdr = loop_v3_bundle->header;
+    if (hdr.Q != 3u) {
+        return false;
+    }
+    if (hdr.scoring != static_cast<uint32_t>(kv3::ScoringMode::ENTROPY_MARGIN) &&
+        hdr.scoring != static_cast<uint32_t>(kv3::ScoringMode::HALT_HEAD)) {
+        return false;
+    }
+    if (hdr.probe_cap < kv3::KLOOP_V3_MIN_PROBE_CAP || hdr.probe_cap > kv3::KLOOP_V3_MAX_PROBE_CAP) {
+        return false;
+    }
+    if (!std::isfinite(hdr.easy_threshold) || !std::isfinite(hdr.hard_threshold) ||
+        hdr.easy_threshold < 0.0f || hdr.easy_threshold >= hdr.hard_threshold || hdr.hard_threshold > 1.0f) {
+        return false;
+    }
+    if (hdr.scoring == static_cast<uint32_t>(kv3::ScoringMode::ENTROPY_MARGIN) && vocab.n_tokens() < 2) {
+        return false;
+    }
+    if (hdr.scoring == static_cast<uint32_t>(kv3::ScoringMode::HALT_HEAD) && !loop_halt.loaded) {
+        return false;
+    }
+    return true;
+}
+
+uint32_t llama_model_minicpm5_moe::kloop_v3_scoring_mode() const {
+    return loop_v3_active() ? loop_v3_bundle->header.scoring : 0u;
+}
+
+uint32_t llama_model_minicpm5_moe::kloop_v3_probe_cap() const {
+    return loop_v3_active() ? loop_v3_bundle->header.probe_cap : 0u;
+}
+
+bool llama_model_minicpm5_moe::kloop_v3_thresholds(float & out_easy, float & out_hard) const {
+    if (!kloop_v3_can_probe()) {
+        return false;
+    }
+    out_easy = loop_v3_bundle->header.easy_threshold;
+    out_hard = loop_v3_bundle->header.hard_threshold;
+    return true;
+}
+
 int32_t llama_model_minicpm5_moe::kloop_v3_physical_layer(int32_t slot) const {
     if (!loop_v3_active()) {
         return slot;
@@ -1570,6 +1668,10 @@ std::array<uint8_t, 32> llama_model_minicpm5_moe::kloop_v3_plan_binding_digest(
     put_u32(1u); // slot_map_revision
     put_u32(static_cast<uint32_t>(plan_index));
     put_u32(static_cast<uint32_t>(role));
+    put_u32(bundle.header.scoring);
+    put_u32(bundle.header.probe_cap);
+    put_f32(bundle.header.easy_threshold);
+    put_f32(bundle.header.hard_threshold);
     put_u32(plan.T);
     put_u32(static_cast<uint32_t>(plan.mode));
     put_u32(static_cast<uint32_t>(plan.policy));
@@ -1613,6 +1715,24 @@ std::unique_ptr<llm_graph_context> llama_model_minicpm5_moe::build_arch_graph(co
                 "MINICPM5_LOOP_ADAPTER: invalid context plan_index=" + std::to_string(pidx) +
                 " for .kloop v3 graph execution");
         }
+        if (params.cparams.kloop_v3_role == 1u) {
+            if (!kloop_v3_can_probe()) {
+                throw std::runtime_error(
+                    "MINICPM5_LOOP_ADAPTER: probe graph requested on non-probe-capable .kloop v3 adapter");
+            }
+            if (pidx != 0) {
+                throw std::runtime_error(
+                    "MINICPM5_LOOP_ADAPTER: probe graph requires plan_index=0, got " + std::to_string(pidx));
+            }
+            if (params.cparams.kloop_v3_score_mode != loop_v3_bundle->header.scoring) {
+                throw std::runtime_error(
+                    "MINICPM5_LOOP_ADAPTER: probe graph score_mode mismatch");
+            }
+        } else if (params.cparams.kloop_v3_role != 0u) {
+            throw std::runtime_error(
+                "MINICPM5_LOOP_ADAPTER: unsupported .kloop v3 context role=" +
+                std::to_string(static_cast<unsigned>(params.cparams.kloop_v3_role)));
+        }
     }
     return std::make_unique<graph>(params);
 }
@@ -1625,16 +1745,17 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
 
     inpL = build_inp_embd(model.tok_embd);
 
+    const auto * mcpm5 = dynamic_cast<const llama_model_minicpm5_moe *>(&model);
+    const bool is_v3_probe = (mcpm5 != nullptr && mcpm5->loop_v3_active() && cparams.kloop_v3_role == 1u);
+
     // inp_pos - contains the positions
     ggml_tensor * inp_pos = build_inp_pos();
     auto * inp_attn = build_attn_inp_kv();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
-    // Kyanite Engram v2 (qwen4_ple Q8_0) — nullptr & zero overhead unless KYANITE_ENGRAM_PATH is set
+    ggml_tensor * inp_out_ids = is_v3_probe ? nullptr : build_inp_out_ids();
+    // Kyanite Engram v2 (qwen4_ple Q8_0) - nullptr & zero overhead unless KYANITE_ENGRAM_PATH is set
     auto * keng_inp = kyanite::engram_v2::attach_graph_input(ctx0, res, &model, ubatch, n_tokens);
 
     const float kq_scale = 1.0f/sqrtf(float(n_embd_head));
-
-    const auto * mcpm5 = dynamic_cast<const llama_model_minicpm5_moe *>(&model);
 
     if (mcpm5 && mcpm5->loop_v3_active()) {
         namespace kv3 = kyanite::minicpm5_kloop_v3;
@@ -1957,6 +2078,121 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
         // 1. Preamble [0, A) once at baseline width B
         for (uint32_t il = 0u; il < core_start; ++il) {
             inpL = run_v3_layer(inpL, il, il, 0u, baseline_k, /* is_core = */ false, /* is_last = */ true, /* apply_out_ids = */ false);
+        }
+
+        // Dedicated device-native prompt-only difficulty probe graph (role == 1).
+        // Evaluates plan 0's real p=0 semantics (never stock T=1 TLS bypass), exposes ONLY
+        // kloop.difficulty (+ kloop.v3.status), and bypasses vocab-sized logits export & sampling.
+        if (is_v3_probe) {
+            GGML_ASSERT(pidx == 0);
+            GGML_ASSERT(!plan.passes.empty());
+            const auto & pass0 = plan.passes[0];
+            GGML_ASSERT(pass0.entry == kv3::PassEntryMode::PREAMBLE);
+            GGML_ASSERT(!pass0.visits.empty());
+
+            ggml_tensor * h_cur = inpL;
+            for (const auto & visit : pass0.visits) {
+                const uint32_t phys_il = visit.physical;
+                const uint32_t slot    = visit.slot;
+                GGML_ASSERT(plan.slot_for(0u, phys_il) == static_cast<int32_t>(slot));
+                GGML_ASSERT(slot < n_phys);
+
+                ggml_tensor * h_before = h_cur;
+                h_cur = run_v3_layer(
+                    h_cur, phys_il, slot, 0u, visit.k,
+                    /* is_core = */ true,
+                    /* is_last_visit = */ true,
+                    /* apply_out_ids = */ false);
+                if (mcpm5->loop_v3_bridge.loaded) {
+                    h_cur = build_v3_bridge(h_before, h_cur, 0u);
+                }
+            }
+
+            ggml_tensor * core0 = ggml_checked_finite(ctx0, h_cur, graph_status);
+            ggml_tensor * row_d = nullptr;
+
+            if (cparams.kloop_v3_score_mode == static_cast<uint32_t>(kv3::ScoringMode::ENTROPY_MARGIN)) {
+                ggml_tensor * h_probe = core0;
+                for (uint32_t il = core_end; il < n_phys; ++il) {
+                    h_probe = run_v3_layer(
+                        h_probe, il, il, 0u, baseline_k,
+                        /* is_core = */ false,
+                        /* is_last_visit = */ true,
+                        /* apply_out_ids = */ false);
+                }
+                h_probe = ggml_checked_finite(ctx0, h_probe, graph_status);
+
+                ggml_tensor * h_norm_out = build_norm(h_probe, model.output_norm, NULL, LLM_NORM_RMS, -1);
+                cb(h_norm_out, "probe_result_norm", -1);
+
+                ggml_tensor * z = build_lora_mm(model.output, h_norm_out); // F32 [V, rows]
+                cb(z, "probe_logits", -1);
+                z = ggml_checked_finite(ctx0, z, graph_status);
+
+                const int64_t V    = z->ne[0];
+                const int64_t rows = z->ne[1];
+                GGML_ASSERT(V >= 2);
+                GGML_ASSERT(rows == n_tokens);
+
+                ggml_tensor * top2_idx  = ggml_top_k(ctx0, z, 2); // I32 [2, rows]
+                ggml_tensor * z_3d      = ggml_reshape_3d(ctx0, z, 1, V, rows);
+                ggml_tensor * top2_vals = ggml_get_rows(ctx0, z_3d, top2_idx); // F32 [1, 2, rows]
+                ggml_tensor * top2_2d   = ggml_reshape_2d(ctx0, top2_vals, 2, rows); // F32 [2, rows]
+
+                ggml_tensor * a = ggml_cont(ctx0, ggml_view_2d(ctx0, top2_2d, 1, rows, top2_2d->nb[1], 0));
+                ggml_tensor * b = ggml_cont(ctx0, ggml_view_2d(ctx0, top2_2d, 1, rows, top2_2d->nb[1], sizeof(float)));
+
+                ggml_tensor * gap = ggml_abs(ctx0, ggml_sub(ctx0, a, b)); // [1, rows]
+                ggml_tensor * m   = ggml_add(ctx0, a, ggml_relu(ctx0, ggml_sub(ctx0, b, a))); // max(a, b)
+
+                ggml_tensor * u         = ggml_sub(ctx0, z, m); // [V, rows]
+                ggml_tensor * sum_exp_u = ggml_sum_rows(ctx0, ggml_exp(ctx0, u)); // [1, rows]
+                ggml_tensor * lse       = ggml_log(ctx0, sum_exp_u); // [1, rows]
+                ggml_tensor * lp        = ggml_sub(ctx0, u, lse); // [V, rows]
+                ggml_tensor * p_prob    = ggml_exp(ctx0, lp); // [V, rows]
+                ggml_tensor * sum_plp   = ggml_sum_rows(ctx0, ggml_mul(ctx0, p_prob, lp)); // [1, rows], <= 0
+
+                // Negate and normalize by log(V) BEFORE clamping to [0, 1].
+                const float inv_neg_log_v = -1.0f / std::log(static_cast<float>(V));
+                ggml_tensor * H = ggml_clamp(ctx0, ggml_scale(ctx0, sum_plp, inv_neg_log_v), 0.0f, 1.0f);
+
+                ggml_tensor * margin_term = ggml_exp(ctx0, ggml_scale(ctx0, gap, -0.5f));
+                row_d = ggml_add(ctx0, ggml_scale(ctx0, H, 0.5f), ggml_scale(ctx0, margin_term, 0.5f)); // [1, rows]
+            } else if (cparams.kloop_v3_score_mode == static_cast<uint32_t>(kv3::ScoringMode::HALT_HEAD)) {
+                GGML_ASSERT(mcpm5->loop_halt.loaded);
+                ggml_tensor * hn    = ggml_mul(ctx0, ggml_rms_norm(ctx0, core0, 1e-6f), mcpm5->loop_halt.norm_weight);
+                ggml_tensor * hlog  = ggml_add(ctx0, ggml_mul_mat(ctx0, mcpm5->loop_halt.proj_weight, hn), mcpm5->loop_halt.proj_bias);
+                hlog                = ggml_checked_finite(ctx0, hlog, graph_status);
+                ggml_tensor * phalt = ggml_sigmoid(ctx0, hlog); // [1, rows]
+                row_d               = ggml_scale_bias(ctx0, phalt, -1.0f, 1.0f); // 1.0 - p_halt, [1, rows]
+            } else {
+                GGML_ABORT("unsupported .kloop v3 probe scoring mode");
+            }
+
+            ggml_tensor * row_d_1d = ggml_reshape_1d(ctx0, row_d, n_tokens);
+            ggml_tensor * diff_out = nullptr;
+            if (kloop_probe_masked) {
+                ggml_tensor * row_mask = build_inp_kloop_probe_mask(); // F32 [n_tokens]
+                ggml_tensor * masked   = ggml_mul(ctx0, row_d_1d, row_mask);
+                ggml_tensor * sum_m    = ggml_sum_rows(ctx0, masked);   // [1]
+                ggml_tensor * sum_w    = ggml_sum_rows(ctx0, row_mask); // [1]
+                diff_out               = ggml_div(ctx0, sum_m, sum_w);  // [1]
+            } else {
+                diff_out = ggml_mean(ctx0, row_d_1d); // [1]
+            }
+            ggml_set_name(diff_out, "kloop.difficulty");
+            ggml_build_forward_expand(gf, diff_out);
+            // Force FP32 accumulation on every matmul/MoE/FA node in the probe graph so
+            // padded single-shape and unpadded execution agree without FP16 acc drift.
+            const int n_nodes = ggml_graph_n_nodes(gf);
+            for (int i = 0; i < n_nodes; ++i) {
+                ggml_prec_set_acc(ggml_graph_node(gf, i), GGML_PREC_F32);
+            }
+            cb(diff_out, "kloop.difficulty", -1);
+            res->t_kloop_difficulty = diff_out;
+            res->t_embd             = nullptr;
+            res->t_logits           = nullptr;
+            return;
         }
 
         // 2. Sparse recurrent core across T passes

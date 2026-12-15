@@ -446,6 +446,20 @@ std::vector<llama_ubatch_span> llm_graph_pooling_spans(const llama_cparams & cpa
     return llm_graph_pools_spans(cparams) ? llama_ubatch_get_spans(ubatch) : std::vector<llama_ubatch_span>();
 }
 
+void llm_graph_input_kloop_probe_mask::set_input(const llama_ubatch * ubatch) {
+    GGML_UNUSED(ubatch);
+    const size_t n = static_cast<size_t>(n_tokens);
+    std::vector<float> tmp(n, 1.0f);
+    if (mask_ptr != nullptr && mask_ptr->size() == n) {
+        tmp = *mask_ptr;
+    }
+    ggml_backend_tensor_set(mask, tmp.data(), 0, n * sizeof(float));
+}
+
+bool llm_graph_input_kloop_probe_mask::can_reuse(const llm_graph_params & params) {
+    return n_tokens == params.ubatch.n_tokens && mask_ptr == params.kloop_probe_mask;
+}
+
 void llm_graph_input_mean::set_input(const llama_ubatch * ubatch) {
     if (cparams.embeddings   &&
        (cparams.pooling_type == LLAMA_POOLING_TYPE_MEAN ||
@@ -1626,7 +1640,8 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_embd_span    = nullptr;
     t_h_nextn      = nullptr;
-    t_kloop_status = nullptr;
+    t_kloop_status     = nullptr;
+    t_kloop_difficulty = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1686,6 +1701,9 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     if (t_kloop_status != nullptr) {
         ggml_set_output(t_kloop_status);
+    }
+    if (t_kloop_difficulty != nullptr) {
+        ggml_set_output(t_kloop_difficulty);
     }
     {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
@@ -1814,6 +1832,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
+    kloop_probe_masked(params.kloop_probe_masked),
+    kloop_probe_mask  (params.kloop_probe_mask),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -3112,6 +3132,20 @@ ggml_tensor * llm_graph_context::build_inp_out_ids() const {
     cur = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_outputs);
     ggml_set_input(cur);
     ggml_set_name(cur, "out_ids");
+
+    res->add_input(std::move(inp));
+
+    return cur;
+}
+
+ggml_tensor * llm_graph_context::build_inp_kloop_probe_mask() const {
+    auto inp = std::make_unique<llm_graph_input_kloop_probe_mask>(kloop_probe_mask, n_tokens);
+
+    auto & cur = inp->mask;
+
+    cur = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_tokens);
+    ggml_set_input(cur);
+    ggml_set_name(cur, "kloop.probe_mask");
 
     res->add_input(std::move(inp));
 

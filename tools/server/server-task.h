@@ -3,6 +3,7 @@
 #include "common.h"
 #include "llama.h"
 
+#include <array>
 #include <string>
 #include <unordered_set>
 #include <list>
@@ -249,6 +250,11 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
+
+    // MiniCPM5 .kloop v3 resolved prompt plan (immutable for request lifetime, -1 when inactive)
+    int32_t                 kloop_plan_index  = -1;
+    float                   kloop_difficulty  = 0.0f;
+    std::array<uint8_t, 32> kloop_plan_digest = {};
 
     server_task() = default;
 

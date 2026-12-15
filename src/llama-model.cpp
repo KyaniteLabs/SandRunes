@@ -3920,6 +3920,26 @@ int32_t llama_model_n_ctx_train(const llama_model * model) {
     return model->hparams.n_ctx_train;
 }
 
+bool llama_model_kloop_v3_is_active(const llama_model * model) {
+    return model != nullptr && model->is_kloop_v3_active();
+}
+
+bool llama_model_kloop_v3_is_auto(const llama_model * model) {
+    return model != nullptr && model->kloop_v3_is_auto();
+}
+
+uint32_t llama_model_kloop_v3_num_plans(const llama_model * model) {
+    return model != nullptr ? model->kloop_v3_num_plans() : 0u;
+}
+
+uint32_t llama_model_kloop_v3_scoring_mode(const llama_model * model) {
+    return model != nullptr ? model->kloop_v3_scoring_mode() : 0u;
+}
+
+uint32_t llama_model_kloop_v3_probe_cap(const llama_model * model) {
+    return model != nullptr ? model->kloop_v3_probe_cap() : 0u;
+}
+
 int32_t llama_model_n_embd(const llama_model * model) {
     return model->hparams.n_embd;
 }

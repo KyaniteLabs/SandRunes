@@ -165,7 +165,8 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params,
-              int32_t kloop_v3_plan_override) :
+              int32_t kloop_v3_plan_override,
+              uint8_t kloop_v3_role_override) :
     model(model),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
@@ -341,6 +342,45 @@ llama_context::llama_context(
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
+
+    if (kloop_v3_role_override > 1u) {
+        throw std::runtime_error("unsupported minicpm5 .kloop v3 context role");
+    }
+    if (kloop_v3_role_override == 1u) {
+        if (!model.is_kloop_v3_active() || !model.kloop_v3_can_probe()) {
+            throw std::runtime_error(
+                "minicpm5 .kloop v3 probe context requires an auto-capable .kloop v3 adapter (Q == 3, scoring 1 or 2)");
+        }
+        if (kloop_v3_plan_override > 0) {
+            throw std::runtime_error("minicpm5 .kloop v3 probe context must use plan_index 0");
+        }
+        if (cparams.embeddings) {
+            throw std::runtime_error("minicpm5 .kloop v3 probe context forbids embeddings mode");
+        }
+        if (!cparams.causal_attn) {
+            throw std::runtime_error("minicpm5 .kloop v3 probe context requires causal attention");
+        }
+        if (params.samplers != nullptr && params.n_samplers > 0) {
+            throw std::runtime_error("minicpm5 .kloop v3 probe context forbids backend samplers");
+        }
+        const uint32_t probe_cap        = model.kloop_v3_probe_cap();
+        const uint32_t max_probe_tokens = std::max<uint32_t>(1u, probe_cap - 1u);
+        if (params.n_ctx == 0) {
+            cparams.n_ctx = std::max<uint32_t>(probe_cap, 32u);
+        } else if (cparams.n_ctx < max_probe_tokens) {
+            throw std::runtime_error(
+                "minicpm5 .kloop v3 probe context n_ctx (" + std::to_string(cparams.n_ctx) +
+                ") is smaller than required probe window cap - 1 (" + std::to_string(max_probe_tokens) + ")");
+        }
+        cparams.n_seq_max             = 1u;
+        cparams.n_batch               = max_probe_tokens;
+        cparams.n_ubatch              = max_probe_tokens;
+        cparams.n_outputs_max         = 1u;
+        cparams.n_outputs_max_per_seq = 1u;
+        cparams.pooling_type          = LLAMA_POOLING_TYPE_NONE;
+        cparams.flash_attn            = false;
+        cparams.kloop_v3_role         = 1u;
+    }
 
     // Initialize backend samplers here so they are part of the sampling graph
     // before the reserve passes run later in this function. This avoids a later
@@ -523,8 +563,8 @@ llama_context::llama_context(
 
         llama_set_abort_callback(this, params.abort_callback, params.abort_callback_data);
 
-        // graph outputs buffer
-        {
+        // graph outputs buffer (bypassed for .kloop v3 probe contexts: scalar kloop.difficulty only)
+        if (cparams.kloop_v3_role != 1u) {
             if (output_reserve(params.n_seq_max) < params.n_seq_max) {
                 throw std::runtime_error("failed to reserve initial output buffer");
             }
@@ -556,21 +596,24 @@ llama_context::llama_context(
                     "minicpm5 .kloop v3 GPU-native mode requires offload_kqv=true (no CPU KV split)");
             }
         }
-        cparams.kloop_v3_role        = 0u;
-        cparams.kloop_v3_plan_index  = model.kloop_v3_resolve_plan_index(kloop_v3_plan_override);
+        cparams.kloop_v3_role       = kloop_v3_role_override;
+        cparams.kloop_v3_score_mode = model.kloop_v3_scoring_mode();
+        cparams.kloop_v3_plan_index = (kloop_v3_role_override == 1u)
+            ? 0
+            : model.kloop_v3_resolve_plan_index(kloop_v3_plan_override);
         cparams.kloop_v3_plan_digest = model.kloop_v3_plan_binding_digest(
             cparams.kloop_v3_plan_index, cparams.kloop_v3_role, cparams);
-        LLAMA_LOG_INFO("%s: minicpm5 .kloop v3 context bound to plan=%d role=%u\n",
-                __func__, cparams.kloop_v3_plan_index, (unsigned) cparams.kloop_v3_role);
-    } else if (kloop_v3_plan_override >= 0) {
-        throw std::runtime_error("kloop_v3_plan_override requires an active MiniCPM5 .kloop v3 adapter");
+        LLAMA_LOG_INFO("%s: minicpm5 .kloop v3 context bound to plan=%d role=%u score_mode=%u\n",
+                __func__, cparams.kloop_v3_plan_index, (unsigned) cparams.kloop_v3_role, cparams.kloop_v3_score_mode);
+    } else if (kloop_v3_plan_override >= 0 || kloop_v3_role_override != 0u) {
+        throw std::runtime_error("kloop_v3_plan_override/role requires an active MiniCPM5 .kloop v3 adapter");
     }
 
     // init the memory module
     if (!hparams.vocab_only) {
         llama_memory_params params_mem = {
-            /*.type_k    =*/ params.type_k,
-            /*.type_v    =*/ params.type_v,
+            /*.type_k    =*/ (cparams.kloop_v3_role == 1u) ? GGML_TYPE_F32 : params.type_k,
+            /*.type_v    =*/ (cparams.kloop_v3_role == 1u) ? GGML_TYPE_F32 : params.type_v,
             /*.swa_full  =*/ params.swa_full,
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
@@ -655,14 +698,15 @@ llama_context::llama_context(
         sched_reserve();
 
         if (!cparams.flash_attn) {
-            if (ggml_is_quantized(params.type_v)) {
+            const ggml_type eff_type_v = (cparams.kloop_v3_role == 1u) ? GGML_TYPE_F32 : params.type_v;
+            if (ggml_is_quantized(eff_type_v)) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
             }
         }
     }
 
-    // Initialize the full vocabulary token ids for backend samplers.
-    {
+    // Initialize the full vocabulary token ids for backend samplers (not used by probe contexts).
+    if (cparams.kloop_v3_role != 1u) {
         const int n_vocab = model.vocab.n_tokens();
 
         sampling.token_ids_full_vocab.resize(n_vocab);
@@ -938,6 +982,15 @@ void llama_context::sched_reserve() {
 
     resolve_fused_ops(mctx.get(), n_seqs);
 
+    struct probe_reserve_mask_guard {
+        bool & flag;
+        bool prev;
+        ~probe_reserve_mask_guard() { flag = prev; }
+    } probe_mask_guard { kloop_probe_masked_active, kloop_probe_masked_active };
+    if (cparams.kloop_v3_role == 1u) {
+        kloop_probe_masked_active = true;
+    }
+
     // reserve worst-case graph
     int n_splits_pp        = -1;
     int n_nodes_pp         = -1;
@@ -1053,6 +1106,28 @@ void llama_context::sched_reserve() {
                     throw std::runtime_error(format(
                         "minicpm5 .kloop v3 native placement gate failed: status tensor assigned to %s instead of %s",
                         status_dev ? ggml_backend_dev_name(status_dev) : "null",
+                        expected_dev ? ggml_backend_dev_name(expected_dev) : "null"));
+                }
+            }
+            if (cparams.kloop_v3_role == 1u) {
+                ggml_tensor * t_diff = get_gf_res_reserve()->get_kloop_difficulty();
+                if (t_diff == nullptr) {
+                    ggml_backend_sched_reset(sched.get());
+                    throw std::runtime_error(
+                        "minicpm5 .kloop v3 probe placement gate failed: missing kloop.difficulty output tensor");
+                }
+                if (get_gf_res_reserve()->get_logits() != nullptr) {
+                    ggml_backend_sched_reset(sched.get());
+                    throw std::runtime_error(
+                        "minicpm5 .kloop v3 probe placement gate failed: probe graph must not expose t_logits");
+                }
+                ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), t_diff);
+                ggml_backend_dev_t diff_dev = b ? ggml_backend_get_device(b) : nullptr;
+                if (diff_dev != expected_dev) {
+                    ggml_backend_sched_reset(sched.get());
+                    throw std::runtime_error(format(
+                        "minicpm5 .kloop v3 probe placement gate failed: kloop.difficulty assigned to %s instead of %s",
+                        diff_dev ? ggml_backend_dev_name(diff_dev) : "null",
                         expected_dev ? ggml_backend_dev_name(expected_dev) : "null"));
                 }
             }
@@ -1583,6 +1658,11 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
 void llama_context::set_embeddings(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
+    if (cparams.kloop_v3_role == 1u && value) {
+        LLAMA_LOG_ERROR("%s: refusing to enable embeddings on .kloop v3 probe context\n", __func__);
+        return;
+    }
+
     // the toggle changes the graph shape (pooled: logits only; pooling NONE: the reserve graph outputs all tokens,
     // which crashed ggml_gallocr on the first /completion), so re-reserve on every toggle
     if (cparams.embeddings != value) {
@@ -1594,6 +1674,11 @@ void llama_context::set_embeddings(bool value) {
 
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
+
+    if (cparams.kloop_v3_role == 1u && value) {
+        LLAMA_LOG_ERROR("%s: refusing to enable embeddings_nextn on .kloop v3 probe context\n", __func__);
+        return;
+    }
 
     if (cparams.embeddings_nextn != value || cparams.embeddings_nextn_masked != masked) {
         // these flags change the graph shape
@@ -1612,6 +1697,11 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
+
+    if (cparams.kloop_v3_role == 1u && enable) {
+        LLAMA_LOG_ERROR("%s: refusing to enable embeddings_layer_inp on .kloop v3 probe context\n", __func__);
+        return;
+    }
 
     if (model.is_kloop_v3_active()) {
         const bool active_slot =
@@ -1645,6 +1735,11 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
 
 void llama_context::set_embeddings_layer_inp_dev(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    if (cparams.kloop_v3_role == 1u && value) {
+        LLAMA_LOG_ERROR("%s: refusing to enable embeddings_layer_inp_dev on .kloop v3 probe context\n", __func__);
+        return;
+    }
 
     if (cparams.embeddings_layer_inp_dev != value) {
         sched_need_reserve = true;
@@ -1808,6 +1903,11 @@ bool llama_context::h_nextn_dev_alloc() {
 bool llama_context::set_embeddings_nextn_dev(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
+    if (cparams.kloop_v3_role == 1u && value) {
+        LLAMA_LOG_ERROR("%s: refusing to enable embeddings_nextn_dev on .kloop v3 probe context\n", __func__);
+        return false;
+    }
+
     // the device rows are batch rows, so the extraction must not be masked
     if (value && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked)) {
         return false;
@@ -1885,6 +1985,11 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
+    if (cparams.kloop_v3_role == 1u && !value) {
+        LLAMA_LOG_ERROR("%s: refusing to disable causal_attn on .kloop v3 probe context\n", __func__);
+        return;
+    }
+
     // no scheduler reserve needed because graph shapes must not depend on causal_attn, a flip only rebuilds the graph
 
     cparams.causal_attn = value;
@@ -1895,6 +2000,10 @@ bool llama_context::get_causal_attn() const {
 }
 
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+    if (cparams.kloop_v3_role == 1u && sampler != nullptr) {
+        LLAMA_LOG_ERROR("%s: refusing to attach backend sampler on .kloop v3 probe context\n", __func__);
+        return false;
+    }
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
     }
@@ -1954,6 +2063,11 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
     LLAMA_LOG_DEBUG("%s: adapters = %p\n", __func__, (void *) adapters);
 
+    if (cparams.kloop_v3_role == 1u && n_adapters > 0) {
+        LLAMA_LOG_ERROR("%s: refusing to attach LoRA adapters on .kloop v3 probe context\n", __func__);
+        return;
+    }
+
     if (adapters_lora_are_same(adapters, n_adapters, scales)) {
         return;
     }
@@ -2002,6 +2116,11 @@ bool llama_context::set_adapter_cvec(
                 int32_t   il_start,
                 int32_t   il_end) {
     LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
+
+    if (cparams.kloop_v3_role == 1u && data != nullptr && len > 0) {
+        LLAMA_LOG_ERROR("%s: refusing to attach control vector on .kloop v3 probe context\n", __func__);
+        return false;
+    }
 
     bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
 
@@ -2083,6 +2202,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    if (cparams.kloop_v3_role == 1u) {
+        LLAMA_LOG_ERROR("%s: cannot call encode() on a .kloop v3 probe context\n", __func__);
+        return -1;
+    }
     std::unique_lock<std::recursive_mutex> share_lock;
     if (sched_share_mtx) {
         share_lock = std::unique_lock<std::recursive_mutex>(*sched_share_mtx);
@@ -2357,6 +2480,10 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    if (cparams.kloop_v3_role == 1u) {
+        LLAMA_LOG_ERROR("%s: cannot call decode() on a .kloop v3 probe context\n", __func__);
+        return -1;
+    }
     std::unique_lock<std::recursive_mutex> share_lock;
     if (sched_share_mtx) {
         share_lock = std::unique_lock<std::recursive_mutex>(*sched_share_mtx);
@@ -2938,11 +3065,291 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     return 0;
 }
 
+extern "C" int32_t llama_minicpm5_get_active_passes(void);
+
+int32_t llama_context::kloop_v3_probe_prompt(
+        const llama_token * tokens,
+                  int32_t   n_prompt,
+                     bool   pad_to_cap,
+                    float * out_score,
+                  int32_t * out_plan) {
+    if (out_score == nullptr || out_plan == nullptr) {
+        LLAMA_LOG_ERROR("%s: out_score and out_plan must not be NULL\n", __func__);
+        return -1;
+    }
+    if (tokens == nullptr || n_prompt <= 0) {
+        LLAMA_LOG_ERROR("%s: tokens must be non-NULL and n_prompt (%d) >= 1\n", __func__, n_prompt);
+        return -1;
+    }
+    if (!model.is_kloop_v3_active() || cparams.kloop_v3_role != 1u || !model.kloop_v3_can_probe()) {
+        LLAMA_LOG_ERROR("%s: context is not an auto-capable MiniCPM5 .kloop v3 probe context\n", __func__);
+        return -1;
+    }
+    if (!cparams.causal_attn || cparams.embeddings || cparams.embeddings_nextn || !sampling.samplers.empty()) {
+        LLAMA_LOG_ERROR("%s: .kloop v3 probe context invariants violated (causal=%d embd=%d nextn=%d samplers=%zu)\n",
+                __func__, (int) cparams.causal_attn, (int) cparams.embeddings, (int) cparams.embeddings_nextn,
+                sampling.samplers.size());
+        return -1;
+    }
+    if (llama_minicpm5_get_active_passes() != 0) {
+        LLAMA_LOG_ERROR("%s: non-zero TLS active passes override is forbidden with .kloop v3\n", __func__);
+        return -1;
+    }
+    if (!memory) {
+        LLAMA_LOG_ERROR("%s: probe context has no KV memory\n", __func__);
+        return -2;
+    }
+
+    float easy_thresh = 0.0f;
+    float hard_thresh = 0.0f;
+    if (!model.kloop_v3_thresholds(easy_thresh, hard_thresh)) {
+        LLAMA_LOG_ERROR("%s: failed to query .kloop v3 difficulty thresholds\n", __func__);
+        return -1;
+    }
+
+    const uint32_t probe_cap = model.kloop_v3_probe_cap();
+    const int32_t  U         = std::min<int32_t>(n_prompt, static_cast<int32_t>(probe_cap));
+    const int32_t  n_vocab   = static_cast<int32_t>(model.vocab.n_tokens());
+
+    for (int32_t i = 0; i < U; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= n_vocab) {
+            LLAMA_LOG_ERROR("%s: token[%d]=%d out of vocab range [0, %d)\n", __func__, i, tokens[i], n_vocab);
+            return -1;
+        }
+    }
+
+    std::unique_lock<std::recursive_mutex> share_lock;
+    if (sched_share_mtx) {
+        share_lock = std::unique_lock<std::recursive_mutex>(*sched_share_mtx);
+    }
+
+    // Clear scratch probe KV unconditionally before starting and on EVERY exit path (success or error).
+    struct probe_cleanup_guard {
+        llama_context * self;
+        bool prev_masked;
+        ~probe_cleanup_guard() {
+            if (self) {
+                self->synchronize();
+                if (self->memory) {
+                    self->memory->clear(true);
+                }
+                self->kloop_probe_masked_active = prev_masked;
+                self->kloop_probe_row_mask.clear();
+            }
+        }
+    } cleanup_guard { this, kloop_probe_masked_active };
+
+    synchronize();
+    memory->clear(true);
+
+    // U == 1: select medium (plan 1) deterministically without running a forward pass.
+    if (U == 1) {
+        *out_score = easy_thresh;
+        *out_plan  = 1;
+        return 0;
+    }
+
+    const int32_t n_eval = U - 1; // shifted prompt slice 0..U-2 (strictly prompt-only)
+
+    if (pad_to_cap) {
+        const int32_t padded_len = static_cast<int32_t>(probe_cap - 1u);
+        if (static_cast<uint32_t>(padded_len) > cparams.n_ubatch ||
+            static_cast<uint32_t>(padded_len) > cparams.n_batch  ||
+            static_cast<uint32_t>(padded_len) > cparams.n_ctx_seq) {
+            LLAMA_LOG_ERROR(
+                "%s: padded single-shape probe requires n_ctx_seq/n_batch/n_ubatch >= cap - 1 (%d), "
+                "got n_ctx_seq=%u n_batch=%u n_ubatch=%u\n",
+                __func__, padded_len, cparams.n_ctx_seq, cparams.n_batch, cparams.n_ubatch);
+            return -2;
+        }
+    } else {
+        if (static_cast<uint32_t>(n_eval) > cparams.n_ctx_seq) {
+            LLAMA_LOG_ERROR(
+                "%s: prompt probe slice length %d exceeds probe n_ctx_seq=%u\n",
+                __func__, n_eval, cparams.n_ctx_seq);
+            return -2;
+        }
+    }
+
+    try {
+        sched_reserve();
+        memory_update(false);
+
+        const int32_t max_chunk = static_cast<int32_t>(std::min(cparams.n_batch, cparams.n_ubatch));
+        if (max_chunk <= 0) {
+            LLAMA_LOG_ERROR("%s: invalid probe chunk capacity %d\n", __func__, max_chunk);
+            return -2;
+        }
+
+        double  weighted_sum     = 0.0;
+        int64_t total_valid_rows = 0;
+        float   last_chunk_d     = 0.0f;
+        int32_t n_chunks         = 0;
+
+        auto run_probe_chunk = [&](
+                const std::vector<llama_token> & chunk_toks,
+                int32_t pos_offset,
+                int32_t valid_rows,
+                bool use_mask) -> int32_t {
+            const int32_t chunk_n = static_cast<int32_t>(chunk_toks.size());
+            std::vector<llama_pos>      pos(static_cast<size_t>(chunk_n));
+            std::vector<int32_t>        n_seq_id(static_cast<size_t>(chunk_n), 1);
+            std::vector<llama_seq_id>   seq_ids_storage(static_cast<size_t>(chunk_n), 0);
+            std::vector<llama_seq_id *> seq_id_ptrs(static_cast<size_t>(chunk_n));
+            std::vector<int8_t>         logits_flags(static_cast<size_t>(chunk_n), 0);
+            for (int32_t i = 0; i < chunk_n; ++i) {
+                pos[static_cast<size_t>(i)]         = pos_offset + i;
+                seq_id_ptrs[static_cast<size_t>(i)] = &seq_ids_storage[static_cast<size_t>(i)];
+            }
+
+            llama_batch raw_batch = {};
+            raw_batch.n_tokens = chunk_n;
+            raw_batch.token    = const_cast<llama_token *>(chunk_toks.data());
+            raw_batch.pos      = pos.data();
+            raw_batch.n_seq_id = n_seq_id.data();
+            raw_batch.seq_id   = seq_id_ptrs.data();
+            raw_batch.logits   = logits_flags.data();
+
+            llama_batch_compat compat(this, raw_batch);
+            if (!balloc->init(*compat.batch_ext, model.vocab, /* output_all = */ false)) {
+                LLAMA_LOG_ERROR("%s: failed to initialize probe batch\n", __func__);
+                return -2;
+            }
+
+            auto mctx = memory->init_batch(*balloc, cparams.n_ubatch, /* embd_all = */ false);
+            if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+                LLAMA_LOG_ERROR("%s: failed to prepare probe KV memory batch\n", __func__);
+                return -2;
+            }
+
+            kloop_probe_masked_active = use_mask;
+            if (use_mask) {
+                kloop_probe_row_mask.assign(static_cast<size_t>(chunk_n), 0.0f);
+                for (int32_t i = 0; i < valid_rows; ++i) {
+                    kloop_probe_row_mask[static_cast<size_t>(i)] = 1.0f;
+                }
+            } else {
+                kloop_probe_row_mask.clear();
+            }
+
+            this->n_outputs = 0;
+
+            do {
+                const auto & ubatch = mctx->get_ubatch();
+                ggml_status status = GGML_STATUS_FAILED;
+                const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+                if (!res || status != GGML_STATUS_SUCCESS) {
+                    LLAMA_LOG_ERROR("%s: probe graph execution failed (status=%d)\n", __func__, static_cast<int>(status));
+                    return status == GGML_STATUS_ABORTED ? -6 : -3;
+                }
+
+                ggml_tensor * t_diff   = res->get_kloop_difficulty();
+                ggml_tensor * t_status = res->get_kloop_status();
+                if (t_diff == nullptr || t_status == nullptr) {
+                    LLAMA_LOG_ERROR("%s: probe graph missing required output tensors\n", __func__);
+                    return -3;
+                }
+
+                int32_t kloop_status = 0;
+                float   chunk_d      = 0.0f;
+
+                ggml_backend_t backend_status = ggml_backend_sched_get_tensor_backend(sched.get(), t_status);
+                ggml_backend_t backend_diff   = ggml_backend_sched_get_tensor_backend(sched.get(), t_diff);
+                if (backend_status == nullptr || backend_diff == nullptr) {
+                    LLAMA_LOG_ERROR("%s: probe output tensor backend is NULL\n", __func__);
+                    return -3;
+                }
+
+                ggml_backend_tensor_get_async(backend_status, t_status, &kloop_status, 0, sizeof(int32_t));
+                ggml_backend_tensor_get_async(backend_diff,   t_diff,   &chunk_d,      0, sizeof(float));
+                synchronize();
+
+                if (kloop_status != 0) {
+                    LLAMA_LOG_ERROR("%s: .kloop v3 probe checked_finite detected nonfinite values (status=0x%x)\n",
+                            __func__, static_cast<unsigned>(kloop_status));
+                    return -3;
+                }
+                if (!std::isfinite(chunk_d)) {
+                    LLAMA_LOG_ERROR("%s: .kloop v3 probe produced nonfinite difficulty score\n", __func__);
+                    return -4;
+                }
+
+                const int32_t rows_this_ubatch = use_mask ? valid_rows : static_cast<int32_t>(ubatch.n_tokens);
+                weighted_sum     += static_cast<double>(chunk_d) * static_cast<double>(rows_this_ubatch);
+                total_valid_rows += static_cast<int64_t>(rows_this_ubatch);
+                last_chunk_d      = chunk_d;
+                ++n_chunks;
+            } while (mctx->next());
+
+            return 0;
+        };
+
+        if (pad_to_cap) {
+            const int32_t padded_len = static_cast<int32_t>(probe_cap - 1u);
+            std::vector<llama_token> padded_toks(static_cast<size_t>(padded_len), tokens[0]);
+            for (int32_t i = 0; i < n_eval; ++i) {
+                padded_toks[static_cast<size_t>(i)] = tokens[i];
+            }
+            const int32_t rc = run_probe_chunk(padded_toks, 0, n_eval, /* use_mask = */ true);
+            if (rc != 0) {
+                return rc;
+            }
+        } else {
+            for (int32_t offset = 0; offset < n_eval; offset += max_chunk) {
+                const int32_t chunk_len = std::min<int32_t>(max_chunk, n_eval - offset);
+                std::vector<llama_token> chunk_toks(tokens + offset, tokens + offset + chunk_len);
+                const int32_t rc = run_probe_chunk(chunk_toks, offset, chunk_len, /* use_mask = */ false);
+                if (rc != 0) {
+                    return rc;
+                }
+            }
+        }
+
+        if (total_valid_rows != static_cast<int64_t>(n_eval) || n_chunks <= 0) {
+            LLAMA_LOG_ERROR("%s: internal probe row count mismatch (%lld vs %d)\n",
+                    __func__, static_cast<long long>(total_valid_rows), n_eval);
+            return -3;
+        }
+
+        const float d = (n_chunks == 1)
+            ? last_chunk_d
+            : static_cast<float>(weighted_sum / static_cast<double>(total_valid_rows));
+        if (!std::isfinite(d)) {
+            LLAMA_LOG_ERROR("%s: final .kloop v3 difficulty score is nonfinite\n", __func__);
+            return -4;
+        }
+
+        // Strict FP32 threshold comparison:
+        //   d < easy_thresh                 -> plan 0 (easy,   T=2, k=8)
+        //   easy_thresh <= d < hard_thresh  -> plan 1 (medium, T=4, k=4)
+        //   d >= hard_thresh                -> plan 2 (hard,   T=8, k=2)
+        int32_t selected_plan = 0;
+        if (d < easy_thresh) {
+            selected_plan = 0;
+        } else if (d < hard_thresh) {
+            selected_plan = 1;
+        } else {
+            selected_plan = 2;
+        }
+
+        *out_score = d;
+        *out_plan  = selected_plan;
+        return 0;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: probe failed with exception: %s\n", __func__, err.what());
+        return -5;
+    }
+}
+
 //
 // output
 //
 
 uint32_t llama_context::output_reserve(int32_t n_outputs) {
+    if (cparams.kloop_v3_role == 1u) {
+        this->n_outputs = 0;
+        return 1u;
+    }
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
@@ -3427,6 +3834,8 @@ llm_graph_params llama_context::graph_params(
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
+        /*.kloop_probe_masked =*/ kloop_probe_masked_active,
+        /*.kloop_probe_mask   =*/ &kloop_probe_row_mask,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
     };
@@ -4415,6 +4824,9 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
 }
 
 size_t llama_context::state_read_data(llama_io_read_i & io) {
+    if (cparams.kloop_v3_role == 1u) {
+        throw std::runtime_error("minicpm5 .kloop v3 probe context forbids state restoration");
+    }
     LLAMA_LOG_DEBUG("%s: reading state\n", __func__);
 
     // read model info
@@ -4449,6 +4861,9 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (cparams.kloop_v3_role == 1u) {
+        throw std::runtime_error("minicpm5 .kloop v3 probe context forbids sequence state restoration");
+    }
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
@@ -4805,9 +5220,11 @@ llama_context_params llama_context_default_params() {
     return result;
 }
 
-llama_context * llama_init_from_model(
+static llama_context * llama_init_from_model_impl(
                  llama_model * model,
-        llama_context_params   params) {
+        llama_context_params   params,
+                     int32_t   kloop_v3_plan_override,
+                     uint8_t   kloop_v3_role_override) {
     if (!model) {
         LLAMA_LOG_ERROR("%s: model cannot be NULL\n", __func__);
         return nullptr;
@@ -4935,7 +5352,7 @@ llama_context * llama_init_from_model(
     }
 
     try {
-        auto * ctx = new llama_context(*model, params);
+        auto * ctx = new llama_context(*model, params, kloop_v3_plan_override, kloop_v3_role_override);
         const auto & cparams = ctx->get_cparams();
 
         if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_YARN && cparams.rope_freq_scale != model->hparams.rope_freq_scale_train) {
@@ -4950,6 +5367,104 @@ llama_context * llama_init_from_model(
     }
 
     return nullptr;
+}
+
+llama_context * llama_init_from_model(
+                 llama_model * model,
+        llama_context_params   params) {
+    return llama_init_from_model_impl(model, params, -1, 0u);
+}
+
+llama_context * llama_init_from_model_with_loop_plan(
+                 llama_model * model,
+        llama_context_params   params,
+                     int32_t   plan_index) {
+    if (!model) {
+        LLAMA_LOG_ERROR("%s: model cannot be NULL\n", __func__);
+        return nullptr;
+    }
+    if (!model->is_kloop_v3_active()) {
+        LLAMA_LOG_ERROR("%s: model does not have an active .kloop v3 adapter\n", __func__);
+        return nullptr;
+    }
+    if (plan_index < 0 || static_cast<uint32_t>(plan_index) >= model->kloop_v3_num_plans()) {
+        LLAMA_LOG_ERROR("%s: plan_index=%d out of range [0, %u)\n",
+                __func__, plan_index, model->kloop_v3_num_plans());
+        return nullptr;
+    }
+    return llama_init_from_model_impl(model, params, plan_index, 0u);
+}
+
+llama_context * llama_init_from_model_for_loop_probe(
+                 llama_model * model,
+        llama_context_params   params) {
+    if (!model) {
+        LLAMA_LOG_ERROR("%s: model cannot be NULL\n", __func__);
+        return nullptr;
+    }
+    if (!model->is_kloop_v3_active() || !model->kloop_v3_can_probe()) {
+        LLAMA_LOG_ERROR("%s: model does not have an auto-capable .kloop v3 adapter\n", __func__);
+        return nullptr;
+    }
+    // Normalize probe KV/FA params BEFORE context validation & memory creation so
+    // quantized production KV flags (e.g. -fa on -ctv q8_0) never break probe admission.
+    params.type_k          = GGML_TYPE_F32;
+    params.type_v          = GGML_TYPE_F32;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    return llama_init_from_model_impl(model, params, 0, 1u);
+}
+
+int32_t llama_minicpm5_probe_prompt_ex(
+        struct llama_context * probe_ctx,
+           const llama_token * tokens,
+                     int32_t   n_prompt,
+                        bool   pad_to_cap,
+                       float * out_score,
+                     int32_t * out_plan) {
+    if (probe_ctx == nullptr) {
+        LLAMA_LOG_ERROR("%s: probe_ctx cannot be NULL\n", __func__);
+        return -1;
+    }
+    return probe_ctx->kloop_v3_probe_prompt(tokens, n_prompt, pad_to_cap, out_score, out_plan);
+}
+
+int32_t llama_minicpm5_probe_prompt(
+        struct llama_context * probe_ctx,
+           const llama_token * tokens,
+                     int32_t   n_prompt,
+                       float * out_score,
+                     int32_t * out_plan) {
+    if (probe_ctx == nullptr) {
+        LLAMA_LOG_ERROR("%s: probe_ctx cannot be NULL\n", __func__);
+        return -1;
+    }
+    return probe_ctx->kloop_v3_probe_prompt(tokens, n_prompt, /* pad_to_cap = */ true, out_score, out_plan);
+}
+
+int32_t llama_context_kloop_v3_plan_index(const struct llama_context * ctx) {
+    if (ctx == nullptr) {
+        return -1;
+    }
+    return ctx->get_cparams().kloop_v3_plan_index;
+}
+
+uint8_t llama_context_kloop_v3_role(const struct llama_context * ctx) {
+    if (ctx == nullptr) {
+        return 0u;
+    }
+    return ctx->get_cparams().kloop_v3_role;
+}
+
+bool llama_context_kloop_v3_plan_digest(const struct llama_context * ctx, uint8_t out_digest[32]) {
+    if (ctx == nullptr || out_digest == nullptr) {
+        return false;
+    }
+    const auto & cparams = ctx->get_cparams();
+    if (cparams.kloop_v3_plan_index < 0) {
+        return false;
+    }
+    std::memcpy(out_digest, cparams.kloop_v3_plan_digest.data(), 32u);
+    return true;
 }
 
 void llama_free(llama_context * ctx) {

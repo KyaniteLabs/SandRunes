@@ -3,6 +3,7 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <array>
 #include <list>
 #include <memory>
 #include <vector>
@@ -28,6 +29,17 @@ struct server_prompt {
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
 
+    // MiniCPM5 .kloop v3 plan identity binding (partitions prompt cache across tiers and digests)
+    int32_t                 kloop_plan_index  = -1;
+    std::array<uint8_t, 32> kloop_plan_digest = {};
+
+    bool kloop_plan_matches(const server_prompt & other) const {
+        if (kloop_plan_index != other.kloop_plan_index) {
+            return false;
+        }
+        return kloop_plan_index < 0 || kloop_plan_digest == other.kloop_plan_digest;
+    }
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
@@ -42,6 +54,8 @@ struct server_prompt {
             tokens.clone(),
             checkpoints,
             lora,
+            kloop_plan_index,
+            kloop_plan_digest,
         };
     }
 
@@ -119,6 +133,9 @@ struct server_slot_info {
     int64_t t_last_used = -1;
 
     const server_prompt * prompt = nullptr;
+
+    // MiniCPM5 .kloop v3 tier index owning this slot (-1 when inactive)
+    int32_t kloop_plan_index = -1;
 };
 
 struct server_slot_plan {

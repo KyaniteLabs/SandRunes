@@ -1070,6 +1070,25 @@ struct llama_model {
     // true when MiniCPM5 .kloop v3 compounding sparse-loop mode is active
     virtual bool is_kloop_v3_active() const { return false; }
 
+    // true when .kloop v3 adapter is configured for auto difficulty routing (Q == 3, PassSpecKind::AUTO)
+    virtual bool kloop_v3_is_auto() const { return false; }
+
+    // true when .kloop v3 adapter supports prompt difficulty probing (Q == 3, scoring 1 or 2)
+    virtual bool kloop_v3_can_probe() const { return false; }
+
+    // scoring mode enum (0 = fixed, 1 = entropy+margin, 2 = halt_head)
+    virtual uint32_t kloop_v3_scoring_mode() const { return 0; }
+
+    // maximum prompt tokens evaluated by the probe (0 when fixed / inactive)
+    virtual uint32_t kloop_v3_probe_cap() const { return 0; }
+
+    // read calibrated f32 thresholds [easy, hard]; returns false if not probe-capable
+    virtual bool kloop_v3_thresholds(float & out_easy, float & out_hard) const {
+        GGML_UNUSED(out_easy);
+        GGML_UNUSED(out_hard);
+        return false;
+    }
+
     // physical layer index owning a logical .kloop v3 slot (identity when inactive)
     virtual int32_t kloop_v3_physical_layer(int32_t slot) const { return slot; }
 
