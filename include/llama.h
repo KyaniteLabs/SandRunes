@@ -849,6 +849,24 @@ extern "C" {
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
+    // Check if two memories hold distinct attention KV caches (e.g. standalone MTP draft with own KV)
+    LLAMA_API bool llama_memory_has_distinct_attn(llama_memory_t mem_a, llama_memory_t mem_b);
+
+    // Check if the memory supports aligned prefix window trimming (hybrid-indexed memory)
+    LLAMA_API bool llama_memory_can_trim_window(llama_memory_t mem);
+
+    // Trim aligned prefix groups [0, cut) from a hybrid-indexed memory while preserving absolute positions.
+    // Returns true on success (including when no trim is needed); writes applied cut to cut_out if non-NULL.
+    LLAMA_API bool llama_memory_trim_window(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                 llama_pos start,
+                   int32_t count,
+                   int32_t cap,
+                   int32_t stride,
+                   int32_t n_max,
+                 llama_pos * cut_out);
+
     //
     // State / sessions
     //

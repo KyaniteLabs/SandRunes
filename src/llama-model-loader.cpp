@@ -587,12 +587,18 @@ llama_model_loader::llama_model_loader(
         metadata_ptr.reset(gguf_init_from_file(fname.c_str(), params));
         metadata = metadata_ptr.get();
         if (metadata == nullptr) {
+            if (ctx) {
+                ggml_free(ctx);
+            }
             throw std::runtime_error(format("%s: failed to load model from %s", __func__, fname.c_str()));
         }
+        // Adopt ctx into RAII immediately so validation throws never leak ggml_context
+        contexts.emplace_back(ctx);
 
         const int64_t marker_key = gguf_find_key(metadata, "qwen4op.mtp.header");
         const int64_t embedded_key = qwen4op_dflash ? gguf_find_key(metadata, "qwen4op.dflash.header") : marker_key;
         const bool qwen4op_container = marker_key >= 0;
+        const char * embedded_label = qwen4op_dflash ? "DFlash" : "MTP";
         if (qwen4op_container && (gguf_get_kv_type(metadata, marker_key) != GGUF_TYPE_ARRAY ||
             gguf_get_arr_type(metadata, marker_key) != GGUF_TYPE_UINT8 || !splits.empty())) {
             throw std::runtime_error("invalid embedded MTP container marker or splits");
@@ -603,16 +609,17 @@ llama_model_loader::llama_model_loader(
             if (!qwen4op_container || embedded_key < 0 || !splits.empty() ||
                 gguf_get_kv_type(metadata, embedded_key) != GGUF_TYPE_ARRAY ||
                 gguf_get_arr_type(metadata, embedded_key) != GGUF_TYPE_UINT8) {
-                throw std::runtime_error("invalid embedded MTP container");
+                throw std::runtime_error(format("invalid embedded %s container", embedded_label));
             }
             const auto * blob = gguf_get_arr_data(metadata, embedded_key);
             const auto blob_size = gguf_get_arr_n(metadata, embedded_key);
             gguf_init_params draft_params = { true, &draft_ctx };
             gguf_context_ptr draft(gguf_init_from_buffer(blob, blob_size, draft_params));
-            if (!draft || gguf_get_n_tensors(draft.get()) != (qwen4op_dflash ? 81 : 32) || !draft_ctx) {
-                if (draft_ctx) ggml_free(draft_ctx);
-                throw std::runtime_error("invalid embedded MTP metadata");
+            ggml_context_ptr draft_ctx_guard(draft_ctx);
+            if (!draft || gguf_get_n_tensors(draft.get()) != (qwen4op_dflash ? 81 : 32) || !draft_ctx_guard) {
+                throw std::runtime_error(format("invalid embedded %s metadata", embedded_label));
             }
+            contexts.emplace_back(std::move(draft_ctx_guard));
             qwen4op_container_metadata = std::move(metadata_ptr);
             metadata_ptr = std::move(draft);
             metadata = metadata_ptr.get();
@@ -620,13 +627,13 @@ llama_model_loader::llama_model_loader(
 
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         if (qwen4op_container && arch_name != (qwen4op_dflash ? "dflash" : "qwen4exp")) {
-            throw std::runtime_error("embedded MTP container requires qwen4exp");
+            throw std::runtime_error(qwen4op_dflash ?
+                "embedded DFlash container requires dflash" :
+                "embedded MTP container requires qwen4exp");
         }
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
-        contexts.emplace_back(ctx);
-        if (draft_ctx) contexts.emplace_back(draft_ctx);
 
         // Save tensors data offset of the main file.
         // For subsidiary files, `meta` tensor data offset must not be used,
@@ -652,7 +659,7 @@ llama_model_loader::llama_model_loader(
                 const std::string packed_name = std::string(qwen4op_dflash ? "qwen4op.dflash." : "qwen4op.mtp.") + tensor_name;
                 ggml_tensor * packed = ggml_get_tensor(ctx, packed_name.c_str());
                 if (!packed || packed->type != cur->type || !ggml_are_same_shape(packed, cur) || ggml_nbytes(packed) != ggml_nbytes(cur)) {
-                    throw std::runtime_error(format("embedded MTP tensor mismatch: %s", tensor_name.c_str()));
+                    throw std::runtime_error(format("embedded %s tensor mismatch: %s", embedded_label, tensor_name.c_str()));
                 }
                 llama_tensor_weight weight(files.back().get(), 0, physical_metadata, packed);
                 weight.tensor = cur;

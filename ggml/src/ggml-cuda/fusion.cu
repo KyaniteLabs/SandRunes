@@ -2164,13 +2164,59 @@ static bool ggml_cuda_gather_nodes(ggml_cgraph * cgraph, const std::vector<int> 
     const auto is_moved = [&](const ggml_tensor * t) {
         return t && std::find(run.begin(), run.end(), t) != run.end();
     };
-    for (const ggml_tensor * t : kept) {
-        if (is_moved(t->view_src) || (state && ggml_cuda_view_root(t) == state)) {
+    std::vector<const ggml_tensor *> run_read_roots;
+    std::vector<const ggml_tensor *> run_write_roots;
+    auto add_root = [](std::vector<const ggml_tensor *> & roots, const ggml_tensor * t) {
+        if (!t) {
+            return;
+        }
+        const ggml_tensor * r = ggml_cuda_view_root(t);
+        if (std::find(roots.begin(), roots.end(), r) == roots.end()) {
+            roots.push_back(r);
+        }
+    };
+    auto has_root = [](const std::vector<const ggml_tensor *> & roots, const ggml_tensor * t) {
+        if (!t) {
             return false;
+        }
+        const ggml_tensor * r = ggml_cuda_view_root(t);
+        return std::find(roots.begin(), roots.end(), r) != roots.end();
+    };
+    if (state) {
+        add_root(run_write_roots, state);
+    }
+    for (const ggml_tensor * r : run) {
+        if (r->view_src) {
+            add_root(run_read_roots, r->view_src);
+        }
+        if (!ggml_op_is_empty(r->op)) {
+            add_root(run_write_roots, r);
+            if (r->op == GGML_OP_CPY && r->src[1]) {
+                add_root(run_write_roots, r->src[1]);
+            }
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (r->src[s]) {
+                add_root(run_read_roots, r->src[s]);
+            }
+        }
+    }
+    for (const ggml_tensor * t : kept) {
+        if (is_moved(t->view_src) || is_moved(ggml_cuda_view_root(t)) || has_root(run_write_roots, t)) {
+            return false;
+        }
+        if (!ggml_op_is_empty(t->op)) {
+            if (has_root(run_read_roots, t) || has_root(run_write_roots, t)) {
+                return false;
+            }
+            if (t->op == GGML_OP_CPY && t->src[1] &&
+                    (has_root(run_read_roots, t->src[1]) || has_root(run_write_roots, t->src[1]))) {
+                return false;
+            }
         }
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             const ggml_tensor * src = t->src[s];
-            if (src && (is_moved(src) || is_moved(src->view_src) || (state && ggml_cuda_view_root(src) == state))) {
+            if (src && (is_moved(src) || is_moved(ggml_cuda_view_root(src)) || has_root(run_write_roots, src))) {
                 return false;
             }
         }
@@ -2285,6 +2331,23 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
     const ggml_tensor * dt    = nd[4]->src[1];
     const ggml_tensor * a     = nd[6]->src[1];
     const ggml_tensor * beta  = nd[8]->src[0];
+    const ggml_tensor * state = gdn->src[5];
+
+    auto is_elided = [&](const ggml_tensor * t) -> bool {
+        for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
+            for (int j = 0; j < n - 1; ++j) {
+                if (cur == nd[j]) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    for (const ggml_tensor * ext : { q, k, v, alpha, dt, a, beta, state }) {
+        if (is_elided(ext)) {
+            return 0;
+        }
+    }
 
     const int64_t S_v      = v->ne[0];
     const int64_t H        = v->ne[1];

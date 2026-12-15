@@ -6541,6 +6541,8 @@ struct test_gdn_prologue : public test_case {
     const bool    replay;
     const bool    keep;
     const bool    merged; // beta and alpha are the rows of one matmul
+    const bool    elided_beta; // P1-7: beta reads elided gate node (must NOT fuse)
+    const bool    inplace_war; // P1-8: in-place CPY overwrites raw input between Q and K (must NOT reorder across write)
 
     static constexpr int64_t S      = 128;
     static constexpr int64_t n_pend = 4;
@@ -6556,11 +6558,14 @@ struct test_gdn_prologue : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
+        if (elided_beta || inplace_war) {
+            return VARS_TO_STR7(head_count, v_repeat, n_seq_tokens, n_seqs, replay, elided_beta, inplace_war);
+        }
         return VARS_TO_STR7(head_count, v_repeat, n_seq_tokens, n_seqs, replay, keep, merged);
     }
 
-    test_gdn_prologue(int64_t head_count = 2, int v_repeat = 2, int64_t n_seq_tokens = 4, int64_t n_seqs = 1, bool replay = true, bool keep = true, bool merged = false)
-        : head_count(head_count), v_repeat(v_repeat), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), replay(replay), keep(keep), merged(merged) {}
+    test_gdn_prologue(int64_t head_count = 2, int v_repeat = 2, int64_t n_seq_tokens = 4, int64_t n_seqs = 1, bool replay = true, bool keep = true, bool merged = false, bool elided_beta = false, bool inplace_war = false)
+        : head_count(head_count), v_repeat(v_repeat), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), replay(replay), keep(keep), merged(merged), elided_beta(elided_beta), inplace_war(inplace_war) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
@@ -6595,7 +6600,10 @@ struct test_gdn_prologue : public test_case {
         const size_t row = ggml_row_size(GGML_TYPE_F32, S);
 
         ggml_tensor * q_raw = ggml_view_4d(ctx, conv, S, H_k, T, n_seqs, row, conv->nb[1], conv->nb[2], 0);
-        ggml_tensor * k_raw = ggml_view_4d(ctx, conv, S, H_k, T, n_seqs, row, conv->nb[1], conv->nb[2], H_k*row);
+        ggml_tensor * k_raw = inplace_war
+            ? q_raw
+            : ggml_view_4d(ctx, conv, S, H_k, T, n_seqs, row, conv->nb[1], conv->nb[2], H_k*row);
+        ggml_tensor * q_alt = inplace_war ? ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H_k, T, n_seqs) : nullptr;
         ggml_tensor * v     = ggml_view_4d(ctx, conv, S, H,   T, n_seqs, row, conv->nb[1], conv->nb[2], 2*H_k*row);
 
         ggml_tensor * alpha;
@@ -6612,12 +6620,19 @@ struct test_gdn_prologue : public test_case {
         state = ggml_reshape_4d(ctx, state, S, S, H, n_seqs);
 
         ggml_tensor * q = ggml_scale(ctx, ggml_rms_norm(ctx, q_raw, eps/S), 1.0f/sqrtf((float) S));
+        ggml_tensor * war_cpy = inplace_war ? ggml_cpy(ctx, q_alt, q_raw) : nullptr;
         ggml_tensor * k = ggml_scale(ctx, ggml_rms_norm(ctx, k_raw, eps/S), 1.0f/sqrtf((float) S));
         ggml_tensor * g = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
         g = ggml_reshape_4d(ctx, g, 1, H, T, n_seqs);
-        ggml_tensor * b = ggml_sigmoid(ctx, beta);
+        ggml_tensor * b = ggml_sigmoid(ctx, elided_beta ? g : beta);
         if (gf) {
-            for (ggml_tensor * t : { q_raw, k_raw, v, alpha, beta, state, q, k, g, b }) {
+            for (ggml_tensor * t : { q_raw, k_raw, v, alpha, beta, state, q }) {
+                ggml_build_forward_expand(gf, t);
+            }
+            if (war_cpy) {
+                ggml_build_forward_expand(gf, war_cpy);
+            }
+            for (ggml_tensor * t : { k, g, b }) {
                 ggml_build_forward_expand(gf, t);
             }
         }
@@ -12404,6 +12419,8 @@ struct test_qsa_decode_scan : public test_case {
     const int64_t   n_tokens;
     const bool      by_desc;
     const bool      side_by_side; // tests non-zero +72/+136/+256 B pooled view offset
+    const bool      misalign_f16; // P2-11: 2-byte misaligned F16 view must be rejected by Vulkan admission
+    const bool      exact_zero_q4; // P2-12: Q4_0 nibble 8 must decode to bit-exact 0.0f
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -12411,11 +12428,14 @@ struct test_qsa_decode_scan : public test_case {
     }
 
     std::string vars() override {
+        if (misalign_f16 || exact_zero_q4) {
+            return VARS_TO_STR5(type_k, n_pools, n_tokens, misalign_f16, exact_zero_q4);
+        }
         return VARS_TO_STR5(type_k, n_pools, n_tokens, by_desc, side_by_side);
     }
 
-    test_qsa_decode_scan(ggml_type type_k, int64_t n_pools, int64_t n_tokens, bool by_desc, bool side_by_side = false)
-        : type_k(type_k), n_pools(n_pools), n_tokens(n_tokens), by_desc(by_desc), side_by_side(side_by_side) {}
+    test_qsa_decode_scan(ggml_type type_k, int64_t n_pools, int64_t n_tokens, bool by_desc, bool side_by_side = false, bool misalign_f16 = false, bool exact_zero_q4 = false)
+        : type_k(type_k), n_pools(n_pools), n_tokens(n_tokens), by_desc(by_desc), side_by_side(side_by_side), misalign_f16(misalign_f16), exact_zero_q4(exact_zero_q4) {}
 
     void initialize_tensors(ggml_context * ctx) override {
         const int64_t n_cells = n_pools + 32;
@@ -12451,6 +12471,18 @@ struct test_qsa_decode_scan : public test_case {
             } else if (strcmp(t->name, "w") == 0) {
                 std::vector<float> data((size_t) (4 * n_tokens), 1.0f / sqrtf(128.0f));
                 ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (exact_zero_q4 && strcmp(t->name, "k_full") == 0 && type_k == GGML_TYPE_Q4_0) {
+                // Fill every Q4_0 block with d=1.0 (0x3C00) and all nibble=8 (0x88) => exact 0.0f after (nib - 8)
+                const size_t nbytes = ggml_nbytes(t);
+                std::vector<uint8_t> raw(nbytes, 0x88);
+                for (size_t off = 0; off + 18 <= nbytes; off += 18) {
+                    raw[off + 0] = 0x00;
+                    raw[off + 1] = 0x3C;
+                }
+                ggml_backend_tensor_set(t, raw.data(), 0, nbytes);
+            } else if (exact_zero_q4 && strcmp(t->name, "q") == 0) {
+                std::vector<float> qdata((size_t) ggml_nelements(t), 1.0f);
+                ggml_backend_tensor_set(t, qdata.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t, -1.0f, 1.0f);
             }
@@ -12461,11 +12493,13 @@ struct test_qsa_decode_scan : public test_case {
         const int64_t n_cells = n_pools + 32;
         ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 4, n_tokens);
         ggml_set_name(q, "q");
-        ggml_tensor * k_full = ggml_new_tensor_2d(ctx, type_k, side_by_side ? 256 : 128, n_cells);
+        ggml_tensor * k_full = ggml_new_tensor_2d(ctx, type_k, side_by_side ? 256 : (misalign_f16 ? 129 : 128), n_cells);
         ggml_set_name(k_full, "k_full");
         ggml_tensor * k = side_by_side
             ? ggml_view_2d(ctx, k_full, 128, n_cells, k_full->nb[1], ggml_row_size(type_k, 128))
-            : k_full;
+            : (misalign_f16
+                ? ggml_view_2d(ctx, k_full, 128, n_cells, ggml_row_size(type_k, 128), ggml_type_size(type_k))
+                : k_full);
         ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, n_tokens);
         ggml_set_name(w, "w");
         ggml_tensor * out = nullptr;
@@ -12486,7 +12520,7 @@ struct test_qsa_decode_scan : public test_case {
         return out;
     }
 
-    double max_nmse_err() override { return 1e-5; }
+    double max_nmse_err() override { return exact_zero_q4 ? 0.0 : 1e-5; }
 };
 
 // Baseline unfused QSA decode indexer (GET_ROWS + LIGHTNING_INDEXER) for MODE_PERF ABBA comparison
@@ -17092,6 +17126,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_prologue(16, 3,  8, 1, false, false, false));
     test_cases.emplace_back(new test_gdn_prologue(4,  3,  3, 2, false, false, true));
     test_cases.emplace_back(new test_gdn_prologue(16, 3, 65, 1, false, false, false));
+    test_cases.emplace_back(new test_gdn_prologue(4,  2,  2, 1, false, false, false, true,  false)); // P1-7 elided beta
+    test_cases.emplace_back(new test_gdn_prologue(4,  2,  2, 1, false, false, false, false, true));  // P1-8 in-place WAR
 
     // QSA compact descriptor expansion, fused pool mean, and fused decode scan
     for (bool is_mask : { false, true }) {
@@ -17112,6 +17148,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_qsa_decode_scan(tk, 4096, nt, true,  false));
         }
     }
+    // P2-10: >65535 pools exercises 2D workgroup tiling in qsa_pool_mean.comp
+    test_cases.emplace_back(new test_qsa_pool_mean(GGML_TYPE_Q4_0, 512, 70000, true));
+    // P2-11: 2-byte misaligned F16 view must be cleanly rejected by Vulkan supports_op
+    test_cases.emplace_back(new test_qsa_decode_scan(GGML_TYPE_F16, 256, 1, false, false, true, false));
+    // P2-12: Q4_0 nibble 8 must produce bit-exact 0.0f
+    test_cases.emplace_back(new test_qsa_decode_scan(GGML_TYPE_Q4_0, 256, 1, true, false, false, true));
 
     // gdn + cache cpy fusion
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));

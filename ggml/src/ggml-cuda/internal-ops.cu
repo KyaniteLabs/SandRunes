@@ -12,7 +12,7 @@ static __global__ void saxpy_f32(const float * x, const float * y, float * dst, 
     dst[i] = a*x[i] + y[i];
 }
 
-static bool ggml_cuda_internal_saxpy_supported(const ggml_tensor * op) {
+static bool ggml_cuda_internal_saxpy_supported(int /*device*/, const ggml_tensor * op) {
     const ggml_tensor * x = op->src[0];
     const ggml_tensor * y = op->src[1];
 
@@ -38,14 +38,36 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 
 struct ggml_cuda_internal_op {
     const char * id;
-    bool (*supported)(const ggml_tensor * op);
+    bool (*supported)(int device, const ggml_tensor * op);
     void (*forward)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 };
 
 // see ggml_compute_forward_top_k_rows: top_k, score, blocks, extra -> cell lists (I32) or their masks (F16, F32)
-static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
-    return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
-        (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
+static bool ggml_cuda_internal_top_k_rows_supported(int device, const ggml_tensor * op) {
+    if (op->src[0] == nullptr || op->src[0]->type != GGML_TYPE_I32 ||
+            (op->type != GGML_TYPE_I32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32)) {
+        return false;
+    }
+    if (op->nb[0] != ggml_type_size(op->type)) {
+        return false;
+    }
+    const int32_t group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+    if (group <= 1) {
+        if ((op->ne[0] + 255) / 256 > 65535) {
+            return false;
+        }
+        const size_t smem = (size_t) op->src[0]->ne[0] * sizeof(int32_t);
+        if (device < 0 || device >= ggml_cuda_info().device_count || smem > ggml_cuda_info().devices[device].smpb) {
+            return false;
+        }
+    } else {
+        const int64_t n_grp1   = (op->src[0]->ne[1] + group - 1) / group;
+        const int64_t n_groups = n_grp1 * op->src[0]->ne[2] * op->src[0]->ne[3];
+        if (n_groups > INT_MAX) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
@@ -66,9 +88,9 @@ static const ggml_cuda_internal_op * ggml_cuda_internal_op_find(const ggml_tenso
     return nullptr;
 }
 
-bool ggml_cuda_internal_op_supported(const ggml_tensor * op) {
+bool ggml_cuda_internal_op_supported(int device, const ggml_tensor * op) {
     const ggml_cuda_internal_op * iop = ggml_cuda_internal_op_find(op);
-    return iop != nullptr && iop->supported(op);
+    return iop != nullptr && iop->supported(device, op);
 }
 
 bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

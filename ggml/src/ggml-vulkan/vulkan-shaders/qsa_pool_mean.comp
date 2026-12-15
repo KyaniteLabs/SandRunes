@@ -48,7 +48,7 @@ float load_key_elem(uint cell, uint i) {
 }
 
 void main() {
-    const uint pool = gl_WorkGroupID.x;
+    const uint pool = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     const uint i    = gl_LocalInvocationID.x;
     if (pool >= n_pools) {
         return;

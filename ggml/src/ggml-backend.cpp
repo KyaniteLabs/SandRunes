@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1196,8 +1197,9 @@ struct ggml_backend_sched_split {
 
 // the schedulers that share their compute buffers, see ggml_backend_sched_share_buffers
 struct ggml_backend_sched_shared {
-    int n_refs;
-    ggml_backend_sched_t user; // the scheduler that used the buffers last
+    std::recursive_mutex mtx;
+    int n_refs = 1;
+    ggml_backend_sched_t user = nullptr; // the scheduler that used the buffers last
 };
 
 struct ggml_backend_sched {
@@ -2126,7 +2128,8 @@ static size_t ggml_backend_sched_get_buffers_size(ggml_backend_sched_t sched) {
 
 // make sched the user of the compute buffers it shares with other schedulers
 // the previous user may still compute its graph, or copy split inputs from the buffers
-static void ggml_backend_sched_use_buffers(ggml_backend_sched_t sched) {
+// caller must hold sched->shared->mtx when sched->shared != NULL
+static void ggml_backend_sched_use_buffers_locked(ggml_backend_sched_t sched) {
     struct ggml_backend_sched_shared * shared = sched->shared;
     if (shared == NULL || shared->user == sched) {
         return;
@@ -2504,13 +2507,22 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         return;
     }
     if (sched->shared != NULL) {
-        // the backends can be freed before the scheduler, so the graph of the scheduler must be done already
-        if (sched->shared->user == sched) {
-            sched->shared->user = NULL;
+        struct ggml_backend_sched_shared * shared = sched->shared;
+        bool last_ref = false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(shared->mtx);
+            // the backends can be freed before the scheduler, so the graph of the scheduler must be done already
+            if (shared->user == sched) {
+                shared->user = NULL;
+            }
+            ggml_gallocr_free(sched->galloc);
+            sched->galloc = NULL;
+            last_ref = (--shared->n_refs == 0);
         }
-        if (--sched->shared->n_refs == 0) {
-            free(sched->shared);
+        if (last_ref) {
+            delete shared;
         }
+        sched->shared = NULL;
     }
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
@@ -2557,6 +2569,11 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
     GGML_ASSERT(sizes);
 
+    std::unique_lock<std::recursive_mutex> lock;
+    if (sched->shared != NULL) {
+        lock = std::unique_lock<std::recursive_mutex>(sched->shared->mtx);
+    }
+
     ggml_backend_sched_reset(sched);
 
     ggml_backend_sched_synchronize(sched);
@@ -2570,7 +2587,12 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
 
-    ggml_backend_sched_use_buffers(sched);
+    std::unique_lock<std::recursive_mutex> lock;
+    if (sched->shared != NULL) {
+        lock = std::unique_lock<std::recursive_mutex>(sched->shared->mtx);
+    }
+
+    ggml_backend_sched_use_buffers_locked(sched);
     ggml_backend_sched_synchronize(sched);
 
     ggml_backend_sched_split_graph(sched, measure_graph);
@@ -2591,12 +2613,16 @@ void ggml_backend_sched_share_buffers(ggml_backend_sched_t sched, ggml_backend_s
         GGML_ASSERT(ggml_backend_get_device(sched->backends[i]) == ggml_backend_get_device(src->backends[i]));
     }
 
-    if (src->shared == NULL) {
-        src->shared = (struct ggml_backend_sched_shared *) calloc(1, sizeof(struct ggml_backend_sched_shared));
-        GGML_ASSERT(src->shared != NULL);
-        src->shared->n_refs = 1;
-        src->shared->user   = src;
+    static std::mutex sched_share_init_mtx;
+    {
+        std::lock_guard<std::mutex> init_lock(sched_share_init_mtx);
+        if (src->shared == NULL) {
+            src->shared = new ggml_backend_sched_shared();
+            src->shared->n_refs = 1;
+            src->shared->user   = src;
+        }
     }
+    std::lock_guard<std::recursive_mutex> lock(src->shared->mtx);
     if (sched->shared == src->shared) {
         return;
     }
@@ -2613,16 +2639,20 @@ void ggml_backend_sched_share_buffers(ggml_backend_sched_t sched, ggml_backend_s
 
 bool ggml_backend_sched_acquire(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
-    ggml_backend_sched_use_buffers(sched);
+    std::unique_lock<std::recursive_mutex> lock;
+    if (sched->shared != NULL) {
+        lock = std::unique_lock<std::recursive_mutex>(sched->shared->mtx);
+    }
+    ggml_backend_sched_use_buffers_locked(sched);
     return sched->is_alloc && ggml_gallocr_alloc_is_valid(sched->galloc);
 }
 
-bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+static bool ggml_backend_sched_alloc_graph_locked(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
     GGML_ASSERT(!sched->is_alloc);
 
-    ggml_backend_sched_use_buffers(sched);
+    ggml_backend_sched_use_buffers_locked(sched);
 
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
@@ -2638,31 +2668,59 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     return true;
 }
 
+bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    GGML_ASSERT(sched);
+    std::unique_lock<std::recursive_mutex> lock;
+    if (sched->shared != NULL) {
+        lock = std::unique_lock<std::recursive_mutex>(sched->shared->mtx);
+    }
+    return ggml_backend_sched_alloc_graph_locked(sched, graph);
+}
+
 enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    GGML_ASSERT(sched);
+    std::unique_lock<std::recursive_mutex> lock;
+    if (sched->shared != NULL) {
+        lock = std::unique_lock<std::recursive_mutex>(sched->shared->mtx);
+    }
     enum ggml_status err = ggml_backend_sched_graph_compute_async(sched, graph);
-    ggml_backend_sched_synchronize(sched);
+    if (err == GGML_STATUS_SUCCESS) {
+        ggml_backend_sched_synchronize(sched);
+    }
     return err;
 }
 
 enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
+    std::unique_lock<std::recursive_mutex> lock;
+    if (sched->shared != NULL) {
+        lock = std::unique_lock<std::recursive_mutex>(sched->shared->mtx);
+    }
     if (!sched->is_reset && !sched->is_alloc) {
         ggml_backend_sched_reset(sched);
     }
 
     if (!sched->is_alloc) {
-        if (!ggml_backend_sched_alloc_graph(sched, graph)) {
+        if (!ggml_backend_sched_alloc_graph_locked(sched, graph)) {
             return GGML_STATUS_ALLOC_FAILED;
         }
+    } else if (!ggml_gallocr_alloc_is_valid(sched->galloc)) {
+        GGML_LOG_ERROR("%s: graph allocation was invalidated by a shared scheduler\n", __func__);
+        sched->is_alloc = false;
+        return GGML_STATUS_ALLOC_FAILED;
     }
 
-    ggml_backend_sched_use_buffers(sched);
+    ggml_backend_sched_use_buffers_locked(sched);
 
     return ggml_backend_sched_compute_splits(sched);
 }
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    std::unique_lock<std::recursive_mutex> lock;
+    if (sched->shared != NULL) {
+        lock = std::unique_lock<std::recursive_mutex>(sched->shared->mtx);
+    }
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
     }
@@ -2723,6 +2781,10 @@ ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched
 
 size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend) {
     GGML_ASSERT(sched);
+    std::unique_lock<std::recursive_mutex> lock;
+    if (sched->shared != NULL) {
+        lock = std::unique_lock<std::recursive_mutex>(sched->shared->mtx);
+    }
     int backend_index = ggml_backend_sched_backend_id(sched, backend);
     GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
 

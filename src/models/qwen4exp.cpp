@@ -683,6 +683,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     const bool share_embd_opt = share_embd_env && share_embd_env[0] == '1' && share_embd_env[1] == '\0';
     const bool has_output_weight = ml.get_weight(tn(LLM_TENSOR_OUTPUT, "weight").str().c_str()) != nullptr;
     if (is_mtp_only && share_embd_opt && has_output_weight) {
+        // Use TENSOR_SKIP so llama_model_loader updates n_created and size_data when token_embd.weight exists in the draft file
+        create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED | TENSOR_SKIP);
         tok_embd = nullptr;
         LLAMA_LOG_INFO("%s: SANDRUNE_MTP_SHARE_EMBD=1 skipping draft token_embd.weight load\n", __func__);
     } else {
@@ -770,8 +772,29 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
                 layer.hc_ffn_down_inject, layer.hc_ffn_down, layer.hc_ffn_inject);
 
         if (!hparams.is_recr(il)) {
-            // full attention: wq holds [q|gate] interleaved per head
-            create_tensor_qkv(layer, il, n_embd, n_embd_head_k * n_head * 2, n_embd_k_gqa, n_embd_v_gqa, flags);
+            // full attention: wq holds [q|gate] interleaved per head; also support packed QK (with separate V) and full packed QKV
+            const int64_t n_embd_q  = n_embd_head_k * n_head * 2;
+            const int64_t n_embd_qk = n_embd_q + n_embd_k_gqa;
+            const std::string qkv_name = tn(LLM_TENSOR_ATTN_QKV, "weight", il).str();
+            const auto * qkv_w = ml.get_weight(qkv_name.c_str());
+            if (qkv_w && qkv_w->tensor && qkv_w->tensor->ne[1] == n_embd_qk) {
+                if (flags & TENSOR_SKIP) {
+                    const int skip = TENSOR_NOT_REQUIRED | TENSOR_SKIP;
+                    create_tensor(tn(LLM_TENSOR_ATTN_QKV, "weight", il), { n_embd, n_embd_qk }, skip | TENSOR_SKIP_IF_VIRTUAL);
+                    create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", il), { n_embd, n_embd_v_gqa }, skip);
+                    create_tensor(tn(LLM_TENSOR_ATTN_Q,   "bias",   il), { n_embd_q }, skip);
+                    create_tensor(tn(LLM_TENSOR_ATTN_K,   "bias",   il), { n_embd_k_gqa }, skip);
+                    create_tensor(tn(LLM_TENSOR_ATTN_V,   "bias",   il), { n_embd_v_gqa }, skip);
+                } else {
+                    layer.wqkv = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "weight", il), { n_embd, n_embd_qk }, flags | TENSOR_SKIP_IF_VIRTUAL);
+                    layer.wv   = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", il), { n_embd, n_embd_v_gqa }, flags);
+                    layer.wq_b = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "bias",   il), { n_embd_q },     TENSOR_NOT_REQUIRED);
+                    layer.wk_b = create_tensor(tn(LLM_TENSOR_ATTN_K,   "bias",   il), { n_embd_k_gqa }, TENSOR_NOT_REQUIRED);
+                    layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V,   "bias",   il), { n_embd_v_gqa }, TENSOR_NOT_REQUIRED);
+                }
+            } else {
+                create_tensor_qkv(layer, il, n_embd, n_embd_q, n_embd_k_gqa, n_embd_v_gqa, flags);
+            }
             layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", il), { n_embd_head_k * n_head, n_embd }, flags);
 
             layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { n_embd_head_k }, flags);
@@ -1972,36 +1995,66 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     ggml_tensor * sel_rows = nullptr;
     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, kv_only ? nullptr : &sel_rows, il) : nullptr;
 
-    // Qwen3Next uses a single Q projection that outputs query + gate
-    ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
-    cb(Qcur_full, "Qcur_full", il);
+    // Qwen3Next/Qwen4 full attention: supports separate wq/wk/wv, packed QK (wqkv + separate wv), or full packed QKV (wqkv only).
+    // wq (or the leading n_embd_q columns of wqkv) outputs query + gate interleaved per head.
+    const int64_t n_embd_q = n_embd_head * n_head * 2;
+    const int64_t n_embd_k = n_embd_head * n_head_kv;
+    const int64_t n_embd_v = n_embd_head * n_head_kv;
+
+    ggml_tensor * Qcur_full = nullptr;
+    ggml_tensor * Kcur      = nullptr;
+    ggml_tensor * Vcur      = nullptr;
+    if (model.layers[il].wqkv) {
+        ggml_tensor * qkv_cur = build_lora_mm(model.layers[il].wqkv, cur);
+        cb(qkv_cur, "QKVcur", il);
+        const size_t elem_sz = ggml_element_size(qkv_cur);
+        Qcur_full = ggml_view_2d(ctx0, qkv_cur, n_embd_q, n_tokens, qkv_cur->nb[1], 0);
+        Kcur      = ggml_view_2d(ctx0, qkv_cur, n_embd_k, n_tokens, qkv_cur->nb[1], elem_sz * n_embd_q);
+        if (model.layers[il].wv) {
+            Vcur = build_lora_mm(model.layers[il].wv, cur);
+        } else {
+            GGML_ASSERT(qkv_cur->ne[0] == n_embd_q + n_embd_k + n_embd_v);
+            Vcur = ggml_view_2d(ctx0, qkv_cur, n_embd_v, n_tokens, qkv_cur->nb[1], elem_sz * (n_embd_q + n_embd_k));
+        }
+        cb(Qcur_full, "Qcur_full", il);
+        cb(Kcur, "Kcur", il);
+        cb(Vcur, "Vcur", il);
+    } else {
+        Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
+        cb(Qcur_full, "Qcur_full", il);
+        Kcur = build_lora_mm(model.layers[il].wk, cur);
+        cb(Kcur, "Kcur", il);
+        Vcur = build_lora_mm(model.layers[il].wv, cur);
+        cb(Vcur, "Vcur", il);
+    }
 
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
-        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head, 0);
+        Qcur_full->nb[1], 0);
     cb(Qcur, "Qcur_reshaped", il);
 
     Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
     cb(Qcur, "Qcur_normed", il);
 
-    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur);
-    cb(Kcur, "Kcur", il);
-
-    ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur);
-    cb(Vcur, "Vcur", il);
-
-    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+    Kcur = ggml_view_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens,
+        ggml_element_size(Kcur) * n_embd_head,
+        Kcur->nb[1], 0);
     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
     cb(Kcur, "Kcur_normed", il);
 
     ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
-        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+        Qcur_full->nb[1],
         ggml_element_size(Qcur_full) * n_embd_head);
     gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
     cb(gate, "gate_reshaped", il);
 
-    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+    Vcur = ggml_view_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens,
+        ggml_element_size(Vcur) * n_embd_head,
+        Vcur->nb[1], 0);
+    if (!ggml_is_contiguous(Vcur)) {
+        Vcur = ggml_cont(ctx0, Vcur);
+    }
 
     // Apply IMRoPE
     Qcur = build_rope(Qcur, inp_pos, il);

@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -635,6 +636,10 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    std::unique_lock<std::recursive_mutex> share_lock;
+    if (sched_share_mtx) {
+        share_lock = std::unique_lock<std::recursive_mutex>(*sched_share_mtx);
+    }
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -830,6 +835,11 @@ void llama_context::sched_share_with_other() {
 
     ggml_backend_sched_share_buffers(sched.get(), src);
 
+    if (!other->sched_share_mtx) {
+        other->sched_share_mtx = std::make_shared<std::recursive_mutex>();
+    }
+    sched_share_mtx = other->sched_share_mtx;
+
     sched_buffers_shared        = true;
     other->sched_buffers_shared = true;
 
@@ -837,6 +847,10 @@ void llama_context::sched_share_with_other() {
 }
 
 void llama_context::sched_reserve() {
+    std::unique_lock<std::recursive_mutex> share_lock;
+    if (sched_share_mtx) {
+        share_lock = std::unique_lock<std::recursive_mutex>(*sched_share_mtx);
+    }
     if (!sched_need_reserve) {
         return;
     }
@@ -1962,6 +1976,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    std::unique_lock<std::recursive_mutex> share_lock;
+    if (sched_share_mtx) {
+        share_lock = std::unique_lock<std::recursive_mutex>(*sched_share_mtx);
+    }
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2224,6 +2242,10 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    std::unique_lock<std::recursive_mutex> share_lock;
+    if (sched_share_mtx) {
+        share_lock = std::unique_lock<std::recursive_mutex>(*sched_share_mtx);
+    }
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -5094,6 +5116,68 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     }
 
     return mem->get_can_shift();
+}
+
+bool llama_memory_has_distinct_attn(llama_memory_t mem_a, llama_memory_t mem_b) {
+    auto * a = dynamic_cast<llama_memory_hybrid_idx *>(mem_a);
+    auto * b = dynamic_cast<llama_memory_hybrid_idx *>(mem_b);
+    return a && b && a != b &&
+           a->get_mem_attn() && b->get_mem_attn() &&
+           a->get_mem_attn() != b->get_mem_attn();
+}
+
+bool llama_memory_can_trim_window(llama_memory_t mem) {
+    auto * m = dynamic_cast<llama_memory_hybrid_idx *>(mem);
+    return m != nullptr && m->get_mem_attn() != nullptr;
+}
+
+bool llama_memory_trim_window(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+             llama_pos start,
+               int32_t count,
+               int32_t cap,
+               int32_t stride,
+               int32_t n_max,
+             llama_pos * cut_out) {
+    if (cut_out) {
+        *cut_out = 0;
+    }
+    auto * m = dynamic_cast<llama_memory_hybrid_idx *>(mem);
+    if (!m || !m->get_mem_attn()) {
+        return false;
+    }
+    if (stride <= 0 || (stride % 4) != 0 || count < 0 || count > stride || n_max < 0 || stride + n_max >= cap) {
+        return false;
+    }
+    const auto dropped_before = m->get_mem_attn()->seq_pos_min(seq_id);
+    const auto last           = m->get_mem_attn()->seq_pos_max(seq_id);
+    if (m->get_mem_idx()) {
+        if (m->get_mem_idx()->seq_pos_min(seq_id) != dropped_before ||
+            m->get_mem_idx()->seq_pos_max(seq_id) != last) {
+            return false;
+        }
+    }
+    if (!(start == 0 || (start > dropped_before && last >= start - 1))) {
+        return false;
+    }
+    const int64_t excess = (int64_t) start + count + n_max - cap;
+    const llama_pos cut = excess > 0 ? (llama_pos) (((excess + stride - 1) / stride) * stride) : 0;
+    if (cut > 0 && cut > dropped_before) {
+        if (!m->seq_rm(seq_id, 0, cut)) {
+            return false;
+        }
+        if (m->get_mem_attn()->seq_pos_min(seq_id) != cut) {
+            return false;
+        }
+        if (m->get_mem_idx() && m->get_mem_idx()->seq_pos_min(seq_id) != cut) {
+            return false;
+        }
+        if (cut_out) {
+            *cut_out = cut;
+        }
+    }
+    return true;
 }
 
 // llama state API

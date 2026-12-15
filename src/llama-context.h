@@ -13,7 +13,10 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <atomic>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 struct llama_model;
@@ -417,7 +420,8 @@ private:
     llama_context * ctx_partner = nullptr;
 
     // the compute buffers are shared with the partner context (ctx_partner, or the draft context that has this one as partner)
-    bool sched_buffers_shared = false;
+    std::atomic<bool> sched_buffers_shared { false };
+    std::shared_ptr<std::recursive_mutex> sched_share_mtx;
 
     sched_params sched_params_cur;
 

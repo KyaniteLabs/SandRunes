@@ -1,4 +1,3 @@
-#include "../src/llama-memory-hybrid-idx.h"
 #include "speculative.h"
 
 #include "common.h"
@@ -1964,8 +1963,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
-    bool    dev_rows    = false;
-    int32_t n_batch_tgt = 0;
+    bool    dev_rows           = false;
+    int32_t n_batch_tgt        = 0;
+    int32_t compact_window_cap = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
@@ -2028,11 +2028,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 own_kv_env = std::getenv("FABLE_OWN_KV");
             }
             if (is_mem_shared && is_qwen4) {
-                auto * tgt = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx_tgt));
-                auto * dft = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx_dft));
-                if (tgt && dft && tgt != dft &&
-                        tgt->get_mem_attn() && dft->get_mem_attn() &&
-                        tgt->get_mem_attn() != dft->get_mem_attn()) {
+                if (llama_memory_has_distinct_attn(llama_get_memory(ctx_tgt), llama_get_memory(ctx_dft))) {
                     is_mem_shared = false;
                     LOG_INF("%s: qwen4exp MTP reusing target embeddings with distinct draft KV/indexer memory\n", __func__);
                 } else if (own_kv_env && own_kv_env[0] != '0') {
@@ -2067,6 +2063,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
+        {
+            const int32_t cap_dft = (int32_t) llama_n_ctx(ctx_dft);
+            const int32_t cap_tgt = (int32_t) llama_n_ctx(ctx_tgt);
+            if (cap_dft < cap_tgt) {
+                if (!is_mem_shared && n_seq == 1 &&
+                        llama_memory_can_trim_window(llama_get_memory(ctx_dft)) &&
+                        n_batch_tgt > 0 && (n_batch_tgt % 4) == 0 &&
+                        n_batch_tgt + this->n_max < cap_dft) {
+                    compact_window_cap = cap_dft;
+                } else {
+                    LOG_WRN("%s: compact MTP draft window (%d < target %d) does not satisfy trim invariants (shared=%d, n_seq=%u, n_batch=%d, n_max=%d); trimming disabled\n",
+                            __func__, cap_dft, cap_tgt, (int) is_mem_shared, n_seq, n_batch_tgt, this->n_max);
+                }
+            }
+        }
+
         // shared memory and chained heads keep the host rows
         if (!is_mem_shared && !chain_heads) {
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
@@ -2097,32 +2109,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // Keep absolute positions. Drop aligned prefix groups only from the draft KV/indexer.
     // Reserve one target batch and the MTP proposal; never move or rotate target K/V.
     void trim_window(llama_context * ctx, llama_pos start, int count) {
-        const int target_cells = get_mtp_cells_env();
-        if (target_cells <= 0) {
+        if (compact_window_cap <= 0) {
             return;
         }
         const int cap = (int) llama_n_ctx(ctx);
         if (cap >= (int) llama_n_ctx(params.ctx_tgt)) {
             return;
         }
-        GGML_ASSERT(cap == target_cells && !is_mem_shared && n_seq == 1);
-        auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
-        GGML_ASSERT(mem && mem->get_mem_attn());
-        const auto dropped_before = mem->get_mem_attn()->seq_pos_min(0);
-        const auto last = mem->get_mem_attn()->seq_pos_max(0);
-        if (mem->get_mem_idx()) {
-            GGML_ASSERT(mem->get_mem_idx()->seq_pos_min(0) == dropped_before);
-            GGML_ASSERT(mem->get_mem_idx()->seq_pos_max(0) == last);
-        }
-        GGML_ASSERT(start == 0 || (start > dropped_before && last >= start - 1));
-        const int stride = n_batch_tgt;
-        GGML_ASSERT(stride > 0 && stride % 4 == 0 && count <= stride && stride + params.n_max < cap);
-        const int excess = start + count + params.n_max - cap;
-        const llama_pos cut = excess > 0 ? ((excess + stride - 1) / stride) * stride : 0;
-        if (cut > 0 && cut > dropped_before) {
-            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, 0, cut));
-            GGML_ASSERT(mem->get_mem_attn()->seq_pos_min(0) == cut);
-            GGML_ASSERT(!mem->get_mem_idx() || mem->get_mem_idx()->seq_pos_min(0) == cut);
+        GGML_ASSERT(cap == compact_window_cap && !is_mem_shared && n_seq == 1);
+        llama_pos cut = 0;
+        const bool ok = llama_memory_trim_window(
+                llama_get_memory(ctx), 0, start, count, cap, n_batch_tgt, this->n_max, &cut);
+        GGML_ASSERT(ok && "MTP trim_window invariant failed");
+        if (cut > 0) {
             SPC_TRC("MTP trim_window cap=%d abs=%d tokens=%d cut=%d\n", cap, start, count, cut);
         }
     }
@@ -3603,9 +3602,18 @@ common_speculative_init_result::common_speculative_init_result(
     // the draft context holds as many tokens per sequence as the target context
     cparams.n_ctx = llama_n_ctx(ctx_tgt);
     if (const int mtp_cells = common_speculative_impl_draft_mtp::get_mtp_cells_env(); mtp_cells != 0) {
-        if (mtp_cells < 4096 || !has_draft || !spec_mtp || params.n_parallel != 1 || (uint32_t) mtp_cells >= cparams.n_ctx) {
-            LOG_WRN("%s: ignoring SANDRUNE_MTP_CELLS=%d (requires standalone MTP draft, n_parallel=1, 4096 <= cells < n_ctx=%u)\n",
-                    __func__, mtp_cells, cparams.n_ctx);
+        char arch[64] = {};
+        const int arch_len = model_tgt ? llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) : -1;
+        const bool is_qwen4 = arch_len > 0 && std::string(arch) == "qwen4exp";
+        const int32_t n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
+        const int32_t n_max_req   = std::max(1, params.speculative.draft.n_max);
+        const bool aligned_ok     = mtp_cells >= 4096 && (mtp_cells % 256) == 0;
+        const bool headroom_ok    = n_batch_tgt > 0 && (n_batch_tgt % 4) == 0 && (int64_t) n_batch_tgt + n_max_req < (int64_t) mtp_cells;
+        if (!aligned_ok || !has_draft || !spec_mtp || !is_qwen4 || params.n_parallel != 1 ||
+                !headroom_ok || (uint32_t) mtp_cells >= cparams.n_ctx ||
+                !llama_memory_can_trim_window(llama_get_memory(ctx_tgt))) {
+            LOG_WRN("%s: ignoring SANDRUNE_MTP_CELLS=%d (requires qwen4exp standalone MTP draft, n_parallel=1, multiple of 256 >= 4096, n_batch(%d)%%4==0, n_batch+n_max(%d) < cells < target n_ctx=%u)\n",
+                    __func__, mtp_cells, n_batch_tgt, n_batch_tgt + n_max_req, cparams.n_ctx);
         } else {
             cparams.n_ctx = (uint32_t) mtp_cells;
             LOG_INF("%s: compact MTP draft context window enabled: %u cells (target n_ctx=%u)\n",

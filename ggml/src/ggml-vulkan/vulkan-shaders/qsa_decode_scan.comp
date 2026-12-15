@@ -15,7 +15,7 @@
 //   1. Workgroup-cooperative Q + W staging into shared vec4 sh_q[512] (8 KiB): 32 pools share one Q load.
 //   2. Coalesced 32-bit uint storage loads for K (Q4_0 = 5 u32/blk, Q8_0 = 9 u32/blk, F16 = 16 u32/lane)
 //      using 4-byte addressing (72/136/256 B rows and view offsets are always 4-byte aligned).
-//   3. Single-pass K decode before the (t, h) loop (bit-exact unpackUnorm4x8 for Q4_0), so the inner
+//   3. Single-pass K decode before the (t, h) loop (exact integer nibble extraction for Q4_0), so the inner
 //      scoring loop is pure 1-cycle TG-SRAM vec4 dot products across all 4 heads and 1..4 queries.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -69,9 +69,10 @@ float reduce4(float v, uint tid) {
 }
 
 void main() {
-    const uint tid  = gl_LocalInvocationID.x;
-    const uint lane = tid & 3u;
-    const uint p    = gl_WorkGroupID.x * 32u + (tid >> 2u);
+    const uint tid    = gl_LocalInvocationID.x;
+    const uint lane   = tid & 3u;
+    const uint wg_idx = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint p      = wg_idx * 32u + (tid >> 2u);
 
     // Stage Q, W (and visibility counts when BY_DESC == 1) once per 32-pool workgroup.
     const uint total_q_v4 = n_tokens * 128u; // n_tokens * 4 heads * 32 vec4
@@ -167,16 +168,15 @@ void main() {
             q2 = data_k[pair_base + 7u];
             q3 = data_k[pair_base + 8u];
         }
-        const vec4 c255 = vec4(255.0);
-        const vec4 cm8  = vec4(-8.0);
-        k0 = fma(unpackUnorm4x8(q0 & 0x0F0F0F0Fu), c255, cm8);
-        k1 = fma(unpackUnorm4x8(q1 & 0x0F0F0F0Fu), c255, cm8);
-        k2 = fma(unpackUnorm4x8(q2 & 0x0F0F0F0Fu), c255, cm8);
-        k3 = fma(unpackUnorm4x8(q3 & 0x0F0F0F0Fu), c255, cm8);
-        k4 = fma(unpackUnorm4x8((q0 >> 4u) & 0x0F0F0F0Fu), c255, cm8);
-        k5 = fma(unpackUnorm4x8((q1 >> 4u) & 0x0F0F0F0Fu), c255, cm8);
-        k6 = fma(unpackUnorm4x8((q2 >> 4u) & 0x0F0F0F0Fu), c255, cm8);
-        k7 = fma(unpackUnorm4x8((q3 >> 4u) & 0x0F0F0F0Fu), c255, cm8);
+        // Bit-exact integer nibble extraction: nibble 8 maps to exact 0.0f
+        k0 = vec4(float(int( q0         & 0xFu) - 8), float(int((q0 >>  8u) & 0xFu) - 8), float(int((q0 >> 16u) & 0xFu) - 8), float(int((q0 >> 24u) & 0xFu) - 8));
+        k1 = vec4(float(int( q1         & 0xFu) - 8), float(int((q1 >>  8u) & 0xFu) - 8), float(int((q1 >> 16u) & 0xFu) - 8), float(int((q1 >> 24u) & 0xFu) - 8));
+        k2 = vec4(float(int( q2         & 0xFu) - 8), float(int((q2 >>  8u) & 0xFu) - 8), float(int((q2 >> 16u) & 0xFu) - 8), float(int((q2 >> 24u) & 0xFu) - 8));
+        k3 = vec4(float(int( q3         & 0xFu) - 8), float(int((q3 >>  8u) & 0xFu) - 8), float(int((q3 >> 16u) & 0xFu) - 8), float(int((q3 >> 24u) & 0xFu) - 8));
+        k4 = vec4(float(int((q0 >>  4u) & 0xFu) - 8), float(int((q0 >> 12u) & 0xFu) - 8), float(int((q0 >> 20u) & 0xFu) - 8), float(int((q0 >> 28u) & 0xFu) - 8));
+        k5 = vec4(float(int((q1 >>  4u) & 0xFu) - 8), float(int((q1 >> 12u) & 0xFu) - 8), float(int((q1 >> 20u) & 0xFu) - 8), float(int((q1 >> 28u) & 0xFu) - 8));
+        k6 = vec4(float(int((q2 >>  4u) & 0xFu) - 8), float(int((q2 >> 12u) & 0xFu) - 8), float(int((q2 >> 20u) & 0xFu) - 8), float(int((q2 >> 28u) & 0xFu) - 8));
+        k7 = vec4(float(int((q3 >>  4u) & 0xFu) - 8), float(int((q3 >> 12u) & 0xFu) - 8), float(int((q3 >> 20u) & 0xFu) - 8), float(int((q3 >> 28u) & 0xFu) - 8));
 #elif defined(DATA_A_Q8_0)
         // 2 blocks = 68 B = 17 uint32. Even lane at +0, odd lane at +8 (scale in high 16 bits of +8).
         const uint pair_base = row_u32 + (lane >> 1u) * 17u;

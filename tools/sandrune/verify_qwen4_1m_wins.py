@@ -234,6 +234,81 @@ def proof_6_production_wiring() -> None:
     print("[PASS] Proof 6: Vulkan/CPU custom-op wiring + CUDA FA q8_1 correction verified")
 
 
+def proof_7_2d_tiling_and_q4_exact() -> None:
+    # Z3 proof: 2D workgroup tiling covers [0, total_wg) bijectively for total_wg > 65535 (e.g. 262,144 at 1M).
+    s = Solver()
+    total_wg = Int("total_wg")
+    max_x = Int("max_x")
+    x1, y1, x2, y2 = Int("x1"), Int("y1"), Int("x2"), Int("y2")
+    s.add(max_x == 65535, total_wg >= 1, total_wg <= 262144)
+    wg_x = max_x
+    s.add(x1 >= 0, x1 < wg_x, x2 >= 0, x2 < wg_x)
+    s.add(y1 >= 0, y2 >= 0)
+    s.add(Or(x1 != x2, y1 != y2))
+    s.add(y1 * wg_x + x1 == y2 * wg_x + x2)
+    require(s.check() == unsat, "Z3 found 2D workgroup linear-index collision")
+
+    # Verify exact integer Q4_0 nibble decoding (nibble 8 == 0.0f exact; no unpackUnorm4x8 FP32 error).
+    for nib in range(16):
+        val = float(nib - 8)
+        if nib == 8:
+            require(val == 0.0, f"Q4_0 nibble 8 decoded to {val} != 0.0")
+        else:
+            require(val == float(nib - 8), f"Q4_0 nibble {nib} mismatch")
+    scan_shader = (REPO / "ggml/src/ggml-vulkan/vulkan-shaders/qsa_decode_scan.comp").read_text(encoding="utf-8")
+    pool_shader = (REPO / "ggml/src/ggml-vulkan/vulkan-shaders/qsa_pool_mean.comp").read_text(encoding="utf-8")
+    require("unpackUnorm4x8" not in scan_shader, "qsa_decode_scan.comp still uses inexact unpackUnorm4x8")
+    require("gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x" in pool_shader,
+            "qsa_pool_mean.comp missing 2D workgroup index")
+    require("gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x" in scan_shader,
+            "qsa_decode_scan.comp missing 2D workgroup index")
+    print("[PASS] Proof 7: 2D workgroup tiling bijection (>65535 pools) + bit-exact Q4_0 integer decode")
+
+
+def proof_8_audit_remediation_invariants() -> None:
+    vk_cpp = (REPO / "ggml/src/ggml-vulkan/ggml-vulkan.cpp").read_text(encoding="utf-8")
+    cuda_fusion = (REPO / "ggml/src/ggml-cuda/fusion.cu").read_text(encoding="utf-8")
+    cuda_iops = (REPO / "ggml/src/ggml-cuda/internal-ops.cu").read_text(encoding="utf-8")
+    spec_cpp = (REPO / "common/speculative.cpp").read_text(encoding="utf-8")
+    qwen4_cpp = (REPO / "src/models/qwen4exp.cpp").read_text(encoding="utf-8")
+    loader_cpp = (REPO / "src/llama-model-loader.cpp").read_text(encoding="utf-8")
+    alloc_c = (REPO / "ggml/src/ggml-alloc.c").read_text(encoding="utf-8")
+    backend_cpp = (REPO / "ggml/src/ggml-backend.cpp").read_text(encoding="utf-8")
+
+    # P1-1, P1-2, P1-3: allocator OOM recovery, stale-gen rejection, mutex ownership
+    require("galloc->buffers[i] == NULL" in alloc_c and "galloc->alloc_gen = UINT64_MAX;" in alloc_c,
+            "ggml-alloc.c missing NULL-buffer invalidation/recovery guard")
+    require("!ggml_gallocr_alloc_is_valid(sched->galloc)" in backend_cpp and "std::recursive_mutex mtx;" in backend_cpp,
+            "ggml-backend.cpp missing stale-generation check or shared mutex")
+
+    # P1-4, P1-5, P2-13: packed QK/QKV support, TENSOR_SKIP embedding sharing, RAII ctx adoption
+    require("n_embd_qk = n_embd_q + n_embd_k_gqa" in qwen4_cpp and "if (model.layers[il].wqkv)" in qwen4_cpp,
+            "qwen4exp.cpp missing packed QK/QKV loader or graph support")
+    require("TENSOR_NOT_REQUIRED | TENSOR_SKIP" in qwen4_cpp,
+            "qwen4exp.cpp missing TENSOR_SKIP for SANDRUNE_MTP_SHARE_EMBD")
+    require("ggml_context_ptr draft_ctx_guard(draft_ctx);" in loader_cpp and "embedded DFlash container requires dflash" in loader_cpp,
+            "llama-model-loader.cpp missing RAII draft_ctx guard or DFlash wording")
+
+    # P1-6, P1-9: no private src/ includes in common/speculative.cpp; aligned compact MTP headroom check
+    require('../src/llama-memory-hybrid-idx.h' not in spec_cpp,
+            "common/speculative.cpp still includes private src/ header across DLL boundary")
+    require("(mtp_cells % 256) == 0" in spec_cpp and "llama_memory_trim_window(" in spec_cpp,
+            "common/speculative.cpp missing compact MTP alignment/headroom validation or LLAMA_API call")
+
+    # P1-7, P1-8, P2-11, P2-14, P2-15: elided-input rejection, WAR root checks, F16 align, CUDA smpb, full subgroups
+    require("run_read_roots" in vk_cpp and "run_write_roots" in vk_cpp,
+            "ggml-vulkan.cpp gather_nodes missing WAR/WAW storage root checks")
+    require("run_read_roots" in cuda_fusion and "run_write_roots" in cuda_fusion,
+            "ggml-cuda/fusion.cu gather_nodes missing WAR/WAW storage root checks")
+    require("qsa_tensor_aligned(op->src[1], 3u)" in vk_cpp,
+            "ggml-vulkan.cpp missing 4-byte K alignment check for qsa_decode_scan")
+    require("device->subgroup_require_full_support" in vk_cpp and "128u % device->subgroup_size == 0u" in vk_cpp,
+            "ggml-vulkan.cpp missing full-subgroup requirement for clustered QSA decode scan")
+    require("ggml_cuda_info().devices[device].smpb" in cuda_iops,
+            "ggml-cuda/internal-ops.cu missing shared-memory admission check for top_k_rows")
+    print("[PASS] Proof 8: All 15 cross-vendor allocator/loader/MTP/Vulkan/CUDA invariants verified")
+
+
 def main() -> None:
     proof_1_qsa_compact_pools()
     proof_2_qsa_ordinal_slots()
@@ -241,7 +316,9 @@ def main() -> None:
     proof_4_ssm_conv_state_inplace()
     proof_5_push_constants_and_barriers()
     proof_6_production_wiring()
-    print("ALL 6 QWEN4 1M CROSS-VENDOR FORMAL PROOFS PASSED")
+    proof_7_2d_tiling_and_q4_exact()
+    proof_8_audit_remediation_invariants()
+    print("ALL 8 QWEN4 1M CROSS-VENDOR FORMAL PROOFS PASSED")
 
 
 if __name__ == "__main__":

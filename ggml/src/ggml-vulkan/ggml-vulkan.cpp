@@ -6446,14 +6446,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_qsa_pool_mean_q8_0,  "qsa_pool_mean_q8_0",  qsa_pool_mean_q8_0_len,  qsa_pool_mean_q8_0_data,  "main", 3, sizeof(vk_op_qsa_pool_mean_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_qsa_pool_mean_f16,   "qsa_pool_mean_f16",   qsa_pool_mean_f16_len,   qsa_pool_mean_f16_data,   "main", 3, sizeof(vk_op_qsa_pool_mean_push_constants), {1, 1, 1}, {}, 1);
 
-    const bool qsa_sg = device->subgroup_clustered && device->subgroup_size >= 4;
+    const bool qsa_sg = device->subgroup_clustered &&
+                        device->subgroup_require_full_support &&
+                        device->subgroup_size >= 4 &&
+                        device->subgroup_size <= 128 &&
+                        (128u % device->subgroup_size == 0u);
     if (qsa_sg) {
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q4_0,       "qsa_decode_scan_q4_0_sg",       qsa_decode_scan_q4_0_sg_len,       qsa_decode_scan_q4_0_sg_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q8_0,       "qsa_decode_scan_q8_0_sg",       qsa_decode_scan_q8_0_sg_len,       qsa_decode_scan_q8_0_sg_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_f16,        "qsa_decode_scan_f16_sg",        qsa_decode_scan_f16_sg_len,        qsa_decode_scan_f16_sg_data,        "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q4_0, "qsa_decode_scan_shape_q4_0_sg", qsa_decode_scan_shape_q4_0_sg_len, qsa_decode_scan_shape_q4_0_sg_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q8_0, "qsa_decode_scan_shape_q8_0_sg", qsa_decode_scan_shape_q8_0_sg_len, qsa_decode_scan_shape_q8_0_sg_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_f16,  "qsa_decode_scan_shape_f16_sg",  qsa_decode_scan_shape_f16_sg_len,  qsa_decode_scan_shape_f16_sg_data,  "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q4_0,       "qsa_decode_scan_q4_0_sg",       qsa_decode_scan_q4_0_sg_len,       qsa_decode_scan_q4_0_sg_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1, false, true);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q8_0,       "qsa_decode_scan_q8_0_sg",       qsa_decode_scan_q8_0_sg_len,       qsa_decode_scan_q8_0_sg_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1, false, true);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_f16,        "qsa_decode_scan_f16_sg",        qsa_decode_scan_f16_sg_len,        qsa_decode_scan_f16_sg_data,        "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1, false, true);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q4_0, "qsa_decode_scan_shape_q4_0_sg", qsa_decode_scan_shape_q4_0_sg_len, qsa_decode_scan_shape_q4_0_sg_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1, false, true);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q8_0, "qsa_decode_scan_shape_q8_0_sg", qsa_decode_scan_shape_q8_0_sg_len, qsa_decode_scan_shape_q8_0_sg_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1, false, true);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_f16,  "qsa_decode_scan_shape_f16_sg",  qsa_decode_scan_shape_f16_sg_len,  qsa_decode_scan_shape_f16_sg_data,  "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1, false, true);
     } else {
         ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q4_0,       "qsa_decode_scan_q4_0",       qsa_decode_scan_q4_0_len,       qsa_decode_scan_q4_0_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q8_0,       "qsa_decode_scan_q8_0",       qsa_decode_scan_q8_0_len,       qsa_decode_scan_q8_0_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
@@ -11781,7 +11785,11 @@ void ggml_vk_qsa_pool_mean(ggml_backend_vk_context * ctx, vk_context& subctx, gg
         (uint32_t) (get_misalign_bytes(ctx, ids) / sizeof(int32_t)),
         (uint32_t) (get_misalign_bytes(ctx, dst) / sizeof(float)),
     };
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { raw_buf, ids_buf, dst_buf }, pc, { (uint32_t) dst->ne[1], 1u, 1u });
+    const uint32_t total_wg = (uint32_t) dst->ne[1];
+    const uint32_t max_wg_x = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
+    const uint32_t wg_x = std::min(total_wg, max_wg_x);
+    const uint32_t wg_y = CEIL_DIV(total_wg, wg_x);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { raw_buf, ids_buf, dst_buf }, pc, { wg_x, wg_y, 1u });
 }
 
 void ggml_vk_qsa_decode_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, bool by_desc) {
@@ -11829,8 +11837,11 @@ void ggml_vk_qsa_decode_scan(ggml_backend_vk_context * ctx, vk_context& subctx, 
         (uint32_t) (by_desc ? 0u : (get_misalign_bytes(ctx, ids) / sizeof(int32_t))),
         (uint32_t) (get_misalign_bytes(ctx, dst) / sizeof(float)),
     };
-    const uint32_t wg = (pools + 31u) / 32u;
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { q_buf, k_buf, w_buf, m_buf, ids_buf, dst_buf }, pc, { wg, 1u, 1u });
+    const uint32_t total_wg = (pools + 31u) / 32u;
+    const uint32_t max_wg_x = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
+    const uint32_t wg_x = std::min(total_wg, max_wg_x);
+    const uint32_t wg_y = CEIL_DIV(total_wg, wg_x);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { q_buf, k_buf, w_buf, m_buf, ids_buf, dst_buf }, pc, { wg_x, wg_y, 1u });
 }
 
 static int ggml_vk_fused_mmv_layout(ggml_type type, vk_soa_layout soa) {
@@ -20554,6 +20565,11 @@ static bool ggml_vk_can_fuse_ssm_conv_hist(const ggml_backend_vk_context * ctx, 
         return false;
     }
     for (const ggml_tensor * src : { hist, cols, x, w }) {
+        for (const ggml_tensor * cur = src; cur != nullptr; cur = cur->view_src) {
+            if (cur == nd[0] || cur == nd[1] || cur == nd[2] || cur == nd[6] || cur == nd[7] || cur == nd[8]) {
+                return false;
+            }
+        }
         if (ggml_vk_tensors_overlap(silu, src, false) || (src != hist && ggml_vk_tensors_overlap(store, src, false))) {
             return false;
         }
@@ -20631,6 +20647,11 @@ static bool ggml_vk_can_fuse_ssm_conv_state(const ggml_backend_vk_context * ctx,
         return false;
     }
     for (const ggml_tensor * src : { state, x, w }) {
+        for (const ggml_tensor * cur = src; cur != nullptr; cur = cur->view_src) {
+            if (cur == nd[0] || cur == nd[1] || cur == nd[4]) {
+                return false;
+            }
+        }
         if (ggml_vk_tensors_overlap(silu, src, false) || (src != state && ggml_vk_tensors_overlap(store, src, false))) {
             return false;
         }
@@ -20672,6 +20693,17 @@ static bool ggml_vk_can_fuse_gdn_prologue(const ggml_backend_vk_context * ctx, c
     const ggml_tensor * a     = nd[6]->src[1];
     const ggml_tensor * beta  = nd[8]->src[0];
     const ggml_tensor * state = gdn->src[5];
+
+    // Reject if any external/auxiliary input is an internal elided node (or view of one) in nd[0..8].
+    for (const ggml_tensor * ext : { q_raw, k_raw, v, alpha, dt, a, beta, state }) {
+        for (const ggml_tensor * cur = ext; cur != nullptr; cur = cur->view_src) {
+            for (int k = 0; k < 9; ++k) {
+                if (cur == nd[k]) {
+                    return false;
+                }
+            }
+        }
+    }
 
     const int64_t S_v      = v->ne[0];
     const int64_t H        = v->ne[1];
@@ -22208,13 +22240,59 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             auto is_moved = [&](const ggml_tensor * t) {
                 return t && std::find(run.begin(), run.end(), t) != run.end();
             };
-            for (const ggml_tensor * t : kept) {
-                if (is_moved(t->view_src) || (state && view_root(t) == state)) {
+            std::vector<const ggml_tensor *> run_read_roots;
+            std::vector<const ggml_tensor *> run_write_roots;
+            auto add_root = [&](std::vector<const ggml_tensor *> & roots, const ggml_tensor * t) {
+                if (!t) {
+                    return;
+                }
+                const ggml_tensor * r = view_root(t);
+                if (std::find(roots.begin(), roots.end(), r) == roots.end()) {
+                    roots.push_back(r);
+                }
+            };
+            auto has_root = [&](const std::vector<const ggml_tensor *> & roots, const ggml_tensor * t) {
+                if (!t) {
                     return false;
+                }
+                const ggml_tensor * r = view_root(t);
+                return std::find(roots.begin(), roots.end(), r) != roots.end();
+            };
+            if (state) {
+                add_root(run_write_roots, state);
+            }
+            for (const ggml_tensor * r : run) {
+                if (r->view_src) {
+                    add_root(run_read_roots, r->view_src);
+                }
+                if (!ggml_op_is_empty(r->op)) {
+                    add_root(run_write_roots, r);
+                    if (r->op == GGML_OP_CPY && r->src[1]) {
+                        add_root(run_write_roots, r->src[1]);
+                    }
+                }
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (r->src[s]) {
+                        add_root(run_read_roots, r->src[s]);
+                    }
+                }
+            }
+            for (const ggml_tensor * t : kept) {
+                if (is_moved(t->view_src) || is_moved(view_root(t)) || has_root(run_write_roots, t)) {
+                    return false;
+                }
+                if (!ggml_op_is_empty(t->op)) {
+                    if (has_root(run_read_roots, t) || has_root(run_write_roots, t)) {
+                        return false;
+                    }
+                    if (t->op == GGML_OP_CPY && t->src[1] &&
+                            (has_root(run_read_roots, t->src[1]) || has_root(run_write_roots, t->src[1]))) {
+                        return false;
+                    }
                 }
                 for (int s = 0; s < GGML_MAX_SRC; ++s) {
                     const ggml_tensor * src = t->src[s];
-                    if (src && (is_moved(src) || is_moved(src->view_src) || (state && view_root(src) == state))) {
+                    if (src && (is_moved(src) || is_moved(view_root(src)) || has_root(run_write_roots, src))) {
                         return false;
                     }
                 }
@@ -23927,20 +24005,52 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (!op_id) {
                     return false;
                 }
+                auto qsa_tensor_aligned = [](const ggml_tensor * t, size_t align_mask) -> bool {
+                    if (!t || (t->nb[1] & align_mask) != 0u) {
+                        return false;
+                    }
+                    size_t off = 0;
+                    for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
+                        off += cur->view_offs;
+                    }
+                    if ((off & align_mask) != 0u) {
+                        return false;
+                    }
+                    if (t->data != nullptr && (((uintptr_t) t->data) & align_mask) != 0u) {
+                        return false;
+                    }
+                    return true;
+                };
+                const uint64_t max_wg_x  = device->properties.limits.maxComputeWorkGroupCount[0];
+                const uint64_t max_wg_2d = max_wg_x * (uint64_t) device->properties.limits.maxComputeWorkGroupCount[1];
                 if (strcmp(op_id, qsa_compact_index_op) == 0) {
-                    return qsa_graph_indices_supported(op);
+                    if (!qsa_graph_indices_supported(op)) {
+                        return false;
+                    }
+                    const uint64_t pools = (uint64_t) (op->ne[0] / qsa_members_and_rep);
+                    return CEIL_DIV(pools, 256ull) <= max_wg_x;
                 }
                 if (strcmp(op_id, qsa_compact_mask_op) == 0) {
-                    return qsa_graph_mask_supported(op);
+                    if (!qsa_graph_mask_supported(op)) {
+                        return false;
+                    }
+                    const uint64_t total = (uint64_t) op->ne[0] * (uint64_t) op->ne[1];
+                    return CEIL_DIV(total, 256ull) <= max_wg_x;
                 }
                 if (strcmp(op_id, qsa_pool_mean_op) == 0) {
-                    return qsa_pool_mean_supported_common(op);
+                    return qsa_pool_mean_supported_common(op) &&
+                           qsa_tensor_aligned(op->src[0], 1u) &&
+                           (uint64_t) op->ne[1] <= max_wg_2d;
                 }
                 if (strcmp(op_id, qsa_decode_scan_op) == 0) {
-                    return qsa_decode_scan_supported_common(op);
+                    return qsa_decode_scan_supported_common(op) &&
+                           qsa_tensor_aligned(op->src[1], 3u) &&
+                           CEIL_DIV((uint64_t) op->ne[0], 32ull) <= max_wg_2d;
                 }
                 if (strcmp(op_id, qsa_decode_scan_shape_op) == 0) {
-                    return qsa_decode_scan_shape_supported_common(op);
+                    return qsa_decode_scan_shape_supported_common(op) &&
+                           qsa_tensor_aligned(op->src[1], 3u) &&
+                           CEIL_DIV((uint64_t) op->ne[0], 32ull) <= max_wg_2d;
                 }
                 if (strcmp(op_id, "ggml_internal_top_k_rows") != 0) {
                     return false;
