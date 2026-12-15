@@ -680,7 +680,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     const bool is_mtp_only = ml.load_mtp && (trunk_flags & TENSOR_NOT_REQUIRED);
     const char * share_embd_env = std::getenv("SANDRUNE_MTP_SHARE_EMBD");
     const bool share_embd_opt = share_embd_env && share_embd_env[0] == '1' && share_embd_env[1] == '\0';
-    const bool has_output_weight = ml.get_weight(tn(LLM_TENSOR_OUTPUT, "weight").c_str()) != nullptr;
+    const bool has_output_weight = ml.get_weight(tn(LLM_TENSOR_OUTPUT, "weight").str().c_str()) != nullptr;
     if (is_mtp_only && share_embd_opt && has_output_weight) {
         tok_embd = nullptr;
         LLAMA_LOG_INFO("%s: SANDRUNE_MTP_SHARE_EMBD=1 skipping draft token_embd.weight load\n", __func__);
