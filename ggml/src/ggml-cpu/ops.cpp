@@ -8846,10 +8846,13 @@ struct cmp_argsort {
 };
 
 struct cmp_argsort_stable_desc {
-    const float * data;
+    const char * data;
+    size_t nb00;
     bool operator()(int32_t a, int32_t b) const {
-        const float va = data[a];
-        const float vb = data[b];
+        float va = 0.0f;
+        float vb = 0.0f;
+        memcpy(&va, data + (size_t) a * nb00, sizeof(va));
+        memcpy(&vb, data + (size_t) b * nb00, sizeof(vb));
         const bool a_nan = std::isnan(va);
         const bool b_nan = std::isnan(vb);
         if (a_nan != b_nan) {
@@ -8881,18 +8884,30 @@ static void ggml_compute_forward_argsort_f32(
     const int32_t stable = ggml_get_op_params_i32(dst, 1);
 
     for (int64_t i = ith; i < nr; i += nth) {
+        if (stable != 0) {
+            GGML_ASSERT(stable == 1 && order == GGML_SORT_ORDER_DESC);
+
+            const int64_t i03 = i / (ne02 * ne01);
+            const int64_t i02 = (i - i03 * ne02 * ne01) / ne01;
+            const int64_t i01 = i - i03 * ne02 * ne01 - i02 * ne01;
+
+            const char * src_row = (const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03;
+            int32_t * dst_data = (int32_t *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
+
+            for (int64_t j = 0; j < ne0; j++) {
+                dst_data[j] = (int32_t) j;
+            }
+
+            std::sort(dst_data, dst_data + ne0, cmp_argsort_stable_desc{src_row, nb00});
+            continue;
+        }
+
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
 
         for (int64_t j = 0; j < ne0; j++) {
             dst_data[j] = j;
-        }
-
-        if (stable != 0) {
-            GGML_ASSERT(stable == 1 && order == GGML_SORT_ORDER_DESC);
-            std::sort(dst_data, dst_data + ne0, cmp_argsort_stable_desc{src_data});
-            continue;
         }
 
         switch (order) {

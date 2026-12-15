@@ -23222,7 +23222,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     graph->nodes[j]->op == GGML_OP_MUL &&
                     graph->nodes[j-1]->op == GGML_OP_RMS_NORM) {
                     for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
-                        if (graph->nodes[k]->op == GGML_OP_ROPE &&
+                        if (!used[k] &&
+                            graph->nodes[k]->op == GGML_OP_ROPE &&
                             graph->nodes[k]->src[0] == graph->nodes[j] &&
                             // Check that other srcs are already valid
                             graph->nodes[k]->src[1]->op == GGML_OP_NONE &&
@@ -23255,10 +23256,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     if (set_rows_idx != -1) {
                         const int node_idxs[] = { rope_idx, view_idx, set_rows_idx };
                         const ggml_op ops[] = { graph->nodes[rope_idx]->op, GGML_OP_VIEW, GGML_OP_SET_ROWS };
-                        bool can_pull = ggml_can_fuse_subgraph_ext(graph, node_idxs, 3, ops, &set_rows_idx, 1);
+                        bool can_pull = ggml_can_fuse_subgraph_ext(graph, node_idxs, 3, ops, &set_rows_idx, 1) &&
+                                        !has_unscheduled_dep(view_idx);
 
-                        for (int c = rope_idx + 1; can_pull && c < set_rows_idx; ++c) {
-                            if (!used[c] && c != view_idx && !is_empty(graph->nodes[c]) &&
+                        for (int c = first_unused; can_pull && c < set_rows_idx; ++c) {
+                            if (!used[c] && c != view_idx &&
+                                std::find(current_set.begin(), current_set.end(), c) == current_set.end() &&
                                 is_src_of(graph->nodes[set_rows_idx], graph->nodes[c])) {
                                 can_pull = false;
                             }
@@ -23277,7 +23280,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     graph->nodes[j]->op == GGML_OP_ADD_ID &&
                     graph->nodes[j-1]->op == GGML_OP_MUL_MAT_ID) {
                     for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
-                        if (graph->nodes[k]->op == GGML_OP_MUL &&
+                        if (!used[k] &&
+                            graph->nodes[k]->op == GGML_OP_MUL &&
                             graph->nodes[k]->src[0] == graph->nodes[j] &&
                             // src1 must either be weights or already processed
                             (graph->nodes[k]->src[1]->op == GGML_OP_NONE || used_node_set.find(graph->nodes[k]->src[1]) != used_node_set.end()) &&
@@ -23293,7 +23297,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     graph->nodes[j]->op == GGML_OP_ADD &&
                     graph->nodes[j-1]->op == GGML_OP_MUL_MAT) {
                     for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
-                        if (graph->nodes[k]->op == GGML_OP_ADD &&
+                        if (!used[k] &&
+                            graph->nodes[k]->op == GGML_OP_ADD &&
                             graph->nodes[k]->src[0] == graph->nodes[j] &&
                             // src1 must either be weights or already processed
                             (graph->nodes[k]->src[1]->op == GGML_OP_NONE || used_node_set.find(graph->nodes[k]->src[1]) != used_node_set.end()) &&
@@ -23309,7 +23314,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     graph->nodes[j]->op == GGML_OP_ADD &&
                     graph->nodes[j-1]->op == GGML_OP_SSM_CONV) {
                     for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
-                        if (graph->nodes[k]->op == GGML_OP_UNARY &&
+                        if (!used[k] &&
+                            graph->nodes[k]->op == GGML_OP_UNARY &&
                             graph->nodes[k]->src[0] == graph->nodes[j] &&
                             !has_unscheduled_dep(k)) {
                             current_set.push_back(k);
@@ -23322,6 +23328,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 if (j > 0 &&
                     graph->nodes[j]->op == GGML_OP_UNARY) {
                     for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
+                        if (used[k]) {
+                            continue;
+                        }
                         ggml_tensor * mul = graph->nodes[k];
                         if (mul->op != GGML_OP_MUL || (mul->src[0] != graph->nodes[j] && mul->src[1] != graph->nodes[j])) {
                             continue;
@@ -24218,6 +24227,32 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_I32) {
                     return false;
                 }
+                const size_t align = device->properties.limits.minStorageBufferOffsetAlignment;
+                for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ op->src[0], op }) {
+                    if (!t) {
+                        continue;
+                    }
+                    const ggml_tensor * base = t;
+                    while (base->view_src != nullptr) {
+                        base = base->view_src;
+                    }
+                    size_t off = t->view_offs;
+                    if (device->uma && t->data != nullptr) {
+                        vk_buffer host_buf = nullptr;
+                        size_t host_off = 0;
+                        ggml_vk_host_get(device, t->data, host_buf, host_off);
+                        if (host_buf != nullptr) {
+                            off = host_off;
+                        } else if (base->buffer != nullptr && ggml_backend_buffer_is_vk(base->buffer)) {
+                            off = vk_tensor_offset(base) + t->view_offs;
+                        }
+                    } else if (base->buffer != nullptr && ggml_backend_buffer_is_vk(base->buffer)) {
+                        off = vk_tensor_offset(base) + t->view_offs;
+                    }
+                    if (off % align != 0) {
+                        return false;
+                    }
+                }
                 const int32_t stable = ggml_get_op_params_i32(op, 1);
                 if (stable != 0) {
                     const int32_t order = ggml_get_op_params_i32(op, 0);
@@ -24237,14 +24272,44 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 }
             }
         case GGML_OP_CHECKED_FINITE:
-            return op->src[0]->type == GGML_TYPE_F32 &&
-                   op->src[1]->type == GGML_TYPE_I32 &&
-                   op->type == GGML_TYPE_F32 &&
-                   ggml_nelements(op->src[1]) == 1 &&
-                   ggml_nelements(op->src[0]) <= UINT32_MAX &&
-                   ggml_is_contiguous(op->src[0]) &&
-                   ggml_is_contiguous(op) &&
-                   device->pipeline_checked_finite_f32 != nullptr;
+            {
+                if (op->src[0]->type != GGML_TYPE_F32 ||
+                    op->src[1]->type != GGML_TYPE_I32 ||
+                    op->type != GGML_TYPE_F32 ||
+                    ggml_nelements(op->src[1]) != 1 ||
+                    ggml_nelements(op->src[0]) > UINT32_MAX ||
+                    !ggml_is_contiguous(op->src[0]) ||
+                    !ggml_is_contiguous(op) ||
+                    device->pipeline_checked_finite_f32 == nullptr) {
+                    return false;
+                }
+                for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ op->src[0], op->src[1], op }) {
+                    if (!t) {
+                        continue;
+                    }
+                    const ggml_tensor * base = t;
+                    while (base->view_src != nullptr) {
+                        base = base->view_src;
+                    }
+                    size_t off = t->view_offs;
+                    if (device->uma && t->data != nullptr) {
+                        vk_buffer host_buf = nullptr;
+                        size_t host_off = 0;
+                        ggml_vk_host_get(device, t->data, host_buf, host_off);
+                        if (host_buf != nullptr) {
+                            off = host_off;
+                        } else if (base->buffer != nullptr && ggml_backend_buffer_is_vk(base->buffer)) {
+                            off = vk_tensor_offset(base) + t->view_offs;
+                        }
+                    } else if (base->buffer != nullptr && ggml_backend_buffer_is_vk(base->buffer)) {
+                        off = vk_tensor_offset(base) + t->view_offs;
+                    }
+                    if (off % sizeof(float) != 0) {
+                        return false;
+                    }
+                }
+                return true;
+            }
         case GGML_OP_TOP_K:
             {
                 if (!ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) {

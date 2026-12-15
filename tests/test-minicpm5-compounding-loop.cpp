@@ -2443,6 +2443,314 @@ static void test_patch3_scheduler_and_vk_graph_optimize_status(const std::vector
     }
 }
 
+static void test_patch3_pass2_audit_regressions(const std::vector<BackendFixture> & backends) {
+    ggml_backend_t cpu = nullptr;
+    ggml_backend_t vk  = nullptr;
+    for (const auto & bf : backends) {
+        if (bf.name == "CPU") {
+            cpu = bf.backend;
+        } else {
+            vk = bf.backend;
+        }
+    }
+    CHECK(cpu != nullptr);
+
+    // P1-1: Stale cross-backend status copies in ggml_backend_sched.
+    // Read status on backend B (before=8), mutate status via CHECKED_FINITE on owning backend A (owner=9),
+    // then read status again on backend B -> must observe fresh after=9 in BOTH CPU->Vulkan and Vulkan->CPU
+    // (including parallel=false/true and status as a view of a backing tensor).
+    if (vk != nullptr) {
+        for (int dir = 0; dir < 2; ++dir) {
+            ggml_backend_t owner  = (dir == 0) ? cpu : vk;
+            ggml_backend_t reader = (dir == 0) ? vk  : cpu;
+            for (bool parallel : { false, true }) {
+                for (bool use_view : { false, true }) {
+                    ggml_init_params p_own{ 1024 * 1024, nullptr, true };
+                    ggml_context * ctx_own = ggml_init(p_own);
+                    ggml_tensor * a = ggml_new_tensor_1d(ctx_own, GGML_TYPE_F32, 4);
+                    ggml_tensor * backing = ggml_new_tensor_1d(ctx_own, GGML_TYPE_I32, use_view ? 4 : 1);
+                    ggml_backend_buffer_t buf_own = ggml_backend_alloc_ctx_tensors(ctx_own, owner);
+                    CHECK(buf_own != nullptr);
+
+                    const float a_vals[4] = { 1.0f, std::numeric_limits<float>::quiet_NaN(), 2.0f, 3.0f };
+                    ggml_backend_tensor_set(a, a_vals, 0, sizeof(a_vals));
+                    const int32_t init_backing[4] = { 77, 8, 55, 66 };
+                    if (use_view) {
+                        ggml_backend_tensor_set(backing, init_backing, 0, sizeof(init_backing));
+                    } else {
+                        const int32_t s8 = 8;
+                        ggml_backend_tensor_set(backing, &s8, 0, sizeof(s8));
+                    }
+
+                    ggml_init_params p_g{ 4 * 1024 * 1024, nullptr, true };
+                    ggml_context * ctx_g = ggml_init(p_g);
+                    ggml_set_input(backing);
+                    ggml_tensor * status = use_view ? ggml_view_1d(ctx_g, backing, 1, sizeof(int32_t)) : backing;
+
+                    ggml_tensor * before_f32 = ggml_cast(ctx_g, status, GGML_TYPE_F32);
+                    ggml_tensor * checked    = ggml_checked_finite(ctx_g, a, status);
+                    ggml_tensor * after_f32  = ggml_cast(ctx_g, status, GGML_TYPE_F32);
+                    ggml_set_output(before_f32);
+                    ggml_set_output(checked);
+                    ggml_set_output(after_f32);
+
+                    ggml_backend_t sched_backends[2] = { vk, cpu };
+                    ggml_backend_sched_t sched = ggml_backend_sched_new(sched_backends, nullptr, 2, 1024, parallel, true);
+                    CHECK(sched != nullptr);
+                    ggml_backend_sched_set_tensor_backend(sched, before_f32, reader);
+                    ggml_backend_sched_set_tensor_backend(sched, after_f32,  reader);
+
+                    ggml_cgraph * gf = ggml_new_graph(ctx_g);
+                    ggml_build_forward_expand(gf, before_f32);
+                    ggml_build_forward_expand(gf, checked);
+                    ggml_build_forward_expand(gf, after_f32);
+
+                    CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+                    CHECK(ggml_backend_sched_get_tensor_backend(sched, before_f32) == reader);
+                    CHECK(ggml_backend_sched_get_tensor_backend(sched, checked)    == owner);
+                    CHECK(ggml_backend_sched_get_tensor_backend(sched, after_f32)  == reader);
+                    CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+
+                    float   got_before = 0.0f;
+                    float   got_after  = 0.0f;
+                    int32_t got_owner  = -1;
+                    ggml_backend_tensor_get(before_f32, &got_before, 0, sizeof(got_before));
+                    ggml_backend_tensor_get(after_f32,  &got_after,  0, sizeof(got_after));
+                    ggml_backend_tensor_get(status,     &got_owner,  0, sizeof(got_owner));
+                    CHECK(std::fabs(got_before - 8.0f) < 1e-6f);
+                    CHECK(got_owner == 9);
+                    CHECK(std::fabs(got_after  - 9.0f) < 1e-6f);
+
+                    ggml_backend_sched_free(sched);
+                    ggml_backend_buffer_free(buf_own);
+                    ggml_free(ctx_g);
+                    ggml_free(ctx_own);
+                }
+            }
+        }
+    }
+
+    // P1-2: Vulkan ggml_vk_graph_optimize pull-forward of RMS_NORM -> VIEW -> SET_ROWS
+    // must NEVER jump ahead of an earlier unscheduled CHECKED_FINITE that mutates status.
+    if (vk != nullptr) {
+        ggml_init_params p_vk{ 1024 * 1024, nullptr, true };
+        ggml_context * ctx_vk = ggml_init(p_vk);
+        ggml_tensor * a      = ggml_new_tensor_1d(ctx_vk, GGML_TYPE_F32, 4);
+        ggml_tensor * status = ggml_new_tensor_1d(ctx_vk, GGML_TYPE_I32, 1);
+        ggml_tensor * x      = ggml_new_tensor_2d(ctx_vk, GGML_TYPE_F32, 4, 1);
+        ggml_tensor * table  = ggml_new_tensor_2d(ctx_vk, GGML_TYPE_F32, 4, 16);
+        ggml_backend_buffer_t buf_vk = ggml_backend_alloc_ctx_tensors(ctx_vk, vk);
+        CHECK(buf_vk != nullptr);
+
+        const float   a_vals[4] = { 1.0f, std::numeric_limits<float>::quiet_NaN(), 2.0f, 3.0f };
+        const int32_t s_init    = 8;
+        const float   x_vals[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+        std::vector<float> table_zeros(4 * 16, 0.0f);
+        ggml_backend_tensor_set(a,      a_vals,             0, sizeof(a_vals));
+        ggml_backend_tensor_set(status, &s_init,            0, sizeof(s_init));
+        ggml_backend_tensor_set(x,      x_vals,             0, sizeof(x_vals));
+        ggml_backend_tensor_set(table,  table_zeros.data(), 0, table_zeros.size() * sizeof(float));
+
+        ggml_init_params p_g{ 4 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx_g = ggml_init(p_g);
+        // prep -> checked depends on prep so checked is unscheduled when rms is pulled behind prep;
+        // rms -> view -> set_rows reads status as its row index and must stay AFTER checked.
+        ggml_tensor * prep     = ggml_scale(ctx_g, a, 1.0f);
+        ggml_tensor * checked  = ggml_checked_finite(ctx_g, prep, status);
+        ggml_tensor * rms      = ggml_rms_norm(ctx_g, x, 1e-5f);
+        ggml_tensor * rms_view = ggml_view_2d(ctx_g, rms, 4, 1, rms->nb[1], 0);
+        ggml_tensor * set_rows = ggml_set_rows(ctx_g, table, rms_view, status);
+        ggml_set_output(checked);
+        ggml_set_output(set_rows);
+
+        ggml_backend_t sched_backends[2] = { vk, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(sched_backends, nullptr, 2, 1024, false, true);
+        CHECK(sched != nullptr);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, prep);
+        ggml_build_forward_expand(gf, checked);
+        ggml_build_forward_expand(gf, set_rows);
+
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, checked)  == vk);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, set_rows) == vk);
+        CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+
+        std::vector<float> got_table(4 * 16, -1.0f);
+        int32_t got_s = -1;
+        ggml_backend_tensor_get(table,  got_table.data(), 0, got_table.size() * sizeof(float));
+        ggml_backend_tensor_get(status, &got_s,           0, sizeof(got_s));
+        CHECK(got_s == 9);
+        // Row 8 must remain untouched (0.0f); row 9 must contain the RMS-normed values (> 0.0f).
+        for (int c = 0; c < 4; ++c) {
+            CHECK(std::fabs(got_table[8 * 4 + c]) < 1e-6f);
+            CHECK(got_table[9 * 4 + c] > 0.1f);
+        }
+
+        ggml_backend_sched_free(sched);
+        ggml_backend_buffer_free(buf_vk);
+        ggml_free(ctx_g);
+        ggml_free(ctx_vk);
+    }
+
+    // P1-3: Status view of a gallocr-managed backing tensor must keep its backing root
+    // marked OUTPUT so subsequent ARGSORT cannot reuse/corrupt the backing storage.
+    for (const auto & bf : backends) {
+        ggml_init_params p_in{ 1024 * 1024, nullptr, true };
+        ggml_context * ctx_in = ggml_init(p_in);
+        ggml_tensor * seed_i32 = ggml_new_tensor_1d(ctx_in, GGML_TYPE_I32, 16);
+        ggml_tensor * a        = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, 4);
+        ggml_tensor * scores   = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, 16);
+        ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, bf.backend);
+        CHECK(buf_in != nullptr);
+
+        std::vector<int32_t> h_seed(16, 0);
+        h_seed[1] = 8;
+        const float h_a[4] = { 1.0f, std::numeric_limits<float>::infinity(), 2.0f, 3.0f };
+        std::vector<float> h_scores(16);
+        for (int i = 0; i < 16; ++i) {
+            h_scores[i] = float((i * 7 + 3) % 16);
+        }
+        ggml_backend_tensor_set(seed_i32, h_seed.data(),   0, h_seed.size()   * sizeof(int32_t));
+        ggml_backend_tensor_set(a,        h_a,             0, sizeof(h_a));
+        ggml_backend_tensor_set(scores,   h_scores.data(), 0, h_scores.size() * sizeof(float));
+
+        ggml_init_params p_g{ 4 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx_g = ggml_init(p_g);
+        // backing is allocated by ggml_gallocr (no external buffer); status_view aliases backing[1].
+        ggml_tensor * backing     = ggml_dup(ctx_g, seed_i32);
+        ggml_tensor * status_view = ggml_view_1d(ctx_g, backing, 1, sizeof(int32_t));
+        ggml_tensor * checked     = ggml_checked_finite(ctx_g, a, status_view);
+        ggml_tensor * top4        = ggml_argsort_top_k_stable_desc(ctx_g, scores, 4);
+        CHECK((backing->flags & GGML_TENSOR_FLAG_OUTPUT) != 0);
+        CHECK((status_view->flags & GGML_TENSOR_FLAG_OUTPUT) != 0);
+        ggml_set_output(checked);
+        ggml_set_output(top4);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, checked);
+        ggml_build_forward_expand(gf, top4);
+
+        ggml_gallocr_t gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(bf.backend));
+        CHECK(ggml_gallocr_alloc_graph(gallocr, gf));
+        CHECK(ggml_backend_graph_compute(bf.backend, gf) == GGML_STATUS_SUCCESS);
+
+        int32_t got_view = -1;
+        std::vector<int32_t> got_backing(16, -1);
+        ggml_backend_tensor_get(status_view, &got_view,          0, sizeof(got_view));
+        ggml_backend_tensor_get(backing,     got_backing.data(), 0, got_backing.size() * sizeof(int32_t));
+        CHECK(got_view == 9);
+        CHECK(got_backing[1] == 9);
+
+        ggml_gallocr_free(gallocr);
+        ggml_backend_buffer_free(buf_in);
+        ggml_free(ctx_g);
+        ggml_free(ctx_in);
+    }
+
+    // P2-4: CPU stable descending top-k on non-contiguous / transposed F32 input (nb[0] != sizeof(float)).
+    {
+        ggml_init_params p{ 2 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        // mat has shape [2, 3]; transpose has shape [3, 2] with nb[0]=8, nb[1]=4:
+        // row 0 = [1, 5, 5] -> stable desc top-2 = [1, 2]
+        // row 1 = [3, 2, 4] -> stable desc top-2 = [2, 0]
+        ggml_tensor * mat = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 3);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+        CHECK(buf != nullptr);
+
+        const float h_mat[6] = { 1.0f, 3.0f, 5.0f, 2.0f, 5.0f, 4.0f };
+        ggml_backend_tensor_set(mat, h_mat, 0, sizeof(h_mat));
+
+        ggml_init_params pg{ 2 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx_g = ggml_init(pg);
+        ggml_tensor * tr   = ggml_transpose(ctx_g, mat);
+        CHECK(tr->nb[0] != sizeof(float));
+        ggml_tensor * top2 = ggml_argsort_top_k_stable_desc(ctx_g, tr, 2);
+        ggml_set_output(top2);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, top2);
+
+        ggml_gallocr_t gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu));
+        CHECK(ggml_gallocr_alloc_graph(gallocr, gf));
+        CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS);
+
+        std::vector<int32_t> got(6, -1);
+        ggml_backend_tensor_get(top2->view_src, got.data(), 0, got.size() * sizeof(int32_t));
+        // Row 0: [1, 2, 0] -> top-2 = [1, 2]; Row 1: [2, 0, 1] -> top-2 = [2, 0]
+        CHECK(got[0] == 1 && got[1] == 2);
+        CHECK(got[3] == 2 && got[4] == 0);
+
+        ggml_gallocr_free(gallocr);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx_g);
+        ggml_free(ctx);
+    }
+
+    // P2-5: Vulkan supports_op must reject misaligned view offsets for GGML_OP_ARGSORT
+    // instead of returning true and aborting in ggml_vk_tensor_subbuffer.
+    if (vk != nullptr) {
+        ggml_init_params p{ 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, vk);
+        CHECK(buf != nullptr);
+
+        std::vector<float> h_base(64, 0.0f);
+        // Place tied values starting at byte offset 16 (element 4) and at alignment offset
+        for (int i = 0; i < 64; ++i) {
+            h_base[i] = float(i % 3);
+        }
+        h_base[4] = 1.0f; h_base[5] = 5.0f; h_base[6] = 5.0f; h_base[7] = 2.0f;
+        ggml_backend_tensor_set(base, h_base.data(), 0, h_base.size() * sizeof(float));
+
+        ggml_init_params pg{ 2 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx_g = ggml_init(pg);
+
+        // Byte offset 4 is strictly misaligned on every Vulkan GPU with minStorageBufferOffsetAlignment > 4
+        ggml_tensor * v4 = ggml_view_1d(ctx_g, base, 4, 4);
+        ggml_tensor * s4 = ggml_argsort_top_k_stable_desc(ctx_g, v4, 2);
+        CHECK(!ggml_backend_supports_op(vk, s4->view_src));
+
+        // Byte offset 16 (llvmpipe minStorageBufferOffsetAlignment == 16) or buft alignment must succeed and run
+        ggml_tensor * v16 = ggml_view_1d(ctx_g, base, 4, 16);
+        ggml_tensor * s16 = ggml_argsort_top_k_stable_desc(ctx_g, v16, 2);
+        if (ggml_backend_supports_op(vk, s16->view_src)) {
+            ggml_set_output(s16);
+            ggml_cgraph * gf = ggml_new_graph(ctx_g);
+            ggml_build_forward_expand(gf, s16);
+            ggml_gallocr_t gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(vk));
+            CHECK(ggml_gallocr_alloc_graph(gallocr, gf));
+            CHECK(ggml_backend_graph_compute(vk, gf) == GGML_STATUS_SUCCESS);
+
+            int32_t got[2] = { -1, -1 };
+            ggml_backend_tensor_get(s16, got, 0, sizeof(got));
+            // [1.0, 5.0, 5.0, 2.0] -> stable desc top-2 = [1, 2]
+            CHECK(got[0] == 1 && got[1] == 2);
+            ggml_gallocr_free(gallocr);
+        } else {
+            // On GPUs with minStorageBufferOffsetAlignment > 16 (e.g. 64/256), test at buft alignment
+            const size_t align = ggml_backend_buft_get_alignment(ggml_backend_get_default_buffer_type(vk));
+            CHECK(align > 16 && align <= 240);
+            ggml_tensor * va = ggml_view_1d(ctx_g, base, 4, align);
+            ggml_tensor * sa = ggml_argsort_top_k_stable_desc(ctx_g, va, 2);
+            CHECK(ggml_backend_supports_op(vk, sa->view_src));
+        }
+
+        // Also verify GGML_OP_CHECKED_FINITE rejects sub-4-byte misaligned view offsets cleanly
+        ggml_tensor * bad_view = ggml_view_1d(ctx_g, base, 4, 2);
+        ggml_tensor * st_ok    = ggml_new_tensor_1d(ctx_g, GGML_TYPE_I32, 1);
+        ggml_tensor * bad_cf   = ggml_checked_finite(ctx_g, bad_view, st_ok);
+        CHECK(!ggml_backend_supports_op(vk, bad_cf));
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx_g);
+        ggml_free(ctx);
+    }
+}
+
 #ifdef SANDRUNE_TEST_INTERNAL_GRAPH
 struct test_moe_graph_builder : public llm_graph_context {
     using llm_graph_context::llm_graph_context;
@@ -2704,6 +3012,7 @@ int main() {
     test_patch3_stable_topk_and_checked_finite(backends);
     test_patch3_p0_1_hard_exclusion_and_iso_coverage(backends);
     test_patch3_scheduler_and_vk_graph_optimize_status(backends);
+    test_patch3_pass2_audit_regressions(backends);
 #ifdef SANDRUNE_TEST_INTERNAL_GRAPH
     test_patch3_variable_k_build_moe_ffn(backends);
 #endif

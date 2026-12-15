@@ -1336,6 +1336,20 @@ static int ggml_backend_sched_backend_id(ggml_backend_sched_t sched, ggml_backen
     return -1;
 }
 
+static struct ggml_tensor * ggml_backend_sched_view_root(struct ggml_tensor * tensor) {
+    while (tensor != NULL && tensor->view_src != NULL) {
+        tensor = tensor->view_src;
+    }
+    return tensor;
+}
+
+static const struct ggml_tensor * ggml_backend_sched_view_root_const(const struct ggml_tensor * tensor) {
+    while (tensor != NULL && tensor->view_src != NULL) {
+        tensor = tensor->view_src;
+    }
+    return tensor;
+}
+
 static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, const struct ggml_tensor * tensor, const struct ggml_tensor * op) {
     ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
     if (buffer == NULL) {
@@ -1395,10 +1409,11 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
     // GGML_OP_CHECKED_FINITE atomically updates src[1] (status) in place; keep it on status's backend
     if (tensor->op == GGML_OP_CHECKED_FINITE && tensor->src[1] != NULL) {
         struct ggml_tensor * status = tensor->src[1];
-        if (status->buffer || (status->view_src && status->view_src->buffer)) {
-            int status_backend_id = ggml_backend_sched_backend_from_buffer(sched, status, tensor);
+        struct ggml_tensor * status_root = ggml_backend_sched_view_root(status);
+        if (status->buffer || status_root->buffer) {
+            int status_backend_id = ggml_backend_sched_backend_from_buffer(sched, status_root, tensor);
             if (status_backend_id == -1) {
-                ggml_backend_buffer_t buffer = status->view_src ? status->view_src->buffer : status->buffer;
+                ggml_backend_buffer_t buffer = status_root->buffer ? status_root->buffer : status->buffer;
                 GGML_ABORT("pre-allocated status tensor (%s) in a buffer (%s) that cannot run the operation (%s)",
                            status->name, ggml_backend_buffer_name(buffer), ggml_op_name(tensor->op));
             }
@@ -1406,8 +1421,8 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
             return status_backend_id;
         }
         int status_backend_id = tensor_backend_id(status);
-        if (status_backend_id == -1 && status->view_src != NULL) {
-            status_backend_id = tensor_backend_id(status->view_src);
+        if (status_backend_id == -1 && status_root != status) {
+            status_backend_id = tensor_backend_id(status_root);
         }
         if (status_backend_id != -1) {
             if (ggml_backend_supports_op(sched->backends[status_backend_id], tensor)) {
@@ -1787,10 +1802,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             continue;
         }
         struct ggml_tensor * status = node->src[1];
+        struct ggml_tensor * status_root = ggml_backend_sched_view_root(status);
         int * cur_backend_id = &tensor_backend_id(node);
         int status_backend_id = tensor_backend_id(status);
-        if (status_backend_id == -1 && status->view_src != NULL) {
-            status_backend_id = tensor_backend_id(status->view_src);
+        if (status_backend_id == -1 && status_root != status) {
+            status_backend_id = tensor_backend_id(status_root);
         }
         if (status_backend_id != -1 &&
             *cur_backend_id != status_backend_id &&
@@ -1820,6 +1836,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         split->n_inputs = 0;
         int cur_backend_id = split->backend_id;
         bool split_has_nodes = false;
+        std::unordered_map<const struct ggml_tensor *, int> mutated_root_version;
+        std::unordered_map<uint64_t, int> copy_version;
         for (; i < graph->n_nodes; i++) {
             struct ggml_tensor * node = graph->nodes[i];
 
@@ -1890,7 +1908,18 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                                    __func__, node->name, ggml_backend_name(sched->backends[cur_backend_id]),
                                    src->name, ggml_backend_name(sched->backends[src_backend_id]));
                     }
-                    // create a copy of the input in the split's backend
+                    // create a copy of the input in the split's backend, or refresh an existing copy
+                    // if the backing tensor was mutated in place by an earlier split (e.g. CHECKED_FINITE)
+                    int root_ver = 0;
+                    if (!mutated_root_version.empty()) {
+                        const struct ggml_tensor * src_root = ggml_backend_sched_view_root_const(src);
+                        auto mv_it = mutated_root_version.find(src_root);
+                        if (mv_it != mutated_root_version.end()) {
+                            root_ver = mv_it->second;
+                        }
+                    }
+                    const uint64_t copy_key = (uint64_t(src_id) << 8) | uint64_t(cur_backend_id);
+                    bool need_split_input = false;
                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];
                         for (int c = 0; c < sched->n_copies; c++) {
@@ -1903,11 +1932,26 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             tensor_id_copy(src_id, cur_backend_id, c) = tensor_copy;
                             SET_CAUSE(tensor_copy, "4.cpy");
                         }
+                        need_split_input = true;
+                    } else if (root_ver > 0) {
+                        int cur_ver = 0;
+                        auto cv_it = copy_version.find(copy_key);
+                        if (cv_it != copy_version.end()) {
+                            cur_ver = cv_it->second;
+                        }
+                        if (cur_ver != root_ver) {
+                            need_split_input = true;
+                        }
+                    }
+                    if (need_split_input) {
                         int n_inputs = split->n_inputs++;
                         if (n_inputs >= split->inputs_capacity) {
                             ggml_backend_sched_split_inputs_grow(split);
                         }
                         split->inputs[n_inputs] = src;
+                        if (root_ver > 0) {
+                            copy_version[copy_key] = root_ver;
+                        }
                     }
                     // inputs of nodes that are not computed (e.g. the unselected branches of ggml_build_forward_select)
                     // stay in the split so that the allocation does not change, but they do not need to be copied
@@ -1916,6 +1960,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     }
                     node->src[j] = tensor_id_copy(src_id, cur_backend_id, sched->cur_copy);
                 }
+            }
+
+            if (node->op == GGML_OP_CHECKED_FINITE && node->src[1] != NULL) {
+                const struct ggml_tensor * status_root = ggml_backend_sched_view_root_const(node->src[1]);
+                mutated_root_version[status_root] += 1;
             }
         }
         split->i_end = graph->n_nodes;
@@ -2356,15 +2405,19 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
 
     // without pipeline parallelism the input copy has a single slot, so it can be written in order on the split backend
-    ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
-    if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+    const struct ggml_tensor * input_root = ggml_backend_sched_view_root_const(input);
+    const bool input_is_output = (input->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                                 (input_root->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
+    ggml_backend_buffer_t input_buf = input_root->buffer ? input_root->buffer : input->buffer;
+    if (!input_is_output &&
+            sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
             ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
         return true;
     }
 
-    if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+    if ((input->flags & GGML_TENSOR_FLAG_INPUT) && !input_is_output) {
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
@@ -2428,7 +2481,7 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
         }
 
         // only results of earlier splits, the copy callback of this split runs later and can write other tensors (e.g. the MoE cache)
-        const struct ggml_tensor * base = input->view_src ? input->view_src : input;
+        const struct ggml_tensor * base = ggml_backend_sched_view_root_const(input);
         if (base->buffer == NULL || ggml_backend_buffer_get_usage(base->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
             continue;
         }
@@ -2438,9 +2491,9 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
         for (int j = 0; j < split->graph.n_nodes && !written; j++) {
             const struct ggml_tensor * node = split->graph.nodes[j];
             written = !ggml_is_view_op(node->op) &&
-                (node == base || node->view_src == base ||
+                (node == base || ggml_backend_sched_view_root_const(node) == base ||
                  (node->op == GGML_OP_CHECKED_FINITE && node->src[1] != NULL &&
-                  (node->src[1] == base || node->src[1]->view_src == base)));
+                  ggml_backend_sched_view_root_const(node->src[1]) == base));
         }
         if (written) {
             continue;

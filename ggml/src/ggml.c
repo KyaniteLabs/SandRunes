@@ -5552,8 +5552,10 @@ struct ggml_tensor * ggml_checked_finite(
     GGML_ASSERT(ggml_nelements(status) == 1);
     GGML_ASSERT(ggml_is_contiguous(a));
 
-    // Prevent graph allocators / fusion passes from freeing, aliasing, or eliding status
-    status->flags |= GGML_TENSOR_FLAG_OUTPUT;
+    // Prevent graph allocators / fusion passes from freeing, aliasing, or eliding status or its backing root
+    for (struct ggml_tensor * t = status; t != NULL; t = t->view_src) {
+        t->flags |= GGML_TENSOR_FLAG_OUTPUT;
+    }
 
     struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
 
