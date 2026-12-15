@@ -26,6 +26,10 @@ float bm_sqrtf(float x) {
     float out = 0.0f;
     __asm__("sqrtss %1, %0" : "=x"(out) : "x"(x));
     return out;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    float out = 0.0f;
+    __asm__("fsqrt %s0, %s1" : "=w"(out) : "w"(x));
+    return out;
 #else
     if (x == 0.0f) {
         return 0.0f;

@@ -141,8 +141,25 @@ def _verify_gpt_copies(img_path: Path, total_sectors: int, esp_end_lba: int) -> 
             raise ImageError("Primary and backup GPT partition entry arrays do not match")
 
 
-def build_esp_image(efi_path: Path, model_path: Path, run_path: Path, out_img: Path) -> dict[str, object]:
+def _efi_boot_filename(arch: str) -> str:
+    if arch == "x86_64":
+        return "BOOTX64.EFI"
+    if arch == "aarch64":
+        return "BOOTAA64.EFI"
+    raise ImageError(f"Unsupported architecture {arch!r} (expected x86_64 or aarch64)")
+
+
+def build_esp_image(
+    efi_path: Path,
+    model_path: Path,
+    run_path: Path,
+    out_img: Path,
+    *,
+    arch: str = "x86_64",
+) -> dict[str, object]:
     _require_tools()
+    efi_name = _efi_boot_filename(arch)
+    efi_esp_path = f"::/EFI/BOOT/{efi_name}"
     _validate_ordinary_input(efi_path, "--efi")
     _validate_ordinary_input(model_path, "--model")
     _validate_ordinary_input(run_path, "--run")
@@ -185,7 +202,7 @@ def build_esp_image(efi_path: Path, model_path: Path, run_path: Path, out_img: P
 
             _run_tool(["mkfs.fat", "-F", "32", "-s", "1", "-n", "SANDRUNE", str(part_img)])
             _run_tool(["mmd", "-i", str(part_img), "::/EFI", "::/EFI/BOOT"], env=mtools_env)
-            _run_tool(["mcopy", "-i", str(part_img), str(efi_path), "::/EFI/BOOT/BOOTX64.EFI"], env=mtools_env)
+            _run_tool(["mcopy", "-i", str(part_img), str(efi_path), efi_esp_path], env=mtools_env)
             _run_tool(["mcopy", "-i", str(part_img), str(model_path), "::/MODEL.GGUF"], env=mtools_env)
             _run_tool(["mcopy", "-i", str(part_img), str(run_path), "::/RUN.BIN"], env=mtools_env)
 
@@ -208,7 +225,7 @@ def build_esp_image(efi_path: Path, model_path: Path, run_path: Path, out_img: P
 
         hashes: dict[str, str] = {}
         for src_p, img_p in (
-            (efi_path, "::/EFI/BOOT/BOOTX64.EFI"),
+            (efi_path, efi_esp_path),
             (model_path, "::/MODEL.GGUF"),
             (run_path, "::/RUN.BIN"),
         ):
@@ -242,11 +259,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--efi", required=True, type=Path)
     ap.add_argument("--model", required=True, type=Path)
     ap.add_argument("--run", required=True, type=Path)
+    ap.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args(argv)
 
     try:
-        info = build_esp_image(args.efi, args.model, args.run, args.out)
+        info = build_esp_image(args.efi, args.model, args.run, args.out, arch=args.arch)
     except ImageError as exc:
         print(f"ERROR: {exc}")
         return 1

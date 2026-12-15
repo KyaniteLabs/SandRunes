@@ -59,3 +59,25 @@ bm_enter:
     cli
     hlt
     jmp .Lhalt
+
+.global bm_ap_load_sys_tables
+/* void bm_ap_load_sys_tables(uint64_t tbl_phys) -- Win64 ABI: tbl_phys in %rcx */
+bm_ap_load_sys_tables:
+    lgdt 64(%rcx)
+    pushq $0x08
+    leaq .Lap_reload_cs(%rip), %rax
+    pushq %rax
+    lretq
+
+.Lap_reload_cs:
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    xorl %eax, %eax
+    movw %ax, %fs
+    movw %ax, %gs
+    movw $0x18, %ax
+    ltr %ax
+    lidt 80(%rcx)
+    ret

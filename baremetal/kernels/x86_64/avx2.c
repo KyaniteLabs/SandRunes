@@ -4,18 +4,35 @@
 #pragma clang fp contract(fast)
 #endif
 
-typedef float v8f32 __attribute__((vector_size(32), aligned(1)));
-typedef int32_t v8i32 __attribute__((vector_size(32), aligned(1)));
-typedef int16_t v16i16 __attribute__((vector_size(32), aligned(1)));
-typedef char v32c __attribute__((vector_size(32), aligned(1)));
-typedef int8_t v32i8 __attribute__((vector_size(32), aligned(1)));
-typedef int8_t v16i8 __attribute__((vector_size(16), aligned(1)));
-typedef uint8_t v16u8 __attribute__((vector_size(16), aligned(1)));
+__extension__ typedef float v8f32 __attribute__((vector_size(32), aligned(1)));
+__extension__ typedef int32_t v8i32 __attribute__((vector_size(32), aligned(1)));
+__extension__ typedef int16_t v16i16 __attribute__((vector_size(32), aligned(1)));
+__extension__ typedef char v32c __attribute__((vector_size(32), aligned(1)));
+__extension__ typedef int8_t v32i8 __attribute__((vector_size(32), aligned(1)));
+__extension__ typedef uint8_t v32u8 __attribute__((vector_size(32), aligned(1)));
+__extension__ typedef int8_t v16i8 __attribute__((vector_size(16), aligned(1)));
+__extension__ typedef uint8_t v16u8 __attribute__((vector_size(16), aligned(1)));
 
 static inline float hsum_v8f32(v8f32 v) {
     float arr[8];
     bm_memcpy(arr, &v, sizeof(arr));
     return ((arr[0] + arr[1]) + (arr[2] + arr[3])) + ((arr[4] + arr[5]) + (arr[6] + arr[7]));
+}
+
+static inline int32_t hsum_v8i32(v8i32 v) {
+    int32_t arr[8];
+    bm_memcpy(arr, &v, sizeof(arr));
+    return ((arr[0] + arr[1]) + (arr[2] + arr[3])) + ((arr[4] + arr[5]) + (arr[6] + arr[7]));
+}
+
+static inline void get_scale_min_k4_avx2(uint32_t j, const uint8_t q[BM_K_SCALE_SIZE], uint8_t * out_d, uint8_t * out_m) {
+    if (j < 4u) {
+        *out_d = (uint8_t)(q[j] & 63u);
+        *out_m = (uint8_t)(q[j + 4u] & 63u);
+    } else {
+        *out_d = (uint8_t)((q[j + 4u] & 0x0Fu) | ((q[j - 4u] >> 6) << 4));
+        *out_m = (uint8_t)((q[j + 4u] >> 4) | ((q[j] >> 6) << 4));
+    }
 }
 
 float bm_dot_f32_avx2(const float * a, const float * b, uint32_t n) {
@@ -130,4 +147,133 @@ float bm_dot_q8_0_q8_0_avx2(const struct bm_block_q8_0 * w, const struct bm_bloc
     float sum = hsum_v8f32(acc);
     __builtin_ia32_vzeroupper();
     return sum;
+}
+
+float bm_dot_q4_K_q8_K_avx2(const struct bm_block_q4_K * w, const struct bm_block_q8_K * x, uint32_t k) {
+    const uint32_t nb = k / BM_QK_K;
+    const v16i16 ones = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    v8f32 acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float sum_min_f = 0.0f;
+
+    for (uint32_t ib = 0; ib < nb; ++ib) {
+        uint8_t sc[8];
+        uint8_t mn[8];
+        for (uint32_t j = 0; j < 8u; ++j) {
+            get_scale_min_k4_avx2(j, w[ib].scales, &sc[j], &mn[j]);
+        }
+
+        int32_t sum_min = 0;
+        for (uint32_t j = 0; j < BM_QK_K / 16u; ++j) {
+            sum_min += (int32_t)x[ib].bsums[j] * (int32_t)mn[j / 2u];
+        }
+
+        v8i32 acc_i = {0, 0, 0, 0, 0, 0, 0, 0};
+        const uint8_t * q4 = w[ib].qs;
+        const int8_t * q8 = x[ib].qs;
+
+        for (uint32_t g = 0; g < 4u; ++g) {
+            v32u8 raw32;
+            v32i8 q8_lo;
+            v32i8 q8_hi;
+            bm_memcpy(&raw32, q4, sizeof(raw32));
+            bm_memcpy(&q8_lo, q8, sizeof(q8_lo));
+            bm_memcpy(&q8_hi, q8 + 32u, sizeof(q8_hi));
+
+            v32u8 lo = raw32 & (uint8_t)0x0Fu;
+            v32u8 hi = raw32 >> (uint8_t)4;
+
+            /* Unsigned 0..15 x signed -127..127 -> max pair sum 3810 << 32767 (no saturation) */
+            v16i16 p_lo = __builtin_ia32_pmaddubsw256((v32c)lo, (v32c)q8_lo);
+            v16i16 p_hi = __builtin_ia32_pmaddubsw256((v32c)hi, (v32c)q8_hi);
+
+            int16_t s0 = (int16_t)sc[g * 2u + 0u];
+            int16_t s1 = (int16_t)sc[g * 2u + 1u];
+            v16i16 vs0 = {s0,s0,s0,s0,s0,s0,s0,s0,s0,s0,s0,s0,s0,s0,s0,s0};
+            v16i16 vs1 = {s1,s1,s1,s1,s1,s1,s1,s1,s1,s1,s1,s1,s1,s1,s1,s1};
+
+            acc_i = acc_i + __builtin_ia32_pmaddwd256(p_lo, vs0);
+            acc_i = acc_i + __builtin_ia32_pmaddwd256(p_hi, vs1);
+
+            q4 += 32u;
+            q8 += 64u;
+        }
+        (void)ones;
+
+        const float d = bm_fp16_to_f32(w[ib].d) * x[ib].d;
+        const float dmin = bm_fp16_to_f32(w[ib].dmin) * x[ib].d;
+        v8f32 vd = {d, d, d, d, d, d, d, d};
+        acc = vd * __builtin_convertvector(acc_i, v8f32) + acc;
+        sum_min_f -= dmin * (float)sum_min;
+    }
+
+    float sum = hsum_v8f32(acc) + sum_min_f;
+    __builtin_ia32_vzeroupper();
+    return sum;
+}
+
+float bm_dot_q6_K_q8_K_avx2(const struct bm_block_q6_K * w, const struct bm_block_q8_K * x, uint32_t k) {
+    const uint32_t nb = k / BM_QK_K;
+    float sumf = 0.0f;
+
+    for (uint32_t ib = 0; ib < nb; ++ib) {
+        const uint8_t * ql = w[ib].ql;
+        const uint8_t * qh = w[ib].qh;
+        const int8_t * sc = w[ib].scales;
+        const int8_t * q8 = x[ib].qs;
+
+        int32_t sc_bsum = 0;
+        for (uint32_t j = 0; j < 16u; ++j) {
+            sc_bsum += (int32_t)sc[j] * (int32_t)x[ib].bsums[j];
+        }
+
+        v8i32 acc_i = {0, 0, 0, 0, 0, 0, 0, 0};
+
+        for (uint32_t half = 0; half < 2u; ++half) {
+            v32u8 ql0, ql1, qhv;
+            v32i8 y0, y1, y2, y3;
+            bm_memcpy(&ql0, ql + 0u, sizeof(ql0));
+            bm_memcpy(&ql1, ql + 32u, sizeof(ql1));
+            bm_memcpy(&qhv, qh, sizeof(qhv));
+            bm_memcpy(&y0, q8 + 0u, sizeof(y0));
+            bm_memcpy(&y1, q8 + 32u, sizeof(y1));
+            bm_memcpy(&y2, q8 + 64u, sizeof(y2));
+            bm_memcpy(&y3, q8 + 96u, sizeof(y3));
+
+            /* Unsigned 6-bit quants in [0..63]; max pair sum 2*63*127=16002 < 32767 */
+            v32u8 u0 = (ql0 & (uint8_t)0x0Fu) | ((qhv & (uint8_t)0x03u) << (uint8_t)4);
+            v32u8 u1 = (ql1 & (uint8_t)0x0Fu) | (((qhv >> (uint8_t)2) & (uint8_t)0x03u) << (uint8_t)4);
+            v32u8 u2 = (ql0 >> (uint8_t)4) | (((qhv >> (uint8_t)4) & (uint8_t)0x03u) << (uint8_t)4);
+            v32u8 u3 = (ql1 >> (uint8_t)4) | (((qhv >> (uint8_t)6) & (uint8_t)0x03u) << (uint8_t)4);
+
+            v16i16 p0 = __builtin_ia32_pmaddubsw256((v32c)u0, (v32c)y0);
+            v16i16 p1 = __builtin_ia32_pmaddubsw256((v32c)u1, (v32c)y1);
+            v16i16 p2 = __builtin_ia32_pmaddubsw256((v32c)u2, (v32c)y2);
+            v16i16 p3 = __builtin_ia32_pmaddubsw256((v32c)u3, (v32c)y3);
+
+            int16_t s0 = sc[0], s1 = sc[1], s2 = sc[2], s3 = sc[3];
+            int16_t s4 = sc[4], s5 = sc[5], s6 = sc[6], s7 = sc[7];
+            v16i16 vs01 = {s0,s0,s0,s0,s0,s0,s0,s0, s1,s1,s1,s1,s1,s1,s1,s1};
+            v16i16 vs23 = {s2,s2,s2,s2,s2,s2,s2,s2, s3,s3,s3,s3,s3,s3,s3,s3};
+            v16i16 vs45 = {s4,s4,s4,s4,s4,s4,s4,s4, s5,s5,s5,s5,s5,s5,s5,s5};
+            v16i16 vs67 = {s6,s6,s6,s6,s6,s6,s6,s6, s7,s7,s7,s7,s7,s7,s7,s7};
+
+            acc_i = acc_i + __builtin_ia32_pmaddwd256(p0, vs01);
+            acc_i = acc_i + __builtin_ia32_pmaddwd256(p1, vs23);
+            acc_i = acc_i + __builtin_ia32_pmaddwd256(p2, vs45);
+            acc_i = acc_i + __builtin_ia32_pmaddwd256(p3, vs67);
+
+            ql += 64u;
+            qh += 32u;
+            sc += 8u;
+            q8 += 128u;
+        }
+
+        /* Exact int32 bias subtraction per block (matches ggml_vec_dot_q6_K_q8_K) */
+        const int32_t block_sum = hsum_v8i32(acc_i) - 32 * sc_bsum;
+        const float d = bm_fp16_to_f32(w[ib].d) * x[ib].d;
+        sumf += d * (float)block_sum;
+    }
+
+    __builtin_ia32_vzeroupper();
+    return sumf;
 }

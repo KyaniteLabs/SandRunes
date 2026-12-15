@@ -171,6 +171,14 @@ static int compute_tensor_bytes(uint32_t dtype, uint32_t n_dims, const uint64_t 
             if ((ne[0] % BM_QK_32) != 0ull) return BM_ERR_SHAPE;
             if (!bm_checked_mul_u64(ne[0] / BM_QK_32, sizeof(struct bm_block_q8_0), &row_bytes)) return BM_ERR_SHAPE;
             break;
+        case BM_TYPE_Q4_K:
+            if ((ne[0] % BM_QK_K) != 0ull) return BM_ERR_SHAPE;
+            if (!bm_checked_mul_u64(ne[0] / BM_QK_K, sizeof(struct bm_block_q4_K), &row_bytes)) return BM_ERR_SHAPE;
+            break;
+        case BM_TYPE_Q6_K:
+            if ((ne[0] % BM_QK_K) != 0ull) return BM_ERR_SHAPE;
+            if (!bm_checked_mul_u64(ne[0] / BM_QK_K, sizeof(struct bm_block_q6_K), &row_bytes)) return BM_ERR_SHAPE;
+            break;
         default:
             return BM_ERR_TYPE;
     }

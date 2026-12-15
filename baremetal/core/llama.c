@@ -47,12 +47,19 @@ static int read_embedding_row(const struct bm_tensor_view * emb, uint32_t token,
         case BM_TYPE_Q8_0: {
             const uint32_t nb = n_embd / BM_QK_32;
             const struct bm_block_q8_0 * row = (const struct bm_block_q8_0 *)(base + (size_t)token * (size_t)nb * sizeof(struct bm_block_q8_0));
-            for (uint32_t ib = 0; ib < nb; ++ib) {
-                const float d = bm_fp16_to_f32(row[ib].d);
-                for (uint32_t j = 0; j < 32u; ++j) {
-                    out[ib * 32u + j] = (float)row[ib].qs[j] * d;
-                }
-            }
+            bm_dequant_q8_0(row, out, n_embd);
+            return BM_OK;
+        }
+        case BM_TYPE_Q4_K: {
+            const uint32_t nb = n_embd / BM_QK_K;
+            const struct bm_block_q4_K * row = (const struct bm_block_q4_K *)(base + (size_t)token * (size_t)nb * sizeof(struct bm_block_q4_K));
+            bm_dequant_q4_K(row, out, n_embd);
+            return BM_OK;
+        }
+        case BM_TYPE_Q6_K: {
+            const uint32_t nb = n_embd / BM_QK_K;
+            const struct bm_block_q6_K * row = (const struct bm_block_q6_K *)(base + (size_t)token * (size_t)nb * sizeof(struct bm_block_q6_K));
+            bm_dequant_q6_K(row, out, n_embd);
             return BM_OK;
         }
         default:
@@ -62,6 +69,10 @@ static int read_embedding_row(const struct bm_tensor_view * emb, uint32_t token,
 
 static inline int needs_q8(const struct bm_tensor_view * w) {
     return w->dtype == BM_TYPE_Q4_0 || w->dtype == BM_TYPE_Q8_0;
+}
+
+static inline int needs_q8_k(const struct bm_tensor_view * w) {
+    return w->dtype == BM_TYPE_Q4_K || w->dtype == BM_TYPE_Q6_K;
 }
 
 static size_t align_up_sz(size_t v, size_t align, int * ok) {
@@ -103,15 +114,17 @@ size_t bm_ctx_scratch_bytes(const struct bm_model * m, uint32_t n_ctx) {
         !bm_checked_mul_sz((size_t)n_ctx, (size_t)(m->n_rot / 2u), &rope_elems)) {
         return 0u;
     }
-    size_t q_bytes = 0, kv_bytes = 0, embd_bytes = 0, ff_bytes = 0, ctx_bytes = 0, rope_bytes = 0, q8_bytes = 0;
+    size_t q_bytes = 0, kv_bytes = 0, embd_bytes = 0, ff_bytes = 0, ctx_bytes = 0, rope_bytes = 0, q8_bytes = 0, q8k_bytes = 0;
     const size_t q8_blocks = (size_t)m->max_cols / BM_QK_32 + 1u;
+    const size_t q8k_blocks = (size_t)m->max_cols / BM_QK_K + 1u;
     if (!bm_checked_mul_sz(q_dim, sizeof(float), &q_bytes) ||
         !bm_checked_mul_sz(kv_dim, sizeof(float), &kv_bytes) ||
         !bm_checked_mul_sz((size_t)m->n_embd, sizeof(float), &embd_bytes) ||
         !bm_checked_mul_sz((size_t)m->n_ff, sizeof(float), &ff_bytes) ||
         !bm_checked_mul_sz((size_t)n_ctx, sizeof(float), &ctx_bytes) ||
         !bm_checked_mul_sz(rope_elems, sizeof(float), &rope_bytes) ||
-        !bm_checked_mul_sz(q8_blocks, sizeof(struct bm_block_q8_0), &q8_bytes)) {
+        !bm_checked_mul_sz(q8_blocks, sizeof(struct bm_block_q8_0), &q8_bytes) ||
+        !bm_checked_mul_sz(q8k_blocks, sizeof(struct bm_block_q8_K), &q8k_bytes)) {
         return 0u;
     }
 
@@ -131,6 +144,7 @@ size_t bm_ctx_scratch_bytes(const struct bm_model * m, uint32_t n_ctx) {
     add_arena_alloc_sz(&total, rope_bytes, 32u, &ok); /* rope_cos */
     add_arena_alloc_sz(&total, rope_bytes, 32u, &ok); /* rope_sin */
     add_arena_alloc_sz(&total, q8_bytes, 32u, &ok);   /* q8_act */
+    add_arena_alloc_sz(&total, q8k_bytes, 32u, &ok);  /* q8_k_act */
     return ok ? total : 0u;
 }
 
@@ -157,6 +171,7 @@ int bm_ctx_init(struct bm_ctx * ctx, const struct bm_model * m, uint32_t n_ctx, 
     const uint32_t half_rot = m->n_rot / 2u;
     const size_t rope_elems = (size_t)n_ctx * (size_t)half_rot;
     const size_t q8_blocks = (size_t)m->max_cols / BM_QK_32 + 1u;
+    const size_t q8k_blocks = (size_t)m->max_cols / BM_QK_K + 1u;
 
     ctx->kv_cache   = (float *)bm_arena_alloc(a, (size_t)kv_floats * sizeof(float), 32);
     ctx->x          = (float *)bm_arena_alloc(a, (size_t)m->n_embd * sizeof(float), 32);
@@ -172,11 +187,12 @@ int bm_ctx_init(struct bm_ctx * ctx, const struct bm_model * m, uint32_t n_ctx, 
     ctx->rope_cos   = (float *)bm_arena_alloc(a, rope_elems * sizeof(float), 32);
     ctx->rope_sin   = (float *)bm_arena_alloc(a, rope_elems * sizeof(float), 32);
     ctx->q8_act     = (struct bm_block_q8_0 *)bm_arena_alloc(a, q8_blocks * sizeof(struct bm_block_q8_0), 32);
+    ctx->q8_k_act   = (struct bm_block_q8_K *)bm_arena_alloc(a, q8k_blocks * sizeof(struct bm_block_q8_K), 32);
 
     if (!ctx->kv_cache || !ctx->x || !ctx->xb || !ctx->xb2 ||
         !ctx->q || !ctx->k || !ctx->v || !ctx->att_out ||
         !ctx->hb || !ctx->hb2 || !ctx->att_scores ||
-        !ctx->rope_cos || !ctx->rope_sin || !ctx->q8_act) {
+        !ctx->rope_cos || !ctx->rope_sin || !ctx->q8_act || !ctx->q8_k_act) {
         return BM_ERR_OOM;
     }
 
@@ -251,9 +267,13 @@ int bm_forward(struct bm_ctx * ctx, uint32_t token, uint32_t pos, float * logits
             (n_embd % BM_QK_32) == 0u) {
             bm_quantize_row_q8_0(ctx->xb, ctx->q8_act, n_embd);
         }
-        bm_gemv_dispatch(&ly->wq, ctx->xb, ctx->q8_act, ctx->q, 0u, q_dim, ctx->use_avx2);
-        bm_gemv_dispatch(&ly->wk, ctx->xb, ctx->q8_act, ctx->k, 0u, kv_dim, ctx->use_avx2);
-        bm_gemv_dispatch(&ly->wv, ctx->xb, ctx->q8_act, ctx->v, 0u, kv_dim, ctx->use_avx2);
+        if ((needs_q8_k(&ly->wq) || needs_q8_k(&ly->wk) || needs_q8_k(&ly->wv)) &&
+            (n_embd % BM_QK_K) == 0u) {
+            bm_quantize_row_q8_K(ctx->xb, ctx->q8_k_act, n_embd);
+        }
+        bm_gemv_dispatch(&ly->wq, ctx->xb, ctx->q8_act, ctx->q8_k_act, ctx->q, 0u, q_dim, ctx->use_avx2);
+        bm_gemv_dispatch(&ly->wk, ctx->xb, ctx->q8_act, ctx->q8_k_act, ctx->k, 0u, kv_dim, ctx->use_avx2);
+        bm_gemv_dispatch(&ly->wv, ctx->xb, ctx->q8_act, ctx->q8_k_act, ctx->v, 0u, kv_dim, ctx->use_avx2);
 
         apply_rope_pair(ctx->q, n_head, head_dim, cos_row, sin_row, m->n_rot);
         apply_rope_pair(ctx->k, n_head_kv, head_dim, cos_row, sin_row, m->n_rot);
@@ -271,8 +291,15 @@ int bm_forward(struct bm_ctx * ctx, uint32_t token, uint32_t pos, float * logits
             for (uint32_t t = 0; t <= pos; ++t) {
                 const float * kt = ctx->kv_cache + (size_t)t * kv_pos_stride
                                  + (size_t)l * kv_layer_stride + (size_t)kvh * head_dim;
+#if defined(__x86_64__) || defined(_M_X64)
                 float s = (ctx->use_avx2 ? bm_dot_f32_avx2(qh, kt, head_dim)
                                          : bm_dot_f32_scalar(qh, kt, head_dim)) * kq_scale;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+                float s = (ctx->use_avx2 ? bm_dot_f32_neon(qh, kt, head_dim)
+                                         : bm_dot_f32_scalar(qh, kt, head_dim)) * kq_scale;
+#else
+                float s = bm_dot_f32_scalar(qh, kt, head_dim) * kq_scale;
+#endif
                 ctx->att_scores[t] = s;
                 if (t == 0u || s > max_s) {
                     max_s = s;
@@ -305,7 +332,10 @@ int bm_forward(struct bm_ctx * ctx, uint32_t token, uint32_t pos, float * logits
         if (needs_q8(&ly->wo) && (q_dim % BM_QK_32) == 0u) {
             bm_quantize_row_q8_0(ctx->att_out, ctx->q8_act, q_dim);
         }
-        bm_gemv_dispatch(&ly->wo, ctx->att_out, ctx->q8_act, ctx->xb2, 0u, n_embd, ctx->use_avx2);
+        if (needs_q8_k(&ly->wo) && (q_dim % BM_QK_K) == 0u) {
+            bm_quantize_row_q8_K(ctx->att_out, ctx->q8_k_act, q_dim);
+        }
+        bm_gemv_dispatch(&ly->wo, ctx->att_out, ctx->q8_act, ctx->q8_k_act, ctx->xb2, 0u, n_embd, ctx->use_avx2);
         for (uint32_t i = 0; i < n_embd; ++i) {
             ctx->x[i] += ctx->xb2[i];
         }
@@ -314,8 +344,11 @@ int bm_forward(struct bm_ctx * ctx, uint32_t token, uint32_t pos, float * logits
         if ((needs_q8(&ly->w_gate) || needs_q8(&ly->w_up)) && (n_embd % BM_QK_32) == 0u) {
             bm_quantize_row_q8_0(ctx->xb, ctx->q8_act, n_embd);
         }
-        bm_gemv_dispatch(&ly->w_gate, ctx->xb, ctx->q8_act, ctx->hb, 0u, n_ff, ctx->use_avx2);
-        bm_gemv_dispatch(&ly->w_up, ctx->xb, ctx->q8_act, ctx->hb2, 0u, n_ff, ctx->use_avx2);
+        if ((needs_q8_k(&ly->w_gate) || needs_q8_k(&ly->w_up)) && (n_embd % BM_QK_K) == 0u) {
+            bm_quantize_row_q8_K(ctx->xb, ctx->q8_k_act, n_embd);
+        }
+        bm_gemv_dispatch(&ly->w_gate, ctx->xb, ctx->q8_act, ctx->q8_k_act, ctx->hb, 0u, n_ff, ctx->use_avx2);
+        bm_gemv_dispatch(&ly->w_up, ctx->xb, ctx->q8_act, ctx->q8_k_act, ctx->hb2, 0u, n_ff, ctx->use_avx2);
 
         for (uint32_t i = 0; i < n_ff; ++i) {
             const float g = ctx->hb[i];
@@ -326,7 +359,10 @@ int bm_forward(struct bm_ctx * ctx, uint32_t token, uint32_t pos, float * logits
         if (needs_q8(&ly->w_down) && (n_ff % BM_QK_32) == 0u) {
             bm_quantize_row_q8_0(ctx->hb, ctx->q8_act, n_ff);
         }
-        bm_gemv_dispatch(&ly->w_down, ctx->hb, ctx->q8_act, ctx->xb2, 0u, n_embd, ctx->use_avx2);
+        if (needs_q8_k(&ly->w_down) && (n_ff % BM_QK_K) == 0u) {
+            bm_quantize_row_q8_K(ctx->hb, ctx->q8_k_act, n_ff);
+        }
+        bm_gemv_dispatch(&ly->w_down, ctx->hb, ctx->q8_act, ctx->q8_k_act, ctx->xb2, 0u, n_embd, ctx->use_avx2);
         for (uint32_t i = 0; i < n_embd; ++i) {
             ctx->x[i] += ctx->xb2[i];
         }
@@ -336,7 +372,10 @@ int bm_forward(struct bm_ctx * ctx, uint32_t token, uint32_t pos, float * logits
     if (needs_q8(&m->output) && (n_embd % BM_QK_32) == 0u) {
         bm_quantize_row_q8_0(ctx->xb, ctx->q8_act, n_embd);
     }
-    bm_gemv_dispatch(&m->output, ctx->xb, ctx->q8_act, logits, 0u, m->n_vocab, ctx->use_avx2);
+    if (needs_q8_k(&m->output) && (n_embd % BM_QK_K) == 0u) {
+        bm_quantize_row_q8_K(ctx->xb, ctx->q8_k_act, n_embd);
+    }
+    bm_gemv_dispatch(&m->output, ctx->xb, ctx->q8_act, ctx->q8_k_act, logits, 0u, m->n_vocab, ctx->use_avx2);
     return BM_OK;
 }
 

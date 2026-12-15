@@ -253,6 +253,161 @@ static int derive_mixed_gguf(const char * in_path, const char * out_path) {
     return 0;
 }
 
+static int derive_kquant_gguf(const char * template_path, const char * out_path, const std::string & quant_name) {
+    enum ggml_type target = GGML_TYPE_Q4_K;
+    uint32_t ftype = LLAMA_FTYPE_MOSTLY_Q4_K_M;
+    if (quant_name == "q8_0") {
+        target = GGML_TYPE_Q8_0;
+        ftype = LLAMA_FTYPE_MOSTLY_Q8_0;
+    } else if (quant_name == "q4_k") {
+        target = GGML_TYPE_Q4_K;
+        ftype = LLAMA_FTYPE_MOSTLY_Q4_K_M;
+    } else if (quant_name == "q6_k") {
+        target = GGML_TYPE_Q6_K;
+        ftype = LLAMA_FTYPE_MOSTLY_Q6_K;
+    } else {
+        std::fprintf(stderr, "ERROR: unsupported --kquant %s (expected q8_0, q4_k, q6_k)\n", quant_name.c_str());
+        return 2;
+    }
+
+    struct ggml_context * in_gctx = nullptr;
+    struct gguf_init_params in_params = { true, &in_gctx };
+    struct gguf_context * in_ctx = gguf_init_from_file(template_path, in_params);
+    if (!in_ctx) {
+        std::fprintf(stderr, "ERROR: failed to open template GGUF %s\n", template_path);
+        if (in_gctx) ggml_free(in_gctx);
+        return 1;
+    }
+
+    const uint32_t n_embd = 256u;
+    const uint32_t n_ff = 256u;
+    const uint32_t n_head = 8u;
+    const uint32_t n_head_kv = 4u;
+    const uint32_t head_dim = n_embd / n_head;
+    const uint32_t kv_dim = n_head_kv * head_dim;
+    const uint32_t n_layer = 2u;
+    const uint32_t n_ctx_train = 256u;
+
+    int64_t tok_key = gguf_find_key(in_ctx, "tokenizer.ggml.tokens");
+    if (tok_key < 0) {
+        std::fprintf(stderr, "ERROR: template GGUF missing tokenizer.ggml.tokens\n");
+        gguf_free(in_ctx);
+        if (in_gctx) ggml_free(in_gctx);
+        return 1;
+    }
+    const uint32_t n_vocab = static_cast<uint32_t>(gguf_get_arr_n(in_ctx, tok_key));
+
+    const size_t total_tensors = 3u + static_cast<size_t>(n_layer) * 9u;
+    struct ggml_init_params gp = {
+        ggml_tensor_overhead() * (total_tensors + 8u),
+        nullptr,
+        true,
+    };
+    struct ggml_context * out_gctx = ggml_init(gp);
+    struct gguf_context * out_ctx = gguf_init_empty();
+    if (!out_gctx || !out_ctx) {
+        if (out_ctx) gguf_free(out_ctx);
+        if (out_gctx) ggml_free(out_gctx);
+        gguf_free(in_ctx);
+        if (in_gctx) ggml_free(in_gctx);
+        return 1;
+    }
+
+    gguf_set_kv(out_ctx, in_ctx);
+    gguf_set_val_str(out_ctx, "general.architecture", "llama");
+    gguf_set_val_u32(out_ctx, "general.alignment", 32u);
+    gguf_set_val_u32(out_ctx, "general.quantization_version", GGML_QNT_VERSION);
+    gguf_set_val_u32(out_ctx, "general.file_type", ftype);
+    gguf_set_val_u32(out_ctx, "llama.vocab_size", n_vocab);
+    gguf_set_val_u32(out_ctx, "llama.context_length", n_ctx_train);
+    gguf_set_val_u32(out_ctx, "llama.embedding_length", n_embd);
+    gguf_set_val_u32(out_ctx, "llama.feed_forward_length", n_ff);
+    gguf_set_val_u32(out_ctx, "llama.attention.head_count", n_head);
+    gguf_set_val_u32(out_ctx, "llama.attention.head_count_kv", n_head_kv);
+    gguf_set_val_u32(out_ctx, "llama.block_count", n_layer);
+    gguf_set_val_u32(out_ctx, "llama.rope.dimension_count", head_dim);
+    gguf_set_val_f32(out_ctx, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_f32(out_ctx, "llama.rope.freq_base", 10000.0f);
+
+    std::vector<std::vector<uint8_t>> bufs;
+    bufs.reserve(total_tensors);
+
+    auto fill_det_f32 = [](std::vector<float> & v, uint32_t seed, float scale) {
+        uint64_t st = 0x9E3779B97F4A7C15ull ^ (static_cast<uint64_t>(seed) * 0xBF58476D1CE4E5B9ull);
+        for (size_t i = 0; i < v.size(); ++i) {
+            st += 0x9E3779B97F4A7C15ull;
+            uint64_t z = st;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+            z = z ^ (z >> 31);
+            float u = static_cast<float>(static_cast<int32_t>(z & 0xFFFFu) - 32768) / 32768.0f;
+            v[i] = u * scale;
+        }
+    };
+
+    uint32_t seed_counter = 1u;
+    auto add_1d_norm = [&](const std::string & name, int64_t n0) {
+        std::vector<float> w(static_cast<size_t>(n0), 1.0f);
+        for (int64_t i = 0; i < n0; ++i) {
+            w[static_cast<size_t>(i)] = 0.85f + 0.30f * std::sin(static_cast<float>(i + seed_counter) * 0.17f);
+        }
+        ++seed_counter;
+        bufs.emplace_back(w.size() * sizeof(float));
+        std::memcpy(bufs.back().data(), w.data(), bufs.back().size());
+        int64_t ne[1] = { n0 };
+        struct ggml_tensor * t = ggml_new_tensor(out_gctx, GGML_TYPE_F32, 1, ne);
+        ggml_set_name(t, name.c_str());
+        t->data = bufs.back().data();
+        gguf_add_tensor(out_ctx, t);
+    };
+
+    auto add_2d_quant = [&](const std::string & name, int64_t ne0, int64_t ne1, enum ggml_type qtype, float scale) {
+        std::vector<float> w(static_cast<size_t>(ne0) * static_cast<size_t>(ne1));
+        fill_det_f32(w, seed_counter++, scale);
+        int64_t ne[2] = { ne0, ne1 };
+        struct ggml_tensor * t = ggml_new_tensor(out_gctx, qtype, 2, ne);
+        ggml_set_name(t, name.c_str());
+        if (qtype == GGML_TYPE_F32) {
+            bufs.emplace_back(w.size() * sizeof(float));
+            std::memcpy(bufs.back().data(), w.data(), bufs.back().size());
+        } else {
+            const size_t row_sz = ggml_row_size(qtype, ne0);
+            bufs.emplace_back(row_sz * static_cast<size_t>(ne1));
+            ggml_quantize_chunk(qtype, w.data(), bufs.back().data(), 0, ne1, ne0, nullptr);
+        }
+        t->data = bufs.back().data();
+        gguf_add_tensor(out_ctx, t);
+    };
+
+    add_2d_quant("token_embd.weight", n_embd, n_vocab, target, 0.35f);
+    add_1d_norm("output_norm.weight", n_embd);
+    add_2d_quant("output.weight", n_embd, n_vocab, target, 0.25f);
+
+    for (uint32_t l = 0; l < n_layer; ++l) {
+        std::string pfx = "blk." + std::to_string(l) + ".";
+        add_1d_norm(pfx + "attn_norm.weight", n_embd);
+        add_2d_quant(pfx + "attn_q.weight", n_embd, n_embd, target, 0.15f);
+        add_2d_quant(pfx + "attn_k.weight", n_embd, kv_dim, target, 0.15f);
+        add_2d_quant(pfx + "attn_v.weight", n_embd, kv_dim, target, 0.15f);
+        add_2d_quant(pfx + "attn_output.weight", n_embd, n_embd, target, 0.15f);
+        add_1d_norm(pfx + "ffn_norm.weight", n_embd);
+        add_2d_quant(pfx + "ffn_gate.weight", n_embd, n_ff, target, 0.15f);
+        add_2d_quant(pfx + "ffn_up.weight", n_embd, n_ff, target, 0.15f);
+        add_2d_quant(pfx + "ffn_down.weight", n_ff, n_embd, target, 0.15f);
+    }
+
+    bool ok = gguf_write_to_file(out_ctx, out_path, false);
+    gguf_free(out_ctx);
+    ggml_free(out_gctx);
+    gguf_free(in_ctx);
+    if (in_gctx) ggml_free(in_gctx);
+    if (!ok) {
+        std::fprintf(stderr, "ERROR: gguf_write_to_file failed for %s\n", out_path);
+        return 1;
+    }
+    return 0;
+}
+
 static void quiet_log(enum ggml_log_level, const char *, void *) {}
 
 static uint32_t argmax_f32(const float * v, uint32_t n) {
@@ -272,6 +427,8 @@ static uint32_t argmax_f32(const float * v, uint32_t n) {
 int main(int argc, char ** argv) {
     std::string model_path;
     std::string derive_mixed_path;
+    std::string derive_kquant_path;
+    std::string kquant_type = "q4_k";
     std::string prompt = "Once";
     std::string run_out;
     std::string ref_out;
@@ -292,6 +449,8 @@ int main(int argc, char ** argv) {
         };
         if (a == "--model") model_path = need("--model");
         else if (a == "--derive-mixed") derive_mixed_path = need("--derive-mixed");
+        else if (a == "--derive-kquant") derive_kquant_path = need("--derive-kquant");
+        else if (a == "--kquant") kquant_type = need("--kquant");
         else if (a == "--prompt") prompt = need("--prompt");
         else if (a == "--run-out") run_out = need("--run-out");
         else if (a == "--ref-out") ref_out = need("--ref-out");
@@ -318,6 +477,12 @@ int main(int argc, char ** argv) {
 
     if (!derive_mixed_path.empty()) {
         int rc = derive_mixed_gguf(model_path.c_str(), derive_mixed_path.c_str());
+        llama_backend_free();
+        return rc;
+    }
+
+    if (!derive_kquant_path.empty()) {
+        int rc = derive_kquant_gguf(model_path.c_str(), derive_kquant_path.c_str(), kquant_type);
         llama_backend_free();
         return rc;
     }

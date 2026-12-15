@@ -10,12 +10,16 @@ extern "C" {
 #define BM_RUN_MAGIC 0x4d425253u /* "SRBM" little-endian */
 #define BM_RUN_VERSION 1u
 #define BM_QK_32 32u
+#define BM_QK_K  256u
+#define BM_K_SCALE_SIZE 12u
 
 enum bm_dtype {
     BM_TYPE_F32  = 0,
     BM_TYPE_F16  = 1,
     BM_TYPE_Q4_0 = 2,
-    BM_TYPE_Q8_0 = 8
+    BM_TYPE_Q8_0 = 8,
+    BM_TYPE_Q4_K = 12,
+    BM_TYPE_Q6_K = 14
 };
 
 struct bm_block_q4_0 {
@@ -28,8 +32,31 @@ struct bm_block_q8_0 {
     int8_t qs[32];
 };
 
+struct bm_block_q4_K {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[BM_K_SCALE_SIZE];
+    uint8_t qs[BM_QK_K / 2u];
+};
+
+struct bm_block_q6_K {
+    uint8_t ql[BM_QK_K / 2u];
+    uint8_t qh[BM_QK_K / 4u];
+    int8_t  scales[BM_QK_K / 16u];
+    uint16_t d;
+};
+
+struct bm_block_q8_K {
+    float   d;
+    int8_t  qs[BM_QK_K];
+    int16_t bsums[BM_QK_K / 16u];
+};
+
 _Static_assert(sizeof(struct bm_block_q4_0) == 18, "q4_0 block size");
 _Static_assert(sizeof(struct bm_block_q8_0) == 34, "q8_0 block size");
+_Static_assert(sizeof(struct bm_block_q4_K) == 144, "q4_K block size");
+_Static_assert(sizeof(struct bm_block_q6_K) == 210, "q6_K block size");
+_Static_assert(sizeof(struct bm_block_q8_K) == 292, "q8_K block size");
 
 struct bm_matrix {
     const void * data;
@@ -110,6 +137,7 @@ struct bm_ctx {
     float * rope_cos;
     float * rope_sin;
     struct bm_block_q8_0 * q8_act;
+    struct bm_block_q8_K * q8_k_act;
 };
 
 int bm_gguf_open(struct bm_span file, struct bm_model * m, struct bm_arena * a);
@@ -149,26 +177,46 @@ int bm_generate(
 float bm_fp16_to_f32(uint16_t h);
 uint16_t bm_f32_to_fp16(float f);
 void bm_quantize_row_q8_0(const float * x, struct bm_block_q8_0 * y, uint32_t k);
+void bm_quantize_row_q8_K(const float * x, struct bm_block_q8_K * y, uint32_t k);
+void bm_dequant_q8_0(const struct bm_block_q8_0 * src, float * dst, uint32_t k);
+void bm_dequant_q4_K(const struct bm_block_q4_K * src, float * dst, uint32_t k);
+void bm_dequant_q6_K(const struct bm_block_q6_K * src, float * dst, uint32_t k);
 
 float bm_dot_f32_scalar(const float * a, const float * b, uint32_t n);
 float bm_dot_f16_scalar(const uint16_t * a, const float * b, uint32_t n);
 float bm_dot_q4_0_q8_0_scalar(const struct bm_block_q4_0 * w, const struct bm_block_q8_0 * x, uint32_t k);
 float bm_dot_q8_0_q8_0_scalar(const struct bm_block_q8_0 * w, const struct bm_block_q8_0 * x, uint32_t k);
+float bm_dot_q4_K_q8_K_scalar(const struct bm_block_q4_K * w, const struct bm_block_q8_K * x, uint32_t k);
+float bm_dot_q6_K_q8_K_scalar(const struct bm_block_q6_K * w, const struct bm_block_q8_K * x, uint32_t k);
 
+#if defined(__x86_64__) || defined(_M_X64)
 float bm_dot_f32_avx2(const float * a, const float * b, uint32_t n);
 float bm_dot_f16_avx2(const uint16_t * a, const float * b, uint32_t n);
 float bm_dot_q4_0_q8_0_avx2(const struct bm_block_q4_0 * w, const struct bm_block_q8_0 * x, uint32_t k);
 float bm_dot_q8_0_q8_0_avx2(const struct bm_block_q8_0 * w, const struct bm_block_q8_0 * x, uint32_t k);
+float bm_dot_q4_K_q8_K_avx2(const struct bm_block_q4_K * w, const struct bm_block_q8_K * x, uint32_t k);
+float bm_dot_q6_K_q8_K_avx2(const struct bm_block_q6_K * w, const struct bm_block_q8_K * x, uint32_t k);
+#endif
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+float bm_dot_f32_neon(const float * a, const float * b, uint32_t n);
+float bm_dot_f16_neon(const uint16_t * a, const float * b, uint32_t n);
+float bm_dot_q4_0_q8_0_neon(const struct bm_block_q4_0 * w, const struct bm_block_q8_0 * x, uint32_t k);
+float bm_dot_q8_0_q8_0_neon(const struct bm_block_q8_0 * w, const struct bm_block_q8_0 * x, uint32_t k);
+float bm_dot_q4_K_q8_K_neon(const struct bm_block_q4_K * w, const struct bm_block_q8_K * x, uint32_t k);
+float bm_dot_q6_K_q8_K_neon(const struct bm_block_q6_K * w, const struct bm_block_q8_K * x, uint32_t k);
+#endif
 
 void bm_gemv(const struct bm_matrix * w, const float * x, float * y, uint32_t lo, uint32_t hi);
 void bm_gemv_dispatch(
     const struct bm_tensor_view * w,
     const float * x,
     const struct bm_block_q8_0 * x_q8,
+    const struct bm_block_q8_K * x_q8_k,
     float * y,
     uint32_t lo,
     uint32_t hi,
-    uint32_t use_avx2);
+    uint32_t use_simd);
 
 #ifdef __cplusplus
 }
