@@ -3175,7 +3175,10 @@ static SyntheticMiniCPM5Weights make_synthetic_minicpm5_weights(const SyntheticM
     return w;
 }
 
-static void write_synthetic_minicpm5_gguf(const std::string & path, const SyntheticMiniCPM5Weights & w) {
+static void write_synthetic_minicpm5_gguf(
+        const std::string & path,
+        const SyntheticMiniCPM5Weights & w,
+        bool tie_embeddings = false) {
     const auto & cfg = w.cfg;
     const llm_arch arch = LLM_ARCH_MINICPM5_MOE;
     auto kv_name = [&](llm_kv key) {
@@ -3256,7 +3259,9 @@ static void write_synthetic_minicpm5_gguf(const std::string & path, const Synthe
 
     add_2d("token_embd.weight",  w.tok_embd,    D, V);
     add_1d("output_norm.weight", w.output_norm, D);
-    add_2d("output.weight",      w.output,      D, V);
+    if (!tie_embeddings) {
+        add_2d("output.weight",  w.output,      D, V);
+    }
 
     for (uint32_t il = 0; il < cfg.n_layer; ++il) {
         const std::string pfx = "blk." + std::to_string(il) + ".";
@@ -4836,6 +4841,72 @@ static void test_patch4_virtual_kv_isolation_lifecycle_and_state_binding(int32_t
             // Disabling inactive/out-of-range slots MUST also be a clean no-op
             llama_set_embeddings_layer_inp(ctx_vslot.get(), inactive_slot, false);
             llama_set_embeddings_layer_inp(ctx_vslot.get(), n_logical + 5u, false);
+        }
+
+        // 8. Tied-embedding GGUF (no output.weight in GGUF) MUST produce bit-identical KLV3
+        //    weight digest and restore full + seq KV state cleanly across CPU <-> Vulkan and
+        //    CPU_REPACK / duplicated tensors_by_name placements!
+        {
+            const std::string tied_gguf_path = tmp.register_path("tiny_kv_tied.gguf").string();
+            write_synthetic_minicpm5_gguf(tied_gguf_path, weights, /* tie_embeddings = */ true);
+
+            llama_model_params mp_cpu = llama_model_default_params();
+            mp_cpu.n_gpu_layers    = 0;
+            mp_cpu.use_extra_bufts = false;
+            ModelPtr tied_cpu_owner(llama_model_load_from_file(tied_gguf_path.c_str(), mp_cpu));
+            llama_model * tied_cpu = tied_cpu_owner.get();
+            CHECK(tied_cpu != nullptr && tied_cpu->is_kloop_v3_active());
+
+            auto ctx_tied_cpu = std::make_unique<llama_context>(*tied_cpu, make_test_ctx_params(256, 16, 16), 0);
+            CHECK(decode_tokens_single_seq(ctx_tied_cpu.get(), { seq_a.begin(), seq_a.begin() + 6 }, 0, 0, false) == 0);
+
+            const size_t tied_st_sz = llama_state_get_size(ctx_tied_cpu.get());
+            CHECK(tied_st_sz > 0);
+            std::vector<uint8_t> tied_st_buf(tied_st_sz);
+            CHECK(llama_state_get_data(ctx_tied_cpu.get(), tied_st_buf.data(), tied_st_buf.size()) == tied_st_sz);
+
+            const size_t tied_seq_sz = llama_state_seq_get_size(ctx_tied_cpu.get(), 0);
+            CHECK(tied_seq_sz > 0);
+            std::vector<uint8_t> tied_seq_buf(tied_seq_sz);
+            CHECK(llama_state_seq_get_data(ctx_tied_cpu.get(), tied_seq_buf.data(), tied_seq_buf.size(), 0) == tied_seq_sz);
+
+            std::vector<float> tied_ref_lg;
+            CHECK(decode_tokens_single_seq(ctx_tied_cpu.get(), { seq_a.begin() + 6, seq_a.end() }, 6, 0, false, &tied_ref_lg, mcfg.n_vocab) == 0);
+
+            // Load on target backend (CPU+extra_bufts when ngl==0; full Vulkan offload when ngl>0,
+            // where tied token_embd.weight is duplicated across host & GPU in tensors_by_name!)
+            llama_model_params mp_dst = llama_model_default_params();
+            mp_dst.n_gpu_layers    = n_gpu_layers;
+            mp_dst.use_extra_bufts = true;
+            ModelPtr tied_dst_owner(llama_model_load_from_file(tied_gguf_path.c_str(), mp_dst));
+            llama_model * tied_dst = tied_dst_owner.get();
+            CHECK(tied_dst != nullptr && tied_dst->is_kloop_v3_active());
+
+            // Digests MUST be bit-identical regardless of backend placement / duplicate tensors_by_name
+            const auto * tied_cpu_m = dynamic_cast<const llama_model_minicpm5_moe *>(tied_cpu);
+            const auto * tied_dst_m = dynamic_cast<const llama_model_minicpm5_moe *>(tied_dst);
+            CHECK(tied_cpu_m != nullptr && tied_dst_m != nullptr);
+            CHECK(tied_cpu_m->loop_v3_model_fp == tied_dst_m->loop_v3_model_fp);
+            const auto d_cpu = tied_cpu->kloop_v3_plan_binding_digest(0, 0, ctx_tied_cpu->get_cparams());
+            const auto d_dst = tied_dst->kloop_v3_plan_binding_digest(0, 0, ctx_tied_cpu->get_cparams());
+            CHECK(d_cpu == d_dst);
+
+            // Full state restore on target backend MUST return full byte count and match logits
+            {
+                auto ctx_dst_full = std::make_unique<llama_context>(*tied_dst, make_test_ctx_params(256, 16, 16), 0);
+                CHECK(llama_state_set_data(ctx_dst_full.get(), tied_st_buf.data(), tied_st_buf.size()) == tied_st_sz);
+                std::vector<float> got_full_lg;
+                CHECK(decode_tokens_single_seq(ctx_dst_full.get(), { seq_a.begin() + 6, seq_a.end() }, 6, 0, false, &got_full_lg, mcfg.n_vocab) == 0);
+                CHECK(max_abs_diff(got_full_lg, tied_ref_lg) < tol);
+            }
+            // Sequence state restore on target backend MUST return full byte count and match logits
+            {
+                auto ctx_dst_seq = std::make_unique<llama_context>(*tied_dst, make_test_ctx_params(256, 16, 16), 0);
+                CHECK(llama_state_seq_set_data(ctx_dst_seq.get(), tied_seq_buf.data(), tied_seq_buf.size(), 0) == tied_seq_sz);
+                std::vector<float> got_seq_lg;
+                CHECK(decode_tokens_single_seq(ctx_dst_seq.get(), { seq_a.begin() + 6, seq_a.end() }, 6, 0, false, &got_seq_lg, mcfg.n_vocab) == 0);
+                CHECK(max_abs_diff(got_seq_lg, tied_ref_lg) < tol);
+            }
         }
     }
 }

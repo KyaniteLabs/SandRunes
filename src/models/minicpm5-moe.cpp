@@ -1320,24 +1320,42 @@ void llama_model_minicpm5_moe::post_load_tensors_data(llama_model_loader & ml) {
         put_u32(static_cast<uint32_t>(v >> 32u));
     };
 
-    static constexpr char kWeightDomain[] = "SANDRUNE_MINICPM5_PHYS_MODEL_WEIGHTS_V3";
+    static constexpr char kWeightDomain[] = "SANDRUNE_MINICPM5_PHYS_MODEL_WEIGHTS_V4";
     hasher.update(reinterpret_cast<const uint8_t *>(kWeightDomain), sizeof(kWeightDomain));
     hasher.update(loop_v3_model_fp.data(), loop_v3_model_fp.size());
 
+    // Collect unique canonical physical tensors sorted lexicographically by name so
+    // backend buffer duplication (e.g., tied token_embd.weight / output.weight split
+    // across host and GPU, or CPU_REPACK copies) never alters the fingerprint.
     struct tensor_entry {
-        std::string         name;
-        const ggml_tensor * tensor;
+        std::string                                     name;
+        const ggml_tensor *                             tensor;
+        const llama_model_loader::llama_tensor_weight * weight;
     };
     std::vector<tensor_entry> entries;
-    entries.reserve(tensors_by_name.size());
-    for (const auto & kv : tensors_by_name) {
-        if (kv.second != nullptr) {
-            entries.push_back({ kv.first, kv.second });
+    if (!ml.weights_map.empty()) {
+        entries.reserve(ml.weights_map.size());
+        for (const auto & kv : ml.weights_map) {
+            if (kv.second.tensor != nullptr) {
+                entries.push_back({ kv.first, kv.second.tensor, &kv.second });
+            }
+        }
+    } else {
+        entries.reserve(tensors_by_name.size());
+        for (const auto & kv : tensors_by_name) {
+            if (kv.second != nullptr) {
+                entries.push_back({ kv.first, kv.second, ml.get_weight(kv.first.c_str()) });
+            }
         }
     }
     std::sort(entries.begin(), entries.end(), [](const tensor_entry & a, const tensor_entry & b) {
         return a.name < b.name;
     });
+    entries.erase(
+        std::unique(entries.begin(), entries.end(), [](const tensor_entry & a, const tensor_entry & b) {
+            return a.name == b.name;
+        }),
+        entries.end());
 
     constexpr size_t kFullHashThreshold = 256u * 1024u;
     constexpr size_t kChunkBytes        = 64u  * 1024u;
@@ -1367,7 +1385,7 @@ void llama_model_minicpm5_moe::post_load_tensors_data(llama_model_loader & ml) {
         // Prefer reading canonical on-disk GGUF bytes via ml.files (works identically across
         // CPU, Vulkan, Metal, CUDA, DirectIO, and repacked extra_bufts where get_tensor is null).
         // Fall back to ggml_backend_tensor_get for user-supplied in-memory models.
-        const auto * w = ml.get_weight(e.name.c_str());
+        const auto * w = e.weight;
         const bool can_read_file =
             (w != nullptr && w->idx < ml.files.size() && ml.files[w->idx] != nullptr);
         ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
