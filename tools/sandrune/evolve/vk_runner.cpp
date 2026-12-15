@@ -1458,6 +1458,7 @@ static ScopedPipeline build_pipeline(
                 for (const auto& s : stats) {
                     uint64_t v = stat_to_u64(s);
                     if (std::strcmp(s.name, "Register Count") == 0 || std::strcmp(s.name, "GPRs") == 0 ||
+                        std::strcmp(s.name, "VGPRs") == 0 ||
                         std::strcmp(s.name, "GRF count") == 0 || std::strcmp(s.name, "Max live registers") == 0) {
                         bp.reg_count = uint32_t(v);
                         bp.has_reg_count = true;
@@ -1466,10 +1467,10 @@ static ScopedPipeline build_pipeline(
                         bp.shmem_bytes = uint32_t(v);
                         bp.has_shmem_bytes = true;
                     } else if (std::strcmp(s.name, "Stack Size") == 0 || std::strcmp(s.name, "Spills") == 0 ||
-                               std::strcmp(s.name, "Scratch Memory Size") == 0) {
+                               std::strcmp(s.name, "Scratch Memory Size") == 0 || std::strcmp(s.name, "Scratch Size") == 0) {
                         bp.stack_bytes = uint32_t(v);
                         bp.has_stack_bytes = true;
-                    } else if (std::strcmp(s.name, "Spill Count") == 0) {
+                    } else if (std::strcmp(s.name, "Spill Count") == 0 || std::strcmp(s.name, "Spilled VGPRs") == 0) {
                         bp.spill_count = uint32_t(v);
                         bp.has_spill_count = true;
                     } else if (std::strcmp(s.name, "Fill Count") == 0) {

@@ -38,8 +38,10 @@ from .bootstrap import (
 )
 from .device_profiles import DeviceProfile, get_device_profile
 from .export_patch import (
+    export_amd_rdna2_patch,
     export_intel_gen9_patch,
     export_turing_patch,
+    get_verified_amd_rdna2_winners,
     get_verified_intel_gen9_winners,
     get_verified_turing_winners,
     patch_sha256,
@@ -1807,6 +1809,8 @@ def _eval_candidate_remote_abba(
     spills: Optional[int] = res.b_spill_count
     if res.b_stack_bytes is not None and res.b_stack_bytes > 0:
         spills = (spills or 0) + max(1, res.b_stack_bytes // 4)
+    elif spills is None and res.b_stack_bytes == 0:
+        spills = 0
     return AbbaMeasurement(
         ok=res.ok,
         baseline_us=a_us,
@@ -1998,6 +2002,19 @@ def export_verified_flywheel_patch(
             arch_p = Path(td) / "archive.json"
             archive.save(arch_p)
             exported_path = export_turing_patch(
+                arch_p, out_patch, min_speedup_pct=min_speedup_pct, require_hardware=require_hardware
+            )
+    elif (
+        profile.is_amd
+        and not profile.coopmat_support
+        and get_verified_amd_rdna2_winners(
+            archive, min_speedup_pct=min_speedup_pct, require_hardware=require_hardware
+        )
+    ):
+        with tempfile.TemporaryDirectory() as td:
+            arch_p = Path(td) / "archive.json"
+            archive.save(arch_p)
+            exported_path = export_amd_rdna2_patch(
                 arch_p, out_patch, min_speedup_pct=min_speedup_pct, require_hardware=require_hardware
             )
     else:

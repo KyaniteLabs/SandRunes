@@ -11,6 +11,7 @@
 #include "mul_mat_vec_base.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;
 
 #if defined(DATA_A_Q2_0) || defined(DATA_A_QUANT_K) || (defined(DATA_A_Q8_0) && defined(Q8_0_SB8))
 #define K_PER_ITER 16
@@ -151,27 +152,46 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     const uint b_qs_idx = tid % (32 / K_PER_ITER);
     uint col = tid * K_PER_ITER;
-    while (num_iters >= 4) {
-        // Manually partially unroll the loop
-        [[unroll]] for (uint k = 0; k < 4; ++k) {
+    if (MMVQ_K_UNROLL == 1u) {
+        while (num_iters > 0u) {
             iter(temp, first_row, num_rows, col, b_qs_idx);
             col += col_stride;
+            num_iters--;
+        }
+    } else if (MMVQ_K_UNROLL == 2u) {
+        while (num_iters >= 2u) {
+            [[unroll]] for (uint k = 0; k < 2; ++k) {
+                iter(temp, first_row, num_rows, col, b_qs_idx);
+                col += col_stride;
+            }
+            num_iters -= 2u;
+        }
+        if (num_iters > 0u) {
+            iter(temp, first_row, num_rows, col, b_qs_idx);
+        }
+    } else {
+        while (num_iters >= 4) {
+            // Manually partially unroll the loop
+            [[unroll]] for (uint k = 0; k < 4; ++k) {
+                iter(temp, first_row, num_rows, col, b_qs_idx);
+                col += col_stride;
+            }
+
+            num_iters -= 4;
         }
 
-        num_iters -= 4;
-    }
+        if (num_iters >= 2) {
+            // Manually partially unroll the loop
+            iter(temp, first_row, num_rows, col, b_qs_idx);
+            col += col_stride;
+            iter(temp, first_row, num_rows, col, b_qs_idx);
+            col += col_stride;
+            num_iters -= 2;
+        }
 
-    if (num_iters >= 2) {
-        // Manually partially unroll the loop
-        iter(temp, first_row, num_rows, col, b_qs_idx);
-        col += col_stride;
-        iter(temp, first_row, num_rows, col, b_qs_idx);
-        col += col_stride;
-        num_iters -= 2;
-    }
-
-    if (num_iters > 0) {
-        iter(temp, first_row, num_rows, col, b_qs_idx);
+        if (num_iters > 0) {
+            iter(temp, first_row, num_rows, col, b_qs_idx);
+        }
     }
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);

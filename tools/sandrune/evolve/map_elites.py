@@ -458,6 +458,26 @@ def run_static_prefilter_sweep(
     }
 
 
+def _is_zero_spill_feasible(res: EvalResult, *, require_reg_count: bool = True) -> bool:
+    """Fail-closed hardware zero-spill feasibility across Vulkan drivers.
+
+    NVIDIA proprietary reports Stack Size (stack_bytes == 0) with spill_count == None,
+    while Honeykrisp and RADV ACO report both stack_bytes and spill_count. Require at
+    least one explicit zero counter and reject any positive spill/stack counter.
+    """
+    if not (res.ok and res.parity_ok and res.nan_inf == 0):
+        return False
+    if require_reg_count and (res.reg_count is None or res.reg_count <= 0):
+        return False
+    if res.stack_bytes is not None and res.stack_bytes > 0:
+        return False
+    if res.spill_count is not None and res.spill_count > 0:
+        return False
+    return (res.stack_bytes == 0 and res.spill_count in (None, 0)) or (
+        res.spill_count == 0 and res.stack_bytes in (None, 0)
+    )
+
+
 def run_evolution_campaign(
     archive: ConstrainedMapElitesArchive,
     profile: DeviceProfile,
@@ -531,15 +551,7 @@ def run_evolution_campaign(
                     surrogate.fit()
                 except (OSError, ValueError):
                     pass
-        feasible = (
-            res.ok
-            and res.parity_ok
-            and res.nan_inf == 0
-            and res.reg_count is not None
-            and res.reg_count > 0
-            and res.stack_bytes == 0
-            and res.spill_count == 0
-        )
+        feasible = _is_zero_spill_feasible(res, require_reg_count=True)
         # Real SM occupancy from measured register count!
         from .device_profiles import compute_occupancy
 
@@ -664,13 +676,7 @@ def run_evolution_campaign(
         rnd_best_g: KernelGenome = base_g
         rnd_best_res: EvalResult = base_eval_res
         rnd_best_em = base_ver.emitted
-        rnd_best_feas = (
-            base_eval_res.ok
-            and base_eval_res.parity_ok
-            and base_eval_res.nan_inf == 0
-            and base_eval_res.stack_bytes == 0
-            and base_eval_res.spill_count == 0
-        )
+        rnd_best_feas = _is_zero_spill_feasible(base_eval_res, require_reg_count=False)
 
         # Equal budget: baseline (symmetric, eligible!) + (budget - 1) random valid SPIR-V candidates
         rnd_evals += 1
@@ -696,15 +702,7 @@ def run_evolution_campaign(
                 warmup=2, iters=iters, rounds=rounds, seed=seed, profile=profile,
             )
             rnd_evals += 1
-            r_feas = (
-                rres.ok
-                and rres.parity_ok
-                and rres.nan_inf == 0
-                and rres.reg_count is not None
-                and rres.reg_count > 0
-                and rres.stack_bytes == 0
-                and rres.spill_count == 0
-            )
+            r_feas = _is_zero_spill_feasible(rres, require_reg_count=True)
             if r_feas and ((not rnd_best_feas) or rres.gflops > rnd_best_res.gflops):
                 rnd_best_g = rg
                 rnd_best_res = rres
