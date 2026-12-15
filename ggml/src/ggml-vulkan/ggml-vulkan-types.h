@@ -1211,6 +1211,17 @@ struct vk_device_struct {
     vk_pipeline pipeline_top_k_rows_grouped_i32;
     vk_pipeline pipeline_top_k_rows_grouped_f16;
     vk_pipeline pipeline_top_k_rows_grouped_f32;
+    vk_pipeline pipeline_qsa_compact_indices;
+    vk_pipeline pipeline_qsa_compact_mask;
+    vk_pipeline pipeline_qsa_pool_mean_q4_0;
+    vk_pipeline pipeline_qsa_pool_mean_q8_0;
+    vk_pipeline pipeline_qsa_pool_mean_f16;
+    vk_pipeline pipeline_qsa_decode_scan_q4_0;
+    vk_pipeline pipeline_qsa_decode_scan_q8_0;
+    vk_pipeline pipeline_qsa_decode_scan_f16;
+    vk_pipeline pipeline_qsa_decode_scan_shape_q4_0;
+    vk_pipeline pipeline_qsa_decode_scan_shape_q8_0;
+    vk_pipeline pipeline_qsa_decode_scan_shape_f16;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;

@@ -1,4 +1,5 @@
 #include "ggml-vulkan-common.h"
+#include "ggml-qsa.h"
 #include <fstream>
 #include <filesystem>
 #if defined(_WIN32)
@@ -6439,6 +6440,29 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_top_k_rows_grouped_f16, "top_k_rows_grouped_f16", top_k_rows_grouped_f16_len, top_k_rows_grouped_f16_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {top_k_rows_wg}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_top_k_rows_grouped_f32, "top_k_rows_grouped_f32", top_k_rows_grouped_f32_len, top_k_rows_grouped_f32_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {top_k_rows_wg}, 1);
 
+    ggml_vk_create_pipeline(device, device->pipeline_qsa_compact_indices, "qsa_compact_indices", qsa_compact_indices_len, qsa_compact_indices_data, "main", 2, sizeof(vk_op_qsa_compact_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_qsa_compact_mask,    "qsa_compact_mask",    qsa_compact_mask_len,    qsa_compact_mask_data,    "main", 2, sizeof(vk_op_qsa_compact_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_qsa_pool_mean_q4_0,  "qsa_pool_mean_q4_0",  qsa_pool_mean_q4_0_len,  qsa_pool_mean_q4_0_data,  "main", 3, sizeof(vk_op_qsa_pool_mean_push_constants), {128, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_qsa_pool_mean_q8_0,  "qsa_pool_mean_q8_0",  qsa_pool_mean_q8_0_len,  qsa_pool_mean_q8_0_data,  "main", 3, sizeof(vk_op_qsa_pool_mean_push_constants), {128, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_qsa_pool_mean_f16,   "qsa_pool_mean_f16",   qsa_pool_mean_f16_len,   qsa_pool_mean_f16_data,   "main", 3, sizeof(vk_op_qsa_pool_mean_push_constants), {128, 1, 1}, {}, 1);
+
+    const bool qsa_sg = device->subgroup_clustered && device->subgroup_size >= 4;
+    if (qsa_sg) {
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q4_0,       "qsa_decode_scan_q4_0_sg",       qsa_decode_scan_q4_0_sg_len,       qsa_decode_scan_q4_0_sg_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q8_0,       "qsa_decode_scan_q8_0_sg",       qsa_decode_scan_q8_0_sg_len,       qsa_decode_scan_q8_0_sg_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_f16,        "qsa_decode_scan_f16_sg",        qsa_decode_scan_f16_sg_len,        qsa_decode_scan_f16_sg_data,        "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q4_0, "qsa_decode_scan_shape_q4_0_sg", qsa_decode_scan_shape_q4_0_sg_len, qsa_decode_scan_shape_q4_0_sg_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q8_0, "qsa_decode_scan_shape_q8_0_sg", qsa_decode_scan_shape_q8_0_sg_len, qsa_decode_scan_shape_q8_0_sg_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_f16,  "qsa_decode_scan_shape_f16_sg",  qsa_decode_scan_shape_f16_sg_len,  qsa_decode_scan_shape_f16_sg_data,  "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
+    } else {
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q4_0,       "qsa_decode_scan_q4_0",       qsa_decode_scan_q4_0_len,       qsa_decode_scan_q4_0_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q8_0,       "qsa_decode_scan_q8_0",       qsa_decode_scan_q8_0_len,       qsa_decode_scan_q8_0_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_f16,        "qsa_decode_scan_f16",        qsa_decode_scan_f16_len,        qsa_decode_scan_f16_data,        "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q4_0, "qsa_decode_scan_shape_q4_0", qsa_decode_scan_shape_q4_0_len, qsa_decode_scan_shape_q4_0_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q8_0, "qsa_decode_scan_shape_q8_0", qsa_decode_scan_shape_q8_0_len, qsa_decode_scan_shape_q8_0_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_f16,  "qsa_decode_scan_shape_f16",  qsa_decode_scan_shape_f16_len,  qsa_decode_scan_shape_f16_data,  "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
+    }
+
     for (auto &s : device->pipeline_solve_tri_f32) {
         const vk_solve_tri_pipeline_state &state = s.first;
 
@@ -11707,6 +11731,103 @@ void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { k_buf, s_buf, b_buf, e_buf, d_buf }, pc,
             { (uint32_t) dst->ne[1], (uint32_t) dst->ne[2], (uint32_t) dst->ne[3] });
     }
+}
+
+void ggml_vk_qsa_compact_expand(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, bool is_mask) {
+    const ggml_tensor * desc = dst->src[0];
+    vk_pipeline pipeline = is_mask ? ctx->device->pipeline_qsa_compact_mask : ctx->device->pipeline_qsa_compact_indices;
+    ggml_vk_request_pipeline(ctx, subctx, pipeline);
+
+    const vk_subbuffer desc_buf = ggml_vk_tensor_subbuffer(ctx, desc, true);
+    const vk_subbuffer dst_buf  = ggml_vk_tensor_subbuffer(ctx, dst,  true);
+
+    const uint32_t pools  = is_mask ? (uint32_t) dst->ne[0] : (uint32_t) (dst->ne[0] / qsa_members_and_rep);
+    const uint32_t tokens = is_mask ? (uint32_t) dst->ne[1] : 1u;
+    const uint32_t total  = is_mask ? (pools * tokens) : pools;
+
+    vk_op_qsa_compact_push_constants pc = {
+        pools,
+        tokens,
+        (uint32_t) (get_misalign_bytes(ctx, desc) / sizeof(int32_t)),
+        (uint32_t) (get_misalign_bytes(ctx, dst) / (is_mask ? sizeof(uint16_t) : sizeof(int32_t))),
+        0xFC00u,
+    };
+    const uint32_t wg = (total + 255u) / 256u;
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { desc_buf, dst_buf }, pc, { wg, 1u, 1u });
+}
+
+void ggml_vk_qsa_pool_mean(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * raw = dst->src[0];
+    const ggml_tensor * ids = dst->src[1];
+    vk_pipeline pipeline = nullptr;
+    if      (raw->type == GGML_TYPE_Q4_0) pipeline = ctx->device->pipeline_qsa_pool_mean_q4_0;
+    else if (raw->type == GGML_TYPE_Q8_0) pipeline = ctx->device->pipeline_qsa_pool_mean_q8_0;
+    else                                  pipeline = ctx->device->pipeline_qsa_pool_mean_f16;
+    ggml_vk_request_pipeline(ctx, subctx, pipeline);
+
+    const vk_subbuffer raw_buf = ggml_vk_tensor_subbuffer(ctx, raw, true);
+    const vk_subbuffer ids_buf = ggml_vk_tensor_subbuffer(ctx, ids, true);
+    const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    const size_t k_mis = get_misalign_bytes(ctx, raw);
+    GGML_ASSERT((k_mis & 1u) == 0 && (raw->nb[1] & 1u) == 0);
+
+    vk_op_qsa_pool_mean_push_constants pc = {
+        (uint32_t) dst->ne[1],
+        (uint32_t) (raw->nb[1] / 2u),
+        (uint32_t) (k_mis / 2u),
+        (uint32_t) (get_misalign_bytes(ctx, ids) / sizeof(int32_t)),
+        (uint32_t) (get_misalign_bytes(ctx, dst) / sizeof(float)),
+    };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { raw_buf, ids_buf, dst_buf }, pc, { (uint32_t) dst->ne[1], 1u, 1u });
+}
+
+void ggml_vk_qsa_decode_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, bool by_desc) {
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2];
+    const ggml_tensor * m = dst->src[3]; // mask (F16) or desc (I32)
+    const ggml_tensor * ids = by_desc ? m : dst->src[4];
+
+    vk_pipeline pipeline = nullptr;
+    if (by_desc) {
+        if      (k->type == GGML_TYPE_Q4_0) pipeline = ctx->device->pipeline_qsa_decode_scan_shape_q4_0;
+        else if (k->type == GGML_TYPE_Q8_0) pipeline = ctx->device->pipeline_qsa_decode_scan_shape_q8_0;
+        else                                pipeline = ctx->device->pipeline_qsa_decode_scan_shape_f16;
+    } else {
+        if      (k->type == GGML_TYPE_Q4_0) pipeline = ctx->device->pipeline_qsa_decode_scan_q4_0;
+        else if (k->type == GGML_TYPE_Q8_0) pipeline = ctx->device->pipeline_qsa_decode_scan_q8_0;
+        else                                pipeline = ctx->device->pipeline_qsa_decode_scan_f16;
+    }
+    ggml_vk_request_pipeline(ctx, subctx, pipeline);
+
+    const vk_subbuffer q_buf   = ggml_vk_tensor_subbuffer(ctx, q,   true);
+    const vk_subbuffer k_buf   = ggml_vk_tensor_subbuffer(ctx, k,   true);
+    const vk_subbuffer w_buf   = ggml_vk_tensor_subbuffer(ctx, w,   true);
+    const vk_subbuffer m_buf   = ggml_vk_tensor_subbuffer(ctx, m,   true);
+    const vk_subbuffer ids_buf = ggml_vk_tensor_subbuffer(ctx, ids, true);
+    const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    const size_t k_mis = get_misalign_bytes(ctx, k);
+    GGML_ASSERT((k_mis & 1u) == 0 && (k->nb[1] & 1u) == 0);
+
+    const uint32_t pools = (uint32_t) dst->ne[0];
+    vk_op_qsa_decode_scan_push_constants pc = {
+        pools,
+        (uint32_t) dst->ne[1],
+        (uint32_t) k->ne[1],
+        (uint32_t) (k->nb[1] / 2u),
+        (uint32_t) (q->nb[1] / sizeof(float)),
+        (uint32_t) (q->nb[2] / sizeof(float)),
+        (uint32_t) (get_misalign_bytes(ctx, q) / sizeof(float)),
+        (uint32_t) (k_mis / 2u),
+        (uint32_t) (get_misalign_bytes(ctx, w) / sizeof(float)),
+        (uint32_t) (get_misalign_bytes(ctx, m) / (by_desc ? sizeof(int32_t) : sizeof(uint16_t))),
+        (uint32_t) (by_desc ? 0u : (get_misalign_bytes(ctx, ids) / sizeof(int32_t))),
+        (uint32_t) (get_misalign_bytes(ctx, dst) / sizeof(float)),
+    };
+    const uint32_t wg = (pools + 15u) / 16u;
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { q_buf, k_buf, w_buf, m_buf, ids_buf, dst_buf }, pc, { wg, 1u, 1u });
 }
 
 static int ggml_vk_fused_mmv_layout(ggml_type type, vk_soa_layout soa) {
@@ -18702,6 +18823,26 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                 ggml_vk_top_k_rows(ctx, compute_ctx, node);
                 break;
             }
+            if (op_id && strcmp(op_id, qsa_compact_index_op) == 0) {
+                ggml_vk_qsa_compact_expand(ctx, compute_ctx, node, false);
+                break;
+            }
+            if (op_id && strcmp(op_id, qsa_compact_mask_op) == 0) {
+                ggml_vk_qsa_compact_expand(ctx, compute_ctx, node, true);
+                break;
+            }
+            if (op_id && strcmp(op_id, qsa_pool_mean_op) == 0) {
+                ggml_vk_qsa_pool_mean(ctx, compute_ctx, node);
+                break;
+            }
+            if (op_id && strcmp(op_id, qsa_decode_scan_op) == 0) {
+                ggml_vk_qsa_decode_scan(ctx, compute_ctx, node, false);
+                break;
+            }
+            if (op_id && strcmp(op_id, qsa_decode_scan_shape_op) == 0) {
+                ggml_vk_qsa_decode_scan(ctx, compute_ctx, node, true);
+                break;
+            }
             return false;
         }
 
@@ -23780,7 +23921,25 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_CUSTOM:
             {
                 const char * op_id = ggml_internal_op_id(op);
-                if (!op_id || strcmp(op_id, "ggml_internal_top_k_rows") != 0) {
+                if (!op_id) {
+                    return false;
+                }
+                if (strcmp(op_id, qsa_compact_index_op) == 0) {
+                    return qsa_graph_indices_supported(op);
+                }
+                if (strcmp(op_id, qsa_compact_mask_op) == 0) {
+                    return qsa_graph_mask_supported(op);
+                }
+                if (strcmp(op_id, qsa_pool_mean_op) == 0) {
+                    return qsa_pool_mean_supported_common(op);
+                }
+                if (strcmp(op_id, qsa_decode_scan_op) == 0) {
+                    return qsa_decode_scan_supported_common(op);
+                }
+                if (strcmp(op_id, qsa_decode_scan_shape_op) == 0) {
+                    return qsa_decode_scan_shape_supported_common(op);
+                }
+                if (strcmp(op_id, "ggml_internal_top_k_rows") != 0) {
                     return false;
                 }
                 const ggml_tensor * top_k  = op->src[0];

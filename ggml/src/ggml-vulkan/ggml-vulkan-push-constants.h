@@ -330,6 +330,40 @@ struct vk_op_top_k_rows_push_constants {
 };
 static_assert(sizeof(vk_op_top_k_rows_push_constants) <= 128, "top_k_rows push constants exceed 128B Vulkan limit");
 
+struct vk_op_qsa_compact_push_constants {
+    uint32_t pools;
+    uint32_t tokens;
+    uint32_t desc_off;
+    uint32_t dst_off;
+    uint32_t ninf_bits;
+};
+static_assert(sizeof(vk_op_qsa_compact_push_constants) <= 128, "qsa_compact push constants exceed 128B Vulkan limit");
+
+struct vk_op_qsa_pool_mean_push_constants {
+    uint32_t n_pools;
+    uint32_t k_row_stride;
+    uint32_t k_off;
+    uint32_t ids_off;
+    uint32_t dst_off;
+};
+static_assert(sizeof(vk_op_qsa_pool_mean_push_constants) <= 128, "qsa_pool_mean push constants exceed 128B Vulkan limit");
+
+struct vk_op_qsa_decode_scan_push_constants {
+    uint32_t pools;
+    uint32_t n_tokens;
+    uint32_t k_cells;
+    uint32_t k_row_stride;
+    uint32_t q_head_stride;
+    uint32_t q_tok_stride;
+    uint32_t q_off;
+    uint32_t k_off;
+    uint32_t w_off;
+    uint32_t m_off;
+    uint32_t ids_off;
+    uint32_t dst_off;
+};
+static_assert(sizeof(vk_op_qsa_decode_scan_push_constants) <= 128, "qsa_decode_scan push constants exceed 128B Vulkan limit");
+
 struct vk_op_group_experts_small_push_constants {
     uint32_t nei0;
     uint32_t nei1;

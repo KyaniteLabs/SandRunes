@@ -1,0 +1,193 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#if USE_SUBGROUP_CLUSTERED
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_clustered : enable
+#endif
+
+// Fused QSA decode scan over quantized pooled keys (width = 128, n_heads = 4, n_tokens in 1..4).
+// Uses 16-bit storage addressing (k_row_stride & k_off in uint16 units = bytes / 2)
+// so any 2-byte aligned view offset (such as pooled keys at +72 B) works safely on every GPU.
+// Eliminates materializing [128, n_pool] F32 via GET_ROWS before LIGHTNING_INDEXER:
+//   Q4_0 reads 72 B/pool once across all 4 heads & 1..4 queries (13.5x less memory traffic).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint pools;
+    uint n_tokens;
+    uint k_cells;
+    uint k_row_stride;  // in uint16 units (bytes / 2)
+    uint q_head_stride; // in floats
+    uint q_tok_stride;  // in floats
+    uint q_off;         // in floats
+    uint k_off;         // in uint16 units (bytes / 2)
+    uint w_off;         // in floats
+    uint m_off;         // MaskBuf (uint16 elems) or DescBuf (int32 elems)
+    uint ids_off;       // IdsBuf (int32 elems), unused when BY_DESC == 1
+    uint dst_off;       // in floats
+};
+
+layout(binding = 0, std430) readonly buffer QBuf { float    data_q[]; };
+layout(binding = 1, std430) readonly buffer KBuf { uint16_t data_k[]; };
+layout(binding = 2, std430) readonly buffer WBuf { float    data_w[]; };
+#if BY_DESC
+layout(binding = 3, std430) readonly buffer DescBuf { int      data_desc[]; };
+#else
+layout(binding = 3, std430) readonly buffer MaskBuf { uint16_t data_m[];    };
+#endif
+layout(binding = 4, std430) readonly  buffer IdsBuf { int   data_ids[]; };
+layout(binding = 5, std430) writeonly buffer DstBuf { float data_dst[]; };
+
+#if !USE_SUBGROUP_CLUSTERED
+shared float sh_dot[64];
+#endif
+
+float reduce4(float v, uint tid) {
+#if USE_SUBGROUP_CLUSTERED
+    return subgroupClusteredAdd(v, 4u);
+#else
+    sh_dot[tid] = v;
+    barrier();
+    const uint base = tid & ~3u;
+    const float sum = (sh_dot[base + 0u] + sh_dot[base + 1u]) + (sh_dot[base + 2u] + sh_dot[base + 3u]);
+    barrier();
+    return sum;
+#endif
+}
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint lane = tid & 3u;
+    const uint p    = gl_WorkGroupID.x * 16u + (tid >> 2u);
+    const bool in_range = p < pools;
+
+    bool visible = in_range;
+#if BY_DESC
+    if (in_range) {
+        visible = false;
+        for (uint t = 0u; t < n_tokens; ++t) {
+            if (p < uint(data_desc[m_off + 135u + t])) {
+                visible = true;
+            }
+        }
+    }
+#endif
+
+#if BY_DESC
+    if (in_range && !visible && lane == 0u) {
+        const float ninf = uintBitsToFloat(0xFF800000u);
+        for (uint t = 0u; t < n_tokens; ++t) {
+            data_dst[dst_off + t * pools + p] = ninf;
+        }
+    }
+#if USE_SUBGROUP_CLUSTERED
+    if (!visible) {
+        return;
+    }
+#endif
+#elif USE_SUBGROUP_CLUSTERED
+    if (!in_range) {
+        return;
+    }
+#endif
+
+    uint cell = 0u;
+    if (visible) {
+#if BY_DESC
+        cell = p;
+#else
+        const int c = data_ids[ids_off + p];
+        cell = (c >= 0 && uint(c) < k_cells) ? uint(c) : 0u;
+#endif
+    }
+
+    // Load this lane's 32-element block of K[cell] once into registers.
+#if defined(DATA_A_Q4_0)
+    float d_k = 0.0;
+    uint16_t qs_k[8];
+    if (visible) {
+        const uint blk = k_off + cell * k_row_stride + lane * 9u;
+        d_k = unpackHalf2x16(uint(data_k[blk])).x;
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            qs_k[j] = data_k[blk + 1u + j];
+        }
+    }
+#elif defined(DATA_A_Q8_0)
+    float d_k = 0.0;
+    uint16_t qs_k[16];
+    if (visible) {
+        const uint blk = k_off + cell * k_row_stride + lane * 17u;
+        d_k = unpackHalf2x16(uint(data_k[blk])).x;
+        [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+            qs_k[j] = data_k[blk + 1u + j];
+        }
+    }
+#elif defined(DATA_A_F16)
+    float kv[32];
+    if (visible) {
+        const uint base_k = k_off + cell * k_row_stride + lane * 32u;
+        [[unroll]] for (uint j = 0u; j < 32u; ++j) {
+            kv[j] = unpackHalf2x16(uint(data_k[base_k + j])).x;
+        }
+    }
+#endif
+
+    for (uint t = 0u; t < n_tokens; ++t) {
+        float score = 0.0;
+        [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+            float dot_blk = 0.0;
+            if (visible) {
+                const uint q_base = q_off + t * q_tok_stride + h * q_head_stride + lane * 32u;
+#if defined(DATA_A_Q4_0)
+                float acc = 0.0;
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                    const uint w = uint(qs_k[j]);
+                    const float q_lo0 = data_q[q_base + 2u * j];
+                    const float q_lo1 = data_q[q_base + 2u * j + 1u];
+                    const float q_hi0 = data_q[q_base + 16u + 2u * j];
+                    const float q_hi1 = data_q[q_base + 16u + 2u * j + 1u];
+                    acc = fma(q_lo0, float(int(w & 0xFu) - 8), acc);
+                    acc = fma(q_lo1, float(int((w >> 8u) & 0xFu) - 8), acc);
+                    acc = fma(q_hi0, float(int((w >> 4u) & 0xFu) - 8), acc);
+                    acc = fma(q_hi1, float(int((w >> 12u) & 0xFu) - 8), acc);
+                }
+                dot_blk = acc * d_k;
+#elif defined(DATA_A_Q8_0)
+                float acc = 0.0;
+                [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                    const uint w = uint(qs_k[j]);
+                    const int s0 = (int(w & 0xFFu) << 24) >> 24;
+                    const int s1 = (int(w >> 8u) << 24) >> 24;
+                    acc = fma(data_q[q_base + 2u * j],      float(s0), acc);
+                    acc = fma(data_q[q_base + 2u * j + 1u], float(s1), acc);
+                }
+                dot_blk = acc * d_k;
+#elif defined(DATA_A_F16)
+                float acc = 0.0;
+                [[unroll]] for (uint j = 0u; j < 32u; ++j) {
+                    acc = fma(data_q[q_base + j], kv[j], acc);
+                }
+                dot_blk = acc;
+#endif
+            }
+
+            const float sum = reduce4(dot_blk, tid);
+            if (visible && lane == 0u) {
+                score += max(sum, 0.0) * data_w[w_off + 4u * t + h];
+            }
+        }
+
+        if (visible && lane == 0u) {
+#if BY_DESC
+            const float m_val = (p < uint(data_desc[m_off + 135u + t])) ? 0.0 : uintBitsToFloat(0xFF800000u);
+#else
+            const float m_val = unpackHalf2x16(uint(data_m[m_off + t * pools + p])).x;
+#endif
+            data_dst[dst_off + t * pools + p] = score + m_val;
+        }
+    }
+}

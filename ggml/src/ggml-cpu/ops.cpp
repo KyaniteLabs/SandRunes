@@ -5,6 +5,7 @@
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "ggml.h"
+#include "ggml-qsa.h"
 #include "unary-ops.h"
 #include "vec.h"
 
@@ -12439,14 +12440,209 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+static void ggml_qsa_dequant_row_128(const ggml_tensor * k, int64_t row, float out[128]) {
+    const uint8_t * ptr = (const uint8_t *) k->data + (size_t) row * k->nb[1];
+    if (k->type == GGML_TYPE_Q4_0) {
+        const auto * blks = (const block_q4_0 *) ptr;
+        for (int b = 0; b < 4; ++b) {
+            const float d = GGML_CPU_FP16_TO_FP32(blks[b].d);
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t v = blks[b].qs[j];
+                out[b * 32 + j]      = float(int(v & 0x0Fu) - 8) * d;
+                out[b * 32 + j + 16] = float(int(v >> 4u)   - 8) * d;
+            }
+        }
+    } else if (k->type == GGML_TYPE_Q8_0) {
+        const auto * blks = (const block_q8_0 *) ptr;
+        for (int b = 0; b < 4; ++b) {
+            const float d = GGML_CPU_FP16_TO_FP32(blks[b].d);
+            for (int j = 0; j < 32; ++j) {
+                out[b * 32 + j] = float(blks[b].qs[j]) * d;
+            }
+        }
+    } else if (k->type == GGML_TYPE_F16) {
+        const auto * src = (const ggml_fp16_t *) ptr;
+        for (int j = 0; j < 128; ++j) {
+            out[j] = GGML_CPU_FP16_TO_FP32(src[j]);
+        }
+    } else {
+        GGML_ABORT("unsupported QSA key type %s", ggml_type_name(k->type));
+    }
+}
+
+static qsa_compact_pools ggml_qsa_read_compact_desc(const ggml_tensor * dst) {
+    qsa_compact_pools shape;
+    memcpy(&shape, dst->src[0]->data, sizeof(shape));
+    GGML_ASSERT(shape.real_pools >= shape.linear_pools &&
+                shape.real_pools - shape.linear_pools <= qsa_compact_pools::suffix_limit &&
+                shape.tokens > 0 && shape.tokens <= qsa_compact_pools::token_limit);
+    return shape;
+}
+
+static void ggml_compute_forward_qsa_compact_indices(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(qsa_graph_indices_supported(dst));
+    constexpr int64_t width = qsa_compact_pools::width;
+    const int64_t pools = dst->ne[0] / qsa_members_and_rep;
+    const auto shape = ggml_qsa_read_compact_desc(dst);
+    GGML_ASSERT(shape.real_pools < pools);
+    auto * members = static_cast<int32_t *>(dst->data);
+    auto * representatives = members + pools * width;
+    for (int64_t pool = pools * params->ith / params->nth; pool < pools * (params->ith + 1) / params->nth; ++pool) {
+        for (int64_t offset = 0; offset < width; ++offset) {
+            members[pool * width + offset] = shape.member((uint32_t) pool, (uint32_t) offset);
+        }
+        representatives[pool] = shape.representative((uint32_t) pool);
+    }
+}
+
+static void ggml_compute_forward_qsa_compact_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(qsa_graph_mask_supported(dst));
+    const int64_t pools = dst->ne[0];
+    const int64_t total = ggml_nelements(dst);
+    const auto shape = ggml_qsa_read_compact_desc(dst);
+    GGML_ASSERT(shape.tokens == (uint32_t) dst->ne[1] && shape.real_pools < pools);
+    auto * mask = static_cast<ggml_fp16_t *>(dst->data);
+    for (int64_t i = total * params->ith / params->nth; i < total * (params->ith + 1) / params->nth; ++i) {
+        mask[i] = (uint32_t) (i % pools) < shape.visible[i / pools] ? 0x0000 : 0xfc00;
+    }
+}
+
+static void ggml_compute_forward_qsa_pool_mean(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(qsa_pool_mean_supported_common(dst));
+    const ggml_tensor * raw = dst->src[0];
+    const ggml_tensor * ids = dst->src[1];
+    const int32_t * ids_d = (const int32_t *) ids->data;
+    float * dst_d = (float *) dst->data;
+    const int64_t n_pools = dst->ne[1];
+    const int64_t p0 = n_pools * params->ith / params->nth;
+    const int64_t p1 = n_pools * (params->ith + 1) / params->nth;
+    float r0[128], r1[128], r2[128], r3[128];
+    for (int64_t p = p0; p < p1; ++p) {
+        ggml_qsa_dequant_row_128(raw, ids_d[4 * p + 0], r0);
+        ggml_qsa_dequant_row_128(raw, ids_d[4 * p + 1], r1);
+        ggml_qsa_dequant_row_128(raw, ids_d[4 * p + 2], r2);
+        ggml_qsa_dequant_row_128(raw, ids_d[4 * p + 3], r3);
+        float * out = dst_d + p * 128;
+        for (int i = 0; i < 128; ++i) {
+            out[i] = (r0[i] + r1[i] + r2[i] + r3[i]) * 0.25f;
+        }
+    }
+}
+
+static void ggml_compute_forward_qsa_decode_scan(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(qsa_decode_scan_supported_common(dst));
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * w    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * ids  = dst->src[4];
+    const int64_t pools    = dst->ne[0];
+    const int64_t n_tokens = dst->ne[1];
+    const int32_t * ids_d  = (const int32_t *) ids->data;
+    const float   * w_d    = (const float *) w->data;
+    const ggml_fp16_t * m_d = (const ggml_fp16_t *) mask->data;
+    float * dst_d = (float *) dst->data;
+
+    const int64_t p0 = pools * params->ith / params->nth;
+    const int64_t p1 = pools * (params->ith + 1) / params->nth;
+    float kv[128];
+    for (int64_t p = p0; p < p1; ++p) {
+        const int32_t cell = ids_d[p];
+        GGML_ASSERT(cell >= 0 && cell < k->ne[1]);
+        ggml_qsa_dequant_row_128(k, cell, kv);
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            float score = 0.0f;
+            for (int64_t h = 0; h < 4; ++h) {
+                const float * qh = (const float *) ((const uint8_t *) q->data + t * q->nb[2] + h * q->nb[1]);
+                float dot = 0.0f;
+                for (int i = 0; i < 128; ++i) {
+                    dot += qh[i] * kv[i];
+                }
+                if (dot > 0.0f) {
+                    score += dot * w_d[4 * t + h];
+                }
+            }
+            dst_d[t * pools + p] = score + GGML_CPU_FP16_TO_FP32(m_d[t * pools + p]);
+        }
+    }
+}
+
+static void ggml_compute_forward_qsa_decode_scan_shape(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(qsa_decode_scan_shape_supported_common(dst));
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2];
+    qsa_compact_pools desc;
+    memcpy(&desc, dst->src[3]->data, sizeof(desc));
+    GGML_ASSERT(desc.real_pools >= desc.linear_pools &&
+                desc.real_pools - desc.linear_pools <= qsa_compact_pools::suffix_limit &&
+                desc.tokens > 0 && desc.tokens <= qsa_compact_pools::token_limit);
+    const int64_t pools    = dst->ne[0];
+    const int64_t n_tokens = dst->ne[1];
+    const float * w_d      = (const float *) w->data;
+    float * dst_d          = (float *) dst->data;
+
+    const int64_t p0 = pools * params->ith / params->nth;
+    const int64_t p1 = pools * (params->ith + 1) / params->nth;
+    float kv[128];
+    for (int64_t p = p0; p < p1; ++p) {
+        bool any_vis = false;
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            if ((uint32_t) p < desc.visible[t]) {
+                any_vis = true;
+            }
+        }
+        if (!any_vis) {
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                dst_d[t * pools + p] = -INFINITY;
+            }
+            continue;
+        }
+        ggml_qsa_dequant_row_128(k, p, kv);
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            if ((uint32_t) p >= desc.visible[t]) {
+                dst_d[t * pools + p] = -INFINITY;
+                continue;
+            }
+            float score = 0.0f;
+            for (int64_t h = 0; h < 4; ++h) {
+                const float * qh = (const float *) ((const uint8_t *) q->data + t * q->nb[2] + h * q->nb[1]);
+                float dot = 0.0f;
+                for (int i = 0; i < 128; ++i) {
+                    dot += qh[i] * kv[i];
+                }
+                if (dot > 0.0f) {
+                    score += dot * w_d[4 * t + h];
+                }
+            }
+            dst_d[t * pools + p] = score;
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
-    { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
-    { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_saxpy",              ggml_compute_forward_internal_saxpy        },
+    { "ggml_internal_top_k_rows",         ggml_compute_forward_top_k_rows            },
+    { "qwen4op_qsa_compact_indices_v1",   ggml_compute_forward_qsa_compact_indices   },
+    { "qwen4op_qsa_compact_mask_v1",      ggml_compute_forward_qsa_compact_mask      },
+    { "qwen4op_qsa_pool_mean_v1",         ggml_compute_forward_qsa_pool_mean         },
+    { "qwen4op_qsa_decode_scan_v1",       ggml_compute_forward_qsa_decode_scan       },
+    { "qwen4op_qsa_decode_scan_shape_v1", ggml_compute_forward_qsa_decode_scan_shape },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

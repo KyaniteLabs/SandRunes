@@ -1338,6 +1338,17 @@ void process_shaders() {
     string_to_spv("top_k_rows_grouped_i32", "top_k_rows_grouped.comp", {{"DST_TYPE", "int"},      {"OUT_I32", "1"}});
     string_to_spv("top_k_rows_grouped_f16", "top_k_rows_grouped.comp", {{"DST_TYPE", "uint16_t"}, {"OUT_F16", "1"}});
     string_to_spv("top_k_rows_grouped_f32", "top_k_rows_grouped.comp", {{"DST_TYPE", "uint"},     {"OUT_F32", "1"}});
+    string_to_spv("qsa_compact_indices", "qsa_compact_expand.comp", {{"MODE_MASK", "0"}});
+    string_to_spv("qsa_compact_mask",    "qsa_compact_expand.comp", {{"MODE_MASK", "1"}});
+    string_to_spv("qsa_pool_mean_q4_0",  "qsa_pool_mean.comp", {{"DATA_A_Q4_0", "1"}});
+    string_to_spv("qsa_pool_mean_q8_0",  "qsa_pool_mean.comp", {{"DATA_A_Q8_0", "1"}});
+    string_to_spv("qsa_pool_mean_f16",   "qsa_pool_mean.comp", {{"DATA_A_F16",  "1"}});
+    for (const auto & dt : std::vector<std::pair<std::string, std::string>>{{"q4_0", "DATA_A_Q4_0"}, {"q8_0", "DATA_A_Q8_0"}, {"f16", "DATA_A_F16"}}) {
+        string_to_spv("qsa_decode_scan_" + dt.first,             "qsa_decode_scan.comp", {{dt.second, "1"}, {"BY_DESC", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}});
+        string_to_spv("qsa_decode_scan_" + dt.first + "_sg",     "qsa_decode_scan.comp", {{dt.second, "1"}, {"BY_DESC", "0"}, {"USE_SUBGROUP_CLUSTERED", "1"}});
+        string_to_spv("qsa_decode_scan_shape_" + dt.first,       "qsa_decode_scan.comp", {{dt.second, "1"}, {"BY_DESC", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}});
+        string_to_spv("qsa_decode_scan_shape_" + dt.first + "_sg", "qsa_decode_scan.comp", {{dt.second, "1"}, {"BY_DESC", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}});
+    }
     string_to_spv("cumsum_f32", "cumsum.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass1_f32", "cumsum_multipass1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass2_f32", "cumsum_multipass2.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));

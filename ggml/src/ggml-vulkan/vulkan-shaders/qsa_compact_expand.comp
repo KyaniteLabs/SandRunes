@@ -1,0 +1,77 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#if MODE_MASK
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
+// Expands a 604-byte qsa_compact_pools descriptor into either:
+//   MODE_MASK == 0: I32 [pools * 5] (members[4, pools] followed by representatives[pools])
+//   MODE_MASK == 1: F16 [pools, tokens] visibility mask (0.0 for visible, -inf otherwise)
+// Descriptor layout (151 x int32):
+//   [0] first_cell, [1] dummy_cell, [2] sentinel,
+//   [3] real_pools, [4] linear_pools, [5] tokens, [6] rank_representatives,
+//   [7..134] suffix[128], [135..150] visible[16].
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint pools;
+    uint tokens;
+    uint desc_off;
+    uint dst_off;
+    uint ninf_bits; // 0xFC00u for FP16 -inf (avoids 16-bit literal / shaderInt16 arithmetic)
+};
+
+layout(binding = 0, std430) readonly buffer DescBuf { int desc[]; };
+#if MODE_MASK
+layout(binding = 1, std430) writeonly buffer DstBuf { uint16_t dst_mask[]; };
+#else
+layout(binding = 1, std430) writeonly buffer DstBuf { int dst_idx[]; };
+#endif
+
+int member_at(uint pool, uint offset, int first_cell, int sentinel, uint real_pools, uint linear_pools) {
+    if (pool >= real_pools) {
+        return sentinel;
+    }
+    if (pool < linear_pools) {
+        return first_cell + int(4u * pool + offset);
+    }
+    return desc[desc_off + 7u + 4u * (pool - linear_pools) + offset];
+}
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+
+#if MODE_MASK
+    const uint total = pools * tokens;
+    if (idx >= total) {
+        return;
+    }
+    const uint tok  = idx / pools;
+    const uint pool = idx - tok * pools;
+    const uint vis  = uint(desc[desc_off + 135u + tok]);
+    dst_mask[dst_off + idx] = uint16_t(pool < vis ? 0u : ninf_bits);
+#else
+    if (idx >= pools) {
+        return;
+    }
+    const int  first_cell   = desc[desc_off + 0u];
+    const int  dummy_cell   = desc[desc_off + 1u];
+    const int  sentinel     = desc[desc_off + 2u];
+    const uint real_pools   = uint(desc[desc_off + 3u]);
+    const uint linear_pools = uint(desc[desc_off + 4u]);
+    const uint rank_reps    = uint(desc[desc_off + 6u]);
+
+    [[unroll]] for (uint off = 0u; off < 4u; ++off) {
+        dst_idx[dst_off + 4u * idx + off] = member_at(idx, off, first_cell, sentinel, real_pools, linear_pools);
+    }
+
+    int rep = dummy_cell;
+    if (idx < real_pools) {
+        rep = (rank_reps != 0u) ? int(idx) : member_at(idx, 3u, first_cell, sentinel, real_pools, linear_pools);
+    }
+    dst_idx[dst_off + 4u * pools + idx] = rep;
+#endif
+}
