@@ -870,6 +870,33 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t spg1, spg2, spg3;
 };
 
+struct vk_op_gated_delta_net_prologue_push_constants {
+    uint32_t H;
+    uint32_t n_tokens;
+    uint32_t n_seqs;
+    uint32_t s_off;
+
+    uint32_t sq1, sq2, sq3;
+    uint32_t sv1, sv2, sv3;
+    uint32_t sb1, sb2, sb3;
+
+    uint32_t neq1, rq3;
+    float scale;
+    float pro_eps;
+    float pro_qk_scale;
+
+    uint32_t q_off;
+    uint32_t k_off;
+    uint32_t v_off;
+    uint32_t alpha_off;
+    uint32_t beta_off;
+    uint32_t state_off;
+    uint32_t dst_off;
+    uint32_t dt_off;
+    uint32_t a_off;
+};
+static_assert(sizeof(vk_op_gated_delta_net_prologue_push_constants) <= 128, "gdn prologue push constants exceed 128B Vulkan limit");
+
 struct vk_op_ssm_scan_push_constants {
     uint32_t nb02, nb03, nb12, nb13;
     uint32_t nb21, nb22, nb31;
@@ -887,6 +914,36 @@ struct vk_op_ssm_conv_push_constants {
     uint32_t nc, ncs, nr, n_t, n_s;
     uint32_t gate_nb1, gate_nb2, gate_off;
 };
+
+struct vk_op_ssm_conv_state_push_constants {
+    uint32_t nr;
+    uint32_t n_t;
+    uint32_t n_s;
+    uint32_t n_dst;
+    uint32_t has_cols;
+
+    uint32_t state_sc;
+    uint32_t state_sj;
+    uint32_t state_ss;
+    uint32_t cols_ss;
+    uint32_t x_st;
+    uint32_t x_ss;
+    uint32_t w_sc;
+    uint32_t store_sc;
+    uint32_t store_sj;
+    uint32_t store_ss;
+    uint32_t dst_st;
+    uint32_t dst_ss;
+
+    uint32_t state_off;
+    uint32_t cols_off;
+    uint32_t x_off;
+    uint32_t w_off;
+    uint32_t store_off;
+    uint32_t dst_off;
+    uint32_t pad0;
+};
+static_assert(sizeof(vk_op_ssm_conv_state_push_constants) <= 128, "ssm_conv_state push constants exceed 128B Vulkan limit");
 
 struct vk_op_conv2d_push_constants {
     uint32_t Cout;

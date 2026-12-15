@@ -1,0 +1,103 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// Fused conv-state update + d_conv=4 depthwise conv + SiLU for GDN/recurrent layers.
+// Supports both build_conv_state (has_cols == 0) and build_conv_state_replay (has_cols == 1).
+// Each invocation reads all 3 window elements of its channel into registers before writing store,
+// so store may safely alias state with identical per-channel layout.
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 128;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint nr;
+    uint n_t;
+    uint n_s;
+    uint n_dst;
+    uint has_cols;
+
+    uint state_sc;
+    uint state_sj;
+    uint state_ss;
+    uint cols_ss;
+    uint x_st;
+    uint x_ss;
+    uint w_sc;
+    uint store_sc;
+    uint store_sj;
+    uint store_ss;
+    uint dst_st;
+    uint dst_ss;
+
+    uint state_off;
+    uint cols_off;
+    uint x_off;
+    uint w_off;
+    uint store_off;
+    uint dst_off;
+    uint pad0;
+};
+
+layout(binding = 0, std430) readonly  buffer StateBuf { float data_state[]; };
+layout(binding = 1, std430) readonly  buffer ColsBuf  { int   data_cols[];  };
+layout(binding = 2, std430) readonly  buffer XBuf     { float data_x[];     };
+layout(binding = 3, std430) readonly  buffer WBuf     { float data_w[];     };
+layout(binding = 4, std430) writeonly buffer StoreBuf { float data_store[]; };
+layout(binding = 5, std430) writeonly buffer DstBuf   { float data_dst[];   };
+
+float read_col(const uint k, const float win[3], const uint x_base) {
+    if (k < 3u) {
+        return win[k];
+    }
+    return data_x[x_base + (k - 3u) * x_st];
+}
+
+void main() {
+    const uint c = gl_WorkGroupID.x * BLOCK_SIZE + gl_LocalInvocationID.x;
+    const uint s = gl_WorkGroupID.y;
+    if (c >= nr || s >= n_s) {
+        return;
+    }
+
+    const uint w_base     = w_off + c * w_sc;
+    const uint state_base = state_off + s * state_ss + c * state_sc;
+    const uint x_base     = x_off + s * x_ss + c;
+    const uint store_base = store_off + s * store_ss + c * store_sc;
+    const uint dst_base   = dst_off + s * dst_ss + c;
+
+    float w[4];
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        w[j] = data_w[w_base + j];
+    }
+
+    // Read the 3-column conv window into registers before writing store (in-place safe).
+    float win[3];
+    [[unroll]] for (uint j = 0u; j < 3u; ++j) {
+        const uint jc = (has_cols != 0u) ? uint(data_cols[cols_off + s * cols_ss + j]) : j;
+        win[j] = data_state[state_base + jc * state_sj];
+    }
+
+    float xv[4];
+    [[unroll]] for (uint j = 0u; j < 3u; ++j) {
+        xv[j] = win[j];
+    }
+    xv[3] = read_col(3u, win, x_base);
+
+    for (uint i = 0u; i < n_t; ++i) {
+        if (i > 0u) {
+            xv[(i - 1u) & 3u] = read_col(i + 3u, win, x_base);
+        }
+        float sumf = 0.0;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            sumf += xv[(i + j) & 3u] * w[j];
+        }
+        data_dst[dst_base + i * dst_st] = sumf / (1.0 + exp(-sumf));
+    }
+
+    const uint first = 3u + n_t - n_dst;
+    for (uint k = 0u; k < n_dst; ++k) {
+        data_store[store_base + k * store_sj] = read_col(first + k, win, x_base);
+    }
+}
