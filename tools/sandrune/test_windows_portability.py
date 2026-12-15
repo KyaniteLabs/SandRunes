@@ -133,7 +133,11 @@ class TestWindowsPortability(unittest.TestCase):
         self.assertEqual(sandrune_cli.ps_quote_arg("plain"), "'plain'")
         self.assertEqual(sandrune_cli.ps_quote_arg("it's $env:PATH %x%"), "'it''s $env:PATH %x%'")
         self.assertEqual(sandrune_cli.ps_env_line("KYANITE_ENGRAM_PATH", r"C:\Models\o'reilly.keng"), "$env:KYANITE_ENGRAM_PATH = 'C:\\Models\\o''reilly.keng'")
-        for bad in ("a\nb", "a\rb", "a\x00b", "a\x1bb"):
+        for sq in ("\u2018", "\u2019", "\u201a", "\u201b"):
+            payload = f"foo{sq}; calc.exe; {sq}bar"
+            expected = f"'foo{sq}{sq}; calc.exe; {sq}{sq}bar'"
+            self.assertEqual(sandrune_cli.ps_quote_arg(payload), expected)
+        for bad in ("a\nb", "a\rb", "a\x00b", "a\x1bb", "a\u0085b", "a\u2028b", "a\u2029b"):
             with self.assertRaises(SystemExit):
                 sandrune_cli.ps_quote_arg(bad)
 
@@ -274,6 +278,21 @@ class TestWindowsPortability(unittest.TestCase):
                 mock.patch.object(sandrune_cli.Path, "home", return_value=home_dir),
                 mock.patch.object(sandrune_cli.shutil, "which", return_value=None),
                 mock.patch.object(sandrune_cli, "list_backend_devices", return_value=[]),
+                mock.patch.object(
+                    sandrune_cli,
+                    "get_vulkan_summary",
+                    return_value={
+                        "device": "RTX 4090\u2028calc.exe\u2029\u0085GPU",
+                        "driver": "NVIDIA",
+                        "api": "1.4.303",
+                        "subgroup_size": 32,
+                        "coopmat": True,
+                        "push_desc": True,
+                        "int_dot": True,
+                        "all_devices": [],
+                        "selected_id": "",
+                    },
+                ),
             ):
                 out = io.StringIO()
                 with redirect_stdout(out):
@@ -281,11 +300,19 @@ class TestWindowsPortability(unittest.TestCase):
                 ps_path = local_app / "sandrune" / "services" / "sandrune-win-test.ps1"
                 self.assertTrue(ps_path.is_file())
                 self.assertFalse((home_dir / ".config" / "systemd" / "user").exists())
-                ps_txt = ps_path.read_text(encoding="utf-8")
+                ps_raw = ps_path.read_bytes()
+                self.assertTrue(ps_raw.startswith(b"\xef\xbb\xbf"), "Generated .ps1 must have UTF-8 BOM for PS 5.1")
+                ps_txt = ps_path.read_text(encoding="utf-8-sig")
                 self.assertIn("$ErrorActionPreference = 'Stop'", ps_txt)
+                self.assertIn("$ErrorActionPreference = 'Continue'\n& ", ps_txt)
                 self.assertIn("$env:PATH =", ps_txt)
                 self.assertIn("llama-server.exe", ps_txt)
                 self.assertIn("model''s.gguf", ps_txt)
+                first_line = ps_txt.splitlines()[0]
+                self.assertTrue(first_line.startswith("# SandRunes ("))
+                self.assertIn("RTX 4090 calc.exe GPU", first_line)
+                for sep in ("\u0085", "\u2028", "\u2029"):
+                    self.assertNotIn(sep, ps_txt)
 
                 # Foreground execution path
                 serve_args.foreground = True
@@ -348,6 +375,38 @@ class TestWindowsPortability(unittest.TestCase):
             self.assertIn("-ldl", cmd_lin)
             self.assertEqual(bin_lin, out)
 
+            # Dotted stem must preserve '.v1' when appending '.exe' and clean up intermediate '.obj'
+            dotted_out = root / "vk_roof_probe.v1"
+            with mock.patch.object(bmr.shutil, "which", return_value=r"C:\VS\cl.exe"):
+                cmd_dot_msvc, bin_dot_msvc = bmr.build_probe_compile_cmd(src, dotted_out, platform_name="win32")
+            self.assertEqual(bin_dot_msvc, root / "vk_roof_probe.v1.exe")
+            self.assertIn(f"/Fe:{root / 'vk_roof_probe.v1.exe'}", cmd_dot_msvc)
+            self.assertIn(f"/Fo:{root / 'vk_roof_probe.v1.obj'}", cmd_dot_msvc)
+
+            cmd_dot_gnu, bin_dot_gnu = bmr.build_probe_compile_cmd(src, dotted_out, cxx="clang++.exe", platform_name="win32")
+            self.assertEqual(bin_dot_gnu, root / "vk_roof_probe.v1.exe")
+            self.assertEqual(cmd_dot_gnu[-1], str(root / "vk_roof_probe.v1.exe"))
+
+            def fake_msvc_run(cmd, **kwargs):
+                for arg in cmd:
+                    if arg.startswith("/Fe:"):
+                        exe_p = Path(arg[4:])
+                        exe_p.write_bytes(b"MZ")
+                        os.chmod(exe_p, 0o755)
+                    elif arg.startswith("/Fo:"):
+                        Path(arg[4:]).write_bytes(b"OBJ")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.object(bmr.shutil, "which", return_value=r"C:\VS\cl.exe"),
+                mock.patch.object(bmr.subprocess, "run", side_effect=fake_msvc_run),
+            ):
+                built = bmr.compile_probe_binary(src, dotted_out)
+            self.assertEqual(built, root / "vk_roof_probe.v1.exe")
+            self.assertTrue(built.is_file())
+            self.assertFalse((root / "vk_roof_probe.v1.obj").exists())
+
             sdk_bin = root / "VulkanSDK" / "Bin"
             sdk_bin.mkdir(parents=True)
             glslc_exe = sdk_bin / "glslc.exe"
@@ -356,6 +415,13 @@ class TestWindowsPortability(unittest.TestCase):
             spirv_val_exe.write_bytes(b"MZ")
             os.chmod(glslc_exe, 0o755)
             os.chmod(spirv_val_exe, 0o755)
+
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(root / "LocalAppData"), "SANDRUNE_COOPMAT_ICD": ""}, clear=False),
+            ):
+                icd_cands = sandrune_tui.default_coopmat_icd_candidates()
+                self.assertNotIn(root / "LocalAppData" / "sandrune/models", icd_cands)
 
             with (
                 mock.patch.object(sys, "platform", "win32"),

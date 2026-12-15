@@ -34,8 +34,12 @@ static std::string ggml_vk_win32_getenv_utf8(const wchar_t * name) {
     if (n <= 1) {
         return {};
     }
-    std::string out(static_cast<size_t>(n - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wval.c_str(), -1, out.data(), n, nullptr, nullptr);
+    std::string out(static_cast<size_t>(n), '\0');
+    const int out_written = WideCharToMultiByte(CP_UTF8, 0, wval.c_str(), -1, out.data(), n, nullptr, nullptr);
+    if (out_written <= 1 || out_written > n) {
+        return {};
+    }
+    out.resize(static_cast<size_t>(out_written - 1));
     return out;
 }
 #endif
@@ -18757,8 +18761,8 @@ static void ggml_vk_save_pipeline_cache(vk_device_struct * dev) {
         if (!p.parent_path().empty()) {
             std::filesystem::create_directories(p.parent_path(), ec);
             if (ec) {
-                GGML_LOG_WARN("ggml_vulkan: cannot create pipeline cache dir %s: %s\n",
-                              p.parent_path().string().c_str(), ec.message().c_str());
+                GGML_LOG_WARN("ggml_vulkan: cannot create pipeline cache dir for %s: %s\n",
+                              dev->pipeline_cache_path.c_str(), ec.message().c_str());
                 return;
             }
         }

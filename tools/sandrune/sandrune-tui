@@ -182,10 +182,6 @@ def default_coopmat_icd_candidates() -> list[Path]:
     env_icd = os.environ.get("SANDRUNE_COOPMAT_ICD", "").strip()
     if env_icd:
         candidates.append(Path(env_icd).expanduser())
-    if sys.platform == "win32":
-        local_app = os.environ.get("LOCALAPPDATA", "").strip()
-        if local_app:
-            candidates.append(Path(local_app) / "sandrune/models")
     xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
     data_base = Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local/share")
     candidates.extend([

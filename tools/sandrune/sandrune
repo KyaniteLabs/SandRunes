@@ -139,10 +139,17 @@ def _sandrune_bin_fallbacks() -> list[str]:
     return dirs
 
 
+PS_SINGLE_QUOTES_RE = re.compile(r"['\u2018\u2019\u201a\u201b]")
+UNICODE_NEWLINES_RE = re.compile(r"[\u0085\u2028\u2029]")
+
+
 def ps_quote_arg(arg: str) -> str:
     """Quote a single literal argument for PowerShell single-quoted strings."""
     reject_control_chars(arg, "PowerShell argument")
-    return "'" + arg.replace("'", "''") + "'"
+    if UNICODE_NEWLINES_RE.search(arg):
+        raise SystemExit("ERROR: PowerShell argument contains disallowed Unicode line separator")
+    escaped = PS_SINGLE_QUOTES_RE.sub(lambda m: m.group(0) * 2, arg)
+    return "'" + escaped + "'"
 
 
 def ps_env_line(key: str, val: str) -> str:
@@ -1881,7 +1888,7 @@ def cmd_serve(args):
         extra_serve_env["KYANITE_ENGRAM_PATH"] = str(engram_path)
 
     gpu_raw = vk["device"] if vk["device"] != "unknown" else "Vulkan"
-    gpu_desc = re.sub(r"[\x00-\x1f\x7f]+", " ", gpu_raw).strip()
+    gpu_desc = re.sub(r"[\x00-\x1f\x7f\u0085\u2028\u2029]+", " ", gpu_raw).strip()
 
     if getattr(args, "foreground", False):
         if args.dry_run:
@@ -1918,6 +1925,7 @@ def cmd_serve(args):
             f"# Recommended memory bounds: MemoryHigh={mem_high}G MemoryMax={mem_max}G\n"
             "$ErrorActionPreference = 'Stop'\n"
             f"{ps_env_block}\n"
+            "$ErrorActionPreference = 'Continue'\n"
             f"& {ps_quote_arg(exec_args[0])} {ps_exec_args}\n"
             "exit $LASTEXITCODE\n"
         )
@@ -1925,12 +1933,12 @@ def cmd_serve(args):
             print(ps_text)
             return
         svc_dir.mkdir(parents=True, exist_ok=True)
-        if ps_path.exists() and ps_path.read_text(encoding="utf-8", errors="replace") != ps_text:
+        if ps_path.exists() and ps_path.read_text(encoding="utf-8-sig", errors="replace") != ps_text:
             if not args.force:
                 bak = ps_path.with_suffix(".ps1.bak")
                 shutil.copy2(ps_path, bak)
                 print(f"Backed up existing launcher to {bak}", file=sys.stderr)
-        ps_path.write_text(ps_text, encoding="utf-8")
+        ps_path.write_text(ps_text, encoding="utf-8-sig")
         print(f"Wrote {ps_path} (profile={profile}, MemoryHigh={mem_high}G, MemoryMax={mem_max}G)")
         print(f'Start with: powershell -NoProfile -ExecutionPolicy Bypass -File "{ps_path}"')
         if args.start:

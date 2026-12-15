@@ -533,7 +533,7 @@ def build_probe_compile_cmd(
 ) -> tuple[list[str], Path]:
     plat = sys.platform if platform_name is None else platform_name
     if plat == "win32":
-        resolved_out = out_bin if out_bin.suffix.lower() == ".exe" else out_bin.with_suffix(".exe")
+        resolved_out = out_bin if out_bin.suffix.lower() == ".exe" else Path(f"{out_bin}.exe")
         compiler = cxx
         if compiler is None:
             for cand in ("cl.exe", "cl", "clang++.exe", "clang++", "g++.exe", "g++"):
@@ -570,14 +570,22 @@ def compile_probe_binary(src_path: Path, out_bin: Path, cxx: str | None = None) 
     require(src_path.is_file(), f"Probe C++ source not found: {src_path}")
     cmd, resolved_out = build_probe_compile_cmd(src_path, out_bin, cxx=cxx)
     resolved_out.parent.mkdir(parents=True, exist_ok=True)
-    res = subprocess.run(
-        cmd,
-        text=True,
-        capture_output=True,
-    )
-    require(res.returncode == 0, f"Failed compiling {src_path.name}: {res.stdout}\n{res.stderr}".strip())
-    require(resolved_out.is_file() and os.access(resolved_out, os.X_OK), f"Built binary not executable: {resolved_out}")
-    return resolved_out
+    obj_paths = [Path(arg[4:]) for arg in cmd if arg.startswith("/Fo:")]
+    try:
+        res = subprocess.run(
+            cmd,
+            text=True,
+            capture_output=True,
+        )
+        require(res.returncode == 0, f"Failed compiling {src_path.name}: {res.stdout}\n{res.stderr}".strip())
+        require(resolved_out.is_file() and os.access(resolved_out, os.X_OK), f"Built binary not executable: {resolved_out}")
+        return resolved_out
+    finally:
+        for obj_path in obj_paths:
+            try:
+                obj_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _validate_timing_block(obj: Mapping[str, Any], name: str) -> tuple[float, float, float]:

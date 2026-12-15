@@ -433,12 +433,12 @@ static std::string safe_getenv(const char* name) {
     if (len == 0) {
         return {};
     }
-    std::string val(len - 1, '\0');
+    std::string val(static_cast<size_t>(len), '\0');
     DWORD written = GetEnvironmentVariableA(name, val.data(), len);
     if (written == 0 || written >= len) {
         return {};
     }
-    val.resize(written);
+    val.resize(static_cast<size_t>(written));
     return val;
 #else
     const char* v = std::getenv(name);
