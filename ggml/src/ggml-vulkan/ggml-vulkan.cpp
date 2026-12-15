@@ -5344,7 +5344,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 switch (t) {
                     case GGML_TYPE_F16:    return !is_apple_m4
                                                ? mk_ovr(256u, 1u, SHADER_REDUCTION_MODE_HYBRID)
-                                               : mk_ovr(128u, 2u, SHADER_REDUCTION_MODE_HYBRID);
+                                               : mk_ovr( 64u, 2u, SHADER_REDUCTION_MODE_HYBRID);
                     case GGML_TYPE_Q4_0:   return mk_ovr( 64u, 4u, SHADER_REDUCTION_MODE_SUBGROUP);
                     case GGML_TYPE_Q8_0:   return mk_ovr(128u, 4u, SHADER_REDUCTION_MODE_HYBRID);
                     case GGML_TYPE_Q2_K:
