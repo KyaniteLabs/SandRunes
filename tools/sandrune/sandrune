@@ -15,6 +15,7 @@ Subcommands (aliases: sandrune, sandrunes):
 """
 
 import argparse
+import ctypes
 import glob
 import ipaddress
 import json
@@ -114,6 +115,48 @@ def reject_control_chars(value: str, label: str) -> str:
     if any(ord(c) < 32 or ord(c) == 127 for c in value):
         raise SystemExit(f"ERROR: {label} contains disallowed control characters")
     return value
+
+
+def _exe_name(binary: str) -> str:
+    if sys.platform == "win32" and not binary.lower().endswith(".exe"):
+        return f"{binary}.exe"
+    return binary
+
+
+def _sandrune_bin_fallbacks() -> list[str]:
+    dirs = list(SANDRUNE_BIN_FALLBACKS)
+    if sys.platform == "win32":
+        win_extra = [
+            str(Path.cwd() / "build-sandrune/bin/Release"),
+            str(_REPO_ROOT / "build-sandrune/bin/Release"),
+            str(Path.cwd() / "build/bin/Release"),
+            str(_REPO_ROOT / "build/bin/Release"),
+        ]
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            win_extra.append(str(Path(local_app) / "sandrune/bin"))
+        return win_extra + dirs
+    return dirs
+
+
+PS_SINGLE_QUOTES_RE = re.compile(r"['\u2018\u2019\u201a\u201b]")
+UNICODE_NEWLINES_RE = re.compile(r"[\u0085\u2028\u2029]")
+
+
+def ps_quote_arg(arg: str) -> str:
+    """Quote a single literal argument for PowerShell single-quoted strings."""
+    reject_control_chars(arg, "PowerShell argument")
+    if UNICODE_NEWLINES_RE.search(arg):
+        raise SystemExit("ERROR: PowerShell argument contains disallowed Unicode line separator")
+    escaped = PS_SINGLE_QUOTES_RE.sub(lambda m: m.group(0) * 2, arg)
+    return "'" + escaped + "'"
+
+
+def ps_env_line(key: str, val: str) -> str:
+    """Emit a safe PowerShell $env:KEY = 'VAL' assignment."""
+    if not AB_KEY_RE.match(key):
+        raise SystemExit(f"ERROR: invalid environment key {key!r}")
+    return f"$env:{key} = {ps_quote_arg(val)}"
 
 
 def systemd_quote_arg(arg: str) -> str:
@@ -258,20 +301,21 @@ def resolve_coopmat_icd(flag: bool, allow_env: bool = True) -> Path | None:
 
 
 def find_sandrune_bin(binary: str = "llama-bench") -> Path:
+    exe_binary = _exe_name(binary)
     explicit = os.environ.get("SANDRUNE_BIN_DIR", "").strip()
     if explicit:
         reject_control_chars(explicit, "SANDRUNE_BIN_DIR")
         p = Path(explicit).expanduser()
-        target = p / binary
+        target = p / exe_binary
         if target.is_file() and os.access(target, os.X_OK):
             return p.resolve()
-        raise SystemExit(f"ERROR: SANDRUNE_BIN_DIR={explicit!r} does not contain executable {binary}")
-    for c in SANDRUNE_BIN_FALLBACKS:
+        raise SystemExit(f"ERROR: SANDRUNE_BIN_DIR={explicit!r} does not contain executable {exe_binary}")
+    for c in _sandrune_bin_fallbacks():
         p = Path(c)
-        target = p / binary
+        target = p / exe_binary
         if target.is_file() and os.access(target, os.X_OK):
             return p.resolve()
-    raise SystemExit(f"ERROR: SandRunes executable '{binary}' not found. Set SANDRUNE_BIN_DIR or build SandRunes.")
+    raise SystemExit(f"ERROR: SandRunes executable '{exe_binary}' not found. Set SANDRUNE_BIN_DIR or build SandRunes.")
 
 
 def read_text(path: str) -> str:
@@ -285,7 +329,43 @@ def _is_ascii_uint(s: str) -> bool:
     return bool(s) and s.isascii() and s.isdigit()
 
 
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+def _win32_mem_info_gib() -> dict:
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return {"total": 0.0, "available": 0.0, "swap_total": 0.0, "swap_free": 0.0}
+    try:
+        kernel32 = windll.kernel32
+        stat = _MEMORYSTATUSEX()
+        stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if not kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            return {"total": 0.0, "available": 0.0, "swap_total": 0.0, "swap_free": 0.0}
+        gib = 1024.0 ** 3
+        total = float(stat.ullTotalPhys) / gib
+        avail = float(stat.ullAvailPhys) / gib
+        swap_tot = max(0.0, float(stat.ullTotalPageFile) - float(stat.ullTotalPhys)) / gib
+        swap_free = max(0.0, float(stat.ullAvailPageFile) - float(stat.ullAvailPhys)) / gib
+        return {"total": total, "available": avail, "swap_total": swap_tot, "swap_free": swap_free}
+    except (OSError, AttributeError, ValueError, TypeError):
+        return {"total": 0.0, "available": 0.0, "swap_total": 0.0, "swap_free": 0.0}
+
+
 def get_mem_info_gib() -> dict:
+    if sys.platform == "win32":
+        return _win32_mem_info_gib()
     info = {}
     meminfo = read_text("/proc/meminfo")
     if meminfo:
@@ -386,10 +466,11 @@ def get_macsmc_telemetry() -> dict:
                 if out["source"] == "none":
                     out["source"] = Path(ps).name
                 break
-    if out["heatpipe_w"] is None and shutil.which("nvidia-smi"):
+    nv_smi = shutil.which(_exe_name("nvidia-smi"))
+    if out["heatpipe_w"] is None and nv_smi:
         try:
             nv = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits"],
+                [nv_smi, "--query-gpu=power.draw", "--format=csv,noheader,nounits"],
                 stderr=subprocess.DEVNULL, text=True, timeout=2,
             ).strip().splitlines()
             if nv:
@@ -476,7 +557,7 @@ def list_backend_devices(bdir: Path | None = None, env: dict | None = None) -> l
             bdir = find_sandrune_bin("llama-bench")
         except SystemExit:
             return []
-    bench_bin = bdir / "llama-bench"
+    bench_bin = bdir / _exe_name("llama-bench")
     if not bench_bin.is_file():
         return []
     run_env = sandrune_env(bdir, allow_env_coopmat=True) if env is None else env
@@ -584,10 +665,11 @@ def get_live_vram_guard_gib(preferred_device: str = "") -> dict:
 
     # 2. NVIDIA discrete VRAM (do not skip when AMD iGPU is also present on hybrid laptops)
     nv_info = None
-    if shutil.which("nvidia-smi"):
+    nv_smi = shutil.which(_exe_name("nvidia-smi"))
+    if nv_smi:
         try:
             nv_lines = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=index,name,memory.free,memory.total", "--format=csv,noheader,nounits"],
+                [nv_smi, "--query-gpu=index,name,memory.free,memory.total", "--format=csv,noheader,nounits"],
                 stderr=subprocess.DEVNULL, text=True, timeout=2,
             ).strip().splitlines()
             parsed_nv = []
@@ -695,10 +777,17 @@ def get_vulkan_summary(env: dict | None = None, device_selector: str = "auto") -
             res["api"] = "n/a"
             return res
 
-    if shutil.which("vulkaninfo"):
+    vkinfo_bin = shutil.which(_exe_name("vulkaninfo"))
+    if not vkinfo_bin and sys.platform == "win32":
+        vk_sdk = os.environ.get("VULKAN_SDK", "").strip()
+        if vk_sdk:
+            cand_vkinfo = Path(vk_sdk) / "Bin" / "vulkaninfo.exe"
+            if cand_vkinfo.is_file():
+                vkinfo_bin = str(cand_vkinfo)
+    if vkinfo_bin:
         try:
             proc = subprocess.run(
-                ["vulkaninfo"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15
+                [vkinfo_bin], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15
             )
             if proc.returncode == 0:
                 sel = device_selector if (device_selector and device_selector != "auto") else (res["selected_id"] or "auto")
@@ -849,27 +938,35 @@ def sandrune_env(
             if k.startswith(SANDRUNE_DISABLE_PREFIXES) or k in SANDRUNE_OVERRIDE_VARS:
                 env.pop(k, None)
 
-    ld_parts = [str(bin_dir)]
     lib_dir = bin_dir.parent / "lib"
-    if lib_dir.is_dir():
-        ld_parts.append(str(lib_dir))
-    lib_env = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
-    if env.get(lib_env):
-        ld_parts.append(env[lib_env])
-    env[lib_env] = ":".join(ld_parts)
+    if sys.platform == "win32":
+        path_parts = [str(bin_dir)]
+        if lib_dir.is_dir():
+            path_parts.append(str(lib_dir))
+        if env.get("PATH"):
+            path_parts.append(env["PATH"])
+        env["PATH"] = ";".join(path_parts)
+    else:
+        ld_parts = [str(bin_dir)]
+        if lib_dir.is_dir():
+            ld_parts.append(str(lib_dir))
+        lib_env = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+        if env.get(lib_env):
+            ld_parts.append(env[lib_env])
+        env[lib_env] = ":".join(ld_parts)
 
-    if add_preload:
-        preload_libs = []
-        lib_names = ("libsandrune.dylib", "libggml-vulkan.dylib", "libggml-metal.dylib") if sys.platform == "darwin" else ("libsandrune.so", "libggml-vulkan.so")
-        preload_env = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
-        for d in (bin_dir, lib_dir):
-            for name in lib_names:
-                cand = d / name
-                if cand.is_file():
-                    preload_libs.append(str(cand))
-        if preload_libs:
-            existing = env.get(preload_env, "").strip()
-            env[preload_env] = ":".join(preload_libs + ([existing] if existing else []))
+        if add_preload:
+            preload_libs = []
+            lib_names = ("libsandrune.dylib", "libggml-vulkan.dylib", "libggml-metal.dylib") if sys.platform == "darwin" else ("libsandrune.so", "libggml-vulkan.so")
+            preload_env = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
+            for d in (bin_dir, lib_dir):
+                for name in lib_names:
+                    cand = d / name
+                    if cand.is_file():
+                        preload_libs.append(str(cand))
+            if preload_libs:
+                existing = env.get(preload_env, "").strip()
+                env[preload_env] = ":".join(preload_libs + ([existing] if existing else []))
 
     _configure_vulkan_driver_env(
         env,
@@ -885,6 +982,13 @@ def sandrune_env(
 
 
 def _cache_dir() -> Path:
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            return Path(local_app) / "sandrune"
+        user_prof = os.environ.get("USERPROFILE", "").strip()
+        if user_prof:
+            return Path(user_prof) / ".cache" / "sandrune"
     xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
     base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
     return base / "sandrune"
@@ -1018,7 +1122,12 @@ def cmd_models(args):
         raw_dirs: list[str] = []
         env_dir = os.environ.get("SANDRUNE_MODELS_DIR", "").strip()
         if env_dir:
-            raw_dirs.extend(part for part in env_dir.split(":") if part.strip())
+            sep = ";" if sys.platform == "win32" else ":"
+            raw_dirs.extend(part for part in env_dir.split(sep) if part.strip())
+        if sys.platform == "win32":
+            local_app = os.environ.get("LOCALAPPDATA", "").strip()
+            if local_app:
+                raw_dirs.append(str(Path(local_app) / "sandrune/models"))
         xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
         data_base = Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local/share")
         raw_dirs.append(str(data_base / "sandrune/models"))
@@ -1411,9 +1520,9 @@ def cmd_bench(args):
     if getattr(args, "baseline_bin", None):
         reject_control_chars(args.baseline_bin, "--baseline-bin")
         cand = Path(args.baseline_bin).expanduser()
-        target = cand / "llama-bench"
+        target = cand / _exe_name("llama-bench")
         if not (target.is_file() and os.access(target, os.X_OK)):
-            raise SystemExit(f"ERROR: --baseline-bin={args.baseline_bin!r} does not contain executable llama-bench")
+            raise SystemExit(f"ERROR: --baseline-bin={args.baseline_bin!r} does not contain executable {_exe_name('llama-bench')}")
         base_bdir = cand.resolve()
 
     model_path = require_model_file(args.model)
@@ -1466,7 +1575,7 @@ def cmd_bench(args):
 
     def run_once(run_bdir: Path, label: str, extra_env: dict, use_coopmat: bool, allow_env_cm: bool) -> dict[str, float]:
         cmd = [
-            str(run_bdir / "llama-bench"),
+            str(run_bdir / _exe_name("llama-bench")),
             "-m", str(model_path),
             "-ngl", "99",
             "-fa", "1",
@@ -1645,7 +1754,7 @@ def cmd_prof(args):
         elif len(vk.get("all_devices", [])) > 1 and vk.get("selected_id"):
             dev_flag = ["-dev", vk["selected_id"]]
     cmd = [
-        str(bdir / "llama-bench"),
+        str(bdir / _exe_name("llama-bench")),
         "-m", str(model_path),
         "-ngl", "999",
         "-fa", "1",
@@ -1727,7 +1836,7 @@ def cmd_serve(args):
     arch = str(meta.get("general.architecture", ""))
 
     exec_args = [
-        str(bdir / "llama-server"),
+        str(bdir / _exe_name("llama-server")),
         "-m", str(model_path),
     ]
     if dev_sel != "auto":
@@ -1759,38 +1868,105 @@ def cmd_serve(args):
         "--jinja",
         "--no-ui",
     ])
-    exec_cmd = " ".join(systemd_quote_arg(a) for a in exec_args)
+    extra_serve_env: dict[str, str] = {}
+    icd = resolve_coopmat_icd(args.coopmat, allow_env=True)
+    if icd is not None:
+        extra_serve_env["VK_DRIVER_FILES"] = str(icd)
+        extra_serve_env["HK_ENABLE_COOPMAT"] = "1"
+    if args.loop_passes is not None and loop_path is None:
+        raise SystemExit("ERROR: --loop-passes requires --loop <adapter.kloop>")
+    if moe_k_sched is not None:
+        extra_serve_env["MINICPM5_LAYER_K_SCHEDULE"] = moe_k_sched
+    if loop_path is not None:
+        loop_prefix = "MINICPM5_LOOP" if "minicpm5" in arch.lower() else "LFM2_LOOP"
+        extra_serve_env[f"{loop_prefix}_ADAPTER"] = str(loop_path)
+        if args.loop_passes is not None:
+            extra_serve_env[f"{loop_prefix}_PASSES"] = str(args.loop_passes)
+        if rep_beta is not None:
+            extra_serve_env["MINICPM5_LOOP_REPULSION_BETA"] = rep_beta
+    if engram_path is not None:
+        extra_serve_env["KYANITE_ENGRAM_PATH"] = str(engram_path)
 
+    gpu_raw = vk["device"] if vk["device"] != "unknown" else "Vulkan"
+    gpu_desc = re.sub(r"[\x00-\x1f\x7f\u0085\u2028\u2029]+", " ", gpu_raw).strip()
+
+    if getattr(args, "foreground", False):
+        if args.dry_run:
+            quoter = ps_quote_arg if sys.platform == "win32" else systemd_quote_arg
+            print(" ".join(quoter(a) for a in exec_args))
+            return
+        fg_env = sandrune_env(bdir, extra=extra_serve_env, coopmat=args.coopmat, allow_env_coopmat=True)
+        print(f"Starting llama-server in foreground on {format_host_port(host, args.port)}...")
+        proc = subprocess.run(exec_args, env=fg_env)
+        if proc.returncode != 0:
+            raise SystemExit(proc.returncode if proc.returncode > 0 else 1)
+        return
+
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            svc_dir = Path(local_app) / "sandrune" / "services"
+        else:
+            user_prof = os.environ.get("USERPROFILE", "").strip()
+            base_prof = Path(user_prof) if user_prof else Path.home()
+            svc_dir = base_prof / "AppData" / "Local" / "sandrune" / "services"
+        ps_name = f"sandrune-{args.alias}.ps1"
+        ps_path = svc_dir / ps_name
+        path_dirs = [str(bdir)]
+        if (bdir.parent / "lib").is_dir():
+            path_dirs.append(str(bdir.parent / "lib"))
+        ps_env_lines = [f"$env:PATH = {ps_quote_arg(';'.join(path_dirs) + ';')} + $env:PATH"]
+        for k, v in extra_serve_env.items():
+            ps_env_lines.append(ps_env_line(k, v))
+        ps_env_block = "\n".join(ps_env_lines)
+        ps_exec_args = " ".join(ps_quote_arg(a) for a in exec_args[1:])
+        ps_text = (
+            f"# SandRunes ({args.alias}, profile={profile}) on {gpu_desc} (:{args.port})\n"
+            f"# Recommended memory bounds: MemoryHigh={mem_high}G MemoryMax={mem_max}G\n"
+            "$ErrorActionPreference = 'Stop'\n"
+            f"{ps_env_block}\n"
+            "$ErrorActionPreference = 'Continue'\n"
+            f"& {ps_quote_arg(exec_args[0])} {ps_exec_args}\n"
+            "exit $LASTEXITCODE\n"
+        )
+        if args.dry_run:
+            print(ps_text)
+            return
+        svc_dir.mkdir(parents=True, exist_ok=True)
+        if ps_path.exists() and ps_path.read_text(encoding="utf-8-sig", errors="replace") != ps_text:
+            if not args.force:
+                bak = ps_path.with_suffix(".ps1.bak")
+                shutil.copy2(ps_path, bak)
+                print(f"Backed up existing launcher to {bak}", file=sys.stderr)
+        ps_path.write_text(ps_text, encoding="utf-8-sig")
+        print(f"Wrote {ps_path} (profile={profile}, MemoryHigh={mem_high}G, MemoryMax={mem_max}G)")
+        print(f'Start with: powershell -NoProfile -ExecutionPolicy Bypass -File "{ps_path}"')
+        if args.start:
+            ps_exe = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
+            try:
+                subprocess.run(
+                    [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_path)],
+                    check=True,
+                )
+            except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+                raise SystemExit(f"ERROR: failed to start {ps_name}: {exc}")
+        return
+
+    exec_cmd = " ".join(systemd_quote_arg(a) for a in exec_args)
     ld_dirs = [str(bdir)]
     if (bdir.parent / "lib").is_dir():
         ld_dirs.append(str(bdir.parent / "lib"))
     env_lines = [systemd_env_line("LD_LIBRARY_PATH", ":".join(ld_dirs))]
-    icd = resolve_coopmat_icd(args.coopmat, allow_env=True)
-    if icd is not None:
-        env_lines.append(systemd_env_line("VK_DRIVER_FILES", str(icd)))
-        env_lines.append(systemd_env_line("HK_ENABLE_COOPMAT", "1"))
-    if args.loop_passes is not None and loop_path is None:
-        raise SystemExit("ERROR: --loop-passes requires --loop <adapter.kloop>")
-    if moe_k_sched is not None:
-        env_lines.append(systemd_env_line("MINICPM5_LAYER_K_SCHEDULE", moe_k_sched))
-    if loop_path is not None:
-        loop_prefix = "MINICPM5_LOOP" if "minicpm5" in arch.lower() else "LFM2_LOOP"
-        env_lines.append(systemd_env_line(f"{loop_prefix}_ADAPTER", str(loop_path)))
-        if args.loop_passes is not None:
-            env_lines.append(systemd_env_line(f"{loop_prefix}_PASSES", str(args.loop_passes)))
-        if rep_beta is not None:
-            env_lines.append(systemd_env_line("MINICPM5_LOOP_REPULSION_BETA", rep_beta))
-    if engram_path is not None:
-        env_lines.append(systemd_env_line("KYANITE_ENGRAM_PATH", str(engram_path)))
+    for k, v in extra_serve_env.items():
+        env_lines.append(systemd_env_line(k, v))
     env_block = "\n".join(env_lines)
 
     unit_name = f"sandrune-{args.alias}.service"
     unit_dir = Path.home() / ".config/systemd/user"
     unit_path = unit_dir / unit_name
-    gpu_raw = vk["device"] if vk["device"] != "unknown" else "Vulkan"
-    gpu_desc = re.sub(r"[\x00-\x1f\x7f]+", " ", gpu_raw).strip().replace("%", "%%")
+    gpu_desc_systemd = gpu_desc.replace("%", "%%")
     unit_text = f"""[Unit]
-Description=SandRunes ({args.alias}, profile={profile}) on {gpu_desc} (:{args.port})
+Description=SandRunes ({args.alias}, profile={profile}) on {gpu_desc_systemd} (:{args.port})
 After=network-online.target
 
 [Service]
@@ -1839,7 +2015,21 @@ def cmd_preload(args):
     if not cmd or not cmd[0]:
         raise SystemExit("Usage: sandrune preload [--coopmat] -- <command> [args...]")
     bdir = None
-    candidates = ([os.environ["SANDRUNE_BIN_DIR"]] if os.environ.get("SANDRUNE_BIN_DIR", "").strip() else []) + SANDRUNE_BIN_FALLBACKS
+    candidates = ([os.environ["SANDRUNE_BIN_DIR"]] if os.environ.get("SANDRUNE_BIN_DIR", "").strip() else []) + _sandrune_bin_fallbacks()
+    if sys.platform == "win32":
+        for d in candidates:
+            dp = Path(d).expanduser()
+            if any((dp / dll).is_file() for dll in ("ggml-vulkan.dll", "llama.dll")):
+                bdir = dp.resolve()
+                break
+        if bdir is None:
+            bdir = find_sandrune_bin("llama-bench")
+        env = sandrune_env(bdir, coopmat=args.coopmat, add_preload=False)
+        try:
+            proc = subprocess.run(cmd, env=env)
+            raise SystemExit(proc.returncode)
+        except OSError as exc:
+            raise SystemExit(f"ERROR: failed to run {cmd[0]!r}: {exc}")
     lib_names = ("libsandrune.dylib", "libggml-vulkan.dylib", "libggml-metal.dylib") if sys.platform == "darwin" else ("libsandrune.so", "libggml-vulkan.so")
     preload_env = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
     for d in candidates:
@@ -2079,9 +2269,10 @@ def main():
     ps.add_argument("--engram", default=None, help="Attach zero-VRAM CPU-resident .keng Engram v2 table")
     ps.add_argument("--profile", choices=["auto", "ac", "battery"], default="auto")
     ps.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
-    ps.add_argument("--force", action="store_true", help="Overwrite existing unit without creating .bak")
+    ps.add_argument("--force", action="store_true", help="Overwrite existing unit/launcher without creating .bak")
     ps.add_argument("--dry-run", action="store_true")
     ps.add_argument("--start", action="store_true")
+    ps.add_argument("--foreground", action="store_true", help="Run llama-server directly in the foreground")
     ps.set_defaults(fn=cmd_serve)
 
     pl = sub.add_parser("preload")
