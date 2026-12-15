@@ -735,6 +735,27 @@ enum fwht_scale_mode {
     FWHT_POST_SCALE,
 };
 
+enum ssm_conv_state_fusion_mode {
+    SSM_CONV_STATE_NONE = 0,
+    SSM_CONV_STATE_DIRECT,
+    SSM_CONV_STATE_HIST,
+};
+
+static constexpr std::initializer_list<ggml_op> ssm_conv_hist_pattern {
+    GGML_OP_GET_ROWS, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_VIEW,
+    GGML_OP_CPY, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_UNARY,
+};
+
+static constexpr std::initializer_list<ggml_op> ssm_conv_state_pattern {
+    GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_UNARY,
+};
+
+static constexpr std::initializer_list<ggml_op> gdn_prologue_pattern {
+    GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_SCALE,
+    GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY,
+    GGML_OP_GATED_DELTA_NET,
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> rope_view_set_rows_edges {
     { 1, 0, 0 }, // view->src[0]     == rope
     { 2, 0, 1 }, // set_rows->src[0] == view
@@ -1184,6 +1205,23 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
+    vk_pipeline pipeline_top_k_rows_i32;
+    vk_pipeline pipeline_top_k_rows_f16;
+    vk_pipeline pipeline_top_k_rows_f32;
+    vk_pipeline pipeline_top_k_rows_grouped_i32;
+    vk_pipeline pipeline_top_k_rows_grouped_f16;
+    vk_pipeline pipeline_top_k_rows_grouped_f32;
+    vk_pipeline pipeline_qsa_compact_indices;
+    vk_pipeline pipeline_qsa_compact_mask;
+    vk_pipeline pipeline_qsa_pool_mean_q4_0;
+    vk_pipeline pipeline_qsa_pool_mean_q8_0;
+    vk_pipeline pipeline_qsa_pool_mean_f16;
+    vk_pipeline pipeline_qsa_decode_scan_q4_0;
+    vk_pipeline pipeline_qsa_decode_scan_q8_0;
+    vk_pipeline pipeline_qsa_decode_scan_f16;
+    vk_pipeline pipeline_qsa_decode_scan_shape_q4_0;
+    vk_pipeline pipeline_qsa_decode_scan_shape_q8_0;
+    vk_pipeline pipeline_qsa_decode_scan_shape_f16;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
@@ -1207,6 +1245,7 @@ struct vk_device_struct {
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2][2];
     vk_pipeline pipeline_gated_delta_net_decode[4][2][2];
+    vk_pipeline pipeline_gated_delta_net_prologue[4];
     vk_pipeline pipeline_gated_delta_net_cm[2];
     vk_pipeline pipeline_gated_delta_net_cm_v32[2];
     vk_pipeline pipeline_gated_delta_net_cm_v128[2];
@@ -1227,6 +1266,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_n1_silu_f32;
     vk_pipeline pipeline_ssm_conv_n1_bias_silu_f32;
     vk_pipeline pipeline_ssm_conv_n1_gate_f32;
+    vk_pipeline pipeline_ssm_conv_state_f32;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
@@ -1596,6 +1636,8 @@ struct ggml_backend_vk_context {
     bool fused_hc_post_gate {};
     bool fused_scale_silu {};
     bool fused_ssm_conv_gate {};
+    ssm_conv_state_fusion_mode fused_ssm_conv_state_mode {SSM_CONV_STATE_NONE};
+    bool fused_gdn_prologue {};
     bool fused_mul_fwht {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     fwht_scale_mode fused_fwht_scale_mode {FWHT_SCALE_NONE};

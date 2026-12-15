@@ -1,0 +1,128 @@
+#version 450
+
+#ifdef OUT_F16
+#extension GL_EXT_shader_16bit_storage : require
+#endif
+
+// Single-row QSA top-k row list / mask ("ggml_internal_top_k_rows", n_group == 1).
+// Lists picks in deterministic ascending pick order (matching CPU std::sort and CUDA top_k_rows_kernel).
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint n_kv;
+    uint n_res;
+    uint n_top;
+    uint n_pick;
+    uint n_blk;     // 0 when blocks == nullptr
+    uint n_extra;   // 0 when extra == nullptr
+    uint n_group;
+    uint has_score;
+
+    uint ne1;
+    uint n_grp1;
+    uint ne2;
+    uint pad0;
+
+    uint sd1; uint sd2; uint sd3;
+    uint sk1; uint sk2; uint sk3;
+    uint ss1; uint ss2; uint ss3;
+    uint sb1;
+    uint se1; uint se2; uint se3;
+
+    uint k_offset;
+    uint s_offset;
+    uint b_offset;
+    uint e_offset;
+    uint d_offset;
+};
+
+layout(binding = 0, std430) readonly  buffer K { int      data_k[]; };
+layout(binding = 1, std430) readonly  buffer S { uint     data_s[]; };
+layout(binding = 2, std430) readonly  buffer B { int      data_b[]; };
+layout(binding = 3, std430) readonly  buffer E { int      data_e[]; };
+layout(binding = 4, std430) writeonly buffer D { DST_TYPE data_d[]; };
+
+const uint SH_PICKS_CAP = 2048u;
+shared int sh_picks[SH_PICKS_CAP];
+
+// Exact IEEE-754 check for float(s) > -INFINITY (rejects -inf and all NaNs).
+bool is_live(const uint s) {
+    return s != 0xFF800000u && (s & 0x7FFFFFFFu) <= 0x7F800000u;
+}
+
+void store_elem(const uint idx, const int c) {
+#ifdef OUT_I32
+    data_d[idx] = c;
+#elif defined(OUT_F16)
+    data_d[idx] = (c >= 0) ? uint16_t(0u) : uint16_t(0xFC00u);
+#else
+    data_d[idx] = (c >= 0) ? 0u : 0xFF800000u;
+#endif
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+
+    const uint i1 = gl_WorkGroupID.x;
+    const uint i2 = gl_WorkGroupID.y;
+    const uint i3 = gl_WorkGroupID.z;
+
+    const uint k_row = k_offset + i1*sk1 + i2*sk2 + i3*sk3;
+    const uint s_row = s_offset + i1*ss1 + i2*ss2 + i3*ss3;
+    const uint e_row = e_offset + i1*se1 + i2*se2 + i3*se3;
+    const uint d_row = d_offset + i1*sd1 + i2*sd2 + i3*sd3;
+
+    const bool use_sh = (n_top <= SH_PICKS_CAP);
+    if (use_sh) {
+        for (uint j = tid; j < n_top; j += BLOCK_SIZE) {
+            sh_picks[j] = data_k[k_row + j];
+        }
+        barrier();
+    }
+
+    const uint eff_blk = max(n_blk, 1u);
+    const uint n_pick_slots = n_top * eff_blk;
+
+    for (uint e = tid; e < n_res; e += BLOCK_SIZE) {
+        int c = -1;
+        uint d = e;
+        if (e < n_pick_slots) {
+            const uint k = e / eff_blk;
+            const int p = use_sh ? sh_picks[k] : data_k[k_row + k];
+            uint r = 0u;
+            if (use_sh) {
+                for (uint j = 0u; j < n_top; ++j) {
+                    const int pj = sh_picks[j];
+                    if (pj < p || (pj == p && j < k)) {
+                        r += 1u;
+                    }
+                }
+            } else {
+                for (uint j = 0u; j < n_top; ++j) {
+                    const int pj = data_k[k_row + j];
+                    if (pj < p || (pj == p && j < k)) {
+                        r += 1u;
+                    }
+                }
+            }
+            d = r * eff_blk + (e % eff_blk);
+
+            bool live = (p >= 0 && uint(p) < n_pick);
+            if (live && has_score != 0u) {
+                live = is_live(data_s[s_row + uint(p)]);
+            }
+            if (live) {
+                c = (n_blk != 0u) ? data_b[b_offset + uint(p)*sb1 + (e % eff_blk)] : p;
+            }
+        } else if (e < n_pick_slots + n_extra) {
+            c = data_e[e_row + (e - n_pick_slots)];
+        }
+        if (c < 0 || uint(c) >= n_kv) {
+            c = -1;
+        }
+        store_elem(d_row + d, c);
+    }
+}

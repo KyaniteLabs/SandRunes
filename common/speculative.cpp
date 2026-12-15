@@ -1963,8 +1963,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
-    bool    dev_rows    = false;
-    int32_t n_batch_tgt = 0;
+    bool    dev_rows           = false;
+    int32_t n_batch_tgt        = 0;
+    int32_t compact_window_cap = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
@@ -2018,6 +2019,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
+        {
+            char arch[64] = {};
+            const int len = llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch, sizeof(arch));
+            const bool is_qwen4 = len > 0 && std::string(arch) == "qwen4exp";
+            const char * own_kv_env = std::getenv("SANDRUNE_MTP_OWN_KV");
+            if (!own_kv_env || !own_kv_env[0]) {
+                own_kv_env = std::getenv("FABLE_OWN_KV");
+            }
+            if (is_mem_shared && is_qwen4) {
+                if (llama_memory_has_distinct_attn(llama_get_memory(ctx_tgt), llama_get_memory(ctx_dft))) {
+                    is_mem_shared = false;
+                    LOG_INF("%s: qwen4exp MTP reusing target embeddings with distinct draft KV/indexer memory\n", __func__);
+                } else if (own_kv_env && own_kv_env[0] != '0') {
+                    GGML_ASSERT(false && "SANDRUNE_MTP_OWN_KV requested but draft/target KV memories are not distinct");
+                }
+            }
+        }
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
@@ -2045,6 +2063,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
+        {
+            const int32_t cap_dft = (int32_t) llama_n_ctx(ctx_dft);
+            const int32_t cap_tgt = (int32_t) llama_n_ctx(ctx_tgt);
+            if (cap_dft < cap_tgt) {
+                if (!is_mem_shared && n_seq == 1 &&
+                        llama_memory_can_trim_window(llama_get_memory(ctx_dft)) &&
+                        n_batch_tgt > 0 && (n_batch_tgt % 4) == 0 &&
+                        n_batch_tgt + this->n_max < cap_dft) {
+                    compact_window_cap = cap_dft;
+                } else {
+                    LOG_WRN("%s: compact MTP draft window (%d < target %d) does not satisfy trim invariants (shared=%d, n_seq=%u, n_batch=%d, n_max=%d); trimming disabled\n",
+                            __func__, cap_dft, cap_tgt, (int) is_mem_shared, n_seq, n_batch_tgt, this->n_max);
+                }
+            }
+        }
+
         // shared memory and chained heads keep the host rows
         if (!is_mem_shared && !chain_heads) {
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
@@ -2054,6 +2088,42 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+    }
+
+    static int get_mtp_cells_env() {
+        const char * window = std::getenv("SANDRUNE_MTP_CELLS");
+        if (!window || !window[0]) {
+            window = std::getenv("FABLE_MTP_CELLS");
+        }
+        if (!window || !window[0]) {
+            return 0;
+        }
+        char * end = nullptr;
+        long val = std::strtol(window, &end, 10);
+        if (!end || *end != '\0' || val < 4096 || val > (1L << 24)) {
+            return -1;
+        }
+        return (int) val;
+    }
+
+    // Keep absolute positions. Drop aligned prefix groups only from the draft KV/indexer.
+    // Reserve one target batch and the MTP proposal; never move or rotate target K/V.
+    void trim_window(llama_context * ctx, llama_pos start, int count) {
+        if (compact_window_cap <= 0) {
+            return;
+        }
+        const int cap = (int) llama_n_ctx(ctx);
+        if (cap >= (int) llama_n_ctx(params.ctx_tgt)) {
+            return;
+        }
+        GGML_ASSERT(cap == compact_window_cap && !is_mem_shared && n_seq == 1);
+        llama_pos cut = 0;
+        const bool ok = llama_memory_trim_window(
+                llama_get_memory(ctx), 0, start, count, cap, n_batch_tgt, this->n_max, &cut);
+        GGML_ASSERT(ok && "MTP trim_window invariant failed");
+        if (cut > 0) {
+            SPC_TRC("MTP trim_window cap=%d abs=%d tokens=%d cut=%d\n", cap, start, count, cut);
+        }
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -2169,6 +2239,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
             }
 
+            trim_window(ctx_dft, batch_in.tokens[0].pos[0], n_tokens);
             auto * mem_dft = llama_get_memory(ctx_dft);
 
             bool ok = true;
@@ -2497,6 +2568,287 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
 
     void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
         // noop
+    }
+};
+
+// Prompt-only copy proposals. A cursor can only advance on target-accepted tokens.
+class ngram_source_cursor {
+public:
+    enum class anchor { none, local, global };
+
+    void begin(const llama_tokens & prompt) {
+        reset();
+        if (prompt.size() < min_source_tokens || prompt.size() > max_source_tokens) {
+            return;
+        }
+        source = prompt;
+        size_t buckets = 32;
+        while (buckets < source.size() && buckets < max_bucket_count) {
+            buckets *= 2;
+        }
+        heads.assign(buckets, missing);
+        next.assign(source.size(), missing);
+        for (size_t last = initial_anchor - 1; last + 1 < source.size(); ++last) {
+            const size_t bucket = hash_source(last) & (heads.size() - 1);
+            next[last] = heads[bucket];
+            heads[bucket] = static_cast<uint32_t>(last);
+        }
+    }
+
+    void reset() {
+        source.clear();
+        heads.clear();
+        next.clear();
+        break_run();
+        confirmed_pos = missing;
+        confirmed_history = 0;
+        last_history_size = 0;
+    }
+
+    void discard_pending() {
+        proposed_pos = missing;
+        proposed_history = 0;
+        proposed_count = 0;
+    }
+
+    void break_run() {
+        ramp_width = 4;
+        full_probes = 0;
+        discard_pending();
+    }
+
+    void accept(size_t count) {
+        ramp_width = proposed_pos != missing && count == proposed_count
+                   ? std::min<size_t>(256, 2 * count) : 4;
+        if (proposed_pos == missing || count != proposed_count) {
+            full_probes = 0;
+        } else if (count >= probe_size) {
+            full_probes = 2;
+        } else {
+            full_probes = std::min(2u, full_probes + 1);
+        }
+        if (proposed_pos != missing && count > 0 && count <= proposed_count) {
+            confirmed_pos = proposed_pos + 1 + count;
+            confirmed_history = proposed_history + 1 + count;
+        }
+        discard_pending();
+    }
+
+    anchor draft(const llama_tokens & history, llama_token sampled, size_t key_size, size_t max_count,
+                 llama_tokens & result) {
+        if (proposed_pos != missing) {
+            break_run();
+        }
+        if (source.empty() || max_count < 2) {
+            return anchor::none;
+        }
+        if (history.size() < last_history_size || !same_prompt(history)) {
+            reset();
+            return anchor::none;
+        }
+        last_history_size = history.size();
+
+        const size_t generated = history.size() - source.size() + 1;
+        const size_t suffix = std::min(generated, max_suffix);
+        const size_t minimum = std::max(key_size, initial_anchor);
+        if (suffix < minimum) {
+            return anchor::none;
+        }
+
+        const size_t predicted = prediction(history.size());
+        choice best;
+        if (predicted != missing && predicted + local_radius >= local_anchor - 1) {
+            const size_t start = std::max(local_anchor - 1, predicted > local_radius ? predicted - local_radius : 0);
+            const size_t end = std::min(source.size() - 2, predicted + local_radius);
+            for (size_t pos = start; pos <= end; ++pos) {
+                consider(best, history, sampled, pos, suffix, local_anchor, max_count, predicted);
+            }
+            if (offer(best, history.size(), max_count, result)) {
+                return anchor::local;
+            }
+        }
+
+        best = {};
+        const size_t bucket = hash_generated(history, sampled) & (heads.size() - 1);
+        uint32_t pos = heads[bucket];
+        size_t checked = 0;
+        for (; pos != missing && checked < max_candidates; pos = next[pos], ++checked) {
+            consider(best, history, sampled, pos, suffix, minimum, max_count, predicted);
+        }
+        if (pos == missing && offer(best, history.size(), max_count, result)) {
+            return anchor::global;
+        }
+        return anchor::none;
+    }
+
+private:
+    static constexpr uint32_t missing = UINT32_MAX;
+    static constexpr size_t initial_anchor = 6;
+    static constexpr size_t probe_size = 8;
+    static constexpr size_t local_anchor = initial_anchor;
+    static constexpr size_t local_radius = 32;
+    static constexpr size_t prediction_horizon = 64;
+    static constexpr size_t max_suffix = 48;
+    static constexpr size_t max_candidates = 64;
+    static constexpr size_t min_source_tokens = 256;
+    static constexpr size_t max_source_tokens = 1u << 20;
+    static constexpr size_t max_bucket_count = 1u << 18;
+
+    struct choice {
+        size_t pos = missing;
+        size_t suffix = 0;
+        size_t distance = missing;
+        bool ambiguous = false;
+    };
+
+    llama_tokens source;
+    std::vector<uint32_t> heads;
+    std::vector<uint32_t> next;
+    size_t confirmed_pos = missing;
+    size_t confirmed_history = 0;
+    size_t last_history_size = 0;
+    size_t proposed_pos = missing;
+    size_t proposed_history = 0;
+    size_t proposed_count = 0;
+    unsigned full_probes = 0;
+    size_t ramp_width = 4;
+    const bool ramp = std::getenv("SANDRUNE_NGRAM_RAMP4") != nullptr || std::getenv("FABLE_NGRAM_RAMP4") != nullptr;
+
+    static uint64_t mix(uint64_t hash, llama_token token) {
+        return (hash ^ static_cast<uint32_t>(token)) * UINT64_C(1099511628211);
+    }
+
+    uint64_t hash_source(size_t last) const {
+        uint64_t hash = UINT64_C(14695981039346656037);
+        for (size_t pos = last + 1 - initial_anchor; pos <= last; ++pos) {
+            hash = mix(hash, source[pos]);
+        }
+        return hash;
+    }
+
+    static uint64_t hash_generated(const llama_tokens & history, llama_token sampled) {
+        uint64_t hash = UINT64_C(14695981039346656037);
+        for (size_t pos = history.size() + 1 - initial_anchor; pos < history.size(); ++pos) {
+            hash = mix(hash, history[pos]);
+        }
+        return mix(hash, sampled);
+    }
+
+    bool same_prompt(const llama_tokens & history) const {
+        if (history.size() < source.size()) {
+            return false;
+        }
+        const size_t witness = std::min<size_t>(8, source.size());
+        return std::equal(source.begin(), source.begin() + witness, history.begin()) &&
+               std::equal(source.end() - witness, source.end(), history.begin() + source.size() - witness);
+    }
+
+    size_t prediction(size_t history_size) const {
+        if (confirmed_pos == missing || history_size < confirmed_history) {
+            return missing;
+        }
+        const size_t drift = history_size - confirmed_history;
+        return drift <= prediction_horizon ? confirmed_pos + drift : missing;
+    }
+
+    size_t bounded_count(size_t pos, size_t cap) const {
+        return std::min(cap, source.size() - 1 - pos);
+    }
+
+    void consider(choice & best, const llama_tokens & history, llama_token sampled,
+                  size_t pos, size_t max_match, size_t minimum, size_t max_count, size_t predicted) const {
+        if (source[pos] != sampled || bounded_count(pos, max_count) < 2) {
+            return;
+        }
+        size_t count = 1;
+        while (count < max_match && pos >= count && source[pos - count] == history[history.size() - count]) {
+            ++count;
+        }
+        if (count < minimum) {
+            return;
+        }
+        const size_t distance = predicted == missing ? 0 : (pos < predicted ? predicted - pos : pos - predicted);
+        if (count > best.suffix || (count == best.suffix && distance < best.distance)) {
+            best = {pos, count, distance, false};
+        } else if (count == best.suffix && distance == best.distance) {
+            const size_t count_a = bounded_count(pos, max_count);
+            const size_t count_b = bounded_count(best.pos, max_count);
+            best.ambiguous |= count_a != count_b || !std::equal(source.begin() + pos + 1,
+                    source.begin() + pos + 1 + count_a, source.begin() + best.pos + 1);
+        }
+    }
+
+    bool offer(const choice & best, size_t history_size, size_t max_count, llama_tokens & result) {
+        if (best.pos == missing || best.ambiguous) {
+            return false;
+        }
+        if (history_size != confirmed_history || best.pos != confirmed_pos) {
+            full_probes = 0;
+            ramp_width = 4;
+        }
+        if (ramp) {
+            max_count = std::min(max_count, ramp_width);
+        } else if (full_probes < 2) {
+            max_count = std::min(max_count, probe_size);
+        }
+        const auto start = source.begin() + best.pos + 1;
+        const auto end = start + bounded_count(best.pos, max_count);
+        const auto boundary = std::find_if(start, end, [](llama_token token) { return token < 0; });
+        if (boundary - start < 2) {
+            return false;
+        }
+        result.assign(start, boundary);
+        proposed_pos = best.pos;
+        proposed_history = history_size;
+        proposed_count = result.size();
+        return true;
+    }
+};
+
+struct common_speculative_impl_source_cursor final : common_speculative_impl {
+    std::vector<ngram_source_cursor> cursors;
+    const size_t key_size;
+    const bool trace;
+
+    common_speculative_impl_source_cursor(const common_params_speculative_ngram_map & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K, n_seq, params.size_m),
+          cursors(n_seq), key_size(params.size_n), trace(std::getenv("LLAMA_NGRAM_CURSOR_TRACE") != nullptr) {
+        LOG_INF("confirmed source cursor -> ngram-mod: probe=8 anchor=%zu cap=%d min_prompt=256\n", key_size, n_max);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        cursors.at(seq_id).begin(prompt);
+    }
+
+    bool process(const common_batch &) override { return true; }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        for (size_t i = 0; i < dparams.size(); ++i) {
+            auto & dp = dparams[i];
+            if (!dp.drafting) {
+                continue;
+            }
+            const auto cap = dp.n_max > 0 ? std::min(n_max, dp.n_max) : n_max;
+            const auto match = cursors[i].draft(*dp.prompt, dp.id_last, key_size, cap, *dp.result);
+            if (trace && match != ngram_source_cursor::anchor::none) {
+                LOG_INF("source cursor hit slot=%zu kind=%s history=%zu proposed=%zu\n", i,
+                        match == ngram_source_cursor::anchor::local ? "local" : "global",
+                        dp.prompt->size(), dp.result->size());
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t count, bool is_other) override {
+        auto & cursor = cursors.at(seq_id);
+        if (is_other) {
+            cursor.break_run();
+        } else {
+            cursor.accept(count);
+        }
+    }
+
+    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> &) override {
+        cursors.at(seq_id).reset();
     }
 };
 
@@ -3249,6 +3601,7 @@ common_speculative_init_result::common_speculative_init_result(
 
     // the draft context holds as many tokens per sequence as the target context
     cparams.n_ctx = llama_n_ctx(ctx_tgt);
+    const int mtp_cells = common_speculative_impl_draft_mtp::get_mtp_cells_env();
 
     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
     //       the extra memory for small models is likely negligible?
@@ -3268,6 +3621,30 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->model.reset(model_dft);
 
+        // Validate BOTH target and draft architectures, alignment, and proposal headroom before shrinking draft KV window
+        if (mtp_cells != 0) {
+            char arch_tgt[64] = {};
+            char arch_dft[64] = {};
+            const int len_tgt = model_tgt ? llama_model_meta_val_str(model_tgt, "general.architecture", arch_tgt, sizeof(arch_tgt)) : -1;
+            const int len_dft = llama_model_meta_val_str(model_dft, "general.architecture", arch_dft, sizeof(arch_dft));
+            const bool is_qwen4_tgt = len_tgt > 0 && std::string(arch_tgt) == "qwen4exp";
+            const bool is_qwen4_dft = len_dft > 0 && std::string(arch_dft) == "qwen4exp";
+            const int32_t n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
+            const int32_t n_max_req   = std::max(1, params.speculative.draft.n_max);
+            const bool aligned_ok     = mtp_cells >= 4096 && (mtp_cells % 256) == 0;
+            const bool headroom_ok    = n_batch_tgt > 0 && (n_batch_tgt % 4) == 0 && (int64_t) n_batch_tgt + n_max_req < (int64_t) mtp_cells;
+            if (!aligned_ok || !spec_mtp || !is_qwen4_tgt || !is_qwen4_dft || params.n_parallel != 1 ||
+                    !headroom_ok || (uint32_t) mtp_cells >= cparams.n_ctx ||
+                    !llama_memory_can_trim_window(llama_get_memory(ctx_tgt))) {
+                LOG_WRN("%s: ignoring SANDRUNE_MTP_CELLS=%d (requires qwen4exp target+draft standalone MTP, n_parallel=1, multiple of 256 >= 4096, n_batch(%d)%%4==0, n_batch+n_max(%d) < cells < target n_ctx=%u)\n",
+                        __func__, mtp_cells, n_batch_tgt, n_batch_tgt + n_max_req, cparams.n_ctx);
+            } else {
+                cparams.n_ctx = (uint32_t) mtp_cells;
+                LOG_INF("%s: compact MTP draft context window enabled: %u cells (target n_ctx=%u)\n",
+                        __func__, cparams.n_ctx, llama_n_ctx(ctx_tgt));
+            }
+        }
+
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create MTP context\n", __func__);
@@ -3276,6 +3653,9 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->context.reset(ctx_dft);
     } else if (spec_mtp) {
+        if (mtp_cells != 0) {
+            LOG_WRN("%s: ignoring SANDRUNE_MTP_CELLS=%d (requires a standalone MTP draft model)\n", __func__, mtp_cells);
+        }
         model_path = params.model.path;
 
         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
@@ -3433,6 +3813,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K: {
+                if (std::find(params.types.begin(), params.types.end(),
+                              COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != params.types.end()) {
+                    impls.push_back(std::make_unique<common_speculative_impl_source_cursor>(config.params.ngram_map_k, n_seq));
+                    break;
+                }
                 impls.push_back(
                         std::make_unique<common_speculative_impl_ngram_map_k>(
                             get_common_ngram_map(config.type, config.params.ngram_map_k), n_seq));

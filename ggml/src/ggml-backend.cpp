@@ -20,6 +20,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1194,6 +1197,18 @@ struct ggml_backend_sched_split {
     struct ggml_cgraph graph;
 };
 
+// the schedulers that share their compute buffers, see ggml_backend_sched_share_buffers
+struct ggml_backend_sched_shared {
+    std::mutex mtx;
+    std::condition_variable cv;
+    int n_refs = 1;
+    ggml_backend_sched_t user  = nullptr; // the scheduler that used the buffers last
+    ggml_backend_sched_t owner = nullptr; // the scheduler currently holding exclusive host ownership
+    std::thread::id owner_thread {};
+    bool owner_active = false;
+    int  lease_depth  = 0;
+};
+
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
@@ -1269,6 +1284,11 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // set when the compute buffers are shared with other schedulers, see ggml_backend_sched_share_buffers
+    struct ggml_backend_sched_shared * shared;
+    // the compute buffers were taken from another scheduler, which reserved them
+    bool buffers_borrowed;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2088,6 +2108,108 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 }
 
+static void ggml_backend_sched_on_realloc(ggml_backend_sched_t sched, bool backend_ids_changed, bool graph_size_changed) {
+    if (sched->callback_realloc != NULL) {
+        sched->callback_realloc(sched, &sched->graph, backend_ids_changed, graph_size_changed, sched->callback_realloc_user_data);
+    }
+
+    if (sched->debug_realloc > 0) {
+        // we are interested only in situations where the graph was reallocated even though its size remained the same [GGML_SCHED_DEBUG_REALLOC]
+        // example: https://github.com/ggml-org/llama.cpp/pull/17143
+        const bool unexpected = !backend_ids_changed && !graph_size_changed;
+
+        if (unexpected || sched->debug_realloc > 1) {
+            GGML_ABORT("%s: unexpected graph reallocation (graph size = %d, nodes = %d, leafs = %d), debug_realloc = %d\n", __func__,
+                    sched->graph_size, sched->graph.n_nodes, sched->graph.n_leafs, sched->debug_realloc);
+        }
+    }
+}
+
+static size_t ggml_backend_sched_get_buffers_size(ggml_backend_sched_t sched) {
+    size_t size = 0;
+    for (int i = 0; i < sched->n_backends; i++) {
+        size += ggml_gallocr_get_buffer_size(sched->galloc, i);
+    }
+    return size;
+}
+
+// wait until no other thread holds exclusive ownership (persistent or in-flight) of the shared compute buffers
+// caller must hold sched->shared->mtx when sched->shared != NULL
+static void ggml_backend_sched_wait_lease_locked(ggml_backend_sched_t sched, std::unique_lock<std::mutex> & lock) {
+    struct ggml_backend_sched_shared * shared = sched->shared;
+    if (shared == NULL) {
+        return;
+    }
+    const std::thread::id self = std::this_thread::get_id();
+    shared->cv.wait(lock, [&]() {
+        return (!shared->owner_active && shared->lease_depth == 0) || shared->owner_thread == self;
+    });
+}
+
+// RAII in-flight exclusive lease guard: acquires shared->mtx only for lease state transitions so the mutex
+// is never held across backend compute, synchronization, or user callbacks (eval/copy/realloc).
+struct ggml_backend_sched_lease_scope {
+    struct ggml_backend_sched_shared * shared = NULL;
+
+    explicit ggml_backend_sched_lease_scope(ggml_backend_sched_t sched) : shared(sched ? sched->shared : NULL) {
+        if (shared != NULL) {
+            std::unique_lock<std::mutex> lock(shared->mtx);
+            ggml_backend_sched_wait_lease_locked(sched, lock);
+            shared->owner_thread = std::this_thread::get_id();
+            shared->lease_depth++;
+        }
+    }
+
+    ~ggml_backend_sched_lease_scope() {
+        if (shared != NULL) {
+            std::unique_lock<std::mutex> lock(shared->mtx);
+            GGML_ASSERT(shared->lease_depth > 0);
+            shared->lease_depth--;
+            if (!shared->owner_active && shared->lease_depth == 0) {
+                shared->cv.notify_all();
+            }
+        }
+    }
+
+    void hold_persistent(ggml_backend_sched_t sched) {
+        if (shared != NULL) {
+            std::unique_lock<std::mutex> lock(shared->mtx);
+            shared->owner        = sched;
+            shared->owner_thread = std::this_thread::get_id();
+            shared->owner_active = true;
+        }
+    }
+
+    void release_persistent(ggml_backend_sched_t sched) {
+        if (shared != NULL) {
+            std::unique_lock<std::mutex> lock(shared->mtx);
+            if (shared->owner_active && shared->owner == sched && shared->owner_thread == std::this_thread::get_id()) {
+                shared->owner        = NULL;
+                shared->owner_active = false;
+                if (shared->lease_depth == 0) {
+                    shared->cv.notify_all();
+                }
+            }
+        }
+    }
+};
+
+// make sched the user of the compute buffers it shares with other schedulers
+// the previous user may still compute its graph, or copy split inputs from the buffers
+// caller must hold an active ggml_backend_sched_lease_scope when sched->shared != NULL
+static void ggml_backend_sched_use_buffers_leased(ggml_backend_sched_t sched) {
+    struct ggml_backend_sched_shared * shared = sched->shared;
+    if (shared == NULL || shared->user == sched) {
+        return;
+    }
+    if (shared->user != NULL) {
+        for (int i = 0; i < shared->user->n_backends; i++) {
+            ggml_backend_synchronize(shared->user->backends[i]);
+        }
+    }
+    shared->user = sched;
+}
+
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     bool backend_ids_changed = false;
     for (int i = 0; i < sched->graph.n_nodes; i++) {
@@ -2116,19 +2238,10 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         // a reallocation with an unchanged graph size means that the previous reservation was not sufficient
         const bool graph_size_changed = sched->prev_graph_size != sched->graph_size;
 
-        if (sched->callback_realloc != NULL) {
-            sched->callback_realloc(sched, &sched->graph, backend_ids_changed, graph_size_changed, sched->callback_realloc_user_data);
-        }
-
-        if (sched->debug_realloc > 0) {
-            // we are interested only in situations where the graph was reallocated even though its size remained the same [GGML_SCHED_DEBUG_REALLOC]
-            // example: https://github.com/ggml-org/llama.cpp/pull/17143
-            const bool unexpected = !backend_ids_changed && !graph_size_changed;
-
-            if (unexpected || sched->debug_realloc > 1) {
-                GGML_ABORT("%s: unexpected graph reallocation (graph size = %d, nodes = %d, leafs = %d), debug_realloc = %d\n", __func__,
-                        sched->graph_size, sched->graph.n_nodes, sched->graph.n_leafs, sched->debug_realloc);
-            }
+        // a scheduler with borrowed buffers plans each new graph in the buffers reserved by another scheduler,
+        // so only a growth of the buffers is a reallocation
+        if (!sched->buffers_borrowed) {
+            ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
         }
 
         // the re-allocation may cause the split inputs to be moved to a different address
@@ -2137,9 +2250,15 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             ggml_backend_synchronize(sched->backends[i]);
         }
 
+        const size_t size_prev = sched->buffers_borrowed ? ggml_backend_sched_get_buffers_size(sched) : 0;
+
         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
+        }
+
+        if (sched->buffers_borrowed && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
+            ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
         }
         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
@@ -2455,6 +2574,32 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
     }
+    if (sched->shared != NULL) {
+        struct ggml_backend_sched_shared * shared = sched->shared;
+        bool last_ref = false;
+        {
+            std::unique_lock<std::mutex> lock(shared->mtx);
+            ggml_backend_sched_wait_lease_locked(sched, lock);
+            // the backends can be freed before the scheduler, so the graph of the scheduler must be done already
+            if (shared->user == sched) {
+                shared->user = NULL;
+            }
+            if (shared->owner == sched) {
+                shared->owner        = NULL;
+                shared->owner_active = false;
+                if (shared->lease_depth == 0) {
+                    shared->cv.notify_all();
+                }
+            }
+            ggml_gallocr_free(sched->galloc);
+            sched->galloc = NULL;
+            last_ref = (--shared->n_refs == 0);
+        }
+        if (last_ref) {
+            delete shared;
+        }
+        sched->shared = NULL;
+    }
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
@@ -2482,7 +2627,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched);
 }
 
-void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
+static void ggml_backend_sched_reset_locked(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     // reset state for the next run
     if (!sched->is_reset) {
@@ -2495,41 +2640,118 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     sched->is_alloc = false;
 }
 
+static void ggml_backend_sched_synchronize_locked(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    for (int i = 0; i < sched->n_backends; i++) {
+        ggml_backend_synchronize(sched->backends[i]);
+    }
+    if (!sched->is_alloc) {
+        // if the graph is not already allocated, always use copy 0 after a synchronization
+        // this ensures that during generation the same copy is used every time,
+        // which avoids changes in the graph that could cause CUDA or other graphs to be disabled
+        sched->next_copy = 0;
+    }
+}
+
+void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    ggml_backend_sched_lease_scope lease(sched);
+    ggml_backend_sched_reset_locked(sched);
+    lease.release_persistent(sched);
+}
+
 void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
     GGML_ASSERT(sizes);
 
-    ggml_backend_sched_reset(sched);
+    ggml_backend_sched_lease_scope lease(sched);
 
-    ggml_backend_sched_synchronize(sched);
+    ggml_backend_sched_reset_locked(sched);
+
+    ggml_backend_sched_synchronize_locked(sched);
 
     ggml_backend_sched_split_graph(sched, measure_graph);
 
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+    lease.release_persistent(sched);
 }
 
 bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
 
-    ggml_backend_sched_synchronize(sched);
+    ggml_backend_sched_lease_scope lease(sched);
+
+    ggml_backend_sched_use_buffers_leased(sched);
+    ggml_backend_sched_synchronize_locked(sched);
 
     ggml_backend_sched_split_graph(sched, measure_graph);
 
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+        lease.release_persistent(sched);
         return false;
     }
 
-    ggml_backend_sched_reset(sched);
+    ggml_backend_sched_reset_locked(sched);
+    lease.release_persistent(sched);
 
     return true;
 }
 
-bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+void ggml_backend_sched_share_buffers(ggml_backend_sched_t sched, ggml_backend_sched_t src) {
+    GGML_ASSERT(sched && src && sched != src);
+    GGML_ASSERT(sched->n_backends == src->n_backends);
+    for (int i = 0; i < sched->n_backends; i++) {
+        GGML_ASSERT(ggml_backend_get_device(sched->backends[i]) == ggml_backend_get_device(src->backends[i]));
+    }
+
+    static std::mutex sched_share_init_mtx;
+    {
+        std::lock_guard<std::mutex> init_lock(sched_share_init_mtx);
+        if (src->shared == NULL) {
+            src->shared = new ggml_backend_sched_shared();
+            src->shared->n_refs = 1;
+            src->shared->user   = src;
+        }
+    }
+    ggml_backend_sched_lease_scope lease(src);
+    if (sched->shared == src->shared) {
+        return;
+    }
+    GGML_ASSERT(sched->shared == NULL && "the scheduler already shares its buffers");
+
+    ggml_backend_sched_synchronize_locked(sched);
+    ggml_gallocr_share_buffers(sched->galloc, src->galloc);
+
+    {
+        std::lock_guard<std::mutex> lock(src->shared->mtx);
+        sched->shared = src->shared;
+        sched->shared->n_refs++;
+        sched->buffers_borrowed = true;
+        sched->is_alloc = false;
+    }
+}
+
+bool ggml_backend_sched_acquire(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    ggml_backend_sched_lease_scope lease(sched);
+    ggml_backend_sched_use_buffers_leased(sched);
+    const bool valid = sched->is_alloc && ggml_gallocr_alloc_is_valid(sched->galloc);
+    if (valid) {
+        lease.hold_persistent(sched);
+    } else {
+        lease.release_persistent(sched);
+    }
+    return valid;
+}
+
+static bool ggml_backend_sched_alloc_graph_leased(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
     GGML_ASSERT(!sched->is_alloc);
+
+    ggml_backend_sched_use_buffers_leased(sched);
 
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
@@ -2545,7 +2767,20 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     return true;
 }
 
+bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    GGML_ASSERT(sched);
+    ggml_backend_sched_lease_scope lease(sched);
+    const bool ok = ggml_backend_sched_alloc_graph_leased(sched, graph);
+    if (ok) {
+        lease.hold_persistent(sched);
+    } else {
+        lease.release_persistent(sched);
+    }
+    return ok;
+}
+
 enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    GGML_ASSERT(sched);
     enum ggml_status err = ggml_backend_sched_graph_compute_async(sched, graph);
     ggml_backend_sched_synchronize(sched);
     return err;
@@ -2553,30 +2788,34 @@ enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, st
 
 enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
+    ggml_backend_sched_lease_scope lease(sched);
     if (!sched->is_reset && !sched->is_alloc) {
-        ggml_backend_sched_reset(sched);
+        ggml_backend_sched_reset_locked(sched);
     }
 
     if (!sched->is_alloc) {
-        if (!ggml_backend_sched_alloc_graph(sched, graph)) {
+        if (!ggml_backend_sched_alloc_graph_leased(sched, graph)) {
+            lease.release_persistent(sched);
             return GGML_STATUS_ALLOC_FAILED;
         }
+    } else if (!ggml_gallocr_alloc_is_valid(sched->galloc)) {
+        // Keep is_alloc sticky so retrying the same invalidated graph without reset() + fresh alloc_graph() stays rejected
+        GGML_LOG_ERROR("%s: graph allocation was invalidated by a shared scheduler\n", __func__);
+        lease.release_persistent(sched);
+        return GGML_STATUS_ALLOC_FAILED;
     }
+
+    lease.hold_persistent(sched);
+    ggml_backend_sched_use_buffers_leased(sched);
 
     return ggml_backend_sched_compute_splits(sched);
 }
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
-    for (int i = 0; i < sched->n_backends; i++) {
-        ggml_backend_synchronize(sched->backends[i]);
-    }
-    if (!sched->is_alloc) {
-        // if the graph is not already allocated, always use copy 0 after a synchronization
-        // this ensures that during generation the same copy is used every time,
-        // which avoids changes in the graph that could cause CUDA or other graphs to be disabled
-        sched->next_copy = 0;
-    }
+    ggml_backend_sched_lease_scope lease(sched);
+    ggml_backend_sched_synchronize_locked(sched);
+    lease.release_persistent(sched);
 }
 
 void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {
@@ -2628,6 +2867,11 @@ ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched
 
 size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend) {
     GGML_ASSERT(sched);
+    std::unique_lock<std::mutex> lock;
+    if (sched->shared != NULL) {
+        lock = std::unique_lock<std::mutex>(sched->shared->mtx);
+        ggml_backend_sched_wait_lease_locked(sched, lock);
+    }
     int backend_index = ggml_backend_sched_backend_id(sched, backend);
     GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
 

@@ -5,7 +5,9 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
+#include <thread>
 #include <vector>
 
 //
@@ -25,6 +27,16 @@ struct dummy_backend_context {
     bool custom_alloc_buffer_n_called   = false;
     bool custom_get_alloc_size_n_called = false;
 
+    bool   fail_alloc           = false;
+    bool   fail_compute         = false;
+    size_t alloc_fail_threshold = SIZE_MAX;
+
+    std::atomic<int> in_flight     { 0 };
+    std::atomic<int> compute_calls { 0 };
+    std::atomic<int> sync_calls    { 0 };
+
+    size_t peak = 0; // largest allocated_total() after an allocation
+
     size_t allocated_total() const {
         size_t n = 0;
         for (ggml_backend_buffer_t buf : buffers) {
@@ -41,9 +53,13 @@ static const char * dummy_backend_buffer_type_get_name(ggml_backend_buffer_type_
 }
 
 static ggml_backend_buffer_t dummy_backend_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
-    dummy_backend_context * ctx    = (dummy_backend_context *) buft->context;
+    dummy_backend_context * ctx = (dummy_backend_context *) buft->context;
+    if (ctx->fail_alloc || size > ctx->alloc_fail_threshold) {
+        return nullptr;
+    }
     ggml_backend_buffer_t & buffer = ctx->buffers.emplace_back();
     buffer                         = ggml_backend_buffer_init(buft, ctx->buffer_interface, ctx, size);
+    ctx->peak                      = std::max(ctx->peak, ctx->allocated_total());
     return buffer;
 }
 
@@ -134,6 +150,21 @@ static const char * dummy_backend_get_name(ggml_backend_t /*backend*/) {
     return "dummy_backend";
 }
 
+static enum ggml_status dummy_backend_graph_compute(ggml_backend_t backend, ggml_cgraph * /*cgraph*/) {
+    dummy_backend_context * ctx = (dummy_backend_context *) backend->context;
+    const int cur = ctx->in_flight.fetch_add(1, std::memory_order_acq_rel) + 1;
+    GGML_ASSERT(cur == 1 && "concurrent execution on shared compute buffers detected");
+    ctx->compute_calls.fetch_add(1, std::memory_order_relaxed);
+    std::this_thread::yield();
+    ctx->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+    return ctx->fail_compute ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS;
+}
+
+static void dummy_backend_synchronize(ggml_backend_t backend) {
+    dummy_backend_context * ctx = (dummy_backend_context *) backend->context;
+    ctx->sync_calls.fetch_add(1, std::memory_order_relaxed);
+}
+
 // dummy_backend
 
 struct dummy_backend {
@@ -164,6 +195,8 @@ static dummy_backend dummy_backend_init(size_t max_buffer_size, size_t alignment
     b.context->backend.context        = b.context.get();
     b.context->backend.device         = &b.context->device;
     b.context->backend.iface.get_name = dummy_backend_get_name;
+    b.context->backend.iface.graph_compute = dummy_backend_graph_compute;
+    b.context->backend.iface.synchronize   = dummy_backend_synchronize;
 
     b.buffer_type.device              = &b.context->device;
     b.buffer_type.context             = b.context.get();
@@ -1198,6 +1231,420 @@ static void run(const char * name, void (*f)()) {
     printf("PASSED\n");
 }
 
+//
+// schedulers that share compute buffers
+
+static ggml_tensor * make_scale_graph(ggml_context * ctx, ggml_cgraph * graph, size_t size_bytes) {
+    ggml_tensor * out = ggml_scale(ctx, make_input_with_size(ctx, size_bytes), 2.0f);
+    ggml_set_output(out);
+    ggml_build_forward_expand(graph, out);
+    return out;
+}
+
+static ggml_backend_sched_ptr make_sched(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+    return ggml_backend_sched_ptr(ggml_backend_sched_new(&backend, &buft, 1, 16, false, false));
+}
+
+static void test_sched_share_buffers() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+
+    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+    ggml_tensor * out_a = make_scale_graph(ctx_a, graph_a, 64);
+
+    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
+    const size_t size_a = backend.context->allocated_total();
+    GGML_ASSERT(size_a > 0);
+
+    // a smaller graph is allocated in the buffers of A
+    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
+    ggml_tensor * out_b = make_scale_graph(ctx_b, graph_b, 16);
+
+    ggml_backend_sched_ptr sched_b = make_sched(backend_ptr, buft);
+    ggml_backend_sched_share_buffers(sched_b.get(), sched_a.get());
+    GGML_ASSERT(!ggml_backend_sched_acquire(sched_b.get()));
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
+    GGML_ASSERT(backend.context->allocated_total() == size_a);
+    GGML_ASSERT(out_b->buffer == out_a->buffer);
+
+    // both graphs stay allocated
+    GGML_ASSERT(ggml_backend_sched_acquire(sched_a.get()));
+    GGML_ASSERT(ggml_backend_sched_acquire(sched_b.get()));
+
+    // a larger graph grows the shared buffer: the old one is freed first, and the graph of A is no longer allocated
+    auto [ctx_c, graph_c, ctx_c_ptr] = make_context();
+    ggml_tensor * out_c = make_scale_graph(ctx_c, graph_c, 256);
+
+    ggml_backend_sched_reset(sched_b.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_c));
+    const size_t size_c = backend.context->allocated_total();
+    GGML_ASSERT(size_c > size_a);
+    GGML_ASSERT(backend.context->buffers.size() == 1);
+    GGML_ASSERT(backend.context->peak == size_c);
+    GGML_ASSERT(!ggml_backend_sched_acquire(sched_a.get()));
+    GGML_ASSERT(ggml_backend_sched_acquire(sched_b.get()));
+
+    // A builds its graph again (the old tensors point to the freed buffer) and allocates it in the grown buffer, B keeps its graph
+    auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
+    ggml_tensor * out_a2 = make_scale_graph(ctx_a2, graph_a2, 64);
+
+    ggml_backend_sched_reset(sched_a.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
+    GGML_ASSERT(backend.context->allocated_total() == size_c);
+    GGML_ASSERT(out_a2->buffer == out_c->buffer);
+    GGML_ASSERT(ggml_backend_sched_acquire(sched_b.get()));
+
+    // the buffer is freed with the last scheduler that uses it
+    sched_a.reset();
+    GGML_ASSERT(backend.context->allocated_total() == size_c);
+    GGML_ASSERT(ggml_backend_sched_acquire(sched_b.get()));
+    sched_b.reset();
+    GGML_ASSERT(backend.context->allocated_total() == 0);
+}
+
+static int test_n_sync[2];
+
+static void test_backend_synchronize_0(ggml_backend_t /*backend*/) {
+    test_n_sync[0]++;
+}
+
+static void test_backend_synchronize_1(ggml_backend_t /*backend*/) {
+    test_n_sync[1]++;
+}
+
+// a scheduler that starts to use the shared buffers synchronizes the backends of the previous one,
+// which can be different backends (e.g. other streams) of the same device
+static void test_sched_share_buffers_sync() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_buffer_type_t buft = &backend.buffer_type;
+
+    ggml_backend backend_0 = backend.context->backend;
+    ggml_backend backend_1 = backend.context->backend;
+    backend_0.iface.synchronize = test_backend_synchronize_0;
+    backend_1.iface.synchronize = test_backend_synchronize_1;
+
+    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+    make_scale_graph(ctx_a, graph_a, 64);
+    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
+    make_scale_graph(ctx_b, graph_b, 16);
+
+    ggml_backend_sched_ptr sched_a = make_sched(&backend_0, buft);
+    ggml_backend_sched_ptr sched_b = make_sched(&backend_1, buft);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
+
+    ggml_backend_sched_share_buffers(sched_b.get(), sched_a.get());
+    test_n_sync[0] = test_n_sync[1] = 0;
+
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
+    GGML_ASSERT(test_n_sync[0] == 1);
+
+    // B is the user already
+    GGML_ASSERT(ggml_backend_sched_acquire(sched_b.get()));
+    GGML_ASSERT(test_n_sync[0] == 1 && test_n_sync[1] == 0);
+
+    GGML_ASSERT(ggml_backend_sched_acquire(sched_a.get()));
+    GGML_ASSERT(test_n_sync[0] == 1 && test_n_sync[1] == 1);
+
+    // after the user is freed, the next user has nothing to wait for
+    sched_a.reset();
+    GGML_ASSERT(ggml_backend_sched_acquire(sched_b.get()));
+    GGML_ASSERT(test_n_sync[0] == 1 && test_n_sync[1] == 1);
+}
+
+static void dummy_backend_buffer_reset(ggml_backend_buffer_t /*buffer*/) {}
+
+// when a reset of the buffer frees tensor state (e.g. extras), allocating a graph invalidates the graphs of the other schedulers
+static void test_sched_share_buffers_reset() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    backend.context->buffer_interface.reset = dummy_backend_buffer_reset;
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+
+    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+    make_scale_graph(ctx_a, graph_a, 64);
+    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
+    make_scale_graph(ctx_b, graph_b, 16);
+
+    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
+    ggml_backend_sched_ptr sched_b = make_sched(backend_ptr, buft);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
+    ggml_backend_sched_share_buffers(sched_b.get(), sched_a.get());
+
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
+    GGML_ASSERT(!ggml_backend_sched_acquire(sched_a.get()));
+    GGML_ASSERT(ggml_backend_sched_acquire(sched_b.get()));
+
+    // the tensors of graph_a are already allocated, so A builds its graph again
+    auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
+    make_scale_graph(ctx_a2, graph_a2, 64);
+
+    ggml_backend_sched_reset(sched_a.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
+    GGML_ASSERT(ggml_backend_sched_acquire(sched_a.get()));
+    GGML_ASSERT(!ggml_backend_sched_acquire(sched_b.get()));
+}
+
+// P1-1: failed growth on a shared buffer leaves it NULL; partners must cleanly re-reserve on reset + fresh alloc without SIGSEGV
+static void test_sched_share_buffers_oom_recovery() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+
+    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+    make_scale_graph(ctx_a, graph_a, 64);
+    auto [ctx_b_big, graph_b_big, ctx_b_big_ptr] = make_context();
+    make_scale_graph(ctx_b_big, graph_b_big, 512);
+
+    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
+    ggml_backend_sched_ptr sched_b = make_sched(backend_ptr, buft);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
+    ggml_backend_sched_share_buffers(sched_b.get(), sched_a.get());
+    const size_t size_a = backend.context->allocated_total();
+    GGML_ASSERT(size_a > 0);
+
+    // Inject OOM during growth in sched_b (old shared buffer is freed, replacement allocation fails)
+    backend.context->alloc_fail_threshold = size_a;
+    GGML_ASSERT(!ggml_backend_sched_alloc_graph(sched_b.get(), graph_b_big));
+    GGML_ASSERT(backend.context->allocated_total() == 0);
+    GGML_ASSERT(!ggml_backend_sched_acquire(sched_a.get()));
+    GGML_ASSERT(!ggml_backend_sched_acquire(sched_b.get()));
+
+    // Recover cleanly on both sched_a and sched_b once memory is available again
+    backend.context->alloc_fail_threshold = SIZE_MAX;
+    auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
+    make_scale_graph(ctx_a2, graph_a2, 64);
+    ggml_backend_sched_reset(sched_a.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
+    GGML_ASSERT(backend.context->allocated_total() >= size_a);
+    GGML_ASSERT(ggml_backend_sched_acquire(sched_a.get()));
+
+    auto [ctx_b2, graph_b2, ctx_b2_ptr] = make_context();
+    make_scale_graph(ctx_b2, graph_b2, 32);
+    ggml_backend_sched_reset(sched_b.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b2));
+    GGML_ASSERT(ggml_backend_sched_acquire(sched_b.get()));
+}
+
+// P1-2: stale-generation graphs must be rejected before dispatch in BOTH sync and async compute paths
+static void test_sched_share_buffers_stale_compute() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+
+    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+    make_scale_graph(ctx_a, graph_a, 64);
+    auto [ctx_b_big, graph_b_big, ctx_b_big_ptr] = make_context();
+    make_scale_graph(ctx_b_big, graph_b_big, 512);
+
+    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
+    ggml_backend_sched_ptr sched_b = make_sched(backend_ptr, buft);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
+    ggml_backend_sched_share_buffers(sched_b.get(), sched_a.get());
+
+    // Partner growth invalidates sched_a's tensor addresses
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b_big));
+
+    backend.context->compute_calls.store(0);
+    GGML_ASSERT(ggml_backend_sched_graph_compute_async(sched_a.get(), graph_a) == GGML_STATUS_ALLOC_FAILED);
+    // Retrying the same invalidated graph without explicit reset() + fresh alloc_graph() MUST also fail
+    GGML_ASSERT(ggml_backend_sched_graph_compute_async(sched_a.get(), graph_a) == GGML_STATUS_ALLOC_FAILED);
+    GGML_ASSERT(!ggml_backend_sched_acquire(sched_a.get()));
+    GGML_ASSERT(backend.context->compute_calls.load() == 0);
+
+    // Re-allocate sched_a and invalidate again via buffer growth, then verify sync compute rejects stale generation + retries
+    auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
+    make_scale_graph(ctx_a2, graph_a2, 64);
+    ggml_backend_sched_reset(sched_a.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
+
+    auto [ctx_b_bigger, graph_b_bigger, ctx_b_bigger_ptr] = make_context();
+    make_scale_graph(ctx_b_bigger, graph_b_bigger, 2048);
+    ggml_backend_sched_reset(sched_b.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b_bigger));
+
+    backend.context->compute_calls.store(0);
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched_a.get(), graph_a2) == GGML_STATUS_ALLOC_FAILED);
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched_a.get(), graph_a2) == GGML_STATUS_ALLOC_FAILED);
+    GGML_ASSERT(backend.context->compute_calls.load() == 0);
+}
+
+// New P1: ggml_backend_sched_graph_compute must synchronize unconditionally even when compute returns an error
+static void test_sched_graph_compute_error_sync() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    backend.context->fail_compute = true;
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+
+    auto [ctx, graph, ctx_ptr] = make_context();
+    make_scale_graph(ctx, graph, 64);
+
+    ggml_backend_sched_ptr sched = make_sched(backend_ptr, buft);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    backend.context->sync_calls.store(0);
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_FAILED);
+    GGML_ASSERT(backend.context->sync_calls.load() >= 1);
+}
+
+// P1-3: concurrent real-CPU callers using acquire() -> tensor_set() -> compute_async() -> tensor_get() -> synchronize()
+// must never overwrite each other's shared compute-buffer inputs (reproduces 6 vs 28 interleaving bug)
+static void test_sched_share_buffers_concurrent_cpu_inputs() {
+    ggml_backend_load_all();
+    ggml_backend_t cpu_a = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    ggml_backend_t cpu_b = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    GGML_ASSERT(cpu_a != nullptr && cpu_b != nullptr);
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(cpu_a);
+
+    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+    ggml_tensor * in_a  = make_input_1d(ctx_a, 16);
+    ggml_tensor * out_a = ggml_scale(ctx_a, in_a, 2.0f);
+    ggml_set_output(out_a);
+    ggml_build_forward_expand(graph_a, out_a);
+
+    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
+    ggml_tensor * in_b  = make_input_1d(ctx_b, 16);
+    ggml_tensor * out_b = ggml_scale(ctx_b, in_b, 2.0f);
+    ggml_set_output(out_b);
+    ggml_build_forward_expand(graph_b, out_b);
+
+    ggml_backend_sched_ptr sched_a = make_sched(cpu_a, buft);
+    ggml_backend_sched_ptr sched_b = make_sched(cpu_b, buft);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
+    ggml_backend_sched_share_buffers(sched_b.get(), sched_a.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
+    // Release setup thread's lease before handing schedulers to concurrent worker threads
+    ggml_backend_sched_synchronize(sched_b.get());
+
+    auto worker = [](ggml_backend_sched_t sched, ggml_cgraph * graph, ggml_tensor * in, ggml_tensor * out, float val) {
+        std::vector<float> inp(16, val);
+        std::vector<float> res(16, 0.0f);
+        for (int iter = 0; iter < 64; ++iter) {
+            GGML_ASSERT(ggml_backend_sched_acquire(sched));
+            ggml_backend_tensor_set(in, inp.data(), 0, inp.size() * sizeof(float));
+            std::this_thread::yield(); // attempt to provoke cross-thread input aliasing
+            GGML_ASSERT(ggml_backend_sched_graph_compute_async(sched, graph) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(out, res.data(), 0, res.size() * sizeof(float));
+            ggml_backend_sched_synchronize(sched);
+            for (float v : res) {
+                GGML_ASSERT(v == val * 2.0f);
+            }
+        }
+    };
+
+    std::thread t_a(worker, sched_a.get(), graph_a, in_a, out_a, 3.0f);
+    std::thread t_b(worker, sched_b.get(), graph_b, in_b, out_b, 14.0f);
+    t_a.join();
+    t_b.join();
+
+    sched_b.reset();
+    sched_a.reset();
+    ggml_backend_free(cpu_b);
+    ggml_backend_free(cpu_a);
+}
+
+// P1-3: concurrent host threads sharing compute buffers serialize ownership cleanly without aliasing
+static void test_sched_share_buffers_concurrent() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+
+    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
+    ggml_backend_sched_ptr sched_b = make_sched(backend_ptr, buft);
+    ggml_backend_sched_share_buffers(sched_b.get(), sched_a.get());
+
+    auto worker = [&](ggml_backend_sched_t sched, int64_t base_size) {
+        for (int iter = 0; iter < 64; ++iter) {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            make_scale_graph(ctx, graph, base_size + (iter % 4) * 32);
+            ggml_backend_sched_reset(sched);
+            enum ggml_status st = ggml_backend_sched_graph_compute(sched, graph);
+            GGML_ASSERT(st == GGML_STATUS_SUCCESS);
+        }
+    };
+
+    std::thread t_a(worker, sched_a.get(), 64);
+    std::thread t_b(worker, sched_b.get(), 96);
+    t_a.join();
+    t_b.join();
+    GGML_ASSERT(backend.context->compute_calls.load() == 128);
+}
+
+// P1 callback reentry: eval and realloc callbacks calling ggml_backend_sched_get_buffer_size()
+// on a shared scheduler must never deadlock and must still release the lease cleanly for peer threads
+static void test_sched_share_buffers_callback_reentry() {
+    // Use 2 backends (n_buffers == 2) so ggml_gallocr_alloc_graph triggers ggml_backend_sched_on_realloc
+    dummy_backend backend0 = dummy_backend_init(SIZE_MAX);
+    dummy_backend backend1 = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backends[2] = { &backend0.context->backend, &backend1.context->backend };
+    ggml_backend_buffer_type_t bufts[2]    = { &backend0.buffer_type,      &backend1.buffer_type };
+
+    ggml_backend_sched_ptr sched_a(ggml_backend_sched_new(backends, bufts, 2, 16, false, false));
+    ggml_backend_sched_ptr sched_b(ggml_backend_sched_new(backends, bufts, 2, 16, false, false));
+    ggml_backend_sched_share_buffers(sched_b.get(), sched_a.get());
+
+    struct cb_state {
+        ggml_backend_sched_t sched;
+        ggml_backend_sched_t peer;
+        ggml_backend_t       backend0;
+        ggml_backend_t       backend1;
+        int                  eval_ask_calls   = 0;
+        int                  eval_after_calls = 0;
+        int                  realloc_calls    = 0;
+        size_t               last_size        = 0;
+    } state{ sched_a.get(), sched_b.get(), backends[0], backends[1] };
+
+    auto eval_cb = [](struct ggml_tensor * /*t*/, bool ask, void * user_data) -> bool {
+        auto * st = static_cast<cb_state *>(user_data);
+        const size_t sz_self0 = ggml_backend_sched_get_buffer_size(st->sched, st->backend0);
+        const size_t sz_self1 = ggml_backend_sched_get_buffer_size(st->sched, st->backend1);
+        const size_t sz_peer0 = ggml_backend_sched_get_buffer_size(st->peer,  st->backend0);
+        const size_t sz_peer1 = ggml_backend_sched_get_buffer_size(st->peer,  st->backend1);
+        GGML_ASSERT(sz_self0 == sz_peer0 && sz_self1 == sz_peer1 && (sz_self0 + sz_self1) > 0);
+        st->last_size = sz_self0 + sz_self1;
+        if (ask) {
+            st->eval_ask_calls++;
+        } else {
+            st->eval_after_calls++;
+        }
+        return true;
+    };
+
+    auto realloc_cb = [](ggml_backend_sched_t sched, struct ggml_cgraph * /*graph*/,
+                         bool /*backend_ids_changed*/, bool /*graph_size_changed*/, void * user_data) {
+        auto * st = static_cast<cb_state *>(user_data);
+        (void) ggml_backend_sched_get_buffer_size(sched, st->backend0);
+        (void) ggml_backend_sched_get_buffer_size(sched, st->backend1);
+        st->realloc_calls++;
+    };
+
+    ggml_backend_sched_set_eval_callback(sched_a.get(), eval_cb, &state);
+    ggml_backend_sched_set_realloc_callback(sched_a.get(), realloc_cb, &state);
+
+    auto [ctx_small, graph_small, ctx_small_ptr] = make_context();
+    make_scale_graph(ctx_small, graph_small, 64);
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched_a.get(), graph_small) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(state.eval_ask_calls > 0 && state.eval_after_calls > 0);
+    GGML_ASSERT(state.realloc_calls >= 1);
+    GGML_ASSERT(state.last_size > 0);
+
+    // Trigger a larger reallocation on sched_a to exercise realloc_cb + eval_cb reentry again
+    auto [ctx_large, graph_large, ctx_large_ptr] = make_context();
+    make_scale_graph(ctx_large, graph_large, 512);
+    ggml_backend_sched_reset(sched_a.get());
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched_a.get(), graph_large) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(state.realloc_calls >= 2);
+
+    // Verify the lease was cleanly released so another thread can immediately compute on peer sched_b
+    std::thread peer_thread([&]() {
+        auto [ctx_peer, graph_peer, ctx_peer_ptr] = make_context();
+        make_scale_graph(ctx_peer, graph_peer, 64);
+        ggml_backend_sched_reset(sched_b.get());
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched_b.get(), graph_peer) == GGML_STATUS_SUCCESS);
+    });
+    peer_thread.join();
+}
+
 int main() {
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
     run("test_max_size_tensor_too_large", test_max_size_tensor_too_large);
@@ -1214,6 +1661,15 @@ int main() {
     run("test_reallocation", test_reallocation);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
+    run("test_sched_share_buffers", test_sched_share_buffers);
+    run("test_sched_share_buffers_sync", test_sched_share_buffers_sync);
+    run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
+    run("test_sched_share_buffers_oom_recovery", test_sched_share_buffers_oom_recovery);
+    run("test_sched_share_buffers_stale_compute", test_sched_share_buffers_stale_compute);
+    run("test_sched_graph_compute_error_sync", test_sched_graph_compute_error_sync);
+    run("test_sched_share_buffers_concurrent", test_sched_share_buffers_concurrent);
+    run("test_sched_share_buffers_concurrent_cpu_inputs", test_sched_share_buffers_concurrent_cpu_inputs);
+    run("test_sched_share_buffers_callback_reentry", test_sched_share_buffers_callback_reentry);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);

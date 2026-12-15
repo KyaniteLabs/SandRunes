@@ -458,3 +458,4 @@ if (TARGET gguf-model-data)
 endif()
 
 llama_build(test-kv-state-policy.cpp)
+llama_build_and_test(test-qwen4-1m-remediation.cpp LABEL behavior)

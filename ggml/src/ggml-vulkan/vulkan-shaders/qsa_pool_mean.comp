@@ -1,0 +1,64 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Fused QSA pool mean over 4 raw indexer keys (width = 128).
+// Uses 16-bit storage addressing (k_row_stride & k_off in uint16 units = bytes / 2)
+// so any 2-byte aligned tensor or view offset works across all minStorageBufferOffsetAlignment values.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint n_pools;
+    uint k_row_stride; // row stride in uint16 units (bytes / 2)
+    uint k_off;        // tensor offset in uint16 units (bytes / 2)
+    uint ids_off;      // in int32 elements
+    uint dst_off;      // in float elements
+};
+
+layout(binding = 0, std430) readonly  buffer KBuf   { uint16_t data_k[];   };
+layout(binding = 1, std430) readonly  buffer IdsBuf { int      data_ids[]; };
+layout(binding = 2, std430) writeonly buffer DstBuf { float    data_dst[]; };
+
+float load_key_elem(uint cell, uint i) {
+#if defined(DATA_A_Q4_0)
+    // block_q4_0 = 18 B = 9 uint16: [0]=fp16 d, [1..8]=16 bytes qs
+    const uint blk    = k_off + cell * k_row_stride + (i >> 5u) * 9u;
+    const uint in_blk = i & 31u;
+    const uint b_idx  = in_blk & 15u;
+    const uint w16    = uint(data_k[blk + 1u + (b_idx >> 1u)]);
+    const uint byte_v = ((b_idx & 1u) != 0u) ? (w16 >> 8u) : (w16 & 0xFFu);
+    const uint nib    = (in_blk >= 16u) ? (byte_v >> 4u) : (byte_v & 0xFu);
+    const float d     = unpackHalf2x16(uint(data_k[blk])).x;
+    return float(int(nib) - 8) * d;
+#elif defined(DATA_A_Q8_0)
+    // block_q8_0 = 34 B = 17 uint16: [0]=fp16 d, [1..16]=32 int8 qs
+    const uint blk    = k_off + cell * k_row_stride + (i >> 5u) * 17u;
+    const uint in_blk = i & 31u;
+    const uint w16    = uint(data_k[blk + 1u + (in_blk >> 1u)]);
+    const int  raw8   = int(((in_blk & 1u) != 0u) ? (w16 >> 8u) : (w16 & 0xFFu));
+    const int  s8     = (raw8 << 24) >> 24;
+    const float d     = unpackHalf2x16(uint(data_k[blk])).x;
+    return float(s8) * d;
+#elif defined(DATA_A_F16)
+    return unpackHalf2x16(uint(data_k[k_off + cell * k_row_stride + i])).x;
+#endif
+}
+
+void main() {
+    const uint pool = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint i    = gl_LocalInvocationID.x;
+    if (pool >= n_pools) {
+        return;
+    }
+
+    const uint id_base = ids_off + 4u * pool;
+    float sum = load_key_elem(uint(data_ids[id_base + 0u]), i);
+    sum += load_key_elem(uint(data_ids[id_base + 1u]), i);
+    sum += load_key_elem(uint(data_ids[id_base + 2u]), i);
+    sum += load_key_elem(uint(data_ids[id_base + 3u]), i);
+
+    data_dst[dst_off + pool * 128u + i] = sum * 0.25;
+}

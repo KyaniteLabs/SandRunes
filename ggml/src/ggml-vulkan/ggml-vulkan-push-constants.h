@@ -301,6 +301,69 @@ struct vk_op_top_k_mask_push_constants {
     uint32_t d_offset;
 };
 
+struct vk_op_top_k_rows_push_constants {
+    uint32_t n_kv;
+    uint32_t n_res;
+    uint32_t n_top;
+    uint32_t n_pick;
+    uint32_t n_blk;
+    uint32_t n_extra;
+    uint32_t n_group;
+    uint32_t has_score;
+
+    uint32_t ne1;
+    uint32_t n_grp1;
+    uint32_t ne2;
+    uint32_t pad0;
+
+    uint32_t sd1; uint32_t sd2; uint32_t sd3;
+    uint32_t sk1; uint32_t sk2; uint32_t sk3;
+    uint32_t ss1; uint32_t ss2; uint32_t ss3;
+    uint32_t sb1;
+    uint32_t se1; uint32_t se2; uint32_t se3;
+
+    uint32_t k_offset;
+    uint32_t s_offset;
+    uint32_t b_offset;
+    uint32_t e_offset;
+    uint32_t d_offset;
+};
+static_assert(sizeof(vk_op_top_k_rows_push_constants) <= 128, "top_k_rows push constants exceed 128B Vulkan limit");
+
+struct vk_op_qsa_compact_push_constants {
+    uint32_t pools;
+    uint32_t tokens;
+    uint32_t desc_off;
+    uint32_t dst_off;
+    uint32_t ninf_bits;
+};
+static_assert(sizeof(vk_op_qsa_compact_push_constants) <= 128, "qsa_compact push constants exceed 128B Vulkan limit");
+
+struct vk_op_qsa_pool_mean_push_constants {
+    uint32_t n_pools;
+    uint32_t k_row_stride;
+    uint32_t k_off;
+    uint32_t ids_off;
+    uint32_t dst_off;
+};
+static_assert(sizeof(vk_op_qsa_pool_mean_push_constants) <= 128, "qsa_pool_mean push constants exceed 128B Vulkan limit");
+
+struct vk_op_qsa_decode_scan_push_constants {
+    uint32_t pools;
+    uint32_t n_tokens;
+    uint32_t k_cells;
+    uint32_t k_row_stride;
+    uint32_t q_head_stride;
+    uint32_t q_tok_stride;
+    uint32_t q_off;
+    uint32_t k_off;
+    uint32_t w_off;
+    uint32_t m_off;
+    uint32_t ids_off;
+    uint32_t dst_off;
+};
+static_assert(sizeof(vk_op_qsa_decode_scan_push_constants) <= 128, "qsa_decode_scan push constants exceed 128B Vulkan limit");
+
 struct vk_op_group_experts_small_push_constants {
     uint32_t nei0;
     uint32_t nei1;
@@ -841,6 +904,33 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t spg1, spg2, spg3;
 };
 
+struct vk_op_gated_delta_net_prologue_push_constants {
+    uint32_t H;
+    uint32_t n_tokens;
+    uint32_t n_seqs;
+    uint32_t s_off;
+
+    uint32_t sq1, sq2, sq3;
+    uint32_t sv1, sv2, sv3;
+    uint32_t sb1, sb2, sb3;
+
+    uint32_t neq1, rq3;
+    float scale;
+    float pro_eps;
+    float pro_qk_scale;
+
+    uint32_t q_off;
+    uint32_t k_off;
+    uint32_t v_off;
+    uint32_t alpha_off;
+    uint32_t beta_off;
+    uint32_t state_off;
+    uint32_t dst_off;
+    uint32_t dt_off;
+    uint32_t a_off;
+};
+static_assert(sizeof(vk_op_gated_delta_net_prologue_push_constants) <= 128, "gdn prologue push constants exceed 128B Vulkan limit");
+
 struct vk_op_ssm_scan_push_constants {
     uint32_t nb02, nb03, nb12, nb13;
     uint32_t nb21, nb22, nb31;
@@ -858,6 +948,36 @@ struct vk_op_ssm_conv_push_constants {
     uint32_t nc, ncs, nr, n_t, n_s;
     uint32_t gate_nb1, gate_nb2, gate_off;
 };
+
+struct vk_op_ssm_conv_state_push_constants {
+    uint32_t nr;
+    uint32_t n_t;
+    uint32_t n_s;
+    uint32_t n_dst;
+    uint32_t has_cols;
+
+    uint32_t state_sc;
+    uint32_t state_sj;
+    uint32_t state_ss;
+    uint32_t cols_ss;
+    uint32_t x_st;
+    uint32_t x_ss;
+    uint32_t w_sc;
+    uint32_t store_sc;
+    uint32_t store_sj;
+    uint32_t store_ss;
+    uint32_t dst_st;
+    uint32_t dst_ss;
+
+    uint32_t state_off;
+    uint32_t cols_off;
+    uint32_t x_off;
+    uint32_t w_off;
+    uint32_t store_off;
+    uint32_t dst_off;
+    uint32_t pad0;
+};
+static_assert(sizeof(vk_op_ssm_conv_state_push_constants) <= 128, "ssm_conv_state push constants exceed 128B Vulkan limit");
 
 struct vk_op_conv2d_push_constants {
     uint32_t Cout;
@@ -1136,6 +1256,14 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     p.b_offset = src3  ? get_misalign_bytes(ctx, src3)  / ggml_type_size(src3->type)  : 0;
     p.e_offset = extra ? get_misalign_bytes(ctx, extra) / ggml_type_size(extra->type) : 0;
     p.d_offset = get_misalign_bytes(ctx, dst) / ggml_type_size(dst->type);
+}
+
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_top_k_rows_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    p.k_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
+    p.s_offset = src1 ? get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type) : 0;
+    p.b_offset = src2 ? get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type) : 0;
+    p.e_offset = src3 ? get_misalign_bytes(ctx, src3) / ggml_type_size(src3->type) : 0;
+    p.d_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
 }
 
 template <typename T> size_t push_constant_size(const T &t) {
