@@ -1748,9 +1748,6 @@ struct test_case {
 
         // build graph
         ggml_build_forward_expand(gf, out);
-        if (whole_graph) {
-            ggml_backend_graph_optimize(backend, gf);
-        }
 
         // warmup run
         ggml_status status = ggml_backend_graph_compute(backend, gf);
