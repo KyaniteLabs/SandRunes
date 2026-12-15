@@ -318,10 +318,10 @@ void compute_body(const uint first_row, const uint n0, const uint n1, const uint
 #define DEFINE_Q4_K_ACC(FN, BUF) \
 void FN(const uint first_row, const uint nrows, const uint num_sb, const uint sb_idx, const uint itid8, \
         const uint sh, const bool is_hi_chunk, const float s_lo, const float s_hi, \
-        const vec2 ble0, const vec2 blo0, const vec2 ble1, const vec2 blo1, \
-        const vec2 ble2, const vec2 blo2, const vec2 ble3, const vec2 blo3, \
-        const vec2 bhe0, const vec2 bho0, const vec2 bhe1, const vec2 bho1, \
-        const vec2 bhe2, const vec2 bho2, const vec2 bhe3, const vec2 bho3, \
+        const f16vec2 ble0, const f16vec2 blo0, const f16vec2 ble1, const f16vec2 blo1, \
+        const f16vec2 ble2, const f16vec2 blo2, const f16vec2 ble3, const f16vec2 blo3, \
+        const f16vec2 bhe0, const f16vec2 bho0, const f16vec2 bhe1, const f16vec2 bho1, \
+        const f16vec2 bhe2, const f16vec2 bho2, const f16vec2 bhe3, const f16vec2 bho3, \
         inout float acc[NUM_ROWS]) { \
     if (nrows == 0u) { \
         return; \
@@ -343,30 +343,30 @@ void FN(const uint first_row, const uint nrows, const uint num_sb, const uint sb
         const float sc_hi = float((sp >> 8u) & 63u); \
         const float m_lo  = float(mp & 63u); \
         const float m_hi  = float((mp >> 8u) & 63u); \
-        vec2 plo = vec2(0.0); \
-        vec2 phi = vec2(0.0); \
+        f16vec2 plo = f16vec2(0.0); \
+        f16vec2 phi = f16vec2(0.0); \
         { \
             const uint32_t w = qv.x; const uint32_t w8 = w >> 8u; \
-            plo = fma(vec2(unpackFloat2x16((w  & 0x000F000Fu) | 0x64006400u) + c1024), ble0, fma(vec2(unpackFloat2x16((w8 & 0x000F000Fu) | 0x64006400u) + c1024), blo0, plo)); \
-            phi = fma(vec2(unpackFloat2x16((w  & 0x00F000F0u) | 0x54005400u) + c64),   bhe0, fma(vec2(unpackFloat2x16((w8 & 0x00F000F0u) | 0x54005400u) + c64),   bho0, phi)); \
+            plo = fma(unpackFloat2x16((w  & 0x000F000Fu) | 0x64006400u) + c1024, ble0, fma(unpackFloat2x16((w8 & 0x000F000Fu) | 0x64006400u) + c1024, blo0, plo)); \
+            phi = fma(unpackFloat2x16((w  & 0x00F000F0u) | 0x54005400u) + c64,   bhe0, fma(unpackFloat2x16((w8 & 0x00F000F0u) | 0x54005400u) + c64,   bho0, phi)); \
         } \
         { \
             const uint32_t w = qv.y; const uint32_t w8 = w >> 8u; \
-            plo = fma(vec2(unpackFloat2x16((w  & 0x000F000Fu) | 0x64006400u) + c1024), ble1, fma(vec2(unpackFloat2x16((w8 & 0x000F000Fu) | 0x64006400u) + c1024), blo1, plo)); \
-            phi = fma(vec2(unpackFloat2x16((w  & 0x00F000F0u) | 0x54005400u) + c64),   bhe1, fma(vec2(unpackFloat2x16((w8 & 0x00F000F0u) | 0x54005400u) + c64),   bho1, phi)); \
+            plo = fma(unpackFloat2x16((w  & 0x000F000Fu) | 0x64006400u) + c1024, ble1, fma(unpackFloat2x16((w8 & 0x000F000Fu) | 0x64006400u) + c1024, blo1, plo)); \
+            phi = fma(unpackFloat2x16((w  & 0x00F000F0u) | 0x54005400u) + c64,   bhe1, fma(unpackFloat2x16((w8 & 0x00F000F0u) | 0x54005400u) + c64,   bho1, phi)); \
         } \
         { \
             const uint32_t w = qv.z; const uint32_t w8 = w >> 8u; \
-            plo = fma(vec2(unpackFloat2x16((w  & 0x000F000Fu) | 0x64006400u) + c1024), ble2, fma(vec2(unpackFloat2x16((w8 & 0x000F000Fu) | 0x64006400u) + c1024), blo2, plo)); \
-            phi = fma(vec2(unpackFloat2x16((w  & 0x00F000F0u) | 0x54005400u) + c64),   bhe2, fma(vec2(unpackFloat2x16((w8 & 0x00F000F0u) | 0x54005400u) + c64),   bho2, phi)); \
+            plo = fma(unpackFloat2x16((w  & 0x000F000Fu) | 0x64006400u) + c1024, ble2, fma(unpackFloat2x16((w8 & 0x000F000Fu) | 0x64006400u) + c1024, blo2, plo)); \
+            phi = fma(unpackFloat2x16((w  & 0x00F000F0u) | 0x54005400u) + c64,   bhe2, fma(unpackFloat2x16((w8 & 0x00F000F0u) | 0x54005400u) + c64,   bho2, phi)); \
         } \
         { \
             const uint32_t w = qv.w; const uint32_t w8 = w >> 8u; \
-            plo = fma(vec2(unpackFloat2x16((w  & 0x000F000Fu) | 0x64006400u) + c1024), ble3, fma(vec2(unpackFloat2x16((w8 & 0x000F000Fu) | 0x64006400u) + c1024), blo3, plo)); \
-            phi = fma(vec2(unpackFloat2x16((w  & 0x00F000F0u) | 0x54005400u) + c64),   bhe3, fma(vec2(unpackFloat2x16((w8 & 0x00F000F0u) | 0x54005400u) + c64),   bho3, phi)); \
+            plo = fma(unpackFloat2x16((w  & 0x000F000Fu) | 0x64006400u) + c1024, ble3, fma(unpackFloat2x16((w8 & 0x000F000Fu) | 0x64006400u) + c1024, blo3, plo)); \
+            phi = fma(unpackFloat2x16((w  & 0x00F000F0u) | 0x54005400u) + c64,   bhe3, fma(unpackFloat2x16((w8 & 0x00F000F0u) | 0x54005400u) + c64,   bho3, phi)); \
         } \
-        const float dlo = plo.x + plo.y; \
-        const float dhi = phi.x + phi.y; \
+        const float dlo = float(plo.x) + float(plo.y); \
+        const float dhi = float(phi.x) + float(phi.y); \
         const float smin = fma(s_lo, m_lo, s_hi * m_hi); \
         acc[r] = fma(dm.x, fma(dlo, sc_lo, dhi * sc_hi), fma(-dm.y, smin, acc[r])); \
     } \
@@ -405,16 +405,24 @@ void compute_body(const uint first_row, const uint n0, const uint n1, const uint
                            ((hv2.x + hv2.y) + (hv2.z + hv2.w)) + ((hv3.x + hv3.y) + (hv3.z + hv3.w));
         const uint sh = (chunk & 1u) * 16u;
         const bool is_hi_chunk = (chunk >= 2u);
+        const f16vec2 ble0 = f16vec2(lv0.xz), blo0 = f16vec2(lv0.yw);
+        const f16vec2 ble1 = f16vec2(lv1.xz), blo1 = f16vec2(lv1.yw);
+        const f16vec2 ble2 = f16vec2(lv2.xz), blo2 = f16vec2(lv2.yw);
+        const f16vec2 ble3 = f16vec2(lv3.xz), blo3 = f16vec2(lv3.yw);
+        const f16vec2 bhe0 = f16vec2(hv0.xz), bho0 = f16vec2(hv0.yw);
+        const f16vec2 bhe1 = f16vec2(hv1.xz), bho1 = f16vec2(hv1.yw);
+        const f16vec2 bhe2 = f16vec2(hv2.xz), bho2 = f16vec2(hv2.yw);
+        const f16vec2 bhe3 = f16vec2(hv3.xz), bho3 = f16vec2(hv3.yw);
         acc_a0(first_row, n0, num_sb, sb_idx, itid8, sh, is_hi_chunk, s_lo, s_hi,
-               lv0.xz, lv0.yw, lv1.xz, lv1.yw, lv2.xz, lv2.yw, lv3.xz, lv3.yw,
-               hv0.xz, hv0.yw, hv1.xz, hv1.yw, hv2.xz, hv2.yw, hv3.xz, hv3.yw, acc0);
+               ble0, blo0, ble1, blo1, ble2, blo2, ble3, blo3,
+               bhe0, bho0, bhe1, bho1, bhe2, bho2, bhe3, bho3, acc0);
         acc_a1(first_row, n1, num_sb, sb_idx, itid8, sh, is_hi_chunk, s_lo, s_hi,
-               lv0.xz, lv0.yw, lv1.xz, lv1.yw, lv2.xz, lv2.yw, lv3.xz, lv3.yw,
-               hv0.xz, hv0.yw, hv1.xz, hv1.yw, hv2.xz, hv2.yw, hv3.xz, hv3.yw, acc1);
+               ble0, blo0, ble1, blo1, ble2, blo2, ble3, blo3,
+               bhe0, bho0, bhe1, bho1, bhe2, bho2, bhe3, bho3, acc1);
 #ifdef FUSE_QKV
         acc_a2(first_row, n2, num_sb, sb_idx, itid8, sh, is_hi_chunk, s_lo, s_hi,
-               lv0.xz, lv0.yw, lv1.xz, lv1.yw, lv2.xz, lv2.yw, lv3.xz, lv3.yw,
-               hv0.xz, hv0.yw, hv1.xz, hv1.yw, hv2.xz, hv2.yw, hv3.xz, hv3.yw, acc2);
+               ble0, blo0, ble1, blo1, ble2, blo2, ble3, blo3,
+               bhe0, bho0, bhe1, bho1, bhe2, bho2, bhe3, bho3, acc2);
 #endif
     }
 }
