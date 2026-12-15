@@ -6440,27 +6440,27 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_top_k_rows_grouped_f16, "top_k_rows_grouped_f16", top_k_rows_grouped_f16_len, top_k_rows_grouped_f16_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {top_k_rows_wg}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_top_k_rows_grouped_f32, "top_k_rows_grouped_f32", top_k_rows_grouped_f32_len, top_k_rows_grouped_f32_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {top_k_rows_wg}, 1);
 
-    ggml_vk_create_pipeline(device, device->pipeline_qsa_compact_indices, "qsa_compact_indices", qsa_compact_indices_len, qsa_compact_indices_data, "main", 2, sizeof(vk_op_qsa_compact_push_constants), {256, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_qsa_compact_mask,    "qsa_compact_mask",    qsa_compact_mask_len,    qsa_compact_mask_data,    "main", 2, sizeof(vk_op_qsa_compact_push_constants), {256, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_qsa_pool_mean_q4_0,  "qsa_pool_mean_q4_0",  qsa_pool_mean_q4_0_len,  qsa_pool_mean_q4_0_data,  "main", 3, sizeof(vk_op_qsa_pool_mean_push_constants), {128, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_qsa_pool_mean_q8_0,  "qsa_pool_mean_q8_0",  qsa_pool_mean_q8_0_len,  qsa_pool_mean_q8_0_data,  "main", 3, sizeof(vk_op_qsa_pool_mean_push_constants), {128, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_qsa_pool_mean_f16,   "qsa_pool_mean_f16",   qsa_pool_mean_f16_len,   qsa_pool_mean_f16_data,   "main", 3, sizeof(vk_op_qsa_pool_mean_push_constants), {128, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_qsa_compact_indices, "qsa_compact_indices", qsa_compact_indices_len, qsa_compact_indices_data, "main", 2, sizeof(vk_op_qsa_compact_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_qsa_compact_mask,    "qsa_compact_mask",    qsa_compact_mask_len,    qsa_compact_mask_data,    "main", 2, sizeof(vk_op_qsa_compact_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_qsa_pool_mean_q4_0,  "qsa_pool_mean_q4_0",  qsa_pool_mean_q4_0_len,  qsa_pool_mean_q4_0_data,  "main", 3, sizeof(vk_op_qsa_pool_mean_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_qsa_pool_mean_q8_0,  "qsa_pool_mean_q8_0",  qsa_pool_mean_q8_0_len,  qsa_pool_mean_q8_0_data,  "main", 3, sizeof(vk_op_qsa_pool_mean_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_qsa_pool_mean_f16,   "qsa_pool_mean_f16",   qsa_pool_mean_f16_len,   qsa_pool_mean_f16_data,   "main", 3, sizeof(vk_op_qsa_pool_mean_push_constants), {1, 1, 1}, {}, 1);
 
     const bool qsa_sg = device->subgroup_clustered && device->subgroup_size >= 4;
     if (qsa_sg) {
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q4_0,       "qsa_decode_scan_q4_0_sg",       qsa_decode_scan_q4_0_sg_len,       qsa_decode_scan_q4_0_sg_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q8_0,       "qsa_decode_scan_q8_0_sg",       qsa_decode_scan_q8_0_sg_len,       qsa_decode_scan_q8_0_sg_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_f16,        "qsa_decode_scan_f16_sg",        qsa_decode_scan_f16_sg_len,        qsa_decode_scan_f16_sg_data,        "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q4_0, "qsa_decode_scan_shape_q4_0_sg", qsa_decode_scan_shape_q4_0_sg_len, qsa_decode_scan_shape_q4_0_sg_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q8_0, "qsa_decode_scan_shape_q8_0_sg", qsa_decode_scan_shape_q8_0_sg_len, qsa_decode_scan_shape_q8_0_sg_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_f16,  "qsa_decode_scan_shape_f16_sg",  qsa_decode_scan_shape_f16_sg_len,  qsa_decode_scan_shape_f16_sg_data,  "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q4_0,       "qsa_decode_scan_q4_0_sg",       qsa_decode_scan_q4_0_sg_len,       qsa_decode_scan_q4_0_sg_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q8_0,       "qsa_decode_scan_q8_0_sg",       qsa_decode_scan_q8_0_sg_len,       qsa_decode_scan_q8_0_sg_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_f16,        "qsa_decode_scan_f16_sg",        qsa_decode_scan_f16_sg_len,        qsa_decode_scan_f16_sg_data,        "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q4_0, "qsa_decode_scan_shape_q4_0_sg", qsa_decode_scan_shape_q4_0_sg_len, qsa_decode_scan_shape_q4_0_sg_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q8_0, "qsa_decode_scan_shape_q8_0_sg", qsa_decode_scan_shape_q8_0_sg_len, qsa_decode_scan_shape_q8_0_sg_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_f16,  "qsa_decode_scan_shape_f16_sg",  qsa_decode_scan_shape_f16_sg_len,  qsa_decode_scan_shape_f16_sg_data,  "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
     } else {
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q4_0,       "qsa_decode_scan_q4_0",       qsa_decode_scan_q4_0_len,       qsa_decode_scan_q4_0_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q8_0,       "qsa_decode_scan_q8_0",       qsa_decode_scan_q8_0_len,       qsa_decode_scan_q8_0_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_f16,        "qsa_decode_scan_f16",        qsa_decode_scan_f16_len,        qsa_decode_scan_f16_data,        "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q4_0, "qsa_decode_scan_shape_q4_0", qsa_decode_scan_shape_q4_0_len, qsa_decode_scan_shape_q4_0_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q8_0, "qsa_decode_scan_shape_q8_0", qsa_decode_scan_shape_q8_0_len, qsa_decode_scan_shape_q8_0_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_f16,  "qsa_decode_scan_shape_f16",  qsa_decode_scan_shape_f16_len,  qsa_decode_scan_shape_f16_data,  "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {64, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q4_0,       "qsa_decode_scan_q4_0",       qsa_decode_scan_q4_0_len,       qsa_decode_scan_q4_0_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_q8_0,       "qsa_decode_scan_q8_0",       qsa_decode_scan_q8_0_len,       qsa_decode_scan_q8_0_data,       "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_f16,        "qsa_decode_scan_f16",        qsa_decode_scan_f16_len,        qsa_decode_scan_f16_data,        "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q4_0, "qsa_decode_scan_shape_q4_0", qsa_decode_scan_shape_q4_0_len, qsa_decode_scan_shape_q4_0_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_q8_0, "qsa_decode_scan_shape_q8_0", qsa_decode_scan_shape_q8_0_len, qsa_decode_scan_shape_q8_0_data, "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_qsa_decode_scan_shape_f16,  "qsa_decode_scan_shape_f16",  qsa_decode_scan_shape_f16_len,  qsa_decode_scan_shape_f16_data,  "main", 6, sizeof(vk_op_qsa_decode_scan_push_constants), {1, 1, 1}, {}, 1);
     }
 
     for (auto &s : device->pipeline_solve_tri_f32) {
@@ -11736,6 +11736,8 @@ void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
 void ggml_vk_qsa_compact_expand(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, bool is_mask) {
     const ggml_tensor * desc = dst->src[0];
     vk_pipeline pipeline = is_mask ? ctx->device->pipeline_qsa_compact_mask : ctx->device->pipeline_qsa_compact_indices;
+    GGML_ASSERT(pipeline != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     const vk_subbuffer desc_buf = ggml_vk_tensor_subbuffer(ctx, desc, true);
     const vk_subbuffer dst_buf  = ggml_vk_tensor_subbuffer(ctx, dst,  true);
@@ -11762,6 +11764,8 @@ void ggml_vk_qsa_pool_mean(ggml_backend_vk_context * ctx, vk_context& subctx, gg
     if      (raw->type == GGML_TYPE_Q4_0) pipeline = ctx->device->pipeline_qsa_pool_mean_q4_0;
     else if (raw->type == GGML_TYPE_Q8_0) pipeline = ctx->device->pipeline_qsa_pool_mean_q8_0;
     else                                  pipeline = ctx->device->pipeline_qsa_pool_mean_f16;
+    GGML_ASSERT(pipeline != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     const vk_subbuffer raw_buf = ggml_vk_tensor_subbuffer(ctx, raw, true);
     const vk_subbuffer ids_buf = ggml_vk_tensor_subbuffer(ctx, ids, true);
@@ -11797,6 +11801,8 @@ void ggml_vk_qsa_decode_scan(ggml_backend_vk_context * ctx, vk_context& subctx, 
         else if (k->type == GGML_TYPE_Q8_0) pipeline = ctx->device->pipeline_qsa_decode_scan_q8_0;
         else                                pipeline = ctx->device->pipeline_qsa_decode_scan_f16;
     }
+    GGML_ASSERT(pipeline != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     const vk_subbuffer q_buf   = ggml_vk_tensor_subbuffer(ctx, q,   true);
     const vk_subbuffer k_buf   = ggml_vk_tensor_subbuffer(ctx, k,   true);
