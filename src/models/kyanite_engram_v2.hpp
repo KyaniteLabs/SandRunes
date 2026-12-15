@@ -1,12 +1,12 @@
 #pragma once
 // ============================================================================
-// Kyanite Engram v2 (`qwen4_ple Q8_0`, `.keng` v1) — Self-Contained C++17 Header
+// Kyanite Engram v2 (`qwen4_ple Q8_0`, `.keng` v1) -- Self-Contained C++17 Header
 // ============================================================================
 // Dual-mode header:
-//   1. Pure C++17 standalone core (`namespace kyanite::engram_v2`) — compiles with
+//   1. Pure C++17 standalone core (`namespace kyanite::engram_v2`) -- compiles with
 //      zero external headers (`g++ -O2 -std=c++17`) for parity & latency testing.
 //   2. `llama.cpp` / GGML integration (`#define KYANITE_ENGRAM_V2_WITH_GGML`
-//      after `#include "models.h"`) — provides `llm_graph_input_kyanite_engram_v2`,
+//      after `#include "models.h"`) -- provides `llm_graph_input_kyanite_engram_v2`,
 //      `attach_graph_input(...)`, and pure-CPU `ggml_custom1_op_t` helper.
 //
 // Zero GPU VRAM for the sparse N-gram table (host-RAM `mmap` read-only).
@@ -537,6 +537,14 @@ public:
         seqs_.erase(seq_id);
     }
 
+    void clear_all() {
+        reset_all();
+    }
+
+    void clear_seq(int32_t seq_id) {
+        reset_seq(seq_id);
+    }
+
     // Record current token at (seq_id, pos) and fetch `n_prev` lagged tokens [pos-1, ..., pos-n_prev].
     void record_and_get_prev(
         int32_t seq_id,
@@ -549,6 +557,9 @@ public:
         auto & hist = seqs_[seq_id];
         if (pos == 0) {
             hist.clear();
+        } else if (pos > 0 && static_cast<size_t>(pos) < hist.size()) {
+            // Purge stale suffix tokens from prior LCP-prefix reuse, KV eviction, or LoopMax rollback.
+            hist.resize(static_cast<size_t>(pos));
         }
         if (pos >= 0) {
             if (static_cast<size_t>(pos) >= hist.size()) {
@@ -557,7 +568,7 @@ public:
             hist[static_cast<size_t>(pos)] = tok_or_dead;
         }
         for (int s = 1; s <= n_prev; ++s) {
-            const int32_t p = pos - s;
+            const int64_t p = (int64_t) pos - (int64_t) s;
             if (p >= 0 && static_cast<size_t>(p) < hist.size()) {
                 prev_out[s - 1] = hist[static_cast<size_t>(p)];
             } else {
@@ -1258,6 +1269,33 @@ public:
         return (it == layer_id_to_slot.end()) ? -1 : it->second;
     }
 
+    int active_pass_count(size_t m, int pass_limit = -1) const {
+        if (m >= layers.size() || max_passes <= 0) {
+            return 0;
+        }
+        const auto & ta = layers[m].tanh_alpha;
+        int lim = std::min((int) ta.size(), max_passes);
+        if (pass_limit >= 0) {
+            lim = std::min(lim, pass_limit);
+        }
+        int active = 0;
+        for (int p = 0; p < lim; ++p) {
+            if (std::isfinite(ta[(size_t) p]) && ta[(size_t) p] != 0.0f) {
+                active = p + 1;
+            }
+        }
+        return active;
+    }
+
+    int effective_pass_count(size_t m, bool outer_pass0_only) const {
+        if (m >= layers.size()) {
+            return 0;
+        }
+        const bool in_core = (layers[m].layer_id >= core_start && layers[m].layer_id < core_end);
+        const int  raw_hc  = (outer_pass0_only && !in_core) ? 1 : max_passes;
+        return active_pass_count(m, raw_hc);
+    }
+
     // Stateless exact hash over a single contiguous sequence `[0..n_tokens-1]` (matches PyTorch `[1, S]`)
     void hash_sequence(
         const int32_t * tokens,
@@ -1403,8 +1441,6 @@ public:
         cache.n_tokens = n_tokens;
         cache.hash_ids.resize((size_t) n_tokens * (size_t) n_heads);
         cache.is_dead.resize((size_t) n_tokens);
-        cache.shared_emb.resize((size_t) n_tokens * (size_t) embed_dim);
-        cache.mid_buf.resize((size_t) ple_rank);
 
         if (use_history) {
             hash_batch_with_history(tokens, pos, seq_ids, is_embd, n_tokens,
@@ -1413,19 +1449,30 @@ public:
             hash_sequence(tokens, n_tokens, cache.hash_ids.data(), cache.is_dead.data());
         }
 
-        // Single CPU shared-table gather model-wide!
-        gather_shared_table(cache.hash_ids.data(), n_tokens, cache.shared_emb.data());
-
         const size_t n_layers = layers.size();
         if (cache.layers.size() != n_layers) {
             cache.layers.resize(n_layers);
         }
+        bool any_active_layer = false;
         for (size_t m = 0; m < n_layers; ++m) {
+            const int eff_hc = effective_pass_count(m, outer_pass0_only);
+            if (eff_hc > 0) {
+                any_active_layer = true;
+            }
             auto & lkv   = cache.layers[m];
             lkv.layer_id = layers[m].layer_id;
-            lkv.keys.resize((size_t) max_passes * (size_t) n_tokens * (size_t) hidden_size);
-            lkv.value.resize((size_t) n_tokens * (size_t) hidden_size);
+            lkv.keys.resize((size_t) eff_hc * (size_t) n_tokens * (size_t) hidden_size);
+            lkv.value.resize(eff_hc > 0 ? (size_t) n_tokens * (size_t) hidden_size : 0u);
         }
+        if (!any_active_layer) {
+            return;
+        }
+
+        cache.shared_emb.resize((size_t) n_tokens * (size_t) embed_dim);
+        cache.mid_buf.resize((size_t) ple_rank);
+
+        // Single CPU shared-table gather model-wide!
+        gather_shared_table(cache.hash_ids.data(), n_tokens, cache.shared_emb.data());
 
         const int kv_out_dim     = (max_passes + 1) * hidden_size;
         const int keys_dim       = max_passes * hidden_size;
@@ -1467,6 +1514,9 @@ public:
 
             detail::KengWorkerPool::global().parallel_for(n_layers, [&](size_t m) {
                 const auto & lv = layers[m];
+                if (effective_pass_count(m, outer_pass0_only) <= 0) {
+                    return;
+                }
                 float * mid     = all_mid.data() + m * (size_t) ple_rank;
                 if (lv.dense_dtype == KengDenseDtype::Q8_0) {
                     detail::matvec_4row_q8_0(
@@ -1497,9 +1547,10 @@ public:
             std::vector<UpJob> jobs_heap;
             size_t n_jobs = 0;
             for (size_t m = 0; m < n_layers; ++m) {
-                const bool in_core = (layers[m].layer_id >= core_start && layers[m].layer_id < core_end);
-                const int  hc_proj = (outer_pass0_only && !in_core) ? 1 : max_passes;
-                n_jobs += (size_t) hc_proj + 1u;
+                const int hc_proj = effective_pass_count(m, outer_pass0_only);
+                if (hc_proj > 0) {
+                    n_jobs += (size_t) hc_proj + 1u;
+                }
             }
             UpJob * jobs = jobs_stack;
             if (n_jobs > 64) {
@@ -1508,8 +1559,10 @@ public:
             }
             size_t ji = 0;
             for (size_t m = 0; m < n_layers; ++m) {
-                const bool in_core = (layers[m].layer_id >= core_start && layers[m].layer_id < core_end);
-                const int  hc_proj = (outer_pass0_only && !in_core) ? 1 : max_passes;
+                const int hc_proj = effective_pass_count(m, outer_pass0_only);
+                if (hc_proj <= 0) {
+                    continue;
+                }
                 auto & lkv = cache.layers[m];
                 for (int s = 0; s < hc_proj; ++s) {
                     jobs[ji++] = UpJob{m, s * hidden_size, lkv.keys.data() + (size_t) s * (size_t) hidden_size};
@@ -1546,8 +1599,10 @@ public:
         auto project_one_layer = [&](size_t m) {
             const auto & lv = layers[m];
             auto & lkv      = cache.layers[m];
-            const bool in_core = (lv.layer_id >= core_start && lv.layer_id < core_end);
-            const int  hc_proj = (outer_pass0_only && !in_core) ? 1 : max_passes;
+            const int hc_proj = effective_pass_count(m, outer_pass0_only);
+            if (hc_proj <= 0) {
+                return;
+            }
             const int  layer_keys_dim = hc_proj * hidden_size;
             // Zero-alloc stack buffers for common ple_rank <= 512
             float mid_stack[512];
@@ -1661,9 +1716,11 @@ public:
         const PassKVCache & cache
     ) const {
         const int m = find_layer_slot(layer_id);
-        const size_t total_elems = (size_t) cache.n_tokens * (size_t) hidden_size;
-        if (m < 0) {
-            if (h_out != h_in) {
+        const size_t total_elems = (cache.n_tokens > 0 && hidden_size > 0)
+            ? (size_t) cache.n_tokens * (size_t) hidden_size
+            : 0u;
+        if (m < 0 || cache.n_tokens <= 0 || hidden_size <= 0 || max_passes <= 0 || (size_t) m >= cache.layers.size()) {
+            if (h_out != h_in && total_elems > 0) {
                 std::memcpy(h_out, h_in, total_elems * sizeof(float));
             }
             return;
@@ -1671,8 +1728,16 @@ public:
         const auto & lv  = layers[(size_t) m];
         const auto & lkv = cache.layers[(size_t) m];
         const int slot = std::min(std::max(pass_idx, 0), max_passes - 1);
+        if ((size_t) slot >= lv.tanh_alpha.size()) {
+            if (h_out != h_in) {
+                std::memcpy(h_out, h_in, total_elems * sizeof(float));
+            }
+            return;
+        }
         const float tanh_alpha = lv.tanh_alpha[(size_t) slot];
-        if (tanh_alpha == 0.0f) {
+        const size_t req_keys = ((size_t) slot + 1u) * total_elems;
+        if (!std::isfinite(tanh_alpha) || tanh_alpha == 0.0f ||
+            req_keys > lkv.keys.size() || total_elems > lkv.value.size()) {
             if (h_out != h_in) {
                 std::memcpy(h_out, h_in, total_elems * sizeof(float));
             }
@@ -1874,6 +1939,9 @@ private:
                 section_ptr(lobj.at("alpha_engram"), (size_t) max_passes * sizeof(float), pre.payload_off, pre.payload_len));
             lv.tanh_alpha.resize((size_t) max_passes);
             for (int p = 0; p < max_passes; ++p) {
+                if (!std::isfinite(lv.alpha_engram[p])) {
+                    throw std::runtime_error("KYANITE_ENGRAM_PATH: non-finite alpha_engram in layer " + std::to_string(lv.layer_id));
+                }
                 lv.tanh_alpha[(size_t) p] = std::tanh(lv.alpha_engram[p]);
             }
             layer_id_to_slot[lv.layer_id] = (int) m;
@@ -2001,16 +2069,30 @@ public:
         }
 
         for (size_t m = 0; m < rt->layers.size(); ++m) {
+            const int ap = (m < layer_active_passes.size())
+                ? layer_active_passes[m]
+                : rt->effective_pass_count(m, /*outer_pass0_only=*/true);
+            if (ap <= 0) {
+                continue;
+            }
             const auto & lv  = rt->layers[m];
             const auto & lkv = cache.layers[m];
-            if (keys_t[m] && keys_t[m]->buffer) {
-                ggml_backend_tensor_set(keys_t[m], lkv.keys.data(), 0, lkv.keys.size() * sizeof(float));
+            if (m < keys_t.size() && keys_t[m] && keys_t[m]->buffer) {
+                const size_t k_bytes = std::min(
+                    (size_t) ap * (size_t) nt * (size_t) rt->hidden_size * sizeof(float),
+                    lkv.keys.size() * sizeof(float)
+                );
+                if (k_bytes > 0) {
+                    ggml_backend_tensor_set(keys_t[m], lkv.keys.data(), 0, k_bytes);
+                }
             }
-            if (val_t[m] && val_t[m]->buffer) {
+            if (m < val_t.size() && val_t[m] && val_t[m]->buffer && !lkv.value.empty()) {
                 ggml_backend_tensor_set(val_t[m], lkv.value.data(), 0, lkv.value.size() * sizeof(float));
             }
-            if (egate_t[m] && egate_t[m]->buffer) {
-                const size_t eg_bytes = (size_t) rt->max_passes * (size_t) rt->hidden_size * sizeof(float);
+            if (m < egate_t.size() && egate_t[m] && egate_t[m]->buffer) {
+                // Always upload active egate slices: ggml_gallocr may free/alias GGML_TENSOR_FLAG_INPUT
+                // compute buffers across reused-graph decode steps.
+                const size_t eg_bytes = (size_t) ap * (size_t) rt->hidden_size * sizeof(float);
                 ggml_backend_tensor_set(egate_t[m], lv.egate, 0, eg_bytes);
             }
         }
@@ -2034,10 +2116,20 @@ public:
         if (m < 0) {
             return cur;
         }
-        const int   slot       = std::min(std::max(pass_idx, 0), rt->max_passes - 1);
+        const int slot = std::min(std::max(pass_idx, 0), rt->max_passes - 1);
+        if ((size_t) slot >= rt->layers[(size_t) m].tanh_alpha.size()) {
+            return cur;
+        }
         const float tanh_alpha = rt->layers[(size_t) m].tanh_alpha[(size_t) slot];
-        if (tanh_alpha == 0.0f) {
+        if (!std::isfinite(tanh_alpha) || tanh_alpha == 0.0f) {
             return cur; // Exact step-0 zero-init bypass (0 extra graph nodes!)
+        }
+        if ((size_t) m >= keys_t.size() || (size_t) m >= val_t.size() || (size_t) m >= egate_t.size() ||
+            keys_t[(size_t) m] == nullptr || val_t[(size_t) m] == nullptr || egate_t[(size_t) m] == nullptr) {
+            return cur;
+        }
+        if ((int64_t) slot >= keys_t[(size_t) m]->ne[2] || (int64_t) slot >= egate_t[(size_t) m]->ne[1]) {
+            return cur;
         }
 
         const int64_t H = (int64_t) rt->hidden_size;
@@ -2078,6 +2170,7 @@ public:
     std::shared_ptr<EngramV2Runtime> rt;
     int64_t                          n_tokens = 0;
     ggml_tensor *                    keep_t   = nullptr;
+    std::vector<int>                 layer_active_passes;
     std::vector<ggml_tensor *>       keys_t;
     std::vector<ggml_tensor *>       val_t;
     std::vector<ggml_tensor *>       egate_t;
@@ -2096,8 +2189,21 @@ inline llm_graph_input_kyanite_engram_v2 * attach_graph_input(
     if (!rt) {
         return nullptr; // 100% no-op when KYANITE_ENGRAM_PATH is unset!
     }
-    auto inp = std::make_unique<llm_graph_input_kyanite_engram_v2>(rt, n_tokens);
     const size_t n_layers = rt->layers.size();
+    std::vector<int> active_passes(n_layers, 0);
+    bool any_active = false;
+    for (size_t m = 0; m < n_layers; ++m) {
+        active_passes[m] = rt->effective_pass_count(m, /*outer_pass0_only=*/true);
+        if (active_passes[m] > 0) {
+            any_active = true;
+        }
+    }
+    if (!any_active) {
+        return nullptr; // Exact 0-alpha bypass (0 allocations, 0 lookups, 0 transfers!)
+    }
+
+    auto inp = std::make_unique<llm_graph_input_kyanite_engram_v2>(rt, n_tokens);
+    inp->layer_active_passes = std::move(active_passes);
     inp->keys_t.resize(n_layers, nullptr);
     inp->val_t.resize(n_layers, nullptr);
     inp->egate_t.resize(n_layers, nullptr);
@@ -2109,10 +2215,14 @@ inline llm_graph_input_kyanite_engram_v2 * attach_graph_input(
     }
 
     for (size_t m = 0; m < n_layers; ++m) {
+        const int ap = inp->layer_active_passes[m];
+        if (ap <= 0) {
+            continue;
+        }
         const int lid = rt->layers[m].layer_id;
-        inp->keys_t[m]  = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, rt->hidden_size, n_tokens, rt->max_passes);
+        inp->keys_t[m]  = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, rt->hidden_size, n_tokens, ap);
         inp->val_t[m]   = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, rt->hidden_size, n_tokens);
-        inp->egate_t[m] = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, rt->hidden_size, rt->max_passes);
+        inp->egate_t[m] = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, rt->hidden_size, ap);
         ggml_format_name(inp->keys_t[m],  "keng.l%d.keys",  lid);
         ggml_format_name(inp->val_t[m],   "keng.l%d.val",   lid);
         ggml_format_name(inp->egate_t[m], "keng.l%d.egate", lid);
