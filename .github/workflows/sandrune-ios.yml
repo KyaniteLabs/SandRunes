@@ -84,8 +84,14 @@ jobs:
             nm -gU "${OS64_LIB}" | grep -F "${sym}" >/dev/null
             nm -gU "${SIM_LIB}" | grep -F "${sym}" >/dev/null
           done
-          ! nm -gU "${OS64_LIB}" | grep -E ' _main$| _info_compiler$' >/dev/null
-          ! nm -gU "${SIM_LIB}" | grep -E ' _main$| _info_compiler$' >/dev/null
+          if nm -gU "${OS64_LIB}" | grep -E ' _main$| _info_compiler$' >/dev/null; then
+            echo "error: forbidden symbol (_main or _info_compiler) in ${OS64_LIB}" >&2
+            exit 1
+          fi
+          if nm -gU "${SIM_LIB}" | grep -E ' _main$| _info_compiler$' >/dev/null; then
+            echo "error: forbidden symbol (_main or _info_compiler) in ${SIM_LIB}" >&2
+            exit 1
+          fi
           echo "XCFRAMEWORK_SLICES_AND_ABI_OK"
 
       - name: Validate SwiftPM manifest (swift package dump-package)
@@ -135,15 +141,15 @@ jobs:
               print(candidates[0][2])
           ')"
 
-          if [[ -n "${SIM_UDID}" ]]; then
-            echo "Running SandruneKitTests on iPhone Simulator UDID=${SIM_UDID}"
-            xcodebuild test \
-              -scheme SandruneKit \
-              -destination "platform=iOS Simulator,id=${SIM_UDID}" \
-              -derivedDataPath "${RUNNER_TEMP}/SandruneKitDerivedData"
-          else
-            echo "No available iPhone Simulator runtime found; build-for-testing verified Swift compile and link."
+          if [[ -z "${SIM_UDID}" ]]; then
+            echo "error: no available iPhone Simulator runtime found on runner" >&2
+            exit 1
           fi
+          echo "Running SandruneKitTests on iPhone Simulator UDID=${SIM_UDID}"
+          xcodebuild test \
+            -scheme SandruneKit \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -derivedDataPath "${RUNNER_TEMP}/SandruneKitDerivedData"
 
       - name: Build and run Engram v2 unit tests (Apple Clang)
         run: |
