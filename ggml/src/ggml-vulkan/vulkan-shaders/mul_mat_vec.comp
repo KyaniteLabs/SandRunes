@@ -88,6 +88,16 @@ void unpack_q4_uint(const uint qw, const f16vec2 c645, const f16vec2 c45,
     vhi0 = unpackFloat2x16(((h0 & 0x00F0u) | ((h0 & 0xF000u) << 8u)) | 0x44004400u) + c45;
     vhi1 = unpackFloat2x16(((h1 & 0x00F0u) | ((h1 & 0xF000u) << 8u)) | 0x44004400u) + c45;
 }
+#if defined(AGX_ROLL_N1)
+void unpack_q4_uint_evenodd(const uint qw, const f16vec2 c645, const f16vec2 c45,
+                            out f16vec2 vlo0, out f16vec2 vlo1, out f16vec2 vhi0, out f16vec2 vhi1) {
+    const uint w8 = qw >> 8u;
+    vlo0 = unpackFloat2x16((qw & 0x000F000Fu) | 0x54005400u) + c645;
+    vlo1 = unpackFloat2x16((w8 & 0x000F000Fu) | 0x54005400u) + c645;
+    vhi0 = unpackFloat2x16((qw & 0x00F000F0u) | 0x44004400u) + c45;
+    vhi1 = unpackFloat2x16((w8 & 0x00F000F0u) | 0x44004400u) + c45;
+}
+#endif
 #endif
 
 #if defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8)
@@ -332,6 +342,33 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         const B_TYPEV4 bv5 = data_b_v4[bidx + 5u];
         const B_TYPEV4 bv6 = data_b_v4[bidx + 6u];
         const B_TYPEV4 bv7 = data_b_v4[bidx + 7u];
+#if defined(AGX_ROLL_N1)
+        const f16vec2 blo0 = f16vec2(bv0.xz), blo1 = f16vec2(bv0.yw);
+        const f16vec2 blo2 = f16vec2(bv1.xz), blo3 = f16vec2(bv1.yw);
+        const f16vec2 blo4 = f16vec2(bv2.xz), blo5 = f16vec2(bv2.yw);
+        const f16vec2 blo6 = f16vec2(bv3.xz), blo7 = f16vec2(bv3.yw);
+        const f16vec2 bhi0 = f16vec2(bv4.xz), bhi1 = f16vec2(bv4.yw);
+        const f16vec2 bhi2 = f16vec2(bv5.xz), bhi3 = f16vec2(bv5.yw);
+        const f16vec2 bhi4 = f16vec2(bv6.xz), bhi5 = f16vec2(bv6.yw);
+        const f16vec2 bhi6 = f16vec2(bv7.xz), bhi7 = f16vec2(bv7.yw);
+        uint sb = sb_base;
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uvec4 qv = data_a_q4_sb8[sb].qs[bi];
+            const FLOAT_TYPE d = FLOAT_TYPE(data_a_q4_sb8[sb].d[bi]) * FLOAT_TYPE(16.0);
+            sb += row_sb_stride;
+            f16vec2 vlo0, vlo1, vhi0, vhi1;
+            vec2 acc = vec2(0.0);
+            unpack_q4_uint_evenodd(qv.x, c645, c45, vlo0, vlo1, vhi0, vhi1);
+            acc = fma(vec2(blo0), vec2(vlo0), fma(vec2(blo1), vec2(vlo1), fma(vec2(bhi0), vec2(vhi0), fma(vec2(bhi1), vec2(vhi1), acc))));
+            unpack_q4_uint_evenodd(qv.y, c645, c45, vlo0, vlo1, vhi0, vhi1);
+            acc = fma(vec2(blo2), vec2(vlo0), fma(vec2(blo3), vec2(vlo1), fma(vec2(bhi2), vec2(vhi0), fma(vec2(bhi3), vec2(vhi1), acc))));
+            unpack_q4_uint_evenodd(qv.z, c645, c45, vlo0, vlo1, vhi0, vhi1);
+            acc = fma(vec2(blo4), vec2(vlo0), fma(vec2(blo5), vec2(vlo1), fma(vec2(bhi4), vec2(vhi0), fma(vec2(bhi5), vec2(vhi1), acc))));
+            unpack_q4_uint_evenodd(qv.w, c645, c45, vlo0, vlo1, vhi0, vhi1);
+            acc = fma(vec2(blo6), vec2(vlo0), fma(vec2(blo7), vec2(vlo1), fma(vec2(bhi6), vec2(vhi0), fma(vec2(bhi7), vec2(vhi1), acc))));
+            temp[0][n] = fma(d, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[0][n]);
+        }
+#else
         const f16vec2 blo0 = f16vec2(bv0.xy), blo1 = f16vec2(bv0.zw);
         const f16vec2 blo2 = f16vec2(bv1.xy), blo3 = f16vec2(bv1.zw);
         const f16vec2 blo4 = f16vec2(bv2.xy), blo5 = f16vec2(bv2.zw);
@@ -358,6 +395,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             const FLOAT_TYPE s23 = (FLOAT_TYPE(acc2.x) + FLOAT_TYPE(acc2.y)) + (FLOAT_TYPE(acc3.x) + FLOAT_TYPE(acc3.y));
             temp[0][n] = fma(d, s01 + s23, temp[0][n]);
         }
+#endif
     } else if (NUM_COLS <= 4u) {
         const uint qidx2_base = bi << 1u;
         [[dont_unroll]] for (uint phase = 0u; phase < 2u; ++phase) {
@@ -1008,6 +1046,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
             num_iters8++;
         }
         uint i8 = 0u;
+#if !defined(AGX_ROLL_N1)
         const uint unrolled8 = num_iters8 & ~3u;
         while (i8 < unrolled8) {
             [[unroll]] for (uint k = 0u; k < 4u; ++k) {
@@ -1015,6 +1054,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
                 i8++;
             }
         }
+#endif
         while (i8 < num_iters8) {
             iter_aligned_f16_v8(temp, first_row, num_rows, tid, i8 * 8u);
             i8++;
@@ -1030,6 +1070,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     }
     uint i = 0;
 #if K_PER_ITER == 16 || K_PER_ITER == 32
+#if !defined(AGX_ROLL_N1)
     if (NUM_COLS == 1u) {
         const uint unrolled_iters = num_iters & ~1u;
         while (i < unrolled_iters) {
@@ -1039,6 +1080,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
             }
         }
     }
+#endif
     while (i < num_iters) {
         iter(temp, first_row, num_rows, tid, i*K_PER_ITER, true);
         i++;
@@ -1053,6 +1095,14 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     } else {
 #elif K_PER_ITER == 8
+#if defined(AGX_ROLL_N1)
+    if (true) {
+        while (i < num_iters) {
+            iter(temp, first_row, num_rows, tid, i*K_PER_ITER, true);
+            i++;
+        }
+    } else {
+#else
     // On AGX, avoid 4x unroll register pressure at NUM_COLS >= 3; Intel Gen9 keeps unrolling for lastiter=false.
     if (ROLL_K8_MULTI != 0u && NUM_COLS >= 3u) {
         while (i < num_iters) {
@@ -1060,6 +1110,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
             i++;
         }
     } else {
+#endif
 #endif
     int unroll_count = 4;
     uint unrolled_iters = num_iters & ~(unroll_count - 1);

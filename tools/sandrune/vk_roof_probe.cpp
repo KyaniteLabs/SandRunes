@@ -877,6 +877,52 @@ static std::string cstr_bounded(const char (&arr)[N]) {
     return std::string(arr, ::strnlen(arr, sizeof(arr)));
 }
 
+struct TimestampProbeSample {
+    uint64_t ts_delta;
+    double gpu_us;
+    double wall_us;
+};
+
+static bool should_fallback_gpu_timestamps(const std::vector<TimestampProbeSample>& samples) {
+    if (samples.empty()) {
+        return false;
+    }
+    std::vector<uint64_t> deltas;
+    std::vector<double> gpu_vals;
+    std::vector<double> wall_vals;
+    deltas.reserve(samples.size());
+    gpu_vals.reserve(samples.size());
+    wall_vals.reserve(samples.size());
+    size_t zero_count = 0;
+    size_t implausible_count = 0;
+    for (const auto& s : samples) {
+        deltas.push_back(s.ts_delta);
+        gpu_vals.push_back(s.gpu_us);
+        wall_vals.push_back(s.wall_us);
+        if (s.ts_delta == 0) {
+            ++zero_count;
+            ++implausible_count;
+        } else if (s.wall_us > 150.0 && s.gpu_us < 0.25 * s.wall_us) {
+            ++implausible_count;
+        }
+    }
+    std::sort(deltas.begin(), deltas.end());
+    std::sort(gpu_vals.begin(), gpu_vals.end());
+    std::sort(wall_vals.begin(), wall_vals.end());
+    const size_t mid = samples.size() / 2;
+    const uint64_t med_delta = deltas[mid];
+    const double med_gpu_us = gpu_vals[mid];
+    const double med_wall_us = wall_vals[mid];
+    const size_t majority_thresh = (samples.size() * 4 + 4) / 5; // >= 80% (e.g. >= 4 of 5)
+    if (med_delta == 0 || zero_count >= majority_thresh) {
+        return true;
+    }
+    if (med_wall_us > 150.0 && med_gpu_us < 0.25 * med_wall_us && implausible_count >= majority_thresh) {
+        return true;
+    }
+    return false;
+}
+
 static std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
@@ -1269,7 +1315,8 @@ static double dispatch_timed_us(
     VkQueryPool qp, bool use_gpu_ts, uint64_t ts_mask, float ts_period_ns,
     VkPipelineLayout layout, VkPipeline pipe, VkDescriptorSet ds,
     const RoofPushConstants& pc, uint32_t wg_x, int iters,
-    uint64_t* out_ts_delta = nullptr
+    uint64_t* out_ts_delta = nullptr,
+    double* out_wall_us = nullptr
 ) {
     VK_TRY(vk.vkResetFences(dev, 1, &fence));
     VkCommandBufferBeginInfo cbi{
@@ -1316,6 +1363,10 @@ static double dispatch_timed_us(
     VK_TRY(vk.vkQueueSubmit(q, 1, &si, fence));
     VK_TRY(vk.vkWaitForFences(dev, 1, &fence, 1, ~0ULL));
     auto wall1 = std::chrono::steady_clock::now();
+    const double wall_us = std::chrono::duration<double, std::micro>(wall1 - wall0).count();
+    if (out_wall_us) {
+        *out_wall_us = wall_us / double(iters);
+    }
 
     if (use_gpu_ts) {
         uint64_t ts[2] = {0, 0};
@@ -1327,7 +1378,6 @@ static double dispatch_timed_us(
         }
         if (delta == 0) {
             if (out_ts_delta) {
-                double wall_us = std::chrono::duration<double, std::micro>(wall1 - wall0).count();
                 return wall_us / double(iters);
             }
             throw std::runtime_error(
@@ -1339,7 +1389,6 @@ static double dispatch_timed_us(
     if (out_ts_delta) {
         *out_ts_delta = 0;
     }
-    double wall_us = std::chrono::duration<double, std::micro>(wall1 - wall0).count();
     return wall_us / double(iters);
 }
 
@@ -1769,20 +1818,37 @@ int main(int argc, char** argv) {
         const uint32_t max_wg_x = std::max<uint32_t>(1u, std::min<uint32_t>(65535u, props.limits.maxComputeWorkGroupCount[0]));
 
         // Initialize src buffer with high-entropy finite FP32 values in [0.5, 1.0) to defeat memory compression.
-        // Also probes GPU timestamp query delta pre-measurement so broken timestamps switch cleanly to host_wall_clock.
+        // Run warmed calibration fills before deciding whether GPU timestamps synchronize properly; a single
+        // cold host-clock spike must not trigger fallback, while consistent zero or <0.25x GPU deltas do.
         uint32_t cksum_fill = 0;
         {
             uint32_t n_words = uint32_t(size_bytes / 4ULL);
             uint32_t wg_x = std::min<uint32_t>(max_wg_x, std::max<uint32_t>(1u, (n_words + 1023u) / 1024u));
             RoofPushConstants pc{n_words, 0, 0, 0, 0x9e3779b9u, 0.0f, 0.0f, 0.0f};
+            if (use_gpu_ts) {
+                for (int w = 0; w < 2; ++w) {
+                    (void)dispatch_timed_us(
+                        vk, dev, q, cmd, fence, qp, true, ts_mask, props.limits.timestampPeriod,
+                        pipe_layout, p_fill.pipeline(), dsets[0], pc, wg_x, 1, nullptr, nullptr);
+                }
+                std::vector<TimestampProbeSample> probe_samples;
+                probe_samples.reserve(5);
+                for (int c = 0; c < 5; ++c) {
+                    uint64_t fill_ts_delta = 0;
+                    double fill_wall_us = 0.0;
+                    const double fill_gpu_us = dispatch_timed_us(
+                        vk, dev, q, cmd, fence, qp, true, ts_mask, props.limits.timestampPeriod,
+                        pipe_layout, p_fill.pipeline(), dsets[0], pc, wg_x, 1, &fill_ts_delta, &fill_wall_us);
+                    probe_samples.push_back(TimestampProbeSample{fill_ts_delta, fill_gpu_us, fill_wall_us});
+                }
+                if (should_fallback_gpu_timestamps(probe_samples)) {
+                    use_gpu_ts = false;
+                }
+            }
             clear_sink(vk, dev, q, cmd, fence, buf_sink, sink_bytes);
-            uint64_t fill_ts_delta = 0;
             (void)dispatch_timed_us(
                 vk, dev, q, cmd, fence, qp, use_gpu_ts, ts_mask, props.limits.timestampPeriod,
-                pipe_layout, p_fill.pipeline(), dsets[0], pc, wg_x, 1, &fill_ts_delta);
-            if (use_gpu_ts && fill_ts_delta == 0) {
-                use_gpu_ts = false;
-            }
+                pipe_layout, p_fill.pipeline(), dsets[0], pc, wg_x, 1, nullptr, nullptr);
             cksum_fill = read_sink_xor(vk, dev, q, cmd, fence, buf_sink, buf_sink_stg, sink_bytes);
             if (cksum_fill == 0u) {
                 throw std::runtime_error("fill_entropy produced zero checksum");
