@@ -8845,6 +8845,23 @@ struct cmp_argsort {
     }
 };
 
+struct cmp_argsort_stable_desc {
+    const float * data;
+    bool operator()(int32_t a, int32_t b) const {
+        const float va = data[a];
+        const float vb = data[b];
+        const bool a_nan = std::isnan(va);
+        const bool b_nan = std::isnan(vb);
+        if (a_nan != b_nan) {
+            return !a_nan;
+        }
+        if (a_nan) {
+            return a < b;
+        }
+        return va > vb || (va == vb && a < b);
+    }
+};
+
 static void ggml_compute_forward_argsort_f32(
     const ggml_compute_params * params,
     ggml_tensor * dst) {
@@ -8860,7 +8877,8 @@ static void ggml_compute_forward_argsort_f32(
 
     const int64_t nr = ggml_nrows(src0);
 
-    ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
+    const ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
+    const int32_t stable = ggml_get_op_params_i32(dst, 1);
 
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
@@ -8869,6 +8887,12 @@ static void ggml_compute_forward_argsort_f32(
 
         for (int64_t j = 0; j < ne0; j++) {
             dst_data[j] = j;
+        }
+
+        if (stable != 0) {
+            GGML_ASSERT(stable == 1 && order == GGML_SORT_ORDER_DESC);
+            std::sort(dst_data, dst_data + ne0, cmp_argsort_stable_desc{src_data});
+            continue;
         }
 
         switch (order) {
@@ -8901,6 +8925,69 @@ void ggml_compute_forward_argsort(
             {
                 GGML_ABORT("fatal error");
             }
+    }
+}
+
+// ggml_compute_forward_checked_finite
+
+void ggml_compute_forward_checked_finite(
+    const ggml_compute_params * params,
+    ggml_tensor * dst) {
+
+    const ggml_tensor * src0   = dst->src[0];
+    ggml_tensor       * status = dst->src[1];
+
+    GGML_ASSERT(src0 != nullptr && status != nullptr);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+    GGML_ASSERT(status->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_nelements(status) == 1);
+    GGML_ASSERT(ggml_is_contiguous(src0));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+
+    const int64_t n   = ggml_nelements(src0);
+    const int     ith = params->ith;
+    const int     nth = params->nth;
+
+    const int64_t dr = (n + nth - 1) / nth;
+    const int64_t i0 = dr * ith;
+    const int64_t i1 = MIN(i0 + dr, n);
+
+    const float * src_data = (const float *) src0->data;
+    float       * dst_data = (float *)       dst->data;
+
+    int32_t saw_nonfinite = 0;
+    for (int64_t i = i0; i < i1; ++i) {
+        const float x = src_data[i];
+        uint32_t bits = 0;
+        std::memcpy(&bits, &x, sizeof(bits));
+        if ((bits & 0x7f800000u) == 0x7f800000u) {
+            dst_data[i] = -FLT_MAX;
+            saw_nonfinite = 1;
+        } else {
+            dst_data[i] = x;
+        }
+    }
+
+    if (nth == 1) {
+        if (saw_nonfinite != 0) {
+            *((int32_t *) status->data) |= 1;
+        }
+        return;
+    }
+
+    int32_t * flags = (int32_t *) params->wdata;
+    flags[ith] = saw_nonfinite;
+    ggml_barrier(params->threadpool);
+
+    if (ith == 0) {
+        int32_t any_nonfinite = 0;
+        for (int t = 0; t < nth; ++t) {
+            any_nonfinite |= flags[t];
+        }
+        if (any_nonfinite != 0) {
+            *((int32_t *) status->data) |= 1;
+        }
     }
 }
 

@@ -6551,6 +6551,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline2(device, device->pipeline_argsort_large_f32[i], "argsort_large_f32_"+std::to_string(i), argsort_large_f32_len, argsort_large_f32_data, "main", 3, sizeof(vk_op_argsort_push_constants), {BLOCK_SIZE * WG_UNROLL_FACTOR, 1, 1}, {BLOCK_SIZE, WG_UNROLL_FACTOR}, 1, true);
     }
 
+    ggml_vk_create_pipeline(device, device->pipeline_checked_finite_f32, "checked_finite_f32", checked_finite_f32_len, checked_finite_f32_data, "main", 3, sizeof(vk_op_checked_finite_push_constants), {1, 1, 1}, {}, 1);
+
     for (uint32_t i = 0; i < num_topk_pipelines; ++i) {
         const uint32_t BLOCK_SIZE = 1u << i;
         const uint32_t NCOLS_PADDED_LOG2 = i;
@@ -17599,16 +17601,31 @@ void ggml_vk_rope(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
         ggml_vk_make_rope_constants(cgraph->nodes[node_idx], src0, src2 != nullptr, backprop, set_rows_stride));
 }
 
+static uint32_t ggml_vk_ceil_log2_u32(uint32_t v) {
+    if (v <= 1u) {
+        return 0u;
+    }
+    uint32_t log2 = 0u;
+    uint32_t x = v - 1u;
+    while (x > 0u) {
+        x >>= 1u;
+        ++log2;
+    }
+    return log2;
+}
+
 void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
-    const uint32_t * op_params = (const uint32_t *)dst->op_params;
+    const int32_t order  = ggml_get_op_params_i32(dst, 0);
+    const int32_t stable = ggml_get_op_params_i32(dst, 1);
 
     uint32_t ncols = src0->ne[0];
     uint32_t nrows = ggml_nrows(src0);
 
-    uint32_t ncols_pad_log2 = (uint32_t)ceilf(log2f(float(ncols)));
-    uint32_t ncolsp2 = 1 << ncols_pad_log2;
+    uint32_t ncols_pad_log2 = ggml_vk_ceil_log2_u32(ncols);
+    uint32_t ncolsp2 = 1u << ncols_pad_log2;
 
-    vk_op_argsort_push_constants pc { ncols, ncolsp2, ncols_pad_log2, nrows, op_params[0], 0, 0, 0, 0, };
+    const uint32_t shader_order = (stable != 0) ? 2u : (uint32_t) order;
+    vk_op_argsort_push_constants pc { ncols, ncolsp2, ncols_pad_log2, nrows, shader_order, 0, 0, 0, 0, };
 
     // Pick the largest workgroup size <= ncolsp2
     uint32_t pipeline_idx = std::min(ncols_pad_log2, num_argsort_pipelines - 1);
@@ -17618,6 +17635,11 @@ void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     // Use the "small" argsort shader if the whole sort can be done by a single workgroup.
     bool use_small = ncols_pad_log2 <= max_wg_log2 &&
                      ctx->device->pipeline_argsort_f32[pipeline_idx] != nullptr;
+
+    if (stable != 0) {
+        GGML_ASSERT(stable == 1 && order == GGML_SORT_ORDER_DESC);
+        GGML_ASSERT(use_small);
+    }
 
     vk_pipeline pipeline = use_small ? ctx->device->pipeline_argsort_f32[pipeline_idx]
                                      : ctx->device->pipeline_argsort_large_f32[pipeline_idx];
@@ -17685,6 +17707,33 @@ void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
         }
         ctx->prealloc_x_need_sync = true;
     }
+}
+
+void ggml_vk_checked_finite(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * src1, ggml_tensor * dst) {
+    VK_LOG_DEBUG("ggml_vk_checked_finite(" << src0 << ", " << src1 << ", " << dst << ")");
+
+    const int64_t n_elem64 = ggml_nelements(src0);
+    if (n_elem64 <= 0) {
+        return;
+    }
+    GGML_ASSERT(n_elem64 <= UINT32_MAX);
+
+    vk_pipeline pipeline = ctx->device->pipeline_checked_finite_f32;
+    GGML_ASSERT(pipeline != nullptr);
+
+    const uint32_t n_elements = (uint32_t) n_elem64;
+    const uint32_t max_wg_x   = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
+    const uint32_t wg_x       = (uint32_t) std::min<uint64_t>((uint64_t(n_elements) + 255ull) / 256ull, (uint64_t) max_wg_x);
+
+    const vk_subbuffer src0_buf = ggml_vk_tensor_subbuffer(ctx, src0, true);
+    const vk_subbuffer src1_buf = ggml_vk_tensor_subbuffer(ctx, src1, true);
+    const vk_subbuffer dst_buf  = ggml_vk_tensor_subbuffer(ctx, dst,  true);
+
+    vk_op_checked_finite_push_constants pc { n_elements, 0, 0, 0 };
+    init_pushconst_tensor_offsets(ctx, pc, src0, src1, nullptr, nullptr, dst);
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, dst_buf }, pc, { wg_x, 1, 1 });
 }
 
 void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
@@ -18657,6 +18706,13 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                     break;
                 }
             }
+            if (cur_node->op == GGML_OP_CHECKED_FINITE && cur_node->src[1]) {
+                if (overlaps_unsynced(cur_node->src[1], ctx->unsynced_nodes_read) ||
+                    overlaps_unsynced(cur_node->src[1], ctx->unsynced_nodes_written)) {
+                    need_sync = true;
+                    break;
+                }
+            }
             for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
                 if (!cur_node->src[j]) {
                     continue;
@@ -18714,6 +18770,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                     continue;
                 }
                 ctx->unsynced_nodes_read.push_back(cur_node->src[j]);
+            }
+            if (cur_node->op == GGML_OP_CHECKED_FINITE && cur_node->src[1]) {
+                ctx->unsynced_nodes_written.push_back(cur_node->src[1]);
             }
         }
     }
@@ -19004,6 +19063,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         } else {
             ggml_vk_argsort(ctx, compute_ctx, src0, node);
         }
+
+        break;
+    case GGML_OP_CHECKED_FINITE:
+        ggml_vk_checked_finite(ctx, compute_ctx, src0, src1, node);
 
         break;
     case GGML_OP_TOP_K:
@@ -21141,6 +21204,10 @@ bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_
         argsort = cgraph->nodes[node_idx + 0];
         break;
     default:
+        return false;
+    }
+
+    if (ggml_get_op_params_i32(argsort, 1) != 0) {
         return false;
     }
 
@@ -24101,6 +24168,20 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (!ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) {
                     return false;
                 }
+                if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_I32) {
+                    return false;
+                }
+                const int32_t stable = ggml_get_op_params_i32(op, 1);
+                if (stable != 0) {
+                    const int32_t order = ggml_get_op_params_i32(op, 0);
+                    if (stable != 1 || order != GGML_SORT_ORDER_DESC || op->ne[0] < 1 || op->ne[0] > INT32_MAX) {
+                        return false;
+                    }
+                    const uint32_t ncols_pad_log2 = ggml_vk_ceil_log2_u32((uint32_t) op->ne[0]);
+                    const uint32_t max_wg_log2 = std::min(device->max_workgroup_size_log2, num_argsort_pipelines - 1);
+                    return ncols_pad_log2 <= max_wg_log2 &&
+                           device->pipeline_argsort_f32[ncols_pad_log2] != nullptr;
+                }
                 // pipeline_argsort_large_f32 requires vulkan memory model.
                 if (device->vulkan_memory_model) {
                     return true;
@@ -24108,6 +24189,15 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return op->ne[0] <= (1 << std::min(device->max_workgroup_size_log2, num_argsort_pipelines - 1));
                 }
             }
+        case GGML_OP_CHECKED_FINITE:
+            return op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_I32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_nelements(op->src[1]) == 1 &&
+                   ggml_nelements(op->src[0]) <= UINT32_MAX &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op) &&
+                   device->pipeline_checked_finite_f32 != nullptr;
         case GGML_OP_TOP_K:
             {
                 if (!ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) {

@@ -719,6 +719,13 @@ struct vk_op_argsort_push_constants {
     uint32_t inner_end;
 };
 
+struct vk_op_checked_finite_push_constants {
+    uint32_t n_elements;
+    uint32_t a_offset;
+    uint32_t s_offset;
+    uint32_t d_offset;
+};
+
 struct vk_op_topk_push_constants {
     uint32_t orig_ncols;
     uint32_t ncols_input;
@@ -1416,6 +1423,18 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     p.d_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
 
     GGML_UNUSED(src1);
+    GGML_UNUSED(src2);
+    GGML_UNUSED(src3);
+}
+
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_checked_finite_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    GGML_ASSERT(get_misalign_bytes(ctx, src0) % sizeof(float) == 0);
+    GGML_ASSERT(get_misalign_bytes(ctx, src1) % sizeof(int32_t) == 0);
+    GGML_ASSERT(get_misalign_bytes(ctx, dst)  % sizeof(float) == 0);
+    p.a_offset = (uint32_t)(get_misalign_bytes(ctx, src0) / sizeof(float));
+    p.s_offset = (uint32_t)(get_misalign_bytes(ctx, src1) / sizeof(int32_t));
+    p.d_offset = (uint32_t)(get_misalign_bytes(ctx, dst)  / sizeof(float));
+
     GGML_UNUSED(src2);
     GGML_UNUSED(src3);
 }

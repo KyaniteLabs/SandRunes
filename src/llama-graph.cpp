@@ -2384,7 +2384,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+                bool   variable_k) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -2404,7 +2405,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         /* gate_up_exps_b */ nullptr,
         selected_experts_in,
         post_exp_norm,
-        post_exp_norm_eps
+        post_exp_norm_eps,
+        variable_k
     );
 }
 
@@ -2431,11 +2433,28 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps_b,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+                bool   variable_k) const {
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
+    const bool is_v3 = variable_k || model.is_kloop_v3_active();
+
+    if (is_v3) {
+        if (cparams.moe_random_routing) {
+            throw std::runtime_error("minicpm5 .kloop v3 forbids moe_random_routing");
+        }
+        if (moe_cache != nullptr) {
+            throw std::runtime_error("minicpm5 .kloop v3 forbids host moe_cache in GPU-native mode");
+        }
+        GGML_ASSERT(hparams.n_expert_groups <= 1);
+        GGML_ASSERT(n_expert >= 1 && n_expert <= LLAMA_MAX_EXPERTS);
+        GGML_ASSERT(n_expert_used >= 1 && n_expert_used <= n_expert);
+        if (il >= 0) {
+            GGML_ASSERT(n_expert_used <= (int64_t) hparams.n_expert_used(il));
+        }
+    }
 
     ggml_tensor * logits = nullptr;
 
@@ -2521,8 +2540,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // select experts
     ggml_tensor * selected_experts = selected_experts_in;
     if (selected_experts == nullptr) {
-        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+        selected_experts = is_v3
+            ? ggml_argsort_top_k_stable_desc(ctx0, selection_probs, (int) n_expert_used)
+            : ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
+    }
+    if (is_v3) {
+        GGML_ASSERT(selected_experts != nullptr);
+        GGML_ASSERT(selected_experts->type == GGML_TYPE_I32);
+        GGML_ASSERT(selected_experts->ne[0] == n_expert_used);
+        GGML_ASSERT(selected_experts->ne[1] == n_tokens);
     }
     cb(selected_experts, "ffn_moe_topk", il);
 
@@ -2555,6 +2582,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (arch == LLM_ARCH_DEEPSEEK41) {
             // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
+        } else if (is_v3) {
+            const float eps = hparams.expert_weights_norm_eps > 0.0f ? hparams.expert_weights_norm_eps : 1e-20f;
+            weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, eps);
         } else if (hparams.expert_weights_norm_eps > 0.0f) {
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
         } else {
@@ -2567,6 +2597,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(weights, "ffn_moe_weights_norm", il);
 
         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+    }
+    if (is_v3) {
+        GGML_ASSERT(weights->ne[0] == 1 && weights->ne[1] == n_expert_used && weights->ne[2] == n_tokens);
     }
     if (w_scale != 0.0f && w_scale != 1.0f) {
         weights = ggml_scale(ctx0, weights, w_scale);
@@ -2793,6 +2826,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     ggml_build_forward_expand(gf, experts);
 
+    if (is_v3) {
+        GGML_ASSERT(experts->ne[0] == n_embd && experts->ne[1] == n_expert_used && experts->ne[2] == n_tokens);
+    }
+
     ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
 
     assert(n_expert_used > 0);
@@ -2801,7 +2838,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+    // For .kloop v3 variable-k visits, use the visit's exact n_expert_used width
+    // so k < static capacity (e.g. k=1,2,4,8 on capacity 16) never forms out-of-bounds views.
+    const uint32_t n_expert_used_il = is_v3 ? (uint32_t) n_expert_used : hparams.n_expert_used(il);
+    GGML_ASSERT(n_expert_used_il >= 1 && n_expert_used_il <= LLAMA_MAX_EXPERTS);
+    GGML_ASSERT((int64_t) n_expert_used_il <= experts->ne[1]);
     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
@@ -2820,6 +2861,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (n_expert_used_il == 1) {
         // avoid returning a non-contiguous tensor
         moe_out = ggml_cont(ctx0, moe_out);
+        ggml_build_forward_expand(gf, moe_out);
     }
 
     cb(moe_out, "ffn_moe_out", il);

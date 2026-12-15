@@ -3,9 +3,20 @@
 
 #include "minicpm5-kloop-v3.h"
 #include "kyanite_sha256.hpp"
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#ifdef SANDRUNE_TEST_INTERNAL_GRAPH
+#include "llama-graph.h"
+#include "llama-model.h"
+#include "llama-moe-cache.h"
+#include "models.h"
+#endif
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -15,7 +26,9 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1698,6 +1711,645 @@ void test_p1_2_pre_arch_selection_guard() {
         nullptr, v2_path.c_str(), nullptr, "lfm2moe", { "general.name" });
 }
 
+// ============================================================================
+// Patch 3 Tests: Stable Desc Top-K, checked_finite, Hard Exclusion, Variable-k
+// ============================================================================
+
+struct BackendFixture {
+    std::string    name;
+    ggml_backend_t backend = nullptr;
+};
+
+static std::vector<BackendFixture> open_test_backends() {
+    ggml_backend_load_all();
+    std::vector<BackendFixture> out;
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    if (cpu != nullptr) {
+        out.push_back({ ggml_backend_name(cpu), cpu });
+    }
+    const size_t n_dev = ggml_backend_dev_count();
+    for (size_t i = 0; i < n_dev; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (dev == nullptr) {
+            continue;
+        }
+        const char * dname = ggml_backend_dev_name(dev);
+        if (dname != nullptr && std::strncmp(dname, "Vulkan", 6) == 0) {
+            ggml_backend_t vk = ggml_backend_dev_init(dev, nullptr);
+            if (vk != nullptr) {
+                out.push_back({ ggml_backend_name(vk), vk });
+            }
+        }
+    }
+    return out;
+}
+
+static void close_test_backends(std::vector<BackendFixture> & backends) {
+    for (auto & b : backends) {
+        if (b.backend != nullptr) {
+            ggml_backend_free(b.backend);
+            b.backend = nullptr;
+        }
+    }
+}
+
+static uint32_t f32_bits(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static std::vector<int32_t> ref_stable_desc_top_k_row(const std::vector<float> & row, int k) {
+    std::vector<int32_t> idx(row.size());
+    std::iota(idx.begin(), idx.end(), 0);
+    std::sort(idx.begin(), idx.end(), [&](int32_t a, int32_t b) {
+        const float va = row[(size_t) a];
+        const float vb = row[(size_t) b];
+        const bool a_nan = std::isnan(va);
+        const bool b_nan = std::isnan(vb);
+        if (a_nan != b_nan) {
+            return !a_nan;
+        }
+        if (a_nan) {
+            return a < b;
+        }
+        return va > vb || (va == vb && a < b);
+    });
+    idx.resize((size_t) k);
+    return idx;
+}
+
+static void test_patch3_stable_topk_and_checked_finite(const std::vector<BackendFixture> & backends) {
+    CHECK(!backends.empty());
+    for (const auto & bf : backends) {
+        std::cout << "  [Patch3] Exercising backend: " << bf.name << "\n";
+
+        // 1. E=160 ties, -INF masks, signed zeros, NaN deterministic order across k=1,2,4,8,16
+        for (int k : { 1, 2, 4, 8, 16 }) {
+            const int64_t E = 160;
+            const int64_t N = 5;
+            ggml_init_params p{ 4 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * scores = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, N);
+            ggml_tensor * topk   = ggml_argsort_top_k_stable_desc(ctx, scores, k);
+            ggml_tensor * out    = ggml_cont(ctx, topk);
+
+            CHECK(ggml_backend_supports_op(bf.backend, topk->src[0]));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, bf.backend);
+            CHECK(buf != nullptr);
+
+            std::vector<float> host_scores((size_t) (E * N), 0.0f);
+            for (int64_t t = 0; t < N; ++t) {
+                for (int64_t e = 0; e < E; ++e) {
+                    float v = 0.0f;
+                    if (t == 0) {
+                        // All tied at 0.5f -> MUST select 0, 1, ..., k-1
+                        v = 0.5f;
+                    } else if (t == 1) {
+                        // Tied high values interleaved with -INF masked prior entries
+                        v = (e % 3 == 0) ? -std::numeric_limits<float>::infinity()
+                                         : float((e * 5) % 4) * 0.25f;
+                    } else if (t == 2) {
+                        // Signed zeros tie (-0.0f == +0.0f) + -FLT_MAX + -INF
+                        if (e % 4 == 0) { v = -0.0f; }
+                        else if (e % 4 == 1) { v = +0.0f; }
+                        else if (e % 4 == 2) { v = -FLT_MAX; }
+                        else { v = -std::numeric_limits<float>::infinity(); }
+                    } else if (t == 3) {
+                        // Deterministic NaN handling: finite > -INF > NaN, ties ascending ID
+                        if (e == 7 || e == 13) { v = 1.0f; }
+                        else if (e == 5) { v = -std::numeric_limits<float>::infinity(); }
+                        else { v = std::numeric_limits<float>::quiet_NaN(); }
+                    } else {
+                        // -FLT_MAX strictly beats -INF
+                        v = (e % 2 == 0) ? -std::numeric_limits<float>::infinity() : -FLT_MAX;
+                    }
+                    host_scores[(size_t) (t * E + e)] = v;
+                }
+            }
+            ggml_backend_tensor_set(scores, host_scores.data(), 0, host_scores.size() * sizeof(float));
+            CHECK(ggml_backend_graph_compute(bf.backend, gf) == GGML_STATUS_SUCCESS);
+
+            std::vector<int32_t> got((size_t) (k * N), -1);
+            ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(int32_t));
+            for (int64_t t = 0; t < N; ++t) {
+                std::vector<float> row(host_scores.begin() + (size_t) (t * E),
+                                       host_scores.begin() + (size_t) ((t + 1) * E));
+                auto ref = ref_stable_desc_top_k_row(row, k);
+                for (int j = 0; j < k; ++j) {
+                    CHECK(got[(size_t) (t * k + j)] == ref[(size_t) j]);
+                }
+            }
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+
+        // 2. Vulkan fail-closed supports_op gate for oversized / invalid stable argsort
+        if (bf.name.rfind("Vulkan", 0) == 0) {
+            ggml_init_params p{ 2 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * big = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4096, 1);
+            ggml_tensor * big_topk = ggml_argsort_top_k_stable_desc(ctx, big, 4);
+            CHECK(!ggml_backend_supports_op(bf.backend, big_topk->src[0]));
+
+            ggml_tensor * small = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 160, 1);
+            ggml_tensor * bad_order = ggml_argsort(ctx, small, GGML_SORT_ORDER_ASC);
+            bad_order->op_params[1] = 1;
+            CHECK(!ggml_backend_supports_op(bf.backend, bad_order));
+            ggml_free(ctx);
+        }
+
+        // 3. ggml_checked_finite: all-finite (-0.0f, subnormals, +-FLT_MAX), +Inf, -Inf, NaN, status preservation, chaining
+        struct CheckedCase {
+            std::vector<float> inputs;
+            int32_t            init_status;
+            int32_t            expect_status;
+        };
+        const float pos_inf = std::numeric_limits<float>::infinity();
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        const float qnan    = std::numeric_limits<float>::quiet_NaN();
+        const float sub_pos = std::numeric_limits<float>::denorm_min();
+        const float sub_neg = -std::numeric_limits<float>::denorm_min();
+
+        const std::vector<CheckedCase> cases = {
+            { { -0.0f, +0.0f, sub_pos, sub_neg, FLT_MAX, -FLT_MAX, 1.25f, -3.5f }, 0, 0 },
+            { { -0.0f, sub_pos, -FLT_MAX, 42.0f }, 4, 4 },
+            { { 1.0f, pos_inf, -2.0f }, 0, 1 },
+            { { 1.0f, neg_inf, -2.0f }, 0, 1 },
+            { { 1.0f, qnan, -2.0f }, 0, 1 },
+            { { pos_inf, neg_inf, qnan, -0.0f, sub_neg }, 4, 5 },
+        };
+
+        for (const auto & tc : cases) {
+            ggml_init_params p{ 2 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * a      = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) tc.inputs.size());
+            ggml_tensor * status = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            ggml_tensor * out    = ggml_checked_finite(ctx, a, status);
+
+            CHECK(ggml_backend_supports_op(bf.backend, out));
+            CHECK((status->flags & GGML_TENSOR_FLAG_OUTPUT) != 0);
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, bf.backend);
+            CHECK(buf != nullptr);
+
+            ggml_backend_tensor_set(a, tc.inputs.data(), 0, tc.inputs.size() * sizeof(float));
+            ggml_backend_tensor_set(status, &tc.init_status, 0, sizeof(tc.init_status));
+            CHECK(ggml_backend_graph_compute(bf.backend, gf) == GGML_STATUS_SUCCESS);
+
+            std::vector<float> got(tc.inputs.size(), 0.0f);
+            int32_t got_status = -1;
+            ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+            ggml_backend_tensor_get(status, &got_status, 0, sizeof(got_status));
+
+            CHECK(got_status == tc.expect_status);
+            for (size_t i = 0; i < tc.inputs.size(); ++i) {
+                const uint32_t in_b = f32_bits(tc.inputs[i]);
+                const uint32_t exp_b = ((in_b & 0x7f800000u) == 0x7f800000u) ? 0xff7fffffu : in_b;
+                CHECK(f32_bits(got[i]) == exp_b);
+            }
+
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+
+        // 4. Multiple chained ggml_checked_finite ops sharing one graph_status tensor
+        {
+            ggml_init_params p{ 2 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * a0     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+            ggml_tensor * a1     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+            ggml_tensor * a2     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+            ggml_tensor * status = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            ggml_tensor * c0     = ggml_checked_finite(ctx, a0, status);
+            ggml_tensor * c1     = ggml_checked_finite(ctx, a1, status);
+            ggml_tensor * c2     = ggml_checked_finite(ctx, a2, status);
+            ggml_tensor * sum    = ggml_add(ctx, ggml_add(ctx, c0, c1), c2);
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, sum);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, bf.backend);
+            CHECK(buf != nullptr);
+
+            std::vector<float> v0(16, 1.0f), v1(16, 2.0f), v2(16, 3.0f);
+            v1[9] = qnan;
+            int32_t z = 0;
+            ggml_backend_tensor_set(a0, v0.data(), 0, v0.size() * sizeof(float));
+            ggml_backend_tensor_set(a1, v1.data(), 0, v1.size() * sizeof(float));
+            ggml_backend_tensor_set(a2, v2.data(), 0, v2.size() * sizeof(float));
+            ggml_backend_tensor_set(status, &z, 0, sizeof(z));
+            CHECK(ggml_backend_graph_compute(bf.backend, gf) == GGML_STATUS_SUCCESS);
+
+            int32_t got_status = 0;
+            ggml_backend_tensor_get(status, &got_status, 0, sizeof(got_status));
+            CHECK(got_status == 1);
+
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+    }
+}
+
+static void test_patch3_p0_1_hard_exclusion_and_iso_coverage(const std::vector<BackendFixture> & backends) {
+    for (const auto & bf : backends) {
+        // 1. Blueprint P0-1 two-expert tie/exclusion reproducer:
+        //    E=2, k=1, logits=[0, 0], corrections=[0.6, 0.0], 2 visits.
+        //    Pass 0 selects ID 0 (0.5+0.6=1.1 > 0.5+0.0=0.5); Pass 1 masks ID 0 to -INF
+        //    AFTER correction and MUST select ID 1!
+        {
+            ggml_init_params p{ 4 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            const int64_t E = 2;
+            const int64_t N = 3;
+            ggml_tensor * z0     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, N);
+            ggml_tensor * z1     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, N);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+            ggml_tensor * status = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+
+            // Pass 0
+            ggml_tensor * prob0   = ggml_sigmoid(ctx, z0);
+            ggml_tensor * choice0 = ggml_checked_finite(ctx, ggml_add(ctx, prob0, bias), status);
+            ggml_tensor * ids0    = ggml_cont(ctx, ggml_argsort_top_k_stable_desc(ctx, choice0, 1));
+            ggml_tensor * prior   = ids0; // [1, N]
+
+            // Pass 1: hard exclusion via SET_ROWS(-INF) AFTER correction
+            ggml_tensor * prob1   = ggml_sigmoid(ctx, z1);
+            ggml_tensor * choice1 = ggml_checked_finite(ctx, ggml_add(ctx, prob1, bias), status);
+            ggml_tensor * shape1  = ggml_reshape_3d(ctx, ggml_cast(ctx, prior, GGML_TYPE_F32), 1, prior->ne[0], N);
+            ggml_tensor * neg1    = ggml_fill(ctx, shape1, -std::numeric_limits<float>::infinity());
+            ggml_tensor * dst1    = ggml_reshape_3d(ctx, choice1, 1, E, N);
+            ggml_tensor * masked1 = ggml_set_rows(ctx, dst1, neg1, prior);
+            ggml_tensor * c1_2d   = ggml_reshape_2d(ctx, masked1, E, N);
+            ggml_tensor * ids1    = ggml_cont(ctx, ggml_argsort_top_k_stable_desc(ctx, c1_2d, 1));
+            ggml_tensor * all_ids = ggml_concat(ctx, prior, ids1, 0); // [2, N]
+
+            // Unbiased weight gather from prob1 with 1e-20f norm eps
+            ggml_tensor * w1      = ggml_get_rows(ctx, ggml_reshape_3d(ctx, prob1, 1, E, N), ids1);
+            w1                    = ggml_reshape_2d(ctx, w1, 1, N);
+            ggml_tensor * w1_sum  = ggml_scale_bias(ctx, ggml_sum_rows(ctx, w1), 1.0f, 1e-20f);
+            ggml_tensor * w1_norm = ggml_div(ctx, w1, w1_sum);
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, all_ids);
+            ggml_build_forward_expand(gf, w1_norm);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, bf.backend);
+            CHECK(buf != nullptr);
+
+            // Token 0: [0,0], Token 1: [-20,-20] (saturated sigmoid < 2^-14!), Token 2: [0,0]
+            const std::vector<float> h_z = { 0.0f, 0.0f, -20.0f, -20.0f, 0.0f, 0.0f };
+            const std::vector<float> h_b = { 0.6f, 0.0f };
+            const int32_t zero_s = 0;
+            ggml_backend_tensor_set(z0, h_z.data(), 0, h_z.size() * sizeof(float));
+            ggml_backend_tensor_set(z1, h_z.data(), 0, h_z.size() * sizeof(float));
+            ggml_backend_tensor_set(bias, h_b.data(), 0, h_b.size() * sizeof(float));
+            ggml_backend_tensor_set(status, &zero_s, 0, sizeof(zero_s));
+
+            CHECK(ggml_backend_graph_compute(bf.backend, gf) == GGML_STATUS_SUCCESS);
+
+            std::vector<int32_t> got_ids(2 * (size_t) N, -1);
+            std::vector<float>   got_w((size_t) N, 0.0f);
+            int32_t got_s = -1;
+            ggml_backend_tensor_get(all_ids, got_ids.data(), 0, got_ids.size() * sizeof(int32_t));
+            ggml_backend_tensor_get(w1_norm, got_w.data(), 0, got_w.size() * sizeof(float));
+            ggml_backend_tensor_get(status, &got_s, 0, sizeof(got_s));
+
+            CHECK(got_s == 0);
+            for (int64_t t = 0; t < N; ++t) {
+                CHECK(got_ids[(size_t) (t * 2 + 0)] == 0);
+                CHECK(got_ids[(size_t) (t * 2 + 1)] == 1);
+                // Even for token 1 where sigmoid(-20) ~= 2.06e-9 << 2^-14, 1e-20f eps yields ~1.0
+                CHECK(std::fabs(got_w[(size_t) t] - 1.0f) < 1e-5f);
+            }
+
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+
+        // 2. Canonical E=160 iso-coverage (T=8, k=2 -> 16 distinct experts per token) with ties + NaN injection test
+        for (bool inject_nan : { false, true }) {
+            const int64_t E = 160;
+            const int64_t N = 17;
+            const int     T = 8;
+            const int     k = 2;
+
+            ggml_init_params p{ 16 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * z      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, N);
+            ggml_tensor * bias   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+            ggml_tensor * status = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+
+            ggml_tensor * prior = nullptr;
+            for (int pass = 0; pass < T; ++pass) {
+                ggml_tensor * prob   = ggml_sigmoid(ctx, z);
+                ggml_tensor * choice = ggml_checked_finite(ctx, ggml_add(ctx, prob, bias), status);
+                if (prior != nullptr) {
+                    ggml_tensor * shape  = ggml_reshape_3d(ctx, ggml_cast(ctx, prior, GGML_TYPE_F32), 1, prior->ne[0], N);
+                    ggml_tensor * neg    = ggml_fill(ctx, shape, -std::numeric_limits<float>::infinity());
+                    ggml_tensor * dst    = ggml_reshape_3d(ctx, choice, 1, E, N);
+                    ggml_tensor * masked = ggml_set_rows(ctx, dst, neg, prior);
+                    choice               = ggml_reshape_2d(ctx, masked, E, N);
+                }
+                ggml_tensor * ids = ggml_cont(ctx, ggml_argsort_top_k_stable_desc(ctx, choice, k));
+                prior = prior ? ggml_concat(ctx, prior, ids, 0) : ids;
+            }
+
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx, 2048, false);
+            ggml_build_forward_expand(gf, prior);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, bf.backend);
+            CHECK(buf != nullptr);
+
+            std::vector<float> h_z((size_t) (E * N), 0.0f);
+            std::vector<float> h_b((size_t) E, 0.0f);
+            for (int64_t t = 0; t < N; ++t) {
+                for (int64_t e = 0; e < E; ++e) {
+                    // Token-dependent ties: column t gets its own distinct preferred cluster
+                    h_z[(size_t) (t * E + e)] = ((e >= t * 4 && e < t * 4 + 20) ? 1.0f : 0.0f);
+                }
+            }
+            if (inject_nan) {
+                h_z[(size_t) (3 * E + 14)] = std::numeric_limits<float>::quiet_NaN();
+            }
+            const int32_t zero_s = 0;
+            ggml_backend_tensor_set(z, h_z.data(), 0, h_z.size() * sizeof(float));
+            ggml_backend_tensor_set(bias, h_b.data(), 0, h_b.size() * sizeof(float));
+            ggml_backend_tensor_set(status, &zero_s, 0, sizeof(zero_s));
+
+            CHECK(ggml_backend_graph_compute(bf.backend, gf) == GGML_STATUS_SUCCESS);
+
+            std::vector<int32_t> got((size_t) (T * k * N), -1);
+            int32_t got_s = -1;
+            ggml_backend_tensor_get(prior, got.data(), 0, got.size() * sizeof(int32_t));
+            ggml_backend_tensor_get(status, &got_s, 0, sizeof(got_s));
+
+            CHECK(got_s == (inject_nan ? 1 : 0));
+            for (int64_t t = 0; t < N; ++t) {
+                std::set<int32_t> uniq;
+                for (int j = 0; j < T * k; ++j) {
+                    const int32_t id = got[(size_t) (t * T * k + j)];
+                    CHECK(id >= 0 && id < E);
+                    uniq.insert(id);
+                }
+                CHECK((int) uniq.size() == T * k);
+                if (!inject_nan) {
+                    // All 20 preferred experts [t*4 .. t*4+19] tie at highest score;
+                    // stable tie-break must pick t*4 .. t*4+15 in exact ascending order!
+                    for (int j = 0; j < T * k; ++j) {
+                        CHECK(got[(size_t) (t * T * k + j)] == (int32_t) (t * 4 + j));
+                    }
+                }
+            }
+
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+    }
+}
+
+#ifdef SANDRUNE_TEST_INTERNAL_GRAPH
+struct test_moe_graph_builder : public llm_graph_context {
+    using llm_graph_context::llm_graph_context;
+    using llm_graph_context::build_moe_ffn;
+    using llm_graph_context::ctx0;
+    using llm_graph_context::gf;
+};
+
+static void test_patch3_variable_k_build_moe_ffn(const std::vector<BackendFixture> & backends) {
+    const int64_t D = 8;
+    const int64_t F = 6;
+    const int64_t E = 16;
+    const float   w_scale = 2.5f;
+
+    llama_model_params mparams = llama_model_default_params();
+    llama_model_minicpm5_moe model(mparams);
+    model.arch = LLM_ARCH_MINICPM5_MOE;
+    model.hparams = {};
+    model.hparams.n_embd = (uint32_t) D;
+    model.hparams.n_layer_all = 1;
+    model.hparams.n_head_arr.fill(1);
+    model.hparams.n_head_kv_arr.fill(1);
+    model.hparams.n_embd_head_k_full = (uint32_t) D;
+    model.hparams.n_embd_head_v_full = (uint32_t) D;
+    model.hparams.n_ff_arr.fill((uint32_t) F);
+    model.hparams.n_ff_exp_arr.fill((uint32_t) F);
+    model.hparams.n_expert = (uint32_t) E;
+    // Static layer capacity is 16 while visits request k in {1, 2, 4, 8, 16}!
+    model.hparams.n_expert_used_arr.fill(16u);
+    model.hparams.n_expert_groups = 0;
+    model.hparams.expert_weights_norm = true;
+    model.hparams.expert_weights_scale = w_scale;
+    model.hparams.expert_weights_norm_eps = 1e-20f;
+    model.hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
+    model.hparams.swiglu_clamp_exp.fill(0.0f);
+
+    std::vector<float> h_up((size_t) (D * F * E));
+    std::vector<float> h_gate((size_t) (D * F * E));
+    std::vector<float> h_down((size_t) (F * D * E));
+    for (size_t i = 0; i < h_up.size(); ++i) {
+        h_up[i]   = std::sin(float(i + 1) * 0.13f) * 0.25f;
+        h_gate[i] = std::cos(float(i + 1) * 0.17f) * 0.25f;
+    }
+    for (size_t i = 0; i < h_down.size(); ++i) {
+        h_down[i] = std::sin(float(i + 1) * 0.23f) * 0.25f;
+    }
+
+    for (const auto & bf : backends) {
+        for (int64_t n_tok : { int64_t(1), int64_t(2), int64_t(17) }) {
+            for (int64_t k : { int64_t(1), int64_t(2), int64_t(4), int64_t(8), int64_t(16) }) {
+                for (bool strided_ids : { false, true }) {
+                    // Build deterministic inputs & router logits
+                    std::vector<float> h_x((size_t) (D * n_tok));
+                    std::vector<float> h_z((size_t) (E * n_tok));
+                    for (int64_t t = 0; t < n_tok; ++t) {
+                        for (int64_t d = 0; d < D; ++d) {
+                            h_x[(size_t) (t * D + d)] = std::sin(float((t + 1) * 7 + d) * 0.31f);
+                        }
+                        for (int64_t e = 0; e < E; ++e) {
+                            // Ties + overlapping IDs across tokens
+                            h_z[(size_t) (t * E + e)] = float((e + t * 3) % 5) * 0.2f - 0.4f;
+                        }
+                    }
+
+                    // Analytical FP32 reference
+                    std::vector<float> ref_out((size_t) (D * n_tok), 0.0f);
+                    for (int64_t t = 0; t < n_tok; ++t) {
+                        std::vector<float> prob((size_t) E);
+                        for (int64_t e = 0; e < E; ++e) {
+                            prob[(size_t) e] = 1.0f / (1.0f + std::exp(-h_z[(size_t) (t * E + e)]));
+                        }
+                        auto ids = ref_stable_desc_top_k_row(prob, (int) k);
+                        float wsum = 0.0f;
+                        for (int64_t j = 0; j < k; ++j) {
+                            wsum += prob[(size_t) ids[(size_t) j]];
+                        }
+                        for (int64_t j = 0; j < k; ++j) {
+                            const int32_t eid = ids[(size_t) j];
+                            const float w = w_scale * prob[(size_t) eid] / (wsum + 1e-20f);
+                            std::vector<float> act((size_t) F, 0.0f);
+                            for (int64_t f = 0; f < F; ++f) {
+                                float g = 0.0f, u = 0.0f;
+                                for (int64_t d = 0; d < D; ++d) {
+                                    const float xv = h_x[(size_t) (t * D + d)];
+                                    g += h_gate[(size_t) ((eid * F + f) * D + d)] * xv;
+                                    u += h_up  [(size_t) ((eid * F + f) * D + d)] * xv;
+                                }
+                                const float silu_g = g / (1.0f + std::exp(-g));
+                                act[(size_t) f] = silu_g * u;
+                            }
+                            for (int64_t d = 0; d < D; ++d) {
+                                float acc = 0.0f;
+                                for (int64_t f = 0; f < F; ++f) {
+                                    acc += h_down[(size_t) ((eid * D + d) * F + f)] * act[(size_t) f];
+                                }
+                                ref_out[(size_t) (t * D + d)] += w * acc;
+                            }
+                        }
+                    }
+
+                    // Build graph via real llm_graph_context::build_moe_ffn(..., variable_k=true)
+                    ggml_init_params wp{ 4 * 1024 * 1024, nullptr, true };
+                    ggml_context * wctx = ggml_init(wp);
+                    ggml_tensor * t_x    = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, D, n_tok);
+                    ggml_tensor * t_z    = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, E, n_tok);
+                    ggml_tensor * t_up   = ggml_new_tensor_3d(wctx, GGML_TYPE_F32, D, F, E);
+                    ggml_tensor * t_gate = ggml_new_tensor_3d(wctx, GGML_TYPE_F32, D, F, E);
+                    ggml_tensor * t_down = ggml_new_tensor_3d(wctx, GGML_TYPE_F32, F, D, E);
+                    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, bf.backend);
+                    CHECK(wbuf != nullptr);
+                    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    ggml_backend_tensor_set(t_x,    h_x.data(),    0, h_x.size()    * sizeof(float));
+                    ggml_backend_tensor_set(t_z,    h_z.data(),    0, h_z.size()    * sizeof(float));
+                    ggml_backend_tensor_set(t_up,   h_up.data(),   0, h_up.size()   * sizeof(float));
+                    ggml_backend_tensor_set(t_gate, h_gate.data(), 0, h_gate.size() * sizeof(float));
+                    ggml_backend_tensor_set(t_down, h_down.data(), 0, h_down.size() * sizeof(float));
+
+                    llama_cparams cparams = {};
+                    cparams.n_ctx = 64;
+                    cparams.n_ubatch = (uint32_t) n_tok;
+                    cparams.moe_random_routing = false;
+
+                    llama_ubatch ubatch = {};
+                    ubatch.n_tokens = (uint32_t) n_tok;
+
+                    llama_adapter_loras empty_loras;
+                    llm_graph_result gres(2048);
+                    llm_graph_params gparams = {};
+                    gparams.model       = &model;
+                    gparams.cparams     = cparams;
+                    gparams.ubatch      = ubatch;
+                    gparams.gtype       = LLM_GRAPH_TYPE_DEFAULT;
+                    gparams.sched       = nullptr;
+                    gparams.backend_cpu = bf.backend;
+                    gparams.cvec        = nullptr;
+                    gparams.loras       = &empty_loras;
+                    gparams.mctx        = nullptr;
+                    gparams.cross       = nullptr;
+                    gparams.moe_cache   = nullptr;
+                    gparams.n_outputs   = (uint32_t) n_tok;
+                    gparams.res         = &gres;
+
+                    test_moe_graph_builder builder(gparams);
+                    ggml_tensor * sel_override = nullptr;
+                    if (strided_ids) {
+                        // Strided view straight from ggml_argsort_top_k_stable_desc
+                        sel_override = ggml_argsort_top_k_stable_desc(
+                            builder.ctx0, ggml_sigmoid(builder.ctx0, t_z), (int) k);
+                    }
+                    ggml_tensor * moe_out = builder.build_moe_ffn(
+                        t_x,
+                        nullptr, t_up, t_gate, t_down, nullptr,
+                        E, k,
+                        LLM_FFN_SILU,
+                        true,
+                        w_scale,
+                        LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
+                        0,
+                        t_z,
+                        nullptr,
+                        sel_override,
+                        nullptr,
+                        1e-5f,
+                        /* variable_k = */ true);
+
+                    CHECK(moe_out != nullptr);
+                    CHECK(moe_out->ne[0] == D);
+                    CHECK(moe_out->ne[1] == n_tok);
+                    CHECK(ggml_is_contiguous(moe_out));
+                    ggml_set_output(moe_out);
+                    ggml_build_forward_expand(builder.gf, moe_out);
+
+                    ggml_gallocr_t gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(bf.backend));
+                    CHECK(ggml_gallocr_alloc_graph(gallocr, builder.gf));
+                    CHECK(ggml_backend_graph_compute(bf.backend, builder.gf) == GGML_STATUS_SUCCESS);
+
+                    std::vector<float> got((size_t) (D * n_tok), 0.0f);
+                    ggml_backend_tensor_get(moe_out, got.data(), 0, got.size() * sizeof(float));
+
+                    float max_diff = 0.0f;
+                    for (size_t i = 0; i < got.size(); ++i) {
+                        max_diff = std::max(max_diff, std::fabs(got[i] - ref_out[i]));
+                    }
+                    // CPU runs pure FP32; Vulkan mul_mm_id (tpe > 8) uses FP16 tile inputs
+                    const float tol = (bf.name == "CPU") ? 1e-5f : 1e-3f;
+                    CHECK(max_diff < tol);
+
+                    ggml_gallocr_free(gallocr);
+                    ggml_backend_buffer_free(wbuf);
+                    ggml_free(wctx);
+                }
+            }
+        }
+    }
+
+    // Verify random routing rejection in variable-k / v3 mode
+    {
+        ggml_init_params wp{ 2 * 1024 * 1024, nullptr, true };
+        ggml_context * wctx = ggml_init(wp);
+        ggml_tensor * t_x    = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, D, 1);
+        ggml_tensor * t_z    = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, E, 1);
+        ggml_tensor * t_up   = ggml_new_tensor_3d(wctx, GGML_TYPE_F32, D, F, E);
+        ggml_tensor * t_gate = ggml_new_tensor_3d(wctx, GGML_TYPE_F32, D, F, E);
+        ggml_tensor * t_down = ggml_new_tensor_3d(wctx, GGML_TYPE_F32, F, D, E);
+
+        llama_cparams cparams = {};
+        cparams.n_ctx = 64;
+        cparams.n_ubatch = 1;
+        cparams.moe_random_routing = true;
+
+        llama_ubatch ubatch = {};
+        ubatch.n_tokens = 1;
+
+        llama_adapter_loras empty_loras;
+        llm_graph_result gres(512);
+        llm_graph_params gparams = {};
+        gparams.model     = &model;
+        gparams.cparams   = cparams;
+        gparams.ubatch    = ubatch;
+        gparams.gtype     = LLM_GRAPH_TYPE_DEFAULT;
+        gparams.loras     = &empty_loras;
+        gparams.n_outputs = 1;
+        gparams.res       = &gres;
+
+        test_moe_graph_builder builder(gparams);
+        CHECK_THROWS(
+            builder.build_moe_ffn(
+                t_x, nullptr, t_up, t_gate, t_down, nullptr,
+                E, 2, LLM_FFN_SILU, true, w_scale,
+                LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
+                0, t_z, nullptr, nullptr, nullptr, 1e-5f, true),
+            "moe_random_routing");
+        ggml_free(wctx);
+    }
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -1717,6 +2369,14 @@ int main() {
     test_p2_5_shared_sha256_parity();
     test_p2_6_scoped_temp_exclusive_and_cleanup();
     test_p1_2_pre_arch_selection_guard();
+
+    auto backends = open_test_backends();
+    test_patch3_stable_topk_and_checked_finite(backends);
+    test_patch3_p0_1_hard_exclusion_and_iso_coverage(backends);
+#ifdef SANDRUNE_TEST_INTERNAL_GRAPH
+    test_patch3_variable_k_build_moe_ffn(backends);
+#endif
+    close_test_backends(backends);
 
     if (g_tests_failed != 0) {
         std::cerr << "FAILED: " << g_tests_failed << " / " << g_tests_run << " checks failed\n";

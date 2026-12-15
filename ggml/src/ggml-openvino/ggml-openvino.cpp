@@ -2790,6 +2790,16 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
         }
         break;
     }
+    case GGML_OP_ARGSORT: {
+        if (ggml_get_op_params_i32(op, 1) != 0) {
+            return {false, "ARGSORT stable mode is not supported"};
+        }
+        auto supported = supported_ops.find(op->op) != supported_ops.end();
+        if (!supported) {
+            return {false, "op " + std::string(ggml_op_name(op->op)) + " has no op translator"};
+        }
+        break;
+    }
     default: {
         auto supported = supported_ops.find(op->op) != supported_ops.end();
         if (!supported) {

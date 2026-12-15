@@ -1150,9 +1150,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "CHECKED_FINITE",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1267,9 +1269,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "checked_finite(x, status)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5487,6 +5491,7 @@ struct ggml_tensor * ggml_argsort(
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_I32, GGML_MAX_DIMS, a->ne);
 
     ggml_set_op_params_i32(result, 0, (int32_t) order);
+    ggml_set_op_params_i32(result, 1, 0);
 
     result->op     = GGML_OP_ARGSORT;
     result->src[0] = a;
@@ -5508,6 +5513,53 @@ struct ggml_tensor * ggml_argsort_top_k(
                 k, result->ne[1], result->ne[2], result->ne[3],
                    result->nb[1], result->nb[2], result->nb[3],
                 0);
+
+    return result;
+}
+
+// ggml_argsort_top_k_stable_desc
+
+struct ggml_tensor * ggml_argsort_top_k_stable_desc(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   k) {
+    GGML_ASSERT(a != NULL);
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(a->ne[0] <= INT32_MAX);
+    GGML_ASSERT(k >= 1 && k <= a->ne[0]);
+
+    struct ggml_tensor * result = ggml_argsort(ctx, a, GGML_SORT_ORDER_DESC);
+    ggml_set_op_params_i32(result, 1, 1);
+
+    result = ggml_view_4d(ctx, result,
+                k, result->ne[1], result->ne[2], result->ne[3],
+                   result->nb[1], result->nb[2], result->nb[3],
+                0);
+
+    return result;
+}
+
+// ggml_checked_finite
+
+struct ggml_tensor * ggml_checked_finite(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * status) {
+    GGML_ASSERT(a != NULL);
+    GGML_ASSERT(status != NULL);
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(status->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_nelements(status) == 1);
+    GGML_ASSERT(ggml_is_contiguous(a));
+
+    // Prevent graph allocators / fusion passes from freeing, aliasing, or eliding status
+    status->flags |= GGML_TENSOR_FLAG_OUTPUT;
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+
+    result->op     = GGML_OP_CHECKED_FINITE;
+    result->src[0] = a;
+    result->src[1] = status;
 
     return result;
 }

@@ -459,10 +459,20 @@ endif()
 
 llama_build(test-kv-state-policy.cpp)
 llama_build_and_test(test-qwen4-1m-remediation.cpp LABEL behavior)
-llama_build_and_test(
-    test-minicpm5-compounding-loop.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/minicpm5-kloop-v3.cpp
-    LABEL behavior
-    LINK Threads::Threads
-)
-target_include_directories(test-minicpm5-compounding-loop PRIVATE ${PROJECT_SOURCE_DIR}/src/models)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    llama_build_and_test(
+        test-minicpm5-compounding-loop.cpp
+        LABEL behavior
+        LINK llama ggml Threads::Threads
+    )
+    target_compile_definitions(test-minicpm5-compounding-loop PRIVATE SANDRUNE_TEST_INTERNAL_GRAPH=1)
+    target_include_directories(test-minicpm5-compounding-loop PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/models)
+else()
+    llama_build_and_test(
+        test-minicpm5-compounding-loop.cpp
+        ${PROJECT_SOURCE_DIR}/src/models/minicpm5-kloop-v3.cpp
+        LABEL behavior
+        LINK ggml Threads::Threads
+    )
+    target_include_directories(test-minicpm5-compounding-loop PRIVATE ${PROJECT_SOURCE_DIR}/src/models)
+endif()

@@ -1242,7 +1242,7 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
 std::unique_ptr<llm_graph_context> llama_model_minicpm5_moe::build_arch_graph(const llm_graph_params & params) const {
     if (loop_v3_active()) {
         throw std::runtime_error(
-            "MINICPM5_LOOP_ADAPTER: .kloop v3 runtime graph execution is disabled until Patch 3/4 lands "
+            "MINICPM5_LOOP_ADAPTER: .kloop v3 runtime graph execution is disabled until Patch 4 lands "
             "(fail-closed; refusing v2 or stock fallback)");
     }
     return std::make_unique<graph>(params);

@@ -1,0 +1,34 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A { float data_a[]; };
+layout (binding = 1) buffer S { int data_status[]; };
+layout (binding = 2) writeonly buffer D { float data_d[]; };
+
+layout (push_constant) uniform parameter {
+    uint n_elements;
+    uint a_offset;
+    uint s_offset;
+    uint d_offset;
+} p;
+
+void main() {
+    const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uint idx = gl_GlobalInvocationID.x;
+    bool saw_nonfinite = false;
+    while (idx < p.n_elements) {
+        const float x = data_a[p.a_offset + idx];
+        const uint bits = floatBitsToUint(x);
+        if ((bits & 0x7f800000u) == 0x7f800000u) {
+            data_d[p.d_offset + idx] = uintBitsToFloat(0xff7fffffu); // -FLT_MAX
+            saw_nonfinite = true;
+        } else {
+            data_d[p.d_offset + idx] = x;
+        }
+        idx += stride;
+    }
+    if (saw_nonfinite) {
+        atomicOr(data_status[p.s_offset], 1);
+    }
+}

@@ -1392,6 +1392,18 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
         GGML_ABORT("pre-allocated tensor (%s) in a buffer (%s) that cannot run the operation (%s)", tensor->name, ggml_backend_buffer_name(buffer), ggml_op_name(tensor->op));
     }
 
+    // GGML_OP_CHECKED_FINITE atomically updates src[1] (status) in place; keep it on status's backend when pre-allocated
+    if (tensor->op == GGML_OP_CHECKED_FINITE && tensor->src[1] != NULL) {
+        const struct ggml_tensor * status = tensor->src[1];
+        if (status->buffer || (status->view_src && status->view_src->buffer)) {
+            int status_backend_id = ggml_backend_sched_backend_from_buffer(sched, status, tensor);
+            if (status_backend_id != -1) {
+                SET_CAUSE(tensor, "1.status");
+                return status_backend_id;
+            }
+        }
+    }
+
     // graph input
     if (tensor->flags & GGML_TENSOR_FLAG_INPUT) {
         cur_backend_id = sched->n_backends - 1; // last backend (assumed CPU)
@@ -2374,7 +2386,10 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
         bool written = false;
         for (int j = 0; j < split->graph.n_nodes && !written; j++) {
             const struct ggml_tensor * node = split->graph.nodes[j];
-            written = !ggml_is_view_op(node->op) && (node == base || node->view_src == base);
+            written = !ggml_is_view_op(node->op) &&
+                (node == base || node->view_src == base ||
+                 (node->op == GGML_OP_CHECKED_FINITE && node->src[1] != NULL &&
+                  (node->src[1] == base || node->src[1]->view_src == base)));
         }
         if (written) {
             continue;

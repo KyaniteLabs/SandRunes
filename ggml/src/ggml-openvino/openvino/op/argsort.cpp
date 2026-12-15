@@ -25,6 +25,8 @@ OutputVector translate_argsort(const NodeContext & context) {
     auto input = process_view_input_new(context, 0);
 
     const int32_t order = context.get_output_op_params()[0];
+    const int32_t stable = context.get_output_op_params()[1];
+    FRONT_END_OP_CONVERSION_CHECK(stable == 0, "Unsupported GGML_OP_ARGSORT stable mode: ", stable);
 
     ov::op::v11::TopK::Mode mode;
     switch (order) {

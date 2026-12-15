@@ -2414,6 +2414,10 @@ struct llama_model_minicpm5_moe : public llama_model_base {
         return loop_v3_bundle != nullptr;
     }
 
+    bool is_kloop_v3_active() const override {
+        return loop_v3_active();
+    }
+
     bool loop_active() const {
         return !loop_v3_active() && !loop_adapter_path.empty() && loop_passes >= 2 && loop_n_phys > 0;
     }
