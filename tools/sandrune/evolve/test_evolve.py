@@ -2686,6 +2686,414 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
         self.assertIn("layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;", patched_hoist)
         self.assertIn("if (MMVQ_ALLOW_HOIST != 0u && NUM_ROWS == 2u) {", patched_hoist)
 
+    def test_pr44_turing_kquant_and_round2_pipeline_fixes(self) -> None:
+        import shutil
+        import subprocess
+        from unittest import mock
+
+        from tools.sandrune.evolve import flywheel, glsl_emitter, hardware_eval
+        from tools.sandrune.evolve.bootstrap import RawProbeData, seal_runtime_profile
+        from tools.sandrune.evolve.export_patch import (
+            _patch_ggml_vulkan_cpp,
+            _validate_turing_cm1_lowerable,
+            export_turing_patch,
+            get_verified_turing_winners,
+            select_device_winner,
+        )
+
+        repo_root = Path(__file__).resolve().parents[3]
+        tur = get_device_profile("nvidia_turing")
+        agx = get_device_profile("apple_agx_m1")
+        cpp_orig = (repo_root / "ggml" / "src" / "ggml-vulkan" / "ggml-vulkan.cpp").read_text(encoding="utf-8")
+
+        # 1. [P1-2] Non-destructive, per-quant, strictly idempotent _patch_ggml_vulkan_cpp + mm_l_q5_k
+        def _add_hw_win(
+            arch_obj: ConstrainedMapElitesArchive,
+            quant: str,
+            win_g: KernelGenome,
+            spd: float,
+            gflops: float,
+            *,
+            n_cols: int = 512,
+        ) -> None:
+            rk = regime_key("nvidia_turing", "mul_mm_cm1", quant, 4096, n_cols, 14336)
+            arch_obj.insert(
+                rk,
+                ArchiveEntry(win_g, True, "hardware", gflops, 1000.0, gflops, 104, 35840, 0, 0.0, 0.75, (2, 1, 1), gflops),
+            )
+            arch_obj.abba_receipts[rk] = {
+                "eval_kind": "hardware",
+                "eval_source": "remote_ssh:rtx2060-box:gpu0",
+                "budget": 20,
+                "map_elites_best": {"genome": win_g.to_dict(), "gflops": gflops},
+                "map_elites_abba": {
+                    "ok": True,
+                    "a_parity_ok": True,
+                    "b_parity_ok": True,
+                    "ab_parity_ok": True,
+                    "speedup_pct": spd,
+                    "ci95_low_pct": spd - 0.5,
+                    "ci95_high_pct": spd + 0.5,
+                },
+                "random_search_control": {
+                    "completed": True,
+                    "evals_used": 20,
+                    "budget": 20,
+                    "abba_vs_baseline": {
+                        "ok": True,
+                        "a_parity_ok": True,
+                        "b_parity_ok": True,
+                        "ab_parity_ok": True,
+                        "speedup_pct": 0.0,
+                    },
+                },
+            }
+
+        arch_r2 = ConstrainedMapElitesArchive()
+        for qt, spd, gf in (("q4_K", 22.83, 11860.0), ("q8_0", 14.26, 10370.0), ("q5_K", 74.30, 11380.0)):
+            bg = baseline_genome(tur, "mul_mm_cm1", qt, 4096, 512, 14336)
+            wg = replace(
+                bg,
+                block_size=256, bm=128, bn=128, bk=64, wm=32, wn=64, wmiter=2,
+                shmem_pad=4, b_row_major=1, stage_alias_buf_a=1,
+                load_unroll=1, k_loop_unroll=1, swizzle_a=None, swizzle_b=None,
+                origin="turing_cm1_8warp_seed",
+            )
+            _add_hw_win(arch_r2, qt, wg, spd, gf)
+        # Include medium (n=64) and narrow_n32 (n=32) winners to verify AGX anchor uniqueness and idempotency
+        bg_m = baseline_genome(tur, "mul_mm_cm1", "q4_K", 4096, 64, 14336)
+        wg_m = replace(
+            bg_m,
+            block_size=256, bm=64, bn=64, bk=64, wm=16, wn=32, wmiter=2,
+            shmem_pad=4, b_row_major=1, stage_alias_buf_a=1,
+            load_unroll=1, k_loop_unroll=1, swizzle_a=None, swizzle_b=None,
+            origin="seeded",
+        )
+        _add_hw_win(arch_r2, "q4_K", wg_m, 9.50, 9100.0, n_cols=64)
+        bg_n32 = baseline_genome(tur, "mul_mm_cm1", "q4_K", 4096, 32, 14336)
+        wg_n32 = replace(
+            bg_n32,
+            block_size=128, bm=64, bn=32, bk=64, wm=32, wn=16, wmiter=2,
+            shmem_pad=4, b_row_major=1, stage_alias_buf_a=1,
+            load_unroll=1, k_loop_unroll=1, swizzle_a=None, swizzle_b=None,
+            origin="seeded",
+        )
+        _add_hw_win(arch_r2, "q4_K", wg_n32, 11.20, 6200.0, n_cols=32)
+
+        wins_r2 = get_verified_turing_winners(arch_r2, min_speedup_pct=5.0, require_hardware=True)
+        self.assertIn("mm_l", wins_r2)
+        self.assertIn("mm_l_q8", wins_r2)
+        self.assertIn("mm_l_q5_k", wins_r2)
+        self.assertIn("mm_m", wins_r2)
+        self.assertIn("mm_n32", wins_r2)
+
+        with tempfile.TemporaryDirectory() as td:
+            arch_p = Path(td) / "tur_r2.json"
+            patch_p = Path(td) / "tur_r2.patch"
+            arch_r2.save(arch_p)
+            export_turing_patch(arch_p, patch_p, min_speedup_pct=5.0, require_hardware=True)
+            ptxt = patch_p.read_text(encoding="utf-8")
+            self.assertIn("GGML_TYPE_Q8_0", ptxt)
+            self.assertIn("GGML_TYPE_Q4_K", ptxt)
+            self.assertIn("GGML_TYPE_Q5_K", ptxt)
+            # [P1-2b] mm_l must NOT overwrite global l_warptile_mmq (which would leak onto Q4_0 / IQ2_S)
+            self.assertNotIn("l_warptile_mmq   =", ptxt)
+            chk = subprocess.run(
+                ["git", "apply", "--check", str(patch_p)],
+                cwd=str(repo_root), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+
+            # [P1-2c] Strict idempotency on full archive (including mm_l, mm_l_q8, mm_l_q5_k, mm_m, mm_n32)
+            once_full = _patch_ggml_vulkan_cpp(cpp_orig, wins_r2)
+            twice_full = _patch_ggml_vulkan_cpp(once_full, wins_r2)
+            self.assertEqual(once_full, twice_full, "Full _patch_ggml_vulkan_cpp must be strictly idempotent")
+
+            # [P1-2a] Partial q5_K-only archive preserves already-landed GGML_TYPE_Q8_0 and GGML_TYPE_Q4_K
+            arch_q5_only = ConstrainedMapElitesArchive()
+            _add_hw_win(arch_q5_only, "q5_K", wins_r2["mm_l_q5_k"][0], 74.30, 11380.0)
+            wins_q5 = get_verified_turing_winners(arch_q5_only, min_speedup_pct=5.0, require_hardware=True)
+            self.assertEqual(set(wins_q5.keys()), {"mm_l_q5_k"})
+            once_q5 = _patch_ggml_vulkan_cpp(cpp_orig, wins_q5)
+            twice_q5 = _patch_ggml_vulkan_cpp(once_q5, wins_q5)
+            self.assertEqual(once_q5, twice_q5, "Partial q5_K _patch_ggml_vulkan_cpp must be strictly idempotent")
+            # Extract the patched non_lut_quant_types cm1 loop and verify Q8_0, Q4_K, and Q5_K are all present
+            loop_start = once_q5.index("        for (const auto type : non_lut_quant_types) {\n            const std::vector<vk_tile_config> * tc_q = &tc_mmq;")
+            loop_end = once_q5.index("        if (device->fp16 && !device->ocp_fp4) {", loop_start)
+            loop_slice = once_q5[loop_start:loop_end]
+            self.assertIn("type == GGML_TYPE_Q8_0", loop_slice)
+            self.assertIn("type == GGML_TYPE_Q4_K", loop_slice)
+            self.assertIn("type == GGML_TYPE_Q5_K", loop_slice)
+
+            # [P1-1] Fail closed on unlowerable mul_mm_cm1 mutations (e.g., k_loop_unroll=0, load_unroll=0, swizzle)
+            arch_bad_ku = ConstrainedMapElitesArchive()
+            bad_ku_g = replace(wins_r2["mm_l"][0], k_loop_unroll=0)
+            _add_hw_win(arch_bad_ku, "q4_K", bad_ku_g, 25.0, 12000.0)
+            bad_arch_p = Path(td) / "tur_bad_ku.json"
+            bad_patch_p = Path(td) / "tur_bad_ku.patch"
+            arch_bad_ku.save(bad_arch_p)
+            with self.assertRaises(ValueError):
+                export_turing_patch(bad_arch_p, bad_patch_p, min_speedup_pct=5.0, require_hardware=True)
+            with self.assertRaises(ValueError):
+                _patch_ggml_vulkan_cpp(cpp_orig, {"mm_l": (replace(wins_r2["mm_l"][0], load_unroll=0), 20.0, 0.0, "rk")})
+            with self.assertRaises(ValueError):
+                _patch_ggml_vulkan_cpp(cpp_orig, {"mm_l": (replace(wins_r2["mm_l"][0], b_row_major=0), 20.0, 0.0, "rk")})
+            with self.assertRaises(ValueError):
+                _patch_ggml_vulkan_cpp(
+                    cpp_orig,
+                    {"mm_l": (replace(wins_r2["mm_l"][0], swizzle_a=CuTeSwizzle(2, 2, 3, 7, 5)), 20.0, 0.0, "rk")},
+                )
+            with self.assertRaises(ValueError):
+                _patch_ggml_vulkan_cpp(
+                    cpp_orig,
+                    {"mm_l": (replace(wins_r2["mm_l"][0], swizzle_b=CuTeSwizzle(2, 4, 3, 6, 7)), 20.0, 0.0, "rk")},
+                )
+
+        # 2. [P1-1] Turing 8-warp 128x128 (WM=32, WN=64) seeds in generate_flywheel_candidates: lowerable only
+        for qt in ("q4_K", "q5_K", "q8_0", "q6_K"):
+            cands = flywheel.generate_flywheel_candidates(
+                tur, "mul_mm_cm1", qt, 4096, 512, 14336,
+                elites=[], seen_signatures=set(), generation=0, budget=4, seed=42,
+            )
+            eight_warp = [
+                c.genome for c in cands
+                if c.genome.origin == "turing_cm1_8warp_seed"
+                and c.genome.block_size == 256
+                and c.genome.bm == 128
+                and c.genome.bn == 128
+                and c.genome.wm == 32
+                and c.genome.wn == 64
+                and c.genome.wmiter == 2
+            ]
+            self.assertEqual(len(eight_warp), 2, f"Expected 2 lowerable Turing 8-warp cm1 seeds for {qt}")
+            self.assertTrue(all(g.k_loop_unroll == 1 and g.load_unroll == 1 and g.b_row_major == 1 for g in eight_warp))
+            self.assertTrue(all(g.swizzle_a is None and g.swizzle_b is None for g in eight_warp))
+            self.assertEqual({g.bk for g in eight_warp}, {32, 64})
+            # [P1-1 Pass #2] Every seeded mul_mm_cm1 candidate for nvidia_turing must pass _validate_turing_cm1_lowerable()
+            seeded_tur = [c.genome for c in cands if c.genome.origin in ("turing_cm1_8warp_seed", "seeded")]
+            self.assertEqual(len(seeded_tur), 2, f"Unexpected unlowerable seeded candidates for {qt}: {seeded_tur}")
+            for sg in seeded_tur:
+                _validate_turing_cm1_lowerable("mm_l", sg)
+
+        # Narrow N (n <= 64) and non-NVIDIA profiles must not receive Turing 128x128 8-warp seeds,
+        # and narrow N for nvidia_turing must not emit unlowerable k_loop_unroll=0 / load_unroll=0 seeds
+        narrow_cands = flywheel.generate_flywheel_candidates(
+            tur, "mul_mm_cm1", "q4_K", 4096, 64, 14336,
+            elites=[], seen_signatures=set(), generation=0, budget=6, seed=42,
+        )
+        self.assertFalse(any(c.genome.origin == "turing_cm1_8warp_seed" for c in narrow_cands))
+        for sg in (c.genome for c in narrow_cands if c.genome.origin in ("turing_cm1_8warp_seed", "seeded")):
+            _validate_turing_cm1_lowerable("mm_m", sg)
+        agx_cm1_cands = flywheel.generate_flywheel_candidates(
+            agx, "mul_mm_cm1", "q4_K", 4096, 512, 14336,
+            elites=[], seen_signatures=set(), generation=0, budget=6, seed=42,
+        )
+        self.assertFalse(any(c.genome.origin == "turing_cm1_8warp_seed" for c in agx_cm1_cands))
+
+        # 3. [P0-1] Equal-budget remote random-control integrity & non_regression wiring on Apple AGX decode seeds
+        if glsl_emitter.find_glslc() is not None:
+            raw_m1 = RawProbeData(
+                device_name="Apple M1",
+                vulkan_vendor_id=0x106B,
+                device_type="integrated_gpu",
+                driver_name="MoltenVK",
+                api_version="1.4.357",
+                max_workgroup_size=1024,
+                min_subgroup_size=4,
+                max_subgroup_size=32,
+                warp_size=32,
+                max_shmem_bytes=32768,
+                broadcast_tg_sram=True,
+                sm_count=8,
+                int_dot_product=True,
+                fp16_support=True,
+                peak_bw_gbs=68.0,
+                peak_fp16_tflops=2.6,
+                uma=True,
+                cpu_arch="arm64",
+                cpu_isa="neon",
+                cpu_cores=8,
+            )
+            sealed_m1 = seal_runtime_profile(raw_m1)
+            prof_m1, _, _, _ = flywheel.verify_sealed_profile(sealed_m1)
+            base_dec = baseline_genome(prof_m1, "mul_mat_vecq", "q4_K", 4096, 1, 14336)
+            diag_dec = flywheel.diagnose_ceiling_gap(
+                prof_m1, "mul_mat_vecq", "q4_K", 4096, 1, 14336, 1000.0, target_sol_ratio=0.95,
+            )
+            cfg_m1 = flywheel.FlywheelConfig(
+                op="mul_mat_vecq",
+                quant_type="q4_K",
+                m=4096,
+                n=1,
+                k=14336,
+                baseline_us=1000.0,
+                max_generations=1,
+                candidates_per_generation=2,
+                min_speedup_pct=5.0,
+                compile_spirv=True,
+                allow_missing_pipeline_stats=True,
+                eval_host=hardware_eval.REMOTE_HOST,
+                eval_gpu_index=0,
+            )
+            seed_cands = flywheel.generate_flywheel_candidates(
+                prof_m1, "mul_mat_vecq", "q4_K", 4096, 1, 14336,
+                elites=[], seen_signatures=set(), generation=0, budget=2, seed=7,
+            )
+            self.assertTrue(any(c.genome.origin == "agx_decode_seed" for c in seed_cands))
+
+            bad_random_b = hardware_eval.AbbaResult(
+                True, True, False, False, 1e-6, 1.0, 1.0, None, None, None, None,
+                1000.0, 990.0, 50.0, 50.5, 1.0, -0.5, 2.5, 5.0, "",
+                None, None, None, None, 32, 32,
+            )
+            bad_runner_err = hardware_eval.AbbaResult(
+                False, False, False, False, 1.0, 1.0, 1.0, None, None, None, None,
+                1000.0, 1000.0, 50.0, 50.0, 0.0, -1.0, 1.0, 5.0, "ssh_oom",
+                None, None, None, None, 32, 32,
+            )
+            ok_random = hardware_eval.AbbaResult(
+                True, True, True, True, 1e-6, 1e-6, 0.0, None, None, None, None,
+                1000.0, 980.0, 50.0, 51.0, 2.04, 0.5, 3.5, 5.0, "",
+                None, None, None, None, 32, 32,
+            )
+            win_decode = hardware_eval.AbbaResult(
+                True, True, True, True, 1e-6, 1e-6, 0.0, None, None, None, None,
+                1000.0, 800.0, 50.0, 62.5, 25.0, 22.0, 28.0, 5.0, "",
+                None, None, None, None, 32, 32,
+            )
+
+            with tempfile.TemporaryDirectory() as td_m1:
+                # 1 failed B-parity mutation draws a replacement so valid_evals == rc_budget == 2, admitting winner
+                db_m1 = flywheel.build_bootstrap_evolution_db(sealed_m1, seed=7)
+                arch_m1 = flywheel.ConstrainedMapElitesArchive()
+                with mock.patch(
+                    "tools.sandrune.evolve.flywheel.run_remote_abba",
+                    side_effect=[bad_random_b, ok_random, ok_random, win_decode, win_decode],
+                ):
+                    rep_m1, best_m1, _, _ = flywheel.run_flywheel_generation(
+                        generation=0,
+                        candidates=seed_cands,
+                        profile=prof_m1,
+                        db=db_m1,
+                        archive=arch_m1,
+                        diagnosis=diag_dec,
+                        config=cfg_m1,
+                        base_genome=base_dec,
+                        evaluator=None,
+                        out_dir=Path(td_m1),
+                    )
+                self.assertGreaterEqual(rep_m1.admitted_count, 1, [o.reasons for o in rep_m1.outcomes])
+                self.assertIsNotNone(best_m1)
+                self.assertTrue(best_m1.measurement.random_control_completed)  # type: ignore[union-attr]
+                self.assertEqual(best_m1.measurement.random_control_evals, 2)  # type: ignore[union-attr]
+                self.assertNotIn("random_control_not_completed", best_m1.reasons)  # type: ignore[union-attr]
+                self.assertNotIn("non_regression_flag_false", best_m1.reasons)  # type: ignore[union-attr]
+
+                # [P0-1a] 7x res.ok=False + 1x ok (rc_budget=8) fails closed immediately -> None
+                cfg_b8 = replace(cfg_m1, max_generations=2, candidates_per_generation=4)
+                with mock.patch(
+                    "tools.sandrune.evolve.flywheel.run_remote_abba",
+                    side_effect=[ok_random] + [bad_runner_err] * 7,
+                ):
+                    rc_err = flywheel._run_remote_random_control(
+                        profile=prof_m1, base_genome=base_dec, config=cfg_b8, out_dir=Path(td_m1),
+                    )
+                self.assertIsNone(rc_err)
+
+                # [P0-1b] 7x b_parity_ok=False + 1x ok without enough valid replacements fails closed -> None
+                # and NEVER admits / NEVER passes select_device_winner(..., require_hardware=True)
+                with mock.patch(
+                    "tools.sandrune.evolve.flywheel.run_remote_abba",
+                    side_effect=[bad_random_b] * 7 + [ok_random] + [bad_random_b] * 24,
+                ):
+                    rc_short = flywheel._run_remote_random_control(
+                        profile=prof_m1, base_genome=base_dec, config=cfg_b8, out_dir=Path(td_m1),
+                    )
+                self.assertIsNone(rc_short)
+
+                db_fail = flywheel.build_bootstrap_evolution_db(sealed_m1, seed=7)
+                arch_fail = flywheel.ConstrainedMapElitesArchive()
+                with mock.patch(
+                    "tools.sandrune.evolve.flywheel.run_remote_abba",
+                    side_effect=[bad_random_b] * 7 + [ok_random] + [bad_random_b] * 24 + [win_decode],
+                ):
+                    rep_fail, _, _, _ = flywheel.run_flywheel_generation(
+                        generation=0,
+                        candidates=seed_cands[:1],
+                        profile=prof_m1,
+                        db=db_fail,
+                        archive=arch_fail,
+                        diagnosis=diag_dec,
+                        config=cfg_b8,
+                        base_genome=base_dec,
+                        evaluator=None,
+                        out_dir=Path(td_m1),
+                    )
+                self.assertEqual(rep_fail.admitted_count, 0)
+                self.assertIn("random_control_not_completed", rep_fail.outcomes[0].reasons)
+                self.assertNotIn("non_regression_flag_false", rep_fail.outcomes[0].reasons)
+                self.assertIsNone(
+                    select_device_winner(
+                        arch_fail, prof_m1.name, "mul_mat_vecq", "q4_K", 4096, 1, 14336,
+                        min_speedup_pct=5.0, require_hardware=True,
+                    )
+                )
+
+                # [P0-1 Pass #2] Seed 42 with rc_budget=8 fills all 8 slots with genuine distinct random trials (0 A/A backfill)
+                cfg_s42 = replace(cfg_b8, seed=42)
+                seen_rc_b: list[KernelGenome] = []
+
+                def _record_random_abba(*args: object, **kwargs: object) -> hardware_eval.AbbaResult:
+                    _ = kwargs
+                    seen_rc_b.append(args[2])  # type: ignore[arg-type]
+                    return ok_random
+
+                with mock.patch("tools.sandrune.evolve.flywheel.run_remote_abba", side_effect=_record_random_abba):
+                    rc_s42 = flywheel._run_remote_random_control(
+                        profile=prof_m1, base_genome=base_dec, config=cfg_s42, out_dir=Path(td_m1),
+                    )
+                self.assertIsNotNone(rc_s42)
+                self.assertEqual(rc_s42.evals_used, 8)  # type: ignore[union-attr]
+                self.assertEqual(rc_s42.budget, 8)  # type: ignore[union-attr]
+                self.assertEqual(len(seen_rc_b), 8)
+                self.assertTrue(all(g != base_dec for g in seen_rc_b), "Expected 0 A/A backfill trials")
+                self.assertEqual(len({g.genome_id() for g in seen_rc_b}), 8, "Expected 8 distinct random trials")
+
+                # Baseline A parity failure also fails closed immediately -> None
+                bad_baseline_a = replace(bad_random_b, a_parity_ok=False)
+                with mock.patch(
+                    "tools.sandrune.evolve.flywheel.run_remote_abba",
+                    side_effect=[bad_baseline_a, ok_random, ok_random],
+                ):
+                    rc_base_fail = flywheel._run_remote_random_control(
+                        profile=prof_m1, base_genome=base_dec, config=cfg_m1, out_dir=Path(td_m1),
+                    )
+                self.assertIsNone(rc_base_fail)
+
+        # 4. [P2-1] BlockQ6_K support, direct K%256 guard, and zero-warning strict compilation of vk_runner.cpp
+        runner_cpp = repo_root / "tools" / "sandrune" / "evolve" / "vk_runner.cpp"
+        runner_src = runner_cpp.read_text(encoding="utf-8")
+        self.assertIn("struct BlockQ6_K", runner_src)
+        self.assertIn("static_assert(sizeof(BlockQ6_K) == 210);", runner_src)
+        self.assertIn('qtype == "q6_K"', runner_src)
+        self.assertGreaterEqual(runner_src.count("K must be positive and divisible by 256 for q6_K"), 2)
+        self.assertIn('Invalid K <= 0 in dequant_row', runner_src)
+        self.assertLess(
+            runner_src.index('Invalid K <= 0 in dequant_row'),
+            runner_src.index("out.resize(size_t(K));"),
+        )
+        cxx = shutil.which("g++") or shutil.which("clang++")
+        if cxx is not None:
+            with tempfile.TemporaryDirectory() as td_cxx:
+                out_bin = Path(td_cxx) / "vk_runner_pr44"
+                comp = subprocess.run(
+                    [cxx, "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Wshadow", "-Werror", "-std=c++17",
+                     str(runner_cpp), "-ldl", "-o", str(out_bin)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(comp.returncode, 0, comp.stderr)
+                self.assertEqual(comp.stderr.strip(), "", f"Expected 0 compiler warnings:\n{comp.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()
