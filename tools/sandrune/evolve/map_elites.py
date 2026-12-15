@@ -371,12 +371,32 @@ def _seed_structured_candidates(
         # mul_mat_vecq / mul_mat_vec_fp
         ws = profile.warp_size
         lane_bits = 5 if ws == 32 else 4
-        for reduc in ("subgroup_no_shmem", "hybrid"):
+        # On Apple AGX, unhoisted (use_hoist=0) high-row-ILP (rows=8) kernels with
+        # k_unroll in (1, 2) and hybrid/shmem reductions capture the top decode ceiling.
+        reduc_choices = ("subgroup_no_shmem", "hybrid", "shmem") if profile.is_agx else ("subgroup_no_shmem", "hybrid")
+        hoist_choices = (0, 1) if (quant_type == "q8_0" or profile.is_agx) else (1,)
+        if profile.is_agx:
+            for reduc in ("hybrid", "shmem"):
+                for sg_mult in (1, 2, 4):
+                    bs = ws * sg_mult
+                    for ku in (1, 2):
+                        cand = KernelGenome(
+                            op=op, quant_type=quant_type, device_profile=profile.name,
+                            block_size=bs, warp_size=ws, num_rows=8,
+                            num_cols=max(1, min(8, n)), reduction=reduc,
+                            k_unroll=ku, use_hoist=0,
+                            q8_0_load_u32=1 if quant_type == "q8_0" else 0,
+                            lane_perm=WarpLanePermGF2.identity(lane_bits),
+                            origin="agx_decode_seed",
+                        )
+                        if is_falsified_on_device(cand, profile) is None:
+                            seeds.append(cand)
+        for reduc in reduc_choices:
             for sg_mult in (1, 2, 4):
                 bs = ws * sg_mult
                 for rows in (1, 2, 3, 4, 6, 8):
                     for ku in (1, 2, 4):
-                        for hoist in ((0, 1) if quant_type == "q8_0" else (1,)):
+                        for hoist in hoist_choices:
                             for u32_q8 in ((0, 1) if quant_type == "q8_0" else (0,)):
                                 cand = KernelGenome(
                                     op=op, quant_type=quant_type, device_profile=profile.name,

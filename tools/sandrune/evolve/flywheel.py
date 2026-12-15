@@ -1625,6 +1625,29 @@ def generate_flywheel_candidates(
                     base_g.genome_id(),
                     "Turing 4-warp Q4_K hybrid k_unroll=1 allow_hoist=0",
                 ))
+            elif profile.is_agx:
+                ws = profile.warp_size
+                for bs, rows, reduc, ku, hoist, desc in (
+                    (ws * 4, 8, "hybrid", 1, 0, "Apple AGX 4-warp hybrid rows=8 k_unroll=1 use_hoist=0"),
+                    (ws * 4, 8, "hybrid", 2, 0, "Apple AGX 4-warp hybrid rows=8 k_unroll=2 use_hoist=0"),
+                    (ws * 2, 8, "shmem", 1, 0, "Apple AGX 2-warp shmem rows=8 k_unroll=1 use_hoist=0"),
+                    (ws, 8, "shmem", 2, 0, "Apple AGX 1-warp shmem rows=8 k_unroll=2 use_hoist=0"),
+                    (ws * 4, 6, "hybrid", 1, 1, "Apple AGX 4-warp hybrid rows=6 k_unroll=1"),
+                    (ws, 6, "shmem", 1, 1, "Apple AGX 1-warp shmem rows=6 k_unroll=1"),
+                ):
+                    raw_pool.append((
+                        "glsl_variant",
+                        replace(
+                            base_g,
+                            block_size=bs, num_rows=rows, reduction=reduc,
+                            k_unroll=ku, use_hoist=hoist,
+                            q8_0_load_u32=1 if (quant_type == "q8_0" and hoist == 0) else 0,
+                            origin="agx_decode_seed",
+                        ),
+                        (),
+                        base_g.genome_id(),
+                        desc,
+                    ))
             else:
                 lane_bits = int(math.log2(max(2, profile.warp_size)))
                 if lane_bits >= 4:

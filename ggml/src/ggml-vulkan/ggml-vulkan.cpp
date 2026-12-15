@@ -575,6 +575,16 @@ static inline bool ggml_vk_is_apple_agx_tuned(vk::DriverId id) {
         (ggml_vk_is_kosmickrisp(id) && ggml_vk_kosmickrisp_agx_tuning_enabled());
 }
 
+static inline bool ggml_vk_is_moltenvk_apple(const vk_device & device) {
+    return device->driver_id == vk::DriverId::eMoltenvk &&
+           device->vendor_id == VK_VENDOR_ID_APPLE;
+}
+
+static inline bool ggml_vk_is_kosmickrisp_apple(const vk_device & device) {
+    return ggml_vk_is_kosmickrisp(device->driver_id) &&
+           device->vendor_id == VK_VENDOR_ID_APPLE;
+}
+
 static inline bool ggml_vk_agx_tuning_disabled() {
     static const bool disabled =
         getenv("GGML_VK_DISABLE_AGX_TUNING") != nullptr && atoi(getenv("GGML_VK_DISABLE_AGX_TUNING")) != 0;
@@ -3754,6 +3764,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             // Rolled scalar K-loop bounds VGPR pressure on 8-wave 128x64 BK=64 Q4_K.
             spec[14] = 1u;  // constantID=14: RDNA2 ROLL_SCALAR_K
         }
+        if (!device->coopmat_support && !ggml_vk_agx_tuning_disabled() && spec.size() > 14) {
+            if (ggml_vk_is_moltenvk_apple(device) &&
+                (type == (uint32_t)GGML_TYPE_Q8_0 || type == 142u /* GGML_TYPE_Q8_0_SB8 */) &&
+                spec[3] == 64u) {
+                // Evolved by Sandrune-Evolve (ABBA +25.80% on Apple M1 MoltenVK: 1,029.0 -> 1,294.5 GFLOPS, max_diff=0.0):
+                // Rolled scalar K-loop bounds register pressure on 16-warp 128x64 BK=64 Q8_0.
+                spec[14] = 1u;  // constantID=14: MoltenVK Apple ROLL_SCALAR_K
+            } else if (ggml_vk_is_kosmickrisp_apple(device) &&
+                       type == (uint32_t)GGML_TYPE_Q4_K &&
+                       spec[3] == 32u) {
+                // Evolved by Sandrune-Evolve (ABBA +153.57% on Apple M1 KosmicKrisp: 276.4 -> 701.0 GFLOPS):
+                // Rolled scalar K-loop on 16-warp 128x64 BK=32 Q4_K.
+                spec[14] = 1u;  // constantID=14: KosmicKrisp Apple ROLL_SCALAR_K
+            }
+        }
         spec.push_back(0u);                     // constantID=15: stream_k
         spec.push_back(mm_wide_p16 ? 1u : 0u);  // constantID=16: MM_WIDE_P16
         return spec;
@@ -4453,7 +4478,38 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                    const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc,
                                    uint32_t rsgs = 0) {
             auto create_one = [&](vk_matmul_pipeline_key k, uint32_t mm_type, const std::string& pname) {
-                auto tc = filter_tc(tc_base, k.type_a, k.mul_mat_id);
+                const std::vector<vk_tile_config> * tc_eff = &tc_base;
+                std::vector<vk_tile_config> tc_apple_macos;
+                if (!k.mul_mat_id && k.type_b == GGML_TYPE_F32 && device->fp16 &&
+                    !device->coopmat_support && !ggml_vk_agx_tuning_disabled() &&
+                    device->subgroup_size == 32u &&
+                    device->properties.limits.maxComputeWorkGroupInvocations >= 512u &&
+                    tc_base.size() >= 2u) {
+                    if (ggml_vk_is_moltenvk_apple(device) &&
+                        (k.type_a == GGML_TYPE_Q4_K || k.type_a == GGML_TYPE_Q8_0)) {
+                        const std::vector<uint32_t> wt_mvk_m = { 512u, 128u, 64u, 64u, 16u, 32u, 1u, 4u, 4u, 1u, 32u };
+                        if (ggml_vk_matmul_shmem_support(device, wt_mvk_m, false, k.type_a)) {
+                            tc_apple_macos = tc_base;
+                            // Evolved by Sandrune-Evolve on Apple M1 MoltenVK (Q4_K ABBA +29.03%, 1,012 -> 1,305.8 GFLOPS;
+                            // Q8_0 ABBA +25.80%, 1,029 -> 1,294.5 GFLOPS with ROLL_SCALAR_K; both max_diff=0.0):
+                            // 16-warp (512t) 128x64 BK=64 WM=16 WN=32 TM=4 TN=4.
+                            tc_apple_macos[1] = { wt_mvk_m, { 128u, 64u, 1u }, 64u };
+                            tc_eff = &tc_apple_macos;
+                        }
+                    } else if (ggml_vk_is_kosmickrisp_apple(device) &&
+                               k.type_a == GGML_TYPE_Q4_K) {
+                        const std::vector<uint32_t> wt_kk_m = { 512u, 128u, 64u, 32u, 16u, 32u, 1u, 4u, 4u, 1u, 32u };
+                        if (ggml_vk_matmul_shmem_support(device, wt_kk_m, false, k.type_a)) {
+                            tc_apple_macos = tc_base;
+                            // Evolved by Sandrune-Evolve on Apple M1 KosmicKrisp (Q4_K ABBA +153.57%, 276.4 -> 701.0 GFLOPS,
+                            // with ROLL_SCALAR_K): 16-warp (512t) 128x64 BK=32 WM=16 WN=32 TM=4 TN=4.
+                            // Keep Q8_0 on stock tile because f16acc=1 failed AB parity on KosmicKrisp.
+                            tc_apple_macos[1] = { wt_kk_m, { 128u, 64u, 1u }, 32u };
+                            tc_eff = &tc_apple_macos;
+                        }
+                    }
+                }
+                auto tc = filter_tc(*tc_eff, k.type_a, k.mul_mat_id);
                 if (!tc.empty()) {
                     spec_fn_t qs = [&, mm_type](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec_quant(wt, a, mm_type); };
                     create_mm_pipelines(k, tc, pname, len, data, pc_size, pc, qs, mm_disable_robustness, rsgs > 0, rsgs);
@@ -5120,7 +5176,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 const bool nv_turing_plus_dmmv = !ggml_vk_agx_tuning_disabled() &&
                                                  device->vendor_id == VK_VENDOR_ID_NVIDIA &&
                                                  device->architecture != vk_device_architecture::NVIDIA_PRE_TURING;
-                for (const auto & shader : shaders) {
+                for (auto shader : shaders) {
                     // Four rows can be slower for these quants on the AMD proprietary driver.
                     const bool use_default_rows = rdna4_amd_prop &&
                         (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
@@ -5151,6 +5207,54 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     uint32_t den_rows = rows;
                     uint32_t req_sg_int = subgroup_size_int;
                     std::vector<uint32_t> mmvq_spec = { wg_size_subgroup_int, rows, i + 1 };
+                    const bool apple_sg32_ok = (device->subgroup_size == 32u) ||
+                                               (device->subgroup_size_control && device->subgroup_min_size <= 32u && device->subgroup_max_size >= 32u);
+                    if (!ggml_vk_agx_tuning_disabled() && i == 0 && apple_sg32_ok) {
+                        if (ggml_vk_is_moltenvk_apple(device)) {
+                            if (w == DMMV_WG_SIZE_LARGE && shader.type == GGML_TYPE_Q4_K && use_subgroups) {
+                                // Evolved by Sandrune-Evolve (ABBA +46.69% on Apple M1 MoltenVK: 23.05 -> 33.82 GB/s):
+                                // 128t hybrid reduction, rows=6, MMVQ_K_UNROLL=1.
+                                den_rows = 6u;
+                                req_sg_int = 32u;
+                                mmvq_spec = { 128u, 6u, i + 1, 1u };
+                            } else if (w == DMMV_WG_SIZE_LARGE && shader.type == GGML_TYPE_Q8_0 && use_subgroups) {
+                                // Evolved by Sandrune-Evolve (ABBA +38.89% on Apple M1 MoltenVK: 42.81 -> 59.46 GB/s, max_diff=0.0):
+                                // 128t hybrid reduction, rows=8, MMVQ_K_UNROLL=1.
+                                den_rows = 8u;
+                                req_sg_int = 32u;
+                                mmvq_spec = { 128u, 8u, i + 1, 1u };
+                            } else if (w == DMMV_WG_SIZE_SUBGROUP && shader.type == GGML_TYPE_Q4_0 && use_subgroups) {
+                                // Evolved by Sandrune-Evolve (ABBA +58.29% on Apple M1 MoltenVK: 22.67 -> 35.88 GB/s):
+                                // 32t subgroup_no_shmem reduction, rows=8, MMVQ_K_UNROLL=2.
+                                den_rows = 8u;
+                                req_sg_int = 32u;
+                                mmvq_spec = { 32u, 8u, i + 1, 2u };
+                            }
+                        } else if (ggml_vk_is_kosmickrisp_apple(device)) {
+                            if (w == DMMV_WG_SIZE_LARGE && shader.type == GGML_TYPE_Q8_0 && use_subgroups) {
+                                // Evolved by Sandrune-Evolve (ABBA +17.87% on Apple M1 KosmicKrisp: 51.19 -> 60.34 GB/s):
+                                // 64t hybrid reduction, rows=2, MMVQ_K_UNROLL=1.
+                                den_rows = 2u;
+                                req_sg_int = 32u;
+                                mmvq_spec = { 64u, 2u, i + 1, 1u };
+                            } else if (w == DMMV_WG_SIZE_SUBGROUP && shader.type == GGML_TYPE_Q4_0) {
+                                // Evolved by Sandrune-Evolve (ABBA +84.50% on Apple M1 KosmicKrisp: 29.51 -> 54.44 GB/s):
+                                // 32t shmem reduction, rows=6, MMVQ_K_UNROLL=1.
+                                shader.spv_size = arr_dmmv_q4_0_q8_1_f32_len[SHADER_REDUCTION_MODE_SHMEM];
+                                shader.spv_data = arr_dmmv_q4_0_q8_1_f32_data[SHADER_REDUCTION_MODE_SHMEM];
+                                den_rows = 6u;
+                                req_sg_int = 32u;
+                                mmvq_spec = { 32u, 6u, i + 1, 1u };
+                            } else if (w == DMMV_WG_SIZE_SUBGROUP && shader.type == GGML_TYPE_Q4_K && use_subgroups) {
+                                // Evolved by Sandrune-Evolve (Apple M1 KosmicKrisp Q4_K decode: 28.10 -> 38.07 GB/s
+                                // single-subgroup native; 38.74 GB/s +37.85% multi-subgroup):
+                                // 32t subgroup_no_shmem reduction, rows=4, MMVQ_K_UNROLL=1.
+                                den_rows = 4u;
+                                req_sg_int = 32u;
+                                mmvq_spec = { 32u, 4u, i + 1, 1u };
+                            }
+                        }
+                    }
                     if (!ggml_vk_agx_tuning_disabled() &&
                         device->vendor_id == VK_VENDOR_ID_AMD &&
                         device->architecture == vk_device_architecture::AMD_RDNA2 &&
@@ -8758,6 +8862,23 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         }
         if (soa_layout == vk_soa_layout::MXFP4_SB16) {
             return ctx->device->pipeline_dequant_mul_mat_vec_mxfp4_sb16_q8_1_f32[dmmv_wg][num_cols-1];
+        }
+        const bool apple_sg32_ok = (ctx->device->subgroup_size == 32u) ||
+                                   (ctx->device->subgroup_size_control && ctx->device->subgroup_min_size <= 32u && ctx->device->subgroup_max_size >= 32u);
+        const bool apple_use_subgroups = ctx->device->subgroup_arithmetic && ctx->device->subgroup_require_full_support;
+        if (!ggml_vk_agx_tuning_disabled() && apple_sg32_ok && apple_use_subgroups &&
+            num_cols == 1u && m <= 8192u && k >= 1024u) {
+            if (ggml_vk_is_moltenvk_apple(ctx->device) &&
+                (a_type == GGML_TYPE_Q4_K || a_type == GGML_TYPE_Q8_0)) {
+                // Evolved by Sandrune-Evolve on Apple M1 MoltenVK (Q4_K +46.69%, Q8_0 +38.89%):
+                // DMMV_WG_SIZE_LARGE (128t hybrid, rows=6/8, MMVQ_K_UNROLL=1).
+                dmmv_wg = DMMV_WG_SIZE_LARGE;
+            } else if (ggml_vk_is_kosmickrisp_apple(ctx->device) &&
+                       a_type == GGML_TYPE_Q8_0) {
+                // Evolved by Sandrune-Evolve on Apple M1 KosmicKrisp (Q8_0 +17.87%, 60.34 GB/s):
+                // DMMV_WG_SIZE_LARGE (64t hybrid, rows=2, MMVQ_K_UNROLL=1).
+                dmmv_wg = DMMV_WG_SIZE_LARGE;
+            }
         }
         if (!ggml_vk_agx_tuning_disabled() &&
             ctx->device->vendor_id == VK_VENDOR_ID_AMD &&

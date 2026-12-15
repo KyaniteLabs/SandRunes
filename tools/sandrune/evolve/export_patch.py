@@ -1052,17 +1052,18 @@ def _patch_mul_mat_vecq_comp(
             )
             src = _replace_exact(src, old_loop, new_loop, 1, "K loop in mul_mat_vecq.comp")
 
-        old_tail = (
-            "#if MMVQ_USE_HOIST\n"
-            "        // Pass the known tail size to allow unrolling.\n"
-            "        if (NUM_ROWS == 2u) {"
-        )
-        new_tail = (
-            "#if MMVQ_USE_HOIST\n"
-            "        // Pass the known tail size to allow unrolling.\n"
-            "        if (MMVQ_ALLOW_HOIST != 0u && NUM_ROWS == 2u) {"
-        )
-        src = _replace_exact(src, old_tail, new_tail, 1, "tail guard in mul_mat_vecq.comp")
+        if needs_hoist_spec:
+            old_tail = (
+                "#if MMVQ_USE_HOIST\n"
+                "        // Pass the known tail size to allow unrolling.\n"
+                "        if (NUM_ROWS == 2u) {"
+            )
+            new_tail = (
+                "#if MMVQ_USE_HOIST\n"
+                "        // Pass the known tail size to allow unrolling.\n"
+                "        if (MMVQ_ALLOW_HOIST != 0u && NUM_ROWS == 2u) {"
+            )
+            src = _replace_exact(src, old_tail, new_tail, 1, "tail guard in mul_mat_vecq.comp")
 
     return src
 
