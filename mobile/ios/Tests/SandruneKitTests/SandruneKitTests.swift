@@ -1,0 +1,251 @@
+import Foundation
+import XCTest
+@testable import SandruneKit
+
+private final class MockSandruneBackend: SandruneNativeBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    var nextBudget: SandruneMemoryBudget
+    var shouldRejectOOM: Bool = false
+    var generatedOutput: String = "Sandrune Metal iOS response"
+    var initCount: Int = 0
+    var freeCount: Int = 0
+    var lastEngramPath: String?
+
+    init(budget: SandruneMemoryBudget) {
+        self.nextBudget = budget
+    }
+
+    func queryMemoryBudget(
+        modelPath: String?,
+        contextSize: UInt32,
+        safetyHeadroomBytes: UInt64,
+        kvBytesPerToken: UInt64
+    ) throws -> SandruneMemoryBudget {
+        lock.lock()
+        defer { lock.unlock() }
+        return nextBudget
+    }
+
+    func initializeContext(
+        modelPath: String,
+        engramPath: String?,
+        contextSize: UInt32,
+        safetyHeadroomBytes: UInt64,
+        kvBytesPerToken: UInt64
+    ) throws -> (handle: OpaquePointer, budget: SandruneMemoryBudget) {
+        lock.lock()
+        defer { lock.unlock() }
+        lastEngramPath = engramPath
+        if shouldRejectOOM || !nextBudget.fitsInBudget {
+            throw SandruneError.oomHeadroomExceeded(
+                requiredBytes: nextBudget.estimatedTotalBytes,
+                availableBytes: nextBudget.effectiveLimitBytes,
+                safetyHeadroomBytes: nextBudget.safetyHeadroomBytes
+            )
+        }
+        initCount += 1
+        let fakeHandle = OpaquePointer(bitPattern: 0x1000 + initCount * 16)!
+        return (fakeHandle, nextBudget)
+    }
+
+    func generateText(
+        handle: OpaquePointer,
+        prompt: String,
+        maxTokens: Int32,
+        temperature: Float,
+        topP: Float
+    ) throws -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return "\(generatedOutput): \(prompt) (\(maxTokens))"
+    }
+
+    func freeContext(_ handle: OpaquePointer) {
+        lock.lock()
+        defer { lock.unlock() }
+        freeCount += 1
+    }
+}
+
+final class SandruneKitTests: XCTestCase {
+    func testJetsamBudgetFitsWhenUnderEffectiveLimit() {
+        let gib: UInt64 = 1024 * 1024 * 1024
+        let mib: UInt64 = 1024 * 1024
+        let budget = SandruneMemoryBudget.evaluate(
+            modelBytes: 2 * gib,
+            contextSize: 2048,
+            kvBytesPerToken: 128 * 1024,
+            safetyHeadroomBytes: 512 * mib,
+            physicalMemoryBytes: 6 * gib,
+            jetsamAvailableBytes: 3 * gib,
+            metalRecommendedMaxWorkingSetBytes: 4 * gib
+        )
+
+        XCTAssertEqual(budget.effectiveLimitBytes, 3 * gib)
+        XCTAssertEqual(budget.estimatedKVCacheBytes, 256 * mib)
+        XCTAssertEqual(budget.estimatedTotalBytes, 2 * gib + 256 * mib + 512 * mib)
+        XCTAssertTrue(budget.fitsInBudget)
+    }
+
+    func testJetsamBudgetRejectsWhenHeadroomViolated() {
+        let gib: UInt64 = 1024 * 1024 * 1024
+        let mib: UInt64 = 1024 * 1024
+        let budget = SandruneMemoryBudget.evaluate(
+            modelBytes: 3 * gib,
+            contextSize: 2048,
+            kvBytesPerToken: 128 * 1024,
+            safetyHeadroomBytes: 512 * mib,
+            physicalMemoryBytes: 6 * gib,
+            jetsamAvailableBytes: 3 * gib + 256 * mib,
+            metalRecommendedMaxWorkingSetBytes: 4 * gib
+        )
+
+        XCTAssertFalse(budget.fitsInBudget)
+        XCTAssertGreaterThan(budget.estimatedTotalBytes, budget.effectiveLimitBytes)
+    }
+
+    func testJetsamBudgetSimulatorFallbackWhenJetsamZero() {
+        let gib: UInt64 = 1024 * 1024 * 1024
+        let budgetMetal = SandruneMemoryBudget.evaluate(
+            modelBytes: gib,
+            contextSize: 1024,
+            kvBytesPerToken: 128 * 1024,
+            safetyHeadroomBytes: 512 * 1024 * 1024,
+            physicalMemoryBytes: 8 * gib,
+            jetsamAvailableBytes: 0,
+            metalRecommendedMaxWorkingSetBytes: 4 * gib
+        )
+        XCTAssertEqual(budgetMetal.effectiveLimitBytes, 4 * gib)
+        XCTAssertTrue(budgetMetal.fitsInBudget)
+
+        let budgetPhysical = SandruneMemoryBudget.evaluate(
+            modelBytes: gib,
+            contextSize: 1024,
+            kvBytesPerToken: 128 * 1024,
+            safetyHeadroomBytes: 512 * 1024 * 1024,
+            physicalMemoryBytes: 10 * gib,
+            jetsamAvailableBytes: 0,
+            metalRecommendedMaxWorkingSetBytes: 0
+        )
+        XCTAssertEqual(budgetPhysical.effectiveLimitBytes, 6 * gib)
+        XCTAssertTrue(budgetPhysical.fitsInBudget)
+    }
+
+    func testJetsamBudgetOverflowSaturatesSafely() {
+        let budget = SandruneMemoryBudget.evaluate(
+            modelBytes: UInt64.max - 1024,
+            contextSize: 4096,
+            kvBytesPerToken: 128 * 1024,
+            safetyHeadroomBytes: 512 * 1024 * 1024,
+            physicalMemoryBytes: 8 * 1024 * 1024 * 1024,
+            jetsamAvailableBytes: 4 * 1024 * 1024 * 1024,
+            metalRecommendedMaxWorkingSetBytes: 4 * 1024 * 1024 * 1024
+        )
+        XCTAssertEqual(budget.estimatedTotalBytes, UInt64.max)
+        XCTAssertFalse(budget.fitsInBudget)
+    }
+
+    func testErrorContractsLocalizedDescriptions() {
+        let cases: [SandruneError] = [
+            .invalidArgument("bad arg"),
+            .fileNotFound(URL(fileURLWithPath: "/tmp/missing.gguf")),
+            .oomHeadroomExceeded(requiredBytes: 4096, availableBytes: 2048, safetyHeadroomBytes: 512),
+            .modelLoadFailed(statusCode: -4, message: "load error"),
+            .contextInitFailed(statusCode: -5, message: "ctx error"),
+            .tokenizeFailed(statusCode: -6, message: "tok error"),
+            .decodeFailed(statusCode: -7, message: "decode error"),
+            .bufferTooSmall(requiredBytes: 8192),
+            .modelNotLoaded,
+            .backendUnavailable,
+            .internalError(statusCode: -9, message: "internal")
+        ]
+        for err in cases {
+            XCTAssertNotNil(err.errorDescription)
+            XCTAssertFalse(err.errorDescription!.isEmpty)
+        }
+    }
+
+    func testEngineLifecycleLoadGenerateUnloadAndDeinit() async throws {
+        let gib: UInt64 = 1024 * 1024 * 1024
+        let fitBudget = SandruneMemoryBudget.evaluate(
+            modelBytes: gib,
+            contextSize: 2048,
+            kvBytesPerToken: 128 * 1024,
+            safetyHeadroomBytes: 512 * 1024 * 1024,
+            physicalMemoryBytes: 6 * gib,
+            jetsamAvailableBytes: 3 * gib,
+            metalRecommendedMaxWorkingSetBytes: 3 * gib
+        )
+        let mock = MockSandruneBackend(budget: fitBudget)
+
+        do {
+            let engine = SandruneEngine(backend: mock)
+
+            let avail = await engine.availableMemoryBytes()
+            XCTAssertEqual(avail, 3 * gib)
+
+            do {
+                _ = try await engine.generate(prompt: "hello", maxTokens: 16)
+                XCTFail("Expected modelNotLoaded before load")
+            } catch let err as SandruneError {
+                XCTAssertEqual(err, .modelNotLoaded)
+            }
+
+            let modelURL = URL(fileURLWithPath: "/tmp/test-model.gguf")
+            let engramURL = URL(fileURLWithPath: "/tmp/test-engram.keng")
+            let loadedBudget = try await engine.load(modelURL: modelURL, contextSize: 2048, engramURL: engramURL)
+            XCTAssertTrue(loadedBudget.fitsInBudget)
+            let isLoaded = await engine.isLoaded
+            XCTAssertTrue(isLoaded)
+            XCTAssertEqual(mock.lastEngramPath, "/tmp/test-engram.keng")
+
+            let text = try await engine.generate(prompt: "hi", maxTokens: 32)
+            XCTAssertTrue(text.contains("hi"))
+
+            await engine.unload()
+            let loadedAfterUnload = await engine.isLoaded
+            XCTAssertFalse(loadedAfterUnload)
+            XCTAssertEqual(mock.freeCount, 1)
+
+            // Re-load and let deinit perform automatic cleanup.
+            _ = try await engine.load(modelURL: modelURL, contextSize: 2048, engramURL: nil)
+            XCTAssertEqual(mock.initCount, 2)
+        }
+
+        XCTAssertEqual(mock.freeCount, 2)
+    }
+
+    func testEngineLoadRejectsOOMHeadroom() async {
+        let gib: UInt64 = 1024 * 1024 * 1024
+        let oomBudget = SandruneMemoryBudget.evaluate(
+            modelBytes: 4 * gib,
+            contextSize: 2048,
+            kvBytesPerToken: 128 * 1024,
+            safetyHeadroomBytes: 512 * 1024 * 1024,
+            physicalMemoryBytes: 6 * gib,
+            jetsamAvailableBytes: 3 * gib,
+            metalRecommendedMaxWorkingSetBytes: 3 * gib
+        )
+        let mock = MockSandruneBackend(budget: oomBudget)
+        let engine = SandruneEngine(backend: mock)
+
+        do {
+            _ = try await engine.load(modelURL: URL(fileURLWithPath: "/tmp/too-big.gguf"), contextSize: 2048)
+            XCTFail("Expected oomHeadroomExceeded error")
+        } catch let err as SandruneError {
+            guard case .oomHeadroomExceeded(let req, let avail, let headroom) = err else {
+                XCTFail("Unexpected error: \(err)")
+                return
+            }
+            XCTAssertEqual(req, oomBudget.estimatedTotalBytes)
+            XCTAssertEqual(avail, oomBudget.effectiveLimitBytes)
+            XCTAssertEqual(headroom, oomBudget.safetyHeadroomBytes)
+        } catch {
+            XCTFail("Unexpected non-SandruneError: \(error)")
+        }
+
+        let loaded = await engine.isLoaded
+        XCTAssertFalse(loaded)
+        XCTAssertEqual(mock.initCount, 0)
+    }
+}

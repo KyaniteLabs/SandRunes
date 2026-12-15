@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""Host-side portability and contract verification tests for Sandrune iOS/iPadOS support."""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+import subprocess
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+IOS_DIR = REPO / "mobile" / "ios"
+BUILD_SCRIPT = IOS_DIR / "build_xcframework.sh"
+HEADER_FILE = IOS_DIR / "include" / "sandrune_ios.h"
+MODULEMAP_FILE = IOS_DIR / "include" / "module.modulemap"
+BRIDGE_FILE = IOS_DIR / "src" / "sandrune_ios.mm"
+PACKAGE_SWIFT = IOS_DIR / "Package.swift"
+ENGINE_SWIFT = IOS_DIR / "Sources" / "SandruneKit" / "SandruneEngine.swift"
+TESTS_SWIFT = IOS_DIR / "Tests" / "SandruneKitTests" / "SandruneKitTests.swift"
+IOS_WORKFLOW = REPO / ".github" / "workflows" / "sandrune-ios.yml"
+MODEL_LOADER_CPP = REPO / "src" / "llama-model-loader.cpp"
+ENGRAM_V2_HPP = REPO / "src" / "models" / "kyanite_engram_v2.hpp"
+
+UINT64_MAX = (1 << 64) - 1
+DEFAULT_SAFETY_HEADROOM_BYTES = 512 * 1024 * 1024
+DEFAULT_CONTEXT_SIZE = 2048
+DEFAULT_KV_BYTES_PER_TOKEN = 131072
+
+
+def sat_add_u64(a: int, b: int) -> int:
+    res = a + b
+    return UINT64_MAX if res > UINT64_MAX else res
+
+
+def sat_mul_u64(a: int, b: int) -> int:
+    res = a * b
+    return UINT64_MAX if res > UINT64_MAX else res
+
+
+def evaluate_jetsam_budget(
+    *,
+    model_bytes: int,
+    context_size: int = DEFAULT_CONTEXT_SIZE,
+    kv_bytes_per_token: int = DEFAULT_KV_BYTES_PER_TOKEN,
+    safety_headroom_bytes: int = DEFAULT_SAFETY_HEADROOM_BYTES,
+    physical_memory_bytes: int,
+    jetsam_available_bytes: int,
+    metal_working_set_bytes: int,
+) -> dict[str, int | bool]:
+    """Reference model matching sandrune_ios.mm and SandruneMemoryBudget.evaluate."""
+    eff_ctx = DEFAULT_CONTEXT_SIZE if context_size == 0 else context_size
+    eff_kv = DEFAULT_KV_BYTES_PER_TOKEN if kv_bytes_per_token == 0 else kv_bytes_per_token
+    eff_headroom = (
+        DEFAULT_SAFETY_HEADROOM_BYTES if safety_headroom_bytes == 0 else safety_headroom_bytes
+    )
+
+    if jetsam_available_bytes > 0 and metal_working_set_bytes > 0:
+        effective_limit = min(jetsam_available_bytes, metal_working_set_bytes)
+    elif jetsam_available_bytes > 0:
+        effective_limit = jetsam_available_bytes
+    elif metal_working_set_bytes > 0:
+        effective_limit = metal_working_set_bytes
+    else:
+        effective_limit = (physical_memory_bytes // 10) * 6
+
+    est_kv = sat_mul_u64(eff_ctx, eff_kv)
+    est_total = sat_add_u64(sat_add_u64(model_bytes, est_kv), eff_headroom)
+    fits = effective_limit > 0 and est_total <= effective_limit
+
+    return {
+        "effective_limit_bytes": effective_limit,
+        "safety_headroom_bytes": eff_headroom,
+        "estimated_kv_cache_bytes": est_kv,
+        "estimated_model_bytes": model_bytes,
+        "estimated_total_bytes": est_total,
+        "fits_in_budget": fits,
+    }
+
+
+class TestIOSBuildScript(unittest.TestCase):
+    def test_script_exists_executable_and_strict_bash(self) -> None:
+        self.assertTrue(BUILD_SCRIPT.is_file(), f"Missing {BUILD_SCRIPT}")
+        mode = BUILD_SCRIPT.stat().st_mode
+        self.assertTrue(bool(mode & stat.S_IXUSR), "build_xcframework.sh must be executable")
+        text = BUILD_SCRIPT.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        self.assertGreaterEqual(len(lines), 2)
+        self.assertEqual(lines[0], "#!/usr/bin/env bash")
+        self.assertIn("set -euo pipefail", text)
+
+        syntax = subprocess.run(
+            ["bash", "-n", str(BUILD_SCRIPT)],
+            cwd=REPO,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(syntax.returncode, 0, f"bash -n failed: {syntax.stderr}")
+
+    def test_dry_run_emits_both_slices_and_required_flags(self) -> None:
+        res = subprocess.run(
+            [str(BUILD_SCRIPT), "--dry-run", "--deployment-target", "16.0"],
+            cwd=REPO,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(res.returncode, 0, f"--dry-run failed: {res.stderr}")
+        out = res.stdout
+
+        for needle in (
+            "OS64",
+            "SIMULATORARM64",
+            "iphoneos",
+            "iphonesimulator",
+            "arm64-apple-ios16.0",
+            "arm64-apple-ios16.0-simulator",
+            "-DCMAKE_SYSTEM_NAME=iOS",
+            "-DCMAKE_OSX_ARCHITECTURES=arm64",
+            "-DGGML_METAL=ON",
+            "-DGGML_VULKAN=OFF",
+            "-DGGML_METAL_EMBED_LIBRARY=ON",
+            "-DBUILD_SHARED_LIBS=OFF",
+            "sandrune_ios.mm",
+            "libtool",
+            "xcodebuild",
+            "-create-xcframework",
+            "Sandrune.xcframework",
+        ):
+            self.assertIn(needle, out, f"Missing expected dry-run token: {needle}")
+
+    def test_unknown_flag_fails_closed(self) -> None:
+        res = subprocess.run(
+            [str(BUILD_SCRIPT), "--unknown-flag-xyz"],
+            cwd=REPO,
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(res.returncode, 0, "Unknown option must exit non-zero")
+
+    def test_invalid_deployment_target_fails_closed(self) -> None:
+        res = subprocess.run(
+            [str(BUILD_SCRIPT), "--dry-run", "--deployment-target", "16.0;rm"],
+            cwd=REPO,
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(res.returncode, 0, "Invalid deployment target must fail closed")
+
+
+class TestIOSBridgeAndABISymmetry(unittest.TestCase):
+    def test_c_header_bridge_and_swift_abi_symmetry(self) -> None:
+        header = HEADER_FILE.read_text(encoding="utf-8")
+        bridge = BRIDGE_FILE.read_text(encoding="utf-8")
+        swift = ENGINE_SWIFT.read_text(encoding="utf-8")
+        modulemap = MODULEMAP_FILE.read_text(encoding="utf-8")
+
+        self.assertIn('header "sandrune_ios.h"', modulemap)
+        self.assertIn("module Sandrune", modulemap)
+
+        required_c_symbols = (
+            "sandrune_ios_ctx_t",
+            "sandrune_ios_default_config",
+            "sandrune_ios_memory_budget",
+            "sandrune_ios_init",
+            "sandrune_ios_generate",
+            "sandrune_ios_free",
+            "sandrune_ios_status_string",
+            "SANDRUNE_IOS_ERR_OOM_HEADROOM",
+        )
+        for sym in required_c_symbols:
+            self.assertIn(sym, header, f"Missing {sym} in sandrune_ios.h")
+            self.assertIn(sym, bridge, f"Missing {sym} in sandrune_ios.mm")
+
+        for sym in (
+            "sandrune_ios_default_config",
+            "sandrune_ios_memory_budget",
+            "sandrune_ios_init",
+            "sandrune_ios_generate",
+            "sandrune_ios_free",
+            "sandrune_ios_status_string",
+            "SANDRUNE_IOS_ERR_OOM_HEADROOM",
+        ):
+            self.assertIn(sym, swift, f"Missing C ABI binding {sym} in SandruneEngine.swift")
+
+    def test_jetsam_guard_runs_before_model_load(self) -> None:
+        bridge = BRIDGE_FILE.read_text(encoding="utf-8")
+        for token in (
+            "<os/proc.h>",
+            "os_proc_available_memory()",
+            "NSProcessInfo",
+            "physicalMemory",
+            "recommendedMaxWorkingSetSize",
+            "KYANITE_ENGRAM_PATH",
+            "SANDRUNE_IOS_ERR_OOM_HEADROOM",
+        ):
+            self.assertIn(token, bridge, f"Missing Jetsam/Metal/Engram token in bridge: {token}")
+
+        init_idx = bridge.index("sandrune_ios_init(")
+        init_body = bridge[init_idx:]
+        oom_idx = init_body.index("return SANDRUNE_IOS_ERR_OOM_HEADROOM;")
+        load_idx = init_body.index("llama_model_load_from_file(")
+        self.assertLess(
+            oom_idx,
+            load_idx,
+            "Jetsam OOM headroom guard MUST execute before llama_model_load_from_file",
+        )
+
+    def test_swift_package_and_actor_contracts(self) -> None:
+        pkg = PACKAGE_SWIFT.read_text(encoding="utf-8")
+        self.assertIn("// swift-tools-version: 5.9", pkg)
+        self.assertIn(".iOS(.v16)", pkg)
+        self.assertIn('.binaryTarget(', pkg)
+        self.assertIn('name: "Sandrune"', pkg)
+        self.assertIn('path: "build/Sandrune.xcframework"', pkg)
+        self.assertIn('name: "SandruneKit"', pkg)
+        self.assertIn('name: "SandruneKitTests"', pkg)
+        for fw in ("Foundation", "Metal", "MetalKit", "Accelerate"):
+            self.assertIn(f'.linkedFramework("{fw}")', pkg)
+        self.assertIn('.linkedLibrary("c++")', pkg)
+
+        swift = ENGINE_SWIFT.read_text(encoding="utf-8")
+        for token in (
+            "public actor SandruneEngine",
+            "public enum SandruneError",
+            "public func load(",
+            "modelURL: URL",
+            "contextSize: UInt32",
+            "engramURL: URL?",
+            "public func generate(",
+            "prompt: String",
+            "maxTokens: Int32",
+            "public func availableMemoryBytes() async -> UInt64",
+            "deinit {",
+        ):
+            self.assertIn(token, swift, f"Missing Swift API contract token: {token}")
+
+        tests_swift = TESTS_SWIFT.read_text(encoding="utf-8")
+        self.assertIn("XCTestCase", tests_swift)
+        self.assertIn("testJetsamBudget", tests_swift)
+        self.assertIn("testEngineLifecycle", tests_swift)
+
+    def test_ios_posix_compatibility_guards(self) -> None:
+        loader = MODEL_LOADER_CPP.read_text(encoding="utf-8")
+        fadvise_pos = loader.find("posix_fadvise(")
+        self.assertGreater(fadvise_pos, 0)
+        preceding = loader[max(0, fadvise_pos - 1500) : fadvise_pos]
+        self.assertIn("#if defined(__linux__)", preceding)
+
+        engram = ENGRAM_V2_HPP.read_text(encoding="utf-8")
+        self.assertIn("defined(__APPLE__)", engram)
+        self.assertNotIn("posix_fadvise", engram)
+        self.assertNotIn("MAP_POPULATE", engram)
+
+
+class TestJetsamHeadroomMath(unittest.TestCase):
+    def test_fits_inside_jetsam_and_metal_cap(self) -> None:
+        gib = 1024 * 1024 * 1024
+        mib = 1024 * 1024
+        res = evaluate_jetsam_budget(
+            model_bytes=2 * gib,
+            context_size=2048,
+            kv_bytes_per_token=128 * 1024,
+            safety_headroom_bytes=512 * mib,
+            physical_memory_bytes=6 * gib,
+            jetsam_available_bytes=3 * gib,
+            metal_working_set_bytes=4 * gib,
+        )
+        self.assertEqual(res["effective_limit_bytes"], 3 * gib)
+        self.assertEqual(res["estimated_kv_cache_bytes"], 256 * mib)
+        self.assertEqual(res["estimated_total_bytes"], 2 * gib + 768 * mib)
+        self.assertTrue(res["fits_in_budget"])
+
+    def test_exact_boundary_fits_and_one_byte_over_rejects(self) -> None:
+        gib = 1024 * 1024 * 1024
+        mib = 1024 * 1024
+        exact = evaluate_jetsam_budget(
+            model_bytes=2 * gib + 256 * mib,
+            context_size=2048,
+            kv_bytes_per_token=128 * 1024,
+            safety_headroom_bytes=512 * mib,
+            physical_memory_bytes=6 * gib,
+            jetsam_available_bytes=3 * gib,
+            metal_working_set_bytes=3 * gib,
+        )
+        self.assertTrue(exact["fits_in_budget"])
+
+        over = evaluate_jetsam_budget(
+            model_bytes=2 * gib + 256 * mib + 1,
+            context_size=2048,
+            kv_bytes_per_token=128 * 1024,
+            safety_headroom_bytes=512 * mib,
+            physical_memory_bytes=6 * gib,
+            jetsam_available_bytes=3 * gib,
+            metal_working_set_bytes=3 * gib,
+        )
+        self.assertFalse(over["fits_in_budget"])
+
+    def test_simulator_zero_jetsam_falls_back_cleanly(self) -> None:
+        gib = 1024 * 1024 * 1024
+        metal_fb = evaluate_jetsam_budget(
+            model_bytes=gib,
+            physical_memory_bytes=8 * gib,
+            jetsam_available_bytes=0,
+            metal_working_set_bytes=4 * gib,
+        )
+        self.assertEqual(metal_fb["effective_limit_bytes"], 4 * gib)
+        self.assertTrue(metal_fb["fits_in_budget"])
+
+        phys_fb = evaluate_jetsam_budget(
+            model_bytes=gib,
+            physical_memory_bytes=10 * gib,
+            jetsam_available_bytes=0,
+            metal_working_set_bytes=0,
+        )
+        self.assertEqual(phys_fb["effective_limit_bytes"], 6 * gib)
+        self.assertTrue(phys_fb["fits_in_budget"])
+
+    def test_uint64_overflow_saturates_and_never_bypasses_guard(self) -> None:
+        gib = 1024 * 1024 * 1024
+        res = evaluate_jetsam_budget(
+            model_bytes=UINT64_MAX - 1024,
+            context_size=4096,
+            kv_bytes_per_token=128 * 1024,
+            safety_headroom_bytes=512 * 1024 * 1024,
+            physical_memory_bytes=8 * gib,
+            jetsam_available_bytes=4 * gib,
+            metal_working_set_bytes=4 * gib,
+        )
+        self.assertEqual(res["estimated_total_bytes"], UINT64_MAX)
+        self.assertFalse(res["fits_in_budget"])
+
+
+class TestIOSWorkflowSupplyChainAndASCII(unittest.TestCase):
+    def test_workflow_permissions_pins_and_fail_closed_steps(self) -> None:
+        wf = IOS_WORKFLOW.read_text(encoding="utf-8")
+
+        self.assertRegex(wf, r"(?m)^permissions:\s*\n\s+contents:\s*read\b")
+        self.assertNotIn("write-all", wf)
+        self.assertIn("runs-on: macos-15", wf)
+        self.assertIn("bash -euo pipefail", wf)
+
+        uses_refs = re.findall(r"^\s*uses:\s*([^\s#]+)", wf, re.M)
+        self.assertGreaterEqual(len(uses_refs), 2, "Expected pinned checkout and setup-python")
+        sha_pat = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+        for ref in uses_refs:
+            self.assertRegex(ref, sha_pat, f"Action reference is not 40-char SHA-pinned: {ref}")
+
+        for needle in (
+            "mobile/ios/**",
+            ".github/workflows/sandrune-ios.yml",
+            "build_xcframework.sh",
+            "Sandrune.xcframework",
+            "lipo -info",
+            "swift package dump-package",
+            "python3 -m unittest -v tools/sandrune/test_ios_portability.py",
+            "python3 -O -m unittest -v tools/sandrune/test_ios_portability.py",
+        ):
+            self.assertIn(needle, wf, f"Missing expected workflow step/check: {needle}")
+
+    def test_all_ios_deliverables_are_strictly_ascii(self) -> None:
+        files = [
+            IOS_DIR / ".gitignore",
+            HEADER_FILE,
+            MODULEMAP_FILE,
+            BRIDGE_FILE,
+            BUILD_SCRIPT,
+            PACKAGE_SWIFT,
+            ENGINE_SWIFT,
+            TESTS_SWIFT,
+            IOS_WORKFLOW,
+            Path(__file__).resolve(),
+        ]
+        for path in files:
+            raw = path.read_bytes()
+            non_ascii = [b for b in raw if b >= 128]
+            self.assertEqual(
+                len(non_ascii),
+                0,
+                f"Non-ASCII byte(s) found in {path.relative_to(REPO)}",
+            )
+
+
+if __name__ == "__main__":
+    # Honor PYTHONDONTWRITEBYTECODE cleanly when run directly.
+    os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    unittest.main()
