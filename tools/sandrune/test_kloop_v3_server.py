@@ -401,6 +401,88 @@ class TestKloopV3Server(unittest.TestCase):
         self.assertGreater(rc, 0, f"expected clean exit, got {rc}:\n{out}")
         self.assertIn("budget", out.lower())
 
+    def test_pass3_p1_quantized_v_cache_with_fa_on_in_auto_mode(self) -> None:
+        s_bin, fx = self._require_bins()
+        port = _pick_free_port()
+        env = self._base_env({
+            "MINICPM5_LOOP_ADAPTER": str(fx / "v3_auto_h32.kloop"),
+            "MINICPM5_LOOP_PASS_SPEC": "auto",
+        })
+        args = [
+            "-m", str(fx / "mcpm5_h32.gguf"),
+            "-ngl", self._ngl_str(),
+            "-c", "64",
+            "-np", "1",
+            "-t", "2",
+            "-fa", "on",
+            "-ctk", "q8_0",
+            "-ctv", "q8_0",
+        ]
+        with _LiveServer(s_bin, args, env, port) as srv:
+            st_p, props = _http_json(port, "/props")
+            self.assertEqual(st_p, 200)
+            self.assertEqual(props["total_slots"], 3)
+            st_c, res_c = _http_json(port, "/completion", {
+                "prompt": [1, 5, 7, 9],
+                "n_predict": 4,
+                "temperature": 0.0,
+                "cache_prompt": False,
+            })
+            self.assertEqual(st_c, 200, f"auto + -fa on -ctv q8_0 failed: {res_c}\n{srv.read_log()}")
+
+    def test_pass3_p2_budget_env_strict_unsigned_and_overflow_rejection(self) -> None:
+        _, fx = self._require_bins()
+        bad_budgets = ["-1", "0", "abc", "   ", "12abc", "+10", "17592186044416", "999999999999999999999999"]
+        for raw in bad_budgets:
+            with self.subTest(budget=raw):
+                rc, out = self._run_expect_startup_fail(
+                    [
+                        "-m", str(fx / "mcpm5.gguf"),
+                        "-ngl", "0",
+                        "-c", "64",
+                        "-np", "1",
+                    ],
+                    {
+                        "MINICPM5_LOOP_ADAPTER": str(fx / "v3_auto.kloop"),
+                        "MINICPM5_LOOP_PASS_SPEC": "auto",
+                        "SANDRUNE_KLOOP_AUTO_POOL_BUDGET_MB": raw,
+                    },
+                )
+                self.assertNotEqual(rc, 0, f"budget={raw!r} must fail closed:\n{out}")
+                self.assertGreater(rc, 0, f"budget={raw!r}: expected clean exit, got {rc}:\n{out}")
+                self.assertIn("SANDRUNE_KLOOP_AUTO_POOL_BUDGET_MB", out)
+
+    def test_pass3_p2_fit_on_pool_aware_in_auto_mode(self) -> None:
+        s_bin, fx = self._require_bins()
+        port = _pick_free_port()
+        env = self._base_env({
+            "MINICPM5_LOOP_ADAPTER": str(fx / "v3_auto.kloop"),
+            "MINICPM5_LOOP_PASS_SPEC": "auto",
+        })
+        args = [
+            "-m", str(fx / "mcpm5.gguf"),
+            "-ngl", self._ngl_str(),
+            "--fit", "on",
+            "-c", "64",
+            "-np", "1",
+            "-t", "2",
+        ]
+        with _LiveServer(s_bin, args, env, port) as srv:
+            st_p, props = _http_json(port, "/props")
+            self.assertEqual(st_p, 200)
+            self.assertEqual(props["total_slots"], 3)
+            st_c, res_c = _http_json(port, "/completion", {
+                "prompt": [1, 5, 7, 9],
+                "n_predict": 4,
+                "temperature": 0.0,
+                "cache_prompt": False,
+            })
+            self.assertEqual(st_c, 200, f"auto + --fit on completion failed: {res_c}\n{srv.read_log()}")
+            log = srv.read_log()
+            self.assertNotIn("failed to create llama_context", log)
+            self.assertNotIn("failed to fit params", log.lower())
+            self.assertNotIn("requires an explicit plan", log)
+
 
 if __name__ == "__main__":
     unittest.main()

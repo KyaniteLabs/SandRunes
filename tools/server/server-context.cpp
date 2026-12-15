@@ -26,10 +26,12 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <filesystem>
 #include <random>
@@ -1443,14 +1445,25 @@ private:
 
                 const uint32_t total_slots = n_plans * static_cast<uint32_t>(params_base.n_parallel);
 
-                // Optional explicit aggregate pool budget cap in MiB (0 = use live device memory bounds)
+                // Optional explicit aggregate pool budget cap in MiB (must be a positive decimal integer)
                 size_t explicit_budget_bytes = 0;
                 if (const char * env_budget = std::getenv("SANDRUNE_KLOOP_AUTO_POOL_BUDGET_MB")) {
                     if (env_budget[0] != '\0') {
+                        bool valid_digits = true;
+                        for (const char * p = env_budget; *p != '\0'; ++p) {
+                            if (*p < '0' || *p > '9') {
+                                valid_digits = false;
+                                break;
+                            }
+                        }
+                        errno = 0;
                         char * endp = nullptr;
-                        const unsigned long long mb = std::strtoull(env_budget, &endp, 10);
-                        if (endp == env_budget || *endp != '\0') {
-                            SRV_ERR("invalid SANDRUNE_KLOOP_AUTO_POOL_BUDGET_MB='%s'\n", env_budget);
+                        const unsigned long long mb = valid_digits ? std::strtoull(env_budget, &endp, 10) : 0ULL;
+                        constexpr unsigned long long kMaxMb =
+                            static_cast<unsigned long long>(std::numeric_limits<size_t>::max()) / (1024ULL * 1024ULL);
+                        if (!valid_digits || errno == ERANGE || endp == env_budget || *endp != '\0' || mb == 0ULL || mb > kMaxMb) {
+                            SRV_ERR("invalid SANDRUNE_KLOOP_AUTO_POOL_BUDGET_MB='%s' (expected positive integer MiB in [1, %llu])\n",
+                                    env_budget, kMaxMb);
                             destroy();
                             return false;
                         }
@@ -1482,6 +1495,9 @@ private:
                 probe_cparams.n_outputs_max         = 1u;
                 probe_cparams.n_outputs_max_per_seq = 1u;
                 probe_cparams.embeddings            = false;
+                probe_cparams.type_k                = GGML_TYPE_F32;
+                probe_cparams.type_v                = GGML_TYPE_F32;
+                probe_cparams.flash_attn_type       = LLAMA_FLASH_ATTN_TYPE_DISABLED;
                 probe_cparams.samplers              = nullptr;
                 probe_cparams.n_samplers            = 0;
 

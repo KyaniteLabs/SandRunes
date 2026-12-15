@@ -55,6 +55,93 @@ private:
     ggml_log_level min_level;
 };
 
+static std::vector<common_memory_breakdown_row> common_memory_breakdown_rows_from_map(
+        const struct llama_model * model,
+        const llama_memory_breakdown & memory_breakdown);
+static void common_memory_breakdown_print_rows(const std::vector<common_memory_breakdown_row> & rows);
+
+static llama_memory_breakdown common_fit_measure_context_breakdown(
+        llama_model * model,
+        const llama_context_params * cparams,
+        uint32_t * out_n_ctx) {
+    if (!llama_model_kloop_v3_is_auto(model)) {
+        llama_context_ptr ctx(llama_init_from_model(model, *cparams));
+        if (!ctx) {
+            throw std::runtime_error("failed to create llama_context from model");
+        }
+        if (out_n_ctx != nullptr) {
+            *out_n_ctx = llama_n_ctx(ctx.get());
+        }
+        return llama_get_memory_breakdown(ctx.get());
+    }
+
+    const uint32_t n_plans = llama_model_kloop_v3_num_plans(model);
+    const uint32_t cap     = llama_model_kloop_v3_probe_cap(model);
+    if (n_plans == 0u || cap < 2u) {
+        throw std::runtime_error("invalid .kloop v3 auto pool metadata for memory fitting");
+    }
+
+    llama_context_params probe_cp = *cparams;
+    probe_cp.n_ctx                 = std::max<uint32_t>(cap, 64u);
+    probe_cp.n_batch               = std::max<uint32_t>(1u, cap - 1u);
+    probe_cp.n_ubatch              = std::max<uint32_t>(1u, cap - 1u);
+    probe_cp.n_seq_max             = 1u;
+    probe_cp.n_outputs_max         = 1u;
+    probe_cp.n_outputs_max_per_seq = 1u;
+    probe_cp.embeddings            = false;
+    probe_cp.type_k                = GGML_TYPE_F32;
+    probe_cp.type_v                = GGML_TYPE_F32;
+    probe_cp.flash_attn_type       = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    probe_cp.samplers              = nullptr;
+    probe_cp.n_samplers            = 0;
+
+    llama_context_ptr probe_ctx(llama_init_from_model_for_loop_probe(model, probe_cp));
+    if (!probe_ctx) {
+        throw std::runtime_error("failed to create .kloop v3 probe llama_context for memory fitting");
+    }
+
+    const uint32_t base_seq    = std::max<uint32_t>(1u, cparams->n_seq_max);
+    const uint32_t max_seq     = static_cast<uint32_t>(llama_max_parallel_sequences());
+    const uint32_t total_slots = std::min<uint32_t>(n_plans * base_seq, max_seq);
+
+    llama_context_params tier_cp = *cparams;
+    tier_cp.kv_unified            = true;
+    tier_cp.n_seq_max             = total_slots;
+    tier_cp.n_outputs_max         = std::max<uint32_t>(tier_cp.n_outputs_max, total_slots);
+    tier_cp.n_outputs_max_per_seq = std::max<uint32_t>(tier_cp.n_outputs_max_per_seq, 1u);
+    tier_cp.n_batch               = std::max<uint32_t>(tier_cp.n_batch, total_slots);
+    tier_cp.n_ubatch              = std::max<uint32_t>(tier_cp.n_ubatch, std::min<uint32_t>(tier_cp.n_batch, total_slots));
+    tier_cp.samplers              = nullptr;
+    tier_cp.n_samplers            = 0;
+
+    llama_memory_breakdown agg;
+    auto accum = [&](const llama_context * ctx) {
+        const llama_memory_breakdown bd = llama_get_memory_breakdown(ctx);
+        for (const auto & [buft, mb] : bd) {
+            auto & dst = agg[buft];
+            // Model weights are shared once across the pool; KV context & compute sum across contexts.
+            dst.model   = std::max(dst.model, mb.model);
+            dst.context += mb.context;
+            dst.compute += mb.compute;
+        }
+    };
+
+    accum(probe_ctx.get());
+
+    for (uint32_t q = 0u; q < n_plans; ++q) {
+        llama_context_ptr tier_ctx(llama_init_from_model_with_loop_plan(model, tier_cp, static_cast<int32_t>(q)));
+        if (!tier_ctx) {
+            throw std::runtime_error("failed to create .kloop v3 tier llama_context for memory fitting");
+        }
+        if (q == 0u && out_n_ctx != nullptr) {
+            *out_n_ctx = llama_n_ctx(tier_ctx.get());
+        }
+        accum(tier_ctx.get());
+    }
+
+    return agg;
+}
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -71,21 +158,16 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     mparams_copy.no_alloc  = true;
     mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
 
-    llama_model * model = common_model_load(paths_model, mparams_copy);
-    if (model == nullptr) {
+    llama_model_ptr model(common_model_load(paths_model, mparams_copy));
+    if (!model) {
         throw std::runtime_error("failed to load model");
     }
 
-    llama_context * ctx = llama_init_from_model(model, *cparams);
-    if (ctx == nullptr) {
-        llama_model_free(model);
-        throw std::runtime_error("failed to create llama_context from model");
-    }
+    const llama_memory_breakdown memory_breakdown =
+        common_fit_measure_context_breakdown(model.get(), cparams, nullptr);
 
-    const size_t nd = llama_model_n_devices(model);
+    const size_t nd = llama_model_n_devices(model.get());
     std::vector<llama_device_memory_data> ret(nd + 1);
-
-    llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
     for (const auto & [buft, mb] : memory_breakdown) {
         if (ggml_backend_buft_is_host(buft)) {
@@ -100,7 +182,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
             continue;
         }
         for (size_t i = 0; i < nd; i++) {
-            if (dev == llama_model_get_device(model, i)) {
+            if (dev == llama_model_get_device(model.get(), i)) {
                 ret[i].mb.model   += mb.model;
                 ret[i].mb.context += mb.context;
                 ret[i].mb.compute += mb.compute;
@@ -121,7 +203,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         ret.back().total = total;
     }
     for (size_t i = 0; i < nd; i++) {
-        ggml_backend_dev_t dev = llama_model_get_device(model, i);
+        ggml_backend_dev_t dev = llama_model_get_device(model.get(), i);
 
         size_t free;
         size_t total;
@@ -145,23 +227,20 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     }
 
     devs.clear();
-    for (int i = 0; i < llama_model_n_devices(model); i++) {
-        devs.push_back(llama_model_get_device(model, i));
+    for (int i = 0; i < llama_model_n_devices(model.get()); i++) {
+        devs.push_back(llama_model_get_device(model.get(), i));
     }
 
-    hp_ngl         = llama_model_n_layer(model);
+    hp_ngl         = llama_model_n_layer(model.get());
     if (mparams->load_mtp) {
-        hp_ngl    += llama_model_n_layer_nextn(model);
+        hp_ngl    += llama_model_n_layer_nextn(model.get());
     }
     // without MTP the NextN layers hold no weights but the model loader still counts them for n_gpu_layers
-    hp_ngl_skip    = mparams->load_mtp ? 0 : llama_model_n_layer_nextn(model);
-    hp_n_ctx_train = llama_model_n_ctx_train(model);
-    hp_n_expert    = llama_model_n_expert(model);
+    hp_ngl_skip    = mparams->load_mtp ? 0 : llama_model_n_layer_nextn(model.get());
+    hp_n_ctx_train = llama_model_n_ctx_train(model.get());
+    hp_n_expert    = llama_model_n_expert(model.get());
 
-    common_memory_breakdown_print(ctx);
-
-    llama_free(ctx);
-    llama_model_free(model);
+    common_memory_breakdown_print_rows(common_memory_breakdown_rows_from_map(model.get(), memory_breakdown));
 
     return ret;
 }
@@ -184,19 +263,14 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
         throw std::runtime_error("failed to load model");
     }
 
-    llama_context_ptr ctx(llama_init_from_model(model.get(), *cparams));
-    if (!ctx) {
-        throw std::runtime_error("failed to create llama_context from model");
-    }
+    const llama_memory_breakdown memory_breakdown =
+        common_fit_measure_context_breakdown(model.get(), cparams, n_ctx);
 
     if (n_ctx_train) {
         *n_ctx_train = llama_model_n_ctx_train(model.get());
     }
-    if (n_ctx) {
-        *n_ctx = llama_n_ctx(ctx.get());
-    }
 
-    return common_memory_breakdown_rows(ctx.get());
+    return common_memory_breakdown_rows_from_map(model.get(), memory_breakdown);
 }
 
 common_memory_reports common_measure_memory(common_params & params) {
@@ -1004,15 +1078,13 @@ enum common_params_fit_status common_fit_params(
     return status;
 }
 
-std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const struct llama_context * ctx) {
-    const auto * model = llama_get_model(ctx);
-
+static std::vector<common_memory_breakdown_row> common_memory_breakdown_rows_from_map(
+        const struct llama_model * model,
+        const llama_memory_breakdown & memory_breakdown) {
     std::vector<ggml_backend_dev_t> devices;
     for (int i = 0; i < llama_model_n_devices(model); i++) {
         devices.push_back(llama_model_get_device(model, i));
     }
-
-    llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
     const std::vector<std::string> desc_prefixes_strip = {"NVIDIA ", "GeForce ", "Tesla ", "AMD ", "Radeon ", "Instinct "};
 
@@ -1109,9 +1181,13 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const stru
     return rows;
 }
 
-void common_memory_breakdown_print(const struct llama_context * ctx) {
-    const std::vector<common_memory_breakdown_row> rows = common_memory_breakdown_rows(ctx);
+std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const struct llama_context * ctx) {
+    const auto * model = llama_get_model(ctx);
+    const llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
+    return common_memory_breakdown_rows_from_map(model, memory_breakdown);
+}
 
+static void common_memory_breakdown_print_rows(const std::vector<common_memory_breakdown_row> & rows) {
     std::vector<std::array<std::string, 9>> table_data;
     table_data.reserve(rows.size() + 1);
 
@@ -1197,6 +1273,10 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
         {"unit", "MiB"},
         {"rows", json_rows},
     }));
+}
+
+void common_memory_breakdown_print(const struct llama_context * ctx) {
+    common_memory_breakdown_print_rows(common_memory_breakdown_rows(ctx));
 }
 
 void common_fit_print(

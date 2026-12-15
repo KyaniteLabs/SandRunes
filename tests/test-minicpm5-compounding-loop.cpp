@@ -6150,6 +6150,20 @@ static void test_patch5_audit_pass1_regressions(int32_t n_gpu_layers, const std:
             auto cp_tiny_ctx = cp_small;
             cp_tiny_ctx.n_ctx = 4;
             CHECK(llama_init_from_model_for_loop_probe(m_auto.get(), cp_tiny_ctx) == nullptr);
+
+            // Pass #3 P1 regression: quantized production KV flags (-fa on -ctv q8_0) must normalize
+            // to FP32 + FA disabled BEFORE V-cache validation, succeeding and matching baseline bit-for-bit.
+            auto cp_q8v = cp_small;
+            cp_q8v.type_k          = GGML_TYPE_Q8_0;
+            cp_q8v.type_v          = GGML_TYPE_Q8_0;
+            cp_q8v.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            CtxPtr probe_q8v(llama_init_from_model_for_loop_probe(m_auto.get(), cp_q8v));
+            CHECK(probe_q8v != nullptr);
+            float d_q8v = -1.0f;
+            int32_t p_q8v = -1;
+            CHECK(llama_minicpm5_probe_prompt(probe_q8v.get(), repro_prompt.data(), 4, &d_q8v, &p_q8v) == 0);
+            CHECK(d_q8v == d_pad);
+            CHECK(p_q8v == p_pad);
         }
 
         // P1-6: Attempt to mutate causal_attn=false, embeddings=true, embeddings_nextn=true, backend sampler
@@ -6266,6 +6280,18 @@ static int run_dump_server_fixtures_cli(int argc, char ** argv) {
 
     // Legacy v2 bundle
     write_bin("v2.kloop", build_seeded_v2_image(mcfg.n_embd, 1u, 4u, 6u, 3u, mcfg.n_expert, 6106u));
+
+    // 32-dim head fixture for quantized KV cache (-fa on -ctv q8_0) server tests
+    SyntheticMiniCPM5Config mcfg_h32 = mcfg;
+    mcfg_h32.n_embd      = 64;
+    mcfg_h32.n_head      = 2;
+    mcfg_h32.n_head_kv   = 2;
+    mcfg_h32.n_embd_head = 32;
+    mcfg_h32.seed        = 6107u;
+    const auto weights_h32 = make_synthetic_minicpm5_weights(mcfg_h32);
+    write_synthetic_minicpm5_gguf((out_dir / "mcpm5_h32.gguf").string(), weights_h32);
+    const auto wcfg_h32 = make_patch5_q3_auto_wcfg(mcfg_h32, 1u, 16u, 0.35f, 0.65f);
+    write_bin("v3_auto_h32.kloop", build_seeded_v3_image(wcfg_h32, 6108u));
 
     std::cout << "Wrote server fixtures to " << out_dir.string() << "\n";
     return 0;

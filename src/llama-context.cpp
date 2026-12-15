@@ -698,7 +698,8 @@ llama_context::llama_context(
         sched_reserve();
 
         if (!cparams.flash_attn) {
-            if (ggml_is_quantized(params.type_v)) {
+            const ggml_type eff_type_v = (cparams.kloop_v3_role == 1u) ? GGML_TYPE_F32 : params.type_v;
+            if (ggml_is_quantized(eff_type_v)) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
             }
         }
@@ -5405,6 +5406,11 @@ llama_context * llama_init_from_model_for_loop_probe(
         LLAMA_LOG_ERROR("%s: model does not have an auto-capable .kloop v3 adapter\n", __func__);
         return nullptr;
     }
+    // Normalize probe KV/FA params BEFORE context validation & memory creation so
+    // quantized production KV flags (e.g. -fa on -ctv q8_0) never break probe admission.
+    params.type_k          = GGML_TYPE_F32;
+    params.type_v          = GGML_TYPE_F32;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     return llama_init_from_model_impl(model, params, 0, 1u);
 }
 
