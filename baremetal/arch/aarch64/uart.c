@@ -1,25 +1,49 @@
 #include "bm.h"
 
-/* QEMU virt PL011 UART MMIO base */
-#define PL011_BASE 0x09000000ull
+/* QEMU virt PL011 UART MMIO fallback base (overridden by ACPI SPCR / FDT arm,pl011) */
+#define PL011_DEFAULT_BASE 0x09000000ull
+#define PL011_MAX_ADDR     (1ull << 48)
 #define PL011_DR   0x00u
 #define PL011_FR   0x18u
 #define PL011_CR   0x30u
 #define PL011_FR_TXFF (1u << 5)
 
+static uint64_t g_pl011_base = PL011_DEFAULT_BASE;
+static uint32_t g_pl011_ready = 0u;
+
+void bm_uart_set_base(uint64_t phys_base) {
+    if (phys_base != 0ull && (phys_base & (BM_PAGE_SIZE - 1ull)) == 0ull && phys_base < PL011_MAX_ADDR) {
+        g_pl011_base = phys_base;
+    } else {
+        g_pl011_base = PL011_DEFAULT_BASE;
+    }
+}
+
+uint64_t bm_uart_get_base(void) {
+    return g_pl011_base;
+}
+
 static inline volatile uint32_t * pl011_reg(uint32_t off) {
-    return (volatile uint32_t *)(uintptr_t)(PL011_BASE + (uint64_t)off);
+    return (volatile uint32_t *)(uintptr_t)(g_pl011_base + (uint64_t)off);
 }
 
 void bm_uart_init(void) {
+    if (g_pl011_base == 0ull || (g_pl011_base & (BM_PAGE_SIZE - 1ull)) != 0ull || g_pl011_base >= PL011_MAX_ADDR) {
+        g_pl011_ready = 0u;
+        return;
+    }
     /* Ensure UARTEN | TXE enabled on PL011 (AAVMF already initializes baud/LCR) */
     uint32_t cr = *pl011_reg(PL011_CR);
     if ((cr & 0x0101u) != 0x0101u) {
         *pl011_reg(PL011_CR) = cr | 0x0301u;
     }
+    g_pl011_ready = 1u;
 }
 
 void bm_uart_putc(char c) {
+    if (!g_pl011_ready) {
+        return;
+    }
     for (uint32_t spin = 0u; spin < 100000u; ++spin) {
         if ((*pl011_reg(PL011_FR) & PL011_FR_TXFF) == 0u) {
             break;

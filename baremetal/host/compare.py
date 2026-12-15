@@ -222,6 +222,20 @@ def parse_bm1_serial(serial_text: str) -> dict[str, object]:
     smp_cores = _parse_uint(smp_ok["cores"], "BM1 SMP_OK cores")
     if smp_cores < 1:
         raise CompareError(f"Invalid BM1 SMP_OK cores={smp_cores}")
+
+    pci_ok: dict[str, str] | None = None
+    pci_devs: int | None = None
+    pci_gpus: int | None = None
+    if idx < len(bm_lines) and bm_lines[idx].startswith("BM1 PCI_OK "):
+        pci_ok = _parse_kv_fields(take_next("PCI_OK"))
+        for k in ("ecam", "devs", "gpus", "gpu", "backend", "reason"):
+            if k not in pci_ok:
+                raise CompareError(f"Missing mandatory BM1 PCI_OK field: {k}")
+        if not re.fullmatch(r"0x[0-9a-fA-F]+", pci_ok["ecam"]):
+            raise CompareError(f"Invalid BM1 PCI_OK ecam={pci_ok['ecam']!r}")
+        pci_devs = _parse_uint(pci_ok["devs"], "BM1 PCI_OK devs")
+        pci_gpus = _parse_uint(pci_ok["gpus"], "BM1 PCI_OK gpus")
+
     model_sha_kv = _parse_kv_fields(take_next("MODEL_SHA"))
 
     logits_recs = []
@@ -354,6 +368,9 @@ def parse_bm1_serial(serial_text: str) -> dict[str, object]:
         "smp_cores": smp_cores,
         "smp_cycles": stats_cycles,
         "smp_rows": stats_rows,
+        "pci_ok": pci_ok,
+        "pci_devs": pci_devs,
+        "pci_gpus": pci_gpus,
         "model_sha": model_sha_kv,
         "logits": logits_recs,
         "tokens": token_recs,
@@ -418,6 +435,7 @@ def compare_run(
     *,
     expect_cpu_path: str | None = None,
     expect_smp_cores: int | None = None,
+    expect_pci_min_devs: int | None = None,
     nmse_limit: float = 1e-4,
     font_h: Path = _DEFAULT_FONT_H,
 ) -> dict[str, object]:
@@ -434,6 +452,16 @@ def compare_run(
 
     if expect_smp_cores is not None and guest["smp_cores"] != expect_smp_cores:
         raise CompareError(f"Expected SMP cores={expect_smp_cores}, got {guest['smp_cores']}")
+
+    if expect_pci_min_devs is not None:
+        if guest["pci_ok"] is None or guest["pci_devs"] is None:
+            raise CompareError("Expected BM1 PCI_OK record, but none was emitted")
+        ecam_val = int(guest["pci_ok"]["ecam"], 16)
+        if ecam_val == 0 or guest["pci_devs"] < expect_pci_min_devs:
+            raise CompareError(
+                f"Expected PCIe ECAM scan with >= {expect_pci_min_devs} devs, "
+                f"got ecam={guest['pci_ok']['ecam']} devs={guest['pci_devs']}"
+            )
 
     exp_gop_crc = expected_gop_tile_crc(font_h)
     got_gop_crc_s = guest["gop_digest"].get("crc", "")
@@ -552,6 +580,9 @@ def compare_run(
         "smp_cores": guest["smp_cores"],
         "smp_cycles": guest["smp_cycles"],
         "smp_rows": guest["smp_rows"],
+        "pci_ok": guest["pci_ok"],
+        "pci_devs": guest["pci_devs"],
+        "pci_gpus": guest["pci_gpus"],
         "n_steps": len(r_steps),
         "gen_ids": ref["gen_ids"],
         "gen_eog": ref["gen_eog"],

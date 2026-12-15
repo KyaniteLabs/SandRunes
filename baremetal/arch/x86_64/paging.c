@@ -1,9 +1,15 @@
 #include "efi.h"
+#include "../gpu/gpu.h"
 
 #define PTE_P   (1ull << 0)
 #define PTE_RW  (1ull << 1)
 #define PTE_PS  (1ull << 7)
 #define PTE_NX  (1ull << 63)
+
+#define PTE_PAT_4K_MASK ((1ull << 3) | (1ull << 4) | (1ull << 7))
+#define PTE_PAT_2M_MASK ((1ull << 3) | (1ull << 4) | (1ull << 12))
+#define PTE_ADDR_4K_MASK 0x000FFFFFFFFFF000ull
+#define PTE_ADDR_2M_MASK 0x000FFFFFFFE00000ull
 
 #define MSR_IA32_MTRRCAP      0x000000FEu
 #define MSR_IA32_MTRR_BASE0   0x00000200u
@@ -14,6 +20,7 @@
 #define MTRR_TYPE_UC 0x00u
 #define MTRR_TYPE_WC 0x01u
 
+#ifndef BM_HOSTED_TEST
 static inline uint64_t rdmsr_u64(uint32_t msr) {
     uint32_t lo = 0, hi = 0;
     __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
@@ -25,6 +32,15 @@ static inline void cpuid_u32(uint32_t leaf, uint32_t * a, uint32_t * b, uint32_t
         : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d)
         : "a"(leaf), "c"(0u));
 }
+
+static inline void invlpg_addr(uint64_t addr) {
+    __asm__ __volatile__("invlpg (%0)" : : "r"(addr) : "memory");
+}
+#else
+static inline void invlpg_addr(uint64_t addr) {
+    (void)addr;
+}
+#endif
 
 static inline uint64_t pat_bits_4k(uint32_t idx) {
     uint64_t bits = 0;
@@ -52,6 +68,7 @@ static uint64_t align_up_u64(uint64_t v, uint64_t a) {
     return t & ~(a - 1ull);
 }
 
+#ifndef BM_HOSTED_TEST
 static int fb_mtrr_permits_wc(uint64_t fb_phys, uint64_t fb_size, uint64_t max_phys) {
     if (fb_size == 0ull || fb_phys < 0x100000ull || max_phys <= BM_PAGE_SIZE) {
         return 0;
@@ -167,11 +184,13 @@ static int select_pat_indices(struct bm_boot * b, uint64_t max_phys) {
                   : (uint32_t)uc;
     return 1;
 }
+#endif
 
 struct pt_pool {
     uint8_t * base;
     size_t pages_total;
     size_t pages_used;
+    uint64_t * used_out;
 };
 
 static uint64_t * alloc_pt_page(struct pt_pool * pool) {
@@ -180,6 +199,9 @@ static uint64_t * alloc_pt_page(struct pt_pool * pool) {
     }
     uint64_t * p = (uint64_t *)(pool->base + pool->pages_used * BM_PAGE_SIZE);
     ++pool->pages_used;
+    if (pool->used_out) {
+        *pool->used_out = (uint64_t)pool->pages_used;
+    }
     bm_memset(p, 0, BM_PAGE_SIZE);
     return p;
 }
@@ -194,9 +216,31 @@ static uint64_t * get_or_alloc_child(struct pt_pool * pool, uint64_t * entry) {
     if ((*entry & PTE_PS) != 0ull) {
         return NULL; /* conflict with existing 2 MiB leaf */
     }
-    return (uint64_t *)(uintptr_t)(*entry & 0x000FFFFFFFFFF000ull);
+    return (uint64_t *)(uintptr_t)(*entry & PTE_ADDR_4K_MASK);
 }
 
+static int split_2m_leaf(struct pt_pool * pool, uint64_t * pde_ptr) {
+    const uint64_t old_e2 = *pde_ptr;
+    if ((old_e2 & (PTE_P | PTE_PS)) != (PTE_P | PTE_PS)) {
+        return 0;
+    }
+    uint64_t * pt = alloc_pt_page(pool);
+    if (!pt) {
+        return 0;
+    }
+    const uint64_t base_2m = old_e2 & PTE_ADDR_2M_MASK;
+    uint64_t keep_flags = old_e2 & (PTE_P | PTE_RW | PTE_NX | (1ull << 3) | (1ull << 4));
+    if ((old_e2 & (1ull << 12)) != 0ull) {
+        keep_flags |= (1ull << 7); /* translate 2 MiB PAT bit (12) -> 4 KiB PAT bit (7) */
+    }
+    for (uint64_t k = 0ull; k < 512ull; ++k) {
+        pt[k] = (base_2m + (k << 12)) | keep_flags;
+    }
+    *pde_ptr = (uint64_t)(uintptr_t)pt | PTE_P | PTE_RW;
+    return 1;
+}
+
+#ifndef BM_HOSTED_TEST
 static int map_2m(struct pt_pool * pool, uint64_t * pml4, uint64_t addr, uint64_t flags, uint32_t pat_idx) {
     uint64_t i4 = (addr >> 39) & 0x1FFull;
     uint64_t i3 = (addr >> 30) & 0x1FFull;
@@ -231,6 +275,7 @@ static int map_4k(struct pt_pool * pool, uint64_t * pml4, uint64_t addr, uint64_
     pt[i1] = (addr & ~0xFFFull) | PTE_P | flags | pat_bits_4k(pat_idx);
     return 1;
 }
+#endif
 
 static int is_wb_ram_type(uint32_t t) {
     return t == EfiLoaderCode ||
@@ -241,6 +286,7 @@ static int is_wb_ram_type(uint32_t t) {
            t == EfiACPIReclaimMemory;
 }
 
+#ifndef BM_HOSTED_TEST
 enum page_class {
     PG_ABSENT = 0,
     PG_WB_RX,
@@ -253,11 +299,58 @@ enum page_class {
 static int range_contains(uint64_t addr, uint64_t start, uint64_t end) {
     return start < end && addr >= start && addr < end;
 }
+#endif
 
 static int ranges_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) {
     return a0 < a1 && b0 < b1 && a0 < b1 && b0 < a1;
 }
 
+static int window_overlaps_wb_ram(const struct bm_boot * b, uint64_t w0, uint64_t w1) {
+    if (!b || !b->memmap.map_phys || b->memmap.desc_size < 40u) {
+        return 0;
+    }
+    const uint8_t * base = (const uint8_t *)(uintptr_t)b->memmap.map_phys;
+    uint64_t stride = b->memmap.desc_size;
+    uint64_t count = b->memmap.map_size / stride;
+    for (uint64_t i = 0; i < count; ++i) {
+        const EFI_MEMORY_DESCRIPTOR * d = (const EFI_MEMORY_DESCRIPTOR *)(base + i * stride);
+        if (!is_wb_ram_type(d->Type)) continue;
+        uint64_t d_bytes = 0, d_end = 0;
+        if (!bm_checked_mul_u64(d->NumberOfPages, BM_PAGE_SIZE, &d_bytes) ||
+            !bm_checked_add_u64(d->PhysicalStart, d_bytes, &d_end)) {
+            continue;
+        }
+        if (ranges_overlap(w0, w1, d->PhysicalStart, d_end)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int sw_walk_is_uc_rw_nx(uint64_t cr3_phys, uint64_t addr, uint32_t uc_idx) {
+    const uint64_t * pml4 = (const uint64_t *)(uintptr_t)(cr3_phys & ~0xFFFull);
+    uint64_t e4 = pml4[(addr >> 39) & 0x1FFull];
+    if ((e4 & (PTE_P | PTE_RW)) != (PTE_P | PTE_RW)) return 0;
+    const uint64_t * pdpt = (const uint64_t *)(uintptr_t)(e4 & PTE_ADDR_4K_MASK);
+    uint64_t e3 = pdpt[(addr >> 30) & 0x1FFull];
+    if ((e3 & (PTE_P | PTE_RW)) != (PTE_P | PTE_RW)) return 0;
+    const uint64_t * pd = (const uint64_t *)(uintptr_t)(e3 & PTE_ADDR_4K_MASK);
+    uint64_t e2 = pd[(addr >> 21) & 0x1FFull];
+    if ((e2 & PTE_P) == 0ull) return 0;
+    if ((e2 & PTE_PS) != 0ull) {
+        if ((e2 & PTE_ADDR_2M_MASK) != (addr & ~0x1FFFFFull)) return 0;
+        if ((e2 & (PTE_P | PTE_RW | PTE_NX)) != (PTE_P | PTE_RW | PTE_NX)) return 0;
+        return (e2 & PTE_PAT_2M_MASK) == pat_bits_2m(uc_idx);
+    }
+    if ((e2 & PTE_RW) == 0ull) return 0;
+    const uint64_t * pt = (const uint64_t *)(uintptr_t)(e2 & PTE_ADDR_4K_MASK);
+    uint64_t e1 = pt[(addr >> 12) & 0x1FFull];
+    if ((e1 & PTE_ADDR_4K_MASK) != (addr & ~0xFFFull)) return 0;
+    if ((e1 & (PTE_P | PTE_RW | PTE_NX)) != (PTE_P | PTE_RW | PTE_NX)) return 0;
+    return (e1 & PTE_PAT_4K_MASK) == pat_bits_4k(uc_idx);
+}
+
+#ifndef BM_HOSTED_TEST
 static int addr_in_wb_ram(const struct bm_boot * b, uint64_t addr, uint64_t size) {
     const uint8_t * base = (const uint8_t *)(uintptr_t)b->memmap.map_phys;
     uint64_t stride = b->memmap.desc_size;
@@ -344,6 +437,30 @@ static enum page_class classify_page(const struct bm_boot * b, uint64_t page) {
     return PG_ABSENT;
 }
 
+static int ecam_window(
+    const struct bm_boot * b,
+    uint64_t max_phys,
+    uint64_t * out_start,
+    uint64_t * out_end,
+    uint8_t * out_mapped_end_bus)
+{
+    *out_start = 0ull;
+    *out_end = 0ull;
+    if (out_mapped_end_bus) {
+        *out_mapped_end_bus = 0u;
+    }
+    if (!b || !b->mcfg.mcfg_found || b->mcfg.n_entries == 0u) {
+        return 0;
+    }
+    return bm_pci_ecam_window(
+        &b->mcfg.entries[0],
+        BM_PCI_ECAM_MAX_BUS,
+        max_phys,
+        out_start,
+        out_end,
+        out_mapped_end_bus);
+}
+
 static int window_is_homogeneous_2m_wb(const struct bm_boot * b, uint64_t w0, uint64_t max_phys) {
     uint64_t w1 = w0 + BM_LARGE_PAGE_SIZE;
     if (w0 == 0ull || w1 > max_phys) return 0;
@@ -361,6 +478,10 @@ static int window_is_homogeneous_2m_wb(const struct bm_boot * b, uint64_t w0, ui
     if (ranges_overlap(w0, w1, b->stack_guard_phys, b->stack_guard_phys + BM_PAGE_SIZE)) return 0;
     if (ranges_overlap(w0, w1, b->ist_guard_phys, b->ist_guard_phys + BM_PAGE_SIZE)) return 0;
     if (ranges_overlap(w0, w1, fb_start, fb_end)) return 0;
+    uint64_t ecam_s = 0ull, ecam_e = 0ull;
+    if (ecam_window(b, max_phys, &ecam_s, &ecam_e, NULL) && ranges_overlap(w0, w1, ecam_s, ecam_e)) {
+        return 0;
+    }
     if (b->smp_enabled) {
         if (b->trampoline_phys != 0ull &&
             ranges_overlap(w0, w1, b->trampoline_phys, b->trampoline_phys + BM_PAGE_SIZE)) {
@@ -424,11 +545,17 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
         return BM_ERR_MMU;
     }
 
+    b->mcfg.ecam_mapped = 0u;
+    b->mcfg.ecam_mapped_start_bus = 0u;
+    b->mcfg.ecam_mapped_end_bus = 0u;
+
     struct pt_pool pool = {
         (uint8_t *)(uintptr_t)b->pt_phys,
         (size_t)b->pt_pages,
-        0u
+        0u,
+        &b->pt_pages_used
     };
+    b->pt_pages_used = 0ull;
     uint64_t * pml4 = alloc_pt_page(&pool);
     if (!pml4) return BM_ERR_OOM;
 
@@ -443,6 +570,12 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
             return BM_ERR_MMU;
         }
         if (lapic_end > highest) highest = lapic_end;
+    }
+    uint64_t ecam_start = 0ull, ecam_end = 0ull;
+    uint8_t ecam_mapped_end_bus = 0u;
+    const int has_ecam = ecam_window(b, max_phys, &ecam_start, &ecam_end, &ecam_mapped_end_bus);
+    if (has_ecam && ecam_end > highest) {
+        highest = ecam_end;
     }
     const uint8_t * mb = (const uint8_t *)(uintptr_t)b->memmap.map_phys;
     uint64_t stride = b->memmap.desc_size;
@@ -466,6 +599,7 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
         uint64_t fb_start = align_down_u64(b->gop.fb_phys, BM_PAGE_SIZE);
         uint64_t fb_aend  = align_up_u64(fb_end, BM_PAGE_SIZE);
         int has_fb = ranges_overlap(w0, w1, fb_start, fb_aend);
+        int has_ecam_win = has_ecam && ranges_overlap(w0, w1, ecam_start, ecam_end);
         int has_mmio = (lapic_page != 0ull) && ranges_overlap(w0, w1, lapic_page, lapic_page + BM_PAGE_SIZE);
         int has_wb = 0;
         for (uint64_t i = 0; i < count; ++i) {
@@ -477,15 +611,24 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
                 break;
             }
         }
-        if (!has_fb && !has_wb && !has_mmio) continue;
+        if (!has_fb && !has_wb && !has_mmio && !has_ecam_win) continue;
 
-        if (window_is_homogeneous_2m_wb(b, w0, max_phys)) {
+        if (has_ecam_win && !has_fb && !has_wb && !has_mmio &&
+            w0 >= ecam_start && w1 <= ecam_end) {
+            /* Map pure PCIe ECAM 2 MiB slice strictly Uncacheable (UC) RW-NX */
+            if (!map_2m(&pool, pml4, w0, PTE_RW | PTE_NX, b->pat_uc_idx)) {
+                return BM_ERR_MMU;
+            }
+        } else if (window_is_homogeneous_2m_wb(b, w0, max_phys)) {
             if (!map_2m(&pool, pml4, w0, PTE_RW | PTE_NX, b->pat_wb_idx)) {
                 return BM_ERR_MMU;
             }
         } else {
             for (uint64_t p = w0; p < w1; p += BM_PAGE_SIZE) {
                 enum page_class cls = classify_page(b, p);
+                if (cls == PG_ABSENT && has_ecam && range_contains(p, ecam_start, ecam_end)) {
+                    cls = PG_MMIO_UC_RW_NX;
+                }
                 if (cls == PG_ABSENT) continue;
                 uint64_t flags = 0;
                 uint32_t pat_idx = b->pat_wb_idx;
@@ -505,6 +648,7 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
     }
 
     b->cr3_phys = (uint64_t)(uintptr_t)pml4;
+    b->pt_pages_used = (uint64_t)pool.pages_used;
 
     /* Software page walk verification over all transition addresses BEFORE switching */
     const uint64_t must_present[] = {
@@ -554,6 +698,126 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
         }
     }
 
+    if (has_ecam) {
+        int ecam_all_uc = 1;
+        for (uint64_t p = ecam_start; p < ecam_end; p += BM_PAGE_SIZE) {
+            if (!sw_walk_is_uc_rw_nx(b->cr3_phys, p, b->pat_uc_idx)) {
+                ecam_all_uc = 0;
+                break;
+            }
+        }
+        if (ecam_all_uc) {
+            b->mcfg.ecam_mapped = 1u;
+            b->mcfg.ecam_mapped_start_bus = b->mcfg.entries[0].start_bus;
+            b->mcfg.ecam_mapped_end_bus = ecam_mapped_end_bus;
+        }
+    }
+
     b->map_ok = 1u;
     return BM_OK;
 }
+#endif
+
+int bm_paging_map_mmio_uc(struct bm_boot * b, uint64_t phys, uint64_t size) {
+    if (!b || !b->map_ok || !b->cr3_phys || !b->pt_phys || size == 0ull) {
+        return BM_ERR_MMU;
+    }
+    uint64_t start = align_down_u64(phys, BM_PAGE_SIZE);
+    uint64_t raw_end = 0ull;
+    if (!bm_checked_add_u64(phys, size, &raw_end)) {
+        return BM_ERR_MMU;
+    }
+    uint64_t end = align_up_u64(raw_end, BM_PAGE_SIZE);
+    if (start == 0ull || end <= start || (end - start) > (64ull * 1024ull * 1024ull)) {
+        return BM_ERR_MMU;
+    }
+    if (window_overlaps_wb_ram(b, start, end)) {
+        return BM_ERR_MMU; /* Refuse to alias WB RAM as UC MMIO */
+    }
+    if (b->gop.fb_phys != 0ull && b->gop.fb_size != 0ull) {
+        uint64_t fb_s = align_down_u64(b->gop.fb_phys, BM_PAGE_SIZE);
+        uint64_t fb_raw_e = 0ull;
+        if (bm_checked_add_u64(b->gop.fb_phys, b->gop.fb_size, &fb_raw_e)) {
+            uint64_t fb_e = align_up_u64(fb_raw_e, BM_PAGE_SIZE);
+            if (fb_e > fb_s && ranges_overlap(start, end, fb_s, fb_e)) {
+                return BM_ERR_MMU; /* Refuse to re-attribute active GOP framebuffer */
+            }
+        }
+    }
+
+    struct pt_pool pool = {
+        (uint8_t *)(uintptr_t)b->pt_phys,
+        (size_t)b->pt_pages,
+        (size_t)b->pt_pages_used,
+        &b->pt_pages_used
+    };
+    uint64_t * pml4 = (uint64_t *)(uintptr_t)(b->cr3_phys & ~0xFFFull);
+
+    uint64_t p = start;
+    while (p < end) {
+        const uint64_t i4 = (p >> 39) & 0x1FFull;
+        const uint64_t i3 = (p >> 30) & 0x1FFull;
+        const uint64_t i2 = (p >> 21) & 0x1FFull;
+        const uint64_t i1 = (p >> 12) & 0x1FFull;
+
+        uint64_t * pdpt = get_or_alloc_child(&pool, &pml4[i4]);
+        if (!pdpt) return BM_ERR_MMU;
+        uint64_t * pd = get_or_alloc_child(&pool, &pdpt[i3]);
+        if (!pd) return BM_ERR_MMU;
+
+        /* Fast path: map an entirely empty 2 MiB slot as a single UC/RW/NX 2 MiB leaf */
+        if ((p & (BM_LARGE_PAGE_SIZE - 1ull)) == 0ull &&
+            (end - p) >= BM_LARGE_PAGE_SIZE &&
+            (pd[i2] & PTE_P) == 0ull) {
+            pd[i2] = (p & PTE_ADDR_2M_MASK) | PTE_P | PTE_PS | PTE_RW | PTE_NX | pat_bits_2m(b->pat_uc_idx);
+            invlpg_addr(p);
+            p += BM_LARGE_PAGE_SIZE;
+            continue;
+        }
+
+        /* Handle an existing 2 MiB leaf covering p: keep if already identity UC/RW/NX, else split cleanly */
+        if ((pd[i2] & (PTE_P | PTE_PS)) == (PTE_P | PTE_PS)) {
+            if (sw_walk_is_uc_rw_nx(b->cr3_phys, p, b->pat_uc_idx)) {
+                p += BM_PAGE_SIZE;
+                continue;
+            }
+            if ((pd[i2] & PTE_ADDR_2M_MASK) != (p & PTE_ADDR_2M_MASK)) {
+                return BM_ERR_MMU; /* Refuse non-identity alias */
+            }
+            if (!split_2m_leaf(&pool, &pd[i2])) {
+                return BM_ERR_MMU;
+            }
+            invlpg_addr(p & PTE_ADDR_2M_MASK);
+        }
+
+        uint64_t * pt = get_or_alloc_child(&pool, &pd[i2]);
+        if (!pt) return BM_ERR_MMU;
+
+        if ((pt[i1] & PTE_P) != 0ull) {
+            if ((pt[i1] & PTE_ADDR_4K_MASK) != p) {
+                return BM_ERR_MMU; /* Refuse non-identity alias */
+            }
+            if (!sw_walk_is_uc_rw_nx(b->cr3_phys, p, b->pat_uc_idx)) {
+                pt[i1] = p | PTE_P | PTE_RW | PTE_NX | pat_bits_4k(b->pat_uc_idx);
+                invlpg_addr(p);
+            }
+        } else {
+            pt[i1] = p | PTE_P | PTE_RW | PTE_NX | pat_bits_4k(b->pat_uc_idx);
+            invlpg_addr(p);
+        }
+        p += BM_PAGE_SIZE;
+    }
+
+    for (uint64_t vp = start; vp < end; vp += BM_PAGE_SIZE) {
+        if (!sw_walk_is_uc_rw_nx(b->cr3_phys, vp, b->pat_uc_idx)) {
+            return BM_ERR_MMU;
+        }
+    }
+    return BM_OK;
+}
+
+#ifdef BM_HOSTED_TEST
+int bm_paging_test_is_uc_rw_nx(uint64_t cr3_phys, uint64_t addr, uint32_t uc_idx) {
+    return sw_walk_is_uc_rw_nx(cr3_phys, addr, uc_idx);
+}
+#endif

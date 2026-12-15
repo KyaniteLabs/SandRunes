@@ -2174,14 +2174,28 @@ def cmd_baremetal(args):
         if args.json:
             bm_argv.append("--json")
     elif args.bm_cmd == "build":
-        out_dir = _bm_require_writable_out_dir(args.out, "--out")
-        bm_argv.extend(["--arch", args.arch, "--out", out_dir])
+        img_fresh = None
+        if args.model is not None:
+            img_fresh = "sandrune-steamdeck.img" if args.target == "steamdeck" else "sandrune-bm.img"
+        out_dir = _bm_require_writable_out_dir(args.out, "--out", fresh_file_name=img_fresh)
+        bm_argv.extend(["--arch", args.arch, "--target", args.target, "--out", out_dir])
+        if args.model is not None:
+            model_p = _bm_require_ordinary_file(args.model, "--model")
+            reject_control_chars(args.prompt, "--prompt")
+            bm_argv.extend([
+                "--model", model_p,
+                "--prompt", args.prompt,
+                "--ctx", str(args.ctx),
+                "--tokens", str(args.tokens),
+            ])
     elif args.bm_cmd == "image":
         model_p = _bm_require_ordinary_file(args.model, "--model")
         reject_control_chars(args.prompt, "--prompt")
-        out_dir = _bm_require_writable_out_dir(args.out, "--out", fresh_file_name="sandrune-bm.img")
+        img_name = "sandrune-steamdeck.img" if args.target == "steamdeck" else "sandrune-bm.img"
+        out_dir = _bm_require_writable_out_dir(args.out, "--out", fresh_file_name=img_name)
         bm_argv.extend([
             "--arch", args.arch,
+            "--target", args.target,
             "--model", model_p,
             "--prompt", args.prompt,
             "--ctx", str(args.ctx),
@@ -2306,11 +2320,17 @@ def main():
 
     pbm_bld = bm_sub.add_parser("build", help="Build bare-metal EFI payload and host CPU oracle")
     pbm_bld.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
+    pbm_bld.add_argument("--target", default="generic", choices=["generic", "steamdeck"])
+    pbm_bld.add_argument("--model", default=None, help="Optional GGUF model to also emit a bootable USB ESP image")
+    pbm_bld.add_argument("--prompt", default="Once")
+    pbm_bld.add_argument("--ctx", type=int, default=256)
+    pbm_bld.add_argument("--tokens", type=int, default=32)
     pbm_bld.add_argument("--out", required=True)
     pbm_bld.set_defaults(fn=cmd_baremetal)
 
     pbm_img = bm_sub.add_parser("image", help="Build bootable GPT+FAT32 ESP image")
     pbm_img.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
+    pbm_img.add_argument("--target", default="generic", choices=["generic", "steamdeck"])
     pbm_img.add_argument("--model", required=True)
     pbm_img.add_argument("--prompt", default="Once")
     pbm_img.add_argument("--ctx", type=int, default=64)

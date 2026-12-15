@@ -1,6 +1,7 @@
 ARCH ?= x86_64
 OUT  ?= build-out
 BM_CI ?= 0
+BM_TARGET ?= generic
 
 CLANG     ?= clang
 LLD_LINK  ?= lld-link
@@ -26,6 +27,21 @@ else
 $(error BM_CI must be 0 or 1, got '$(BM_CI)')
 endif
 
+ifeq ($(BM_TARGET),generic)
+TARGET_DEFS :=
+TARGET_TAG := generic
+else ifeq ($(BM_TARGET),steamdeck)
+ifneq ($(ARCH),x86_64)
+$(error BM_TARGET=steamdeck requires ARCH=x86_64, got '$(ARCH)')
+endif
+TARGET_DEFS := -DBM_TARGET_STEAMDECK=1
+TARGET_TAG := steamdeck
+else
+$(error BM_TARGET must be generic or steamdeck, got '$(BM_TARGET)')
+endif
+
+BUILD_TAG := $(MODE_TAG)-$(TARGET_TAG)
+
 CORE_SRCS := \
 	efi/entry.c \
 	efi/files.c \
@@ -37,7 +53,8 @@ CORE_SRCS := \
 	core/gguf.c \
 	core/llama.c \
 	core/quant.c \
-	core/console.c
+	core/console.c \
+	gpu/gpu.c
 
 ifeq ($(ARCH),x86_64)
 TARGET_TRIPLE := x86_64-unknown-windows-msvc
@@ -53,6 +70,7 @@ ARCH_SRCS := \
 	arch/x86_64/trampoline.S \
 	arch/x86_64/paging.c \
 	arch/x86_64/acpi.c \
+	arch/x86_64/pci.c \
 	arch/x86_64/smp.c \
 	arch/x86_64/cpu.c \
 	arch/x86_64/uart.c \
@@ -68,6 +86,9 @@ SIMD_CFLAGS := -std=c17
 ARCH_SRCS := \
 	arch/aarch64/entry.S \
 	arch/aarch64/vectors.S \
+	arch/aarch64/smp_entry.S \
+	arch/aarch64/acpi_fdt.c \
+	arch/aarch64/smp.c \
 	arch/aarch64/cpu.c \
 	arch/aarch64/uart.c \
 	$(SIMD_SRCS)
@@ -78,17 +99,17 @@ endif
 CCFLAGS := --target=$(TARGET_TRIPLE) -ffreestanding -fno-builtin \
            -fno-stack-protector $(ARCH_CCFLAGS) -O2 \
            -Wall -Wextra -Wpedantic -Wshadow -Werror \
-           -Iinclude -DBM_FREESTANDING=1 $(CI_DEFS)
+           -Iinclude -DBM_FREESTANDING=1 $(CI_DEFS) $(TARGET_DEFS)
 
 SRCS := $(CORE_SRCS) $(ARCH_SRCS)
-OBJ_DIR := $(OUT)/obj-$(ARCH)-$(MODE_TAG)
+OBJ_DIR := $(OUT)/obj-$(ARCH)-$(BUILD_TAG)
 OBJS := $(patsubst %,$(OBJ_DIR)/%.obj,$(subst /,_,$(SRCS)))
 DEPS := $(patsubst %,$(OBJ_DIR)/%.d,$(subst /,_,$(filter-out %.S,$(SRCS))))
 TARGET := $(OUT)/$(EFI_NAME)
 MODE_STAMP := $(OUT)/.last_mode_$(ARCH)
 
 LAST_MODE := $(strip $(if $(wildcard $(MODE_STAMP)),$(file < $(MODE_STAMP)),))
-ifneq ($(LAST_MODE),$(MODE_TAG))
+ifneq ($(LAST_MODE),$(BUILD_TAG))
 FORCE_RELINK := force_mode_relink
 else
 FORCE_RELINK :=
@@ -120,7 +141,7 @@ $(foreach s,$(filter-out %.S $(SIMD_SRCS),$(SRCS)),$(eval $(call COMPILE_RULE_C,
 $(TARGET): $(OBJS) $(FORCE_RELINK)
 	$(LLD_LINK) /machine:$(LLD_MACHINE) /subsystem:efi_application /entry:efi_main /nodefaultlib \
 		/fixed:no /dynamicbase /nxcompat /opt:ref /out:$@ $(OBJS)
-	$(file >$(MODE_STAMP),$(MODE_TAG))
+	$(file >$(MODE_STAMP),$(BUILD_TAG))
 
 inspect: $(TARGET)
 	$(READOBJ) --file-headers --sections --coff-imports --coff-basereloc $(TARGET)

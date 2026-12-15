@@ -17,6 +17,7 @@ SECTOR_SIZE = 512
 ESP_START_LBA = 2048
 ESP_OFFSET_BYTES = ESP_START_LBA * SECTOR_SIZE
 TINY_IMAGE_BYTES = 128 * 1024 * 1024
+BM_GUEST_MAX_FILE_BYTES = 512 * 1024 * 1024
 FAT32_MAX_FILE_BYTES = (1 << 32) - 1
 
 
@@ -63,6 +64,11 @@ def _validate_ordinary_input(path: Path, label: str) -> Path:
     size = path.stat().st_size
     if size <= 0:
         raise ImageError(f"{label} is empty: {path}")
+    if size > BM_GUEST_MAX_FILE_BYTES:
+        raise ImageError(
+            f"{label} exceeds bare-metal guest 512 MiB max file size "
+            f"({BM_GUEST_MAX_FILE_BYTES} bytes, got {size} bytes): {path}"
+        )
     if size > FAT32_MAX_FILE_BYTES:
         raise ImageError(f"{label} exceeds FAT32 4 GiB-1 file limit: {size} bytes")
     return path

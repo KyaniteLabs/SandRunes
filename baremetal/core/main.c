@@ -1,5 +1,6 @@
 #include "bm.h"
 #include "model.h"
+#include "../gpu/gpu.h"
 
 static void uart_put_hex_byte(uint8_t b) {
     static const char hex[] = "0123456789abcdef";
@@ -154,7 +155,9 @@ static void on_gen_token(void * user, uint32_t pos, uint32_t tok_id) {
     emit_token_rec(ec->con, ec->run, pos, tok_id);
 }
 
-_Noreturn void bm_main(const struct bm_boot * b) {
+static struct bm_gpu_state g_gpu_state;
+
+_Noreturn void bm_main(struct bm_boot * b) {
     if (!b || b->magic != BM_BOOT_MAGIC || b->version != BM_BOOT_VERSION || !b->reloc_self) {
         fail_and_exit(b, "boot_hdr", BM_ERR_ARG);
     }
@@ -198,7 +201,46 @@ _Noreturn void bm_main(const struct bm_boot * b) {
     bm_uart_put_u64(n_cores);
     bm_uart_puts(" pat_ok=");
     bm_uart_put_u64(bm_smp_pat_ok());
+#if defined(__aarch64__) || defined(_M_ARM64)
+    {
+        const char * topo_s = (b->arm64.topo_src == BM_TOPO_SRC_ACPI) ? "acpi"
+                            : (b->arm64.topo_src == BM_TOPO_SRC_FDT)  ? "fdt"
+                            : "none";
+        const char * usrc_s = (b->arm64.uart_src == BM_UART_SRC_SPCR) ? "spcr"
+                            : (b->arm64.uart_src == BM_UART_SRC_FDT)  ? "fdt"
+                            : "default";
+        bm_uart_puts(" topo=");
+        bm_uart_puts(topo_s);
+        bm_uart_puts(" uart=");
+        bm_uart_put_hex(bm_uart_get_base());
+        bm_uart_puts(" uart_src=");
+        bm_uart_puts(usrc_s);
+    }
+#endif
     bm_uart_putc('\n');
+
+    struct bm_arena arena;
+    arena.base = (uint8_t *)(uintptr_t)b->arena_phys;
+    arena.size = (size_t)b->arena_size;
+    arena.used = 0u;
+
+    bm_memset(&g_gpu_state, 0, sizeof(g_gpu_state));
+#if defined(__x86_64__) || defined(_M_X64)
+    (void)bm_gpu_probe_and_init(b, &arena, &g_gpu_state);
+    bm_uart_puts("BM1 PCI_OK ecam=");
+    bm_uart_put_hex(g_gpu_state.pci.ecam_base);
+    bm_uart_puts(" devs=");
+    bm_uart_put_u64(g_gpu_state.pci.n_devices);
+    bm_uart_puts(" gpus=");
+    bm_uart_put_u64(g_gpu_state.pci.n_gpus);
+    bm_uart_puts(" gpu=");
+    bm_uart_puts(bm_gpu_kind_name(g_gpu_state.selected_gpu_kind));
+    bm_uart_puts(" backend=");
+    bm_uart_puts(g_gpu_state.gpu_ready ? "GPU" : "SMP_CPU");
+    bm_uart_puts(" reason=");
+    bm_uart_puts(g_gpu_state.fallback_reason ? g_gpu_state.fallback_reason : "none");
+    bm_uart_putc('\n');
+#endif
 
     struct bm_console con;
     int gop_rc = bm_console_init(&con, &b->gop);
@@ -227,6 +269,14 @@ _Noreturn void bm_main(const struct bm_boot * b) {
         fail_and_exit(b, "gop_sentinel", BM_ERR_GOP);
     }
 
+    if (b->target_steamdeck) {
+        bm_console_puts(&con, "SANDRUNE STEAM DECK BARE-METAL (ZEN2 AVX2 SMP)\n");
+        bm_console_puts(&con, "GPU PROBE: ");
+        bm_console_puts(&con, bm_gpu_kind_name(g_gpu_state.selected_gpu_kind));
+        bm_console_puts(&con, " | BACKEND: ");
+        bm_console_puts(&con, g_gpu_state.gpu_ready ? "GPU\n" : "SMP_CPU\n");
+    }
+
     uint8_t model_sha[32];
     bm_sha256((const uint8_t *)(uintptr_t)b->model_phys, (size_t)b->model_size, model_sha);
     bm_uart_puts("BM1 MODEL_SHA sha=");
@@ -234,11 +284,6 @@ _Noreturn void bm_main(const struct bm_boot * b) {
     bm_uart_puts(" bytes=");
     bm_uart_put_u64(b->model_size);
     bm_uart_putc('\n');
-
-    struct bm_arena arena;
-    arena.base = (uint8_t *)(uintptr_t)b->arena_phys;
-    arena.size = (size_t)b->arena_size;
-    arena.used = 0u;
 
     struct bm_span model_span = { (const uint8_t *)(uintptr_t)b->model_phys, (size_t)b->model_size };
     struct bm_model model;

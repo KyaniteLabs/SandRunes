@@ -142,6 +142,26 @@ class TestCompareStrictParsing(unittest.TestCase):
                 with self.assertRaises(compare.CompareError):
                     compare.parse_bm1_serial("\n".join(lines) + "\n")
 
+    def test_pci_ok_record_parsing_and_rejection(self) -> None:
+        base = _build_serial_lines(cores=4, rows="16,16,16,16")
+        with_pci = (
+            base[:4]
+            + ["BM1 PCI_OK ecam=0xb0000000 devs=7 gpus=0 gpu=NONE backend=SMP_CPU reason=no_gpu"]
+            + base[4:]
+        )
+        parsed = compare.parse_bm1_serial("\n".join(with_pci) + "\n")
+        self.assertIsNotNone(parsed["pci_ok"])
+        self.assertEqual(parsed["pci_devs"], 7)
+        self.assertEqual(parsed["pci_gpus"], 0)
+
+        bad_pci = (
+            base[:4]
+            + ["BM1 PCI_OK ecam=not_hex devs=7 gpus=0 gpu=NONE backend=SMP_CPU reason=no_gpu"]
+            + base[4:]
+        )
+        with self.assertRaises(compare.CompareError):
+            compare.parse_bm1_serial("\n".join(bad_pci) + "\n")
+
 
 if __name__ == "__main__":
     unittest.main()

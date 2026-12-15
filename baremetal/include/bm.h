@@ -29,7 +29,9 @@ enum bm_err {
     BM_ERR_EBS = -11,
     BM_ERR_MMU = -12,
     BM_ERR_SERIAL = -13,
-    BM_ERR_SMP = -14
+    BM_ERR_SMP = -14,
+    BM_ERR_PCI = -15,
+    BM_ERR_GPU = -16
 };
 
 enum bm_pix_fmt {
@@ -54,6 +56,57 @@ struct bm_madt_info {
     uint32_t n_cpus;
     uint32_t madt_found;
     uint8_t  apic_ids[BM_MAX_CPUS];
+};
+
+#define BM_UART_SRC_DEFAULT 0u
+#define BM_UART_SRC_SPCR    1u
+#define BM_UART_SRC_FDT     2u
+
+#define BM_PSCI_CONDUIT_AUTO 0u
+#define BM_PSCI_CONDUIT_HVC  1u
+#define BM_PSCI_CONDUIT_SMC  2u
+#define BM_PSCI_CONDUIT_NONE 3u
+
+#define BM_TOPO_SRC_NONE 0u
+#define BM_TOPO_SRC_ACPI 1u
+#define BM_TOPO_SRC_FDT  2u
+
+struct bm_arm64_topo {
+    uint64_t uart_phys;
+    uint64_t mpidrs[BM_MAX_CPUS];
+    uint32_t n_cpus;
+    uint32_t uart_src;
+    uint32_t psci_conduit;
+    uint32_t topo_src;
+};
+
+#define BM_MAX_MCFG_ENTRIES 4u
+
+struct bm_mcfg_entry {
+    uint64_t base_addr;
+    uint16_t segment;
+    uint8_t  start_bus;
+    uint8_t  end_bus;
+    uint32_t reserved;
+};
+
+struct bm_mcfg_info {
+    uint32_t mcfg_found;
+    uint32_t n_entries;
+    uint32_t ecam_mapped;
+    uint8_t  ecam_mapped_start_bus;
+    uint8_t  ecam_mapped_end_bus;
+    uint16_t ecam_pad;
+    struct bm_mcfg_entry entries[BM_MAX_MCFG_ENTRIES];
+};
+
+enum bm_fw_load_status {
+    BM_FW_MISSING  = 0,
+    BM_FW_LOADED   = 1,
+    BM_FW_EMPTY    = 2,
+    BM_FW_OVERSIZE = 3,
+    BM_FW_OOM      = 4,
+    BM_FW_IO_ERR   = 5
 };
 
 struct bm_ap_mem {
@@ -157,6 +210,17 @@ struct bm_boot {
     uint32_t n_ap_mem;
     uint32_t smp_enabled;
     struct bm_ap_mem ap_mem[BM_MAX_CPUS];
+    uint64_t fdt_phys;
+    uint64_t pt_pages_used;
+    struct bm_arm64_topo arm64;
+    struct bm_mcfg_info mcfg;
+    uint64_t gpu_fw_phys;
+    uint64_t gpu_fw_size;
+    uint8_t  gpu_fw_sha256[32];
+    uint32_t gpu_fw_present;
+    uint32_t gpu_fw_status;
+    uint32_t target_steamdeck;
+    uint32_t boot_pad;
 };
 
 _Static_assert(sizeof(struct bm_gop_info) == 32, "bm_gop_info layout");
@@ -164,6 +228,9 @@ _Static_assert(sizeof(struct bm_mem_map_info) == 32, "bm_mem_map_info layout");
 _Static_assert((sizeof(struct bm_boot) % 8u) == 0u, "bm_boot alignment");
 _Static_assert(sizeof(struct bm_madt_info) == 32, "bm_madt_info layout");
 _Static_assert(sizeof(struct bm_ap_mem) == 64, "bm_ap_mem layout");
+_Static_assert(sizeof(struct bm_arm64_topo) == 152, "bm_arm64_topo layout");
+_Static_assert(sizeof(struct bm_mcfg_entry) == 16, "bm_mcfg_entry layout");
+_Static_assert(sizeof(struct bm_mcfg_info) == 80, "bm_mcfg_info layout");
 
 struct bm_trap_frame {
     uint64_t rax;
@@ -224,6 +291,8 @@ float bm_logf(float x);
 void bm_sincosf(float x, float * out_s, float * out_c);
 
 /* Architecture / UART / CPU / Paging */
+void bm_uart_set_base(uint64_t phys_base);
+uint64_t bm_uart_get_base(void);
 void bm_uart_init(void);
 void bm_uart_putc(char c);
 void bm_uart_write(const char * s, size_t n);
@@ -240,6 +309,7 @@ uint32_t bm_cpu_init_simd(void);
 int bm_cpu_init_pat(uint64_t * out_pat);
 int bm_cpu_verify_priv_and_state(const struct bm_boot * b);
 int bm_paging_build_and_verify(struct bm_boot * b);
+int bm_paging_map_mmio_uc(struct bm_boot * b, uint64_t phys, uint64_t size);
 uint64_t bm_read_cycles(void);
 
 /* ACPI MADT + SMP multi-core execution */
@@ -256,6 +326,17 @@ void bm_smp_partition(
 int bm_acpi_parse_madt(const uint8_t * madt, size_t len, struct bm_madt_info * out);
 int bm_acpi_discover_madt(uint64_t rsdp_phys, struct bm_madt_info * out);
 
+/* ARM64 ACPI MADT GICC + SPCR + FADT PSCI + FDT topology & UART discovery */
+int bm_acpi_parse_madt_gicc(const uint8_t * madt, size_t len, uint64_t out_mpidrs[BM_MAX_CPUS], uint32_t * out_n_cpus);
+int bm_acpi_parse_spcr(const uint8_t * spcr, size_t len, uint64_t * out_uart_phys);
+int bm_acpi_parse_fadt_psci(const uint8_t * fadt, size_t len, uint32_t * out_conduit);
+int bm_fdt_parse_topology(const uint8_t * fdt, size_t max_len, struct bm_arm64_topo * out);
+int bm_arm64_discover_topology(uint64_t rsdp_phys, uint64_t fdt_phys, struct bm_arm64_topo * out);
+
+/* x86-64 ACPI MCFG + PCIe ECAM */
+int bm_acpi_parse_mcfg(const uint8_t * mcfg, size_t len, struct bm_mcfg_info * out);
+int bm_acpi_discover_mcfg(uint64_t rsdp_phys, struct bm_mcfg_info * out);
+
 uint32_t bm_smp_init(const struct bm_boot * b);
 uint32_t bm_smp_num_cores(void);
 uint32_t bm_smp_pat_ok(void);
@@ -265,7 +346,7 @@ void bm_smp_parallel_for(uint32_t lo, uint32_t hi, bm_smp_fn fn, void * ctx);
 
 _Noreturn void bm_enter(struct bm_boot * b);
 _Noreturn void bm_trap(struct bm_trap_frame * f);
-_Noreturn void bm_main(const struct bm_boot * b);
+_Noreturn void bm_main(struct bm_boot * b);
 
 /* Linear framebuffer console */
 struct bm_console {

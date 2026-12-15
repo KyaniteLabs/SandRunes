@@ -2,6 +2,16 @@
 
 #define COM1_BASE 0x3F8u
 
+static uint32_t g_com1_present = 1u;
+
+void bm_uart_set_base(uint64_t phys_base) {
+    (void)phys_base;
+}
+
+uint64_t bm_uart_get_base(void) {
+    return (uint64_t)COM1_BASE;
+}
+
 static inline void outb(uint16_t port, uint8_t val) {
     __asm__ __volatile__("outb %0, %1" : : "a"(val), "Nd"(port));
 }
@@ -19,6 +29,15 @@ static inline uint8_t inb(uint16_t port) {
 }
 
 void bm_uart_init(void) {
+#ifdef BM_TARGET_STEAMDECK
+    /* Probe 16550A scratch register so real Steam Deck hardware without ISA COM1 never stalls */
+    outb(COM1_BASE + 7u, 0xA5u);
+    if (inb(COM1_BASE + 7u) != 0xA5u) {
+        g_com1_present = 0u;
+        return;
+    }
+#endif
+    g_com1_present = 1u;
     outb(COM1_BASE + 1u, 0x00u); /* disable interrupts */
     outb(COM1_BASE + 3u, 0x80u); /* DLAB on */
     outb(COM1_BASE + 0u, 0x01u); /* 115200 baud divisor lo */
@@ -29,6 +48,9 @@ void bm_uart_init(void) {
 }
 
 void bm_uart_putc(char c) {
+    if (!g_com1_present) {
+        return;
+    }
     for (uint32_t spin = 0; spin < 100000u; ++spin) {
         if ((inb(COM1_BASE + 5u) & 0x20u) != 0u) {
             break;
