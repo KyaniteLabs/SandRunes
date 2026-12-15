@@ -5,7 +5,6 @@
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "ggml.h"
-#include "ggml-common.h"
 #include "ggml-qsa.h"
 #include "unary-ops.h"
 #include "vec.h"
@@ -12443,32 +12442,9 @@ static void ggml_compute_forward_internal_saxpy(
 
 static void ggml_qsa_dequant_row_128(const ggml_tensor * k, int64_t row, float out[128]) {
     const uint8_t * ptr = (const uint8_t *) k->data + (size_t) row * k->nb[1];
-    if (k->type == GGML_TYPE_Q4_0) {
-        const auto * blks = (const block_q4_0 *) ptr;
-        for (int b = 0; b < 4; ++b) {
-            const float d = GGML_CPU_FP16_TO_FP32(blks[b].d);
-            for (int j = 0; j < 16; ++j) {
-                const uint8_t v = blks[b].qs[j];
-                out[b * 32 + j]      = float(int(v & 0x0Fu) - 8) * d;
-                out[b * 32 + j + 16] = float(int(v >> 4u)   - 8) * d;
-            }
-        }
-    } else if (k->type == GGML_TYPE_Q8_0) {
-        const auto * blks = (const block_q8_0 *) ptr;
-        for (int b = 0; b < 4; ++b) {
-            const float d = GGML_CPU_FP16_TO_FP32(blks[b].d);
-            for (int j = 0; j < 32; ++j) {
-                out[b * 32 + j] = float(blks[b].qs[j]) * d;
-            }
-        }
-    } else if (k->type == GGML_TYPE_F16) {
-        const auto * src = (const ggml_fp16_t *) ptr;
-        for (int j = 0; j < 128; ++j) {
-            out[j] = GGML_CPU_FP16_TO_FP32(src[j]);
-        }
-    } else {
-        GGML_ABORT("unsupported QSA key type %s", ggml_type_name(k->type));
-    }
+    const auto * traits = ggml_get_type_traits(k->type);
+    GGML_ASSERT(traits != nullptr && traits->to_float != nullptr);
+    traits->to_float(ptr, out, 128);
 }
 
 static qsa_compact_pools ggml_qsa_read_compact_desc(const ggml_tensor * dst) {

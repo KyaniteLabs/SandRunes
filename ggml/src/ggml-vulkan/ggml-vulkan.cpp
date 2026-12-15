@@ -11736,7 +11736,6 @@ void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
 void ggml_vk_qsa_compact_expand(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, bool is_mask) {
     const ggml_tensor * desc = dst->src[0];
     vk_pipeline pipeline = is_mask ? ctx->device->pipeline_qsa_compact_mask : ctx->device->pipeline_qsa_compact_indices;
-    ggml_vk_request_pipeline(ctx, subctx, pipeline);
 
     const vk_subbuffer desc_buf = ggml_vk_tensor_subbuffer(ctx, desc, true);
     const vk_subbuffer dst_buf  = ggml_vk_tensor_subbuffer(ctx, dst,  true);
@@ -11763,7 +11762,6 @@ void ggml_vk_qsa_pool_mean(ggml_backend_vk_context * ctx, vk_context& subctx, gg
     if      (raw->type == GGML_TYPE_Q4_0) pipeline = ctx->device->pipeline_qsa_pool_mean_q4_0;
     else if (raw->type == GGML_TYPE_Q8_0) pipeline = ctx->device->pipeline_qsa_pool_mean_q8_0;
     else                                  pipeline = ctx->device->pipeline_qsa_pool_mean_f16;
-    ggml_vk_request_pipeline(ctx, subctx, pipeline);
 
     const vk_subbuffer raw_buf = ggml_vk_tensor_subbuffer(ctx, raw, true);
     const vk_subbuffer ids_buf = ggml_vk_tensor_subbuffer(ctx, ids, true);
@@ -11799,7 +11797,6 @@ void ggml_vk_qsa_decode_scan(ggml_backend_vk_context * ctx, vk_context& subctx, 
         else if (k->type == GGML_TYPE_Q8_0) pipeline = ctx->device->pipeline_qsa_decode_scan_q8_0;
         else                                pipeline = ctx->device->pipeline_qsa_decode_scan_f16;
     }
-    ggml_vk_request_pipeline(ctx, subctx, pipeline);
 
     const vk_subbuffer q_buf   = ggml_vk_tensor_subbuffer(ctx, q,   true);
     const vk_subbuffer k_buf   = ggml_vk_tensor_subbuffer(ctx, k,   true);
