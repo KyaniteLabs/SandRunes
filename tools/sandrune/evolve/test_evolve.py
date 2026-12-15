@@ -2695,6 +2695,7 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
         from tools.sandrune.evolve.bootstrap import RawProbeData, seal_runtime_profile
         from tools.sandrune.evolve.export_patch import (
             _patch_ggml_vulkan_cpp,
+            _validate_turing_cm1_lowerable,
             export_turing_patch,
             get_verified_turing_winners,
             select_device_winner,
@@ -2868,13 +2869,21 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
             self.assertTrue(all(g.k_loop_unroll == 1 and g.load_unroll == 1 and g.b_row_major == 1 for g in eight_warp))
             self.assertTrue(all(g.swizzle_a is None and g.swizzle_b is None for g in eight_warp))
             self.assertEqual({g.bk for g in eight_warp}, {32, 64})
+            # [P1-1 Pass #2] Every seeded mul_mm_cm1 candidate for nvidia_turing must pass _validate_turing_cm1_lowerable()
+            seeded_tur = [c.genome for c in cands if c.genome.origin in ("turing_cm1_8warp_seed", "seeded")]
+            self.assertEqual(len(seeded_tur), 2, f"Unexpected unlowerable seeded candidates for {qt}: {seeded_tur}")
+            for sg in seeded_tur:
+                _validate_turing_cm1_lowerable("mm_l", sg)
 
-        # Narrow N (n <= 64) and non-NVIDIA profiles must not receive Turing 128x128 8-warp seeds
+        # Narrow N (n <= 64) and non-NVIDIA profiles must not receive Turing 128x128 8-warp seeds,
+        # and narrow N for nvidia_turing must not emit unlowerable k_loop_unroll=0 / load_unroll=0 seeds
         narrow_cands = flywheel.generate_flywheel_candidates(
             tur, "mul_mm_cm1", "q4_K", 4096, 64, 14336,
             elites=[], seen_signatures=set(), generation=0, budget=6, seed=42,
         )
         self.assertFalse(any(c.genome.origin == "turing_cm1_8warp_seed" for c in narrow_cands))
+        for sg in (c.genome for c in narrow_cands if c.genome.origin in ("turing_cm1_8warp_seed", "seeded")):
+            _validate_turing_cm1_lowerable("mm_m", sg)
         agx_cm1_cands = flywheel.generate_flywheel_candidates(
             agx, "mul_mm_cm1", "q4_K", 4096, 512, 14336,
             elites=[], seen_signatures=set(), generation=0, budget=6, seed=42,
@@ -3030,6 +3039,26 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
                     )
                 )
 
+                # [P0-1 Pass #2] Seed 42 with rc_budget=8 fills all 8 slots with genuine distinct random trials (0 A/A backfill)
+                cfg_s42 = replace(cfg_b8, seed=42)
+                seen_rc_b: list[KernelGenome] = []
+
+                def _record_random_abba(*args: object, **kwargs: object) -> hardware_eval.AbbaResult:
+                    _ = kwargs
+                    seen_rc_b.append(args[2])  # type: ignore[arg-type]
+                    return ok_random
+
+                with mock.patch("tools.sandrune.evolve.flywheel.run_remote_abba", side_effect=_record_random_abba):
+                    rc_s42 = flywheel._run_remote_random_control(
+                        profile=prof_m1, base_genome=base_dec, config=cfg_s42, out_dir=Path(td_m1),
+                    )
+                self.assertIsNotNone(rc_s42)
+                self.assertEqual(rc_s42.evals_used, 8)  # type: ignore[union-attr]
+                self.assertEqual(rc_s42.budget, 8)  # type: ignore[union-attr]
+                self.assertEqual(len(seen_rc_b), 8)
+                self.assertTrue(all(g != base_dec for g in seen_rc_b), "Expected 0 A/A backfill trials")
+                self.assertEqual(len({g.genome_id() for g in seen_rc_b}), 8, "Expected 8 distinct random trials")
+
                 # Baseline A parity failure also fails closed immediately -> None
                 bad_baseline_a = replace(bad_random_b, a_parity_ok=False)
                 with mock.patch(
@@ -3048,6 +3077,11 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
         self.assertIn("static_assert(sizeof(BlockQ6_K) == 210);", runner_src)
         self.assertIn('qtype == "q6_K"', runner_src)
         self.assertGreaterEqual(runner_src.count("K must be positive and divisible by 256 for q6_K"), 2)
+        self.assertIn('Invalid K <= 0 in dequant_row', runner_src)
+        self.assertLess(
+            runner_src.index('Invalid K <= 0 in dequant_row'),
+            runner_src.index("out.resize(size_t(K));"),
+        )
         cxx = shutil.which("g++") or shutil.which("clang++")
         if cxx is not None:
             with tempfile.TemporaryDirectory() as td_cxx:

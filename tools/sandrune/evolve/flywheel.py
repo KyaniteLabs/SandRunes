@@ -1705,20 +1705,21 @@ def generate_flywheel_candidates(
                         base_g.genome_id(),
                         desc,
                     ))
-            raw_pool.append((
-                "glsl_variant",
-                replace(base_g, k_loop_unroll=0, origin="seeded"),
-                (),
-                base_g.genome_id(),
-                "Coopmat rolled inner K loop to bound VGPRs",
-            ))
-            raw_pool.append((
-                "glsl_variant",
-                replace(base_g, load_unroll=0, origin="seeded"),
-                (),
-                base_g.genome_id(),
-                "Coopmat rolled global-to-shmem B/A loads",
-            ))
+            if not profile.is_nvidia:
+                raw_pool.append((
+                    "glsl_variant",
+                    replace(base_g, k_loop_unroll=0, origin="seeded"),
+                    (),
+                    base_g.genome_id(),
+                    "Coopmat rolled inner K loop to bound VGPRs",
+                ))
+                raw_pool.append((
+                    "glsl_variant",
+                    replace(base_g, load_unroll=0, origin="seeded"),
+                    (),
+                    base_g.genome_id(),
+                    "Coopmat rolled global-to-shmem B/A loads",
+                ))
 
         # Axis 2: Safe runtime dispatch/env toggles (only when applicable AND forwarded by adapter)
         if op.startswith("mul_mm") and not profile.is_cpu and quant_type in _MM_WIDE_P16_QUANTS:
@@ -1915,7 +1916,7 @@ def _run_remote_random_control(
     best_speedup = 0.0
     b_parity_failures = 0
     seen_random: List[KernelGenome] = []
-    max_attempts = max(rc_budget * 4, 24)
+    max_attempts = max(rc_budget * 25, 250)
     max_b_parity_failures = max(rc_budget, 2)
 
     for trial in range(max_attempts):
@@ -1980,43 +1981,7 @@ def _run_remote_random_control(
         valid_evals += 1
         best_speedup = max(best_speedup, float(res.speedup_pct))
 
-    # Fall back to paired A/A null controls ONLY if the feasible random space was smaller than
-    # rc_budget without B-parity failures masking missing random evaluations.
-    if valid_evals < rc_budget:
-        if b_parity_failures > 0:
-            return None
-        base_em = emit_and_compile(
-            base_genome,
-            profile,
-            use_glslc_opt=config.use_glslc_opt,
-            out_dir=out_dir,
-            include_dir=config.include_dir,
-        )
-        if not base_em.spirv_valid:
-            return None
-        while valid_evals < rc_budget:
-            aa = run_remote_abba(
-                base_genome,
-                base_em,
-                base_genome,
-                base_em,
-                config.m,
-                config.n,
-                config.k,
-                host=config.eval_host or REMOTE_HOST,
-                gpu_index=config.eval_gpu_index,
-                max_vram_mib=config.max_vram_mib,
-                warmup=config.warmup,
-                iters=config.iters,
-                rounds=config.rounds,
-                seed=config.seed + 888 + valid_evals,
-                profile=profile,
-            )
-            if not (aa.ok and aa.a_parity_ok and aa.b_parity_ok and aa.ab_parity_ok):
-                return None
-            valid_evals += 1
-            best_speedup = max(best_speedup, float(aa.speedup_pct))
-
+    # Fail closed unless all rc_budget slots were filled by genuine valid random trials (no silent A/A backfill).
     if valid_evals != rc_budget:
         return None
     return RemoteRandomControlResult(

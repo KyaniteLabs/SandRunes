@@ -866,7 +866,10 @@ static void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
 }
 
 static void dequant_row(const std::string& qtype, const uint8_t* row_ptr, int K, std::vector<double>& out) {
-    out.resize(K);
+    if (K <= 0) {
+        throw std::runtime_error("Invalid K <= 0 in dequant_row");
+    }
+    out.resize(size_t(K));
     if (qtype == "f16") {
         const uint16_t* p = reinterpret_cast<const uint16_t*>(row_ptr);
         for (int i = 0; i < K; ++i) out[i] = double(f16_to_f32(p[i]));
