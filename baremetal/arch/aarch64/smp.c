@@ -199,7 +199,7 @@ uint32_t bm_smp_init(const struct bm_boot * b) {
         __asm__ __volatile__("mrs %0, hcr_el2" : "=r"(bsp_hcr));
     }
 
-    /* At EL2 always use SMC (HVC at EL2 traps to self); at EL1 follow FDT method or default HVC */
+    /* At EL2 always use SMC (HVC at EL2 traps to self); at EL1 follow ACPI FADT/FDT method or default HVC */
     const int use_smc = (el == 2ull) || (b->arm64.psci_conduit == BM_PSCI_CONDUIT_SMC);
     const uint64_t entry_phys = (uint64_t)(uintptr_t)bm_arm64_ap_trampoline;
 

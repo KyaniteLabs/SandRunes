@@ -2,9 +2,11 @@
 """Native Bare-Metal CPU ISA Evolve backend for Q4_0, Q8_0, Q4_K, and Q6_K matvec micro-kernels.
 
 Compiles candidate C17 micro-kernels directly against baremetal/core/quant.c and
-baremetal/include/model.h, checks exact numerical parity against the canonical scalar
-reference, measures an empirical A/A noise floor, and evaluates candidates via
-paired ABBA/BAAB wall-clock timing (CLOCK_MONOTONIC_RAW).
+baremetal/include/model.h, checks strict numerical parity against the canonical scalar
+reference (NMSE < 1e-10, max_rel <= 1e-5, and exact max_ab_diff == 0.0 when A and B
+share SIMD width), measures an empirical A/A noise floor, and evaluates candidates via
+paired ABBA/BAAB wall-clock timing (CLOCK_MONOTONIC_RAW) using a single consistent
+paired log-ratio Student-t estimator for both speedup and 95% confidence interval.
 """
 
 from __future__ import annotations
@@ -33,6 +35,40 @@ VALID_ROWS_PER_ITER = (1, 2, 4, 8)
 VALID_K_UNROLL = (1, 2, 4)
 VALID_PREFETCH_DIST = (0, 1, 2, 4)
 VALID_SIMD_WIDTH = (128, 256)
+
+DEFAULT_PARITY_NMSE_LIMIT = 1e-10
+DEFAULT_PARITY_MAX_REL_LIMIT = 1e-5
+
+# Two-sided 95% Student-t critical values t_{0.975, df} for df = 1..30
+_STUDENT_T_975: Dict[int, float] = {
+    1: 12.706205, 2: 4.302653, 3: 3.182446, 4: 2.776445, 5: 2.570582,
+    6: 2.446912, 7: 2.364624, 8: 2.306004, 9: 2.262157, 10: 2.228139,
+    11: 2.200985, 12: 2.178813, 13: 2.160369, 14: 2.144787, 15: 2.131450,
+    16: 2.119905, 17: 2.109816, 18: 2.100922, 19: 2.093024, 20: 2.085963,
+    21: 2.079614, 22: 2.073873, 23: 2.068658, 24: 2.063899, 25: 2.059539,
+    26: 2.055529, 27: 2.051831, 28: 2.048407, 29: 2.045230, 30: 2.042272,
+}
+
+
+def _student_t_975(df: int) -> float:
+    if df < 1:
+        raise ValueError("degrees of freedom must be >= 1")
+    if df in _STUDENT_T_975:
+        return _STUDENT_T_975[df]
+    # Cornish-Fisher expansion accurate to < 1e-5 for df > 30
+    z = 1.959963984540054
+    return z + (z ** 3 + z) / (4.0 * df) + (5.0 * (z ** 5) + 16.0 * (z ** 3) + 3.0 * z) / (96.0 * df * df)
+
+
+def _host_support_sources(isa: str, host_machine: str) -> List[Tuple[Path, List[str]]]:
+    """Return arch-specific bare-metal SIMD object sources needed by quant.c on host_machine."""
+    del isa  # quant.c dispatch symbols depend on the host target architecture
+    mach = host_machine.lower()
+    if mach in ("x86_64", "amd64"):
+        return [(_BM_ROOT / "kernels" / "x86_64" / "avx2.c", ["-mavx2", "-mfma"])]
+    if mach in ("aarch64", "arm64"):
+        return [(_BM_ROOT / "arch" / "aarch64" / "simd_neon.c", [])]
+    return []
 
 QUANT_LAYOUT: Dict[str, Dict[str, Any]] = {
     "q4_0": {
@@ -546,23 +582,68 @@ def _emit_harness_source(a: BaremetalCpuGenome, b: BaremetalCpuGenome) -> str:
     ref_dot = spec["ref_dot"]
     quant_x = spec["quant_x"]
 
-    avx2_prelude = ""
-    if a.isa == "avx2" or b.isa == "avx2":
-        avx2_prelude = """
-__extension__ typedef int32_t v8i32 __attribute__((vector_size(32), aligned(1)));
-__extension__ typedef int16_t v16i16 __attribute__((vector_size(32), aligned(1)));
-__extension__ typedef char v32c __attribute__((vector_size(32), aligned(1)));
-__extension__ typedef int8_t v32i8 __attribute__((vector_size(32), aligned(1)));
-__extension__ typedef uint8_t v32u8 __attribute__((vector_size(32), aligned(1)));
-__extension__ typedef int8_t v16i8 __attribute__((vector_size(16), aligned(1)));
-__extension__ typedef uint8_t v16u8 __attribute__((vector_size(16), aligned(1)));
+    uses_avx2_256 = (a.isa == "avx2" and a.simd_width == 256) or (b.isa == "avx2" and b.simd_width == 256)
+    uses_128 = (not (a.isa == "avx2" and a.simd_width == 256)) or (not (b.isa == "avx2" and b.simd_width == 256))
 
-static inline int32_t ev_hsum_v8i32(v8i32 v) {
-    int32_t arr[8];
-    bm_memcpy(arr, &v, sizeof(arr));
-    return ((arr[0] + arr[1]) + (arr[2] + arr[3])) + ((arr[4] + arr[5]) + (arr[6] + arr[7]));
-}
-"""
+    helper_parts: List[str] = []
+    if uses_128:
+        helper_parts.append(
+            "__extension__ typedef int16_t v8i16 __attribute__((vector_size(16), aligned(1)));\n"
+            "__extension__ typedef int8_t v8i8 __attribute__((vector_size(8), aligned(1)));\n"
+            "__extension__ typedef uint8_t v8u8 __attribute__((vector_size(8), aligned(1)));\n"
+        )
+        if a.quant_type in ("q4_0", "q8_0", "q6_K"):
+            helper_parts.append(
+                "static inline int32_t ev_dot8_i8(v8i8 a, v8i8 b) {\n"
+                "    v8i16 va = __builtin_convertvector(a, v8i16);\n"
+                "    v8i16 vb = __builtin_convertvector(b, v8i16);\n"
+                "    v8i16 prod = va * vb;\n"
+                "    int16_t tmp[8];\n"
+                "    bm_memcpy(tmp, &prod, sizeof(tmp));\n"
+                "    return (int32_t)tmp[0] + (int32_t)tmp[1] + (int32_t)tmp[2] + (int32_t)tmp[3]\n"
+                "         + (int32_t)tmp[4] + (int32_t)tmp[5] + (int32_t)tmp[6] + (int32_t)tmp[7];\n"
+                "}\n"
+            )
+        if a.quant_type == "q4_K":
+            helper_parts.append(
+                "static inline int32_t ev_dot8_u8_i8(v8u8 a, v8i8 b) {\n"
+                "    v8i16 va = __builtin_convertvector(a, v8i16);\n"
+                "    v8i16 vb = __builtin_convertvector(b, v8i16);\n"
+                "    v8i16 prod = va * vb;\n"
+                "    int16_t tmp[8];\n"
+                "    bm_memcpy(tmp, &prod, sizeof(tmp));\n"
+                "    return (int32_t)tmp[0] + (int32_t)tmp[1] + (int32_t)tmp[2] + (int32_t)tmp[3]\n"
+                "         + (int32_t)tmp[4] + (int32_t)tmp[5] + (int32_t)tmp[6] + (int32_t)tmp[7];\n"
+                "}\n"
+            )
+    if a.quant_type == "q4_K":
+        helper_parts.append(
+            "static inline void ev_get_scale_min_k4(uint32_t j, const uint8_t q[BM_K_SCALE_SIZE], uint8_t * out_d, uint8_t * out_m) {\n"
+            "    if (j < 4u) {\n"
+            "        *out_d = (uint8_t)(q[j] & 63u);\n"
+            "        *out_m = (uint8_t)(q[j + 4u] & 63u);\n"
+            "    } else {\n"
+            "        *out_d = (uint8_t)((q[j + 4u] & 0x0Fu) | ((q[j - 4u] >> 6) << 4));\n"
+            "        *out_m = (uint8_t)((q[j + 4u] >> 4) | ((q[j] >> 6) << 4));\n"
+            "    }\n"
+            "}\n"
+        )
+    if uses_avx2_256:
+        helper_parts.append(
+            "__extension__ typedef int32_t v8i32 __attribute__((vector_size(32), aligned(1)));\n"
+            "__extension__ typedef int16_t v16i16 __attribute__((vector_size(32), aligned(1)));\n"
+            "__extension__ typedef char v32c __attribute__((vector_size(32), aligned(1)));\n"
+            "__extension__ typedef int8_t v32i8 __attribute__((vector_size(32), aligned(1)));\n"
+            "__extension__ typedef uint8_t v32u8 __attribute__((vector_size(32), aligned(1)));\n"
+            "__extension__ typedef int8_t v16i8 __attribute__((vector_size(16), aligned(1)));\n"
+            "__extension__ typedef uint8_t v16u8 __attribute__((vector_size(16), aligned(1)));\n"
+            "static inline int32_t ev_hsum_v8i32(v8i32 v) {\n"
+            "    int32_t arr[8];\n"
+            "    bm_memcpy(arr, &v, sizeof(arr));\n"
+            "    return ((arr[0] + arr[1]) + (arr[2] + arr[3])) + ((arr[4] + arr[5]) + (arr[6] + arr[7]));\n"
+            "}\n"
+        )
+    helpers_src = "\n".join(helper_parts)
 
     init_weights = ""
     if a.quant_type == "q4_0":
@@ -646,40 +727,7 @@ static inline int32_t ev_hsum_v8i32(v8i32 v) {
 #include <stdlib.h>
 #include <time.h>
 
-__extension__ typedef int16_t v8i16 __attribute__((vector_size(16), aligned(1)));
-__extension__ typedef int8_t v8i8 __attribute__((vector_size(8), aligned(1)));
-__extension__ typedef uint8_t v8u8 __attribute__((vector_size(8), aligned(1)));
-
-static inline int32_t ev_dot8_i8(v8i8 a, v8i8 b) {{
-    v8i16 va = __builtin_convertvector(a, v8i16);
-    v8i16 vb = __builtin_convertvector(b, v8i16);
-    v8i16 prod = va * vb;
-    int16_t tmp[8];
-    bm_memcpy(tmp, &prod, sizeof(tmp));
-    return (int32_t)tmp[0] + (int32_t)tmp[1] + (int32_t)tmp[2] + (int32_t)tmp[3]
-         + (int32_t)tmp[4] + (int32_t)tmp[5] + (int32_t)tmp[6] + (int32_t)tmp[7];
-}}
-
-static inline int32_t ev_dot8_u8_i8(v8u8 a, v8i8 b) {{
-    v8i16 va = __builtin_convertvector(a, v8i16);
-    v8i16 vb = __builtin_convertvector(b, v8i16);
-    v8i16 prod = va * vb;
-    int16_t tmp[8];
-    bm_memcpy(tmp, &prod, sizeof(tmp));
-    return (int32_t)tmp[0] + (int32_t)tmp[1] + (int32_t)tmp[2] + (int32_t)tmp[3]
-         + (int32_t)tmp[4] + (int32_t)tmp[5] + (int32_t)tmp[6] + (int32_t)tmp[7];
-}}
-
-static inline void ev_get_scale_min_k4(uint32_t j, const uint8_t q[BM_K_SCALE_SIZE], uint8_t * out_d, uint8_t * out_m) {{
-    if (j < 4u) {{
-        *out_d = (uint8_t)(q[j] & 63u);
-        *out_m = (uint8_t)(q[j + 4u] & 63u);
-    }} else {{
-        *out_d = (uint8_t)((q[j + 4u] & 0x0Fu) | ((q[j - 4u] >> 6) << 4));
-        *out_m = (uint8_t)((q[j + 4u] >> 4) | ((q[j] >> 6) << 4));
-    }}
-}}
-{avx2_prelude}
+{helpers_src}
 {ka}
 {kb}
 
@@ -705,8 +753,8 @@ static double bench_one(matvec_fn fn, const void * w, const void * xq, float * y
     return (t1 - t0) / (double)iters;
 }}
 
-static void compute_err(const float * got, const float * ref, uint32_t m, double * out_nmse, double * out_max_abs, int * out_nan) {{
-    double num = 0.0, den = 0.0, ma = 0.0;
+static void compute_err(const float * got, const float * ref, uint32_t m, double * out_nmse, double * out_max_abs, double * out_max_rel, int * out_nan) {{
+    double num = 0.0, den = 0.0, ma = 0.0, mr = 0.0;
     int bad = 0;
     for (uint32_t i = 0u; i < m; ++i) {{
         if (!isfinite(got[i]) || !isfinite(ref[i])) {{
@@ -714,12 +762,18 @@ static void compute_err(const float * got, const float * ref, uint32_t m, double
             continue;
         }}
         double d = (double)got[i] - (double)ref[i];
+        double ad = fabs(d);
+        double scale = fabs((double)ref[i]);
+        if (scale < 1.0) scale = 1.0;
+        double rel = ad / scale;
         num += d * d;
         den += (double)ref[i] * (double)ref[i];
-        if (fabs(d) > ma) ma = fabs(d);
+        if (ad > ma) ma = ad;
+        if (rel > mr) mr = rel;
     }}
     *out_nmse = (den > 0.0) ? (num / den) : num;
     *out_max_abs = ma;
+    *out_max_rel = mr;
     *out_nan = bad;
 }}
 
@@ -765,15 +819,19 @@ int main(int argc, char ** argv) {{
     kernel_a(w_buf, x_q, y_a, m, k);
     kernel_b(w_buf, x_q, y_b, m, k);
 
-    double a_nmse = 0.0, a_ma = 0.0, b_nmse = 0.0, b_ma = 0.0;
+    double a_nmse = 0.0, a_ma = 0.0, a_mr = 0.0, b_nmse = 0.0, b_ma = 0.0, b_mr = 0.0;
     int a_nan = 0, b_nan = 0;
-    compute_err(y_a, y_ref, m, &a_nmse, &a_ma, &a_nan);
-    compute_err(y_b, y_ref, m, &b_nmse, &b_ma, &b_nan);
+    compute_err(y_a, y_ref, m, &a_nmse, &a_ma, &a_mr, &a_nan);
+    compute_err(y_b, y_ref, m, &b_nmse, &b_ma, &b_mr, &b_nan);
 
-    double max_ab = 0.0;
+    double max_ab = 0.0, max_ab_rel = 0.0;
     for (uint32_t r = 0u; r < m; ++r) {{
-        double d = fabs((double)y_a[r] - (double)y_b[r]);
-        if (d > max_ab) max_ab = d;
+        double ad = fabs((double)y_a[r] - (double)y_b[r]);
+        double scale = fabs((double)y_a[r]);
+        if (scale < 1.0) scale = 1.0;
+        double rel = ad / scale;
+        if (ad > max_ab) max_ab = ad;
+        if (rel > max_ab_rel) max_ab_rel = rel;
     }}
 
     /* Warmup */
@@ -803,8 +861,9 @@ int main(int argc, char ** argv) {{
     }}
 
     printf("{{\\"a_nmse\\":%.12e,\\"b_nmse\\":%.12e,\\"a_max_abs\\":%.12e,\\"b_max_abs\\":%.12e,"
+           "\\"a_max_rel\\":%.12e,\\"b_max_rel\\":%.12e,\\"max_ab_rel\\":%.12e,"
            "\\"a_nan\\":%d,\\"b_nan\\":%d,\\"max_ab_diff\\":%.12e,\\"a_samples_us\\":[",
-           a_nmse, b_nmse, a_ma, b_ma, a_nan, b_nan, max_ab);
+           a_nmse, b_nmse, a_ma, b_ma, a_mr, b_mr, max_ab_rel, a_nan, b_nan, max_ab);
     for (uint32_t i = 0u; i < rounds * 2u; ++i) {{
         if (i > 0u) printf(",");
         printf("%.6f", sa[i]);
@@ -824,24 +883,29 @@ int main(int argc, char ** argv) {{
 
 
 def _paired_ci95_pct(a_samples: Sequence[float], b_samples: Sequence[float]) -> Tuple[float, float, float]:
-    """Compute paired speedup % and 95% CI from paired ABBA/BAAB samples."""
-    if len(a_samples) != len(b_samples) or len(a_samples) < 2:
-        raise ValueError("Paired samples must have equal length >= 2")
-    a_med = statistics.median(a_samples)
-    b_med = statistics.median(b_samples)
-    if b_med <= 0.0 or a_med <= 0.0:
-        raise ValueError("Timing samples must be strictly positive")
-    speedup_pct = ((a_med / b_med) - 1.0) * 100.0
+    """Compute paired geometric-mean speedup % and two-sided Student-t 95% CI from ABBA/BAAB samples.
 
-    # Pair-level speedups (each sample pair i corresponds to same round half)
-    ratios = [((av / bv) - 1.0) * 100.0 for av, bv in zip(a_samples, b_samples)]
-    mean_r = statistics.fmean(ratios)
-    if len(ratios) >= 2:
-        sd = statistics.stdev(ratios)
-        half = 1.96 * sd / math.sqrt(len(ratios))
-    else:
-        half = 0.0
-    return speedup_pct, mean_r - half, mean_r + half
+    Uses one consistent paired log-ratio estimator d_i = log(a_i / b_i) for both the point
+    estimate and CI bounds, guaranteeing ci95_low_pct <= speedup_pct <= ci95_high_pct.
+    """
+    n = len(a_samples)
+    if n != len(b_samples) or n < 2:
+        raise ValueError("Paired samples must have equal length >= 2")
+    log_ratios: List[float] = []
+    for av, bv in zip(a_samples, b_samples):
+        if av <= 0.0 or bv <= 0.0 or not math.isfinite(av) or not math.isfinite(bv):
+            raise ValueError("Timing samples must be finite and strictly positive")
+        log_ratios.append(math.log(av / bv))
+
+    mean_d = statistics.fmean(log_ratios)
+    sd_d = statistics.stdev(log_ratios)
+    t_crit = _student_t_975(n - 1)
+    half = t_crit * sd_d / math.sqrt(float(n))
+
+    speedup_pct = (math.exp(mean_d) - 1.0) * 100.0
+    ci_lo_pct = (math.exp(mean_d - half) - 1.0) * 100.0
+    ci_hi_pct = (math.exp(mean_d + half) - 1.0) * 100.0
+    return speedup_pct, ci_lo_pct, ci_hi_pct
 
 
 def evaluate_abba_pair(
@@ -853,7 +917,8 @@ def evaluate_abba_pair(
     rounds: int = 6,
     iters_per_sample: int = 10,
     cc: Optional[str] = None,
-    nmse_limit: float = 1e-8,
+    nmse_limit: float = DEFAULT_PARITY_NMSE_LIMIT,
+    max_rel_limit: float = DEFAULT_PARITY_MAX_REL_LIMIT,
 ) -> CpuAbbaResult:
     """Compile and execute a live paired ABBA/BAAB comparison against baremetal/core/quant.c."""
     if a.quant_type != b.quant_type:
@@ -869,6 +934,7 @@ def evaluate_abba_pair(
 
     compiler = cc if cc is not None else detect_compiler()
     harness_src = _emit_harness_source(a, b)
+    host_mach = platform.machine().lower()
 
     with tempfile.TemporaryDirectory(prefix="bm_cpu_evolve_") as td:
         tdir = Path(td)
@@ -876,42 +942,31 @@ def evaluate_abba_pair(
         bin_path = tdir / "eval_bin"
         src_path.write_text(harness_src, encoding="utf-8")
 
-        extra_flags: List[str] = []
+        harness_flags: List[str] = []
+        core_flags: List[str] = []
         if a.isa == "avx2":
-            extra_flags.extend(["-mavx2", "-mfma"])
-        elif a.isa == "scalar":
-            mach = platform.machine().lower()
-            if mach in ("x86_64", "amd64"):
-                extra_flags.append("-mno-avx")
+            harness_flags.extend(["-mavx2", "-mfma"])
+            core_flags.extend(["-mavx2", "-mfma"])
+        elif a.isa == "scalar" and host_mach in ("x86_64", "amd64"):
+            harness_flags.append("-mno-avx")
+            core_flags.append("-mno-avx")
 
-        srcs = [
-            str(src_path),
-            str(_BM_ROOT / "core" / "quant.c"),
-            str(_BM_ROOT / "core" / "mem.c"),
+        compile_plan: List[Tuple[Path, List[str]]] = [
+            (src_path, harness_flags),
+            (_BM_ROOT / "core" / "quant.c", core_flags),
+            (_BM_ROOT / "core" / "mem.c", core_flags),
         ]
-        if a.isa == "avx2" or platform.machine().lower() in ("x86_64", "amd64"):
-            avx2_c = _BM_ROOT / "kernels" / "x86_64" / "avx2.c"
-            # Compile quant.c/mem.c with base flags and avx2.c with -mavx2 -mfma if needed
-            if a.isa == "avx2":
-                srcs.append(str(avx2_c))
-        elif a.isa == "neon":
-            srcs.append(str(_BM_ROOT / "arch" / "aarch64" / "simd_neon.c"))
+        compile_plan.extend(_host_support_sources(a.isa, host_mach))
 
-        # Compile objects cleanly
         objs: List[str] = []
         base_cflags = [
             "-std=c17", "-O3", "-Wall", "-Wextra", "-Werror",
             f"-I{_BM_ROOT / 'include'}",
         ]
-        for idx, s in enumerate(srcs):
+        for idx, (src_file, s_flags) in enumerate(compile_plan):
             obj = tdir / f"o{idx}.o"
-            s_flags = list(extra_flags)
-            if Path(s).name == "avx2.c":
-                s_flags = ["-mavx2", "-mfma"]
-            elif Path(s).name in ("quant.c", "mem.c") and a.isa == "scalar" and platform.machine().lower() in ("x86_64", "amd64"):
-                s_flags = ["-mno-avx"]
             c_res = subprocess.run(
-                [compiler, *base_cflags, *s_flags, "-c", s, "-o", str(obj)],
+                [compiler, *base_cflags, *s_flags, "-c", str(src_file), "-o", str(obj)],
                 text=True,
                 capture_output=True,
             )
@@ -924,30 +979,9 @@ def evaluate_abba_pair(
                     a_median_us=0.0, b_median_us=0.0, a_gflops=0.0, b_gflops=0.0,
                     a_gbps=0.0, b_gbps=0.0, speedup_pct=0.0, ci95_low_pct=0.0, ci95_high_pct=0.0,
                     rounds=rounds, iters_per_sample=iters_per_sample, baab_alternation=True,
-                    error=f"compile failed ({Path(s).name}): {c_res.stderr.strip()}",
+                    error=f"compile failed ({src_file.name}): {c_res.stderr.strip()}",
                 )
             objs.append(str(obj))
-
-        # On x86_64 scalar builds quant.c still references bm_dot_*_avx2 unless avx2.c is linked
-        if platform.machine().lower() in ("x86_64", "amd64") and a.isa != "avx2":
-            avx_obj = tdir / "avx2_link.o"
-            c_res = subprocess.run(
-                [compiler, *base_cflags, "-mavx2", "-mfma", "-c", str(_BM_ROOT / "kernels" / "x86_64" / "avx2.c"), "-o", str(avx_obj)],
-                text=True,
-                capture_output=True,
-            )
-            if c_res.returncode != 0:
-                return CpuAbbaResult(
-                    ok=False, quant_type=a.quant_type, isa=a.isa, m=m, k=k,
-                    a_id=a.genome_id(), b_id=b.genome_id(),
-                    a_parity_ok=False, b_parity_ok=False, ab_parity_ok=False,
-                    a_nmse=1.0, b_nmse=1.0, a_max_abs=1.0, b_max_abs=1.0, max_ab_diff=1.0,
-                    a_median_us=0.0, b_median_us=0.0, a_gflops=0.0, b_gflops=0.0,
-                    a_gbps=0.0, b_gbps=0.0, speedup_pct=0.0, ci95_low_pct=0.0, ci95_high_pct=0.0,
-                    rounds=rounds, iters_per_sample=iters_per_sample, baab_alternation=True,
-                    error=f"compile failed (avx2.c): {c_res.stderr.strip()}",
-                )
-            objs.append(str(avx_obj))
 
         l_res = subprocess.run(
             [compiler, *objs, "-lm", "-o", str(bin_path)],
@@ -995,13 +1029,27 @@ def evaluate_abba_pair(
     b_nmse = float(payload["b_nmse"])
     a_ma = float(payload["a_max_abs"])
     b_ma = float(payload["b_max_abs"])
+    a_mr = float(payload["a_max_rel"])
+    b_mr = float(payload["b_max_rel"])
     max_ab = float(payload["max_ab_diff"])
+    max_ab_rel = float(payload["max_ab_rel"])
     a_nan = int(payload["a_nan"])
     b_nan = int(payload["b_nan"])
 
-    a_parity = (a_nan == 0 and math.isfinite(a_nmse) and a_nmse < nmse_limit)
-    b_parity = (b_nan == 0 and math.isfinite(b_nmse) and b_nmse < nmse_limit)
-    ab_parity = (a_parity and b_parity and math.isfinite(max_ab) and max_ab < 1e-3)
+    a_parity = (
+        a_nan == 0
+        and math.isfinite(a_nmse) and a_nmse < nmse_limit
+        and math.isfinite(a_mr) and a_mr <= max_rel_limit
+    )
+    b_parity = (
+        b_nan == 0
+        and math.isfinite(b_nmse) and b_nmse < nmse_limit
+        and math.isfinite(b_mr) and b_mr <= max_rel_limit
+    )
+    if a.simd_width == b.simd_width:
+        ab_parity = (a_parity and b_parity and math.isfinite(max_ab) and max_ab == 0.0)
+    else:
+        ab_parity = (a_parity and b_parity and math.isfinite(max_ab_rel) and max_ab_rel <= max_rel_limit)
 
     flops = 2.0 * float(m) * float(k)
     weight_bytes = float(m) * float(k // blk_k) * float(spec["block_bytes"])
@@ -1076,6 +1124,74 @@ def measure_aa_noise_floor(
     }
 
 
+def generate_candidate_pool(
+    quant_type: str,
+    *,
+    isa: str,
+    budget: int,
+    seed: int = 42,
+) -> List[BaremetalCpuGenome]:
+    """Generate up to budget unique non-baseline genomes across the full ISA search space."""
+    if quant_type not in VALID_QUANTS:
+        raise ValueError(f"Unsupported quant_type {quant_type!r}")
+    if isa not in VALID_ISAS:
+        raise ValueError(f"Unsupported isa {isa!r}")
+    if budget < 1:
+        raise ValueError("budget must be >= 1")
+
+    base = baseline_cpu_genome(quant_type, isa=isa)
+    width_choices = VALID_SIMD_WIDTH if isa == "avx2" else (128,)
+    max_space = (
+        len(VALID_ROWS_PER_ITER)
+        * len(VALID_K_UNROLL)
+        * len(VALID_PREFETCH_DIST)
+        * len(width_choices)
+    )
+    target = min(budget, max_space - 1)
+
+    rng = random.Random(seed)
+    candidates: List[BaremetalCpuGenome] = [
+        g for g in seed_cpu_genomes(quant_type, isa=isa) if g.genome_id() != base.genome_id()
+    ]
+    seen: set[str] = {base.genome_id()} | {g.genome_id() for g in candidates}
+
+    attempts = 0
+    max_attempts = max(target * 32, max_space * 4)
+    while len(candidates) < target and len(seen) < max_space and attempts < max_attempts:
+        attempts += 1
+        parent = rng.choice(candidates) if candidates else base
+        child = parent.mutate(rng)
+        cid = child.genome_id()
+        if cid not in seen:
+            seen.add(cid)
+            candidates.append(child)
+
+    if len(candidates) < target and len(seen) < max_space:
+        remaining: List[BaremetalCpuGenome] = []
+        for rows in VALID_ROWS_PER_ITER:
+            for ku in VALID_K_UNROLL:
+                for pf in VALID_PREFETCH_DIST:
+                    for sw in width_choices:
+                        cand = BaremetalCpuGenome(
+                            quant_type=quant_type,
+                            isa=isa,
+                            rows_per_iter=rows,
+                            k_unroll=ku,
+                            prefetch_dist=pf,
+                            simd_width=sw,
+                        )
+                        if cand.genome_id() not in seen:
+                            remaining.append(cand)
+        rng.shuffle(remaining)
+        for cand in remaining:
+            if len(candidates) >= target:
+                break
+            seen.add(cand.genome_id())
+            candidates.append(cand)
+
+    return candidates[:target]
+
+
 def search_baremetal_cpu_kernels(
     quant_type: str,
     *,
@@ -1098,21 +1214,7 @@ def search_baremetal_cpu_kernels(
     aa_cal = measure_aa_noise_floor(base, m=m, k=k, rounds=rounds, iters_per_sample=iters_per_sample, cc=cc)
     noise_floor = float(aa_cal["noise_floor_pct"])
 
-    rng = random.Random(seed)
-    candidates: List[BaremetalCpuGenome] = [g for g in seed_cpu_genomes(quant_type, isa=base.isa) if g.genome_id() != base.genome_id()]
-    seen: set[str] = {base.genome_id()} | {g.genome_id() for g in candidates}
-
-    while len(candidates) < budget:
-        parent = rng.choice(candidates) if candidates else base
-        child = parent.mutate(rng)
-        cid = child.genome_id()
-        if cid not in seen:
-            seen.add(cid)
-            candidates.append(child)
-        elif len(seen) >= len(VALID_ROWS_PER_ITER) * len(VALID_K_UNROLL) * len(VALID_PREFETCH_DIST):
-            break
-
-    candidates = candidates[:budget]
+    candidates = generate_candidate_pool(quant_type, isa=base.isa, budget=budget, seed=seed)
     evaluations: List[Dict[str, Any]] = []
     best_genome = base
     best_speedup = 0.0

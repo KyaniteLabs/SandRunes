@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern int bm_paging_test_is_uc_rw_nx(uint64_t cr3_phys, uint64_t addr, uint32_t uc_idx);
+
 static uint32_t rd_u32_le(const uint8_t * p) {
     uint32_t v = 0;
     memcpy(&v, p, 4);
@@ -503,6 +505,284 @@ static int test_acpi_mcfg_and_pci_bars(void) {
     if (bm_pci_classify_gpu(0x10DEu, 0x1F08u, 0x03u, 0x00u) != BM_GPU_NVIDIA) return 0;
     if (bm_pci_classify_gpu(0x1234u, 0x1111u, 0x03u, 0x00u) != BM_GPU_NONE) return 0;
     if (bm_pci_classify_gpu(0x1002u, 0x163Fu, 0x04u, 0x03u) != BM_GPU_NONE) return 0;
+
+    /* P1-3: Nonzero MCFG start_bus = 0x40 uses bus-0-relative ECAM base + (bus << 20) */
+    {
+        uint8_t mcfg_nz[60];
+        memset(mcfg_nz, 0, sizeof(mcfg_nz));
+        memcpy(mcfg_nz + 0, "MCFG", 4);
+        uint32_t nlen = 60u;
+        memcpy(mcfg_nz + 4, &nlen, 4);
+        uint64_t nz_base = 0xE0000000ull;
+        uint16_t nz_seg = 0u;
+        memcpy(mcfg_nz + 44, &nz_base, 8);
+        memcpy(mcfg_nz + 52, &nz_seg, 2);
+        mcfg_nz[54] = 0x40u; /* start_bus */
+        mcfg_nz[55] = 0x4Fu; /* end_bus */
+        fix_acpi_checksum(mcfg_nz, nlen);
+
+        struct bm_mcfg_info nz_info;
+        if (bm_acpi_parse_mcfg(mcfg_nz, nlen, &nz_info) != BM_OK ||
+            nz_info.entries[0].start_bus != 0x40u || nz_info.entries[0].end_bus != 0x4Fu) {
+            fprintf(stderr, "FAIL: P1-3 nonzero start_bus MCFG parse\n");
+            return 0;
+        }
+        uint64_t ws = 0ull, we = 0ull;
+        uint8_t mapped_end = 0u;
+        if (!bm_pci_ecam_window(&nz_info.entries[0], BM_PCI_ECAM_MAX_BUS, (1ull << 36), &ws, &we, &mapped_end) ||
+            ws != (nz_base + 0x04000000ull) || we != (nz_base + 0x05000000ull) || mapped_end != 0x4Fu) {
+            fprintf(stderr, "FAIL: P1-3 ECAM window start=0x%llx end=0x%llx end_bus=0x%x\n",
+                    (unsigned long long)ws, (unsigned long long)we, mapped_end);
+            return 0;
+        }
+        uint64_t phys_b40 = bm_pci_ecam_phys(&nz_info.entries[0], 0x40u, 0u, 0u, 0u);
+        if (phys_b40 != (nz_base + 0x04000000ull)) {
+            fprintf(stderr, "FAIL: P1-3 ECAM phys for bus 0x40 got 0x%llx\n", (unsigned long long)phys_b40);
+            return 0;
+        }
+        /* Reject window exceeding max_phys */
+        if (bm_pci_ecam_window(&nz_info.entries[0], BM_PCI_ECAM_MAX_BUS, nz_base + 0x04500000ull, &ws, &we, &mapped_end)) {
+            fprintf(stderr, "FAIL: P1-3 ECAM window exceeding max_phys accepted\n");
+            return 0;
+        }
+    }
+
+    /* P1-2: Whole-function GOP framebuffer detection across ALL 6 BARs */
+    {
+        uint64_t bars_gop[6] = { 0x80000000ull, 0ull, 0ull, 0ull, 0ull, 0x90000000ull };
+        uint8_t  is_io[6]    = { 0u, 0u, 0u, 0u, 0u, 0u };
+        if (!bm_pci_func_owns_gop(bars_gop, is_io, 0x80000000ull, 1280ull * 800ull * 4ull)) {
+            fprintf(stderr, "FAIL: P1-2 GOP on BAR0 not detected\n");
+            return 0;
+        }
+        if (!bm_pci_func_owns_gop(bars_gop, is_io, 0x80100000ull, 4096ull)) {
+            fprintf(stderr, "FAIL: P1-2 GOP inside BAR0 aperture not detected\n");
+            return 0;
+        }
+        uint64_t bars_other[6] = { 0xA0000000ull, 0ull, 0ull, 0ull, 0ull, 0xB0000000ull };
+        if (bm_pci_func_owns_gop(bars_other, is_io, 0x80000000ull, 1280ull * 800ull * 4ull)) {
+            fprintf(stderr, "FAIL: P1-2 unrelated BAR falsely flagged as GOP\n");
+            return 0;
+        }
+        uint8_t io_only[6] = { 1u, 0u, 0u, 0u, 0u, 0u };
+        if (bm_pci_func_owns_gop(bars_gop, io_only, 0x80000000ull, 4096ull)) {
+            fprintf(stderr, "FAIL: P1-2 I/O BAR falsely flagged as GOP\n");
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+static int test_pci_ecam_gop_and_paging_uc(void) {
+    /* 1. P1-4: bm_pci_scan_ecam rejects mcfg_found=1 with ecam_mapped=0 without touching memory */
+    {
+        struct bm_boot b;
+        memset(&b, 0, sizeof(b));
+        b.mcfg.mcfg_found = 1u;
+        b.mcfg.ecam_mapped = 0u;
+        b.mcfg.n_entries = 1u;
+        b.mcfg.entries[0].base_addr = 0xDEAD00000000ull; /* unmapped sentinel */
+        b.mcfg.entries[0].start_bus = 0u;
+        b.mcfg.entries[0].end_bus = 0u;
+
+        struct bm_pci_scan_result scan;
+        if (bm_pci_scan_ecam(&b, &scan) != BM_ERR_PCI || scan.scan_ok != 0u) {
+            fprintf(stderr, "FAIL: P1-4 unmapped ECAM not rejected\n");
+            return 0;
+        }
+    }
+
+    /* 2. P1-2 & P2-5 & P2-11: Real in-memory ECAM scan on active-GOP GPU & non-GOP GPU fallback */
+    uint8_t * ecam_bus = (uint8_t *)aligned_alloc(1u << 20, 1u << 20);
+    if (!ecam_bus) {
+        fprintf(stderr, "FAIL: aligned_alloc(1 MiB) failed\n");
+        return 0;
+    }
+    memset(ecam_bus, 0xFF, 1u << 20);
+
+    /* Place an active-GOP AMD Van Gogh GPU at bus=0x40, dev=1, fn=0 (tests P1-3 live ECAM too!) */
+    uint8_t * dev1 = ecam_bus + ((size_t)1u << 15);
+    memset(dev1, 0, 256u);
+    uint32_t id_vg = ((uint32_t)BM_PCI_DEV_VANGOGH << 16) | (uint32_t)BM_PCI_VENDOR_AMD;
+    uint32_t cmd_init = 0x0003u; /* IO + MEM enabled, Bus Master OFF */
+    uint32_t cls_vga = (0x03u << 24) | (0x00u << 16);
+    uint32_t bar0_gop = 0x8000000Cu; /* 64-bit prefetchable VRAM BAR0 holding GOP */
+    uint32_t bar1_hi = 0x00000000u;
+    uint32_t bar5_mmio = 0x90000000u; /* 32-bit MMIO BAR5 on the SAME display function */
+    memcpy(dev1 + 0x00u, &id_vg, 4);
+    memcpy(dev1 + 0x04u, &cmd_init, 4);
+    memcpy(dev1 + 0x08u, &cls_vga, 4);
+    memcpy(dev1 + 0x10u, &bar0_gop, 4);
+    memcpy(dev1 + 0x14u, &bar1_hi, 4);
+    memcpy(dev1 + 0x24u, &bar5_mmio, 4);
+
+    struct bm_boot b;
+    memset(&b, 0, sizeof(b));
+    b.mcfg.mcfg_found = 1u;
+    b.mcfg.ecam_mapped = 1u;
+    b.mcfg.ecam_mapped_start_bus = 0x40u;
+    b.mcfg.ecam_mapped_end_bus = 0x40u;
+    b.mcfg.n_entries = 1u;
+    b.mcfg.entries[0].base_addr = (uint64_t)(uintptr_t)ecam_bus - (0x40ull << 20);
+    b.mcfg.entries[0].start_bus = 0x40u;
+    b.mcfg.entries[0].end_bus = 0x40u;
+    b.gop.fb_phys = 0x80000000ull;
+    b.gop.fb_size = 1280ull * 800ull * 4ull;
+
+    struct bm_pci_scan_result scan;
+    if (bm_pci_scan_ecam(&b, &scan) != BM_OK || !scan.scan_ok || scan.n_devices != 1u || scan.n_gpus != 1u) {
+        fprintf(stderr, "FAIL: P1-2/P1-3 live ECAM scan failed n_dev=%u n_gpu=%u\n", scan.n_devices, scan.n_gpus);
+        free(ecam_bus);
+        return 0;
+    }
+    /* Active GOP function MUST NOT have had BAR5 destructively sized or Command mutated */
+    uint32_t cmd_after = 0u, bar5_after = 0u;
+    memcpy(&cmd_after, dev1 + 0x04u, 4);
+    memcpy(&bar5_after, dev1 + 0x24u, 4);
+    if (cmd_after != cmd_init || bar5_after != bar5_mmio ||
+        scan.devices[0].bars[5].base != 0x90000000ull || scan.devices[0].bars[5].size != 0ull) {
+        fprintf(stderr, "FAIL: P1-2 active GOP function mutated cmd=0x%x bar5=0x%x size=%llu\n",
+                cmd_after, bar5_after, (unsigned long long)scan.devices[0].bars[5].size);
+        free(ecam_bus);
+        return 0;
+    }
+
+    /* P2-5 & P2-11: bm_gpu_probe_and_init must check FW BEFORE touching PCI Command Bus Master
+     * and preserve distinct FW failure reasons in fallback_reason */
+    uint8_t arena_mem[4096];
+    const uint32_t statuses[] = { BM_FW_MISSING, BM_FW_EMPTY, BM_FW_OVERSIZE, BM_FW_OOM, BM_FW_IO_ERR };
+    const char * expected_reasons[] = { "no_fw", "fw_empty", "fw_oversize", "fw_oom", "fw_io_err" };
+    for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); ++i) {
+        b.gpu_fw_present = 0u;
+        b.gpu_fw_status = statuses[i];
+        struct bm_arena arena = { arena_mem, sizeof(arena_mem), 0u };
+        struct bm_gpu_state gs;
+        (void)bm_gpu_probe_and_init(&b, &arena, &gs);
+        memcpy(&cmd_after, dev1 + 0x04u, 4);
+        if (gs.gpu_ready != 0u || (cmd_after & 0x0004u) != 0u ||
+            !gs.fallback_reason || strcmp(gs.fallback_reason, expected_reasons[i]) != 0) {
+            fprintf(stderr, "FAIL: P2-5/P2-11 fw_status=%u got reason=%s cmd=0x%x\n",
+                    statuses[i], gs.fallback_reason ? gs.fallback_reason : "(null)", cmd_after);
+            free(ecam_bus);
+            return 0;
+        }
+    }
+    /* Tampered firmware blob also must NOT enable PCI bus mastering */
+    uint8_t bad_fw[BM_GPU_FW_HDR_SIZE + 16u];
+    memset(bad_fw, 0xAA, sizeof(bad_fw));
+    b.gpu_fw_present = 1u;
+    b.gpu_fw_status = BM_FW_LOADED;
+    b.gpu_fw_phys = (uint64_t)(uintptr_t)bad_fw;
+    b.gpu_fw_size = sizeof(bad_fw);
+    bm_sha256(bad_fw, sizeof(bad_fw), b.gpu_fw_sha256);
+    {
+        struct bm_arena arena = { arena_mem, sizeof(arena_mem), 0u };
+        struct bm_gpu_state gs;
+        (void)bm_gpu_probe_and_init(&b, &arena, &gs);
+        memcpy(&cmd_after, dev1 + 0x04u, 4);
+        if (gs.gpu_ready != 0u || (cmd_after & 0x0004u) != 0u ||
+            !gs.fallback_reason || strcmp(gs.fallback_reason, "fw_invalid") != 0) {
+            fprintf(stderr, "FAIL: P2-5 tampered FW enabled busmaster or wrong reason=%s cmd=0x%x\n",
+                    gs.fallback_reason ? gs.fallback_reason : "(null)", cmd_after);
+            free(ecam_bus);
+            return 0;
+        }
+    }
+    free(ecam_bus);
+
+    /* 3. P2-6 & P2-7: Real bm_paging_map_mmio_uc sparse-4K, 2M-leaf split, WB/GOP rejection & monotonic pt_pages_used */
+    const size_t pt_pages = 32u;
+    uint8_t * pt_pool = (uint8_t *)aligned_alloc(BM_PAGE_SIZE, pt_pages * BM_PAGE_SIZE);
+    if (!pt_pool) {
+        fprintf(stderr, "FAIL: aligned_alloc(pt_pool) failed\n");
+        return 0;
+    }
+    memset(pt_pool, 0, pt_pages * BM_PAGE_SIZE);
+
+    EFI_MEMORY_DESCRIPTOR wb_desc;
+    memset(&wb_desc, 0, sizeof(wb_desc));
+    wb_desc.Type = EfiConventionalMemory;
+    wb_desc.PhysicalStart = 0x10000000ull;
+    wb_desc.NumberOfPages = 64ull; /* 256 KiB WB RAM */
+
+    struct bm_boot pb;
+    memset(&pb, 0, sizeof(pb));
+    pb.map_ok = 1u;
+    pb.pat_uc_idx = 3u;
+    pb.pt_phys = (uint64_t)(uintptr_t)pt_pool;
+    pb.pt_pages = pt_pages;
+    pb.cr3_phys = (uint64_t)(uintptr_t)pt_pool; /* page 0 is PML4 */
+    pb.pt_pages_used = 1ull;
+    pb.memmap.map_phys = (uint64_t)(uintptr_t)&wb_desc;
+    pb.memmap.desc_size = sizeof(wb_desc);
+    pb.memmap.map_size = sizeof(wb_desc);
+    pb.gop.fb_phys = 0x80000000ull;
+    pb.gop.fb_size = 0x100000ull;
+
+    /* 3a. Sparse 4 KiB page at 0xE0000000 followed by 2 MiB MMIO request MUST map all 512 4K pages UC/RW/NX */
+    if (bm_paging_map_mmio_uc(&pb, 0xE0000000ull, BM_PAGE_SIZE) != BM_OK) {
+        fprintf(stderr, "FAIL: P2-6 initial 4K map failed\n");
+        free(pt_pool);
+        return 0;
+    }
+    if (bm_paging_map_mmio_uc(&pb, 0xE0000000ull, BM_LARGE_PAGE_SIZE) != BM_OK) {
+        fprintf(stderr, "FAIL: P2-6 2M map over sparse 4K page failed\n");
+        free(pt_pool);
+        return 0;
+    }
+    if (!bm_paging_test_is_uc_rw_nx(pb.cr3_phys, 0xE0000000ull, pb.pat_uc_idx) ||
+        !bm_paging_test_is_uc_rw_nx(pb.cr3_phys, 0xE0001000ull, pb.pat_uc_idx) ||
+        !bm_paging_test_is_uc_rw_nx(pb.cr3_phys, 0xE01FF000ull, pb.pat_uc_idx)) {
+        fprintf(stderr, "FAIL: P2-6 sparse 4K caused skipped pages in 2 MiB MMIO interval\n");
+        free(pt_pool);
+        return 0;
+    }
+
+    /* 3b. Pre-existing non-UC 2 MiB leaf at 0xE1000000 split cleanly for 4-page MMIO BAR */
+    {
+        uint64_t * pml4 = (uint64_t *)(uintptr_t)pb.cr3_phys;
+        uint64_t * pdpt = (uint64_t *)(uintptr_t)(pml4[(0xE1000000ull >> 39) & 0x1FFull] & 0x000FFFFFFFFFF000ull);
+        uint64_t * pd   = (uint64_t *)(uintptr_t)(pdpt[(0xE1000000ull >> 30) & 0x1FFull] & 0x000FFFFFFFFFF000ull);
+        /* Install non-UC (PAT=0 WB) 2 MiB leaf at 0xE1000000 */
+        pd[(0xE1000000ull >> 21) & 0x1FFull] = 0xE1000000ull | (1ull << 0) | (1ull << 1) | (1ull << 7) | (1ull << 63);
+        if (bm_paging_map_mmio_uc(&pb, 0xE1000000ull, 4ull * BM_PAGE_SIZE) != BM_OK) {
+            fprintf(stderr, "FAIL: P2-6 2 MiB leaf split failed\n");
+            free(pt_pool);
+            return 0;
+        }
+        if (!bm_paging_test_is_uc_rw_nx(pb.cr3_phys, 0xE1000000ull, pb.pat_uc_idx) ||
+            !bm_paging_test_is_uc_rw_nx(pb.cr3_phys, 0xE1003000ull, pb.pat_uc_idx) ||
+            bm_paging_test_is_uc_rw_nx(pb.cr3_phys, 0xE1004000ull, pb.pat_uc_idx)) {
+            fprintf(stderr, "FAIL: P2-6 2 MiB leaf split attributes wrong\n");
+            free(pt_pool);
+            return 0;
+        }
+    }
+
+    /* 3c. Reject overlap with WB RAM or active GOP framebuffer */
+    if (bm_paging_map_mmio_uc(&pb, 0x10001000ull, 0x4000ull) == BM_OK ||
+        bm_paging_map_mmio_uc(&pb, 0x80010000ull, 0x4000ull) == BM_OK) {
+        fprintf(stderr, "FAIL: P2-6 WB RAM or GOP FB overlap accepted\n");
+        free(pt_pool);
+        return 0;
+    }
+
+    /* 3d. P2-7: Monotonic pt_pages_used persistence on partial allocation OOM failure */
+    {
+        uint64_t before_used = pb.pt_pages_used;
+        /* Allow room for 1 new intermediate table (PDPT) at a brand new 512 GiB PML4 slot, not enough for PD+PT */
+        pb.pt_pages = before_used + 1ull;
+        int rc_oom = bm_paging_map_mmio_uc(&pb, 0x0000008000000000ull, BM_PAGE_SIZE);
+        if (rc_oom == BM_OK || pb.pt_pages_used != before_used + 1ull) {
+            fprintf(stderr, "FAIL: P2-7 partial failure discarded pt_pages_used rc=%d before=%llu after=%llu\n",
+                    rc_oom, (unsigned long long)before_used, (unsigned long long)pb.pt_pages_used);
+            free(pt_pool);
+            return 0;
+        }
+    }
+
+    free(pt_pool);
     return 1;
 }
 
@@ -689,6 +969,125 @@ static int test_arm64_madt_gicc_spcr_fdt(void) {
         return 0;
     }
     if (bm_fdt_parse_topology(fdt, total - 8u, &topo) == BM_OK) return 0;
+
+    /* 4. P2-8: ACPI FADT (FACP) ARM_BOOT_ARCH PSCI conduit flags (SMC vs HVC) */
+    {
+        uint8_t fadt[276];
+        memset(fadt, 0, sizeof(fadt));
+        memcpy(fadt + 0, "FACP", 4);
+        uint32_t flen = (uint32_t)sizeof(fadt);
+        memcpy(fadt + 4, &flen, 4);
+        fadt[8] = 6u; /* ACPI 6.x */
+
+        /* PSCI_COMPLIANT (bit 0) = 1, PSCI_USE_HVC (bit 1) = 0 -> SMC */
+        uint16_t aba = 0x0001u;
+        memcpy(fadt + 129, &aba, 2);
+        fix_acpi_checksum(fadt, flen);
+        uint32_t conduit = BM_PSCI_CONDUIT_AUTO;
+        if (bm_acpi_parse_fadt_psci(fadt, flen, &conduit) != BM_OK || conduit != BM_PSCI_CONDUIT_SMC) {
+            fprintf(stderr, "FAIL: P2-8 FADT SMC conduit got %u\n", conduit);
+            return 0;
+        }
+
+        /* PSCI_COMPLIANT (bit 0) = 1, PSCI_USE_HVC (bit 1) = 1 -> HVC */
+        aba = 0x0003u;
+        memcpy(fadt + 129, &aba, 2);
+        fix_acpi_checksum(fadt, flen);
+        if (bm_acpi_parse_fadt_psci(fadt, flen, &conduit) != BM_OK || conduit != BM_PSCI_CONDUIT_HVC) {
+            fprintf(stderr, "FAIL: P2-8 FADT HVC conduit got %u\n", conduit);
+            return 0;
+        }
+
+        /* PSCI_COMPLIANT = 0 -> rejected */
+        aba = 0x0000u;
+        memcpy(fadt + 129, &aba, 2);
+        fix_acpi_checksum(fadt, flen);
+        if (bm_acpi_parse_fadt_psci(fadt, flen, &conduit) == BM_OK) {
+            fprintf(stderr, "FAIL: P2-8 non-compliant FADT accepted\n");
+            return 0;
+        }
+
+        /* Truncated < 131 bytes rejected */
+        if (bm_acpi_parse_fadt_psci(fadt, 128u, &conduit) == BM_OK) return 0;
+    }
+
+    /* 5. P2-9: FDT disabled PL011 preceding enabled PL011 + /soc parent ranges translation + disabled CPU */
+    {
+        uint8_t fdt2[1536];
+        memset(fdt2, 0, sizeof(fdt2));
+        /* Offsets: #address-cells=0, #size-cells=15, status=27, compatible=34, reg=45, ranges=49, device_type=56 */
+        static const char strs2[] = "#address-cells\0#size-cells\0status\0compatible\0reg\0ranges\0device_type\0";
+        const uint32_t s_off = 40u;
+        uint8_t * s2 = fdt2 + s_off;
+        size_t q = 0u;
+
+        /* Root "" (#address-cells=2, #size-cells=2) */
+        wr_be32(s2 + q, 1u); q += 4; q += 4;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 4u); wr_be32(s2 + q + 8, 0u); wr_be32(s2 + q + 12, 2u); q += 16;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 4u); wr_be32(s2 + q + 8, 15u); wr_be32(s2 + q + 12, 2u); q += 16;
+
+        /* /cpus with enabled cpu@0 and disabled cpu@9 */
+        wr_be32(s2 + q, 1u); q += 4; memcpy(s2 + q, "cpus", 5); q += 8;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 4u); wr_be32(s2 + q + 8, 0u); wr_be32(s2 + q + 12, 1u); q += 16;
+        wr_be32(s2 + q, 1u); q += 4; memcpy(s2 + q, "cpu@0", 6); q += 8;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 4u); wr_be32(s2 + q + 8, 56u); memcpy(s2 + q + 12, "cpu", 4); q += 16;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 4u); wr_be32(s2 + q + 8, 45u); wr_be32(s2 + q + 12, 0u); q += 16;
+        wr_be32(s2 + q, 2u); q += 4;
+        wr_be32(s2 + q, 1u); q += 4; memcpy(s2 + q, "cpu@9", 6); q += 8;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 4u); wr_be32(s2 + q + 8, 56u); memcpy(s2 + q + 12, "cpu", 4); q += 16;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 9u); wr_be32(s2 + q + 8, 27u); memcpy(s2 + q + 12, "disabled", 9); q += 24;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 4u); wr_be32(s2 + q + 8, 45u); wr_be32(s2 + q + 12, 9u); q += 16;
+        wr_be32(s2 + q, 2u); q += 4;
+        wr_be32(s2 + q, 2u); q += 4; /* end /cpus */
+
+        /* Disabled PL011 at 0x09010000 preceding enabled /soc PL011 */
+        wr_be32(s2 + q, 1u); q += 4; memcpy(s2 + q, "pl011@9010000", 14); q += 16;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 10u); wr_be32(s2 + q + 8, 34u); memcpy(s2 + q + 12, "arm,pl011", 10); q += 24;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 9u); wr_be32(s2 + q + 8, 27u); memcpy(s2 + q + 12, "disabled", 9); q += 24;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 8u); wr_be32(s2 + q + 8, 45u); wr_be32(s2 + q + 12, 0u); wr_be32(s2 + q + 16, 0x09010000u); q += 20;
+        wr_be32(s2 + q, 2u); q += 4;
+
+        /* /soc with #address-cells=1, #size-cells=1, ranges=<0x00000000  0x0 0x40000000  0x00100000> */
+        wr_be32(s2 + q, 1u); q += 4; memcpy(s2 + q, "soc", 4); q += 4;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 4u); wr_be32(s2 + q + 8, 0u); wr_be32(s2 + q + 12, 1u); q += 16;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 4u); wr_be32(s2 + q + 8, 15u); wr_be32(s2 + q + 12, 1u); q += 16;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 16u); wr_be32(s2 + q + 8, 49u);
+        wr_be32(s2 + q + 12, 0x00000000u); /* child_base (1 cell) */
+        wr_be32(s2 + q + 16, 0x00000000u); /* parent_base hi (2 cells) */
+        wr_be32(s2 + q + 20, 0x40000000u); /* parent_base lo */
+        wr_be32(s2 + q + 24, 0x00100000u); /* length (1 cell) */
+        q += 28;
+        /* /soc/uart@10000 with status="okay", reg=<0x00010000 0x1000> -> translates to 0x40010000 */
+        wr_be32(s2 + q, 1u); q += 4; memcpy(s2 + q, "uart@10000", 11); q += 12;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 10u); wr_be32(s2 + q + 8, 34u); memcpy(s2 + q + 12, "arm,pl011", 10); q += 24;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 5u); wr_be32(s2 + q + 8, 27u); memcpy(s2 + q + 12, "okay", 5); q += 20;
+        wr_be32(s2 + q, 3u); wr_be32(s2 + q + 4, 8u); wr_be32(s2 + q + 8, 45u); wr_be32(s2 + q + 12, 0x00010000u); wr_be32(s2 + q + 16, 0x1000u); q += 20;
+        wr_be32(s2 + q, 2u); q += 4; /* end uart */
+        wr_be32(s2 + q, 2u); q += 4; /* end /soc */
+        wr_be32(s2 + q, 2u); q += 4; /* end root */
+        wr_be32(s2 + q, 9u); q += 4; /* FDT_END */
+
+        const uint32_t sz_s = (uint32_t)q;
+        const uint32_t off_str = s_off + sz_s;
+        const uint32_t sz_str = (uint32_t)sizeof(strs2);
+        const uint32_t tot2 = off_str + sz_str;
+        memcpy(fdt2 + off_str, strs2, sz_str);
+        wr_be32(fdt2 + 0, 0xD00DFEEDu);
+        wr_be32(fdt2 + 4, tot2);
+        wr_be32(fdt2 + 8, s_off);
+        wr_be32(fdt2 + 12, off_str);
+        wr_be32(fdt2 + 32, sz_str);
+        wr_be32(fdt2 + 36, sz_s);
+
+        struct bm_arm64_topo t2;
+        if (bm_fdt_parse_topology(fdt2, tot2, &t2) != BM_OK ||
+            t2.n_cpus != 1u || t2.mpidrs[0] != 0ull ||
+            t2.uart_phys != 0x40010000ull || t2.uart_src != BM_UART_SRC_FDT) {
+            fprintf(stderr, "FAIL: P2-9 FDT status/ranges parse n_cpus=%u uart=0x%llx\n",
+                    t2.n_cpus, (unsigned long long)t2.uart_phys);
+            return 0;
+        }
+    }
     return 1;
 }
 
@@ -1385,6 +1784,7 @@ int main(int argc, char ** argv) {
     if (!test_smp_partition()) return 1;
     if (!test_acpi_madt_parser()) return 1;
     if (!test_acpi_mcfg_and_pci_bars()) return 1;
+    if (!test_pci_ecam_gop_and_paging_uc()) return 1;
     if (!test_gpu_ring_and_fw_verify()) return 1;
     if (!test_arm64_madt_gicc_spcr_fdt()) return 1;
     if (!test_scratch_width_2048()) return 1;
@@ -1408,9 +1808,6 @@ int main(int argc, char ** argv) {
 EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) { (void)image; (void)b; return EFI_SUCCESS; }
 EFI_STATUS bm_capture_gop(struct bm_boot * b) { (void)b; return EFI_SUCCESS; }
 int bm_paging_build_and_verify(struct bm_boot * b) { (void)b; return BM_OK; }
-int bm_paging_map_mmio_uc(struct bm_boot * b, uint64_t phys, uint64_t size) { (void)b; (void)phys; (void)size; return BM_OK; }
-int bm_pci_scan_ecam(const struct bm_boot * b, struct bm_pci_scan_result * out) { (void)b; if (out) memset(out, 0, sizeof(*out)); return BM_OK; }
-int bm_pci_enable_mmio_busmaster(const struct bm_boot * b, const struct bm_pci_device * dev) { (void)b; (void)dev; return BM_OK; }
 void bm_uart_set_base(uint64_t phys_base) { (void)phys_base; }
 uint64_t bm_uart_get_base(void) { return 0x3F8ull; }
 uint32_t bm_cpu_init_simd(void) { return BM_CPU_SSE2; }

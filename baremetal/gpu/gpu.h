@@ -95,7 +95,28 @@ struct bm_gpu_state {
     bm_gpu_ring_t ring;
 };
 
-/* Pure PCIe BAR decoding & GPU classification (hosted-testable) */
+/* Pure PCIe ECAM, BAR decoding & GPU classification (hosted-testable) */
+int bm_pci_ecam_window(
+    const struct bm_mcfg_entry * seg,
+    uint32_t max_buses,
+    uint64_t max_phys,
+    uint64_t * out_start,
+    uint64_t * out_end,
+    uint8_t * out_mapped_end_bus);
+
+uint64_t bm_pci_ecam_phys(
+    const struct bm_mcfg_entry * seg,
+    uint8_t bus,
+    uint8_t dev,
+    uint8_t fn,
+    uint16_t reg);
+
+int bm_pci_func_owns_gop(
+    const uint64_t bar_bases[6],
+    const uint8_t bar_is_io[6],
+    uint64_t gop_base,
+    uint64_t gop_size);
+
 int bm_pci_decode_bar(
     uint32_t bar_lo,
     uint32_t bar_hi,
@@ -105,6 +126,7 @@ int bm_pci_decode_bar(
 
 uint8_t bm_pci_classify_gpu(uint16_t vendor_id, uint16_t device_id, uint8_t class_code, uint8_t subclass);
 const char * bm_gpu_kind_name(uint32_t kind);
+const char * bm_gpu_fw_status_reason(uint32_t fw_status);
 
 /* ECAM scanner (implemented in arch/x86_64/pci.c; safe stub on ARM64) */
 int bm_pci_scan_ecam(const struct bm_boot * b, struct bm_pci_scan_result * out);

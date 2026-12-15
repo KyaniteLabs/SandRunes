@@ -92,7 +92,20 @@ struct bm_mcfg_entry {
 struct bm_mcfg_info {
     uint32_t mcfg_found;
     uint32_t n_entries;
+    uint32_t ecam_mapped;
+    uint8_t  ecam_mapped_start_bus;
+    uint8_t  ecam_mapped_end_bus;
+    uint16_t ecam_pad;
     struct bm_mcfg_entry entries[BM_MAX_MCFG_ENTRIES];
+};
+
+enum bm_fw_load_status {
+    BM_FW_MISSING  = 0,
+    BM_FW_LOADED   = 1,
+    BM_FW_EMPTY    = 2,
+    BM_FW_OVERSIZE = 3,
+    BM_FW_OOM      = 4,
+    BM_FW_IO_ERR   = 5
 };
 
 struct bm_ap_mem {
@@ -204,7 +217,9 @@ struct bm_boot {
     uint64_t gpu_fw_size;
     uint8_t  gpu_fw_sha256[32];
     uint32_t gpu_fw_present;
+    uint32_t gpu_fw_status;
     uint32_t target_steamdeck;
+    uint32_t boot_pad;
 };
 
 _Static_assert(sizeof(struct bm_gop_info) == 32, "bm_gop_info layout");
@@ -214,7 +229,7 @@ _Static_assert(sizeof(struct bm_madt_info) == 32, "bm_madt_info layout");
 _Static_assert(sizeof(struct bm_ap_mem) == 64, "bm_ap_mem layout");
 _Static_assert(sizeof(struct bm_arm64_topo) == 152, "bm_arm64_topo layout");
 _Static_assert(sizeof(struct bm_mcfg_entry) == 16, "bm_mcfg_entry layout");
-_Static_assert(sizeof(struct bm_mcfg_info) == 72, "bm_mcfg_info layout");
+_Static_assert(sizeof(struct bm_mcfg_info) == 80, "bm_mcfg_info layout");
 
 struct bm_trap_frame {
     uint64_t rax;
@@ -310,9 +325,10 @@ void bm_smp_partition(
 int bm_acpi_parse_madt(const uint8_t * madt, size_t len, struct bm_madt_info * out);
 int bm_acpi_discover_madt(uint64_t rsdp_phys, struct bm_madt_info * out);
 
-/* ARM64 ACPI MADT GICC + SPCR + FDT topology & UART discovery */
+/* ARM64 ACPI MADT GICC + SPCR + FADT PSCI + FDT topology & UART discovery */
 int bm_acpi_parse_madt_gicc(const uint8_t * madt, size_t len, uint64_t out_mpidrs[BM_MAX_CPUS], uint32_t * out_n_cpus);
 int bm_acpi_parse_spcr(const uint8_t * spcr, size_t len, uint64_t * out_uart_phys);
+int bm_acpi_parse_fadt_psci(const uint8_t * fadt, size_t len, uint32_t * out_conduit);
 int bm_fdt_parse_topology(const uint8_t * fdt, size_t max_len, struct bm_arm64_topo * out);
 int bm_arm64_discover_topology(uint64_t rsdp_phys, uint64_t fdt_phys, struct bm_arm64_topo * out);
 

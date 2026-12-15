@@ -102,6 +102,26 @@ class TestBaremetalCli(unittest.TestCase):
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn("x86_64", bad.stderr + bad.stdout)
 
+    def test_oversized_model_rejected_before_build(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            big_model = Path(td) / "oversize.gguf"
+            with big_model.open("wb") as f:
+                f.truncate(513 * 1024 * 1024)
+            out_dir = Path(td) / "out"
+            out_dir.mkdir()
+
+            for sub_args in (
+                ["baremetal", "build", "--target", "steamdeck", "--model", str(big_model), "--out", str(out_dir)],
+                ["baremetal", "image", "--model", str(big_model), "--out", str(out_dir)],
+            ):
+                res = subprocess.run(
+                    [sys.executable, str(_SANDRUNE_CLI), *sub_args],
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("512 MiB", res.stderr + res.stdout)
+
     def test_existing_cli_help_preserved(self) -> None:
         res = subprocess.run([sys.executable, str(_SANDRUNE_CLI), "--help"], text=True, capture_output=True)
         self.assertEqual(res.returncode, 0)

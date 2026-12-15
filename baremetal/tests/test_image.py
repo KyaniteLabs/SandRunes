@@ -232,6 +232,15 @@ class TestCompareAndImage(unittest.TestCase):
                 image._validate_output_path(out_img)
             self.assertEqual(out_img.read_bytes(), b"existing-content")
 
+    def test_validate_input_enforces_512mib_guest_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            big = Path(td) / "too_large.gguf"
+            with big.open("wb") as f:
+                f.truncate(image.BM_GUEST_MAX_FILE_BYTES + 1)
+            with self.assertRaises(image.ImageError) as cm:
+                image._validate_ordinary_input(big, "--model")
+            self.assertIn("512 MiB", str(cm.exception))
+
     def test_image_builder_if_tools_present(self) -> None:
         if any(shutil.which(t) is None for t in ("sgdisk", "mkfs.fat", "mmd", "mcopy", "mdir")):
             self.skipTest("FAT/GPT tools not installed on this host")

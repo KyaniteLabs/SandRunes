@@ -180,10 +180,10 @@ int bm_acpi_parse_mcfg(const uint8_t * mcfg, size_t len, struct bm_mcfg_info * o
         if (base == 0ull || (base & 0xFFFFFull) != 0ull || start_bus > end_bus) {
             return BM_ERR_PCI;
         }
-        const uint64_t n_buses = (uint64_t)(end_bus - start_bus) + 1ull;
-        uint64_t span = 0ull, end_addr = 0ull;
-        if (!bm_checked_mul_u64(n_buses, 1ull << 20, &span) ||
-            !bm_checked_add_u64(base, span, &end_addr)) {
+        /* Per PCI Firmware Spec, MCFG base is bus-0-relative; window is [base+(start<<20), base+((end+1)<<20)) */
+        const uint64_t end_off = ((uint64_t)end_bus + 1ull) << 20;
+        uint64_t end_addr = 0ull;
+        if (!bm_checked_add_u64(base, end_off, &end_addr)) {
             return BM_ERR_PCI;
         }
         struct bm_mcfg_entry * dst = &out->entries[out->n_entries++];

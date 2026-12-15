@@ -199,27 +199,38 @@ def cmd_build(args: argparse.Namespace) -> int:
     arch = args.arch
     if target == "steamdeck" and arch != "x86_64":
         raise SystemExit(f"ERROR: --target steamdeck requires --arch x86_64 (got {arch!r})")
-    out_dir = _require_writable_dir(Path(args.out).resolve(), "--out")
-    efi_prod = _build_efi(out_dir, ci_mode=False, arch=arch, target=target)
-    efi_ci = _build_efi(out_dir, ci_mode=True, arch=arch, target=target)
-    ref_bin = _build_host_oracle(out_dir)
-
-    img_out: Path | None = None
     model_arg = getattr(args, "model", None)
+    model_path: Path | None = None
+    prompt = getattr(args, "prompt", "Once")
+    tokens = int(getattr(args, "tokens", 32))
+    ctx = int(getattr(args, "ctx", 256))
     if model_arg is not None:
         model_path = _require_ordinary_file(Path(model_arg).resolve(), "--model")
-        prompt = getattr(args, "prompt", "Once")
+        model_size = model_path.stat().st_size
+        if model_size > image.BM_GUEST_MAX_FILE_BYTES:
+            raise SystemExit(
+                f"ERROR: --model exceeds bare-metal guest 512 MiB max file size "
+                f"({image.BM_GUEST_MAX_FILE_BYTES} bytes, got {model_size} bytes): {model_path}"
+            )
         _reject_ctrl(prompt, "--prompt")
-        tokens = int(getattr(args, "tokens", 32))
-        ctx = int(getattr(args, "ctx", 256))
         if tokens < 1 or tokens > 256:
             raise SystemExit("ERROR: --tokens must be in 1..256")
         if ctx < 8 or ctx > 2048:
             raise SystemExit("ERROR: --ctx must be in 8..2048")
+
+    out_dir = _require_writable_dir(Path(args.out).resolve(), "--out")
+    img_out: Path | None = None
+    if model_path is not None:
         img_name = "sandrune-steamdeck.img" if target == "steamdeck" else "sandrune-bm.img"
         img_out = out_dir / img_name
         if img_out.exists():
             raise SystemExit(f"ERROR: output image already exists (require fresh output): {img_out}")
+
+    efi_prod = _build_efi(out_dir, ci_mode=False, arch=arch, target=target)
+    efi_ci = _build_efi(out_dir, ci_mode=True, arch=arch, target=target)
+    ref_bin = _build_host_oracle(out_dir)
+
+    if model_path is not None and img_out is not None:
         run_bin = out_dir / "RUN.BIN"
         ref_out = out_dir / "ref.bin"
         _run_checked([
@@ -263,6 +274,12 @@ def cmd_image(args: argparse.Namespace) -> int:
     if target == "steamdeck" and arch != "x86_64":
         raise SystemExit(f"ERROR: --target steamdeck requires --arch x86_64 (got {arch!r})")
     model_path = _require_ordinary_file(Path(args.model).resolve(), "--model")
+    model_size = model_path.stat().st_size
+    if model_size > image.BM_GUEST_MAX_FILE_BYTES:
+        raise SystemExit(
+            f"ERROR: --model exceeds bare-metal guest 512 MiB max file size "
+            f"({image.BM_GUEST_MAX_FILE_BYTES} bytes, got {model_size} bytes): {model_path}"
+        )
     _reject_ctrl(args.prompt, "--prompt")
     if args.tokens < 1 or args.tokens > 256:
         raise SystemExit("ERROR: --tokens must be in 1..256")
@@ -326,6 +343,8 @@ def _run_hosted_core_tests(out_dir: Path, cases: list[tuple[Path, Path, Path]]) 
         _BM_ROOT / "core" / "console.c",
         _BM_ROOT / "gpu" / "gpu.c",
         _BM_ROOT / "arch" / "x86_64" / "acpi.c",
+        _BM_ROOT / "arch" / "x86_64" / "pci.c",
+        _BM_ROOT / "arch" / "x86_64" / "paging.c",
         _BM_ROOT / "arch" / "aarch64" / "acpi_fdt.c",
         _BM_ROOT / "kernels" / "x86_64" / "avx2.c",
         _BM_ROOT / "efi" / "entry.c",

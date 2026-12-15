@@ -44,29 +44,91 @@ class TestBaremetalCpuEval(unittest.TestCase):
                 if m.prefetch_dist > 0:
                     self.assertIn("__builtin_prefetch", src)
 
+    def test_host_support_sources_arm64_scalar_links_neon(self) -> None:
+        arm_scalar = bce._host_support_sources("scalar", "aarch64")
+        self.assertEqual([p.name for p, _ in arm_scalar], ["simd_neon.c"])
+        arm_neon = bce._host_support_sources("neon", "arm64")
+        self.assertEqual([p.name for p, _ in arm_neon], ["simd_neon.c"])
+        x64_scalar = bce._host_support_sources("scalar", "x86_64")
+        self.assertEqual([p.name for p, _ in x64_scalar], ["avx2.c"])
+
+    def test_paired_ci95_consistent_estimator_brackets_speedup(self) -> None:
+        # Skewed and small-n samples where median speedup & mean-ratio CI previously disagreed
+        cases = [
+            ([100.0, 101.0, 102.0, 300.0], [100.0, 100.0, 100.0, 100.0]),
+            ([120.0, 118.0], [100.0, 102.0]),
+            ([50.0, 52.0, 49.0, 51.0, 50.5, 49.5], [40.0, 41.0, 39.5, 40.5, 40.2, 39.8]),
+            ([100.0, 100.0, 100.0, 100.0], [100.0, 100.0, 100.0, 100.0]),
+        ]
+        for a_s, b_s in cases:
+            sp, lo, hi = bce._paired_ci95_pct(a_s, b_s)
+            self.assertLessEqual(lo, sp + 1e-12)
+            self.assertLessEqual(sp, hi + 1e-12)
+
+        # Student-t critical value for df=3 must strictly exceed normal 1.96
+        self.assertGreater(bce._student_t_975(3), 3.1)
+
+    def test_candidate_pool_includes_simd_width_space(self) -> None:
+        # P2-15: AVX2 has 4 * 3 * 4 * 2 = 96 total genomes (95 non-baseline)
+        pool60 = bce.generate_candidate_pool("q4_0", isa="avx2", budget=60, seed=42)
+        self.assertEqual(len(pool60), 60)
+        self.assertEqual(len({g.genome_id() for g in pool60}), 60)
+        self.assertEqual({g.simd_width for g in pool60}, {128, 256})
+
+        pool_all = bce.generate_candidate_pool("q4_0", isa="avx2", budget=120, seed=42)
+        self.assertEqual(len(pool_all), 95)
+
+        pool_scalar = bce.generate_candidate_pool("q4_0", isa="scalar", budget=80, seed=42)
+        self.assertEqual(len(pool_scalar), 47)
+
     def test_live_parity_abba_and_aa_noise_floor(self) -> None:
-        if not any(shutil.which(c) for c in ("clang", "gcc", "cc")):
+        compilers = [c for c in ("clang", "gcc") if shutil.which(c)]
+        if not compilers:
+            cc_fallback = shutil.which("cc")
+            if cc_fallback:
+                compilers = [cc_fallback]
+        if not compilers:
             self.skipTest("No host C compiler available")
 
         host_isa = bce.detect_host_isa()
         width = 256 if host_isa == "avx2" else 128
 
-        # Verify exact parity against baremetal/core/quant.c across all 4 quant families
-        for q in bce.VALID_QUANTS:
-            base = bce.baseline_cpu_genome(q, isa=host_isa)
-            cand = bce.BaremetalCpuGenome(
-                q, host_isa, rows_per_iter=4, k_unroll=2, prefetch_dist=1, simd_width=width
-            )
-            res = bce.evaluate_abba_pair(base, cand, m=64, k=512, rounds=2, iters_per_sample=2)
-            self.assertTrue(res.ok, msg=f"{q} eval failed: {res.error}")
-            self.assertTrue(res.a_parity_ok, msg=f"{q} A parity failed: nmse={res.a_nmse}")
-            self.assertTrue(res.b_parity_ok, msg=f"{q} B parity failed: nmse={res.b_nmse}")
-            self.assertTrue(res.ab_parity_ok, msg=f"{q} AB parity failed: diff={res.max_ab_diff}")
-            self.assertTrue(res.baab_alternation)
-            self.assertGreater(res.a_median_us, 0.0)
-            self.assertGreater(res.b_median_us, 0.0)
-            self.assertGreater(res.a_gflops, 0.0)
-            self.assertGreater(res.b_gbps, 0.0)
+        # P1-1 & P2-13: Verify clean -Werror compilation and strict parity under EVERY installed compiler (Clang & GCC)
+        for cc_name in compilers:
+            cc_path = shutil.which(cc_name)
+            for q in bce.VALID_QUANTS:
+                base = bce.baseline_cpu_genome(q, isa=host_isa)
+                cand = bce.BaremetalCpuGenome(
+                    q, host_isa, rows_per_iter=4, k_unroll=2, prefetch_dist=1, simd_width=width
+                )
+                res = bce.evaluate_abba_pair(base, cand, m=64, k=512, rounds=2, iters_per_sample=2, cc=cc_path)
+                self.assertTrue(res.ok, msg=f"{cc_name} {q} eval failed: {res.error}")
+                self.assertTrue(res.a_parity_ok, msg=f"{cc_name} {q} A parity failed: nmse={res.a_nmse} ma={res.a_max_abs}")
+                self.assertTrue(res.b_parity_ok, msg=f"{cc_name} {q} B parity failed: nmse={res.b_nmse} ma={res.b_max_abs}")
+                self.assertTrue(res.ab_parity_ok, msg=f"{cc_name} {q} AB parity failed: diff={res.max_ab_diff}")
+                self.assertEqual(res.max_ab_diff, 0.0, msg=f"{cc_name} {q} equal-width must be exact")
+                self.assertLessEqual(res.ci95_low_pct, res.speedup_pct + 1e-12)
+                self.assertLessEqual(res.speedup_pct, res.ci95_high_pct + 1e-12)
+                self.assertTrue(res.baab_alternation)
+                self.assertGreater(res.a_median_us, 0.0)
+                self.assertGreater(res.b_median_us, 0.0)
+                self.assertGreater(res.a_gflops, 0.0)
+                self.assertGreater(res.b_gbps, 0.0)
+
+            # Also verify mixed width (256 vs 128) compiles cleanly with -Werror on AVX2 hosts
+            if host_isa == "avx2":
+                a256 = bce.BaremetalCpuGenome("q4_K", "avx2", rows_per_iter=2, k_unroll=1, prefetch_dist=0, simd_width=256)
+                b128 = bce.BaremetalCpuGenome("q4_K", "avx2", rows_per_iter=2, k_unroll=1, prefetch_dist=0, simd_width=128)
+                mix = bce.evaluate_abba_pair(a256, b128, m=64, k=512, rounds=2, iters_per_sample=2, cc=cc_path)
+                self.assertTrue(mix.ok, msg=f"{cc_name} mixed-width failed: {mix.error}")
+                self.assertTrue(mix.ab_parity_ok, msg=f"{cc_name} mixed-width parity failed: diff={mix.max_ab_diff}")
+
+            # Verify scalar ISA compiles cleanly under -Werror on both compilers
+            s_a = bce.baseline_cpu_genome("q4_0", isa="scalar")
+            s_b = bce.BaremetalCpuGenome("q4_0", "scalar", rows_per_iter=2, k_unroll=2, prefetch_dist=1, simd_width=128)
+            s_res = bce.evaluate_abba_pair(s_a, s_b, m=64, k=512, rounds=2, iters_per_sample=2, cc=cc_path)
+            self.assertTrue(s_res.ok, msg=f"{cc_name} scalar failed: {s_res.error}")
+            self.assertTrue(s_res.ab_parity_ok)
 
         # Verify A/A noise floor calibration and bounded search end-to-end
         report = bce.search_baremetal_cpu_kernels(

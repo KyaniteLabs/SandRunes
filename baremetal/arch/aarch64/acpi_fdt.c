@@ -36,6 +36,22 @@ static uint64_t read_be64(const uint8_t * p) {
     return ((uint64_t)read_be32(p) << 32) | (uint64_t)read_be32(p + 4u);
 }
 
+static uint16_t read_le16(const uint8_t * p) {
+    uint16_t v = 0u;
+    bm_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static uint64_t read_fdt_cells(const uint8_t * p, uint32_t n_cells) {
+    if (n_cells == 2u) {
+        return read_be64(p);
+    }
+    if (n_cells == 1u) {
+        return (uint64_t)read_be32(p);
+    }
+    return 0ull;
+}
+
 static int valid_pl011_base(uint64_t addr) {
     return addr != 0ull && (addr & (BM_PAGE_SIZE - 1ull)) == 0ull && addr < A64_MAX_MMIO_ADDR;
 }
@@ -143,6 +159,32 @@ int bm_acpi_parse_spcr(const uint8_t * spcr, size_t len, uint64_t * out_uart_phy
     return BM_OK;
 }
 
+int bm_acpi_parse_fadt_psci(const uint8_t * fadt, size_t len, uint32_t * out_conduit) {
+    if (!fadt || !out_conduit || len < 131u) {
+        return BM_ERR_ARG;
+    }
+    *out_conduit = BM_PSCI_CONDUIT_AUTO;
+
+    if (bm_memcmp(fadt, "FACP", 4u) != 0) {
+        return BM_ERR_ARG;
+    }
+    const uint32_t tbl_len = bm_read_le32(fadt + 4u);
+    if (tbl_len < 131u || tbl_len > len) {
+        return BM_ERR_TRUNCATED;
+    }
+    if (acpi_sum(fadt, tbl_len) != 0u) {
+        return BM_ERR_ARG;
+    }
+
+    /* ACPI 5.1+ FADT ARM_BOOT_ARCH at byte offset 129: bit 0 = PSCI_COMPLIANT, bit 1 = PSCI_USE_HVC */
+    const uint16_t arm_boot_arch = read_le16(fadt + 129u);
+    if ((arm_boot_arch & 0x0001u) == 0u) {
+        return BM_ERR_ARG;
+    }
+    *out_conduit = ((arm_boot_arch & 0x0002u) != 0u) ? BM_PSCI_CONDUIT_HVC : BM_PSCI_CONDUIT_SMC;
+    return BM_OK;
+}
+
 static int fdt_prop_contains_str(const uint8_t * data, uint32_t len, const char * needle) {
     const size_t nlen = bm_strlen(needle);
     if (nlen == 0u || len == 0u) {
@@ -175,15 +217,70 @@ static int fdt_name_starts_with(const char * name, const char * prefix) {
 
 struct fdt_node_state {
     uint32_t addr_cells;
+    uint32_t size_cells;
     uint32_t is_cpus_dir;
     uint32_t is_cpu_node;
     uint32_t is_pl011_node;
     uint32_t is_psci_node;
+    uint32_t disabled;
     uint32_t has_reg;
     uint32_t reg_len;
     uint8_t  reg_bytes[16];
     uint32_t psci_method;
+    uint32_t has_ranges;
+    uint32_t ranges_len;
+    const uint8_t * ranges_data;
 };
+
+static int fdt_translate_addr(
+    const struct fdt_node_state * stack,
+    int depth,
+    uint64_t addr,
+    uint64_t * out_phys)
+{
+    uint64_t cur = addr;
+    for (int lvl = depth - 1; lvl >= 1; --lvl) {
+        const struct fdt_node_state * bus = &stack[lvl];
+        const struct fdt_node_state * parent = &stack[lvl - 1];
+        if (!bus->has_ranges) {
+            return 0; /* Parent bus has no ranges mapping into host address space */
+        }
+        if (bus->ranges_len == 0u) {
+            continue; /* Empty ranges property denotes 1:1 identity translation */
+        }
+        const uint32_t c_ac = bus->addr_cells;
+        const uint32_t p_ac = parent->addr_cells;
+        const uint32_t c_sc = bus->size_cells;
+        if (c_ac == 0u || c_ac > 2u || p_ac == 0u || p_ac > 2u || c_sc == 0u || c_sc > 2u) {
+            return 0;
+        }
+        const size_t entry_sz = (size_t)(c_ac + p_ac + c_sc) * 4u;
+        if (entry_sz == 0u || ((size_t)bus->ranges_len % entry_sz) != 0u) {
+            return 0;
+        }
+        int matched = 0;
+        for (size_t roff = 0u; roff < (size_t)bus->ranges_len; roff += entry_sz) {
+            const uint8_t * ep = bus->ranges_data + roff;
+            const uint64_t cbase = read_fdt_cells(ep, c_ac);
+            const uint64_t pbase = read_fdt_cells(ep + (size_t)c_ac * 4u, p_ac);
+            const uint64_t rlen = read_fdt_cells(ep + (size_t)(c_ac + p_ac) * 4u, c_sc);
+            if (rlen > 0ull && cur >= cbase && (cur - cbase) < rlen) {
+                uint64_t next_addr = 0ull;
+                if (!bm_checked_add_u64(pbase, cur - cbase, &next_addr)) {
+                    return 0;
+                }
+                cur = next_addr;
+                matched = 1;
+                break;
+            }
+        }
+        if (!matched) {
+            return 0;
+        }
+    }
+    *out_phys = cur;
+    return 1;
+}
 
 int bm_fdt_parse_topology(const uint8_t * fdt, size_t max_len, struct bm_arm64_topo * out) {
     if (!fdt || !out || max_len < 40u) {
@@ -246,10 +343,13 @@ int bm_fdt_parse_topology(const uint8_t * fdt, size_t max_len, struct bm_arm64_t
                 return BM_ERR_TRUNCATED;
             }
             bm_memset(&stack[depth], 0, sizeof(stack[depth]));
-            stack[depth].addr_cells = (depth > 0) ? stack[depth - 1].addr_cells : 2u;
+            stack[depth].addr_cells = 2u;
+            stack[depth].size_cells = 1u;
+            stack[depth].disabled = (depth > 0) ? stack[depth - 1].disabled : 0u;
             if (depth == 1 && bm_streq(name, "cpus")) {
                 stack[depth].is_cpus_dir = 1u;
                 stack[depth].addr_cells = 1u; /* FDT default for /cpus unless overridden */
+                stack[depth].size_cells = 0u;
             }
             if (depth == 2 && stack[1].is_cpus_dir &&
                 (bm_streq(name, "cpu") || fdt_name_starts_with(name, "cpu@"))) {
@@ -291,6 +391,20 @@ int bm_fdt_parse_topology(const uint8_t * fdt, size_t max_len, struct bm_arm64_t
                 if (ac == 1u || ac == 2u) {
                     cur->addr_cells = ac;
                 }
+            } else if (bm_streq(pname, "#size-cells") && plen == 4u) {
+                uint32_t sc = read_be32(pdata);
+                if (sc <= 2u) {
+                    cur->size_cells = sc;
+                }
+            } else if (bm_streq(pname, "status")) {
+                if (!fdt_prop_contains_str(pdata, plen, "okay") &&
+                    !fdt_prop_contains_str(pdata, plen, "ok")) {
+                    cur->disabled = 1u;
+                }
+            } else if (bm_streq(pname, "ranges")) {
+                cur->has_ranges = 1u;
+                cur->ranges_data = pdata;
+                cur->ranges_len = plen;
             } else if (bm_streq(pname, "device_type")) {
                 if (depth >= 2 && stack[depth - 1].is_cpus_dir && fdt_prop_contains_str(pdata, plen, "cpu")) {
                     cur->is_cpu_node = 1u;
@@ -323,29 +437,37 @@ int bm_fdt_parse_topology(const uint8_t * fdt, size_t max_len, struct bm_arm64_t
             const struct fdt_node_state * cur = &stack[depth];
             const uint32_t parent_ac = (depth > 0) ? stack[depth - 1].addr_cells : 2u;
 
-            if (cur->is_cpu_node && cur->has_reg) {
-                uint64_t mpidr = 0ull;
-                if (parent_ac == 2u && cur->reg_len >= 8u) {
-                    mpidr = read_be64(cur->reg_bytes);
-                } else if (cur->reg_len >= 4u) {
-                    mpidr = (uint64_t)read_be32(cur->reg_bytes);
+            if (!cur->disabled) {
+                if (cur->is_cpu_node && cur->has_reg) {
+                    uint64_t mpidr = 0ull;
+                    if (parent_ac == 2u && cur->reg_len >= 8u) {
+                        mpidr = read_be64(cur->reg_bytes);
+                    } else if (cur->reg_len >= 4u) {
+                        mpidr = (uint64_t)read_be32(cur->reg_bytes);
+                    }
+                    add_unique_mpidr(out->mpidrs, &out->n_cpus, mpidr);
                 }
-                add_unique_mpidr(out->mpidrs, &out->n_cpus, mpidr);
-            }
-            if (cur->is_pl011_node && cur->has_reg && out->uart_phys == 0ull) {
-                uint64_t uaddr = 0ull;
-                if (parent_ac == 2u && cur->reg_len >= 8u) {
-                    uaddr = read_be64(cur->reg_bytes);
-                } else if (cur->reg_len >= 4u) {
-                    uaddr = (uint64_t)read_be32(cur->reg_bytes);
+                if (cur->is_pl011_node && cur->has_reg && out->uart_phys == 0ull) {
+                    uint64_t raw_addr = 0ull;
+                    int have_raw = 0;
+                    if (parent_ac == 2u && cur->reg_len >= 8u) {
+                        raw_addr = read_be64(cur->reg_bytes);
+                        have_raw = 1;
+                    } else if (parent_ac == 1u && cur->reg_len >= 4u) {
+                        raw_addr = (uint64_t)read_be32(cur->reg_bytes);
+                        have_raw = 1;
+                    }
+                    uint64_t uaddr = 0ull;
+                    if (have_raw &&
+                        fdt_translate_addr(stack, depth, raw_addr, &uaddr) &&
+                        valid_pl011_base(uaddr)) {
+                        out->uart_phys = uaddr;
+                        out->uart_src = BM_UART_SRC_FDT;
+                    }
                 }
-                if (valid_pl011_base(uaddr)) {
-                    out->uart_phys = uaddr;
-                    out->uart_src = BM_UART_SRC_FDT;
+                if (cur->is_psci_node && cur->psci_method != 0u && out->psci_conduit == BM_PSCI_CONDUIT_AUTO) {
+                    out->psci_conduit = cur->psci_method;
                 }
-            }
-            if (cur->is_psci_node && cur->psci_method != 0u && out->psci_conduit == BM_PSCI_CONDUIT_AUTO) {
-                out->psci_conduit = cur->psci_method;
             }
             --depth;
         } else {
@@ -403,6 +525,14 @@ static void scan_sdt_for_arm64(uint64_t sdt_phys, int is_xsdt, struct bm_arm64_t
                     out->uart_src = BM_UART_SRC_SPCR;
                 }
             }
+        } else if (out->psci_conduit == BM_PSCI_CONDUIT_AUTO && bm_memcmp(tbl, "FACP", 4u) == 0) {
+            const uint32_t flen = bm_read_le32(tbl + 4u);
+            if (flen >= 131u && flen <= 4096u) {
+                uint32_t conduit = BM_PSCI_CONDUIT_AUTO;
+                if (bm_acpi_parse_fadt_psci(tbl, flen, &conduit) == BM_OK) {
+                    out->psci_conduit = conduit;
+                }
+            }
         }
     }
 }
@@ -424,7 +554,7 @@ int bm_arm64_discover_topology(uint64_t rsdp_phys, uint64_t fdt_phys, struct bm_
                     scan_sdt_for_arm64(xsdt_phys, 1, out);
                 }
             }
-            if (out->n_cpus == 0u || out->uart_phys == 0ull) {
+            if (out->n_cpus == 0u || out->uart_phys == 0ull || out->psci_conduit == BM_PSCI_CONDUIT_AUTO) {
                 const uint64_t rsdt_phys = (uint64_t)bm_read_le32(rsdp + 16u);
                 scan_sdt_for_arm64(rsdt_phys, 0, out);
             }

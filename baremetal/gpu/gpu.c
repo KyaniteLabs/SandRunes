@@ -24,6 +24,95 @@ static uint16_t rd_le16(const uint8_t * p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
+int bm_pci_ecam_window(
+    const struct bm_mcfg_entry * seg,
+    uint32_t max_buses,
+    uint64_t max_phys,
+    uint64_t * out_start,
+    uint64_t * out_end,
+    uint8_t * out_mapped_end_bus)
+{
+    if (out_start) *out_start = 0ull;
+    if (out_end) *out_end = 0ull;
+    if (out_mapped_end_bus) *out_mapped_end_bus = 0u;
+    if (!seg || max_buses == 0u || seg->base_addr == 0ull ||
+        (seg->base_addr & 0xFFFFFull) != 0ull || seg->start_bus > seg->end_bus) {
+        return 0;
+    }
+    uint32_t mapped_end = (uint32_t)seg->end_bus;
+    uint32_t cap_end = (uint32_t)seg->start_bus + max_buses - 1u;
+    if (mapped_end > cap_end) {
+        mapped_end = cap_end;
+    }
+    /* Per PCI Firmware Spec, MCFG base_addr is bus-0-relative */
+    uint64_t start = 0ull;
+    uint64_t end = 0ull;
+    if (!bm_checked_add_u64(seg->base_addr, (uint64_t)seg->start_bus << 20, &start) ||
+        !bm_checked_add_u64(seg->base_addr, ((uint64_t)mapped_end + 1ull) << 20, &end)) {
+        return 0;
+    }
+    if (start >= end || (max_phys != 0ull && end > max_phys)) {
+        return 0;
+    }
+    if (out_start) *out_start = start;
+    if (out_end) *out_end = end;
+    if (out_mapped_end_bus) *out_mapped_end_bus = (uint8_t)mapped_end;
+    return 1;
+}
+
+uint64_t bm_pci_ecam_phys(
+    const struct bm_mcfg_entry * seg,
+    uint8_t bus,
+    uint8_t dev,
+    uint8_t fn,
+    uint16_t reg)
+{
+    if (!seg) {
+        return 0ull;
+    }
+    /* Bus-0-relative ECAM formula: base + (bus << 20) + (dev << 15) + (fn << 12) + (reg & 0xFFC) */
+    return seg->base_addr
+         + ((uint64_t)bus << 20)
+         + ((uint64_t)(dev & 0x1Fu) << 15)
+         + ((uint64_t)(fn & 0x07u) << 12)
+         + (uint64_t)(reg & 0xFFCu);
+}
+
+int bm_pci_func_owns_gop(
+    const uint64_t bar_bases[6],
+    const uint8_t bar_is_io[6],
+    uint64_t gop_base,
+    uint64_t gop_size)
+{
+    if (!bar_bases || !bar_is_io || gop_base == 0ull) {
+        return 0;
+    }
+    const uint64_t gop_span = (gop_size > 0ull) ? gop_size : BM_PAGE_SIZE;
+    const uint64_t est_bar_span = (gop_span > (512ull * 1024ull * 1024ull))
+        ? gop_span
+        : (512ull * 1024ull * 1024ull);
+
+    for (uint32_t bi = 0u; bi < 6u; ++bi) {
+        if (bar_is_io[bi] || bar_bases[bi] == 0ull) {
+            continue;
+        }
+        const uint64_t bb = bar_bases[bi];
+        if (bb == gop_base) {
+            return 1;
+        }
+        if (bb < gop_base) {
+            if ((gop_base - bb) < est_bar_span) {
+                return 1;
+            }
+        } else {
+            if ((bb - gop_base) < gop_span) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int bm_pci_decode_bar(
     uint32_t bar_lo,
     uint32_t bar_hi,
@@ -126,6 +215,18 @@ const char * bm_gpu_kind_name(uint32_t kind) {
         case BM_GPU_AMD_RDNA:    return "AMD_RDNA";
         case BM_GPU_NVIDIA:      return "NVIDIA_GPU";
         default:                 return "NONE";
+    }
+}
+
+const char * bm_gpu_fw_status_reason(uint32_t fw_status) {
+    switch (fw_status) {
+        case BM_FW_MISSING:  return "no_fw";
+        case BM_FW_EMPTY:    return "fw_empty";
+        case BM_FW_OVERSIZE: return "fw_oversize";
+        case BM_FW_OOM:      return "fw_oom";
+        case BM_FW_IO_ERR:   return "fw_io_err";
+        case BM_FW_LOADED:   return "fw_loaded";
+        default:             return "fw_unknown";
     }
 }
 
@@ -335,7 +436,35 @@ int bm_gpu_probe_and_init(struct bm_boot * b, struct bm_arena * arena, struct bm
     out->selected_vendor = best->vendor_id;
     out->selected_device = best->device_id;
 
-    /* Find register MMIO BAR (prefer smallest valid non-IO BAR >= 4 KiB, usually BAR5 on AMD or BAR0 on NVIDIA) */
+    /* Check firmware availability & SHA-256 validity BEFORE mutating PCI command register or MMIO */
+    if (!b->gpu_fw_present || b->gpu_fw_phys == 0ull || b->gpu_fw_size < BM_GPU_FW_HDR_SIZE) {
+        if (b->gpu_fw_status != BM_FW_MISSING && b->gpu_fw_status != BM_FW_LOADED) {
+            out->fallback_reason = bm_gpu_fw_status_reason(b->gpu_fw_status);
+        } else if (b->gpu_fw_present && b->gpu_fw_size < BM_GPU_FW_HDR_SIZE) {
+            out->fallback_reason = "fw_truncated";
+        } else {
+            out->fallback_reason = "no_fw";
+        }
+        return BM_OK;
+    }
+
+    struct bm_gpu_fw_header fw_hdr;
+    const uint8_t * fw_payload = NULL;
+    int fw_rc = bm_gpu_fw_verify(
+        (const uint8_t *)(uintptr_t)b->gpu_fw_phys,
+        (size_t)b->gpu_fw_size,
+        best->vendor_id,
+        best->device_id,
+        b->gpu_fw_sha256,
+        &fw_hdr,
+        &fw_payload);
+    if (fw_rc != BM_OK || !fw_payload) {
+        out->fallback_reason = "fw_invalid";
+        return BM_OK;
+    }
+    out->fw_verified = 1u;
+
+    /* Find register MMIO BAR (prefer smallest valid non-IO BAR >= 4 KiB) */
     uint64_t mmio_base = 0ull;
     uint64_t mmio_size = 0ull;
     for (int bi = 0; bi < 6; ++bi) {
@@ -368,28 +497,10 @@ int bm_gpu_probe_and_init(struct bm_boot * b, struct bm_arena * arena, struct bm
     out->mmio_size = map_sz;
     out->mmio_mapped = 1u;
 
-    (void)bm_pci_enable_mmio_busmaster(b, best);
-
-    if (!b->gpu_fw_present || b->gpu_fw_phys == 0ull || b->gpu_fw_size < BM_GPU_FW_HDR_SIZE) {
-        out->fallback_reason = "no_fw";
+    if (bm_pci_enable_mmio_busmaster(b, best) != BM_OK) {
+        out->fallback_reason = "pci_enable_fail";
         return BM_OK;
     }
-
-    struct bm_gpu_fw_header fw_hdr;
-    const uint8_t * fw_payload = NULL;
-    int fw_rc = bm_gpu_fw_verify(
-        (const uint8_t *)(uintptr_t)b->gpu_fw_phys,
-        (size_t)b->gpu_fw_size,
-        best->vendor_id,
-        best->device_id,
-        b->gpu_fw_sha256,
-        &fw_hdr,
-        &fw_payload);
-    if (fw_rc != BM_OK || !fw_payload) {
-        out->fallback_reason = "fw_invalid";
-        return BM_OK;
-    }
-    out->fw_verified = 1u;
 
     if (arena) {
         volatile uint32_t * rbuf = (volatile uint32_t *)bm_arena_alloc(arena, 256u * sizeof(uint32_t), 4096u);
