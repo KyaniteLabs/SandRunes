@@ -1,0 +1,10 @@
+{
+  "name": "stories260K.gguf",
+  "repo": "ggml-org-dev/stories260K",
+  "revision": "4fb9893521c60d5a5aea336c7d60e1c09dd39d4c",
+  "size_bytes": 1185376,
+  "sha256": "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d",
+  "prompt_ascii": "Once",
+  "ctx": 64,
+  "gen_tokens": 4
+}

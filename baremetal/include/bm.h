@@ -1,0 +1,238 @@
+#ifndef SANDRUNE_BM_H
+#define SANDRUNE_BM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define BM_BOOT_MAGIC 0x424d5631u
+#define BM_BOOT_VERSION 1u
+
+#define BM_PAGE_SIZE 4096ull
+#define BM_LARGE_PAGE_SIZE (2ull * 1024ull * 1024ull)
+
+enum bm_err {
+    BM_OK = 0,
+    BM_ERR_ARG = -1,
+    BM_ERR_IO = -2,
+    BM_ERR_TRUNCATED = -3,
+    BM_ERR_HASH = -4,
+    BM_ERR_GGUF = -5,
+    BM_ERR_SHAPE = -6,
+    BM_ERR_TYPE = -7,
+    BM_ERR_CTX = -8,
+    BM_ERR_OOM = -9,
+    BM_ERR_GOP = -10,
+    BM_ERR_EBS = -11,
+    BM_ERR_MMU = -12,
+    BM_ERR_SERIAL = -13
+};
+
+enum bm_pix_fmt {
+    BM_PIX_RGBX = 0,
+    BM_PIX_BGRX = 1
+};
+
+enum bm_cpu_feat {
+    BM_CPU_SSE2 = 1u << 0,
+    BM_CPU_AVX2 = 1u << 1,
+    BM_CPU_FMA  = 1u << 2,
+    BM_CPU_F16C = 1u << 3
+};
+
+struct bm_span {
+    const uint8_t * data;
+    size_t size;
+};
+
+struct bm_arena {
+    uint8_t * base;
+    size_t size;
+    size_t used;
+};
+
+struct bm_gop_info {
+    uint64_t fb_phys;
+    uint64_t fb_size;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixels_per_scanline;
+    uint32_t pixel_format;
+};
+
+struct bm_mem_map_info {
+    uint64_t map_phys;
+    uint64_t map_size;
+    uint64_t desc_size;
+    uint32_t desc_version;
+    uint32_t map_key;
+};
+
+#define BM_MAX_PE_SECTIONS 16u
+#define BM_SEC_RX    1u
+#define BM_SEC_RO_NX 2u
+#define BM_SEC_RW_NX 3u
+
+struct bm_pe_section {
+    uint64_t start;
+    uint64_t end;
+    uint32_t perm;
+    uint32_t pad;
+};
+
+struct bm_boot {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t image_base;
+    uint64_t image_size;
+    uint64_t text_start;
+    uint64_t text_end;
+    uint64_t rodata_start;
+    uint64_t rodata_end;
+    uint64_t data_start;
+    uint64_t data_end;
+    const void * reloc_self;
+    uint64_t model_phys;
+    uint64_t model_size;
+    uint64_t run_phys;
+    uint64_t run_size;
+    uint64_t arena_phys;
+    uint64_t arena_size;
+    uint64_t pt_phys;
+    uint64_t pt_pages;
+    uint64_t stack_guard_phys;
+    uint64_t stack_base_phys;
+    uint64_t stack_top;
+    uint64_t ist_guard_phys;
+    uint64_t ist_base_phys;
+    uint64_t ist_top;
+    uint64_t gdt_tss_idt_phys;
+    uint64_t cr3_phys;
+    uint64_t large_leaf_test_phys;
+    uint64_t large_leaf_test_size;
+    struct bm_gop_info gop;
+    struct bm_mem_map_info memmap;
+    uint32_t cpu_features;
+    uint32_t pat_wb_idx;
+    uint32_t pat_uc_idx;
+    uint32_t pat_wc_idx;
+    uint64_t pat_msr;
+    uint8_t model_sha256[32];
+    uint32_t ebs_retries;
+    uint32_t map_ok;
+    uint32_t ci_mode;
+    uint32_t num_sections;
+    struct bm_pe_section sections[BM_MAX_PE_SECTIONS];
+};
+
+_Static_assert(sizeof(struct bm_gop_info) == 32, "bm_gop_info layout");
+_Static_assert(sizeof(struct bm_mem_map_info) == 32, "bm_mem_map_info layout");
+_Static_assert((sizeof(struct bm_boot) % 8u) == 0u, "bm_boot alignment");
+
+struct bm_trap_frame {
+    uint64_t rax;
+    uint64_t rbx;
+    uint64_t rcx;
+    uint64_t rdx;
+    uint64_t rsi;
+    uint64_t rdi;
+    uint64_t rbp;
+    uint64_t r8;
+    uint64_t r9;
+    uint64_t r10;
+    uint64_t r11;
+    uint64_t r12;
+    uint64_t r13;
+    uint64_t r14;
+    uint64_t r15;
+    uint64_t vector;
+    uint64_t err_code;
+    uint64_t rip;
+    uint64_t cs;
+    uint64_t rflags;
+    uint64_t rsp;
+    uint64_t ss;
+};
+
+static inline uint32_t bm_read_le32(const uint8_t * p) {
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+/* Memory & overflow helpers */
+void * bm_memcpy(void * dst, const void * src, size_t n);
+void * bm_memmove(void * dst, const void * src, size_t n);
+void * bm_memset(void * dst, int val, size_t n);
+int bm_memcmp(const void * a, const void * b, size_t n);
+size_t bm_strlen(const char * s);
+int bm_streq(const char * a, const char * b);
+int bm_checked_add_u64(uint64_t a, uint64_t b, uint64_t * out);
+int bm_checked_mul_u64(uint64_t a, uint64_t b, uint64_t * out);
+int bm_checked_add_sz(size_t a, size_t b, size_t * out);
+int bm_checked_mul_sz(size_t a, size_t b, size_t * out);
+void * bm_arena_alloc(struct bm_arena * a, size_t bytes, size_t align);
+const char * bm_err_name(int err);
+
+/* SHA-256 */
+void bm_sha256(const uint8_t * data, size_t len, uint8_t out[32]);
+
+/* Bounded freestanding math */
+float bm_sqrtf(float x);
+float bm_expf(float x);
+float bm_logf(float x);
+void bm_sincosf(float x, float * out_s, float * out_c);
+
+/* Architecture / UART / CPU / Paging */
+void bm_uart_init(void);
+void bm_uart_putc(char c);
+void bm_uart_write(const char * s, size_t n);
+void bm_uart_puts(const char * s);
+void bm_uart_put_u64(uint64_t v);
+void bm_uart_put_hex(uint64_t v);
+void bm_uart_put_hex32(uint32_t v);
+#ifdef BM_CI
+_Noreturn void bm_ci_exit(uint32_t code);
+#endif
+_Noreturn void bm_halt_forever(void);
+
+uint32_t bm_cpu_init_simd(void);
+int bm_cpu_verify_priv_and_state(const struct bm_boot * b);
+int bm_paging_build_and_verify(struct bm_boot * b);
+
+_Noreturn void bm_enter(struct bm_boot * b);
+_Noreturn void bm_trap(struct bm_trap_frame * f);
+_Noreturn void bm_main(const struct bm_boot * b);
+
+/* Linear framebuffer console */
+struct bm_console {
+    volatile uint32_t * fb;
+    uint32_t width;
+    uint32_t height;
+    uint32_t ppsl;
+    uint32_t pixel_format;
+    uint64_t fb_size;
+    uint32_t cols;
+    uint32_t rows;
+    uint32_t cx;
+    uint32_t cy;
+    uint32_t fg;
+    uint32_t bg;
+};
+
+int bm_console_init(struct bm_console * con, const struct bm_gop_info * gop);
+void bm_console_clear(struct bm_console * con);
+void bm_console_putc(struct bm_console * con, char c);
+void bm_console_puts(struct bm_console * con, const char * s);
+uint32_t bm_console_region_digest(const struct bm_console * con, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+void bm_console_render_digest_test(struct bm_console * con);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
