@@ -178,39 +178,38 @@ final class SandruneKitTests: XCTestCase {
         )
         let mock = MockSandruneBackend(budget: fitBudget)
 
+        var engine: SandruneEngine? = SandruneEngine(backend: mock)
+
+        let avail = await engine!.availableMemoryBytes()
+        XCTAssertEqual(avail, 3 * gib)
+
         do {
-            let engine = SandruneEngine(backend: mock)
-
-            let avail = await engine.availableMemoryBytes()
-            XCTAssertEqual(avail, 3 * gib)
-
-            do {
-                _ = try await engine.generate(prompt: "hello", maxTokens: 16)
-                XCTFail("Expected modelNotLoaded before load")
-            } catch let err as SandruneError {
-                XCTAssertEqual(err, .modelNotLoaded)
-            }
-
-            let modelURL = URL(fileURLWithPath: "/tmp/test-model.gguf")
-            let engramURL = URL(fileURLWithPath: "/tmp/test-engram.keng")
-            let loadedBudget = try await engine.load(modelURL: modelURL, contextSize: 2048, engramURL: engramURL)
-            XCTAssertTrue(loadedBudget.fitsInBudget)
-            let isLoaded = await engine.isLoaded
-            XCTAssertTrue(isLoaded)
-            XCTAssertEqual(mock.lastEngramPath, "/tmp/test-engram.keng")
-
-            let text = try await engine.generate(prompt: "hi", maxTokens: 32)
-            XCTAssertTrue(text.contains("hi"))
-
-            await engine.unload()
-            let loadedAfterUnload = await engine.isLoaded
-            XCTAssertFalse(loadedAfterUnload)
-            XCTAssertEqual(mock.freeCount, 1)
-
-            // Re-load and let deinit perform automatic cleanup.
-            _ = try await engine.load(modelURL: modelURL, contextSize: 2048, engramURL: nil)
-            XCTAssertEqual(mock.initCount, 2)
+            _ = try await engine!.generate(prompt: "hello", maxTokens: 16)
+            XCTFail("Expected modelNotLoaded before load")
+        } catch let err as SandruneError {
+            XCTAssertEqual(err, .modelNotLoaded)
         }
+
+        let modelURL = URL(fileURLWithPath: "/tmp/test-model.gguf")
+        let engramURL = URL(fileURLWithPath: "/tmp/test-engram.keng")
+        let loadedBudget = try await engine!.load(modelURL: modelURL, contextSize: 2048, engramURL: engramURL)
+        XCTAssertTrue(loadedBudget.fitsInBudget)
+        let isLoaded = await engine!.isLoaded
+        XCTAssertTrue(isLoaded)
+        XCTAssertEqual(mock.lastEngramPath, "/tmp/test-engram.keng")
+
+        let text = try await engine!.generate(prompt: "hi", maxTokens: 32)
+        XCTAssertTrue(text.contains("hi"))
+
+        await engine!.unload()
+        let loadedAfterUnload = await engine!.isLoaded
+        XCTAssertFalse(loadedAfterUnload)
+        XCTAssertEqual(mock.freeCount, 1)
+
+        // Re-load and let deinit perform automatic cleanup.
+        _ = try await engine!.load(modelURL: modelURL, contextSize: 2048, engramURL: nil)
+        XCTAssertEqual(mock.initCount, 2)
+        engine = nil
 
         XCTAssertEqual(mock.freeCount, 2)
     }
@@ -248,4 +247,25 @@ final class SandruneKitTests: XCTestCase {
         XCTAssertFalse(loaded)
         XCTAssertEqual(mock.initCount, 0)
     }
+
+#if canImport(Sandrune)
+    func testLiveBackendReportsMemoryAndDistinguishesMissingEngramFile() async throws {
+        let engine = SandruneEngine()
+        let available = await engine.availableMemoryBytes()
+        XCTAssertGreaterThan(available, 0)
+
+        let tmpDir = FileManager.default.temporaryDirectory
+        let modelURL = tmpDir.appendingPathComponent("sandrune-test-model-\(UUID().uuidString).gguf")
+        let missingEngramURL = tmpDir.appendingPathComponent("sandrune-missing-engram-\(UUID().uuidString).keng")
+        try Data("stub".utf8).write(to: modelURL)
+        defer { try? FileManager.default.removeItem(at: modelURL) }
+
+        do {
+            _ = try await engine.load(modelURL: modelURL, contextSize: 512, engramURL: missingEngramURL)
+            XCTFail("Expected fileNotFound for missing engramURL")
+        } catch let err as SandruneError {
+            XCTAssertEqual(err, .fileNotFound(missingEngramURL))
+        }
+    }
+#endif
 }

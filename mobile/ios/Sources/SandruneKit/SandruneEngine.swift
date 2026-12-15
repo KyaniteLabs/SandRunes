@@ -180,6 +180,7 @@ private struct LiveSandruneBackend: SandruneNativeBackend {
     private static func mapStatus(
         _ status: sandrune_ios_status_t,
         modelPath: String? = nil,
+        engramPath: String? = nil,
         budget: SandruneMemoryBudget? = nil,
         requiredBytes: Int = 0
     ) -> SandruneError {
@@ -188,6 +189,21 @@ private struct LiveSandruneBackend: SandruneNativeBackend {
         case SANDRUNE_IOS_ERR_INVALID_ARG:
             return .invalidArgument(msg)
         case SANDRUNE_IOS_ERR_FILE_NOT_FOUND:
+            if let engram = engramPath, !engram.isEmpty {
+                var isDir: ObjCBool = false
+                let exists = FileManager.default.fileExists(atPath: engram, isDirectory: &isDir)
+                let isEmpty: Bool = {
+                    guard exists && !isDir.boolValue,
+                          let attrs = try? FileManager.default.attributesOfItem(atPath: engram),
+                          let size = attrs[.size] as? NSNumber else {
+                        return true
+                    }
+                    return size.int64Value <= 0
+                }()
+                if !exists || isDir.boolValue || isEmpty {
+                    return .fileNotFound(URL(fileURLWithPath: engram))
+                }
+            }
             return .fileNotFound(URL(fileURLWithPath: modelPath ?? ""))
         case SANDRUNE_IOS_ERR_OOM_HEADROOM:
             return .oomHeadroomExceeded(
@@ -238,6 +254,15 @@ private struct LiveSandruneBackend: SandruneNativeBackend {
         safetyHeadroomBytes: UInt64,
         kvBytesPerToken: UInt64
     ) throws -> (handle: OpaquePointer, budget: SandruneMemoryBudget) {
+        guard FileManager.default.fileExists(atPath: modelPath) else {
+            throw SandruneError.fileNotFound(URL(fileURLWithPath: modelPath))
+        }
+        if let engram = engramPath {
+            guard FileManager.default.fileExists(atPath: engram) else {
+                throw SandruneError.fileNotFound(URL(fileURLWithPath: engram))
+            }
+        }
+
         var ctxPtr: OpaquePointer?
         var rawBudget = sandrune_ios_memory_budget_t()
 
@@ -261,7 +286,7 @@ private struct LiveSandruneBackend: SandruneNativeBackend {
 
         let budget = Self.convertBudget(rawBudget)
         guard status == SANDRUNE_IOS_OK, let validHandle = ctxPtr else {
-            throw Self.mapStatus(status, modelPath: modelPath, budget: budget)
+            throw Self.mapStatus(status, modelPath: modelPath, engramPath: engramPath, budget: budget)
         }
         return (validHandle, budget)
     }
@@ -273,8 +298,14 @@ private struct LiveSandruneBackend: SandruneNativeBackend {
         temperature: Float,
         topP: Float
     ) throws -> String {
-        var capacity = max(4096, Int(maxTokens) * 16)
-        for _ in 0..<2 {
+        // Cap initial pre-allocation to 256 KiB so large maxTokens values cannot trigger Jetsam OOM.
+        let maxRetryCapacity = 16 * 1024 * 1024
+        var capacity = min(max(4096, Int(maxTokens) * 16), 262_144)
+
+        // Single-pass execution when output fits within `capacity`. At most one bounded retry
+        // occurs if C returns SANDRUNE_IOS_ERR_BUFFER_TOO_SMALL with an exact byte count below
+        // `maxRetryCapacity` (sandrune_ios_generate resets KV cache and uses a fixed seed per call).
+        for attempt in 0..<2 {
             var buffer = [CChar](repeating: 0, count: capacity)
             var bytesWritten: Int = 0
             let status: sandrune_ios_status_t = prompt.withCString { cPrompt in
@@ -292,9 +323,16 @@ private struct LiveSandruneBackend: SandruneNativeBackend {
                 }
             }
             if status == SANDRUNE_IOS_OK {
-                return String(cString: buffer)
+                let written = min(max(0, bytesWritten), buffer.count)
+                return buffer.withUnsafeBytes { rawBuf in
+                    let slice = UnsafeRawBufferPointer(start: rawBuf.baseAddress, count: written)
+                    return String(decoding: slice, as: UTF8.self)
+                }
             }
-            if status == SANDRUNE_IOS_ERR_BUFFER_TOO_SMALL, bytesWritten >= capacity, bytesWritten < Int.max {
+            if attempt == 0,
+               status == SANDRUNE_IOS_ERR_BUFFER_TOO_SMALL,
+               bytesWritten >= capacity,
+               bytesWritten < maxRetryCapacity {
                 capacity = bytesWritten + 1
                 continue
             }

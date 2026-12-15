@@ -84,6 +84,12 @@ if [[ ! "${DEPLOYMENT_TARGET}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
     exit 2
 fi
 
+DEPLOY_MAJOR="${DEPLOYMENT_TARGET%%.*}"
+if (( 10#${DEPLOY_MAJOR} < 16 )); then
+    echo "error: --deployment-target must be >= 16.0 (got '${DEPLOYMENT_TARGET}')" >&2
+    exit 2
+fi
+
 if [[ -z "${OUTPUT_XCFRAMEWORK}" ]]; then
     OUTPUT_XCFRAMEWORK="${BUILD_DIR}/Sandrune.xcframework"
 fi
@@ -108,7 +114,7 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
         echo "error: building Sandrune.xcframework requires macOS with Xcode (use --dry-run on Linux)" >&2
         exit 1
     fi
-    for req_tool in cmake xcrun xcodebuild lipo; do
+    for req_tool in cmake xcrun xcodebuild lipo nm; do
         if ! command -v "${req_tool}" >/dev/null 2>&1; then
             echo "error: required tool not found in PATH: ${req_tool}" >&2
             exit 1
@@ -200,14 +206,21 @@ build_slice() {
             "${slice_build}/ggml/src/libggml.a" \
             "${slice_build}/ggml/src/libggml-base.a" \
             "${slice_build}/ggml/src/libggml-cpu.a" \
-            "${slice_build}/ggml/src/ggml-metal/libggml-metal.a"
+            "${slice_build}/ggml/src/ggml-metal/libggml-metal.a" \
+            "${slice_build}/ggml/src/ggml-blas/libggml-blas.a"
         return 0
     fi
 
     local static_libs=()
     while IFS= read -r lib_path; do
         [[ -n "${lib_path}" ]] && static_libs+=("${lib_path}")
-    done < <(find "${slice_build}" -type f -name 'lib*.a' ! -name 'libsandrune.a' | LC_ALL=C sort)
+    done < <(
+        find "${slice_build}/src" "${slice_build}/ggml/src" \
+            -type f -name 'lib*.a' \
+            ! -path '*/CMakeFiles/*' \
+            ! -name 'libsandrune.a' \
+            | LC_ALL=C sort
+    )
 
     if [[ "${#static_libs[@]}" -eq 0 ]]; then
         echo "error: no static libraries built in ${slice_build}" >&2
@@ -215,20 +228,34 @@ build_slice() {
     fi
 
     local has_llama=0
+    local has_ggml=0
+    local has_ggml_base=0
+    local has_ggml_cpu=0
     local has_metal=0
+    local has_blas=0
     for lib_path in "${static_libs[@]}"; do
         case "$(basename "${lib_path}")" in
             libllama.a) has_llama=1 ;;
+            libggml.a) has_ggml=1 ;;
+            libggml-base.a) has_ggml_base=1 ;;
+            libggml-cpu.a) has_ggml_cpu=1 ;;
             libggml-metal.a) has_metal=1 ;;
+            libggml-blas.a) has_blas=1 ;;
         esac
     done
-    if [[ "${has_llama}" -ne 1 || "${has_metal}" -ne 1 ]]; then
-        echo "error: missing required static archives in ${slice_build} (has_llama=${has_llama}, has_metal=${has_metal})" >&2
+    if [[ "${has_llama}" -ne 1 || "${has_ggml}" -ne 1 || "${has_ggml_base}" -ne 1 || "${has_ggml_cpu}" -ne 1 || "${has_metal}" -ne 1 ]]; then
+        echo "error: missing required static archives in ${slice_build} (llama=${has_llama}, ggml=${has_ggml}, ggml-base=${has_ggml_base}, ggml-cpu=${has_ggml_cpu}, ggml-metal=${has_metal})" >&2
         exit 1
     fi
+    echo "Bundling static archives for ${slice_name} (count=${#static_libs[@]}, ggml-blas=${has_blas})"
 
     rm -f "${merged_lib}"
     xcrun libtool -static -o "${merged_lib}" "${bridge_obj}" "${static_libs[@]}"
+    nm -gU "${merged_lib}" >/dev/null
+    ! nm -gU "${merged_lib}" | grep -E ' _main$| _info_compiler$' >/dev/null || {
+        echo "error: unexpected CMake compiler-ID or main symbol found in ${merged_lib}" >&2
+        exit 1
+    }
     lipo -info "${merged_lib}"
 }
 

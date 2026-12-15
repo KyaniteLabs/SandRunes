@@ -81,9 +81,11 @@ jobs:
           [[ "${SIM_INFO}" == *"arm64"* ]]
 
           for sym in _sandrune_ios_default_config _sandrune_ios_memory_budget _sandrune_ios_init _sandrune_ios_generate _sandrune_ios_free _sandrune_ios_status_string; do
-            nm -gU "${OS64_LIB}" | grep -q "${sym}"
-            nm -gU "${SIM_LIB}" | grep -q "${sym}"
+            nm -gU "${OS64_LIB}" | grep -F "${sym}" >/dev/null
+            nm -gU "${SIM_LIB}" | grep -F "${sym}" >/dev/null
           done
+          ! nm -gU "${OS64_LIB}" | grep -E ' _main$| _info_compiler$' >/dev/null
+          ! nm -gU "${SIM_LIB}" | grep -E ' _main$| _info_compiler$' >/dev/null
           echo "XCFRAMEWORK_SLICES_AND_ABI_OK"
 
       - name: Validate SwiftPM manifest (swift package dump-package)
@@ -103,6 +105,45 @@ jobs:
               raise SystemExit(f"Expected binary target for Sandrune, got: {targets[\"Sandrune\"].get(\"type\")}")
           print("SWIFTPM_DUMP_PACKAGE_OK", sorted(targets))
           '
+
+      - name: Build and test SandruneKit (xcodebuild iOS Simulator)
+        run: |
+          cd mobile/ios
+          xcodebuild build-for-testing \
+            -scheme SandruneKit \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "${RUNNER_TEMP}/SandruneKitDerivedData"
+
+          SIM_UDID="$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for runtime, devs in data.get("devices", {}).items():
+              m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)(?:-(\d+))?", runtime)
+              if not m:
+                  continue
+              ver = tuple(int(g) for g in m.groups() if g is not None)
+              for dev in devs:
+                  if not dev.get("isAvailable", False):
+                      continue
+                  name = dev.get("name", "")
+                  udid = dev.get("udid", "")
+                  if "iPhone" in name and udid:
+                      candidates.append((ver, name, udid))
+          if candidates:
+              candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+              print(candidates[0][2])
+          ')"
+
+          if [[ -n "${SIM_UDID}" ]]; then
+            echo "Running SandruneKitTests on iPhone Simulator UDID=${SIM_UDID}"
+            xcodebuild test \
+              -scheme SandruneKit \
+              -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+              -derivedDataPath "${RUNNER_TEMP}/SandruneKitDerivedData"
+          else
+            echo "No available iPhone Simulator runtime found; build-for-testing verified Swift compile and link."
+          fi
 
       - name: Build and run Engram v2 unit tests (Apple Clang)
         run: |

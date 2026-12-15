@@ -122,12 +122,31 @@ class TestIOSBuildScript(unittest.TestCase):
             "-DGGML_METAL_EMBED_LIBRARY=ON",
             "-DBUILD_SHARED_LIBS=OFF",
             "sandrune_ios.mm",
+            "libggml-blas.a",
             "libtool",
             "xcodebuild",
             "-create-xcframework",
             "Sandrune.xcframework",
         ):
             self.assertIn(needle, out, f"Missing expected dry-run token: {needle}")
+
+    def test_build_script_scopes_static_libs_and_blocks_cmake_main_symbols(self) -> None:
+        text = BUILD_SCRIPT.read_text(encoding="utf-8")
+        for needle in (
+            'find "${slice_build}/src" "${slice_build}/ggml/src"',
+            "! -path '*/CMakeFiles/*'",
+            "! -name 'libsandrune.a'",
+            "libllama.a",
+            "libggml.a",
+            "libggml-base.a",
+            "libggml-cpu.a",
+            "libggml-metal.a",
+            "libggml-blas.a",
+            "! nm -gU",
+            "_main$",
+            "_info_compiler$",
+        ):
+            self.assertIn(needle, text, f"Missing expected build_xcframework.sh guard: {needle}")
 
     def test_unknown_flag_fails_closed(self) -> None:
         res = subprocess.run(
@@ -139,13 +158,18 @@ class TestIOSBuildScript(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0, "Unknown option must exit non-zero")
 
     def test_invalid_deployment_target_fails_closed(self) -> None:
-        res = subprocess.run(
-            [str(BUILD_SCRIPT), "--dry-run", "--deployment-target", "16.0;rm"],
-            cwd=REPO,
-            text=True,
-            capture_output=True,
-        )
-        self.assertNotEqual(res.returncode, 0, "Invalid deployment target must fail closed")
+        for bad_target in ("16.0;rm", "15.0", "15.5", "14.0"):
+            res = subprocess.run(
+                [str(BUILD_SCRIPT), "--dry-run", "--deployment-target", bad_target],
+                cwd=REPO,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(
+                res.returncode,
+                0,
+                f"Deployment target {bad_target!r} must fail closed",
+            )
 
 
 class TestIOSBridgeAndABISymmetry(unittest.TestCase):
@@ -188,13 +212,31 @@ class TestIOSBridgeAndABISymmetry(unittest.TestCase):
         for token in (
             "<os/proc.h>",
             "os_proc_available_memory()",
+            "TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR",
+            "@available(iOS 16.0, *)",
             "NSProcessInfo",
             "physicalMemory",
             "recommendedMaxWorkingSetSize",
             "KYANITE_ENGRAM_PATH",
+            "LFM2_ENGRAM_ADAPTER",
+            "llama_n_batch(lctx)",
             "SANDRUNE_IOS_ERR_OOM_HEADROOM",
+            "65536U",
+            "try {",
+            "catch (...)",
         ):
-            self.assertIn(token, bridge, f"Missing Jetsam/Metal/Engram token in bridge: {token}")
+            self.assertIn(token, bridge, f"Missing Jetsam/Metal/Engram/ABI token in bridge: {token}")
+
+        self.assertGreaterEqual(
+            bridge.count("TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR"),
+            2,
+            "Both <os/proc.h> include and os_proc_available_memory() call must exclude Simulator",
+        )
+        self.assertGreaterEqual(
+            bridge.count("catch (...)"),
+            4,
+            "All 4 throwing extern C entrypoints (memory_budget, init, generate, free) must catch C++ exceptions",
+        )
 
         init_idx = bridge.index("sandrune_ios_init(")
         init_body = bridge[init_idx:]
@@ -232,8 +274,19 @@ class TestIOSBridgeAndABISymmetry(unittest.TestCase):
             "maxTokens: Int32",
             "public func availableMemoryBytes() async -> UInt64",
             "deinit {",
+            "262_144",
+            "UnsafeRawBufferPointer",
+            "String(decoding:",
+            "UTF8.self",
+            "FileManager.default.fileExists",
+            "engramPath: String?",
         ):
             self.assertIn(token, swift, f"Missing Swift API contract token: {token}")
+        self.assertNotIn(
+            "String(cString: buffer)",
+            swift,
+            "generateText must decode exact byte count via UTF8, not NUL-truncated String(cString:)",
+        )
 
         tests_swift = TESTS_SWIFT.read_text(encoding="utf-8")
         self.assertIn("XCTestCase", tests_swift)
@@ -353,6 +406,11 @@ class TestIOSWorkflowSupplyChainAndASCII(unittest.TestCase):
             "Sandrune.xcframework",
             "lipo -info",
             "swift package dump-package",
+            "xcodebuild build-for-testing",
+            "-scheme SandruneKit",
+            "generic/platform=iOS Simulator",
+            "xcrun simctl list devices available",
+            "xcodebuild test",
             "python3 -m unittest -v tools/sandrune/test_ios_portability.py",
             "python3 -O -m unittest -v tools/sandrune/test_ios_portability.py",
         ):
