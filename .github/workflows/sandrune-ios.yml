@@ -100,15 +100,17 @@ jobs:
           swift package dump-package | python3 -c '
           import json, sys
           pkg = json.load(sys.stdin)
-          if pkg.get("name") != "SandruneKit":
-              raise SystemExit(f"Unexpected SwiftPM package name: {pkg.get(\"name\")}")
+          pkg_name = pkg.get("name")
+          if pkg_name != "SandruneKit":
+              raise SystemExit(f"Unexpected SwiftPM package name: {pkg_name}")
           targets = {t["name"]: t for t in pkg.get("targets", [])}
           expected = {"Sandrune", "SandruneKit", "SandruneKitTests"}
           missing = expected - set(targets)
           if missing:
               raise SystemExit(f"Missing SwiftPM targets: {sorted(missing)}")
-          if targets["Sandrune"].get("type") != "binary":
-              raise SystemExit(f"Expected binary target for Sandrune, got: {targets[\"Sandrune\"].get(\"type\")}")
+          bin_type = targets["Sandrune"].get("type")
+          if bin_type != "binary":
+              raise SystemExit(f"Expected binary target for Sandrune, got: {bin_type}")
           print("SWIFTPM_DUMP_PACKAGE_OK", sorted(targets))
           '
 
