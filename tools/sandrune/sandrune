@@ -2170,6 +2170,7 @@ def cmd_baremetal(args):
 
     bm_argv = [args.bm_cmd]
     if args.bm_cmd == "doctor":
+        bm_argv.extend(["--arch", args.arch])
         if args.json:
             bm_argv.append("--json")
     elif args.bm_cmd == "build":
@@ -2180,6 +2181,7 @@ def cmd_baremetal(args):
         reject_control_chars(args.prompt, "--prompt")
         out_dir = _bm_require_writable_out_dir(args.out, "--out", fresh_file_name="sandrune-bm.img")
         bm_argv.extend([
+            "--arch", args.arch,
             "--model", model_p,
             "--prompt", args.prompt,
             "--ctx", str(args.ctx),
@@ -2294,19 +2296,21 @@ def main():
     pbs.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     pbs.set_defaults(fn=cmd_bootstrap)
 
-    pbm = sub.add_parser("baremetal", help="Bootable x86-64 UEFI OS-less bare-metal mode")
+    pbm = sub.add_parser("baremetal", help="Bootable x86-64 / ARM64 UEFI OS-less bare-metal mode")
     bm_sub = pbm.add_subparsers(dest="bm_cmd", required=True)
 
-    pbm_doc = bm_sub.add_parser("doctor", help="Check bare-metal toolchain and QEMU/OVMF availability")
+    pbm_doc = bm_sub.add_parser("doctor", help="Check bare-metal toolchain and QEMU/UEFI availability")
+    pbm_doc.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
     pbm_doc.add_argument("--json", action="store_true")
     pbm_doc.set_defaults(fn=cmd_baremetal)
 
     pbm_bld = bm_sub.add_parser("build", help="Build bare-metal EFI payload and host CPU oracle")
-    pbm_bld.add_argument("--arch", default="x86_64", choices=["x86_64"])
+    pbm_bld.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
     pbm_bld.add_argument("--out", required=True)
     pbm_bld.set_defaults(fn=cmd_baremetal)
 
     pbm_img = bm_sub.add_parser("image", help="Build bootable GPT+FAT32 ESP image")
+    pbm_img.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
     pbm_img.add_argument("--model", required=True)
     pbm_img.add_argument("--prompt", default="Once")
     pbm_img.add_argument("--ctx", type=int, default=64)
@@ -2315,8 +2319,8 @@ def main():
     pbm_img.add_argument("--out", required=True)
     pbm_img.set_defaults(fn=cmd_baremetal)
 
-    pbm_tst = bm_sub.add_parser("test", help="Run full bare-metal parity and QEMU/OVMF test matrix")
-    pbm_tst.add_argument("--arch", default="x86_64", choices=["x86_64"])
+    pbm_tst = bm_sub.add_parser("test", help="Run full bare-metal parity and QEMU/UEFI test matrix")
+    pbm_tst.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
     pbm_tst.add_argument("--fixture", required=True)
     pbm_tst.add_argument("--out", required=True)
     pbm_tst.set_defaults(fn=cmd_baremetal)

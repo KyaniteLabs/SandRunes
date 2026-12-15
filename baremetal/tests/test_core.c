@@ -153,6 +153,199 @@ static int test_quant_kernels(void) {
         fprintf(stderr, "FAIL: q8_0 scalar=%g avx2=%g\n", q8_s, q8_a);
         return 0;
     }
+
+    /* Q8_0 dequant round-trip check */
+    float deq_q8[128];
+    bm_dequant_q8_0(w_q8, deq_q8, k);
+    for (uint32_t i = 0; i < k; ++i) {
+        if (!isfinite(deq_q8[i]) || fabsf(deq_q8[i] - a_f32[i]) > 0.05f) {
+            fprintf(stderr, "FAIL: q8_0 dequant idx=%u got=%g orig=%g\n", i, deq_q8[i], a_f32[i]);
+            return 0;
+        }
+    }
+
+    /* Q4_K and Q6_K scalar vs AVX2 + dequant exactness over 512 elements (2 QK_K superblocks) */
+    const uint32_t kk = 512u;
+    float xk_f32[512];
+    struct bm_block_q8_K x_q8k[2];
+    struct bm_block_q4_K w_q4k[2];
+    struct bm_block_q6_K w_q6k[2];
+    float deq_q4k[512];
+    float deq_q6k[512];
+
+    for (uint32_t i = 0; i < kk; ++i) {
+        xk_f32[i] = sinf((float)i * 0.19f) * 3.1f + cosf((float)i * 0.07f);
+    }
+    bm_quantize_row_q8_K(xk_f32, x_q8k, kk);
+
+    for (uint32_t ib = 0; ib < 2u; ++ib) {
+        w_q4k[ib].d = bm_f32_to_fp16(0.0625f * (float)(ib + 1u));
+        w_q4k[ib].dmin = bm_f32_to_fp16(0.03125f * (float)(ib + 1u));
+        for (uint32_t j = 0; j < BM_K_SCALE_SIZE; ++j) {
+            w_q4k[ib].scales[j] = (uint8_t)((ib * 17u + j * 11u + 5u) & 0xFFu);
+        }
+        for (uint32_t j = 0; j < 128u; ++j) {
+            uint8_t lo = (uint8_t)((ib * 7u + j * 3u) & 0x0Fu);
+            uint8_t hi = (uint8_t)((ib * 5u + j * 9u + 1u) & 0x0Fu);
+            w_q4k[ib].qs[j] = (uint8_t)(lo | (hi << 4));
+        }
+
+        w_q6k[ib].d = bm_f32_to_fp16(0.05f * (float)(ib + 1u));
+        for (uint32_t j = 0; j < 128u; ++j) {
+            w_q6k[ib].ql[j] = (uint8_t)((ib * 13u + j * 5u + 3u) & 0xFFu);
+        }
+        for (uint32_t j = 0; j < 64u; ++j) {
+            w_q6k[ib].qh[j] = (uint8_t)((ib * 29u + j * 7u + 1u) & 0xFFu);
+        }
+        for (uint32_t j = 0; j < 16u; ++j) {
+            w_q6k[ib].scales[j] = (int8_t)(((int32_t)(ib * 11u + j * 9u) % 61) - 30);
+        }
+    }
+
+    bm_dequant_q4_K(w_q4k, deq_q4k, kk);
+    bm_dequant_q6_K(w_q6k, deq_q6k, kk);
+    float q4k_ref_f32 = bm_dot_f32_scalar(deq_q4k, xk_f32, kk);
+    float q6k_ref_f32 = bm_dot_f32_scalar(deq_q6k, xk_f32, kk);
+
+    float q4k_s = bm_dot_q4_K_q8_K_scalar(w_q4k, x_q8k, kk);
+    float q4k_a = bm_dot_q4_K_q8_K_avx2(w_q4k, x_q8k, kk);
+    if (fabsf(q4k_s - q4k_a) > 1e-3f) {
+        fprintf(stderr, "FAIL: q4_K scalar=%g avx2=%g\n", q4k_s, q4k_a);
+        return 0;
+    }
+    if (fabsf(q4k_s - q4k_ref_f32) / (fabsf(q4k_ref_f32) + 1.0f) > 2e-2f) {
+        fprintf(stderr, "FAIL: q4_K dot=%g vs dequant_f32=%g\n", q4k_s, q4k_ref_f32);
+        return 0;
+    }
+
+    float q6k_s = bm_dot_q6_K_q8_K_scalar(w_q6k, x_q8k, kk);
+    float q6k_a = bm_dot_q6_K_q8_K_avx2(w_q6k, x_q8k, kk);
+    if (fabsf(q6k_s - q6k_a) > 1e-3f) {
+        fprintf(stderr, "FAIL: q6_K scalar=%g avx2=%g\n", q6k_s, q6k_a);
+        return 0;
+    }
+    if (fabsf(q6k_s - q6k_ref_f32) / (fabsf(q6k_ref_f32) + 1.0f) > 2e-2f) {
+        fprintf(stderr, "FAIL: q6_K dot=%g vs dequant_f32=%g\n", q6k_s, q6k_ref_f32);
+        return 0;
+    }
+    return 1;
+}
+
+static int test_smp_partition(void) {
+    const uint32_t worker_counts[] = { 1u, 2u, 3u, 4u, 7u, 16u };
+    const uint32_t ranges[][2] = {
+        { 0u, 1u }, { 0u, 3u }, { 0u, 64u }, { 0u, 172u }, { 5u, 517u }, { 10u, 10u }
+    };
+    for (size_t wi = 0; wi < sizeof(worker_counts) / sizeof(worker_counts[0]); ++wi) {
+        uint32_t nw = worker_counts[wi];
+        for (size_t ri = 0; ri < sizeof(ranges) / sizeof(ranges[0]); ++ri) {
+            uint32_t lo = ranges[ri][0];
+            uint32_t hi = ranges[ri][1];
+            uint32_t cur = lo;
+            uint32_t total_seen = 0u;
+            for (uint32_t w = 0; w < nw; ++w) {
+                uint32_t wlo = 0u, whi = 0u;
+                bm_smp_partition(lo, hi, w, nw, &wlo, &whi);
+                if (wlo > whi || wlo != cur || whi > hi) {
+                    fprintf(stderr, "FAIL: smp_partition [%u,%u) w=%u/%u -> [%u,%u)\n",
+                            lo, hi, w, nw, wlo, whi);
+                    return 0;
+                }
+                total_seen += (whi - wlo);
+                cur = whi;
+            }
+            if (cur != hi || total_seen != (hi - lo)) {
+                fprintf(stderr, "FAIL: smp_partition incomplete coverage [%u,%u) nw=%u\n", lo, hi, nw);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static uint8_t fix_acpi_checksum(uint8_t * tbl, size_t len) {
+    tbl[9] = 0u;
+    uint8_t s = 0u;
+    for (size_t i = 0; i < len; ++i) s = (uint8_t)(s + tbl[i]);
+    tbl[9] = (uint8_t)(0u - s);
+    return tbl[9];
+}
+
+static int test_acpi_madt_parser(void) {
+    uint8_t madt[256];
+    memset(madt, 0, sizeof(madt));
+    memcpy(madt + 0, "APIC", 4);
+    uint32_t lapic = 0xFEE00000u;
+    memcpy(madt + 36, &lapic, 4);
+
+    /* Add 6 entries: enabled(0), enabled(1), duplicate(1), disabled(2), online-capable(3), override */
+    size_t off = 44u;
+    const uint8_t entries_lapic[5][8] = {
+        { 0u, 8u, 0u, 0u, 1u, 0u, 0u, 0u }, /* enabled apic 0 */
+        { 0u, 8u, 1u, 2u, 1u, 0u, 0u, 0u }, /* enabled apic 2 */
+        { 0u, 8u, 2u, 2u, 1u, 0u, 0u, 0u }, /* duplicate apic 2 */
+        { 0u, 8u, 3u, 4u, 0u, 0u, 0u, 0u }, /* disabled apic 4 */
+        { 0u, 8u, 4u, 6u, 2u, 0u, 0u, 0u }  /* online-capable apic 6 */
+    };
+    for (int i = 0; i < 5; ++i) {
+        memcpy(madt + off, entries_lapic[i], 8u);
+        off += 8u;
+    }
+    /* Type 5 LAPIC Address Override (12 bytes) */
+    madt[off + 0] = 5u;
+    madt[off + 1] = 12u;
+    uint64_t ov = 0xFEE01000ull;
+    memcpy(madt + off + 4, &ov, 8u);
+    off += 12u;
+
+    uint32_t tlen = (uint32_t)off;
+    memcpy(madt + 4, &tlen, 4u);
+    fix_acpi_checksum(madt, tlen);
+
+    struct bm_madt_info info;
+    if (bm_acpi_parse_madt(madt, tlen, &info) != BM_OK) {
+        fprintf(stderr, "FAIL: valid MADT rejected\n");
+        return 0;
+    }
+    if (!info.madt_found || info.lapic_phys != ov || info.n_cpus != 3u ||
+        info.apic_ids[0] != 0u || info.apic_ids[1] != 2u || info.apic_ids[2] != 6u) {
+        fprintf(stderr, "FAIL: valid MADT parsed wrong values n_cpus=%u lapic=0x%llx\n",
+                info.n_cpus, (unsigned long long)info.lapic_phys);
+        return 0;
+    }
+
+    /* Negative: bad checksum */
+    madt[9] ^= 0xFFu;
+    if (bm_acpi_parse_madt(madt, tlen, &info) == BM_OK) {
+        fprintf(stderr, "FAIL: bad checksum MADT accepted\n");
+        return 0;
+    }
+    fix_acpi_checksum(madt, tlen);
+
+    /* Negative: bad signature */
+    madt[0] = 'X';
+    fix_acpi_checksum(madt, tlen);
+    if (bm_acpi_parse_madt(madt, tlen, &info) == BM_OK) {
+        fprintf(stderr, "FAIL: bad signature MADT accepted\n");
+        return 0;
+    }
+    madt[0] = 'A';
+    fix_acpi_checksum(madt, tlen);
+
+    /* Negative: truncated */
+    if (bm_acpi_parse_madt(madt, 32u, &info) == BM_OK ||
+        bm_acpi_parse_madt(madt, tlen - 4u, &info) == BM_OK) {
+        fprintf(stderr, "FAIL: truncated MADT accepted\n");
+        return 0;
+    }
+
+    /* Negative: zero entry length (infinite loop guard) */
+    madt[45] = 0u;
+    fix_acpi_checksum(madt, tlen);
+    if (bm_acpi_parse_madt(madt, tlen, &info) == BM_OK) {
+        fprintf(stderr, "FAIL: zero-length MADT entry accepted\n");
+        return 0;
+    }
     return 1;
 }
 
@@ -846,6 +1039,8 @@ int main(int argc, char ** argv) {
     if (!test_math_accuracy()) return 1;
     if (!test_quant_kernels()) return 1;
     if (!test_q8_tie_breaking()) return 1;
+    if (!test_smp_partition()) return 1;
+    if (!test_acpi_madt_parser()) return 1;
     if (!test_scratch_width_2048()) return 1;
     if (!test_run_unaligned_vocab()) return 1;
     if (!test_console_clip_and_sentinel()) return 1;
@@ -868,7 +1063,23 @@ EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) { (void)image; (
 EFI_STATUS bm_capture_gop(struct bm_boot * b) { (void)b; return EFI_SUCCESS; }
 int bm_paging_build_and_verify(struct bm_boot * b) { (void)b; return BM_OK; }
 uint32_t bm_cpu_init_simd(void) { return BM_CPU_SSE2; }
+int bm_cpu_init_pat(uint64_t * out_pat) { if (out_pat) *out_pat = 0x0007040100070406ull; return BM_OK; }
 void bm_setup_sys_tables(struct bm_boot * b) { (void)b; }
+void bm_smp_prepare_trampoline(const struct bm_boot * b) { (void)b; }
+uint32_t bm_smp_init(const struct bm_boot * b) { (void)b; return 4u; }
+uint32_t bm_smp_num_cores(void) { return 4u; }
+uint32_t bm_smp_pat_ok(void) { return 1u; }
+uint64_t bm_smp_worker_rows(uint32_t worker_idx) { (void)worker_idx; return 0ull; }
+void bm_smp_reset_stats(void) {}
+uint64_t bm_read_cycles(void) { return 0ull; }
+void bm_smp_parallel_for(uint32_t lo, uint32_t hi, bm_smp_fn fn, void * ctx) {
+    /* Simulate 4-core disjoint row sharding in hosted parity tests */
+    for (uint32_t w = 0u; w < 4u; ++w) {
+        uint32_t wlo = 0u, whi = 0u;
+        bm_smp_partition(lo, hi, w, 4u, &wlo, &whi);
+        if (wlo < whi) fn(ctx, wlo, whi, w);
+    }
+}
 void bm_uart_init(void) {}
 void bm_uart_putc(char c) { (void)c; }
 void bm_uart_puts(const char * s) { (void)s; }

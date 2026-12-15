@@ -3,10 +3,41 @@
 EFI_SYSTEM_TABLE * g_st = NULL;
 
 void bm_setup_sys_tables(struct bm_boot * b);
+#if defined(__x86_64__) || defined(_M_X64)
+void bm_smp_prepare_trampoline(const struct bm_boot * b);
+#endif
 
 static const EFI_GUID GUID_LOADED_IMAGE = {
     0x5B1B31A1u, 0x9562u, 0x11d2u, {0x8Eu, 0x3Fu, 0x00u, 0xA0u, 0xC9u, 0x69u, 0x72u, 0x3Bu}
 };
+
+#if defined(__x86_64__) || defined(_M_X64)
+static const EFI_GUID GUID_ACPI_20 = {
+    0x8868e871u, 0xe4f1u, 0x11d3u, {0xbcu, 0x22u, 0x00u, 0x80u, 0xc7u, 0x3cu, 0x88u, 0x81u}
+};
+
+static const EFI_GUID GUID_ACPI_10 = {
+    0xeb9d2d30u, 0x2d88u, 0x11d3u, {0x9au, 0x16u, 0x00u, 0x90u, 0x27u, 0x3fu, 0xc1u, 0x4du}
+};
+
+static uint64_t find_acpi_rsdp(const EFI_SYSTEM_TABLE * st) {
+    if (!st || !st->ConfigurationTable || st->NumberOfTableEntries == 0u) {
+        return 0ull;
+    }
+    const EFI_CONFIGURATION_TABLE * tbl = (const EFI_CONFIGURATION_TABLE *)st->ConfigurationTable;
+    uint64_t rsdp1 = 0ull;
+    const uintptr_t n = (st->NumberOfTableEntries > 4096u) ? 4096u : st->NumberOfTableEntries;
+    for (uintptr_t i = 0; i < n; ++i) {
+        if (bm_memcmp(&tbl[i].VendorGuid, &GUID_ACPI_20, sizeof(EFI_GUID)) == 0 && tbl[i].VendorTable) {
+            return (uint64_t)(uintptr_t)tbl[i].VendorTable;
+        }
+        if (bm_memcmp(&tbl[i].VendorGuid, &GUID_ACPI_10, sizeof(EFI_GUID)) == 0 && tbl[i].VendorTable) {
+            rsdp1 = (uint64_t)(uintptr_t)tbl[i].VendorTable;
+        }
+    }
+    return rsdp1;
+}
+#endif
 
 /* Referenced relocated pointer in boot descriptor */
 static const uint32_t g_reloc_sentinel = 0x5352424Du;
@@ -166,6 +197,19 @@ static EFI_STATUS alloc_loader_pages(uintptr_t pages, uint64_t * out_phys) {
     return EFI_SUCCESS;
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+static EFI_STATUS alloc_loader_pages_below(uintptr_t pages, uint64_t max_addr, uint64_t * out_phys) {
+    EFI_PHYSICAL_ADDRESS phys = max_addr;
+    EFI_STATUS st = g_st->BootServices->AllocatePages(AllocateMaxAddress, EfiLoaderData, pages, &phys);
+    if (st != EFI_SUCCESS || phys == 0ull || phys > max_addr) {
+        return (st != EFI_SUCCESS) ? st : EFI_OUT_OF_RESOURCES;
+    }
+    bm_memset((void *)(uintptr_t)phys, 0, pages * BM_PAGE_SIZE);
+    *out_phys = (uint64_t)phys;
+    return EFI_SUCCESS;
+}
+#endif
+
 static void ci_fail_pre_ebs(const char * stage, int err) {
     bm_uart_puts("BM1 ERROR stage=");
     bm_uart_puts(stage);
@@ -225,10 +269,21 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE * st) {
     const uintptr_t pt_pages = 512u;   /* 2 MiB */
     const uintptr_t ll_pages = 1024u;  /* 4 MiB so at least one 2 MiB aligned window fits inside */
 
+    EFI_STATUS pt_st = EFI_OUT_OF_RESOURCES;
+#if defined(__x86_64__) || defined(_M_X64)
+    /* Keep page tables below 4 GiB so 32-bit AP trampoline can load CR3 */
+    pt_st = alloc_loader_pages_below(pt_pages, 0xFFFFF000ull, &pt_phys);
+    if (pt_st != EFI_SUCCESS) {
+        pt_st = alloc_loader_pages(pt_pages, &pt_phys);
+    }
+#else
+    pt_st = alloc_loader_pages(pt_pages, &pt_phys);
+#endif
+
     if (alloc_loader_pages(1u + stack_pages, &stack_region) != EFI_SUCCESS ||
         alloc_loader_pages(1u + ist_pages, &ist_region) != EFI_SUCCESS ||
         alloc_loader_pages(1u, &tbl_phys) != EFI_SUCCESS ||
-        alloc_loader_pages(pt_pages, &pt_phys) != EFI_SUCCESS ||
+        pt_st != EFI_SUCCESS ||
         alloc_loader_pages(ll_pages, &ll_region) != EFI_SUCCESS) {
         ci_fail_pre_ebs("alloc_sys", BM_ERR_OOM);
         return EFI_OUT_OF_RESOURCES;
@@ -250,6 +305,47 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE * st) {
     g_boot.large_leaf_test_phys = ll_aligned;
     g_boot.large_leaf_test_size = BM_LARGE_PAGE_SIZE;
 
+#if defined(__x86_64__) || defined(_M_X64)
+    g_boot.rsdp_phys = find_acpi_rsdp(st);
+    if (bm_acpi_discover_madt(g_boot.rsdp_phys, &g_boot.madt) == BM_OK &&
+        g_boot.madt.n_cpus > 1u &&
+        pt_phys < 0x100000000ull) {
+        uint64_t tramp = 0ull;
+        if (alloc_loader_pages_below(1u, 0x9F000ull, &tramp) == EFI_SUCCESS &&
+            tramp >= BM_PAGE_SIZE && tramp < 0x100000ull) {
+            g_boot.trampoline_phys = tramp;
+            uint32_t want_aps = g_boot.madt.n_cpus - 1u;
+            if (want_aps > BM_MAX_CPUS - 1u) {
+                want_aps = BM_MAX_CPUS - 1u;
+            }
+            const uintptr_t ap_stack_pages = 4u; /* 16 KiB per AP */
+            const uintptr_t ap_ist_pages = 2u;   /* 8 KiB per AP */
+            uint32_t allocated = 0u;
+            for (uint32_t a = 0; a < want_aps; ++a) {
+                uint64_t ap_stk = 0ull, ap_ist = 0ull, ap_tbl = 0ull;
+                if (alloc_loader_pages(1u + ap_stack_pages, &ap_stk) != EFI_SUCCESS ||
+                    alloc_loader_pages(1u + ap_ist_pages, &ap_ist) != EFI_SUCCESS ||
+                    alloc_loader_pages(1u, &ap_tbl) != EFI_SUCCESS) {
+                    break;
+                }
+                struct bm_ap_mem * am = &g_boot.ap_mem[allocated];
+                am->stack_guard_phys = ap_stk;
+                am->stack_base_phys  = ap_stk + BM_PAGE_SIZE;
+                am->stack_top        = am->stack_base_phys + ap_stack_pages * BM_PAGE_SIZE;
+                am->ist_guard_phys   = ap_ist;
+                am->ist_base_phys    = ap_ist + BM_PAGE_SIZE;
+                am->ist_top          = am->ist_base_phys + ap_ist_pages * BM_PAGE_SIZE;
+                am->sys_tables_phys  = ap_tbl;
+                ++allocated;
+            }
+            if (allocated > 0u) {
+                g_boot.n_ap_mem = allocated;
+                g_boot.smp_enabled = 1u;
+            }
+        }
+    }
+#endif
+
     /* Disable firmware watchdog before taking final memory map */
     st->BootServices->SetWatchdogTimer(0u, 0ull, 0u, NULL);
 
@@ -265,7 +361,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE * st) {
 
     /* Discard firmware interfaces completely */
     g_st = NULL;
+#if defined(__x86_64__) || defined(_M_X64)
     __asm__ __volatile__("cli; cld");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ __volatile__("msr daifset, #0xf" ::: "memory");
+#endif
 
     g_boot.cpu_features = bm_cpu_init_simd();
     bm_setup_sys_tables(&g_boot);
@@ -278,6 +378,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE * st) {
 #endif
         bm_halt_forever();
     }
+
+#if defined(__x86_64__) || defined(_M_X64)
+    bm_smp_prepare_trampoline(&g_boot);
+#endif
 
     bm_enter(&g_boot);
 }

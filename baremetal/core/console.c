@@ -33,6 +33,8 @@ static uint32_t crc32_update(uint32_t crc, const uint8_t * data, size_t n) {
 static void wc_fence(void) {
 #if defined(__x86_64__) || defined(_M_X64)
     __asm__ __volatile__("sfence" ::: "memory");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ __volatile__("dsb sy" ::: "memory");
 #endif
 }
 

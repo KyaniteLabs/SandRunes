@@ -47,16 +47,16 @@ jobs:
             qemu-system-x86 ovmf mtools dosfstools gdisk
           sha256sum /usr/share/OVMF/*.fd
 
-      - name: Doctor & PE32+ build check
+      - name: Doctor & PE32+ build check (x86_64)
         run: |
-          python3 tools/sandrune/sandrune baremetal doctor
+          python3 tools/sandrune/sandrune baremetal doctor --arch x86_64
           mkdir -p /tmp/bm-build
           python3 tools/sandrune/sandrune baremetal build --arch x86_64 --out /tmp/bm-build
 
       - name: Run unit tests including GPT/FAT32 ESP check
         run: python3 -m unittest discover -s baremetal/tests -p "test_*.py" -v
 
-      - name: Fetch pinned stories260K.gguf fixture & verify QEMU/OVMF parity
+      - name: Fetch pinned stories260K.gguf fixture & verify QEMU/OVMF SMP + K-quant parity
         run: |
           python3 - <<'EOF'
           import hashlib, json, urllib.request
@@ -78,3 +78,48 @@ jobs:
           EOF
           mkdir -p /tmp/bm-test
           python3 tools/sandrune/sandrune baremetal test --arch x86_64 --fixture /tmp/stories260K.gguf --out /tmp/bm-test
+
+  uefi-qemu-aarch64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install bare-metal toolchain and QEMU/AAVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates clang lld llvm make cmake ninja-build g++ python3 \
+            qemu-system-arm qemu-efi-aarch64 mtools dosfstools gdisk
+          dpkg-query -W -f='${Package}=${Version}\n' \
+            ca-certificates clang lld llvm make cmake ninja-build g++ python3 \
+            qemu-system-arm qemu-efi-aarch64 mtools dosfstools gdisk
+          sha256sum /usr/share/AAVMF/*.fd
+
+      - name: Doctor & PE32+ build check (aarch64)
+        run: |
+          python3 tools/sandrune/sandrune baremetal doctor --arch aarch64
+          mkdir -p /tmp/bm-build-arm64
+          python3 tools/sandrune/sandrune baremetal build --arch aarch64 --out /tmp/bm-build-arm64
+
+      - name: Fetch pinned stories260K.gguf fixture & verify QEMU/AAVMF ARM64 NEON parity
+        run: |
+          python3 - <<'EOF'
+          import hashlib, json, urllib.request
+          from pathlib import Path
+
+          lock = json.loads(Path("baremetal/tests/fixture.lock").read_text(encoding="utf-8"))
+          url = (
+              f"https://huggingface.co/{lock['repo']}/resolve/"
+              f"{lock['revision']}/{lock['name']}"
+          )
+          dst = Path("/tmp") / lock["name"]
+          urllib.request.urlretrieve(url, dst)
+          data = dst.read_bytes()
+          if len(data) != lock["size_bytes"]:
+              raise SystemExit(f"Fixture byte size mismatch: {len(data)} != {lock['size_bytes']}")
+          actual_sha = hashlib.sha256(data).hexdigest()
+          if actual_sha != lock["sha256"]:
+              raise SystemExit(f"Fixture SHA-256 mismatch: {actual_sha} != {lock['sha256']}")
+          EOF
+          mkdir -p /tmp/bm-test-arm64
+          python3 tools/sandrune/sandrune baremetal test --arch aarch64 --fixture /tmp/stories260K.gguf --out /tmp/bm-test-arm64

@@ -28,7 +28,8 @@ enum bm_err {
     BM_ERR_GOP = -10,
     BM_ERR_EBS = -11,
     BM_ERR_MMU = -12,
-    BM_ERR_SERIAL = -13
+    BM_ERR_SERIAL = -13,
+    BM_ERR_SMP = -14
 };
 
 enum bm_pix_fmt {
@@ -37,10 +38,34 @@ enum bm_pix_fmt {
 };
 
 enum bm_cpu_feat {
-    BM_CPU_SSE2 = 1u << 0,
-    BM_CPU_AVX2 = 1u << 1,
-    BM_CPU_FMA  = 1u << 2,
-    BM_CPU_F16C = 1u << 3
+    BM_CPU_SSE2    = 1u << 0,
+    BM_CPU_AVX2    = 1u << 1,
+    BM_CPU_FMA     = 1u << 2,
+    BM_CPU_F16C    = 1u << 3,
+    BM_CPU_NEON    = 1u << 4,
+    BM_CPU_DOTPROD = 1u << 5,
+    BM_CPU_I8MM    = 1u << 6
+};
+
+#define BM_MAX_CPUS 16u
+
+struct bm_madt_info {
+    uint64_t lapic_phys;
+    uint32_t n_cpus;
+    uint32_t madt_found;
+    uint8_t  apic_ids[BM_MAX_CPUS];
+};
+
+struct bm_ap_mem {
+    uint64_t stack_guard_phys;
+    uint64_t stack_base_phys;
+    uint64_t stack_top;
+    uint64_t ist_guard_phys;
+    uint64_t ist_base_phys;
+    uint64_t ist_top;
+    uint64_t sys_tables_phys;
+    uint32_t apic_id;
+    uint32_t pad;
 };
 
 struct bm_span {
@@ -126,11 +151,19 @@ struct bm_boot {
     uint32_t ci_mode;
     uint32_t num_sections;
     struct bm_pe_section sections[BM_MAX_PE_SECTIONS];
+    uint64_t rsdp_phys;
+    uint64_t trampoline_phys;
+    struct bm_madt_info madt;
+    uint32_t n_ap_mem;
+    uint32_t smp_enabled;
+    struct bm_ap_mem ap_mem[BM_MAX_CPUS];
 };
 
 _Static_assert(sizeof(struct bm_gop_info) == 32, "bm_gop_info layout");
 _Static_assert(sizeof(struct bm_mem_map_info) == 32, "bm_mem_map_info layout");
 _Static_assert((sizeof(struct bm_boot) % 8u) == 0u, "bm_boot alignment");
+_Static_assert(sizeof(struct bm_madt_info) == 32, "bm_madt_info layout");
+_Static_assert(sizeof(struct bm_ap_mem) == 64, "bm_ap_mem layout");
 
 struct bm_trap_frame {
     uint64_t rax;
@@ -201,8 +234,31 @@ _Noreturn void bm_ci_exit(uint32_t code);
 _Noreturn void bm_halt_forever(void);
 
 uint32_t bm_cpu_init_simd(void);
+int bm_cpu_init_pat(uint64_t * out_pat);
 int bm_cpu_verify_priv_and_state(const struct bm_boot * b);
 int bm_paging_build_and_verify(struct bm_boot * b);
+uint64_t bm_read_cycles(void);
+
+/* ACPI MADT + SMP multi-core execution */
+typedef void (*bm_smp_fn)(void * ctx, uint32_t lo, uint32_t hi, uint32_t worker_idx);
+
+void bm_smp_partition(
+    uint32_t lo,
+    uint32_t hi,
+    uint32_t worker_idx,
+    uint32_t n_workers,
+    uint32_t * out_lo,
+    uint32_t * out_hi);
+
+int bm_acpi_parse_madt(const uint8_t * madt, size_t len, struct bm_madt_info * out);
+int bm_acpi_discover_madt(uint64_t rsdp_phys, struct bm_madt_info * out);
+
+uint32_t bm_smp_init(const struct bm_boot * b);
+uint32_t bm_smp_num_cores(void);
+uint32_t bm_smp_pat_ok(void);
+uint64_t bm_smp_worker_rows(uint32_t worker_idx);
+void bm_smp_reset_stats(void);
+void bm_smp_parallel_for(uint32_t lo, uint32_t hi, bm_smp_fn fn, void * ctx);
 
 _Noreturn void bm_enter(struct bm_boot * b);
 _Noreturn void bm_trap(struct bm_trap_frame * f);

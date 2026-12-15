@@ -168,9 +168,15 @@ _Noreturn void bm_main(const struct bm_boot * b) {
     bm_uart_put_u64(b->ebs_retries);
     bm_uart_putc('\n');
 
-    const uint32_t use_avx2 = ((b->cpu_features & (BM_CPU_AVX2 | BM_CPU_FMA)) == (BM_CPU_AVX2 | BM_CPU_FMA)) ? 1u : 0u;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint32_t use_simd = ((b->cpu_features & BM_CPU_NEON) != 0u) ? 1u : 0u;
+    const char * cpu_path_name = use_simd ? "NEON" : "SCALAR";
+#else
+    const uint32_t use_simd = ((b->cpu_features & (BM_CPU_AVX2 | BM_CPU_FMA)) == (BM_CPU_AVX2 | BM_CPU_FMA)) ? 1u : 0u;
+    const char * cpu_path_name = use_simd ? "AVX2_FMA" : "SSE2";
+#endif
     bm_uart_puts("BM1 CPU_PATH path=");
-    bm_uart_puts(use_avx2 ? "AVX2_FMA" : "SSE2");
+    bm_uart_puts(cpu_path_name);
     bm_uart_puts(" feat=");
     bm_uart_put_hex(b->cpu_features);
     bm_uart_putc('\n');
@@ -186,6 +192,13 @@ _Noreturn void bm_main(const struct bm_boot * b) {
     bm_uart_puts(" wc=");
     bm_uart_put_u64(b->pat_wc_idx);
     bm_uart_puts(" large_2m=1 guard_ok=1 nx_ok=1 wp_ok=1\n");
+
+    const uint32_t n_cores = bm_smp_init(b);
+    bm_uart_puts("BM1 SMP_OK cores=");
+    bm_uart_put_u64(n_cores);
+    bm_uart_puts(" pat_ok=");
+    bm_uart_put_u64(bm_smp_pat_ok());
+    bm_uart_putc('\n');
 
     struct bm_console con;
     int gop_rc = bm_console_init(&con, &b->gop);
@@ -242,7 +255,7 @@ _Noreturn void bm_main(const struct bm_boot * b) {
     }
 
     struct bm_ctx ctx;
-    int ctx_rc = bm_ctx_init(&ctx, &model, run.n_ctx, use_avx2, &arena);
+    int ctx_rc = bm_ctx_init(&ctx, &model, run.n_ctx, use_simd, &arena);
     if (ctx_rc != BM_OK) {
         fail_and_exit(b, "ctx_init", ctx_rc);
     }
@@ -251,6 +264,9 @@ _Noreturn void bm_main(const struct bm_boot * b) {
     if (!logits) {
         fail_and_exit(b, "logits_alloc", BM_ERR_OOM);
     }
+
+    bm_smp_reset_stats();
+    const uint64_t cyc_start = bm_read_cycles();
 
     struct bm_emit_ctx emit_ctx = { &con, &run };
     struct bm_gen_stats gen_stats;
@@ -263,11 +279,22 @@ _Noreturn void bm_main(const struct bm_boot * b) {
         on_gen_token,
         &emit_ctx,
         &gen_stats);
+    const uint64_t cyc_end = bm_read_cycles();
     if (gen_rc != BM_OK) {
         fail_and_exit(b, gen_stats.fail_stage ? gen_stats.fail_stage : "generate", gen_rc);
     }
 
     bm_console_puts(&con, "\n");
+    bm_uart_puts("BM1 SMP_STATS cores=");
+    bm_uart_put_u64(n_cores);
+    bm_uart_puts(" cycles=");
+    bm_uart_put_u64(cyc_end - cyc_start);
+    bm_uart_puts(" rows=");
+    for (uint32_t w = 0u; w < n_cores; ++w) {
+        if (w > 0u) bm_uart_putc(',');
+        bm_uart_put_u64(bm_smp_worker_rows(w));
+    }
+    bm_uart_putc('\n');
     bm_uart_puts("BM1 GOP_DIGEST x=0 y=0 w=128 h=16 crc=");
     bm_uart_put_hex32(gop_crc);
     bm_uart_puts(" sentinel=");

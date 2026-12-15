@@ -72,6 +72,60 @@ static inline uint64_t read_msr(uint32_t msr) {
     return ((uint64_t)hi << 32) | (uint64_t)lo;
 }
 
+static inline void write_msr(uint32_t msr, uint64_t v) {
+    uint32_t lo = (uint32_t)(v & 0xffffffffu);
+    uint32_t hi = (uint32_t)(v >> 32);
+    __asm__ __volatile__("wrmsr" : : "c"(msr), "a"(lo), "d"(hi) : "memory");
+}
+
+static inline void write_cr3(uint64_t v) {
+    __asm__ __volatile__("mov %0, %%cr3" : : "r"(v) : "memory");
+}
+
+uint64_t bm_read_cycles(void) {
+    uint32_t lo = 0u, hi = 0u;
+    __asm__ __volatile__("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+/* Architectural PAT setup: PA0=WB(6), PA1=WT(4), PA2=UC-(7), PA3=UC(0), PA4=WC(1) */
+#define BM_PAT_TARGET 0x0007040100070406ull
+
+int bm_cpu_init_pat(uint64_t * out_pat) {
+    uint32_t a1 = 0u, b1 = 0u, c1 = 0u, d1 = 0u;
+    cpuid_count(1u, 0u, &a1, &b1, &c1, &d1);
+    if ((d1 & (1u << 16)) == 0u) {
+        return BM_ERR_MMU;
+    }
+
+    uint64_t cr0_orig = read_cr0();
+    uint64_t cr0_cd = (cr0_orig | (1ull << 30)) & ~(1ull << 29);
+    write_cr0(cr0_cd);
+    __asm__ __volatile__("wbinvd" ::: "memory");
+    write_cr3(read_cr3());
+
+    write_msr(0x00000277u, BM_PAT_TARGET);
+
+    __asm__ __volatile__("wbinvd" ::: "memory");
+    write_cr3(read_cr3());
+    write_cr0(cr0_orig);
+
+    uint64_t rb = read_msr(0x00000277u);
+    if (out_pat) {
+        *out_pat = rb;
+    }
+    if (rb != BM_PAT_TARGET) {
+        return BM_ERR_MMU;
+    }
+    /* Verify WB=0, UC=3, WC=4 on readback */
+    if (((rb >> 0) & 0xFFu) != 0x06u ||
+        ((rb >> 24) & 0xFFu) != 0x00u ||
+        ((rb >> 32) & 0xFFu) != 0x01u) {
+        return BM_ERR_MMU;
+    }
+    return BM_OK;
+}
+
 static inline uint64_t xgetbv0(void) {
     uint32_t lo = 0, hi = 0;
     __asm__ __volatile__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0u));
@@ -84,8 +138,8 @@ static inline void xsetbv0(uint64_t v) {
     __asm__ __volatile__("xsetbv" : : "c"(0u), "a"(lo), "d"(hi));
 }
 
-void bm_setup_sys_tables(struct bm_boot * b) {
-    struct bm_sys_tables * tbl = (struct bm_sys_tables *)(uintptr_t)b->gdt_tss_idt_phys;
+void bm_setup_sys_tables_at(uint64_t tbl_phys, uint64_t ist_top) {
+    struct bm_sys_tables * tbl = (struct bm_sys_tables *)(uintptr_t)tbl_phys;
     bm_memset(tbl, 0, sizeof(*tbl));
 
     /* 0x00: null, 0x08: 64-bit code, 0x10: 64-bit data, 0x18..0x20: 16-byte TSS */
@@ -103,7 +157,7 @@ void bm_setup_sys_tables(struct bm_boot * b) {
     tbl->gdt[4] = (tss_base >> 32) & 0xFFFFFFFFull;
 
     /* IST1 at TSS offset 36 */
-    uint64_t ist1 = b->ist_top;
+    uint64_t ist1 = ist_top;
     bm_memcpy(tbl->tss + 36, &ist1, sizeof(ist1));
     uint16_t iopb = (uint16_t)sizeof(tbl->tss);
     bm_memcpy(tbl->tss + 102, &iopb, sizeof(iopb));
@@ -123,6 +177,10 @@ void bm_setup_sys_tables(struct bm_boot * b) {
     tbl->gdtr.base = (uint64_t)(uintptr_t)tbl->gdt;
     tbl->idtr.limit = (uint16_t)(sizeof(tbl->idt) - 1u);
     tbl->idtr.base = (uint64_t)(uintptr_t)tbl->idt;
+}
+
+void bm_setup_sys_tables(struct bm_boot * b) {
+    bm_setup_sys_tables_at(b->gdt_tss_idt_phys, b->ist_top);
 }
 
 uint32_t bm_cpu_init_simd(void) {
@@ -262,6 +320,17 @@ int bm_cpu_verify_priv_and_state(const struct bm_boot * b) {
     if (!sw_walk_check(b->cr3_phys, b->stack_base_phys, &pres, &rw, &nx, &ps2m) || !pres || !rw || !nx) return BM_ERR_MMU;
     /* Large leaf test must span a real 2 MiB leaf */
     if (!sw_walk_check(b->cr3_phys, b->large_leaf_test_phys, &pres, &rw, &nx, &ps2m) || !pres || !rw || !nx || !ps2m) return BM_ERR_MMU;
+
+    if (b->smp_enabled) {
+        /* Trampoline must be strict W^X (R-X, not writable) */
+        if (!sw_walk_check(b->cr3_phys, b->trampoline_phys, &pres, &rw, &nx, &ps2m) || !pres || rw || nx) return BM_ERR_MMU;
+        /* LAPIC MMIO must be RW-NX */
+        if (!sw_walk_check(b->cr3_phys, b->madt.lapic_phys, &pres, &rw, &nx, &ps2m) || !pres || !rw || !nx) return BM_ERR_MMU;
+        for (uint32_t i = 0; i < b->n_ap_mem && i < BM_MAX_CPUS; ++i) {
+            if (!sw_walk_check(b->cr3_phys, b->ap_mem[i].stack_guard_phys, &pres, &rw, &nx, &ps2m) || pres != 0) return BM_ERR_MMU;
+            if (!sw_walk_check(b->cr3_phys, b->ap_mem[i].ist_guard_phys, &pres, &rw, &nx, &ps2m) || pres != 0) return BM_ERR_MMU;
+        }
+    }
 
     return BM_OK;
 }

@@ -259,6 +259,12 @@ typedef struct _EFI_GRAPHICS_OUTPUT_PROTOCOL {
     EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE * Mode;
 } EFI_GRAPHICS_OUTPUT_PROTOCOL;
 
+typedef struct {
+    EFI_GUID VendorGuid;
+    void * VendorTable;
+} EFI_CONFIGURATION_TABLE;
+
+_Static_assert(sizeof(EFI_CONFIGURATION_TABLE) == 24, "EFI_CONFIGURATION_TABLE size");
 _Static_assert(sizeof(EFI_MEMORY_DESCRIPTOR) == 40, "EFI_MEMORY_DESCRIPTOR size");
 _Static_assert(offsetof(EFI_SYSTEM_TABLE, BootServices) == 96, "EFI_SYSTEM_TABLE.BootServices offset");
 _Static_assert(offsetof(EFI_BOOT_SERVICES, ExitBootServices) == 232, "EFI_BOOT_SERVICES.ExitBootServices offset");

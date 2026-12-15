@@ -39,22 +39,36 @@ class TestCompareAndImage(unittest.TestCase):
         p.write_bytes(bytes(buf))
         return p
 
-    def _make_serial(self, tmp: Path, sha_hex: str, logits_vec: list[float], gen_id: int, gop_crc: int) -> Path:
+    def _make_serial(
+        self,
+        tmp: Path,
+        sha_hex: str,
+        logits_vec: list[float],
+        gen_id: int,
+        gop_crc: int,
+        *,
+        cores: int = 1,
+        rows: str | None = None,
+        name: str = "serial.log",
+    ) -> Path:
         raw = struct.pack(f"<{len(logits_vec)}f", *logits_vec)
         b64 = base64.b64encode(raw).decode("ascii")
         crc = zlib.crc32(raw) & 0xFFFFFFFF
+        rows_s = rows if rows is not None else ",".join(["64"] * cores)
         lines = [
             "UEFI firmware preamble line",
             "BM1 POST_EBS retries=0",
             "BM1 CPU_PATH path=AVX2_FMA feat=0x7",
-            "BM1 MAP_OK cr3=0x100000 pat=0x7040600070406 wb=0 uc=3 wc=3 large_2m=1 guard_ok=1 nx_ok=1 wp_ok=1",
+            "BM1 MAP_OK cr3=0x100000 pat=0x7040100070406 wb=0 uc=3 wc=4 large_2m=1 guard_ok=1 nx_ok=1 wp_ok=1",
+            f"BM1 SMP_OK cores={cores} pat_ok=1",
             f"BM1 MODEL_SHA sha={sha_hex} bytes=128",
             f"BM1 LOGITS 0 {len(logits_vec)} {b64} {crc:08x}",
             f'BM1 TOKEN 0 {gen_id} "x" eog=0',
+            f"BM1 SMP_STATS cores={cores} cycles=12345 rows={rows_s}",
             f"BM1 GOP_DIGEST x=0 y=0 w=128 h=16 crc={gop_crc:08x} sentinel=OK",
             "BM1 DONE steps=1 tokens=1",
         ]
-        p = tmp / "serial.log"
+        p = tmp / name
         p.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return p
 
@@ -83,9 +97,9 @@ class TestCompareAndImage(unittest.TestCase):
 
             # Corrupt LOGITS crc
             lines = ser_p.read_text(encoding="utf-8").splitlines()
-            parts = lines[5].split(" ")
+            parts = lines[6].split(" ")
             parts[5] = "deadbeef"
-            lines[5] = " ".join(parts)
+            lines[6] = " ".join(parts)
             bad_ser.write_text("\n".join(lines) + "\n", encoding="utf-8")
             with self.assertRaises(compare.CompareError):
                 compare.compare_run(ref_p, bad_ser)
@@ -125,7 +139,7 @@ class TestCompareAndImage(unittest.TestCase):
 
             # 1. TOKEN before LOGITS
             swapped = orig_lines[:]
-            swapped[5], swapped[6] = swapped[6], swapped[5]
+            swapped[6], swapped[7] = swapped[7], swapped[6]
             bad_ser = tmp / "tok_before_logits.log"
             bad_ser.write_text("\n".join(swapped) + "\n", encoding="utf-8")
             with self.assertRaises(compare.CompareError):
@@ -133,12 +147,25 @@ class TestCompareAndImage(unittest.TestCase):
 
             # 2. Mismatched TOKEN pos=999
             bad_pos = orig_lines[:]
-            bad_pos[6] = 'BM1 TOKEN 999 2 "x" eog=0'
+            bad_pos[7] = 'BM1 TOKEN 999 2 "x" eog=0'
             bad_ser.write_text("\n".join(bad_pos) + "\n", encoding="utf-8")
             with self.assertRaises(compare.CompareError):
                 compare.compare_run(ref_p, bad_ser)
 
-            # 3. Missing mandatory MAP_OK fields
+            # 3. Idle SMP worker rejected
+            idle_ser = self._make_serial(tmp, sha_hex, vec, 2, gop_crc, cores=2, rows="64,0", name="idle.log")
+            with self.assertRaises(compare.CompareError):
+                compare.compare_run(ref_p, idle_ser)
+
+            # 4. SMP serial pair comparison
+            s1 = self._make_serial(tmp, sha_hex, vec, 2, gop_crc, cores=1, rows="64", name="s1.log")
+            s4 = self._make_serial(tmp, sha_hex, vec, 2, gop_crc, cores=4, rows="16,16,16,16", name="s4.log")
+            pair = compare.compare_serial_logits(s1, s4, nmse_limit=1e-12)
+            self.assertEqual(pair["max_nmse"], 0.0)
+            self.assertEqual(pair["cores_a"], 1)
+            self.assertEqual(pair["cores_b"], 4)
+
+            # 5. Missing mandatory MAP_OK fields
             for map_line in (
                 "BM1 MAP_OK cr3=0x100000 pat=0x7040600070406 wb=0 uc=3 wc=3",
                 "BM1 MAP_OK cr3=0x100000 pat=0x7040600070406 wb=0 uc=3 wc=3 large_2m=1 guard_ok=1 nx_ok=1",
@@ -227,6 +254,13 @@ class TestCompareAndImage(unittest.TestCase):
             with self.assertRaises(image.ImageError):
                 image.build_esp_image(efi, mod, run, out_img)
             self.assertEqual(out_img.read_bytes()[:64], before)
+
+            # AArch64 ESP image places BOOTAA64.EFI
+            arm_efi = tmp / "BOOTAA64.EFI"
+            arm_efi.write_bytes(b"MZ" + b"\x00" * 1022)
+            arm_img = tmp / "esp-arm64.img"
+            arm_info = image.build_esp_image(arm_efi, mod, run, arm_img, arch="aarch64")
+            self.assertIn("::/EFI/BOOT/BOOTAA64.EFI", arm_info["hashes"])
 
 
 if __name__ == "__main__":

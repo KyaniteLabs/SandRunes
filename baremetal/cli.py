@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,7 @@ _HOST_DIR = _BM_ROOT / "host"
 if str(_HOST_DIR) not in sys.path:
     sys.path.insert(0, str(_HOST_DIR))
 
+import compare  # noqa: E402
 import image  # noqa: E402
 import run_qemu  # noqa: E402
 
@@ -53,7 +55,7 @@ def _run_checked(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | 
     return res
 
 
-def _inspect_pe32plus(efi_path: Path) -> dict[str, object]:
+def _inspect_pe32plus(efi_path: Path, arch: str, ci_mode: bool) -> dict[str, object]:
     readobj = shutil.which("llvm-readobj")
     if not readobj:
         raise SystemExit("ERROR: llvm-readobj not found on PATH")
@@ -61,21 +63,16 @@ def _inspect_pe32plus(efi_path: Path) -> dict[str, object]:
         readobj, "--file-headers", "--sections", "--coff-imports", "--coff-basereloc", str(efi_path)
     ])
     txt = res.stdout
-    if "Format: COFF-x86-64" not in txt or "Subsystem: IMAGE_SUBSYSTEM_EFI_APPLICATION (0xA)" not in txt:
-        raise SystemExit(f"ERROR: unexpected PE32+ format or subsystem in {efi_path}")
+    expected_fmt = "Format: COFF-x86-64" if arch == "x86_64" else "Format: COFF-ARM64"
+    if expected_fmt not in txt or "Subsystem: IMAGE_SUBSYSTEM_EFI_APPLICATION (0xA)" not in txt:
+        raise SystemExit(f"ERROR: unexpected PE32+ format ({expected_fmt}) or subsystem in {efi_path}")
     if "DIR64" not in txt:
         raise SystemExit(f"ERROR: missing DIR64 base relocations in {efi_path}")
 
-    # Check no W+X sections and empty imports
-    in_imports = False
     for line in txt.splitlines():
         s = line.strip()
         if s.startswith("Import {"):
             raise SystemExit(f"ERROR: non-empty COFF imports in {efi_path}")
-        if s.startswith("Name: "):
-            in_imports = True
-        if in_imports and "IMAGE_SCN_MEM_EXECUTE" in s:
-            pass
 
     sec_blocks = txt.split("  Section {")[1:]
     if not sec_blocks:
@@ -84,13 +81,22 @@ def _inspect_pe32plus(efi_path: Path) -> dict[str, object]:
         if "IMAGE_SCN_MEM_EXECUTE" in blk and "IMAGE_SCN_MEM_WRITE" in blk:
             raise SystemExit(f"ERROR: W+X section forbidden in {efi_path}")
 
-    return {"efi": str(efi_path), "sections": len(sec_blocks), "pe_ok": True}
+    if arch == "x86_64" and not ci_mode:
+        objdump = shutil.which("llvm-objdump")
+        if objdump:
+            dres = _run_checked([objdump, "-d", str(efi_path)])
+            if re.search(r"\boutl\b|\$0xf4\b", dres.stdout, re.IGNORECASE):
+                raise SystemExit(f"ERROR: production {efi_path} contains forbidden debug exit outl/$0xf4")
+
+    return {"efi": str(efi_path), "arch": arch, "sections": len(sec_blocks), "pe_ok": True}
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    arch = args.arch
+    qemu_bin = "qemu-system-x86_64" if arch == "x86_64" else "qemu-system-aarch64"
     tools = [
         "clang", "lld-link", "llvm-readobj", "make", "cmake", "ninja",
-        "g++", "python3", "qemu-system-x86_64", "mmd", "mcopy", "mdir",
+        "g++", "python3", qemu_bin, "mmd", "mcopy", "mdir",
         "mkfs.fat", "sgdisk", "timeout",
     ]
     missing = []
@@ -102,28 +108,29 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         else:
             missing.append(t)
 
-    ovmf_ok = True
+    fw_ok = True
     try:
-        ovmf_code, ovmf_vars = run_qemu.find_ovmf_pair()
-        ovmf_info = {"code": str(ovmf_code), "vars": str(ovmf_vars)}
+        fw_code, fw_vars = run_qemu.find_ovmf_pair() if arch == "x86_64" else run_qemu.find_aavmf_pair()
+        fw_info = {"code": str(fw_code), "vars": str(fw_vars)}
     except run_qemu.QemuError as exc:
-        ovmf_ok = False
-        ovmf_info = {"error": str(exc)}
+        fw_ok = False
+        fw_info = {"error": str(exc)}
 
     kvm_rw = os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.R_OK | os.W_OK)
     report = {
-        "arch": "x86_64",
+        "arch": arch,
         "tools_found": found,
         "tools_missing": missing,
-        "ovmf": ovmf_info,
+        "firmware": fw_info,
+        "ovmf": fw_info,
         "kvm_rw": kvm_rw,
-        "ready": len(missing) == 0 and ovmf_ok,
+        "ready": len(missing) == 0 and fw_ok,
     }
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        print(f"SandRunes Bare-Metal Doctor (ready={report['ready']}, kvm_rw={kvm_rw})")
-        print(f"  OVMF: {ovmf_info}")
+        print(f"SandRunes Bare-Metal Doctor (arch={arch}, ready={report['ready']}, kvm_rw={kvm_rw})")
+        print(f"  Firmware: {fw_info}")
         if missing:
             print(f"  Missing tools: {', '.join(missing)}")
         else:
@@ -131,16 +138,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if report["ready"] else 1
 
 
-def _build_efi(out_dir: Path, ci_mode: bool) -> Path:
-    sub_out = out_dir / ("efi-ci" if ci_mode else "efi-prod")
+def _build_efi(out_dir: Path, ci_mode: bool, arch: str = "x86_64") -> Path:
+    sub_out = out_dir / f"efi-{arch}-{'ci' if ci_mode else 'prod'}"
     sub_out.mkdir(parents=True, exist_ok=True)
     _run_checked([
         "make", "-C", str(_BM_ROOT),
+        f"ARCH={arch}",
         f"OUT={sub_out.resolve()}",
         f"BM_CI={1 if ci_mode else 0}",
     ])
-    efi_path = sub_out / "BOOTX64.EFI"
-    _inspect_pe32plus(efi_path)
+    efi_name = "BOOTX64.EFI" if arch == "x86_64" else "BOOTAA64.EFI"
+    efi_path = sub_out / efi_name
+    _inspect_pe32plus(efi_path, arch=arch, ci_mode=ci_mode)
     return efi_path
 
 
@@ -162,17 +171,17 @@ def _build_host_oracle(out_dir: Path) -> Path:
 
 
 def cmd_build(args: argparse.Namespace) -> int:
-    if args.arch != "x86_64":
-        raise SystemExit(f"ERROR: unsupported --arch {args.arch!r} for Phase 1 (expected x86_64)")
+    arch = args.arch
     out_dir = _require_writable_dir(Path(args.out).resolve(), "--out")
-    efi_prod = _build_efi(out_dir, ci_mode=False)
-    efi_ci = _build_efi(out_dir, ci_mode=True)
+    efi_prod = _build_efi(out_dir, ci_mode=False, arch=arch)
+    efi_ci = _build_efi(out_dir, ci_mode=True, arch=arch)
     ref_bin = _build_host_oracle(out_dir)
-    print(f"BUILD_OK prod_efi={efi_prod} ci_efi={efi_ci} oracle={ref_bin}")
+    print(f"BUILD_OK arch={arch} prod_efi={efi_prod} ci_efi={efi_ci} oracle={ref_bin}")
     return 0
 
 
 def cmd_image(args: argparse.Namespace) -> int:
+    arch = args.arch
     model_path = _require_ordinary_file(Path(args.model).resolve(), "--model")
     _reject_ctrl(args.prompt, "--prompt")
     if args.tokens < 1 or args.tokens > 256:
@@ -185,7 +194,7 @@ def cmd_image(args: argparse.Namespace) -> int:
     if img_out.exists():
         raise SystemExit(f"ERROR: output image already exists (require fresh output): {img_out}")
 
-    efi_path = _build_efi(out_dir, ci_mode=bool(args.ci))
+    efi_path = _build_efi(out_dir, ci_mode=bool(args.ci), arch=arch)
     ref_bin = _build_host_oracle(out_dir)
     run_bin = out_dir / "RUN.BIN"
     ref_out = out_dir / "ref.bin"
@@ -198,8 +207,8 @@ def cmd_image(args: argparse.Namespace) -> int:
         "--run-out", str(run_bin),
         "--ref-out", str(ref_out),
     ])
-    info = image.build_esp_image(efi_path, model_path, run_bin, img_out)
-    print(f"IMAGE_READY path={info['image']} sha256={image.sha256_file(img_out)}")
+    info = image.build_esp_image(efi_path, model_path, run_bin, img_out, arch=arch)
+    print(f"IMAGE_READY arch={arch} path={info['image']} sha256={image.sha256_file(img_out)}")
     return 0
 
 
@@ -234,15 +243,15 @@ def _run_hosted_core_tests(out_dir: Path, cases: list[tuple[Path, Path, Path]]) 
         _BM_ROOT / "core" / "llama.c",
         _BM_ROOT / "core" / "quant.c",
         _BM_ROOT / "core" / "console.c",
+        _BM_ROOT / "arch" / "x86_64" / "acpi.c",
         _BM_ROOT / "kernels" / "x86_64" / "avx2.c",
         _BM_ROOT / "efi" / "entry.c",
     ]
-    # Compile avx2.c separately with -mavx2 -mfma and others with -fsanitize=address,undefined
     obj_dir = out_dir / "hosted-obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
     objs = []
     common_flags = [
-        "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+        "-O1", "-g", "-Wall", "-Wextra", "-Wpedantic", "-Wshadow", "-Werror",
         "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
         "-DBM_HOSTED_TEST=1", f"-I{_BM_ROOT / 'include'}",
     ]
@@ -261,8 +270,7 @@ def _run_hosted_core_tests(out_dir: Path, cases: list[tuple[Path, Path, Path]]) 
 
 
 def cmd_test(args: argparse.Namespace) -> int:
-    if args.arch != "x86_64":
-        raise SystemExit(f"ERROR: unsupported --arch {args.arch!r} (expected x86_64)")
+    arch = args.arch
     t_job0 = time.monotonic()
     fixture = _require_ordinary_file(Path(args.fixture).resolve(), "--fixture")
     out_dir = _require_writable_dir(Path(args.out).resolve(), "--out")
@@ -280,17 +288,27 @@ def cmd_test(args: argparse.Namespace) -> int:
                 f"ERROR: pinned fixture mismatch: size={act_sz}/{exp_sz}, sha={act_sha}/{exp_sha}"
             )
 
-    efi_ci = _build_efi(out_dir, ci_mode=True)
+    efi_prod = _build_efi(out_dir, ci_mode=False, arch=arch)
+    efi_ci = _build_efi(out_dir, ci_mode=True, arch=arch)
     ref_bin = _build_host_oracle(out_dir)
 
-    # Derive mixed Q4_0/Q8_0/F32 fixture
+    # Derive mixed (Q4_0/Q8_0/F32) + dedicated Q8_0, Q4_K, Q6_K fixtures
     mixed_gguf = out_dir / "stories260K-mixed.gguf"
-    _run_checked([str(ref_bin), "--quiet", "--model", str(fixture), "--derive-mixed", str(mixed_gguf)])
+    q8_0_gguf = out_dir / "tiny-q8_0.gguf"
+    q4_k_gguf = out_dir / "tiny-q4_k.gguf"
+    q6_k_gguf = out_dir / "tiny-q6_k.gguf"
 
-    # Generate oracle & RUN.BIN for F32, mixed, and changed prompt
+    _run_checked([str(ref_bin), "--quiet", "--model", str(fixture), "--derive-mixed", str(mixed_gguf)])
+    _run_checked([str(ref_bin), "--quiet", "--model", str(fixture), "--derive-kquant", str(q8_0_gguf), "--kquant", "q8_0"])
+    _run_checked([str(ref_bin), "--quiet", "--model", str(fixture), "--derive-kquant", str(q4_k_gguf), "--kquant", "q4_k"])
+    _run_checked([str(ref_bin), "--quiet", "--model", str(fixture), "--derive-kquant", str(q6_k_gguf), "--kquant", "q6_k"])
+
     cases_spec = [
         ("f32_once", fixture, "Once", 4),
         ("mixed_once", mixed_gguf, "Once", 4),
+        ("q8_0_once", q8_0_gguf, "Once", 4),
+        ("q4_k_once", q4_k_gguf, "Once", 4),
+        ("q6_k_once", q6_k_gguf, "Once", 4),
         ("f32_changed_prompt", fixture, "A dog", 4),
     ]
     hosted_cases: list[tuple[Path, Path, Path]] = []
@@ -311,108 +329,162 @@ def cmd_test(args: argparse.Namespace) -> int:
             "--ref-out", str(ref_p),
             "--json-out", str(json_p),
         ])
-        img_p = cdir / "sandrune-bm.img"
-        image.build_esp_image(efi_ci, mpath, run_p, img_p)
-        hosted_cases.append((mpath, run_p, ref_p))
+        img_p = cdir / f"sandrune-bm-{arch}.img"
+        image.build_esp_image(efi_ci, mpath, run_p, img_p, arch=arch)
+        if cname != "f32_changed_prompt":
+            hosted_cases.append((mpath, run_p, ref_p))
         case_dirs[cname] = (mpath, run_p, ref_p, img_p)
 
-    # 1. Hosted C + ASan/UBSan parity + negative parser + EBS retry tests
-    _run_hosted_core_tests(out_dir, hosted_cases[:2])
-
-    # 2. Boot QEMU/OVMF:
-    #    - F32 on -cpu max (AVX2_FMA) x2 for bitwise determinism
-    #    - F32 on -cpu qemu64 (SSE2 fallback)
-    #    - Mixed Q4_0/Q8_0 on -cpu max (AVX2_FMA)
-    #    - Mixed Q4_0/Q8_0 on -cpu qemu64 (SSE2 fallback)
-    #    - Changed prompt on -cpu max (anti-replay)
-    qemu_runs = [
-        ("f32_max_run1", "f32_once", "max", "AVX2_FMA"),
-        ("f32_max_run2", "f32_once", "max", "AVX2_FMA"),
-        ("f32_qemu64", "f32_once", "qemu64", "SSE2"),
-        ("mixed_max", "mixed_once", "max", "AVX2_FMA"),
-        ("mixed_qemu64", "mixed_once", "qemu64", "SSE2"),
-        ("changed_prompt_max", "f32_changed_prompt", "max", "AVX2_FMA"),
-    ]
+    # 1. Hosted C + ASan/UBSan parity (F32, mixed Q4_0/Q8_0, Q8_0, Q4_K, Q6_K, SMP partition, ACPI MADT, EBS retry)
+    if arch == "x86_64":
+        _run_hosted_core_tests(out_dir, hosted_cases)
 
     results: dict[str, dict[str, object]] = {}
-    for label, cname, cpu_model, exp_path in qemu_runs:
-        _, _, ref_p, img_p = case_dirs[cname]
-        ser_p = out_dir / f"{label}.serial.log"
-        res = run_qemu.run_qemu_and_verify(
-            img_p,
-            ref_p,
-            ser_p,
-            cpu=cpu_model,
-            mem_mb=512,
-            timeout_s=15.0,
-            expect_rc=33,
-            expect_cpu_path=exp_path,
+    smp_parity: dict[str, dict[str, object]] = {}
+
+    if arch == "x86_64":
+        qemu_runs = [
+            ("f32_max_smp1_run1", "f32_once", "max", 1, "AVX2_FMA"),
+            ("f32_max_smp1_run2", "f32_once", "max", 1, "AVX2_FMA"),
+            ("f32_max_smp4", "f32_once", "max", 4, "AVX2_FMA"),
+            ("f32_qemu64_smp1", "f32_once", "qemu64", 1, "SSE2"),
+            ("mixed_max_smp1", "mixed_once", "max", 1, "AVX2_FMA"),
+            ("mixed_max_smp4", "mixed_once", "max", 4, "AVX2_FMA"),
+            ("mixed_qemu64_smp1", "mixed_once", "qemu64", 1, "SSE2"),
+            ("q8_0_max_smp1", "q8_0_once", "max", 1, "AVX2_FMA"),
+            ("q8_0_max_smp4", "q8_0_once", "max", 4, "AVX2_FMA"),
+            ("q4_k_max_smp1", "q4_k_once", "max", 1, "AVX2_FMA"),
+            ("q4_k_max_smp4", "q4_k_once", "max", 4, "AVX2_FMA"),
+            ("q6_k_max_smp1", "q6_k_once", "max", 1, "AVX2_FMA"),
+            ("q6_k_max_smp4", "q6_k_once", "max", 4, "AVX2_FMA"),
+            ("changed_prompt_max", "f32_changed_prompt", "max", 1, "AVX2_FMA"),
+        ]
+
+        for label, cname, cpu_model, smp_n, exp_path in qemu_runs:
+            _, _, ref_p, img_p = case_dirs[cname]
+            ser_p = out_dir / f"{label}.serial.log"
+            res = run_qemu.run_qemu_and_verify(
+                img_p,
+                ref_p,
+                ser_p,
+                arch="x86_64",
+                cpu=cpu_model,
+                smp=smp_n,
+                mem_mb=512,
+                timeout_s=15.0,
+                expect_rc=33,
+                expect_cpu_path=exp_path,
+                expect_smp_cores=smp_n,
+            )
+            results[label] = res
+
+        # Verify bitwise determinism on repeated identical -smp 1 run (excluding dynamic cycle counter)
+        def _strip_cycles(b: bytes) -> str:
+            return re.sub(r"cycles=\d+", "cycles=0", b.decode("utf-8", "strict"))
+
+        ser1 = _strip_cycles((out_dir / "f32_max_smp1_run1.serial.log").read_bytes())
+        ser2 = _strip_cycles((out_dir / "f32_max_smp1_run2.serial.log").read_bytes())
+        if hashlib.sha256(ser1.encode("utf-8")).hexdigest() != hashlib.sha256(ser2.encode("utf-8")).hexdigest():
+            raise SystemExit("ERROR: repeated identical QEMU run was not bitwise identical")
+
+        # Verify exact -smp 1 vs -smp 4 logit parity (NMSE < 1e-12) across all quant families
+        for pair_name, s1_lbl, s4_lbl in (
+            ("f32", "f32_max_smp1_run1", "f32_max_smp4"),
+            ("mixed", "mixed_max_smp1", "mixed_max_smp4"),
+            ("q8_0", "q8_0_max_smp1", "q8_0_max_smp4"),
+            ("q4_k", "q4_k_max_smp1", "q4_k_max_smp4"),
+            ("q6_k", "q6_k_max_smp1", "q6_k_max_smp4"),
+        ):
+            smp_parity[pair_name] = compare.compare_serial_logits(
+                out_dir / f"{s1_lbl}.serial.log",
+                out_dir / f"{s4_lbl}.serial.log",
+                nmse_limit=1e-12,
+            )
+
+        # Verify changed prompt actually produced different logits from "Once"
+        g1 = results["f32_max_smp1_run1"]["compare"]["gen_ids"]
+        g_chg = results["changed_prompt_max"]["compare"]["steps"][0]["guest_id"]
+        g_once_0 = results["f32_max_smp1_run1"]["compare"]["steps"][0]["guest_id"]
+        if g1 == results["changed_prompt_max"]["compare"]["gen_ids"] and g_chg == g_once_0:
+            if results["f32_max_smp1_run1"]["compare"]["steps"][0]["guest_margin"] == results["changed_prompt_max"]["compare"]["steps"][0]["guest_margin"]:
+                raise SystemExit("ERROR: changed prompt produced identical output (replay guard failed)")
+
+        # Negative QEMU tests (bad hash RUN.BIN, missing MODEL.GGUF)
+        neg_dir = _require_writable_dir(out_dir / "neg_bad_hash", "neg_bad_hash")
+        bad_run = neg_dir / "RUN.BIN"
+        raw_run = bytearray(case_dirs["f32_once"][1].read_bytes())
+        raw_run[10] ^= 0xFF
+        bad_run.write_bytes(bytes(raw_run))
+        neg_img = neg_dir / "sandrune-bm.img"
+        image.build_esp_image(efi_ci, fixture, bad_run, neg_img, arch="x86_64")
+        neg_ser = neg_dir / "serial.log"
+        neg_res = run_qemu.run_qemu_and_verify(
+            neg_img, None, neg_ser, arch="x86_64", cpu="max", smp=1, mem_mb=512, timeout_s=15.0, expect_rc=67
         )
-        results[label] = res
+        neg_ser_txt = neg_ser.read_text(encoding="utf-8", errors="replace")
+        if "BM_ERR_HASH" not in neg_ser_txt or "BM_ERR_EBS" in neg_ser_txt:
+            raise SystemExit("ERROR: negative bad-hash QEMU boot error mismatch")
 
-    # Verify bitwise determinism on identical repeated run
-    ser1 = (out_dir / "f32_max_run1.serial.log").read_bytes()
-    ser2 = (out_dir / "f32_max_run2.serial.log").read_bytes()
-    if hashlib.sha256(ser1).hexdigest() != hashlib.sha256(ser2).hexdigest():
-        raise SystemExit("ERROR: repeated identical QEMU run was not bitwise identical")
-
-    # Verify changed prompt actually produced different logits from "Once"
-    g1 = results["f32_max_run1"]["compare"]["gen_ids"]
-    g_chg = results["changed_prompt_max"]["compare"]["steps"][0]["guest_id"]
-    g_once_0 = results["f32_max_run1"]["compare"]["steps"][0]["guest_id"]
-    if g1 == results["changed_prompt_max"]["compare"]["gen_ids"] and g_chg == g_once_0:
-        # Check raw logits differ
-        if results["f32_max_run1"]["compare"]["steps"][0]["guest_margin"] == results["changed_prompt_max"]["compare"]["steps"][0]["guest_margin"]:
-            raise SystemExit("ERROR: changed prompt produced identical output (replay guard failed)")
-
-    # 3. Negative QEMU tests (bad hash RUN.BIN, missing RUN.BIN) -> must fail with rc != 33 (0x21 -> 67)
-    neg_dir = _require_writable_dir(out_dir / "neg_bad_hash", "neg_bad_hash")
-    bad_run = neg_dir / "RUN.BIN"
-    raw_run = bytearray(case_dirs["f32_once"][1].read_bytes())
-    raw_run[10] ^= 0xFF
-    bad_run.write_bytes(bytes(raw_run))
-    neg_img = neg_dir / "sandrune-bm.img"
-    image.build_esp_image(efi_ci, fixture, bad_run, neg_img)
-    neg_ser = neg_dir / "serial.log"
-    neg_res = run_qemu.run_qemu_and_verify(
-        neg_img, None, neg_ser, cpu="max", mem_mb=512, timeout_s=15.0, expect_rc=67
-    )
-    neg_ser_txt = neg_ser.read_text(encoding="utf-8", errors="replace")
-    if "BM_ERR_HASH" not in neg_ser_txt:
-        raise SystemExit("ERROR: negative bad-hash QEMU boot did not report BM_ERR_HASH")
-    if "BM_ERR_EBS" in neg_ser_txt:
-        raise SystemExit("ERROR: negative bad-hash QEMU boot emitted misleading BM_ERR_EBS")
-
-    # Negative QEMU test: missing MODEL.GGUF on ESP
-    miss_dir = _require_writable_dir(out_dir / "neg_missing_model", "neg_missing_model")
-    miss_img = miss_dir / "sandrune-bm.img"
-    shutil.copyfile(case_dirs["f32_once"][3], miss_img)
-    _run_checked(
-        ["mdel", "-i", f"{miss_img}@@{image.ESP_OFFSET_BYTES}", "::/MODEL.GGUF"],
-        env={**os.environ, "MTOOLS_SKIP_CHECK": "1"},
-    )
-    miss_ser = miss_dir / "serial.log"
-    miss_res = run_qemu.run_qemu_and_verify(
-        miss_img, None, miss_ser, cpu="max", mem_mb=512, timeout_s=15.0, expect_rc=67
-    )
-    miss_ser_txt = miss_ser.read_text(encoding="utf-8", errors="replace")
-    if "BM_ERR_IO" not in miss_ser_txt:
-        raise SystemExit("ERROR: negative missing-file QEMU boot did not report BM_ERR_IO")
-    if "BM_ERR_EBS" in miss_ser_txt:
-        raise SystemExit("ERROR: negative missing-file QEMU boot emitted misleading BM_ERR_EBS")
+        miss_dir = _require_writable_dir(out_dir / "neg_missing_model", "neg_missing_model")
+        miss_img = miss_dir / "sandrune-bm.img"
+        shutil.copyfile(case_dirs["f32_once"][3], miss_img)
+        _run_checked(
+            ["mdel", "-i", f"{miss_img}@@{image.ESP_OFFSET_BYTES}", "::/MODEL.GGUF"],
+            env={**os.environ, "MTOOLS_SKIP_CHECK": "1"},
+        )
+        miss_ser = miss_dir / "serial.log"
+        miss_res = run_qemu.run_qemu_and_verify(
+            miss_img, None, miss_ser, arch="x86_64", cpu="max", smp=1, mem_mb=512, timeout_s=15.0, expect_rc=67
+        )
+        miss_ser_txt = miss_ser.read_text(encoding="utf-8", errors="replace")
+        if "BM_ERR_IO" not in miss_ser_txt or "BM_ERR_EBS" in miss_ser_txt:
+            raise SystemExit("ERROR: negative missing-file QEMU boot error mismatch")
+        neg_summary = {"bad_hash_rc": neg_res["qemu_rc"], "missing_model_rc": miss_res["qemu_rc"]}
+    else:
+        qemu_runs = [
+            ("arm64_f32_max", "f32_once", "max", 1, "NEON"),
+            ("arm64_f32_a72", "f32_once", "cortex-a72", 1, "NEON"),
+            ("arm64_mixed_max", "mixed_once", "max", 1, "NEON"),
+            ("arm64_q8_0_max", "q8_0_once", "max", 1, "NEON"),
+            ("arm64_q4_k_max", "q4_k_once", "max", 1, "NEON"),
+            ("arm64_q6_k_max", "q6_k_once", "max", 1, "NEON"),
+        ]
+        for label, cname, cpu_model, smp_n, exp_path in qemu_runs:
+            _, _, ref_p, img_p = case_dirs[cname]
+            ser_p = out_dir / f"{label}.serial.log"
+            res = run_qemu.run_qemu_and_verify(
+                img_p,
+                ref_p,
+                ser_p,
+                arch="aarch64",
+                cpu=cpu_model,
+                smp=smp_n,
+                mem_mb=512,
+                timeout_s=30.0,
+                expect_rc=0,
+                expect_cpu_path=exp_path,
+                expect_smp_cores=1,
+            )
+            results[label] = res
+        neg_summary = {}
 
     summary = {
+        "arch": arch,
         "full_job_wall_s": round(time.monotonic() - t_job0, 4),
+        "efi_prod_sha256": image.sha256_file(efi_prod),
         "efi_ci_sha256": image.sha256_file(efi_ci),
         "f32_sha256": image.sha256_file(fixture),
         "mixed_sha256": image.sha256_file(mixed_gguf),
-        "bitwise_determinism": True,
-        "neg_bad_hash_rc": neg_res["qemu_rc"],
-        "neg_missing_model_rc": miss_res["qemu_rc"],
+        "q8_0_sha256": image.sha256_file(q8_0_gguf),
+        "q4_k_sha256": image.sha256_file(q4_k_gguf),
+        "q6_k_sha256": image.sha256_file(q6_k_gguf),
+        "smp_parity": smp_parity,
+        "negative": neg_summary,
         "runs": results,
     }
-    (out_dir / "baremetal-receipt.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    print(f"ALL BAREMETAL TESTS PASSED in {summary['full_job_wall_s']:.2f}s (receipt={out_dir / 'baremetal-receipt.json'})")
+    receipt_path = out_dir / f"baremetal-receipt-{arch}.json"
+    receipt_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(f"ALL BAREMETAL TESTS PASSED (arch={arch}) in {summary['full_job_wall_s']:.2f}s (receipt={receipt_path})")
     return 0
 
 
@@ -420,26 +492,28 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="sandrune baremetal", description="SandRunes Bare-Metal Mode toolchain")
     sub = ap.add_subparsers(dest="bm_cmd", required=True)
 
-    pd = sub.add_parser("doctor", help="Check freestanding clang/lld/OVMF/QEMU/mtools availability")
+    pd = sub.add_parser("doctor", help="Check freestanding clang/lld/UEFI/QEMU/mtools availability")
+    pd.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
     pd.add_argument("--json", action="store_true")
     pd.set_defaults(fn=cmd_doctor)
 
-    pb = sub.add_parser("build", help="Build production & CI BOOTX64.EFI + host CPU oracle")
-    pb.add_argument("--arch", default="x86_64", choices=["x86_64"])
+    pb = sub.add_parser("build", help="Build production & CI EFI image + host CPU oracle")
+    pb.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
     pb.add_argument("--out", required=True)
     pb.set_defaults(fn=cmd_build)
 
     pi = sub.add_parser("image", help="Build a bootable GPT+FAT32 ESP disk image")
+    pi.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
     pi.add_argument("--model", required=True)
     pi.add_argument("--prompt", default="Once")
     pi.add_argument("--ctx", type=int, default=64)
     pi.add_argument("--tokens", type=int, default=4)
-    pi.add_argument("--ci", action="store_true", help="Build with CI serial logits + isa-debug-exit")
+    pi.add_argument("--ci", action="store_true", help="Build with CI serial logits + debug exit")
     pi.add_argument("--out", required=True)
     pi.set_defaults(fn=cmd_image)
 
-    pt = sub.add_parser("test", help="Run full oracle + ASan/UBSan + QEMU/OVMF verification matrix")
-    pt.add_argument("--arch", default="x86_64", choices=["x86_64"])
+    pt = sub.add_parser("test", help="Run full oracle + ASan/UBSan + QEMU/UEFI verification matrix")
+    pt.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
     pt.add_argument("--fixture", required=True)
     pt.add_argument("--out", required=True)
     pt.set_defaults(fn=cmd_test)

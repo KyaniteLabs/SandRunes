@@ -205,6 +205,14 @@ def parse_bm1_serial(serial_text: str) -> dict[str, object]:
     cpu_path = _parse_kv_fields(take_next("CPU_PATH"))
     map_ok = _parse_kv_fields(take_next("MAP_OK"))
     _validate_map_ok(map_ok)
+    smp_ok = _parse_kv_fields(take_next("SMP_OK"))
+    if "cores" not in smp_ok or "pat_ok" not in smp_ok:
+        raise CompareError(f"Missing mandatory BM1 SMP_OK fields: {smp_ok}")
+    if smp_ok["pat_ok"] != "1":
+        raise CompareError(f"BM1 SMP_OK pat_ok failed: {smp_ok}")
+    smp_cores = int(smp_ok["cores"])
+    if smp_cores < 1:
+        raise CompareError(f"Invalid BM1 SMP_OK cores={smp_cores}")
     model_sha_kv = _parse_kv_fields(take_next("MODEL_SHA"))
 
     logits_recs = []
@@ -212,6 +220,7 @@ def parse_bm1_serial(serial_text: str) -> dict[str, object]:
     events: list[tuple[str, int]] = []
     last_tag: str | None = None
     last_logits_pos: int | None = None
+    smp_stats_kv: dict[str, str] | None = None
     gop_kv: dict[str, str] | None = None
     done_kv: dict[str, str] | None = None
 
@@ -273,7 +282,17 @@ def parse_bm1_serial(serial_text: str) -> dict[str, object]:
             events.append(("TOKEN", pos))
             last_tag = "TOKEN"
             idx += 1
+        elif tag == "SMP_STATS":
+            if smp_stats_kv is not None:
+                raise CompareError("Duplicate BM1 SMP_STATS record")
+            if gop_kv is not None or done_kv is not None:
+                raise CompareError("BM1 SMP_STATS appeared after GOP_DIGEST/DONE")
+            smp_stats_kv = _parse_kv_fields(parts[2:])
+            last_tag = "SMP_STATS"
+            idx += 1
         elif tag == "GOP_DIGEST":
+            if smp_stats_kv is None:
+                raise CompareError("BM1 GOP_DIGEST appeared before BM1 SMP_STATS")
             if gop_kv is not None:
                 raise CompareError("Duplicate BM1 GOP_DIGEST record")
             gop_kv = _parse_kv_fields(parts[2:])
@@ -292,13 +311,29 @@ def parse_bm1_serial(serial_text: str) -> dict[str, object]:
         else:
             raise CompareError(f"Unexpected or duplicate BM1 record: {bm_lines[idx]}")
 
-    if gop_kv is None or done_kv is None:
-        raise CompareError("Missing BM1 GOP_DIGEST or BM1 DONE")
+    if smp_stats_kv is None or gop_kv is None or done_kv is None:
+        raise CompareError("Missing BM1 SMP_STATS, BM1 GOP_DIGEST, or BM1 DONE")
+
+    if "cores" not in smp_stats_kv or "cycles" not in smp_stats_kv or "rows" not in smp_stats_kv:
+        raise CompareError(f"Malformed BM1 SMP_STATS: {smp_stats_kv}")
+    stats_cores = int(smp_stats_kv["cores"])
+    stats_cycles = int(smp_stats_kv["cycles"])
+    stats_rows = [int(x) for x in smp_stats_kv["rows"].split(",") if x != ""]
+    if stats_cores != smp_cores or len(stats_rows) != smp_cores:
+        raise CompareError(
+            f"BM1 SMP_STATS core count mismatch: smp_ok={smp_cores}, stats={stats_cores}, rows={stats_rows}"
+        )
+    if smp_cores > 1 and any(r <= 0 for r in stats_rows):
+        raise CompareError(f"BM1 SMP_STATS shows idle worker(s) on {smp_cores}-core run: rows={stats_rows}")
 
     return {
         "post_ebs": post_ebs,
         "cpu_path": cpu_path,
         "map_ok": map_ok,
+        "smp_ok": smp_ok,
+        "smp_cores": smp_cores,
+        "smp_cycles": stats_cycles,
+        "smp_rows": stats_rows,
         "model_sha": model_sha_kv,
         "logits": logits_recs,
         "tokens": token_recs,
@@ -308,11 +343,59 @@ def parse_bm1_serial(serial_text: str) -> dict[str, object]:
     }
 
 
+def compare_serial_logits(serial_a: Path, serial_b: Path, nmse_limit: float = 1e-12) -> dict[str, object]:
+    ga = parse_bm1_serial(serial_a.read_text(encoding="utf-8", errors="strict"))
+    gb = parse_bm1_serial(serial_b.read_text(encoding="utf-8", errors="strict"))
+    if ga["model_sha"].get("sha") != gb["model_sha"].get("sha"):
+        raise CompareError("Serial pair model SHA mismatch")
+    la = ga["logits"]
+    lb = gb["logits"]
+    if len(la) != len(lb):
+        raise CompareError(f"Serial pair step mismatch: {len(la)} vs {len(lb)}")
+    if [t["id"] for t in ga["tokens"]] != [t["id"] for t in gb["tokens"]]:
+        raise CompareError("Serial pair generated token IDs mismatch")
+
+    max_nmse = 0.0
+    max_abs = 0.0
+    for s_idx, (sa, sb) in enumerate(zip(la, lb)):
+        va = sa["logits"]
+        vb = sb["logits"]
+        if len(va) != len(vb):
+            raise CompareError(f"Vocab length mismatch at step {s_idx}")
+        num = 0.0
+        den = 0.0
+        for a_val, b_val in zip(va, vb):
+            d = float(a_val) - float(b_val)
+            num += d * d
+            den += float(a_val) * float(a_val)
+            if abs(d) > max_abs:
+                max_abs = abs(d)
+        nmse = (num / den) if den != 0.0 else num
+        if nmse > max_nmse:
+            max_nmse = nmse
+        if nmse >= nmse_limit:
+            raise CompareError(
+                f"SMP parity NMSE exceeded at step {s_idx}: nmse={nmse:.6e} limit={nmse_limit:.6e}"
+            )
+    return {
+        "cores_a": ga["smp_cores"],
+        "cores_b": gb["smp_cores"],
+        "cycles_a": ga["smp_cycles"],
+        "cycles_b": gb["smp_cycles"],
+        "rows_a": ga["smp_rows"],
+        "rows_b": gb["smp_rows"],
+        "max_nmse": max_nmse,
+        "max_abs_err": max_abs,
+        "tokens_exact": True,
+    }
+
+
 def compare_run(
     ref_path: Path,
     serial_path: Path,
     *,
     expect_cpu_path: str | None = None,
+    expect_smp_cores: int | None = None,
     nmse_limit: float = 1e-4,
     font_h: Path = _DEFAULT_FONT_H,
 ) -> dict[str, object]:
@@ -326,6 +409,9 @@ def compare_run(
     cpu_path = guest["cpu_path"].get("path", "")
     if expect_cpu_path and cpu_path != expect_cpu_path:
         raise CompareError(f"Expected CPU_PATH {expect_cpu_path}, got {cpu_path}")
+
+    if expect_smp_cores is not None and guest["smp_cores"] != expect_smp_cores:
+        raise CompareError(f"Expected SMP cores={expect_smp_cores}, got {guest['smp_cores']}")
 
     exp_gop_crc = expected_gop_tile_crc(font_h)
     got_gop_crc_s = guest["gop_digest"].get("crc", "")
@@ -441,6 +527,9 @@ def compare_run(
         "status": "PASS",
         "model_sha256": ref["model_sha256"],
         "cpu_path": cpu_path,
+        "smp_cores": guest["smp_cores"],
+        "smp_cycles": guest["smp_cycles"],
+        "smp_rows": guest["smp_rows"],
         "n_steps": len(r_steps),
         "gen_ids": ref["gen_ids"],
         "gen_eog": ref["gen_eog"],
@@ -460,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--reference", required=True, type=Path)
     ap.add_argument("--serial", required=True, type=Path)
     ap.add_argument("--expect-cpu-path", default=None)
+    ap.add_argument("--expect-smp-cores", type=int, default=None)
     ap.add_argument("--nmse-limit", type=float, default=1e-4)
     ap.add_argument("--json-out", type=Path, default=None)
     args = ap.parse_args(argv)
@@ -469,6 +559,7 @@ def main(argv: list[str] | None = None) -> int:
             args.reference,
             args.serial,
             expect_cpu_path=args.expect_cpu_path,
+            expect_smp_cores=args.expect_smp_cores,
             nmse_limit=args.nmse_limit,
         )
     except CompareError as exc:

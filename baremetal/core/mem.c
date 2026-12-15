@@ -154,6 +154,33 @@ const char * bm_err_name(int err) {
         case BM_ERR_EBS:       return "BM_ERR_EBS";
         case BM_ERR_MMU:       return "BM_ERR_MMU";
         case BM_ERR_SERIAL:    return "BM_ERR_SERIAL";
+        case BM_ERR_SMP:       return "BM_ERR_SMP";
         default:               return "BM_ERR_UNKNOWN";
     }
+}
+
+void bm_smp_partition(
+    uint32_t lo,
+    uint32_t hi,
+    uint32_t worker_idx,
+    uint32_t n_workers,
+    uint32_t * out_lo,
+    uint32_t * out_hi)
+{
+    if (!out_lo || !out_hi) {
+        return;
+    }
+    if (lo >= hi || n_workers == 0u || worker_idx >= n_workers) {
+        *out_lo = lo;
+        *out_hi = lo;
+        return;
+    }
+    const uint32_t total = hi - lo;
+    const uint32_t base = total / n_workers;
+    const uint32_t rem = total % n_workers;
+    const uint32_t extra_before = (worker_idx < rem) ? worker_idx : rem;
+    const uint32_t count = base + ((worker_idx < rem) ? 1u : 0u);
+    const uint32_t start = lo + worker_idx * base + extra_before;
+    *out_lo = start;
+    *out_hi = start + count;
 }
