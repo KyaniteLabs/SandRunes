@@ -456,6 +456,7 @@ def get_verified_turing_winners(
         ("mm_l", "mul_mm_cm1", "q4_K", 4096, 512, 14336),
         ("mm_l_q8", "mul_mm_cm1", "q8_0", 4096, 512, 14336),
         ("mm_l_q5_k", "mul_mm_cm1", "q5_K", 4096, 512, 14336),
+        ("mm_l_q6_k", "mul_mm_cm1", "q6_K", 4096, 512, 14336),
         ("mm_m", "mul_mm_cm1", "q4_K", 4096, 64, 14336),
         ("mm_n32", "mul_mm_cm1", "q4_K", 4096, 32, 14336),
         ("mm_n16", "mul_mm_cm1", "q4_K", 4096, 16, 14336),
@@ -585,12 +586,13 @@ def _patch_ggml_vulkan_cpp(
         else:
             src = _replace_exact(src, str(anchor), block, 1, "AGX tuning anchor in ggml-vulkan.cpp")
 
-    # 1b. Non-destructive, per-quant NVIDIA Turing+ large coopmat1 tile overrides (Q8_0, Q4_K, Q5_K)
+    # 1b. Non-destructive, per-quant NVIDIA Turing+ large coopmat1 tile overrides (Q8_0, Q4_K, Q5_K, Q6_K)
     incoming_nv_l: Dict[str, Tuple[Tuple[int, ...], Tuple[int, int, int], int, str]] = {}
     for slot_k, enum_str in (
         ("mm_l_q8", "GGML_TYPE_Q8_0"),
         ("mm_l", "GGML_TYPE_Q4_K"),
         ("mm_l_q5_k", "GGML_TYPE_Q5_K"),
+        ("mm_l_q6_k", "GGML_TYPE_Q6_K"),
     ):
         pair = winners.get(slot_k)
         if pair is None:
@@ -622,7 +624,7 @@ def _patch_ggml_vulkan_cpp(
             merged_nv_l.update(_parse_existing_nv_l_overrides(existing_match.group(0)))
         merged_nv_l.update(incoming_nv_l)
 
-        canonical_order = ["GGML_TYPE_Q8_0", "GGML_TYPE_Q4_K", "GGML_TYPE_Q5_K"]
+        canonical_order = ["GGML_TYPE_Q8_0", "GGML_TYPE_Q4_K", "GGML_TYPE_Q5_K", "GGML_TYPE_Q6_K"]
         ordered_types = [t for t in canonical_order if t in merged_nv_l] + sorted(
             t for t in merged_nv_l if t not in canonical_order
         )
