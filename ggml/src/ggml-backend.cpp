@@ -1206,6 +1206,7 @@ struct ggml_backend_sched_shared {
     ggml_backend_sched_t owner = nullptr; // the scheduler currently holding exclusive host ownership
     std::thread::id owner_thread {};
     bool owner_active = false;
+    int  lease_depth  = 0;
 };
 
 struct ggml_backend_sched {
@@ -2132,7 +2133,7 @@ static size_t ggml_backend_sched_get_buffers_size(ggml_backend_sched_t sched) {
     return size;
 }
 
-// wait until no other thread holds exclusive ownership of the shared compute buffers
+// wait until no other thread holds exclusive ownership (persistent or in-flight) of the shared compute buffers
 // caller must hold sched->shared->mtx when sched->shared != NULL
 static void ggml_backend_sched_wait_lease_locked(ggml_backend_sched_t sched, std::unique_lock<std::mutex> & lock) {
     struct ggml_backend_sched_shared * shared = sched->shared;
@@ -2141,40 +2142,62 @@ static void ggml_backend_sched_wait_lease_locked(ggml_backend_sched_t sched, std
     }
     const std::thread::id self = std::this_thread::get_id();
     shared->cv.wait(lock, [&]() {
-        return !shared->owner_active || shared->owner_thread == self;
+        return (!shared->owner_active && shared->lease_depth == 0) || shared->owner_thread == self;
     });
 }
 
-// hold exclusive ownership of the shared compute buffers for the calling thread
-// caller must hold sched->shared->mtx and have satisfied ggml_backend_sched_wait_lease_locked
-static void ggml_backend_sched_hold_lease_locked(ggml_backend_sched_t sched) {
-    struct ggml_backend_sched_shared * shared = sched->shared;
-    if (shared == NULL) {
-        return;
-    }
-    shared->owner        = sched;
-    shared->owner_thread = std::this_thread::get_id();
-    shared->owner_active = true;
-}
+// RAII in-flight exclusive lease guard: acquires shared->mtx only for lease state transitions so the mutex
+// is never held across backend compute, synchronization, or user callbacks (eval/copy/realloc).
+struct ggml_backend_sched_lease_scope {
+    struct ggml_backend_sched_shared * shared = NULL;
 
-// release exclusive ownership held by sched on the calling thread
-// caller must hold sched->shared->mtx
-static void ggml_backend_sched_release_lease_locked(ggml_backend_sched_t sched) {
-    struct ggml_backend_sched_shared * shared = sched->shared;
-    if (shared == NULL) {
-        return;
+    explicit ggml_backend_sched_lease_scope(ggml_backend_sched_t sched) : shared(sched ? sched->shared : NULL) {
+        if (shared != NULL) {
+            std::unique_lock<std::mutex> lock(shared->mtx);
+            ggml_backend_sched_wait_lease_locked(sched, lock);
+            shared->owner_thread = std::this_thread::get_id();
+            shared->lease_depth++;
+        }
     }
-    if (shared->owner_active && shared->owner == sched && shared->owner_thread == std::this_thread::get_id()) {
-        shared->owner        = NULL;
-        shared->owner_active = false;
-        shared->cv.notify_all();
+
+    ~ggml_backend_sched_lease_scope() {
+        if (shared != NULL) {
+            std::unique_lock<std::mutex> lock(shared->mtx);
+            GGML_ASSERT(shared->lease_depth > 0);
+            shared->lease_depth--;
+            if (!shared->owner_active && shared->lease_depth == 0) {
+                shared->cv.notify_all();
+            }
+        }
     }
-}
+
+    void hold_persistent(ggml_backend_sched_t sched) {
+        if (shared != NULL) {
+            std::unique_lock<std::mutex> lock(shared->mtx);
+            shared->owner        = sched;
+            shared->owner_thread = std::this_thread::get_id();
+            shared->owner_active = true;
+        }
+    }
+
+    void release_persistent(ggml_backend_sched_t sched) {
+        if (shared != NULL) {
+            std::unique_lock<std::mutex> lock(shared->mtx);
+            if (shared->owner_active && shared->owner == sched && shared->owner_thread == std::this_thread::get_id()) {
+                shared->owner        = NULL;
+                shared->owner_active = false;
+                if (shared->lease_depth == 0) {
+                    shared->cv.notify_all();
+                }
+            }
+        }
+    }
+};
 
 // make sched the user of the compute buffers it shares with other schedulers
 // the previous user may still compute its graph, or copy split inputs from the buffers
-// caller must hold sched->shared->mtx when sched->shared != NULL
-static void ggml_backend_sched_use_buffers_locked(ggml_backend_sched_t sched) {
+// caller must hold an active ggml_backend_sched_lease_scope when sched->shared != NULL
+static void ggml_backend_sched_use_buffers_leased(ggml_backend_sched_t sched) {
     struct ggml_backend_sched_shared * shared = sched->shared;
     if (shared == NULL || shared->user == sched) {
         return;
@@ -2564,7 +2587,9 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
             if (shared->owner == sched) {
                 shared->owner        = NULL;
                 shared->owner_active = false;
-                shared->cv.notify_all();
+                if (shared->lease_depth == 0) {
+                    shared->cv.notify_all();
+                }
             }
             ggml_gallocr_free(sched->galloc);
             sched->galloc = NULL;
@@ -2630,13 +2655,9 @@ static void ggml_backend_sched_synchronize_locked(ggml_backend_sched_t sched) {
 
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
-    std::unique_lock<std::mutex> lock;
-    if (sched->shared != NULL) {
-        lock = std::unique_lock<std::mutex>(sched->shared->mtx);
-        ggml_backend_sched_wait_lease_locked(sched, lock);
-    }
+    ggml_backend_sched_lease_scope lease(sched);
     ggml_backend_sched_reset_locked(sched);
-    ggml_backend_sched_release_lease_locked(sched);
+    lease.release_persistent(sched);
 }
 
 void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
@@ -2644,11 +2665,7 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
     GGML_ASSERT(sizes);
 
-    std::unique_lock<std::mutex> lock;
-    if (sched->shared != NULL) {
-        lock = std::unique_lock<std::mutex>(sched->shared->mtx);
-        ggml_backend_sched_wait_lease_locked(sched, lock);
-    }
+    ggml_backend_sched_lease_scope lease(sched);
 
     ggml_backend_sched_reset_locked(sched);
 
@@ -2657,31 +2674,27 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
     ggml_backend_sched_split_graph(sched, measure_graph);
 
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
-    ggml_backend_sched_release_lease_locked(sched);
+    lease.release_persistent(sched);
 }
 
 bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
 
-    std::unique_lock<std::mutex> lock;
-    if (sched->shared != NULL) {
-        lock = std::unique_lock<std::mutex>(sched->shared->mtx);
-        ggml_backend_sched_wait_lease_locked(sched, lock);
-    }
+    ggml_backend_sched_lease_scope lease(sched);
 
-    ggml_backend_sched_use_buffers_locked(sched);
+    ggml_backend_sched_use_buffers_leased(sched);
     ggml_backend_sched_synchronize_locked(sched);
 
     ggml_backend_sched_split_graph(sched, measure_graph);
 
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
-        ggml_backend_sched_release_lease_locked(sched);
+        lease.release_persistent(sched);
         return false;
     }
 
     ggml_backend_sched_reset_locked(sched);
-    ggml_backend_sched_release_lease_locked(sched);
+    lease.release_persistent(sched);
 
     return true;
 }
@@ -2705,7 +2718,7 @@ void ggml_backend_sched_share_buffers(ggml_backend_sched_t sched, ggml_backend_s
     std::unique_lock<std::mutex> lock(src->shared->mtx);
     const std::thread::id self = std::this_thread::get_id();
     src->shared->cv.wait(lock, [&]() {
-        return !src->shared->owner_active || src->shared->owner_thread == self;
+        return (!src->shared->owner_active && src->shared->lease_depth == 0) || src->shared->owner_thread == self;
     });
     if (sched->shared == src->shared) {
         return;
@@ -2723,27 +2736,23 @@ void ggml_backend_sched_share_buffers(ggml_backend_sched_t sched, ggml_backend_s
 
 bool ggml_backend_sched_acquire(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
-    std::unique_lock<std::mutex> lock;
-    if (sched->shared != NULL) {
-        lock = std::unique_lock<std::mutex>(sched->shared->mtx);
-        ggml_backend_sched_wait_lease_locked(sched, lock);
-    }
-    ggml_backend_sched_use_buffers_locked(sched);
+    ggml_backend_sched_lease_scope lease(sched);
+    ggml_backend_sched_use_buffers_leased(sched);
     const bool valid = sched->is_alloc && ggml_gallocr_alloc_is_valid(sched->galloc);
     if (valid) {
-        ggml_backend_sched_hold_lease_locked(sched);
+        lease.hold_persistent(sched);
     } else {
-        ggml_backend_sched_release_lease_locked(sched);
+        lease.release_persistent(sched);
     }
     return valid;
 }
 
-static bool ggml_backend_sched_alloc_graph_locked(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+static bool ggml_backend_sched_alloc_graph_leased(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
     GGML_ASSERT(!sched->is_alloc);
 
-    ggml_backend_sched_use_buffers_locked(sched);
+    ggml_backend_sched_use_buffers_leased(sched);
 
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
@@ -2761,16 +2770,12 @@ static bool ggml_backend_sched_alloc_graph_locked(ggml_backend_sched_t sched, st
 
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
-    std::unique_lock<std::mutex> lock;
-    if (sched->shared != NULL) {
-        lock = std::unique_lock<std::mutex>(sched->shared->mtx);
-        ggml_backend_sched_wait_lease_locked(sched, lock);
-    }
-    const bool ok = ggml_backend_sched_alloc_graph_locked(sched, graph);
+    ggml_backend_sched_lease_scope lease(sched);
+    const bool ok = ggml_backend_sched_alloc_graph_leased(sched, graph);
     if (ok) {
-        ggml_backend_sched_hold_lease_locked(sched);
+        lease.hold_persistent(sched);
     } else {
-        ggml_backend_sched_release_lease_locked(sched);
+        lease.release_persistent(sched);
     }
     return ok;
 }
@@ -2784,42 +2789,34 @@ enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, st
 
 enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
-    std::unique_lock<std::mutex> lock;
-    if (sched->shared != NULL) {
-        lock = std::unique_lock<std::mutex>(sched->shared->mtx);
-        ggml_backend_sched_wait_lease_locked(sched, lock);
-    }
+    ggml_backend_sched_lease_scope lease(sched);
     if (!sched->is_reset && !sched->is_alloc) {
         ggml_backend_sched_reset_locked(sched);
     }
 
     if (!sched->is_alloc) {
-        if (!ggml_backend_sched_alloc_graph_locked(sched, graph)) {
-            ggml_backend_sched_release_lease_locked(sched);
+        if (!ggml_backend_sched_alloc_graph_leased(sched, graph)) {
+            lease.release_persistent(sched);
             return GGML_STATUS_ALLOC_FAILED;
         }
     } else if (!ggml_gallocr_alloc_is_valid(sched->galloc)) {
         // Keep is_alloc sticky so retrying the same invalidated graph without reset() + fresh alloc_graph() stays rejected
         GGML_LOG_ERROR("%s: graph allocation was invalidated by a shared scheduler\n", __func__);
-        ggml_backend_sched_release_lease_locked(sched);
+        lease.release_persistent(sched);
         return GGML_STATUS_ALLOC_FAILED;
     }
 
-    ggml_backend_sched_hold_lease_locked(sched);
-    ggml_backend_sched_use_buffers_locked(sched);
+    lease.hold_persistent(sched);
+    ggml_backend_sched_use_buffers_leased(sched);
 
     return ggml_backend_sched_compute_splits(sched);
 }
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
-    std::unique_lock<std::mutex> lock;
-    if (sched->shared != NULL) {
-        lock = std::unique_lock<std::mutex>(sched->shared->mtx);
-        ggml_backend_sched_wait_lease_locked(sched, lock);
-    }
+    ggml_backend_sched_lease_scope lease(sched);
     ggml_backend_sched_synchronize_locked(sched);
-    ggml_backend_sched_release_lease_locked(sched);
+    lease.release_persistent(sched);
 }
 
 void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {

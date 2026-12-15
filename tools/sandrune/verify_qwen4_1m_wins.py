@@ -275,11 +275,21 @@ def proof_8_audit_remediation_invariants() -> None:
     alloc_c = (REPO / "ggml/src/ggml-alloc.c").read_text(encoding="utf-8")
     backend_cpp = (REPO / "ggml/src/ggml-backend.cpp").read_text(encoding="utf-8")
 
-    # P1-1, P1-2, P1-3, error-path sync: allocator OOM recovery, sticky stale-gen rejection, exclusive thread lease, unconditional sync
+    # P1-1, P1-2, P1-3, error-path sync, callback reentry, GGML_BACKEND_DL link hygiene
+    test_alloc_cpp = (REPO / "tests/test-alloc.cpp").read_text(encoding="utf-8")
     require("galloc->buffers[i] == NULL" in alloc_c and "galloc->alloc_gen = UINT64_MAX;" in alloc_c,
             "ggml-alloc.c missing NULL-buffer invalidation/recovery guard")
     require("!ggml_gallocr_alloc_is_valid(sched->galloc)" in backend_cpp and "ggml_backend_sched_wait_lease_locked" in backend_cpp,
             "ggml-backend.cpp missing stale-generation check or exclusive thread lease")
+    require("struct ggml_backend_sched_lease_scope" in backend_cpp and "shared->lease_depth" in backend_cpp,
+            "ggml-backend.cpp missing mutex-releasing RAII lease_scope (callback reentry deadlock risk)")
+    # Ensure graph_compute_async uses lease_scope and does not hold shared->mtx across compute/callbacks
+    gca_idx = backend_cpp.index("enum ggml_status ggml_backend_sched_graph_compute_async(")
+    gca_block = backend_cpp[gca_idx:gca_idx + 900]
+    require("ggml_backend_sched_lease_scope lease(sched);" in gca_block and "shared->mtx" not in gca_block,
+            "ggml-backend.cpp graph_compute_async must not hold shared->mtx across compute/callbacks")
+    require("ggml_backend_cpu_init" not in test_alloc_cpp and "test_sched_share_buffers_callback_reentry" in test_alloc_cpp,
+            "tests/test-alloc.cpp must avoid direct ggml_backend_cpu_init (GGML_BACKEND_DL) and test callback reentry")
     # Ensure stale rejection keeps is_alloc sticky (does NOT reset sched->is_alloc = false)
     stale_idx = backend_cpp.index("!ggml_gallocr_alloc_is_valid(sched->galloc)")
     stale_block = backend_cpp[stale_idx:stale_idx + 350]
