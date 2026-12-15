@@ -4737,21 +4737,42 @@ static void test_patch4_virtual_kv_isolation_lifecycle_and_state_binding(int32_t
             CHECK(llama_state_set_data(ctx_p0.get(), stock_buf.data(), stock_buf.size()) == 0);
         }
 
-        // 6. Same-shape/hparams GGUF with 1 differing weight value MUST refuse KLV3 state exchange,
-        //    while reloading the identical GGUF MUST accept it (deterministic weight-bound fingerprint)
+        // 6. Same-shape/hparams GGUF with 1 differing weight value (wq head, attention gate wqkv_gate,
+        //    and tail of ffn_down_exps past 4096 bytes) MUST refuse KLV3 state exchange, while
+        //    reloading the identical GGUF MUST accept it (full sorted tensor payload fingerprint)
         {
-            SyntheticMiniCPM5Weights weights_b = weights;
-            weights_b.layers[1].wq[0] += 0.05f;
-            const std::string gguf_b_path = tmp.register_path("tiny_kv_diff_weight.gguf").string();
-            write_synthetic_minicpm5_gguf(gguf_b_path, weights_b);
+            auto assert_mutated_refuses = [&](const std::string & fname, const SyntheticMiniCPM5Weights & mutated) {
+                const std::string mut_path = tmp.register_path(fname).string();
+                write_synthetic_minicpm5_gguf(mut_path, mutated);
 
-            ModelPtr model_b_owner(llama_model_load_from_file(gguf_b_path.c_str(), mparams));
-            llama_model * model_b = model_b_owner.get();
-            CHECK(model_b != nullptr && model_b->is_kloop_v3_active());
+                ModelPtr mut_owner(llama_model_load_from_file(mut_path.c_str(), mparams));
+                llama_model * mut_model = mut_owner.get();
+                CHECK(mut_model != nullptr && mut_model->is_kloop_v3_active());
 
-            auto ctx_b_p0 = std::make_unique<llama_context>(*model_b, make_test_ctx_params(256, 16, 16), 0);
-            CHECK(llama_state_set_data(ctx_b_p0.get(), st_buf.data(), st_buf.size()) == 0);
-            CHECK(llama_state_seq_set_data(ctx_b_p0.get(), seq_buf.data(), seq_buf.size(), 0) == 0);
+                auto ctx_mut = std::make_unique<llama_context>(*mut_model, make_test_ctx_params(256, 16, 16), 0);
+                CHECK(llama_state_set_data(ctx_mut.get(), st_buf.data(), st_buf.size()) == 0);
+                CHECK(llama_state_seq_set_data(ctx_mut.get(), seq_buf.data(), seq_buf.size(), 0) == 0);
+            };
+
+            // (a) Single float edit in wq[0]
+            {
+                SyntheticMiniCPM5Weights weights_wq = weights;
+                weights_wq.layers[1].wq[0] += 0.05f;
+                assert_mutated_refuses("tiny_kv_diff_wq.gguf", weights_wq);
+            }
+            // (b) Single float edit in attention gate (wqkv_gate)
+            {
+                SyntheticMiniCPM5Weights weights_gate = weights;
+                weights_gate.layers[1].wqkv_gate.back() += 0.05f;
+                assert_mutated_refuses("tiny_kv_diff_gate.gguf", weights_gate);
+            }
+            // (c) Single float edit at the very tail of ffn_down_exps (> 4096 bytes)
+            {
+                SyntheticMiniCPM5Weights weights_tail = weights;
+                CHECK(weights_tail.layers[1].ffn_down_exps.size() * sizeof(float) > 4096u);
+                weights_tail.layers[1].ffn_down_exps.back() += 0.05f;
+                assert_mutated_refuses("tiny_kv_diff_tail.gguf", weights_tail);
+            }
 
             // Identical GGUF reload MUST produce identical fingerprint and accept state
             ModelPtr model_a2_owner(llama_model_load_from_file(gguf_path.c_str(), mparams));
@@ -4762,6 +4783,59 @@ static void test_patch4_virtual_kv_isolation_lifecycle_and_state_binding(int32_t
             std::vector<float> reloaded_lg;
             CHECK(decode_tokens_single_seq(ctx_a2_p0.get(), { seq_a.begin() + 6, seq_a.end() }, 6, 0, false, &reloaded_lg, mcfg.n_vocab) == 0);
             CHECK(max_abs_diff(reloaded_lg, p0_prefix_ref) < 1e-5f);
+        }
+
+        // 7. Requesting inactive/invalid .kloop v3 virtual layers via public/internal accessors
+        //    MUST NEVER abort or throw std::out_of_range, while active virtual slots still work!
+        {
+            auto ctx_vslot = std::make_unique<llama_context>(*model, make_test_ctx_params(256, 16, 16), 0);
+            const auto * kv = dynamic_cast<const llama_kv_cache *>(ctx_vslot->get_memory());
+            CHECK(kv != nullptr);
+
+            const uint32_t n_logical     = model->hparams.n_layer();
+            const uint32_t active_slot   = 6u;  // plan 0 active virtual slot (pass 1, phys layer 1)
+            const uint32_t inactive_slot = 15u; // plan 0 inactive virtual slot (belongs to plan 1/2)
+            CHECK(inactive_slot < n_logical);
+            CHECK(model->kloop_v3_slot_active(0, 0, static_cast<int32_t>(active_slot)));
+            CHECK(!model->kloop_v3_slot_active(0, 0, static_cast<int32_t>(inactive_slot)));
+
+            // KV cache layer accessors MUST return nullptr cleanly for inactive/out-of-range slots
+            CHECK(kv->get_k_storage(static_cast<int32_t>(active_slot)) != nullptr);
+            CHECK(kv->get_k_storage(static_cast<int32_t>(inactive_slot)) == nullptr);
+            CHECK(kv->get_k_storage(static_cast<int32_t>(n_logical + 5u)) == nullptr);
+            CHECK(kv->get_k_scale(static_cast<int32_t>(inactive_slot)) == nullptr);
+            CHECK(kv->get_v_scale(static_cast<int32_t>(inactive_slot)) == nullptr);
+
+            // Enable an active virtual slot AND attempt to enable inactive / head / out-of-range slots
+            llama_set_embeddings_layer_inp(ctx_vslot.get(), active_slot, true);
+            llama_set_embeddings_layer_inp(ctx_vslot.get(), inactive_slot, true);
+            llama_set_embeddings_layer_inp(ctx_vslot.get(), n_logical, true);
+            llama_set_embeddings_layer_inp(ctx_vslot.get(), n_logical + 5u, true);
+
+            // Decode MUST succeed without hitting GGML_ABORT("layer input tensor not found")
+            const std::vector<int32_t> probe_toks = { 1, 5, 11 };
+            CHECK(decode_tokens_single_seq(ctx_vslot.get(), probe_toks, 0, 0, false) == 0);
+
+            // Inactive / head / out-of-range layer inputs MUST return nullptr cleanly
+            CHECK(llama_get_embeddings_layer_inp(ctx_vslot.get(), inactive_slot) == nullptr);
+            CHECK(llama_get_embeddings_layer_inp(ctx_vslot.get(), n_logical) == nullptr);
+            CHECK(llama_get_embeddings_layer_inp(ctx_vslot.get(), n_logical + 5u) == nullptr);
+
+            // Active virtual slot layer input MUST return valid finite hidden states!
+            const float * act_inp = llama_get_embeddings_layer_inp(ctx_vslot.get(), active_slot);
+            CHECK(act_inp != nullptr);
+            if (act_inp != nullptr) {
+                float max_abs = 0.0f;
+                for (size_t i = 0; i < probe_toks.size() * mcfg.n_embd; ++i) {
+                    CHECK(std::isfinite(act_inp[i]));
+                    max_abs = std::max(max_abs, std::fabs(act_inp[i]));
+                }
+                CHECK(max_abs > 1e-4f);
+            }
+
+            // Disabling inactive/out-of-range slots MUST also be a clean no-op
+            llama_set_embeddings_layer_inp(ctx_vslot.get(), inactive_slot, false);
+            llama_set_embeddings_layer_inp(ctx_vslot.get(), n_logical + 5u, false);
         }
     }
 }

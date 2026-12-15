@@ -1045,7 +1045,9 @@ public:
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
     ggml_tensor * get_kloop_status() const { return t_kloop_status; }
 
-    ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
+    ggml_tensor * get_layer_inp(int il) const {
+        return (il >= 0 && static_cast<size_t>(il) < t_layer_inp.size()) ? t_layer_inp[static_cast<size_t>(il)] : nullptr;
+    }
 
     ggml_cgraph  * get_gf()  const { return gf; }
     ggml_context * get_ctx() const { return ctx_compute.get(); }

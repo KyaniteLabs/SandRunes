@@ -1394,6 +1394,16 @@ float * llama_context::get_embeddings_nextn_ith(int32_t i) {
 float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
     output_reorder();
 
+    if (model.is_kloop_v3_active()) {
+        if (lid >= model.hparams.n_layer() ||
+            lid >= embd_layer_inp.size() ||
+            !model.kloop_v3_slot_active(cparams.kloop_v3_plan_index, cparams.kloop_v3_role, static_cast<int32_t>(lid)) ||
+            !embd_layer_inp[lid].has_data()) {
+            return nullptr;
+        }
+        return embd_layer_inp[lid].data;
+    }
+
     GGML_ASSERT(lid < embd_layer_inp.size() && embd_layer_inp[lid].has_data());
 
     return embd_layer_inp[lid].data;
@@ -1602,6 +1612,24 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
+
+    if (model.is_kloop_v3_active()) {
+        const bool active_slot =
+            lid < model.hparams.n_layer() &&
+            model.kloop_v3_slot_active(cparams.kloop_v3_plan_index, cparams.kloop_v3_role, static_cast<int32_t>(lid));
+        if (!active_slot) {
+            if (enable) {
+                LLAMA_LOG_ERROR(
+                    "%s: refusing to enable embeddings_layer_inp for inactive/invalid .kloop v3 virtual layer %u "
+                    "(plan=%d, n_layer=%u)\n",
+                    __func__, lid, cparams.kloop_v3_plan_index, model.hparams.n_layer());
+            }
+            if (lid < cparams.embeddings_layer_inp.size()) {
+                cparams.embeddings_layer_inp[lid] = false;
+            }
+            return;
+        }
+    }
 
     GGML_ASSERT(lid <= model.hparams.n_layer());
 
@@ -3086,10 +3114,18 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
             continue;
         }
         if (!embd_layer_inp[il].has_data()) {
+            if (model.is_kloop_v3_active()) {
+                LLAMA_LOG_ERROR("%s: skipping unallocated .kloop v3 layer input buffer %u\n", __func__, il);
+                continue;
+            }
             GGML_ABORT("output layer input buffer not allocated");
         }
         ggml_tensor * t = res->get_layer_inp((int) il);
         if (!t) {
+            if (model.is_kloop_v3_active()) {
+                LLAMA_LOG_ERROR("%s: skipping inactive/missing .kloop v3 layer input tensor %u\n", __func__, il);
+                continue;
+            }
             GGML_ABORT("layer input tensor not found");
         }
 

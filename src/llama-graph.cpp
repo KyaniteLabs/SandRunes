@@ -1691,6 +1691,11 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
         for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
             if (embeddings_layer_inp[il]) {
+                if (params.cparams.kloop_v3_plan_index >= 0 &&
+                    (il >= t_layer_inp.size() || t_layer_inp[il] == nullptr)) {
+                    LLAMA_LOG_ERROR("%s: skipping inactive/missing .kloop v3 layer input tensor %zu\n", __func__, il);
+                    continue;
+                }
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
                 ggml_set_output(t_layer_inp[il]);
             }
@@ -4865,12 +4870,18 @@ void llm_graph_context::build_layer_inp_dev() const {
 
     // row layout: [layer_0 | layer_1 | ...] in ascending layer id order
     int64_t col = 0;
+    bool skipped_inactive_kloop_v3 = false;
     for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
             continue;
         }
 
-        ggml_tensor * src = res->t_layer_inp[il];
+        ggml_tensor * src = (il < res->t_layer_inp.size()) ? res->t_layer_inp[il] : nullptr;
+        if (cparams.kloop_v3_plan_index >= 0 && src == nullptr) {
+            LLAMA_LOG_ERROR("%s: skipping inactive/missing .kloop v3 layer input tensor %zu\n", __func__, il);
+            skipped_inactive_kloop_v3 = true;
+            continue;
+        }
         GGML_ASSERT(src != nullptr && "layer input tensor is null");
         GGML_ASSERT(src->ne[0] == n_embd);
 
@@ -4878,7 +4889,9 @@ void llm_graph_context::build_layer_inp_dev() const {
         ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dst, ggml_reshape_2d(ctx0, src, n_embd, n_tokens), inp->idxs));
         col++;
     }
-    GGML_ASSERT(col*n_embd == layer_inp_dev->ne[0]);
+    if (!skipped_inactive_kloop_v3) {
+        GGML_ASSERT(col*n_embd == layer_inp_dev->ne[0]);
+    }
 
     res->add_input(std::move(inp));
 }

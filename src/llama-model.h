@@ -1120,7 +1120,7 @@ struct llama_model {
     virtual void post_arch_tensors(llama_model_loader &) {}
 
     // optional, runs after physical tensor data is loaded into buffers
-    virtual void post_load_tensors_data() {}
+    virtual void post_load_tensors_data(llama_model_loader &) {}
 
 protected:
     llama_model_params params;

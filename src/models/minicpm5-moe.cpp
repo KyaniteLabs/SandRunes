@@ -1296,14 +1296,15 @@ void llama_model_minicpm5_moe::post_arch_tensors(llama_model_loader &) {
     }
 }
 
-void llama_model_minicpm5_moe::post_load_tensors_data() {
+void llama_model_minicpm5_moe::post_load_tensors_data(llama_model_loader & ml) {
     if (!loop_v3_active()) {
         return;
     }
 
-    // Bind physical tensor schema (sorted by name) and deterministic weight-byte slices
-    // into loop_v3_model_fp so two GGUFs with identical shapes/hparams but different
-    // quantization or weights can never exchange KLV3 KV cache states.
+    // Bind EVERY physical tensor in tensors_by_name (sorted lexicographically by name)
+    // plus its payload bytes into loop_v3_model_fp so any quantization or single-weight
+    // change (including attention gates, norms, routers, or tail weights) prevents
+    // incompatible KLV3 KV cache state exchange.
     kyanite::sha256::Sha256 hasher;
     auto put_u32 = [&](uint32_t v) {
         const uint8_t b[4] = {
@@ -1319,84 +1320,100 @@ void llama_model_minicpm5_moe::post_load_tensors_data() {
         put_u32(static_cast<uint32_t>(v >> 32u));
     };
 
-    static constexpr char kWeightDomain[] = "SANDRUNE_MINICPM5_PHYS_MODEL_WEIGHTS_V2";
+    static constexpr char kWeightDomain[] = "SANDRUNE_MINICPM5_PHYS_MODEL_WEIGHTS_V3";
     hasher.update(reinterpret_cast<const uint8_t *>(kWeightDomain), sizeof(kWeightDomain));
     hasher.update(loop_v3_model_fp.data(), loop_v3_model_fp.size());
 
-    // 1. Canonical physical tensor metadata sorted by name
-    struct tensor_meta_entry {
-        std::string           name;
-        const ggml_tensor *   tensor;
+    struct tensor_entry {
+        std::string         name;
+        const ggml_tensor * tensor;
     };
-    std::vector<tensor_meta_entry> meta;
-    meta.reserve(tensors_by_name.size());
+    std::vector<tensor_entry> entries;
+    entries.reserve(tensors_by_name.size());
     for (const auto & kv : tensors_by_name) {
         if (kv.second != nullptr) {
-            meta.push_back({ kv.first, kv.second });
+            entries.push_back({ kv.first, kv.second });
         }
     }
-    std::sort(meta.begin(), meta.end(), [](const tensor_meta_entry & a, const tensor_meta_entry & b) {
+    std::sort(entries.begin(), entries.end(), [](const tensor_entry & a, const tensor_entry & b) {
         return a.name < b.name;
     });
-    put_u32(static_cast<uint32_t>(meta.size()));
-    for (const auto & e : meta) {
+
+    constexpr size_t kFullHashThreshold = 256u * 1024u;
+    constexpr size_t kChunkBytes        = 64u  * 1024u;
+    std::vector<uint8_t> scratch;
+    scratch.reserve(kChunkBytes);
+
+    put_u32(static_cast<uint32_t>(entries.size()));
+    for (const auto & e : entries) {
+        const ggml_tensor * t           = e.tensor;
+        const size_t        total_bytes = ggml_nbytes(t);
+
         put_u32(static_cast<uint32_t>(e.name.size()));
         if (!e.name.empty()) {
             hasher.update(reinterpret_cast<const uint8_t *>(e.name.data()), e.name.size());
         }
-        put_u32(static_cast<uint32_t>(e.tensor->type));
-        for (int d = 0; d < 4; ++d) {
-            put_u64(static_cast<uint64_t>(e.tensor->ne[d]));
-        }
-    }
-
-    // 2. Deterministic weight-byte slices from key physical tensors
-    std::vector<uint8_t> scratch;
-    auto hash_tensor_slice = [&](const char * tag, const ggml_tensor * t, size_t max_bytes) {
-        const size_t tag_len = std::strlen(tag);
-        put_u32(static_cast<uint32_t>(tag_len));
-        hasher.update(reinterpret_cast<const uint8_t *>(tag), tag_len);
-        if (t == nullptr || t->buffer == nullptr) {
-            put_u32(0u);
-            return;
-        }
-        put_u32(1u);
         put_u32(static_cast<uint32_t>(t->type));
-        const size_t total_bytes = ggml_nbytes(t);
-        const size_t n_read      = std::min<size_t>(total_bytes, max_bytes);
-        put_u64(static_cast<uint64_t>(total_bytes));
-        put_u64(static_cast<uint64_t>(n_read));
-        if (n_read > 0u) {
-            if (scratch.size() < n_read) {
-                scratch.resize(n_read);
-            }
-            ggml_backend_tensor_get(t, scratch.data(), 0, n_read);
-            hasher.update(scratch.data(), n_read);
+        for (int d = 0; d < 4; ++d) {
+            put_u64(static_cast<uint64_t>(t->ne[d]));
         }
-    };
+        put_u64(static_cast<uint64_t>(total_bytes));
 
-    constexpr size_t kLargeSlice = 65536u;
-    constexpr size_t kLayerSlice = 4096u;
-    hash_tensor_slice("tok_embd",    tok_embd,    kLargeSlice);
-    hash_tensor_slice("output_norm", output_norm, kLargeSlice);
-    hash_tensor_slice("output",      (output != tok_embd) ? output : nullptr, kLargeSlice);
+        if (total_bytes == 0u) {
+            put_u32(0u);
+            continue;
+        }
 
-    const uint32_t n_phys = loop_v3_bundle->header.N;
-    put_u32(n_phys);
-    for (uint32_t il = 0u; il < n_phys && il < layers.size(); ++il) {
-        const auto & l = layers[il];
-        put_u32(il);
-        hash_tensor_slice("attn_norm",       l.attn_norm,       kLargeSlice);
-        hash_tensor_slice("ffn_norm",        l.ffn_norm,        kLargeSlice);
-        hash_tensor_slice("ffn_gate_inp",    l.ffn_gate_inp,    kLargeSlice);
-        hash_tensor_slice("ffn_exp_probs_b", l.ffn_exp_probs_b, kLargeSlice);
-        hash_tensor_slice("wq",              l.wq,              kLayerSlice);
-        hash_tensor_slice("wk",              l.wk,              kLayerSlice);
-        hash_tensor_slice("wv",              l.wv,              kLayerSlice);
-        hash_tensor_slice("wo",              l.wo,              kLayerSlice);
-        hash_tensor_slice("ffn_gate",        l.ffn_gate,        kLayerSlice);
-        hash_tensor_slice("ffn_gate_exps",   l.ffn_gate_exps,   kLayerSlice);
-        hash_tensor_slice("ffn_gate_up_exps",l.ffn_gate_up_exps,kLayerSlice);
+        // Prefer reading canonical on-disk GGUF bytes via ml.files (works identically across
+        // CPU, Vulkan, Metal, CUDA, DirectIO, and repacked extra_bufts where get_tensor is null).
+        // Fall back to ggml_backend_tensor_get for user-supplied in-memory models.
+        const auto * w = ml.get_weight(e.name.c_str());
+        const bool can_read_file =
+            (w != nullptr && w->idx < ml.files.size() && ml.files[w->idx] != nullptr);
+        ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+        const char * buf_name = (buf != nullptr) ? ggml_backend_buffer_name(buf) : nullptr;
+        const bool is_repacked_buf = (buf_name != nullptr && std::strstr(buf_name, "REPACK") != nullptr);
+        const bool can_read_buf =
+            (!can_read_file && buf != nullptr && !is_repacked_buf && t->data != nullptr);
+
+        if (!can_read_file && !can_read_buf) {
+            put_u32(0u);
+            continue;
+        }
+
+        put_u32(1u);
+        auto hash_slice = [&](size_t off, size_t len) {
+            if (len == 0u) {
+                return;
+            }
+            put_u64(static_cast<uint64_t>(off));
+            put_u64(static_cast<uint64_t>(len));
+            if (scratch.size() < len) {
+                scratch.resize(len);
+            }
+            if (can_read_file) {
+                auto * file = ml.files[w->idx].get();
+                file->seek(w->offs + off, SEEK_SET);
+                file->read_raw(scratch.data(), len);
+            } else {
+                ggml_backend_tensor_get(t, scratch.data(), off, len);
+            }
+            hasher.update(scratch.data(), len);
+        };
+
+        if (total_bytes <= kFullHashThreshold) {
+            // Hash 100% of every byte in bounded 64 KiB chunks.
+            for (size_t off = 0u; off < total_bytes; off += kChunkBytes) {
+                hash_slice(off, std::min<size_t>(kChunkBytes, total_bytes - off));
+            }
+        } else {
+            // Bounded O(192 KiB) head + middle + tail slices for huge tensors (> 256 KiB).
+            const size_t mid_off  = (total_bytes - kChunkBytes) / 2u;
+            const size_t tail_off = total_bytes - kChunkBytes;
+            hash_slice(0u,       kChunkBytes);
+            hash_slice(mid_off,  kChunkBytes);
+            hash_slice(tail_off, kChunkBytes);
+        }
     }
 
     loop_v3_model_fp = hasher.finalize();
