@@ -19,6 +19,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -163,7 +164,8 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
 
 llama_context::llama_context(
         const llama_model & model,
-              llama_context_params params) :
+              llama_context_params params,
+              int32_t kloop_v3_plan_override) :
     model(model),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
@@ -533,6 +535,37 @@ llama_context::llama_context(
         }
     }
 
+    // Resolve immutable MiniCPM5 .kloop v3 context plan handle BEFORE memory creation & scheduling
+    if (model.is_kloop_v3_active()) {
+        if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+            throw std::runtime_error("minicpm5 .kloop v3 forbids non-default context types (e.g. MTP)");
+        }
+        if (cparams.ctx_other != nullptr || cparams.ctx_state_src != nullptr) {
+            throw std::runtime_error("minicpm5 .kloop v3 forbids shared or external state contexts");
+        }
+        if (cparams.moe_random_routing) {
+            throw std::runtime_error("minicpm5 .kloop v3 forbids moe_random_routing");
+        }
+        if (cparams.moe_cache_size > 0) {
+            throw std::runtime_error("minicpm5 .kloop v3 forbids host moe_cache in GPU-native mode");
+        }
+        if (!hparams.vocab_only) {
+            ggml_backend_dev_t dev0 = model.dev_layer(0);
+            if (dev0 != nullptr && ggml_backend_dev_type(dev0) != GGML_BACKEND_DEVICE_TYPE_CPU && !cparams.offload_kqv) {
+                throw std::runtime_error(
+                    "minicpm5 .kloop v3 GPU-native mode requires offload_kqv=true (no CPU KV split)");
+            }
+        }
+        cparams.kloop_v3_role        = 0u;
+        cparams.kloop_v3_plan_index  = model.kloop_v3_resolve_plan_index(kloop_v3_plan_override);
+        cparams.kloop_v3_plan_digest = model.kloop_v3_plan_binding_digest(
+            cparams.kloop_v3_plan_index, cparams.kloop_v3_role, cparams);
+        LLAMA_LOG_INFO("%s: minicpm5 .kloop v3 context bound to plan=%d role=%u\n",
+                __func__, cparams.kloop_v3_plan_index, (unsigned) cparams.kloop_v3_role);
+    } else if (kloop_v3_plan_override >= 0) {
+        throw std::runtime_error("kloop_v3_plan_override requires an active MiniCPM5 .kloop v3 adapter");
+    }
+
     // init the memory module
     if (!hparams.vocab_only) {
         llama_memory_params params_mem = {
@@ -603,6 +636,10 @@ llama_context::llama_context(
                     break;
                 }
             }
+        }
+
+        if (model.is_kloop_v3_active()) {
+            pipeline_parallel = false;
         }
 
         cparams.pipeline_parallel = pipeline_parallel;
@@ -979,6 +1016,48 @@ void llama_context::sched_reserve() {
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
+
+        if (model.is_kloop_v3_active()) {
+            // ggml_backend_sched_reserve resets backend assignments after measuring buffers,
+            // so split once here to verify native single-device placement of all v3 routing ops.
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_split_graph(sched.get(), gf);
+            ggml_backend_dev_t expected_dev = model.dev_layer(0);
+            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                ggml_tensor * node = ggml_graph_node(gf, i);
+                const bool is_v3_routing_op =
+                    (node->op == GGML_OP_CHECKED_FINITE) ||
+                    (node->op == GGML_OP_ARGSORT && node->op_params[1] != 0) ||
+                    (node->op == GGML_OP_MUL_MAT_ID);
+                if (!is_v3_routing_op) {
+                    continue;
+                }
+                ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), node);
+                ggml_backend_dev_t node_dev = b ? ggml_backend_get_device(b) : nullptr;
+                if (node_dev != expected_dev) {
+                    ggml_backend_sched_reset(sched.get());
+                    throw std::runtime_error(format(
+                        "minicpm5 .kloop v3 native placement gate failed: op %s (%s) assigned to %s instead of %s "
+                        "(refusing CPU routing split or unsupported backend)",
+                        ggml_op_name(node->op),
+                        node->name,
+                        node_dev ? ggml_backend_dev_name(node_dev) : "null",
+                        expected_dev ? ggml_backend_dev_name(expected_dev) : "null"));
+                }
+            }
+            if (ggml_tensor * t_status = get_gf_res_reserve()->get_kloop_status()) {
+                ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), t_status);
+                ggml_backend_dev_t status_dev = b ? ggml_backend_get_device(b) : nullptr;
+                if (status_dev != expected_dev) {
+                    ggml_backend_sched_reset(sched.get());
+                    throw std::runtime_error(format(
+                        "minicpm5 .kloop v3 native placement gate failed: status tensor assigned to %s instead of %s",
+                        status_dev ? ggml_backend_dev_name(status_dev) : "null",
+                        expected_dev ? ggml_backend_dev_name(expected_dev) : "null"));
+                }
+            }
+            ggml_backend_sched_reset(sched.get());
+        }
     }
 
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -1315,6 +1394,16 @@ float * llama_context::get_embeddings_nextn_ith(int32_t i) {
 float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
     output_reorder();
 
+    if (model.is_kloop_v3_active()) {
+        if (lid >= model.hparams.n_layer() ||
+            lid >= embd_layer_inp.size() ||
+            !model.kloop_v3_slot_active(cparams.kloop_v3_plan_index, cparams.kloop_v3_role, static_cast<int32_t>(lid)) ||
+            !embd_layer_inp[lid].has_data()) {
+            return nullptr;
+        }
+        return embd_layer_inp[lid].data;
+    }
+
     GGML_ASSERT(lid < embd_layer_inp.size() && embd_layer_inp[lid].has_data());
 
     return embd_layer_inp[lid].data;
@@ -1523,6 +1612,24 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
+
+    if (model.is_kloop_v3_active()) {
+        const bool active_slot =
+            lid < model.hparams.n_layer() &&
+            model.kloop_v3_slot_active(cparams.kloop_v3_plan_index, cparams.kloop_v3_role, static_cast<int32_t>(lid));
+        if (!active_slot) {
+            if (enable) {
+                LLAMA_LOG_ERROR(
+                    "%s: refusing to enable embeddings_layer_inp for inactive/invalid .kloop v3 virtual layer %u "
+                    "(plan=%d, n_layer=%u)\n",
+                    __func__, lid, cparams.kloop_v3_plan_index, model.hparams.n_layer());
+            }
+            if (lid < cparams.embeddings_layer_inp.size()) {
+                cparams.embeddings_layer_inp[lid] = false;
+            }
+            return;
+        }
+    }
 
     GGML_ASSERT(lid <= model.hparams.n_layer());
 
@@ -2454,6 +2561,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
 
+    std::deque<int32_t> kloop_status_vals;
+    llama_pos kloop_pos_min[LLAMA_MAX_SEQ];
+    if (model.is_kloop_v3_active()) {
+        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            kloop_pos_min[s] = std::numeric_limits<llama_pos>::max();
+        }
+    }
+
     // ordering for the layer input device buffer
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
     ggml_backend_t  inject_backend = nullptr;
@@ -2512,16 +2627,36 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
-            // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
-            llama_pos pos_min[LLAMA_MAX_SEQ];
-            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
-                pos_min[s] = std::numeric_limits<llama_pos>::max();
+            if (!kloop_status_vals.empty()) {
+                // Drain any in-flight async kloop status readbacks from earlier ubatches before returning.
+                synchronize();
             }
 
-            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                const auto & seq_id = ubatch.seq_id[i][0];
+            // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
+            // For .kloop v3, also merge earlier ubatches of this decode() call and roll back ALL sequence owners
+            // of shared tokens so partial multi-ubatch/multi-owner failure leaves pre-existing prefix intact.
+            llama_pos pos_min[LLAMA_MAX_SEQ];
+            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                pos_min[s] = model.is_kloop_v3_active()
+                    ? kloop_pos_min[s]
+                    : std::numeric_limits<llama_pos>::max();
+            }
 
-                pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+            if (model.is_kloop_v3_active()) {
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
+                        const llama_seq_id seq_id = ubatch.seq_id[i][k];
+                        if (seq_id >= 0 && seq_id < LLAMA_MAX_SEQ) {
+                            pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    const auto & seq_id = ubatch.seq_id[i][0];
+
+                    pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+                }
             }
 
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -2532,6 +2667,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
 
                 memory->seq_rm(s, pos_min[s], -1);
+            }
+
+            if (model.is_kloop_v3_active()) {
+                n_outputs = 0;
+                std::fill(output_ids.begin(), output_ids.end(), -1);
             }
 
             switch (status) {
@@ -2556,6 +2696,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
+
+        if (ggml_tensor * t_kloop_status = res->get_kloop_status()) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
+                    const llama_seq_id sid = ubatch.seq_id[i][k];
+                    if (sid >= 0 && sid < LLAMA_MAX_SEQ) {
+                        kloop_pos_min[sid] = std::min(kloop_pos_min[sid], ubatch.pos[i]);
+                    }
+                }
+            }
+            ggml_backend_t backend_status = ggml_backend_sched_get_tensor_backend(sched.get(), t_kloop_status);
+            GGML_ASSERT(backend_status != nullptr);
+            kloop_status_vals.push_back(0);
+            ggml_backend_tensor_get_async(backend_status, t_kloop_status, &kloop_status_vals.back(), 0, sizeof(int32_t));
+        }
 
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
@@ -2678,6 +2833,30 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    if (!kloop_status_vals.empty()) {
+        synchronize();
+        int32_t status_or = 0;
+        for (int32_t st : kloop_status_vals) {
+            status_or |= st;
+        }
+        if (status_or != 0) {
+            LLAMA_LOG_ERROR(
+                "%s: minicpm5 .kloop v3 checked_finite flagged non-finite intermediate (status=0x%x); "
+                "dropping result and invalidating affected KV entries\n",
+                __func__, status_or);
+            if (memory) {
+                for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    if (kloop_pos_min[s] != std::numeric_limits<llama_pos>::max()) {
+                        memory->seq_rm(s, kloop_pos_min[s], -1);
+                    }
+                }
+            }
+            n_outputs = 0;
+            std::fill(output_ids.begin(), output_ids.end(), -1);
+            return -3;
+        }
+    }
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -2935,10 +3114,18 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
             continue;
         }
         if (!embd_layer_inp[il].has_data()) {
+            if (model.is_kloop_v3_active()) {
+                LLAMA_LOG_ERROR("%s: skipping unallocated .kloop v3 layer input buffer %u\n", __func__, il);
+                continue;
+            }
             GGML_ABORT("output layer input buffer not allocated");
         }
         ggml_tensor * t = res->get_layer_inp((int) il);
         if (!t) {
+            if (model.is_kloop_v3_active()) {
+                LLAMA_LOG_ERROR("%s: skipping inactive/missing .kloop v3 layer input tensor %u\n", __func__, il);
+                continue;
+            }
             GGML_ABORT("layer input tensor not found");
         }
 
@@ -3287,6 +3474,10 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
+
+    if (abort_callback && abort_callback(abort_callback_data)) {
+        return GGML_STATUS_ABORTED;
+    }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {

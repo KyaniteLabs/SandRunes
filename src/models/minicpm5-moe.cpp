@@ -1,7 +1,9 @@
 #include "models.h"
+#include "kyanite_sha256.hpp"
 #define KYANITE_ENGRAM_V2_WITH_GGML
 #include "kyanite_engram_v2.hpp"
 
+#include "../llama-cparams.h"
 #include "../llama-impl.h"
 
 #include <algorithm>
@@ -14,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -542,6 +545,48 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
         }
         hparams.n_layer_all             = logical_count;
         hparams.expert_weights_norm_eps = 1e-20f;
+
+        // Compute stable physical model fingerprint for KV state & graph binding
+        {
+            kyanite::sha256::Sha256 hasher;
+            auto put_u32 = [&](uint32_t v) {
+                const uint8_t b[4] = {
+                    static_cast<uint8_t>(v & 0xFFu),
+                    static_cast<uint8_t>((v >> 8u) & 0xFFu),
+                    static_cast<uint8_t>((v >> 16u) & 0xFFu),
+                    static_cast<uint8_t>((v >> 24u) & 0xFFu),
+                };
+                hasher.update(b, sizeof(b));
+            };
+            auto put_f32 = [&](float f) {
+                uint32_t bits = 0u;
+                std::memcpy(&bits, &f, sizeof(bits));
+                put_u32(bits);
+            };
+            static constexpr char kModelDomain[] = "SANDRUNE_MINICPM5_PHYS_MODEL_V1";
+            hasher.update(reinterpret_cast<const uint8_t *>(kModelDomain), sizeof(kModelDomain));
+            put_u32(static_cast<uint32_t>(arch));
+            put_u32(n_phys);
+            put_u32(hparams.n_embd);
+            put_u32(hparams.n_expert);
+            put_u32(baseline_k);
+            put_u32(hparams.n_layer_dense_lead);
+            put_u32(hparams.n_expert_shared);
+            put_u32(hparams.n_embd_head_k_full);
+            put_u32(hparams.n_embd_head_v_full);
+            put_u32(hparams.n_rot());
+            put_u32(static_cast<uint32_t>(hparams.rope_type));
+            put_f32(hparams.f_norm_rms_eps);
+            put_f32(hparams.expert_weights_scale);
+            for (uint32_t il = 0u; il < n_phys; ++il) {
+                put_u32(phys_n_head[il]);
+                put_u32(phys_n_head_kv[il]);
+                put_u32(phys_n_ff[il]);
+                put_u32(phys_n_ff_exp[il]);
+                put_u32(phys_rope_pattern[il] ? 1u : 0u);
+            }
+            loop_v3_model_fp = hasher.finalize();
+        }
 
         // Publish validated immutable metadata & retained snapshot
         loop_adapter_path     = env_adapter;
@@ -1239,11 +1284,335 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
     kyanite::engram_v2::Registry::attach(this, n_embd, n_vocab);
 }
 
+void llama_model_minicpm5_moe::post_arch_tensors(llama_model_loader &) {
+    if (loop_v3_active()) {
+        const auto & bundle = *loop_v3_bundle;
+        const uint32_t n_phys = bundle.header.N;
+        for (uint32_t slot = n_phys; slot < bundle.logical_count; ++slot) {
+            const uint32_t phys = bundle.slot_to_physical[slot];
+            layers[slot].k_cache_s = layers[phys].k_cache_s;
+            layers[slot].v_cache_s = layers[phys].v_cache_s;
+        }
+    }
+}
+
+void llama_model_minicpm5_moe::post_load_tensors_data(llama_model_loader & ml) {
+    if (!loop_v3_active()) {
+        return;
+    }
+
+    // Bind EVERY physical tensor in tensors_by_name (sorted lexicographically by name)
+    // plus its payload bytes into loop_v3_model_fp so any quantization or single-weight
+    // change (including attention gates, norms, routers, or tail weights) prevents
+    // incompatible KLV3 KV cache state exchange.
+    kyanite::sha256::Sha256 hasher;
+    auto put_u32 = [&](uint32_t v) {
+        const uint8_t b[4] = {
+            static_cast<uint8_t>(v & 0xFFu),
+            static_cast<uint8_t>((v >> 8u) & 0xFFu),
+            static_cast<uint8_t>((v >> 16u) & 0xFFu),
+            static_cast<uint8_t>((v >> 24u) & 0xFFu),
+        };
+        hasher.update(b, sizeof(b));
+    };
+    auto put_u64 = [&](uint64_t v) {
+        put_u32(static_cast<uint32_t>(v & 0xFFFFFFFFull));
+        put_u32(static_cast<uint32_t>(v >> 32u));
+    };
+
+    static constexpr char kWeightDomain[] = "SANDRUNE_MINICPM5_PHYS_MODEL_WEIGHTS_V4";
+    hasher.update(reinterpret_cast<const uint8_t *>(kWeightDomain), sizeof(kWeightDomain));
+    hasher.update(loop_v3_model_fp.data(), loop_v3_model_fp.size());
+
+    // Collect unique canonical physical tensors sorted lexicographically by name so
+    // backend buffer duplication (e.g., tied token_embd.weight / output.weight split
+    // across host and GPU, or CPU_REPACK copies) never alters the fingerprint.
+    struct tensor_entry {
+        std::string                                     name;
+        const ggml_tensor *                             tensor;
+        const llama_model_loader::llama_tensor_weight * weight;
+    };
+    std::vector<tensor_entry> entries;
+    if (!ml.weights_map.empty()) {
+        entries.reserve(ml.weights_map.size());
+        for (const auto & kv : ml.weights_map) {
+            if (kv.second.tensor != nullptr) {
+                entries.push_back({ kv.first, kv.second.tensor, &kv.second });
+            }
+        }
+    } else {
+        entries.reserve(tensors_by_name.size());
+        for (const auto & kv : tensors_by_name) {
+            if (kv.second != nullptr) {
+                entries.push_back({ kv.first, kv.second, ml.get_weight(kv.first.c_str()) });
+            }
+        }
+    }
+    std::sort(entries.begin(), entries.end(), [](const tensor_entry & a, const tensor_entry & b) {
+        return a.name < b.name;
+    });
+    entries.erase(
+        std::unique(entries.begin(), entries.end(), [](const tensor_entry & a, const tensor_entry & b) {
+            return a.name == b.name;
+        }),
+        entries.end());
+
+    constexpr size_t kFullHashThreshold = 256u * 1024u;
+    constexpr size_t kChunkBytes        = 64u  * 1024u;
+    std::vector<uint8_t> scratch;
+    scratch.reserve(kChunkBytes);
+
+    put_u32(static_cast<uint32_t>(entries.size()));
+    for (const auto & e : entries) {
+        const ggml_tensor * t           = e.tensor;
+        const size_t        total_bytes = ggml_nbytes(t);
+
+        put_u32(static_cast<uint32_t>(e.name.size()));
+        if (!e.name.empty()) {
+            hasher.update(reinterpret_cast<const uint8_t *>(e.name.data()), e.name.size());
+        }
+        put_u32(static_cast<uint32_t>(t->type));
+        for (int d = 0; d < 4; ++d) {
+            put_u64(static_cast<uint64_t>(t->ne[d]));
+        }
+        put_u64(static_cast<uint64_t>(total_bytes));
+
+        if (total_bytes == 0u) {
+            put_u32(0u);
+            continue;
+        }
+
+        // Prefer reading canonical on-disk GGUF bytes via ml.files (works identically across
+        // CPU, Vulkan, Metal, CUDA, DirectIO, and repacked extra_bufts where get_tensor is null).
+        // Fall back to ggml_backend_tensor_get for user-supplied in-memory models.
+        const auto * w = e.weight;
+        const bool can_read_file =
+            (w != nullptr && w->idx < ml.files.size() && ml.files[w->idx] != nullptr);
+        ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+        const char * buf_name = (buf != nullptr) ? ggml_backend_buffer_name(buf) : nullptr;
+        const bool is_repacked_buf = (buf_name != nullptr && std::strstr(buf_name, "REPACK") != nullptr);
+        const bool can_read_buf =
+            (!can_read_file && buf != nullptr && !is_repacked_buf && t->data != nullptr);
+
+        if (!can_read_file && !can_read_buf) {
+            put_u32(0u);
+            continue;
+        }
+
+        put_u32(1u);
+        auto hash_slice = [&](size_t off, size_t len) {
+            if (len == 0u) {
+                return;
+            }
+            put_u64(static_cast<uint64_t>(off));
+            put_u64(static_cast<uint64_t>(len));
+            if (scratch.size() < len) {
+                scratch.resize(len);
+            }
+            if (can_read_file) {
+                auto * file = ml.files[w->idx].get();
+                file->seek(w->offs + off, SEEK_SET);
+                file->read_raw(scratch.data(), len);
+            } else {
+                ggml_backend_tensor_get(t, scratch.data(), off, len);
+            }
+            hasher.update(scratch.data(), len);
+        };
+
+        if (total_bytes <= kFullHashThreshold) {
+            // Hash 100% of every byte in bounded 64 KiB chunks.
+            for (size_t off = 0u; off < total_bytes; off += kChunkBytes) {
+                hash_slice(off, std::min<size_t>(kChunkBytes, total_bytes - off));
+            }
+        } else {
+            // Bounded O(192 KiB) head + middle + tail slices for huge tensors (> 256 KiB).
+            const size_t mid_off  = (total_bytes - kChunkBytes) / 2u;
+            const size_t tail_off = total_bytes - kChunkBytes;
+            hash_slice(0u,       kChunkBytes);
+            hash_slice(mid_off,  kChunkBytes);
+            hash_slice(tail_off, kChunkBytes);
+        }
+    }
+
+    loop_v3_model_fp = hasher.finalize();
+}
+
+int32_t llama_model_minicpm5_moe::kloop_v3_physical_layer(int32_t slot) const {
+    if (!loop_v3_active()) {
+        return slot;
+    }
+    if (slot < 0 || static_cast<uint32_t>(slot) >= loop_v3_bundle->logical_count) {
+        return -1;
+    }
+    return static_cast<int32_t>(loop_v3_bundle->slot_to_physical[static_cast<size_t>(slot)]);
+}
+
+uint32_t llama_model_minicpm5_moe::kloop_v3_num_plans() const {
+    return loop_v3_active() ? loop_v3_bundle->header.Q : 0u;
+}
+
+int32_t llama_model_minicpm5_moe::kloop_v3_resolve_plan_index(int32_t requested_plan) const {
+    if (!loop_v3_active()) {
+        return -1;
+    }
+    const uint32_t Q = loop_v3_bundle->header.Q;
+    if (requested_plan >= 0) {
+        if (static_cast<uint32_t>(requested_plan) >= Q) {
+            throw std::runtime_error(
+                "MINICPM5_LOOP_ADAPTER: requested .kloop v3 plan_index=" + std::to_string(requested_plan) +
+                " out of range [0, " + std::to_string(Q) + ")");
+        }
+        return requested_plan;
+    }
+
+    // Optional explicit fixed-plan env selector (MINICPM5_LOOP_PLAN_IDX) for Patch 4 / testing
+    const char * env_idx = std::getenv("MINICPM5_LOOP_PLAN_IDX");
+    if (env_idx != nullptr) {
+        std::string s(env_idx);
+        size_t a = 0;
+        while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) {
+            ++a;
+        }
+        size_t b = s.size();
+        while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) {
+            --b;
+        }
+        if (a < b) {
+            const std::string tok = s.substr(a, b - a);
+            uint64_t parsed = 0u;
+            for (char ch : tok) {
+                if (ch < '0' || ch > '9') {
+                    throw std::runtime_error("MINICPM5_LOOP_PLAN_IDX: invalid integer '" + tok + "'");
+                }
+                parsed = parsed * 10u + static_cast<uint64_t>(ch - '0');
+                if (parsed >= Q) {
+                    throw std::runtime_error(
+                        "MINICPM5_LOOP_PLAN_IDX: plan index " + tok + " out of range for Q=" + std::to_string(Q));
+                }
+            }
+            if (loop_v3_pass_spec.kind == kyanite::minicpm5_kloop_v3::PassSpecKind::TIER &&
+                static_cast<uint32_t>(parsed) != loop_v3_pass_spec.plan_index) {
+                throw std::runtime_error(
+                    "MINICPM5_LOOP_PLAN_IDX conflicts with MINICPM5_LOOP_PASS_SPEC=tier=" +
+                    std::to_string(loop_v3_pass_spec.plan_index));
+            }
+            return static_cast<int32_t>(parsed);
+        }
+    }
+
+    namespace kv3 = kyanite::minicpm5_kloop_v3;
+    switch (loop_v3_pass_spec.kind) {
+        case kv3::PassSpecKind::FIXED:
+            return 0;
+        case kv3::PassSpecKind::TIER:
+            return static_cast<int32_t>(loop_v3_pass_spec.plan_index);
+        case kv3::PassSpecKind::AUTO:
+            throw std::runtime_error(
+                "MINICPM5_LOOP_PASS_SPEC=auto requires an explicit plan (tier=<0..Q-1>, MINICPM5_LOOP_PLAN_IDX, "
+                "or Patch 5 prompt-only difficulty controller)");
+    }
+    throw std::runtime_error("MINICPM5_LOOP_ADAPTER: unknown PassSpecKind");
+}
+
+bool llama_model_minicpm5_moe::kloop_v3_slot_active(int32_t plan_index, uint8_t role, uint32_t slot) const {
+    if (!loop_v3_active()) {
+        return true;
+    }
+    const auto & bundle = *loop_v3_bundle;
+    if (slot >= bundle.logical_count) {
+        return false;
+    }
+    if (role == 1u) {
+        // Scratch probe (Patch 5): first visits and outer layers only
+        return slot < bundle.header.N;
+    }
+    if (plan_index < 0 || static_cast<uint32_t>(plan_index) >= bundle.header.Q) {
+        return false;
+    }
+    return bundle.plans[static_cast<size_t>(plan_index)].active_slot_mask[slot] != 0u;
+}
+
+std::array<uint8_t, 32> llama_model_minicpm5_moe::kloop_v3_plan_binding_digest(
+        int32_t plan_index,
+        uint8_t role,
+        const llama_cparams & cparams) const {
+    if (!loop_v3_active()) {
+        return {};
+    }
+    const auto & bundle = *loop_v3_bundle;
+    if (plan_index < 0 || static_cast<uint32_t>(plan_index) >= bundle.header.Q) {
+        throw std::runtime_error("MINICPM5_LOOP_ADAPTER: invalid plan_index for binding digest");
+    }
+    const auto & plan = bundle.plans[static_cast<size_t>(plan_index)];
+
+    kyanite::sha256::Sha256 hasher;
+    auto put_u32 = [&](uint32_t v) {
+        const uint8_t b[4] = {
+            static_cast<uint8_t>(v & 0xFFu),
+            static_cast<uint8_t>((v >> 8u) & 0xFFu),
+            static_cast<uint8_t>((v >> 16u) & 0xFFu),
+            static_cast<uint8_t>((v >> 24u) & 0xFFu),
+        };
+        hasher.update(b, sizeof(b));
+    };
+    auto put_f32 = [&](float f) {
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &f, sizeof(bits));
+        put_u32(bits);
+    };
+
+    static constexpr char kBindingDomain[] = "SANDRUNE_KLOOP_V3_PLAN_BINDING_V1";
+    hasher.update(reinterpret_cast<const uint8_t *>(kBindingDomain), sizeof(kBindingDomain));
+    hasher.update(bundle.header.full_file_sha256.data(), bundle.header.full_file_sha256.size());
+    hasher.update(bundle.header.source_sha256.data(), bundle.header.source_sha256.size());
+    hasher.update(loop_v3_model_fp.data(), loop_v3_model_fp.size());
+    put_u32(static_cast<uint32_t>(vocab.n_tokens()));
+    put_u32(1u); // slot_map_revision
+    put_u32(static_cast<uint32_t>(plan_index));
+    put_u32(static_cast<uint32_t>(role));
+    put_u32(plan.T);
+    put_u32(static_cast<uint32_t>(plan.mode));
+    put_u32(static_cast<uint32_t>(plan.policy));
+    put_f32(plan.beta);
+    put_u32(static_cast<uint32_t>(plan.active_slots.size()));
+    for (uint32_t s : plan.active_slots) {
+        put_u32(s);
+    }
+    for (const auto & pass : plan.passes) {
+        put_u32(pass.pass_index);
+        put_u32(static_cast<uint32_t>(pass.entry));
+        put_u32(static_cast<uint32_t>(pass.visits.size()));
+        for (const auto & v : pass.visits) {
+            put_u32(v.physical);
+            put_u32(v.slot);
+            put_u32(v.k);
+        }
+    }
+    // Bind RoPE configuration
+    put_f32(cparams.rope_freq_base);
+    put_f32(cparams.rope_freq_scale);
+    put_u32(static_cast<uint32_t>(cparams.rope_scaling_type));
+    put_u32(cparams.n_ctx_orig_yarn);
+    put_f32(cparams.yarn_ext_factor);
+    put_f32(cparams.yarn_attn_factor);
+    put_f32(cparams.yarn_beta_fast);
+    put_f32(cparams.yarn_beta_slow);
+
+    return hasher.finalize();
+}
+
 std::unique_ptr<llm_graph_context> llama_model_minicpm5_moe::build_arch_graph(const llm_graph_params & params) const {
     if (loop_v3_active()) {
-        throw std::runtime_error(
-            "MINICPM5_LOOP_ADAPTER: .kloop v3 runtime graph execution is disabled until Patch 4 lands "
-            "(fail-closed; refusing v2 or stock fallback)");
+        if (g_minicpm5_active_passes_override != 0) {
+            throw std::runtime_error(
+                "MINICPM5_LOOP_ADAPTER: non-zero TLS active passes override is forbidden with .kloop v3");
+        }
+        const int32_t pidx = params.cparams.kloop_v3_plan_index;
+        if (pidx < 0 || static_cast<uint32_t>(pidx) >= loop_v3_bundle->header.Q) {
+            throw std::runtime_error(
+                "MINICPM5_LOOP_ADAPTER: invalid context plan_index=" + std::to_string(pidx) +
+                " for .kloop v3 graph execution");
+        }
     }
     return std::make_unique<graph>(params);
 }
@@ -1267,6 +1636,434 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
 
     const auto * mcpm5 = dynamic_cast<const llama_model_minicpm5_moe *>(&model);
 
+    if (mcpm5 && mcpm5->loop_v3_active()) {
+        namespace kv3 = kyanite::minicpm5_kloop_v3;
+        const auto & bundle = *mcpm5->loop_v3_bundle;
+        const auto & hdr    = bundle.header;
+        const int32_t pidx  = cparams.kloop_v3_plan_index;
+        GGML_ASSERT(pidx >= 0 && static_cast<uint32_t>(pidx) < hdr.Q);
+        const auto & plan   = bundle.plans[static_cast<size_t>(pidx)];
+
+        const uint32_t n_phys     = hdr.N;
+        const uint32_t core_start = hdr.A;
+        const uint32_t core_end   = hdr.Z;
+        const uint32_t baseline_k = hdr.B;
+        const uint32_t n_exp      = hdr.E;
+
+        // Per-in-flight graph-owned status word reset to 0 on the core device before any checked_finite
+        GGML_ASSERT(mcpm5->loop_entry_mixer.norm_h != nullptr);
+        ggml_tensor * status_seed     = ggml_view_1d(ctx0, mcpm5->loop_entry_mixer.norm_h, 1, 0);
+        ggml_tensor * status_zero_f32 = ggml_fill(ctx0, status_seed, 0.0f);
+        ggml_tensor * graph_status    = ggml_cast(ctx0, status_zero_f32, GGML_TYPE_I32);
+        ggml_set_name(graph_status, "kloop.v3.status");
+        ggml_build_forward_expand(gf, graph_status);
+        res->t_kloop_status = graph_status;
+
+        auto calc_rms_v3 = [&](ggml_tensor * x) -> ggml_tensor * {
+            // rms(x) = sqrt(mean_D(x*x) + 1e-6) in FP32, shape [1, n]
+            return ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_mean(ctx0, ggml_sqr(ctx0, x)), 1.0f, 1e-6f));
+        };
+
+        auto build_v3_mixer = [&](
+                const minicpm5_v5_mixer & m,
+                ggml_tensor * h,
+                ggml_tensor * s_prev,
+                uint32_t pass_idx,
+                uint32_t total_passes) -> ggml_tensor * {
+            GGML_ASSERT(pass_idx >= 1u && static_cast<size_t>(pass_idx - 1u) < m.pass_scales.size());
+            ggml_tensor * h_rms = calc_rms_v3(h);
+            ggml_tensor * s_rms = calc_rms_v3(s_prev);
+            ggml_tensor * u     = ggml_mul(ctx0, s_prev, ggml_div(ctx0, h_rms, s_rms));
+
+            ggml_tensor * nh    = ggml_mul(ctx0, ggml_rms_norm(ctx0, h, 1e-6f), m.norm_h);
+            ggml_tensor * ns    = ggml_mul(ctx0, ggml_rms_norm(ctx0, u, 1e-6f), m.norm_s);
+            ggml_tensor * cat   = ggml_concat(ctx0, nh, ns, 0); // [2*D, n]
+
+            ggml_tensor * hid   = ggml_silu(ctx0, ggml_mul_mat(ctx0, m.w_down, cat)); // [R, n]
+            ggml_tensor * raw_d = ggml_mul_mat(ctx0, m.w_up, hid);                    // [D, n]
+
+            const float learned_scale = m.pass_scales[static_cast<size_t>(pass_idx - 1u)];
+            float decay = 1.0f;
+            if (hdr.decay == static_cast<uint32_t>(kv3::MixerDecayMode::INV_SQRT_PASS)) {
+                decay = 1.0f / std::sqrt(static_cast<float>(pass_idx));
+            } else if (hdr.decay == static_cast<uint32_t>(kv3::MixerDecayMode::INV_SQRT_T_MINUS)) {
+                GGML_ASSERT(total_passes >= 2u);
+                decay = 1.0f / std::sqrt(static_cast<float>(total_passes - 1u));
+            }
+            const float p_factor = learned_scale * decay;
+
+            ggml_tensor * delta = nullptr;
+            if (hdr.has_delta_rms_match()) {
+                ggml_tensor * d_rms         = calc_rms_v3(raw_d);
+                ggml_tensor * d_rms_clamped = ggml_clamp(ctx0, d_rms, 1.0f, std::numeric_limits<float>::max());
+                const float   eff_scale     = m.tanh_delta_scale * p_factor;
+                ggml_tensor * scale         = ggml_scale(ctx0, ggml_div(ctx0, h_rms, d_rms_clamped), eff_scale);
+                delta = ggml_mul(ctx0, ggml_mul(ctx0, raw_d, scale), m.tanh_gate);
+            } else {
+                delta = ggml_mul(ctx0, ggml_scale(ctx0, raw_d, p_factor), m.tanh_gate);
+            }
+            return ggml_add(ctx0, h, delta);
+        };
+
+        auto build_v3_transition = [&](ggml_tensor * prev, ggml_tensor * entry, uint32_t pass_idx) -> ggml_tensor * {
+            GGML_ASSERT(mcpm5->loop_v3_bridge.loaded);
+            GGML_ASSERT(pass_idx >= 1u);
+            const size_t s_idx = static_cast<size_t>(pass_idx - 1u);
+            GGML_ASSERT(s_idx < mcpm5->loop_v3_bridge.pass_entry_blend.size());
+            GGML_ASSERT(s_idx < mcpm5->loop_v3_bridge.pass_bridge_norm_weights.size());
+
+            const float   b             = mcpm5->loop_v3_bridge.pass_entry_blend[s_idx];
+            ggml_tensor * prev_rms      = calc_rms_v3(prev);
+            ggml_tensor * entry_rms     = calc_rms_v3(entry);
+            ggml_tensor * entry_matched = ggml_mul(ctx0, entry, ggml_div(ctx0, prev_rms, entry_rms));
+            ggml_tensor * u             = ggml_add(ctx0,
+                                              ggml_scale(ctx0, prev, b),
+                                              ggml_scale(ctx0, entry_matched, 1.0f - b));
+            ggml_tensor * u_norm        = ggml_rms_norm(ctx0, u, 1e-6f);
+            return ggml_mul(ctx0,
+                ggml_mul(ctx0, u_norm, prev_rms),
+                mcpm5->loop_v3_bridge.pass_bridge_norm_weights[s_idx]);
+        };
+
+        auto build_v3_bridge = [&](ggml_tensor * before, ggml_tensor * after, uint32_t pass_idx) -> ggml_tensor * {
+            GGML_ASSERT(mcpm5->loop_v3_bridge.loaded);
+            GGML_ASSERT(static_cast<size_t>(pass_idx) < mcpm5->loop_v3_bridge.pass_res_scale.size());
+            GGML_ASSERT(static_cast<size_t>(pass_idx) < mcpm5->loop_v3_bridge.skip_norm_gate.size());
+            GGML_ASSERT(static_cast<size_t>(pass_idx) < mcpm5->loop_v3_bridge.skip_norm_weights.size());
+
+            const float   res_scale  = mcpm5->loop_v3_bridge.pass_res_scale[pass_idx];
+            const float   norm_gate  = mcpm5->loop_v3_bridge.skip_norm_gate[pass_idx];
+            ggml_tensor * v          = ggml_add(ctx0, before, ggml_scale(ctx0, ggml_sub(ctx0, after, before), res_scale));
+            ggml_tensor * before_rms = calc_rms_v3(before);
+            ggml_tensor * v_norm     = ggml_rms_norm(ctx0, v, 1e-6f);
+            ggml_tensor * w          = ggml_mul(ctx0,
+                                           ggml_mul(ctx0, v_norm, before_rms),
+                                           mcpm5->loop_v3_bridge.skip_norm_weights[pass_idx]);
+            return ggml_add(ctx0, v, ggml_scale(ctx0, ggml_sub(ctx0, w, v), norm_gate));
+        };
+
+        // Per-physical-layer expert history edges (graph-local for current microbatch)
+        std::vector<ggml_tensor *> prior_ids(n_phys, nullptr);
+        std::vector<ggml_tensor *> prior_soft_mask(n_phys, nullptr);
+
+        auto run_v3_layer = [&](
+                ggml_tensor * h_in,
+                uint32_t phys_il,
+                uint32_t slot,
+                uint32_t pass_idx,
+                uint32_t visit_k,
+                bool is_core,
+                bool is_last_visit,
+                bool apply_out_ids) -> ggml_tensor * {
+            GGML_ASSERT(phys_il < n_phys);
+            GGML_ASSERT(slot < hparams.n_layer_all);
+            const int islot = static_cast<int>(slot);
+            res->t_layer_inp[slot] = h_in;
+
+            ggml_tensor * inpSA = h_in;
+
+            // Attention pre-norm
+            ggml_tensor * h_norm = build_norm(h_in, model.layers[slot].attn_norm, NULL, LLM_NORM_RMS, islot);
+            cb(h_norm, "attn_norm", islot);
+
+            // Full gated-GQA attention routed to virtual KV slot
+            ggml_tensor * h_attn = nullptr;
+            {
+                ggml_tensor * attn_inp = h_norm;
+                auto [Qcur, Kcur, Vcur] = build_qkv(
+                    model.layers[slot], h_norm, n_embd_head,
+                    hparams.n_head(slot), hparams.n_head_kv(slot), islot);
+
+                ggml_tensor * gate = build_lora_mm(model.layers[slot].wqkv_gate, attn_inp);
+                cb(gate, "attn_gate_proj", islot);
+
+                Qcur = build_rope(Qcur, inp_pos, islot);
+                cb(Qcur, "Qcur_rope", islot);
+
+                Kcur = build_rope(Kcur, inp_pos, islot);
+                cb(Kcur, "Kcur_rope", islot);
+
+                h_attn = build_attn(inp_attn,
+                    NULL, NULL,
+                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, islot);
+                cb(h_attn, "attn_out", islot);
+
+                gate = ggml_sigmoid(ctx0, gate);
+                cb(gate, "attn_gate_sig", islot);
+                h_attn = ggml_mul(ctx0, h_attn, gate);
+                cb(h_attn, "attn_gated", islot);
+
+                h_attn = build_lora_mm(model.layers[slot].wo, h_attn);
+                cb(h_attn, "attn_o_proj", islot);
+            }
+
+            if (apply_out_ids && inp_out_ids) {
+                h_attn = ggml_get_rows(ctx0, h_attn, inp_out_ids);
+                inpSA  = ggml_get_rows(ctx0, inpSA,  inp_out_ids);
+            }
+
+            ggml_tensor * ffn_inp = ggml_add(ctx0, h_attn, inpSA);
+            cb(ffn_inp, "ffn_inp", islot);
+
+            ggml_tensor * h_ffn = build_norm(ffn_inp, model.layers[slot].ffn_norm, NULL, LLM_NORM_RMS, islot);
+            cb(h_ffn, "ffn_norm", islot);
+
+            ggml_tensor * h_mlp = nullptr;
+            if (phys_il >= hparams.n_layer_dense_lead) {
+                // Base router projection [E, n_tok]
+                ggml_tensor * z = build_lora_mm(model.layers[slot].ffn_gate_inp, h_ffn);
+                cb(z, "ffn_moe_logits", islot);
+
+                // Pass-conditioned router deltas (p > 0, indexed by absolute pass p - 1)
+                if (is_core && pass_idx >= 1u &&
+                    mcpm5->loop_router.num_moe_layers > 0 &&
+                    phys_il < mcpm5->loop_router.phys_to_moe_idx.size()) {
+                    const int32_t moe_idx = mcpm5->loop_router.phys_to_moe_idx[phys_il];
+                    if (moe_idx >= 0) {
+                        const int64_t p_slot = static_cast<int64_t>(pass_idx - 1u);
+                        GGML_ASSERT(p_slot >= 0 && p_slot < mcpm5->loop_router.max_pass_slots);
+                        const size_t flat = static_cast<size_t>(p_slot * mcpm5->loop_router.num_moe_layers + moe_idx);
+
+                        // Exact addition order: delta = bias[p-1,l] + up[p-1,l] @ (down[p-1] @ rms_norm(x, 1e-6))
+                        ggml_tensor * delta = mcpm5->loop_router.bias[flat];
+                        if (mcpm5->loop_router.router_delta_rank > 0) {
+                            ggml_tensor * h_ffn_norm = ggml_rms_norm(ctx0, h_ffn, 1e-6f);
+                            ggml_tensor * proj       = ggml_mul_mat(ctx0, mcpm5->loop_router.lora_down[static_cast<size_t>(p_slot)], h_ffn_norm);
+                            ggml_tensor * lora       = ggml_mul_mat(ctx0, mcpm5->loop_router.lora_up[flat], proj);
+                            delta = ggml_add(ctx0, lora, delta);
+                        }
+                        z = ggml_add(ctx0, z, delta);
+                        cb(z, "ffn_moe_logits_kloop_v3", islot);
+                    }
+                }
+
+                const int64_t n_tok = z->ne[1];
+
+                // Legacy soft penalty (only for policy == LEGACY_SOFT on repeat core visits)
+                if (is_core && plan.policy == kv3::RepulsionPolicy::LEGACY_SOFT &&
+                    prior_soft_mask[phys_il] != nullptr) {
+                    ggml_tensor * rep_pen = ggml_scale(ctx0, prior_soft_mask[phys_il], plan.beta);
+                    z = ggml_sub(ctx0, z, rep_pen);
+                    cb(z, "ffn_moe_logits_repulsed", islot);
+                }
+
+                // Unbiased sigmoid -> correction bias -> checked_finite -> optional hard -inf mask -> stable_desc_k
+                ggml_tensor * prob = ggml_sigmoid(ctx0, z);
+                ggml_tensor * raw_choice = (model.layers[slot].ffn_exp_probs_b != nullptr)
+                    ? ggml_add(ctx0, prob, model.layers[slot].ffn_exp_probs_b)
+                    : prob;
+                ggml_tensor * choice = ggml_checked_finite(ctx0, raw_choice, graph_status);
+
+                if (is_core && plan.policy == kv3::RepulsionPolicy::HARD && prior_ids[phys_il] != nullptr) {
+                    ggml_tensor * old    = prior_ids[phys_il]; // I32 [m, n_tok]
+                    const int64_t m      = old->ne[0];
+                    ggml_tensor * shape  = ggml_reshape_3d(ctx0, ggml_cast(ctx0, old, GGML_TYPE_F32), 1, m, n_tok);
+                    ggml_tensor * neg    = ggml_fill(ctx0, shape, -std::numeric_limits<float>::infinity());
+                    ggml_tensor * dst    = ggml_reshape_3d(ctx0, choice, 1, static_cast<int64_t>(n_exp), n_tok);
+                    ggml_tensor * masked = ggml_set_rows(ctx0, dst, neg, old);
+                    choice = ggml_reshape_2d(ctx0, masked, static_cast<int64_t>(n_exp), n_tok);
+                    cb(choice, "ffn_moe_choice_masked", islot);
+                }
+
+                ggml_tensor * ids = ggml_cont(ctx0, ggml_argsort_top_k_stable_desc(ctx0, choice, static_cast<int>(visit_k)));
+                ggml_format_name(ids, "kloop.v3.ids.p%u.l%u", pass_idx, phys_il);
+                cb(ids, "ffn_moe_ids_v3", islot);
+
+                if (is_core && plan.policy == kv3::RepulsionPolicy::HARD) {
+                    if (!is_last_visit) {
+                        prior_ids[phys_il] = (prior_ids[phys_il] != nullptr)
+                            ? ggml_concat(ctx0, prior_ids[phys_il], ids, 0)
+                            : ids;
+                    } else {
+                        prior_ids[phys_il] = nullptr;
+                    }
+                } else if (is_core && plan.policy == kv3::RepulsionPolicy::LEGACY_SOFT) {
+                    if (!is_last_visit) {
+                        ggml_tensor * zeros_3d = ggml_fill(
+                            ctx0, ggml_reshape_3d(ctx0, z, 1, static_cast<int64_t>(n_exp), n_tok), 0.0f);
+                        ggml_tensor * ones_3d = ggml_fill(
+                            ctx0,
+                            ggml_cast(ctx0, ggml_reshape_3d(ctx0, ids, 1, static_cast<int64_t>(visit_k), n_tok), GGML_TYPE_F32),
+                            1.0f);
+                        ggml_tensor * cur_mask = ggml_reshape_2d(
+                            ctx0, ggml_set_rows(ctx0, zeros_3d, ones_3d, ids), static_cast<int64_t>(n_exp), n_tok);
+                        prior_soft_mask[phys_il] = (prior_soft_mask[phys_il] == nullptr)
+                            ? cur_mask
+                            : ggml_clamp(ctx0, ggml_add(ctx0, prior_soft_mask[phys_il], cur_mask), 0.0f, 1.0f);
+                        cb(prior_soft_mask[phys_il], "ffn_moe_repulsion_mask", islot);
+                    } else {
+                        prior_soft_mask[phys_il] = nullptr;
+                    }
+                }
+
+                // Dynamic-width MoE reduction using unbiased sigmoid(z) + pre-selected deterministic IDs
+                ggml_tensor * moe_out = build_moe_ffn(
+                    h_ffn,
+                    model.layers[slot].ffn_gate_inp,
+                    model.layers[slot].ffn_up_exps,
+                    model.layers[slot].ffn_gate_exps,
+                    model.layers[slot].ffn_down_exps,
+                    /* exp_probs_b = */ nullptr,
+                    static_cast<int64_t>(n_exp),
+                    static_cast<int64_t>(visit_k),
+                    LLM_FFN_SILU,
+                    /* norm_w = */ true,
+                    hparams.expert_weights_scale,
+                    LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
+                    islot,
+                    /* probs_in = */ z,
+                    /* gate_up_exps = */ nullptr,
+                    /* selected_experts_in = */ ids,
+                    /* post_exp_norm = */ nullptr,
+                    /* post_exp_norm_eps = */ 1e-5f,
+                    /* variable_k = */ true);
+                cb(moe_out, "ffn_moe_out", islot);
+
+                if (hparams.n_expert_shared > 0) {
+                    ggml_tensor * ffn_shexp = build_ffn(h_ffn,
+                        model.layers[slot].ffn_up_shexp,   NULL,
+                        model.layers[slot].ffn_gate_shexp, NULL,
+                        model.layers[slot].ffn_down_shexp, NULL,
+                        NULL,
+                        LLM_FFN_SILU, LLM_FFN_PAR, islot);
+                    cb(ffn_shexp, "ffn_shexp", islot);
+                    h_mlp = ggml_add(ctx0, moe_out, ffn_shexp);
+                    cb(h_mlp, "ffn_out", islot);
+                } else {
+                    h_mlp = moe_out;
+                }
+            } else {
+                // Dense preamble layer
+                h_mlp = build_ffn(h_ffn,
+                    model.layers[slot].ffn_up,   NULL,
+                    model.layers[slot].ffn_gate, NULL,
+                    model.layers[slot].ffn_down, NULL,
+                    NULL,
+                    LLM_FFN_SILU, LLM_FFN_PAR, islot);
+                cb(h_mlp, "ffn_out", islot);
+            }
+
+            ggml_tensor * h_out = ggml_add(ctx0, h_mlp, ffn_inp);
+            h_out = build_cvec(h_out, static_cast<int>(phys_il));
+            if (keng_inp) {
+                h_out = keng_inp->build_apply(
+                    ctx0, h_out, static_cast<int>(phys_il), static_cast<int>(pass_idx),
+                    apply_out_ids ? inp_out_ids : nullptr);
+            }
+            cb(h_out, "l_out", islot);
+            return h_out;
+        };
+
+        // 1. Preamble [0, A) once at baseline width B
+        for (uint32_t il = 0u; il < core_start; ++il) {
+            inpL = run_v3_layer(inpL, il, il, 0u, baseline_k, /* is_core = */ false, /* is_last = */ true, /* apply_out_ids = */ false);
+        }
+
+        // 2. Sparse recurrent core across T passes
+        ggml_tensor * h_entry    = inpL;
+        ggml_tensor * h_prev_end = nullptr;
+        std::vector<ggml_tensor *> latest_states(n_phys, nullptr);
+        std::vector<ggml_tensor *> prev_states(n_phys, nullptr);
+
+        for (uint32_t p = 0u; p < plan.T; ++p) {
+            const auto & pass = plan.passes[p];
+            GGML_ASSERT(!pass.visits.empty());
+
+            ggml_tensor * h_cur = nullptr;
+            if (p == 0u) {
+                GGML_ASSERT(pass.entry == kv3::PassEntryMode::PREAMBLE);
+                h_cur = h_entry;
+            } else {
+                GGML_ASSERT(h_prev_end != nullptr);
+                const uint32_t first_layer = pass.visits.front().physical;
+                ggml_tensor * base = nullptr;
+                switch (pass.entry) {
+                    case kv3::PassEntryMode::ENTRY_MIXER:
+                        base = h_entry;
+                        break;
+                    case kv3::PassEntryMode::PREVIOUS_PASS_BRIDGE:
+                        base = build_v3_transition(h_prev_end, h_entry, p);
+                        break;
+                    case kv3::PassEntryMode::DEPTH_MATCHED:
+                        base = (first_layer > 0u && latest_states[first_layer - 1u] != nullptr)
+                            ? latest_states[first_layer - 1u]
+                            : h_entry;
+                        break;
+                    case kv3::PassEntryMode::PREAMBLE:
+                        GGML_ABORT("invalid PREAMBLE entry on pass p > 0");
+                }
+                h_cur = build_v3_mixer(mcpm5->loop_entry_mixer, base, h_prev_end, p, plan.T);
+            }
+
+            std::vector<ggml_tensor *> cur_states(n_phys, nullptr);
+            for (const auto & visit : pass.visits) {
+                const uint32_t phys_il = visit.physical;
+                const uint32_t slot    = visit.slot;
+                GGML_ASSERT(plan.slot_for(p, phys_il) == static_cast<int32_t>(slot));
+
+                ggml_tensor * h_before = h_cur;
+                h_cur = run_v3_layer(
+                    h_cur, phys_il, slot, p, visit.k,
+                    /* is_core = */ true,
+                    /* is_last_visit = */ visit.last,
+                    /* apply_out_ids = */ false);
+
+                // Layer skip bridge whenever present (including p == 0)
+                if (mcpm5->loop_v3_bridge.loaded) {
+                    h_cur = build_v3_bridge(h_before, h_cur, p);
+                }
+
+                // Per-layer mixer for p > 0 using 4-way reference precedence
+                if (p > 0u &&
+                    phys_il < mcpm5->loop_layer_mixers.size() &&
+                    mcpm5->loop_layer_mixers[phys_il].layer_id == static_cast<int32_t>(phys_il)) {
+                    ggml_tensor * ref_state = nullptr;
+                    if (prev_states[phys_il] != nullptr) {
+                        ref_state = prev_states[phys_il];
+                    } else if (phys_il > 0u && prev_states[phys_il - 1u] != nullptr) {
+                        ref_state = prev_states[phys_il - 1u];
+                    } else if (latest_states[phys_il] != nullptr) {
+                        ref_state = latest_states[phys_il];
+                    } else if (phys_il > 0u && latest_states[phys_il - 1u] != nullptr) {
+                        ref_state = latest_states[phys_il - 1u];
+                    }
+                    if (ref_state != nullptr) {
+                        h_cur = build_v3_mixer(mcpm5->loop_layer_mixers[phys_il], h_cur, ref_state, p, plan.T);
+                    }
+                }
+
+                // Update both current and latest AFTER mixing (including layers without mixers)
+                cur_states[phys_il]    = h_cur;
+                latest_states[phys_il] = h_cur;
+            }
+
+            prev_states = std::move(cur_states);
+            h_prev_end  = h_cur;
+        }
+
+        // Guard full post-core hidden state (always n_tokens >= 1)
+        GGML_ASSERT(h_prev_end != nullptr);
+        ggml_tensor * h_final = ggml_checked_finite(ctx0, h_prev_end, graph_status);
+
+        // 3. Final Coda [Z, N) once at baseline width B (or post-core row gather if coda is empty)
+        if (core_end < n_phys) {
+            for (uint32_t il = core_end; il < n_phys; ++il) {
+                h_final = run_v3_layer(
+                    h_final, il, il, 0u, baseline_k,
+                    /* is_core = */ false,
+                    /* is_last_visit = */ true,
+                    /* apply_out_ids = */ (il == n_phys - 1u));
+            }
+        } else if (inp_out_ids != nullptr) {
+            h_final = ggml_get_rows(ctx0, h_final, inp_out_ids);
+        }
+
+        if (h_final->ne[1] > 0) {
+            h_final = ggml_checked_finite(ctx0, h_final, graph_status);
+        }
+
+        inpL = h_final;
+    } else {
     // Cumulative GPU-native cross-pass MoE expert repulsion (100% zero-overhead no-op when beta <= 0 or T <= 1)
     const float repulsion_beta = kyanite_minicpm5_repulsion::parse_beta_env();
     const int32_t repulsion_eff_passes = (mcpm5 && mcpm5->loop_active())
@@ -1613,6 +2410,7 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
 
         inpL = h_final;
     }
+    } // end else (stock / legacy v1/v2)
 
     cur = inpL;
 

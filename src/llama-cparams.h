@@ -2,6 +2,7 @@
 
 #include "llama.h"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -74,4 +75,9 @@ struct llama_cparams {
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
+
+    // MiniCPM5 .kloop v3 context-owned plan handle (immutable for context lifetime)
+    int32_t                 kloop_v3_plan_index  = -1; // [0, Q) when active, -1 when inactive
+    std::array<uint8_t, 32> kloop_v3_plan_digest = {}; // SHA-256 binding adapter + model + plan + role + RoPE
+    uint8_t                 kloop_v3_role        = 0;  // 0 = production, 1 = probe (Patch 5)
 };

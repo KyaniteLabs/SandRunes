@@ -375,9 +375,12 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+    const std::array<uint8_t, 32> * v3_state_binding) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
+    has_v3_state_binding(v3_state_binding != nullptr),
+    v3_state_binding_fp(v3_state_binding != nullptr ? *v3_state_binding : std::array<uint8_t, 32>{}),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
@@ -400,6 +403,10 @@ llama_kv_cache::llama_kv_cache(
     if (!other && !is_indexer) {
         const char * env_policy = getenv("SANDRUNE_KV_POLICY");
         if (env_policy != nullptr && env_policy[0] != '\0') {
+            if (model.is_kloop_v3_active()) {
+                throw std::runtime_error(
+                    "SANDRUNE_KV_POLICY is incompatible with MiniCPM5 .kloop v3 virtual-slot KV cache");
+            }
             policy = std::make_unique<skv_policy>(load_skv_policy(env_policy, hparams));
             LLAMA_LOG_INFO("%s: loaded SANDRUNE_KV_POLICY from '%s'\n", __func__, env_policy);
         }
@@ -759,6 +766,11 @@ std::array<uint8_t, 32> llama_kv_cache::compute_state_policy_fingerprint() const
                 ctx.update_f32_le(s);
             }
         }
+    }
+    if (has_v3_state_binding) {
+        static constexpr char k_v3_domain[] = "SANDRUNE_KLOOP_V3_KV_BINDING_V1";
+        ctx.update(k_v3_domain, sizeof(k_v3_domain));
+        ctx.update(v3_state_binding_fp.data(), v3_state_binding_fp.size());
     }
     return ctx.final();
 }
@@ -1760,9 +1772,12 @@ std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
 }
 
 ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
-    const int32_t ikv = map_layer_ids.at(il);
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
 
-    return layers[ikv].k;
+    return layers[it->second].k;
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
@@ -1887,9 +1902,16 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 }
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
-    const int32_t ikv = map_layer_ids.at(il);
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    const int32_t ikv = it->second;
 
     auto * k = layers[ikv].k;
+    if (!k) {
+        return nullptr;
+    }
 
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
@@ -1907,9 +1929,16 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 }
 
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
-    const int32_t ikv = map_layer_ids.at(il);
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    const int32_t ikv = it->second;
 
     auto * v = layers[ikv].v;
+    if (!v) {
+        return nullptr;
+    }
 
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_v_gqa = v->ne[0];
@@ -1939,8 +1968,12 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 }
 
 ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
-    const int32_t ikv = map_layer_ids.at(il);
-    if (!ggml_needs_scale(layers[ikv].k->type)) {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    const int32_t ikv = it->second;
+    if (!layers[ikv].k || !ggml_needs_scale(layers[ikv].k->type)) {
         return nullptr;
     }
 
@@ -1948,7 +1981,11 @@ ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
 }
 
 ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
-    const int32_t ikv = map_layer_ids.at(il);
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    const int32_t ikv = it->second;
     if (!layers[ikv].v || !ggml_needs_scale(layers[ikv].v->type)) {
         return nullptr;
     }
@@ -1959,9 +1996,16 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
 
-    const int32_t ikv = map_layer_ids.at(il);
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    const int32_t ikv = it->second;
 
     ggml_tensor * k = layers[ikv].k;
+    if (!k) {
+        return nullptr;
+    }
 
     const int64_t n_embd_head = k_cur->ne[0];
     const int64_t n_head      = k_cur->ne[1];
@@ -1994,9 +2038,16 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
 
-    const int32_t ikv = map_layer_ids.at(il);
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    const int32_t ikv = it->second;
 
     auto * v = layers[ikv].v;
+    if (!v) {
+        return nullptr;
+    }
 
     const int64_t n_embd_head = v_cur->ne[0];
     const int64_t n_head      = v_cur->ne[1];
@@ -2864,6 +2915,12 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
+    if (has_v3_state_binding) {
+        static constexpr uint32_t k_v3_state_magic = 0x33564C4Bu; // "KLV3"
+        io.write(&k_v3_state_magic, sizeof(k_v3_state_magic));
+        io.write(v3_state_binding_fp.data(), v3_state_binding_fp.size());
+    }
+
     io.write(&n_stream, sizeof(n_stream));
 
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -2954,6 +3011,22 @@ const slot_info_vec_t *   sinfos_in) {
 
     if (sinfos_in && sinfos_in->size() != n_stream) {
         throw std::runtime_error("failed to restore kv cache: mirrored slot layout has the wrong stream count");
+    }
+
+    if (has_v3_state_binding) {
+        static constexpr uint32_t k_v3_state_magic = 0x33564C4Bu; // "KLV3"
+        uint32_t magic_cur = 0;
+        std::array<uint8_t, 32> fp_cur = {};
+        io.read(&magic_cur, sizeof(magic_cur));
+        if (magic_cur != k_v3_state_magic) {
+            throw std::runtime_error(
+                "refusing untagged or incompatible KV state for MiniCPM5 .kloop v3");
+        }
+        io.read(fp_cur.data(), fp_cur.size());
+        if (fp_cur != v3_state_binding_fp) {
+            throw std::runtime_error(
+                "incompatible MiniCPM5 .kloop v3 KV state binding (plan/adapter/role/RoPE mismatch)");
+        }
     }
 
     uint32_t n_stream_cur;

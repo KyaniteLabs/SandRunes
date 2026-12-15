@@ -2378,6 +2378,8 @@ struct llama_model_minicpm5_moe : public llama_model_base {
     ~llama_model_minicpm5_moe() override;
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void post_arch_tensors(llama_model_loader & ml) override;
+    void post_load_tensors_data(llama_model_loader & ml) override;
 
     // Open-Channel v5 recurrent loop runtime state (env-gated via MINICPM5_LOOP_ADAPTER / LFM2_LOOP_ADAPTER)
     std::string                    loop_adapter_path;
@@ -2409,6 +2411,7 @@ struct llama_model_minicpm5_moe : public llama_model_base {
     kyanite::minicpm5_kloop_v3::PassSpecSelection                    loop_v3_pass_spec;
     std::vector<uint8_t>                                             loop_v3_snapshot;
     minicpm5_skip_bridge                                             loop_v3_bridge;
+    std::array<uint8_t, 32>                                          loop_v3_model_fp{};
 
     bool loop_v3_active() const {
         return loop_v3_bundle != nullptr;
@@ -2417,6 +2420,15 @@ struct llama_model_minicpm5_moe : public llama_model_base {
     bool is_kloop_v3_active() const override {
         return loop_v3_active();
     }
+
+    int32_t  kloop_v3_physical_layer(int32_t slot) const override;
+    uint32_t kloop_v3_num_plans() const override;
+    int32_t  kloop_v3_resolve_plan_index(int32_t requested_plan) const override;
+    bool     kloop_v3_slot_active(int32_t plan_index, uint8_t role, uint32_t slot) const override;
+    std::array<uint8_t, 32> kloop_v3_plan_binding_digest(
+            int32_t plan_index,
+            uint8_t role,
+            const llama_cparams & cparams) const override;
 
     bool loop_active() const {
         return !loop_v3_active() && !loop_adapter_path.empty() && loop_passes >= 2 && loop_n_phys > 0;

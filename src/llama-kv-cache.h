@@ -118,7 +118,9 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // optional cryptographic binding for MiniCPM5 .kloop v3 virtual-slot caches
+        const std::array<uint8_t, 32> * v3_state_binding = nullptr);
 
     ~llama_kv_cache() = default;
 
@@ -346,6 +348,10 @@ private:
 
     // cryptographic fingerprint binding persisted KV state to per-layer types, rotations, and equilibration scales
     std::array<uint8_t, 32> state_policy_fp = {};
+
+    // optional MiniCPM5 .kloop v3 binding (adapter + model + plan + role + RoPE)
+    bool                    has_v3_state_binding = false;
+    std::array<uint8_t, 32> v3_state_binding_fp  = {};
 
     std::array<uint8_t, 32> compute_state_policy_fingerprint() const;
 

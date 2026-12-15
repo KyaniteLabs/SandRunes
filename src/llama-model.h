@@ -7,6 +7,7 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
+#include <array>
 #include <map>
 #include <memory>
 #include <string>
@@ -1069,6 +1070,37 @@ struct llama_model {
     // true when MiniCPM5 .kloop v3 compounding sparse-loop mode is active
     virtual bool is_kloop_v3_active() const { return false; }
 
+    // physical layer index owning a logical .kloop v3 slot (identity when inactive)
+    virtual int32_t kloop_v3_physical_layer(int32_t slot) const { return slot; }
+
+    // number of compiled plans in the active .kloop v3 bundle (0 when inactive)
+    virtual uint32_t kloop_v3_num_plans() const { return 0; }
+
+    // resolve context plan index (-1 = from pass spec / env, >=0 = explicit plan index)
+    virtual int32_t kloop_v3_resolve_plan_index(int32_t requested_plan) const {
+        GGML_UNUSED(requested_plan);
+        return -1;
+    }
+
+    // true if logical KV slot `slot` is active for `(plan_index, role)`
+    virtual bool kloop_v3_slot_active(int32_t plan_index, uint8_t role, uint32_t slot) const {
+        GGML_UNUSED(plan_index);
+        GGML_UNUSED(role);
+        GGML_UNUSED(slot);
+        return true;
+    }
+
+    // cryptographic binding digest for context graph reuse and KV cache state serialization
+    virtual std::array<uint8_t, 32> kloop_v3_plan_binding_digest(
+            int32_t plan_index,
+            uint8_t role,
+            const llama_cparams & cparams) const {
+        GGML_UNUSED(plan_index);
+        GGML_UNUSED(role);
+        GGML_UNUSED(cparams);
+        return {};
+    }
+
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 
@@ -1086,6 +1118,9 @@ struct llama_model {
 
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
+
+    // optional, runs after physical tensor data is loaded into buffers
+    virtual void post_load_tensors_data(llama_model_loader &) {}
 
 protected:
     llama_model_params params;
