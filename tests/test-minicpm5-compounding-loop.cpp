@@ -5749,8 +5749,8 @@ static void test_patch5_score_mode2_halt_head(int32_t n_gpu_layers, const std::s
         float d_nan = -1.0f;
         int32_t p_nan = -1;
         CHECK(llama_minicpm5_probe_prompt(c_nan.get(), prompt.data(), static_cast<int32_t>(prompt.size()), &d_nan, &p_nan) == 0);
-        CHECK(std::fabs(d_nan - d_unpad) < 1e-5f);
-        CHECK(p_nan == p_unpad);
+        CHECK(d_nan == d_pad);
+        CHECK(p_nan == p_pad);
     }
 
     // Halting head extremes: hlog >> 0 -> easy (plan 0), hlog == 0 -> medium (plan 1), hlog << 0 -> hard (plan 2)
@@ -6038,6 +6038,198 @@ static void test_patch5_error_handling_and_nonfinite_refusal(int32_t n_gpu_layer
         CHECK(llama_memory_seq_pos_max(llama_get_memory(probe_ctx.get()), 0) == -1);
     }
 }
+
+static void test_patch5_audit_pass1_regressions(int32_t n_gpu_layers, const std::string & tag) {
+    std::cout << "  [Patch5:" << tag << "] audit Pass #1 regressions (padded/unpadded, immutable probe, MINICPM5_LOOP_PLAN_IDX)\n";
+    ScopedTempDir tmp;
+
+    SyntheticMiniCPM5Config mcfg;
+    mcfg.n_vocab            = 48;
+    mcfg.n_layer            = 6;
+    mcfg.n_embd             = 32;
+    mcfg.n_head             = 4;
+    mcfg.n_head_kv          = 2;
+    mcfg.n_embd_head        = 8;
+    mcfg.n_ff               = 48;
+    mcfg.n_ff_exp           = 16;
+    mcfg.n_expert           = 24;
+    mcfg.n_expert_used      = 16;
+    mcfg.n_expert_shared    = 1;
+    mcfg.n_layer_dense_lead = 1;
+    mcfg.adversarial_bias   = true;
+    mcfg.seed               = 5901u;
+
+    const auto weights = make_synthetic_minicpm5_weights(mcfg);
+    const std::string gguf_path = tmp.register_path("p5_audit.gguf").string();
+    write_synthetic_minicpm5_gguf(gguf_path, weights);
+
+    const uint32_t probe_cap = 16u;
+    const auto wcfg = make_patch5_q3_auto_wcfg(mcfg, 1u, probe_cap, 0.35f, 0.65f);
+    const auto kloop_bytes = build_seeded_v3_image(wcfg, 5902u);
+    const std::string kloop_path = tmp.write_exclusive_vec("p5_audit_q3.kloop", kloop_bytes);
+
+    auto mparams = llama_model_default_params();
+    mparams.n_gpu_layers = n_gpu_layers;
+
+    // 1. P1-5 & P1-6: Default llama_context_default_params() (F16 KV + FA_AUTO) on probe context:
+    //    - llama_minicpm5_probe_prompt matches padded canonical shape bit-for-bit
+    //    - padded vs unpadded agree tightly without F16 KV / FA / f16acc drift
+    //    - mutators (set_causal_attn(false), set_embeddings(true), set_embeddings_nextn, set_sampler) are refused
+    {
+        ScopedEnvVar env_adapter("MINICPM5_LOOP_ADAPTER", kloop_path.c_str());
+        ScopedEnvVar env_spec("MINICPM5_LOOP_PASS_SPEC", "auto");
+        ScopedEnvVar env_pidx("MINICPM5_LOOP_PLAN_IDX", nullptr);
+
+        ModelPtr m_auto(llama_model_load_from_file(gguf_path.c_str(), mparams));
+        CHECK(m_auto != nullptr);
+        CHECK(llama_model_kloop_v3_is_auto(m_auto.get()));
+
+        // Intentionally use llama_context_default_params() (F16 KV + FA_AUTO) to catch any probe precision drift!
+        auto probe_cp = llama_context_default_params();
+        probe_cp.n_ctx     = 64;
+        probe_cp.n_batch   = probe_cap;
+        probe_cp.n_ubatch  = probe_cap;
+        probe_cp.n_seq_max = 1;
+        probe_cp.n_threads = 2;
+        probe_cp.n_threads_batch = 2;
+
+        CtxPtr probe_ctx(llama_init_from_model_for_loop_probe(m_auto.get(), probe_cp));
+        CHECK(probe_ctx != nullptr);
+
+        const std::vector<llama_token> repro_prompt = { 1, 5, 7, 9 };
+        float d_default = -1.0f, d_pad = -1.0f, d_unpad = -1.0f;
+        int32_t p_default = -1, p_pad = -1, p_unpad = -1;
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), repro_prompt.data(), 4, &d_default, &p_default) == 0);
+        CHECK(llama_minicpm5_probe_prompt_ex(probe_ctx.get(), repro_prompt.data(), 4, true,  &d_pad,   &p_pad)   == 0);
+        CHECK(llama_minicpm5_probe_prompt_ex(probe_ctx.get(), repro_prompt.data(), 4, false, &d_unpad, &p_unpad) == 0);
+
+        // Default C API and server padded mode execute the exact same canonical shape -> bit-identical!
+        CHECK(d_default == d_pad);
+        CHECK(p_default == p_pad);
+        // Padded vs unpadded agree tightly (CPU pure FP32 < 1e-5; Vulkan mul_mat_vec vs FP16-staged mul_mm < 5e-4)
+        const float tol_pu = (n_gpu_layers > 0) ? 5e-4f : 1e-5f;
+        const float diff_pu = std::fabs(d_pad - d_unpad);
+        CHECK(diff_pu < tol_pu);
+        CHECK(p_pad == p_unpad);
+
+        // P1-6: Attempt to mutate causal_attn=false, embeddings=true, embeddings_nextn=true, backend sampler
+        llama_set_causal_attn(probe_ctx.get(), false);
+        CHECK(llama_get_causal_attn(probe_ctx.get()) == true);
+
+        llama_set_embeddings(probe_ctx.get(), true);
+        llama_set_embeddings_nextn(probe_ctx.get(), true, false);
+
+        auto sparams = llama_sampler_chain_default_params();
+        llama_sampler * chain = llama_sampler_chain_init(sparams);
+        llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+        CHECK(!llama_set_sampler(probe_ctx.get(), 0, chain));
+        llama_sampler_free(chain);
+
+        // Probe must STILL succeed without aborting and return the EXACT same score and plan!
+        float d_after = -1.0f;
+        int32_t p_after = -1;
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), repro_prompt.data(), 4, &d_after, &p_after) == 0);
+        CHECK(d_after == d_default);
+        CHECK(p_after == p_default);
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(probe_ctx.get()), 0) == -1);
+    }
+
+    // 2. P1-7: MINICPM5_LOOP_PLAN_IDX pins plan consistently across is_auto() and llama_init_from_model()
+    {
+        ScopedEnvVar env_adapter("MINICPM5_LOOP_ADAPTER", kloop_path.c_str());
+        ScopedEnvVar env_spec("MINICPM5_LOOP_PASS_SPEC", nullptr);
+        ScopedEnvVar env_pidx("MINICPM5_LOOP_PLAN_IDX", "0");
+
+        ModelPtr m_pin(llama_model_load_from_file(gguf_path.c_str(), mparams));
+        CHECK(m_pin != nullptr);
+        CHECK(llama_model_kloop_v3_is_active(m_pin.get()));
+        CHECK(!llama_model_kloop_v3_is_auto(m_pin.get()));
+
+        const auto cp = make_test_ctx_params(64, 16, 16);
+        CtxPtr c_pin(llama_init_from_model(m_pin.get(), cp));
+        CHECK(c_pin != nullptr);
+        CHECK(llama_context_kloop_v3_plan_index(c_pin.get()) == 0);
+    }
+
+    // Post-load MINICPM5_LOOP_PLAN_IDX env pin also turns is_auto() false
+    {
+        ScopedEnvVar env_adapter("MINICPM5_LOOP_ADAPTER", kloop_path.c_str());
+        ScopedEnvVar env_spec("MINICPM5_LOOP_PASS_SPEC", "auto");
+        ScopedEnvVar env_pidx("MINICPM5_LOOP_PLAN_IDX", nullptr);
+
+        ModelPtr m_auto(llama_model_load_from_file(gguf_path.c_str(), mparams));
+        CHECK(m_auto != nullptr);
+        CHECK(llama_model_kloop_v3_is_auto(m_auto.get()));
+        {
+            ScopedEnvVar env_pidx_live("MINICPM5_LOOP_PLAN_IDX", "2");
+            CHECK(!llama_model_kloop_v3_is_auto(m_auto.get()));
+        }
+        CHECK(llama_model_kloop_v3_is_auto(m_auto.get()));
+    }
+
+    // Invalid out-of-range MINICPM5_LOOP_PLAN_IDX fails closed at model load
+    {
+        ScopedEnvVar env_adapter("MINICPM5_LOOP_ADAPTER", kloop_path.c_str());
+        ScopedEnvVar env_spec("MINICPM5_LOOP_PASS_SPEC", nullptr);
+        ScopedEnvVar env_pidx("MINICPM5_LOOP_PLAN_IDX", "99");
+
+        ModelPtr m_bad(llama_model_load_from_file(gguf_path.c_str(), mparams));
+        CHECK(m_bad == nullptr);
+    }
+}
+
+static int run_dump_server_fixtures_cli(int argc, char ** argv) {
+    if (argc < 3) {
+        std::cerr << "usage: test-minicpm5-compounding-loop --dump-server-fixtures <out_dir>\n";
+        return 2;
+    }
+    const std::filesystem::path out_dir(argv[2]);
+    std::filesystem::create_directories(out_dir);
+
+    auto write_bin = [&](const std::string & name, const std::vector<uint8_t> & bytes) {
+        std::ofstream ofs(out_dir / name, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    };
+
+    SyntheticMiniCPM5Config mcfg;
+    mcfg.n_vocab            = 48;
+    mcfg.n_layer            = 6;
+    mcfg.n_embd             = 32;
+    mcfg.n_head             = 4;
+    mcfg.n_head_kv          = 2;
+    mcfg.n_embd_head        = 8;
+    mcfg.n_ff               = 48;
+    mcfg.n_ff_exp           = 16;
+    mcfg.n_expert           = 24;
+    mcfg.n_expert_used      = 16;
+    mcfg.n_expert_shared    = 1;
+    mcfg.n_layer_dense_lead = 1;
+    mcfg.adversarial_bias   = true;
+    mcfg.seed               = 6101u;
+
+    const auto weights = make_synthetic_minicpm5_weights(mcfg);
+    write_synthetic_minicpm5_gguf((out_dir / "mcpm5.gguf").string(), weights);
+
+    const auto wcfg_auto = make_patch5_q3_auto_wcfg(mcfg, 1u, 16u, 0.35f, 0.65f);
+    write_bin("v3_auto.kloop", build_seeded_v3_image(wcfg_auto, 6102u));
+
+    const auto wcfg_auto_hard = make_patch5_q3_auto_wcfg(mcfg, 1u, 16u, 0.05f, 0.10f);
+    write_bin("v3_auto_hard.kloop", build_seeded_v3_image(wcfg_auto_hard, 6103u));
+
+    const auto wcfg_auto_easy = make_patch5_q3_auto_wcfg(mcfg, 1u, 16u, 0.98f, 0.99f);
+    write_bin("v3_auto_easy.kloop", build_seeded_v3_image(wcfg_auto_easy, 6104u));
+
+    // Q=1 fixed v3 bundle
+    WireBuilderConfig wcfg_fixed = make_patch5_q3_auto_wcfg(mcfg, 0u, 0u, 0.0f, 0.0f);
+    wcfg_fixed.plans.resize(1);
+    write_bin("v3_fixed.kloop", build_seeded_v3_image(wcfg_fixed, 6105u));
+
+    // Legacy v2 bundle
+    write_bin("v2.kloop", build_seeded_v2_image(mcfg.n_embd, 1u, 4u, 6u, 3u, mcfg.n_expert, 6106u));
+
+    std::cout << "Wrote server fixtures to " << out_dir.string() << "\n";
+    return 0;
+}
 #endif
 
 } // namespace
@@ -6046,6 +6238,9 @@ int main(int argc, char ** argv) {
 #ifdef SANDRUNE_TEST_INTERNAL_GRAPH
     if (argc >= 2 && std::strcmp(argv[1], "--parity-eval") == 0) {
         return run_parity_eval_cli(argc, argv);
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--dump-server-fixtures") == 0) {
+        return run_dump_server_fixtures_cli(argc, argv);
     }
 #else
     (void) argc;
@@ -6091,6 +6286,7 @@ int main(int argc, char ** argv) {
     test_patch5_score_mode2_halt_head(0, "CPU");
     test_patch5_mixed_tier_interleaving_and_probe_kv_isolation(0, "CPU");
     test_patch5_error_handling_and_nonfinite_refusal(0, "CPU");
+    test_patch5_audit_pass1_regressions(0, "CPU");
     if (has_gpu_backend) {
         test_patch4_expert_iso_q3_hard_coverage_and_parity(999, "Vulkan");
         test_patch4_wavefront_bridge_and_all_modes(999, "Vulkan");
@@ -6101,6 +6297,7 @@ int main(int argc, char ** argv) {
         test_patch5_score_mode2_halt_head(999, "Vulkan");
         test_patch5_mixed_tier_interleaving_and_probe_kv_isolation(999, "Vulkan");
         test_patch5_error_handling_and_nonfinite_refusal(999, "Vulkan");
+        test_patch5_audit_pass1_regressions(999, "Vulkan");
     }
     llama_backend_free();
 #else

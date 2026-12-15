@@ -213,6 +213,67 @@ class TestKloopV3Cli(unittest.TestCase):
             self.assertIn("MINICPM5_LOOP_REPULSION_BETA=1.5", unit_v2)
             self.assertNotIn("MINICPM5_LOOP_PASS_SPEC", unit_v2)
 
+    def test_serve_kloop_v3_audit_header_scoring_and_mmproj_rejections(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            mcpm5 = tdp / "mcpm5.gguf"
+            mmproj = tdp / "mmproj.gguf"
+            v3_auto = tdp / "auto.kloop"
+            v3_trunc = tdp / "trunc.kloop"
+            v3_bad_magic = tdp / "bad_magic.kloop"
+            v3_bad_len = tdp / "bad_len.kloop"
+            v3_bad_score = tdp / "bad_score.kloop"
+            v3_bad_q = tdp / "bad_q.kloop"
+            _write_minimal_gguf(mcpm5, "minicpm5moe")
+            _write_minimal_gguf(mmproj, "clip")
+            _write_kloop_v3_stub(v3_auto, q_plans=3, scoring=1)
+            # Truncated v3 header (only 64 bytes)
+            v3_trunc.write_bytes(b"KLOP" + struct.pack("<I", 3) + bytes(56))
+            # 192 bytes but wrong PSP3 magic at offset 64
+            bad_m = bytearray(192)
+            bad_m[0:4] = b"KLOP"
+            struct.pack_into("<I", bad_m, 4, 3)
+            bad_m[64:68] = b"BAD!"
+            v3_bad_magic.write_bytes(bytes(bad_m))
+            # Header claims file_length=512 but file is 192 bytes
+            bad_l = bytearray(192)
+            bad_l[0:4] = b"KLOP"
+            struct.pack_into("<I", bad_l, 4, 3)
+            bad_l[64:68] = b"PSP3"
+            struct.pack_into("<I", bad_l, 68, 192)
+            struct.pack_into("<Q", bad_l, 72, 512)
+            struct.pack_into("<I", bad_l, 88, 3)
+            struct.pack_into("<I", bad_l, 92, 1)
+            v3_bad_len.write_bytes(bytes(bad_l))
+            # Unsupported scoring mode 99
+            _write_kloop_v3_stub(v3_bad_score, q_plans=3, scoring=99)
+            # Unsupported Q=2
+            _write_kloop_v3_stub(v3_bad_q, q_plans=2, scoring=1)
+
+            reject_cases = [
+                ["serve", str(mcpm5), "--alias", "m", "--loop", str(v3_trunc), "--loop-plan", "auto", "--dry-run"],
+                ["serve", str(mcpm5), "--alias", "m", "--loop", str(v3_bad_magic), "--loop-plan", "auto", "--dry-run"],
+                ["serve", str(mcpm5), "--alias", "m", "--loop", str(v3_bad_len), "--loop-plan", "auto", "--dry-run"],
+                ["serve", str(mcpm5), "--alias", "m", "--loop", str(v3_bad_score), "--loop-plan", "auto", "--dry-run"],
+                ["serve", str(mcpm5), "--alias", "m", "--loop", str(v3_bad_q), "--loop-plan", "tier=0", "--dry-run"],
+                # Explicit --loop-plan auto + --mmproj must fail closed
+                ["serve", str(mcpm5), "--alias", "m", "--mmproj", str(mmproj), "--loop", str(v3_auto), "--loop-plan", "auto", "--dry-run"],
+                # Implicit default auto (Q=3 with omitted --loop-plan) + --mmproj must fail closed
+                ["serve", str(mcpm5), "--alias", "m", "--mmproj", str(mmproj), "--loop", str(v3_auto), "--dry-run"],
+            ]
+            for argv in reject_cases:
+                with self.subTest(argv=argv):
+                    with self.assertRaises(SystemExit):
+                        self._run_serve_dry_run(argv)
+
+            # Explicit fixed tier + --mmproj remains allowed
+            unit_mm_tier = self._run_serve_dry_run([
+                "serve", str(mcpm5), "--alias", "m", "--mmproj", str(mmproj),
+                "--loop", str(v3_auto), "--loop-plan", "easy", "--dry-run",
+            ])
+            self.assertIn("--mmproj", unit_mm_tier)
+            self.assertIn("MINICPM5_LOOP_PASS_SPEC=tier=0", unit_mm_tier)
+
 
 if __name__ == "__main__":
     unittest.main()

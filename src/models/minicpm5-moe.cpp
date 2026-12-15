@@ -507,10 +507,52 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
         compat.is_full_gqa          = full_gqa;
         kv3::validate_against_model(*parsed_bundle, compat);
 
-        const kv3::PassSpecSelection pass_spec = kv3::parse_pass_spec(
+        kv3::PassSpecSelection pass_spec = kv3::parse_pass_spec(
             std::getenv("MINICPM5_LOOP_PASS_SPEC"),
             parsed_bundle->header.Q,
             parsed_bundle->header.scoring);
+
+        // Respect explicit MINICPM5_LOOP_PLAN_IDX pin consistently across model queries,
+        // llama_init_from_model, and llama-server (never treat a pinned model as auto).
+        {
+            const char * env_idx = std::getenv("MINICPM5_LOOP_PLAN_IDX");
+            if (env_idx != nullptr) {
+                std::string s(env_idx);
+                size_t a = 0;
+                while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) {
+                    ++a;
+                }
+                size_t b = s.size();
+                while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) {
+                    --b;
+                }
+                if (a < b) {
+                    const std::string tok = s.substr(a, b - a);
+                    uint64_t parsed = 0u;
+                    for (char ch : tok) {
+                        if (ch < '0' || ch > '9') {
+                            throw std::runtime_error("MINICPM5_LOOP_PLAN_IDX: invalid integer '" + tok + "'");
+                        }
+                        parsed = parsed * 10u + static_cast<uint64_t>(ch - '0');
+                        if (parsed >= parsed_bundle->header.Q) {
+                            throw std::runtime_error(
+                                "MINICPM5_LOOP_PLAN_IDX: plan index " + tok + " out of range for Q=" +
+                                std::to_string(parsed_bundle->header.Q));
+                        }
+                    }
+                    if (pass_spec.kind == kv3::PassSpecKind::TIER &&
+                        static_cast<uint32_t>(parsed) != pass_spec.plan_index) {
+                        throw std::runtime_error(
+                            "MINICPM5_LOOP_PLAN_IDX conflicts with MINICPM5_LOOP_PASS_SPEC=tier=" +
+                            std::to_string(pass_spec.plan_index));
+                    }
+                    if (pass_spec.kind == kv3::PassSpecKind::AUTO) {
+                        pass_spec.kind       = kv3::PassSpecKind::TIER;
+                        pass_spec.plan_index = static_cast<uint32_t>(parsed);
+                    }
+                }
+            }
+        }
 
         // Take physical snapshot before mutating hparams arrays
         const auto phys_n_head        = hparams.n_head_arr;
@@ -1441,6 +1483,9 @@ bool llama_model_minicpm5_moe::kloop_v3_is_auto() const {
     if (!kloop_v3_can_probe()) {
         return false;
     }
+    if (env_is_nonblank("MINICPM5_LOOP_PLAN_IDX")) {
+        return false;
+    }
     return loop_v3_pass_spec.kind == kyanite::minicpm5_kloop_v3::PassSpecKind::AUTO;
 }
 
@@ -2137,6 +2182,12 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
             }
             ggml_set_name(diff_out, "kloop.difficulty");
             ggml_build_forward_expand(gf, diff_out);
+            // Force FP32 accumulation on every matmul/MoE/FA node in the probe graph so
+            // padded single-shape and unpadded execution agree without FP16 acc drift.
+            const int n_nodes = ggml_graph_n_nodes(gf);
+            for (int i = 0; i < n_nodes; ++i) {
+                ggml_prec_set_acc(ggml_graph_node(gf, i), GGML_PREC_F32);
+            }
             cb(diff_out, "kloop.difficulty", -1);
             res->t_kloop_difficulty = diff_out;
             res->t_embd             = nullptr;

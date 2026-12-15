@@ -373,6 +373,8 @@ llama_context::llama_context(
         cparams.n_ubatch              = std::max<uint32_t>(1u, std::min<uint32_t>(cparams.n_ubatch, max_probe_tokens));
         cparams.n_outputs_max         = 1u;
         cparams.n_outputs_max_per_seq = 1u;
+        cparams.pooling_type          = LLAMA_POOLING_TYPE_NONE;
+        cparams.flash_attn            = false;
         cparams.kloop_v3_role         = 1u;
     }
 
@@ -606,8 +608,8 @@ llama_context::llama_context(
     // init the memory module
     if (!hparams.vocab_only) {
         llama_memory_params params_mem = {
-            /*.type_k    =*/ params.type_k,
-            /*.type_v    =*/ params.type_v,
+            /*.type_k    =*/ (cparams.kloop_v3_role == 1u) ? GGML_TYPE_F32 : params.type_k,
+            /*.type_v    =*/ (cparams.kloop_v3_role == 1u) ? GGML_TYPE_F32 : params.type_v,
             /*.swa_full  =*/ params.swa_full,
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
@@ -1651,6 +1653,11 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
 void llama_context::set_embeddings(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
+    if (cparams.kloop_v3_role == 1u && value) {
+        LLAMA_LOG_ERROR("%s: refusing to enable embeddings on .kloop v3 probe context\n", __func__);
+        return;
+    }
+
     // the toggle changes the graph shape (pooled: logits only; pooling NONE: the reserve graph outputs all tokens,
     // which crashed ggml_gallocr on the first /completion), so re-reserve on every toggle
     if (cparams.embeddings != value) {
@@ -1662,6 +1669,11 @@ void llama_context::set_embeddings(bool value) {
 
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
+
+    if (cparams.kloop_v3_role == 1u && value) {
+        LLAMA_LOG_ERROR("%s: refusing to enable embeddings_nextn on .kloop v3 probe context\n", __func__);
+        return;
+    }
 
     if (cparams.embeddings_nextn != value || cparams.embeddings_nextn_masked != masked) {
         // these flags change the graph shape
@@ -1680,6 +1692,11 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
+
+    if (cparams.kloop_v3_role == 1u && enable) {
+        LLAMA_LOG_ERROR("%s: refusing to enable embeddings_layer_inp on .kloop v3 probe context\n", __func__);
+        return;
+    }
 
     if (model.is_kloop_v3_active()) {
         const bool active_slot =
@@ -1713,6 +1730,11 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
 
 void llama_context::set_embeddings_layer_inp_dev(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    if (cparams.kloop_v3_role == 1u && value) {
+        LLAMA_LOG_ERROR("%s: refusing to enable embeddings_layer_inp_dev on .kloop v3 probe context\n", __func__);
+        return;
+    }
 
     if (cparams.embeddings_layer_inp_dev != value) {
         sched_need_reserve = true;
@@ -1876,6 +1898,11 @@ bool llama_context::h_nextn_dev_alloc() {
 bool llama_context::set_embeddings_nextn_dev(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
+    if (cparams.kloop_v3_role == 1u && value) {
+        LLAMA_LOG_ERROR("%s: refusing to enable embeddings_nextn_dev on .kloop v3 probe context\n", __func__);
+        return false;
+    }
+
     // the device rows are batch rows, so the extraction must not be masked
     if (value && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked)) {
         return false;
@@ -1953,6 +1980,11 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
+    if (cparams.kloop_v3_role == 1u && !value) {
+        LLAMA_LOG_ERROR("%s: refusing to disable causal_attn on .kloop v3 probe context\n", __func__);
+        return;
+    }
+
     // no scheduler reserve needed because graph shapes must not depend on causal_attn, a flip only rebuilds the graph
 
     cparams.causal_attn = value;
@@ -1963,6 +1995,10 @@ bool llama_context::get_causal_attn() const {
 }
 
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+    if (cparams.kloop_v3_role == 1u && sampler != nullptr) {
+        LLAMA_LOG_ERROR("%s: refusing to attach backend sampler on .kloop v3 probe context\n", __func__);
+        return false;
+    }
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
     }
@@ -2022,6 +2058,11 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
     LLAMA_LOG_DEBUG("%s: adapters = %p\n", __func__, (void *) adapters);
 
+    if (cparams.kloop_v3_role == 1u && n_adapters > 0) {
+        LLAMA_LOG_ERROR("%s: refusing to attach LoRA adapters on .kloop v3 probe context\n", __func__);
+        return;
+    }
+
     if (adapters_lora_are_same(adapters, n_adapters, scales)) {
         return;
     }
@@ -2070,6 +2111,11 @@ bool llama_context::set_adapter_cvec(
                 int32_t   il_start,
                 int32_t   il_end) {
     LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
+
+    if (cparams.kloop_v3_role == 1u && data != nullptr && len > 0) {
+        LLAMA_LOG_ERROR("%s: refusing to attach control vector on .kloop v3 probe context\n", __func__);
+        return false;
+    }
 
     bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
 
@@ -3032,6 +3078,12 @@ int32_t llama_context::kloop_v3_probe_prompt(
     }
     if (!model.is_kloop_v3_active() || cparams.kloop_v3_role != 1u || !model.kloop_v3_can_probe()) {
         LLAMA_LOG_ERROR("%s: context is not an auto-capable MiniCPM5 .kloop v3 probe context\n", __func__);
+        return -1;
+    }
+    if (!cparams.causal_attn || cparams.embeddings || cparams.embeddings_nextn || !sampling.samplers.empty()) {
+        LLAMA_LOG_ERROR("%s: .kloop v3 probe context invariants violated (causal=%d embd=%d nextn=%d samplers=%zu)\n",
+                __func__, (int) cparams.causal_attn, (int) cparams.embeddings, (int) cparams.embeddings_nextn,
+                sampling.samplers.size());
         return -1;
     }
     if (llama_minicpm5_get_active_passes() != 0) {
@@ -5372,7 +5424,18 @@ int32_t llama_minicpm5_probe_prompt(
                      int32_t   n_prompt,
                        float * out_score,
                      int32_t * out_plan) {
-    return llama_minicpm5_probe_prompt_ex(probe_ctx, tokens, n_prompt, /* pad_to_cap = */ false, out_score, out_plan);
+    if (probe_ctx == nullptr) {
+        LLAMA_LOG_ERROR("%s: probe_ctx cannot be NULL\n", __func__);
+        return -1;
+    }
+    const auto & cparams = probe_ctx->get_cparams();
+    const uint32_t cap   = probe_ctx->get_model().kloop_v3_probe_cap();
+    const bool can_pad_canonical =
+        cap >= 2u &&
+        cparams.n_ctx_seq >= (cap - 1u) &&
+        cparams.n_batch   >= (cap - 1u) &&
+        cparams.n_ubatch  >= (cap - 1u);
+    return probe_ctx->kloop_v3_probe_prompt(tokens, n_prompt, can_pad_canonical, out_score, out_plan);
 }
 
 int32_t llama_context_kloop_v3_plan_index(const struct llama_context * ctx) {

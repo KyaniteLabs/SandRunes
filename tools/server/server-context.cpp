@@ -1148,11 +1148,13 @@ private:
 
     // Opt-in MiniCPM5 .kloop v3 auto-routing pool (unused for stock, v2, and fixed v3)
     bool                                 kloop_v3_auto_active = false;
+    std::unique_ptr<common_threadpools>  kloop_threadpools;
     llama_context_ptr                    kloop_probe_ctx;
     std::vector<llama_context_ptr>       kloop_tier_ctxs;
     std::vector<common_batch>            kloop_tier_views;
     std::vector<std::array<uint8_t, 32>> kloop_tier_digests;
     size_t                               kloop_tier_cursor = 0;
+    uint64_t                             kloop_n_probes    = 0;
 
     server_batch batch;
 
@@ -1218,9 +1220,11 @@ private:
         kloop_tier_views.clear();
         kloop_tier_ctxs.clear();
         kloop_probe_ctx.reset();
+        kloop_threadpools.reset();
         kloop_tier_digests.clear();
         kloop_v3_auto_active = false;
         kloop_tier_cursor    = 0;
+        kloop_n_probes       = 0;
 
         llama_init.reset();
 
@@ -1301,6 +1305,10 @@ private:
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
+        const bool has_any_spec = has_spec || params_base.speculative.has_synth() ||
+            std::any_of(params_base.speculative.types.begin(),
+                        params_base.speculative.types.end(),
+                        [](enum common_speculative_type t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
@@ -1392,9 +1400,11 @@ private:
         kloop_tier_views.clear();
         kloop_tier_ctxs.clear();
         kloop_probe_ctx.reset();
+        kloop_threadpools.reset();
         kloop_tier_digests.clear();
         kloop_v3_auto_active = false;
         kloop_tier_cursor    = 0;
+        kloop_n_probes       = 0;
 
         if (has_minicpm5_loop_env) {
             // Load model once first so we can check whether opt-in .kloop v3 auto routing is active
@@ -1406,8 +1416,9 @@ private:
             }
 
             if (llama_model_kloop_v3_is_auto(model_tgt)) {
-                if (has_spec || has_mmproj || params_base.embedding) {
-                    SRV_ERR("%s", "minicpm5 .kloop v3 auto routing does not support speculative decoding, multimodal, or embedding/rerank modes\n");
+                if (has_any_spec || has_mmproj || params_base.embedding ||
+                    !params_base.lora_adapters.empty() || !params_base.control_vectors.empty()) {
+                    SRV_ERR("%s", "minicpm5 .kloop v3 auto routing does not support speculative decoding, multimodal, embedding/rerank, LoRA, or control vector modes\n");
                     destroy();
                     return false;
                 }
@@ -1428,15 +1439,97 @@ private:
                     return false;
                 }
 
+                common_init_prepare_sampling_params(model_tgt, params_base);
+
+                const uint32_t total_slots = n_plans * static_cast<uint32_t>(params_base.n_parallel);
+
+                // Optional explicit aggregate pool budget cap in MiB (0 = use live device memory bounds)
+                size_t explicit_budget_bytes = 0;
+                if (const char * env_budget = std::getenv("SANDRUNE_KLOOP_AUTO_POOL_BUDGET_MB")) {
+                    if (env_budget[0] != '\0') {
+                        char * endp = nullptr;
+                        const unsigned long long mb = std::strtoull(env_budget, &endp, 10);
+                        if (endp == env_budget || *endp != '\0') {
+                            SRV_ERR("invalid SANDRUNE_KLOOP_AUTO_POOL_BUDGET_MB='%s'\n", env_budget);
+                            destroy();
+                            return false;
+                        }
+                        explicit_budget_bytes = static_cast<size_t>(mb) * 1024u * 1024u;
+                    }
+                }
+
+                // Snapshot live device free memory before allocating probe + Q tier contexts
+                std::map<ggml_backend_dev_t, size_t> dev_free_before;
+                const int32_t n_model_devs = llama_model_n_devices(model_tgt);
+                for (int32_t di = 0; di < n_model_devs; ++di) {
+                    ggml_backend_dev_t dev = llama_model_get_device(model_tgt, di);
+                    if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        size_t dev_free  = 0;
+                        size_t dev_total = 0;
+                        ggml_backend_dev_memory(dev, &dev_free, &dev_total);
+                        if (dev_total > 0) {
+                            dev_free_before[dev] = dev_free;
+                        }
+                    }
+                }
+
                 // 1. Bounded scratch probe context (first visits + outer layers, isolated KV namespace)
-                auto probe_cparams = common_context_params_to_llama(params_base);
-                probe_cparams.n_ctx      = std::max<uint32_t>(cap, 64u);
-                probe_cparams.n_batch    = std::max<uint32_t>(1u, cap - 1u);
-                probe_cparams.n_ubatch   = std::max<uint32_t>(1u, cap - 1u);
-                probe_cparams.n_seq_max  = 1u;
-                probe_cparams.embeddings = false;
-                probe_cparams.samplers   = nullptr;
-                probe_cparams.n_samplers = 0;
+                auto probe_cparams = llama_init->fitted_cparams();
+                probe_cparams.n_ctx                 = std::max<uint32_t>(cap, 64u);
+                probe_cparams.n_batch               = std::max<uint32_t>(1u, cap - 1u);
+                probe_cparams.n_ubatch              = std::max<uint32_t>(1u, cap - 1u);
+                probe_cparams.n_seq_max             = 1u;
+                probe_cparams.n_outputs_max         = 1u;
+                probe_cparams.n_outputs_max_per_seq = 1u;
+                probe_cparams.embeddings            = false;
+                probe_cparams.samplers              = nullptr;
+                probe_cparams.n_samplers            = 0;
+
+                // 2. One plan-pinned production context per admitted tier (fail closed if any tier fails)
+                auto tier_cparams = llama_init->fitted_cparams();
+                tier_cparams.kv_unified            = true;
+                tier_cparams.n_seq_max             = total_slots;
+                tier_cparams.n_outputs_max         = std::max<uint32_t>(tier_cparams.n_outputs_max, total_slots);
+                tier_cparams.n_outputs_max_per_seq = std::max<uint32_t>(tier_cparams.n_outputs_max_per_seq, 1u);
+                tier_cparams.n_batch               = std::max<uint32_t>(tier_cparams.n_batch, total_slots);
+                tier_cparams.n_ubatch              = std::max<uint32_t>(tier_cparams.n_ubatch, std::min<uint32_t>(tier_cparams.n_batch, total_slots));
+                tier_cparams.samplers              = nullptr;
+                tier_cparams.n_samplers            = 0;
+
+                // Pre-allocation aggregate KV budget guard across probe + all Q tiers
+                {
+                    const uint32_t n_ctx_tier = tier_cparams.n_ctx > 0
+                        ? tier_cparams.n_ctx
+                        : static_cast<uint32_t>(llama_model_n_ctx_train(model_tgt));
+                    const size_t n_layer_logical = static_cast<size_t>(std::max<int32_t>(1, llama_model_n_layer(model_tgt)));
+                    const size_t n_head_kv = static_cast<size_t>(std::max<uint32_t>(1u, llama_model_n_head_kv(model_tgt)));
+                    const size_t n_embd    = static_cast<size_t>(std::max<int32_t>(1, llama_model_n_embd(model_tgt)));
+                    const size_t n_head    = static_cast<size_t>(std::max<uint32_t>(1u, llama_model_n_head(model_tgt)));
+                    const size_t head_dim  = std::max<size_t>(1u, n_embd / n_head);
+                    const size_t kv_per_tok_layer_tier =
+                        (ggml_row_size(tier_cparams.type_k, static_cast<int64_t>(n_head_kv * head_dim)) +
+                         ggml_row_size(tier_cparams.type_v, static_cast<int64_t>(n_head_kv * head_dim)));
+                    const size_t kv_per_tok_layer_probe =
+                        2u * ggml_row_size(GGML_TYPE_F32, static_cast<int64_t>(n_head_kv * head_dim));
+                    const size_t est_probe_kv = n_layer_logical * static_cast<size_t>(probe_cparams.n_ctx) * kv_per_tok_layer_probe;
+                    const size_t est_tiers_kv = static_cast<size_t>(n_plans) * n_layer_logical * static_cast<size_t>(n_ctx_tier) * kv_per_tok_layer_tier;
+                    const size_t est_total_kv = est_probe_kv + est_tiers_kv;
+                    if (explicit_budget_bytes > 0 && est_total_kv > explicit_budget_bytes) {
+                        SRV_ERR("minicpm5 .kloop v3 auto pool estimated KV (%.2f MiB) exceeds configured budget (%.2f MiB) - failing closed\n",
+                                est_total_kv / (1024.0 * 1024.0), explicit_budget_bytes / (1024.0 * 1024.0));
+                        destroy();
+                        return false;
+                    }
+                    if (dev_free_before.size() == 1u) {
+                        const auto & [dev, free_b] = *dev_free_before.begin();
+                        if (free_b > 0 && est_total_kv > free_b) {
+                            SRV_ERR("minicpm5 .kloop v3 auto pool estimated KV (%.2f MiB) exceeds device '%s' free memory (%.2f MiB) - failing closed\n",
+                                    est_total_kv / (1024.0 * 1024.0), ggml_backend_dev_name(dev), free_b / (1024.0 * 1024.0));
+                            destroy();
+                            return false;
+                        }
+                    }
+                }
 
                 kloop_probe_ctx.reset(llama_init_from_model_for_loop_probe(model_tgt, probe_cparams));
                 if (!kloop_probe_ctx) {
@@ -1444,13 +1537,6 @@ private:
                     destroy();
                     return false;
                 }
-
-                // 2. One plan-pinned production context per admitted tier (fail closed if any tier fails)
-                auto tier_cparams = common_context_params_to_llama(params_base);
-                tier_cparams.kv_unified = true;
-                tier_cparams.n_seq_max  = n_plans * static_cast<uint32_t>(params_base.n_parallel);
-                tier_cparams.samplers   = nullptr;
-                tier_cparams.n_samplers = 0;
 
                 kloop_tier_ctxs.reserve(n_plans);
                 kloop_tier_views.reserve(n_plans);
@@ -1475,24 +1561,126 @@ private:
                     kloop_tier_digests.push_back(digest);
                 }
 
+                // Post-allocation exact aggregate memory breakdown check across probe + all Q tiers
+                {
+                    std::map<ggml_backend_buffer_type_t, size_t> shared_model_bytes;
+                    size_t agg_context_bytes = 0;
+                    size_t agg_compute_bytes = 0;
+                    auto accum_ctx = [&](const llama_context * c) {
+                        const auto bd = llama_get_memory_breakdown(c);
+                        for (const auto & [buft, data] : bd) {
+                            shared_model_bytes[buft] = std::max(shared_model_bytes[buft], data.model);
+                            agg_context_bytes += data.context;
+                            agg_compute_bytes += data.compute;
+                        }
+                    };
+                    accum_ctx(kloop_probe_ctx.get());
+                    for (const auto & tc : kloop_tier_ctxs) {
+                        accum_ctx(tc.get());
+                    }
+                    size_t agg_model_bytes = 0;
+                    for (const auto & [buft, sz] : shared_model_bytes) {
+                        (void) buft;
+                        agg_model_bytes += sz;
+                    }
+                    const size_t agg_pool_bytes = agg_context_bytes + agg_compute_bytes;
+                    SRV_INF("minicpm5 .kloop v3 auto pool memory: shared_model=%.2f MiB, pool_context=%.2f MiB, pool_compute=%.2f MiB, total=%.2f MiB\n",
+                            agg_model_bytes / (1024.0 * 1024.0),
+                            agg_context_bytes / (1024.0 * 1024.0),
+                            agg_compute_bytes / (1024.0 * 1024.0),
+                            (agg_model_bytes + agg_pool_bytes) / (1024.0 * 1024.0));
+                    if (explicit_budget_bytes > 0 && agg_pool_bytes > explicit_budget_bytes) {
+                        SRV_ERR("minicpm5 .kloop v3 auto pool allocated %.2f MiB (context+compute) > configured budget %.2f MiB - failing closed\n",
+                                agg_pool_bytes / (1024.0 * 1024.0), explicit_budget_bytes / (1024.0 * 1024.0));
+                        destroy();
+                        return false;
+                    }
+                }
+
+                // Attach shared CPU threadpools to probe + all Q tier contexts
+                set_process_priority(params_base.cpuparams.priority);
+                kloop_threadpools = std::make_unique<common_threadpools>();
+                kloop_threadpools->init(kloop_probe_ctx.get(), params_base);
+                for (auto & tc : kloop_tier_ctxs) {
+                    kloop_threadpools->attach(tc.get());
+                }
+
+                // Real execution warmup across probe + all Q tiers, followed by complete private state clear
+                if (params_base.warmup) {
+                    const llama_vocab * warm_vocab = llama_model_get_vocab(model_tgt);
+                    const llama_token bos = llama_vocab_bos(warm_vocab);
+                    const llama_token eos = llama_vocab_eos(warm_vocab);
+                    std::vector<llama_token> warm_toks;
+                    if (bos != LLAMA_TOKEN_NULL) {
+                        warm_toks.push_back(bos);
+                    }
+                    if (eos != LLAMA_TOKEN_NULL) {
+                        warm_toks.push_back(eos);
+                    }
+                    while (warm_toks.size() < 2u) {
+                        warm_toks.push_back(warm_toks.empty() ? 0 : warm_toks.front());
+                    }
+
+                    // 1) Execute real probe graph warmup (n_prompt=2 -> U=2 -> real forward pass)
+                    float   warm_score = 0.0f;
+                    int32_t warm_plan  = -1;
+                    const int32_t warm_probe_rc = llama_minicpm5_probe_prompt_ex(
+                            kloop_probe_ctx.get(),
+                            warm_toks.data(),
+                            static_cast<int32_t>(warm_toks.size()),
+                            /* pad_to_cap = */ true,
+                            &warm_score,
+                            &warm_plan);
+                    if (warm_probe_rc != 0) {
+                        SRV_ERR("minicpm5 .kloop v3 probe warmup execution failed (rc=%d) - failing closed\n", warm_probe_rc);
+                        destroy();
+                        return false;
+                    }
+                    llama_memory_clear(llama_get_memory(kloop_probe_ctx.get()), true);
+                    llama_synchronize(kloop_probe_ctx.get());
+                    llama_perf_context_reset(kloop_probe_ctx.get());
+
+                    // 2) Execute real prefill (2-tok) + decode (1-tok) warmup on every tier context
+                    for (uint32_t q = 0u; q < n_plans; ++q) {
+                        llama_context * tier_ctx = kloop_tier_ctxs[q].get();
+                        {
+                            common_batch prefill_batch = common_batch_get_one(tier_ctx, warm_toks);
+                            if (llama_process(tier_ctx, LLAMA_PROCESS_TYPE_DECODE, prefill_batch.get()) != 0) {
+                                SRV_ERR("minicpm5 .kloop v3 tier %u prefill warmup failed - failing closed\n", q);
+                                destroy();
+                                return false;
+                            }
+                        }
+                        {
+                            common_batch decode_batch(tier_ctx);
+                            decode_batch.add(warm_toks.back(), static_cast<llama_pos>(warm_toks.size()), 0, true);
+                            if (llama_process(tier_ctx, LLAMA_PROCESS_TYPE_DECODE, decode_batch.get()) != 0) {
+                                SRV_ERR("minicpm5 .kloop v3 tier %u decode warmup failed - failing closed\n", q);
+                                destroy();
+                                return false;
+                            }
+                        }
+                        llama_memory_clear(llama_get_memory(tier_ctx), true);
+                        llama_synchronize(tier_ctx);
+                        llama_perf_context_reset(tier_ctx);
+                    }
+                    SRV_INF("minicpm5 .kloop v3 auto pool warmup completed and cleared for probe + %u tiers\n", n_plans);
+                }
+
                 kloop_v3_auto_active   = true;
                 params_base.kv_unified = true;
                 ctx_tgt                = kloop_tier_ctxs[0].get();
-                SRV_INF("minicpm5 .kloop v3 auto pool admitted: Q=%u tiers, probe_cap=%u, scoring=%u, slots_per_tier=%d\n",
-                        n_plans, cap, llama_model_kloop_v3_scoring_mode(model_tgt), params_base.n_parallel);
+                SRV_INF("minicpm5 .kloop v3 auto pool admitted: Q=%u tiers, probe_cap=%u, scoring=%u, slots_per_tier=%d, total_slots=%u\n",
+                        n_plans, cap, llama_model_kloop_v3_scoring_mode(model_tgt), params_base.n_parallel, total_slots);
             } else {
-                // Non-auto (v2 or fixed/tier-pinned v3): create single context without reloading the model
-                auto cparams_single = common_context_params_to_llama(params_base);
-                cparams_single.samplers   = nullptr;
-                cparams_single.n_samplers = 0;
-                llama_context * single_ctx = llama_init_from_model(model_tgt, cparams_single);
-                if (single_ctx == nullptr) {
+                // Non-auto (v2, fixed v3, or tier-pinned v3): run the exact standard context/LoRA/cvec/sampler/warmup pipeline
+                common_init_finish_context(*llama_init, params_base);
+                ctx_tgt = llama_init->context();
+                if (ctx_tgt == nullptr) {
                     SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
                     destroy();
                     return false;
                 }
-                kloop_tier_ctxs.emplace_back(single_ctx);
-                ctx_tgt = single_ctx;
             }
         } else {
             llama_init = common_init_from_params(params_base);
@@ -1686,8 +1874,8 @@ private:
             slots.emplace_back();
         }
 
-        // try speculative decoding
-        if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+        // try speculative decoding (forbidden in .kloop v3 auto mode)
+        if (!kloop_v3_auto_active && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
@@ -2250,9 +2438,9 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                llama_set_sampler(slot.ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
-                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
             }
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
@@ -2265,6 +2453,7 @@ private:
                 slot.spec_synth_rng.seed(seed);
             }
         } else {
+            llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
             slot.smpl.reset();
         }
 
@@ -2294,7 +2483,7 @@ private:
 
         // no prompt either, the session appends text and audio and asks for responses with its controls
         if (slot.task->type == SERVER_TASK_TYPE_REALTIME) {
-            slot.rt = std::make_unique<server_realtime_slot>(ctx_tgt, mctx, slot.id, slot.n_ctx, slot.task->params.sampling,
+            slot.rt = std::make_unique<server_realtime_slot>(slot.ctx_tgt, mctx, slot.id, slot.n_ctx, slot.task->params.sampling,
                                                              queue_results, slot.task->id, slot.task->index);
             slot.prompt_clear();
             slot.stats.update_prompt_start();
@@ -2466,12 +2655,12 @@ private:
 
                 result.probs.push_back({
                     cur_p->data[i].id,
-                    common_token_to_piece(ctx_tgt, cur_p->data[i].id, special),
+                    common_token_to_piece(slot.ctx_tgt, cur_p->data[i].id, special),
                     cur_p->data[i].p
                 });
             }
         } else {
-            std::vector<llama_token_data> cur = get_token_probabilities(ctx_tgt, idx, n_probs_request);
+            std::vector<llama_token_data> cur = get_token_probabilities(slot.ctx_tgt, idx, n_probs_request);
             const size_t max_probs = cur.size();
             const size_t n_probs = std::min(max_probs, n_probs_request);
 
@@ -2489,7 +2678,7 @@ private:
             for (size_t i = 0; i < n_probs; i++) {
                 result.probs.push_back({
                     cur[i].id,
-                    common_token_to_piece(ctx_tgt, cur[i].id, special),
+                    common_token_to_piece(slot.ctx_tgt, cur[i].id, special),
                     cur[i].p
                 });
             }
@@ -2598,7 +2787,7 @@ private:
             res->tokens      = std::move(slot.generated_tokens);
         }
         res->stats           = slot.stats;
-        res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
+        res->prompt          = slot.task->tokens.detokenize(slot.ctx_tgt, true);
         res->response_fields = std::move(slot.task->params.response_fields);
 
         res->truncated             = slot.truncated;
@@ -2621,7 +2810,7 @@ private:
         // populate res.probs_output
         if (slot.task->params.sampling.n_probs > 0) {
             if (!slot.task->params.stream && slot.stop == STOP_TYPE_WORD) {
-                const llama_tokens stop_word_toks = common_tokenize(ctx_tgt, slot.stopping_word, false);
+                const llama_tokens stop_word_toks = common_tokenize(slot.ctx_tgt, slot.stopping_word, false);
 
                 size_t safe_offset = std::min(slot.generated_token_probs.size(), stop_word_toks.size());
                 res->probs_output = std::vector<completion_token_output>(
@@ -2944,7 +3133,7 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        cur.update_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -3205,48 +3394,61 @@ private:
 
                     const int id_task = task.id;
 
-                    // Resolve .kloop v3 prompt-only difficulty BEFORE slot selection and prompt-cache matching.
+                    // Resolve .kloop v3 prompt-only difficulty ONCE on first admission BEFORE slot selection
+                    // and prompt-cache matching. Deferred tasks retain their immutable (plan_index, plan_digest).
                     if (kloop_v3_auto_active) {
-                        if (task.type != SERVER_TASK_TYPE_COMPLETION && task.type != SERVER_TASK_TYPE_INFILL) {
-                            send_error(task, "minicpm5 .kloop v3 auto routing only supports text completion/infill prompts", ERROR_TYPE_NOT_SUPPORTED);
-                            break;
+                        if (task.kloop_plan_index < 0) {
+                            if (task.type != SERVER_TASK_TYPE_COMPLETION && task.type != SERVER_TASK_TYPE_INFILL) {
+                                send_error(task, "minicpm5 .kloop v3 auto routing only supports text completion/infill prompts", ERROR_TYPE_NOT_SUPPORTED);
+                                break;
+                            }
+                            if (task.is_parent() || task.is_child()) {
+                                send_error(task, "minicpm5 .kloop v3 auto routing does not support shared parent/child tasks", ERROR_TYPE_NOT_SUPPORTED);
+                                break;
+                            }
+                            if (task.tokens.empty() || task.tokens.has_mtmd) {
+                                send_error(task, "minicpm5 .kloop v3 auto routing requires a non-empty text-only prompt span", ERROR_TYPE_INVALID_REQUEST);
+                                break;
+                            }
+                            const llama_tokens prompt_toks = task.tokens.get_text_tokens();
+                            if (prompt_toks.empty() || prompt_toks.size() != task.tokens.size()) {
+                                send_error(task, "minicpm5 .kloop v3 auto routing requires an explicit text-only prompt span", ERROR_TYPE_INVALID_REQUEST);
+                                break;
+                            }
+                            float   probe_score = 0.0f;
+                            int32_t probe_plan  = -1;
+                            const int32_t probe_rc = llama_minicpm5_probe_prompt_ex(
+                                    kloop_probe_ctx.get(),
+                                    prompt_toks.data(),
+                                    static_cast<int32_t>(prompt_toks.size()),
+                                    /* pad_to_cap = */ true,
+                                    &probe_score,
+                                    &probe_plan);
+                            if (probe_rc != 0 || probe_plan < 0 || static_cast<size_t>(probe_plan) >= kloop_tier_ctxs.size()) {
+                                SRV_ERR("minicpm5 .kloop v3 prompt difficulty probe failed (rc=%d, plan=%d) - failing closed\n",
+                                        probe_rc, probe_plan);
+                                send_error(task, "minicpm5 .kloop v3 prompt difficulty probe failed", ERROR_TYPE_SERVER);
+                                break;
+                            }
+                            ++kloop_n_probes;
+                            task.kloop_plan_index  = probe_plan;
+                            task.kloop_difficulty  = probe_score;
+                            task.kloop_plan_digest = kloop_tier_digests[static_cast<size_t>(probe_plan)];
+                            SRV_INF("minicpm5 .kloop v3 probe #%" PRIu64 ": task=%d n_prompt=%zu d=%.6f -> plan=%d\n",
+                                    kloop_n_probes, id_task, prompt_toks.size(), probe_score, probe_plan);
+                        } else {
+                            if (static_cast<size_t>(task.kloop_plan_index) >= kloop_tier_ctxs.size() ||
+                                task.kloop_plan_digest != kloop_tier_digests[static_cast<size_t>(task.kloop_plan_index)]) {
+                                SRV_ERR("minicpm5 .kloop v3 deferred task %d has invalid or stale plan binding (%d)\n",
+                                        id_task, task.kloop_plan_index);
+                                send_error(task, "minicpm5 .kloop v3 task plan binding invalid", ERROR_TYPE_SERVER);
+                                break;
+                            }
                         }
-                        if (task.is_parent() || task.is_child()) {
-                            send_error(task, "minicpm5 .kloop v3 auto routing does not support shared parent/child tasks", ERROR_TYPE_NOT_SUPPORTED);
-                            break;
-                        }
-                        if (task.tokens.empty() || task.tokens.has_mtmd) {
-                            send_error(task, "minicpm5 .kloop v3 auto routing requires a non-empty text-only prompt span", ERROR_TYPE_INVALID_REQUEST);
-                            break;
-                        }
-                        const llama_tokens prompt_toks = task.tokens.get_text_tokens();
-                        if (prompt_toks.empty() || prompt_toks.size() != task.tokens.size()) {
-                            send_error(task, "minicpm5 .kloop v3 auto routing requires an explicit text-only prompt span", ERROR_TYPE_INVALID_REQUEST);
-                            break;
-                        }
-                        float   probe_score = 0.0f;
-                        int32_t probe_plan  = -1;
-                        const int32_t probe_rc = llama_minicpm5_probe_prompt_ex(
-                                kloop_probe_ctx.get(),
-                                prompt_toks.data(),
-                                static_cast<int32_t>(prompt_toks.size()),
-                                /* pad_to_cap = */ true,
-                                &probe_score,
-                                &probe_plan);
-                        if (probe_rc != 0 || probe_plan < 0 || static_cast<size_t>(probe_plan) >= kloop_tier_ctxs.size()) {
-                            SRV_ERR("minicpm5 .kloop v3 prompt difficulty probe failed (rc=%d, plan=%d) - failing closed\n",
-                                    probe_rc, probe_plan);
-                            send_error(task, "minicpm5 .kloop v3 prompt difficulty probe failed", ERROR_TYPE_SERVER);
-                            break;
-                        }
-                        task.kloop_plan_index = probe_plan;
-                        task.kloop_difficulty = probe_score;
-                        SRV_DBG("task %d probed: n_prompt=%zu, d=%.6f -> plan=%d\n",
-                                id_task, prompt_toks.size(), probe_score, probe_plan);
 
                         if (task.id_slot != -1) {
                             server_slot * pinned = get_slot_by_id(task.id_slot % static_cast<int>(slots.size()));
-                            if (pinned == nullptr || pinned->kloop_plan_index != probe_plan) {
+                            if (pinned == nullptr || pinned->kloop_plan_index != task.kloop_plan_index) {
                                 send_error(task, "requested id_slot does not match resolved .kloop v3 plan", ERROR_TYPE_INVALID_REQUEST);
                                 break;
                             }
@@ -4144,8 +4346,8 @@ private:
 
                         slot.spec_ckpt.update_pos(
                                 slot.prompt.n_tokens(),
-                                llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
-                                llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
+                                llama_memory_seq_pos_min(llama_get_memory(slot.ctx_tgt), slot.id),
+                                llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), slot.id));
 
                         if (use_ckpt_dft) {
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -4231,7 +4433,7 @@ private:
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
-                    ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    ckpt.update_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -4338,7 +4540,7 @@ private:
 
                         // TODO: support memory-less logits computation
                         // a decision reads its logits from the one batch of its prompt
-                        if (slot.task->need_logits() && !llama_get_memory(ctx_tgt) && slot.task->type != SERVER_TASK_TYPE_DECISION) {
+                        if (slot.task->need_logits() && !llama_get_memory(slot.ctx_tgt) && slot.task->type != SERVER_TASK_TYPE_DECISION) {
                             send_error(slot, "the current context does not support logits computation. skipping", ERROR_TYPE_SERVER);
                             slot.release();
                             return;
@@ -4412,7 +4614,7 @@ private:
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
                                 const bool can_cache_reuse =
-                                    llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
+                                    llama_memory_can_shift(llama_get_memory(slot.ctx_tgt)) &&
                                     !slot.prompt.tokens.has_mtmd;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {
@@ -4482,7 +4684,7 @@ private:
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
 
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
-                                const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                                const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(slot.ctx_tgt), slot.id);
                                 if (pos_min == -1) {
                                     SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
                                     GGML_ABORT("pos_min == -1, but n_past > 0 - should not happen: https://github.com/ggml-org/llama.cpp/pull/13833#discussion_r2116181237");
@@ -4537,7 +4739,7 @@ private:
                                     const auto & cur = *reuse.ckpt;
 
                                     // restore the context checkpoint
-                                    if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                                    if (!cur.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
                                         !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
                                         if (cur.id_task != -1) {
                                             GGML_ABORT("failed to restore context checkpoint\n");
@@ -4839,8 +5041,8 @@ private:
                         }
                     }
 
-                    const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
-                    const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                    const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(slot.ctx_tgt), slot.id);
+                    const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), slot.id);
 
                     // nothing to checkpoint yet
                     // TODO: is this check needed?
@@ -5441,7 +5643,13 @@ private:
             return;
         }
 
-        llama_synchronize(ctx_tgt);
+        if (kloop_v3_auto_active) {
+            for (auto & tc : kloop_tier_ctxs) {
+                llama_synchronize(tc.get());
+            }
+        } else {
+            llama_synchronize(ctx_tgt);
+        }
         metrics_flush_prompt();
     }
 
@@ -5530,6 +5738,7 @@ server_context_meta server_context::get_meta() const {
         /* tts_voices              */ std::move(tts_voices),
         /* json_ui_settings        */ impl->json_ui_settings,
         /* slot_n_ctx              */ impl->n_ctx_slot(),
+        /* total_slots             */ static_cast<int>(impl->slots.size()),
         /* pooling_type            */ llama_pooling_type(impl->ctx_tgt),
 
         /* chat_params             */ impl->chat_params,
@@ -5973,7 +6182,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
 
     json props = {
         { "default_generation_settings", default_generation_settings_for_props },
-        { "total_slots",                 params.n_parallel },
+        { "total_slots",                 meta.total_slots > 0 ? meta.total_slots : params.n_parallel },
         { "model_alias",                 meta.model_name },
         { "model_ftype",                 meta.model_ftype },
         { "model_path",                  meta.model_path },
