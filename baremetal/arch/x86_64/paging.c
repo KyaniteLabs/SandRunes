@@ -344,6 +344,30 @@ static enum page_class classify_page(const struct bm_boot * b, uint64_t page) {
     return PG_ABSENT;
 }
 
+static int ecam_window(const struct bm_boot * b, uint64_t max_phys, uint64_t * out_start, uint64_t * out_end) {
+    *out_start = 0ull;
+    *out_end = 0ull;
+    if (!b || !b->mcfg.mcfg_found || b->mcfg.n_entries == 0u) {
+        return 0;
+    }
+    const struct bm_mcfg_entry * seg = &b->mcfg.entries[0];
+    if (seg->base_addr == 0ull || (seg->base_addr & 0xFFFFFull) != 0ull || seg->start_bus > seg->end_bus) {
+        return 0;
+    }
+    uint64_t n_buses = (uint64_t)(seg->end_bus - seg->start_bus) + 1ull;
+    if (n_buses > 16ull) {
+        n_buses = 16ull;
+    }
+    uint64_t span = n_buses << 20;
+    uint64_t end = 0ull;
+    if (!bm_checked_add_u64(seg->base_addr, span, &end) || end > max_phys) {
+        return 0;
+    }
+    *out_start = seg->base_addr;
+    *out_end = end;
+    return 1;
+}
+
 static int window_is_homogeneous_2m_wb(const struct bm_boot * b, uint64_t w0, uint64_t max_phys) {
     uint64_t w1 = w0 + BM_LARGE_PAGE_SIZE;
     if (w0 == 0ull || w1 > max_phys) return 0;
@@ -361,6 +385,10 @@ static int window_is_homogeneous_2m_wb(const struct bm_boot * b, uint64_t w0, ui
     if (ranges_overlap(w0, w1, b->stack_guard_phys, b->stack_guard_phys + BM_PAGE_SIZE)) return 0;
     if (ranges_overlap(w0, w1, b->ist_guard_phys, b->ist_guard_phys + BM_PAGE_SIZE)) return 0;
     if (ranges_overlap(w0, w1, fb_start, fb_end)) return 0;
+    uint64_t ecam_s = 0ull, ecam_e = 0ull;
+    if (ecam_window(b, max_phys, &ecam_s, &ecam_e) && ranges_overlap(w0, w1, ecam_s, ecam_e)) {
+        return 0;
+    }
     if (b->smp_enabled) {
         if (b->trampoline_phys != 0ull &&
             ranges_overlap(w0, w1, b->trampoline_phys, b->trampoline_phys + BM_PAGE_SIZE)) {
@@ -444,6 +472,11 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
         }
         if (lapic_end > highest) highest = lapic_end;
     }
+    uint64_t ecam_start = 0ull, ecam_end = 0ull;
+    const int has_ecam = ecam_window(b, max_phys, &ecam_start, &ecam_end);
+    if (has_ecam && ecam_end > highest) {
+        highest = ecam_end;
+    }
     const uint8_t * mb = (const uint8_t *)(uintptr_t)b->memmap.map_phys;
     uint64_t stride = b->memmap.desc_size;
     uint64_t count = b->memmap.map_size / stride;
@@ -466,6 +499,7 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
         uint64_t fb_start = align_down_u64(b->gop.fb_phys, BM_PAGE_SIZE);
         uint64_t fb_aend  = align_up_u64(fb_end, BM_PAGE_SIZE);
         int has_fb = ranges_overlap(w0, w1, fb_start, fb_aend);
+        int has_ecam_win = has_ecam && ranges_overlap(w0, w1, ecam_start, ecam_end);
         int has_mmio = (lapic_page != 0ull) && ranges_overlap(w0, w1, lapic_page, lapic_page + BM_PAGE_SIZE);
         int has_wb = 0;
         for (uint64_t i = 0; i < count; ++i) {
@@ -477,15 +511,24 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
                 break;
             }
         }
-        if (!has_fb && !has_wb && !has_mmio) continue;
+        if (!has_fb && !has_wb && !has_mmio && !has_ecam_win) continue;
 
-        if (window_is_homogeneous_2m_wb(b, w0, max_phys)) {
+        if (has_ecam_win && !has_fb && !has_wb && !has_mmio &&
+            w0 >= ecam_start && w1 <= ecam_end) {
+            /* Map pure PCIe ECAM 2 MiB slice strictly Uncacheable (UC) RW-NX */
+            if (!map_2m(&pool, pml4, w0, PTE_RW | PTE_NX, b->pat_uc_idx)) {
+                return BM_ERR_MMU;
+            }
+        } else if (window_is_homogeneous_2m_wb(b, w0, max_phys)) {
             if (!map_2m(&pool, pml4, w0, PTE_RW | PTE_NX, b->pat_wb_idx)) {
                 return BM_ERR_MMU;
             }
         } else {
             for (uint64_t p = w0; p < w1; p += BM_PAGE_SIZE) {
                 enum page_class cls = classify_page(b, p);
+                if (cls == PG_ABSENT && has_ecam && range_contains(p, ecam_start, ecam_end)) {
+                    cls = PG_MMIO_UC_RW_NX;
+                }
                 if (cls == PG_ABSENT) continue;
                 uint64_t flags = 0;
                 uint32_t pat_idx = b->pat_wb_idx;
@@ -505,6 +548,7 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
     }
 
     b->cr3_phys = (uint64_t)(uintptr_t)pml4;
+    b->pt_pages_used = (uint64_t)pool.pages_used;
 
     /* Software page walk verification over all transition addresses BEFORE switching */
     const uint64_t must_present[] = {
@@ -554,6 +598,66 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
         }
     }
 
+    if (has_ecam && !sw_walk_present(b->cr3_phys, ecam_start)) {
+        return BM_ERR_MMU;
+    }
+
     b->map_ok = 1u;
+    return BM_OK;
+}
+
+static inline void invlpg_addr(uint64_t addr) {
+    __asm__ __volatile__("invlpg (%0)" : : "r"(addr) : "memory");
+}
+
+int bm_paging_map_mmio_uc(struct bm_boot * b, uint64_t phys, uint64_t size) {
+    if (!b || !b->map_ok || !b->cr3_phys || !b->pt_phys || size == 0ull) {
+        return BM_ERR_MMU;
+    }
+    uint64_t start = align_down_u64(phys, BM_PAGE_SIZE);
+    uint64_t raw_end = 0ull;
+    if (!bm_checked_add_u64(phys, size, &raw_end)) {
+        return BM_ERR_MMU;
+    }
+    uint64_t end = align_up_u64(raw_end, BM_PAGE_SIZE);
+    if (start == 0ull || end <= start || (end - start) > (64ull * 1024ull * 1024ull)) {
+        return BM_ERR_MMU;
+    }
+    if (addr_in_wb_ram(b, start, end - start)) {
+        return BM_ERR_MMU; /* Refuse to alias WB RAM as UC MMIO */
+    }
+
+    struct pt_pool pool = {
+        (uint8_t *)(uintptr_t)b->pt_phys,
+        (size_t)b->pt_pages,
+        (size_t)b->pt_pages_used
+    };
+    uint64_t * pml4 = (uint64_t *)(uintptr_t)(b->cr3_phys & ~0xFFFull);
+
+    uint64_t p = start;
+    while (p < end) {
+        if ((p & (BM_LARGE_PAGE_SIZE - 1ull)) == 0ull && (end - p) >= BM_LARGE_PAGE_SIZE) {
+            if (!sw_walk_present(b->cr3_phys, p)) {
+                if (!map_2m(&pool, pml4, p, PTE_RW | PTE_NX, b->pat_uc_idx)) {
+                    return BM_ERR_MMU;
+                }
+                invlpg_addr(p);
+            }
+            p += BM_LARGE_PAGE_SIZE;
+        } else {
+            if (!sw_walk_present(b->cr3_phys, p)) {
+                if (!map_4k(&pool, pml4, p, PTE_RW | PTE_NX, b->pat_uc_idx)) {
+                    return BM_ERR_MMU;
+                }
+                invlpg_addr(p);
+            }
+            p += BM_PAGE_SIZE;
+        }
+    }
+
+    b->pt_pages_used = (uint64_t)pool.pages_used;
+    if (!sw_walk_present(b->cr3_phys, start) || !sw_walk_present(b->cr3_phys, end - BM_PAGE_SIZE)) {
+        return BM_ERR_MMU;
+    }
     return BM_OK;
 }

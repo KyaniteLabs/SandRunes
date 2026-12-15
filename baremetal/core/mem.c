@@ -155,6 +155,8 @@ const char * bm_err_name(int err) {
         case BM_ERR_MMU:       return "BM_ERR_MMU";
         case BM_ERR_SERIAL:    return "BM_ERR_SERIAL";
         case BM_ERR_SMP:       return "BM_ERR_SMP";
+        case BM_ERR_PCI:       return "BM_ERR_PCI";
+        case BM_ERR_GPU:       return "BM_ERR_GPU";
         default:               return "BM_ERR_UNKNOWN";
     }
 }

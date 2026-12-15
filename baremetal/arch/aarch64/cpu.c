@@ -31,7 +31,21 @@ _Static_assert(offsetof(struct bm_trap_frame, err_code) == 128, "trap_frame.err_
 _Static_assert(offsetof(struct bm_trap_frame, rip) == 136, "trap_frame.rip offset");
 _Static_assert(offsetof(struct bm_trap_frame, far) == 144, "trap_frame.far offset");
 
-static uint64_t g_arm_rows_done = 0ull;
+static uint64_t a64_uart_page(const struct bm_boot * b) {
+    if (b && b->arm64.uart_phys != 0ull && (b->arm64.uart_phys & (BM_PAGE_SIZE - 1ull)) == 0ull) {
+        return b->arm64.uart_phys;
+    }
+    return A64_PL011_PAGE;
+}
+
+static void a64_clean_pt_pool(uint64_t base_phys, size_t pages) {
+    uintptr_t start = (uintptr_t)base_phys;
+    uintptr_t end = start + pages * BM_PAGE_SIZE;
+    for (uintptr_t p = start; p < end; p += 64u) {
+        __asm__ __volatile__("dc cvac, %0" : : "r"(p) : "memory");
+    }
+    __asm__ __volatile__("dsb sy" ::: "memory");
+}
 
 static inline uint64_t read_current_el(void) {
     uint64_t el = 0ull;
@@ -249,7 +263,14 @@ static enum a64_pg_cls a64_classify_page(const struct bm_boot * b, uint64_t page
     if (page == 0ull || page == b->stack_guard_phys || page == b->ist_guard_phys) {
         return A64_PG_ABSENT;
     }
-    if (page == A64_PL011_PAGE) {
+    if (b->smp_enabled) {
+        for (uint32_t i = 0; i < b->n_ap_mem && i < BM_MAX_CPUS; ++i) {
+            if (page == b->ap_mem[i].stack_guard_phys || page == b->ap_mem[i].ist_guard_phys) {
+                return A64_PG_ABSENT;
+            }
+        }
+    }
+    if (page == a64_uart_page(b)) {
         return A64_PG_DEV_RW_NX;
     }
     uint64_t fb_start = a64_align_down(b->gop.fb_phys, BM_PAGE_SIZE);
@@ -283,12 +304,19 @@ static int a64_window_2m_wb(const struct bm_boot * b, uint64_t w0, uint64_t max_
     uint64_t fb_end   = a64_align_up(b->gop.fb_phys + b->gop.fb_size, BM_PAGE_SIZE);
     uint64_t model_end = a64_align_up(b->model_phys + b->model_size, BM_PAGE_SIZE);
     uint64_t run_end   = a64_align_up(b->run_phys + b->run_size, BM_PAGE_SIZE);
-    if (a64_ranges_overlap(w0, w1, A64_PL011_PAGE, A64_PL011_PAGE + BM_PAGE_SIZE)) return 0;
+    const uint64_t uart_page = a64_uart_page(b);
+    if (a64_ranges_overlap(w0, w1, uart_page, uart_page + BM_PAGE_SIZE)) return 0;
     if (a64_ranges_overlap(w0, w1, b->image_base, b->image_base + b->image_size)) return 0;
     if (a64_ranges_overlap(w0, w1, b->model_phys, model_end)) return 0;
     if (a64_ranges_overlap(w0, w1, b->run_phys, run_end)) return 0;
     if (a64_ranges_overlap(w0, w1, b->stack_guard_phys, b->stack_guard_phys + BM_PAGE_SIZE)) return 0;
     if (a64_ranges_overlap(w0, w1, b->ist_guard_phys, b->ist_guard_phys + BM_PAGE_SIZE)) return 0;
+    if (b->smp_enabled) {
+        for (uint32_t i = 0; i < b->n_ap_mem && i < BM_MAX_CPUS; ++i) {
+            if (a64_ranges_overlap(w0, w1, b->ap_mem[i].stack_guard_phys, b->ap_mem[i].stack_guard_phys + BM_PAGE_SIZE)) return 0;
+            if (a64_ranges_overlap(w0, w1, b->ap_mem[i].ist_guard_phys, b->ap_mem[i].ist_guard_phys + BM_PAGE_SIZE)) return 0;
+        }
+    }
     if (a64_ranges_overlap(w0, w1, fb_start, fb_end)) return 0;
     return 1;
 }
@@ -359,12 +387,13 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
     if (!bm_checked_add_u64(b->gop.fb_phys, b->gop.fb_size, &fb_end) || fb_end > max_pa) {
         return BM_ERR_MMU;
     }
+    const uint64_t uart_page = a64_uart_page(b);
     uint64_t highest = fb_end;
-    if (A64_PL011_PAGE + BM_PAGE_SIZE > max_pa) {
+    if (uart_page + BM_PAGE_SIZE > max_pa) {
         return BM_ERR_MMU;
     }
-    if (A64_PL011_PAGE + BM_PAGE_SIZE > highest) {
-        highest = A64_PL011_PAGE + BM_PAGE_SIZE;
+    if (uart_page + BM_PAGE_SIZE > highest) {
+        highest = uart_page + BM_PAGE_SIZE;
     }
 
     const uint8_t * mb = (const uint8_t *)(uintptr_t)b->memmap.map_phys;
@@ -409,7 +438,7 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
     for (uint64_t w0 = 0ull; w0 < end_2m; w0 += BM_LARGE_PAGE_SIZE) {
         uint64_t w1 = w0 + BM_LARGE_PAGE_SIZE;
         int has_fb = a64_ranges_overlap(w0, w1, fb_start, fb_aend);
-        int has_uart = a64_ranges_overlap(w0, w1, A64_PL011_PAGE, A64_PL011_PAGE + BM_PAGE_SIZE);
+        int has_uart = a64_ranges_overlap(w0, w1, uart_page, uart_page + BM_PAGE_SIZE);
         int has_wb = 0;
         for (uint64_t i = 0; i < count; ++i) {
             const EFI_MEMORY_DESCRIPTOR * d = (const EFI_MEMORY_DESCRIPTOR *)(mb + i * stride);
@@ -444,6 +473,7 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
     }
 
     b->cr3_phys = (uint64_t)(uintptr_t)l0;
+    b->pt_pages_used = (uint64_t)pool.used;
 
     /* Software page walk BEFORE installing TTBR0 */
     int pres = 0, ro = 0, nx = 0, is2m = 0;
@@ -458,7 +488,7 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
         b->cr3_phys,
         b->large_leaf_test_phys,
         b->gop.fb_phys,
-        A64_PL011_PAGE
+        uart_page
     };
     for (size_t i = 0; i < sizeof(must_ok) / sizeof(must_ok[0]); ++i) {
         if (!a64_walk(b->cr3_phys, must_ok[i], el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres) {
@@ -468,12 +498,22 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
     if (!a64_walk(b->cr3_phys, 0ull, el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
     if (!a64_walk(b->cr3_phys, b->stack_guard_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
     if (!a64_walk(b->cr3_phys, b->ist_guard_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
+    if (b->smp_enabled) {
+        for (uint32_t i = 0; i < b->n_ap_mem && i < BM_MAX_CPUS; ++i) {
+            if (!a64_walk(b->cr3_phys, b->ap_mem[i].stack_guard_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
+            if (!a64_walk(b->cr3_phys, b->ap_mem[i].stack_base_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || ro || !nx) return BM_ERR_MMU;
+            if (!a64_walk(b->cr3_phys, b->ap_mem[i].stack_top - 8ull, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || ro || !nx) return BM_ERR_MMU;
+        }
+    }
     if (!a64_walk(b->cr3_phys, b->text_start, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || !ro || nx) return BM_ERR_MMU;
     if (b->rodata_end > b->rodata_start) {
         if (!a64_walk(b->cr3_phys, b->rodata_start, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || !ro || !nx) return BM_ERR_MMU;
     }
     if (!a64_walk(b->cr3_phys, b->stack_base_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || ro || !nx) return BM_ERR_MMU;
     if (!a64_walk(b->cr3_phys, b->large_leaf_test_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || ro || !nx || !is2m) return BM_ERR_MMU;
+
+    /* Clean page tables to PoC so secondary cores waking via PSCI CPU_ON see them immediately */
+    a64_clean_pt_pool(b->pt_phys, pool.used);
 
     /* Install owned MAIR, TCR (T0SZ=16 -> 48-bit VA, 4K granule, ISH WB), TTBR0 */
     if (el == 1ull) {
@@ -567,7 +607,19 @@ int bm_cpu_verify_priv_and_state(const struct bm_boot * b) {
     }
     if (!a64_walk(b->cr3_phys, b->stack_base_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || ro || !nx) return BM_ERR_MMU;
     if (!a64_walk(b->cr3_phys, b->large_leaf_test_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || ro || !nx || !is2m) return BM_ERR_MMU;
+    if (b->smp_enabled) {
+        for (uint32_t i = 0; i < b->n_ap_mem && i < BM_MAX_CPUS; ++i) {
+            if (!a64_walk(b->cr3_phys, b->ap_mem[i].stack_guard_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
+        }
+    }
     return BM_OK;
+}
+
+int bm_paging_map_mmio_uc(struct bm_boot * b, uint64_t phys, uint64_t size) {
+    (void)b;
+    (void)phys;
+    (void)size;
+    return BM_ERR_MMU;
 }
 
 _Noreturn void bm_trap(struct bm_trap_frame * f) {
@@ -585,28 +637,4 @@ _Noreturn void bm_trap(struct bm_trap_frame * f) {
 #else
     bm_halt_forever();
 #endif
-}
-
-/* Single-core SMP interface on ARM64 (secondary PSCI CPUs deferred to future phase) */
-uint32_t bm_smp_init(const struct bm_boot * b) {
-    (void)b;
-    g_arm_rows_done = 0ull;
-    return 1u;
-}
-
-uint32_t bm_smp_num_cores(void) { return 1u; }
-uint32_t bm_smp_pat_ok(void) { return 1u; }
-
-uint64_t bm_smp_worker_rows(uint32_t worker_idx) {
-    return (worker_idx == 0u) ? g_arm_rows_done : 0ull;
-}
-
-void bm_smp_reset_stats(void) {
-    g_arm_rows_done = 0ull;
-}
-
-void bm_smp_parallel_for(uint32_t lo, uint32_t hi, bm_smp_fn fn, void * ctx) {
-    if (!fn || lo >= hi) return;
-    fn(ctx, lo, hi, 0u);
-    g_arm_rows_done += (uint64_t)(hi - lo);
 }

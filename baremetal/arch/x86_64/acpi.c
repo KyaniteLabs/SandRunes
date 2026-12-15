@@ -150,3 +150,116 @@ int bm_acpi_discover_madt(uint64_t rsdp_phys, struct bm_madt_info * out) {
     out->n_cpus = 1u;
     return BM_ERR_ARG;
 }
+
+int bm_acpi_parse_mcfg(const uint8_t * mcfg, size_t len, struct bm_mcfg_info * out) {
+    if (!mcfg || !out || len < 44u) {
+        return BM_ERR_ARG;
+    }
+    bm_memset(out, 0, sizeof(*out));
+
+    if (bm_memcmp(mcfg, "MCFG", 4u) != 0) {
+        return BM_ERR_ARG;
+    }
+    const uint32_t tbl_len = bm_read_le32(mcfg + 4u);
+    if (tbl_len < 44u || tbl_len > len || ((tbl_len - 44u) % 16u) != 0u) {
+        return BM_ERR_TRUNCATED;
+    }
+    if (acpi_sum(mcfg, tbl_len) != 0u) {
+        return BM_ERR_ARG;
+    }
+
+    const size_t n_alloc = ((size_t)tbl_len - 44u) / 16u;
+    for (size_t i = 0; i < n_alloc && out->n_entries < BM_MAX_MCFG_ENTRIES; ++i) {
+        const uint8_t * ep = mcfg + 44u + i * 16u;
+        const uint64_t base = read_le64(ep + 0u);
+        uint16_t seg = 0u;
+        bm_memcpy(&seg, ep + 8u, sizeof(seg));
+        const uint8_t start_bus = ep[10];
+        const uint8_t end_bus = ep[11];
+
+        if (base == 0ull || (base & 0xFFFFFull) != 0ull || start_bus > end_bus) {
+            return BM_ERR_PCI;
+        }
+        const uint64_t n_buses = (uint64_t)(end_bus - start_bus) + 1ull;
+        uint64_t span = 0ull, end_addr = 0ull;
+        if (!bm_checked_mul_u64(n_buses, 1ull << 20, &span) ||
+            !bm_checked_add_u64(base, span, &end_addr)) {
+            return BM_ERR_PCI;
+        }
+        struct bm_mcfg_entry * dst = &out->entries[out->n_entries++];
+        dst->base_addr = base;
+        dst->segment = seg;
+        dst->start_bus = start_bus;
+        dst->end_bus = end_bus;
+        dst->reserved = 0u;
+    }
+
+    if (out->n_entries == 0u) {
+        return BM_ERR_PCI;
+    }
+    out->mcfg_found = 1u;
+    return BM_OK;
+}
+
+static int scan_sdt_for_mcfg(uint64_t sdt_phys, int is_xsdt, struct bm_mcfg_info * out) {
+    if (sdt_phys == 0ull) {
+        return BM_ERR_PCI;
+    }
+    const uint8_t * sdt = (const uint8_t *)(uintptr_t)sdt_phys;
+    const char * sig = is_xsdt ? "XSDT" : "RSDT";
+    if (bm_memcmp(sdt, sig, 4u) != 0) {
+        return BM_ERR_PCI;
+    }
+    const uint32_t len = bm_read_le32(sdt + 4u);
+    if (len < 36u || len > 65536u || acpi_sum(sdt, len) != 0u) {
+        return BM_ERR_PCI;
+    }
+
+    const size_t entry_sz = is_xsdt ? 8u : 4u;
+    const size_t n_entries = ((size_t)len - 36u) / entry_sz;
+    for (size_t i = 0; i < n_entries; ++i) {
+        const uint8_t * ep = sdt + 36u + i * entry_sz;
+        const uint64_t tbl_phys = is_xsdt ? read_le64(ep) : (uint64_t)bm_read_le32(ep);
+        if (tbl_phys == 0ull) {
+            continue;
+        }
+        const uint8_t * tbl = (const uint8_t *)(uintptr_t)tbl_phys;
+        if (bm_memcmp(tbl, "MCFG", 4u) == 0) {
+            const uint32_t mcfg_len = bm_read_le32(tbl + 4u);
+            if (mcfg_len >= 44u && mcfg_len <= 65536u) {
+                return bm_acpi_parse_mcfg(tbl, mcfg_len, out);
+            }
+        }
+    }
+    return BM_ERR_PCI;
+}
+
+int bm_acpi_discover_mcfg(uint64_t rsdp_phys, struct bm_mcfg_info * out) {
+    if (!out) {
+        return BM_ERR_ARG;
+    }
+    bm_memset(out, 0, sizeof(*out));
+    if (rsdp_phys == 0ull) {
+        return BM_ERR_PCI;
+    }
+    const uint8_t * rsdp = (const uint8_t *)(uintptr_t)rsdp_phys;
+    if (bm_memcmp(rsdp, "RSD PTR ", 8u) != 0 || acpi_sum(rsdp, 20u) != 0u) {
+        return BM_ERR_PCI;
+    }
+    const uint8_t rev = rsdp[15];
+    if (rev >= 2u) {
+        const uint32_t full_len = bm_read_le32(rsdp + 20u);
+        if (full_len >= 36u && full_len <= 256u && acpi_sum(rsdp, full_len) == 0u) {
+            const uint64_t xsdt_phys = read_le64(rsdp + 24u);
+            if (xsdt_phys != 0ull && scan_sdt_for_mcfg(xsdt_phys, 1, out) == BM_OK) {
+                return BM_OK;
+            }
+        }
+    }
+    const uint64_t rsdt_phys = (uint64_t)bm_read_le32(rsdp + 16u);
+    if (rsdt_phys != 0ull && scan_sdt_for_mcfg(rsdt_phys, 0, out) == BM_OK) {
+        return BM_OK;
+    }
+    bm_memset(out, 0, sizeof(*out));
+    return BM_ERR_PCI;
+}

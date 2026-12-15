@@ -44,6 +44,64 @@ class TestBaremetalCli(unittest.TestCase):
                 bm_cli._inspect_pe32plus(Path("/tmp/BOOTAA64.EFI"), arch="aarch64", ci_mode=False)
             self.assertIn("llvm-objdump", str(cm.exception))
 
+    def test_inspect_pe32plus_arm64_psci_audit(self) -> None:
+        fake_readobj_out = (
+            "Format: COFF-ARM64\n"
+            "Subsystem: IMAGE_SUBSYSTEM_EFI_APPLICATION (0xA)\n"
+            "  Section {\n"
+            "    Name: .text\n"
+            "    IMAGE_SCN_MEM_EXECUTE\n"
+            "  }\n"
+            "DIR64\n"
+        )
+        valid_disasm = (
+            "14000c00c: d2800060  mov x0, #0x3\n"
+            "14000c010: f2b88000  movk x0, #0xc400, lsl #16\n"
+            "14000c014: d4000002  hvc #0\n"
+            "14000c028: d2800060  mov x0, #0x3\n"
+            "14000c02c: f2b88000  movk x0, #0xc400, lsl #16\n"
+            "14000c030: d4000003  smc #0\n"
+        )
+        bad_system_off = (
+            "14000f8c4: 52800100  mov w0, #0x8\n"
+            "14000f8c8: 72b08000  movk w0, #0x8400, lsl #16\n"
+            "14000f8cc: d4000002  hvc #0\n"
+        )
+        bad_stray_hvc = "14000c100: d4000002  hvc #0\n"
+
+        def make_run(disasm: str):
+            def _fake(cmd: list[str], **_kw):
+                if "--file-headers" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, fake_readobj_out, "")
+                return subprocess.CompletedProcess(cmd, 0, disasm, "")
+            return _fake
+
+        with mock.patch.object(bm_cli.shutil, "which", return_value="/usr/bin/tool"):
+            with mock.patch.object(bm_cli, "_run_checked", side_effect=make_run(valid_disasm)):
+                res = bm_cli._inspect_pe32plus(Path("/tmp/BOOTAA64.EFI"), arch="aarch64", ci_mode=False)
+                self.assertTrue(res["pe_ok"])
+
+            with mock.patch.object(bm_cli, "_run_checked", side_effect=make_run(bad_system_off)):
+                with self.assertRaises(SystemExit):
+                    bm_cli._inspect_pe32plus(Path("/tmp/BOOTAA64.EFI"), arch="aarch64", ci_mode=False)
+
+            with mock.patch.object(bm_cli, "_run_checked", side_effect=make_run(bad_stray_hvc)):
+                with self.assertRaises(SystemExit):
+                    bm_cli._inspect_pe32plus(Path("/tmp/BOOTAA64.EFI"), arch="aarch64", ci_mode=False)
+
+    def test_steamdeck_target_rejects_aarch64(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad = subprocess.run(
+                [
+                    sys.executable, str(_SANDRUNE_CLI), "baremetal", "build",
+                    "--target", "steamdeck", "--arch", "aarch64", "--out", td,
+                ],
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("x86_64", bad.stderr + bad.stdout)
+
     def test_existing_cli_help_preserved(self) -> None:
         res = subprocess.run([sys.executable, str(_SANDRUNE_CLI), "--help"], text=True, capture_output=True)
         self.assertEqual(res.returncode, 0)

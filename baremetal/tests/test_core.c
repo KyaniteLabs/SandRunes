@@ -1,6 +1,7 @@
 #include "bm.h"
 #include "efi.h"
 #include "model.h"
+#include "../gpu/gpu.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -418,6 +419,276 @@ static int test_acpi_madt_parser(void) {
         fprintf(stderr, "FAIL: zero-length MADT entry accepted\n");
         return 0;
     }
+    return 1;
+}
+
+static void wr_be32(uint8_t * p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0xFFu);
+    p[1] = (uint8_t)((v >> 16) & 0xFFu);
+    p[2] = (uint8_t)((v >> 8) & 0xFFu);
+    p[3] = (uint8_t)(v & 0xFFu);
+}
+
+static int test_acpi_mcfg_and_pci_bars(void) {
+    /* Valid MCFG with 1 segment at 0xB0000000 buses 0..255 */
+    uint8_t mcfg[60];
+    memset(mcfg, 0, sizeof(mcfg));
+    memcpy(mcfg + 0, "MCFG", 4);
+    uint32_t mlen = 60u;
+    memcpy(mcfg + 4, &mlen, 4);
+    uint64_t ecam = 0xB0000000ull;
+    uint16_t seg = 0u;
+    memcpy(mcfg + 44, &ecam, 8);
+    memcpy(mcfg + 52, &seg, 2);
+    mcfg[54] = 0u;   /* start_bus */
+    mcfg[55] = 255u; /* end_bus */
+    fix_acpi_checksum(mcfg, mlen);
+
+    struct bm_mcfg_info info;
+    if (bm_acpi_parse_mcfg(mcfg, mlen, &info) != BM_OK ||
+        !info.mcfg_found || info.n_entries != 1u ||
+        info.entries[0].base_addr != ecam ||
+        info.entries[0].start_bus != 0u || info.entries[0].end_bus != 255u) {
+        fprintf(stderr, "FAIL: valid MCFG parse\n");
+        return 0;
+    }
+
+    /* Negative: bad checksum, unaligned ECAM, inverted bus range, truncated */
+    mcfg[9] ^= 0xFFu;
+    if (bm_acpi_parse_mcfg(mcfg, mlen, &info) == BM_OK) return 0;
+    fix_acpi_checksum(mcfg, mlen);
+
+    uint64_t bad_ecam = 0xB0001000ull;
+    memcpy(mcfg + 44, &bad_ecam, 8);
+    fix_acpi_checksum(mcfg, mlen);
+    if (bm_acpi_parse_mcfg(mcfg, mlen, &info) == BM_OK) return 0;
+    memcpy(mcfg + 44, &ecam, 8);
+
+    mcfg[54] = 10u; mcfg[55] = 5u;
+    fix_acpi_checksum(mcfg, mlen);
+    if (bm_acpi_parse_mcfg(mcfg, mlen, &info) == BM_OK) return 0;
+    if (bm_acpi_parse_mcfg(mcfg, 50u, &info) == BM_OK) return 0;
+
+    /* 64-bit MMIO BAR above 4 GiB (256 MiB prefetchable, e.g., Van Gogh VRAM) */
+    struct bm_pci_bar bar;
+    if (bm_pci_decode_bar(0x0000000Cu, 0x00000001u, 0xF000000Cu, 0xFFFFFFFFu, &bar) != BM_OK ||
+        !bar.valid || !bar.is_64bit || !bar.prefetchable || bar.is_io ||
+        bar.base != 0x0000000100000000ull || bar.size != (256ull * 1024ull * 1024ull)) {
+        fprintf(stderr, "FAIL: 64-bit BAR decode base=0x%llx size=0x%llx\n",
+                (unsigned long long)bar.base, (unsigned long long)bar.size);
+        return 0;
+    }
+
+    /* 32-bit MMIO BAR (512 KiB register aperture, non-prefetchable) */
+    if (bm_pci_decode_bar(0xFE400000u, 0u, 0xFFF80000u, 0u, &bar) != BM_OK ||
+        !bar.valid || bar.is_64bit || bar.is_io || bar.prefetchable ||
+        bar.base != 0xFE400000ull || bar.size != (512ull * 1024ull)) {
+        fprintf(stderr, "FAIL: 32-bit MMIO BAR decode\n");
+        return 0;
+    }
+
+    /* I/O BAR (256 B) */
+    if (bm_pci_decode_bar(0x0000C001u, 0u, 0xFFFFFF01u, 0u, &bar) != BM_OK ||
+        !bar.valid || !bar.is_io || bar.base != 0xC000ull || bar.size != 256ull) {
+        fprintf(stderr, "FAIL: IO BAR decode\n");
+        return 0;
+    }
+
+    /* Invalid mask rejected */
+    if (bm_pci_decode_bar(0xFE400000u, 0u, 0xFFFFFFFFu, 0u, &bar) == BM_OK) return 0;
+
+    /* GPU classifier checks */
+    if (bm_pci_classify_gpu(0x1002u, 0x163Fu, 0x03u, 0x00u) != BM_GPU_AMD_VANGOGH) return 0;
+    if (bm_pci_classify_gpu(0x1002u, 0x73FFu, 0x03u, 0x00u) != BM_GPU_AMD_RDNA) return 0;
+    if (bm_pci_classify_gpu(0x10DEu, 0x1F08u, 0x03u, 0x00u) != BM_GPU_NVIDIA) return 0;
+    if (bm_pci_classify_gpu(0x1234u, 0x1111u, 0x03u, 0x00u) != BM_GPU_NONE) return 0;
+    if (bm_pci_classify_gpu(0x1002u, 0x163Fu, 0x04u, 0x03u) != BM_GPU_NONE) return 0;
+    return 1;
+}
+
+static int test_gpu_ring_and_fw_verify(void) {
+    /* Ring wraparound and monotonic fence semantics */
+    volatile uint32_t rbuf[8];
+    volatile uint64_t fence_mem = 0ull;
+    bm_gpu_ring_t ring;
+    if (bm_gpu_ring_init(&ring, rbuf, 6u, &fence_mem) == BM_OK) {
+        fprintf(stderr, "FAIL: non-power-of-2 ring capacity accepted\n");
+        return 0;
+    }
+    if (bm_gpu_ring_init(&ring, rbuf, 8u, &fence_mem) != BM_OK) return 0;
+
+    /* Fill to capacity, verify full rejection, drain, wrap around 4x */
+    for (uint32_t cyc = 0u; cyc < 4u; ++cyc) {
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            if (bm_gpu_ring_push(&ring, cyc * 100u + i) != BM_OK) return 0;
+        }
+        if (bm_gpu_ring_space(&ring) != 0u || bm_gpu_ring_push(&ring, 0xDEADu) != BM_ERR_OOM) return 0;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            uint32_t got = 0u;
+            if (bm_gpu_ring_pop(&ring, &got) != BM_OK || got != cyc * 100u + i) return 0;
+        }
+        uint32_t dummy = 0u;
+        if (bm_gpu_ring_pending(&ring) != 0u || bm_gpu_ring_pop(&ring, &dummy) != BM_ERR_IO) return 0;
+    }
+
+    uint64_t f1 = 0ull, f2 = 0ull;
+    if (bm_gpu_ring_submit_fence(&ring, &f1) != BM_OK || f1 != 1ull) return 0;
+    if (bm_gpu_ring_submit_fence(&ring, &f2) != BM_OK || f2 != 2ull) return 0;
+    if (bm_gpu_ring_poll_fence(&ring, f1) != 0) return 0;
+    bm_gpu_ring_signal_fence(&ring, 1ull);
+    if (bm_gpu_ring_poll_fence(&ring, f1) != 1 || bm_gpu_ring_poll_fence(&ring, f2) != 0) return 0;
+    bm_gpu_ring_signal_fence(&ring, 2ull);
+    if (bm_gpu_ring_poll_fence(&ring, f2) != 1) return 0;
+
+    /* SHA-256 verified GPU firmware loader & tamper rejection */
+    uint8_t fw[BM_GPU_FW_HDR_SIZE + 64u];
+    memset(fw, 0, sizeof(fw));
+    for (size_t i = 0; i < 64u; ++i) fw[BM_GPU_FW_HDR_SIZE + i] = (uint8_t)(i * 7u + 3u);
+    uint32_t magic = BM_GPU_FW_MAGIC;
+    uint32_t ver = BM_GPU_FW_VERSION;
+    uint16_t ven = BM_PCI_VENDOR_AMD;
+    uint16_t dev = BM_PCI_DEV_VANGOGH;
+    uint32_t psz = 64u;
+    memcpy(fw + 0, &magic, 4);
+    memcpy(fw + 4, &ver, 4);
+    memcpy(fw + 8, &ven, 2);
+    memcpy(fw + 10, &dev, 2);
+    memcpy(fw + 12, &psz, 4);
+    bm_sha256(fw + BM_GPU_FW_HDR_SIZE, psz, fw + 16);
+
+    uint8_t whole_sha[32];
+    bm_sha256(fw, sizeof(fw), whole_sha);
+
+    struct bm_gpu_fw_header hdr;
+    const uint8_t * payload = NULL;
+    if (bm_gpu_fw_verify(fw, sizeof(fw), ven, dev, whole_sha, &hdr, &payload) != BM_OK ||
+        hdr.payload_size != 64u || payload != fw + BM_GPU_FW_HDR_SIZE) {
+        fprintf(stderr, "FAIL: valid GPU firmware rejected\n");
+        return 0;
+    }
+    /* Wrong vendor rejected */
+    if (bm_gpu_fw_verify(fw, sizeof(fw), BM_PCI_VENDOR_NVIDIA, 0u, whole_sha, &hdr, &payload) != BM_ERR_GPU) return 0;
+    /* Tampered payload rejected */
+    fw[BM_GPU_FW_HDR_SIZE + 10] ^= 0x01u;
+    if (bm_gpu_fw_verify(fw, sizeof(fw), ven, dev, NULL, &hdr, &payload) != BM_ERR_HASH) return 0;
+    fw[BM_GPU_FW_HDR_SIZE + 10] ^= 0x01u;
+    /* Truncated rejected */
+    if (bm_gpu_fw_verify(fw, sizeof(fw) - 1u, ven, dev, NULL, &hdr, &payload) != BM_ERR_TRUNCATED) return 0;
+    return 1;
+}
+
+static int test_arm64_madt_gicc_spcr_fdt(void) {
+    /* 1. ACPI MADT GICC (type 11, 80 bytes per entry): 4 enabled + 1 dup + 1 disabled */
+    uint8_t madt[44u + 6u * 80u];
+    memset(madt, 0, sizeof(madt));
+    memcpy(madt + 0, "APIC", 4);
+    uint32_t mlen = (uint32_t)sizeof(madt);
+    memcpy(madt + 4, &mlen, 4);
+    const uint64_t gicc_mpidrs[6] = { 0ull, 1ull, 1ull, 2ull, 3ull, 4ull };
+    const uint32_t gicc_flags[6]  = { 1u,   1u,   1u,   8u,   1u,   0u   };
+    for (int i = 0; i < 6; ++i) {
+        uint8_t * e = madt + 44u + (size_t)i * 80u;
+        e[0] = 11u;
+        e[1] = 80u;
+        memcpy(e + 12, &gicc_flags[i], 4);
+        memcpy(e + 68, &gicc_mpidrs[i], 8);
+    }
+    fix_acpi_checksum(madt, mlen);
+
+    uint64_t out_mpidrs[BM_MAX_CPUS];
+    uint32_t n_cpus = 0u;
+    if (bm_acpi_parse_madt_gicc(madt, mlen, out_mpidrs, &n_cpus) != BM_OK ||
+        n_cpus != 4u || out_mpidrs[0] != 0ull || out_mpidrs[1] != 1ull ||
+        out_mpidrs[2] != 2ull || out_mpidrs[3] != 3ull) {
+        fprintf(stderr, "FAIL: ARM64 MADT GICC parse n_cpus=%u\n", n_cpus);
+        return 0;
+    }
+    madt[9] ^= 0xFFu;
+    if (bm_acpi_parse_madt_gicc(madt, mlen, out_mpidrs, &n_cpus) == BM_OK) return 0;
+
+    /* 2. ACPI SPCR (PL011 at 0x09040000) */
+    uint8_t spcr[80];
+    memset(spcr, 0, sizeof(spcr));
+    memcpy(spcr + 0, "SPCR", 4);
+    uint32_t slen = 80u;
+    memcpy(spcr + 4, &slen, 4);
+    spcr[36] = 0x03u; /* PL011 */
+    spcr[40] = 0x00u; /* System Memory */
+    uint64_t uart_addr = 0x09040000ull;
+    memcpy(spcr + 44, &uart_addr, 8);
+    fix_acpi_checksum(spcr, slen);
+
+    uint64_t parsed_uart = 0ull;
+    if (bm_acpi_parse_spcr(spcr, slen, &parsed_uart) != BM_OK || parsed_uart != uart_addr) {
+        fprintf(stderr, "FAIL: ARM64 SPCR valid parse\n");
+        return 0;
+    }
+    spcr[36] = 0x00u; /* 16550 non-PL011 rejected */
+    fix_acpi_checksum(spcr, slen);
+    if (bm_acpi_parse_spcr(spcr, slen, &parsed_uart) == BM_OK) return 0;
+
+    /* 3. Synthetic FDT with /cpus (2 cores), /psci (method="smc"), and /pl011@9020000 */
+    uint8_t fdt[1024];
+    memset(fdt, 0, sizeof(fdt));
+    static const char strs[] = "#address-cells\0device_type\0reg\0compatible\0method\0";
+    /* String offsets: #address-cells=0, device_type=15, reg=27, compatible=31, method=42 */
+    const uint32_t off_struct = 40u;
+    uint8_t * s = fdt + off_struct;
+    size_t p = 0u;
+    /* Root node "" */
+    wr_be32(s + p, 1u); p += 4; p += 4; /* FDT_BEGIN_NODE "" + pad */
+    wr_be32(s + p, 3u); wr_be32(s + p + 4, 4u); wr_be32(s + p + 8, 0u); wr_be32(s + p + 12, 2u); p += 16; /* #address-cells = 2 */
+    /* /cpus */
+    wr_be32(s + p, 1u); p += 4; memcpy(s + p, "cpus", 5); p += 8;
+    wr_be32(s + p, 3u); wr_be32(s + p + 4, 4u); wr_be32(s + p + 8, 0u); wr_be32(s + p + 12, 1u); p += 16; /* #address-cells = 1 */
+    /* cpu@0 */
+    wr_be32(s + p, 1u); p += 4; memcpy(s + p, "cpu@0", 6); p += 8;
+    wr_be32(s + p, 3u); wr_be32(s + p + 4, 4u); wr_be32(s + p + 8, 15u); memcpy(s + p + 12, "cpu", 4); p += 16;
+    wr_be32(s + p, 3u); wr_be32(s + p + 4, 4u); wr_be32(s + p + 8, 27u); wr_be32(s + p + 12, 0u); p += 16;
+    wr_be32(s + p, 2u); p += 4;
+    /* cpu@1 */
+    wr_be32(s + p, 1u); p += 4; memcpy(s + p, "cpu@1", 6); p += 8;
+    wr_be32(s + p, 3u); wr_be32(s + p + 4, 4u); wr_be32(s + p + 8, 15u); memcpy(s + p + 12, "cpu", 4); p += 16;
+    wr_be32(s + p, 3u); wr_be32(s + p + 4, 4u); wr_be32(s + p + 8, 27u); wr_be32(s + p + 12, 1u); p += 16;
+    wr_be32(s + p, 2u); p += 4;
+    /* end /cpus */
+    wr_be32(s + p, 2u); p += 4;
+    /* /psci */
+    wr_be32(s + p, 1u); p += 4; memcpy(s + p, "psci", 5); p += 8;
+    wr_be32(s + p, 3u); wr_be32(s + p + 4, 4u); wr_be32(s + p + 8, 42u); memcpy(s + p + 12, "smc", 4); p += 16;
+    wr_be32(s + p, 2u); p += 4;
+    /* /pl011@9020000 */
+    wr_be32(s + p, 1u); p += 4; memcpy(s + p, "pl011@9020000", 14); p += 16;
+    wr_be32(s + p, 3u); wr_be32(s + p + 4, 10u); wr_be32(s + p + 8, 31u); memcpy(s + p + 12, "arm,pl011", 10); p += 24;
+    wr_be32(s + p, 3u); wr_be32(s + p + 4, 8u); wr_be32(s + p + 8, 27u); wr_be32(s + p + 12, 0u); wr_be32(s + p + 16, 0x09020000u); p += 20;
+    wr_be32(s + p, 2u); p += 4;
+    /* end root + FDT_END */
+    wr_be32(s + p, 2u); p += 4;
+    wr_be32(s + p, 9u); p += 4;
+
+    const uint32_t size_struct = (uint32_t)p;
+    const uint32_t off_strings = off_struct + size_struct;
+    const uint32_t size_strings = (uint32_t)sizeof(strs);
+    const uint32_t total = off_strings + size_strings;
+    memcpy(fdt + off_strings, strs, size_strings);
+
+    wr_be32(fdt + 0, 0xD00DFEEDu);
+    wr_be32(fdt + 4, total);
+    wr_be32(fdt + 8, off_struct);
+    wr_be32(fdt + 12, off_strings);
+    wr_be32(fdt + 32, size_strings);
+    wr_be32(fdt + 36, size_struct);
+
+    struct bm_arm64_topo topo;
+    if (bm_fdt_parse_topology(fdt, total, &topo) != BM_OK ||
+        topo.n_cpus != 2u || topo.mpidrs[0] != 0ull || topo.mpidrs[1] != 1ull ||
+        topo.uart_phys != 0x09020000ull || topo.uart_src != BM_UART_SRC_FDT ||
+        topo.psci_conduit != BM_PSCI_CONDUIT_SMC) {
+        fprintf(stderr, "FAIL: ARM64 FDT parse n=%u uart=0x%llx psci=%u\n",
+                topo.n_cpus, (unsigned long long)topo.uart_phys, topo.psci_conduit);
+        return 0;
+    }
+    if (bm_fdt_parse_topology(fdt, total - 8u, &topo) == BM_OK) return 0;
     return 1;
 }
 
@@ -1113,6 +1384,9 @@ int main(int argc, char ** argv) {
     if (!test_q8_tie_breaking()) return 1;
     if (!test_smp_partition()) return 1;
     if (!test_acpi_madt_parser()) return 1;
+    if (!test_acpi_mcfg_and_pci_bars()) return 1;
+    if (!test_gpu_ring_and_fw_verify()) return 1;
+    if (!test_arm64_madt_gicc_spcr_fdt()) return 1;
     if (!test_scratch_width_2048()) return 1;
     if (!test_run_unaligned_vocab()) return 1;
     if (!test_console_clip_and_sentinel()) return 1;
@@ -1134,6 +1408,11 @@ int main(int argc, char ** argv) {
 EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) { (void)image; (void)b; return EFI_SUCCESS; }
 EFI_STATUS bm_capture_gop(struct bm_boot * b) { (void)b; return EFI_SUCCESS; }
 int bm_paging_build_and_verify(struct bm_boot * b) { (void)b; return BM_OK; }
+int bm_paging_map_mmio_uc(struct bm_boot * b, uint64_t phys, uint64_t size) { (void)b; (void)phys; (void)size; return BM_OK; }
+int bm_pci_scan_ecam(const struct bm_boot * b, struct bm_pci_scan_result * out) { (void)b; if (out) memset(out, 0, sizeof(*out)); return BM_OK; }
+int bm_pci_enable_mmio_busmaster(const struct bm_boot * b, const struct bm_pci_device * dev) { (void)b; (void)dev; return BM_OK; }
+void bm_uart_set_base(uint64_t phys_base) { (void)phys_base; }
+uint64_t bm_uart_get_base(void) { return 0x3F8ull; }
 uint32_t bm_cpu_init_simd(void) { return BM_CPU_SSE2; }
 int bm_cpu_init_pat(uint64_t * out_pat) { if (out_pat) *out_pat = 0x0007040100070406ull; return BM_OK; }
 void bm_setup_sys_tables(struct bm_boot * b) { (void)b; }

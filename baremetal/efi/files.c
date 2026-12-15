@@ -100,6 +100,7 @@ EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) {
 
     static const uint16_t path_model[] = { '\\','M','O','D','E','L','.','G','G','U','F', 0 };
     static const uint16_t path_run[]   = { '\\','R','U','N','.','B','I','N', 0 };
+    static const uint16_t path_fw[]    = { '\\','S','A','N','D','R','U','N','E','\\','F','W','\\','G','P','U','.','B','I','N', 0 };
 
     st = read_esp_file(root, path_model, &b->model_phys, &b->model_size);
     if (st != EFI_SUCCESS) {
@@ -109,11 +110,18 @@ EFI_STATUS bm_read_inputs(EFI_HANDLE image, struct bm_boot * b) {
     }
 
     st = read_esp_file(root, path_run, &b->run_phys, &b->run_size);
-    root->Close(root);
     if (st != EFI_SUCCESS) {
+        root->Close(root);
         bm_uart_puts("BM1 ERROR stage=read_run code=BM_ERR_IO\n");
         return st;
     }
+
+    /* Optional GPU firmware blob (ESP:\SANDRUNE\FW\GPU.BIN); missing blob falls back to SMP CPU */
+    if (read_esp_file(root, path_fw, &b->gpu_fw_phys, &b->gpu_fw_size) == EFI_SUCCESS) {
+        bm_sha256((const uint8_t *)(uintptr_t)b->gpu_fw_phys, (size_t)b->gpu_fw_size, b->gpu_fw_sha256);
+        b->gpu_fw_present = 1u;
+    }
+    root->Close(root);
 
     /* Validate GGUF, RUN.BIN, and exact combined arena plan BEFORE ExitBootServices */
     bm_sha256((const uint8_t *)(uintptr_t)b->model_phys, (size_t)b->model_size, b->model_sha256);

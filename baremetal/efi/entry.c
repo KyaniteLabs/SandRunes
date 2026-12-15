@@ -11,7 +11,6 @@ static const EFI_GUID GUID_LOADED_IMAGE = {
     0x5B1B31A1u, 0x9562u, 0x11d2u, {0x8Eu, 0x3Fu, 0x00u, 0xA0u, 0xC9u, 0x69u, 0x72u, 0x3Bu}
 };
 
-#if defined(__x86_64__) || defined(_M_X64)
 static const EFI_GUID GUID_ACPI_20 = {
     0x8868e871u, 0xe4f1u, 0x11d3u, {0xbcu, 0x22u, 0x00u, 0x80u, 0xc7u, 0x3cu, 0x88u, 0x81u}
 };
@@ -19,6 +18,26 @@ static const EFI_GUID GUID_ACPI_20 = {
 static const EFI_GUID GUID_ACPI_10 = {
     0xeb9d2d30u, 0x2d88u, 0x11d3u, {0x9au, 0x16u, 0x00u, 0x90u, 0x27u, 0x3fu, 0xc1u, 0x4du}
 };
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+static const EFI_GUID GUID_FDT = {
+    0xb1b621d5u, 0xf19cu, 0x41a5u, {0x83u, 0x0bu, 0xd9u, 0x15u, 0x2cu, 0x69u, 0xaau, 0xe0u}
+};
+
+static uint64_t find_fdt_table(const EFI_SYSTEM_TABLE * st) {
+    if (!st || !st->ConfigurationTable || st->NumberOfTableEntries == 0u) {
+        return 0ull;
+    }
+    const EFI_CONFIGURATION_TABLE * tbl = (const EFI_CONFIGURATION_TABLE *)st->ConfigurationTable;
+    const uintptr_t n = (st->NumberOfTableEntries > 4096u) ? 4096u : st->NumberOfTableEntries;
+    for (uintptr_t i = 0; i < n; ++i) {
+        if (bm_memcmp(&tbl[i].VendorGuid, &GUID_FDT, sizeof(EFI_GUID)) == 0 && tbl[i].VendorTable) {
+            return (uint64_t)(uintptr_t)tbl[i].VendorTable;
+        }
+    }
+    return 0ull;
+}
+#endif
 
 static uint64_t find_acpi_rsdp(const EFI_SYSTEM_TABLE * st) {
     if (!st || !st->ConfigurationTable || st->NumberOfTableEntries == 0u) {
@@ -37,7 +56,6 @@ static uint64_t find_acpi_rsdp(const EFI_SYSTEM_TABLE * st) {
     }
     return rsdp1;
 }
-#endif
 
 /* Referenced relocated pointer in boot descriptor */
 static const uint32_t g_reloc_sentinel = 0x5352424Du;
@@ -223,6 +241,16 @@ static void ci_fail_pre_ebs(const char * stage, int err) {
 
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE * st) {
     g_st = st;
+    bm_memset(&g_boot, 0, sizeof(g_boot));
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (st) {
+        g_boot.rsdp_phys = find_acpi_rsdp(st);
+        g_boot.fdt_phys = find_fdt_table(st);
+        (void)bm_arm64_discover_topology(g_boot.rsdp_phys, g_boot.fdt_phys, &g_boot.arm64);
+        bm_uart_set_base(g_boot.arm64.uart_phys);
+    }
+#endif
     bm_uart_init();
 
     if (!st || !st->BootServices) {
@@ -230,7 +258,6 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE * st) {
         return EFI_INVALID_PARAMETER;
     }
 
-    bm_memset(&g_boot, 0, sizeof(g_boot));
     g_boot.magic = BM_BOOT_MAGIC;
     g_boot.version = BM_BOOT_VERSION;
     g_boot.reloc_self = g_reloc_ptr;
@@ -238,6 +265,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE * st) {
     g_boot.ci_mode = 1u;
 #else
     g_boot.ci_mode = 0u;
+#endif
+#ifdef BM_TARGET_STEAMDECK
+    g_boot.target_steamdeck = 1u;
+#else
+    g_boot.target_steamdeck = 0u;
 #endif
 
     EFI_LOADED_IMAGE_PROTOCOL * li = NULL;
@@ -307,6 +339,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE * st) {
 
 #if defined(__x86_64__) || defined(_M_X64)
     g_boot.rsdp_phys = find_acpi_rsdp(st);
+    (void)bm_acpi_discover_mcfg(g_boot.rsdp_phys, &g_boot.mcfg);
     if (bm_acpi_discover_madt(g_boot.rsdp_phys, &g_boot.madt) == BM_OK &&
         g_boot.madt.n_cpus > 1u &&
         pt_phys < 0x100000000ull) {
@@ -342,6 +375,34 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE * st) {
                 g_boot.n_ap_mem = allocated;
                 g_boot.smp_enabled = 1u;
             }
+        }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (g_boot.arm64.n_cpus > 1u) {
+        uint32_t want_aps = g_boot.arm64.n_cpus - 1u;
+        if (want_aps > BM_MAX_CPUS - 1u) {
+            want_aps = BM_MAX_CPUS - 1u;
+        }
+        const uintptr_t ap_stack_pages = 4u; /* 16 KiB per AP */
+        uint32_t allocated = 0u;
+        for (uint32_t a = 0; a < want_aps; ++a) {
+            uint64_t ap_stk = 0ull;
+            if (alloc_loader_pages(1u + ap_stack_pages, &ap_stk) != EFI_SUCCESS) {
+                break;
+            }
+            struct bm_ap_mem * am = &g_boot.ap_mem[allocated];
+            am->stack_guard_phys = ap_stk;
+            am->stack_base_phys  = ap_stk + BM_PAGE_SIZE;
+            am->stack_top        = am->stack_base_phys + ap_stack_pages * BM_PAGE_SIZE;
+            am->ist_guard_phys   = ap_stk; /* Guard page checked uniformly */
+            am->ist_base_phys    = am->stack_base_phys;
+            am->ist_top          = am->stack_top;
+            am->sys_tables_phys  = 0ull;
+            ++allocated;
+        }
+        if (allocated > 0u) {
+            g_boot.n_ap_mem = allocated;
+            g_boot.smp_enabled = 1u;
         }
     }
 #endif

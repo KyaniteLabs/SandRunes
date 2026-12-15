@@ -9,12 +9,16 @@ on:
     paths:
       - "baremetal/**"
       - "tools/sandrune/sandrune"
+      - "tools/sandrune/evolve/baremetal_cpu_eval.py"
+      - "tools/sandrune/evolve/test_baremetal_cpu_eval.py"
       - ".github/workflows/sandrune-baremetal.yml"
   pull_request:
     branches: [main]
     paths:
       - "baremetal/**"
       - "tools/sandrune/sandrune"
+      - "tools/sandrune/evolve/baremetal_cpu_eval.py"
+      - "tools/sandrune/evolve/test_baremetal_cpu_eval.py"
       - ".github/workflows/sandrune-baremetal.yml"
 
 jobs:
@@ -29,9 +33,11 @@ jobs:
 
       - name: Run bare-metal Python unit & CLI tests
         run: |
-          python3 -m py_compile baremetal/cli.py baremetal/host/image.py baremetal/host/compare.py baremetal/host/run_qemu.py
+          python3 -m py_compile baremetal/cli.py baremetal/host/image.py baremetal/host/compare.py baremetal/host/run_qemu.py tools/sandrune/evolve/baremetal_cpu_eval.py
           python3 -m unittest discover -s baremetal/tests -p "test_*.py" -v
           python3 -O -m unittest discover -s baremetal/tests -p "test_*.py" -v
+          python3 -m unittest tools/sandrune/evolve/test_baremetal_cpu_eval.py -v
+          python3 -O -m unittest tools/sandrune/evolve/test_baremetal_cpu_eval.py -v
           python3 tools/sandrune/preflight_check.py --skip-formal
 
   uefi-qemu-parity:
@@ -50,11 +56,12 @@ jobs:
             qemu-system-x86 ovmf mtools dosfstools gdisk
           sha256sum /usr/share/OVMF/*.fd
 
-      - name: Doctor & PE32+ build check (x86_64)
+      - name: Doctor & PE32+ build check (x86_64 generic + steamdeck)
         run: |
           python3 tools/sandrune/sandrune baremetal doctor --arch x86_64
-          mkdir -p /tmp/bm-build
+          mkdir -p /tmp/bm-build /tmp/bm-build-steamdeck
           python3 tools/sandrune/sandrune baremetal build --arch x86_64 --out /tmp/bm-build
+          python3 tools/sandrune/sandrune baremetal build --target steamdeck --out /tmp/bm-build-steamdeck
 
       - name: Run unit tests including GPT/FAT32 ESP check
         run: python3 -m unittest discover -s baremetal/tests -p "test_*.py" -v
