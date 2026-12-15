@@ -1511,5 +1511,87 @@ void reject_conflicting_v3_kv_overrides(const std::vector<std::string> & overrid
     }
 }
 
+void guard_pre_arch_selection(
+    const char *                     env_minicpm5_adapter,
+    const char *                     env_lfm2_adapter,
+    const char *                     env_pass_spec,
+    const std::string &              resolved_arch_name,
+    const std::vector<std::string> & override_keys) {
+
+    const bool has_mcpm5_env = (env_minicpm5_adapter != nullptr && env_minicpm5_adapter[0] != '\0');
+    const bool has_lfm2_env  = (env_lfm2_adapter != nullptr && env_lfm2_adapter[0] != '\0');
+
+    bool has_pass_spec = false;
+    if (env_pass_spec != nullptr) {
+        for (const char * p = env_pass_spec; *p != '\0'; ++p) {
+            if (!std::isspace(static_cast<unsigned char>(*p))) {
+                has_pass_spec = true;
+                break;
+            }
+        }
+    }
+
+    if (!has_mcpm5_env && !has_lfm2_env && !has_pass_spec) {
+        return; // zero-overhead no-op for stock runs
+    }
+
+    bool has_arch_override = false;
+    for (const std::string & key : override_keys) {
+        if (key == "general.architecture") {
+            has_arch_override = true;
+            break;
+        }
+    }
+
+    // 1. Any explicit general.architecture override is forbidden when MINICPM5_LOOP_ADAPTER is set.
+    if (has_mcpm5_env && has_arch_override) {
+        detail::fail_msg("kv_override",
+            "explicit --override-kv for 'general.architecture' is forbidden when MINICPM5_LOOP_ADAPTER is set");
+    }
+
+    // 2. If only LFM2_LOOP_ADAPTER is set and it points to a .kloop v3 file, forbid arch override and non-MiniCPM5.
+    if (!has_mcpm5_env && has_lfm2_env) {
+        bool lfm2_is_v3 = false;
+        {
+            std::ifstream in(env_lfm2_adapter, std::ios::binary);
+            if (in) {
+                uint8_t peek[8] = {};
+                in.read(reinterpret_cast<char *>(peek), static_cast<std::streamsize>(sizeof(peek)));
+                if (in.gcount() == 8 && detect_kloop_format(peek, sizeof(peek)) == KloopFormat::KLOP_V3) {
+                    lfm2_is_v3 = true;
+                }
+            }
+        }
+        if (lfm2_is_v3) {
+            if (has_arch_override) {
+                detail::fail_msg("kv_override",
+                    "explicit --override-kv for 'general.architecture' is forbidden with .kloop v3");
+            }
+            if (resolved_arch_name != "minicpm5_moe") {
+                detail::fail_msg("general.architecture",
+                    ".kloop v3 adapter is only supported on minicpm5_moe (got '" + resolved_arch_name + "')");
+            }
+        }
+    }
+
+    // 3. Reject non-MiniCPM5 architectures when MINICPM5_LOOP_ADAPTER or MINICPM5_LOOP_PASS_SPEC is set.
+    if (resolved_arch_name != "minicpm5_moe") {
+        if (has_mcpm5_env) {
+            const KloopFormat fmt = probe_kloop_adapter_file(env_minicpm5_adapter);
+            if (fmt == KloopFormat::KLOP_V3) {
+                detail::fail_msg("general.architecture",
+                    ".kloop v3 adapter is only supported on minicpm5_moe (got '" + resolved_arch_name + "')");
+            }
+            detail::fail_msg("general.architecture",
+                "MINICPM5_LOOP_ADAPTER is only supported on minicpm5_moe (got '" + resolved_arch_name + "')");
+        }
+        if (has_pass_spec) {
+            detail::fail_msg("MINICPM5_LOOP_PASS_SPEC",
+                "MINICPM5_LOOP_PASS_SPEC requires a .kloop v3 adapter on minicpm5_moe (got '" +
+                resolved_arch_name + "')");
+        }
+    }
+}
+
 } // namespace minicpm5_kloop_v3
 } // namespace kyanite

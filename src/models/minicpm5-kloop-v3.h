@@ -319,5 +319,16 @@ PassSpecSelection parse_pass_spec(const char * raw_spec, uint32_t num_plans, uin
 void              reject_conflicting_v3_env(const EnvOverrides & env);
 void              reject_conflicting_v3_kv_overrides(const std::vector<std::string> & override_keys);
 
+// Pre-selection admission guard invoked in llama_model_create() BEFORE model-class selection:
+// rejects general.architecture KV overrides when MINICPM5_LOOP_ADAPTER (or a v3 LFM2 alias)
+// is configured, rejects .kloop v3 adapters on non-MiniCPM5 architectures, and rejects
+// MINICPM5_LOOP_PASS_SPEC on non-MiniCPM5 architectures.
+void guard_pre_arch_selection(
+    const char *                     env_minicpm5_adapter,
+    const char *                     env_lfm2_adapter,
+    const char *                     env_pass_spec,
+    const std::string &              resolved_arch_name,
+    const std::vector<std::string> & override_keys);
+
 } // namespace minicpm5_kloop_v3
 } // namespace kyanite

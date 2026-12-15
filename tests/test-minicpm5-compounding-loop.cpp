@@ -1644,6 +1644,60 @@ void test_p2_6_scoped_temp_exclusive_and_cleanup() {
     }
 }
 
+void test_p1_2_pre_arch_selection_guard() {
+    const auto golden = build_wire_image(make_golden_config());
+    const uint8_t legacy_v2[8] = { 'K', 'L', 'O', 'P', 2, 0, 0, 0 };
+
+    ScopedTempDir tmp;
+    const auto v3_path = tmp.write_exclusive("golden_v3.kloop", golden.data(), golden.size()).string();
+    const auto v2_path = tmp.write_exclusive("legacy_v2.kloop", legacy_v2, sizeof(legacy_v2)).string();
+
+    // 1. Stock (no loop env vars): general.architecture override is untouched
+    kv3::guard_pre_arch_selection(nullptr, nullptr, nullptr, "llama", { "general.architecture" });
+    kv3::guard_pre_arch_selection("", "", "", "llama", { "general.architecture" });
+
+    // 2. Exact Pass #3 reproducer: MINICPM5_LOOP_ADAPTER + --override-kv general.architecture=llama
+    //    MUST fail BEFORE model-class selection!
+    CHECK_THROWS(
+        kv3::guard_pre_arch_selection(
+            v3_path.c_str(), nullptr, nullptr, "llama", { "general.architecture" }),
+        "general.architecture");
+
+    // 3. Reverse arch spoofing: llama GGUF overridden to minicpm5_moe with MINICPM5_LOOP_ADAPTER set
+    CHECK_THROWS(
+        kv3::guard_pre_arch_selection(
+            v3_path.c_str(), nullptr, nullptr, "minicpm5_moe", { "general.architecture" }),
+        "general.architecture");
+
+    // 4. LFM2_LOOP_ADAPTER alias pointing to a .kloop v3 file with general.architecture override or non-MiniCPM5
+    CHECK_THROWS(
+        kv3::guard_pre_arch_selection(
+            nullptr, v3_path.c_str(), nullptr, "llama", { "general.architecture" }),
+        "general.architecture");
+    CHECK_THROWS(
+        kv3::guard_pre_arch_selection(
+            nullptr, v3_path.c_str(), nullptr, "lfm2moe", {}),
+        "only supported on minicpm5_moe");
+
+    // 5. MINICPM5_LOOP_ADAPTER or MINICPM5_LOOP_PASS_SPEC on non-MiniCPM5 without override
+    CHECK_THROWS(
+        kv3::guard_pre_arch_selection(
+            v3_path.c_str(), nullptr, nullptr, "llama", {}),
+        "only supported on minicpm5_moe");
+    CHECK_THROWS(
+        kv3::guard_pre_arch_selection(
+            nullptr, nullptr, "fixed", "llama", {}),
+        "MINICPM5_LOOP_PASS_SPEC");
+
+    // 6. Valid minicpm5_moe with unrelated override (general.name) passes pre-selection guard
+    kv3::guard_pre_arch_selection(
+        v3_path.c_str(), nullptr, "fixed", "minicpm5_moe", { "general.name" });
+
+    // 7. Legacy LFM2_LOOP_ADAPTER pointing to v2 on lfm2moe remains 100% untouched
+    kv3::guard_pre_arch_selection(
+        nullptr, v2_path.c_str(), nullptr, "lfm2moe", { "general.name" });
+}
+
 } // namespace
 
 int main() {
@@ -1662,6 +1716,7 @@ int main() {
     test_p2_4_noncanonical_headless_halt_threshold();
     test_p2_5_shared_sha256_parity();
     test_p2_6_scoped_temp_exclusive_and_cleanup();
+    test_p1_2_pre_arch_selection_guard();
 
     if (g_tests_failed != 0) {
         std::cerr << "FAILED: " << g_tests_failed << " / " << g_tests_run << " checks failed\n";
