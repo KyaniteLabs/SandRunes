@@ -179,7 +179,8 @@ int bm_acpi_parse_fadt_psci(const uint8_t * fadt, size_t len, uint32_t * out_con
     /* ACPI 5.1+ FADT ARM_BOOT_ARCH at byte offset 129: bit 0 = PSCI_COMPLIANT, bit 1 = PSCI_USE_HVC */
     const uint16_t arm_boot_arch = read_le16(fadt + 129u);
     if ((arm_boot_arch & 0x0001u) == 0u) {
-        return BM_ERR_ARG;
+        *out_conduit = BM_PSCI_CONDUIT_NONE;
+        return BM_OK;
     }
     *out_conduit = ((arm_boot_arch & 0x0002u) != 0u) ? BM_PSCI_CONDUIT_HVC : BM_PSCI_CONDUIT_SMC;
     return BM_OK;

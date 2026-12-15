@@ -176,7 +176,8 @@ uint32_t bm_smp_init(const struct bm_boot * b) {
     g_arm_workers[0].mpidr = bsp_mpidr;
     g_arm_workers[0].worker_idx = 0u;
 
-    if (!b || !b->smp_enabled || b->arm64.n_cpus <= 1u || b->n_ap_mem == 0u) {
+    if (!b || !b->smp_enabled || b->arm64.n_cpus <= 1u || b->n_ap_mem == 0u ||
+        b->arm64.psci_conduit == BM_PSCI_CONDUIT_NONE) {
         return 1u;
     }
 

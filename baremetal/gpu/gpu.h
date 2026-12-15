@@ -112,6 +112,8 @@ uint64_t bm_pci_ecam_phys(
     uint16_t reg);
 
 int bm_pci_func_owns_gop(
+    uint8_t base_class,
+    uint16_t pci_command,
     const uint64_t bar_bases[6],
     const uint8_t bar_is_io[6],
     uint64_t gop_base,

@@ -1,5 +1,13 @@
 #include "../gpu/gpu.h"
 
+#ifdef BM_HOSTED_TEST
+static int g_pci_test_drop_cmd_write = 0;
+
+void bm_pci_test_set_drop_cmd_write(int drop) {
+    g_pci_test_drop_cmd_write = drop;
+}
+#endif
+
 static inline uint32_t ecam_read32(
     const struct bm_mcfg_entry * seg,
     uint8_t bus,
@@ -7,7 +15,7 @@ static inline uint32_t ecam_read32(
     uint8_t fn,
     uint16_t reg)
 {
-    volatile uint32_t * p = (volatile uint32_t *)(uintptr_t)bm_pci_ecam_phys(seg, bus, dev, fn, reg);
+    volatile uint32_t * p = (volatile uint32_t *)(uintptr_t)bm_pci_ecam_phys(seg, bus, dev, fn, (uint16_t)(reg & 0xFFCu));
     return *p;
 }
 
@@ -19,7 +27,36 @@ static inline void ecam_write32(
     uint16_t reg,
     uint32_t val)
 {
-    volatile uint32_t * p = (volatile uint32_t *)(uintptr_t)bm_pci_ecam_phys(seg, bus, dev, fn, reg);
+    volatile uint32_t * p = (volatile uint32_t *)(uintptr_t)bm_pci_ecam_phys(seg, bus, dev, fn, (uint16_t)(reg & 0xFFCu));
+    *p = val;
+    (void)*p; /* flush posted MMIO write */
+}
+
+static inline uint16_t ecam_read16(
+    const struct bm_mcfg_entry * seg,
+    uint8_t bus,
+    uint8_t dev,
+    uint8_t fn,
+    uint16_t reg)
+{
+    volatile uint16_t * p = (volatile uint16_t *)(uintptr_t)bm_pci_ecam_phys(seg, bus, dev, fn, (uint16_t)(reg & 0xFFEu));
+    return *p;
+}
+
+static inline void ecam_write16(
+    const struct bm_mcfg_entry * seg,
+    uint8_t bus,
+    uint8_t dev,
+    uint8_t fn,
+    uint16_t reg,
+    uint16_t val)
+{
+#ifdef BM_HOSTED_TEST
+    if (g_pci_test_drop_cmd_write && (reg & 0xFFEu) == 0x04u) {
+        return;
+    }
+#endif
+    volatile uint16_t * p = (volatile uint16_t *)(uintptr_t)bm_pci_ecam_phys(seg, bus, dev, fn, (uint16_t)(reg & 0xFFEu));
     *p = val;
     (void)*p; /* flush posted MMIO write */
 }
@@ -62,13 +99,13 @@ static void probe_type0_bars(
     /*
      * Never clear PCI Command Memory Decode on ANY PCI function that owns the active
      * UEFI GOP display framebuffer -- even for a different BAR on that same function.
+     * Use 16-bit Command reads/writes so W1C Status bits at offset 0x06..0x07 are never cleared.
      */
+    const uint16_t orig_cmd = ecam_read16(seg, d->bus, d->dev, d->fn, 0x04u);
     const int is_active_gop_func = bm_pci_func_owns_gop(
-        bar_bases, bar_is_io, b ? b->gop.fb_phys : 0ull, b ? b->gop.fb_size : 0ull);
+        d->class_code, orig_cmd, bar_bases, bar_is_io,
+        b ? b->gop.fb_phys : 0ull, b ? b->gop.fb_size : 0ull);
     const int allow_sizing = (d->gpu_kind != BM_GPU_NONE) && !is_active_gop_func;
-
-    uint32_t saved_cmd_sts = ecam_read32(seg, d->bus, d->dev, d->fn, 0x04u);
-    uint16_t orig_cmd = (uint16_t)(saved_cmd_sts & 0xFFFFu);
 
     for (uint32_t bi = 0u; bi < 6u; ++bi) {
         if (raw_lo[bi] == 0u) {
@@ -81,8 +118,8 @@ static void probe_type0_bars(
         const int is_64 = bar_is_64[bi] != 0u;
 
         if (allow_sizing && !is_io) {
-            uint32_t cmd_off = (saved_cmd_sts & 0xFFFF0000u) | (uint32_t)(orig_cmd & ~0x0003u);
-            ecam_write32(seg, d->bus, d->dev, d->fn, 0x04u, cmd_off);
+            const uint16_t cmd_off = (uint16_t)(orig_cmd & (uint16_t)~0x0003u);
+            ecam_write16(seg, d->bus, d->dev, d->fn, 0x04u, cmd_off);
 
             ecam_write32(seg, d->bus, d->dev, d->fn, off, 0xFFFFFFFFu);
             uint32_t mask_lo = ecam_read32(seg, d->bus, d->dev, d->fn, off);
@@ -93,7 +130,7 @@ static void probe_type0_bars(
                 ecam_write32(seg, d->bus, d->dev, d->fn, (uint16_t)(off + 4u), hi);
             }
             ecam_write32(seg, d->bus, d->dev, d->fn, off, lo);
-            ecam_write32(seg, d->bus, d->dev, d->fn, 0x04u, (saved_cmd_sts & 0xFFFF0000u) | (uint32_t)orig_cmd);
+            ecam_write16(seg, d->bus, d->dev, d->fn, 0x04u, orig_cmd);
 
             (void)bm_pci_decode_bar(lo, hi, mask_lo, mask_hi, &d->bars[bi]);
         } else {
@@ -201,10 +238,13 @@ int bm_pci_enable_mmio_busmaster(const struct bm_boot * b, const struct bm_pci_d
     if (dev->bus < b->mcfg.ecam_mapped_start_bus || dev->bus > b->mcfg.ecam_mapped_end_bus) {
         return BM_ERR_PCI;
     }
-    uint32_t cmd_sts = ecam_read32(seg, dev->bus, dev->dev, dev->fn, 0x04u);
-    uint16_t cmd = (uint16_t)(cmd_sts & 0xFFFFu);
-    /* Bit 1 = Memory Space Enable, Bit 2 = Bus Master Enable */
-    cmd |= 0x0006u;
-    ecam_write32(seg, dev->bus, dev->dev, dev->fn, 0x04u, (cmd_sts & 0xFFFF0000u) | (uint32_t)cmd);
+    const uint16_t required_bits = 0x0006u; /* Bit 1 = Memory Space Enable, Bit 2 = Bus Master Enable */
+    uint16_t cmd = ecam_read16(seg, dev->bus, dev->dev, dev->fn, 0x04u);
+    cmd |= required_bits;
+    ecam_write16(seg, dev->bus, dev->dev, dev->fn, 0x04u, cmd);
+    const uint16_t readback = ecam_read16(seg, dev->bus, dev->dev, dev->fn, 0x04u);
+    if ((readback & required_bits) != required_bits) {
+        return BM_ERR_PCI;
+    }
     return BM_OK;
 }

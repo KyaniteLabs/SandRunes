@@ -70,44 +70,46 @@ uint64_t bm_pci_ecam_phys(
     if (!seg) {
         return 0ull;
     }
-    /* Bus-0-relative ECAM formula: base + (bus << 20) + (dev << 15) + (fn << 12) + (reg & 0xFFC) */
+    /* Bus-0-relative ECAM formula: base + (bus << 20) + (dev << 15) + (fn << 12) + (reg & 0xFFF) */
     return seg->base_addr
          + ((uint64_t)bus << 20)
          + ((uint64_t)(dev & 0x1Fu) << 15)
          + ((uint64_t)(fn & 0x07u) << 12)
-         + (uint64_t)(reg & 0xFFCu);
+         + (uint64_t)(reg & 0xFFFu);
 }
 
 int bm_pci_func_owns_gop(
+    uint8_t base_class,
+    uint16_t pci_command,
     const uint64_t bar_bases[6],
     const uint8_t bar_is_io[6],
     uint64_t gop_base,
     uint64_t gop_size)
 {
-    if (!bar_bases || !bar_is_io || gop_base == 0ull) {
+    if (gop_base == 0ull) {
+        return 0;
+    }
+    /*
+     * Primary rule (no BAR span heuristic): while a live UEFI GOP framebuffer is active,
+     * ANY display-class PCI function (class 0x03) with Memory Decode (Command bit 1)
+     * enabled is treated as an active display device and must NEVER have Memory Decode
+     * cleared or any BAR destructively sized.
+     */
+    if (base_class == BM_PCI_CLASS_DISPLAY && (pci_command & 0x0002u) != 0u) {
+        return 1;
+    }
+    /* Secondary guard for non-display functions: exact BAR base inside [gop_base, gop_base + gop_span) */
+    if (!bar_bases || !bar_is_io) {
         return 0;
     }
     const uint64_t gop_span = (gop_size > 0ull) ? gop_size : BM_PAGE_SIZE;
-    const uint64_t est_bar_span = (gop_span > (512ull * 1024ull * 1024ull))
-        ? gop_span
-        : (512ull * 1024ull * 1024ull);
-
     for (uint32_t bi = 0u; bi < 6u; ++bi) {
         if (bar_is_io[bi] || bar_bases[bi] == 0ull) {
             continue;
         }
         const uint64_t bb = bar_bases[bi];
-        if (bb == gop_base) {
+        if (bb >= gop_base && (bb - gop_base) < gop_span) {
             return 1;
-        }
-        if (bb < gop_base) {
-            if ((gop_base - bb) < est_bar_span) {
-                return 1;
-            }
-        } else {
-            if ((bb - gop_base) < gop_span) {
-                return 1;
-            }
         }
     }
     return 0;

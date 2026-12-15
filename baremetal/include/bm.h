@@ -65,6 +65,7 @@ struct bm_madt_info {
 #define BM_PSCI_CONDUIT_AUTO 0u
 #define BM_PSCI_CONDUIT_HVC  1u
 #define BM_PSCI_CONDUIT_SMC  2u
+#define BM_PSCI_CONDUIT_NONE 3u
 
 #define BM_TOPO_SRC_NONE 0u
 #define BM_TOPO_SRC_ACPI 1u

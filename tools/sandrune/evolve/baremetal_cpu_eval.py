@@ -39,25 +39,117 @@ VALID_SIMD_WIDTH = (128, 256)
 DEFAULT_PARITY_NMSE_LIMIT = 1e-10
 DEFAULT_PARITY_MAX_REL_LIMIT = 1e-5
 
-# Two-sided 95% Student-t critical values t_{0.975, df} for df = 1..30
-_STUDENT_T_975: Dict[int, float] = {
-    1: 12.706205, 2: 4.302653, 3: 3.182446, 4: 2.776445, 5: 2.570582,
-    6: 2.446912, 7: 2.364624, 8: 2.306004, 9: 2.262157, 10: 2.228139,
-    11: 2.200985, 12: 2.178813, 13: 2.160369, 14: 2.144787, 15: 2.131450,
-    16: 2.119905, 17: 2.109816, 18: 2.100922, 19: 2.093024, 20: 2.085963,
-    21: 2.079614, 22: 2.073873, 23: 2.068658, 24: 2.063899, 25: 2.059539,
-    26: 2.055529, 27: 2.051831, 28: 2.048407, 29: 2.045230, 30: 2.042272,
-}
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Evaluate continued fraction for regularized incomplete beta I_x(a, b) via Lentz's method."""
+    max_iter = 200
+    eps = 3.0e-14
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _reg_inc_beta(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(a, b) using math.lgamma."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+        + a * math.log(x) + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
 
 
 def _student_t_975(df: int) -> float:
+    """Exact two-sided 95% Student-t critical value t_{0.975, df} for any df >= 1."""
     if df < 1:
         raise ValueError("degrees of freedom must be >= 1")
-    if df in _STUDENT_T_975:
-        return _STUDENT_T_975[df]
-    # Cornish-Fisher expansion accurate to < 1e-5 for df > 30
-    z = 1.959963984540054
-    return z + (z ** 3 + z) / (4.0 * df) + (5.0 * (z ** 5) + 16.0 * (z ** 3) + 3.0 * z) / (96.0 * df * df)
+    lo = 1.95
+    hi = 13.0
+    a = 0.5 * float(df)
+    for _ in range(64):
+        mid = 0.5 * (lo + hi)
+        x = float(df) / (float(df) + mid * mid)
+        two_sided_p = _reg_inc_beta(a, 0.5, x)
+        if two_sided_p > 0.05:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def validate_isa_for_host(
+    isa: str,
+    *,
+    host_machine: Optional[str] = None,
+    host_isa: Optional[str] = None,
+) -> None:
+    """Fail closed when requested target ISA cannot execute honestly on the current host."""
+    if isa not in VALID_ISAS:
+        raise ValueError(f"Unsupported isa {isa!r}; expected one of {VALID_ISAS}")
+    if isa == "scalar":
+        return
+    mach = (host_machine if host_machine is not None else platform.machine()).lower()
+    if isa == "neon":
+        if mach not in ("aarch64", "arm64"):
+            raise ValueError(f"ISA 'neon' requires an aarch64/arm64 host (current host: {mach!r})")
+        return
+    if isa == "avx2":
+        if mach not in ("x86_64", "amd64"):
+            raise ValueError(f"ISA 'avx2' requires an x86_64 host (current host: {mach!r})")
+        detected = host_isa if host_isa is not None else (detect_host_isa() if host_machine is None else "avx2")
+        if detected != "avx2":
+            raise ValueError(f"ISA 'avx2' requires AVX2+FMA CPU support (detected host ISA: {detected!r})")
+
+
+def _scalar_no_vec_flags(compiler: str) -> List[str]:
+    """Return compiler-appropriate flags to genuinely disable loop and SLP vectorization."""
+    name = Path(compiler).name.lower()
+    is_clang = "clang" in name
+    if not is_clang:
+        try:
+            ver = subprocess.run([compiler, "--version"], text=True, capture_output=True, timeout=5)
+            is_clang = "clang" in (ver.stdout + ver.stderr).lower()
+        except OSError:
+            is_clang = False
+    if is_clang:
+        return ["-fno-tree-vectorize", "-fno-slp-vectorize"]
+    return ["-fno-tree-vectorize", "-fno-tree-slp-vectorize"]
 
 
 def _host_support_sources(isa: str, host_machine: str) -> List[Tuple[Path, List[str]]]:
@@ -256,6 +348,90 @@ def seed_cpu_genomes(quant_type: str, isa: Optional[str] = None) -> List[Baremet
 
 def _block_dot_helper_c(quant_type: str, isa: str, simd_width: int, tag: str) -> str:
     """Emit a single-block dot helper for (quant_type, isa, simd_width)."""
+    if isa == "scalar":
+        if quant_type == "q4_0":
+            return f"""
+static inline float bm_ev_blk_{tag}(const struct bm_block_q4_0 * wb, const struct bm_block_q8_0 * xb) {{
+    int32_t sumi = 0;
+    for (uint32_t j = 0; j < 16u; ++j) {{
+        const int32_t v0 = (int32_t)(wb->qs[j] & 0x0Fu) - 8;
+        const int32_t v1 = (int32_t)(wb->qs[j] >> 4) - 8;
+        sumi += v0 * (int32_t)xb->qs[j] + v1 * (int32_t)xb->qs[j + 16u];
+    }}
+    return (float)sumi * (bm_fp16_to_f32(wb->d) * bm_fp16_to_f32(xb->d));
+}}
+"""
+        if quant_type == "q8_0":
+            return f"""
+static inline float bm_ev_blk_{tag}(const struct bm_block_q8_0 * wb, const struct bm_block_q8_0 * xb) {{
+    int32_t sumi = 0;
+    for (uint32_t j = 0; j < BM_QK_32; ++j) {{
+        sumi += (int32_t)wb->qs[j] * (int32_t)xb->qs[j];
+    }}
+    return (float)sumi * (bm_fp16_to_f32(wb->d) * bm_fp16_to_f32(xb->d));
+}}
+"""
+        if quant_type == "q4_K":
+            return f"""
+static inline float bm_ev_blk_{tag}(const struct bm_block_q4_K * wb, const struct bm_block_q8_K * xb) {{
+    uint8_t sc[8], mn[8];
+    for (uint32_t j = 0; j < 8u; ++j) {{
+        ev_get_scale_min_k4(j, wb->scales, &sc[j], &mn[j]);
+    }}
+    int32_t sum_min = 0;
+    for (uint32_t j = 0; j < BM_QK_K / 16u; ++j) {{
+        sum_min += (int32_t)xb->bsums[j] * (int32_t)mn[j / 2u];
+    }}
+    int32_t sum_q = 0;
+    const uint8_t * q4 = wb->qs;
+    const int8_t * q8 = xb->qs;
+    for (uint32_t g = 0; g < 4u; ++g) {{
+        int32_t s_lo = 0, s_hi = 0;
+        for (uint32_t l = 0; l < 32u; ++l) {{
+            s_lo += (int32_t)(q4[l] & 0x0Fu) * (int32_t)q8[l];
+            s_hi += (int32_t)(q4[l] >> 4) * (int32_t)q8[32u + l];
+        }}
+        sum_q += (int32_t)sc[g * 2u + 0u] * s_lo + (int32_t)sc[g * 2u + 1u] * s_hi;
+        q4 += 32u;
+        q8 += 64u;
+    }}
+    const float d = bm_fp16_to_f32(wb->d) * xb->d;
+    const float dmin = bm_fp16_to_f32(wb->dmin) * xb->d;
+    return d * (float)sum_q - dmin * (float)sum_min;
+}}
+"""
+        return f"""
+static inline float bm_ev_blk_{tag}(const struct bm_block_q6_K * wb, const struct bm_block_q8_K * xb) {{
+    const uint8_t * ql = wb->ql;
+    const uint8_t * qh = wb->qh;
+    const int8_t * sc = wb->scales;
+    const int8_t * q8 = xb->qs;
+    int32_t block_sum = 0;
+    for (uint32_t half = 0; half < 2u; ++half) {{
+        int32_t s[8] = {{0,0,0,0,0,0,0,0}};
+        for (uint32_t l = 0; l < 32u; ++l) {{
+            const uint32_t is = l / 16u;
+            const int32_t q1 = (int32_t)((ql[l] & 0x0Fu) | ((qh[l] & 0x03u) << 4)) - 32;
+            const int32_t q2 = (int32_t)((ql[l + 32u] & 0x0Fu) | (((qh[l] >> 2) & 0x03u) << 4)) - 32;
+            const int32_t q3 = (int32_t)((ql[l] >> 4) | (((qh[l] >> 4) & 0x03u) << 4)) - 32;
+            const int32_t q4 = (int32_t)((ql[l + 32u] >> 4) | (((qh[l] >> 6) & 0x03u) << 4)) - 32;
+            s[is + 0u] += q1 * (int32_t)q8[l];
+            s[is + 2u] += q2 * (int32_t)q8[l + 32u];
+            s[is + 4u] += q3 * (int32_t)q8[l + 64u];
+            s[is + 6u] += q4 * (int32_t)q8[l + 96u];
+        }}
+        for (uint32_t j = 0; j < 8u; ++j) {{
+            block_sum += (int32_t)sc[j] * s[j];
+        }}
+        ql += 64u;
+        qh += 32u;
+        sc += 8u;
+        q8 += 128u;
+    }}
+    return (bm_fp16_to_f32(wb->d) * xb->d) * (float)block_sum;
+}}
+"""
+
     if isa == "avx2" and simd_width == 256:
         if quant_type == "q4_0":
             return f"""
@@ -583,7 +759,10 @@ def _emit_harness_source(a: BaremetalCpuGenome, b: BaremetalCpuGenome) -> str:
     quant_x = spec["quant_x"]
 
     uses_avx2_256 = (a.isa == "avx2" and a.simd_width == 256) or (b.isa == "avx2" and b.simd_width == 256)
-    uses_128 = (not (a.isa == "avx2" and a.simd_width == 256)) or (not (b.isa == "avx2" and b.simd_width == 256))
+    uses_128 = (
+        (a.isa != "scalar" and not (a.isa == "avx2" and a.simd_width == 256))
+        or (b.isa != "scalar" and not (b.isa == "avx2" and b.simd_width == 256))
+    )
 
     helper_parts: List[str] = []
     if uses_128:
@@ -925,6 +1104,7 @@ def evaluate_abba_pair(
         raise ValueError(f"Mismatched quant types: {a.quant_type!r} vs {b.quant_type!r}")
     if a.isa != b.isa:
         raise ValueError(f"Mismatched ISAs: {a.isa!r} vs {b.isa!r}")
+    validate_isa_for_host(a.isa)
     spec = QUANT_LAYOUT[a.quant_type]
     blk_k = int(spec["block_k"])
     if m < 1 or k < blk_k or (k % blk_k) != 0:
@@ -947,9 +1127,11 @@ def evaluate_abba_pair(
         if a.isa == "avx2":
             harness_flags.extend(["-mavx2", "-mfma"])
             core_flags.extend(["-mavx2", "-mfma"])
-        elif a.isa == "scalar" and host_mach in ("x86_64", "amd64"):
-            harness_flags.append("-mno-avx")
-            core_flags.append("-mno-avx")
+        elif a.isa == "scalar":
+            harness_flags.extend(_scalar_no_vec_flags(compiler))
+            if host_mach in ("x86_64", "amd64"):
+                harness_flags.append("-mno-avx")
+                core_flags.append("-mno-avx")
 
         compile_plan: List[Tuple[Path, List[str]]] = [
             (src_path, harness_flags),
@@ -960,7 +1142,7 @@ def evaluate_abba_pair(
 
         objs: List[str] = []
         base_cflags = [
-            "-std=c17", "-O3", "-Wall", "-Wextra", "-Werror",
+            "-std=c17", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
             f"-I{_BM_ROOT / 'include'}",
         ]
         for idx, (src_file, s_flags) in enumerate(compile_plan):
@@ -1211,6 +1393,7 @@ def search_baremetal_cpu_kernels(
         raise ValueError("budget must be >= 1")
 
     base = baseline_cpu_genome(quant_type, isa=isa)
+    validate_isa_for_host(base.isa)
     aa_cal = measure_aa_noise_floor(base, m=m, k=k, rounds=rounds, iters_per_sample=iters_per_sample, cc=cc)
     noise_floor = float(aa_cal["noise_floor_pct"])
 

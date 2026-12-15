@@ -65,8 +65,37 @@ class TestBaremetalCpuEval(unittest.TestCase):
             self.assertLessEqual(lo, sp + 1e-12)
             self.assertLessEqual(sp, hi + 1e-12)
 
-        # Student-t critical value for df=3 must strictly exceed normal 1.96
-        self.assertGreater(bce._student_t_975(3), 3.1)
+        # Exact Student-t 95% critical values via regularized incomplete beta for all df >= 1
+        self.assertLess(abs(bce._student_t_975(1) - 12.7062047364), 1e-7)
+        self.assertLess(abs(bce._student_t_975(3) - 3.1824463053), 1e-7)
+        self.assertLess(abs(bce._student_t_975(31) - 2.0395134464), 1e-7)
+        self.assertLess(abs(bce._student_t_975(100) - 1.9839715184), 1e-7)
+
+    def test_honest_isa_gating_and_pure_scalar_emission(self) -> None:
+        # P2-New-2: Reject mismatched host/target ISA cleanly
+        with self.assertRaises(ValueError):
+            bce.validate_isa_for_host("neon", host_machine="x86_64")
+        with self.assertRaises(ValueError):
+            bce.validate_isa_for_host("avx2", host_machine="aarch64")
+        with self.assertRaises(ValueError):
+            bce.validate_isa_for_host("avx2", host_machine="x86_64", host_isa="scalar")
+        bce.validate_isa_for_host("scalar", host_machine="x86_64")
+        bce.validate_isa_for_host("scalar", host_machine="aarch64")
+        bce.validate_isa_for_host("neon", host_machine="aarch64")
+
+        # Live rejection when requesting neon on an x86_64 host
+        import platform
+        if platform.machine().lower() in ("x86_64", "amd64"):
+            with self.assertRaises(ValueError):
+                bce.search_baremetal_cpu_kernels("q4_0", isa="neon", budget=1)
+
+        # Scalar emission must not emit SIMD vector typedefs/helpers
+        for q in bce.VALID_QUANTS:
+            s_a = bce.baseline_cpu_genome(q, isa="scalar")
+            s_b = bce.BaremetalCpuGenome(q, "scalar", rows_per_iter=2, k_unroll=2, prefetch_dist=1, simd_width=128)
+            hsrc = bce._emit_harness_source(s_a, s_b)
+            self.assertNotIn("vector_size", hsrc)
+            self.assertNotIn("ev_dot8_", hsrc)
 
     def test_candidate_pool_includes_simd_width_space(self) -> None:
         # P2-15: AVX2 has 4 * 3 * 4 * 2 = 96 total genomes (95 non-baseline)
