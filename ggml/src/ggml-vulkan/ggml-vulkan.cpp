@@ -5205,7 +5205,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                       device->architecture == vk_device_architecture::AMD_RDNA2 &&
                                       w == DMMV_WG_SIZE_LARGE && i == 0 && use_subgroups &&
                                       device->properties.limits.maxComputeWorkGroupInvocations >= 256u;
-            const bool hk_f16_n1 = is_hk_sg && i == 0;
+            const bool hk_f16_n1 = is_hk_sg && use_f16_b_mmv && i == 0;
             if (rdna2_f16_n1) {
                 // Dedicated compile-time F16_VEC8 (128-bit uvec4) hybrid shader; leaves default F16 SPIR-V modules byte-identical.
                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F16 ][i],
