@@ -2582,6 +2582,110 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
             )
             self.assertEqual(chk_r2_u1.returncode, 0, chk_r2_u1.stderr)
 
+    def test_pr42_apple_agx_decode_seeds_and_legacy_ku_only_export(self) -> None:
+        from tools.sandrune.evolve.export_patch import _patch_mul_mat_vecq_comp
+        from tools.sandrune.evolve.flywheel import generate_flywheel_candidates
+        from tools.sandrune.evolve.map_elites import _seed_structured_candidates
+
+        repo_root = Path(__file__).resolve().parents[3]
+        agx = get_device_profile("apple_agx_m1")
+        tur = get_device_profile("nvidia_turing")
+
+        # 1. Apple AGX decode seeds cover use_hoist=0, num_rows=8, k_unroll in (1, 2), hybrid & shmem
+        for qt in ("q4_K", "q8_0", "q4_0"):
+            seeds = _seed_structured_candidates(agx, "mul_mat_vecq", qt, 4096, 1, 14336)
+            agx_combos = {
+                (g.use_hoist, g.num_rows, g.k_unroll, g.reduction)
+                for g in seeds
+                if g.use_hoist == 0 and g.num_rows == 8 and g.k_unroll in (1, 2) and g.reduction in ("hybrid", "shmem")
+            }
+            self.assertEqual(
+                agx_combos,
+                {
+                    (0, 8, 1, "hybrid"),
+                    (0, 8, 2, "hybrid"),
+                    (0, 8, 1, "shmem"),
+                    (0, 8, 2, "shmem"),
+                },
+                f"Missing Apple AGX decode seeds for {qt}: {agx_combos}",
+            )
+            self.assertTrue(any(g.origin == "agx_decode_seed" for g in seeds))
+
+            # Flywheel candidate generator also proposes Apple AGX decode seeds directly
+            fw_cands = generate_flywheel_candidates(
+                agx, "mul_mat_vecq", qt, 4096, 1, 14336,
+                elites=[], seen_signatures=set(), generation=0, budget=12, seed=7,
+            )
+            fw_agx = [
+                c.genome for c in fw_cands
+                if c.genome.origin == "agx_decode_seed"
+                and c.genome.use_hoist == 0
+                and c.genome.num_rows == 8
+                and c.genome.k_unroll in (1, 2)
+                and c.genome.reduction in ("hybrid", "shmem")
+            ]
+            self.assertGreaterEqual(len(fw_agx), 4, f"Expected >=4 flywheel AGX decode seeds for {qt}")
+            self.assertEqual({g.reduction for g in fw_agx}, {"hybrid", "shmem"})
+            self.assertEqual({g.k_unroll for g in fw_agx}, {1, 2})
+
+        # Non-AGX profiles keep their existing seed set without shmem/agx_decode_seed pollution
+        tur_seeds = _seed_structured_candidates(tur, "mul_mat_vecq", "q4_K", 4096, 1, 14336)
+        self.assertFalse(any(g.origin == "agx_decode_seed" for g in tur_seeds))
+        self.assertFalse(any(g.reduction == "shmem" for g in tur_seeds))
+
+        # 2. Latent P2 fix: legacy mul_mat_vecq.comp with needs_ku_patch=True, needs_hoist_spec=False
+        # must NOT emit an undeclared MMVQ_ALLOW_HOIST reference in the NUM_ROWS == 2u tail guard.
+        mv_path = repo_root / "ggml" / "src" / "ggml-vulkan" / "vulkan-shaders" / "mul_mat_vecq.comp"
+        cur_mv = mv_path.read_text(encoding="utf-8")
+        # Construct legacy mul_mat_vecq.comp pre-PR#40 (without MMVQ_K_UNROLL decl or branch)
+        legacy_mv = cur_mv.replace("layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;\n", "", 1)
+        loop_start = legacy_mv.index("    if (MMVQ_K_UNROLL == 1u) {\n")
+        loop_end = legacy_mv.index("\n    reduce_result(", loop_start)
+        legacy_loop = (
+            "    while (num_iters >= 4) {\n"
+            "        // Manually partially unroll the loop\n"
+            "        [[unroll]] for (uint k = 0; k < 4; ++k) {\n"
+            "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+            "            col += col_stride;\n"
+            "        }\n"
+            "\n"
+            "        num_iters -= 4;\n"
+            "    }\n"
+            "\n"
+            "    if (num_iters >= 2) {\n"
+            "        // Manually partially unroll the loop\n"
+            "        iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+            "        col += col_stride;\n"
+            "        iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+            "        col += col_stride;\n"
+            "        num_iters -= 2;\n"
+            "    }\n"
+            "\n"
+            "    if (num_iters > 0) {\n"
+            "        iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+            "    }\n"
+        )
+        legacy_mv = legacy_mv[:loop_start] + legacy_loop + legacy_mv[loop_end:]
+        self.assertNotIn("MMVQ_K_UNROLL", legacy_mv)
+        self.assertNotIn("MMVQ_ALLOW_HOIST", legacy_mv)
+
+        # Case A: needs_ku_patch=True, needs_hoist_spec=False (q4_K, k_unroll=1, use_hoist=1)
+        win_ku_only = replace(
+            baseline_genome(tur, "mul_mat_vecq", "q4_K", 4096, 1, 14336),
+            block_size=128, num_rows=6, reduction="hybrid", k_unroll=1, use_hoist=1, origin="seeded",
+        )
+        patched_ku_only = _patch_mul_mat_vecq_comp(legacy_mv, {"mv_q4k_n1": (win_ku_only, 6.5, 0.0, 270.0)})
+        self.assertIn("layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;", patched_ku_only)
+        self.assertIn("if (MMVQ_K_UNROLL == 1u) {", patched_ku_only)
+        self.assertNotIn("MMVQ_ALLOW_HOIST", patched_ku_only)
+        self.assertIn("if (NUM_ROWS == 2u) {", patched_ku_only)
+
+        # Case B: needs_ku_patch=True, needs_hoist_spec=True (q4_K, k_unroll=1, use_hoist=0)
+        win_hoist = replace(win_ku_only, use_hoist=0)
+        patched_hoist = _patch_mul_mat_vecq_comp(legacy_mv, {"mv_q4k_n1": (win_hoist, 7.0, 0.0, 275.0)})
+        self.assertIn("layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;", patched_hoist)
+        self.assertIn("if (MMVQ_ALLOW_HOIST != 0u && NUM_ROWS == 2u) {", patched_hoist)
+
 
 if __name__ == "__main__":
     unittest.main()
