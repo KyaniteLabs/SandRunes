@@ -297,6 +297,20 @@ int64_t llm_graph_n_pooled(const llama_cparams & cparams, const llama_ubatch & u
 // the spans to pool, empty if pooling per sequence
 std::vector<llama_ubatch_span> llm_graph_pooling_spans(const llama_cparams & cparams, const llama_ubatch & ubatch);
 
+class llm_graph_input_kloop_probe_mask : public llm_graph_input_i {
+public:
+    llm_graph_input_kloop_probe_mask(const std::vector<float> * mask_ptr, uint32_t n_tokens)
+        : mask_ptr(mask_ptr), n_tokens(n_tokens) {}
+    virtual ~llm_graph_input_kloop_probe_mask() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * mask = nullptr; // F32 [n_tokens]
+    const std::vector<float> * mask_ptr = nullptr;
+    uint32_t n_tokens = 0;
+};
+
 class llm_graph_input_mean : public llm_graph_input_i {
 public:
     llm_graph_input_mean(const llama_cparams & cparams) : cparams(cparams) {}
@@ -934,6 +948,9 @@ struct llm_graph_params {
 
     uint32_t n_outputs;
 
+    bool                       kloop_probe_masked = false;
+    const std::vector<float> * kloop_probe_mask   = nullptr;
+
     llm_graph_cb cb;
 
     llm_graph_result * res;
@@ -1004,7 +1021,9 @@ struct llm_graph_params {
 
         if (cparams.kloop_v3_plan_index  != other.cparams.kloop_v3_plan_index ||
             cparams.kloop_v3_role        != other.cparams.kloop_v3_role       ||
-            cparams.kloop_v3_plan_digest != other.cparams.kloop_v3_plan_digest) {
+            cparams.kloop_v3_score_mode  != other.cparams.kloop_v3_score_mode ||
+            cparams.kloop_v3_plan_digest != other.cparams.kloop_v3_plan_digest ||
+            kloop_probe_masked           != other.kloop_probe_masked) {
             return false;
         }
 
@@ -1043,7 +1062,8 @@ public:
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_embd_span()   const { return t_embd_span; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
-    ggml_tensor * get_kloop_status() const { return t_kloop_status; }
+    ggml_tensor * get_kloop_status()     const { return t_kloop_status; }
+    ggml_tensor * get_kloop_difficulty() const { return t_kloop_difficulty; }
 
     ggml_tensor * get_layer_inp(int il) const {
         return (il >= 0 && static_cast<size_t>(il) < t_layer_inp.size()) ? t_layer_inp[static_cast<size_t>(il)] : nullptr;
@@ -1090,7 +1110,8 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span    = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn      = nullptr; // [n_embd, n_outputs] hidden state before final output norm
-    ggml_tensor * t_kloop_status = nullptr; // [1] I32 graph-owned checked_finite status word for .kloop v3
+    ggml_tensor * t_kloop_status     = nullptr; // [1] I32 graph-owned checked_finite status word for .kloop v3
+    ggml_tensor * t_kloop_difficulty = nullptr; // [1] F32 device-native probe difficulty scalar for .kloop v3
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1205,6 +1226,9 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
+
+    bool                       kloop_probe_masked = false;
+    const std::vector<float> * kloop_probe_mask   = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1378,6 +1402,7 @@ struct llm_graph_context {
     ggml_tensor * build_rope_indexer(ggml_tensor * cur, ggml_tensor * pos, int il) const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;
+    ggml_tensor * build_inp_kloop_probe_mask() const;
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
     ggml_tensor * build_inp_moe_ids(int64_t n_used, int64_t n_rows) const;

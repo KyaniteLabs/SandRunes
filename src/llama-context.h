@@ -50,7 +50,8 @@ struct llama_context {
     llama_context(
             const llama_model & model,
                   llama_context_params params,
-                  int32_t kloop_v3_plan_override = -1);
+                  int32_t kloop_v3_plan_override = -1,
+                  uint8_t kloop_v3_role_override = 0);
 
     ~llama_context();
 
@@ -171,6 +172,14 @@ struct llama_context {
     // compat version
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
+
+    // MiniCPM5 .kloop v3 prompt-only difficulty probe (valid only on role == 1 probe contexts)
+    int32_t kloop_v3_probe_prompt(
+            const llama_token * tokens,
+                      int32_t   n_prompt,
+                         bool   pad_to_cap,
+                        float * out_score,
+                      int32_t * out_plan);
 
     //
     // state save/load
@@ -517,6 +526,10 @@ private:
 
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;
+
+    // MiniCPM5 .kloop v3 probe-only transient mask state (used only when cparams.kloop_v3_role == 1)
+    bool               kloop_probe_masked_active = false;
+    std::vector<float> kloop_probe_row_mask;
 
     // perf
     mutable int64_t t_start_us  = 0;

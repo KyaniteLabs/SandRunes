@@ -84,6 +84,9 @@ size_t server_prompt_cache::n_tokens() const {
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
+        if (!it->prompt.kloop_plan_matches(prompt)) {
+            continue;
+        }
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
@@ -109,6 +112,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     // remove any cached prompts that are fully contained in the current prompt
     for (auto it = states.begin(); it != states.end();) {
+        if (!it->prompt.kloop_plan_matches(prompt)) {
+            ++it;
+            continue;
+        }
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
@@ -151,9 +158,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     states.push_back({
         /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
-            /*.lora        =*/ prompt.lora,
+            /*.tokens            =*/ prompt.tokens.clone(),
+            /*.checkpoints       =*/ prompt.checkpoints,
+            /*.lora              =*/ prompt.lora,
+            /*.kloop_plan_index  =*/ prompt.kloop_plan_index,
+            /*.kloop_plan_digest =*/ prompt.kloop_plan_digest,
         },
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
@@ -179,6 +188,11 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.cbegin(); it != states.cend(); ++it) {
+        if (!it->prompt.kloop_plan_matches(prompt)) {
+            SRV_TRC("   - prompt with length %7zu, skipping, other .kloop v3 plan/digest\n", it->prompt.tokens.size());
+            continue;
+        }
+
         if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
             continue;
@@ -227,6 +241,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     const auto it_best = states.erase(it_found, it_found);
 
     if (it_best != states.end()) {
+        if (!it_best->prompt.kloop_plan_matches(prompt)) {
+            SRV_ERR("%s", "refusing cross-plan .kloop v3 prompt cache restore\n");
+            return false;
+        }
         const int64_t t_start = ggml_time_us();
 
         {
@@ -311,10 +329,15 @@ void server_prompt_cache::update() {
 // server_slot_sched
 //
 
-static std::vector<const server_slot_info *> get_free_slot_infos(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) {
+static std::vector<const server_slot_info *> get_free_slot_infos(
+        const std::vector<server_slot_info> & slots,
+        size_t n_slots_needed,
+        int exclude_id_slot,
+        int32_t required_kloop_plan = -1) {
     std::vector<const server_slot_info *> free_slots;
     for (const auto & slot : slots) {
-        if (!slot.is_processing && slot.id != exclude_id_slot) {
+        if (!slot.is_processing && slot.id != exclude_id_slot &&
+            (required_kloop_plan < 0 || slot.kloop_plan_index == required_kloop_plan)) {
             free_slots.push_back(&slot);
         }
     }
@@ -358,6 +381,12 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
 
         if (ret) {
+            if (task.kloop_plan_index >= 0 && ret->kloop_plan_index != task.kloop_plan_index) {
+                SLT_WRN(*ret, "requested slot %d belongs to .kloop v3 plan %d, incompatible with task plan %d\n",
+                        ret->id, ret->kloop_plan_index, task.kloop_plan_index);
+                return {};
+            }
+
             // a busy slot is returned untouched, the caller defers the task
             if (ret->is_processing) {
                 return { ret->id, false };
@@ -373,6 +402,9 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
         for (const auto & slot : slots) {
             if (task.id_slot != -1 && slot.id != task.id_slot) {
+                continue;
+            }
+            if (task.kloop_plan_index >= 0 && slot.kloop_plan_index != task.kloop_plan_index) {
                 continue;
             }
 
@@ -429,7 +461,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // find an empty slot, or the one that has been least recently used
     if (ret == nullptr) {
-        const auto free_slots = get_free_slot_infos(slots, 1, -1);
+        const auto free_slots = get_free_slot_infos(slots, 1, -1, task.kloop_plan_index);
 
         if (!free_slots.empty()) {
             ret = free_slots[0];

@@ -78,6 +78,7 @@ struct llama_cparams {
 
     // MiniCPM5 .kloop v3 context-owned plan handle (immutable for context lifetime)
     int32_t                 kloop_v3_plan_index  = -1; // [0, Q) when active, -1 when inactive
-    std::array<uint8_t, 32> kloop_v3_plan_digest = {}; // SHA-256 binding adapter + model + plan + role + RoPE
-    uint8_t                 kloop_v3_role        = 0;  // 0 = production, 1 = probe (Patch 5)
+    std::array<uint8_t, 32> kloop_v3_plan_digest = {}; // SHA-256 binding adapter + model + plan + role + scoring + RoPE
+    uint8_t                 kloop_v3_role        = 0;  // 0 = production, 1 = probe
+    uint32_t                kloop_v3_score_mode  = 0;  // 0 = fixed, 1 = entropy+margin, 2 = halt_head
 };

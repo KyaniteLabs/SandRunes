@@ -3505,9 +3505,10 @@ static std::vector<uint8_t> build_seeded_v2_image(
     return out;
 }
 
-// Pure FP32 scalar reference oracle implementing Astra 6.3 Blueprint Sections 2 & 3 verbatim
+// Pure FP32 scalar reference oracle implementing Astra 6.3 Blueprint Sections 2, 3 & 4 verbatim
 struct ReferenceV3Output {
     std::vector<float>                                         logits;   // [n_tok * n_vocab]
+    std::vector<float>                                         core0;    // [n_tok * D] post-pass-0 core hidden state
     std::map<std::pair<uint32_t, uint32_t>, std::vector<int32_t>> ids_by_pl; // (pass, phys_il) -> [n_tok * k]
 };
 
@@ -3515,7 +3516,8 @@ static ReferenceV3Output run_reference_minicpm5_v3(
         const SyntheticMiniCPM5Weights & w,
         const std::vector<uint8_t> & kloop_bytes,
         uint32_t plan_index,
-        const std::vector<int32_t> & tokens) {
+        const std::vector<int32_t> & tokens,
+        bool probe_pass0_only = false) {
     const kv3::KloopV3Bundle bundle = kv3::parse_kloop_v3(kloop_bytes);
     const auto & hdr  = bundle.header;
     const auto & plan = bundle.plans.at(plan_index);
@@ -3962,6 +3964,12 @@ static ReferenceV3Output run_reference_minicpm5_v3(
         has_prev   = std::move(has_cur);
         prev       = std::move(cur);
         h_prev_end = std::move(h_cur);
+        if (p == 0u) {
+            res.core0 = h_prev_end;
+            if (probe_pass0_only) {
+                break;
+            }
+        }
     }
 
     Mat h_final = std::move(h_prev_end);
@@ -3971,6 +3979,68 @@ static ReferenceV3Output run_reference_minicpm5_v3(
     Mat normed = rms_norm(h_final, w.output_norm.data(), D, cfg.rms_eps);
     res.logits = linear(normed, w.output.data(), D, V);
     return res;
+}
+
+static float compute_reference_difficulty_mode1(const std::vector<float> & logits, size_t V) {
+    CHECK(V >= 2u && logits.size() % V == 0u);
+    const size_t rows = logits.size() / V;
+    double sum_d = 0.0;
+    const double inv_log_v = 1.0 / std::log(static_cast<double>(V));
+    for (size_t t = 0; t < rows; ++t) {
+        const float * row = logits.data() + t * V;
+        double top1 = -std::numeric_limits<double>::infinity();
+        double top2 = -std::numeric_limits<double>::infinity();
+        for (size_t v = 0; v < V; ++v) {
+            const double val = static_cast<double>(row[v]);
+            if (val >= top1) {
+                top2 = top1;
+                top1 = val;
+            } else if (val > top2) {
+                top2 = val;
+            }
+        }
+        const double gap = top1 - top2;
+        double sum_exp = 0.0;
+        for (size_t v = 0; v < V; ++v) {
+            sum_exp += std::exp(static_cast<double>(row[v]) - top1);
+        }
+        const double lse = std::log(sum_exp);
+        double neg_ent = 0.0;
+        for (size_t v = 0; v < V; ++v) {
+            const double lp = (static_cast<double>(row[v]) - top1) - lse;
+            neg_ent -= std::exp(lp) * lp;
+        }
+        const double H = std::clamp(neg_ent * inv_log_v, 0.0, 1.0);
+        const double row_d = 0.5 * H + 0.5 * std::exp(-0.5 * gap);
+        sum_d += row_d;
+    }
+    return static_cast<float>(sum_d / static_cast<double>(rows));
+}
+
+static float compute_reference_difficulty_mode2(
+        const std::vector<float> & core0,
+        size_t D,
+        const std::vector<float> & halt_norm,
+        const std::vector<float> & halt_w,
+        float halt_b) {
+    CHECK(D > 0u && core0.size() % D == 0u);
+    const size_t rows = core0.size() / D;
+    double sum_d = 0.0;
+    for (size_t t = 0; t < rows; ++t) {
+        const float * row = core0.data() + t * D;
+        double sq = 0.0;
+        for (size_t d = 0; d < D; ++d) {
+            sq += static_cast<double>(row[d]) * static_cast<double>(row[d]);
+        }
+        const double inv_rms = 1.0 / std::sqrt(sq / static_cast<double>(D) + 1e-6);
+        double hlog = static_cast<double>(halt_b);
+        for (size_t d = 0; d < D; ++d) {
+            hlog += static_cast<double>(halt_w[d]) * (static_cast<double>(row[d]) * inv_rms * static_cast<double>(halt_norm[d]));
+        }
+        const double p_halt = 1.0 / (1.0 + std::exp(-hlog));
+        sum_d += (1.0 - p_halt);
+    }
+    return static_cast<float>(sum_d / static_cast<double>(rows));
 }
 
 struct CapturedIds {
@@ -5261,6 +5331,713 @@ static int run_parity_eval_cli(int argc, char ** argv) {
     llama_backend_free();
     return 0;
 }
+
+extern "C" void llama_minicpm5_set_active_passes(int32_t passes);
+
+struct CtxDeleter {
+    void operator()(llama_context * ctx) const {
+        if (ctx != nullptr) {
+            llama_free(ctx);
+        }
+    }
+};
+using CtxPtr = std::unique_ptr<llama_context, CtxDeleter>;
+
+static WireBuilderConfig make_patch5_q3_auto_wcfg(
+        const SyntheticMiniCPM5Config & mcfg,
+        uint32_t scoring,
+        uint32_t probe_cap,
+        float easy_thresh,
+        float hard_thresh) {
+    WireBuilderConfig wcfg;
+    wcfg.flags = kv3::KLOOP_V3_FLAG_DELTA_RMS_MATCH |
+                 kv3::KLOOP_V3_FLAG_HAS_PASS_SCALES |
+                 kv3::KLOOP_V3_FLAG_HAS_ROUTER_BIAS |
+                 kv3::KLOOP_V3_FLAG_HAS_ROUTER_LORA |
+                 kv3::KLOOP_V3_FLAG_HAS_HALTING_HEAD |
+                 kv3::KLOOP_V3_FLAG_HAS_PASS_SPEC;
+    wcfg.D              = mcfg.n_embd;
+    wcfg.N              = mcfg.n_layer;
+    wcfg.A              = 1u;
+    wcfg.Z              = 5u;
+    wcfg.E              = mcfg.n_expert;
+    wcfg.B              = mcfg.n_expert_used;
+    wcfg.R              = 8u;
+    wcfg.M              = 3u;
+    wcfg.P              = 8u;
+    wcfg.L              = 4u;
+    wcfg.r              = 4u;
+    wcfg.decay          = 1u;
+    wcfg.halt_threshold = 0.5f;
+    wcfg.scoring        = scoring;
+    wcfg.probe_cap      = probe_cap;
+    wcfg.easy_threshold = easy_thresh;
+    wcfg.hard_threshold = hard_thresh;
+    wcfg.mixer_ids      = { -1, 2, 4 };
+    wcfg.router_ids     = { 1, 2, 3, 4 };
+    for (size_t i = 0; i < 32; ++i) {
+        wcfg.source_sha[i] = static_cast<uint8_t>(0xC0u + i);
+    }
+
+    const uint32_t tier_T[3] = { 2u, 4u, 8u };
+    const uint16_t tier_k[3] = { 8u, 4u, 2u };
+    for (uint32_t q = 0u; q < 3u; ++q) {
+        PlanSpec ps;
+        ps.plan_index = q;
+        ps.T          = tier_T[q];
+        ps.mode       = 1u; // expert_iso_coverage
+        ps.policy     = 1u; // hard
+        ps.beta       = 0.0f;
+        for (uint32_t p = 0u; p < tier_T[q]; ++p) {
+            PassRowSpec row;
+            row.p          = p;
+            row.entry      = (p == 0u) ? 0u : 1u;
+            row.mask_words = { 0xFu };
+            row.budgets    = { tier_k[q], tier_k[q], tier_k[q], tier_k[q] };
+            ps.rows.push_back(std::move(row));
+        }
+        wcfg.plans.push_back(std::move(ps));
+    }
+    return wcfg;
+}
+
+static void patch_kloop_v3_f32_span_and_rehash(
+        std::vector<uint8_t> & image,
+        const kv3::TensorSpan & span,
+        const std::vector<float> & vals) {
+    CHECK(vals.size() * sizeof(float) == span.byte_length);
+    for (size_t i = 0; i < vals.size(); ++i) {
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &vals[i], sizeof(bits));
+        const size_t off = static_cast<size_t>(span.byte_offset) + i * 4u;
+        image[off + 0u] = static_cast<uint8_t>(bits & 0xFFu);
+        image[off + 1u] = static_cast<uint8_t>((bits >> 8u) & 0xFFu);
+        image[off + 2u] = static_cast<uint8_t>((bits >> 16u) & 0xFFu);
+        image[off + 3u] = static_cast<uint8_t>((bits >> 24u) & 0xFFu);
+    }
+    const auto digest = kv3::sha256_kloop_v3_zeroed_digest(image.data(), image.size());
+    std::memcpy(image.data() + kv3::KLOOP_V3_SHA256_OFFSET, digest.data(), digest.size());
+}
+
+static void test_patch5_score_mode1_controller_and_reference(int32_t n_gpu_layers, const std::string & tag) {
+    std::cout << "  [Patch5:" << tag << "] score_mode=1 (entropy+margin), U=1, extremes, thresholds, cap, padding, chunking\n";
+    ScopedTempDir tmp;
+
+    SyntheticMiniCPM5Config mcfg;
+    mcfg.n_vocab            = 48;
+    mcfg.n_layer            = 6;
+    mcfg.n_embd             = 32;
+    mcfg.n_head             = 4;
+    mcfg.n_head_kv          = 2;
+    mcfg.n_embd_head        = 8;
+    mcfg.n_ff               = 48;
+    mcfg.n_ff_exp           = 16;
+    mcfg.n_expert           = 24;
+    mcfg.n_expert_used      = 16;
+    mcfg.n_expert_shared    = 1;
+    mcfg.n_layer_dense_lead = 1;
+    mcfg.adversarial_bias   = true;
+    mcfg.seed               = 5501u;
+
+    const auto weights = make_synthetic_minicpm5_weights(mcfg);
+    const std::string gguf_path = tmp.register_path("p5_mode1.gguf").string();
+    write_synthetic_minicpm5_gguf(gguf_path, weights);
+
+    const uint32_t probe_cap = 12u;
+    const auto wcfg = make_patch5_q3_auto_wcfg(mcfg, 1u, probe_cap, 0.35f, 0.65f);
+    const auto kloop_bytes = build_seeded_v3_image(wcfg, 5502u);
+    const std::string kloop_path = tmp.write_exclusive_vec("p5_mode1.kloop", kloop_bytes);
+
+    ScopedEnvVar env_adapter("MINICPM5_LOOP_ADAPTER", kloop_path.c_str());
+    ScopedEnvVar env_lfm2("LFM2_LOOP_ADAPTER", nullptr);
+    ScopedEnvVar env_spec("MINICPM5_LOOP_PASS_SPEC", "auto");
+    ScopedEnvVar env_pidx("MINICPM5_LOOP_PLAN_IDX", nullptr);
+    ScopedEnvVar env_beta("MINICPM5_LOOP_REPULSION_BETA", nullptr);
+    ScopedEnvVar env_pass("MINICPM5_LOOP_PASSES", nullptr);
+    ScopedEnvVar env_kvp("SANDRUNE_KV_POLICY", nullptr);
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = n_gpu_layers;
+    ModelPtr model_owner(llama_model_load_from_file(gguf_path.c_str(), mparams));
+    llama_model * model = model_owner.get();
+    CHECK(model != nullptr);
+    CHECK(llama_model_kloop_v3_is_active(model));
+    CHECK(llama_model_kloop_v3_is_auto(model));
+    CHECK(llama_model_kloop_v3_num_plans(model) == 3u);
+    CHECK(llama_model_kloop_v3_scoring_mode(model) == 1u);
+    CHECK(llama_model_kloop_v3_probe_cap(model) == probe_cap);
+
+    auto probe_cp = make_test_ctx_params(64, probe_cap, probe_cap);
+    CtxPtr probe_ctx(llama_init_from_model_for_loop_probe(model, probe_cp));
+    CHECK(probe_ctx != nullptr);
+    CHECK(llama_context_kloop_v3_role(probe_ctx.get()) == 1u);
+    CHECK(llama_context_kloop_v3_plan_index(probe_ctx.get()) == 0);
+
+    // 1. U == 1 -> deterministic medium (plan 1), zero forward pass
+    {
+        llama_perf_context_reset(probe_ctx.get());
+        const llama_token one_tok[1] = { 7 };
+        float score = -1.0f;
+        int32_t plan = -1;
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), one_tok, 1, &score, &plan) == 0);
+        CHECK(plan == 1);
+        CHECK(score == 0.35f);
+        const auto perf = llama_perf_context(probe_ctx.get());
+        CHECK(perf.t_p_eval_ms == 0.0 && perf.t_eval_ms == 0.0);
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(probe_ctx.get()), 0) == -1);
+    }
+
+    // 2. Reference parity + prompt-only isolation + cap truncation
+    // Note: Vulkan switches MUL_MAT from FP32 mul_mat_vec (n <= 8) to FP16 mul_mm (n >= 9),
+    // introducing ~1e-4 FP16 staging delta across that kernel boundary; CPU is pure FP32 (< 1e-5).
+    const float tol_ref   = (n_gpu_layers > 0) ? 5e-4f : 1e-5f;
+    const float tol_equiv = (n_gpu_layers > 0) ? 5e-4f : 1e-5f;
+    const std::vector<llama_token> prompt_base = { 3, 11, 5, 19, 2, 14, 8, 21, 6, 17 };
+    const std::vector<int32_t> shifted_base(prompt_base.begin(), prompt_base.end() - 1);
+    const auto ref_pass0 = run_reference_minicpm5_v3(weights, kloop_bytes, 0u, shifted_base, /* probe_pass0_only = */ true);
+    const float ref_d = compute_reference_difficulty_mode1(ref_pass0.logits, mcfg.n_vocab);
+
+    float d_unpad = -1.0f;
+    int32_t plan_unpad = -1;
+    CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), prompt_base.data(), static_cast<int32_t>(prompt_base.size()), &d_unpad, &plan_unpad) == 0);
+    CHECK(std::fabs(d_unpad - ref_d) < tol_ref);
+    CHECK(llama_memory_seq_pos_max(llama_get_memory(probe_ctx.get()), 0) == -1);
+
+    // Mutate completion suffix after n_prompt AND mutate last prompt token (index U-1, excluded from 0..U-2)
+    {
+        std::vector<llama_token> with_suffix = prompt_base;
+        with_suffix.back() = 41; // index U-1 (not in shifted slice 0..U-2)
+        with_suffix.insert(with_suffix.end(), { 42, 43, 44, 45, 46 });
+        float d_suf = -1.0f;
+        int32_t plan_suf = -1;
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), with_suffix.data(), static_cast<int32_t>(prompt_base.size()), &d_suf, &plan_suf) == 0);
+        CHECK(d_suf == d_unpad);
+        CHECK(plan_suf == plan_unpad);
+    }
+
+    // Cap truncation: n_prompt > cap -> mutating tokens >= cap - 1 must be bit-identical
+    {
+        std::vector<llama_token> long_a = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 };
+        std::vector<llama_token> long_b = long_a;
+        for (size_t i = probe_cap - 1u; i < long_b.size(); ++i) {
+            long_b[i] = static_cast<llama_token>((long_b[i] + 19) % static_cast<int>(mcfg.n_vocab));
+        }
+        float da = 0.0f, db = 0.0f;
+        int32_t pa = -1, pb = -1;
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), long_a.data(), static_cast<int32_t>(long_a.size()), &da, &pa) == 0);
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), long_b.data(), static_cast<int32_t>(long_b.size()), &db, &pb) == 0);
+        CHECK(da == db);
+        CHECK(pa == pb);
+    }
+
+    // 3. Bounded single-shape padded vs unpadded numerical equivalence (< 1e-5) + graph reuse across prompt lengths
+    {
+        llama_perf_context_reset(probe_ctx.get());
+        for (int32_t len : { 2, 3, 5, 8, static_cast<int32_t>(probe_cap) }) {
+            std::vector<llama_token> sub(prompt_base.begin(), prompt_base.begin() + std::min<int32_t>(len, static_cast<int32_t>(prompt_base.size())));
+            while (static_cast<int32_t>(sub.size()) < len) {
+                sub.push_back(static_cast<llama_token>(sub.size() % mcfg.n_vocab));
+            }
+            float d_u = 0.0f, d_p = 0.0f;
+            int32_t p_u = -1, p_p = -1;
+            CHECK(llama_minicpm5_probe_prompt_ex(probe_ctx.get(), sub.data(), len, false, &d_u, &p_u) == 0);
+            CHECK(llama_minicpm5_probe_prompt_ex(probe_ctx.get(), sub.data(), len, true,  &d_p, &p_p) == 0);
+            CHECK(std::fabs(d_p - d_u) < tol_equiv);
+            CHECK(p_p == p_u);
+        }
+        // Consecutive padded probes of different lengths reuse the single-shape graph!
+        llama_perf_context_reset(probe_ctx.get());
+        float d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        int32_t p1 = -1, p2 = -1, p3 = -1;
+        CHECK(llama_minicpm5_probe_prompt_ex(probe_ctx.get(), prompt_base.data(), 3, true, &d1, &p1) == 0);
+        CHECK(llama_minicpm5_probe_prompt_ex(probe_ctx.get(), prompt_base.data(), 7, true, &d2, &p2) == 0);
+        CHECK(llama_minicpm5_probe_prompt_ex(probe_ctx.get(), prompt_base.data(), 9, true, &d3, &p3) == 0);
+        const auto perf_pad = llama_perf_context(probe_ctx.get());
+        CHECK(perf_pad.n_reused >= 2);
+    }
+
+    // 4. Chunking invariance: identical prefix under n_ubatch = 1, 3, 4, 12 gives identical d and plan
+    for (uint32_t ub : { 1u, 3u, 4u }) {
+        CtxPtr chunk_ctx(llama_init_from_model_for_loop_probe(model, make_test_ctx_params(64, ub, ub)));
+        CHECK(chunk_ctx != nullptr);
+        float d_chk = -1.0f;
+        int32_t p_chk = -1;
+        CHECK(llama_minicpm5_probe_prompt(chunk_ctx.get(), prompt_base.data(), static_cast<int32_t>(prompt_base.size()), &d_chk, &p_chk) == 0);
+        CHECK(std::fabs(d_chk - ref_d) < 1e-5f);
+        CHECK(std::fabs(d_chk - d_unpad) < tol_equiv);
+        CHECK(p_chk == plan_unpad);
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(chunk_ctx.get()), 0) == -1);
+    }
+
+    // 5. Uniform logits -> d ~ 1.0 -> hard (plan 2); confident logits -> d ~ 0.0 -> easy (plan 0)
+    {
+        auto w_uniform = weights;
+        std::fill(w_uniform.output.begin(), w_uniform.output.end(), 0.0f);
+        const std::string gguf_unif = tmp.register_path("p5_uniform.gguf").string();
+        write_synthetic_minicpm5_gguf(gguf_unif, w_uniform);
+
+        ModelPtr m_unif(llama_model_load_from_file(gguf_unif.c_str(), mparams));
+        CHECK(m_unif != nullptr);
+        CtxPtr c_unif(llama_init_from_model_for_loop_probe(m_unif.get(), probe_cp));
+        CHECK(c_unif != nullptr);
+        float d_unif = 0.0f;
+        int32_t p_unif = -1;
+        CHECK(llama_minicpm5_probe_prompt(c_unif.get(), prompt_base.data(), 6, &d_unif, &p_unif) == 0);
+        CHECK(std::fabs(d_unif - 1.0f) < 1e-5f);
+        CHECK(p_unif == 2);
+    }
+    {
+        // Confident logits: make output_norm = [1, 0, ...] and output row 0 = [50, 0, ...], other rows = [-50, 0, ...],
+        // and force tok_embd + layers to keep positive x[0] by setting output row 0 huge along a known positive direction.
+        // Even cleaner: compute real normed hidden state direction at pass 0, then set output row 0 = +60 * dir, others = 0.
+        auto w_conf = weights;
+        // Make layer outputs tiny and tok_embd all positive on dim 0 so h_norm_out[0] > 0.5 for every token!
+        for (size_t v = 0; v < mcfg.n_vocab; ++v) {
+            for (size_t d = 0; d < mcfg.n_embd; ++d) {
+                w_conf.tok_embd[v * mcfg.n_embd + d] = (d == 0u) ? 4.0f : 0.0f;
+            }
+        }
+        for (auto & lw : w_conf.layers) {
+            std::fill(lw.wo.begin(), lw.wo.end(), 0.0f);
+            std::fill(lw.ffn_down.begin(), lw.ffn_down.end(), 0.0f);
+            std::fill(lw.ffn_down_exps.begin(), lw.ffn_down_exps.end(), 0.0f);
+            std::fill(lw.ffn_down_shexp.begin(), lw.ffn_down_shexp.end(), 0.0f);
+        }
+        std::fill(w_conf.output_norm.begin(), w_conf.output_norm.end(), 1.0f);
+        std::fill(w_conf.output.begin(), w_conf.output.end(), 0.0f);
+        w_conf.output[0] = 60.0f; // vocab 0 gets logit ~ +60 * sqrt(D), all others 0 -> gap > 300, H ~ 0, d ~ 0!
+
+        const std::string gguf_conf = tmp.register_path("p5_confident.gguf").string();
+        write_synthetic_minicpm5_gguf(gguf_conf, w_conf);
+        ModelPtr m_conf(llama_model_load_from_file(gguf_conf.c_str(), mparams));
+        CHECK(m_conf != nullptr);
+        CtxPtr c_conf(llama_init_from_model_for_loop_probe(m_conf.get(), probe_cp));
+        CHECK(c_conf != nullptr);
+        float d_conf = 1.0f;
+        int32_t p_conf = -1;
+        CHECK(llama_minicpm5_probe_prompt(c_conf.get(), prompt_base.data(), 6, &d_conf, &p_conf) == 0);
+        CHECK(d_conf >= 0.0f && d_conf < 1e-4f);
+        CHECK(p_conf == 0);
+    }
+
+    // 6. Exact threshold equality & std::nextafter adjacent f32 boundary checks
+    {
+        const float d_obs = d_unpad;
+        CHECK(d_obs > 0.02f && d_obs < 0.98f);
+        struct ThreshCase {
+            float easy;
+            float hard;
+            int32_t expected_plan;
+            const char * name;
+        };
+        const ThreshCase cases[] = {
+            { d_obs,                             0.99f,                             1, "d == easy -> 1" },
+            { std::nextafter(d_obs, 1.0f),       0.99f,                             0, "d < easy (nextafter+) -> 0" },
+            { std::nextafter(d_obs, 0.0f),       0.99f,                             1, "d > easy (nextafter-) -> 1" },
+            { 0.01f,                             d_obs,                             2, "d == hard -> 2" },
+            { 0.01f,                             std::nextafter(d_obs, 1.0f),       1, "d < hard (nextafter+) -> 1" },
+            { 0.01f,                             std::nextafter(d_obs, 0.0f),       2, "d > hard (nextafter-) -> 2" },
+        };
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const auto & tc = cases[ci];
+            const auto t_wcfg = make_patch5_q3_auto_wcfg(mcfg, 1u, probe_cap, tc.easy, tc.hard);
+            const auto t_bytes = build_seeded_v3_image(t_wcfg, 5502u);
+            const std::string t_path = tmp.write_exclusive_vec("p5_thresh_" + std::to_string(ci) + ".kloop", t_bytes);
+            ScopedEnvVar env_t("MINICPM5_LOOP_ADAPTER", t_path.c_str());
+            ModelPtr m_t(llama_model_load_from_file(gguf_path.c_str(), mparams));
+            CHECK(m_t != nullptr);
+            CtxPtr c_t(llama_init_from_model_for_loop_probe(m_t.get(), probe_cp));
+            CHECK(c_t != nullptr);
+            float d_got = -1.0f;
+            int32_t p_got = -1;
+            CHECK(llama_minicpm5_probe_prompt(c_t.get(), prompt_base.data(), static_cast<int32_t>(prompt_base.size()), &d_got, &p_got) == 0);
+            CHECK(d_got == d_obs);
+            CHECK(p_got == tc.expected_plan);
+        }
+    }
+}
+
+static void test_patch5_score_mode2_halt_head(int32_t n_gpu_layers, const std::string & tag) {
+    std::cout << "  [Patch5:" << tag << "] score_mode=2 (halting head), reference parity, extremes, skips coda\n";
+    ScopedTempDir tmp;
+
+    SyntheticMiniCPM5Config mcfg;
+    mcfg.n_vocab            = 48;
+    mcfg.n_layer            = 6;
+    mcfg.n_embd             = 32;
+    mcfg.n_head             = 4;
+    mcfg.n_head_kv          = 2;
+    mcfg.n_embd_head        = 8;
+    mcfg.n_ff               = 48;
+    mcfg.n_ff_exp           = 16;
+    mcfg.n_expert           = 24;
+    mcfg.n_expert_used      = 16;
+    mcfg.n_expert_shared    = 1;
+    mcfg.n_layer_dense_lead = 1;
+    mcfg.adversarial_bias   = true;
+    mcfg.seed               = 5601u;
+
+    const auto weights = make_synthetic_minicpm5_weights(mcfg);
+    const std::string gguf_path = tmp.register_path("p5_mode2.gguf").string();
+    write_synthetic_minicpm5_gguf(gguf_path, weights);
+
+    const uint32_t probe_cap = 12u;
+    const auto wcfg = make_patch5_q3_auto_wcfg(mcfg, 2u, probe_cap, 0.35f, 0.65f);
+    const auto kloop_bytes = build_seeded_v3_image(wcfg, 5602u);
+    const std::string kloop_path = tmp.write_exclusive_vec("p5_mode2.kloop", kloop_bytes);
+
+    ScopedEnvVar env_adapter("MINICPM5_LOOP_ADAPTER", kloop_path.c_str());
+    ScopedEnvVar env_lfm2("LFM2_LOOP_ADAPTER", nullptr);
+    ScopedEnvVar env_spec("MINICPM5_LOOP_PASS_SPEC", "auto");
+    ScopedEnvVar env_pidx("MINICPM5_LOOP_PLAN_IDX", nullptr);
+    ScopedEnvVar env_beta("MINICPM5_LOOP_REPULSION_BETA", nullptr);
+    ScopedEnvVar env_pass("MINICPM5_LOOP_PASSES", nullptr);
+    ScopedEnvVar env_kvp("SANDRUNE_KV_POLICY", nullptr);
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = n_gpu_layers;
+    ModelPtr model_owner(llama_model_load_from_file(gguf_path.c_str(), mparams));
+    llama_model * model = model_owner.get();
+    CHECK(model != nullptr);
+    CHECK(llama_model_kloop_v3_scoring_mode(model) == 2u);
+
+    const auto bundle = kv3::parse_kloop_v3(kloop_bytes);
+    std::vector<float> halt_norm, halt_w, halt_b;
+    kv3::decode_f32_span(kloop_bytes.data(), kloop_bytes.size(), bundle.halting_head.norm_weight, halt_norm);
+    kv3::decode_f32_span(kloop_bytes.data(), kloop_bytes.size(), bundle.halting_head.proj_weight, halt_w);
+    kv3::decode_f32_span(kloop_bytes.data(), kloop_bytes.size(), bundle.halting_head.proj_bias,   halt_b);
+
+    const std::vector<llama_token> prompt = { 4, 9, 12, 2, 15, 7, 1, 20 };
+    const std::vector<int32_t> shifted(prompt.begin(), prompt.end() - 1);
+    const auto ref_pass0 = run_reference_minicpm5_v3(weights, kloop_bytes, 0u, shifted, /* probe_pass0_only = */ true);
+    const float ref_d = compute_reference_difficulty_mode2(ref_pass0.core0, mcfg.n_embd, halt_norm, halt_w, halt_b[0]);
+
+    auto probe_cp = make_test_ctx_params(64, probe_cap, probe_cap);
+    CtxPtr probe_ctx(llama_init_from_model_for_loop_probe(model, probe_cp));
+    CHECK(probe_ctx != nullptr);
+
+    float d_unpad = -1.0f, d_pad = -1.0f;
+    int32_t p_unpad = -1, p_pad = -1;
+    CHECK(llama_minicpm5_probe_prompt_ex(probe_ctx.get(), prompt.data(), static_cast<int32_t>(prompt.size()), false, &d_unpad, &p_unpad) == 0);
+    CHECK(llama_minicpm5_probe_prompt_ex(probe_ctx.get(), prompt.data(), static_cast<int32_t>(prompt.size()), true,  &d_pad,   &p_pad)   == 0);
+    const float tol_m2_pad = (n_gpu_layers > 0) ? 2e-4f : 1e-5f;
+    CHECK(std::fabs(d_unpad - ref_d) < 1e-5f);
+    CHECK(std::fabs(d_pad - d_unpad) < tol_m2_pad);
+    CHECK(p_pad == p_unpad);
+
+    // Chunking invariance for score_mode=2
+    {
+        CtxPtr chunk_ctx(llama_init_from_model_for_loop_probe(model, make_test_ctx_params(64, 3, 3)));
+        CHECK(chunk_ctx != nullptr);
+        float d_chk = -1.0f;
+        int32_t p_chk = -1;
+        CHECK(llama_minicpm5_probe_prompt(chunk_ctx.get(), prompt.data(), static_cast<int32_t>(prompt.size()), &d_chk, &p_chk) == 0);
+        CHECK(std::fabs(d_chk - d_unpad) < 1e-5f);
+        CHECK(p_chk == p_unpad);
+    }
+
+    // Score mode 2 MUST NOT run coda / LM head: poison output.weight with NaN and verify score_mode=2 still succeeds bit-identically!
+    {
+        auto w_nan_out = weights;
+        w_nan_out.output[0] = std::numeric_limits<float>::quiet_NaN();
+        const std::string gguf_nan = tmp.register_path("p5_mode2_nan_out.gguf").string();
+        write_synthetic_minicpm5_gguf(gguf_nan, w_nan_out);
+        ModelPtr m_nan(llama_model_load_from_file(gguf_nan.c_str(), mparams));
+        CHECK(m_nan != nullptr);
+        CtxPtr c_nan(llama_init_from_model_for_loop_probe(m_nan.get(), probe_cp));
+        CHECK(c_nan != nullptr);
+        float d_nan = -1.0f;
+        int32_t p_nan = -1;
+        CHECK(llama_minicpm5_probe_prompt(c_nan.get(), prompt.data(), static_cast<int32_t>(prompt.size()), &d_nan, &p_nan) == 0);
+        CHECK(std::fabs(d_nan - d_unpad) < 1e-5f);
+        CHECK(p_nan == p_unpad);
+    }
+
+    // Halting head extremes: hlog >> 0 -> easy (plan 0), hlog == 0 -> medium (plan 1), hlog << 0 -> hard (plan 2)
+    struct HaltExtreme {
+        float bias;
+        float expected_d;
+        int32_t expected_plan;
+    };
+    const HaltExtreme extremes[] = {
+        { +20.0f, 0.0f, 0 },
+        {   0.0f, 0.5f, 1 },
+        { -20.0f, 1.0f, 2 },
+    };
+    for (size_t ei = 0; ei < sizeof(extremes) / sizeof(extremes[0]); ++ei) {
+        auto img = kloop_bytes;
+        const std::vector<float> zero_w(mcfg.n_embd, 0.0f);
+        const std::vector<float> one_b(1u, extremes[ei].bias);
+        patch_kloop_v3_f32_span_and_rehash(img, bundle.halting_head.proj_weight, zero_w);
+        patch_kloop_v3_f32_span_and_rehash(img, bundle.halting_head.proj_bias,   one_b);
+
+        const std::string ep = tmp.write_exclusive_vec("p5_mode2_ext_" + std::to_string(ei) + ".kloop", img);
+        ScopedEnvVar env_ext("MINICPM5_LOOP_ADAPTER", ep.c_str());
+        ModelPtr m_ext(llama_model_load_from_file(gguf_path.c_str(), mparams));
+        CHECK(m_ext != nullptr);
+        CtxPtr c_ext(llama_init_from_model_for_loop_probe(m_ext.get(), probe_cp));
+        CHECK(c_ext != nullptr);
+        float d_ext = -1.0f;
+        int32_t p_ext = -1;
+        CHECK(llama_minicpm5_probe_prompt(c_ext.get(), prompt.data(), static_cast<int32_t>(prompt.size()), &d_ext, &p_ext) == 0);
+        CHECK(std::fabs(d_ext - extremes[ei].expected_d) < 1e-5f);
+        CHECK(p_ext == extremes[ei].expected_plan);
+    }
+}
+
+static void test_patch5_mixed_tier_interleaving_and_probe_kv_isolation(int32_t n_gpu_layers, const std::string & tag) {
+    std::cout << "  [Patch5:" << tag << "] mixed-tier interleaving across 3 plan contexts + probe KV isolation\n";
+    ScopedTempDir tmp;
+
+    SyntheticMiniCPM5Config mcfg;
+    mcfg.n_vocab            = 48;
+    mcfg.n_layer            = 6;
+    mcfg.n_embd             = 32;
+    mcfg.n_head             = 4;
+    mcfg.n_head_kv          = 2;
+    mcfg.n_embd_head        = 8;
+    mcfg.n_ff               = 48;
+    mcfg.n_ff_exp           = 16;
+    mcfg.n_expert           = 24;
+    mcfg.n_expert_used      = 16;
+    mcfg.n_expert_shared    = 1;
+    mcfg.n_layer_dense_lead = 1;
+    mcfg.adversarial_bias   = true;
+    mcfg.seed               = 5701u;
+
+    const auto weights = make_synthetic_minicpm5_weights(mcfg);
+    const std::string gguf_path = tmp.register_path("p5_mixed.gguf").string();
+    write_synthetic_minicpm5_gguf(gguf_path, weights);
+
+    const auto wcfg = make_patch5_q3_auto_wcfg(mcfg, 1u, 16u, 0.35f, 0.65f);
+    const auto kloop_bytes = build_seeded_v3_image(wcfg, 5702u);
+    const std::string kloop_path = tmp.write_exclusive_vec("p5_mixed.kloop", kloop_bytes);
+
+    ScopedEnvVar env_adapter("MINICPM5_LOOP_ADAPTER", kloop_path.c_str());
+    ScopedEnvVar env_lfm2("LFM2_LOOP_ADAPTER", nullptr);
+    ScopedEnvVar env_spec("MINICPM5_LOOP_PASS_SPEC", "auto");
+    ScopedEnvVar env_pidx("MINICPM5_LOOP_PLAN_IDX", nullptr);
+    ScopedEnvVar env_beta("MINICPM5_LOOP_REPULSION_BETA", nullptr);
+    ScopedEnvVar env_pass("MINICPM5_LOOP_PASSES", nullptr);
+    ScopedEnvVar env_kvp("SANDRUNE_KV_POLICY", nullptr);
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = n_gpu_layers;
+    ModelPtr model_owner(llama_model_load_from_file(gguf_path.c_str(), mparams));
+    llama_model * model = model_owner.get();
+    CHECK(model != nullptr);
+
+    // 1 probe context + 3 plan-pinned production contexts sharing ONE read-only model
+    CtxPtr probe_ctx(llama_init_from_model_for_loop_probe(model, make_test_ctx_params(64, 16, 16)));
+    CtxPtr ctx_p0(llama_init_from_model_with_loop_plan(model, make_test_ctx_params(128, 16, 16), 0));
+    CtxPtr ctx_p1(llama_init_from_model_with_loop_plan(model, make_test_ctx_params(128, 16, 16), 1));
+    CtxPtr ctx_p2(llama_init_from_model_with_loop_plan(model, make_test_ctx_params(128, 16, 16), 2));
+    CHECK(probe_ctx != nullptr && ctx_p0 != nullptr && ctx_p1 != nullptr && ctx_p2 != nullptr);
+
+    // Verify distinct cryptographic digests across probe, plan 0, plan 1, plan 2
+    std::array<uint8_t, 32> dig_probe{}, dig_p0{}, dig_p1{}, dig_p2{};
+    CHECK(llama_context_kloop_v3_plan_digest(probe_ctx.get(), dig_probe.data()));
+    CHECK(llama_context_kloop_v3_plan_digest(ctx_p0.get(),    dig_p0.data()));
+    CHECK(llama_context_kloop_v3_plan_digest(ctx_p1.get(),    dig_p1.data()));
+    CHECK(llama_context_kloop_v3_plan_digest(ctx_p2.get(),    dig_p2.data()));
+    CHECK(dig_probe != dig_p0 && dig_probe != dig_p1 && dig_probe != dig_p2);
+    CHECK(dig_p0 != dig_p1 && dig_p0 != dig_p2 && dig_p1 != dig_p2);
+    CHECK(llama_context_kloop_v3_plan_index(ctx_p0.get()) == 0);
+    CHECK(llama_context_kloop_v3_plan_index(ctx_p1.get()) == 1);
+    CHECK(llama_context_kloop_v3_plan_index(ctx_p2.get()) == 2);
+    CHECK(llama_context_kloop_v3_role(ctx_p0.get()) == 0u);
+    CHECK(llama_context_kloop_v3_role(probe_ctx.get()) == 1u);
+
+    // Interleave prefills + decode steps across all 3 tiers + probes in between
+    const std::vector<int32_t> seq0 = { 2, 5, 8, 11 };
+    const std::vector<int32_t> seq1 = { 3, 6, 9, 12 };
+    const std::vector<int32_t> seq2 = { 4, 7, 10, 13 };
+
+    CHECK(decode_tokens_single_seq(ctx_p0.get(), { seq0[0], seq0[1] }, 0, 0, false) == 0);
+    float d_mid = 0.0f;
+    int32_t p_mid = -1;
+    CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), seq1.data(), 4, &d_mid, &p_mid) == 0);
+    CHECK(decode_tokens_single_seq(ctx_p1.get(), { seq1[0], seq1[1] }, 0, 0, false) == 0);
+    CHECK(decode_tokens_single_seq(ctx_p2.get(), { seq2[0], seq2[1] }, 0, 0, false) == 0);
+
+    CHECK(decode_tokens_single_seq(ctx_p2.get(), { seq2[2] }, 2, 0, false) == 0);
+    CHECK(decode_tokens_single_seq(ctx_p0.get(), { seq0[2] }, 2, 0, false) == 0);
+    CHECK(decode_tokens_single_seq(ctx_p1.get(), { seq1[2] }, 2, 0, false) == 0);
+
+    std::vector<float> lg0, lg1, lg2;
+    CHECK(decode_tokens_single_seq(ctx_p1.get(), { seq1[3] }, 3, 0, false, &lg1, mcfg.n_vocab) == 0);
+    CHECK(llama_minicpm5_probe_prompt_ex(probe_ctx.get(), seq2.data(), 4, true, &d_mid, &p_mid) == 0);
+    CHECK(decode_tokens_single_seq(ctx_p2.get(), { seq2[3] }, 3, 0, false, &lg2, mcfg.n_vocab) == 0);
+    CHECK(decode_tokens_single_seq(ctx_p0.get(), { seq0[3] }, 3, 0, false, &lg0, mcfg.n_vocab) == 0);
+
+    const float tol = (n_gpu_layers > 0) ? 2e-3f : 2e-4f;
+    const auto ref0 = run_reference_minicpm5_v3(weights, kloop_bytes, 0u, seq0);
+    const auto ref1 = run_reference_minicpm5_v3(weights, kloop_bytes, 1u, seq1);
+    const auto ref2 = run_reference_minicpm5_v3(weights, kloop_bytes, 2u, seq2);
+    const std::vector<float> ref0_last(ref0.logits.end() - mcfg.n_vocab, ref0.logits.end());
+    const std::vector<float> ref1_last(ref1.logits.end() - mcfg.n_vocab, ref1.logits.end());
+    const std::vector<float> ref2_last(ref2.logits.end() - mcfg.n_vocab, ref2.logits.end());
+    CHECK(max_abs_diff(lg0, ref0_last) < tol);
+    CHECK(max_abs_diff(lg1, ref1_last) < tol);
+    CHECK(max_abs_diff(lg2, ref2_last) < tol);
+
+    // Probe KV isolation:
+    // 1. Probe KV is empty after probe_prompt
+    CHECK(llama_memory_seq_pos_max(llama_get_memory(probe_ctx.get()), 0) == -1);
+    // 2. Direct decode on probe_ctx is rejected fail-closed
+    CHECK(decode_tokens_single_seq(probe_ctx.get(), { 1, 2 }, 0, 0, false) < 0);
+    // 3. Probe serialized state CANNOT restore into ANY production context (plan 0, 1, or 2)
+    {
+        const size_t sz_probe = llama_state_seq_get_size(probe_ctx.get(), 0);
+        CHECK(sz_probe > 0u);
+        std::vector<uint8_t> buf_probe(sz_probe);
+        CHECK(llama_state_seq_get_data(probe_ctx.get(), buf_probe.data(), buf_probe.size(), 0) == sz_probe);
+        CHECK(llama_state_seq_set_data(ctx_p0.get(), buf_probe.data(), buf_probe.size(), 0) == 0u);
+        CHECK(llama_state_seq_set_data(ctx_p1.get(), buf_probe.data(), buf_probe.size(), 0) == 0u);
+        CHECK(llama_state_seq_set_data(ctx_p2.get(), buf_probe.data(), buf_probe.size(), 0) == 0u);
+    }
+    // 4. Production serialized state CANNOT restore into probe_ctx
+    {
+        const size_t sz_p0 = llama_state_seq_get_size(ctx_p0.get(), 0);
+        CHECK(sz_p0 > 0u);
+        std::vector<uint8_t> buf_p0(sz_p0);
+        CHECK(llama_state_seq_get_data(ctx_p0.get(), buf_p0.data(), buf_p0.size(), 0) == sz_p0);
+        CHECK(llama_state_seq_set_data(probe_ctx.get(), buf_p0.data(), buf_p0.size(), 0) == 0u);
+    }
+}
+
+static void test_patch5_error_handling_and_nonfinite_refusal(int32_t n_gpu_layers, const std::string & tag) {
+    std::cout << "  [Patch5:" << tag << "] fail-closed error handling, invalid args/plans, nonfinite refusal + KV clear\n";
+    ScopedTempDir tmp;
+
+    SyntheticMiniCPM5Config mcfg;
+    mcfg.n_vocab            = 48;
+    mcfg.n_layer            = 6;
+    mcfg.n_embd             = 32;
+    mcfg.n_head             = 4;
+    mcfg.n_head_kv          = 2;
+    mcfg.n_embd_head        = 8;
+    mcfg.n_ff               = 48;
+    mcfg.n_ff_exp           = 16;
+    mcfg.n_expert           = 24;
+    mcfg.n_expert_used      = 16;
+    mcfg.n_expert_shared    = 1;
+    mcfg.n_layer_dense_lead = 1;
+    mcfg.adversarial_bias   = true;
+    mcfg.seed               = 5801u;
+
+    const auto weights = make_synthetic_minicpm5_weights(mcfg);
+    const std::string gguf_path = tmp.register_path("p5_err.gguf").string();
+    write_synthetic_minicpm5_gguf(gguf_path, weights);
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = n_gpu_layers;
+    mparams.load_mode    = LLAMA_LOAD_MODE_NONE; // writable so we can inject NaN into output tensor
+
+    // 1. Stock model rejects both plan and probe constructors
+    {
+        ScopedEnvVar env_adapter("MINICPM5_LOOP_ADAPTER", nullptr);
+        ScopedEnvVar env_lfm2("LFM2_LOOP_ADAPTER", nullptr);
+        ScopedEnvVar env_spec("MINICPM5_LOOP_PASS_SPEC", nullptr);
+        ModelPtr m_stock(llama_model_load_from_file(gguf_path.c_str(), mparams));
+        CHECK(m_stock != nullptr);
+        CHECK(!llama_model_kloop_v3_is_active(m_stock.get()));
+        CHECK(!llama_model_kloop_v3_is_auto(m_stock.get()));
+        const auto cp = make_test_ctx_params(64, 16, 16);
+        CHECK(llama_init_from_model_with_loop_plan(m_stock.get(), cp, 0) == nullptr);
+        CHECK(llama_init_from_model_for_loop_probe(m_stock.get(), cp) == nullptr);
+    }
+
+    // 2. Fixed Q=1 v3 bundle accepts plan 0, rejects plan 1 / -1 and probe constructor
+    {
+        WireBuilderConfig fixed_cfg = make_patch5_q3_auto_wcfg(mcfg, 0u, 0u, 0.0f, 0.0f);
+        fixed_cfg.plans.resize(1);
+        const auto fixed_bytes = build_seeded_v3_image(fixed_cfg, 5802u);
+        const std::string fixed_path = tmp.write_exclusive_vec("p5_fixed_q1.kloop", fixed_bytes);
+        ScopedEnvVar env_adapter("MINICPM5_LOOP_ADAPTER", fixed_path.c_str());
+        ScopedEnvVar env_spec("MINICPM5_LOOP_PASS_SPEC", "fixed");
+        ModelPtr m_fixed(llama_model_load_from_file(gguf_path.c_str(), mparams));
+        CHECK(m_fixed != nullptr);
+        CHECK(llama_model_kloop_v3_is_active(m_fixed.get()));
+        CHECK(!llama_model_kloop_v3_is_auto(m_fixed.get()));
+        const auto cp = make_test_ctx_params(64, 16, 16);
+        CtxPtr c0(llama_init_from_model_with_loop_plan(m_fixed.get(), cp, 0));
+        CHECK(c0 != nullptr);
+        CHECK(llama_init_from_model_with_loop_plan(m_fixed.get(), cp, 1) == nullptr);
+        CHECK(llama_init_from_model_with_loop_plan(m_fixed.get(), cp, -1) == nullptr);
+        CHECK(llama_init_from_model_for_loop_probe(m_fixed.get(), cp) == nullptr);
+    }
+
+    // 3. Auto Q=3 bundle error paths + nonfinite score refusal
+    {
+        const auto wcfg = make_patch5_q3_auto_wcfg(mcfg, 1u, 12u, 0.35f, 0.65f);
+        const auto kloop_bytes = build_seeded_v3_image(wcfg, 5803u);
+        const std::string kloop_path = tmp.write_exclusive_vec("p5_err_q3.kloop", kloop_bytes);
+        ScopedEnvVar env_adapter("MINICPM5_LOOP_ADAPTER", kloop_path.c_str());
+        ScopedEnvVar env_spec("MINICPM5_LOOP_PASS_SPEC", "auto");
+        ScopedEnvVar env_pidx("MINICPM5_LOOP_PLAN_IDX", nullptr);
+
+        ModelPtr m_auto(llama_model_load_from_file(gguf_path.c_str(), mparams));
+        CHECK(m_auto != nullptr);
+        const auto cp = make_test_ctx_params(64, 16, 16);
+
+        // Null / out-of-range / default-without-plan admission failures
+        CHECK(llama_init_from_model_with_loop_plan(nullptr, cp, 0) == nullptr);
+        CHECK(llama_init_from_model_with_loop_plan(m_auto.get(), cp, -1) == nullptr);
+        CHECK(llama_init_from_model_with_loop_plan(m_auto.get(), cp, 3) == nullptr);
+        CHECK(llama_init_from_model_for_loop_probe(nullptr, cp) == nullptr);
+        CHECK(llama_init_from_model(m_auto.get(), cp) == nullptr);
+
+        CtxPtr probe_ctx(llama_init_from_model_for_loop_probe(m_auto.get(), cp));
+        CtxPtr prod_ctx(llama_init_from_model_with_loop_plan(m_auto.get(), cp, 0));
+        CHECK(probe_ctx != nullptr && prod_ctx != nullptr);
+
+        const llama_token toks[4] = { 1, 2, 3, 4 };
+        float score = 0.0f;
+        int32_t plan = -1;
+
+        // Invalid probe_prompt arguments
+        CHECK(llama_minicpm5_probe_prompt(nullptr,         toks,     4, &score, &plan) < 0);
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), nullptr,  4, &score, &plan) < 0);
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), toks,     0, &score, &plan) < 0);
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), toks,    -3, &score, &plan) < 0);
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), toks,     4, nullptr, &plan) < 0);
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), toks,     4, &score, nullptr) < 0);
+        CHECK(llama_minicpm5_probe_prompt(prod_ctx.get(),  toks,     4, &score, &plan) < 0);
+
+        // Out-of-range token IDs
+        const llama_token bad_tok_neg[2] = { -1, 2 };
+        const llama_token bad_tok_hi[2]  = { 1, static_cast<llama_token>(mcfg.n_vocab) };
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), bad_tok_neg, 2, &score, &plan) < 0);
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), bad_tok_hi,  2, &score, &plan) < 0);
+
+        // TLS T=1 bypass MUST be rejected on both U=1 and U>=2
+        llama_minicpm5_set_active_passes(1);
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), toks, 1, &score, &plan) < 0);
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), toks, 4, &score, &plan) < 0);
+        llama_minicpm5_set_active_passes(0);
+
+        // Nonfinite score refusal + scratch probe KV cleared on error path
+        ggml_tensor * out_t = m_auto->output;
+        CHECK(out_t != nullptr);
+        std::vector<float> orig_out(static_cast<size_t>(ggml_nelements(out_t)), 0.0f);
+        ggml_backend_tensor_get(out_t, orig_out.data(), 0, orig_out.size() * sizeof(float));
+
+        std::vector<float> nan_out = orig_out;
+        nan_out[0] = std::numeric_limits<float>::quiet_NaN();
+        ggml_backend_tensor_set(out_t, nan_out.data(), 0, nan_out.size() * sizeof(float));
+
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), toks, 4, &score, &plan) < 0);
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(probe_ctx.get()), 0) == -1);
+
+        // Restore finite weights -> subsequent probe succeeds cleanly!
+        ggml_backend_tensor_set(out_t, orig_out.data(), 0, orig_out.size() * sizeof(float));
+        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), toks, 4, &score, &plan) == 0);
+        CHECK(std::isfinite(score));
+        CHECK(plan >= 0 && plan <= 2);
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(probe_ctx.get()), 0) == -1);
+    }
+}
 #endif
 
 } // namespace
@@ -5310,12 +6087,20 @@ int main(int argc, char ** argv) {
     test_patch4_virtual_kv_isolation_lifecycle_and_state_binding(0, "CPU");
     test_patch4_checked_finite_fail_closed_and_kv_rollback(0, "CPU");
     test_patch4_stock_and_legacy_v2_regression(0, "CPU");
+    test_patch5_score_mode1_controller_and_reference(0, "CPU");
+    test_patch5_score_mode2_halt_head(0, "CPU");
+    test_patch5_mixed_tier_interleaving_and_probe_kv_isolation(0, "CPU");
+    test_patch5_error_handling_and_nonfinite_refusal(0, "CPU");
     if (has_gpu_backend) {
         test_patch4_expert_iso_q3_hard_coverage_and_parity(999, "Vulkan");
         test_patch4_wavefront_bridge_and_all_modes(999, "Vulkan");
         test_patch4_virtual_kv_isolation_lifecycle_and_state_binding(999, "Vulkan");
         test_patch4_checked_finite_fail_closed_and_kv_rollback(999, "Vulkan");
         test_patch4_stock_and_legacy_v2_regression(999, "Vulkan");
+        test_patch5_score_mode1_controller_and_reference(999, "Vulkan");
+        test_patch5_score_mode2_halt_head(999, "Vulkan");
+        test_patch5_mixed_tier_interleaving_and_probe_kv_isolation(999, "Vulkan");
+        test_patch5_error_handling_and_nonfinite_refusal(999, "Vulkan");
     }
     llama_backend_free();
 #else

@@ -2421,6 +2421,11 @@ struct llama_model_minicpm5_moe : public llama_model_base {
         return loop_v3_active();
     }
 
+    bool     kloop_v3_is_auto() const override;
+    bool     kloop_v3_can_probe() const override;
+    uint32_t kloop_v3_scoring_mode() const override;
+    uint32_t kloop_v3_probe_cap() const override;
+    bool     kloop_v3_thresholds(float & out_easy, float & out_hard) const override;
     int32_t  kloop_v3_physical_layer(int32_t slot) const override;
     uint32_t kloop_v3_num_plans() const override;
     int32_t  kloop_v3_resolve_plan_index(int32_t requested_plan) const override;
