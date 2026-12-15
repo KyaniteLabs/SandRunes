@@ -435,6 +435,10 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
         auto parsed_bundle = std::make_shared<kv3::KloopV3Bundle>(kv3::parse_kloop_v3(snapshot));
 
         // Verify physical GGUF uniformity & full-GQA compatibility before mutating hparams
+        if (hparams.n_layer_nextn != 0u) {
+            throw std::runtime_error(
+                "MINICPM5_LOOP_ADAPTER: .kloop v3 forbids nextn_predict_layers > 0");
+        }
         const uint32_t n_phys = hparams.n_layer();
         bool full_gqa = true;
         for (uint32_t il = 0u; il < n_phys; ++il) {

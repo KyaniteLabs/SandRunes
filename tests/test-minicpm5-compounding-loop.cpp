@@ -5,6 +5,7 @@
 #include "kyanite_sha256.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +23,10 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
 #endif
 
 namespace kv3 = kyanite::minicpm5_kloop_v3;
@@ -61,6 +66,44 @@ void require_throws(Fn && fn, const char * desc, const char * substr, const char
 }
 
 #define CHECK_THROWS(expr, substr) require_throws([&]() { (expr); }, #expr, (substr), __FILE__, __LINE__)
+
+// Shared write/close/unlink loop with partial-write, EINTR, and cleanup guarantees.
+// WriteFn(const uint8_t * ptr, size_t rem, int & err_out) -> ptrdiff_t (>0 bytes written, <=0 failure)
+// CloseFn() -> int (0 on success, non-zero on failure)
+// UnlinkFn() -> void (best-effort removal of partial file on any error)
+template <typename WriteFn, typename CloseFn, typename UnlinkFn>
+void write_all_and_close_checked(
+    const uint8_t * data,
+    size_t          len,
+    const std::string & path_desc,
+    WriteFn &&      write_fn,
+    CloseFn &&      close_fn,
+    UnlinkFn &&     unlink_fn) {
+
+    size_t off = 0u;
+    while (off < len) {
+        int err = 0;
+        const std::ptrdiff_t n = write_fn(data + off, len - off, err);
+        if (n < 0) {
+            if (err == EINTR) {
+                continue;
+            }
+            (void) close_fn();
+            unlink_fn();
+            throw std::runtime_error("ScopedTempDir: write failed for " + path_desc);
+        }
+        if (n == 0) {
+            (void) close_fn();
+            unlink_fn();
+            throw std::runtime_error("ScopedTempDir: zero-byte short write for " + path_desc);
+        }
+        off += static_cast<size_t>(n);
+    }
+    if (close_fn() != 0) {
+        unlink_fn();
+        throw std::runtime_error("ScopedTempDir: close failed for " + path_desc);
+    }
+}
 
 // Exclusive RAII temporary directory/file helper (never touches pre-existing files)
 class ScopedTempDir {
@@ -107,23 +150,47 @@ public:
 
     std::filesystem::path write_exclusive(const std::string & name, const uint8_t * data, size_t len) {
         const std::filesystem::path p = dir_ / name;
+        auto unlink_partial = [&]() {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        };
 #if defined(__unix__) || defined(__APPLE__)
         const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
         if (fd < 0) {
             throw std::runtime_error("ScopedTempDir: exclusive open failed for " + p.string());
         }
-        size_t off = 0u;
-        while (off < len) {
-            const ssize_t n = ::write(fd, data + off, len - off);
-            if (n <= 0) {
-                ::close(fd);
-                std::error_code ec;
-                std::filesystem::remove(p, ec);
-                throw std::runtime_error("ScopedTempDir: write failed for " + p.string());
-            }
-            off += static_cast<size_t>(n);
+        write_all_and_close_checked(
+            data, len, p.string(),
+            [fd](const uint8_t * ptr, size_t rem, int & err) -> std::ptrdiff_t {
+                errno = 0;
+                const ssize_t rc = ::write(fd, ptr, rem);
+                if (rc < 0) {
+                    err = errno;
+                }
+                return static_cast<std::ptrdiff_t>(rc);
+            },
+            [fd]() -> int { return ::close(fd); },
+            unlink_partial);
+#elif defined(_WIN32)
+        const std::string ps = p.string();
+        const int fd = ::_open(ps.c_str(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY, _S_IREAD | _S_IWRITE);
+        if (fd < 0) {
+            throw std::runtime_error("ScopedTempDir: exclusive _open failed for " + ps);
         }
-        ::close(fd);
+        write_all_and_close_checked(
+            data, len, ps,
+            [fd](const uint8_t * ptr, size_t rem, int & err) -> std::ptrdiff_t {
+                const unsigned int chunk = static_cast<unsigned int>(
+                    rem > (1u << 24) ? (1u << 24) : rem);
+                errno = 0;
+                const int rc = ::_write(fd, ptr, chunk);
+                if (rc < 0) {
+                    err = errno;
+                }
+                return static_cast<std::ptrdiff_t>(rc);
+            },
+            [fd]() -> int { return ::_close(fd); },
+            unlink_partial);
 #else
         if (std::filesystem::exists(p)) {
             throw std::runtime_error("ScopedTempDir: target file already exists: " + p.string());
@@ -134,9 +201,16 @@ public:
         }
         if (len > 0u) {
             ofs.write(reinterpret_cast<const char *>(data), static_cast<std::streamsize>(len));
+            if (!ofs) {
+                ofs.close();
+                unlink_partial();
+                throw std::runtime_error("ScopedTempDir: write failed for " + p.string());
+            }
         }
+        ofs.close();
         if (!ofs) {
-            throw std::runtime_error("ScopedTempDir: write failed for " + p.string());
+            unlink_partial();
+            throw std::runtime_error("ScopedTempDir: close failed for " + p.string());
         }
 #endif
         created_files_.push_back(p);
@@ -1373,18 +1447,59 @@ void test_p1_2_kv_override_rejection() {
     kv3::reject_conflicting_v3_kv_overrides({});
     kv3::reject_conflicting_v3_kv_overrides({ "general.name", "minicpm5_moe.context_length" });
 
-    // Explicit --override-kv on expert_used_count and all v3-validated GGUF baseline keys MUST fail
+    // Explicit --override-kv on expert_used_count, nextn_predict_layers,
+    // attention.head_count_kv, and ALL admission-affecting architecture keys MUST fail
     const std::vector<std::string> forbidden_keys = {
-        "minicpm5_moe.expert_used_count",
-        "minicpm5_moe.expert_count",
+        "general.architecture",
         "minicpm5_moe.block_count",
+        "minicpm5_moe.nextn_predict_layers",
         "minicpm5_moe.embedding_length",
+        "minicpm5_moe.embedding_length_out",
         "minicpm5_moe.leading_dense_block_count",
+        "minicpm5_moe.feed_forward_length",
+        "minicpm5_moe.expert_feed_forward_length",
+        "minicpm5_moe.expert_shared_feed_forward_length",
+        "minicpm5_moe.expert_count",
+        "minicpm5_moe.expert_used_count",
+        "minicpm5_moe.expert_shared_count",
         "minicpm5_moe.expert_group_count",
         "minicpm5_moe.expert_group_used_count",
         "minicpm5_moe.expert_weights_scale",
         "minicpm5_moe.expert_weights_norm",
         "minicpm5_moe.expert_gating_func",
+        "minicpm5_moe.attention.head_count",
+        "minicpm5_moe.attention.head_count_kv",
+        "minicpm5_moe.attention.key_length",
+        "minicpm5_moe.attention.value_length",
+        "minicpm5_moe.attention.key_length_swa",
+        "minicpm5_moe.attention.value_length_swa",
+        "minicpm5_moe.attention.layer_norm_rms_epsilon",
+        "minicpm5_moe.attention.causal",
+        "minicpm5_moe.attention.sliding_window",
+        "minicpm5_moe.attention.sliding_window_pattern",
+        "minicpm5_moe.attention.rope_pattern",
+        "minicpm5_moe.attention.kv_source_layers",
+        "minicpm5_moe.attention.kv_source_map",
+        "minicpm5_moe.attention.shared_kv_layers",
+        "minicpm5_moe.attention.recurrent_layers",
+        "minicpm5_moe.rope.dimension_count",
+        "minicpm5_moe.rope.dimension_count_swa",
+        "minicpm5_moe.rope.dimension_sections",
+        "minicpm5_moe.rope.section_order",
+        "minicpm5_moe.rope.freq_base",
+        "minicpm5_moe.rope.freq_base_swa",
+        "minicpm5_moe.rope.scale_linear",
+        "minicpm5_moe.rope.scaling.type",
+        "minicpm5_moe.rope.scaling.factor",
+        "minicpm5_moe.rope.scaling.alpha",
+        "minicpm5_moe.rope.scaling.attn_factor",
+        "minicpm5_moe.rope.scaling.original_context_length",
+        "minicpm5_moe.rope.scaling.finetuned",
+        "minicpm5_moe.rope.scaling.yarn_log_multiplier",
+        "minicpm5_moe.rope.scaling.yarn_ext_factor",
+        "minicpm5_moe.rope.scaling.yarn_attn_factor",
+        "minicpm5_moe.rope.scaling.yarn_beta_fast",
+        "minicpm5_moe.rope.scaling.yarn_beta_slow",
     };
     for (const std::string & key : forbidden_keys) {
         CHECK_THROWS(kv3::reject_conflicting_v3_kv_overrides({ "general.name", key }), "kv_override");
@@ -1452,6 +1567,83 @@ void test_p2_5_shared_sha256_parity() {
     CHECK(abc_shared == abc_kv3);
 }
 
+void test_p2_6_scoped_temp_exclusive_and_cleanup() {
+    const std::vector<uint8_t> payload = { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u };
+
+    // 1. Exclusive creation forbids overwriting an existing filename in the same temp dir
+    std::filesystem::path dir_path;
+    {
+        ScopedTempDir tmp;
+        dir_path = tmp.path();
+        (void) tmp.write_exclusive("dup.kloop", payload.data(), payload.size());
+        CHECK_THROWS(tmp.write_exclusive("dup.kloop", payload.data(), payload.size()), "exclusive");
+    }
+    CHECK(!std::filesystem::exists(dir_path));
+
+    // 2. Partial writes + EINTR retry complete writing all bytes and close cleanly
+    {
+        std::vector<uint8_t> sink;
+        int  calls    = 0;
+        bool closed   = false;
+        bool unlinked = false;
+        write_all_and_close_checked(
+            payload.data(), payload.size(), "partial_ok.kloop",
+            [&](const uint8_t * ptr, size_t rem, int & err) -> std::ptrdiff_t {
+                ++calls;
+                if (calls == 2) {
+                    err = EINTR;
+                    return -1;
+                }
+                const size_t take = rem > 3u ? 3u : rem;
+                sink.insert(sink.end(), ptr, ptr + take);
+                return static_cast<std::ptrdiff_t>(take);
+            },
+            [&]() -> int { closed = true; return 0; },
+            [&]() { unlinked = true; });
+        CHECK(sink == payload);
+        CHECK(closed);
+        CHECK(!unlinked);
+    }
+
+    // 3. Mid-write error closes and unlinks the partial file
+    {
+        int  calls    = 0;
+        bool closed   = false;
+        bool unlinked = false;
+        CHECK_THROWS(
+            write_all_and_close_checked(
+                payload.data(), payload.size(), "mid_write_fail.kloop",
+                [&](const uint8_t *, size_t rem, int & err) -> std::ptrdiff_t {
+                    ++calls;
+                    if (calls == 1) {
+                        return static_cast<std::ptrdiff_t>(rem > 4u ? 4u : rem);
+                    }
+                    err = EIO;
+                    return -1;
+                },
+                [&]() -> int { closed = true; return 0; },
+                [&]() { unlinked = true; }),
+            "write failed");
+        CHECK(closed);
+        CHECK(unlinked);
+    }
+
+    // 4. Close error unlinks the file
+    {
+        bool unlinked = false;
+        CHECK_THROWS(
+            write_all_and_close_checked(
+                payload.data(), payload.size(), "close_fail.kloop",
+                [](const uint8_t *, size_t rem, int &) -> std::ptrdiff_t {
+                    return static_cast<std::ptrdiff_t>(rem);
+                },
+                []() -> int { return -1; },
+                [&]() { unlinked = true; }),
+            "close failed");
+        CHECK(unlinked);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1469,6 +1661,7 @@ int main() {
     test_p2_3_slot_lookup_internal_stride();
     test_p2_4_noncanonical_headless_halt_threshold();
     test_p2_5_shared_sha256_parity();
+    test_p2_6_scoped_temp_exclusive_and_cleanup();
 
     if (g_tests_failed != 0) {
         std::cerr << "FAILED: " << g_tests_failed << " / " << g_tests_run << " checks failed\n";

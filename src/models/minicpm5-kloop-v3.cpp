@@ -1434,24 +1434,75 @@ void reject_conflicting_v3_env(const EnvOverrides & env) {
 }
 
 void reject_conflicting_v3_kv_overrides(const std::vector<std::string> & override_keys) {
-    static const char * const kProtectedSuffixes[] = {
+    // Exhaustive list of architecture-relative GGUF keys read by llama_model::load_hparams()
+    // and llama_model_minicpm5_moe::load_arch_hparams() that affect .kloop v3 admission,
+    // physical geometry, full-GQA/KV/RoPE invariants, or MoE routing semantics.
+    static const char * const kProtectedArchRelativeKeys[] = {
+        // Architecture / layer / embedding / FFN geometry
         "block_count",
+        "nextn_predict_layers",
         "embedding_length",
+        "embedding_length_out",
         "leading_dense_block_count",
+        "feed_forward_length",
+        "expert_feed_forward_length",
+        "expert_shared_feed_forward_length",
+        // MoE routing & weighting
         "expert_count",
         "expert_used_count",
+        "expert_shared_count",
         "expert_group_count",
         "expert_group_used_count",
         "expert_weights_scale",
         "expert_weights_norm",
         "expert_gating_func",
+        // Attention / full-GQA / KV / SWA / recurrent
+        "attention.head_count",
+        "attention.head_count_kv",
+        "attention.key_length",
+        "attention.value_length",
+        "attention.key_length_swa",
+        "attention.value_length_swa",
+        "attention.layer_norm_rms_epsilon",
+        "attention.causal",
+        "attention.sliding_window",
+        "attention.sliding_window_pattern",
+        "attention.rope_pattern",
+        "attention.kv_source_layers",
+        "attention.kv_source_map",
+        "attention.shared_kv_layers",
+        "attention.recurrent_layers",
+        // RoPE parameters
+        "rope.dimension_count",
+        "rope.dimension_count_swa",
+        "rope.dimension_sections",
+        "rope.section_order",
+        "rope.freq_base",
+        "rope.freq_base_swa",
+        "rope.scale_linear",
+        "rope.scaling.type",
+        "rope.scaling.factor",
+        "rope.scaling.alpha",
+        "rope.scaling.attn_factor",
+        "rope.scaling.original_context_length",
+        "rope.scaling.finetuned",
+        "rope.scaling.yarn_log_multiplier",
+        "rope.scaling.yarn_ext_factor",
+        "rope.scaling.yarn_attn_factor",
+        "rope.scaling.yarn_beta_fast",
+        "rope.scaling.yarn_beta_slow",
     };
 
     for (const std::string & key : override_keys) {
+        if (key == "general.architecture") {
+            detail::fail_msg("kv_override",
+                "explicit --override-kv for '" + key +
+                "' is forbidden with .kloop v3 (adapter must match original physical GGUF)");
+        }
         const size_t dot = key.find('.');
-        const std::string suffix = (dot == std::string::npos) ? key : key.substr(dot + 1u);
-        for (const char * prot : kProtectedSuffixes) {
-            if (suffix == prot || key == prot) {
+        const std::string rel = (dot == std::string::npos) ? key : key.substr(dot + 1u);
+        for (const char * prot : kProtectedArchRelativeKeys) {
+            if (rel == prot || key == prot) {
                 detail::fail_msg("kv_override",
                     "explicit --override-kv for '" + key +
                     "' is forbidden with .kloop v3 (adapter must match original physical GGUF)");
