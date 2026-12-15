@@ -5556,15 +5556,16 @@ static void test_patch5_score_mode1_controller_and_reference(int32_t n_gpu_layer
         CHECK(perf_pad.n_reused >= 2);
     }
 
-    // 4. Chunking invariance: identical prefix under n_ubatch = 1, 3, 4, 12 gives identical d and plan
+    // 4. Microbatch invariance: caller-requested n_ubatch = 1, 3, 4 normalizes to canonical probe window -> bit-exact d and plan
     for (uint32_t ub : { 1u, 3u, 4u }) {
         CtxPtr chunk_ctx(llama_init_from_model_for_loop_probe(model, make_test_ctx_params(64, ub, ub)));
         CHECK(chunk_ctx != nullptr);
+        CHECK(llama_n_ubatch(chunk_ctx.get()) == probe_cap - 1u);
         float d_chk = -1.0f;
         int32_t p_chk = -1;
         CHECK(llama_minicpm5_probe_prompt(chunk_ctx.get(), prompt_base.data(), static_cast<int32_t>(prompt_base.size()), &d_chk, &p_chk) == 0);
-        CHECK(std::fabs(d_chk - ref_d) < 1e-5f);
-        CHECK(std::fabs(d_chk - d_unpad) < tol_equiv);
+        CHECK(std::fabs(d_chk - ref_d) < tol_ref);
+        CHECK(d_chk == d_unpad);
         CHECK(p_chk == plan_unpad);
         CHECK(llama_memory_seq_pos_max(llama_get_memory(chunk_ctx.get()), 0) == -1);
     }
@@ -5725,15 +5726,16 @@ static void test_patch5_score_mode2_halt_head(int32_t n_gpu_layers, const std::s
     CHECK(std::fabs(d_pad - d_unpad) < tol_m2_pad);
     CHECK(p_pad == p_unpad);
 
-    // Chunking invariance for score_mode=2
+    // Microbatch invariance for score_mode=2 (small caller n_ubatch normalizes to canonical probe window -> bit-exact)
     {
         CtxPtr chunk_ctx(llama_init_from_model_for_loop_probe(model, make_test_ctx_params(64, 3, 3)));
         CHECK(chunk_ctx != nullptr);
+        CHECK(llama_n_ubatch(chunk_ctx.get()) == probe_cap - 1u);
         float d_chk = -1.0f;
         int32_t p_chk = -1;
         CHECK(llama_minicpm5_probe_prompt(chunk_ctx.get(), prompt.data(), static_cast<int32_t>(prompt.size()), &d_chk, &p_chk) == 0);
-        CHECK(std::fabs(d_chk - d_unpad) < 1e-5f);
-        CHECK(p_chk == p_unpad);
+        CHECK(d_chk == d_pad);
+        CHECK(p_chk == p_pad);
     }
 
     // Score mode 2 MUST NOT run coda / LM head: poison output.weight with NaN and verify score_mode=2 still succeeds bit-identically!
@@ -6111,6 +6113,44 @@ static void test_patch5_audit_pass1_regressions(int32_t n_gpu_layers, const std:
         const float diff_pu = std::fabs(d_pad - d_unpad);
         CHECK(diff_pu < tol_pu);
         CHECK(p_pad == p_unpad);
+
+        // P1-5 Pass #2 regression: caller n_ubatch = 2 (< probe_cap - 1) vs n_ubatch = 512 (> probe_cap - 1)
+        // MUST both normalize to canonical probe window (probe_cap - 1) and yield 0.0 ULP bit-exact score & plan!
+        {
+            auto cp_small = llama_context_default_params();
+            cp_small.n_ctx           = 64;
+            cp_small.n_batch         = 2;
+            cp_small.n_ubatch        = 2;
+            cp_small.n_seq_max       = 1;
+            cp_small.n_threads       = 2;
+            cp_small.n_threads_batch = 2;
+
+            auto cp_large = cp_small;
+            cp_large.n_batch  = 512;
+            cp_large.n_ubatch = 512;
+
+            CtxPtr probe_small(llama_init_from_model_for_loop_probe(m_auto.get(), cp_small));
+            CtxPtr probe_large(llama_init_from_model_for_loop_probe(m_auto.get(), cp_large));
+            CHECK(probe_small != nullptr && probe_large != nullptr);
+            CHECK(llama_n_batch(probe_small.get())  == probe_cap - 1u);
+            CHECK(llama_n_ubatch(probe_small.get()) == probe_cap - 1u);
+            CHECK(llama_n_batch(probe_large.get())  == probe_cap - 1u);
+            CHECK(llama_n_ubatch(probe_large.get()) == probe_cap - 1u);
+
+            float d_small = -1.0f, d_large = -1.0f;
+            int32_t p_small = -1, p_large = -1;
+            CHECK(llama_minicpm5_probe_prompt(probe_small.get(), repro_prompt.data(), 4, &d_small, &p_small) == 0);
+            CHECK(llama_minicpm5_probe_prompt(probe_large.get(), repro_prompt.data(), 4, &d_large, &p_large) == 0);
+            CHECK(d_small == d_large);
+            CHECK(d_small == d_pad);
+            CHECK(p_small == p_large);
+            CHECK(p_small == p_pad);
+
+            // Too-small n_ctx (< probe_cap - 1) fails closed at probe context creation
+            auto cp_tiny_ctx = cp_small;
+            cp_tiny_ctx.n_ctx = 4;
+            CHECK(llama_init_from_model_for_loop_probe(m_auto.get(), cp_tiny_ctx) == nullptr);
+        }
 
         // P1-6: Attempt to mutate causal_attn=false, embeddings=true, embeddings_nextn=true, backend sampler
         llama_set_causal_attn(probe_ctx.get(), false);

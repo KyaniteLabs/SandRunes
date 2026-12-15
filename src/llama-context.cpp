@@ -367,10 +367,14 @@ llama_context::llama_context(
         const uint32_t max_probe_tokens = std::max<uint32_t>(1u, probe_cap - 1u);
         if (params.n_ctx == 0) {
             cparams.n_ctx = std::max<uint32_t>(probe_cap, 32u);
+        } else if (cparams.n_ctx < max_probe_tokens) {
+            throw std::runtime_error(
+                "minicpm5 .kloop v3 probe context n_ctx (" + std::to_string(cparams.n_ctx) +
+                ") is smaller than required probe window cap - 1 (" + std::to_string(max_probe_tokens) + ")");
         }
         cparams.n_seq_max             = 1u;
-        cparams.n_batch               = std::max<uint32_t>(1u, std::min<uint32_t>(cparams.n_batch,  max_probe_tokens));
-        cparams.n_ubatch              = std::max<uint32_t>(1u, std::min<uint32_t>(cparams.n_ubatch, max_probe_tokens));
+        cparams.n_batch               = max_probe_tokens;
+        cparams.n_ubatch              = max_probe_tokens;
         cparams.n_outputs_max         = 1u;
         cparams.n_outputs_max_per_seq = 1u;
         cparams.pooling_type          = LLAMA_POOLING_TYPE_NONE;
@@ -5428,14 +5432,7 @@ int32_t llama_minicpm5_probe_prompt(
         LLAMA_LOG_ERROR("%s: probe_ctx cannot be NULL\n", __func__);
         return -1;
     }
-    const auto & cparams = probe_ctx->get_cparams();
-    const uint32_t cap   = probe_ctx->get_model().kloop_v3_probe_cap();
-    const bool can_pad_canonical =
-        cap >= 2u &&
-        cparams.n_ctx_seq >= (cap - 1u) &&
-        cparams.n_batch   >= (cap - 1u) &&
-        cparams.n_ubatch  >= (cap - 1u);
-    return probe_ctx->kloop_v3_probe_prompt(tokens, n_prompt, can_pad_canonical, out_score, out_plan);
+    return probe_ctx->kloop_v3_probe_prompt(tokens, n_prompt, /* pad_to_cap = */ true, out_score, out_plan);
 }
 
 int32_t llama_context_kloop_v3_plan_index(const struct llama_context * ctx) {
