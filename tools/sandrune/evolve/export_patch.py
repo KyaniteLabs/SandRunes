@@ -455,6 +455,7 @@ def get_verified_turing_winners(
     specs = [
         ("mm_l", "mul_mm_cm1", "q4_K", 4096, 512, 14336),
         ("mm_l_q8", "mul_mm_cm1", "q8_0", 4096, 512, 14336),
+        ("mm_l_q5_k", "mul_mm_cm1", "q5_K", 4096, 512, 14336),
         ("mm_m", "mul_mm_cm1", "q4_K", 4096, 64, 14336),
         ("mm_n32", "mul_mm_cm1", "q4_K", 4096, 32, 14336),
         ("mm_n16", "mul_mm_cm1", "q4_K", 4096, 16, 14336),
@@ -501,6 +502,8 @@ def _patch_ggml_vulkan_cpp(
     if turing_tile_lines:
         anchor = None
         for cand_anchor in (
+            "        if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {\n            if (!device->coopmat_support) {",
+            "        if (ggml_vk_is_honeykrisp(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {\n            if (!device->coopmat_support) {",
             "        if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {",
             "        if (ggml_vk_is_honeykrisp(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {",
         ):
@@ -519,27 +522,40 @@ def _patch_ggml_vulkan_cpp(
         )
         src = _replace_exact(src, str(anchor), block, 1, "AGX tuning anchor in ggml-vulkan.cpp")
 
-    # 1b. Localized NVIDIA Turing+ Q8_0 large coopmat1 tile override (isolated to GGML_TYPE_Q8_0)
+    # 1b. Localized NVIDIA Turing+ per-quant large coopmat1 tile overrides (Q8_0, Q5_K)
+    nv_l_entries: List[Tuple[str, Tuple[KernelGenome, float, float, str]]] = []
     mm_l_q8 = winners.get("mm_l_q8")
+    mm_l_q5_k = winners.get("mm_l_q5_k")
     if mm_l_q8 is not None:
-        g, spd, _, _ = mm_l_q8
-        q8_block = (
+        nv_l_entries.append(("GGML_TYPE_Q8_0", mm_l_q8))
+    if mm_l_q5_k is not None:
+        nv_l_entries.append(("GGML_TYPE_Q5_K", mm_l_q5_k))
+    if nv_l_entries:
+        branch_lines: List[str] = []
+        for idx_e, (enum_str, (g, spd, _, _)) in enumerate(nv_l_entries):
+            kw = "if" if idx_e == 0 else "} else if"
+            wt_var = f"wt_nv_l_{idx_e}"
+            branch_lines.append(
+                f"            {kw} (type == {enum_str} && !ggml_vk_agx_tuning_disabled() &&\n"
+                "                device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
+                "                device->architecture != vk_device_architecture::NVIDIA_PRE_TURING &&\n"
+                f"                device->coopmat_m == {g.tm}u && device->coopmat_n == {g.tn}u && device->coopmat_k == {g.tk}u &&\n"
+                f"                mm_warp_8 == {g.warp_size}u && tc_mmq.size() > 2u) {{\n"
+                f"                const std::vector<uint32_t> {wt_var} = {{ {g.block_size}u, {g.bm}u, {g.bn}u, {g.bk}u, {g.wm}u, {g.wn}u, {g.wmiter}u, {g.tm}u, {g.tn}u, {g.tk}u, {g.warp_size}u }};\n"
+                f"                if (ggml_vk_matmul_shmem_support(device, {wt_var}, false, {enum_str})) {{\n"
+                "                    tc_mmq_nv_l = tc_mmq;\n"
+                f"                    // Evolved by Sandrune-Evolve (ABBA +{spd:.2f}% on RTX 2060):\n"
+                f"                    tc_mmq_nv_l[2] = {{ {wt_var}, {{ {g.bm}u, {g.bn}u, 1u }}, {max(g.bk, 32)}u }};\n"
+                "                    tc_q = &tc_mmq_nv_l;\n"
+                "                }"
+            )
+        branch_lines.append("            }")
+        nv_l_block = (
             "        for (const auto type : non_lut_quant_types) {\n"
             "            const std::vector<vk_tile_config> * tc_q = &tc_mmq;\n"
-            "            std::vector<vk_tile_config> tc_mmq_q8_nv;\n"
-            "            if (type == GGML_TYPE_Q8_0 && !ggml_vk_agx_tuning_disabled() &&\n"
-            "                device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
-            "                device->architecture != vk_device_architecture::NVIDIA_PRE_TURING &&\n"
-            f"                device->coopmat_m == {g.tm}u && device->coopmat_n == {g.tn}u && device->coopmat_k == {g.tk}u &&\n"
-            f"                mm_warp_8 == {g.warp_size}u) {{\n"
-            f"                const std::vector<uint32_t> wt_q8_l = {{ {g.block_size}u, {g.bm}u, {g.bn}u, {g.bk}u, {g.wm}u, {g.wn}u, {g.wmiter}u, {g.tm}u, {g.tn}u, {g.tk}u, {g.warp_size}u }};\n"
-            "                if (ggml_vk_matmul_shmem_support(device, wt_q8_l, false, GGML_TYPE_Q8_0)) {\n"
-            "                    tc_mmq_q8_nv = tc_mmq;\n"
-            f"                    // Evolved by Sandrune-Evolve (ABBA +{spd:.2f}% on RTX 2060):\n"
-            f"                    tc_mmq_q8_nv[2] = {{ wt_q8_l, {{ {g.bm}u, {g.bn}u, 1u }}, {max(g.bk, 32)}u }};\n"
-            "                    tc_q = &tc_mmq_q8_nv;\n"
-            "                }\n"
-            "            }\n"
+            "            std::vector<vk_tile_config> tc_mmq_nv_l;\n"
+            + "\n".join(branch_lines)
+            + "\n"
             "            if (device->coopmat_acc_f16_support) {\n"
             "                cm1_create_quant({type, GGML_TYPE_F32, false, true},  *tc_q, \"matmul_quant_f32_f16acc\", matmul_quant_f32_f16acc_cm1_len, matmul_quant_f32_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n"
             "                cm1_create_quant({type, GGML_TYPE_F16, false, true},  *tc_q, \"matmul_quant_f16_f16acc\", matmul_quant_f16_f16acc_cm1_len, matmul_quant_f16_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n"
@@ -550,10 +566,10 @@ def _patch_ggml_vulkan_cpp(
             "            }\n"
             "        }"
         )
-        existing_q8_re = re.compile(
+        existing_nv_l_re = re.compile(
             r"        for \(const auto type : non_lut_quant_types\) \{\n"
             r"            const std::vector<vk_tile_config> \* tc_q = &tc_mmq;\n"
-            r"            std::vector<vk_tile_config> tc_mmq_q8_nv;.*?"
+            r"            std::vector<vk_tile_config> tc_mmq_(?:q8_nv|nv_l);.*?"
             r"            if \(device->coopmat_acc_f32_support\) \{\n"
             r"                cm1_create_quant\(\{type, GGML_TYPE_F32, false, false\}, \*tc_q, \"matmul_quant_f32\",        matmul_quant_f32_cm1_len,        matmul_quant_f32_cm1_data,        sizeof\(vk_mat_mat_push_constants\), 3\);\n"
             r"                cm1_create_quant\(\{type, GGML_TYPE_F16, false, false\}, \*tc_q, \"matmul_quant_f16\",        matmul_quant_f16_cm1_len,        matmul_quant_f16_cm1_data,        sizeof\(vk_mat_mat_push_constants\), 3\);\n"
@@ -561,9 +577,9 @@ def _patch_ggml_vulkan_cpp(
             r"        \}",
             re.DOTALL,
         )
-        if existing_q8_re.search(src):
-            src, n_rep = existing_q8_re.subn(lambda _m: q8_block, src)
-            _require_anchor(n_rep == 1, f"Expected 1 existing Turing Q8_0 cm1 block, found {n_rep}")
+        if existing_nv_l_re.search(src):
+            src, n_rep = existing_nv_l_re.subn(lambda _m: nv_l_block, src)
+            _require_anchor(n_rep == 1, f"Expected 1 existing Turing cm1 large-tile block, found {n_rep}")
         else:
             q8_anchor = (
                 "        for (const auto type : non_lut_quant_types) {\n"
@@ -577,7 +593,7 @@ def _patch_ggml_vulkan_cpp(
                 "            }\n"
                 "        }"
             )
-            src = _replace_exact(src, q8_anchor, q8_block, 1, "cm1 non_lut_quant_types loop anchor in ggml-vulkan.cpp")
+            src = _replace_exact(src, q8_anchor, nv_l_block, 1, "cm1 non_lut_quant_types loop anchor in ggml-vulkan.cpp")
 
     # 2. Inject narrow-N coopmat tile overrides strictly gated to NVIDIA_TURING Q4_K
     mm_n32 = winners.get("mm_n32")

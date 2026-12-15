@@ -1667,6 +1667,43 @@ def generate_flywheel_candidates(
                         "Multi-subgroup GF(2) lane perm + k_unroll=2",
                     ))
         elif op == "mul_mm_cm1":
+            if (
+                profile.is_nvidia
+                and profile.coopmat_support
+                and n > 64
+                and profile.warp_size == 32
+                and profile.coopmat_m == 16
+                and profile.coopmat_n == 16
+                and profile.coopmat_k == 16
+            ):
+                alias_ok = 1 if (base_g.f16acc == 1 and quant_type != "bf16") else 0
+                for bk_s, ku_s, desc in (
+                    (64, 1, "Turing 8-warp 128x128 BK=64 WM=32 WN=64 coopmat tile"),
+                    (32, 1, "Turing 8-warp 128x128 BK=32 WM=32 WN=64 coopmat tile"),
+                    (64, 0, "Turing 8-warp 128x128 BK=64 WM=32 WN=64 rolled K-loop"),
+                ):
+                    raw_pool.append((
+                        "glsl_variant",
+                        replace(
+                            base_g,
+                            block_size=256,
+                            bm=128,
+                            bn=128,
+                            bk=bk_s,
+                            wm=32,
+                            wn=64,
+                            wmiter=2,
+                            shmem_pad=4,
+                            b_row_major=1,
+                            stage_alias_buf_a=alias_ok,
+                            load_unroll=1,
+                            k_loop_unroll=ku_s,
+                            origin="turing_cm1_8warp_seed",
+                        ),
+                        (),
+                        base_g.genome_id(),
+                        desc,
+                    ))
             raw_pool.append((
                 "glsl_variant",
                 replace(base_g, k_loop_unroll=0, origin="seeded"),
@@ -1874,9 +1911,10 @@ def _run_remote_random_control(
     rng = random.Random(config.seed + 9973)
     rc_budget = int(config.max_generations * config.candidates_per_generation)
     evals_used = 0
+    valid_evals = 0
     best_speedup = 0.0
-    all_ok = True
-    all_parity_ok = True
+    baseline_failed = False
+    aa_failed = False
     seen_random: List[KernelGenome] = []
     max_attempts = max(rc_budget * 4, 16)
 
@@ -1930,12 +1968,11 @@ def _run_remote_random_control(
             profile=profile,
         )
         evals_used += 1
-        if not res.ok:
-            all_ok = False
-        if not (res.a_parity_ok and res.b_parity_ok and res.ab_parity_ok):
-            all_parity_ok = False
         if res.ok and res.a_parity_ok and res.b_parity_ok and res.ab_parity_ok:
+            valid_evals += 1
             best_speedup = max(best_speedup, float(res.speedup_pct))
+        elif res.ok and not res.a_parity_ok:
+            baseline_failed = True
 
     # If the feasible random space was smaller than rc_budget, fill remaining slots with paired A/A null controls.
     if evals_used < rc_budget:
@@ -1967,14 +2004,13 @@ def _run_remote_random_control(
                 profile=profile,
             )
             evals_used += 1
-            if not aa.ok:
-                all_ok = False
-            if not (aa.a_parity_ok and aa.b_parity_ok and aa.ab_parity_ok):
-                all_parity_ok = False
             if aa.ok and aa.a_parity_ok and aa.b_parity_ok and aa.ab_parity_ok:
+                valid_evals += 1
                 best_speedup = max(best_speedup, float(aa.speedup_pct))
+            else:
+                aa_failed = True
 
-    if evals_used != rc_budget or not all_ok or not all_parity_ok:
+    if evals_used != rc_budget or valid_evals == 0 or baseline_failed or aa_failed:
         return None
     return RemoteRandomControlResult(
         completed=True,
@@ -2059,6 +2095,9 @@ def export_verified_flywheel_patch(
     return exported_path, sha, apply_ok
 
 
+_UNSET_REMOTE_RC: Any = object()
+
+
 def run_flywheel_generation(
     *,
     generation: int,
@@ -2074,7 +2113,7 @@ def run_flywheel_generation(
     trace_builder: Optional[Callable[[KernelGenome, DeviceProfile, str, int], event_verifier.KernelTrace]] = None,
     out_dir: Optional[Path] = None,
     forwarded_env_keys: Optional[AbstractSet[str]] = None,
-    remote_random_control: Optional[RemoteRandomControlResult] = None,
+    remote_random_control: Any = _UNSET_REMOTE_RC,
 ) -> Tuple[GenerationReport, Optional[CandidateOutcome], float, float]:
     """Execute one complete compile -> prove -> eval -> admit generation."""
     outcomes: List[CandidateOutcome] = []
@@ -2089,6 +2128,8 @@ def run_flywheel_generation(
     rkey = regime_key(arch_dev, config.op, config.quant_type, config.m, config.n, config.k)
     s_reg = f"{config.op}_{config.quant_type}_{config.m}x{config.n}x{config.k}"
     arch_base = replace(base_genome, device_profile=arch_dev)
+    rc_resolved = remote_random_control is not _UNSET_REMOTE_RC
+    eff_remote_rc: Optional[RemoteRandomControlResult] = remote_random_control if rc_resolved else None
 
     for cand in candidates:
         fg = verify_candidate_static_and_formal(
@@ -2135,6 +2176,30 @@ def run_flywheel_generation(
         if evaluator is not None:
             meas_raw = evaluator(cand, fg, diagnosis)
         elif config.eval_host is not None:
+            if not rc_resolved:
+                rc_resolved = True
+                rc_out_dir = out_dir or config.out_dir
+                if rc_out_dir is None:
+                    with tempfile.TemporaryDirectory() as tmp_rc_dir:
+                        eff_remote_rc = _run_remote_random_control(
+                            profile=profile,
+                            base_genome=base_genome,
+                            config=config,
+                            out_dir=Path(tmp_rc_dir),
+                            cert_builder=cert_builder,
+                            trace_builder=trace_builder,
+                            forwarded_env_keys=forwarded_env_keys,
+                        )
+                else:
+                    eff_remote_rc = _run_remote_random_control(
+                        profile=profile,
+                        base_genome=base_genome,
+                        config=config,
+                        out_dir=rc_out_dir,
+                        cert_builder=cert_builder,
+                        trace_builder=trace_builder,
+                        forwarded_env_keys=forwarded_env_keys,
+                    )
             meas_raw = _eval_candidate_remote_abba(
                 cand,
                 fg,
@@ -2142,7 +2207,7 @@ def run_flywheel_generation(
                 config,
                 base_genome,
                 profile=profile,
-                remote_random_control=remote_random_control,
+                remote_random_control=eff_remote_rc,
             )
         else:
             raise RuntimeError("No ABBA evaluator or eval_host configured for flywheel run")
@@ -2194,7 +2259,7 @@ def run_flywheel_generation(
             else (int(fg.prefilter.est_spills) if (allow_missing_stats_ok and fg.prefilter is not None) else (config.max_allowed_spills + 1))
         )
         parity_all = bool(meas.a_parity_ok and meas.b_parity_ok and meas.ab_parity_ok and meas.ok)
-        non_reg = bool(meas.candidate_us <= meas.baseline_us and len(reasons) == 0)
+        non_reg = bool(meas.candidate_us <= meas.baseline_us)
         eval_kind = "hardware" if meas.eval_source.startswith(("remote_ssh:", "hardware:")) else "replay"
 
         verdict = admit_evolved_candidate(
@@ -2601,6 +2666,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--baseline-us", type=float, default=16500.0)
     ap.add_argument("--measured-stream-bw", type=float, default=None)
     ap.add_argument("--native-roof-bw", type=float, default=None)
+    ap.add_argument("--measured-peak-tflops", type=float, default=None)
+    ap.add_argument("--allow-missing-pipeline-stats", action="store_true")
     ap.add_argument("--generations", type=int, default=2)
     ap.add_argument("--candidates", type=int, default=4)
     ap.add_argument("--stagnation-limit", type=int, default=2)
@@ -2685,6 +2752,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         export_patch_path=args.export_patch,
         measured_stream_bw_gbs=args.measured_stream_bw,
         native_roof_bw_gbs=args.native_roof_bw,
+        measured_peak_tflops=args.measured_peak_tflops,
+        allow_missing_pipeline_stats=args.allow_missing_pipeline_stats,
         eval_host=args.eval_host,
         eval_gpu_index=args.gpu_index,
         max_vram_mib=args.max_vram_mib,
