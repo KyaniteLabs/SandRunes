@@ -124,6 +124,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_PREFIX_PATH="$vkSdkPosix" `
             -D"SPIRV-Headers_DIR=$env:SPIRV_HEADERS_DIR" `
+            -DGGML_VULKAN_SPIRV_INCLUDE_DIR="$vkSdkPosix/Include" `
             -DGGML_VULKAN=ON `
             -DBUILD_SHARED_LIBS=ON `
             -DLLAMA_BUILD_TESTS=ON
