@@ -455,6 +455,7 @@ def get_verified_turing_winners(
     specs = [
         ("mm_l", "mul_mm_cm1", "q4_K", 4096, 512, 14336),
         ("mm_l_q8", "mul_mm_cm1", "q8_0", 4096, 512, 14336),
+        ("mm_l_q5_k", "mul_mm_cm1", "q5_K", 4096, 512, 14336),
         ("mm_m", "mul_mm_cm1", "q4_K", 4096, 64, 14336),
         ("mm_n32", "mul_mm_cm1", "q4_K", 4096, 32, 14336),
         ("mm_n16", "mul_mm_cm1", "q4_K", 4096, 16, 14336),
@@ -473,34 +474,85 @@ def get_verified_turing_winners(
     return out
 
 
+def _validate_turing_cm1_lowerable(slot: str, g: KernelGenome) -> None:
+    """Fail closed if a mul_mm_cm1 winner uses mutations not lowered by production mul_mm.comp."""
+    if g.op != "mul_mm_cm1":
+        return
+    bad: List[str] = []
+    if g.k_loop_unroll != 1:
+        bad.append(f"k_loop_unroll={g.k_loop_unroll} (expected 1)")
+    if g.load_unroll != 1:
+        bad.append(f"load_unroll={g.load_unroll} (expected 1)")
+    if g.b_row_major != 1:
+        bad.append(f"b_row_major={g.b_row_major} (expected 1)")
+    if g.swizzle_a is not None:
+        bad.append(f"swizzle_a={g.swizzle_a!r} (expected None)")
+    if g.swizzle_b is not None:
+        bad.append(f"swizzle_b={g.swizzle_b!r} (expected None)")
+    if bad:
+        raise ValueError(
+            f"Unlowerable mul_mm_cm1 winner in slot {slot!r} ({g.quant_type}): "
+            + ", ".join(bad)
+        )
+
+
+def _parse_existing_nv_l_overrides(
+    existing_block: str,
+) -> Dict[str, Tuple[Tuple[int, ...], Tuple[int, int, int], int, str]]:
+    """Parse already-landed per-quant NVIDIA Turing+ cm1 large-tile overrides for non-destructive merge."""
+    parsed: Dict[str, Tuple[Tuple[int, ...], Tuple[int, int, int], int, str]] = {}
+    clause_re = re.compile(
+        r"            (?:\} else )?if \((?P<cond>.*?)\) \{\n(?P<body>.*?)(?=\n            (?:\} else if |\}\n))",
+        re.DOTALL,
+    )
+    for m in clause_re.finditer(existing_block):
+        cond = m.group("cond")
+        body = m.group("body")
+        types = re.findall(r"type\s*==\s*(GGML_TYPE_[A-Z0-9_]+)", cond)
+        if not types:
+            continue
+        wt_m = re.search(r"wt_[a-zA-Z0-9_]+\s*=\s*\{\s*([^}]+?)\s*\}", body)
+        tc_m = re.search(
+            r"tc_mmq_(?:q8_nv|nv_l)\[2\]\s*=\s*\{\s*wt_[a-zA-Z0-9_]+\s*,\s*\{\s*(\d+)u?\s*,\s*(\d+)u?\s*,\s*(\d+)u?\s*\}\s*,\s*(\d+)u?\s*\}",
+            body,
+        )
+        if not wt_m or not tc_m:
+            continue
+        wt_vals = tuple(int(tok.rstrip("uU")) for tok in re.findall(r"\d+u?", wt_m.group(1)))
+        if len(wt_vals) != 11:
+            continue
+        denoms = (int(tc_m.group(1)), int(tc_m.group(2)), int(tc_m.group(3)))
+        align = int(tc_m.group(4))
+        comment_lines = [ln.strip() for ln in body.splitlines() if ln.strip().startswith("//")]
+        comment = comment_lines[0] if len(comment_lines) == 1 else "// Preserved landed NVIDIA Turing+ coopmat1 large-tile override:"
+        for enum_str in types:
+            parsed[enum_str] = (wt_vals, denoms, align, comment)
+    return parsed
+
+
 def _patch_ggml_vulkan_cpp(
     cpp_src: str,
     winners: Dict[str, Tuple[KernelGenome, float, float, str]],
 ) -> str:
+    for slot, pair in winners.items():
+        _validate_turing_cm1_lowerable(slot, pair[0])
+
     src = cpp_src
 
-    # 1. Inject localized NVIDIA_TURING warptile overrides before Honeykrisp section
-    turing_tile_lines: List[str] = []
-    mm_l = winners.get("mm_l")
+    # 1. Inject localized NVIDIA_TURING medium warptile override before Honeykrisp section
+    #    (mm_l is routed into the per-quant non_lut_quant_types block below to avoid leaking onto Q4_0/IQ2_S).
     mm_m = winners.get("mm_m")
-    if mm_l is not None:
-        g, spd, _, _ = mm_l
-        turing_tile_lines.extend([
-            f"        // Evolved by Sandrune-Evolve (ABBA +{spd:.2f}% on RTX 2060):",
-            f"        l_warptile_mmq   = {{ {g.block_size}, {g.bm}, {g.bn}, {g.bk}, {g.wm}, {g.wn}, {g.wmiter}, tm_l, tn_l, tk_l, {g.warp_size} }};",
-            f"        l_mmq_wg_denoms  = {{ {g.bm}, {g.bn}, 1 }};",
-            f"        l_align          = {max(g.bk, 32)};",
-        ])
     if mm_m is not None:
         g, spd, _, _ = mm_m
-        turing_tile_lines.extend([
+        turing_tile_lines = [
             f"        // Evolved medium tile (+{spd:.2f}% on RTX 2060):",
             f"        m_warptile_mmq   = {{ {g.block_size}, {g.bm}, {g.bn}, {g.bk}, {g.wm}, {g.wn}, {g.wmiter}, tm_m, tn_m, tk_m, {g.warp_size} }};",
             f"        m_mmq_wg_denoms  = {{ {g.bm}, {g.bn}, 1 }};",
-        ])
-    if turing_tile_lines:
+        ]
         anchor = None
         for cand_anchor in (
+            "        if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {\n            if (!device->coopmat_support) {",
+            "        if (ggml_vk_is_honeykrisp(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {\n            if (!device->coopmat_support) {",
             "        if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {",
             "        if (ggml_vk_is_honeykrisp(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {",
         ):
@@ -517,29 +569,90 @@ def _patch_ggml_vulkan_cpp(
             + "\n        }\n\n"
             + str(anchor)
         )
-        src = _replace_exact(src, str(anchor), block, 1, "AGX tuning anchor in ggml-vulkan.cpp")
+        existing_mm_m_re = re.compile(
+            r"        if \(!ggml_vk_agx_tuning_disabled\(\) &&\n"
+            r"            device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
+            r"            device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
+            r"            device->coopmat_support\) \{\n"
+            r"        // Evolved medium tile .*?\n"
+            r"        \}\n\n"
+            + re.escape(str(anchor)),
+            re.DOTALL,
+        )
+        if existing_mm_m_re.search(src):
+            src, n_rep = existing_mm_m_re.subn(lambda _m: block, src)
+            _require_anchor(n_rep == 1, f"Expected 1 existing Turing medium-tile block, found {n_rep}")
+        else:
+            src = _replace_exact(src, str(anchor), block, 1, "AGX tuning anchor in ggml-vulkan.cpp")
 
-    # 1b. Localized NVIDIA Turing+ Q8_0 large coopmat1 tile override (isolated to GGML_TYPE_Q8_0)
-    mm_l_q8 = winners.get("mm_l_q8")
-    if mm_l_q8 is not None:
-        g, spd, _, _ = mm_l_q8
-        q8_block = (
+    # 1b. Non-destructive, per-quant NVIDIA Turing+ large coopmat1 tile overrides (Q8_0, Q4_K, Q5_K)
+    incoming_nv_l: Dict[str, Tuple[Tuple[int, ...], Tuple[int, int, int], int, str]] = {}
+    for slot_k, enum_str in (
+        ("mm_l_q8", "GGML_TYPE_Q8_0"),
+        ("mm_l", "GGML_TYPE_Q4_K"),
+        ("mm_l_q5_k", "GGML_TYPE_Q5_K"),
+    ):
+        pair = winners.get(slot_k)
+        if pair is None:
+            continue
+        g, spd, _, _ = pair
+        wt_vals = (g.block_size, g.bm, g.bn, g.bk, g.wm, g.wn, g.wmiter, g.tm, g.tn, g.tk, g.warp_size)
+        incoming_nv_l[enum_str] = (
+            wt_vals,
+            (g.bm, g.bn, 1),
+            max(g.bk, 32),
+            f"// Evolved by Sandrune-Evolve (ABBA +{spd:.2f}% on RTX 2060):",
+        )
+
+    if incoming_nv_l:
+        existing_nv_l_re = re.compile(
+            r"        for \(const auto type : non_lut_quant_types\) \{\n"
+            r"            const std::vector<vk_tile_config> \* tc_q = &tc_mmq;\n"
+            r"            std::vector<vk_tile_config> tc_mmq_(?:q8_nv|nv_l);.*?"
+            r"            if \(device->coopmat_acc_f32_support\) \{\n"
+            r"                cm1_create_quant\(\{type, GGML_TYPE_F32, false, false\}, \*tc_q, \"matmul_quant_f32\",        matmul_quant_f32_cm1_len,        matmul_quant_f32_cm1_data,        sizeof\(vk_mat_mat_push_constants\), 3\);\n"
+            r"                cm1_create_quant\(\{type, GGML_TYPE_F16, false, false\}, \*tc_q, \"matmul_quant_f16\",        matmul_quant_f16_cm1_len,        matmul_quant_f16_cm1_data,        sizeof\(vk_mat_mat_push_constants\), 3\);\n"
+            r"            \}\n"
+            r"        \}",
+            re.DOTALL,
+        )
+        existing_match = existing_nv_l_re.search(src)
+        merged_nv_l: Dict[str, Tuple[Tuple[int, ...], Tuple[int, int, int], int, str]] = {}
+        if existing_match is not None:
+            merged_nv_l.update(_parse_existing_nv_l_overrides(existing_match.group(0)))
+        merged_nv_l.update(incoming_nv_l)
+
+        canonical_order = ["GGML_TYPE_Q8_0", "GGML_TYPE_Q4_K", "GGML_TYPE_Q5_K"]
+        ordered_types = [t for t in canonical_order if t in merged_nv_l] + sorted(
+            t for t in merged_nv_l if t not in canonical_order
+        )
+        branch_lines: List[str] = []
+        for idx_e, enum_str in enumerate(ordered_types):
+            wt_vals, denoms, align_v, comment = merged_nv_l[enum_str]
+            kw = "if" if idx_e == 0 else "} else if"
+            wt_var = f"wt_nv_l_{idx_e}"
+            wt_csv = ", ".join(f"{v}u" for v in wt_vals)
+            branch_lines.append(
+                f"            {kw} (type == {enum_str} && !ggml_vk_agx_tuning_disabled() &&\n"
+                "                device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
+                "                device->architecture != vk_device_architecture::NVIDIA_PRE_TURING &&\n"
+                f"                device->coopmat_m == {wt_vals[7]}u && device->coopmat_n == {wt_vals[8]}u && device->coopmat_k == {wt_vals[9]}u &&\n"
+                f"                mm_warp_8 == {wt_vals[10]}u && tc_mmq.size() > 2u) {{\n"
+                f"                const std::vector<uint32_t> {wt_var} = {{ {wt_csv} }};\n"
+                f"                if (ggml_vk_matmul_shmem_support(device, {wt_var}, false, {enum_str})) {{\n"
+                "                    tc_mmq_nv_l = tc_mmq;\n"
+                f"                    {comment}\n"
+                f"                    tc_mmq_nv_l[2] = {{ {wt_var}, {{ {denoms[0]}u, {denoms[1]}u, {denoms[2]}u }}, {align_v}u }};\n"
+                "                    tc_q = &tc_mmq_nv_l;\n"
+                "                }"
+            )
+        branch_lines.append("            }")
+        nv_l_block = (
             "        for (const auto type : non_lut_quant_types) {\n"
             "            const std::vector<vk_tile_config> * tc_q = &tc_mmq;\n"
-            "            std::vector<vk_tile_config> tc_mmq_q8_nv;\n"
-            "            if (type == GGML_TYPE_Q8_0 && !ggml_vk_agx_tuning_disabled() &&\n"
-            "                device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
-            "                device->architecture != vk_device_architecture::NVIDIA_PRE_TURING &&\n"
-            f"                device->coopmat_m == {g.tm}u && device->coopmat_n == {g.tn}u && device->coopmat_k == {g.tk}u &&\n"
-            f"                mm_warp_8 == {g.warp_size}u) {{\n"
-            f"                const std::vector<uint32_t> wt_q8_l = {{ {g.block_size}u, {g.bm}u, {g.bn}u, {g.bk}u, {g.wm}u, {g.wn}u, {g.wmiter}u, {g.tm}u, {g.tn}u, {g.tk}u, {g.warp_size}u }};\n"
-            "                if (ggml_vk_matmul_shmem_support(device, wt_q8_l, false, GGML_TYPE_Q8_0)) {\n"
-            "                    tc_mmq_q8_nv = tc_mmq;\n"
-            f"                    // Evolved by Sandrune-Evolve (ABBA +{spd:.2f}% on RTX 2060):\n"
-            f"                    tc_mmq_q8_nv[2] = {{ wt_q8_l, {{ {g.bm}u, {g.bn}u, 1u }}, {max(g.bk, 32)}u }};\n"
-            "                    tc_q = &tc_mmq_q8_nv;\n"
-            "                }\n"
-            "            }\n"
+            "            std::vector<vk_tile_config> tc_mmq_nv_l;\n"
+            + "\n".join(branch_lines)
+            + "\n"
             "            if (device->coopmat_acc_f16_support) {\n"
             "                cm1_create_quant({type, GGML_TYPE_F32, false, true},  *tc_q, \"matmul_quant_f32_f16acc\", matmul_quant_f32_f16acc_cm1_len, matmul_quant_f32_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n"
             "                cm1_create_quant({type, GGML_TYPE_F16, false, true},  *tc_q, \"matmul_quant_f16_f16acc\", matmul_quant_f16_f16acc_cm1_len, matmul_quant_f16_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);\n"
@@ -550,20 +663,9 @@ def _patch_ggml_vulkan_cpp(
             "            }\n"
             "        }"
         )
-        existing_q8_re = re.compile(
-            r"        for \(const auto type : non_lut_quant_types\) \{\n"
-            r"            const std::vector<vk_tile_config> \* tc_q = &tc_mmq;\n"
-            r"            std::vector<vk_tile_config> tc_mmq_q8_nv;.*?"
-            r"            if \(device->coopmat_acc_f32_support\) \{\n"
-            r"                cm1_create_quant\(\{type, GGML_TYPE_F32, false, false\}, \*tc_q, \"matmul_quant_f32\",        matmul_quant_f32_cm1_len,        matmul_quant_f32_cm1_data,        sizeof\(vk_mat_mat_push_constants\), 3\);\n"
-            r"                cm1_create_quant\(\{type, GGML_TYPE_F16, false, false\}, \*tc_q, \"matmul_quant_f16\",        matmul_quant_f16_cm1_len,        matmul_quant_f16_cm1_data,        sizeof\(vk_mat_mat_push_constants\), 3\);\n"
-            r"            \}\n"
-            r"        \}",
-            re.DOTALL,
-        )
-        if existing_q8_re.search(src):
-            src, n_rep = existing_q8_re.subn(lambda _m: q8_block, src)
-            _require_anchor(n_rep == 1, f"Expected 1 existing Turing Q8_0 cm1 block, found {n_rep}")
+        if existing_match is not None:
+            src, n_rep = existing_nv_l_re.subn(lambda _m: nv_l_block, src)
+            _require_anchor(n_rep == 1, f"Expected 1 existing Turing cm1 large-tile block, found {n_rep}")
         else:
             q8_anchor = (
                 "        for (const auto type : non_lut_quant_types) {\n"
@@ -577,9 +679,9 @@ def _patch_ggml_vulkan_cpp(
                 "            }\n"
                 "        }"
             )
-            src = _replace_exact(src, q8_anchor, q8_block, 1, "cm1 non_lut_quant_types loop anchor in ggml-vulkan.cpp")
+            src = _replace_exact(src, q8_anchor, nv_l_block, 1, "cm1 non_lut_quant_types loop anchor in ggml-vulkan.cpp")
 
-    # 2. Inject narrow-N coopmat tile overrides strictly gated to NVIDIA_TURING Q4_K
+    # 2. Inject narrow-N coopmat tile overrides strictly gated to NVIDIA_TURING Q4_K (idempotent)
     mm_n32 = winners.get("mm_n32")
     mm_n16 = winners.get("mm_n16")
     if mm_n32 is not None or mm_n16 is not None:
@@ -593,6 +695,14 @@ def _patch_ggml_vulkan_cpp(
         for target_bn, pair in ((32, mm_n32), (16, mm_n16)):
             if pair is None:
                 continue
+            existing_n_re = re.compile(
+                rf"        if \(bn == {target_bn}u && type == GGML_TYPE_Q4_K && !ggml_vk_agx_tuning_disabled\(\) &&\n"
+                r"            device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
+                r"            device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
+                r".*?            return;\n        \}\n",
+                re.DOTALL,
+            )
+            src = existing_n_re.sub("", src)
             g, spd, _, _ = pair
             overrides.append(
                 f"        if (bn == {target_bn}u && type == GGML_TYPE_Q4_K && !ggml_vk_agx_tuning_disabled() &&\n"
@@ -657,7 +767,16 @@ def _patch_ggml_vulkan_cpp(
                 turing_lines.append(f"                            rows = {q4k_n4_rows}u;")
                 turing_lines.append("                        }")
         turing_lines.append("                    }")
-        src = _replace_exact(src, old_rows, "\n".join(turing_lines), 1, "nv_turing_plus_dmmv rows anchor")
+        existing_rows_re = re.compile(
+            re.escape(old_rows)
+            + r"\n                    if \(nv_turing_plus_dmmv && device->architecture == vk_device_architecture::NVIDIA_TURING\) \{.*?\n                    \}",
+            re.DOTALL,
+        )
+        if existing_rows_re.search(src):
+            src, n_rep = existing_rows_re.subn(lambda _m: "\n".join(turing_lines), src)
+            _require_anchor(n_rep == 1, f"Expected 1 existing Turing rows override block, found {n_rep}")
+        else:
+            src = _replace_exact(src, old_rows, "\n".join(turing_lines), 1, "nv_turing_plus_dmmv rows anchor")
 
     # 4. Consolidated WG size & spec-constant override in pipeline_dequant_mul_mat_vec_q8_1_f32 creation
     multisg_branches: List[str] = []
@@ -705,12 +824,21 @@ def _patch_ggml_vulkan_cpp(
             "                                            1, true, use_subgroups, subgroup_size_int);"
         )
         if create_anchor_modern in src:
+            existing_multisg_re = re.compile(
+                r"                    if \(nv_turing_plus_dmmv && device->architecture == vk_device_architecture::NVIDIA_TURING &&.*?\n                    \}\n"
+                + re.escape(create_anchor_modern),
+                re.DOTALL,
+            )
             replacement = (
                 "\n".join(multisg_branches)
                 + "\n                    }\n"
                 + create_anchor_modern
             )
-            src = _replace_exact(src, create_anchor_modern, replacement, 1, "q8_1 pipeline create anchor")
+            if existing_multisg_re.search(src):
+                src, n_rep = existing_multisg_re.subn(lambda _m: replacement, src)
+                _require_anchor(n_rep == 1, f"Expected 1 existing Turing q8_1 pipeline block, found {n_rep}")
+            else:
+                src = _replace_exact(src, create_anchor_modern, replacement, 1, "q8_1 pipeline create anchor")
         else:
             replacement = (
                 "                    uint32_t den_rows = rows;\n"
@@ -790,7 +918,35 @@ def _patch_ggml_vulkan_cpp(
             "            return ctx->device->pipeline_dequant_mul_mat_vec_q8_0_sb8_q8_1_f32[dmmv_wg][num_cols-1];\n"
             "        }"
         )
-        src = _replace_exact(src, wg_anchor, wg_replacement, 1, "post-declaration ordinary dmmv_wg Q8_1 anchor")
+        existing_sg_re = re.compile(
+            re.escape(
+                "        } else {\n"
+                "            if (m <= 8192 && k >= 1024) {\n"
+                "                dmmv_wg = DMMV_WG_SIZE_LARGE;\n"
+                "            }\n"
+                "        }\n"
+                "    }\n"
+                "\n"
+            )
+            + r"(?:    if \(b_type == GGML_TYPE_Q8_1 && !ggml_vk_agx_tuning_disabled\(\) &&\n"
+            r"        ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
+            r"        ctx->device->architecture == vk_device_architecture::NVIDIA_TURING &&.*?\n    \}\n)+"
+            + re.escape(
+                "\n    if (b_type == GGML_TYPE_Q8_1) {\n"
+                "        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {\n"
+                "            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;\n"
+                "        }\n"
+                "        if (soa_layout == vk_soa_layout::Q8_0_SB8) {\n"
+                "            return ctx->device->pipeline_dequant_mul_mat_vec_q8_0_sb8_q8_1_f32[dmmv_wg][num_cols-1];\n"
+                "        }"
+            ),
+            re.DOTALL,
+        )
+        if existing_sg_re.search(src):
+            src, n_rep = existing_sg_re.subn(lambda _m: wg_replacement, src)
+            _require_anchor(n_rep == 1, f"Expected 1 existing Turing dmmv_wg selector block, found {n_rep}")
+        else:
+            src = _replace_exact(src, wg_anchor, wg_replacement, 1, "post-declaration ordinary dmmv_wg Q8_1 anchor")
 
     return src
 

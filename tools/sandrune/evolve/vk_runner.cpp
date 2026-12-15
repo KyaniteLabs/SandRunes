@@ -845,12 +845,14 @@ struct BlockQ4_0 { uint16_t d; uint8_t qs[16]; }; // 18 B, 32 weights
 struct BlockQ8_0 { uint16_t d; int8_t qs[32]; };  // 34 B, 32 weights
 struct BlockQ4_K { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qs[128]; }; // 144 B, 256 weights
 struct BlockQ5_K { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; }; // 176 B, 256 weights
+struct BlockQ6_K { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; uint16_t d; }; // 210 B, 256 weights
 struct BlockQ8_1x4 { uint16_t ds[8]; int8_t qs[128]; }; // 144 B, 128 weights (4 x (d,s), then 4 x 32 qs)
 #pragma pack(pop)
 static_assert(sizeof(BlockQ4_0) == 18);
 static_assert(sizeof(BlockQ8_0) == 34);
 static_assert(sizeof(BlockQ4_K) == 144);
 static_assert(sizeof(BlockQ5_K) == 176);
+static_assert(sizeof(BlockQ6_K) == 210);
 static_assert(sizeof(BlockQ8_1x4) == 144);
 
 static void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
@@ -864,7 +866,10 @@ static void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
 }
 
 static void dequant_row(const std::string& qtype, const uint8_t* row_ptr, int K, std::vector<double>& out) {
-    out.resize(K);
+    if (K <= 0) {
+        throw std::runtime_error("Invalid K <= 0 in dequant_row");
+    }
+    out.resize(size_t(K));
     if (qtype == "f16") {
         const uint16_t* p = reinterpret_cast<const uint16_t*>(row_ptr);
         for (int i = 0; i < K; ++i) out[i] = double(f16_to_f32(p[i]));
@@ -926,6 +931,33 @@ static void dequant_row(const std::string& qtype, const uint8_t* row_ptr, int K,
                 u2 <<= 2;
             }
         }
+    } else if (qtype == "q6_K") {
+        if (K <= 0 || (K % 256) != 0) {
+            throw std::runtime_error("K must be positive and divisible by 256 for q6_K");
+        }
+        const BlockQ6_K* b = reinterpret_cast<const BlockQ6_K*>(row_ptr);
+        for (int ib = 0; ib < K / 256; ++ib) {
+            const double d = double(f16_to_f32(b[ib].d));
+            const uint8_t* ql = b[ib].ql;
+            const uint8_t* qh = b[ib].qh;
+            const int8_t* sc = b[ib].scales;
+            for (int n = 0; n < 256; n += 128) {
+                for (int l = 0; l < 32; ++l) {
+                    const int is = l / 16;
+                    const int q1 = int((ql[l +  0] & 0xFu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                    const int q2 = int((ql[l + 32] & 0xFu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                    const int q3 = int((ql[l +  0] >>   4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                    const int q4 = int((ql[l + 32] >>   4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                    out[ib * 256 + n + l +  0] = d * double(sc[is + 0]) * double(q1);
+                    out[ib * 256 + n + l + 32] = d * double(sc[is + 2]) * double(q2);
+                    out[ib * 256 + n + l + 64] = d * double(sc[is + 4]) * double(q3);
+                    out[ib * 256 + n + l + 96] = d * double(sc[is + 6]) * double(q4);
+                }
+                ql += 64;
+                qh += 32;
+                sc += 8;
+            }
+        }
     } else {
         throw std::runtime_error("Unsupported quant_type for host dequant: " + qtype);
     }
@@ -938,12 +970,18 @@ static size_t quant_row_bytes(const std::string& qtype, int K) {
     if (qtype == "q8_0") return size_t(K / 32) * sizeof(BlockQ8_0);
     if (qtype == "q4_K") return size_t(K / 256) * sizeof(BlockQ4_K);
     if (qtype == "q5_K") return size_t(K / 256) * sizeof(BlockQ5_K);
+    if (qtype == "q6_K") {
+        if (K <= 0 || (K % 256) != 0) {
+            throw std::runtime_error("K must be positive and divisible by 256 for q6_K");
+        }
+        return size_t(K / 256) * sizeof(BlockQ6_K);
+    }
     throw std::runtime_error("Unsupported quant_type: " + qtype);
 }
 
 static void generate_a_host(const std::string& qtype, int M, int K, uint32_t seed, std::vector<uint8_t>& out_bytes) {
     if (M <= 0 || K <= 0) throw std::runtime_error("M and K must be > 0");
-    if ((qtype == "q4_K" || qtype == "q5_K") && (K % 256 != 0)) {
+    if ((qtype == "q4_K" || qtype == "q5_K" || qtype == "q6_K") && (K % 256 != 0)) {
         throw std::runtime_error("K must be divisible by 256 for " + qtype);
     }
     if ((qtype == "q4_0" || qtype == "q8_0") && (K % 32 != 0)) {
@@ -990,6 +1028,15 @@ static void generate_a_host(const std::string& qtype, int M, int K, uint32_t see
             for (int s = 0; s < 12; ++s) b[i].scales[s] = uint8_t(dist_sc(rng) | (dist_sc(rng) << 4));
             for (int j = 0; j < 32; ++j) b[i].qh[j] = uint8_t(dist_byte(rng));
             for (int j = 0; j < 128; ++j) b[i].qs[j] = uint8_t(dist_byte(rng));
+        }
+    } else if (qtype == "q6_K") {
+        std::uniform_int_distribution<int> dist_sc_q6(-16, 15);
+        BlockQ6_K* b = reinterpret_cast<BlockQ6_K*>(out_bytes.data());
+        for (size_t i = 0; i < size_t(M) * (K / 256); ++i) {
+            for (int j = 0; j < 128; ++j) b[i].ql[j] = uint8_t(dist_byte(rng));
+            for (int j = 0; j < 64; ++j) b[i].qh[j] = uint8_t(dist_byte(rng));
+            for (int s = 0; s < 16; ++s) b[i].scales[s] = int8_t(dist_sc_q6(rng));
+            b[i].d = f32_to_f16(dist_d(rng) * 0.1f);
         }
     }
 }
