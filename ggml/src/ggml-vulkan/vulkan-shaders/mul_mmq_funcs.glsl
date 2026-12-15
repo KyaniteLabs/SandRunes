@@ -253,6 +253,65 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
+#if defined(DATA_A_IQ4_NL)
+// 4-byte aligned SoA loads when IQ4_NL_SB8 != 0, else 2-byte AoS loads (18 bytes)
+void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
+    if (is_in_bounds) {
+        uint32_t qs;
+        if (IQ4_NL_SB8 != 0u) {
+            const uint sb = ib >> 3u;
+            const uint bi = ib & 7u;
+            qs = data_a_iq4_nl_sb8_u32[sb].qs[(bi << 2u) | iqs];
+            if (iqs == 0) {
+                buf_a[buf_ib].dm = FLOAT_TYPE(data_a_iq4_nl_sb8_u32[sb].d[bi]);
+            }
+        } else {
+            qs = pack32(u16vec2(data_a_packed16[ib].qs[iqs * 2],
+                                data_a_packed16[ib].qs[iqs * 2 + 1]));
+            if (iqs == 0) {
+                buf_a[buf_ib].dm = FLOAT_TYPE(data_a_packed16[ib].d);
+            }
+        }
+        buf_a[buf_ib].qs[iqs] = mmq_a_store(pack32(i8vec4(
+            kvalues_iq4nl[qs & 0xFu],
+            kvalues_iq4nl[(qs >> 8u) & 0xFu],
+            kvalues_iq4nl[(qs >> 16u) & 0xFu],
+            kvalues_iq4nl[(qs >> 24u) & 0xFu])));
+        buf_a[buf_ib].qs[iqs + 4u] = mmq_a_store(pack32(i8vec4(
+            kvalues_iq4nl[(qs >> 4u) & 0xFu],
+            kvalues_iq4nl[(qs >> 12u) & 0xFu],
+            kvalues_iq4nl[(qs >> 20u) & 0xFu],
+            kvalues_iq4nl[(qs >> 28u) & 0xFu])));
+    } else {
+        buf_a[buf_ib].qs[iqs]      = 0;
+        buf_a[buf_ib].qs[iqs + 4u] = 0;
+        if (iqs == 0) {
+            buf_a[buf_ib].dm = FLOAT_TYPE(0.0f);
+        }
+    }
+}
+
+void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
+    cache_a[reg_ib].dm = buf_a[buf_ib].dm;
+
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        cache_a[reg_ib].qs[iqs] = buf_a[buf_ib].qs[iqs];
+    }
+}
+
+ACC_TYPE mmq_dot_product(const uint ib_a) {
+    int32_t q_sum = 0;
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
+    }
+    if (MMQ_SUDOT) {
+        q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
+    }
+
+    return ACC_TYPE(float(q_sum) * float(cache_a[ib_a].dm) * float(cache_b.ds.x));
+}
+#endif
+
 #if defined(DATA_A_MXFP4)
 // 4-byte aligned SoA loads when MXFP4_SB16 != 0, else 1-byte AoS loads (17 bytes)
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
