@@ -611,6 +611,152 @@ def test_real_cpp_and_shader_compile() -> None:
             )
 
 
+def test_stream_read_checksum_all_wg_coverage() -> None:
+    """Prove stream_read_uvec4 reduces all lanes/workgroups and non-zero-WG mutation changes checksum."""
+    src = bmr.SHADERS["stream_read_uvec4"]
+    check("0xdeadbeef" not in src, "stream_read_uvec4 must not gate checksum on 0xdeadbeef")
+    check("shared uint sh_xor[256];" in src, "stream_read_uvec4 must declare shared sh_xor[256] reduction")
+    check("gl_WorkGroupID.x * 0x9e3779b9u" in src, "stream_read_uvec4 must mix WorkGroupID into per-WG checksum")
+    probe_cpp = (THIS_DIR / "vk_roof_probe.cpp").read_text(encoding="utf-8")
+    check(
+        "Single-dispatch validation checksum returned 0" in probe_cpp,
+        "vk_roof_probe.cpp must clear sink and run a dedicated single-dispatch validation checksum",
+    )
+
+    # Exact 32-bit simulation of fill_entropy + stream_read_uvec4 modes 0/1/2 + host checksum fold
+    def u32(v: int) -> int:
+        return v & 0xFFFFFFFF
+
+    def mix32(x: int) -> int:
+        x = u32(x ^ (x >> 16))
+        x = u32(x * 0x7FEB352D)
+        x = u32(x ^ (x >> 15))
+        return x
+
+    def make_fill_words(n_words: int, salt: int = 1) -> list[int]:
+        out: list[int] = []
+        for i in range(n_words):
+            h = u32(i * 747796405 + 2891336453 + salt)
+            h = u32(((h >> ((h >> 28) + 4)) ^ h) * 277803737)
+            h = u32((h >> 22) ^ h)
+            out.append(0x3F000000 | (h & 0x007FFFFF))
+        return out
+
+    def run_stream_read_checksum(words: list[int], num_wgs: int, mode: int, iter_salt: int = 1) -> int:
+        count = len(words) // 4
+        sink = [0] * 256
+        for wg in range(num_wgs):
+            sh_xor = [0] * 256
+            for lid in range(256):
+                gid = wg * 256 + lid
+                if mode == 0:
+                    per_wg = (count + num_wgs - 1) // num_wgs
+                    per_wg = (per_wg + 255) & ~255
+                    start = wg * per_wg
+                    end = min(count, start + per_wg)
+                    a0, a1, a2, a3 = 0, 0, 0, 0
+                    for idx in range(start + lid, end, 256):
+                        b = idx * 4
+                        a0 ^= words[b]
+                        a1 ^= words[b + 1]
+                        a2 ^= words[b + 2]
+                        a3 ^= words[b + 3]
+                    h = a0 ^ a1 ^ a2 ^ a3
+                elif mode == 1:
+                    n_chunks = count // 1024
+                    cpw = (n_chunks + num_wgs - 1) // num_wgs
+                    cs = wg * cpw
+                    ce = min(n_chunks, cs + cpw)
+                    a = [0, 0, 0, 0]
+                    for c in range(cs, ce):
+                        base = c * 1024 + lid
+                        for off in (0, 256, 512, 768):
+                            b = (base + off) * 4
+                            for k in range(4):
+                                a[k] ^= words[b + k]
+                    fast_end = n_chunks * 1024
+                    for t in range(fast_end + gid, count, num_wgs * 256):
+                        b = t * 4
+                        for k in range(4):
+                            a[k] ^= words[b + k]
+                    h = a[0] ^ a[1] ^ a[2] ^ a[3]
+                else:
+                    cnt2 = count * 2
+                    n_chunks = cnt2 // 512
+                    cpw = (n_chunks + num_wgs - 1) // num_wgs
+                    cs = wg * cpw
+                    ce = min(n_chunks, cs + cpw)
+                    a0, a1 = 0, 0
+                    for c in range(cs, ce):
+                        base = c * 512 + lid
+                        for off in (0, 256):
+                            b = (base + off) * 2
+                            a0 ^= words[b]
+                            a1 ^= words[b + 1]
+                    fast_end = n_chunks * 512
+                    for t in range(fast_end + gid, cnt2, num_wgs * 256):
+                        b = t * 2
+                        a0 ^= words[b]
+                        a1 ^= words[b + 1]
+                    h = a0 ^ a1
+                sh_xor[lid] = mix32(h ^ u32(gid * 2654435761))
+            s = 0
+            for i in range(32):
+                lane = (
+                    sh_xor[i]
+                    ^ sh_xor[i + 32]
+                    ^ sh_xor[i + 64]
+                    ^ sh_xor[i + 96]
+                    ^ sh_xor[i + 128]
+                    ^ sh_xor[i + 160]
+                    ^ sh_xor[i + 192]
+                    ^ sh_xor[i + 224]
+                )
+                s ^= lane
+            x = mix32(s ^ u32(iter_salt * 2654435761) ^ u32(wg * 0x9E3779B9))
+            if wg == 0 and x == 0:
+                x = 0x80000001
+            sink[wg & 255] = u32(sink[wg & 255] + x)
+        # Exact host FNV-1a fold across all 256 sink words (matches vk_roof_probe.cpp::read_sink_xor)
+        any_nonzero = False
+        ck = 2166136261
+        for val in sink:
+            if val != 0:
+                any_nonzero = True
+            ck = u32((ck ^ val) * 16777619)
+        if not any_nonzero:
+            return 0
+        return 1 if ck == 0 else ck
+
+    # 8 workgroups x 1024 uvec4s/WG = 8192 uvec4s = 32768 uint words (all with 0x3F000000 upper bits)
+    num_wgs = 8
+    base_words = make_fill_words(num_wgs * 1024 * 4)
+    for mode in (0, 1, 2):
+        base_ck = run_stream_read_checksum(base_words, num_wgs, mode)
+        check(base_ck != 0, f"mode {mode} produced zero checksum")
+        # Mutate a single word inside non-zero workgroups (WG 1, WG 3, WG 7, non-zero lanes)
+        for target_wg, target_lane in ((1, 17), (3, 129), (7, 255)):
+            mut_words = list(base_words)
+            word_idx = (target_wg * 1024 + target_lane) * 4 + 2
+            mut_words[word_idx] ^= 0x00000001
+            mut_ck = run_stream_read_checksum(mut_words, num_wgs, mode)
+            check(
+                mut_ck != base_ck,
+                f"mode {mode}: mutating WG {target_wg} lane {target_lane} did not change checksum",
+            )
+        # Regression pair (WG 1, word 4166: 0x3f00bd03 vs 0x3f013f82): must produce distinct single-dispatch checksums
+        pair_a = list(base_words)
+        pair_b = list(base_words)
+        pair_a[4166] = 0x3F00BD03
+        pair_b[4166] = 0x3F013F82
+        ck_a = run_stream_read_checksum(pair_a, num_wgs, mode)
+        ck_b = run_stream_read_checksum(pair_b, num_wgs, mode)
+        check(
+            ck_a != ck_b,
+            f"mode {mode}: single-dispatch checksum collided for 0x3f00bd03 vs 0x3f013f82 at word 4166",
+        )
+
+
 def main() -> int:
     tests = [
         test_zero_bare_asserts_and_clean_paths,
@@ -619,6 +765,7 @@ def main() -> int:
         test_physics_saturation_calibration,
         test_fake_probe_cli_e2e,
         test_real_cpp_and_shader_compile,
+        test_stream_read_checksum_all_wg_coverage,
     ]
     for fn in tests:
         fn()

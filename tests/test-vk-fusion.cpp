@@ -550,6 +550,228 @@ void run_q4k_outlier_swiglu_test(
     }
 }
 
+void run_agx_precision_regression_tests(
+        ggml_backend_t vk,
+        ggml_backend_dev_t vk_dev,
+        ggml_backend_buffer_type_t vk_buft,
+        const fusion_probe & probe,
+        bool expect_qkv_fused) {
+    ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+
+    const bool is_honeykrisp_agx = [&]() -> bool {
+#if !defined(__linux__)
+        (void) vk_dev;
+        return false;
+#else
+        const char * desc = ggml_backend_dev_description(vk_dev);
+        if (!desc || std::strstr(desc, "Apple") == nullptr) {
+            return false;
+        }
+        const char * dis_agx = std::getenv("GGML_VK_DISABLE_AGX_TUNING");
+        if (dis_agx && std::atoi(dis_agx) != 0) {
+            return false;
+        }
+        if (std::getenv("GGML_VK_DISABLE_F16") != nullptr ||
+            std::getenv("GGML_VK_DISABLE_F16_B_MMV") != nullptr) {
+            return false;
+        }
+        return true;
+#endif
+    }();
+
+    auto make_const_weights = [](ggml_type wtype, int64_t k, int64_t m, uint8_t qval) -> std::vector<uint8_t> {
+        const size_t row_bytes = ggml_row_size(wtype, k);
+        std::vector<uint8_t> w_bytes(row_bytes * (size_t) m, 0u);
+        if (wtype == GGML_TYPE_Q4_0) {
+            const int64_t nblk = k / 32;
+            const uint8_t qbyte = (uint8_t) (((qval & 0xFu) << 4u) | (qval & 0xFu));
+            for (int64_t r = 0; r < m; ++r) {
+                for (int64_t b = 0; b < nblk; ++b) {
+                    uint8_t * blk = w_bytes.data() + (size_t) r * row_bytes + (size_t) b * 18u;
+                    blk[0] = 0x00u; blk[1] = 0x3Cu; // fp16 1.0
+                    std::memset(blk + 2, qbyte, 16);
+                }
+            }
+        } else if (wtype == GGML_TYPE_Q8_0) {
+            const int64_t nblk = k / 32;
+            for (int64_t r = 0; r < m; ++r) {
+                for (int64_t b = 0; b < nblk; ++b) {
+                    uint8_t * blk = w_bytes.data() + (size_t) r * row_bytes + (size_t) b * 34u;
+                    blk[0] = 0x00u; blk[1] = 0x3Cu; // fp16 1.0
+                    std::memset(blk + 2, qval, 32);
+                }
+            }
+        } else if (wtype == GGML_TYPE_IQ4_NL) {
+            const int64_t nblk = k / 32;
+            const uint8_t qbyte = (uint8_t) (((qval & 0xFu) << 4u) | (qval & 0xFu));
+            for (int64_t r = 0; r < m; ++r) {
+                for (int64_t b = 0; b < nblk; ++b) {
+                    uint8_t * blk = w_bytes.data() + (size_t) r * row_bytes + (size_t) b * 18u;
+                    blk[0] = 0x00u; blk[1] = 0x3Cu; // fp16 1.0
+                    std::memset(blk + 2, qbyte, 16);
+                }
+            }
+        } else if (wtype == GGML_TYPE_Q4_K) {
+            const int64_t nblk = k / 256;
+            const uint8_t qbyte = (uint8_t) (((qval & 0xFu) << 4u) | (qval & 0xFu));
+            for (int64_t r = 0; r < m; ++r) {
+                for (int64_t b = 0; b < nblk; ++b) {
+                    uint8_t * blk = w_bytes.data() + (size_t) r * row_bytes + (size_t) b * 144u;
+                    blk[0] = 0x00u; blk[1] = 0x3Cu; // d = 1.0
+                    blk[2] = 0x00u; blk[3] = 0x00u; // dmin = 0.0
+                    for (int i = 0; i < 4; ++i) {
+                        blk[4 + i]  = 0x01u;
+                        blk[8 + i]  = 0x00u;
+                        blk[12 + i] = 0x01u;
+                    }
+                    std::memset(blk + 16, qbyte, 128);
+                }
+            }
+        } else if (wtype == GGML_TYPE_Q5_K) {
+            const int64_t nblk = k / 256;
+            const uint8_t qlo = (uint8_t) (qval & 0xFu);
+            const uint8_t qbyte = (uint8_t) ((qlo << 4u) | qlo);
+            const uint8_t qhbyte = (qval & 0x10u) ? 0xFFu : 0x00u;
+            for (int64_t r = 0; r < m; ++r) {
+                for (int64_t b = 0; b < nblk; ++b) {
+                    uint8_t * blk = w_bytes.data() + (size_t) r * row_bytes + (size_t) b * 176u;
+                    blk[0] = 0x00u; blk[1] = 0x3Cu; // d = 1.0
+                    blk[2] = 0x00u; blk[3] = 0x00u; // dmin = 0.0
+                    for (int i = 0; i < 4; ++i) {
+                        blk[4 + i]  = 0x01u;
+                        blk[8 + i]  = 0x00u;
+                        blk[12 + i] = 0x01u;
+                    }
+                    std::memset(blk + 16, qhbyte, 32);
+                    std::memset(blk + 48, qbyte, 128);
+                }
+            }
+        } else if (wtype == GGML_TYPE_Q6_K) {
+            const int64_t nblk = k / 256;
+            const uint8_t ql_nib = (uint8_t) (qval & 0xFu);
+            const uint8_t ql_byte = (uint8_t) ((ql_nib << 4u) | ql_nib);
+            const uint8_t qh_2b = (uint8_t) ((qval >> 4u) & 0x3u);
+            const uint8_t qh_byte = (uint8_t) (qh_2b | (qh_2b << 2u) | (qh_2b << 4u) | (qh_2b << 6u));
+            for (int64_t r = 0; r < m; ++r) {
+                for (int64_t b = 0; b < nblk; ++b) {
+                    uint8_t * blk = w_bytes.data() + (size_t) r * row_bytes + (size_t) b * 210u;
+                    std::memset(blk, ql_byte, 128);
+                    std::memset(blk + 128, qh_byte, 64);
+                    std::memset(blk + 192, 0x01u, 16); // scales = +1
+                    blk[208] = 0x00u; blk[209] = 0x3Cu; // d = 1.0
+                }
+            }
+        }
+        return w_bytes;
+    };
+
+    auto run_mm_check = [&](ggml_type wtype, int64_t k, int64_t m, uint8_t qval,
+                            const std::vector<float> & x_floats, float expected, float tol, const char * label) {
+        auto w_bytes = make_const_weights(wtype, k, m, qval);
+        ggml_context_ptr ctx_w(ggml_init(params)), ctx_a(ggml_init(params));
+        ggml_tensor * vw = ggml_new_tensor_2d(ctx_w.get(), wtype, k, m);
+        ggml_tensor * vx = ggml_new_tensor_2d(ctx_a.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * vd = ggml_mul_mat(ctx_a.get(), vw, vx);
+        ggml_backend_buffer_ptr wbuf(alloc_ctx(ctx_w.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_WEIGHTS));
+        ggml_backend_buffer_ptr abuf(alloc_ctx(ctx_a.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(vw, w_bytes.data(), 0, w_bytes.size());
+        ggml_backend_tensor_set(vx, x_floats.data(), 0, x_floats.size() * sizeof(float));
+        ggml_cgraph * gf = ggml_new_graph(ctx_a.get());
+        ggml_build_forward_expand(gf, vd);
+        GGML_ASSERT(ggml_backend_graph_compute(vk, gf) == GGML_STATUS_SUCCESS);
+        std::vector<float> got((size_t) m);
+        ggml_backend_tensor_get(vd, got.data(), 0, got.size() * sizeof(float));
+        for (size_t r = 0; r < got.size(); ++r) {
+            if (!std::isfinite(got[r]) || std::fabs(got[r] - expected) > tol) {
+                std::fprintf(stderr, "FAIL [%s] row %zu got=%.9g expected=%.9g tol=%.3g\n",
+                    label, r, got[r], expected, tol);
+                std::abort();
+            }
+        }
+        std::printf("[PASS] AGX_PREC_MM %s (got[0]=%.9g expected=%.9g)\n", label, got[0], expected);
+    };
+
+    auto run_qkv_check = [&](ggml_type wtype, int64_t k, int64_t m, uint8_t qval,
+                             const std::vector<float> & x_floats, float expected, float tol, const char * label) {
+        auto w_bytes = make_const_weights(wtype, k, m, qval);
+        ggml_context_ptr ctx_w(ggml_init(params)), ctx_a(ggml_init(params));
+        ggml_tensor * vw0 = ggml_new_tensor_2d(ctx_w.get(), wtype, k, m);
+        ggml_tensor * vw1 = ggml_new_tensor_2d(ctx_w.get(), wtype, k, m);
+        ggml_tensor * vw2 = ggml_new_tensor_2d(ctx_w.get(), wtype, k, m);
+        ggml_tensor * vx  = ggml_new_tensor_2d(ctx_a.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * vd0 = ggml_mul_mat(ctx_a.get(), vw0, vx);
+        ggml_tensor * vd1 = ggml_mul_mat(ctx_a.get(), vw1, vx);
+        ggml_tensor * vd2 = ggml_mul_mat(ctx_a.get(), vw2, vx);
+        GGML_ASSERT(ggml_prec_set_src(vd0, GGML_PREC_F32, 1));
+        GGML_ASSERT(ggml_prec_set_src(vd1, GGML_PREC_F32, 1));
+        GGML_ASSERT(ggml_prec_set_src(vd2, GGML_PREC_F32, 1));
+        ggml_backend_buffer_ptr wbuf(alloc_ctx(ctx_w.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_WEIGHTS));
+        ggml_backend_buffer_ptr abuf(alloc_ctx(ctx_a.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(vw0, w_bytes.data(), 0, w_bytes.size());
+        ggml_backend_tensor_set(vw1, w_bytes.data(), 0, w_bytes.size());
+        ggml_backend_tensor_set(vw2, w_bytes.data(), 0, w_bytes.size());
+        ggml_backend_tensor_set(vx, x_floats.data(), 0, x_floats.size() * sizeof(float));
+        ggml_cgraph * gf = ggml_new_graph(ctx_a.get());
+        ggml_build_forward_expand(gf, vd0);
+        ggml_build_forward_expand(gf, vd1);
+        ggml_build_forward_expand(gf, vd2);
+        probe.clear();
+        GGML_ASSERT(ggml_backend_graph_compute(vk, gf) == GGML_STATUS_SUCCESS);
+        const uint64_t hits = probe.count("QKV_MMV");
+        if (expect_qkv_fused && hits != 1) {
+            std::fprintf(stderr, "FAIL [%s] expected QKV_MMV=1, got %llu\n", label, (unsigned long long) hits);
+            std::abort();
+        }
+        std::vector<float> got((size_t) m);
+        ggml_backend_tensor_get(vd0, got.data(), 0, got.size() * sizeof(float));
+        for (size_t r = 0; r < got.size(); ++r) {
+            if (!std::isfinite(got[r]) || std::fabs(got[r] - expected) > tol) {
+                std::fprintf(stderr, "FAIL [%s] row %zu got=%.9g expected=%.9g tol=%.3g\n",
+                    label, r, got[r], expected, tol);
+                std::abort();
+            }
+        }
+        std::printf("[PASS] AGX_PREC_QKV %s (got[0]=%.9g expected=%.9g hits=%llu)\n",
+            label, got[0], expected, (unsigned long long) hits);
+    };
+
+    // 1. Cancellation regression: [1024, 0.25, -1024, 0, ...] with unit weights -> must equal 0.25
+    std::vector<float> x_cancel_768(768u, 0.0f);
+    x_cancel_768[0] = 1024.0f; x_cancel_768[1] = 0.25f; x_cancel_768[2] = -1024.0f;
+
+    // Large M=2560, K=3584 (>2048 rows, >8M elements) exercises Honeykrisp f16-B _agx standalone paths.
+    // Non-Honeykrisp devices (e.g. llvmpipe, discrete GPUs) dispatch generic standalone kernels instead.
+    if (is_honeykrisp_agx) {
+        std::vector<float> x_cancel_3584(3584u, 0.0f);
+        x_cancel_3584[0] = 1024.0f; x_cancel_3584[1] = 0.25f; x_cancel_3584[2] = -1024.0f;
+        run_mm_check(GGML_TYPE_Q4_0,   3584, 2560, 9u, x_cancel_3584, 0.25f, 1e-5f, "cancel_q4_0_sb8_k16_agx");
+        run_mm_check(GGML_TYPE_Q8_0,   3584, 2560, 1u, x_cancel_3584, 0.25f, 1e-5f, "cancel_q8_0_sb8_k8_agx");
+        run_mm_check(GGML_TYPE_Q5_K,   3584, 2560, 1u, x_cancel_3584, 0.25f, 1e-5f, "cancel_q5_k_pipe8_agx");
+        run_mm_check(GGML_TYPE_IQ4_NL, 3584, 2560, 8u, x_cancel_3584, 0.25f, 1e-5f, "cancel_iq4_nl_sb8_k16_agx");
+    } else {
+        std::printf("[SKIP] AGX_PREC_MM standalone f16-B cancellation checks (non-Honeykrisp device)\n");
+    }
+    // Universal fused QKV (K=768, M=17, SB8-eligible and odd-row)
+    run_qkv_check(GGML_TYPE_Q4_0, 768, 17, 9u, x_cancel_768, 0.25f, 1e-5f, "cancel_fused_qkv_q4_0_sb8");
+    run_qkv_check(GGML_TYPE_Q8_0, 768, 17, 1u, x_cancel_768, 0.25f, 1e-5f, "cancel_fused_qkv_q8_0_sb8");
+    run_qkv_check(GGML_TYPE_Q4_K, 768, 17, 1u, x_cancel_768, 0.25f, 1e-5f, "cancel_fused_qkv_q4_k");
+
+    // 2. FP16 overflow regression: constant 40000.0 activations -> finite exact FP32 sum (no Inf)
+    std::vector<float> x_40k_768(768u, 40000.0f);
+    run_qkv_check(GGML_TYPE_Q4_K, 768, 17, 15u, x_40k_768, 460800000.0f, 1e3f, "overflow_fused_qkv_q4_k_40k_x15");
+    run_mm_check (GGML_TYPE_Q5_K, 768, 17, 31u, x_40k_768, 952320000.0f, 1e3f, "overflow_q5_k_40k_x31_768");
+    if (is_honeykrisp_agx) {
+        std::vector<float> x_40k_3584(3584u, 40000.0f);
+        run_mm_check(GGML_TYPE_Q5_K, 3584, 2560, 31u, x_40k_3584, 4444160000.0f, 1e4f, "overflow_q5_k_pipe8_agx_40k_x31");
+    }
+
+    // 3. FP16 underflow regression: 2^-19 activation in native-FP32-B fused Q8_0 -> preserved (not 0)
+    std::vector<float> x_tiny_768(768u, 0.0f);
+    const float tiny_val = std::ldexp(1.0f, -19);
+    x_tiny_768[0] = tiny_val;
+    run_qkv_check(GGML_TYPE_Q8_0, 768, 17, 1u, x_tiny_768, tiny_val, 1e-10f, "underflow_fused_qkv_q8_0_sb8_2m19");
+}
+
 void run_negative_safety_tests(
         ggml_backend_t vk,
         ggml_backend_t cpu,
@@ -1192,6 +1414,7 @@ int main(int argc, char ** argv) {
                             GGML_BACKEND_BUFFER_USAGE_WEIGHTS, 1024, 256, rng, (tname + "_sb8_b2b_1024").c_str());
         }
         run_q4k_outlier_swiglu_test(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_swiglu_fused);
+        run_agx_precision_regression_tests(vk.get(), vk_dev, vk_buft, probe, expect_qkv_fused);
 
         run_negative_safety_tests(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, rng);
         std::printf("ALL VK FUSION PARITY & SAFETY TESTS PASSED\n");

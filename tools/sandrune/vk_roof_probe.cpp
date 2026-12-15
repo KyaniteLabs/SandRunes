@@ -1411,9 +1411,20 @@ static TimingStats benchmark_kernel(
             vk, dev, q, cmd, fence, qp, use_gpu_ts, ts_mask, ts_period_ns, layout, pipe, ds, rpc, wg_x, iters);
         samples.push_back(us);
     }
+    uint32_t timed_cksum = read_sink_xor(vk, dev, q, cmd, fence, sink_dev, sink_stg, sink_bytes);
+    if (timed_cksum == 0u) {
+        throw std::runtime_error("Kernel checksum returned 0 (possible dead-code elimination or unexecuted dispatch)");
+    }
+    // Dedicated single-dispatch validation checksum (clear_sink -> 1 dispatch at iter_salt=1 -> readback)
+    // avoids multi-dispatch atomicAdd sum collisions across reps * iters while keeping the timed loop anti-DCE verified.
+    clear_sink(vk, dev, q, cmd, fence, sink_dev, sink_bytes);
+    RoofPushConstants vpc = pc;
+    vpc.iter_salt = 1u;
+    (void)dispatch_timed_us(
+        vk, dev, q, cmd, fence, qp, use_gpu_ts, ts_mask, ts_period_ns, layout, pipe, ds, vpc, wg_x, 1);
     uint32_t cksum = read_sink_xor(vk, dev, q, cmd, fence, sink_dev, sink_stg, sink_bytes);
     if (cksum == 0u) {
-        throw std::runtime_error("Kernel checksum returned 0 (possible dead-code elimination or unexecuted dispatch)");
+        throw std::runtime_error("Single-dispatch validation checksum returned 0 (possible dead-code elimination)");
     }
     *out_checksum = cksum;
     return summarize_samples(std::move(samples));
@@ -1852,15 +1863,29 @@ int main(int argc, char** argv) {
             barrier_compute_to_compute(vk, dev, q, cmd, fence);
         }
 
-        // Control 1: Raw contiguous uvec4 streaming read roof.
-        uint32_t cksum_read = 0;
+        // Control 1: Raw contiguous streaming read roof (evaluate 1x low-reg uvec4, 4x high-MLP uvec4,
+        // and 2x uvec2 modes via dsets[1] aliasing buf_src on bindings 0 & 1 and select the fastest empirical ceiling).
+        // When host_wall_clock fallback is active, amortize submit+fence latency over >= 12 back-to-back iters.
+        const int bench_iters = (!use_gpu_ts && args.iters < 12) ? 12 : args.iters;
         const uint64_t n_uvec4 = size_bytes / 16ULL;
-        const uint32_t wg_stream = std::min<uint32_t>(max_wg_x, std::max<uint32_t>(1u, uint32_t(n_uvec4 / 1024ULL)));
-        RoofPushConstants pc_read{uint32_t(n_uvec4), 0, 0, 0, 1u, 0.0f, 0.0f, 0.0f};
-        TimingStats st_read = benchmark_kernel(
-            vk, dev, q, cmd, fence, qp, use_gpu_ts, ts_mask, props.limits.timestampPeriod,
-            pipe_layout, p_read.pipeline(), dsets[0], pc_read, wg_stream, args.warmup, args.reps, args.iters,
-            buf_sink, buf_sink_stg, sink_bytes, &cksum_read);
+        const uint32_t wg_stream = std::min<uint32_t>(
+            max_wg_x, std::min<uint32_t>(4096u, std::max<uint32_t>(1u, uint32_t(n_uvec4 / 1024ULL))));
+        TimingStats st_read{};
+        uint32_t cksum_read = 0;
+        bool have_read = false;
+        for (uint32_t rmode = 0u; rmode < 3u; ++rmode) {
+            uint32_t ck_try = 0;
+            RoofPushConstants pc_try{uint32_t(n_uvec4), rmode, 0, 0, 1u, 0.0f, 0.0f, 0.0f};
+            TimingStats st_try = benchmark_kernel(
+                vk, dev, q, cmd, fence, qp, use_gpu_ts, ts_mask, props.limits.timestampPeriod,
+                pipe_layout, p_read.pipeline(), dsets[1], pc_try, wg_stream, args.warmup, args.reps, bench_iters,
+                buf_sink, buf_sink_stg, sink_bytes, &ck_try);
+            if (!have_read || st_try.median_us < st_read.median_us) {
+                st_read = st_try;
+                cksum_read = ck_try;
+                have_read = true;
+            }
+        }
         const double stream_read_gbs = (double(size_bytes) / st_read.median_us) / 1000.0;
 
         // Control 2: Raw contiguous uvec4 streaming copy roof (read src + write dst = 2 * size_bytes).
@@ -1869,7 +1894,7 @@ int main(int argc, char** argv) {
         RoofPushConstants pc_copy{uint32_t(n_uvec4), 0, 0, 0, 1u, 0.0f, 0.0f, 0.0f};
         TimingStats st_copy = benchmark_kernel(
             vk, dev, q, cmd, fence, qp, use_gpu_ts, ts_mask, props.limits.timestampPeriod,
-            pipe_layout, p_copy.pipeline(), dsets[0], pc_copy, wg_stream, args.warmup, args.reps, args.iters,
+            pipe_layout, p_copy.pipeline(), dsets[0], pc_copy, wg_stream, args.warmup, args.reps, bench_iters,
             buf_sink, buf_sink_stg, sink_bytes, &cksum_copy);
         const double stream_copy_gbs = (double(copy_bytes) / st_copy.median_us) / 1000.0;
 
@@ -1911,7 +1936,7 @@ int main(int argc, char** argv) {
             RoofPushConstants pc_s{0u, sp.mode, num_rows, blocks_per_row, 1u, 0.0f, 0.0f, 0.0f};
             TimingStats st = benchmark_kernel(
                 vk, dev, q, cmd, fence, qp, use_gpu_ts, ts_mask, props.limits.timestampPeriod,
-                pipe_layout, p_strided.pipeline(), dsets[1], pc_s, wg_s, args.warmup, args.reps, args.iters,
+                pipe_layout, p_strided.pipeline(), dsets[1], pc_s, wg_s, args.warmup, args.reps, bench_iters,
                 buf_sink, buf_sink_stg, sink_bytes, &ck);
             cksum_strided_xor = (cksum_strided_xor * 16777619u) ^ ck;
             double eff_gbs = (double(logical_bytes) / st.median_us) / 1000.0;
@@ -1944,7 +1969,7 @@ int main(int argc, char** argv) {
             uint32_t ck = 0;
             TimingStats st = benchmark_kernel(
                 vk, dev, q, cmd, fence, qp, use_gpu_ts, ts_mask, props.limits.timestampPeriod,
-                pipe_layout, p_fma.pipeline(), dsets[0], pc_f, wg_fma, args.warmup, args.reps, args.iters,
+                pipe_layout, p_fma.pipeline(), dsets[0], pc_f, wg_fma, args.warmup, args.reps, bench_iters,
                 buf_sink, buf_sink_stg, sink_bytes, &ck);
             cksum_fma_xor = (cksum_fma_xor * 16777619u) ^ ck;
             double gbs = (double(size_bytes) / st.median_us) / 1000.0;
@@ -1996,7 +2021,7 @@ int main(int argc, char** argv) {
         std::cout << "    \"size_bytes\": " << size_bytes << ",\n";
         std::cout << "    \"reps\": " << args.reps << ",\n";
         std::cout << "    \"warmup\": " << args.warmup << ",\n";
-        std::cout << "    \"iters\": " << args.iters << ",\n";
+        std::cout << "    \"iters\": " << bench_iters << ",\n";
         std::cout << "    \"alloc_limit_bytes\": " << alloc_limit_bytes << ",\n";
         std::cout << "    \"requested_device_bytes\": " << requested_dev_bytes << "\n";
         std::cout << "  },\n";
