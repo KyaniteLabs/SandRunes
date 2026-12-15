@@ -67,7 +67,8 @@ int bm_acpi_parse_madt(const uint8_t * madt, size_t len, struct bm_madt_info * o
         off += (size_t)elen;
     }
 
-    if (out->n_cpus == 0u || out->lapic_phys == 0ull) {
+    if (out->n_cpus == 0u || out->lapic_phys == 0ull ||
+        (out->lapic_phys & (BM_PAGE_SIZE - 1ull)) != 0ull) {
         return BM_ERR_ARG;
     }
     out->madt_found = 1u;

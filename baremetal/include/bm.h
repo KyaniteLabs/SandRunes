@@ -184,7 +184,10 @@ struct bm_trap_frame {
     uint64_t vector;
     uint64_t err_code;
     uint64_t rip;
-    uint64_t cs;
+    union {
+        uint64_t cs;
+        uint64_t far;
+    };
     uint64_t rflags;
     uint64_t rsp;
     uint64_t ss;

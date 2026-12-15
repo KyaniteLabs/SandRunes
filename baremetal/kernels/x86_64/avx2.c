@@ -19,6 +19,12 @@ static inline float hsum_v8f32(v8f32 v) {
     return ((arr[0] + arr[1]) + (arr[2] + arr[3])) + ((arr[4] + arr[5]) + (arr[6] + arr[7]));
 }
 
+static inline int32_t hsum_v8i32(v8i32 v) {
+    int32_t arr[8];
+    bm_memcpy(arr, &v, sizeof(arr));
+    return ((arr[0] + arr[1]) + (arr[2] + arr[3])) + ((arr[4] + arr[5]) + (arr[6] + arr[7]));
+}
+
 static inline void get_scale_min_k4_avx2(uint32_t j, const uint8_t q[BM_K_SCALE_SIZE], uint8_t * out_d, uint8_t * out_m) {
     if (j < 4u) {
         *out_d = (uint8_t)(q[j] & 63u);
@@ -207,8 +213,7 @@ float bm_dot_q4_K_q8_K_avx2(const struct bm_block_q4_K * w, const struct bm_bloc
 
 float bm_dot_q6_K_q8_K_avx2(const struct bm_block_q6_K * w, const struct bm_block_q8_K * x, uint32_t k) {
     const uint32_t nb = k / BM_QK_K;
-    v8f32 acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float bias_sum_f = 0.0f;
+    float sumf = 0.0f;
 
     for (uint32_t ib = 0; ib < nb; ++ib) {
         const uint8_t * ql = w[ib].ql;
@@ -263,13 +268,12 @@ float bm_dot_q6_K_q8_K_avx2(const struct bm_block_q6_K * w, const struct bm_bloc
             q8 += 128u;
         }
 
+        /* Exact int32 bias subtraction per block (matches ggml_vec_dot_q6_K_q8_K) */
+        const int32_t block_sum = hsum_v8i32(acc_i) - 32 * sc_bsum;
         const float d = bm_fp16_to_f32(w[ib].d) * x[ib].d;
-        v8f32 vd = {d, d, d, d, d, d, d, d};
-        acc = vd * __builtin_convertvector(acc_i, v8f32) + acc;
-        bias_sum_f -= d * (float)(32 * sc_bsum);
+        sumf += d * (float)block_sum;
     }
 
-    float sum = hsum_v8f32(acc) + bias_sum_f;
     __builtin_ia32_vzeroupper();
-    return sum;
+    return sumf;
 }

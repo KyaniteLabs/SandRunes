@@ -1,5 +1,8 @@
 name: Sandrune Bare-Metal CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -101,7 +104,7 @@ jobs:
           mkdir -p /tmp/bm-build-arm64
           python3 tools/sandrune/sandrune baremetal build --arch aarch64 --out /tmp/bm-build-arm64
 
-      - name: Fetch pinned stories260K.gguf fixture & verify QEMU/AAVMF ARM64 NEON parity
+      - name: Fetch pinned stories260K.gguf fixture & verify QEMU/AAVMF ARM64 EL1/EL2 NEON parity
         run: |
           python3 - <<'EOF'
           import hashlib, json, urllib.request

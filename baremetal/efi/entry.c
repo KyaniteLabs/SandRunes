@@ -4,7 +4,7 @@ EFI_SYSTEM_TABLE * g_st = NULL;
 
 void bm_setup_sys_tables(struct bm_boot * b);
 #if defined(__x86_64__) || defined(_M_X64)
-void bm_smp_prepare_trampoline(const struct bm_boot * b);
+int bm_smp_prepare_trampoline(const struct bm_boot * b);
 #endif
 
 static const EFI_GUID GUID_LOADED_IMAGE = {
@@ -380,7 +380,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE * st) {
     }
 
 #if defined(__x86_64__) || defined(_M_X64)
-    bm_smp_prepare_trampoline(&g_boot);
+    if (g_boot.smp_enabled && bm_smp_prepare_trampoline(&g_boot) != BM_OK) {
+        g_boot.smp_enabled = 0u;
+    }
 #endif
 
     bm_enter(&g_boot);

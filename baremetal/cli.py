@@ -81,12 +81,17 @@ def _inspect_pe32plus(efi_path: Path, arch: str, ci_mode: bool) -> dict[str, obj
         if "IMAGE_SCN_MEM_EXECUTE" in blk and "IMAGE_SCN_MEM_WRITE" in blk:
             raise SystemExit(f"ERROR: W+X section forbidden in {efi_path}")
 
-    if arch == "x86_64" and not ci_mode:
+    if not ci_mode:
         objdump = shutil.which("llvm-objdump")
-        if objdump:
-            dres = _run_checked([objdump, "-d", str(efi_path)])
+        if not objdump:
+            raise SystemExit("ERROR: llvm-objdump not found on PATH (required to audit production EFI binary)")
+        dres = _run_checked([objdump, "-d", str(efi_path)])
+        if arch == "x86_64":
             if re.search(r"\boutl\b|\$0xf4\b", dres.stdout, re.IGNORECASE):
                 raise SystemExit(f"ERROR: production {efi_path} contains forbidden debug exit outl/$0xf4")
+        elif arch == "aarch64":
+            if re.search(r"\b(?:hvc|smc)\b", dres.stdout, re.IGNORECASE):
+                raise SystemExit(f"ERROR: production {efi_path} contains forbidden debug exit hvc/smc")
 
     return {"efi": str(efi_path), "arch": arch, "sections": len(sec_blocks), "pe_ok": True}
 
@@ -95,7 +100,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     arch = args.arch
     qemu_bin = "qemu-system-x86_64" if arch == "x86_64" else "qemu-system-aarch64"
     tools = [
-        "clang", "lld-link", "llvm-readobj", "make", "cmake", "ninja",
+        "clang", "lld-link", "llvm-readobj", "llvm-objdump", "make", "cmake", "ninja",
         "g++", "python3", qemu_bin, "mmd", "mcopy", "mdir",
         "mkfs.fat", "sgdisk", "timeout",
     ]
@@ -442,14 +447,16 @@ def cmd_test(args: argparse.Namespace) -> int:
         neg_summary = {"bad_hash_rc": neg_res["qemu_rc"], "missing_model_rc": miss_res["qemu_rc"]}
     else:
         qemu_runs = [
-            ("arm64_f32_max", "f32_once", "max", 1, "NEON"),
-            ("arm64_f32_a72", "f32_once", "cortex-a72", 1, "NEON"),
-            ("arm64_mixed_max", "mixed_once", "max", 1, "NEON"),
-            ("arm64_q8_0_max", "q8_0_once", "max", 1, "NEON"),
-            ("arm64_q4_k_max", "q4_k_once", "max", 1, "NEON"),
-            ("arm64_q6_k_max", "q6_k_once", "max", 1, "NEON"),
+            ("arm64_f32_max_el1", "f32_once", "max", 1, "NEON", False),
+            ("arm64_f32_max_el2", "f32_once", "max", 1, "NEON", True),
+            ("arm64_f32_a72_el1", "f32_once", "cortex-a72", 1, "NEON", False),
+            ("arm64_mixed_max_el1", "mixed_once", "max", 1, "NEON", False),
+            ("arm64_q8_0_max_el1", "q8_0_once", "max", 1, "NEON", False),
+            ("arm64_q4_k_max_el1", "q4_k_once", "max", 1, "NEON", False),
+            ("arm64_q6_k_max_el1", "q6_k_once", "max", 1, "NEON", False),
+            ("arm64_q6_k_max_el2", "q6_k_once", "max", 1, "NEON", True),
         ]
-        for label, cname, cpu_model, smp_n, exp_path in qemu_runs:
+        for label, cname, cpu_model, smp_n, exp_path, virt_el2 in qemu_runs:
             _, _, ref_p, img_p = case_dirs[cname]
             ser_p = out_dir / f"{label}.serial.log"
             res = run_qemu.run_qemu_and_verify(
@@ -459,6 +466,7 @@ def cmd_test(args: argparse.Namespace) -> int:
                 arch="aarch64",
                 cpu=cpu_model,
                 smp=smp_n,
+                virtualization=virt_el2,
                 mem_mb=512,
                 timeout_s=30.0,
                 expect_rc=0,

@@ -228,6 +228,50 @@ static int test_quant_kernels(void) {
         fprintf(stderr, "FAIL: q6_K dot=%g vs dequant_f32=%g\n", q6k_s, q6k_ref_f32);
         return 0;
     }
+
+    /* P2-1: 16-block (k=4096) zero-centered Q6_K bias cancellation test */
+    {
+        const uint32_t k_cancel = 16u * BM_QK_K;
+        struct bm_block_q6_K wc[16];
+        struct bm_block_q8_K xc[16];
+        memset(wc, 0, sizeof(wc));
+        memset(xc, 0, sizeof(xc));
+
+        /* Strong constant DC activation (q8=+127 everywhere) + max scales (+120) */
+        for (uint32_t ib = 0; ib < 16u; ++ib) {
+            xc[ib].d = 1.0f / 127.0f;
+            for (uint32_t j = 0; j < BM_QK_K; ++j) {
+                xc[ib].qs[j] = 127;
+            }
+            for (uint32_t j = 0; j < 16u; ++j) {
+                xc[ib].bsums[j] = (int16_t)(16 * 127);
+            }
+
+            /* Encode u = 32 (q = u - 32 = 0) everywhere: ql=0x00, qh=0xAA (bits=0b10 -> 2<<4 = 32) */
+            wc[ib].d = bm_f32_to_fp16(1.0f);
+            memset(wc[ib].ql, 0x00, sizeof(wc[ib].ql));
+            memset(wc[ib].qh, 0xAA, sizeof(wc[ib].qh));
+            for (uint32_t j = 0; j < 16u; ++j) {
+                wc[ib].scales[j] = 120;
+            }
+        }
+
+        float z_s = bm_dot_q6_K_q8_K_scalar(wc, xc, k_cancel);
+        float z_a = bm_dot_q6_K_q8_K_avx2(wc, xc, k_cancel);
+        if (z_s != 0.0f || z_a != 0.0f) {
+            fprintf(stderr, "FAIL: q6_K 16-block zero cancellation scalar=%g avx2=%g\n", z_s, z_a);
+            return 0;
+        }
+
+        /* Add tiny +1 residual on element 0 of block 0 (true dot = 1.0 * 120 * 1 * 1.0 = 120.0) */
+        wc[0].ql[0] = 0x01u; /* u0[0] = 33 -> q = +1 while unsubtracted sum is ~2e9 */
+        float r_s = bm_dot_q6_K_q8_K_scalar(wc, xc, k_cancel);
+        float r_a = bm_dot_q6_K_q8_K_avx2(wc, xc, k_cancel);
+        if (fabsf(r_s - 120.0f) > 1e-4f || fabsf(r_a - r_s) > 1e-6f) {
+            fprintf(stderr, "FAIL: q6_K 16-block tiny residual scalar=%g avx2=%g expected=120.0\n", r_s, r_a);
+            return 0;
+        }
+    }
     return 1;
 }
 
@@ -337,6 +381,34 @@ static int test_acpi_madt_parser(void) {
         bm_acpi_parse_madt(madt, tlen - 4u, &info) == BM_OK) {
         fprintf(stderr, "FAIL: truncated MADT accepted\n");
         return 0;
+    }
+
+    /* Negative: unaligned Type 5 LAPIC Address Override (P2-2) */
+    {
+        uint8_t unaligned_madt[256];
+        memcpy(unaligned_madt, madt, tlen);
+        uint64_t bad_ov = 0xFEE01004ull;
+        memcpy(unaligned_madt + (tlen - 12u) + 4u, &bad_ov, 8u);
+        fix_acpi_checksum(unaligned_madt, tlen);
+        if (bm_acpi_parse_madt(unaligned_madt, tlen, &info) == BM_OK) {
+            fprintf(stderr, "FAIL: unaligned LAPIC override accepted\n");
+            return 0;
+        }
+    }
+
+    /* Negative: unaligned 32-bit base lapic_phys without override (P2-2) */
+    {
+        uint8_t base_unaligned[256];
+        uint32_t base_len = tlen - 12u; /* drop Type 5 override */
+        memcpy(base_unaligned, madt, base_len);
+        uint32_t bad_lapic = 0xFEE00100u;
+        memcpy(base_unaligned + 4, &base_len, 4u);
+        memcpy(base_unaligned + 36, &bad_lapic, 4u);
+        fix_acpi_checksum(base_unaligned, base_len);
+        if (bm_acpi_parse_madt(base_unaligned, base_len, &info) == BM_OK) {
+            fprintf(stderr, "FAIL: unaligned base lapic_phys accepted\n");
+            return 0;
+        }
     }
 
     /* Negative: zero entry length (infinite loop guard) */
@@ -1065,7 +1137,7 @@ int bm_paging_build_and_verify(struct bm_boot * b) { (void)b; return BM_OK; }
 uint32_t bm_cpu_init_simd(void) { return BM_CPU_SSE2; }
 int bm_cpu_init_pat(uint64_t * out_pat) { if (out_pat) *out_pat = 0x0007040100070406ull; return BM_OK; }
 void bm_setup_sys_tables(struct bm_boot * b) { (void)b; }
-void bm_smp_prepare_trampoline(const struct bm_boot * b) { (void)b; }
+int bm_smp_prepare_trampoline(const struct bm_boot * b) { (void)b; return BM_OK; }
 uint32_t bm_smp_init(const struct bm_boot * b) { (void)b; return 4u; }
 uint32_t bm_smp_num_cores(void) { return 4u; }
 uint32_t bm_smp_pat_ok(void) { return 1u; }

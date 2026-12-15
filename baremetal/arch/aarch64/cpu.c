@@ -9,17 +9,27 @@
 #define A64_SH_ISH       (3ull << 8)
 #define A64_AP_RW        (0ull << 6)
 #define A64_AP_RO        (2ull << 6)
+#define A64_AP_EL2_RW    (1ull << 6)
+#define A64_AP_EL2_RO    (3ull << 6)
+#define A64_AP_RO_BIT    (2ull << 6)
+#define A64_AP_EL2_RES1  (1ull << 6)
 #define A64_PXN          (1ull << 53)
 #define A64_UXN          (1ull << 54)
+#define A64_EL2_XN       (1ull << 54)
 #define A64_ATTR_IDX(i)  (((uint64_t)(i) & 7ull) << 2)
 #define A64_ADDR_MASK    0x0000FFFFFFFFF000ull
+#define A64_HCR_E2H      (1ull << 34)
 
-/* MAIR_EL1: Attr0=Normal WB (0xFF), Attr1=Device-nGnRnE (0x00), Attr2=Normal NC (0x44) */
+/* MAIR_EL1/EL2: Attr0=Normal WB (0xFF), Attr1=Device-nGnRnE (0x00), Attr2=Normal NC (0x44) */
 #define A64_MAIR_VALUE   0x00000000004400FFull
 #define A64_PL011_PAGE   0x09000000ull
 
 _Static_assert(offsetof(struct bm_boot, stack_top) == 160, "boot.stack_top offset");
 _Static_assert(offsetof(struct bm_boot, cr3_phys) == 200, "boot.cr3_phys offset");
+_Static_assert(offsetof(struct bm_trap_frame, vector) == 120, "trap_frame.vector offset");
+_Static_assert(offsetof(struct bm_trap_frame, err_code) == 128, "trap_frame.err_code offset");
+_Static_assert(offsetof(struct bm_trap_frame, rip) == 136, "trap_frame.rip offset");
+_Static_assert(offsetof(struct bm_trap_frame, far) == 144, "trap_frame.far offset");
 
 static uint64_t g_arm_rows_done = 0ull;
 
@@ -27,6 +37,31 @@ static inline uint64_t read_current_el(void) {
     uint64_t el = 0ull;
     __asm__ __volatile__("mrs %0, CurrentEL" : "=r"(el));
     return (el >> 2) & 3ull;
+}
+
+static inline uint64_t read_hcr_el2(void) {
+    uint64_t v = 0ull;
+    __asm__ __volatile__("mrs %0, hcr_el2" : "=r"(v));
+    return v;
+}
+
+static inline int a64_is_el2_vhe(uint64_t el) {
+    return (el == 2ull) && ((read_hcr_el2() & A64_HCR_E2H) != 0ull);
+}
+
+static int a64_pa_range_info(uint32_t * out_pa_bits, uint64_t * out_ps_enc) {
+    uint64_t mmfr0 = 0ull;
+    __asm__ __volatile__("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
+    const uint64_t parange = mmfr0 & 0xFull;
+    static const uint32_t pa_table[8] = { 32u, 36u, 40u, 42u, 44u, 48u, 52u, 56u };
+    if (parange >= 8ull) {
+        return 0;
+    }
+    const uint32_t hw_bits = pa_table[parange];
+    /* 4-level 4 KiB granule (non-LPA2) supports at most 48-bit PA */
+    *out_pa_bits = (hw_bits > 48u) ? 48u : hw_bits;
+    *out_ps_enc = (parange > 5ull) ? 5ull : parange;
+    return 1;
 }
 
 uint64_t bm_read_cycles(void) {
@@ -57,7 +92,11 @@ uint32_t bm_cpu_init_simd(void) {
     } else if (el == 2ull) {
         uint64_t cptr = 0ull;
         __asm__ __volatile__("mrs %0, cptr_el2" : "=r"(cptr));
-        cptr &= ~(1ull << 10); /* clear TFP */
+        if (a64_is_el2_vhe(el)) {
+            cptr |= (3ull << 20); /* E2H=1: FPEN = 0b11 (CPACR_EL1 layout) */
+        } else {
+            cptr &= ~(1ull << 10); /* E2H=0: clear TFP */
+        }
         __asm__ __volatile__("msr cptr_el2, %0; isb" : : "r"(cptr) : "memory");
     }
 
@@ -235,9 +274,9 @@ static enum a64_pg_cls a64_classify_page(const struct bm_boot * b, uint64_t page
     return A64_PG_ABSENT;
 }
 
-static int a64_window_2m_wb(const struct bm_boot * b, uint64_t w0) {
+static int a64_window_2m_wb(const struct bm_boot * b, uint64_t w0, uint64_t max_pa) {
     uint64_t w1 = w0 + BM_LARGE_PAGE_SIZE;
-    if (w0 == 0ull) return 0;
+    if (w0 == 0ull || w1 > max_pa) return 0;
     if (!a64_in_wb_ram(b, w0, BM_LARGE_PAGE_SIZE)) return 0;
     if (a64_has_non_wb(b, w0, w1)) return 0;
     uint64_t fb_start = a64_align_down(b->gop.fb_phys, BM_PAGE_SIZE);
@@ -254,9 +293,9 @@ static int a64_window_2m_wb(const struct bm_boot * b, uint64_t w0) {
     return 1;
 }
 
-static int a64_walk(uint64_t ttbr0, uint64_t addr, int * pres, int * ro, int * pxn, int * is2m) {
+static int a64_walk(uint64_t ttbr0, uint64_t addr, int el2_non_vhe, int * pres, int * ro, int * nx, int * is2m) {
     const uint64_t * l0 = (const uint64_t *)(uintptr_t)(ttbr0 & A64_ADDR_MASK);
-    *pres = 0; *ro = 0; *pxn = 0; *is2m = 0;
+    *pres = 0; *ro = 0; *nx = 0; *is2m = 0;
     uint64_t e0 = l0[(addr >> 39) & 0x1FFull];
     if ((e0 & A64_DESC_VALID) == 0ull || (e0 & A64_DESC_TABLE) == 0ull) return 1;
     const uint64_t * l1 = (const uint64_t *)(uintptr_t)(e0 & A64_ADDR_MASK);
@@ -266,18 +305,20 @@ static int a64_walk(uint64_t ttbr0, uint64_t addr, int * pres, int * ro, int * p
     uint64_t e2 = l2[(addr >> 21) & 0x1FFull];
     if ((e2 & A64_DESC_VALID) == 0ull) return 1;
     if ((e2 & A64_DESC_TABLE) == 0ull) {
+        if (el2_non_vhe && (e2 & A64_AP_EL2_RES1) == 0ull) return 0;
         *pres = 1;
-        *ro = ((e2 & A64_AP_RO) != 0ull);
-        *pxn = ((e2 & A64_PXN) != 0ull);
+        *ro = ((e2 & A64_AP_RO_BIT) != 0ull);
+        *nx = el2_non_vhe ? ((e2 & A64_EL2_XN) != 0ull) : ((e2 & A64_PXN) != 0ull);
         *is2m = 1;
         return 1;
     }
     const uint64_t * l3 = (const uint64_t *)(uintptr_t)(e2 & A64_ADDR_MASK);
     uint64_t e3 = l3[(addr >> 12) & 0x1FFull];
     if ((e3 & A64_DESC_VALID) == 0ull) return 1;
+    if (el2_non_vhe && (e3 & A64_AP_EL2_RES1) == 0ull) return 0;
     *pres = 1;
-    *ro = ((e3 & A64_AP_RO) != 0ull);
-    *pxn = ((e3 & A64_PXN) != 0ull);
+    *ro = ((e3 & A64_AP_RO_BIT) != 0ull);
+    *nx = el2_non_vhe ? ((e3 & A64_EL2_XN) != 0ull) : ((e3 & A64_PXN) != 0ull);
     *is2m = 0;
     return 1;
 }
@@ -290,21 +331,38 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
     if (el != 1ull && el != 2ull) {
         return BM_ERR_MMU;
     }
+    const int e2h = a64_is_el2_vhe(el);
+    const int el2_non_vhe = (el == 2ull) && !e2h;
+
+    uint32_t pa_bits = 0u;
+    uint64_t ps_enc = 0ull;
+    if (!a64_pa_range_info(&pa_bits, &ps_enc)) {
+        return BM_ERR_MMU;
+    }
+    const uint64_t max_pa = 1ull << pa_bits;
 
     b->pat_msr = A64_MAIR_VALUE;
     b->pat_wb_idx = 0u;
     b->pat_uc_idx = 1u;
     b->pat_wc_idx = 2u;
 
+    if (b->large_leaf_test_size < BM_LARGE_PAGE_SIZE ||
+        (b->large_leaf_test_phys & (BM_LARGE_PAGE_SIZE - 1ull)) != 0ull) {
+        return BM_ERR_MMU;
+    }
+
     struct a64_pt_pool pool = { (uint8_t *)(uintptr_t)b->pt_phys, (size_t)b->pt_pages, 0u };
     uint64_t * l0 = a64_alloc_table(&pool);
     if (!l0) return BM_ERR_OOM;
 
     uint64_t fb_end = 0ull;
-    if (!bm_checked_add_u64(b->gop.fb_phys, b->gop.fb_size, &fb_end)) {
+    if (!bm_checked_add_u64(b->gop.fb_phys, b->gop.fb_size, &fb_end) || fb_end > max_pa) {
         return BM_ERR_MMU;
     }
     uint64_t highest = fb_end;
+    if (A64_PL011_PAGE + BM_PAGE_SIZE > max_pa) {
+        return BM_ERR_MMU;
+    }
     if (A64_PL011_PAGE + BM_PAGE_SIZE > highest) {
         highest = A64_PL011_PAGE + BM_PAGE_SIZE;
     }
@@ -320,12 +378,33 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
             !bm_checked_add_u64(d->PhysicalStart, bytes, &d_end)) {
             return BM_ERR_MMU;
         }
+        if (d_end > max_pa) {
+            return BM_ERR_MMU;
+        }
         if (d_end > highest) highest = d_end;
     }
 
+    if (highest > max_pa) {
+        return BM_ERR_MMU;
+    }
     uint64_t end_2m = a64_align_up(highest, BM_LARGE_PAGE_SIZE);
+    if (end_2m == 0ull || end_2m > max_pa) {
+        return BM_ERR_MMU;
+    }
     uint64_t fb_start = a64_align_down(b->gop.fb_phys, BM_PAGE_SIZE);
     uint64_t fb_aend  = a64_align_up(fb_end, BM_PAGE_SIZE);
+
+    /*
+     * Stage 1 attribute encoding depends on translation regime:
+     * - EL2 non-VHE (E2H==0): single-EL regime where bit 54 is XN (bit 53 RES0)
+     *   and AP[1]=1 (RES1): RW=(1<<6), RO=(3<<6).
+     * - EL1 or EL2 VHE (E2H==1): two-EL regime where bit 53 is PXN, bit 54 is UXN,
+     *   RW=(0<<6), RO=(2<<6).
+     */
+    const uint64_t ap_rw   = el2_non_vhe ? A64_AP_EL2_RW : A64_AP_RW;
+    const uint64_t ap_ro   = el2_non_vhe ? A64_AP_EL2_RO : A64_AP_RO;
+    const uint64_t rx_xn   = el2_non_vhe ? 0ull          : A64_UXN;
+    const uint64_t nx_bits = el2_non_vhe ? A64_EL2_XN    : (A64_PXN | A64_UXN);
 
     for (uint64_t w0 = 0ull; w0 < end_2m; w0 += BM_LARGE_PAGE_SIZE) {
         uint64_t w1 = w0 + BM_LARGE_PAGE_SIZE;
@@ -343,8 +422,8 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
         }
         if (!has_fb && !has_wb && !has_uart) continue;
 
-        if (a64_window_2m_wb(b, w0)) {
-            uint64_t attrs = A64_ATTR_IDX(0) | A64_AP_RW | A64_PXN | A64_UXN;
+        if (a64_window_2m_wb(b, w0, max_pa)) {
+            uint64_t attrs = A64_ATTR_IDX(0) | ap_rw | nx_bits;
             if (!a64_map_2m(&pool, l0, w0, attrs)) return BM_ERR_MMU;
         } else {
             for (uint64_t p = w0; p < w1; p += BM_PAGE_SIZE) {
@@ -352,11 +431,11 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
                 if (cls == A64_PG_ABSENT) continue;
                 uint64_t attrs = 0ull;
                 switch (cls) {
-                    case A64_PG_WB_RX:     attrs = A64_ATTR_IDX(0) | A64_AP_RO | A64_UXN; break;
-                    case A64_PG_WB_RO_NX:  attrs = A64_ATTR_IDX(0) | A64_AP_RO | A64_PXN | A64_UXN; break;
-                    case A64_PG_WB_RW_NX:  attrs = A64_ATTR_IDX(0) | A64_AP_RW | A64_PXN | A64_UXN; break;
-                    case A64_PG_FB_NC:     attrs = A64_ATTR_IDX(2) | A64_AP_RW | A64_PXN | A64_UXN; break;
-                    case A64_PG_DEV_RW_NX: attrs = A64_ATTR_IDX(1) | A64_AP_RW | A64_PXN | A64_UXN; break;
+                    case A64_PG_WB_RX:     attrs = A64_ATTR_IDX(0) | ap_ro | rx_xn;   break;
+                    case A64_PG_WB_RO_NX:  attrs = A64_ATTR_IDX(0) | ap_ro | nx_bits; break;
+                    case A64_PG_WB_RW_NX:  attrs = A64_ATTR_IDX(0) | ap_rw | nx_bits; break;
+                    case A64_PG_FB_NC:     attrs = A64_ATTR_IDX(2) | ap_rw | nx_bits; break;
+                    case A64_PG_DEV_RW_NX: attrs = A64_ATTR_IDX(1) | ap_rw | nx_bits; break;
                     default: continue;
                 }
                 if (!a64_map_4k(&pool, l0, p, attrs)) return BM_ERR_MMU;
@@ -367,7 +446,7 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
     b->cr3_phys = (uint64_t)(uintptr_t)l0;
 
     /* Software page walk BEFORE installing TTBR0 */
-    int pres = 0, ro = 0, pxn = 0, is2m = 0;
+    int pres = 0, ro = 0, nx = 0, is2m = 0;
     const uint64_t must_ok[] = {
         (uint64_t)(uintptr_t)b,
         b->text_start,
@@ -382,13 +461,19 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
         A64_PL011_PAGE
     };
     for (size_t i = 0; i < sizeof(must_ok) / sizeof(must_ok[0]); ++i) {
-        if (!a64_walk(b->cr3_phys, must_ok[i], &pres, &ro, &pxn, &is2m) || !pres) {
+        if (!a64_walk(b->cr3_phys, must_ok[i], el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres) {
             return BM_ERR_MMU;
         }
     }
-    if (!a64_walk(b->cr3_phys, 0ull, &pres, &ro, &pxn, &is2m) || pres) return BM_ERR_MMU;
-    if (!a64_walk(b->cr3_phys, b->stack_guard_phys, &pres, &ro, &pxn, &is2m) || pres) return BM_ERR_MMU;
-    if (!a64_walk(b->cr3_phys, b->large_leaf_test_phys, &pres, &ro, &pxn, &is2m) || !pres || !is2m) return BM_ERR_MMU;
+    if (!a64_walk(b->cr3_phys, 0ull, el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
+    if (!a64_walk(b->cr3_phys, b->stack_guard_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
+    if (!a64_walk(b->cr3_phys, b->ist_guard_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
+    if (!a64_walk(b->cr3_phys, b->text_start, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || !ro || nx) return BM_ERR_MMU;
+    if (b->rodata_end > b->rodata_start) {
+        if (!a64_walk(b->cr3_phys, b->rodata_start, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || !ro || !nx) return BM_ERR_MMU;
+    }
+    if (!a64_walk(b->cr3_phys, b->stack_base_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || ro || !nx) return BM_ERR_MMU;
+    if (!a64_walk(b->cr3_phys, b->large_leaf_test_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || ro || !nx || !is2m) return BM_ERR_MMU;
 
     /* Install owned MAIR, TCR (T0SZ=16 -> 48-bit VA, 4K granule, ISH WB), TTBR0 */
     if (el == 1ull) {
@@ -398,7 +483,7 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
                      | (3ull << 12)     /* SH0 = ISH */
                      | (0ull << 14)     /* TG0 = 4 KiB */
                      | (1ull << 23)     /* EPD1 = 1 (disable TTBR1) */
-                     | (5ull << 32);    /* IPS = 48-bit PA */
+                     | (ps_enc << 32);  /* IPS = min(PARange, 48-bit) */
         uint64_t mair = A64_MAIR_VALUE;
         uint64_t ttbr0 = b->cr3_phys;
         __asm__ __volatile__(
@@ -414,14 +499,27 @@ int bm_paging_build_and_verify(struct bm_boot * b) {
             : "r"(mair), "r"(tcr), "r"(ttbr0)
             : "memory");
     } else {
-        uint64_t tcr = (16ull << 0)
-                     | (1ull << 8)
-                     | (1ull << 10)
-                     | (3ull << 12)
-                     | (0ull << 14)
-                     | (5ull << 16)     /* PS = 48-bit PA at EL2 */
-                     | (1ull << 23)
-                     | (1ull << 31);
+        uint64_t tcr = 0ull;
+        if (e2h) {
+            /* EL2 VHE (E2H=1) uses TCR_EL1 layout: EPD1 at bit 23, IPS at bits [34:32] */
+            tcr = (16ull << 0)
+                | (1ull << 8)
+                | (1ull << 10)
+                | (3ull << 12)
+                | (0ull << 14)
+                | (1ull << 23)
+                | (ps_enc << 32);
+        } else {
+            /* EL2 non-VHE (E2H=0): PS at bits [18:16], bits 23 and 31 RES1 */
+            tcr = (16ull << 0)
+                | (1ull << 8)
+                | (1ull << 10)
+                | (3ull << 12)
+                | (0ull << 14)
+                | (ps_enc << 16)
+                | (1ull << 23)
+                | (1ull << 31);
+        }
         uint64_t mair = A64_MAIR_VALUE;
         uint64_t ttbr0 = b->cr3_phys;
         __asm__ __volatile__(
@@ -446,6 +544,7 @@ int bm_cpu_verify_priv_and_state(const struct bm_boot * b) {
     if (!b || b->map_ok != 1u) return BM_ERR_MMU;
     uint64_t el = read_current_el();
     if (el != 1ull && el != 2ull) return BM_ERR_MMU;
+    const int el2_non_vhe = (el == 2ull) && !a64_is_el2_vhe(el);
 
     uint64_t ttbr0 = 0ull, sctlr = 0ull;
     if (el == 1ull) {
@@ -458,12 +557,16 @@ int bm_cpu_verify_priv_and_state(const struct bm_boot * b) {
     if ((sctlr & 1ull) == 0ull) return BM_ERR_MMU;
     if ((ttbr0 & A64_ADDR_MASK) != (b->cr3_phys & A64_ADDR_MASK)) return BM_ERR_MMU;
 
-    int pres = 0, ro = 0, pxn = 0, is2m = 0;
-    if (!a64_walk(b->cr3_phys, 0ull, &pres, &ro, &pxn, &is2m) || pres) return BM_ERR_MMU;
-    if (!a64_walk(b->cr3_phys, b->stack_guard_phys, &pres, &ro, &pxn, &is2m) || pres) return BM_ERR_MMU;
-    if (!a64_walk(b->cr3_phys, b->text_start, &pres, &ro, &pxn, &is2m) || !pres || !ro || pxn) return BM_ERR_MMU;
-    if (!a64_walk(b->cr3_phys, b->stack_base_phys, &pres, &ro, &pxn, &is2m) || !pres || ro || !pxn) return BM_ERR_MMU;
-    if (!a64_walk(b->cr3_phys, b->large_leaf_test_phys, &pres, &ro, &pxn, &is2m) || !pres || !is2m) return BM_ERR_MMU;
+    int pres = 0, ro = 0, nx = 0, is2m = 0;
+    if (!a64_walk(b->cr3_phys, 0ull, el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
+    if (!a64_walk(b->cr3_phys, b->stack_guard_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
+    if (!a64_walk(b->cr3_phys, b->ist_guard_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || pres) return BM_ERR_MMU;
+    if (!a64_walk(b->cr3_phys, b->text_start, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || !ro || nx) return BM_ERR_MMU;
+    if (b->rodata_end > b->rodata_start) {
+        if (!a64_walk(b->cr3_phys, b->rodata_start, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || !ro || !nx) return BM_ERR_MMU;
+    }
+    if (!a64_walk(b->cr3_phys, b->stack_base_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || ro || !nx) return BM_ERR_MMU;
+    if (!a64_walk(b->cr3_phys, b->large_leaf_test_phys, el2_non_vhe, &pres, &ro, &nx, &is2m) || !pres || ro || !nx || !is2m) return BM_ERR_MMU;
     return BM_OK;
 }
 
@@ -474,7 +577,9 @@ _Noreturn void bm_trap(struct bm_trap_frame * f) {
     bm_uart_put_hex(f ? f->err_code : 0ull);
     bm_uart_puts(" rip=");
     bm_uart_put_hex(f ? f->rip : 0ull);
-    bm_uart_puts(" cr2=0x0\n");
+    bm_uart_puts(" cr2=");
+    bm_uart_put_hex(f ? f->far : 0ull);
+    bm_uart_putc('\n');
 #ifdef BM_CI
     bm_ci_exit(0x22u);
 #else

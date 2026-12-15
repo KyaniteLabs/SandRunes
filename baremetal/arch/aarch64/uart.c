@@ -76,11 +76,18 @@ void bm_uart_put_hex32(uint32_t v) {
 
 #ifdef BM_CI
 _Noreturn void bm_ci_exit(uint32_t code) {
-    /* Flush UART and issue PSCI SYSTEM_OFF (0x84000008) via HVC for clean QEMU virt exit */
+    /* Flush UART and issue PSCI SYSTEM_OFF (0x84000008) via HVC (EL1) or SMC (EL2) */
     (void)code;
     __asm__ __volatile__("dsb sy" ::: "memory");
+    uint64_t cur_el = 0ull;
+    __asm__ __volatile__("mrs %0, CurrentEL" : "=r"(cur_el));
+    cur_el = (cur_el >> 2) & 3ull;
     register uint64_t x0 __asm__("x0") = 0x84000008ull;
-    __asm__ __volatile__("hvc #0" : "+r"(x0) :: "x1", "x2", "x3", "memory");
+    if (cur_el == 2ull) {
+        __asm__ __volatile__("smc #0" : "+r"(x0) :: "x1", "x2", "x3", "memory");
+    } else {
+        __asm__ __volatile__("hvc #0" : "+r"(x0) :: "x1", "x2", "x3", "memory");
+    }
     bm_halt_forever();
 }
 #endif

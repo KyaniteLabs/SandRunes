@@ -173,18 +173,23 @@ _Noreturn void bm_ap_entry64(struct bm_ap_launch * launch) {
     }
 }
 
-void bm_smp_prepare_trampoline(const struct bm_boot * b) {
-    if (!b || !b->smp_enabled || b->trampoline_phys == 0ull || b->trampoline_phys >= 0x100000ull) {
-        return;
+int bm_smp_prepare_trampoline(const struct bm_boot * b) {
+    if (!b || !b->smp_enabled) {
+        return BM_ERR_SMP;
     }
-    if (b->cr3_phys == 0ull || b->cr3_phys >= 0x100000000ull) {
-        return;
+    if (b->trampoline_phys == 0ull || b->trampoline_phys >= 0x100000ull ||
+        (b->trampoline_phys & 0xFFFull) != 0ull) {
+        return BM_ERR_SMP;
+    }
+    if (b->cr3_phys == 0ull || b->cr3_phys >= 0x100000000ull ||
+        (b->cr3_phys & 0xFFFull) != 0ull) {
+        return BM_ERR_SMP;
     }
     const size_t code_len = (size_t)(bm_ap_trampoline_end - bm_ap_trampoline_start);
     const size_t pm32_off = (size_t)(bm_ap_trampoline_pm32 - bm_ap_trampoline_start);
     const size_t lm64_off = (size_t)(bm_ap_trampoline_lm64 - bm_ap_trampoline_start);
-    if (code_len == 0u || code_len > 0x200u) {
-        return;
+    if (code_len == 0u || code_len > 0x200u || pm32_off >= code_len || lm64_off >= code_len) {
+        return BM_ERR_SMP;
     }
 
     uint8_t * page = (uint8_t *)(uintptr_t)b->trampoline_phys;
@@ -232,6 +237,7 @@ void bm_smp_prepare_trampoline(const struct bm_boot * b) {
     for (uint32_t i = 0; i < b->n_ap_mem && i < BM_MAX_CPUS; ++i) {
         bm_setup_sys_tables_at(b->ap_mem[i].sys_tables_phys, b->ap_mem[i].ist_top);
     }
+    return BM_OK;
 }
 
 uint32_t bm_smp_init(const struct bm_boot * b) {
@@ -248,7 +254,9 @@ uint32_t bm_smp_init(const struct bm_boot * b) {
 
     if (!b || !b->smp_enabled || !b->madt.madt_found || b->madt.n_cpus <= 1u ||
         b->trampoline_phys == 0ull || b->trampoline_phys >= 0x100000ull ||
-        b->madt.lapic_phys == 0ull || b->n_ap_mem == 0u) {
+        (b->trampoline_phys & 0xFFFull) != 0ull ||
+        b->madt.lapic_phys == 0ull || (b->madt.lapic_phys & 0xFFFull) != 0ull ||
+        b->n_ap_mem == 0u) {
         return 1u;
     }
 
@@ -339,8 +347,11 @@ uint32_t bm_smp_init(const struct bm_boot * b) {
             __atomic_store_n(&g_workers[widx].admitted, 1u, __ATOMIC_RELEASE);
             ++g_n_online;
         } else {
-            /* Explicitly reject so any late AP halts safely without touching jobs */
+            /* Reject permanently and halt further AP bring-up so g_ap_handoff,
+             * g_ap_launches[widx], g_workers[widx].admitted=2, and ap_mem are never
+             * overwritten or reused while a late-waking AP could still enter. */
             __atomic_store_n(&g_workers[widx].admitted, 2u, __ATOMIC_RELEASE);
+            break;
         }
     }
 

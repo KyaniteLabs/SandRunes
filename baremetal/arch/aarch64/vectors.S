@@ -37,7 +37,7 @@ bm_arm64_vectors:
     BM_VEC_ENTRY 15
 
 bm_arm64_trap_common:
-    /* Populate vector (offset 120), err_code=esr (128), rip=elr (136) in bm_trap_frame */
+    /* Populate vector (offset 120), err_code=esr (128), rip=elr (136), far (144) in bm_trap_frame */
     str x0, [sp, #120]
     mrs x3, CurrentEL
     lsr x3, x3, #2
@@ -45,13 +45,16 @@ bm_arm64_trap_common:
     b.eq 1f
     mrs x1, esr_el1
     mrs x2, elr_el1
+    mrs x4, far_el1
     b 2f
 1:
     mrs x1, esr_el2
     mrs x2, elr_el2
+    mrs x4, far_el2
 2:
     str x1, [sp, #128]
     str x2, [sp, #136]
+    str x4, [sp, #144]
     mov x0, sp
     bl bm_trap
 3:

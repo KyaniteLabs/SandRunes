@@ -88,6 +88,7 @@ def run_qemu_and_verify(
     arch: str = "x86_64",
     cpu: str = "max",
     smp: int = 1,
+    virtualization: bool = False,
     mem_mb: int = 512,
     timeout_s: float = 15.0,
     expect_rc: int | None = None,
@@ -144,8 +145,9 @@ def run_qemu_and_verify(
                 "-no-reboot",
             ])
         else:
+            virt_opt = "on" if virtualization else "off"
             cmd.extend([
-                "-machine", "virt,accel=tcg,gic-version=3",
+                "-machine", f"virt,accel=tcg,gic-version=3,virtualization={virt_opt}",
                 "-cpu", cpu,
                 "-m", f"{mem_mb}M",
                 "-smp", str(smp),
@@ -244,6 +246,7 @@ def run_qemu_and_verify(
             "qemu_rc": proc.returncode,
             "cpu": cpu,
             "smp": smp,
+            "virtualization": virtualization,
             "qemu_argv": cmd,
             "qemu_wall_s": round(qemu_wall_s, 4),
             "compare_s": round(compare_s, 4),
@@ -266,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
     ap.add_argument("--cpu", default="max")
     ap.add_argument("--smp", type=int, default=1)
+    ap.add_argument("--virtualization", action="store_true", help="Enable ARM64 EL2 (virtualization=on)")
     ap.add_argument("--mem-mb", type=int, default=512)
     ap.add_argument("--timeout", type=float, default=15.0)
     ap.add_argument("--expect-rc", type=int, default=None)
@@ -282,6 +286,7 @@ def main(argv: list[str] | None = None) -> int:
             arch=args.arch,
             cpu=args.cpu,
             smp=args.smp,
+            virtualization=args.virtualization,
             mem_mb=args.mem_mb,
             timeout_s=args.timeout,
             expect_rc=args.expect_rc,
