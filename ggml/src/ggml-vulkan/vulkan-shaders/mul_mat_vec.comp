@@ -6,8 +6,7 @@
 #include "mul_mat_vec_base.glsl"
 
 layout (constant_id = 3) const uint ROLL_K8_MULTI = 0u;
-#if defined(DATA_A_F16)
-layout (constant_id = 4) const uint F16_VEC8 = 0u;
+#if defined(DATA_A_F16) && defined(F16_VEC8)
 layout (binding = 0) readonly buffer A128F16 { uvec4 data_a_f16_v8[]; };
 #endif
 #include "dequant_funcs.glsl"
@@ -955,7 +954,7 @@ void iter_aligned_nonquant(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint
 }
 #endif
 
-#if defined(DATA_A_F16)
+#if defined(DATA_A_F16) && defined(F16_VEC8)
 void iter_aligned_f16_v8(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const uint i)
 {
     const uint col = i * AGX_EFF_BS + 8u * tid;
@@ -1001,9 +1000,8 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     }
 
-#if defined(DATA_A_F16)
-    if (F16_VEC8 != 0u &&
-        ((p.ncols | a_offset | b_offset | p.batch_stride_b) & 7u) == 0u &&
+#if defined(DATA_A_F16) && defined(F16_VEC8)
+    if (((p.ncols | a_offset | b_offset | p.batch_stride_b) & 7u) == 0u &&
         (AGX_EFF_BS & 3u) == 0u) {
         uint num_iters8 = p.ncols / (8u * AGX_EFF_BS);
         if (num_iters8 * 8u * AGX_EFF_BS + 8u * tid < p.ncols) {
