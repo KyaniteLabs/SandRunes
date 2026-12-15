@@ -35,7 +35,9 @@ MAX_RTX2060_VRAM_MIB = 150.0
 MAX_INTEL_UMA_MIB = 512.0
 MAX_ANDROID_VRAM_MIB = 256.0
 _ADB_SERIAL_RE = re.compile(r"\A[A-Za-z0-9._:@-]{1,128}\Z")
+_ADB_SAFE_PATH_RE = re.compile(r"\A/[A-Za-z0-9._/-]{1,240}\Z")
 _SAFE_FILENAME_RE = re.compile(r"\A[A-Za-z0-9._-]{1,200}\Z")
+_ADB_RC_RE = re.compile(r"(?m)^__SANDRUNE_RC__=(\d+)\r?$")
 
 
 def _parse_min_uma_avail_mib() -> int:
@@ -258,9 +260,26 @@ def _validate_safe_filename(name: str, label: str = "filename") -> str:
 def _validate_adb_remote_path(path: str) -> str:
     if not isinstance(path, str) or not path or any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
         raise ValueError(f"Unsafe Android remote path: {path!r}")
-    if ".." in path or not (path == ADB_REMOTE_DIR or path.startswith(ADB_REMOTE_DIR + "/")):
+    cleaned = path.rstrip("/")
+    if (
+        ".." in cleaned
+        or _ADB_SAFE_PATH_RE.fullmatch(cleaned) is None
+        or not (cleaned == ADB_REMOTE_DIR or cleaned.startswith(ADB_REMOTE_DIR + "/"))
+    ):
         raise ValueError(f"Android remote path must reside under {ADB_REMOTE_DIR}: {path!r}")
-    return path
+    return cleaned
+
+
+def _parse_adb_shell_rc(proc_rc: int, stdout: str) -> Tuple[int, str, bool]:
+    """Parse fail-closed __SANDRUNE_RC__=<int> sentinel from adb shell stdout."""
+    matches = list(_ADB_RC_RE.finditer(stdout))
+    clean_out = _ADB_RC_RE.sub("", stdout)
+    if not matches:
+        return (proc_rc if proc_rc != 0 else 1), clean_out, False
+    remote_rc = int(matches[-1].group(1))
+    if proc_rc == 0:
+        return remote_rc, clean_out, True
+    return (remote_rc if remote_rc != 0 else proc_rc), clean_out, True
 
 
 def _resolve_local_android_runner(local_bin: Optional[Path] = None) -> Path:
@@ -287,18 +306,25 @@ def _adb_mem_and_thermal_probe_cmd() -> str:
     """Android /system/bin/sh probe emitting /proc/meminfo, thermal_zone max temp, and active vk_runner procs."""
     return (
         "UP=$(uptime 2>/dev/null || echo 'up unknown'); "
-        "MEM=$(awk '/^MemTotal:/ {t=int($2/1024)} /^MemAvailable:/ {a=int($2/1024); ha=1} "
-        "/^MemFree:/ {f=int($2/1024)} END {if (!ha) a=f; printf \"%d,%d\", t, a}' /proc/meminfo); "
+        "mt=0; ma=0; mf=0; ha=0; "
+        "while IFS=' ' read -r k v _; do "
+        "case \"$k\" in "
+        "MemTotal:) case \"$v\" in ''|*[!0-9]*) ;; *) mt=$((v / 1024));; esac;; "
+        "MemAvailable:) case \"$v\" in ''|*[!0-9]*) ;; *) ma=$((v / 1024)); ha=1;; esac;; "
+        "MemFree:) case \"$v\" in ''|*[!0-9]*) ;; *) mf=$((v / 1024));; esac;; "
+        "esac; "
+        "done < /proc/meminfo; "
+        "if [ \"$ha\" -eq 0 ]; then ma=$mf; fi; "
         "MAX_MC=-1; "
         "for tf in /sys/class/thermal/thermal_zone*/temp; do "
         "[ -r \"$tf\" ] || continue; "
-        "v=$(cat \"$tf\" 2>/dev/null | tr -dc '0-9-'); "
-        "case \"$v\" in ''|'-') continue;; esac; "
+        "v=$(head -n 1 \"$tf\" 2>/dev/null | tr -d ' \\t\\r\\n'); "
+        "case \"$v\" in ''|'-'|*[!0-9-]*|?*-*) continue;; esac; "
         "if [ \"$v\" -gt 0 ] && [ \"$v\" -lt 150 ]; then v=$((v * 1000)); fi; "
         "if [ \"$v\" -ge 1000 ] && [ \"$v\" -le 150000 ] && [ \"$v\" -gt \"$MAX_MC\" ]; then MAX_MC=$v; fi; "
         "done; "
-        "printf '%s\\n%s\\nTEMP_MC=%s\\n__PROCS__\\n' \"$UP\" \"$MEM\" \"$MAX_MC\"; "
-        "((ps -A 2>/dev/null || ps) | grep '[v]k_runner' || true)"
+        "printf '%s\\n%d,%d\\nTEMP_MC=%s\\n__PROCS__\\n' \"$UP\" \"$mt\" \"$ma\" \"$MAX_MC\"; "
+        "{ ps -A 2>/dev/null || ps; } | grep '[v]k_runner' || true"
     )
 
 
@@ -306,15 +332,23 @@ def _adb_inline_safety_prefix(min_avail_mib: int, max_temp_c: float) -> str:
     """Inline Android shell guard executed right before vk_runner."""
     max_mc = int(round(max_temp_c * 1000.0))
     return (
-        "AVAIL_MIB=$(awk '/^MemAvailable:/ {a=int($2/1024); ha=1} /^MemFree:/ {f=int($2/1024)} "
-        "END {if (!ha) a=f; printf \"%d\", a}' /proc/meminfo); "
-        f'if [ -z "$AVAIL_MIB" ] || [ "$AVAIL_MIB" -lt {int(min_avail_mib)} ]; then '
-        'echo "RAM_LOW:$AVAIL_MIB" >&2; exit 92; fi; '
+        "ACTIVE=$({ ps -A 2>/dev/null || ps; } | grep '[v]k_runner' || true); "
+        'if [ -n "$ACTIVE" ]; then echo "CONFLICT:$ACTIVE" >&2; exit 91; fi; '
+        "ma=0; mf=0; ha=0; "
+        "while IFS=' ' read -r k v _; do "
+        "case \"$k\" in "
+        "MemAvailable:) case \"$v\" in ''|*[!0-9]*) ;; *) ma=$((v / 1024)); ha=1;; esac;; "
+        "MemFree:) case \"$v\" in ''|*[!0-9]*) ;; *) mf=$((v / 1024));; esac;; "
+        "esac; "
+        "done < /proc/meminfo; "
+        "if [ \"$ha\" -eq 0 ]; then ma=$mf; fi; "
+        f'if [ -z "$ma" ] || [ "$ma" -lt {int(min_avail_mib)} ]; then '
+        'echo "RAM_LOW:$ma" >&2; exit 92; fi; '
         "MAX_MC=-1; "
         "for tf in /sys/class/thermal/thermal_zone*/temp; do "
         "[ -r \"$tf\" ] || continue; "
-        "v=$(cat \"$tf\" 2>/dev/null | tr -dc '0-9-'); "
-        "case \"$v\" in ''|'-') continue;; esac; "
+        "v=$(head -n 1 \"$tf\" 2>/dev/null | tr -d ' \\t\\r\\n'); "
+        "case \"$v\" in ''|'-'|*[!0-9-]*|?*-*) continue;; esac; "
         "if [ \"$v\" -gt 0 ] && [ \"$v\" -lt 150 ]; then v=$((v * 1000)); fi; "
         "if [ \"$v\" -ge 1000 ] && [ \"$v\" -le 150000 ] && [ \"$v\" -gt \"$MAX_MC\" ]; then MAX_MC=$v; fi; "
         "done; "
@@ -336,24 +370,38 @@ def _adb_run_and_pull_json(
     q_out_dir = shlex.quote(ADB_REMOTE_OUT_DIR)
     q_json = shlex.quote(remote_json)
     shell_cmd = (
-        _adb_inline_safety_prefix(min_avail_mib, max_temp_c)
+        "( "
+        + _adb_inline_safety_prefix(min_avail_mib, max_temp_c)
         + f"mkdir -p {q_out_dir} && {run_cmd} > {q_json}"
+        + " ); __sr_rc=$?; printf '\\n__SANDRUNE_RC__=%d\\n' \"$__sr_rc\"; exit \"$__sr_rc\""
     )
-    res = subprocess.run([*adb, "shell", shell_cmd], text=True, capture_output=True)
-    if res.returncode != 0:
-        return res.returncode, res.stdout, res.stderr, None
-    with tempfile.TemporaryDirectory(prefix="sandrune_adb_pull_") as td:
-        local_json = Path(td) / f"runner_{run_id}.json"
-        pull = subprocess.run([*adb, "pull", remote_json, str(local_json)], text=True, capture_output=True)
-        subprocess.run([*adb, "shell", f"rm -f {q_json}"], text=True, capture_output=True)
-        if pull.returncode != 0 or not local_json.is_file():
-            err = pull.stderr.strip() or pull.stdout.strip() or f"adb pull failed for {remote_json}"
-            return 1, res.stdout, err, None
-        raw = local_json.read_text(encoding="utf-8").strip()
-        if not raw:
-            return 1, "", f"Empty JSON output pulled from {remote_json}", None
-        data = json.loads(raw.splitlines()[-1])
-        return 0, raw, res.stderr, data
+    try:
+        res = subprocess.run([*adb, "shell", shell_cmd], text=True, capture_output=True)
+        eff_rc, clean_out, sentinel_ok = _parse_adb_shell_rc(res.returncode, res.stdout)
+        if not sentinel_ok and res.returncode == 0:
+            err = res.stderr.strip() or clean_out.strip()
+            msg = "Missing __SANDRUNE_RC__ sentinel in adb shell output"
+            if err:
+                msg = f"{msg}: {err}"
+            return eff_rc, clean_out, msg, None
+        if eff_rc != 0:
+            return eff_rc, clean_out, res.stderr, None
+        with tempfile.TemporaryDirectory(prefix="sandrune_adb_pull_") as td:
+            local_json = Path(td) / f"runner_{run_id}.json"
+            pull = subprocess.run([*adb, "pull", remote_json, str(local_json)], text=True, capture_output=True)
+            if pull.returncode != 0 or not local_json.is_file():
+                err = pull.stderr.strip() or pull.stdout.strip() or f"adb pull failed for {remote_json}"
+                return 1, clean_out, err, None
+            raw = local_json.read_text(encoding="utf-8").strip()
+            if not raw:
+                return 1, "", f"Empty JSON output pulled from {remote_json}", None
+            data = json.loads(raw.splitlines()[-1])
+            return 0, raw, res.stderr, data
+    finally:
+        try:
+            subprocess.run([*adb, "shell", f"rm -f {q_json}"], text=True, capture_output=True)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
 
 def _vendor_matches_device_name(expected_tok: str, dev_name: str, *, is_adb: bool) -> bool:

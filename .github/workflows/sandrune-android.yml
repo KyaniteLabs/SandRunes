@@ -77,6 +77,9 @@ jobs:
             -Isrc/models tests/test-kyanite-engram-v2.cpp \
             -o "${OUT_DIR}/test-kyanite-engram-v2"
 
+          "${CXX}" -fsyntax-only -Wall -Wextra -Wpedantic -Wshadow -std=c++17 \
+            -Iinclude -Iggml/include mobile/android/jni/sandrune_jni.cpp
+
           for bin in vk_runner vk_roof_probe test-kyanite-engram-v2; do
             HDR="$(readelf -h "${OUT_DIR}/${bin}")"
             echo "=== ${bin} ==="

@@ -31,6 +31,7 @@ ADB_ROOF_DIR = f"{ADB_REMOTE_ROOT}/roof"
 ADB_LOCAL_PROBE_ENV = "SANDRUNE_ANDROID_VK_ROOF_PROBE"
 _ADB_SERIAL_RE = re.compile(r"\A[A-Za-z0-9._:@-]{1,128}\Z")
 _ADB_SAFE_PATH_RE = re.compile(r"\A/[A-Za-z0-9._/-]{1,240}\Z")
+_ADB_RC_RE = re.compile(r"(?m)^__SANDRUNE_RC__=(\d+)\r?$")
 STRIDED_MODES: tuple[str, ...] = ("sb8_144b", "aos_18b", "aos_34b", "aos_144b")
 FMA_SWEEP_POINTS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
 ALLOWED_TIMING_SOURCES = frozenset({"gpu_timestamp", "host_wall_clock"})
@@ -803,19 +804,38 @@ def _resolve_android_probe_bin(probe_bin: Path | None) -> Path:
     return cand
 
 
+def _parse_adb_shell_rc(proc_rc: int, stdout: str) -> tuple[int, str, bool]:
+    """Parse fail-closed __SANDRUNE_RC__=<int> sentinel from adb shell stdout."""
+    matches = list(_ADB_RC_RE.finditer(stdout))
+    clean_out = _ADB_RC_RE.sub("", stdout)
+    if not matches:
+        return (proc_rc if proc_rc != 0 else 1), clean_out, False
+    remote_rc = int(matches[-1].group(1))
+    if proc_rc == 0:
+        return remote_rc, clean_out, True
+    return (remote_rc if remote_rc != 0 else proc_rc), clean_out, True
+
+
 def _adb_health_probe_cmd() -> str:
     return (
-        "MEM=$(awk '/^MemTotal:/ {t=int($2/1024)} /^MemAvailable:/ {a=int($2/1024); ha=1} "
-        "/^MemFree:/ {f=int($2/1024)} END {if (!ha) a=f; printf \"%d,%d\", t, a}' /proc/meminfo); "
+        "mt=0; ma=0; mf=0; ha=0; "
+        "while IFS=' ' read -r k v _; do "
+        "case \"$k\" in "
+        "MemTotal:) case \"$v\" in ''|*[!0-9]*) ;; *) mt=$((v / 1024));; esac;; "
+        "MemAvailable:) case \"$v\" in ''|*[!0-9]*) ;; *) ma=$((v / 1024)); ha=1;; esac;; "
+        "MemFree:) case \"$v\" in ''|*[!0-9]*) ;; *) mf=$((v / 1024));; esac;; "
+        "esac; "
+        "done < /proc/meminfo; "
+        "if [ \"$ha\" -eq 0 ]; then ma=$mf; fi; "
         "MAX_MC=-1; "
         "for tf in /sys/class/thermal/thermal_zone*/temp; do "
         "[ -r \"$tf\" ] || continue; "
-        "v=$(cat \"$tf\" 2>/dev/null | tr -dc '0-9-'); "
-        "case \"$v\" in ''|'-') continue;; esac; "
+        "v=$(head -n 1 \"$tf\" 2>/dev/null | tr -d ' \\t\\r\\n'); "
+        "case \"$v\" in ''|'-'|*[!0-9-]*|?*-*) continue;; esac; "
         "if [ \"$v\" -gt 0 ] && [ \"$v\" -lt 150 ]; then v=$((v * 1000)); fi; "
         "if [ \"$v\" -ge 1000 ] && [ \"$v\" -le 150000 ] && [ \"$v\" -gt \"$MAX_MC\" ]; then MAX_MC=$v; fi; "
         "done; "
-        "printf '%s\\nTEMP_MC=%s\\n' \"$MEM\" \"$MAX_MC\""
+        "printf '%d,%d\\nTEMP_MC=%s\\n' \"$mt\" \"$ma\" \"$MAX_MC\""
     )
 
 
@@ -943,22 +963,39 @@ def run_probe_adb(
             "--warmup", str(warmup),
             "--iters", str(iters),
         ]
-        shell_cmd = " ".join(shlex.quote(a) for a in probe_argv) + f" > {shlex.quote(rem_json)}"
-        run_res = subprocess.run([*adb, "shell", shell_cmd], text=True, capture_output=True)
-        require(
-            run_res.returncode == 0,
-            f"Android vk_roof_probe failed (rc={run_res.returncode}): {run_res.stderr.strip() or run_res.stdout.strip()}",
+        q_json = shlex.quote(rem_json)
+        shell_cmd = (
+            "( "
+            + " ".join(shlex.quote(a) for a in probe_argv)
+            + f" > {q_json}"
+            + " ); __sr_rc=$?; printf '\\n__SANDRUNE_RC__=%d\\n' \"$__sr_rc\"; exit \"$__sr_rc\""
         )
+        try:
+            run_res = subprocess.run([*adb, "shell", shell_cmd], text=True, capture_output=True)
+            eff_rc, clean_out, sentinel_ok = _parse_adb_shell_rc(run_res.returncode, run_res.stdout)
+            require(
+                sentinel_ok or run_res.returncode != 0,
+                f"Missing __SANDRUNE_RC__ sentinel in Android vk_roof_probe output: "
+                f"{run_res.stderr.strip() or clean_out.strip()}",
+            )
+            require(
+                eff_rc == 0,
+                f"Android vk_roof_probe failed (rc={eff_rc}): {run_res.stderr.strip() or clean_out.strip()}",
+            )
 
-        local_json = tmp_path / f"receipt_{run_id}.json"
-        pull_res = subprocess.run([*adb, "pull", rem_json, str(local_json)], text=True, capture_output=True)
-        subprocess.run([*adb, "shell", f"rm -f {shlex.quote(rem_json)}"], text=True, capture_output=True)
-        require(
-            pull_res.returncode == 0 and local_json.is_file(),
-            f"adb pull receipt failed: {pull_res.stderr.strip() or pull_res.stdout.strip()}",
-        )
-        parsed = json.loads(local_json.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
-        receipt = validate_silicon_roof_receipt(parsed)
+            local_json = tmp_path / f"receipt_{run_id}.json"
+            pull_res = subprocess.run([*adb, "pull", rem_json, str(local_json)], text=True, capture_output=True)
+            require(
+                pull_res.returncode == 0 and local_json.is_file(),
+                f"adb pull receipt failed: {pull_res.stderr.strip() or pull_res.stdout.strip()}",
+            )
+            parsed = json.loads(local_json.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+            receipt = validate_silicon_roof_receipt(parsed)
+        finally:
+            try:
+                subprocess.run([*adb, "shell", f"rm -f {q_json}"], text=True, capture_output=True)
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     if spec_gbs is not None or measured_gbs is not None:
         target_gbs = (

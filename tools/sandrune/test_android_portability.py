@@ -131,7 +131,7 @@ def test_adb_target_parsing_and_injection_rejection() -> None:
         check(parse_fn("adb:default") is None, f"{label}: adb:default must resolve to None serial")
         check(parse_fn("adb:R5CX123456") == "R5CX123456", f"{label}: USB serial parse failed")
         check(parse_fn("adb:emulator-5554") == "emulator-5554", f"{label}: emulator serial parse failed")
-        check(parse_fn("adb:192.168.1.42:5555") == "192.168.1.42:5555", f"{label}: TCP serial parse failed")
+        check(parse_fn("adb:192.0.2.42:5555") == "192.0.2.42:5555", f"{label}: TCP serial parse failed")
 
         bad_targets = [
             "",
@@ -160,6 +160,8 @@ def test_adb_target_parsing_and_injection_rejection() -> None:
     expect_raises(lambda: he._validate_safe_filename("a;id.spv"), "shell metachar spv filename")
     expect_raises(lambda: he._validate_adb_remote_path("/etc/passwd"), "remote path outside sandbox")
     expect_raises(lambda: he._validate_adb_remote_path("/data/local/tmp/sandrune-evolve/../x"), "remote path traversal")
+    expect_raises(lambda: he._validate_adb_remote_path("/data/local/tmp/sandrune-evolve;id"), "remote path shell injection")
+    expect_raises(lambda: he._validate_adb_remote_path("/data/local/tmp/sandrune-evolve/$(id)"), "remote path subshell injection")
     expect_raises(lambda: bmr._validate_adb_remote_dir("/etc/passwd"), "bmr remote dir outside sandbox")
     expect_raises(lambda: bmr._validate_adb_remote_dir("/data/local/tmp/sandrune-evolve;id"), "bmr remote dir injection")
 
@@ -273,6 +275,8 @@ def test_hardware_eval_adb_transport_e2e_mocked() -> None:
                 return subprocess.CompletedProcess(cmd, 0, stdout="1 file pulled", stderr="")
             if "shell" in cmd and "wc -c" in cmd[-1]:
                 return subprocess.CompletedProcess(cmd, 0, stdout="0\n", stderr="")
+            if "shell" in cmd and "__SANDRUNE_RC__" in cmd[-1]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="\n__SANDRUNE_RC__=0\n", stderr="")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with mock.patch.dict(os.environ, {he.ADB_LOCAL_BIN_ENV: str(fake_bin)}), mock.patch(
@@ -297,10 +301,13 @@ def test_hardware_eval_adb_transport_e2e_mocked() -> None:
         check(len(shell_eval_cmds) == 1, f"Expected 1 adb shell eval call, got {shell_eval_cmds}")
         check("/proc/meminfo" in shell_eval_cmds[0][-1] and "thermal_zone*/temp" in shell_eval_cmds[0][-1], "Inline safety guard missing")
 
-        # Thermal exit 93 handling
+        # Thermal exit 93 handling + try/finally remote JSON cleanup on failure
+        fail_calls: list[list[str]] = []
+
         def fake_adb_thermal_fail(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            fail_calls.append(list(cmd))
             if "shell" in cmd and "--mode eval" in cmd[-1]:
-                return subprocess.CompletedProcess(cmd, 93, stdout="", stderr="THERMAL_HIGH:64000")
+                return subprocess.CompletedProcess(cmd, 93, stdout="\n__SANDRUNE_RC__=93\n", stderr="THERMAL_HIGH:64000")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with mock.patch.dict(os.environ, {he.ADB_LOCAL_BIN_ENV: str(fake_bin)}), mock.patch(
@@ -310,6 +317,62 @@ def test_hardware_eval_adb_transport_e2e_mocked() -> None:
                 lambda: he.run_remote_eval(genome, emitted, 1024, 64, 1024, host="adb:R5CX123456", gpu_index=0, profile=prof),
                 "adb inline thermal guard exit 93",
             )
+        check(
+            any("shell" in c and c[-1].startswith("rm -f ") for c in fail_calls),
+            f"Expected remote JSON cleanup rm -f in finally block after thermal failure: {fail_calls}",
+        )
+
+        # Legacy adb (returncode == 0) carrying __SANDRUNE_RC__=92 (RAM_LOW) and 91 (CONFLICT)
+        for legacy_rc, stderr_msg, label in (
+            (92, "RAM_LOW:128", "legacy adb rc=0 with __SANDRUNE_RC__=92"),
+            (91, "CONFLICT:vk_runner", "legacy adb rc=0 with __SANDRUNE_RC__=91"),
+            (93, "THERMAL_HIGH:66000", "legacy adb rc=0 with __SANDRUNE_RC__=93"),
+        ):
+            legacy_calls: list[list[str]] = []
+
+            def fake_legacy_adb(
+                cmd: list[str],
+                _rc: int = legacy_rc,
+                _err: str = stderr_msg,
+                _log: list[list[str]] = legacy_calls,
+                **_kwargs: Any,
+            ) -> subprocess.CompletedProcess[str]:
+                _log.append(list(cmd))
+                if "shell" in cmd and "--mode eval" in cmd[-1]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=f"\n__SANDRUNE_RC__={_rc}\n", stderr=_err)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.dict(os.environ, {he.ADB_LOCAL_BIN_ENV: str(fake_bin)}), mock.patch(
+                "tools.sandrune.evolve.hardware_eval.subprocess.run", side_effect=fake_legacy_adb
+            ):
+                expect_raises(
+                    lambda: he.run_remote_eval(genome, emitted, 1024, 64, 1024, host="adb:R5CX123456", gpu_index=0, profile=prof),
+                    label,
+                )
+            check(
+                any("shell" in c and c[-1].startswith("rm -f ") for c in legacy_calls),
+                f"Expected remote JSON cleanup rm -f after {label}: {legacy_calls}",
+            )
+
+        # Missing __SANDRUNE_RC__ sentinel with returncode == 0 must fail closed and still clean up
+        missing_sentinel_calls: list[list[str]] = []
+
+        def fake_missing_sentinel(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            missing_sentinel_calls.append(list(cmd))
+            if "shell" in cmd and "--mode eval" in cmd[-1]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="truncated output without sentinel\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.dict(os.environ, {he.ADB_LOCAL_BIN_ENV: str(fake_bin)}), mock.patch(
+            "tools.sandrune.evolve.hardware_eval.subprocess.run", side_effect=fake_missing_sentinel
+        ):
+            ev_missing = he.run_remote_eval(genome, emitted, 1024, 64, 1024, host="adb:R5CX123456", gpu_index=0, profile=prof)
+            check(not ev_missing.ok, "Missing __SANDRUNE_RC__ sentinel must fail closed")
+            check("__SANDRUNE_RC__" in ev_missing.error, f"Expected missing sentinel error, got {ev_missing.error!r}")
+        check(
+            any("shell" in c and c[-1].startswith("rm -f ") for c in missing_sentinel_calls),
+            "Expected remote JSON cleanup rm -f when sentinel is missing",
+        )
 
 
 def test_bench_memory_roof_adb_transport_mocked() -> None:
@@ -345,6 +408,8 @@ def test_bench_memory_roof_adb_transport_mocked() -> None:
             calls.append(list(cmd))
             if "shell" in cmd and "/proc/meminfo" in cmd[-1]:
                 return subprocess.CompletedProcess(cmd, 0, stdout="12000,4096\nTEMP_MC=39000\n", stderr="")
+            if "shell" in cmd and "__SANDRUNE_RC__" in cmd[-1]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="\n__SANDRUNE_RC__=0\n", stderr="")
             if "pull" in cmd:
                 Path(cmd[-1]).write_text(json.dumps(valid_receipt) + "\n", encoding="utf-8")
                 return subprocess.CompletedProcess(cmd, 0, stdout="1 file pulled", stderr="")
@@ -370,6 +435,71 @@ def test_bench_memory_roof_adb_transport_mocked() -> None:
         check(len(pushes) == 1 + len(bmr.SHADER_NAMES), f"Expected 6 adb pushes, got {len(pushes)}")
         check(len(pulls) == 1, f"Expected 1 adb pull, got {len(pulls)}")
         check(all(c[:3] == ["adb", "-s", "R5CX123456"] for c in calls), "Expected -s serial on all adb calls")
+
+        # Legacy adb rc=0 with __SANDRUNE_RC__=1 and missing sentinel must fail closed + clean up remote JSON
+        for mode_label, probe_stdout in (
+            ("bmr legacy adb rc=0 with __SANDRUNE_RC__=1", "\n__SANDRUNE_RC__=1\n"),
+            ("bmr missing __SANDRUNE_RC__ sentinel", "no sentinel\n"),
+        ):
+            fail_calls: list[list[str]] = []
+
+            def fake_bmr_fail(
+                cmd: list[str],
+                _out: str = probe_stdout,
+                _log: list[list[str]] = fail_calls,
+                **_kwargs: Any,
+            ) -> subprocess.CompletedProcess[str]:
+                _log.append(list(cmd))
+                if "shell" in cmd and "/proc/meminfo" in cmd[-1]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="12000,4096\nTEMP_MC=39000\n", stderr="")
+                if "shell" in cmd and "__SANDRUNE_RC__" in cmd[-1]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=_out, stderr="probe error")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch("bench_memory_roof.subprocess.run", side_effect=fake_bmr_fail):
+                expect_raises(
+                    lambda: bmr.run_probe(
+                        adb_target="adb:R5CX123456",
+                        device=0,
+                        size_mib=64,
+                        reps=11,
+                        warmup=3,
+                        iters=3,
+                        probe_bin=fake_probe,
+                        spv_dir=spv_dir,
+                    ),
+                    mode_label,
+                )
+            check(
+                any("shell" in c and c[-1].startswith("rm -f ") for c in fail_calls),
+                f"Expected remote JSON rm -f cleanup in finally block for {mode_label}: {fail_calls}",
+            )
+
+
+def test_adb_shell_snippets_posix_no_awk() -> None:
+    scripts = {
+        "hardware_eval._adb_mem_and_thermal_probe_cmd": he._adb_mem_and_thermal_probe_cmd(),
+        "hardware_eval._adb_inline_safety_prefix": he._adb_inline_safety_prefix(512, 55.0),
+        "bench_memory_roof._adb_health_probe_cmd": bmr._adb_health_probe_cmd(),
+    }
+    for name, script in scripts.items():
+        check("awk" not in script, f"Disallowed awk dependency in {name}: {script!r}")
+        check("((ps" not in script, f"Disallowed mksh (( ambiguity in {name}: {script!r}")
+        check("while IFS=' ' read -r k v _; do" in script, f"Missing POSIX /proc/meminfo loop in {name}")
+        check("head -n 1" in script, f"Missing head -n 1 thermal read in {name}")
+        check("''|'-'|*[!0-9-]*|?*-*" in script, f"Missing hardened integer thermal validation in {name}")
+        sh_chk = subprocess.run(["sh", "-n"], input=script, text=True, capture_output=True)
+        check(sh_chk.returncode == 0, f"POSIX sh -n syntax failure in {name}: {sh_chk.stderr}")
+
+    check(
+        "{ ps -A 2>/dev/null || ps; } | grep '[v]k_runner' || true" in scripts["hardware_eval._adb_mem_and_thermal_probe_cmd"],
+        "Missing POSIX brace group ps check in _adb_mem_and_thermal_probe_cmd",
+    )
+    check(
+        "{ ps -A 2>/dev/null || ps; } | grep '[v]k_runner' || true" in scripts["hardware_eval._adb_inline_safety_prefix"],
+        "Missing POSIX brace group ps conflict check (rc 91) in _adb_inline_safety_prefix",
+    )
+    check("exit 91" in scripts["hardware_eval._adb_inline_safety_prefix"], "Missing exit 91 conflict guard in _adb_inline_safety_prefix")
 
 
 def test_build_android_script_syntax_and_dry_run() -> None:
@@ -427,14 +557,27 @@ def test_jni_kotlin_gradle_contracts() -> None:
         "/proc/meminfo",
         "MemAvailable:",
         "KYANITE_ENGRAM_PATH",
+        "LFM2_ENGRAM_ADAPTER",
+        "ScopedEnvVar",
         "LlamaModelDeleter",
         "LlamaContextDeleter",
         "ScopedJniUtfChars",
+        "utf8_to_utf16",
+        "env->NewString(",
+        "0xFFFD",
+        "0xD800",
+        "0xDC00",
+        "-static_cast<int64_t>",
+        "std::isdigit(static_cast<unsigned char>(env_val[0]))",
         "llama_batch_ext_init",
         "llama_process",
         "handle <= 0",
     ):
         check(tok in jni_cpp, f"Missing required JNI safety/API construct {tok!r}")
+
+    check("NewStringUTF" not in jni_cpp, "sandrune_jni.cpp must use UTF-16 NewString instead of NewStringUTF")
+    check(jni_cpp.count("catch (const std::exception") >= 4, "All 4 JNI entrypoints must catch std::exception")
+    check(jni_cpp.count("catch (...)") >= 4, "All 4 JNI entrypoints must have catch (...) guard")
 
     for tok in (
         "package tech.kyanitelabs.sandrune",
@@ -482,6 +625,8 @@ def test_android_ci_workflow_pins_and_permissions() -> None:
         "vk_runner",
         "vk_roof_probe",
         "test-kyanite-engram-v2",
+        "sandrune_jni.cpp",
+        "-fsyntax-only",
         "readelf -h",
         "AArch64",
         "python3 tools/sandrune/test_android_portability.py",
@@ -535,6 +680,7 @@ def main() -> int:
     tests = (
         test_android_vulkan_loader_ordering_and_guards,
         test_adb_target_parsing_and_injection_rejection,
+        test_adb_shell_snippets_posix_no_awk,
         test_hardware_eval_adb_transport_e2e_mocked,
         test_bench_memory_roof_adb_transport_mocked,
         test_build_android_script_syntax_and_dry_run,
