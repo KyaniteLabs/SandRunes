@@ -1066,6 +1066,9 @@ struct llama_model {
     // graph size budget: max graph nodes per model tensor
     virtual uint32_t graph_nodes_per_tensor() const { return 8; }
 
+    // true when MiniCPM5 .kloop v3 compounding sparse-loop mode is active
+    virtual bool is_kloop_v3_active() const { return false; }
+
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 

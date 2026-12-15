@@ -6505,6 +6505,10 @@ bool htp_kparams_solve(
         }
 
         case HTP_OP_ARGSORT:
+            if (ggml_get_op_params_i32(op, 1) != 0) {
+                return false;
+            }
+            return htp_kparams_invoke<htp_kparams_solve_sort>(sess, op, kparams);
         case HTP_OP_TOP_K:
             return htp_kparams_invoke<htp_kparams_solve_sort>(sess, op, kparams);
 

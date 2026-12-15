@@ -1602,6 +1602,18 @@ struct test_case {
                 }
             }
 
+            if (t1->op == GGML_OP_CHECKED_FINITE && t1->src[1] != nullptr && t2->src[1] != nullptr) {
+                int32_t s1 = 0;
+                int32_t s2 = 0;
+                ggml_backend_tensor_get(t1->src[1], &s1, 0, sizeof(s1));
+                ggml_backend_tensor_get(t2->src[1], &s2, 0, sizeof(s2));
+                if (s1 != s2) {
+                    printf("[%s] status mismatch (%s=%d %s=%d) ", ggml_op_desc(t1), bn1, s1, bn2, s2);
+                    ud->ok = false;
+                    return true;
+                }
+            }
+
             std::vector<float> f1 = tensor_to_float(t1);
             std::vector<float> f2 = tensor_to_float(t2);
 
@@ -9322,6 +9334,181 @@ struct test_argsort : public test_case {
     }
 };
 
+// GGML_OP_ARGSORT (stable descending top-k with ties and -INF masks)
+struct test_argsort_stable_desc : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int k;
+    const int pattern; // 0=ties, 1=ties_with_neginf, 2=signed_zeros_and_extremes
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ARGSORT";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, k, pattern) + ",stable_desc=1";
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    bool run_whole_graph() override {
+        return true;
+    }
+
+    bool deterministic(ggml_backend_t) override {
+        return true;
+    }
+
+    test_argsort_stable_desc(std::array<int64_t, 4> ne = {160, 8, 1, 1}, int k = 8, int pattern = 0)
+        : ne(ne), k(k), pattern(pattern) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(a, "a");
+
+        ggml_tensor * topk = ggml_argsort_top_k_stable_desc(ctx, a, k);
+        ggml_set_name(topk, "topk");
+        ggml_tensor * out = ggml_cont(ctx, topk);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_F32 || strcmp(t->name, "a") != 0) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            const int64_t ncols = t->ne[0];
+            const int64_t nrows = ggml_nrows(t);
+            for (int64_t r = 0; r < nrows; ++r) {
+                std::vector<float> row((size_t) ncols);
+                for (int64_t c = 0; c < ncols; ++c) {
+                    if (pattern == 0) {
+                        // heavy ties across many indices
+                        row[(size_t) c] = float((c * 7 + r * 3) % 5) * 0.25f;
+                    } else if (pattern == 1) {
+                        // ties + -INF masked prior entries
+                        if ((c + r) % 7 == 0 && ncols > k + 2) {
+                            row[(size_t) c] = -INFINITY;
+                        } else {
+                            row[(size_t) c] = float((c + r) % 4) * 0.5f;
+                        }
+                    } else {
+                        // signed zero ties, -FLT_MAX, -INF
+                        const int64_t m = (c + r) % 6;
+                        if (m == 0) {
+                            row[(size_t) c] = -0.0f;
+                        } else if (m == 1) {
+                            row[(size_t) c] = +0.0f;
+                        } else if (m == 2) {
+                            row[(size_t) c] = -FLT_MAX;
+                        } else if (m == 3) {
+                            row[(size_t) c] = -INFINITY;
+                        } else {
+                            row[(size_t) c] = 0.5f;
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, row.data(), r * t->nb[1], (size_t) ncols * sizeof(float));
+            }
+        }
+    }
+};
+
+// GGML_OP_CHECKED_FINITE
+struct test_checked_finite : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int pattern;     // 0=all_finite, 1=pos_inf, 2=neg_inf, 3=nan, 4=mixed
+    const int32_t init_status;
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, pattern, init_status);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t ba = 0;
+            uint32_t bb = 0;
+            memcpy(&ba, &a[i], sizeof(ba));
+            memcpy(&bb, &b[i], sizeof(bb));
+            if (ba != bb) {
+                return 1.0;
+            }
+        }
+        return 0.0;
+    }
+
+    bool deterministic(ggml_backend_t) override {
+        return true;
+    }
+
+    test_checked_finite(std::array<int64_t, 4> ne = {160, 4, 1, 1}, int pattern = 0, int32_t init_status = 0)
+        : ne(ne), pattern(pattern), init_status(init_status) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(a, "a");
+        ggml_tensor * status = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_set_name(status, "status");
+
+        ggml_tensor * out = ggml_checked_finite(ctx, a, status);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32 && strcmp(t->name, "status") == 0) {
+                ggml_backend_tensor_set(t, &init_status, 0, sizeof(init_status));
+            } else if (t->type == GGML_TYPE_F32 && strcmp(t->name, "a") == 0) {
+                const int64_t n = ggml_nelements(t);
+                std::vector<float> data((size_t) n);
+                for (int64_t i = 0; i < n; ++i) {
+                    const int64_t m = i % 7;
+                    if (m == 0) {
+                        data[(size_t) i] = -0.0f;
+                    } else if (m == 1) {
+                        data[(size_t) i] = +0.0f;
+                    } else if (m == 2) {
+                        data[(size_t) i] = std::numeric_limits<float>::denorm_min();
+                    } else if (m == 3) {
+                        data[(size_t) i] = -std::numeric_limits<float>::denorm_min();
+                    } else if (m == 4) {
+                        data[(size_t) i] = FLT_MAX;
+                    } else if (m == 5) {
+                        data[(size_t) i] = -FLT_MAX;
+                    } else {
+                        data[(size_t) i] = float(i % 19) * 0.125f - 1.0f;
+                    }
+                }
+                if (n > 0) {
+                    if (pattern == 1) {
+                        data[(size_t) (n / 2)] = std::numeric_limits<float>::infinity();
+                    } else if (pattern == 2) {
+                        data[(size_t) (n / 2)] = -std::numeric_limits<float>::infinity();
+                    } else if (pattern == 3) {
+                        data[(size_t) (n / 2)] = std::numeric_limits<float>::quiet_NaN();
+                    } else if (pattern == 4) {
+                        data[0] = std::numeric_limits<float>::infinity();
+                        if (n > 1) { data[1] = -std::numeric_limits<float>::infinity(); }
+                        if (n > 2) { data[(size_t) (n - 1)] = std::numeric_limits<float>::quiet_NaN(); }
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, (size_t) n * sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K
 struct test_top_k : public test_case {
     const ggml_type type;
@@ -16078,6 +16265,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2, 8, 8192, 1}, order)); // bailingmoe2 (group selection)
         test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2048, 512, 1, 1}, order)); // test CUDA dispatching to radix sort for nrows > = 1 in graph mode
     }
+
+    // Stable descending top-k (MiniCPM5 .kloop v3): ties, E=160, k=1,2,4,8,16, -INF masks
+    test_cases.emplace_back(new test_argsort_stable_desc({2, 4, 1, 1}, 1, 0));
+    test_cases.emplace_back(new test_argsort_stable_desc({2, 4, 1, 1}, 2, 2));
+    for (int k : {1, 2, 4, 8, 16}) {
+        test_cases.emplace_back(new test_argsort_stable_desc({160, 8, 1, 1}, k, 0));
+        test_cases.emplace_back(new test_argsort_stable_desc({160, 8, 1, 1}, k, 1));
+    }
+    test_cases.emplace_back(new test_argsort_stable_desc({160, 17, 1, 1}, 8, 2));
+    test_cases.emplace_back(new test_argsort_stable_desc({256, 4, 1, 1}, 16, 1));
+
+    // Runtime finite-check op (all-finite, +Inf, -Inf, NaN, mixed, status preservation)
+    for (int pattern : {0, 1, 2, 3, 4}) {
+        test_cases.emplace_back(new test_checked_finite({160, 4, 1, 1}, pattern, 0));
+    }
+    test_cases.emplace_back(new test_checked_finite({160, 4, 1, 1}, 0, 4));
+    test_cases.emplace_back(new test_checked_finite({160, 4, 1, 1}, 3, 4));
+    test_cases.emplace_back(new test_checked_finite({1025, 3, 1, 1}, 4, 0));
 
     for (int n = 1; n < 5; ++n) {
         for (int k = 1; k <= n; ++k) {

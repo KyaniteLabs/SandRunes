@@ -522,8 +522,23 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return src1->type != GGML_TYPE_BF16 || (src0->type == GGML_TYPE_BF16 && op->type == GGML_TYPE_BF16);
         case GGML_OP_RMS_NORM:
             return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && op->type == src0->type;
-        case GGML_OP_SOFT_MAX:
         case GGML_OP_ARGSORT:
+            if (src0->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (ggml_get_op_params_i32(op, 1) != 0) {
+                return ggml_get_op_params_i32(op, 1) == 1 &&
+                       ggml_get_op_params_i32(op, 0) == GGML_SORT_ORDER_DESC;
+            }
+            return true;
+        case GGML_OP_CHECKED_FINITE:
+            return src0->type == GGML_TYPE_F32 &&
+                   src1->type == GGML_TYPE_I32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_nelements(src1) == 1 &&
+                   ggml_is_contiguous(src0) &&
+                   ggml_is_contiguous(op);
+        case GGML_OP_SOFT_MAX:
         case GGML_OP_TOP_K:
         case GGML_OP_SUM_ROWS:
         case GGML_OP_MEAN:

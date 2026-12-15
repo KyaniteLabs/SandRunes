@@ -439,6 +439,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_CHECKED_FINITE,
+
         GGML_OP_COUNT,
     };
 
@@ -2253,6 +2255,19 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             int                   k);
+
+    // deterministic stable descending top-k: ties break by ascending index
+    GGML_API struct ggml_tensor * ggml_argsort_top_k_stable_desc(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   k);
+
+    // copy finite F32 elements unchanged; replace non-finite elements (NaN / +/-Inf)
+    // with -FLT_MAX and atomically OR bit 1 into the 1-element I32 status tensor
+    GGML_API struct ggml_tensor * ggml_checked_finite(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * status);
 
     // top k elements per row
     // note: the resulting top k indices are in no particular order

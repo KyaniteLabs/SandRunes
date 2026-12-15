@@ -532,6 +532,10 @@ static bool ggml_metal_fusion_check_topk_moe(
         }
     }
 
+    if (ggml_get_op_params_i32(argsort, 1) != 0) {
+        return false;
+    }
+
     if (logits->type != GGML_TYPE_F32 || probs->type != GGML_TYPE_F32 ||
         out->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) {
         return false;

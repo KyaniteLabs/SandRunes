@@ -2637,11 +2637,12 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
         case GGML_OP_SQRT:
         case GGML_OP_CLAMP:
         case GGML_OP_SUM_ROWS:
-        case GGML_OP_ARGSORT:
         case GGML_OP_ACC:
         case GGML_OP_SET:
         case GGML_OP_GROUP_NORM:
             return true;
+        case GGML_OP_ARGSORT:
+            return ggml_get_op_params_i32(op, 1) == 0;
         case GGML_OP_PAD:
             // TODO: add circular padding support for cann, see https://github.com/ggml-org/llama.cpp/pull/16985
             return ggml_get_op_params_i32(op, 8) == 0;

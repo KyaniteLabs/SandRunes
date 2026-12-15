@@ -4606,7 +4606,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_TOP_K:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] <= INT_MAX;
         case GGML_OP_ARGSORT:
-            if (op->src[0]->type != GGML_TYPE_F32) {
+            if (op->src[0]->type != GGML_TYPE_F32 || ggml_get_op_params_i32(op, 1) != 0) {
                 return false;
             }
 #ifndef GGML_CUDA_USE_CUB

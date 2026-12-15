@@ -6,6 +6,7 @@
 layout(constant_id = 0) const int BLOCK_SIZE = 1024;
 layout(constant_id = 1) const int NCOLS_PADDED_LOG2 = 10;
 #define ASC 0
+#define STABLE_DESC 2
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -55,8 +56,27 @@ void argsort(bool needs_bounds_check, const uint row) {
                 bool idx_0_oob = needs_bounds_check ? sh_idx_0.x >= p.ncols : false;
                 bool idx_1_oob = needs_bounds_check ? sh_idx_1.x >= p.ncols : false;
 
-                if (idx_0_oob ||
-                    (!idx_1_oob && intBitsToFloat(sh_idx_0.y) > intBitsToFloat(sh_idx_1.y))) {
+                bool swap = false;
+                if (idx_0_oob) {
+                    swap = true;
+                } else if (!idx_1_oob) {
+                    if (p.order == STABLE_DESC) {
+                        const bool a_nan = (uint(sh_idx_0.y) & 0x7fffffffu) > 0x7f800000u;
+                        const bool b_nan = (uint(sh_idx_1.y) & 0x7fffffffu) > 0x7f800000u;
+                        if (a_nan != b_nan) {
+                            swap = !a_nan;
+                        } else if (a_nan) {
+                            swap = sh_idx_0.x < sh_idx_1.x;
+                        } else {
+                            const float val_0 = intBitsToFloat(sh_idx_0.y);
+                            const float val_1 = intBitsToFloat(sh_idx_1.y);
+                            swap = (val_0 > val_1) || (val_0 == val_1 && sh_idx_0.x < sh_idx_1.x);
+                        }
+                    } else {
+                        swap = intBitsToFloat(sh_idx_0.y) > intBitsToFloat(sh_idx_1.y);
+                    }
+                }
+                if (swap) {
                     dst_row[idx_0] = sh_idx_1;
                     dst_row[idx_1] = sh_idx_0;
                 }

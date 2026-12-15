@@ -672,6 +672,9 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
     }
 
     if (nodes[node_idx]->op == GGML_OP_ARGSORT) {
+        if (ggml_get_op_params_i32(nodes[node_idx], 1) != 0) {
+            return false;
+        }
         args.delayed_softmax = true;
     }
 
@@ -704,7 +707,8 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         }
 
         // RESHAPE/ADD/group mask -> ARGSORT
-        if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_ARGSORT || nodes[node_idx]->src[0] != selection) {
+        if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_ARGSORT || nodes[node_idx]->src[0] != selection ||
+                ggml_get_op_params_i32(nodes[node_idx], 1) != 0) {
             return false;
         }
 

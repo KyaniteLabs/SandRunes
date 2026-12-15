@@ -1240,7 +1240,10 @@ void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
         } else if (tensor->op == GGML_OP_GET_ROWS) {
             tensor_clone = ggml_get_rows(ggml_ctx, src_clone[0], src_clone[1]);
         } else if (tensor->op == GGML_OP_ARGSORT) {
-            tensor_clone = ggml_argsort(ggml_ctx, src_clone[0], (ggml_sort_order) *(int *)tensor->op_params);
+            tensor_clone = ggml_argsort(ggml_ctx, src_clone[0], (ggml_sort_order) ggml_get_op_params_i32(tensor, 0));
+            ggml_set_op_params_i32(tensor_clone, 1, ggml_get_op_params_i32(tensor, 1));
+        } else if (tensor->op == GGML_OP_CHECKED_FINITE) {
+            tensor_clone = ggml_checked_finite(ggml_ctx, src_clone[0], src_clone[1]);
         } else if (tensor->op == GGML_OP_TOP_K) {
             tensor_clone = ggml_top_k(ggml_ctx, src_clone[0], tensor->ne[0]);
         } else if (tensor->op == GGML_OP_SUM) {

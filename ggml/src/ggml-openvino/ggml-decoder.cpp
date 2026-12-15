@@ -348,6 +348,7 @@ bool match_moe_block(const ggml_tensor * sum_add, moe_block & block) {
         selection = selection->src[0];
     }
     if (selection == nullptr || (selection->op != GGML_OP_ARGSORT && selection->op != GGML_OP_TOP_K) ||
+        (selection->op == GGML_OP_ARGSORT && ggml_get_op_params_i32(selection, 1) != 0) ||
         selection->src[0] == nullptr || selection->src[0]->op != GGML_OP_SOFT_MAX) {
         return false;
     }
