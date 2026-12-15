@@ -2599,16 +2599,36 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
-            // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
-            llama_pos pos_min[LLAMA_MAX_SEQ];
-            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
-                pos_min[s] = std::numeric_limits<llama_pos>::max();
+            if (!kloop_status_vals.empty()) {
+                // Drain any in-flight async kloop status readbacks from earlier ubatches before returning.
+                synchronize();
             }
 
-            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                const auto & seq_id = ubatch.seq_id[i][0];
+            // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
+            // For .kloop v3, also merge earlier ubatches of this decode() call and roll back ALL sequence owners
+            // of shared tokens so partial multi-ubatch/multi-owner failure leaves pre-existing prefix intact.
+            llama_pos pos_min[LLAMA_MAX_SEQ];
+            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                pos_min[s] = model.is_kloop_v3_active()
+                    ? kloop_pos_min[s]
+                    : std::numeric_limits<llama_pos>::max();
+            }
 
-                pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+            if (model.is_kloop_v3_active()) {
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
+                        const llama_seq_id seq_id = ubatch.seq_id[i][k];
+                        if (seq_id >= 0 && seq_id < LLAMA_MAX_SEQ) {
+                            pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    const auto & seq_id = ubatch.seq_id[i][0];
+
+                    pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+                }
             }
 
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -2619,6 +2639,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
 
                 memory->seq_rm(s, pos_min[s], -1);
+            }
+
+            if (model.is_kloop_v3_active()) {
+                n_outputs = 0;
+                std::fill(output_ids.begin(), output_ids.end(), -1);
             }
 
             switch (status) {
@@ -3413,6 +3438,10 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
+
+    if (abort_callback && abort_callback(abort_callback_data)) {
+        return GGML_STATUS_ABORTED;
+    }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {

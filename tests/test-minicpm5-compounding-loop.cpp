@@ -4736,6 +4736,33 @@ static void test_patch4_virtual_kv_isolation_lifecycle_and_state_binding(int32_t
             // stock untagged state -> v3 context (even with identical 6 active layers!) MUST fail
             CHECK(llama_state_set_data(ctx_p0.get(), stock_buf.data(), stock_buf.size()) == 0);
         }
+
+        // 6. Same-shape/hparams GGUF with 1 differing weight value MUST refuse KLV3 state exchange,
+        //    while reloading the identical GGUF MUST accept it (deterministic weight-bound fingerprint)
+        {
+            SyntheticMiniCPM5Weights weights_b = weights;
+            weights_b.layers[1].wq[0] += 0.05f;
+            const std::string gguf_b_path = tmp.register_path("tiny_kv_diff_weight.gguf").string();
+            write_synthetic_minicpm5_gguf(gguf_b_path, weights_b);
+
+            ModelPtr model_b_owner(llama_model_load_from_file(gguf_b_path.c_str(), mparams));
+            llama_model * model_b = model_b_owner.get();
+            CHECK(model_b != nullptr && model_b->is_kloop_v3_active());
+
+            auto ctx_b_p0 = std::make_unique<llama_context>(*model_b, make_test_ctx_params(256, 16, 16), 0);
+            CHECK(llama_state_set_data(ctx_b_p0.get(), st_buf.data(), st_buf.size()) == 0);
+            CHECK(llama_state_seq_set_data(ctx_b_p0.get(), seq_buf.data(), seq_buf.size(), 0) == 0);
+
+            // Identical GGUF reload MUST produce identical fingerprint and accept state
+            ModelPtr model_a2_owner(llama_model_load_from_file(gguf_path.c_str(), mparams));
+            llama_model * model_a2 = model_a2_owner.get();
+            CHECK(model_a2 != nullptr && model_a2->is_kloop_v3_active());
+            auto ctx_a2_p0 = std::make_unique<llama_context>(*model_a2, make_test_ctx_params(256, 16, 16), 0);
+            CHECK(llama_state_set_data(ctx_a2_p0.get(), st_buf.data(), st_buf.size()) == st_sz);
+            std::vector<float> reloaded_lg;
+            CHECK(decode_tokens_single_seq(ctx_a2_p0.get(), { seq_a.begin() + 6, seq_a.end() }, 6, 0, false, &reloaded_lg, mcfg.n_vocab) == 0);
+            CHECK(max_abs_diff(reloaded_lg, p0_prefix_ref) < 1e-5f);
+        }
     }
 }
 
@@ -4817,6 +4844,131 @@ static void test_patch4_checked_finite_fail_closed_and_kv_rollback(int32_t n_gpu
         CHECK(decode_tokens_single_seq(ctx.get(), { 4 }, 3, 0, false, &recovered, mcfg.n_vocab) == 0);
         CHECK(llama_memory_seq_pos_max(mem, 0) == 3);
         CHECK(max_abs_diff(recovered, clean_ref) < 1e-4f);
+    }
+
+    // Multi-owner shared-token & multi-ubatch rollback under BOTH:
+    //   (a) checked_finite non-finite trigger (-3) on shared [seq 0, seq 1] token at pos 4
+    //   (b) abort_callback cancellation (2) on multi-ubatch shared [seq 0, seq 1] batch at pos [4, 5] + [6]
+    {
+        const float tol = (n_gpu_layers == 0) ? 1e-4f : 5e-3f;
+        const std::vector<int32_t> prefix4 = { 1, 2, 3, 4 };
+
+        // Ground-truth un-aborted reference logits for seq 0 (tok 5 at pos 4) and seq 1 (tok 6 at pos 4)
+        std::vector<float> ref_s0, ref_s1;
+        {
+            auto ctx_r0 = std::make_unique<llama_context>(*model, make_test_ctx_params(256, 16, 16, 1));
+            CHECK(decode_tokens_single_seq(ctx_r0.get(), prefix4, 0, 0, false) == 0);
+            CHECK(decode_tokens_single_seq(ctx_r0.get(), { 5 }, 4, 0, false, &ref_s0, mcfg.n_vocab) == 0);
+
+            auto ctx_r1 = std::make_unique<llama_context>(*model, make_test_ctx_params(256, 16, 16, 1));
+            CHECK(decode_tokens_single_seq(ctx_r1.get(), prefix4, 0, 0, false) == 0);
+            CHECK(decode_tokens_single_seq(ctx_r1.get(), { 6 }, 4, 0, false, &ref_s1, mcfg.n_vocab) == 0);
+        }
+
+        struct AbortHookState {
+            bool armed             = false;
+            bool abort_next_ubatch = false;
+        } hook;
+
+        auto eval_cb = [](struct ggml_tensor * t, bool ask, void * ud) -> bool {
+            auto * st = static_cast<AbortHookState *>(ud);
+            if (!st->armed) {
+                return true;
+            }
+            if (ask) {
+                return t != nullptr && std::strcmp(t->name, "result_output") == 0;
+            }
+            if (t != nullptr && std::strcmp(t->name, "result_output") == 0) {
+                // Ubatch 0 finished computing result_output -> abort before ubatch 1 runs
+                st->abort_next_ubatch = true;
+            }
+            return true;
+        };
+        auto abort_cb = [](void * ud) -> bool {
+            return static_cast<AbortHookState *>(ud)->abort_next_ubatch;
+        };
+
+        llama_context_params cp = make_test_ctx_params(256, 16, 2, 2);
+        cp.kv_unified        = true;
+        cp.cb_eval           = eval_cb;
+        cp.cb_eval_user_data = &hook;
+        auto ctx = std::make_unique<llama_context>(*model, cp);
+        auto * mem = llama_get_memory(ctx.get());
+
+        // Prefill shared prefix pos 0..3 for seq 0, fork to seq 1
+        CHECK(decode_tokens_single_seq(ctx.get(), prefix4, 0, 0, false) == 0);
+        llama_memory_seq_cp(mem, 0, 1, -1, -1);
+        CHECK(llama_memory_seq_pos_max(mem, 0) == 3);
+        CHECK(llama_memory_seq_pos_max(mem, 1) == 3);
+
+        auto run_shared_batch = [&](const std::vector<int32_t> & toks, llama_pos pos0) -> int {
+            llama_batch_ext * batch = llama_batch_ext_init(ctx.get());
+            CHECK(batch != nullptr);
+            for (size_t i = 0; i < toks.size(); ++i) {
+                const int32_t idx = llama_batch_ext_add_token(batch, 0, toks[i]);
+                CHECK(idx >= 0);
+                CHECK(llama_batch_ext_add_seq(batch, idx, 1));
+                const llama_pos p = pos0 + static_cast<llama_pos>(i);
+                CHECK(llama_batch_ext_set_pos(batch, idx, &p));
+                CHECK(llama_batch_ext_set_output_logits(batch, idx, true));
+            }
+            const int rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch);
+            llama_batch_ext_free(batch);
+            return rc;
+        };
+
+        // (a) checked_finite (-3) on shared [seq 0, seq 1] token at pos 4
+        ggml_tensor * bias_t = model->layers[1].ffn_exp_probs_b;
+        CHECK(bias_t != nullptr);
+        std::vector<float> orig_bias(mcfg.n_expert, 0.0f);
+        ggml_backend_tensor_get(bias_t, orig_bias.data(), 0, orig_bias.size() * sizeof(float));
+        {
+            std::vector<float> poisoned = orig_bias;
+            poisoned[0] = std::numeric_limits<float>::quiet_NaN();
+            ggml_backend_tensor_set(bias_t, poisoned.data(), 0, poisoned.size() * sizeof(float));
+
+            CHECK(run_shared_batch({ 5 }, 4) == -3);
+            CHECK(llama_memory_seq_pos_max(mem, 0) == 3);
+            CHECK(llama_memory_seq_pos_max(mem, 1) == 3);
+
+            ggml_backend_tensor_set(bias_t, orig_bias.data(), 0, orig_bias.size() * sizeof(float));
+        }
+
+        // (b) abort_callback (2) on single-ubatch shared [seq 0, seq 1] token at pos 4
+        {
+            hook.armed             = false;
+            hook.abort_next_ubatch = true;
+            llama_set_abort_callback(ctx.get(), abort_cb, &hook);
+            CHECK(run_shared_batch({ 5 }, 4) == 2);
+            CHECK(llama_memory_seq_pos_max(mem, 0) == 3);
+            CHECK(llama_memory_seq_pos_max(mem, 1) == 3);
+        }
+
+        // (c) abort_callback (2) on multi-ubatch (n_ubatch=2: ubatch0={pos 4,5}, ubatch1={pos 6})
+        //     shared by [seq 0, seq 1]: ubatch 0 commits pos 4..5, ubatch 1 aborts -> BOTH ubatches
+        //     must be rolled back cleanly for BOTH seq 0 AND seq 1!
+        {
+            hook.armed             = true;
+            hook.abort_next_ubatch = false;
+            llama_set_abort_callback(ctx.get(), abort_cb, &hook);
+            CHECK(run_shared_batch({ 5, 6, 7 }, 4) == 2);
+            CHECK(hook.abort_next_ubatch);
+            CHECK(llama_memory_seq_pos_max(mem, 0) == 3);
+            CHECK(llama_memory_seq_pos_max(mem, 1) == 3);
+        }
+
+        // Clear abort callback and verify BOTH seq 0 and seq 1 retain intact prefix 0..3 and match reference!
+        hook.armed             = false;
+        hook.abort_next_ubatch = false;
+        llama_set_abort_callback(ctx.get(), nullptr, nullptr);
+
+        std::vector<float> got_s0, got_s1;
+        CHECK(decode_tokens_single_seq(ctx.get(), { 5 }, 4, 0, false, &got_s0, mcfg.n_vocab) == 0);
+        CHECK(decode_tokens_single_seq(ctx.get(), { 6 }, 4, 1, false, &got_s1, mcfg.n_vocab) == 0);
+        CHECK(llama_memory_seq_pos_max(mem, 0) == 4);
+        CHECK(llama_memory_seq_pos_max(mem, 1) == 4);
+        CHECK(max_abs_diff(got_s0, ref_s0) < tol);
+        CHECK(max_abs_diff(got_s1, ref_s1) < tol);
     }
 }
 

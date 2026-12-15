@@ -2304,6 +2304,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    post_load_tensors_data();
+
     return true;
 }
 

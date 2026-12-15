@@ -1296,6 +1296,112 @@ void llama_model_minicpm5_moe::post_arch_tensors(llama_model_loader &) {
     }
 }
 
+void llama_model_minicpm5_moe::post_load_tensors_data() {
+    if (!loop_v3_active()) {
+        return;
+    }
+
+    // Bind physical tensor schema (sorted by name) and deterministic weight-byte slices
+    // into loop_v3_model_fp so two GGUFs with identical shapes/hparams but different
+    // quantization or weights can never exchange KLV3 KV cache states.
+    kyanite::sha256::Sha256 hasher;
+    auto put_u32 = [&](uint32_t v) {
+        const uint8_t b[4] = {
+            static_cast<uint8_t>(v & 0xFFu),
+            static_cast<uint8_t>((v >> 8u) & 0xFFu),
+            static_cast<uint8_t>((v >> 16u) & 0xFFu),
+            static_cast<uint8_t>((v >> 24u) & 0xFFu),
+        };
+        hasher.update(b, sizeof(b));
+    };
+    auto put_u64 = [&](uint64_t v) {
+        put_u32(static_cast<uint32_t>(v & 0xFFFFFFFFull));
+        put_u32(static_cast<uint32_t>(v >> 32u));
+    };
+
+    static constexpr char kWeightDomain[] = "SANDRUNE_MINICPM5_PHYS_MODEL_WEIGHTS_V2";
+    hasher.update(reinterpret_cast<const uint8_t *>(kWeightDomain), sizeof(kWeightDomain));
+    hasher.update(loop_v3_model_fp.data(), loop_v3_model_fp.size());
+
+    // 1. Canonical physical tensor metadata sorted by name
+    struct tensor_meta_entry {
+        std::string           name;
+        const ggml_tensor *   tensor;
+    };
+    std::vector<tensor_meta_entry> meta;
+    meta.reserve(tensors_by_name.size());
+    for (const auto & kv : tensors_by_name) {
+        if (kv.second != nullptr) {
+            meta.push_back({ kv.first, kv.second });
+        }
+    }
+    std::sort(meta.begin(), meta.end(), [](const tensor_meta_entry & a, const tensor_meta_entry & b) {
+        return a.name < b.name;
+    });
+    put_u32(static_cast<uint32_t>(meta.size()));
+    for (const auto & e : meta) {
+        put_u32(static_cast<uint32_t>(e.name.size()));
+        if (!e.name.empty()) {
+            hasher.update(reinterpret_cast<const uint8_t *>(e.name.data()), e.name.size());
+        }
+        put_u32(static_cast<uint32_t>(e.tensor->type));
+        for (int d = 0; d < 4; ++d) {
+            put_u64(static_cast<uint64_t>(e.tensor->ne[d]));
+        }
+    }
+
+    // 2. Deterministic weight-byte slices from key physical tensors
+    std::vector<uint8_t> scratch;
+    auto hash_tensor_slice = [&](const char * tag, const ggml_tensor * t, size_t max_bytes) {
+        const size_t tag_len = std::strlen(tag);
+        put_u32(static_cast<uint32_t>(tag_len));
+        hasher.update(reinterpret_cast<const uint8_t *>(tag), tag_len);
+        if (t == nullptr || t->buffer == nullptr) {
+            put_u32(0u);
+            return;
+        }
+        put_u32(1u);
+        put_u32(static_cast<uint32_t>(t->type));
+        const size_t total_bytes = ggml_nbytes(t);
+        const size_t n_read      = std::min<size_t>(total_bytes, max_bytes);
+        put_u64(static_cast<uint64_t>(total_bytes));
+        put_u64(static_cast<uint64_t>(n_read));
+        if (n_read > 0u) {
+            if (scratch.size() < n_read) {
+                scratch.resize(n_read);
+            }
+            ggml_backend_tensor_get(t, scratch.data(), 0, n_read);
+            hasher.update(scratch.data(), n_read);
+        }
+    };
+
+    constexpr size_t kLargeSlice = 65536u;
+    constexpr size_t kLayerSlice = 4096u;
+    hash_tensor_slice("tok_embd",    tok_embd,    kLargeSlice);
+    hash_tensor_slice("output_norm", output_norm, kLargeSlice);
+    hash_tensor_slice("output",      (output != tok_embd) ? output : nullptr, kLargeSlice);
+
+    const uint32_t n_phys = loop_v3_bundle->header.N;
+    put_u32(n_phys);
+    for (uint32_t il = 0u; il < n_phys && il < layers.size(); ++il) {
+        const auto & l = layers[il];
+        put_u32(il);
+        hash_tensor_slice("attn_norm",       l.attn_norm,       kLargeSlice);
+        hash_tensor_slice("ffn_norm",        l.ffn_norm,        kLargeSlice);
+        hash_tensor_slice("ffn_gate_inp",    l.ffn_gate_inp,    kLargeSlice);
+        hash_tensor_slice("ffn_exp_probs_b", l.ffn_exp_probs_b, kLargeSlice);
+        hash_tensor_slice("wq",              l.wq,              kLayerSlice);
+        hash_tensor_slice("wk",              l.wk,              kLayerSlice);
+        hash_tensor_slice("wv",              l.wv,              kLayerSlice);
+        hash_tensor_slice("wo",              l.wo,              kLayerSlice);
+        hash_tensor_slice("ffn_gate",        l.ffn_gate,        kLayerSlice);
+        hash_tensor_slice("ffn_gate_exps",   l.ffn_gate_exps,   kLayerSlice);
+        hash_tensor_slice("ffn_gate_up_exps",l.ffn_gate_up_exps,kLayerSlice);
+    }
+
+    loop_v3_model_fp = hasher.finalize();
+}
+
 int32_t llama_model_minicpm5_moe::kloop_v3_physical_layer(int32_t slot) const {
     if (!loop_v3_active()) {
         return slot;

@@ -2379,6 +2379,7 @@ struct llama_model_minicpm5_moe : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void post_arch_tensors(llama_model_loader & ml) override;
+    void post_load_tensors_data() override;
 
     // Open-Channel v5 recurrent loop runtime state (env-gated via MINICPM5_LOOP_ADAPTER / LFM2_LOOP_ADAPTER)
     std::string                    loop_adapter_path;
