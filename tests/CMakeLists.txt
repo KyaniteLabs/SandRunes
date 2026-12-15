@@ -459,3 +459,10 @@ endif()
 
 llama_build(test-kv-state-policy.cpp)
 llama_build_and_test(test-qwen4-1m-remediation.cpp LABEL behavior)
+llama_build_and_test(
+    test-minicpm5-compounding-loop.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/minicpm5-kloop-v3.cpp
+    LABEL behavior
+    LINK Threads::Threads
+)
+target_include_directories(test-minicpm5-compounding-loop PRIVATE ${PROJECT_SOURCE_DIR}/src/models)

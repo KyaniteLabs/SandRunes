@@ -3,6 +3,7 @@
 #include "llama-model.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
+#include "minicpm5-kloop-v3.h"
 
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
@@ -2327,6 +2328,8 @@ enum minicpm5_kloop_flags : uint32_t {
     MINICPM5_KLOOP_FLAG_HAS_ROUTER_BIAS  = 1u << 2,
     MINICPM5_KLOOP_FLAG_HAS_ROUTER_LORA  = 1u << 3,
     MINICPM5_KLOOP_FLAG_HAS_HALTING_HEAD = 1u << 4,
+    MINICPM5_KLOOP_FLAG_HAS_PASS_SPEC    = 1u << 5,
+    MINICPM5_KLOOP_FLAG_HAS_SKIP_BRIDGE  = 1u << 6,
 };
 
 struct minicpm5_v5_mixer {
@@ -2360,6 +2363,16 @@ struct minicpm5_halting_head {
     ggml_tensor * proj_bias      = nullptr; // [1] F32
 };
 
+struct minicpm5_skip_bridge {
+    bool                       loaded     = false;
+    uint32_t                   max_passes = 0; // P
+    std::vector<float>         pass_res_scale;           // [P], precomputed 2 * sigmoid(pass_res_logits)
+    std::vector<float>         skip_norm_gate;           // [P], precomputed sigmoid(skip_norm_logits)
+    std::vector<float>         pass_entry_blend;         // [S], precomputed sigmoid(pass_entry_blend_logits)
+    std::vector<ggml_tensor *> skip_norm_weights;        // [P], each [D] F32
+    std::vector<ggml_tensor *> pass_bridge_norm_weights; // [S], each [D] F32
+};
+
 struct llama_model_minicpm5_moe : public llama_model_base {
     llama_model_minicpm5_moe(const struct llama_model_params & params) : llama_model_base(params) {}
     ~llama_model_minicpm5_moe() override;
@@ -2391,8 +2404,18 @@ struct llama_model_minicpm5_moe : public llama_model_base {
     ggml_context *                 loop_ctx               = nullptr;
     ggml_backend_buffer_t          loop_buf               = nullptr;
 
+    // Immutable .kloop v3 compounding sparse loop state (Patch 2 parser/compiler/upload)
+    std::shared_ptr<const kyanite::minicpm5_kloop_v3::KloopV3Bundle> loop_v3_bundle;
+    kyanite::minicpm5_kloop_v3::PassSpecSelection                    loop_v3_pass_spec;
+    std::vector<uint8_t>                                             loop_v3_snapshot;
+    minicpm5_skip_bridge                                             loop_v3_bridge;
+
+    bool loop_v3_active() const {
+        return loop_v3_bundle != nullptr;
+    }
+
     bool loop_active() const {
-        return !loop_adapter_path.empty() && loop_passes >= 2 && loop_n_phys > 0;
+        return !loop_v3_active() && !loop_adapter_path.empty() && loop_passes >= 2 && loop_n_phys > 0;
     }
 
     // Pure KV-cache virtual-layer remapping (MiniCPM5 is 100% full gated-GQA attention, ZERO ShortConv):
@@ -2415,6 +2438,10 @@ struct llama_model_minicpm5_moe : public llama_model_base {
     uint32_t graph_nodes_per_tensor() const override {
         const uint32_t k_max = hparams.n_expert_used_max();
         const uint32_t k_extra = k_max > 8u ? (k_max - 8u + 3u) / 4u : 0u;
+        if (loop_v3_active()) {
+            const uint32_t max_t = loop_v3_bundle->max_plan_passes();
+            return (uint32_t) ((20u + k_extra) * max_t + 32u);
+        }
         if (loop_active()) {
             return (uint32_t) ((16u + k_extra) * (uint32_t) loop_passes + 16u);
         }

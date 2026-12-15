@@ -462,6 +462,25 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
 }
 
 llama_model * llama_model_create(llama_model_loader & ml, const llama_model_params & params) {
+    // Pre-selection guard for .kloop v3: reject general.architecture KV overrides and
+    // non-MiniCPM5 targets BEFORE model-class selection.
+    {
+        const char * env_mcpm5 = std::getenv("MINICPM5_LOOP_ADAPTER");
+        const char * env_lfm2  = std::getenv("LFM2_LOOP_ADAPTER");
+        const char * env_spec  = std::getenv("MINICPM5_LOOP_PASS_SPEC");
+        if ((env_mcpm5 && env_mcpm5[0] != '\0') ||
+            (env_lfm2  && env_lfm2[0]  != '\0') ||
+            (env_spec  && env_spec[0]  != '\0')) {
+            std::vector<std::string> override_keys;
+            override_keys.reserve(ml.kv_overrides.size());
+            for (const auto & kv : ml.kv_overrides) {
+                override_keys.push_back(kv.first);
+            }
+            kyanite::minicpm5_kloop_v3::guard_pre_arch_selection(
+                env_mcpm5, env_lfm2, env_spec, ml.get_arch_name(), override_keys);
+        }
+    }
+
     llm_arch arch = ml.get_arch();
     if (arch == LLM_ARCH_UNKNOWN) {
         throw std::runtime_error("unknown model architecture: '" + ml.get_arch_name() + "'");

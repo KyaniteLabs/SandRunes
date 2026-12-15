@@ -1,0 +1,1727 @@
+// Unit tests for SandRunes .kloop v3 (KLOP v3 + PSP3) binary parser,
+// fail-closed validator, and virtual KV-slot compiler (Astra 6.3 Patch 2).
+
+#include "minicpm5-kloop-v3.h"
+#include "kyanite_sha256.hpp"
+
+#include <array>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <unistd.h>
+#elif defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#endif
+
+namespace kv3 = kyanite::minicpm5_kloop_v3;
+
+namespace {
+
+int g_tests_run    = 0;
+int g_tests_failed = 0;
+
+void require_true(bool cond, const char * expr, const char * file, int line) {
+    ++g_tests_run;
+    if (!cond) {
+        ++g_tests_failed;
+        std::cerr << "[FAIL] " << file << ":" << line << ": " << expr << "\n";
+    }
+}
+
+#define CHECK(expr) require_true((expr), #expr, __FILE__, __LINE__)
+
+template <typename Fn>
+void require_throws(Fn && fn, const char * desc, const char * substr, const char * file, int line) {
+    ++g_tests_run;
+    try {
+        fn();
+        ++g_tests_failed;
+        std::cerr << "[FAIL] " << file << ":" << line << ": expected exception (" << desc << ") but succeeded\n";
+    } catch (const std::runtime_error & e) {
+        if (substr != nullptr && std::string(e.what()).find(substr) == std::string::npos) {
+            ++g_tests_failed;
+            std::cerr << "[FAIL] " << file << ":" << line << ": exception for (" << desc
+                      << ") missing expected substring '" << substr << "'; got: " << e.what() << "\n";
+        }
+    } catch (...) {
+        ++g_tests_failed;
+        std::cerr << "[FAIL] " << file << ":" << line << ": unexpected non-runtime_error for (" << desc << ")\n";
+    }
+}
+
+#define CHECK_THROWS(expr, substr) require_throws([&]() { (expr); }, #expr, (substr), __FILE__, __LINE__)
+
+// Shared write/close/unlink loop with partial-write, EINTR, and cleanup guarantees.
+// WriteFn(const uint8_t * ptr, size_t rem, int & err_out) -> ptrdiff_t (>0 bytes written, <=0 failure)
+// CloseFn() -> int (0 on success, non-zero on failure)
+// UnlinkFn() -> void (best-effort removal of partial file on any error)
+template <typename WriteFn, typename CloseFn, typename UnlinkFn>
+void write_all_and_close_checked(
+    const uint8_t * data,
+    size_t          len,
+    const std::string & path_desc,
+    WriteFn &&      write_fn,
+    CloseFn &&      close_fn,
+    UnlinkFn &&     unlink_fn) {
+
+    size_t off = 0u;
+    while (off < len) {
+        int err = 0;
+        const std::ptrdiff_t n = write_fn(data + off, len - off, err);
+        if (n < 0) {
+            if (err == EINTR) {
+                continue;
+            }
+            (void) close_fn();
+            unlink_fn();
+            throw std::runtime_error("ScopedTempDir: write failed for " + path_desc);
+        }
+        if (n == 0) {
+            (void) close_fn();
+            unlink_fn();
+            throw std::runtime_error("ScopedTempDir: zero-byte short write for " + path_desc);
+        }
+        off += static_cast<size_t>(n);
+    }
+    if (close_fn() != 0) {
+        unlink_fn();
+        throw std::runtime_error("ScopedTempDir: close failed for " + path_desc);
+    }
+}
+
+// Exclusive RAII temporary directory/file helper (never touches pre-existing files)
+class ScopedTempDir {
+public:
+    ScopedTempDir() {
+        const std::filesystem::path base = std::filesystem::temp_directory_path();
+#if defined(__unix__) || defined(__APPLE__)
+        std::string tmpl = (base / "sandrune_kloop_v3_test_XXXXXX").string();
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        char * created = ::mkdtemp(buf.data());
+        if (created == nullptr) {
+            throw std::runtime_error("ScopedTempDir: mkdtemp failed");
+        }
+        dir_ = std::filesystem::path(created);
+#else
+        std::random_device rd;
+        std::mt19937_64 gen(rd());
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            const uint64_t r = gen();
+            const auto candidate = base / ("sandrune_kloop_v3_test_" + std::to_string(r));
+            std::error_code ec;
+            if (std::filesystem::create_directory(candidate, ec) && !ec) {
+                dir_ = candidate;
+                return;
+            }
+        }
+        throw std::runtime_error("ScopedTempDir: failed to create unique temp directory");
+#endif
+    }
+
+    ~ScopedTempDir() {
+        if (!dir_.empty()) {
+            std::error_code ec;
+            for (const auto & f : created_files_) {
+                std::filesystem::remove(f, ec);
+            }
+            std::filesystem::remove(dir_, ec);
+        }
+    }
+
+    ScopedTempDir(const ScopedTempDir &) = delete;
+    ScopedTempDir & operator=(const ScopedTempDir &) = delete;
+
+    std::filesystem::path write_exclusive(const std::string & name, const uint8_t * data, size_t len) {
+        const std::filesystem::path p = dir_ / name;
+        auto unlink_partial = [&]() {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        };
+#if defined(__unix__) || defined(__APPLE__)
+        const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) {
+            throw std::runtime_error("ScopedTempDir: exclusive open failed for " + p.string());
+        }
+        write_all_and_close_checked(
+            data, len, p.string(),
+            [fd](const uint8_t * ptr, size_t rem, int & err) -> std::ptrdiff_t {
+                errno = 0;
+                const ssize_t rc = ::write(fd, ptr, rem);
+                if (rc < 0) {
+                    err = errno;
+                }
+                return static_cast<std::ptrdiff_t>(rc);
+            },
+            [fd]() -> int { return ::close(fd); },
+            unlink_partial);
+#elif defined(_WIN32)
+        const std::string ps = p.string();
+        const int fd = ::_open(ps.c_str(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY, _S_IREAD | _S_IWRITE);
+        if (fd < 0) {
+            throw std::runtime_error("ScopedTempDir: exclusive _open failed for " + ps);
+        }
+        write_all_and_close_checked(
+            data, len, ps,
+            [fd](const uint8_t * ptr, size_t rem, int & err) -> std::ptrdiff_t {
+                const unsigned int chunk = static_cast<unsigned int>(
+                    rem > (1u << 24) ? (1u << 24) : rem);
+                errno = 0;
+                const int rc = ::_write(fd, ptr, chunk);
+                if (rc < 0) {
+                    err = errno;
+                }
+                return static_cast<std::ptrdiff_t>(rc);
+            },
+            [fd]() -> int { return ::_close(fd); },
+            unlink_partial);
+#else
+        if (std::filesystem::exists(p)) {
+            throw std::runtime_error("ScopedTempDir: target file already exists: " + p.string());
+        }
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            throw std::runtime_error("ScopedTempDir: open failed for " + p.string());
+        }
+        if (len > 0u) {
+            ofs.write(reinterpret_cast<const char *>(data), static_cast<std::streamsize>(len));
+            if (!ofs) {
+                ofs.close();
+                unlink_partial();
+                throw std::runtime_error("ScopedTempDir: write failed for " + p.string());
+            }
+        }
+        ofs.close();
+        if (!ofs) {
+            unlink_partial();
+            throw std::runtime_error("ScopedTempDir: close failed for " + p.string());
+        }
+#endif
+        created_files_.push_back(p);
+        return p;
+    }
+
+    const std::filesystem::path & path() const { return dir_; }
+
+private:
+    std::filesystem::path              dir_;
+    std::vector<std::filesystem::path> created_files_;
+};
+
+// Explicit little-endian writers for building test wire images in memory
+void push_bytes(std::vector<uint8_t> & buf, const void * src, size_t n) {
+    const auto * p = static_cast<const uint8_t *>(src);
+    buf.insert(buf.end(), p, p + n);
+}
+
+void push_u16_le(std::vector<uint8_t> & buf, uint16_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+}
+
+void push_u32_le(std::vector<uint8_t> & buf, uint32_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+}
+
+void push_i32_le(std::vector<uint8_t> & buf, int32_t v) {
+    uint32_t u = 0u;
+    std::memcpy(&u, &v, sizeof(u));
+    push_u32_le(buf, u);
+}
+
+void push_u64_le(std::vector<uint8_t> & buf, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+    }
+}
+
+void push_f32_le(std::vector<uint8_t> & buf, float v) {
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &v, sizeof(bits));
+    push_u32_le(buf, bits);
+}
+
+void patch_u16_le(std::vector<uint8_t> & buf, size_t off, uint16_t v) {
+    buf[off + 0u] = static_cast<uint8_t>(v & 0xFFu);
+    buf[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+}
+
+void patch_u32_le(std::vector<uint8_t> & buf, size_t off, uint32_t v) {
+    buf[off + 0u] = static_cast<uint8_t>(v & 0xFFu);
+    buf[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    buf[off + 2u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    buf[off + 3u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
+void patch_i32_le(std::vector<uint8_t> & buf, size_t off, int32_t v) {
+    uint32_t u = 0u;
+    std::memcpy(&u, &v, sizeof(u));
+    patch_u32_le(buf, off, u);
+}
+
+void patch_u64_le(std::vector<uint8_t> & buf, size_t off, uint64_t v) {
+    for (size_t i = 0; i < 8u; ++i) {
+        buf[off + i] = static_cast<uint8_t>((v >> (8u * i)) & 0xFFu);
+    }
+}
+
+void patch_f32_le(std::vector<uint8_t> & buf, size_t off, float v) {
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &v, sizeof(bits));
+    patch_u32_le(buf, off, bits);
+}
+
+void recompute_v3_checksum(std::vector<uint8_t> & buf) {
+    CHECK(buf.size() >= kv3::KLOOP_V3_HEADER_BYTES);
+    patch_u64_le(buf, 72u, static_cast<uint64_t>(buf.size()));
+    std::memset(buf.data() + kv3::KLOOP_V3_SHA256_OFFSET, 0, 32u);
+    const auto d = kv3::sha256_bytes(buf.data(), buf.size());
+    std::memcpy(buf.data() + kv3::KLOOP_V3_SHA256_OFFSET, d.data(), 32u);
+}
+
+struct PassRowSpec {
+    uint32_t              p     = 0u;
+    uint32_t              entry = 0u;
+    std::vector<uint32_t> mask_words;
+    std::vector<uint16_t> budgets;
+};
+
+struct PlanSpec {
+    uint32_t                 plan_index = 0u;
+    uint32_t                 T          = 2u;
+    uint32_t                 mode       = 1u;
+    uint32_t                 policy     = 1u;
+    float                    beta       = 0.0f;
+    std::vector<PassRowSpec> rows;
+};
+
+struct WireBuilderConfig {
+    uint32_t flags          = 34u; // HAS_PASS_SCALES | HAS_PASS_SPEC
+    uint32_t D              = 4u;
+    uint32_t N              = 4u;
+    uint32_t A              = 1u;
+    uint32_t Z              = 3u;
+    uint32_t E              = 4u;
+    uint32_t B              = 2u;
+    uint32_t R              = 1u;
+    uint32_t M              = 1u;
+    uint32_t P              = 2u;
+    uint32_t L              = 0u;
+    uint32_t r              = 0u;
+    uint32_t decay          = 0u;
+    float    halt_threshold = 0.5f;
+    uint32_t scoring        = 0u;
+    uint32_t probe_cap      = 0u;
+    float    easy_threshold = 0.0f;
+    float    hard_threshold = 0.0f;
+
+    std::array<uint8_t, 32> source_sha{};
+    std::vector<PlanSpec>   plans;
+    std::vector<int32_t>    mixer_ids;
+    std::vector<int32_t>    router_ids;
+
+    // Optional custom tensor fills
+    float mixer_tanh_ds    = 0.0f;
+    float mixer_norm_val   = 1.0f;
+    float mixer_weight_val = 0.0f;
+    float mixer_gate_val   = 0.0f;
+    float mixer_pass_scale = 1.0f;
+    float bridge_res_logit   = 0.0f;
+    float bridge_norm_logit  = 0.0f;
+    float bridge_blend_logit = 0.0f;
+};
+
+uint32_t calc_stride(uint32_t C) {
+    const uint32_t W   = (C + 31u) / 32u;
+    const uint32_t raw = 8u + 4u * W + 2u * C;
+    return (raw + 3u) & ~3u;
+}
+
+std::vector<uint8_t> build_wire_image(const WireBuilderConfig & cfg) {
+    const uint32_t C      = cfg.Z - cfg.A;
+    const uint32_t W      = (C + 31u) / 32u;
+    const uint32_t S      = cfg.P - 1u;
+    const uint32_t Q      = static_cast<uint32_t>(cfg.plans.size());
+    const uint32_t stride = calc_stride(C);
+
+    // Pack plans first to know weight_offset
+    std::vector<uint8_t> plans_buf;
+    for (const auto & plan : cfg.plans) {
+        push_u32_le(plans_buf, plan.plan_index);
+        push_u32_le(plans_buf, plan.T);
+        push_u32_le(plans_buf, plan.mode);
+        push_u32_le(plans_buf, plan.policy);
+        push_f32_le(plans_buf, plan.beta);
+        push_u32_le(plans_buf, 0u);
+        push_u32_le(plans_buf, 0u);
+        push_u32_le(plans_buf, 0u);
+
+        for (const auto & row : plan.rows) {
+            const size_t row_start = plans_buf.size();
+            push_u32_le(plans_buf, row.p);
+            push_u32_le(plans_buf, row.entry);
+            for (uint32_t w = 0u; w < W; ++w) {
+                push_u32_le(plans_buf, w < row.mask_words.size() ? row.mask_words[w] : 0u);
+            }
+            for (uint32_t j = 0u; j < C; ++j) {
+                push_u16_le(plans_buf, j < row.budgets.size() ? row.budgets[j] : 0u);
+            }
+            while (plans_buf.size() - row_start < stride) {
+                plans_buf.push_back(0u);
+            }
+        }
+    }
+
+    const uint64_t plans_end     = 192u + static_cast<uint64_t>(plans_buf.size());
+    const uint64_t weight_offset = (plans_end + 63u) & ~63ull;
+    while (192u + plans_buf.size() < weight_offset) {
+        plans_buf.push_back(0u);
+    }
+
+    // Pack tensor stream
+    std::vector<uint8_t> tensors_buf;
+
+    // 1. Mixers
+    for (uint32_t m = 0u; m < cfg.M; ++m) {
+        const int32_t lid = (m < cfg.mixer_ids.size())
+            ? cfg.mixer_ids[m]
+            : (m == 0u ? -1 : static_cast<int32_t>(cfg.A + m - 1u));
+        push_i32_le(tensors_buf, lid);
+        push_f32_le(tensors_buf, cfg.mixer_tanh_ds);
+        for (uint32_t i = 0u; i < cfg.D; ++i) {
+            push_f32_le(tensors_buf, cfg.mixer_norm_val);
+        }
+        for (uint32_t i = 0u; i < cfg.D; ++i) {
+            push_f32_le(tensors_buf, cfg.mixer_norm_val);
+        }
+        for (uint64_t i = 0u; i < static_cast<uint64_t>(cfg.R) * 2u * cfg.D; ++i) {
+            push_f32_le(tensors_buf, cfg.mixer_weight_val);
+        }
+        for (uint64_t i = 0u; i < static_cast<uint64_t>(cfg.D) * cfg.R; ++i) {
+            push_f32_le(tensors_buf, cfg.mixer_weight_val);
+        }
+        for (uint32_t i = 0u; i < cfg.D; ++i) {
+            push_f32_le(tensors_buf, cfg.mixer_gate_val);
+        }
+        for (uint32_t s = 0u; s < S; ++s) {
+            push_f32_le(tensors_buf, cfg.mixer_pass_scale);
+        }
+    }
+
+    // 2. Router deltas
+    if ((cfg.flags & kv3::KLOOP_V3_FLAG_HAS_ROUTER_BIAS) != 0u) {
+        for (uint32_t li = 0u; li < cfg.L; ++li) {
+            const int32_t lid = (li < cfg.router_ids.size())
+                ? cfg.router_ids[li]
+                : static_cast<int32_t>(cfg.A + li);
+            push_i32_le(tensors_buf, lid);
+        }
+        const uint64_t n_bias = static_cast<uint64_t>(S) * cfg.L * cfg.E;
+        for (uint64_t i = 0u; i < n_bias; ++i) {
+            push_f32_le(tensors_buf, 0.0f);
+        }
+        if ((cfg.flags & kv3::KLOOP_V3_FLAG_HAS_ROUTER_LORA) != 0u) {
+            const uint64_t n_down = static_cast<uint64_t>(S) * cfg.r * cfg.D;
+            for (uint64_t i = 0u; i < n_down; ++i) {
+                push_f32_le(tensors_buf, 0.0f);
+            }
+            const uint64_t n_up = static_cast<uint64_t>(S) * cfg.L * cfg.E * cfg.r;
+            for (uint64_t i = 0u; i < n_up; ++i) {
+                push_f32_le(tensors_buf, 0.0f);
+            }
+        }
+    }
+
+    // 3. Halting head
+    if ((cfg.flags & kv3::KLOOP_V3_FLAG_HAS_HALTING_HEAD) != 0u) {
+        for (uint32_t i = 0u; i < cfg.D; ++i) {
+            push_f32_le(tensors_buf, 1.0f);
+        }
+        for (uint32_t i = 0u; i < cfg.D; ++i) {
+            push_f32_le(tensors_buf, 0.0f);
+        }
+        push_f32_le(tensors_buf, 0.0f);
+    }
+
+    // 4. Skip bridge
+    if ((cfg.flags & kv3::KLOOP_V3_FLAG_HAS_SKIP_BRIDGE) != 0u) {
+        for (uint32_t p = 0u; p < cfg.P; ++p) {
+            push_f32_le(tensors_buf, cfg.bridge_res_logit);
+        }
+        for (uint64_t i = 0u; i < static_cast<uint64_t>(cfg.P) * cfg.D; ++i) {
+            push_f32_le(tensors_buf, 1.0f);
+        }
+        for (uint32_t p = 0u; p < cfg.P; ++p) {
+            push_f32_le(tensors_buf, cfg.bridge_norm_logit);
+        }
+        for (uint32_t s = 0u; s < S; ++s) {
+            push_f32_le(tensors_buf, cfg.bridge_blend_logit);
+        }
+        for (uint64_t i = 0u; i < static_cast<uint64_t>(S) * cfg.D; ++i) {
+            push_f32_le(tensors_buf, 1.0f);
+        }
+    }
+
+    const uint64_t total_len = weight_offset + static_cast<uint64_t>(tensors_buf.size());
+
+    // Pack 192-byte header
+    std::vector<uint8_t> out;
+    out.reserve(static_cast<size_t>(total_len));
+    push_bytes(out, "KLOP", 4u);
+    push_u32_le(out, 3u);
+    push_u32_le(out, cfg.flags);
+    push_u32_le(out, cfg.D);
+    push_u32_le(out, cfg.A);
+    push_u32_le(out, cfg.Z);
+    push_u32_le(out, cfg.R);
+    push_u32_le(out, cfg.M);
+    push_u32_le(out, cfg.P);
+    push_u32_le(out, cfg.L);
+    push_u32_le(out, cfg.E);
+    push_u32_le(out, cfg.r);
+    push_u32_le(out, cfg.decay);
+    push_f32_le(out, cfg.halt_threshold);
+    push_u32_le(out, 0u);
+    push_u32_le(out, 0u);
+
+    push_bytes(out, "PSP3", 4u);
+    push_u32_le(out, 192u);
+    push_u64_le(out, total_len);
+    push_u32_le(out, cfg.N);
+    push_u32_le(out, cfg.B);
+    push_u32_le(out, Q);
+    push_u32_le(out, cfg.scoring);
+    push_u32_le(out, cfg.probe_cap);
+    push_f32_le(out, cfg.easy_threshold);
+    push_f32_le(out, cfg.hard_threshold);
+    push_u32_le(out, stride);
+    push_u64_le(out, weight_offset);
+    push_u64_le(out, 0u);
+
+    // Zeroed digest slot [128..159]
+    out.insert(out.end(), 32u, 0u);
+    // Source digest [160..191]
+    push_bytes(out, cfg.source_sha.data(), 32u);
+    CHECK(out.size() == 192u);
+
+    push_bytes(out, plans_buf.data(), plans_buf.size());
+    CHECK(out.size() == weight_offset);
+    push_bytes(out, tensors_buf.data(), tensors_buf.size());
+    CHECK(out.size() == total_len);
+
+    recompute_v3_checksum(out);
+    return out;
+}
+
+WireBuilderConfig make_golden_config() {
+    WireBuilderConfig cfg;
+    cfg.flags          = 34u;
+    cfg.D              = 4u;
+    cfg.N              = 4u;
+    cfg.A              = 1u;
+    cfg.Z              = 3u;
+    cfg.E              = 4u;
+    cfg.B              = 2u;
+    cfg.R              = 1u;
+    cfg.M              = 1u;
+    cfg.P              = 2u;
+    cfg.L              = 0u;
+    cfg.r              = 0u;
+    cfg.decay          = 0u;
+    cfg.halt_threshold = 0.5f;
+    cfg.scoring        = 0u;
+    cfg.probe_cap      = 0u;
+    cfg.easy_threshold = 0.0f;
+    cfg.hard_threshold = 0.0f;
+    for (uint8_t i = 0u; i < 32u; ++i) {
+        cfg.source_sha[i] = i;
+    }
+
+    PlanSpec plan;
+    plan.plan_index = 0u;
+    plan.T          = 2u;
+    plan.mode       = 1u;
+    plan.policy     = 1u;
+    plan.beta       = 0.0f;
+    plan.rows = {
+        PassRowSpec{ 0u, 0u, { 3u }, { 1u, 1u } },
+        PassRowSpec{ 1u, 1u, { 3u }, { 1u, 1u } },
+    };
+    cfg.plans = { plan };
+    cfg.mixer_ids = { -1 };
+    return cfg;
+}
+
+std::vector<uint32_t> mask_for_range(uint32_t C, uint32_t start_j, uint32_t end_j) {
+    const uint32_t W = (C + 31u) / 32u;
+    std::vector<uint32_t> words(W, 0u);
+    for (uint32_t j = start_j; j < end_j; ++j) {
+        words[j / 32u] |= (1u << (j % 32u));
+    }
+    return words;
+}
+
+PlanSpec make_uniform_expert_plan(uint32_t plan_idx, uint32_t C, uint32_t T, uint16_t k,
+                                  uint32_t mode = 1u, uint32_t policy = 1u, float beta = 0.0f) {
+    PlanSpec plan;
+    plan.plan_index = plan_idx;
+    plan.T          = T;
+    plan.mode       = mode;
+    plan.policy     = policy;
+    plan.beta       = beta;
+    const auto full_mask = mask_for_range(C, 0u, C);
+    for (uint32_t p = 0u; p < T; ++p) {
+        PassRowSpec row;
+        row.p          = p;
+        row.entry      = (p == 0u) ? 0u : 1u;
+        row.mask_words = full_mask;
+        row.budgets.assign(C, k);
+        plan.rows.push_back(row);
+    }
+    return plan;
+}
+
+// ----------------------------------------------------------------------------
+// 1. Exact Golden Wire Vector Test (Section 5)
+// ----------------------------------------------------------------------------
+void test_golden_wire_vector() {
+    const WireBuilderConfig cfg = make_golden_config();
+    const std::vector<uint8_t> wire = build_wire_image(cfg);
+
+    CHECK(wire.size() == 364u);
+
+    const auto stored_digest = kv3::sha256_kloop_v3_zeroed_digest(wire.data(), wire.size());
+    const auto final_digest  = kv3::sha256_bytes(wire.data(), wire.size());
+
+    CHECK(kv3::sha256_hex(stored_digest) ==
+          "345d4fbd49cddbaf26be2d75b926da7b2eaba5fdf3aeadd344b1706675e71aa3");
+    CHECK(kv3::sha256_hex(final_digest) ==
+          "312893bc557a6a963cc69e15d58c9c57bbed47e38f51107fd1754c6651ec276f");
+
+    const kv3::KloopV3Bundle b = kv3::parse_kloop_v3(wire);
+    CHECK(b.header.version == 3u);
+    CHECK(b.header.flags == 34u);
+    CHECK(b.header.D == 4u);
+    CHECK(b.header.N == 4u);
+    CHECK(b.header.A == 1u);
+    CHECK(b.header.Z == 3u);
+    CHECK(b.header.E == 4u);
+    CHECK(b.header.B == 2u);
+    CHECK(b.header.R == 1u);
+    CHECK(b.header.M == 1u);
+    CHECK(b.header.P == 2u);
+    CHECK(b.header.L == 0u);
+    CHECK(b.header.r == 0u);
+    CHECK(b.header.decay == 0u);
+    CHECK(b.header.halt_threshold == 0.5f);
+    CHECK(b.header.Q == 1u);
+    CHECK(b.header.scoring == 0u);
+    CHECK(b.header.pass_stride == 16u);
+    CHECK(b.header.weight_offset == 256u);
+    CHECK(b.header.file_length == 364u);
+    CHECK(kv3::sha256_hex(b.header.file_sha256) ==
+          "345d4fbd49cddbaf26be2d75b926da7b2eaba5fdf3aeadd344b1706675e71aa3");
+    CHECK(kv3::sha256_hex(b.header.full_file_sha256) ==
+          "312893bc557a6a963cc69e15d58c9c57bbed47e38f51107fd1754c6651ec276f");
+
+    CHECK(b.logical_count == 6u); // N=4 + 2*(2-1) = 6
+    CHECK(b.plans.size() == 1u);
+    CHECK(b.plans[0].active_slots == std::vector<uint32_t>({ 0u, 1u, 2u, 3u, 4u, 5u }));
+    CHECK(b.plans[0].passes[0].visits.size() == 2u);
+    CHECK(b.plans[0].passes[0].visits[0].physical == 1u);
+    CHECK(b.plans[0].passes[0].visits[0].slot == 1u);
+    CHECK(b.plans[0].passes[0].visits[0].k == 1u);
+    CHECK(b.plans[0].passes[0].visits[0].first && !b.plans[0].passes[0].visits[0].last);
+    CHECK(b.plans[0].passes[1].visits[0].physical == 1u);
+    CHECK(b.plans[0].passes[1].visits[0].slot == 4u);
+    CHECK(!b.plans[0].passes[1].visits[0].first && b.plans[0].passes[1].visits[0].last);
+    CHECK(b.plans[0].passes[1].visits[1].physical == 2u);
+    CHECK(b.plans[0].passes[1].visits[1].slot == 5u);
+
+    CHECK(b.mixers.size() == 1u);
+    CHECK(b.mixers[0].layer_id == -1);
+    CHECK(b.mixers[0].tanh_delta_scale == 0.0f);
+    CHECK(b.mixers[0].pass_scales == std::vector<float>({ 1.0f }));
+    CHECK(!b.router.present);
+    CHECK(!b.halting_head.present);
+    CHECK(!b.skip_bridge.present);
+
+    std::vector<float> nh;
+    kv3::decode_f32_span(wire.data(), wire.size(), b.mixers[0].norm_h, nh);
+    CHECK(nh == std::vector<float>({ 1.0f, 1.0f, 1.0f, 1.0f }));
+
+    // File snapshot round-trip test (exclusive unique temp path with RAII cleanup)
+    std::filesystem::path created_dir;
+    {
+        ScopedTempDir tmp;
+        created_dir = tmp.path();
+        const auto tmp_path = tmp.write_exclusive("golden_v3.kloop", wire.data(), wire.size());
+        uint32_t detected_ver = 0u;
+        CHECK(kv3::detect_kloop_format_file(tmp_path.string(), &detected_ver) == kv3::KloopFormat::KLOP_V3);
+        CHECK(detected_ver == 3u);
+        CHECK(kv3::probe_kloop_adapter_file(tmp_path.string()) == kv3::KloopFormat::KLOP_V3);
+        const auto snap = kv3::read_file_snapshot(tmp_path.string());
+        CHECK(snap == wire);
+    }
+    CHECK(!std::filesystem::exists(created_dir));
+}
+
+// ----------------------------------------------------------------------------
+// 2. Canonical Geometry & Slot Compiler Tests (Section 1 & Section 3)
+// ----------------------------------------------------------------------------
+void test_canonical_3plan_expert_iso_and_exact_sizes() {
+    WireBuilderConfig cfg;
+    cfg.flags = kv3::KLOOP_V3_FLAG_DELTA_RMS_MATCH |
+                kv3::KLOOP_V3_FLAG_HAS_PASS_SCALES |
+                kv3::KLOOP_V3_FLAG_HAS_ROUTER_BIAS |
+                kv3::KLOOP_V3_FLAG_HAS_ROUTER_LORA |
+                kv3::KLOOP_V3_FLAG_HAS_HALTING_HEAD |
+                kv3::KLOOP_V3_FLAG_HAS_PASS_SPEC;
+    cfg.D              = 2048u;
+    cfg.N              = 28u;
+    cfg.A              = 3u;
+    cfg.Z              = 23u;
+    cfg.E              = 160u;
+    cfg.B              = 16u;
+    cfg.R              = 128u;
+    cfg.M              = 6u;
+    cfg.P              = 8u;
+    cfg.L              = 20u;
+    cfg.r              = 8u;
+    cfg.decay          = 1u;
+    cfg.halt_threshold = 0.5f;
+    cfg.scoring        = 1u; // entropy + margin
+    cfg.probe_cap      = 128u;
+    cfg.easy_threshold = 0.35f;
+    cfg.hard_threshold = 0.65f;
+    for (uint8_t i = 0u; i < 32u; ++i) {
+        cfg.source_sha[i] = static_cast<uint8_t>(i + 1u);
+    }
+
+    cfg.plans = {
+        make_uniform_expert_plan(0u, 20u, 2u, 8u),
+        make_uniform_expert_plan(1u, 20u, 4u, 4u),
+        make_uniform_expert_plan(2u, 20u, 8u, 2u),
+    };
+    cfg.mixer_ids = { -1, 6, 10, 14, 18, 22 };
+
+    const std::vector<uint8_t> wire = build_wire_image(cfg);
+    // Exact byte sizes from Astra 6.3 Section 1 example:
+    // stride=52, plans=824, weights=1024, mixers=19022040, router=1265232, head=16388, total=20304684
+    CHECK(wire.size() == 20304684u);
+
+    const kv3::KloopV3Bundle b = kv3::parse_kloop_v3(wire);
+    CHECK(b.header.pass_stride == 52u);
+    CHECK(b.header.weight_offset == 1024u);
+    CHECK(b.header.file_length == 20304684u);
+    CHECK(b.logical_count == 168u);
+    CHECK(b.plans.size() == 3u);
+    CHECK(b.plans[0].active_slots.size() == 48u);  // easy: 28 + 20*(2-1)
+    CHECK(b.plans[1].active_slots.size() == 88u);  // medium: 28 + 20*(4-1)
+    CHECK(b.plans[2].active_slots.size() == 168u); // hard: 28 + 20*(8-1)
+
+    // Verify exact slot(l, j) formula for L3 (first core) and L22 (last core)
+    // capacity(i) = 8 for all i in [3,23) -> virtual_base(l) = 28 + (l - 3) * 7
+    for (uint32_t l = 3u; l < 23u; ++l) {
+        CHECK(b.capacity[l] == 8u);
+        const uint32_t expected_base = 28u + (l - 3u) * 7u;
+        CHECK(b.virtual_base[l] == expected_base);
+        CHECK(b.plans[2].slot_for(0u, l, 28u) == static_cast<int32_t>(l));
+        for (uint32_t p = 1u; p < 8u; ++p) {
+            CHECK(b.plans[2].slot_for(p, l, 28u) == static_cast<int32_t>(expected_base + (p - 1u)));
+            CHECK(b.slot_to_physical[expected_base + (p - 1u)] == l);
+        }
+        // Check reserved max k per slot across all 3 plans:
+        // ord 0 (phys l): max(8,4,2)=8; ord 1: max(8,4,2)=8; ord 2..3: max(4,2)=4; ord 4..7: 2
+        CHECK(b.slot_max_k[l] == 8u);
+        CHECK(b.slot_max_k[expected_base + 0u] == 8u);
+        CHECK(b.slot_max_k[expected_base + 1u] == 4u);
+        CHECK(b.slot_max_k[expected_base + 2u] == 4u);
+        CHECK(b.slot_max_k[expected_base + 3u] == 2u);
+        CHECK(b.slot_max_k[expected_base + 6u] == 2u);
+    }
+    // Outer layers keep baseline B=16
+    CHECK(b.slot_max_k[0] == 16u);
+    CHECK(b.slot_max_k[2] == 16u);
+    CHECK(b.slot_max_k[23] == 16u);
+    CHECK(b.slot_max_k[27] == 16u);
+
+    // Check router & head spans
+    CHECK(b.router.present);
+    CHECK(b.router.has_lora);
+    CHECK(b.router.moe_layer_ids.size() == 20u);
+    CHECK(b.router.bias.byte_length == 7ull * 20u * 160u * 4u);
+    CHECK(b.router.lora_down.byte_length == 7ull * 8u * 2048u * 4u);
+    CHECK(b.router.lora_up.byte_length == 7ull * 20u * 160u * 8u * 4u);
+    CHECK(b.halting_head.present);
+    CHECK(b.halting_head.norm_weight.byte_length == 2048u * 4u);
+    CHECK(b.halting_head.proj_weight.byte_length == 2048u * 4u);
+    CHECK(b.halting_head.proj_bias.byte_length == 4u);
+
+    // Validate against canonical MiniCPM5 model compatibility
+    kv3::ModelCompatibility compat;
+    compat.n_layer              = 28u;
+    compat.n_embd               = 2048u;
+    compat.n_expert             = 160u;
+    compat.n_expert_used        = 16u;
+    compat.n_layer_dense_lead   = 1u;
+    compat.n_expert_groups      = 0u;
+    compat.is_sigmoid_gating    = true;
+    compat.expert_weights_norm  = true;
+    compat.expert_weights_scale = 2.5f;
+    compat.is_full_gqa          = true;
+    kv3::validate_against_model(b, compat);
+}
+
+void test_canonical_layer_iso_strided_and_bridge() {
+    WireBuilderConfig cfg;
+    cfg.flags = kv3::KLOOP_V3_FLAG_HAS_PASS_SCALES |
+                kv3::KLOOP_V3_FLAG_HAS_PASS_SPEC |
+                kv3::KLOOP_V3_FLAG_HAS_SKIP_BRIDGE;
+    cfg.D = 8u;
+    cfg.N = 28u;
+    cfg.A = 3u;
+    cfg.Z = 23u;
+    cfg.E = 160u;
+    cfg.B = 16u;
+    cfg.R = 4u;
+    cfg.M = 2u;
+    cfg.P = 2u;
+    cfg.L = 0u;
+    cfg.r = 0u;
+    cfg.scoring = 0u;
+    cfg.bridge_res_logit   = 0.0f;    // 2*sigmoid(0) = 1.0
+    cfg.bridge_norm_logit  = 1000.0f; // sigmoid(+1000) = 1.0 (no overflow)
+    cfg.bridge_blend_logit = -1000.0f; // sigmoid(-1000) = 0.0 (no underflow)
+    for (uint8_t i = 0u; i < 32u; ++i) {
+        cfg.source_sha[i] = static_cast<uint8_t>(0xA0u + i);
+    }
+
+    // Strided 2-pass partition: p=0 -> L3,L5,...,L21 (even j); p=1 -> L4,L6,...,L22 (odd j)
+    uint32_t mask0 = 0u;
+    uint32_t mask1 = 0u;
+    std::vector<uint16_t> b0(20u, 0u);
+    std::vector<uint16_t> b1(20u, 0u);
+    for (uint32_t j = 0u; j < 20u; ++j) {
+        if ((j % 2u) == 0u) {
+            mask0 |= (1u << j);
+            b0[j] = 16u;
+        } else {
+            mask1 |= (1u << j);
+            b1[j] = 16u;
+        }
+    }
+
+    PlanSpec plan;
+    plan.plan_index = 0u;
+    plan.T          = 2u;
+    plan.mode       = static_cast<uint32_t>(kv3::LoopPlanMode::LAYER_ISO_COVERAGE);
+    plan.policy     = static_cast<uint32_t>(kv3::RepulsionPolicy::NONE);
+    plan.beta       = 0.0f;
+    plan.rows = {
+        PassRowSpec{ 0u, 0u, { mask0 }, b0 },
+        PassRowSpec{ 1u, 2u, { mask1 }, b1 },
+    };
+    cfg.plans     = { plan };
+    cfg.mixer_ids = { -1, 10 };
+
+    const auto wire = build_wire_image(cfg);
+    const auto b    = kv3::parse_kloop_v3(wire);
+
+    CHECK(b.logical_count == 28u);
+    CHECK(b.plans[0].active_slots.size() == 28u);
+    CHECK(b.plans[0].total_core_visits == 20u);
+
+    // L4 (phys=4, core j=1) first executes at p=1 in physical slot 4!
+    CHECK(b.plans[0].slot_for(0u, 4u, 28u) == -1);
+    CHECK(b.plans[0].slot_for(1u, 4u, 28u) == 4);
+    CHECK(b.plans[0].active_passes[4] == std::vector<uint32_t>({ 1u }));
+    CHECK(b.plans[0].passes[1].visits[0].physical == 4u);
+    CHECK(b.plans[0].passes[1].visits[0].slot == 4u);
+    CHECK(b.plans[0].passes[1].visits[0].first);
+    CHECK(b.plans[0].passes[1].visits[0].last);
+
+    // Precomputed skip-bridge sigmoid factors
+    CHECK(b.skip_bridge.present);
+    CHECK(b.skip_bridge.pass_res_scale.size() == 2u);
+    CHECK(std::fabs(b.skip_bridge.pass_res_scale[0] - 1.0f) < 1e-6f);
+    CHECK(std::fabs(b.skip_bridge.skip_norm_gate[0] - 1.0f) < 1e-6f);
+    CHECK(std::fabs(b.skip_bridge.pass_entry_blend[0] - 0.0f) < 1e-6f);
+}
+
+void test_canonical_wavefront_overlap() {
+    WireBuilderConfig cfg;
+    cfg.flags = kv3::KLOOP_V3_FLAG_HAS_PASS_SCALES |
+                kv3::KLOOP_V3_FLAG_HAS_PASS_SPEC;
+    cfg.D = 8u;
+    cfg.N = 28u;
+    cfg.A = 3u;
+    cfg.Z = 23u;
+    cfg.E = 160u;
+    cfg.B = 16u;
+    cfg.R = 4u;
+    cfg.M = 1u;
+    cfg.P = 3u;
+    cfg.L = 0u;
+    cfg.r = 0u;
+    cfg.scoring = 0u;
+    for (uint8_t i = 0u; i < 32u; ++i) {
+        cfg.source_sha[i] = static_cast<uint8_t>(0x50u + i);
+    }
+
+    // Windows [3,15), [9,21), [15,23) -> core offsets [0,12), [6,18), [12,20)
+    auto make_win_row = [](uint32_t p, uint32_t start_j, uint32_t end_j) -> PassRowSpec {
+        PassRowSpec row;
+        row.p          = p;
+        row.entry      = (p == 0u) ? 0u : 3u;
+        row.mask_words = mask_for_range(20u, start_j, end_j);
+        row.budgets.assign(20u, 0u);
+        for (uint32_t j = start_j; j < end_j; ++j) {
+            row.budgets[j] = 16u;
+        }
+        return row;
+    };
+
+    PlanSpec plan;
+    plan.plan_index = 0u;
+    plan.T          = 3u;
+    plan.mode       = static_cast<uint32_t>(kv3::LoopPlanMode::WAVEFRONT_OVERLAP);
+    plan.policy     = static_cast<uint32_t>(kv3::RepulsionPolicy::HARD);
+    plan.beta       = 0.0f;
+    plan.rows = {
+        make_win_row(0u, 0u, 12u),
+        make_win_row(1u, 6u, 18u),
+        make_win_row(2u, 12u, 20u),
+    };
+    cfg.plans     = { plan };
+    cfg.mixer_ids = { -1 };
+
+    const auto wire = build_wire_image(cfg);
+    const auto b    = kv3::parse_kloop_v3(wire);
+
+    CHECK(b.plans[0].total_core_visits == 32u);
+    CHECK(b.plans[0].active_slots.size() == 40u);
+    CHECK(b.logical_count == 40u);
+
+    // L9 -> {9, 28}
+    CHECK(b.plans[0].active_passes[9] == std::vector<uint32_t>({ 0u, 1u }));
+    CHECK(b.plans[0].slot_for(0u, 9u, 28u) == 9);
+    CHECK(b.plans[0].slot_for(1u, 9u, 28u) == 28);
+    CHECK(b.plans[0].slot_for(2u, 9u, 28u) == -1);
+
+    // L15 -> {15, 34}
+    CHECK(b.plans[0].active_passes[15] == std::vector<uint32_t>({ 1u, 2u }));
+    CHECK(b.plans[0].slot_for(0u, 15u, 28u) == -1);
+    CHECK(b.plans[0].slot_for(1u, 15u, 28u) == 15);
+    CHECK(b.plans[0].slot_for(2u, 15u, 28u) == 34);
+
+    // L21 -> {21}
+    CHECK(b.plans[0].active_passes[21] == std::vector<uint32_t>({ 2u }));
+    CHECK(b.plans[0].slot_for(0u, 21u, 28u) == -1);
+    CHECK(b.plans[0].slot_for(1u, 21u, 28u) == -1);
+    CHECK(b.plans[0].slot_for(2u, 21u, 28u) == 21);
+}
+
+void test_interleaved_visit_gap_and_expert_partitioned_soft() {
+    // 1. Interleaved complementary with visit gap {0, 2} on L1
+    {
+        WireBuilderConfig cfg = make_golden_config();
+        cfg.flags |= kv3::KLOOP_V3_FLAG_HAS_SKIP_BRIDGE;
+        cfg.N = 5u;
+        cfg.A = 1u;
+        cfg.Z = 4u; // C=3
+        cfg.P = 3u;
+        cfg.E = 8u;
+        cfg.B = 2u;
+
+        PlanSpec plan;
+        plan.plan_index = 0u;
+        plan.T          = 3u;
+        plan.mode       = static_cast<uint32_t>(kv3::LoopPlanMode::INTERLEAVED_COMPLEMENTARY);
+        plan.policy     = static_cast<uint32_t>(kv3::RepulsionPolicy::HARD);
+        plan.beta       = 0.0f;
+        // p=0: {L1, L2} (mask=0b011); p=1: {L2, L3} (mask=0b110); p=2: {L1, L3} (mask=0b101)
+        // L1 visits at {0, 2} with gap at p=1!
+        plan.rows = {
+            PassRowSpec{ 0u, 0u, { 0x3u }, { 2u, 2u, 0u } },
+            PassRowSpec{ 1u, 2u, { 0x6u }, { 0u, 2u, 2u } },
+            PassRowSpec{ 2u, 2u, { 0x5u }, { 2u, 0u, 2u } },
+        };
+        cfg.plans = { plan };
+
+        const auto wire = build_wire_image(cfg);
+        const auto b    = kv3::parse_kloop_v3(wire);
+        CHECK(b.logical_count == 8u); // N=5 + 3*(2-1) = 8
+        CHECK(b.plans[0].slot_for(0u, 1u, 5u) == 1);
+        CHECK(b.plans[0].slot_for(1u, 1u, 5u) == -1);
+        CHECK(b.plans[0].slot_for(2u, 1u, 5u) == 5);
+    }
+
+    // 2. Expert partitioned (mode 2) with legacy_soft (policy 2, beta=2.5) + bias-only router (r=0)
+    {
+        WireBuilderConfig cfg = make_golden_config();
+        cfg.flags |= kv3::KLOOP_V3_FLAG_HAS_ROUTER_BIAS;
+        cfg.L = 2u;
+        cfg.r = 0u;
+        cfg.P = 3u;
+        cfg.B = 2u;
+        cfg.E = 4u;
+        cfg.plans = { make_uniform_expert_plan(0u, 2u, 3u, 1u, 2u, 2u, 2.5f) }; // sum_k = 3 >= B=2
+        cfg.router_ids = { 1, 2 };
+
+        const auto wire = build_wire_image(cfg);
+        const auto b    = kv3::parse_kloop_v3(wire);
+        CHECK(b.plans[0].mode == kv3::LoopPlanMode::EXPERT_PARTITIONED);
+        CHECK(b.plans[0].policy == kv3::RepulsionPolicy::LEGACY_SOFT);
+        CHECK(b.plans[0].beta == 2.5f);
+        CHECK(b.router.present);
+        CHECK(!b.router.has_lora);
+        CHECK(b.router.moe_layer_ids == std::vector<int32_t>({ 1, 2 }));
+    }
+
+    // 3. Auto scoring=2 (halt_head) with compact geometry (B=16, T=(2,4,8), k=(8,4,2))
+    {
+        WireBuilderConfig cfg = make_golden_config();
+        cfg.flags |= kv3::KLOOP_V3_FLAG_HAS_HALTING_HEAD;
+        cfg.E = 16u;
+        cfg.B = 16u;
+        cfg.P = 8u;
+        cfg.scoring        = 2u;
+        cfg.probe_cap      = 64u;
+        cfg.easy_threshold = 0.25f;
+        cfg.hard_threshold = 0.75f;
+        cfg.plans = {
+            make_uniform_expert_plan(0u, 2u, 2u, 8u),
+            make_uniform_expert_plan(1u, 2u, 4u, 4u),
+            make_uniform_expert_plan(2u, 2u, 8u, 2u),
+        };
+        const auto wire = build_wire_image(cfg);
+        const auto b    = kv3::parse_kloop_v3(wire);
+        CHECK(b.header.scoring == 2u);
+        CHECK(b.halting_head.present);
+        CHECK(b.logical_count == 18u); // N=4 + 2*(8-1) = 18
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. Comprehensive Rejection Tests
+// ----------------------------------------------------------------------------
+void test_corruption_truncation_and_trailing_bytes() {
+    const auto golden = build_wire_image(make_golden_config());
+
+    // Flipped header bit (offset 8 flags, offset 52 halt, offset 128 sha, offset 160 src_sha)
+    for (size_t off : { size_t(8), size_t(52), size_t(128), size_t(160) }) {
+        auto bad = golden;
+        bad[off] ^= 0x01u;
+        CHECK_THROWS(kv3::parse_kloop_v3(bad), "file_sha256");
+    }
+
+    // Flipped payload bit (plan header, pass row, mixer tensor)
+    for (size_t off : { size_t(192), size_t(230), size_t(256), size_t(363) }) {
+        auto bad = golden;
+        bad[off] ^= 0x80u;
+        CHECK_THROWS(kv3::parse_kloop_v3(bad), "file_sha256");
+    }
+
+    // Truncated at every section boundary
+    for (size_t cut : { size_t(0), size_t(4), size_t(8), size_t(64), size_t(191),
+                        size_t(192), size_t(210), size_t(240), size_t(256), size_t(300), size_t(363) }) {
+        std::vector<uint8_t> trunc(golden.begin(), golden.begin() + static_cast<std::ptrdiff_t>(cut));
+        CHECK_THROWS(kv3::parse_kloop_v3(trunc), "");
+    }
+
+    // Appended trailing byte (raw & with recomputed checksum)
+    {
+        auto extra = golden;
+        extra.push_back(0x00u);
+        CHECK_THROWS(kv3::parse_kloop_v3(extra), "file_length");
+
+        recompute_v3_checksum(extra);
+        CHECK_THROWS(kv3::parse_kloop_v3(extra), "computed EOF");
+    }
+}
+
+void test_semantic_rejections_with_valid_checksums() {
+    // Helper: mutate golden bytes, recompute checksum, expect throw
+    auto mutate_and_reject = [](auto mutator, const char * expected_substr) {
+        auto buf = build_wire_image(make_golden_config());
+        mutator(buf);
+        recompute_v3_checksum(buf);
+        CHECK_THROWS(kv3::parse_kloop_v3(buf), expected_substr);
+    };
+
+    // Bad flags: missing bit 1, missing bit 5, unknown high bit 7, LoRA without bias
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 8u, 32u); }, "flags");
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 8u, 2u); }, "flags");
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 8u, 34u | 0x80u); }, "flags");
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 8u, 34u | kv3::KLOOP_V3_FLAG_HAS_ROUTER_LORA); }, "flags");
+
+    // Non-zero reserved words
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 56u, 1u); }, "reserved0");
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 60u, 1u); }, "reserved1");
+    mutate_and_reject([](auto & b) { patch_u64_le(b, 120u, 1u); }, "reserved2");
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 192u + 20u, 1u); }, "plan.reserved");
+
+    // Zero source digest
+    mutate_and_reject([](auto & b) { std::memset(b.data() + 160u, 0, 32u); }, "source_sha256");
+
+    // Bad halt_threshold, bad decay, negative-zero easy_threshold in fixed scoring
+    mutate_and_reject([](auto & b) { patch_f32_le(b, 52u, 1.5f); }, "halt_threshold");
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 48u, 3u); }, "decay");
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 100u, 0x80000000u); }, "easy_threshold");
+
+    // Bad beta: nonzero or -0.0f under policy=1 (hard)
+    mutate_and_reject([](auto & b) { patch_f32_le(b, 192u + 16u, 1.0f); }, "plan.beta");
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 192u + 16u, 0x80000000u); }, "plan.beta");
+
+    // Bad T (T=1 < 2, T=3 > P=2)
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 192u + 4u, 1u); }, "plan.T");
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 192u + 4u, 3u); }, "plan.T");
+
+    // Bad pass index sequence and bad entry codes
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 192u + 32u, 1u); }, "pass.p");
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 192u + 32u + 4u, 1u); }, "pass.entry");
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 192u + 32u + 16u + 4u, 0u); }, "pass.entry");
+
+    // Bad high unused mask tail bits (C=2, bit 2 is invalid)
+    mutate_and_reject([](auto & b) { patch_u32_le(b, 192u + 32u + 8u, 0x7u); }, "pass.mask");
+
+    // k/mask mismatch: set bit with k=0, clear bit with k=1
+    mutate_and_reject([](auto & b) { patch_u16_le(b, 192u + 32u + 12u, 0u); }, "pass.budget");
+    mutate_and_reject([](auto & b) {
+        patch_u32_le(b, 192u + 32u + 8u, 0x1u); // clear bit 1, leave k[1]=1
+    }, "pass.budget");
+
+    // NaN weight, out-of-range tanh_delta_scale, tanh_gate, pass_scales
+    mutate_and_reject([](auto & b) {
+        patch_f32_le(b, 256u + 8u, std::numeric_limits<float>::quiet_NaN());
+    }, "non-finite");
+    mutate_and_reject([](auto & b) { patch_f32_le(b, 256u + 4u, 1.01f); }, "tanh_delta_scale");
+    mutate_and_reject([](auto & b) { patch_f32_le(b, 256u + 4u, -1.01f); }, "tanh_delta_scale");
+    // tanh_gate starts at 256 + 4*(2 + 4 + 4 + 8 + 4) = 256 + 88 = 344
+    mutate_and_reject([](auto & b) { patch_f32_le(b, 344u, -1.5f); }, "tanh_gate");
+    // pass_scales starts at 256 + 4*(2 + 4 + 4 + 8 + 4 + 4) = 256 + 104 = 360
+    mutate_and_reject([](auto & b) { patch_f32_le(b, 360u, -0.01f); }, "pass_scales");
+    mutate_and_reject([](auto & b) { patch_f32_le(b, 360u, 2.01f); }, "pass_scales");
+
+    // Entry mixer ID != -1
+    mutate_and_reject([](auto & b) { patch_i32_le(b, 256u, 1); }, "mixer.layer_id");
+
+    // Duplicate mixer IDs
+    {
+        auto cfg = make_golden_config();
+        cfg.M = 3u;
+        cfg.mixer_ids = { -1, 1, 1 };
+        auto buf = build_wire_image(cfg);
+        CHECK_THROWS(kv3::parse_kloop_v3(buf), "mixer.layer_id");
+    }
+
+    // Duplicate router MoE IDs
+    {
+        auto cfg = make_golden_config();
+        cfg.flags |= kv3::KLOOP_V3_FLAG_HAS_ROUTER_BIAS;
+        cfg.L = 2u;
+        cfg.router_ids = { 1, 1 };
+        auto buf = build_wire_image(cfg);
+        CHECK_THROWS(kv3::parse_kloop_v3(buf), "router.moe_layer_id");
+    }
+
+    // Non-zero pass row tail pad byte (C=3 -> raw=18 -> stride=20 -> pad bytes at 18,19)
+    {
+        auto cfg = make_golden_config();
+        cfg.N = 5u;
+        cfg.A = 1u;
+        cfg.Z = 4u; // C=3
+        cfg.plans = { make_uniform_expert_plan(0u, 3u, 2u, 1u) };
+        auto buf = build_wire_image(cfg);
+        // Row 0 starts at 192+32=224, tail pad at 224+18=242
+        buf[242u] = 0x55u;
+        recompute_v3_checksum(buf);
+        CHECK_THROWS(kv3::parse_kloop_v3(buf), "pass.pad");
+    }
+
+    // Non-zero 64-byte alignment pad between plans and weight_offset
+    {
+        auto cfg = make_golden_config();
+        cfg.N = 5u;
+        cfg.A = 1u;
+        cfg.Z = 4u; // C=3, stride=20, plans=32+40=72, plans_end=264, weight_offset=320
+        cfg.plans = { make_uniform_expert_plan(0u, 3u, 2u, 1u) };
+        auto buf = build_wire_image(cfg);
+        buf[270u] = 0x01u;
+        recompute_v3_checksum(buf);
+        CHECK_THROWS(kv3::parse_kloop_v3(buf), "plans.pad");
+    }
+
+    // Uncovered core layer in mode 4 (interleaved_complementary)
+    {
+        auto cfg = make_golden_config();
+        cfg.flags |= kv3::KLOOP_V3_FLAG_HAS_SKIP_BRIDGE;
+        cfg.N = 5u;
+        cfg.A = 1u;
+        cfg.Z = 4u; // C=3
+        PlanSpec plan;
+        plan.plan_index = 0u;
+        plan.T          = 2u;
+        plan.mode       = 4u;
+        plan.policy     = 0u;
+        plan.beta       = 0.0f;
+        // Layer core j=2 (L3) never covered!
+        plan.rows = {
+            PassRowSpec{ 0u, 0u, { 0x1u }, { 2u, 0u, 0u } },
+            PassRowSpec{ 1u, 2u, { 0x2u }, { 0u, 2u, 0u } },
+        };
+        cfg.plans = { plan };
+        auto buf = build_wire_image(cfg);
+        CHECK_THROWS(kv3::parse_kloop_v3(buf), "uncovered");
+    }
+
+    // Incompatible bridge presence: bridge set on mode 1, missing on mode 3, set on mode 5
+    {
+        auto cfg = make_golden_config();
+        cfg.flags |= kv3::KLOOP_V3_FLAG_HAS_SKIP_BRIDGE;
+        auto buf = build_wire_image(cfg);
+        CHECK_THROWS(kv3::parse_kloop_v3(buf), "incompatible HAS_SKIP_BRIDGE");
+    }
+    {
+        auto cfg = make_golden_config();
+        // mode 3 without HAS_SKIP_BRIDGE
+        PlanSpec plan;
+        plan.plan_index = 0u;
+        plan.T          = 2u;
+        plan.mode       = 3u;
+        plan.policy     = 0u;
+        plan.rows = {
+            PassRowSpec{ 0u, 0u, { 0x1u }, { 2u, 0u } },
+            PassRowSpec{ 1u, 2u, { 0x2u }, { 0u, 2u } },
+        };
+        cfg.plans = { plan };
+        auto buf = build_wire_image(cfg);
+        CHECK_THROWS(kv3::parse_kloop_v3(buf), "requires HAS_SKIP_BRIDGE");
+    }
+
+    // Mode 2 hard capacity overflow (cumulative k > E)
+    {
+        auto cfg = make_golden_config();
+        cfg.P = 4u;
+        cfg.B = 2u;
+        cfg.E = 3u; // sum_k = 4*1 = 4 > E=3!
+        cfg.plans = { make_uniform_expert_plan(0u, 2u, 4u, 1u, 2u, 1u, 0.0f) };
+        auto buf = build_wire_image(cfg);
+        CHECK_THROWS(kv3::parse_kloop_v3(buf), "hard_capacity");
+    }
+
+    // Mode 5 non-contiguous window rejection
+    {
+        auto cfg = make_golden_config();
+        cfg.N = 5u;
+        cfg.A = 1u;
+        cfg.Z = 4u; // C=3
+        PlanSpec plan;
+        plan.plan_index = 0u;
+        plan.T          = 2u;
+        plan.mode       = 5u;
+        plan.policy     = 0u;
+        // p=0 has bits 0 and 2 (gap at bit 1)
+        plan.rows = {
+            PassRowSpec{ 0u, 0u, { 0x5u }, { 2u, 0u, 2u } },
+            PassRowSpec{ 1u, 3u, { 0x6u }, { 0u, 2u, 2u } },
+        };
+        cfg.plans = { plan };
+        auto buf = build_wire_image(cfg);
+        CHECK_THROWS(kv3::parse_kloop_v3(buf), "contiguous");
+    }
+
+    // Scoring=2 (halt_head) without HAS_HALTING_HEAD
+    {
+        auto cfg = make_golden_config();
+        cfg.E = 16u;
+        cfg.B = 16u;
+        cfg.P = 8u;
+        cfg.scoring        = 2u;
+        cfg.probe_cap      = 32u;
+        cfg.easy_threshold = 0.3f;
+        cfg.hard_threshold = 0.7f;
+        cfg.plans = {
+            make_uniform_expert_plan(0u, 2u, 2u, 8u),
+            make_uniform_expert_plan(1u, 2u, 4u, 4u),
+            make_uniform_expert_plan(2u, 2u, 8u, 2u),
+        };
+        auto buf = build_wire_image(cfg);
+        CHECK_THROWS(kv3::parse_kloop_v3(buf), "HAS_HALTING_HEAD");
+    }
+
+    // Overflow logical_count > 512 (N=100, A=10, Z=90 -> C=80, T=8 -> 100 + 80*7 = 660 > 512)
+    {
+        auto cfg = make_golden_config();
+        cfg.D = 4u;
+        cfg.N = 100u;
+        cfg.A = 10u;
+        cfg.Z = 90u; // C=80
+        cfg.E = 16u;
+        cfg.B = 8u;
+        cfg.P = 8u;
+        cfg.plans = { make_uniform_expert_plan(0u, 80u, 8u, 1u) };
+        auto buf = build_wire_image(cfg);
+        CHECK_THROWS(kv3::parse_kloop_v3(buf), "logical_count");
+    }
+}
+
+void test_model_compat_pass_spec_and_env_conflicts() {
+    const auto b = kv3::parse_kloop_v3(build_wire_image(make_golden_config()));
+
+    kv3::ModelCompatibility good;
+    good.n_layer              = 4u;
+    good.n_embd               = 4u;
+    good.n_expert             = 4u;
+    good.n_expert_used        = 2u;
+    good.n_layer_dense_lead   = 1u;
+    good.n_expert_groups      = 1u;
+    good.is_sigmoid_gating    = true;
+    good.expert_weights_norm  = true;
+    good.expert_weights_scale = 1.0f;
+    good.is_full_gqa          = true;
+    kv3::validate_against_model(b, good);
+
+    { auto m = good; m.n_layer = 5u; CHECK_THROWS(kv3::validate_against_model(b, m), "model.N"); }
+    { auto m = good; m.n_embd = 8u; CHECK_THROWS(kv3::validate_against_model(b, m), "model.D"); }
+    { auto m = good; m.n_expert = 8u; CHECK_THROWS(kv3::validate_against_model(b, m), "model.E"); }
+    { auto m = good; m.n_expert_used = 1u; CHECK_THROWS(kv3::validate_against_model(b, m), "model.B"); }
+    { auto m = good; m.n_layer_dense_lead = 2u; CHECK_THROWS(kv3::validate_against_model(b, m), "dense_lead"); }
+    { auto m = good; m.is_full_gqa = false; CHECK_THROWS(kv3::validate_against_model(b, m), "full GQA"); }
+    { auto m = good; m.is_sigmoid_gating = false; CHECK_THROWS(kv3::validate_against_model(b, m), "sigmoid"); }
+    { auto m = good; m.n_expert_groups = 2u; CHECK_THROWS(kv3::validate_against_model(b, m), "n_expert_groups"); }
+    { auto m = good; m.expert_weights_norm = false; CHECK_THROWS(kv3::validate_against_model(b, m), "normalized"); }
+    { auto m = good; m.expert_weights_scale = 0.0f; CHECK_THROWS(kv3::validate_against_model(b, m), "positive"); }
+
+    // Pass spec validation
+    {
+        const auto s0 = kv3::parse_pass_spec(nullptr, 1u, 0u);
+        CHECK(s0.kind == kv3::PassSpecKind::FIXED && s0.plan_index == 0u);
+        const auto s1 = kv3::parse_pass_spec("fixed", 1u, 0u);
+        CHECK(s1.kind == kv3::PassSpecKind::FIXED && s1.plan_index == 0u);
+        const auto s2 = kv3::parse_pass_spec("tier=0", 1u, 0u);
+        CHECK(s2.kind == kv3::PassSpecKind::TIER && s2.plan_index == 0u);
+        const auto s3 = kv3::parse_pass_spec(nullptr, 3u, 1u);
+        CHECK(s3.kind == kv3::PassSpecKind::AUTO);
+        const auto s4 = kv3::parse_pass_spec("auto", 3u, 1u);
+        CHECK(s4.kind == kv3::PassSpecKind::AUTO);
+        const auto s5 = kv3::parse_pass_spec("tier=2", 3u, 1u);
+        CHECK(s5.kind == kv3::PassSpecKind::TIER && s5.plan_index == 2u);
+
+        CHECK_THROWS(kv3::parse_pass_spec("auto", 1u, 0u), "auto");
+        CHECK_THROWS(kv3::parse_pass_spec("fixed", 3u, 1u), "fixed");
+        CHECK_THROWS(kv3::parse_pass_spec("tier=1", 1u, 0u), "out of range");
+        CHECK_THROWS(kv3::parse_pass_spec("tier=3", 3u, 1u), "out of range");
+        CHECK_THROWS(kv3::parse_pass_spec("tier=0\n", 1u, 0u), "control");
+        CHECK_THROWS(kv3::parse_pass_spec("bogus", 1u, 0u), "expected");
+    }
+
+    // Conflicting env & TLS overrides
+    {
+        kv3::EnvOverrides clean;
+        kv3::reject_conflicting_v3_env(clean);
+
+        { auto e = clean; e.has_layer_k_schedule = true; CHECK_THROWS(kv3::reject_conflicting_v3_env(e), "MINICPM5_LAYER_K_SCHEDULE"); }
+        { auto e = clean; e.has_loop_passes      = true; CHECK_THROWS(kv3::reject_conflicting_v3_env(e), "MINICPM5_LOOP_PASSES"); }
+        { auto e = clean; e.has_repulsion_beta   = true; CHECK_THROWS(kv3::reject_conflicting_v3_env(e), "MINICPM5_LOOP_REPULSION_BETA"); }
+        { auto e = clean; e.has_loop_cd_omega    = true; CHECK_THROWS(kv3::reject_conflicting_v3_env(e), "MINICPM5_LOOP_CD_OMEGA"); }
+        { auto e = clean; e.has_router_deltas    = true; CHECK_THROWS(kv3::reject_conflicting_v3_env(e), "MINICPM5_LOOP_ROUTER_DELTAS"); }
+        { auto e = clean; e.has_early_exit       = true; CHECK_THROWS(kv3::reject_conflicting_v3_env(e), "MINICPM5_LOOP_EARLY_EXIT"); }
+        { auto e = clean; e.has_halt_thresh      = true; CHECK_THROWS(kv3::reject_conflicting_v3_env(e), "MINICPM5_LOOP_HALT_THRESH"); }
+        { auto e = clean; e.tls_passes_override  = 2;    CHECK_THROWS(kv3::reject_conflicting_v3_env(e), "TLS"); }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. Legacy Format Detection & Isolation
+// ----------------------------------------------------------------------------
+void test_legacy_format_boundary() {
+    uint32_t ver = 0u;
+
+    const uint8_t kloop4[8] = { 'K', 'L', 'O', 'O', 'P', '4', 0, 0 };
+    CHECK(kv3::detect_kloop_format(kloop4, sizeof(kloop4), &ver) == kv3::KloopFormat::LEGACY_V4);
+    CHECK(ver == 4u);
+
+    const uint8_t klop_v1[8] = { 'K', 'L', 'O', 'P', 1, 0, 0, 0 };
+    CHECK(kv3::detect_kloop_format(klop_v1, sizeof(klop_v1), &ver) == kv3::KloopFormat::KLOP_V1);
+    CHECK(ver == 1u);
+
+    const uint8_t klop_v2[8] = { 'K', 'L', 'O', 'P', 2, 0, 0, 0 };
+    CHECK(kv3::detect_kloop_format(klop_v2, sizeof(klop_v2), &ver) == kv3::KloopFormat::KLOP_V2);
+    CHECK(ver == 2u);
+
+    const uint8_t klop_v3[8] = { 'K', 'L', 'O', 'P', 3, 0, 0, 0 };
+    CHECK(kv3::detect_kloop_format(klop_v3, sizeof(klop_v3), &ver) == kv3::KloopFormat::KLOP_V3);
+    CHECK(ver == 3u);
+
+    const uint8_t klop_v9[8] = { 'K', 'L', 'O', 'P', 9, 0, 0, 0 };
+    CHECK(kv3::detect_kloop_format(klop_v9, sizeof(klop_v9), &ver) == kv3::KloopFormat::KLOP_OTHER);
+    CHECK(ver == 9u);
+
+    const uint8_t bogus[8] = { 'N', 'O', 'P', 'E', 0, 0, 0, 0 };
+    CHECK(kv3::detect_kloop_format(bogus, sizeof(bogus), &ver) == kv3::KloopFormat::UNKNOWN);
+    CHECK(kv3::detect_kloop_format(klop_v3, 4u, &ver) == kv3::KloopFormat::UNKNOWN);
+
+    // Passing legacy v2 bytes (even padded to 192 bytes) to parse_kloop_v3 must reject cleanly
+    std::vector<uint8_t> v2_pad(192u, 0u);
+    std::memcpy(v2_pad.data(), klop_v2, sizeof(klop_v2));
+    CHECK_THROWS(kv3::parse_kloop_v3(v2_pad), "version");
+
+    std::vector<uint8_t> leg_pad(192u, 0u);
+    std::memcpy(leg_pad.data(), kloop4, sizeof(kloop4));
+    CHECK_THROWS(kv3::parse_kloop_v3(leg_pad), "magic");
+}
+
+// ----------------------------------------------------------------------------
+// 5. Targeted Audit Regression Tests (P1-1, P1-2, P2-3, P2-4, P2-5)
+// ----------------------------------------------------------------------------
+void test_p1_1_truncated_adapter_probe_fail_closed() {
+    const auto golden = build_wire_image(make_golden_config());
+    ScopedTempDir tmp;
+
+    // 0-byte, 4-byte, and 7-byte truncated prefixes of golden v3 MUST be rejected immediately
+    // by probe_kloop_adapter_file BEFORE any MINICPM5_LOOP_PASSES=1 branch can skip them.
+    for (size_t cut : { size_t(0), size_t(4), size_t(7) }) {
+        const auto p = tmp.write_exclusive(
+            "trunc_" + std::to_string(cut) + ".kloop", golden.data(), cut);
+        CHECK_THROWS(kv3::probe_kloop_adapter_file(p.string()), "truncated");
+    }
+
+    // Unrecognized magic, unsupported KLOP version (v9), and missing file must also fail closed
+    {
+        const uint8_t bogus[8] = { 'N', 'O', 'P', 'E', 1, 0, 0, 0 };
+        const auto p = tmp.write_exclusive("bogus.kloop", bogus, sizeof(bogus));
+        CHECK_THROWS(kv3::probe_kloop_adapter_file(p.string()), "unrecognized");
+    }
+    {
+        const uint8_t v9[8] = { 'K', 'L', 'O', 'P', 9, 0, 0, 0 };
+        const auto p = tmp.write_exclusive("v9.kloop", v9, sizeof(v9));
+        CHECK_THROWS(kv3::probe_kloop_adapter_file(p.string()), "unsupported KLOP version");
+    }
+    CHECK_THROWS(kv3::probe_kloop_adapter_file((tmp.path() / "does_not_exist.kloop").string()), "cannot open");
+
+    // 8-byte prefix of golden v3 identifies KLOP_V3 -> dispatches to v3 where both
+    // MINICPM5_LOOP_PASSES=1 and truncated header fail closed (never falls back to stock).
+    {
+        const auto p8 = tmp.write_exclusive("trunc_8.kloop", golden.data(), 8u);
+        CHECK(kv3::probe_kloop_adapter_file(p8.string()) == kv3::KloopFormat::KLOP_V3);
+        kv3::EnvOverrides passes1;
+        passes1.has_loop_passes = true;
+        CHECK_THROWS(kv3::reject_conflicting_v3_env(passes1), "MINICPM5_LOOP_PASSES");
+        CHECK_THROWS(kv3::parse_kloop_v3(kv3::read_file_snapshot(p8.string())), "shorter than 192");
+    }
+
+    // Valid legacy KLOOP4, KLOP v1, KLOP v2 headers pass the format probe cleanly
+    {
+        const uint8_t k4[8] = { 'K', 'L', 'O', 'O', 'P', '4', 0, 0 };
+        const uint8_t v1[8] = { 'K', 'L', 'O', 'P', 1, 0, 0, 0 };
+        const uint8_t v2[8] = { 'K', 'L', 'O', 'P', 2, 0, 0, 0 };
+        CHECK(kv3::probe_kloop_adapter_header(k4, sizeof(k4), "k4") == kv3::KloopFormat::LEGACY_V4);
+        CHECK(kv3::probe_kloop_adapter_header(v1, sizeof(v1), "v1") == kv3::KloopFormat::KLOP_V1);
+        CHECK(kv3::probe_kloop_adapter_header(v2, sizeof(v2), "v2") == kv3::KloopFormat::KLOP_V2);
+    }
+}
+
+void test_p1_2_kv_override_rejection() {
+    // Benign unrelated overrides are allowed
+    kv3::reject_conflicting_v3_kv_overrides({});
+    kv3::reject_conflicting_v3_kv_overrides({ "general.name", "minicpm5_moe.context_length" });
+
+    // Explicit --override-kv on expert_used_count, nextn_predict_layers,
+    // attention.head_count_kv, and ALL admission-affecting architecture keys MUST fail
+    const std::vector<std::string> forbidden_keys = {
+        "general.architecture",
+        "minicpm5_moe.block_count",
+        "minicpm5_moe.nextn_predict_layers",
+        "minicpm5_moe.embedding_length",
+        "minicpm5_moe.embedding_length_out",
+        "minicpm5_moe.leading_dense_block_count",
+        "minicpm5_moe.feed_forward_length",
+        "minicpm5_moe.expert_feed_forward_length",
+        "minicpm5_moe.expert_shared_feed_forward_length",
+        "minicpm5_moe.expert_count",
+        "minicpm5_moe.expert_used_count",
+        "minicpm5_moe.expert_shared_count",
+        "minicpm5_moe.expert_group_count",
+        "minicpm5_moe.expert_group_used_count",
+        "minicpm5_moe.expert_weights_scale",
+        "minicpm5_moe.expert_weights_norm",
+        "minicpm5_moe.expert_gating_func",
+        "minicpm5_moe.attention.head_count",
+        "minicpm5_moe.attention.head_count_kv",
+        "minicpm5_moe.attention.key_length",
+        "minicpm5_moe.attention.value_length",
+        "minicpm5_moe.attention.key_length_swa",
+        "minicpm5_moe.attention.value_length_swa",
+        "minicpm5_moe.attention.layer_norm_rms_epsilon",
+        "minicpm5_moe.attention.causal",
+        "minicpm5_moe.attention.sliding_window",
+        "minicpm5_moe.attention.sliding_window_pattern",
+        "minicpm5_moe.attention.rope_pattern",
+        "minicpm5_moe.attention.kv_source_layers",
+        "minicpm5_moe.attention.kv_source_map",
+        "minicpm5_moe.attention.shared_kv_layers",
+        "minicpm5_moe.attention.recurrent_layers",
+        "minicpm5_moe.rope.dimension_count",
+        "minicpm5_moe.rope.dimension_count_swa",
+        "minicpm5_moe.rope.dimension_sections",
+        "minicpm5_moe.rope.section_order",
+        "minicpm5_moe.rope.freq_base",
+        "minicpm5_moe.rope.freq_base_swa",
+        "minicpm5_moe.rope.scale_linear",
+        "minicpm5_moe.rope.scaling.type",
+        "minicpm5_moe.rope.scaling.factor",
+        "minicpm5_moe.rope.scaling.alpha",
+        "minicpm5_moe.rope.scaling.attn_factor",
+        "minicpm5_moe.rope.scaling.original_context_length",
+        "minicpm5_moe.rope.scaling.finetuned",
+        "minicpm5_moe.rope.scaling.yarn_log_multiplier",
+        "minicpm5_moe.rope.scaling.yarn_ext_factor",
+        "minicpm5_moe.rope.scaling.yarn_attn_factor",
+        "minicpm5_moe.rope.scaling.yarn_beta_fast",
+        "minicpm5_moe.rope.scaling.yarn_beta_slow",
+    };
+    for (const std::string & key : forbidden_keys) {
+        CHECK_THROWS(kv3::reject_conflicting_v3_kv_overrides({ "general.name", key }), "kv_override");
+    }
+}
+
+void test_p2_3_slot_lookup_internal_stride() {
+    const kv3::KloopV3Bundle b = kv3::parse_kloop_v3(build_wire_image(make_golden_config()));
+    const auto & plan = b.plans[0];
+
+    CHECK(plan.n_phys == 4u);
+    CHECK(plan.slot_for(0u, 1u) == 1);
+    CHECK(plan.slot_for(1u, 1u) == 4);
+    CHECK(plan.slot_for(1u, 1u, 4u) == 4);
+
+    // Mismatched external stride (exact reproducer: stride 5 on N=4 golden bundle) MUST return -1
+    CHECK(plan.slot_for(1u, 1u, 5u) == -1);
+    CHECK(plan.slot_for(1u, 1u, 3u) == -1);
+    CHECK(plan.slot_for(1u, 1u, 0u) == -1);
+
+    // Out-of-bounds pass / layer and preamble/coda lookups return -1
+    CHECK(plan.slot_for(1u, 4u) == -1);
+    CHECK(plan.slot_for(2u, 1u) == -1);
+    CHECK(plan.slot_for(0u, 0u) == -1);
+    CHECK(plan.slot_for(0u, 3u) == -1);
+}
+
+void test_p2_4_noncanonical_headless_halt_threshold() {
+    // Exact reproducer: mutate golden offset 52 (HAS_HALTING_HEAD clear) to 0.75f and recompute SHA-256
+    for (float bad_thresh : { 0.75f, 0.0f, 1.0f, 0.500001f, -0.0f }) {
+        auto buf = build_wire_image(make_golden_config());
+        patch_f32_le(buf, 52u, bad_thresh);
+        recompute_v3_checksum(buf);
+        CHECK_THROWS(kv3::parse_kloop_v3(buf), "canonical 0.5");
+    }
+
+    // With HAS_HALTING_HEAD set, valid thresholds in [0, 1] such as 0.75f ARE accepted
+    {
+        auto cfg = make_golden_config();
+        cfg.flags |= kv3::KLOOP_V3_FLAG_HAS_HALTING_HEAD;
+        cfg.halt_threshold = 0.75f;
+        const auto wire = build_wire_image(cfg);
+        const auto b    = kv3::parse_kloop_v3(wire);
+        CHECK(b.halting_head.present);
+        CHECK(b.header.halt_threshold == 0.75f);
+
+        auto bad = wire;
+        patch_f32_le(bad, 52u, 1.01f);
+        recompute_v3_checksum(bad);
+        CHECK_THROWS(kv3::parse_kloop_v3(bad), "halt_threshold");
+    }
+}
+
+void test_p2_5_shared_sha256_parity() {
+    // Verify kyanite::sha256 shared header matches FIPS 180-4 test vectors and kv3 wrapper
+    const auto empty_shared = kyanite::sha256::sha256_hex(kyanite::sha256::sha256_bytes(nullptr, 0u));
+    const auto empty_kv3    = kv3::sha256_hex(kv3::sha256_bytes(nullptr, 0u));
+    CHECK(empty_shared == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(empty_shared == empty_kv3);
+
+    const uint8_t abc[3] = { 'a', 'b', 'c' };
+    const auto abc_shared = kyanite::sha256::sha256_hex(kyanite::sha256::sha256_bytes(abc, 3u));
+    const auto abc_kv3    = kv3::sha256_hex(kv3::sha256_bytes(abc, 3u));
+    CHECK(abc_shared == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(abc_shared == abc_kv3);
+}
+
+void test_p2_6_scoped_temp_exclusive_and_cleanup() {
+    const std::vector<uint8_t> payload = { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u };
+
+    // 1. Exclusive creation forbids overwriting an existing filename in the same temp dir
+    std::filesystem::path dir_path;
+    {
+        ScopedTempDir tmp;
+        dir_path = tmp.path();
+        (void) tmp.write_exclusive("dup.kloop", payload.data(), payload.size());
+        CHECK_THROWS(tmp.write_exclusive("dup.kloop", payload.data(), payload.size()), "exclusive");
+    }
+    CHECK(!std::filesystem::exists(dir_path));
+
+    // 2. Partial writes + EINTR retry complete writing all bytes and close cleanly
+    {
+        std::vector<uint8_t> sink;
+        int  calls    = 0;
+        bool closed   = false;
+        bool unlinked = false;
+        write_all_and_close_checked(
+            payload.data(), payload.size(), "partial_ok.kloop",
+            [&](const uint8_t * ptr, size_t rem, int & err) -> std::ptrdiff_t {
+                ++calls;
+                if (calls == 2) {
+                    err = EINTR;
+                    return -1;
+                }
+                const size_t take = rem > 3u ? 3u : rem;
+                sink.insert(sink.end(), ptr, ptr + take);
+                return static_cast<std::ptrdiff_t>(take);
+            },
+            [&]() -> int { closed = true; return 0; },
+            [&]() { unlinked = true; });
+        CHECK(sink == payload);
+        CHECK(closed);
+        CHECK(!unlinked);
+    }
+
+    // 3. Mid-write error closes and unlinks the partial file
+    {
+        int  calls    = 0;
+        bool closed   = false;
+        bool unlinked = false;
+        CHECK_THROWS(
+            write_all_and_close_checked(
+                payload.data(), payload.size(), "mid_write_fail.kloop",
+                [&](const uint8_t *, size_t rem, int & err) -> std::ptrdiff_t {
+                    ++calls;
+                    if (calls == 1) {
+                        return static_cast<std::ptrdiff_t>(rem > 4u ? 4u : rem);
+                    }
+                    err = EIO;
+                    return -1;
+                },
+                [&]() -> int { closed = true; return 0; },
+                [&]() { unlinked = true; }),
+            "write failed");
+        CHECK(closed);
+        CHECK(unlinked);
+    }
+
+    // 4. Close error unlinks the file
+    {
+        bool unlinked = false;
+        CHECK_THROWS(
+            write_all_and_close_checked(
+                payload.data(), payload.size(), "close_fail.kloop",
+                [](const uint8_t *, size_t rem, int &) -> std::ptrdiff_t {
+                    return static_cast<std::ptrdiff_t>(rem);
+                },
+                []() -> int { return -1; },
+                [&]() { unlinked = true; }),
+            "close failed");
+        CHECK(unlinked);
+    }
+}
+
+void test_p1_2_pre_arch_selection_guard() {
+    const auto golden = build_wire_image(make_golden_config());
+    const uint8_t legacy_v2[8] = { 'K', 'L', 'O', 'P', 2, 0, 0, 0 };
+
+    ScopedTempDir tmp;
+    const auto v3_path = tmp.write_exclusive("golden_v3.kloop", golden.data(), golden.size()).string();
+    const auto v2_path = tmp.write_exclusive("legacy_v2.kloop", legacy_v2, sizeof(legacy_v2)).string();
+
+    // 1. Stock (no loop env vars): general.architecture override is untouched
+    kv3::guard_pre_arch_selection(nullptr, nullptr, nullptr, "llama", { "general.architecture" });
+    kv3::guard_pre_arch_selection("", "", "", "llama", { "general.architecture" });
+
+    // 2. Exact Pass #3 reproducer: MINICPM5_LOOP_ADAPTER + --override-kv general.architecture=llama
+    //    MUST fail BEFORE model-class selection!
+    CHECK_THROWS(
+        kv3::guard_pre_arch_selection(
+            v3_path.c_str(), nullptr, nullptr, "llama", { "general.architecture" }),
+        "general.architecture");
+
+    // 3. Reverse arch spoofing: llama GGUF overridden to minicpm5_moe with MINICPM5_LOOP_ADAPTER set
+    CHECK_THROWS(
+        kv3::guard_pre_arch_selection(
+            v3_path.c_str(), nullptr, nullptr, "minicpm5_moe", { "general.architecture" }),
+        "general.architecture");
+
+    // 4. LFM2_LOOP_ADAPTER alias pointing to a .kloop v3 file with general.architecture override or non-MiniCPM5
+    CHECK_THROWS(
+        kv3::guard_pre_arch_selection(
+            nullptr, v3_path.c_str(), nullptr, "llama", { "general.architecture" }),
+        "general.architecture");
+    CHECK_THROWS(
+        kv3::guard_pre_arch_selection(
+            nullptr, v3_path.c_str(), nullptr, "lfm2moe", {}),
+        "only supported on minicpm5_moe");
+
+    // 5. MINICPM5_LOOP_ADAPTER or MINICPM5_LOOP_PASS_SPEC on non-MiniCPM5 without override
+    CHECK_THROWS(
+        kv3::guard_pre_arch_selection(
+            v3_path.c_str(), nullptr, nullptr, "llama", {}),
+        "only supported on minicpm5_moe");
+    CHECK_THROWS(
+        kv3::guard_pre_arch_selection(
+            nullptr, nullptr, "fixed", "llama", {}),
+        "MINICPM5_LOOP_PASS_SPEC");
+
+    // 6. Valid minicpm5_moe with unrelated override (general.name) passes pre-selection guard
+    kv3::guard_pre_arch_selection(
+        v3_path.c_str(), nullptr, "fixed", "minicpm5_moe", { "general.name" });
+
+    // 7. Legacy LFM2_LOOP_ADAPTER pointing to v2 on lfm2moe remains 100% untouched
+    kv3::guard_pre_arch_selection(
+        nullptr, v2_path.c_str(), nullptr, "lfm2moe", { "general.name" });
+}
+
+} // namespace
+
+int main() {
+    test_golden_wire_vector();
+    test_canonical_3plan_expert_iso_and_exact_sizes();
+    test_canonical_layer_iso_strided_and_bridge();
+    test_canonical_wavefront_overlap();
+    test_interleaved_visit_gap_and_expert_partitioned_soft();
+    test_corruption_truncation_and_trailing_bytes();
+    test_semantic_rejections_with_valid_checksums();
+    test_model_compat_pass_spec_and_env_conflicts();
+    test_legacy_format_boundary();
+    test_p1_1_truncated_adapter_probe_fail_closed();
+    test_p1_2_kv_override_rejection();
+    test_p2_3_slot_lookup_internal_stride();
+    test_p2_4_noncanonical_headless_halt_threshold();
+    test_p2_5_shared_sha256_parity();
+    test_p2_6_scoped_temp_exclusive_and_cleanup();
+    test_p1_2_pre_arch_selection_guard();
+
+    if (g_tests_failed != 0) {
+        std::cerr << "FAILED: " << g_tests_failed << " / " << g_tests_run << " checks failed\n";
+        return 1;
+    }
+    std::cout << "ALL PASS: " << g_tests_run << " checks passed\n";
+    return 0;
+}
