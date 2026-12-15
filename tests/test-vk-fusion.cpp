@@ -502,6 +502,9 @@ void run_q4k_outlier_swiglu_test(
         ggml_tensor * vx   = ggml_new_tensor_2d(ctx_va.get(), GGML_TYPE_F32, k, 1);
         ggml_tensor * vpad = ggml_new_tensor_1d(ctx_va.get(), GGML_TYPE_F32, CANARY_FLOATS + m + CANARY_FLOATS);
         ggml_tensor * vd   = build_swiglu_subgraph(ctx_va.get(), SW_B1_GLU_GU, vwg, vwu, vx);
+        // Pin F32 activations on both Vulkan matmuls so DP4A/MMVQ devices exercise the FP32-B fused Q4_K path
+        GGML_ASSERT(ggml_prec_set_src(vd->src[0], GGML_PREC_F32, 1));
+        GGML_ASSERT(ggml_prec_set_src(vd->src[1], GGML_PREC_F32, 1));
         ggml_tensor * vd_guard = ggml_view_2d(ctx_va.get(), vpad, m, 1, (size_t) m * sizeof(float),
                                               (size_t) CANARY_FLOATS * sizeof(float));
         vd_guard->op = vd->op;
