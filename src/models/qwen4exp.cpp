@@ -665,7 +665,29 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     const int trunk_flags = nf.trunk;
     const int mtp_flags   = nf.mtp;
 
-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+    // Reduced draft vocab (optional): d2t maps draft rows to target token ids.
+    int64_t n_vocab_out = n_vocab;
+    const ggml_tensor * d2t_meta = ml.get_tensor_meta("d2t");
+    if (ml.load_mtp && (trunk_flags & TENSOR_NOT_REQUIRED) && d2t_meta) {
+        n_vocab_out = d2t_meta->ne[0];
+        d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_out }, 0);
+        LLAMA_LOG_INFO("%s: Qwen4 MTP using d2t draft-vocab trim (draft_vocab_size = %lld)\n",
+                __func__, (long long) n_vocab_out);
+    }
+
+    // A standalone MTP draft may omit token_embd.weight (or opt into sharing via SANDRUNE_MTP_SHARE_EMBD=1
+    // when an independent output head exists) and reuse the target's token_embd.weight through ctx_other.
+    const bool is_mtp_only = ml.load_mtp && (trunk_flags & TENSOR_NOT_REQUIRED);
+    const char * share_embd_env = std::getenv("SANDRUNE_MTP_SHARE_EMBD");
+    const bool share_embd_opt = share_embd_env && share_embd_env[0] == '1' && share_embd_env[1] == '\0';
+    const bool has_output_weight = ml.get_weight(tn(LLM_TENSOR_OUTPUT, "weight").c_str()) != nullptr;
+    if (is_mtp_only && share_embd_opt && has_output_weight) {
+        tok_embd = nullptr;
+        LLAMA_LOG_INFO("%s: SANDRUNE_MTP_SHARE_EMBD=1 skipping draft token_embd.weight load\n", __func__);
+    } else {
+        tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab },
+                (is_mtp_only && has_output_weight) ? TENSOR_NOT_REQUIRED : 0);
+    }
 
     // there is no output_norm: the final hyper-connection mixer carries it
     // the gammas load as [n_embd, hc] so the grouped norm multiplies them without a graph reshape
@@ -673,8 +695,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     hc_head_down = create_tensor(tn(LLM_TENSOR_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, trunk_flags);
     hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
 
-    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
-    if (output == NULL) {
+    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab_out }, TENSOR_NOT_REQUIRED);
+    if (output == NULL && tok_embd != NULL) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
     }
 
@@ -1267,7 +1289,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     ggml_tensor * tok_embd;
     if (ubatch.token) {
-        tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
+        ggml_tensor * weights = model.tok_embd;
+        if (weights == nullptr) {
+            GGML_ASSERT(cparams.ctx_other != nullptr);
+            weights = llama_get_model(cparams.ctx_other)->tok_embd;
+        }
+        tok_embd = ggml_get_rows(ctx0, weights, inp->tokens);
     } else {
         tok_embd = inp->embd;
     }
@@ -1392,6 +1419,17 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         cur = ggml_pad(ctx0, cur, (int)(n_vocab - mtp_vocab_limit), 0, 0, 0);
     } else {
         cur = build_lora_mm(model.output, cur);
+        if (model.d2t) {
+            const int64_t n_draft = cur->ne[0];
+            const int64_t n_out   = cur->ne[1];
+            const int64_t n_full  = model.vocab.n_tokens();
+            GGML_ASSERT(model.d2t->ne[0] == n_draft);
+            ggml_tensor * logits = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_full, n_out), -INFINITY);
+            cur = ggml_set_rows(ctx0, logits,
+                    ggml_reshape_3d(ctx0, cur, 1, n_draft, n_out),
+                    ggml_reshape_3d(ctx0, model.d2t, n_draft, 1, 1));
+            cur = ggml_reshape_2d(ctx0, cur, n_full, n_out);
+        }
     }
     cb(cur, "result_output", -1);
     res->t_logits = cur;

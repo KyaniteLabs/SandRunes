@@ -1,3 +1,4 @@
+#include "../src/llama-memory-hybrid-idx.h"
 #include "speculative.h"
 
 #include "common.h"
@@ -2018,6 +2019,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
+        {
+            char arch[64] = {};
+            const int len = llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch, sizeof(arch));
+            const bool is_qwen4 = len > 0 && std::string(arch) == "qwen4exp";
+            const char * own_kv_env = std::getenv("SANDRUNE_MTP_OWN_KV");
+            if (!own_kv_env || !own_kv_env[0]) {
+                own_kv_env = std::getenv("FABLE_OWN_KV");
+            }
+            if (is_mem_shared && is_qwen4) {
+                auto * tgt = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx_tgt));
+                auto * dft = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx_dft));
+                if (tgt && dft && tgt != dft &&
+                        tgt->get_mem_attn() && dft->get_mem_attn() &&
+                        tgt->get_mem_attn() != dft->get_mem_attn()) {
+                    is_mem_shared = false;
+                    LOG_INF("%s: qwen4exp MTP reusing target embeddings with distinct draft KV/indexer memory\n", __func__);
+                } else if (own_kv_env && own_kv_env[0] != '0') {
+                    GGML_ASSERT(false && "SANDRUNE_MTP_OWN_KV requested but draft/target KV memories are not distinct");
+                }
+            }
+        }
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
@@ -2054,6 +2076,55 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+    }
+
+    static int get_mtp_cells_env() {
+        const char * window = std::getenv("SANDRUNE_MTP_CELLS");
+        if (!window || !window[0]) {
+            window = std::getenv("FABLE_MTP_CELLS");
+        }
+        if (!window || !window[0]) {
+            return 0;
+        }
+        char * end = nullptr;
+        long val = std::strtol(window, &end, 10);
+        if (!end || *end != '\0' || val < 4096 || val > (1L << 24)) {
+            return -1;
+        }
+        return (int) val;
+    }
+
+    // Keep absolute positions. Drop aligned prefix groups only from the draft KV/indexer.
+    // Reserve one target batch and the MTP proposal; never move or rotate target K/V.
+    void trim_window(llama_context * ctx, llama_pos start, int count) {
+        const int target_cells = get_mtp_cells_env();
+        if (target_cells <= 0) {
+            return;
+        }
+        const int cap = (int) llama_n_ctx(ctx);
+        if (cap >= (int) llama_n_ctx(params.ctx_tgt)) {
+            return;
+        }
+        GGML_ASSERT(cap == target_cells && !is_mem_shared && n_seq == 1);
+        auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
+        GGML_ASSERT(mem && mem->get_mem_attn());
+        const auto dropped_before = mem->get_mem_attn()->seq_pos_min(0);
+        const auto last = mem->get_mem_attn()->seq_pos_max(0);
+        if (mem->get_mem_idx()) {
+            GGML_ASSERT(mem->get_mem_idx()->seq_pos_min(0) == dropped_before);
+            GGML_ASSERT(mem->get_mem_idx()->seq_pos_max(0) == last);
+        }
+        GGML_ASSERT(start == 0 || (start > dropped_before && last >= start - 1));
+        const int stride = n_batch_tgt;
+        GGML_ASSERT(stride > 0 && stride % 4 == 0 && count <= stride && stride + params.n_max < cap);
+        const int excess = start + count + params.n_max - cap;
+        const llama_pos cut = excess > 0 ? ((excess + stride - 1) / stride) * stride : 0;
+        if (cut > 0 && cut > dropped_before) {
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, 0, cut));
+            GGML_ASSERT(mem->get_mem_attn()->seq_pos_min(0) == cut);
+            GGML_ASSERT(!mem->get_mem_idx() || mem->get_mem_idx()->seq_pos_min(0) == cut);
+            SPC_TRC("MTP trim_window cap=%d abs=%d tokens=%d cut=%d\n", cap, start, count, cut);
+        }
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -2169,6 +2240,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
             }
 
+            trim_window(ctx_dft, batch_in.tokens[0].pos[0], n_tokens);
             auto * mem_dft = llama_get_memory(ctx_dft);
 
             bool ok = true;
@@ -3249,6 +3321,16 @@ common_speculative_init_result::common_speculative_init_result(
 
     // the draft context holds as many tokens per sequence as the target context
     cparams.n_ctx = llama_n_ctx(ctx_tgt);
+    if (const int mtp_cells = common_speculative_impl_draft_mtp::get_mtp_cells_env(); mtp_cells != 0) {
+        if (mtp_cells < 4096 || !has_draft || !spec_mtp || params.n_parallel != 1 || (uint32_t) mtp_cells >= cparams.n_ctx) {
+            LOG_WRN("%s: ignoring SANDRUNE_MTP_CELLS=%d (requires standalone MTP draft, n_parallel=1, 4096 <= cells < n_ctx=%u)\n",
+                    __func__, mtp_cells, cparams.n_ctx);
+        } else {
+            cparams.n_ctx = (uint32_t) mtp_cells;
+            LOG_INF("%s: compact MTP draft context window enabled: %u cells (target n_ctx=%u)\n",
+                    __func__, cparams.n_ctx, llama_n_ctx(ctx_tgt));
+        }
+    }
 
     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
     //       the extra memory for small models is likely negligible?
