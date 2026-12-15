@@ -115,6 +115,32 @@ void compute_body(const uint first_row, const uint n0, const uint n1, const uint
 
 #elif defined(DATA_A_Q4_0) && defined(Q4_0_SB8)
 
+#if defined(AGX_FUSED_OPT)
+#define DEFINE_Q4_0_SB8_ACC(FN, BUF) \
+void FN(const uint first_row, const uint nrows, const uint row_sb, const uint sb_col, const uint qidx1, const uint bi, \
+        const vec4 bx0, const vec4 bx1, inout float acc[NUM_ROWS]) { \
+    if (nrows == 0u) { \
+        return; \
+    } \
+    const f16vec2 off64_5 = f16vec2(-64.5); \
+    const f16vec2 off4_5  = f16vec2(-4.5); \
+    const vec2 b0e = bx0.xz, b0o = bx0.yw; \
+    const vec2 b1e = bx1.xz, b1o = bx1.yw; \
+    uint sb = first_row * row_sb + sb_col; \
+    [[unroll]] for (uint r = 0u; r < nrows; ++r) { \
+        const uint qw = BUF[sb].qs[qidx1]; \
+        const float d = float(BUF[sb].d[bi]) * 16.0; \
+        sb += row_sb; \
+        const uint w8 = qw >> 8u; \
+        const f16vec2 vlo0 = unpackFloat2x16((qw & 0x000F000Fu) | 0x54005400u) + off64_5; \
+        const f16vec2 vlo1 = unpackFloat2x16((w8 & 0x000F000Fu) | 0x54005400u) + off64_5; \
+        const f16vec2 vhi0 = unpackFloat2x16((qw & 0x00F000F0u) | 0x44004400u) + off4_5; \
+        const f16vec2 vhi1 = unpackFloat2x16((w8 & 0x00F000F0u) | 0x44004400u) + off4_5; \
+        const vec2 p = fma(b0e, vec2(vlo0), b0o * vec2(vlo1)) + fma(b1e, vec2(vhi0), b1o * vec2(vhi1)); \
+        acc[r] = fma(d, p.x + p.y, acc[r]); \
+    } \
+}
+#else
 #define DEFINE_Q4_0_SB8_ACC(FN, BUF) \
 void FN(const uint first_row, const uint nrows, const uint row_sb, const uint sb_col, const uint qidx1, const uint bi, \
         const vec4 bx0, const vec4 bx1, inout float acc[NUM_ROWS]) { \
@@ -135,6 +161,7 @@ void FN(const uint first_row, const uint nrows, const uint row_sb, const uint sb
         acc[r] = fma(d, dot(lo_w, bx0) + dot(hi_w, bx1), acc[r]); \
     } \
 }
+#endif
 
 DEFINE_Q4_0_SB8_ACC(acc_a0, data_a0)
 DEFINE_Q4_0_SB8_ACC(acc_a1, data_a1)
@@ -214,6 +241,32 @@ void compute_body(const uint first_row, const uint n0, const uint n1, const uint
 
 #elif defined(DATA_A_Q8_0) && defined(Q8_0_SB8)
 
+#if defined(AGX_FUSED_OPT)
+#define DEFINE_Q8_0_SB8_ACC(FN, BUF) \
+void FN(const uint first_row, const uint nrows, const uint row_sb, const uint sb_col, const uint qidx2, const uint bi, \
+        const vec4 bx0, const vec4 bx1, inout float acc[NUM_ROWS]) { \
+    if (nrows == 0u) { \
+        return; \
+    } \
+    const f16vec2 c9 = f16vec2(-9.0); \
+    const vec2 b0e = bx0.xz, b0o = bx0.yw; \
+    const vec2 b1e = bx1.xz, b1o = bx1.yw; \
+    uint sb = first_row * row_sb + sb_col; \
+    [[unroll]] for (uint r = 0u; r < nrows; ++r) { \
+        const uvec2 qv = BUF[sb].qs[qidx2]; \
+        const float d = float(BUF[sb].d[bi]) * 128.0; \
+        sb += row_sb; \
+        const uint wx = qv.x ^ 0x80808080u; \
+        const uint wy = qv.y ^ 0x80808080u; \
+        const f16vec2 v0e = unpackFloat2x16((wx & 0x00FF00FFu) | 0x48004800u) + c9; \
+        const f16vec2 v0o = unpackFloat2x16(((wx >> 8u) & 0x00FF00FFu) | 0x48004800u) + c9; \
+        const f16vec2 v1e = unpackFloat2x16((wy & 0x00FF00FFu) | 0x48004800u) + c9; \
+        const f16vec2 v1o = unpackFloat2x16(((wy >> 8u) & 0x00FF00FFu) | 0x48004800u) + c9; \
+        const vec2 p = fma(b0e, vec2(v0e), b0o * vec2(v0o)) + fma(b1e, vec2(v1e), b1o * vec2(v1o)); \
+        acc[r] = fma(d, p.x + p.y, acc[r]); \
+    } \
+}
+#else
 #define DEFINE_Q8_0_SB8_ACC(FN, BUF) \
 void FN(const uint first_row, const uint nrows, const uint row_sb, const uint sb_col, const uint qidx2, const uint bi, \
         const vec4 bx0, const vec4 bx1, inout float acc[NUM_ROWS]) { \
@@ -234,6 +287,7 @@ void FN(const uint first_row, const uint nrows, const uint row_sb, const uint sb
         acc[r] = fma(d, dot(v0, bx0) + dot(v1, bx1), acc[r]); \
     } \
 }
+#endif
 
 DEFINE_Q8_0_SB8_ACC(acc_a0, data_a0)
 DEFINE_Q8_0_SB8_ACC(acc_a1, data_a1)
@@ -309,6 +363,111 @@ void compute_body(const uint first_row, const uint n0, const uint n1, const uint
         acc_a1(first_row, n1, row_blks, blk, q, bx0, bx1, acc1);
 #ifdef FUSE_QKV
         acc_a2(first_row, n2, row_blks, blk, q, bx0, bx1, acc2);
+#endif
+    }
+}
+
+#elif defined(DATA_A_Q4_K) && defined(AGX_FUSED_OPT)
+
+// Honeykrisp AGX: 8-lane 128-bit uvec4 Q4_K with phased FP32 lo/hi B loads from L1 cache
+// (keeps live B at 16 floats instead of 32, staying well under AGX's 128-GPR occupancy cliff)
+// and exact FP32 FMA accumulation (no FP16 rounding, overflow, or underflow).
+#define DEFINE_Q4_K_ACC_AGX(FN, BUF) \
+void FN(const uint first_row, const uint nrows, const uint num_sb, const uint sb_idx, const uint itid8, \
+        const uint sh, const bool is_hi_chunk, const uint b_lo, const uint b_hi, \
+        const float s_lo, const float s_hi, inout float acc[NUM_ROWS]) { \
+    if (nrows == 0u) { \
+        return; \
+    } \
+    const f16vec2 off64_lo = f16vec2(-64.0); \
+    const f16vec2 off4_hi  = f16vec2(-4.0); \
+    uint ib = first_row * num_sb + sb_idx; \
+    [[unroll]] for (uint r = 0u; r < nrows; ++r) { \
+        const uvec4 hdr = BUF[ib].q4k[0]; \
+        const uvec4 qv  = BUF[ib].q4k[1u + itid8]; \
+        ib += num_sb; \
+        vec2 plo = vec2(0.0); \
+        { \
+            { const vec4 lv = data_b[b_lo     ]; const uint32_t w = qv.x; const uint32_t w8 = w >> 8u; \
+              plo = fma(vec2(unpackFloat2x16((w & 0x000F000Fu) | 0x54005400u) + off64_lo), lv.xz, fma(vec2(unpackFloat2x16((w8 & 0x000F000Fu) | 0x54005400u) + off64_lo), lv.yw, plo)); } \
+            { const vec4 lv = data_b[b_lo + 1u]; const uint32_t w = qv.y; const uint32_t w8 = w >> 8u; \
+              plo = fma(vec2(unpackFloat2x16((w & 0x000F000Fu) | 0x54005400u) + off64_lo), lv.xz, fma(vec2(unpackFloat2x16((w8 & 0x000F000Fu) | 0x54005400u) + off64_lo), lv.yw, plo)); } \
+            { const vec4 lv = data_b[b_lo + 2u]; const uint32_t w = qv.z; const uint32_t w8 = w >> 8u; \
+              plo = fma(vec2(unpackFloat2x16((w & 0x000F000Fu) | 0x54005400u) + off64_lo), lv.xz, fma(vec2(unpackFloat2x16((w8 & 0x000F000Fu) | 0x54005400u) + off64_lo), lv.yw, plo)); } \
+            { const vec4 lv = data_b[b_lo + 3u]; const uint32_t w = qv.w; const uint32_t w8 = w >> 8u; \
+              plo = fma(vec2(unpackFloat2x16((w & 0x000F000Fu) | 0x54005400u) + off64_lo), lv.xz, fma(vec2(unpackFloat2x16((w8 & 0x000F000Fu) | 0x54005400u) + off64_lo), lv.yw, plo)); } \
+        } \
+        const float dlo = plo.x + plo.y; \
+        vec2 phi = vec2(0.0); \
+        { \
+            { const vec4 hv = data_b[b_hi     ]; const uint32_t w = qv.x; const uint32_t w8 = w >> 8u; \
+              phi = fma(vec2(unpackFloat2x16((w & 0x00F000F0u) | 0x44004400u) + off4_hi), hv.xz, fma(vec2(unpackFloat2x16((w8 & 0x00F000F0u) | 0x44004400u) + off4_hi), hv.yw, phi)); } \
+            { const vec4 hv = data_b[b_hi + 1u]; const uint32_t w = qv.y; const uint32_t w8 = w >> 8u; \
+              phi = fma(vec2(unpackFloat2x16((w & 0x00F000F0u) | 0x44004400u) + off4_hi), hv.xz, fma(vec2(unpackFloat2x16((w8 & 0x00F000F0u) | 0x44004400u) + off4_hi), hv.yw, phi)); } \
+            { const vec4 hv = data_b[b_hi + 2u]; const uint32_t w = qv.z; const uint32_t w8 = w >> 8u; \
+              phi = fma(vec2(unpackFloat2x16((w & 0x00F000F0u) | 0x44004400u) + off4_hi), hv.xz, fma(vec2(unpackFloat2x16((w8 & 0x00F000F0u) | 0x44004400u) + off4_hi), hv.yw, phi)); } \
+            { const vec4 hv = data_b[b_hi + 3u]; const uint32_t w = qv.w; const uint32_t w8 = w >> 8u; \
+              phi = fma(vec2(unpackFloat2x16((w & 0x00F000F0u) | 0x44004400u) + off4_hi), hv.xz, fma(vec2(unpackFloat2x16((w8 & 0x00F000F0u) | 0x44004400u) + off4_hi), hv.yw, phi)); } \
+        } \
+        const float dhi = phi.x + phi.y; \
+        const vec2 dm = unpackHalf2x16(hdr.x); \
+        const uint32_t sy = hdr.y >> sh; \
+        const uint32_t mz = hdr.z >> sh; \
+        const uint32_t wh = hdr.w >> sh; \
+        const uint32_t sp = is_hi_chunk ? ((wh & 0x0F0Fu) | ((sy & 0xC0C0u) >> 2u)) : (sy & 0x3F3Fu); \
+        const uint32_t mp = is_hi_chunk ? (((wh >> 4u) & 0x0F0Fu) | ((mz & 0xC0C0u) >> 2u)) : (mz & 0x3F3Fu); \
+        const float sc_lo = float(sp & 63u); \
+        const float sc_hi = float((sp >> 8u) & 63u); \
+        const float m_lo  = float(mp & 63u); \
+        const float m_hi  = float((mp >> 8u) & 63u); \
+        const float smin = fma(s_lo, m_lo, s_hi * m_hi); \
+        acc[r] = fma(dm.x * 16.0, fma(dlo, sc_lo, dhi * sc_hi), fma(-dm.y, smin, acc[r])); \
+    } \
+}
+
+DEFINE_Q4_K_ACC_AGX(acc_a0, data_a0)
+DEFINE_Q4_K_ACC_AGX(acc_a1, data_a1)
+#ifdef FUSE_QKV
+DEFINE_Q4_K_ACC_AGX(acc_a2, data_a2)
+#endif
+
+void compute_body(const uint first_row, const uint n0, const uint n1, const uint n2,
+                  const uint tid, const uint eff_bs,
+                  inout float acc0[NUM_ROWS], inout float acc1[NUM_ROWS], inout float acc2[NUM_ROWS]) {
+    const uint num_sb = p.ncols >> 8u;
+    const uint n_slices8 = num_sb * 8u;
+    for (uint s = tid; s < n_slices8; s += eff_bs) {
+        const uint sb_idx = s >> 3u;
+        const uint itid8  = s & 7u;
+        const uint chunk  = itid8 >> 1u;
+        const uint half_id = itid8 & 1u;
+        const uint y_lo = sb_idx * 256u + chunk * 64u + half_id * 16u;
+        const uint b_lo = y_lo >> 2u;
+        const uint b_hi = b_lo + 8u;
+        float s_lo;
+        {
+            const vec4 lv0 = data_b[b_lo     ];
+            const vec4 lv1 = data_b[b_lo + 1u];
+            const vec4 lv2 = data_b[b_lo + 2u];
+            const vec4 lv3 = data_b[b_lo + 3u];
+            s_lo = ((lv0.x + lv0.y) + (lv0.z + lv0.w)) + ((lv1.x + lv1.y) + (lv1.z + lv1.w)) +
+                   ((lv2.x + lv2.y) + (lv2.z + lv2.w)) + ((lv3.x + lv3.y) + (lv3.z + lv3.w));
+        }
+        float s_hi;
+        {
+            const vec4 hv0 = data_b[b_hi     ];
+            const vec4 hv1 = data_b[b_hi + 1u];
+            const vec4 hv2 = data_b[b_hi + 2u];
+            const vec4 hv3 = data_b[b_hi + 3u];
+            s_hi = ((hv0.x + hv0.y) + (hv0.z + hv0.w)) + ((hv1.x + hv1.y) + (hv1.z + hv1.w)) +
+                   ((hv2.x + hv2.y) + (hv2.z + hv2.w)) + ((hv3.x + hv3.y) + (hv3.z + hv3.w));
+        }
+        const uint sh = (chunk & 1u) * 16u;
+        const bool is_hi_chunk = (chunk >= 2u);
+        acc_a0(first_row, n0, num_sb, sb_idx, itid8, sh, is_hi_chunk, b_lo, b_hi, s_lo, s_hi, acc0);
+        acc_a1(first_row, n1, num_sb, sb_idx, itid8, sh, is_hi_chunk, b_lo, b_hi, s_lo, s_hi, acc1);
+#ifdef FUSE_QKV
+        acc_a2(first_row, n2, num_sb, sb_idx, itid8, sh, is_hi_chunk, b_lo, b_hi, s_lo, s_hi, acc2);
 #endif
     }
 }

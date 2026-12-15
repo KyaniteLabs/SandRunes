@@ -106,6 +106,9 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(std430, binding = 0) readonly buffer SrcBuf {
     uvec4 src_data[];
 };
+layout(std430, binding = 1) readonly buffer SrcBuf2 {
+    uvec2 src_data2[];
+};
 layout(std430, binding = 2) buffer SinkBuf {
     uint sink_words[];
 };
@@ -124,39 +127,89 @@ shared uint sh_xor[256];
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint base = gl_WorkGroupID.x * 1024u + lid;
-    uint step_n = gl_NumWorkGroups.x * 1024u;
-    uvec4 acc0 = uvec4(0u);
-    uvec4 acc1 = uvec4(0u);
-    uvec4 acc2 = uvec4(0u);
-    uvec4 acc3 = uvec4(0u);
-
-    for (uint idx = base; idx < pc.count; idx += step_n) {
-        acc0 ^= src_data[idx];
-        acc1 ^= (idx + 256u < pc.count) ? src_data[idx + 256u] : uvec4(0u);
-        acc2 ^= (idx + 512u < pc.count) ? src_data[idx + 512u] : uvec4(0u);
-        acc3 ^= (idx + 768u < pc.count) ? src_data[idx + 768u] : uvec4(0u);
+    uint h = 0u;
+    if (pc.param0 == 0u) {
+        // Mode 0: Low-register contiguous per-WG 128-bit uvec4 stream (zero inner multiply, max occupancy).
+        uint per_wg = (pc.count + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
+        per_wg = (per_wg + 255u) & ~255u;
+        uint start = gl_WorkGroupID.x * per_wg;
+        uint end = min(pc.count, start + per_wg);
+        uvec4 a0 = uvec4(0u);
+        for (uint idx = start + lid; idx < end; idx += 256u) {
+            a0 ^= src_data[idx];
+        }
+        h = a0.x ^ a0.y ^ a0.z ^ a0.w;
+    } else if (pc.param0 == 1u) {
+        // Mode 1: 4x-unrolled contiguous per-WG 128-bit uvec4 stream (max MLP on wide-bus dGPUs).
+        uint n_chunks = pc.count / 1024u;
+        uint chunks_per_wg = (n_chunks + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
+        uint c_start = gl_WorkGroupID.x * chunks_per_wg;
+        uint c_end = min(n_chunks, c_start + chunks_per_wg);
+        uvec4 a0 = uvec4(0u);
+        uvec4 a1 = uvec4(0u);
+        uvec4 a2 = uvec4(0u);
+        uvec4 a3 = uvec4(0u);
+        for (uint c = c_start; c < c_end; ++c) {
+            uint idx = c * 1024u + lid;
+            a0 ^= src_data[idx];
+            a1 ^= src_data[idx + 256u];
+            a2 ^= src_data[idx + 512u];
+            a3 ^= src_data[idx + 768u];
+        }
+        uint fast_end = n_chunks * 1024u;
+        for (uint t = fast_end + gl_GlobalInvocationID.x; t < pc.count; t += gl_NumWorkGroups.x * 256u) {
+            a0 ^= src_data[t];
+        }
+        uvec4 v = (a0 ^ a1) ^ (a2 ^ a3);
+        h = v.x ^ v.y ^ v.z ^ v.w;
+    } else {
+        // Mode 2: 2x-unrolled contiguous per-WG 64-bit uvec2 stream.
+        uint cnt2 = pc.count * 2u;
+        uint n_chunks = cnt2 / 512u;
+        uint chunks_per_wg = (n_chunks + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
+        uint c_start = gl_WorkGroupID.x * chunks_per_wg;
+        uint c_end = min(n_chunks, c_start + chunks_per_wg);
+        uvec2 a0 = uvec2(0u);
+        uvec2 a1 = uvec2(0u);
+        for (uint c = c_start; c < c_end; ++c) {
+            uint idx = c * 512u + lid;
+            a0 ^= src_data2[idx];
+            a1 ^= src_data2[idx + 256u];
+        }
+        uint fast_end = n_chunks * 512u;
+        for (uint t = fast_end + gl_GlobalInvocationID.x; t < cnt2; t += gl_NumWorkGroups.x * 256u) {
+            a0 ^= src_data2[t];
+        }
+        uvec2 v = a0 ^ a1;
+        h = v.x ^ v.y;
     }
-
-    uvec4 v = acc0 ^ acc1 ^ acc2 ^ acc3;
-    sh_xor[lid] = v.x ^ v.y ^ v.z ^ v.w;
+    // Full-coverage epilogue outside the timed inner loop (2 barriers, 1 atomicAdd/WG):
+    // every invocation across every workgroup mixes its accumulator with its global ID
+    // so identical upper bits or duplicate words across lanes never cancel out.
+    uint m = h ^ (gl_GlobalInvocationID.x * 2654435761u);
+    m ^= m >> 16u;
+    m *= 0x7feb352du;
+    m ^= m >> 15u;
+    sh_xor[lid] = m;
     barrier();
-    for (uint off = 128u; off > 0u; off >>= 1u) {
-        if (lid < off) {
-            sh_xor[lid] ^= sh_xor[lid + off];
-        }
-        barrier();
+    if (lid < 32u) {
+        sh_xor[lid] = sh_xor[lid] ^ sh_xor[lid + 32u] ^ sh_xor[lid + 64u] ^ sh_xor[lid + 96u] ^
+                      sh_xor[lid + 128u] ^ sh_xor[lid + 160u] ^ sh_xor[lid + 192u] ^ sh_xor[lid + 224u];
     }
+    barrier();
     if (lid == 0u) {
-        uint val = sh_xor[0];
-        uint h = val ^ (pc.iter_salt * 2654435761u);
-        h ^= h >> 16u;
-        h *= 0x7feb352du;
-        h ^= h >> 15u;
-        if (gl_WorkGroupID.x == 0u && h == 0u) {
-            h = 0x80000001u;
+        uint s = 0u;
+        for (uint i = 0u; i < 32u; ++i) {
+            s ^= sh_xor[i];
         }
-        atomicAdd(sink_words[gl_WorkGroupID.x & 255u], h);
+        uint x = s ^ (pc.iter_salt * 2654435761u) ^ (gl_WorkGroupID.x * 0x9e3779b9u);
+        x ^= x >> 16u;
+        x *= 0x7feb352du;
+        x ^= x >> 15u;
+        if (gl_WorkGroupID.x == 0u && x == 0u) {
+            x = 0x80000001u;
+        }
+        atomicAdd(sink_words[gl_WorkGroupID.x & 255u], x);
     }
 }
 """,
