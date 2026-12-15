@@ -3094,6 +3094,96 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
                 self.assertEqual(comp.returncode, 0, comp.stderr)
                 self.assertEqual(comp.stderr.strip(), "", f"Expected 0 compiler warnings:\n{comp.stderr}")
 
+    def test_turing_round3_q6_k_cm1_and_mmvq_lowering(self) -> None:
+        """Verify Round 3 NVIDIA Turing Q6_K cm1 + Q5_K/Q4_K/Q8_0 MMVQ lowering & export_patch idempotence."""
+        from tools.sandrune.evolve.export_patch import _patch_ggml_vulkan_cpp, get_verified_turing_winners
+
+        repo_root = Path(__file__).resolve().parents[3]
+        vk_cpp = (repo_root / "ggml" / "src" / "ggml-vulkan" / "ggml-vulkan.cpp").read_text(encoding="utf-8")
+
+        # 1. Verify Q6_K is included in Turing+ tc_mmq_nv_l and Q4_0 stays untouched
+        self.assertIn(
+            "type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K",
+            vk_cpp,
+        )
+
+        # 2. Verify strictly-gated NVIDIA_TURING MMVQ Round 3 winners (full guarded branches)
+        turing_guard = (
+            "if (!ggml_vk_agx_tuning_disabled() &&\n"
+            "                        device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
+            "                        device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
+            "                        use_subgroups && subgroup_size_int == 32u &&\n"
+            "                        w == DMMV_WG_SIZE_LARGE) {"
+        )
+        self.assertIn(turing_guard, vk_cpp)
+        turing_start = vk_cpp.index(turing_guard)
+        turing_end = vk_cpp.index("ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32", turing_start)
+        turing_block = vk_cpp[turing_start:turing_end]
+        for branch_re in (
+            r"if\s*\(i\s*==\s*0\s*&&\s*shader\.type\s*==\s*GGML_TYPE_Q5_K\)\s*\{[^}]*arr_dmmv_q5_k_q8_1_f32_data\[SHADER_REDUCTION_MODE_SHMEM\][^}]*den_rows\s*=\s*8u;[^}]*mmvq_spec\s*=\s*\{\s*128u,\s*8u,\s*i\s*\+\s*1,\s*1u\s*\};",
+            r"else if\s*\(i\s*==\s*3\s*&&\s*shader\.type\s*==\s*GGML_TYPE_Q4_K\)\s*\{[^}]*den_rows\s*=\s*6u;[^}]*mmvq_spec\s*=\s*\{\s*128u,\s*6u,\s*i\s*\+\s*1,\s*1u\s*\};",
+            r"else if\s*\(i\s*==\s*7\s*&&\s*shader\.type\s*==\s*GGML_TYPE_Q4_K\)\s*\{[^}]*den_rows\s*=\s*4u;[^}]*mmvq_spec\s*=\s*\{\s*32u,\s*4u,\s*i\s*\+\s*1,\s*1u\s*\};",
+            r"else if\s*\(i\s*==\s*7\s*&&\s*shader\.type\s*==\s*GGML_TYPE_Q5_K\)\s*\{[^}]*den_rows\s*=\s*4u;[^}]*mmvq_spec\s*=\s*\{\s*32u,\s*4u,\s*i\s*\+\s*1,\s*1u\s*\};",
+            r"else if\s*\(i\s*==\s*7\s*&&\s*shader\.type\s*==\s*GGML_TYPE_Q8_0\)\s*\{[^}]*den_rows\s*=\s*4u;[^}]*mmvq_spec\s*=\s*\{\s*64u,\s*4u,\s*i\s*\+\s*1,\s*1u\s*\};",
+        ):
+            self.assertRegex(turing_block, branch_re)
+
+        # 3. Verify export_patch inserts mm_l_q6_k into a 3-quant fixture, preserves prior quants, and stays idempotent
+        prof_nv = get_device_profile("nvidia_turing")
+        base_q6 = baseline_genome(prof_nv, "mul_mm_cm1", "q6_K", 4096, 512, 14336)
+        win_q6 = replace(
+            base_q6, block_size=256, bm=128, bn=128, bk=64, wm=32, wn=64, wmiter=2,
+            shmem_pad=4, stage_alias_buf_a=1, load_unroll=1, k_loop_unroll=1, origin="r3_test_q6_k",
+        )
+        arch = ConstrainedMapElitesArchive()
+        rk_q6 = regime_key("nvidia_turing", "mul_mm_cm1", "q6_K", 4096, 512, 14336)
+        arch.insert(
+            rk_q6,
+            ArchiveEntry(
+                genome=win_q6, feasible=True, eval_kind="hardware",
+                fitness=9250.0, median_us=6480.0, gflops=9250.0,
+                reg_count=120, shmem_bytes=35840, stack_bytes=0, nmse=0.0,
+                occupancy=0.5, bd=(2, 2, 0), static_score=1.0,
+            ),
+        )
+        arch.abba_receipts[rk_q6] = {
+            "eval_kind": "hardware",
+            "eval_source": "remote_ssh:turing-gpu-node:gpu0",
+            "budget": 24,
+            "map_elites_best": arch.populated_entries(rk_q6)[0].to_dict(),
+            "map_elites_abba": {
+                "ok": True, "a_parity_ok": True, "b_parity_ok": True, "ab_parity_ok": True,
+                "speedup_pct": 64.35, "ci95_low_pct": 62.51, "ci95_high_pct": 65.47,
+                "max_ab_diff": 0.0, "b_stack_bytes": 0, "b_reg_count": 120,
+            },
+            "random_search_control": {
+                "completed": True, "evals_used": 24, "budget": 24,
+                "abba_vs_baseline": {
+                    "ok": True, "a_parity_ok": True, "b_parity_ok": True, "ab_parity_ok": True,
+                    "speedup_pct": 46.35,
+                },
+            },
+        }
+        winners = get_verified_turing_winners(arch, min_speedup_pct=5.0, require_hardware=True)
+        self.assertIn("mm_l_q6_k", winners)
+        vk_cpp_3q = vk_cpp.replace(
+            "type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K",
+            "type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K",
+            1,
+        )
+        self.assertNotEqual(vk_cpp_3q, vk_cpp, "3-quant fixture must strip GGML_TYPE_Q6_K")
+        once = _patch_ggml_vulkan_cpp(vk_cpp_3q, winners)
+        self.assertNotEqual(once, vk_cpp_3q, "_patch_ggml_vulkan_cpp must mutate 3-quant fixture")
+        twice = _patch_ggml_vulkan_cpp(once, winners)
+        self.assertEqual(once, twice, "_patch_ggml_vulkan_cpp must be idempotent with mm_l_q6_k")
+        nv_l_start = once.index("std::vector<vk_tile_config> tc_mmq_nv_l;")
+        nv_l_block = once[nv_l_start:nv_l_start + 3500]
+        self.assertIn("type == GGML_TYPE_Q6_K", nv_l_block)
+        self.assertIn("type == GGML_TYPE_Q8_0", nv_l_block)
+        self.assertIn("type == GGML_TYPE_Q4_K", nv_l_block)
+        self.assertIn("type == GGML_TYPE_Q5_K", nv_l_block)
+        self.assertNotIn("type == GGML_TYPE_Q4_0", nv_l_block)
+
 
 if __name__ == "__main__":
     unittest.main()

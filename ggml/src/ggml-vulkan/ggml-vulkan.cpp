@@ -4275,7 +4275,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         for (const auto type : non_lut_quant_types) {
             const std::vector<vk_tile_config> * tc_q = &tc_mmq;
             std::vector<vk_tile_config> tc_mmq_nv_l;
-            if ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) &&
+            if ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
                 !ggml_vk_agx_tuning_disabled() &&
                 device->vendor_id == VK_VENDOR_ID_NVIDIA &&
                 device->architecture != vk_device_architecture::NVIDIA_PRE_TURING &&
@@ -4285,7 +4285,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 if (ggml_vk_matmul_shmem_support(device, wt_nv_l, false, type)) {
                     tc_mmq_nv_l = tc_mmq;
                     // Evolved by Sandrune-Evolve on RTX 2060 (all max_diff=0.0):
-                    // Q8_0 +14.26% (9.07 -> 10.37 TF), Q4_K +22.83% (11.86 TF), Q5_K +74.30% (11.38 TF).
+                    // Q8_0 +14.26% (9.07 -> 10.37 TF), Q4_K +22.83% (11.86 TF),
+                    // Q5_K +74.30% (11.38 TF), Q6_K +64.35% (5.63 -> 9.25 TF).
                     // 8-warp (256t) 128x128 BK=64 WM=32 WN=64 doubles occupancy and cuts register pressure
                     // (35.0 KiB f16acc with COOPMAT_STAGE_ALIAS_BUF_A, 43.0 KiB f32acc <= 48 KiB Turing shmem).
                     tc_mmq_nv_l[2] = { wt_nv_l, { 128u, 128u, 1u }, 64u };
@@ -5392,6 +5393,50 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         den_rows = 6u;
                         req_sg_int = 32u;
                         mmvq_spec = { 128u, 6u, i + 1, 1u }; // constantID=3: MMVQ_K_UNROLL = 1
+                    }
+                    if (!ggml_vk_agx_tuning_disabled() &&
+                        device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+                        device->architecture == vk_device_architecture::NVIDIA_TURING &&
+                        use_subgroups && subgroup_size_int == 32u &&
+                        w == DMMV_WG_SIZE_LARGE) {
+                        if (i == 0 && shader.type == GGML_TYPE_Q5_K) {
+                            // Evolved by Sandrune-Evolve R3 on RTX 2060 (ABBA +7.47%, flywheel +7.14% cert=proved,
+                            // 226.97 -> 243.92 GB/s, 98.71% BW roof, spills=0, stack=0, max_diff=1.83e-04):
+                            // 128t shmem reduction, rows=8, MMVQ_K_UNROLL=1.
+                            shader.spv_size = arr_dmmv_q5_k_q8_1_f32_len[SHADER_REDUCTION_MODE_SHMEM];
+                            shader.spv_data = arr_dmmv_q5_k_q8_1_f32_data[SHADER_REDUCTION_MODE_SHMEM];
+                            den_rows = 8u;
+                            req_sg_int = 32u;
+                            mmvq_spec = { 128u, 8u, i + 1, 1u };
+                        } else if (i == 3 && shader.type == GGML_TYPE_Q4_K) {
+                            // Evolved by Sandrune-Evolve R3 on RTX 2060 (ABBA +82.04%, flywheel +80.97% cert=proved,
+                            // 99.32 -> 180.81 GB/s, spills=0, stack=0, max_diff=0.0):
+                            // 128t hybrid reduction, rows=6, MMVQ_K_UNROLL=1.
+                            den_rows = 6u;
+                            req_sg_int = 32u;
+                            mmvq_spec = { 128u, 6u, i + 1, 1u };
+                        } else if (i == 7 && shader.type == GGML_TYPE_Q4_K) {
+                            // Evolved by Sandrune-Evolve R3 on RTX 2060 (ABBA +163.31%, flywheel +167.98% cert=proved,
+                            // 43.53 -> 114.61 GB/s, regs 168->120, spills=0, stack=0, max_diff=1.53e-04):
+                            // 32t hybrid reduction, rows=4, MMVQ_K_UNROLL=1.
+                            den_rows = 4u;
+                            req_sg_int = 32u;
+                            mmvq_spec = { 32u, 4u, i + 1, 1u };
+                        } else if (i == 7 && shader.type == GGML_TYPE_Q5_K) {
+                            // Evolved by Sandrune-Evolve R3 on RTX 2060 (ABBA +220.82%, flywheel +221.65% cert=proved,
+                            // 40.80 -> 130.90 GB/s, regs 168->128, spills=0, stack=0, max_diff=1.83e-04):
+                            // 32t hybrid reduction, rows=4, MMVQ_K_UNROLL=1.
+                            den_rows = 4u;
+                            req_sg_int = 32u;
+                            mmvq_spec = { 32u, 4u, i + 1, 1u };
+                        } else if (i == 7 && shader.type == GGML_TYPE_Q8_0) {
+                            // Evolved by Sandrune-Evolve R3 on RTX 2060 (ABBA +88.15%, flywheel +91.17% cert=proved,
+                            // 103.20 -> 194.17 GB/s, regs 166->103, spills=0, stack=0, max_diff=6.10e-05):
+                            // 64t hybrid reduction, rows=4, MMVQ_K_UNROLL=1.
+                            den_rows = 4u;
+                            req_sg_int = 32u;
+                            mmvq_spec = { 64u, 4u, i + 1, 1u };
+                        }
                     }
                     ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],
                                             shader.name, shader.spv_size, shader.spv_data, "main", mul_mat_vec_num_bindings,
