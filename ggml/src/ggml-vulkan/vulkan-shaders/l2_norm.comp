@@ -4,9 +4,17 @@
 #include "types.glsl"
 
 #extension GL_EXT_control_flow_attributes : enable
+#if USE_SUBGROUP_ADD
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 512;
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+#else
 #define BLOCK_SIZE 512
 
 layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 shared FLOAT_TYPE sum[BLOCK_SIZE];
 
@@ -19,6 +27,36 @@ void main() {
     const uint a_base = get_aoffset() + src0_idx(row * p.ne00);
     const uint d_base = get_doffset() + dst_idx(row * p.ne10);
 
+#if USE_SUBGROUP_ADD
+    FLOAT_TYPE s_val = FLOAT_TYPE(0.0f);
+    for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
+        const FLOAT_TYPE xi = FLOAT_TYPE(data_a[a_base + i0*p.nb00]);
+        s_val += xi * xi;
+    }
+
+    s_val = subgroupAdd(s_val);
+    if (subgroupElect()) {
+        sum[gl_SubgroupID] = s_val;
+    }
+    barrier();
+    s_val = FLOAT_TYPE(0.0f);
+    if (gl_NumSubgroups <= 4u) {
+        [[unroll]] for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            s_val += sum[i];
+        }
+    } else {
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            s_val += sum[i];
+        }
+        s_val = subgroupAdd(s_val);
+    }
+
+    const FLOAT_TYPE scale = 1.0f / max(sqrt(s_val), FLOAT_TYPE(p.param1));
+
+    for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
+        data_d[d_base + i0*p.nb10] = D_TYPE(scale * FLOAT_TYPE(data_a[a_base + i0*p.nb00]));
+    }
+#else
     sum[tid] = FLOAT_TYPE(0.0f); // partial sum for thread in warp
 
     [[unroll]] for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
@@ -40,4 +78,5 @@ void main() {
     [[unroll]] for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
         data_d[d_base + i0*p.nb10] = D_TYPE(scale * FLOAT_TYPE(data_a[a_base + i0*p.nb00]));
     }
+#endif
 }
