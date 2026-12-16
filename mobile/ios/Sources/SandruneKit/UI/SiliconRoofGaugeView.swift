@@ -482,7 +482,7 @@ private struct VernierRulerCanvas: View {
                 chevron.addLine(to: CGPoint(x: cx + 4.5, y: 0))
                 chevron.addLine(to: CGPoint(x: cx, y: 5.5))
                 chevron.closeSubpath()
-                context.fill(Path(chevron), with: .color(Color(silicaHex: "#FFAB63")))
+                context.fill(chevron, with: .color(Color(silicaHex: "#FFAB63")))
             }
         }
     }
