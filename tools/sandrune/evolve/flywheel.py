@@ -815,8 +815,12 @@ def canonical_export_device_name(profile: DeviceProfile) -> str:
                 eff_backend = "kosmickrisp"
             elif "honeykrisp" in hay or name_low == "apple_agx_m1":
                 eff_backend = "honeykrisp"
-        if eff_backend and eff_backend not in name_low:
-            return f"{profile.name}_{eff_backend}"
+        if eff_backend:
+            base_name = profile.name
+            for stale_sfx in ("_moltenvk", "_kosmickrisp", "_honeykrisp", "_metal"):
+                if base_name.lower().endswith(stale_sfx):
+                    base_name = base_name[: -len(stale_sfx)]
+            return f"{base_name}_{eff_backend}"
         return profile.name
     if profile.is_nvidia:
         # Only canonicalize verified Turing targets to nvidia_turing; Ampere/Orin/Ada/Pascal stay distinct!

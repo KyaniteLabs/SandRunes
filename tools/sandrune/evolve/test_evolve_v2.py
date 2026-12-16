@@ -1384,6 +1384,143 @@ class TestGLM54AdversarialAuditRegressions(unittest.TestCase):
             self.assertIn("Invalid uint32 for --spec-map id: abc", p_bad.stderr)
             self.assertNotIn("\"stoull\"", p_bad.stderr)
 
+            p_empty_mid = subprocess.run([str(bin_p), "--spec-map", "15=1,,16=2"], text=True, capture_output=True, check=False)
+            self.assertEqual(p_empty_mid.returncode, 2)
+            self.assertIn("Empty token in --spec-map", p_empty_mid.stderr)
+
+            p_empty_trail = subprocess.run([str(bin_p), "--spec-map-b", "15=1,"], text=True, capture_output=True, check=False)
+            self.assertEqual(p_empty_trail.returncode, 2)
+            self.assertIn("Empty token in --spec-map-b", p_empty_trail.stderr)
+
+    @unittest.skipUnless(HAS_GLSLC, "glslc required for Opus Pass #2 real GLSL attack compilation")
+    def test_opus_pass2_spirv_hardening_and_apple_slug_cleanup(self) -> None:
+        glslc_bin = find_glslc()
+        self.assertIsNotNone(glslc_bin)
+        assert_bin = glslc_bin or "glslc"
+
+        def compile_glsl(src: str, td_p: Path, name: str) -> bytes:
+            comp_p = td_p / f"{name}.comp"
+            spv_p = td_p / f"{name}.spv"
+            comp_p.write_text(src, encoding="utf-8")
+            cmd = (
+                [assert_bin, "-S", "comp", "-V", "--target-env", "vulkan1.2", str(comp_p), "-o", str(spv_p)]
+                if Path(assert_bin).name.lower().startswith("glslangvalidator")
+                else [assert_bin, "-fshader-stage=compute", "--target-env=vulkan1.2", str(comp_p), "-o", str(spv_p)]
+            )
+            res = subprocess.run(cmd, text=True, capture_output=True, check=False)
+            self.assertEqual(res.returncode, 0, f"{name} compile failed: {res.stderr}")
+            return spv_p.read_bytes()
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # Attack 1: overwrite computed output with constant 0.0
+            spv_overwrite = compile_glsl(
+                "#version 450\n"
+                "layout(local_size_x = 64) in;\n"
+                "layout(set = 0, binding = 0) readonly buffer A { float a[]; };\n"
+                "layout(set = 0, binding = 1) readonly buffer B { float b[]; };\n"
+                "layout(set = 0, binding = 2) writeonly buffer D { float d[]; };\n"
+                "void main() {\n"
+                "    uint g = gl_GlobalInvocationID.x;\n"
+                "    d[g] = a[g] * b[g];\n"
+                "    d[g] = 0.0;\n"
+                "}\n",
+                td_p,
+                "atk_overwrite_zero",
+            )
+            ok1, r1 = validate_matmul_spirv_semantics(spv_overwrite, op="mul_mm_scalar")
+            self.assertFalse(ok1)
+            self.assertIn("spv_constant_output_store", r1)
+
+            # Attack 2: guarded compute in unreachable branch, else constant 0.0
+            spv_guarded_else = compile_glsl(
+                "#version 450\n"
+                "layout(local_size_x = 64) in;\n"
+                "layout(push_constant) uniform PC { uint never; } pc;\n"
+                "layout(set = 0, binding = 0) readonly buffer A { float a[]; };\n"
+                "layout(set = 0, binding = 1) readonly buffer B { float b[]; };\n"
+                "layout(set = 0, binding = 2) writeonly buffer D { float d[]; };\n"
+                "void main() {\n"
+                "    uint g = gl_GlobalInvocationID.x;\n"
+                "    if (pc.never == 12345u) { d[g] = a[g] * b[g]; } else { d[g] = 0.0; }\n"
+                "}\n",
+                td_p,
+                "atk_guarded_else_zero",
+            )
+            ok2, r2 = validate_matmul_spirv_semantics(spv_guarded_else, op="mul_mm_scalar")
+            self.assertFalse(ok2)
+            self.assertIn("spv_constant_output_store", r2)
+
+            # Attack 3: layout(set = 1, binding = 2) spoofing output SSBO
+            spv_wrong_set = compile_glsl(
+                "#version 450\n"
+                "layout(local_size_x = 64) in;\n"
+                "layout(set = 0, binding = 0) readonly buffer A { float a[]; };\n"
+                "layout(set = 0, binding = 1) readonly buffer B { float b[]; };\n"
+                "layout(set = 1, binding = 2) writeonly buffer D { float d[]; };\n"
+                "void main() {\n"
+                "    uint g = gl_GlobalInvocationID.x;\n"
+                "    d[g] = a[g] * b[g];\n"
+                "}\n",
+                td_p,
+                "atk_wrong_set",
+            )
+            ok3, r3 = validate_matmul_spirv_semantics(spv_wrong_set, op="mul_mm_scalar")
+            self.assertFalse(ok3)
+            self.assertTrue(any(r.startswith("spv_missing_expected_bindings:") for r in r3), r3)
+
+            # Attack 4: subgroupBarrier() (scope=3) instead of Workgroup barrier() (scope=2)
+            spv_sg_bar = compile_glsl(
+                "#version 450\n"
+                "#extension GL_KHR_shader_subgroup_basic : require\n"
+                "layout(local_size_x = 64) in;\n"
+                "layout(set = 0, binding = 0) readonly buffer A { float a[]; };\n"
+                "layout(set = 0, binding = 1) readonly buffer B { float b[]; };\n"
+                "layout(set = 0, binding = 2) writeonly buffer D { float d[]; };\n"
+                "shared float s[64];\n"
+                "void main() {\n"
+                "    uint g = gl_GlobalInvocationID.x;\n"
+                "    uint l = gl_LocalInvocationID.x;\n"
+                "    s[l] = a[g] * b[g];\n"
+                "    subgroupBarrier();\n"
+                "    d[g] = s[63u - l];\n"
+                "}\n",
+                td_p,
+                "atk_subgroup_barrier",
+            )
+            ok4, r4 = validate_matmul_spirv_semantics(spv_sg_bar, op="mul_mm_scalar")
+            self.assertFalse(ok4)
+            self.assertIn("spv_missing_workgroup_scope_barrier", r4)
+
+            # Attack 5: guarded barrier inside non-dominating branch before shared-memory read
+            spv_guarded_bar = compile_glsl(
+                "#version 450\n"
+                "layout(local_size_x = 64) in;\n"
+                "layout(push_constant) uniform PC { uint never; } pc;\n"
+                "layout(set = 0, binding = 0) readonly buffer A { float a[]; };\n"
+                "layout(set = 0, binding = 1) readonly buffer B { float b[]; };\n"
+                "layout(set = 0, binding = 2) writeonly buffer D { float d[]; };\n"
+                "shared float s[64];\n"
+                "void main() {\n"
+                "    uint g = gl_GlobalInvocationID.x;\n"
+                "    uint l = gl_LocalInvocationID.x;\n"
+                "    s[l] = a[g] * b[g];\n"
+                "    if (pc.never == 12345u) { barrier(); }\n"
+                "    d[g] = s[63u - l];\n"
+                "}\n",
+                td_p,
+                "atk_guarded_barrier",
+            )
+            ok5, r5 = validate_matmul_spirv_semantics(spv_guarded_bar, op="mul_mm_scalar")
+            self.assertFalse(ok5)
+            self.assertIn("spv_workgroup_barrier_does_not_dominate_read", r5)
+
+        # Cleanup check: Apple M4 (KosmicKrisp) probe overridden to MoltenVK yields clean slug (no stacked suffixes)
+        m4_mvk = synthesize_device_profile(replace(get_reference_probe("apple_m4_kk"), driver_name="MoltenVK"))
+        self.assertEqual(m4_mvk.name, "unseen_apple_m4_moltenvk")
+        self.assertEqual(canonical_export_device_name(m4_mvk), "unseen_apple_m4_moltenvk")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -328,7 +328,7 @@ def validate_matmul_spirv_semantics(
     *,
     op: Optional[str] = None,
 ) -> Tuple[bool, Tuple[str, ...]]:
-    """Fail-closed binary SPIR-V verifier: compute entry, SSBO bindings, SSA load->compute->store taint, and barriers."""
+    """Fail-closed binary SPIR-V verifier: compute entry, set=0 SSBO bindings, SSA taint, no constant output stores, and dominating Workgroup barriers."""
     if not is_valid_spirv_bytes(spv_bytes):
         return False, ("spv_invalid_header",)
 
@@ -338,7 +338,18 @@ def validate_matmul_spirv_semantics(
     OP_EXT_INST_IMPORT = 11
     OP_EXT_INST = 12
     OP_ENTRY_POINT = 15
+    OP_TYPE_INT = 21
     OP_TYPE_POINTER = 32
+    OP_CONSTANT_TRUE = 41
+    OP_CONSTANT_FALSE = 42
+    OP_CONSTANT = 43
+    OP_CONSTANT_COMPOSITE = 44
+    OP_CONSTANT_NULL = 46
+    OP_SPEC_CONSTANT_TRUE = 48
+    OP_SPEC_CONSTANT_FALSE = 49
+    OP_SPEC_CONSTANT = 50
+    OP_SPEC_CONSTANT_COMPOSITE = 51
+    OP_SPEC_CONSTANT_OP = 52
     OP_FUNCTION = 54
     OP_FUNCTION_PARAMETER = 55
     OP_FUNCTION_END = 56
@@ -361,6 +372,10 @@ def validate_matmul_spirv_semantics(
     OP_BITCOUNT = 205
     OP_CONTROL_BARRIER = 224
     OP_PHI = 245
+    OP_LABEL = 248
+    OP_BRANCH = 249
+    OP_BRANCH_CONDITIONAL = 250
+    OP_SWITCH = 251
     OP_RETURN_VALUE = 254
     OP_SDOT = 4450
     OP_UDOT = 4451
@@ -375,16 +390,39 @@ def validate_matmul_spirv_semantics(
     OP_COOPMAT_STORE_NV = 5358
     OP_COOPMAT_MULADD_NV = 5360
 
-    DEC_BINDING = 33
     DEC_BLOCK = 2
     DEC_BUFFER_BLOCK = 3
+    DEC_BINDING = 33
+    DEC_DESCRIPTOR_SET = 34
     SC_UNIFORM = 2
     SC_WORKGROUP = 4
     SC_PRIVATE = 6
     SC_FUNCTION = 7
     SC_STORAGE_BUFFER = 12
+    SCOPE_WORKGROUP = 2
     EXEC_MODEL_GLCOMPUTE = 5
     GLSL_STD_450_FMA = 50
+
+    CONSTANT_DEF_OPS = frozenset({
+        OP_CONSTANT_TRUE,
+        OP_CONSTANT_FALSE,
+        OP_CONSTANT,
+        OP_CONSTANT_COMPOSITE,
+        OP_CONSTANT_NULL,
+        OP_SPEC_CONSTANT_TRUE,
+        OP_SPEC_CONSTANT_FALSE,
+        OP_SPEC_CONSTANT,
+        OP_SPEC_CONSTANT_COMPOSITE,
+        OP_SPEC_CONSTANT_OP,
+    })
+
+    # Trivial constant-only wrapper ops that preserve constantness when all operands are constant
+    CONST_WRAPPER_OPS = frozenset({
+        OP_COPY_OBJECT,
+        OP_COMPOSITE_CONSTRUCT,
+        109, 110, 111, 112, 113, 114, 115, 116,  # Convert / QuantizeToF16
+        124,  # OpBitcast
+    })
 
     # Multiply / FMA / dot / coopmat / popcount compute ops that seed computed_from_inputs
     COMPUTE_SEED_OPS = frozenset({
@@ -421,18 +459,25 @@ def validate_matmul_spirv_semantics(
     })
 
     has_compute_entry = False
+    entry_fn_id: Optional[int] = None
     glsl_std_ids: set[int] = set()
+    int_type_ids: set[int] = set()
+    int_const_val: Dict[int, int] = {}
+    const_ids: set[int] = set()
     ptr_storage_class: Dict[int, int] = {}
     ptr_pointee_type: Dict[int, int] = {}
     struct_block_types: set[int] = set()
     var_storage_class: Dict[int, int] = {}
     var_type_id: Dict[int, int] = {}
     var_binding: Dict[int, int] = {}
+    var_descriptor_set: Dict[int, int] = {}
 
     fn_params: Dict[int, List[int]] = {}
     fn_returns: Dict[int, List[int]] = {}
+    fn_insns: Dict[int, List[Tuple[int, Tuple[int, ...]]]] = {}
     has_workgroup_var = False
     has_barrier = False
+    has_workgroup_scope_barrier = False
 
     idx = 5
     insns: List[Tuple[int, Tuple[int, ...]]] = []
@@ -446,11 +491,13 @@ def validate_matmul_spirv_semantics(
         insns.append((opcode, ops))
         idx += wc
 
-    # Pass 1: declarations, decorations, types, variables, and function signatures
+    # Pass 1: declarations, decorations, types, constants, variables, and function bodies
     cur_fn: Optional[int] = None
     for opcode, ops in insns:
         if opcode == OP_ENTRY_POINT and len(ops) >= 2 and ops[0] == EXEC_MODEL_GLCOMPUTE:
             has_compute_entry = True
+            if entry_fn_id is None:
+                entry_fn_id = ops[1]
         elif opcode == OP_EXT_INST_IMPORT and len(ops) >= 2:
             raw_name = struct.pack(f"<{len(ops) - 1}I", *ops[1:])
             name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
@@ -460,31 +507,47 @@ def validate_matmul_spirv_semantics(
             target, dec = ops[0], ops[1]
             if dec == DEC_BINDING and len(ops) >= 3:
                 var_binding[target] = ops[2]
+            elif dec == DEC_DESCRIPTOR_SET and len(ops) >= 3:
+                var_descriptor_set[target] = ops[2]
             elif dec in (DEC_BLOCK, DEC_BUFFER_BLOCK):
                 struct_block_types.add(target)
+        elif opcode == OP_TYPE_INT and len(ops) >= 2:
+            int_type_ids.add(ops[0])
         elif opcode == OP_TYPE_POINTER and len(ops) >= 3:
             ptr_storage_class[ops[0]] = ops[1]
             ptr_pointee_type[ops[0]] = ops[2]
+        elif opcode in CONSTANT_DEF_OPS and len(ops) >= 2:
+            res_ty, res_id = ops[0], ops[1]
+            const_ids.add(res_id)
+            if opcode in (OP_CONSTANT, OP_SPEC_CONSTANT) and res_ty in int_type_ids and len(ops) >= 3:
+                int_const_val[res_id] = ops[2]
         elif opcode == OP_VARIABLE and len(ops) >= 3:
             res_ty, res_id, sc = ops[0], ops[1], ops[2]
             var_storage_class[res_id] = sc
             var_type_id[res_id] = res_ty
             if sc == SC_WORKGROUP:
                 has_workgroup_var = True
-        elif opcode == OP_CONTROL_BARRIER:
-            has_barrier = True
         elif opcode == OP_FUNCTION and len(ops) >= 2:
             cur_fn = ops[1]
             fn_params[cur_fn] = []
             fn_returns[cur_fn] = []
-        elif opcode == OP_FUNCTION_PARAMETER and len(ops) >= 2 and cur_fn is not None:
-            fn_params[cur_fn].append(ops[1])
-        elif opcode == OP_RETURN_VALUE and len(ops) >= 1 and cur_fn is not None:
-            fn_returns[cur_fn].append(ops[0])
+            fn_insns[cur_fn] = []
         elif opcode == OP_FUNCTION_END:
             cur_fn = None
+        elif cur_fn is not None:
+            fn_insns[cur_fn].append((opcode, ops))
+            if opcode == OP_FUNCTION_PARAMETER and len(ops) >= 2:
+                fn_params[cur_fn].append(ops[1])
+            elif opcode == OP_RETURN_VALUE and len(ops) >= 1:
+                fn_returns[cur_fn].append(ops[0])
+            elif opcode == OP_CONTROL_BARRIER:
+                has_barrier = True
+                if len(ops) >= 1 and int_const_val.get(ops[0]) == SCOPE_WORKGROUP:
+                    has_workgroup_scope_barrier = True
 
     storage_vars: set[int] = set()
+    set0_storage_vars: set[int] = set()
+    workgroup_vars: set[int] = set()
     mem_vars: set[int] = set()  # Workgroup / Function / Private memory slots
     bound_storage_bindings: set[int] = set()
     ptr_root_var: Dict[int, int] = {}
@@ -498,13 +561,18 @@ def validate_matmul_spirv_semantics(
         if is_ssbo:
             storage_vars.add(vid)
             ptr_root_var[vid] = vid
-            if vid in var_binding:
-                bound_storage_bindings.add(var_binding[vid])
+            # Require explicit DescriptorSet == 0 so layout(set=1, binding=2) cannot spoof set=0 SSBOs
+            if var_descriptor_set.get(vid) == 0:
+                set0_storage_vars.add(vid)
+                if vid in var_binding:
+                    bound_storage_bindings.add(var_binding[vid])
         elif sc in (SC_WORKGROUP, SC_FUNCTION, SC_PRIVATE):
             mem_vars.add(vid)
             ptr_root_var[vid] = vid
+            if sc == SC_WORKGROUP:
+                workgroup_vars.add(vid)
 
-    # Pass 2: fixed-point SSA + memory-slot + inter-procedural load -> compute -> store taint analysis
+    # Pass 2: fixed-point SSA + memory-slot + inter-procedural load -> compute -> store taint & const propagation
     input_tainted: set[int] = set()
     computed_from_inputs: set[int] = set()
     var_input_tainted: set[int] = set()
@@ -512,6 +580,7 @@ def validate_matmul_spirv_semantics(
     storage_load_bindings: set[int] = set()
     storage_store_bindings: set[int] = set()
     binding2_computed_store = False
+    binding2_constant_store = False
     any_storage_load = False
     any_storage_store = False
     has_compute_op = False
@@ -534,6 +603,9 @@ def validate_matmul_spirv_semantics(
                     changed = True
                 if src in computed_from_inputs and res_id not in computed_from_inputs:
                     computed_from_inputs.add(res_id)
+                    changed = True
+                if src in const_ids and res_id not in const_ids and res_id not in input_tainted:
+                    const_ids.add(res_id)
                     changed = True
             elif opcode == OP_PHI and len(ops) >= 4:
                 res_id = ops[1]
@@ -572,12 +644,12 @@ def validate_matmul_spirv_semantics(
             elif opcode in (OP_LOAD, OP_COOPMAT_LOAD_KHR, OP_COOPMAT_LOAD_NV) and len(ops) >= 3:
                 res_id, ptr = ops[1], ops[2]
                 root = ptr_root_var.get(ptr)
-                if root in storage_vars:
+                if root in set0_storage_vars:
                     any_storage_load = True
                     b_idx = var_binding.get(root)
                     if b_idx is not None:
                         storage_load_bindings.add(b_idx)
-                    # Input SSBO bindings (0, 1, or any non-output binding) seed input_tainted
+                    # Input SSBO bindings (0, 1, or any non-output set=0 binding) seed input_tainted
                     if b_idx != 2 and res_id not in input_tainted:
                         input_tainted.add(res_id)
                         changed = True
@@ -591,13 +663,16 @@ def validate_matmul_spirv_semantics(
             elif opcode in (OP_STORE, OP_COOPMAT_STORE_KHR, OP_COOPMAT_STORE_NV) and len(ops) >= 2:
                 ptr, val = ops[0], ops[1]
                 root = ptr_root_var.get(ptr)
-                if root in storage_vars:
+                if root in set0_storage_vars:
                     any_storage_store = True
                     b_idx = var_binding.get(root)
                     if b_idx is not None:
                         storage_store_bindings.add(b_idx)
-                    if b_idx == 2 and val in computed_from_inputs:
-                        binding2_computed_store = True
+                    if b_idx == 2:
+                        if val in computed_from_inputs:
+                            binding2_computed_store = True
+                        if val in const_ids and val not in computed_from_inputs:
+                            binding2_constant_store = True
                 elif root in mem_vars:
                     if val in input_tainted and root not in var_input_tainted:
                         var_input_tainted.add(root)
@@ -680,8 +755,142 @@ def validate_matmul_spirv_semantics(
                 if any(o in computed_from_inputs for o in data_ops) and res_id not in computed_from_inputs:
                     computed_from_inputs.add(res_id)
                     changed = True
+                if (
+                    opcode in CONST_WRAPPER_OPS
+                    and data_ops
+                    and all(o in const_ids for o in data_ops)
+                    and res_id not in const_ids
+                    and res_id not in input_tainted
+                ):
+                    const_ids.add(res_id)
+                    changed = True
         if not changed:
             break
+
+    # Pass 3: Entry-function CFG + dominator check for Workgroup-scope barriers before Workgroup reads
+    wg_barrier_dominates_read = True
+    if has_workgroup_var and has_workgroup_scope_barrier and entry_fn_id is not None and entry_fn_id in fn_insns:
+        # Propagate Workgroup-scope barrier and Workgroup load presence across helper functions
+        fn_has_wg_bar: Dict[int, bool] = {fid: False for fid in fn_insns}
+        fn_has_wg_load: Dict[int, bool] = {fid: False for fid in fn_insns}
+        for fid, body in fn_insns.items():
+            for opc, fops in body:
+                if opc == OP_CONTROL_BARRIER and len(fops) >= 1 and int_const_val.get(fops[0]) == SCOPE_WORKGROUP:
+                    fn_has_wg_bar[fid] = True
+                elif opc in (OP_LOAD, OP_COOPMAT_LOAD_KHR, OP_COOPMAT_LOAD_NV) and len(fops) >= 3:
+                    if ptr_root_var.get(fops[2]) in workgroup_vars:
+                        fn_has_wg_load[fid] = True
+        for _ in range(8):
+            c_fn = False
+            for fid, body in fn_insns.items():
+                for opc, fops in body:
+                    if opc == OP_FUNCTION_CALL and len(fops) >= 3:
+                        callee = fops[2]
+                        if fn_has_wg_bar.get(callee, False) and not fn_has_wg_bar[fid]:
+                            fn_has_wg_bar[fid] = True
+                            c_fn = True
+                        if fn_has_wg_load.get(callee, False) and not fn_has_wg_load[fid]:
+                            fn_has_wg_load[fid] = True
+                            c_fn = True
+            if not c_fn:
+                break
+
+        # Partition entry function into basic blocks
+        succs: Dict[int, List[int]] = {}
+        first_bar_pos: Dict[int, int] = {}
+        last_load_pos: Dict[int, int] = {}
+        entry_lbl: Optional[int] = None
+        cur_lbl: Optional[int] = None
+        pos_in_blk = 0
+        for opc, fops in fn_insns[entry_fn_id]:
+            if opc == OP_LABEL and len(fops) >= 1:
+                cur_lbl = fops[0]
+                if entry_lbl is None:
+                    entry_lbl = cur_lbl
+                succs.setdefault(cur_lbl, [])
+                pos_in_blk = 0
+            elif cur_lbl is not None:
+                pos_in_blk += 1
+                is_wg_bar = (
+                    opc == OP_CONTROL_BARRIER
+                    and len(fops) >= 1
+                    and int_const_val.get(fops[0]) == SCOPE_WORKGROUP
+                ) or (
+                    opc == OP_FUNCTION_CALL
+                    and len(fops) >= 3
+                    and fn_has_wg_bar.get(fops[2], False)
+                )
+                is_wg_ld = (
+                    opc in (OP_LOAD, OP_COOPMAT_LOAD_KHR, OP_COOPMAT_LOAD_NV)
+                    and len(fops) >= 3
+                    and ptr_root_var.get(fops[2]) in workgroup_vars
+                ) or (
+                    opc == OP_FUNCTION_CALL
+                    and len(fops) >= 3
+                    and fn_has_wg_load.get(fops[2], False)
+                )
+                if is_wg_bar and cur_lbl not in first_bar_pos:
+                    first_bar_pos[cur_lbl] = pos_in_blk
+                if is_wg_ld:
+                    last_load_pos[cur_lbl] = pos_in_blk
+                if opc == OP_BRANCH and len(fops) >= 1:
+                    succs[cur_lbl] = [fops[0]]
+                elif opc == OP_BRANCH_CONDITIONAL and len(fops) >= 3:
+                    succs[cur_lbl] = [fops[1], fops[2]]
+                elif opc == OP_SWITCH and len(fops) >= 2:
+                    succs[cur_lbl] = [fops[1]] + list(fops[3::2])
+
+        if entry_lbl is not None and last_load_pos:
+            # Reachable blocks from entry_lbl
+            reachable: set[int] = set()
+            stack = [entry_lbl]
+            while stack:
+                b = stack.pop()
+                if b in reachable:
+                    continue
+                reachable.add(b)
+                for s in succs.get(b, ()):
+                    if s not in reachable and s in succs:
+                        stack.append(s)
+
+            preds: Dict[int, List[int]] = {b: [] for b in reachable}
+            for b in reachable:
+                for s in succs.get(b, ()):
+                    if s in preds:
+                        preds[s].append(b)
+
+            # Iterative dominator sets over reachable CFG blocks
+            dom: Dict[int, set[int]] = {
+                b: ({entry_lbl} if b == entry_lbl else set(reachable))
+                for b in reachable
+            }
+            for _ in range(64):
+                d_changed = False
+                for b in reachable:
+                    if b == entry_lbl:
+                        continue
+                    ps = preds.get(b, [])
+                    if not ps:
+                        continue
+                    inter = set(dom[ps[0]])
+                    for p in ps[1:]:
+                        inter &= dom[p]
+                    new_dom = inter | {b}
+                    if new_dom != dom[b]:
+                        dom[b] = new_dom
+                        d_changed = True
+                if not d_changed:
+                    break
+
+            reachable_load_blks = [b for b in last_load_pos if b in reachable]
+            if reachable_load_blks:
+                wg_barrier_dominates_read = any(
+                    (
+                        any(d in first_bar_pos for d in (dom[b] - {b}))
+                        or (b in first_bar_pos and first_bar_pos[b] < last_load_pos[b])
+                    )
+                    for b in reachable_load_blks
+                )
 
     reasons: List[str] = []
     if not has_compute_entry:
@@ -696,13 +905,20 @@ def validate_matmul_spirv_semantics(
         reasons.append("spv_missing_output_store")
     elif 2 in bound_storage_bindings and 2 not in storage_store_bindings:
         reasons.append("spv_missing_binding2_output_store")
+    if binding2_constant_store:
+        reasons.append("spv_constant_output_store")
     if not has_compute_op:
         reasons.append("spv_missing_matmul_compute")
     elif 2 in storage_store_bindings and not binding2_computed_store:
         reasons.append("output_not_derived_from_input_compute")
-    # Unconditional barrier invariant: any shader using Workgroup shmem MUST contain OpControlBarrier
-    if has_workgroup_var and not has_barrier:
-        reasons.append("spv_missing_workgroup_barrier")
+    # Unconditional barrier invariant: any shader using Workgroup shmem MUST contain a dominating Workgroup-scope barrier
+    if has_workgroup_var:
+        if not has_barrier:
+            reasons.append("spv_missing_workgroup_barrier")
+        elif not has_workgroup_scope_barrier:
+            reasons.append("spv_missing_workgroup_scope_barrier")
+        elif not wg_barrier_dominates_read:
+            reasons.append("spv_workgroup_barrier_does_not_dominate_read")
 
     return len(reasons) == 0, tuple(reasons)
 

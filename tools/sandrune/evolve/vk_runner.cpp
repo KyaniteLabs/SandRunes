@@ -1897,12 +1897,17 @@ static uint32_t parse_strict_u32(const std::string& s, const char* flag) {
 }
 
 static std::vector<std::pair<uint32_t, uint32_t>> parse_spec_map(const std::string& raw_m, const char* flag) {
+    if (raw_m.empty() || raw_m.back() == ',') {
+        throw std::runtime_error(std::string("Empty token in ") + flag + ": " + raw_m);
+    }
     std::vector<std::pair<uint32_t, uint32_t>> out;
     std::unordered_set<uint32_t> seen_ids;
     std::stringstream ss(raw_m);
     std::string tok;
     while (std::getline(ss, tok, ',')) {
-        if (tok.empty()) continue;
+        if (tok.empty()) {
+            throw std::runtime_error(std::string("Empty token in ") + flag + ": " + raw_m);
+        }
         size_t eq = tok.find('=');
         if (eq == std::string::npos || eq == 0 || eq + 1 >= tok.size()) {
             throw std::runtime_error(std::string("Invalid ") + flag + " token (expected id=val): " + tok);
