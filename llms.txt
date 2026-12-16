@@ -1,14 +1,19 @@
 # SandRunes
 
-> Apple Silicon Linux local AI inference engine (`KyaniteLabs/sandrune`) built on `llama.cpp` + Mesa Honeykrisp Vulkan 1.4 with live Apple AGX `0x6f` hardware matrix cores (`VK_KHR_cooperative_matrix`), 1-bit `Q1_0` Zero-`pcw` Bit-Plane Popcount, MoE `MUL_MAT_ID` batching, and Zero-Bounce UMA loading.
+> Cross-vendor Vulkan and bare-metal LLM inference engine (`KyaniteLabs/SandRunes`) built on `llama.cpp`, paired with `SandRunes-Evolve`, a closed-loop evolutionary kernel optimizer verified across Apple Silicon (Linux Honeykrisp `0x6f` + macOS MoltenVK/KosmicKrisp/Metal), NVIDIA Turing+, AMD RDNA2 (`RADV`), Intel UHD Gen9 (`ANV`), Windows, Android NDK, iOS/iPadOS, and OS-less Bare-Metal UEFI (`x86-64` & `ARM64` SMP).
 
-SandRunes `v0.6.0` supports 185 model architectures across all 30 GGUF data types on Asahi and Omarchy Linux ARM64 plus NVIDIA, AMD RADV, and Intel ANV Vulkan, verified by full all-op `test-backend-ops` sweeps under both stock Mesa 26.3.1 and live `HK_ENABLE_COOPMAT=1` plus a 14-check verification & property-testing suite (10 Z3 SMT equation models, explicit-state BFS model checking, 2 SymPy checks, and 2,500 Hypothesis CLI fuzz cases).
+SandRunes (latest tag `v0.6.0` + post-`v0.6.0` `main`) supports 185 model architectures across all 29 GGUF data types. Correctness is verified by full all-op `test-backend-ops` sweeps across Apple, NVIDIA, AMD, and Intel GPUs, QEMU/OVMF/AAVMF bare-metal SMP parity runs, `14/14` core checks in `tools/sandrune/verify_formal.py`, `10` standalone Z3/SymPy/Hypothesis verifiers run by `tools/sandrune/preflight_check.py`, and compiled-SPIR-V Z3 verification in `tools/sandrune/verify_spirv/`.
 
 ## Core Documentation
 
-- [README.md](README.md): Project overview, architecture diagram, verified M1 Pro benchmarks, 30 GGUF types, Omarchy/CLI quickstart, isolated Mesa `0x6f` guide, formal proofs, honest falsifications, and FAQ.
-- [AGENTS.md](AGENTS.md): Machine-first instructions for AI coding agents — repo layout, build/test/bench/formal commands, complete environment variable table, non-negotiable AGX `0x6f` and cache invariants, and verification gates.
-- [docs/sandrune/MAC-PARITY-BLUEPRINT.md](docs/sandrune/MAC-PARITY-BLUEPRINT.md): Apple Silicon block inventory, phased parity roadmap, and live M1 Pro hardware execution receipts.
+- [README.md](README.md): Project overview, cross-vendor & multi-platform headline results, `SandRunes-Evolve`, multi-platform & bare-metal support, architecture diagram, honest falsifications, verified benchmarks, and FAQ.
+- [AGENTS.md](AGENTS.md): Machine-first instructions for AI coding agents: repo layout, build/test/bench/formal commands, environment variable table, hardware invariants, and verification gates.
+- [docs/sandrune/INDEX.md](docs/sandrune/INDEX.md): Cross-document engineering hub with quick-lookup table for humans and agents.
+- [docs/sandrune/REVIEW-CHECKLIST.md](docs/sandrune/REVIEW-CHECKLIST.md): Reviewer checklist for custom Vulkan SoA layouts, graph fusions, and two-sided FP16 bounds.
+- [tools/sandrune/evolve/README.md](tools/sandrune/evolve/README.md): `SandRunes-Evolve` closed-loop kernel optimizer (MAP-Elites, `GF(2)` layout search, persistent ABBA/BAAB `vk_runner.cpp`, 5-fold CV Ridge surrogate, Kill Gate, and idempotent patch export).
+- [baremetal/README.md](baremetal/README.md): Optional OS-less Bare-Metal UEFI engine (`BOOTX64.EFI` & `BOOTAA64.EFI` SMP, strict W^X paging, PCIe ECAM/GPU probe, native CPU Evolve) and [Steam Deck bare-metal guide](baremetal/docs/STEAMDECK-BAREMETAL.md).
+- [docs/sandrune/MAC-PARITY-BLUEPRINT.md](docs/sandrune/MAC-PARITY-BLUEPRINT.md): Apple Silicon (`M1`-`M4`) block inventory, optimization levers, and M1 Pro hardware execution receipts.
+- [docs/sandrune/receipts/APPLE-M4-QWEN4-35B-PR58-RECEIPT.md](docs/sandrune/receipts/APPLE-M4-QWEN4-35B-PR58-RECEIPT.md): Live Apple M4 MacBook Air MoltenVK & KosmicKrisp ABBA receipts and `1,004/1,004` targeted parity (`Qwen4-35B-A3B-GSQ-RCO-Q3_K`, PR #58).
 - [docs/sandrune/MESA-HONEYKRISP-COOPMAT-RFC.md](docs/sandrune/MESA-HONEYKRISP-COOPMAT-RFC.md): Mesa 27.0 Honeykrisp `VK_KHR_cooperative_matrix` design, AGX `0x6f` ISA encoding, 32-lane mapping, and `drm/asahi` `VK_EXT_external_memory_host` status.
 - [docs/build.md](docs/build.md): Upstream CMake build instructions and backend options.
 - [docs/ops.md](docs/ops.md): GGML operator reference across supported backends.
@@ -16,49 +21,32 @@ SandRunes `v0.6.0` supports 185 model architectures across all 30 GGUF data type
 
 ## Source Code & Shaders
 
-- [ggml/src/ggml-vulkan/ggml-vulkan.cpp](ggml/src/ggml-vulkan/ggml-vulkan.cpp): SandRunes GGML Vulkan backend (`v0.6.0`) — 16-warp `128x128 BK=64` dense, 8-warp `128x32 BK=64` (`WM=16, WN=32`) and `128x64 BK=64` MoE AGX `0x6f` coopmat tiles with subgroup `MUL_MAT_ID` store barrier, native `Q1_0_SB8` `mul_mm`, DP4A `uvec4 packed128` `Q4_K`/`Q5_K`, `RMS_NORM_SANDWICH`/`ADD_RMS_NORM_MUL`/`SSM_CONV_MUL` graph fusions, `RMS_NORM` subgroup reduction, per-quant AGX matvec dispatch (`sg2_nr4`/`sg2_nr6`, `MMID_BATCH`, `tpe` tile selection, `prefer_f16_b`), auto M1–M4 core detection, `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, and `SANDRUNE_PROF=1`.
-- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp): Cooperative-matrix matmul shader with Row-Major `buf_b_rm` (`COOPMAT_B_ROW_MAJOR`) and safe `COOPMAT_STAGE_ALIAS_BUF_A` shared-memory aliasing (`32.0 KiB` exact at `128x128 BK=64`).
-- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl](ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl): Prefill dequantization kernels including single-`uvec4` `Q4_K`/`Q5_K` headers, zero-`i2f` FP16 bit-cast dequant (`Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`), and `BK=64` support for `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`F8_E4M3`.
-- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp): 8-lane 128-bit `uvec4` coalesced `Q4_K` decode shader using zero-`i2f` `0x6400`/`0x5400` FP16 bit-casting (`286.96 us`, `115.1 GB/s`) and portable `gl_Subgroup*` math.
-- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp): 8-lane 128-bit `uvec4` coalesced `Q5_K` decode shader (`block_q5_K_packed128`, `176 B`, `373.89 us`, `108.0 GB/s`).
-- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q2_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q2_k.comp): Zero-`i2f` `Q2_K` decode shader (`sg2_nr4`, `489.70 us`).
-- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q3_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q3_k.comp): Zero-`i2f` `Q3_K` decode shader (`sg2_nr6`, `514.27 us`).
-- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp): `pack32` `Q6_K` decode shader (`sg4_nr2`, `510.98 us`).
-- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp): Standard quant & non-quant matvec shader with zero-`i2f` XOR-`0x80` `Q8_0`, `sh_agx_pair[256]` FP16 pair-LUT for `Q4_0`/`IQ4_NL`/`MXFP4`, and 128-bit `F32` aligned loads.
-- [ggml/src/ggml-vulkan/vulkan-shaders/types.glsl](ggml/src/ggml-vulkan/vulkan-shaders/types.glsl): Packed GGUF block layouts including `block_q4_K_packed128` (`144 B`) and `block_q5_K_packed128` (`176 B`).
-- [ggml/src/ggml-vulkan/ggml-vulkan-common.h](ggml/src/ggml-vulkan/ggml-vulkan-common.h): Shared Vulkan backend helpers, Honeykrisp driver detection, and environment variable parsers.
-- [ggml/src/ggml-vulkan/ggml-vulkan-types.h](ggml/src/ggml-vulkan/ggml-vulkan-types.h): Vulkan device capability flags, pipeline cache state, and matmul tile configuration structs.
-- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_pc.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_pc.comp): Default 1-bit `Q1_0` Zero-`pcw` Two's-Complement Bit-Plane Popcount matvec shader using 8-block Superblock SoA (`144 B`).
-- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_q1_0_pc.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_q1_0_pc.comp): Batched `Q1_0` bit-plane popcount matrix multiplication shader.
-- [ggml/src/ggml-vulkan/vulkan-shaders/quantize_q1_0_planes.comp](ggml/src/ggml-vulkan/vulkan-shaders/quantize_q1_0_planes.comp): Activation bit-plane quantization shader (`B=4/6/8`) feeding `Q1_0` popcount kernels.
-- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_lut4.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_lut4.comp): Opt-in (`GGML_VK_Q1_0_LUT4=1`) T-MAC 4-bit LUT threadgroup-SRAM shader.
-- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq1_0.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq1_0.comp): Multi-subgroup BitNet b1.58 `TQ1_0` matvec shader tuned for Apple AGX.
-- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq2_0.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq2_0.comp): Multi-subgroup BitNet `TQ2_0` matvec shader tuned for Apple AGX.
-- [src/llama-model-loader.cpp](src/llama-model-loader.cpp): Zero-Bounce UMA loader applying `posix_fadvise(POSIX_FADV_DONTNEED)` across both `mmap` and `read()` paths.
-- [src/models/kyanite_engram_v2.hpp](src/models/kyanite_engram_v2.hpp): Zero-VRAM CPU-resident `.keng` Engram v2 memory table runtime (`KYANITE_ENGRAM_PATH`).
-- [src/models/lfm2moe.cpp](src/models/lfm2moe.cpp): `.kloop` v2 recurrent depth-loop integration (`LFM2_LOOP_ADAPTER`, `LFM2_LOOP_PASSES`) and Engram v2 hook.
+- [ggml/src/ggml-vulkan/ggml-vulkan.cpp](ggml/src/ggml-vulkan/ggml-vulkan.cpp): SandRunes cross-vendor GGML Vulkan backend (`v0.6.0` + post-`v0.6.0` `main`): Apple Honeykrisp `0x6f` tiles & `_agx` decode roof, macOS M1/M4 MoltenVK & KosmicKrisp tuning, NVIDIA Turing+ DP4A + evolved `cm1`, AMD RDNA2 `RADV` MMQ/MMVQ, Intel UHD Gen9 zero-spill SIMD8/16, FP32-safe fused QKV/SwiGLU decode, partial GQA FlashAttention folding, native `top_k_rows` QSA & GDN fusions, lossless SB8/SB16/SB2 SoA repacks, self-healing atomic `VkPipelineCache`, and `SANDRUNE_PROF=1`.
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp) & [mul_mm_funcs.glsl](ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl): Cooperative-matrix and scalar matmul shaders with Row-Major `buf_b_rm`, `COOPMAT_STAGE_ALIAS_BUF_A`, `ROLL_SCALAR_K`, and zero-`i2f` FP16 dequantization.
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_fused.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_fused.comp) & [mul_mat_vecq_fused.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq_fused.comp): FP32-safe fused 3-output QKV and Gate+Up SwiGLU decode shaders (FP32-B and DP4A `Q8_1`, including `Q5_K`, `IQ4_NL`, `IQ4_NL_SB8`).
+- [ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp](ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp): Scalar FlashAttention shader with generalized partial GQA folding (`<= 8`) and unconditional FP32 output accumulation.
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp), [mul_mat_vec_q5_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp), [mul_mat_vec_q2_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q2_k.comp), [mul_mat_vec_q3_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q3_k.comp), [mul_mat_vec_q6_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp), [mul_mat_vec.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp), & [types.glsl](ggml/src/ggml-vulkan/vulkan-shaders/types.glsl): Quantized decode shaders (`Q4_K`/`Q5_K` 8-lane `uvec4` with FP32 accumulators, zero-`i2f` K-quants & `Q8_0`, `IQ4_XS` `1/16` prescale, `SB8`/`SB16`/`SB2` striped SoA).
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_pc.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_pc.comp), [mul_mm_q1_0_pc.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_q1_0_pc.comp), & [quantize_q1_0_planes.comp](ggml/src/ggml-vulkan/vulkan-shaders/quantize_q1_0_planes.comp): 1-bit `Q1_0` Zero-`pcw` Two's-Complement Bit-Plane Popcount + `144 B` SB8 kernels.
+- [src/llama-model-loader.cpp](src/llama-model-loader.cpp): Zero-Bounce UMA loader applying `posix_fadvise(POSIX_FADV_DONTNEED)` across `mmap` and `read()` plus multi-view GGUF support.
+- [src/models/kyanite_engram_v2.hpp](src/models/kyanite_engram_v2.hpp), [src/models/lfm2moe.cpp](src/models/lfm2moe.cpp), & [src/models/minicpm5-moe.cpp](src/models/minicpm5-moe.cpp): Optional runtime loaders for CPU-resident `.keng` Engram v2 tables (POSIX/Win32) and `.kloop` recurrent passes / MoE `k(l)` schedules.
 
-## Formal Verification & Benchmarks
+## Evolution, Roofline & Formal Verification
 
-- [tools/sandrune/verify_formal.py](tools/sandrune/verify_formal.py): 4-method verification suite — 10 Z3 SMT equation models (`0x6f` bijection, `0x6f` 64-bit encoder, `Q1_0` popcount exactness, `agx_ra` non-overlap, cgroup bounds, zero-`i2f` FP16 bit-cast identities, `COOPMAT_STAGE_ALIAS_BUF_A` OOB-impossibility & 32 KiB shmem budgets, `COOPMAT_B_ROW_MAJOR` bounds, `Q1_0_SB8` bit-unpacking & `B4`/`B6`/`B8` zero-bias, `IQ4_XS` `1/16` FP16 exactness safe to `|b|=2,063` & exact at `2^-19` + DP4A `Q4_K`/`Q5_K` `uvec4` `packed128` bijection), explicit-state BFS model check on `VkPipelineCache` (`55` states / `90` interleavings), 2 SymPy checks (`SB8` `144 B`, `block_q4_K`/`q5_K_packed128` 16B alignment & 8-lane bijection, Higham FP32 bound `1.53e-5`), and `2,500` Hypothesis CLI fuzz cases.
-- [tools/llama-bench/llama-bench.cpp](tools/llama-bench/llama-bench.cpp): End-to-end prefill (`pp`) and token generation (`tg`) benchmark harness.
-- [tests/test-backend-ops.cpp](tests/test-backend-ops.cpp): Operator correctness and kernel microbenchmark suite (full all-op `test-backend-ops` PASS on both stock Mesa and `HK_ENABLE_COOPMAT=1`).
+- [tools/sandrune/preflight_check.py](tools/sandrune/preflight_check.py): Deterministic 21-check preflight gate running `verify_formal.py` (`14/14`), `10` standalone Z3/SymPy/Hypothesis verifiers, `pyflakes`, `PKGBUILD`, dash/doc sync, and strict ASCII checks.
+- [tools/sandrune/verify_formal.py](tools/sandrune/verify_formal.py): Core 4-method suite (`14/14` checks: `10` Z3 SMT models, `55`-state BFS `VkPipelineCache` check, `2` SymPy checks, `2,500` Hypothesis CLI fuzz cases).
+- [tools/sandrune/bench_memory_roof.py](tools/sandrune/bench_memory_roof.py) & [tools/sandrune/vk_roof_probe.cpp](tools/sandrune/vk_roof_probe.cpp): Standalone empirical DRAM memory-roof and layout calibrator (Vulkan 1.1+, FNV checksum validated).
+- [tools/sandrune/evolve/vk_runner.cpp](tools/sandrune/evolve/vk_runner.cpp) & [tools/sandrune/evolve/export_patch.py](tools/sandrune/evolve/export_patch.py): Persistent ABBA/BAAB Vulkan evaluator and idempotent per-device C++/GLSL patch exporter.
+- [tests/test-backend-ops.cpp](tests/test-backend-ops.cpp) & [tests/test-vk-fusion.cpp](tests/test-vk-fusion.cpp): Operator correctness, microbenchmark, and fused QKV/SwiGLU parity suites.
 
-## Omarchy & CLI Integration
+## Multi-Platform, Mobile & CLI Integration
 
-- [tools/sandrune/sandrune](tools/sandrune/sandrune): Apple Silicon Linux control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `preload`; alias: `sandrunes`) with cgroup v2 OOM guardrails, `macsmc_hwmon` AC/battery telemetry, `--coopmat`, `--moe-k`, `--loop`, and `--engram`.
-- [tools/sandrune/sandrune-tui](tools/sandrune/sandrune-tui): Zero-dependency Python `curses` terminal UI inheriting the Omarchy ANSI palette, with `--once` headless snapshot mode (alias: `sandrunes-tui`).
+- [tools/sandrune/sandrune](tools/sandrune/sandrune) (alias: `sandrunes`) & [tools/sandrune/sandrune-tui](tools/sandrune/sandrune-tui) (alias: `sandrunes-tui`): Multi-GPU cross-platform control-plane CLI and curses TUI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `preload`, `bootstrap`, `baremetal`).
+- [mobile/android/build_android.sh](mobile/android/build_android.sh): Native Android NDK `arm64-v8a` Vulkan + JNI/AAR builder.
+- [mobile/ios/build_xcframework.sh](mobile/ios/build_xcframework.sh): Native iOS/iPadOS `Metal` XCFramework + SwiftPM builder with Jetsam headroom guard.
 
-## Upstream Patches & Attribution
+## Patches, Packaging & Optional
 
 - [docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch](docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch): 13-file (`+543/-5` LOC) Mesa 27.0 Honeykrisp `VK_KHR_cooperative_matrix` (`0x6f`) patch for isolated local ICD builds.
-- [LICENSE](LICENSE): MIT License covering SandRunes and its upstream `ggml-org/llama.cpp` base.
-- [CONTRIBUTING.md](CONTRIBUTING.md): Upstream contribution guidelines and review standards.
-
-## Optional
-
-- [Omarchy Waybar Module](tools/sandrune/omarchy/waybar-sandrune.jsonc): Drop-in Waybar custom HUD calling `sandrune waybar` and launching `sandrune-tui`.
-- [Omarchy Hyprland Rules](tools/sandrune/omarchy/hyprland-sandrune.conf): Floating `980x640` windowrule and `Super+Shift+I` keybind.
-- [Arch AUR PKGBUILD](tools/sandrune/omarchy/PKGBUILD): Arch ARM packaging template for `sandrune-git` (`vulkan-asahi`, `openssl`, `llama-mtmd-cli`).
-- [Reference TOML Presets](tools/sandrune/recipes/README.md): 16 GiB MacBook presets for 15B MoE, 27B 1-bit `Q1_0`, and 64K long-context.
-- [SandRunes Docs Index](docs/sandrune/INDEX.md): Cross-document navigation hub for humans and AI agents.
+- [tools/sandrune/omarchy/PKGBUILD](tools/sandrune/omarchy/PKGBUILD), [waybar-sandrune.jsonc](tools/sandrune/omarchy/waybar-sandrune.jsonc), & [hyprland-sandrune.conf](tools/sandrune/omarchy/hyprland-sandrune.conf): Arch/Omarchy packaging and desktop HUD rules.
+- [tools/sandrune/recipes/README.md](tools/sandrune/recipes/README.md): Reference 16 GiB MacBook TOML presets.
+- [LICENSE](LICENSE) & [CONTRIBUTING.md](CONTRIBUTING.md): MIT License and contribution guidelines.
