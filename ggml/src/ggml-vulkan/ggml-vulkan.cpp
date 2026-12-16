@@ -14094,7 +14094,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
-    static const bool disable_partial_gqa = getenv("GGML_VK_FA_PARTIAL_GQA_DISABLE") != nullptr;
+    static const bool disable_partial_gqa = []() {
+        const char * env = getenv("GGML_VK_FA_PARTIAL_GQA_DISABLE");
+        return env != nullptr && atoi(env) != 0;
+    }();
     const bool intel_scalar_no_cm = ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
                                     tuning_params.path == FA_SCALAR &&
                                     !ctx->device->coopmat_support;

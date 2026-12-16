@@ -11439,6 +11439,57 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     }
 };
 
+// zero Q/K with constant V=3.0: catches FP16 output accumulator drift when row_split reduces cols_per_iter
+struct test_flash_attn_ext_const_v : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",const_v=3";
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "q"), 0.0f, 0.0f);
+        init_tensor_uniform(ggml_get_tensor(ctx, "k"), 0.0f, 0.0f);
+        init_tensor_uniform(ggml_get_tensor(ctx, "v"), 3.0f, 3.0f);
+    }
+};
+
+// opposing mask_opt tiles (tile 0 attends [0, kv/2), tile 1 attends [kv/2, kv)): catches stale mo_offset when Br < nb
+struct test_flash_attn_ext_opposing_mask_tiles : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",opposing_mask_tiles=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        if (m != nullptr) {
+            std::vector<ggml_fp16_t> data(ggml_nelements(m));
+            const int64_t half_kv = m->ne[0] / 2;
+            for (int64_t b = 0; b < m->ne[3]; ++b) {
+                for (int64_t h = 0; h < m->ne[2]; ++h) {
+                    for (int64_t q = 0; q < m->ne[1]; ++q) {
+                        const bool second_tile = (q >= 4 && q < 8);
+                        for (int64_t k = 0; k < m->ne[0]; ++k) {
+                            const int64_t i = ((b*m->ne[2] + h)*m->ne[1] + q)*m->ne[0] + k;
+                            const bool keep = second_tile ? (k >= half_kv) : (k < half_kv);
+                            data[i] = ggml_fp32_to_fp16(keep ? 0.0f : -INFINITY);
+                        }
+                    }
+                }
+            }
+            ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+        }
+    }
+};
+
 // mask with 2 heads and 2 batches, broadcast over the Q heads and batches
 struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     using test_flash_attn_ext::test_flash_attn_ext;
@@ -16887,6 +16938,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (int64_t nb : {1, 4, 8}) {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {20, 1}, 1024, nb, true, true,  8.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    // Deterministic constant-V=3 regression tests for FP32 output accumulation across partial GQA row_split transitions.
+    test_cases.emplace_back(new test_flash_attn_ext_const_v(128, 128, 2, {20, 2}, 1024, 3, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext_const_v(128, 128, 2, {16, 2}, 1024, 3, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext_const_v(128, 128, 2, {16, 2}, 4096, 1, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    // Deterministic opposing mask_opt tiles (tile 0 vs tile 1) at Br=4 with nb=5 and nb=6 (strict WG reduction active).
+    for (int64_t nb : {5, 6}) {
+        test_cases.emplace_back(new test_flash_attn_ext_opposing_mask_tiles( 64,  64, 2, {16, 1}, 2048, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, true));
+        test_cases.emplace_back(new test_flash_attn_ext_opposing_mask_tiles(128, 128, 2, {16, 1}, 2048, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, true));
     }
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192,  8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 4096,  8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
