@@ -550,6 +550,126 @@ void run_q4k_outlier_swiglu_test(
     }
 }
 
+void run_q5k_iq4nl_outlier_swiglu_test(
+        ggml_backend_t vk,
+        ggml_backend_t cpu,
+        ggml_backend_buffer_type_t vk_buft,
+        ggml_backend_buffer_type_t cpu_buft,
+        const fusion_probe & probe,
+        bool expect_fused) {
+    // Regression test for fused Q5_K and IQ4_NL/IQ4_NL_SB8 SwiGLU FP32 accumulation safety:
+    // verifies large +/-600, +1024, and +40000 outlier activations produce finite FP32 results
+    // matching CPU reference (catching any accidental FP16 product/sum accumulation).
+    const int64_t k = 256;
+    const int64_t m = 64;
+    const float outlier_vals[] = { 600.0f, 1024.0f, -600.0f, 40000.0f };
+    ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+
+    auto run_one = [&](ggml_type wtype, enum ggml_backend_buffer_usage wusage,
+                       const std::vector<uint8_t> & w_bytes, double weight_sum_per_elem, const char * prefix) {
+        for (float act_val : outlier_vals) {
+            std::vector<float> x_floats((size_t) k, act_val);
+            char label[96];
+            std::snprintf(label, sizeof(label), "%s_outlier_swiglu_x%.0f", prefix, act_val);
+
+            // Exact analytical FP64 ground truth (CPU quantizes F32 activations to Q8_0 for IQ4_NL,
+            // which introduces ~0.07% activation rounding error unrelated to FP32 GPU accumulation).
+            const double dot_exact = (double) k * weight_sum_per_elem * (double) act_val;
+            const double ref_exact = (dot_exact < -80.0) ? 0.0 : ((dot_exact / (1.0 + std::exp(-dot_exact))) * dot_exact);
+
+            ggml_context_ptr ctx_vw(ggml_init(params)), ctx_va(ggml_init(params));
+            ggml_tensor * vwg  = ggml_new_tensor_2d(ctx_vw.get(), wtype, k, m);
+            ggml_tensor * vwu  = ggml_new_tensor_2d(ctx_vw.get(), wtype, k, m);
+            ggml_tensor * vx   = ggml_new_tensor_2d(ctx_va.get(), GGML_TYPE_F32, k, 1);
+            ggml_tensor * vpad = ggml_new_tensor_1d(ctx_va.get(), GGML_TYPE_F32, CANARY_FLOATS + m + CANARY_FLOATS);
+            ggml_tensor * vd   = build_swiglu_subgraph(ctx_va.get(), SW_B1_GLU_GU, vwg, vwu, vx);
+            // Pin F32 activations on both Vulkan matmuls so DP4A devices exercise FP32-B fused kernels.
+            GGML_ASSERT(ggml_prec_set_src(vd->src[0], GGML_PREC_F32, 1));
+            GGML_ASSERT(ggml_prec_set_src(vd->src[1], GGML_PREC_F32, 1));
+            ggml_tensor * vd_guard = ggml_view_2d(ctx_va.get(), vpad, m, 1, (size_t) m * sizeof(float),
+                                                  (size_t) CANARY_FLOATS * sizeof(float));
+            vd_guard->op = vd->op;
+            vd_guard->src[0] = vd->src[0];
+            vd_guard->src[1] = vd->src[1];
+            std::memcpy(vd_guard->op_params, vd->op_params, sizeof(vd->op_params));
+
+            ggml_backend_buffer_ptr vwbuf(alloc_ctx(ctx_vw.get(), vk_buft, wusage));
+            ggml_backend_buffer_ptr vabuf(alloc_ctx(ctx_va.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+            ggml_backend_tensor_set(vwg, w_bytes.data(), 0, w_bytes.size());
+            ggml_backend_tensor_set(vwu, w_bytes.data(), 0, w_bytes.size());
+            ggml_backend_tensor_set(vx,  x_floats.data(), 0, x_floats.size() * sizeof(float));
+            init_canary_buffer(vpad, CANARY_FLOATS + m + CANARY_FLOATS);
+
+            ggml_cgraph * gf_v = ggml_new_graph(ctx_va.get());
+            ggml_build_forward_expand(gf_v, vd_guard);
+
+            probe.clear();
+            GGML_ASSERT(ggml_backend_graph_compute(vk, gf_v) == GGML_STATUS_SUCCESS);
+            const uint64_t hits = probe.count("SWIGLU_MMV");
+            if (expect_fused && hits != 1) {
+                std::fprintf(stderr, "FAIL [%s] expected SWIGLU_MMV=1, got %llu\n", label, (unsigned long long) hits);
+                std::abort();
+            }
+
+            auto got = read_guarded_floats(vpad, m, label);
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (!std::isfinite(got[i])) {
+                    std::fprintf(stderr, "FAIL [%s] non-finite output at %zu (got=%f ref=%.6g)\n",
+                        label, i, got[i], ref_exact);
+                    std::abort();
+                }
+                const double denom = std::max(1.0, std::fabs(ref_exact));
+                const double rel = std::fabs((double) got[i] - ref_exact) / denom;
+                if (rel > 1e-5) {
+                    std::fprintf(stderr, "FAIL [%s] outlier mismatch at %zu: got=%.6g ref=%.6g rel=%.6g\n",
+                        label, i, got[i], ref_exact, rel);
+                    std::abort();
+                }
+            }
+            std::printf("[PASS] SwiGLU %s (got[0]=%.2f ref=%.2f hits=%llu)\n",
+                label, got[0], ref_exact, (unsigned long long) hits);
+        }
+    };
+    (void) cpu;
+    (void) cpu_buft;
+
+    // Q5_K: d = 2^-10 (0x1400), dmin = 0, sc = 1, all 5-bit weights = 31
+    {
+        const size_t row_bytes = ggml_row_size(GGML_TYPE_Q5_K, k);
+        GGML_ASSERT(row_bytes == 176u);
+        std::vector<uint8_t> w_q5k(row_bytes * (size_t) m, 0u);
+        for (int64_t row = 0; row < m; ++row) {
+            uint8_t * blk = w_q5k.data() + (size_t) row * row_bytes;
+            blk[0] = 0x00u; blk[1] = 0x14u; // fp16 2^-10
+            blk[2] = 0x00u; blk[3] = 0x00u; // dmin = 0
+            for (int i = 0; i < 4; ++i) {
+                blk[4 + i]  = 0x01u;
+                blk[8 + i]  = 0x00u;
+                blk[12 + i] = 0x01u;
+            }
+            std::memset(blk + 16, 0xFF, 32);  // qh high bit = 1
+            std::memset(blk + 48, 0xFF, 128); // qs nibbles = 15 -> total 31
+        }
+        run_one(GGML_TYPE_Q5_K, GGML_BACKEND_BUFFER_USAGE_WEIGHTS, w_q5k, 31.0 / 1024.0, "q5_K");
+    }
+
+    // IQ4_NL (AoS and SB8): d = 2^-12 (0x0C00), all nibbles = 15 (kvalues_iq4nl[15] = +113)
+    {
+        const size_t row_bytes = ggml_row_size(GGML_TYPE_IQ4_NL, k);
+        GGML_ASSERT(row_bytes == 144u);
+        std::vector<uint8_t> w_iq4(row_bytes * (size_t) m, 0u);
+        for (int64_t row = 0; row < m; ++row) {
+            for (int64_t b = 0; b < k / 32; ++b) {
+                uint8_t * blk = w_iq4.data() + (size_t) row * row_bytes + (size_t) b * 18u;
+                blk[0] = 0x00u; blk[1] = 0x0Cu; // fp16 2^-12
+                std::memset(blk + 2, 0xFF, 16); // nibbles = 15 -> +113
+            }
+        }
+        run_one(GGML_TYPE_IQ4_NL, GGML_BACKEND_BUFFER_USAGE_ANY,     w_iq4, 113.0 / 4096.0, "iq4_nl_aos");
+        run_one(GGML_TYPE_IQ4_NL, GGML_BACKEND_BUFFER_USAGE_WEIGHTS, w_iq4, 113.0 / 4096.0, "iq4_nl_sb8");
+    }
+}
+
 void run_agx_precision_regression_tests(
         ggml_backend_t vk,
         ggml_backend_dev_t vk_dev,
@@ -752,24 +872,30 @@ void run_agx_precision_regression_tests(
         std::printf("[SKIP] AGX_PREC_MM standalone f16-B cancellation checks (non-Honeykrisp device)\n");
     }
     // Universal fused QKV (K=768, M=17, SB8-eligible and odd-row)
-    run_qkv_check(GGML_TYPE_Q4_0, 768, 17, 9u, x_cancel_768, 0.25f, 1e-5f, "cancel_fused_qkv_q4_0_sb8");
-    run_qkv_check(GGML_TYPE_Q8_0, 768, 17, 1u, x_cancel_768, 0.25f, 1e-5f, "cancel_fused_qkv_q8_0_sb8");
-    run_qkv_check(GGML_TYPE_Q4_K, 768, 17, 1u, x_cancel_768, 0.25f, 1e-5f, "cancel_fused_qkv_q4_k");
+    run_qkv_check(GGML_TYPE_Q4_0,   768, 17, 9u, x_cancel_768, 0.25f, 1e-5f, "cancel_fused_qkv_q4_0_sb8");
+    run_qkv_check(GGML_TYPE_Q8_0,   768, 17, 1u, x_cancel_768, 0.25f, 1e-5f, "cancel_fused_qkv_q8_0_sb8");
+    run_qkv_check(GGML_TYPE_Q4_K,   768, 17, 1u, x_cancel_768, 0.25f, 1e-5f, "cancel_fused_qkv_q4_k");
+    run_qkv_check(GGML_TYPE_Q5_K,   768, 17, 1u, x_cancel_768, 0.25f, 1e-5f, "cancel_fused_qkv_q5_k");
+    run_qkv_check(GGML_TYPE_IQ4_NL, 768, 17, 8u, x_cancel_768, 0.25f, 1e-5f, "cancel_fused_qkv_iq4_nl_sb8");
 
     // 2. FP16 overflow regression: constant 40000.0 activations -> finite exact FP32 sum (no Inf)
     std::vector<float> x_40k_768(768u, 40000.0f);
-    run_qkv_check(GGML_TYPE_Q4_K, 768, 17, 15u, x_40k_768, 460800000.0f, 1e3f, "overflow_fused_qkv_q4_k_40k_x15");
-    run_mm_check (GGML_TYPE_Q5_K, 768, 17, 31u, x_40k_768, 952320000.0f, 1e3f, "overflow_q5_k_40k_x31_768");
+    run_qkv_check(GGML_TYPE_Q4_K,   768, 17, 15u, x_40k_768,  460800000.0f, 1e3f, "overflow_fused_qkv_q4_k_40k_x15");
+    run_qkv_check(GGML_TYPE_Q5_K,   768, 17, 31u, x_40k_768,  952320000.0f, 1e3f, "overflow_fused_qkv_q5_k_40k_x31");
+    run_qkv_check(GGML_TYPE_IQ4_NL, 768, 17, 15u, x_40k_768, 3471360000.0f, 4e3f, "overflow_fused_qkv_iq4_nl_sb8_40k_x113");
+    run_mm_check (GGML_TYPE_Q5_K,   768, 17, 31u, x_40k_768,  952320000.0f, 1e3f, "overflow_q5_k_40k_x31_768");
     if (is_honeykrisp_agx) {
         std::vector<float> x_40k_3584(3584u, 40000.0f);
         run_mm_check(GGML_TYPE_Q5_K, 3584, 2560, 31u, x_40k_3584, 4444160000.0f, 1e4f, "overflow_q5_k_pipe8_agx_40k_x31");
     }
 
-    // 3. FP16 underflow regression: 2^-19 activation in native-FP32-B fused Q8_0 -> preserved (not 0)
+    // 3. FP16 underflow regression: 2^-19 activation in native-FP32-B fused QKV -> preserved (not 0)
     std::vector<float> x_tiny_768(768u, 0.0f);
     const float tiny_val = std::ldexp(1.0f, -19);
     x_tiny_768[0] = tiny_val;
-    run_qkv_check(GGML_TYPE_Q8_0, 768, 17, 1u, x_tiny_768, tiny_val, 1e-10f, "underflow_fused_qkv_q8_0_sb8_2m19");
+    run_qkv_check(GGML_TYPE_Q8_0,   768, 17, 1u, x_tiny_768, tiny_val, 1e-10f, "underflow_fused_qkv_q8_0_sb8_2m19");
+    run_qkv_check(GGML_TYPE_Q5_K,   768, 17, 1u, x_tiny_768, tiny_val, 1e-10f, "underflow_fused_qkv_q5_k_2m19");
+    run_qkv_check(GGML_TYPE_IQ4_NL, 768, 17, 8u, x_tiny_768, tiny_val, 1e-10f, "underflow_fused_qkv_iq4_nl_sb8_2m19");
 }
 
 void run_negative_safety_tests(
@@ -1172,7 +1298,7 @@ void run_negative_safety_tests(
     }
 }
 
-void run_bench(ggml_backend_t vk, ggml_backend_buffer_type_t vk_buft, const fusion_probe & probe, std::mt19937 & rng) {
+void run_bench(ggml_backend_t vk, ggml_backend_buffer_type_t vk_buft, const fusion_probe & probe, std::mt19937 & rng, const std::string & filter = "") {
     size_t free_mem = 0, total_mem = 0;
     ggml_backend_dev_memory(ggml_backend_get_device(vk), &free_mem, &total_mem);
     const bool compact_vram = (free_mem > 0 && free_mem < (1024ull << 20));
@@ -1185,16 +1311,22 @@ void run_bench(ggml_backend_t vk, ggml_backend_buffer_type_t vk_buft, const fusi
         int64_t k, m0, m1, m2;
     };
     const bench_qkv_cfg qkv_cfgs_full[] = {
-        { "QKV_Q4_0_4096_1024_1024", GGML_TYPE_Q4_0, 4096, 4096, 1024, 1024 },
-        { "QKV_Q8_0_4096_1024_1024", GGML_TYPE_Q8_0, 4096, 4096, 1024, 1024 },
-        { "QKV_Q4_K_4096_1024_1024", GGML_TYPE_Q4_K, 4096, 4096, 1024, 1024 },
-        { "QKV_F16_4096_1024_1024",  GGML_TYPE_F16,  4096, 4096, 1024, 1024 },
+        { "QKV_Q4_0_4096_1024_1024",   GGML_TYPE_Q4_0,   4096, 4096, 1024, 1024 },
+        { "QKV_Q8_0_4096_1024_1024",   GGML_TYPE_Q8_0,   4096, 4096, 1024, 1024 },
+        { "QKV_Q4_K_4096_1024_1024",   GGML_TYPE_Q4_K,   4096, 4096, 1024, 1024 },
+        { "QKV_Q5_K_4096_1024_1024",   GGML_TYPE_Q5_K,   4096, 4096, 1024, 1024 },
+        { "QKV_Q6_K_4096_1024_1024",   GGML_TYPE_Q6_K,   4096, 4096, 1024, 1024 },
+        { "QKV_IQ4_NL_4096_1024_1024", GGML_TYPE_IQ4_NL, 4096, 4096, 1024, 1024 },
+        { "QKV_F16_4096_1024_1024",    GGML_TYPE_F16,    4096, 4096, 1024, 1024 },
     };
     const bench_qkv_cfg qkv_cfgs_compact[] = {
-        { "QKV_Q4_0_2048_512_512", GGML_TYPE_Q4_0, 2048, 2048, 512, 512 },
-        { "QKV_Q8_0_2048_512_512", GGML_TYPE_Q8_0, 2048, 2048, 512, 512 },
-        { "QKV_Q4_K_2048_512_512", GGML_TYPE_Q4_K, 2048, 2048, 512, 512 },
-        { "QKV_F16_2048_512_512",  GGML_TYPE_F16,  2048, 2048, 512, 512 },
+        { "QKV_Q4_0_2048_512_512",     GGML_TYPE_Q4_0,   2048, 2048, 512, 512 },
+        { "QKV_Q8_0_2048_512_512",     GGML_TYPE_Q8_0,   2048, 2048, 512, 512 },
+        { "QKV_Q4_K_2048_512_512",     GGML_TYPE_Q4_K,   2048, 2048, 512, 512 },
+        { "QKV_Q5_K_2048_512_512",     GGML_TYPE_Q5_K,   2048, 2048, 512, 512 },
+        { "QKV_Q6_K_2048_512_512",     GGML_TYPE_Q6_K,   2048, 2048, 512, 512 },
+        { "QKV_IQ4_NL_2048_512_512",   GGML_TYPE_IQ4_NL, 2048, 2048, 512, 512 },
+        { "QKV_F16_2048_512_512",      GGML_TYPE_F16,    2048, 2048, 512, 512 },
     };
     const auto & qkv_cfgs = compact_vram ? qkv_cfgs_compact : qkv_cfgs_full;
     ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
@@ -1203,6 +1335,9 @@ void run_bench(ggml_backend_t vk, ggml_backend_buffer_type_t vk_buft, const fusi
     const int batch_iters = 40;
 
     for (const auto & c : qkv_cfgs) {
+        if (!filter.empty() && std::string(c.name).find(filter) == std::string::npos) {
+            continue;
+        }
         ggml_context_ptr ctx(ggml_init(params));
         ggml_tensor * w0 = ggml_new_tensor_2d(ctx.get(), c.type, c.k, c.m0);
         ggml_tensor * w1 = ggml_new_tensor_2d(ctx.get(), c.type, c.k, c.m1);
@@ -1254,19 +1389,28 @@ void run_bench(ggml_backend_t vk, ggml_backend_buffer_type_t vk_buft, const fusi
         int64_t k, m;
     };
     const bench_sw_cfg sw_cfgs_full[] = {
-        { "SWIGLU_Q4_0_4096_11008", GGML_TYPE_Q4_0, 4096, 11008 },
-        { "SWIGLU_Q8_0_4096_11008", GGML_TYPE_Q8_0, 4096, 11008 },
-        { "SWIGLU_Q4_K_4096_11008", GGML_TYPE_Q4_K, 4096, 11008 },
-        { "SWIGLU_F16_2048_6144",   GGML_TYPE_F16,  2048,  6144 },
+        { "SWIGLU_Q4_0_4096_8192",   GGML_TYPE_Q4_0,   4096, 8192 },
+        { "SWIGLU_Q8_0_4096_8192",   GGML_TYPE_Q8_0,   4096, 8192 },
+        { "SWIGLU_Q4_K_4096_8192",   GGML_TYPE_Q4_K,   4096, 8192 },
+        { "SWIGLU_Q5_K_4096_8192",   GGML_TYPE_Q5_K,   4096, 8192 },
+        { "SWIGLU_Q6_K_4096_8192",   GGML_TYPE_Q6_K,   4096, 8192 },
+        { "SWIGLU_IQ4_NL_4096_8192", GGML_TYPE_IQ4_NL, 4096, 8192 },
+        { "SWIGLU_F16_2048_6144",    GGML_TYPE_F16,    2048, 6144 },
     };
     const bench_sw_cfg sw_cfgs_compact[] = {
-        { "SWIGLU_Q4_0_2048_4096", GGML_TYPE_Q4_0, 2048, 4096 },
-        { "SWIGLU_Q8_0_2048_4096", GGML_TYPE_Q8_0, 2048, 4096 },
-        { "SWIGLU_Q4_K_2048_4096", GGML_TYPE_Q4_K, 2048, 4096 },
-        { "SWIGLU_F16_2048_4096",  GGML_TYPE_F16,  2048, 4096 },
+        { "SWIGLU_Q4_0_2048_4096",   GGML_TYPE_Q4_0,   2048, 4096 },
+        { "SWIGLU_Q8_0_2048_4096",   GGML_TYPE_Q8_0,   2048, 4096 },
+        { "SWIGLU_Q4_K_2048_4096",   GGML_TYPE_Q4_K,   2048, 4096 },
+        { "SWIGLU_Q5_K_2048_4096",   GGML_TYPE_Q5_K,   2048, 4096 },
+        { "SWIGLU_Q6_K_2048_4096",   GGML_TYPE_Q6_K,   2048, 4096 },
+        { "SWIGLU_IQ4_NL_2048_4096", GGML_TYPE_IQ4_NL, 2048, 4096 },
+        { "SWIGLU_F16_2048_4096",    GGML_TYPE_F16,    2048, 4096 },
     };
     const auto & sw_cfgs = compact_vram ? sw_cfgs_compact : sw_cfgs_full;
     for (const auto & c : sw_cfgs) {
+        if (!filter.empty() && std::string(c.name).find(filter) == std::string::npos) {
+            continue;
+        }
         ggml_context_ptr ctx(ggml_init(params));
         ggml_tensor * wg = ggml_new_tensor_2d(ctx.get(), c.type, c.k, c.m);
         ggml_tensor * wu = ggml_new_tensor_2d(ctx.get(), c.type, c.k, c.m);
@@ -1313,6 +1457,8 @@ int main(int argc, char ** argv) {
 
     std::string dev_name = "Vulkan0";
     std::string mode = "all";
+    std::string bench_filter;
+    bool default_env = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             std::string arg = argv[++i];
@@ -1327,17 +1473,23 @@ int main(int argc, char ** argv) {
             mode = "bench";
         } else if (std::strcmp(argv[i], "--parity") == 0) {
             mode = "parity";
+        } else if (std::strcmp(argv[i], "--default-env") == 0) {
+            default_env = true;
+        } else if (std::strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
+            bench_filter = argv[++i];
         } else if (argv[i][0] != '-') {
             dev_name = argv[i];
         }
     }
 
-    // Default to enabled when running this test standalone unless caller explicitly set 0/1.
-    if (std::getenv("GGML_VK_FUSE_QKV_MMV") == nullptr) {
-        setenv("GGML_VK_FUSE_QKV_MMV", "1", 0);
-    }
-    if (std::getenv("GGML_VK_FUSE_SWIGLU_MMV") == nullptr) {
-        setenv("GGML_VK_FUSE_SWIGLU_MMV", "1", 0);
+    // Default to enabled when running this test standalone unless caller explicitly set 0/1 or --default-env.
+    if (!default_env) {
+        if (std::getenv("GGML_VK_FUSE_QKV_MMV") == nullptr) {
+            setenv("GGML_VK_FUSE_QKV_MMV", "1", 0);
+        }
+        if (std::getenv("GGML_VK_FUSE_SWIGLU_MMV") == nullptr) {
+            setenv("GGML_VK_FUSE_SWIGLU_MMV", "1", 0);
+        }
     }
     const char * env_qkv = std::getenv("GGML_VK_FUSE_QKV_MMV");
     const char * env_sw  = std::getenv("GGML_VK_FUSE_SWIGLU_MMV");
@@ -1366,7 +1518,7 @@ int main(int argc, char ** argv) {
 
     if (mode == "all" || mode == "parity") {
         // Part A: QKV symmetric, asymmetric GQA, and odd-tail shapes across AoS + SoA layouts
-        for (ggml_type wt : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+        for (ggml_type wt : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL }) {
             std::string tname = ggml_type_name(wt);
             run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, wt, GGML_BACKEND_BUFFER_USAGE_ANY,
                          512, 512, 128, 128, rng, (tname + "_gqa_512").c_str());
@@ -1375,24 +1527,26 @@ int main(int argc, char ** argv) {
             run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, wt, GGML_BACKEND_BUFFER_USAGE_ANY,
                          256, 17, 3, 1, rng, (tname + "_odd_17_3_1").c_str());
         }
-        // SoA weight buffers (Q4_0_SB8, Q8_0_SB8, Q6_K_SB8 when eligible)
-        for (ggml_type wt : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K }) {
+        // SoA weight buffers (Q4_0_SB8, Q8_0_SB8, Q6_K_SB8, IQ4_NL_SB8 when eligible)
+        for (ggml_type wt : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL }) {
             std::string tname = std::string(ggml_type_name(wt)) + "_weights";
             run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, wt, GGML_BACKEND_BUFFER_USAGE_WEIGHTS,
                          1024, 256, 64, 64, rng, (tname + "_sb8_1024").c_str());
         }
-        // Short-K coverage (K=32 for Q4_0/Q8_0, K=20 for F32/F16)
+        // Short-K coverage (K=32 for Q4_0/Q8_0/IQ4_NL, K=20 for F32/F16)
         run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, GGML_TYPE_Q4_0, GGML_BACKEND_BUFFER_USAGE_ANY,
                      32, 33, 19, 7, rng, "q4_0_shortk32");
         run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, GGML_TYPE_Q8_0, GGML_BACKEND_BUFFER_USAGE_ANY,
                      32, 33, 19, 7, rng, "q8_0_shortk32");
+        run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, GGML_TYPE_IQ4_NL, GGML_BACKEND_BUFFER_USAGE_ANY,
+                     32, 33, 19, 7, rng, "iq4_nl_shortk32");
         run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, GGML_TYPE_F32, GGML_BACKEND_BUFFER_USAGE_ANY,
                      20, 19, 11, 5, rng, "f32_shortk20");
         run_qkv_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_qkv_fused, GGML_TYPE_F16, GGML_BACKEND_BUFFER_USAGE_ANY,
                      20, 19, 11, 5, rng, "f16_shortk20");
 
         // Part B: SwiGLU B1/B2a/B2b + operand order permutations across all types
-        for (ggml_type wt : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+        for (ggml_type wt : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL }) {
             std::string tname = ggml_type_name(wt);
             run_swiglu_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_swiglu_fused, SW_B1_GLU_GU, wt,
                             GGML_BACKEND_BUFFER_USAGE_ANY, 512, 512, rng, (tname + "_b1_gu_512").c_str());
@@ -1406,7 +1560,7 @@ int main(int argc, char ** argv) {
                             GGML_BACKEND_BUFFER_USAGE_ANY, 512, 513, rng, (tname + "_b2b_513").c_str());
         }
         // SoA SB8 SwiGLU tests
-        for (ggml_type wt : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K }) {
+        for (ggml_type wt : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL }) {
             std::string tname = std::string(ggml_type_name(wt)) + "_weights";
             run_swiglu_case(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_swiglu_fused, SW_B1_GLU_GU, wt,
                             GGML_BACKEND_BUFFER_USAGE_WEIGHTS, 1024, 256, rng, (tname + "_sb8_b1_1024").c_str());
@@ -1414,6 +1568,7 @@ int main(int argc, char ** argv) {
                             GGML_BACKEND_BUFFER_USAGE_WEIGHTS, 1024, 256, rng, (tname + "_sb8_b2b_1024").c_str());
         }
         run_q4k_outlier_swiglu_test(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_swiglu_fused);
+        run_q5k_iq4nl_outlier_swiglu_test(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, expect_swiglu_fused);
         run_agx_precision_regression_tests(vk.get(), vk_dev, vk_buft, probe, expect_qkv_fused);
 
         run_negative_safety_tests(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, rng);
@@ -1421,7 +1576,7 @@ int main(int argc, char ** argv) {
     }
 
     if (mode == "all" || mode == "bench") {
-        run_bench(vk.get(), vk_buft, probe, rng);
+        run_bench(vk.get(), vk_buft, probe, rng, bench_filter);
     }
 
     return 0;

@@ -17,7 +17,17 @@
 #error "Expected FUSE_QKV or FUSE_SWIGLU"
 #endif
 
+#if defined(DATA_A_IQ4_NL)
+// Avoid pulling int8_t kvalues_iq4nl_const from types.glsl so SPIR-V omits OpCapability Int8.
+#define FUSED_IQ4_NL_ACTIVE 1
+#undef DATA_A_IQ4_NL
+#endif
+
 #include "types.glsl"
+
+#if defined(FUSED_IQ4_NL_ACTIVE)
+#define DATA_A_IQ4_NL 1
+#endif
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 32u;
 layout (constant_id = 1) const uint NUM_ROWS = 2u;
@@ -55,6 +65,16 @@ struct block_q8_0_sb8_v4 {
 #define FUSED_A_TYPE uint32_t
 #elif defined(DATA_A_Q6_K)
 #define FUSED_A_TYPE block_q6_K_packed16
+#elif defined(DATA_A_Q5_K)
+#define FUSED_A_TYPE block_q5_K_packed128
+#elif defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8)
+struct block_iq4_nl_sb8_v1 {
+    uint qs[32];
+    float16_t d[8];
+};
+#define FUSED_A_TYPE block_iq4_nl_sb8_v1
+#elif defined(DATA_A_IQ4_NL)
+#define FUSED_A_TYPE block_iq4_nl_packed16
 #else
 #error "Unsupported weight type for mul_mat_vecq_fused.comp"
 #endif
@@ -75,6 +95,34 @@ layout (binding = 6) writeonly buffer D2 { float data_d2[]; };
 
 #if !defined(USE_SUBGROUP_ADD_NO_SHMEM)
 shared float tmpsh[MAT_COUNT][NUM_ROWS][BLOCK_SIZE];
+#endif
+
+#if defined(DATA_A_IQ4_NL)
+const uint kvalues_iq4nl_u8[16] = {
+    0x81u, 0x98u, 0xADu, 0xBFu, 0xCFu, 0xDDu, 0xEAu, 0xF6u,
+    0x01u, 0x0Du, 0x19u, 0x26u, 0x35u, 0x45u, 0x59u, 0x71u
+};
+shared uint sh_iq4nl_u8[16];
+void init_fused_iq4nl_u8_lut() {
+    for (uint i = gl_LocalInvocationID.x; i < 16u; i += BLOCK_SIZE) {
+        sh_iq4nl_u8[i] = kvalues_iq4nl_u8[i];
+    }
+    barrier();
+}
+int32_t iq4nl_pack4_lo(const uint32_t vui) {
+    return int32_t(
+        sh_iq4nl_u8[ vui         & 0xFu] |
+        (sh_iq4nl_u8[(vui >> 8u)  & 0xFu] << 8u) |
+        (sh_iq4nl_u8[(vui >> 16u) & 0xFu] << 16u) |
+        (sh_iq4nl_u8[(vui >> 24u) & 0xFu] << 24u));
+}
+int32_t iq4nl_pack4_hi(const uint32_t vui) {
+    return int32_t(
+        sh_iq4nl_u8[(vui >> 4u)  & 0xFu] |
+        (sh_iq4nl_u8[(vui >> 12u) & 0xFu] << 8u) |
+        (sh_iq4nl_u8[(vui >> 20u) & 0xFu] << 16u) |
+        (sh_iq4nl_u8[(vui >> 28u) & 0xFu] << 24u));
+}
 #endif
 
 #if defined(DATA_A_Q4_0) && defined(Q4_0_SB8)
@@ -503,6 +551,178 @@ void compute_body(const uint first_row, const uint n0, const uint n1, const uint
     }
 }
 
+#elif defined(DATA_A_Q5_K)
+
+#define DEFINE_Q5_K_DP4A(FN, BUF) \
+void FN(const uint first_row, const uint nrows, const uint num_sb, const uint sb_idx, const uint sub8, const uint iqs, \
+        const vec2 dsb, const int32_t bq0, const int32_t bq1, const int32_t bq2, const int32_t bq3, \
+        inout float acc[NUM_ROWS]) { \
+    if (nrows == 0u) { \
+        return; \
+    } \
+    const uint iqs_k = (sub8 << 3u) | iqs; \
+    const uint qs_idx = (iqs_k >> 4u) * 8u + (iqs_k & 7u); \
+    const uint qs_shift = ((iqs_k >> 3u) & 1u) * 4u; \
+    const uint qh_word = 1u + (iqs >> 2u); \
+    const uint is = iqs_k >> 3u; \
+    const uint scalesoffs = (is & 3u) * 8u; \
+    const uint scidx0 = (is < 4u) ? 0u : 2u; \
+    const uint scidxshift1 = (is < 4u) ? scalesoffs : (scalesoffs + 2u); \
+    const uint mbidx0 = (is < 4u) ? 1u : 2u; \
+    const uint mbidxshift0 = (is < 4u) ? scalesoffs : (scalesoffs + 4u); \
+    const uint mbidxshift1 = scidxshift1; \
+    uint ib = first_row * num_sb + sb_idx; \
+    [[unroll]] for (uint r = 0u; r < nrows; ++r) { \
+        const uvec4 hdr = BUF[ib].q5k[0]; \
+        const uvec4 qv  = (BUF[ib].q5k[3u + (qs_idx >> 2u)] >> qs_shift) & uvec4(0x0F0F0F0Fu); \
+        const uvec4 hv  = ((BUF[ib].q5k[qh_word] >> sub8) & uvec4(0x01010101u)) << 4u; \
+        const uvec4 q5  = qv | hv; \
+        ib += num_sb; \
+        const uvec3 scales = hdr.yzw; \
+        const uint32_t sc    = ((scales[scidx0] >> scalesoffs) & 0xFu) | ((scales[0] >> scidxshift1) & 0x30u); \
+        const uint32_t mbyte = ((scales[mbidx0] >> mbidxshift0) & 0xFu) | ((scales[1] >> mbidxshift1) & 0x30u); \
+        const vec2 dm_scale = vec2(unpackHalf2x16(hdr.x)) * vec2(float(sc), float(mbyte)); \
+        int32_t q_sum = 0; \
+        q_sum += dotPacked4x8EXT(int32_t(q5.x), bq0); \
+        q_sum += dotPacked4x8EXT(int32_t(q5.y), bq1); \
+        q_sum += dotPacked4x8EXT(int32_t(q5.z), bq2); \
+        q_sum += dotPacked4x8EXT(int32_t(q5.w), bq3); \
+        acc[r] += dsb.x * dm_scale.x * float(q_sum) - dm_scale.y * (dsb.y * 0.5f); \
+    } \
+}
+
+DEFINE_Q5_K_DP4A(acc_a0, data_a0)
+DEFINE_Q5_K_DP4A(acc_a1, data_a1)
+#ifdef FUSE_QKV
+DEFINE_Q5_K_DP4A(acc_a2, data_a2)
+#endif
+
+void compute_body(const uint first_row, const uint n0, const uint n1, const uint n2,
+                  const uint tid, const uint eff_bs,
+                  inout float acc0[NUM_ROWS], inout float acc1[NUM_ROWS], inout float acc2[NUM_ROWS]) {
+    const uint num_sb = p.ncols >> 8u;
+    const uint n_slices16 = num_sb * 16u;
+    for (uint s = tid; s < n_slices16; s += eff_bs) {
+        const uint b_block  = s >> 1u;
+        const uint b_qs_idx = s & 1u;
+        const uint b_outer  = b_block >> 2u;
+        const uint b_inner  = b_block & 3u;
+        const vec2 dsb = vec2(data_b[b_outer].ds[b_inner]);
+        const uint bq_base = b_inner * 8u + b_qs_idx * 4u;
+        const int32_t bq0 = data_b[b_outer].qs[bq_base + 0u];
+        const int32_t bq1 = data_b[b_outer].qs[bq_base + 1u];
+        const int32_t bq2 = data_b[b_outer].qs[bq_base + 2u];
+        const int32_t bq3 = data_b[b_outer].qs[bq_base + 3u];
+        const uint sb_idx = s >> 4u;
+        const uint sub8   = b_block & 7u;
+        const uint iqs    = b_qs_idx << 2u;
+        acc_a0(first_row, n0, num_sb, sb_idx, sub8, iqs, dsb, bq0, bq1, bq2, bq3, acc0);
+        acc_a1(first_row, n1, num_sb, sb_idx, sub8, iqs, dsb, bq0, bq1, bq2, bq3, acc1);
+#ifdef FUSE_QKV
+        acc_a2(first_row, n2, num_sb, sb_idx, sub8, iqs, dsb, bq0, bq1, bq2, bq3, acc2);
+#endif
+    }
+}
+
+#elif defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8)
+
+#define DEFINE_IQ4_NL_SB8_DP4A(FN, BUF) \
+void FN(const uint first_row, const uint nrows, const uint row_sb, const uint sb_col, const uint qidx1, const uint bi, \
+        const float dsbx, const int32_t bq0, const int32_t bq1, inout float acc[NUM_ROWS]) { \
+    if (nrows == 0u) { \
+        return; \
+    } \
+    uint sb = first_row * row_sb + sb_col; \
+    [[unroll]] for (uint r = 0u; r < nrows; ++r) { \
+        const uint32_t vui = BUF[sb].qs[qidx1]; \
+        const float da = float(BUF[sb].d[bi]); \
+        sb += row_sb; \
+        int32_t q_sum = 0; \
+        q_sum += dotPacked4x8EXT(iq4nl_pack4_lo(vui), bq0); \
+        q_sum += dotPacked4x8EXT(iq4nl_pack4_hi(vui), bq1); \
+        acc[r] += da * float(q_sum) * dsbx; \
+    } \
+}
+
+DEFINE_IQ4_NL_SB8_DP4A(acc_a0, data_a0)
+DEFINE_IQ4_NL_SB8_DP4A(acc_a1, data_a1)
+#ifdef FUSE_QKV
+DEFINE_IQ4_NL_SB8_DP4A(acc_a2, data_a2)
+#endif
+
+void compute_body(const uint first_row, const uint n0, const uint n1, const uint n2,
+                  const uint tid, const uint eff_bs,
+                  inout float acc0[NUM_ROWS], inout float acc1[NUM_ROWS], inout float acc2[NUM_ROWS]) {
+    const uint n_slices = p.ncols >> 3u;
+    const uint row_sb = p.ncols >> 8u;
+    for (uint s = tid; s < n_slices; s += eff_bs) {
+        const uint blk = s >> 2u;
+        const uint q = s & 3u;
+        const uint b_outer = blk >> 2u;
+        const uint b_inner = blk & 3u;
+        const float dsbx = float(data_b[b_outer].ds[b_inner].x);
+        const int32_t bq0 = data_b[b_outer].qs[b_inner * 8u + q];
+        const int32_t bq1 = data_b[b_outer].qs[b_inner * 8u + q + 4u];
+        const uint bi = blk & 7u;
+        const uint sb_col = blk >> 3u;
+        const uint qidx1 = (bi << 2u) | q;
+        acc_a0(first_row, n0, row_sb, sb_col, qidx1, bi, dsbx, bq0, bq1, acc0);
+        acc_a1(first_row, n1, row_sb, sb_col, qidx1, bi, dsbx, bq0, bq1, acc1);
+#ifdef FUSE_QKV
+        acc_a2(first_row, n2, row_sb, sb_col, qidx1, bi, dsbx, bq0, bq1, acc2);
+#endif
+    }
+}
+
+#elif defined(DATA_A_IQ4_NL)
+
+#define DEFINE_IQ4_NL_DP4A(FN, BUF) \
+void FN(const uint first_row, const uint nrows, const uint row_blks, const uint blk, const uint q, \
+        const float dsbx, const int32_t bq0, const int32_t bq1, inout float acc[NUM_ROWS]) { \
+    if (nrows == 0u) { \
+        return; \
+    } \
+    uint ib = first_row * row_blks + blk; \
+    const uint qh = q * 2u; \
+    [[unroll]] for (uint r = 0u; r < nrows; ++r) { \
+        const u16vec2 quants = u16vec2(BUF[ib].qs[qh], BUF[ib].qs[qh + 1u]); \
+        const uint32_t vui = pack32(quants); \
+        const float da = float(BUF[ib].d); \
+        ib += row_blks; \
+        int32_t q_sum = 0; \
+        q_sum += dotPacked4x8EXT(iq4nl_pack4_lo(vui), bq0); \
+        q_sum += dotPacked4x8EXT(iq4nl_pack4_hi(vui), bq1); \
+        acc[r] += da * float(q_sum) * dsbx; \
+    } \
+}
+
+DEFINE_IQ4_NL_DP4A(acc_a0, data_a0)
+DEFINE_IQ4_NL_DP4A(acc_a1, data_a1)
+#ifdef FUSE_QKV
+DEFINE_IQ4_NL_DP4A(acc_a2, data_a2)
+#endif
+
+void compute_body(const uint first_row, const uint n0, const uint n1, const uint n2,
+                  const uint tid, const uint eff_bs,
+                  inout float acc0[NUM_ROWS], inout float acc1[NUM_ROWS], inout float acc2[NUM_ROWS]) {
+    const uint n_slices = p.ncols >> 3u;
+    const uint row_blks = p.ncols >> 5u;
+    for (uint s = tid; s < n_slices; s += eff_bs) {
+        const uint blk = s >> 2u;
+        const uint q = s & 3u;
+        const uint b_outer = blk >> 2u;
+        const uint b_inner = blk & 3u;
+        const float dsbx = float(data_b[b_outer].ds[b_inner].x);
+        const int32_t bq0 = data_b[b_outer].qs[b_inner * 8u + q];
+        const int32_t bq1 = data_b[b_outer].qs[b_inner * 8u + q + 4u];
+        acc_a0(first_row, n0, row_blks, blk, q, dsbx, bq0, bq1, acc0);
+        acc_a1(first_row, n1, row_blks, blk, q, dsbx, bq0, bq1, acc1);
+#ifdef FUSE_QKV
+        acc_a2(first_row, n2, row_blks, blk, q, dsbx, bq0, bq1, acc2);
+#endif
+    }
+}
+
 #endif
 
 void reduce_and_store(const uint first_row, const uint n0, const uint n1, const uint n2, const uint tid,
@@ -618,6 +838,9 @@ void reduce_and_store(const uint first_row, const uint n0, const uint n1, const 
 }
 
 void main() {
+#if defined(DATA_A_IQ4_NL)
+    init_fused_iq4nl_u8_lut();
+#endif
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
     const uint first_row = NUM_ROWS * ((gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) * gl_NumSubgroups + gl_SubgroupID);
     const uint tid = gl_SubgroupInvocationID;

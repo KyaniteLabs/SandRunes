@@ -603,6 +603,16 @@ static inline bool ggml_vk_f16_b_mmv_enabled() {
     return enabled;
 }
 
+// Opt-in guard for Apple M4 tuning paths excluded in commit 5a1eafc pending live M4 A/B verification.
+// Default OFF so Apple M4 retains its verified 1f8fa00 behavior until measured on M4 hardware.
+static inline bool ggml_vk_apple_m4_experimental_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_VK_ENABLE_M4_TUNING");
+        return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
 // Shared eligibility helper for Apple M4 KosmicKrisp n=1 F16-B staging (quantized types only).
 // Guarantees identical capability and opt-out guards across pipeline creation and runtime dispatch.
 static inline bool ggml_vk_is_kosmickrisp_apple_m4_f16_b_mmv(const vk_device & device) {
@@ -619,11 +629,12 @@ static inline bool ggml_vk_is_kosmickrisp_apple_m4_f16_b_mmv(const vk_device & d
            device->properties.limits.maxComputeWorkGroupSize[0] >= 128u;
 }
 
-// Shared capability predicate for macOS Apple Silicon (non-M4) F16-B mul_mat_vec
-// tuning. Used identically at both pipeline creation and runtime cast_y_f16 staging.
+// Shared capability predicate for macOS Apple Silicon (non-M4 by default, or M4 multi-col
+// with GGML_VK_ENABLE_M4_TUNING=1) F16-B mul_mat_vec tuning.
+// Used identically at both pipeline creation and runtime cast_y_f16 staging.
 static inline bool ggml_vk_is_apple_macos_f16_b_mmv_eligible(const vk_device & device) {
     if (!device || ggml_vk_agx_tuning_disabled() || !ggml_vk_f16_b_mmv_enabled() ||
-        ggml_vk_is_apple_m4(device)) {
+        (ggml_vk_is_apple_m4(device) && !ggml_vk_apple_m4_experimental_enabled())) {
         return false;
     }
     if (!ggml_vk_is_kosmickrisp_apple(device) && !ggml_vk_is_moltenvk_apple(device)) {
@@ -640,11 +651,13 @@ static inline bool ggml_vk_is_apple_macos_f16_b_mmv_eligible(const vk_device & d
            device->properties.limits.maxComputeWorkGroupSize[0] >= 256u;
 }
 
-// Shared capability predicate for macOS Apple Silicon (non-M4) narrow 64x16 mul_mm tile.
+// Shared capability predicate for macOS Apple Silicon (non-M4 by default, or M4 opt-in
+// with GGML_VK_ENABLE_M4_TUNING=1) narrow 64x16 mul_mm tile.
 // Strictly honors GGML_VK_DISABLE_NARROW_MUL_MAT and GGML_VK_DISABLE_AGX_TUNING.
 static inline bool ggml_vk_is_apple_macos_narrow_mm_eligible(const vk_device & device) {
     if (!device || ggml_vk_agx_tuning_disabled() || device->disable_narrow_mul_mat ||
-        device->coopmat_support || ggml_vk_is_apple_m4(device)) {
+        device->coopmat_support ||
+        (ggml_vk_is_apple_m4(device) && !ggml_vk_apple_m4_experimental_enabled())) {
         return false;
     }
     if (!ggml_vk_is_kosmickrisp_apple(device) && !ggml_vk_is_moltenvk_apple(device)) {
@@ -706,6 +719,58 @@ static inline bool ggml_vk_is_intel_gen9_non_dp4a(const vk_device & device) {
 
 static inline bool ggml_vk_is_intel_gen9_f16_b_mmv(const vk_device & device) {
     return ggml_vk_is_intel_gen9_non_dp4a(device) && ggml_vk_f16_b_mmv_enabled();
+}
+
+static inline bool ggml_vk_is_nvidia_turing_fused_mmv_eligible(const vk_device & device) {
+    if (!device || ggml_vk_agx_tuning_disabled()) {
+        return false;
+    }
+    return device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+           device->architecture == vk_device_architecture::NVIDIA_TURING &&
+           device->integer_dot_product &&
+           device->integer_dot_signed &&
+           device->fp16 &&
+           device->subgroup_arithmetic &&
+           device->subgroup_require_full_support;
+}
+
+// Per-(vendor, op, quant) default eligibility filter for auto-enabled projection fusion.
+// When the user explicitly sets GGML_VK_FUSE_{QKV,SWIGLU}_MMV=1, all supported layouts are allowed.
+static inline bool ggml_vk_fused_mmv_default_type_allowed(
+        const vk_device & device, fused_mmv_kind kind, ggml_type src0_type) {
+    if (!device) {
+        return false;
+    }
+    const bool is_explicit = (kind == FUSED_MMV_KIND_QKV)
+        ? device->fuse_qkv_mmv_explicit
+        : device->fuse_swiglu_mmv_explicit;
+    if (is_explicit) {
+        return true;
+    }
+    if (ggml_vk_is_intel_gen9_non_dp4a(device)) {
+        if (kind == FUSED_MMV_KIND_QKV) {
+            // Verified 5-rep ABBA wins on Intel UHD Gen9 (0 B scratch spills): Q4_0, Q8_0, IQ4_NL, F16.
+            return src0_type == GGML_TYPE_Q4_0 || src0_type == GGML_TYPE_Q8_0 ||
+                   src0_type == GGML_TYPE_IQ4_NL || src0_type == GGML_TYPE_F16;
+        }
+        // Verified 5-rep ABBA + real-model wins on Intel UHD Gen9 (0 B scratch spills): Q4_0, IQ4_NL, F16.
+        return src0_type == GGML_TYPE_Q4_0 || src0_type == GGML_TYPE_IQ4_NL || src0_type == GGML_TYPE_F16;
+    }
+    if (ggml_vk_is_nvidia_turing_fused_mmv_eligible(device)) {
+        if (kind == FUSED_MMV_KIND_QKV) {
+            // Turing standalone async 3-dispatch DP4A rows=4 beats fused GQA nr=2 on GPU timestamps; keep QKV opt-in.
+            return false;
+        }
+        // Verified 5-rep GPU-timestamp ABBA wins on RTX 2060 Max-Q: Q4_K (+7.9%), Q5_K (+17.6%), F16 (+2.6..+5.5%).
+        return src0_type == GGML_TYPE_Q4_K || src0_type == GGML_TYPE_Q5_K || src0_type == GGML_TYPE_F16;
+    }
+    if (ggml_vk_is_kosmickrisp_apple(device) &&
+        (!ggml_vk_is_apple_m4(device) || ggml_vk_apple_m4_experimental_enabled()) &&
+        kind == FUSED_MMV_KIND_SWIGLU && src0_type == GGML_TYPE_Q6_K) {
+        // On KosmicKrisp Apple Silicon, 32t fused SwiGLU wins on Q4_K but trails separate Q6_K_SB8 matvec.
+        return false;
+    }
+    return true;
 }
 
 static inline bool ggml_vk_mm_norobust_disabled() {
@@ -5452,6 +5517,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (!is_apple_macos_f16b_sg) {
                 return { false, 0u, 0u, 0u, SHADER_REDUCTION_MODE_SHMEM };
             }
+            if (is_apple_m4 && col_idx == 0u) {
+                // Preserve M4 verified n=1 F16-B tuning (is_kk_m4_f16b_sg); opt-in covers multi-col (n>=3) only.
+                return { false, 0u, 0u, 0u, SHADER_REDUCTION_MODE_SHMEM };
+            }
             if (is_kk_f16b_sg) {
                 if (col_idx == 0u) {
                     switch (t) {
@@ -5537,7 +5606,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
             return { false, 0u, 0u, 0u, SHADER_REDUCTION_MODE_SHMEM };
         };
-        const uint32_t roll_k8_multi = (is_agx_hk || ((is_kk_apple || is_mvk_apple) && !ggml_vk_is_apple_m4(device))) ? 1u : 0u;
+        const uint32_t roll_k8_multi = (is_agx_hk || ((is_kk_apple || is_mvk_apple) && (!ggml_vk_is_apple_m4(device) || ggml_vk_apple_m4_experimental_enabled()))) ? 1u : 0u;
         const uint32_t tq1_w_outer = (is_intel_nodp4a && subgroup_size16 <= 16u) ? 1u : 0u;
         for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
             const auto ov_f16   = apple_n1_ovr(GGML_TYPE_F16,    i);
@@ -6263,13 +6332,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 { FUSED_MMV_LAYOUT_Q8_0_SB8, { "mul_mat_vec_fused_qkv_q8_0_sb8_f32", "mul_mat_vec_fused_swiglu_q8_0_sb8_f32" }, { arr_dmmv_fused_qkv_q8_0_sb8_f32_len, arr_dmmv_fused_swiglu_q8_0_sb8_f32_len }, { arr_dmmv_fused_qkv_q8_0_sb8_f32_data, arr_dmmv_fused_swiglu_q8_0_sb8_f32_data }, true },
                 { FUSED_MMV_LAYOUT_Q4_K,     { "mul_mat_vec_fused_qkv_q4_k_f32",     "mul_mat_vec_fused_swiglu_q4_k_f32" },     { arr_dmmv_fused_qkv_q4_k_f32_len,     arr_dmmv_fused_swiglu_q4_k_f32_len },     { arr_dmmv_fused_qkv_q4_k_f32_data,     arr_dmmv_fused_swiglu_q4_k_f32_data },     true },
                 { FUSED_MMV_LAYOUT_Q6_K,     { "mul_mat_vec_fused_qkv_q6_k_f32",     "mul_mat_vec_fused_swiglu_q6_k_f32" },     { arr_dmmv_fused_qkv_q6_k_f32_len,     arr_dmmv_fused_swiglu_q6_k_f32_len },     { arr_dmmv_fused_qkv_q6_k_f32_data,     arr_dmmv_fused_swiglu_q6_k_f32_data },     true },
-                { FUSED_MMV_LAYOUT_Q6_K_SB8, { "mul_mat_vec_fused_qkv_q6_k_sb8_f32", "mul_mat_vec_fused_swiglu_q6_k_sb8_f32" }, { arr_dmmv_fused_qkv_q6_k_sb8_f32_len, arr_dmmv_fused_swiglu_q6_k_sb8_f32_len }, { arr_dmmv_fused_qkv_q6_k_sb8_f32_data, arr_dmmv_fused_swiglu_q6_k_sb8_f32_data }, true },
+                { FUSED_MMV_LAYOUT_Q6_K_SB8,   { "mul_mat_vec_fused_qkv_q6_k_sb8_f32",   "mul_mat_vec_fused_swiglu_q6_k_sb8_f32" },   { arr_dmmv_fused_qkv_q6_k_sb8_f32_len,   arr_dmmv_fused_swiglu_q6_k_sb8_f32_len },   { arr_dmmv_fused_qkv_q6_k_sb8_f32_data,   arr_dmmv_fused_swiglu_q6_k_sb8_f32_data },   true },
+                { FUSED_MMV_LAYOUT_Q5_K,       { "mul_mat_vec_fused_qkv_q5_k_f32",       "mul_mat_vec_fused_swiglu_q5_k_f32" },       { arr_dmmv_fused_qkv_q5_k_f32_len,       arr_dmmv_fused_swiglu_q5_k_f32_len },       { arr_dmmv_fused_qkv_q5_k_f32_data,       arr_dmmv_fused_swiglu_q5_k_f32_data },       true },
+                { FUSED_MMV_LAYOUT_IQ4_NL,     { "mul_mat_vec_fused_qkv_iq4_nl_f32",     "mul_mat_vec_fused_swiglu_iq4_nl_f32" },     { arr_dmmv_fused_qkv_iq4_nl_f32_len,     arr_dmmv_fused_swiglu_iq4_nl_f32_len },     { arr_dmmv_fused_qkv_iq4_nl_f32_data,     arr_dmmv_fused_swiglu_iq4_nl_f32_data },     true },
+                { FUSED_MMV_LAYOUT_IQ4_NL_SB8, { "mul_mat_vec_fused_qkv_iq4_nl_sb8_f32", "mul_mat_vec_fused_swiglu_iq4_nl_sb8_f32" }, { arr_dmmv_fused_qkv_iq4_nl_sb8_f32_len, arr_dmmv_fused_swiglu_iq4_nl_sb8_f32_len }, { arr_dmmv_fused_qkv_iq4_nl_sb8_f32_data, arr_dmmv_fused_swiglu_iq4_nl_sb8_f32_data }, true },
             };
             for (int kind = 0; kind < FUSED_MMV_KIND_COUNT; ++kind) {
                 const uint32_t nb = (kind == FUSED_MMV_KIND_QKV) ? 7u : 4u;
                 for (const auto & d : fused_f32_descs) {
                     if (!device->fp16 &&
                         (d.layout == FUSED_MMV_LAYOUT_Q4_K ||
+                         d.layout == FUSED_MMV_LAYOUT_Q5_K ||
                          d.layout == FUSED_MMV_LAYOUT_Q6_K ||
                          d.layout == FUSED_MMV_LAYOUT_Q6_K_SB8)) {
                         continue;
@@ -6286,6 +6359,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         } else if (d.layout == FUSED_MMV_LAYOUT_Q4_K) {
                             f_len = (kind == FUSED_MMV_KIND_QKV) ? mul_mat_vec_fused_qkv_q4_k_f32_agx_subgroup_no_shmem_len : mul_mat_vec_fused_swiglu_q4_k_f32_agx_subgroup_no_shmem_len;
                             f_dat = (kind == FUSED_MMV_KIND_QKV) ? (const void *) mul_mat_vec_fused_qkv_q4_k_f32_agx_subgroup_no_shmem_data : (const void *) mul_mat_vec_fused_swiglu_q4_k_f32_agx_subgroup_no_shmem_data;
+                        }
+                    } else if (ggml_vk_is_intel_gen9_non_dp4a(device) && d.layout == FUSED_MMV_LAYOUT_Q4_K) {
+                        // Phased L1 B-load Q4_K fused variant drops Gen9 live registers below 128 GRFs (eliminating 1024B scratch spills).
+                        if (fused_reduc == SHADER_REDUCTION_MODE_SUBGROUP) {
+                            f_len = (kind == FUSED_MMV_KIND_QKV) ? mul_mat_vec_fused_qkv_q4_k_f32_agx_subgroup_no_shmem_len : mul_mat_vec_fused_swiglu_q4_k_f32_agx_subgroup_no_shmem_len;
+                            f_dat = (kind == FUSED_MMV_KIND_QKV) ? (const void *) mul_mat_vec_fused_qkv_q4_k_f32_agx_subgroup_no_shmem_data : (const void *) mul_mat_vec_fused_swiglu_q4_k_f32_agx_subgroup_no_shmem_data;
+                        } else if (fused_reduc == SHADER_REDUCTION_MODE_HYBRID) {
+                            f_len = (kind == FUSED_MMV_KIND_QKV) ? mul_mat_vec_fused_qkv_q4_k_f32_agx_subgroup_len : mul_mat_vec_fused_swiglu_q4_k_f32_agx_subgroup_len;
+                            f_dat = (kind == FUSED_MMV_KIND_QKV) ? (const void *) mul_mat_vec_fused_qkv_q4_k_f32_agx_subgroup_data : (const void *) mul_mat_vec_fused_swiglu_q4_k_f32_agx_subgroup_data;
                         }
                     }
                     ggml_vk_create_pipeline(
@@ -6323,7 +6405,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     { FUSED_MMV_LAYOUT_Q8_0_SB8, { "mul_mat_vec_fused_qkv_q8_0_sb8_q8_1", "mul_mat_vec_fused_swiglu_q8_0_sb8_q8_1" }, { arr_dmmv_fused_qkv_q8_0_sb8_q8_1_len, arr_dmmv_fused_swiglu_q8_0_sb8_q8_1_len }, { arr_dmmv_fused_qkv_q8_0_sb8_q8_1_data, arr_dmmv_fused_swiglu_q8_0_sb8_q8_1_data } },
                     { FUSED_MMV_LAYOUT_Q4_K,     { "mul_mat_vec_fused_qkv_q4_k_q8_1",     "mul_mat_vec_fused_swiglu_q4_k_q8_1" },     { arr_dmmv_fused_qkv_q4_k_q8_1_len,     arr_dmmv_fused_swiglu_q4_k_q8_1_len },     { arr_dmmv_fused_qkv_q4_k_q8_1_data,     arr_dmmv_fused_swiglu_q4_k_q8_1_data } },
                     { FUSED_MMV_LAYOUT_Q6_K,     { "mul_mat_vec_fused_qkv_q6_k_q8_1",     "mul_mat_vec_fused_swiglu_q6_k_q8_1" },     { arr_dmmv_fused_qkv_q6_k_q8_1_len,     arr_dmmv_fused_swiglu_q6_k_q8_1_len },     { arr_dmmv_fused_qkv_q6_k_q8_1_data,     arr_dmmv_fused_swiglu_q6_k_q8_1_data } },
-                    { FUSED_MMV_LAYOUT_Q6_K_SB8, { "mul_mat_vec_fused_qkv_q6_k_sb8_q8_1", "mul_mat_vec_fused_swiglu_q6_k_sb8_q8_1" }, { arr_dmmv_fused_qkv_q6_k_sb8_q8_1_len, arr_dmmv_fused_swiglu_q6_k_sb8_q8_1_len }, { arr_dmmv_fused_qkv_q6_k_sb8_q8_1_data, arr_dmmv_fused_swiglu_q6_k_sb8_q8_1_data } },
+                    { FUSED_MMV_LAYOUT_Q6_K_SB8,   { "mul_mat_vec_fused_qkv_q6_k_sb8_q8_1",   "mul_mat_vec_fused_swiglu_q6_k_sb8_q8_1" },   { arr_dmmv_fused_qkv_q6_k_sb8_q8_1_len,   arr_dmmv_fused_swiglu_q6_k_sb8_q8_1_len },   { arr_dmmv_fused_qkv_q6_k_sb8_q8_1_data,   arr_dmmv_fused_swiglu_q6_k_sb8_q8_1_data } },
+                    { FUSED_MMV_LAYOUT_Q5_K,       { "mul_mat_vec_fused_qkv_q5_k_q8_1",       "mul_mat_vec_fused_swiglu_q5_k_q8_1" },       { arr_dmmv_fused_qkv_q5_k_q8_1_len,       arr_dmmv_fused_swiglu_q5_k_q8_1_len },       { arr_dmmv_fused_qkv_q5_k_q8_1_data,       arr_dmmv_fused_swiglu_q5_k_q8_1_data } },
+                    { FUSED_MMV_LAYOUT_IQ4_NL,     { "mul_mat_vec_fused_qkv_iq4_nl_q8_1",     "mul_mat_vec_fused_swiglu_iq4_nl_q8_1" },     { arr_dmmv_fused_qkv_iq4_nl_q8_1_len,     arr_dmmv_fused_swiglu_iq4_nl_q8_1_len },     { arr_dmmv_fused_qkv_iq4_nl_q8_1_data,     arr_dmmv_fused_swiglu_iq4_nl_q8_1_data } },
+                    { FUSED_MMV_LAYOUT_IQ4_NL_SB8, { "mul_mat_vec_fused_qkv_iq4_nl_sb8_q8_1", "mul_mat_vec_fused_swiglu_iq4_nl_sb8_q8_1" }, { arr_dmmv_fused_qkv_iq4_nl_sb8_q8_1_len, arr_dmmv_fused_swiglu_iq4_nl_sb8_q8_1_len }, { arr_dmmv_fused_qkv_iq4_nl_sb8_q8_1_data, arr_dmmv_fused_swiglu_iq4_nl_sb8_q8_1_data } },
                 };
                 for (int kind = 0; kind < FUSED_MMV_KIND_COUNT; ++kind) {
                     const uint32_t nb = (kind == FUSED_MMV_KIND_QKV) ? 7u : 4u;
@@ -6619,7 +6704,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_norm_f32, "norm_f32", norm_f32_len, norm_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_group_norm_f32, "group_norm_f32", group_norm_f32_len, group_norm_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
 
-    const bool rms_subgroups = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD || ((ggml_vk_is_apple_agx_tuned(device->driver_id) || (ggml_vk_is_kosmickrisp_apple(device) && !ggml_vk_is_apple_m4(device)) || ggml_vk_is_moltenvk_apple(device)) && !ggml_vk_agx_tuning_disabled())) && device->subgroup_arithmetic && device->subgroup_require_full_support;
+    const bool rms_subgroups = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD || ((ggml_vk_is_apple_agx_tuned(device->driver_id) || (ggml_vk_is_kosmickrisp_apple(device) && (!ggml_vk_is_apple_m4(device) || ggml_vk_apple_m4_experimental_enabled())) || ggml_vk_is_moltenvk_apple(device)) && !ggml_vk_agx_tuning_disabled())) && device->subgroup_arithmetic && device->subgroup_require_full_support;
     const uint32_t rms_set_rows_block_size = 128;
     // the unrolled fixed-count loop variants miscompile on Qualcomm's driver
     const uint32_t rms_unroll = device->driver_id != vk::DriverId::eQualcommProprietary;
@@ -9019,21 +9104,28 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->disable_fwht_scale_fusion = disable_fwht_scale_env != nullptr && atoi(disable_fwht_scale_env) != 0;
         const char * env_fqkv = getenv("GGML_VK_FUSE_QKV_MMV");
         device->fuse_qkv_mmv = env_fqkv != nullptr && env_fqkv[0] != '\0' && strcmp(env_fqkv, "0") != 0;
+        device->fuse_qkv_mmv_explicit = env_fqkv != nullptr;
         const char * env_fswiglu = getenv("GGML_VK_FUSE_SWIGLU_MMV");
         device->fuse_swiglu_mmv = env_fswiglu != nullptr && env_fswiglu[0] != '\0' && strcmp(env_fswiglu, "0") != 0;
+        device->fuse_swiglu_mmv_explicit = env_fswiglu != nullptr;
         if (env_fswiglu == nullptr &&
             (((ggml_vk_is_moltenvk_apple(device) ||
-               (ggml_vk_is_kosmickrisp_apple(device) && !ggml_vk_is_apple_m4(device))) &&
+               (ggml_vk_is_kosmickrisp_apple(device) && (!ggml_vk_is_apple_m4(device) || ggml_vk_apple_m4_experimental_enabled()))) &&
               !ggml_vk_agx_tuning_disabled() &&
               device->fp16 && device->subgroup_arithmetic && device->subgroup_require_full_support) ||
-             ggml_vk_is_honeykrisp_fused_mmv_eligible(device))) {
-            // Apple Silicon (macOS MoltenVK/non-M4 KosmicKrisp and Linux Honeykrisp) wins on FFN decode
-            // by eliminating GLU dispatches + barriers; opt-out via GGML_VK_FUSE_SWIGLU_MMV=0.
+             ggml_vk_is_honeykrisp_fused_mmv_eligible(device) ||
+             ggml_vk_is_intel_gen9_non_dp4a(device) ||
+             ggml_vk_is_nvidia_turing_fused_mmv_eligible(device))) {
+            // Apple Silicon (macOS MoltenVK/non-M4 KosmicKrisp and Linux Honeykrisp), Intel Gen9 (Q4_0/IQ4_NL/F16),
+            // and NVIDIA Turing (Q4_K/Q5_K/F16) win on FFN decode by eliminating GLU dispatches + barriers;
+            // opt-out via GGML_VK_FUSE_SWIGLU_MMV=0 or GGML_VK_DISABLE_FUSION=1.
             device->fuse_swiglu_mmv = true;
         }
-        if (env_fqkv == nullptr && ggml_vk_is_honeykrisp_fused_mmv_eligible(device)) {
-            // Honeykrisp wins +3..4% additional decode throughput with 128t nr=2 SUBGROUP AGX_FUSED_OPT QKV fusion;
-            // opt-out via GGML_VK_FUSE_QKV_MMV=0.
+        if (env_fqkv == nullptr &&
+            (ggml_vk_is_honeykrisp_fused_mmv_eligible(device) ||
+             ggml_vk_is_intel_gen9_non_dp4a(device))) {
+            // Honeykrisp (all supported quants) and Intel Gen9 (Q4_0/Q8_0/IQ4_NL/F16) win on decode QKV fusion;
+            // opt-out via GGML_VK_FUSE_QKV_MMV=0 or GGML_VK_DISABLE_FUSION=1.
             device->fuse_qkv_mmv = true;
         }
         device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
@@ -11420,7 +11512,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         (ggml_vk_is_kosmickrisp_apple(ctx->device) && t0 != GGML_TYPE_Q6_K && ne00 >= 8192 && ne01 > 2048) ||
         (ggml_vk_is_moltenvk_apple(ctx->device) && ne00 >= 12288 && ne01 >= 4096);
     const bool f16_b_apple_macos = f16_b_apple_macos_dev && f16_b_apple_macos_type &&
-        (ne11 >= 3 || (ne11 == 1 && f16_b_apple_macos_n1));
+        (ne11 >= 3 || (ne11 == 1 && !ggml_vk_is_apple_m4(ctx->device) && f16_b_apple_macos_n1));
     const bool f16_b_intel_eligible = f16_b_intel && (
         (f16_b_type_intel && ne11 >= 3) ||
         (f16_b_intel_gen9 && f16_b_type_intel_n1 && (ne11 >= 2 || (ne11 == 1 && (ne00 * ne01) >= (24ull * 1024ull * 1024ull)))));
@@ -12637,9 +12729,14 @@ static int ggml_vk_fused_mmv_layout(ggml_type type, vk_soa_layout soa) {
             if (soa == vk_soa_layout::NONE)     return FUSED_MMV_LAYOUT_Q8_0;
             return -1;
         case GGML_TYPE_Q4_K: return soa == vk_soa_layout::NONE ? FUSED_MMV_LAYOUT_Q4_K : -1;
+        case GGML_TYPE_Q5_K: return soa == vk_soa_layout::NONE ? FUSED_MMV_LAYOUT_Q5_K : -1;
         case GGML_TYPE_Q6_K:
             if (soa == vk_soa_layout::Q6_K_SB8) return FUSED_MMV_LAYOUT_Q6_K_SB8;
             if (soa == vk_soa_layout::NONE)     return FUSED_MMV_LAYOUT_Q6_K;
+            return -1;
+        case GGML_TYPE_IQ4_NL:
+            if (soa == vk_soa_layout::IQ4_NL_SB8) return FUSED_MMV_LAYOUT_IQ4_NL_SB8;
+            if (soa == vk_soa_layout::NONE)       return FUSED_MMV_LAYOUT_IQ4_NL;
             return -1;
         default: return -1;
     }
@@ -12652,12 +12749,15 @@ static uint32_t ggml_vk_fused_mmv_k_align(int lay) {
             return 4u;
         case FUSED_MMV_LAYOUT_Q4_0:
         case FUSED_MMV_LAYOUT_Q8_0:
+        case FUSED_MMV_LAYOUT_IQ4_NL:
             return 32u;
         case FUSED_MMV_LAYOUT_Q4_0_SB8:
         case FUSED_MMV_LAYOUT_Q8_0_SB8:
         case FUSED_MMV_LAYOUT_Q4_K:
+        case FUSED_MMV_LAYOUT_Q5_K:
         case FUSED_MMV_LAYOUT_Q6_K:
         case FUSED_MMV_LAYOUT_Q6_K_SB8:
+        case FUSED_MMV_LAYOUT_IQ4_NL_SB8:
             return 256u;
         default:
             return 0u;
@@ -12669,15 +12769,18 @@ static uint32_t ggml_vk_fused_mmv_ptr_align(int lay) {
         case FUSED_MMV_LAYOUT_F32:
         case FUSED_MMV_LAYOUT_Q8_0_SB8:
         case FUSED_MMV_LAYOUT_Q4_K:
+        case FUSED_MMV_LAYOUT_Q5_K:
             return 16u;
         case FUSED_MMV_LAYOUT_F16:
             return 8u;
         case FUSED_MMV_LAYOUT_Q4_0_SB8:
         case FUSED_MMV_LAYOUT_Q6_K_SB8:
+        case FUSED_MMV_LAYOUT_IQ4_NL_SB8:
             return 4u;
         case FUSED_MMV_LAYOUT_Q4_0:
         case FUSED_MMV_LAYOUT_Q8_0:
         case FUSED_MMV_LAYOUT_Q6_K:
+        case FUSED_MMV_LAYOUT_IQ4_NL:
             return 2u;
         default:
             return 16u;
@@ -12714,6 +12817,7 @@ static vk_pipeline ggml_vk_get_fused_mmv_pipeline(
     }
     if (!ctx->device->fp16 &&
         (lay == FUSED_MMV_LAYOUT_Q4_K ||
+         lay == FUSED_MMV_LAYOUT_Q5_K ||
          lay == FUSED_MMV_LAYOUT_Q6_K ||
          lay == FUSED_MMV_LAYOUT_Q6_K_SB8)) {
         return nullptr;
@@ -22097,6 +22201,9 @@ static bool ggml_vk_can_fuse_qkv_mmv(
         soa0 != soa1 || soa0 != soa2 || lay0 != lay1 || lay0 != lay2) {
         return false;
     }
+    if (!ggml_vk_fused_mmv_default_type_allowed(ctx->device, FUSED_MMV_KIND_QKV, m0->src[0]->type)) {
+        return false;
+    }
 
     const uint32_t ncols = (uint32_t) m0->src[0]->ne[0];
     const uint32_t max_nrows = (uint32_t) std::max(m0->ne[0], std::max(m1->ne[0], m2->ne[0]));
@@ -22204,10 +22311,8 @@ static bool ggml_vk_can_fuse_swiglu_mmv(
     const ggml_tensor * up   = cgraph->nodes[node_idx + candidate_up_idx];
     const ggml_tensor * out  = cgraph->nodes[node_idx + candidate_additional];
 
-    // On KosmicKrisp Apple Silicon (non-M4), 32t fused SwiGLU wins on Q4_K (+2.5-3.3% E2E tg64)
-    // but trails separate Q6_K_SB8 matvec; skip Q6_K fusion on KosmicKrisp.
-    if (ggml_vk_is_kosmickrisp_apple(ctx->device) && !ggml_vk_is_apple_m4(ctx->device) &&
-        gate->src[0] != nullptr && gate->src[0]->type == GGML_TYPE_Q6_K) {
+    if (gate->src[0] != nullptr &&
+        !ggml_vk_fused_mmv_default_type_allowed(ctx->device, FUSED_MMV_KIND_SWIGLU, gate->src[0]->type)) {
         return false;
     }
 
@@ -23504,6 +23609,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             return n0->ne[1] == 1 && n1->ne[1] == 1 && n2->ne[1] == 1 &&
                    n0->src[1] && n0->src[1] == n1->src[1] && n0->src[1] == n2->src[1] &&
                    n0->src[0] && n1->src[0] && n2->src[0] &&
+                   ggml_vk_fused_mmv_default_type_allowed(ctx->device, FUSED_MMV_KIND_QKV, n0->src[0]->type) &&
                    n0->src[0] != n1 && n0->src[0] != n2 && n1->src[0] != n2 &&
                    n1->src[0] != n0 && n2->src[0] != n0 && n2->src[0] != n1;
         };
@@ -23515,7 +23621,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 const ggml_tensor * m0 = graph->nodes[start + 0];
                 const ggml_tensor * m1 = graph->nodes[start + 1];
                 const ggml_tensor * g  = graph->nodes[start + 2];
-                if (m0->ne[1] == 1 && m1->ne[1] == 1 && m0->src[1] && m0->src[1] == m1->src[1] &&
+                if (m0->ne[1] == 1 && m1->ne[1] == 1 && m0->src[0] && m0->src[1] && m0->src[1] == m1->src[1] &&
+                    ggml_vk_fused_mmv_default_type_allowed(ctx->device, FUSED_MMV_KIND_SWIGLU, m0->src[0]->type) &&
                     ggml_get_glu_op(g) == GGML_GLU_OP_SWIGLU && g->src[1] != nullptr &&
                     ((g->src[0] == m0 && g->src[1] == m1) || (g->src[0] == m1 && g->src[1] == m0))) {
                     out_len = 3;
@@ -23526,7 +23633,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 const ggml_tensor * m1 = graph->nodes[start + 1];
                 const ggml_tensor * u  = graph->nodes[start + 2];
                 const ggml_tensor * ml = graph->nodes[start + 3];
-                if (m0->ne[1] == 1 && m1->ne[1] == 1 && m0->src[1] && m0->src[1] == m1->src[1] &&
+                if (m0->ne[1] == 1 && m1->ne[1] == 1 && m0->src[0] && m0->src[1] && m0->src[1] == m1->src[1] &&
+                    ggml_vk_fused_mmv_default_type_allowed(ctx->device, FUSED_MMV_KIND_SWIGLU, m0->src[0]->type) &&
                     ggml_get_unary_op(u) == GGML_UNARY_OP_SILU && u->src[1] == nullptr &&
                     ((u->src[0] == m0 && ((ml->src[0] == u && ml->src[1] == m1) || (ml->src[1] == u && ml->src[0] == m1))) ||
                      (u->src[0] == m1 && ((ml->src[0] == u && ml->src[1] == m0) || (ml->src[1] == u && ml->src[0] == m0))))) {
@@ -23538,7 +23646,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 const ggml_tensor * u  = graph->nodes[start + 1];
                 const ggml_tensor * m1 = graph->nodes[start + 2];
                 const ggml_tensor * ml = graph->nodes[start + 3];
-                if (m0->ne[1] == 1 && m1->ne[1] == 1 && m0->src[1] && m0->src[1] == m1->src[1] &&
+                if (m0->ne[1] == 1 && m1->ne[1] == 1 && m0->src[0] && m0->src[1] && m0->src[1] == m1->src[1] &&
+                    ggml_vk_fused_mmv_default_type_allowed(ctx->device, FUSED_MMV_KIND_SWIGLU, m0->src[0]->type) &&
                     ggml_get_unary_op(u) == GGML_UNARY_OP_SILU && u->src[0] == m0 && u->src[1] == nullptr &&
                     ((ml->src[0] == u && ml->src[1] == m1) || (ml->src[1] == u && ml->src[0] == m1))) {
                     out_len = 4;
