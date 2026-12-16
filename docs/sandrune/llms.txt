@@ -1,37 +1,43 @@
 # SandRunes
 
-> Local AI inference stack for Apple Silicon (`M1`–`M4`) on Omarchy / Asahi Linux over Mesa Honeykrisp Vulkan, featuring AGX `0x6f` hardware cooperative matrix (`VK_KHR_cooperative_matrix`), Zero-`pcw` 1-bit `Q1_0` popcount + `144 B` SB8 kernels, MoE `MUL_MAT_ID` `prefer_f16_b`, Zero-Bounce UMA loading, corrupt-cache fallback on `vk_pipeline_cache_*.bin`, and a CLI/TUI control plane with per-unit systemd cgroup limits.
+> Cross-vendor Vulkan and bare-metal LLM inference engine (`KyaniteLabs/SandRunes`, latest tag `v0.6.0` + post-`v0.6.0` `main`) built on `llama.cpp` + `SandRunes-Evolve`, covering Apple Silicon (`M1`-`M4` Linux Honeykrisp `0x6f` & macOS MoltenVK/KosmicKrisp/Metal), NVIDIA Turing+, AMD RDNA2 (`RADV`), Intel UHD Gen9 (`ANV`), Windows, Android NDK, iOS/iPadOS, and OS-less Bare-Metal UEFI (`x86-64` & `ARM64` SMP).
 
 ## Documentation
 
-- [SandRunes Engineering Docs Hub](INDEX.md): Master navigation hub with quick-lookup table mapping common engineering and ops questions to exact files and commands.
-- [SandRunes Master Parity Blueprint](MAC-PARITY-BLUEPRINT.md): Silicon inventory, Tier 1–2 optimization levers, model compatibility matrix, live M1 Pro hardware receipts (§7–§10), and Formal Verification, End-to-End QA & Multi-Pass Audit sign-off.
-- [Mesa Honeykrisp `VK_KHR_cooperative_matrix` RFC](MESA-HONEYKRISP-COOPMAT-RFC.md): Exact AGX `0x6f` lane bijection, 13-file (`+543/-5` lines) Mesa patch breakdown, 3 advertised configs (`8×8×8` & `16×16×16`), compiler/RA/pack guards, local build recipe, upstream MR items, and `drm/asahi` `VK_EXT_external_memory_host` roadmap.
+- [SandRunes Engineering Docs Hub](INDEX.md): Master navigation hub mapping engineering, Evolve, mobile, bare-metal, and ops questions to exact files and commands.
+- [SandRunes-Evolve Engine](../../tools/sandrune/evolve/README.md): Closed-loop evolutionary kernel optimizer (`GF(2)` layout search, constrained MAP-Elites, persistent ABBA/BAAB `vk_runner.cpp`, 5-fold CV Online Ridge surrogate, Kill Gate verification, native CPU Evolve, and idempotent patch export).
+- [Bare-Metal UEFI Mode](../../baremetal/README.md) & [Steam Deck Bare-Metal Guide](../../baremetal/docs/STEAMDECK-BAREMETAL.md): Freestanding `BOOTX64.EFI` and `BOOTAA64.EFI` OS-less LLM engines with SMP, strict W^X paging, and PCIe ECAM/GPU probe.
+- [Apple Silicon Parity Blueprint](MAC-PARITY-BLUEPRINT.md): Apple Silicon (`M1`-`M4`) block inventory, optimization levers, model compatibility matrix, and live M1 Pro hardware receipts.
+- [Apple M4 Qwen4-35B-A3B Vulkan Receipt](receipts/APPLE-M4-QWEN4-35B-PR58-RECEIPT.md): Live Apple M4 MacBook Air MoltenVK & KosmicKrisp ABBA receipts and `1,004/1,004` targeted parity (PR #58).
+- [Mesa Honeykrisp `VK_KHR_cooperative_matrix` RFC](MESA-HONEYKRISP-COOPMAT-RFC.md): AGX `0x6f` lane bijection, 13-file (`+543/-5` lines) Mesa patch breakdown, separate-prefix build recipe, and `drm/asahi` Zero-Bounce UMA analysis.
+- [Vulkan & Fusion Review Checklist](REVIEW-CHECKLIST.md): Reviewer checklist for custom Vulkan SoA storage layouts, graph fusions, and two-sided FP16 bounds.
 
 ## Patches
 
-- [Mesa Honeykrisp `0x6f` RFC Patch](patches/mesa-honeykrisp-coopmat-rfc.patch): 13-file (`+543/-5` lines) Mesa `main` (`a2ca0ac`) patch implementing `VK_KHR_cooperative_matrix` behind `HK_ENABLE_COOPMAT=1`.
+- [Mesa Honeykrisp `0x6f` RFC Patch](patches/mesa-honeykrisp-coopmat-rfc.patch): 13-file (`+543/-5` lines) Mesa `main` patch implementing `VK_KHR_cooperative_matrix` behind `HK_ENABLE_COOPMAT=1`.
 
-## CLI, TUI & Formal Verification
+## CLI, TUI, Roofline & Formal Verification
 
-- [SandRunes CLI (`sandrune` / `sandrunes`)](../../tools/sandrune/sandrune): Python control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve` with `--moe-k`/`--loop`/`--loop-passes`/`--engram`/`--coopmat`/`--profile`, and `preload`).
-- [SandRunes Terminal UI (`sandrune-tui` / `sandrunes-tui`)](../../tools/sandrune/sandrune-tui): Zero-dependency `curses` dashboard inheriting the Omarchy 16-color palette (`--once` headless mode, UMA bar, `macsmc_hwmon` telemetry, systemd unit status, model inventory).
-- [Verification & Property-Testing Suite (`verify_formal.py`)](../../tools/sandrune/verify_formal.py): 14/14 checks PASS (10 `Z3` equation models covering `0x6f`, zero-`i2f`, `COOPMAT_STAGE_ALIAS_BUF_A`, `COOPMAT_B_ROW_MAJOR`, `Q1_0_SB8`/`B4`/`B6`/`B8` zero-bias, `IQ4_XS` `1/16` (safe to `|b|=2,063`, exact at `2^-19`) & DP4A `uvec4` `packed128`, 1 abstract BFS `VkPipelineCache` protocol model, 2 `SymPy` analytical checks, 1 `Hypothesis` 2,500-case CLI input-hygiene fuzzer).
+- [SandRunes CLI (`sandrune` / `sandrunes`)](../../tools/sandrune/sandrune): Multi-GPU cross-platform control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `preload`, `bootstrap`, `baremetal`).
+- [SandRunes Terminal UI (`sandrune-tui` / `sandrunes-tui`)](../../tools/sandrune/sandrune-tui): Zero-dependency `curses` dashboard (`--once` headless snapshot mode, vendor-agnostic `hwmon`/`nvidia-smi`/Darwin telemetry, systemd unit status, model inventory).
+- [Empirical Memory-Roof Calibrator (`bench_memory_roof.py`)](../../tools/sandrune/bench_memory_roof.py) & [`vk_roof_probe.cpp`](../../tools/sandrune/vk_roof_probe.cpp): Standalone Vulkan 1.1+ DRAM read/copy roof probe with FNV checksum validation.
+- [Preflight Gate (`preflight_check.py`)](../../tools/sandrune/preflight_check.py) & [Core Verification Suite (`verify_formal.py`)](../../tools/sandrune/verify_formal.py): `14/14` core formal/property checks (`10` Z3 equation models covering `0x6f`, zero-`i2f`, `COOPMAT_STAGE_ALIAS_BUF_A`, `COOPMAT_B_ROW_MAJOR`, `Q1_0_SB8`/`B4`/`B6`/`B8` zero-bias, `IQ4_XS` `1/16` safe to `|b|=2,063` & exact at `2^-19`, and DP4A `uvec4 packed128`; `55`-state BFS `VkPipelineCache` model; `2` SymPy checks; `2,500` Hypothesis CLI fuzz cases) plus `10` standalone Z3/SymPy/Hypothesis verifiers and compiled-SPIR-V Z3 verification under [`tools/sandrune/verify_spirv/`](../../tools/sandrune/verify_spirv).
 
-## Omarchy Desktop & Packaging
+## Mobile, Desktop & Packaging
 
-- [Waybar Module Config](../../tools/sandrune/omarchy/waybar-sandrune.jsonc): Drop-in `custom/sandrune` Waybar module polling `sandrune waybar` and launching `sandrune-tui` on click.
-- [Waybar Module CSS](../../tools/sandrune/omarchy/waybar-sandrune.css): Omarchy theme-inheriting GTK3 styles for `.active`, `.idle`, and `.warn` states.
+- [Android NDK Builder](../../mobile/android/build_android.sh): `arm64-v8a` Vulkan + JNI/AAR build script with `/proc/meminfo` headroom guard and `adb` Evolve transport.
+- [iOS / iPadOS XCFramework Builder](../../mobile/ios/build_xcframework.sh): Deterministic `ggml-metal` XCFramework + SwiftPM builder with live Jetsam headroom guard.
+- [Waybar Module Config](../../tools/sandrune/omarchy/waybar-sandrune.jsonc) & [CSS](../../tools/sandrune/omarchy/waybar-sandrune.css): Drop-in `custom/sandrune` Waybar module.
 - [Hyprland Drop-In Config](../../tools/sandrune/omarchy/hyprland-sandrune.conf): Floating centered window rules for `sandrune-tui` and `Super+Shift+I` keybind.
-- [Arch / Omarchy `PKGBUILD`](../../tools/sandrune/omarchy/PKGBUILD): `aarch64` `sandrune-git` package definition installing `/opt/sandrune`, `/usr/bin/sandrune`, `/usr/bin/sandrunes`, `/usr/bin/sandrune-tui`, `/usr/bin/sandrunes-tui`, Omarchy configs, and recipes.
+- [Arch / Omarchy `PKGBUILD`](../../tools/sandrune/omarchy/PKGBUILD): `sandrune-git` package (`v0.6.0`).
 
 ## Declarative 16 GiB Mac Recipes
 
-- [Recipes Guide](../../tools/sandrune/recipes/README.md): Overview of SandRunes's four orthogonal tuning axes (`quant`, `--moe-k`, `--loop`, `--engram`) and XDG path conventions.
-- [16 GiB Mac Coding MoE Recipe](../../tools/sandrune/recipes/16gb-mac-coding-moe.toml): Profile for 15B sparse MoE (`Q4_K_M`, `q8_0` KV, `0x6f`, `--moe-k`, `.kloop` `T=2`).
-- [16 GiB Mac 1-Bit 27B Recipe](../../tools/sandrune/recipes/16gb-mac-1bit-27b.toml): Profile for 27B `Q1_0` 1-bit models (`5.22×` default / `5.75×` `B=4` Zero-`pcw` popcount, `O_DIRECT` Zero-Bounce UMA, stock Mesa 26.3.1).
-- [16 GiB Mac 64k Long-Context Recipe](../../tools/sandrune/recipes/16gb-mac-longctx-64k.toml): Profile for 2B–8B dense models with `64k` `q4_0` KV cache and battery-safe cgroup limits.
+- [Recipes Guide](../../tools/sandrune/recipes/README.md): XDG path conventions and tuning axes.
+- [16 GiB Mac Coding MoE Recipe](../../tools/sandrune/recipes/16gb-mac-coding-moe.toml): Profile for 15B sparse MoE (`Q4_K_M`, `q8_0` KV, `0x6f`).
+- [16 GiB Mac 1-Bit 27B Recipe](../../tools/sandrune/recipes/16gb-mac-1bit-27b.toml): Profile for 27B `Q1_0` 1-bit models (`Zero-pcw` popcount, `O_DIRECT` Zero-Bounce UMA, stock Mesa).
+- [16 GiB Mac 64k Long-Context Recipe](../../tools/sandrune/recipes/16gb-mac-longctx-64k.toml): Profile for 2B-8B dense models with `64k` `q4_0` KV cache and per-unit cgroup limits.
 
 ## Optional: Runtime Source Repository
 
-- [SandRunes Vulkan Backend (`ggml-vulkan.cpp`)](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp): Forked `llama.cpp` / `ggml-vulkan` engine (`v0.6.0`) containing 16-warp `128×128 BK=64` dense, 8-warp `128×32 BK=64` (`WM=16, WN=32`) and `128×64 BK=64` MoE `0x6f` tiles with Row-Major `buf_b_rm`, `COOPMAT_STAGE_ALIAS_BUF_A`, and subgroup `MUL_MAT_ID` store barrier, `Q1_0_SB8` native `mul_mm`, DP4A `uvec4 packed128` `Q4_K`/`Q5_K`, `RMS_NORM_SANDWICH`/`ADD_RMS_NORM_MUL`/`SSM_CONV_MUL` graph fusions, `RMS_NORM` subgroup reduction, 8-lane `uvec4` `Q4_K`/`Q5_K` + zero-`i2f` `Q2_K`/`Q3_K`/`Q8_0` + `IQ4_NL` pair-LUT decode, `Q1_0` popcount/SB8, auto M1–M4 core detection, `MMID_BATCH` + `prefer_f16_b`, `SANDRUNE_PROF=1`, and race-free atomic `vk_pipeline_cache_*.bin`.
+- [SandRunes Vulkan Backend (`ggml-vulkan.cpp`)](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp): Cross-vendor `ggml-vulkan` engine (`v0.6.0` + post-`v0.6.0` `main`) with Apple Honeykrisp `0x6f` & `_agx` roof kernels, macOS M1/M4 MoltenVK & KosmicKrisp tuning, NVIDIA Turing+ DP4A + evolved `cm1`, AMD RDNA2 `RADV` MMQ/MMVQ, Intel UHD Gen9 zero-spill SIMD8/16, FP32-safe fused QKV/SwiGLU decode, partial GQA FlashAttention folding, native QSA `top_k_rows` & GDN fusions, lossless SB8/SB16/SB2 SoA repacks, `Q1_0` popcount, `SANDRUNE_PROF=1`, and atomic `vk_pipeline_cache_*.bin`.
