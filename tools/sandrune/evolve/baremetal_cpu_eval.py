@@ -100,10 +100,10 @@ def _compiler_supports_flag(compiler: str, flag: str) -> bool:
             input="int bm_flag_probe(void) { return 0; }\n",
             text=True,
             capture_output=True,
-            timeout=5,
+            timeout=20,
         )
         supported = res.returncode == 0
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         supported = False
     _FLAG_PROBE_CACHE[key] = supported
     return supported
@@ -1116,7 +1116,7 @@ def _emit_harness_source(a: BaremetalCpuGenome, b: BaremetalCpuGenome) -> str:
     fp16_post = "\n#endif" if fp16_fast_branches else ""
 
     helper_parts: List[str] = [
-        f"""static inline float ev_fp16_to_f32(uint16_t h) {{
+        f"""static inline __attribute__((unused)) float ev_fp16_to_f32(uint16_t h) {{
 {fp16_pre}    const uint32_t w = (uint32_t)h << 16;
     const uint32_t sign = w & 0x80000000u;
     const uint32_t two_w = w + w;
@@ -1161,7 +1161,7 @@ def _emit_harness_source(a: BaremetalCpuGenome, b: BaremetalCpuGenome) -> str:
 
     if uses_avx2:
         helper_parts.append(
-            "static inline int32_t ev_hsum_v4i32(__m128i s4) {\n"
+            "static inline __attribute__((unused)) int32_t ev_hsum_v4i32(__m128i s4) {\n"
             "    __m128i s2 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(1, 0, 3, 2)));\n"
             "    __m128i s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, _MM_SHUFFLE(0, 1, 0, 1)));\n"
             "    return _mm_cvtsi128_si32(s1);\n"
@@ -1169,7 +1169,7 @@ def _emit_harness_source(a: BaremetalCpuGenome, b: BaremetalCpuGenome) -> str:
         )
     if uses_avx2_128 and a.quant_type in ("q4_0", "q8_0"):
         helper_parts.append(
-            "static inline __m128i ev_dot16_s8_s8(__m128i qx, __m128i qy) {\n"
+            "static inline __attribute__((unused)) __m128i ev_dot16_s8_s8(__m128i qx, __m128i qy) {\n"
             "    __m128i ax = _mm_sign_epi8(qx, qx);\n"
             "    __m128i sy = _mm_sign_epi8(qy, qx);\n"
             "#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))\n"
@@ -1182,12 +1182,12 @@ def _emit_harness_source(a: BaremetalCpuGenome, b: BaremetalCpuGenome) -> str:
         )
     if uses_avx2_256:
         helper_parts.append(
-            "static inline int32_t ev_hsum_v8i32(__m256i v) {\n"
+            "static inline __attribute__((unused)) int32_t ev_hsum_v8i32(__m256i v) {\n"
             "    __m128i lo = _mm256_castsi256_si128(v);\n"
             "    __m128i hi = _mm256_extracti128_si256(v, 1);\n"
             "    return ev_hsum_v4i32(_mm_add_epi32(lo, hi));\n"
             "}\n"
-            "static inline __m256i ev_dot32_u8_s8(__m256i qu, __m256i qy) {\n"
+            "static inline __attribute__((unused)) __m256i ev_dot32_u8_s8(__m256i qu, __m256i qy) {\n"
             "#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))\n"
             "    return _mm256_dpbusd_epi32(_mm256_setzero_si256(), qu, qy);\n"
             "#else\n"
@@ -1195,7 +1195,7 @@ def _emit_harness_source(a: BaremetalCpuGenome, b: BaremetalCpuGenome) -> str:
             "    return _mm256_madd_epi16(dot16, _mm256_set1_epi16(1));\n"
             "#endif\n"
             "}\n"
-            "static inline __m256i ev_dot32_s8_s8(__m256i qx, __m256i qy) {\n"
+            "static inline __attribute__((unused)) __m256i ev_dot32_s8_s8(__m256i qx, __m256i qy) {\n"
             "    __m256i ax = _mm256_sign_epi8(qx, qx);\n"
             "    __m256i sy = _mm256_sign_epi8(qy, qx);\n"
             "    return ev_dot32_u8_s8(ax, sy);\n"
@@ -1203,7 +1203,7 @@ def _emit_harness_source(a: BaremetalCpuGenome, b: BaremetalCpuGenome) -> str:
         )
     if uses_neon:
         helper_parts.append(
-            "static inline int32x4_t ev_neon_dot16_s8(int32x4_t acc, int8x16_t a, int8x16_t b) {\n"
+            "static inline __attribute__((unused)) int32x4_t ev_neon_dot16_s8(int32x4_t acc, int8x16_t a, int8x16_t b) {\n"
             "#if defined(__ARM_FEATURE_DOTPROD)\n"
             "    return vdotq_s32(acc, a, b);\n"
             "#else\n"
@@ -1212,7 +1212,7 @@ def _emit_harness_source(a: BaremetalCpuGenome, b: BaremetalCpuGenome) -> str:
             "    return vpadalq_s16(acc, p1);\n"
             "#endif\n"
             "}\n"
-            "static inline int32_t ev_neon_hsum_s32(int32x4_t v) {\n"
+            "static inline __attribute__((unused)) int32_t ev_neon_hsum_s32(int32x4_t v) {\n"
             "#if defined(__ARM_FEATURE_DOTPROD)\n"
             "    return vaddvq_s32(v);\n"
             "#else\n"
