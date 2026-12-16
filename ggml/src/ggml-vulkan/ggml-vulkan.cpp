@@ -10201,7 +10201,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         ctx->device->subgroup_arithmetic && ctx->device->subgroup_require_full_support &&
         ctx->device->properties.limits.maxComputeWorkGroupInvocations >= 128u &&
         a_type == GGML_TYPE_Q6_K && soa_layout == vk_soa_layout::NONE &&
-        b_type == GGML_TYPE_F16 && num_cols == 1u && m <= 8192u && k >= 1024u) {
+        b_type == GGML_TYPE_F16 && num_cols == 1u && m >= 2048u && m <= 8192u && k >= 4096u) {
         dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
 
@@ -11768,6 +11768,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         ctx->device->subgroup_arithmetic && ctx->device->subgroup_require_full_support &&
         ctx->device->properties.limits.maxComputeWorkGroupInvocations >= 128u &&
         t0 == GGML_TYPE_Q6_K && src0_soa == vk_soa_layout::NONE &&
+        ggml_vk_src1_prec_allows_q8(dst) &&
         ne11 == 1 && ne01 >= 2048 && ne01 <= 8192 && ne00 >= 4096;
     const bool cast_y_f16 = use_f16_b_mmv &&
         ((f16_b_hk && f16_b_type_hk && ne11 >= 3) || f16_b_hk_n1 || f16_b_kk_m4_n1 || f16_b_apple_macos || f16_b_intel_eligible || f16_b_nv_turing_q6_n1) &&
