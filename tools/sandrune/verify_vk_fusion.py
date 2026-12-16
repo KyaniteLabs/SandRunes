@@ -101,7 +101,7 @@ def verify_source_contracts(sources: dict[str, str]) -> None:
             "Missing push constant size static_assert")
 
     require("FUSED_MMV_KIND_COUNT = 2" in types_h, "FUSED_MMV_KIND_COUNT must equal 2")
-    require("FUSED_MMV_LAYOUT_COUNT = 9" in types_h, "FUSED_MMV_LAYOUT_COUNT must equal 9")
+    require("FUSED_MMV_LAYOUT_COUNT = 12" in types_h, "FUSED_MMV_LAYOUT_COUNT must equal 12")
     require("vk_pipeline pipeline_mul_mat_vec_fused_f32[FUSED_MMV_KIND_COUNT][DMMV_WG_SIZE_COUNT][FUSED_MMV_LAYOUT_COUNT];" in types_h,
             "Missing pipeline_mul_mat_vec_fused_f32 declaration")
     require("vk_pipeline pipeline_mul_mat_vec_fused_q8_1[FUSED_MMV_KIND_COUNT][DMMV_WG_SIZE_COUNT][FUSED_MMV_LAYOUT_COUNT];" in types_h,
@@ -111,8 +111,8 @@ def verify_source_contracts(sources: dict[str, str]) -> None:
     require(re.search(r"\bbool\s+fuse_swiglu_mmv\s*=\s*false\s*;", types_h) is not None,
             "fuse_swiglu_mmv must default to false (opt-in)")
 
-    # 2. Shader codegen contracts (all 9 FP32-B layouts + 7 Q8_1 layouts x 2 modes x 3 reducs)
-    for stem_frag in ('"f32"', '"f16"', '"q4_0"', '"q4_0_sb8"', '"q8_0"', '"q8_0_sb8"', '"q4_k"', '"q6_k"', '"q6_k_sb8"'):
+    # 2. Shader codegen contracts (all 12 FP32-B layouts + 10 Q8_1 layouts x 2 modes x 3 reducs)
+    for stem_frag in ('"f32"', '"f16"', '"q4_0"', '"q4_0_sb8"', '"q8_0"', '"q8_0_sb8"', '"q4_k"', '"q5_k"', '"q6_k"', '"q6_k_sb8"', '"iq4_nl"', '"iq4_nl_sb8"'):
         require(stem_frag in gen_cpp, f"vulkan-shaders-gen missing fused FP32-B layout {stem_frag}")
     for mode_frag in ('{"qkv", "FUSE_QKV"}', '{"swiglu", "FUSE_SWIGLU"}'):
         require(mode_frag in gen_cpp, f"vulkan-shaders-gen missing mode {mode_frag}")
@@ -213,26 +213,28 @@ def verify_source_contracts(sources: dict[str, str]) -> None:
         re.search(
             r"if\s*\(\s*!device->fp16\s*&&\s*\(\s*"
             r"d\.layout\s*==\s*FUSED_MMV_LAYOUT_Q4_K\s*\|\|\s*"
+            r"d\.layout\s*==\s*FUSED_MMV_LAYOUT_Q5_K\s*\|\|\s*"
             r"d\.layout\s*==\s*FUSED_MMV_LAYOUT_Q6_K\s*\|\|\s*"
             r"d\.layout\s*==\s*FUSED_MMV_LAYOUT_Q6_K_SB8\s*"
             r"\)\s*\)\s*\{\s*continue\s*;\s*\}",
             f32_loop,
             flags=re.S,
         ) is not None,
-        "ggml_vk_load_shaders must gate fused f32 Q4_K/Q6_K/Q6_K_SB8 pipeline creation on device->fp16",
+        "ggml_vk_load_shaders must gate fused f32 Q4_K/Q5_K/Q6_K/Q6_K_SB8 pipeline creation on device->fp16",
     )
     get_pipe = _extract_brace_block(vk_cpp, r"static\s+vk_pipeline\s+ggml_vk_get_fused_mmv_pipeline\s*\([^)]*\)\s*\{", "ggml_vk_get_fused_mmv_pipeline")
     require(
         re.search(
             r"if\s*\(\s*!ctx->device->fp16\s*&&\s*\(\s*"
             r"lay\s*==\s*FUSED_MMV_LAYOUT_Q4_K\s*\|\|\s*"
+            r"lay\s*==\s*FUSED_MMV_LAYOUT_Q5_K\s*\|\|\s*"
             r"lay\s*==\s*FUSED_MMV_LAYOUT_Q6_K\s*\|\|\s*"
             r"lay\s*==\s*FUSED_MMV_LAYOUT_Q6_K_SB8\s*"
             r"\)\s*\)\s*\{\s*return\s+nullptr\s*;\s*\}",
             get_pipe,
             flags=re.S,
         ) is not None,
-        "ggml_vk_get_fused_mmv_pipeline must return nullptr for f32 Q4_K/Q6_K/Q6_K_SB8 when !ctx->device->fp16",
+        "ggml_vk_get_fused_mmv_pipeline must return nullptr for f32 Q4_K/Q5_K/Q6_K/Q6_K_SB8 when !ctx->device->fp16",
     )
 
     # 5. Overlap helper (fail-closed + UMA + Vulkan buffer)
@@ -506,6 +508,32 @@ def z3_verify_layout_bounds_and_math() -> None:
     s_q6.add(z3.Or((nrows_q6 * num_sb_q6) % 8 != 0, (ib_q6 / 8) >= (nrows_q6 * num_sb_q6) / 8))
     require(s_q6.check() == z3.unsat, "Q6_K_SB8 superblock divisibility check failed")
 
+    # Q5_K packed128 intra-block offset & bit-range proofs (8 lanes: tid in [0..7], ix = tid >> 1, il = tid & 1)
+    tid_q5 = z3.BitVec("tid_q5", 16)
+    bv_q5 = z3.Solver()
+    bv_q5.add(z3.ULT(tid_q5, 8))
+    ix_q5 = tid_q5 >> 1
+    il_q5 = tid_q5 & 1
+    ql_u4_idx = (ix_q5 << 1) | il_q5       # uvec4 index in qs[8] (128 B)
+    qh_u2_idx = il_q5 << 2                 # uint index in qh[8] (32 B): il*4 + 0..3
+    hm_lo_shift = ix_q5 << 1               # bit shift in [0, 2, 4, 6]
+    hm_hi_shift = hm_lo_shift + 1          # bit shift in [1, 3, 5, 7]
+    b_elem_lo = (ix_q5 << 6) | (il_q5 << 4)
+    b_elem_hi = b_elem_lo + 32
+    bv_q5.add(z3.Or(
+        z3.UGE(ql_u4_idx, 8),
+        z3.UGE(qh_u2_idx + 3, 8),
+        z3.UGE(hm_hi_shift, 8),
+        z3.UGE(b_elem_hi + 15, 256),
+    ))
+    require(bv_q5.check() == z3.unsat, "Q5_K packed128 intra-block offset exceeded bounds")
+
+    # IQ4_NL_SB8 (144 B = 8 * 16 B qs + 8 * 2 B fp16 d) intra-block & LUT index bounds
+    iq_nib = z3.BitVec("iq_nib", 8)
+    bv_iq = z3.Solver()
+    bv_iq.add(z3.Or(z3.UGE(iq_nib & 0x0F, 16), z3.UGE(z3.LShR(iq_nib, 4), 16)))
+    require(bv_iq.check() == z3.unsat, "IQ4_NL nibble LUT index exceeded [0..15]")
+
 
 def run_negative_mutation_self_tests(base_sources: dict[str, str]) -> int:
     """Verify verify_source_contracts fails closed on concrete source-level regressions."""
@@ -527,11 +555,11 @@ def run_negative_mutation_self_tests(base_sources: dict[str, str]) -> int:
                         "device->fuse_qkv_mmv = env_fqkv == nullptr || env_fqkv[0] != '\\0' && strcmp(env_fqkv, \"0\") != 0;", "env_fqkv_inverted_nullptr"),
         ("ggml_vulkan", "device->fuse_swiglu_mmv = env_fswiglu != nullptr && env_fswiglu[0] != '\\0' && strcmp(env_fswiglu, \"0\") != 0;",
                         "device->fuse_swiglu_mmv = true || (env_fswiglu != nullptr && env_fswiglu[0] != '\\0' && strcmp(env_fswiglu, \"0\") != 0);", "env_fswiglu_true_bypass"),
-        ("ggml_vulkan", "if (!device->fp16 &&\n                        (d.layout == FUSED_MMV_LAYOUT_Q4_K ||\n                         d.layout == FUSED_MMV_LAYOUT_Q6_K ||\n                         d.layout == FUSED_MMV_LAYOUT_Q6_K_SB8)) {",
-                        "if (false && !device->fp16 &&\n                        (d.layout == FUSED_MMV_LAYOUT_Q4_K ||\n                         d.layout == FUSED_MMV_LAYOUT_Q6_K ||\n                         d.layout == FUSED_MMV_LAYOUT_Q6_K_SB8)) {",
+        ("ggml_vulkan", "if (!device->fp16 &&\n                        (d.layout == FUSED_MMV_LAYOUT_Q4_K ||\n                         d.layout == FUSED_MMV_LAYOUT_Q5_K ||\n                         d.layout == FUSED_MMV_LAYOUT_Q6_K ||\n                         d.layout == FUSED_MMV_LAYOUT_Q6_K_SB8)) {",
+                        "if (false && !device->fp16 &&\n                        (d.layout == FUSED_MMV_LAYOUT_Q4_K ||\n                         d.layout == FUSED_MMV_LAYOUT_Q5_K ||\n                         d.layout == FUSED_MMV_LAYOUT_Q6_K ||\n                         d.layout == FUSED_MMV_LAYOUT_Q6_K_SB8)) {",
                         "load_shaders_fp16_gate_bypass"),
-        ("ggml_vulkan", "if (!ctx->device->fp16 &&\n        (lay == FUSED_MMV_LAYOUT_Q4_K ||\n         lay == FUSED_MMV_LAYOUT_Q6_K ||\n         lay == FUSED_MMV_LAYOUT_Q6_K_SB8)) {\n        return nullptr;\n    }",
-                        "if (false && !ctx->device->fp16 &&\n        (lay == FUSED_MMV_LAYOUT_Q4_K ||\n         lay == FUSED_MMV_LAYOUT_Q6_K ||\n         lay == FUSED_MMV_LAYOUT_Q6_K_SB8)) {\n        return nullptr;\n    }",
+        ("ggml_vulkan", "if (!ctx->device->fp16 &&\n        (lay == FUSED_MMV_LAYOUT_Q4_K ||\n         lay == FUSED_MMV_LAYOUT_Q5_K ||\n         lay == FUSED_MMV_LAYOUT_Q6_K ||\n         lay == FUSED_MMV_LAYOUT_Q6_K_SB8)) {\n        return nullptr;\n    }",
+                        "if (false && !ctx->device->fp16 &&\n        (lay == FUSED_MMV_LAYOUT_Q4_K ||\n         lay == FUSED_MMV_LAYOUT_Q5_K ||\n         lay == FUSED_MMV_LAYOUT_Q6_K ||\n         lay == FUSED_MMV_LAYOUT_Q6_K_SB8)) {\n        return nullptr;\n    }",
                         "get_pipeline_fp16_gate_bypass"),
         ("ggml_vulkan", "mm->src[2] != nullptr", "false && mm->src[2] != nullptr", "src2_scale_bypass"),
         ("ggml_vulkan", "src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||\n        src0->ne[2] != 1 || src0->ne[3] != 1 ||",
