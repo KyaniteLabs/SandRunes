@@ -310,8 +310,6 @@ _AGX_CM1_LUT_QUANTS: frozenset[str] = frozenset({
     "iq4_xs",
     "mxfp4",
     "nvfp4",
-    "q2_K",
-    "q3_K",
 })
 
 

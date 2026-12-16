@@ -1850,7 +1850,8 @@ static void record_persistent_batch_cmd(
 
 static double run_recorded_batch_us(
     VkApi& vk, VkDevice dev, VkQueue q, VkCommandBuffer cmd, VkFence fence,
-    VkQueryPool qp, float ts_period, bool use_gpu_ts, uint64_t ts_mask, int iters
+    VkQueryPool qp, float ts_period, bool use_gpu_ts, uint64_t ts_mask, int iters,
+    bool check_plausibility = false
 ) {
     VK_TRY(vk.vkResetFences(dev, 1, &fence));
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
@@ -1866,7 +1867,10 @@ static double run_recorded_batch_us(
         VK_TRY(vk.vkGetQueryPoolResults(dev, qp, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         uint64_t diff = (ts[1] - ts[0]) & ts_mask;
         double gpu_us = (double(diff) * double(ts_period)) / 1000.0;
-        if (is_implausible_gpu_timestamp(diff, gpu_us, wall_us)) {
+        bool invalid = check_plausibility
+            ? is_implausible_gpu_timestamp(diff, gpu_us, wall_us)
+            : (diff == 0 || !std::isfinite(gpu_us) || gpu_us <= 0.0);
+        if (invalid) {
             throw std::runtime_error("GPU timestamp delta was zero or implausible");
         }
         return gpu_us / double(iters);
@@ -2453,7 +2457,7 @@ int main(int argc, char** argv) {
             record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters);
             if (use_gpu_ts) {
                 try {
-                    run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, true, ts_mask, effective_iters);
+                    run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, true, ts_mask, effective_iters, true);
                 } catch (const std::runtime_error& e) {
                     if (std::string(e.what()).find("GPU timestamp") != std::string::npos) {
                         use_gpu_ts = false;
@@ -2547,7 +2551,7 @@ int main(int argc, char** argv) {
             record_persistent_batch_cmd(vk, cmd_b, qp, use_gpu_ts, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], effective_iters);
             if (use_gpu_ts) {
                 try {
-                    run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, true, ts_mask, effective_iters);
+                    run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, true, ts_mask, effective_iters, true);
                 } catch (const std::runtime_error& e) {
                     if (std::string(e.what()).find("GPU timestamp") != std::string::npos) {
                         use_gpu_ts = false;

@@ -1592,16 +1592,14 @@ class TestEvolveV21DogfoodRegressions(unittest.TestCase):
 
     def test_bug4_agx_cm1_lut_quants_clamped_bk32(self) -> None:
         agx = get_device_profile("apple_agx_m1")
-        lut_quants = (
-            "iq4_xs", "iq4_nl", "mxfp4", "q2_K", "q3_K",
-        )
+        lut_quants = ("iq4_xs", "iq4_nl", "mxfp4")
         for qt in lut_quants:
             g_big = baseline_genome(agx, "mul_mm_cm1", qt, 4096, 512, 14336)
             g_med = baseline_genome(agx, "mul_mm_cm1", qt, 4096, 64, 4096)
             self.assertEqual(g_big.bk, 32, f"Expected bk=32 for AGX {qt} large tile")
             self.assertEqual(g_med.bk, 32, f"Expected bk=32 for AGX {qt} medium tile")
-        # Non-LUT high-throughput quants retain BK=64 on AGX
-        for qt in ("q4_K", "q8_0", "q4_0", "f16"):
+        # Non-LUT K-quants and dense quants retain BK=64 on AGX (matching ggml_vk_agx_bk64_safe)
+        for qt in ("q2_K", "q3_K", "q4_K", "q8_0", "q4_0", "f16"):
             self.assertEqual(baseline_genome(agx, "mul_mm_cm1", qt, 4096, 512, 14336).bk, 64)
         # Verify AGX iq4_xs baseline compiles & passes SPIR-V semantics
         with tempfile.TemporaryDirectory() as td:
