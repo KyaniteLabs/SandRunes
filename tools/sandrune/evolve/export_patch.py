@@ -888,6 +888,9 @@ def _patch_ggml_vulkan_cpp(
         )
     if sg_overrides:
         wg_anchor = (
+            "            if ((intel_gen9_q6_sb8_n1 ? (m <= 8192) : (m < 4096)) && k >= 1024) {\n"
+            "                dmmv_wg = DMMV_WG_SIZE_LARGE;\n"
+            "            }\n"
             "        } else {\n"
             "            if (m <= 8192 && k >= 1024) {\n"
             "                dmmv_wg = DMMV_WG_SIZE_LARGE;\n"
@@ -898,12 +901,12 @@ def _patch_ggml_vulkan_cpp(
             "    if (b_type == GGML_TYPE_Q8_1) {\n"
             "        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {\n"
             "            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;\n"
-            "        }\n"
-            "        if (soa_layout == vk_soa_layout::Q8_0_SB8) {\n"
-            "            return ctx->device->pipeline_dequant_mul_mat_vec_q8_0_sb8_q8_1_f32[dmmv_wg][num_cols-1];\n"
             "        }"
         )
         wg_replacement = (
+            "            if ((intel_gen9_q6_sb8_n1 ? (m <= 8192) : (m < 4096)) && k >= 1024) {\n"
+            "                dmmv_wg = DMMV_WG_SIZE_LARGE;\n"
+            "            }\n"
             "        } else {\n"
             "            if (m <= 8192 && k >= 1024) {\n"
             "                dmmv_wg = DMMV_WG_SIZE_LARGE;\n"
@@ -915,13 +918,13 @@ def _patch_ggml_vulkan_cpp(
             + "\n\n    if (b_type == GGML_TYPE_Q8_1) {\n"
             "        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {\n"
             "            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;\n"
-            "        }\n"
-            "        if (soa_layout == vk_soa_layout::Q8_0_SB8) {\n"
-            "            return ctx->device->pipeline_dequant_mul_mat_vec_q8_0_sb8_q8_1_f32[dmmv_wg][num_cols-1];\n"
             "        }"
         )
         existing_sg_re = re.compile(
             re.escape(
+                "            if ((intel_gen9_q6_sb8_n1 ? (m <= 8192) : (m < 4096)) && k >= 1024) {\n"
+                "                dmmv_wg = DMMV_WG_SIZE_LARGE;\n"
+                "            }\n"
                 "        } else {\n"
                 "            if (m <= 8192 && k >= 1024) {\n"
                 "                dmmv_wg = DMMV_WG_SIZE_LARGE;\n"
@@ -937,9 +940,6 @@ def _patch_ggml_vulkan_cpp(
                 "\n    if (b_type == GGML_TYPE_Q8_1) {\n"
                 "        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {\n"
                 "            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;\n"
-                "        }\n"
-                "        if (soa_layout == vk_soa_layout::Q8_0_SB8) {\n"
-                "            return ctx->device->pipeline_dequant_mul_mat_vec_q8_0_sb8_q8_1_f32[dmmv_wg][num_cols-1];\n"
                 "        }"
             ),
             re.DOTALL,
@@ -1478,7 +1478,17 @@ def _patch_intel_ggml_vulkan_cpp(
                 "            spec[14] = 0u;  // constantID=14: ROLL_SCALAR_K = false\n"
                 "        }"
             )
-            src = _replace_exact(src, old_f16_roll, new_f16_roll, 1, "ggml_vk_mul_mm_spec ROLL_SCALAR_K in ggml-vulkan.cpp")
+            old_f16_roll_or = "        } else if (intel_roll_scalar_k ||\n"
+            new_f16_roll_or = (
+                "        } else if (intel_roll_scalar_k) {\n"
+                "            if (spec.size() <= 14) spec.resize(15, 0u);\n"
+                "            spec[14] = 0u;  // constantID=14: ROLL_SCALAR_K = false\n"
+                "        } else if (\n"
+            )
+            if old_f16_roll in src:
+                src = _replace_exact(src, old_f16_roll, new_f16_roll, 1, "ggml_vk_mul_mm_spec ROLL_SCALAR_K in ggml-vulkan.cpp")
+            else:
+                src = _replace_exact(src, old_f16_roll_or, new_f16_roll_or, 1, "ggml_vk_mul_mm_spec ROLL_SCALAR_K in ggml-vulkan.cpp")
         if not roll_quant:
             old_q_cap = "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp, intel_roll_scalar_k, mm_wide_p16]"
             new_q_cap = "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp, mm_wide_p16]"
@@ -2143,10 +2153,46 @@ def _patch_amd_rdna2_ggml_vulkan_cpp(
             "                                            sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1},\n"
             "                                            1, true, use_subgroups, subgroup_size_int);"
         )
-        if existing_rdna2_pipe_re.search(src):
+        rdna2_inline_updated = False
+        if "if (rdna2_mmvq_n1) {" in src:
+            for enum_str, pair in mv_active:
+                g, spd, _, _ = pair
+                if g.reduction == "subgroup_no_shmem":
+                    continue
+                allow_hoist = 1 if g.use_hoist != 0 else 0
+                needs_q8_hoist = (g.quant_type == "q8_0" and g.use_hoist == 1)
+                needs_hoist_spec = (g.use_hoist == 0 and g.quant_type == "q4_K") or needs_q8_hoist
+                br_re = re.compile(
+                    r"(?P<head>                        (?:if|\} else if) \(shader\.type == "
+                    + re.escape(enum_str)
+                    + r"(?: \|\| shader\.type == GGML_TYPE_IQ4_NL)?\) \{\n)"
+                    r"(?:                            // Evolved by Sandrune-Evolve[^\n]*\n)?"
+                    r"                            den_rows = \d+u;\n"
+                    r"                            req_sg_int = [^;\n]+;\n"
+                    r"                            mmvq_spec = \{[^}\n]+\};(?:\n                            mmvq_spec\.push_back\([^)]+\);)*\n",
+                )
+                if br_re.search(src):
+                    new_body = [
+                        f"                            // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +{spd:.2f}%):",
+                        f"                            den_rows = {g.num_rows}u;",
+                        f"                            req_sg_int = {g.warp_size}u;",
+                        f"                            mmvq_spec = {{ {g.block_size}u, {g.num_rows}u, i + 1, {g.k_unroll}u }};",
+                    ]
+                    if needs_hoist_spec:
+                        new_body.append(f"                            mmvq_spec.push_back({allow_hoist}u);")
+                        if needs_q8_hoist:
+                            new_body.append("                            mmvq_spec.push_back(1u);")
+                    src, n_sub = br_re.subn(
+                        lambda m, nb=new_body: m.group("head") + "\n".join(nb) + "\n",
+                        src,
+                        count=1,
+                    )
+                    if n_sub == 1:
+                        rdna2_inline_updated = True
+        if not rdna2_inline_updated and existing_rdna2_pipe_re.search(src):
             src, n_rep = existing_rdna2_pipe_re.subn(lambda _m: pipe_replacement, src)
             _require_anchor(n_rep == 1, f"Expected 1 existing RDNA2 q8_1 pipeline block, found {n_rep}")
-        elif create_anchor_modern in src:
+        elif not rdna2_inline_updated and create_anchor_modern in src:
             src = _replace_exact(
                 src,
                 create_anchor_modern,
@@ -2154,7 +2200,7 @@ def _patch_amd_rdna2_ggml_vulkan_cpp(
                 1,
                 "RDNA2 q8_1 pipeline create anchor",
             )
-        else:
+        elif not rdna2_inline_updated:
             rep = (
                 "                    uint32_t den_rows = rows;\n"
                 "                    uint32_t req_sg_int = subgroup_size_int;\n"

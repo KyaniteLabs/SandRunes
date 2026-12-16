@@ -13,14 +13,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 from unittest import mock
 
-from ..verify_spirv import event_verifier
-from . import flywheel, glsl_emitter
-from .bootstrap import seal_runtime_profile
-from .device_profiles import DeviceProfile, get_device_profile
-from .export_patch import select_intel_gen9_winner, select_turing_winner
-from .kernel_space import KernelGenome, baseline_genome
-from .map_elites import regime_key
-from .unified_gate import BootstrapIslandEvolutionDB
+from tools.sandrune.verify_spirv import event_verifier
+from tools.sandrune.evolve import flywheel, glsl_emitter
+from tools.sandrune.evolve.bootstrap import seal_runtime_profile
+from tools.sandrune.evolve.device_profiles import DeviceProfile, get_device_profile
+from tools.sandrune.evolve.export_patch import select_intel_gen9_winner, select_turing_winner
+from tools.sandrune.evolve.kernel_space import KernelGenome, baseline_genome
+from tools.sandrune.evolve.map_elites import regime_key
+from tools.sandrune.evolve.unified_gate import BootstrapIslandEvolutionDB
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 HAS_GLSLC = glsl_emitter.find_glslc() is not None
@@ -1373,6 +1373,101 @@ class TestFlywheelController(unittest.TestCase):
                 cand_nv_eval, fg_nv, diag_nv, cfg_nv_eval, base_nv_q8, profile=nv_prof_eval,
             )
         self.assertEqual(m_pos.spills, 4)
+
+    def test_remote_abba_failed_result_surfaces_error_and_runner_op_name(self) -> None:
+        from tools.sandrune.evolve import hardware_eval
+
+        prof = flywheel.get_device_profile("amd_rdna2")
+        base_fp = baseline_genome(prof, "mul_mat_vec_fp", "q3_K", 4096, 1, 14336)
+        cand_fp = flywheel.FlywheelCandidate(
+            candidate_id="rdna2_q3k_fail_test",
+            axis="glsl_variant",
+            genome=replace(base_fp, num_rows=4),
+            generation=1,
+            rationale="failed remote abba regression test",
+        )
+        cfg = flywheel.FlywheelConfig(
+            op="mul_mat_vec_fp",
+            quant_type="q3_K",
+            m=4096,
+            n=1,
+            k=14336,
+            baseline_us=620.0,
+            eval_host="gpu-worker",
+            eval_gpu_index=0,
+            compile_spirv=False,
+        )
+        diag = flywheel.diagnose_ceiling_gap(prof, "mul_mat_vec_fp", "q3_K", 4096, 1, 14336, 620.0)
+        fake_em = glsl_emitter.EmittedShader(
+            genome_id="stub_fp",
+            spv_path=Path("/tmp/stub_fp.spv"),
+            glsl_path=Path("/tmp/stub_fp.comp"),
+            spec_constants=[128, 4, 1],
+            workgroup_size=(128, 1, 1),
+            wg_denoms=(4, 1, 1),
+            target_env="vulkan1.2",
+            glslc_opt=True,
+            spirv_valid=True,
+            validation_msg="ok",
+            stats=None,
+            spv_sha256="a" * 64,
+        )
+        fg_stub = flywheel.FormalGateResult(
+            candidate_id=cand_fp.candidate_id,
+            passed=True,
+            reasons=(),
+            prefilter=None,
+            emitted=fake_em,
+            baseline_emitted=fake_em,
+            cert=None,
+            bindings=None,
+            trace=None,
+            event_cert=None,
+            cert_status="proved",
+            event_status="proved",
+            candidate_spv_sha256="a" * 64,
+            baseline_spv_sha256="b" * 64,
+        )
+
+        # Failed remote ABBA with 0.0 medians must NOT raise ValueError; it must return ok=False and preserve res.error.
+        failed_abba = hardware_eval.AbbaResult(
+            False, False, False, False, 1.0, 1.0, 0.0, None, None, None, None,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.0, "vk_runner failed: unsupported quant or OOM",
+        )
+        with mock.patch("tools.sandrune.evolve.flywheel.run_remote_abba", return_value=failed_abba):
+            meas = flywheel._eval_candidate_remote_abba(
+                cand_fp, fg_stub, diag, cfg, base_fp, profile=prof,
+            )
+        self.assertFalse(meas.ok)
+        self.assertEqual(meas.error, "vk_runner failed: unsupported quant or OOM")
+        self.assertEqual(meas.baseline_us, diag.baseline_us)
+        self.assertEqual(meas.candidate_us, diag.baseline_us)
+        self.assertEqual(meas.speedup_pct(), 0.0)
+        flywheel.validate_abba_measurement(meas)
+        self.assertEqual(meas.to_dict()["error"], "vk_runner failed: unsupported quant or OOM")
+
+        # Verify _runner_op_name routes mul_mat_vec_fp cleanly (never as mul_mm).
+        self.assertEqual(hardware_eval._runner_op_name(base_fp), "mul_mat_vec_fp")
+        self.assertEqual(
+            hardware_eval._runner_op_name(baseline_genome(prof, "mul_mat_vecq", "q4_K", 4096, 1, 14336)),
+            "mul_mat_vecq",
+        )
+        self.assertEqual(
+            hardware_eval._runner_op_name(baseline_genome(prof, "mul_mm_scalar", "q4_K", 4096, 512, 14336)),
+            "mul_mm",
+        )
+
+        # Verify mul_mat_vec_fp GLSL emission for q3_K, q2_K, iq4_xs, and f16 (with F16_VEC8 toggle).
+        for qtype in ("q3_K", "q2_K", "iq4_xs", "f16"):
+            g_q = baseline_genome(prof, "mul_mat_vec_fp", qtype, 4096, 1, 14336)
+            src_q, defs_q, target_q, _ = glsl_emitter.emit_glsl_source(g_q, prof)
+            self.assertIn(f"DATA_A_{qtype.upper()}=1", defs_q)
+            self.assertEqual(target_q, "vulkan1.2")
+            self.assertTrue(len(src_q) > 100)
+            if qtype == "f16":
+                self.assertIn("F16_VEC8=1", defs_q)
+                _, defs_no_v8, _, _ = glsl_emitter.emit_glsl_source(replace(g_q, use_hoist=0), prof)
+                self.assertNotIn("F16_VEC8=1", defs_no_v8)
 
 
 if __name__ == "__main__":

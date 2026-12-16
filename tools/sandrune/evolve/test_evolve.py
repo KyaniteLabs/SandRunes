@@ -1482,7 +1482,8 @@ ggml_vulkan: pipeline stats for matmul_quant_f32_f16acc_aligned_1:
         )
         self.assertIn("spec[14] = 0u;  // constantID=14: ROLL_SCALAR_K = false", patched_cpp_unrolled)
         self.assertIn("spec.push_back(0u);  // constantID=14: APPLY_SLM_A_RESHAPE / ROLL_SCALAR_K = false", patched_cpp_unrolled)
-        self.assertNotIn("spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true", patched_cpp_unrolled)
+        self.assertNotIn("} else if (intel_roll_scalar_k) {\n            if (spec.size() <= 14) spec.resize(15, 0u);\n            spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true", patched_cpp_unrolled)
+        self.assertNotIn("} else if (intel_roll_scalar_k ||", patched_cpp_unrolled)
         self.assertNotIn("intel_roll_scalar_k ? 1u : 0u", patched_cpp_unrolled)
 
         win_q4k_rolled = replace(win_q4k, k_loop_unroll=0)
@@ -2572,9 +2573,9 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
             r2_u1_txt = r2_u1_patch_p.read_text(encoding="utf-8")
             self.assertIn("-            spec[14] = 1u;  // constantID=14: RDNA2 ROLL_SCALAR_K", r2_u1_txt)
             self.assertNotIn("+            spec[14] = 1u;", r2_u1_txt)
-            self.assertIn("-                        den_rows = 6u;", r2_u1_txt)
-            self.assertIn("+                        den_rows = 4u;", r2_u1_txt)
-            self.assertNotIn("                        rows = 4u;", r2_u1_txt)
+            self.assertIn("-                            den_rows = 6u;", r2_u1_txt)
+            self.assertIn("+                            den_rows = 4u;", r2_u1_txt)
+            self.assertNotIn("                            rows = 4u;", r2_u1_txt)
             self.assertNotIn("MMVQ_ALLOW_HOIST", r2_u1_txt)
             chk_r2_u1 = subprocess.run(
                 ["git", "apply", "--check", str(r2_u1_patch_p)],

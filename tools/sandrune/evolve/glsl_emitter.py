@@ -1419,6 +1419,8 @@ def emit_glsl_source(
         "B_TYPEV4=vec4",
         "D_TYPE=float",
     ]
+    if genome.quant_type.lower() == "f16" and genome.use_hoist == 1:
+        defines.append("F16_VEC8=1")
     if genome.reduction == "subgroup_no_shmem":
         defines.append("USE_SUBGROUP_ADD_NO_SHMEM=1")
     elif genome.reduction == "hybrid":

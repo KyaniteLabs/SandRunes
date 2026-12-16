@@ -843,17 +843,27 @@ static float f16_to_f32(uint16_t h) {
 #pragma pack(push, 1)
 struct BlockQ4_0 { uint16_t d; uint8_t qs[16]; }; // 18 B, 32 weights
 struct BlockQ8_0 { uint16_t d; int8_t qs[32]; };  // 34 B, 32 weights
+struct BlockQ2_K { uint8_t scales[16]; uint8_t qs[64]; uint16_t d; uint16_t dmin; }; // 84 B, 256 weights
+struct BlockQ3_K { uint8_t hmask[32]; uint8_t qs[64]; uint8_t scales[12]; uint16_t d; }; // 110 B, 256 weights
 struct BlockQ4_K { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qs[128]; }; // 144 B, 256 weights
 struct BlockQ5_K { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; }; // 176 B, 256 weights
 struct BlockQ6_K { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; uint16_t d; }; // 210 B, 256 weights
+struct BlockIQ4_XS { uint16_t d; uint16_t scales_h; uint8_t scales_l[4]; uint8_t qs[128]; }; // 136 B, 256 weights
 struct BlockQ8_1x4 { uint16_t ds[8]; int8_t qs[128]; }; // 144 B, 128 weights (4 x (d,s), then 4 x 32 qs)
 #pragma pack(pop)
 static_assert(sizeof(BlockQ4_0) == 18);
 static_assert(sizeof(BlockQ8_0) == 34);
+static_assert(sizeof(BlockQ2_K) == 84);
+static_assert(sizeof(BlockQ3_K) == 110);
 static_assert(sizeof(BlockQ4_K) == 144);
 static_assert(sizeof(BlockQ5_K) == 176);
 static_assert(sizeof(BlockQ6_K) == 210);
+static_assert(sizeof(BlockIQ4_XS) == 136);
 static_assert(sizeof(BlockQ8_1x4) == 144);
+
+static constexpr int8_t kvalues_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
 
 static void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
     if (j < 4) {
@@ -887,6 +897,80 @@ static void dequant_row(const std::string& qtype, const uint8_t* row_ptr, int K,
         for (int ib = 0; ib < K / 32; ++ib) {
             double d = double(f16_to_f32(b[ib].d));
             for (int j = 0; j < 32; ++j) out[ib * 32 + j] = double(b[ib].qs[j]) * d;
+        }
+    } else if (qtype == "q2_K") {
+        if (K <= 0 || (K % 256) != 0) {
+            throw std::runtime_error("K must be positive and divisible by 256 for q2_K");
+        }
+        const BlockQ2_K* b = reinterpret_cast<const BlockQ2_K*>(row_ptr);
+        for (int ib = 0; ib < K / 256; ++ib) {
+            const double d = double(f16_to_f32(b[ib].d));
+            const double dmin = double(f16_to_f32(b[ib].dmin));
+            const uint8_t* q = b[ib].qs;
+            int is = 0;
+            int idx = ib * 256;
+            for (int n = 0; n < 256; n += 128) {
+                int shift = 0;
+                for (int j = 0; j < 4; ++j) {
+                    uint8_t sc = b[ib].scales[is++];
+                    double dl = d * double(sc & 0xFu);
+                    double ml = dmin * double(sc >> 4u);
+                    for (int l = 0; l < 16; ++l) {
+                        out[idx++] = dl * double((q[l] >> shift) & 3u) - ml;
+                    }
+                    sc = b[ib].scales[is++];
+                    dl = d * double(sc & 0xFu);
+                    ml = dmin * double(sc >> 4u);
+                    for (int l = 0; l < 16; ++l) {
+                        out[idx++] = dl * double((q[l + 16] >> shift) & 3u) - ml;
+                    }
+                    shift += 2;
+                }
+                q += 32;
+            }
+        }
+    } else if (qtype == "q3_K") {
+        if (K <= 0 || (K % 256) != 0) {
+            throw std::runtime_error("K must be positive and divisible by 256 for q3_K");
+        }
+        const BlockQ3_K* b = reinterpret_cast<const BlockQ3_K*>(row_ptr);
+        const uint32_t kmask1 = 0x03030303u;
+        const uint32_t kmask2 = 0x0f0f0f0fu;
+        for (int ib = 0; ib < K / 256; ++ib) {
+            const double d_all = double(f16_to_f32(b[ib].d));
+            const uint8_t* q = b[ib].qs;
+            const uint8_t* hm = b[ib].hmask;
+            uint8_t m = 1u;
+
+            uint32_t aux[4] = {0, 0, 0, 0};
+            std::memcpy(aux, b[ib].scales, 12);
+            const uint32_t tmp = aux[2];
+            aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+            aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+            aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+            aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+            const int8_t* scales = reinterpret_cast<const int8_t*>(aux);
+
+            int is = 0;
+            int idx = ib * 256;
+            for (int n = 0; n < 256; n += 128) {
+                int shift = 0;
+                for (int j = 0; j < 4; ++j) {
+                    double dl = d_all * double(int(scales[is++]) - 32);
+                    for (int l = 0; l < 16; ++l) {
+                        const int qv = int((q[l] >> shift) & 3u) - ((hm[l] & m) ? 0 : 4);
+                        out[idx++] = dl * double(qv);
+                    }
+                    dl = d_all * double(int(scales[is++]) - 32);
+                    for (int l = 0; l < 16; ++l) {
+                        const int qv = int((q[l + 16] >> shift) & 3u) - ((hm[l + 16] & m) ? 0 : 4);
+                        out[idx++] = dl * double(qv);
+                    }
+                    shift += 2;
+                    m = uint8_t(m << 1);
+                }
+                q += 32;
+            }
         }
     } else if (qtype == "q4_K") {
         const BlockQ4_K* b = reinterpret_cast<const BlockQ4_K*>(row_ptr);
@@ -958,6 +1042,27 @@ static void dequant_row(const std::string& qtype, const uint8_t* row_ptr, int K,
                 sc += 8;
             }
         }
+    } else if (qtype == "iq4_xs") {
+        if (K <= 0 || (K % 256) != 0) {
+            throw std::runtime_error("K must be positive and divisible by 256 for iq4_xs");
+        }
+        const BlockIQ4_XS* b = reinterpret_cast<const BlockIQ4_XS*>(row_ptr);
+        for (int ib = 0; ib < K / 256; ++ib) {
+            const double d = double(f16_to_f32(b[ib].d));
+            const uint8_t* qs = b[ib].qs;
+            int idx = ib * 256;
+            for (int sb = 0; sb < 8; ++sb) {
+                const int ls = int((b[ib].scales_l[sb / 2] >> (4 * (sb % 2))) & 0xFu) |
+                               int(((b[ib].scales_h >> (2 * sb)) & 3u) << 4u);
+                const double dl = d * double(ls - 32);
+                for (int j = 0; j < 16; ++j) {
+                    out[idx + j]      = dl * double(kvalues_iq4nl[qs[j] & 0xFu]);
+                    out[idx + j + 16] = dl * double(kvalues_iq4nl[qs[j] >> 4u]);
+                }
+                idx += 32;
+                qs += 16;
+            }
+        }
     } else {
         throw std::runtime_error("Unsupported quant_type for host dequant: " + qtype);
     }
@@ -968,6 +1073,18 @@ static size_t quant_row_bytes(const std::string& qtype, int K) {
     if (qtype == "f32")  return size_t(K) * 4;
     if (qtype == "q4_0") return size_t(K / 32) * sizeof(BlockQ4_0);
     if (qtype == "q8_0") return size_t(K / 32) * sizeof(BlockQ8_0);
+    if (qtype == "q2_K") {
+        if (K <= 0 || (K % 256) != 0) {
+            throw std::runtime_error("K must be positive and divisible by 256 for q2_K");
+        }
+        return size_t(K / 256) * sizeof(BlockQ2_K);
+    }
+    if (qtype == "q3_K") {
+        if (K <= 0 || (K % 256) != 0) {
+            throw std::runtime_error("K must be positive and divisible by 256 for q3_K");
+        }
+        return size_t(K / 256) * sizeof(BlockQ3_K);
+    }
     if (qtype == "q4_K") return size_t(K / 256) * sizeof(BlockQ4_K);
     if (qtype == "q5_K") return size_t(K / 256) * sizeof(BlockQ5_K);
     if (qtype == "q6_K") {
@@ -976,12 +1093,18 @@ static size_t quant_row_bytes(const std::string& qtype, int K) {
         }
         return size_t(K / 256) * sizeof(BlockQ6_K);
     }
+    if (qtype == "iq4_xs") {
+        if (K <= 0 || (K % 256) != 0) {
+            throw std::runtime_error("K must be positive and divisible by 256 for iq4_xs");
+        }
+        return size_t(K / 256) * sizeof(BlockIQ4_XS);
+    }
     throw std::runtime_error("Unsupported quant_type: " + qtype);
 }
 
 static void generate_a_host(const std::string& qtype, int M, int K, uint32_t seed, std::vector<uint8_t>& out_bytes) {
     if (M <= 0 || K <= 0) throw std::runtime_error("M and K must be > 0");
-    if ((qtype == "q4_K" || qtype == "q5_K" || qtype == "q6_K") && (K % 256 != 0)) {
+    if ((qtype == "q2_K" || qtype == "q3_K" || qtype == "q4_K" || qtype == "q5_K" || qtype == "q6_K" || qtype == "iq4_xs") && (K % 256 != 0)) {
         throw std::runtime_error("K must be divisible by 256 for " + qtype);
     }
     if ((qtype == "q4_0" || qtype == "q8_0") && (K % 32 != 0)) {
@@ -1012,6 +1135,22 @@ static void generate_a_host(const std::string& qtype, int M, int K, uint32_t see
             b[i].d = f32_to_f16(((i % 5 == 0) ? -1.0f : 1.0f) * dist_d(rng) * 0.5f);
             for (int j = 0; j < 32; ++j) b[i].qs[j] = int8_t(int(dist_byte(rng)) - 128);
         }
+    } else if (qtype == "q2_K") {
+        BlockQ2_K* b = reinterpret_cast<BlockQ2_K*>(out_bytes.data());
+        for (size_t i = 0; i < size_t(M) * (K / 256); ++i) {
+            for (int s = 0; s < 16; ++s) b[i].scales[s] = uint8_t(dist_sc(rng) | (dist_sc(rng) << 4));
+            for (int j = 0; j < 64; ++j) b[i].qs[j] = uint8_t(dist_byte(rng));
+            b[i].d = f32_to_f16(dist_d(rng) * 0.25f);
+            b[i].dmin = f32_to_f16(dist_d(rng) * 0.2f);
+        }
+    } else if (qtype == "q3_K") {
+        BlockQ3_K* b = reinterpret_cast<BlockQ3_K*>(out_bytes.data());
+        for (size_t i = 0; i < size_t(M) * (K / 256); ++i) {
+            for (int j = 0; j < 32; ++j) b[i].hmask[j] = uint8_t(dist_byte(rng));
+            for (int j = 0; j < 64; ++j) b[i].qs[j] = uint8_t(dist_byte(rng));
+            for (int s = 0; s < 12; ++s) b[i].scales[s] = uint8_t(dist_byte(rng));
+            b[i].d = f32_to_f16(dist_d(rng) * 0.1f);
+        }
     } else if (qtype == "q4_K") {
         BlockQ4_K* b = reinterpret_cast<BlockQ4_K*>(out_bytes.data());
         for (size_t i = 0; i < size_t(M) * (K / 256); ++i) {
@@ -1037,6 +1176,15 @@ static void generate_a_host(const std::string& qtype, int M, int K, uint32_t see
             for (int j = 0; j < 64; ++j) b[i].qh[j] = uint8_t(dist_byte(rng));
             for (int s = 0; s < 16; ++s) b[i].scales[s] = int8_t(dist_sc_q6(rng));
             b[i].d = f32_to_f16(dist_d(rng) * 0.1f);
+        }
+    } else if (qtype == "iq4_xs") {
+        std::uniform_int_distribution<uint32_t> dist_u16(0, 65535);
+        BlockIQ4_XS* b = reinterpret_cast<BlockIQ4_XS*>(out_bytes.data());
+        for (size_t i = 0; i < size_t(M) * (K / 256); ++i) {
+            b[i].d = f32_to_f16(dist_d(rng) * 0.005f);
+            b[i].scales_h = uint16_t(dist_u16(rng));
+            for (int s = 0; s < 4; ++s) b[i].scales_l[s] = uint8_t(dist_byte(rng));
+            for (int j = 0; j < 128; ++j) b[i].qs[j] = uint8_t(dist_byte(rng));
         }
     }
 }
@@ -1814,7 +1962,7 @@ static std::pair<double, double> bootstrap_ci95_speedup(
 
 int main(int argc, char** argv) {
     std::string mode = "eval";
-    std::string op = "mul_mm";  // "mul_mm" | "mul_mat_vecq"
+    std::string op = "mul_mm";  // "mul_mm" | "mul_mat_vecq" | "mul_mat_vec_fp"
     std::string quant_type = "q4_K";
     std::string b_type_arg = "";
     int M = 4096, N = 512, K = 14336;
@@ -2089,7 +2237,9 @@ int main(int argc, char** argv) {
             uint32_t align_n = std::max(spec_a.wg_denom_1, spec_b.wg_denom_1);
             padded_n = ((uint32_t(N) + align_n - 1) / align_n) * align_n;
         }
-        std::string btype = b_type_arg.empty() ? ((op == "mul_mat_vecq") ? "q8_1_x4" : "f16") : b_type_arg;
+        std::string btype = b_type_arg.empty()
+            ? ((op == "mul_mat_vecq") ? "q8_1_x4" : ((op == "mul_mat_vec_fp") ? "f32" : "f16"))
+            : b_type_arg;
         generate_b_host(btype, N, int(padded_n), K, seed, b_host, b_f64);
 
         size_t d_bytes = size_t(M) * size_t(N) * sizeof(float);
@@ -2298,7 +2448,7 @@ int main(int argc, char** argv) {
                     max_ab_diff = std::max(max_ab_diff, std::abs(da - db));
                 }
             }
-            double ab_tol = (op == "mul_mat_vecq") ? std::max(1e-3, 1e-4 * max_out_abs) : std::max(0.05, 5e-3 * max_out_abs);
+            double ab_tol = (op == "mul_mat_vecq" || op == "mul_mat_vec_fp") ? std::max(1e-3, 1e-4 * max_out_abs) : std::max(0.05, 5e-3 * max_out_abs);
             bool ab_parity_ok = par_a.ok && par_b.ok && std::isfinite(max_ab_diff) && (max_ab_diff <= ab_tol);
 
             // Pre-record 2 persistent command buffers (A and B) once before warmup
