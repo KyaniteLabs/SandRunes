@@ -608,7 +608,7 @@ static inline bool ggml_vk_f16_b_mmv_enabled() {
 static inline bool ggml_vk_apple_m4_experimental_enabled() {
     static const bool enabled = []() {
         const char * env = std::getenv("GGML_VK_ENABLE_M4_TUNING");
-        return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+        return env != nullptr && std::atoi(env) != 0;
     }();
     return enabled;
 }
@@ -763,6 +763,13 @@ static inline bool ggml_vk_fused_mmv_default_type_allowed(
         }
         // Verified 5-rep GPU-timestamp ABBA wins on RTX 2060 Max-Q: Q4_K (+7.9%), Q5_K (+17.6%), F16 (+2.6..+5.5%).
         return src0_type == GGML_TYPE_Q4_K || src0_type == GGML_TYPE_Q5_K || src0_type == GGML_TYPE_F16;
+    }
+    if (ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device) &&
+        !ggml_vk_apple_m4_experimental_enabled() &&
+        kind == FUSED_MMV_KIND_SWIGLU &&
+        (src0_type == GGML_TYPE_Q5_K || src0_type == GGML_TYPE_IQ4_NL)) {
+        // Preserve verified 43d211b MoltenVK M4 defaults until Q5_K/IQ4_NL SwiGLU are A/B-verified on M4.
+        return false;
     }
     if (ggml_vk_is_kosmickrisp_apple(device) &&
         (!ggml_vk_is_apple_m4(device) || ggml_vk_apple_m4_experimental_enabled()) &&

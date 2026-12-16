@@ -362,7 +362,8 @@ void FN(const uint first_row, const uint nrows, const uint num_sb, const uint sb
         q_sum += dotPacked4x8EXT(int32_t(qv.y), bq1); \
         q_sum += dotPacked4x8EXT(int32_t(qv.z), bq2); \
         q_sum += dotPacked4x8EXT(int32_t(qv.w), bq3); \
-        acc[r] += dsb.x * dm_scale.x * float(q_sum) - dm_scale.y * (dsb.y * 0.5f); \
+        const float m_term = (dm_scale.y != 0.0f) ? (dm_scale.y * (dsb.y * 0.5f)) : 0.0f; \
+        acc[r] += dsb.x * dm_scale.x * float(q_sum) - m_term; \
     } \
 }
 
@@ -587,7 +588,8 @@ void FN(const uint first_row, const uint nrows, const uint num_sb, const uint sb
         q_sum += dotPacked4x8EXT(int32_t(q5.y), bq1); \
         q_sum += dotPacked4x8EXT(int32_t(q5.z), bq2); \
         q_sum += dotPacked4x8EXT(int32_t(q5.w), bq3); \
-        acc[r] += dsb.x * dm_scale.x * float(q_sum) - dm_scale.y * (dsb.y * 0.5f); \
+        const float m_term = (dm_scale.y != 0.0f) ? (dm_scale.y * (dsb.y * 0.5f)) : 0.0f; \
+        acc[r] += dsb.x * dm_scale.x * float(q_sum) - m_term; \
     } \
 }
 
