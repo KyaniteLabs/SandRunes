@@ -3185,6 +3185,103 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
         self.assertIn("type == GGML_TYPE_Q5_K", nv_l_block)
         self.assertNotIn("type == GGML_TYPE_Q4_0", nv_l_block)
 
+    def test_rdna2_export_mixed_subgroup_q40_isolation_and_idempotency(self) -> None:
+        """Verify RDNA2 exporter preserves mixed hybrid+subgroup overrides, isolates Q4_0 from IQ4_NL, and is idempotent without deleting packed-layout routes."""
+        import subprocess
+        from tools.sandrune.evolve.export_patch import (
+            _patch_amd_rdna2_ggml_vulkan_cpp,
+            _unified_diff,
+        )
+
+        repo_root = Path(__file__).resolve().parents[3]
+        vk_cpp = (repo_root / "ggml" / "src" / "ggml-vulkan" / "ggml-vulkan.cpp").read_text(encoding="utf-8")
+        rdna2 = get_device_profile("amd_rdna2")
+
+        g_q4k_hybrid = replace(
+            baseline_genome(rdna2, "mul_mat_vecq", "q4_K", 4096, 1, 14336),
+            block_size=128, warp_size=32, num_rows=4, k_unroll=2,
+            use_hoist=1, reduction="hybrid",
+        )
+        g_q8_subgroup = replace(
+            baseline_genome(rdna2, "mul_mat_vecq", "q8_0", 4096, 1, 14336),
+            block_size=64, warp_size=32, num_rows=4, k_unroll=1,
+            use_hoist=0, reduction="subgroup_no_shmem",
+        )
+        g_q40_hybrid = replace(
+            baseline_genome(rdna2, "mul_mat_vecq", "q4_0", 4096, 1, 14336),
+            block_size=128, warp_size=32, num_rows=4, k_unroll=2,
+            use_hoist=1, reduction="hybrid",
+        )
+        mixed_winners = {
+            "mv_q4k_n1": (g_q4k_hybrid, 9.5, 81.0, regime_key("amd_rdna2", "mul_mat_vecq", "q4_K", 4096, 1, 14336)),
+            "mv_q40_n1": (g_q40_hybrid, 7.2, 82.0, regime_key("amd_rdna2", "mul_mat_vecq", "q4_0", 4096, 1, 14336)),
+            "mv_q8_n1": (g_q8_subgroup, 6.4, 80.5, regime_key("amd_rdna2", "mul_mat_vecq", "q8_0", 4096, 1, 14336)),
+        }
+
+        once = _patch_amd_rdna2_ggml_vulkan_cpp(vk_cpp, mixed_winners)
+        twice = _patch_amd_rdna2_ggml_vulkan_cpp(once, mixed_winners)
+
+        # 1. P1: Mixed hybrid (Q4_K, Q4_0) + subgroup (Q8_0) preserves BOTH pipeline overrides.
+        self.assertIn("mmvq_spec = { 128u, 4u, i + 1, 2u };", once)
+        self.assertIn("w == DMMV_WG_SIZE_SUBGROUP && i == 0 && shader.type == GGML_TYPE_Q8_0) {", once)
+        self.assertIn("den_rows = 8u;\n                        req_sg_int = 32u;\n                        mmvq_spec = { 64u, 4u, i + 1, 1u };", once)
+        self.assertIn("a_type == GGML_TYPE_Q8_0 && num_cols == 1u &&\n            m <= 8192u && k >= 1024u) {\n            // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +6.40%):\n            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;", once)
+
+        # 2. P2: Q4_0 override splits away from IQ4_NL inside rdna2_mmvq_n1 and leaves IQ4_NL baseline untouched.
+        r2_blk_start = once.index("if (rdna2_mmvq_n1) {")
+        r2_blk_end = once.index("} else if (rdna2_mmvq_sg_n1) {", r2_blk_start)
+        r2_blk = once[r2_blk_start:r2_blk_end]
+        self.assertNotIn("shader.type == GGML_TYPE_Q4_0 || shader.type == GGML_TYPE_IQ4_NL", r2_blk)
+        self.assertIn(
+            "} else if (shader.type == GGML_TYPE_Q4_0) {\n"
+            "                            // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +7.20%):\n"
+            "                            den_rows = 4u;\n"
+            "                            req_sg_int = 32u;\n"
+            "                            mmvq_spec = { 128u, 4u, i + 1, 2u };\n"
+            "                        } else if (shader.type == GGML_TYPE_IQ4_NL) {\n"
+            "                            den_rows = 6u;\n"
+            "                            req_sg_int = 32u;\n"
+            "                            mmvq_spec = { 256u, 6u, i + 1, 1u };\n",
+            r2_blk,
+        )
+
+        # 3. Inherited P1: Repeated export is byte-exact idempotent AND preserves all 6 packed-layout dispatch routes.
+        self.assertEqual(once, twice, "_patch_amd_rdna2_ggml_vulkan_cpp must be idempotent across repeated exports")
+        packed_routes = (
+            "pipeline_dequant_mul_mat_vec_q8_0_sb8_q8_1_f32[dmmv_wg][num_cols-1];",
+            "pipeline_dequant_mul_mat_vec_iq4_xs_sb2_q8_1_f32[dmmv_wg][num_cols-1];",
+            "pipeline_dequant_mul_mat_vec_q6_k_sb8_q8_1_f32[dmmv_wg][num_cols-1];",
+            "pipeline_dequant_mul_mat_vec_q4_0_sb8_q8_1_f32[dmmv_wg][num_cols-1];",
+            "pipeline_dequant_mul_mat_vec_iq4_nl_sb8_q8_1_f32[dmmv_wg][num_cols-1];",
+            "pipeline_dequant_mul_mat_vec_mxfp4_sb16_q8_1_f32[dmmv_wg][num_cols-1];",
+            "ggml_vk_is_moltenvk_apple(ctx->device)",
+            "ggml_vk_is_kosmickrisp_apple(ctx->device)",
+        )
+        for route in packed_routes:
+            self.assertIn(route, once, f"Missing route after first export: {route}")
+            self.assertIn(route, twice, f"Missing route after repeated export: {route}")
+
+        # Switching Q8_0 back from subgroup to hybrid removes stale subgroup pipeline block cleanly while keeping packed routes.
+        g_q8_hybrid = replace(g_q8_subgroup, block_size=256, num_rows=4, k_unroll=1, reduction="hybrid")
+        hybrid_only = _patch_amd_rdna2_ggml_vulkan_cpp(
+            twice,
+            {"mv_q4k_n1": mixed_winners["mv_q4k_n1"], "mv_q8_n1": (g_q8_hybrid, 8.1, 81.2, regime_key("amd_rdna2", "mul_mat_vecq", "q8_0", 4096, 1, 14336))},
+        )
+        self.assertNotIn("w == DMMV_WG_SIZE_SUBGROUP && i == 0 && shader.type == GGML_TYPE_Q8_0", hybrid_only)
+        for route in packed_routes:
+            self.assertIn(route, hybrid_only, f"Missing route after hybrid re-export: {route}")
+
+        # Generated unified diff applies cleanly to live repo.
+        diff_txt = _unified_diff("ggml/src/ggml-vulkan/ggml-vulkan.cpp", vk_cpp, once)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "rdna2_mixed.patch"
+            p.write_text(diff_txt, encoding="utf-8")
+            chk = subprocess.run(
+                ["git", "apply", "--check", str(p)],
+                cwd=str(repo_root), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
