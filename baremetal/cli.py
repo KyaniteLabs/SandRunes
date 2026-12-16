@@ -342,6 +342,7 @@ def _run_hosted_core_tests(out_dir: Path, cases: list[tuple[Path, Path, Path]]) 
         _BM_ROOT / "core" / "quant.c",
         _BM_ROOT / "core" / "console.c",
         _BM_ROOT / "gpu" / "gpu.c",
+        _BM_ROOT / "gpu" / "amd_rdna2_pm4.c",
         _BM_ROOT / "arch" / "x86_64" / "acpi.c",
         _BM_ROOT / "arch" / "x86_64" / "pci.c",
         _BM_ROOT / "arch" / "x86_64" / "paging.c",
