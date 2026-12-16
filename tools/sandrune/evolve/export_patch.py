@@ -1262,8 +1262,6 @@ def export_turing_patch(
         diffs.append(mv_diff)
 
     full_patch = "".join(diffs)
-    if not full_patch.strip():
-        raise RuntimeError("Exported patch is unexpectedly empty despite verified winners")
     _ensure_ascii(full_patch, "exported patch")
     out_patch.parent.mkdir(parents=True, exist_ok=True)
     out_patch.write_text(full_patch, encoding="utf-8")
@@ -1983,8 +1981,6 @@ def export_intel_gen9_patch(
         diffs.append(funcs_diff)
 
     full_patch = "".join(diffs)
-    if not full_patch.strip():
-        raise RuntimeError("Exported Intel Gen9 patch is unexpectedly empty")
     _ensure_ascii(full_patch, "exported Intel Gen9 patch")
     out_patch.parent.mkdir(parents=True, exist_ok=True)
     out_patch.write_text(full_patch, encoding="utf-8")
@@ -2332,8 +2328,6 @@ def export_amd_rdna2_patch(
             diffs.append(mv_diff)
 
     full_patch = "".join(diffs)
-    if not full_patch.strip():
-        raise RuntimeError("Exported AMD RDNA2 patch is unexpectedly empty despite verified winners")
     _ensure_ascii(full_patch, "exported AMD RDNA2 patch")
     out_patch.parent.mkdir(parents=True, exist_ok=True)
     out_patch.write_text(full_patch, encoding="utf-8")

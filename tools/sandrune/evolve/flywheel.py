@@ -2109,6 +2109,9 @@ def export_verified_flywheel_patch(
     patch_text = exported_path.read_text(encoding="utf-8")
     _ensure_ascii_text(patch_text, "exported_flywheel_patch")
     sha = patch_sha256(exported_path)
+    if not patch_text.strip():
+        # All verified winners are already applied verbatim in the target tree (idempotent no-op).
+        return exported_path, sha, True
     chk = subprocess.run(
         ["git", "apply", "--check", str(exported_path)],
         cwd=str(repo_root),

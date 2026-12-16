@@ -3380,6 +3380,29 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
             cpp_file.write_text(_patch_amd_rdna2_ggml_vulkan_cpp(vk_cpp, w_initial), encoding="utf-8")
             mv_file.write_text(mv_once, encoding="utf-8")
 
+            # 4a. Identical full export on already-patched tree succeeds as an empty no-op patch
+            # and flywheel export helper treats the already-applied no-op as apply_ok=True.
+            from tools.sandrune.evolve.flywheel import export_verified_flywheel_patch
+            arch1 = _mk_arch(g_q8_sg, 6.4)
+            arch1_p = Path(td) / "arch1.json"
+            patch1_p = Path(td) / "arch1.patch"
+            arch1.save(arch1_p)
+            with mock.patch("tools.sandrune.evolve.export_patch.REPO_ROOT", fake_root):
+                export_amd_rdna2_patch(arch1_p, patch1_p, min_speedup_pct=3.0, require_hardware=True)
+                self.assertEqual(patch1_p.read_text(encoding="utf-8"), "")
+                fw_patch, fw_sha, fw_apply_ok = export_verified_flywheel_patch(
+                    arch1,
+                    rdna2,
+                    Path(td) / "fw_noop.patch",
+                    min_speedup_pct=3.0,
+                    repo_root=fake_root,
+                    require_hardware=True,
+                )
+            self.assertIsNotNone(fw_patch)
+            self.assertIsNotNone(fw_sha)
+            self.assertTrue(fw_apply_ok)
+
+            # 4b. Changed Q8_0 winner on already-patched tree emits clean incremental diff.
             arch2_p = Path(td) / "arch2.json"
             patch2_p = Path(td) / "arch2.patch"
             _mk_arch(g_q8_sg_hoist, 7.8).save(arch2_p)
