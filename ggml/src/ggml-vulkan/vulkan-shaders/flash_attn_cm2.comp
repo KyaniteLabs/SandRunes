@@ -400,8 +400,8 @@ void main() {
     }
 
     const uint32_t mo_stride = CEIL_DIV(KV, 16 * Bc);
-    // mo_offset will point to the tile starting at row i*Br and col 0
-    uint32_t mo_offset = mo_stride * i;
+    // mo_offset will point to the tile starting at row i*Br (or gqa_iq1 for single-token GQA) and col 0
+    uint32_t mo_offset = mo_stride * ((p.gqa_ratio > 1 && GQA_TOK == 1) ? (gqa_iq1 / Br) : i);
 
     uint32_t m_offset = (GQA_TOK > 1 ? 0u : gqa_iq1)*KV * 2 /*sizeof(float16_t)*/;
     if (p.nem2 != 1 || p.nem3 != 1) {

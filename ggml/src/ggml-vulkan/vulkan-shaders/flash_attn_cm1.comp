@@ -203,8 +203,8 @@ void main() {
     }
 
     const uint32_t mo_stride = CEIL_DIV(KV, 16 * Bc);
-    // mo_offset will point to the tile starting at row i*Br and col 0
-    uint32_t mo_offset = mo_stride * i;
+    // mo_offset will point to the tile starting at row i*Br (or gqa_iq1 for single-token GQA) and col 0
+    uint32_t mo_offset = mo_stride * ((p.gqa_ratio > 1 && GQA_TOK == 1) ? (gqa_iq1 / Br) : i);
 
     // FaBlockBytesK/V == 2 for f16 (sizeof f16) and == 16 for f32 (vec4) and == ggml block size for quants.
     uint32_t k_offset = (ik2*p.nb12 + ik3*p.nb13) / FaBlockBytesK;

@@ -106,6 +106,7 @@ SANDRUNE_OVERRIDE_VARS = (
     "GGML_VK_MM_WIDE_P16",
     "GGML_VK_MOE_VEC_MAX_TPE",
     "GGML_VK_FORCE_FA_FLIP",
+    "GGML_VK_FA_PARTIAL_GQA_DISABLE",
     "GGML_VK_KOSMICKRISP_AGX_TUNING",
     "GGML_VK_L2_NORM_SUBGROUP",
     "GGML_VK_ENABLE_M4_TUNING",
@@ -1739,6 +1740,7 @@ def cmd_bench(args):
                 "GGML_VK_DISABLE_COOPMAT": "1",
                 "GGML_VK_FUSE_QKV_MMV": "0",
                 "GGML_VK_FUSE_SWIGLU_MMV": "0",
+                "GGML_VK_FA_PARTIAL_GQA_DISABLE": "1",
                 "SANDRUNE_DISABLE_PUSH_DESCRIPTORS": "1",
                 "SANDRUNE_DISABLE_UMA_FADVISE": "1",
             }
@@ -1759,6 +1761,7 @@ def cmd_bench(args):
                 "GGML_VK_DISABLE_MM_NOROBUST": "1",
                 "GGML_VK_FUSE_QKV_MMV": "0",
                 "GGML_VK_FUSE_SWIGLU_MMV": "0",
+                "GGML_VK_FA_PARTIAL_GQA_DISABLE": "1",
                 "SANDRUNE_DISABLE_PUSH_DESCRIPTORS": "1",
                 "SANDRUNE_DISABLE_UMA_FADVISE": "1",
             }
