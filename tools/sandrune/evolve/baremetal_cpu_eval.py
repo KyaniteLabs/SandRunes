@@ -174,12 +174,12 @@ def _neon_compile_flags(
 
     feats = _host_cpu_features(host_system=sys_name, cpuinfo_text=cpuinfo_text)
     has_dp = "asimddp" in feats
-    has_fp16 = ("fphp" in feats and "asimdhp" in feats) or ("asimdhp" in feats)
+    has_fp16 = "asimdhp" in feats
     candidates: List[str] = []
     if has_dp and has_fp16:
         candidates = ["-march=armv8.2-a+dotprod+fp16", "-march=armv8.2-a+dotprod"]
     elif has_dp:
-        candidates = ["-march=armv8.2-a+dotprod+fp16", "-march=armv8.2-a+dotprod"]
+        candidates = ["-march=armv8.2-a+dotprod"]
     elif has_fp16:
         candidates = ["-march=armv8.2-a+fp16"]
 
@@ -1097,15 +1097,27 @@ def _emit_harness_source(a: BaremetalCpuGenome, b: BaremetalCpuGenome) -> str:
         extra_includes.append("#include <arm_neon.h>")
     extra_inc_src = ("\n".join(extra_includes) + "\n") if extra_includes else ""
 
+    fp16_fast_branches: List[str] = []
+    if uses_avx2:
+        fp16_fast_branches.append(
+            "#if defined(__F16C__)\n"
+            "    return _cvtsh_ss(h);\n"
+            "#else"
+        )
+    elif uses_neon:
+        fp16_fast_branches.append(
+            "#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)\n"
+            "    uint16x4_t vh = vdup_n_u16(h);\n"
+            "    return vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vh)), 0);\n"
+            "#else"
+        )
+
+    fp16_pre = ("\n".join(fp16_fast_branches) + "\n") if fp16_fast_branches else ""
+    fp16_post = "\n#endif" if fp16_fast_branches else ""
+
     helper_parts: List[str] = [
-        """static inline float ev_fp16_to_f32(uint16_t h) {
-#if defined(__F16C__)
-    return _cvtsh_ss(h);
-#elif defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-    uint16x4_t vh = vdup_n_u16(h);
-    return vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vh)), 0);
-#else
-    const uint32_t w = (uint32_t)h << 16;
+        f"""static inline float ev_fp16_to_f32(uint16_t h) {{
+{fp16_pre}    const uint32_t w = (uint32_t)h << 16;
     const uint32_t sign = w & 0x80000000u;
     const uint32_t two_w = w + w;
     const uint32_t exp_offset = 0xE0u << 23;
@@ -1121,17 +1133,16 @@ def _emit_harness_source(a: BaremetalCpuGenome, b: BaremetalCpuGenome) -> str:
     bm_memcpy(&denorm_f, &denorm_bits, sizeof(denorm_f));
     const float denormalized = denorm_f - 0.5f;
     uint32_t out_bits = 0u;
-    if (two_w < (1u << 27)) {
+    if (two_w < (1u << 27)) {{
         bm_memcpy(&out_bits, &denormalized, sizeof(out_bits));
-    } else {
+    }} else {{
         bm_memcpy(&out_bits, &normalized, sizeof(out_bits));
-    }
+    }}
     out_bits |= sign;
     float out_f = 0.0f;
     bm_memcpy(&out_f, &out_bits, sizeof(out_f));
-    return out_f;
-#endif
-}
+    return out_f;{fp16_post}
+}}
 """
     ]
 
@@ -1948,8 +1959,15 @@ def measure_cpu_stream_roof(
     copy_us = [float(v) for v in payload["copy_samples_us"]]
     triad_us = [float(v) for v in payload["triad_samples_us"]]
 
+    if (
+        not read_us or not copy_us or not triad_us
+        or not math.isfinite(arr_bytes) or arr_bytes <= 0.0
+        or any((not math.isfinite(v) or v <= 0.0) for v in (*read_us, *copy_us, *triad_us))
+    ):
+        raise RuntimeError("CPU STREAM probe returned non-positive or non-finite timing samples")
+
     def _to_gbps(n_bytes: float, us_val: float) -> float:
-        return (n_bytes / (us_val * 1e-6)) / 1e9 if us_val > 0.0 else 0.0
+        return (n_bytes / (us_val * 1e-6)) / 1e9
 
     # Peak sustained GB/s (min time across rounds) is standard McCalpin STREAM and fail-closed as roof denominator
     read_peak = _to_gbps(arr_bytes * 1.0, min(read_us))
@@ -1958,6 +1976,8 @@ def measure_cpu_stream_roof(
     read_med = _to_gbps(arr_bytes * 1.0, statistics.median(read_us))
     copy_med = _to_gbps(arr_bytes * 2.0, statistics.median(copy_us))
     triad_med = _to_gbps(arr_bytes * 3.0, statistics.median(triad_us))
+    if any((not math.isfinite(v) or v <= 0.0) for v in (read_peak, copy_peak, triad_peak, read_med, copy_med, triad_med)):
+        raise RuntimeError("CPU STREAM probe produced non-finite or non-positive bandwidth")
 
     return {
         "ok": True,
@@ -2152,7 +2172,15 @@ def evaluate_abba_pair(
         and math.isfinite(b_nmse) and b_nmse < nmse_limit
         and math.isfinite(b_mr) and b_mr <= max_rel_limit
     )
-    if a.simd_width == b.simd_width and a.accum_chains == b.accum_chains:
+    same_float_order = (
+        a.simd_width == b.simd_width
+        and a.accum_chains == b.accum_chains
+        and (
+            a.accum_chains == 1
+            or (a.rows_per_iter == b.rows_per_iter and a.k_unroll == b.k_unroll)
+        )
+    )
+    if same_float_order:
         ab_parity = (a_parity and b_parity and math.isfinite(max_ab) and max_ab == 0.0)
     else:
         ab_parity = (a_parity and b_parity and math.isfinite(max_ab_rel) and max_ab_rel <= max_rel_limit)
@@ -2463,6 +2491,7 @@ def search_baremetal_cpu_kernels(
 
     baseline_gbps = float(aa_cal["baseline_gbps"])
     best_gbps = float(best_eval.b_gbps) if best_eval is not None else baseline_gbps
+    dram_resident_shape = bool(int(traffic["total_bytes"]) >= 16 * 1024 * 1024)
     pct_stream_roof: Optional[float] = (
         round((best_gbps / stream_read_gbps) * 100.0, 2)
         if (stream_read_gbps is not None and stream_read_gbps > 0.0)
@@ -2475,6 +2504,7 @@ def search_baremetal_cpu_kernels(
         "threads": eff_threads,
         "shape": {"m": m, "k": k},
         "traffic_bytes": traffic,
+        "dram_resident_shape": dram_resident_shape,
         "baseline": base.canonical_dict(),
         "aa_calibration": aa_cal,
         "noise_floor_pct": noise_floor,
@@ -2485,8 +2515,8 @@ def search_baremetal_cpu_kernels(
         "pct_stream_roof": pct_stream_roof,
         "roof_floor_pct": ROOF_FLOOR_PCT,
         "roof_goal_pct": ROOF_GOAL_PCT,
-        "meets_roof_floor": bool(pct_stream_roof is not None and pct_stream_roof >= ROOF_FLOOR_PCT),
-        "meets_roof_goal": bool(pct_stream_roof is not None and pct_stream_roof >= ROOF_GOAL_PCT),
+        "meets_roof_floor": bool(dram_resident_shape and pct_stream_roof is not None and pct_stream_roof >= ROOF_FLOOR_PCT),
+        "meets_roof_goal": bool(dram_resident_shape and pct_stream_roof is not None and pct_stream_roof >= ROOF_GOAL_PCT),
         "best_genome": best_genome.canonical_dict(),
         "best_genome_id": best_genome.genome_id(),
         "best_speedup_pct": round(best_speedup, 4),
@@ -2541,7 +2571,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     roof_str = (
         f" stream_read={report['stream_read_gbps']:.2f}GB/s pct_roof={report['pct_stream_roof']:.1f}%"
-        if report["stream_read_gbps"] is not None
+        if (report["stream_read_gbps"] is not None and report["pct_stream_roof"] is not None)
         else ""
     )
     print(

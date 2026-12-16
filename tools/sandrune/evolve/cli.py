@@ -520,7 +520,7 @@ def _cmd_baremetal_cpu(args: argparse.Namespace) -> int:
     else:
         roof_str = (
             f" stream_read={report['stream_read_gbps']:.2f}GB/s pct_roof={report['pct_stream_roof']:.1f}%"
-            if report["stream_read_gbps"] is not None
+            if (report["stream_read_gbps"] is not None and report["pct_stream_roof"] is not None)
             else ""
         )
         print(
