@@ -2027,6 +2027,9 @@ bool llama_model_loader::load_all_data(
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
             }
+            if (lazy.has(cur)) {
+                lazy_mapped.insert(ggml_get_name(cur));
+            }
         } else {
             const auto & file = files.at(weight->idx);
 
@@ -2149,10 +2152,19 @@ bool llama_model_loader::load_all_data(
         throw std::runtime_error("found tensors with invalid data");
     }
 
+    for (auto * b : bufs) {
+        if (b && !ggml_backend_buffer_is_host(b)) {
+            has_loaded_gpu_buf = true;
+            break;
+        }
+    }
+
     // check if this is the last call and do final cleanup
-    if (size_done >= size_data) {
-        // unmap offloaded tensors and metadata
-        if (use_mmap) {
+    // wait until all lazy tensors have been mapped so mmaps_used covers every lazy shard before unmapping
+    if (!final_cleanup_done && size_done >= size_data && lazy_mapped.size() >= lazy.count()) {
+        final_cleanup_done = true;
+        // unmap offloaded tensors and metadata (also release non-lazy file mappings when only lazy tensors used mmap)
+        if (use_mmap || lazy.any()) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
                 auto & mapping = mappings.at(idx);
@@ -2167,18 +2179,11 @@ bool llama_model_loader::load_all_data(
         // across BOTH mmap and read() paths so 15-16 GiB Apple Silicon Macs never hold 2x RAM.
         {
             static const bool disable_fadvise = getenv("SANDRUNE_DISABLE_UMA_FADVISE") && atoi(getenv("SANDRUNE_DISABLE_UMA_FADVISE")) != 0;
-            bool has_gpu_buf = false;
-            for (auto * b : bufs) {
-                if (b && !ggml_backend_buffer_is_host(b)) {
-                    has_gpu_buf = true;
-                    break;
-                }
-            }
-            if (!disable_fadvise && has_gpu_buf && (!lmlocks || lmlocks->empty())) {
+            if (!disable_fadvise && has_loaded_gpu_buf && (!lmlocks || lmlocks->empty())) {
                 for (size_t idx = 0; idx < files.size(); idx++) {
                     if (!files[idx]) continue;
                     int fd = files[idx]->file_id();
-                    if (use_mmap && idx < mmaps_used.size()) {
+                    if ((use_mmap || lazy.any()) && idx < mmaps_used.size()) {
                         const auto & mu = mmaps_used.at(idx);
                         if (mu.first > 0) {
                             posix_fadvise(fd, 0, (off_t)mu.first, POSIX_FADV_DONTNEED);
