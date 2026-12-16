@@ -1058,8 +1058,7 @@ static int test_rdna2_pm4_mqd_and_probe(void) {
             bm_rdna2_shader_f32_scale[4] != 0x10040402u ||
             bm_rdna2_shader_f32_scale[5] != 0xDC708000u ||
             bm_rdna2_shader_f32_scale[6] != 0x00000201u ||
-            bm_rdna2_shader_f32_scale[7] != 0xBF8C0000u ||
-            bm_rdna2_shader_f32_scale[8] != 0xBF810000u) {
+            bm_rdna2_shader_f32_scale[7] != 0xBF810000u) {
             fprintf(stderr, "FAIL: RDNA2 gfx1033 shader alignment or machine words mismatch\n");
             return 0;
         }
@@ -1187,9 +1186,9 @@ static int test_rdna2_pm4_mqd_and_probe(void) {
         }
     }
 
-    /* 4. MEC Compute MQD initialization & validation */
+    /* 4. MEC Compute MQD initialization & validation (full 2048-byte v10_compute_mqd) */
     {
-        if (sizeof(struct bm_rdna2_mqd) != 512u || _Alignof(struct bm_rdna2_mqd) != 256u) {
+        if (sizeof(struct bm_rdna2_mqd) != 2048u || _Alignof(struct bm_rdna2_mqd) != 256u) {
             fprintf(stderr, "FAIL: bm_rdna2_mqd size/align mismatch\n");
             return 0;
         }
@@ -1201,6 +1200,8 @@ static int test_rdna2_pm4_mqd_and_probe(void) {
         cfg.ring_size_bytes = 4096u;
         cfg.rptr_report_gpu_va = 0x0000000100300040ull;
         cfg.wptr_poll_gpu_va = 0x0000000100300080ull;
+        cfg.eop_gpu_va = 0x0000000100400000ull;
+        cfg.eop_size_bytes = BM_RDNA2_EOP_SIZE;
         cfg.doorbell_offset = 0x120u;
         cfg.use_doorbell = 1u;
         cfg.vmid = 2u;
@@ -1208,7 +1209,7 @@ static int test_rdna2_pm4_mqd_and_probe(void) {
         cfg.unord_dispatch = 1u;
         cfg.endian_swap = 0u;
 
-        /* Reject non-power-of-2 ring size & misaligned ring VA */
+        /* Reject non-power-of-2 ring size & misaligned ring VA & misaligned EOP VA */
         cfg.ring_size_bytes = 3072u;
         if (bm_rdna2_mqd_init(&mqd, &cfg) != BM_ERR_ARG) return 0;
         cfg.ring_size_bytes = 128u;
@@ -1217,12 +1218,15 @@ static int test_rdna2_pm4_mqd_and_probe(void) {
         cfg.ring_gpu_va += 64ull;
         if (bm_rdna2_mqd_init(&mqd, &cfg) != BM_ERR_ARG) return 0;
         cfg.ring_gpu_va -= 64ull;
+        cfg.eop_gpu_va += 64ull;
+        if (bm_rdna2_mqd_init(&mqd, &cfg) != BM_ERR_ARG) return 0;
+        cfg.eop_gpu_va -= 64ull;
 
         if (bm_rdna2_mqd_init(&mqd, &cfg) != BM_OK) {
             fprintf(stderr, "FAIL: valid bm_rdna2_mqd_init failed\n");
             return 0;
         }
-        /* 4096 B = 1024 dwords -> log2(1024) - 1 = 9 */
+        /* 4096 B = 1024 dwords -> log2(1024) - 1 = 9; EOP 2048 B = 512 dwords -> 8 */
         const uint32_t exp_pq_ctrl =
             BM_RDNA2_PQ_CTRL_QUEUE_SIZE(9u) |
             BM_RDNA2_PQ_CTRL_RPTR_BLOCK_SIZE(9u) |
@@ -1245,10 +1249,21 @@ static int test_rdna2_pm4_mqd_and_probe(void) {
             mqd.cp_hqd_pq_wptr_poll_addr_hi != 0x00000001u ||
             mqd.cp_hqd_pq_doorbell_control != exp_db_ctrl ||
             mqd.cp_hqd_pq_control != exp_pq_ctrl ||
+            mqd.cp_hqd_ib_control != (3u << 20) ||
+            mqd.cp_hqd_eop_base_addr_lo != (uint32_t)((cfg.eop_gpu_va >> 8) & 0xFFFFFFFFull) ||
+            mqd.cp_hqd_eop_base_addr_hi != (uint32_t)(cfg.eop_gpu_va >> 40) ||
+            mqd.cp_hqd_eop_control != 8u ||
             mqd.cp_hqd_vmid != 2u ||
             mqd.cp_hqd_active != 0u) {
-            fprintf(stderr, "FAIL: MQD fields mismatch pq_ctrl=0x%08x db=0x%08x\n",
-                    mqd.cp_hqd_pq_control, mqd.cp_hqd_pq_doorbell_control);
+            fprintf(stderr, "FAIL: MQD fields mismatch pq_ctrl=0x%08x db=0x%08x ib=0x%08x eop=0x%08x\n",
+                    mqd.cp_hqd_pq_control, mqd.cp_hqd_pq_doorbell_control,
+                    mqd.cp_hqd_ib_control, mqd.cp_hqd_eop_control);
+            return 0;
+        }
+        /* Verify Raphael RDNA2 iGPU (0x164E) is classified RDNA2 and Polaris (0x67DF) is not */
+        if (!bm_rdna2_is_rdna2_device(BM_PCI_VENDOR_AMD, 0x164Eu) ||
+            bm_rdna2_is_rdna2_device(BM_PCI_VENDOR_AMD, 0x67DFu)) {
+            fprintf(stderr, "FAIL: RDNA2 device ID classification mismatch\n");
             return 0;
         }
     }
@@ -1426,6 +1441,28 @@ static int test_rdna2_pm4_mqd_and_probe(void) {
                 gs.gpu_ready != 0u || strcmp(gs.fallback_reason, "ring_oom") != 0) {
                 fprintf(stderr, "FAIL: RDNA2 probe tiny arena reason=%s\n",
                         gs.fallback_reason ? gs.fallback_reason : "(null)");
+                free(ecam_bus); free(pt_pool); free(arena_mem);
+                return 0;
+            }
+        }
+
+        /* 6e. Non-RDNA2 AMD GPU (Polaris 1002:67DF) must NOT enter RDNA2 MQD/BAR5 staging */
+        {
+            uint32_t id_polaris = (0x67DFu << 16) | (uint32_t)BM_PCI_VENDOR_AMD;
+            memcpy(dev2 + 0x00u, &id_polaris, 4);
+            uint16_t did_polaris = 0x67DFu;
+            memcpy(fw + 10, &did_polaris, 2);
+            bm_sha256(fw, sizeof(fw), b.gpu_fw_sha256);
+
+            struct bm_arena arena = { arena_mem, 16384u, 0u };
+            struct bm_gpu_state gs;
+            if (bm_gpu_probe_and_init(&b, &arena, &gs) != BM_OK ||
+                gs.rdna2.apertures.is_rdna2 != 0u ||
+                gs.rdna2.mqd_ready != 0u || gs.rdna2.pm4_ring_ready != 0u ||
+                gs.gpu_ready != 0u ||
+                strcmp(gs.fallback_reason, "no_mmio_bar") != 0) {
+                fprintf(stderr, "FAIL: Non-RDNA2 AMD GPU unexpectedly staged RDNA2 reason=%s mqd=%u\n",
+                        gs.fallback_reason ? gs.fallback_reason : "(null)", gs.rdna2.mqd_ready);
                 free(ecam_bus); free(pt_pool); free(arena_mem);
                 return 0;
             }

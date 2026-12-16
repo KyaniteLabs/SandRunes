@@ -37,8 +37,7 @@ _Alignas(256) const uint32_t bm_rdna2_shader_f32_scale[BM_RDNA2_SHADER_F32_SCALE
     /* global_store_dword v1, v2, s[0:1]    ; [0x00, 0x80, 0x70, 0xdc, 0x01, 0x02, 0x00, 0x00] */
     0xDC708000u,
     0x00000201u,
-    /* s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0) ; [0x00, 0x00, 0x8c, 0xbf] */
-    0xBF8C0000u,
+    /* GFX10 tracks global stores in vscnt (not vmcnt); packet-level RELEASE_MEM EOP drains stores */
     /* s_endpgm                             ; [0x00, 0x00, 0x81, 0xbf] */
     0xBF810000u
 };
@@ -59,10 +58,10 @@ int bm_rdna2_is_rdna2_device(uint16_t vendor_id, uint16_t device_id) {
     if (device_id == BM_PCI_DEV_VANGOGH || device_id == BM_PCI_DEV_VANGOGH_ALT) {
         return 1;
     }
-    /* Navi21/22/23/24 (0x73A0..0x73FF, 0x7420..0x743F) and Rembrandt/Mendocino RDNA2 APUs */
+    /* Navi21/22/23/24 (0x73A0..0x73FF, 0x7420..0x743F) and Rembrandt/Mendocino/Raphael RDNA2 APUs */
     if ((device_id >= 0x73A0u && device_id <= 0x73FFu) ||
         (device_id >= 0x7420u && device_id <= 0x743Fu) ||
-        device_id == 0x1681u || device_id == 0x1506u) {
+        device_id == 0x1681u || device_id == 0x1506u || device_id == 0x164Eu) {
         return 1;
     }
     return 0;
@@ -131,6 +130,14 @@ int bm_rdna2_mqd_init(struct bm_rdna2_mqd * mqd, const struct bm_rdna2_mqd_confi
         (cfg->wptr_poll_gpu_va & 0x3ull) != 0ull) {
         return BM_ERR_ARG;
     }
+    if (cfg->eop_gpu_va != 0ull) {
+        if ((cfg->eop_gpu_va & (BM_RDNA2_MQD_ALIGN - 1ull)) != 0ull ||
+            cfg->eop_size_bytes < BM_RDNA2_RING_MIN_BYTES ||
+            cfg->eop_size_bytes > BM_RDNA2_RING_MAX_BYTES ||
+            (cfg->eop_size_bytes & (cfg->eop_size_bytes - 1u)) != 0u) {
+            return BM_ERR_ARG;
+        }
+    }
     if (cfg->vmid > 15u || cfg->endian_swap > 3u || cfg->doorbell_offset > 0x03FFFFFFu) {
         return BM_ERR_ARG;
     }
@@ -188,9 +195,16 @@ int bm_rdna2_mqd_init(struct bm_rdna2_mqd * mqd, const struct bm_rdna2_mqd_confi
         mqd->cp_hqd_pq_doorbell_control = 0u;
     }
 
-    /* Persistent state, IB control, quantum, VMID, active flag */
+    /* Persistent state, IB control (MIN_IB_AVAIL_SIZE at bit 20), EOP buffer, quantum, VMID, active */
     mqd->cp_hqd_persistent_state = (0x53u << 8);
-    mqd->cp_hqd_ib_control = 3u;
+    mqd->cp_hqd_ib_control = BM_RDNA2_IB_CTRL_MIN_IB_AVAIL_SIZE(3u);
+    if (cfg->eop_gpu_va != 0ull) {
+        const uint64_t eop_shifted = cfg->eop_gpu_va >> 8;
+        const uint32_t eop_dwords = cfg->eop_size_bytes / 4u;
+        mqd->cp_hqd_eop_base_addr_lo = (uint32_t)(eop_shifted & 0xFFFFFFFFull);
+        mqd->cp_hqd_eop_base_addr_hi = (uint32_t)(eop_shifted >> 32);
+        mqd->cp_hqd_eop_control = BM_RDNA2_EOP_CTRL_EOP_SIZE(rdna2_log2_pow2_u32(eop_dwords) - 1u);
+    }
     mqd->cp_hqd_quantum = (1u << 0) | (1u << 4) | (1u << 8);
     mqd->cp_hqd_vmid = cfg->vmid;
     mqd->cp_hqd_active = (cfg->active != 0u) ? 1u : 0u;

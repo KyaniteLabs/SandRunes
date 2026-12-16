@@ -474,7 +474,7 @@ int bm_gpu_probe_and_init(struct bm_boot * b, struct bm_arena * arena, struct bm
     /* Find register MMIO BAR (AMD RDNA2 uses BAR5; generic prefers smallest valid non-IO BAR >= 4 KiB) */
     uint64_t mmio_base = 0ull;
     uint64_t mmio_size = 0ull;
-    if (best->vendor_id == BM_PCI_VENDOR_AMD && out->rdna2.apertures.mmio_valid) {
+    if (out->rdna2.apertures.is_rdna2 && out->rdna2.apertures.mmio_valid) {
         mmio_base = out->rdna2.apertures.mmio_base;
         mmio_size = out->rdna2.apertures.mmio_size;
         if (mmio_size == 0ull && mmio_base != 0ull) {
@@ -523,9 +523,10 @@ int bm_gpu_probe_and_init(struct bm_boot * b, struct bm_arena * arena, struct bm
     }
 
     if (arena) {
-        if (best->vendor_id == BM_PCI_VENDOR_AMD) {
+        if (out->rdna2.apertures.is_rdna2) {
             struct bm_rdna2_mqd * mqd = (struct bm_rdna2_mqd *)bm_arena_alloc(
                 arena, sizeof(struct bm_rdna2_mqd), BM_RDNA2_MQD_ALIGN);
+            void * eop_buf = bm_arena_alloc(arena, BM_RDNA2_EOP_SIZE, BM_RDNA2_MQD_ALIGN);
             volatile uint32_t * rbuf = (volatile uint32_t *)bm_arena_alloc(
                 arena, (size_t)BM_RDNA2_RING_DWORDS * sizeof(uint32_t), 4096u);
             volatile uint64_t * fmem = (volatile uint64_t *)bm_arena_alloc(
@@ -535,10 +536,11 @@ int bm_gpu_probe_and_init(struct bm_boot * b, struct bm_arena * arena, struct bm
             volatile uint64_t * wptr_mem = (volatile uint64_t *)bm_arena_alloc(
                 arena, sizeof(uint64_t), 64u);
 
-            if (!mqd || !rbuf || !fmem || !rptr_mem || !wptr_mem) {
+            if (!mqd || !eop_buf || !rbuf || !fmem || !rptr_mem || !wptr_mem) {
                 out->fallback_reason = "ring_oom";
                 return BM_OK;
             }
+            bm_memset(eop_buf, 0, BM_RDNA2_EOP_SIZE);
             *rptr_mem = 0ull;
             *wptr_mem = 0ull;
 
@@ -554,6 +556,8 @@ int bm_gpu_probe_and_init(struct bm_boot * b, struct bm_arena * arena, struct bm
             mqd_cfg.ring_size_bytes = BM_RDNA2_RING_DWORDS * (uint32_t)sizeof(uint32_t);
             mqd_cfg.rptr_report_gpu_va = (uint64_t)(uintptr_t)rptr_mem;
             mqd_cfg.wptr_poll_gpu_va = (uint64_t)(uintptr_t)wptr_mem;
+            mqd_cfg.eop_gpu_va = (uint64_t)(uintptr_t)eop_buf;
+            mqd_cfg.eop_size_bytes = BM_RDNA2_EOP_SIZE;
             mqd_cfg.doorbell_offset = 0u;
             mqd_cfg.use_doorbell = out->rdna2.apertures.doorbell_valid ? 1u : 0u;
             mqd_cfg.vmid = 0u;

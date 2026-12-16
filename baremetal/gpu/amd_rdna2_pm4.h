@@ -104,6 +104,7 @@ struct bm_gpu_ring;
 
 #define BM_RDNA2_GCR_COMPUTE_SYNC \
     (BM_RDNA2_GCR_GLI_INV(1u) | \
+     BM_RDNA2_GCR_GLM_WB | \
      BM_RDNA2_GCR_GLM_INV | \
      BM_RDNA2_GCR_GLK_INV | \
      BM_RDNA2_GCR_GLV_INV | \
@@ -149,10 +150,15 @@ struct bm_gpu_ring;
 #define BM_RDNA2_DOORBELL_CTRL_EN        (1u << 30)
 #define BM_RDNA2_DOORBELL_CTRL_HIT       (1u << 31)
 
+/* CP_HQD_IB_CONTROL & CP_HQD_EOP_CONTROL bitfields (gc_10_3_0_sh_mask.h) */
+#define BM_RDNA2_IB_CTRL_MIN_IB_AVAIL_SIZE(x) (((uint32_t)(x) & 0x07u) << 20)
+#define BM_RDNA2_EOP_CTRL_EOP_SIZE(x)         (((uint32_t)(x) & 0x3Fu) << 0)
+
 /* MEC MQD & PM4 ring sizing constants */
 #define BM_RDNA2_MQD_HEADER          0xC0310800u
-#define BM_RDNA2_MQD_SIZE            512u
+#define BM_RDNA2_MQD_SIZE            2048u
 #define BM_RDNA2_MQD_ALIGN           256u
+#define BM_RDNA2_EOP_SIZE            2048u
 #define BM_RDNA2_RING_DWORDS         1024u /* 4 KiB PM4 ring */
 #define BM_RDNA2_RING_MIN_BYTES      256u
 #define BM_RDNA2_RING_MAX_BYTES      (4u * 1024u * 1024u)
@@ -176,80 +182,139 @@ struct bm_rdna2_apertures {
 };
 
 /*
- * Compact 512-byte (128-dword), 256-byte-aligned RDNA2 MEC Compute MQD staging
- * descriptor. Hardware GFX10 MEC firmware uses these exact register encodings
- * (expanded into a full 2048-byte v10_compute_mqd page upon PSP/MEC bring-up).
+ * Full 2048-byte (512-dword), 256-byte-aligned GFX10 MEC Compute MQD matching
+ * upstream Linux drivers/gpu/drm/amd/include/v10_structs.h (struct v10_compute_mqd).
  */
 struct bm_rdna2_mqd {
-    _Alignas(256) uint32_t header;
-    uint32_t compute_dispatch_initiator;
-    uint32_t compute_dim_x;
-    uint32_t compute_dim_y;
-    uint32_t compute_dim_z;
-    uint32_t compute_start_x;
-    uint32_t compute_start_y;
-    uint32_t compute_start_z;
-    uint32_t compute_num_thread_x;
-    uint32_t compute_num_thread_y;
-    uint32_t compute_num_thread_z;
-    uint32_t compute_pipelinestat_enable;
-    uint32_t compute_perfcount_enable;
-    uint32_t compute_pgm_lo;
-    uint32_t compute_pgm_hi;
-    uint32_t compute_tba_lo;
-    uint32_t compute_tba_hi;
-    uint32_t compute_tma_lo;
-    uint32_t compute_tma_hi;
-    uint32_t compute_pgm_rsrc1;
-    uint32_t compute_pgm_rsrc2;
-    uint32_t compute_vmid;
-    uint32_t compute_resource_limits;
-    uint32_t compute_static_thread_mgmt_se0;
-    uint32_t compute_static_thread_mgmt_se1;
-    uint32_t compute_tmpring_size;
-    uint32_t compute_static_thread_mgmt_se2;
-    uint32_t compute_static_thread_mgmt_se3;
-    uint32_t compute_restart_x;
-    uint32_t compute_restart_y;
-    uint32_t compute_restart_z;
-    uint32_t compute_thread_trace_enable;
-    uint32_t compute_misc_reserved;
-    uint32_t compute_user_data[BM_RDNA2_MAX_USER_DATA];
-    uint32_t cp_mqd_base_addr_lo;
-    uint32_t cp_mqd_base_addr_hi;
-    uint32_t cp_mqd_control;
-    uint32_t cp_hqd_active;
-    uint32_t cp_hqd_vmid;
-    uint32_t cp_hqd_persistent_state;
-    uint32_t cp_hqd_pipe_priority;
-    uint32_t cp_hqd_queue_priority;
-    uint32_t cp_hqd_quantum;
-    uint32_t cp_hqd_pq_base_lo;
-    uint32_t cp_hqd_pq_base_hi;
-    uint32_t cp_hqd_pq_rptr;
-    uint32_t cp_hqd_pq_rptr_report_addr_lo;
-    uint32_t cp_hqd_pq_rptr_report_addr_hi;
-    uint32_t cp_hqd_pq_wptr_poll_addr_lo;
-    uint32_t cp_hqd_pq_wptr_poll_addr_hi;
-    uint32_t cp_hqd_pq_doorbell_control;
-    uint32_t cp_hqd_pq_control;
-    uint32_t cp_hqd_pq_wptr_lo;
-    uint32_t cp_hqd_pq_wptr_hi;
-    uint32_t cp_hqd_ib_base_addr_lo;
-    uint32_t cp_hqd_ib_base_addr_hi;
-    uint32_t cp_hqd_ib_rptr;
-    uint32_t cp_hqd_ib_control;
-    uint32_t cp_hqd_eop_base_addr_lo;
-    uint32_t cp_hqd_eop_base_addr_hi;
-    uint32_t cp_hqd_eop_control;
-    uint32_t cp_hqd_eop_rptr;
-    uint32_t cp_hqd_eop_wptr;
-    uint32_t cp_hqd_dequeue_request;
-    uint32_t reserved[49];
+    _Alignas(256) uint32_t header;           /* dw 0 */
+    uint32_t compute_dispatch_initiator;     /* dw 1 */
+    uint32_t compute_dim_x;                  /* dw 2 */
+    uint32_t compute_dim_y;                  /* dw 3 */
+    uint32_t compute_dim_z;                  /* dw 4 */
+    uint32_t compute_start_x;                /* dw 5 */
+    uint32_t compute_start_y;                /* dw 6 */
+    uint32_t compute_start_z;                /* dw 7 */
+    uint32_t compute_num_thread_x;           /* dw 8 */
+    uint32_t compute_num_thread_y;           /* dw 9 */
+    uint32_t compute_num_thread_z;           /* dw 10 */
+    uint32_t compute_pipelinestat_enable;    /* dw 11 */
+    uint32_t compute_perfcount_enable;       /* dw 12 */
+    uint32_t compute_pgm_lo;                 /* dw 13 */
+    uint32_t compute_pgm_hi;                 /* dw 14 */
+    uint32_t compute_tba_lo;                 /* dw 15 */
+    uint32_t compute_tba_hi;                 /* dw 16 */
+    uint32_t compute_tma_lo;                 /* dw 17 */
+    uint32_t compute_tma_hi;                 /* dw 18 */
+    uint32_t compute_pgm_rsrc1;              /* dw 19 */
+    uint32_t compute_pgm_rsrc2;              /* dw 20 */
+    uint32_t compute_vmid;                   /* dw 21 */
+    uint32_t compute_resource_limits;        /* dw 22 */
+    uint32_t compute_static_thread_mgmt_se0; /* dw 23 */
+    uint32_t compute_static_thread_mgmt_se1; /* dw 24 */
+    uint32_t compute_tmpring_size;           /* dw 25 */
+    uint32_t compute_static_thread_mgmt_se2; /* dw 26 */
+    uint32_t compute_static_thread_mgmt_se3; /* dw 27 */
+    uint32_t compute_restart_x;              /* dw 28 */
+    uint32_t compute_restart_y;              /* dw 29 */
+    uint32_t compute_restart_z;              /* dw 30 */
+    uint32_t compute_thread_trace_enable;    /* dw 31 */
+    uint32_t compute_misc_reserved;          /* dw 32 */
+    uint32_t compute_dispatch_id;            /* dw 33 */
+    uint32_t compute_threadgroup_id;         /* dw 34 */
+    uint32_t compute_relaunch;               /* dw 35 */
+    uint32_t compute_wave_restore_addr_lo;   /* dw 36 */
+    uint32_t compute_wave_restore_addr_hi;   /* dw 37 */
+    uint32_t compute_wave_restore_control;   /* dw 38 */
+    uint32_t reserved_39_64[26];             /* dw 39..64 */
+    uint32_t compute_user_data[BM_RDNA2_MAX_USER_DATA]; /* dw 65..80 */
+    uint32_t cp_compute_csinvoc_count_lo;    /* dw 81 */
+    uint32_t cp_compute_csinvoc_count_hi;    /* dw 82 */
+    uint32_t reserved_83_127[45];            /* dw 83..127 */
+    uint32_t cp_mqd_base_addr_lo;            /* dw 128 */
+    uint32_t cp_mqd_base_addr_hi;            /* dw 129 */
+    uint32_t cp_hqd_active;                  /* dw 130 */
+    uint32_t cp_hqd_vmid;                    /* dw 131 */
+    uint32_t cp_hqd_persistent_state;        /* dw 132 */
+    uint32_t cp_hqd_pipe_priority;           /* dw 133 */
+    uint32_t cp_hqd_queue_priority;          /* dw 134 */
+    uint32_t cp_hqd_quantum;                 /* dw 135 */
+    uint32_t cp_hqd_pq_base_lo;              /* dw 136 */
+    uint32_t cp_hqd_pq_base_hi;              /* dw 137 */
+    uint32_t cp_hqd_pq_rptr;                 /* dw 138 */
+    uint32_t cp_hqd_pq_rptr_report_addr_lo;  /* dw 139 */
+    uint32_t cp_hqd_pq_rptr_report_addr_hi;  /* dw 140 */
+    uint32_t cp_hqd_pq_wptr_poll_addr_lo;    /* dw 141 */
+    uint32_t cp_hqd_pq_wptr_poll_addr_hi;    /* dw 142 */
+    uint32_t cp_hqd_pq_doorbell_control;     /* dw 143 */
+    uint32_t reserved_144;                   /* dw 144 */
+    uint32_t cp_hqd_pq_control;              /* dw 145 */
+    uint32_t cp_hqd_ib_base_addr_lo;         /* dw 146 */
+    uint32_t cp_hqd_ib_base_addr_hi;         /* dw 147 */
+    uint32_t cp_hqd_ib_rptr;                 /* dw 148 */
+    uint32_t cp_hqd_ib_control;              /* dw 149 */
+    uint32_t cp_hqd_iq_timer;                /* dw 150 */
+    uint32_t cp_hqd_iq_rptr;                 /* dw 151 */
+    uint32_t cp_hqd_dequeue_request;         /* dw 152 */
+    uint32_t cp_hqd_dma_offload;             /* dw 153 */
+    uint32_t cp_hqd_sema_cmd;                /* dw 154 */
+    uint32_t cp_hqd_msg_type;                /* dw 155 */
+    uint32_t cp_hqd_atomic0_preop_lo;        /* dw 156 */
+    uint32_t cp_hqd_atomic0_preop_hi;        /* dw 157 */
+    uint32_t cp_hqd_atomic1_preop_lo;        /* dw 158 */
+    uint32_t cp_hqd_atomic1_preop_hi;        /* dw 159 */
+    uint32_t cp_hqd_hq_scheduler0;           /* dw 160 */
+    uint32_t cp_hqd_hq_scheduler1;           /* dw 161 */
+    uint32_t cp_mqd_control;                 /* dw 162 */
+    uint32_t cp_hqd_hq_status1;              /* dw 163 */
+    uint32_t cp_hqd_hq_control1;             /* dw 164 */
+    uint32_t cp_hqd_eop_base_addr_lo;        /* dw 165 */
+    uint32_t cp_hqd_eop_base_addr_hi;        /* dw 166 */
+    uint32_t cp_hqd_eop_control;             /* dw 167 */
+    uint32_t cp_hqd_eop_rptr;                /* dw 168 */
+    uint32_t cp_hqd_eop_wptr;                /* dw 169 */
+    uint32_t cp_hqd_eop_done_events;         /* dw 170 */
+    uint32_t cp_hqd_ctx_save_base_addr_lo;   /* dw 171 */
+    uint32_t cp_hqd_ctx_save_base_addr_hi;   /* dw 172 */
+    uint32_t cp_hqd_ctx_save_control;        /* dw 173 */
+    uint32_t cp_hqd_cntl_stack_offset;       /* dw 174 */
+    uint32_t cp_hqd_cntl_stack_size;         /* dw 175 */
+    uint32_t cp_hqd_wg_state_offset;         /* dw 176 */
+    uint32_t cp_hqd_ctx_save_size;           /* dw 177 */
+    uint32_t cp_hqd_gds_resource_state;      /* dw 178 */
+    uint32_t cp_hqd_error;                   /* dw 179 */
+    uint32_t cp_hqd_eop_wptr_mem;            /* dw 180 */
+    uint32_t cp_hqd_aql_control;             /* dw 181 */
+    uint32_t cp_hqd_pq_wptr_lo;              /* dw 182 */
+    uint32_t cp_hqd_pq_wptr_hi;              /* dw 183 */
+    uint32_t cp_hqd_suspend_cntl_stack_offset; /* dw 184 */
+    uint32_t cp_hqd_suspend_cntl_stack_dw_cnt; /* dw 185 */
+    uint32_t cp_hqd_suspend_wg_state_offset;   /* dw 186 */
+    uint32_t reserved_187_191[5];            /* dw 187..191 */
+    uint32_t iqtimer_pkt_header;             /* dw 192 */
+    uint32_t iqtimer_pkt_dw[32];             /* dw 193..224 */
+    uint32_t reserved_225_227[3];            /* dw 225..227 */
+    uint32_t set_resources_header;           /* dw 228 */
+    uint32_t set_resources_dw[7];            /* dw 229..235 */
+    uint32_t reserved_236_239[4];            /* dw 236..239 */
+    uint32_t queue_doorbell_id[16];          /* dw 240..255 */
+    uint32_t reserved_256_511[256];          /* dw 256..511 */
 };
 
-_Static_assert(sizeof(struct bm_rdna2_mqd) == BM_RDNA2_MQD_SIZE, "bm_rdna2_mqd must be 512 bytes (128 dwords)");
+_Static_assert(sizeof(struct bm_rdna2_mqd) == BM_RDNA2_MQD_SIZE, "bm_rdna2_mqd must be 2048 bytes (512 dwords)");
 _Static_assert(_Alignof(struct bm_rdna2_mqd) == BM_RDNA2_MQD_ALIGN, "bm_rdna2_mqd must be 256-byte aligned");
+_Static_assert(offsetof(struct bm_rdna2_mqd, compute_user_data) == 65u * 4u, "v10_compute_mqd compute_user_data_0 dw65");
+_Static_assert(offsetof(struct bm_rdna2_mqd, cp_mqd_base_addr_lo) == 128u * 4u, "v10_compute_mqd cp_mqd_base_addr_lo dw128");
+_Static_assert(offsetof(struct bm_rdna2_mqd, cp_hqd_active) == 130u * 4u, "v10_compute_mqd cp_hqd_active dw130");
+_Static_assert(offsetof(struct bm_rdna2_mqd, cp_hqd_vmid) == 131u * 4u, "v10_compute_mqd cp_hqd_vmid dw131");
+_Static_assert(offsetof(struct bm_rdna2_mqd, cp_hqd_pq_base_lo) == 136u * 4u, "v10_compute_mqd cp_hqd_pq_base_lo dw136");
+_Static_assert(offsetof(struct bm_rdna2_mqd, cp_hqd_pq_rptr_report_addr_lo) == 139u * 4u, "v10_compute_mqd rptr_report dw139");
+_Static_assert(offsetof(struct bm_rdna2_mqd, cp_hqd_pq_wptr_poll_addr_lo) == 141u * 4u, "v10_compute_mqd wptr_poll dw141");
+_Static_assert(offsetof(struct bm_rdna2_mqd, cp_hqd_pq_doorbell_control) == 143u * 4u, "v10_compute_mqd doorbell_ctrl dw143");
+_Static_assert(offsetof(struct bm_rdna2_mqd, cp_hqd_pq_control) == 145u * 4u, "v10_compute_mqd pq_control dw145");
+_Static_assert(offsetof(struct bm_rdna2_mqd, cp_hqd_ib_control) == 149u * 4u, "v10_compute_mqd ib_control dw149");
+_Static_assert(offsetof(struct bm_rdna2_mqd, cp_mqd_control) == 162u * 4u, "v10_compute_mqd cp_mqd_control dw162");
+_Static_assert(offsetof(struct bm_rdna2_mqd, cp_hqd_eop_base_addr_lo) == 165u * 4u, "v10_compute_mqd eop_base_lo dw165");
+_Static_assert(offsetof(struct bm_rdna2_mqd, cp_hqd_pq_wptr_lo) == 182u * 4u, "v10_compute_mqd pq_wptr_lo dw182");
 
 struct bm_rdna2_mqd_config {
     uint64_t mqd_gpu_va;
@@ -258,12 +323,13 @@ struct bm_rdna2_mqd_config {
     uint32_t doorbell_offset;
     uint64_t rptr_report_gpu_va;
     uint64_t wptr_poll_gpu_va;
+    uint64_t eop_gpu_va;
+    uint32_t eop_size_bytes;
     uint32_t use_doorbell;
     uint32_t vmid;
     uint32_t active;
     uint32_t unord_dispatch;
     uint32_t endian_swap;
-    uint32_t pad;
 };
 
 struct bm_rdna2_dispatch_desc {
@@ -298,7 +364,7 @@ struct bm_rdna2_state {
 
 /* Pre-assembled native RDNA2 (gfx1033) Wave32 compute kernels (256-byte aligned) */
 #define BM_RDNA2_SHADER_NOOP_FENCE_DWORDS 1u
-#define BM_RDNA2_SHADER_F32_SCALE_DWORDS  9u
+#define BM_RDNA2_SHADER_F32_SCALE_DWORDS  8u
 
 extern const uint32_t bm_rdna2_shader_noop_fence[BM_RDNA2_SHADER_NOOP_FENCE_DWORDS];
 extern const uint32_t bm_rdna2_shader_f32_scale[BM_RDNA2_SHADER_F32_SCALE_DWORDS];
