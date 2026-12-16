@@ -3670,11 +3670,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 device->mul_mat_id_m[i] = false;
                 device->mul_mat_id_l[i] = false;
             } else if (!ggml_vk_matmul_shmem_support(device, m_warptile_mmqid, true, t) ||
-                       !ggml_vk_matmul_shmem_support(device, m_warptile_id, true, t)) {
+                       !ggml_vk_matmul_shmem_support(device, m_warptile_id, true, t) ||
+                       ((m_warptile_mmqid[0] >= 256u || m_warptile_id[0] >= 256u) && !ggml_vk_device_supports_wg256(device))) {
                 device->mul_mat_id_m[i] = false;
                 device->mul_mat_id_l[i] = false;
             } else if (!ggml_vk_matmul_shmem_support(device, l_warptile_mmqid, true, t) ||
-                       !ggml_vk_matmul_shmem_support(device, l_warptile_id, true, t)) {
+                       !ggml_vk_matmul_shmem_support(device, l_warptile_id, true, t) ||
+                       ((l_warptile_mmqid[0] >= 256u || l_warptile_id[0] >= 256u) && !ggml_vk_device_supports_wg256(device))) {
                 device->mul_mat_id_l[i] = false;
             }
 
@@ -8996,11 +8998,15 @@ vk_device ggml_vk_get_device(size_t idx) {
                 const bool intel_gen9_moe_l =
                     ggml_vk_intel_gen9_moe_tiles_eligible(device) &&
                     ggml_vk_matmul_shmem_support(device, { 256u, 128u, 64u, 32u, 16u, 64u, 1u, 4u, 4u, 1u, 32u }, true, (ggml_type)i);
+                const bool intel_id_m_wg_ok = device->coopmat_support ||
+                                              device->integer_dot_product ||
+                                              ggml_vk_agx_tuning_disabled() ||
+                                              ggml_vk_device_supports_wg256(device);
                 device->mul_mat_l[i] = use_l_warptile;
                 device->mul_mat_id_l[i] = use_l_warptile || intel_gen9_moe_l;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = true;
-                device->mul_mat_id_m[i] = true;
+                device->mul_mat_id_m[i] = intel_id_m_wg_ok;
                 device->mul_mat_id_s[i] = true;
                 break;
             }
