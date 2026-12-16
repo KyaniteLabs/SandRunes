@@ -21,6 +21,8 @@ import json
 import os
 import re
 import shlex
+import socket
+import stat
 import sys
 import time
 import urllib.parse
@@ -137,11 +139,52 @@ def _atomic_write_bytes(target: Path, payload: bytes) -> None:
         raise
 
 
+UI_CSP_HEADER = (
+    "default-src 'none'; "
+    "script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*; "
+    "base-uri 'none'; "
+    "frame-ancestors 'self'; "
+    "form-action 'none'"
+)
+
+
+def _read_regular_file_nofollow(path: Path) -> bytes:
+    if path.is_symlink():
+        raise OSError(f"Refusing to follow symlink: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Not a regular file: {path.name}")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def ui_status(prefix: str | None = None) -> dict[str, Any]:
     ui_dir = default_ui_dir(prefix)
     idx_p = ui_dir / INDEX_FILENAME
     man_p = ui_dir / MANIFEST_FILENAME
-    if not idx_p.is_file() and not man_p.is_file():
+    if ui_dir.is_symlink():
+        return {
+            "installed": True,
+            "verified": False,
+            "status": "corrupt",
+            "install_dir": sanitize_path_display(ui_dir),
+            "install_dir_abs": str(ui_dir),
+            "error": "Refusing symlinked UI install directory.",
+        }
+    if not idx_p.exists() and not idx_p.is_symlink() and not man_p.exists() and not man_p.is_symlink():
         return {
             "installed": False,
             "verified": False,
@@ -149,6 +192,15 @@ def ui_status(prefix: str | None = None) -> dict[str, Any]:
             "install_dir": sanitize_path_display(ui_dir),
             "install_dir_abs": str(ui_dir),
             "hint": "Run 'sandrune ui install' to install the opt-in web GUI (< 280 KB, zero Electron).",
+        }
+    if idx_p.is_symlink() or man_p.is_symlink():
+        return {
+            "installed": True,
+            "verified": False,
+            "status": "corrupt",
+            "install_dir": sanitize_path_display(ui_dir),
+            "install_dir_abs": str(ui_dir),
+            "error": "Refusing symlinked UI asset or manifest. Reinstall cleanly with 'sandrune ui install'.",
         }
     if not idx_p.is_file() or not man_p.is_file():
         return {
@@ -160,8 +212,8 @@ def ui_status(prefix: str | None = None) -> dict[str, Any]:
             "error": "Incomplete installation (missing index.html or manifest.json). Run 'sandrune ui install' to repair.",
         }
     try:
-        raw_html = idx_p.read_bytes()
-        manifest = json.loads(man_p.read_text(encoding="utf-8"))
+        raw_html = _read_regular_file_nofollow(idx_p)
+        manifest = json.loads(_read_regular_file_nofollow(man_p).decode("utf-8"))
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         return {
             "installed": True,
@@ -196,6 +248,12 @@ def ui_status(prefix: str | None = None) -> dict[str, Any]:
 
 def ui_install(prefix: str | None = None, source_index: Path | None = None) -> dict[str, Any]:
     ui_dir = default_ui_dir(prefix)
+    if ui_dir.is_symlink():
+        raise ValueError(f"Refusing to install UI into symlinked directory: {sanitize_path_display(ui_dir)}")
+    if _is_unsafe_uninstall_target(ui_dir):
+        raise ValueError(f"Refusing to install UI into protected directory: {sanitize_path_display(ui_dir)}")
+    if (ui_dir / INDEX_FILENAME).is_symlink() or (ui_dir / MANIFEST_FILENAME).is_symlink():
+        raise ValueError("Refusing to overwrite symlinked UI files in target directory.")
     src = source_index if source_index is not None else find_bundled_index()
     if src is None or not src.is_file():
         raise FileNotFoundError(
@@ -559,6 +617,7 @@ class _SandruneUIHTTPServer(http.server.ThreadingHTTPServer):
         index_html: bytes,
         provider: LiveProbeProvider,
     ) -> None:
+        self.address_family = socket.AF_INET6 if ":" in str(server_address[0]) else socket.AF_INET
         self.index_html = index_html
         self.provider = provider
         super().__init__(server_address, _SandruneUIRequestHandler)
@@ -570,22 +629,45 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
-    def _send_bytes(self, status_code: int, content_type: str, body: bytes, head_only: bool = False) -> None:
+    def _send_bytes(
+        self,
+        status_code: int,
+        content_type: str,
+        body: bytes,
+        head_only: bool = False,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         self.send_response(status_code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", UI_CSP_HEADER)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Referrer-Policy", "no-referrer")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.send_header("Connection", "close")
         self.end_headers()
         if not head_only:
             self.wfile.write(body)
 
-    def _send_json(self, status_code: int, obj: Any, head_only: bool = False) -> None:
+    def _send_json(
+        self,
+        status_code: int,
+        obj: Any,
+        head_only: bool = False,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         body = json.dumps(obj, sort_keys=True, ensure_ascii=True, allow_nan=False).encode("utf-8")
-        self._send_bytes(status_code, "application/json; charset=utf-8", body, head_only=head_only)
+        self._send_bytes(
+            status_code,
+            "application/json; charset=utf-8",
+            body,
+            head_only=head_only,
+            extra_headers=extra_headers,
+        )
 
     def _handle_read(self, head_only: bool = False) -> None:
         parsed = urllib.parse.urlsplit(self.path)
@@ -616,7 +698,11 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         self._handle_read(head_only=True)
 
     def _reject_write(self) -> None:
-        self._send_json(405, {"error": "method_not_allowed", "detail": "SandRunes UI API is strictly read-only"})
+        self._send_json(
+            405,
+            {"error": "method_not_allowed", "detail": "SandRunes UI API is strictly read-only"},
+            extra_headers={"Allow": "GET, HEAD"},
+        )
 
     def do_POST(self) -> None:
         self._reject_write()
@@ -657,7 +743,13 @@ def create_ui_server(
         )
 
     idx_path = Path(st["install_dir_abs"]) / INDEX_FILENAME
-    html_bytes = idx_path.read_bytes()
+    html_bytes = _read_regular_file_nofollow(idx_path)
+    expected_sha = str(st.get("expected_sha256") or st.get("sha256") or "")
+    if not (0 < len(html_bytes) < UI_MAX_BUNDLE_BYTES) or sha256_bytes(html_bytes) != expected_sha:
+        raise RuntimeError(
+            "SandRunes web GUI bundle changed during load (SHA-256 mismatch). "
+            "Run 'sandrune ui install' to reinstall cleanly."
+        )
     provider = LiveProbeProvider(
         ui_meta=st,
         models_dir=models_dir,

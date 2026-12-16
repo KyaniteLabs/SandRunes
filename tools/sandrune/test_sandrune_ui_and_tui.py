@@ -465,11 +465,13 @@ class TestOptInWebGUI(unittest.TestCase):
                     self.assertEqual(ev_json["floor_pct"], 99.0)
                     self.assertEqual(ev_json["goal_pct"], 99.9)
 
-                # 7. Read-only enforcement: POST -> 405 (never 429)
+                # 7. Read-only enforcement: POST -> 405 with Allow header (never 429) + CSP header
                 req_post = urllib.request.Request(f"{base}/api/status", data=b"{}", method="POST")
                 with self.assertRaises(urllib.error.HTTPError) as err_ctx:
                     urllib.request.urlopen(req_post, timeout=5)
                 self.assertEqual(err_ctx.exception.code, 405)
+                self.assertEqual(err_ctx.exception.headers.get("Allow"), "GET, HEAD")
+                self.assertIn("default-src 'none'", err_ctx.exception.headers.get("Content-Security-Policy", ""))
 
                 # 8. Unknown path -> 404
                 with self.assertRaises(urllib.error.HTTPError) as err_404:
@@ -479,6 +481,39 @@ class TestOptInWebGUI(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
                 thread.join(timeout=3)
+
+    def test_tui_once_strict_width_bounds_and_ui_symlink_rejection(self) -> None:
+        tui_path = str(TOOLS_DIR / "sandrune-tui")
+        for width in (50, 80, 100):
+            for view in ("overview", "models", "fleet", "evolve"):
+                res = subprocess.run(
+                    [sys.executable, tui_path, "--once", "--view", view, "--width", str(width)],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                for ln in res.stdout.splitlines():
+                    self.assertLessEqual(
+                        len(ln), width, f"Overflow on view={view} width={width}: len={len(ln)} line={ln!r}"
+                    )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            real_dir = Path(tmp) / "real"
+            real_dir.mkdir()
+            sym_dir = Path(tmp) / "sym"
+            sym_dir.symlink_to(real_dir)
+            with self.assertRaises(ValueError):
+                ui_server.ui_install(prefix=str(sym_dir))
+            st_sym = ui_server.ui_status(prefix=str(sym_dir))
+            self.assertFalse(st_sym["verified"])
+
+            ok_dir = Path(tmp) / "ok"
+            ui_server.ui_install(prefix=str(ok_dir))
+            (ok_dir / "index.html").unlink()
+            (ok_dir / "index.html").symlink_to(TOOLS_DIR / "ui_assets" / "index.html")
+            st_file_sym = ui_server.ui_status(prefix=str(ok_dir))
+            self.assertFalse(st_file_sym["verified"])
+            with self.assertRaises(RuntimeError):
+                ui_server.create_ui_server(host="127.0.0.1", port=0, prefix=str(ok_dir), allow_ephemeral_port=True)
 
     def test_cli_ui_subcommand_end_to_end(self) -> None:
         cli_path = str(TOOLS_DIR / "sandrune")

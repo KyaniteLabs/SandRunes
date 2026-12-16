@@ -1397,15 +1397,26 @@ def render_once(
             pct=roof_pct,
             kind="compute",
         )
-        roof_hdr = (
-            f"Roof {roof_pct:.1f}%  |  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%  |  DRAM"
-            if roof_pct is not None
-            else (
-                f"DRAM ref {vk.peak_bw_gbs:.1f} GB/s  |  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%"
-                if vk.peak_bw_gbs
-                else f"Roof pending  |  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%  |  DRAM"
+        if compact:
+            roof_hdr = (
+                f"Roof {roof_pct:.1f}% | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%"
+                if roof_pct is not None
+                else (
+                    f"{vk.peak_bw_gbs:.1f} GB/s | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%"
+                    if vk.peak_bw_gbs
+                    else f"DRAM | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%"
+                )
             )
-        )
+        else:
+            roof_hdr = (
+                f"Roof {roof_pct:.1f}%  |  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%  |  DRAM"
+                if roof_pct is not None
+                else (
+                    f"DRAM ref {vk.peak_bw_gbs:.1f} GB/s  |  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%"
+                    if vk.peak_bw_gbs
+                    else f"Roof pending  |  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%  |  DRAM"
+                )
+            )
         lines.append(ansi("33;1", f"Standing Wave  MODE ({mn},{mm})  [2x4 Braille]"))
         for wl in wave_lines:
             lines.append(f"  {wl}")
@@ -1480,16 +1491,26 @@ def render_once(
 
     elif view_norm == "fleet":
         lines.append(ansi("33;1", f"Fleet  Memory Bandwidth ({len(snap.fleet)} machines)"))
-        bar_w = 12 if compact else 24
-        lines.append(f"  {'Machine':<16s} {'Kernel':<7s} {'0':<1s}{' ' * max(1, bar_w - 4)}{'250':>3s}  Rate")
+        if compact:
+            bar_w = 8
+            lines.append(f"  {'Machine':<12s} {'Kern':<5s} {'0':<1s}{' ' * max(1, bar_w - 4)}{'250':>3s} Rate")
+        else:
+            bar_w = 24
+            lines.append(f"  {'Machine':<16s} {'Kernel':<7s} {'0':<1s}{' ' * max(1, bar_w - 4)}{'250':>3s}  Rate")
         lines.append("─" * w)
         for rec in snap.fleet:
             pct_bar = min(100.0, (rec.bw_gbs / 250.0) * 100.0) if rec.bw_gbs is not None else 0.0
             b_str = braille_bar(pct_bar, bar_w)
             val_s = _format_fleet_val(rec)
-            lines.append(f"  {rec.short:<16s} {rec.kernel:<7s} {b_str}  {val_s}")
+            if compact:
+                lines.append(f"  {rec.short[:12]:<12s} {rec.kernel[:5]:<5s} {b_str} {val_s}")
+            else:
+                lines.append(f"  {rec.short:<16s} {rec.kernel:<7s} {b_str}  {val_s}")
         lines.append("─" * w)
-        lines.append("  *SLC marks effective rates assisted by system-level cache; DRAM marks reference bus.")
+        if compact:
+            lines.append("  *SLC=cache-assisted; DRAM=reference bus.")
+        else:
+            lines.append("  *SLC marks effective rates assisted by system-level cache; DRAM marks reference bus.")
 
     elif view_norm == "evolve":
         ev = snap.evolve
@@ -1548,7 +1569,7 @@ def render_once(
     lines.append(
         "Keys: [1-4] view  [w] wave  [j/k] move  [a] advise  [d] doctor  [r] refresh  [?] help  [q] quit"
     )
-    return "\n".join(lines)
+    return "\n".join(_clip_line(line, w) for line in lines)
 
 
 # -----------------------------------------------------------------------------

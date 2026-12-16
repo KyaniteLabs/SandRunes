@@ -319,10 +319,11 @@ async function copyText(text,btn){
   ta.remove()
  }
  if(btn){
-  const prev=btn.innerHTML
+  if(!btn.dataset.origHtml)btn.dataset.origHtml=btn.innerHTML
+  if(btn._copyTimer)clearTimeout(btn._copyTimer)
   btn.classList.add('copied')
   btn.innerHTML=icon('check',14)+'<span>'+(ok?'Copied':'Copy failed')+'</span>'
-  setTimeout(()=>{btn.classList.remove('copied');btn.innerHTML=prev},1500)
+  btn._copyTimer=setTimeout(()=>{btn.classList.remove('copied');btn.innerHTML=btn.dataset.origHtml;btn._copyTimer=null},1500)
  }
 }
 
