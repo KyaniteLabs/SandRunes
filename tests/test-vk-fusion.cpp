@@ -1598,7 +1598,11 @@ int main(int argc, char ** argv) {
                                dev_desc.find("Arc") == std::string::npos &&
                                dev_desc.find("Iris Xe") == std::string::npos &&
                                (dev_desc.find("UHD") != std::string::npos || dev_desc.find("HD Graphics") != std::string::npos);
-    const bool is_nv_turing = !agx_tuning_off &&
+    const bool int_dot_off = std::getenv("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT") != nullptr &&
+                             std::atoi(std::getenv("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT")) != 0;
+    const bool mmvq_off    = std::getenv("GGML_VK_DISABLE_MMVQ") != nullptr &&
+                             std::atoi(std::getenv("GGML_VK_DISABLE_MMVQ")) != 0;
+    const bool is_nv_turing = !agx_tuning_off && !int_dot_off && !mmvq_off &&
                               dev_desc.find("NVIDIA") != std::string::npos &&
                               (dev_desc.find("RTX 20") != std::string::npos ||
                                dev_desc.find("GTX 16") != std::string::npos ||
@@ -1610,8 +1614,11 @@ int main(int argc, char ** argv) {
     const bool m4_exp_on    = std::getenv("GGML_VK_ENABLE_M4_TUNING") != nullptr &&
                               std::atoi(std::getenv("GGML_VK_ENABLE_M4_TUNING")) != 0;
     const bool is_apple_m4  = is_apple_dev && dev_desc.find("M4") != std::string::npos;
-    const bool is_kk_env    = std::getenv("VK_DRIVER_FILES") != nullptr &&
-                              std::strstr(std::getenv("VK_DRIVER_FILES"), "kosmickrisp") != nullptr;
+    const bool is_kk_env    = dev_desc.find("KosmicKrisp") != std::string::npos ||
+                              (std::getenv("VK_DRIVER_FILES") != nullptr &&
+                               std::strstr(std::getenv("VK_DRIVER_FILES"), "kosmickrisp") != nullptr) ||
+                              (std::getenv("VK_ICD_FILENAMES") != nullptr &&
+                               std::strstr(std::getenv("VK_ICD_FILENAMES"), "kosmickrisp") != nullptr);
 #endif
 
     auto expected_fused_for = [&](bool is_qkv, ggml_type wt) -> bool {
