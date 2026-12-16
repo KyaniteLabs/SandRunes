@@ -605,6 +605,21 @@ static inline bool ggml_vk_moe_tpe_tile_disabled() {
     return disabled;
 }
 
+static inline bool ggml_vk_device_supports_wg256(const vk_device & device) {
+    return device &&
+           device->properties.limits.maxComputeWorkGroupInvocations >= 256u &&
+           device->properties.limits.maxComputeWorkGroupSize[0] >= 256u;
+}
+
+static inline bool ggml_vk_intel_gen9_moe_tiles_eligible(const vk_device & device) {
+    return device &&
+           device->vendor_id == VK_VENDOR_ID_INTEL &&
+           !device->coopmat_support &&
+           !device->integer_dot_product &&
+           !ggml_vk_moe_tpe_tile_disabled() &&
+           ggml_vk_device_supports_wg256(device);
+}
+
 static inline bool ggml_vk_f16_b_mmv_enabled() {
     static const bool enabled = std::getenv("GGML_VK_DISABLE_F16_B_MMV") == nullptr;
     return enabled;
@@ -3597,7 +3612,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             m_warptile_mmq   = { 256, 128, 64, 64, 16, 64, 1, 4, 4, 1, 32 };
             m_mmq_wg_denoms  = { 128, 64, 1 };
             m_align          = 32;
-            if (!ggml_vk_moe_tpe_tile_disabled()) {
+            if (ggml_vk_intel_gen9_moe_tiles_eligible(device)) {
                 // Expert-aware Gen9 MoE hierarchy: 8xSIMD16 128x16 (s), 8xSIMD16 128x32 (m), 8xSIMD32 128x64 (l)
                 s_warptile_id     = { 128, 128, 16, 32, 16, 16, 1, 4, 2, 1, 16 };
                 s_warptile_mmqid  = { 128, 128, 16, 32, 16, 16, 1, 4, 2, 1, 16 };
@@ -3649,14 +3664,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
 
             // Disable mul_mat_id if not enough shared memory is available
-            if (!ggml_vk_matmul_shmem_support(device, s_warptile_mmqid, true, t)) {
+            if (!ggml_vk_matmul_shmem_support(device, s_warptile_mmqid, true, t) ||
+                !ggml_vk_matmul_shmem_support(device, s_warptile_id, true, t)) {
                 device->mul_mat_id_s[i] = false;
                 device->mul_mat_id_m[i] = false;
                 device->mul_mat_id_l[i] = false;
-            } else if (!ggml_vk_matmul_shmem_support(device, m_warptile_mmqid, true, t)) {
+            } else if (!ggml_vk_matmul_shmem_support(device, m_warptile_mmqid, true, t) ||
+                       !ggml_vk_matmul_shmem_support(device, m_warptile_id, true, t)) {
                 device->mul_mat_id_m[i] = false;
                 device->mul_mat_id_l[i] = false;
-            } else if (!ggml_vk_matmul_shmem_support(device, l_warptile_mmqid, true, t)) {
+            } else if (!ggml_vk_matmul_shmem_support(device, l_warptile_mmqid, true, t) ||
+                       !ggml_vk_matmul_shmem_support(device, l_warptile_id, true, t)) {
                 device->mul_mat_id_l[i] = false;
             }
 
@@ -4608,6 +4626,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             std::vector<vk_tile_config> tc_mmq_id_nv;
             if (!ggml_vk_moe_tpe_tile_disabled() &&
                 ggml_vk_agx_bk64_safe(type) &&
+                ggml_vk_device_supports_wg256(device) &&
                 device->vendor_id == VK_VENDOR_ID_NVIDIA &&
                 device->architecture != vk_device_architecture::NVIDIA_PRE_TURING &&
                 device->coopmat_m == 16u && device->coopmat_n == 16u && device->coopmat_k == 16u &&
@@ -4968,11 +4987,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         };
 #endif
 
-        const bool intel_gen9_moe_tiles =
-            device->vendor_id == VK_VENDOR_ID_INTEL &&
-            !device->coopmat_support &&
-            !device->integer_dot_product &&
-            !ggml_vk_moe_tpe_tile_disabled();
+        const bool intel_gen9_moe_tiles = ggml_vk_intel_gen9_moe_tiles_eligible(device);
         std::vector<vk_tile_config> tc_id = intel_gen9_moe_tiles
             ? std::vector<vk_tile_config>{{s_warptile_id, s_mmqid_wg_denoms, 32u}, {m_warptile_id, m_mmqid_wg_denoms, 32u}, {l_warptile_id, l_mmqid_wg_denoms, 32u}}
             : std::vector<vk_tile_config>{{s_warptile_id, s_wg_denoms, s_align}, {m_warptile_id, m_wg_denoms, m_align}, {l_warptile_id, l_wg_denoms, l_align}};
@@ -5100,13 +5115,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 }
 #endif
             } else {
-                sg_create({GGML_TYPE_F32, GGML_TYPE_F32, true, false}, tc_mm, "matmul_id_f32_f32", SPV_DOT2(matmul_id_f32_f32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-                sg_create({GGML_TYPE_F16, GGML_TYPE_F16, true, true},  tc_mm, "matmul_id_f16_f16acc",     SPV_DOT2_F16ACC(matmul_id_f16),     sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-                sg_create({GGML_TYPE_F16, GGML_TYPE_F16, true, false}, tc_mm, "matmul_id_f16",            SPV_DOT2(matmul_id_f16),            sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-                sg_create({GGML_TYPE_F16, GGML_TYPE_F32, true, true},  tc_mm, "matmul_id_f16_f32_f16acc", SPV_DOT2_F16ACC(matmul_id_f16_f32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-                sg_create({GGML_TYPE_F16, GGML_TYPE_F32, true, false}, tc_mm, "matmul_id_f16_f32",        SPV_DOT2(matmul_id_f16_f32),        sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                sg_create({GGML_TYPE_F32, GGML_TYPE_F32, true, false}, tc_id, "matmul_id_f32_f32", SPV_DOT2(matmul_id_f32_f32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                sg_create({GGML_TYPE_F16, GGML_TYPE_F16, true, true},  tc_id, "matmul_id_f16_f16acc",     SPV_DOT2_F16ACC(matmul_id_f16),     sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                sg_create({GGML_TYPE_F16, GGML_TYPE_F16, true, false}, tc_id, "matmul_id_f16",            SPV_DOT2(matmul_id_f16),            sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                sg_create({GGML_TYPE_F16, GGML_TYPE_F32, true, true},  tc_id, "matmul_id_f16_f32_f16acc", SPV_DOT2_F16ACC(matmul_id_f16_f32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                sg_create({GGML_TYPE_F16, GGML_TYPE_F32, true, false}, tc_id, "matmul_id_f16_f32",        SPV_DOT2(matmul_id_f16_f32),        sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
                 // BF16 id - no dot2
-                sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_mm, "matmul_id_bf16", matmul_id_bf16_len, matmul_id_bf16_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_id, "matmul_id_bf16", matmul_id_bf16_len, matmul_id_bf16_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
                 for (const auto type : non_lut_quant_types) {
                     sg_create_quant({type, GGML_TYPE_F32, true, true},  tc_mmqid, "matmul_id_quant_f32_f16acc", SPV_DOT2_F16ACC(matmul_id_quant_f32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
                     sg_create_quant({type, GGML_TYPE_F32, true, false}, tc_mmqid, "matmul_id_quant_f32",        SPV_DOT2(matmul_id_quant_f32),        sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
@@ -5202,10 +5217,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #undef X_SG_ID_SUB_FP32
                 sg_create({GGML_TYPE_F8_E4M3, GGML_TYPE_F32, true, false}, tc_mmqid, "matmul_id_subgroup_f8_e4m3_f32", matmul_id_subgroup_f8_e4m3_f32_fp32_len, matmul_id_subgroup_f8_e4m3_f32_fp32_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
             } else {
-                sg_create({GGML_TYPE_F32, GGML_TYPE_F32, true, false}, tc_mm, "matmul_id_f32_f32", matmul_id_f32_f32_fp32_len, matmul_id_f32_f32_fp32_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-                sg_create({GGML_TYPE_F16, GGML_TYPE_F16, true, false}, tc_mm, "matmul_id_f16",     matmul_id_f16_fp32_len,     matmul_id_f16_fp32_data,     sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-                sg_create({GGML_TYPE_F16, GGML_TYPE_F32, true, false}, tc_mm, "matmul_id_f16_f32", matmul_id_f16_f32_fp32_len, matmul_id_f16_f32_fp32_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-                sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_mm, "matmul_id_bf16",  matmul_id_bf16_fp32_len,    matmul_id_bf16_fp32_data,    sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                sg_create({GGML_TYPE_F32, GGML_TYPE_F32, true, false}, tc_id, "matmul_id_f32_f32", matmul_id_f32_f32_fp32_len, matmul_id_f32_f32_fp32_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                sg_create({GGML_TYPE_F16, GGML_TYPE_F16, true, false}, tc_id, "matmul_id_f16",     matmul_id_f16_fp32_len,     matmul_id_f16_fp32_data,     sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                sg_create({GGML_TYPE_F16, GGML_TYPE_F32, true, false}, tc_id, "matmul_id_f16_f32", matmul_id_f16_f32_fp32_len, matmul_id_f16_f32_fp32_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_id, "matmul_id_bf16",  matmul_id_bf16_fp32_len,    matmul_id_bf16_fp32_data,    sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
                 for (const auto type : non_lut_quant_types) {
                     sg_create_quant({type, GGML_TYPE_F32, true, false}, tc_mmqid, "matmul_id_quant_f32", matmul_id_quant_f32_fp32_len, matmul_id_quant_f32_fp32_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
                 }
@@ -5332,9 +5347,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 if (m <= 64 || n <= 24) return 1;
                 return last;
             };
-        } else if (!ggml_vk_moe_tpe_tile_disabled() &&
-                   device->vendor_id == VK_VENDOR_ID_INTEL &&
-                   !device->coopmat_support && !device->integer_dot_product) {
+        } else if (ggml_vk_intel_gen9_moe_tiles_eligible(device)) {
             device->matmul_id_tile_selector = [](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t /*shader_core_count*/,
                                                  const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
                 if (configs.size() <= 1) return 0;
@@ -5347,6 +5360,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 if (m <= 64 || n <= 64) return 1;
                 return last;
             };
+        } else if (ggml_vk_is_apple_m4(device)) {
+            // Preserve Apple M4 (#58) 4-warp 64x16 BK=32 MoE small-tile threshold (tpe <= 32).
+            device->matmul_id_tile_selector = device->matmul_tile_selector;
         } else if (!ggml_vk_moe_tpe_tile_disabled()) {
             device->matmul_id_tile_selector = [](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t /*shader_core_count*/,
                                                  const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
@@ -8977,7 +8993,9 @@ vk_device ggml_vk_get_device(size_t idx) {
                 // We only want to use l_warptile if coopmat is available; non-coopmat Gen9
                 // enables mul_mat_id_l for its 3-tier MoE hierarchy (128x16 / 128x32 / 128x64).
                 const bool use_l_warptile = (i == GGML_TYPE_BF16) ? (device->coopmat_bf16_support && device->coopmat_support) : device->coopmat_support;
-                const bool intel_gen9_moe_l = !device->coopmat_support && !device->integer_dot_product && !ggml_vk_moe_tpe_tile_disabled();
+                const bool intel_gen9_moe_l =
+                    ggml_vk_intel_gen9_moe_tiles_eligible(device) &&
+                    ggml_vk_matmul_shmem_support(device, { 256u, 128u, 64u, 32u, 16u, 64u, 1u, 4u, 4u, 1u, 32u }, true, (ggml_type)i);
                 device->mul_mat_l[i] = use_l_warptile;
                 device->mul_mat_id_l[i] = use_l_warptile || intel_gen9_moe_l;
                 device->mul_mat_m[i] = true;

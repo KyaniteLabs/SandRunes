@@ -1727,6 +1727,7 @@ def cmd_bench(args):
         if is_apple:
             stock_env = {
                 "GGML_VK_DISABLE_AGX_TUNING": "1",
+                "GGML_VK_DISABLE_MOE_TPE_TILE": "1",
                 "GGML_VK_AGX_SMALL_M_LARGE": "0",
                 "GGML_VK_DISABLE_Q1_0_POPCNT": "1",
                 "GGML_VK_DISABLE_Q1_0_SB8": "1",
@@ -1747,6 +1748,7 @@ def cmd_bench(args):
             stock_allow_env_cm = False
         else:
             stock_env = {
+                "GGML_VK_DISABLE_MOE_TPE_TILE": "1",
                 "GGML_VK_DISABLE_Q1_0_POPCNT": "1",
                 "GGML_VK_DISABLE_Q1_0_SB8": "1",
                 "GGML_VK_DISABLE_Q8_0_SB8": "1",
