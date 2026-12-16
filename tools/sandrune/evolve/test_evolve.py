@@ -2573,7 +2573,7 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
             r2_u1_txt = r2_u1_patch_p.read_text(encoding="utf-8")
             self.assertIn("-            spec[14] = 1u;  // constantID=14: RDNA2 ROLL_SCALAR_K", r2_u1_txt)
             self.assertNotIn("+            spec[14] = 1u;", r2_u1_txt)
-            self.assertIn("-                            den_rows = 6u;", r2_u1_txt)
+            self.assertIn("-                            den_rows = 8u;", r2_u1_txt)
             self.assertIn("+                            den_rows = 4u;", r2_u1_txt)
             self.assertNotIn("                            rows = 4u;", r2_u1_txt)
             self.assertNotIn("MMVQ_ALLOW_HOIST", r2_u1_txt)
@@ -2638,8 +2638,11 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
         # must NOT emit an undeclared MMVQ_ALLOW_HOIST reference in the NUM_ROWS == 2u tail guard.
         mv_path = repo_root / "ggml" / "src" / "ggml-vulkan" / "vulkan-shaders" / "mul_mat_vecq.comp"
         cur_mv = mv_path.read_text(encoding="utf-8")
-        # Construct legacy mul_mat_vecq.comp pre-PR#40 (without MMVQ_K_UNROLL decl or branch)
+        # Construct legacy mul_mat_vecq.comp pre-PR#40 (without MMVQ_K_UNROLL or MMVQ_ALLOW_HOIST decls/branches)
         legacy_mv = cur_mv.replace("layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;\n", "", 1)
+        legacy_mv = legacy_mv.replace("layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;\n", "", 1)
+        legacy_mv = legacy_mv.replace("if (hoist_a && MMVQ_ALLOW_HOIST != 0u) {", "if (hoist_a) {")
+        legacy_mv = legacy_mv.replace("if (MMVQ_ALLOW_HOIST != 0u && NUM_ROWS == 2u) {", "if (NUM_ROWS == 2u) {")
         loop_start = legacy_mv.index("    if (MMVQ_K_UNROLL == 1u) {\n")
         loop_end = legacy_mv.index("\n    reduce_result(", loop_start)
         legacy_loop = (

@@ -1764,6 +1764,11 @@ static ParityStats verify_parity(
     return ps;
 }
 
+static bool is_implausible_gpu_timestamp(uint64_t diff, double gpu_us, double wall_us) {
+    return diff == 0 || !std::isfinite(gpu_us) || gpu_us <= 0.0 ||
+           (wall_us > 150.0 && gpu_us < 0.25 * wall_us);
+}
+
 static double time_parity_dispatch_us(
     VkApi& vk, VkDevice dev, VkQueue q, VkCommandBuffer cmd, VkFence fence,
     VkQueryPool qp, float ts_period, bool use_gpu_ts, uint64_t ts_mask,
@@ -1794,18 +1799,19 @@ static double time_parity_dispatch_us(
     VK_TRY(vk.vkQueueSubmit(q, 1, &si, fence));
     VK_TRY(vk.vkWaitForFences(dev, 1, &fence, 1, ~0ULL));
     auto t1 = std::chrono::steady_clock::now();
+    const double wall_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
 
     if (use_gpu_ts) {
         uint64_t ts[2] = {0, 0};
         VK_TRY(vk.vkGetQueryPoolResults(dev, qp, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         uint64_t diff = (ts[1] - ts[0]) & ts_mask;
-        if (diff == 0) {
-            throw std::runtime_error("GPU timestamp delta was zero");
+        double gpu_us = (double(diff) * double(ts_period)) / 1000.0;
+        if (is_implausible_gpu_timestamp(diff, gpu_us, wall_us)) {
+            throw std::runtime_error("GPU timestamp delta was zero or implausible");
         }
-        double ns = double(diff) * double(ts_period);
-        return ns / 1000.0;
+        return gpu_us;
     }
-    return std::chrono::duration<double, std::micro>(t1 - t0).count();
+    return wall_us;
 }
 
 static void record_persistent_batch_cmd(
@@ -1844,7 +1850,8 @@ static void record_persistent_batch_cmd(
 
 static double run_recorded_batch_us(
     VkApi& vk, VkDevice dev, VkQueue q, VkCommandBuffer cmd, VkFence fence,
-    VkQueryPool qp, float ts_period, bool use_gpu_ts, uint64_t ts_mask, int iters
+    VkQueryPool qp, float ts_period, bool use_gpu_ts, uint64_t ts_mask, int iters,
+    bool check_plausibility = false
 ) {
     VK_TRY(vk.vkResetFences(dev, 1, &fence));
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
@@ -1853,17 +1860,21 @@ static double run_recorded_batch_us(
     VK_TRY(vk.vkWaitForFences(dev, 1, &fence, 1, ~0ULL));
     auto t1 = std::chrono::steady_clock::now();
 
+    double wall_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+
     if (use_gpu_ts) {
         uint64_t ts[2] = {0, 0};
         VK_TRY(vk.vkGetQueryPoolResults(dev, qp, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         uint64_t diff = (ts[1] - ts[0]) & ts_mask;
-        if (diff == 0) {
-            throw std::runtime_error("GPU timestamp delta was zero");
+        double gpu_us = (double(diff) * double(ts_period)) / 1000.0;
+        bool invalid = check_plausibility
+            ? is_implausible_gpu_timestamp(diff, gpu_us, wall_us)
+            : (diff == 0 || !std::isfinite(gpu_us) || gpu_us <= 0.0);
+        if (invalid) {
+            throw std::runtime_error("GPU timestamp delta was zero or implausible");
         }
-        double ns = double(diff) * double(ts_period);
-        return (ns / 1000.0) / double(iters);
+        return gpu_us / double(iters);
     }
-    double wall_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
     return wall_us / double(iters);
 }
 
@@ -2206,6 +2217,10 @@ int main(int argc, char** argv) {
         }
         f2.pNext = next_ptr;
         vk.vkGetPhysicalDeviceFeatures2(pd, &f2);
+        // Explicitly disable robustBufferAccess (VkPhysicalDeviceFeatures::f[0]) before vkCreateDevice
+        // to match ggml-vulkan.cpp and prevent Honeykrisp software bounds-check penalties (~2.10x).
+        f2.features.f[0] = 0;
+        cm_feat.cooperativeMatrixRobustBufferAccess = 0;
 
         uint32_t qf_count = 0;
         vk.vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, nullptr);
@@ -2408,7 +2423,7 @@ int main(int argc, char** argv) {
             try {
                 time_parity_dispatch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, true, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2]);
             } catch (const std::runtime_error& e) {
-                if (std::string(e.what()).find("timestamp delta was zero") != std::string::npos) {
+                if (std::string(e.what()).find("GPU timestamp") != std::string::npos) {
                     use_gpu_ts = false;
                 } else {
                     throw;
@@ -2440,6 +2455,18 @@ int main(int argc, char** argv) {
         if (mode == "eval") {
             int effective_iters = iters;
             record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters);
+            if (use_gpu_ts) {
+                try {
+                    run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, true, ts_mask, effective_iters, true);
+                } catch (const std::runtime_error& e) {
+                    if (std::string(e.what()).find("GPU timestamp") != std::string::npos) {
+                        use_gpu_ts = false;
+                        record_persistent_batch_cmd(vk, cmd_a, qp, false, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters);
+                    } else {
+                        throw;
+                    }
+                }
+            }
             int scaled = scale_effective_iters(cmd_a, effective_iters);
             if (scaled != effective_iters) {
                 effective_iters = scaled;
@@ -2486,7 +2513,19 @@ int main(int argc, char** argv) {
             auto wgs_b = calc_wgs(spec_b);
 
             poison_device_buf(vk, dev, q, cmd, fence, buf_d.data, d_bytes);
-            time_parity_dispatch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2]);
+            if (use_gpu_ts) {
+                try {
+                    time_parity_dispatch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, true, ts_mask, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2]);
+                } catch (const std::runtime_error& e) {
+                    if (std::string(e.what()).find("GPU timestamp") != std::string::npos) {
+                        use_gpu_ts = false;
+                    } else {
+                        throw;
+                    }
+                }
+            } else {
+                time_parity_dispatch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, false, ts_mask, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2]);
+            }
             std::vector<float> out_b(size_t(M) * N, 0.0f);
             download_device_buf(vk, dev, q, cmd, fence, mp, vt, buf_d.data, out_b.data(), d_bytes);
             ParityStats par_b = verify_parity(quant_type, a_host, b_f64, out_b, M, N, K);
@@ -2510,6 +2549,19 @@ int main(int argc, char** argv) {
             int effective_iters = iters;
             record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters);
             record_persistent_batch_cmd(vk, cmd_b, qp, use_gpu_ts, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], effective_iters);
+            if (use_gpu_ts) {
+                try {
+                    run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, true, ts_mask, effective_iters, true);
+                } catch (const std::runtime_error& e) {
+                    if (std::string(e.what()).find("GPU timestamp") != std::string::npos) {
+                        use_gpu_ts = false;
+                        record_persistent_batch_cmd(vk, cmd_a, qp, false, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters);
+                        record_persistent_batch_cmd(vk, cmd_b, qp, false, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], effective_iters);
+                    } else {
+                        throw;
+                    }
+                }
+            }
             int scaled = scale_effective_iters(cmd_a, effective_iters);
             if (scaled != effective_iters) {
                 effective_iters = scaled;

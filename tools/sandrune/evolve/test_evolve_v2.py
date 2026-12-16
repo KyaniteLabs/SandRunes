@@ -39,6 +39,7 @@ from tools.sandrune.evolve.flywheel import (
     classify_roof_attainment,
     diagnose_ceiling_gap,
     estimate_workload_bytes_and_flops,
+    generate_flywheel_candidates,
     raw_probe_from_device_profile,
     run_flywheel_loop,
 )
@@ -1520,6 +1521,141 @@ class TestGLM54AdversarialAuditRegressions(unittest.TestCase):
         m4_mvk = synthesize_device_profile(replace(get_reference_probe("apple_m4_kk"), driver_name="MoltenVK"))
         self.assertEqual(m4_mvk.name, "unseen_apple_m4_moltenvk")
         self.assertEqual(canonical_export_device_name(m4_mvk), "unseen_apple_m4_moltenvk")
+
+
+class TestEvolveV21DogfoodRegressions(unittest.TestCase):
+    """Regressions for SandRunes-Evolve v2.1 live 6-machine dogfooding fixes (BUG-1..5 & P2-3)."""
+
+    def test_bug1_bug2_vk_runner_robust_buffer_and_hk_timestamp_fallback(self) -> None:
+        runner_path = Path(__file__).resolve().parent / "vk_runner.cpp"
+        src = runner_path.read_text(encoding="utf-8")
+        # BUG-2: explicitly clear robustBufferAccess (f2.features.f[0] = 0) before vkCreateDevice
+        idx_get = src.index("vk.vkGetPhysicalDeviceFeatures2(pd, &f2);")
+        idx_create = src.index("vk.vkCreateDevice(pd, &dci")
+        between = src[idx_get:idx_create]
+        self.assertIn("f2.features.f[0] = 0;", between)
+        # BUG-1: Honeykrisp bogus-timestamp fallback matching vk_roof_probe.cpp
+        self.assertIn("is_implausible_gpu_timestamp", src)
+        self.assertIn("wall_us > 150.0 && gpu_us < 0.25 * wall_us", src)
+        self.assertIn('"host_wall_clock"', src)
+        # Syntax-verify with strict C++17 warnings-as-errors
+        gxx = shutil.which("g++")
+        if gxx:
+            res = subprocess.run(
+                [gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-fsyntax-only", str(runner_path)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"vk_runner.cpp compile check failed: {res.stderr}")
+
+    def test_bug3_glsl_emitter_mmv_fp_f16_b_compile_and_semantics(self) -> None:
+        agx = get_device_profile("apple_agx_m1")
+        agx_f16b = replace(agx, prefer_f16_b=True)
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            for qt in ("q4_K", "q4_0", "q8_0", "q6_K"):
+                base = baseline_genome(agx, "mul_mat_vec_fp", qt, 4096, 1, 14336)
+                # Default remains f32 when neither genome.extra["b_type"] nor profile.prefer_f16_b is set
+                self.assertEqual(mul_mm_b_type(base, agx), "f32")
+                _, defs_f32, _, _ = emit_glsl_source(base, agx)
+                self.assertIn("B_TYPE=float", defs_f32)
+                self.assertNotIn("FLOAT16=1", defs_f32)
+
+                # Explicit genome.extra["b_type"] == "f16"
+                g_f16 = replace(base, extra={"b_type": "f16"})
+                self.assertEqual(mul_mm_b_type(g_f16, agx), "f16")
+                _, defs_f16, _, _ = emit_glsl_source(g_f16, agx)
+                self.assertIn("FLOAT16=1", defs_f16)
+                self.assertIn("B_TYPE=float16_t", defs_f16)
+                self.assertIn("B_TYPEV2=f16vec2", defs_f16)
+                self.assertIn("B_TYPEV4=f16vec4", defs_f16)
+
+                # profile.prefer_f16_b == True also selects f16 cleanly
+                self.assertEqual(mul_mm_b_type(base, agx_f16b), "f16")
+                _, defs_prof_f16, _, _ = emit_glsl_source(base, agx_f16b)
+                self.assertEqual(defs_prof_f16, defs_f16)
+
+                # Distinct executable signatures between f32-B and f16-B
+                self.assertNotEqual(
+                    executable_signature(base, agx),
+                    executable_signature(g_f16, agx),
+                )
+
+                # Compile via glslc + spirv-val + validate_matmul_spirv_semantics
+                em = emit_and_compile(g_f16, profile=agx, out_dir=td_p)
+                self.assertTrue(em.spirv_valid, f"F16-B {qt} compile/val failed: {em.validation_msg}")
+                sem_ok, sem_reasons = validate_matmul_spirv_semantics(
+                    em.spv_path.read_bytes(), op="mul_mat_vec_fp"
+                )
+                self.assertTrue(sem_ok, f"F16-B {qt} SPIR-V semantics failed: {sem_reasons}")
+
+    def test_bug4_agx_cm1_lut_quants_clamped_bk32(self) -> None:
+        agx = get_device_profile("apple_agx_m1")
+        lut_quants = ("iq4_xs", "iq4_nl", "mxfp4")
+        for qt in lut_quants:
+            g_big = baseline_genome(agx, "mul_mm_cm1", qt, 4096, 512, 14336)
+            g_med = baseline_genome(agx, "mul_mm_cm1", qt, 4096, 64, 4096)
+            self.assertEqual(g_big.bk, 32, f"Expected bk=32 for AGX {qt} large tile")
+            self.assertEqual(g_med.bk, 32, f"Expected bk=32 for AGX {qt} medium tile")
+        # Non-LUT K-quants and dense quants retain BK=64 on AGX (matching ggml_vk_agx_bk64_safe)
+        for qt in ("q2_K", "q3_K", "q4_K", "q8_0", "q4_0", "f16"):
+            self.assertEqual(baseline_genome(agx, "mul_mm_cm1", qt, 4096, 512, 14336).bk, 64)
+        # Verify AGX iq4_xs baseline compiles & passes SPIR-V semantics
+        with tempfile.TemporaryDirectory() as td:
+            g_iq4xs = baseline_genome(agx, "mul_mm_cm1", "iq4_xs", 4096, 512, 14336)
+            em = emit_and_compile(g_iq4xs, profile=agx, out_dir=Path(td))
+            self.assertTrue(em.spirv_valid, f"AGX iq4_xs baseline failed: {em.validation_msg}")
+            sem_ok, sem_reasons = validate_matmul_spirv_semantics(em.spv_path.read_bytes(), op="mul_mm_cm1")
+            self.assertTrue(sem_ok, f"AGX iq4_xs semantics failed: {sem_reasons}")
+
+    def test_p2_3_apple_canonical_export_name_idempotent_across_drivers(self) -> None:
+        base_probe = get_reference_probe("apple_m4_kk")
+        for drv in ("", "Apple", "MoltenVK", "KosmicKrisp", "Honeykrisp"):
+            prof = synthesize_device_profile(replace(base_probe, driver_name=drv))
+            first = canonical_export_device_name(prof)
+            second = canonical_export_device_name(replace(prof, name=first))
+            third = canonical_export_device_name(replace(prof, name=second))
+            self.assertEqual(first, second, f"Double suffix for driver={drv!r}: {first!r} -> {second!r}")
+            self.assertEqual(second, third)
+            self.assertFalse(first.endswith("_apple_apple"), f"Doubled _apple suffix: {first!r}")
+
+    def test_flywheel_exploration_quota_and_no_early_exhaustion_mmv_fp(self) -> None:
+        agx = get_device_profile("apple_agx_m1")
+        for qt in ("f16", "q4_K"):
+            seen: set[str] = set()
+            seen_exec: set[str] = set()
+            total_cands = []
+            for gen in range(4):
+                cands = generate_flywheel_candidates(
+                    agx, "mul_mat_vec_fp", qt, 4096, 1, 14336,
+                    generation=gen, elites=[], seen_signatures=seen,
+                    budget=6, seed=20261216, seen_exec_signatures=seen_exec,
+                )
+                self.assertEqual(len(cands), 6, f"mul_mat_vec_fp {qt} exhausted early at gen {gen}: got {len(cands)}")
+                total_cands.extend(cands)
+            self.assertEqual(len(total_cands), 24)
+            # Must explore diverse (block_size, num_rows, reduction) triples rather than getting stuck in 1-hop neighborhood
+            combos = {(c.genome.block_size, c.genome.num_rows, c.genome.reduction, c.genome.use_hoist) for c in total_cands}
+            self.assertGreaterEqual(len(combos), 20, f"Low diversity for mul_mat_vec_fp {qt}: {len(combos)}")
+            self.assertTrue(any("Exploratory immigrant" in c.rationale for c in total_cands))
+
+        # NVIDIA Turing mul_mm_cm1 & mul_mat_vecq include >=25% exploratory immigrants alongside structured mutations
+        tur = get_device_profile("nvidia_turing")
+        for op_name, qt, shape in (
+            ("mul_mm_cm1", "q4_K", (4096, 64, 4096)),
+            ("mul_mat_vecq", "q5_K", (4096, 1, 14336)),
+        ):
+            seen_t: set[str] = set()
+            seen_exec_t: set[str] = set()
+            cands_t = generate_flywheel_candidates(
+                tur, op_name, qt, shape[0], shape[1], shape[2],
+                generation=1, elites=[], seen_signatures=seen_t,
+                budget=8, seed=20261216, seen_exec_signatures=seen_exec_t,
+            )
+            self.assertEqual(len(cands_t), 8)
+            n_imm = sum(1 for c in cands_t if "Exploratory immigrant" in c.rationale)
+            self.assertGreaterEqual(n_imm, 2, f"Expected >=25% exploratory immigrants for {op_name}/{qt}, got {n_imm}/8")
 
 
 if __name__ == "__main__":

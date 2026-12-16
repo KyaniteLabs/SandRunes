@@ -5090,7 +5090,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             for (const auto type : non_lut_quant_types) {
                 const std::vector<vk_tile_config> * tc_q = &tc_mmq;
                 std::vector<vk_tile_config> tc_mmq_rdna2;
-                if ((type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0) &&
+                if (type == GGML_TYPE_Q4_K &&
                     !ggml_vk_agx_tuning_disabled() &&
                     device->vendor_id == VK_VENDOR_ID_AMD &&
                     device->architecture == vk_device_architecture::AMD_RDNA2 &&
@@ -5099,8 +5099,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     if (ggml_vk_matmul_shmem_support(device, wt_rdna2_m, false, type)) {
                         tc_mmq_rdna2 = tc_mmq;
                         // Evolved by Sandrune-Evolve on Steam Deck RDNA2 (Q4_K ABBA +15.37% with ROLL_SCALAR_K,
-                        // Q8_0 ABBA +3.44%, max_diff=0.0): 8-wave 128x64 BK=64 WM=32 WN=32 TM=4 TN=4.
+                        // max_diff=0.0): 8-wave 128x64 BK=64 WM=32 WN=32 TM=4 TN=4.
                         tc_mmq_rdna2[1] = { wt_rdna2_m, { 128u, 64u, 1u }, 64u };
+                        tc_q = &tc_mmq_rdna2;
+                    }
+                } else if (type == GGML_TYPE_Q8_0 &&
+                           !ggml_vk_agx_tuning_disabled() &&
+                           device->vendor_id == VK_VENDOR_ID_AMD &&
+                           device->architecture == vk_device_architecture::AMD_RDNA2 &&
+                           !device->coopmat_support) {
+                    const std::vector<uint32_t> wt_rdna2_m = { 128u, 128u, 64u, 32u, 64u, 32u, 2u, 2u, 1u, 1u, 32u };
+                    if (ggml_vk_matmul_shmem_support(device, wt_rdna2_m, false, type)) {
+                        tc_mmq_rdna2 = tc_mmq;
+                        // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +21.32%, 1,747.8 GFLOPS, 128 VGPRs, 0 spills):
+                        // 4-wave 128x64 BK=32 WM=64 WN=32 WMITER=2 TM=2 TN=1.
+                        tc_mmq_rdna2[1] = { wt_rdna2_m, { 128u, 64u, 1u }, 32u };
                         tc_q = &tc_mmq_rdna2;
                     }
                 }
@@ -5760,8 +5773,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                       device->architecture == vk_device_architecture::AMD_RDNA2 &&
                                       w == DMMV_WG_SIZE_LARGE && i == 0 && use_subgroups &&
                                       device->properties.limits.maxComputeWorkGroupInvocations >= 256u;
-            const bool hk_f16_n1 = (is_hk_sg && use_f16_b_mmv && i == 0) ||
-                                   (is_mvk_sg && is_apple_m4 && device->fp16 && i == 0);
+            const bool hk_f16_n1 = is_hk_sg && i == 0;
+            const bool mvk_m4_f16_n1 = is_mvk_sg && is_apple_m4 && device->fp16 && i == 0;
             const bool intel_gen9_f16_n1 = is_intel_gen9_lg && i == 0;
             if (rdna2_f16_n1) {
                 // Dedicated compile-time F16_VEC8 (128-bit uvec4) hybrid shader; leaves default F16 SPIR-V modules byte-identical.
@@ -5772,7 +5785,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                         {4u, 1, 1}, {256u, 4u, i + 1}, 1, false, use_subgroups,
                                         rdna2_f16_sg64_ok ? 64u : 32u);
             } else if (hk_f16_n1) {
-                // Native FP32-B 2-row software-pipelined 128-bit uvec4 F16_VEC8 hybrid shader on Mesa Honeykrisp (zero F32->F16 precision loss).
+                // Evolved by Sandrune-Evolve on Apple M1 Pro Honeykrisp (ABBA +6.52% vs pipe_agx:
+                // 153.75 -> 163.77 GB/s, 96.6% copy roof, 47 vs 103 GPRs, 0 spills, max_diff=8.01e-5):
+                // Native FP32-B non-F16_VEC8 shader: 64t (2 subgroups x 32) subgroup_no_shmem, nr=2 (4 rows/WG).
+                ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F16 ][i],
+                                        "mul_mat_vec_f16_f32_f32",
+                                        arr_dmmv_f16_f32_f32_len[SHADER_REDUCTION_MODE_SUBGROUP],
+                                        arr_dmmv_f16_f32_f32_data[SHADER_REDUCTION_MODE_SUBGROUP],
+                                        "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants),
+                                        {4u, 1, 1}, {64u, 2u, i + 1}, 1, false, use_subgroups, force_subgroup_size);
+            } else if (mvk_m4_f16_n1) {
+                // Native FP32-B 2-row software-pipelined 128-bit uvec4 F16_VEC8 hybrid shader on Apple M4 MoltenVK.
                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F16 ][i],
                                         "mul_mat_vec_f16_f32_f32_pipe_agx",
                                         mul_mat_vec_f16_f32_f32_pipe_agx_subgroup_len, mul_mat_vec_f16_f32_f32_pipe_agx_subgroup_data,
@@ -6173,13 +6196,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         // IQ4_XS: 256t w32 hybrid r=6 u=1 (80.87 GB/s, ABBA +8.22%); Q8_0: 256t w32 hybrid r=4 u=1 (80.78 GB/s);
                         // Q4_0/IQ4_NL: 256t w32 hybrid r=6 u=1 (82.47/80.92 GB/s); Q6_K: 256t w64 hybrid r=4 u=1 (80.70 GB/s).
                         if (shader.type == GGML_TYPE_Q4_K) {
-                            den_rows = 6u;
+                            // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +8.81%, 82.64-83.1 GB/s, 0 spills):
+                            den_rows = 8u;
                             req_sg_int = 32u;
-                            mmvq_spec = { 128u, 6u, i + 1, 1u };
+                            mmvq_spec = { 128u, 8u, i + 1, 4u };
                         } else if (shader.type == GGML_TYPE_Q5_K) {
-                            den_rows = 4u;
+                            // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +2.82%, 83.25 GB/s, 98.1% roof, 128 VGPRs, 0 spills):
+                            den_rows = 8u;
                             req_sg_int = 32u;
-                            mmvq_spec = { 256u, 4u, i + 1, 1u };
+                            mmvq_spec = { 128u, 8u, i + 1, 2u };
                         } else if (shader.type == GGML_TYPE_IQ4_XS) {
                             den_rows = 6u;
                             req_sg_int = 32u;
@@ -6189,9 +6214,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             req_sg_int = rdna2_sg64_ok ? 64u : 32u;
                             mmvq_spec = { 256u, 4u, i + 1, 1u };
                         } else if (shader.type == GGML_TYPE_Q8_0) {
-                            den_rows = 4u;
+                            // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +4.30%, 83.44 GB/s, 98.3% roof, 64 VGPRs, 0 spills):
+                            den_rows = 1u;
                             req_sg_int = 32u;
-                            mmvq_spec = { 256u, 4u, i + 1, 1u };
+                            mmvq_spec = { 128u, 1u, i + 1, 1u };
                         } else if (shader.type == GGML_TYPE_Q4_0 || shader.type == GGML_TYPE_IQ4_NL) {
                             den_rows = 6u;
                             req_sg_int = 32u;
@@ -6253,6 +6279,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             req_sg_int = 32u;
                             mmvq_spec = { 64u, 4u, i + 1, 1u };
                         }
+                    }
+                    if (nv_turing_plus_dmmv && device->architecture == vk_device_architecture::NVIDIA_TURING &&
+                        w == DMMV_WG_SIZE_LARGE && i == 0 && shader.type == GGML_TYPE_Q4_K) {
+                        // Evolved by Sandrune-Evolve on RTX 2060 (ABBA +7.04%, 251.03 GB/s, 101.51% roof, 62 regs, 0 spills):
+                        // 128t hybrid reduction, rows=4, MMVQ_K_UNROLL=1, MMVQ_ALLOW_HOIST=0.
+                        mmvq_spec.push_back(1u);
+                        mmvq_spec.push_back(0u);
                     }
                     ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],
                                             shader.name, shader.spv_size, shader.spv_data, "main", mul_mat_vec_num_bindings,

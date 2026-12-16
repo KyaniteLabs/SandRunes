@@ -12,6 +12,7 @@
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;
+layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;
 
 #if defined(DATA_A_Q2_0) || defined(DATA_A_QUANT_K) || (defined(DATA_A_Q8_0) && defined(Q8_0_SB8))
 #define K_PER_ITER 16
@@ -54,7 +55,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
     const bool hoist_a = true;
 #endif
     a_tile a_tiles[NUM_ROWS];
-    if (hoist_a) {
+    if (hoist_a && MMVQ_ALLOW_HOIST != 0u) {
         uint ibi = first_row*p.ncols;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
             const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;
@@ -106,7 +107,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 #endif
 
 #if MMVQ_USE_HOIST
-        if (hoist_a) {
+        if (hoist_a && MMVQ_ALLOW_HOIST != 0u) {
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
                 temp[j][n] += dot_a_tile(a_tiles[n]);
             }
@@ -213,7 +214,7 @@ void main() {
         }
 #if MMVQ_USE_HOIST
         // Pass the known tail size to allow unrolling.
-        if (NUM_ROWS == 2u) {
+        if (MMVQ_ALLOW_HOIST != 0u && NUM_ROWS == 2u) {
             compute_outputs(first_row, 1u);
             return;
         }

@@ -2099,6 +2099,35 @@ class TestRemediationPass3Regressions(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     BootstrapIslandEvolutionDB.from_dict(mut_lrs)
 
+    def test_avx512_probe_roundtrip_seal_and_verify(self) -> None:
+        """BUG-5 regression: AVX-512 CPU probes must seal & verify without downgrading avx512->avx2."""
+        from dataclasses import replace
+        from tools.sandrune.evolve.bootstrap import _canonical_sha256
+
+        base_probe = get_reference_probe("adreno830")
+        avx512_probe = replace(
+            base_probe,
+            device_name="Intel Xeon AVX-512 Test Host",
+            cpu_arch="x86_64",
+            cpu_isa="avx512",
+            cpu_cores=16,
+        )
+        sealed = seal_runtime_profile(avx512_probe)
+        gpu_prof, cpu_prof, probe_rt, arb = verify_sealed_profile(sealed)
+        self.assertEqual(probe_rt.cpu_isa, "avx512")
+        self.assertEqual(cpu_prof.name, "cpu_avx2")
+        self.assertIn("CPU AVX512", cpu_prof.notes)
+        self.assertEqual(arb["cpu_island"], "cpu_avx2")
+        self.assertEqual(gpu_prof.vendor, "qualcomm")
+
+        # Tampering CPU notes from AVX512 -> AVX2 must still fail closed even if SHA is recomputed
+        tampered = copy.deepcopy(sealed)
+        tampered["cpu_fallback_profile"]["notes"] = tampered["cpu_fallback_profile"]["notes"].replace("AVX512", "AVX2")
+        body = {k: v for k, v in tampered.items() if k != "profile_sha256"}
+        tampered["profile_sha256"] = _canonical_sha256(body)
+        with self.assertRaises(ValueError):
+            verify_sealed_profile(tampered)
+
 
 if __name__ == "__main__":
     unittest.main()

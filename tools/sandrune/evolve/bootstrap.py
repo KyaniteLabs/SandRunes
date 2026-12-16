@@ -1170,7 +1170,7 @@ def profile_from_dict(data: Mapping[str, Any]) -> DeviceProfile:
     """Strictly deserialize DeviceProfile rejecting coerced types, bool strings, and NaN/Inf."""
     obj = _strict_dict(data, "DeviceProfile")
     expected_keys = {f for f in DeviceProfile.__dataclass_fields__}
-    optional_keys = {"driver_backend"}
+    optional_keys = {"driver_backend", "prefer_f16_b"}
     required_keys = expected_keys - optional_keys
     missing = sorted(required_keys - set(obj.keys()))
     extra = sorted(set(obj.keys()) - expected_keys)
@@ -1181,6 +1181,9 @@ def profile_from_dict(data: Mapping[str, Any]) -> DeviceProfile:
     drv_backend = ""
     if "driver_backend" in obj:
         drv_backend = _strict_str(obj["driver_backend"], "profile.driver_backend", allow_empty=True)
+    prefer_f16_b = False
+    if "prefer_f16_b" in obj:
+        prefer_f16_b = _strict_bool(obj["prefer_f16_b"], "profile.prefer_f16_b")
 
     prof = DeviceProfile(
         name=_strict_str(obj["name"], "profile.name"),
@@ -1216,6 +1219,7 @@ def profile_from_dict(data: Mapping[str, Any]) -> DeviceProfile:
         vram_guard_mib=_strict_float(obj["vram_guard_mib"], "profile.vram_guard_mib"),
         notes=_strict_str(obj["notes"], "profile.notes", allow_empty=True),
         driver_backend=drv_backend,
+        prefer_f16_b=prefer_f16_b,
     )
     validate_device_profile_bounds(prof)
     return register_bootstrapped_profile(prof)
@@ -1345,6 +1349,8 @@ def verify_sealed_profile(payload: Any) -> Tuple[DeviceProfile, DeviceProfile, R
     derived_cpu_arch = cpu_arch_map.get(cpu_profile.name)
     if derived_cpu_arch is None:
         raise ValueError(f"Unsupported cpu_fallback_profile name: {cpu_profile.name!r}")
+    if cpu_profile.name == "cpu_avx2" and probe.cpu_isa == "avx512":
+        derived_cpu_arch = "avx512"
 
     expected_gpu = synthesize_device_profile(probe)
     if gpu_profile != expected_gpu:

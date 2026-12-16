@@ -43,6 +43,7 @@ class DeviceProfile:
     vram_guard_mib: float = 0.0
     notes: str = ""
     driver_backend: str = ""
+    prefer_f16_b: bool = False
 
     def identity_tuple(self) -> tuple[str, str, str]:
         """Return explicit canonical (vendor, arch, driver_backend) identity."""

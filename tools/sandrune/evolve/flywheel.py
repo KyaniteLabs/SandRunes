@@ -817,10 +817,17 @@ def canonical_export_device_name(profile: DeviceProfile) -> str:
                 eff_backend = "honeykrisp"
         if eff_backend:
             base_name = profile.name
-            for stale_sfx in ("_moltenvk", "_kosmickrisp", "_honeykrisp", "_metal"):
-                if base_name.lower().endswith(stale_sfx):
-                    base_name = base_name[: -len(stale_sfx)]
-            return f"{base_name}_{eff_backend}"
+            stale_suffixes = ("_moltenvk", "_kosmickrisp", "_honeykrisp", "_metal", f"_{eff_backend}")
+            stripped = True
+            while stripped:
+                stripped = False
+                for stale_sfx in stale_suffixes:
+                    if base_name.lower().endswith(stale_sfx):
+                        base_name = base_name[: -len(stale_sfx)]
+                        stripped = True
+            if not base_name.lower().endswith(f"_{eff_backend}"):
+                return f"{base_name}_{eff_backend}"
+            return base_name
         return profile.name
     if profile.is_nvidia:
         # Only canonicalize verified Turing targets to nvidia_turing; Ampere/Orin/Ada/Pascal stay distinct!
@@ -1422,6 +1429,11 @@ def _glsl_mutation_expected(cand: KernelGenome, base: KernelGenome) -> bool:
             if not (base.reduction == "subgroup_no_shmem" and base.block_size > base.warp_size):
                 return True
         return any(getattr(cand, fld) != getattr(base, fld) for fld in _GLSL_MUTATING_VEC_FIELDS)
+    if cand.op == "mul_mat_vec_fp":
+        if (cand.extra or {}).get("b_type") != (base.extra or {}).get("b_type"):
+            return True
+        if cand.quant_type.lower() == "f16" and cand.use_hoist != base.use_hoist:
+            return True
     return cand.reduction != base.reduction
 
 
@@ -2010,6 +2022,25 @@ def generate_flywheel_candidates(
                 actual_op,
             ))
 
+    # Diverse global exploratory immigrants (sample_random_genome) prevent premature exhaustion on
+    # compact op spaces (e.g. mul_mat_vec_fp) and under-exploration vs equal-budget random_control.
+    immigrant_pool: List[Tuple[str, KernelGenome, Tuple[Tuple[str, str], ...], Optional[str], str, str]] = []
+    immigrant_attempts = max(budget * 8, 32)
+    base_extra = dict(base_g.extra) if base_g.extra else {}
+    for _ in range(immigrant_attempts):
+        g_rnd = sample_random_genome(rng, profile, op, quant_type, m=m, n=n, k=k)
+        if base_extra and not g_rnd.extra:
+            g_rnd = replace(g_rnd, extra=dict(base_extra))
+        imm_op = rng.choice(allowed_ops)
+        immigrant_pool.append((
+            "glsl_variant",
+            g_rnd,
+            (),
+            None,
+            f"Exploratory immigrant ({op})",
+            imm_op,
+        ))
+
     base_sig = hashlib.sha256(
         canonical_json_dumps({"genome": base_g.canonical_dict(), "env": []}).encode("utf-8")
     ).hexdigest()[:16]
@@ -2017,77 +2048,111 @@ def generate_flywheel_candidates(
 
     # Deduplicate by BOTH canonical genome signature and executable_signature (neutral mutations cost 0 HW evals!)
     pool_cap = budget * 3
-    scored_pool: List[Tuple[int, float, int, str, str, FlywheelCandidate]] = []
+    scored_structured: List[Tuple[int, float, int, str, str, FlywheelCandidate]] = []
+    scored_immigrants: List[Tuple[int, float, int, str, str, FlywheelCandidate]] = []
     local_exec_seen: set[str] = set()
-    for order_idx, (axis, g, env_ov, parent_id, rationale, op_cat) in enumerate(raw_pool):
-        if len(scored_pool) >= pool_cap:
-            break
-        if is_falsified_on_device(g, profile) is not None:
-            continue
-        if op == "mul_mm_scalar" and (g.bm // max(1, g.wm)) * (g.bn // max(1, g.wn)) != (g.block_size // max(1, g.warp_size)):
-            continue
-        if op == "mul_mm_scalar" and not _valid_scalar_warp_tiles(g.bm, g.bn, g.block_size, g.warp_size) and g.genome_id() != base_g.genome_id():
-            continue
-        sig_payload = canonical_json_dumps(
-            {"genome": g.canonical_dict(), "env": [list(pair) for pair in sorted(env_ov)]}
-        )
-        sig = hashlib.sha256(sig_payload.encode("utf-8")).hexdigest()[:16]
-        if sig == base_sig and not env_ov:
-            continue
-        if sig in seen_signatures:
-            continue
-        esig = _safe_exec_sig(g, tuple(sorted(env_ov)))
-        if esig == base_exec_sig and not env_ov:
-            if neutral_dedup_counter is not None:
-                neutral_dedup_counter[0] += 1
-            continue
-        if esig in exec_seen or esig in local_exec_seen:
-            if neutral_dedup_counter is not None:
-                neutral_dedup_counter[0] += 1
-            continue
-        local_exec_seen.add(esig)
 
-        # Prefilter + UCB surrogate acquisition score when surrogate is fitted (or static score otherwise)
-        is_gen0_seed = 1 if (generation == 0 and op_cat == "seed") else 0
-        acq_score = 0.0
-        if surrogate is not None and surrogate.is_fitted:
-            try:
-                feats = SpirvStaticFeatureExtractor.extract_vector(spv_bytes=None, genome=g)
-                pred = surrogate.predict(feats)
-                if pred is not None and math.isfinite(pred):
-                    ucb_bonus = (
-                        0.5 * math.sqrt(max(0.0, surrogate.cv_mse) / max(1.0, float(surrogate.observation_count)))
-                        if surrogate.cv_mse is not None
-                        else 0.0
-                    )
-                    acq_score = pred + ucb_bonus
-            except ValueError:
-                acq_score = 0.0
-        elif surrogate is not None:
-            pf = static_prefilter(g, profile, m=m, n=n, k=k, compile_spirv=False, require_zero_spills=False)
-            acq_score = pf.static_score if pf.passed else -1e9
+    def _collect_pool(
+        src_pool: Sequence[Tuple[str, KernelGenome, Tuple[Tuple[str, str], ...], Optional[str], str, str]],
+        dst_pool: List[Tuple[int, float, int, str, str, FlywheelCandidate]],
+        cap: int,
+    ) -> None:
+        for order_idx, (axis, g, env_ov, parent_id, rationale, op_cat) in enumerate(src_pool):
+            if len(dst_pool) >= cap:
+                break
+            if is_falsified_on_device(g, profile) is not None:
+                continue
+            if op == "mul_mm_scalar" and (g.bm // max(1, g.wm)) * (g.bn // max(1, g.wn)) != (g.block_size // max(1, g.warp_size)):
+                continue
+            if op == "mul_mm_scalar" and not _valid_scalar_warp_tiles(g.bm, g.bn, g.block_size, g.warp_size) and g.genome_id() != base_g.genome_id():
+                continue
+            sig_payload = canonical_json_dumps(
+                {"genome": g.canonical_dict(), "env": [list(pair) for pair in sorted(env_ov)]}
+            )
+            sig = hashlib.sha256(sig_payload.encode("utf-8")).hexdigest()[:16]
+            if sig == base_sig and not env_ov:
+                continue
+            if sig in seen_signatures:
+                continue
+            esig = _safe_exec_sig(g, tuple(sorted(env_ov)))
+            if esig == base_exec_sig and not env_ov:
+                if neutral_dedup_counter is not None:
+                    neutral_dedup_counter[0] += 1
+                continue
+            if esig in exec_seen or esig in local_exec_seen:
+                if neutral_dedup_counter is not None:
+                    neutral_dedup_counter[0] += 1
+                continue
+            local_exec_seen.add(esig)
 
-        cid = f"fw_g{generation}_{axis[:3]}_{sig[:10]}"
-        cand_obj = FlywheelCandidate(
-            candidate_id=cid,
-            axis=axis,
-            genome=g,
-            env_overrides=tuple(sorted(env_ov)),
-            generation=generation,
-            parent_id=parent_id,
-            rationale=rationale,
-            operator_category=op_cat,
-        )
-        scored_pool.append((is_gen0_seed, acq_score, -order_idx, sig, esig, cand_obj))
+            # Prefilter + UCB surrogate acquisition score when surrogate is fitted (or static score otherwise)
+            is_gen0_seed = 1 if (generation == 0 and op_cat == "seed") else 0
+            acq_score = 0.0
+            if surrogate is not None and surrogate.is_fitted:
+                try:
+                    feats = SpirvStaticFeatureExtractor.extract_vector(spv_bytes=None, genome=g)
+                    pred = surrogate.predict(feats)
+                    if pred is not None and math.isfinite(pred):
+                        ucb_bonus = (
+                            0.5 * math.sqrt(max(0.0, surrogate.cv_mse) / max(1.0, float(surrogate.observation_count)))
+                            if surrogate.cv_mse is not None
+                            else 0.0
+                        )
+                        acq_score = pred + ucb_bonus
+                except ValueError:
+                    acq_score = 0.0
+            elif surrogate is not None:
+                pf = static_prefilter(g, profile, m=m, n=n, k=k, compile_spirv=False, require_zero_spills=False)
+                acq_score = pf.static_score if pf.passed else -1e9
+
+            cid = f"fw_g{generation}_{axis[:3]}_{sig[:10]}"
+            cand_obj = FlywheelCandidate(
+                candidate_id=cid,
+                axis=axis,
+                genome=g,
+                env_overrides=tuple(sorted(env_ov)),
+                generation=generation,
+                parent_id=parent_id,
+                rationale=rationale,
+                operator_category=op_cat,
+            )
+            dst_pool.append((is_gen0_seed, acq_score, -order_idx, sig, esig, cand_obj))
+
+    _collect_pool(raw_pool, scored_structured, pool_cap)
+    _collect_pool(immigrant_pool, scored_immigrants, max(budget * 2, 8))
 
     if surrogate is not None and surrogate.is_fitted:
-        scored_pool.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        scored_structured.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        scored_immigrants.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
     else:
         # Preserve structured gen0 seeds first, then static/generation order
-        scored_pool.sort(key=lambda item: (item[0], item[2]), reverse=True)
+        scored_structured.sort(key=lambda item: (item[0], item[2]), reverse=True)
+        scored_immigrants.sort(key=lambda item: (item[0], item[2]), reverse=True)
+
+    # Mix structured gen0 seeds + structured mutations + 25-30% exploratory immigrant quota,
+    # backfilling from either pool if the other is depleted so search never exhausts prematurely.
+    gen0_seeds = [item for item in scored_structured if item[0] == 1]
+    non_seed_structured = [item for item in scored_structured if item[0] == 0]
+
+    selected: List[Tuple[int, float, int, str, str, FlywheelCandidate]] = []
+    selected.extend(gen0_seeds[:budget])
+    rem = budget - len(selected)
+    if rem > 0:
+        explore_quota = min(len(scored_immigrants), max(1, (budget * 3 + 5) // 10)) if budget >= 3 else (1 if (budget == 2 and rem >= 2 and scored_immigrants) else 0)
+        explore_quota = min(explore_quota, rem)
+        struct_quota = rem - explore_quota
+        picked_struct = non_seed_structured[:struct_quota]
+        picked_imm = scored_immigrants[:explore_quota]
+        selected.extend(picked_struct)
+        selected.extend(picked_imm)
+        # Backfill any unfilled slots from unused structured or exploratory candidates
+        if len(selected) < budget:
+            selected.extend(non_seed_structured[len(picked_struct) : len(picked_struct) + (budget - len(selected))])
+        if len(selected) < budget:
+            selected.extend(scored_immigrants[len(picked_imm) : len(picked_imm) + (budget - len(selected))])
 
     out: List[FlywheelCandidate] = []
-    for _, _, _, sig, esig, cand_obj in scored_pool[:budget]:
+    for _, _, _, sig, esig, cand_obj in selected[:budget]:
         seen_signatures.add(sig)
         exec_seen.add(esig)
         out.append(cand_obj)
@@ -2883,6 +2948,7 @@ def run_flywheel_loop(
     )
     base_genome = baseline_genome(eff_gpu_prof, config.op, config.quant_type, config.m, config.n, config.k)
     elites: List[FlywheelCandidate] = []
+    stepping_stones: List[Tuple[float, FlywheelCandidate]] = []
     seen_signatures: set[str] = set()
     seen_exec_signatures: set[str] = set()
     neutral_dedup_counter: List[int] = [0]
@@ -2913,6 +2979,7 @@ def run_flywheel_loop(
                 forwarded_env_keys=forwarded_env_keys,
             )
         for gen in range(config.max_generations):
+            parent_pool = list(elites) if elites else [cand_s for _, cand_s in stepping_stones[:4]]
             cands = generate_flywheel_candidates(
                 eff_gpu_prof,
                 config.op,
@@ -2921,7 +2988,7 @@ def run_flywheel_loop(
                 config.n,
                 config.k,
                 generation=gen,
-                elites=elites,
+                elites=parent_pool,
                 seen_signatures=seen_signatures,
                 budget=config.candidates_per_generation,
                 seed=config.seed,
@@ -2973,6 +3040,27 @@ def run_flywheel_loop(
                 operator_bandit=op_bandit,
             )
             improved = (gen_best is not None and gen_spd > global_best_speedup)
+            # Track parity-clean, zero-spill faster-than-baseline stepping stones so search can
+            # hill-climb past random_control even before the first candidate is admitted.
+            for out_c in rep.outcomes:
+                m_c = out_c.measurement
+                if (
+                    m_c is not None
+                    and m_c.ok
+                    and m_c.a_parity_ok
+                    and m_c.b_parity_ok
+                    and m_c.ab_parity_ok
+                    and (m_c.spills is None or m_c.spills <= config.max_allowed_spills)
+                    and m_c.candidate_us < m_c.baseline_us
+                ):
+                    spd_c = m_c.speedup_pct()
+                    if all(
+                        existing.genome.genome_id() != out_c.candidate.genome.genome_id()
+                        for _, existing in stepping_stones
+                    ):
+                        stepping_stones.append((spd_c, out_c.candidate))
+            stepping_stones.sort(key=lambda pair: pair[0], reverse=True)
+            stepping_stones = stepping_stones[:4]
             if improved and gen_best is not None:
                 global_best = gen_best
                 global_best_speedup = gen_spd
