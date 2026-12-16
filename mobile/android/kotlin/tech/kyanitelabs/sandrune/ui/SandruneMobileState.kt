@@ -144,7 +144,17 @@ data class SandruneUiState(
     val messages: List<ChatMessage> = emptyList()
 ) {
     val activeKernel: SiliconKernelRecord
-        get() = kernelRecords.getOrElse(selectedKernelIndex) { kernelRecords.first() }
+        get() = kernelRecords.getOrElse(selectedKernelIndex) {
+            kernelRecords.firstOrNull() ?: SiliconKernelRecord(
+                id = "fallback",
+                kernelName = "q4_K",
+                roofPercent = null,
+                bandwidthGBs = null,
+                dramReferenceGBs = null,
+                isSLCCacheAssisted = false,
+                note = "No kernel calibration record available."
+            )
+        }
 
     val loadedModel: ModelCatalogEntry?
         get() = models.firstOrNull { it.id == loadedModelId }

@@ -114,6 +114,7 @@ public struct SilicaTheme: Sendable {
     public var dieBackground: Color { Color(silicaHex: hex.dieBackgroundHex) }
     public var accentCopper: Color { Color(silicaHex: hex.accentCopperHex) }
     public var accentBright: Color { Color(silicaHex: hex.accentBrightHex) }
+    public var onAccent: Color { isDark ? Color(silicaHex: "#201308") : Color(silicaHex: "#FFFAF5") }
     public var roofVerified: Color { Color(silicaHex: hex.roofVerifiedHex) }
     public var slcAmber: Color { Color(silicaHex: hex.slcAmberHex) }
     public var slcBadgeText: Color { isDark ? Color(silicaHex: "#F7C978") : Color(silicaHex: "#7A4C09") }

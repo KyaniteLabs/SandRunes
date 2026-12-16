@@ -8,8 +8,9 @@ public struct SandruneMobileAppView: View {
     @StateObject private var viewModel: SandruneMobileViewModel
     @Environment(\.colorScheme) private var colorScheme
 
-    public init(viewModel: SandruneMobileViewModel = SandruneMobileViewModel()) {
-        self._viewModel = StateObject(wrappedValue: viewModel)
+    @MainActor
+    public init(viewModel: SandruneMobileViewModel? = nil) {
+        self._viewModel = StateObject(wrappedValue: viewModel ?? SandruneMobileViewModel())
     }
 
     public var body: some View {
@@ -46,6 +47,10 @@ public struct SandruneMobileAppView: View {
 public struct ChatTabView: View {
     @ObservedObject var viewModel: SandruneMobileViewModel
     @Environment(\.colorScheme) private var colorScheme
+
+    public init(viewModel: SandruneMobileViewModel) {
+        self.viewModel = viewModel
+    }
 
     public var body: some View {
         let theme = SilicaTheme(colorScheme: colorScheme)
@@ -159,7 +164,7 @@ public struct ChatTabView: View {
                 } label: {
                     Text("Open Models")
                         .font(SilicaTypography.captionMono.weight(.semibold))
-                        .foregroundColor(Color(silicaHex: "#201308"))
+                        .foregroundColor(theme.onAccent)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                         .background(theme.accentCopper)
@@ -221,12 +226,12 @@ public struct ChatTabView: View {
             } label: {
                 if viewModel.isGenerating {
                     ProgressView()
-                        .tint(Color(silicaHex: "#201308"))
+                        .tint(theme.onAccent)
                         .frame(width: 44, height: 44)
                 } else {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(Color(silicaHex: "#201308"))
+                        .foregroundColor(theme.onAccent)
                         .frame(width: 44, height: 44)
                 }
             }
@@ -245,6 +250,10 @@ public struct ChatTabView: View {
 public struct SiliconTelemetryTabView: View {
     @ObservedObject var viewModel: SandruneMobileViewModel
     @Environment(\.colorScheme) private var colorScheme
+
+    public init(viewModel: SandruneMobileViewModel) {
+        self.viewModel = viewModel
+    }
 
     public var body: some View {
         let theme = SilicaTheme(colorScheme: colorScheme)
@@ -417,6 +426,10 @@ public struct ModelsSettingsTabView: View {
     @ObservedObject var viewModel: SandruneMobileViewModel
     @Environment(\.colorScheme) private var colorScheme
 
+    public init(viewModel: SandruneMobileViewModel) {
+        self.viewModel = viewModel
+    }
+
     public var body: some View {
         let theme = SilicaTheme(colorScheme: colorScheme)
 
@@ -529,7 +542,7 @@ public struct ModelsSettingsTabView: View {
                     } label: {
                         Text(isLoaded ? "Unload" : "Load")
                             .font(SilicaTypography.captionMono.weight(.semibold))
-                            .foregroundColor(isLoaded ? theme.textPrimary : Color(silicaHex: "#201308"))
+                            .foregroundColor(isLoaded ? theme.textPrimary : theme.onAccent)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
                             .background(isLoaded ? theme.surfaceWell : theme.accentCopper)

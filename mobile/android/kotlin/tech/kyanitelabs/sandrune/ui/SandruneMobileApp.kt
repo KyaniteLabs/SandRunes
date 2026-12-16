@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -123,6 +124,7 @@ fun SandruneMobileApp(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding)
             ) {
                 when (uiState.activeTab) {
                     SandruneMobileTab.CHAT -> ChatScreen(
@@ -298,7 +300,8 @@ private fun SilicaBottomNavigation(
     NavigationBar(
         modifier = Modifier.navigationBarsPadding(),
         containerColor = colors.surface,
-        tonalElevation = 0.dp
+        tonalElevation = 0.dp,
+        windowInsets = WindowInsets(0, 0, 0, 0)
     ) {
         SandruneMobileTab.entries.forEach { tab ->
             val selected = (tab == activeTab)
