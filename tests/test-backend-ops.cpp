@@ -16863,6 +16863,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nq : {2, 4, 8, 9, 16}) {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 16384, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
     }
+
+    // Partial GQA head-folding regression matrix: 32:2 (16:1) GQA at H=128/H=256,
+    // F16/Q8_0/Q4_0 KV, n=1/2/4/8, causal masks, ALiBi, sinks, logit softcap, padded mask-opt, and split-K.
+    for (int64_t hs : {128, 256}) {
+        for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+            for (int64_t nb : {1, 2, 4, 8}) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {16, 1}, 1024, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV));
+            }
+        }
+    }
+    // 32:2 (16:1) GQA with split-K (kv=2048), ALiBi, sinks, logit softcap, and short-KV (kv=512, Br=8 on scalar paths).
+    for (int64_t nb : {1, 4}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2048, nb, true, false, 8.0f,  0.0f, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2048, nb, true, true,  0.0f,  0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1}, 2048, nb, true, true,  8.0f,  0.0f, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1},  512, nb, true, true,  8.0f, 30.0f, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16));
+    }
+    // Padded mask (use_mask_opt) with Br=4 < nb (H=64 on Intel/KosmicKrisp) and non-power-of-2 partial GQA (20:1).
+    for (int64_t nb : {5, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 2, {16, 1}, 2048, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, true));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2048, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, true));
+    }
+    for (int64_t nb : {1, 4, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {20, 1}, 1024, nb, true, true,  8.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192,  8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 4096,  8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {12, 1}, 32768,  8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
@@ -17917,6 +17942,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     for (int64_t nq : {512, 1024}) {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 4096, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+    }
+    // 32:2 (16:1) GQA decode & small-batch perf shapes (MiniCPM5 H=128 & H=256)
+    for (int64_t hs : {128, 256}) {
+        for (int64_t kv : {512, 2048, 4096, 10240}) {
+            for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+                for (int64_t nb : {1, 2, 4, 8}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+                }
+            }
+        }
     }
 
     // q8_0 KV cases with long context (decode and prompt)
