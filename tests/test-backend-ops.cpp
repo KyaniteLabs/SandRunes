@@ -11439,6 +11439,66 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     }
 };
 
+// zero Q/K with constant V=3.0: catches FP16 output accumulator drift when row_split reduces cols_per_iter
+struct test_flash_attn_ext_const_v : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",const_v=3";
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        auto init_backing = [](ggml_tensor * t, float val) {
+            if (t == nullptr) {
+                return;
+            }
+            while (t->view_src != nullptr) {
+                t = t->view_src;
+            }
+            init_tensor_uniform(t, val, val);
+        };
+        init_backing(ggml_get_tensor(ctx, "q"), 0.0f);
+        init_backing(ggml_get_tensor(ctx, "k"), 0.0f);
+        init_backing(ggml_get_tensor(ctx, "v"), 3.0f);
+    }
+};
+
+// opposing mask_opt tiles (tile 0 attends [0, kv/2), tile 1 attends [kv/2, kv)): catches stale mo_offset when Br < nb
+struct test_flash_attn_ext_opposing_mask_tiles : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",opposing_mask_tiles=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        if (m != nullptr) {
+            std::vector<ggml_fp16_t> data(ggml_nelements(m));
+            const int64_t half_kv = m->ne[0] / 2;
+            for (int64_t b = 0; b < m->ne[3]; ++b) {
+                for (int64_t h = 0; h < m->ne[2]; ++h) {
+                    for (int64_t q = 0; q < m->ne[1]; ++q) {
+                        const bool second_tile = (q >= 4 && q < 8);
+                        for (int64_t k = 0; k < m->ne[0]; ++k) {
+                            const int64_t i = ((b*m->ne[2] + h)*m->ne[1] + q)*m->ne[0] + k;
+                            const bool keep = second_tile ? (k >= half_kv) : (k < half_kv);
+                            data[i] = ggml_fp32_to_fp16(keep ? 0.0f : -INFINITY);
+                        }
+                    }
+                }
+            }
+            ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+        }
+    }
+};
+
 // mask with 2 heads and 2 batches, broadcast over the Q heads and batches
 struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     using test_flash_attn_ext::test_flash_attn_ext;
@@ -16865,6 +16925,44 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nq : {2, 4, 8, 9, 16}) {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 16384, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
     }
+
+    // Partial GQA head-folding regression matrix: 32:2 (16:1) GQA at H=128/H=256,
+    // F16/Q8_0/Q4_0 KV, n=1/2/4/8, causal masks, ALiBi, sinks, logit softcap, padded mask-opt, and split-K.
+    for (int64_t hs : {128, 256}) {
+        for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+            for (int64_t nb : {1, 2, 4, 8}) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {16, 1}, 1024, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV));
+            }
+        }
+    }
+    // 32:2 (16:1) GQA with split-K (kv=2048), ALiBi, sinks, logit softcap, and short-KV (kv=512, Br=8 on scalar paths).
+    for (int64_t nb : {1, 4}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2048, nb, true, false, 8.0f,  0.0f, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2048, nb, true, true,  0.0f,  0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1}, 2048, nb, true, true,  8.0f,  0.0f, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1},  512, nb, true, true,  8.0f, 30.0f, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16));
+    }
+    // Padded mask (use_mask_opt) with Br=4 < nb (H=64 on Intel/KosmicKrisp) and non-power-of-2 partial GQA (20:1).
+    for (int64_t nb : {5, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 2, {16, 1}, 2048, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, true));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2048, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, true));
+    }
+    for (int64_t nb : {1, 4, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {20, 1}, 1024, nb, true, true,  8.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    // Deterministic constant-V=3 regression tests for FP32 output accumulation across partial GQA row_split transitions.
+    for (ggml_prec prec : {GGML_PREC_UNDEFINED, GGML_PREC_F32}) {
+        test_cases.emplace_back(new test_flash_attn_ext_const_v(128, 128, 2, {20, 2}, 1024, 3, false, false, 0.0f, 0.0f, prec, GGML_TYPE_F16, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext_const_v(128, 128, 2, {16, 2}, 1024, 3, false, false, 0.0f, 0.0f, prec, GGML_TYPE_F16, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext_const_v(128, 128, 2, {16, 2}, 4096, 1, false, false, 0.0f, 0.0f, prec, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    // Deterministic opposing mask_opt tiles (tile 0 vs tile 1) at Br=4 with nb=5 and nb=6 (strict WG reduction active).
+    // H=40 selects Br=4 on Lavapipe (warp=8) as well as Intel/KosmicKrisp so mo_offset regressions fail deterministically.
+    for (int64_t nb : {5, 6}) {
+        test_cases.emplace_back(new test_flash_attn_ext_opposing_mask_tiles( 40,  40, 2, {16, 1}, 2048, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, true));
+        test_cases.emplace_back(new test_flash_attn_ext_opposing_mask_tiles( 64,  64, 2, {16, 1}, 2048, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, true));
+        test_cases.emplace_back(new test_flash_attn_ext_opposing_mask_tiles(128, 128, 2, {16, 1}, 2048, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, true));
+    }
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192,  8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 4096,  8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {12, 1}, 32768,  8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
@@ -17928,6 +18026,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     for (int64_t nq : {512, 1024}) {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 4096, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+    }
+    // 32:2 (16:1) GQA decode & small-batch perf shapes (MiniCPM5 H=128 & H=256)
+    for (int64_t hs : {128, 256}) {
+        for (int64_t kv : {512, 2048, 4096, 10240}) {
+            for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+                for (int64_t nb : {1, 2, 4, 8}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+                }
+            }
+        }
     }
 
     // q8_0 KV cases with long context (decode and prompt)

@@ -14224,14 +14224,62 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
-    if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
+    static const bool disable_partial_gqa = []() {
+        const char * env = getenv("GGML_VK_FA_PARTIAL_GQA_DISABLE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    const bool intel_scalar_no_cm = ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
+                                    tuning_params.path == FA_SCALAR &&
+                                    !ctx->device->coopmat_support;
+    bool used_partial_gqa = false;
+
+    if (N <= 8 && qk_ratio > 1 &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
-        // grouped query attention - make the N dimension equal to gqa_ratio, reduce
-        // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
-        // and change addressing calculations to index Q's dimension 2.
-        gqa_ratio = qk_ratio;
-        N = gqa_ratio;
-        workgroups_y /= gqa_ratio;
+        uint32_t selected_gqa = 1;
+        if (qk_ratio <= max_gqa) {
+            selected_gqa = qk_ratio;
+        } else if (!disable_partial_gqa && max_gqa > 1 &&
+                   (!intel_scalar_no_cm || (!ggml_is_quantized(k_type_eff) && !ggml_is_quantized(v_type_eff)))) {
+            // Partial GQA head-folding: select the largest exact divisor g of qk_ratio
+            // that fits the tile row budget (max_gqa) so all g consecutive Q heads in a
+            // workgroup map to the exact same KV head (iq2 / rk2 == ik2).
+            // On Intel non-coopmat scalar FA (e.g. Gen9), Br=8 (rows_per_thread=2) spills
+            // GRFs (17:80 at H=128, 268:598 at H=256), whereas Br=4 (rows_per_thread=1)
+            // compiles with 0:0 spills; quantized KV stays ungrouped on Intel non-coopmat
+            // because Br=4 drops dequantize4 from SIMD16 to SIMD8 without shmem staging.
+            uint32_t best_divisor = 1;
+            const uint32_t partial_limit = intel_scalar_no_cm ? std::min(max_gqa, 4u) : max_gqa;
+            for (uint32_t d = partial_limit; d > 1; --d) {
+                if ((qk_ratio % d) == 0) {
+                    best_divisor = d;
+                    break;
+                }
+            }
+            if (best_divisor > 1) {
+                // Only fold if partial GQA strictly reduces base workgroups (and thus
+                // K/V reads) relative to ungrouped attention for the given token count N.
+                const vk_fa_tuning_params base_params =
+                    get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+                const uint32_t base_tr = CEIL_DIV(N, base_params.block_rows);
+                if (N < best_divisor * base_tr) {
+                    const vk_fa_tuning_params cand_params =
+                        get_fa_tuning_params(ctx->device, HSK, HSV, best_divisor, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+                    if (cand_params.block_rows >= best_divisor) {
+                        selected_gqa = best_divisor;
+                        used_partial_gqa = true;
+                    }
+                }
+            }
+        }
+
+        if (selected_gqa > 1) {
+            // grouped query attention - make the N dimension equal to gqa_ratio, reduce
+            // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
+            // and change addressing calculations to index Q's dimension 2.
+            gqa_ratio = selected_gqa;
+            N = gqa_ratio;
+            workgroups_y /= gqa_ratio;
+        }
     }
 
     tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
@@ -14276,7 +14324,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Fold several query tokens into one GQA row tile, so each K/V block is loaded once per gqa_tok tokens
     uint32_t gqa_tok = 1;
     static const bool disable_qtok_fold = getenv("GGML_VK_FA_QTOK_FOLD_DISABLE") != nullptr;
-    if (!disable_qtok_fold && gqa_ratio > 1 && neq1 > 1 && !use_sparse) {
+    if (!disable_qtok_fold && gqa_ratio > 1 && neq1 > 1 && !use_sparse && !(used_partial_gqa && intel_scalar_no_cm)) {
         vk_fa_tuning_params fold_params = tuning_params;
         bool fold_pays = true;
         if (tuning_params.path == FA_SCALAR) {

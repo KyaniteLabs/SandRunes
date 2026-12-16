@@ -149,10 +149,10 @@ void main() {
     }
     barrier();
 
-    FLOAT_TYPEV4 Of[rows_per_thread][HSV_per_thread / 4];
+    vec4 Of[rows_per_thread][HSV_per_thread / 4];
     [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-            Of[r][d] = FLOAT_TYPEV4(0.0);
+            Of[r][d] = vec4(0.0);
         }
     }
 
@@ -177,8 +177,8 @@ void main() {
     }
 
     const uint32_t mo_stride = CEIL_DIV(KV, 16 * Bc);
-    // mo_offset will point to the tile starting at row i*Br and col 0
-    uint32_t mo_offset = mo_stride * i;
+    // mo_offset will point to the tile starting at row i*Br (or gqa_iq1 for single-token GQA) and col 0
+    uint32_t mo_offset = mo_stride * ((p.gqa_ratio > 1 && GQA_TOK == 1) ? (gqa_iq1 / Br) : i);
 
     // FaBlockBytesK/V == 2 for f16, 16 for f32, ggml block byte size for quants.
     uint32_t k_offset = (ik2*p.nb12 + ik3*p.nb13) / FaBlockBytesK;
@@ -525,7 +525,7 @@ void main() {
 
         [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
             [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                Of[r][d] = FLOAT_TYPE(eMf[r]) * Of[r][d];
+                Of[r][d] = eMf[r] * Of[r][d];
             }
         }
 
@@ -581,7 +581,7 @@ void main() {
                 }
                 Vf = kv_active ? Vf : FLOAT_TYPEV4(0);
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                    Of[r][d] += FLOAT_TYPEV4(Pf[r] * Vf);
+                    Of[r][d] += float(Pf[r]) * vec4(Vf);
                 }
             }
         }
@@ -664,42 +664,39 @@ void main() {
         }
 
         [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
-            Of[r][d] = FLOAT_TYPE(eMf) * Of[r][d];
+            Of[r][d] = eMf * Of[r][d];
 
             if (SubGroupSize > 0) {
                 [[unroll]] for (uint s = D_split; s < SubGroupSize; s *= 2) {
-                    if (!OLD_AMD_WINDOWS) {
-                        Of[r][d] += subgroupShuffleXor(Of[r][d], s);
-                    } else {
-                        // Something about f16vec4 subgroupShuffleXor is broken on AMD Windows RDNA2 and below.
-                        // Shuffle full vec4 as workaround.
-                        // See https://github.com/ggml-org/llama.cpp/issues/19881#issuecomment-3958643697
-                        Of[r][d] += FLOAT_TYPEV4(subgroupShuffleXor(vec4(Of[r][d]), s));
-                    }
+                    Of[r][d] += subgroupShuffleXor(Of[r][d], s);
                 }
                 if (row_split == 1) {
-                    barrier();
-                    if (gl_SubgroupInvocationID == d_tid) {
-                        tmpshv4[gl_SubgroupID * D_split + d_tid] = Of[r][d];
-                    }
-                    barrier();
-                    Of[r][d] = tmpshv4[d_tid];
-                    [[unroll]] for (uint32_t s = 1; s < num_subgroups; ++s) {
-                        Of[r][d] += tmpshv4[s * D_split + d_tid];
+                    [[unroll]] for (uint32_t comp = 0; comp < 4; ++comp) {
+                        barrier();
+                        if (gl_SubgroupInvocationID == d_tid) {
+                            tmpsh[gl_SubgroupID * D_split + d_tid] = Of[r][d][comp];
+                        }
+                        barrier();
+                        float acc = tmpsh[d_tid];
+                        [[unroll]] for (uint32_t s = 1; s < num_subgroups; ++s) {
+                            acc += tmpsh[s * D_split + d_tid];
+                        }
+                        Of[r][d][comp] = acc;
                     }
                 }
             } else {
-                barrier();
-                tmpshv4[tid] = Of[r][d];
-                barrier();
-                [[unroll]] for (int s = int(threads_per_rowgroup) / 2; s >= D_split; s >>= 1) {
-                    if (rowgroup_tid < s) {
-                        Of[r][d] += tmpshv4[tid ^ s];
-                        tmpshv4[tid] = Of[r][d];
-                    }
+                [[unroll]] for (uint32_t comp = 0; comp < 4; ++comp) {
                     barrier();
+                    tmpsh[tid] = Of[r][d][comp];
+                    barrier();
+                    [[unroll]] for (int s = int(threads_per_rowgroup) / 2; s >= D_split; s >>= 1) {
+                        if (rowgroup_tid < s) {
+                            tmpsh[tid] += tmpsh[tid ^ s];
+                        }
+                        barrier();
+                    }
+                    Of[r][d][comp] = tmpsh[row_tid * threads_per_rowgroup + d_tid];
                 }
-                Of[r][d] = tmpshv4[row_tid * threads_per_rowgroup + d_tid];
             }
         }
     }
@@ -716,7 +713,7 @@ void main() {
                 const uint row = tile_row(r);
                 if (row < N) {
                     [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
-                        gqaStore(row, d * D_split + d_tid, Of[r][d], o_offset, iq2, N);
+                        data_ov4[o_offset + (iq2 + row) * HSV / 4 + d * D_split + d_tid] = D_TYPEV4(Of[r][d]);
                     }
                 }
             }
@@ -765,7 +762,7 @@ void main() {
                 ms = exp(Mf[r] - sink);
 
                 [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
-                    Of[r][d] *= FLOAT_TYPE(ms);
+                    Of[r][d] *= ms;
                 }
             } else {
                 vs = exp(sink - Mf[r]);
@@ -782,9 +779,9 @@ void main() {
 
     [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-            Of[r][d] *= FLOAT_TYPE(Lfrcp[r]);
-#if defined(FLOAT_TYPE_MAX)
-            Of[r][d] = clamp(Of[r][d], -FLOAT_TYPE_MAX, FLOAT_TYPE_MAX);
+            Of[r][d] *= Lfrcp[r];
+#if defined(ACC_TYPE_MAX)
+            Of[r][d] = clamp(Of[r][d], -float(ACC_TYPE_MAX), float(ACC_TYPE_MAX));
 #endif
         }
     }
@@ -796,7 +793,7 @@ void main() {
             const uint row = tile_row(r);
             if (row < N) {
                 [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
-                    gqaStore(row, d * D_split + d_tid, Of[r][d], o_offset, iq2, N);
+                    data_ov4[o_offset + (iq2 + row) * HSV / 4 + d * D_split + d_tid] = D_TYPEV4(Of[r][d]);
                 }
             }
         }
