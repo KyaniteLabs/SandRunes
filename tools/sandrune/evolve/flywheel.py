@@ -354,6 +354,8 @@ class CeilingDiagnosis:
     floor_met: bool = False
     goal_met: bool = False
     roof_verdict: str = "below_floor"
+    cold_pool_bytes: Optional[int] = None
+    calibration_status: str = "valid_dram_bound"
 
     def to_dict(self) -> Dict[str, Any]:
         out = {
@@ -367,8 +369,10 @@ class CeilingDiagnosis:
             "achieved_bw_gbs": self.achieved_bw_gbs,
             "spec_bw_gbs": self.spec_bw_gbs,
             "achieved_vs_spec_bw_pct": self.achieved_vs_spec_bw_pct,
+            "pct_spec_bw": self.achieved_vs_spec_bw_pct,
             "measured_stream_bw_gbs": self.measured_stream_bw_gbs,
             "achieved_vs_measured_stream_bw_pct": self.achieved_vs_measured_stream_bw_pct,
+            "pct_empirical_roof": self.achieved_vs_measured_stream_bw_pct,
             "native_roof_bw_gbs": self.native_roof_bw_gbs,
             "achieved_vs_native_roof_bw_pct": self.achieved_vs_native_roof_bw_pct,
             "achieved_tflops": self.achieved_tflops,
@@ -383,6 +387,8 @@ class CeilingDiagnosis:
             "floor_met": self.floor_met,
             "goal_met": self.goal_met,
             "roof_verdict": self.roof_verdict,
+            "cold_pool_bytes": self.cold_pool_bytes,
+            "calibration_status": self.calibration_status,
             "sol_denominator_basis": self.sol_denominator_basis,
             "bound_regime": self.bound_regime,
             "headroom_pct": self.headroom_pct,
@@ -614,6 +620,7 @@ class FlywheelConfig:
     warmup: int = 3
     iters: int = 10
     rounds: int = 6
+    cold_pool_mib: int = 0
 
     def __post_init__(self) -> None:
         _strict_str(self.op, "config.op")
@@ -660,6 +667,7 @@ class FlywheelConfig:
         _strict_non_bool_int(self.warmup, "config.warmup", min_val=0)
         _strict_non_bool_int(self.iters, "config.iters", min_val=1)
         _strict_non_bool_int(self.rounds, "config.rounds", min_val=1)
+        _strict_non_bool_int(self.cold_pool_mib, "config.cold_pool_mib", min_val=0)
 
 
 @dataclass(frozen=True)
@@ -925,6 +933,7 @@ def diagnose_ceiling_gap(
     measured_stream_bw_gbs: Optional[float] = None,
     native_roof_bw_gbs: Optional[float] = None,
     measured_peak_tflops: Optional[float] = None,
+    cold_pool_bytes: Optional[int] = None,
 ) -> CeilingDiagnosis:
     """Measure baseline gap vs datasheet and measured hardware roofs while keeping denominators independent."""
     base_us = _strict_non_bool_float(baseline_us, "baseline_us", strictly_positive=True)
@@ -933,6 +942,8 @@ def diagnose_ceiling_gap(
     stream_bw = _strict_optional_float(measured_stream_bw_gbs, "measured_stream_bw_gbs", strictly_positive=True)
     native_bw = _strict_optional_float(native_roof_bw_gbs, "native_roof_bw_gbs", strictly_positive=True)
     peak_tflops_ov = _strict_optional_float(measured_peak_tflops, "measured_peak_tflops", strictly_positive=True)
+    if cold_pool_bytes is not None:
+        _strict_non_bool_int(cold_pool_bytes, "cold_pool_bytes", min_val=0)
 
     b_type = "q8_1_x4" if op in ("mul_mat_vecq", "mul_mmq") else ("f16" if op == "mul_mm_cm1" else "f32")
     est_bytes, est_flops = estimate_workload_bytes_and_flops(op, quant_type, m, n, k, b_type=b_type)
@@ -977,6 +988,15 @@ def diagnose_ceiling_gap(
         floor_ratio=floor_sol,
         goal_ratio=target_sol,
     )
+    eff_cold_bytes = int(cold_pool_bytes) if cold_pool_bytes is not None else int(eff_bytes)
+    cold_thresh_bytes = 64 * 1024 * 1024
+    ref_pct = vs_stream_pct if vs_stream_pct is not None else (sol.sol_ratio * 100.0)
+    if eff_cold_bytes >= cold_thresh_bytes and ref_pct > 100.5:
+        cal_status = "roof_under_calibrated"
+    elif eff_cold_bytes < cold_thresh_bytes and ref_pct > 100.0:
+        cal_status = "cache_assisted_over_100"
+    else:
+        cal_status = "valid_dram_bound"
     floor_met = sol.sol_ratio >= floor_sol and roof_verdict != "anomaly_over_100"
     goal_met = sol.sol_ratio >= target_sol and roof_verdict != "anomaly_over_100"
     ceiling_reached = (sol.sol_ratio >= target_sol) and (roof_verdict != "anomaly_over_100")
@@ -1018,6 +1038,8 @@ def diagnose_ceiling_gap(
         floor_met=floor_met,
         goal_met=goal_met,
         roof_verdict=roof_verdict,
+        cold_pool_bytes=eff_cold_bytes,
+        calibration_status=cal_status,
     )
 
 
@@ -2187,6 +2209,7 @@ def _eval_candidate_remote_abba(
         unsupported = [k_env for k_env, _ in cand.env_overrides if k_env not in REMOTE_FORWARDED_ENV_KEYS]
         if unsupported:
             raise ValueError(f"Remote adapter does not forward env_overrides: {unsupported}")
+    cold_kw: Dict[str, Any] = {"cold_pool_mib": config.cold_pool_mib} if config.cold_pool_mib > 0 else {}
     res: AbbaResult = run_remote_abba(
         base_genome,
         formal_gate.baseline_emitted,
@@ -2204,6 +2227,7 @@ def _eval_candidate_remote_abba(
         seed=config.seed + cand.generation,
         profile=profile,
         env_overrides=cand.env_overrides,
+        **cold_kw,
     )
     eval_source = f"remote_ssh:{config.eval_host or REMOTE_HOST}:gpu{config.eval_gpu_index}"
     if not res.ok:
@@ -2341,6 +2365,7 @@ def _run_remote_random_control(
         )
         if not fg.passed or fg.emitted is None or fg.baseline_emitted is None:
             continue
+        rc_cold_kw: Dict[str, Any] = {"cold_pool_mib": config.cold_pool_mib} if config.cold_pool_mib > 0 else {}
         res = run_remote_abba(
             base_genome,
             fg.baseline_emitted,
@@ -2357,6 +2382,7 @@ def _run_remote_random_control(
             rounds=config.rounds,
             seed=config.seed + 777 + trial,
             profile=profile,
+            **rc_cold_kw,
         )
         # Fail closed immediately on any runner/SSH/OOM/timeout failure or baseline A parity failure.
         if not res.ok or not res.a_parity_ok:
@@ -2893,6 +2919,7 @@ def run_flywheel_loop(
         measured_stream_bw_gbs=config.measured_stream_bw_gbs,
         native_roof_bw_gbs=config.native_roof_bw_gbs,
         measured_peak_tflops=config.measured_peak_tflops,
+        cold_pool_bytes=(config.cold_pool_mib * 1024 * 1024) if config.cold_pool_mib > 0 else None,
     )
 
     if diagnosis.roof_verdict == "anomaly_over_100":
@@ -3280,6 +3307,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--eval-host", type=str, default=None)
     ap.add_argument("--gpu-index", type=int, default=1)
     ap.add_argument("--max-vram-mib", type=float, default=None)
+    ap.add_argument("--cold-pool-mib", type=int, default=0)
     ap.add_argument("--seed", type=int, default=20261214)
     ap.add_argument("--json", action="store_true", help="Emit canonical finite ASCII JSON output")
     return ap
@@ -3362,6 +3390,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         eval_host=args.eval_host,
         eval_gpu_index=args.gpu_index,
         max_vram_mib=args.max_vram_mib,
+        cold_pool_mib=args.cold_pool_mib,
         seed=args.seed,
     )
     est_mib = estimate_vram_mib(cfg.op, cfg.quant_type, cfg.m, cfg.n, cfg.k)

@@ -397,6 +397,100 @@ class TestBaremetalCpuEval(unittest.TestCase):
             self.assertEqual(payload["threads"], 1)
             self.assertEqual(payload["max_ab_diff"], 0.0)
 
+    def test_cold_pool_rotation_empirical_dram_roof_and_calibration_status(self) -> None:
+        from unittest import mock
+
+        # 1. Calibration status taxonomy: valid_dram_bound, cache_assisted_over_100, roof_under_calibrated, uncalibrated
+        self.assertEqual(bce.classify_calibration_status(None, 128 * 1024 * 1024), "uncalibrated")
+        self.assertEqual(bce.classify_calibration_status(98.5, 128 * 1024 * 1024), "valid_dram_bound")
+        self.assertEqual(bce.classify_calibration_status(100.4, 64 * 1024 * 1024), "valid_dram_bound")
+        self.assertEqual(bce.classify_calibration_status(100.6, 64 * 1024 * 1024), "roof_under_calibrated")
+        self.assertEqual(bce.classify_calibration_status(100.1, 16 * 1024 * 1024), "cache_assisted_over_100")
+        self.assertEqual(bce.classify_calibration_status(99.5, 16 * 1024 * 1024), "valid_dram_bound")
+
+        # 2. Cold pool slot calculation + CLI flag wiring
+        self.assertEqual(bce.compute_cold_pool_slots(1024 * 1024, 0), 1)
+        self.assertEqual(bce.compute_cold_pool_slots(1024 * 1024, 16), 16)
+        self.assertEqual(bce.compute_cold_pool_slots(3 * 1024 * 1024, 10), 4)
+        with self.assertRaises(ValueError):
+            bce.compute_cold_pool_slots(1024, -1)
+        with self.assertRaises(ValueError):
+            bce.compute_cold_pool_slots(1024, True)  # type: ignore[arg-type]
+
+        from tools.sandrune.evolve import cli as evolve_cli
+        ns = evolve_cli.build_parser().parse_args(
+            ["baremetal-cpu", "--quant", "q4_0", "--threads", "2", "--cold-pool-mib", "128", "--no-stream-roof"]
+        )
+        self.assertEqual(ns.cold_pool_mib, 128)
+
+        # 3. empirical_dram_roof_gbps == max(read, copy, triad) (Jetson Orin case where Triad > Read)
+        fake_stream = {
+            "ok": True,
+            "threads": 4,
+            "size_mib": 64,
+            "array_bytes": 67108864,
+            "rounds": 3,
+            "stream_read_gbps": 12.66,
+            "stream_copy_gbps": 18.50,
+            "stream_triad_gbps": 23.19,
+            "empirical_dram_roof_gbps": 23.19,
+            "empirical_roof_source": "stream_triad",
+        }
+        self.assertEqual(
+            fake_stream["empirical_dram_roof_gbps"],
+            max(fake_stream["stream_read_gbps"], fake_stream["stream_copy_gbps"], fake_stream["stream_triad_gbps"]),
+        )
+
+        if not (shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")):
+            self.skipTest("No host C compiler available")
+
+        host_isa = bce.detect_host_isa()
+        width = 256 if host_isa == "avx2" else 128
+        base = bce.baseline_cpu_genome("q4_0", isa=host_isa)
+        cand = bce.BaremetalCpuGenome("q4_0", host_isa, rows_per_iter=4, k_unroll=2, prefetch_dist=1, simd_width=width)
+
+        # 4. Live cold_pool_mib=16 vs cold_pool_mib=0 parity (max_ab_diff == 0.0, cold_pool_slots > 1)
+        r_single = bce.evaluate_abba_pair(base, cand, m=128, k=512, rounds=2, iters_per_sample=4, threads=2, cold_pool_mib=0)
+        r_cold = bce.evaluate_abba_pair(base, cand, m=128, k=512, rounds=2, iters_per_sample=4, threads=2, cold_pool_mib=16)
+        self.assertTrue(r_single.ok and r_single.ab_parity_ok)
+        self.assertTrue(r_cold.ok and r_cold.ab_parity_ok)
+        self.assertEqual(r_single.max_ab_diff, 0.0)
+        self.assertEqual(r_cold.max_ab_diff, 0.0)
+        self.assertEqual(r_single.cold_pool_slots, 1)
+        self.assertGreater(r_cold.cold_pool_slots, 1)
+        self.assertGreaterEqual(r_cold.effective_working_set_mib, 16.0)
+        self.assertTrue(r_cold.cache_assisted)
+
+        # 5. Live measure_cpu_stream_roof reports empirical_dram_roof_gbps == max(read, copy, triad)
+        st = bce.measure_cpu_stream_roof(threads=2, size_mib=8, rounds=2)
+        self.assertEqual(
+            st["empirical_dram_roof_gbps"],
+            max(st["stream_read_gbps"], st["stream_copy_gbps"], st["stream_triad_gbps"]),
+        )
+        self.assertIn(st["empirical_roof_source"], ("stream_read", "stream_copy", "stream_triad"))
+
+        # 6. evolve_baremetal_cpu uses empirical_dram_roof_gbps as honest denominator and emits calibration_status
+        with mock.patch.object(bce, "measure_cpu_stream_roof", return_value=fake_stream):
+            rep = bce.evolve_baremetal_cpu(
+                "q4_0",
+                isa=host_isa,
+                m=128,
+                k=512,
+                budget=1,
+                rounds=2,
+                iters_per_sample=2,
+                threads=2,
+                cold_pool_mib=16,
+            )
+            self.assertEqual(rep["stream_read_gbps"], 12.66)
+            self.assertEqual(rep["empirical_dram_roof_gbps"], 23.19)
+            self.assertEqual(rep["pct_stream_roof"], round((rep["best_gbps"] / 23.19) * 100.0, 2))
+            self.assertGreater(rep["cold_pool_slots"], 1)
+            self.assertGreaterEqual(rep["effective_working_set_mib"], 16.0)
+            self.assertTrue(rep["cache_assisted"])
+            self.assertFalse(rep["dram_resident_shape"])
+            self.assertIn(rep["calibration_status"], ("valid_dram_bound", "cache_assisted_over_100"))
+
 
 if __name__ == "__main__":
     unittest.main()

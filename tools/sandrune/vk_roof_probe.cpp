@@ -1863,8 +1863,9 @@ int main(int argc, char** argv) {
             barrier_compute_to_compute(vk, dev, q, cmd, fence);
         }
 
-        // Control 1: Raw contiguous streaming read roof (evaluate 1x low-reg uvec4, 4x high-MLP uvec4,
-        // and 2x uvec2 modes via dsets[1] aliasing buf_src on bindings 0 & 1 and select the fastest empirical ceiling).
+        // Control 1: Raw contiguous streaming read roof:
+        // - stream_read (rmode=0: 1x low-reg uvec4, rmode=2: 2x uvec2)
+        // - stream_read_unroll4 (rmode=1: 4x-unrolled per-WG uvec4, rmode=3: 4x-unrolled grid-stride coalesced uvec4)
         // When host_wall_clock fallback is active, amortize submit+fence latency over >= 12 back-to-back iters.
         const int bench_iters = (!use_gpu_ts && args.iters < 12) ? 12 : args.iters;
         const uint64_t n_uvec4 = size_bytes / 16ULL;
@@ -1873,20 +1874,32 @@ int main(int argc, char** argv) {
         TimingStats st_read{};
         uint32_t cksum_read = 0;
         bool have_read = false;
-        for (uint32_t rmode = 0u; rmode < 3u; ++rmode) {
+        TimingStats st_read_unroll4{};
+        uint32_t cksum_read_unroll4 = 0;
+        bool have_read_unroll4 = false;
+        for (uint32_t rmode = 0u; rmode < 4u; ++rmode) {
             uint32_t ck_try = 0;
             RoofPushConstants pc_try{uint32_t(n_uvec4), rmode, 0, 0, 1u, 0.0f, 0.0f, 0.0f};
             TimingStats st_try = benchmark_kernel(
                 vk, dev, q, cmd, fence, qp, use_gpu_ts, ts_mask, props.limits.timestampPeriod,
                 pipe_layout, p_read.pipeline(), dsets[1], pc_try, wg_stream, args.warmup, args.reps, bench_iters,
                 buf_sink, buf_sink_stg, sink_bytes, &ck_try);
-            if (!have_read || st_try.median_us < st_read.median_us) {
-                st_read = st_try;
-                cksum_read = ck_try;
-                have_read = true;
+            if (rmode == 1u || rmode == 3u) {
+                if (!have_read_unroll4 || st_try.median_us < st_read_unroll4.median_us) {
+                    st_read_unroll4 = st_try;
+                    cksum_read_unroll4 = ck_try;
+                    have_read_unroll4 = true;
+                }
+            } else {
+                if (!have_read || st_try.median_us < st_read.median_us) {
+                    st_read = st_try;
+                    cksum_read = ck_try;
+                    have_read = true;
+                }
             }
         }
         const double stream_read_gbs = (double(size_bytes) / st_read.median_us) / 1000.0;
+        const double stream_read_unroll4_gbps = (double(size_bytes) / st_read_unroll4.median_us) / 1000.0;
 
         // Control 2: Raw contiguous uvec4 streaming copy roof (read src + write dst = 2 * size_bytes).
         uint32_t cksum_copy = 0;
@@ -1897,6 +1910,17 @@ int main(int argc, char** argv) {
             pipe_layout, p_copy.pipeline(), dsets[0], pc_copy, wg_stream, args.warmup, args.reps, bench_iters,
             buf_sink, buf_sink_stg, sink_bytes, &cksum_copy);
         const double stream_copy_gbs = (double(copy_bytes) / st_copy.median_us) / 1000.0;
+
+        double empirical_dram_roof_gbps = stream_read_gbs;
+        const char* empirical_roof_source = "stream_read";
+        if (stream_read_unroll4_gbps > empirical_dram_roof_gbps) {
+            empirical_dram_roof_gbps = stream_read_unroll4_gbps;
+            empirical_roof_source = "stream_read_unroll4";
+        }
+        if (stream_copy_gbs > empirical_dram_roof_gbps) {
+            empirical_dram_roof_gbps = stream_copy_gbs;
+            empirical_roof_source = "stream_copy";
+        }
 
         // Control 3: Strided / row-blocked quantized layout access tax.
         struct StridedSpec {
@@ -1940,7 +1964,7 @@ int main(int argc, char** argv) {
                 buf_sink, buf_sink_stg, sink_bytes, &ck);
             cksum_strided_xor = (cksum_strided_xor * 16777619u) ^ ck;
             double eff_gbs = (double(logical_bytes) / st.median_us) / 1000.0;
-            double eff_pct = (eff_gbs / stream_read_gbs) * 100.0;
+            double eff_pct = (eff_gbs / empirical_dram_roof_gbps) * 100.0;
             strided_results.push_back({
                 sp.name, sp.block_bytes, num_rows, blocks_per_row, logical_bytes, st, eff_gbs, eff_pct});
         }
@@ -1980,7 +2004,7 @@ int main(int argc, char** argv) {
         if (cksum_fma_xor == 0u) {
             cksum_fma_xor = 1u;
         }
-        const double ridge_flop_per_byte = peak_fp32_gflops / stream_read_gbs;
+        const double ridge_flop_per_byte = peak_fp32_gflops / empirical_dram_roof_gbps;
 
         const double sb8_gbs = strided_results[0].effective_gbs;
         const double aos18_gbs = strided_results[1].effective_gbs;
@@ -2028,6 +2052,7 @@ int main(int argc, char** argv) {
         std::cout << "  \"checksums\": {\n";
         std::cout << "    \"fill_entropy\": " << cksum_fill << ",\n";
         std::cout << "    \"stream_read_uvec4\": " << cksum_read << ",\n";
+        std::cout << "    \"stream_read_unroll4\": " << cksum_read_unroll4 << ",\n";
         std::cout << "    \"stream_copy_uvec4\": " << cksum_copy << ",\n";
         std::cout << "    \"strided_qblock_read\": " << cksum_strided_xor << ",\n";
         std::cout << "    \"fma_intensity_sweep\": " << cksum_fma_xor << "\n";
@@ -2039,6 +2064,13 @@ int main(int argc, char** argv) {
         std::cout << "    \"p95_us\": " << fmt_f(st_read.p95_us, 4) << ",\n";
         std::cout << "    \"gbs\": " << fmt_f(stream_read_gbs, 6) << "\n";
         std::cout << "  },\n";
+        std::cout << "  \"stream_read_unroll4\": {\n";
+        std::cout << "    \"bytes\": " << size_bytes << ",\n";
+        std::cout << "    \"median_us\": " << fmt_f(st_read_unroll4.median_us, 4) << ",\n";
+        std::cout << "    \"iqr_us\": " << fmt_f(st_read_unroll4.iqr_us, 4) << ",\n";
+        std::cout << "    \"p95_us\": " << fmt_f(st_read_unroll4.p95_us, 4) << ",\n";
+        std::cout << "    \"gbs\": " << fmt_f(stream_read_unroll4_gbps, 6) << "\n";
+        std::cout << "  },\n";
         std::cout << "  \"stream_copy_uvec4\": {\n";
         std::cout << "    \"bytes\": " << copy_bytes << ",\n";
         std::cout << "    \"median_us\": " << fmt_f(st_copy.median_us, 4) << ",\n";
@@ -2047,7 +2079,10 @@ int main(int argc, char** argv) {
         std::cout << "    \"gbs\": " << fmt_f(stream_copy_gbs, 6) << "\n";
         std::cout << "  },\n";
         std::cout << "  \"stream_read_gbs\": " << fmt_f(stream_read_gbs, 6) << ",\n";
+        std::cout << "  \"stream_read_unroll4_gbps\": " << fmt_f(stream_read_unroll4_gbps, 6) << ",\n";
         std::cout << "  \"stream_copy_gbs\": " << fmt_f(stream_copy_gbs, 6) << ",\n";
+        std::cout << "  \"empirical_dram_roof_gbps\": " << fmt_f(empirical_dram_roof_gbps, 6) << ",\n";
+        std::cout << "  \"empirical_roof_source\": \"" << empirical_roof_source << "\",\n";
         std::cout << "  \"strided_modes\": {\n";
         for (size_t i = 0; i < strided_results.size(); ++i) {
             const auto& r = strided_results[i];

@@ -104,6 +104,10 @@ class EvalResult:
     spill_count: Optional[int] = None
     fill_count: Optional[int] = None
     dispatch_width: Optional[int] = None
+    cold_pool_mib: int = 0
+    cold_pool_slots: int = 1
+    cold_pool_bytes: Optional[int] = None
+    cache_assisted: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +140,10 @@ class AbbaResult:
     b_dispatch_width: Optional[int] = None
     effective_iters: Optional[int] = None
     baab_alternation: bool = False
+    cold_pool_mib: int = 0
+    cold_pool_slots: int = 1
+    cold_pool_bytes: Optional[int] = None
+    cache_assisted: Optional[bool] = None
 
 
 def _opt_int(d: Mapping[str, Any], key: str) -> Optional[int]:
@@ -226,6 +234,13 @@ def parse_eval_result_json(data: Mapping[str, Any], est_mib: float) -> EvalResul
         spill_count=_opt_int(data, "spill_count"),
         fill_count=_opt_int(data, "fill_count"),
         dispatch_width=_opt_int(data, "dispatch_width"),
+        cold_pool_mib=_opt_strict_int(data, "cold_pool_mib", default=0, min_val=0),
+        cold_pool_slots=_opt_strict_int(data, "cold_pool_slots", default=1, min_val=1),
+        cold_pool_bytes=_opt_int(data, "cold_pool_bytes"),
+        cache_assisted=(
+            None if "cache_assisted" not in data or data["cache_assisted"] is None
+            else _req_strict_bool(data, "cache_assisted")
+        ),
     )
 
 
@@ -437,10 +452,24 @@ def assert_safe_target(host: str, gpu_index: int) -> None:
         raise RuntimeError(f"Invalid GPU index {gpu_index}")
 
 
-def estimate_vram_mib(op: str, quant_type: str, m: int, n: int, k: int, b_type: str = "") -> float:
+def estimate_vram_mib(
+    op: str,
+    quant_type: str,
+    m: int,
+    n: int,
+    k: int,
+    b_type: str = "",
+    cold_pool_mib: int = 0,
+) -> float:
     """Conservative upper-bound estimate of device VRAM allocated by vk_runner (MiB)."""
+    if type(cold_pool_mib) is not int or cold_pool_mib < 0:
+        raise ValueError(f"cold_pool_mib must be non-negative int, got {cold_pool_mib!r}")
     q = QUANT_SPECS[quant_type]
     a_bytes = (m * k // q["block_k"]) * q["block_bytes"]
+    pool_slots = 1
+    if cold_pool_mib > 0 and a_bytes > 0:
+        pool_slots = max(1, min(2048, (cold_pool_mib * 1024 * 1024 + a_bytes - 1) // a_bytes))
+    effective_a_bytes = a_bytes * pool_slots
     padded_n = max(n, 128) if op.startswith("mul_mm") else n
     if op in ("mul_mat_vecq", "mul_mmq") or b_type == "q8_1_x4":
         b_bytes = padded_n * ((k + 127) // 128) * 144
@@ -448,9 +477,9 @@ def estimate_vram_mib(op: str, quant_type: str, m: int, n: int, k: int, b_type: 
         b_elem = 4 if b_type == "f32" else 2
         b_bytes = padded_n * k * b_elem
     d_bytes = m * n * 4
-    # Include transient upload/download staging buffer max(a, b, d)
+    # Include transient upload/download staging buffer max(a, b, d) (single-slot staging)
     staging = max(a_bytes, b_bytes, d_bytes)
-    total = a_bytes + b_bytes + d_bytes + staging + (4 * 1024 * 1024)
+    total = effective_a_bytes + b_bytes + d_bytes + staging + (4 * 1024 * 1024)
     return total / (1024.0 * 1024.0)
 
 
@@ -775,9 +804,12 @@ def run_remote_eval(
     seed: int = 42,
     profile: Optional[DeviceProfile] = None,
     env_overrides: Tuple[Tuple[str, str], ...] = (),
+    cold_pool_mib: int = 0,
 ) -> EvalResult:
     """Safely evaluate one compiled SPIR-V kernel on remote GPU via vk_runner."""
     assert_safe_target(host, gpu_index)
+    if type(cold_pool_mib) is not int or cold_pool_mib < 0:
+        raise ValueError(f"cold_pool_mib must be non-negative int, got {cold_pool_mib!r}")
     if env_overrides:
         unsupported = [k_env for k_env, _ in env_overrides if k_env not in REMOTE_FORWARDED_ENV_KEYS]
         if unsupported:
@@ -788,6 +820,7 @@ def run_remote_eval(
     prof = resolve_device_profile(genome.device_profile, profile=profile)
     b_type = mul_mm_b_type(genome, prof)
     runner_op = _runner_op_name(genome)
+    # Single-slot floor check (vk_runner safely caps cold_pool_slots to max_vram_mib)
     est_mib = estimate_vram_mib(genome.op, genome.quant_type, m, n, k, b_type=b_type)
     if est_mib > vram_cap:
         return EvalResult(False, False, 1.0, 0.0, 0.0, 0, None, None, None, None, None, 0.0, 0.0, est_mib, (), f"Estimated VRAM {est_mib:.1f} MiB > guard {vram_cap:.1f} MiB")
@@ -810,9 +843,13 @@ def run_remote_eval(
         "--max-vram-mib", f"{vram_cap:.1f}",
         *dev_args,
         "--warmup", str(warmup), "--iters", str(iters), "--rounds", str(rounds), "--seed", str(seed),
+    ]
+    if cold_pool_mib > 0:
+        args.extend(["--cold-pool-mib", str(cold_pool_mib)])
+    args.extend([
         "--spv", remote_spv,
         *_runner_flags(genome, emitted, ""),
-    ]
+    ])
     run_part = (f"{vk_env} " if vk_env else "") + " ".join(shlex.quote(a) for a in args)
     if adb_mode:
         rc, out_s, err_s, pulled_data = _adb_run_and_pull_json(
@@ -913,6 +950,13 @@ def parse_abba_result_json(data: Mapping[str, Any], est_mib: float) -> AbbaResul
         b_dispatch_width=_opt_int(b, "dispatch_width"),
         effective_iters=_opt_int(data, "effective_iters"),
         baab_alternation=_opt_strict_bool(data, "baab_alternation", default=False),
+        cold_pool_mib=_opt_strict_int(data, "cold_pool_mib", default=0, min_val=0),
+        cold_pool_slots=_opt_strict_int(data, "cold_pool_slots", default=1, min_val=1),
+        cold_pool_bytes=_opt_int(data, "cold_pool_bytes"),
+        cache_assisted=(
+            None if "cache_assisted" not in data or data["cache_assisted"] is None
+            else _req_strict_bool(data, "cache_assisted")
+        ),
     )
 
 
@@ -936,9 +980,12 @@ def _run_remote_paired_runner(
     auto_min_leg_ms: float,
     profile: Optional[DeviceProfile],
     env_overrides: Tuple[Tuple[str, str], ...],
+    cold_pool_mib: int = 0,
 ) -> Tuple[Optional[Dict[str, Any]], float, str]:
     """Execute vk_runner in paired 'abba' or 'aa' mode with strict safety & device checks."""
     assert_safe_target(host, gpu_index)
+    if type(cold_pool_mib) is not int or cold_pool_mib < 0:
+        raise ValueError(f"cold_pool_mib must be non-negative int, got {cold_pool_mib!r}")
     min_leg_ms = _req_finite_float(auto_min_leg_ms, "auto_min_leg_ms", min_val=0.0)
     if env_overrides:
         unsupported = [k_env for k_env, _ in env_overrides if k_env not in REMOTE_FORWARDED_ENV_KEYS]
@@ -981,6 +1028,8 @@ def _run_remote_paired_runner(
     ]
     if min_leg_ms > 0.0:
         args.extend(["--auto-min-leg-ms", f"{min_leg_ms:.3f}"])
+    if cold_pool_mib > 0:
+        args.extend(["--cold-pool-mib", str(cold_pool_mib)])
     args.extend([
         "--spv", remote_spv_a,
         *_runner_flags(genome_a, emitted_a, ""),
@@ -1037,6 +1086,7 @@ def run_remote_abba(
     profile: Optional[DeviceProfile] = None,
     env_overrides: Tuple[Tuple[str, str], ...] = (),
     auto_min_leg_ms: float = 0.0,
+    cold_pool_mib: int = 0,
 ) -> AbbaResult:
     """Run interleaved A-B-B-A / B-A-A-B verification + timing on identical GPU buffers."""
     data, est_mib, err = _run_remote_paired_runner(
@@ -1044,6 +1094,7 @@ def run_remote_abba(
         host=host, gpu_index=gpu_index, max_vram_mib=max_vram_mib,
         warmup=warmup, iters=iters, rounds=rounds, seed=seed,
         auto_min_leg_ms=auto_min_leg_ms, profile=profile, env_overrides=env_overrides,
+        cold_pool_mib=cold_pool_mib,
     )
     if data is None:
         return AbbaResult(False, False, False, False, 1.0, 1.0, 0.0, None, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, est_mib, err)
@@ -1066,6 +1117,7 @@ def calibrate_aa_noise_floor(
     auto_min_leg_ms: float = 0.0,
     profile: Optional[DeviceProfile] = None,
     env_overrides: Tuple[Tuple[str, str], ...] = (),
+    cold_pool_mib: int = 0,
 ) -> Tuple[float, float, float]:
     """Run A/A self-calibration via vk_runner and return (noise_floor_pct, ci95_low_pct, ci95_high_pct)."""
     data, est_mib, err = _run_remote_paired_runner(
@@ -1073,6 +1125,7 @@ def calibrate_aa_noise_floor(
         host=host, gpu_index=gpu_index, max_vram_mib=max_vram_mib,
         warmup=warmup, iters=iters, rounds=rounds, seed=seed,
         auto_min_leg_ms=auto_min_leg_ms, profile=profile, env_overrides=env_overrides,
+        cold_pool_mib=cold_pool_mib,
     )
     if data is None:
         raise RuntimeError(f"A/A calibration failed on {host}: {err}")

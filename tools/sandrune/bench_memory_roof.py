@@ -162,7 +162,7 @@ void main() {
         }
         uvec4 v = (a0 ^ a1) ^ (a2 ^ a3);
         h = v.x ^ v.y ^ v.z ^ v.w;
-    } else {
+    } else if (pc.param0 == 2u) {
         // Mode 2: 2x-unrolled contiguous per-WG 64-bit uvec2 stream.
         uint cnt2 = pc.count * 2u;
         uint n_chunks = cnt2 / 512u;
@@ -182,6 +182,27 @@ void main() {
         }
         uvec2 v = a0 ^ a1;
         h = v.x ^ v.y;
+    } else {
+        // Mode 3: 4x-unrolled grid-stride coalesced 128-bit uvec4 stream (saturates wide UMA/VRAM channels).
+        uint stride = gl_NumWorkGroups.x * 256u;
+        uint step4 = stride * 4u;
+        uint limit4 = (pc.count > stride * 3u) ? (pc.count - stride * 3u) : 0u;
+        uvec4 a0 = uvec4(0u);
+        uvec4 a1 = uvec4(0u);
+        uvec4 a2 = uvec4(0u);
+        uvec4 a3 = uvec4(0u);
+        uint idx = gl_GlobalInvocationID.x;
+        for (; idx < limit4; idx += step4) {
+            a0 ^= src_data[idx];
+            a1 ^= src_data[idx + stride];
+            a2 ^= src_data[idx + stride * 2u];
+            a3 ^= src_data[idx + stride * 3u];
+        }
+        for (; idx < pc.count; idx += stride) {
+            a0 ^= src_data[idx];
+        }
+        uvec4 v = (a0 ^ a1) ^ (a2 ^ a3);
+        h = v.x ^ v.y ^ v.z ^ v.w;
     }
     // Full-coverage epilogue outside the timed inner loop (2 barriers, 1 atomicAdd/WG):
     // every invocation across every workgroup mixes its accumulator with its global ID
@@ -747,6 +768,30 @@ def validate_silicon_roof_receipt(obj: Any) -> dict[str, Any]:
     require(abs(stream_read_gbs - sr_blk_gbs) <= 1e-4, "stream_read_gbs disagrees with stream_read_uvec4.gbs")
     require(abs(stream_copy_gbs - sc_blk_gbs) <= 1e-4, "stream_copy_gbs disagrees with stream_copy_uvec4.gbs")
 
+    sru4_gbs = 0.0
+    if "stream_read_unroll4" in root and root["stream_read_unroll4"] is not None:
+        s_ru4 = _strict_dict(root.get("stream_read_unroll4"), "receipt.stream_read_unroll4")
+        require(_strict_int(s_ru4.get("bytes"), "stream_read_unroll4.bytes") > 0, "stream_read_unroll4.bytes <= 0")
+        _validate_timing_block(s_ru4, "stream_read_unroll4")
+        sru4_gbs = _strict_number(s_ru4.get("gbs"), "stream_read_unroll4.gbs")
+        require(sru4_gbs > 0.0, "stream_read_unroll4.gbs must be > 0")
+    if "stream_read_unroll4_gbps" in root and root["stream_read_unroll4_gbps"] is not None:
+        top_ru4 = _strict_number(root.get("stream_read_unroll4_gbps"), "receipt.stream_read_unroll4_gbps")
+        require(top_ru4 > 0.0, "stream_read_unroll4_gbps must be > 0")
+        if sru4_gbs > 0.0:
+            require(
+                abs(top_ru4 - sru4_gbs) <= 1e-4,
+                "stream_read_unroll4_gbps disagrees with stream_read_unroll4.gbs",
+            )
+        sru4_gbs = top_ru4
+    if "empirical_dram_roof_gbps" in root and root["empirical_dram_roof_gbps"] is not None:
+        emp_roof = _strict_number(root.get("empirical_dram_roof_gbps"), "receipt.empirical_dram_roof_gbps")
+        expected_floor = max(stream_read_gbs, sru4_gbs, stream_copy_gbs)
+        require(
+            emp_roof + 1e-4 >= expected_floor,
+            f"empirical_dram_roof_gbps ({emp_roof}) < max(read, unroll4, copy) ({expected_floor})",
+        )
+
     s_modes = _strict_dict(root.get("strided_modes"), "receipt.strided_modes")
     eff_map = _strict_dict(root.get("layout_efficiency_pct"), "receipt.layout_efficiency_pct")
     require(set(s_modes.keys()) == set(STRIDED_MODES), f"strided_modes keys mismatch: {sorted(s_modes.keys())}")
@@ -793,6 +838,43 @@ def validate_silicon_roof_receipt(obj: Any) -> dict[str, Any]:
 ROOF_FLOOR_PCT = 99.0
 ROOF_GOAL_PCT = 99.9
 ROOF_ANOMALY_PCT = 100.5
+COLD_DRAM_THRESHOLD_BYTES = 64 * 1024 * 1024
+
+
+def get_empirical_dram_roof_gbps(receipt: Mapping[str, Any]) -> float:
+    """Return max(stream_read_gbs, stream_read_unroll4_gbps, stream_copy_gbs, empirical_dram_roof_gbps)."""
+    vals = [
+        _strict_number(receipt.get("stream_read_gbs"), "receipt.stream_read_gbs"),
+        _strict_number(receipt.get("stream_copy_gbs"), "receipt.stream_copy_gbs"),
+    ]
+    if "stream_read_unroll4_gbps" in receipt and receipt["stream_read_unroll4_gbps"] is not None:
+        vals.append(_strict_number(receipt["stream_read_unroll4_gbps"], "receipt.stream_read_unroll4_gbps"))
+    if "empirical_dram_roof_gbps" in receipt and receipt["empirical_dram_roof_gbps"] is not None:
+        vals.append(_strict_number(receipt["empirical_dram_roof_gbps"], "receipt.empirical_dram_roof_gbps"))
+    roof = max(vals)
+    require(roof > 0.0, f"empirical_dram_roof_gbps must be > 0, got {roof}")
+    return roof
+
+
+def classify_calibration_status(
+    pct_empirical_roof: float,
+    cold_pool_bytes: int | None = None,
+    *,
+    cold_threshold_bytes: int = COLD_DRAM_THRESHOLD_BYTES,
+) -> str:
+    """Classify physical DRAM roof calibration honesty relative to working-set residency."""
+    pct = _strict_number(pct_empirical_roof, "pct_empirical_roof")
+    if cold_pool_bytes is not None:
+        cpb = _strict_int(cold_pool_bytes, "cold_pool_bytes")
+        require(cpb >= 0, f"cold_pool_bytes must be >= 0, got {cpb}")
+        if cpb >= cold_threshold_bytes and pct > ROOF_ANOMALY_PCT:
+            return "roof_under_calibrated"
+        if cpb < cold_threshold_bytes and pct > 100.0:
+            return "cache_assisted_over_100"
+        return "valid_dram_bound"
+    if pct > ROOF_ANOMALY_PCT:
+        return "roof_under_calibrated"
+    return "valid_dram_bound"
 
 
 def compute_physics_saturation(
@@ -800,6 +882,8 @@ def compute_physics_saturation(
     stream_read_gbs: float,
     spec_gbs: float | None = None,
     ci95_low_gbs: float | None = None,
+    *,
+    cold_pool_bytes: int | None = None,
 ) -> dict[str, Any]:
     """
     Compute saturation relative to TRUE empirical DRAM read roof vs datasheet spec.
@@ -850,19 +934,26 @@ def compute_physics_saturation(
     else:
         band = "below_floor"
 
+    cal_status = classify_calibration_status(pct_empirical, cold_pool_bytes=cold_pool_bytes)
+
     out: dict[str, Any] = {
         "measured_gbs": m,
         "stream_read_gbs": sr,
+        "empirical_dram_roof_gbps": sr,
         "pct_of_empirical_roof": pct_empirical,
+        "pct_empirical_roof": pct_empirical,
         "ci95_low_pct": ci95_low_pct,
         "headroom_to_empirical_gbs": headroom,
         "exceeds_empirical_roof": exceeds_empirical,
         "saturation_band": band,
         "roof_verdict": band,
+        "calibration_status": cal_status,
+        "cold_pool_bytes": cold_pool_bytes,
         "floor_pct": ROOF_FLOOR_PCT,
         "goal_pct": ROOF_GOAL_PCT,
         "spec_gbs": None,
         "pct_of_spec_bw": None,
+        "pct_spec_bw": None,
         "roof_to_spec_ratio_pct": None,
         "spec_vs_empirical_gap_pct": None,
     }
@@ -878,6 +969,7 @@ def compute_physics_saturation(
         out.update({
             "spec_gbs": sp,
             "pct_of_spec_bw": pct_spec,
+            "pct_spec_bw": pct_spec,
             "roof_to_spec_ratio_pct": roof_to_spec,
             "spec_vs_empirical_gap_pct": spec_gap,
         })
@@ -1047,6 +1139,7 @@ def run_probe_adb(
     min_avail_mib: int = 512,
     max_temp_c: float = 55.0,
     remote_dir: str = ADB_ROOF_DIR,
+    cold_pool_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Push Android vk_roof_probe + SPIR-V shaders via adb, execute with thermal/mem guards, and pull JSON receipt."""
     require(type(device) is int and device >= 0, f"device must be non-negative int, got {device!r}")
@@ -1146,17 +1239,23 @@ def run_probe_adb(
                 pass
 
     if spec_gbs is not None or measured_gbs is not None:
+        emp_roof = get_empirical_dram_roof_gbps(receipt)
         target_gbs = (
             measured_gbs
             if measured_gbs is not None
             else receipt["strided_modes"]["sb8_144b"]["effective_gbs"]
         )
+        eff_cold_bytes = (
+            cold_pool_bytes
+            if cold_pool_bytes is not None
+            else (None if measured_gbs is not None else int(receipt["config"]["size_bytes"]))
+        )
         receipt["calibration"] = {
             "empirical_roof_vs_spec": compute_physics_saturation(
-                receipt["stream_read_gbs"], receipt["stream_read_gbs"], spec_gbs
+                emp_roof, emp_roof, spec_gbs, cold_pool_bytes=int(receipt["config"]["size_bytes"])
             ),
             "target_workload": compute_physics_saturation(
-                target_gbs, receipt["stream_read_gbs"], spec_gbs
+                target_gbs, emp_roof, spec_gbs, cold_pool_bytes=eff_cold_bytes
             ),
             "target_label": "measured_gbs" if measured_gbs is not None else "strided_sb8_144b",
         }
@@ -1179,6 +1278,7 @@ def run_probe(
     adb_target: str | None = None,
     min_avail_mib: int = 512,
     max_temp_c: float = 55.0,
+    cold_pool_bytes: int | None = None,
 ) -> dict[str, Any]:
     if adb_target is not None:
         return run_probe_adb(
@@ -1195,6 +1295,7 @@ def run_probe(
             validate_spirv=validate_spirv,
             min_avail_mib=min_avail_mib,
             max_temp_c=max_temp_c,
+            cold_pool_bytes=cold_pool_bytes,
         )
     require(type(device) is int and device >= 0, f"device must be non-negative int, got {device!r}")
     require(type(size_mib) is int and 4 <= size_mib <= 2048, f"size_mib must be int in [4, 2048], got {size_mib!r}")
@@ -1242,17 +1343,23 @@ def run_probe(
         receipt = validate_silicon_roof_receipt(parsed)
 
     if spec_gbs is not None or measured_gbs is not None:
+        emp_roof = get_empirical_dram_roof_gbps(receipt)
         target_gbs = (
             measured_gbs
             if measured_gbs is not None
             else receipt["strided_modes"]["sb8_144b"]["effective_gbs"]
         )
+        eff_cold_bytes = (
+            cold_pool_bytes
+            if cold_pool_bytes is not None
+            else (None if measured_gbs is not None else int(receipt["config"]["size_bytes"]))
+        )
         receipt["calibration"] = {
             "empirical_roof_vs_spec": compute_physics_saturation(
-                receipt["stream_read_gbs"], receipt["stream_read_gbs"], spec_gbs
+                emp_roof, emp_roof, spec_gbs, cold_pool_bytes=int(receipt["config"]["size_bytes"])
             ),
             "target_workload": compute_physics_saturation(
-                target_gbs, receipt["stream_read_gbs"], spec_gbs
+                target_gbs, emp_roof, spec_gbs, cold_pool_bytes=eff_cold_bytes
             ),
             "target_label": "measured_gbs" if measured_gbs is not None else "strided_sb8_144b",
         }
@@ -1289,6 +1396,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_p.add_argument("--spv-dir", type=Path, default=None)
     run_p.add_argument("--spec-gbs", type=float, default=None)
     run_p.add_argument("--measured-gbs", type=float, default=None)
+    run_p.add_argument("--cold-pool-bytes", type=int, default=None)
     run_p.add_argument("--validate-spirv", action="store_true")
     run_p.add_argument("--adb-target", type=str, default=None, help="Android adb target (adb:default or adb:<serial>)")
     run_p.add_argument("--min-avail-mib", type=int, default=512, help="Android /proc/meminfo MemAvailable floor (MiB)")
@@ -1299,6 +1407,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     cal_p.add_argument("--receipt", type=Path, required=True)
     cal_p.add_argument("--measured-gbs", type=float, required=True)
     cal_p.add_argument("--spec-gbs", type=float, default=None)
+    cal_p.add_argument("--cold-pool-bytes", type=int, default=None)
 
     args = ap.parse_args(list(argv) if argv is not None else None)
     if args.cmd == "emit-spv":
@@ -1322,6 +1431,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             adb_target=args.adb_target,
             min_avail_mib=args.min_avail_mib,
             max_temp_c=args.max_temp_c,
+            cold_pool_bytes=args.cold_pool_bytes,
         )
         text = canonical_json_dumps(receipt, indent=2)
         if args.out is not None:
@@ -1331,7 +1441,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.cmd == "calibrate":
         receipt = load_receipt_json(args.receipt)
-        cal = compute_physics_saturation(args.measured_gbs, receipt["stream_read_gbs"], args.spec_gbs)
+        emp_roof = get_empirical_dram_roof_gbps(receipt)
+        cal = compute_physics_saturation(
+            args.measured_gbs,
+            emp_roof,
+            args.spec_gbs,
+            cold_pool_bytes=args.cold_pool_bytes,
+        )
         print(canonical_json_dumps(cal, indent=2))
         return 0
     return 1

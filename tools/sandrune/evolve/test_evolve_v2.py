@@ -1701,5 +1701,154 @@ class TestEvolveV21DogfoodRegressions(unittest.TestCase):
             verify_sealed_profile(bad_resigned)
 
 
+    def test_cold_dram_roof_calibrator_vk_runner_and_roof_probe(self) -> None:
+        from tools.sandrune import bench_memory_roof as bmr
+        from tools.sandrune.evolve.hardware_eval import (
+            parse_abba_result_json,
+            parse_eval_result_json,
+        )
+
+        gxx = shutil.which("g++")
+        if not gxx:
+            self.skipTest("g++ required for strict C++17 compile checks")
+
+        vk_cpp = REPO_ROOT / "tools" / "sandrune" / "evolve" / "vk_runner.cpp"
+        roof_cpp = REPO_ROOT / "tools" / "sandrune" / "vk_roof_probe.cpp"
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            vk_bin = td_p / "vk_runner_cold_test"
+            roof_bin = td_p / "vk_roof_probe_cold_test"
+
+            # 1. Both C++17 probes compile cleanly under -std=c++17 -O2 -Wall -Wextra -Werror -pedantic
+            for src_p, out_p in ((vk_cpp, vk_bin), (roof_cpp, roof_bin)):
+                comp = subprocess.run(
+                    [gxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic", str(src_p), "-ldl", "-o", str(out_p)],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(comp.returncode, 0, f"{src_p.name} compile failed: {comp.stderr}")
+
+            # 2. vk_runner --cold-pool-mib argument parsing (reject negative/invalid/huge values)
+            for bad_val in ("-1", "abc", "16385"):
+                p_bad = subprocess.run(
+                    [str(vk_bin), "--cold-pool-mib", bad_val, "--spv", "dummy.spv"],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(p_bad.returncode, 2, f"Expected exit 2 for --cold-pool-mib {bad_val}: {p_bad.stderr}")
+
+            # 3. Live Lavapipe execution of vk_runner --cold-pool-mib 16 (eval + abba + VRAM cap)
+            lvp_icd = Path("/usr/share/vulkan/icd.d/lvp_icd.json")
+            if HAS_GLSLC and lvp_icd.is_file():
+                prof = get_device_profile("cpu_avx2_neon")
+                g = baseline_genome(prof, "mul_mat_vec_fp", "q4_0", 256, 1, 512)
+                em = emit_and_compile(g, prof, out_dir=td_p / "spv")
+                self.assertTrue(em.spirv_valid, em.validation_msg)
+                env = {**os.environ, "VK_DRIVER_FILES": str(lvp_icd)}
+
+                base_args = [
+                    str(vk_bin),
+                    "--op", "mul_mat_vec_fp",
+                    "--quant", "q4_0",
+                    "--b-type", "f32",
+                    "--m", "256", "--n", "1", "--k", "512",
+                    "--warmup", "1", "--iters", "4", "--rounds", "2",
+                    "--spv", str(em.spv_path),
+                    "--wg-denoms", ",".join(str(x) for x in em.wg_denoms),
+                    "--spec", ",".join(str(x) for x in em.spec_constants),
+                ]
+
+                # 3a. Cold pool 16 MiB in eval mode: cold_pool_slots > 1, parity_ok=True
+                r_eval = subprocess.run(
+                    [*base_args, "--mode", "eval", "--max-vram-mib", "128", "--cold-pool-mib", "16"],
+                    env=env, text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(r_eval.returncode, 0, r_eval.stderr)
+                d_eval = json.loads(r_eval.stdout.strip())
+                self.assertTrue(d_eval["parity_ok"])
+                self.assertEqual(d_eval["cold_pool_mib"], 16)
+                self.assertGreater(d_eval["cold_pool_slots"], 1)
+                self.assertGreaterEqual(d_eval["cold_pool_bytes"], 16 * 1024 * 1024)
+                self.assertTrue(d_eval["cache_assisted"])
+                ev_obj = parse_eval_result_json(d_eval, 16.0)
+                self.assertEqual(ev_obj.cold_pool_mib, 16)
+                self.assertEqual(ev_obj.cold_pool_slots, d_eval["cold_pool_slots"])
+                self.assertEqual(ev_obj.cold_pool_bytes, d_eval["cold_pool_bytes"])
+                self.assertTrue(ev_obj.cache_assisted)
+
+                # 3b. Legacy single-buffer mode (--cold-pool-mib 0)
+                r_zero = subprocess.run(
+                    [*base_args, "--mode", "eval", "--max-vram-mib", "128", "--cold-pool-mib", "0"],
+                    env=env, text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(r_zero.returncode, 0, r_zero.stderr)
+                d_zero = json.loads(r_zero.stdout.strip())
+                self.assertTrue(d_zero["parity_ok"])
+                self.assertEqual(d_zero["cold_pool_mib"], 0)
+                self.assertEqual(d_zero["cold_pool_slots"], 1)
+
+                # 3c. VRAM safety cap: requesting --cold-pool-mib 128 under --max-vram-mib 24 must cap slots and never OOM
+                r_cap = subprocess.run(
+                    [*base_args, "--mode", "eval", "--max-vram-mib", "24", "--cold-pool-mib", "128"],
+                    env=env, text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(r_cap.returncode, 0, r_cap.stderr)
+                d_cap = json.loads(r_cap.stdout.strip())
+                self.assertTrue(d_cap["parity_ok"])
+                self.assertGreater(d_cap["cold_pool_slots"], 1)
+                self.assertLess(d_cap["vram_peak_mib"], 24.0)
+
+                # 3d. ABBA mode with --cold-pool-mib 16 preserves ab_parity_ok=True and JSON roundtrip
+                r_abba = subprocess.run(
+                    [
+                        *base_args,
+                        "--mode", "abba",
+                        "--max-vram-mib", "128",
+                        "--cold-pool-mib", "16",
+                        "--spv-b", str(em.spv_path),
+                        "--wg-denoms-b", ",".join(str(x) for x in em.wg_denoms),
+                        "--spec-b", ",".join(str(x) for x in em.spec_constants),
+                    ],
+                    env=env, text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(r_abba.returncode, 0, r_abba.stderr)
+                d_abba = json.loads(r_abba.stdout.strip())
+                self.assertTrue(d_abba["ab_parity_ok"])
+                self.assertGreater(d_abba["cold_pool_slots"], 1)
+                ab_obj = parse_abba_result_json(d_abba, 16.0)
+                self.assertEqual(ab_obj.cold_pool_mib, 16)
+                self.assertEqual(ab_obj.cold_pool_slots, d_abba["cold_pool_slots"])
+                self.assertTrue(ab_obj.cache_assisted)
+
+        # 4. Physical calibration_status classification across bench_memory_roof + flywheel
+        self.assertEqual(bmr.classify_calibration_status(98.5, 128 * 1024 * 1024), "valid_dram_bound")
+        self.assertEqual(bmr.classify_calibration_status(100.4, 128 * 1024 * 1024), "valid_dram_bound")
+        self.assertEqual(bmr.classify_calibration_status(100.6, 128 * 1024 * 1024), "roof_under_calibrated")
+        self.assertEqual(bmr.classify_calibration_status(100.1, 16 * 1024 * 1024), "cache_assisted_over_100")
+        self.assertEqual(bmr.classify_calibration_status(99.2, 16 * 1024 * 1024), "valid_dram_bound")
+
+        agx = get_device_profile("apple_agx_m1")
+        diag_under = diagnose_ceiling_gap(
+            agx, "mul_mat_vecq", "q4_0", 4096, 1, 14336, 100.0,
+            measured_stream_bw_gbs=100.0, cold_pool_bytes=128 * 1024 * 1024,
+        )
+        self.assertEqual(diag_under.calibration_status, "roof_under_calibrated")
+        diag_cache = diagnose_ceiling_gap(
+            agx, "mul_mat_vecq", "q4_0", 4096, 1, 14336, 100.0,
+            measured_stream_bw_gbs=100.0, cold_pool_bytes=16 * 1024 * 1024,
+        )
+        self.assertEqual(diag_cache.calibration_status, "cache_assisted_over_100")
+        diag_valid = diagnose_ceiling_gap(
+            agx, "mul_mat_vecq", "q4_0", 4096, 1, 14336, 500.0,
+            measured_stream_bw_gbs=100.0, cold_pool_bytes=128 * 1024 * 1024,
+        )
+        self.assertEqual(diag_valid.calibration_status, "valid_dram_bound")
+        self.assertIn("pct_empirical_roof", diag_valid.to_dict())
+        self.assertIn("pct_spec_bw", diag_valid.to_dict())
+
+
 if __name__ == "__main__":
     unittest.main()
