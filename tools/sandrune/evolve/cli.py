@@ -494,6 +494,44 @@ def _cmd_unified_gate(args: argparse.Namespace) -> int:
     return 0 if verdict.admitted else 1
 
 
+def _cmd_baremetal_cpu(args: argparse.Namespace) -> int:
+    from .baremetal_cpu_eval import evolve_baremetal_cpu
+
+    report = evolve_baremetal_cpu(
+        args.quant,
+        isa=args.isa,
+        m=args.m,
+        k=args.k,
+        budget=args.budget,
+        rounds=args.rounds,
+        iters_per_sample=args.iters,
+        threads=args.threads,
+        seed=args.seed,
+        measure_stream_roof=(not args.no_stream_roof),
+        stream_size_mib=args.stream_size_mib,
+        stream_rounds=args.stream_rounds,
+    )
+    if args.json_out:
+        out_path = Path(args.json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps(report, indent=2, allow_nan=False))
+    else:
+        roof_str = (
+            f" stream_read={report['stream_read_gbps']:.2f}GB/s pct_roof={report['pct_stream_roof']:.1f}%"
+            if report["stream_read_gbps"] is not None
+            else ""
+        )
+        print(
+            f"BAREMETAL_CPU_EVOLVE quant={report['quant_type']} isa={report['isa']} threads={report['threads']} "
+            f"aa_noise={report['noise_floor_pct']:.2f}% best_id={report['best_genome_id']} "
+            f"best_gbps={report['best_gbps']:.2f}GB/s speedup={report['best_speedup_pct']:+.2f}% "
+            f"admitted={report['winner_admitted']}{roof_str}"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python3 -m tools.sandrune.evolve", description="Sandrune-Evolve GF(2) + Constrained MAP-Elites engine")
     sub = p.add_subparsers(dest="subcommand", required=True)
@@ -579,6 +617,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ug.add_argument("--expected-cert-profile", default=None)
     sp_ug.add_argument("--json", action="store_true")
     sp_ug.set_defaults(func=_cmd_unified_gate)
+
+    sp_bm = sub.add_parser("baremetal-cpu", help="Run multi-threaded hardware-SIMD bare-metal CPU micro-kernel evolution + STREAM roof probe")
+    sp_bm.add_argument("--quant", default="q4_0", choices=["q4_0", "q8_0", "q4_K", "q6_K"])
+    sp_bm.add_argument("--isa", default=None, choices=["avx2", "neon", "scalar"])
+    sp_bm.add_argument("--m", type=int, default=512)
+    sp_bm.add_argument("--k", type=int, default=1024)
+    sp_bm.add_argument("--budget", type=int, default=6)
+    sp_bm.add_argument("--rounds", type=int, default=6)
+    sp_bm.add_argument("--iters", type=int, default=10)
+    sp_bm.add_argument("--threads", type=int, default=0, help="Worker threads (0 = auto online cores)")
+    sp_bm.add_argument("--stream-size-mib", type=int, default=64, help="Per-array MiB for empirical STREAM roof probe")
+    sp_bm.add_argument("--stream-rounds", type=int, default=5, help="Measured rounds for empirical STREAM roof probe")
+    sp_bm.add_argument("--no-stream-roof", action="store_true", help="Skip empirical STREAM roof probe")
+    sp_bm.add_argument("--seed", type=int, default=42)
+    sp_bm.add_argument("--json-out", default="")
+    sp_bm.add_argument("--json", action="store_true")
+    sp_bm.set_defaults(func=_cmd_baremetal_cpu)
 
     return p
 

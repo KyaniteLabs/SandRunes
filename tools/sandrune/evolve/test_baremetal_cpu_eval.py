@@ -161,15 +161,220 @@ class TestBaremetalCpuEval(unittest.TestCase):
 
         # Verify A/A noise floor calibration and bounded search end-to-end
         report = bce.search_baremetal_cpu_kernels(
-            "q4_0", isa=host_isa, m=128, k=512, budget=2, rounds=2, iters_per_sample=4, seed=123
+            "q4_0",
+            isa=host_isa,
+            m=128,
+            k=512,
+            budget=2,
+            rounds=2,
+            iters_per_sample=4,
+            threads=2,
+            seed=123,
+            stream_size_mib=8,
+            stream_rounds=2,
         )
         self.assertEqual(report["quant_type"], "q4_0")
         self.assertEqual(report["isa"], host_isa)
+        self.assertEqual(report["threads"], 2)
         self.assertGreaterEqual(report["noise_floor_pct"], 0.0)
+        self.assertIsNotNone(report["stream_read_gbps"])
+        self.assertGreater(report["stream_read_gbps"], 0.0)
+        self.assertIsNotNone(report["pct_stream_roof"])
+        self.assertGreater(report["pct_stream_roof"], 0.0)
+        self.assertEqual(report["roof_floor_pct"], 99.0)
+        self.assertEqual(report["roof_goal_pct"], 99.9)
         self.assertEqual(len(report["evaluations"]), 2)
         for ev in report["evaluations"]:
             self.assertTrue(ev["result"]["ok"])
             self.assertTrue(ev["result"]["ab_parity_ok"])
+
+    def test_emitted_neon_sdot_avx2_zero_spill_and_portable_barrier(self) -> None:
+        # 1. ARM64 NEON emission: real <arm_neon.h> + vdotq_s32 + vaddvq_s32 + ARMv8.0 fallback, no v8i8/pthread_barrier_t
+        for q in bce.VALID_QUANTS:
+            na = bce.baseline_cpu_genome(q, isa="neon")
+            nb = bce.BaremetalCpuGenome(q, "neon", rows_per_iter=4, k_unroll=2, prefetch_dist=1, simd_width=128)
+            hsrc = bce._emit_harness_source(na, nb)
+            self.assertIn("#include <arm_neon.h>", hsrc)
+            self.assertIn("vdotq_s32", hsrc)
+            self.assertIn("vaddvq_s32", hsrc)
+            self.assertIn("vmull_s8", hsrc)
+            self.assertIn("vmlal_s8", hsrc)
+            self.assertIn("vpadalq_s16", hsrc)
+            self.assertIn("vaddlvq_s32", hsrc)
+            self.assertIn("bm_barrier_t", hsrc)
+            self.assertNotIn("pthread_barrier_t", hsrc)
+            self.assertNotIn("ev_dot8_", hsrc)
+            self.assertNotIn("v8i8", hsrc)
+
+        # 2. AVX2 emission: zero-spill in-register hsum + F16C + optional AVX-VNNI, no int32_t arr[8] stack copy
+        for q in bce.VALID_QUANTS:
+            xa = bce.baseline_cpu_genome(q, isa="avx2")
+            xb = bce.BaremetalCpuGenome(q, "avx2", rows_per_iter=4, k_unroll=2, prefetch_dist=1, simd_width=256)
+            hsrc = bce._emit_harness_source(xa, xb)
+            self.assertIn("#include <immintrin.h>", hsrc)
+            self.assertIn("_mm256_extracti128_si256", hsrc)
+            self.assertIn("_mm_add_epi32", hsrc)
+            self.assertIn("_mm_shuffle_epi32", hsrc)
+            self.assertIn("_cvtsh_ss", hsrc)
+            self.assertIn("_mm256_dpbusd_epi32", hsrc)
+            self.assertIn("bm_barrier_t", hsrc)
+            self.assertNotIn("pthread_barrier_t", hsrc)
+            self.assertNotIn("int32_t arr[8]", hsrc)
+
+        # 3. STREAM source also uses portable bm_barrier_t (never pthread_barrier_t)
+        stream_src = bce._emit_stream_source()
+        self.assertIn("bm_barrier_t", stream_src)
+        self.assertNotIn("pthread_barrier_t", stream_src)
+        self.assertIn("CLOCK_MONOTONIC_RAW", stream_src)
+
+        # 4. Compile flag probes for Linux aarch64, macOS arm64, older ARMv8.0, and x86_64 AVX2/F16C/VNNI
+        self.assertEqual(
+            bce._neon_compile_flags(
+                "gcc",
+                host_system="linux",
+                host_machine="aarch64",
+                cpuinfo_text="Features : fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp asimddp",
+            ),
+            ["-march=armv8.2-a+dotprod+fp16"],
+        )
+        self.assertEqual(
+            bce._neon_compile_flags(
+                "gcc",
+                host_system="linux",
+                host_machine="aarch64",
+                cpuinfo_text="Features : fp asimd evtstrm crc32",
+            ),
+            [],
+        )
+        self.assertEqual(
+            bce._neon_compile_flags("clang", host_system="darwin", host_machine="arm64"),
+            ["-mcpu=apple-m1"],
+        )
+        self.assertEqual(
+            bce._neon_compile_flags("gcc", host_system="linux", host_machine="x86_64"),
+            [],
+        )
+        self.assertEqual(
+            bce._avx2_compile_flags(
+                "gcc",
+                host_system="linux",
+                host_machine="x86_64",
+                cpuinfo_text="flags : avx2 fma f16c avx_vnni",
+            ),
+            ["-mavx2", "-mfma", "-mf16c", "-mavxvnni"],
+        )
+        self.assertEqual(
+            bce._avx2_compile_flags(
+                "gcc",
+                host_system="linux",
+                host_machine="x86_64",
+                cpuinfo_text="flags : avx2 fma",
+            ),
+            ["-mavx2", "-mfma"],
+        )
+
+        # 5. Thread count resolver + CLI parser wiring
+        self.assertGreaterEqual(bce.resolve_thread_count(0), 1)
+        self.assertEqual(bce.resolve_thread_count(1), 1)
+        self.assertEqual(bce.resolve_thread_count(4), 4)
+        with self.assertRaises(ValueError):
+            bce.resolve_thread_count(-1)
+        with self.assertRaises(ValueError):
+            bce.resolve_thread_count(True)  # type: ignore[arg-type]
+
+        from tools.sandrune.evolve import cli as evolve_cli
+        ns = evolve_cli.build_parser().parse_args(
+            ["baremetal-cpu", "--quant", "q4_0", "--threads", "2", "--no-stream-roof"]
+        )
+        self.assertEqual(ns.subcommand, "baremetal-cpu")
+        self.assertEqual(ns.threads, 2)
+        self.assertTrue(ns.no_stream_roof)
+
+    def test_multithreaded_parity_stream_roof_and_live_speedup(self) -> None:
+        if not (shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")):
+            self.skipTest("No host C compiler available")
+
+        host_isa = bce.detect_host_isa()
+        width = 256 if host_isa == "avx2" else 128
+
+        # 1. Bit-exact multi-threaded parity across threads=(1, 2, 4) and all 4 quants (including non-multiple tail m=70)
+        for q in bce.VALID_QUANTS:
+            base = bce.baseline_cpu_genome(q, isa=host_isa)
+            cand = bce.BaremetalCpuGenome(q, host_isa, rows_per_iter=4, k_unroll=2, prefetch_dist=1, simd_width=width)
+            for t in (1, 2, 4):
+                res = bce.evaluate_abba_pair(base, cand, m=70, k=512, rounds=2, iters_per_sample=2, threads=t)
+                self.assertTrue(res.ok, msg=f"{q} threads={t} failed: {res.error}")
+                self.assertTrue(res.a_parity_ok, msg=f"{q} threads={t} A parity failed: nmse={res.a_nmse}")
+                self.assertTrue(res.b_parity_ok, msg=f"{q} threads={t} B parity failed: nmse={res.b_nmse}")
+                self.assertTrue(res.ab_parity_ok, msg=f"{q} threads={t} AB parity failed: diff={res.max_ab_diff}")
+                self.assertEqual(res.a_max_abs, 0.0, msg=f"{q} threads={t} A must be bit-exact vs scalar ref")
+                self.assertEqual(res.b_max_abs, 0.0, msg=f"{q} threads={t} B must be bit-exact vs scalar ref")
+                self.assertEqual(res.max_ab_diff, 0.0, msg=f"{q} threads={t} AB must be bit-exact")
+                self.assertEqual(res.threads, t)
+
+        # 2. Live empirical CPU STREAM roof smoke test
+        st = bce.measure_cpu_stream_roof(threads=2, size_mib=8, rounds=2)
+        self.assertTrue(st["ok"])
+        self.assertEqual(st["threads"], 2)
+        self.assertGreater(st["stream_read_gbps"], 0.0)
+        self.assertGreater(st["stream_copy_gbps"], 0.0)
+        self.assertGreater(st["stream_triad_gbps"], 0.0)
+
+        # 3. Live 1T vs 2T scaling check on a multi-MB working set when host has >= 2 cores
+        if bce.resolve_thread_count(0) >= 2:
+            g = bce.BaremetalCpuGenome("q8_0", host_isa, rows_per_iter=2, k_unroll=2, prefetch_dist=1, simd_width=width)
+            r1 = bce.evaluate_abba_pair(g, g, m=1024, k=2048, rounds=2, iters_per_sample=3, threads=1)
+            r2 = bce.evaluate_abba_pair(g, g, m=1024, k=2048, rounds=2, iters_per_sample=3, threads=2)
+            self.assertTrue(r1.ok and r1.ab_parity_ok)
+            self.assertTrue(r2.ok and r2.ab_parity_ok)
+            self.assertEqual(r1.max_ab_diff, 0.0)
+            self.assertEqual(r2.max_ab_diff, 0.0)
+            self.assertGreater(r2.a_gbps, r1.a_gbps * 1.15, msg=f"Expected 2T ({r2.a_gbps:.2f} GB/s) > 1.15x 1T ({r1.a_gbps:.2f} GB/s)")
+
+        # 4. Alias evolve_baremetal_cpu points to search_baremetal_cpu_kernels
+        self.assertIs(bce.evolve_baremetal_cpu, bce.search_baremetal_cpu_kernels)
+
+        # 5. Generated C17 harness CLI defaults to threads=1 when argv[5] is omitted
+        import json
+        import platform
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        cc = bce.detect_compiler()
+        g0 = bce.baseline_cpu_genome("q4_0", isa=host_isa)
+        src = bce._emit_harness_source(g0, g0)
+        mach = platform.machine().lower()
+        h_flags = bce._avx2_compile_flags(cc) if host_isa == "avx2" else (bce._neon_compile_flags(cc) if host_isa == "neon" else bce._scalar_no_vec_flags(cc))
+        c_flags = ["-mavx2", "-mfma"] if host_isa == "avx2" else ([] if host_isa == "neon" else (["-mno-avx"] if mach in ("x86_64", "amd64") else []))
+        with tempfile.TemporaryDirectory(prefix="bm_argv5_") as td:
+            tdir = Path(td)
+            sp = tdir / "h.c"
+            bp = tdir / "h_bin"
+            sp.write_text(src, encoding="utf-8")
+            plan = [
+                (sp, h_flags),
+                (bce._BM_ROOT / "core" / "quant.c", c_flags),
+                (bce._BM_ROOT / "core" / "mem.c", c_flags),
+                *bce._host_support_sources(host_isa, mach),
+            ]
+            objs = []
+            for idx, (sf, sf_flags) in enumerate(plan):
+                obj = tdir / f"o{idx}.o"
+                cr = subprocess.run(
+                    [cc, "-std=c17", "-O3", "-ffp-contract=off", "-pthread", "-Wall", "-Wextra", "-Werror", f"-I{bce._BM_ROOT / 'include'}", *sf_flags, "-c", str(sf), "-o", str(obj)],
+                    text=True, capture_output=True,
+                )
+                self.assertEqual(cr.returncode, 0, msg=cr.stderr)
+                objs.append(str(obj))
+            lr = subprocess.run([cc, *objs, "-pthread", "-lm", "-o", str(bp)], text=True, capture_output=True)
+            self.assertEqual(lr.returncode, 0, msg=lr.stderr)
+            # Call with 4 args only (omit argv[5]) -> must default to threads=1
+            rr = subprocess.run([str(bp), "64", "512", "2", "1"], text=True, capture_output=True, timeout=30)
+            self.assertEqual(rr.returncode, 0, msg=rr.stderr)
+            payload = json.loads(rr.stdout.strip())
+            self.assertEqual(payload["threads"], 1)
+            self.assertEqual(payload["max_ab_diff"], 0.0)
 
 
 if __name__ == "__main__":

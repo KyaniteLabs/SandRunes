@@ -65,6 +65,153 @@ def compute_cpu_matvec_traffic_bytes(quant_type: str, m: int, k: int) -> Dict[st
 
 DEFAULT_PARITY_NMSE_LIMIT = 1e-10
 DEFAULT_PARITY_MAX_REL_LIMIT = 1e-5
+MAX_AUTO_THREADS = 64
+ROOF_FLOOR_PCT = 99.0
+ROOF_GOAL_PCT = 99.9
+
+_FLAG_PROBE_CACHE: Dict[Tuple[str, str], bool] = {}
+
+
+def resolve_thread_count(threads: int = 0) -> int:
+    """Resolve threads (0 = auto-detect online cores capped at MAX_AUTO_THREADS, >= 1 = explicit)."""
+    if type(threads) is not int or threads < 0:
+        raise ValueError(f"threads must be a non-negative integer, got {threads!r}")
+    if threads > 0:
+        return threads
+    detected = 0
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            detected = len(os.sched_getaffinity(0))
+        except OSError:
+            detected = 0
+    if detected <= 0:
+        detected = os.cpu_count() or 1
+    return max(1, min(int(detected), MAX_AUTO_THREADS))
+
+
+def _compiler_supports_flag(compiler: str, flag: str) -> bool:
+    """Probe whether the C compiler accepts a target flag cleanly."""
+    key = (compiler, flag)
+    if key in _FLAG_PROBE_CACHE:
+        return _FLAG_PROBE_CACHE[key]
+    try:
+        res = subprocess.run(
+            [compiler, flag, "-x", "c", "-fsyntax-only", "-"],
+            input="int bm_flag_probe(void) { return 0; }\n",
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        supported = res.returncode == 0
+    except OSError:
+        supported = False
+    _FLAG_PROBE_CACHE[key] = supported
+    return supported
+
+
+def _host_cpu_features(
+    *,
+    host_system: Optional[str] = None,
+    cpuinfo_text: Optional[str] = None,
+) -> set[str]:
+    """Collect lowercase host CPU ISA feature tokens on Linux or macOS."""
+    tokens: set[str] = set()
+    if cpuinfo_text is not None:
+        lines = cpuinfo_text.splitlines()
+        matched_field = False
+        for line in lines:
+            low = line.lower()
+            if low.startswith(("flags", "features")) and ":" in low:
+                matched_field = True
+                tokens.update(low.split(":", 1)[1].split())
+        if not matched_field:
+            tokens.update(cpuinfo_text.lower().split())
+        return tokens
+
+    sys_name = (host_system if host_system is not None else platform.system()).lower()
+    if sys_name == "linux":
+        cpuinfo = Path("/proc/cpuinfo")
+        if cpuinfo.is_file():
+            txt = cpuinfo.read_text(encoding="utf-8", errors="ignore")
+            return _host_cpu_features(host_system="linux", cpuinfo_text=txt)
+    elif sys_name == "darwin":
+        try:
+            out = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.features", "machdep.cpu.leaf7_features"],
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+            if out.returncode == 0:
+                tokens.update(out.stdout.lower().split())
+        except OSError:
+            pass
+    return tokens
+
+
+def _neon_compile_flags(
+    compiler: str,
+    *,
+    host_system: Optional[str] = None,
+    host_machine: Optional[str] = None,
+    cpuinfo_text: Optional[str] = None,
+) -> List[str]:
+    """Return safe ARM64 NEON/SDOT/FP16 compile flags for Linux aarch64 and macOS arm64."""
+    sys_name = (host_system if host_system is not None else platform.system()).lower()
+    mach = (host_machine if host_machine is not None else platform.machine()).lower()
+    if mach not in ("aarch64", "arm64"):
+        return []
+
+    is_mock = (host_system is not None or host_machine is not None or cpuinfo_text is not None)
+    if sys_name == "darwin":
+        candidates = ["-mcpu=apple-m1", "-march=armv8.2-a+dotprod+fp16"]
+        if is_mock:
+            return [candidates[0]]
+        for flag in candidates:
+            if _compiler_supports_flag(compiler, flag):
+                return [flag]
+        return []
+
+    feats = _host_cpu_features(host_system=sys_name, cpuinfo_text=cpuinfo_text)
+    has_dp = "asimddp" in feats
+    has_fp16 = ("fphp" in feats and "asimdhp" in feats) or ("asimdhp" in feats)
+    candidates: List[str] = []
+    if has_dp and has_fp16:
+        candidates = ["-march=armv8.2-a+dotprod+fp16", "-march=armv8.2-a+dotprod"]
+    elif has_dp:
+        candidates = ["-march=armv8.2-a+dotprod+fp16", "-march=armv8.2-a+dotprod"]
+    elif has_fp16:
+        candidates = ["-march=armv8.2-a+fp16"]
+
+    if not candidates:
+        return []
+    if is_mock:
+        return [candidates[0]]
+    for flag in candidates:
+        if _compiler_supports_flag(compiler, flag):
+            return [flag]
+    return []
+
+
+def _avx2_compile_flags(
+    compiler: str,
+    *,
+    host_system: Optional[str] = None,
+    host_machine: Optional[str] = None,
+    cpuinfo_text: Optional[str] = None,
+) -> List[str]:
+    """Return safe x86_64 AVX2/FMA plus host-supported F16C/AVX-VNNI compile flags."""
+    flags = ["-mavx2", "-mfma"]
+    mach = (host_machine if host_machine is not None else platform.machine()).lower()
+    if mach not in ("x86_64", "amd64"):
+        return flags
+    is_mock = (host_system is not None or host_machine is not None or cpuinfo_text is not None)
+    feats = _host_cpu_features(host_system=host_system, cpuinfo_text=cpuinfo_text)
+    if "f16c" in feats and (is_mock or _compiler_supports_flag(compiler, "-mf16c")):
+        flags.append("-mf16c")
+    if "avx_vnni" in feats and (is_mock or _compiler_supports_flag(compiler, "-mavxvnni")):
+        flags.append("-mavxvnni")
+    return flags
 
 
 def _betacf(a: float, b: float, x: float) -> float:
@@ -231,11 +378,9 @@ def detect_host_isa() -> str:
     if mach in ("aarch64", "arm64"):
         return "neon"
     if mach in ("x86_64", "amd64"):
-        cpuinfo = Path("/proc/cpuinfo")
-        if cpuinfo.is_file():
-            txt = cpuinfo.read_text(encoding="utf-8", errors="ignore").lower()
-            if " avx2" in txt and " fma" in txt:
-                return "avx2"
+        feats = _host_cpu_features()
+        if "avx2" in feats and "fma" in feats:
+            return "avx2"
     return "scalar"
 
 
@@ -338,6 +483,7 @@ class CpuAbbaResult:
     iters_per_sample: int
     baab_alternation: bool
     error: str = ""
+    threads: int = 1
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -393,7 +539,7 @@ static inline float bm_ev_blk_{tag}(const struct bm_block_q4_0 * wb, const struc
         const int32_t v1 = (int32_t)(wb->qs[j] >> 4) - 8;
         sumi += v0 * (int32_t)xb->qs[j] + v1 * (int32_t)xb->qs[j + 16u];
     }}
-    return (float)sumi * (bm_fp16_to_f32(wb->d) * bm_fp16_to_f32(xb->d));
+    return ((float)sumi * ev_fp16_to_f32(wb->d)) * ev_fp16_to_f32(xb->d);
 }}
 """
         if quant_type == "q8_0":
@@ -403,7 +549,7 @@ static inline float bm_ev_blk_{tag}(const struct bm_block_q8_0 * wb, const struc
     for (uint32_t j = 0; j < BM_QK_32; ++j) {{
         sumi += (int32_t)wb->qs[j] * (int32_t)xb->qs[j];
     }}
-    return (float)sumi * (bm_fp16_to_f32(wb->d) * bm_fp16_to_f32(xb->d));
+    return (float)sumi * (ev_fp16_to_f32(wb->d) * ev_fp16_to_f32(xb->d));
 }}
 """
         if quant_type == "q4_K":
@@ -430,8 +576,8 @@ static inline float bm_ev_blk_{tag}(const struct bm_block_q4_K * wb, const struc
         q4 += 32u;
         q8 += 64u;
     }}
-    const float d = bm_fp16_to_f32(wb->d) * xb->d;
-    const float dmin = bm_fp16_to_f32(wb->dmin) * xb->d;
+    const float d = ev_fp16_to_f32(wb->d) * xb->d;
+    const float dmin = ev_fp16_to_f32(wb->dmin) * xb->d;
     return d * (float)sum_q - dmin * (float)sum_min;
 }}
 """
@@ -463,7 +609,7 @@ static inline float bm_ev_blk_{tag}(const struct bm_block_q6_K * wb, const struc
         sc += 8u;
         q8 += 128u;
     }}
-    return (bm_fp16_to_f32(wb->d) * xb->d) * (float)block_sum;
+    return (ev_fp16_to_f32(wb->d) * xb->d) * (float)block_sum;
 }}
 """
 
@@ -471,44 +617,25 @@ static inline float bm_ev_blk_{tag}(const struct bm_block_q6_K * wb, const struc
         if quant_type == "q4_0":
             return f"""
 static inline float bm_ev_blk_{tag}(const struct bm_block_q4_0 * wb, const struct bm_block_q8_0 * xb) {{
-    const v16i16 ones = {{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}};
-    const v32i8 off = {{
-        8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,
-        8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8
-    }};
-    v16u8 raw16;
-    bm_memcpy(&raw16, wb->qs, sizeof(raw16));
-    v16u8 lo = raw16 & (uint8_t)0x0Fu;
-    v16u8 hi = raw16 >> (uint8_t)4;
-    v32i8 qx = __builtin_shufflevector(
-        (v16i8)lo, (v16i8)hi,
-        0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
-        16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31) - off;
-    v32i8 qy;
-    bm_memcpy(&qy, xb->qs, sizeof(qy));
-    v32c qxc = (v32c)qx;
-    v32c qyc = (v32c)qy;
-    v32c ax = __builtin_ia32_psignb256(qxc, qxc);
-    v32c sy = __builtin_ia32_psignb256(qyc, qxc);
-    v16i16 dot16 = __builtin_ia32_pmaddubsw256(ax, sy);
-    v8i32 dot32 = __builtin_ia32_pmaddwd256(dot16, ones);
-    return (float)ev_hsum_v8i32(dot32) * (bm_fp16_to_f32(wb->d) * bm_fp16_to_f32(xb->d));
+    const __m128i m4b = _mm_set1_epi8(0x0F);
+    const __m128i raw16 = _mm_loadu_si128((const __m128i *)wb->qs);
+    const __m128i lo16 = _mm_and_si128(raw16, m4b);
+    const __m128i hi16 = _mm_and_si128(_mm_srli_epi16(raw16, 4), m4b);
+    const __m256i qu = _mm256_inserti128_si256(_mm256_castsi128_si256(lo16), hi16, 1);
+    const __m256i qy = _mm256_loadu_si256((const __m256i *)xb->qs);
+    const __m256i dot_u = ev_dot32_u8_s8(qu, qy);
+    const __m256i dot_8 = ev_dot32_u8_s8(_mm256_set1_epi8(8), qy);
+    const int32_t sumi = ev_hsum_v8i32(dot_u) - ev_hsum_v8i32(dot_8);
+    return ((float)sumi * ev_fp16_to_f32(wb->d)) * ev_fp16_to_f32(xb->d);
 }}
 """
         if quant_type == "q8_0":
             return f"""
 static inline float bm_ev_blk_{tag}(const struct bm_block_q8_0 * wb, const struct bm_block_q8_0 * xb) {{
-    const v16i16 ones = {{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}};
-    v32i8 qx, qy;
-    bm_memcpy(&qx, wb->qs, sizeof(qx));
-    bm_memcpy(&qy, xb->qs, sizeof(qy));
-    v32c qxc = (v32c)qx;
-    v32c qyc = (v32c)qy;
-    v32c ax = __builtin_ia32_psignb256(qxc, qxc);
-    v32c sy = __builtin_ia32_psignb256(qyc, qxc);
-    v16i16 dot16 = __builtin_ia32_pmaddubsw256(ax, sy);
-    v8i32 dot32 = __builtin_ia32_pmaddwd256(dot16, ones);
-    return (float)ev_hsum_v8i32(dot32) * (bm_fp16_to_f32(wb->d) * bm_fp16_to_f32(xb->d));
+    const __m256i qx = _mm256_loadu_si256((const __m256i *)wb->qs);
+    const __m256i qy = _mm256_loadu_si256((const __m256i *)xb->qs);
+    const __m256i dot32 = ev_dot32_s8_s8(qx, qy);
+    return (float)ev_hsum_v8i32(dot32) * (ev_fp16_to_f32(wb->d) * ev_fp16_to_f32(xb->d));
 }}
 """
         if quant_type == "q4_K":
@@ -522,30 +649,27 @@ static inline float bm_ev_blk_{tag}(const struct bm_block_q4_K * wb, const struc
     for (uint32_t j = 0; j < BM_QK_K / 16u; ++j) {{
         sum_min += (int32_t)xb->bsums[j] * (int32_t)mn[j / 2u];
     }}
-    v8i32 acc_i = {{0,0,0,0,0,0,0,0}};
+    const __m256i m4b = _mm256_set1_epi8(0x0F);
+    __m256i acc_i = _mm256_setzero_si256();
     const uint8_t * q4 = wb->qs;
     const int8_t * q8 = xb->qs;
     for (uint32_t g = 0; g < 4u; ++g) {{
-        v32u8 raw32;
-        v32i8 q8_lo, q8_hi;
-        bm_memcpy(&raw32, q4, sizeof(raw32));
-        bm_memcpy(&q8_lo, q8, sizeof(q8_lo));
-        bm_memcpy(&q8_hi, q8 + 32u, sizeof(q8_hi));
-        v32u8 lo = raw32 & (uint8_t)0x0Fu;
-        v32u8 hi = raw32 >> (uint8_t)4;
-        v16i16 p_lo = __builtin_ia32_pmaddubsw256((v32c)lo, (v32c)q8_lo);
-        v16i16 p_hi = __builtin_ia32_pmaddubsw256((v32c)hi, (v32c)q8_hi);
-        int16_t s0 = (int16_t)sc[g * 2u + 0u];
-        int16_t s1 = (int16_t)sc[g * 2u + 1u];
-        v16i16 vs0 = {{s0,s0,s0,s0,s0,s0,s0,s0,s0,s0,s0,s0,s0,s0,s0,s0}};
-        v16i16 vs1 = {{s1,s1,s1,s1,s1,s1,s1,s1,s1,s1,s1,s1,s1,s1,s1,s1}};
-        acc_i = acc_i + __builtin_ia32_pmaddwd256(p_lo, vs0);
-        acc_i = acc_i + __builtin_ia32_pmaddwd256(p_hi, vs1);
+        const __m256i raw32 = _mm256_loadu_si256((const __m256i *)q4);
+        const __m256i q8_lo = _mm256_loadu_si256((const __m256i *)q8);
+        const __m256i q8_hi = _mm256_loadu_si256((const __m256i *)(q8 + 32u));
+        const __m256i lo = _mm256_and_si256(raw32, m4b);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw32, 4), m4b);
+        const __m256i p_lo = _mm256_maddubs_epi16(lo, q8_lo);
+        const __m256i p_hi = _mm256_maddubs_epi16(hi, q8_hi);
+        const __m256i vs0 = _mm256_set1_epi16((int16_t)sc[g * 2u + 0u]);
+        const __m256i vs1 = _mm256_set1_epi16((int16_t)sc[g * 2u + 1u]);
+        acc_i = _mm256_add_epi32(acc_i, _mm256_madd_epi16(p_lo, vs0));
+        acc_i = _mm256_add_epi32(acc_i, _mm256_madd_epi16(p_hi, vs1));
         q4 += 32u;
         q8 += 64u;
     }}
-    const float d = bm_fp16_to_f32(wb->d) * xb->d;
-    const float dmin = bm_fp16_to_f32(wb->dmin) * xb->d;
+    const float d = ev_fp16_to_f32(wb->d) * xb->d;
+    const float dmin = ev_fp16_to_f32(wb->dmin) * xb->d;
     return d * (float)ev_hsum_v8i32(acc_i) - dmin * (float)sum_min;
 }}
 """
@@ -559,75 +683,182 @@ static inline float bm_ev_blk_{tag}(const struct bm_block_q6_K * wb, const struc
     for (uint32_t j = 0; j < 16u; ++j) {{
         sc_bsum += (int32_t)sc[j] * (int32_t)xb->bsums[j];
     }}
-    v8i32 acc_i = {{0,0,0,0,0,0,0,0}};
+    const __m256i m4b = _mm256_set1_epi8(0x0F);
+    const __m256i m2b = _mm256_set1_epi8(0x03);
+    __m256i acc_i = _mm256_setzero_si256();
     for (uint32_t half = 0; half < 2u; ++half) {{
-        v32u8 ql0, ql1, qhv;
-        v32i8 y0, y1, y2, y3;
-        bm_memcpy(&ql0, ql + 0u, sizeof(ql0));
-        bm_memcpy(&ql1, ql + 32u, sizeof(ql1));
-        bm_memcpy(&qhv, qh, sizeof(qhv));
-        bm_memcpy(&y0, q8 + 0u, sizeof(y0));
-        bm_memcpy(&y1, q8 + 32u, sizeof(y1));
-        bm_memcpy(&y2, q8 + 64u, sizeof(y2));
-        bm_memcpy(&y3, q8 + 96u, sizeof(y3));
-        v32u8 u0 = (ql0 & (uint8_t)0x0Fu) | ((qhv & (uint8_t)0x03u) << (uint8_t)4);
-        v32u8 u1 = (ql1 & (uint8_t)0x0Fu) | (((qhv >> (uint8_t)2) & (uint8_t)0x03u) << (uint8_t)4);
-        v32u8 u2 = (ql0 >> (uint8_t)4) | (((qhv >> (uint8_t)4) & (uint8_t)0x03u) << (uint8_t)4);
-        v32u8 u3 = (ql1 >> (uint8_t)4) | (((qhv >> (uint8_t)6) & (uint8_t)0x03u) << (uint8_t)4);
-        v16i16 p0 = __builtin_ia32_pmaddubsw256((v32c)u0, (v32c)y0);
-        v16i16 p1 = __builtin_ia32_pmaddubsw256((v32c)u1, (v32c)y1);
-        v16i16 p2 = __builtin_ia32_pmaddubsw256((v32c)u2, (v32c)y2);
-        v16i16 p3 = __builtin_ia32_pmaddubsw256((v32c)u3, (v32c)y3);
-        int16_t s0 = sc[0], s1 = sc[1], s2 = sc[2], s3 = sc[3];
-        int16_t s4 = sc[4], s5 = sc[5], s6 = sc[6], s7 = sc[7];
-        v16i16 vs01 = {{s0,s0,s0,s0,s0,s0,s0,s0, s1,s1,s1,s1,s1,s1,s1,s1}};
-        v16i16 vs23 = {{s2,s2,s2,s2,s2,s2,s2,s2, s3,s3,s3,s3,s3,s3,s3,s3}};
-        v16i16 vs45 = {{s4,s4,s4,s4,s4,s4,s4,s4, s5,s5,s5,s5,s5,s5,s5,s5}};
-        v16i16 vs67 = {{s6,s6,s6,s6,s6,s6,s6,s6, s7,s7,s7,s7,s7,s7,s7,s7}};
-        acc_i = acc_i + __builtin_ia32_pmaddwd256(p0, vs01);
-        acc_i = acc_i + __builtin_ia32_pmaddwd256(p1, vs23);
-        acc_i = acc_i + __builtin_ia32_pmaddwd256(p2, vs45);
-        acc_i = acc_i + __builtin_ia32_pmaddwd256(p3, vs67);
+        const __m256i ql0 = _mm256_loadu_si256((const __m256i *)(ql + 0u));
+        const __m256i ql1 = _mm256_loadu_si256((const __m256i *)(ql + 32u));
+        const __m256i qhv = _mm256_loadu_si256((const __m256i *)qh);
+        const __m256i y0 = _mm256_loadu_si256((const __m256i *)(q8 + 0u));
+        const __m256i y1 = _mm256_loadu_si256((const __m256i *)(q8 + 32u));
+        const __m256i y2 = _mm256_loadu_si256((const __m256i *)(q8 + 64u));
+        const __m256i y3 = _mm256_loadu_si256((const __m256i *)(q8 + 96u));
+        const __m256i u0 = _mm256_or_si256(
+            _mm256_and_si256(ql0, m4b),
+            _mm256_slli_epi16(_mm256_and_si256(qhv, m2b), 4));
+        const __m256i u1 = _mm256_or_si256(
+            _mm256_and_si256(ql1, m4b),
+            _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhv, 2), m2b), 4));
+        const __m256i u2 = _mm256_or_si256(
+            _mm256_and_si256(_mm256_srli_epi16(ql0, 4), m4b),
+            _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhv, 4), m2b), 4));
+        const __m256i u3 = _mm256_or_si256(
+            _mm256_and_si256(_mm256_srli_epi16(ql1, 4), m4b),
+            _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhv, 6), m2b), 4));
+        const __m256i p0 = _mm256_maddubs_epi16(u0, y0);
+        const __m256i p1 = _mm256_maddubs_epi16(u1, y1);
+        const __m256i p2 = _mm256_maddubs_epi16(u2, y2);
+        const __m256i p3 = _mm256_maddubs_epi16(u3, y3);
+        const __m256i vs01 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_set1_epi16((int16_t)sc[0])), _mm_set1_epi16((int16_t)sc[1]), 1);
+        const __m256i vs23 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_set1_epi16((int16_t)sc[2])), _mm_set1_epi16((int16_t)sc[3]), 1);
+        const __m256i vs45 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_set1_epi16((int16_t)sc[4])), _mm_set1_epi16((int16_t)sc[5]), 1);
+        const __m256i vs67 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_set1_epi16((int16_t)sc[6])), _mm_set1_epi16((int16_t)sc[7]), 1);
+        acc_i = _mm256_add_epi32(acc_i, _mm256_madd_epi16(p0, vs01));
+        acc_i = _mm256_add_epi32(acc_i, _mm256_madd_epi16(p1, vs23));
+        acc_i = _mm256_add_epi32(acc_i, _mm256_madd_epi16(p2, vs45));
+        acc_i = _mm256_add_epi32(acc_i, _mm256_madd_epi16(p3, vs67));
         ql += 64u;
         qh += 32u;
         sc += 8u;
         q8 += 128u;
     }}
     const int32_t block_sum = ev_hsum_v8i32(acc_i) - 32 * sc_bsum;
-    return (bm_fp16_to_f32(wb->d) * xb->d) * (float)block_sum;
+    return (ev_fp16_to_f32(wb->d) * xb->d) * (float)block_sum;
 }}
 """
 
-    # 128-bit portable SIMD (NEON / SSE2 / AVX2-128) using GNU vector extensions
+    if isa == "avx2" and simd_width == 128:
+        if quant_type == "q4_0":
+            return f"""
+static inline float bm_ev_blk_{tag}(const struct bm_block_q4_0 * wb, const struct bm_block_q8_0 * xb) {{
+    const __m128i m4b = _mm_set1_epi8(0x0F);
+    const __m128i s8b = _mm_set1_epi8(8);
+    const __m128i raw16 = _mm_loadu_si128((const __m128i *)wb->qs);
+    const __m128i v0 = _mm_sub_epi8(_mm_and_si128(raw16, m4b), s8b);
+    const __m128i v1 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw16, 4), m4b), s8b);
+    const __m128i x0 = _mm_loadu_si128((const __m128i *)xb->qs);
+    const __m128i x1 = _mm_loadu_si128((const __m128i *)(xb->qs + 16u));
+    const __m128i dot = _mm_add_epi32(ev_dot16_s8_s8(v0, x0), ev_dot16_s8_s8(v1, x1));
+    return ((float)ev_hsum_v4i32(dot) * ev_fp16_to_f32(wb->d)) * ev_fp16_to_f32(xb->d);
+}}
+"""
+        if quant_type == "q8_0":
+            return f"""
+static inline float bm_ev_blk_{tag}(const struct bm_block_q8_0 * wb, const struct bm_block_q8_0 * xb) {{
+    const __m128i w0 = _mm_loadu_si128((const __m128i *)wb->qs);
+    const __m128i w1 = _mm_loadu_si128((const __m128i *)(wb->qs + 16u));
+    const __m128i x0 = _mm_loadu_si128((const __m128i *)xb->qs);
+    const __m128i x1 = _mm_loadu_si128((const __m128i *)(xb->qs + 16u));
+    const __m128i dot = _mm_add_epi32(ev_dot16_s8_s8(w0, x0), ev_dot16_s8_s8(w1, x1));
+    return (float)ev_hsum_v4i32(dot) * (ev_fp16_to_f32(wb->d) * ev_fp16_to_f32(xb->d));
+}}
+"""
+        if quant_type == "q4_K":
+            return f"""
+static inline float bm_ev_blk_{tag}(const struct bm_block_q4_K * wb, const struct bm_block_q8_K * xb) {{
+    uint8_t sc[8], mn[8];
+    for (uint32_t j = 0; j < 8u; ++j) {{
+        ev_get_scale_min_k4(j, wb->scales, &sc[j], &mn[j]);
+    }}
+    int32_t sum_min = 0;
+    for (uint32_t j = 0; j < BM_QK_K / 16u; ++j) {{
+        sum_min += (int32_t)xb->bsums[j] * (int32_t)mn[j / 2u];
+    }}
+    const __m128i m4b = _mm_set1_epi8(0x0F);
+    __m128i acc_i = _mm_setzero_si128();
+    const uint8_t * q4 = wb->qs;
+    const int8_t * q8 = xb->qs;
+    for (uint32_t g = 0; g < 4u; ++g) {{
+        const __m128i vs0 = _mm_set1_epi16((int16_t)sc[g * 2u + 0u]);
+        const __m128i vs1 = _mm_set1_epi16((int16_t)sc[g * 2u + 1u]);
+        for (uint32_t l = 0; l < 32u; l += 16u) {{
+            const __m128i raw = _mm_loadu_si128((const __m128i *)(q4 + l));
+            const __m128i y_lo = _mm_loadu_si128((const __m128i *)(q8 + l));
+            const __m128i y_hi = _mm_loadu_si128((const __m128i *)(q8 + 32u + l));
+            const __m128i lo = _mm_and_si128(raw, m4b);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m4b);
+            acc_i = _mm_add_epi32(acc_i, _mm_madd_epi16(_mm_maddubs_epi16(lo, y_lo), vs0));
+            acc_i = _mm_add_epi32(acc_i, _mm_madd_epi16(_mm_maddubs_epi16(hi, y_hi), vs1));
+        }}
+        q4 += 32u;
+        q8 += 64u;
+    }}
+    const float d = ev_fp16_to_f32(wb->d) * xb->d;
+    const float dmin = ev_fp16_to_f32(wb->dmin) * xb->d;
+    return d * (float)ev_hsum_v4i32(acc_i) - dmin * (float)sum_min;
+}}
+"""
+        return f"""
+static inline float bm_ev_blk_{tag}(const struct bm_block_q6_K * wb, const struct bm_block_q8_K * xb) {{
+    const uint8_t * ql = wb->ql;
+    const uint8_t * qh = wb->qh;
+    const int8_t * sc = wb->scales;
+    const int8_t * q8 = xb->qs;
+    int32_t sc_bsum = 0;
+    for (uint32_t j = 0; j < 16u; ++j) {{
+        sc_bsum += (int32_t)sc[j] * (int32_t)xb->bsums[j];
+    }}
+    const __m128i m4b = _mm_set1_epi8(0x0F);
+    const __m128i m2b = _mm_set1_epi8(0x03);
+    __m128i acc_i = _mm_setzero_si128();
+    for (uint32_t half = 0; half < 2u; ++half) {{
+        for (uint32_t is = 0; is < 2u; ++is) {{
+            const uint32_t off = is * 16u;
+            const __m128i l0 = _mm_loadu_si128((const __m128i *)(ql + off));
+            const __m128i l1 = _mm_loadu_si128((const __m128i *)(ql + 32u + off));
+            const __m128i hv = _mm_loadu_si128((const __m128i *)(qh + off));
+            const __m128i u0 = _mm_or_si128(_mm_and_si128(l0, m4b), _mm_slli_epi16(_mm_and_si128(hv, m2b), 4));
+            const __m128i u1 = _mm_or_si128(_mm_and_si128(l1, m4b), _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(hv, 2), m2b), 4));
+            const __m128i u2 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(l0, 4), m4b), _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(hv, 4), m2b), 4));
+            const __m128i u3 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(l1, 4), m4b), _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(hv, 6), m2b), 4));
+            acc_i = _mm_add_epi32(acc_i, _mm_madd_epi16(_mm_maddubs_epi16(u0, _mm_loadu_si128((const __m128i *)(q8 + off))), _mm_set1_epi16((int16_t)sc[is + 0u])));
+            acc_i = _mm_add_epi32(acc_i, _mm_madd_epi16(_mm_maddubs_epi16(u1, _mm_loadu_si128((const __m128i *)(q8 + 32u + off))), _mm_set1_epi16((int16_t)sc[is + 2u])));
+            acc_i = _mm_add_epi32(acc_i, _mm_madd_epi16(_mm_maddubs_epi16(u2, _mm_loadu_si128((const __m128i *)(q8 + 64u + off))), _mm_set1_epi16((int16_t)sc[is + 4u])));
+            acc_i = _mm_add_epi32(acc_i, _mm_madd_epi16(_mm_maddubs_epi16(u3, _mm_loadu_si128((const __m128i *)(q8 + 96u + off))), _mm_set1_epi16((int16_t)sc[is + 6u])));
+        }}
+        ql += 64u;
+        qh += 32u;
+        sc += 8u;
+        q8 += 128u;
+    }}
+    const int32_t block_sum = ev_hsum_v4i32(acc_i) - 32 * sc_bsum;
+    return (ev_fp16_to_f32(wb->d) * xb->d) * (float)block_sum;
+}}
+"""
+
+    # True 128-bit ARM64 NEON + SDOT (vdotq_s32 + vaddvq_s32) with ARMv8.0 zero-spill fallback
     if quant_type == "q4_0":
         return f"""
 static inline float bm_ev_blk_{tag}(const struct bm_block_q4_0 * wb, const struct bm_block_q8_0 * xb) {{
-    const v8i8 off = {{8,8,8,8,8,8,8,8}};
-    int32_t sumi = 0;
-    for (uint32_t j = 0; j < 16u; j += 8u) {{
-        v8u8 raw;
-        v8i8 x0, x1;
-        bm_memcpy(&raw, wb->qs + j, sizeof(raw));
-        bm_memcpy(&x0, xb->qs + j, sizeof(x0));
-        bm_memcpy(&x1, xb->qs + j + 16u, sizeof(x1));
-        v8i8 v0 = (v8i8)(raw & (uint8_t)0x0Fu) - off;
-        v8i8 v1 = (v8i8)(raw >> (uint8_t)4) - off;
-        sumi += ev_dot8_i8(v0, x0) + ev_dot8_i8(v1, x1);
-    }}
-    return (float)sumi * (bm_fp16_to_f32(wb->d) * bm_fp16_to_f32(xb->d));
+    const uint8x16_t m4b = vdupq_n_u8(0x0Fu);
+    const int8x16_t s8b = vdupq_n_s8(8);
+    const uint8x16_t raw = vld1q_u8(wb->qs);
+    const int8x16_t v0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, m4b)), s8b);
+    const int8x16_t v1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(raw, 4)), s8b);
+    const int8x16_t x0 = vld1q_s8(xb->qs);
+    const int8x16_t x1 = vld1q_s8(xb->qs + 16u);
+    int32x4_t dot = vdupq_n_s32(0);
+    dot = ev_neon_dot16_s8(dot, v0, x0);
+    dot = ev_neon_dot16_s8(dot, v1, x1);
+    return ((float)ev_neon_hsum_s32(dot) * ev_fp16_to_f32(wb->d)) * ev_fp16_to_f32(xb->d);
 }}
 """
     if quant_type == "q8_0":
         return f"""
 static inline float bm_ev_blk_{tag}(const struct bm_block_q8_0 * wb, const struct bm_block_q8_0 * xb) {{
-    int32_t sumi = 0;
-    for (uint32_t j = 0; j < BM_QK_32; j += 8u) {{
-        v8i8 qw, qx;
-        bm_memcpy(&qw, wb->qs + j, sizeof(qw));
-        bm_memcpy(&qx, xb->qs + j, sizeof(qx));
-        sumi += ev_dot8_i8(qw, qx);
-    }}
-    return (float)sumi * (bm_fp16_to_f32(wb->d) * bm_fp16_to_f32(xb->d));
+    const int8x16_t w0 = vld1q_s8(wb->qs);
+    const int8x16_t w1 = vld1q_s8(wb->qs + 16u);
+    const int8x16_t x0 = vld1q_s8(xb->qs);
+    const int8x16_t x1 = vld1q_s8(xb->qs + 16u);
+    int32x4_t dot = vdupq_n_s32(0);
+    dot = ev_neon_dot16_s8(dot, w0, x0);
+    dot = ev_neon_dot16_s8(dot, w1, x1);
+    return (float)ev_neon_hsum_s32(dot) * (ev_fp16_to_f32(wb->d) * ev_fp16_to_f32(xb->d));
 }}
 """
     if quant_type == "q4_K":
@@ -641,68 +872,64 @@ static inline float bm_ev_blk_{tag}(const struct bm_block_q4_K * wb, const struc
     for (uint32_t j = 0; j < BM_QK_K / 16u; ++j) {{
         sum_min += (int32_t)xb->bsums[j] * (int32_t)mn[j / 2u];
     }}
-    int32_t sum_q = 0;
+    const uint8x16_t m4b = vdupq_n_u8(0x0Fu);
+    const int32x4_t z0 = vdupq_n_s32(0);
+    int32x4_t acc_q = z0;
     const uint8_t * q4 = wb->qs;
     const int8_t * q8 = xb->qs;
     for (uint32_t g = 0; g < 4u; ++g) {{
-        int32_t s_lo = 0, s_hi = 0;
-        for (uint32_t l = 0; l < 32u; l += 8u) {{
-            v8u8 raw;
-            v8i8 y_lo, y_hi;
-            bm_memcpy(&raw, q4 + l, sizeof(raw));
-            bm_memcpy(&y_lo, q8 + l, sizeof(y_lo));
-            bm_memcpy(&y_hi, q8 + 32u + l, sizeof(y_hi));
-            s_lo += ev_dot8_u8_i8(raw & (uint8_t)0x0Fu, y_lo);
-            s_hi += ev_dot8_u8_i8(raw >> (uint8_t)4, y_hi);
-        }}
-        sum_q += (int32_t)sc[g * 2u + 0u] * s_lo + (int32_t)sc[g * 2u + 1u] * s_hi;
+        const uint8x16_t r0 = vld1q_u8(q4);
+        const uint8x16_t r1 = vld1q_u8(q4 + 16u);
+        const int8x16_t lo0 = vreinterpretq_s8_u8(vandq_u8(r0, m4b));
+        const int8x16_t lo1 = vreinterpretq_s8_u8(vandq_u8(r1, m4b));
+        const int8x16_t hi0 = vreinterpretq_s8_u8(vshrq_n_u8(r0, 4));
+        const int8x16_t hi1 = vreinterpretq_s8_u8(vshrq_n_u8(r1, 4));
+        int32x4_t s_lo = ev_neon_dot16_s8(z0, lo0, vld1q_s8(q8));
+        s_lo = ev_neon_dot16_s8(s_lo, lo1, vld1q_s8(q8 + 16u));
+        int32x4_t s_hi = ev_neon_dot16_s8(z0, hi0, vld1q_s8(q8 + 32u));
+        s_hi = ev_neon_dot16_s8(s_hi, hi1, vld1q_s8(q8 + 48u));
+        acc_q = vmlaq_n_s32(acc_q, s_lo, (int32_t)sc[g * 2u + 0u]);
+        acc_q = vmlaq_n_s32(acc_q, s_hi, (int32_t)sc[g * 2u + 1u]);
         q4 += 32u;
         q8 += 64u;
     }}
-    const float d = bm_fp16_to_f32(wb->d) * xb->d;
-    const float dmin = bm_fp16_to_f32(wb->dmin) * xb->d;
-    return d * (float)sum_q - dmin * (float)sum_min;
+    const float d = ev_fp16_to_f32(wb->d) * xb->d;
+    const float dmin = ev_fp16_to_f32(wb->dmin) * xb->d;
+    return d * (float)ev_neon_hsum_s32(acc_q) - dmin * (float)sum_min;
 }}
 """
     return f"""
 static inline float bm_ev_blk_{tag}(const struct bm_block_q6_K * wb, const struct bm_block_q8_K * xb) {{
-    const v8i8 off32 = {{32,32,32,32,32,32,32,32}};
+    const uint8x16_t m4b = vdupq_n_u8(0x0Fu);
+    const uint8x16_t m2b = vdupq_n_u8(0x03u);
+    const int8x16_t off32 = vdupq_n_s8(32);
+    const int32x4_t z0 = vdupq_n_s32(0);
     const uint8_t * ql = wb->ql;
     const uint8_t * qh = wb->qh;
     const int8_t * sc = wb->scales;
     const int8_t * q8 = xb->qs;
-    int32_t block_sum = 0;
+    int32x4_t acc_b = z0;
     for (uint32_t half = 0; half < 2u; ++half) {{
-        int32_t s[8] = {{0,0,0,0,0,0,0,0}};
-        for (uint32_t l = 0; l < 32u; l += 8u) {{
-            const uint32_t is = l / 16u;
-            v8u8 l0, l1, hv;
-            v8i8 y0, y1, y2, y3;
-            bm_memcpy(&l0, ql + l, sizeof(l0));
-            bm_memcpy(&l1, ql + 32u + l, sizeof(l1));
-            bm_memcpy(&hv, qh + l, sizeof(hv));
-            bm_memcpy(&y0, q8 + l, sizeof(y0));
-            bm_memcpy(&y1, q8 + 32u + l, sizeof(y1));
-            bm_memcpy(&y2, q8 + 64u + l, sizeof(y2));
-            bm_memcpy(&y3, q8 + 96u + l, sizeof(y3));
-            v8i8 q1 = (v8i8)((l0 & (uint8_t)0x0Fu) | ((hv & (uint8_t)0x03u) << (uint8_t)4)) - off32;
-            v8i8 q2 = (v8i8)((l1 & (uint8_t)0x0Fu) | (((hv >> (uint8_t)2) & (uint8_t)0x03u) << (uint8_t)4)) - off32;
-            v8i8 q3 = (v8i8)((l0 >> (uint8_t)4) | (((hv >> (uint8_t)4) & (uint8_t)0x03u) << (uint8_t)4)) - off32;
-            v8i8 q4 = (v8i8)((l1 >> (uint8_t)4) | (((hv >> (uint8_t)6) & (uint8_t)0x03u) << (uint8_t)4)) - off32;
-            s[is + 0u] += ev_dot8_i8(q1, y0);
-            s[is + 2u] += ev_dot8_i8(q2, y1);
-            s[is + 4u] += ev_dot8_i8(q3, y2);
-            s[is + 6u] += ev_dot8_i8(q4, y3);
-        }}
-        for (uint32_t j = 0; j < 8u; ++j) {{
-            block_sum += (int32_t)sc[j] * s[j];
+        for (uint32_t is = 0; is < 2u; ++is) {{
+            const uint32_t off = is * 16u;
+            const uint8x16_t l0 = vld1q_u8(ql + off);
+            const uint8x16_t l1 = vld1q_u8(ql + 32u + off);
+            const uint8x16_t hv = vld1q_u8(qh + off);
+            const int8x16_t q1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l0, m4b), vshlq_n_u8(vandq_u8(hv, m2b), 4))), off32);
+            const int8x16_t q2 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l1, m4b), vshlq_n_u8(vandq_u8(vshrq_n_u8(hv, 2), m2b), 4))), off32);
+            const int8x16_t q3 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(hv, 4), m2b), 4))), off32);
+            const int8x16_t q4 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l1, 4), vshlq_n_u8(vshrq_n_u8(hv, 6), 4))), off32);
+            acc_b = vmlaq_n_s32(acc_b, ev_neon_dot16_s8(z0, q1, vld1q_s8(q8 + off)), (int32_t)sc[is + 0u]);
+            acc_b = vmlaq_n_s32(acc_b, ev_neon_dot16_s8(z0, q2, vld1q_s8(q8 + 32u + off)), (int32_t)sc[is + 2u]);
+            acc_b = vmlaq_n_s32(acc_b, ev_neon_dot16_s8(z0, q3, vld1q_s8(q8 + 64u + off)), (int32_t)sc[is + 4u]);
+            acc_b = vmlaq_n_s32(acc_b, ev_neon_dot16_s8(z0, q4, vld1q_s8(q8 + 96u + off)), (int32_t)sc[is + 6u]);
         }}
         ql += 64u;
         qh += 32u;
         sc += 8u;
         q8 += 128u;
     }}
-    return (bm_fp16_to_f32(wb->d) * xb->d) * (float)block_sum;
+    return (ev_fp16_to_f32(wb->d) * xb->d) * (float)ev_neon_hsum_s32(acc_b);
 }}
 """
 
@@ -769,15 +996,15 @@ def emit_c_kernel(genome: BaremetalCpuGenome, fn_name: str) -> str:
             f"        y[r + {ri}u] = " + " + ".join(f"acc{ri}_{ci}" for ci in range(chains)) + ";"
             for ri in range(r_tile)
         )
-    vzero = "    __builtin_ia32_vzeroupper();\n" if (genome.isa == "avx2" and genome.simd_width == 256) else ""
+    vzero = "    _mm256_zeroupper();\n" if (genome.isa == "avx2" and genome.simd_width == 256) else ""
 
     return f"""{blk_fn}
-static void {fn_name}(const void * w_void, const void * x_void, float * y, uint32_t m, uint32_t k) {{
+static void {fn_name}_range(const void * w_void, const void * x_void, float * y, uint32_t r_lo, uint32_t r_hi, uint32_t k) {{
     const {w_t} * w_base = (const {w_t} *)w_void;
     const {x_t} * x_q = (const {x_t} *)x_void;
     const uint32_t nb = k / {blk_k}u;
-    uint32_t r = 0u;
-    for (; r + {r_tile}u <= m; r += {r_tile}u) {{
+    uint32_t r = r_lo;
+    for (; r + {r_tile}u <= r_hi; r += {r_tile}u) {{
 {row_ptrs}
 {acc_decls}
         uint32_t ib = 0u;
@@ -790,7 +1017,7 @@ static void {fn_name}(const void * w_void, const void * x_void, float * y, uint3
         }}
 {store_lines}
     }}
-    for (; r < m; ++r) {{
+    for (; r < r_hi; ++r) {{
         const {w_t} * wr = w_base + (size_t)r * nb;
         float acc = 0.0f;
         for (uint32_t ib = 0u; ib < nb; ++ib) {{
@@ -799,6 +1026,54 @@ static void {fn_name}(const void * w_void, const void * x_void, float * y, uint3
         y[r] = acc;
     }}
 {vzero}}}
+
+static void {fn_name}(const void * w_void, const void * x_void, float * y, uint32_t m, uint32_t k) {{
+    {fn_name}_range(w_void, x_void, y, 0u, m, k);
+}}
+"""
+
+
+def _portable_barrier_c() -> str:
+    """Emit a portable C17 atomic epoch spin-yield barrier (works on Linux and macOS without pthread_barrier_t)."""
+    return """
+typedef struct {
+    atomic_uint arrived;
+    atomic_uint epoch;
+    uint32_t count;
+} bm_barrier_t;
+
+static inline void bm_cpu_relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" : : : "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" : : : "memory");
+#else
+    __asm__ __volatile__("" : : : "memory");
+#endif
+}
+
+static inline void bm_barrier_init(bm_barrier_t * b, uint32_t count) {
+    atomic_init(&b->arrived, 0u);
+    atomic_init(&b->epoch, 0u);
+    b->count = count;
+}
+
+static inline void bm_barrier_wait(bm_barrier_t * b) {
+    const uint32_t ep = atomic_load_explicit(&b->epoch, memory_order_relaxed);
+    if (atomic_fetch_add_explicit(&b->arrived, 1u, memory_order_acq_rel) + 1u == b->count) {
+        atomic_store_explicit(&b->arrived, 0u, memory_order_relaxed);
+        atomic_store_explicit(&b->epoch, ep + 1u, memory_order_release);
+        return;
+    }
+    uint32_t spins = 0u;
+    while (atomic_load_explicit(&b->epoch, memory_order_acquire) == ep) {
+        if (++spins < 4096u) {
+            bm_cpu_relax();
+        } else {
+            sched_yield();
+        }
+    }
+}
 """
 
 
@@ -810,43 +1085,56 @@ def _emit_harness_source(a: BaremetalCpuGenome, b: BaremetalCpuGenome) -> str:
     ref_dot = spec["ref_dot"]
     quant_x = spec["quant_x"]
 
+    uses_avx2 = (a.isa == "avx2") or (b.isa == "avx2")
     uses_avx2_256 = (a.isa == "avx2" and a.simd_width == 256) or (b.isa == "avx2" and b.simd_width == 256)
-    uses_128 = (
-        (a.isa != "scalar" and not (a.isa == "avx2" and a.simd_width == 256))
-        or (b.isa != "scalar" and not (b.isa == "avx2" and b.simd_width == 256))
-    )
+    uses_avx2_128 = (a.isa == "avx2" and a.simd_width == 128) or (b.isa == "avx2" and b.simd_width == 128)
+    uses_neon = (a.isa == "neon") or (b.isa == "neon")
 
-    helper_parts: List[str] = []
-    if uses_128:
-        helper_parts.append(
-            "__extension__ typedef int16_t v8i16 __attribute__((vector_size(16), aligned(1)));\n"
-            "__extension__ typedef int8_t v8i8 __attribute__((vector_size(8), aligned(1)));\n"
-            "__extension__ typedef uint8_t v8u8 __attribute__((vector_size(8), aligned(1)));\n"
-        )
-        if a.quant_type in ("q4_0", "q8_0", "q6_K"):
-            helper_parts.append(
-                "static inline int32_t ev_dot8_i8(v8i8 a, v8i8 b) {\n"
-                "    v8i16 va = __builtin_convertvector(a, v8i16);\n"
-                "    v8i16 vb = __builtin_convertvector(b, v8i16);\n"
-                "    v8i16 prod = va * vb;\n"
-                "    int16_t tmp[8];\n"
-                "    bm_memcpy(tmp, &prod, sizeof(tmp));\n"
-                "    return (int32_t)tmp[0] + (int32_t)tmp[1] + (int32_t)tmp[2] + (int32_t)tmp[3]\n"
-                "         + (int32_t)tmp[4] + (int32_t)tmp[5] + (int32_t)tmp[6] + (int32_t)tmp[7];\n"
-                "}\n"
-            )
-        if a.quant_type == "q4_K":
-            helper_parts.append(
-                "static inline int32_t ev_dot8_u8_i8(v8u8 a, v8i8 b) {\n"
-                "    v8i16 va = __builtin_convertvector(a, v8i16);\n"
-                "    v8i16 vb = __builtin_convertvector(b, v8i16);\n"
-                "    v8i16 prod = va * vb;\n"
-                "    int16_t tmp[8];\n"
-                "    bm_memcpy(tmp, &prod, sizeof(tmp));\n"
-                "    return (int32_t)tmp[0] + (int32_t)tmp[1] + (int32_t)tmp[2] + (int32_t)tmp[3]\n"
-                "         + (int32_t)tmp[4] + (int32_t)tmp[5] + (int32_t)tmp[6] + (int32_t)tmp[7];\n"
-                "}\n"
-            )
+    extra_includes: List[str] = []
+    if uses_avx2:
+        extra_includes.append("#include <immintrin.h>")
+    if uses_neon:
+        extra_includes.append("#include <arm_neon.h>")
+    extra_inc_src = ("\n".join(extra_includes) + "\n") if extra_includes else ""
+
+    helper_parts: List[str] = [
+        """static inline float ev_fp16_to_f32(uint16_t h) {
+#if defined(__F16C__)
+    return _cvtsh_ss(h);
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    uint16x4_t vh = vdup_n_u16(h);
+    return vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vh)), 0);
+#else
+    const uint32_t w = (uint32_t)h << 16;
+    const uint32_t sign = w & 0x80000000u;
+    const uint32_t two_w = w + w;
+    const uint32_t exp_offset = 0xE0u << 23;
+    const uint32_t scale_bits = 0x07800000u;
+    float exp_scale = 0.0f;
+    bm_memcpy(&exp_scale, &scale_bits, sizeof(exp_scale));
+    const uint32_t norm_bits = (two_w >> 4) + exp_offset;
+    float norm_f = 0.0f;
+    bm_memcpy(&norm_f, &norm_bits, sizeof(norm_f));
+    const float normalized = norm_f * exp_scale;
+    const uint32_t denorm_bits = (two_w >> 17) | (126u << 23);
+    float denorm_f = 0.0f;
+    bm_memcpy(&denorm_f, &denorm_bits, sizeof(denorm_f));
+    const float denormalized = denorm_f - 0.5f;
+    uint32_t out_bits = 0u;
+    if (two_w < (1u << 27)) {
+        bm_memcpy(&out_bits, &denormalized, sizeof(out_bits));
+    } else {
+        bm_memcpy(&out_bits, &normalized, sizeof(out_bits));
+    }
+    out_bits |= sign;
+    float out_f = 0.0f;
+    bm_memcpy(&out_f, &out_bits, sizeof(out_f));
+    return out_f;
+#endif
+}
+"""
+    ]
+
     if a.quant_type == "q4_K":
         helper_parts.append(
             "static inline void ev_get_scale_min_k4(uint32_t j, const uint8_t q[BM_K_SCALE_SIZE], uint8_t * out_d, uint8_t * out_m) {\n"
@@ -859,19 +1147,66 @@ def _emit_harness_source(a: BaremetalCpuGenome, b: BaremetalCpuGenome) -> str:
             "    }\n"
             "}\n"
         )
+
+    if uses_avx2:
+        helper_parts.append(
+            "static inline int32_t ev_hsum_v4i32(__m128i s4) {\n"
+            "    __m128i s2 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(1, 0, 3, 2)));\n"
+            "    __m128i s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, _MM_SHUFFLE(0, 1, 0, 1)));\n"
+            "    return _mm_cvtsi128_si32(s1);\n"
+            "}\n"
+        )
+    if uses_avx2_128 and a.quant_type in ("q4_0", "q8_0"):
+        helper_parts.append(
+            "static inline __m128i ev_dot16_s8_s8(__m128i qx, __m128i qy) {\n"
+            "    __m128i ax = _mm_sign_epi8(qx, qx);\n"
+            "    __m128i sy = _mm_sign_epi8(qy, qx);\n"
+            "#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))\n"
+            "    return _mm_dpbusd_epi32(_mm_setzero_si128(), ax, sy);\n"
+            "#else\n"
+            "    __m128i dot16 = _mm_maddubs_epi16(ax, sy);\n"
+            "    return _mm_madd_epi16(dot16, _mm_set1_epi16(1));\n"
+            "#endif\n"
+            "}\n"
+        )
     if uses_avx2_256:
         helper_parts.append(
-            "__extension__ typedef int32_t v8i32 __attribute__((vector_size(32), aligned(1)));\n"
-            "__extension__ typedef int16_t v16i16 __attribute__((vector_size(32), aligned(1)));\n"
-            "__extension__ typedef char v32c __attribute__((vector_size(32), aligned(1)));\n"
-            "__extension__ typedef int8_t v32i8 __attribute__((vector_size(32), aligned(1)));\n"
-            "__extension__ typedef uint8_t v32u8 __attribute__((vector_size(32), aligned(1)));\n"
-            "__extension__ typedef int8_t v16i8 __attribute__((vector_size(16), aligned(1)));\n"
-            "__extension__ typedef uint8_t v16u8 __attribute__((vector_size(16), aligned(1)));\n"
-            "static inline int32_t ev_hsum_v8i32(v8i32 v) {\n"
-            "    int32_t arr[8];\n"
-            "    bm_memcpy(arr, &v, sizeof(arr));\n"
-            "    return ((arr[0] + arr[1]) + (arr[2] + arr[3])) + ((arr[4] + arr[5]) + (arr[6] + arr[7]));\n"
+            "static inline int32_t ev_hsum_v8i32(__m256i v) {\n"
+            "    __m128i lo = _mm256_castsi256_si128(v);\n"
+            "    __m128i hi = _mm256_extracti128_si256(v, 1);\n"
+            "    return ev_hsum_v4i32(_mm_add_epi32(lo, hi));\n"
+            "}\n"
+            "static inline __m256i ev_dot32_u8_s8(__m256i qu, __m256i qy) {\n"
+            "#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))\n"
+            "    return _mm256_dpbusd_epi32(_mm256_setzero_si256(), qu, qy);\n"
+            "#else\n"
+            "    __m256i dot16 = _mm256_maddubs_epi16(qu, qy);\n"
+            "    return _mm256_madd_epi16(dot16, _mm256_set1_epi16(1));\n"
+            "#endif\n"
+            "}\n"
+            "static inline __m256i ev_dot32_s8_s8(__m256i qx, __m256i qy) {\n"
+            "    __m256i ax = _mm256_sign_epi8(qx, qx);\n"
+            "    __m256i sy = _mm256_sign_epi8(qy, qx);\n"
+            "    return ev_dot32_u8_s8(ax, sy);\n"
+            "}\n"
+        )
+    if uses_neon:
+        helper_parts.append(
+            "static inline int32x4_t ev_neon_dot16_s8(int32x4_t acc, int8x16_t a, int8x16_t b) {\n"
+            "#if defined(__ARM_FEATURE_DOTPROD)\n"
+            "    return vdotq_s32(acc, a, b);\n"
+            "#else\n"
+            "    int16x8_t p0 = vmull_s8(vget_low_s8(a), vget_low_s8(b));\n"
+            "    int16x8_t p1 = vmlal_s8(p0, vget_high_s8(a), vget_high_s8(b));\n"
+            "    return vpadalq_s16(acc, p1);\n"
+            "#endif\n"
+            "}\n"
+            "static inline int32_t ev_neon_hsum_s32(int32x4_t v) {\n"
+            "#if defined(__ARM_FEATURE_DOTPROD)\n"
+            "    return vaddvq_s32(v);\n"
+            "#else\n"
+            "    return (int32_t)vaddlvq_s32(v);\n"
+            "#endif\n"
             "}\n"
         )
     helpers_src = "\n".join(helper_parts)
@@ -949,19 +1284,23 @@ def _emit_harness_source(a: BaremetalCpuGenome, b: BaremetalCpuGenome) -> str:
 
     ka = emit_c_kernel(a, "kernel_a")
     kb = emit_c_kernel(b, "kernel_b")
+    barrier_src = _portable_barrier_c()
 
     return f"""#define _POSIX_C_SOURCE 200809L
 #include "model.h"
 
 #include <math.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
-
+{extra_inc_src}
 {helpers_src}
 {ka}
 {kb}
-
+{barrier_src}
 static double now_us(void) {{
     struct timespec ts;
 #ifdef CLOCK_MONOTONIC_RAW
@@ -973,13 +1312,163 @@ static double now_us(void) {{
 }}
 
 typedef void (*matvec_fn)(const void *, const void *, float *, uint32_t, uint32_t);
+typedef void (*matvec_range_fn)(const void *, const void *, float *, uint32_t, uint32_t, uint32_t);
 
-static double bench_one(matvec_fn fn, const void * w, const void * xq, float * y, uint32_t m, uint32_t k, uint32_t iters) {{
-    double t0 = now_us();
-    for (uint32_t it = 0u; it < iters; ++it) {{
-        fn(w, xq, y, m, k);
-        __asm__ __volatile__("" : : "r"(y) : "memory");
+typedef struct {{
+    matvec_fn full_fn;
+    matvec_range_fn range_fn;
+}} matvec_pair_t;
+
+typedef struct bm_pool bm_pool_t;
+
+typedef struct {{
+    bm_pool_t * pool;
+    uint32_t tid;
+}} bm_worker_arg_t;
+
+struct bm_pool {{
+    uint32_t n_threads;
+    pthread_t * workers;
+    bm_worker_arg_t * args;
+    bm_barrier_t bar_start;
+    bm_barrier_t bar_step;
+    matvec_range_fn fn;
+    const void * w;
+    const void * xq;
+    float * y;
+    uint32_t m;
+    uint32_t k;
+    uint32_t iters;
+    int stop;
+}};
+
+static inline void bm_row_slice(uint32_t m, uint32_t n_threads, uint32_t tid, uint32_t * out_lo, uint32_t * out_hi) {{
+    uint32_t gran = 32u;
+    if (m < gran * n_threads) gran = 16u;
+    if (m < gran * n_threads) gran = 8u;
+    const uint32_t n_chunks = (m + gran - 1u) / gran;
+    const uint32_t base_c = n_chunks / n_threads;
+    const uint32_t rem_c = n_chunks % n_threads;
+    const uint32_t c_lo = tid * base_c + (tid < rem_c ? tid : rem_c);
+    const uint32_t c_hi = c_lo + base_c + (tid < rem_c ? 1u : 0u);
+    uint32_t r_lo = c_lo * gran;
+    uint32_t r_hi = c_hi * gran;
+    if (r_lo > m) r_lo = m;
+    if (r_hi > m) r_hi = m;
+    *out_lo = r_lo;
+    *out_hi = r_hi;
+}}
+
+static void * bm_worker_main(void * arg_void) {{
+    bm_worker_arg_t * arg = (bm_worker_arg_t *)arg_void;
+    bm_pool_t * pool = arg->pool;
+    const uint32_t tid = arg->tid;
+    for (;;) {{
+        bm_barrier_wait(&pool->bar_start);
+        if (pool->stop) {{
+            return NULL;
+        }}
+        uint32_t r_lo = 0u, r_hi = 0u;
+        bm_row_slice(pool->m, pool->n_threads, tid, &r_lo, &r_hi);
+        const uint32_t iters = pool->iters;
+        matvec_range_fn fn = pool->fn;
+        const void * w = pool->w;
+        const void * xq = pool->xq;
+        float * y = pool->y;
+        const uint32_t k = pool->k;
+        for (uint32_t it = 0u; it < iters; ++it) {{
+            if (r_lo < r_hi) {{
+                fn(w, xq, y, r_lo, r_hi, k);
+            }}
+            __asm__ __volatile__("" : : "r"(y) : "memory");
+            bm_barrier_wait(&pool->bar_step);
+        }}
     }}
+}}
+
+static int bm_pool_init(bm_pool_t * pool, uint32_t n_threads) {{
+    pool->n_threads = (n_threads > 0u) ? n_threads : 1u;
+    pool->workers = NULL;
+    pool->args = NULL;
+    pool->fn = NULL;
+    pool->w = NULL;
+    pool->xq = NULL;
+    pool->y = NULL;
+    pool->m = 0u;
+    pool->k = 0u;
+    pool->iters = 0u;
+    pool->stop = 0;
+    if (pool->n_threads <= 1u) {{
+        return 0;
+    }}
+    bm_barrier_init(&pool->bar_start, pool->n_threads);
+    bm_barrier_init(&pool->bar_step, pool->n_threads);
+    pool->workers = (pthread_t *)calloc(pool->n_threads - 1u, sizeof(pthread_t));
+    pool->args = (bm_worker_arg_t *)calloc(pool->n_threads - 1u, sizeof(bm_worker_arg_t));
+    if (!pool->workers || !pool->args) {{
+        free(pool->workers);
+        free(pool->args);
+        pool->workers = NULL;
+        pool->args = NULL;
+        return -1;
+    }}
+    for (uint32_t i = 0u; i + 1u < pool->n_threads; ++i) {{
+        pool->args[i].pool = pool;
+        pool->args[i].tid = i + 1u;
+        if (pthread_create(&pool->workers[i], NULL, bm_worker_main, &pool->args[i]) != 0) {{
+            pool->n_threads = i + 1u;
+            return -1;
+        }}
+    }}
+    return 0;
+}}
+
+static void bm_pool_destroy(bm_pool_t * pool) {{
+    if (pool->n_threads <= 1u || !pool->workers) {{
+        return;
+    }}
+    pool->stop = 1;
+    bm_barrier_wait(&pool->bar_start);
+    for (uint32_t i = 0u; i + 1u < pool->n_threads; ++i) {{
+        pthread_join(pool->workers[i], NULL);
+    }}
+    free(pool->workers);
+    free(pool->args);
+    pool->workers = NULL;
+    pool->args = NULL;
+}}
+
+static void bm_pool_exec(bm_pool_t * pool, matvec_pair_t kp, const void * w, const void * xq, float * y, uint32_t m, uint32_t k, uint32_t iters) {{
+    if (pool->n_threads <= 1u) {{
+        for (uint32_t it = 0u; it < iters; ++it) {{
+            kp.full_fn(w, xq, y, m, k);
+            __asm__ __volatile__("" : : "r"(y) : "memory");
+        }}
+        return;
+    }}
+    pool->fn = kp.range_fn;
+    pool->w = w;
+    pool->xq = xq;
+    pool->y = y;
+    pool->m = m;
+    pool->k = k;
+    pool->iters = iters;
+    pool->stop = 0;
+    bm_barrier_wait(&pool->bar_start);
+    uint32_t r_lo = 0u, r_hi = 0u;
+    bm_row_slice(m, pool->n_threads, 0u, &r_lo, &r_hi);
+    for (uint32_t it = 0u; it < iters; ++it) {{
+        if (r_lo < r_hi) {{
+            kp.range_fn(w, xq, y, r_lo, r_hi, k);
+        }}
+        __asm__ __volatile__("" : : "r"(y) : "memory");
+        bm_barrier_wait(&pool->bar_step);
+    }}
+}}
+
+static double bench_one(bm_pool_t * pool, matvec_pair_t kp, const void * w, const void * xq, float * y, uint32_t m, uint32_t k, uint32_t iters) {{
+    double t0 = now_us();
+    bm_pool_exec(pool, kp, w, xq, y, m, k, iters);
     double t1 = now_us();
     return (t1 - t0) / (double)iters;
 }}
@@ -1015,16 +1504,33 @@ void bm_smp_parallel_for(uint32_t lo, uint32_t hi, bm_smp_fn fn, void * ctx) {{
 
 int main(int argc, char ** argv) {{
     if (argc < 5) {{
-        fprintf(stderr, "usage: eval m k rounds iters\\n");
+        fprintf(stderr, "usage: eval m k rounds iters [threads]\\n");
         return 2;
     }}
     const uint32_t m = (uint32_t)strtoul(argv[1], NULL, 10);
     const uint32_t k = (uint32_t)strtoul(argv[2], NULL, 10);
     const uint32_t rounds = (uint32_t)strtoul(argv[3], NULL, 10);
     const uint32_t iters = (uint32_t)strtoul(argv[4], NULL, 10);
+    uint32_t n_threads = 1u;
+    if (argc >= 6) {{
+        char * endp = NULL;
+        if (argv[5][0] == '-' || argv[5][0] == '\\0') {{
+            fprintf(stderr, "invalid thread count\\n");
+            return 2;
+        }}
+        unsigned long parsed_t = strtoul(argv[5], &endp, 10);
+        if (parsed_t == 0ul || endp == argv[5] || *endp != '\\0') {{
+            fprintf(stderr, "invalid thread count\\n");
+            return 2;
+        }}
+        n_threads = (uint32_t)parsed_t;
+    }}
     if (m == 0u || k == 0u || (k % {blk_k}u) != 0u || rounds == 0u || iters == 0u) {{
         fprintf(stderr, "invalid dimensions\\n");
         return 2;
+    }}
+    if (n_threads > m) {{
+        n_threads = m;
     }}
     const uint32_t nb = k / {blk_k}u;
     {w_t} * w_buf = ({w_t} *)calloc((size_t)m * nb, sizeof({w_t}));
@@ -1047,8 +1553,17 @@ int main(int argc, char ** argv) {{
         y_ref[r] = {ref_dot}(w_buf + (size_t)r * nb, x_q, k);
     }}
 
-    kernel_a(w_buf, x_q, y_a, m, k);
-    kernel_b(w_buf, x_q, y_b, m, k);
+    bm_pool_t pool;
+    if (bm_pool_init(&pool, n_threads) != 0) {{
+        fprintf(stderr, "failed to initialize pthread worker pool\\n");
+        return 4;
+    }}
+
+    const matvec_pair_t kp_a = {{ kernel_a, kernel_a_range }};
+    const matvec_pair_t kp_b = {{ kernel_b, kernel_b_range }};
+
+    bm_pool_exec(&pool, kp_a, w_buf, x_q, y_a, m, k, 1u);
+    bm_pool_exec(&pool, kp_b, w_buf, x_q, y_b, m, k, 1u);
 
     double a_nmse = 0.0, a_ma = 0.0, a_mr = 0.0, b_nmse = 0.0, b_ma = 0.0, b_mr = 0.0;
     int a_nan = 0, b_nan = 0;
@@ -1067,34 +1582,39 @@ int main(int argc, char ** argv) {{
 
     /* Warmup */
     for (uint32_t w = 0u; w < 3u; ++w) {{
-        kernel_a(w_buf, x_q, y_a, m, k);
-        kernel_b(w_buf, x_q, y_b, m, k);
+        bm_pool_exec(&pool, kp_a, w_buf, x_q, y_a, m, k, 1u);
+        bm_pool_exec(&pool, kp_b, w_buf, x_q, y_b, m, k, 1u);
     }}
 
     double * sa = (double *)calloc((size_t)rounds * 2u, sizeof(double));
     double * sb = (double *)calloc((size_t)rounds * 2u, sizeof(double));
-    if (!sa || !sb) return 3;
+    if (!sa || !sb) {{
+        bm_pool_destroy(&pool);
+        return 3;
+    }}
 
     for (uint32_t rd = 0u; rd < rounds; ++rd) {{
         if ((rd & 1u) == 0u) {{
             /* ABBA */
-            sa[rd * 2u + 0u] = bench_one(kernel_a, w_buf, x_q, y_a, m, k, iters);
-            sb[rd * 2u + 0u] = bench_one(kernel_b, w_buf, x_q, y_b, m, k, iters);
-            sb[rd * 2u + 1u] = bench_one(kernel_b, w_buf, x_q, y_b, m, k, iters);
-            sa[rd * 2u + 1u] = bench_one(kernel_a, w_buf, x_q, y_a, m, k, iters);
+            sa[rd * 2u + 0u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters);
+            sb[rd * 2u + 0u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters);
+            sb[rd * 2u + 1u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters);
+            sa[rd * 2u + 1u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters);
         }} else {{
             /* BAAB */
-            sb[rd * 2u + 0u] = bench_one(kernel_b, w_buf, x_q, y_b, m, k, iters);
-            sa[rd * 2u + 0u] = bench_one(kernel_a, w_buf, x_q, y_a, m, k, iters);
-            sa[rd * 2u + 1u] = bench_one(kernel_a, w_buf, x_q, y_a, m, k, iters);
-            sb[rd * 2u + 1u] = bench_one(kernel_b, w_buf, x_q, y_b, m, k, iters);
+            sb[rd * 2u + 0u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters);
+            sa[rd * 2u + 0u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters);
+            sa[rd * 2u + 1u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters);
+            sb[rd * 2u + 1u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters);
         }}
     }}
 
-    printf("{{\\"a_nmse\\":%.12e,\\"b_nmse\\":%.12e,\\"a_max_abs\\":%.12e,\\"b_max_abs\\":%.12e,"
+    bm_pool_destroy(&pool);
+
+    printf("{{\\"threads\\":%u,\\"a_nmse\\":%.12e,\\"b_nmse\\":%.12e,\\"a_max_abs\\":%.12e,\\"b_max_abs\\":%.12e,"
            "\\"a_max_rel\\":%.12e,\\"b_max_rel\\":%.12e,\\"max_ab_rel\\":%.12e,"
            "\\"a_nan\\":%d,\\"b_nan\\":%d,\\"max_ab_diff\\":%.12e,\\"a_samples_us\\":[",
-           a_nmse, b_nmse, a_ma, b_ma, a_mr, b_mr, max_ab_rel, a_nan, b_nan, max_ab);
+           n_threads, a_nmse, b_nmse, a_ma, b_ma, a_mr, b_mr, max_ab_rel, a_nan, b_nan, max_ab);
     for (uint32_t i = 0u; i < rounds * 2u; ++i) {{
         if (i > 0u) printf(",");
         printf("%.6f", sa[i]);
@@ -1111,6 +1631,350 @@ int main(int argc, char ** argv) {{
     return 0;
 }}
 """
+
+
+def _emit_stream_source() -> str:
+    """Emit a freestanding C17 multi-threaded DRAM STREAM (Read, Copy, Triad) probe."""
+    barrier_src = _portable_barrier_c()
+    return f"""#define _POSIX_C_SOURCE 200809L
+#include <math.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+{barrier_src}
+static double now_us(void) {{
+    struct timespec ts;
+#ifdef CLOCK_MONOTONIC_RAW
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}}
+
+enum stream_op {{
+    OP_INIT  = 0,
+    OP_READ  = 1,
+    OP_COPY  = 2,
+    OP_TRIAD = 3
+}};
+
+typedef struct stream_pool stream_pool_t;
+
+typedef struct {{
+    stream_pool_t * pool;
+    uint32_t tid;
+}} stream_arg_t;
+
+struct stream_pool {{
+    uint32_t n_threads;
+    pthread_t * workers;
+    stream_arg_t * args;
+    bm_barrier_t bar_start;
+    bm_barrier_t bar_done;
+    double * a;
+    double * b;
+    double * c;
+    double * partials;
+    size_t n_elems;
+    double scalar;
+    int op;
+    int stop;
+}};
+
+static inline void stream_slice(size_t n_elems, uint32_t n_threads, uint32_t tid, size_t * out_lo, size_t * out_hi) {{
+    const size_t gran = 64u;
+    const size_t n_chunks = (n_elems + gran - 1u) / gran;
+    const size_t base_c = n_chunks / (size_t)n_threads;
+    const size_t rem_c = n_chunks % (size_t)n_threads;
+    const size_t c_lo = (size_t)tid * base_c + ((size_t)tid < rem_c ? (size_t)tid : rem_c);
+    const size_t c_hi = c_lo + base_c + ((size_t)tid < rem_c ? 1u : 0u);
+    size_t lo = c_lo * gran;
+    size_t hi = c_hi * gran;
+    if (lo > n_elems) lo = n_elems;
+    if (hi > n_elems) hi = n_elems;
+    *out_lo = lo;
+    *out_hi = hi;
+}}
+
+static void stream_run_slice(stream_pool_t * p, uint32_t tid) {{
+    size_t lo = 0u, hi = 0u;
+    stream_slice(p->n_elems, p->n_threads, tid, &lo, &hi);
+    double * restrict a = p->a;
+    double * restrict b = p->b;
+    double * restrict c = p->c;
+    const int op = p->op;
+    if (op == OP_INIT) {{
+        for (size_t i = lo; i < hi; ++i) {{
+            a[i] = 1.0;
+            b[i] = 2.0;
+            c[i] = 0.0;
+        }}
+    }} else if (op == OP_READ) {{
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        size_t i = lo;
+        for (; i + 4u <= hi; i += 4u) {{
+            s0 += a[i + 0u];
+            s1 += a[i + 1u];
+            s2 += a[i + 2u];
+            s3 += a[i + 3u];
+        }}
+        double s = (s0 + s1) + (s2 + s3);
+        for (; i < hi; ++i) {{
+            s += a[i];
+        }}
+        p->partials[tid] = s;
+    }} else if (op == OP_COPY) {{
+        for (size_t i = lo; i < hi; ++i) {{
+            c[i] = a[i];
+        }}
+        __asm__ __volatile__("" : : "r"(c) : "memory");
+    }} else if (op == OP_TRIAD) {{
+        const double sc = p->scalar;
+        for (size_t i = lo; i < hi; ++i) {{
+            a[i] = b[i] + sc * c[i];
+        }}
+        __asm__ __volatile__("" : : "r"(a) : "memory");
+    }}
+}}
+
+static void * stream_worker_main(void * arg_void) {{
+    stream_arg_t * arg = (stream_arg_t *)arg_void;
+    stream_pool_t * p = arg->pool;
+    const uint32_t tid = arg->tid;
+    for (;;) {{
+        bm_barrier_wait(&p->bar_start);
+        if (p->stop) {{
+            return NULL;
+        }}
+        stream_run_slice(p, tid);
+        bm_barrier_wait(&p->bar_done);
+    }}
+}}
+
+static double stream_dispatch(stream_pool_t * p, int op) {{
+    p->op = op;
+    p->stop = 0;
+    double t0 = now_us();
+    if (p->n_threads <= 1u) {{
+        stream_run_slice(p, 0u);
+    }} else {{
+        bm_barrier_wait(&p->bar_start);
+        stream_run_slice(p, 0u);
+        bm_barrier_wait(&p->bar_done);
+    }}
+    double t1 = now_us();
+    return t1 - t0;
+}}
+
+int main(int argc, char ** argv) {{
+    if (argc < 4) {{
+        fprintf(stderr, "usage: stream size_mib rounds threads\\n");
+        return 2;
+    }}
+    const size_t size_mib = (size_t)strtoull(argv[1], NULL, 10);
+    const uint32_t rounds = (uint32_t)strtoul(argv[2], NULL, 10);
+    const uint32_t n_threads = (uint32_t)strtoul(argv[3], NULL, 10);
+    if (size_mib == 0u || rounds == 0u || n_threads == 0u) {{
+        fprintf(stderr, "invalid stream args\\n");
+        return 2;
+    }}
+    size_t n_elems = (size_mib * 1024u * 1024u) / sizeof(double);
+    n_elems = (n_elems / 64u) * 64u;
+    if (n_elems < 64u) n_elems = 64u;
+    const size_t array_bytes = n_elems * sizeof(double);
+
+    double * a = NULL;
+    double * b = NULL;
+    double * c = NULL;
+    if (posix_memalign((void **)&a, 64u, array_bytes) != 0 ||
+        posix_memalign((void **)&b, 64u, array_bytes) != 0 ||
+        posix_memalign((void **)&c, 64u, array_bytes) != 0) {{
+        free(a); free(b); free(c);
+        return 3;
+    }}
+    double * partials = (double *)calloc(n_threads, sizeof(double));
+    double * t_read = (double *)calloc(rounds, sizeof(double));
+    double * t_copy = (double *)calloc(rounds, sizeof(double));
+    double * t_triad = (double *)calloc(rounds, sizeof(double));
+    if (!partials || !t_read || !t_copy || !t_triad) {{
+        free(a); free(b); free(c); free(partials); free(t_read); free(t_copy); free(t_triad);
+        return 3;
+    }}
+
+    stream_pool_t pool;
+    pool.n_threads = n_threads;
+    pool.workers = NULL;
+    pool.args = NULL;
+    pool.a = a;
+    pool.b = b;
+    pool.c = c;
+    pool.partials = partials;
+    pool.n_elems = n_elems;
+    pool.scalar = 3.0;
+    pool.op = OP_INIT;
+    pool.stop = 0;
+
+    if (n_threads > 1u) {{
+        bm_barrier_init(&pool.bar_start, n_threads);
+        bm_barrier_init(&pool.bar_done, n_threads);
+        pool.workers = (pthread_t *)calloc(n_threads - 1u, sizeof(pthread_t));
+        pool.args = (stream_arg_t *)calloc(n_threads - 1u, sizeof(stream_arg_t));
+        if (!pool.workers || !pool.args) {{
+            free(pool.workers); free(pool.args);
+            free(a); free(b); free(c); free(partials); free(t_read); free(t_copy); free(t_triad);
+            return 4;
+        }}
+        for (uint32_t i = 0u; i + 1u < n_threads; ++i) {{
+            pool.args[i].pool = &pool;
+            pool.args[i].tid = i + 1u;
+            if (pthread_create(&pool.workers[i], NULL, stream_worker_main, &pool.args[i]) != 0) {{
+                return 4;
+            }}
+        }}
+    }}
+
+    volatile double sink = 0.0;
+    /* Parallel first-touch init + warmup */
+    (void)stream_dispatch(&pool, OP_INIT);
+    (void)stream_dispatch(&pool, OP_READ);
+    (void)stream_dispatch(&pool, OP_COPY);
+    (void)stream_dispatch(&pool, OP_TRIAD);
+
+    for (uint32_t rd = 0u; rd < rounds; ++rd) {{
+        t_read[rd] = stream_dispatch(&pool, OP_READ);
+        double rsum = 0.0;
+        for (uint32_t t = 0u; t < n_threads; ++t) rsum += partials[t];
+        sink += rsum * 1e-12;
+
+        t_copy[rd] = stream_dispatch(&pool, OP_COPY);
+        sink += c[0] * 1e-12;
+
+        t_triad[rd] = stream_dispatch(&pool, OP_TRIAD);
+        sink += a[0] * 1e-12;
+    }}
+
+    if (n_threads > 1u) {{
+        pool.stop = 1;
+        bm_barrier_wait(&pool.bar_start);
+        for (uint32_t i = 0u; i + 1u < n_threads; ++i) {{
+            pthread_join(pool.workers[i], NULL);
+        }}
+        free(pool.workers);
+        free(pool.args);
+    }}
+
+    printf("{{\\"threads\\":%u,\\"array_bytes\\":%zu,\\"sink\\":%.6e,\\"read_samples_us\\":[",
+           n_threads, array_bytes, (double)sink);
+    for (uint32_t i = 0u; i < rounds; ++i) {{
+        if (i > 0u) printf(",");
+        printf("%.6f", t_read[i]);
+    }}
+    printf("],\\"copy_samples_us\\":[");
+    for (uint32_t i = 0u; i < rounds; ++i) {{
+        if (i > 0u) printf(",");
+        printf("%.6f", t_copy[i]);
+    }}
+    printf("],\\"triad_samples_us\\":[");
+    for (uint32_t i = 0u; i < rounds; ++i) {{
+        if (i > 0u) printf(",");
+        printf("%.6f", t_triad[i]);
+    }}
+    printf("]}}\\n");
+
+    free(a); free(b); free(c); free(partials); free(t_read); free(t_copy); free(t_triad);
+    return 0;
+}}
+"""
+
+
+def measure_cpu_stream_roof(
+    threads: int = 0,
+    size_mib: int = 64,
+    rounds: int = 5,
+    cc: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Measure empirical multi-core DRAM STREAM Read, Copy, and Triad bandwidth in GB/s."""
+    eff_threads = resolve_thread_count(threads)
+    if type(size_mib) is not int or size_mib < 1:
+        raise ValueError(f"size_mib must be a positive integer, got {size_mib!r}")
+    if type(rounds) is not int or rounds < 1:
+        raise ValueError(f"rounds must be a positive integer, got {rounds!r}")
+
+    compiler = cc if cc is not None else detect_compiler()
+    host_mach = platform.machine().lower()
+    host_isa = detect_host_isa()
+    stream_src = _emit_stream_source()
+
+    extra_flags: List[str] = []
+    if host_isa == "avx2":
+        extra_flags.extend(_avx2_compile_flags(compiler))
+    elif host_isa == "neon":
+        extra_flags.extend(_neon_compile_flags(compiler))
+
+    with tempfile.TemporaryDirectory(prefix="bm_cpu_stream_") as td:
+        tdir = Path(td)
+        src_path = tdir / "stream_probe.c"
+        bin_path = tdir / "stream_bin"
+        src_path.write_text(stream_src, encoding="utf-8")
+
+        c_res = subprocess.run(
+            [
+                compiler, "-std=c17", "-O3", "-pthread", "-Wall", "-Wextra", "-Werror",
+                *extra_flags, str(src_path), "-lm", "-o", str(bin_path),
+            ],
+            text=True,
+            capture_output=True,
+        )
+        if c_res.returncode != 0:
+            raise RuntimeError(f"STREAM probe compile failed ({host_mach}): {c_res.stderr.strip()}")
+
+        r_res = subprocess.run(
+            [str(bin_path), str(size_mib), str(rounds), str(eff_threads)],
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        if r_res.returncode != 0:
+            raise RuntimeError(f"STREAM probe failed (rc={r_res.returncode}): {r_res.stderr.strip()}")
+
+    payload = json.loads(r_res.stdout.strip())
+    arr_bytes = float(payload["array_bytes"])
+    read_us = [float(v) for v in payload["read_samples_us"]]
+    copy_us = [float(v) for v in payload["copy_samples_us"]]
+    triad_us = [float(v) for v in payload["triad_samples_us"]]
+
+    def _to_gbps(n_bytes: float, us_val: float) -> float:
+        return (n_bytes / (us_val * 1e-6)) / 1e9 if us_val > 0.0 else 0.0
+
+    # Peak sustained GB/s (min time across rounds) is standard McCalpin STREAM and fail-closed as roof denominator
+    read_peak = _to_gbps(arr_bytes * 1.0, min(read_us))
+    copy_peak = _to_gbps(arr_bytes * 2.0, min(copy_us))
+    triad_peak = _to_gbps(arr_bytes * 3.0, min(triad_us))
+    read_med = _to_gbps(arr_bytes * 1.0, statistics.median(read_us))
+    copy_med = _to_gbps(arr_bytes * 2.0, statistics.median(copy_us))
+    triad_med = _to_gbps(arr_bytes * 3.0, statistics.median(triad_us))
+
+    return {
+        "ok": True,
+        "threads": int(payload["threads"]),
+        "size_mib": size_mib,
+        "array_bytes": int(payload["array_bytes"]),
+        "rounds": rounds,
+        "stream_read_gbps": round(read_peak, 4),
+        "stream_copy_gbps": round(copy_peak, 4),
+        "stream_triad_gbps": round(triad_peak, 4),
+        "read_median_gbps": round(read_med, 4),
+        "copy_median_gbps": round(copy_med, 4),
+        "triad_median_gbps": round(triad_med, 4),
+        "read_samples_us": read_us,
+        "copy_samples_us": copy_us,
+        "triad_samples_us": triad_us,
+    }
 
 
 def _paired_ci95_pct(a_samples: Sequence[float], b_samples: Sequence[float]) -> Tuple[float, float, float]:
@@ -1147,6 +2011,7 @@ def evaluate_abba_pair(
     k: int = 1024,
     rounds: int = 6,
     iters_per_sample: int = 10,
+    threads: int = 0,
     cc: Optional[str] = None,
     nmse_limit: float = DEFAULT_PARITY_NMSE_LIMIT,
     max_rel_limit: float = DEFAULT_PARITY_MAX_REL_LIMIT,
@@ -1163,6 +2028,7 @@ def evaluate_abba_pair(
         raise ValueError(f"Invalid shape m={m}, k={k} for {a.quant_type} (block_k={blk_k})")
     if rounds < 2 or iters_per_sample < 1:
         raise ValueError("rounds must be >= 2 (for ABBA/BAAB alternation) and iters_per_sample >= 1")
+    eff_threads = resolve_thread_count(threads)
 
     compiler = cc if cc is not None else detect_compiler()
     harness_src = _emit_harness_source(a, b)
@@ -1177,8 +2043,10 @@ def evaluate_abba_pair(
         harness_flags: List[str] = []
         core_flags: List[str] = []
         if a.isa == "avx2":
-            harness_flags.extend(["-mavx2", "-mfma"])
+            harness_flags.extend(_avx2_compile_flags(compiler))
             core_flags.extend(["-mavx2", "-mfma"])
+        elif a.isa == "neon":
+            harness_flags.extend(_neon_compile_flags(compiler))
         elif a.isa == "scalar":
             harness_flags.extend(_scalar_no_vec_flags(compiler))
             if host_mach in ("x86_64", "amd64"):
@@ -1194,7 +2062,7 @@ def evaluate_abba_pair(
 
         objs: List[str] = []
         base_cflags = [
-            "-std=c17", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
+            "-std=c17", "-O3", "-ffp-contract=off", "-pthread", "-Wall", "-Wextra", "-Werror",
             f"-I{_BM_ROOT / 'include'}",
         ]
         for idx, (src_file, s_flags) in enumerate(compile_plan):
@@ -1214,11 +2082,12 @@ def evaluate_abba_pair(
                     a_gbps=0.0, b_gbps=0.0, speedup_pct=0.0, ci95_low_pct=0.0, ci95_high_pct=0.0,
                     rounds=rounds, iters_per_sample=iters_per_sample, baab_alternation=True,
                     error=f"compile failed ({src_file.name}): {c_res.stderr.strip()}",
+                    threads=eff_threads,
                 )
             objs.append(str(obj))
 
         l_res = subprocess.run(
-            [compiler, *objs, "-lm", "-o", str(bin_path)],
+            [compiler, *objs, "-pthread", "-lm", "-o", str(bin_path)],
             text=True,
             capture_output=True,
         )
@@ -1232,13 +2101,14 @@ def evaluate_abba_pair(
                 a_gbps=0.0, b_gbps=0.0, speedup_pct=0.0, ci95_low_pct=0.0, ci95_high_pct=0.0,
                 rounds=rounds, iters_per_sample=iters_per_sample, baab_alternation=True,
                 error=f"link failed: {l_res.stderr.strip()}",
+                threads=eff_threads,
             )
 
         r_res = subprocess.run(
-            [str(bin_path), str(m), str(k), str(rounds), str(iters_per_sample)],
+            [str(bin_path), str(m), str(k), str(rounds), str(iters_per_sample), str(eff_threads)],
             text=True,
             capture_output=True,
-            timeout=60,
+            timeout=120,
         )
         if r_res.returncode != 0:
             return CpuAbbaResult(
@@ -1250,9 +2120,11 @@ def evaluate_abba_pair(
                 a_gbps=0.0, b_gbps=0.0, speedup_pct=0.0, ci95_low_pct=0.0, ci95_high_pct=0.0,
                 rounds=rounds, iters_per_sample=iters_per_sample, baab_alternation=True,
                 error=f"runner failed (rc={r_res.returncode}): {r_res.stderr.strip()}",
+                threads=eff_threads,
             )
 
     payload = json.loads(r_res.stdout.strip())
+    run_threads = int(payload.get("threads", eff_threads))
     a_samples = [float(v) for v in payload["a_samples_us"]]
     b_samples = [float(v) for v in payload["b_samples_us"]]
     a_med = statistics.median(a_samples)
@@ -1321,6 +2193,7 @@ def evaluate_abba_pair(
         rounds=rounds,
         iters_per_sample=iters_per_sample,
         baab_alternation=True,
+        threads=run_threads,
     )
 
 
@@ -1331,6 +2204,7 @@ def measure_aa_noise_floor(
     k: int = 1024,
     rounds: int = 6,
     iters_per_sample: int = 10,
+    threads: int = 0,
     cc: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run an A/A baseline-vs-baseline ABBA/BAAB calibration to bound timing noise."""
@@ -1341,6 +2215,7 @@ def measure_aa_noise_floor(
         k=k,
         rounds=rounds,
         iters_per_sample=iters_per_sample,
+        threads=threads,
         cc=cc,
     )
     if not aa.ok or not aa.ab_parity_ok:
@@ -1349,12 +2224,14 @@ def measure_aa_noise_floor(
     return {
         "quant_type": baseline.quant_type,
         "isa": baseline.isa,
+        "threads": aa.threads,
         "baseline_id": baseline.genome_id(),
         "aa_speedup_pct": round(aa.speedup_pct, 4),
         "aa_ci95_low_pct": round(aa.ci95_low_pct, 4),
         "aa_ci95_high_pct": round(aa.ci95_high_pct, 4),
         "noise_floor_pct": round(noise_floor_pct, 4),
         "baseline_median_us": round(aa.a_median_us, 4),
+        "baseline_gbps": round(aa.a_gbps, 4),
         "max_ab_diff": aa.max_ab_diff,
     }
 
@@ -1443,8 +2320,12 @@ def search_baremetal_cpu_kernels(
     budget: int = 6,
     rounds: int = 6,
     iters_per_sample: int = 10,
+    threads: int = 0,
     seed: int = 42,
     cc: Optional[str] = None,
+    measure_stream_roof: bool = True,
+    stream_size_mib: int = 64,
+    stream_rounds: int = 5,
 ) -> Dict[str, Any]:
     """Adaptive evolutionary search over native bare-metal CPU matvec kernels with A/A noise gating."""
     if quant_type not in VALID_QUANTS:
@@ -1452,11 +2333,31 @@ def search_baremetal_cpu_kernels(
     if budget < 1:
         raise ValueError("budget must be >= 1")
 
+    eff_threads = resolve_thread_count(threads)
     base = baseline_cpu_genome(quant_type, isa=isa)
     validate_isa_for_host(base.isa)
-    aa_cal = measure_aa_noise_floor(base, m=m, k=k, rounds=rounds, iters_per_sample=iters_per_sample, cc=cc)
+    aa_cal = measure_aa_noise_floor(
+        base,
+        m=m,
+        k=k,
+        rounds=rounds,
+        iters_per_sample=iters_per_sample,
+        threads=eff_threads,
+        cc=cc,
+    )
     noise_floor = float(aa_cal["noise_floor_pct"])
     traffic = compute_cpu_matvec_traffic_bytes(quant_type, m, k)
+
+    stream_roof: Optional[Dict[str, Any]] = None
+    stream_read_gbps: Optional[float] = None
+    if measure_stream_roof:
+        stream_roof = measure_cpu_stream_roof(
+            threads=eff_threads,
+            size_mib=stream_size_mib,
+            rounds=stream_rounds,
+            cc=cc,
+        )
+        stream_read_gbps = float(stream_roof["stream_read_gbps"])
 
     rng = random.Random(seed)
     init_count = min(budget, max(2, budget // 3)) if budget >= 2 else 1
@@ -1496,7 +2397,16 @@ def search_baremetal_cpu_kernels(
     def _run_and_record(cand: BaremetalCpuGenome, source: str, mutated_axis: Optional[str]) -> None:
         nonlocal best_genome, best_speedup, best_eval, total_axis_pulls
         evaluated_ids.add(cand.genome_id())
-        res = evaluate_abba_pair(base, cand, m=m, k=k, rounds=rounds, iters_per_sample=iters_per_sample, cc=cc)
+        res = evaluate_abba_pair(
+            base,
+            cand,
+            m=m,
+            k=k,
+            rounds=rounds,
+            iters_per_sample=iters_per_sample,
+            threads=eff_threads,
+            cc=cc,
+        )
         admitted = (
             res.ok
             and res.ab_parity_ok
@@ -1551,14 +2461,32 @@ def search_baremetal_cpu_kernels(
         adaptive_mutations += 1
         _run_and_record(picked_cand, "adaptive_mutation", picked_axis)
 
+    baseline_gbps = float(aa_cal["baseline_gbps"])
+    best_gbps = float(best_eval.b_gbps) if best_eval is not None else baseline_gbps
+    pct_stream_roof: Optional[float] = (
+        round((best_gbps / stream_read_gbps) * 100.0, 2)
+        if (stream_read_gbps is not None and stream_read_gbps > 0.0)
+        else None
+    )
+
     return {
         "quant_type": quant_type,
         "isa": base.isa,
+        "threads": eff_threads,
         "shape": {"m": m, "k": k},
         "traffic_bytes": traffic,
         "baseline": base.canonical_dict(),
         "aa_calibration": aa_cal,
         "noise_floor_pct": noise_floor,
+        "baseline_gbps": round(baseline_gbps, 4),
+        "best_gbps": round(best_gbps, 4),
+        "stream_roof": stream_roof,
+        "stream_read_gbps": round(stream_read_gbps, 4) if stream_read_gbps is not None else None,
+        "pct_stream_roof": pct_stream_roof,
+        "roof_floor_pct": ROOF_FLOOR_PCT,
+        "roof_goal_pct": ROOF_GOAL_PCT,
+        "meets_roof_floor": bool(pct_stream_roof is not None and pct_stream_roof >= ROOF_FLOOR_PCT),
+        "meets_roof_goal": bool(pct_stream_roof is not None and pct_stream_roof >= ROOF_GOAL_PCT),
         "best_genome": best_genome.canonical_dict(),
         "best_genome_id": best_genome.genome_id(),
         "best_speedup_pct": round(best_speedup, 4),
@@ -1575,6 +2503,9 @@ def search_baremetal_cpu_kernels(
     }
 
 
+evolve_baremetal_cpu = search_baremetal_cpu_kernels
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="SandRunes Bare-Metal Native CPU ISA Evolve Evaluator")
     ap.add_argument("--quant", default="q4_0", choices=list(VALID_QUANTS))
@@ -1584,11 +2515,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--budget", type=int, default=6)
     ap.add_argument("--rounds", type=int, default=6)
     ap.add_argument("--iters", type=int, default=10)
+    ap.add_argument("--threads", type=int, default=0, help="Worker threads (0 = auto online cores)")
+    ap.add_argument("--stream-size-mib", type=int, default=64, help="Per-array size in MiB for empirical STREAM roof probe")
+    ap.add_argument("--stream-rounds", type=int, default=5, help="Measured rounds for empirical STREAM roof probe")
+    ap.add_argument("--no-stream-roof", action="store_true", help="Skip empirical CPU STREAM roof probe")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--json-out", type=Path, default=None)
     args = ap.parse_args(argv)
 
-    report = search_baremetal_cpu_kernels(
+    report = evolve_baremetal_cpu(
         args.quant,
         isa=args.isa,
         m=args.m,
@@ -1596,14 +2531,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         budget=args.budget,
         rounds=args.rounds,
         iters_per_sample=args.iters,
+        threads=args.threads,
         seed=args.seed,
+        measure_stream_roof=(not args.no_stream_roof),
+        stream_size_mib=args.stream_size_mib,
+        stream_rounds=args.stream_rounds,
     )
     if args.json_out is not None:
         args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    roof_str = (
+        f" stream_read={report['stream_read_gbps']:.2f}GB/s pct_roof={report['pct_stream_roof']:.1f}%"
+        if report["stream_read_gbps"] is not None
+        else ""
+    )
     print(
-        f"BAREMETAL_CPU_EVOLVE quant={report['quant_type']} isa={report['isa']} "
+        f"BAREMETAL_CPU_EVOLVE quant={report['quant_type']} isa={report['isa']} threads={report['threads']} "
         f"aa_noise={report['noise_floor_pct']:.2f}% best_id={report['best_genome_id']} "
-        f"speedup={report['best_speedup_pct']:+.2f}% admitted={report['winner_admitted']}"
+        f"best_gbps={report['best_gbps']:.2f}GB/s speedup={report['best_speedup_pct']:+.2f}% "
+        f"admitted={report['winner_admitted']}{roof_str}"
     )
     return 0
 
