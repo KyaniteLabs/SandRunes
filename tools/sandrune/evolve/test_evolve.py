@@ -1482,7 +1482,8 @@ ggml_vulkan: pipeline stats for matmul_quant_f32_f16acc_aligned_1:
         )
         self.assertIn("spec[14] = 0u;  // constantID=14: ROLL_SCALAR_K = false", patched_cpp_unrolled)
         self.assertIn("spec.push_back(0u);  // constantID=14: APPLY_SLM_A_RESHAPE / ROLL_SCALAR_K = false", patched_cpp_unrolled)
-        self.assertNotIn("spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true", patched_cpp_unrolled)
+        self.assertNotIn("} else if (intel_roll_scalar_k) {\n            if (spec.size() <= 14) spec.resize(15, 0u);\n            spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true", patched_cpp_unrolled)
+        self.assertNotIn("} else if (intel_roll_scalar_k ||", patched_cpp_unrolled)
         self.assertNotIn("intel_roll_scalar_k ? 1u : 0u", patched_cpp_unrolled)
 
         win_q4k_rolled = replace(win_q4k, k_loop_unroll=0)
@@ -2572,9 +2573,9 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
             r2_u1_txt = r2_u1_patch_p.read_text(encoding="utf-8")
             self.assertIn("-            spec[14] = 1u;  // constantID=14: RDNA2 ROLL_SCALAR_K", r2_u1_txt)
             self.assertNotIn("+            spec[14] = 1u;", r2_u1_txt)
-            self.assertIn("-                        den_rows = 6u;", r2_u1_txt)
-            self.assertIn("+                        den_rows = 4u;", r2_u1_txt)
-            self.assertNotIn("                        rows = 4u;", r2_u1_txt)
+            self.assertIn("-                            den_rows = 6u;", r2_u1_txt)
+            self.assertIn("+                            den_rows = 4u;", r2_u1_txt)
+            self.assertNotIn("                            rows = 4u;", r2_u1_txt)
             self.assertNotIn("MMVQ_ALLOW_HOIST", r2_u1_txt)
             chk_r2_u1 = subprocess.run(
                 ["git", "apply", "--check", str(r2_u1_patch_p)],
@@ -3183,6 +3184,233 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
         self.assertIn("type == GGML_TYPE_Q4_K", nv_l_block)
         self.assertIn("type == GGML_TYPE_Q5_K", nv_l_block)
         self.assertNotIn("type == GGML_TYPE_Q4_0", nv_l_block)
+
+    def test_rdna2_export_mixed_subgroup_q40_isolation_and_idempotency(self) -> None:
+        """Verify RDNA2 exporter preserves mixed hybrid+subgroup overrides, isolates Q4_0 from IQ4_NL, and is idempotent without deleting packed-layout routes."""
+        import subprocess
+        from tools.sandrune.evolve.export_patch import (
+            _patch_amd_rdna2_ggml_vulkan_cpp,
+            _unified_diff,
+        )
+
+        repo_root = Path(__file__).resolve().parents[3]
+        vk_cpp = (repo_root / "ggml" / "src" / "ggml-vulkan" / "ggml-vulkan.cpp").read_text(encoding="utf-8")
+        rdna2 = get_device_profile("amd_rdna2")
+
+        g_q4k_hybrid = replace(
+            baseline_genome(rdna2, "mul_mat_vecq", "q4_K", 4096, 1, 14336),
+            block_size=128, warp_size=32, num_rows=4, k_unroll=2,
+            use_hoist=1, reduction="hybrid",
+        )
+        g_q8_subgroup = replace(
+            baseline_genome(rdna2, "mul_mat_vecq", "q8_0", 4096, 1, 14336),
+            block_size=64, warp_size=32, num_rows=4, k_unroll=1,
+            use_hoist=0, reduction="subgroup_no_shmem",
+        )
+        g_q40_hybrid = replace(
+            baseline_genome(rdna2, "mul_mat_vecq", "q4_0", 4096, 1, 14336),
+            block_size=128, warp_size=32, num_rows=4, k_unroll=2,
+            use_hoist=1, reduction="hybrid",
+        )
+        mixed_winners = {
+            "mv_q4k_n1": (g_q4k_hybrid, 9.5, 81.0, regime_key("amd_rdna2", "mul_mat_vecq", "q4_K", 4096, 1, 14336)),
+            "mv_q40_n1": (g_q40_hybrid, 7.2, 82.0, regime_key("amd_rdna2", "mul_mat_vecq", "q4_0", 4096, 1, 14336)),
+            "mv_q8_n1": (g_q8_subgroup, 6.4, 80.5, regime_key("amd_rdna2", "mul_mat_vecq", "q8_0", 4096, 1, 14336)),
+        }
+
+        once = _patch_amd_rdna2_ggml_vulkan_cpp(vk_cpp, mixed_winners)
+        twice = _patch_amd_rdna2_ggml_vulkan_cpp(once, mixed_winners)
+
+        # 1. P1: Mixed hybrid (Q4_K, Q4_0) + subgroup (Q8_0) preserves BOTH pipeline overrides.
+        self.assertIn("mmvq_spec = { 128u, 4u, i + 1, 2u };", once)
+        self.assertIn("w == DMMV_WG_SIZE_SUBGROUP && i == 0 && shader.type == GGML_TYPE_Q8_0) {", once)
+        self.assertIn("den_rows = 8u;\n                        req_sg_int = 32u;\n                        mmvq_spec = { 64u, 4u, i + 1, 1u };", once)
+        self.assertIn("a_type == GGML_TYPE_Q8_0 && num_cols == 1u &&\n            m <= 8192u && k >= 1024u) {\n            // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +6.40%):\n            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;", once)
+
+        # 2. P2: Q4_0 override splits away from IQ4_NL inside rdna2_mmvq_n1 and leaves IQ4_NL baseline untouched.
+        r2_blk_start = once.index("if (rdna2_mmvq_n1) {")
+        r2_blk_end = once.index("} else if (rdna2_mmvq_sg_n1) {", r2_blk_start)
+        r2_blk = once[r2_blk_start:r2_blk_end]
+        self.assertNotIn("shader.type == GGML_TYPE_Q4_0 || shader.type == GGML_TYPE_IQ4_NL", r2_blk)
+        self.assertIn(
+            "} else if (shader.type == GGML_TYPE_Q4_0) {\n"
+            "                            // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +7.20%):\n"
+            "                            den_rows = 4u;\n"
+            "                            req_sg_int = 32u;\n"
+            "                            mmvq_spec = { 128u, 4u, i + 1, 2u };\n"
+            "                        } else if (shader.type == GGML_TYPE_IQ4_NL) {\n"
+            "                            den_rows = 6u;\n"
+            "                            req_sg_int = 32u;\n"
+            "                            mmvq_spec = { 256u, 6u, i + 1, 1u };\n",
+            r2_blk,
+        )
+
+        # 3. Inherited P1: Repeated export is byte-exact idempotent AND preserves all 6 packed-layout dispatch routes.
+        self.assertEqual(once, twice, "_patch_amd_rdna2_ggml_vulkan_cpp must be idempotent across repeated exports")
+        packed_routes = (
+            "pipeline_dequant_mul_mat_vec_q8_0_sb8_q8_1_f32[dmmv_wg][num_cols-1];",
+            "pipeline_dequant_mul_mat_vec_iq4_xs_sb2_q8_1_f32[dmmv_wg][num_cols-1];",
+            "pipeline_dequant_mul_mat_vec_q6_k_sb8_q8_1_f32[dmmv_wg][num_cols-1];",
+            "pipeline_dequant_mul_mat_vec_q4_0_sb8_q8_1_f32[dmmv_wg][num_cols-1];",
+            "pipeline_dequant_mul_mat_vec_iq4_nl_sb8_q8_1_f32[dmmv_wg][num_cols-1];",
+            "pipeline_dequant_mul_mat_vec_mxfp4_sb16_q8_1_f32[dmmv_wg][num_cols-1];",
+            "ggml_vk_is_moltenvk_apple(ctx->device)",
+            "ggml_vk_is_kosmickrisp_apple(ctx->device)",
+        )
+        for route in packed_routes:
+            self.assertIn(route, once, f"Missing route after first export: {route}")
+            self.assertIn(route, twice, f"Missing route after repeated export: {route}")
+
+        # Switching Q8_0 back from subgroup to hybrid removes stale subgroup pipeline block cleanly while keeping packed routes.
+        g_q8_hybrid = replace(g_q8_subgroup, block_size=256, num_rows=4, k_unroll=1, reduction="hybrid")
+        hybrid_only = _patch_amd_rdna2_ggml_vulkan_cpp(
+            twice,
+            {"mv_q4k_n1": mixed_winners["mv_q4k_n1"], "mv_q8_n1": (g_q8_hybrid, 8.1, 81.2, regime_key("amd_rdna2", "mul_mat_vecq", "q8_0", 4096, 1, 14336))},
+        )
+        self.assertNotIn("w == DMMV_WG_SIZE_SUBGROUP && i == 0 && shader.type == GGML_TYPE_Q8_0", hybrid_only)
+        for route in packed_routes:
+            self.assertIn(route, hybrid_only, f"Missing route after hybrid re-export: {route}")
+
+        # Generated unified diff applies cleanly to live repo.
+        diff_txt = _unified_diff("ggml/src/ggml-vulkan/ggml-vulkan.cpp", vk_cpp, once)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "rdna2_mixed.patch"
+            p.write_text(diff_txt, encoding="utf-8")
+            chk = subprocess.run(
+                ["git", "apply", "--check", str(p)],
+                cwd=str(repo_root), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+
+    def test_mul_mat_vecq_shader_repeated_export_idempotency(self) -> None:
+        """Verify _patch_mul_mat_vecq_comp and full export_amd_rdna2_patch stay idempotent across identical and changed Q8_0 winners."""
+        from unittest import mock
+        from tools.sandrune.evolve.export_patch import (
+            _patch_amd_rdna2_ggml_vulkan_cpp,
+            _patch_mul_mat_vecq_comp,
+            export_amd_rdna2_patch,
+        )
+
+        repo_root = Path(__file__).resolve().parents[3]
+        vk_cpp = (repo_root / "ggml" / "src" / "ggml-vulkan" / "ggml-vulkan.cpp").read_text(encoding="utf-8")
+        mv_src = (repo_root / "ggml" / "src" / "ggml-vulkan" / "vulkan-shaders" / "mul_mat_vecq.comp").read_text(encoding="utf-8")
+        rdna2 = get_device_profile("amd_rdna2")
+
+        g_q4k_nohoist = replace(
+            baseline_genome(rdna2, "mul_mat_vecq", "q4_K", 4096, 1, 14336),
+            block_size=128, warp_size=32, num_rows=4, k_unroll=2,
+            use_hoist=0, reduction="hybrid",
+        )
+        g_q8_sg = replace(
+            baseline_genome(rdna2, "mul_mat_vecq", "q8_0", 4096, 1, 14336),
+            block_size=64, warp_size=32, num_rows=4, k_unroll=1,
+            use_hoist=0, reduction="subgroup_no_shmem",
+        )
+        g_q8_sg_hoist = replace(g_q8_sg, num_rows=6, k_unroll=2, use_hoist=1)
+
+        rk_q4k = regime_key("amd_rdna2", "mul_mat_vecq", "q4_K", 4096, 1, 14336)
+        rk_q8 = regime_key("amd_rdna2", "mul_mat_vecq", "q8_0", 4096, 1, 14336)
+
+        w_initial = {
+            "mv_q4k_n1": (g_q4k_nohoist, 9.0, 80.5, rk_q4k),
+            "mv_q8_n1": (g_q8_sg, 6.4, 80.2, rk_q8),
+        }
+        w_changed_q8 = {
+            "mv_q4k_n1": (g_q4k_nohoist, 9.0, 80.5, rk_q4k),
+            "mv_q8_n1": (g_q8_sg_hoist, 7.8, 81.4, rk_q8),
+        }
+
+        # 1. Identical repeated shader export is byte-exact idempotent (no col_stride error, no nested #ifdef).
+        mv_once = _patch_mul_mat_vecq_comp(mv_src, w_initial)
+        mv_twice = _patch_mul_mat_vecq_comp(mv_once, w_initial)
+        self.assertEqual(mv_once, mv_twice)
+        self.assertEqual(mv_twice.count("const uint eff_bs = gl_SubgroupSize;"), 1)
+        self.assertEqual(mv_twice.count("const uint col_stride = K_PER_ITER * eff_bs;"), 1)
+        self.assertEqual(mv_twice.count("layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"), 1)
+
+        # 2. Changed Q8_0 winner upgrades hoist cleanly without duplicating multisg or constant_id blocks.
+        mv_upgraded = _patch_mul_mat_vecq_comp(mv_once, w_changed_q8)
+        mv_upgraded_twice = _patch_mul_mat_vecq_comp(mv_upgraded, w_changed_q8)
+        self.assertEqual(mv_upgraded, mv_upgraded_twice)
+        self.assertEqual(mv_upgraded.count("const uint eff_bs = gl_SubgroupSize;"), 1)
+        self.assertEqual(mv_upgraded.count("const uint col_stride = K_PER_ITER * eff_bs;"), 1)
+        self.assertEqual(mv_upgraded.count("layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"), 1)
+        self.assertEqual(mv_upgraded.count("layout(constant_id = 5) const uint MMVQ_Q8_HOIST = 0u;"), 1)
+        self.assertEqual(mv_upgraded.count("#elif defined(DATA_A_Q8_0) && !defined(Q8_0_SB8)"), 1)
+        self.assertEqual(mv_upgraded.count("if (MMVQ_ALLOW_HOIST != 0u && NUM_ROWS == 2u) {"), 1)
+
+        # 3. Downgrading Q8_0 back from use_hoist=1 to use_hoist=0 also stays idempotent.
+        mv_downgraded = _patch_mul_mat_vecq_comp(mv_upgraded, w_initial)
+        self.assertEqual(mv_upgraded, mv_downgraded)
+
+        # 4. Full repeated export_amd_rdna2_patch on an already-patched tree with changed Q8_0 winner succeeds.
+        def _mk_arch(q8_g: KernelGenome, q8_spd: float) -> ConstrainedMapElitesArchive:
+            arch_obj = ConstrainedMapElitesArchive()
+            for rk_i, g_i, spd_i in ((rk_q4k, g_q4k_nohoist, 9.0), (rk_q8, q8_g, q8_spd)):
+                arch_obj.insert(
+                    rk_i,
+                    ArchiveEntry(g_i, True, "hardware", 81.0, 200.0, 81.0, 64, 4096, 0, 0.0, 0.75, (1, 1, 1), 81.0),
+                )
+                arch_obj.abba_receipts[rk_i] = {
+                    "eval_kind": "hardware",
+                    "eval_source": "remote_ssh:rdna2-box:gpu0",
+                    "budget": 12,
+                    "map_elites_best": {"genome": g_i.to_dict(), "gflops": 81.0},
+                    "map_elites_abba": {
+                        "ok": True, "a_parity_ok": True, "b_parity_ok": True, "ab_parity_ok": True,
+                        "speedup_pct": spd_i, "ci95_low_pct": spd_i - 0.5, "ci95_high_pct": spd_i + 0.5,
+                    },
+                    "random_search_control": {
+                        "completed": True, "evals_used": 12, "budget": 12,
+                        "abba_vs_baseline": {
+                            "ok": True, "a_parity_ok": True, "b_parity_ok": True, "ab_parity_ok": True,
+                            "speedup_pct": 0.0,
+                        },
+                    },
+                }
+            return arch_obj
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = Path(td) / "repo"
+            cpp_file = fake_root / "ggml" / "src" / "ggml-vulkan" / "ggml-vulkan.cpp"
+            mv_file = fake_root / "ggml" / "src" / "ggml-vulkan" / "vulkan-shaders" / "mul_mat_vecq.comp"
+            cpp_file.parent.mkdir(parents=True, exist_ok=True)
+            mv_file.parent.mkdir(parents=True, exist_ok=True)
+            # Simulate repo after first full export was already applied
+            cpp_file.write_text(_patch_amd_rdna2_ggml_vulkan_cpp(vk_cpp, w_initial), encoding="utf-8")
+            mv_file.write_text(mv_once, encoding="utf-8")
+
+            # 4a. Identical full export on already-patched tree succeeds as an empty no-op patch
+            # and flywheel export helper treats the already-applied no-op as apply_ok=True.
+            from tools.sandrune.evolve.flywheel import export_verified_flywheel_patch
+            arch1 = _mk_arch(g_q8_sg, 6.4)
+            arch1_p = Path(td) / "arch1.json"
+            patch1_p = Path(td) / "arch1.patch"
+            arch1.save(arch1_p)
+            with mock.patch("tools.sandrune.evolve.export_patch.REPO_ROOT", fake_root):
+                export_amd_rdna2_patch(arch1_p, patch1_p, min_speedup_pct=3.0, require_hardware=True)
+                self.assertEqual(patch1_p.read_text(encoding="utf-8"), "")
+                fw_patch, fw_sha, fw_apply_ok = export_verified_flywheel_patch(
+                    arch1,
+                    rdna2,
+                    Path(td) / "fw_noop.patch",
+                    min_speedup_pct=3.0,
+                    repo_root=fake_root,
+                    require_hardware=True,
+                )
+            self.assertIsNotNone(fw_patch)
+            self.assertIsNotNone(fw_sha)
+            self.assertTrue(fw_apply_ok)
+
+            # 4b. Changed Q8_0 winner on already-patched tree emits clean incremental diff.
+            arch2_p = Path(td) / "arch2.json"
+            patch2_p = Path(td) / "arch2.patch"
+            _mk_arch(g_q8_sg_hoist, 7.8).save(arch2_p)
+            with mock.patch("tools.sandrune.evolve.export_patch.REPO_ROOT", fake_root):
+                export_amd_rdna2_patch(arch2_p, patch2_p, min_speedup_pct=3.0, require_hardware=True)
+            p2_txt = patch2_p.read_text(encoding="utf-8")
+            self.assertIn("MMVQ_Q8_HOIST", p2_txt)
+            self.assertIn("mmvq_spec = { 64u, 6u, i + 1, 2u };", p2_txt)
 
 
 if __name__ == "__main__":

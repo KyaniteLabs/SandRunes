@@ -698,7 +698,11 @@ def _inline_safety_prefix(gpu_index: int, max_vram_mib: float) -> str:
 
 
 def _runner_op_name(genome: KernelGenome) -> str:
-    return "mul_mat_vecq" if genome.op == "mul_mat_vecq" else "mul_mm"
+    if genome.op == "mul_mat_vecq":
+        return "mul_mat_vecq"
+    if genome.op == "mul_mat_vec_fp":
+        return "mul_mat_vec_fp"
+    return "mul_mm"
 
 
 def _runner_flags(genome: KernelGenome, emitted: EmittedShader, prefix: str = "") -> List[str]:

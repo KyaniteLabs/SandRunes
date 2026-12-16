@@ -403,6 +403,7 @@ class AbbaMeasurement:
     random_control_budget: Optional[int] = None
     random_control_ok: Optional[bool] = None
     random_control_parity_ok: Optional[bool] = None
+    error: str = ""
 
     def speedup_pct(self) -> float:
         return ((self.baseline_us - self.candidate_us) / self.candidate_us) * 100.0
@@ -432,6 +433,7 @@ class AbbaMeasurement:
             "random_control_ok": self.random_control_ok,
             "random_control_parity_ok": self.random_control_parity_ok,
             "eval_source": self.eval_source,
+            "error": self.error,
         }
         _assert_all_finite_json(out, "AbbaMeasurement")
         return out
@@ -471,6 +473,8 @@ def validate_abba_measurement(meas: AbbaMeasurement) -> AbbaMeasurement:
     if meas.random_control_parity_ok is not None:
         _strict_bool(meas.random_control_parity_ok, "measurement.random_control_parity_ok")
     _strict_str(meas.eval_source, "measurement.eval_source")
+    if type(meas.error) is not str:
+        raise ValueError(f"measurement.error must be str, got {type(meas.error).__name__}")
     return meas
 
 
@@ -1303,8 +1307,8 @@ def verify_candidate_static_and_formal(
         )
 
     try:
-        cand_glsl, _, _, _ = emit_glsl_source(candidate.genome, profile, include_dir=include_dir)
-        base_glsl, _, _, _ = emit_glsl_source(base_genome, profile, include_dir=include_dir)
+        cand_glsl, cand_defs, _, _ = emit_glsl_source(candidate.genome, profile, include_dir=include_dir)
+        base_glsl, base_defs, _, _ = emit_glsl_source(base_genome, profile, include_dir=include_dir)
     except Exception as exc:
         reasons.append(f"glsl_emit_failed:{exc}")
         return FormalGateResult(
@@ -1374,11 +1378,12 @@ def verify_candidate_static_and_formal(
 
         # Observability guard: reject silent no-op mutations
         glsl_expected = _glsl_mutation_expected(candidate.genome, base_genome)
-        if glsl_expected and (cand_glsl == base_glsl or (cand_sha and base_sha and cand_sha == base_sha)):
+        same_shader_src = (cand_glsl == base_glsl and cand_defs == base_defs)
+        if glsl_expected and (same_shader_src or (cand_sha and base_sha and cand_sha == base_sha)):
             reasons.append("unobservable_mutation:glsl_mutated_flag_produced_identical_shader")
         elif em_cand is not None and em_base is not None:
             has_effective_env = bool(candidate.env_overrides) and env_ok
-            same_glsl = (cand_glsl == base_glsl)
+            same_glsl = same_shader_src
             same_spec = (
                 em_cand.spec_constants == em_base.spec_constants
                 and em_cand.workgroup_size == em_base.workgroup_size
@@ -1866,6 +1871,55 @@ def _eval_candidate_remote_abba(
         profile=profile,
         env_overrides=cand.env_overrides,
     )
+    eval_source = f"remote_ssh:{config.eval_host or REMOTE_HOST}:gpu{config.eval_gpu_index}"
+    if not res.ok:
+        fallback_us = _strict_non_bool_float(diagnosis.baseline_us, "diagnosis.baseline_us", strictly_positive=True)
+        a_us = (
+            float(res.a_median_us)
+            if (type(res.a_median_us) in (int, float) and math.isfinite(float(res.a_median_us)) and float(res.a_median_us) > 0.0)
+            else fallback_us
+        )
+        b_us = (
+            float(res.b_median_us)
+            if (type(res.b_median_us) in (int, float) and math.isfinite(float(res.b_median_us)) and float(res.b_median_us) > 0.0)
+            else fallback_us
+        )
+        err_msg = res.error.strip() if isinstance(res.error, str) else str(res.error or "").strip()
+        nmse_val = (
+            float(res.b_nmse)
+            if (type(res.b_nmse) in (int, float) and math.isfinite(float(res.b_nmse)) and float(res.b_nmse) >= 0.0)
+            else 1.0
+        )
+        max_abs_val = (
+            float(res.max_ab_diff)
+            if (type(res.max_ab_diff) in (int, float) and math.isfinite(float(res.max_ab_diff)) and float(res.max_ab_diff) >= 0.0)
+            else 0.0
+        )
+        return AbbaMeasurement(
+            ok=False,
+            baseline_us=a_us,
+            candidate_us=b_us,
+            a_parity_ok=bool(res.a_parity_ok),
+            b_parity_ok=bool(res.b_parity_ok),
+            ab_parity_ok=bool(res.ab_parity_ok),
+            spills=None,
+            reg_count=res.b_reg_count,
+            shmem_bytes=res.b_shmem_bytes,
+            stack_bytes=res.b_stack_bytes,
+            nmse=nmse_val,
+            max_abs=max_abs_val,
+            gflops=0.0,
+            ci95_low_pct=None,
+            ci95_high_pct=None,
+            random_control_speedup_pct=0.0 if remote_random_control is None else float(remote_random_control.speedup_pct),
+            random_control_completed=False if remote_random_control is None else bool(remote_random_control.completed),
+            random_control_evals=None if remote_random_control is None else int(remote_random_control.evals_used),
+            random_control_budget=None if remote_random_control is None else int(remote_random_control.budget),
+            random_control_ok=None if remote_random_control is None else bool(remote_random_control.ok),
+            random_control_parity_ok=None if remote_random_control is None else bool(remote_random_control.parity_ok),
+            eval_source=eval_source,
+            error=err_msg or "remote_abba_failed",
+        )
     a_us = _strict_non_bool_float(res.a_median_us, "abba.a_median_us", strictly_positive=True)
     b_us = _strict_non_bool_float(res.b_median_us, "abba.b_median_us", strictly_positive=True)
     spills: Optional[int] = res.b_spill_count
@@ -1895,7 +1949,8 @@ def _eval_candidate_remote_abba(
         random_control_budget=None if remote_random_control is None else int(remote_random_control.budget),
         random_control_ok=None if remote_random_control is None else bool(remote_random_control.ok),
         random_control_parity_ok=None if remote_random_control is None else bool(remote_random_control.parity_ok),
-        eval_source=f"remote_ssh:{config.eval_host or REMOTE_HOST}:gpu{config.eval_gpu_index}",
+        eval_source=eval_source,
+        error="",
     )
 
 
@@ -2054,6 +2109,9 @@ def export_verified_flywheel_patch(
     patch_text = exported_path.read_text(encoding="utf-8")
     _ensure_ascii_text(patch_text, "exported_flywheel_patch")
     sha = patch_sha256(exported_path)
+    if not patch_text.strip():
+        # All verified winners are already applied verbatim in the target tree (idempotent no-op).
+        return exported_path, sha, True
     chk = subprocess.run(
         ["git", "apply", "--check", str(exported_path)],
         cwd=str(repo_root),
@@ -2200,6 +2258,8 @@ def run_flywheel_generation(
 
         if not meas.ok:
             reasons.append("abba_eval_failed")
+            if meas.error:
+                reasons.append(f"abba_eval_error:{meas.error}")
         if not (meas.a_parity_ok and meas.b_parity_ok and meas.ab_parity_ok):
             reasons.append("parity_failed")
         if meas.spills is None and not allow_missing_stats_ok:

@@ -2448,9 +2448,10 @@ static uint32_t ggml_vk_mmq_bk_step(const vk_device& device, ggml_type src0_type
         !device->coopmat_support &&
         warptile.size() > 2u && warptile[1] >= 128u && warptile[2] >= 128u) {
         // On RDNA2 (64 KiB LDS/WGP, 2 WGs/WGP target <= 32 KiB/WG):
-        // compact 20B blocks (Q4_0/Q4_1/Q4_K) fit BK_STEP=4 (28 KiB), Q8_0 fits BK_STEP=3 (27 KiB),
-        // and 36B blocks (Q5_K/Q6_K/IQ4_NL/etc.) fit BK_STEP=2 (18 KiB) for full 8-wave/SIMD occupancy.
-        if (src0_type == GGML_TYPE_Q4_0 || src0_type == GGML_TYPE_Q4_1 || src0_type == GGML_TYPE_Q4_K) {
+        // compact 20B blocks (Q4_0/Q4_1/Q4_K/Q3_K) fit BK_STEP=4 (28 KiB), Q8_0 fits BK_STEP=3 (27 KiB),
+        // and 36B blocks (Q5_K/Q6_K/IQ4_NL/etc.) plus Q2_K fit BK_STEP=2 (18 KiB) for full 8-wave/SIMD occupancy.
+        if (src0_type == GGML_TYPE_Q4_0 || src0_type == GGML_TYPE_Q4_1 || src0_type == GGML_TYPE_Q4_K ||
+            src0_type == GGML_TYPE_Q3_K) {
             return 4u;
         }
         if (src0_type == GGML_TYPE_Q8_0) {
@@ -6161,16 +6162,25 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                                rdna2_sg32_ok && use_subgroups &&
                                                w == DMMV_WG_SIZE_LARGE && i == 0 &&
                                                device->properties.limits.maxComputeWorkGroupInvocations >= 256u;
+                    const bool rdna2_mmvq_sg_n1 = !ggml_vk_agx_tuning_disabled() &&
+                                                  device->vendor_id == VK_VENDOR_ID_AMD &&
+                                                  device->architecture == vk_device_architecture::AMD_RDNA2 &&
+                                                  rdna2_sg64_ok && use_subgroups &&
+                                                  w == DMMV_WG_SIZE_SUBGROUP && i == 0;
                     if (rdna2_mmvq_n1) {
-                        // Evolved/tuned on Steam Deck Van Gogh RDNA2 (1002:163f, 84.11 GB/s physical BW roof, all 0 spills):
-                        // Q4_K: 128t w32 hybrid r=6 u=1 (82.5+ GB/s, 98.1%); Q5_K: 256t w32 hybrid r=6 u=1 (83.68 GB/s, 99.5%);
-                        // Q8_0: 256t w32 hybrid r=4 u=1 (82.09 GB/s, 97.6%); Q4_0: 256t w32 hybrid r=6 u=1 (80.68+ GB/s, 95.9%+);
-                        // Q6_K: 256t w64 hybrid r=4 u=1 (80.3+ GB/s SB8, 95.5%); IQ4_NL: 256t w32 hybrid r=6 u=1.
+                        // Evolved/tuned on Steam Deck Van Gogh RDNA2 (1002:163f, 88.0 GB/s spec / 83.82 GB/s empirical roof, all 0 spills):
+                        // Q4_K: 128t w32 hybrid r=6 u=1 (80.20 GB/s); Q5_K: 256t w32 hybrid r=4 u=1 (81.10 GB/s, ABBA +10.04%);
+                        // IQ4_XS: 256t w32 hybrid r=6 u=1 (80.87 GB/s, ABBA +8.22%); Q8_0: 256t w32 hybrid r=4 u=1 (80.78 GB/s);
+                        // Q4_0/IQ4_NL: 256t w32 hybrid r=6 u=1 (82.47/80.92 GB/s); Q6_K: 256t w64 hybrid r=4 u=1 (80.70 GB/s).
                         if (shader.type == GGML_TYPE_Q4_K) {
                             den_rows = 6u;
                             req_sg_int = 32u;
                             mmvq_spec = { 128u, 6u, i + 1, 1u };
                         } else if (shader.type == GGML_TYPE_Q5_K) {
+                            den_rows = 4u;
+                            req_sg_int = 32u;
+                            mmvq_spec = { 256u, 4u, i + 1, 1u };
+                        } else if (shader.type == GGML_TYPE_IQ4_XS) {
                             den_rows = 6u;
                             req_sg_int = 32u;
                             mmvq_spec = { 256u, 6u, i + 1, 1u };
@@ -6186,6 +6196,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             den_rows = 6u;
                             req_sg_int = 32u;
                             mmvq_spec = { 256u, 6u, i + 1, 1u };
+                        }
+                    } else if (rdna2_mmvq_sg_n1) {
+                        // Evolved on Steam Deck Van Gogh RDNA2 (0 LDS, 0 spills, wave64 subgroup_no_shmem):
+                        // Q3_K: 64t w64 r=6 u=1 (53.35 GB/s, ABBA +12.17%); Q2_K: 64t w64 r=8 u=1 (69.71 GB/s, ABBA +9.42%).
+                        if (shader.type == GGML_TYPE_Q3_K) {
+                            den_rows = 6u;
+                            req_sg_int = 64u;
+                            mmvq_spec = { 64u, 6u, i + 1, 1u };
+                        } else if (shader.type == GGML_TYPE_Q2_K) {
+                            den_rows = 8u;
+                            req_sg_int = 64u;
+                            mmvq_spec = { 64u, 8u, i + 1, 1u };
                         }
                     }
                     if (!ggml_vk_agx_tuning_disabled() &&
@@ -6237,10 +6259,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                             sizeof(vk_mat_vec_push_constants), {den_rows, 1, 1}, mmvq_spec,
                                             1, true, use_subgroups, req_sg_int);
                     if (shader.type == GGML_TYPE_IQ4_XS) {
+                        const uint32_t rows_sb2 = rdna2_mmvq_n1 ? den_rows : rows;
+                        const std::vector<uint32_t> spec_sb2 = rdna2_mmvq_n1 ? mmvq_spec : std::vector<uint32_t>{wg_size_subgroup_int, rows_sb2, i+1};
                         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_iq4_xs_sb2_q8_1_f32[w][i],
                                                 "mul_mat_vec_iq4_xs_sb2_q8_1_f32", arr_dmmv_iq4_xs_sb2_q8_1_f32_len[reduc], arr_dmmv_iq4_xs_sb2_q8_1_f32_data[reduc],
                                                 "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants),
-                                                {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1}, 1, true, use_subgroups, subgroup_size_int);
+                                                {rows_sb2, 1, 1}, spec_sb2, 1, true, use_subgroups, rdna2_mmvq_n1 ? req_sg_int : subgroup_size_int);
                     } else if (shader.type == GGML_TYPE_Q4_0) {
                         const bool q4_sb8_k8_q81 = (i == 0) && !rdna2_mmvq_n1;
                         const uint32_t rows_sb8 = rdna2_mmvq_n1 ? den_rows : ((nv_turing_plus_dmmv && i > 0) ? 4u : rows);
@@ -10044,10 +10068,11 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             ctx->device->subgroup_arithmetic && ctx->device->subgroup_require_full_support &&
             ctx->device->properties.limits.maxComputeWorkGroupInvocations >= 256u &&
             (a_type == GGML_TYPE_Q4_K || a_type == GGML_TYPE_Q5_K || a_type == GGML_TYPE_Q6_K ||
-             a_type == GGML_TYPE_Q8_0 || a_type == GGML_TYPE_Q4_0 || a_type == GGML_TYPE_IQ4_NL) &&
+             a_type == GGML_TYPE_Q8_0 || a_type == GGML_TYPE_Q4_0 || a_type == GGML_TYPE_IQ4_NL ||
+             a_type == GGML_TYPE_IQ4_XS) &&
             num_cols == 1u && m <= 8192u && k >= 1024u) {
-            // Tuned on Steam Deck RDNA2 (1002:163f, 84.11 GB/s BW roof, all 0 spills):
-            // DMMV_WG_SIZE_LARGE (128t/256t hybrid reduction, MMVQ_K_UNROLL=1, 95%..99.5% physical BW roof).
+            // Tuned on Steam Deck RDNA2 (1002:163f, 88.0 GB/s spec / 83.82 GB/s empirical roof, all 0 spills):
+            // DMMV_WG_SIZE_LARGE (128t/256t hybrid reduction, MMVQ_K_UNROLL=1, 91.1%..93.7% spec / 95.7%..98.4% empirical roof).
             dmmv_wg = DMMV_WG_SIZE_LARGE;
         }
         if (soa_layout == vk_soa_layout::Q8_0_SB8) {
@@ -11517,9 +11542,9 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         }
 
         if (!ggml_vk_agx_tuning_disabled() && device->architecture == vk_device_architecture::AMD_RDNA2) {
-            // RDNA2 (fp16: dot2) FP16 dequant + zero-i2f beats DP4A MMVQ on IQ4_XS/MXFP4 at n=1,
-            // whereas modern shaderc integer-dot MMVQ wins cleanly on Q4_0 and Q3_K at n=1.
-            if (src0_type == GGML_TYPE_IQ4_XS || src0_type == GGML_TYPE_MXFP4) {
+            // RDNA2 (fp16: dot2) FP16 dequant + zero-i2f beats DP4A MMVQ on MXFP4 at n=1,
+            // whereas DP4A MMVQ wins cleanly on Q4_0, Q3_K, Q2_K, and IQ4_XS (256t hybrid r=6 -> 80.87 GB/s, ABBA +8.22%) at n=1.
+            if (src0_type == GGML_TYPE_MXFP4) {
                 return false;
             }
         }
