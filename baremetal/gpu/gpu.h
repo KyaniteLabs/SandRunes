@@ -2,6 +2,7 @@
 #define SANDRUNE_BM_GPU_H
 
 #include "bm.h"
+#include "amd_rdna2_pm4.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -93,6 +94,7 @@ struct bm_gpu_state {
     uint32_t pad;
     const char * fallback_reason;
     bm_gpu_ring_t ring;
+    struct bm_rdna2_state rdna2;
 };
 
 /* Pure PCIe ECAM, BAR decoding & GPU classification (hosted-testable) */

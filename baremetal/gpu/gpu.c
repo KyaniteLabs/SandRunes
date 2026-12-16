@@ -200,7 +200,7 @@ uint8_t bm_pci_classify_gpu(uint16_t vendor_id, uint16_t device_id, uint8_t clas
         return (uint8_t)BM_GPU_NONE;
     }
     if (vendor_id == BM_PCI_VENDOR_AMD) {
-        if (device_id == BM_PCI_DEV_VANGOGH) {
+        if (device_id == BM_PCI_DEV_VANGOGH || device_id == BM_PCI_DEV_VANGOGH_ALT) {
             return (uint8_t)BM_GPU_AMD_VANGOGH;
         }
         return (uint8_t)BM_GPU_AMD_RDNA;
@@ -438,6 +438,11 @@ int bm_gpu_probe_and_init(struct bm_boot * b, struct bm_arena * arena, struct bm
     out->selected_vendor = best->vendor_id;
     out->selected_device = best->device_id;
 
+    /* Read-only BAR aperture classification for AMD RDNA2 before FW/MMIO checks */
+    if (best->vendor_id == BM_PCI_VENDOR_AMD) {
+        (void)bm_rdna2_classify_bars(best, &out->rdna2.apertures);
+    }
+
     /* Check firmware availability & SHA-256 validity BEFORE mutating PCI command register or MMIO */
     if (!b->gpu_fw_present || b->gpu_fw_phys == 0ull || b->gpu_fw_size < BM_GPU_FW_HDR_SIZE) {
         if (b->gpu_fw_status != BM_FW_MISSING && b->gpu_fw_status != BM_FW_LOADED) {
@@ -466,23 +471,36 @@ int bm_gpu_probe_and_init(struct bm_boot * b, struct bm_arena * arena, struct bm
     }
     out->fw_verified = 1u;
 
-    /* Find register MMIO BAR (prefer smallest valid non-IO BAR >= 4 KiB) */
+    /* Find register MMIO BAR (AMD RDNA2 uses BAR5; generic prefers smallest valid non-IO BAR >= 4 KiB) */
     uint64_t mmio_base = 0ull;
     uint64_t mmio_size = 0ull;
-    for (int bi = 0; bi < 6; ++bi) {
-        if (!best->bars[bi].valid || best->bars[bi].is_io) {
-            continue;
+    if (best->vendor_id == BM_PCI_VENDOR_AMD && out->rdna2.apertures.mmio_valid) {
+        mmio_base = out->rdna2.apertures.mmio_base;
+        mmio_size = out->rdna2.apertures.mmio_size;
+        if (mmio_size == 0ull && mmio_base != 0ull) {
+            /* Active-GOP display devices skip destructive BAR sizing; use aligned conservative window */
+            if ((mmio_base & (BM_RDNA2_DEFAULT_MMIO_SIZE - 1ull)) == 0ull) {
+                mmio_size = BM_RDNA2_DEFAULT_MMIO_SIZE;
+            } else if ((mmio_base & (BM_PAGE_SIZE - 1ull)) == 0ull) {
+                mmio_size = BM_PAGE_SIZE;
+            }
         }
-        if (best->bars[bi].size < BM_PAGE_SIZE) {
-            continue;
-        }
-        if (mmio_base == 0ull || best->bars[bi].size < mmio_size) {
-            mmio_base = best->bars[bi].base;
-            mmio_size = best->bars[bi].size;
+    } else {
+        for (int bi = 0; bi < 6; ++bi) {
+            if (!best->bars[bi].valid || best->bars[bi].is_io) {
+                continue;
+            }
+            if (best->bars[bi].size < BM_PAGE_SIZE) {
+                continue;
+            }
+            if (mmio_base == 0ull || best->bars[bi].size < mmio_size) {
+                mmio_base = best->bars[bi].base;
+                mmio_size = best->bars[bi].size;
+            }
         }
     }
 
-    if (mmio_base == 0ull) {
+    if (mmio_base == 0ull || mmio_size < BM_PAGE_SIZE) {
         out->fallback_reason = "no_mmio_bar";
         return BM_OK;
     }
@@ -505,6 +523,91 @@ int bm_gpu_probe_and_init(struct bm_boot * b, struct bm_arena * arena, struct bm
     }
 
     if (arena) {
+        if (best->vendor_id == BM_PCI_VENDOR_AMD) {
+            struct bm_rdna2_mqd * mqd = (struct bm_rdna2_mqd *)bm_arena_alloc(
+                arena, sizeof(struct bm_rdna2_mqd), BM_RDNA2_MQD_ALIGN);
+            volatile uint32_t * rbuf = (volatile uint32_t *)bm_arena_alloc(
+                arena, (size_t)BM_RDNA2_RING_DWORDS * sizeof(uint32_t), 4096u);
+            volatile uint64_t * fmem = (volatile uint64_t *)bm_arena_alloc(
+                arena, sizeof(uint64_t), 64u);
+            volatile uint64_t * rptr_mem = (volatile uint64_t *)bm_arena_alloc(
+                arena, sizeof(uint64_t), 64u);
+            volatile uint64_t * wptr_mem = (volatile uint64_t *)bm_arena_alloc(
+                arena, sizeof(uint64_t), 64u);
+
+            if (!mqd || !rbuf || !fmem || !rptr_mem || !wptr_mem) {
+                out->fallback_reason = "ring_oom";
+                return BM_OK;
+            }
+            *rptr_mem = 0ull;
+            *wptr_mem = 0ull;
+
+            if (bm_gpu_ring_init(&out->ring, rbuf, BM_RDNA2_RING_DWORDS, fmem) != BM_OK) {
+                out->fallback_reason = "ring_init_fail";
+                return BM_OK;
+            }
+
+            struct bm_rdna2_mqd_config mqd_cfg;
+            bm_memset(&mqd_cfg, 0, sizeof(mqd_cfg));
+            mqd_cfg.mqd_gpu_va = (uint64_t)(uintptr_t)mqd;
+            mqd_cfg.ring_gpu_va = (uint64_t)(uintptr_t)rbuf;
+            mqd_cfg.ring_size_bytes = BM_RDNA2_RING_DWORDS * (uint32_t)sizeof(uint32_t);
+            mqd_cfg.rptr_report_gpu_va = (uint64_t)(uintptr_t)rptr_mem;
+            mqd_cfg.wptr_poll_gpu_va = (uint64_t)(uintptr_t)wptr_mem;
+            mqd_cfg.doorbell_offset = 0u;
+            mqd_cfg.use_doorbell = out->rdna2.apertures.doorbell_valid ? 1u : 0u;
+            mqd_cfg.vmid = 0u;
+            mqd_cfg.active = 0u; /* Staged only until PSP/RLC/MEC microcode bring-up */
+            mqd_cfg.unord_dispatch = 1u;
+            mqd_cfg.endian_swap = 0u;
+
+            if (bm_rdna2_mqd_init(mqd, &mqd_cfg) != BM_OK) {
+                out->fallback_reason = "rdna2_mqd_init_fail";
+                return BM_OK;
+            }
+
+            /* Stage and verify PM4 compute smoke dispatch (noop s_endpgm + EOP fence) */
+            struct bm_rdna2_dispatch_desc smoke;
+            bm_memset(&smoke, 0, sizeof(smoke));
+            smoke.shader_gpu_va = (uint64_t)(uintptr_t)bm_rdna2_shader_noop_fence;
+            smoke.rsrc1 = BM_RDNA2_RSRC1_VGPRS(0u) |
+                          BM_RDNA2_RSRC1_SGPRS(0u) |
+                          BM_RDNA2_RSRC1_DX10_CLAMP |
+                          BM_RDNA2_RSRC1_MEM_ORDERED |
+                          BM_RDNA2_RSRC1_FWD_PROGRESS;
+            smoke.rsrc2 = BM_RDNA2_RSRC2_USER_SGPR(0u);
+            smoke.rsrc3 = 0u;
+            smoke.num_thread_x = 32u;
+            smoke.num_thread_y = 1u;
+            smoke.num_thread_z = 1u;
+            smoke.grid_x = 1u;
+            smoke.grid_y = 1u;
+            smoke.grid_z = 1u;
+            smoke.dispatch_initiator = BM_RDNA2_COMPUTE_SHADER_EN | BM_RDNA2_CS_W32_EN;
+            smoke.gcr_cntl = BM_RDNA2_GCR_COMPUTE_SYNC;
+            smoke.n_user_data = 0u;
+            smoke.fence_gpu_va = (uint64_t)(uintptr_t)fmem;
+            smoke.fence_val = 1ull;
+
+            if (bm_rdna2_emit_compute_dispatch(&out->ring, &smoke) != BM_OK) {
+                out->fallback_reason = "rdna2_pm4_smoke_fail";
+                return BM_OK;
+            }
+
+            out->rdna2.mqd_phys = (uint64_t)(uintptr_t)mqd;
+            out->rdna2.rptr_phys = (uint64_t)(uintptr_t)rptr_mem;
+            out->rdna2.wptr_phys = (uint64_t)(uintptr_t)wptr_mem;
+            out->rdna2.mqd_ready = 1u;
+            out->rdna2.pm4_ring_ready = 1u;
+            out->rdna2.smoke_packets = 7u; /* 4x SET_SH_REG + ACQUIRE_MEM + DISPATCH_DIRECT + RELEASE_MEM */
+            out->rdna2.smoke_dwords = bm_gpu_ring_pending(&out->ring);
+
+            /* Honest gating: never claim gpu_ready without live PSP/RLC/MEC hardware fence round-trip */
+            out->gpu_ready = 0u;
+            out->fallback_reason = "rdna2_pm4_staged_psp_bringup_pending";
+            return BM_OK;
+        }
+
         volatile uint32_t * rbuf = (volatile uint32_t *)bm_arena_alloc(arena, 256u * sizeof(uint32_t), 4096u);
         volatile uint64_t * fmem = (volatile uint64_t *)bm_arena_alloc(arena, sizeof(uint64_t), 64u);
         if (rbuf && fmem && bm_gpu_ring_init(&out->ring, rbuf, 256u, fmem) == BM_OK) {
