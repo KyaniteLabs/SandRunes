@@ -71,17 +71,38 @@ ROOF_GOAL_PCT = 99.9
 ROOF_ANOMALY_PCT = 100.5
 COLD_DRAM_THRESHOLD_BYTES = 64 * 1024 * 1024
 MAX_COLD_POOL_SLOTS = 4096
+MAX_COLD_POOL_MIB = 16384
+
+
+def _host_available_ram_bytes() -> Optional[int]:
+    """Return Linux MemAvailable in bytes when readable, else None."""
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return None
+    try:
+        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1]) * 1024
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 def compute_cold_pool_slots(weight_bytes: int, cold_pool_mib: int = 0) -> int:
     """Compute number of weight buffer copies required to exceed cold_pool_mib (0 = single buffer)."""
     if type(weight_bytes) is not int or weight_bytes <= 0:
         raise ValueError(f"weight_bytes must be a positive int, got {weight_bytes!r}")
-    if type(cold_pool_mib) is not int or cold_pool_mib < 0:
-        raise ValueError(f"cold_pool_mib must be a non-negative int, got {cold_pool_mib!r}")
+    if type(cold_pool_mib) is not int or cold_pool_mib < 0 or cold_pool_mib > MAX_COLD_POOL_MIB:
+        raise ValueError(f"cold_pool_mib must be an int in [0, {MAX_COLD_POOL_MIB}], got {cold_pool_mib!r}")
     if cold_pool_mib == 0:
         return 1
     cold_pool_bytes = cold_pool_mib * 1024 * 1024
+    avail = _host_available_ram_bytes()
+    if avail is not None and avail > 0:
+        safe_cap = max(weight_bytes, avail // 2)
+        cold_pool_bytes = min(cold_pool_bytes, safe_cap)
     slots = (cold_pool_bytes + weight_bytes - 1) // weight_bytes
     return max(1, min(MAX_COLD_POOL_SLOTS, slots))
 
@@ -1629,7 +1650,13 @@ int main(int argc, char ** argv) {{
         n_threads = m;
     }}
     const uint32_t nb = k / {blk_k}u;
+    if (nb > 0u && (size_t)m > SIZE_MAX / (size_t)nb) {{
+        return 3;
+    }}
     const size_t slot_blocks = (size_t)m * (size_t)nb;
+    if (slot_blocks > SIZE_MAX / sizeof({w_t}) || slot_blocks > SIZE_MAX / (size_t)pool_slots || ((size_t)pool_slots * slot_blocks) > SIZE_MAX / sizeof({w_t})) {{
+        return 3;
+    }}
     const size_t slot_bytes = slot_blocks * sizeof({w_t});
     {w_t} * w_buf = ({w_t} *)calloc((size_t)pool_slots * slot_blocks, sizeof({w_t}));
     float * x_f32 = (float *)calloc(k, sizeof(float));

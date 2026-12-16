@@ -857,12 +857,14 @@ def get_empirical_dram_roof_gbps(receipt: Mapping[str, Any]) -> float:
 
 
 def classify_calibration_status(
-    pct_empirical_roof: float,
+    pct_empirical_roof: float | None,
     cold_pool_bytes: int | None = None,
     *,
     cold_threshold_bytes: int = COLD_DRAM_THRESHOLD_BYTES,
 ) -> str:
     """Classify physical DRAM roof calibration honesty relative to working-set residency."""
+    if pct_empirical_roof is None:
+        return "uncalibrated"
     pct = _strict_number(pct_empirical_roof, "pct_empirical_roof")
     if cold_pool_bytes is not None:
         cpb = _strict_int(cold_pool_bytes, "cold_pool_bytes")
@@ -872,8 +874,8 @@ def classify_calibration_status(
         if cpb < cold_threshold_bytes and pct > 100.0:
             return "cache_assisted_over_100"
         return "valid_dram_bound"
-    if pct > ROOF_ANOMALY_PCT:
-        return "roof_under_calibrated"
+    if pct > 100.0:
+        return "cache_assisted_over_100"
     return "valid_dram_bound"
 
 
@@ -935,6 +937,8 @@ def compute_physics_saturation(
         band = "below_floor"
 
     cal_status = classify_calibration_status(pct_empirical, cold_pool_bytes=cold_pool_bytes)
+    if cal_status != "valid_dram_bound":
+        band = "anomaly_over_100"
 
     out: dict[str, Any] = {
         "measured_gbs": m,

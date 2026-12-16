@@ -326,7 +326,26 @@ def test_physics_saturation_calibration() -> None:
     check(bmr.compute_physics_saturation(99.00, 100.0)["roof_verdict"] == "floor_met", "99.00% must meet floor")
     check(bmr.compute_physics_saturation(99.89, 100.0)["roof_verdict"] == "floor_met", "99.89% is floor_met")
     check(bmr.compute_physics_saturation(99.90, 100.0)["roof_verdict"] == "goal_met", "99.90% must meet goal")
-    check(bmr.compute_physics_saturation(100.50, 100.0)["roof_verdict"] == "goal_met", "100.50% within goal tolerance")
+    check(
+        bmr.compute_physics_saturation(100.50, 100.0, cold_pool_bytes=128 * 1024 * 1024)["roof_verdict"] == "goal_met",
+        "100.50% with >=64 MiB cold pool within goal tolerance",
+    )
+    check(
+        bmr.compute_physics_saturation(100.30, 100.0)["calibration_status"] == "cache_assisted_over_100",
+        "100.30% without cold_pool_bytes must classify as cache_assisted_over_100",
+    )
+    check(
+        bmr.compute_physics_saturation(100.30, 100.0)["roof_verdict"] == "anomaly_over_100",
+        "100.30% without cold_pool_bytes must not certify as goal_met",
+    )
+    check(
+        bmr.classify_calibration_status(None) == "uncalibrated",
+        "classify_calibration_status(None) must return uncalibrated",
+    )
+    check(
+        bmr.compute_physics_saturation(100.51, 100.0, cold_pool_bytes=128 * 1024 * 1024)["roof_verdict"] == "anomaly_over_100",
+        "100.51% cold anomaly",
+    )
     check(bmr.compute_physics_saturation(100.51, 100.0)["roof_verdict"] == "anomaly_over_100", "100.51% anomaly")
 
     # LCB certification: 99.01% point with 98.95% LCB -> unresolved; 99.0% LCB -> floor_met; 99.9% LCB -> goal_met

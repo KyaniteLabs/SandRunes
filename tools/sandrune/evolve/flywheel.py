@@ -997,9 +997,11 @@ def diagnose_ceiling_gap(
         cal_status = "cache_assisted_over_100"
     else:
         cal_status = "valid_dram_bound"
-    floor_met = sol.sol_ratio >= floor_sol and roof_verdict != "anomaly_over_100"
-    goal_met = sol.sol_ratio >= target_sol and roof_verdict != "anomaly_over_100"
-    ceiling_reached = (sol.sol_ratio >= target_sol) and (roof_verdict != "anomaly_over_100")
+    if cal_status != "valid_dram_bound":
+        roof_verdict = "anomaly_over_100"
+    floor_met = sol.sol_ratio >= floor_sol and cal_status == "valid_dram_bound" and roof_verdict != "anomaly_over_100"
+    goal_met = sol.sol_ratio >= target_sol and cal_status == "valid_dram_bound" and roof_verdict != "anomaly_over_100"
+    ceiling_reached = (sol.sol_ratio >= target_sol) and (cal_status == "valid_dram_bound") and (roof_verdict != "anomaly_over_100")
     if ceiling_reached or roof_verdict == "anomaly_over_100":
         axes: Tuple[str, ...] = ()
     else:
@@ -2906,6 +2908,7 @@ def run_flywheel_loop(
     db = initial_db if initial_db is not None else build_bootstrap_evolution_db(raw_sealed, seed=config.seed)
     archive = ConstrainedMapElitesArchive()
 
+    capped_cold_mib = min(config.cold_pool_mib, max(0, config.max_vram_mib - 8)) if config.cold_pool_mib > 0 else 0
     diagnosis = diagnose_ceiling_gap(
         gpu_prof,
         config.op,
@@ -2919,7 +2922,7 @@ def run_flywheel_loop(
         measured_stream_bw_gbs=config.measured_stream_bw_gbs,
         native_roof_bw_gbs=config.native_roof_bw_gbs,
         measured_peak_tflops=config.measured_peak_tflops,
-        cold_pool_bytes=(config.cold_pool_mib * 1024 * 1024) if config.cold_pool_mib > 0 else None,
+        cold_pool_bytes=(capped_cold_mib * 1024 * 1024) if capped_cold_mib > 0 else None,
     )
 
     if diagnosis.roof_verdict == "anomaly_over_100":

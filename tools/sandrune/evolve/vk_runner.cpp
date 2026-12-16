@@ -1849,7 +1849,8 @@ static void record_persistent_batch_cmd(
     const BuiltPipeline& bp, const std::vector<VkDescriptorSet>& ds_slots,
     const void* pc_data, uint32_t pc_size,
     uint32_t wg0, uint32_t wg1, uint32_t wg2,
-    int iters
+    int iters,
+    size_t slot_offset = 0
 ) {
     VkCommandBufferBeginInfo cbi{
         VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -1872,7 +1873,7 @@ static void record_persistent_batch_cmd(
     // Match ggml-vulkan's unserialized back-to-back node dispatch model (single-dispatch parity already verified).
     for (int it = 0; it < iters; ++it) {
         if (ds_slots.size() > 1u) {
-            VkDescriptorSet slot_ds = ds_slots[size_t(it) % ds_slots.size()];
+            VkDescriptorSet slot_ds = ds_slots[(slot_offset + size_t(it)) % ds_slots.size()];
             vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bp.layout, 0, 1, &slot_ds, 0, nullptr);
         }
         vk.vkCmdDispatch(cmd, wg0, wg1, wg2);
@@ -2377,8 +2378,8 @@ int main(int argc, char** argv) {
             pool_slots = std::max<size_t>(1, std::min<size_t>(max_slots, wanted_slots));
         }
         const VkDeviceSize buf_a_total_bytes = (pool_slots > 1) ? (VkDeviceSize(pool_slots) * aligned_a_bytes) : VkDeviceSize(a_bytes);
-        const uint64_t cold_pool_bytes = uint64_t(a_bytes) * uint64_t(pool_slots);
-        const bool cache_assisted = (cold_pool_bytes < (32ULL * 1024ULL * 1024ULL));
+        const uint64_t cold_pool_allocated_bytes = uint64_t(a_bytes) * uint64_t(pool_slots);
+        constexpr uint64_t kColdDramThresholdBytes = 64ULL * 1024ULL * 1024ULL;
 
         ScopedGpuBuf buf_a = create_buf(vk, dev, mp, vt, buf_a_total_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         ScopedGpuBuf buf_b = create_buf(vk, dev, mp, vt, b_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -2540,13 +2541,25 @@ int main(int argc, char** argv) {
                 effective_iters = scaled;
                 record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters);
             }
+            size_t slot_cursor = 0;
             for (int w = 0; w < warmup; ++w) {
+                if (pool_slots > 1) {
+                    record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters, slot_cursor);
+                    slot_cursor = (slot_cursor + size_t(effective_iters)) % pool_slots;
+                }
                 run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
             }
             std::vector<double> samples;
             for (int r = 0; r < rounds; ++r) {
+                if (pool_slots > 1) {
+                    record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters, slot_cursor);
+                    slot_cursor = (slot_cursor + size_t(effective_iters)) % pool_slots;
+                }
                 samples.push_back(run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters));
             }
+            const size_t visited_slots = std::min<size_t>(pool_slots, size_t(rounds) * size_t(effective_iters));
+            const uint64_t cold_pool_bytes = uint64_t(a_bytes) * uint64_t(visited_slots);
+            const bool cache_assisted = (cold_pool_bytes < kColdDramThresholdBytes);
             double med = median_vec(samples);
             double gflops = (med > 0.0) ? (gflops_work / (med * 1e3)) : 0.0;
             std::cout << "{"
@@ -2559,6 +2572,8 @@ int main(int argc, char** argv) {
                       << ",\"vram_peak_mib\":" << (double(vt.peak_bytes) / 1048576.0)
                       << ",\"cold_pool_mib\":" << cold_pool_mib
                       << ",\"cold_pool_slots\":" << pool_slots
+                      << ",\"cold_pool_visited_slots\":" << visited_slots
+                      << ",\"cold_pool_allocated_bytes\":" << cold_pool_allocated_bytes
                       << ",\"cold_pool_bytes\":" << cold_pool_bytes
                       << ",\"cache_assisted\":" << (cache_assisted ? "true" : "false")
                       << ",\"parity_ok\":" << (par_a.ok ? "true" : "false")
@@ -2641,10 +2656,25 @@ int main(int argc, char** argv) {
                 record_persistent_batch_cmd(vk, cmd_b, qp, use_gpu_ts, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], effective_iters);
             }
 
-            // Warmup interleaved using persistent CBs
+            // Warmup interleaved using rotating cold slots when pool_slots > 1
+            size_t slot_cursor = 0;
+            auto run_leg_a = [&]() -> double {
+                if (pool_slots > 1) {
+                    record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters, slot_cursor);
+                    slot_cursor = (slot_cursor + size_t(effective_iters)) % pool_slots;
+                }
+                return run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+            };
+            auto run_leg_b = [&]() -> double {
+                if (pool_slots > 1) {
+                    record_persistent_batch_cmd(vk, cmd_b, qp, use_gpu_ts, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], effective_iters, slot_cursor);
+                    slot_cursor = (slot_cursor + size_t(effective_iters)) % pool_slots;
+                }
+                return run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+            };
             for (int w = 0; w < warmup; ++w) {
-                run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
-                run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                run_leg_a();
+                run_leg_b();
             }
 
             // Interleaved ABBA (even rounds) / BAAB (odd rounds)
@@ -2652,19 +2682,22 @@ int main(int argc, char** argv) {
             for (int r = 0; r < rounds; ++r) {
                 double ta1 = 0.0, tb1 = 0.0, tb2 = 0.0, ta2 = 0.0;
                 if ((r % 2) == 0) {
-                    ta1 = run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
-                    tb1 = run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
-                    tb2 = run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
-                    ta2 = run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                    ta1 = run_leg_a();
+                    tb1 = run_leg_b();
+                    tb2 = run_leg_b();
+                    ta2 = run_leg_a();
                 } else {
-                    tb1 = run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
-                    ta1 = run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
-                    ta2 = run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
-                    tb2 = run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                    tb1 = run_leg_b();
+                    ta1 = run_leg_a();
+                    ta2 = run_leg_a();
+                    tb2 = run_leg_b();
                 }
                 samples_a.push_back(0.5 * (ta1 + ta2));
                 samples_b.push_back(0.5 * (tb1 + tb2));
             }
+            const size_t visited_slots = std::min<size_t>(pool_slots, size_t(rounds) * 4u * size_t(effective_iters));
+            const uint64_t cold_pool_bytes = uint64_t(a_bytes) * uint64_t(visited_slots);
+            const bool cache_assisted = (cold_pool_bytes < kColdDramThresholdBytes);
             double med_a = median_vec(samples_a);
             double med_b = median_vec(samples_b);
             double speedup_pct = (med_a > 0.0 && med_b > 0.0) ? ((med_a - med_b) / med_b * 100.0) : 0.0;
@@ -2691,6 +2724,8 @@ int main(int argc, char** argv) {
                       << ",\"vram_peak_mib\":" << (double(vt.peak_bytes) / 1048576.0)
                       << ",\"cold_pool_mib\":" << cold_pool_mib
                       << ",\"cold_pool_slots\":" << pool_slots
+                      << ",\"cold_pool_visited_slots\":" << visited_slots
+                      << ",\"cold_pool_allocated_bytes\":" << cold_pool_allocated_bytes
                       << ",\"cold_pool_bytes\":" << cold_pool_bytes
                       << ",\"cache_assisted\":" << (cache_assisted ? "true" : "false")
                       << ",\"ab_parity_ok\":" << (ab_parity_ok ? "true" : "false")
