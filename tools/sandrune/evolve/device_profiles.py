@@ -42,6 +42,11 @@ class DeviceProfile:
     cache_line_bytes: int = 128
     vram_guard_mib: float = 0.0
     notes: str = ""
+    driver_backend: str = ""
+
+    def identity_tuple(self) -> tuple[str, str, str]:
+        """Return explicit canonical (vendor, arch, driver_backend) identity."""
+        return (self.vendor, self.arch, self.driver_backend)
 
     @property
     def is_cpu(self) -> bool:
@@ -98,6 +103,7 @@ DEVICE_PROFILES: Dict[str, DeviceProfile] = {
         cache_line_bytes=128,
         vram_guard_mib=150.0,
         notes="NVIDIA Turing RTX 2060 Max-Q Vulkan1; strict < 150 MiB VRAM guard.",
+        driver_backend="nvidia_proprietary",
     ),
     "amd_rdna2": DeviceProfile(
         name="amd_rdna2",
@@ -132,6 +138,7 @@ DEVICE_PROFILES: Dict[str, DeviceProfile] = {
         cache_line_bytes=128,
         vram_guard_mib=0.0,
         notes="RDNA2 fp16 dot2 profile (static + SPIR-V validation).",
+        driver_backend="radv",
     ),
     "amd_rdna3": DeviceProfile(
         name="amd_rdna3",
@@ -166,6 +173,7 @@ DEVICE_PROFILES: Dict[str, DeviceProfile] = {
         cache_line_bytes=128,
         vram_guard_mib=0.0,
         notes="RDNA3 WMMA 16x16x16 + wave32 profile.",
+        driver_backend="radv",
     ),
     "intel_uhd_gen9": DeviceProfile(
         name="intel_uhd_gen9",
@@ -200,6 +208,7 @@ DEVICE_PROFILES: Dict[str, DeviceProfile] = {
         cache_line_bytes=64,
         vram_guard_mib=512.0,
         notes="Intel UHD Graphics Gen9 (CML GT2, non-DP4A scalar, 128 GRFs).",
+        driver_backend="anv",
     ),
     "intel_xe1": DeviceProfile(
         name="intel_xe1",
@@ -234,6 +243,7 @@ DEVICE_PROFILES: Dict[str, DeviceProfile] = {
         cache_line_bytes=64,
         vram_guard_mib=0.0,
         notes="Intel Arc Xe1 DPAS 8x16x16 coopmat1.",
+        driver_backend="anv",
     ),
     "apple_agx_m1": DeviceProfile(
         name="apple_agx_m1",
@@ -268,6 +278,7 @@ DEVICE_PROFILES: Dict[str, DeviceProfile] = {
         cache_line_bytes=128,
         vram_guard_mib=0.0,
         notes="Apple M1 Pro Mesa Honeykrisp 0x6f 8x8x8; broadcast TG-SRAM 32,768 B exact.",
+        driver_backend="honeykrisp",
     ),
     "cpu_avx2_neon": DeviceProfile(
         name="cpu_avx2_neon",
@@ -302,6 +313,7 @@ DEVICE_PROFILES: Dict[str, DeviceProfile] = {
         cache_line_bytes=64,
         vram_guard_mib=0.0,
         notes="CPU AVX2/NEON L1D-resident micro-kernel layout profile.",
+        driver_backend="cpu",
     ),
 }
 

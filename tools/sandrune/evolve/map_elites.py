@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import time
 from dataclasses import asdict, dataclass
@@ -11,18 +12,20 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .device_profiles import DeviceProfile
 from .gf2_layout import CuTeSwizzle, WarpLanePermGF2
-from .glsl_emitter import emit_and_compile
-from .hardware_eval import AbbaResult, EvalResult, run_remote_abba, run_remote_eval
+from .glsl_emitter import emit_and_compile, executable_signature
+from .hardware_eval import AbbaResult, EvalResult, REMOTE_HOST, run_remote_abba, run_remote_eval
 from .kernel_space import (
     KernelGenome,
+    UCB1OperatorBandit,
+    _allowed_operators_for_op,
     _valid_scalar_warp_tiles,
     baseline_genome,
     crossover,
     is_falsified_on_device,
-    mutate,
+    mutate_with_operator,
     sample_random_genome,
 )
-from .static_prefilter import OnlineRidgeSurrogate, PrefilterVerdict, static_prefilter
+from .static_prefilter import OnlineRidgeSurrogate, PrefilterVerdict, SpirvStaticFeatureExtractor, static_prefilter
 
 DEFAULT_ARCHIVE_PATH = Path(__file__).resolve().parent / "archive" / "map_elites_archive.json"
 
@@ -129,11 +132,12 @@ class ConstrainedMapElitesArchive:
 
     @staticmethod
     def _dominates(cand: ArchiveEntry, cur: ArchiveEntry) -> bool:
+        # Feasibility ALWAYS takes priority: an infeasible hardware entry must NEVER displace a feasible entry.
+        if cand.feasible != cur.feasible:
+            return cand.feasible
         cr, ur = ConstrainedMapElitesArchive._eval_rank(cand.eval_kind), ConstrainedMapElitesArchive._eval_rank(cur.eval_kind)
         if cr != ur:
             return cr > ur
-        if cand.feasible != cur.feasible:
-            return cand.feasible
         if abs(cand.fitness - cur.fitness) > 1e-6:
             return cand.fitness > cur.fitness
         if cand.reg_count is not None and cur.reg_count is not None and cand.reg_count != cur.reg_count:
@@ -161,6 +165,7 @@ class ConstrainedMapElitesArchive:
         return max(
             cands,
             key=lambda e: (
+                int(e.feasible),
                 self._eval_rank(e.eval_kind),
                 e.fitness,
                 -(e.reg_count if e.reg_count is not None else 10**9),
@@ -528,19 +533,35 @@ def run_evolution_campaign(
         raise RuntimeError(f"Baseline failed prefilter: {base_ver.reason}")
 
     eval_cache: Dict[str, Tuple[EvalResult, PrefilterVerdict]] = {}
+    exec_sig_cache: Dict[str, Tuple[EvalResult, PrefilterVerdict]] = {}
     hw_evals_used = 0
     prefilter_checked = 0
     prefilter_rejected = 0
+    neutral_dedup_skipped = 0
+    active_surrogate = surrogate if surrogate is not None else OnlineRidgeSurrogate(min_observations=6, n_folds=5, seed=seed)
+    op_bandit = UCB1OperatorBandit(operators=_allowed_operators_for_op(op))
+    eval_source_str = f"remote_ssh:{REMOTE_HOST}:gpu{gpu_index}"
+
+    def _safe_exec_sig(g: KernelGenome) -> str:
+        try:
+            return executable_signature(g, profile)
+        except Exception:
+            return g.genome_id()
 
     # Isolate each evolution campaign in a fresh campaign-local archive so historical
     # evaluations never leak into parent selection or uncharged winner promotion.
     local_arch = ConstrainedMapElitesArchive()
 
     def evaluate_on_hw(g: KernelGenome, v: PrefilterVerdict) -> Optional[ArchiveEntry]:
-        nonlocal hw_evals_used
+        nonlocal hw_evals_used, neutral_dedup_skipped
         gid = g.genome_id()
+        esig = _safe_exec_sig(g)
         if gid in eval_cache:
             res, _ = eval_cache[gid]
+        elif esig in exec_sig_cache:
+            neutral_dedup_skipped += 1
+            res, _ = exec_sig_cache[esig]
+            eval_cache[gid] = (res, v)
         else:
             if hw_evals_used >= budget:
                 return None
@@ -552,23 +573,21 @@ def run_evolution_campaign(
             )
             hw_evals_used += 1
             eval_cache[gid] = (res, v)
+            exec_sig_cache[esig] = (res, v)
             if (
-                surrogate is not None
-                and res.ok
+                res.ok
                 and res.parity_ok
                 and res.nan_inf == 0
                 and res.gflops > 0.0
                 and v.emitted is not None
                 and v.emitted.spv_path.is_file()
             ):
-                from .static_prefilter import SpirvStaticFeatureExtractor
-
                 try:
                     feats = SpirvStaticFeatureExtractor.extract_vector(
                         spv_bytes=v.emitted.spv_path.read_bytes(), genome=g
                     )
-                    surrogate.add_observation(feats, float(res.gflops))
-                    surrogate.fit()
+                    active_surrogate.add_observation(feats, float(res.gflops))
+                    active_surrogate.fit()
                 except (OSError, ValueError):
                     pass
         feasible = _is_zero_spill_feasible(res, require_reg_count=True)
@@ -649,31 +668,63 @@ def run_evolution_campaign(
     seed_best_ent = local_arch.best_entry(rkey, feasible_only=True) or local_arch.best_entry(rkey, feasible_only=False) or base_entry
     seed_phase_best_gf = seed_best_ent.gflops
 
-    # 3. Constrained MAP-Elites mutation/crossover loop strictly over campaign-local archive
+    # 3. Constrained MAP-Elites mutation/crossover loop with UCB1 operator bandit & 3x surrogate UCB ranking
     attempts = 0
+    best_seen_gf = seed_phase_best_gf
     while hw_evals_used < budget and attempts < budget * 12:
-        attempts += 1
         pop = [e for e in local_arch.populated_entries(rkey) if e.feasible and e.eval_kind == "hardware"]
         if not pop:
             pop = local_arch.populated_entries(rkey)
         pop.sort(key=lambda e: e.fitness, reverse=True)
-        p1 = rng.choice(pop[:min(3, len(pop))]).genome if rng.random() < 0.75 else rng.choice(pop).genome
-        if len(pop) >= 2 and rng.random() < 0.3:
-            p2 = rng.choice(pop).genome
-            child = crossover(p1, p2, rng, profile)
-            if rng.random() < 0.7:
-                child = mutate(child, rng, profile, n_cols=n)
-        else:
-            child = mutate(p1, rng, profile, n_cols=n)
 
-        if child.genome_id() in eval_cache:
+        # Over-generate a 3x proposal pool and rank by UCB surrogate score before spending a hardware eval
+        pool_target = 3
+        proposal_pool: List[Tuple[float, KernelGenome, PrefilterVerdict, str]] = []
+        pool_sigs: set[str] = set()
+        pool_tries = 0
+        while len(proposal_pool) < pool_target and pool_tries < 12 and attempts < budget * 12:
+            attempts += 1
+            pool_tries += 1
+            p1 = rng.choice(pop[:min(3, len(pop))]).genome if rng.random() < 0.75 else rng.choice(pop).genome
+            chosen_op = op_bandit.select(rng, allowed=_allowed_operators_for_op(op))
+            if len(pop) >= 2 and rng.random() < 0.3:
+                p2 = rng.choice(pop).genome
+                child = crossover(p1, p2, rng, profile)
+                if rng.random() < 0.7:
+                    child, chosen_op = mutate_with_operator(child, rng, profile, n_cols=n, operator=chosen_op)
+            else:
+                child, chosen_op = mutate_with_operator(p1, rng, profile, n_cols=n, operator=chosen_op)
+
+            cid = child.genome_id()
+            esig = _safe_exec_sig(child)
+            if cid in eval_cache or esig in exec_sig_cache or esig in pool_sigs:
+                neutral_dedup_skipped += 1
+                op_bandit.update(chosen_op, 0.0, won=False)
+                continue
+            pool_sigs.add(esig)
+            prefilter_checked += 1
+            v = static_prefilter(child, profile, m=m, n=n, k=k, compile_spirv=True, surrogate=active_surrogate)
+            if not v.passed:
+                prefilter_rejected += 1
+                op_bandit.update(chosen_op, 0.0, won=False)
+                continue
+            ucb_bonus = 0.0
+            if active_surrogate.is_fitted and active_surrogate.cv_mse is not None:
+                ucb_bonus = 0.5 * math.sqrt(max(0.0, active_surrogate.cv_mse) / max(1.0, float(active_surrogate.observation_count)))
+            acq_score = (v.surrogate_score + ucb_bonus) if v.surrogate_score is not None else v.static_score
+            proposal_pool.append((acq_score, child, v, chosen_op))
+
+        if not proposal_pool:
             continue
-        prefilter_checked += 1
-        v = static_prefilter(child, profile, m=m, n=n, k=k, compile_spirv=True, surrogate=surrogate)
-        if not v.passed:
-            prefilter_rejected += 1
-            continue
-        evaluate_on_hw(child, v)
+        proposal_pool.sort(key=lambda item: item[0], reverse=True)
+        _, best_child, best_v, best_op = proposal_pool[0]
+        ent = evaluate_on_hw(best_child, best_v)
+        if ent is not None and ent.feasible and ent.gflops > best_seen_gf:
+            gain = (ent.gflops - best_seen_gf) / max(1e-6, best_seen_gf)
+            best_seen_gf = ent.gflops
+            op_bandit.update(best_op, max(0.01, gain), won=True)
+        else:
+            op_bandit.update(best_op, 0.0, won=False)
 
     me_best = local_arch.best_entry(rkey, feasible_only=True) or local_arch.best_entry(rkey, feasible_only=False) or base_entry
     me_em = emit_and_compile(me_best.genome, profile)
@@ -751,10 +802,25 @@ def run_evolution_campaign(
 
     receipt = {
         "regime": rkey,
+        "device": profile.name,
+        "op": op,
+        "quant": quant_type,
+        "eval_kind": "hardware",
+        "eval_source": eval_source_str,
+        "device_identity": {
+            "profile_name": profile.name,
+            "vendor": profile.vendor,
+            "arch": profile.arch,
+            "driver_backend": profile.driver_backend,
+        },
         "budget": budget,
         "hw_evals_used": hw_evals_used,
         "prefilter_checked": prefilter_checked,
         "prefilter_rejected": prefilter_rejected,
+        "neutral_dedup_skipped": neutral_dedup_skipped,
+        "surrogate_fitted": active_surrogate.is_fitted,
+        "surrogate_observations": active_surrogate.observation_count,
+        "operator_bandit": op_bandit.to_dict(),
         "archive_niches": len(local_arch.populated_entries(rkey)),
         "seed_phase_best_gflops": seed_phase_best_gf,
         "mutation_phase_best_gflops": me_best.gflops,

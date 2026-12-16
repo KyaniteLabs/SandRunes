@@ -603,7 +603,7 @@ class TestFlywheelController(unittest.TestCase):
             m=4096,
             n=64,
             k=4096,
-            baseline_us=10.0,
+            baseline_us=2800.0,
             target_sol_ratio=0.90,
             max_generations=3,
             candidates_per_generation=4,
@@ -611,6 +611,24 @@ class TestFlywheelController(unittest.TestCase):
         res_fast = flywheel.run_flywheel_loop(cfg_fast, evaluator=counting_eval, sealed_profile=sealed)
         self.assertEqual(res_fast.stopped_reason, "baseline_ceiling_already_reached")
         self.assertEqual(len(res_fast.generations), 0)
+        self.assertEqual(calls, 0)
+
+        # 1b. anomaly_over_100 (>100.5% roof ratio) suspends cleanly, NEVER claims ceiling_already_reached
+        cfg_anom = flywheel.FlywheelConfig(
+            op="mul_mm_scalar",
+            quant_type="q4_K",
+            m=4096,
+            n=64,
+            k=4096,
+            baseline_us=10.0,
+            target_sol_ratio=0.90,
+            max_generations=3,
+            candidates_per_generation=4,
+        )
+        res_anom = flywheel.run_flywheel_loop(cfg_anom, evaluator=counting_eval, sealed_profile=sealed)
+        self.assertEqual(res_anom.stopped_reason, "roof_calibration_anomaly_over_100")
+        self.assertFalse(res_anom.diagnosis.ceiling_reached)
+        self.assertEqual(len(res_anom.generations), 0)
         self.assertEqual(calls, 0)
 
         # 2. ceiling_reached -> stops after generation hits target_sol_ratio
@@ -1127,14 +1145,17 @@ class TestFlywheelController(unittest.TestCase):
         with self.assertRaises(ValueError):
             calibrate_probe_with_roof(raw_apple, {"schema_version": "sandrunes.silicon_roof.v1", "stream_read_gbs": 0.0, "peak_fp32_gflops": 1800.0})
 
-        # 2. measured_peak_tflops prevents false ceiling_reached on uncalibrated analytic TFLOPS
+        # 2. Uncalibrated analytic TFLOPS (>100.5%) triggers anomaly_over_100 (NOT false ceiling_reached),
+        #    and measured_peak_tflops restores honest below_floor SOL calibration
         sealed_uncal = seal_runtime_profile(raw_apple)
         prof_uncal, _, _, _ = flywheel.verify_sealed_profile(sealed_uncal)
         diag_uncal = flywheel.diagnose_ceiling_gap(prof_uncal, "mul_mm_scalar", "q4_K", 2048, 64, 2048, 611.33, target_sol_ratio=0.95)
-        self.assertTrue(diag_uncal.ceiling_reached)
+        self.assertEqual(diag_uncal.roof_verdict, "anomaly_over_100")
+        self.assertFalse(diag_uncal.ceiling_reached)
         diag_cal = flywheel.diagnose_ceiling_gap(
             prof_uncal, "mul_mm_scalar", "q4_K", 2048, 64, 2048, 611.33, target_sol_ratio=0.95, measured_peak_tflops=1.81
         )
+        self.assertEqual(diag_cal.roof_verdict, "below_floor")
         self.assertFalse(diag_cal.ceiling_reached)
         self.assertLess(diag_cal.sol_score.sol_ratio, 0.55)
 

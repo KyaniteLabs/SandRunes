@@ -442,7 +442,7 @@ def estimate_vram_mib(op: str, quant_type: str, m: int, n: int, k: int, b_type: 
     q = QUANT_SPECS[quant_type]
     a_bytes = (m * k // q["block_k"]) * q["block_bytes"]
     padded_n = max(n, 128) if op.startswith("mul_mm") else n
-    if op == "mul_mat_vecq":
+    if op in ("mul_mat_vecq", "mul_mmq") or b_type == "q8_1_x4":
         b_bytes = padded_n * ((k + 127) // 128) * 144
     else:
         b_elem = 4 if b_type == "f32" else 2
@@ -709,12 +709,18 @@ def _runner_flags(genome: KernelGenome, emitted: EmittedShader, prefix: str = ""
     is_mmv = genome.op in ("mul_mat_vecq", "mul_mat_vec_fp")
     req_sg = genome.warp_size if (genome.op == "mul_mm_cm1" or (is_mmv and genome.reduction in ("subgroup_no_shmem", "hybrid"))) else 0
     full_sg = 1 if (genome.op == "mul_mm_cm1" or (is_mmv and genome.reduction in ("subgroup_no_shmem", "hybrid"))) else 0
-    return [
+    flags = [
         f"--wg-denoms{prefix}", ",".join(str(x) for x in emitted.wg_denoms),
         f"--spec{prefix}", ",".join(str(x) for x in emitted.spec_constants),
         f"--req-sg{prefix}", str(req_sg),
         f"--full-sg{prefix}", str(full_sg),
     ]
+    if emitted.spec_constant_map:
+        flags.extend([
+            f"--spec-map{prefix}",
+            ",".join(f"{sid}={val}" for sid, val in emitted.spec_constant_map),
+        ])
+    return flags
 
 
 def _expected_vendor_token(gpu_index: int, profile: Optional[DeviceProfile] = None) -> str:
@@ -841,6 +847,16 @@ def run_remote_eval(
     return parse_eval_result_json(data, est_mib)
 
 
+def _median_exact(vals: List[float]) -> float:
+    """Exact median averaging the two middle elements for even-length inputs (matches vk_runner.cpp)."""
+    s = sorted(vals)
+    n = len(s)
+    mid = n // 2
+    if n % 2 == 1:
+        return s[mid]
+    return 0.5 * (s[mid - 1] + s[mid])
+
+
 def _bootstrap_ci_speedup(samples_a: List[float], samples_b: List[float], seed: int = 1234) -> Tuple[float, float]:
     """Deterministic percentile CI for speedup_pct over paired ABBA round means."""
     import random
@@ -852,8 +868,8 @@ def _bootstrap_ci_speedup(samples_a: List[float], samples_b: List[float], seed: 
     spds: List[float] = []
     for _ in range(1000):
         idxs = [rng.randrange(n) for _ in range(n)]
-        ma = sorted(samples_a[i] for i in idxs)[n // 2]
-        mb = sorted(samples_b[i] for i in idxs)[n // 2]
+        ma = _median_exact([samples_a[i] for i in idxs])
+        mb = _median_exact([samples_b[i] for i in idxs])
         if mb <= 0.0 or not math.isfinite(ma) or not math.isfinite(mb):
             raise ValueError("Sample medians must be finite and > 0")
         spds.append((ma - mb) / mb * 100.0)
@@ -932,7 +948,13 @@ def _run_remote_paired_runner(
     default_cap = MAX_ANDROID_VRAM_MIB if adb_mode else (MAX_RTX2060_VRAM_MIB if gpu_index == 1 else MAX_INTEL_UMA_MIB)
     vram_cap = float(default_cap) if max_vram_mib is None else float(max_vram_mib)
     prof = resolve_device_profile(genome_a.device_profile, profile=profile)
-    b_type = mul_mm_b_type(genome_a, prof)
+    b_type_a = mul_mm_b_type(genome_a, prof)
+    b_type_b = mul_mm_b_type(genome_b, prof)
+    if b_type_a != b_type_b:
+        raise ValueError(
+            f"ABBA activation buffer mismatch: genome_a uses b_type={b_type_a!r} vs genome_b b_type={b_type_b!r}"
+        )
+    b_type = b_type_a
     est_mib = estimate_vram_mib(genome_a.op, genome_a.quant_type, m, n, k, b_type=b_type)
     if est_mib > vram_cap:
         return None, est_mib, f"VRAM {est_mib:.1f} > {vram_cap:.1f}"

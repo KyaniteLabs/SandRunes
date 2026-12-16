@@ -154,6 +154,10 @@ class CuTeSwizzle:
         xored = f"({masked} << {self.m_base}u)" if self.m_base > 0 else masked
         return f"({col_var} ^ {xored})"
 
+    @property
+    def is_active(self) -> bool:
+        return self.b_bits > 0
+
     def short_name(self) -> str:
         return f"Swz<{self.b_bits},{self.m_base},{self.s_shift}>"
 
@@ -227,6 +231,14 @@ class GeneralShearGF2:
         return f"({col_var} ^ " + " ^ ".join(terms) + ")"
 
 
+    @property
+    def is_active(self) -> bool:
+        return any(m != 0 for m in self.col_shear_masks)
+
+    def short_name(self) -> str:
+        masks = ",".join(str(m) for m in self.col_shear_masks)
+        return f"Shear<{self.row_bits},{self.col_bits},[{masks}]>"
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "kind": "general_shear",
@@ -242,6 +254,21 @@ class GeneralShearGF2:
             col_bits=int(d["col_bits"]),
             col_shear_masks=tuple(int(x) for x in d["col_shear_masks"]),
         )
+
+
+def swizzle_is_active(swz: Optional[Any]) -> bool:
+    """Return True iff swz (CuTeSwizzle or GeneralShearGF2) performs a non-identity mapping."""
+    if swz is None:
+        return False
+    if isinstance(swz, GeneralShearGF2):
+        return swz.is_active
+    if isinstance(swz, CuTeSwizzle):
+        return swz.is_active
+    if hasattr(swz, "is_active"):
+        return bool(swz.is_active)
+    if hasattr(swz, "b_bits"):
+        return int(swz.b_bits) > 0
+    return False
 
 
 @dataclass(frozen=True)
@@ -310,6 +337,14 @@ class WarpLanePermGF2:
         if not out_terms:
             return "0u"
         return "(" + " | ".join(out_terms) + ")"
+
+    @property
+    def is_active(self) -> bool:
+        return any(m != 0 for m in self.col_shear_masks)
+
+    def short_name(self) -> str:
+        masks = ",".join(str(m) for m in self.col_shear_masks)
+        return f"Shear<{self.row_bits},{self.col_bits},[{masks}]>"
 
     def to_dict(self) -> Dict[str, Any]:
         return {"lane_bits": self.lane_bits, "rows": list(self.matrix.rows)}

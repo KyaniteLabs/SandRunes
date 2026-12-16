@@ -35,6 +35,33 @@ VALID_ROWS_PER_ITER = (1, 2, 4, 8)
 VALID_K_UNROLL = (1, 2, 4)
 VALID_PREFETCH_DIST = (0, 1, 2, 4)
 VALID_SIMD_WIDTH = (128, 256)
+VALID_ACCUM_CHAINS = (1, 2, 4)
+
+# Quantized activation block layout matching baremetal/include/model.h
+_ACT_LAYOUT: Dict[str, Tuple[int, int]] = {
+    "q4_0": (32, 34),    # block_q8_0: 2B fp16 d + 32B int8 qs
+    "q8_0": (32, 34),    # block_q8_0
+    "q4_K": (256, 292),  # block_q8_K: 4B float d + 256B int8 qs + 32B int16 bsums
+    "q6_K": (256, 292),  # block_q8_K
+}
+
+
+def compute_cpu_matvec_traffic_bytes(quant_type: str, m: int, k: int) -> Dict[str, int]:
+    """Count full A (weights) + B (quantized activations) + C (f32 outputs) memory traffic in bytes."""
+    if quant_type not in VALID_QUANTS:
+        raise ValueError(f"Unsupported quant_type {quant_type!r}")
+    spec = QUANT_LAYOUT[quant_type]
+    blk_k = int(spec["block_k"])
+    w_bytes = int(m) * (int(k) // blk_k) * int(spec["block_bytes"])
+    act_blk_k, act_blk_bytes = _ACT_LAYOUT[quant_type]
+    b_bytes = ((int(k) + act_blk_k - 1) // act_blk_k) * act_blk_bytes
+    c_bytes = int(m) * 4
+    return {
+        "weight_bytes": w_bytes,
+        "activation_bytes": b_bytes,
+        "output_bytes": c_bytes,
+        "total_bytes": w_bytes + b_bytes + c_bytes,
+    }
 
 DEFAULT_PARITY_NMSE_LIMIT = 1e-10
 DEFAULT_PARITY_MAX_REL_LIMIT = 1e-5
@@ -231,6 +258,7 @@ class BaremetalCpuGenome:
     k_unroll: int = 1
     prefetch_dist: int = 0
     simd_width: int = 256
+    accum_chains: int = 1
 
     def __post_init__(self) -> None:
         if self.quant_type not in VALID_QUANTS:
@@ -247,6 +275,8 @@ class BaremetalCpuGenome:
             raise ValueError(f"Invalid simd_width {self.simd_width!r}; expected {VALID_SIMD_WIDTH}")
         if self.isa != "avx2" and self.simd_width != 128:
             raise ValueError(f"simd_width={self.simd_width} requires isa='avx2', got isa={self.isa!r}")
+        if type(self.accum_chains) is not int or self.accum_chains not in VALID_ACCUM_CHAINS:
+            raise ValueError(f"Invalid accum_chains {self.accum_chains!r}; expected {VALID_ACCUM_CHAINS}")
 
     def canonical_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -255,20 +285,25 @@ class BaremetalCpuGenome:
         raw = json.dumps(self.canonical_dict(), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
-    def mutate(self, rng: random.Random) -> "BaremetalCpuGenome":
+    def mutate_axis(self, rng: random.Random, axis: Optional[str] = None) -> Tuple["BaremetalCpuGenome", str]:
         d = self.canonical_dict()
         width_choices = (128, 256) if self.isa == "avx2" else (128,)
-        choices = {
+        choices: Dict[str, Tuple[int, ...]] = {
             "rows_per_iter": VALID_ROWS_PER_ITER,
             "k_unroll": VALID_K_UNROLL,
             "prefetch_dist": VALID_PREFETCH_DIST,
             "simd_width": width_choices,
+            "accum_chains": VALID_ACCUM_CHAINS,
         }
         keys = [k for k, vals in choices.items() if len(vals) > 1]
-        key = rng.choice(keys)
+        key = axis if (axis in keys) else rng.choice(keys)
         alts = [v for v in choices[key] if v != d[key]]
         d[key] = rng.choice(alts)
-        return BaremetalCpuGenome(**d)
+        return BaremetalCpuGenome(**d), key
+
+    def mutate(self, rng: random.Random) -> "BaremetalCpuGenome":
+        child, _ = self.mutate_axis(rng)
+        return child
 
 
 @dataclass(frozen=True)
@@ -681,6 +716,8 @@ def emit_c_kernel(genome: BaremetalCpuGenome, fn_name: str) -> str:
     r_tile = genome.rows_per_iter
     ku = genome.k_unroll
     pf = genome.prefetch_dist
+    chains = genome.accum_chains
+    step = max(ku, chains)
     tag = fn_name
 
     blk_fn = _block_dot_helper_c(genome.quant_type, genome.isa, genome.simd_width, tag)
@@ -689,10 +726,17 @@ def emit_c_kernel(genome: BaremetalCpuGenome, fn_name: str) -> str:
         f"        const {w_t} * w{ri} = w_base + (size_t)(r + {ri}u) * nb;"
         for ri in range(r_tile)
     )
-    acc_decls = "\n".join(
-        f"        float acc{ri} = 0.0f;"
-        for ri in range(r_tile)
-    )
+    if chains == 1:
+        acc_decls = "\n".join(
+            f"        float acc{ri} = 0.0f;"
+            for ri in range(r_tile)
+        )
+    else:
+        acc_decls = "\n".join(
+            f"        float acc{ri}_{ci} = 0.0f;"
+            for ri in range(r_tile)
+            for ci in range(chains)
+        )
     pf_lines: List[str] = []
     if pf > 0:
         pf_lines.append(f"            if (ib + {pf}u < nb) {{")
@@ -703,20 +747,28 @@ def emit_c_kernel(genome: BaremetalCpuGenome, fn_name: str) -> str:
     pf_block = "\n".join(pf_lines)
 
     unroll_body_lines: List[str] = []
-    for u in range(ku):
+    for u in range(step):
         unroll_body_lines.append(f"            const {x_t} * xu{u} = &x_q[ib + {u}u];")
+        ci = u % chains
         for ri in range(r_tile):
-            unroll_body_lines.append(f"            acc{ri} += bm_ev_blk_{tag}(&w{ri}[ib + {u}u], xu{u});")
+            acc_var = f"acc{ri}" if chains == 1 else f"acc{ri}_{ci}"
+            unroll_body_lines.append(f"            {acc_var} += bm_ev_blk_{tag}(&w{ri}[ib + {u}u], xu{u});")
     unroll_body = "\n".join(unroll_body_lines)
 
     rem_body = "\n".join(
-        f"            acc{ri} += bm_ev_blk_{tag}(&w{ri}[ib], &x_q[ib]);"
+        f"            {'acc' + str(ri) if chains == 1 else 'acc' + str(ri) + '_0'} += bm_ev_blk_{tag}(&w{ri}[ib], &x_q[ib]);"
         for ri in range(r_tile)
     )
-    store_lines = "\n".join(
-        f"        y[r + {ri}u] = acc{ri};"
-        for ri in range(r_tile)
-    )
+    if chains == 1:
+        store_lines = "\n".join(
+            f"        y[r + {ri}u] = acc{ri};"
+            for ri in range(r_tile)
+        )
+    else:
+        store_lines = "\n".join(
+            f"        y[r + {ri}u] = " + " + ".join(f"acc{ri}_{ci}" for ci in range(chains)) + ";"
+            for ri in range(r_tile)
+        )
     vzero = "    __builtin_ia32_vzeroupper();\n" if (genome.isa == "avx2" and genome.simd_width == 256) else ""
 
     return f"""{blk_fn}
@@ -729,7 +781,7 @@ static void {fn_name}(const void * w_void, const void * x_void, float * y, uint3
 {row_ptrs}
 {acc_decls}
         uint32_t ib = 0u;
-        for (; ib + {ku}u <= nb; ib += {ku}u) {{
+        for (; ib + {step}u <= nb; ib += {step}u) {{
 {pf_block}
 {unroll_body}
         }}
@@ -1228,17 +1280,18 @@ def evaluate_abba_pair(
         and math.isfinite(b_nmse) and b_nmse < nmse_limit
         and math.isfinite(b_mr) and b_mr <= max_rel_limit
     )
-    if a.simd_width == b.simd_width:
+    if a.simd_width == b.simd_width and a.accum_chains == b.accum_chains:
         ab_parity = (a_parity and b_parity and math.isfinite(max_ab) and max_ab == 0.0)
     else:
         ab_parity = (a_parity and b_parity and math.isfinite(max_ab_rel) and max_ab_rel <= max_rel_limit)
 
     flops = 2.0 * float(m) * float(k)
-    weight_bytes = float(m) * float(k // blk_k) * float(spec["block_bytes"])
+    traffic = compute_cpu_matvec_traffic_bytes(a.quant_type, m, k)
+    total_bytes = float(traffic["total_bytes"])
     a_gflops = (flops / (a_med * 1e-6)) / 1e9 if a_med > 0.0 else 0.0
     b_gflops = (flops / (b_med * 1e-6)) / 1e9 if b_med > 0.0 else 0.0
-    a_gbps = (weight_bytes / (a_med * 1e-6)) / 1e9 if a_med > 0.0 else 0.0
-    b_gbps = (weight_bytes / (b_med * 1e-6)) / 1e9 if b_med > 0.0 else 0.0
+    a_gbps = (total_bytes / (a_med * 1e-6)) / 1e9 if a_med > 0.0 else 0.0
+    b_gbps = (total_bytes / (b_med * 1e-6)) / 1e9 if b_med > 0.0 else 0.0
 
     return CpuAbbaResult(
         ok=True,
@@ -1313,7 +1366,7 @@ def generate_candidate_pool(
     budget: int,
     seed: int = 42,
 ) -> List[BaremetalCpuGenome]:
-    """Generate up to budget unique non-baseline genomes across the full ISA search space."""
+    """Generate up to budget seed-dependent unique non-baseline genomes across the full ISA search space."""
     if quant_type not in VALID_QUANTS:
         raise ValueError(f"Unsupported quant_type {quant_type!r}")
     if isa not in VALID_ISAS:
@@ -1328,13 +1381,18 @@ def generate_candidate_pool(
         * len(VALID_K_UNROLL)
         * len(VALID_PREFETCH_DIST)
         * len(width_choices)
+        * len(VALID_ACCUM_CHAINS)
     )
     target = min(budget, max_space - 1)
 
     rng = random.Random(seed)
-    candidates: List[BaremetalCpuGenome] = [
+    seed_pool = [
         g for g in seed_cpu_genomes(quant_type, isa=isa) if g.genome_id() != base.genome_id()
     ]
+    rng.shuffle(seed_pool)
+    # Use a small seed-shuffled starter subset (at most 1/3 of budget) so mutation varies genuinely across seeds.
+    init_seed_quota = min(len(seed_pool), max(1, target // 3))
+    candidates: List[BaremetalCpuGenome] = list(seed_pool[:init_seed_quota])
     seen: set[str] = {base.genome_id()} | {g.genome_id() for g in candidates}
 
     attempts = 0
@@ -1354,16 +1412,18 @@ def generate_candidate_pool(
             for ku in VALID_K_UNROLL:
                 for pf in VALID_PREFETCH_DIST:
                     for sw in width_choices:
-                        cand = BaremetalCpuGenome(
-                            quant_type=quant_type,
-                            isa=isa,
-                            rows_per_iter=rows,
-                            k_unroll=ku,
-                            prefetch_dist=pf,
-                            simd_width=sw,
-                        )
-                        if cand.genome_id() not in seen:
-                            remaining.append(cand)
+                        for ac in VALID_ACCUM_CHAINS:
+                            cand = BaremetalCpuGenome(
+                                quant_type=quant_type,
+                                isa=isa,
+                                rows_per_iter=rows,
+                                k_unroll=ku,
+                                prefetch_dist=pf,
+                                simd_width=sw,
+                                accum_chains=ac,
+                            )
+                            if cand.genome_id() not in seen:
+                                remaining.append(cand)
         rng.shuffle(remaining)
         for cand in remaining:
             if len(candidates) >= target:
@@ -1386,7 +1446,7 @@ def search_baremetal_cpu_kernels(
     seed: int = 42,
     cc: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Search native bare-metal CPU matvec kernels with A/A noise gating and ABBA/BAAB verification."""
+    """Adaptive evolutionary search over native bare-metal CPU matvec kernels with A/A noise gating."""
     if quant_type not in VALID_QUANTS:
         raise ValueError(f"Unsupported quant_type {quant_type!r}")
     if budget < 1:
@@ -1396,14 +1456,46 @@ def search_baremetal_cpu_kernels(
     validate_isa_for_host(base.isa)
     aa_cal = measure_aa_noise_floor(base, m=m, k=k, rounds=rounds, iters_per_sample=iters_per_sample, cc=cc)
     noise_floor = float(aa_cal["noise_floor_pct"])
+    traffic = compute_cpu_matvec_traffic_bytes(quant_type, m, k)
 
-    candidates = generate_candidate_pool(quant_type, isa=base.isa, budget=budget, seed=seed)
+    rng = random.Random(seed)
+    init_count = min(budget, max(2, budget // 3)) if budget >= 2 else 1
+    initial_seeds = generate_candidate_pool(quant_type, isa=base.isa, budget=init_count, seed=seed)
+
     evaluations: List[Dict[str, Any]] = []
+    evaluated_ids: set[str] = {base.genome_id()}
+    elites: List[Tuple[float, BaremetalCpuGenome]] = []
     best_genome = base
     best_speedup = 0.0
     best_eval: Optional[CpuAbbaResult] = None
+    adaptive_mutations = 0
 
-    for cand in candidates:
+    axes = (
+        ("rows_per_iter", "k_unroll", "prefetch_dist", "simd_width", "accum_chains")
+        if base.isa == "avx2"
+        else ("rows_per_iter", "k_unroll", "prefetch_dist", "accum_chains")
+    )
+    axis_pulls: Dict[str, int] = {ax: 0 for ax in axes}
+    axis_rewards: Dict[str, float] = {ax: 0.0 for ax in axes}
+    total_axis_pulls = 0
+
+    def _select_axis() -> str:
+        unpulled = [ax for ax in axes if axis_pulls[ax] == 0]
+        if unpulled:
+            return rng.choice(unpulled)
+        best_ax = axes[0]
+        best_ucb = -1.0
+        for ax in axes:
+            mean_r = axis_rewards[ax] / float(axis_pulls[ax])
+            ucb = mean_r + math.sqrt(2.0 * math.log(float(total_axis_pulls) + 1.0) / float(axis_pulls[ax]))
+            if ucb > best_ucb:
+                best_ucb = ucb
+                best_ax = ax
+        return best_ax
+
+    def _run_and_record(cand: BaremetalCpuGenome, source: str, mutated_axis: Optional[str]) -> None:
+        nonlocal best_genome, best_speedup, best_eval, total_axis_pulls
+        evaluated_ids.add(cand.genome_id())
         res = evaluate_abba_pair(base, cand, m=m, k=k, rounds=rounds, iters_per_sample=iters_per_sample, cc=cc)
         admitted = (
             res.ok
@@ -1414,18 +1506,56 @@ def search_baremetal_cpu_kernels(
         evaluations.append({
             "genome": cand.canonical_dict(),
             "genome_id": cand.genome_id(),
+            "source": source,
+            "mutated_axis": mutated_axis,
             "admitted": admitted,
             "result": res.to_dict(),
         })
+        if res.ok and res.ab_parity_ok:
+            elites.append((res.speedup_pct, cand))
+            elites.sort(key=lambda pair: pair[0], reverse=True)
+        if mutated_axis is not None and mutated_axis in axis_pulls:
+            axis_pulls[mutated_axis] += 1
+            total_axis_pulls += 1
+            reward = max(0.0, res.speedup_pct - noise_floor) if (res.ok and res.ab_parity_ok) else 0.0
+            axis_rewards[mutated_axis] += reward
         if admitted and res.speedup_pct > best_speedup:
             best_speedup = res.speedup_pct
             best_genome = cand
             best_eval = res
 
+    for seed_cand in initial_seeds:
+        if len(evaluations) >= budget:
+            break
+        _run_and_record(seed_cand, "seeded", None)
+
+    # Feedback-driven adaptive evolutionary phase over remaining budget
+    while len(evaluations) < budget:
+        top_elites = [g for _, g in elites[:3]] or [base]
+        picked_cand: Optional[BaremetalCpuGenome] = None
+        picked_axis: Optional[str] = None
+        for _ in range(64):
+            parent = rng.choice(top_elites) if rng.random() < 0.8 else rng.choice([g for _, g in elites] or [base])
+            ax = _select_axis()
+            child, actual_ax = parent.mutate_axis(rng, axis=ax)
+            if child.genome_id() not in evaluated_ids:
+                picked_cand = child
+                picked_axis = actual_ax
+                break
+        if picked_cand is None:
+            # Exhaustive fallback if local neighborhood is saturated
+            fallback_pool = generate_candidate_pool(quant_type, isa=base.isa, budget=budget + len(evaluated_ids), seed=seed + len(evaluations))
+            picked_cand = next((g for g in fallback_pool if g.genome_id() not in evaluated_ids), None)
+            if picked_cand is None:
+                break
+        adaptive_mutations += 1
+        _run_and_record(picked_cand, "adaptive_mutation", picked_axis)
+
     return {
         "quant_type": quant_type,
         "isa": base.isa,
         "shape": {"m": m, "k": k},
+        "traffic_bytes": traffic,
         "baseline": base.canonical_dict(),
         "aa_calibration": aa_cal,
         "noise_floor_pct": noise_floor,
@@ -1433,6 +1563,14 @@ def search_baremetal_cpu_kernels(
         "best_genome_id": best_genome.genome_id(),
         "best_speedup_pct": round(best_speedup, 4),
         "winner_admitted": best_eval is not None,
+        "adaptive_mutations": adaptive_mutations,
+        "axis_credits": {
+            ax: {
+                "pulls": axis_pulls[ax],
+                "mean_reward": round(axis_rewards[ax] / float(axis_pulls[ax]), 4) if axis_pulls[ax] > 0 else 0.0,
+            }
+            for ax in axes
+        },
         "evaluations": evaluations,
     }
 

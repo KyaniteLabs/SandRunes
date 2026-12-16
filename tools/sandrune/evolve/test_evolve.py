@@ -191,8 +191,8 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
         e_hw = ArchiveEntry(g, True, "hardware", 420.0, 280.0, 420.0, 44, 0, 0, 1e-12, 1.0, (3, 0, 2), 150.0)
 
         self.assertTrue(arch.insert(rk, e_stat))
-        self.assertTrue(arch.insert(rk, e_infeas))  # hardware entry replaces static initially
-        self.assertTrue(arch.insert(rk, e_hw))      # feasible hardware dominates infeasible hardware
+        self.assertFalse(arch.insert(rk, e_infeas))  # infeasible hardware never displaces feasible static
+        self.assertTrue(arch.insert(rk, e_hw))      # feasible hardware dominates feasible static
         self.assertEqual(arch.best_entry(rk).fitness, 420.0)
 
         with tempfile.TemporaryDirectory() as td:

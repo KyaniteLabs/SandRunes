@@ -47,14 +47,16 @@ from .export_patch import (
     patch_sha256,
     record_e2e_kill_gate_feedback,
 )
-from .gf2_layout import CuTeSwizzle, GeneralShearGF2, WarpLanePermGF2
+from .gf2_layout import CuTeSwizzle, GeneralShearGF2, WarpLanePermGF2, swizzle_is_active
 from .glsl_emitter import (
     SHADERS_DIR,
     EmittedShader,
     emit_and_compile,
     emit_glsl_source,
+    executable_signature,
     find_glslc,
     is_valid_spirv_bytes,
+    validate_matmul_spirv_semantics,
 )
 from .hardware_eval import (
     REMOTE_FORWARDED_ENV_KEYS,
@@ -67,12 +69,14 @@ from .kernel_space import (
     QUANT_SPECS,
     VALID_OPS,
     KernelGenome,
+    UCB1OperatorBandit,
+    _allowed_operators_for_op,
     _valid_scalar_warp_tiles,
     baseline_genome,
     crossover,
-    sample_random_genome,
     is_falsified_on_device,
-    mutate,
+    mutate_with_operator,
+    sample_random_genome,
 )
 from .map_elites import (
     ArchiveEntry,
@@ -81,7 +85,12 @@ from .map_elites import (
     regime_key,
     shmem_bin,
 )
-from .static_prefilter import PrefilterVerdict, static_prefilter
+from .static_prefilter import (
+    OnlineRidgeSurrogate,
+    PrefilterVerdict,
+    SpirvStaticFeatureExtractor,
+    static_prefilter,
+)
 from .unified_gate import (
     AdmissionVerdict,
     BootstrapIslandEvolutionDB,
@@ -246,6 +255,7 @@ class FlywheelCandidate:
     generation: int = 0
     parent_id: Optional[str] = None
     rationale: str = ""
+    operator_category: str = "seed"
 
     def __post_init__(self) -> None:
         _strict_str(self.candidate_id, "candidate_id")
@@ -278,9 +288,36 @@ class FlywheelCandidate:
             "generation": self.generation,
             "parent_id": self.parent_id,
             "rationale": self.rationale,
+            "operator_category": self.operator_category,
         }
         _assert_all_finite_json(out, "FlywheelCandidate")
         return out
+
+
+def classify_roof_attainment(
+    sol_ratio: float,
+    *,
+    ci95_low_ratio: Optional[float] = None,
+    floor_ratio: float = 0.990,
+    goal_ratio: float = 0.999,
+    anomaly_ratio: float = 1.005,
+) -> str:
+    """Classify silicon roof attainment with 99.0% floor, 99.9% goal, and >100.5% anomaly guard."""
+    if sol_ratio > anomaly_ratio:
+        return "anomaly_over_100"
+    if ci95_low_ratio is not None:
+        if ci95_low_ratio >= goal_ratio:
+            return "goal_met"
+        if ci95_low_ratio >= floor_ratio:
+            return "floor_met"
+        if sol_ratio >= floor_ratio:
+            return "unresolved"
+        return "below_floor"
+    if sol_ratio >= goal_ratio:
+        return "goal_met"
+    if sol_ratio >= floor_ratio:
+        return "floor_met"
+    return "below_floor"
 
 
 @dataclass(frozen=True)
@@ -311,6 +348,12 @@ class CeilingDiagnosis:
     recommended_axes: Tuple[str, ...]
     measured_peak_tflops: Optional[float] = None
     achieved_vs_measured_compute_pct: Optional[float] = None
+    datasheet_sol_ratio: float = 0.0
+    measured_sol_ratio: Optional[float] = None
+    floor_sol_ratio: float = 0.990
+    floor_met: bool = False
+    goal_met: bool = False
+    roof_verdict: str = "below_floor"
 
     def to_dict(self) -> Dict[str, Any]:
         out = {
@@ -334,6 +377,12 @@ class CeilingDiagnosis:
             "measured_peak_tflops": self.measured_peak_tflops,
             "achieved_vs_measured_compute_pct": self.achieved_vs_measured_compute_pct,
             "sol_score": self.sol_score.to_dict(),
+            "datasheet_sol_ratio": self.datasheet_sol_ratio,
+            "measured_sol_ratio": self.measured_sol_ratio,
+            "floor_sol_ratio": self.floor_sol_ratio,
+            "floor_met": self.floor_met,
+            "goal_met": self.goal_met,
+            "roof_verdict": self.roof_verdict,
             "sol_denominator_basis": self.sol_denominator_basis,
             "bound_regime": self.bound_regime,
             "headroom_pct": self.headroom_pct,
@@ -540,11 +589,14 @@ class FlywheelConfig:
     baseline_us: float
     reference_probe_name: Optional[str] = None
     probe_json: Optional[Path] = None
-    target_sol_ratio: float = 0.90
-    min_speedup_pct: float = 5.0
-    max_generations: int = 4
-    candidates_per_generation: int = 6
-    stagnation_limit: int = 2
+    floor_sol_ratio: float = 0.990
+    target_sol_ratio: float = 0.999
+    min_speedup_pct: float = 0.0
+    aa_noise_floor_pct: float = 0.0
+    max_generations: int = 12
+    candidates_per_generation: int = 8
+    stagnation_limit: int = 4
+    max_island_resets: int = 1
     max_allowed_spills: int = 0
     seed: int = 20261214
     compile_spirv: bool = True
@@ -578,11 +630,14 @@ class FlywheelConfig:
             _strict_str(self.reference_probe_name, "config.reference_probe_name")
         if self.probe_json is not None and not isinstance(self.probe_json, (Path, str)):
             raise ValueError(f"config.probe_json must be Path or str, got {type(self.probe_json).__name__}")
+        _strict_non_bool_float(self.floor_sol_ratio, "config.floor_sol_ratio", strictly_positive=True)
         _strict_non_bool_float(self.target_sol_ratio, "config.target_sol_ratio", strictly_positive=True)
         _strict_non_bool_float(self.min_speedup_pct, "config.min_speedup_pct", min_val=0.0)
+        _strict_non_bool_float(self.aa_noise_floor_pct, "config.aa_noise_floor_pct", min_val=0.0)
         _strict_non_bool_int(self.max_generations, "config.max_generations", min_val=1)
         _strict_non_bool_int(self.candidates_per_generation, "config.candidates_per_generation", min_val=1)
         _strict_non_bool_int(self.stagnation_limit, "config.stagnation_limit", min_val=1)
+        _strict_non_bool_int(self.max_island_resets, "config.max_island_resets", min_val=0)
         _strict_non_bool_int(self.max_allowed_spills, "config.max_allowed_spills", min_val=0)
         _strict_non_bool_int(self.seed, "config.seed")
         _strict_bool(self.compile_spirv, "config.compile_spirv")
@@ -624,6 +679,12 @@ class FlywheelResult:
     db_rejected_count: int
     db: BootstrapIslandEvolutionDB
     archive: ConstrainedMapElitesArchive
+    island_migrations: Tuple[Dict[str, Any], ...] = ()
+    donor_migrations_consumed: int = 0
+    operator_bandit_stats: Optional[Dict[str, Any]] = None
+    surrogate_observations: int = 0
+    surrogate_fitted: bool = False
+    neutral_dedup_skipped: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         out = {
@@ -641,6 +702,12 @@ class FlywheelResult:
             "db_admitted_count": self.db_admitted_count,
             "db_rejected_count": self.db_rejected_count,
             "archive_regimes": sorted(self.archive.regimes.keys()),
+            "island_migrations": list(self.island_migrations),
+            "donor_migrations_consumed": self.donor_migrations_consumed,
+            "operator_bandit_stats": self.operator_bandit_stats,
+            "surrogate_observations": self.surrogate_observations,
+            "surrogate_fitted": self.surrogate_fitted,
+            "neutral_dedup_skipped": self.neutral_dedup_skipped,
         }
         _assert_all_finite_json(out, "FlywheelResult")
         return out
@@ -699,13 +766,85 @@ def raw_probe_from_device_profile(profile: DeviceProfile, *, driver_name: str = 
     )
 
 
-def _archive_device_name(profile: DeviceProfile) -> str:
-    """Map runtime DeviceProfile to canonical ConstrainedMapElitesArchive / export_patch key."""
-    if profile.is_intel and not profile.coopmat_support:
+def canonical_export_device_name(profile: DeviceProfile) -> str:
+    """Map runtime DeviceProfile to canonical ConstrainedMapElitesArchive / export_patch key without collapsing distinct architectures."""
+    name_low = (profile.name or "").strip().lower()
+    notes_low = (profile.notes or "").strip().lower()
+    arch_up = (profile.arch or "").strip().upper()
+    arch_low = arch_up.lower()
+    backend_low = (profile.driver_backend or "").strip().lower()
+    if profile.is_intel and not profile.coopmat_support and not profile.int_dot_product:
         return "intel_uhd_gen9"
+    if profile.is_amd and not profile.coopmat_support and profile.fp16_dot2:
+        # Restrict amd_rdna2 strictly to verified RDNA2 hardware tokens and explicitly exclude RDNA3/RDNA4!
+        haystack = f"{name_low} {notes_low} {arch_low}"
+        is_rdna3_or_4 = any(
+            tok in haystack
+            for tok in (
+                "gfx11", "gfx12", "navi3", "navi4", "rdna3", "rdna4",
+                "780m", "760m", "880m", "890m", "rx 7", "rx_7", "rx 9", "rx_9",
+            )
+        )
+        is_rdna2 = (
+            not is_rdna3_or_4
+            and (
+                name_low in ("amd_rdna2", "unseen_amd_rdna2")
+                or arch_up == "AMD_RDNA2"
+                or any(
+                    tok in haystack
+                    for tok in (
+                        "vangogh", "steam deck", "steam_deck", "gfx103",
+                        "navi21", "navi22", "navi23", "navi24",
+                        "rembrandt", "mendocino", "rx 6", "rx_6", "rdna2",
+                    )
+                )
+            )
+        )
+        if is_rdna2:
+            return "amd_rdna2"
+        return profile.name
+    if profile.is_agx or profile.vendor == "apple":
+        # Always include canonical driver_backend in Apple archive/export keys so
+        # MoltenVK, KosmicKrisp, and Honeykrisp on the same chip NEVER collide!
+        eff_backend = backend_low
+        if not eff_backend:
+            hay = f"{name_low} {notes_low} {arch_low}"
+            if "moltenvk" in hay:
+                eff_backend = "moltenvk"
+            elif "kosmickrisp" in hay:
+                eff_backend = "kosmickrisp"
+            elif "honeykrisp" in hay or name_low == "apple_agx_m1":
+                eff_backend = "honeykrisp"
+        if eff_backend:
+            base_name = profile.name
+            for stale_sfx in ("_moltenvk", "_kosmickrisp", "_honeykrisp", "_metal"):
+                if base_name.lower().endswith(stale_sfx):
+                    base_name = base_name[: -len(stale_sfx)]
+            return f"{base_name}_{eff_backend}"
+        return profile.name
     if profile.is_nvidia:
-        return "nvidia_turing"
+        # Only canonicalize verified Turing targets to nvidia_turing; Ampere/Orin/Ada/Pascal stay distinct!
+        is_explicit_non_turing = any(
+            tok in name_low or tok in notes_low
+            for tok in ("ampere", "orin", "ada", "pascal", "hopper", "blackwell", "3060", "3070", "3080", "3090", "4060", "4070", "4080", "4090", "1060", "1070", "1080", "a100", "h100")
+        )
+        is_turing = (
+            not is_explicit_non_turing
+            and (
+                name_low in ("nvidia_turing", "unseen_nvidia_turing")
+                or arch_up == "NVIDIA_TURING"
+                or any(tok in name_low or tok in notes_low for tok in ("turing", "2060", "2070", "2080", "1650", "1660"))
+            )
+        )
+        if is_turing:
+            return "nvidia_turing"
+        return profile.name
     return profile.name
+
+
+def _archive_device_name(profile: DeviceProfile) -> str:
+    """Alias for canonical_export_device_name preserving archive/exporter alignment."""
+    return canonical_export_device_name(profile)
 
 
 def bootstrap_target_profile(
@@ -750,7 +889,7 @@ def estimate_workload_bytes_and_flops(
     qspec = QUANT_SPECS[quant_type]
     a_blocks = (m_i * ((k_i + qspec["block_k"] - 1) // qspec["block_k"]))
     a_bytes = float(a_blocks * qspec["block_bytes"])
-    if op == "mul_mat_vecq":
+    if op in ("mul_mat_vecq", "mul_mmq") or b_type == "q8_1_x4":
         b_elem_blocks = (k_i + 127) // 128
         b_bytes = float(n_i * b_elem_blocks * 144)
     elif b_type == "f16":
@@ -772,29 +911,51 @@ def diagnose_ceiling_gap(
     k: int,
     baseline_us: float,
     *,
-    target_sol_ratio: float = 0.90,
+    target_sol_ratio: float = 0.999,
+    floor_sol_ratio: float = 0.990,
     bytes_moved: Optional[float] = None,
     flops: Optional[float] = None,
     measured_stream_bw_gbs: Optional[float] = None,
     native_roof_bw_gbs: Optional[float] = None,
     measured_peak_tflops: Optional[float] = None,
 ) -> CeilingDiagnosis:
-    """Measure baseline gap vs spec hardware limits while preserving distinct denominators."""
+    """Measure baseline gap vs datasheet and measured hardware roofs while keeping denominators independent."""
     base_us = _strict_non_bool_float(baseline_us, "baseline_us", strictly_positive=True)
     target_sol = _strict_non_bool_float(target_sol_ratio, "target_sol_ratio", strictly_positive=True)
+    floor_sol = _strict_non_bool_float(floor_sol_ratio, "floor_sol_ratio", strictly_positive=True)
     stream_bw = _strict_optional_float(measured_stream_bw_gbs, "measured_stream_bw_gbs", strictly_positive=True)
     native_bw = _strict_optional_float(native_roof_bw_gbs, "native_roof_bw_gbs", strictly_positive=True)
     peak_tflops_ov = _strict_optional_float(measured_peak_tflops, "measured_peak_tflops", strictly_positive=True)
 
-    b_type = "q8_1_x4" if op == "mul_mat_vecq" else ("f16" if op == "mul_mm_cm1" else "f32")
+    b_type = "q8_1_x4" if op in ("mul_mat_vecq", "mul_mmq") else ("f16" if op == "mul_mm_cm1" else "f32")
     est_bytes, est_flops = estimate_workload_bytes_and_flops(op, quant_type, m, n, k, b_type=b_type)
     eff_bytes = est_bytes if bytes_moved is None else _strict_non_bool_float(bytes_moved, "bytes_moved", min_val=0.0)
     eff_flops = est_flops if flops is None else _strict_non_bool_float(flops, "flops", min_val=0.0)
 
-    eff_prof = profile
-    if peak_tflops_ov is not None:
-        eff_prof = replace(profile, peak_fp16_tflops=peak_tflops_ov)
-    sol = compute_sol_score(base_us, eff_bytes, eff_flops, eff_prof)
+    # Datasheet SOL is ALWAYS computed strictly against profile datasheet peaks (invariant to measured_stream_bw_gbs).
+    datasheet_sol = compute_sol_score(base_us, eff_bytes, eff_flops, profile)
+    datasheet_sol_ratio = datasheet_sol.sol_ratio
+
+    # Measured SOL uses measured_stream_bw_gbs and/or measured_peak_tflops when supplied, controlling stopping score.
+    if stream_bw is not None or peak_tflops_ov is not None:
+        eff_prof = replace(
+            profile,
+            peak_bw_gbs=stream_bw if stream_bw is not None else profile.peak_bw_gbs,
+            peak_fp16_tflops=peak_tflops_ov if peak_tflops_ov is not None else profile.peak_fp16_tflops,
+        )
+        sol = compute_sol_score(base_us, eff_bytes, eff_flops, eff_prof)
+        measured_sol_ratio: Optional[float] = sol.sol_ratio
+        if stream_bw is not None and peak_tflops_ov is not None:
+            sol_basis = "measured_stream_and_compute_roofline"
+        elif stream_bw is not None:
+            sol_basis = "measured_stream_bw_roofline"
+        else:
+            sol_basis = "measured_peak_tflops_roofline"
+    else:
+        sol = datasheet_sol
+        measured_sol_ratio = None
+        sol_basis = "device_spec_roofline"
+
     achieved_bw_gbs = eff_bytes / (base_us * 1e3)
     achieved_tflops = eff_flops / (base_us * 1e6)
 
@@ -804,8 +965,15 @@ def diagnose_ceiling_gap(
     vs_stream_pct = None if stream_bw is None else (achieved_bw_gbs / stream_bw) * 100.0
     vs_native_pct = None if native_bw is None else (achieved_bw_gbs / native_bw) * 100.0
 
-    ceiling_reached = sol.sol_ratio >= target_sol
-    if ceiling_reached:
+    roof_verdict = classify_roof_attainment(
+        sol.sol_ratio,
+        floor_ratio=floor_sol,
+        goal_ratio=target_sol,
+    )
+    floor_met = sol.sol_ratio >= floor_sol and roof_verdict != "anomaly_over_100"
+    goal_met = sol.sol_ratio >= target_sol and roof_verdict != "anomaly_over_100"
+    ceiling_reached = (sol.sol_ratio >= target_sol) and (roof_verdict != "anomaly_over_100")
+    if ceiling_reached or roof_verdict == "anomaly_over_100":
         axes: Tuple[str, ...] = ()
     else:
         axes = ("dispatch_env", "glsl_variant", "hybrid_crossover")
@@ -829,9 +997,7 @@ def diagnose_ceiling_gap(
         spec_fp16_tflops=float(profile.peak_fp16_tflops),
         achieved_vs_spec_compute_pct=vs_spec_compute_pct,
         sol_score=sol,
-        sol_denominator_basis=(
-            "measured_peak_tflops_roofline" if peak_tflops_ov is not None else "device_spec_roofline"
-        ),
+        sol_denominator_basis=sol_basis,
         bound_regime=sol.bound_regime,
         headroom_pct=sol.headroom_pct,
         target_sol_ratio=target_sol,
@@ -839,24 +1005,36 @@ def diagnose_ceiling_gap(
         recommended_axes=axes,
         measured_peak_tflops=peak_tflops_ov,
         achieved_vs_measured_compute_pct=vs_meas_compute_pct,
+        datasheet_sol_ratio=datasheet_sol_ratio,
+        measured_sol_ratio=measured_sol_ratio,
+        floor_sol_ratio=floor_sol,
+        floor_met=floor_met,
+        goal_met=goal_met,
+        roof_verdict=roof_verdict,
     )
 
 
 def cert_profile_for_device(profile: DeviceProfile) -> str:
-    """Map runtime DeviceProfile onto a verified cert_checker TARGET_PROFILE_CONTRACTS key."""
-    if profile.is_nvidia:
+    """Map runtime DeviceProfile onto a verified cert_checker TARGET_PROFILE_CONTRACTS key without backend collapse."""
+    if canonical_export_device_name(profile) == "nvidia_turing":
         return "nvidia_turing_vulkan"
-    if profile.is_intel:
+    if profile.is_intel and not profile.coopmat_support:
         return "intel_uhd_gen9_anv"
     if profile.is_agx:
-        return "apple_agx_0x6f_coopmat"
+        drv = (profile.driver_backend or "").strip().lower()
+        arch = (profile.arch or "").strip().upper()
+        if drv in ("moltenvk", "kosmickrisp") or "MOLTENVK" in arch or "KOSMICKRISP" in arch:
+            return "vulkan_fp16_strict_ieee"
+        if profile.coopmat_support:
+            return "apple_agx_0x6f_coopmat"
+        return "vulkan_fp16_strict_ieee"
     return "vulkan_fp16_strict_ieee"
 
 
 def _layout_witness_from_genome(genome: KernelGenome) -> Tuple[str, int, Any, Dict[str, Any]]:
     """Extract invertible GF(2) matrix & schema-valid params for genome's active layout."""
     for swz in (genome.swizzle_a, genome.swizzle_b):
-        if swz is not None and getattr(swz, "b_bits", 0) > 0:
+        if swizzle_is_active(swz):
             mat = swz.to_matrix()
             inv = mat.inverse()
             if isinstance(swz, GeneralShearGF2):
@@ -933,12 +1111,16 @@ def build_candidate_proof_cert(
     if arith_spec.subnormals == "preserved" and exp_min < -24:
         min_sub = -24
 
+    spv_sem_ok, spv_sem_reasons = validate_matmul_spirv_semantics(cand_spv_bytes, op=genome.op)
+    cert_status = "proved" if spv_sem_ok else "unresolved"
+    unresolved_items = [] if spv_sem_ok else [f"spv_semantic:{r}" for r in spv_sem_reasons]
+
     cert: Dict[str, Any] = {
         "schema_version": cert_checker.SCHEMA_VERSION,
         "cert_id": f"flywheel::{spec_id}",
         "target_profile": target_cert_profile,
         "witness_kind": "gf2_layout",
-        "status": "proved",
+        "status": cert_status,
         "artifacts": {
             "spec_id": spec_id,
             "candidate_spv_sha256": cand_sha,
@@ -995,7 +1177,7 @@ def build_candidate_proof_cert(
             },
         },
         "witnesses": {
-            "unresolved_items": [],
+            "unresolved_items": unresolved_items,
             "host_guards": [],
             "failure_reasons": [],
             "gf2_witness_ref": f"gf2_layout:{gf2_kind}:exact_rank",
@@ -1455,6 +1637,13 @@ def verify_candidate_static_and_formal(
                 reasons.append(f"cert_rejected:{codes}")
             if cv.status != "proved":
                 reasons.append(f"cert_status_not_proved:{cv.status}")
+            spv_sem_ok, spv_sem_reasons = validate_matmul_spirv_semantics(
+                cand_spv_bytes, op=candidate.genome.op
+            )
+            if not spv_sem_ok:
+                cert_status = "unresolved"
+                for sr in spv_sem_reasons:
+                    reasons.append(f"spv_semantic_failed:{sr}")
             bindings = verify_bindings
         except Exception as exc:
             reasons.append(f"cert_exception:{exc}")
@@ -1530,14 +1719,29 @@ def generate_flywheel_candidates(
     budget: int,
     seed: int,
     forwarded_env_keys: Optional[AbstractSet[str]] = None,
+    surrogate: Optional[OnlineRidgeSurrogate] = None,
+    operator_bandit: Optional[UCB1OperatorBandit] = None,
+    include_dir: Path = SHADERS_DIR,
+    seen_exec_signatures: Optional[set[str]] = None,
+    neutral_dedup_counter: Optional[List[int]] = None,
 ) -> List[FlywheelCandidate]:
-    """Generate bounded, deduplicated candidates across dispatch/env, GLSL variants, and crossover."""
+    """Generate 3x over-sampled, exec-signature-deduplicated candidates ranked by UCB surrogate before hardware eval."""
     _strict_non_bool_int(generation, "generation", min_val=0)
     _strict_non_bool_int(budget, "budget", min_val=1)
     rng = random.Random(seed + generation * 7919)
     base_g = baseline_genome(profile, op, quant_type, m, n, k)
+    exec_seen = seen_exec_signatures if seen_exec_signatures is not None else set()
 
-    raw_pool: List[Tuple[str, KernelGenome, Tuple[Tuple[str, str], ...], Optional[str], str]] = []
+    def _safe_exec_sig(g: KernelGenome, env_ov: Tuple[Tuple[str, str], ...]) -> str:
+        try:
+            return executable_signature(g, profile, env_overrides=env_ov, include_dir=include_dir)
+        except Exception:
+            sig_payload = canonical_json_dumps(
+                {"genome": g.canonical_dict(), "env": [list(pair) for pair in sorted(env_ov)]}
+            )
+            return hashlib.sha256(sig_payload.encode("utf-8")).hexdigest()[:24]
+
+    raw_pool: List[Tuple[str, KernelGenome, Tuple[Tuple[str, str], ...], Optional[str], str, str]] = []
 
     if generation == 0:
         # Axis 1: Structured net-new GLSL/tile candidates distinct from baseline_genome
@@ -1753,7 +1957,16 @@ def generate_flywheel_candidates(
                 if ok_env:
                     raw_pool.append(("dispatch_env", base_g, env_pair, base_g.genome_id(), env_desc))
 
-    # Iterative evolution from elites + baseline via mutate & crossover
+    # Normalize any 5-tuple structured seeds to 6-tuple with operator_category="seed"
+    norm_pool: List[Tuple[str, KernelGenome, Tuple[Tuple[str, str], ...], Optional[str], str, str]] = []
+    for item in raw_pool:
+        if len(item) == 5:  # type: ignore[arg-type]
+            norm_pool.append((item[0], item[1], item[2], item[3], item[4], "seed"))  # type: ignore[index]
+        else:
+            norm_pool.append(item)
+    raw_pool = norm_pool
+
+    # Iterative evolution from elites + baseline via UCB1 operator bandit mutate & crossover (3x over-generation)
     parents: List[FlywheelCandidate] = list(elites) or [
         FlywheelCandidate(
             candidate_id=f"base_{base_g.genome_id()}",
@@ -1763,10 +1976,12 @@ def generate_flywheel_candidates(
             generation=0,
             parent_id=None,
             rationale="Baseline anchor",
+            operator_category="seed",
         )
     ]
 
-    for idx in range(budget * 4):
+    allowed_ops = _allowed_operators_for_op(op)
+    for idx in range(budget * 6):
         p = parents[idx % len(parents)]
         if len(parents) >= 2 and idx % 3 == 2:
             p2 = parents[(idx + 1) % len(parents)]
@@ -1777,24 +1992,35 @@ def generate_flywheel_candidates(
                 p.env_overrides,
                 p.candidate_id,
                 f"Crossover({p.candidate_id}, {p2.candidate_id})",
+                "pipeline",
             ))
         else:
-            g_mut = mutate(p.genome, rng, profile, n_cols=n)
+            sel_op = (
+                operator_bandit.select(rng, allowed=allowed_ops)
+                if operator_bandit is not None
+                else rng.choice(allowed_ops)
+            )
+            g_mut, actual_op = mutate_with_operator(p.genome, rng, profile, n_cols=n, operator=sel_op)
             raw_pool.append((
                 "glsl_variant",
                 g_mut,
                 p.env_overrides,
                 p.candidate_id,
-                f"Mutate({p.candidate_id})",
+                f"Mutate[{actual_op}]({p.candidate_id})",
+                actual_op,
             ))
 
     base_sig = hashlib.sha256(
         canonical_json_dumps({"genome": base_g.canonical_dict(), "env": []}).encode("utf-8")
     ).hexdigest()[:16]
+    base_exec_sig = _safe_exec_sig(base_g, ())
 
-    out: List[FlywheelCandidate] = []
-    for axis, g, env_ov, parent_id, rationale in raw_pool:
-        if len(out) >= budget:
+    # Deduplicate by BOTH canonical genome signature and executable_signature (neutral mutations cost 0 HW evals!)
+    pool_cap = budget * 3
+    scored_pool: List[Tuple[int, float, int, str, str, FlywheelCandidate]] = []
+    local_exec_seen: set[str] = set()
+    for order_idx, (axis, g, env_ov, parent_id, rationale, op_cat) in enumerate(raw_pool):
+        if len(scored_pool) >= pool_cap:
             break
         if is_falsified_on_device(g, profile) is not None:
             continue
@@ -1810,19 +2036,61 @@ def generate_flywheel_candidates(
             continue
         if sig in seen_signatures:
             continue
-        seen_signatures.add(sig)
+        esig = _safe_exec_sig(g, tuple(sorted(env_ov)))
+        if esig == base_exec_sig and not env_ov:
+            if neutral_dedup_counter is not None:
+                neutral_dedup_counter[0] += 1
+            continue
+        if esig in exec_seen or esig in local_exec_seen:
+            if neutral_dedup_counter is not None:
+                neutral_dedup_counter[0] += 1
+            continue
+        local_exec_seen.add(esig)
+
+        # Prefilter + UCB surrogate acquisition score when surrogate is fitted (or static score otherwise)
+        is_gen0_seed = 1 if (generation == 0 and op_cat == "seed") else 0
+        acq_score = 0.0
+        if surrogate is not None and surrogate.is_fitted:
+            try:
+                feats = SpirvStaticFeatureExtractor.extract_vector(spv_bytes=None, genome=g)
+                pred = surrogate.predict(feats)
+                if pred is not None and math.isfinite(pred):
+                    ucb_bonus = (
+                        0.5 * math.sqrt(max(0.0, surrogate.cv_mse) / max(1.0, float(surrogate.observation_count)))
+                        if surrogate.cv_mse is not None
+                        else 0.0
+                    )
+                    acq_score = pred + ucb_bonus
+            except ValueError:
+                acq_score = 0.0
+        elif surrogate is not None:
+            pf = static_prefilter(g, profile, m=m, n=n, k=k, compile_spirv=False, require_zero_spills=False)
+            acq_score = pf.static_score if pf.passed else -1e9
+
         cid = f"fw_g{generation}_{axis[:3]}_{sig[:10]}"
-        out.append(
-            FlywheelCandidate(
-                candidate_id=cid,
-                axis=axis,
-                genome=g,
-                env_overrides=tuple(sorted(env_ov)),
-                generation=generation,
-                parent_id=parent_id,
-                rationale=rationale,
-            )
+        cand_obj = FlywheelCandidate(
+            candidate_id=cid,
+            axis=axis,
+            genome=g,
+            env_overrides=tuple(sorted(env_ov)),
+            generation=generation,
+            parent_id=parent_id,
+            rationale=rationale,
+            operator_category=op_cat,
         )
+        scored_pool.append((is_gen0_seed, acq_score, -order_idx, sig, esig, cand_obj))
+
+    if surrogate is not None and surrogate.is_fitted:
+        scored_pool.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    else:
+        # Preserve structured gen0 seeds first, then static/generation order
+        scored_pool.sort(key=lambda item: (item[0], item[2]), reverse=True)
+
+    out: List[FlywheelCandidate] = []
+    for _, _, _, sig, esig, cand_obj in scored_pool[:budget]:
+        seen_signatures.add(sig)
+        exec_seen.add(esig)
+        out.append(cand_obj)
     return out
 
 
@@ -1834,6 +2102,7 @@ class RemoteRandomControlResult:
     evals_used: int
     budget: int
     speedup_pct: float
+    best_genome: Optional[KernelGenome] = None
 
 
 def _eval_candidate_remote_abba(
@@ -1969,6 +2238,7 @@ def _run_remote_random_control(
     rc_budget = int(config.max_generations * config.candidates_per_generation)
     valid_evals = 0
     best_speedup = 0.0
+    best_random_genome: KernelGenome = base_genome
     b_parity_failures = 0
     seen_random: List[KernelGenome] = []
     max_attempts = max(rc_budget * 25, 250)
@@ -2034,7 +2304,9 @@ def _run_remote_random_control(
                 return None
             continue
         valid_evals += 1
-        best_speedup = max(best_speedup, float(res.speedup_pct))
+        if float(res.speedup_pct) > best_speedup:
+            best_speedup = float(res.speedup_pct)
+            best_random_genome = rg
 
     # Fail closed unless all rc_budget slots were filled by genuine valid random trials (no silent A/A backfill).
     if valid_evals != rc_budget:
@@ -2046,6 +2318,7 @@ def _run_remote_random_control(
         evals_used=valid_evals,
         budget=rc_budget,
         speedup_pct=best_speedup,
+        best_genome=best_random_genome,
     )
 
 
@@ -2144,6 +2417,8 @@ def run_flywheel_generation(
     out_dir: Optional[Path] = None,
     forwarded_env_keys: Optional[AbstractSet[str]] = None,
     remote_random_control: Any = _UNSET_REMOTE_RC,
+    surrogate: Optional[OnlineRidgeSurrogate] = None,
+    operator_bandit: Optional[UCB1OperatorBandit] = None,
 ) -> Tuple[GenerationReport, Optional[CandidateOutcome], float, float]:
     """Execute one complete compile -> prove -> eval -> admit generation."""
     outcomes: List[CandidateOutcome] = []
@@ -2180,6 +2455,8 @@ def run_flywheel_generation(
         )
         if not fg.passed:
             formal_rejected += 1
+            if operator_bandit is not None:
+                operator_bandit.update(cand.operator_category, 0.0, won=False)
             db._step += 1
             db.rejected_log.append(
                 GateDecision(
@@ -2274,16 +2551,47 @@ def run_flywheel_generation(
             reasons.append("missing_ci95_bounds")
         elif meas.ci95_low_pct > meas.ci95_high_pct:
             reasons.append("invalid_ci95_bounds")
+        elif meas.ci95_low_pct <= config.aa_noise_floor_pct:
+            reasons.append(
+                f"ci95_below_aa_noise_floor:{meas.ci95_low_pct:.2f}%<={config.aa_noise_floor_pct:.2f}%"
+            )
         if not meas.random_control_completed:
             reasons.append("random_control_not_completed")
 
         spd = meas.speedup_pct()
-        if spd < config.min_speedup_pct:
+        if config.min_speedup_pct > 0.0 and spd < config.min_speedup_pct:
             reasons.append(f"speedup_below_threshold:{spd:.2f}%<{config.min_speedup_pct:.2f}%")
         if spd <= meas.random_control_speedup_pct:
             reasons.append(
                 f"did_not_beat_random_control:{spd:.2f}%<={meas.random_control_speedup_pct:.2f}%"
             )
+
+        # Feed valid measured runtime observations into the online 5-fold CV Ridge surrogate
+        if (
+            surrogate is not None
+            and meas.ok
+            and meas.a_parity_ok
+            and meas.b_parity_ok
+            and meas.ab_parity_ok
+            and meas.candidate_us > 0.0
+        ):
+            eff_gf_obs = meas.gflops if meas.gflops > 0.0 else (diagnosis.flops / (meas.candidate_us * 1e3))
+            if math.isfinite(eff_gf_obs) and eff_gf_obs > 0.0:
+                spv_b_obs: Optional[bytes] = None
+                if fg.emitted is not None and fg.emitted.spv_path.is_file():
+                    try:
+                        spv_b_obs = fg.emitted.spv_path.read_bytes()
+                    except OSError:
+                        spv_b_obs = None
+                try:
+                    feats_obs = SpirvStaticFeatureExtractor.extract_vector(
+                        spv_bytes=spv_b_obs if spv_b_obs is not None else None,
+                        genome=cand.genome,
+                    )
+                    surrogate.add_observation(feats_obs, float(eff_gf_obs))
+                    surrogate.fit()
+                except ValueError:
+                    pass
 
         spills_val = (
             meas.spills
@@ -2328,6 +2636,7 @@ def run_flywheel_generation(
                 "speedup_pct": spd,
                 "eval_kind": eval_kind,
                 "eval_source": meas.eval_source,
+                "genome": cand.genome.to_dict(),
             },
         )
         for r in verdict.reasons:
@@ -2382,8 +2691,14 @@ def run_flywheel_generation(
                     rnd_abba_rcpt["ok"] = meas.random_control_ok
                 if meas.random_control_parity_ok is not None:
                     rnd_abba_rcpt["parity_ok"] = meas.random_control_parity_ok
+                rnd_best_g = (
+                    replace(eff_remote_rc.best_genome, device_profile=arch_dev)
+                    if (eff_remote_rc is not None and eff_remote_rc.best_genome is not None)
+                    else arch_base
+                )
                 rnd_rcpt: Dict[str, Any] = {
                     "completed": bool(meas.random_control_completed),
+                    "best_genome": rnd_best_g.to_dict(),
                     "abba_vs_baseline": rnd_abba_rcpt,
                 }
                 if meas.random_control_evals is not None:
@@ -2393,6 +2708,13 @@ def run_flywheel_generation(
                 rcpt_payload: Dict[str, Any] = {
                     "regime": rkey,
                     "device": arch_dev,
+                    "device_identity": {
+                        "profile_name": profile.name,
+                        "canonical_export_key": arch_dev,
+                        "vendor": profile.vendor,
+                        "arch": profile.arch,
+                        "driver_backend": profile.driver_backend,
+                    },
                     "quant": config.quant_type,
                     "op": config.op,
                     "eval_kind": eval_kind,
@@ -2414,6 +2736,8 @@ def run_flywheel_generation(
                 if meas.random_control_budget is not None:
                     rcpt_payload["budget"] = meas.random_control_budget
                 archive.abba_receipts[rkey] = rcpt_payload
+            if operator_bandit is not None:
+                operator_bandit.update(cand.operator_category, max(0.01, spd), won=True)
             out_item = CandidateOutcome(
                 candidate=cand,
                 formal_gate=fg,
@@ -2428,6 +2752,8 @@ def run_flywheel_generation(
                 best_speedup = spd
                 best_sol = max(best_sol, sol_r)
         else:
+            if operator_bandit is not None:
+                operator_bandit.update(cand.operator_category, 0.0, won=False)
             db._step += 1
             rej_reasons = tuple(reasons) or ("admission_rejected",)
             db.rejected_log.append(
@@ -2478,6 +2804,7 @@ def run_flywheel_loop(
     e2e_kill_gate_entries: Optional[Sequence[Dict[str, Any]]] = None,
     e2e_kill_gate_evaluator: Optional[Callable[[ConstrainedMapElitesArchive], Sequence[Dict[str, Any]]]] = None,
     forwarded_env_keys: Optional[AbstractSet[str]] = None,
+    initial_db: Optional[BootstrapIslandEvolutionDB] = None,
 ) -> FlywheelResult:
     """Execute full closed-loop bootstrap -> diagnose -> generate -> compile+prove -> eval -> admit -> export."""
     raw_sealed, gpu_prof, _, _ = bootstrap_target_profile(
@@ -2485,7 +2812,7 @@ def run_flywheel_loop(
         probe_json=config.probe_json,
         reference_probe_name=config.reference_probe_name,
     )
-    db = build_bootstrap_evolution_db(raw_sealed, seed=config.seed)
+    db = initial_db if initial_db is not None else build_bootstrap_evolution_db(raw_sealed, seed=config.seed)
     archive = ConstrainedMapElitesArchive()
 
     diagnosis = diagnose_ceiling_gap(
@@ -2497,10 +2824,30 @@ def run_flywheel_loop(
         config.k,
         config.baseline_us,
         target_sol_ratio=config.target_sol_ratio,
+        floor_sol_ratio=config.floor_sol_ratio,
         measured_stream_bw_gbs=config.measured_stream_bw_gbs,
         native_roof_bw_gbs=config.native_roof_bw_gbs,
         measured_peak_tflops=config.measured_peak_tflops,
     )
+
+    if diagnosis.roof_verdict == "anomaly_over_100":
+        return FlywheelResult(
+            stopped_reason="roof_calibration_anomaly_over_100",
+            diagnosis=diagnosis,
+            generations=(),
+            best_outcome=None,
+            best_sol_ratio=diagnosis.sol_score.sol_ratio,
+            best_speedup_pct=0.0,
+            exported_patch_path=None,
+            exported_patch_sha256=None,
+            git_apply_check_ok=None,
+            e2e_kill_gate_updated=0,
+            sealed_profile_sha256=str(raw_sealed["profile_sha256"]),
+            db_admitted_count=len(db.retained_candidates()),
+            db_rejected_count=len(db.rejected_log),
+            db=db,
+            archive=archive,
+        )
 
     if diagnosis.ceiling_reached:
         return FlywheelResult(
@@ -2521,14 +2868,30 @@ def run_flywheel_loop(
             archive=archive,
         )
 
-    eff_gpu_prof = (
-        replace(gpu_prof, peak_fp16_tflops=config.measured_peak_tflops)
-        if config.measured_peak_tflops is not None
-        else gpu_prof
+    eff_gpu_prof = replace(
+        gpu_prof,
+        peak_bw_gbs=(
+            config.measured_stream_bw_gbs
+            if config.measured_stream_bw_gbs is not None
+            else gpu_prof.peak_bw_gbs
+        ),
+        peak_fp16_tflops=(
+            config.measured_peak_tflops
+            if config.measured_peak_tflops is not None
+            else gpu_prof.peak_fp16_tflops
+        ),
     )
     base_genome = baseline_genome(eff_gpu_prof, config.op, config.quant_type, config.m, config.n, config.k)
     elites: List[FlywheelCandidate] = []
     seen_signatures: set[str] = set()
+    seen_exec_signatures: set[str] = set()
+    neutral_dedup_counter: List[int] = [0]
+    surrogate = OnlineRidgeSurrogate(min_observations=5, n_folds=5, seed=config.seed)
+    op_bandit = UCB1OperatorBandit(operators=_allowed_operators_for_op(config.op))
+    island_migrations: List[Dict[str, Any]] = []
+    island_resets_used = 0
+    donor_migrations_consumed = 0
+    pending_donor_candidates: List[FlywheelCandidate] = []
     generations: List[GenerationReport] = []
     global_best: Optional[CandidateOutcome] = None
     global_best_speedup = 0.0
@@ -2563,7 +2926,30 @@ def run_flywheel_loop(
                 budget=config.candidates_per_generation,
                 seed=config.seed,
                 forwarded_env_keys=forwarded_env_keys,
+                surrogate=surrogate,
+                operator_bandit=op_bandit,
+                include_dir=config.include_dir,
+                seen_exec_signatures=seen_exec_signatures,
+                neutral_dedup_counter=neutral_dedup_counter,
             )
+            if pending_donor_candidates:
+                merged: List[FlywheelCandidate] = []
+                merged_sigs: set[str] = set()
+                for dc in pending_donor_candidates:
+                    dsig = f"{dc.axis}|{dc.genome.genome_id()}|{dc.env_overrides}"
+                    if dsig not in merged_sigs:
+                        merged.append(dc)
+                        merged_sigs.add(dsig)
+                        seen_signatures.add(dsig)
+                for gc in cands:
+                    if len(merged) >= config.candidates_per_generation:
+                        break
+                    gsig = f"{gc.axis}|{gc.genome.genome_id()}|{gc.env_overrides}"
+                    if gsig not in merged_sigs:
+                        merged.append(gc)
+                        merged_sigs.add(gsig)
+                cands = merged[: config.candidates_per_generation]
+                pending_donor_candidates = []
             if not cands:
                 stopped_reason = "no_feasible_candidates"
                 break
@@ -2583,6 +2969,8 @@ def run_flywheel_loop(
                 out_dir=eff_out_dir,
                 forwarded_env_keys=forwarded_env_keys,
                 remote_random_control=remote_rc,
+                surrogate=surrogate,
+                operator_bandit=op_bandit,
             )
             improved = (gen_best is not None and gen_spd > global_best_speedup)
             if improved and gen_best is not None:
@@ -2598,10 +2986,97 @@ def run_flywheel_loop(
             rep = replace(rep, stagnation_streak=stagnation_streak)
             generations.append(rep)
 
+            if global_best_sol > 1.005:
+                stopped_reason = "roof_calibration_anomaly_over_100"
+                break
             if global_best_sol >= config.target_sol_ratio:
                 stopped_reason = "ceiling_reached"
                 break
             if stagnation_streak >= config.stagnation_limit:
+                # Wire BootstrapIslandEvolutionDB stagnation reset + donor migration before giving up!
+                can_migrate = (
+                    island_resets_used < config.max_island_resets
+                    and bool(db.islands.get(eff_gpu_prof.name))
+                )
+                if can_migrate:
+                    reset_evt = dict(db.reset_island(eff_gpu_prof.name, reason="stagnation_migration"))
+                    island_resets_used += 1
+                    stagnation_streak = 0
+                    mig_rng = random.Random(config.seed + 104729 * island_resets_used + gen)
+                    fresh_anchors: List[FlywheelCandidate] = elites[:1]
+                    consumed_donor_ids: List[str] = []
+
+                    # Consume db.island_donor_inspirations populated by reset_island()
+                    donors = list(db.island_donor_inspirations.get(eff_gpu_prof.name, []))
+                    for d_idx, donor in enumerate(donors):
+                        hydrated: Optional[KernelGenome] = None
+                        for container in (donor.diagnostics, donor.lineage):
+                            raw_g = container.get("genome") if isinstance(container, Mapping) else None
+                            if isinstance(raw_g, Mapping):
+                                try:
+                                    cand_g = KernelGenome.from_dict(dict(raw_g))
+                                    cand_g = replace(
+                                        cand_g,
+                                        device_profile=eff_gpu_prof.name,
+                                        op=config.op,
+                                        quant_type=config.quant_type,
+                                        origin=f"donor_{donor.candidate_id}",
+                                    )
+                                    if is_falsified_on_device(cand_g, eff_gpu_prof) is None:
+                                        hydrated = cand_g
+                                        break
+                                except (KeyError, TypeError, ValueError):
+                                    hydrated = None
+                        if hydrated is None:
+                            # Foreign-island donor without compatible GPU KernelGenome: derive donor-seeded mutation
+                            anchor_g = elites[0].genome if elites else base_genome
+                            d_seed = int(hashlib.sha256(f"{donor.candidate_id}:{donor.island}:{gen}".encode("utf-8")).hexdigest()[:8], 16)
+                            d_rng = random.Random(d_seed)
+                            mut_g, _ = mutate_with_operator(
+                                anchor_g, d_rng, eff_gpu_prof, n_cols=config.n, category=None
+                            )
+                            if mut_g.genome_id() == anchor_g.genome_id():
+                                mut_g = sample_random_genome(
+                                    d_rng, eff_gpu_prof, config.op, config.quant_type, m=config.m, n=config.n, k=config.k
+                                )
+                            if is_falsified_on_device(mut_g, eff_gpu_prof) is None:
+                                hydrated = replace(mut_g, origin=f"donor_{donor.candidate_id}")
+                        if hydrated is not None:
+                            donor_cand = FlywheelCandidate(
+                                candidate_id=f"donor_r{island_resets_used}_{d_idx}_{hydrated.genome_id()[:8]}",
+                                axis="glsl_variant",
+                                genome=hydrated,
+                                generation=gen + 1,
+                                parent_id=donor.candidate_id,
+                                rationale=f"Island donor migration from {donor.island}:{donor.candidate_id}",
+                                operator_category="tile",
+                            )
+                            fresh_anchors.append(donor_cand)
+                            pending_donor_candidates.append(donor_cand)
+                            consumed_donor_ids.append(donor.candidate_id)
+                            donor_migrations_consumed += 1
+
+                    # Fill remaining anchor slots with fresh exploration anchors to escape local optimum
+                    for m_idx in range(max(0, 4 - len(fresh_anchors))):
+                        rg = sample_random_genome(
+                            mig_rng, eff_gpu_prof, config.op, config.quant_type, m=config.m, n=config.n, k=config.k
+                        )
+                        if is_falsified_on_device(rg, eff_gpu_prof) is None:
+                            fresh_anchors.append(
+                                FlywheelCandidate(
+                                    candidate_id=f"mig_r{island_resets_used}_{m_idx}_{rg.genome_id()[:8]}",
+                                    axis="glsl_variant",
+                                    genome=rg,
+                                    generation=gen + 1,
+                                    parent_id=elites[0].candidate_id if elites else None,
+                                    rationale="Island stagnation reset + exploration anchor",
+                                    operator_category="tile",
+                                )
+                            )
+                    reset_evt["consumed_donor_ids"] = consumed_donor_ids
+                    island_migrations.append(reset_evt)
+                    elites = fresh_anchors[:4]
+                    continue
                 stopped_reason = "stagnation_early_abort"
                 break
 
@@ -2643,6 +3118,12 @@ def run_flywheel_loop(
         db_rejected_count=len(db.rejected_log),
         db=db,
         archive=archive,
+        island_migrations=tuple(island_migrations),
+        donor_migrations_consumed=donor_migrations_consumed,
+        operator_bandit_stats=op_bandit.to_dict(),
+        surrogate_observations=surrogate.observation_count,
+        surrogate_fitted=surrogate.is_fitted,
+        neutral_dedup_skipped=neutral_dedup_counter[0],
     )
 
 
@@ -2700,11 +3181,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--native-roof-bw", type=float, default=None)
     ap.add_argument("--measured-peak-tflops", type=float, default=None)
     ap.add_argument("--allow-missing-pipeline-stats", action="store_true")
-    ap.add_argument("--generations", type=int, default=2)
-    ap.add_argument("--candidates", type=int, default=4)
-    ap.add_argument("--stagnation-limit", type=int, default=2)
-    ap.add_argument("--target-sol", type=float, default=0.90)
-    ap.add_argument("--min-speedup", type=float, default=5.0)
+    ap.add_argument("--generations", type=int, default=12)
+    ap.add_argument("--candidates", type=int, default=8)
+    ap.add_argument("--stagnation-limit", type=int, default=4)
+    ap.add_argument("--floor-sol", type=float, default=0.990)
+    ap.add_argument("--target-sol", type=float, default=0.999)
+    ap.add_argument("--min-speedup", type=float, default=0.0)
+    ap.add_argument("--aa-noise-floor", type=float, default=0.0)
     ap.add_argument("--export-patch", type=Path, default=None)
     ap.add_argument("--eval-host", type=str, default=None)
     ap.add_argument("--gpu-index", type=int, default=1)
@@ -2779,8 +3262,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_generations=args.generations,
         candidates_per_generation=args.candidates,
         stagnation_limit=args.stagnation_limit,
+        floor_sol_ratio=args.floor_sol,
         target_sol_ratio=args.target_sol,
         min_speedup_pct=args.min_speedup,
+        aa_noise_floor_pct=args.aa_noise_floor,
         export_patch_path=args.export_patch,
         measured_stream_bw_gbs=args.measured_stream_bw,
         native_roof_bw_gbs=args.native_roof_bw,

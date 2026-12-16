@@ -98,17 +98,17 @@ class TestBaremetalCpuEval(unittest.TestCase):
             self.assertNotIn("ev_dot8_", hsrc)
 
     def test_candidate_pool_includes_simd_width_space(self) -> None:
-        # P2-15: AVX2 has 4 * 3 * 4 * 2 = 96 total genomes (95 non-baseline)
+        # AVX2 has 4 * 3 * 4 * 2 * 3 = 288 total genomes (287 non-baseline) with accum_chains
         pool60 = bce.generate_candidate_pool("q4_0", isa="avx2", budget=60, seed=42)
         self.assertEqual(len(pool60), 60)
         self.assertEqual(len({g.genome_id() for g in pool60}), 60)
         self.assertEqual({g.simd_width for g in pool60}, {128, 256})
 
-        pool_all = bce.generate_candidate_pool("q4_0", isa="avx2", budget=120, seed=42)
-        self.assertEqual(len(pool_all), 95)
+        pool_all = bce.generate_candidate_pool("q4_0", isa="avx2", budget=300, seed=42)
+        self.assertEqual(len(pool_all), 287)
 
-        pool_scalar = bce.generate_candidate_pool("q4_0", isa="scalar", budget=80, seed=42)
-        self.assertEqual(len(pool_scalar), 47)
+        pool_scalar = bce.generate_candidate_pool("q4_0", isa="scalar", budget=200, seed=42)
+        self.assertEqual(len(pool_scalar), 143)
 
     def test_live_parity_abba_and_aa_noise_floor(self) -> None:
         compilers = [c for c in ("clang", "gcc") if shutil.which(c)]

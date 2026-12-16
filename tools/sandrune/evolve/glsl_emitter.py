@@ -8,13 +8,15 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .device_profiles import DeviceProfile, resolve_device_profile
+from .gf2_layout import swizzle_is_active
 from .kernel_space import KernelGenome
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -311,6 +313,7 @@ class EmittedShader:
     validation_msg: str
     stats: Optional[SpirvStaticStats]
     spv_sha256: str = ""
+    spec_constant_map: Tuple[Tuple[int, int], ...] = ()
 
 
 def is_valid_spirv_bytes(raw: bytes) -> bool:
@@ -318,6 +321,606 @@ def is_valid_spirv_bytes(raw: bytes) -> bool:
     if len(raw) < 20 or (len(raw) % 4) != 0:
         return False
     return int.from_bytes(raw[:4], "little") == 0x07230203
+
+
+def validate_matmul_spirv_semantics(
+    spv_bytes: bytes,
+    *,
+    op: Optional[str] = None,
+) -> Tuple[bool, Tuple[str, ...]]:
+    """Fail-closed binary SPIR-V verifier: compute entry, set=0 SSBO bindings, SSA taint, no constant output stores, and dominating Workgroup barriers."""
+    if not is_valid_spirv_bytes(spv_bytes):
+        return False, ("spv_invalid_header",)
+
+    word_count = len(spv_bytes) // 4
+    words = struct.unpack(f"<{word_count}I", spv_bytes)
+
+    OP_EXT_INST_IMPORT = 11
+    OP_EXT_INST = 12
+    OP_ENTRY_POINT = 15
+    OP_TYPE_INT = 21
+    OP_TYPE_POINTER = 32
+    OP_CONSTANT_TRUE = 41
+    OP_CONSTANT_FALSE = 42
+    OP_CONSTANT = 43
+    OP_CONSTANT_COMPOSITE = 44
+    OP_CONSTANT_NULL = 46
+    OP_SPEC_CONSTANT_TRUE = 48
+    OP_SPEC_CONSTANT_FALSE = 49
+    OP_SPEC_CONSTANT = 50
+    OP_SPEC_CONSTANT_COMPOSITE = 51
+    OP_SPEC_CONSTANT_OP = 52
+    OP_FUNCTION = 54
+    OP_FUNCTION_PARAMETER = 55
+    OP_FUNCTION_END = 56
+    OP_FUNCTION_CALL = 57
+    OP_VARIABLE = 59
+    OP_LOAD = 61
+    OP_STORE = 62
+    OP_ACCESS_CHAIN = 65
+    OP_IN_BOUNDS_ACCESS_CHAIN = 66
+    OP_PTR_ACCESS_CHAIN = 67
+    OP_DECORATE = 71
+    OP_VECTOR_EXTRACT_DYNAMIC = 77
+    OP_VECTOR_INSERT_DYNAMIC = 78
+    OP_VECTOR_SHUFFLE = 79
+    OP_COMPOSITE_CONSTRUCT = 80
+    OP_COMPOSITE_EXTRACT = 81
+    OP_COMPOSITE_INSERT = 82
+    OP_COPY_OBJECT = 83
+    OP_SELECT = 169
+    OP_BITCOUNT = 205
+    OP_CONTROL_BARRIER = 224
+    OP_PHI = 245
+    OP_LABEL = 248
+    OP_BRANCH = 249
+    OP_BRANCH_CONDITIONAL = 250
+    OP_SWITCH = 251
+    OP_RETURN_VALUE = 254
+    OP_SDOT = 4450
+    OP_UDOT = 4451
+    OP_SUDOT = 4452
+    OP_SDOT_ACC_SAT = 4453
+    OP_UDOT_ACC_SAT = 4454
+    OP_SUDOT_ACC_SAT = 4455
+    OP_COOPMAT_LOAD_KHR = 4457
+    OP_COOPMAT_STORE_KHR = 4458
+    OP_COOPMAT_MULADD_KHR = 4459
+    OP_COOPMAT_LOAD_NV = 5357
+    OP_COOPMAT_STORE_NV = 5358
+    OP_COOPMAT_MULADD_NV = 5360
+
+    DEC_BLOCK = 2
+    DEC_BUFFER_BLOCK = 3
+    DEC_BINDING = 33
+    DEC_DESCRIPTOR_SET = 34
+    SC_UNIFORM = 2
+    SC_WORKGROUP = 4
+    SC_PRIVATE = 6
+    SC_FUNCTION = 7
+    SC_STORAGE_BUFFER = 12
+    SCOPE_WORKGROUP = 2
+    EXEC_MODEL_GLCOMPUTE = 5
+    GLSL_STD_450_FMA = 50
+
+    CONSTANT_DEF_OPS = frozenset({
+        OP_CONSTANT_TRUE,
+        OP_CONSTANT_FALSE,
+        OP_CONSTANT,
+        OP_CONSTANT_COMPOSITE,
+        OP_CONSTANT_NULL,
+        OP_SPEC_CONSTANT_TRUE,
+        OP_SPEC_CONSTANT_FALSE,
+        OP_SPEC_CONSTANT,
+        OP_SPEC_CONSTANT_COMPOSITE,
+        OP_SPEC_CONSTANT_OP,
+    })
+
+    # Trivial constant-only wrapper ops that preserve constantness when all operands are constant
+    CONST_WRAPPER_OPS = frozenset({
+        OP_COPY_OBJECT,
+        OP_COMPOSITE_CONSTRUCT,
+        109, 110, 111, 112, 113, 114, 115, 116,  # Convert / QuantizeToF16
+        124,  # OpBitcast
+    })
+
+    # Multiply / FMA / dot / coopmat / popcount compute ops that seed computed_from_inputs
+    COMPUTE_SEED_OPS = frozenset({
+        132,  # OpIMul
+        133,  # OpFMul
+        142,  # OpVectorTimesScalar
+        143,  # OpMatrixTimesScalar
+        144,  # OpVectorTimesMatrix
+        145,  # OpMatrixTimesVector
+        146,  # OpMatrixTimesMatrix
+        148,  # OpDot
+        OP_BITCOUNT,
+        OP_SDOT,
+        OP_UDOT,
+        OP_SUDOT,
+        OP_SDOT_ACC_SAT,
+        OP_UDOT_ACC_SAT,
+        OP_SUDOT_ACC_SAT,
+        OP_COOPMAT_MULADD_KHR,
+        OP_COOPMAT_MULADD_NV,
+    })
+
+    # Standard value-propagating ops (ops[2:] are all value operands)
+    PROPAGATE_ALL_OPS = frozenset({
+        OP_VECTOR_EXTRACT_DYNAMIC,
+        OP_VECTOR_INSERT_DYNAMIC,
+        OP_COMPOSITE_CONSTRUCT,
+        OP_COPY_OBJECT,
+        109, 110, 111, 112, 113, 114, 115, 116,  # Convert / QuantizeToF16
+        124,  # OpBitcast
+        126, 127, 128, 129, 130, 131, 134, 135, 136,  # Negate / Add / Sub / Div
+        194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204,  # Shifts / Bitwise / BitField
+        337, 338, 345, 346, 347, 348, 349, 350, 351, 352, 364, 365,  # Subgroup ops
+    })
+
+    has_compute_entry = False
+    entry_fn_id: Optional[int] = None
+    glsl_std_ids: set[int] = set()
+    int_type_ids: set[int] = set()
+    int_const_val: Dict[int, int] = {}
+    const_ids: set[int] = set()
+    ptr_storage_class: Dict[int, int] = {}
+    ptr_pointee_type: Dict[int, int] = {}
+    struct_block_types: set[int] = set()
+    var_storage_class: Dict[int, int] = {}
+    var_type_id: Dict[int, int] = {}
+    var_binding: Dict[int, int] = {}
+    var_descriptor_set: Dict[int, int] = {}
+
+    fn_params: Dict[int, List[int]] = {}
+    fn_returns: Dict[int, List[int]] = {}
+    fn_insns: Dict[int, List[Tuple[int, Tuple[int, ...]]]] = {}
+    has_workgroup_var = False
+    has_barrier = False
+    has_workgroup_scope_barrier = False
+
+    idx = 5
+    insns: List[Tuple[int, Tuple[int, ...]]] = []
+    while idx < word_count:
+        w0 = words[idx]
+        opcode = w0 & 0xFFFF
+        wc = w0 >> 16
+        if wc < 1 or idx + wc > word_count:
+            return False, ("spv_malformed_instruction",)
+        ops = words[idx + 1 : idx + wc]
+        insns.append((opcode, ops))
+        idx += wc
+
+    # Pass 1: declarations, decorations, types, constants, variables, and function bodies
+    cur_fn: Optional[int] = None
+    for opcode, ops in insns:
+        if opcode == OP_ENTRY_POINT and len(ops) >= 2 and ops[0] == EXEC_MODEL_GLCOMPUTE:
+            has_compute_entry = True
+            if entry_fn_id is None:
+                entry_fn_id = ops[1]
+        elif opcode == OP_EXT_INST_IMPORT and len(ops) >= 2:
+            raw_name = struct.pack(f"<{len(ops) - 1}I", *ops[1:])
+            name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+            if name == "GLSL.std.450":
+                glsl_std_ids.add(ops[0])
+        elif opcode == OP_DECORATE and len(ops) >= 2:
+            target, dec = ops[0], ops[1]
+            if dec == DEC_BINDING and len(ops) >= 3:
+                var_binding[target] = ops[2]
+            elif dec == DEC_DESCRIPTOR_SET and len(ops) >= 3:
+                var_descriptor_set[target] = ops[2]
+            elif dec in (DEC_BLOCK, DEC_BUFFER_BLOCK):
+                struct_block_types.add(target)
+        elif opcode == OP_TYPE_INT and len(ops) >= 2:
+            int_type_ids.add(ops[0])
+        elif opcode == OP_TYPE_POINTER and len(ops) >= 3:
+            ptr_storage_class[ops[0]] = ops[1]
+            ptr_pointee_type[ops[0]] = ops[2]
+        elif opcode in CONSTANT_DEF_OPS and len(ops) >= 2:
+            res_ty, res_id = ops[0], ops[1]
+            const_ids.add(res_id)
+            if opcode in (OP_CONSTANT, OP_SPEC_CONSTANT) and res_ty in int_type_ids and len(ops) >= 3:
+                int_const_val[res_id] = ops[2]
+        elif opcode == OP_VARIABLE and len(ops) >= 3:
+            res_ty, res_id, sc = ops[0], ops[1], ops[2]
+            var_storage_class[res_id] = sc
+            var_type_id[res_id] = res_ty
+            if sc == SC_WORKGROUP:
+                has_workgroup_var = True
+        elif opcode == OP_FUNCTION and len(ops) >= 2:
+            cur_fn = ops[1]
+            fn_params[cur_fn] = []
+            fn_returns[cur_fn] = []
+            fn_insns[cur_fn] = []
+        elif opcode == OP_FUNCTION_END:
+            cur_fn = None
+        elif cur_fn is not None:
+            fn_insns[cur_fn].append((opcode, ops))
+            if opcode == OP_FUNCTION_PARAMETER and len(ops) >= 2:
+                fn_params[cur_fn].append(ops[1])
+            elif opcode == OP_RETURN_VALUE and len(ops) >= 1:
+                fn_returns[cur_fn].append(ops[0])
+            elif opcode == OP_CONTROL_BARRIER:
+                has_barrier = True
+                if len(ops) >= 1 and int_const_val.get(ops[0]) == SCOPE_WORKGROUP:
+                    has_workgroup_scope_barrier = True
+
+    storage_vars: set[int] = set()
+    set0_storage_vars: set[int] = set()
+    workgroup_vars: set[int] = set()
+    mem_vars: set[int] = set()  # Workgroup / Function / Private memory slots
+    bound_storage_bindings: set[int] = set()
+    ptr_root_var: Dict[int, int] = {}
+
+    for vid, sc in var_storage_class.items():
+        is_ssbo = sc == SC_STORAGE_BUFFER
+        if not is_ssbo and sc == SC_UNIFORM:
+            pointee = ptr_pointee_type.get(var_type_id.get(vid, -1), -1)
+            if pointee in struct_block_types or vid in var_binding:
+                is_ssbo = True
+        if is_ssbo:
+            storage_vars.add(vid)
+            ptr_root_var[vid] = vid
+            # Require explicit DescriptorSet == 0 so layout(set=1, binding=2) cannot spoof set=0 SSBOs
+            if var_descriptor_set.get(vid) == 0:
+                set0_storage_vars.add(vid)
+                if vid in var_binding:
+                    bound_storage_bindings.add(var_binding[vid])
+        elif sc in (SC_WORKGROUP, SC_FUNCTION, SC_PRIVATE):
+            mem_vars.add(vid)
+            ptr_root_var[vid] = vid
+            if sc == SC_WORKGROUP:
+                workgroup_vars.add(vid)
+
+    # Pass 2: fixed-point SSA + memory-slot + inter-procedural load -> compute -> store taint & const propagation
+    input_tainted: set[int] = set()
+    computed_from_inputs: set[int] = set()
+    var_input_tainted: set[int] = set()
+    var_computed_tainted: set[int] = set()
+    storage_load_bindings: set[int] = set()
+    storage_store_bindings: set[int] = set()
+    binding2_computed_store = False
+    binding2_constant_store = False
+    any_storage_load = False
+    any_storage_store = False
+    has_compute_op = False
+
+    for _iter in range(32):
+        changed = False
+        for opcode, ops in insns:
+            if opcode in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN, OP_PTR_ACCESS_CHAIN) and len(ops) >= 3:
+                res_id, base = ops[1], ops[2]
+                if base in ptr_root_var and ptr_root_var.get(res_id) != ptr_root_var[base]:
+                    ptr_root_var[res_id] = ptr_root_var[base]
+                    changed = True
+            elif opcode == OP_COPY_OBJECT and len(ops) >= 3:
+                res_id, src = ops[1], ops[2]
+                if src in ptr_root_var and ptr_root_var.get(res_id) != ptr_root_var[src]:
+                    ptr_root_var[res_id] = ptr_root_var[src]
+                    changed = True
+                if src in input_tainted and res_id not in input_tainted:
+                    input_tainted.add(res_id)
+                    changed = True
+                if src in computed_from_inputs and res_id not in computed_from_inputs:
+                    computed_from_inputs.add(res_id)
+                    changed = True
+                if src in const_ids and res_id not in const_ids and res_id not in input_tainted:
+                    const_ids.add(res_id)
+                    changed = True
+            elif opcode == OP_PHI and len(ops) >= 4:
+                res_id = ops[1]
+                phi_vals = ops[2::2]
+                for pv in phi_vals:
+                    if pv in ptr_root_var and res_id not in ptr_root_var:
+                        ptr_root_var[res_id] = ptr_root_var[pv]
+                        changed = True
+                    if pv in input_tainted and res_id not in input_tainted:
+                        input_tainted.add(res_id)
+                        changed = True
+                    if pv in computed_from_inputs and res_id not in computed_from_inputs:
+                        computed_from_inputs.add(res_id)
+                        changed = True
+            elif opcode == OP_FUNCTION_CALL and len(ops) >= 3:
+                res_id, fn_id = ops[1], ops[2]
+                args = ops[3:]
+                params = fn_params.get(fn_id, [])
+                for p_id, a_id in zip(params, args):
+                    if a_id in ptr_root_var and p_id not in ptr_root_var:
+                        ptr_root_var[p_id] = ptr_root_var[a_id]
+                        changed = True
+                    if a_id in input_tainted and p_id not in input_tainted:
+                        input_tainted.add(p_id)
+                        changed = True
+                    if a_id in computed_from_inputs and p_id not in computed_from_inputs:
+                        computed_from_inputs.add(p_id)
+                        changed = True
+                for rv in fn_returns.get(fn_id, []):
+                    if rv in input_tainted and res_id not in input_tainted:
+                        input_tainted.add(res_id)
+                        changed = True
+                    if rv in computed_from_inputs and res_id not in computed_from_inputs:
+                        computed_from_inputs.add(res_id)
+                        changed = True
+            elif opcode in (OP_LOAD, OP_COOPMAT_LOAD_KHR, OP_COOPMAT_LOAD_NV) and len(ops) >= 3:
+                res_id, ptr = ops[1], ops[2]
+                root = ptr_root_var.get(ptr)
+                if root in set0_storage_vars:
+                    any_storage_load = True
+                    b_idx = var_binding.get(root)
+                    if b_idx is not None:
+                        storage_load_bindings.add(b_idx)
+                    # Input SSBO bindings (0, 1, or any non-output set=0 binding) seed input_tainted
+                    if b_idx != 2 and res_id not in input_tainted:
+                        input_tainted.add(res_id)
+                        changed = True
+                elif root in mem_vars:
+                    if root in var_input_tainted and res_id not in input_tainted:
+                        input_tainted.add(res_id)
+                        changed = True
+                    if root in var_computed_tainted and res_id not in computed_from_inputs:
+                        computed_from_inputs.add(res_id)
+                        changed = True
+            elif opcode in (OP_STORE, OP_COOPMAT_STORE_KHR, OP_COOPMAT_STORE_NV) and len(ops) >= 2:
+                ptr, val = ops[0], ops[1]
+                root = ptr_root_var.get(ptr)
+                if root in set0_storage_vars:
+                    any_storage_store = True
+                    b_idx = var_binding.get(root)
+                    if b_idx is not None:
+                        storage_store_bindings.add(b_idx)
+                    if b_idx == 2:
+                        if val in computed_from_inputs:
+                            binding2_computed_store = True
+                        if val in const_ids and val not in computed_from_inputs:
+                            binding2_constant_store = True
+                elif root in mem_vars:
+                    if val in input_tainted and root not in var_input_tainted:
+                        var_input_tainted.add(root)
+                        changed = True
+                    if val in computed_from_inputs and root not in var_computed_tainted:
+                        var_computed_tainted.add(root)
+                        changed = True
+            elif opcode in COMPUTE_SEED_OPS and len(ops) >= 3:
+                has_compute_op = True
+                res_id = ops[1]
+                data_ops = ops[2:]
+                if any(o in input_tainted or o in computed_from_inputs for o in data_ops):
+                    if res_id not in input_tainted:
+                        input_tainted.add(res_id)
+                        changed = True
+                    if res_id not in computed_from_inputs:
+                        computed_from_inputs.add(res_id)
+                        changed = True
+            elif opcode == OP_EXT_INST and len(ops) >= 4:
+                res_id = ops[1]
+                data_ops = ops[4:]
+                is_fma = ops[2] in glsl_std_ids and ops[3] == GLSL_STD_450_FMA
+                if is_fma:
+                    has_compute_op = True
+                    if any(o in input_tainted or o in computed_from_inputs for o in data_ops):
+                        if res_id not in input_tainted:
+                            input_tainted.add(res_id)
+                            changed = True
+                        if res_id not in computed_from_inputs:
+                            computed_from_inputs.add(res_id)
+                            changed = True
+                elif ops[2] in glsl_std_ids:
+                    if any(o in input_tainted for o in data_ops) and res_id not in input_tainted:
+                        input_tainted.add(res_id)
+                        changed = True
+                    if any(o in computed_from_inputs for o in data_ops) and res_id not in computed_from_inputs:
+                        computed_from_inputs.add(res_id)
+                        changed = True
+            elif opcode == OP_VECTOR_SHUFFLE and len(ops) >= 4:
+                res_id = ops[1]
+                data_ops = (ops[2], ops[3])
+                if any(o in input_tainted for o in data_ops) and res_id not in input_tainted:
+                    input_tainted.add(res_id)
+                    changed = True
+                if any(o in computed_from_inputs for o in data_ops) and res_id not in computed_from_inputs:
+                    computed_from_inputs.add(res_id)
+                    changed = True
+            elif opcode == OP_COMPOSITE_EXTRACT and len(ops) >= 3:
+                res_id, comp = ops[1], ops[2]
+                if comp in input_tainted and res_id not in input_tainted:
+                    input_tainted.add(res_id)
+                    changed = True
+                if comp in computed_from_inputs and res_id not in computed_from_inputs:
+                    computed_from_inputs.add(res_id)
+                    changed = True
+            elif opcode == OP_COMPOSITE_INSERT and len(ops) >= 4:
+                res_id = ops[1]
+                data_ops = (ops[2], ops[3])
+                if any(o in input_tainted for o in data_ops) and res_id not in input_tainted:
+                    input_tainted.add(res_id)
+                    changed = True
+                if any(o in computed_from_inputs for o in data_ops) and res_id not in computed_from_inputs:
+                    computed_from_inputs.add(res_id)
+                    changed = True
+            elif opcode == OP_SELECT and len(ops) >= 5:
+                res_id = ops[1]
+                data_ops = (ops[3], ops[4])
+                if any(o in input_tainted for o in data_ops) and res_id not in input_tainted:
+                    input_tainted.add(res_id)
+                    changed = True
+                if any(o in computed_from_inputs for o in data_ops) and res_id not in computed_from_inputs:
+                    computed_from_inputs.add(res_id)
+                    changed = True
+            elif opcode in PROPAGATE_ALL_OPS and len(ops) >= 3:
+                res_id = ops[1]
+                data_ops = ops[2:]
+                if any(o in input_tainted for o in data_ops) and res_id not in input_tainted:
+                    input_tainted.add(res_id)
+                    changed = True
+                if any(o in computed_from_inputs for o in data_ops) and res_id not in computed_from_inputs:
+                    computed_from_inputs.add(res_id)
+                    changed = True
+                if (
+                    opcode in CONST_WRAPPER_OPS
+                    and data_ops
+                    and all(o in const_ids for o in data_ops)
+                    and res_id not in const_ids
+                    and res_id not in input_tainted
+                ):
+                    const_ids.add(res_id)
+                    changed = True
+        if not changed:
+            break
+
+    # Pass 3: Entry-function CFG + dominator check for Workgroup-scope barriers before Workgroup reads
+    wg_barrier_dominates_read = True
+    if has_workgroup_var and has_workgroup_scope_barrier and entry_fn_id is not None and entry_fn_id in fn_insns:
+        # Propagate Workgroup-scope barrier and Workgroup load presence across helper functions
+        fn_has_wg_bar: Dict[int, bool] = {fid: False for fid in fn_insns}
+        fn_has_wg_load: Dict[int, bool] = {fid: False for fid in fn_insns}
+        for fid, body in fn_insns.items():
+            for opc, fops in body:
+                if opc == OP_CONTROL_BARRIER and len(fops) >= 1 and int_const_val.get(fops[0]) == SCOPE_WORKGROUP:
+                    fn_has_wg_bar[fid] = True
+                elif opc in (OP_LOAD, OP_COOPMAT_LOAD_KHR, OP_COOPMAT_LOAD_NV) and len(fops) >= 3:
+                    if ptr_root_var.get(fops[2]) in workgroup_vars:
+                        fn_has_wg_load[fid] = True
+        for _ in range(8):
+            c_fn = False
+            for fid, body in fn_insns.items():
+                for opc, fops in body:
+                    if opc == OP_FUNCTION_CALL and len(fops) >= 3:
+                        callee = fops[2]
+                        if fn_has_wg_bar.get(callee, False) and not fn_has_wg_bar[fid]:
+                            fn_has_wg_bar[fid] = True
+                            c_fn = True
+                        if fn_has_wg_load.get(callee, False) and not fn_has_wg_load[fid]:
+                            fn_has_wg_load[fid] = True
+                            c_fn = True
+            if not c_fn:
+                break
+
+        # Partition entry function into basic blocks
+        succs: Dict[int, List[int]] = {}
+        first_bar_pos: Dict[int, int] = {}
+        last_load_pos: Dict[int, int] = {}
+        entry_lbl: Optional[int] = None
+        cur_lbl: Optional[int] = None
+        pos_in_blk = 0
+        for opc, fops in fn_insns[entry_fn_id]:
+            if opc == OP_LABEL and len(fops) >= 1:
+                cur_lbl = fops[0]
+                if entry_lbl is None:
+                    entry_lbl = cur_lbl
+                succs.setdefault(cur_lbl, [])
+                pos_in_blk = 0
+            elif cur_lbl is not None:
+                pos_in_blk += 1
+                is_wg_bar = (
+                    opc == OP_CONTROL_BARRIER
+                    and len(fops) >= 1
+                    and int_const_val.get(fops[0]) == SCOPE_WORKGROUP
+                ) or (
+                    opc == OP_FUNCTION_CALL
+                    and len(fops) >= 3
+                    and fn_has_wg_bar.get(fops[2], False)
+                )
+                is_wg_ld = (
+                    opc in (OP_LOAD, OP_COOPMAT_LOAD_KHR, OP_COOPMAT_LOAD_NV)
+                    and len(fops) >= 3
+                    and ptr_root_var.get(fops[2]) in workgroup_vars
+                ) or (
+                    opc == OP_FUNCTION_CALL
+                    and len(fops) >= 3
+                    and fn_has_wg_load.get(fops[2], False)
+                )
+                if is_wg_bar and cur_lbl not in first_bar_pos:
+                    first_bar_pos[cur_lbl] = pos_in_blk
+                if is_wg_ld:
+                    last_load_pos[cur_lbl] = pos_in_blk
+                if opc == OP_BRANCH and len(fops) >= 1:
+                    succs[cur_lbl] = [fops[0]]
+                elif opc == OP_BRANCH_CONDITIONAL and len(fops) >= 3:
+                    succs[cur_lbl] = [fops[1], fops[2]]
+                elif opc == OP_SWITCH and len(fops) >= 2:
+                    succs[cur_lbl] = [fops[1]] + list(fops[3::2])
+
+        if entry_lbl is not None and last_load_pos:
+            # Reachable blocks from entry_lbl
+            reachable: set[int] = set()
+            stack = [entry_lbl]
+            while stack:
+                b = stack.pop()
+                if b in reachable:
+                    continue
+                reachable.add(b)
+                for s in succs.get(b, ()):
+                    if s not in reachable and s in succs:
+                        stack.append(s)
+
+            preds: Dict[int, List[int]] = {b: [] for b in reachable}
+            for b in reachable:
+                for s in succs.get(b, ()):
+                    if s in preds:
+                        preds[s].append(b)
+
+            # Iterative dominator sets over reachable CFG blocks
+            dom: Dict[int, set[int]] = {
+                b: ({entry_lbl} if b == entry_lbl else set(reachable))
+                for b in reachable
+            }
+            for _ in range(64):
+                d_changed = False
+                for b in reachable:
+                    if b == entry_lbl:
+                        continue
+                    ps = preds.get(b, [])
+                    if not ps:
+                        continue
+                    inter = set(dom[ps[0]])
+                    for p in ps[1:]:
+                        inter &= dom[p]
+                    new_dom = inter | {b}
+                    if new_dom != dom[b]:
+                        dom[b] = new_dom
+                        d_changed = True
+                if not d_changed:
+                    break
+
+            reachable_load_blks = [b for b in last_load_pos if b in reachable]
+            if reachable_load_blks:
+                wg_barrier_dominates_read = any(
+                    (
+                        any(d in first_bar_pos for d in (dom[b] - {b}))
+                        or (b in first_bar_pos and first_bar_pos[b] < last_load_pos[b])
+                    )
+                    for b in reachable_load_blks
+                )
+
+    reasons: List[str] = []
+    if not has_compute_entry:
+        reasons.append("spv_missing_glcompute_entry")
+    if not storage_vars or not bound_storage_bindings:
+        reasons.append("spv_missing_storage_bindings")
+    elif not ({0, 2}.issubset(bound_storage_bindings)):
+        reasons.append(f"spv_missing_expected_bindings:found={sorted(bound_storage_bindings)}")
+    if not any_storage_load:
+        reasons.append("spv_missing_storage_load")
+    if not any_storage_store:
+        reasons.append("spv_missing_output_store")
+    elif 2 in bound_storage_bindings and 2 not in storage_store_bindings:
+        reasons.append("spv_missing_binding2_output_store")
+    if binding2_constant_store:
+        reasons.append("spv_constant_output_store")
+    if not has_compute_op:
+        reasons.append("spv_missing_matmul_compute")
+    elif 2 in storage_store_bindings and not binding2_computed_store:
+        reasons.append("output_not_derived_from_input_compute")
+    # Unconditional barrier invariant: any shader using Workgroup shmem MUST contain a dominating Workgroup-scope barrier
+    if has_workgroup_var:
+        if not has_barrier:
+            reasons.append("spv_missing_workgroup_barrier")
+        elif not has_workgroup_scope_barrier:
+            reasons.append("spv_missing_workgroup_scope_barrier")
+        elif not wg_barrier_dominates_read:
+            reasons.append("spv_workgroup_barrier_does_not_dominate_read")
+
+    return len(reasons) == 0, tuple(reasons)
 
 
 def _ensure_ascii(src: str, context: str) -> None:
@@ -328,7 +931,7 @@ def _ensure_ascii(src: str, context: str) -> None:
 
 def mul_mm_b_type(genome: KernelGenome, profile: DeviceProfile) -> str:
     """Return exact B buffer element type matching ggml-vulkan.cpp pipeline creation."""
-    if genome.op == "mul_mat_vecq":
+    if genome.op in ("mul_mat_vecq", "mul_mmq"):
         return "q8_1_x4"
     if genome.op == "mul_mat_vec_fp":
         return "f32"
@@ -455,8 +1058,11 @@ def _emit_evolved_mul_mm_glsl(
 
     # Patch mul_mm_funcs.glsl inline so original repo files remain 100% untouched.
     funcs_src = orig_funcs
-    if genome.swizzle_a is not None and genome.swizzle_a.b_bits > 0:
-        swz_a_expr = genome.swizzle_a.to_glsl_col_expr("m", "k_pair")
+    if swizzle_is_active(genome.swizzle_a):
+        assert_swz_a = genome.swizzle_a
+        if assert_swz_a is None:
+            raise RuntimeError("Unexpected None swizzle_a")
+        swz_a_expr = assert_swz_a.to_glsl_col_expr("m", "k_pair")
         old_fn = (
             "uint a_shmem_index(uint m, uint k_pair) {\n"
             "    if (APPLY_SLM_A_RESHAPE) {\n"
@@ -482,10 +1088,13 @@ def _emit_evolved_mul_mm_glsl(
         )
         funcs_src = _replace_exact(funcs_src, old_fn, new_fn, 1, "a_shmem_index in mul_mm_funcs.glsl")
 
-    if genome.swizzle_b is not None and genome.swizzle_b.b_bits > 0:
+    if swizzle_is_active(genome.swizzle_b):
+        swz_b_obj = genome.swizzle_b
+        if swz_b_obj is None:
+            raise RuntimeError("Unexpected None swizzle_b")
         if genome.b_row_major and genome.op == "mul_mm_cm1":
-            swz_b_expr_0 = genome.swizzle_b.to_glsl_col_expr("k", "n")
-            swz_b_expr_1 = genome.swizzle_b.to_glsl_col_expr("(k + 1u)", "n")
+            swz_b_expr_0 = swz_b_obj.to_glsl_col_expr("k", "n")
+            swz_b_expr_1 = swz_b_obj.to_glsl_col_expr("(k + 1u)", "n")
             old_sb = (
                 "void store_b(uint n, uint k_pair, FLOAT_TYPEV2 value) {\n"
                 "#ifdef COOPMAT_B_ROW_MAJOR\n"
@@ -625,10 +1234,13 @@ def _emit_evolved_mul_mm_glsl(
         mm_src = _replace_exact(mm_src, old_scalar_pad, new_scalar_pad, 1, "scalar SHMEM_STRIDE_PAD in mul_mm.comp")
 
     # Apply swizzle on reads in mul_mm.comp (both ROLL_SCALAR_K branches for scalar path)
-    if genome.swizzle_b is not None and genome.swizzle_b.b_bits > 0:
+    if swizzle_is_active(genome.swizzle_b):
+        swz_b_rd = genome.swizzle_b
+        if swz_b_rd is None:
+            raise RuntimeError("Unexpected None swizzle_b")
         if genome.b_row_major and genome.op == "mul_mm_cm1":
             old_cb = "coopMatLoad(cache_b_col[cm_col], buf_b_rm, i * B_RM_STRIDE + warp_c * WN + cm_col * TN, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);"
-            col_expr = genome.swizzle_b.to_glsl_col_expr("i", "(warp_c * WN + cm_col * TN)")
+            col_expr = swz_b_rd.to_glsl_col_expr("i", "(warp_c * WN + cm_col * TN)")
             new_cb = f"coopMatLoad(cache_b_col[cm_col], buf_b_rm, i * B_RM_STRIDE + {col_expr}, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);"
             mm_src = _replace_exact(mm_src, old_cb, new_cb, 2, "coopMatLoad cache_b_col in mul_mm.comp")
             old_cb_pp = "coopMatLoad(cache_b_col[cm_col], buf_b_rm, b_bank_off + i * B_RM_STRIDE + warp_c * WN + cm_col * TN, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);"
@@ -636,8 +1248,8 @@ def _emit_evolved_mul_mm_glsl(
             mm_src = _replace_exact(mm_src, old_cb_pp, new_cb_pp, 1, "coopMatLoad cache_b_col pingpong in mul_mm.comp")
         elif not genome.b_row_major and genome.op != "mul_mm_cm1":
             b_row = "(warp_c * WN + wsic * WSUBN + tiwc * TN + cc)"
-            col_b_0 = genome.swizzle_b.to_glsl_col_expr(b_row, "(2u * i)")
-            col_b_1 = genome.swizzle_b.to_glsl_col_expr(b_row, "(2u * i + 1u)")
+            col_b_0 = swz_b_rd.to_glsl_col_expr(b_row, "(2u * i)")
+            col_b_1 = swz_b_rd.to_glsl_col_expr(b_row, "(2u * i + 1u)")
             pat_sc_b_fp = re.compile(
                 r"^([ \t]*)cache_b\.xy = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ 2 \* i\s*\];\n"
                 r"\1cache_b\.zw = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ 2 \* i \+ 1\];",
@@ -654,7 +1266,7 @@ def _emit_evolved_mul_mm_glsl(
                 "scalar FP cache_b load (both ROLL_SCALAR_K branches) in mul_mm.comp",
             )
 
-            col_expr = genome.swizzle_b.to_glsl_col_expr(b_row, "i")
+            col_expr = swz_b_rd.to_glsl_col_expr(b_row, "i")
             pat_sc_b = re.compile(
                 r"^([ \t]*)cache_b = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ i\];",
                 re.MULTILINE,
@@ -667,10 +1279,13 @@ def _emit_evolved_mul_mm_glsl(
                 "scalar quant cache_b load (both ROLL_SCALAR_K branches) in mul_mm.comp",
             )
 
-    if genome.swizzle_a is not None and genome.swizzle_a.b_bits > 0 and genome.op != "mul_mm_cm1":
+    if swizzle_is_active(genome.swizzle_a) and genome.op != "mul_mm_cm1":
+        swz_a_rd = genome.swizzle_a
+        if swz_a_rd is None:
+            raise RuntimeError("Unexpected None swizzle_a")
         a_row = "(warp_r * WM + wsir * WSUBM + tiwr * TM + j)"
-        col_a_0 = genome.swizzle_a.to_glsl_col_expr(a_row, "(2u * i)")
-        col_a_1 = genome.swizzle_a.to_glsl_col_expr(a_row, "(2u * i + 1u)")
+        col_a_0 = swz_a_rd.to_glsl_col_expr(a_row, "(2u * i)")
+        col_a_1 = swz_a_rd.to_glsl_col_expr(a_row, "(2u * i + 1u)")
         pat_sc_a_fp = re.compile(
             r"^([ \t]*)cache_a\[wsir \* TM \+ j\]\.xy = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ 2 \* i\s*\];\n"
             r"\1cache_a\[wsir \* TM \+ j\]\.zw = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ 2 \* i \+ 1\];",
@@ -687,7 +1302,7 @@ def _emit_evolved_mul_mm_glsl(
             "scalar FP cache_a load (both ROLL_SCALAR_K branches) in mul_mm.comp",
         )
 
-        col_expr = genome.swizzle_a.to_glsl_col_expr(a_row, "i")
+        col_expr = swz_a_rd.to_glsl_col_expr(a_row, "i")
         pat_sc_a = re.compile(
             r"^([ \t]*)cache_a\[wsir \* TM \+ j\] = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ i\];",
             re.MULTILINE,
@@ -1124,13 +1739,18 @@ void main() {{
     return src
 
 
-def _spec_constants_for_genome(genome: KernelGenome, profile: DeviceProfile) -> Tuple[List[int], Tuple[int, int, int]]:
-    """Return exact specialization constants and wg_denoms matching ggml-vulkan.cpp."""
+def _spec_constant_map_for_genome(
+    genome: KernelGenome,
+    profile: DeviceProfile,
+) -> Tuple[List[Tuple[int, int]], Tuple[int, int, int]]:
+    """Return explicit (spec_id, value) specialization entries and wg_denoms matching ggml-vulkan.cpp."""
+    overrides = genome.spec_overrides_dict()
     if genome.op in ("mul_mm_cm1", "mul_mm_scalar"):
         # Spec constants in mul_mm.comp:
         # 0: BLOCK_SIZE, 1: BM, 2: BN, 3: BK, 4: WM, 5: WN, 6: WMITER, 7: TM, 8: TN, 9: TK, 10: WARP
         # 11: ALIGNED, [12: MmTypeA if MULMAT_QUANT], 12/13: SHMEM_STRIDE_PAD, 13/14: APPLY_SLM_A_RESHAPE
-        spec = [
+        # 15: stream_k, 16: MM_WIDE_P16, 17: IQ4_XS_SB2/IQ4_NL_SB8, 18: AGX_PREFETCH_B, 19: AGX_BK32_PINGPONG
+        base_vals = [
             genome.block_size,
             genome.bm,
             genome.bn,
@@ -1145,34 +1765,95 @@ def _spec_constants_for_genome(genome: KernelGenome, profile: DeviceProfile) -> 
             genome.aligned,
         ]
         if genome.quant_type not in ("f16", "f32", "iq4_xs", "iq4_nl", "mxfp4"):
-            spec.append(GGML_TYPE_IDS[genome.quant_type])
+            base_vals.append(GGML_TYPE_IDS[genome.quant_type])
         if genome.op == "mul_mm_cm1":
-            spec.append(genome.shmem_pad)
-            spec.append(0)  # APPLY_SLM_A_RESHAPE = false
-        return spec, (genome.bm, genome.bn, 1)
+            base_vals.append(genome.shmem_pad)
+            base_vals.append(0)  # APPLY_SLM_A_RESHAPE = false
+        spec_dict: Dict[int, int] = {i: int(v) for i, v in enumerate(base_vals)}
+        for sid, val in overrides.items():
+            spec_dict[int(sid)] = int(val)
+        return sorted(spec_dict.items()), (genome.bm, genome.bn, 1)
 
     if genome.op == "mul_mmq":
-        spec = [
-            genome.block_size,
-            genome.bm,
-            genome.bn,
-            genome.bk,
-            genome.wm,
-            genome.wn,
-            genome.wmiter,
-            genome.tm,
-            genome.tn,
-            genome.tk,
-            genome.warp_size,
-            1 if (profile.is_intel and not profile.is_nvidia) else 0,
-        ]
-        return spec, (genome.bm, genome.bn, 1)
+        # Spec constants in mul_mmq.comp:
+        # 0: BLOCK_SIZE, 1: BM, 2: BN, (3 unused: #define BK 32), 4: WM, 5: WN, 6: WMITER,
+        # 7: TM, 8: TN, 9: TK, 10: WARP, 11: MMQ_SUDOT, [12: SB layout flag], 13: BK_STEP
+        spec_dict = {
+            0: int(genome.block_size),
+            1: int(genome.bm),
+            2: int(genome.bn),
+            4: int(genome.wm),
+            5: int(genome.wn),
+            6: int(genome.wmiter),
+            7: int(genome.tm),
+            8: int(genome.tn),
+            9: int(genome.tk),
+            10: int(genome.warp_size),
+            11: 1 if (profile.is_intel and not profile.is_nvidia) else 0,
+            13: int(genome.bk_step),
+        }
+        if genome.quant_type in ("q4_0", "iq4_xs", "q6_K", "mxfp4", "iq4_nl"):
+            spec_dict[12] = 0
+        for sid, val in overrides.items():
+            spec_dict[int(sid)] = int(val)
+        return sorted(spec_dict.items()), (genome.bm, genome.bn, 1)
 
     # mul_mat_vecq / mul_mat_vec_fp
     # 0: BLOCK_SIZE, 1: NUM_ROWS, 2: NUM_COLS
-    spec = [genome.block_size, genome.num_rows, genome.num_cols]
+    spec_dict = {
+        0: int(genome.block_size),
+        1: int(genome.num_rows),
+        2: int(genome.num_cols),
+    }
+    for sid, val in overrides.items():
+        spec_dict[int(sid)] = int(val)
     sg_per_wg = (genome.block_size // max(1, genome.warp_size)) if genome.reduction == "subgroup_no_shmem" else 1
-    return spec, (genome.num_rows * sg_per_wg, 1, 1)
+    return sorted(spec_dict.items()), (genome.num_rows * sg_per_wg, 1, 1)
+
+
+def _spec_constants_for_genome(genome: KernelGenome, profile: DeviceProfile) -> Tuple[List[int], Tuple[int, int, int]]:
+    """Return positional specialization constants (legacy compatible) and wg_denoms matching ggml-vulkan.cpp."""
+    spec_pairs, wg_denoms = _spec_constant_map_for_genome(genome, profile)
+    if not spec_pairs:
+        return [], wg_denoms
+    spec_dict = dict(spec_pairs)
+    max_id = max(spec_dict.keys())
+    # Fill positional slots (3 defaults to genome.bk for mul_mmq if omitted; unused gaps default to 0)
+    dense = [0] * (max_id + 1)
+    if genome.op == "mul_mmq" and 3 not in spec_dict and max_id >= 3:
+        dense[3] = int(genome.bk)
+    for sid, val in spec_pairs:
+        dense[sid] = int(val)
+    return dense, wg_denoms
+
+
+def executable_signature(
+    genome: KernelGenome,
+    profile: Optional[DeviceProfile] = None,
+    *,
+    env_overrides: Sequence[Tuple[str, str]] = (),
+    include_dir: Path = SHADERS_DIR,
+) -> str:
+    """Compute canonical hash of emitted GLSL source, defines, explicit spec ID/value map, b_type, and env."""
+    prof = resolve_device_profile(genome.device_profile, profile=profile)
+    glsl_src, defines, target_env, default_opt = emit_glsl_source(genome, prof, include_dir=include_dir)
+    spec_pairs, wg_denoms = _spec_constant_map_for_genome(genome, prof)
+    b_type = mul_mm_b_type(genome, prof)
+    payload = {
+        "op": genome.op,
+        "quant_type": genome.quant_type,
+        "b_type": b_type,
+        "target_env": target_env,
+        "default_opt": bool(default_opt),
+        "defines": sorted(defines),
+        "spec_constant_map": [[sid, val] for sid, val in spec_pairs],
+        "wg_denoms": list(wg_denoms),
+        "workgroup_size": [int(genome.block_size), 1, 1],
+        "env_overrides": [list(pair) for pair in sorted(env_overrides)],
+        "glsl_sha256": hashlib.sha256(glsl_src.encode("utf-8")).hexdigest(),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
 def inspect_spirv_static(spv_path: Path, *, spirv_dis_bin: Optional[str] = None) -> Optional[SpirvStaticStats]:
@@ -1397,8 +2078,12 @@ def emit_glsl_source(
         defines = [
             f"DATA_A_{genome.quant_type.upper()}=1",
             "D_TYPE=float",
+            "ACC_TYPE=float",
+            "ACC_TYPEV4=vec4",
+            "B_TYPE=block_q8_1_x4",
             "FLOAT_TYPE=float16_t" if prof.fp16_support else "FLOAT_TYPE=float",
             "FLOAT_TYPEV2=f16vec2" if prof.fp16_support else "FLOAT_TYPEV2=vec2",
+            "FLOAT_TYPE_VEC2=f16vec2" if prof.fp16_support else "FLOAT_TYPE_VEC2=vec2",
             "FLOAT16=1" if prof.fp16_support else "FLOAT16=0",
         ]
         return glsl_src, defines, "vulkan1.2", True
@@ -1492,10 +2177,12 @@ def emit_and_compile(
     comp_fp = compiler_version_fingerprint(compiler_bin) if compiler_bin else "no_compiler"
     val_fp = compiler_version_fingerprint(spirv_val_bin) if spirv_val_bin else "no_spirv_val"
 
-    spec_consts, wg_denoms = _spec_constants_for_genome(genome, prof)
+    spec_pairs, wg_denoms = _spec_constant_map_for_genome(genome, prof)
+    spec_consts, _ = _spec_constants_for_genome(genome, prof)
+    spec_map_tuple = tuple(spec_pairs)
     # Key compiled SPIR-V by (GLSL source + transitive includes + defines + target_env + -O + compiler/validator versions),
     # because spec constants (BM/BN/BK/WM/WN/...) specialize the same SPIR-V module at pipeline creation!
-    b_type_tag = mul_mm_b_type(genome, prof) if genome.op in ("mul_mm_cm1", "mul_mm_scalar") else "na"
+    b_type_tag = mul_mm_b_type(genome, prof) if genome.op in ("mul_mm_cm1", "mul_mm_scalar", "mul_mmq") else "na"
     key_blob = (
         f"{glsl_src}|inc={inc_sha}|{','.join(defines)}|{target_env}|"
         f"opt={int(glslc_opt)}|bt={b_type_tag}|comp={comp_fp}|val={val_fp}"
@@ -1647,6 +2334,7 @@ def emit_and_compile(
             validation_msg="ok",
             stats=cached_stats,
             spv_sha256=actual_sha,
+            spec_constant_map=spec_map_tuple,
         )
 
     if not compiler_bin:
@@ -1790,4 +2478,5 @@ def emit_and_compile(
         validation_msg="ok",
         stats=stats,
         spv_sha256=spv_sha,
+        spec_constant_map=spec_map_tuple,
     )

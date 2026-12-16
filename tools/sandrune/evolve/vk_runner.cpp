@@ -28,6 +28,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 // =============================================================================
@@ -1300,6 +1301,7 @@ static_assert(sizeof(VkMatVecPushConstants) == 52);
 struct PipelineSpec {
     std::string spv_path;
     std::vector<uint32_t> specs;
+    std::vector<std::pair<uint32_t, uint32_t>> spec_map;
     uint32_t wg_denom_0 = 32;
     uint32_t wg_denom_1 = 32;
     uint32_t wg_denom_2 = 1;
@@ -1582,11 +1584,23 @@ static ScopedPipeline build_pipeline(
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &bp.dsl, 1, &pcr};
     VK_TRY(vk.vkCreatePipelineLayout(dev, &plci, nullptr, &bp.layout));
 
-    std::vector<VkSpecializationMapEntry> entries(ps.specs.size());
-    for (size_t i = 0; i < ps.specs.size(); ++i) {
-        entries[i] = {uint32_t(i), uint32_t(i * sizeof(uint32_t)), sizeof(uint32_t)};
+    std::vector<VkSpecializationMapEntry> entries;
+    std::vector<uint32_t> spec_values;
+    if (!ps.spec_map.empty()) {
+        entries.reserve(ps.spec_map.size());
+        spec_values.reserve(ps.spec_map.size());
+        for (size_t i = 0; i < ps.spec_map.size(); ++i) {
+            entries.push_back({ps.spec_map[i].first, uint32_t(i * sizeof(uint32_t)), sizeof(uint32_t)});
+            spec_values.push_back(ps.spec_map[i].second);
+        }
+    } else {
+        entries.resize(ps.specs.size());
+        spec_values = ps.specs;
+        for (size_t i = 0; i < ps.specs.size(); ++i) {
+            entries[i] = {uint32_t(i), uint32_t(i * sizeof(uint32_t)), sizeof(uint32_t)};
+        }
     }
-    VkSpecializationInfo si{uint32_t(entries.size()), entries.data(), ps.specs.size() * sizeof(uint32_t), ps.specs.data()};
+    VkSpecializationInfo si{uint32_t(entries.size()), entries.data(), spec_values.size() * sizeof(uint32_t), spec_values.data()};
 
     VkFlags stage_flags = 0;
     if (has_sg_ctrl && ps.require_full_subgroups) {
@@ -1870,11 +1884,44 @@ static uint32_t parse_strict_u32(const std::string& s, const char* flag) {
         throw std::runtime_error(std::string("Invalid uint32 for ") + flag + ": " + s);
     }
     size_t pos = 0;
-    unsigned long long v = std::stoull(s, &pos, 10);
+    unsigned long long v = 0;
+    try {
+        v = std::stoull(s, &pos, 10);
+    } catch (const std::exception&) {
+        throw std::runtime_error(std::string("Invalid uint32 for ") + flag + ": " + s);
+    }
     if (pos != s.size() || v > std::numeric_limits<uint32_t>::max()) {
         throw std::runtime_error(std::string("Invalid uint32 for ") + flag + ": " + s);
     }
     return uint32_t(v);
+}
+
+static std::vector<std::pair<uint32_t, uint32_t>> parse_spec_map(const std::string& raw_m, const char* flag) {
+    if (raw_m.empty() || raw_m.back() == ',') {
+        throw std::runtime_error(std::string("Empty token in ") + flag + ": " + raw_m);
+    }
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    std::unordered_set<uint32_t> seen_ids;
+    std::stringstream ss(raw_m);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        if (tok.empty()) {
+            throw std::runtime_error(std::string("Empty token in ") + flag + ": " + raw_m);
+        }
+        size_t eq = tok.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 >= tok.size()) {
+            throw std::runtime_error(std::string("Invalid ") + flag + " token (expected id=val): " + tok);
+        }
+        std::string id_flag = std::string(flag) + " id";
+        std::string val_flag = std::string(flag) + " val";
+        uint32_t sid = parse_strict_u32(tok.substr(0, eq), id_flag.c_str());
+        uint32_t sval = parse_strict_u32(tok.substr(eq + 1), val_flag.c_str());
+        if (!seen_ids.insert(sid).second) {
+            throw std::runtime_error(std::string("Duplicate constant ID in ") + flag + ": " + std::to_string(sid));
+        }
+        out.push_back({sid, sval});
+    }
+    return out;
 }
 
 static double parse_strict_double(const std::string& s, const char* flag) {
@@ -2003,11 +2050,18 @@ int main(int argc, char** argv) {
             else if (a == "--seed") seed = parse_strict_u32(need("--seed"), "--seed");
             else if (a == "--spv" || a == "--spv-a") spec_a.spv_path = need(a.c_str());
             else if (a == "--spec") spec_a.specs = parse_csv_u32(need("--spec"));
+            else if (a == "--spec-map") {
+                spec_a.spec_map = parse_spec_map(need("--spec-map"), "--spec-map");
+            }
             else if (a == "--wg-denoms") parse_wg3(need("--wg-denoms"), spec_a.wg_denom_0, spec_a.wg_denom_1, spec_a.wg_denom_2);
             else if (a == "--req-sg") spec_a.required_subgroup_size = parse_strict_u32(need("--req-sg"), "--req-sg");
             else if (a == "--full-sg") spec_a.require_full_subgroups = (parse_strict_int(need("--full-sg"), "--full-sg") != 0);
             else if (a == "--spv-b") { spec_b.spv_path = need("--spv-b"); has_b = true; }
             else if (a == "--spec-b") { spec_b.specs = parse_csv_u32(need("--spec-b")); has_b_override = true; }
+            else if (a == "--spec-map-b") {
+                spec_b.spec_map = parse_spec_map(need("--spec-map-b"), "--spec-map-b");
+                has_b_override = true;
+            }
             else if (a == "--wg-denoms-b") { parse_wg3(need("--wg-denoms-b"), spec_b.wg_denom_0, spec_b.wg_denom_1, spec_b.wg_denom_2); has_b_override = true; }
             else if (a == "--req-sg-b") { spec_b.required_subgroup_size = parse_strict_u32(need("--req-sg-b"), "--req-sg-b"); has_b_override = true; }
             else if (a == "--full-sg-b") { spec_b.require_full_subgroups = (parse_strict_int(need("--full-sg-b"), "--full-sg-b") != 0); has_b_override = true; }
@@ -2039,6 +2093,7 @@ int main(int argc, char** argv) {
             bool same_spec = (has_b &&
                               spec_b.spv_path == spec_a.spv_path &&
                               spec_b.specs == spec_a.specs &&
+                              spec_b.spec_map == spec_a.spec_map &&
                               spec_b.wg_denom_0 == spec_a.wg_denom_0 &&
                               spec_b.wg_denom_1 == spec_a.wg_denom_1 &&
                               spec_b.wg_denom_2 == spec_a.wg_denom_2 &&
@@ -2495,7 +2550,9 @@ int main(int argc, char** argv) {
             double ci95_low_pct = ci95.first;
             double ci95_high_pct = ci95.second;
             double ci95_width_pct = ci95_high_pct - ci95_low_pct;
-            double aa_noise_floor_pct = std::abs(speedup_pct);
+            double aa_noise_floor_pct = (mode == "aa")
+                ? std::max({std::abs(speedup_pct), std::abs(ci95_low_pct), std::abs(ci95_high_pct)})
+                : 0.0;
 
             std::cout << "{"
                       << "\"mode\":\"" << mode << "\""

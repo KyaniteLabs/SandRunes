@@ -14,13 +14,25 @@ from .device_profiles import DeviceProfile, OccupancyEstimate, compute_occupancy
 from .gf2_layout import (
     BankConflictReport,
     CoalescingReport,
+    CuTeSwizzle,
+    GeneralShearGF2,
     WarpLanePermGF2,
     simulate_coalesced_uvec4,
     simulate_shmem_bank_conflicts,
+    swizzle_is_active,
     verify_layout_bijection_and_bounds,
 )
 from .glsl_emitter import EmittedShader, emit_and_compile
-from .kernel_space import QUANT_SPECS, KernelGenome, is_falsified_on_device
+from .kernel_space import (
+    QUANT_SPECS,
+    SPEC_ID_AGX_BK32_PINGPONG,
+    SPEC_ID_AGX_PREFETCH_B,
+    SPEC_ID_MM_WIDE_P16,
+    SPEC_ID_STREAM_K,
+    SPEC_ID_SUPERBLOCK_LAYOUT,
+    KernelGenome,
+    is_falsified_on_device,
+)
 
 
 @dataclass(frozen=True)
@@ -537,7 +549,7 @@ def compute_exact_shmem_bytes(genome: KernelGenome, profile: DeviceProfile) -> i
         return genome.num_cols * genome.num_rows * genome.block_size * 4
 
     if genome.op == "mul_mmq":
-        # Approximate exact mul_mmq.comp shmem (buf_a + buf_b + optional b_qsum)
+        # Exact mul_mmq.comp shmem: buf_a + buf_b + optional buf_b_qsum (mul_mmq.comp:148-159)
         block_a_map = {
             "q4_0": 20, "q4_1": 20, "q5_0": 24, "q5_1": 24, "q8_0": 36,
             "q2_K": 16, "q3_K": 24, "q4_K": 24, "q5_K": 40, "q6_K": 40, "iq4_xs": 36, "mxfp4": 36,
@@ -546,13 +558,26 @@ def compute_exact_shmem_bytes(genome: KernelGenome, profile: DeviceProfile) -> i
         bb_sz = 40  # block_b_cache with fp16vec2 ds
         buf_a = genome.bm * genome.bk_step * ba_sz
         buf_b = genome.bn * genome.bk_step * bb_sz
-        return buf_a + buf_b
+        spec_ov = genome.spec_overrides_dict()
+        mmq_sudot = bool(spec_ov.get(11, 1 if (profile.is_intel and not profile.is_nvidia) else 0))
+        b_qsum_sz = 0
+        if genome.quant_type in ("q8_0", "mxfp4", "iq4_nl", "iq4_xs", "iq3_s", "q3_K", "q6_K"):
+            b_qsum_sz = (genome.bn * genome.bk_step * 2 * 4) if mmq_sudot else 4
+        return buf_a + buf_b + b_qsum_sz
 
     # mul_mm_cm1 / mul_mm_scalar
     type_size = 2 if (genome.op == "mul_mm_cm1" or profile.fp16_support) else 4
     warps = max(1, genome.block_size // max(1, genome.warp_size))
     pad = genome.shmem_pad
     acc_bytes = 2 if genome.f16acc == 1 else 4
+    spec_ov = genome.spec_overrides_dict()
+    agx_pingpong = bool(
+        spec_ov.get(SPEC_ID_AGX_BK32_PINGPONG, 0) != 0
+        and genome.op == "mul_mm_cm1"
+        and genome.f16acc == 1
+        and genome.quant_type not in ("bf16", "iq4_xs", "iq4_nl", "mxfp4")
+    )
+    shmem_banks_mult = 2 if agx_pingpong else 1
     stage_f16 = genome.tm * genome.tn * warps * 2
     stage_acc = (genome.tm * genome.tn * warps * acc_bytes) if genome.op == "mul_mm_cm1" else 0
     use_alias = (
@@ -561,10 +586,14 @@ def compute_exact_shmem_bytes(genome: KernelGenome, profile: DeviceProfile) -> i
         and genome.f16acc == 1
         and genome.quant_type != "bf16"
     )
-    ba_base = genome.bm * (genome.bk + 2 * pad) * type_size if type_size == 2 else genome.bm * (genome.bk // 2 + pad) * 8
+    ba_base = (
+        shmem_banks_mult * genome.bm * (genome.bk + 2 * pad) * type_size
+        if type_size == 2
+        else shmem_banks_mult * genome.bm * (genome.bk // 2 + pad) * 8
+    )
     ba_sz = max(ba_base, stage_f16) if use_alias else ba_base
     if genome.op == "mul_mm_cm1" and genome.b_row_major == 1:
-        bb_sz = genome.bk * (genome.bn + 2 * pad) * type_size
+        bb_sz = shmem_banks_mult * genome.bk * (genome.bn + 2 * pad) * type_size
     else:
         bb_sz = genome.bn * (genome.bk + 2 * pad) * type_size
     # Output alignment and tail bounds are runtime push-constant checks, so non-aliased staging remains declared.
@@ -678,17 +707,53 @@ def _stage1_algebraic_invariants(genome: KernelGenome, profile: DeviceProfile) -
                 return "WM/WN/BK not divisible by TM/TN/TK"
             if ws % genome.tm != 0 or ws > genome.tm * genome.tn:
                 return "Tail store stride invariant failed (ws % TM != 0 or ws > TM*TN)"
-            # Verify coopMatLoad fragment contiguity for GF(2) swizzles
-            if genome.swizzle_a and genome.swizzle_a.b_bits > 0:
-                if (1 << genome.swizzle_a.m_base) < (genome.tk // 2):
-                    return "swizzle_a breaks TK/2 f16vec2 fragment contiguity for coopMatLoad"
-                if genome.swizzle_a.s_shift < int(math.log2(genome.tm)):
-                    return "swizzle_a varies inside a single TM rows fragment for coopMatLoad"
-            if genome.swizzle_b and genome.swizzle_b.b_bits > 0 and genome.b_row_major:
-                if (1 << genome.swizzle_b.m_base) < genome.tn:
-                    return "swizzle_b breaks TN row-major fragment contiguity for coopMatLoad"
-                if genome.swizzle_b.s_shift < int(math.log2(genome.tk)):
-                    return "swizzle_b varies inside a single TK cols fragment for coopMatLoad"
+            # Verify coopMatLoad fragment contiguity for GF(2) swizzles (CuTeSwizzle & GeneralShearGF2)
+            if swizzle_is_active(genome.swizzle_a):
+                if isinstance(genome.swizzle_a, CuTeSwizzle):
+                    if (1 << genome.swizzle_a.m_base) < (genome.tk // 2):
+                        return "swizzle_a breaks TK/2 f16vec2 fragment contiguity for coopMatLoad"
+                    if genome.swizzle_a.s_shift < int(math.log2(genome.tm)):
+                        return "swizzle_a varies inside a single TM rows fragment for coopMatLoad"
+                elif isinstance(genome.swizzle_a, GeneralShearGF2):
+                    min_col_bits = int(math.log2(max(1, genome.tk // 2)))
+                    min_row_bits = int(math.log2(max(1, genome.tm)))
+                    low_row_mask = (1 << min_row_bits) - 1
+                    if any(m != 0 for m in genome.swizzle_a.col_shear_masks[:min_col_bits]):
+                        return "swizzle_a GeneralShearGF2 breaks TK/2 f16vec2 fragment contiguity for coopMatLoad"
+                    if any((m & low_row_mask) != 0 for m in genome.swizzle_a.col_shear_masks):
+                        return "swizzle_a GeneralShearGF2 varies inside a single TM rows fragment for coopMatLoad"
+            if swizzle_is_active(genome.swizzle_b) and genome.b_row_major:
+                if isinstance(genome.swizzle_b, CuTeSwizzle):
+                    if (1 << genome.swizzle_b.m_base) < genome.tn:
+                        return "swizzle_b breaks TN row-major fragment contiguity for coopMatLoad"
+                    if genome.swizzle_b.s_shift < int(math.log2(genome.tk)):
+                        return "swizzle_b varies inside a single TK cols fragment for coopMatLoad"
+                elif isinstance(genome.swizzle_b, GeneralShearGF2):
+                    min_col_bits = int(math.log2(max(1, genome.tn)))
+                    min_row_bits = int(math.log2(max(1, genome.tk)))
+                    low_row_mask = (1 << min_row_bits) - 1
+                    if any(m != 0 for m in genome.swizzle_b.col_shear_masks[:min_col_bits]):
+                        return "swizzle_b GeneralShearGF2 breaks TN row-major fragment contiguity for coopMatLoad"
+                    if any((m & low_row_mask) != 0 for m in genome.swizzle_b.col_shear_masks):
+                        return "swizzle_b GeneralShearGF2 varies inside a single TK cols fragment for coopMatLoad"
+        # Validate production mul_mm.comp spec_overrides (IDs 15-19) guardrails
+        spec_ov = genome.spec_overrides_dict()
+        if SPEC_ID_AGX_BK32_PINGPONG in spec_ov and spec_ov[SPEC_ID_AGX_BK32_PINGPONG] != 0:
+            if genome.op != "mul_mm_cm1" or genome.f16acc != 1 or genome.bk != 32:
+                return "Spec ID 19 (AGX_BK32_PINGPONG) requires mul_mm_cm1 with f16acc=1 and bk=32"
+            if genome.quant_type in ("bf16", "iq4_xs", "iq4_nl", "mxfp4"):
+                return f"Spec ID 19 (AGX_BK32_PINGPONG) disallowed for quant_type={genome.quant_type}"
+        if SPEC_ID_AGX_PREFETCH_B in spec_ov and spec_ov[SPEC_ID_AGX_PREFETCH_B] != 0:
+            if genome.op != "mul_mm_cm1" or not profile.fp16_support or genome.quant_type == "bf16":
+                return "Spec ID 18 (AGX_PREFETCH_B) requires FP16 mul_mm_cm1 non-BF16"
+        if SPEC_ID_SUPERBLOCK_LAYOUT in spec_ov and spec_ov[SPEC_ID_SUPERBLOCK_LAYOUT] != 0:
+            if genome.quant_type not in ("iq4_xs", "iq4_nl"):
+                return f"Spec ID 17 (superblock layout) requires iq4_xs or iq4_nl, got {genome.quant_type}"
+        if SPEC_ID_MM_WIDE_P16 in spec_ov:
+            if genome.quant_type in ("f16", "f32", "iq4_xs", "iq4_nl", "mxfp4"):
+                return f"Spec ID 16 (MM_WIDE_P16) requires MULMAT_QUANT shader, got {genome.quant_type}"
+        if SPEC_ID_STREAM_K in spec_ov and spec_ov[SPEC_ID_STREAM_K] not in (0, 1):
+            return f"Spec ID 15 (stream_k) must be 0 or 1, got {spec_ov[SPEC_ID_STREAM_K]}"
         if genome.quant_type in ("f16", "f32"):
             load_vec_a = 8 if (genome.quant_type == "f16" and (genome.op == "mul_mm_cm1" or profile.fp16_support)) else 4
         elif genome.quant_type in ("q4_K", "q5_K", "q4_0", "q4_1", "q5_1"):
