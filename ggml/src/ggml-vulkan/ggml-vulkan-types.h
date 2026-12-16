@@ -807,7 +807,10 @@ enum fused_mmv_layout {
     FUSED_MMV_LAYOUT_Q4_K = 6,
     FUSED_MMV_LAYOUT_Q6_K = 7,
     FUSED_MMV_LAYOUT_Q6_K_SB8 = 8,
-    FUSED_MMV_LAYOUT_COUNT = 9,
+    FUSED_MMV_LAYOUT_Q5_K = 9,
+    FUSED_MMV_LAYOUT_IQ4_NL = 10,
+    FUSED_MMV_LAYOUT_IQ4_NL_SB8 = 11,
+    FUSED_MMV_LAYOUT_COUNT = 12,
 };
 
 class vk_memory_logger;
@@ -1139,6 +1142,7 @@ struct vk_device_struct {
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f16;
     vk_pipeline pipeline_rms_norm_back_f32;
     vk_pipeline pipeline_l2_norm_f32;
+    std::array<vk_pipeline, 3> pipeline_l2_norm_f32_sg;
 
     // [src/dst 0=fp32,1=fp16,2=bf16]
     vk_pipeline pipeline_unary[GGML_UNARY_OP_COUNT][3];
@@ -1313,6 +1317,8 @@ struct vk_device_struct {
     bool disable_fwht_scale_fusion;
     bool fuse_qkv_mmv = false;
     bool fuse_swiglu_mmv = false;
+    bool fuse_qkv_mmv_explicit = false;
+    bool fuse_swiglu_mmv_explicit = false;
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
