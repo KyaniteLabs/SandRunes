@@ -2216,10 +2216,13 @@ def _patch_amd_rdna2_ggml_vulkan_cpp(
                 new_body_str = "\n".join(new_body) + "\n"
                 body_pat = (
                     r"(?P<orig_body>"
-                    r"(?:                            // Evolved by Sandrune-Evolve[^\n]*\n)?"
-                    r"                            den_rows = \d+u;\n"
+                    r"(?:                            //[^\n]*\n)*"
+                    r"(?:                            mmvq_reduc = [^;\n]+;\n"
+                    r"                            shader\.spv_size = [^;\n]+;\n"
+                    r"                            shader\.spv_data = [^;\n]+;\n)?"
+                    r"                            den_rows = [^;\n]+;\n"
                     r"                            req_sg_int = [^;\n]+;\n"
-                    r"                            mmvq_spec = \{[^}\n]+\};(?:\n                            mmvq_spec\.push_back\([^)]+\);)*\n"
+                    r"                            mmvq_spec = [^;\n]+;(?:\n                            mmvq_spec\.push_back\([^)]+\);)*\n"
                     r")"
                 )
                 exact_br_re = re.compile(

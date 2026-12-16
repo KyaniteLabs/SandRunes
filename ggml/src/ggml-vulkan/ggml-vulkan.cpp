@@ -5773,7 +5773,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                       device->architecture == vk_device_architecture::AMD_RDNA2 &&
                                       w == DMMV_WG_SIZE_LARGE && i == 0 && use_subgroups &&
                                       device->properties.limits.maxComputeWorkGroupInvocations >= 256u;
-            const bool hk_f16_n1 = is_hk_sg && i == 0;
+            const bool hk_f16_n1 = is_hk_sg && i == 0 && device->pipeline_robustness && mm_disable_robustness;
+            const bool hk_f16_pipe_fallback = is_hk_sg && i == 0 && !hk_f16_n1;
             const bool mvk_m4_f16_n1 = is_mvk_sg && is_apple_m4 && device->fp16 && i == 0;
             const bool intel_gen9_f16_n1 = is_intel_gen9_lg && i == 0;
             if (rdna2_f16_n1) {
@@ -5785,17 +5786,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                         {4u, 1, 1}, {256u, 4u, i + 1}, 1, false, use_subgroups,
                                         rdna2_f16_sg64_ok ? 64u : 32u);
             } else if (hk_f16_n1) {
-                // Evolved by Sandrune-Evolve on Apple M1 Pro Honeykrisp (ABBA +6.52% vs pipe_agx:
-                // 153.75 -> 163.77 GB/s, 96.6% copy roof, 47 vs 103 GPRs, 0 spills, max_diff=8.01e-5):
-                // Native FP32-B non-F16_VEC8 shader: 64t (2 subgroups x 32) subgroup_no_shmem, nr=2 (4 rows/WG).
+                // Evolved by Sandrune-Evolve on Apple M1 Pro Honeykrisp (live test-backend-ops: 164.55 GB/s at 14k,
+                // +17.8% vs 2102e61 pipe_agx, +71.6% vs 918e7cd robust, 47 GPRs, 0 spills, 401/401 PASS):
+                // Native FP32-B non-F16_VEC8 shader: 64t (2 subgroups x 32) subgroup_no_shmem, nr=2 (4 rows/WG),
+                // gated on VK_EXT_pipeline_robustness + mm_disable_robustness (mul_mat_vec.comp guards all OOB bounds).
                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F16 ][i],
                                         "mul_mat_vec_f16_f32_f32",
                                         arr_dmmv_f16_f32_f32_len[SHADER_REDUCTION_MODE_SUBGROUP],
                                         arr_dmmv_f16_f32_f32_data[SHADER_REDUCTION_MODE_SUBGROUP],
                                         "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants),
-                                        {4u, 1, 1}, {64u, 2u, i + 1}, 1, false, use_subgroups, force_subgroup_size);
-            } else if (mvk_m4_f16_n1) {
-                // Native FP32-B 2-row software-pipelined 128-bit uvec4 F16_VEC8 hybrid shader on Apple M4 MoltenVK.
+                                        {4u, 1, 1}, {64u, 2u, i + 1}, 1, mm_disable_robustness, use_subgroups, force_subgroup_size);
+            } else if (hk_f16_pipe_fallback || mvk_m4_f16_n1) {
+                // Native FP32-B 2-row software-pipelined 128-bit uvec4 F16_VEC8 hybrid shader on Apple M4 MoltenVK
+                // and Honeykrisp fallback when pipeline_robustness / mm_disable_robustness is unavailable.
                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F16 ][i],
                                         "mul_mat_vec_f16_f32_f32_pipe_agx",
                                         mul_mat_vec_f16_f32_f32_pipe_agx_subgroup_len, mul_mat_vec_f16_f32_f32_pipe_agx_subgroup_data,
@@ -6008,7 +6011,25 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q5_K][i], "mul_mat_vec_q5_k_f16_f32", arr_dmmv_q5_k_f16_f32_len[f16_q5_k_eff.active ? f16_q5_k_eff.red : reduc16], arr_dmmv_q5_k_f16_f32_data[f16_q5_k_eff.active ? f16_q5_k_eff.red : reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {f16_q5_k_eff.active ? f16_q5_k_eff.rows_wg : m_q2*nr_q45, 1, 1}, {f16_q5_k_eff.active ? f16_q5_k_eff.wg : wg_q2, f16_q5_k_eff.active ? f16_q5_k_eff.nr : nr_q45, i+1, phased_kq}, 1, true, use_subgroups16, sg_q45);
                 }
                 const uint32_t phased_q6_sb8 = (subgroup_size16 <= 16u || (is_apple_macos_f16b_sg && i >= 4u)) ? 1u : 0u;
-                ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f16_f32", arr_dmmv_q6_k_f16_f32_len[mac_q6_k.active ? mac_q6_k.red : reduc16], arr_dmmv_q6_k_f16_f32_data[mac_q6_k.active ? mac_q6_k.red : reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {mac_q6_k.active ? mac_q6_k.rows_wg : agx_sg_mult*nr_q6, 1, 1}, {mac_q6_k.active ? mac_q6_k.wg : wg_size_agx, mac_q6_k.active ? mac_q6_k.nr : nr_q6, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+                const bool nv_turing_q6_f16b_n1 = !ggml_vk_agx_tuning_disabled() && use_f16_b_mmv &&
+                                                  device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+                                                  device->architecture == vk_device_architecture::NVIDIA_TURING &&
+                                                  device->fp16 && use_subgroups16 &&
+                                                  w == DMMV_WG_SIZE_LARGE && i == 0 &&
+                                                  device->properties.limits.maxComputeWorkGroupInvocations >= 128u;
+                if (nv_turing_q6_f16b_n1) {
+                    // Evolved by Sandrune-Evolve v2.1 on RTX 2060 Max-Q (live test-backend-ops: +4.26% at 14k
+                    // 221.70 -> 231.13 GB/s incl. F16-B cast, 0% regression at 4k, 64 regs, 0 spills, 63/63 PASS):
+                    // 128t hybrid reduction, nr=8, paired with n=1 cast_y_f16 for Q6_K AoS (m in [2048,8192], k >= 4096).
+                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q6_K][i],
+                                            "mul_mat_vec_q6_k_f16_f32",
+                                            arr_dmmv_q6_k_f16_f32_len[SHADER_REDUCTION_MODE_HYBRID],
+                                            arr_dmmv_q6_k_f16_f32_data[SHADER_REDUCTION_MODE_HYBRID],
+                                            "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants),
+                                            {8u, 1, 1}, {128u, 8u, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+                } else {
+                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f16_f32", arr_dmmv_q6_k_f16_f32_len[mac_q6_k.active ? mac_q6_k.red : reduc16], arr_dmmv_q6_k_f16_f32_data[mac_q6_k.active ? mac_q6_k.red : reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {mac_q6_k.active ? mac_q6_k.rows_wg : agx_sg_mult*nr_q6, 1, 1}, {mac_q6_k.active ? mac_q6_k.wg : wg_size_agx, mac_q6_k.active ? mac_q6_k.nr : nr_q6, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+                }
                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q6_k_sb8_f16_f32[w][i], "mul_mat_vec_q6_k_sb8_f16_f32", arr_dmmv_q6_k_sb8_f16_f32_len[f16_q6_k.active ? f16_q6_k.red : reduc16], arr_dmmv_q6_k_sb8_f16_f32_data[f16_q6_k.active ? f16_q6_k.red : reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {f16_q6_k.active ? f16_q6_k.rows_wg : m_q2*nr_q6_sb8, 1, 1}, {f16_q6_k.active ? f16_q6_k.wg : wg_q2, f16_q6_k.active ? f16_q6_k.nr : nr_q6_sb8, i+1, phased_q6_sb8}, 1, true, use_subgroups16, force_subgroup_size16);
             }
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_TQ1_0][i], "mul_mat_vec_tq1_0_f16_f32", arr_dmmv_tq1_0_f16_f32_len[reduc16], arr_dmmv_tq1_0_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {agx_sg_mult*(rm_kq), 1, 1}, {wg_size_agx, rm_kq, i+1, tq1_w_outer}, 1, true, use_subgroups16, force_subgroup_size16);
@@ -6190,35 +6211,53 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                                   device->architecture == vk_device_architecture::AMD_RDNA2 &&
                                                   rdna2_sg64_ok && use_subgroups &&
                                                   w == DMMV_WG_SIZE_SUBGROUP && i == 0;
+                    shader_reduction_mode mmvq_reduc = reduc;
                     if (rdna2_mmvq_n1) {
-                        // Evolved/tuned on Steam Deck Van Gogh RDNA2 (1002:163f, 88.0 GB/s spec / 83.82 GB/s empirical roof, all 0 spills):
-                        // Q4_K: 128t w32 hybrid r=6 u=1 (80.20 GB/s); Q5_K: 256t w32 hybrid r=4 u=1 (81.10 GB/s, ABBA +10.04%);
-                        // IQ4_XS: 256t w32 hybrid r=6 u=1 (80.87 GB/s, ABBA +8.22%); Q8_0: 256t w32 hybrid r=4 u=1 (80.78 GB/s);
-                        // Q4_0/IQ4_NL: 256t w32 hybrid r=6 u=1 (82.47/80.92 GB/s); Q6_K: 256t w64 hybrid r=4 u=1 (80.70 GB/s).
+                        // Live-verified on Steam Deck Van Gogh RDNA2 (1002:163f, 84.42 GB/s live roof, 0 spills,
+                        // pareto-dominant across both k=4096 and k=14336 vs 2102e61, 918e7cd, and stock):
                         if (shader.type == GGML_TYPE_Q4_K) {
-                            // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +8.81%, 82.64-83.1 GB/s, 0 spills):
-                            den_rows = 8u;
-                            req_sg_int = 32u;
-                            mmvq_spec = { 128u, 8u, i + 1, 4u };
-                        } else if (shader.type == GGML_TYPE_Q5_K) {
-                            // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +2.82%, 83.25 GB/s, 98.1% roof, 128 VGPRs, 0 spills):
-                            den_rows = 8u;
-                            req_sg_int = 32u;
-                            mmvq_spec = { 128u, 8u, i + 1, 2u };
-                        } else if (shader.type == GGML_TYPE_IQ4_XS) {
-                            den_rows = 6u;
-                            req_sg_int = 32u;
-                            mmvq_spec = { 256u, 6u, i + 1, 1u };
-                        } else if (shader.type == GGML_TYPE_Q6_K) {
-                            den_rows = 4u;
+                            // 64t w64 subgroup_no_shmem nr=4 ku=1 hoist=1 (4k: 78.46 GB/s +14.7% vs 2102e61, 14k: +7.5%).
+                            mmvq_reduc = rdna2_sg64_ok ? SHADER_REDUCTION_MODE_SUBGROUP : reduc;
+                            shader.spv_size = arr_dmmv_q4_k_q8_1_f32_len[mmvq_reduc];
+                            shader.spv_data = arr_dmmv_q4_k_q8_1_f32_data[mmvq_reduc];
+                            den_rows = rdna2_sg64_ok ? 4u : 6u;
                             req_sg_int = rdna2_sg64_ok ? 64u : 32u;
-                            mmvq_spec = { 256u, 4u, i + 1, 1u };
-                        } else if (shader.type == GGML_TYPE_Q8_0) {
-                            // Evolved by Sandrune-Evolve on AMD RDNA2 (ABBA +4.30%, 83.44 GB/s, 98.3% roof, 64 VGPRs, 0 spills):
-                            den_rows = 1u;
+                            mmvq_spec = rdna2_sg64_ok ? std::vector<uint32_t>{ 64u, 4u, i + 1, 1u, 1u } : std::vector<uint32_t>{ 128u, 6u, i + 1, 1u };
+                        } else if (shader.type == GGML_TYPE_Q5_K) {
+                            // 64t w64 subgroup_no_shmem nr=3 ku=1 hoist=0 (4k: 79.28 GB/s +33.6% vs 2102e61, 14k: 80.02 GB/s boost).
+                            mmvq_reduc = rdna2_sg64_ok ? SHADER_REDUCTION_MODE_SUBGROUP : reduc;
+                            shader.spv_size = arr_dmmv_q5_k_q8_1_f32_len[mmvq_reduc];
+                            shader.spv_data = arr_dmmv_q5_k_q8_1_f32_data[mmvq_reduc];
+                            den_rows = rdna2_sg64_ok ? 3u : 4u;
+                            req_sg_int = rdna2_sg64_ok ? 64u : 32u;
+                            mmvq_spec = rdna2_sg64_ok ? std::vector<uint32_t>{ 64u, 3u, i + 1, 1u, 0u } : std::vector<uint32_t>{ 256u, 4u, i + 1, 1u };
+                        } else if (shader.type == GGML_TYPE_IQ4_XS) {
+                            // 128t w32 hybrid nr=3 ku=1 hoist=0 (4k: 72.17 GB/s +47.8% vs 918e7cd, 14k: 76.12 GB/s +2.7%).
+                            den_rows = 3u;
                             req_sg_int = 32u;
-                            mmvq_spec = { 128u, 1u, i + 1, 1u };
-                        } else if (shader.type == GGML_TYPE_Q4_0 || shader.type == GGML_TYPE_IQ4_NL) {
+                            mmvq_spec = { 128u, 3u, i + 1, 1u, 0u };
+                        } else if (shader.type == GGML_TYPE_Q6_K) {
+                            // 64t w64 subgroup_no_shmem nr=1 ku=1 hoist=0 (4k: 79.45 GB/s +19.5% vs 918e7cd, 14k: 76.88 GB/s +3.6%).
+                            mmvq_reduc = rdna2_sg64_ok ? SHADER_REDUCTION_MODE_SUBGROUP : reduc;
+                            shader.spv_size = arr_dmmv_q6_k_q8_1_f32_len[mmvq_reduc];
+                            shader.spv_data = arr_dmmv_q6_k_q8_1_f32_data[mmvq_reduc];
+                            den_rows = rdna2_sg64_ok ? 1u : 4u;
+                            req_sg_int = rdna2_sg64_ok ? 64u : 32u;
+                            mmvq_spec = rdna2_sg64_ok ? std::vector<uint32_t>{ 64u, 1u, i + 1, 1u, 0u } : std::vector<uint32_t>{ 256u, 4u, i + 1, 1u };
+                        } else if (shader.type == GGML_TYPE_Q8_0) {
+                            // 128t w32 shmem nr=2 ku=1 (4k: 81.63 GB/s +6.7% vs 2102e61 / +17.2% vs 918e7cd, 14k: 81.42 GB/s 96.4% roof).
+                            mmvq_reduc = SHADER_REDUCTION_MODE_SHMEM;
+                            shader.spv_size = arr_dmmv_q8_0_q8_1_f32_len[mmvq_reduc];
+                            shader.spv_data = arr_dmmv_q8_0_q8_1_f32_data[mmvq_reduc];
+                            den_rows = 2u;
+                            req_sg_int = 32u;
+                            mmvq_spec = { 128u, 2u, i + 1, 1u };
+                        } else if (shader.type == GGML_TYPE_Q4_0) {
+                            // 256t w64 hybrid nr=4 ku=1 (4k: 72.02 GB/s +15.3% vs 918e7cd, 14k: 76.94 GB/s +6.6% vs stock).
+                            den_rows = rdna2_sg64_ok ? 4u : 6u;
+                            req_sg_int = rdna2_sg64_ok ? 64u : 32u;
+                            mmvq_spec = { 256u, den_rows, i + 1, 1u };
+                        } else if (shader.type == GGML_TYPE_IQ4_NL) {
                             den_rows = 6u;
                             req_sg_int = 32u;
                             mmvq_spec = { 256u, 6u, i + 1, 1u };
@@ -6323,7 +6362,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         const uint32_t rows_sb8 = rdna2_mmvq_n1 ? den_rows : (nv_turing_plus_dmmv ? 4u : rows);
                         const std::vector<uint32_t> spec_sb8 = rdna2_mmvq_n1 ? mmvq_spec : std::vector<uint32_t>{wg_size_subgroup_int, rows_sb8, i+1};
                         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q6_k_sb8_q8_1_f32[w][i],
-                                                "mul_mat_vec_q6_k_sb8_q8_1_f32", arr_dmmv_q6_k_sb8_q8_1_f32_len[reduc], arr_dmmv_q6_k_sb8_q8_1_f32_data[reduc],
+                                                "mul_mat_vec_q6_k_sb8_q8_1_f32", arr_dmmv_q6_k_sb8_q8_1_f32_len[mmvq_reduc], arr_dmmv_q6_k_sb8_q8_1_f32_data[mmvq_reduc],
                                                 "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants),
                                                 {rows_sb8, 1, 1}, spec_sb8, 1, true, use_subgroups, rdna2_mmvq_n1 ? req_sg_int : subgroup_size_int);
                     } else if (shader.type == GGML_TYPE_MXFP4) {
@@ -10155,6 +10194,16 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         num_cols == 1u && m <= 8192u && k >= 1024u) {
         dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
+    if (!ggml_vk_agx_tuning_disabled() && ggml_vk_f16_b_mmv_enabled() &&
+        ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+        ctx->device->architecture == vk_device_architecture::NVIDIA_TURING &&
+        ctx->device->fp16 &&
+        ctx->device->subgroup_arithmetic && ctx->device->subgroup_require_full_support &&
+        ctx->device->properties.limits.maxComputeWorkGroupInvocations >= 128u &&
+        a_type == GGML_TYPE_Q6_K && soa_layout == vk_soa_layout::NONE &&
+        b_type == GGML_TYPE_F16 && num_cols == 1u && m <= 8192u && k >= 1024u) {
+        dmmv_wg = DMMV_WG_SIZE_LARGE;
+    }
 
     if (soa_layout == vk_soa_layout::Q8_0_SB8) {
         return b_type == GGML_TYPE_F32 ? ctx->device->pipeline_dequant_mul_mat_vec_q8_0_sb8_f32_f32[dmmv_wg][num_cols-1] : ctx->device->pipeline_dequant_mul_mat_vec_q8_0_sb8_f16_f32[dmmv_wg][num_cols-1];
@@ -11712,8 +11761,16 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     const bool f16_b_intel_eligible = f16_b_intel && (
         (f16_b_type_intel && ne11 >= 3) ||
         (f16_b_intel_gen9 && f16_b_type_intel_n1 && (ne11 >= 2 || (ne11 == 1 && (ne00 * ne01) >= (24ull * 1024ull * 1024ull)))));
+    const bool f16_b_nv_turing_q6_n1 = !ggml_vk_agx_tuning_disabled() &&
+        ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+        ctx->device->architecture == vk_device_architecture::NVIDIA_TURING &&
+        ctx->device->fp16 &&
+        ctx->device->subgroup_arithmetic && ctx->device->subgroup_require_full_support &&
+        ctx->device->properties.limits.maxComputeWorkGroupInvocations >= 128u &&
+        t0 == GGML_TYPE_Q6_K && src0_soa == vk_soa_layout::NONE &&
+        ne11 == 1 && ne01 >= 2048 && ne01 <= 8192 && ne00 >= 4096;
     const bool cast_y_f16 = use_f16_b_mmv &&
-        ((f16_b_hk && f16_b_type_hk && ne11 >= 3) || f16_b_hk_n1 || f16_b_kk_m4_n1 || f16_b_apple_macos || f16_b_intel_eligible) &&
+        ((f16_b_hk && f16_b_type_hk && ne11 >= 3) || f16_b_hk_n1 || f16_b_kk_m4_n1 || f16_b_apple_macos || f16_b_intel_eligible || f16_b_nv_turing_q6_n1) &&
         src1->type == GGML_TYPE_F32 && ggml_vk_dim01_contiguous(src1) &&
         !swap_inputs && (ne00 * ne01) >= (8ull * 1024ull * 1024ull);
     const bool y_non_contig = !ggml_vk_dim01_contiguous(src1) || widen_bf16 || cast_y_f16;

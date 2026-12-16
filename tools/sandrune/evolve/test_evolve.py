@@ -2573,7 +2573,7 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
             r2_u1_txt = r2_u1_patch_p.read_text(encoding="utf-8")
             self.assertIn("-            spec[14] = 1u;  // constantID=14: RDNA2 ROLL_SCALAR_K", r2_u1_txt)
             self.assertNotIn("+            spec[14] = 1u;", r2_u1_txt)
-            self.assertIn("-                            den_rows = 8u;", r2_u1_txt)
+            self.assertIn("-                            den_rows = rdna2_sg64_ok ? 4u : 6u;", r2_u1_txt)
             self.assertIn("+                            den_rows = 4u;", r2_u1_txt)
             self.assertNotIn("                            rows = 4u;", r2_u1_txt)
             self.assertNotIn("MMVQ_ALLOW_HOIST", r2_u1_txt)
