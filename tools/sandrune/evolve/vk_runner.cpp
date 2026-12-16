@@ -28,6 +28,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 // =============================================================================
@@ -1883,11 +1884,39 @@ static uint32_t parse_strict_u32(const std::string& s, const char* flag) {
         throw std::runtime_error(std::string("Invalid uint32 for ") + flag + ": " + s);
     }
     size_t pos = 0;
-    unsigned long long v = std::stoull(s, &pos, 10);
+    unsigned long long v = 0;
+    try {
+        v = std::stoull(s, &pos, 10);
+    } catch (const std::exception&) {
+        throw std::runtime_error(std::string("Invalid uint32 for ") + flag + ": " + s);
+    }
     if (pos != s.size() || v > std::numeric_limits<uint32_t>::max()) {
         throw std::runtime_error(std::string("Invalid uint32 for ") + flag + ": " + s);
     }
     return uint32_t(v);
+}
+
+static std::vector<std::pair<uint32_t, uint32_t>> parse_spec_map(const std::string& raw_m, const char* flag) {
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    std::unordered_set<uint32_t> seen_ids;
+    std::stringstream ss(raw_m);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        if (tok.empty()) continue;
+        size_t eq = tok.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 >= tok.size()) {
+            throw std::runtime_error(std::string("Invalid ") + flag + " token (expected id=val): " + tok);
+        }
+        std::string id_flag = std::string(flag) + " id";
+        std::string val_flag = std::string(flag) + " val";
+        uint32_t sid = parse_strict_u32(tok.substr(0, eq), id_flag.c_str());
+        uint32_t sval = parse_strict_u32(tok.substr(eq + 1), val_flag.c_str());
+        if (!seen_ids.insert(sid).second) {
+            throw std::runtime_error(std::string("Duplicate constant ID in ") + flag + ": " + std::to_string(sid));
+        }
+        out.push_back({sid, sval});
+    }
+    return out;
 }
 
 static double parse_strict_double(const std::string& s, const char* flag) {
@@ -2017,20 +2046,7 @@ int main(int argc, char** argv) {
             else if (a == "--spv" || a == "--spv-a") spec_a.spv_path = need(a.c_str());
             else if (a == "--spec") spec_a.specs = parse_csv_u32(need("--spec"));
             else if (a == "--spec-map") {
-                spec_a.spec_map.clear();
-                std::string raw_m = need("--spec-map");
-                std::stringstream ss(raw_m);
-                std::string tok;
-                while (std::getline(ss, tok, ',')) {
-                    if (tok.empty()) continue;
-                    size_t eq = tok.find('=');
-                    if (eq == std::string::npos || eq == 0 || eq + 1 >= tok.size()) {
-                        throw std::runtime_error("Invalid --spec-map token (expected id=val): " + tok);
-                    }
-                    uint32_t sid = parse_strict_u32(tok.substr(0, eq), "--spec-map id");
-                    uint32_t sval = parse_strict_u32(tok.substr(eq + 1), "--spec-map val");
-                    spec_a.spec_map.push_back({sid, sval});
-                }
+                spec_a.spec_map = parse_spec_map(need("--spec-map"), "--spec-map");
             }
             else if (a == "--wg-denoms") parse_wg3(need("--wg-denoms"), spec_a.wg_denom_0, spec_a.wg_denom_1, spec_a.wg_denom_2);
             else if (a == "--req-sg") spec_a.required_subgroup_size = parse_strict_u32(need("--req-sg"), "--req-sg");
@@ -2038,20 +2054,7 @@ int main(int argc, char** argv) {
             else if (a == "--spv-b") { spec_b.spv_path = need("--spv-b"); has_b = true; }
             else if (a == "--spec-b") { spec_b.specs = parse_csv_u32(need("--spec-b")); has_b_override = true; }
             else if (a == "--spec-map-b") {
-                spec_b.spec_map.clear();
-                std::string raw_m = need("--spec-map-b");
-                std::stringstream ss(raw_m);
-                std::string tok;
-                while (std::getline(ss, tok, ',')) {
-                    if (tok.empty()) continue;
-                    size_t eq = tok.find('=');
-                    if (eq == std::string::npos || eq == 0 || eq + 1 >= tok.size()) {
-                        throw std::runtime_error("Invalid --spec-map-b token (expected id=val): " + tok);
-                    }
-                    uint32_t sid = parse_strict_u32(tok.substr(0, eq), "--spec-map-b id");
-                    uint32_t sval = parse_strict_u32(tok.substr(eq + 1), "--spec-map-b val");
-                    spec_b.spec_map.push_back({sid, sval});
-                }
+                spec_b.spec_map = parse_spec_map(need("--spec-map-b"), "--spec-map-b");
                 has_b_override = true;
             }
             else if (a == "--wg-denoms-b") { parse_wg3(need("--wg-denoms-b"), spec_b.wg_denom_0, spec_b.wg_denom_1, spec_b.wg_denom_2); has_b_override = true; }

@@ -451,9 +451,17 @@ def _cmd_unified_gate(args: argparse.Namespace) -> int:
     trace = json.loads(Path(args.trace).read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
     bindings = None
     if args.candidate_spv:
+        spv_path = Path(args.candidate_spv)
+        if not spv_path.is_file():
+            err_msg = f"candidate_spv_not_found:{spv_path}"
+            if args.json:
+                print(json.dumps({"admitted": False, "reasons": [err_msg]}, sort_keys=True))
+            else:
+                print(f"[REJECTED] {args.candidate_id}: {err_msg}")
+            return 1
         bindings = ArtifactBindings(
             target_profile=args.expected_cert_profile,
-            candidate_spv_bytes=Path(args.candidate_spv).read_bytes(),
+            candidate_spv_bytes=spv_path.read_bytes(),
         )
     verdict = admit_evolved_candidate(
         candidate_id=args.candidate_id,
@@ -567,7 +575,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ug.add_argument("--compiler-ok", action="store_true", default=False, help="Explicitly attest shader compilation succeeded (fail-closed default False)")
     sp_ug.add_argument("--numerical-pass", action="store_true", default=False, help="Explicitly attest numerical parity passed (fail-closed default False)")
     sp_ug.add_argument("--non-regression-pass", action="store_true", default=False, help="Explicitly attest non-regression check passed (fail-closed default False)")
-    sp_ug.add_argument("--candidate-spv", default=None, help="Optional .spv file for ArtifactBindings hash check")
+    sp_ug.add_argument("--candidate-spv", default=None, help="Required .spv file for ArtifactBindings hash and semantic verification (omitting fails closed)")
     sp_ug.add_argument("--expected-cert-profile", default=None)
     sp_ug.add_argument("--json", action="store_true")
     sp_ug.set_defaults(func=_cmd_unified_gate)

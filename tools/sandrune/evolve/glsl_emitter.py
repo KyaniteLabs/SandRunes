@@ -328,7 +328,7 @@ def validate_matmul_spirv_semantics(
     *,
     op: Optional[str] = None,
 ) -> Tuple[bool, Tuple[str, ...]]:
-    """Fail-closed binary SPIR-V semantic check verifying compute entry, storage bindings, store, compute, and barriers."""
+    """Fail-closed binary SPIR-V verifier: compute entry, SSBO bindings, SSA load->compute->store taint, and barriers."""
     if not is_valid_spirv_bytes(spv_bytes):
         return False, ("spv_invalid_header",)
 
@@ -339,6 +339,10 @@ def validate_matmul_spirv_semantics(
     OP_EXT_INST = 12
     OP_ENTRY_POINT = 15
     OP_TYPE_POINTER = 32
+    OP_FUNCTION = 54
+    OP_FUNCTION_PARAMETER = 55
+    OP_FUNCTION_END = 56
+    OP_FUNCTION_CALL = 57
     OP_VARIABLE = 59
     OP_LOAD = 61
     OP_STORE = 62
@@ -346,29 +350,75 @@ def validate_matmul_spirv_semantics(
     OP_IN_BOUNDS_ACCESS_CHAIN = 66
     OP_PTR_ACCESS_CHAIN = 67
     OP_DECORATE = 71
+    OP_VECTOR_EXTRACT_DYNAMIC = 77
+    OP_VECTOR_INSERT_DYNAMIC = 78
+    OP_VECTOR_SHUFFLE = 79
+    OP_COMPOSITE_CONSTRUCT = 80
+    OP_COMPOSITE_EXTRACT = 81
+    OP_COMPOSITE_INSERT = 82
     OP_COPY_OBJECT = 83
-    OP_IADD = 128
-    OP_FADD = 129
-    OP_ISUB = 130
-    OP_FSUB = 131
-    OP_IMUL = 132
-    OP_FMUL = 133
+    OP_SELECT = 169
     OP_BITCOUNT = 205
     OP_CONTROL_BARRIER = 224
     OP_PHI = 245
+    OP_RETURN_VALUE = 254
     OP_SDOT = 4450
     OP_UDOT = 4451
     OP_SUDOT = 4452
+    OP_SDOT_ACC_SAT = 4453
+    OP_UDOT_ACC_SAT = 4454
+    OP_SUDOT_ACC_SAT = 4455
+    OP_COOPMAT_LOAD_KHR = 4457
+    OP_COOPMAT_STORE_KHR = 4458
     OP_COOPMAT_MULADD_KHR = 4459
+    OP_COOPMAT_LOAD_NV = 5357
+    OP_COOPMAT_STORE_NV = 5358
     OP_COOPMAT_MULADD_NV = 5360
+
     DEC_BINDING = 33
     DEC_BLOCK = 2
     DEC_BUFFER_BLOCK = 3
     SC_UNIFORM = 2
     SC_WORKGROUP = 4
+    SC_PRIVATE = 6
+    SC_FUNCTION = 7
     SC_STORAGE_BUFFER = 12
     EXEC_MODEL_GLCOMPUTE = 5
     GLSL_STD_450_FMA = 50
+
+    # Multiply / FMA / dot / coopmat / popcount compute ops that seed computed_from_inputs
+    COMPUTE_SEED_OPS = frozenset({
+        132,  # OpIMul
+        133,  # OpFMul
+        142,  # OpVectorTimesScalar
+        143,  # OpMatrixTimesScalar
+        144,  # OpVectorTimesMatrix
+        145,  # OpMatrixTimesVector
+        146,  # OpMatrixTimesMatrix
+        148,  # OpDot
+        OP_BITCOUNT,
+        OP_SDOT,
+        OP_UDOT,
+        OP_SUDOT,
+        OP_SDOT_ACC_SAT,
+        OP_UDOT_ACC_SAT,
+        OP_SUDOT_ACC_SAT,
+        OP_COOPMAT_MULADD_KHR,
+        OP_COOPMAT_MULADD_NV,
+    })
+
+    # Standard value-propagating ops (ops[2:] are all value operands)
+    PROPAGATE_ALL_OPS = frozenset({
+        OP_VECTOR_EXTRACT_DYNAMIC,
+        OP_VECTOR_INSERT_DYNAMIC,
+        OP_COMPOSITE_CONSTRUCT,
+        OP_COPY_OBJECT,
+        109, 110, 111, 112, 113, 114, 115, 116,  # Convert / QuantizeToF16
+        124,  # OpBitcast
+        126, 127, 128, 129, 130, 131, 134, 135, 136,  # Negate / Add / Sub / Div
+        194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204,  # Shifts / Bitwise / BitField
+        337, 338, 345, 346, 347, 348, 349, 350, 351, 352, 364, 365,  # Subgroup ops
+    })
 
     has_compute_entry = False
     glsl_std_ids: set[int] = set()
@@ -378,15 +428,11 @@ def validate_matmul_spirv_semantics(
     var_storage_class: Dict[int, int] = {}
     var_type_id: Dict[int, int] = {}
     var_binding: Dict[int, int] = {}
-    ptr_root_var: Dict[int, int] = {}
 
-    storage_load_bindings: set[int] = set()
-    storage_store_bindings: set[int] = set()
-    any_storage_load = False
-    any_storage_store = False
+    fn_params: Dict[int, List[int]] = {}
+    fn_returns: Dict[int, List[int]] = {}
     has_workgroup_var = False
     has_barrier = False
-    has_compute_op = False
 
     idx = 5
     insns: List[Tuple[int, Tuple[int, ...]]] = []
@@ -400,7 +446,8 @@ def validate_matmul_spirv_semantics(
         insns.append((opcode, ops))
         idx += wc
 
-    # Pass 1: declarations, decorations, types, variables
+    # Pass 1: declarations, decorations, types, variables, and function signatures
+    cur_fn: Optional[int] = None
     for opcode, ops in insns:
         if opcode == OP_ENTRY_POINT and len(ops) >= 2 and ops[0] == EXEC_MODEL_GLCOMPUTE:
             has_compute_entry = True
@@ -424,9 +471,24 @@ def validate_matmul_spirv_semantics(
             var_type_id[res_id] = res_ty
             if sc == SC_WORKGROUP:
                 has_workgroup_var = True
+        elif opcode == OP_CONTROL_BARRIER:
+            has_barrier = True
+        elif opcode == OP_FUNCTION and len(ops) >= 2:
+            cur_fn = ops[1]
+            fn_params[cur_fn] = []
+            fn_returns[cur_fn] = []
+        elif opcode == OP_FUNCTION_PARAMETER and len(ops) >= 2 and cur_fn is not None:
+            fn_params[cur_fn].append(ops[1])
+        elif opcode == OP_RETURN_VALUE and len(ops) >= 1 and cur_fn is not None:
+            fn_returns[cur_fn].append(ops[0])
+        elif opcode == OP_FUNCTION_END:
+            cur_fn = None
 
     storage_vars: set[int] = set()
+    mem_vars: set[int] = set()  # Workgroup / Function / Private memory slots
     bound_storage_bindings: set[int] = set()
+    ptr_root_var: Dict[int, int] = {}
+
     for vid, sc in var_storage_class.items():
         is_ssbo = sc == SC_STORAGE_BUFFER
         if not is_ssbo and sc == SC_UNIFORM:
@@ -438,57 +500,188 @@ def validate_matmul_spirv_semantics(
             ptr_root_var[vid] = vid
             if vid in var_binding:
                 bound_storage_bindings.add(var_binding[vid])
+        elif sc in (SC_WORKGROUP, SC_FUNCTION, SC_PRIVATE):
+            mem_vars.add(vid)
+            ptr_root_var[vid] = vid
 
-    # Pass 2: propagate storage-buffer pointer lineage and inspect loads/stores/compute/barriers
-    for opcode, ops in insns:
-        if opcode in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN, OP_PTR_ACCESS_CHAIN) and len(ops) >= 3:
-            res_id, base = ops[1], ops[2]
-            if base in ptr_root_var:
-                ptr_root_var[res_id] = ptr_root_var[base]
-        elif opcode == OP_COPY_OBJECT and len(ops) >= 3:
-            res_id, src = ops[1], ops[2]
-            if src in ptr_root_var:
-                ptr_root_var[res_id] = ptr_root_var[src]
-        elif opcode == OP_PHI and len(ops) >= 4:
-            res_id = ops[1]
-            for i in range(2, len(ops), 2):
-                if ops[i] in ptr_root_var:
-                    ptr_root_var[res_id] = ptr_root_var[ops[i]]
-                    break
-        elif opcode == OP_LOAD and len(ops) >= 3:
-            ptr = ops[2]
-            root = ptr_root_var.get(ptr)
-            if root is not None:
-                any_storage_load = True
-                if root in var_binding:
-                    storage_load_bindings.add(var_binding[root])
-        elif opcode == OP_STORE and len(ops) >= 2:
-            ptr = ops[0]
-            root = ptr_root_var.get(ptr)
-            if root is not None:
-                any_storage_store = True
-                if root in var_binding:
-                    storage_store_bindings.add(var_binding[root])
-        elif opcode == OP_CONTROL_BARRIER:
-            has_barrier = True
-        elif opcode in (
-            OP_FMUL,
-            OP_FADD,
-            OP_FSUB,
-            OP_IMUL,
-            OP_IADD,
-            OP_ISUB,
-            OP_BITCOUNT,
-            OP_SDOT,
-            OP_UDOT,
-            OP_SUDOT,
-            OP_COOPMAT_MULADD_KHR,
-            OP_COOPMAT_MULADD_NV,
-        ):
-            has_compute_op = True
-        elif opcode == OP_EXT_INST and len(ops) >= 4:
-            if ops[2] in glsl_std_ids and ops[3] == GLSL_STD_450_FMA:
+    # Pass 2: fixed-point SSA + memory-slot + inter-procedural load -> compute -> store taint analysis
+    input_tainted: set[int] = set()
+    computed_from_inputs: set[int] = set()
+    var_input_tainted: set[int] = set()
+    var_computed_tainted: set[int] = set()
+    storage_load_bindings: set[int] = set()
+    storage_store_bindings: set[int] = set()
+    binding2_computed_store = False
+    any_storage_load = False
+    any_storage_store = False
+    has_compute_op = False
+
+    for _iter in range(32):
+        changed = False
+        for opcode, ops in insns:
+            if opcode in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN, OP_PTR_ACCESS_CHAIN) and len(ops) >= 3:
+                res_id, base = ops[1], ops[2]
+                if base in ptr_root_var and ptr_root_var.get(res_id) != ptr_root_var[base]:
+                    ptr_root_var[res_id] = ptr_root_var[base]
+                    changed = True
+            elif opcode == OP_COPY_OBJECT and len(ops) >= 3:
+                res_id, src = ops[1], ops[2]
+                if src in ptr_root_var and ptr_root_var.get(res_id) != ptr_root_var[src]:
+                    ptr_root_var[res_id] = ptr_root_var[src]
+                    changed = True
+                if src in input_tainted and res_id not in input_tainted:
+                    input_tainted.add(res_id)
+                    changed = True
+                if src in computed_from_inputs and res_id not in computed_from_inputs:
+                    computed_from_inputs.add(res_id)
+                    changed = True
+            elif opcode == OP_PHI and len(ops) >= 4:
+                res_id = ops[1]
+                phi_vals = ops[2::2]
+                for pv in phi_vals:
+                    if pv in ptr_root_var and res_id not in ptr_root_var:
+                        ptr_root_var[res_id] = ptr_root_var[pv]
+                        changed = True
+                    if pv in input_tainted and res_id not in input_tainted:
+                        input_tainted.add(res_id)
+                        changed = True
+                    if pv in computed_from_inputs and res_id not in computed_from_inputs:
+                        computed_from_inputs.add(res_id)
+                        changed = True
+            elif opcode == OP_FUNCTION_CALL and len(ops) >= 3:
+                res_id, fn_id = ops[1], ops[2]
+                args = ops[3:]
+                params = fn_params.get(fn_id, [])
+                for p_id, a_id in zip(params, args):
+                    if a_id in ptr_root_var and p_id not in ptr_root_var:
+                        ptr_root_var[p_id] = ptr_root_var[a_id]
+                        changed = True
+                    if a_id in input_tainted and p_id not in input_tainted:
+                        input_tainted.add(p_id)
+                        changed = True
+                    if a_id in computed_from_inputs and p_id not in computed_from_inputs:
+                        computed_from_inputs.add(p_id)
+                        changed = True
+                for rv in fn_returns.get(fn_id, []):
+                    if rv in input_tainted and res_id not in input_tainted:
+                        input_tainted.add(res_id)
+                        changed = True
+                    if rv in computed_from_inputs and res_id not in computed_from_inputs:
+                        computed_from_inputs.add(res_id)
+                        changed = True
+            elif opcode in (OP_LOAD, OP_COOPMAT_LOAD_KHR, OP_COOPMAT_LOAD_NV) and len(ops) >= 3:
+                res_id, ptr = ops[1], ops[2]
+                root = ptr_root_var.get(ptr)
+                if root in storage_vars:
+                    any_storage_load = True
+                    b_idx = var_binding.get(root)
+                    if b_idx is not None:
+                        storage_load_bindings.add(b_idx)
+                    # Input SSBO bindings (0, 1, or any non-output binding) seed input_tainted
+                    if b_idx != 2 and res_id not in input_tainted:
+                        input_tainted.add(res_id)
+                        changed = True
+                elif root in mem_vars:
+                    if root in var_input_tainted and res_id not in input_tainted:
+                        input_tainted.add(res_id)
+                        changed = True
+                    if root in var_computed_tainted and res_id not in computed_from_inputs:
+                        computed_from_inputs.add(res_id)
+                        changed = True
+            elif opcode in (OP_STORE, OP_COOPMAT_STORE_KHR, OP_COOPMAT_STORE_NV) and len(ops) >= 2:
+                ptr, val = ops[0], ops[1]
+                root = ptr_root_var.get(ptr)
+                if root in storage_vars:
+                    any_storage_store = True
+                    b_idx = var_binding.get(root)
+                    if b_idx is not None:
+                        storage_store_bindings.add(b_idx)
+                    if b_idx == 2 and val in computed_from_inputs:
+                        binding2_computed_store = True
+                elif root in mem_vars:
+                    if val in input_tainted and root not in var_input_tainted:
+                        var_input_tainted.add(root)
+                        changed = True
+                    if val in computed_from_inputs and root not in var_computed_tainted:
+                        var_computed_tainted.add(root)
+                        changed = True
+            elif opcode in COMPUTE_SEED_OPS and len(ops) >= 3:
                 has_compute_op = True
+                res_id = ops[1]
+                data_ops = ops[2:]
+                if any(o in input_tainted or o in computed_from_inputs for o in data_ops):
+                    if res_id not in input_tainted:
+                        input_tainted.add(res_id)
+                        changed = True
+                    if res_id not in computed_from_inputs:
+                        computed_from_inputs.add(res_id)
+                        changed = True
+            elif opcode == OP_EXT_INST and len(ops) >= 4:
+                res_id = ops[1]
+                data_ops = ops[4:]
+                is_fma = ops[2] in glsl_std_ids and ops[3] == GLSL_STD_450_FMA
+                if is_fma:
+                    has_compute_op = True
+                    if any(o in input_tainted or o in computed_from_inputs for o in data_ops):
+                        if res_id not in input_tainted:
+                            input_tainted.add(res_id)
+                            changed = True
+                        if res_id not in computed_from_inputs:
+                            computed_from_inputs.add(res_id)
+                            changed = True
+                elif ops[2] in glsl_std_ids:
+                    if any(o in input_tainted for o in data_ops) and res_id not in input_tainted:
+                        input_tainted.add(res_id)
+                        changed = True
+                    if any(o in computed_from_inputs for o in data_ops) and res_id not in computed_from_inputs:
+                        computed_from_inputs.add(res_id)
+                        changed = True
+            elif opcode == OP_VECTOR_SHUFFLE and len(ops) >= 4:
+                res_id = ops[1]
+                data_ops = (ops[2], ops[3])
+                if any(o in input_tainted for o in data_ops) and res_id not in input_tainted:
+                    input_tainted.add(res_id)
+                    changed = True
+                if any(o in computed_from_inputs for o in data_ops) and res_id not in computed_from_inputs:
+                    computed_from_inputs.add(res_id)
+                    changed = True
+            elif opcode == OP_COMPOSITE_EXTRACT and len(ops) >= 3:
+                res_id, comp = ops[1], ops[2]
+                if comp in input_tainted and res_id not in input_tainted:
+                    input_tainted.add(res_id)
+                    changed = True
+                if comp in computed_from_inputs and res_id not in computed_from_inputs:
+                    computed_from_inputs.add(res_id)
+                    changed = True
+            elif opcode == OP_COMPOSITE_INSERT and len(ops) >= 4:
+                res_id = ops[1]
+                data_ops = (ops[2], ops[3])
+                if any(o in input_tainted for o in data_ops) and res_id not in input_tainted:
+                    input_tainted.add(res_id)
+                    changed = True
+                if any(o in computed_from_inputs for o in data_ops) and res_id not in computed_from_inputs:
+                    computed_from_inputs.add(res_id)
+                    changed = True
+            elif opcode == OP_SELECT and len(ops) >= 5:
+                res_id = ops[1]
+                data_ops = (ops[3], ops[4])
+                if any(o in input_tainted for o in data_ops) and res_id not in input_tainted:
+                    input_tainted.add(res_id)
+                    changed = True
+                if any(o in computed_from_inputs for o in data_ops) and res_id not in computed_from_inputs:
+                    computed_from_inputs.add(res_id)
+                    changed = True
+            elif opcode in PROPAGATE_ALL_OPS and len(ops) >= 3:
+                res_id = ops[1]
+                data_ops = ops[2:]
+                if any(o in input_tainted for o in data_ops) and res_id not in input_tainted:
+                    input_tainted.add(res_id)
+                    changed = True
+                if any(o in computed_from_inputs for o in data_ops) and res_id not in computed_from_inputs:
+                    computed_from_inputs.add(res_id)
+                    changed = True
+        if not changed:
+            break
 
     reasons: List[str] = []
     if not has_compute_entry:
@@ -505,7 +698,10 @@ def validate_matmul_spirv_semantics(
         reasons.append("spv_missing_binding2_output_store")
     if not has_compute_op:
         reasons.append("spv_missing_matmul_compute")
-    if op in ("mul_mm_cm1", "mul_mm_scalar", "mul_mmq") and has_workgroup_var and not has_barrier:
+    elif 2 in storage_store_bindings and not binding2_computed_store:
+        reasons.append("output_not_derived_from_input_compute")
+    # Unconditional barrier invariant: any shader using Workgroup shmem MUST contain OpControlBarrier
+    if has_workgroup_var and not has_barrier:
         reasons.append("spv_missing_workgroup_barrier")
 
     return len(reasons) == 0, tuple(reasons)
@@ -1666,8 +1862,12 @@ def emit_glsl_source(
         defines = [
             f"DATA_A_{genome.quant_type.upper()}=1",
             "D_TYPE=float",
+            "ACC_TYPE=float",
+            "ACC_TYPEV4=vec4",
+            "B_TYPE=block_q8_1_x4",
             "FLOAT_TYPE=float16_t" if prof.fp16_support else "FLOAT_TYPE=float",
             "FLOAT_TYPEV2=f16vec2" if prof.fp16_support else "FLOAT_TYPEV2=vec2",
+            "FLOAT_TYPE_VEC2=f16vec2" if prof.fp16_support else "FLOAT_TYPE_VEC2=vec2",
             "FLOAT16=1" if prof.fp16_support else "FLOAT16=0",
         ]
         return glsl_src, defines, "vulkan1.2", True

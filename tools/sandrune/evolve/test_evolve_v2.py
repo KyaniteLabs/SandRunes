@@ -4,8 +4,13 @@
 from __future__ import annotations
 
 import copy
+import json
+import os
 import random
 import shutil
+import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -85,7 +90,11 @@ from tools.sandrune.evolve.test_bootstrap_evolve import (
     _build_valid_trace,
     _minimal_spv_bytes,
 )
-from tools.sandrune.evolve.unified_gate import admit_evolved_candidate
+from tools.sandrune.evolve.unified_gate import (
+    admit_evolved_candidate,
+    build_bootstrap_evolution_db,
+)
+from tools.sandrune.verify_spirv.cert_checker import ArtifactBindings
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -950,6 +959,430 @@ class TestEvolveV2P1SearchAndExpressiveness(unittest.TestCase):
         ids_a = [c["genome_id"] for c in r_a["evaluations"]]
         ids_b = [c["genome_id"] for c in r_b["evaluations"]]
         self.assertNotEqual(ids_a, ids_b)
+
+
+def _spv_insn(opcode: int, *operands: int) -> List[int]:
+    return [((1 + len(operands)) << 16) | (opcode & 0xFFFF), *operands]
+
+
+def _spv_str_words(text: str) -> List[int]:
+    raw = text.encode("utf-8") + b"\x00"
+    while (len(raw) % 4) != 0:
+        raw += b"\x00"
+    return list(struct.unpack(f"<{len(raw) // 4}I", raw))
+
+
+def _build_adversarial_spv(
+    *,
+    mode: str,
+) -> bytes:
+    """Construct adversarial SPIR-V 1.3 modules for P0-1b taint and barrier regression tests."""
+    words: List[int] = []
+    words += _spv_insn(17, 1)  # OpCapability Shader
+    words += _spv_insn(11, 1, *_spv_str_words("GLSL.std.450"))
+    words += _spv_insn(14, 0, 1)  # Logical GLSL450
+    words += _spv_insn(15, 5, 2, *_spv_str_words("main"), 7)  # GLCompute
+    words += _spv_insn(16, 2, 17, 1, 1, 1)
+    words += _spv_insn(71, 7, 11, 28)  # GlobalInvocationId
+    words += _spv_insn(71, 20, 2)  # Block
+    words += _spv_insn(71, 23, 34, 0)
+    words += _spv_insn(71, 23, 33, 0)  # Binding 0
+    words += _spv_insn(71, 24, 34, 0)
+    words += _spv_insn(71, 24, 33, 1)  # Binding 1
+    words += _spv_insn(71, 25, 34, 0)
+    words += _spv_insn(71, 25, 33, 2)  # Binding 2
+    words += _spv_insn(19, 3)  # TypeVoid
+    words += _spv_insn(33, 4, 3)  # TypeFunction
+    words += _spv_insn(21, 5, 32, 0)  # uint
+    words += _spv_insn(23, 6, 5, 3)  # uvec3
+    words += _spv_insn(32, 8, 1, 6)  # ptr Input uvec3
+    words += _spv_insn(22, 19, 32)  # float
+    words += _spv_insn(30, 20, 19)  # struct { float }
+    words += _spv_insn(32, 21, 12, 20)  # ptr SSBO struct
+    words += _spv_insn(32, 22, 12, 19)  # ptr SSBO float
+    words += _spv_insn(32, 35, 4, 19)  # ptr Workgroup float
+    words += _spv_insn(43, 5, 9, 0)  # uint 0
+    words += _spv_insn(43, 19, 36, 0)  # float 0.0
+    words += _spv_insn(59, 8, 7, 1)  # Input var
+    words += _spv_insn(59, 21, 23, 12)  # SSBO 0
+    words += _spv_insn(59, 21, 24, 12)  # SSBO 1
+    words += _spv_insn(59, 21, 25, 12)  # SSBO 2
+    if mode == "workgroup_no_barrier":
+        words += _spv_insn(59, 35, 37, 4)  # Workgroup var (SC=4)
+    words += _spv_insn(54, 3, 2, 0, 4)  # OpFunction
+    words += _spv_insn(248, 11)  # OpLabel
+    words += _spv_insn(65, 22, 26, 23, 9)  # AccessChain A
+    words += _spv_insn(61, 19, 27, 26)  # Load A
+    words += _spv_insn(65, 22, 28, 24, 9)  # AccessChain B
+    words += _spv_insn(61, 19, 29, 28)  # Load B
+    words += _spv_insn(65, 22, 32, 25, 9)  # AccessChain D
+    if mode == "iadd_const_store":
+        # Unused loads, bare OpIAdd %zero %zero, store constant 0.0 to binding 2
+        words += _spv_insn(128, 5, 30, 9, 9)  # OpIAdd 0 + 0
+        words += _spv_insn(62, 32, 36)  # OpStore D <- 0.0 (not derived from inputs!)
+    elif mode == "fmul_const_store":
+        # Unused loads, OpFMul on constant 0.0 * 0.0, store constant result to binding 2
+        words += _spv_insn(133, 19, 30, 36, 36)  # OpFMul 0.0 * 0.0
+        words += _spv_insn(62, 32, 30)  # OpStore D <- const_mul (not derived from inputs!)
+    elif mode == "workgroup_no_barrier":
+        # Real load->mul->shmem->load->store, but MISSING OpControlBarrier!
+        words += _spv_insn(133, 19, 30, 27, 29)  # OpFMul A * B
+        words += _spv_insn(62, 37, 30)  # OpStore Workgroup
+        words += _spv_insn(61, 19, 31, 37)  # OpLoad Workgroup (no barrier!)
+        words += _spv_insn(62, 32, 31)  # OpStore D
+    else:
+        raise ValueError(f"Unknown mode {mode!r}")
+    words += _spv_insn(253)  # OpReturn
+    words += _spv_insn(56)  # OpFunctionEnd
+    header = [0x07230203, 0x00010300, 0x000D0000, 40, 0]
+    return struct.pack(f"<{len(header) + len(words)}I", *(header + words))
+
+
+class TestGLM54AdversarialAuditRegressions(unittest.TestCase):
+    """Direct reproductions of every P0/P1/P2 finding from the GLM 5.4 adversarial audit."""
+
+    def test_p0_1a_missing_candidate_spv_rejected_at_all_four_entry_points(self) -> None:
+        sealed = seal_runtime_profile(get_reference_probe("apple_m4_kk"))
+        gpu_prof, _, _, _ = verify_sealed_profile(sealed)
+        cert, valid_bindings = _build_valid_proof_cert(target_profile="apple_agx_0x6f_coopmat", status="proved")
+        trace = _build_valid_trace(valid_bindings.candidate_spv_sha256 or "")
+
+        # 1. admit_evolved_candidate with bindings=None, candidate_spv_bytes=None, and b""
+        for bad_bind in (
+            None,
+            ArtifactBindings(
+                spec_id=valid_bindings.spec_id,
+                target_profile=valid_bindings.target_profile,
+                candidate_spv_sha256=valid_bindings.candidate_spv_sha256,
+                candidate_spv_bytes=None,
+            ),
+            ArtifactBindings(
+                spec_id=valid_bindings.spec_id,
+                target_profile=valid_bindings.target_profile,
+                candidate_spv_sha256=valid_bindings.candidate_spv_sha256,
+                candidate_spv_bytes=b"",
+            ),
+        ):
+            v = admit_evolved_candidate(
+                candidate_id="cand_no_spv",
+                island=gpu_prof.name,
+                shape_regime="decode_q4",
+                kernel_family="mul_mm_cm1",
+                profile=gpu_prof,
+                cert=cert,
+                trace=trace,
+                measured_us=120.0,
+                bytes_moved=8.0e6,
+                flops=1.0e8,
+                baseline_us=140.0,
+                compiler_ok=True,
+                numerical_pass=True,
+                non_regression_pass=True,
+                bindings=bad_bind,
+            )
+            self.assertFalse(v.admitted)
+            self.assertIn("missing_candidate_spv_bytes", v.reasons)
+
+        # 2. build_bootstrap_evolution_db rejects record omitting bindings
+        db = build_bootstrap_evolution_db(
+            sealed,
+            measurements=[
+                {
+                    "candidate_id": "db_no_spv",
+                    "island": gpu_prof.name,
+                    "shape_regime": "decode_q4",
+                    "kernel_family": "mul_mm_cm1",
+                    "cert": cert,
+                    "trace": trace,
+                    "measured_us": 120.0,
+                    "bytes_moved": 8.0e6,
+                    "flops": 1.0e8,
+                    "baseline_us": 140.0,
+                    "compiler_ok": True,
+                    "numerical_pass": True,
+                    "non_regression_pass": True,
+                    "bindings": None,
+                }
+            ],
+        )
+        self.assertEqual(len(db.retained_candidates()), 0)
+        self.assertEqual(len(db.rejected_log), 1)
+        self.assertIn("missing_candidate_spv_bytes", db.rejected_log[0].reasons)
+
+        # 3. CLI unified-gate without --candidate-spv fails closed with exit code 1
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            prof_p = td_p / "prof.json"
+            cert_p = td_p / "cert.json"
+            trace_p = td_p / "trace.json"
+            prof_p.write_text(json.dumps(sealed), encoding="utf-8")
+            cert_p.write_text(json.dumps(cert), encoding="utf-8")
+            trace_p.write_text(json.dumps(trace.to_dict()), encoding="utf-8")
+            p_cli = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "tools.sandrune.evolve",
+                    "unified-gate",
+                    "--profile",
+                    str(prof_p),
+                    "--island",
+                    gpu_prof.name,
+                    "--cert",
+                    str(cert_p),
+                    "--trace",
+                    str(trace_p),
+                    "--measured-us",
+                    "120.0",
+                    "--bytes-moved",
+                    "8000000",
+                    "--flops",
+                    "100000000",
+                    "--baseline-us",
+                    "140.0",
+                    "--compiler-ok",
+                    "--numerical-pass",
+                    "--non-regression-pass",
+                    "--json",
+                ],
+                cwd=REPO_ROOT,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(p_cli.returncode, 1)
+            payload = json.loads(p_cli.stdout)
+            self.assertFalse(payload["admitted"])
+            self.assertIn("missing_candidate_spv_bytes", payload["reasons"])
+
+        # 4. auto_tune.run_unseen_chip_autotune rejects sweep with candidate_spv_bytes=None or b""
+        sd_sealed, sd_prof_records, sd_sweeps = auto_tune.build_steamdeck_rdna2_replay()
+        for empty_spv in (None, b""):
+            bad_sweep = replace(sd_sweeps[0], candidate_spv_bytes=empty_spv)
+            at_receipt, _ = auto_tune.run_unseen_chip_autotune(sd_sealed, sd_prof_records, [bad_sweep])
+            self.assertEqual(at_receipt["admitted_candidate_ids"], [])
+            self.assertIn("missing_candidate_spv_bytes", at_receipt["evaluations"][0]["rejection_reasons"])
+
+    def test_p0_1b_ssa_load_compute_store_taint_and_unconditional_barrier(self) -> None:
+        # 1. Dummy shader: unused loads + OpIAdd 0+0 + constant store 0.0 -> REJECTED
+        ok_iadd, r_iadd = validate_matmul_spirv_semantics(
+            _build_adversarial_spv(mode="iadd_const_store"),
+            op="mul_mm_cm1",
+        )
+        self.assertFalse(ok_iadd)
+        self.assertIn("spv_missing_matmul_compute", r_iadd)
+
+        # 2. Dummy shader: unused loads + OpFMul 0.0*0.0 + constant store -> REJECTED (taint!)
+        ok_fmul, r_fmul = validate_matmul_spirv_semantics(
+            _build_adversarial_spv(mode="fmul_const_store"),
+            op="mul_mm_cm1",
+        )
+        self.assertFalse(ok_fmul)
+        self.assertIn("output_not_derived_from_input_compute", r_fmul)
+
+        # 3. Workgroup variable without OpControlBarrier -> REJECTED UNCONDITIONALLY (even op=None / mul_mat_vecq)
+        spv_no_bar = _build_adversarial_spv(mode="workgroup_no_barrier")
+        for op_val in (None, "mul_mat_vecq", "mul_mat_vec_fp", "mul_mm_cm1"):
+            ok_bar, r_bar = validate_matmul_spirv_semantics(spv_no_bar, op=op_val)
+            self.assertFalse(ok_bar, f"Expected missing-barrier rejection for op={op_val!r}")
+            self.assertIn("spv_missing_workgroup_barrier", r_bar)
+
+        # 4. Real compiled SandRunes shaders across op families PASS taint + barrier check
+        if HAS_GLSLC:
+            with tempfile.TemporaryDirectory() as td:
+                for dev, op, qt, m, n, k in (
+                    ("apple_agx_m1", "mul_mm_cm1", "q4_0", 4096, 512, 14336),
+                    ("nvidia_turing", "mul_mmq", "q4_0", 4096, 512, 14336),
+                    ("intel_uhd_gen9", "mul_mm_scalar", "q4_K", 4096, 512, 14336),
+                    ("amd_rdna2", "mul_mat_vecq", "q4_K", 4096, 1, 14336),
+                ):
+                    prof = get_device_profile(dev)
+                    g = baseline_genome(prof, op, qt, m, n, k)
+                    em = emit_and_compile(g, prof, out_dir=Path(td))
+                    self.assertTrue(em.spirv_valid, f"{dev}/{op}/{qt}: {em.validation_msg}")
+                    ok_real, r_real = validate_matmul_spirv_semantics(em.spv_path.read_bytes(), op=op)
+                    self.assertTrue(ok_real, f"Real shader rejected ({dev}/{op}/{qt}): {r_real}")
+
+    def test_p0_2_anomaly_over_100_suspends_instead_of_claiming_ceiling_reached(self) -> None:
+        agx = get_device_profile("apple_agx_m1")
+        sealed = _sealed_from_profile(agx, driver_name="honeykrisp")
+        # Low corrupted stream_bw=20.0 GB/s makes baseline achieve >100.5% of roof -> anomaly_over_100
+        cfg = FlywheelConfig(
+            op="mul_mat_vecq",
+            quant_type="q4_0",
+            m=4096,
+            n=1,
+            k=14336,
+            baseline_us=500.0,
+            measured_stream_bw_gbs=20.0,
+            max_generations=3,
+            candidates_per_generation=4,
+        )
+        res = run_flywheel_loop(cfg, sealed_profile=sealed)
+        self.assertEqual(res.diagnosis.roof_verdict, "anomaly_over_100")
+        self.assertFalse(res.diagnosis.ceiling_reached)
+        self.assertEqual(res.stopped_reason, "roof_calibration_anomaly_over_100")
+        self.assertEqual(len(res.generations), 0)
+
+    def test_p0_4a_apple_same_chip_backends_yield_distinct_archive_keys(self) -> None:
+        base_m4 = get_reference_probe("apple_m4_kk")
+        p_mvk = synthesize_device_profile(replace(base_m4, driver_name="MoltenVK"))
+        p_kk = synthesize_device_profile(replace(base_m4, driver_name="KosmicKrisp"))
+        p_hk = synthesize_device_profile(replace(base_m4, driver_name="Honeykrisp", coopmat_support=True, coopmat_m=8, coopmat_n=8, coopmat_k=8))
+
+        names = {p_mvk.name, p_kk.name, p_hk.name}
+        keys = {
+            canonical_export_device_name(p_mvk),
+            canonical_export_device_name(p_kk),
+            canonical_export_device_name(p_hk),
+        }
+        self.assertEqual(len(names), 3, f"Apple backend profile names collided: {names}")
+        self.assertEqual(len(keys), 3, f"Apple backend canonical export keys collided: {keys}")
+        self.assertIn("moltenvk", canonical_export_device_name(p_mvk))
+        self.assertIn("kosmickrisp", canonical_export_device_name(p_kk))
+        self.assertIn("honeykrisp", canonical_export_device_name(p_hk))
+
+    def test_p0_4b_amd_rdna3_never_collapses_onto_amd_rdna2(self) -> None:
+        for dev_name in (
+            "AMD Radeon 780M (RADV GFX1103)",
+            "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+            "AMD Radeon 890M (RADV GFX1150)",
+        ):
+            probe = RawProbeData(
+                device_name=dev_name,
+                vulkan_vendor_id=0x1002,
+                driver_name="radv",
+                min_subgroup_size=32,
+                max_subgroup_size=64,
+                warp_size=64,
+                max_shmem_bytes=65536,
+                coopmat_support=False,
+                int_dot_product=True,
+                fp16_dot2=True,
+                fp16_support=True,
+                peak_bw_gbs=96.0,
+                peak_fp16_tflops=8.0,
+                sm_count=12,
+            )
+            prof = synthesize_device_profile(probe)
+            self.assertNotEqual(
+                canonical_export_device_name(prof),
+                "amd_rdna2",
+                f"RDNA3/3.5 chip {dev_name!r} mis-collapsed onto amd_rdna2!",
+            )
+
+        # Steam Deck Van Gogh (RDNA2) still maps to amd_rdna2
+        sd_probe = RawProbeData(
+            device_name="AMD Radeon Graphics (RADV VANGOGH)",
+            vulkan_vendor_id=0x1002,
+            driver_name="radv",
+            min_subgroup_size=32,
+            max_subgroup_size=64,
+            warp_size=64,
+            max_shmem_bytes=65536,
+            coopmat_support=False,
+            int_dot_product=True,
+            fp16_dot2=True,
+            fp16_support=True,
+            peak_bw_gbs=88.0,
+            peak_fp16_tflops=3.2,
+            sm_count=8,
+        )
+        self.assertEqual(canonical_export_device_name(synthesize_device_profile(sd_probe)), "amd_rdna2")
+
+    @unittest.skipUnless(HAS_GLSLC, "glslc required for P1-1 donor migration test")
+    def test_p1_1_post_reset_evolution_consumes_island_donor_inspirations(self) -> None:
+        from tools.sandrune.sandrune_evolve import Candidate
+
+        intel = get_device_profile("intel_uhd_gen9")
+        sealed = _sealed_from_profile(intel, driver_name="anv")
+        gpu_prof, cpu_prof, _, _ = verify_sealed_profile(sealed)
+
+        # Seed a verified donor candidate on the CPU island so reset_island() populates island_donor_inspirations
+        db = build_bootstrap_evolution_db(sealed, seed=42)
+        donor_g = replace(
+            baseline_genome(intel, "mul_mm_scalar", "q4_K", 4096, 512, 14336),
+            k_loop_unroll=0,
+            shmem_pad=0,
+            origin="seeded_donor",
+        )
+        donor_cand = Candidate(
+            candidate_id="foreign_donor_alpha",
+            island=cpu_prof.name,
+            shape_regime="mul_mm_scalar_q4_K_4096x512x14336",
+            kernel_family="mul_mm_scalar_q4_K_donor",
+            metrics={"island_score": 92.0, "aggregate_score": 92.0},
+            cert_status="proved",
+            event_status="proved",
+            compiler_ok=True,
+            numerical_pass=True,
+            spills=0,
+            max_allowed_spills=0,
+            non_regression_pass=True,
+            diagnostics={"genome": donor_g.to_dict()},
+        )
+        dec = db.add(donor_cand)
+        self.assertTrue(dec.eligible, dec.reasons)
+
+        seen_parent_ids: List[str] = []
+        eval_idx = {"n": 0}
+
+        def eval_fn(cand: FlywheelCandidate, _fg: FormalGateResult, diag: CeilingDiagnosis) -> AbbaMeasurement:
+            eval_idx["n"] += 1
+            if cand.parent_id:
+                seen_parent_ids.append(cand.parent_id)
+            if eval_idx["n"] == 1:
+                return _make_abba_meas(diag, speedup_pct=3.5, ci95_low_pct=2.5, ci95_high_pct=4.5)
+            return _make_abba_meas(diag, speedup_pct=0.0, ci95_low_pct=-0.3, ci95_high_pct=0.3)
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = FlywheelConfig(
+                op="mul_mm_scalar",
+                quant_type="q4_K",
+                m=4096,
+                n=512,
+                k=14336,
+                baseline_us=180000.0,
+                max_generations=5,
+                candidates_per_generation=3,
+                stagnation_limit=2,
+                max_island_resets=1,
+                out_dir=Path(td),
+            )
+            res = run_flywheel_loop(cfg, evaluator=eval_fn, sealed_profile=sealed, initial_db=db)
+            self.assertGreaterEqual(len(res.island_migrations), 1)
+            self.assertGreaterEqual(res.donor_migrations_consumed, 1)
+            self.assertIn("foreign_donor_alpha", res.island_migrations[0]["consumed_donor_ids"])
+            self.assertIn("foreign_donor_alpha", seen_parent_ids)
+
+    def test_p1_2_and_p2_2_vk_runner_rejects_duplicate_spec_map_and_bad_u32(self) -> None:
+        gxx = shutil.which("g++")
+        if not gxx:
+            self.skipTest("g++ required to compile vk_runner.cpp")
+        vk_cpp = REPO_ROOT / "tools" / "sandrune" / "evolve" / "vk_runner.cpp"
+        with tempfile.TemporaryDirectory() as td:
+            bin_p = Path(td) / "vk_runner_test"
+            comp = subprocess.run(
+                [gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O1", str(vk_cpp), "-ldl", "-o", str(bin_p)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+
+            p_dup_a = subprocess.run([str(bin_p), "--spec-map", "15=1,15=2"], text=True, capture_output=True, check=False)
+            self.assertEqual(p_dup_a.returncode, 2)
+            self.assertIn("Duplicate constant ID in --spec-map: 15", p_dup_a.stderr)
+
+            p_dup_b = subprocess.run([str(bin_p), "--spec-map-b", "18=0,18=1"], text=True, capture_output=True, check=False)
+            self.assertEqual(p_dup_b.returncode, 2)
+            self.assertIn("Duplicate constant ID in --spec-map-b: 18", p_dup_b.stderr)
+
+            p_bad = subprocess.run([str(bin_p), "--spec-map", "abc=1"], text=True, capture_output=True, check=False)
+            self.assertEqual(p_bad.returncode, 2)
+            self.assertIn("Invalid uint32 for --spec-map id: abc", p_bad.stderr)
+            self.assertNotIn("\"stoull\"", p_bad.stderr)
 
 
 if __name__ == "__main__":

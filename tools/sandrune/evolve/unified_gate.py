@@ -1049,17 +1049,22 @@ def admit_evolved_candidate(
                         reasons.append("ERR_BINDINGS_SPV_SHA256_MALFORMED")
                     elif trace_spv != bindings.candidate_spv_sha256:
                         reasons.append("ERR_TRACE_SPV_SHA256_MISMATCH")
-                if bindings.candidate_spv_bytes is not None:
+                if bindings.candidate_spv_bytes is not None and len(bindings.candidate_spv_bytes) > 0:
                     bind_sha = hashlib.sha256(bindings.candidate_spv_bytes).hexdigest()
                     if trace_spv != bind_sha:
                         reasons.append("ERR_TRACE_SPV_SHA256_MISMATCH")
-                    spv_sem_ok, spv_sem_reasons = validate_matmul_spirv_semantics(
-                        bindings.candidate_spv_bytes,
-                        op=genome.op if genome is not None else None,
-                    )
-                    if not spv_sem_ok:
-                        for sr in spv_sem_reasons:
-                            reasons.append(f"spv_semantic_failed:{sr}")
+
+    # Fail-closed mandatory SPIR-V semantic check: never admit without real candidate SPIR-V bytes
+    if bindings is None or bindings.candidate_spv_bytes is None or len(bindings.candidate_spv_bytes) == 0:
+        reasons.append("missing_candidate_spv_bytes")
+    else:
+        spv_sem_ok, spv_sem_reasons = validate_matmul_spirv_semantics(
+            bindings.candidate_spv_bytes,
+            op=genome.op if genome is not None else None,
+        )
+        if not spv_sem_ok:
+            for sr in spv_sem_reasons:
+                reasons.append(f"spv_semantic_failed:{sr}")
 
     # Optional serialized event_trace_cert.v1 check
     if event_cert is not None:

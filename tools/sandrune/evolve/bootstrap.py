@@ -901,6 +901,8 @@ def synthesize_device_profile(probe: RawProbeData) -> DeviceProfile:
     )
 
     slug = _sanitize_slug(probe.device_name, f"unseen_{vendor}")
+    if vendor == "apple" and driver_backend and driver_backend not in slug:
+        slug = f"{slug}_{driver_backend}"
     profile_name = f"unseen_{slug}" if not slug.startswith("unseen_") else slug
 
     prof = DeviceProfile(

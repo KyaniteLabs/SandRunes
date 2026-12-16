@@ -809,7 +809,8 @@ def compute_physics_saturation(
 
     Roof verdict taxonomy:
       - > 100.5%              : anomaly_over_100 (investigate cache residency / accounting)
-      - 99.9% <= x <= 100.5%  : goal_met (or unresolved if ci95_low_pct < 99.9%)
+      - 99.9% <= x <= 100.5%  : goal_met (or floor_met if 99.0% <= ci95_low_pct < 99.9%,
+                                or unresolved if ci95_low_pct < 99.0%)
       - 99.0% <= x < 99.9%    : floor_met (or unresolved if ci95_low_pct < 99.0%)
       - < 99.0%               : below_floor
     """

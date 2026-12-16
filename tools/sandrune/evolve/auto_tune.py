@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import shlex
+import struct
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -818,6 +819,7 @@ class ABBACandidateSweep:
     cert_status: str = "proved"
     event_status: str = "proved"
     candidate_spv_bytes: Optional[bytes] = None
+    kernel_op: Optional[str] = None
 
     def __post_init__(self) -> None:
         _strict_str(self.candidate_id, "ABBACandidateSweep.candidate_id")
@@ -1301,6 +1303,7 @@ def run_unseen_chip_autotune(
             cert_status=raw_sweep.cert_status,
             event_status=raw_sweep.event_status,
             candidate_spv_bytes=raw_sweep.candidate_spv_bytes,
+            kernel_op=raw_sweep.kernel_op,
         )
         ev = evaluate_abba_sweep(
             bound_sweep,
@@ -1312,8 +1315,20 @@ def run_unseen_chip_autotune(
         spv_rej: List[str] = []
         eff_cert_status = str(bound_sweep.cert_status)
         eff_event_status = str(bound_sweep.event_status)
-        if bound_sweep.candidate_spv_bytes is not None:
-            spv_ok, spv_reasons = validate_matmul_spirv_semantics(bound_sweep.candidate_spv_bytes)
+        eff_op = bound_sweep.kernel_op
+        if eff_op is None and bound_sweep.samples:
+            smp_op = str(bound_sweep.samples[0].op).strip().lower()
+            if smp_op in ("mul_mm_cm1", "mul_mm_scalar", "mul_mmq", "mul_mat_vecq", "mul_mat_vec_fp"):
+                eff_op = smp_op
+        if bound_sweep.candidate_spv_bytes is None or len(bound_sweep.candidate_spv_bytes) == 0:
+            eff_cert_status = "unresolved"
+            eff_event_status = "unresolved"
+            spv_rej.append("missing_candidate_spv_bytes")
+        else:
+            spv_ok, spv_reasons = validate_matmul_spirv_semantics(
+                bound_sweep.candidate_spv_bytes,
+                op=eff_op,
+            )
             if not spv_ok:
                 eff_cert_status = "unresolved"
                 eff_event_status = "unresolved"
@@ -1679,6 +1694,63 @@ def load_autotune_receipt(
     )
 
 
+def _build_reference_matmul_spv_bytes(tag: int = 1) -> bytes:
+    """Build a minimal valid SPIR-V 1.3 compute matmul module for offline replay sweeps."""
+    def _insn(opcode: int, *operands: int) -> List[int]:
+        return [((1 + len(operands)) << 16) | (opcode & 0xFFFF), *operands]
+
+    def _str_words(text: str) -> List[int]:
+        raw = text.encode("utf-8") + b"\x00"
+        while (len(raw) % 4) != 0:
+            raw += b"\x00"
+        return list(struct.unpack(f"<{len(raw) // 4}I", raw))
+
+    words: List[int] = []
+    words += _insn(17, 1)  # OpCapability Shader
+    words += _insn(11, 1, *_str_words("GLSL.std.450"))  # OpExtInstImport
+    words += _insn(14, 0, 1)  # OpMemoryModel Logical GLSL450
+    words += _insn(15, 5, 2, *_str_words("main"), 7)  # OpEntryPoint GLCompute
+    words += _insn(16, 2, 17, 1, 1, 1)  # OpExecutionMode LocalSize 1 1 1
+    words += _insn(71, 7, 11, 28)  # BuiltIn GlobalInvocationId
+    words += _insn(71, 20, 2)  # Block
+    words += _insn(71, 23, 34, 0)  # DescriptorSet 0
+    words += _insn(71, 23, 33, 0)  # Binding 0
+    words += _insn(71, 24, 34, 0)
+    words += _insn(71, 24, 33, 1)  # Binding 1
+    words += _insn(71, 25, 34, 0)
+    words += _insn(71, 25, 33, 2)  # Binding 2
+    words += _insn(19, 3)  # OpTypeVoid
+    words += _insn(33, 4, 3)  # OpTypeFunction
+    words += _insn(21, 5, 32, 0)  # OpTypeInt 32 0
+    words += _insn(23, 6, 5, 3)  # OpTypeVector uint 3
+    words += _insn(32, 8, 1, 6)  # OpTypePointer Input uvec3
+    words += _insn(22, 19, 32)  # OpTypeFloat 32
+    words += _insn(30, 20, 19)  # OpTypeStruct float
+    words += _insn(32, 21, 12, 20)  # OpTypePointer StorageBuffer struct
+    words += _insn(32, 22, 12, 19)  # OpTypePointer StorageBuffer float
+    words += _insn(43, 5, 9, 0)  # OpConstant uint 0
+    words += _insn(43, 5, 10, int(tag) & 0xFFFFFFFF)
+    words += _insn(59, 8, 7, 1)  # Input var
+    words += _insn(59, 21, 23, 12)  # SSBO 0
+    words += _insn(59, 21, 24, 12)  # SSBO 1
+    words += _insn(59, 21, 25, 12)  # SSBO 2
+    words += _insn(54, 3, 2, 0, 4)  # OpFunction
+    words += _insn(248, 11)  # OpLabel
+    words += _insn(198, 5, 12, 9, 10)  # OpBitwiseXor
+    words += _insn(65, 22, 26, 23, 9)  # OpAccessChain A
+    words += _insn(61, 19, 27, 26)  # OpLoad A
+    words += _insn(65, 22, 28, 24, 9)  # OpAccessChain B
+    words += _insn(61, 19, 29, 28)  # OpLoad B
+    words += _insn(133, 19, 30, 27, 29)  # OpFMul A * B
+    words += _insn(129, 19, 31, 30, 27)  # OpFAdd
+    words += _insn(65, 22, 32, 25, 9)  # OpAccessChain D
+    words += _insn(62, 32, 31)  # OpStore D
+    words += _insn(253)  # OpReturn
+    words += _insn(56)  # OpFunctionEnd
+    header = [0x07230203, 0x00010300, 0x000D0000, 33, 0]
+    return struct.pack(f"<{len(header) + len(words)}I", *(header + words))
+
+
 def build_steamdeck_rdna2_replay() -> Tuple[Dict[str, Any], Tuple[ProfRecord, ...], Tuple[ABBACandidateSweep, ...]]:
     """
     Construct the Steam Deck RDNA2 (RADV VANGOGH) Run 3/4 q4_0 replay bundle
@@ -1809,6 +1881,7 @@ def build_steamdeck_rdna2_replay() -> Tuple[Dict[str, Any], Tuple[ProfRecord, ..
         correctness_total=88,
         max_allowed_spills=0,
         compiler_ok=True,
+        candidate_spv_bytes=_build_reference_matmul_spv_bytes(tag=1),
         samples=(
             ABBARegimeSample(
                 regime="decode_n1",
@@ -2001,6 +2074,7 @@ def build_rabbit_r1_mobile_replay() -> Tuple[Dict[str, Any], Tuple[ProfRecord, .
         correctness_total=48,
         max_allowed_spills=0,
         compiler_ok=True,
+        candidate_spv_bytes=_build_reference_matmul_spv_bytes(tag=2),
         samples=(
             ABBARegimeSample(
                 regime="decode_n1",
@@ -2089,6 +2163,7 @@ def build_adreno830_mobile_replay() -> Tuple[Dict[str, Any], Tuple[ProfRecord, .
         correctness_total=72,
         max_allowed_spills=0,
         compiler_ok=True,
+        candidate_spv_bytes=_build_reference_matmul_spv_bytes(tag=3),
         samples=(
             ABBARegimeSample(
                 regime="decode_n1",

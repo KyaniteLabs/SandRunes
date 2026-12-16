@@ -680,6 +680,7 @@ class FlywheelResult:
     db: BootstrapIslandEvolutionDB
     archive: ConstrainedMapElitesArchive
     island_migrations: Tuple[Dict[str, Any], ...] = ()
+    donor_migrations_consumed: int = 0
     operator_bandit_stats: Optional[Dict[str, Any]] = None
     surrogate_observations: int = 0
     surrogate_fitted: bool = False
@@ -702,6 +703,7 @@ class FlywheelResult:
             "db_rejected_count": self.db_rejected_count,
             "archive_regimes": sorted(self.archive.regimes.keys()),
             "island_migrations": list(self.island_migrations),
+            "donor_migrations_consumed": self.donor_migrations_consumed,
             "operator_bandit_stats": self.operator_bandit_stats,
             "surrogate_observations": self.surrogate_observations,
             "surrogate_fitted": self.surrogate_fitted,
@@ -769,11 +771,53 @@ def canonical_export_device_name(profile: DeviceProfile) -> str:
     name_low = (profile.name or "").strip().lower()
     notes_low = (profile.notes or "").strip().lower()
     arch_up = (profile.arch or "").strip().upper()
+    arch_low = arch_up.lower()
+    backend_low = (profile.driver_backend or "").strip().lower()
     if profile.is_intel and not profile.coopmat_support and not profile.int_dot_product:
         return "intel_uhd_gen9"
     if profile.is_amd and not profile.coopmat_support and profile.fp16_dot2:
-        # Steam Deck Van Gogh / RDNA2 (e.g. unseen_amd_radeon_graphics_radv_vangogh or unseen_amd_rdna2)
-        return "amd_rdna2"
+        # Restrict amd_rdna2 strictly to verified RDNA2 hardware tokens and explicitly exclude RDNA3/RDNA4!
+        haystack = f"{name_low} {notes_low} {arch_low}"
+        is_rdna3_or_4 = any(
+            tok in haystack
+            for tok in (
+                "gfx11", "gfx12", "navi3", "navi4", "rdna3", "rdna4",
+                "780m", "760m", "880m", "890m", "rx 7", "rx_7", "rx 9", "rx_9",
+            )
+        )
+        is_rdna2 = (
+            not is_rdna3_or_4
+            and (
+                name_low in ("amd_rdna2", "unseen_amd_rdna2")
+                or arch_up == "AMD_RDNA2"
+                or any(
+                    tok in haystack
+                    for tok in (
+                        "vangogh", "steam deck", "steam_deck", "gfx103",
+                        "navi21", "navi22", "navi23", "navi24",
+                        "rembrandt", "mendocino", "rx 6", "rx_6", "rdna2",
+                    )
+                )
+            )
+        )
+        if is_rdna2:
+            return "amd_rdna2"
+        return profile.name
+    if profile.is_agx or profile.vendor == "apple":
+        # Always include canonical driver_backend in Apple archive/export keys so
+        # MoltenVK, KosmicKrisp, and Honeykrisp on the same chip NEVER collide!
+        eff_backend = backend_low
+        if not eff_backend:
+            hay = f"{name_low} {notes_low} {arch_low}"
+            if "moltenvk" in hay:
+                eff_backend = "moltenvk"
+            elif "kosmickrisp" in hay:
+                eff_backend = "kosmickrisp"
+            elif "honeykrisp" in hay or name_low == "apple_agx_m1":
+                eff_backend = "honeykrisp"
+        if eff_backend and eff_backend not in name_low:
+            return f"{profile.name}_{eff_backend}"
+        return profile.name
     if profile.is_nvidia:
         # Only canonicalize verified Turing targets to nvidia_turing; Ampere/Orin/Ada/Pascal stay distinct!
         is_explicit_non_turing = any(
@@ -924,8 +968,8 @@ def diagnose_ceiling_gap(
     )
     floor_met = sol.sol_ratio >= floor_sol and roof_verdict != "anomaly_over_100"
     goal_met = sol.sol_ratio >= target_sol and roof_verdict != "anomaly_over_100"
-    ceiling_reached = sol.sol_ratio >= target_sol
-    if ceiling_reached:
+    ceiling_reached = (sol.sol_ratio >= target_sol) and (roof_verdict != "anomaly_over_100")
+    if ceiling_reached or roof_verdict == "anomaly_over_100":
         axes: Tuple[str, ...] = ()
     else:
         axes = ("dispatch_env", "glsl_variant", "hybrid_crossover")
@@ -2588,6 +2632,7 @@ def run_flywheel_generation(
                 "speedup_pct": spd,
                 "eval_kind": eval_kind,
                 "eval_source": meas.eval_source,
+                "genome": cand.genome.to_dict(),
             },
         )
         for r in verdict.reasons:
@@ -2755,6 +2800,7 @@ def run_flywheel_loop(
     e2e_kill_gate_entries: Optional[Sequence[Dict[str, Any]]] = None,
     e2e_kill_gate_evaluator: Optional[Callable[[ConstrainedMapElitesArchive], Sequence[Dict[str, Any]]]] = None,
     forwarded_env_keys: Optional[AbstractSet[str]] = None,
+    initial_db: Optional[BootstrapIslandEvolutionDB] = None,
 ) -> FlywheelResult:
     """Execute full closed-loop bootstrap -> diagnose -> generate -> compile+prove -> eval -> admit -> export."""
     raw_sealed, gpu_prof, _, _ = bootstrap_target_profile(
@@ -2762,7 +2808,7 @@ def run_flywheel_loop(
         probe_json=config.probe_json,
         reference_probe_name=config.reference_probe_name,
     )
-    db = build_bootstrap_evolution_db(raw_sealed, seed=config.seed)
+    db = initial_db if initial_db is not None else build_bootstrap_evolution_db(raw_sealed, seed=config.seed)
     archive = ConstrainedMapElitesArchive()
 
     diagnosis = diagnose_ceiling_gap(
@@ -2779,6 +2825,25 @@ def run_flywheel_loop(
         native_roof_bw_gbs=config.native_roof_bw_gbs,
         measured_peak_tflops=config.measured_peak_tflops,
     )
+
+    if diagnosis.roof_verdict == "anomaly_over_100":
+        return FlywheelResult(
+            stopped_reason="roof_calibration_anomaly_over_100",
+            diagnosis=diagnosis,
+            generations=(),
+            best_outcome=None,
+            best_sol_ratio=diagnosis.sol_score.sol_ratio,
+            best_speedup_pct=0.0,
+            exported_patch_path=None,
+            exported_patch_sha256=None,
+            git_apply_check_ok=None,
+            e2e_kill_gate_updated=0,
+            sealed_profile_sha256=str(raw_sealed["profile_sha256"]),
+            db_admitted_count=len(db.retained_candidates()),
+            db_rejected_count=len(db.rejected_log),
+            db=db,
+            archive=archive,
+        )
 
     if diagnosis.ceiling_reached:
         return FlywheelResult(
@@ -2821,6 +2886,8 @@ def run_flywheel_loop(
     op_bandit = UCB1OperatorBandit(operators=_allowed_operators_for_op(config.op))
     island_migrations: List[Dict[str, Any]] = []
     island_resets_used = 0
+    donor_migrations_consumed = 0
+    pending_donor_candidates: List[FlywheelCandidate] = []
     generations: List[GenerationReport] = []
     global_best: Optional[CandidateOutcome] = None
     global_best_speedup = 0.0
@@ -2861,6 +2928,24 @@ def run_flywheel_loop(
                 seen_exec_signatures=seen_exec_signatures,
                 neutral_dedup_counter=neutral_dedup_counter,
             )
+            if pending_donor_candidates:
+                merged: List[FlywheelCandidate] = []
+                merged_sigs: set[str] = set()
+                for dc in pending_donor_candidates:
+                    dsig = f"{dc.axis}|{dc.genome.genome_id()}|{dc.env_overrides}"
+                    if dsig not in merged_sigs:
+                        merged.append(dc)
+                        merged_sigs.add(dsig)
+                        seen_signatures.add(dsig)
+                for gc in cands:
+                    if len(merged) >= config.candidates_per_generation:
+                        break
+                    gsig = f"{gc.axis}|{gc.genome.genome_id()}|{gc.env_overrides}"
+                    if gsig not in merged_sigs:
+                        merged.append(gc)
+                        merged_sigs.add(gsig)
+                cands = merged[: config.candidates_per_generation]
+                pending_donor_candidates = []
             if not cands:
                 stopped_reason = "no_feasible_candidates"
                 break
@@ -2897,6 +2982,9 @@ def run_flywheel_loop(
             rep = replace(rep, stagnation_streak=stagnation_streak)
             generations.append(rep)
 
+            if global_best_sol > 1.005:
+                stopped_reason = "roof_calibration_anomaly_over_100"
+                break
             if global_best_sol >= config.target_sol_ratio:
                 stopped_reason = "ceiling_reached"
                 break
@@ -2907,14 +2995,65 @@ def run_flywheel_loop(
                     and bool(db.islands.get(eff_gpu_prof.name))
                 )
                 if can_migrate:
-                    reset_evt = db.reset_island(eff_gpu_prof.name, reason="stagnation_migration")
-                    island_migrations.append(reset_evt)
+                    reset_evt = dict(db.reset_island(eff_gpu_prof.name, reason="stagnation_migration"))
                     island_resets_used += 1
                     stagnation_streak = 0
-                    # Inject fresh random exploration anchors alongside preserved top elite to break local optimum
                     mig_rng = random.Random(config.seed + 104729 * island_resets_used + gen)
                     fresh_anchors: List[FlywheelCandidate] = elites[:1]
-                    for m_idx in range(3):
+                    consumed_donor_ids: List[str] = []
+
+                    # Consume db.island_donor_inspirations populated by reset_island()
+                    donors = list(db.island_donor_inspirations.get(eff_gpu_prof.name, []))
+                    for d_idx, donor in enumerate(donors):
+                        hydrated: Optional[KernelGenome] = None
+                        for container in (donor.diagnostics, donor.lineage):
+                            raw_g = container.get("genome") if isinstance(container, Mapping) else None
+                            if isinstance(raw_g, Mapping):
+                                try:
+                                    cand_g = KernelGenome.from_dict(dict(raw_g))
+                                    cand_g = replace(
+                                        cand_g,
+                                        device_profile=eff_gpu_prof.name,
+                                        op=config.op,
+                                        quant_type=config.quant_type,
+                                        origin=f"donor_{donor.candidate_id}",
+                                    )
+                                    if is_falsified_on_device(cand_g, eff_gpu_prof) is None:
+                                        hydrated = cand_g
+                                        break
+                                except (KeyError, TypeError, ValueError):
+                                    hydrated = None
+                        if hydrated is None:
+                            # Foreign-island donor without compatible GPU KernelGenome: derive donor-seeded mutation
+                            anchor_g = elites[0].genome if elites else base_genome
+                            d_seed = int(hashlib.sha256(f"{donor.candidate_id}:{donor.island}:{gen}".encode("utf-8")).hexdigest()[:8], 16)
+                            d_rng = random.Random(d_seed)
+                            mut_g, _ = mutate_with_operator(
+                                anchor_g, d_rng, eff_gpu_prof, n_cols=config.n, category=None
+                            )
+                            if mut_g.genome_id() == anchor_g.genome_id():
+                                mut_g = sample_random_genome(
+                                    d_rng, eff_gpu_prof, config.op, config.quant_type, m=config.m, n=config.n, k=config.k
+                                )
+                            if is_falsified_on_device(mut_g, eff_gpu_prof) is None:
+                                hydrated = replace(mut_g, origin=f"donor_{donor.candidate_id}")
+                        if hydrated is not None:
+                            donor_cand = FlywheelCandidate(
+                                candidate_id=f"donor_r{island_resets_used}_{d_idx}_{hydrated.genome_id()[:8]}",
+                                axis="glsl_variant",
+                                genome=hydrated,
+                                generation=gen + 1,
+                                parent_id=donor.candidate_id,
+                                rationale=f"Island donor migration from {donor.island}:{donor.candidate_id}",
+                                operator_category="tile",
+                            )
+                            fresh_anchors.append(donor_cand)
+                            pending_donor_candidates.append(donor_cand)
+                            consumed_donor_ids.append(donor.candidate_id)
+                            donor_migrations_consumed += 1
+
+                    # Fill remaining anchor slots with fresh exploration anchors to escape local optimum
+                    for m_idx in range(max(0, 4 - len(fresh_anchors))):
                         rg = sample_random_genome(
                             mig_rng, eff_gpu_prof, config.op, config.quant_type, m=config.m, n=config.n, k=config.k
                         )
@@ -2926,10 +3065,12 @@ def run_flywheel_loop(
                                     genome=rg,
                                     generation=gen + 1,
                                     parent_id=elites[0].candidate_id if elites else None,
-                                    rationale="Island stagnation reset + donor migration reseed",
+                                    rationale="Island stagnation reset + exploration anchor",
                                     operator_category="tile",
                                 )
                             )
+                    reset_evt["consumed_donor_ids"] = consumed_donor_ids
+                    island_migrations.append(reset_evt)
                     elites = fresh_anchors[:4]
                     continue
                 stopped_reason = "stagnation_early_abort"
@@ -2974,6 +3115,7 @@ def run_flywheel_loop(
         db=db,
         archive=archive,
         island_migrations=tuple(island_migrations),
+        donor_migrations_consumed=donor_migrations_consumed,
         operator_bandit_stats=op_bandit.to_dict(),
         surrogate_observations=surrogate.observation_count,
         surrogate_fitted=surrogate.is_fitted,
