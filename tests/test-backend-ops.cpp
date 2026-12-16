@@ -11453,9 +11453,18 @@ struct test_flash_attn_ext_const_v : public test_flash_attn_ext {
 
     void initialize_tensors(ggml_context * ctx) override {
         test_flash_attn_ext::initialize_tensors(ctx);
-        init_tensor_uniform(ggml_get_tensor(ctx, "q"), 0.0f, 0.0f);
-        init_tensor_uniform(ggml_get_tensor(ctx, "k"), 0.0f, 0.0f);
-        init_tensor_uniform(ggml_get_tensor(ctx, "v"), 3.0f, 3.0f);
+        auto init_backing = [](ggml_tensor * t, float val) {
+            if (t == nullptr) {
+                return;
+            }
+            while (t->view_src != nullptr) {
+                t = t->view_src;
+            }
+            init_tensor_uniform(t, val, val);
+        };
+        init_backing(ggml_get_tensor(ctx, "q"), 0.0f);
+        init_backing(ggml_get_tensor(ctx, "k"), 0.0f);
+        init_backing(ggml_get_tensor(ctx, "v"), 3.0f);
     }
 };
 
@@ -16940,11 +16949,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {20, 1}, 1024, nb, true, true,  8.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     }
     // Deterministic constant-V=3 regression tests for FP32 output accumulation across partial GQA row_split transitions.
-    test_cases.emplace_back(new test_flash_attn_ext_const_v(128, 128, 2, {20, 2}, 1024, 3, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
-    test_cases.emplace_back(new test_flash_attn_ext_const_v(128, 128, 2, {16, 2}, 1024, 3, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
-    test_cases.emplace_back(new test_flash_attn_ext_const_v(128, 128, 2, {16, 2}, 4096, 1, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    for (ggml_prec prec : {GGML_PREC_UNDEFINED, GGML_PREC_F32}) {
+        test_cases.emplace_back(new test_flash_attn_ext_const_v(128, 128, 2, {20, 2}, 1024, 3, false, false, 0.0f, 0.0f, prec, GGML_TYPE_F16, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext_const_v(128, 128, 2, {16, 2}, 1024, 3, false, false, 0.0f, 0.0f, prec, GGML_TYPE_F16, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext_const_v(128, 128, 2, {16, 2}, 4096, 1, false, false, 0.0f, 0.0f, prec, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
     // Deterministic opposing mask_opt tiles (tile 0 vs tile 1) at Br=4 with nb=5 and nb=6 (strict WG reduction active).
+    // H=40 selects Br=4 on Lavapipe (warp=8) as well as Intel/KosmicKrisp so mo_offset regressions fail deterministically.
     for (int64_t nb : {5, 6}) {
+        test_cases.emplace_back(new test_flash_attn_ext_opposing_mask_tiles( 40,  40, 2, {16, 1}, 2048, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, true));
         test_cases.emplace_back(new test_flash_attn_ext_opposing_mask_tiles( 64,  64, 2, {16, 1}, 2048, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, true));
         test_cases.emplace_back(new test_flash_attn_ext_opposing_mask_tiles(128, 128, 2, {16, 1}, 2048, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, true));
     }

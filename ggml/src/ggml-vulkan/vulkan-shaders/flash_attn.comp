@@ -149,10 +149,10 @@ void main() {
     }
     barrier();
 
-    ACC_TYPEV4 Of[rows_per_thread][HSV_per_thread / 4];
+    vec4 Of[rows_per_thread][HSV_per_thread / 4];
     [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-            Of[r][d] = ACC_TYPEV4(0.0);
+            Of[r][d] = vec4(0.0);
         }
     }
 
@@ -525,7 +525,7 @@ void main() {
 
         [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
             [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                Of[r][d] = ACC_TYPE(eMf[r]) * Of[r][d];
+                Of[r][d] = eMf[r] * Of[r][d];
             }
         }
 
@@ -581,7 +581,7 @@ void main() {
                 }
                 Vf = kv_active ? Vf : FLOAT_TYPEV4(0);
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                    Of[r][d] += ACC_TYPE(Pf[r]) * ACC_TYPEV4(Vf);
+                    Of[r][d] += float(Pf[r]) * vec4(Vf);
                 }
             }
         }
@@ -664,37 +664,30 @@ void main() {
         }
 
         [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
-            Of[r][d] = ACC_TYPE(eMf) * Of[r][d];
+            Of[r][d] = eMf * Of[r][d];
 
             if (SubGroupSize > 0) {
                 [[unroll]] for (uint s = D_split; s < SubGroupSize; s *= 2) {
-                    if (!OLD_AMD_WINDOWS) {
-                        Of[r][d] += subgroupShuffleXor(Of[r][d], s);
-                    } else {
-                        // Something about f16vec4 subgroupShuffleXor is broken on AMD Windows RDNA2 and below.
-                        // Shuffle full vec4 as workaround.
-                        // See https://github.com/ggml-org/llama.cpp/issues/19881#issuecomment-3958643697
-                        Of[r][d] += ACC_TYPEV4(subgroupShuffleXor(vec4(Of[r][d]), s));
-                    }
+                    Of[r][d] += subgroupShuffleXor(Of[r][d], s);
                 }
                 if (row_split == 1) {
                     [[unroll]] for (uint32_t comp = 0; comp < 4; ++comp) {
                         barrier();
                         if (gl_SubgroupInvocationID == d_tid) {
-                            tmpsh[gl_SubgroupID * D_split + d_tid] = float(Of[r][d][comp]);
+                            tmpsh[gl_SubgroupID * D_split + d_tid] = Of[r][d][comp];
                         }
                         barrier();
                         float acc = tmpsh[d_tid];
                         [[unroll]] for (uint32_t s = 1; s < num_subgroups; ++s) {
                             acc += tmpsh[s * D_split + d_tid];
                         }
-                        Of[r][d][comp] = ACC_TYPE(acc);
+                        Of[r][d][comp] = acc;
                     }
                 }
             } else {
                 [[unroll]] for (uint32_t comp = 0; comp < 4; ++comp) {
                     barrier();
-                    tmpsh[tid] = float(Of[r][d][comp]);
+                    tmpsh[tid] = Of[r][d][comp];
                     barrier();
                     [[unroll]] for (int s = int(threads_per_rowgroup) / 2; s >= D_split; s >>= 1) {
                         if (rowgroup_tid < s) {
@@ -702,7 +695,7 @@ void main() {
                         }
                         barrier();
                     }
-                    Of[r][d][comp] = ACC_TYPE(tmpsh[row_tid * threads_per_rowgroup + d_tid]);
+                    Of[r][d][comp] = tmpsh[row_tid * threads_per_rowgroup + d_tid];
                 }
             }
         }
@@ -769,7 +762,7 @@ void main() {
                 ms = exp(Mf[r] - sink);
 
                 [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
-                    Of[r][d] *= ACC_TYPE(ms);
+                    Of[r][d] *= ms;
                 }
             } else {
                 vs = exp(sink - Mf[r]);
@@ -786,9 +779,9 @@ void main() {
 
     [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-            Of[r][d] *= ACC_TYPE(Lfrcp[r]);
+            Of[r][d] *= Lfrcp[r];
 #if defined(ACC_TYPE_MAX)
-            Of[r][d] = clamp(Of[r][d], -ACC_TYPE_MAX, ACC_TYPE_MAX);
+            Of[r][d] = clamp(Of[r][d], -float(ACC_TYPE_MAX), float(ACC_TYPE_MAX));
 #endif
         }
     }
