@@ -248,6 +248,77 @@ final class SandruneKitTests: XCTestCase {
         XCTAssertEqual(mock.initCount, 0)
     }
 
+    func testSilicaPaletteTokensAndChladniModes() {
+        XCTAssertEqual(SilicaHexPalette.dark.backgroundHex, "#0E1013")
+        XCTAssertEqual(SilicaHexPalette.dark.surfaceHex, "#15181E")
+        XCTAssertEqual(SilicaHexPalette.dark.accentCopperHex, "#D48454")
+        XCTAssertEqual(SilicaHexPalette.dark.roofVerifiedHex, "#39B980")
+        XCTAssertEqual(SilicaHexPalette.dark.slcAmberHex, "#E2A441")
+
+        XCTAssertEqual(SilicaHexPalette.light.backgroundHex, "#F6F4EF")
+        XCTAssertEqual(SilicaHexPalette.light.surfaceHex, "#FFFFFF")
+        XCTAssertEqual(SilicaHexPalette.light.accentCopperHex, "#B25E31")
+        XCTAssertEqual(SilicaHexPalette.light.roofVerifiedHex, "#167F53")
+        XCTAssertEqual(SilicaHexPalette.light.slcAmberHex, "#E2A441")
+
+        XCTAssertEqual(ChladniMode.canonicalModes.count, 4)
+        XCTAssertEqual(ChladniMode.mode(at: 0), ChladniMode(m: 2, n: 3))
+        XCTAssertEqual(ChladniMode.mode(at: 1), ChladniMode(m: 3, n: 5))
+        XCTAssertEqual(ChladniMode.mode(at: 2), ChladniMode(m: 4, n: 5))
+        XCTAssertEqual(ChladniMode.mode(at: 3), ChladniMode(m: 3, n: 7))
+        XCTAssertEqual(ChladniMode.mode(at: 4), ChladniMode(m: 2, n: 3))
+        XCTAssertEqual(ChladniMode.mode(at: -1), ChladniMode(m: 3, n: 7))
+
+        let amp = ChladniFieldMath.amplitude(
+            nx: 0.25,
+            ny: -0.4,
+            mode: ChladniMode(m: 3, n: 5),
+            phase: ChladniFieldMath.staticPhase
+        )
+        XCTAssertGreaterThanOrEqual(amp, 0.0)
+        XCTAssertLessThanOrEqual(amp, 2.0)
+    }
+
+    func testSiliconRoofMetricsVernierAndSLCHonesty() {
+        let dramMetrics = SiliconRoofMetrics(
+            deviceName: "Apple Silicon",
+            kernelName: "f16",
+            roofPercent: 99.7,
+            bandwidthGBs: 84.6,
+            dramReferenceGBs: 84.9,
+            tokensPerSecond: 42.5,
+            isSLCCacheAssisted: false,
+            thermalLevel: .nominal
+        )
+        XCTAssertEqual(dramMetrics.verdict, .floorCleared)
+        XCTAssertEqual(dramMetrics.memoryPathBadge, "DRAM")
+        XCTAssertEqual(dramMetrics.vernierFraction, 0.85, accuracy: 1e-6)
+        XCTAssertEqual(dramMetrics.marginAboveFloor ?? 0.0, 0.7, accuracy: 1e-6)
+        XCTAssertEqual(dramMetrics.marginToGoal ?? 0.0, 0.2, accuracy: 1e-6)
+
+        let goalMetrics = SiliconRoofMetrics(
+            deviceName: "Apple Silicon",
+            kernelName: "f16",
+            roofPercent: 99.9,
+            bandwidthGBs: 84.8,
+            isSLCCacheAssisted: false
+        )
+        XCTAssertEqual(goalMetrics.verdict, .goalReached)
+        XCTAssertEqual(goalMetrics.vernierFraction, 0.95, accuracy: 1e-6)
+
+        let slcMetrics = SiliconRoofMetrics(
+            deviceName: "Apple M4",
+            kernelName: "q4_0",
+            roofPercent: nil,
+            bandwidthGBs: 110.3,
+            dramReferenceGBs: 106.5,
+            isSLCCacheAssisted: true
+        )
+        XCTAssertEqual(slcMetrics.verdict, .cacheAssisted)
+        XCTAssertEqual(slcMetrics.memoryPathBadge, "*SLC")
+        XCTAssertEqual(slcMetrics.vernierFraction, 0.0, accuracy: 1e-6)
+    }
+
 #if canImport(Sandrune)
     func testLiveBackendReportsMemoryAndDistinguishesMissingEngramFile() async throws {
         let engine = SandruneEngine()
