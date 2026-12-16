@@ -1546,15 +1546,18 @@ void process_shaders() {
     // Fused multi-output QKV and SwiGLU decode matvec kernels
     {
         const std::vector<std::pair<std::string, std::map<std::string, std::string>>> fused_f32_layouts = {
-            {"f32",      {{"DATA_A_F32", "1"}}},
-            {"f16",      {{"DATA_A_F16", "1"}}},
-            {"q4_0",     {{"DATA_A_Q4_0", "1"}}},
-            {"q4_0_sb8", {{"DATA_A_Q4_0", "1"}, {"Q4_0_SB8", "1"}}},
-            {"q8_0",     {{"DATA_A_Q8_0", "1"}}},
-            {"q8_0_sb8", {{"DATA_A_Q8_0", "1"}, {"Q8_0_SB8", "1"}}},
-            {"q4_k",     {{"DATA_A_Q4_K", "1"}}},
-            {"q6_k",     {{"DATA_A_Q6_K", "1"}}},
-            {"q6_k_sb8", {{"DATA_A_Q6_K", "1"}, {"Q6_K_SB8", "1"}}},
+            {"f32",        {{"DATA_A_F32", "1"}}},
+            {"f16",        {{"DATA_A_F16", "1"}}},
+            {"q4_0",       {{"DATA_A_Q4_0", "1"}}},
+            {"q4_0_sb8",   {{"DATA_A_Q4_0", "1"}, {"Q4_0_SB8", "1"}}},
+            {"q8_0",       {{"DATA_A_Q8_0", "1"}}},
+            {"q8_0_sb8",   {{"DATA_A_Q8_0", "1"}, {"Q8_0_SB8", "1"}}},
+            {"q4_k",       {{"DATA_A_Q4_K", "1"}}},
+            {"q6_k",       {{"DATA_A_Q6_K", "1"}}},
+            {"q6_k_sb8",   {{"DATA_A_Q6_K", "1"}, {"Q6_K_SB8", "1"}}},
+            {"q5_k",       {{"DATA_A_Q5_K", "1"}}},
+            {"iq4_nl",     {{"DATA_A_IQ4_NL", "1"}}},
+            {"iq4_nl_sb8", {{"DATA_A_IQ4_NL", "1"}, {"IQ4_NL_SB8", "1"}}},
         };
         const std::vector<std::pair<std::string, std::string>> fused_modes = {
             {"qkv", "FUSE_QKV"},
@@ -1571,18 +1574,24 @@ void process_shaders() {
                 if (lay.first == "q4_0_sb8" || lay.first == "q8_0_sb8" || lay.first == "q4_k") {
                     auto da = merge_maps(d, {{"AGX_FUSED_OPT", "1"}});
                     string_to_spv(stem + "_agx_subgroup_no_shmem", "mul_mat_vec_fused.comp", merge_maps(da, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+                    if (lay.first == "q4_k") {
+                        string_to_spv(stem + "_agx_subgroup", "mul_mat_vec_fused.comp", merge_maps(da, {{"USE_SUBGROUP_ADD", "1"}}));
+                    }
                 }
             }
         }
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
         const std::vector<std::pair<std::string, std::map<std::string, std::string>>> fused_q8_layouts = {
-            {"q4_0",     {{"DATA_A_Q4_0", "1"}}},
-            {"q4_0_sb8", {{"DATA_A_Q4_0", "1"}, {"Q4_0_SB8", "1"}}},
-            {"q8_0",     {{"DATA_A_Q8_0", "1"}}},
-            {"q8_0_sb8", {{"DATA_A_Q8_0", "1"}, {"Q8_0_SB8", "1"}}},
-            {"q4_k",     {{"DATA_A_Q4_K", "1"}}},
-            {"q6_k",     {{"DATA_A_Q6_K", "1"}}},
-            {"q6_k_sb8", {{"DATA_A_Q6_K", "1"}, {"Q6_K_SB8", "1"}}},
+            {"q4_0",       {{"DATA_A_Q4_0", "1"}}},
+            {"q4_0_sb8",   {{"DATA_A_Q4_0", "1"}, {"Q4_0_SB8", "1"}}},
+            {"q8_0",       {{"DATA_A_Q8_0", "1"}}},
+            {"q8_0_sb8",   {{"DATA_A_Q8_0", "1"}, {"Q8_0_SB8", "1"}}},
+            {"q4_k",       {{"DATA_A_Q4_K", "1"}}},
+            {"q6_k",       {{"DATA_A_Q6_K", "1"}}},
+            {"q6_k_sb8",   {{"DATA_A_Q6_K", "1"}, {"Q6_K_SB8", "1"}}},
+            {"q5_k",       {{"DATA_A_Q5_K", "1"}}},
+            {"iq4_nl",     {{"DATA_A_IQ4_NL", "1"}}},
+            {"iq4_nl_sb8", {{"DATA_A_IQ4_NL", "1"}, {"IQ4_NL_SB8", "1"}}},
         };
         for (const auto& mode : fused_modes) {
             for (const auto& lay : fused_q8_layouts) {
@@ -1901,7 +1910,7 @@ void write_output_files() {
 #endif
 
     for (const std::string& mode : {"qkv", "swiglu"}) {
-        for (const std::string& lay : {"f32", "f16", "q4_0", "q4_0_sb8", "q8_0", "q8_0_sb8", "q4_k", "q6_k", "q6_k_sb8"}) {
+        for (const std::string& lay : {"f32", "f16", "q4_0", "q4_0_sb8", "q8_0", "q8_0_sb8", "q4_k", "q6_k", "q6_k_sb8", "q5_k", "iq4_nl", "iq4_nl_sb8"}) {
             const std::string arr = "arr_dmmv_fused_" + mode + "_" + lay + "_f32";
             const std::string spv = "mul_mat_vec_fused_" + mode + "_" + lay + "_f32";
             hdr << "extern const void * " << arr << "_data[3];\n";
@@ -1912,7 +1921,7 @@ void write_output_files() {
             }
         }
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
-        for (const std::string& lay : {"q4_0", "q4_0_sb8", "q8_0", "q8_0_sb8", "q4_k", "q6_k", "q6_k_sb8"}) {
+        for (const std::string& lay : {"q4_0", "q4_0_sb8", "q8_0", "q8_0_sb8", "q4_k", "q6_k", "q6_k_sb8", "q5_k", "iq4_nl", "iq4_nl_sb8"}) {
             const std::string arr = "arr_dmmv_fused_" + mode + "_" + lay + "_q8_1";
             const std::string spv = "mul_mat_vec_fused_" + mode + "_" + lay + "_q8_1";
             hdr << "extern const void * " << arr << "_data[3];\n";
