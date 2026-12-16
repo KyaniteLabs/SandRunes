@@ -933,11 +933,13 @@ def mul_mm_b_type(genome: KernelGenome, profile: DeviceProfile) -> str:
     """Return exact B buffer element type matching ggml-vulkan.cpp pipeline creation."""
     if genome.op in ("mul_mat_vecq", "mul_mmq"):
         return "q8_1_x4"
-    if genome.op == "mul_mat_vec_fp":
-        return "f32"
     override = (genome.extra or {}).get("b_type")
     if isinstance(override, str) and override in ("f16", "f32"):
         return override
+    if genome.op == "mul_mat_vec_fp":
+        if getattr(profile, "prefer_f16_b", False) and profile.fp16_support:
+            return "f16"
+        return "f32"
     if genome.op == "mul_mm_scalar" and not profile.is_cpu:
         # Stock non-coopmat matmul pipelines take F32 B activations (matmul_quant_f32[_f16acc], matmul_f16_f32[_f16acc]).
         return "f32"
@@ -2095,15 +2097,21 @@ def emit_glsl_source(
     if not (include_dir / shader_name).is_file():
         shader_name = "mul_mat_vec.comp"
     glsl_src = (include_dir / shader_name).read_text(encoding="utf-8")
+    b_type = mul_mm_b_type(genome, prof)
+    use_f16_b = (b_type == "f16")
+    if use_f16_b and not prof.fp16_support:
+        raise ValueError(f"mul_mat_vec_fp b_type='f16' requires profile.fp16_support on {prof.name}")
     defines = [
         f"DATA_A_{genome.quant_type.upper()}=1",
         "FLOAT_TYPE=float",
         "FLOAT_TYPEV2=vec2",
-        "B_TYPE=float",
-        "B_TYPEV2=vec2",
-        "B_TYPEV4=vec4",
+        "B_TYPE=float16_t" if use_f16_b else "B_TYPE=float",
+        "B_TYPEV2=f16vec2" if use_f16_b else "B_TYPEV2=vec2",
+        "B_TYPEV4=f16vec4" if use_f16_b else "B_TYPEV4=vec4",
         "D_TYPE=float",
     ]
+    if use_f16_b:
+        defines.append("FLOAT16=1")
     if genome.quant_type.lower() == "f16" and genome.use_hoist == 1:
         defines.append("F16_VEC8=1")
     if genome.reduction == "subgroup_no_shmem":
@@ -2182,7 +2190,7 @@ def emit_and_compile(
     spec_map_tuple = tuple(spec_pairs)
     # Key compiled SPIR-V by (GLSL source + transitive includes + defines + target_env + -O + compiler/validator versions),
     # because spec constants (BM/BN/BK/WM/WN/...) specialize the same SPIR-V module at pipeline creation!
-    b_type_tag = mul_mm_b_type(genome, prof) if genome.op in ("mul_mm_cm1", "mul_mm_scalar", "mul_mmq") else "na"
+    b_type_tag = mul_mm_b_type(genome, prof)
     key_blob = (
         f"{glsl_src}|inc={inc_sha}|{','.join(defines)}|{target_env}|"
         f"opt={int(glslc_opt)}|bt={b_type_tag}|comp={comp_fp}|val={val_fp}"

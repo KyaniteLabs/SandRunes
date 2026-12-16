@@ -298,6 +298,23 @@ def _turing_baseline_mm_tile(m: int, n: int) -> Tuple[int, int, int, int, int, i
     return (128, 128, 128, 64, 64, 2)    # l_warptile_mmq
 
 
+_AGX_CM1_LUT_QUANTS: frozenset[str] = frozenset({
+    "iq1_s",
+    "iq1_m",
+    "iq2_xxs",
+    "iq2_xs",
+    "iq2_s",
+    "iq3_xxs",
+    "iq3_s",
+    "iq4_nl",
+    "iq4_xs",
+    "mxfp4",
+    "nvfp4",
+    "q2_K",
+    "q3_K",
+})
+
+
 def baseline_genome(
     profile: DeviceProfile,
     op: str,
@@ -309,16 +326,17 @@ def baseline_genome(
     """Return the exact current hand-tuned Sandrune v0.6.0 kernel genome for (device, op, quant, M, N, K)."""
     if op == "mul_mm_cm1":
         if profile.is_agx:
+            agx_bk = 32 if quant_type in _AGX_CM1_LUT_QUANTS else 64
             if m <= 64 or n <= 64:
                 return KernelGenome(
                     op=op, quant_type=quant_type, device_profile=profile.name,
-                    block_size=128, warp_size=32, bm=64, bn=64, bk=64, wm=32, wn=32,
+                    block_size=128, warp_size=32, bm=64, bn=64, bk=agx_bk, wm=32, wn=32,
                     wmiter=2, tm=8, tn=8, tk=8, shmem_pad=0, b_row_major=1,
                     stage_alias_buf_a=1, f16acc=1, origin="baseline_sandrune_v06",
                 )
             return KernelGenome(
                 op=op, quant_type=quant_type, device_profile=profile.name,
-                block_size=512, warp_size=32, bm=128, bn=128, bk=64, wm=32, wn=32,
+                block_size=512, warp_size=32, bm=128, bn=128, bk=agx_bk, wm=32, wn=32,
                 wmiter=2, tm=8, tn=8, tk=8, shmem_pad=0, b_row_major=1,
                 stage_alias_buf_a=1, f16acc=1, origin="baseline_sandrune_v06",
             )
@@ -568,7 +586,11 @@ def sample_random_genome(
         bm_choices = [32, 64, 128]
         bn_choices = [16, 32] if n <= 32 else ([32, 64] if n <= 64 else [32, 64, 128])
         bs_choices = [64, 128, 256, 512]
-        bk_choices = [32, 64] if profile.is_agx or profile.is_nvidia else [16, 32]
+        bk_choices = (
+            [32]
+            if (profile.is_agx and quant_type in _AGX_CM1_LUT_QUANTS)
+            else ([32, 64] if profile.is_agx or profile.is_nvidia else [16, 32])
+        )
         for _ in range(64):
             bm = rng.choice(bm_choices)
             bn = rng.choice(bn_choices)
@@ -740,6 +762,8 @@ def _allowed_operators_for_op(op: str) -> Tuple[str, ...]:
         return ("tile", "unroll", "layout", "pipeline")
     if op == "mul_mmq":
         return ("tile", "layout", "pipeline")
+    if op == "mul_mat_vec_fp":
+        return ("tile", "reduction")
     return ("tile", "unroll", "layout", "reduction")
 
 
@@ -838,7 +862,10 @@ def mutate_with_operator(
             else:  # pipeline
                 sub = rng.choice(["bk", "alias", "spec_pipe"])
                 if sub == "bk":
-                    d["bk"] = rng.choice([32, 64] if (profile.is_agx or profile.is_nvidia) else [16, 32])
+                    if profile.is_agx and genome.quant_type in _AGX_CM1_LUT_QUANTS:
+                        d["bk"] = 32
+                    else:
+                        d["bk"] = rng.choice([32, 64] if (profile.is_agx or profile.is_nvidia) else [16, 32])
                     d["swizzle_a"] = None
                     d["swizzle_b"] = None
                 elif sub == "alias":
@@ -924,19 +951,65 @@ def mutate_with_operator(
                     d.update(warp_size=ws, wm=wm, wn=wn, wmiter=wmiter, tm=tm, tn=tn)
                 else:
                     d["bk_step"] = rng.choice([1, 2, 4])
+        elif genome.op == "mul_mat_vec_fp":
+            ws = profile.warp_size
+            wg_choices = [ws * mult for mult in (1, 2, 4, 8) if ws * mult <= profile.max_workgroup_size]
+            if not wg_choices:
+                wg_choices = [ws]
+            row_choices = [1, 2, 3, 4, 6, 8] if n_cols <= 4 else [1, 2, 4]
+            red_choices = ["subgroup_no_shmem", "hybrid", "shmem"]
+            if cat == "tile":
+                sub = rng.choice(["rows", "wg", "joint_tile", "joint_all"])
+                if sub == "rows":
+                    d["num_rows"] = rng.choice(row_choices)
+                elif sub == "wg":
+                    d["block_size"] = rng.choice(wg_choices)
+                elif sub == "joint_tile":
+                    d["num_rows"] = rng.choice(row_choices)
+                    d["block_size"] = rng.choice(wg_choices)
+                else:
+                    d["num_rows"] = rng.choice(row_choices)
+                    d["block_size"] = rng.choice(wg_choices)
+                    d["reduction"] = rng.choice(red_choices)
+                    if genome.quant_type.lower() == "f16" and rng.random() < 0.5:
+                        d["use_hoist"] = 1 - int(genome.use_hoist)
+            else:  # reduction (or fallback)
+                sub_choices = ["reduction", "joint_red"]
+                if genome.quant_type.lower() == "f16":
+                    sub_choices.append("hoist")
+                sub = rng.choice(sub_choices)
+                if sub == "reduction":
+                    d["reduction"] = rng.choice(red_choices)
+                elif sub == "hoist":
+                    d["use_hoist"] = 1 - int(genome.use_hoist)
+                    if rng.random() < 0.5:
+                        d["num_rows"] = rng.choice(row_choices)
+                else:
+                    d["reduction"] = rng.choice(red_choices)
+                    if rng.random() < 0.5:
+                        d["block_size"] = rng.choice(wg_choices)
+                    else:
+                        d["num_rows"] = rng.choice(row_choices)
         else:
             ws = profile.warp_size
             lane_bits = int(math.log2(max(2, ws)))
             if cat == "tile":
-                sub = rng.choice(["rows", "wg"])
+                sub = rng.choice(["rows", "wg", "joint"])
                 if sub == "rows":
                     new_rows = rng.choice([1, 2, 3, 4, 6, 8])
                     d["num_rows"] = new_rows
                     cur_stride = int(d.get("row_interleave_stride", 1))
                     if cur_stride > new_rows or (new_rows % cur_stride) != 0:
                         d["row_interleave_stride"] = 1
-                else:
+                elif sub == "wg":
                     d["block_size"] = ws * rng.choice([1, 2, 4])
+                else:
+                    new_rows = rng.choice([1, 2, 3, 4, 6, 8])
+                    d["num_rows"] = new_rows
+                    d["block_size"] = ws * rng.choice([1, 2, 4])
+                    cur_stride = int(d.get("row_interleave_stride", 1))
+                    if cur_stride > new_rows or (new_rows % cur_stride) != 0:
+                        d["row_interleave_stride"] = 1
             elif cat == "unroll":
                 d["k_unroll"] = rng.choice([1, 2, 4])
             elif cat == "reduction":
