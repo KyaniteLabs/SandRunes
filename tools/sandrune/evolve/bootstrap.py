@@ -838,6 +838,32 @@ def get_reference_probe(name: str) -> RawProbeData:
     return REFERENCE_PROBES[name]
 
 
+def _normalize_driver_backend(probe: RawProbeData, vendor: str) -> str:
+    """Infer explicit Vulkan/CPU driver backend without collapsing MoltenVK/KosmicKrisp/Honeykrisp."""
+    if probe.device_type == "cpu" or probe.vulkan_vendor_id == 0:
+        return "cpu"
+    drv = (probe.driver_name or "").strip().lower()
+    if "kosmickrisp" in drv or "kosmic" in drv:
+        return "kosmickrisp"
+    if "moltenvk" in drv or "molten" in drv:
+        return "moltenvk"
+    if "honeykrisp" in drv or "asahi" in drv:
+        return "honeykrisp"
+    if "radv" in drv:
+        return "radv"
+    if "amdvlk" in drv:
+        return "amdvlk"
+    if "anv" in drv or ("intel" in drv and "mesa" in drv):
+        return "anv"
+    if "turnip" in drv:
+        return "turnip"
+    if "nvidia" in drv:
+        return "nvidia_proprietary"
+    if drv:
+        return _sanitize_slug(drv, f"{vendor}_vulkan")
+    return f"{vendor}_vulkan"
+
+
 def synthesize_device_profile(probe: RawProbeData) -> DeviceProfile:
     """
     Synthesize a DeviceProfile compatible with compute_occupancy() strictly from
@@ -847,11 +873,20 @@ def synthesize_device_profile(probe: RawProbeData) -> DeviceProfile:
 
     if probe.device_type == "cpu" or probe.vulkan_vendor_id == 0:
         vendor = "cpu"
+        driver_backend = "cpu"
         arch = "CPU_SIMD"
     else:
         vendor = _VENDOR_BY_ID.get(probe.vulkan_vendor_id, f"vk_0x{probe.vulkan_vendor_id:04x}")
+        driver_backend = _normalize_driver_backend(probe, vendor)
         if vendor == "apple":
-            arch = "APPLE_AGX_COOPMAT" if probe.coopmat_support else "APPLE_AGX_VULKAN"
+            if driver_backend == "moltenvk":
+                arch = "APPLE_AGX_MOLTENVK"
+            elif driver_backend == "kosmickrisp":
+                arch = "APPLE_AGX_KOSMICKRISP"
+            elif driver_backend == "honeykrisp":
+                arch = "APPLE_AGX_HONEYKRISP" if probe.coopmat_support else "APPLE_AGX_HONEYKRISP_SCALAR"
+            else:
+                arch = "APPLE_AGX_COOPMAT" if probe.coopmat_support else "APPLE_AGX_VULKAN"
         elif probe.coopmat_support:
             arch = f"{vendor.upper()}_COOPMAT"
         elif probe.int_dot_product:
@@ -901,6 +936,7 @@ def synthesize_device_profile(probe: RawProbeData) -> DeviceProfile:
         cache_line_bytes=int(probe.cache_line_bytes),
         vram_guard_mib=float(probe.vram_guard_mib),
         notes=probe.notes or f"Synthesized zero-knowledge profile for vendor={vendor}.",
+        driver_backend=driver_backend,
     )
     validate_device_profile_bounds(prof)
     return register_bootstrapped_profile(prof)
@@ -961,6 +997,7 @@ def synthesize_cpu_fallback_profile(
         cache_line_bytes=64,
         vram_guard_mib=0.0,
         notes=f"CPU {isa.upper()} fallback island for Q1_0/TQ1_0 + SKVP arbitration.",
+        driver_backend="cpu",
     )
     validate_device_profile_bounds(prof)
     return register_bootstrapped_profile(prof)
@@ -1128,12 +1165,17 @@ def profile_from_dict(data: Mapping[str, Any]) -> DeviceProfile:
     """Strictly deserialize DeviceProfile rejecting coerced types, bool strings, and NaN/Inf."""
     obj = _strict_dict(data, "DeviceProfile")
     expected_keys = {f for f in DeviceProfile.__dataclass_fields__}
-    missing = sorted(expected_keys - set(obj.keys()))
+    optional_keys = {"driver_backend"}
+    required_keys = expected_keys - optional_keys
+    missing = sorted(required_keys - set(obj.keys()))
     extra = sorted(set(obj.keys()) - expected_keys)
     if missing:
         raise ValueError(f"DeviceProfile missing fields: {missing}")
     if extra:
         raise ValueError(f"DeviceProfile unexpected fields: {extra}")
+    drv_backend = ""
+    if "driver_backend" in obj:
+        drv_backend = _strict_str(obj["driver_backend"], "profile.driver_backend", allow_empty=True)
 
     prof = DeviceProfile(
         name=_strict_str(obj["name"], "profile.name"),
@@ -1168,6 +1210,7 @@ def profile_from_dict(data: Mapping[str, Any]) -> DeviceProfile:
         cache_line_bytes=_strict_int(obj["cache_line_bytes"], "profile.cache_line_bytes"),
         vram_guard_mib=_strict_float(obj["vram_guard_mib"], "profile.vram_guard_mib"),
         notes=_strict_str(obj["notes"], "profile.notes", allow_empty=True),
+        driver_backend=drv_backend,
     )
     validate_device_profile_bounds(prof)
     return register_bootstrapped_profile(prof)

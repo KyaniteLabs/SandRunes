@@ -93,6 +93,66 @@ def _minimal_spv_bytes(xor_imm: int = 1, name: str = "main") -> bytes:
     return struct.pack(f"<{len(header) + len(words)}I", *(header + words))
 
 
+def _minimal_matmul_spv_bytes(xor_imm: int = 1, name: str = "main") -> bytes:
+    """Build minimal valid SPIR-V 1.3 compute matmul module with SSBO bindings 0, 1, 2, loads, FMul/FAdd, and store."""
+    OP_TYPE_FLOAT = 22
+    OP_TYPE_STRUCT = 30
+    OP_ACCESS_CHAIN = 65
+    OP_LOAD = 61
+    OP_STORE = 62
+    OP_FADD = 129
+    OP_FMUL = 133
+    DEC_BLOCK = 2
+    DEC_DESCRIPTOR_SET = 34
+    DEC_BINDING = 33
+    SC_STORAGE_BUFFER = 12
+
+    words: list[int] = []
+    words += _spv_insn(Op.Capability, 1)
+    words += _spv_insn(Op.ExtInstImport, 1, *_spv_str_words("GLSL.std.450"))
+    words += _spv_insn(Op.MemoryModel, 0, 1)
+    words += _spv_insn(Op.EntryPoint, 5, 2, *_spv_str_words(name), 7)
+    words += _spv_insn(Op.ExecutionMode, 2, 17, 1, 1, 1)
+    words += _spv_insn(Op.Decorate, 7, Decoration.BuiltIn, BuiltIn.GlobalInvocationId)
+    words += _spv_insn(Op.Decorate, 20, DEC_BLOCK)
+    words += _spv_insn(Op.Decorate, 23, DEC_DESCRIPTOR_SET, 0)
+    words += _spv_insn(Op.Decorate, 23, DEC_BINDING, 0)
+    words += _spv_insn(Op.Decorate, 24, DEC_DESCRIPTOR_SET, 0)
+    words += _spv_insn(Op.Decorate, 24, DEC_BINDING, 1)
+    words += _spv_insn(Op.Decorate, 25, DEC_DESCRIPTOR_SET, 0)
+    words += _spv_insn(Op.Decorate, 25, DEC_BINDING, 2)
+    words += _spv_insn(Op.TypeVoid, 3)
+    words += _spv_insn(Op.TypeFunction, 4, 3)
+    words += _spv_insn(Op.TypeInt, 5, 32, 0)
+    words += _spv_insn(Op.TypeVector, 6, 5, 3)
+    words += _spv_insn(Op.TypePointer, 8, StorageClass.Input, 6)
+    words += _spv_insn(OP_TYPE_FLOAT, 19, 32)
+    words += _spv_insn(OP_TYPE_STRUCT, 20, 19)
+    words += _spv_insn(Op.TypePointer, 21, SC_STORAGE_BUFFER, 20)
+    words += _spv_insn(Op.TypePointer, 22, SC_STORAGE_BUFFER, 19)
+    words += _spv_insn(Op.Constant, 5, 9, 0)
+    words += _spv_insn(Op.Constant, 5, 10, xor_imm & 0xFFFFFFFF)
+    words += _spv_insn(Op.Variable, 8, 7, StorageClass.Input)
+    words += _spv_insn(Op.Variable, 21, 23, SC_STORAGE_BUFFER)
+    words += _spv_insn(Op.Variable, 21, 24, SC_STORAGE_BUFFER)
+    words += _spv_insn(Op.Variable, 21, 25, SC_STORAGE_BUFFER)
+    words += _spv_insn(Op.Function, 3, 2, 0, 4)
+    words += _spv_insn(Op.Label, 11)
+    words += _spv_insn(Op.BitwiseXor, 5, 12, 9, 10)
+    words += _spv_insn(OP_ACCESS_CHAIN, 22, 26, 23, 9)
+    words += _spv_insn(OP_LOAD, 19, 27, 26)
+    words += _spv_insn(OP_ACCESS_CHAIN, 22, 28, 24, 9)
+    words += _spv_insn(OP_LOAD, 19, 29, 28)
+    words += _spv_insn(OP_FMUL, 19, 30, 27, 29)
+    words += _spv_insn(OP_FADD, 19, 31, 30, 27)
+    words += _spv_insn(OP_ACCESS_CHAIN, 22, 32, 25, 9)
+    words += _spv_insn(OP_STORE, 32, 31)
+    words += _spv_insn(Op.Return)
+    words += _spv_insn(Op.FunctionEnd)
+    header = [SPIRV_MAGIC, 0x00010300, 0x000D0000, 33, 0]
+    return struct.pack(f"<{len(header) + len(words)}I", *(header + words))
+
+
 def _build_valid_proof_cert(
     *,
     target_profile: str = "apple_agx_0x6f_coopmat",
@@ -104,8 +164,8 @@ def _build_valid_proof_cert(
     n = mat.n_bits
     demanded_mask = (1 << n) - 1
 
-    cand_spv = _minimal_spv_bytes(xor_imm=mat.rows[0] ^ 1 or 1)
-    base_spv = _minimal_spv_bytes(xor_imm=0)
+    cand_spv = _minimal_matmul_spv_bytes(xor_imm=mat.rows[0] ^ 1 or 1)
+    base_spv = _minimal_matmul_spv_bytes(xor_imm=0)
     params = {"lane_bits": lp.lane_bits, "warp_size": 32}
     spec_bytes = json.dumps(
         {"name": "lane_perm_test", "kind": "warp_lane_perm", "params": params},
@@ -489,6 +549,9 @@ class TestSOLAndUnifiedGate(unittest.TestCase):
             baseline_us=140.0,
             spills=0,
             max_allowed_spills=0,
+            compiler_ok=True,
+            numerical_pass=True,
+            non_regression_pass=True,
             bindings=bindings,
             expected_cert_profile="apple_agx_0x6f_coopmat",
             event_cert=ev_cert,
@@ -694,6 +757,9 @@ class TestSOLAndUnifiedGate(unittest.TestCase):
                     "bytes_moved": 8.0e6,
                     "flops": 1.0e8,
                     "baseline_us": 1000.0,
+                    "compiler_ok": True,
+                    "numerical_pass": True,
+                    "non_regression_pass": True,
                     "bindings": bindings,
                 },
                 {
@@ -852,6 +918,9 @@ class TestBootstrapCLIs(unittest.TestCase):
                     "100000000",
                     "--baseline-us",
                     "1000.0",
+                    "--compiler-ok",
+                    "--numerical-pass",
+                    "--non-regression-pass",
                     "--json",
                 ],
                 cwd=REPO_ROOT,
@@ -938,6 +1007,9 @@ class TestRemediationPass1Regressions(unittest.TestCase):
                     "measured_us": 100.0,
                     "bytes_moved": 7.68e6,
                     "flops": 1.0e8,
+                    "compiler_ok": True,
+                    "numerical_pass": True,
+                    "non_regression_pass": True,
                     "bindings": bindings,
                 },
                 {
@@ -950,6 +1022,9 @@ class TestRemediationPass1Regressions(unittest.TestCase):
                     "measured_us": 250.0,
                     "bytes_moved": 7.68e6,
                     "flops": 1.0e8,
+                    "compiler_ok": True,
+                    "numerical_pass": True,
+                    "non_regression_pass": True,
                     "bindings": bindings,
                 },
             ],
@@ -1206,6 +1281,9 @@ GPU0:
                     "measured_us": 100.0,
                     "bytes_moved": 7.68e6,
                     "flops": 1.0e8,
+                    "compiler_ok": True,
+                    "numerical_pass": True,
+                    "non_regression_pass": True,
                     "bindings": bindings,
                 },
                 {
@@ -1218,6 +1296,9 @@ GPU0:
                     "measured_us": 500.0,
                     "bytes_moved": 7.68e6,
                     "flops": 1.0e8,
+                    "compiler_ok": True,
+                    "numerical_pass": True,
+                    "non_regression_pass": True,
                     "bindings": bindings,
                 },
             ],
@@ -1464,6 +1545,9 @@ class TestRemediationPass2Regressions(unittest.TestCase):
                     "measured_us": 100.0,
                     "bytes_moved": 7.68e6,
                     "flops": 1.0e8,
+                    "compiler_ok": True,
+                    "numerical_pass": True,
+                    "non_regression_pass": True,
                     "bindings": bindings,
                 },
                 {
@@ -1476,6 +1560,9 @@ class TestRemediationPass2Regressions(unittest.TestCase):
                     "measured_us": 250.0,
                     "bytes_moved": 7.68e6,
                     "flops": 1.0e8,
+                    "compiler_ok": True,
+                    "numerical_pass": True,
+                    "non_regression_pass": True,
                     "bindings": bindings,
                 },
             ],
@@ -1649,6 +1736,9 @@ class TestRemediationPass3Regressions(unittest.TestCase):
             "measured_us": float(measured_us),
             "bytes_moved": 7.68e6,
             "flops": 1.0e8,
+            "compiler_ok": True,
+            "numerical_pass": True,
+            "non_regression_pass": True,
             "bindings": bindings,
         }
 
@@ -1842,6 +1932,9 @@ class TestRemediationPass3Regressions(unittest.TestCase):
             measured_us=300.0,
             bytes_moved=7.68e6,
             flops=1.0e8,
+            compiler_ok=True,
+            numerical_pass=True,
+            non_regression_pass=True,
             bindings=bindings,
             gate=db_sealed.gate,
         )
@@ -1910,6 +2003,9 @@ class TestRemediationPass3Regressions(unittest.TestCase):
                     "measured_us": 100.0,
                     "bytes_moved": 8_000_000.0,
                     "flops": 100_000_000.0,
+                    "compiler_ok": True,
+                    "numerical_pass": True,
+                    "non_regression_pass": True,
                 }
             ],
         )

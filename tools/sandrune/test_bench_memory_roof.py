@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 from typing import Any, Callable
 
@@ -316,14 +317,37 @@ def test_physics_saturation_calibration() -> None:
     check_close(cal["pct_of_empirical_roof"], 93.75, 1e-6, "pct_of_empirical_roof")
     check_close(cal["pct_of_spec_bw"], 100.0 * 30.0 / 46.9, 1e-6, "pct_of_spec_bw")
     check_close(cal["roof_to_spec_ratio_pct"], 100.0 * 32.0 / 46.9, 1e-6, "roof_to_spec_ratio_pct")
-    check(cal["saturation_band"] == "near_roof", f"Unexpected band: {cal['saturation_band']}")
+    check(cal["saturation_band"] == "below_floor", f"Unexpected band: {cal['saturation_band']}")
+    check(cal["roof_verdict"] == "below_floor", f"Unexpected roof_verdict: {cal['roof_verdict']}")
     check(not cal["exceeds_empirical_roof"], "30 <= 32 should not exceed roof")
 
-    check(bmr.compute_physics_saturation(31.0, 32.0)["saturation_band"] == "silicon_saturated", "96.875% saturated band")
-    check(bmr.compute_physics_saturation(22.0, 32.0)["saturation_band"] == "memory_or_layout_gap", "68.75% gap band")
-    check(bmr.compute_physics_saturation(12.0, 32.0)["saturation_band"] == "severe_bottleneck", "37.5% severe band")
+    # 98.99% fails floor; 99.0% passes floor; 99.9% passes goal; >100.5% flags anomaly_over_100
+    check(bmr.compute_physics_saturation(98.99, 100.0)["roof_verdict"] == "below_floor", "98.99% must fail floor")
+    check(bmr.compute_physics_saturation(99.00, 100.0)["roof_verdict"] == "floor_met", "99.00% must meet floor")
+    check(bmr.compute_physics_saturation(99.89, 100.0)["roof_verdict"] == "floor_met", "99.89% is floor_met")
+    check(bmr.compute_physics_saturation(99.90, 100.0)["roof_verdict"] == "goal_met", "99.90% must meet goal")
+    check(bmr.compute_physics_saturation(100.50, 100.0)["roof_verdict"] == "goal_met", "100.50% within goal tolerance")
+    check(bmr.compute_physics_saturation(100.51, 100.0)["roof_verdict"] == "anomaly_over_100", "100.51% anomaly")
+
+    # LCB certification: 99.01% point with 98.95% LCB -> unresolved; 99.0% LCB -> floor_met; 99.9% LCB -> goal_met
+    check(
+        bmr.compute_physics_saturation(99.01, 100.0, ci95_low_gbs=98.95)["roof_verdict"] == "unresolved",
+        "99.01% point with LCB < 99.0% must remain unresolved",
+    )
+    check(
+        bmr.compute_physics_saturation(99.50, 100.0, ci95_low_gbs=99.00)["roof_verdict"] == "floor_met",
+        "LCB == 99.0% must meet floor",
+    )
+    check(
+        bmr.compute_physics_saturation(100.0, 100.0, ci95_low_gbs=99.90)["roof_verdict"] == "goal_met",
+        "LCB == 99.9% must meet goal",
+    )
+
+    check(bmr.compute_physics_saturation(31.0, 32.0)["saturation_band"] == "below_floor", "96.875% below 99% floor")
+    check(bmr.compute_physics_saturation(22.0, 32.0)["saturation_band"] == "below_floor", "68.75% below floor")
+    check(bmr.compute_physics_saturation(12.0, 32.0)["saturation_band"] == "below_floor", "37.5% below floor")
     over = bmr.compute_physics_saturation(34.0, 32.0)
-    check(over["saturation_band"] == "cache_resident_or_overcounted", "106.25% cache-resident band")
+    check(over["saturation_band"] == "anomaly_over_100", "106.25% anomaly_over_100 band")
     check(over["exceeds_empirical_roof"] is True, "34 > 32 exceeds_empirical_roof")
 
     no_spec = bmr.compute_physics_saturation(20.0, 32.0)
@@ -433,7 +457,8 @@ def test_fake_probe_cli_e2e() -> None:
         )
         check(cal_res.returncode == 0, f"bench_memory_roof.py calibrate failed: {cal_res.stderr}")
         cal_json = json.loads(cal_res.stdout)
-        check(cal_json["saturation_band"] == "near_roof", "CLI calibrate band mismatch")
+        check(cal_json["saturation_band"] == "below_floor", "CLI calibrate band mismatch")
+        check(cal_json["roof_verdict"] == "below_floor", "CLI calibrate roof_verdict mismatch")
 
         bad_receipt = root / "bad_nan.json"
         bad_receipt.write_text(out_file.read_text(encoding="utf-8").replace("32.0", "NaN", 1), encoding="utf-8")
@@ -755,6 +780,29 @@ def test_stream_read_checksum_all_wg_coverage() -> None:
             ck_a != ck_b,
             f"mode {mode}: single-dispatch checksum collided for 0x3f00bd03 vs 0x3f013f82 at word 4166",
         )
+
+
+class TestBenchMemoryRoof(unittest.TestCase):
+    def test_zero_bare_asserts_and_clean_paths(self) -> None:
+        test_zero_bare_asserts_and_clean_paths()
+
+    def test_resolve_spirv_tool_precedence(self) -> None:
+        test_resolve_spirv_tool_precedence()
+
+    def test_receipt_validation_and_negative_mutations(self) -> None:
+        test_receipt_validation_and_negative_mutations()
+
+    def test_physics_saturation_calibration(self) -> None:
+        test_physics_saturation_calibration()
+
+    def test_fake_probe_cli_e2e(self) -> None:
+        test_fake_probe_cli_e2e()
+
+    def test_real_cpp_and_shader_compile(self) -> None:
+        test_real_cpp_and_shader_compile()
+
+    def test_stream_read_checksum_all_wg_coverage(self) -> None:
+        test_stream_read_checksum_all_wg_coverage()
 
 
 def main() -> int:

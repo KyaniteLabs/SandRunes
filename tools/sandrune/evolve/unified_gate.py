@@ -19,6 +19,7 @@ from .bootstrap import (
     verify_sealed_profile,
 )
 from .device_profiles import DeviceProfile
+from .glsl_emitter import validate_matmul_spirv_semantics
 from .kernel_space import KernelGenome
 from .static_prefilter import PrefilterVerdict, static_prefilter
 
@@ -925,9 +926,9 @@ def admit_evolved_candidate(
     baseline_us: Optional[float] = None,
     spills: int = 0,
     max_allowed_spills: int = 0,
-    compiler_ok: bool = True,
-    numerical_pass: bool = True,
-    non_regression_pass: bool = True,
+    compiler_ok: bool = False,
+    numerical_pass: bool = False,
+    non_regression_pass: bool = False,
     bindings: Optional[cert_checker.ArtifactBindings] = None,
     expected_cert_profile: Optional[str] = None,
     event_cert: Optional[Dict[str, Any]] = None,
@@ -1052,6 +1053,13 @@ def admit_evolved_candidate(
                     bind_sha = hashlib.sha256(bindings.candidate_spv_bytes).hexdigest()
                     if trace_spv != bind_sha:
                         reasons.append("ERR_TRACE_SPV_SHA256_MISMATCH")
+                    spv_sem_ok, spv_sem_reasons = validate_matmul_spirv_semantics(
+                        bindings.candidate_spv_bytes,
+                        op=genome.op if genome is not None else None,
+                    )
+                    if not spv_sem_ok:
+                        for sr in spv_sem_reasons:
+                            reasons.append(f"spv_semantic_failed:{sr}")
 
     # Optional serialized event_trace_cert.v1 check
     if event_cert is not None:
@@ -1280,9 +1288,9 @@ def build_bootstrap_evolution_db(
                 baseline_us=rec.get("baseline_us"),
                 spills=rec.get("spills", 0),
                 max_allowed_spills=rec.get("max_allowed_spills", 0),
-                compiler_ok=rec.get("compiler_ok", True),
-                numerical_pass=rec.get("numerical_pass", True),
-                non_regression_pass=rec.get("non_regression_pass", True),
+                compiler_ok=rec.get("compiler_ok", False),
+                numerical_pass=rec.get("numerical_pass", False),
+                non_regression_pass=rec.get("non_regression_pass", False),
                 bindings=rec.get("bindings"),
                 expected_cert_profile=rec.get("expected_cert_profile"),
                 event_cert=rec.get("event_cert"),

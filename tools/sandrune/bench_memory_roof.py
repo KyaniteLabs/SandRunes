@@ -790,16 +790,28 @@ def validate_silicon_roof_receipt(obj: Any) -> dict[str, Any]:
     return dict(root)
 
 
+ROOF_FLOOR_PCT = 99.0
+ROOF_GOAL_PCT = 99.9
+ROOF_ANOMALY_PCT = 100.5
+
+
 def compute_physics_saturation(
     measured_gbs: float,
     stream_read_gbs: float,
     spec_gbs: float | None = None,
+    ci95_low_gbs: float | None = None,
 ) -> dict[str, Any]:
     """
     Compute saturation relative to TRUE empirical DRAM read roof vs datasheet spec.
 
     Always reports pct_of_empirical_roof separately from pct_of_spec_bw so
     loose nominal spec numbers never masquerade as true silicon saturation.
+
+    Roof verdict taxonomy:
+      - > 100.5%              : anomaly_over_100 (investigate cache residency / accounting)
+      - 99.9% <= x <= 100.5%  : goal_met (or unresolved if ci95_low_pct < 99.9%)
+      - 99.0% <= x < 99.9%    : floor_met (or unresolved if ci95_low_pct < 99.0%)
+      - < 99.0%               : below_floor
     """
     m = _strict_number(measured_gbs, "measured_gbs")
     sr = _strict_number(stream_read_gbs, "stream_read_gbs")
@@ -811,24 +823,43 @@ def compute_physics_saturation(
     headroom = sr - m
     require(math.isfinite(headroom), f"Non-finite headroom_to_empirical_gbs computed from {sr} - {m}")
     exceeds_empirical = m > sr
-    if pct_empirical > 102.0:
-        band = "cache_resident_or_overcounted"
-    elif pct_empirical >= 95.0:
-        band = "silicon_saturated"
-    elif pct_empirical >= 85.0:
-        band = "near_roof"
-    elif pct_empirical >= 60.0:
-        band = "memory_or_layout_gap"
+
+    ci95_low_pct: float | None = None
+    if ci95_low_gbs is not None:
+        lo_gbs = _strict_number(ci95_low_gbs, "ci95_low_gbs")
+        require(lo_gbs > 0.0, f"ci95_low_gbs must be > 0, got {lo_gbs}")
+        ci95_low_pct = 100.0 * (lo_gbs / sr)
+        require(math.isfinite(ci95_low_pct), f"Non-finite ci95_low_pct computed from {lo_gbs} / {sr}")
+
+    if pct_empirical > ROOF_ANOMALY_PCT:
+        band = "anomaly_over_100"
+    elif ci95_low_pct is not None:
+        if ci95_low_pct >= ROOF_GOAL_PCT:
+            band = "goal_met"
+        elif ci95_low_pct >= ROOF_FLOOR_PCT:
+            band = "floor_met"
+        elif pct_empirical >= ROOF_FLOOR_PCT:
+            band = "unresolved"
+        else:
+            band = "below_floor"
+    elif pct_empirical >= ROOF_GOAL_PCT:
+        band = "goal_met"
+    elif pct_empirical >= ROOF_FLOOR_PCT:
+        band = "floor_met"
     else:
-        band = "severe_bottleneck"
+        band = "below_floor"
 
     out: dict[str, Any] = {
         "measured_gbs": m,
         "stream_read_gbs": sr,
         "pct_of_empirical_roof": pct_empirical,
+        "ci95_low_pct": ci95_low_pct,
         "headroom_to_empirical_gbs": headroom,
         "exceeds_empirical_roof": exceeds_empirical,
         "saturation_band": band,
+        "roof_verdict": band,
+        "floor_pct": ROOF_FLOOR_PCT,
+        "goal_pct": ROOF_GOAL_PCT,
         "spec_gbs": None,
         "pct_of_spec_bw": None,
         "roof_to_spec_ratio_pct": None,

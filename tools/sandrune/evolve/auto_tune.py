@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import math
 import os
@@ -24,6 +24,7 @@ from .bootstrap import (
     verify_sealed_profile,
 )
 from .device_profiles import DeviceProfile
+from .glsl_emitter import validate_matmul_spirv_semantics
 from .unified_gate import (
     BootstrapIslandEvolutionDB,
     SOLScore,
@@ -814,6 +815,9 @@ class ABBACandidateSweep:
     target_island: Optional[str] = None
     max_allowed_spills: int = 0
     compiler_ok: bool = True
+    cert_status: str = "proved"
+    event_status: str = "proved"
+    candidate_spv_bytes: Optional[bytes] = None
 
     def __post_init__(self) -> None:
         _strict_str(self.candidate_id, "ABBACandidateSweep.candidate_id")
@@ -1294,6 +1298,9 @@ def run_unseen_chip_autotune(
             target_island=target_island,
             max_allowed_spills=raw_sweep.max_allowed_spills,
             compiler_ok=raw_sweep.compiler_ok,
+            cert_status=raw_sweep.cert_status,
+            event_status=raw_sweep.event_status,
+            candidate_spv_bytes=raw_sweep.candidate_spv_bytes,
         )
         ev = evaluate_abba_sweep(
             bound_sweep,
@@ -1302,30 +1309,51 @@ def run_unseen_chip_autotune(
             min_geomean_uplift=uplift_floor,
             max_drift_ratio=drift_cap,
         )
+        spv_rej: List[str] = []
+        eff_cert_status = str(bound_sweep.cert_status)
+        eff_event_status = str(bound_sweep.event_status)
+        if bound_sweep.candidate_spv_bytes is not None:
+            spv_ok, spv_reasons = validate_matmul_spirv_semantics(bound_sweep.candidate_spv_bytes)
+            if not spv_ok:
+                eff_cert_status = "unresolved"
+                eff_event_status = "unresolved"
+                spv_rej.extend(f"spv_semantic_failed:{r}" for r in spv_reasons)
+        if eff_cert_status != "proved":
+            spv_rej.append(f"cert_status_not_proved:{eff_cert_status}")
+        if eff_event_status != "proved":
+            spv_rej.append(f"event_status_not_proved:{eff_event_status}")
+        if spv_rej:
+            ev = replace(
+                ev,
+                passed=False,
+                rejection_reasons=tuple(dict.fromkeys(list(ev.rejection_reasons) + spv_rej)),
+            )
         evaluations.append(ev)
         eval_by_cid[ev.candidate_id] = ev
 
         shape_regime = f"autotune_{ev.quant}"
         if ev.passed:
+            numerical_ok = bool(ev.correctness_total > 0 and ev.correctness_passed == ev.correctness_total)
+            non_reg_ok = bool(ev.min_regime_speedup >= veto_floor)
             cand = sandrune_evolve.Candidate(
                 candidate_id=ev.candidate_id,
                 island=target_island,
                 shape_regime=shape_regime,
                 kernel_family=f"dispatch_toggle_{ev.hypothesis_id}",
                 metrics={
-                    "island_score": float(ev.weighted_candidate_sol_pct * ev.weighted_geomean_speedup),
+                    "island_score": float(ev.weighted_candidate_sol_pct),
                     "aggregate_score": float(ev.weighted_candidate_sol_pct),
                     "geomean_speedup": float(ev.weighted_geomean_speedup),
                     "min_regime_speedup": float(ev.min_regime_speedup),
                     "baseline_sol_pct": float(ev.weighted_baseline_sol_pct),
                 },
-                cert_status="proved",
-                event_status="proved",
-                compiler_ok=True,
-                numerical_pass=True,
+                cert_status=eff_cert_status,
+                event_status=eff_event_status,
+                compiler_ok=bool(bound_sweep.compiler_ok),
+                numerical_pass=numerical_ok,
                 spills=int(ev.max_candidate_spills),
                 max_allowed_spills=int(ev.max_allowed_spills),
-                non_regression_pass=True,
+                non_regression_pass=non_reg_ok,
                 lineage={
                     "source": "auto_tune",
                     "profile_sha256": profile_sha,

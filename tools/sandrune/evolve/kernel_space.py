@@ -7,10 +7,10 @@ import json
 import math
 import random
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .device_profiles import DeviceProfile
-from .gf2_layout import CuTeSwizzle, WarpLanePermGF2
+from .gf2_layout import CuTeSwizzle, GeneralShearGF2, WarpLanePermGF2, swizzle_is_active
 
 VALID_OPS = (
     "mul_mm_cm1",
@@ -19,6 +19,34 @@ VALID_OPS = (
     "mul_mat_vecq",
     "mul_mat_vec_fp",
 )
+
+SPEC_ID_STREAM_K = 15
+SPEC_ID_MM_WIDE_P16 = 16
+SPEC_ID_SUPERBLOCK_LAYOUT = 17
+SPEC_ID_AGX_PREFETCH_B = 18
+SPEC_ID_AGX_BK32_PINGPONG = 19
+PRODUCTION_MM_SPEC_IDS: Tuple[int, ...] = (
+    SPEC_ID_STREAM_K,
+    SPEC_ID_MM_WIDE_P16,
+    SPEC_ID_SUPERBLOCK_LAYOUT,
+    SPEC_ID_AGX_PREFETCH_B,
+    SPEC_ID_AGX_BK32_PINGPONG,
+)
+
+OPERATOR_CATEGORIES: Tuple[str, ...] = (
+    "tile",
+    "unroll",
+    "layout",
+    "reduction",
+    "pipeline",
+)
+
+_NON_EXECUTABLE_EXTRA_KEYS: frozenset[str] = frozenset({
+    "notes",
+    "comment",
+    "rationale",
+    "label",
+})
 
 QUANT_SPECS: Dict[str, Dict[str, int]] = {
     "f32": {"block_k": 1, "block_bytes": 4},
@@ -71,8 +99,8 @@ class KernelGenome:
     k_loop_unroll: int = 1
     load_unroll: int = 1
     use_uvec4_q4k_a: int = 0
-    swizzle_a: Optional[CuTeSwizzle] = None
-    swizzle_b: Optional[CuTeSwizzle] = None
+    swizzle_a: Optional[Union[CuTeSwizzle, GeneralShearGF2]] = None
+    swizzle_b: Optional[Union[CuTeSwizzle, GeneralShearGF2]] = None
     # GEMV / MMVQ parameters (mul_mat_vecq, mul_mat_vec_fp)
     num_rows: int = 4
     num_cols: int = 1
@@ -83,7 +111,9 @@ class KernelGenome:
     lanes_per_block: int = 8
     row_interleave_stride: int = 1
     lane_perm: Optional[WarpLanePermGF2] = None
-    # Metadata
+    # Explicit production specialization constant overrides: sorted ((spec_id, value), ...)
+    spec_overrides: Tuple[Tuple[int, int], ...] = ()
+    # Metadata & emission overrides (e.g., extra={"b_type": "f16"})
     origin: str = "evolved"
     extra: Dict[str, Any] = field(default_factory=dict)
 
@@ -98,13 +128,63 @@ class KernelGenome:
             raise ValueError(
                 f"Invalid row_interleave_stride {self.row_interleave_stride!r}; must be 1, 2, or 4"
             )
+        norm_specs = self._normalize_spec_overrides(self.spec_overrides)
+        object.__setattr__(self, "spec_overrides", norm_specs)
+
+    @staticmethod
+    def _normalize_spec_overrides(raw: Any) -> Tuple[Tuple[int, int], ...]:
+        if not raw:
+            return ()
+        pairs: Dict[int, int] = {}
+        if isinstance(raw, Mapping):
+            items = raw.items()
+        else:
+            items = raw
+        for item in items:
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                raise ValueError(f"Invalid spec_overrides entry {item!r}; expected (spec_id, value)")
+            sid, val = item
+            if type(sid) is not int or sid < 0:
+                raise ValueError(f"spec_overrides id must be non-negative int, got {sid!r}")
+            if type(val) is not int or val < 0:
+                raise ValueError(f"spec_overrides value must be non-negative int, got {val!r}")
+            pairs[sid] = val
+        return tuple(sorted(pairs.items()))
+
+    def spec_overrides_dict(self) -> Dict[int, int]:
+        return dict(self.spec_overrides)
+
+    def _canonical_executable_extra(self) -> Dict[str, Any]:
+        if not self.extra:
+            return {}
+        out: Dict[str, Any] = {}
+        for k in sorted(self.extra.keys()):
+            if k in _NON_EXECUTABLE_EXTRA_KEYS:
+                continue
+            v = self.extra[k]
+            if v is not None:
+                out[k] = v
+        return out
 
     def canonical_dict(self) -> Dict[str, Any]:
         d = asdict(self)
         d.pop("origin", None)
         d.pop("extra", None)
+        if self.swizzle_a is not None:
+            d["swizzle_a"] = self.swizzle_a.to_dict()
+        if self.swizzle_b is not None:
+            d["swizzle_b"] = self.swizzle_b.to_dict()
+        if self.lane_perm is not None:
+            d["lane_perm"] = self.lane_perm.to_dict()
         if d.get("row_interleave_stride", 1) == 1:
             d.pop("row_interleave_stride", None)
+        if not self.spec_overrides:
+            d.pop("spec_overrides", None)
+        else:
+            d["spec_overrides"] = [[sid, val] for sid, val in self.spec_overrides]
+        exec_extra = self._canonical_executable_extra()
+        if exec_extra:
+            d["extra"] = exec_extra
         return d
 
     def genome_id(self) -> str:
@@ -118,9 +198,7 @@ class KernelGenome:
             if self.lane_perm and not self.lane_perm.matrix.is_identity():
                 return 2
             return 0 if self.use_hoist == 0 else 1
-        has_swz = (self.swizzle_a and self.swizzle_a.b_bits > 0) or (
-            self.swizzle_b and self.swizzle_b.b_bits > 0
-        )
+        has_swz = swizzle_is_active(self.swizzle_a) or swizzle_is_active(self.swizzle_b)
         if self.stage_alias_buf_a:
             return 3
         if has_swz:
@@ -150,12 +228,14 @@ class KernelGenome:
             d["swizzle_b"] = self.swizzle_b.to_dict()
         if self.lane_perm is not None:
             d["lane_perm"] = self.lane_perm.to_dict()
+        if not self.spec_overrides:
+            d.pop("spec_overrides", None)
+        else:
+            d["spec_overrides"] = [[sid, val] for sid, val in self.spec_overrides]
         return d
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "KernelGenome":
-        from .gf2_layout import GeneralShearGF2
-
         d = dict(d)
         for fld in ("swizzle_a", "swizzle_b"):
             val = d.get(fld)
@@ -166,6 +246,8 @@ class KernelGenome:
                     d[fld] = CuTeSwizzle.from_dict(val)
         if isinstance(d.get("lane_perm"), dict):
             d["lane_perm"] = WarpLanePermGF2.from_dict(d["lane_perm"])
+        if "spec_overrides" in d and d["spec_overrides"] is not None:
+            d["spec_overrides"] = cls._normalize_spec_overrides(d["spec_overrides"])
         return cls(**d)
 
 
@@ -182,8 +264,7 @@ def is_falsified_on_device(genome: KernelGenome, profile: DeviceProfile) -> Opti
                 return "AGX SS5: 4-warp 128x128 spills GPRs (772 GFLOPS vs 2.70 TFLOPS 16-warp)"
             if genome.bm == 128 and genome.bn == 32 and (genome.block_size // max(1, genome.warp_size)) == 4:
                 return "AGX SS5: 4-warp 128x32 regressed 55% (use 8-warp WM=16, WN=32)"
-            if ((genome.swizzle_a and genome.swizzle_a.b_bits > 0) or
-                    (genome.swizzle_b and genome.swizzle_b.b_bits > 0)):
+            if swizzle_is_active(genome.swizzle_a) or swizzle_is_active(genome.swizzle_b):
                 return "AGX SS5: SLM reshape / index XOR hurt on broadcast TG-SRAM (-0.8%..-1.6%)"
             if genome.tk == 16:
                 return "AGX SS5: 16x16x16 coopmat lost to native 8x8x8 0x6f tile"
@@ -587,14 +668,146 @@ def sample_random_genome(
     )
 
 
-def mutate(genome: KernelGenome, rng: random.Random, profile: DeviceProfile, n_cols: int = 1) -> KernelGenome:
-    """Apply 1-2 targeted structural mutations preserving device-scoped invariants."""
-    for _ in range(32):
-        d = asdict(genome)
+class UCB1OperatorBandit:
+    """UCB1 multi-armed bandit tracking per-operator-category credit over mutation axes."""
+
+    def __init__(
+        self,
+        operators: Sequence[str] = OPERATOR_CATEGORIES,
+        exploration_c: float = 1.4142135623730951,
+    ) -> None:
+        if not operators:
+            raise ValueError("operators must be non-empty")
+        self.operators: Tuple[str, ...] = tuple(operators)
+        self.exploration_c: float = float(exploration_c)
+        self.pulls: Dict[str, int] = {op: 0 for op in self.operators}
+        self.total_reward: Dict[str, float] = {op: 0.0 for op in self.operators}
+        self.wins: Dict[str, int] = {op: 0 for op in self.operators}
+        self.total_pulls: int = 0
+
+    def mean_reward(self, op: str) -> float:
+        p = self.pulls.get(op, 0)
+        return (self.total_reward.get(op, 0.0) / float(p)) if p > 0 else 0.0
+
+    def ucb_score(self, op: str) -> float:
+        p = self.pulls.get(op, 0)
+        if p == 0:
+            return float("inf")
+        mean = self.total_reward[op] / float(p)
+        bonus = self.exploration_c * math.sqrt(math.log(float(self.total_pulls) + 1.0) / float(p))
+        return mean + bonus
+
+    def select(self, rng: random.Random, allowed: Optional[Sequence[str]] = None) -> str:
+        cands = [op for op in (allowed or self.operators) if op in self.pulls]
+        if not cands:
+            cands = list(self.operators)
+        unpulled = [op for op in cands if self.pulls[op] == 0]
+        if unpulled:
+            return rng.choice(unpulled)
+        scored = [(self.ucb_score(op), op) for op in cands]
+        max_sc = max(s for s, _ in scored)
+        best_ops = [op for s, op in scored if abs(s - max_sc) <= 1e-12]
+        return rng.choice(best_ops)
+
+    def update(self, op: str, reward: float, *, won: bool = False) -> None:
+        if op not in self.pulls:
+            return
+        r = float(reward) if math.isfinite(float(reward)) and float(reward) > 0.0 else 0.0
+        self.pulls[op] += 1
+        self.total_pulls += 1
+        self.total_reward[op] += r
+        if won or r > 0.0:
+            self.wins[op] += 1
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "total_pulls": self.total_pulls,
+            "exploration_c": self.exploration_c,
+            "operators": {
+                op: {
+                    "pulls": self.pulls[op],
+                    "wins": self.wins[op],
+                    "mean_reward": round(self.mean_reward(op), 6),
+                    "ucb_score": None if self.pulls[op] == 0 else round(self.ucb_score(op), 6),
+                }
+                for op in self.operators
+            },
+        }
+
+
+def _allowed_operators_for_op(op: str) -> Tuple[str, ...]:
+    if op in ("mul_mm_cm1", "mul_mm_scalar"):
+        return ("tile", "unroll", "layout", "pipeline")
+    if op == "mul_mmq":
+        return ("tile", "layout", "pipeline")
+    return ("tile", "unroll", "layout", "reduction")
+
+
+def _valid_mmq_warp_tiles(bm: int, bn: int, bs: int, ws: int) -> List[Tuple[int, int, int, int, int]]:
+    """Return legal (wm, wn, wmiter, tm, tn) decompositions for mul_mmq.comp."""
+    return _valid_scalar_warp_tiles(bm, bn, bs, ws)
+
+
+def _mutate_production_spec_overrides(
+    d: Dict[str, Any],
+    genome: KernelGenome,
+    rng: random.Random,
+    profile: DeviceProfile,
+    category: str,
+) -> bool:
+    """Mutate guarded production mul_mm.comp spec IDs 15-19 cleanly."""
+    if genome.op not in ("mul_mm_cm1", "mul_mm_scalar") or profile.is_cpu:
+        return False
+    cur = dict(genome.spec_overrides)
+    candidates: List[Tuple[int, List[int]]] = []
+    if category == "pipeline":
+        candidates.append((SPEC_ID_STREAM_K, [0, 1]))
+        if (
+            genome.op == "mul_mm_cm1"
+            and profile.fp16_support
+            and genome.quant_type != "bf16"
+        ):
+            candidates.append((SPEC_ID_AGX_PREFETCH_B, [0, 1]))
+            if (
+                genome.f16acc == 1
+                and genome.bk == 32
+                and genome.quant_type not in ("bf16", "iq4_xs", "iq4_nl", "mxfp4")
+            ):
+                candidates.append((SPEC_ID_AGX_BK32_PINGPONG, [0, 1]))
+    elif category == "layout":
+        if genome.quant_type not in ("f16", "f32", "iq4_xs", "iq4_nl", "mxfp4"):
+            candidates.append((SPEC_ID_MM_WIDE_P16, [0, 1]))
+        elif genome.quant_type in ("iq4_xs", "iq4_nl"):
+            candidates.append((SPEC_ID_SUPERBLOCK_LAYOUT, [0, 1]))
+    if not candidates:
+        return False
+    sid, vals = rng.choice(candidates)
+    old_val = cur.get(sid)
+    alt_vals = [v for v in vals if v != old_val]
+    if not alt_vals:
+        return False
+    cur[sid] = rng.choice(alt_vals)
+    d["spec_overrides"] = tuple(sorted(cur.items()))
+    return True
+
+
+def mutate_with_operator(
+    genome: KernelGenome,
+    rng: random.Random,
+    profile: DeviceProfile,
+    n_cols: int = 1,
+    operator: Optional[str] = None,
+) -> Tuple[KernelGenome, str]:
+    """Apply 1 targeted structural mutation in the requested operator category; return (child, category)."""
+    allowed = _allowed_operators_for_op(genome.op)
+    chosen_cat = operator if (operator in allowed) else rng.choice(allowed)
+
+    for attempt in range(32):
+        cat = chosen_cat if attempt < 16 else rng.choice(allowed)
+        d = genome.to_dict()
         d["origin"] = "mutated"
         if genome.op == "mul_mm_cm1":
-            choice = rng.choice(["tile", "bk", "pad_alias", "unroll", "swizzle"])
-            if choice == "tile":
+            if cat == "tile":
                 bm = rng.choice([32, 64, 128])
                 bn = rng.choice([16, 32] if n_cols <= 32 else ([32, 64] if n_cols <= 64 else [32, 64, 128]))
                 bs = rng.choice([128, 256, 512])
@@ -605,119 +818,184 @@ def mutate(genome: KernelGenome, rng: random.Random, profile: DeviceProfile, n_c
                 d.update(bm=bm, bn=bn, block_size=bs, wm=wm, wn=wn, wmiter=wmiter)
                 d["swizzle_a"] = None
                 d["swizzle_b"] = None
-            elif choice == "bk":
-                d["bk"] = rng.choice([32, 64] if (profile.is_agx or profile.is_nvidia) else [16, 32])
-                d["swizzle_a"] = None
-                d["swizzle_b"] = None
-            elif choice == "pad_alias":
-                d["shmem_pad"] = rng.choice([0, 2, 4, 8])
-                d["stage_alias_buf_a"] = rng.choice([0, 1])
-            elif choice == "unroll":
+            elif cat == "unroll":
                 d["k_loop_unroll"] = rng.choice([0, 1])
                 d["load_unroll"] = rng.choice([0, 1])
-            elif choice == "swizzle":
-                min_ma = max(1, int(math.log2(max(2, profile.coopmat_k // 2))))
-                sa, sb = _legal_swizzle_for_gemm(rng, d["bm"], d["bn"], d["bk"], True, min(min_ma, 3))
-                if sb and (1 << sb.m_base) < profile.coopmat_n:
-                    sb = None
-                d["swizzle_a"] = sa.to_dict() if sa else None
-                d["swizzle_b"] = sb.to_dict() if sb else None
+            elif cat == "layout":
+                sub = rng.choice(["pad", "swizzle", "spec_layout"])
+                if sub == "pad":
+                    d["shmem_pad"] = rng.choice([0, 2, 4, 8])
+                elif sub == "spec_layout":
+                    if not _mutate_production_spec_overrides(d, genome, rng, profile, "layout"):
+                        d["shmem_pad"] = rng.choice([0, 2, 4, 8])
+                else:
+                    min_ma = max(1, int(math.log2(max(2, profile.coopmat_k // 2))))
+                    sa, sb = _legal_swizzle_for_gemm(rng, d["bm"], d["bn"], d["bk"], True, min(min_ma, 3))
+                    if sb and (1 << sb.m_base) < profile.coopmat_n:
+                        sb = None
+                    d["swizzle_a"] = sa.to_dict() if sa else None
+                    d["swizzle_b"] = sb.to_dict() if sb else None
+            else:  # pipeline
+                sub = rng.choice(["bk", "alias", "spec_pipe"])
+                if sub == "bk":
+                    d["bk"] = rng.choice([32, 64] if (profile.is_agx or profile.is_nvidia) else [16, 32])
+                    d["swizzle_a"] = None
+                    d["swizzle_b"] = None
+                elif sub == "alias":
+                    d["stage_alias_buf_a"] = 1 - int(genome.stage_alias_buf_a)
+                else:
+                    if not _mutate_production_spec_overrides(d, genome, rng, profile, "pipeline"):
+                        d["stage_alias_buf_a"] = 1 - int(genome.stage_alias_buf_a)
         elif genome.op == "mul_mm_scalar":
-            choice = rng.choice(["tile", "warptile", "bk", "pad", "unroll", "swizzle"])
-            if choice == "tile":
+            if cat == "tile":
+                sub = rng.choice(["tile", "warptile"])
+                if sub == "tile":
+                    bm = rng.choice([32, 64, 128])
+                    bn = rng.choice([16, 32] if n_cols <= 32 else ([16, 32, 64] if n_cols <= 64 else [32, 64, 128]))
+                    bs = rng.choice([32, 64, 128, 256, 512])
+                    ws = rng.choice([16, 32]) if (profile.is_intel and not profile.is_cpu) else profile.warp_size
+                    if bs > profile.max_workgroup_size:
+                        continue
+                    wts = _valid_scalar_warp_tiles(bm, bn, bs, ws)
+                    if not wts:
+                        continue
+                    wm, wn, wmiter, tm, tn = rng.choice(wts)
+                    d.update(bm=bm, bn=bn, block_size=bs, warp_size=ws, wm=wm, wn=wn, wmiter=wmiter, tm=tm, tn=tn)
+                    d["swizzle_a"] = None
+                    d["swizzle_b"] = None
+                else:
+                    ws = rng.choice([16, 32]) if (profile.is_intel and not profile.is_cpu) else profile.warp_size
+                    wts = _valid_scalar_warp_tiles(d["bm"], d["bn"], d["block_size"], ws)
+                    if not wts:
+                        continue
+                    bal_wts = [wt for wt in wts if ((wt[0] * wt[1]) // ws) <= 32]
+                    wm, wn, wmiter, tm, tn = rng.choice(bal_wts or wts)
+                    d.update(warp_size=ws, wm=wm, wn=wn, wmiter=wmiter, tm=tm, tn=tn)
+                    d["swizzle_a"] = None
+                    d["swizzle_b"] = None
+            elif cat == "unroll":
+                d["k_loop_unroll"] = rng.choice([0, 1])
+                d["load_unroll"] = rng.choice([0, 1])
+            elif cat == "layout":
+                sub = rng.choice(["pad", "swizzle", "spec_layout"])
+                if sub == "pad":
+                    d["shmem_pad"] = rng.choice([0, 1, 2, 4])
+                elif sub == "spec_layout":
+                    if not _mutate_production_spec_overrides(d, genome, rng, profile, "layout"):
+                        d["shmem_pad"] = rng.choice([0, 1, 2, 4])
+                else:
+                    sa, sb = _legal_swizzle_for_gemm(rng, d["bm"], d["bn"], d["bk"], False, 0)
+                    d["swizzle_a"] = sa.to_dict() if sa else None
+                    d["swizzle_b"] = sb.to_dict() if sb else None
+            else:  # pipeline
+                sub = rng.choice(["bk", "spec_pipe"])
+                if sub == "bk" and genome.quant_type not in ("f16", "f32"):
+                    d["bk"] = rng.choice([32, 64])
+                    d["swizzle_a"] = None
+                    d["swizzle_b"] = None
+                else:
+                    if not _mutate_production_spec_overrides(d, genome, rng, profile, "pipeline"):
+                        if genome.quant_type not in ("f16", "f32"):
+                            d["bk"] = 64 if genome.bk == 32 else 32
+                            d["swizzle_a"] = None
+                            d["swizzle_b"] = None
+                        else:
+                            d["k_loop_unroll"] = 1 - int(genome.k_loop_unroll)
+        elif genome.op == "mul_mmq":
+            # MMQ only consumes (block_size, bm, bn, wm, wn, wmiter, tm, tn, warp_size, bk_step)
+            ws = profile.warp_size
+            if cat == "tile":
                 bm = rng.choice([32, 64, 128])
-                bn = rng.choice([16, 32] if n_cols <= 32 else ([16, 32, 64] if n_cols <= 64 else [32, 64, 128]))
-                bs = rng.choice([32, 64, 128, 256, 512])
-                ws = rng.choice([16, 32]) if (profile.is_intel and not profile.is_cpu) else profile.warp_size
+                bn = rng.choice([16, 32, 64] if n_cols <= 64 else [32, 64, 128])
+                bs = rng.choice([64, 128, 256])
                 if bs > profile.max_workgroup_size:
                     continue
-                wts = _valid_scalar_warp_tiles(bm, bn, bs, ws)
+                wts = _valid_mmq_warp_tiles(bm, bn, bs, ws)
                 if not wts:
                     continue
                 wm, wn, wmiter, tm, tn = rng.choice(wts)
                 d.update(bm=bm, bn=bn, block_size=bs, warp_size=ws, wm=wm, wn=wn, wmiter=wmiter, tm=tm, tn=tn)
-                d["swizzle_a"] = None
-                d["swizzle_b"] = None
-            elif choice == "warptile":
-                ws = rng.choice([16, 32]) if (profile.is_intel and not profile.is_cpu) else profile.warp_size
-                wts = _valid_scalar_warp_tiles(d["bm"], d["bn"], d["block_size"], ws)
-                if not wts:
-                    continue
-                bal_wts = [wt for wt in wts if ((wt[0] * wt[1]) // ws) <= 32]
-                wm, wn, wmiter, tm, tn = rng.choice(bal_wts or wts)
-                d.update(warp_size=ws, wm=wm, wn=wn, wmiter=wmiter, tm=tm, tn=tn)
-                d["swizzle_a"] = None
-                d["swizzle_b"] = None
-            elif choice == "bk":
-                if genome.quant_type in ("f16", "f32"):
-                    continue
-                d["bk"] = rng.choice([32, 64])
-                d["swizzle_a"] = None
-                d["swizzle_b"] = None
-            elif choice == "pad":
-                d["shmem_pad"] = rng.choice([0, 1, 2, 4])
-            elif choice == "unroll":
-                d["k_loop_unroll"] = rng.choice([0, 1])
-                d["load_unroll"] = rng.choice([0, 1])
-            else:
-                sa, sb = _legal_swizzle_for_gemm(rng, d["bm"], d["bn"], d["bk"], False, 0)
-                d["swizzle_a"] = sa.to_dict() if sa else None
-                d["swizzle_b"] = sb.to_dict() if sb else None
+            elif cat == "pipeline":
+                d["bk_step"] = rng.choice([1, 2, 4])
+            else:  # layout: warptile geometry change within same tile or bk_step
+                wts = _valid_mmq_warp_tiles(d["bm"], d["bn"], d["block_size"], ws)
+                if wts:
+                    wm, wn, wmiter, tm, tn = rng.choice(wts)
+                    d.update(warp_size=ws, wm=wm, wn=wn, wmiter=wmiter, tm=tm, tn=tn)
+                else:
+                    d["bk_step"] = rng.choice([1, 2, 4])
         else:
             ws = profile.warp_size
             lane_bits = int(math.log2(max(2, ws)))
-            choices = ["rows", "wg", "reduction", "unroll", "hoist", "lane_perm", "q8_u32"]
-            if genome.op == "mul_mat_vecq" and genome.num_rows >= 2:
-                choices.append("row_interleave")
-            choice = rng.choice(choices)
-            if choice == "rows":
-                new_rows = rng.choice([1, 2, 3, 4, 6, 8])
-                d["num_rows"] = new_rows
-                cur_stride = int(d.get("row_interleave_stride", 1))
-                if cur_stride > new_rows or (new_rows % cur_stride) != 0:
-                    d["row_interleave_stride"] = 1
-            elif choice == "wg":
-                d["block_size"] = ws * rng.choice([1, 2, 4])
-            elif choice == "reduction":
-                d["reduction"] = rng.choice(["subgroup_no_shmem", "hybrid", "shmem"])
-            elif choice == "unroll":
-                d["k_unroll"] = rng.choice([1, 2, 4])
-            elif choice == "hoist":
-                d["use_hoist"] = 1 - int(genome.use_hoist)
-            elif choice == "q8_u32" and genome.quant_type == "q8_0":
-                d["q8_0_load_u32"] = 1 - int(genome.q8_0_load_u32)
-            elif choice == "row_interleave":
-                nr = int(d["num_rows"])
-                valid_strides = [s for s in (1, 2, 4) if s <= nr and (nr % s) == 0]
-                if valid_strides:
-                    d["row_interleave_stride"] = rng.choice(valid_strides)
-            else:
-                if rng.random() < 0.3:
-                    lp = WarpLanePermGF2.identity(lane_bits)
+            if cat == "tile":
+                sub = rng.choice(["rows", "wg"])
+                if sub == "rows":
+                    new_rows = rng.choice([1, 2, 3, 4, 6, 8])
+                    d["num_rows"] = new_rows
+                    cur_stride = int(d.get("row_interleave_stride", 1))
+                    if cur_stride > new_rows or (new_rows % cur_stride) != 0:
+                        d["row_interleave_stride"] = 1
                 else:
-                    s0, s1 = rng.sample(range(lane_bits), 2)
-                    lp = WarpLanePermGF2.xor_swap_groups(lane_bits, 1, s0, s1)
-                d["lane_perm"] = lp.to_dict()
+                    d["block_size"] = ws * rng.choice([1, 2, 4])
+            elif cat == "unroll":
+                d["k_unroll"] = rng.choice([1, 2, 4])
+            elif cat == "reduction":
+                sub = rng.choice(["reduction", "hoist"])
+                if sub == "reduction":
+                    d["reduction"] = rng.choice(["subgroup_no_shmem", "hybrid", "shmem"])
+                else:
+                    d["use_hoist"] = 1 - int(genome.use_hoist)
+            else:  # layout
+                lchoices = ["lane_perm"]
+                if genome.quant_type == "q8_0":
+                    lchoices.append("q8_u32")
+                if genome.op == "mul_mat_vecq" and genome.num_rows >= 2:
+                    lchoices.append("row_interleave")
+                sub = rng.choice(lchoices)
+                if sub == "q8_u32":
+                    d["q8_0_load_u32"] = 1 - int(genome.q8_0_load_u32)
+                elif sub == "row_interleave":
+                    nr = int(d["num_rows"])
+                    valid_strides = [s for s in (1, 2, 4) if s <= nr and (nr % s) == 0]
+                    if valid_strides:
+                        d["row_interleave_stride"] = rng.choice(valid_strides)
+                else:
+                    if rng.random() < 0.3:
+                        lp = WarpLanePermGF2.identity(lane_bits)
+                    else:
+                        s0, s1 = rng.sample(range(lane_bits), 2)
+                        lp = WarpLanePermGF2.xor_swap_groups(lane_bits, 1, s0, s1)
+                    d["lane_perm"] = lp.to_dict()
 
         cand = KernelGenome.from_dict(d)
         if is_falsified_on_device(cand, profile) is None and cand.genome_id() != genome.genome_id():
-            return cand
-    return genome
+            return cand, cat
+    return genome, chosen_cat
+
+
+def mutate(genome: KernelGenome, rng: random.Random, profile: DeviceProfile, n_cols: int = 1) -> KernelGenome:
+    """Apply 1-2 targeted structural mutations preserving device-scoped invariants."""
+    cand, _ = mutate_with_operator(genome, rng, profile, n_cols=n_cols)
+    return cand
 
 
 def crossover(g1: KernelGenome, g2: KernelGenome, rng: random.Random, profile: DeviceProfile) -> KernelGenome:
     """Combine compatible fields of two parent elites, clearing swizzles whose geometry changed."""
-    d1 = asdict(g1)
-    d2 = asdict(g2)
-    keys = (
-        ("bk", "shmem_pad", "stage_alias_buf_a", "k_loop_unroll", "load_unroll")
-        if g1.op.startswith("mul_mm")
-        else ("num_rows", "block_size", "reduction", "k_unroll", "use_hoist", "q8_0_load_u32", "row_interleave_stride")
-    )
+    d1 = g1.to_dict()
+    d2 = g2.to_dict()
+    if g1.op == "mul_mmq":
+        keys: Tuple[str, ...] = ("bk_step", "spec_overrides")
+    elif g1.op.startswith("mul_mm"):
+        keys = ("bk", "shmem_pad", "stage_alias_buf_a", "k_loop_unroll", "load_unroll", "spec_overrides")
+    else:
+        keys = ("num_rows", "block_size", "reduction", "k_unroll", "use_hoist", "q8_0_load_u32", "row_interleave_stride")
     out = dict(d1)
     for k in keys:
         if rng.random() < 0.5:
-            out[k] = d2[k]
+            if k in d2:
+                out[k] = d2[k]
+            else:
+                out.pop(k, None)
     if g1.op.startswith("mul_mm"):
         if (out["bm"], out["bn"], out["bk"], out["b_row_major"], out["warp_size"]) != (g1.bm, g1.bn, g1.bk, g1.b_row_major, g1.warp_size):
             out["swizzle_a"] = None

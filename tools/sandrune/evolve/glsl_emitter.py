@@ -8,13 +8,15 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .device_profiles import DeviceProfile, resolve_device_profile
+from .gf2_layout import swizzle_is_active
 from .kernel_space import KernelGenome
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -311,6 +313,7 @@ class EmittedShader:
     validation_msg: str
     stats: Optional[SpirvStaticStats]
     spv_sha256: str = ""
+    spec_constant_map: Tuple[Tuple[int, int], ...] = ()
 
 
 def is_valid_spirv_bytes(raw: bytes) -> bool:
@@ -318,6 +321,194 @@ def is_valid_spirv_bytes(raw: bytes) -> bool:
     if len(raw) < 20 or (len(raw) % 4) != 0:
         return False
     return int.from_bytes(raw[:4], "little") == 0x07230203
+
+
+def validate_matmul_spirv_semantics(
+    spv_bytes: bytes,
+    *,
+    op: Optional[str] = None,
+) -> Tuple[bool, Tuple[str, ...]]:
+    """Fail-closed binary SPIR-V semantic check verifying compute entry, storage bindings, store, compute, and barriers."""
+    if not is_valid_spirv_bytes(spv_bytes):
+        return False, ("spv_invalid_header",)
+
+    word_count = len(spv_bytes) // 4
+    words = struct.unpack(f"<{word_count}I", spv_bytes)
+
+    OP_EXT_INST_IMPORT = 11
+    OP_EXT_INST = 12
+    OP_ENTRY_POINT = 15
+    OP_TYPE_POINTER = 32
+    OP_VARIABLE = 59
+    OP_LOAD = 61
+    OP_STORE = 62
+    OP_ACCESS_CHAIN = 65
+    OP_IN_BOUNDS_ACCESS_CHAIN = 66
+    OP_PTR_ACCESS_CHAIN = 67
+    OP_DECORATE = 71
+    OP_COPY_OBJECT = 83
+    OP_IADD = 128
+    OP_FADD = 129
+    OP_ISUB = 130
+    OP_FSUB = 131
+    OP_IMUL = 132
+    OP_FMUL = 133
+    OP_BITCOUNT = 205
+    OP_CONTROL_BARRIER = 224
+    OP_PHI = 245
+    OP_SDOT = 4450
+    OP_UDOT = 4451
+    OP_SUDOT = 4452
+    OP_COOPMAT_MULADD_KHR = 4459
+    OP_COOPMAT_MULADD_NV = 5360
+    DEC_BINDING = 33
+    DEC_BLOCK = 2
+    DEC_BUFFER_BLOCK = 3
+    SC_UNIFORM = 2
+    SC_WORKGROUP = 4
+    SC_STORAGE_BUFFER = 12
+    EXEC_MODEL_GLCOMPUTE = 5
+    GLSL_STD_450_FMA = 50
+
+    has_compute_entry = False
+    glsl_std_ids: set[int] = set()
+    ptr_storage_class: Dict[int, int] = {}
+    ptr_pointee_type: Dict[int, int] = {}
+    struct_block_types: set[int] = set()
+    var_storage_class: Dict[int, int] = {}
+    var_type_id: Dict[int, int] = {}
+    var_binding: Dict[int, int] = {}
+    ptr_root_var: Dict[int, int] = {}
+
+    storage_load_bindings: set[int] = set()
+    storage_store_bindings: set[int] = set()
+    any_storage_load = False
+    any_storage_store = False
+    has_workgroup_var = False
+    has_barrier = False
+    has_compute_op = False
+
+    idx = 5
+    insns: List[Tuple[int, Tuple[int, ...]]] = []
+    while idx < word_count:
+        w0 = words[idx]
+        opcode = w0 & 0xFFFF
+        wc = w0 >> 16
+        if wc < 1 or idx + wc > word_count:
+            return False, ("spv_malformed_instruction",)
+        ops = words[idx + 1 : idx + wc]
+        insns.append((opcode, ops))
+        idx += wc
+
+    # Pass 1: declarations, decorations, types, variables
+    for opcode, ops in insns:
+        if opcode == OP_ENTRY_POINT and len(ops) >= 2 and ops[0] == EXEC_MODEL_GLCOMPUTE:
+            has_compute_entry = True
+        elif opcode == OP_EXT_INST_IMPORT and len(ops) >= 2:
+            raw_name = struct.pack(f"<{len(ops) - 1}I", *ops[1:])
+            name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+            if name == "GLSL.std.450":
+                glsl_std_ids.add(ops[0])
+        elif opcode == OP_DECORATE and len(ops) >= 2:
+            target, dec = ops[0], ops[1]
+            if dec == DEC_BINDING and len(ops) >= 3:
+                var_binding[target] = ops[2]
+            elif dec in (DEC_BLOCK, DEC_BUFFER_BLOCK):
+                struct_block_types.add(target)
+        elif opcode == OP_TYPE_POINTER and len(ops) >= 3:
+            ptr_storage_class[ops[0]] = ops[1]
+            ptr_pointee_type[ops[0]] = ops[2]
+        elif opcode == OP_VARIABLE and len(ops) >= 3:
+            res_ty, res_id, sc = ops[0], ops[1], ops[2]
+            var_storage_class[res_id] = sc
+            var_type_id[res_id] = res_ty
+            if sc == SC_WORKGROUP:
+                has_workgroup_var = True
+
+    storage_vars: set[int] = set()
+    bound_storage_bindings: set[int] = set()
+    for vid, sc in var_storage_class.items():
+        is_ssbo = sc == SC_STORAGE_BUFFER
+        if not is_ssbo and sc == SC_UNIFORM:
+            pointee = ptr_pointee_type.get(var_type_id.get(vid, -1), -1)
+            if pointee in struct_block_types or vid in var_binding:
+                is_ssbo = True
+        if is_ssbo:
+            storage_vars.add(vid)
+            ptr_root_var[vid] = vid
+            if vid in var_binding:
+                bound_storage_bindings.add(var_binding[vid])
+
+    # Pass 2: propagate storage-buffer pointer lineage and inspect loads/stores/compute/barriers
+    for opcode, ops in insns:
+        if opcode in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN, OP_PTR_ACCESS_CHAIN) and len(ops) >= 3:
+            res_id, base = ops[1], ops[2]
+            if base in ptr_root_var:
+                ptr_root_var[res_id] = ptr_root_var[base]
+        elif opcode == OP_COPY_OBJECT and len(ops) >= 3:
+            res_id, src = ops[1], ops[2]
+            if src in ptr_root_var:
+                ptr_root_var[res_id] = ptr_root_var[src]
+        elif opcode == OP_PHI and len(ops) >= 4:
+            res_id = ops[1]
+            for i in range(2, len(ops), 2):
+                if ops[i] in ptr_root_var:
+                    ptr_root_var[res_id] = ptr_root_var[ops[i]]
+                    break
+        elif opcode == OP_LOAD and len(ops) >= 3:
+            ptr = ops[2]
+            root = ptr_root_var.get(ptr)
+            if root is not None:
+                any_storage_load = True
+                if root in var_binding:
+                    storage_load_bindings.add(var_binding[root])
+        elif opcode == OP_STORE and len(ops) >= 2:
+            ptr = ops[0]
+            root = ptr_root_var.get(ptr)
+            if root is not None:
+                any_storage_store = True
+                if root in var_binding:
+                    storage_store_bindings.add(var_binding[root])
+        elif opcode == OP_CONTROL_BARRIER:
+            has_barrier = True
+        elif opcode in (
+            OP_FMUL,
+            OP_FADD,
+            OP_FSUB,
+            OP_IMUL,
+            OP_IADD,
+            OP_ISUB,
+            OP_BITCOUNT,
+            OP_SDOT,
+            OP_UDOT,
+            OP_SUDOT,
+            OP_COOPMAT_MULADD_KHR,
+            OP_COOPMAT_MULADD_NV,
+        ):
+            has_compute_op = True
+        elif opcode == OP_EXT_INST and len(ops) >= 4:
+            if ops[2] in glsl_std_ids and ops[3] == GLSL_STD_450_FMA:
+                has_compute_op = True
+
+    reasons: List[str] = []
+    if not has_compute_entry:
+        reasons.append("spv_missing_glcompute_entry")
+    if not storage_vars or not bound_storage_bindings:
+        reasons.append("spv_missing_storage_bindings")
+    elif not ({0, 2}.issubset(bound_storage_bindings)):
+        reasons.append(f"spv_missing_expected_bindings:found={sorted(bound_storage_bindings)}")
+    if not any_storage_load:
+        reasons.append("spv_missing_storage_load")
+    if not any_storage_store:
+        reasons.append("spv_missing_output_store")
+    elif 2 in bound_storage_bindings and 2 not in storage_store_bindings:
+        reasons.append("spv_missing_binding2_output_store")
+    if not has_compute_op:
+        reasons.append("spv_missing_matmul_compute")
+    if op in ("mul_mm_cm1", "mul_mm_scalar", "mul_mmq") and has_workgroup_var and not has_barrier:
+        reasons.append("spv_missing_workgroup_barrier")
+
+    return len(reasons) == 0, tuple(reasons)
 
 
 def _ensure_ascii(src: str, context: str) -> None:
@@ -328,7 +519,7 @@ def _ensure_ascii(src: str, context: str) -> None:
 
 def mul_mm_b_type(genome: KernelGenome, profile: DeviceProfile) -> str:
     """Return exact B buffer element type matching ggml-vulkan.cpp pipeline creation."""
-    if genome.op == "mul_mat_vecq":
+    if genome.op in ("mul_mat_vecq", "mul_mmq"):
         return "q8_1_x4"
     if genome.op == "mul_mat_vec_fp":
         return "f32"
@@ -455,8 +646,11 @@ def _emit_evolved_mul_mm_glsl(
 
     # Patch mul_mm_funcs.glsl inline so original repo files remain 100% untouched.
     funcs_src = orig_funcs
-    if genome.swizzle_a is not None and genome.swizzle_a.b_bits > 0:
-        swz_a_expr = genome.swizzle_a.to_glsl_col_expr("m", "k_pair")
+    if swizzle_is_active(genome.swizzle_a):
+        assert_swz_a = genome.swizzle_a
+        if assert_swz_a is None:
+            raise RuntimeError("Unexpected None swizzle_a")
+        swz_a_expr = assert_swz_a.to_glsl_col_expr("m", "k_pair")
         old_fn = (
             "uint a_shmem_index(uint m, uint k_pair) {\n"
             "    if (APPLY_SLM_A_RESHAPE) {\n"
@@ -482,10 +676,13 @@ def _emit_evolved_mul_mm_glsl(
         )
         funcs_src = _replace_exact(funcs_src, old_fn, new_fn, 1, "a_shmem_index in mul_mm_funcs.glsl")
 
-    if genome.swizzle_b is not None and genome.swizzle_b.b_bits > 0:
+    if swizzle_is_active(genome.swizzle_b):
+        swz_b_obj = genome.swizzle_b
+        if swz_b_obj is None:
+            raise RuntimeError("Unexpected None swizzle_b")
         if genome.b_row_major and genome.op == "mul_mm_cm1":
-            swz_b_expr_0 = genome.swizzle_b.to_glsl_col_expr("k", "n")
-            swz_b_expr_1 = genome.swizzle_b.to_glsl_col_expr("(k + 1u)", "n")
+            swz_b_expr_0 = swz_b_obj.to_glsl_col_expr("k", "n")
+            swz_b_expr_1 = swz_b_obj.to_glsl_col_expr("(k + 1u)", "n")
             old_sb = (
                 "void store_b(uint n, uint k_pair, FLOAT_TYPEV2 value) {\n"
                 "#ifdef COOPMAT_B_ROW_MAJOR\n"
@@ -625,10 +822,13 @@ def _emit_evolved_mul_mm_glsl(
         mm_src = _replace_exact(mm_src, old_scalar_pad, new_scalar_pad, 1, "scalar SHMEM_STRIDE_PAD in mul_mm.comp")
 
     # Apply swizzle on reads in mul_mm.comp (both ROLL_SCALAR_K branches for scalar path)
-    if genome.swizzle_b is not None and genome.swizzle_b.b_bits > 0:
+    if swizzle_is_active(genome.swizzle_b):
+        swz_b_rd = genome.swizzle_b
+        if swz_b_rd is None:
+            raise RuntimeError("Unexpected None swizzle_b")
         if genome.b_row_major and genome.op == "mul_mm_cm1":
             old_cb = "coopMatLoad(cache_b_col[cm_col], buf_b_rm, i * B_RM_STRIDE + warp_c * WN + cm_col * TN, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);"
-            col_expr = genome.swizzle_b.to_glsl_col_expr("i", "(warp_c * WN + cm_col * TN)")
+            col_expr = swz_b_rd.to_glsl_col_expr("i", "(warp_c * WN + cm_col * TN)")
             new_cb = f"coopMatLoad(cache_b_col[cm_col], buf_b_rm, i * B_RM_STRIDE + {col_expr}, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);"
             mm_src = _replace_exact(mm_src, old_cb, new_cb, 2, "coopMatLoad cache_b_col in mul_mm.comp")
             old_cb_pp = "coopMatLoad(cache_b_col[cm_col], buf_b_rm, b_bank_off + i * B_RM_STRIDE + warp_c * WN + cm_col * TN, B_RM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);"
@@ -636,8 +836,8 @@ def _emit_evolved_mul_mm_glsl(
             mm_src = _replace_exact(mm_src, old_cb_pp, new_cb_pp, 1, "coopMatLoad cache_b_col pingpong in mul_mm.comp")
         elif not genome.b_row_major and genome.op != "mul_mm_cm1":
             b_row = "(warp_c * WN + wsic * WSUBN + tiwc * TN + cc)"
-            col_b_0 = genome.swizzle_b.to_glsl_col_expr(b_row, "(2u * i)")
-            col_b_1 = genome.swizzle_b.to_glsl_col_expr(b_row, "(2u * i + 1u)")
+            col_b_0 = swz_b_rd.to_glsl_col_expr(b_row, "(2u * i)")
+            col_b_1 = swz_b_rd.to_glsl_col_expr(b_row, "(2u * i + 1u)")
             pat_sc_b_fp = re.compile(
                 r"^([ \t]*)cache_b\.xy = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ 2 \* i\s*\];\n"
                 r"\1cache_b\.zw = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ 2 \* i \+ 1\];",
@@ -654,7 +854,7 @@ def _emit_evolved_mul_mm_glsl(
                 "scalar FP cache_b load (both ROLL_SCALAR_K branches) in mul_mm.comp",
             )
 
-            col_expr = genome.swizzle_b.to_glsl_col_expr(b_row, "i")
+            col_expr = swz_b_rd.to_glsl_col_expr(b_row, "i")
             pat_sc_b = re.compile(
                 r"^([ \t]*)cache_b = buf_b\[\(warp_c \* WN \+ wsic \* WSUBN \+ tiwc \* TN \+ cc\) \* SHMEM_STRIDE \+ i\];",
                 re.MULTILINE,
@@ -667,10 +867,13 @@ def _emit_evolved_mul_mm_glsl(
                 "scalar quant cache_b load (both ROLL_SCALAR_K branches) in mul_mm.comp",
             )
 
-    if genome.swizzle_a is not None and genome.swizzle_a.b_bits > 0 and genome.op != "mul_mm_cm1":
+    if swizzle_is_active(genome.swizzle_a) and genome.op != "mul_mm_cm1":
+        swz_a_rd = genome.swizzle_a
+        if swz_a_rd is None:
+            raise RuntimeError("Unexpected None swizzle_a")
         a_row = "(warp_r * WM + wsir * WSUBM + tiwr * TM + j)"
-        col_a_0 = genome.swizzle_a.to_glsl_col_expr(a_row, "(2u * i)")
-        col_a_1 = genome.swizzle_a.to_glsl_col_expr(a_row, "(2u * i + 1u)")
+        col_a_0 = swz_a_rd.to_glsl_col_expr(a_row, "(2u * i)")
+        col_a_1 = swz_a_rd.to_glsl_col_expr(a_row, "(2u * i + 1u)")
         pat_sc_a_fp = re.compile(
             r"^([ \t]*)cache_a\[wsir \* TM \+ j\]\.xy = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ 2 \* i\s*\];\n"
             r"\1cache_a\[wsir \* TM \+ j\]\.zw = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ 2 \* i \+ 1\];",
@@ -687,7 +890,7 @@ def _emit_evolved_mul_mm_glsl(
             "scalar FP cache_a load (both ROLL_SCALAR_K branches) in mul_mm.comp",
         )
 
-        col_expr = genome.swizzle_a.to_glsl_col_expr(a_row, "i")
+        col_expr = swz_a_rd.to_glsl_col_expr(a_row, "i")
         pat_sc_a = re.compile(
             r"^([ \t]*)cache_a\[wsir \* TM \+ j\] = buf_a\[\(warp_r \* WM \+ wsir \* WSUBM \+ tiwr \* TM \+ j\) \* SHMEM_STRIDE \+ i\];",
             re.MULTILINE,
@@ -1124,13 +1327,18 @@ void main() {{
     return src
 
 
-def _spec_constants_for_genome(genome: KernelGenome, profile: DeviceProfile) -> Tuple[List[int], Tuple[int, int, int]]:
-    """Return exact specialization constants and wg_denoms matching ggml-vulkan.cpp."""
+def _spec_constant_map_for_genome(
+    genome: KernelGenome,
+    profile: DeviceProfile,
+) -> Tuple[List[Tuple[int, int]], Tuple[int, int, int]]:
+    """Return explicit (spec_id, value) specialization entries and wg_denoms matching ggml-vulkan.cpp."""
+    overrides = genome.spec_overrides_dict()
     if genome.op in ("mul_mm_cm1", "mul_mm_scalar"):
         # Spec constants in mul_mm.comp:
         # 0: BLOCK_SIZE, 1: BM, 2: BN, 3: BK, 4: WM, 5: WN, 6: WMITER, 7: TM, 8: TN, 9: TK, 10: WARP
         # 11: ALIGNED, [12: MmTypeA if MULMAT_QUANT], 12/13: SHMEM_STRIDE_PAD, 13/14: APPLY_SLM_A_RESHAPE
-        spec = [
+        # 15: stream_k, 16: MM_WIDE_P16, 17: IQ4_XS_SB2/IQ4_NL_SB8, 18: AGX_PREFETCH_B, 19: AGX_BK32_PINGPONG
+        base_vals = [
             genome.block_size,
             genome.bm,
             genome.bn,
@@ -1145,34 +1353,95 @@ def _spec_constants_for_genome(genome: KernelGenome, profile: DeviceProfile) -> 
             genome.aligned,
         ]
         if genome.quant_type not in ("f16", "f32", "iq4_xs", "iq4_nl", "mxfp4"):
-            spec.append(GGML_TYPE_IDS[genome.quant_type])
+            base_vals.append(GGML_TYPE_IDS[genome.quant_type])
         if genome.op == "mul_mm_cm1":
-            spec.append(genome.shmem_pad)
-            spec.append(0)  # APPLY_SLM_A_RESHAPE = false
-        return spec, (genome.bm, genome.bn, 1)
+            base_vals.append(genome.shmem_pad)
+            base_vals.append(0)  # APPLY_SLM_A_RESHAPE = false
+        spec_dict: Dict[int, int] = {i: int(v) for i, v in enumerate(base_vals)}
+        for sid, val in overrides.items():
+            spec_dict[int(sid)] = int(val)
+        return sorted(spec_dict.items()), (genome.bm, genome.bn, 1)
 
     if genome.op == "mul_mmq":
-        spec = [
-            genome.block_size,
-            genome.bm,
-            genome.bn,
-            genome.bk,
-            genome.wm,
-            genome.wn,
-            genome.wmiter,
-            genome.tm,
-            genome.tn,
-            genome.tk,
-            genome.warp_size,
-            1 if (profile.is_intel and not profile.is_nvidia) else 0,
-        ]
-        return spec, (genome.bm, genome.bn, 1)
+        # Spec constants in mul_mmq.comp:
+        # 0: BLOCK_SIZE, 1: BM, 2: BN, (3 unused: #define BK 32), 4: WM, 5: WN, 6: WMITER,
+        # 7: TM, 8: TN, 9: TK, 10: WARP, 11: MMQ_SUDOT, [12: SB layout flag], 13: BK_STEP
+        spec_dict = {
+            0: int(genome.block_size),
+            1: int(genome.bm),
+            2: int(genome.bn),
+            4: int(genome.wm),
+            5: int(genome.wn),
+            6: int(genome.wmiter),
+            7: int(genome.tm),
+            8: int(genome.tn),
+            9: int(genome.tk),
+            10: int(genome.warp_size),
+            11: 1 if (profile.is_intel and not profile.is_nvidia) else 0,
+            13: int(genome.bk_step),
+        }
+        if genome.quant_type in ("q4_0", "iq4_xs", "q6_K", "mxfp4", "iq4_nl"):
+            spec_dict[12] = 0
+        for sid, val in overrides.items():
+            spec_dict[int(sid)] = int(val)
+        return sorted(spec_dict.items()), (genome.bm, genome.bn, 1)
 
     # mul_mat_vecq / mul_mat_vec_fp
     # 0: BLOCK_SIZE, 1: NUM_ROWS, 2: NUM_COLS
-    spec = [genome.block_size, genome.num_rows, genome.num_cols]
+    spec_dict = {
+        0: int(genome.block_size),
+        1: int(genome.num_rows),
+        2: int(genome.num_cols),
+    }
+    for sid, val in overrides.items():
+        spec_dict[int(sid)] = int(val)
     sg_per_wg = (genome.block_size // max(1, genome.warp_size)) if genome.reduction == "subgroup_no_shmem" else 1
-    return spec, (genome.num_rows * sg_per_wg, 1, 1)
+    return sorted(spec_dict.items()), (genome.num_rows * sg_per_wg, 1, 1)
+
+
+def _spec_constants_for_genome(genome: KernelGenome, profile: DeviceProfile) -> Tuple[List[int], Tuple[int, int, int]]:
+    """Return positional specialization constants (legacy compatible) and wg_denoms matching ggml-vulkan.cpp."""
+    spec_pairs, wg_denoms = _spec_constant_map_for_genome(genome, profile)
+    if not spec_pairs:
+        return [], wg_denoms
+    spec_dict = dict(spec_pairs)
+    max_id = max(spec_dict.keys())
+    # Fill positional slots (3 defaults to genome.bk for mul_mmq if omitted; unused gaps default to 0)
+    dense = [0] * (max_id + 1)
+    if genome.op == "mul_mmq" and 3 not in spec_dict and max_id >= 3:
+        dense[3] = int(genome.bk)
+    for sid, val in spec_pairs:
+        dense[sid] = int(val)
+    return dense, wg_denoms
+
+
+def executable_signature(
+    genome: KernelGenome,
+    profile: Optional[DeviceProfile] = None,
+    *,
+    env_overrides: Sequence[Tuple[str, str]] = (),
+    include_dir: Path = SHADERS_DIR,
+) -> str:
+    """Compute canonical hash of emitted GLSL source, defines, explicit spec ID/value map, b_type, and env."""
+    prof = resolve_device_profile(genome.device_profile, profile=profile)
+    glsl_src, defines, target_env, default_opt = emit_glsl_source(genome, prof, include_dir=include_dir)
+    spec_pairs, wg_denoms = _spec_constant_map_for_genome(genome, prof)
+    b_type = mul_mm_b_type(genome, prof)
+    payload = {
+        "op": genome.op,
+        "quant_type": genome.quant_type,
+        "b_type": b_type,
+        "target_env": target_env,
+        "default_opt": bool(default_opt),
+        "defines": sorted(defines),
+        "spec_constant_map": [[sid, val] for sid, val in spec_pairs],
+        "wg_denoms": list(wg_denoms),
+        "workgroup_size": [int(genome.block_size), 1, 1],
+        "env_overrides": [list(pair) for pair in sorted(env_overrides)],
+        "glsl_sha256": hashlib.sha256(glsl_src.encode("utf-8")).hexdigest(),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
 def inspect_spirv_static(spv_path: Path, *, spirv_dis_bin: Optional[str] = None) -> Optional[SpirvStaticStats]:
@@ -1492,10 +1761,12 @@ def emit_and_compile(
     comp_fp = compiler_version_fingerprint(compiler_bin) if compiler_bin else "no_compiler"
     val_fp = compiler_version_fingerprint(spirv_val_bin) if spirv_val_bin else "no_spirv_val"
 
-    spec_consts, wg_denoms = _spec_constants_for_genome(genome, prof)
+    spec_pairs, wg_denoms = _spec_constant_map_for_genome(genome, prof)
+    spec_consts, _ = _spec_constants_for_genome(genome, prof)
+    spec_map_tuple = tuple(spec_pairs)
     # Key compiled SPIR-V by (GLSL source + transitive includes + defines + target_env + -O + compiler/validator versions),
     # because spec constants (BM/BN/BK/WM/WN/...) specialize the same SPIR-V module at pipeline creation!
-    b_type_tag = mul_mm_b_type(genome, prof) if genome.op in ("mul_mm_cm1", "mul_mm_scalar") else "na"
+    b_type_tag = mul_mm_b_type(genome, prof) if genome.op in ("mul_mm_cm1", "mul_mm_scalar", "mul_mmq") else "na"
     key_blob = (
         f"{glsl_src}|inc={inc_sha}|{','.join(defines)}|{target_env}|"
         f"opt={int(glslc_opt)}|bt={b_type_tag}|comp={comp_fp}|val={val_fp}"
@@ -1647,6 +1918,7 @@ def emit_and_compile(
             validation_msg="ok",
             stats=cached_stats,
             spv_sha256=actual_sha,
+            spec_constant_map=spec_map_tuple,
         )
 
     if not compiler_bin:
@@ -1790,4 +2062,5 @@ def emit_and_compile(
         validation_msg="ok",
         stats=stats,
         spv_sha256=spv_sha,
+        spec_constant_map=spec_map_tuple,
     )

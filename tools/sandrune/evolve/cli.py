@@ -469,6 +469,9 @@ def _cmd_unified_gate(args: argparse.Namespace) -> int:
         baseline_us=args.baseline_us,
         spills=args.spills,
         max_allowed_spills=args.max_allowed_spills,
+        compiler_ok=bool(args.compiler_ok),
+        numerical_pass=bool(args.numerical_pass),
+        non_regression_pass=bool(args.non_regression_pass),
         bindings=bindings,
         expected_cert_profile=args.expected_cert_profile,
     )
@@ -561,6 +564,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ug.add_argument("--kernel-family", default="evolved_kernel")
     sp_ug.add_argument("--spills", type=int, default=0)
     sp_ug.add_argument("--max-allowed-spills", type=int, default=0)
+    sp_ug.add_argument("--compiler-ok", action="store_true", default=False, help="Explicitly attest shader compilation succeeded (fail-closed default False)")
+    sp_ug.add_argument("--numerical-pass", action="store_true", default=False, help="Explicitly attest numerical parity passed (fail-closed default False)")
+    sp_ug.add_argument("--non-regression-pass", action="store_true", default=False, help="Explicitly attest non-regression check passed (fail-closed default False)")
     sp_ug.add_argument("--candidate-spv", default=None, help="Optional .spv file for ArtifactBindings hash check")
     sp_ug.add_argument("--expected-cert-profile", default=None)
     sp_ug.add_argument("--json", action="store_true")
