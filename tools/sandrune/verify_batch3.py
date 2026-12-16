@@ -1300,6 +1300,7 @@ def verify_ggml_vulkan_predicates(vk_cpp: str) -> None:
     gdn_sg_sz = z3.BitVec("gdn_sg_sz", 32)
     dev_sg_sz = z3.BitVec("dev_sg_sz", 32)
     lpc_sym = z3.BitVec("lpc_sym", 32)
+    is_mvk_sym = z3.Bool("is_mvk_sym")
     is_m4_sym = z3.Bool("is_m4_sym")
     agx_dis_sym = z3.Bool("agx_dis_sym")
 
@@ -1317,12 +1318,14 @@ def verify_ggml_vulkan_predicates(vk_cpp: str) -> None:
         "lanes_per_column": lpc_sym,
     }
     gdn_funcs: dict[str, object] = {
+        "ggml_vk_is_moltenvk_apple": lambda _dev: is_mvk_sym,
         "ggml_vk_is_apple_m4": lambda _dev: is_m4_sym,
         "ggml_vk_agx_tuning_disabled": lambda: agx_dis_sym,
     }
     s_gdn = z3.Solver()
     s_gdn.add(z3.Or(S_V_sym == 16, S_V_sym == 32, S_V_sym == 64, S_V_sym == 128))
     s_gdn.add(z3.ULE(vendor_id, VID_OTHER))
+    s_gdn.add(z3.Implies(is_mvk_sym, vendor_id == VID_APPLE))
     s_gdn.add(z3.Implies(is_m4_sym, vendor_id == VID_APPLE))
     s_gdn.add(z3.Or(gdn_sg_sz == 8, gdn_sg_sz == 16, gdn_sg_sz == 32, gdn_sg_sz == 64))
     s_gdn.add(z3.Or(dev_sg_sz == 8, dev_sg_sz == 16, dev_sg_sz == 32, dev_sg_sz == 64))
@@ -1336,7 +1339,7 @@ def verify_ggml_vulkan_predicates(vk_cpp: str) -> None:
     exp_outer = z3.And(S_V_sym == 128, use_sg_ops, sg_req_full)
     exp_intel = z3.And(vendor_id == VID_INTEL, sg_sz_ctrl, gdn_sg_sz == 16, lpc_sym == 16)
     exp_nv = z3.And(vendor_id == VID_NVIDIA, z3.Or(sg_sz_ctrl, gdn_sg_sz == dev_sg_sz), gdn_sg_sz == 32, lpc_sym == 8)
-    exp_m4 = z3.And(is_m4_sym, z3.Not(agx_dis_sym), gdn_sg_sz == 32, z3.Or(lpc_sym == 4, lpc_sym == 8, lpc_sym == 32))
+    exp_m4 = z3.And(is_mvk_sym, is_m4_sym, z3.Not(agx_dis_sym), gdn_sg_sz == 32, z3.Or(lpc_sym == 4, lpc_sym == 8, lpc_sym == 32))
 
     s_gdn.push()
     s_gdn.add(z3.Or(p_outer != exp_outer, p_intel != exp_intel, p_nv != exp_nv, p_m4 != exp_m4))
@@ -1351,8 +1354,8 @@ def verify_ggml_vulkan_predicates(vk_cpp: str) -> None:
     s_gdn.pop()
 
     s_gdn.push()
-    s_gdn.add(z3.Or(vendor_id == VID_AMD, vendor_id == VID_OTHER, z3.And(vendor_id == VID_APPLE, z3.Or(z3.Not(is_m4_sym), agx_dis_sym))), eff_sg != 1)
-    require(s_gdn.check() == z3.unsat, "GDN SLM multi-SG leaked to non-Intel/non-NVIDIA/non-M4 vendor")
+    s_gdn.add(z3.Or(vendor_id == VID_AMD, vendor_id == VID_OTHER, z3.And(vendor_id == VID_APPLE, z3.Or(z3.Not(is_mvk_sym), z3.Not(is_m4_sym), agx_dis_sym))), eff_sg != 1)
+    require(s_gdn.check() == z3.unsat, "GDN SLM multi-SG leaked to non-Intel/non-NVIDIA/non-MoltenVK-M4 vendor")
     s_gdn.pop()
 
 
@@ -1762,8 +1765,9 @@ def proof_5_fa_shmem_and_split_k():
         ("dropped subgroup_require_full_support from GDN guard", "S_V == 128u && use_subgroup_ops && device->subgroup_require_full_support", "S_V == 128u && use_subgroup_ops"),
         ("bypassed NVIDIA GDN gdn_subgroup_size == 32u", "gdn_subgroup_size == 32u && lanes_per_column == 8u", "(gdn_subgroup_size == 32u || true) && lanes_per_column == 8u"),
         ("dropped subgroup_size_control from Intel GDN guard", "device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control &&\n                    gdn_subgroup_size == 16u", "device->vendor_id == VK_VENDOR_ID_INTEL &&\n                    gdn_subgroup_size == 16u"),
-        ("dropped !ggml_vk_agx_tuning_disabled() from Apple M4 GDN guard", "ggml_vk_is_apple_m4(device) && !ggml_vk_agx_tuning_disabled() &&\n                           gdn_subgroup_size == 32u", "ggml_vk_is_apple_m4(device) &&\n                           gdn_subgroup_size == 32u"),
-        ("bypassed Apple M4 GDN gdn_subgroup_size == 32u", "ggml_vk_is_apple_m4(device) && !ggml_vk_agx_tuning_disabled() &&\n                           gdn_subgroup_size == 32u", "ggml_vk_is_apple_m4(device) && !ggml_vk_agx_tuning_disabled() &&\n                           (gdn_subgroup_size == 32u || true)"),
+        ("dropped ggml_vk_is_moltenvk_apple from Apple M4 GDN guard", "ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device) &&\n                           !ggml_vk_agx_tuning_disabled() && gdn_subgroup_size == 32u", "ggml_vk_is_apple_m4(device) &&\n                           !ggml_vk_agx_tuning_disabled() && gdn_subgroup_size == 32u"),
+        ("dropped !ggml_vk_agx_tuning_disabled() from Apple M4 GDN guard", "ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device) &&\n                           !ggml_vk_agx_tuning_disabled() && gdn_subgroup_size == 32u", "ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device) &&\n                           gdn_subgroup_size == 32u"),
+        ("bypassed Apple M4 GDN gdn_subgroup_size == 32u", "ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device) &&\n                           !ggml_vk_agx_tuning_disabled() && gdn_subgroup_size == 32u", "ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device) &&\n                           !ggml_vk_agx_tuning_disabled() && (gdn_subgroup_size == 32u || true)"),
     ]
     for desc, old_s, new_s in mutations:
         require(vk_cpp.count(old_s) == 1, f"Expected unique match in ggml-vulkan.cpp for {desc}, found {vk_cpp.count(old_s)}")

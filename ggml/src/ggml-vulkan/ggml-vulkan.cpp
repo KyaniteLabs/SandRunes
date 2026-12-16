@@ -3930,13 +3930,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         } else if (intel_roll_scalar_k ||
                    (!device->coopmat_support && !ggml_vk_agx_tuning_disabled() &&
                     ((ggml_vk_is_kosmickrisp_apple(device) && spec.size() >= 4 && spec[3] == 32u) ||
-                     (ggml_vk_is_moltenvk_apple(device) && !ggml_vk_is_apple_m4(device) &&
+                     (ggml_vk_is_moltenvk_apple(device) &&
                       spec.size() >= 4 && spec[3] == 32u &&
-                      spec[0] == 128u && spec[1] == 64u && spec[2] == 16u) ||
-                     (ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device) &&
-                      spec.size() >= 4 && spec[3] == 32u &&
-                      ((spec[0] == 256u && spec[1] == 128u && spec[2] == 128u) ||
-                       (spec[0] == 128u && spec[1] == 64u && spec[2] == 16u)))))) {
+                      spec[0] == 128u && spec[1] == 64u && spec[2] == 16u)))) {
             if (spec.size() <= 14) spec.resize(15, 0u);
             spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true
         } else if (device->vendor_id == VK_VENDOR_ID_AMD &&
@@ -3978,10 +3974,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 spec[14] = 1u;  // constantID=14: KosmicKrisp Apple ROLL_SCALAR_K
             } else if (ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device) && spec[3] == 32u &&
                        ((spec[0] == 128u && spec[1] == 64u && spec[2] == 16u) ||
-                        type == (uint32_t)GGML_TYPE_Q2_K || type == (uint32_t)GGML_TYPE_Q3_K ||
+                        type == (uint32_t)GGML_TYPE_Q3_K ||
                         type == (uint32_t)GGML_TYPE_Q4_K || type == (uint32_t)GGML_TYPE_Q5_K ||
                         type == (uint32_t)GGML_TYPE_Q6_K || type == 143u /* GGML_TYPE_Q6_K_SB8 */)) {
-                // Apple M4 MoltenVK K-quant 8-warp 128x128 BK=32 8x8 and 4-warp 64x16 BK=32 ID tiles benefit from rolled scalar K-loop.
+                // Apple M4 MoltenVK Q3_K..Q6_K 8-warp 128x128 BK=32 8x8 and 4-warp 64x16 BK=32 ID tiles benefit from rolled scalar K-loop.
+                // Q2_K dense 128x128 stays unrolled (-8.7% with ROLL_SCALAR_K=1 at n=512).
                 spec[14] = 1u;
             } else if (ggml_vk_is_moltenvk_apple(device) && !ggml_vk_is_apple_m4(device) &&
                        spec[3] == 32u &&
@@ -5406,8 +5403,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                                   ? mk_ovr( 32u, 2u, SHADER_REDUCTION_MODE_SUBGROUP)
                                                   : mk_ovr(128u, 2u, SHADER_REDUCTION_MODE_HYBRID);
                     case GGML_TYPE_IQ4_NL: return mk_ovr(128u, 4u, SHADER_REDUCTION_MODE_HYBRID);
-                    case GGML_TYPE_IQ4_XS:
-                    case GGML_TYPE_IQ3_S:
                     case GGML_TYPE_IQ2_S:
                         if (is_apple_m4) {
                             return mk_ovr(128u, 4u, SHADER_REDUCTION_MODE_HYBRID);
@@ -5422,7 +5417,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         case GGML_TYPE_Q4_0:   return mk_ovr(128u, 4u, SHADER_REDUCTION_MODE_SUBGROUP);
                         case GGML_TYPE_Q8_0:   return mk_ovr( 32u, 2u, SHADER_REDUCTION_MODE_SUBGROUP);
                         case GGML_TYPE_Q2_K:
-                        case GGML_TYPE_Q3_K:
                         case GGML_TYPE_Q4_K:   return mk_ovr( 64u, 4u, SHADER_REDUCTION_MODE_HYBRID);
                         case GGML_TYPE_Q5_K:   return mk_ovr(128u, 4u, SHADER_REDUCTION_MODE_HYBRID);
                         case GGML_TYPE_Q6_K:   return mk_ovr(256u, 2u, SHADER_REDUCTION_MODE_SUBGROUP);
@@ -5778,9 +5772,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 const uint32_t nr_q4k = (is_intel_gen9_f16b_lg && i == 6u) ? 4u : nr_q45;
                 const uint32_t sg_q45 = intel_q45_sg8 ? 8u : force_subgroup_size16;
                 const bool kk_m4_q2_k_f16b = is_kk_m4_f16b_sg && i == 0 && ov_q2_k.active;
-                const bool kk_m4_q3_k_f16b = is_kk_m4_f16b_sg && i == 0 && ov_q3_k.active;
                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q2_K][i], "mul_mat_vec_q2_k_f16_f32", arr_dmmv_q2_k_f16_f32_len[kk_m4_q2_k_f16b ? ov_q2_k.red : reduc16], arr_dmmv_q2_k_f16_f32_data[kk_m4_q2_k_f16b ? ov_q2_k.red : reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {kk_m4_q2_k_f16b ? ov_q2_k.rows_wg : m_q2*nr_q2, 1, 1}, {kk_m4_q2_k_f16b ? ov_q2_k.wg : wg_q2, kk_m4_q2_k_f16b ? ov_q2_k.nr : nr_q2, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
-                ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q3_K][i], "mul_mat_vec_q3_k_f16_f32", arr_dmmv_q3_k_f16_f32_len[kk_m4_q3_k_f16b ? ov_q3_k.red : reduc16], arr_dmmv_q3_k_f16_f32_data[kk_m4_q3_k_f16b ? ov_q3_k.red : reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {kk_m4_q3_k_f16b ? ov_q3_k.rows_wg : m_q2*nr_q3, 1, 1}, {kk_m4_q3_k_f16b ? ov_q3_k.wg : wg_q2, kk_m4_q3_k_f16b ? ov_q3_k.nr : nr_q3, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+                ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q3_K][i], "mul_mat_vec_q3_k_f16_f32", arr_dmmv_q3_k_f16_f32_len[reduc16], arr_dmmv_q3_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {m_q2*nr_q3, 1, 1}, {wg_q2, nr_q3, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
                 const bool kk_m4_q4_k_f16b = is_kk_m4_f16b_sg && i == 0 && ov_q4_k.active;
                 const bool kk_m4_q5_k_f16b = is_kk_m4_f16b_sg && i == 0 && ov_q5_k.active;
                 const auto f16_q4_k_eff = kk_m4_q4_k_f16b ? ov_q4_k : f16_q4_k;
@@ -6097,9 +6090,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
 
         // Apple M4 macOS (MoltenVK & KosmicKrisp) MoE MUL_MAT_VEC_ID overrides:
-        // DMMV_WG_SIZE_SUBGROUP (k < 2048, e.g. down_exps K=512..1024): multi-warp SUBGROUP keeps every warp 100% busy
-        // even with 2 superblocks/row while amortizing TG-SRAM LUT setup across warps.
-        // DMMV_WG_SIZE_LARGE (k >= 2048, e.g. gate_exps/up_exps K=2048): HYBRID multi-warp K-parallelism matches M4 n=1 winners.
+        // DMMV_WG_SIZE_SUBGROUP: multi-warp SUBGROUP keeps every warp 100% busy without HYBRID barrier overhead
+        // (+6.8%..+26.6% KK Q3_K/Q2_K/Q4_K, +3.9%/+18.7% MVK Q3_K/Q4_K; Q2_K dropped on MVK where it regressed -9.6%).
+        // DMMV_WG_SIZE_LARGE (k >= 2048): kept ONLY for KosmicKrisp M4 Q4_K (+18.6%) and Q8_0 (+34.3%);
+        // HYBRID regressed -10%..-26.5% on Q3_K/Q2_K/IQ4_XS (both drivers) and Q4_K/Q8_0 (MoltenVK).
         auto apple_m4_id_ovr = [&](ggml_type t) -> apple_dmmv_ovr {
             if (!is_apple_m4 || (!is_mvk_apple && !is_kk_apple)) {
                 return { false, 0u, 0u, 0u, SHADER_REDUCTION_MODE_SHMEM };
@@ -6111,6 +6105,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     case GGML_TYPE_Q8_0:   return is_kk_apple ? mk_ovr( 32u, 2u, SHADER_REDUCTION_MODE_SUBGROUP)
                                                               : mk_ovr( 64u, 4u, SHADER_REDUCTION_MODE_SUBGROUP);
                     case GGML_TYPE_Q2_K:
+                        if (is_kk_apple) {
+                            return mk_ovr( 64u, 4u, SHADER_REDUCTION_MODE_SUBGROUP);
+                        }
+                        break;
                     case GGML_TYPE_Q3_K:
                     case GGML_TYPE_Q4_K:
                     case GGML_TYPE_Q5_K:   return mk_ovr( 64u, 4u, SHADER_REDUCTION_MODE_SUBGROUP);
@@ -6122,22 +6120,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     case GGML_TYPE_IQ4_NL: return mk_ovr(128u, 4u, SHADER_REDUCTION_MODE_SUBGROUP);
                     default: break;
                 }
-            } else {
+            } else if (is_kk_apple) {
                 switch (t) {
-                    case GGML_TYPE_Q4_0:   return is_kk_apple ? mk_ovr(128u, 4u, SHADER_REDUCTION_MODE_SUBGROUP)
-                                                              : mk_ovr( 64u, 4u, SHADER_REDUCTION_MODE_SUBGROUP);
-                    case GGML_TYPE_Q8_0:   return is_kk_apple ? mk_ovr( 32u, 2u, SHADER_REDUCTION_MODE_SUBGROUP)
-                                                              : mk_ovr(128u, 4u, SHADER_REDUCTION_MODE_HYBRID);
-                    case GGML_TYPE_Q2_K:
-                    case GGML_TYPE_Q3_K:
+                    case GGML_TYPE_Q8_0:   return mk_ovr( 32u, 2u, SHADER_REDUCTION_MODE_SUBGROUP);
                     case GGML_TYPE_Q4_K:   return mk_ovr( 64u, 4u, SHADER_REDUCTION_MODE_HYBRID);
-                    case GGML_TYPE_Q5_K:   return mk_ovr(128u, 4u, SHADER_REDUCTION_MODE_HYBRID);
-                    case GGML_TYPE_Q6_K:   return is_kk_apple ? mk_ovr(256u, 2u, SHADER_REDUCTION_MODE_SUBGROUP)
-                                                              : mk_ovr( 32u, 2u, SHADER_REDUCTION_MODE_SUBGROUP);
-                    case GGML_TYPE_IQ2_S:
-                    case GGML_TYPE_IQ3_S:
-                    case GGML_TYPE_IQ4_XS:
-                    case GGML_TYPE_IQ4_NL: return mk_ovr(128u, 4u, SHADER_REDUCTION_MODE_HYBRID);
                     default: break;
                 }
             }
@@ -6633,7 +6619,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_norm_f32, "norm_f32", norm_f32_len, norm_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_group_norm_f32, "group_norm_f32", group_norm_f32_len, group_norm_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
 
-    const bool rms_subgroups = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD || ((ggml_vk_is_apple_agx_tuned(device->driver_id) || ggml_vk_is_kosmickrisp_apple(device) || ggml_vk_is_moltenvk_apple(device)) && !ggml_vk_agx_tuning_disabled())) && device->subgroup_arithmetic && device->subgroup_require_full_support;
+    const bool rms_subgroups = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD || ((ggml_vk_is_apple_agx_tuned(device->driver_id) || (ggml_vk_is_kosmickrisp_apple(device) && !ggml_vk_is_apple_m4(device)) || ggml_vk_is_moltenvk_apple(device)) && !ggml_vk_agx_tuning_disabled())) && device->subgroup_arithmetic && device->subgroup_require_full_support;
     const uint32_t rms_set_rows_block_size = 128;
     // the unrolled fixed-count loop variants miscompile on Qualcomm's driver
     const uint32_t rms_unroll = device->driver_id != vk::DriverId::eQualcommProprietary;
@@ -7299,10 +7285,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                            (device->subgroup_size_control || gdn_subgroup_size == device->subgroup_size) &&
                            gdn_subgroup_size == 32u && lanes_per_column == 8u) {
                     base_prefill_sg = 8u;
-                } else if (ggml_vk_is_apple_m4(device) && !ggml_vk_agx_tuning_disabled() &&
-                           gdn_subgroup_size == 32u &&
+                } else if (ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device) &&
+                           !ggml_vk_agx_tuning_disabled() && gdn_subgroup_size == 32u &&
                            (lanes_per_column == 4u || lanes_per_column == 8u || lanes_per_column == 32u)) {
-                    // Apple M4 GDN prefill: share Q/K/G/beta in TG-SRAM across T_CHUNK=8 tokens (8.1 KiB shmem).
+                    // MoltenVK Apple M4 GDN prefill: share Q/K/G/beta in TG-SRAM across T_CHUNK=8 tokens (8.1 KiB shmem).
                     base_prefill_sg = (lanes_per_column == 4u) ? 4u : 8u;
                 }
             }
@@ -7311,7 +7297,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const uint32_t gdn_max_shmem = device->properties.limits.maxComputeSharedMemorySize;
             const bool agx_dec_active = S_V >= 128u &&
                 (ggml_vk_is_apple_agx_tuned(device->driver_id) ||
-                 (ggml_vk_is_apple_m4(device) && device->subgroup_require_full_support)) &&
+                 (ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device) && device->subgroup_require_full_support)) &&
                 !ggml_vk_agx_tuning_disabled() && gdn_subgroup_size == 32u && device->subgroup_arithmetic;
 
             bool need_multi_sg_decode = false;
@@ -9972,10 +9958,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
     // heuristic to choose workgroup size
     uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
     if (!ggml_vk_agx_tuning_disabled() && ggml_vk_is_apple_m4(ctx->device) &&
-        (ggml_vk_is_moltenvk_apple(ctx->device) || ggml_vk_is_kosmickrisp_apple(ctx->device))) {
-        // Apple M4 MoE decode: long-K projections (gate/up K>=2048) use HYBRID multi-warp K-parallelism,
-        // while short-K projections (down K<2048) stay on multi-warp SUBGROUP for 100% lane utilization.
-        if (k >= 2048u) {
+        ggml_vk_is_kosmickrisp_apple(ctx->device)) {
+        // Apple M4 KosmicKrisp MoE decode: long-K Q4_K/Q8_0 (K>=2048) win with DMMV_WG_SIZE_LARGE
+        // (+18.6% Q4_K, +34.3% Q8_0); all other quants and MoltenVK stay on DMMV_WG_SIZE_SUBGROUP.
+        if (k >= 2048u && (a_type == GGML_TYPE_Q4_K || a_type == GGML_TYPE_Q8_0)) {
             dmmv_wg = DMMV_WG_SIZE_LARGE;
         }
     } else if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
@@ -11422,7 +11408,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
          t0 == GGML_TYPE_Q4_K || t0 == GGML_TYPE_Q5_K || t0 == GGML_TYPE_Q6_K || t0 == GGML_TYPE_IQ4_NL);
     const bool f16_b_kk_m4_n1 = ggml_vk_is_kosmickrisp_apple_m4_f16_b_mmv(ctx->device) &&
         ne11 == 1 && ne01 > 2048 &&
-        (t0 == GGML_TYPE_Q2_K || t0 == GGML_TYPE_Q3_K ||
+        (t0 == GGML_TYPE_Q2_K ||
          t0 == GGML_TYPE_Q4_K || t0 == GGML_TYPE_Q5_K ||
          t0 == GGML_TYPE_IQ2_S || t0 == GGML_TYPE_IQ3_S ||
          t0 == GGML_TYPE_IQ4_XS || t0 == GGML_TYPE_IQ4_NL);
