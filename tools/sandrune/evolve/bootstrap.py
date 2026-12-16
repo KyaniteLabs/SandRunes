@@ -526,8 +526,10 @@ def validate_device_profile_bounds(profile: DeviceProfile) -> None:
     if not (profile.min_subgroup_size <= profile.warp_size <= profile.max_subgroup_size):
         raise ValueError("profile.warp_size outside [min_subgroup_size, max_subgroup_size]")
 
-    for fname in ("broadcast_tg_sram", "coopmat_support", "coopmat_int_support", "int_dot_product", "fp16_dot2", "fp16_support"):
+    for fname in ("broadcast_tg_sram", "coopmat_support", "coopmat_int_support", "int_dot_product", "fp16_dot2", "fp16_support", "prefer_f16_b"):
         _strict_bool(getattr(profile, fname), f"profile.{fname}")
+    if profile.prefer_f16_b and (profile.is_cpu or not profile.fp16_support):
+        raise ValueError("profile.prefer_f16_b requires a GPU profile with fp16_support=True")
 
     _strict_int(profile.coopmat_m, "profile.coopmat_m")
     _strict_int(profile.coopmat_n, "profile.coopmat_n")
@@ -864,12 +866,15 @@ def _normalize_driver_backend(probe: RawProbeData, vendor: str) -> str:
     return f"{vendor}_vulkan"
 
 
-def synthesize_device_profile(probe: RawProbeData) -> DeviceProfile:
+def synthesize_device_profile(probe: RawProbeData, *, prefer_f16_b: bool = False) -> DeviceProfile:
     """
     Synthesize a DeviceProfile compatible with compute_occupancy() strictly from
     raw probed numeric and capability fields (no chip-name lookup tables).
     """
     validate_probe_bounds(probe)
+    _strict_bool(prefer_f16_b, "prefer_f16_b")
+    if prefer_f16_b and (probe.device_type == "cpu" or probe.vulkan_vendor_id == 0 or not probe.fp16_support):
+        raise ValueError("prefer_f16_b requires a GPU probe with fp16_support=True")
 
     if probe.device_type == "cpu" or probe.vulkan_vendor_id == 0:
         vendor = "cpu"
@@ -942,6 +947,7 @@ def synthesize_device_profile(probe: RawProbeData) -> DeviceProfile:
         vram_guard_mib=float(probe.vram_guard_mib),
         notes=probe.notes or f"Synthesized zero-knowledge profile for vendor={vendor}.",
         driver_backend=driver_backend,
+        prefer_f16_b=bool(prefer_f16_b),
     )
     validate_device_profile_bounds(prof)
     return register_bootstrapped_profile(prof)
@@ -1255,9 +1261,10 @@ def seal_runtime_profile(
     probe: RawProbeData,
     *,
     cpu_arch: Optional[str] = None,
+    prefer_f16_b: bool = False,
 ) -> Dict[str, Any]:
     """Synthesize, arbitrate CPU fallback, and seal a portable runtime DeviceProfile."""
-    gpu_profile = synthesize_device_profile(probe)
+    gpu_profile = synthesize_device_profile(probe, prefer_f16_b=prefer_f16_b)
     cpu_profile = synthesize_cpu_fallback_profile(probe, cpu_arch=cpu_arch)
     arbitration = arbitrate_cpu_fallback(gpu_profile, probe, cpu_arch=cpu_arch)
     payload: Dict[str, Any] = {
@@ -1352,7 +1359,9 @@ def verify_sealed_profile(payload: Any) -> Tuple[DeviceProfile, DeviceProfile, R
     if cpu_profile.name == "cpu_avx2" and probe.cpu_isa == "avx512":
         derived_cpu_arch = "avx512"
 
-    expected_gpu = synthesize_device_profile(probe)
+    if gpu_profile.prefer_f16_b and (gpu_profile.is_cpu or not probe.fp16_support):
+        raise ValueError("gpu profile prefer_f16_b requires a GPU probe with fp16_support=True")
+    expected_gpu = synthesize_device_profile(probe, prefer_f16_b=gpu_profile.prefer_f16_b)
     if gpu_profile != expected_gpu:
         raise ValueError("gpu profile inconsistent with sealed probe")
     expected_cpu = synthesize_cpu_fallback_profile(probe, cpu_arch=derived_cpu_arch)
@@ -1411,6 +1420,7 @@ def run_bootstrap(
     out_profile: Optional[Union[str, Path]] = None,
     verify_profile: Optional[Union[str, Path]] = None,
     cpu_arch: Optional[str] = None,
+    prefer_f16_b: bool = False,
 ) -> Dict[str, Any]:
     """Unified entrypoint for CLI `sandrune bootstrap` and `evolve bootstrap`."""
     if verify_profile is not None:
@@ -1441,7 +1451,7 @@ def run_bootstrap(
         probe = probe_host_device(cpu_arch=cpu_arch)
         source_kind = "host_probe"
 
-    sealed = seal_runtime_profile(probe, cpu_arch=cpu_arch)
+    sealed = seal_runtime_profile(probe, cpu_arch=cpu_arch, prefer_f16_b=prefer_f16_b)
     gpu_prof, cpu_prof, _, arb = verify_sealed_profile(sealed)
 
     written_path: Optional[str] = None

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import random
@@ -26,7 +27,11 @@ from tools.sandrune.evolve.bootstrap import (
     synthesize_device_profile,
     verify_sealed_profile,
 )
-from tools.sandrune.evolve.device_profiles import DeviceProfile, get_device_profile
+from tools.sandrune.evolve.device_profiles import (
+    DeviceProfile,
+    get_device_profile,
+    resolve_device_profile,
+)
 from tools.sandrune.evolve.flywheel import (
     AbbaMeasurement,
     CeilingDiagnosis,
@@ -1656,6 +1661,44 @@ class TestEvolveV21DogfoodRegressions(unittest.TestCase):
             self.assertEqual(len(cands_t), 8)
             n_imm = sum(1 for c in cands_t if "Exploratory immigrant" in c.rationale)
             self.assertGreaterEqual(n_imm, 2, f"Expected >=25% exploratory immigrants for {op_name}/{qt}, got {n_imm}/8")
+
+    def test_bootstrap_verify_sealed_profile_preserves_prefer_f16_b(self) -> None:
+        probe = get_reference_probe("apple_m4_kk")
+        sealed_f16 = seal_runtime_profile(probe, prefer_f16_b=True)
+        self.assertTrue(sealed_f16["profile"]["prefer_f16_b"])
+        gpu_prof, cpu_prof, probe_rt, _ = verify_sealed_profile(sealed_f16)
+        self.assertTrue(gpu_prof.prefer_f16_b)
+        self.assertFalse(cpu_prof.prefer_f16_b)
+        self.assertEqual(probe_rt, probe)
+        self.assertTrue(resolve_device_profile(gpu_prof.name).prefer_f16_b)
+
+        # Default seal remains prefer_f16_b=False
+        sealed_default = seal_runtime_profile(probe)
+        self.assertFalse(sealed_default["profile"]["prefer_f16_b"])
+        gpu_def, _, _, _ = verify_sealed_profile(sealed_default)
+        self.assertFalse(gpu_def.prefer_f16_b)
+
+        # Fail closed when prefer_f16_b=True is requested without fp16_support
+        no_fp16_probe = replace(probe, fp16_support=False)
+        with self.assertRaises(ValueError):
+            seal_runtime_profile(no_fp16_probe, prefer_f16_b=True)
+
+        # Tampering prefer_f16_b without re-signing fails SHA-256 verification
+        tampered = json.loads(json.dumps(sealed_default))
+        tampered["profile"]["prefer_f16_b"] = True
+        with self.assertRaises(ValueError):
+            verify_sealed_profile(tampered)
+
+        # Even if re-signed, prefer_f16_b=True on an fp16_support=False probe must fail closed
+        sealed_nofp16 = seal_runtime_profile(no_fp16_probe)
+        bad_resigned = json.loads(json.dumps(sealed_nofp16))
+        bad_resigned["profile"]["prefer_f16_b"] = True
+        body = {k: v for k, v in bad_resigned.items() if k != "profile_sha256"}
+        bad_resigned["profile_sha256"] = hashlib.sha256(
+            json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+        ).hexdigest()
+        with self.assertRaises(ValueError):
+            verify_sealed_profile(bad_resigned)
 
 
 if __name__ == "__main__":
