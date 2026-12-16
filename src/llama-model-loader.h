@@ -101,6 +101,10 @@ struct llama_model_loader {
             return tensors.count(ggml_get_name(t)) > 0;
         }
 
+        size_t count() const {
+            return tensors.size();
+        }
+
         const llama_mmap::ranges & for_file(uint32_t idx) const {
             static const llama_mmap::ranges none;
 
@@ -139,6 +143,9 @@ struct llama_model_loader {
 
     size_t size_done = 0;
     size_t size_data = 0;
+    bool   has_loaded_gpu_buf = false;
+    bool   final_cleanup_done = false;
+    std::set<std::string> lazy_mapped;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:

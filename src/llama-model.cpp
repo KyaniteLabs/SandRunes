@@ -1929,15 +1929,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    // resolve AUTO on systems without mmap support (e.g. iGPUs): fall back to OFF unless mmap is in use; see #28160, #31943
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (cpu_dev == nullptr) {
+        throw std::runtime_error(format("%s: no CPU backend found", __func__));
+    }
+
+    // Lazy tensors (TENSOR_READ_LAZY, e.g. split n-gram / PLE tables) always reside on
+    // the CPU host backend (lazy_read::buft()), never on GPU devices. Only disable AUTO
+    // lazy mapping when the OS or CPU host backend itself cannot mmap-wrap buffers; GPU
+    // devices reporting !props.caps.mmap_support (such as Vulkan iGPUs under -lm auto)
+    // keep ml.use_mmap = false above and are barred from buffer_from_host_ptr below.
     if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap) {
-        for (const auto & dev : devices) {
-            ggml_backend_dev_props props;
-            ggml_backend_dev_get_props(dev.dev, &props);
-            if (!props.caps.mmap_support) {
-                ml.lazy.mode = LLAMA_LAZY_MODE_OFF;
-                break;
-            }
+        ggml_backend_dev_props cpu_props;
+        ggml_backend_dev_get_props(cpu_dev, &cpu_props);
+        if (!llama_mmap::SUPPORTED || !cpu_props.caps.mmap_support || !cpu_props.caps.buffer_from_host_ptr) {
+            ml.lazy.mode = LLAMA_LAZY_MODE_OFF;
         }
     }
 
@@ -1955,11 +1961,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // add CPU buffer types as a fallback
         buft_list.insert(buft_list.end(), pimpl->cpu_buft_list.begin(), pimpl->cpu_buft_list.end());
         pimpl->gpu_buft_list.emplace(dev.dev, std::move(buft_list));
-    }
-
-    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    if (cpu_dev == nullptr) {
-        throw std::runtime_error(format("%s: no CPU backend found", __func__));
     }
 
     // calculate the split points
@@ -2152,14 +2153,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_dev_props props;
         ggml_backend_dev_get_props(dev, &props);
         bool buffer_from_host_ptr_supported = props.caps.buffer_from_host_ptr;
+        bool mmap_supported = props.caps.mmap_support;
         bool is_default_buft = buft == ggml_backend_dev_buffer_type(dev);
 
         std::vector<ggml_backend_buffer_ptr> bufs;
 
-        // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
-        const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
+        // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing;
+        // never wrap mmap pointers into a device that reports !props.caps.mmap_support
+        const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc && mmap_supported;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && mmap_supported && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
