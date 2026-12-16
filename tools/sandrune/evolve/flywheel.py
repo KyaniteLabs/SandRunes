@@ -2908,7 +2908,13 @@ def run_flywheel_loop(
     db = initial_db if initial_db is not None else build_bootstrap_evolution_db(raw_sealed, seed=config.seed)
     archive = ConstrainedMapElitesArchive()
 
-    capped_cold_mib = min(config.cold_pool_mib, max(0, config.max_vram_mib - 8)) if config.cold_pool_mib > 0 else 0
+    if config.cold_pool_mib > 0:
+        if config.max_vram_mib is not None:
+            capped_cold_mib = min(int(config.cold_pool_mib), max(0, int(config.max_vram_mib) - 8))
+        else:
+            capped_cold_mib = int(config.cold_pool_mib)
+    else:
+        capped_cold_mib = 0
     diagnosis = diagnose_ceiling_gap(
         gpu_prof,
         config.op,

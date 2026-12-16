@@ -458,7 +458,8 @@ class TestBaremetalCpuEval(unittest.TestCase):
         self.assertEqual(r_cold.max_ab_diff, 0.0)
         self.assertEqual(r_single.cold_pool_slots, 1)
         self.assertGreater(r_cold.cold_pool_slots, 1)
-        self.assertGreaterEqual(r_cold.effective_working_set_mib, 16.0)
+        self.assertGreater(r_cold.effective_working_set_mib, r_single.effective_working_set_mib)
+        self.assertLess(r_cold.effective_working_set_mib, 16.0)
         self.assertTrue(r_cold.cache_assisted)
 
         # 5. Live measure_cpu_stream_roof reports empirical_dram_roof_gbps == max(read, copy, triad)

@@ -1742,7 +1742,11 @@ int main(int argc, char ** argv) {{
 
     bm_pool_destroy(&pool);
 
-    const size_t effective_ws_bytes = (size_t)pool_slots * slot_bytes + (size_t)nb * sizeof({x_t}) + (size_t)m * sizeof(float);
+    const uint64_t timed_slot_visits = (uint64_t)rounds * 4ull * (uint64_t)iters;
+    const uint32_t visited_slots = (timed_slot_visits < (uint64_t)pool_slots)
+        ? (uint32_t)(timed_slot_visits > 0ull ? timed_slot_visits : 1ull)
+        : pool_slots;
+    const size_t effective_ws_bytes = (size_t)visited_slots * slot_bytes + (size_t)nb * sizeof({x_t}) + (size_t)m * sizeof(float);
     printf("{{\\"threads\\":%u,\\"cold_pool_slots\\":%u,\\"effective_working_set_bytes\\":%zu,"
            "\\"a_nmse\\":%.12e,\\"b_nmse\\":%.12e,\\"a_max_abs\\":%.12e,\\"b_max_abs\\":%.12e,"
            "\\"a_max_rel\\":%.12e,\\"b_max_rel\\":%.12e,\\"max_ab_rel\\":%.12e,"
