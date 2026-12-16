@@ -996,11 +996,13 @@ def _patch_mul_mat_vecq_comp(
             "    const uint eff_bs = BLOCK_SIZE;\n"
             "#endif"
         )
-        src = _replace_exact(src, old_tid, new_tid, 1, "tid in mul_mat_vecq.comp")
+        if new_tid not in src:
+            src = _replace_exact(src, old_tid, new_tid, 1, "tid in mul_mat_vecq.comp")
 
         old_stride = "    const uint col_stride = K_PER_ITER * BLOCK_SIZE;"
         new_stride = "    const uint col_stride = K_PER_ITER * eff_bs;"
-        src = _replace_exact(src, old_stride, new_stride, 1, "col_stride in mul_mat_vecq.comp")
+        if new_stride not in src:
+            src = _replace_exact(src, old_stride, new_stride, 1, "col_stride in mul_mat_vecq.comp")
 
         old_first_row = "    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);"
         new_first_row = (
@@ -1010,39 +1012,27 @@ def _patch_mul_mat_vecq_comp(
             "    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);\n"
             "#endif"
         )
-        src = _replace_exact(src, old_first_row, new_first_row, 1, "first_row in mul_mat_vecq.comp")
+        if new_first_row not in src:
+            src = _replace_exact(src, old_first_row, new_first_row, 1, "first_row in mul_mat_vecq.comp")
 
     if needs_ku_patch or needs_hoist_spec:
         if needs_q8_hoist:
             old_hoist_if = "#if (defined(DATA_A_QUANT_LEGACY) && !(defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8))) || defined(DATA_A_MXFP4) || (defined(DATA_A_IQ4_NL) && !(defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8)))"
             new_hoist_if = "#if (defined(DATA_A_QUANT_LEGACY) && !defined(DATA_A_Q8_0) && !(defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8))) || defined(DATA_A_MXFP4) || (defined(DATA_A_IQ4_NL) && !(defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8)))"
-            src = _replace_exact(src, old_hoist_if, new_hoist_if, 1, "MMVQ_USE_HOIST Q8_0 guard in mul_mat_vecq.comp")
+            if new_hoist_if not in src:
+                src = _replace_exact(src, old_hoist_if, new_hoist_if, 1, "MMVQ_USE_HOIST Q8_0 guard in mul_mat_vecq.comp")
 
-        if has_ku_decl:
-            if needs_hoist_spec:
-                old_ls = (
-                    "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;\n"
-                    "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;"
-                )
-                new_ls = (
-                    "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;\n"
-                    "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;\n"
-                    "layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"
-                )
-                if needs_q8_hoist:
-                    new_ls += "\nlayout(constant_id = 5) const uint MMVQ_Q8_HOIST = 0u;"
-                src = _replace_exact(src, old_ls, new_ls, 1, "local_size_x_id in mul_mat_vecq.comp")
-        else:
-            old_ls = "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;"
-            new_ls = (
-                "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;\n"
-                "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;"
-            )
-            if needs_hoist_spec:
-                new_ls += "\nlayout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"
-            if needs_q8_hoist:
-                new_ls += "\nlayout(constant_id = 5) const uint MMVQ_Q8_HOIST = 0u;"
-            src = _replace_exact(src, old_ls, new_ls, 1, "local_size_x_id in mul_mat_vecq.comp")
+        ls_decl = "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;"
+        ku_decl = "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;"
+        hoist_decl = "layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"
+        q8_hoist_decl = "layout(constant_id = 5) const uint MMVQ_Q8_HOIST = 0u;"
+
+        if ku_decl not in src:
+            src = _replace_exact(src, ls_decl, ls_decl + "\n" + ku_decl, 1, "local_size_x_id in mul_mat_vecq.comp")
+        if needs_hoist_spec and hoist_decl not in src:
+            src = _replace_exact(src, ku_decl, ku_decl + "\n" + hoist_decl, 1, "MMVQ_ALLOW_HOIST in mul_mat_vecq.comp")
+        if needs_q8_hoist and q8_hoist_decl not in src:
+            src = _replace_exact(src, hoist_decl, hoist_decl + "\n" + q8_hoist_decl, 1, "MMVQ_Q8_HOIST in mul_mat_vecq.comp")
 
         if needs_hoist_spec:
             old_iter_hoist = (
@@ -1067,30 +1057,40 @@ def _patch_mul_mat_vecq_comp(
             q8_hoist_branch = (
                 "#elif defined(DATA_A_Q8_0) && !defined(Q8_0_SB8)\n"
                 "    const bool hoist_a = (MMVQ_Q8_HOIST != 0u);\n"
-                if needs_q8_hoist
-                else ""
             )
-            new_iter_hoist = (
-                "#if MMVQ_USE_HOIST\n"
-                "    // Load and unpack the weight block once per row, then reuse it for all columns.\n"
-                "#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))\n"
-                "    const bool hoist_a = (NUM_COLS > 1u);\n"
-                + q8_hoist_branch
-                + "#else\n"
-                "    const bool hoist_a = true;\n"
-                "#endif\n"
-                "    a_tile a_tiles[NUM_ROWS];\n"
-                "    if (hoist_a && MMVQ_ALLOW_HOIST != 0u) {\n"
-                "        uint ibi = first_row*p.ncols;\n"
-                "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
-                "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
-                "            ibi += p.ncols;\n"
-                "            a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);\n"
-                "        }\n"
-                "    }\n"
-                "#endif"
-            )
-            src = _replace_exact(src, old_iter_hoist, new_iter_hoist, 1, "iter hoist block in mul_mat_vecq.comp")
+
+            def _mk_iter_hoist(with_q8: bool) -> str:
+                return (
+                    "#if MMVQ_USE_HOIST\n"
+                    "    // Load and unpack the weight block once per row, then reuse it for all columns.\n"
+                    "#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))\n"
+                    "    const bool hoist_a = (NUM_COLS > 1u);\n"
+                    + (q8_hoist_branch if with_q8 else "")
+                    + "#else\n"
+                    "    const bool hoist_a = true;\n"
+                    "#endif\n"
+                    "    a_tile a_tiles[NUM_ROWS];\n"
+                    "    if (hoist_a && MMVQ_ALLOW_HOIST != 0u) {\n"
+                    "        uint ibi = first_row*p.ncols;\n"
+                    "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+                    "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+                    "            ibi += p.ncols;\n"
+                    "            a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);\n"
+                    "        }\n"
+                    "    }\n"
+                    "#endif"
+                )
+
+            iter_hoist_allow = _mk_iter_hoist(False)
+            iter_hoist_q8 = _mk_iter_hoist(True)
+            if needs_q8_hoist:
+                if iter_hoist_q8 not in src:
+                    if iter_hoist_allow in src:
+                        src = _replace_exact(src, iter_hoist_allow, iter_hoist_q8, 1, "iter hoist block Q8_0 upgrade in mul_mat_vecq.comp")
+                    else:
+                        src = _replace_exact(src, old_iter_hoist, iter_hoist_q8, 1, "iter hoist block in mul_mat_vecq.comp")
+            elif iter_hoist_allow not in src and iter_hoist_q8 not in src:
+                src = _replace_exact(src, old_iter_hoist, iter_hoist_allow, 1, "iter hoist block in mul_mat_vecq.comp")
 
             old_iter_dot = (
                 "#if MMVQ_USE_HOIST\n"
@@ -1138,7 +1138,8 @@ def _patch_mul_mat_vecq_comp(
                 "        }\n"
                 "#endif"
             )
-            src = _replace_exact(src, old_iter_dot, new_iter_dot, 1, "iter dot block in mul_mat_vecq.comp")
+            if new_iter_dot not in src:
+                src = _replace_exact(src, old_iter_dot, new_iter_dot, 1, "iter dot block in mul_mat_vecq.comp")
 
         if "if (MMVQ_K_UNROLL == 1u) {" not in src:
             old_loop = (
@@ -1221,7 +1222,8 @@ def _patch_mul_mat_vecq_comp(
                 "        // Pass the known tail size to allow unrolling.\n"
                 "        if (MMVQ_ALLOW_HOIST != 0u && NUM_ROWS == 2u) {"
             )
-            src = _replace_exact(src, old_tail, new_tail, 1, "tail guard in mul_mat_vecq.comp")
+            if new_tail not in src:
+                src = _replace_exact(src, old_tail, new_tail, 1, "tail guard in mul_mat_vecq.comp")
 
     return src
 

@@ -3282,6 +3282,113 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
             )
             self.assertEqual(chk.returncode, 0, chk.stderr)
 
+    def test_mul_mat_vecq_shader_repeated_export_idempotency(self) -> None:
+        """Verify _patch_mul_mat_vecq_comp and full export_amd_rdna2_patch stay idempotent across identical and changed Q8_0 winners."""
+        from unittest import mock
+        from tools.sandrune.evolve.export_patch import (
+            _patch_amd_rdna2_ggml_vulkan_cpp,
+            _patch_mul_mat_vecq_comp,
+            export_amd_rdna2_patch,
+        )
+
+        repo_root = Path(__file__).resolve().parents[3]
+        vk_cpp = (repo_root / "ggml" / "src" / "ggml-vulkan" / "ggml-vulkan.cpp").read_text(encoding="utf-8")
+        mv_src = (repo_root / "ggml" / "src" / "ggml-vulkan" / "vulkan-shaders" / "mul_mat_vecq.comp").read_text(encoding="utf-8")
+        rdna2 = get_device_profile("amd_rdna2")
+
+        g_q4k_nohoist = replace(
+            baseline_genome(rdna2, "mul_mat_vecq", "q4_K", 4096, 1, 14336),
+            block_size=128, warp_size=32, num_rows=4, k_unroll=2,
+            use_hoist=0, reduction="hybrid",
+        )
+        g_q8_sg = replace(
+            baseline_genome(rdna2, "mul_mat_vecq", "q8_0", 4096, 1, 14336),
+            block_size=64, warp_size=32, num_rows=4, k_unroll=1,
+            use_hoist=0, reduction="subgroup_no_shmem",
+        )
+        g_q8_sg_hoist = replace(g_q8_sg, num_rows=6, k_unroll=2, use_hoist=1)
+
+        rk_q4k = regime_key("amd_rdna2", "mul_mat_vecq", "q4_K", 4096, 1, 14336)
+        rk_q8 = regime_key("amd_rdna2", "mul_mat_vecq", "q8_0", 4096, 1, 14336)
+
+        w_initial = {
+            "mv_q4k_n1": (g_q4k_nohoist, 9.0, 80.5, rk_q4k),
+            "mv_q8_n1": (g_q8_sg, 6.4, 80.2, rk_q8),
+        }
+        w_changed_q8 = {
+            "mv_q4k_n1": (g_q4k_nohoist, 9.0, 80.5, rk_q4k),
+            "mv_q8_n1": (g_q8_sg_hoist, 7.8, 81.4, rk_q8),
+        }
+
+        # 1. Identical repeated shader export is byte-exact idempotent (no col_stride error, no nested #ifdef).
+        mv_once = _patch_mul_mat_vecq_comp(mv_src, w_initial)
+        mv_twice = _patch_mul_mat_vecq_comp(mv_once, w_initial)
+        self.assertEqual(mv_once, mv_twice)
+        self.assertEqual(mv_twice.count("const uint eff_bs = gl_SubgroupSize;"), 1)
+        self.assertEqual(mv_twice.count("const uint col_stride = K_PER_ITER * eff_bs;"), 1)
+        self.assertEqual(mv_twice.count("layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"), 1)
+
+        # 2. Changed Q8_0 winner upgrades hoist cleanly without duplicating multisg or constant_id blocks.
+        mv_upgraded = _patch_mul_mat_vecq_comp(mv_once, w_changed_q8)
+        mv_upgraded_twice = _patch_mul_mat_vecq_comp(mv_upgraded, w_changed_q8)
+        self.assertEqual(mv_upgraded, mv_upgraded_twice)
+        self.assertEqual(mv_upgraded.count("const uint eff_bs = gl_SubgroupSize;"), 1)
+        self.assertEqual(mv_upgraded.count("const uint col_stride = K_PER_ITER * eff_bs;"), 1)
+        self.assertEqual(mv_upgraded.count("layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"), 1)
+        self.assertEqual(mv_upgraded.count("layout(constant_id = 5) const uint MMVQ_Q8_HOIST = 0u;"), 1)
+        self.assertEqual(mv_upgraded.count("#elif defined(DATA_A_Q8_0) && !defined(Q8_0_SB8)"), 1)
+        self.assertEqual(mv_upgraded.count("if (MMVQ_ALLOW_HOIST != 0u && NUM_ROWS == 2u) {"), 1)
+
+        # 3. Downgrading Q8_0 back from use_hoist=1 to use_hoist=0 also stays idempotent.
+        mv_downgraded = _patch_mul_mat_vecq_comp(mv_upgraded, w_initial)
+        self.assertEqual(mv_upgraded, mv_downgraded)
+
+        # 4. Full repeated export_amd_rdna2_patch on an already-patched tree with changed Q8_0 winner succeeds.
+        def _mk_arch(q8_g: KernelGenome, q8_spd: float) -> ConstrainedMapElitesArchive:
+            arch_obj = ConstrainedMapElitesArchive()
+            for rk_i, g_i, spd_i in ((rk_q4k, g_q4k_nohoist, 9.0), (rk_q8, q8_g, q8_spd)):
+                arch_obj.insert(
+                    rk_i,
+                    ArchiveEntry(g_i, True, "hardware", 81.0, 200.0, 81.0, 64, 4096, 0, 0.0, 0.75, (1, 1, 1), 81.0),
+                )
+                arch_obj.abba_receipts[rk_i] = {
+                    "eval_kind": "hardware",
+                    "eval_source": "remote_ssh:rdna2-box:gpu0",
+                    "budget": 12,
+                    "map_elites_best": {"genome": g_i.to_dict(), "gflops": 81.0},
+                    "map_elites_abba": {
+                        "ok": True, "a_parity_ok": True, "b_parity_ok": True, "ab_parity_ok": True,
+                        "speedup_pct": spd_i, "ci95_low_pct": spd_i - 0.5, "ci95_high_pct": spd_i + 0.5,
+                    },
+                    "random_search_control": {
+                        "completed": True, "evals_used": 12, "budget": 12,
+                        "abba_vs_baseline": {
+                            "ok": True, "a_parity_ok": True, "b_parity_ok": True, "ab_parity_ok": True,
+                            "speedup_pct": 0.0,
+                        },
+                    },
+                }
+            return arch_obj
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = Path(td) / "repo"
+            cpp_file = fake_root / "ggml" / "src" / "ggml-vulkan" / "ggml-vulkan.cpp"
+            mv_file = fake_root / "ggml" / "src" / "ggml-vulkan" / "vulkan-shaders" / "mul_mat_vecq.comp"
+            cpp_file.parent.mkdir(parents=True, exist_ok=True)
+            mv_file.parent.mkdir(parents=True, exist_ok=True)
+            # Simulate repo after first full export was already applied
+            cpp_file.write_text(_patch_amd_rdna2_ggml_vulkan_cpp(vk_cpp, w_initial), encoding="utf-8")
+            mv_file.write_text(mv_once, encoding="utf-8")
+
+            arch2_p = Path(td) / "arch2.json"
+            patch2_p = Path(td) / "arch2.patch"
+            _mk_arch(g_q8_sg_hoist, 7.8).save(arch2_p)
+            with mock.patch("tools.sandrune.evolve.export_patch.REPO_ROOT", fake_root):
+                export_amd_rdna2_patch(arch2_p, patch2_p, min_speedup_pct=3.0, require_hardware=True)
+            p2_txt = patch2_p.read_text(encoding="utf-8")
+            self.assertIn("MMVQ_Q8_HOIST", p2_txt)
+            self.assertIn("mmvq_spec = { 64u, 6u, i + 1, 2u };", p2_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
