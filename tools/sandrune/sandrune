@@ -12,6 +12,7 @@ Subcommands (aliases: sandrune, sandrunes):
   sandrune serve <model> [opts]       Generate/start cgroup-safe systemd user unit (AC/battery + MoE k/loop)
   sandrune preload [--coopmat] -- cmd Run any GGML app (whisper.cpp, sd.cpp, etc.) on SandRunes
   sandrune bootstrap [opts]           Zero-knowledge unseen-chip probe + CPU NEON/AVX2 arbitration
+  sandrune ui {status|install|uninstall|serve}  Opt-in local Web GUI (< 280 KB, zero Electron)
 """
 
 import argparse
@@ -2344,6 +2345,119 @@ def cmd_baremetal(args):
         raise SystemExit(res.returncode)
 
 
+def _load_ui_server():
+    import importlib.util
+
+    here = Path(__file__).resolve().parent
+    candidates = [here / "ui_server.py"]
+    env_py_dir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+    if env_py_dir:
+        candidates.append(Path(env_py_dir).expanduser() / "tools" / "sandrune" / "ui_server.py")
+    candidates.extend([
+        _REPO_ROOT / "tools" / "sandrune" / "ui_server.py",
+        here.parent / "share" / "sandrune" / "python" / "tools" / "sandrune" / "ui_server.py",
+        Path("/usr/share/sandrune/python/tools/sandrune/ui_server.py"),
+        Path("/opt/sandrune/share/sandrune/python/tools/sandrune/ui_server.py"),
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location("sandrune_ui_server", str(cand))
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    raise RuntimeError(
+        "SandRunes opt-in UI module (tools/sandrune/ui_server.py) not found."
+    )
+
+
+def cmd_ui(args):
+    if getattr(args, "prefix", None) is not None:
+        reject_control_chars(str(args.prefix), "--prefix")
+    if getattr(args, "models_dir", None) is not None:
+        reject_control_chars(str(args.models_dir), "--models-dir")
+
+    try:
+        ui_mod = _load_ui_server()
+    except RuntimeError as exc:
+        raise SystemExit(f"ERROR: {exc}")
+
+    as_json = bool(getattr(args, "json", False))
+
+    if args.ui_cmd == "status":
+        try:
+            st = ui_mod.ui_status(prefix=args.prefix)
+        except ValueError as exc:
+            raise SystemExit(f"ERROR: {exc}")
+        if as_json:
+            pub = {k: v for k, v in st.items() if k != "install_dir_abs"}
+            print(json.dumps(pub, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False))
+            return
+        if not st.get("installed"):
+            print(f"SandRunes Web GUI: not installed ({st['install_dir']})")
+            print(st.get("hint", "Run 'sandrune ui install' to install the opt-in web GUI."))
+            return
+        if st.get("verified"):
+            print(f"SandRunes Web GUI: installed (v{st.get('version')})")
+            print(f"  Path   : {st['install_dir']}")
+            print(f"  Size   : {st['bundle_bytes']} bytes (< 280 KB)")
+            print(f"  SHA256 : {st['sha256']}")
+            return
+        print(f"SandRunes Web GUI: corrupt ({st['install_dir']})", file=sys.stderr)
+        print(f"  Detail : {st.get('error', 'verification failed')}", file=sys.stderr)
+        raise SystemExit(1)
+
+    if args.ui_cmd == "install":
+        try:
+            st = ui_mod.ui_install(prefix=args.prefix)
+        except (OSError, ValueError, RuntimeError, FileNotFoundError) as exc:
+            raise SystemExit(f"ERROR: sandrune ui install failed: {exc}")
+        if as_json:
+            pub = {k: v for k, v in st.items() if k != "install_dir_abs"}
+            print(json.dumps(pub, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False))
+            return
+        print(f"Installed SandRunes opt-in Web GUI v{st.get('version')} to {st['install_dir']}")
+        print(f"  Size   : {st['bundle_bytes']} bytes (< 280 KB, zero Electron)")
+        print(f"  SHA256 : {st['sha256']} (verified)")
+        print("  Start  : sandrune ui serve")
+        return
+
+    if args.ui_cmd == "uninstall":
+        try:
+            res = ui_mod.ui_uninstall(prefix=args.prefix)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"ERROR: sandrune ui uninstall failed: {exc}")
+        if as_json:
+            pub = {k: v for k, v in res.items() if k != "install_dir_abs"}
+            print(json.dumps(pub, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False))
+            return
+        if res.get("removed"):
+            print(f"Removed SandRunes opt-in Web GUI from {res['install_dir']}")
+        else:
+            print(f"SandRunes Web GUI is not installed ({res['install_dir']})")
+        return
+
+    if args.ui_cmd == "serve":
+        host = validate_host(args.host)
+        if args.port < 1 or args.port > 65535:
+            raise SystemExit(f"ERROR: invalid --port {args.port} (must be 1..65535)")
+        try:
+            rc = ui_mod.serve_ui(
+                host=host,
+                port=args.port,
+                prefix=args.prefix,
+                open_browser=bool(args.open),
+                models_dir=args.models_dir,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise SystemExit(f"ERROR: {exc}")
+        if rc != 0:
+            raise SystemExit(rc)
+        return
+
+    raise SystemExit(f"ERROR: unknown ui subcommand {args.ui_cmd!r}")
+
+
 def main():
     invoked = Path(sys.argv[0]).name if sys.argv else "sandrune"
     prog_name = invoked if invoked in ("sandrune", "sandrunes") else "sandrune"
@@ -2477,6 +2591,32 @@ def main():
     pbm_tst.add_argument("--fixture", required=True)
     pbm_tst.add_argument("--out", required=True)
     pbm_tst.set_defaults(fn=cmd_baremetal)
+
+    pui = sub.add_parser("ui", help="Strictly opt-in local Web GUI (< 280 KB, zero Electron)")
+    ui_sub = pui.add_subparsers(dest="ui_cmd", required=True)
+
+    pui_st = ui_sub.add_parser("status", help="Check whether the opt-in Web GUI is installed and verified")
+    pui_st.add_argument("--prefix", default=None, help="Override UI install directory (default: $XDG_DATA_HOME/sandrune/ui)")
+    pui_st.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pui_st.set_defaults(fn=cmd_ui)
+
+    pui_in = ui_sub.add_parser("install", help="Atomically install and SHA-256 verify the opt-in Web GUI")
+    pui_in.add_argument("--prefix", default=None, help="Override UI install directory (default: $XDG_DATA_HOME/sandrune/ui)")
+    pui_in.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pui_in.set_defaults(fn=cmd_ui)
+
+    pui_un = ui_sub.add_parser("uninstall", help="Remove the installed opt-in Web GUI")
+    pui_un.add_argument("--prefix", default=None, help="Override UI install directory (default: $XDG_DATA_HOME/sandrune/ui)")
+    pui_un.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pui_un.set_defaults(fn=cmd_ui)
+
+    pui_sv = ui_sub.add_parser("serve", help="Serve the installed Web GUI and read-only live API")
+    pui_sv.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1; never 0.0.0.0 unless explicit)")
+    pui_sv.add_argument("--port", type=int, default=8090, help="Bind port (default: 8090)")
+    pui_sv.add_argument("--prefix", default=None, help="Override UI install directory (default: $XDG_DATA_HOME/sandrune/ui)")
+    pui_sv.add_argument("--models-dir", default=None, help="Override local model directory for /api/models")
+    pui_sv.add_argument("--open", action="store_true", help="Open the UI URL in the default browser")
+    pui_sv.set_defaults(fn=cmd_ui)
 
     argv = sys.argv[1:]
     if argv and argv[0] in ("bench", "prof"):
