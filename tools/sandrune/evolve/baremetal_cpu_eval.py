@@ -68,6 +68,64 @@ DEFAULT_PARITY_MAX_REL_LIMIT = 1e-5
 MAX_AUTO_THREADS = 64
 ROOF_FLOOR_PCT = 99.0
 ROOF_GOAL_PCT = 99.9
+ROOF_ANOMALY_PCT = 100.5
+COLD_DRAM_THRESHOLD_BYTES = 64 * 1024 * 1024
+MAX_COLD_POOL_SLOTS = 4096
+MAX_COLD_POOL_MIB = 16384
+
+
+def _host_available_ram_bytes() -> Optional[int]:
+    """Return Linux MemAvailable in bytes when readable, else None."""
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return None
+    try:
+        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1]) * 1024
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def compute_cold_pool_slots(weight_bytes: int, cold_pool_mib: int = 0) -> int:
+    """Compute number of weight buffer copies required to exceed cold_pool_mib (0 = single buffer)."""
+    if type(weight_bytes) is not int or weight_bytes <= 0:
+        raise ValueError(f"weight_bytes must be a positive int, got {weight_bytes!r}")
+    if type(cold_pool_mib) is not int or cold_pool_mib < 0 or cold_pool_mib > MAX_COLD_POOL_MIB:
+        raise ValueError(f"cold_pool_mib must be an int in [0, {MAX_COLD_POOL_MIB}], got {cold_pool_mib!r}")
+    if cold_pool_mib == 0:
+        return 1
+    cold_pool_bytes = cold_pool_mib * 1024 * 1024
+    avail = _host_available_ram_bytes()
+    if avail is not None and avail > 0:
+        safe_cap = max(weight_bytes, avail // 2)
+        cold_pool_bytes = min(cold_pool_bytes, safe_cap)
+    slots = (cold_pool_bytes + weight_bytes - 1) // weight_bytes
+    return max(1, min(MAX_COLD_POOL_SLOTS, slots))
+
+
+def classify_calibration_status(
+    pct_empirical_roof: Optional[float],
+    effective_working_set_bytes: int,
+    *,
+    cold_threshold_bytes: int = COLD_DRAM_THRESHOLD_BYTES,
+) -> str:
+    """Classify physical DRAM roof calibration honesty relative to working-set residency."""
+    if type(effective_working_set_bytes) is not int or effective_working_set_bytes < 0:
+        raise ValueError(f"effective_working_set_bytes must be a non-negative int, got {effective_working_set_bytes!r}")
+    if pct_empirical_roof is None:
+        return "uncalibrated"
+    if type(pct_empirical_roof) not in (int, float) or not math.isfinite(float(pct_empirical_roof)):
+        raise ValueError(f"pct_empirical_roof must be finite float or None, got {pct_empirical_roof!r}")
+    pct = float(pct_empirical_roof)
+    if effective_working_set_bytes >= cold_threshold_bytes and pct > ROOF_ANOMALY_PCT:
+        return "roof_under_calibrated"
+    if effective_working_set_bytes < cold_threshold_bytes and pct > 100.0:
+        return "cache_assisted_over_100"
+    return "valid_dram_bound"
 
 _FLAG_PROBE_CACHE: Dict[Tuple[str, str], bool] = {}
 
@@ -484,6 +542,10 @@ class CpuAbbaResult:
     baab_alternation: bool
     error: str = ""
     threads: int = 1
+    cold_pool_mib: int = 0
+    cold_pool_slots: int = 1
+    effective_working_set_mib: float = 0.0
+    cache_assisted: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -1350,6 +1412,9 @@ struct bm_pool {{
     uint32_t m;
     uint32_t k;
     uint32_t iters;
+    size_t w_slot_bytes;
+    uint32_t w_pool_slots;
+    uint32_t w_slot_start;
     int stop;
 }};
 
@@ -1387,9 +1452,14 @@ static void * bm_worker_main(void * arg_void) {{
         const void * xq = pool->xq;
         float * y = pool->y;
         const uint32_t k = pool->k;
+        const size_t w_slot_bytes = pool->w_slot_bytes;
+        const uint32_t w_pool_slots = pool->w_pool_slots;
+        const uint32_t w_slot_start = pool->w_slot_start;
         for (uint32_t it = 0u; it < iters; ++it) {{
+            const uint32_t slot = (w_pool_slots > 1u) ? ((w_slot_start + it) % w_pool_slots) : 0u;
+            const void * w_it = (const uint8_t *)w + (size_t)slot * w_slot_bytes;
             if (r_lo < r_hi) {{
-                fn(w, xq, y, r_lo, r_hi, k);
+                fn(w_it, xq, y, r_lo, r_hi, k);
             }}
             __asm__ __volatile__("" : : "r"(y) : "memory");
             bm_barrier_wait(&pool->bar_step);
@@ -1408,6 +1478,9 @@ static int bm_pool_init(bm_pool_t * pool, uint32_t n_threads) {{
     pool->m = 0u;
     pool->k = 0u;
     pool->iters = 0u;
+    pool->w_slot_bytes = 0u;
+    pool->w_pool_slots = 1u;
+    pool->w_slot_start = 0u;
     pool->stop = 0;
     if (pool->n_threads <= 1u) {{
         return 0;
@@ -1449,10 +1522,16 @@ static void bm_pool_destroy(bm_pool_t * pool) {{
     pool->args = NULL;
 }}
 
-static void bm_pool_exec(bm_pool_t * pool, matvec_pair_t kp, const void * w, const void * xq, float * y, uint32_t m, uint32_t k, uint32_t iters) {{
+static void bm_pool_exec(
+    bm_pool_t * pool, matvec_pair_t kp, const void * w, const void * xq, float * y,
+    uint32_t m, uint32_t k, uint32_t iters,
+    size_t w_slot_bytes, uint32_t w_pool_slots, uint32_t w_slot_start
+) {{
     if (pool->n_threads <= 1u) {{
         for (uint32_t it = 0u; it < iters; ++it) {{
-            kp.full_fn(w, xq, y, m, k);
+            const uint32_t slot = (w_pool_slots > 1u) ? ((w_slot_start + it) % w_pool_slots) : 0u;
+            const void * w_it = (const uint8_t *)w + (size_t)slot * w_slot_bytes;
+            kp.full_fn(w_it, xq, y, m, k);
             __asm__ __volatile__("" : : "r"(y) : "memory");
         }}
         return;
@@ -1464,23 +1543,36 @@ static void bm_pool_exec(bm_pool_t * pool, matvec_pair_t kp, const void * w, con
     pool->m = m;
     pool->k = k;
     pool->iters = iters;
+    pool->w_slot_bytes = w_slot_bytes;
+    pool->w_pool_slots = (w_pool_slots > 0u) ? w_pool_slots : 1u;
+    pool->w_slot_start = w_slot_start;
     pool->stop = 0;
     bm_barrier_wait(&pool->bar_start);
     uint32_t r_lo = 0u, r_hi = 0u;
     bm_row_slice(m, pool->n_threads, 0u, &r_lo, &r_hi);
     for (uint32_t it = 0u; it < iters; ++it) {{
+        const uint32_t slot = (w_pool_slots > 1u) ? ((w_slot_start + it) % w_pool_slots) : 0u;
+        const void * w_it = (const uint8_t *)w + (size_t)slot * w_slot_bytes;
         if (r_lo < r_hi) {{
-            kp.range_fn(w, xq, y, r_lo, r_hi, k);
+            kp.range_fn(w_it, xq, y, r_lo, r_hi, k);
         }}
         __asm__ __volatile__("" : : "r"(y) : "memory");
         bm_barrier_wait(&pool->bar_step);
     }}
 }}
 
-static double bench_one(bm_pool_t * pool, matvec_pair_t kp, const void * w, const void * xq, float * y, uint32_t m, uint32_t k, uint32_t iters) {{
+static double bench_one(
+    bm_pool_t * pool, matvec_pair_t kp, const void * w, const void * xq, float * y,
+    uint32_t m, uint32_t k, uint32_t iters,
+    size_t w_slot_bytes, uint32_t w_pool_slots, uint32_t * slot_cursor
+) {{
+    const uint32_t start_slot = (w_pool_slots > 1u && slot_cursor) ? (*slot_cursor % w_pool_slots) : 0u;
     double t0 = now_us();
-    bm_pool_exec(pool, kp, w, xq, y, m, k, iters);
+    bm_pool_exec(pool, kp, w, xq, y, m, k, iters, w_slot_bytes, w_pool_slots, start_slot);
     double t1 = now_us();
+    if (w_pool_slots > 1u && slot_cursor) {{
+        *slot_cursor = (*slot_cursor + iters) % w_pool_slots;
+    }}
     return (t1 - t0) / (double)iters;
 }}
 
@@ -1515,7 +1607,7 @@ void bm_smp_parallel_for(uint32_t lo, uint32_t hi, bm_smp_fn fn, void * ctx) {{
 
 int main(int argc, char ** argv) {{
     if (argc < 5) {{
-        fprintf(stderr, "usage: eval m k rounds iters [threads]\\n");
+        fprintf(stderr, "usage: eval m k rounds iters [threads] [pool_slots]\\n");
         return 2;
     }}
     const uint32_t m = (uint32_t)strtoul(argv[1], NULL, 10);
@@ -1536,6 +1628,20 @@ int main(int argc, char ** argv) {{
         }}
         n_threads = (uint32_t)parsed_t;
     }}
+    uint32_t pool_slots = 1u;
+    if (argc >= 7) {{
+        char * endp = NULL;
+        if (argv[6][0] == '-' || argv[6][0] == '\\0') {{
+            fprintf(stderr, "invalid pool_slots\\n");
+            return 2;
+        }}
+        unsigned long parsed_s = strtoul(argv[6], &endp, 10);
+        if (parsed_s == 0ul || parsed_s > 4096ul || endp == argv[6] || *endp != '\\0') {{
+            fprintf(stderr, "invalid pool_slots\\n");
+            return 2;
+        }}
+        pool_slots = (uint32_t)parsed_s;
+    }}
     if (m == 0u || k == 0u || (k % {blk_k}u) != 0u || rounds == 0u || iters == 0u) {{
         fprintf(stderr, "invalid dimensions\\n");
         return 2;
@@ -1544,7 +1650,15 @@ int main(int argc, char ** argv) {{
         n_threads = m;
     }}
     const uint32_t nb = k / {blk_k}u;
-    {w_t} * w_buf = ({w_t} *)calloc((size_t)m * nb, sizeof({w_t}));
+    if (nb > 0u && (size_t)m > SIZE_MAX / (size_t)nb) {{
+        return 3;
+    }}
+    const size_t slot_blocks = (size_t)m * (size_t)nb;
+    if (slot_blocks > SIZE_MAX / sizeof({w_t}) || slot_blocks > SIZE_MAX / (size_t)pool_slots || ((size_t)pool_slots * slot_blocks) > SIZE_MAX / sizeof({w_t})) {{
+        return 3;
+    }}
+    const size_t slot_bytes = slot_blocks * sizeof({w_t});
+    {w_t} * w_buf = ({w_t} *)calloc((size_t)pool_slots * slot_blocks, sizeof({w_t}));
     float * x_f32 = (float *)calloc(k, sizeof(float));
     {x_t} * x_q = ({x_t} *)calloc(nb, sizeof({x_t}));
     float * y_ref = (float *)calloc(m, sizeof(float));
@@ -1559,7 +1673,10 @@ int main(int argc, char ** argv) {{
     }}
     {quant_x}(x_f32, x_q, k);
 {init_weights}
-    /* Canonical scalar reference directly from baremetal/core/quant.c */
+    for (uint32_t s = 1u; s < pool_slots; ++s) {{
+        bm_memcpy(w_buf + (size_t)s * slot_blocks, w_buf, slot_bytes);
+    }}
+    /* Canonical scalar reference directly from baremetal/core/quant.c on slot 0 */
     for (uint32_t r = 0u; r < m; ++r) {{
         y_ref[r] = {ref_dot}(w_buf + (size_t)r * nb, x_q, k);
     }}
@@ -1573,8 +1690,8 @@ int main(int argc, char ** argv) {{
     const matvec_pair_t kp_a = {{ kernel_a, kernel_a_range }};
     const matvec_pair_t kp_b = {{ kernel_b, kernel_b_range }};
 
-    bm_pool_exec(&pool, kp_a, w_buf, x_q, y_a, m, k, 1u);
-    bm_pool_exec(&pool, kp_b, w_buf, x_q, y_b, m, k, 1u);
+    bm_pool_exec(&pool, kp_a, w_buf, x_q, y_a, m, k, 1u, slot_bytes, 1u, 0u);
+    bm_pool_exec(&pool, kp_b, w_buf, x_q, y_b, m, k, 1u, slot_bytes, 1u, 0u);
 
     double a_nmse = 0.0, a_ma = 0.0, a_mr = 0.0, b_nmse = 0.0, b_ma = 0.0, b_mr = 0.0;
     int a_nan = 0, b_nan = 0;
@@ -1592,9 +1709,12 @@ int main(int argc, char ** argv) {{
     }}
 
     /* Warmup */
+    uint32_t slot_cursor = 0u;
     for (uint32_t w = 0u; w < 3u; ++w) {{
-        bm_pool_exec(&pool, kp_a, w_buf, x_q, y_a, m, k, 1u);
-        bm_pool_exec(&pool, kp_b, w_buf, x_q, y_b, m, k, 1u);
+        bm_pool_exec(&pool, kp_a, w_buf, x_q, y_a, m, k, 1u, slot_bytes, pool_slots, slot_cursor);
+        slot_cursor = (pool_slots > 1u) ? ((slot_cursor + 1u) % pool_slots) : 0u;
+        bm_pool_exec(&pool, kp_b, w_buf, x_q, y_b, m, k, 1u, slot_bytes, pool_slots, slot_cursor);
+        slot_cursor = (pool_slots > 1u) ? ((slot_cursor + 1u) % pool_slots) : 0u;
     }}
 
     double * sa = (double *)calloc((size_t)rounds * 2u, sizeof(double));
@@ -1607,25 +1727,31 @@ int main(int argc, char ** argv) {{
     for (uint32_t rd = 0u; rd < rounds; ++rd) {{
         if ((rd & 1u) == 0u) {{
             /* ABBA */
-            sa[rd * 2u + 0u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters);
-            sb[rd * 2u + 0u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters);
-            sb[rd * 2u + 1u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters);
-            sa[rd * 2u + 1u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters);
+            sa[rd * 2u + 0u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
+            sb[rd * 2u + 0u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
+            sb[rd * 2u + 1u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
+            sa[rd * 2u + 1u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
         }} else {{
             /* BAAB */
-            sb[rd * 2u + 0u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters);
-            sa[rd * 2u + 0u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters);
-            sa[rd * 2u + 1u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters);
-            sb[rd * 2u + 1u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters);
+            sb[rd * 2u + 0u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
+            sa[rd * 2u + 0u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
+            sa[rd * 2u + 1u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
+            sb[rd * 2u + 1u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
         }}
     }}
 
     bm_pool_destroy(&pool);
 
-    printf("{{\\"threads\\":%u,\\"a_nmse\\":%.12e,\\"b_nmse\\":%.12e,\\"a_max_abs\\":%.12e,\\"b_max_abs\\":%.12e,"
+    const uint64_t timed_slot_visits = (uint64_t)rounds * 4ull * (uint64_t)iters;
+    const uint32_t visited_slots = (timed_slot_visits < (uint64_t)pool_slots)
+        ? (uint32_t)(timed_slot_visits > 0ull ? timed_slot_visits : 1ull)
+        : pool_slots;
+    const size_t effective_ws_bytes = (size_t)visited_slots * slot_bytes + (size_t)nb * sizeof({x_t}) + (size_t)m * sizeof(float);
+    printf("{{\\"threads\\":%u,\\"cold_pool_slots\\":%u,\\"effective_working_set_bytes\\":%zu,"
+           "\\"a_nmse\\":%.12e,\\"b_nmse\\":%.12e,\\"a_max_abs\\":%.12e,\\"b_max_abs\\":%.12e,"
            "\\"a_max_rel\\":%.12e,\\"b_max_rel\\":%.12e,\\"max_ab_rel\\":%.12e,"
            "\\"a_nan\\":%d,\\"b_nan\\":%d,\\"max_ab_diff\\":%.12e,\\"a_samples_us\\":[",
-           n_threads, a_nmse, b_nmse, a_ma, b_ma, a_mr, b_mr, max_ab_rel, a_nan, b_nan, max_ab);
+           n_threads, pool_slots, effective_ws_bytes, a_nmse, b_nmse, a_ma, b_ma, a_mr, b_mr, max_ab_rel, a_nan, b_nan, max_ab);
     for (uint32_t i = 0u; i < rounds * 2u; ++i) {{
         if (i > 0u) printf(",");
         printf("%.6f", sa[i]);
@@ -1979,6 +2105,13 @@ def measure_cpu_stream_roof(
     if any((not math.isfinite(v) or v <= 0.0) for v in (read_peak, copy_peak, triad_peak, read_med, copy_med, triad_med)):
         raise RuntimeError("CPU STREAM probe produced non-finite or non-positive bandwidth")
 
+    roof_candidates = (
+        ("stream_read", read_peak),
+        ("stream_copy", copy_peak),
+        ("stream_triad", triad_peak),
+    )
+    empirical_roof_source, empirical_dram_roof = max(roof_candidates, key=lambda kv: kv[1])
+
     return {
         "ok": True,
         "threads": int(payload["threads"]),
@@ -1988,6 +2121,8 @@ def measure_cpu_stream_roof(
         "stream_read_gbps": round(read_peak, 4),
         "stream_copy_gbps": round(copy_peak, 4),
         "stream_triad_gbps": round(triad_peak, 4),
+        "empirical_dram_roof_gbps": round(empirical_dram_roof, 4),
+        "empirical_roof_source": empirical_roof_source,
         "read_median_gbps": round(read_med, 4),
         "copy_median_gbps": round(copy_med, 4),
         "triad_median_gbps": round(triad_med, 4),
@@ -2032,6 +2167,7 @@ def evaluate_abba_pair(
     rounds: int = 6,
     iters_per_sample: int = 10,
     threads: int = 0,
+    cold_pool_mib: int = 0,
     cc: Optional[str] = None,
     nmse_limit: float = DEFAULT_PARITY_NMSE_LIMIT,
     max_rel_limit: float = DEFAULT_PARITY_MAX_REL_LIMIT,
@@ -2049,6 +2185,15 @@ def evaluate_abba_pair(
     if rounds < 2 or iters_per_sample < 1:
         raise ValueError("rounds must be >= 2 (for ABBA/BAAB alternation) and iters_per_sample >= 1")
     eff_threads = resolve_thread_count(threads)
+    traffic = compute_cpu_matvec_traffic_bytes(a.quant_type, m, k)
+    pool_slots = compute_cold_pool_slots(int(traffic["weight_bytes"]), cold_pool_mib)
+    effective_ws_bytes = (
+        int(traffic["weight_bytes"]) * pool_slots
+        + int(traffic["activation_bytes"])
+        + int(traffic["output_bytes"])
+    )
+    effective_ws_mib = round(effective_ws_bytes / (1024.0 * 1024.0), 4)
+    cache_assisted = bool(effective_ws_bytes < COLD_DRAM_THRESHOLD_BYTES)
 
     compiler = cc if cc is not None else detect_compiler()
     harness_src = _emit_harness_source(a, b)
@@ -2103,6 +2248,10 @@ def evaluate_abba_pair(
                     rounds=rounds, iters_per_sample=iters_per_sample, baab_alternation=True,
                     error=f"compile failed ({src_file.name}): {c_res.stderr.strip()}",
                     threads=eff_threads,
+                    cold_pool_mib=cold_pool_mib,
+                    cold_pool_slots=pool_slots,
+                    effective_working_set_mib=effective_ws_mib,
+                    cache_assisted=cache_assisted,
                 )
             objs.append(str(obj))
 
@@ -2122,10 +2271,14 @@ def evaluate_abba_pair(
                 rounds=rounds, iters_per_sample=iters_per_sample, baab_alternation=True,
                 error=f"link failed: {l_res.stderr.strip()}",
                 threads=eff_threads,
+                cold_pool_mib=cold_pool_mib,
+                cold_pool_slots=pool_slots,
+                effective_working_set_mib=effective_ws_mib,
+                cache_assisted=cache_assisted,
             )
 
         r_res = subprocess.run(
-            [str(bin_path), str(m), str(k), str(rounds), str(iters_per_sample), str(eff_threads)],
+            [str(bin_path), str(m), str(k), str(rounds), str(iters_per_sample), str(eff_threads), str(pool_slots)],
             text=True,
             capture_output=True,
             timeout=120,
@@ -2141,6 +2294,10 @@ def evaluate_abba_pair(
                 rounds=rounds, iters_per_sample=iters_per_sample, baab_alternation=True,
                 error=f"runner failed (rc={r_res.returncode}): {r_res.stderr.strip()}",
                 threads=eff_threads,
+                cold_pool_mib=cold_pool_mib,
+                cold_pool_slots=pool_slots,
+                effective_working_set_mib=effective_ws_mib,
+                cache_assisted=cache_assisted,
             )
 
     payload = json.loads(r_res.stdout.strip())
@@ -2186,8 +2343,11 @@ def evaluate_abba_pair(
         ab_parity = (a_parity and b_parity and math.isfinite(max_ab_rel) and max_ab_rel <= max_rel_limit)
 
     flops = 2.0 * float(m) * float(k)
-    traffic = compute_cpu_matvec_traffic_bytes(a.quant_type, m, k)
     total_bytes = float(traffic["total_bytes"])
+    run_pool_slots = int(payload.get("cold_pool_slots", pool_slots))
+    run_ws_bytes = int(payload.get("effective_working_set_bytes", effective_ws_bytes))
+    run_ws_mib = round(run_ws_bytes / (1024.0 * 1024.0), 4)
+    run_cache_assisted = bool(run_ws_bytes < COLD_DRAM_THRESHOLD_BYTES)
     a_gflops = (flops / (a_med * 1e-6)) / 1e9 if a_med > 0.0 else 0.0
     b_gflops = (flops / (b_med * 1e-6)) / 1e9 if b_med > 0.0 else 0.0
     a_gbps = (total_bytes / (a_med * 1e-6)) / 1e9 if a_med > 0.0 else 0.0
@@ -2222,6 +2382,10 @@ def evaluate_abba_pair(
         iters_per_sample=iters_per_sample,
         baab_alternation=True,
         threads=run_threads,
+        cold_pool_mib=cold_pool_mib,
+        cold_pool_slots=run_pool_slots,
+        effective_working_set_mib=run_ws_mib,
+        cache_assisted=run_cache_assisted,
     )
 
 
@@ -2233,6 +2397,7 @@ def measure_aa_noise_floor(
     rounds: int = 6,
     iters_per_sample: int = 10,
     threads: int = 0,
+    cold_pool_mib: int = 0,
     cc: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run an A/A baseline-vs-baseline ABBA/BAAB calibration to bound timing noise."""
@@ -2244,6 +2409,7 @@ def measure_aa_noise_floor(
         rounds=rounds,
         iters_per_sample=iters_per_sample,
         threads=threads,
+        cold_pool_mib=cold_pool_mib,
         cc=cc,
     )
     if not aa.ok or not aa.ab_parity_ok:
@@ -2253,6 +2419,10 @@ def measure_aa_noise_floor(
         "quant_type": baseline.quant_type,
         "isa": baseline.isa,
         "threads": aa.threads,
+        "cold_pool_mib": aa.cold_pool_mib,
+        "cold_pool_slots": aa.cold_pool_slots,
+        "effective_working_set_mib": aa.effective_working_set_mib,
+        "cache_assisted": aa.cache_assisted,
         "baseline_id": baseline.genome_id(),
         "aa_speedup_pct": round(aa.speedup_pct, 4),
         "aa_ci95_low_pct": round(aa.ci95_low_pct, 4),
@@ -2349,6 +2519,7 @@ def search_baremetal_cpu_kernels(
     rounds: int = 6,
     iters_per_sample: int = 10,
     threads: int = 0,
+    cold_pool_mib: int = 0,
     seed: int = 42,
     cc: Optional[str] = None,
     measure_stream_roof: bool = True,
@@ -2364,6 +2535,15 @@ def search_baremetal_cpu_kernels(
     eff_threads = resolve_thread_count(threads)
     base = baseline_cpu_genome(quant_type, isa=isa)
     validate_isa_for_host(base.isa)
+    traffic = compute_cpu_matvec_traffic_bytes(quant_type, m, k)
+    pool_slots = compute_cold_pool_slots(int(traffic["weight_bytes"]), cold_pool_mib)
+    effective_ws_bytes = (
+        int(traffic["weight_bytes"]) * pool_slots
+        + int(traffic["activation_bytes"])
+        + int(traffic["output_bytes"])
+    )
+    effective_ws_mib = round(effective_ws_bytes / (1024.0 * 1024.0), 4)
+    cache_assisted = bool(effective_ws_bytes < COLD_DRAM_THRESHOLD_BYTES)
     aa_cal = measure_aa_noise_floor(
         base,
         m=m,
@@ -2371,13 +2551,14 @@ def search_baremetal_cpu_kernels(
         rounds=rounds,
         iters_per_sample=iters_per_sample,
         threads=eff_threads,
+        cold_pool_mib=cold_pool_mib,
         cc=cc,
     )
     noise_floor = float(aa_cal["noise_floor_pct"])
-    traffic = compute_cpu_matvec_traffic_bytes(quant_type, m, k)
 
     stream_roof: Optional[Dict[str, Any]] = None
     stream_read_gbps: Optional[float] = None
+    empirical_dram_roof_gbps: Optional[float] = None
     if measure_stream_roof:
         stream_roof = measure_cpu_stream_roof(
             threads=eff_threads,
@@ -2386,6 +2567,7 @@ def search_baremetal_cpu_kernels(
             cc=cc,
         )
         stream_read_gbps = float(stream_roof["stream_read_gbps"])
+        empirical_dram_roof_gbps = float(stream_roof["empirical_dram_roof_gbps"])
 
     rng = random.Random(seed)
     init_count = min(budget, max(2, budget // 3)) if budget >= 2 else 1
@@ -2433,6 +2615,7 @@ def search_baremetal_cpu_kernels(
             rounds=rounds,
             iters_per_sample=iters_per_sample,
             threads=eff_threads,
+            cold_pool_mib=cold_pool_mib,
             cc=cc,
         )
         admitted = (
@@ -2491,17 +2674,23 @@ def search_baremetal_cpu_kernels(
 
     baseline_gbps = float(aa_cal["baseline_gbps"])
     best_gbps = float(best_eval.b_gbps) if best_eval is not None else baseline_gbps
-    dram_resident_shape = bool(int(traffic["total_bytes"]) >= 16 * 1024 * 1024)
+    dram_resident_shape = bool(effective_ws_bytes >= COLD_DRAM_THRESHOLD_BYTES)
     pct_stream_roof: Optional[float] = (
-        round((best_gbps / stream_read_gbps) * 100.0, 2)
-        if (stream_read_gbps is not None and stream_read_gbps > 0.0)
+        round((best_gbps / empirical_dram_roof_gbps) * 100.0, 2)
+        if (empirical_dram_roof_gbps is not None and empirical_dram_roof_gbps > 0.0)
         else None
     )
+    calibration_status = classify_calibration_status(pct_stream_roof, effective_ws_bytes)
 
     return {
         "quant_type": quant_type,
         "isa": base.isa,
         "threads": eff_threads,
+        "cold_pool_mib": cold_pool_mib,
+        "cold_pool_slots": pool_slots,
+        "effective_working_set_bytes": effective_ws_bytes,
+        "effective_working_set_mib": effective_ws_mib,
+        "cache_assisted": cache_assisted,
         "shape": {"m": m, "k": k},
         "traffic_bytes": traffic,
         "dram_resident_shape": dram_resident_shape,
@@ -2512,11 +2701,23 @@ def search_baremetal_cpu_kernels(
         "best_gbps": round(best_gbps, 4),
         "stream_roof": stream_roof,
         "stream_read_gbps": round(stream_read_gbps, 4) if stream_read_gbps is not None else None,
+        "empirical_dram_roof_gbps": round(empirical_dram_roof_gbps, 4) if empirical_dram_roof_gbps is not None else None,
         "pct_stream_roof": pct_stream_roof,
+        "calibration_status": calibration_status,
         "roof_floor_pct": ROOF_FLOOR_PCT,
         "roof_goal_pct": ROOF_GOAL_PCT,
-        "meets_roof_floor": bool(dram_resident_shape and pct_stream_roof is not None and pct_stream_roof >= ROOF_FLOOR_PCT),
-        "meets_roof_goal": bool(dram_resident_shape and pct_stream_roof is not None and pct_stream_roof >= ROOF_GOAL_PCT),
+        "meets_roof_floor": bool(
+            dram_resident_shape
+            and calibration_status == "valid_dram_bound"
+            and pct_stream_roof is not None
+            and pct_stream_roof >= ROOF_FLOOR_PCT
+        ),
+        "meets_roof_goal": bool(
+            dram_resident_shape
+            and calibration_status == "valid_dram_bound"
+            and pct_stream_roof is not None
+            and pct_stream_roof >= ROOF_GOAL_PCT
+        ),
         "best_genome": best_genome.canonical_dict(),
         "best_genome_id": best_genome.genome_id(),
         "best_speedup_pct": round(best_speedup, 4),
@@ -2546,6 +2747,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--rounds", type=int, default=6)
     ap.add_argument("--iters", type=int, default=10)
     ap.add_argument("--threads", type=int, default=0, help="Worker threads (0 = auto online cores)")
+    ap.add_argument("--cold-pool-mib", type=int, default=0, help="Cold weight buffer rotation pool size in MiB (0 = single buffer)")
     ap.add_argument("--stream-size-mib", type=int, default=64, help="Per-array size in MiB for empirical STREAM roof probe")
     ap.add_argument("--stream-rounds", type=int, default=5, help="Measured rounds for empirical STREAM roof probe")
     ap.add_argument("--no-stream-roof", action="store_true", help="Skip empirical CPU STREAM roof probe")
@@ -2562,6 +2764,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rounds=args.rounds,
         iters_per_sample=args.iters,
         threads=args.threads,
+        cold_pool_mib=args.cold_pool_mib,
         seed=args.seed,
         measure_stream_roof=(not args.no_stream_roof),
         stream_size_mib=args.stream_size_mib,
@@ -2570,8 +2773,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.json_out is not None:
         args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     roof_str = (
-        f" stream_read={report['stream_read_gbps']:.2f}GB/s pct_roof={report['pct_stream_roof']:.1f}%"
-        if (report["stream_read_gbps"] is not None and report["pct_stream_roof"] is not None)
+        f" dram_roof={report['empirical_dram_roof_gbps']:.2f}GB/s pct_roof={report['pct_stream_roof']:.1f}%"
+        f" cal={report['calibration_status']}"
+        if (report["empirical_dram_roof_gbps"] is not None and report["pct_stream_roof"] is not None)
         else ""
     )
     print(

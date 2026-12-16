@@ -1450,10 +1450,11 @@ static ScopedGpuBuf create_buf(
     return out;
 }
 
-static void upload_device_buf(
+static void upload_device_buf_replicated(
     VkApi& vk, VkDevice dev, VkQueue q, VkCommandBuffer cmd, VkFence fence,
     const VkPhysicalDeviceMemoryProperties& mp, VramTracker& vt,
-    GpuBuf& dst_dev, const void* src_data, size_t bytes
+    GpuBuf& dst_dev, const void* src_data, size_t bytes,
+    size_t slots, VkDeviceSize slot_stride
 ) {
     ScopedGpuBuf stg = create_buf(vk, dev, mp, vt, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -1462,16 +1463,29 @@ static void upload_device_buf(
     std::memcpy(ptr, src_data, bytes);
     vk.vkUnmapMemory(dev, stg.data.mem);
 
+    std::vector<VkBufferCopy> copies;
+    copies.reserve(slots);
+    for (size_t s = 0; s < slots; ++s) {
+        copies.push_back(VkBufferCopy{0, VkDeviceSize(s) * slot_stride, bytes});
+    }
+
     VK_TRY(vk.vkResetFences(dev, 1, &fence));
     VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     VK_TRY(vk.vkBeginCommandBuffer(cmd, &cbi));
-    VkBufferCopy copy{0, 0, bytes};
-    vk.vkCmdCopyBuffer(cmd, stg.data.buf, dst_dev.buf, 1, &copy);
+    vk.vkCmdCopyBuffer(cmd, stg.data.buf, dst_dev.buf, uint32_t(copies.size()), copies.data());
     VK_TRY(vk.vkEndCommandBuffer(cmd));
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
     VK_TRY(vk.vkQueueSubmit(q, 1, &si, fence));
     VK_TRY(vk.vkWaitForFences(dev, 1, &fence, 1, ~0ULL));
     stg.reset();
+}
+
+static void upload_device_buf(
+    VkApi& vk, VkDevice dev, VkQueue q, VkCommandBuffer cmd, VkFence fence,
+    const VkPhysicalDeviceMemoryProperties& mp, VramTracker& vt,
+    GpuBuf& dst_dev, const void* src_data, size_t bytes
+) {
+    upload_device_buf_replicated(vk, dev, q, cmd, fence, mp, vt, dst_dev, src_data, bytes, 1, 0);
 }
 
 static void poison_device_buf(
@@ -1560,7 +1574,8 @@ static ScopedPipeline build_pipeline(
     VkApi& vk, VkDevice dev, const PipelineSpec& ps,
     uint32_t num_bindings, uint32_t pc_size,
     bool has_exec_stats, bool has_sg_ctrl, uint32_t sg_min, uint32_t sg_max,
-    const std::vector<GpuBuf*>& buffers, VkDescriptorSet* out_ds, VkDescriptorPool dpool
+    const std::vector<GpuBuf*>& buffers, std::vector<VkDescriptorSet>& out_ds, VkDescriptorPool dpool,
+    size_t pool_slots, VkDeviceSize aligned_a_bytes, VkDeviceSize logical_a_bytes
 ) {
     std::ifstream ifs(ps.spv_path, std::ios::binary | std::ios::ate);
     if (!ifs) throw std::runtime_error("Cannot open SPV: " + ps.spv_path);
@@ -1629,16 +1644,30 @@ static ScopedPipeline build_pipeline(
     VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, pipe_flags, ssci, bp.layout, nullptr, -1};
     VK_TRY(vk.vkCreateComputePipelines(dev, nullptr, 1, &cpci, nullptr, &bp.pipeline));
 
-    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool, 1, &bp.dsl};
-    VK_TRY(vk.vkAllocateDescriptorSets(dev, &dsai, out_ds));
+    out_ds.assign(pool_slots, nullptr);
+    std::vector<VkDescriptorSetLayout> dsls(pool_slots, bp.dsl);
+    VkDescriptorSetAllocateInfo dsai{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool, uint32_t(pool_slots), dsls.data()
+    };
+    VK_TRY(vk.vkAllocateDescriptorSets(dev, &dsai, out_ds.data()));
 
-    std::vector<VkDescriptorBufferInfo> dbi(num_bindings);
-    std::vector<VkWriteDescriptorSet> writes(num_bindings);
-    for (uint32_t i = 0; i < num_bindings; ++i) {
-        dbi[i] = {buffers[i]->buf, 0, buffers[i]->logical_size};
-        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, *out_ds, i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbi[i], nullptr};
+    std::vector<VkDescriptorBufferInfo> dbi(pool_slots * size_t(num_bindings));
+    std::vector<VkWriteDescriptorSet> writes(pool_slots * size_t(num_bindings));
+    for (size_t s = 0; s < pool_slots; ++s) {
+        for (uint32_t i = 0; i < num_bindings; ++i) {
+            const size_t idx = s * size_t(num_bindings) + size_t(i);
+            if (i == 0u) {
+                dbi[idx] = {buffers[0]->buf, VkDeviceSize(s) * aligned_a_bytes, logical_a_bytes};
+            } else {
+                dbi[idx] = {buffers[i]->buf, 0, buffers[i]->logical_size};
+            }
+            writes[idx] = {
+                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, out_ds[s], i, 0, 1,
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbi[idx], nullptr
+            };
+        }
     }
-    vk.vkUpdateDescriptorSets(dev, num_bindings, writes.data(), 0, nullptr);
+    vk.vkUpdateDescriptorSets(dev, uint32_t(writes.size()), writes.data(), 0, nullptr);
 
     if (has_exec_stats && vk.vkGetPipelineExecutablePropertiesKHR && vk.vkGetPipelineExecutableStatisticsKHR) {
         VkPipelineInfoKHR pinfo{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, nullptr, bp.pipeline};
@@ -1817,10 +1846,11 @@ static double time_parity_dispatch_us(
 static void record_persistent_batch_cmd(
     VkApi& vk, VkCommandBuffer cmd,
     VkQueryPool qp, bool use_gpu_ts,
-    const BuiltPipeline& bp, VkDescriptorSet ds,
+    const BuiltPipeline& bp, const std::vector<VkDescriptorSet>& ds_slots,
     const void* pc_data, uint32_t pc_size,
     uint32_t wg0, uint32_t wg1, uint32_t wg2,
-    int iters
+    int iters,
+    size_t slot_offset = 0
 ) {
     VkCommandBufferBeginInfo cbi{
         VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -1833,13 +1863,19 @@ static void record_persistent_batch_cmd(
         vk.vkCmdResetQueryPool(cmd, qp, 0, 2);
     }
     vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bp.pipeline);
-    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bp.layout, 0, 1, &ds, 0, nullptr);
     vk.vkCmdPushConstants(cmd, bp.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_size, pc_data);
+    if (ds_slots.size() == 1u) {
+        vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bp.layout, 0, 1, &ds_slots[0], 0, nullptr);
+    }
     if (use_gpu_ts) {
         vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 0);
     }
     // Match ggml-vulkan's unserialized back-to-back node dispatch model (single-dispatch parity already verified).
     for (int it = 0; it < iters; ++it) {
+        if (ds_slots.size() > 1u) {
+            VkDescriptorSet slot_ds = ds_slots[(slot_offset + size_t(it)) % ds_slots.size()];
+            vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bp.layout, 0, 1, &slot_ds, 0, nullptr);
+        }
         vk.vkCmdDispatch(cmd, wg0, wg1, wg2);
     }
     if (use_gpu_ts) {
@@ -2031,6 +2067,7 @@ int main(int argc, char** argv) {
     int iters = 10;
     int rounds = 6;
     double auto_min_leg_ms = 0.0;
+    int cold_pool_mib = 0;
     uint32_t seed = 42;
 
     PipelineSpec spec_a, spec_b;
@@ -2058,6 +2095,7 @@ int main(int argc, char** argv) {
             else if (a == "--iters") iters = parse_strict_int(need("--iters"), "--iters");
             else if (a == "--rounds") rounds = parse_strict_int(need("--rounds"), "--rounds");
             else if (a == "--auto-min-leg-ms") auto_min_leg_ms = parse_strict_double(need("--auto-min-leg-ms"), "--auto-min-leg-ms");
+            else if (a == "--cold-pool-mib") cold_pool_mib = parse_strict_int(need("--cold-pool-mib"), "--cold-pool-mib");
             else if (a == "--seed") seed = parse_strict_u32(need("--seed"), "--seed");
             else if (a == "--spv" || a == "--spv-a") spec_a.spv_path = need(a.c_str());
             else if (a == "--spec") spec_a.specs = parse_csv_u32(need("--spec"));
@@ -2089,6 +2127,10 @@ int main(int argc, char** argv) {
     }
     if (warmup < 0 || iters < 1 || rounds < 1 || !std::isfinite(auto_min_leg_ms) || auto_min_leg_ms < 0.0) {
         std::cerr << "{\"error\":\"Invalid warmup/iters/rounds/auto-min-leg-ms\"}\n";
+        return 2;
+    }
+    if (cold_pool_mib < 0 || cold_pool_mib > 16384) {
+        std::cerr << "{\"error\":\"Invalid --cold-pool-mib (expected 0..16384)\"}\n";
         return 2;
     }
     if (spec_a.spv_path.empty()) {
@@ -2312,17 +2354,44 @@ int main(int argc, char** argv) {
             : b_type_arg;
         generate_b_host(btype, N, int(padded_n), K, seed, b_host, b_f64);
 
-        size_t d_bytes = size_t(M) * size_t(N) * sizeof(float);
-        ScopedGpuBuf buf_a = create_buf(vk, dev, mp, vt, a_host.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        ScopedGpuBuf buf_b = create_buf(vk, dev, mp, vt, b_host.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        const size_t a_bytes = a_host.size();
+        const size_t b_bytes = b_host.size();
+        const size_t d_bytes = size_t(M) * size_t(N) * sizeof(float);
+        const VkDeviceSize ssbo_align = std::max<VkDeviceSize>(16ULL, pd_props.limits.minStorageBufferOffsetAlignment);
+        const VkDeviceSize aligned_a_bytes = ((VkDeviceSize(a_bytes) + ssbo_align - 1ULL) / ssbo_align) * ssbo_align;
+        size_t pool_slots = 1;
+        if (cold_pool_mib > 0) {
+            constexpr size_t kMaxColdPoolSlots = 2048;
+            const uint64_t target_cold_bytes = uint64_t(cold_pool_mib) * 1024ULL * 1024ULL;
+            const uint64_t wanted_u64 = (target_cold_bytes + uint64_t(a_bytes) - 1ULL) / uint64_t(a_bytes);
+            const size_t wanted_slots = (wanted_u64 > uint64_t(kMaxColdPoolSlots)) ? kMaxColdPoolSlots : size_t(wanted_u64);
+            const uint64_t staging_peak = uint64_t(std::max({a_bytes, b_bytes, d_bytes}));
+            const uint64_t overhead_bytes = 4ULL * 1024ULL * 1024ULL;
+            const uint64_t reserved_bytes = uint64_t(b_bytes) + uint64_t(d_bytes) + staging_peak + overhead_bytes;
+            size_t max_slots_vram = 1;
+            if (vt.max_bytes > reserved_bytes && aligned_a_bytes > 0) {
+                const uint64_t avail_for_a = vt.max_bytes - reserved_bytes;
+                const uint64_t fit = avail_for_a / uint64_t(aligned_a_bytes);
+                max_slots_vram = (fit > uint64_t(kMaxColdPoolSlots)) ? kMaxColdPoolSlots : std::max<size_t>(1, size_t(fit));
+            }
+            const size_t max_slots = std::min<size_t>(kMaxColdPoolSlots, max_slots_vram);
+            pool_slots = std::max<size_t>(1, std::min<size_t>(max_slots, wanted_slots));
+        }
+        const VkDeviceSize buf_a_total_bytes = (pool_slots > 1) ? (VkDeviceSize(pool_slots) * aligned_a_bytes) : VkDeviceSize(a_bytes);
+        const uint64_t cold_pool_allocated_bytes = uint64_t(a_bytes) * uint64_t(pool_slots);
+        constexpr uint64_t kColdDramThresholdBytes = 64ULL * 1024ULL * 1024ULL;
+
+        ScopedGpuBuf buf_a = create_buf(vk, dev, mp, vt, buf_a_total_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        ScopedGpuBuf buf_b = create_buf(vk, dev, mp, vt, b_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         ScopedGpuBuf buf_d = create_buf(vk, dev, mp, vt, d_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         ScopedGpuBuf buf_aux = create_buf(vk, dev, mp, vt, 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
-        upload_device_buf(vk, dev, q, cmd, fence, mp, vt, buf_a.data, a_host.data(), a_host.size());
-        upload_device_buf(vk, dev, q, cmd, fence, mp, vt, buf_b.data, b_host.data(), b_host.size());
+        upload_device_buf_replicated(vk, dev, q, cmd, fence, mp, vt, buf_a.data, a_host.data(), a_bytes, pool_slots, aligned_a_bytes);
+        upload_device_buf(vk, dev, q, cmd, fence, mp, vt, buf_b.data, b_host.data(), b_bytes);
 
-        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16};
-        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 4, 1, &dps};
+        const uint32_t max_desc_sets = uint32_t(2u * pool_slots + 4u);
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, max_desc_sets * 5u};
+        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, max_desc_sets, 1, &dps};
         auto dpool_guard = make_child_guard<VkDescriptorPool>(dev, vk.vkDestroyDescriptorPool);
         VK_TRY(vk.vkCreateDescriptorPool(dev, &dpci, nullptr, &dpool_guard.h));
         VkDescriptorPool dpool = dpool_guard.h;
@@ -2412,16 +2481,16 @@ int main(int argc, char** argv) {
             return std::array<uint32_t, 3>{w0, w1, w2};
         };
 
-        VkDescriptorSet ds_a = nullptr, ds_b = nullptr;
-        ScopedPipeline pipe_a = build_pipeline(vk, dev, spec_a, num_bindings, pc_size, has_exec_stats, has_sg_ctrl, sg_min, sg_max, bind_bufs, &ds_a, dpool);
+        std::vector<VkDescriptorSet> ds_a, ds_b;
+        ScopedPipeline pipe_a = build_pipeline(vk, dev, spec_a, num_bindings, pc_size, has_exec_stats, has_sg_ctrl, sg_min, sg_max, bind_bufs, ds_a, dpool, pool_slots, aligned_a_bytes, VkDeviceSize(a_bytes));
         auto wgs_a = calc_wgs(spec_a);
 
-        // Parity run A (poison destination buffer with NaN first to catch missing writes);
+        // Parity run A on slot 0 (poison destination buffer with NaN first to catch missing writes);
         // probe timestamp usability once up front so timed rounds never mix GPU and CPU clocks.
         poison_device_buf(vk, dev, q, cmd, fence, buf_d.data, d_bytes);
         if (use_gpu_ts) {
             try {
-                time_parity_dispatch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, true, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2]);
+                time_parity_dispatch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, true, ts_mask, pipe_a, ds_a[0], pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2]);
             } catch (const std::runtime_error& e) {
                 if (std::string(e.what()).find("GPU timestamp") != std::string::npos) {
                     use_gpu_ts = false;
@@ -2430,7 +2499,7 @@ int main(int argc, char** argv) {
                 }
             }
         } else {
-            time_parity_dispatch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, false, ts_mask, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2]);
+            time_parity_dispatch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, false, ts_mask, pipe_a, ds_a[0], pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2]);
         }
         std::vector<float> out_a(size_t(M) * N, 0.0f);
         download_device_buf(vk, dev, q, cmd, fence, mp, vt, buf_d.data, out_a.data(), d_bytes);
@@ -2472,13 +2541,25 @@ int main(int argc, char** argv) {
                 effective_iters = scaled;
                 record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters);
             }
+            size_t slot_cursor = 0;
             for (int w = 0; w < warmup; ++w) {
+                if (pool_slots > 1) {
+                    record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters, slot_cursor);
+                    slot_cursor = (slot_cursor + size_t(effective_iters)) % pool_slots;
+                }
                 run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
             }
             std::vector<double> samples;
             for (int r = 0; r < rounds; ++r) {
+                if (pool_slots > 1) {
+                    record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters, slot_cursor);
+                    slot_cursor = (slot_cursor + size_t(effective_iters)) % pool_slots;
+                }
                 samples.push_back(run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters));
             }
+            const size_t visited_slots = std::min<size_t>(pool_slots, size_t(rounds) * size_t(effective_iters));
+            const uint64_t cold_pool_bytes = uint64_t(a_bytes) * uint64_t(visited_slots);
+            const bool cache_assisted = (cold_pool_bytes < kColdDramThresholdBytes);
             double med = median_vec(samples);
             double gflops = (med > 0.0) ? (gflops_work / (med * 1e3)) : 0.0;
             std::cout << "{"
@@ -2489,6 +2570,12 @@ int main(int argc, char** argv) {
                       << ",\"timestamp_period\":" << pd_props.limits.timestampPeriod
                       << ",\"timing_source\":\"" << (use_gpu_ts ? "gpu_timestamp" : "host_wall_clock") << "\""
                       << ",\"vram_peak_mib\":" << (double(vt.peak_bytes) / 1048576.0)
+                      << ",\"cold_pool_mib\":" << cold_pool_mib
+                      << ",\"cold_pool_slots\":" << pool_slots
+                      << ",\"cold_pool_visited_slots\":" << visited_slots
+                      << ",\"cold_pool_allocated_bytes\":" << cold_pool_allocated_bytes
+                      << ",\"cold_pool_bytes\":" << cold_pool_bytes
+                      << ",\"cache_assisted\":" << (cache_assisted ? "true" : "false")
                       << ",\"parity_ok\":" << (par_a.ok ? "true" : "false")
                       << ",\"nmse\":" << par_a.nmse
                       << ",\"max_abs\":" << par_a.max_abs
@@ -2509,13 +2596,13 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < samples.size(); ++i) std::cout << (i ? "," : "") << samples[i];
             std::cout << "]}\n";
         } else {
-            ScopedPipeline pipe_b = build_pipeline(vk, dev, spec_b, num_bindings, pc_size, has_exec_stats, has_sg_ctrl, sg_min, sg_max, bind_bufs, &ds_b, dpool);
+            ScopedPipeline pipe_b = build_pipeline(vk, dev, spec_b, num_bindings, pc_size, has_exec_stats, has_sg_ctrl, sg_min, sg_max, bind_bufs, ds_b, dpool, pool_slots, aligned_a_bytes, VkDeviceSize(a_bytes));
             auto wgs_b = calc_wgs(spec_b);
 
             poison_device_buf(vk, dev, q, cmd, fence, buf_d.data, d_bytes);
             if (use_gpu_ts) {
                 try {
-                    time_parity_dispatch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, true, ts_mask, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2]);
+                    time_parity_dispatch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, true, ts_mask, pipe_b, ds_b[0], pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2]);
                 } catch (const std::runtime_error& e) {
                     if (std::string(e.what()).find("GPU timestamp") != std::string::npos) {
                         use_gpu_ts = false;
@@ -2524,7 +2611,7 @@ int main(int argc, char** argv) {
                     }
                 }
             } else {
-                time_parity_dispatch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, false, ts_mask, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2]);
+                time_parity_dispatch_us(vk, dev, q, cmd, fence, qp, pd_props.limits.timestampPeriod, false, ts_mask, pipe_b, ds_b[0], pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2]);
             }
             std::vector<float> out_b(size_t(M) * N, 0.0f);
             download_device_buf(vk, dev, q, cmd, fence, mp, vt, buf_d.data, out_b.data(), d_bytes);
@@ -2569,10 +2656,25 @@ int main(int argc, char** argv) {
                 record_persistent_batch_cmd(vk, cmd_b, qp, use_gpu_ts, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], effective_iters);
             }
 
-            // Warmup interleaved using persistent CBs
+            // Warmup interleaved using rotating cold slots when pool_slots > 1
+            size_t slot_cursor = 0;
+            auto run_leg_a = [&]() -> double {
+                if (pool_slots > 1) {
+                    record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters, slot_cursor);
+                    slot_cursor = (slot_cursor + size_t(effective_iters)) % pool_slots;
+                }
+                return run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+            };
+            auto run_leg_b = [&]() -> double {
+                if (pool_slots > 1) {
+                    record_persistent_batch_cmd(vk, cmd_b, qp, use_gpu_ts, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], effective_iters, slot_cursor);
+                    slot_cursor = (slot_cursor + size_t(effective_iters)) % pool_slots;
+                }
+                return run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+            };
             for (int w = 0; w < warmup; ++w) {
-                run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
-                run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                run_leg_a();
+                run_leg_b();
             }
 
             // Interleaved ABBA (even rounds) / BAAB (odd rounds)
@@ -2580,19 +2682,22 @@ int main(int argc, char** argv) {
             for (int r = 0; r < rounds; ++r) {
                 double ta1 = 0.0, tb1 = 0.0, tb2 = 0.0, ta2 = 0.0;
                 if ((r % 2) == 0) {
-                    ta1 = run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
-                    tb1 = run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
-                    tb2 = run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
-                    ta2 = run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                    ta1 = run_leg_a();
+                    tb1 = run_leg_b();
+                    tb2 = run_leg_b();
+                    ta2 = run_leg_a();
                 } else {
-                    tb1 = run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
-                    ta1 = run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
-                    ta2 = run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
-                    tb2 = run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                    tb1 = run_leg_b();
+                    ta1 = run_leg_a();
+                    ta2 = run_leg_a();
+                    tb2 = run_leg_b();
                 }
                 samples_a.push_back(0.5 * (ta1 + ta2));
                 samples_b.push_back(0.5 * (tb1 + tb2));
             }
+            const size_t visited_slots = std::min<size_t>(pool_slots, size_t(rounds) * 4u * size_t(effective_iters));
+            const uint64_t cold_pool_bytes = uint64_t(a_bytes) * uint64_t(visited_slots);
+            const bool cache_assisted = (cold_pool_bytes < kColdDramThresholdBytes);
             double med_a = median_vec(samples_a);
             double med_b = median_vec(samples_b);
             double speedup_pct = (med_a > 0.0 && med_b > 0.0) ? ((med_a - med_b) / med_b * 100.0) : 0.0;
@@ -2617,6 +2722,12 @@ int main(int argc, char** argv) {
                       << ",\"device_name\":\"" << json_escape(pd_props.deviceName) << "\""
                       << ",\"timing_source\":\"" << (use_gpu_ts ? "gpu_timestamp" : "host_wall_clock") << "\""
                       << ",\"vram_peak_mib\":" << (double(vt.peak_bytes) / 1048576.0)
+                      << ",\"cold_pool_mib\":" << cold_pool_mib
+                      << ",\"cold_pool_slots\":" << pool_slots
+                      << ",\"cold_pool_visited_slots\":" << visited_slots
+                      << ",\"cold_pool_allocated_bytes\":" << cold_pool_allocated_bytes
+                      << ",\"cold_pool_bytes\":" << cold_pool_bytes
+                      << ",\"cache_assisted\":" << (cache_assisted ? "true" : "false")
                       << ",\"ab_parity_ok\":" << (ab_parity_ok ? "true" : "false")
                       << ",\"max_ab_diff\":" << (std::isfinite(max_ab_diff) ? max_ab_diff : 1e30)
                       << ",\"speedup_pct\":" << speedup_pct

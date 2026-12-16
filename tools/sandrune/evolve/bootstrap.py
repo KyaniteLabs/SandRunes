@@ -1238,6 +1238,10 @@ def calibrate_probe_with_roof(probe: RawProbeData, roof: Mapping[str, Any]) -> R
     if obj.get("schema_version") != "sandrunes.silicon_roof.v1":
         raise ValueError(f"Expected schema_version='sandrunes.silicon_roof.v1', got {obj.get('schema_version')!r}")
     stream_bw = _strict_number_as_float(obj.get("stream_read_gbs"), "silicon_roof.stream_read_gbs")
+    if "empirical_dram_roof_gbps" in obj and obj["empirical_dram_roof_gbps"] is not None:
+        emp_bw = _strict_number_as_float(obj["empirical_dram_roof_gbps"], "silicon_roof.empirical_dram_roof_gbps")
+        if emp_bw > stream_bw:
+            stream_bw = emp_bw
     peak_gflops = _strict_number_as_float(obj.get("peak_fp32_gflops"), "silicon_roof.peak_fp32_gflops")
     if stream_bw <= 0.0 or peak_gflops <= 0.0:
         raise ValueError(f"Empirical roof measurements must be > 0, got bw={stream_bw}, gflops={peak_gflops}")

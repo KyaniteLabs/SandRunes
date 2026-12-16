@@ -1490,6 +1490,31 @@ class TestFlywheelController(unittest.TestCase):
                 _, defs_no_v8, _, _ = glsl_emitter.emit_glsl_source(replace(g_q, use_hoist=0), prof)
                 self.assertNotIn("F16_VEC8=1", defs_no_v8)
 
+    def test_flywheel_cold_pool_vram_cap_none_and_float(self) -> None:
+        sealed, _ = _turing_sealed()
+        for max_vram, expected_cold_bytes in (
+            (None, 128 * 1024 * 1024),
+            (64.0, 56 * 1024 * 1024),
+            (4.0, 9458176),
+        ):
+            cfg = flywheel.FlywheelConfig(
+                op="mul_mat_vecq",
+                quant_type="q4_K",
+                m=4096,
+                n=1,
+                k=4096,
+                baseline_us=10.0,
+                measured_stream_bw_gbs=200.0,
+                cold_pool_mib=128,
+                max_vram_mib=max_vram,
+                max_generations=1,
+            )
+            res = flywheel.run_flywheel_loop(cfg, sealed_profile=sealed)
+            self.assertEqual(res.stopped_reason, "roof_calibration_anomaly_over_100")
+            self.assertEqual(res.diagnosis.cold_pool_bytes, expected_cold_bytes)
+            if expected_cold_bytes is not None:
+                self.assertIs(type(res.diagnosis.cold_pool_bytes), int)
+
 
 if __name__ == "__main__":
     unittest.main()

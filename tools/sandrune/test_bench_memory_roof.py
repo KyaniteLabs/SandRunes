@@ -326,7 +326,26 @@ def test_physics_saturation_calibration() -> None:
     check(bmr.compute_physics_saturation(99.00, 100.0)["roof_verdict"] == "floor_met", "99.00% must meet floor")
     check(bmr.compute_physics_saturation(99.89, 100.0)["roof_verdict"] == "floor_met", "99.89% is floor_met")
     check(bmr.compute_physics_saturation(99.90, 100.0)["roof_verdict"] == "goal_met", "99.90% must meet goal")
-    check(bmr.compute_physics_saturation(100.50, 100.0)["roof_verdict"] == "goal_met", "100.50% within goal tolerance")
+    check(
+        bmr.compute_physics_saturation(100.50, 100.0, cold_pool_bytes=128 * 1024 * 1024)["roof_verdict"] == "goal_met",
+        "100.50% with >=64 MiB cold pool within goal tolerance",
+    )
+    check(
+        bmr.compute_physics_saturation(100.30, 100.0)["calibration_status"] == "cache_assisted_over_100",
+        "100.30% without cold_pool_bytes must classify as cache_assisted_over_100",
+    )
+    check(
+        bmr.compute_physics_saturation(100.30, 100.0)["roof_verdict"] == "anomaly_over_100",
+        "100.30% without cold_pool_bytes must not certify as goal_met",
+    )
+    check(
+        bmr.classify_calibration_status(None) == "uncalibrated",
+        "classify_calibration_status(None) must return uncalibrated",
+    )
+    check(
+        bmr.compute_physics_saturation(100.51, 100.0, cold_pool_bytes=128 * 1024 * 1024)["roof_verdict"] == "anomaly_over_100",
+        "100.51% cold anomaly",
+    )
     check(bmr.compute_physics_saturation(100.51, 100.0)["roof_verdict"] == "anomaly_over_100", "100.51% anomaly")
 
     # LCB certification: 99.01% point with 98.95% LCB -> unresolved; 99.0% LCB -> floor_met; 99.9% LCB -> goal_met
@@ -349,6 +368,36 @@ def test_physics_saturation_calibration() -> None:
     over = bmr.compute_physics_saturation(34.0, 32.0)
     check(over["saturation_band"] == "anomaly_over_100", "106.25% anomaly_over_100 band")
     check(over["exceeds_empirical_roof"] is True, "34 > 32 exceeds_empirical_roof")
+
+    # Physical calibration_status + pct_empirical_roof / pct_spec_bw reporting
+    cal_cold_ok = bmr.compute_physics_saturation(160.0, 165.0, 204.8, cold_pool_bytes=128 * 1024 * 1024)
+    check_close(cal_cold_ok["pct_empirical_roof"], 100.0 * 160.0 / 165.0, 1e-6, "pct_empirical_roof")
+    check_close(cal_cold_ok["pct_spec_bw"], 100.0 * 160.0 / 204.8, 1e-6, "pct_spec_bw")
+    check(cal_cold_ok["calibration_status"] == "valid_dram_bound", "cold <= 100% must be valid_dram_bound")
+    cal_cold_under = bmr.compute_physics_saturation(168.0, 165.0, 204.8, cold_pool_bytes=128 * 1024 * 1024)
+    check(cal_cold_under["calibration_status"] == "roof_under_calibrated", "cold > 100.5% must be roof_under_calibrated")
+    cal_cache_over = bmr.compute_physics_saturation(170.0, 165.0, 204.8, cold_pool_bytes=16 * 1024 * 1024)
+    check(cal_cache_over["calibration_status"] == "cache_assisted_over_100", "small pool > 100% must be cache_assisted_over_100")
+    cal_cache_ok = bmr.compute_physics_saturation(150.0, 165.0, 204.8, cold_pool_bytes=16 * 1024 * 1024)
+    check(cal_cache_ok["calibration_status"] == "valid_dram_bound", "small pool <= 100% must be valid_dram_bound")
+
+    # empirical_dram_roof_gbps == max(stream_read_gbs, stream_read_unroll4_gbps, stream_copy_gbs)
+    rec_u4 = make_valid_receipt()
+    rec_u4["stream_read_unroll4"] = {
+        "bytes": 67108864,
+        "median_us": 1800.0,
+        "iqr_us": 12.0,
+        "p95_us": 1840.0,
+        "gbs": 37.2827,
+    }
+    rec_u4["stream_read_unroll4_gbps"] = 37.2827
+    rec_u4["empirical_dram_roof_gbps"] = 37.2827
+    bmr.validate_silicon_roof_receipt(rec_u4)
+    check_close(bmr.get_empirical_dram_roof_gbps(rec_u4), 37.2827, 1e-6, "empirical roof picks unroll4")
+
+    rec_bad_roof = copy.deepcopy(rec_u4)
+    rec_bad_roof["empirical_dram_roof_gbps"] = 32.0
+    expect_raises(lambda: bmr.validate_silicon_roof_receipt(rec_bad_roof), "empirical_dram_roof_gbps < unroll4")
 
     no_spec = bmr.compute_physics_saturation(20.0, 32.0)
     check(no_spec["spec_gbs"] is None and no_spec["pct_of_spec_bw"] is None, "None spec preserves null fields")
@@ -705,7 +754,7 @@ def test_stream_read_checksum_all_wg_coverage() -> None:
                         for k in range(4):
                             a[k] ^= words[b + k]
                     h = a[0] ^ a[1] ^ a[2] ^ a[3]
-                else:
+                elif mode == 2:
                     cnt2 = count * 2
                     n_chunks = cnt2 // 512
                     cpw = (n_chunks + num_wgs - 1) // num_wgs
@@ -724,6 +773,24 @@ def test_stream_read_checksum_all_wg_coverage() -> None:
                         a0 ^= words[b]
                         a1 ^= words[b + 1]
                     h = a0 ^ a1
+                else:
+                    stride = num_wgs * 256
+                    step4 = stride * 4
+                    limit4 = (count - stride * 3) if (count > stride * 3) else 0
+                    a = [0, 0, 0, 0]
+                    idx = gid
+                    while idx < limit4:
+                        for off in (0, stride, stride * 2, stride * 3):
+                            b = (idx + off) * 4
+                            for k in range(4):
+                                a[k] ^= words[b + k]
+                        idx += step4
+                    while idx < count:
+                        b = idx * 4
+                        for k in range(4):
+                            a[k] ^= words[b + k]
+                        idx += stride
+                    h = a[0] ^ a[1] ^ a[2] ^ a[3]
                 sh_xor[lid] = mix32(h ^ u32(gid * 2654435761))
             s = 0
             for i in range(32):
@@ -756,7 +823,7 @@ def test_stream_read_checksum_all_wg_coverage() -> None:
     # 8 workgroups x 1024 uvec4s/WG = 8192 uvec4s = 32768 uint words (all with 0x3F000000 upper bits)
     num_wgs = 8
     base_words = make_fill_words(num_wgs * 1024 * 4)
-    for mode in (0, 1, 2):
+    for mode in (0, 1, 2, 3):
         base_ck = run_stream_read_checksum(base_words, num_wgs, mode)
         check(base_ck != 0, f"mode {mode} produced zero checksum")
         # Mutate a single word inside non-zero workgroups (WG 1, WG 3, WG 7, non-zero lanes)

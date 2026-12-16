@@ -506,6 +506,7 @@ def _cmd_baremetal_cpu(args: argparse.Namespace) -> int:
         rounds=args.rounds,
         iters_per_sample=args.iters,
         threads=args.threads,
+        cold_pool_mib=args.cold_pool_mib,
         seed=args.seed,
         measure_stream_roof=(not args.no_stream_roof),
         stream_size_mib=args.stream_size_mib,
@@ -519,8 +520,9 @@ def _cmd_baremetal_cpu(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2, allow_nan=False))
     else:
         roof_str = (
-            f" stream_read={report['stream_read_gbps']:.2f}GB/s pct_roof={report['pct_stream_roof']:.1f}%"
-            if (report["stream_read_gbps"] is not None and report["pct_stream_roof"] is not None)
+            f" dram_roof={report['empirical_dram_roof_gbps']:.2f}GB/s pct_roof={report['pct_stream_roof']:.1f}%"
+            f" cal={report['calibration_status']}"
+            if (report.get("empirical_dram_roof_gbps") is not None and report.get("pct_stream_roof") is not None)
             else ""
         )
         print(
@@ -627,6 +629,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_bm.add_argument("--rounds", type=int, default=6)
     sp_bm.add_argument("--iters", type=int, default=10)
     sp_bm.add_argument("--threads", type=int, default=0, help="Worker threads (0 = auto online cores)")
+    sp_bm.add_argument("--cold-pool-mib", type=int, default=0, help="Cold weight buffer rotation pool size in MiB (0 = single buffer)")
     sp_bm.add_argument("--stream-size-mib", type=int, default=64, help="Per-array MiB for empirical STREAM roof probe")
     sp_bm.add_argument("--stream-rounds", type=int, default=5, help="Measured rounds for empirical STREAM roof probe")
     sp_bm.add_argument("--no-stream-roof", action="store_true", help="Skip empirical STREAM roof probe")
