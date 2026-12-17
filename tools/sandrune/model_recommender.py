@@ -206,12 +206,213 @@ QUANT_TAG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 
 @dataclass(frozen=True)
+class SamplingSpec:
+    mode: str  # "thinking", "coding", "instruct", "default"
+    temp: float
+    top_p: float
+    top_k: int
+    min_p: float
+    presence_penalty: float
+    repeat_penalty: float
+    source: str
+    notes: str = ""
+    reasoning: str | None = None  # "on", "off", or None (family default)
+
+    def to_cli_flags(self) -> list[str]:
+        """Exact llama-cli / llama-server flags enforcing official manufacturer sampling."""
+        flags = [
+            "--temp", f"{self.temp:g}",
+            "--top-p", f"{self.top_p:g}",
+            "--top-k", str(self.top_k),
+            "--min-p", f"{self.min_p:g}",
+            "--presence-penalty", f"{self.presence_penalty:g}",
+            "--repeat-penalty", f"{self.repeat_penalty:g}",
+        ]
+        if self.reasoning in ("on", "off", "auto"):
+            flags.extend(["--reasoning", self.reasoning])
+        return flags
+
+
+# Official manufacturer-recommended sampling presets (verified against HF model cards
+# and generation_config.json). Explicit --min-p 0 overrides llama.cpp's 0.05 default.
+FAMILY_SAMPLING_PROFILES: dict[str, dict[str, SamplingSpec]] = {
+    "Qwen4": {
+        "thinking": SamplingSpec(
+            mode="thinking", temp=1.0, top_p=0.95, top_k=20, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.0,
+            source="unsloth/Qwen4-35B-A3B-GGUF README (Qwen official)",
+            notes="Official Thinking mode; raise presence_penalty (0..2) only if loops occur",
+            reasoning="on",
+        ),
+        "instruct": SamplingSpec(
+            mode="instruct", temp=0.7, top_p=0.80, top_k=20, min_p=0.0,
+            presence_penalty=1.5, repeat_penalty=1.0,
+            source="unsloth/Qwen4-35B-A3B-GGUF README (Qwen official)",
+            notes="Official Non-thinking mode; disables reasoning via --reasoning off",
+            reasoning="off",
+        ),
+    },
+    "Qwen3.5": {
+        "thinking": SamplingSpec(
+            mode="thinking", temp=1.0, top_p=0.95, top_k=20, min_p=0.0,
+            presence_penalty=1.5, repeat_penalty=1.0,
+            source="unsloth/Qwen3.5-*-GGUF README (Qwen official)",
+            notes="Official Thinking mode for general tasks",
+            reasoning="on",
+        ),
+        "coding": SamplingSpec(
+            mode="coding", temp=0.6, top_p=0.95, top_k=20, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.0,
+            source="unsloth/Qwen3.5-*-GGUF README (Qwen official)",
+            notes="Official Thinking mode for precise coding tasks",
+            reasoning="on",
+        ),
+        "instruct": SamplingSpec(
+            mode="instruct", temp=0.7, top_p=0.80, top_k=20, min_p=0.0,
+            presence_penalty=1.5, repeat_penalty=1.0,
+            source="unsloth/Qwen3.5-*-GGUF README (Qwen official)",
+            notes="Official Non-thinking / Instruct mode; disables reasoning via --reasoning off",
+            reasoning="off",
+        ),
+    },
+    "Gemma4": {
+        "default": SamplingSpec(
+            mode="default", temp=1.0, top_p=0.95, top_k=64, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.0,
+            source="unsloth/gemma-4-*-it-GGUF README (Google official)",
+            notes="Standardized Google Gemma 4 sampling across all tasks",
+            reasoning=None,
+        ),
+    },
+    "MiniCPM5": {
+        "thinking": SamplingSpec(
+            mode="thinking", temp=1.0, top_p=0.95, top_k=0, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.0,
+            source="openbmb/MiniCPM5-15B-A2.5B-GGUF README (OpenBMB official)",
+            notes="Official Thinking mode; --min-p 0 required to override llama.cpp 0.05 default",
+            reasoning="on",
+        ),
+        "instruct": SamplingSpec(
+            mode="instruct", temp=0.7, top_p=0.80, top_k=20, min_p=0.0,
+            presence_penalty=1.5, repeat_penalty=1.0,
+            source="openbmb/MiniCPM5-15B-A2.5B-GGUF README (OpenBMB official)",
+            notes="Official Non-thinking mode; disables reasoning via --reasoning off",
+            reasoning="off",
+        ),
+    },
+    "Bonsai": {
+        "default": SamplingSpec(
+            mode="default", temp=0.7, top_p=0.95, top_k=20, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.0,
+            source="prism-ml/Bonsai-27B-gguf README (PrismML official)",
+            notes="Official PrismML Bonsai-27B Q1_0 sampling",
+            reasoning=None,
+        ),
+    },
+    "LFM3": {
+        "default": SamplingSpec(
+            mode="default", temp=0.1, top_p=1.0, top_k=50, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.1,
+            source="LiquidAI/LFM3-1.7B generation_config.json & README (LiquidAI official)",
+            notes="Official LiquidAI general sampling",
+            reasoning=None,
+        ),
+        "thinking": SamplingSpec(
+            mode="thinking", temp=1.0, top_p=0.95, top_k=20, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.0,
+            source="LiquidAI/LFM3-1.7B-GGUF README (LiquidAI official)",
+            notes="Official LiquidAI math & science reasoning sampling",
+            reasoning="on",
+        ),
+    },
+}
+
+VALID_SAMPLING_MODES = frozenset({"auto", "off", "thinking", "coding", "instruct", "default"})
+
+
+def _normalize_family_token(raw: str) -> str:
+    return re.sub(r"[-_.\s]+", "", (raw or "").strip().lower())
+
+
+def detect_sampling_family(family_or_name: str) -> str | None:
+    """Detect canonical model family from a family label, GGUF filename, or architecture."""
+    raw = (family_or_name or "").strip()
+    if not raw:
+        return None
+    if raw in FAMILY_SAMPLING_PROFILES:
+        return raw
+    norm = _normalize_family_token(raw)
+    if "bonsai" in norm:
+        return "Bonsai"
+    if "qwen4" in norm:
+        return "Qwen4"
+    if "qwen35" in norm or "qwopus35" in norm:
+        return "Qwen3.5"
+    if "gemma4" in norm:
+        return "Gemma4"
+    if "minicpm5" in norm:
+        return "MiniCPM5"
+    if "lfm3" in norm:
+        return "LFM3"
+    return None
+
+
+def lookup_sampling_profile(
+    family_or_name: str,
+    *,
+    task: str = "general",
+    mode: str = "auto",
+    strict_mode: bool = False,
+) -> SamplingSpec | None:
+    """Resolve official manufacturer SamplingSpec for a model family or GGUF filename."""
+    mode_norm = (mode or "auto").strip().lower()
+    if mode_norm == "off":
+        return None
+    if mode_norm not in VALID_SAMPLING_MODES:
+        raise ValueError(
+            f"Unsupported sampling mode {mode!r}; expected one of {sorted(VALID_SAMPLING_MODES)}"
+        )
+    family = detect_sampling_family(family_or_name)
+    if family is None:
+        return None
+    presets = FAMILY_SAMPLING_PROFILES[family]
+    if mode_norm != "auto":
+        if mode_norm in presets:
+            return presets[mode_norm]
+        if strict_mode:
+            raise ValueError(
+                f"Sampling mode {mode_norm!r} is not defined for {family} "
+                f"(supported: {', '.join(presets.keys())})"
+            )
+        if mode_norm in ("instruct", "thinking"):
+            return presets.get("default") or next(iter(presets.values()))
+        return presets.get("default") or presets.get("thinking") or next(iter(presets.values()))
+    # Auto mode: pick task-matched official preset.
+    if task == "coding" and "coding" in presets:
+        return presets["coding"]
+    if task == "reasoning" and "thinking" in presets:
+        return presets["thinking"]
+    if "default" in presets:
+        return presets["default"]
+    return presets.get("thinking") or next(iter(presets.values()))
+
+
+def sampling_spec_to_dict(spec: SamplingSpec | None) -> dict[str, Any] | None:
+    if spec is None:
+        return None
+    d = asdict(spec)
+    d["flags"] = spec.to_cli_flags()
+    return d
+
+
+@dataclass(frozen=True)
 class QuantVariant:
     quant: str
     size_gib: float
     active_gb: float
     quality_mult: float
     note: str = ""
+    hf_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -234,7 +435,7 @@ class CatalogModel:
     quants: tuple[QuantVariant, ...]
 
 
-# Curated latest 2026 open-weights catalog (aligned with SandRunes modern model policy).
+# Curated latest mid-December 2026 open-weights catalog (aligned with SandRunes modern model policy).
 MODEL_CATALOG: tuple[CatalogModel, ...] = (
     CatalogModel(
         id="qwen4-35b-a3b",
@@ -250,7 +451,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         head_dim=256,
         tasks=("general", "coding", "reasoning"),
         base_quality=96.0,
-        hf_hint="Qwen/Qwen4-35B-A3B-GGUF",
+        hf_hint="unsloth/Qwen4-35B-A3B-GGUF",
         summary="Frontier sparse MoE (35B total, 3B active): elite coding/reasoning at small-model speed",
         quants=(
             QuantVariant("Q8_0", 36.8, 3.45, 1.00, "near-lossless 8-bit"),
@@ -258,12 +459,20 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
             QuantVariant("Q4_K_M", 20.8, 2.25, 0.96, "balanced 4-bit"),
             QuantVariant("IQ4_XS", 18.8, 2.05, 0.95, "compact 4-bit imatrix"),
             QuantVariant("IQ3_XXS", 15.2, 1.75, 0.90, "tight-memory 3-bit"),
+            QuantVariant(
+                "IQ2_XXS",
+                10.27,
+                1.30,
+                0.80,
+                "16 GiB 192E pruned 2-bit (2 shards)",
+                hf_hint="Jakevin/Qwen4-35B-A3B-12GB-IQ2XXS-192E-GGUF",
+            ),
         ),
     ),
     CatalogModel(
-        id="qwen38-27b",
-        name="Qwen3.8-27B",
-        family="Qwen3.8",
+        id="qwen35-27b",
+        name="Qwen3.5-27B",
+        family="Qwen3.5",
         release_year=2026,
         arch="dense",
         total_params_b=27.0,
@@ -271,10 +480,10 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         n_layers=64,
         full_attn_frac=0.25,
         n_kv_heads=4,
-        head_dim=128,
+        head_dim=256,
         tasks=("general", "coding", "reasoning"),
         base_quality=95.0,
-        hf_hint="Qwen/Qwen3.8-27B-GGUF",
+        hf_hint="unsloth/Qwen3.5-27B-GGUF",
         summary="Flagship 27B dense model for high-bandwidth GPUs (>= 340 GB/s)",
         quants=(
             QuantVariant("Q8_0", 28.5, 28.5, 1.00, "near-lossless 8-bit"),
@@ -297,7 +506,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         head_dim=256,
         tasks=("general", "reasoning", "vision"),
         base_quality=94.0,
-        hf_hint="google/gemma-4-31b-it-GGUF",
+        hf_hint="unsloth/gemma-4-31B-it-GGUF",
         summary="Flagship multimodal Gemma 4 dense 31B for high-bandwidth workstations",
         quants=(
             QuantVariant("Q8_0", 32.5, 32.5, 1.00, "near-lossless 8-bit"),
@@ -320,13 +529,14 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         head_dim=256,
         tasks=("general", "reasoning", "vision"),
         base_quality=91.5,
-        hf_hint="google/gemma-4-26b-a4b-it-GGUF",
+        hf_hint="unsloth/gemma-4-26B-A4B-it-GGUF",
         summary="Fast multimodal Gemma 4 MoE (26B total, 4B active): ideal for 16-24 GiB machines",
         quants=(
-            QuantVariant("Q8_0", 27.5, 4.50, 1.00, "near-lossless 8-bit"),
-            QuantVariant("Q4_K_M", 15.8, 2.85, 0.96, "balanced 4-bit"),
-            QuantVariant("IQ4_XS", 14.2, 2.60, 0.95, "compact 4-bit imatrix"),
-            QuantVariant("IQ3_XXS", 11.4, 2.20, 0.90, "tight-memory 3-bit"),
+            QuantVariant("Q8_0", 25.02, 4.50, 1.00, "near-lossless 8-bit"),
+            QuantVariant("Q4_K_M", 15.78, 2.85, 0.96, "balanced 4-bit"),
+            QuantVariant("IQ4_XS", 12.66, 2.60, 0.95, "compact 4-bit imatrix"),
+            QuantVariant("IQ3_S", 10.51, 2.15, 0.90, "tight-memory 3-bit dynamic"),
+            QuantVariant("IQ2_XXS", 9.24, 1.85, 0.81, "ultra-compact 2-bit dynamic"),
         ),
     ),
     CatalogModel(
@@ -366,10 +576,10 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         head_dim=128,
         tasks=("general", "coding", "reasoning"),
         base_quality=85.5,
-        hf_hint="prism-ml/Bonsai-27B-Q1_0-GGUF",
-        summary="Native 1-bit Q1_0 27B accelerated by SandRunes zero-pcw bit-plane popcount (~4.5 GiB)",
+        hf_hint="prism-ml/Bonsai-27B-gguf",
+        summary="Native 1-bit Q1_0 27B accelerated by SandRunes zero-pcw bit-plane popcount (3.54 GiB)",
         quants=(
-            QuantVariant("Q1_0", 4.45, 4.45, 0.96, "native 1-bit popcount (SB8)"),
+            QuantVariant("Q1_0", 3.54, 3.54, 0.96, "native 1-bit popcount (SB8)"),
         ),
     ),
     CatalogModel(
@@ -386,12 +596,12 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         head_dim=256,
         tasks=("general", "coding", "reasoning"),
         base_quality=84.5,
-        hf_hint="Qwen/Qwen3.5-9B-GGUF",
+        hf_hint="unsloth/Qwen3.5-9B-GGUF",
         summary="Strong 9B dense all-rounder with hybrid GDN attention and tiny KV footprint",
         quants=(
             QuantVariant("Q8_0", 9.6, 9.6, 1.00, "near-lossless 8-bit"),
-            QuantVariant("Q4_K_M", 5.7, 5.7, 0.96, "balanced 4-bit"),
-            QuantVariant("IQ4_XS", 5.1, 5.1, 0.95, "compact 4-bit"),
+            QuantVariant("Q4_K_M", 5.29, 5.29, 0.96, "balanced 4-bit"),
+            QuantVariant("IQ4_XS", 4.81, 4.81, 0.95, "compact 4-bit"),
         ),
     ),
     CatalogModel(
@@ -408,12 +618,12 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         head_dim=256,
         tasks=("general", "vision", "edge"),
         base_quality=79.5,
-        hf_hint="google/gemma-4-e4b-it-GGUF",
+        hf_hint="unsloth/gemma-4-E4B-it-GGUF",
         summary="Compact multimodal Gemma 4 E4B: crisp vision + text for 6-8 GiB GPUs & laptops",
         quants=(
             QuantVariant("Q8_0", 5.2, 5.2, 1.00, "near-lossless 8-bit"),
-            QuantVariant("Q4_K_M", 3.2, 3.2, 0.96, "balanced 4-bit"),
-            QuantVariant("IQ4_XS", 2.9, 2.9, 0.95, "compact 4-bit"),
+            QuantVariant("Q4_K_M", 4.64, 4.64, 0.96, "balanced 4-bit"),
+            QuantVariant("IQ4_XS", 4.39, 4.39, 0.95, "compact 4-bit"),
         ),
     ),
     CatalogModel(
@@ -430,12 +640,12 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         head_dim=256,
         tasks=("general", "coding", "edge"),
         base_quality=78.5,
-        hf_hint="Qwen/Qwen3.5-4B-GGUF",
+        hf_hint="unsloth/Qwen3.5-4B-GGUF",
         summary="Fast 4B dense coder & assistant for 6-8 GiB GPUs, ultrabooks, and edge nodes",
         quants=(
             QuantVariant("Q8_0", 4.3, 4.3, 1.00, "near-lossless 8-bit"),
-            QuantVariant("Q4_K_M", 2.7, 2.7, 0.96, "balanced 4-bit"),
-            QuantVariant("IQ4_XS", 2.4, 2.4, 0.95, "compact 4-bit"),
+            QuantVariant("Q4_K_M", 2.55, 2.55, 0.96, "balanced 4-bit"),
+            QuantVariant("IQ4_XS", 2.31, 2.31, 0.95, "compact 4-bit"),
         ),
     ),
     CatalogModel(
@@ -452,7 +662,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         head_dim=256,
         tasks=("general", "vision", "edge"),
         base_quality=72.5,
-        hf_hint="google/gemma-4-e2b-it-GGUF",
+        hf_hint="unsloth/gemma-4-E2B-it-GGUF",
         summary="Ultra-portable multimodal Gemma 4 E2B for 4 GiB devices and CPU laptops",
         quants=(
             QuantVariant("Q8_0", 2.7, 2.7, 1.00, "near-lossless 8-bit"),
@@ -473,7 +683,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         head_dim=256,
         tasks=("general", "coding", "edge"),
         base_quality=70.5,
-        hf_hint="Qwen/Qwen3.5-2B-GGUF",
+        hf_hint="unsloth/Qwen3.5-2B-GGUF",
         summary="Snappy 2B model with minimal KV footprint for low-RAM and CPU-only hosts",
         quants=(
             QuantVariant("Q8_0", 2.15, 2.15, 1.00, "near-lossless 8-bit"),
@@ -515,7 +725,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         head_dim=256,
         tasks=("general", "edge"),
         base_quality=58.0,
-        hf_hint="Qwen/Qwen3.5-0.8B-GGUF",
+        hf_hint="unsloth/Qwen3.5-0.8B-GGUF",
         summary="Featherweight sub-1B model that runs smoothly on virtually any hardware",
         quants=(
             QuantVariant("Q8_0", 0.90, 0.90, 1.00, "near-lossless 8-bit"),
@@ -574,6 +784,7 @@ class Recommendation:
     summary: str
     flags: list[str]
     notes: str
+    sampling: dict[str, Any] | None = None
 
 
 def sanitize_display_text(text: Any) -> str:
@@ -1017,6 +1228,7 @@ def recommend_models(
                 if hw.live_constrained:
                     note_parts.append(f"live-free capped at {hw.safe_budget_gib:.1f} GiB")
 
+                spec = lookup_sampling_profile(model.family, task=task_norm)
                 rec = Recommendation(
                     rank=0,
                     model_id=model.id,
@@ -1037,10 +1249,11 @@ def recommend_models(
                     fit=final_fit,
                     meets_speed_floor=meets,
                     tasks=list(model.tasks),
-                    hf_hint=model.hf_hint,
+                    hf_hint=qv.hf_hint or model.hf_hint,
                     summary=model.summary,
                     flags=_build_flags(hw, chosen_kv, ctx, fit_tag),
                     notes=", ".join(note_parts),
+                    sampling=sampling_spec_to_dict(spec),
                 )
                 if meets:
                     all_fast_variants.append(rec)
@@ -1192,6 +1405,7 @@ def rank_local_models(
 
         cap_proxy = math.log2(max(0.5, size_gib)) * 12.0 + (10.0 if n_exp > 1 else 0.0)
         score = cap_proxy + (min(6.0, 2.0 * math.log2(max(1.0, est_tps / min_tps))) if meets else est_tps * 0.5)
+        local_spec = lookup_sampling_profile(name_clean)
         cand = {
             "path": path_clean,
             "name": name_clean,
@@ -1203,6 +1417,7 @@ def rank_local_models(
             "meets_speed_floor": meets,
             "is_moe": n_exp > 1,
             "score": round(score, 2),
+            "sampling": sampling_spec_to_dict(local_spec),
         }
         if meets:
             if best_meeting is None or (cand["score"], cand["est_tg_tps"]) > (best_meeting["score"], best_meeting["est_tg_tps"]):
@@ -1264,6 +1479,10 @@ def format_recommendations_text(
         )
         lines.append(f"  Why   : {rec['summary']}")
         lines.append(f"  Source: {rec['hf_hint']}  ({rec['notes']})")
+        samp = rec.get("sampling")
+        if isinstance(samp, dict) and samp.get("flags"):
+            s_flags = " ".join(samp["flags"])
+            lines.append(f"  Sample: [{samp.get('mode', 'default')}] {s_flags}")
         flag_str = " ".join(rec["flags"])
         alias = re.sub(r"[^a-z0-9._-]+", "-", rec["model_id"].lower())
         lines.append(f"  Run   : sandrune serve <path-to-gguf> --alias {alias} {flag_str}")

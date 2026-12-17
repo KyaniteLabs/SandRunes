@@ -342,6 +342,140 @@ class TestModelRecommender(unittest.TestCase):
             pkg_data = json.loads(proc.stdout)
             self.assertIsNotNone(pkg_data["best"])
 
+    def test_official_manufacturer_sampling_profiles_and_16gb_qwen4(self) -> None:
+        # Every catalog model must resolve to an official sampling profile with explicit --min-p 0.
+        for model in mr.MODEL_CATALOG:
+            spec = mr.lookup_sampling_profile(model.family)
+            self.assertIsNotNone(spec, f"Missing sampling profile for {model.family}")
+            flags = spec.to_cli_flags()
+            self.assertIn("--min-p", flags)
+            self.assertEqual(flags[flags.index("--min-p") + 1], "0")
+
+        # Verify exact manufacturer values for key families
+        q4_think = mr.lookup_sampling_profile("Qwen4", mode="thinking")
+        self.assertEqual((q4_think.temp, q4_think.top_p, q4_think.top_k, q4_think.min_p), (1.0, 0.95, 20, 0.0))
+        q4_inst = mr.lookup_sampling_profile("Qwen4", mode="instruct")
+        self.assertEqual((q4_inst.temp, q4_inst.top_p, q4_inst.top_k, q4_inst.presence_penalty), (0.7, 0.80, 20, 1.5))
+
+        q35_code = mr.lookup_sampling_profile("Qwen3.5", task="coding", mode="auto")
+        self.assertEqual((q35_code.temp, q35_code.top_p, q35_code.top_k, q35_code.presence_penalty), (0.6, 0.95, 20, 0.0))
+
+        g4 = mr.lookup_sampling_profile("Gemma4")
+        self.assertEqual((g4.temp, g4.top_p, g4.top_k, g4.min_p), (1.0, 0.95, 64, 0.0))
+
+        mc5 = mr.lookup_sampling_profile("MiniCPM5", mode="thinking")
+        self.assertEqual((mc5.temp, mc5.top_p, mc5.top_k, mc5.min_p), (1.0, 0.95, 0, 0.0))
+
+        bonsai = mr.lookup_sampling_profile("Bonsai-27B-Q1_0.gguf")
+        self.assertEqual((bonsai.temp, bonsai.top_p, bonsai.top_k), (0.7, 0.95, 20))
+
+        lfm3 = mr.lookup_sampling_profile("LFM3-1.7B-Q4_K_M.gguf")
+        self.assertEqual((lfm3.temp, lfm3.top_k, lfm3.repeat_penalty), (0.1, 50, 1.1))
+
+        # 16 GiB UMA machine (Steam Deck) should include Qwen4-35B-A3B IQ2_XXS in top recommendations
+        hw_16g = mr.build_hardware_profile(
+            vk={"device": "AMD Custom GPU 0405 (RADV VANGOGH)", "driver": "Mesa RADV", "coopmat": False, "int_dot": True},
+            mem={"total": 15.6, "available": 13.5},
+            vram_guard={"backend": "amdgpu_ttm", "total_gib": 14.8, "free_gib": 13.0, "gtt_free_gib": 12.0},
+            platform_name="linux",
+        )
+        res = mr.recommend_models(hw_16g, task="coding", min_tps=15.0, ctx=4096, top=6)
+        q4_recs = [r for r in res["recommendations"] if r["model_id"] == "qwen4-35b-a3b"]
+        self.assertEqual(len(q4_recs), 1)
+        self.assertEqual(q4_recs[0]["quant"], "IQ2_XXS")
+        self.assertIn("Jakevin/Qwen4-35B-A3B-12GB-IQ2XXS-192E-GGUF", q4_recs[0]["hf_hint"])
+        self.assertIsNotNone(q4_recs[0]["sampling"])
+        self.assertIn("--min-p", q4_recs[0]["sampling"]["flags"])
+
+    def test_serve_dry_run_applies_official_sampling_flags(self) -> None:
+        cli = TOOLS_DIR / "sandrune"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fake_srv = bin_dir / "llama-server"
+            fake_srv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_srv.chmod(0o755)
+            model_file = root / "Qwen4-35B-A3B-IQ2_XXS.gguf"
+            _write_minimal_gguf(model_file, arch="qwen4", size_pad=1024)
+
+            env = os.environ.copy()
+            env["SANDRUNE_BIN_DIR"] = str(bin_dir)
+
+            # Default (--sampling auto -> Qwen4 thinking)
+            p_auto = subprocess.run(
+                [sys.executable, str(cli), "serve", str(model_file), "--alias", "q4", "--dry-run"],
+                env=env, capture_output=True, text=True, check=True, timeout=15,
+            )
+            self.assertIn('"--temp" "1"', p_auto.stdout)
+            self.assertIn('"--top-p" "0.95"', p_auto.stdout)
+            self.assertIn('"--top-k" "20"', p_auto.stdout)
+            self.assertIn('"--min-p" "0"', p_auto.stdout)
+            self.assertIn('"--presence-penalty" "0"', p_auto.stdout)
+            self.assertIn('"--reasoning" "on"', p_auto.stdout)
+
+            # Instruct mode (--sampling instruct -> presence-penalty 1.5 and --reasoning off)
+            p_inst = subprocess.run(
+                [sys.executable, str(cli), "serve", str(model_file), "--alias", "q4", "--sampling", "instruct", "--dry-run"],
+                env=env, capture_output=True, text=True, check=True, timeout=15,
+            )
+            self.assertIn('"--temp" "0.7"', p_inst.stdout)
+            self.assertIn('"--presence-penalty" "1.5"', p_inst.stdout)
+            self.assertIn('"--reasoning" "off"', p_inst.stdout)
+
+            # Off mode emits no sampling flags
+            p_off = subprocess.run(
+                [sys.executable, str(cli), "serve", str(model_file), "--alias", "q4", "--sampling", "off", "--dry-run"],
+                env=env, capture_output=True, text=True, check=True, timeout=15,
+            )
+            self.assertNotIn('"--temp"', p_off.stdout)
+
+            # Filename takes precedence over GGUF architecture (e.g. Bonsai-27B on qwen35 arch)
+            bonsai_file = root / "Bonsai-27B-Q1_0.gguf"
+            _write_minimal_gguf(bonsai_file, arch="qwen35", size_pad=1024)
+            p_bonsai = subprocess.run(
+                [sys.executable, str(cli), "serve", str(bonsai_file), "--alias", "bon", "--dry-run"],
+                env=env, capture_output=True, text=True, check=True, timeout=15,
+            )
+            self.assertIn('"--temp" "0.7"', p_bonsai.stdout)
+            self.assertIn('"--top-p" "0.95"', p_bonsai.stdout)
+            self.assertIn('"--presence-penalty" "0"', p_bonsai.stdout)
+            self.assertNotIn('"--reasoning"', p_bonsai.stdout)
+
+            # Unsupported explicit mode on a family fails cleanly
+            p_bad = subprocess.run(
+                [sys.executable, str(cli), "serve", str(bonsai_file), "--alias", "bon", "--sampling", "coding", "--dry-run"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(p_bad.returncode, 0)
+
+    def test_sampling_normalization_modes_and_iq2_budget_edges(self) -> None:
+        # Normalization handles underscores, dashes, dots, and mixed case
+        self.assertEqual(mr.detect_sampling_family("Qwopus3_5-4B-Coder-MTP.gguf"), "Qwen3.5")
+        self.assertEqual(mr.detect_sampling_family("Qwen-4-35B-A3B.gguf"), "Qwen4")
+        self.assertEqual(mr.detect_sampling_family("MiniCPM-5-15B.gguf"), "MiniCPM5")
+        self.assertEqual(mr.detect_sampling_family("Gemma_4_E4B.gguf"), "Gemma4")
+        self.assertEqual(mr.detect_sampling_family("LFM-3-1.7B.gguf"), "LFM3")
+        self.assertEqual(mr.detect_sampling_family("Bonsai-27B.gguf"), "Bonsai")
+
+        # mode="off" returns None; invalid mode raises ValueError; strict_mode rejects missing preset
+        self.assertIsNone(mr.lookup_sampling_profile("Qwen4", mode="off"))
+        with self.assertRaises(ValueError):
+            mr.lookup_sampling_profile("Qwen4", mode="bogus")
+        with self.assertRaises(ValueError):
+            mr.lookup_sampling_profile("Bonsai", mode="coding", strict_mode=True)
+
+        # Budget edges: zero free memory returns clean no-fit
+        hw_zero = mr.build_hardware_profile(
+            vk={"device": "AMD Custom GPU 0405 (RADV VANGOGH)", "driver": "Mesa RADV", "coopmat": False, "int_dot": True},
+            mem={"total": 16.0, "available": 0.0},
+            vram_guard={"backend": "amdgpu_ttm", "total_gib": 14.8, "free_gib": 0.0, "gtt_free_gib": 0.0},
+            platform_name="linux",
+        )
+        res_zero = mr.recommend_models(hw_zero, task="coding", min_tps=15.0, ctx=4096, top=3)
+        self.assertIsNone(res_zero["best"])
+        self.assertTrue(res_zero["constraints"]["no_fit_reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
