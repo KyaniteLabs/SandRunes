@@ -7671,6 +7671,29 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// Give three experts 129, 128 and 1 rows, leaving the other five empty.
+struct test_mul_mat_id_skewed : public test_mul_mat_id {
+    explicit test_mul_mat_id_skewed(ggml_type type_a)
+        : test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, 67, 129, 2048) {}
+
+    std::string vars() override { return test_mul_mat_id::vars() + ",skewed=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+            } else if (!ggml_is_view_op(t->op)) {
+                // The two active slots are a strided view of the full ids tensor.
+                std::vector<int32_t> ids(n * n_mats, 0);
+                for (int64_t r = 0; r < n; ++r) {
+                    ids[r * n_mats + 1] = r == n - 1 ? n_mats - 1 : 1;
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ids.size() * sizeof(int32_t));
+            }
+        }
+    }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -15768,6 +15791,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16,     GGML_TYPE_BF16, 8, 2, false, 256,  4, 1024));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16,      GGML_TYPE_BF16, 8, 2, false, 256, 32, 1024));
 
+    // IQ1/IQ2 MMQ: multiple 256-value blocks, partial tiles and a full expert fan-out.
+    for (ggml_type type_a : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  64,  65, 512, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 128, 257, 768, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  67,  65, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 4, true, 64, 129, 512));
+        test_cases.emplace_back(new test_mul_mat_id_skewed(type_a));
+    }
+
     // token-tile boundary coverage. With n_used == n_mats every token routes to every expert, so
     // each expert receives exactly n rows, with no dependence on the random draw. mul_mm_id is used
     // from 32 tokens up: n = 32, 33, 47, 48, 49 reach it, leaving a last tile of 32, 1, 15, 16 and
@@ -18067,6 +18099,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // qwen3-30b-a3b / qwen4-35b-a3b
     for (int bs : {1, 4, 8}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_XXS, GGML_TYPE_F32, 2048, bs, 2048, {1, 1}, {1, 1}));
+    }
+    // Batched IQ1/IQ2 expert matmul above the matvec threshold. IQ2_XS is covered below.
+    for (int bs : {256, 512}) {
+        for (ggml_type type_a : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048));
+        }
     }
     for (int bs : {1, 4, 8, 32, 64, 128, 256, 512}) {
         for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q1_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4}) {
