@@ -13781,11 +13781,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_snake_fuse(type, {1025,  13, 1, 1}));   // large prime, grid-stride
         test_cases.emplace_back(new test_snake_fuse(type, { 128,  16, 1, 1}));   // power-of-two
         test_cases.emplace_back(new test_snake_fuse(type, { 256, 192, 1, 1}));   // BigVGAN-ish
+        test_cases.emplace_back(new test_snake_fuse(type, {   3, 65537, 1, 1}));
         // higher-rank shapes: matcher must reject fusion, fallback to naive chain
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 1}));   // ne[2] > 1
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 1, 2}));   // ne[3] > 1
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 3}));   // ne[2] > 1 and ne[3] > 1
     }
+    test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32, {16776961, 1, 1, 1}));
 
     // the fused op chains of the Inkling 2 graph
     for (int64_t n_tokens : { 1, 3, 32 }) {
@@ -15368,6 +15370,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 100, n, k, {1, 1}, {1, 1}));
             }
         }
+    }
+
+    // Misaligned expert IDs with a padded row stride in the vector and grouped paths.
+    for (int64_t n : {1, 4}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, false, 32, n, 256, 0, true));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_S, GGML_TYPE_F32, 4, 2, false, 32, n, 256, 0, true));
     }
 
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F8_E4M3}) {

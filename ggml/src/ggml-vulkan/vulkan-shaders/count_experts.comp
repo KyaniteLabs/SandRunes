@@ -8,6 +8,7 @@ layout (push_constant) uniform parameter
     uint nei1;
     uint nbi1;
     uint max_cols;
+    uint ids_offset;
 } p;
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
@@ -23,7 +24,7 @@ void main() {
     if (gl_LocalInvocationID.x == 0u) {
         uint ng = 0u;
         for (uint i1 = 0u; i1 < p.nei1; ++i1) {
-            const uint base = i1 * p.nbi1;
+            const uint base = p.ids_offset + i1 * p.nbi1;
             for (uint i0 = 0u; i0 < p.nei0; ++i0) {
                 const int eid = data_a[base + i0];
                 uint found = ng;

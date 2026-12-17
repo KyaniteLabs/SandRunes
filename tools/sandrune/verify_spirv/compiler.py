@@ -35,7 +35,7 @@ PC_MUL_MAT_VEC = (
 PC_MUL_MAT_VEC_ID = (
     "ncols", "stride_a", "stride_b", "stride_d",
     "batch_stride_a", "batch_stride_b", "batch_stride_d", "fusion_flags",
-    "nei0", "ne11", "expert_i1", "nbi1",
+    "nei0", "ne11", "expert_i1", "nbi1", "ids_offset",
 )
 PC_MUL_MM_Q1_0_PC = (
     "M", "N", "K", "stride_d",
