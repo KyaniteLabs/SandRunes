@@ -25,6 +25,47 @@ jobs:
           bash -n tools/sandrune/omarchy/PKGBUILD
           python tools/sandrune/sandrune-tui --once
 
+      - name: Verify TUI, Web GUI and Code Mode
+        run: |
+          python3 -m unittest -v tools/sandrune/test_sandrune_ui_and_tui.py tools/sandrune/test_ui_code_mode.py tools/sandrune/test_local_stt.py tools/sandrune/test_code_mode.py
+          if [ -f tools/sandrune/test_tui_design.py ]; then
+            python3 -m unittest -v tools/sandrune/test_tui_design.py
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Audit the shipped Web GUI
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, tempfile, threading
+          from pathlib import Path
+
+          from tools.sandrune import ui_server
+
+          with tempfile.TemporaryDirectory() as root:
+              prefix = str(Path(root) / "ui")
+              ui_server.ui_install(prefix=prefix)
+              server, _ = ui_server.create_ui_server(prefix=prefix, port=0, allow_ephemeral_port=True,
+                                                     models_dir=root, cache_dir=Path(root), evolve_dir=Path(root))
+              with server:
+                  worker = threading.Thread(target=server.serve_forever)
+                  worker.start()
+                  try:
+                      subprocess.run(["npx", "-y", "@kyanitelabs/tastecheck@2.0.1", "audit",
+                                      f"http://127.0.0.1:{server.server_port}/",
+                                      str(Path(os.environ["RUNNER_TEMP"]) / "tastecheck")], check=True)
+                  finally:
+                      server.shutdown()
+                      worker.join()
+
+          audit = json.loads((Path(os.environ["RUNNER_TEMP"]) / "tastecheck/evidence.json").read_text())
+          issues = [k for k, v in audit["probes"].items() if v["status"] in ("warn", "fail")]
+          if audit["verdict"] != "SHIP" or issues:
+              raise SystemExit(f"TasteCheck {audit['verdict']}, review {issues}")
+          PY
+
       - name: Run 8/8 verification & Hypothesis CLI fuzz suite
         run: python tools/sandrune/verify_formal.py
 
