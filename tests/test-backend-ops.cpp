@@ -11769,6 +11769,136 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
     }
 };
 
+// GGML_OP_FLASH_ATTN_EXT with fused PRO-KV low-rank RoPE mean add-back
+struct test_flash_attn_ext_prokv : public test_case {
+    const int64_t hs;
+    const int64_t nh;
+    const int64_t gqa;
+    const int64_t kv;
+    const int64_t nb;
+    const ggml_type type_KV;
+    const bool kv_rows;
+    const bool large_cancel;
+    const bool cell_major;
+    const int64_t n_stream;
+
+    std::string vars() override {
+        return VARS_TO_STR10(hs, nh, gqa, kv, nb, type_KV, kv_rows, large_cancel, cell_major, n_stream);
+    }
+
+    double max_nmse_err() override {
+        return large_cancel ? 2e-3 : 5e-4;
+    }
+
+    test_flash_attn_ext_prokv(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 16, int64_t kv = 256, int64_t nb = 1,
+                              ggml_type type_KV = GGML_TYPE_F16, bool kv_rows = false, bool large_cancel = false,
+                              bool cell_major = false, int64_t n_stream = 1)
+        : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), type_KV(type_KV), kv_rows(kv_rows), large_cancel(large_cancel),
+          cell_major(cell_major), n_stream(n_stream) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_kv_cache = kv_rows ? 2 * kv : kv;
+        const int64_t k_ne3 = kv_rows ? 1 : n_stream;
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh * gqa, n_stream);
+        ggml_tensor * k_raw = cell_major
+            ? ggml_new_tensor_4d(ctx, type_KV, hs, nh, n_kv_cache, k_ne3)
+            : ggml_new_tensor_4d(ctx, type_KV, hs, n_kv_cache, nh, k_ne3);
+        ggml_tensor * v_raw = cell_major
+            ? ggml_new_tensor_4d(ctx, type_KV, hs, nh, n_kv_cache, k_ne3)
+            : ggml_new_tensor_4d(ctx, type_KV, hs, n_kv_cache, nh, k_ne3);
+        ggml_tensor * k = cell_major ? ggml_permute(ctx, k_raw, 0, 2, 1, 3) : k_raw;
+        ggml_tensor * v = cell_major ? ggml_permute(ctx, v_raw, 0, 2, 1, 3) : v_raw;
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_stream);
+        ggml_tensor * r = kv_rows ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, n_stream) : nullptr;
+        ggml_tensor * p_q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh * gqa, n_stream);
+        ggml_tensor * basis = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hs, n_kv_cache);
+        ggml_set_name(q, "q");
+        ggml_set_name(k_raw, "k");
+        ggml_set_name(v_raw, "v");
+        ggml_set_name(m, "m");
+        if (r) { ggml_set_name(r, "r"); }
+        ggml_set_name(p_q, "prokv_pq");
+        ggml_set_name(basis, "prokv_basis");
+
+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f / sqrtf((float) hs), 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_prokv(out, p_q, basis);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x50524F4B);
+        const int64_t n_kv_cache = kv_rows ? 2 * kv : kv;
+        std::vector<int32_t> rows(kv * n_stream, -1);
+        if (kv_rows) {
+            std::vector<int32_t> order(n_kv_cache);
+            for (int64_t i = 0; i < n_kv_cache; ++i) { order[i] = (int32_t) i; }
+            for (int64_t s = 0; s < n_stream; ++s) {
+                std::shuffle(order.begin(), order.end(), gen);
+                for (int64_t i = 0; i < kv; ++i) {
+                    rows[s * kv + i] = (i % 17 == 5) ? -1 : order[i];
+                }
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "r") == 0) {
+                ggml_backend_tensor_set(t, rows.data(), 0, rows.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                std::vector<float> f(ggml_nelements(t), 0.0f);
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    for (int64_t j = 0; j < nb; ++j) {
+                        for (int64_t i = 0; i < kv; ++i) {
+                            const bool masked = (kv_rows && rows[s * kv + i] < 0) || (i > (kv - nb + j));
+                            f[(s * nb + j) * kv + i] = masked ? -INFINITY : 0.0f;
+                        }
+                    }
+                }
+                std::vector<ggml_fp16_t> h(f.size());
+                ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
+                ggml_backend_tensor_set(t, h.data(), 0, h.size() * sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "prokv_basis") == 0) {
+                std::vector<float> b(ggml_nelements(t), 0.0f);
+                const int64_t half = hs / 2;
+                const float theta_scale = powf(1000000.0f, -2.0f / (float) hs);
+                for (int64_t c = 0; c < n_kv_cache; ++c) {
+                    const float cf = (float) c;
+                    for (int64_t d = 0; d < half; ++d) {
+                        const float theta = cf * powf(theta_scale, (float) d);
+                        b[c * hs + d]        = cosf(theta);
+                        b[c * hs + half + d] = sinf(theta);
+                    }
+                }
+                ggml_backend_tensor_set(t, b.data(), 0, b.size() * sizeof(float));
+            } else if (strcmp(t->name, "prokv_pq") == 0) {
+                if (large_cancel) {
+                    // Two-sided large cancelling terms (> 65504 in sum, ~1e-5 small, net O(1))
+                    // to verify pure F32 accumulation with no FP16 overflow/underflow.
+                    std::vector<float> pq(ggml_nelements(t), 0.0f);
+                    std::uniform_real_distribution<float> small_dis(-0.5f, 0.5f);
+                    const int64_t n_rows = ggml_nelements(t) / hs;
+                    for (int64_t row = 0; row < n_rows; ++row) {
+                        for (int64_t d = 0; d < hs; ++d) {
+                            pq[row * hs + d] = small_dis(gen);
+                        }
+                        if (hs >= 8) {
+                            // High-freq/low-freq cancelling pair exceeding FP16 max (> 65504)
+                            pq[row * hs + 0] =  12000.0f;
+                            pq[row * hs + 1] = -12000.0f;
+                            pq[row * hs + 2] =  1.0e-5f;
+                        }
+                    }
+                    ggml_backend_tensor_set(t, pq.data(), 0, pq.size() * sizeof(float));
+                } else {
+                    init_tensor_uniform(t, -0.5f, 0.5f);
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_CROSS_ENTROPY_LOSS
 struct test_cross_entropy_loss : public test_case {
     const ggml_type type;
@@ -16876,6 +17006,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
+
+    // flash attention with fused PRO-KV low-rank RoPE mean add-back
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_SPH3_KV, GGML_TYPE_SPH2_KV}) {
+        for (int64_t nb : {1, 4, 64}) {
+            test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2, 16, 256, nb, type, false, false));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2, 16, 256,  1, GGML_TYPE_F16,    true,  false));
+    test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2, 16, 256, 64, GGML_TYPE_IQ4_NL, true,  false));
+    test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2, 16, 256,  1, GGML_TYPE_F16,    false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2, 16, 256, 64, GGML_TYPE_F16,    false, true));
+    // Cell-major KV layout with shuffled kv_rows >= 64 triggers Vulkan compact_kv / PROKV_COMPACT
+    test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2, 16, 256,  64, GGML_TYPE_Q8_0,   true,  false, true,  1));
+    test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2, 16, 256,  64, GGML_TYPE_IQ4_NL, true,  false, true,  1));
+    test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2, 16, 256, 256, GGML_TYPE_F16,    true,  false, true,  1));
+    // GQA_TOK > 1, split-KV >= 512, hs=64/256, and multi-stream batching
+    test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2,  4, 256,   4, GGML_TYPE_F16,    false, false, false, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2, 16, 512,   1, GGML_TYPE_IQ4_NL, false, false, false, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_prokv( 64, 2,  8, 256,   4, GGML_TYPE_F16,    false, false, false, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_prokv(256, 2,  4, 256,   4, GGML_TYPE_F16,    false, false, false, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2,  4, 256,   4, GGML_TYPE_F16,    true,  false, false, 2));
 
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));

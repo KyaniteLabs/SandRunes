@@ -5797,9 +5797,70 @@ void ggml_flash_attn_ext_set_bias(
         struct ggml_tensor * bias,
         struct ggml_tensor * bias_idxs) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(!ggml_flash_attn_ext_has_prokv(a));
     a->src[6] = bias;
     a->src[7] = bias_idxs;
     GGML_ASSERT(ggml_flash_attn_ext_set_bias_validate(a));
+}
+
+static bool ggml_flash_attn_ext_set_prokv_validate(const struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+
+    const struct ggml_tensor * q     = a->src[0];
+    const struct ggml_tensor * k     = a->src[1];
+    const struct ggml_tensor * mask  = a->src[3];
+    const struct ggml_tensor * rows  = a->src[5];
+    const struct ggml_tensor * p_q   = a->src[6];
+    const struct ggml_tensor * basis = a->src[7];
+
+    if (!q || !k || !a->src[2] || !p_q || !basis) {
+        return false;
+    }
+    if (ggml_get_op_params_f32(a, 2) != 0.0f) {
+        return false;
+    }
+    if (mask) {
+        if (mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask)) {
+            return false;
+        }
+        if (mask->ne[0] != (rows ? rows->ne[0] : k->ne[1]) || mask->ne[1] < q->ne[1]) {
+            return false;
+        }
+        if (mask->ne[2] != 1 || mask->ne[3] != q->ne[3]) {
+            return false;
+        }
+    }
+    if (rows && (rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) ||
+                !ggml_is_matrix(rows) || rows->ne[1] != q->ne[3])) {
+        return false;
+    }
+    if (p_q->type != GGML_TYPE_F32 || !ggml_is_contiguous(p_q)) {
+        return false;
+    }
+    if (p_q->ne[0] != q->ne[0] || p_q->ne[1] != q->ne[1] ||
+        p_q->ne[2] != q->ne[2] || p_q->ne[3] != q->ne[3]) {
+        return false;
+    }
+    if (basis->type != GGML_TYPE_F32 || !ggml_is_contiguous(basis)) {
+        return false;
+    }
+    if (basis->ne[0] != q->ne[0] || basis->ne[1] != k->ne[1] ||
+        basis->ne[2] != 1 || basis->ne[3] != 1) {
+        return false;
+    }
+    return true;
+}
+
+void ggml_flash_attn_ext_set_prokv(
+        struct ggml_tensor * a,
+        struct ggml_tensor * p_q,
+        struct ggml_tensor * basis) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->src[6] == NULL && a->src[7] == NULL);
+    a->src[6] = p_q;
+    a->src[7] = basis;
+    ggml_set_op_params_i32(a, 5, ggml_get_op_params_i32(a, 5) | 1);
+    GGML_ASSERT(ggml_flash_attn_ext_set_prokv_validate(a));
 }
 
 // deprecated

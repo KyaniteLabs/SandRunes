@@ -70,6 +70,9 @@ const uint32_t osh_stride = row_split * MatBr / 4;
 shared O_TYPEV4 pvsh[q_tiles > 1 ? 2 : Br * osh_stride];
 
 shared vec4 occupancy_limiter[LIMIT_OCCUPANCY_SHMEM > 0 ? LIMIT_OCCUPANCY_SHMEM : 1];
+
+const uint32_t pqf_stride = HSK / 4 + 1;
+shared vec4 Pqf[USE_PROKV ? Br * pqf_stride : 1];
 #if defined(FLOAT16) && !defined(ACC_TYPE_MAX)
 const uint32_t pv_per_acc = 2;
 O_TYPEV4 pvsh_load(const uint32_t i) {
@@ -169,6 +172,21 @@ void main() {
                 } else {
                     Qf[r * qstride + d] = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
                 }
+            }
+        }
+        barrier();
+    }
+
+    if (USE_PROKV) {
+        [[unroll]] for (uint32_t idx = 0; idx < Br * HSK / 4; idx += gl_WorkGroupSize.x) {
+            const uint32_t d = (idx + tid) % (HSK / 4);
+            const uint32_t r = (idx + tid) / (HSK / 4);
+            if (r < Br && d < HSK / 4) {
+                uint32_t ptok, phead;
+                const bool pvalid = fa_prokv_row(r, ptok, phead);
+                Pqf[r * pqf_stride + d] = pvalid
+                    ? data_prokv_pqv4[((iq3 * p.neq2 + phead) * p.ne2 + ptok) * (HSK / 4) + d]
+                    : vec4(0.0);
             }
         }
         barrier();
@@ -477,6 +495,37 @@ void main() {
             coopMatStore(SfMat1, sfsh, gl_SubgroupID * MatBc * sfshstride + MatBr / 4, sfshstride, gl_CooperativeMatrixLayoutRowMajor);
         }
         barrier();
+
+        if (USE_PROKV) {
+            [[unroll]] for (uint32_t idx = 0; idx < Bc * (Br / 4); idx += gl_WorkGroupSize.x) {
+                const uint32_t c = (idx + tid) / (Br / 4);
+                const uint32_t rv = (idx + tid) % (Br / 4);
+                if (idx + tid < Bc * (Br / 4)) {
+                    const uint32_t lin = j * Bc + c;
+                    uint32_t kcol;
+                    if (fa_kv_index(lin, kcol)) {
+                        const int32_t pcell = fa_prokv_cell(lin, kcol);
+                        if (pcell >= 0 && uint32_t(pcell) < p.n_kv_cache) {
+                            vec4 pb = vec4(0.0);
+                            const uint32_t b_base = uint32_t(pcell) * (HSK / 4);
+                            const uint32_t p0 = (rv * 4 + 0) * pqf_stride;
+                            const uint32_t p1 = (rv * 4 + 1) * pqf_stride;
+                            const uint32_t p2 = (rv * 4 + 2) * pqf_stride;
+                            const uint32_t p3 = (rv * 4 + 3) * pqf_stride;
+                            [[unroll]] for (uint32_t d = 0; d < HSK / 4; ++d) {
+                                const vec4 bv = data_prokv_basisv4[b_base + d];
+                                pb.x += dot(Pqf[p0 + d], bv);
+                                pb.y += dot(Pqf[p1 + d], bv);
+                                pb.z += dot(Pqf[p2 + d], bv);
+                                pb.w += dot(Pqf[p3 + d], bv);
+                            }
+                            sfsh[c * sfshstride + rv] += ACC_TYPEV4(pb);
+                        }
+                    }
+                }
+            }
+            barrier();
+        }
 
         if (LOGIT_SOFTCAP) {
             [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {

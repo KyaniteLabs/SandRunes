@@ -455,6 +455,11 @@ public:
     std::vector<ggml_tensor *> self_v_equil_inv;
     std::vector<ggml_tensor *> self_o_equil;
 
+    ggml_tensor * self_prokv_basis = nullptr; // F32 [n_rot, n_kv]
+    std::vector<ggml_tensor *> self_prokv_mu;
+    std::vector<ggml_tensor *> cur_prokv_mu;
+    bool self_prokv_init_mu = false;
+
     // note: these have to be copies because in order to be able to reuse a graph, its inputs
     //       need to carry these parameters with them. otherwise, they can point to freed
     //       llm_graph_params from a previous batch, causing stack-use-after-return
@@ -1430,7 +1435,9 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+            ggml_tensor * prokv_pq = nullptr,
+            ggml_tensor * prokv_basis = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
@@ -1448,6 +1455,11 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
+
+    ggml_tensor * build_prokv_center_k(
+            llm_graph_input_attn_kv * inp,
+            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens] (pre-RoPE)
+                    int   il) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,

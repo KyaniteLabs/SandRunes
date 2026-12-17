@@ -769,6 +769,9 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
+    if (self_prokv_basis && (self_prokv_basis->buffer || (self_prokv_basis->view_src && self_prokv_basis->view_src->buffer))) {
+        mctx->set_input_prokv_basis(cparams);
+    }
 }
 
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
@@ -782,6 +785,13 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+
+    const bool want_prokv = mctx->is_prokv_enabled() && !params.cparams.training;
+    res &= ((self_prokv_basis != nullptr) == want_prokv);
+    if (want_prokv && self_prokv_basis) {
+        res &= (self_prokv_init_mu == mctx->get_prokv_init_mu());
+        res &= (self_prokv_basis->ne[1] == (int64_t) mctx->get_n_kv());
+    }
 
     return res;
 }
@@ -3295,7 +3305,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * prokv_pq,
+         ggml_tensor * prokv_basis) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3343,7 +3355,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
-        ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
+        if (prokv_pq && prokv_basis) {
+            GGML_ASSERT(!bias && !bias_idxs);
+            ggml_flash_attn_ext_set_prokv(cur, prokv_pq, prokv_basis);
+        } else {
+            ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
+        }
         ggml_flash_attn_ext_set_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
@@ -3372,6 +3389,16 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
     } else {
         // add the bias to the mask
+        if (prokv_pq && prokv_basis) {
+            ggml_tensor * prokv_bias = ggml_mul_mat(ctx0, prokv_basis, prokv_pq);
+            ggml_prec_set_acc(prokv_bias, GGML_PREC_F32);
+            if (prokv_bias->type != kq_mask->type) {
+                prokv_bias = ggml_cast(ctx0, prokv_bias, kq_mask->type);
+            }
+            cb(prokv_bias, "kq_prokv_bias", il);
+            kq_mask = ggml_add(ctx0, prokv_bias, kq_mask);
+            cb(kq_mask, "kq_mask_prokv", il);
+        }
         if (bias) {
             ggml_tensor * bias_dense = bias;
             if (bias_idxs) {
@@ -3569,6 +3596,13 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     inp->self_v_equil_inv = mctx_cur->get_v_equil_inv();
     inp->self_o_equil     = mctx_cur->get_o_equil();
 
+    if (mctx_cur->is_prokv_enabled() && !cparams.training) {
+        inp->self_prokv_mu = mctx_cur->get_k_prokv_mu();
+        inp->cur_prokv_mu.assign(inp->self_prokv_mu.size(), nullptr);
+        inp->self_prokv_init_mu = mctx_cur->get_prokv_init_mu();
+        inp->self_prokv_basis = mctx_cur->get_k_prokv_basis(ctx0);
+    }
+
     return inp;
 }
 
@@ -3578,6 +3612,40 @@ llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
     auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
 
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
+}
+
+ggml_tensor * llm_graph_context::build_prokv_center_k(
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor * k_cur,
+                int   il) const {
+    if (!inp || !inp->self_prokv_basis || cparams.training) {
+        return k_cur;
+    }
+    if (il < 0 || il >= (int) inp->self_prokv_mu.size() || !inp->self_prokv_mu[il]) {
+        return k_cur;
+    }
+
+    ggml_tensor * mu_slot = inp->self_prokv_mu[il];
+    const int64_t d_k       = k_cur->ne[0];
+    const int64_t n_head_kv = k_cur->ne[1];
+    GGML_ASSERT(mu_slot->ne[0] == d_k && mu_slot->ne[1] == n_head_kv);
+
+    ggml_tensor * mu_2d = mu_slot;
+    if (inp->self_prokv_init_mu) {
+        // Compute per-head mean across current ubatch tokens: [d_k, n_head_kv, n_tok] -> [n_tok, d_k, n_head_kv]
+        ggml_tensor * k_t = ggml_cont(ctx0, ggml_permute(ctx0, k_cur, 1, 2, 0, 3));
+        ggml_tensor * mu_raw = ggml_mean(ctx0, k_t); // [1, d_k, n_head_kv]
+        ggml_tensor * mu_raw_2d = ggml_reshape_2d(ctx0, mu_raw, d_k, n_head_kv);
+        mu_2d = ggml_cpy(ctx0, mu_raw_2d, mu_slot);
+        ggml_build_forward_expand(gf, mu_2d);
+        cb(mu_2d, "prokv_mu", il);
+    }
+
+    inp->cur_prokv_mu[il] = mu_2d;
+    ggml_tensor * mu_3d = ggml_reshape_3d(ctx0, mu_2d, d_k, n_head_kv, 1);
+    ggml_tensor * k_centered = ggml_sub(ctx0, k_cur, mu_3d);
+    cb(k_centered, "Kcur_prokv_centered", il);
+    return k_centered;
 }
 
 static void build_attn_scale_kv_inputs(
@@ -3683,6 +3751,54 @@ ggml_tensor * llm_graph_context::build_attn(
 
     emit_skv_calib_nodes(*this, q_cur, k_cur, v_cur, il);
 
+    ggml_tensor * prokv_pq    = nullptr;
+    ggml_tensor * prokv_basis = nullptr;
+    if (inp->self_prokv_basis && !cparams.training &&
+        il >= 0 && il < (int) inp->cur_prokv_mu.size() && inp->cur_prokv_mu[il]) {
+        // Build low-rank PRO-KV query projection p_q [d_k, n_tok, n_head_q, 1] from raw post-RoPE q_cur
+        // BEFORE any Hadamard rotation or channel equilibration so the add-back stays exact.
+        ggml_tensor * mu_2d = inp->cur_prokv_mu[il];
+        const int64_t d_k       = q_cur->ne[0];
+        const int64_t n_head_q  = q_cur->ne[1];
+        const int64_t n_tok     = q_cur->ne[2];
+        const int64_t n_head_kv = mu_2d->ne[1];
+        const int64_t half      = d_k / 2;
+        GGML_ASSERT(d_k == mu_2d->ne[0] && (d_k % 2) == 0 && (n_head_q % n_head_kv) == 0);
+        const int64_t gqa = n_head_q / n_head_kv;
+
+        // Pre-scale mu by kq_scale BEFORE multiplying with q to prevent FP16/range overflow on outlier layers.
+        ggml_tensor * mu_s = ggml_scale(ctx0, mu_2d, kq_scale);
+        ggml_tensor * q_p  = ggml_cont(ctx0, ggml_permute(ctx0, q_cur, 0, 2, 1, 3)); // [d_k, n_tok, n_head_q]
+
+        if (hparams.rope_type == LLAMA_ROPE_TYPE_NEOX) {
+            ggml_tensor * q_3d  = ggml_reshape_3d(ctx0, q_p,  d_k, n_tok * gqa, n_head_kv);
+            ggml_tensor * mu_3d = ggml_reshape_3d(ctx0, mu_s, d_k, 1,           n_head_kv);
+
+            ggml_tensor * q0 = ggml_view_3d(ctx0, q_3d,  half, n_tok * gqa, n_head_kv, q_3d->nb[1],  q_3d->nb[2],  0);
+            ggml_tensor * q1 = ggml_view_3d(ctx0, q_3d,  half, n_tok * gqa, n_head_kv, q_3d->nb[1],  q_3d->nb[2],  half * sizeof(float));
+            ggml_tensor * m0 = ggml_view_3d(ctx0, mu_3d, half, 1,           n_head_kv, mu_3d->nb[1], mu_3d->nb[2], 0);
+            ggml_tensor * m1 = ggml_view_3d(ctx0, mu_3d, half, 1,           n_head_kv, mu_3d->nb[1], mu_3d->nb[2], half * sizeof(float));
+
+            ggml_tensor * c_part = ggml_add(ctx0, ggml_mul(ctx0, q0, m0), ggml_mul(ctx0, q1, m1));
+            ggml_tensor * s_part = ggml_sub(ctx0, ggml_mul(ctx0, q1, m0), ggml_mul(ctx0, q0, m1));
+            prokv_pq = ggml_reshape_4d(ctx0, ggml_concat(ctx0, c_part, s_part, 0), d_k, n_tok, n_head_q, 1);
+        } else {
+            ggml_tensor * q_4d  = ggml_reshape_4d(ctx0, q_p,  2, half, n_tok * gqa, n_head_kv);
+            ggml_tensor * mu_4d = ggml_reshape_4d(ctx0, mu_s, 2, half, 1,           n_head_kv);
+
+            ggml_tensor * q0 = ggml_cont(ctx0, ggml_view_4d(ctx0, q_4d,  1, half, n_tok * gqa, n_head_kv, q_4d->nb[1],  q_4d->nb[2],  q_4d->nb[3],  0));
+            ggml_tensor * q1 = ggml_cont(ctx0, ggml_view_4d(ctx0, q_4d,  1, half, n_tok * gqa, n_head_kv, q_4d->nb[1],  q_4d->nb[2],  q_4d->nb[3],  sizeof(float)));
+            ggml_tensor * m0 = ggml_cont(ctx0, ggml_view_4d(ctx0, mu_4d, 1, half, 1,           n_head_kv, mu_4d->nb[1], mu_4d->nb[2], mu_4d->nb[3], 0));
+            ggml_tensor * m1 = ggml_cont(ctx0, ggml_view_4d(ctx0, mu_4d, 1, half, 1,           n_head_kv, mu_4d->nb[1], mu_4d->nb[2], mu_4d->nb[3], sizeof(float)));
+
+            ggml_tensor * c_part = ggml_add(ctx0, ggml_mul(ctx0, q0, m0), ggml_mul(ctx0, q1, m1));
+            ggml_tensor * s_part = ggml_sub(ctx0, ggml_mul(ctx0, q1, m0), ggml_mul(ctx0, q0, m1));
+            prokv_pq = ggml_reshape_4d(ctx0, ggml_concat(ctx0, c_part, s_part, 0), d_k, n_tok, n_head_q, 1);
+        }
+        cb(prokv_pq, "prokv_pq", il);
+        prokv_basis = inp->self_prokv_basis;
+    }
+
     apply_pre_attn_equil_rot(
             ctx0, q_cur, k_cur, v_cur,
             inp->self_q_equil[il], inp->self_k_equil_inv[il], inp->self_v_equil_inv[il],
@@ -3725,7 +3841,7 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), prokv_pq, prokv_basis);
     cb(cur, "kqv_out", il);
 
     cur = apply_post_attn_rot_equil(ctx0, cur, inp->self_v_rot[il], inp->self_o_equil[il]);

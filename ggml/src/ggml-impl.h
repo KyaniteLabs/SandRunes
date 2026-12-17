@@ -114,6 +114,14 @@ static inline const struct ggml_tensor * ggml_get_src_scale(const struct ggml_te
     }
 }
 
+static inline bool ggml_flash_attn_ext_has_prokv(const struct ggml_tensor * a) {
+    if (a->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+
+    return (a->op_params[5] & 1) != 0 && a->src[6] != NULL && a->src[7] != NULL;
+}
+
 static inline bool ggml_flash_attn_ext_has_bias(const struct ggml_tensor * a) {
     if (a->op != GGML_OP_FLASH_ATTN_EXT) {
         return false;
@@ -123,7 +131,7 @@ static inline bool ggml_flash_attn_ext_has_bias(const struct ggml_tensor * a) {
 }
 
 static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor * a) {
-    if (!ggml_flash_attn_ext_has_bias(a)) {
+    if (!ggml_flash_attn_ext_has_bias(a) || ggml_flash_attn_ext_has_prokv(a)) {
         return false;
     }
 

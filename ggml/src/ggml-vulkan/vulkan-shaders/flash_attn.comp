@@ -76,6 +76,9 @@ shared block_a_cache kblocksh[SHMEM_STAGING != 0 ? Bc * qf_stride : 1];
 
 shared vec4 occupancy_limiter[LIMIT_OCCUPANCY_SHMEM > 0 ? LIMIT_OCCUPANCY_SHMEM : 1];
 
+const uint32_t pqf_stride = HSK / 4 + 1;
+shared vec4 Pqf[USE_PROKV ? Br * pqf_stride : 1];
+
 #ifdef MMQ
 #include "flash_attn_mmq_funcs.glsl"
 #endif
@@ -146,6 +149,19 @@ void main() {
             }
         }
 #endif
+    }
+    if (USE_PROKV) {
+        [[unroll]] for (uint32_t idx = 0; idx < Br * HSK / 4; idx += gl_WorkGroupSize.x) {
+            const uint32_t d = (idx + tid) % (HSK / 4);
+            const uint32_t r = (idx + tid) / (HSK / 4);
+            if (r < Br && d < HSK / 4) {
+                uint32_t ptok, phead;
+                const bool pvalid = fa_prokv_row(r, ptok, phead);
+                Pqf[r * pqf_stride + d] = pvalid
+                    ? data_prokv_pqv4[((iq3 * p.neq2 + phead) * p.ne2 + ptok) * (HSK / 4) + d]
+                    : vec4(0.0);
+            }
+        }
     }
     barrier();
 
@@ -475,6 +491,30 @@ void main() {
             }
         }
 #endif // MMQ
+
+        if (USE_PROKV) {
+            // Accumulate partial dot(Pqf, basis) directly into F32 Sf before the single D_split reduction.
+            [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
+                const uint32_t lin = j * Bc + c * cols_per_iter + col_tid;
+                uint32_t kcol;
+                const bool kv_active = fa_kv_index(lin, kcol);
+                if (!kv_active) {
+                    continue;
+                }
+                const int32_t pcell = fa_prokv_cell(lin, kcol);
+                if (pcell < 0 || uint32_t(pcell) >= p.n_kv_cache) {
+                    continue;
+                }
+                const uint32_t b_base = uint32_t(pcell) * (HSK / 4);
+                [[unroll]] for (uint32_t d = 0; d < HSK_per_thread / 4; ++d) {
+                    const uint32_t d_idx = d * D_split + d_tid;
+                    const vec4 bv = data_prokv_basisv4[b_base + d_idx];
+                    [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                        Sf[r][c] += ACC_TYPE(dot(Pqf[tile_row(r) * pqf_stride + d_idx], bv));
+                    }
+                }
+            }
+        }
 
         [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
             // Compute sum across the D_split
