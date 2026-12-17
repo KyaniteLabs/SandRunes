@@ -319,6 +319,57 @@ final class SandruneKitTests: XCTestCase {
         XCTAssertEqual(slcMetrics.vernierFraction, 0.0, accuracy: 1e-6)
     }
 
+#if canImport(SwiftUI)
+    @MainActor
+    func testViewModelClearsLoadedModelIDWhenReplacementLoadFails() async {
+        let gib: UInt64 = 1024 * 1024 * 1024
+        let fitBudget = SandruneMemoryBudget.evaluate(
+            modelBytes: gib,
+            contextSize: 2048,
+            kvBytesPerToken: 128 * 1024,
+            safetyHeadroomBytes: 512 * 1024 * 1024,
+            physicalMemoryBytes: 6 * gib,
+            jetsamAvailableBytes: 3 * gib,
+            metalRecommendedMaxWorkingSetBytes: 3 * gib
+        )
+        let mock = MockSandruneBackend(budget: fitBudget)
+        let engine = SandruneEngine(backend: mock)
+
+        let modelA = SandruneModelItem(
+            id: "model-a",
+            name: "ModelA",
+            parameterScale: "4B",
+            quantFormat: "Q4_K",
+            sizeGiB: 2.0,
+            fileURL: URL(fileURLWithPath: "/tmp/model-a.gguf")
+        )
+        let modelB = SandruneModelItem(
+            id: "model-b",
+            name: "ModelB",
+            parameterScale: "7B",
+            quantFormat: "Q4_K",
+            sizeGiB: 4.0,
+            fileURL: URL(fileURLWithPath: "/tmp/model-b.gguf")
+        )
+        let vm = SandruneMobileViewModel(engine: engine, models: [modelA, modelB])
+
+        await vm.loadModel(modelA)
+        XCTAssertEqual(vm.loadedModelID, "model-a")
+        XCTAssertNil(vm.statusError)
+        let loadedBefore = await engine.isLoaded
+        XCTAssertTrue(loadedBefore)
+
+        // Replacement load fails after SandruneEngine unloads the prior handle.
+        mock.shouldRejectOOM = true
+        await vm.loadModel(modelB)
+        XCTAssertNil(vm.loadedModelID)
+        XCTAssertNotNil(vm.statusError)
+        XCTAssertFalse(vm.isLoadingModel)
+        let loadedAfter = await engine.isLoaded
+        XCTAssertFalse(loadedAfter)
+    }
+#endif
+
 #if canImport(Sandrune)
     func testLiveBackendReportsMemoryAndDistinguishesMissingEngramFile() async throws {
         let engine = SandruneEngine()

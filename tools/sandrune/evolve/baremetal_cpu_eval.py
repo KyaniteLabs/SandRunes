@@ -75,18 +75,44 @@ MAX_COLD_POOL_MIB = 16384
 
 
 def _host_available_ram_bytes() -> Optional[int]:
-    """Return Linux MemAvailable in bytes when readable, else None."""
+    """Return Linux MemAvailable in bytes when readable, else macOS/POSIX physical RAM fallback."""
     meminfo = Path("/proc/meminfo")
-    if not meminfo.is_file():
-        return None
-    try:
-        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if line.startswith("MemAvailable:"):
-                parts = line.split()
-                if len(parts) >= 2:
-                    return int(parts[1]) * 1024
-    except (OSError, ValueError):
-        return None
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        val = int(parts[1]) * 1024
+                        if val > 0:
+                            return val
+        except (OSError, ValueError):
+            pass
+
+    if platform.system().lower() == "darwin":
+        try:
+            res = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+            if res.returncode == 0:
+                val = int(res.stdout.strip())
+                if val > 0:
+                    return val
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+
+    if hasattr(os, "sysconf"):
+        try:
+            pages = int(os.sysconf("SC_PHYS_PAGES"))
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            if pages > 0 and page_size > 0:
+                return pages * page_size
+        except (OSError, ValueError, AttributeError):
+            pass
+
     return None
 
 
@@ -544,6 +570,8 @@ class CpuAbbaResult:
     threads: int = 1
     cold_pool_mib: int = 0
     cold_pool_slots: int = 1
+    cold_pool_visited_slots: int = 1
+    effective_working_set_bytes: int = 0
     effective_working_set_mib: float = 0.0
     cache_assisted: bool = True
 
@@ -1747,11 +1775,11 @@ int main(int argc, char ** argv) {{
         ? (uint32_t)(timed_slot_visits > 0ull ? timed_slot_visits : 1ull)
         : pool_slots;
     const size_t effective_ws_bytes = (size_t)visited_slots * slot_bytes + (size_t)nb * sizeof({x_t}) + (size_t)m * sizeof(float);
-    printf("{{\\"threads\\":%u,\\"cold_pool_slots\\":%u,\\"effective_working_set_bytes\\":%zu,"
+    printf("{{\\"threads\\":%u,\\"cold_pool_slots\\":%u,\\"cold_pool_visited_slots\\":%u,\\"effective_working_set_bytes\\":%zu,"
            "\\"a_nmse\\":%.12e,\\"b_nmse\\":%.12e,\\"a_max_abs\\":%.12e,\\"b_max_abs\\":%.12e,"
            "\\"a_max_rel\\":%.12e,\\"b_max_rel\\":%.12e,\\"max_ab_rel\\":%.12e,"
            "\\"a_nan\\":%d,\\"b_nan\\":%d,\\"max_ab_diff\\":%.12e,\\"a_samples_us\\":[",
-           n_threads, pool_slots, effective_ws_bytes, a_nmse, b_nmse, a_ma, b_ma, a_mr, b_mr, max_ab_rel, a_nan, b_nan, max_ab);
+           n_threads, pool_slots, visited_slots, effective_ws_bytes, a_nmse, b_nmse, a_ma, b_ma, a_mr, b_mr, max_ab_rel, a_nan, b_nan, max_ab);
     for (uint32_t i = 0u; i < rounds * 2u; ++i) {{
         if (i > 0u) printf(",");
         printf("%.6f", sa[i]);
@@ -2187,8 +2215,9 @@ def evaluate_abba_pair(
     eff_threads = resolve_thread_count(threads)
     traffic = compute_cpu_matvec_traffic_bytes(a.quant_type, m, k)
     pool_slots = compute_cold_pool_slots(int(traffic["weight_bytes"]), cold_pool_mib)
+    expected_visited_slots = min(pool_slots, max(1, rounds * 4 * iters_per_sample))
     effective_ws_bytes = (
-        int(traffic["weight_bytes"]) * pool_slots
+        int(traffic["weight_bytes"]) * expected_visited_slots
         + int(traffic["activation_bytes"])
         + int(traffic["output_bytes"])
     )
@@ -2250,6 +2279,8 @@ def evaluate_abba_pair(
                     threads=eff_threads,
                     cold_pool_mib=cold_pool_mib,
                     cold_pool_slots=pool_slots,
+                    cold_pool_visited_slots=expected_visited_slots,
+                    effective_working_set_bytes=effective_ws_bytes,
                     effective_working_set_mib=effective_ws_mib,
                     cache_assisted=cache_assisted,
                 )
@@ -2273,6 +2304,8 @@ def evaluate_abba_pair(
                 threads=eff_threads,
                 cold_pool_mib=cold_pool_mib,
                 cold_pool_slots=pool_slots,
+                cold_pool_visited_slots=expected_visited_slots,
+                effective_working_set_bytes=effective_ws_bytes,
                 effective_working_set_mib=effective_ws_mib,
                 cache_assisted=cache_assisted,
             )
@@ -2296,6 +2329,8 @@ def evaluate_abba_pair(
                 threads=eff_threads,
                 cold_pool_mib=cold_pool_mib,
                 cold_pool_slots=pool_slots,
+                cold_pool_visited_slots=expected_visited_slots,
+                effective_working_set_bytes=effective_ws_bytes,
                 effective_working_set_mib=effective_ws_mib,
                 cache_assisted=cache_assisted,
             )
@@ -2345,6 +2380,7 @@ def evaluate_abba_pair(
     flops = 2.0 * float(m) * float(k)
     total_bytes = float(traffic["total_bytes"])
     run_pool_slots = int(payload.get("cold_pool_slots", pool_slots))
+    run_visited_slots = int(payload.get("cold_pool_visited_slots", min(run_pool_slots, max(1, rounds * 4 * iters_per_sample))))
     run_ws_bytes = int(payload.get("effective_working_set_bytes", effective_ws_bytes))
     run_ws_mib = round(run_ws_bytes / (1024.0 * 1024.0), 4)
     run_cache_assisted = bool(run_ws_bytes < COLD_DRAM_THRESHOLD_BYTES)
@@ -2384,6 +2420,8 @@ def evaluate_abba_pair(
         threads=run_threads,
         cold_pool_mib=cold_pool_mib,
         cold_pool_slots=run_pool_slots,
+        cold_pool_visited_slots=run_visited_slots,
+        effective_working_set_bytes=run_ws_bytes,
         effective_working_set_mib=run_ws_mib,
         cache_assisted=run_cache_assisted,
     )
@@ -2421,6 +2459,8 @@ def measure_aa_noise_floor(
         "threads": aa.threads,
         "cold_pool_mib": aa.cold_pool_mib,
         "cold_pool_slots": aa.cold_pool_slots,
+        "cold_pool_visited_slots": aa.cold_pool_visited_slots,
+        "effective_working_set_bytes": aa.effective_working_set_bytes,
         "effective_working_set_mib": aa.effective_working_set_mib,
         "cache_assisted": aa.cache_assisted,
         "baseline_id": baseline.genome_id(),
@@ -2537,13 +2577,11 @@ def search_baremetal_cpu_kernels(
     validate_isa_for_host(base.isa)
     traffic = compute_cpu_matvec_traffic_bytes(quant_type, m, k)
     pool_slots = compute_cold_pool_slots(int(traffic["weight_bytes"]), cold_pool_mib)
-    effective_ws_bytes = (
+    allocated_ws_bytes = (
         int(traffic["weight_bytes"]) * pool_slots
         + int(traffic["activation_bytes"])
         + int(traffic["output_bytes"])
     )
-    effective_ws_mib = round(effective_ws_bytes / (1024.0 * 1024.0), 4)
-    cache_assisted = bool(effective_ws_bytes < COLD_DRAM_THRESHOLD_BYTES)
     aa_cal = measure_aa_noise_floor(
         base,
         m=m,
@@ -2674,13 +2712,25 @@ def search_baremetal_cpu_kernels(
 
     baseline_gbps = float(aa_cal["baseline_gbps"])
     best_gbps = float(best_eval.b_gbps) if best_eval is not None else baseline_gbps
-    dram_resident_shape = bool(effective_ws_bytes >= COLD_DRAM_THRESHOLD_BYTES)
+    if best_eval is not None:
+        measured_ws_bytes = int(best_eval.effective_working_set_bytes)
+        measured_ws_mib = float(best_eval.effective_working_set_mib)
+        measured_visited_slots = int(best_eval.cold_pool_visited_slots)
+        measured_cache_assisted = bool(best_eval.cache_assisted)
+    else:
+        measured_ws_bytes = int(aa_cal["effective_working_set_bytes"])
+        measured_ws_mib = float(aa_cal["effective_working_set_mib"])
+        measured_visited_slots = int(aa_cal["cold_pool_visited_slots"])
+        measured_cache_assisted = bool(aa_cal["cache_assisted"])
+    dram_resident_shape = bool(
+        (not measured_cache_assisted) and (measured_ws_bytes >= COLD_DRAM_THRESHOLD_BYTES)
+    )
     pct_stream_roof: Optional[float] = (
         round((best_gbps / empirical_dram_roof_gbps) * 100.0, 2)
         if (empirical_dram_roof_gbps is not None and empirical_dram_roof_gbps > 0.0)
         else None
     )
-    calibration_status = classify_calibration_status(pct_stream_roof, effective_ws_bytes)
+    calibration_status = classify_calibration_status(pct_stream_roof, measured_ws_bytes)
 
     return {
         "quant_type": quant_type,
@@ -2688,9 +2738,11 @@ def search_baremetal_cpu_kernels(
         "threads": eff_threads,
         "cold_pool_mib": cold_pool_mib,
         "cold_pool_slots": pool_slots,
-        "effective_working_set_bytes": effective_ws_bytes,
-        "effective_working_set_mib": effective_ws_mib,
-        "cache_assisted": cache_assisted,
+        "cold_pool_visited_slots": measured_visited_slots,
+        "allocated_working_set_bytes": allocated_ws_bytes,
+        "effective_working_set_bytes": measured_ws_bytes,
+        "effective_working_set_mib": measured_ws_mib,
+        "cache_assisted": measured_cache_assisted,
         "shape": {"m": m, "k": k},
         "traffic_bytes": traffic,
         "dram_resident_shape": dram_resident_shape,

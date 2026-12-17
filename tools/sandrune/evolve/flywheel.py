@@ -458,6 +458,7 @@ class AbbaMeasurement:
     random_control_budget: Optional[int] = None
     random_control_ok: Optional[bool] = None
     random_control_parity_ok: Optional[bool] = None
+    cold_pool_bytes: Optional[int] = None
     error: str = ""
 
     def speedup_pct(self) -> float:
@@ -487,6 +488,7 @@ class AbbaMeasurement:
             "random_control_budget": self.random_control_budget,
             "random_control_ok": self.random_control_ok,
             "random_control_parity_ok": self.random_control_parity_ok,
+            "cold_pool_bytes": self.cold_pool_bytes,
             "eval_source": self.eval_source,
             "error": self.error,
         }
@@ -527,6 +529,8 @@ def validate_abba_measurement(meas: AbbaMeasurement) -> AbbaMeasurement:
         _strict_bool(meas.random_control_ok, "measurement.random_control_ok")
     if meas.random_control_parity_ok is not None:
         _strict_bool(meas.random_control_parity_ok, "measurement.random_control_parity_ok")
+    if meas.cold_pool_bytes is not None:
+        _strict_non_bool_int(meas.cold_pool_bytes, "measurement.cold_pool_bytes", min_val=0)
     _strict_str(meas.eval_source, "measurement.eval_source")
     if type(meas.error) is not str:
         raise ValueError(f"measurement.error must be str, got {type(meas.error).__name__}")
@@ -2277,6 +2281,7 @@ def _eval_candidate_remote_abba(
             random_control_budget=None if remote_random_control is None else int(remote_random_control.budget),
             random_control_ok=None if remote_random_control is None else bool(remote_random_control.ok),
             random_control_parity_ok=None if remote_random_control is None else bool(remote_random_control.parity_ok),
+            cold_pool_bytes=res.cold_pool_bytes,
             eval_source=eval_source,
             error=err_msg or "remote_abba_failed",
         )
@@ -2309,6 +2314,7 @@ def _eval_candidate_remote_abba(
         random_control_budget=None if remote_random_control is None else int(remote_random_control.budget),
         random_control_ok=None if remote_random_control is None else bool(remote_random_control.ok),
         random_control_parity_ok=None if remote_random_control is None else bool(remote_random_control.parity_ok),
+        cold_pool_bytes=res.cold_pool_bytes,
         eval_source=eval_source,
         error="",
     )
@@ -2736,6 +2742,15 @@ def run_flywheel_generation(
             if r not in reasons:
                 reasons.append(r)
 
+        cand_sol_r = verdict.sol_score.sol_ratio if verdict.sol_score is not None else 0.0
+        cand_ws_bytes = int(meas.cold_pool_bytes) if meas.cold_pool_bytes is not None else None
+        cand_anomaly_limit = (
+            1.005 if (cand_ws_bytes is not None and cand_ws_bytes >= 64 * 1024 * 1024) else 1.000
+        )
+        if cand_sol_r > cand_anomaly_limit:
+            if "roof_calibration_anomaly_over_100" not in reasons:
+                reasons.append("roof_calibration_anomaly_over_100")
+
         admitted = bool(verdict.admitted and len(reasons) == 0 and verdict.candidate is not None)
         inserted = False
         reg_ok = (meas.reg_count is not None and meas.reg_count > 0) or (
@@ -3110,7 +3125,36 @@ def run_flywheel_loop(
             rep = replace(rep, stagnation_streak=stagnation_streak)
             generations.append(rep)
 
-            if global_best_sol > 1.005:
+            any_candidate_anomaly = False
+            for out_c in rep.outcomes:
+                if "roof_calibration_anomaly_over_100" in out_c.reasons:
+                    any_candidate_anomaly = True
+                    break
+                c_adm = out_c.admission
+                c_sol = (
+                    float(c_adm.sol_score.sol_ratio)
+                    if (c_adm is not None and c_adm.sol_score is not None)
+                    else 0.0
+                )
+                c_ws = (
+                    int(out_c.measurement.cold_pool_bytes)
+                    if (out_c.measurement is not None and out_c.measurement.cold_pool_bytes is not None)
+                    else None
+                )
+                c_lim = 1.005 if (c_ws is not None and c_ws >= 64 * 1024 * 1024) else 1.000
+                if c_sol > c_lim:
+                    any_candidate_anomaly = True
+                    break
+
+            measured_ws_bytes: Optional[int] = None
+            if (
+                global_best is not None
+                and global_best.measurement is not None
+                and global_best.measurement.cold_pool_bytes is not None
+            ):
+                measured_ws_bytes = int(global_best.measurement.cold_pool_bytes)
+            anomaly_limit = 1.005 if (measured_ws_bytes is not None and measured_ws_bytes >= 64 * 1024 * 1024) else 1.000
+            if any_candidate_anomaly or global_best_sol > anomaly_limit:
                 stopped_reason = "roof_calibration_anomaly_over_100"
                 break
             if global_best_sol >= config.target_sol_ratio:
@@ -3215,7 +3259,7 @@ def run_flywheel_loop(
     exp_path_str: Optional[str] = None
     exp_sha: Optional[str] = None
     apply_ok: Optional[bool] = None
-    if config.export_patch_path is not None:
+    if config.export_patch_path is not None and stopped_reason != "roof_calibration_anomaly_over_100":
         exp_p, exp_sha, apply_ok = export_verified_flywheel_patch(
             archive,
             gpu_prof,

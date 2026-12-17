@@ -292,6 +292,22 @@ class TestIOSBridgeAndABISymmetry(unittest.TestCase):
         self.assertIn("XCTestCase", tests_swift)
         self.assertIn("testJetsamBudget", tests_swift)
         self.assertIn("testEngineLifecycle", tests_swift)
+        self.assertIn("testViewModelClearsLoadedModelIDWhenReplacementLoadFails", tests_swift)
+
+        state_swift = (IOS_DIR / "Sources" / "SandruneKit" / "UI" / "SandruneMobileState.swift").read_text(
+            encoding="utf-8"
+        )
+        m_load_catch = re.search(
+            r"public\s+func\s+loadModel\b.*?catch\s*\{(?P<catch_body>.*?)\}",
+            state_swift,
+            re.S,
+        )
+        self.assertIsNotNone(m_load_catch, "Missing catch block in SandruneMobileState.swift loadModel")
+        self.assertIn(
+            "loadedModelID = nil",
+            m_load_catch.group("catch_body") if m_load_catch is not None else "",
+            "loadModel catch block must clear loadedModelID = nil after failed replacement load",
+        )
 
     def test_ios_posix_compatibility_guards(self) -> None:
         loader = MODEL_LOADER_CPP.read_text(encoding="utf-8")

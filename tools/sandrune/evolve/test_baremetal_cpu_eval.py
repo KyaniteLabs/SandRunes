@@ -487,10 +487,94 @@ class TestBaremetalCpuEval(unittest.TestCase):
             self.assertEqual(rep["empirical_dram_roof_gbps"], 23.19)
             self.assertEqual(rep["pct_stream_roof"], round((rep["best_gbps"] / 23.19) * 100.0, 2))
             self.assertGreater(rep["cold_pool_slots"], 1)
-            self.assertGreaterEqual(rep["effective_working_set_mib"], 16.0)
+            self.assertEqual(rep["cold_pool_visited_slots"], 16)
+            self.assertGreaterEqual(rep["allocated_working_set_bytes"], 16 * 1024 * 1024)
+            self.assertLess(rep["effective_working_set_mib"], 16.0)
             self.assertTrue(rep["cache_assisted"])
             self.assertFalse(rep["dram_resident_shape"])
             self.assertIn(rep["calibration_status"], ("valid_dram_bound", "cache_assisted_over_100"))
+
+    def test_visited_working_set_gating_q4_0_m512_k512_cold_pool_64(self) -> None:
+        from unittest import mock
+
+        if not (shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")):
+            self.skipTest("No host C compiler available")
+
+        host_isa = bce.detect_host_isa()
+        # Mock an empirical STREAM roof below achieved cache-assisted GB/s so pct_stream_roof > 100%
+        low_stream = {
+            "ok": True,
+            "threads": 2,
+            "size_mib": 64,
+            "array_bytes": 67108864,
+            "rounds": 3,
+            "stream_read_gbps": 1.0,
+            "stream_copy_gbps": 1.0,
+            "stream_triad_gbps": 1.0,
+            "empirical_dram_roof_gbps": 1.0,
+            "empirical_roof_source": "stream_read",
+        }
+        with mock.patch.object(bce, "measure_cpu_stream_roof", return_value=low_stream):
+            rep = bce.search_baremetal_cpu_kernels(
+                "q4_0",
+                isa=host_isa,
+                m=512,
+                k=512,
+                budget=1,
+                rounds=6,
+                iters_per_sample=10,
+                threads=2,
+                cold_pool_mib=64,
+                seed=7,
+            )
+
+        # q4_0 m=512 k=512: weight=147,456 B; rounds=6 iters=10 visits 240 slots (~33.75 MiB < 64 MiB allocated)
+        self.assertGreaterEqual(rep["allocated_working_set_bytes"], 64 * 1024 * 1024)
+        self.assertEqual(rep["cold_pool_visited_slots"], 240)
+        self.assertLess(rep["effective_working_set_bytes"], bce.COLD_DRAM_THRESHOLD_BYTES)
+        self.assertAlmostEqual(rep["effective_working_set_mib"], 33.7525, places=2)
+        self.assertFalse(rep["dram_resident_shape"])
+        self.assertTrue(rep["cache_assisted"])
+        self.assertGreater(rep["pct_stream_roof"], 100.0)
+        self.assertEqual(rep["calibration_status"], "cache_assisted_over_100")
+        self.assertFalse(rep["meets_roof_floor"])
+        self.assertFalse(rep["meets_roof_goal"])
+
+    def test_host_available_ram_fallbacks_when_proc_meminfo_missing(self) -> None:
+        import os
+        import subprocess
+        from unittest import mock
+
+        gib = 1024 * 1024 * 1024
+
+        # 1. macOS fallback via sysctl -n hw.memsize when /proc/meminfo is absent
+        fake_sysctl = subprocess.CompletedProcess(["sysctl", "-n", "hw.memsize"], 0, stdout=f"{16 * gib}\n", stderr="")
+        with mock.patch.object(bce.Path, "is_file", return_value=False), \
+             mock.patch.object(bce.platform, "system", return_value="Darwin"), \
+             mock.patch.object(bce.subprocess, "run", return_value=fake_sysctl) as m_run:
+            avail = bce._host_available_ram_bytes()
+            self.assertEqual(avail, 16 * gib)
+            m_run.assert_called_once()
+            # Requesting 12 GiB cold pool on 16 GiB host must clamp to avail // 2 = 8 GiB
+            slots = bce.compute_cold_pool_slots(1024 * 1024, 12 * 1024)
+            self.assertEqual(slots, min(bce.MAX_COLD_POOL_SLOTS, 8 * 1024))
+
+        # 2. POSIX os.sysconf fallback when /proc/meminfo is absent and non-Darwin (or sysctl fails)
+        def fake_sysconf(name: str) -> int:
+            if name == "SC_PHYS_PAGES":
+                return 2 * 1024 * 1024
+            if name == "SC_PAGE_SIZE":
+                return 4096
+            raise ValueError(name)
+
+        with mock.patch.object(bce.Path, "is_file", return_value=False), \
+             mock.patch.object(bce.platform, "system", return_value="FreeBSD"), \
+             mock.patch.object(os, "sysconf", side_effect=fake_sysconf):
+            avail_posix = bce._host_available_ram_bytes()
+            self.assertEqual(avail_posix, 8 * gib)
+            # Requesting 6 GiB cold pool on 8 GiB host must clamp to avail // 2 = 4 GiB
+            slots_posix = bce.compute_cold_pool_slots(2 * 1024 * 1024, 6 * 1024)
+            self.assertEqual(slots_posix, 2048)
 
 
 if __name__ == "__main__":

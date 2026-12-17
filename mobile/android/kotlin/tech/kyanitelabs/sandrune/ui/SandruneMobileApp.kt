@@ -38,8 +38,10 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,18 +80,35 @@ import kotlin.math.max
 @Composable
 fun SandruneMobileApp(
     modifier: Modifier = Modifier,
-    controller: SandruneEngineController = remember { SandruneEngineController() },
+    externalController: SandruneEngineController? = null,
     initialState: SandruneUiState = SandruneUiState()
 ) {
-    var uiState by remember { mutableStateOf(initialState) }
-    var nextMsgId by remember { mutableLongStateOf(1L) }
-    val scope = rememberCoroutineScope()
-    val haptic = LocalHapticFeedback.current
-
-    LaunchedEffect(Unit) {
-        val mem = controller.queryMemory()
-        uiState = uiState.copy(memorySnapshot = mem)
+    val ownedController = remember(externalController) {
+        if (externalController == null) SandruneEngineController() else null
     }
+    val controller = externalController ?: ownedController!!
+
+    DisposableEffect(ownedController) {
+        onDispose {
+            ownedController?.close()
+        }
+    }
+
+    key(controller) {
+        val uiStateHolder = remember(controller) { mutableStateOf(initialState) }
+        val uiState = uiStateHolder.value
+        fun updateUiState(transform: (SandruneUiState) -> SandruneUiState) {
+            uiStateHolder.value = transform(uiStateHolder.value)
+        }
+
+        var nextMsgId by remember(controller) { mutableLongStateOf(1L) }
+        val scope = rememberCoroutineScope()
+        val haptic = LocalHapticFeedback.current
+
+        LaunchedEffect(controller) {
+            val mem = controller.queryMemory()
+            updateUiState { it.copy(memorySnapshot = mem) }
+        }
 
     SilicaTheme(themeMode = uiState.themeMode) {
         val colors = LocalSilicaColors.current
@@ -105,7 +124,7 @@ fun SandruneMobileApp(
                     onRefresh = {
                         scope.launch {
                             val mem = controller.queryMemory()
-                            uiState = uiState.copy(memorySnapshot = mem)
+                            updateUiState { it.copy(memorySnapshot = mem) }
                         }
                     }
                 )
@@ -115,7 +134,7 @@ fun SandruneMobileApp(
                     activeTab = uiState.activeTab,
                     onSelectTab = { tab ->
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        uiState = uiState.copy(activeTab = tab)
+                        updateUiState { it.copy(activeTab = tab) }
                     }
                 )
             }
@@ -129,46 +148,54 @@ fun SandruneMobileApp(
                 when (uiState.activeTab) {
                     SandruneMobileTab.CHAT -> ChatScreen(
                         state = uiState,
-                        onPromptChange = { uiState = uiState.copy(promptDraft = it) },
+                        onPromptChange = { draft -> updateUiState { it.copy(promptDraft = draft) } },
                         onOpenModels = {
-                            uiState = uiState.copy(activeTab = SandruneMobileTab.MODELS)
+                            updateUiState { it.copy(activeTab = SandruneMobileTab.MODELS) }
                         },
                         onClear = {
-                            uiState = uiState.copy(messages = emptyList(), statusError = null)
+                            updateUiState { it.copy(messages = emptyList(), statusError = null) }
                         },
                         onSend = {
-                            val prompt = uiState.promptDraft.trim()
-                            if (prompt.isEmpty() || uiState.isGenerating) return@ChatScreen
+                            val current = uiStateHolder.value
+                            val prompt = current.promptDraft.trim()
+                            if (prompt.isEmpty() || current.isGenerating || current.isLoadingModel) return@ChatScreen
+                            val maxTokensSnapshot = current.maxTokens
                             val userMsg = ChatMessage(nextMsgId++, ChatRole.USER, prompt)
-                            uiState = uiState.copy(
-                                promptDraft = "",
-                                isGenerating = true,
-                                statusError = null,
-                                messages = uiState.messages + userMsg
-                            )
+                            updateUiState {
+                                it.copy(
+                                    promptDraft = "",
+                                    isGenerating = true,
+                                    statusError = null,
+                                    messages = it.messages + userMsg
+                                )
+                            }
                             scope.launch {
                                 val startMs = System.nanoTime()
-                                val res = controller.generate(prompt, uiState.maxTokens)
+                                val res = controller.generate(prompt, maxTokensSnapshot)
                                 val elapsedSec = max(0.001f, (System.nanoTime() - startMs) / 1_000_000_000f)
                                 res.fold(
                                     onSuccess = { output ->
                                         val approxTokens = max(1, output.trim().split(Regex("\\s+")).size)
                                         val tps = approxTokens / elapsedSec
                                         val botMsg = ChatMessage(nextMsgId++, ChatRole.ASSISTANT, output, tps)
-                                        uiState = uiState.copy(
-                                            isGenerating = false,
-                                            lastTokensPerSecond = tps,
-                                            messages = uiState.messages + botMsg
-                                        )
+                                        updateUiState {
+                                            it.copy(
+                                                isGenerating = false,
+                                                lastTokensPerSecond = tps,
+                                                messages = it.messages + botMsg
+                                            )
+                                        }
                                     },
                                     onFailure = { err ->
                                         val msg = err.message ?: "Generation failed"
                                         val sysMsg = ChatMessage(nextMsgId++, ChatRole.SYSTEM, msg)
-                                        uiState = uiState.copy(
-                                            isGenerating = false,
-                                            statusError = msg,
-                                            messages = uiState.messages + sysMsg
-                                        )
+                                        updateUiState {
+                                            it.copy(
+                                                isGenerating = false,
+                                                statusError = msg,
+                                                messages = it.messages + sysMsg
+                                            )
+                                        }
                                     }
                                 )
                             }
@@ -178,58 +205,81 @@ fun SandruneMobileApp(
                     SandruneMobileTab.SILICON -> SiliconTelemetryScreen(
                         state = uiState,
                         onCycleWaveMode = {
-                            val next = (uiState.waveModeIndex + 1) % ChladniMode.canonicalModes.size
-                            uiState = uiState.copy(waveModeIndex = next)
+                            updateUiState {
+                                val next = (it.waveModeIndex + 1) % ChladniMode.canonicalModes.size
+                                it.copy(waveModeIndex = next)
+                            }
                         },
                         onSelectKernel = { idx ->
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            uiState = uiState.copy(selectedKernelIndex = idx)
+                            updateUiState { it.copy(selectedKernelIndex = idx) }
                         },
                         onSelectBackend = { backend ->
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            uiState = uiState.copy(backend = backend)
+                            updateUiState { it.copy(backend = backend) }
                         }
                     )
 
                     SandruneMobileTab.MODELS -> ModelsSettingsScreen(
                         state = uiState,
                         onSelectModel = { id ->
-                            uiState = uiState.copy(selectedModelId = id)
+                            updateUiState { it.copy(selectedModelId = id) }
                         },
                         onToggleLoadModel = { entry ->
-                            if (uiState.loadedModelId == entry.id) {
+                            val current = uiStateHolder.value
+                            if (current.isLoadingModel || current.isGenerating) return@ModelsSettingsScreen
+                            if (current.loadedModelId == entry.id) {
+                                updateUiState { it.copy(isLoadingModel = true, statusError = null) }
                                 scope.launch {
-                                    controller.unloadModel()
-                                    uiState = uiState.copy(loadedModelId = null, statusError = null)
+                                    try {
+                                        controller.unloadModel()
+                                    } finally {
+                                        updateUiState {
+                                            it.copy(
+                                                isLoadingModel = false,
+                                                loadedModelId = null,
+                                                statusError = null
+                                            )
+                                        }
+                                    }
                                 }
                             } else {
                                 val path = entry.filePath
                                 if (path.isNullOrBlank()) {
-                                    uiState = uiState.copy(
-                                        statusError = "Select a local GGUF file path for ${entry.name} before loading."
-                                    )
+                                    updateUiState {
+                                        it.copy(
+                                            statusError = "Select a local GGUF file path for ${entry.name} before loading."
+                                        )
+                                    }
                                 } else {
-                                    uiState = uiState.copy(isLoadingModel = true, statusError = null)
+                                    val ctxSize = current.contextSize
+                                    val nGpu = current.gpuLayers
+                                    updateUiState { it.copy(isLoadingModel = true, statusError = null) }
                                     scope.launch {
                                         val res = controller.loadModel(
                                             modelPath = path,
-                                            nCtx = uiState.contextSize,
-                                            nGpuLayers = uiState.gpuLayers
+                                            nCtx = ctxSize,
+                                            nGpuLayers = nGpu
                                         )
                                         res.fold(
                                             onSuccess = { mem ->
                                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                uiState = uiState.copy(
-                                                    isLoadingModel = false,
-                                                    loadedModelId = entry.id,
-                                                    memorySnapshot = mem
-                                                )
+                                                updateUiState {
+                                                    it.copy(
+                                                        isLoadingModel = false,
+                                                        loadedModelId = entry.id,
+                                                        memorySnapshot = mem
+                                                    )
+                                                }
                                             },
                                             onFailure = { err ->
-                                                uiState = uiState.copy(
-                                                    isLoadingModel = false,
-                                                    statusError = err.message ?: "Model load failed"
-                                                )
+                                                updateUiState {
+                                                    it.copy(
+                                                        isLoadingModel = false,
+                                                        loadedModelId = null,
+                                                        statusError = err.message ?: "Model load failed"
+                                                    )
+                                                }
                                             }
                                         )
                                     }
@@ -238,12 +288,13 @@ fun SandruneMobileApp(
                         },
                         onSelectThemeMode = { mode ->
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            uiState = uiState.copy(themeMode = mode)
+                            updateUiState { it.copy(themeMode = mode) }
                         }
                     )
                 }
             }
         }
+    }
     }
 }
 
@@ -522,7 +573,7 @@ private fun ChatScreen(
 
             Button(
                 onClick = onSend,
-                enabled = !state.isGenerating && state.promptDraft.isNotBlank(),
+                enabled = !state.isGenerating && !state.isLoadingModel && state.promptDraft.isNotBlank(),
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = colors.accentCopper,
@@ -865,7 +916,7 @@ private fun ModelsSettingsScreen(
                     )
                     Button(
                         onClick = { onToggleLoadModel(entry) },
-                        enabled = !state.isLoadingModel,
+                        enabled = !state.isLoadingModel && !state.isGenerating,
                         shape = RoundedCornerShape(8.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         colors = ButtonDefaults.buttonColors(

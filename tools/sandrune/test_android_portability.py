@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 from typing import Any, Callable
 from unittest import mock
@@ -676,6 +677,138 @@ def test_ssh_non_regression_and_hygiene() -> None:
             check(leak is None, f"Host path leak in {rel}: {leak.group(0) if leak else ''}")
 
 
+def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int]:
+    """Return substring inside balanced parens starting at open_idx and index of closing ')'."""
+    depth = 0
+    in_str = False
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return text[open_idx + 1 : i], i
+        i += 1
+    fail(f"Unbalanced '(' starting at offset {open_idx}")
+    return "", n
+
+
+def _split_top_level_args(arg_text: str) -> list[str]:
+    """Split comma-separated Kotlin arguments while ignoring nested parens/brackets/strings."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_str = False
+    i = 0
+    n = len(arg_text)
+    while i < n:
+        ch = arg_text[i]
+        if in_str:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(arg_text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+                buf.append(ch)
+            elif ch in "([{":
+                depth += 1
+                buf.append(ch)
+            elif ch in ")]}":
+                depth -= 1
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                part = "".join(buf).strip()
+                if part:
+                    parts.append(part)
+                buf = []
+            else:
+                buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def test_silicon_kernel_record_and_ui_lifecycle_contracts() -> None:
+    kt_root = REPO_ROOT / "mobile/android/kotlin"
+    state_kt = (kt_root / "tech/kyanitelabs/sandrune/ui/SandruneMobileState.kt").read_text(encoding="utf-8")
+    app_kt = (kt_root / "tech/kyanitelabs/sandrune/ui/SandruneMobileApp.kt").read_text(encoding="utf-8")
+
+    # 1. Extract declared constructor parameters of data class SiliconKernelRecord
+    decl_match = re.search(r"\bdata\s+class\s+SiliconKernelRecord\s*\(", state_kt)
+    check(decl_match is not None, "Could not locate data class SiliconKernelRecord declaration")
+    assert_open_idx = decl_match.end() - 1 if decl_match is not None else 0
+    decl_body, _ = _extract_balanced_parens(state_kt, assert_open_idx)
+    declared_params = set(re.findall(r"\b(?:val|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:", decl_body))
+    check(
+        declared_params
+        == {"id", "kernelName", "bandwidthGBs", "roofPercent", "dramReferenceGBs", "isSLCCacheAssisted"},
+        f"Unexpected SiliconKernelRecord declared params: {sorted(declared_params)}",
+    )
+
+    # 2. Verify every SiliconKernelRecord(...) call in mobile/android/kotlin/ uses only declared named params
+    call_count = 0
+    for kt_file in sorted(kt_root.rglob("*.kt")):
+        src = kt_file.read_text(encoding="utf-8")
+        for m in re.finditer(r"\bSiliconKernelRecord\s*\(", src):
+            prefix = src[max(0, m.start() - 32) : m.start()]
+            if re.search(r"\bdata\s+class\s+$", prefix):
+                continue
+            call_count += 1
+            arg_text, _ = _extract_balanced_parens(src, m.end() - 1)
+            for arg in _split_top_level_args(arg_text):
+                named = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)", arg)
+                if named is not None:
+                    pname = named.group(1)
+                    check(
+                        pname in declared_params,
+                        f"Invalid named argument {pname!r} in SiliconKernelRecord(...) call in {kt_file.relative_to(REPO_ROOT)}",
+                    )
+    check(call_count >= 4, f"Expected >= 4 SiliconKernelRecord(...) calls, found {call_count}")
+
+    # 3. Android controller Mutex serialization (loadModel/unloadModel only; never across generate) + Closeable cleanup
+    check("kotlinx.coroutines.sync.Mutex" in state_kt, "SandruneMobileState.kt must import Mutex")
+    check("kotlinx.coroutines.sync.withLock" in state_kt, "SandruneMobileState.kt must import withLock")
+    check("class SandruneEngineController : Closeable" in state_kt, "SandruneEngineController must implement Closeable")
+    check("override fun close()" in state_kt, "SandruneEngineController must expose close()")
+    m_load = re.search(r"suspend\s+fun\s+loadModel\b(?P<body>.*?)suspend\s+fun\s+generate\b", state_kt, re.S)
+    m_gen = re.search(r"suspend\s+fun\s+generate\b(?P<body>.*?)suspend\s+fun\s+unloadModel\b", state_kt, re.S)
+    m_unload = re.search(r"suspend\s+fun\s+unloadModel\b(?P<body>.*?)override\s+fun\s+close\b", state_kt, re.S)
+    check(m_load is not None and "lifecycleMutex.withLock" in m_load.group("body"), "loadModel must hold lifecycleMutex")
+    check(m_load is not None and ".close()" in m_load.group("body"), "loadModel must defensively close displaced handle")
+    check(m_gen is not None and "lifecycleMutex" not in m_gen.group("body"), "generate must NOT hold lifecycleMutex")
+    check(m_unload is not None and "lifecycleMutex.withLock" in m_unload.group("body"), "unloadModel must hold lifecycleMutex")
+
+    # 4. Android UI stale loadedModelId clearing, button gating, and DisposableEffect cleanup
+    m_fail = re.search(r"onFailure\s*=\s*\{\s*err\s*->(?P<body>.*?)\}", app_kt[app_kt.index("controller.loadModel(") :], re.S)
+    check(m_fail is not None and "loadedModelId = null" in m_fail.group("body"), "loadModel onFailure must clear loadedModelId = null")
+    check(
+        "enabled = !state.isLoadingModel && !state.isGenerating" in app_kt,
+        "Models Load/Unload button must be disabled while isLoadingModel || isGenerating",
+    )
+    check("externalController: SandruneEngineController? = null" in app_kt, "SandruneMobileApp must accept externalController")
+    check("DisposableEffect(ownedController)" in app_kt, "SandruneMobileApp must dispose owned controller via DisposableEffect")
+    check("ownedController?.close()" in app_kt, "DisposableEffect must close only ownedController (not externalController)")
+
+
 def main() -> int:
     tests = (
         test_android_vulkan_loader_ordering_and_guards,
@@ -687,12 +820,45 @@ def main() -> int:
         test_jni_kotlin_gradle_contracts,
         test_android_ci_workflow_pins_and_permissions,
         test_ssh_non_regression_and_hygiene,
+        test_silicon_kernel_record_and_ui_lifecycle_contracts,
     )
     for fn in tests:
         fn()
         print(f"[PASS] {fn.__name__}")
     print(f"ALL ANDROID PORTABILITY TESTS PASSED ({len(tests)}/{len(tests)})")
     return 0
+
+
+class TestAndroidPortability(unittest.TestCase):
+    def test_android_vulkan_loader_ordering_and_guards(self) -> None:
+        test_android_vulkan_loader_ordering_and_guards()
+
+    def test_adb_target_parsing_and_injection_rejection(self) -> None:
+        test_adb_target_parsing_and_injection_rejection()
+
+    def test_adb_shell_snippets_posix_no_awk(self) -> None:
+        test_adb_shell_snippets_posix_no_awk()
+
+    def test_hardware_eval_adb_transport_e2e_mocked(self) -> None:
+        test_hardware_eval_adb_transport_e2e_mocked()
+
+    def test_bench_memory_roof_adb_transport_mocked(self) -> None:
+        test_bench_memory_roof_adb_transport_mocked()
+
+    def test_build_android_script_syntax_and_dry_run(self) -> None:
+        test_build_android_script_syntax_and_dry_run()
+
+    def test_jni_kotlin_gradle_contracts(self) -> None:
+        test_jni_kotlin_gradle_contracts()
+
+    def test_android_ci_workflow_pins_and_permissions(self) -> None:
+        test_android_ci_workflow_pins_and_permissions()
+
+    def test_ssh_non_regression_and_hygiene(self) -> None:
+        test_ssh_non_regression_and_hygiene()
+
+    def test_silicon_kernel_record_and_ui_lifecycle_contracts(self) -> None:
+        test_silicon_kernel_record_and_ui_lifecycle_contracts()
 
 
 if __name__ == "__main__":
