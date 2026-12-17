@@ -200,6 +200,23 @@ python3 tools/sandrune/bench_matrix.py sampling-table
 
 ---
 
+## Late-December 2026 Multi-Hardware Optimization Receipts (PRs #93-#103)
+
+All speedups below were verified by A/B or symmetric ABBA on live physical hardware before merge:
+
+| Target Hardware | PR | Optimization | Real Workload / Kernel | Before -> After | Gain |
+| :--- | :---: | :--- | :--- | :---: | ---: |
+| **Apple M1 Metal** (`MTL0`) | `#99` | Evolve MSL `simdgroup_matrix` 8x8 (`f32acc`) | `f16` / `f32` `2048x512x2048` matmul | `33.7` -> `1,423.9` / `1,477.8 GFLOPS` | **42.3x / 43.8x** |
+| **Apple M1 Metal** (`MTL0`) | `#103` | Cooperative 4-bit FP32 threadgroup LUT (`Q1_0`) | `Bonsai-27B-Q1_0` (`tg64`, `fa=1`) | `9.46 +/- 0.01` -> `11.37 +/- 0.01 t/s` | **+20.2%** |
+| **Apple M1 Metal** (`MTL0`) | `#95` | Evolve MSL 128-bit coalesced loads + 64-bit idx | `f16` cold-roof matvec (`61.29 GB/s` roof) | `96.95%` -> `99.66%` roof (`565.1` -> `549.7 us`) | **+2.8%** |
+| **Intel UHD Gen9** (`ANV`) | `#98` | `DMMV_WG_SIZE_SUBGROUP` above `m=512` (quantized) | `LFM2.5-1.2B Q8_0` / `LFM3-1.7B Q4_K_M` (`tg64`) | `7.26` -> `8.29 t/s` / `8.83` -> `9.80 t/s` | **+14.2% / +11.0%** |
+| **Apple M1 Pro** (stock Honeykrisp) | `#97` | `ROLL_SCALAR_K` on stock non-coopmat `BK=32` | `Qwopus3.5-4B` / `LFM3-1.7B` (`pp512`); `q6_K` matmul | `150.48` -> `166.29` / `405.18` -> `430.94 t/s` (`+22.0%` `q6_K`) | **+10.5% / +6.4%** |
+| **Steam Deck RDNA2** (`RADV`) | `#94` `#96` `#101` | SwiGLU decode + `m<=8192` lift + GDN LDS prefill + Qwen4 PLE `conv_2d_dw_direct` | `Qwen4-35B-A3B-IQ2XXS` (`pp512`, `d=0`) | `157.68` -> `191.18 +/- 0.55 t/s` (`tg64`: `21.31` -> `21.83 t/s`) | **+21.2% (`pp512`)** |
+| **Steam Deck RDNA2** (`RADV`) | `#96` | `GATED_DELTA_NET` LDS chunked prefill (`SG=32/64`) | `Qwen3.5-4B` / `Qwen3.5-9B` (`pp2048`) | `250.80` -> `259.35 t/s` (`+3.41%` / `+2.58%`) | **+3.4% / +2.6%** |
+| **Cross-Platform** | `#93` `#100` `#102` | Upstream `#34985/#34789/#34957/#34973/#34898/#34679/#34678/#34737/#34164/#34911/#34202` | Allocator, misaligned MMID, Snake, Metal FA, MoE cache, shared draft compute buffers | Correctness + VRAM sharing | Verified |
+
+---
+
 ## Reproduce Any Benchmark
 
 ```bash
