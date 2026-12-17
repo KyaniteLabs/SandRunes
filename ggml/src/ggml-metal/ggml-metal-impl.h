@@ -34,7 +34,10 @@
 #define Q1_0_LUT_SMEM   (Q1_0_LUT_GROUPS * Q1_0_LUT_STRIDE * 4)
 
 #define N_R0_Q2_0 8
-#define N_SG_Q2_0 2
+#define N_SG_Q2_0 8
+#define Q2_0_LUT_GROUPS 256
+#define Q2_0_LUT_STRIDE 17
+#define Q2_0_LUT_SMEM   (Q2_0_LUT_GROUPS * Q2_0_LUT_STRIDE * 4)
 
 #define N_R0_Q4_0 4
 #define N_SG_Q4_0 2
