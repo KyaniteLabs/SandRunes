@@ -575,3 +575,16 @@ class SandruneEngineController : Closeable {
         previous?.close()
     }
 }
+
+internal fun mergeDraftAndTranscript(
+    originalDraft: String,
+    finalizedSegments: List<String>,
+    activeInterim: String
+): String {
+    val tail = (finalizedSegments + activeInterim).map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
+    val separator = if (tail.isNotEmpty() && originalDraft.lastOrNull()?.isWhitespace() == false) " " else ""
+    return originalDraft + separator + tail
+}
+
+internal fun acceptSpeechResult(sessionId: Long, activeSessionId: Long?, finishing: Boolean, final: Boolean) =
+    sessionId == activeSessionId && (!finishing || final)

@@ -8,13 +8,13 @@ Users explicitly opt in with:
   sandrune ui serve
 
 Pure Python 3 standard library -- zero third-party dependencies, zero Electron.
-All GET routes are read-only. The only POST routes are the Code Mode pair
-(/api/code/exec, /api/code/agent); they are localhost + same-origin only and
-refuse to run when the optional code_mode.py SDK module is not installed.
+All GET routes are read-only. Code Mode and offline dictation (/api/stt/*) accept bounded
+same-origin POSTs on loopback only.
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import http.server
 import importlib.machinery
@@ -24,6 +24,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shlex
 import socket
 import stat
@@ -40,8 +41,7 @@ UI_MAX_BUNDLE_BYTES = 280 * 1024
 INDEX_FILENAME = "index.html"
 MANIFEST_FILENAME = "manifest.json"
 
-# Code Mode (Pi-style typed `sr` SDK) HTTP surface. These are the only routes
-# that accept POST; they are same-origin + localhost-only and bounded.
+# Code Mode (Pi-style typed `sr` SDK) HTTP surface.
 CODE_SDK_ROUTE = "/api/code/sdk"
 CODE_EXEC_ROUTE = "/api/code/exec"
 CODE_AGENT_ROUTE = "/api/code/agent"
@@ -1076,6 +1076,28 @@ class LiveProbeProvider:
         }
 
 
+_stt_import_lock = threading.Lock()
+
+
+@functools.lru_cache(maxsize=1)
+def _recognizer_class():
+    for directory in _code_mode_search_dirs():
+        path = Path(directory) / "local_stt.py"
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("local_stt", path)
+            if spec and spec.loader:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module.Recognizer
+    raise RuntimeError("Local speech module unavailable")
+
+
+def _new_recognizer():
+    with _stt_import_lock:
+        recognizer = _recognizer_class()
+    return recognizer()
+
+
 class _SandruneUIHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -1087,9 +1109,46 @@ class _SandruneUIHTTPServer(http.server.ThreadingHTTPServer):
         provider: LiveProbeProvider,
     ) -> None:
         self.address_family = socket.AF_INET6 if ":" in str(server_address[0]) else socket.AF_INET
+        self.stt_lock = threading.Lock()
+        self.stt_sessions = {}
         self.index_html = index_html
         self.provider = provider
         super().__init__(server_address, _SandruneUIRequestHandler)
+
+    def feed_stt(self, token, pcm):
+        expired = 404, {"error": "stt_expired"}
+        with self.stt_lock:
+            session = self.stt_sessions.get(token)
+        if session is None:
+            return expired
+        decoder, _, decode_lock = session
+        # Serialize only this decoder. Close and eviction must not wait on audio.
+        with decode_lock:
+            with self.stt_lock:
+                if token not in self.stt_sessions:
+                    return expired
+            try:
+                result = decoder.feed(pcm)
+            except Exception:
+                # Backend errors may contain private speech.
+                with self.stt_lock:
+                    self.stt_sessions.pop(token, None)
+                return 503, {"error": "local_unavailable"}
+            with self.stt_lock:
+                if token not in self.stt_sessions:
+                    return expired
+                self.stt_sessions[token] = (decoder, time.monotonic(), decode_lock)
+            return 200, result
+
+    def service_actions(self):
+        # Reclaim abandoned sessions even if the tab dies during model loading.
+        if self.stt_lock.acquire(blocking=False):
+            try:
+                for token, (_, last, _) in list(self.stt_sessions.items()):
+                    if time.monotonic() - last > 120:
+                        del self.stt_sessions[token]
+            finally:
+                self.stt_lock.release()
 
 
 class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -1259,7 +1318,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             405,
             {
                 "error": "method_not_allowed",
-                "detail": "Only /api/code/exec and /api/code/agent accept POST; all other routes are read-only",
+                "detail": "Only /api/code/exec, /api/code/agent and /api/stt/* accept POST",
             },
             extra_headers={"Allow": "GET, HEAD"},
         )
@@ -1365,8 +1424,64 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+    def _handle_stt(self, route):
+        host = f"127.0.0.1:{self.server.server_port}"
+        required = {"Host": host, "Origin": "http://" + host, "X-Sandrune-STT": "1",
+                    "Content-Type": "application/octet-stream"}
+        if (self.client_address[0] != "127.0.0.1" or self.server.server_address[0] != "127.0.0.1"
+                or any(self.headers.get_all(k) != [v] for k, v in required.items())
+                or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"):
+            self.close_connection = True
+            self._send_json(403, {"error": "loopback_only"})
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if ("Transfer-Encoding" in self.headers or len(lengths) != 1
+                or not re.fullmatch("[0-9]{1,5}", lengths[0])):
+            self.close_connection = True
+            self._send_json(400, {"error": "invalid_length"})
+            return
+        size = int(lengths[0])
+        chunk = route == "/api/stt/chunk"
+        if size % 2 or size > 32000 or bool(size) != chunk:
+            self.close_connection = True
+            self._send_json(400, {"error": "invalid_pcm"})
+            return
+        pcm = self.rfile.read(size)
+        if len(pcm) != size:
+            self.close_connection = True
+            self._send_json(400, {"error": "truncated_body"})
+            return
+        token = self.headers.get("X-STT-Session", "")
+        sessions = self.server.stt_sessions
+        status, result = 200, {}
+        if route == "/api/stt/start":
+            try:
+                decoder = _new_recognizer()
+            except Exception:
+                status, result = 503, {"error": "local_unavailable"}
+            else:
+                token = secrets.token_urlsafe(24)
+                with self.server.stt_lock:
+                    if len(sessions) >= 2:
+                        del sessions[next(iter(sessions))]
+                    sessions[token] = (decoder, time.monotonic(), threading.Lock())
+                result = {"session": token}
+        elif chunk:
+            status, result = self.server.feed_stt(token, pcm)
+        else:
+            with self.server.stt_lock:
+                sessions.pop(token, None)
+        self._send_json(status, result)
+
     def do_POST(self) -> None:
         route = urllib.parse.urlsplit(self.path).path
+        if route in ("/api/stt/start", "/api/stt/chunk", "/api/stt/close"):
+            # A browser abort may close the socket during either read or reply.
+            try:
+                self._handle_stt(route)
+            except OSError:
+                self.close_connection = True
+            return
         if route in CODE_POST_ROUTES:
             self._handle_code_post(route)
             return
@@ -1444,7 +1559,7 @@ def serve_ui(
     url = f"http://{host_disp}:{bound_port}/"
     print(f"SandRunes opt-in Web GUI v{st.get('version', UI_VERSION)} ({st.get('bundle_bytes', 0)} bytes)")
     print(f"Serving read-only UI at {url}  (Ctrl+C to stop)")
-    print("Code Mode POST routes are localhost + same-origin only.")
+    print("Code Mode and /api/stt/* POST routes require same-origin loopback access.")
     try:
         if open_browser:
             try:
