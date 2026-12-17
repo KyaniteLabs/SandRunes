@@ -3123,8 +3123,6 @@ def run_flywheel_loop(
                 and global_best.measurement.cold_pool_bytes is not None
             ):
                 measured_ws_bytes = int(global_best.measurement.cold_pool_bytes)
-            elif diagnosis.cold_pool_bytes is not None:
-                measured_ws_bytes = int(diagnosis.cold_pool_bytes)
             anomaly_limit = 1.005 if (measured_ws_bytes is not None and measured_ws_bytes >= 64 * 1024 * 1024) else 1.000
             if global_best_sol > anomaly_limit:
                 stopped_reason = "roof_calibration_anomaly_over_100"
@@ -3231,7 +3229,7 @@ def run_flywheel_loop(
     exp_path_str: Optional[str] = None
     exp_sha: Optional[str] = None
     apply_ok: Optional[bool] = None
-    if config.export_patch_path is not None:
+    if config.export_patch_path is not None and stopped_reason != "roof_calibration_anomaly_over_100":
         exp_p, exp_sha, apply_ok = export_verified_flywheel_patch(
             archive,
             gpu_prof,

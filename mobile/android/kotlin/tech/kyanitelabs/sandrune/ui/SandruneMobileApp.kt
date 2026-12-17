@@ -41,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -86,15 +87,6 @@ fun SandruneMobileApp(
         if (externalController == null) SandruneEngineController() else null
     }
     val controller = externalController ?: ownedController!!
-    val uiStateHolder = remember { mutableStateOf(initialState) }
-    val uiState = uiStateHolder.value
-    fun updateUiState(transform: (SandruneUiState) -> SandruneUiState) {
-        uiStateHolder.value = transform(uiStateHolder.value)
-    }
-
-    var nextMsgId by remember { mutableLongStateOf(1L) }
-    val scope = rememberCoroutineScope()
-    val haptic = LocalHapticFeedback.current
 
     DisposableEffect(ownedController) {
         onDispose {
@@ -102,10 +94,21 @@ fun SandruneMobileApp(
         }
     }
 
-    LaunchedEffect(controller) {
-        val mem = controller.queryMemory()
-        updateUiState { it.copy(memorySnapshot = mem) }
-    }
+    key(controller) {
+        val uiStateHolder = remember(controller) { mutableStateOf(initialState) }
+        val uiState = uiStateHolder.value
+        fun updateUiState(transform: (SandruneUiState) -> SandruneUiState) {
+            uiStateHolder.value = transform(uiStateHolder.value)
+        }
+
+        var nextMsgId by remember(controller) { mutableLongStateOf(1L) }
+        val scope = rememberCoroutineScope()
+        val haptic = LocalHapticFeedback.current
+
+        LaunchedEffect(controller) {
+            val mem = controller.queryMemory()
+            updateUiState { it.copy(memorySnapshot = mem) }
+        }
 
     SilicaTheme(themeMode = uiState.themeMode) {
         val colors = LocalSilicaColors.current
@@ -291,6 +294,7 @@ fun SandruneMobileApp(
                 }
             }
         }
+    }
     }
 }
 

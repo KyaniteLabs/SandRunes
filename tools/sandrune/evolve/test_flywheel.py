@@ -1583,13 +1583,84 @@ class TestFlywheelController(unittest.TestCase):
             with mock.patch.object(flywheel, "run_flywheel_generation", side_effect=fake_run_gen):
                 return flywheel.run_flywheel_loop(cfg, sealed_profile=sealed)
 
+        # Missing measured residency (even when cold_pool_mib=128 requested): MUST fail closed at > 1.000
+        res_unknown = _run_case(cold_pool_mib=128, meas_cold_pool_bytes=None, sol_ratio=1.003)
+        self.assertEqual(res_unknown.stopped_reason, "roof_calibration_anomaly_over_100")
+
         # < 64 MiB (via diagnosis default ~9 MiB): 1.003 > 1.000 MUST fail closed
         res_small = _run_case(cold_pool_mib=0, meas_cold_pool_bytes=None, sol_ratio=1.003)
         self.assertEqual(res_small.stopped_reason, "roof_calibration_anomaly_over_100")
 
         # < 64 MiB reported by vk_runner (even when cold_pool_mib=128 requested): 1.003 > 1.000 MUST fail closed
-        res_meas_small = _run_case(cold_pool_mib=128, meas_cold_pool_bytes=32 * 1024 * 1024, sol_ratio=1.003)
-        self.assertEqual(res_meas_small.stopped_reason, "roof_calibration_anomaly_over_100")
+        # and MUST NOT export an anomalous candidate patch
+        with tempfile.TemporaryDirectory() as td:
+            exp_path = Path(td) / "anomalous.patch"
+            cfg_exp = flywheel.FlywheelConfig(
+                op="mul_mat_vecq",
+                quant_type="q4_K",
+                m=4096,
+                n=1,
+                k=4096,
+                baseline_us=100.0,
+                measured_stream_bw_gbs=200.0,
+                cold_pool_mib=128,
+                target_sol_ratio=0.999,
+                max_generations=2,
+                candidates_per_generation=1,
+                export_patch_path=exp_path,
+            )
+            with mock.patch.object(
+                flywheel,
+                "export_verified_flywheel_patch",
+                side_effect=AssertionError("export must not run after roof_calibration_anomaly_over_100"),
+            ):
+                def _fake_anom(**kwargs: Any) -> Tuple[flywheel.GenerationReport, flywheel.CandidateOutcome, float, float]:
+                    cand = kwargs["candidates"][0]
+                    diag = kwargs["diagnosis"]
+                    meas = replace(_make_meas(diag, speedup_pct=10.0), cold_pool_bytes=32 * 1024 * 1024)
+                    fg = flywheel.FormalGateResult(
+                        candidate_id=cand.genome.genome_id(),
+                        passed=True,
+                        reasons=(),
+                        prefilter=None,
+                        emitted=None,
+                        baseline_emitted=None,
+                        cert=None,
+                        bindings=None,
+                        trace=None,
+                        event_cert=None,
+                        cert_status="PASS",
+                        event_status="PASS",
+                        candidate_spv_sha256="a" * 64,
+                        baseline_spv_sha256="b" * 64,
+                    )
+                    outcome = flywheel.CandidateOutcome(
+                        candidate=cand,
+                        formal_gate=fg,
+                        measurement=meas,
+                        admission=None,
+                        admitted=True,
+                        archive_inserted=True,
+                        reasons=(),
+                    )
+                    rep = flywheel.GenerationReport(
+                        generation=int(kwargs["generation"]),
+                        evaluated_count=1,
+                        formal_rejected_count=0,
+                        admitted_count=1,
+                        best_candidate_id=cand.genome.genome_id(),
+                        best_speedup_pct=10.0,
+                        best_sol_ratio=1.003,
+                        stagnation_streak=0,
+                        outcomes=(outcome,),
+                    )
+                    return rep, outcome, 10.0, 1.003
+
+                with mock.patch.object(flywheel, "run_flywheel_generation", side_effect=_fake_anom):
+                    res_meas_small = flywheel.run_flywheel_loop(cfg_exp, sealed_profile=sealed)
+            self.assertEqual(res_meas_small.stopped_reason, "roof_calibration_anomaly_over_100")
+            self.assertIsNone(res_meas_small.exported_patch_path)
+            self.assertFalse(exp_path.exists())
 
         # >= 64 MiB cold-DRAM run: 1.003 <= 1.005 jitter tolerance reaches ceiling cleanly
         res_cold = _run_case(cold_pool_mib=128, meas_cold_pool_bytes=128 * 1024 * 1024, sol_ratio=1.003)
