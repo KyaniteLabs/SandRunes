@@ -1097,6 +1097,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_Q1_0;
                 nr0 = N_R0_Q1_0;
+                smem = GGML_PAD(Q1_0_LUT_SMEM, 16);
             } break;
         case GGML_TYPE_Q2_0:
             {
@@ -1409,6 +1410,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q1_0;
                 nr0 = N_R0_Q1_0;
+                smem = GGML_PAD(Q1_0_LUT_SMEM, 16);
             } break;
         case GGML_TYPE_Q2_0:
             {

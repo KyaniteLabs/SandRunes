@@ -1,34 +1,5 @@
 #include "common.h"
 #include "dequantize.h"
-// Q1_0 dot product: dot = d * (2 * Σ(yl[i] where bit=1) - sumy)
-inline float block_q_n_dot_y(device const block_q1_0 * qb_curr, float sumy, thread float * yl, int il) {
-    device const uint8_t * qs = qb_curr->qs + il / 8;
-    const uint8_t b0 = qs[0];
-    const uint8_t b1 = qs[1];
-
-    float acc = 0.0f;
-
-    acc += select(0.0f, yl[ 0], bool(b0 & 0x01));
-    acc += select(0.0f, yl[ 1], bool(b0 & 0x02));
-    acc += select(0.0f, yl[ 2], bool(b0 & 0x04));
-    acc += select(0.0f, yl[ 3], bool(b0 & 0x08));
-    acc += select(0.0f, yl[ 4], bool(b0 & 0x10));
-    acc += select(0.0f, yl[ 5], bool(b0 & 0x20));
-    acc += select(0.0f, yl[ 6], bool(b0 & 0x40));
-    acc += select(0.0f, yl[ 7], bool(b0 & 0x80));
-
-    acc += select(0.0f, yl[ 8], bool(b1 & 0x01));
-    acc += select(0.0f, yl[ 9], bool(b1 & 0x02));
-    acc += select(0.0f, yl[10], bool(b1 & 0x04));
-    acc += select(0.0f, yl[11], bool(b1 & 0x08));
-    acc += select(0.0f, yl[12], bool(b1 & 0x10));
-    acc += select(0.0f, yl[13], bool(b1 & 0x20));
-    acc += select(0.0f, yl[14], bool(b1 & 0x40));
-    acc += select(0.0f, yl[15], bool(b1 & 0x80));
-
-    return qb_curr->d * (2.0f * acc - sumy);
-}
-
 // Q2_0 dot: d * (sum_lo(y) + 2*sum_hi(y) - sumy) via per-bit conditional adds
 inline float block_q_n_dot_y(device const block_q2_0 * qb_curr, float sumy, thread float * yl, int il) {
     device const uint8_t * qs = qb_curr->qs + (il / 4);
@@ -313,8 +284,11 @@ void kernel_mul_mv_q1_0_f32_impl(
         uint3  tgpig,
         ushort tiisg,
         ushort sgitg) {
-    const short NSG = FC_mul_mv_nsg;
+    // Cooperative 4-bit FP32 LUT in threadgroup memory: 256 4-element groups (8 Q1_0 blocks)
+    // x 17 stride (bank-conflict padded, 17,408 B total). Preserves full FP32 range and precision.
+    threadgroup float * lut = (threadgroup float *) shmem;
 
+    const short NSG = FC_mul_mv_nsg;
     const int nb = args.ne00/QK1_0;
 
     const int r0 = tgpig.x;
@@ -327,36 +301,59 @@ void kernel_mul_mv_q1_0_f32_impl(
     const uint i13 = im/FC_mul_mv_ne12;
 
     const uint64_t offset1 = r1*args.nb11 + (i12)*args.nb12 + (i13)*args.nb13;
-
     device const float * y = (device const float *) (src1 + offset1);
 
-    device const block_q1_0 * ax[nr0];
-    for (int row = 0; row < nr0; ++row) {
-        const uint64_t offset0 = (first_row + row)*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
-        ax[row] = (device const block_q1_0 *) ((device char *) src0 + offset0);
-    }
+    device const char * a_plane = src0 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
 
-    float yl[16];
     float sumf[nr0] = {0.f};
 
-    const short ix = (tiisg/8);
-    const short il = (tiisg%8)*16;
+    const short ix = tiisg >> 2;
+    const short iw = (tiisg & 3) * 2;
+    const short tid = sgitg * 32 + tiisg;
 
-    device const float * yb = y + ix*QK1_0 + il;
+    threadgroup const float * l0 = lut + (tiisg * 8 + 0) * Q1_0_LUT_STRIDE;
+    threadgroup const float * l1 = lut + (tiisg * 8 + 1) * Q1_0_LUT_STRIDE;
+    threadgroup const float * l2 = lut + (tiisg * 8 + 2) * Q1_0_LUT_STRIDE;
+    threadgroup const float * l3 = lut + (tiisg * 8 + 3) * Q1_0_LUT_STRIDE;
+    threadgroup const float * l4 = lut + (tiisg * 8 + 4) * Q1_0_LUT_STRIDE;
+    threadgroup const float * l5 = lut + (tiisg * 8 + 5) * Q1_0_LUT_STRIDE;
+    threadgroup const float * l6 = lut + (tiisg * 8 + 6) * Q1_0_LUT_STRIDE;
+    threadgroup const float * l7 = lut + (tiisg * 8 + 7) * Q1_0_LUT_STRIDE;
 
-    for (int ib = ix; ib < nb; ib += N_SIMDWIDTH/8) {
-        float sumy = 0.f;
-
-        FOR_UNROLL (short i = 0; i < 16; i++) {
-            yl[i] = yb[i];
-            sumy += yb[i];
+    for (int ib_base = 0; ib_base < nb; ib_base += 8) {
+        const int n_groups = min(Q1_0_LUT_GROUPS, (nb - ib_base) * 32);
+        for (int g = tid; g < n_groups; g += NSG * 32) {
+            device const float4 * yg = (device const float4 *)(y + (uint64_t)ib_base * QK1_0) + g;
+            const float4 v = *yg;
+            const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
+            const float s00 = -a0 - a1, s01 = a0 - a1, s10 = -a0 + a1, s11 = a0 + a1;
+            const float t00 = -a2 - a3, t01 = a2 - a3, t10 = -a2 + a3, t11 = a2 + a3;
+            threadgroup float * dst_l = lut + g * Q1_0_LUT_STRIDE;
+            dst_l[ 0] = s00 + t00; dst_l[ 1] = s01 + t00; dst_l[ 2] = s10 + t00; dst_l[ 3] = s11 + t00;
+            dst_l[ 4] = s00 + t01; dst_l[ 5] = s01 + t01; dst_l[ 6] = s10 + t01; dst_l[ 7] = s11 + t01;
+            dst_l[ 8] = s00 + t10; dst_l[ 9] = s01 + t10; dst_l[10] = s10 + t10; dst_l[11] = s11 + t10;
+            dst_l[12] = s00 + t11; dst_l[13] = s01 + t11; dst_l[14] = s10 + t11; dst_l[15] = s11 + t11;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        FOR_UNROLL (short row = 0; row < nr0; row++) {
-            sumf[row] += block_q_n_dot_y(ax[row] + ib, sumy, yl, il);
+        const int ib = ib_base + ix;
+        if (ib < nb && first_row < args.ne01) {
+            // Keep row clamp branchless inside FOR_UNROLL (branching regresses AGX unrolling by ~17%);
+            // out-of-range lanes are discarded at the final write.
+            FOR_UNROLL (short row = 0; row < nr0; ++row) {
+                const int r = min(first_row + row, args.ne01 - 1);
+                device const block_q1_0 * qb = (device const block_q1_0 *)(a_plane + (uint64_t)r * args.nb01) + ib;
+                device const uint16_t * qs16 = (device const uint16_t *) qb->qs + iw;
+                const uint b0 = qs16[0];
+                const uint b1 = qs16[1];
+                const float acc0 = (l0[b0 & 0xFu] + l1[(b0 >> 4) & 0xFu])
+                                 + (l2[(b0 >> 8) & 0xFu] + l3[(b0 >> 12) & 0xFu]);
+                const float acc1 = (l4[b1 & 0xFu] + l5[(b1 >> 4) & 0xFu])
+                                 + (l6[(b1 >> 8) & 0xFu] + l7[(b1 >> 12) & 0xFu]);
+                sumf[row] += float(qb->d) * (acc0 + acc1);
+            }
         }
-
-        yb += QK1_0 * (N_SIMDWIDTH/8);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
@@ -376,10 +373,11 @@ kernel void kernel_mul_mv_q1_0_f32(
         device const char * src0,
         device const char * src1,
         device       char * dst,
+        threadgroup  char * shmem[[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    kernel_mul_mv_q1_0_f32_impl<N_R0_Q1_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+    kernel_mul_mv_q1_0_f32_impl<N_R0_Q1_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
 template<int nr0, typename args_t>
