@@ -131,6 +131,7 @@ struct vk_mat_vec_id_push_constants {
     uint32_t ne11;
     uint32_t expert_i1;
     uint32_t nbi1;
+    uint32_t ids_offset;
 };
 
 struct vk_flash_attn_push_constants {
@@ -369,6 +370,7 @@ struct vk_op_group_experts_small_push_constants {
     uint32_t nei1;
     uint32_t nbi1;
     uint32_t max_cols;
+    uint32_t ids_offset;
 };
 
 struct vk_op_count_experts_push_constants {
@@ -825,8 +827,10 @@ struct vk_op_conv_transpose_1d_push_constants {
 };
 
 struct vk_op_snake_push_constants {
+    uint32_t ne;
     uint32_t ne0;
-    uint32_t ne1;
+    uint32_t ne0_mp;
+    uint32_t ne0_L;
 };
 
 struct vk_op_pool1d_push_constants {
