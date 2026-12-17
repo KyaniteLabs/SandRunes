@@ -167,6 +167,47 @@ input[type=range]{display:block;width:100%;accent-color:var(--hot);min-height:40
 .fieldInp{width:100%;padding:9px 12px;border-radius:9px;border:1px solid var(--rim);background:var(--well);color:var(--ink);font:13px var(--mono)}
 textarea.fieldInp{min-height:92px;resize:vertical;font-family:var(--sans);line-height:1.5}
 .outPre{margin:0;padding:14px;border-radius:10px;background:var(--well);border:1px solid var(--rule);font:13px/1.55 var(--mono);white-space:pre-wrap;word-break:break-word;min-height:84px;color:var(--ink)}
+.recBar{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:flex-end;margin:12px 0 10px}
+.recCtl{display:grid;gap:3px;font:11px var(--mono);color:var(--dim);text-transform:uppercase;letter-spacing:.08em}
+.recSel{font:12.5px var(--mono);color:var(--ink);background:var(--well);border:1px solid var(--rim);border-radius:8px;padding:6px 8px;min-height:34px;max-width:100%}
+.recBadge{display:inline-flex;gap:6px;align-items:center;padding:3px 9px;border-radius:6px;border:1px solid var(--rule);background:var(--well);font:11.5px var(--mono);color:var(--secondary-ink)}
+.recBadge b{color:var(--ink)}
+.recCard{padding:14px 16px;border-radius:12px;background:var(--well);border:1px solid var(--rule);margin:10px 0}
+.recCard.best{border-color:color-mix(in srgb,var(--ok) 45%,transparent)}
+.recHead{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.recHead b{font-size:16px;font-weight:600;letter-spacing:-.01em}
+.recHead .badge{margin-left:0}
+.recStats{display:flex;flex-wrap:wrap;gap:6px 14px;margin:8px 0 6px;font:12.5px var(--mono);color:var(--secondary-ink)}
+.recStats b{color:var(--ink)}
+.recCard p{font-size:13.5px;margin:4px 0 0}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
+.chip{font:12px var(--mono);padding:6px 11px;min-height:32px;border:1px solid var(--rule);border-radius:999px;background:var(--well);color:var(--secondary-ink);text-align:left}
+.chip[data-recipe]:hover,.chip[data-recipe]:focus-visible{border-color:var(--hot)}
+.modeToggle{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+.modeToggle button{font-size:12.5px;font-weight:560;padding:4px 12px;min-height:40px;border-radius:8px;border:1px solid var(--rule);color:var(--dim);display:inline-flex;align-items:center;text-align:left}
+.modeToggle button small{font:10.5px var(--mono);color:var(--dim);margin-top:1px}
+.modeToggle button[aria-pressed=true]{border-color:var(--hot);color:var(--ink);background:color-mix(in srgb,var(--hot) 12%,transparent)}
+.modeToggle button[aria-pressed=true] small{color:var(--hot)}
+.codeEditor{min-height:170px;font:12.5px/1.5 var(--mono);tab-size:4;white-space:pre;resize:vertical}
+.cmTools{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.cmTools label{font:11.5px var(--mono);color:var(--dim);display:inline-flex;gap:6px;align-items:center}
+.sdkDrawer{margin:10px 0;border:1px solid var(--rule);border-radius:10px;background:var(--well)}
+.sdkDrawer summary{cursor:pointer;padding:9px 12px;font:12.5px var(--mono);color:var(--secondary-ink);min-height:36px;display:flex;align-items:center;gap:8px}
+.sdkDrawer summary .badge{margin-left:auto}
+.sdkDrawer pre{margin:0;padding:0 12px 12px;font:12px/1.5 var(--mono);white-space:pre-wrap;word-break:break-word;color:var(--ink);max-height:260px;overflow:auto}
+.auditRow{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.audit{display:inline-flex;gap:6px;align-items:center;padding:3px 8px;border-radius:6px;font:11.5px var(--mono);border:1px solid var(--rule);background:var(--well)}
+.audit.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,transparent)}
+.audit.err{color:var(--err);border-color:color-mix(in srgb,var(--err) 45%,transparent)}
+.statusPill{display:inline-flex;align-items:center;gap:7px;padding:4px 10px;border-radius:999px;font:11.5px var(--mono);border:1px solid var(--rule);color:var(--secondary-ink)}
+.statusPill i{width:7px;height:7px;border-radius:50%;background:currentColor}
+.statusPill.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,transparent)}
+.statusPill.err{color:var(--err);border-color:color-mix(in srgb,var(--err) 45%,transparent)}
+.turn{margin:10px 0;padding:10px 12px;border-left:2px solid var(--hot);background:var(--well);border-radius:0 10px 10px 0}
+.turn h3{margin:0 0 4px;font:600 12px var(--mono);color:var(--hot);text-transform:uppercase;letter-spacing:.08em}
+.turn>p{white-space:pre-wrap}
+.turn>pre{margin:6px 0 0;font:12px/1.5 var(--mono);white-space:pre-wrap;word-break:break-word;color:var(--ink)}
+.turn>code{display:block;font:12px/1.5 var(--mono);white-space:pre-wrap;word-break:break-word;color:var(--secondary-ink);background:var(--face);border-radius:8px;padding:8px 10px}
 footer{padding:16px 3px 0;color:color-mix(in srgb,var(--outer) 78%,transparent);font:12px/1.55 var(--sans)}
 footer>div{display:grid;grid-template-columns:26% 1fr;padding:9px 0;border-bottom:1px solid color-mix(in srgb,var(--outer) 14%,transparent)}
 footer>div:last-child{border-bottom:none}
@@ -181,6 +222,7 @@ code{font:1em var(--mono)}
  .pick:hover{box-shadow:inset 0 0 0 1px var(--hot)}
 }
 @media(max-width:660px){
+ #bar{flex-wrap:wrap;gap:6px}.barRight{gap:4px;max-width:100%}.brand{font-size:17px}
  .serial{display:none}.tools{gap:14px;padding:0 10px}
  .scales{display:block}.scales:before,.full .nums{display:none}
  .full{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:12px;border-bottom:1px solid #ffffff24;padding-bottom:10px;margin-bottom:10px}
@@ -197,7 +239,7 @@ code{font:1em var(--mono)}
 <div id="stage"></div>
 <footer>
 <div><b>Default install</b><section><strong>CLI + TUI only</strong> · 0 GUI files by default<br><code>sandrune</code> + <code>sandrune-tui</code> · Python stdlib curses · 0 extra dependencies</section></div>
-<div><b>Opt-in web GUI</b><section><code>sandrune ui install</code> · <code>sandrune ui serve</code> · &lt;280 KB · No Electron<br>Read-only localhost API (<code>127.0.0.1</code>) backed by live hardware probes</section></div>
+<div><b>Opt-in web GUI</b><section><code>sandrune ui install</code> · <code>sandrune ui serve</code> · &lt;280 KB · No Electron<br>Read-only localhost API (<code>127.0.0.1</code>) backed by live hardware probes · Code Mode POST routes are same-origin only</section></div>
 </footer>
 </main>
 <script>
@@ -237,7 +279,13 @@ function saveTheme(isDark){
  try{localStorage.setItem('sandrune_theme',isDark?'dark':'light')}catch(_){}
 }
 
-const tabsMap={overview:'Overview',models:'Models',fleet:'Fleet',evolve:'Evolve',runner:'Prompt Runner'}
+const tabsMap={overview:'Overview',models:'Models',fleet:'Fleet',evolve:'Evolve',runner:'Code Mode'}
+const REC_TASKS=[['general','General'],['coding','Coding'],['reasoning','Reasoning'],['vision','Vision'],['edge','Edge']]
+const REC_CTXS=[[4096,'4k'],[8192,'8k'],[16384,'16k'],[32768,'32k'],[65536,'64k']]
+const REC_TPS=[[15,'15 t/s'],[25,'25 t/s'],[40,'40 t/s']]
+const REC_KVS=[['auto','Auto'],['f16','f16'],['q8_0','q8_0'],['iq4_nl','iq4_nl'],['sph3_kv','sph3_kv'],['sph2_kv','sph2_kv']]
+const CM_TIMEOUTS=[5,10,20,30,60]
+const CM_TURNS=[1,2,3,4,6,8,12]
 const state={
  dark:readTheme(),
  ws:'overview',
@@ -255,6 +303,14 @@ const state={
  fleetFilter:'all',
  candidate:99.7,
  waveMode:0,
+ recTask:'general',
+ recCtx:8192,
+ recMinTps:15,
+ recKv:'auto',
+ recData:null,
+ recLoading:false,
+ recLoaded:false,
+ recError:'',
  runnerUrl:'http://127.0.0.1:8080',
  runnerModel:'',
  runnerOnline:false,
@@ -264,6 +320,21 @@ const state={
  runnerOutput:'',
  runnerStats:'',
  runnerBusy:false,
+ cmMode:'exec',
+ cmCode:'',
+ cmTimeout:10,
+ cmSession:null,
+ cmOutput:null,
+ cmAgentOut:null,
+ cmGoal:'',
+ cmModel:'',
+ cmTurns:6,
+ cmBusy:false,
+ cmError:'',
+ sdk:null,
+ sdkLoading:false,
+ sdkError:'',
+ sdkOpen:false,
  dispose:[]
 }
 
@@ -573,6 +644,108 @@ function overviewView(){
   </div>`
 }
 
+function recCtl(label,key,opts){
+ return `<label class="recCtl">${esc(label)}<select class="recSel" data-rec="${key}" aria-label="${esc(label)}">${opts.map(o=>`<option value="${esc(o[0])}" ${String(o[0])===String(state[key])?'selected':''}>${esc(o[1])}</option>`).join('')}</select></label>`
+}
+function shq(s){
+ s=String(s==null?'':s)
+ return /[\s'"`$\\]/.test(s)?"'"+s.replace(/'/g,"'\\''")+"'":s
+}
+function aliasOf(id){
+ return String(id||'model').toLowerCase().replace(/\.gguf$/,'').replace(/[^a-z0-9._-]+/g,'-').slice(0,48)
+}
+function launchCmd(r){
+ const flags=Array.isArray(r.flags)?r.flags.map(shq).join(' '):''
+ return (`sandrune serve <path-to-gguf> --alias ${aliasOf(r.model_id||r.name)} ${flags}`).trim()
+}
+function pickCard(r,label,cls,launch,note){
+ const fitCls=r.fit==='FITS_CLEAN'?'ok':(r.fit?'warn':'')
+ return `<div class="recCard ${cls||''}">
+  <div class="recHead"><span class="badge ${cls==='best'?'ok':''}">${esc(label)}</span><b>${esc(r.name)}</b><span class="badge">${esc(r.quant||'?')}</span>${r.fit?`<span class="badge ${fitCls}">${esc(r.fit)}</span>`:''}</div>
+  <div class="recStats">
+   <span>est <b>${Number(r.est_tg_tps||0).toFixed(1)} t/s</b></span>
+   <span><b>${Number(r.total_footprint_gib||0).toFixed(2)} GiB</b> total</span>
+   ${r.weights_gib!=null?`<span><b>${Number(r.weights_gib).toFixed(2)}</b> GiB weights</span>`:''}
+   ${r.kv_gib!=null?`<span><b>${Number(r.kv_gib).toFixed(2)}</b> GiB KV</span>`:''}
+   <span>KV <b>${esc(r.kv_type||'auto')}</b></span>
+   ${r.ctx?`<span>ctx <b>${esc(r.ctx)}</b></span>`:''}
+  </div>
+  ${r.summary?`<p>${esc(r.summary)}</p>`:''}
+  ${note?`<p class="target" style="margin-top:6px">${esc(note)}</p>`:''}
+  ${launch?`<div class="cmdRow"><code>${esc(launch)}</code><button class="copyBtn" data-copy="${esc(launch)}">${icon('copy',13)}<span>Copy launch</span></button></div>`:''}
+ </div>`
+}
+function localBestCard(lb){
+ const cmd=`sandrune serve ${shq(lb.path)} --alias ${aliasOf(lb.name)}`
+ return `<div class="recCard">
+  <div class="recHead"><span class="badge ok">ALREADY ON DISK</span><b>${esc(lb.name)}</b><span class="badge">${esc(lb.quant||'?')}</span>${lb.meets_speed_floor?'<span class="badge ok">MEETS FLOOR</span>':'<span class="badge warn">BELOW FLOOR</span>'}</div>
+  <div class="recStats"><span>est <b>${Number(lb.est_tg_tps||0).toFixed(1)} t/s</b></span><span><b>${Number(lb.size_gib||0).toFixed(2)} GiB</b> weights</span><span>KV <b>${esc(lb.kv_type||'?')}</b></span>${lb.is_moe?'<span>MoE</span>':''}</div>
+  <div class="cmdRow"><code>${esc(cmd)}</code><button class="copyBtn" data-copy="${esc(cmd)}">${icon('copy',13)}<span>Copy launch</span></button></div>
+ </div>`
+}
+function recommendPanel(){
+ const bar=`<div class="recBar">
+  ${recCtl('Task','recTask',REC_TASKS)}
+  ${recCtl('Context','recCtx',REC_CTXS)}
+  ${recCtl('Min speed','recMinTps',REC_TPS)}
+  ${recCtl('KV cache','recKv',REC_KVS)}
+  <button class="ghostBtn" data-action="recommend-refresh" ${state.recLoading?'disabled':''}>${icon('refresh',14)}<span>${state.recLoading?'Loading...':'Refresh'}</span></button>
+ </div>`
+ const d=state.recData
+ let body=''
+ if(state.recLoading&&!d){
+  body='<div class="emptyBox"><b>Recommendation loading</b>Querying the live hardware profile against the latest model catalog.</div>'
+ }else if(state.recError){
+  body=`<div class="emptyBox"><b>Recommendation unavailable</b>${esc(state.recError)}<br>Run <code>sandrune recommend</code> in a terminal, or press Refresh to retry.</div>`
+ }else if(d){
+  const hw=d.hardware||{},c=d.constraints||{},best=d.best
+  const badge=`<div class="metaStrip" style="margin-top:0" aria-label="Hardware profile">
+   <span class="recBadge">${icon('cpu',13)}<b>${esc(hw.device_name||'unknown')}</b></span>
+   <span class="recBadge">backend <b>${esc(hw.backend||'n/a')}</b></span>
+   <span class="recBadge">safe budget <b>${Number(hw.safe_budget_gib||0).toFixed(1)} GiB</b></span>
+   <span class="recBadge">bandwidth <b>${Number(hw.peak_bw_gbs||0).toFixed(0)} GB/s</b></span>
+   ${hw.live_constrained?'<span class="recBadge">capped by live free memory</span>':''}
+  </div>`
+  if(!best){
+   body=badge+`<div class="emptyBox"><b>No model fits these constraints</b>${esc(c.no_fit_reason||'No catalog model matches. Lower the context or relax the KV cache type.')}<br><small>Target: task=${esc(c.task||'')} | ctx=${esc(c.ctx||'')} | min ${esc(c.min_tps||'')} t/s | kv=${esc(c.kv_type||'')}</small></div>`
+  }else{
+   const chips=[
+    d.speed_pick?`<span class="chip">Speed Pick: ${esc(d.speed_pick.name)} ${esc(d.speed_pick.quant)} at ~${Number(d.speed_pick.est_tg_tps||0).toFixed(0)} t/s</span>`:'',
+    d.quality_alt?`<span class="chip">Quality Alt: ${esc(d.quality_alt.name)} ${esc(d.quality_alt.quant)} at ${(Number(d.quality_alt.total_footprint_gib)||0).toFixed(1)} GiB</span>`:''
+   ].filter(Boolean).join('')
+   body=badge+pickCard(best,'BEST PICK','best',launchCmd(best),d.speed_pick?`Faster alternative: ${d.speed_pick.name} at ~${Number(d.speed_pick.est_tg_tps||0).toFixed(0)} t/s.`:'')+(d.local_best?localBestCard(d.local_best):'')+(chips?`<div class="chips">${chips}</div>`:'')
+  }
+ }
+ return `<div class="caption" style="margin-top:4px">${icon('models',15)} Recommend: latest catalog for this host</div>${bar}${body}`
+}
+async function loadRecommend(force){
+ if(!force&&state.recLoaded)return
+ if(state.recAbort){try{state.recAbort.abort()}catch(_){}}
+ const seq=(state.recSeq=(state.recSeq||0)+1)
+ const ctl=typeof AbortController==='function'?new AbortController():null
+ state.recAbort=ctl
+ state.recLoading=true
+ state.recError=''
+ paint('[data-action="recommend-refresh"]')
+ const qs=new URLSearchParams({task:state.recTask,ctx:String(state.recCtx),min_tps:String(state.recMinTps),kv:state.recKv,top:'3'})
+ try{
+  const data=await fetchJson('/api/recommend?'+qs.toString(),ctl?{signal:ctl.signal}:undefined)
+  if(seq!==state.recSeq)return
+  state.recData=data
+  state.recLoaded=true
+ }catch(err){
+  if(err&&err.name==='AbortError')return
+  if(seq!==state.recSeq)return
+  state.recError=String(err&&err.message||err)
+  state.recData=null
+ }finally{
+  if(seq===state.recSeq){
+   state.recLoading=false
+   paint('[data-action="recommend-refresh"]')
+  }
+ }
+}
+
 function modelsView(){
  const md=state.modelsData
  const mem=(md&&md.memory)||(state.status&&state.status.memory)||{total_gib:0,available_gib:0,safe_budget_gib:8}
@@ -582,7 +755,8 @@ function modelsView(){
  const sel=list.length?list[Math.min(state.activeModel,list.length-1)]:null
  const dirs=(md&&md.model_dirs&&md.model_dirs.length)?md.model_dirs.join(', '):'~/models'
  return `<div class="sheet">
-  <div class="caption">${icon('models',15)} Models · Local Inventory (${list.length})</div>
+  ${recommendPanel()}
+  <div class="caption" style="margin-top:18px">${icon('models',15)} Models · Local Inventory (${list.length})</div>
   <h1>Memory budget</h1>
   <div class="budget">
    <strong>${avail.toFixed(1)} GiB available</strong> of ${tot.toFixed(1)} GiB (safe budget ~${(mem.safe_budget_gib||0).toFixed(1)} GiB)
@@ -654,32 +828,108 @@ function evolveView(){
  </div>`
 }
 
-function runnerView(){
- const md=state.modelsData
- const localModels=(md&&Array.isArray(md.models))?md.models:[]
- const firstModel=localModels.length?localModels[0]:null
- const serveCmd=firstModel?firstModel.serve_cmd:'sandrune serve ~/models/model.gguf --alias local-model --port 8080 --foreground'
- return `<div class="sheet">
-  <div class="caption">${icon('runner',15)} Prompt Runner · Local llama-server</div>
-  <h1>Run a local prompt</h1>
-  <div class="runnerHead">
+function cmHead(){
+ const serveCmd=state.modelsData&&Array.isArray(state.modelsData.models)&&state.modelsData.models.length
+  ?state.modelsData.models[0].serve_cmd
+  :'sandrune serve ~/models/model.gguf --alias local-model --port 8080 --foreground'
+ const needsServer=state.cmMode!=='exec'
+ return `<div class="runnerHead">
    <span class="pill ${state.runnerOnline?'':'offline'}"><i></i>${state.runnerOnline?'llama-server reachable':'llama-server offline'}</span>
+   <label class="recCtl" style="text-transform:none;letter-spacing:0">endpoint <input class="fieldInp" data-runner="url" value="${esc(state.runnerUrl)}" placeholder="http://127.0.0.1:8080" aria-label="Local llama-server endpoint" style="min-height:34px;width:auto;min-width:200px;max-width:100%"></label>
    <button class="ghostBtn" data-action="probe-runner">${icon('refresh',14)}<span>Check endpoint</span></button>
   </div>
-  ${!state.runnerOnline?`<div class="emptyBox"><b>No local llama-server detected at ${esc(state.runnerUrl)}</b>Start a local model server in your terminal, then click <strong>Check endpoint</strong>:<div class="cmdRow"><code>${esc(serveCmd)}</code><button class="copyBtn" data-copy="${esc(serveCmd)}">${icon('copy',13)}<span>Copy serve</span></button></div></div>`:''}
+  ${needsServer&&!state.runnerOnline?`<div class="emptyBox"><b>No local llama-server detected at ${esc(state.runnerUrl)}</b>Start a local model server in your terminal, then click <strong>Check endpoint</strong>:<div class="cmdRow"><code>${esc(serveCmd)}</code><button class="copyBtn" data-copy="${esc(serveCmd)}">${icon('copy',13)}<span>Copy serve</span></button></div></div>`:''}`
+}
+function sdkDrawer(){
+ const m=state.sdk
+ const caps=m&&Array.isArray(m.capabilities)?m.capabilities.length:0
+ const label=m?('v'+esc(m.version||'?')+' | '+caps+' capabilities'):(state.sdkError?'unavailable':'loading')
+ const spec=m&&typeof m.sdk_spec==='string'?m.sdk_spec:(state.sdkError||'Loading SDK manifest from /api/code/sdk ...')
+ return `<details class="sdkDrawer" data-sdk-drawer${state.sdkOpen?' open':''}><summary>${icon('runner',14)}<span>sr SDK quick reference (typed)</span><span class="badge">${label}</span></summary><pre>${esc(spec)}</pre></details>`
+}
+function timeoutCtl(){
+ return `<label>timeout <select class="recSel" data-cm="timeout" aria-label="Execution timeout">${CM_TIMEOUTS.map(t=>`<option value="${t}" ${state.cmTimeout===t?'selected':''}>${t} s</option>`).join('')}</select></label>`
+}
+function codeReceiptHtml(r,compact){
+ if(!r)return '<pre class="outPre">(No execution yet)</pre>'
+ const ok=!!r.ok
+ const calls=Array.isArray(r.calls)?r.calls:[]
+ const badges=calls.map((c,i)=>`<span class="audit ${c&&c.ok===false?'err':'ok'}">sr.${esc((c&&c.capability)||('call'+(i+1)))} | ${c&&c.ok===false?'ERR':'ok'} | ${Number((c&&c.duration_ms)||0).toFixed(0)} ms</span>`).join('')
+ const res=r.result
+ const resultTxt=res!=null?(typeof res==='string'?res:(()=>{try{return JSON.stringify(res,null,2)}catch(_){return String(res)}})()):''
+ const stderr=compact?'':String(r.stderr||'').trim()
+ return `<div class="runnerHead" style="margin-top:4px"><span class="statusPill ${ok?'ok':'err'}" role="status"><i></i>${ok?'OK':'ERR'} | ${Number(r.duration_ms||0).toFixed(0)} ms | ${calls.length} call${calls.length===1?'':'s'}</span>${r.truncated?'<span class="badge warn">output truncated</span>':''}${!compact&&r.session_id?`<span class="badge">session ${esc(String(r.session_id).slice(0,12))}</span>`:''}</div>
+  <div class="auditRow" aria-label="Capability audit">${badges||'<span class="caption">no sr.* calls recorded</span>'}</div>
+  ${r.error?`<div class="emptyBox" style="margin:8px 0"><b>Error</b>${esc(r.error)}</div>`:''}
+  <pre class="outPre">${esc(String(r.stdout||'').trim()||'(no stdout)')}</pre>
+  ${!compact&&resultTxt?`<div class="caption" style="margin-top:8px">result</div><pre class="outPre">${esc(resultTxt)}</pre>`:''}
+  ${stderr?`<div class="caption" style="margin-top:8px">stderr</div><pre class="outPre">${esc(stderr)}</pre>`:''}`
+}
+function execPane(){
+ const recipes=(state.sdk&&Array.isArray(state.sdk.recipes))?state.sdk.recipes:[]
+ const chips=recipes.map((r,i)=>`<button class="chip" data-recipe="${i}" title="${esc(r.description||'')}">${esc(r.title||r.id||('Recipe '+(i+1)))}</button>`).join('')
+ return `${sdkDrawer()}
+  <div class="caption" style="margin-top:12px">Starter recipes (read-only sr.* calls; a chip fills the editor, Run executes)</div>
+  <div class="chips">${chips||`<span class="caption">${esc(state.sdkError||'No recipes in the SDK manifest yet.')}</span>`}</div>
   <div class="runnerGrid">
-   <label><small>Local OpenAI-compatible endpoint</small><input class="fieldInp" data-runner="url" value="${esc(state.runnerUrl)}" placeholder="http://127.0.0.1:8080"></label>
-   <label><small>System instruction</small><input class="fieldInp" data-runner="system" value="${esc(state.runnerSystem)}"></label>
-   <label><small>Prompt</small><textarea class="fieldInp" data-runner="prompt" placeholder="Ask your local model...">${esc(state.runnerPrompt)}</textarea></label>
+   <label><small>Python with the typed <code>sr</code> SDK; Tab indents, Ctrl+Enter or Cmd+Enter runs</small><textarea class="fieldInp codeEditor" data-cm="code" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Python code editor">${esc(state.cmCode)}</textarea></label>
    <div class="runnerHead">
-    <span class="caption">${esc(state.runnerStats||'Ready · Direct browser to localhost llama-server')}</span>
-    <div class="barRight">
-     ${state.runnerOutput?`<button class="copyBtn" data-copy-output>${icon('copy',13)}<span>Copy output</span></button>`:''}
-     <button class="cta" data-action="send-prompt" ${state.runnerBusy?'disabled':''}>${state.runnerBusy?'Running...':'Send prompt'} ${icon('go',15)}</button>
+    <span class="caption">${state.cmError?esc(state.cmError):'Sandboxed on this host; stdout, result and a per-call audit come back as a receipt.'}</span>
+    <div class="cmTools">
+     ${timeoutCtl()}
+     <button class="ghostBtn" data-action="cm-reset" ${state.cmSession?'':'disabled'}>Reset session</button>
+     <button class="cta" data-action="cm-run" ${state.cmBusy?'disabled':''}>${state.cmBusy?'Running...':'Run code'} ${icon('go',15)}</button>
     </div>
    </div>
-   <pre class="outPre">${esc(state.runnerOutput||'(No response yet)')}</pre>
+   ${codeReceiptHtml(state.cmOutput,false)}
+  </div>`
+}
+function agentTraceHtml(out){
+ const ok=!!out.ok
+ const turns=Array.isArray(out.turns)?out.turns:[]
+ return `<div class="runnerHead" style="margin-top:4px"><span class="statusPill ${ok?'ok':'err'}" role="status"><i></i>${ok?'DONE':'ERR'} | ${turns.length} turn${turns.length===1?'':'s'} | ${Number(out.total_calls||0)} calls | ${(Number(out.duration_ms||0)/1000).toFixed(2)} s</span></div>
+  ${out.error?`<div class="emptyBox" style="margin:8px 0"><b>Agent error</b>${esc(out.error)}</div>`:''}
+  ${turns.map(t=>`<div class="turn"><h3>Turn ${esc(t.turn)}</h3>${t.assistant_text?`<p>${esc(t.assistant_text)}</p>`:''}${t.code?`<code>${esc(t.code)}</code>`:''}${t.execution?codeReceiptHtml(t.execution,true):'<p class="caption">(no execution this turn)</p>'}</div>`).join('')}
+  <div class="recCard best"><div class="recHead"><span class="badge ok">ANSWER</span></div><p style="white-space:pre-wrap">${esc(out.answer||'(empty answer)')}</p></div>`
+}
+function agentPane(){
+ return `<div class="runnerGrid">
+  <label><small>Goal for the Pi agent; every turn is model code, a sandboxed execution, and a capability audit</small><textarea class="fieldInp" data-cm="goal" placeholder="Example: which local model is best for coding at 32k context?" aria-label="Agent goal">${esc(state.cmGoal)}</textarea></label>
+  <div class="runnerHead">
+   <span class="caption">${state.cmError?esc(state.cmError):'Talks only to the llama-server endpoint above; runs server-side, so no CORS setup is needed.'}</span>
+   <div class="cmTools">
+    <label>model <input class="fieldInp" data-cm="model" value="${esc(state.cmModel)}" placeholder="default" aria-label="Model override" style="min-height:34px;width:auto;min-width:130px"></label>
+    <label>turns <select class="recSel" data-cm="turns" aria-label="Maximum agent turns">${CM_TURNS.map(t=>`<option value="${t}" ${state.cmTurns===t?'selected':''}>${t}</option>`).join('')}</select></label>
+    ${timeoutCtl()}
+    <button class="ghostBtn" data-action="cm-reset" ${state.cmSession?'':'disabled'}>Reset session</button>
+    <button class="cta" data-action="cm-agent" ${state.cmBusy?'disabled':''}>${state.cmBusy?'Thinking...':'Run agent'} ${icon('go',15)}</button>
+   </div>
   </div>
+  ${state.cmAgentOut?agentTraceHtml(state.cmAgentOut):'<pre class="outPre">(No agent run yet; state a goal and press Run agent)</pre>'}
+ </div>`
+}
+function promptPane(){
+ return `<div class="runnerGrid">
+  <label><small>System instruction</small><input class="fieldInp" data-runner="system" value="${esc(state.runnerSystem)}"></label>
+  <label><small>Prompt</small><textarea class="fieldInp" data-runner="prompt" placeholder="Ask your local model...">${esc(state.runnerPrompt)}</textarea></label>
+  <div class="runnerHead">
+   <span class="caption">${esc(state.runnerStats||'Ready; the browser talks straight to the localhost llama-server')}</span>
+   <div class="barRight">
+    ${state.runnerOutput?`<button class="copyBtn" data-copy-output>${icon('copy',13)}<span>Copy output</span></button>`:''}
+    <button class="cta" data-action="send-prompt" ${state.runnerBusy?'disabled':''}>${state.runnerBusy?'Running...':'Send prompt'} ${icon('go',15)}</button>
+   </div>
+  </div>
+  <pre class="outPre">${esc(state.runnerOutput||'(No response yet)')}</pre>
+ </div>`
+}
+function codeModeView(){
+ const modes=[['exec','Sandbox Python','POST /api/code/exec'],['agent','Pi Agent','POST /api/code/agent'],['prompt','Direct Prompt','Prompt Runner']]
+ return `<div class="sheet">
+  <div class="caption">${icon('runner',15)} Code Mode | typed sr SDK, Pi agent loop, or a direct prompt</div>
+  <h1>Code Mode</h1>
+  <div class="modeToggle" role="group" aria-label="Code Mode">${modes.map(m=>`<button data-cm-mode="${m[0]}" aria-pressed="${state.cmMode===m[0]}"><span>${esc(m[1])}<small>${esc(m[2])}</small></span></button>`).join('')}</div>
+  ${cmHead()}
+  ${state.cmMode==='prompt'?promptPane():state.cmMode==='agent'?agentPane():execPane()}
  </div>`
 }
 
@@ -700,17 +950,22 @@ function paint(focusSel){
  state.dispose.forEach(fn=>fn());state.dispose=[]
  renderBar()
  const navHtml=Object.entries(tabsMap).map(([k,v])=>`<button data-ws="${k}" aria-pressed="${state.ws===k}">${icon(k,16)}<span>${v}</span></button>`).join('')
- const bodyHtml=state.ws==='overview'?overviewView():state.ws==='models'?modelsView():state.ws==='fleet'?fleetView():state.ws==='evolve'?evolveView():runnerView()
+ const bodyHtml=state.ws==='overview'?overviewView():state.ws==='models'?modelsView():state.ws==='fleet'?fleetView():state.ws==='evolve'?evolveView():codeModeView()
  $('#stage').innerHTML=`<section class="machine"><nav class="tools" aria-label="Workspace">${navHtml}<span class="serial">OPT-IN <i></i> GUI v4.1</span></nav>${bodyHtml}</section>`
  $$('canvas[data-silicon]').forEach(cv=>state.dispose.push(siliconCanvas(cv)))
  $$('canvas[data-evolve-wave]').forEach(cv=>state.dispose.push(evolveClimbCanvas(cv)))
  if(focusSel)$(focusSel)?.focus({preventScroll:true})
 }
 
-async function fetchJson(url){
- const r=await fetch(url,{cache:'no-store',headers:{Accept:'application/json'}})
- if(!r.ok)throw new Error('HTTP '+r.status)
- return await r.json()
+async function fetchJson(url,opts){
+ const r=await fetch(url,Object.assign({cache:'no-store',headers:{Accept:'application/json'}},opts||{}))
+ let j=null
+ try{j=await r.json()}catch(_){}
+ if(!r.ok){
+  const detail=j&&(j.detail||j.error)
+  throw new Error(detail?('HTTP '+r.status+': '+detail):('HTTP '+r.status))
+ }
+ return j
 }
 
 async function syncAll(){
@@ -746,6 +1001,66 @@ async function probeRunner(){
   state.runnerStats='Offline at '+base
  }
  paint()
+}
+
+async function postJson(url,payload){
+ const r=await fetch(url,{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify(payload)})
+ let j=null
+ try{j=await r.json()}catch(_){}
+ if(!r.ok){
+  const detail=j&&(j.detail||j.error)
+  throw new Error(detail?('HTTP '+r.status+': '+detail):('HTTP '+r.status))
+ }
+ return j
+}
+async function loadSdk(force){
+ if(state.sdkLoading)return
+ if(state.sdk&&!force)return
+ state.sdkLoading=true
+ state.sdkError=''
+ try{state.sdk=await fetchJson('/api/code/sdk')}
+ catch(err){state.sdk=null;state.sdkError='SDK manifest unavailable: '+String(err&&err.message||err)}
+ finally{state.sdkLoading=false;paint('[data-cm-mode="'+state.cmMode+'"]')}
+}
+function ensureCmSession(){
+ if(!state.cmSession){
+  state.cmSession=(typeof crypto!=='undefined'&&typeof crypto.randomUUID==='function')
+   ?crypto.randomUUID()
+   :('cm-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10))
+ }
+ return state.cmSession
+}
+async function runCode(){
+ if(state.cmBusy)return
+ const code=state.cmCode
+ if(!code.trim()){state.cmError='Write some Python or pick a starter recipe first.';paint('[data-cm="code"]');return}
+ const sid=ensureCmSession()
+ state.cmBusy=true
+ state.cmError=''
+ state.cmOutput=null
+ paint('[data-action="cm-run"]')
+ try{
+  const j=await postJson('/api/code/exec',{code,timeout_s:state.cmTimeout,allow_chat:false,server_url:null,session_id:sid})
+  state.cmOutput=j
+  if(j&&j.session_id)state.cmSession=String(j.session_id)
+ }catch(err){state.cmError='Exec failed: '+String(err&&err.message||err)}
+ finally{state.cmBusy=false;paint('[data-action="cm-run"]')}
+}
+async function runAgent(){
+ if(state.cmBusy)return
+ const goal=state.cmGoal
+ if(!goal.trim()){state.cmError='State a goal for the agent first.';paint('[data-cm="goal"]');return}
+ const sid=ensureCmSession()
+ state.cmBusy=true
+ state.cmError=''
+ state.cmAgentOut=null
+ paint('[data-action="cm-agent"]')
+ try{
+  const j=await postJson('/api/code/agent',{goal,server_url:state.runnerUrl,model:state.cmModel.trim()||null,max_turns:state.cmTurns,timeout_s:state.cmTimeout,allow_chat:true,session_id:sid})
+  state.cmAgentOut=j
+  if(j&&j.session_id)state.cmSession=String(j.session_id)
+ }catch(err){state.cmError='Agent failed: '+String(err&&err.message||err)}
+ finally{state.cmBusy=false;paint('[data-action="cm-agent"]')}
 }
 
 async function sendPrompt(){
@@ -788,9 +1103,15 @@ studio.addEventListener('click',e=>{
  if(d.action==='refresh'){syncAll();return}
  if(d.action==='probe-runner'){probeRunner();return}
  if(d.action==='send-prompt'){sendPrompt();return}
+ if(d.action==='recommend-refresh'){loadRecommend(true);return}
+ if(d.action==='cm-run'){runCode();return}
+ if(d.action==='cm-agent'){runAgent();return}
+ if(d.action==='cm-reset'){state.cmSession=null;state.cmOutput=null;state.cmAgentOut=null;state.cmError='Session reset; the next run starts a fresh sandbox.';paint('[data-action="cm-reset"]');return}
  if(d.copy!=null){copyText(d.copy,b);return}
  if('copyOutput' in d){copyText(state.runnerOutput,b);return}
- if(d.ws){state.ws=d.ws;paint('[data-ws="'+state.ws+'"]');if(state.ws==='runner')probeRunner();return}
+ if(d.cmMode){state.cmMode=d.cmMode;state.cmError='';paint('[data-cm-mode="'+d.cmMode+'"]');if(d.cmMode!=='exec')probeRunner();return}
+ if(d.recipe!=null){const r=state.sdk&&Array.isArray(state.sdk.recipes)?state.sdk.recipes[+d.recipe]:null;if(r&&typeof r.code==='string'){state.cmCode=r.code;state.cmOutput=null;state.cmError='';paint('[data-cm="code"]')}return}
+ if(d.ws){state.ws=d.ws;paint('[data-ws="'+state.ws+'"]');if(state.ws==='runner'){loadSdk(false);if(state.cmMode!=='exec')probeRunner()}if(state.ws==='models')loadRecommend(false);return}
  if(d.report!=null){state.reportIdx=+d.report;paint('[data-report="'+state.reportIdx+'"]');return}
  if(d.host!=null){state.activeHost=+d.host;state.activeKernel=0;state.reportIdx=0;state.ws='overview';paint('[data-ws="overview"]');return}
  if(d.model!=null){state.activeModel=+d.model;paint('[data-model="'+state.activeModel+'"]');return}
@@ -811,14 +1132,54 @@ studio.addEventListener('input',e=>{
  if(rk==='url')state.runnerUrl=e.target.value
  else if(rk==='system')state.runnerSystem=e.target.value
  else if(rk==='prompt')state.runnerPrompt=e.target.value
+ const ck=e.target.dataset.cm
+ if(ck==='code')state.cmCode=e.target.value
+ else if(ck==='goal')state.cmGoal=e.target.value
+ else if(ck==='model')state.cmModel=e.target.value
 })
 
 studio.addEventListener('change',e=>{
  const k=e.target.dataset.select
- if(!k)return
- if(k==='host'){state.activeHost=+e.target.value;state.activeKernel=0;state.reportIdx=0}
- else if(k==='kernel'){state.activeKernel=+e.target.value;state.reportIdx=0}
- paint('[data-select="'+k+'"]')
+ if(k){
+  if(k==='host'){state.activeHost=+e.target.value;state.activeKernel=0;state.reportIdx=0}
+  else if(k==='kernel'){state.activeKernel=+e.target.value;state.reportIdx=0}
+  paint('[data-select="'+k+'"]')
+  return
+ }
+ const rk=e.target.dataset.rec
+ if(rk){
+  if(rk==='recTask')state.recTask=e.target.value
+  else if(rk==='recCtx')state.recCtx=+e.target.value
+  else if(rk==='recMinTps')state.recMinTps=+e.target.value
+  else if(rk==='recKv')state.recKv=e.target.value
+  loadRecommend(true)
+  return
+ }
+ const ck=e.target.dataset.cm
+ if(ck==='timeout')state.cmTimeout=+e.target.value
+ else if(ck==='turns')state.cmTurns=+e.target.value
+})
+
+studio.addEventListener('toggle',e=>{
+ if(e.target.matches&&e.target.matches('details[data-sdk-drawer]'))state.sdkOpen=e.target.open
+},true)
+
+studio.addEventListener('keydown',e=>{
+ const ta=e.target
+ if(!(ta instanceof HTMLTextAreaElement))return
+ const isCode=ta.dataset.cm==='code'
+ if(isCode&&e.key==='Tab'&&!e.shiftKey&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
+  e.preventDefault()
+  ta.setRangeText('    ',ta.selectionStart,ta.selectionEnd,'end')
+  state.cmCode=ta.value
+  return
+ }
+ if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){
+  e.preventDefault()
+  if(state.cmMode==='exec')runCode()
+  else if(state.cmMode==='agent')runAgent()
+  else sendPrompt()
+ }
 })
 
 paint()

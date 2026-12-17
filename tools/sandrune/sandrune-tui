@@ -17,11 +17,15 @@ Keybindings:
   j / k / Up/Dn  Move selection (or adjust Evolve candidate)
   a              Show `sandrune advise` popup for selected model
   d              Show `sandrune doctor` popup
+  c              Toggle Code Mode overlay (typed sr SDK recipes, run in sandbox)
   r              Refresh hardware, Vulkan, services, models, and receipts
   ?              Toggle help overlay
   q / Esc        Close overlay or quit
 
 Supports `--once` for non-interactive headless / CI snapshots without a TTY.
+The Overview also carries a live Recommend line (best latest-catalog model
+for this host via model_recommender) that degrades gracefully when the
+recommender module is unavailable.
 """
 
 from __future__ import annotations
@@ -29,6 +33,8 @@ from __future__ import annotations
 import argparse
 import ctypes
 import glob
+import importlib.machinery
+import importlib.util
 import json
 import math
 import os
@@ -36,9 +42,11 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 try:
     import curses
@@ -299,6 +307,16 @@ class Snapshot:
     sandrune_cli: Path | None
     evolve: EvolveSummary = field(default_factory=EvolveSummary)
     fleet: list[FleetRecord] = field(default_factory=list)
+    recommend: str = ""  # lazy live Recommend line (best latest-catalog model for this host)
+
+
+@dataclass
+class CodeModeState:
+    open: bool = False
+    manifest: dict[str, Any] | None = None
+    error: str = ""
+    selected: int = 0
+    result_lines: list[str] = field(default_factory=list)
 
 
 def _exe_name(binary: str) -> str:
@@ -308,8 +326,17 @@ def _exe_name(binary: str) -> str:
 
 
 def _sanitize_text(text: str) -> str:
-    """Strip disallowed ASCII control characters from externally read strings."""
-    return "".join(ch if (ord(ch) >= 32 and ord(ch) != 127) else " " for ch in str(text))
+    """Strip ASCII/C1 control characters and Unicode bidi/format chars from externally read strings."""
+    import unicodedata
+
+    out: list[str] = []
+    for ch in str(text):
+        cp = ord(ch)
+        if cp < 32 or cp == 127 or (0x80 <= cp <= 0x9F) or unicodedata.category(ch) == "Cf":
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def read_text(path: str | Path) -> str:
@@ -1125,6 +1152,249 @@ def run_sandrune_subcmd(cli: Path | None, subcmd: list[str], timeout_s: int = 15
 
 
 # -----------------------------------------------------------------------------
+# Live Recommend line & Code Mode (typed sr SDK) overlay
+# -----------------------------------------------------------------------------
+
+def _code_mode_search_dirs() -> list[Path]:
+    """Candidate directories containing SandRunes Python modules (repo, relative share, env, system)."""
+    here = Path(__file__).resolve().parent
+    dirs: list[Path] = [here, here.parent / "share" / "sandrune" / "python" / "tools" / "sandrune"]
+    env_dir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+    if env_dir:
+        base = Path(env_dir).expanduser()
+        dirs.extend([base / "tools" / "sandrune", base])
+    dirs.extend([
+        Path("/usr/share/sandrune/python/tools/sandrune"),
+        Path("/opt/sandrune/share/sandrune/python/tools/sandrune"),
+    ])
+    return dirs
+
+
+def _probe_tui_vram_guard(device_name: str) -> dict[str, Any]:
+    """Query live NVIDIA/AMD VRAM guard when available so discrete GPUs do not fall back to UMA RAM."""
+    fallback: dict[str, Any] = {"backend": "uma", "total_gib": None, "free_gib": None, "gtt_free_gib": None}
+    cli_path = find_sandrune_cli()
+    if cli_path is None:
+        return fallback
+    try:
+        mod = sys.modules.get("_sandrune_tui_cli_probe")
+        if mod is None:
+            loader = importlib.machinery.SourceFileLoader("_sandrune_tui_cli_probe", str(cli_path))
+            spec = importlib.util.spec_from_loader("_sandrune_tui_cli_probe", loader)
+            if spec is None or spec.loader is None:
+                return fallback
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["_sandrune_tui_cli_probe"] = mod
+            loader.exec_module(mod)
+        fn = getattr(mod, "get_live_vram_guard_gib", None)
+        if callable(fn):
+            res = fn(preferred_device=device_name)
+            if isinstance(res, dict):
+                return res
+    except Exception:
+        return fallback
+    return fallback
+
+
+def recommend_summary_line(snap: Snapshot, task: str = "general", ctx: int = 8192, min_tps: float = 15.0) -> str:
+    """Best-fit latest-catalog model for this host via model_recommender; never raises."""
+    try:
+        for cand_dir in _code_mode_search_dirs():
+            sdir = str(cand_dir)
+            if cand_dir.is_dir() and sdir not in sys.path:
+                sys.path.insert(0, sdir)
+        import model_recommender  # noqa: PLC0415
+
+        vk = snap.vulkan
+        vram_guard = _probe_tui_vram_guard(vk.device)
+        hw = model_recommender.build_hardware_profile(
+            vk={
+                "device": vk.device,
+                "driver": vk.driver,
+                "coopmat": vk.coopmat_live,
+                "int_dot": None,
+                "all_devices": [],
+                "selected_id": None,
+            },
+            mem={"total": snap.mem.total_gib, "available": snap.mem.available_gib},
+            vram_guard=vram_guard,
+            platform_name=sys.platform,
+            coopmat_icd_ready=bool(vk.coopmat_icd),
+        )
+        result = model_recommender.recommend_models(hw, task=task, min_tps=min_tps, ctx=ctx, kv_type="auto", top=1)
+        best = result.get("best") if isinstance(result, dict) else None
+        if not isinstance(best, dict):
+            return "Rec: no catalog model fits; lower ctx or relax kv"
+        return (
+            f"Rec: {_sanitize_text(str(best.get('name', '?')))} ({_sanitize_text(str(best.get('quant', '?')))}) "
+            f"~{float(best.get('est_tg_tps') or 0):.0f} t/s | {float(best.get('total_footprint_gib') or 0):.1f} GiB | "
+            f"KV={_sanitize_text(str(best.get('kv_type', '?')))} | {_sanitize_text(str(best.get('fit', '')))}"
+        )
+    except Exception as exc:
+        return f"Rec: unavailable ({type(exc).__name__})"
+
+
+def _recommend_line_for(snap: Snapshot) -> str:
+    """Memoize the Recommend line on the snapshot so the animated dashboard computes it once."""
+    if not snap.recommend:
+        snap.recommend = recommend_summary_line(snap)
+    return snap.recommend
+
+
+def _load_code_mode() -> Any:
+    """Lazily load the optional code_mode SDK module (repo dir, SANDRUNE_PYTHON_DIR, share dirs)."""
+    mod = sys.modules.get("code_mode")
+    if mod is not None:
+        return mod
+    for cand_dir in _code_mode_search_dirs():
+        cand = Path(cand_dir) / "code_mode.py"
+        try:
+            if not cand.is_file():
+                continue
+        except OSError:
+            continue
+        spec = importlib.util.spec_from_file_location("code_mode", cand)
+        if spec is None or spec.loader is None:
+            continue
+        candidate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(candidate)
+        missing = [fn for fn in ("get_sdk_manifest", "execute_code") if not callable(getattr(candidate, fn, None))]
+        if missing:
+            raise RuntimeError(f"code_mode.py is missing required function(s): {', '.join(missing)}")
+        sys.modules["code_mode"] = candidate
+        return candidate
+    raise RuntimeError("code_mode.py not found; install SandRunes python tools or set SANDRUNE_PYTHON_DIR")
+
+
+def load_code_mode_manifest() -> tuple[dict[str, Any] | None, str]:
+    """Fetch the typed sr SDK manifest; never raises (returns an error string instead)."""
+    try:
+        manifest = _load_code_mode().get_sdk_manifest()
+        if not isinstance(manifest, dict):
+            return None, "code_mode.get_sdk_manifest() did not return a dict"
+        return manifest, ""
+    except Exception as exc:
+        return None, f"Code Mode unavailable ({type(exc).__name__}: {_sanitize_text(str(exc))[:80]})"
+
+
+def code_mode_recipes(manifest: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(manifest, dict):
+        return []
+    recipes = manifest.get("recipes")
+    if not isinstance(recipes, list):
+        return []
+    return [r for r in recipes if isinstance(r, dict) and isinstance(r.get("code"), str)][:9]
+
+
+def format_code_receipt(receipt: dict[str, Any], title: str) -> list[str]:
+    """Render an execute_code() receipt as compact sanitized overlay lines."""
+    ok = bool(receipt.get("ok"))
+    duration_ms = _safe_float(receipt.get("duration_ms")) or 0.0
+    calls_raw = receipt.get("calls")
+    calls = [c for c in calls_raw if isinstance(c, dict)] if isinstance(calls_raw, list) else []
+    failed = sum(1 for c in calls if c.get("ok") is False)
+    head = f"[{'OK' if ok else 'ERR'}] {_sanitize_text(title)} | {duration_ms:.0f} ms | {len(calls)} call(s)"
+    if failed:
+        head += f" | {failed} failed"
+    if receipt.get("truncated"):
+        head += " | truncated"
+    lines = [head]
+    for call in calls[:6]:
+        cap = _sanitize_text(str(call.get("capability") or "call"))
+        call_ms = _safe_float(call.get("duration_ms")) or 0.0
+        lines.append(f"  sr.{cap}: {'ERR' if call.get('ok') is False else 'ok'} ({call_ms:.0f} ms)")
+    stdout = str(receipt.get("stdout") or "").rstrip()
+    if stdout:
+        lines.extend(f"  {_sanitize_text(ln)}" for ln in stdout.splitlines()[:8])
+    elif receipt.get("result") is not None:
+        lines.append(f"  result: {_sanitize_text(str(receipt.get('result')))[:96]}")
+    stderr = str(receipt.get("stderr") or "").rstrip()
+    if stderr:
+        lines.append(f"  stderr: {_sanitize_text(stderr.splitlines()[0])[:96]}")
+    err = receipt.get("error")
+    if err:
+        lines.append(f"  error: {_sanitize_text(str(err)).strip()[:96]}")
+    return lines
+
+
+def run_code_recipe(recipe: dict[str, Any]) -> list[str]:
+    """Execute one read-only SDK recipe in the sandbox and format the receipt for the overlay."""
+    title = _sanitize_text(str(recipe.get("title") or recipe.get("id") or "recipe"))
+    try:
+        receipt = _load_code_mode().execute_code(str(recipe.get("code") or ""), timeout_s=10.0)
+    except Exception as exc:
+        return [f"[ERR] {title} | {type(exc).__name__}: {_sanitize_text(str(exc))[:80]}"]
+    if not isinstance(receipt, dict):
+        return [f"[ERR] {title} | execute_code() returned {type(receipt).__name__}, expected dict"]
+    return format_code_receipt(receipt, title)
+
+
+def draw_code_mode_overlay(stdscr: curses.window, cm: CodeModeState) -> None:
+    """Render the Code Mode overlay (SDK status, recipe list, last receipt) within any terminal size."""
+    h, w = stdscr.getmaxyx()
+    pw = max(20, min(w - 2, 100))
+    ph = max(6, min(h - 2, 24))
+    px = max(0, (w - pw) // 2)
+    py = max(0, (h - ph) // 2)
+    for r in range(py, py + ph):
+        safe_addstr(stdscr, r, px, " " * pw)
+    accent = curses.color_pair(C_ACCENT) | curses.A_BOLD
+    dim = curses.color_pair(C_DIM)
+    draw_box(stdscr, py, px, ph, pw, title="Code Mode | typed sr SDK", border_attr=accent, title_attr=accent)
+
+    inner_w = max(4, pw - 4)
+    row = py + 1
+    last_row = py + ph - 2
+    recipes = code_mode_recipes(cm.manifest)
+    if cm.manifest is None:
+        safe_addstr(
+            stdscr, row, px + 2, _clip_line(_sanitize_text(cm.error or "Code Mode unavailable"), inner_w),
+            curses.color_pair(C_ERR) | curses.A_BOLD,
+        )
+        row += 1
+    else:
+        caps = cm.manifest.get("capabilities")
+        n_caps = len(caps) if isinstance(caps, list) else 0
+        status = f"SDK v{_sanitize_text(str(cm.manifest.get('version') or '?'))} | {n_caps} capabilities | {len(recipes)} recipe(s)"
+        safe_addstr(stdscr, row, px + 2, _clip_line(status, inner_w), curses.color_pair(C_OK) | curses.A_BOLD)
+        row += 1
+    if row <= last_row and recipes:
+        safe_addstr(stdscr, row, px + 2, _clip_line("Read-only recipes (1-9 or Enter runs):", inner_w), dim)
+        row += 1
+    max_rec_rows = max(1, (last_row - row + 1) if not cm.result_lines else max(1, (last_row - row + 1) // 2))
+    start_idx = max(0, min(cm.selected - max_rec_rows + 1, max(0, len(recipes) - max_rec_rows)))
+    for idx in range(start_idx, min(len(recipes), start_idx + max_rec_rows)):
+        if row > last_row:
+            break
+        rec = recipes[idx]
+        label = f"{'>' if idx == cm.selected else ' '} {idx + 1} {_sanitize_text(str(rec.get('title') or rec.get('id') or 'recipe'))}"
+        if idx == cm.selected:
+            safe_addstr(
+                stdscr, row, px + 2, _clip_line(label, inner_w).ljust(inner_w),
+                curses.color_pair(C_SELECT) | curses.A_BOLD,
+            )
+        else:
+            safe_addstr(stdscr, row, px + 2, _clip_line(label, inner_w), curses.A_NORMAL)
+        row += 1
+    if cm.result_lines and row < last_row:
+        safe_addstr(stdscr, row, px + 2, "-" * min(inner_w, 12), dim)
+        row += 1
+    for ln in cm.result_lines:
+        if row > last_row:
+            break
+        clean_ln = _sanitize_text(ln)
+        attr = curses.color_pair(C_ERR) | curses.A_BOLD if clean_ln.startswith("[ERR]") else curses.A_NORMAL
+        safe_addstr(stdscr, row, px + 2, _clip_line(clean_ln, inner_w), attr)
+        row += 1
+    footer = (
+        " [1-9] run  [j/k] select  [Enter] run  [Esc/q/c] close "
+        if recipes
+        else " [Esc/q/c] close "
+    )
+    safe_addstr(stdscr, py + ph - 1, px + max(2, pw - len(footer) - 1), footer[: max(0, pw - 4)], dim)
+
+
+# -----------------------------------------------------------------------------
 # HiDPI 2x4 Unicode Braille Standing-Wave & Vernier Instruments (v4.1)
 # -----------------------------------------------------------------------------
 
@@ -1479,6 +1749,7 @@ def render_once(
             f"(safe ~{mem.safe_budget_gib:.1f} GiB | swap {mem.swap_used_gib:.2f}/{mem.swap_total_gib:.2f} GiB)"
         )
         lines.append(f"{pwr_lbl}: {watts_s}  |  fans: {fans_s}")
+        lines.append(_recommend_line_for(snap))
 
         lines.append("")
         lines.append(ansi("33;1", "Services (systemd --user: sandrune-* / llama*)"))
@@ -1608,7 +1879,7 @@ def render_once(
 
     lines.append("─" * w)
     lines.append(
-        "Keys: [1-4] view  [w] wave  [j/k] move  [a] advise  [d] doctor  [r] refresh  [?] help  [q] quit"
+        "Keys: [1-4] view  [w] wave  [j/k] move  [a] advise  [d] doctor  [c] code  [r] refresh  [?] help  [q] quit"
     )
     return "\n".join(_clip_line(line, w) for line in lines)
 
@@ -1914,7 +2185,7 @@ def draw_dashboard(
         )
 
         card_y = body_top + wave_h
-        card_h = 5
+        card_h = 6
         if compact:
             draw_box(stdscr, card_y, 0, card_h, w, title="Memory & Power", border_attr=dim, title_attr=accent_b)
             used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
@@ -1923,6 +2194,7 @@ def draw_dashboard(
             safe_addstr(stdscr, card_y + 2, 2, _clip_line(f"Pwr: {watts_s} | Safe ~{mem.safe_budget_gib:.1f}G", w - 4), curses.A_NORMAL)
             drv_info = f"{vk.driver} VK {vk.api}" if not vk.error else vk.error
             safe_addstr(stdscr, card_y + 3, 2, _clip_line(drv_info, w - 4), dim)
+            safe_addstr(stdscr, card_y + 4, 2, _clip_line(_recommend_line_for(snap), w - 4), accent)
         else:
             left_w = max(34, (w * 56) // 100)
             right_w = w - left_w
@@ -1940,6 +2212,7 @@ def draw_dashboard(
             safe_addstr(stdscr, card_y + 2, 2, _clip_line(f"Safe budget: ~{mem.safe_budget_gib:.1f} GiB | Swap: {mem.swap_used_gib:.2f}/{mem.swap_total_gib:.2f} GiB", left_w - 4), curses.A_NORMAL)
             drv_info = f"{vk.driver} (VK {vk.api}, sg={vk.subgroup_size})" if not vk.error else vk.error
             safe_addstr(stdscr, card_y + 3, 2, _clip_line(f"Driver: {drv_info}", left_w - 4), dim)
+            safe_addstr(stdscr, card_y + 4, 2, _clip_line(_recommend_line_for(snap), left_w - 4), accent)
 
             draw_box(stdscr, card_y, left_w, card_h, right_w, title=("macsmc_hwmon" if is_apple else "Power & Thermals"), border_attr=dim, title_attr=accent_b)
             safe_addstr(stdscr, card_y + 1, left_w + 2, _clip_line(f"Power : {watts_s}", right_w - 4), curses.A_NORMAL)
@@ -2138,11 +2411,14 @@ def draw_dashboard(
                 )
 
     # -- Bottom Keybind / Status Bar ------------------------------------------
-    keys_bar = (
-        " [1-4] view [w] wave [j/k] move [a] advise [d] doctor [r] refresh [?] help [q] quit"
-        if not compact
-        else " [1-4] view [w] wave [r] ref [?] help [q] quit"
-    )
+    if compact:
+        keys_bar = " [1-4] [w] wave [c] code [r] ref [?] [q] quit"
+    elif w < 100:
+        keys_bar = " [1-4] view [w] wave [j/k] [a] advise [d] doctor [c] code [?] help [q] quit"
+    else:
+        keys_bar = (
+            " [1-4] view [w] wave [j/k] move [a] advise [d] doctor [r] refresh [c] code [?] help [q] quit"
+        )
     safe_addstr(stdscr, h - 1, 0, keys_bar, accent)
     if status_msg:
         msg = f" {status_msg} "
@@ -2162,6 +2438,9 @@ HELP_TEXT = """SandRunes TUI Keybindings (Silica Reticle v4.1)
   g / G           Jump to top / bottom of list
   a               Run `sandrune advise` for selected model
   d               Run `sandrune doctor` hardware diagnostics
+  c               Toggle Code Mode overlay (typed sr SDK):
+                    1..9 or Enter runs a read-only recipe in the sandbox;
+                    j/k or arrows move the selection; Esc/q closes
   r               Force refresh hardware, models, services & receipts
   ?               Toggle this help overlay
   q / Esc         Close overlay or quit
@@ -2201,6 +2480,7 @@ def run_tui(
     popup_title: str | None = None
     popup_body: str = ""
     popup_scroll: int = 0
+    cm = CodeModeState()
 
     while True:
         now = time.monotonic()
@@ -2226,6 +2506,8 @@ def run_tui(
         )
         if popup_title is not None:
             popup_scroll = draw_popup(stdscr, popup_title, popup_body, popup_scroll)
+        elif cm.open:
+            draw_code_mode_overlay(stdscr, cm)
         stdscr.refresh()
 
         ch = stdscr.getch()
@@ -2249,6 +2531,53 @@ def run_tui(
                 popup_scroll = max(0, popup_scroll - 10)
             continue
 
+        if cm.open:
+            recipes = code_mode_recipes(cm.manifest)
+            if ch in (27, ord("q"), ord("Q"), ord("c"), ord("C")):
+                cm.open = False
+                status_msg = ""
+            elif recipes and ch in (ord("j"), curses.KEY_DOWN):
+                cm.selected = min(len(recipes) - 1, cm.selected + 1)
+            elif recipes and ch in (ord("k"), curses.KEY_UP):
+                cm.selected = max(0, cm.selected - 1)
+            else:
+                pick: int | None = None
+                if ord("1") <= ch <= ord("9"):
+                    pick = ch - ord("1")
+                elif ch in (10, 13, curses.KEY_ENTER) and recipes:
+                    pick = cm.selected
+                if pick is not None and 0 <= pick < len(recipes):
+                    cm.selected = pick
+                    cm.result_lines = ["[RUN] executing recipe in sandbox ... (Esc cancels wait)"]
+                    draw_dashboard(
+                        stdscr, snap, selected, list_offset, status_msg,
+                        view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct,
+                    )
+                    draw_code_mode_overlay(stdscr, cm)
+                    stdscr.refresh()
+                    holder: dict[str, list[str]] = {}
+                    done_ev = threading.Event()
+                    rec_target = recipes[pick]
+
+                    def _exec_bg() -> None:
+                        try:
+                            holder["lines"] = run_code_recipe(rec_target)
+                        finally:
+                            done_ev.set()
+
+                    threading.Thread(target=_exec_bg, daemon=True).start()
+                    cancelled = False
+                    while not done_ev.wait(0.05):
+                        k = stdscr.getch()
+                        if k == 27:
+                            cancelled = True
+                            break
+                    if cancelled:
+                        cm.result_lines = ["[ERR] wait cancelled (sandbox worker still bounded by timeout)"]
+                    else:
+                        cm.result_lines = holder.get("lines") or ["[ERR] recipe returned no output"]
+            continue
+
         status_msg = ""
         if ch in (ord("q"), ord("Q"), 27):
             return
@@ -2263,6 +2592,18 @@ def run_tui(
         elif ch in (ord("p"), ord("P")):
             wave_paused = not wave_paused
             status_msg = "wave paused" if wave_paused else "wave live"
+        elif ch in (ord("c"), ord("C")):
+            cm.open = True
+            cm.selected = 0
+            if cm.manifest is None:
+                status_msg = "loading code mode sdk..."
+                draw_dashboard(
+                    stdscr, snap, selected, list_offset, status_msg,
+                    view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct,
+                )
+                stdscr.refresh()
+                cm.manifest, cm.error = load_code_mode_manifest()
+                status_msg = ""
         elif ch == ord("?"):
             popup_title = "SandRunes TUI Help"
             popup_body = HELP_TEXT
@@ -2295,6 +2636,9 @@ def run_tui(
             snap = collect_snapshot(models_dir, cached_vulkan=None)
             last_refresh = time.monotonic()
             selected = 0
+            cm.manifest = None
+            cm.result_lines = []
+            sys.modules.pop("code_mode", None)
             status_msg = "refreshed"
         elif ch in (ord("a"), ord("A")):
             if not snap.models:

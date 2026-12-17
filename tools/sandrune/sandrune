@@ -7,6 +7,7 @@ Subcommands (aliases: sandrune, sandrunes):
   sandrune models [dir]               Inventory local GGUF/kloop/keng/mmproj models with UMA fit verdict
   sandrune recommend [opts]           Recommend the best latest fast model for this machine's hardware
   sandrune advise [model]             Inspect GGUF metadata + Mac UMA/BW (or recommend if model omitted)
+  sandrune code [opts]                Run restricted Python with the SandRunes SDK
   sandrune waybar                     Emit Omarchy-native Waybar JSON HUD (0x6f, active server, UMA, watts)
   sandrune bench <model> [opts]       Run llama-bench with live macsmc_hwmon watts + DRAM BW efficiency
   sandrune prof  <model> [opts]       Run SANDRUNE_PROF=1 (concurrent GPU timestamps + AGX reg/spill stats)
@@ -41,14 +42,23 @@ _env_pydir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
 if _env_pydir:
     _MOD_SEARCH_DIRS.extend([str(Path(_env_pydir) / "tools/sandrune"), _env_pydir])
 _MOD_SEARCH_DIRS.extend([
+    str(_TOOL_DIR.parent / "share/sandrune/python/tools/sandrune"),
     "/usr/share/sandrune/python/tools/sandrune",
     "/opt/sandrune/share/sandrune/python/tools/sandrune",
 ])
-for _d in _MOD_SEARCH_DIRS:
-    if _d not in sys.path and Path(_d).is_dir():
+for _d in reversed(_MOD_SEARCH_DIRS):
+    if Path(_d).is_dir():
+        if _d in sys.path:
+            sys.path.remove(_d)
         sys.path.insert(0, _d)
 
-import model_recommender as _model_rec  # noqa: E402
+try:
+    import model_recommender as _model_rec  # noqa: E402
+except ModuleNotFoundError as exc:
+    # A standalone bootstrap installation carries only evolve and verify_spirv.
+    if exc.name != "model_recommender" or sys.argv[1:2] != ["bootstrap"]:
+        raise
+    _model_rec = None
 
 SANDRUNE_BIN_FALLBACKS = [
     str(Path.cwd() / "build-sandrune/bin"),
@@ -64,7 +74,7 @@ MODEL_DIRS_DEFAULT = [
 ]
 
 # Measured / spec sustained memory bandwidth (GB/s) for roofline reporting
-KNOWN_GPU_BW_GBS = _model_rec.GPU_BANDWIDTH_GBS
+KNOWN_GPU_BW_GBS = _model_rec.GPU_BANDWIDTH_GBS if _model_rec else {}
 APPLE_SUSTAINED_BW_GBS = KNOWN_GPU_BW_GBS
 
 AB_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}\Z")
@@ -1519,7 +1529,7 @@ def _discover_local_model_entries() -> list[dict]:
     return out
 
 
-def cmd_recommend(args):
+def _recommend_data(args, local_entries=None):
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     cpu_only = bool(getattr(args, "cpu_only", False)) or dev_sel in ("CPU", "BLAS")
     mem_override = getattr(args, "mem_gib", None)
@@ -1529,7 +1539,6 @@ def cmd_recommend(args):
     ctx = int(getattr(args, "ctx", 8192))
     kv_type = str(getattr(args, "kv_type", "auto")).lower()
     top = int(getattr(args, "top", 3))
-    as_json = bool(getattr(args, "json", False))
 
     if mem_override is not None and (not math.isfinite(mem_override) or mem_override <= 0):
         raise SystemExit("ERROR: --mem-gib must be a finite number > 0")
@@ -1588,17 +1597,22 @@ def cmd_recommend(args):
 
     local_best = None
     if mem_override is None and bw_override is None:
-        local_entries = _discover_local_model_entries()
+        if local_entries is None:
+            local_entries = _discover_local_model_entries()
         if local_entries:
             local_best = _model_rec.rank_local_models(
                 local_entries, hw, min_tps=min_tps, ctx=ctx, kv_type=kv_type
             )
     result["local_best"] = local_best
+    return result
 
-    if as_json:
+
+def cmd_recommend(args):
+    result = _recommend_data(args)
+    if getattr(args, "json", False):
         print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
     else:
-        print(_model_rec.format_recommendations_text(result, local_best=local_best))
+        print(_model_rec.format_recommendations_text(result, local_best=result["local_best"]))
 
 
 def cmd_advise(args):
@@ -2650,6 +2664,101 @@ def cmd_ui(args):
     raise SystemExit(f"ERROR: unknown ui subcommand {args.ui_cmd!r}")
 
 
+def cmd_code(args):
+    try:
+        import code_mode
+    except ImportError as exc:
+        msg = f"Code Mode runtime unavailable ({exc}); install SandRunes Python modules or set SANDRUNE_PYTHON_DIR"
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": msg}, allow_nan=False))
+        else:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        raise SystemExit(1)
+
+    def display(value):
+        return "".join(c for c in str(value) if c.isprintable() or c in "\n\t")
+
+    def emit(report):
+        if args.json:
+            print(json.dumps(report, allow_nan=False))
+            return
+        if "answer" in report:
+            print(display(report["answer"]))
+        if report.get("stdout"):
+            print(display(report["stdout"]), end="")
+        if report.get("stderr"):
+            print(display(report["stderr"]), end="", file=sys.stderr)
+        if report.get("result") is not None:
+            print(display(report["result"]))
+        if report.get("truncated"):
+            print("[output truncated]", file=sys.stderr)
+        if report.get("error"):
+            print(display(report["error"]), file=sys.stderr)
+
+    def run(source, session):
+        return code_mode.execute_code(source, timeout_s=args.timeout, server_url=args.server,
+                                      allow_chat=args.allow_chat, session_id=session)
+
+    had_failure = False
+    is_tty = True
+    try:
+        if args.sdk:
+            print(json.dumps(code_mode.get_sdk_manifest(), allow_nan=False) if args.json
+                  else code_mode.CODE_MODE_SDK_SPEC.rstrip())
+            return
+        if args.goal is not None:
+            llm_timeout = args.llm_timeout if getattr(args, "llm_timeout", None) is not None else max(60.0, float(args.timeout))
+            report = code_mode.run_agent_loop(
+                args.goal, server_url=args.server, model=args.model, max_turns=args.max_turns,
+                timeout_s=args.timeout, completion_timeout_s=llm_timeout,
+                allow_chat=args.allow_chat, session_id=args.session)
+        elif args.source is not None or args.file is not None:
+            source = args.source
+            if args.file is not None:
+                reject_control_chars(args.file, "code file")
+                with open(args.file, encoding="utf-8") as fh:
+                    source = fh.read(65537)
+            report = run(source, args.session)
+        else:
+            # Keep parsing and compilation inside the worker, even at the prompt.
+            is_tty = sys.stdin.isatty()
+            prompt = is_tty and not args.json
+            session = "repl" if args.session is None else args.session
+            lines = []
+            while True:
+                try:
+                    line = input(("... " if lines else "sr> ") if prompt else "")
+                except EOFError:
+                    if lines:
+                        rep = run("\n".join(lines), session)
+                        emit(rep)
+                        if not rep.get("ok"):
+                            had_failure = True
+                    break
+                if not lines and line.strip() in ("quit", "exit", "quit()", "exit()"):
+                    break
+                if not lines and not line.strip():
+                    continue
+                lines.append(line)
+                if line.strip() and (len(lines) > 1 or line.rstrip().endswith((":", "(", "[", "{", "\\"))):
+                    continue
+                rep = run("\n".join(lines), session)
+                emit(rep)
+                if not rep.get("ok"):
+                    had_failure = True
+                lines.clear()
+            report = None
+    except (OSError, ValueError, SystemExit) as exc:
+        report = {"ok": False, "error": _model_rec.sanitize_display_text(str(exc))}
+    if report is None:
+        if had_failure and not is_tty:
+            raise SystemExit(1)
+        return
+    emit(report)
+    if not report["ok"]:
+        raise SystemExit(1)
+
+
 def main():
     invoked = Path(sys.argv[0]).name if sys.argv else "sandrune"
     prog_name = invoked if invoked in ("sandrune", "sandrunes") else "sandrune"
@@ -2658,6 +2767,22 @@ def main():
         description="SandRunes - Apple Silicon Linux (Omarchy / Asahi / Mesa Honeykrisp) Inference Control Plane (CLI: sandrune / sandrunes)",
     )
     sub = ap.add_subparsers(dest="subcmd", required=True)
+
+    pc = sub.add_parser("code", help="Run restricted Python locally, or start a REPL")
+    action = pc.add_mutually_exclusive_group()
+    action.add_argument("--sdk", action="store_true", help="Print SDK reference (JSON includes starter recipes)")
+    action.add_argument("--exec", dest="source", metavar="CODE", help="Run a Python snippet")
+    action.add_argument("--file", metavar="PATH", help="Run a UTF-8 Python file")
+    action.add_argument("--goal", help="Solve a goal with a local llama-server")
+    pc.add_argument("--server", default="http://127.0.0.1:8080", help="Loopback llama-server URL")
+    pc.add_argument("--model", help="Model name for the agent")
+    pc.add_argument("--max-turns", type=int, default=6)
+    pc.add_argument("--timeout", type=float, default=10.0, metavar="SECONDS", help="Per-snippet sandbox timeout")
+    pc.add_argument("--llm-timeout", type=float, default=None, metavar="SECONDS", help="Per-turn LLM completion timeout (default: max(60, timeout))")
+    pc.add_argument("--allow-chat", action="store_true", help="Enable sr.chat on the local server")
+    pc.add_argument("--session", metavar="ID", help="In-memory session within this process")
+    pc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pc.set_defaults(fn=cmd_code)
 
     pd = sub.add_parser("doctor")
     pd.add_argument("--coopmat", action="store_true", help="Inspect Vulkan capabilities through SandRunes Mesa AGX 0x6f ICD")
@@ -2668,9 +2793,10 @@ def main():
     pm.add_argument("dir", nargs="?", default=None)
     pm.set_defaults(fn=cmd_models)
 
+    tasks = list(_model_rec.VALID_TASKS) if _model_rec else []
     pr = sub.add_parser("recommend", help="Recommend the best latest fast model for this machine's hardware")
     pr.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0, CPU)")
-    pr.add_argument("--task", default="general", choices=list(_model_rec.VALID_TASKS), help="Target workload focus")
+    pr.add_argument("--task", default="general", choices=tasks, help="Target workload focus")
     pr.add_argument("--min-tps", type=float, default=15.0, help="Minimum interactive decode speed floor in tokens/sec (default: 15)")
     pr.add_argument("--ctx", type=int, default=8192, help="Target context window for KV cache budgeting (default: 8192)")
     pr.add_argument("--kv-type", default="auto", help="KV cache type (auto, q8_0, iq4_nl, q4_0, sph3_kv, sph2_kv, f16)")
@@ -2685,7 +2811,7 @@ def main():
     pa = sub.add_parser("advise")
     pa.add_argument("model", nargs="?", default=None, help="GGUF model to inspect (omit to recommend best latest model for this machine)")
     pa.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0, CPU)")
-    pa.add_argument("--task", default="general", choices=list(_model_rec.VALID_TASKS), help="Target workload when recommending without a model")
+    pa.add_argument("--task", default="general", choices=tasks, help="Target workload when recommending without a model")
     pa.add_argument("--min-tps", type=float, default=15.0, help="Minimum decode speed floor in tokens/sec when recommending")
     pa.add_argument("--ctx", type=int, default=8192, help="Target context window when recommending")
     pa.add_argument("--kv-type", default="auto", help="KV cache type when recommending")
