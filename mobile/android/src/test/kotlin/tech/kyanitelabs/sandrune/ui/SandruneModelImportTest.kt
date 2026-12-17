@@ -190,6 +190,11 @@ class SandruneModelImportTest {
             val restoredState = SandruneUiState().withPersistedModels(discovered)
             assertEquals(imported.id, restoredState.models.first().id)
             assertEquals(ModelCatalogEntry.sampleCatalog.size + 1, restoredState.models.size)
+
+            // Duplicate IDs within the persisted list itself must deduplicate cleanly.
+            val dupPersisted = listOf(imported, imported.copy(name = "DuplicateCase"))
+            val dedupState = SandruneUiState().withPersistedModels(dupPersisted)
+            assertEquals(ModelCatalogEntry.sampleCatalog.size + 1, dedupState.models.size)
         } finally {
             tempRoot.deleteRecursively()
         }

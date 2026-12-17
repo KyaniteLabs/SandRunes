@@ -423,8 +423,10 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
         skip_dirs = {"build", ".gradle", ".build", "__pycache__", ".swiftpm", ".git"}
         source_exts = {
             ".swift", ".kt", ".kts", ".xml", ".py", ".md", ".properties",
-            ".sh", ".h", ".hpp", ".c", ".cpp", ".txt", ".json", ".yml", ".yaml",
+            ".sh", ".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm",
+            ".modulemap", ".plist", ".xcprivacy", ".txt", ".json", ".yml", ".yaml",
         }
+        source_names = {"CMakeLists.txt", ".gitignore", ".gitattributes"}
         checked = 0
         for path in sorted(MOBILE_DIR.rglob("*")):
             if not path.is_file():
@@ -432,7 +434,7 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
             rel_parts = set(path.relative_to(MOBILE_DIR).parts[:-1])
             if rel_parts & skip_dirs:
                 continue
-            if path.suffix.lower() not in source_exts and path.name != "CMakeLists.txt":
+            if path.suffix.lower() not in source_exts and path.name not in source_names:
                 continue
             raw = path.read_bytes()
             non_ascii = [b for b in raw if b >= 128]

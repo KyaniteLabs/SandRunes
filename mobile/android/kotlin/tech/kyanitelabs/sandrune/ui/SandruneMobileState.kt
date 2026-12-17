@@ -206,7 +206,7 @@ data class SandruneUiState(
     fun withPersistedModels(persisted: List<ModelCatalogEntry>): SandruneUiState {
         if (persisted.isEmpty()) return this
         val existingIds = models.mapTo(HashSet()) { it.id }
-        val missing = persisted.filter { it.id !in existingIds }
+        val missing = persisted.filter { existingIds.add(it.id) }
         if (missing.isEmpty()) return this
         return copy(models = missing + models)
     }
@@ -372,6 +372,7 @@ fun discoverImportedModels(modelsDir: File): List<ModelCatalogEntry> {
     val expectedPrefix = canonicalDir.path.let { if (it.endsWith(File.separator)) it else it + File.separator }
     val candidates = canonicalDir.listFiles()?.sortedBy { it.name.lowercase(Locale.US) }.orEmpty()
     val discovered = ArrayList<ModelCatalogEntry>()
+    val seenIds = HashSet<String>()
     for (file in candidates) {
         val name = file.name
         if (name.startsWith(".") || !name.lowercase(Locale.US).endsWith(".gguf")) continue
@@ -391,10 +392,12 @@ fun discoverImportedModels(modelsDir: File): List<ModelCatalogEntry> {
         }.getOrDefault(0)
         if (headerRead < 4 || !validateGgufMagic(header)) continue
         val stem = name.substring(0, name.length - 5)
+        val entryId = "local-${name.lowercase(Locale.US)}"
+        if (!seenIds.add(entryId)) continue
         val sizeGiB = (file.length().toDouble() / (1024.0 * 1024.0 * 1024.0)).toFloat()
         discovered.add(
             ModelCatalogEntry(
-                id = "local-${name.lowercase(Locale.US)}",
+                id = entryId,
                 name = stem,
                 parameterScale = "Local",
                 quantFormat = "GGUF",
@@ -453,6 +456,11 @@ suspend fun importLocalModel(
 ): Result<ModelCatalogEntry> = withContext(Dispatchers.IO) {
     try {
         val displayName = resolveDocumentDisplayName(context, uri)
+        val sanitizedName = sanitizeImportedFilename(displayName)
+        val targetId = "local-${sanitizedName.lowercase(Locale.US)}"
+        if (loadedModelId != null && loadedModelId == targetId) {
+            throw IllegalStateException("Unload the currently loaded model before replacing $sanitizedName.")
+        }
         val modelsDir = File(context.filesDir, IMPORTED_MODELS_DIR_NAME)
         val stream = context.contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("Unable to open selected GGUF document stream.")
