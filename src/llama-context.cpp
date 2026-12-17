@@ -881,36 +881,46 @@ void llama_context::sched_new(const sched_params & params) {
         return;
     }
 
-    ggml_backend_sched_t sched_next = ggml_backend_sched_new(
-            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload);
-
-    // keep the compute buffers shared with the partner context when the scheduler is replaced
-    if (sched && sched_buffers_shared && !params.parallel) {
-        ggml_backend_sched_share_buffers(sched_next, sched.get());
+    // Keep the pool across scheduler replacements, including on the target side.
+    GGML_ASSERT(!params.parallel || !sched_buffers_shared);
+    ggml_backend_sched_t parent = nullptr;
+    if (!params.parallel) {
+        parent = sched && sched_buffers_shared ? sched.get() : sched_shared_parent();
     }
 
-    sched.reset(sched_next);
+    const bool joining = parent && !sched_buffers_shared;
+    sched.reset(parent
+        ? ggml_backend_sched_new_child(parent, backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                params.max_nodes, params.parallel, params.op_offload)
+        : ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                params.max_nodes, params.parallel, params.op_offload));
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
-    sched_share_with_other();
+    if (joining) {
+        if (!ctx_partner->sched_share_mtx) {
+            ctx_partner->sched_share_mtx = std::make_shared<std::recursive_mutex>();
+        }
+        sched_share_mtx = ctx_partner->sched_share_mtx;
+        sched_buffers_shared = true;
+        ctx_partner->sched_buffers_shared = true;
+        LLAMA_LOG_INFO("%s: sharing the compute buffers of the partner context\n", __func__);
+    }
 
     sched_params_cur = params;
 }
 
-// a context with a partner (the target of a draft context: MTP, DFlash, Eagle3, a draft model) never computes at the same
-// time as it, so it can allocate its graphs in the compute buffers of the partner, see ggml_backend_sched_share_buffers
-void llama_context::sched_share_with_other() {
+ggml_backend_sched_t llama_context::sched_shared_parent() const {
     llama_context * other = ctx_partner;
     if (other == nullptr) {
-        return;
+        return nullptr;
     }
 
     {
         const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
         if (env && atoi(env) == 0) {
-            return;
+            return nullptr;
         }
     }
 
@@ -923,25 +933,15 @@ void llama_context::sched_share_with_other() {
     for (size_t i = 0; ok && i < backend_ptrs.size(); i++) {
         ggml_backend_t backend_other = ggml_backend_sched_get_backend(src, (int) i);
         ok = ggml_backend_get_device(backend_ptrs[i]) == ggml_backend_get_device(backend_other) &&
-            ggml_backend_sched_get_buffer_type(sched.get(), backend_ptrs[i]) == ggml_backend_sched_get_buffer_type(src, backend_other);
+            backend_buft[i] == ggml_backend_sched_get_buffer_type(src, backend_other);
     }
 
     if (!ok) {
         LLAMA_LOG_INFO("%s: the partner context uses other backends, not sharing its compute buffers\n", __func__);
-        return;
+        return nullptr;
     }
 
-    ggml_backend_sched_share_buffers(sched.get(), src);
-
-    if (!other->sched_share_mtx) {
-        other->sched_share_mtx = std::make_shared<std::recursive_mutex>();
-    }
-    sched_share_mtx = other->sched_share_mtx;
-
-    sched_buffers_shared        = true;
-    other->sched_buffers_shared = true;
-
-    LLAMA_LOG_INFO("%s: sharing the compute buffers of the partner context\n", __func__);
+    return src;
 }
 
 void llama_context::sched_reserve() {

@@ -1272,33 +1272,54 @@ static ggml_backend_sched_ptr make_sched(ggml_backend_t backend, ggml_backend_bu
     return ggml_backend_sched_ptr(ggml_backend_sched_new(&backend, &buft, 1, 16, false, false));
 }
 
+static ggml_backend_sched_ptr make_child_sched(ggml_backend_sched_t parent, ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+    return ggml_backend_sched_ptr(ggml_backend_sched_new_child(parent, &backend, &buft, 1, 16, false, false));
+}
+
+static void test_gallocr_new_child() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    ggml_gallocr_ptr parent(ggml_gallocr_new(&backend.buffer_type));
+    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+    ggml_tensor * out_a = make_scale_graph(ctx_a, graph_a, 64);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(parent.get(), graph_a));
+
+    ggml_gallocr_ptr child(ggml_gallocr_new_child(parent.get()));
+    GGML_ASSERT(!ggml_gallocr_can_reuse(child.get()));
+    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
+    ggml_tensor * out_b = make_scale_graph(ctx_b, graph_b, 16);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(child.get(), graph_b));
+    GGML_ASSERT(out_a->buffer == out_b->buffer);
+    GGML_ASSERT(ggml_gallocr_can_reuse(parent.get()));
+    parent.reset();
+    GGML_ASSERT(ggml_gallocr_can_reuse(child.get()));
+}
+
 static void test_sched_share_buffers() {
     dummy_backend backend = dummy_backend_init(SIZE_MAX);
     ggml_backend_t             backend_ptr = &backend.context->backend;
     ggml_backend_buffer_type_t buft        = &backend.buffer_type;
 
+    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
+    ggml_backend_sched_ptr sched_b = make_child_sched(sched_a.get(), backend_ptr, buft);
+
     auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
     ggml_tensor * out_a = make_scale_graph(ctx_a, graph_a, 64);
-
-    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
     const size_t size_a = backend.context->allocated_total();
     GGML_ASSERT(size_a > 0);
 
-    // a smaller graph is allocated in the buffers of A
+    // a smaller graph is allocated in the same buffer
     auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
     ggml_tensor * out_b = make_scale_graph(ctx_b, graph_b, 16);
 
-    ggml_backend_sched_ptr sched_b = make_sched(backend_ptr, buft);
-    ggml_backend_sched_share_buffers(sched_b.get(), sched_a.get());
-    GGML_ASSERT(!ggml_backend_sched_acquire(sched_b.get()));
+    GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_b.get()));
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
     GGML_ASSERT(backend.context->allocated_total() == size_a);
     GGML_ASSERT(out_b->buffer == out_a->buffer);
 
     // both graphs stay allocated
-    GGML_ASSERT(ggml_backend_sched_acquire(sched_a.get()));
-    GGML_ASSERT(ggml_backend_sched_acquire(sched_b.get()));
+    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_a.get()));
+    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_b.get()));
 
     // a larger graph grows the shared buffer: the old one is freed first, and the graph of A is no longer allocated
     auto [ctx_c, graph_c, ctx_c_ptr] = make_context();
@@ -1310,8 +1331,8 @@ static void test_sched_share_buffers() {
     GGML_ASSERT(size_c > size_a);
     GGML_ASSERT(backend.context->buffers.size() == 1);
     GGML_ASSERT(backend.context->peak == size_c);
-    GGML_ASSERT(!ggml_backend_sched_acquire(sched_a.get()));
-    GGML_ASSERT(ggml_backend_sched_acquire(sched_b.get()));
+    GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_a.get()));
+    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_b.get()));
 
     // A builds its graph again (the old tensors point to the freed buffer) and allocates it in the grown buffer, B keeps its graph
     auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
@@ -1321,12 +1342,12 @@ static void test_sched_share_buffers() {
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
     GGML_ASSERT(backend.context->allocated_total() == size_c);
     GGML_ASSERT(out_a2->buffer == out_c->buffer);
-    GGML_ASSERT(ggml_backend_sched_acquire(sched_b.get()));
+    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_b.get()));
 
-    // the buffer is freed with the last scheduler that uses it
+    // the buffer is freed with the last scheduler that uses it, the parent can go first
     sched_a.reset();
     GGML_ASSERT(backend.context->allocated_total() == size_c);
-    GGML_ASSERT(ggml_backend_sched_acquire(sched_b.get()));
+    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_b.get()));
     sched_b.reset();
     GGML_ASSERT(backend.context->allocated_total() == 0);
 }
@@ -1395,13 +1416,12 @@ static void test_sched_share_buffers_reset() {
     make_scale_graph(ctx_b, graph_b, 16);
 
     ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
-    ggml_backend_sched_ptr sched_b = make_sched(backend_ptr, buft);
+    ggml_backend_sched_ptr sched_b = make_child_sched(sched_a.get(), backend_ptr, buft);
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
-    ggml_backend_sched_share_buffers(sched_b.get(), sched_a.get());
 
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
-    GGML_ASSERT(!ggml_backend_sched_acquire(sched_a.get()));
-    GGML_ASSERT(ggml_backend_sched_acquire(sched_b.get()));
+    GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_a.get()));
+    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_b.get()));
 
     // the tensors of graph_a are already allocated, so A builds its graph again
     auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
@@ -1409,8 +1429,36 @@ static void test_sched_share_buffers_reset() {
 
     ggml_backend_sched_reset(sched_a.get());
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
-    GGML_ASSERT(ggml_backend_sched_acquire(sched_a.get()));
-    GGML_ASSERT(!ggml_backend_sched_acquire(sched_b.get()));
+    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_a.get()));
+    GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_b.get()));
+}
+
+// a child that fails to grow the shared buffer leaves it freed, the parent allocates it again
+static void test_sched_share_buffers_grow_fail() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+
+    backend.context->alloc_fail_threshold = 128;
+
+    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
+    ggml_backend_sched_ptr sched_b = make_child_sched(sched_a.get(), backend_ptr, buft);
+
+    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+    make_scale_graph(ctx_a, graph_a, 64);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
+
+    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
+    make_scale_graph(ctx_b, graph_b, 256);
+    GGML_ASSERT(!ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
+    GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_a.get()));
+
+    auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
+    ggml_tensor * out_a2 = make_scale_graph(ctx_a2, graph_a2, 64);
+
+    ggml_backend_sched_reset(sched_a.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
+    GGML_ASSERT(out_a2->buffer != NULL);
 }
 
 // P1-1: failed growth on a shared buffer leaves it NULL; partners must cleanly re-reserve on reset + fresh alloc without SIGSEGV
@@ -1665,11 +1713,19 @@ static void test_sched_share_buffers_callback_reentry() {
     // Verify the lease was cleanly released so another thread can immediately compute on peer sched_b
     std::thread peer_thread([&]() {
         auto [ctx_peer, graph_peer, ctx_peer_ptr] = make_context();
-        make_scale_graph(ctx_peer, graph_peer, 64);
+        make_scale_graph(ctx_peer, graph_peer, 2048);
         ggml_backend_sched_reset(sched_b.get());
         GGML_ASSERT(ggml_backend_sched_graph_compute(sched_b.get(), graph_peer) == GGML_STATUS_SUCCESS);
     });
     peer_thread.join();
+
+    // The parent needs a new plan but the child already grew the pool enough.
+    const int calls = state.realloc_calls;
+    auto [ctx_fit, graph_fit, ctx_fit_ptr] = make_context();
+    make_scale_graph(ctx_fit, graph_fit, 1024);
+    ggml_backend_sched_reset(sched_a.get());
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched_a.get(), graph_fit) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(state.realloc_calls == calls);
 }
 
 int main() {
@@ -1689,9 +1745,11 @@ int main() {
     run("test_reallocation", test_reallocation);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
+    run("test_gallocr_new_child", test_gallocr_new_child);
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_sync", test_sched_share_buffers_sync);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
+    run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
     run("test_sched_share_buffers_oom_recovery", test_sched_share_buffers_oom_recovery);
     run("test_sched_share_buffers_stale_compute", test_sched_share_buffers_stale_compute);
     run("test_sched_graph_compute_error_sync", test_sched_graph_compute_error_sync);

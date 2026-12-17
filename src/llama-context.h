@@ -331,7 +331,7 @@ private:
     void sched_new(const sched_params & params);
 
     // share the compute buffers of ctx_partner when both contexts use the same backends
-    void sched_share_with_other();
+    ggml_backend_sched_t sched_shared_parent() const;
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);

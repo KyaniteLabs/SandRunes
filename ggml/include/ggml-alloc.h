@@ -73,6 +73,13 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// Create an allocator with its own graph plan in the parent's compute buffers.
+// The last allocator frees the buffers. The caller orders graph execution.
+GGML_API ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent);
+
+// False before allocation or after a shared buffer was replaced or its tensor state reset.
+GGML_API bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc);
+
 // allocate the graphs of galloc in the buffers of src, the buffer types must match
 // the buffers grow to fit the graphs of every allocator that shares them, and are freed with the last of these allocators
 // graphs of allocators that share buffers must not be computed at the same time

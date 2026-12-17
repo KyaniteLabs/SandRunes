@@ -608,6 +608,24 @@ void ggml_gallocr_share_buffers(ggml_gallocr_t galloc, ggml_gallocr_t src) {
     galloc->alloc_gen = UINT64_MAX;
 }
 
+ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent) {
+    GGML_ASSERT(parent);
+    ggml_gallocr_t child = ggml_gallocr_new_n(parent->bufts, parent->n_buffers);
+    ggml_gallocr_share_buffers(child, parent);
+    return child;
+}
+
+bool ggml_gallocr_buf_pool_shared(ggml_gallocr_t galloc) {
+    return galloc->shared->n_refs > 1;
+}
+
+bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc) {
+    if (galloc == NULL) {
+        return false;
+    }
+    return ggml_gallocr_alloc_is_valid(galloc);
+}
+
 bool ggml_gallocr_alloc_is_valid(ggml_gallocr_t galloc) {
     if (galloc->alloc_gen == UINT64_MAX || galloc->alloc_gen != galloc->shared->gen) {
         return false;
@@ -997,7 +1015,7 @@ static bool ggml_gallocr_reserve_n_impl(
                 realloc = true;
             }
         }
-        const bool shared = galloc->shared->n_refs > 1;
+        const bool shared = ggml_gallocr_buf_pool_shared(galloc);
         if (realloc && shared && no_alloc) {
             // only measuring, keep the buffer of the other allocators
             realloc = false;
@@ -1206,7 +1224,7 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
             return false;
         }
         ggml_vbuffer_reset(galloc->buffers[i]);
-        if (galloc->shared->n_refs > 1 && ggml_vbuffer_has_reset(galloc->buffers[i])) {
+        if (ggml_gallocr_buf_pool_shared(galloc) && ggml_vbuffer_has_reset(galloc->buffers[i])) {
             // the reset also freed the state of the tensors of the other allocators
             galloc->shared->gen++;
         }
