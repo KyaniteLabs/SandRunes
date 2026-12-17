@@ -3813,8 +3813,17 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     // attention type - quantized KV is first dequantized with the F16 pass
     const bool rows_gather = has_rows && !use_vec;
 
-    // the vec kernels dequantize the KV inline; no need for the F16 dequant pass in the sparse path
-    const bool dequant_kv = ggml_metal_op_flash_attn_ext_dequant_kv(op);
+    // For dense 32:2 GQA on Apple9, fold heads at nq == 1 where beneficial,
+    // and reuse F16 KV scratch at nq == 4. Partial tiles need the original
+    // layout because the pad buffer is sized using the source strides.
+    const bool reuse_kv = props_dev->gpu_family == 9 && ggml_is_quantized(op->src[1]->type) &&
+            ne02 == 32 && ne12 == 2 && ne03 == 1 && ne13 == 1 &&
+            ne00 == ne20 && (ne00 == 64 || ne00 == 128) &&
+            ne11 >= 2048 && ne11 <= 8192 && ne11 % OP_FLASH_ATTN_EXT_VEC_NCPSG == 0 &&
+            !use_sparse && !has_rows && !has_bias && !has_sinks && has_mask && ne32 == 1 && ne33 == 1;
+
+    // With four queries the existing F16 scratch pass pays for itself.
+    const bool dequant_kv = (reuse_kv && ne01 == 4) || ggml_metal_op_flash_attn_ext_dequant_kv(op);
     const ggml_type kv_type = dequant_kv ? GGML_TYPE_F16 : op->src[1]->type;
 
     ggml_metal_buffer_id bid_idx = bid_kv_f16;
@@ -4249,9 +4258,16 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 ? ggml_metal_tuning::fa_vec_baseline_cfg((int) ne00, (int) ne20)
                 : ggml_metal_tuning::fa_vec_pick(
                           props_dev->gpu_family,
-                          (int) op->src[1]->type,
+                          (int) kv_type,
                           (int) ne00, (int) ne20,   // dk, dv (ne00 == dk for FA)
                           ne11, ne01);
+
+        // Short Q4 caches at width 128 did not benefit from sharing a tile.
+        const bool short_q4 = ne00 == 128 && ne11 < 4096 && (kv_type == GGML_TYPE_Q4_0 || kv_type == GGML_TYPE_Q4_1);
+        const bool fold_heads = reuse_kv && ne01 == 1 && !short_q4;
+        if (fold_heads) {
+            cfg = { int8_t(ne00 == 64 ? 4 : 2), 4 };
+        }
 
         int nqptg = cfg.Q; // queries per threadgroup
 
@@ -4435,6 +4451,24 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.n_kv_max_padded =*/ n_kv_max_padded,
         };
 
+        if (fold_heads) {
+            // Treat the query heads sharing one KV head as query rows, and the
+            // KV heads as separate streams. Row order stays [head, KV group].
+            args.ne01 = ne02/ne12;
+            args.ne02 = 1;
+            args.ne03 = ne12;
+            args.nb01 = nb02;
+            args.nb03 = args.ne01*nb02;
+            args.ne_12_2 = 1;
+            args.ne_12_3 = ne12;
+            args.nb13 = nb12_attn;
+            args.nb23 = nb22_attn;
+            args.nb31 = 0; // broadcast the single mask row to all heads
+            args.ne1 = 1;
+            args.ne2 = args.ne01;
+            args.ne3 = ne12;
+        }
+
         auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, kv_type, ns10, ns20);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
@@ -4459,7 +4493,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, (ne02 + nhptg - 1)/nhptg, ne03*nwg, 32, nsg, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne01 + nqptg - 1)/nqptg, (args.ne02 + nhptg - 1)/nhptg, args.ne03*nwg, 32, nsg, 1);
         } else {
             // sanity checks
             assert(ggml_metal_op_flash_attn_ext_extra_tmp(op) != 0);
@@ -4472,7 +4506,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer(enc, bid_tmp, 7);
 
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
-            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, (ne02 + nhptg - 1)/nhptg, ne03*nwg, 32, nsg, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne01 + nqptg - 1)/nqptg, (args.ne02 + nhptg - 1)/nhptg, args.ne03*nwg, 32, nsg, 1);
 
             // sync the 2 kernels
             ggml_metal_op_concurrency_reset(ctx);
