@@ -892,9 +892,130 @@ function agentTraceHtml(out){
   ${turns.map(t=>`<div class="turn"><h3>Turn ${esc(t.turn)}</h3>${t.assistant_text?`<p>${esc(t.assistant_text)}</p>`:''}${t.code?`<code>${esc(t.code)}</code>`:''}${t.execution?codeReceiptHtml(t.execution,true):'<p class="caption">(no execution this turn)</p>'}</div>`).join('')}
   <div class="recCard best"><div class="recHead"><span class="badge ok">ANSWER</span></div><p style="white-space:pre-wrap">${esc(out.answer||'(empty answer)')}</p></div>`
 }
+let speechGeneration=0, speech=null, speechStatus=''
+function speechTools(){
+ return `<div class="cmTools" data-speech>
+  <button type="button" class="ghostBtn" data-action="mic" aria-pressed="${!!speech}" aria-label="${speech?'Stop dictation':'Start local dictation'}">${speech?'Stop':'Mic'}</button>
+  ${speech?'<button type="button" class="ghostBtn" data-action="mic-cancel">Cancel</button>':''}
+  <span role="status" class="caption">${esc(speechStatus)}</span></div>`
+}
+function refreshSpeech(){
+ const controls=$('[data-speech]')
+ if(controls)controls.outerHTML=speechTools()
+}
+function mergeDraftAndTranscript(originalDraft,finalizedSegments,activeInterim){
+ const tail=[...finalizedSegments,activeInterim].map(x=>x.trim()).filter(Boolean).join(' ')
+ return originalDraft+(tail&&/\S$/.test(originalDraft)?' ':'')+tail
+}
+async function speechPost(action,token='',body=new Uint8Array(),signal){
+ const r=await fetch('/api/stt/'+action,{method:'POST',mode:'same-origin',redirect:'error',
+  headers:{'Content-Type':'application/octet-stream','X-Sandrune-STT':'1','X-STT-Session':token},
+  body,signal,keepalive:action==='close'})
+ if(!r.ok)throw new Error((await r.json()).error)
+ return r.json()
+}
+function speechError(error,fallback){
+ if(error.message==='local_unavailable')return 'Install vosk and set SANDRUNE_VOSK_MODEL to a local model.'
+ if(error.message==='stt_expired')return 'Dictation expired. Start again.'
+ return fallback
+}
+function closeSpeech(token){
+ if(token)speechPost('close',token).catch(()=>{})
+}
+function stopSpeech(cancel=false,status=''){
+ const current=speech
+ if(!current)return
+ speech=null
+ speechStatus=status
+ current.abort.abort()
+ current.queue.length=0
+ if(current.processor){
+  current.processor.onaudioprocess=null
+  current.processor.disconnect()
+ }
+ current.stream?.getTracks().forEach(track=>track.stop())
+ current.context?.close().catch(()=>{})
+ closeSpeech(current.token)
+ if(cancel){
+  state[current.key]=current.originalDraft
+  const field=$(current.selector)
+  if(field){
+   field.value=current.originalDraft
+   field.setSelectionRange(current.start,current.end)
+  }
+ }
+ refreshSpeech()
+}
+async function pumpSpeech(current){
+ if(current.busy)return
+ current.busy=true
+ try{
+  while(speech?.sessionId===current.sessionId&&current.queue.length){
+   const result=await speechPost('chunk',current.token,current.queue.shift(),current.abort.signal)
+   if(speech?.sessionId!==current.sessionId)return
+   if(result.final)current.finalized.push(result.text)
+   const text=mergeDraftAndTranscript(current.originalDraft,current.finalized,result.final?'':result.text)
+   const field=$(current.selector)
+   if(!field){stopSpeech();return}
+   state[current.key]=field.value=text
+  }
+ }catch(error){
+  if(speech?.sessionId===current.sessionId)stopSpeech(false,speechError(error,'Cannot reach the local speech server.'))
+ }finally{current.busy=false}
+}
+async function startSpeech(){
+ if(speech)return
+ const agent=state.cmMode==='agent'
+ const selector=agent?'[data-cm="goal"]':'[data-runner="prompt"]'
+ const field=$(selector)
+ if(!field)return
+ const sessionId=++speechGeneration
+ const current=speech={sessionId,selector,key:agent?'cmGoal':'runnerPrompt',originalDraft:field.value,
+  start:field.selectionStart,end:field.selectionEnd,finalized:[],queue:[],abort:new AbortController()}
+ speechStatus='Checking local model...'
+ refreshSpeech()
+ let failure='Cannot reach the local speech server on 127.0.0.1.'
+ try{
+  if(location.hostname!=='127.0.0.1')throw new Error()
+  const {session}=await speechPost('start')
+  if(speech?.sessionId!==sessionId){closeSpeech(session);return}
+  current.token=session
+  failure='Allow microphone access and check your local audio device.'
+  speechStatus='Waiting for microphone permission...'
+  refreshSpeech()
+  const stream=await navigator.mediaDevices.getUserMedia({audio: true})
+  if(speech?.sessionId!==sessionId){stream.getTracks().forEach(track=>track.stop());return}
+  current.stream=stream
+  const interrupt=()=>{if(speech?.sessionId===sessionId)stopSpeech(false,'Microphone interrupted.')}
+  stream.getTracks().forEach(track=>{track.onended=track.onmute=interrupt})
+  const context=current.context=new AudioContext({sampleRate:16000})
+  await context.resume()
+  if(speech?.sessionId!==sessionId)return
+  if(context.sampleRate!==16000)throw new Error()
+  context.onstatechange=()=>{if(context.state!=='running')interrupt()}
+  const processor=current.processor=context.createScriptProcessor(4096,1,1)
+  processor.onaudioprocess=e=>{
+   if(speech?.sessionId!==sessionId)return
+   if(current.queue.length>=8){interrupt();return}
+   const samples=e.inputBuffer.getChannelData(0)
+   const pcm=new DataView(new ArrayBuffer(samples.length*2))
+   samples.forEach((x,i)=>pcm.setInt16(i*2,Math.max(-32768,Math.min(32767,x*32768)),true))
+   current.queue.push(pcm.buffer)
+   pumpSpeech(current)
+  }
+  context.createMediaStreamSource(stream).connect(processor)
+  processor.connect(context.destination)
+  speechStatus='Listening locally'
+  refreshSpeech()
+ }catch(error){if(speech?.sessionId===sessionId)stopSpeech(false,speechError(error,failure))}
+}
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stopSpeech(false,'Stopped (tab hidden)')})
+window.addEventListener('pagehide',()=>stopSpeech())
+
 function agentPane(){
  return `<div class="runnerGrid">
   <label><small>Goal for the Pi agent; every turn is model code, a sandboxed execution, and a capability audit</small><textarea class="fieldInp" data-cm="goal" placeholder="Example: which local model is best for coding at 32k context?" aria-label="Agent goal">${esc(state.cmGoal)}</textarea></label>
+  ${speechTools()}
   <div class="runnerHead">
    <span class="caption">${state.cmError?esc(state.cmError):'Talks only to the llama-server endpoint above; runs server-side, so no CORS setup is needed.'}</span>
    <div class="cmTools">
@@ -912,6 +1033,7 @@ function promptPane(){
  return `<div class="runnerGrid">
   <label><small>System instruction</small><input class="fieldInp" data-runner="system" value="${esc(state.runnerSystem)}"></label>
   <label><small>Prompt</small><textarea class="fieldInp" data-runner="prompt" placeholder="Ask your local model...">${esc(state.runnerPrompt)}</textarea></label>
+  ${speechTools()}
   <div class="runnerHead">
    <span class="caption">${esc(state.runnerStats||'Ready; the browser talks straight to the localhost llama-server')}</span>
    <div class="barRight">
@@ -1099,6 +1221,10 @@ studio.addEventListener('click',e=>{
  const b=e.target.closest('button')
  if(!b||b.hasAttribute('data-plate'))return
  const d=b.dataset
+ if(d.action==='mic'){if(speech)stopSpeech();else startSpeech();return}
+ if(d.action==='mic-cancel'){stopSpeech(true);return}
+ if(d.ws||d.cmMode||d.host!=null){stopSpeech();speechStatus=''}
+ if(speech&&(d.action==='send-prompt'||d.action==='cm-agent'))return
  if(d.action==='theme'){state.dark=!state.dark;saveTheme(state.dark);renderBar();return}
  if(d.action==='refresh'){syncAll();return}
  if(d.action==='probe-runner'){probeRunner();return}
@@ -1119,6 +1245,7 @@ studio.addEventListener('click',e=>{
 })
 
 studio.addEventListener('input',e=>{
+ if(speech&&e.target.matches(speech.selector))stopSpeech()
  if(e.target.type==='range'){
   state.candidate=+e.target.value
   const v=state.candidate<99.0?'Below floor':(state.candidate>=99.9?'Goal reached':'Above floor')
@@ -1176,6 +1303,7 @@ studio.addEventListener('keydown',e=>{
  }
  if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){
   e.preventDefault()
+  if(speech)return
   if(state.cmMode==='exec')runCode()
   else if(state.cmMode==='agent')runAgent()
   else sendPrompt()

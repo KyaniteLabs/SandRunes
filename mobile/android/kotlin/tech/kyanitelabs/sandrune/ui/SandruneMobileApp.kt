@@ -1,5 +1,11 @@
 package tech.kyanitelabs.sandrune.ui
 
+import android.Manifest
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -444,6 +450,40 @@ private fun ChatScreen(
     val colors = LocalSilicaColors.current
     val listState = rememberLazyListState()
 
+    val context = LocalContext.current
+    var draft by remember { mutableStateOf(TextFieldValue(state.promptDraft, TextRange(state.promptDraft.length))) }
+    val speech = remember(context) {
+        LocalSpeechDictation(context) { value ->
+            draft = value
+            onPromptChange(value.text)
+        }
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        speech.permissionResult(it)
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, speech) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> speech.resume()
+                Lifecycle.Event.ON_PAUSE -> speech.pause()
+                Lifecycle.Event.ON_STOP -> speech.interrupt()
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            speech.interrupt()
+        }
+    }
+    LaunchedEffect(state.promptDraft) {
+        if (state.promptDraft != draft.text) {
+            speech.interrupt()
+            draft = TextFieldValue(state.promptDraft, TextRange(state.promptDraft.length))
+        }
+    }
+
     LaunchedEffect(state.messages.size) {
         if (state.messages.isNotEmpty()) {
             listState.animateScrollToItem(state.messages.size - 1)
@@ -597,9 +637,21 @@ private fun ChatScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            Button(
+                onClick = {
+                    if (speech.active) speech.stop()
+                    else speech.start(draft) { permission.launch(Manifest.permission.RECORD_AUDIO) }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = colors.surfaceWell, contentColor = colors.accentCopper),
+                contentPadding = PaddingValues(horizontal = 8.dp)
+            ) { Text(if (speech.active) "Stop" else "Mic", style = SilicaTextStyles.captionMono) }
             OutlinedTextField(
-                value = state.promptDraft,
-                onValueChange = onPromptChange,
+                value = draft,
+                onValueChange = { value ->
+                    if (value.text != draft.text) speech.interrupt()
+                    draft = value
+                    onPromptChange(value.text)
+                },
                 modifier = Modifier
                     .weight(1f)
                     .semantics { contentDescription = "Prompt input" },
@@ -618,22 +670,36 @@ private fun ChatScreen(
                 )
             )
 
-            Button(
-                onClick = onSend,
-                enabled = !state.isGenerating && !state.isLoadingModel && state.promptDraft.isNotBlank(),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.accentCopper,
-                    contentColor = colors.onAccent
-                ),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                modifier = Modifier.semantics { contentDescription = "Send prompt" }
-            ) {
-                Text(
-                    text = if (state.isGenerating) "..." else "Send",
-                    style = SilicaTextStyles.captionMono.copy(fontWeight = FontWeight.SemiBold)
-                )
+            if (speech.active) {
+                key("cancel") {
+                    Button(
+                        onClick = { speech.cancel() },
+                        modifier = Modifier.semantics { contentDescription = "Cancel dictation" }
+                    ) { Text("Cancel", style = SilicaTextStyles.captionMono) }
+                }
+            } else {
+                key("send") {
+                    Button(
+                        onClick = { if (!speech.active) onSend() },
+                        enabled = !state.isGenerating && !state.isLoadingModel && state.promptDraft.isNotBlank(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accentCopper,
+                            contentColor = colors.onAccent
+                        ),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                        modifier = Modifier.semantics { contentDescription = "Send prompt" }
+                    ) {
+                        Text(
+                            text = if (state.isGenerating) "..." else "Send",
+                            style = SilicaTextStyles.captionMono.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                    }
+                }
             }
+        }
+        if (speech.status.isNotEmpty()) {
+            Text(speech.status, color = colors.textMuted, style = SilicaTextStyles.microMono)
         }
     }
 }
