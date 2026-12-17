@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
-  <a href="#benchmarks">Benchmarks</a> &nbsp;·&nbsp;
+  <a href="BENCHMARKS.md">Benchmarks</a> &nbsp;·&nbsp;
   <a href="docs/sandrune/INDEX.md">Docs</a> &nbsp;·&nbsp;
   <a href="https://github.com/KyaniteLabs/SandRunes/releases/tag/v0.7.0">v0.7.0</a> &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Changelog</a> &nbsp;·&nbsp;
@@ -53,25 +53,19 @@ Compare the two runs row by row. **`pp512`** measures how fast the model process
 
 ## Benchmarks
 
-**Same Mac, same model, two Vulkan drivers.** These are [PR #58 measurements](docs/sandrune/receipts/APPLE-M4-QWEN4-35B-PR58-RECEIPT.md) on the M4 MacBook Air using `Qwen4-35B-A3B-GSQ-RCO-Q3_K`. Each row compares an earlier SandRunes build (`43d211b`) with the tuned build (`ee95055`) on the same driver.
+**Real speeds for mid-December 2026 models people actually run (`e3b5c8f`, post-`v0.7.0`).** See [**BENCHMARKS.md**](BENCHMARKS.md) for the full 5-machine (6-GPU) matrix, Metal vs MoltenVK vs KosmicKrisp long-context tables, Arch Linux vs Bare-Metal Steam Deck comparison, and official manufacturer sampling parameters (`sandrune serve --sampling auto`).
 
-| Driver | Prompt processing, tokens/s | Generation, tokens/s |
-| :--- | ---: | ---: |
-| MoltenVK | 47.35 → **75.48** (+59.4%) | 7.44 → **8.34** (+12.2%) |
-| KosmicKrisp | 29.91 → **57.95** (+93.8%) | 8.49 → **8.50** (+0.1%) |
+| Hardware | Real-World Model | KV / Depth | Prompt (`pp512`) | Generation (`tg64`) | Highlight |
+| :--- | :--- | :---: | ---: | ---: | :--- |
+| **Apple M4 MBA** (24 GB, MoltenVK) | `Qwen4-35B-A3B-GSQ-RCO IQ3_XXS` | `iq4_nl` / `d=4096` | **98.50 t/s** | **13.56 t/s** | **2.03x `pp512`, +35.0% `tg64`** vs Metal @ `iq4_nl d=4096` (`48.60 / 10.04 t/s`) |
+| **Steam Deck** (16 GB, `RADV`) | **`Qwen4-35B-A3B IQ2_XXS-192E`** (10.27 GiB) | `f16` / `d=0` | **157.68 t/s** | **21.31 t/s** | **35B MoE 100% on GPU in 16 GB RAM** |
+| **Steam Deck** (16 GB, `RADV`) | `MiniCPM5-15B-A2.5B IQ4_XS` | `f16` / `d=0` | **286.27 t/s** | **33.77 t/s** | Fast daily-driver MoE on handheld |
+| **Apple M1 Pro** (16 GB, Asahi `0x6f`) | `Qwopus3.5-4B-Coder-MTP Q4_K_M` | `f16` / `d=0` | **334.52 t/s** | **26.97 t/s** | **2.19x `pp512`** vs stock Mesa (`LFM3-1.7B` **957.39 t/s**) |
+| **Apple M1 Mini** (8 GB, macOS, MTL / MVK / KK) | `Qwen3.5-4B Q4_K_M` | `f16` / `d=0` | **212.72** / 142.97 / 118.24 t/s | **19.19** / 12.65 / 15.96 t/s | KosmicKrisp **+26.2% `tg64`** vs MVK |
+| **Intel UHD Gen9** (`ANV` non-DP4A) | `LFM3-1.7B Q4_K_M` | `f16` / `d=0` | **37.45 t/s** | **10.79 t/s** | `0:0` GRF spills (`Bonsai-27B` 1-bit runs on iGPU) |
+| **RTX 2060 Max-Q** (6 GB, Turing `DP4A`) | `Q5_K` `cm1` / `n=1` decode (`v0.7.0`) | kernel | **11.38 TFLOPS** | **243.92 GB/s** | **98.7%** DRAM roof, **+74.3%** `cm1` |
 
-MoltenVK finished the prompt faster even though KosmicKrisp had the larger percentage gain. For a 512-token prompt, those tuned rates work out to about **6.8 seconds** and **8.8 seconds** of prompt processing, respectively. These estimates exclude model loading and generation.
-
-### Other hardware
-
-| Hardware | What we measured | Result |
-| :--- | :--- | :--- |
-| M1 Pro, Asahi Linux | Qwen3-4B-Instruct-2507 Q4_K_M, stock Mesa vs optional Honeykrisp matrix cores | 121.00 → 321.07 tokens/s on `pp512` |
-| Steam Deck, RADV | Q5_K single-column decode kernel | 81.1 GB/s (+10.0%) |
-| RTX 2060 Max-Q | Q5_K matrix multiplication, 512 columns | 6.53 → 11.38 TFLOPS |
-| Intel UHD Gen9, ANV | Q4_K decode kernel | +48.7% |
-
-The last three rows measure individual GPU operations. For chat performance, run the [model benchmark](#measure-your-gpu) on your machine. The full tables below include baselines, driver details and results that got slower.
+*Same-Mac Vulkan tuning receipt ([PR #58](docs/sandrune/receipts/APPLE-M4-QWEN4-35B-PR58-RECEIPT.md)): on M4 `Qwen4-35B-A3B Q3_K`, PR #58 lifted MoltenVK from `47.35 -> 75.48 t/s` (`+59.4%`) and KosmicKrisp from `29.91 -> 57.95 t/s` (`+93.8%`).*
 
 ## How SandRunes works
 

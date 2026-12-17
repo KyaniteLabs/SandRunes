@@ -34,9 +34,11 @@ PY_FILES = [
     REPO / "tools/sandrune/code_mode.py",
     REPO / "tools/sandrune/ui_server.py",
     REPO / "tools/sandrune/model_recommender.py",
+    REPO / "tools/sandrune/bench_matrix.py",
     REPO / "tools/sandrune/test_code_mode.py",
     REPO / "tools/sandrune/test_ui_code_mode.py",
     REPO / "tools/sandrune/test_model_recommender.py",
+    REPO / "tools/sandrune/test_bench_matrix.py",
     REPO / "tools/sandrune/verify_formal.py",
     REPO / "tools/sandrune/verify_fwht_kq.py",
     REPO / "tools/sandrune/verify_q4_0_sb8.py",
@@ -52,6 +54,7 @@ PY_FILES = [
 ]
 PUBLIC_DOCS = [
     REPO / "README.md",
+    REPO / "BENCHMARKS.md",
     REPO / "CHANGELOG.md",
     REPO / "AGENTS.md",
     REPO / "llms.txt",
