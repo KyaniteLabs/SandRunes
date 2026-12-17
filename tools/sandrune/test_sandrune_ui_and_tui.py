@@ -499,12 +499,19 @@ class TestOptInWebGUI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             real_dir = Path(tmp) / "real"
             real_dir.mkdir()
+            (real_dir / "index.html").write_text("keep-me", encoding="utf-8")
+            (real_dir / "manifest.json").write_text("{}", encoding="utf-8")
             sym_dir = Path(tmp) / "sym"
             sym_dir.symlink_to(real_dir)
             with self.assertRaises(ValueError):
                 ui_server.ui_install(prefix=str(sym_dir))
             st_sym = ui_server.ui_status(prefix=str(sym_dir))
             self.assertFalse(st_sym["verified"])
+            with self.assertRaises(ValueError):
+                ui_server.ui_uninstall(prefix=str(sym_dir))
+            self.assertEqual((real_dir / "index.html").read_text(encoding="utf-8"), "keep-me")
+            self.assertTrue((real_dir / "manifest.json").is_file())
+            self.assertTrue(sym_dir.is_symlink())
 
             ok_dir = Path(tmp) / "ok"
             ui_server.ui_install(prefix=str(ok_dir))
@@ -514,6 +521,75 @@ class TestOptInWebGUI(unittest.TestCase):
             self.assertFalse(st_file_sym["verified"])
             with self.assertRaises(RuntimeError):
                 ui_server.create_ui_server(host="127.0.0.1", port=0, prefix=str(ok_dir), allow_ephemeral_port=True)
+
+    def test_tui_once_colored_ansi_clip_and_http_hardening(self) -> None:
+        ansi_csi = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
+        snap = TestBrailleWaveAndTUI()._sample_snapshot()
+        for width in (50, 80, 100):
+            for view in ("overview", "models", "fleet", "evolve"):
+                out = sandrune_tui.render_once(snap, use_color=True, view=view, wave_mode=1, width=width)
+                for ln in out.splitlines():
+                    stripped = ansi_csi.sub("", ln)
+                    self.assertNotIn("\x1b", stripped, f"Torn ANSI escape on view={view} width={width}: {ln!r}")
+                    self.assertLessEqual(
+                        len(stripped),
+                        width,
+                        f"Colored visible overflow on view={view} width={width}: len={len(stripped)} line={ln!r}",
+                    )
+                    sgr_seqs = [m.group(0) for m in ansi_csi.finditer(ln) if m.group(0).endswith("m")]
+                    if sgr_seqs:
+                        self.assertIn(
+                            sgr_seqs[-1],
+                            ("\x1b[0m", "\x1b[m"),
+                            f"Unclosed ANSI SGR on view={view} width={width}: {ln!r}",
+                        )
+
+        import socket as _socket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = str(Path(tmp) / "ui-harden")
+            ui_server.ui_install(prefix=prefix)
+            httpd, _ = ui_server.create_ui_server(
+                host="127.0.0.1", port=0, prefix=prefix, allow_ephemeral_port=True
+            )
+            port = httpd.server_address[1]
+
+            def _boom() -> dict:
+                raise OSError(2, "No such file", "/home/secret-user/private/model.gguf")
+
+            httpd.provider.get_models = _boom  # type: ignore[method-assign]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # 1. 500 JSON must not leak raw filesystem paths
+                with self.assertRaises(urllib.error.HTTPError) as err_500:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/models", timeout=5)
+                self.assertEqual(err_500.exception.code, 500)
+                body_500 = json.loads(err_500.exception.read().decode("utf-8"))
+                self.assertEqual(body_500.get("error"), "internal_error")
+                self.assertEqual(body_500.get("detail"), "FileNotFoundError")
+                self.assertNotIn("secret-user", json.dumps(body_500))
+
+                # 2. OPTIONS / TRACE -> 405 JSON with Allow + CSP; unknown PROPFIND -> 501 JSON with Allow + CSP
+                for method, expected_code in (("OPTIONS", 405), ("TRACE", 405), ("PROPFIND", 501)):
+                    with _socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                        sock.sendall(f"{method} /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode("ascii"))
+                        raw = b""
+                        while True:
+                            chunk = sock.recv(4096)
+                            if not chunk:
+                                break
+                            raw += chunk
+                    head_txt, _, body_txt = raw.decode("utf-8", errors="replace").partition("\r\n\r\n")
+                    self.assertIn(f" {expected_code} ", head_txt.splitlines()[0], head_txt)
+                    self.assertIn("Allow: GET, HEAD", head_txt)
+                    self.assertIn("Content-Security-Policy: default-src 'none'", head_txt)
+                    self.assertIn("application/json", head_txt)
+                    self.assertIsInstance(json.loads(body_txt), dict)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=3)
 
     def test_cli_ui_subcommand_end_to_end(self) -> None:
         cli_path = str(TOOLS_DIR / "sandrune")

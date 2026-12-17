@@ -24,6 +24,7 @@ import shlex
 import socket
 import stat
 import sys
+import threading
 import time
 import urllib.parse
 import webbrowser
@@ -41,6 +42,7 @@ _HOSTNAME_RE = re.compile(
 )
 _ALIAS_CLEAN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _TUI_MODULE_CACHE: Any = None
+_TUI_LOAD_LOCK = threading.Lock()
 
 
 def reject_control_chars(value: str, label: str) -> str:
@@ -124,18 +126,23 @@ def sha256_bytes(payload: bytes) -> str:
 def _atomic_write_bytes(target: Path, payload: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.parent / f".{target.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+    created = False
     try:
-        with open(tmp_path, "wb") as fh:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(tmp_path), flags, 0o644)
+        created = True
+        with os.fdopen(fd, "wb") as fh:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, target)
     except Exception:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
+        if created:
+            try:
+                if tmp_path.is_symlink() or tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
         raise
 
 
@@ -305,8 +312,14 @@ def _is_unsafe_uninstall_target(ui_dir: Path) -> bool:
 
 def ui_uninstall(prefix: str | None = None) -> dict[str, Any]:
     ui_dir = default_ui_dir(prefix)
+    if ui_dir.is_symlink():
+        raise ValueError(
+            f"Refusing to uninstall through symlinked directory: {sanitize_path_display(ui_dir)}"
+        )
     if _is_unsafe_uninstall_target(ui_dir):
-        raise ValueError(f"Refusing to uninstall from protected path: {ui_dir}")
+        raise ValueError(
+            f"Refusing to uninstall from protected path: {sanitize_path_display(ui_dir)}"
+        )
 
     idx_p = ui_dir / INDEX_FILENAME
     man_p = ui_dir / MANIFEST_FILENAME
@@ -350,18 +363,21 @@ def _load_tui_probe_module() -> Any:
     global _TUI_MODULE_CACHE
     if _TUI_MODULE_CACHE is not None:
         return _TUI_MODULE_CACHE
-    tui_path = Path(__file__).resolve().parent / "sandrune-tui"
-    if not tui_path.is_file():
-        return None
-    loader = importlib.machinery.SourceFileLoader("_sandrune_tui_probes", str(tui_path))
-    spec = importlib.util.spec_from_loader("_sandrune_tui_probes", loader)
-    if spec is None:
-        return None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["_sandrune_tui_probes"] = mod
-    loader.exec_module(mod)
-    _TUI_MODULE_CACHE = mod
-    return mod
+    with _TUI_LOAD_LOCK:
+        if _TUI_MODULE_CACHE is not None:
+            return _TUI_MODULE_CACHE
+        tui_path = Path(__file__).resolve().parent / "sandrune-tui"
+        if not tui_path.is_file():
+            return None
+        loader = importlib.machinery.SourceFileLoader("_sandrune_tui_probes", str(tui_path))
+        spec = importlib.util.spec_from_loader("_sandrune_tui_probes", loader)
+        if spec is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_sandrune_tui_probes"] = mod
+        loader.exec_module(mod)
+        _TUI_MODULE_CACHE = mod
+        return mod
 
 
 def _safe_alias_from_name(display_name: str) -> str:
@@ -390,13 +406,15 @@ class LiveProbeProvider:
         self.evolve_dir = evolve_dir
         self._cached_vk: Any = None
         self._cached_vk_at: float = 0.0
+        self._vk_lock = threading.Lock()
 
     def _get_vulkan(self, tui: Any) -> Any:
-        now = time.monotonic()
-        if self._cached_vk is None or (now - self._cached_vk_at) > 30.0:
-            self._cached_vk = tui.get_vulkan_info()
-            self._cached_vk_at = now
-        return self._cached_vk
+        with self._vk_lock:
+            now = time.monotonic()
+            if self._cached_vk is None or (now - self._cached_vk_at) > 30.0:
+                self._cached_vk = tui.get_vulkan_info()
+                self._cached_vk_at = now
+            return self._cached_vk
 
     def get_status(self) -> dict[str, Any]:
         tui = _load_tui_probe_module()
@@ -689,7 +707,42 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             else:
                 self._send_json(404, {"error": "not_found", "path": sanitize_text(route)}, head_only=head_only)
         except Exception as exc:
-            self._send_json(500, {"error": "internal_error", "detail": sanitize_text(exc)}, head_only=head_only)
+            print(
+                f"sandrune-ui: 500 {sanitize_text(route)}: {sanitize_text(exc)!r}",
+                file=sys.stderr,
+            )
+            try:
+                self._send_json(
+                    500,
+                    {"error": "internal_error", "detail": type(exc).__name__},
+                    head_only=head_only,
+                )
+            except OSError:
+                pass
+
+    def send_error(
+        self,
+        code: int,
+        message: str | None = None,
+        explain: str | None = None,
+    ) -> None:
+        del explain
+        extra: dict[str, str] | None = {"Allow": "GET, HEAD"} if code in (405, 501) else None
+        head_only = getattr(self, "command", "") == "HEAD"
+        self.close_connection = True
+        try:
+            self._send_json(
+                int(code),
+                {
+                    "error": "http_error",
+                    "code": int(code),
+                    "detail": sanitize_text(message or "Request error"),
+                },
+                head_only=head_only,
+                extra_headers=extra,
+            )
+        except OSError:
+            pass
 
     def do_GET(self) -> None:
         self._handle_read(head_only=False)
@@ -714,6 +767,12 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         self._reject_write()
 
     def do_PATCH(self) -> None:
+        self._reject_write()
+
+    def do_OPTIONS(self) -> None:
+        self._reject_write()
+
+    def do_TRACE(self) -> None:
         self._reject_write()
 
 
@@ -773,12 +832,20 @@ def serve_ui(
     url = f"http://{host_disp}:{bound_port}/"
     print(f"SandRunes opt-in Web GUI v{st.get('version', UI_VERSION)} ({st.get('bundle_bytes', 0)} bytes)")
     print(f"Serving read-only UI at {url}  (Ctrl+C to stop)")
-    if open_browser:
-        try:
-            webbrowser.open(url, new=2)
-        except OSError:
-            pass
     try:
+        if open_browser:
+            try:
+                opened = webbrowser.open(url, new=2)
+                if not opened:
+                    print(
+                        f"sandrune-ui: could not launch browser automatically; open {url}",
+                        file=sys.stderr,
+                    )
+            except Exception as exc:
+                print(
+                    f"sandrune-ui: browser launch skipped ({sanitize_text(exc)}); open {url}",
+                    file=sys.stderr,
+                )
         httpd.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         print("\nStopped SandRunes Web GUI.")

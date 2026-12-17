@@ -1332,14 +1332,55 @@ def _format_fleet_val(rec: FleetRecord) -> str:
     return "n/a"
 
 
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
+
+
 def _clip_line(line: str, width: int) -> str:
     if width <= 0:
         return ""
-    if len(line) <= width:
+    if "\x1b[" not in line:
+        if len(line) <= width:
+            return line
+        if width <= 3:
+            return line[:width]
+        return line[: width - 1] + "…"
+
+    vis_len = len(_ANSI_CSI_RE.sub("", line))
+    if vis_len <= width:
         return line
-    if width <= 3:
-        return line[:width]
-    return line[: width - 1] + "…"
+
+    limit = width if width <= 3 else width - 1
+    out: list[str] = []
+    seen_vis = 0
+    sgr_active = False
+    pos = 0
+    for match in _ANSI_CSI_RE.finditer(line):
+        start, end = match.span()
+        if start > pos:
+            chunk = line[pos:start]
+            if seen_vis < limit:
+                take = min(len(chunk), limit - seen_vis)
+                out.append(chunk[:take])
+                seen_vis += take
+            if seen_vis >= limit:
+                break
+        seq = match.group(0)
+        out.append(seq)
+        if seq.endswith("m"):
+            sgr_active = seq not in ("\x1b[0m", "\x1b[m")
+        pos = end
+
+    if seen_vis < limit and pos < len(line):
+        chunk = line[pos:]
+        take = min(len(chunk), limit - seen_vis)
+        out.append(chunk[:take])
+        seen_vis += take
+
+    if width > 3:
+        out.append("…")
+    if sgr_active:
+        out.append("\x1b[0m")
+    return "".join(out)
 
 
 def render_once(
