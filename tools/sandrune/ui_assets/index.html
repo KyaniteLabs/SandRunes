@@ -3,42 +3,104 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SandRunes · Silica Reticle</title>
+<title>SandRunes &#183; Sand-to-Silicon</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2307090D'/%3E%3Cpath d='M24 6H8v10h16v10H8' stroke='%23E38B48' stroke-width='3' fill='none'/%3E%3C/svg%3E">
 <style>
-:root{color-scheme:light dark}
-html,body{margin:0;padding:0;min-height:100%}
-body{background:#121314;color:#eeece8;transition:background-color .2s,color .2s}
-body[data-theme=light]{background:#efeee9;color:#222321}
-*{box-sizing:border-box}
-#studio{
- --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
- --mono:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;
- --serif:"Iowan Old Style","Palatino Linotype",Georgia,serif;
- --hot:#ff9956;--outer:#eeece8;
- --ink:#f4f2eb;--secondary-ink:#c6c5bf;--dim:#aaa9a3;--face:#1a1b1c;--well:#101112;
- --rule:#ffffff21;--key:#303133;--top:#2c2d2f;--rim:#494a4b;--shade:#0005;
- --lip:#ffffff1a;--etch:#0008;--foil:linear-gradient(155deg,#373839,#232425 52%,#2e3031);
- --knurl:conic-gradient(from 40deg,#8a8986,#28292b,#777,#333,#aca9a2,#444,#888);
- --cut:linear-gradient(130deg,#5c5d5f,#242526 62%,#3b3a38);
- --ok:#69c98a;--warn:#f5b46e;--err:#eb7065;
- color-scheme:dark;color:var(--outer);max-width:980px;margin:0 auto;padding:12px 16px 32px;
- font:14px/1.5 var(--sans);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums;
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #07090D;
+  --surface: #0A0C11;
+  --surface-hi: #121620;
+  --well: #050608;
+  --die-bg: #050608;
+  --die-ink: #F4EDE2;
+  --die-ink-muted: #B0A596;
+  --die-line: #232833;
+  --die-track: #3B4354;
+  --ink: #F4EDE2;
+  --ink-muted: #B0A596;
+  --line: #232833;
+  --line-hi: #3B4354;
+  --copper: #E38B48;
+  --copper-hot: #FFB36B;
+  --copper-soft: rgba(227, 139, 72, 0.16);
+  --dune-gold: #F2CB78;
+  --dune-cream: #FFF0C4;
+  --dune-ochre: #B8672B;
+  --dune-umber: #4D2A15;
+  --euv-cyan: #5FD3D8;
+  --euv-cyan-soft: rgba(95, 211, 216, 0.14);
+  --roof-ok: #3DD08F;
+  --roof-ok-soft: rgba(61, 208, 143, 0.16);
+  --fault: #F26856;
+  --fault-soft: rgba(242, 104, 86, 0.16);
+  --on-copper: #07090D;
+  --focus-ring: #F4EDE2;
+  --surface-rim: rgba(242, 203, 120, 0.16);
+  --shade: rgba(0, 0, 0, 0.4);
+  --r-outer: 10px;
+  --r-control: 6px;
+  --r-inner: 6px;
+  --font-display: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  --font-sans: "IBM Plex Sans", "Space Grotesk", "DejaVu Sans", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
 }
-#studio[data-theme=light]{
- --outer:#222321;
- --ink:#201f1c;--secondary-ink:#494841;--dim:#635f58;--face:#faf9f5;--well:#e9e8e4;
- --rule:#2e281e26;--key:#fff;--top:#f8f7f4;--rim:#c4c1ba;--shade:#3623051c;
- --lip:#ffffffec;--etch:#80643d33;--hot:#9e430c;
- --foil:linear-gradient(150deg,#eeede9,#deddd9 60%,#eae9e4);
- --cut:linear-gradient(130deg,#fff,#d9d8d2 65%,#fdfcf9);color-scheme:light;
- --knurl:conic-gradient(from 40deg,#fff,#98958e,#fff,#a2a1a0,#fff,#89857f,#fff);
- --ok:#1d7a42;--warn:#9e430c;--err:#b3342a;
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #F3ECDF;
+  --surface: #FBF7EF;
+  --surface-hi: #EFE7D8;
+  --well: #E7DEC9;
+  --die-bg: #FAF3E4;
+  --die-ink: #191612;
+  --die-ink-muted: #4E453B;
+  --die-line: #CFC4B0;
+  --die-track: #A99B84;
+  --ink: #191612;
+  --ink-muted: #4E453B;
+  --line: #CFC4B0;
+  --line-hi: #A99B84;
+  --copper: #9A4617;
+  --copper-hot: #7D360E;
+  --copper-soft: rgba(154, 70, 23, 0.12);
+  --dune-gold: #7A510B;
+  --dune-cream: #FFF0C4;
+  --dune-ochre: #9A4E1C;
+  --dune-umber: #4D2A15;
+  --euv-cyan: #0D5F67;
+  --euv-cyan-soft: rgba(13, 95, 103, 0.12);
+  --roof-ok: #0E6D45;
+  --roof-ok-soft: rgba(14, 109, 69, 0.12);
+  --fault: #B62D1C;
+  --fault-soft: rgba(182, 45, 28, 0.12);
+  --on-copper: #FBF7EF;
+  --focus-ring: #191612;
+  --surface-rim: rgba(255, 255, 255, 0.88);
+  --shade: rgba(54, 35, 5, 0.11);
+  --r-outer: 10px;
+  --r-control: 6px;
+  --r-inner: 6px;
+  --font-display: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  --font-sans: "IBM Plex Sans", "Space Grotesk", "DejaVu Sans", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink)}
+#studio{
+ --outer:var(--ink);--secondary-ink:var(--ink-muted);--dim:var(--ink-muted);--hot:var(--copper);
+ --face:var(--surface);--key:var(--surface-hi);--top:var(--surface-hi);
+ --rule:var(--line);--rim:var(--line-hi);--lip:var(--surface-rim);--foil:var(--surface-hi);
+ --ok:var(--roof-ok);--warn:var(--dune-gold);
+ max-width:1024px;margin:auto;padding:12px 16px 32px;overflow-wrap:anywhere;
+ font:14px/1.5 var(--font-sans);font-variant-numeric:lining-nums tabular-nums;
 }
 svg{display:block;flex:none}
 button,select,input,textarea{font:inherit;color:inherit}
 button,select{cursor:pointer;touch-action:manipulation}
 button{appearance:none;background:none;padding:0;border:none;display:inline-flex;justify-content:center;align-items:center;gap:7px;transition:background-color .18s,color .18s,transform .16s cubic-bezier(.2,.8,.3,1)}
-button:focus-visible,.pick:focus-within,input:focus-visible,textarea:focus-visible{outline:2px solid var(--hot);outline-offset:-2px}
+button:focus-visible,.pick:focus-within,input:focus-visible,textarea:focus-visible{outline:2px solid var(--focus-ring);outline-offset:3px}
 button:active{transform:scale(.98)}
 #bar,.tools,.dock,.questions,.brand,.reference,.pick,.caption,.serial,.over,.scalehead,.nums,.sim,.barRight,.metaStrip,.cmdRow,.filters,.runnerHead{display:flex;align-items:center}
 #bar{justify-content:space-between;gap:10px;min-height:56px;padding:0 2px 10px}
@@ -46,191 +108,215 @@ button:active{transform:scale(.98)}
 .brand svg{color:var(--hot);stroke-width:1.4}
 .brand b{font-weight:650}
 .barRight{gap:8px}
-.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font:11.5px var(--mono);color:var(--secondary-ink);background:var(--face);border:1px solid var(--rim)}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:var(--r-control);font:11.5px var(--font-mono);color:var(--secondary-ink);background:var(--face);border:1px solid var(--rim)}
 .pill i{width:7px;height:7px;border-radius:50%;background:var(--ok)}
-.pill.offline i{background:var(--err)}
+.pill.offline i{background:var(--fault)}
 .iconBtn{width:38px;height:38px;border-radius:50%;color:var(--outer)}
-.machine{color:var(--ink);border:1px solid var(--rim);border-radius:20px;background:var(--face);box-shadow:0 8px 20px -10px var(--shade),inset 0 1px var(--lip)}
-.tools{padding:0 19px;gap:22px;min-height:54px;border-radius:19px 19px 0 0;background:linear-gradient(var(--top),var(--face));box-shadow:inset 0 1px var(--lip);overflow-x:auto}
+.machine{color:var(--ink);border:1px solid var(--rim);border-radius:var(--r-outer);background:var(--face);box-shadow:0 8px 20px -10px var(--shade),inset 0 1px var(--lip)}
+.tools{padding:0 19px;gap:22px;min-height:54px;border-radius:9px 9px 0 0;background:linear-gradient(var(--top),var(--face));box-shadow:inset 0 1px var(--lip);overflow-x:auto}
 .tools button{font-size:13px;color:var(--dim);position:relative;min-height:48px;font-weight:540;white-space:nowrap}
 .tools button[aria-pressed=true]{color:var(--ink)}
 .tools button[aria-pressed=true] svg,.caption svg,.record[aria-pressed=true]>svg{color:var(--hot)}
 .tools button[aria-pressed=true]:after{content:"";position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--hot)}
-.serial{gap:7px;margin-left:auto;color:var(--dim);font:10.5px var(--mono);letter-spacing:.08em;white-space:nowrap}
+.serial{gap:7px;margin-left:auto;color:var(--dim);font:10.5px var(--font-mono);letter-spacing:.08em;white-space:nowrap}
 .serial i{width:12px;border-bottom:1px solid}
 .panel{padding:5px 9px 0}
-.display{position:relative;background:#0e0f10;color:#fff8ee;box-shadow:0 1px 0 var(--lip),0 -1px 2px var(--shade),0 0 0 1px var(--etch);border-radius:12px}
-.display:after{content:"";position:absolute;inset:0;border-radius:inherit;box-shadow:inset 0 1px 6px #000a,inset 0 0 0 1px #10100d;pointer-events:none}
-.field{position:relative}
-.die{width:100%;display:block;height:clamp(195px,30vw,270px);border-radius:12px 12px 0 0;position:relative;touch-action:pan-y}
-.die canvas{display:block;width:100%;height:100%;border-radius:inherit}
-.die span{position:absolute;right:10px;bottom:10px;border:1px solid #fbd8a44a;border-radius:50%;display:grid;place-items:center;width:32px;height:32px;color:#ffd6a8;background:#18120d99}
-.die:active{transform:none}
-.die:hover span{background:#68401f}
-.reading{position:absolute;left:4.1%;top:50%;transform:translateY(-50%);pointer-events:none;max-width:55%}
-.over,.caption{font:500 11px/1.4 var(--mono);text-transform:uppercase;letter-spacing:.1em;gap:9px}
-.over{color:#dad6ce}
-.over i{height:6px;width:6px;border-radius:50%;background:#ff994c;box-shadow:0 0 9px #ff8f38a1}
-.big{font:450 clamp(54px,10vw,94px)/1.03 var(--sans);letter-spacing:-.07em;margin:8px 0 10px -.04em;font-variant-numeric:tabular-nums}
-.big.bandwidth{font-size:clamp(46px,8vw,78px)}
-.big span{color:#f5a15e;font-size:.42em;letter-spacing:-.04em;margin-left:.16em;font-weight:450}
-.big.bandwidth span{font-size:.34em;margin-left:.3em}
-.under{display:flex;gap:8px;white-space:nowrap;font:13px var(--mono);color:#e7ded3}
-.under em{color:#958877;font-style:normal}
-.rate{font:12px/1.5 var(--mono);color:#b8b5b1;margin-top:4px}
-.scales,.reference{border-top:1px solid #ffffff20;background:linear-gradient(180deg,#1b1b1b,#121314);border-radius:0 0 12px 12px;padding:15px 4.1% 16px}
+.display{--dim:var(--die-ink-muted);--rule:var(--die-line);background:var(--die-bg);color:var(--die-ink);box-shadow:inset 0 2px 12px var(--shade),inset 0 0 0 1px var(--die-line);border-radius:var(--r-inner)}
+#heroCanvas{display:block;width:100%;height:auto;border-radius:var(--r-control) 6px 0 0}
+.plateControls,.strip,.art,.sprites{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.plateControls{padding:8px 12px;font:13px var(--font-mono)}
+.plateControls button,.chatLink{border:1px solid var(--rim);border-radius:var(--r-control);padding:0 12px}
+#btnPause{margin-left:auto;color:var(--euv-cyan)}
+.strip{border-block:1px solid var(--rule);gap:1px;background:var(--rule);align-items:stretch}
+.strip>div{flex:1 1 190px;padding:12px;background:var(--surface-hi);font:13px/1.6 var(--font-mono)}
+.strip small{display:block;color:var(--ink-muted);text-transform:uppercase}
+.strip b,.brand{color:var(--dune-gold)}
+.art{margin:18px 0;background:var(--well);border:1px solid var(--rule);border-radius:var(--r-control);justify-content:space-evenly}
+.art canvas{image-rendering:pixelated}
+#dunePixel{width:min(100%,360px);height:auto}
+.sprites{padding:12px;justify-content:center;gap:18px}
+.sprites span{text-align:center;color:var(--dune-gold);font:12px var(--font-mono)}
+.sprites canvas{display:block;width:64px;margin:0 auto 8px}
+.caption{font:500 11px/1.4 var(--font-mono);text-transform:uppercase;letter-spacing:.1em;gap:9px}
+.scales,.reference{border-top:1px solid var(--line);padding:15px 4.1% 16px}
 .scales{position:relative;display:grid;grid-template-columns:1fr 1.8fr;gap:8%}
 .reference,.scalehead,.nums,.sim{justify-content:space-between}
-.reference,.scalehead,.nums{font:11px/1.25 var(--mono)}
-.scalehead{font:520 12px/1.3 var(--sans);gap:8px;color:#efeee9}
+.reference,.scalehead,.nums{font:11px/1.25 var(--font-mono)}
+.scalehead{font:520 12px/1.3 var(--font-sans);gap:8px;color:var(--ink)}
 .zoom .scalehead{justify-content:flex-start;gap:12px}
-.scalehead span,.display .nums{font:11px var(--mono);color:#bcbab5}
+.scalehead span,.display .nums{font:11px var(--font-mono);color:var(--dim)}
 .full{position:relative}
-.scales:before{position:absolute;content:"";left:38%;top:17px;bottom:17px;border-right:1px solid #ffffff24}
-.track{margin:16px 0 12px;height:6px;background:#555;border-radius:2px;position:relative;overflow:hidden}
-.track i{display:block;height:inherit;background:linear-gradient(90deg,#b9612f,#ffb772);border-radius:2px}
-.full .track:after{content:"";position:absolute;inset:0;background:repeating-linear-gradient(to right,transparent 0 calc(5% - 1px),#171718 0 5%)}
+.scales:before{position:absolute;content:"";left:38%;top:17px;bottom:17px;border-right:1px solid var(--die-line)}
+.track{margin:16px 0 12px;height:6px;background:var(--die-track);border-radius:2px;position:relative;overflow:hidden}
+.track i{display:block;height:inherit;background:linear-gradient(90deg,var(--dune-ochre),var(--copper),var(--dune-gold));box-shadow:inset 0 1px color-mix(in srgb,var(--dune-cream) 30%,transparent),inset 0 -1px color-mix(in srgb,var(--dune-umber) 25%,transparent);border-radius:2px}
+.full .track:after{content:"";position:absolute;inset:0;background:repeating-linear-gradient(to right,transparent 0 calc(5% - 1px),var(--die-bg) 0 5%)}
 .nums{position:relative}
 .nums span:nth-child(2):not(:last-child){position:absolute;left:50%;transform:translateX(-50%)}
-.ruler{position:relative;border-top:1px solid #b1a99c;margin:10px 0 7px;height:17px;display:flex;justify-content:space-between}
-.ruler i{width:1px;height:4px;background:#77746e}
-.ruler i.mid{height:8px;background:#b6b0a7}
-.ruler i.major{height:13px;background:#f0ede6}
-.ruler i.goal{background:#ffad67;height:17px}
+.ruler{position:relative;border-top:1px solid var(--die-ink-muted);margin:10px 0 7px;height:17px;display:flex;justify-content:space-between}
+.ruler i{width:1px;height:4px;background:var(--die-track)}
+.ruler i.mid{height:8px;background:var(--die-ink-muted)}
+.ruler i.major{height:13px;background:var(--ink)}
+.ruler i.goal{background:var(--copper);height:17px}
 .ruler b{position:absolute;top:-5px;height:24px;width:100%;left:0;--x:clamp(5px,var(--mark),calc(100% - 5px))}
-.ruler b:before{content:"";position:absolute;left:var(--mark);width:2px;transform:translateX(-50%);height:24px;background:#ffa05a;box-shadow:0 0 7px #ff964d99}
-.ruler b:after{content:"";position:absolute;left:calc(var(--x) - 5px);top:-1px;border:5px solid transparent;border-top:6px solid #ffab63}
-.ruler b strong{display:block;position:absolute;left:var(--mark);transform:translateX(-50%);bottom:calc(100% + 4px);font:600 12px var(--mono);color:#ffb46d}
+.ruler b:before{content:"";position:absolute;left:var(--mark);width:2px;transform:translateX(-50%);height:24px;background:var(--copper);box-shadow:0 0 7px var(--copper-soft)}
+.ruler b:after{content:"";position:absolute;left:calc(var(--x) - 5px);top:-1px;border:5px solid transparent;border-top:6px solid var(--copper)}
+.ruler b strong{display:block;position:absolute;left:var(--mark);transform:translateX(-50%);bottom:calc(100% + 4px);font:600 12px var(--font-mono);color:var(--copper)}
 .ruler b[style*="100%"]:after,.ruler b[style="--mark:0%"]:after{display:none}
-.zoom .nums span:last-child{color:#ffc18c}
+.zoom .nums span:last-child{color:var(--copper)}
 .document,.sheet{padding:26px 5% 22px}
 article{display:grid;grid-template-columns:minmax(0,1fr) 24%;gap:6%}
 .caption{color:var(--dim);font-size:11px}
-h1{font:normal clamp(25px,4.2vw,36px)/1.12 var(--serif);letter-spacing:-.035em;text-wrap:balance;margin:11px 0 10px}
+h1{font:normal clamp(25px,4.2vw,36px)/1.12 var(--font-mono);letter-spacing:-.035em;text-wrap:balance;margin:11px 0 10px}
 p{margin:0;color:var(--secondary-ink);font-size:14.5px;line-height:1.57}
 aside{border-left:1px solid var(--rule);padding-left:20px;align-self:stretch;display:grid;align-content:center;gap:14px}
-small{display:block;font:12px/1.35 var(--sans);color:var(--dim)}
-aside b{font:500 19px/1.35 var(--mono);letter-spacing:-.04em}
-.target{font:12px var(--mono);color:var(--hot)}
+small{display:block;font:12px/1.35 var(--font-sans);color:var(--dim)}
+aside b{font:500 19px/1.35 var(--font-mono);letter-spacing:-.04em}
+.target{font:12px var(--font-mono);color:var(--hot)}
 .questions{gap:18px;margin:12px 0 -4px;flex-wrap:wrap}
 .questions button{font-weight:500;color:var(--dim);min-height:40px;font-size:13px}
 .questions button[aria-pressed=true]{color:var(--hot);text-decoration:underline;text-underline-offset:6px}
-.metaStrip{margin-top:18px;padding-top:14px;border-top:1px solid var(--rule);gap:14px;flex-wrap:wrap;font:12px var(--mono);color:var(--secondary-ink)}
+.metaStrip{margin-top:18px;padding-top:14px;border-top:1px solid var(--rule);gap:14px;flex-wrap:wrap;font:12px var(--font-mono);color:var(--secondary-ink)}
 .metaItem{background:var(--well);border:1px solid var(--rule);border-radius:8px;padding:7px 11px}
 .metaItem b{color:var(--ink);font-weight:600}
-.dock{background:var(--foil);border-top:1px solid var(--rule);box-shadow:inset 0 1px var(--lip);border-radius:0 0 19px 19px;padding:14px 4%;gap:10px;flex-wrap:wrap}
-.pick,.cta,.ghostBtn{position:relative;gap:9px;border-radius:10px;min-height:42px;font-size:13px;font-weight:560}
+.dock{background:var(--foil);border-top:1px solid var(--rule);box-shadow:inset 0 1px var(--lip);border-radius:0 0 9px 9px;padding:14px 4%;gap:10px;flex-wrap:wrap}
+.pick,.cta,.ghostBtn{position:relative;gap:9px;border-radius:var(--r-control);min-height:42px;font-size:13px;font-weight:560}
 .pick{box-shadow:0 1px var(--lip),inset 0 1px 3px var(--shade);background:var(--well);padding:0 12px 0 9px}
-.pick select{position:absolute;inset:0;width:100%;opacity:0}
-.knob{flex:none;position:relative;width:24px;height:24px;border-radius:50%;background:repeating-conic-gradient(#0005 0 4deg,transparent 4deg 10deg),var(--knurl);box-shadow:0 1px 3px #0007,0 0 0 1px var(--etch)}
-.knob:before,.knob:after{content:"";position:absolute;inset:3px;background:var(--cut);border-radius:50%;box-shadow:0 0 0 1px #0004,inset 0 1px var(--lip)}
-.knob:after{inset:3px auto auto calc(50% - 1px);width:2px;height:8px;background:var(--hot);border-radius:1px;transform-origin:1px 9px;transform:rotate(var(--angle))}
-.fixedKernel{display:flex;align-items:center;gap:7px;padding:0 10px;color:var(--secondary-ink);font:13px var(--mono)}
+.pick select{max-width:100%;border:0;background:var(--well);color:var(--ink);font:13px var(--font-mono)}
+.fixedKernel{display:flex;align-items:center;gap:7px;padding:0 10px;color:var(--secondary-ink);font:13px var(--font-mono)}
 .push{flex:1}
-.cta{background:linear-gradient(#ffb876,#ef8e49);box-shadow:0 1px 0 1px #863608,0 3px 5px #0003,inset 0 1px 1px #fff9;color:#301602;padding:0 16px;font-weight:620}
+.cta{background:var(--copper);color:var(--on-copper);padding:0 16px;font-weight:700}
 .ghostBtn{background:var(--well);border:1px solid var(--rim);padding:0 13px;color:var(--ink)}
-.copyBtn{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;min-height:30px;border-radius:7px;background:var(--well);border:1px solid var(--rim);font:11.5px var(--mono);color:var(--secondary-ink)}
+.copyBtn{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;min-height:30px;border-radius:7px;background:var(--well);border:1px solid var(--rim);font:11.5px var(--font-mono);color:var(--secondary-ink)}
 .copyBtn.copied{border-color:var(--ok);color:var(--ok)}
 .list{margin:20px 0 14px;border-top:1px solid var(--rule)}
 .record{width:100%;min-height:66px;display:grid;grid-template-columns:1fr auto 18px;gap:14px;text-align:left;border-bottom:1px solid var(--rule);padding:10px 4px}
 .record b{font-weight:560}
 .record small{margin-top:3px}
 .record[aria-pressed=true]>span:first-child b{color:var(--hot)}
-.measurement{display:block;font:12.5px/1.7 var(--mono);text-align:right;color:var(--dim)}
+.measurement{display:block;font:12.5px/1.7 var(--font-mono);text-align:right;color:var(--dim)}
 .measurement b{color:var(--ink)}
-.badge{display:inline-block;padding:2px 7px;border-radius:5px;font:11px var(--mono);border:1px solid var(--rule);margin-left:6px}
-.badge.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,transparent)}
+.badge{display:inline-block;padding:2px 7px;border-radius:5px;font:11px var(--font-mono);border:1px solid var(--rule);margin-left:6px}
+.badge.ok{background:var(--roof-ok-soft);color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,transparent)}
 .badge.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 45%,transparent)}
-.badge.err{color:var(--err);border-color:color-mix(in srgb,var(--err) 45%,transparent)}
+.badge.err{background:var(--fault-soft);color:var(--fault);border-color:color-mix(in srgb,var(--fault) 45%,transparent)}
 .sheet p{font-size:14px;margin-bottom:14px}
-.budget{padding:20px;background:var(--well);border-radius:12px;border:1px solid var(--rule)}
+.budget{padding:20px;background:var(--well);border-radius:var(--r-control);border:1px solid var(--rule)}
 .budget strong{font-size:21px;font-weight:560}
 .budget .track{height:10px;background:var(--rule);margin:12px 0 8px}
 .budget .track i{background:var(--hot)}
-.cmdRow{justify-content:space-between;gap:10px;padding:10px 12px;border-radius:9px;background:var(--well);border:1px solid var(--rule);font:12px var(--mono);margin-top:10px;flex-wrap:wrap}
+.cmdRow{justify-content:space-between;gap:10px;padding:10px 12px;border-radius:9px;background:var(--well);border:1px solid var(--rule);font:12px var(--font-mono);margin-top:10px;flex-wrap:wrap}
 .cmdRow code{overflow-x:auto;color:var(--ink)}
 .filters{gap:8px;margin:14px 0}
-.filters button{font:12px var(--mono);padding:0 12px;min-height:34px;border:1px solid var(--rule);border-radius:8px;color:var(--secondary-ink)}
+.filters button{font:12px var(--font-mono);padding:0 12px;min-height:34px;border:1px solid var(--rule);border-radius:8px;color:var(--secondary-ink)}
 .filters button[aria-pressed=true]{background:color-mix(in srgb,var(--hot) 16%,transparent);color:var(--hot);border-color:color-mix(in srgb,var(--hot) 45%,transparent)}
-.sim{padding:18px 4%;font:13px var(--mono)}
-.sim b{font-size:28px;color:#ffb771}
+.sim{padding:18px 4%;font:13px var(--font-mono)}
+.sim b{font-size:28px;color:var(--copper)}
 .adjust{display:block;padding:18px 0 10px}
 input[type=range]{display:block;width:100%;accent-color:var(--hot);min-height:40px;margin:0}
-.emptyBox{padding:20px;border-radius:12px;background:var(--well);border:1px dashed var(--rim);color:var(--secondary-ink);margin:14px 0}
+.emptyBox{padding:20px;border-radius:var(--r-control);background:var(--well);border:1px dashed var(--rim);color:var(--secondary-ink);margin:14px 0}
 .emptyBox b{color:var(--ink);display:block;margin-bottom:6px}
-.evolveCanvas{display:block;width:100%;height:92px;border-radius:10px;background:#0b0908;border:1px solid rgba(240,164,88,.22);margin:12px 0}
+.evolveCanvas{display:block;width:100%;height:92px;border-radius:var(--r-outer);background:var(--well);border:1px solid rgba(240,164,88,.22);margin:12px 0}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin:14px 0}
-.statCard{padding:12px 14px;border-radius:10px;background:var(--well);border:1px solid var(--rule)}
-.statCard b{display:block;font:600 18px var(--mono);color:var(--ink);margin-top:4px}
+.statCard{padding:12px 14px;border-radius:var(--r-outer);background:var(--well);border:1px solid var(--rule)}
+.statCard b{display:block;font:600 18px var(--font-mono);color:var(--ink);margin-top:4px}
 .runnerGrid{display:grid;gap:12px;margin-top:12px}
 .runnerHead{gap:10px;flex-wrap:wrap;justify-content:space-between}
-.fieldInp{width:100%;padding:9px 12px;border-radius:9px;border:1px solid var(--rim);background:var(--well);color:var(--ink);font:13px var(--mono)}
-textarea.fieldInp{min-height:92px;resize:vertical;font-family:var(--sans);line-height:1.5}
-.outPre{margin:0;padding:14px;border-radius:10px;background:var(--well);border:1px solid var(--rule);font:13px/1.55 var(--mono);white-space:pre-wrap;word-break:break-word;min-height:84px;color:var(--ink)}
+.fieldInp{width:100%;padding:9px 12px;border-radius:9px;border:1px solid var(--rim);background:var(--well);color:var(--ink);font:13px var(--font-mono)}
+textarea.fieldInp{min-height:92px;resize:vertical;font-family:var(--font-sans);line-height:1.5}
+.outPre{margin:0;padding:14px;border-radius:var(--r-outer);background:var(--well);border:1px solid var(--rule);font:13px/1.55 var(--font-mono);white-space:pre-wrap;word-break:break-word;min-height:84px;color:var(--ink)}
 .recBar{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:flex-end;margin:12px 0 10px}
-.recCtl{display:grid;gap:3px;font:11px var(--mono);color:var(--dim);text-transform:uppercase;letter-spacing:.08em}
-.recSel{font:12.5px var(--mono);color:var(--ink);background:var(--well);border:1px solid var(--rim);border-radius:8px;padding:6px 8px;min-height:34px;max-width:100%}
-.recBadge{display:inline-flex;gap:6px;align-items:center;padding:3px 9px;border-radius:6px;border:1px solid var(--rule);background:var(--well);font:11.5px var(--mono);color:var(--secondary-ink)}
+.recCtl{display:grid;gap:3px;font:11px var(--font-mono);color:var(--dim);text-transform:uppercase;letter-spacing:.08em}
+.recSel{font:12.5px var(--font-mono);color:var(--ink);background:var(--well);border:1px solid var(--rim);border-radius:8px;padding:6px 8px;min-height:34px;max-width:100%}
+.recBadge{display:inline-flex;gap:6px;align-items:center;padding:3px 9px;border-radius:var(--r-control);border:1px solid var(--rule);background:var(--well);font:11.5px var(--font-mono);color:var(--secondary-ink)}
 .recBadge b{color:var(--ink)}
-.recCard{padding:14px 16px;border-radius:12px;background:var(--well);border:1px solid var(--rule);margin:10px 0}
+.recCard{padding:14px 16px;border-radius:var(--r-control);background:var(--well);border:1px solid var(--rule);margin:10px 0}
 .recCard.best{border-color:color-mix(in srgb,var(--ok) 45%,transparent)}
 .recHead{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .recHead b{font-size:16px;font-weight:600;letter-spacing:-.01em}
 .recHead .badge{margin-left:0}
-.recStats{display:flex;flex-wrap:wrap;gap:6px 14px;margin:8px 0 6px;font:12.5px var(--mono);color:var(--secondary-ink)}
+.recStats{display:flex;flex-wrap:wrap;gap:6px 14px;margin:8px 0 6px;font:12.5px var(--font-mono);color:var(--secondary-ink)}
 .recStats b{color:var(--ink)}
 .recCard p{font-size:13.5px;margin:4px 0 0}
 .chips{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
-.chip{font:12px var(--mono);padding:6px 11px;min-height:32px;border:1px solid var(--rule);border-radius:999px;background:var(--well);color:var(--secondary-ink);text-align:left}
+.chip{font:12px var(--font-mono);padding:6px 11px;min-height:32px;border:1px solid var(--rule);border-radius:var(--r-control);background:var(--well);color:var(--secondary-ink);text-align:left}
 .chip[data-recipe]:hover,.chip[data-recipe]:focus-visible{border-color:var(--hot)}
 .modeToggle{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
 .modeToggle button{font-size:12.5px;font-weight:560;padding:4px 12px;min-height:40px;border-radius:8px;border:1px solid var(--rule);color:var(--dim);display:inline-flex;align-items:center;text-align:left}
-.modeToggle button small{font:10.5px var(--mono);color:var(--dim);margin-top:1px}
+.modeToggle button small{font:10.5px var(--font-mono);color:var(--dim);margin-top:1px}
 .modeToggle button[aria-pressed=true]{border-color:var(--hot);color:var(--ink);background:color-mix(in srgb,var(--hot) 12%,transparent)}
 .modeToggle button[aria-pressed=true] small{color:var(--hot)}
-.codeEditor{min-height:170px;font:12.5px/1.5 var(--mono);tab-size:4;white-space:pre;resize:vertical}
+.codeEditor{min-height:170px;font:12.5px/1.5 var(--font-mono);tab-size:4;white-space:pre;resize:vertical}
 .cmTools{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.cmTools label{font:11.5px var(--mono);color:var(--dim);display:inline-flex;gap:6px;align-items:center}
-.sdkDrawer{margin:10px 0;border:1px solid var(--rule);border-radius:10px;background:var(--well)}
-.sdkDrawer summary{cursor:pointer;padding:9px 12px;font:12.5px var(--mono);color:var(--secondary-ink);min-height:36px;display:flex;align-items:center;gap:8px}
+.cmTools label{font:11.5px var(--font-mono);color:var(--dim);display:inline-flex;gap:6px;align-items:center}
+.sdkDrawer{margin:10px 0;border:1px solid var(--rule);border-radius:var(--r-outer);background:var(--well)}
+.sdkDrawer summary{cursor:pointer;padding:9px 12px;font:12.5px var(--font-mono);color:var(--secondary-ink);min-height:36px;display:flex;align-items:center;gap:8px}
 .sdkDrawer summary .badge{margin-left:auto}
-.sdkDrawer pre{margin:0;padding:0 12px 12px;font:12px/1.5 var(--mono);white-space:pre-wrap;word-break:break-word;color:var(--ink);max-height:260px;overflow:auto}
+.sdkDrawer pre{margin:0;padding:0 12px 12px;font:12px/1.5 var(--font-mono);white-space:pre-wrap;word-break:break-word;color:var(--ink);max-height:260px;overflow:auto}
 .auditRow{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
-.audit{display:inline-flex;gap:6px;align-items:center;padding:3px 8px;border-radius:6px;font:11.5px var(--mono);border:1px solid var(--rule);background:var(--well)}
+.audit{display:inline-flex;gap:6px;align-items:center;padding:3px 8px;border-radius:var(--r-control);font:11.5px var(--font-mono);border:1px solid var(--rule);background:var(--well)}
 .audit.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,transparent)}
-.audit.err{color:var(--err);border-color:color-mix(in srgb,var(--err) 45%,transparent)}
-.statusPill{display:inline-flex;align-items:center;gap:7px;padding:4px 10px;border-radius:999px;font:11.5px var(--mono);border:1px solid var(--rule);color:var(--secondary-ink)}
+.audit.err{color:var(--fault);border-color:color-mix(in srgb,var(--fault) 45%,transparent)}
+.statusPill{display:inline-flex;align-items:center;gap:7px;padding:4px 10px;border-radius:var(--r-control);font:11.5px var(--font-mono);border:1px solid var(--rule);color:var(--secondary-ink)}
 .statusPill i{width:7px;height:7px;border-radius:50%;background:currentColor}
 .statusPill.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,transparent)}
-.statusPill.err{color:var(--err);border-color:color-mix(in srgb,var(--err) 45%,transparent)}
+.statusPill.err{color:var(--fault);border-color:color-mix(in srgb,var(--fault) 45%,transparent)}
 .turn{margin:10px 0;padding:10px 12px;border-left:2px solid var(--hot);background:var(--well);border-radius:0 10px 10px 0}
-.turn h3{margin:0 0 4px;font:600 12px var(--mono);color:var(--hot);text-transform:uppercase;letter-spacing:.08em}
+.turn h3{margin:0 0 4px;font:600 12px var(--font-mono);color:var(--hot);text-transform:uppercase;letter-spacing:.08em}
 .turn>p{white-space:pre-wrap}
-.turn>pre{margin:6px 0 0;font:12px/1.5 var(--mono);white-space:pre-wrap;word-break:break-word;color:var(--ink)}
-.turn>code{display:block;font:12px/1.5 var(--mono);white-space:pre-wrap;word-break:break-word;color:var(--secondary-ink);background:var(--face);border-radius:8px;padding:8px 10px}
-footer{padding:16px 3px 0;color:color-mix(in srgb,var(--outer) 78%,transparent);font:12px/1.55 var(--sans)}
+.turn>pre{margin:6px 0 0;font:12px/1.5 var(--font-mono);white-space:pre-wrap;word-break:break-word;color:var(--ink)}
+.turn>code{display:block;font:12px/1.5 var(--font-mono);white-space:pre-wrap;word-break:break-word;color:var(--secondary-ink);background:var(--face);border-radius:8px;padding:8px 10px}
+footer{padding:16px 3px 0;color:color-mix(in srgb,var(--outer) 78%,transparent);font:12px/1.55 var(--font-sans)}
 footer>div{display:grid;grid-template-columns:26% 1fr;padding:9px 0;border-bottom:1px solid color-mix(in srgb,var(--outer) 14%,transparent)}
 footer>div:last-child{border-bottom:none}
 footer strong,footer b{color:var(--outer);font-weight:560}
-code{font:1em var(--mono)}
+code{font:1em var(--font-mono)}
 @media(hover:hover){
  button:hover{color:var(--hot)}
  .record:hover,.iconBtn:hover,.ghostBtn:hover,.copyBtn:hover{background:color-mix(in srgb,var(--hot) 10%,var(--well))}
  .tools button:hover,.questions button:hover{color:var(--ink)}
- .cta:hover{color:#2c160b;filter:brightness(1.06)}
- .die:hover{color:inherit}
+ .cta:hover{background:var(--copper-hot);color:var(--on-copper)}
  .pick:hover{box-shadow:inset 0 0 0 1px var(--hot)}
 }
 @media(max-width:660px){
  #bar{flex-wrap:wrap;gap:6px}.barRight{gap:4px;max-width:100%}.brand{font-size:17px}
  .serial{display:none}.tools{gap:14px;padding:0 10px}
  .scales{display:block}.scales:before,.full .nums{display:none}
- .full{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:12px;border-bottom:1px solid #ffffff24;padding-bottom:10px;margin-bottom:10px}
+ .full{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:12px;border-bottom:1px solid var(--die-line);padding-bottom:10px;margin-bottom:10px}
  .full .track{margin:0}
  article{display:block}aside{border:0;padding:14px 0 0;grid-template-columns:1fr 1fr}
  footer>div{display:block}footer b{display:block;margin-bottom:3px}
 }
 @media(prefers-reduced-motion:reduce){*,*:after,*:before{transition:none!important;animation:none!important}}
+
+#studio :is(button,input,select,summary){min-height:44px;min-width:44px}
+#studio :is(button,input,select,textarea,summary):focus-visible,.pick:focus-within{outline:3px solid var(--focus-ring);outline-offset:3px;box-shadow:0 0 0 3px var(--well)}
+.tools{flex-wrap:wrap;overflow:visible;gap:4px 18px;padding-block:6px}
+.brand{font:700 19px var(--font-display);letter-spacing:.08em;text-transform:uppercase}
+.runnerGrid>*,.runnerHead>*,.dock>*,.barRight,.cmdRow>*,.recCtl{min-width:0;max-width:100%}
+.runnerGrid{grid-template-columns:minmax(0,1fr)}
+.barRight,.questions,.sim,.reference{flex-wrap:wrap}
+.think-box{border:1px solid var(--rim);border-left:3px solid var(--euv-cyan);background:var(--well);border-radius:var(--r-control)}
+.think-box summary{background:var(--euv-cyan-soft);cursor:pointer;padding:12px;font:700 13px/1.6 var(--font-mono);color:var(--euv-cyan)}
+#webThinkMeta{color:var(--ink-muted)}
+#webThinkTxt{max-height:18rem;overflow:auto;color:var(--secondary-ink);border:0}
+table{width:100%;border-collapse:collapse;font:13px var(--font-mono)}
+th,td{text-align:left;padding:8px;border-bottom:1px solid var(--rule)}
+@media(max-width:520px){
+ #studio{padding:8px}.tools{gap:4px 12px}.tools button{font-size:12px}
+ .plateControls button{padding:0 7px}.grid2{grid-template-columns:1fr}
+ .record{gap:6px;grid-template-columns:minmax(0,1fr) auto 16px}
+ .sheet,.document{padding:16px 12px}.strip>div{flex-basis:100%}
+}
+@media (prefers-contrast: more){
+ :root,:root[data-theme]{--ink-muted:var(--ink);--line:var(--ink);--line-hi:var(--ink)}
+}
+@media (forced-colors: active){
+ #studio :is(button,input,select,summary,textarea,.pick){border:1px solid ButtonText}
+ #studio :focus-visible,.pick:focus-within{outline:3px solid Highlight}
+ button[aria-pressed=true]{text-decoration:underline}
+ .cta,.cta:hover{color:ButtonText;background:ButtonFace;forced-color-adjust:none}
+ .track i,.ruler b:before{background:Highlight;forced-color-adjust:none}
+}
 </style>
 </head>
 <body>
@@ -238,19 +324,19 @@ code{font:1em var(--mono)}
 <header id="bar"></header>
 <div id="stage"></div>
 <footer>
-<div><b>Default install</b><section><strong>CLI + TUI only</strong> · 0 GUI files by default<br><code>sandrune</code> + <code>sandrune-tui</code> · Python stdlib curses · 0 extra dependencies</section></div>
-<div><b>Opt-in web GUI</b><section><code>sandrune ui install</code> · <code>sandrune ui serve</code> · &lt;280 KB · No Electron<br>Read-only localhost API (<code>127.0.0.1</code>) backed by live hardware probes · Code Mode POST routes are same-origin only</section></div>
+<div><b>Default install</b><section><strong>CLI + TUI only</strong> &#183; 0 GUI files by default<br><code>sandrune</code> + <code>sandrune-tui</code> &#183; Python stdlib curses &#183; 0 extra dependencies</section></div>
+<div><b>Opt-in web GUI</b><section><code>sandrune ui install</code> &#183; <code>sandrune ui serve</code> &#183; &lt;150 KB &#183; No Electron<br>Read-only localhost API (<code>127.0.0.1</code>) backed by live hardware probes &#183; Chat, offline dictation and Code Mode POST routes are same-origin only</section></div>
 </footer>
 </main>
 <script>
 (()=>{
 'use strict';
-const pi=Math.PI,sin=Math.sin,cos=Math.cos,limit=(x,l,h)=>Math.max(l,Math.min(h,x))
+const limit=(x,l,h)=>Math.max(l,Math.min(h,x))
 const motion=matchMedia('(prefers-reduced-motion: reduce)')
 const osTheme=matchMedia('(prefers-color-scheme: dark)')
 
 const icons={
- logo:'<rect x="2" y="2" width="20" height="20" rx="5"/><circle cx="12" cy="12" r="6.1"/><path d="M5 5l14 14M5 19 19 5"/>',
+ logo:'<path d="M2 7V2H7M17 2H22V7M22 17V22H17M7 22H2V17" stroke="var(--euv-cyan)"/><path d="M7 5H17L15 8H9V10.5H17V16L14 19H7L9 16H14V13.5H7V5Z" fill="currentColor"/>',
  sun:'<circle cx="12" cy="12" r="4.1"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2.3 2.3m11.4 11.4L20 20M4 20l2.3-2.3M17.7 6.3 20 4"/>',
  moon:'<path d="M20.8 14.5A9.3 9.3 0 0 1 9.5 3.2a9.3 9.3 0 1 0 11.3 11.3Z"/>',
  overview:'<path d="M2 12h4l3-9 5.2 18 3.1-12 1.8 3H22"/>',
@@ -302,7 +388,7 @@ const state={
  reportIdx:0,
  fleetFilter:'all',
  candidate:99.7,
- waveMode:0,
+
  recTask:'general',
  recCtx:8192,
  recMinTps:15,
@@ -317,9 +403,10 @@ const state={
  runnerModels:[],
  runnerSystem:'You are a concise, precise engineering assistant.',
  runnerPrompt:'',
- runnerOutput:'',
+ runnerOutput:'',runnerTrace:'',traceMeta:'',
  runnerStats:'',
  runnerBusy:false,
+ probeGeneration:0,
  cmMode:'exec',
  cmCode:'',
  cmTimeout:10,
@@ -341,22 +428,22 @@ const state={
 const fallbackFleet=[
  {id:'steamdeck',name:'Steam Deck',short:'Steam Deck',device:'RDNA2',is_local:false,roof:84.9,
   records:[{kernel:'f16',bw_gbs:84.6,roof_pct:99.7,slc:false},{kernel:'CPU q8_0',bw_gbs:null,roof_pct:99.4,slc:false}],
-  title:'Both kernels clear the floor.',text:'The Steam Deck GPU reaches 99.7% on f16. At 99.4% on q8_0, the CPU sits half a percentage point below the goal.',summary:'RDNA2 · f16 at 99.7%'},
+  title:'Both kernels clear the floor.',text:'The Steam Deck GPU reaches 99.7% on f16. At 99.4% on q8_0, the CPU sits half a percentage point below the goal.',summary:'RDNA2 \xb7 f16 at 99.7%'},
  {id:'m4air',name:'Apple M4 Air',short:'M4 Air',device:'Apple M4',is_local:false,roof:106.5,
   records:[{kernel:'q4_0',bw_gbs:110.3,roof_pct:null,slc:true},{kernel:'q3_K',bw_gbs:107.8,roof_pct:null,slc:true},{kernel:'CPU',bw_gbs:92.6,roof_pct:null,slc:false}],
-  title:'Cache changes the comparison.',text:'The system-level cache assists both quantized kernels above the 106.5 GB/s DRAM reference. The CPU measures 92.6 GB/s.',summary:'DRAM ref 106.5 GB/s · *SLC'},
+  title:'Cache changes the comparison.',text:'The system-level cache assists both quantized kernels above the 106.5 GB/s DRAM reference. The CPU measures 92.6 GB/s.',summary:'DRAM ref 106.5 GB/s \xb7 *SLC'},
  {id:'m1pro',name:'Omarchy M1 Pro',short:'M1 Pro',device:'Apple M1 Pro',is_local:false,roof:162.2,
   records:[{kernel:'f16',bw_gbs:165.4,roof_pct:null,slc:false}],
-  title:'The f16 kernel gained 18.5%.',text:'The measured 165.4 GB/s exceeds the 162.2 GB/s reference as effective throughput.',summary:'DRAM ref 162.2 GB/s · +18.5%'},
+  title:'The f16 kernel gained 18.5%.',text:'The measured 165.4 GB/s exceeds the 162.2 GB/s reference as effective throughput.',summary:'DRAM ref 162.2 GB/s \xb7 +18.5%'},
  {id:'m1mini',name:'Mac Mini M1',short:'Mac Mini M1',device:'Apple M1',is_local:false,roof:null,
   records:[{kernel:'f16',bw_gbs:62.4,roof_pct:null,slc:false}],
-  title:'The M1 measures 62.4 GB/s.',text:'A matching measured memory roof is needed to compute the 99.0% floor margin.',summary:'Apple M1 · 62.4 GB/s'},
+  title:'The M1 measures 62.4 GB/s.',text:'A matching measured memory roof is needed to compute the 99.0% floor margin.',summary:'Apple M1 \xb7 62.4 GB/s'},
  {id:'xps17',name:'Dell XPS 17',short:'XPS 17',device:'RTX 2060',is_local:false,roof:null,
   records:[{kernel:'q6_K',bw_gbs:249.7,roof_pct:null,slc:false}],
-  title:'Six of eight quants reach the roof.',text:'The RTX 2060 measures 249.7 GB/s on q6_K across the Vulkan decode suite.',summary:'RTX 2060 · 249.7 GB/s'},
+  title:'Six of eight quants reach the roof.',text:'The RTX 2060 measures 249.7 GB/s on q6_K across the Vulkan decode suite.',summary:'RTX 2060 \xb7 249.7 GB/s'},
  {id:'orin',name:'Jetson Orin Nano',short:'Orin Nano',device:'Jetson',is_local:false,roof:null,
   records:[{kernel:'f16',bw_gbs:92.9,roof_pct:null,slc:false}],
-  title:'The Orin Nano measures 92.9 GB/s.',text:'A matching measured memory roof is needed to compute the percentage for this device.',summary:'Jetson · 92.9 GB/s'}
+  title:'The Orin Nano measures 92.9 GB/s.',text:'A matching measured memory roof is needed to compute the percentage for this device.',summary:'Jetson \xb7 92.9 GB/s'}
 ]
 
 function fleetMachines(){
@@ -368,7 +455,7 @@ function curHost(){
  return list[state.activeHost]
 }
 function curRec(){
- const recs=curHost().records||[{kernel:'live',bw_gbs:null,roof_pct:null,slc:false}]
+ const recs=curHost().records?.length?curHost().records:[{kernel:'live',bw_gbs:null,roof_pct:null,slc:false}]
  state.activeKernel=Math.max(0,Math.min(state.activeKernel,recs.length-1))
  return recs[state.activeKernel]
 }
@@ -398,131 +485,488 @@ async function copyText(text,btn){
  }
 }
 
-function siliconCanvas(canvas){
- const ctx=canvas.getContext('2d',{alpha:false}),base=document.createElement('canvas')
- const c=base.getContext('2d'),scale=2,host=canvas.parentElement
- let W,H,X,Y,A,B,frame,mode=state.waveMode%4,start=0,grains=[],seed,drag
- const rnd=()=>(seed=Math.imul(1664525,seed)+1013904223>>>0)/4294967296
- const modes=[[5,3,1],[4,2,-1],[4,2,1],[4,3,1]]
- function line(pts,stroke,width,fill){
-  c.beginPath();pts.forEach(([x,y],i)=>i?c.lineTo(x,y):c.moveTo(x,y))
-  if(fill){c.closePath();c.fillStyle=fill;c.fill()}
-  if(stroke){c.lineWidth=width;c.strokeStyle=stroke;c.stroke()}
- }
- function light(x,y,r,ink){
-  const g=c.createRadialGradient(x,y,0,x,y,r)
-  ink.forEach((col,i)=>g.addColorStop(i/(ink.length-1),col))
-  c.fillStyle=g;c.fillRect(x-r,y-r,2*r,2*r)
- }
- const proj=(x,y,z=0)=>[X+A*(.59*x-.41*y)*(1+.065*(.41*x+.59*y)),Y+B*(.41*x+.59*y)*(1+.065*(.41*x+.59*y))+z]
- const square=(k,z)=>[[-k,-k],[k,-k],[k,k],[-k,k],[-k,-k]].map(([x,y])=>proj(x,y,z))
- function substrate(){
-  seed=1845;c.fillStyle='#0c0d0e';c.fillRect(0,0,W,H)
-  light(X+.6*A,Y-.8*B,A*1.85,['#a15420','#472513','#241b15','#10111300'])
-  light(X-.74*A,Y+.9*B,A,['#713416','#361f12','#110f0c00'])
-  for(let face=0;face<4;face++){
-   const p=(x,y)=>proj(...[[x,y],[y,-x],[-x,-y],[-y,x]][face],16)
-   for(let i=0;i<72;i++){
-    const a=(i-36)/36,b=1.16+(i%11)*.012,d=.15+.38*Math.abs(a)
-    const path=[p(.94,a),p(b,a),p(b+d,a+d*Math.sign(a)),p(b+d+.08+rnd()*1.0,a+d*Math.sign(a))]
-    line(path,'#09090999',1.4)
-    line(path,'rgba(236,143,68,'+(.1+rnd()*.42)+')',i%7===0?.95:.42)
-    line([p(1.03,a),p(1.13,a)],'#ffad62aa',1.4)
-   }
+let paused=false, elapsed=0, curM=2, curN=3
+
+  const isLightTheme = () => document.documentElement.getAttribute('data-theme') === 'light';
+
+  // Exact square-plate Chladni standing-wave eigenfunction Z_{m,n}(u,v)
+  const chladni = (u, v, m, n) =>
+    Math.cos(m * Math.PI * u) * Math.cos(n * Math.PI * v) -
+    Math.cos(n * Math.PI * u) * Math.cos(m * Math.PI * v);
+
+  // REAL 9,000-GRAIN LABORATORY CHLADNI PARTICLE SIMULATOR (ZERO FAKE PAINTED LINES UNDERNEATH!)
+  //   - Exact standing wave Z_{m,n}(u,v) + exact analytical gradient (dZ/du, dZ/dv)
+  //   - Orthogonal Newton-Raphson projection onto Z=0 prevents corner/blob collapse (uniform organic nodal ridges!)
+  //   - Genuine stochastic acoustic vibration kick proportional to |Z(u,v)| * resonant frequency:
+  //     antinodes buzz & scatter fine sand violently; nodal lines (Z=0) lock into crisp powdery piled quartz ridges!
+  //   - Rendered via sub-pixel bilinear grain-density accumulation straight into ImageData (Obsidian Dark & Ceramic Light)
+
+  const N_SAND = 9000;
+  const su = new Float32Array(N_SAND), sv = new Float32Array(N_SAND);
+  const sTone = new Float32Array(N_SAND);
+  let rng = 0x9E3779B9;
+  const fastRnd = () => { rng ^= rng << 13; rng ^= rng >>> 17; rng ^= rng << 5; return ((rng >>> 0) / 4294967296) - 0.5; };
+
+  for (let i = 0; i < N_SAND; i++) {
+    su[i] = (fastRnd() * 1.96);
+    sv[i] = (fastRnd() * 1.96);
+    sTone[i] = fastRnd() + 0.5; // [0..1] subtle per-grain mineral tone
   }
-  line(square(1.12,16),'#cf7c3c',.7,'#120d08')
-  line(square(1.09,15),'#4c321d',1,'#070708')
-  for(let i=13;i>=0;i--){
-   const metal=c.createLinearGradient(X-A,0,X+A,0)
-   ;['#9d5528','#351f11','#d08644','#ffd198','#3f2517','#ab6730','#5d3823'].forEach((v,idx)=>metal.addColorStop([0,.27,.54,.586,.6,.96,1][idx],v))
-   line(square(1.045,i),'#0006',.45,[0,3,4,9,11].includes(i)?metal:'#261914')
+
+  let burstEnergy = 0.0;
+  const stepChladniSand = (m, n, dt) => {
+    const PI = Math.PI;
+    const mp = m * PI, np = n * PI;
+    // Resonant excitation scales with physical mode energy (m^2 + n^2)
+    const freqScale = Math.sqrt((m * m + n * n) / 34.0);
+    const settle = Math.min(0.24, dt * 5.4);
+    const micKick = burstEnergy * 0.025;
+    burstEnergy = Math.max(0, burstEnergy - dt * 1.15);
+
+    for (let i = 0; i < N_SAND; i++) {
+      let u = su[i], v = sv[i];
+      const cmU = Math.cos(mp * u), smU = Math.sin(mp * u);
+      const cnU = Math.cos(np * u), snU = Math.sin(np * u);
+      const cmV = Math.cos(mp * v), smV = Math.sin(mp * v);
+      const cnV = Math.cos(np * v), snV = Math.sin(np * v);
+
+      const z = cmU * cnV - cnU * cmV;
+      const a = Math.abs(z);
+      // Exact analytical gradient of Z(u,v)
+      const gU = -mp * smU * cnV + np * snU * cmV;
+      const gV = -np * cmU * snV + mp * cnU * smV;
+      const g2 = gU * gU + gV * gV + 0.55;
+
+      // Orthogonal drift strictly onto nearest Z=0 nodal line (zero tangential sliding -> zero blob collapse!)
+      const corr = -(z / g2) * settle * (0.45 + Math.min(1.0, a * 2.2));
+      // True laboratory acoustic vibration: grains bounce stochastically with amplitude proportional to plate motion |Z|!
+      const vib = (a * 0.044 * freqScale + micKick) * Math.max(0, 1 - elapsed / 6);
+      u += gU * corr + fastRnd() * vib;
+      v += gV * corr + fastRnd() * vib;
+
+      // Keep grains cleanly inside the wafer plate boundary with soft reflection
+      if (u < -0.985) u = -0.985 + Math.abs(fastRnd()) * 0.03;
+      else if (u > 0.985) u = 0.985 - Math.abs(fastRnd()) * 0.03;
+      if (v < -0.985) v = -0.985 + Math.abs(fastRnd()) * 0.03;
+      else if (v > 0.985) v = 0.985 - Math.abs(fastRnd()) * 0.03;
+
+      su[i] = u; sv[i] = v;
+    }
+  };
+
+  // Pre-settle cold frame so (3,5) is crisply formed out of 9,000 real grains at frame 0 (no empty cold frame!)
+  for (let k = 0; k < 28; k++) stepChladniSand(curM, curN, 0.035);
+
+  const plateBufs = {};
+  const renderPhysicalChladni = (key, size, lightPlate, tintRgb, grainCount) => {
+    let rec = plateBufs[key];
+    if (!rec || rec.size !== size) {
+      const off = document.createElement('canvas');
+      off.width = size; off.height = size;
+      const octx = off.getContext('2d');
+      rec = { off, octx, img: octx.createImageData(size, size), acc: new Float32Array(size * size), size };
+      plateBufs[key] = rec;
+    }
+    const acc = rec.acc, d = rec.img.data;
+    acc.fill(0);
+
+    // Sub-pixel bilinear accumulation of individual simulated sand grains onto the wafer plate!
+    const half = (size - 2) * 0.5;
+    const nUse = Math.min(N_SAND, grainCount);
+    for (let i = 0; i < nUse; i++) {
+      const fx = (su[i] + 1) * half + 0.5;
+      const fy = (sv[i] + 1) * half + 0.5;
+      const ix = fx | 0, iy = fy | 0;
+      if (ix < 0 || iy < 0 || ix >= size - 1 || iy >= size - 1) continue;
+      const tx = fx - ix, ty = fy - iy;
+      const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+      const idx = iy * size + ix;
+      const mass = 0.72 + sTone[i] * 0.55;
+      acc[idx] += w00 * mass;
+      acc[idx + 1] += w10 * mass;
+      acc[idx + size] += w01 * mass;
+      acc[idx + size + 1] += w11 * mass;
+    }
+
+    // Optical wafer-plate shading: crisp silicon reticle + real powdery piled quartz/magnetite grain response!
+    const normScale = size > 150 ? (lightPlate ? 0.66 : 0.56) : (lightPlate ? 0.44 : 0.36);
+    for (let py = 0; py < size; py++) {
+      const row = py * size;
+      for (let px = 0; px < size; px++) {
+        const idx = row + px;
+        const grid = (px % 16 === 0 || py % 16 === 0) ? 1 : 0;
+        const major = (px % 48 === 0 || py % 48 === 0) ? 1 : 0;
+        const raw = acc[idx] * normScale;
+        // Nonlinear optical pileup: single stray grain is crisply visible, stacked nodal pile glows luminous!
+        const dens = raw > 0.01 ? (1.0 - Math.exp(-raw * 1.45)) : 0.0;
+        // Micro-relief shading from real neighbor grain pile slope!
+        const dxG = (px + 1 < size ? acc[idx + 1] : 0) - (px > 0 ? acc[idx - 1] : 0);
+        const dyG = (py + 1 < size ? acc[idx + size] : 0) - (py > 0 ? acc[idx - size] : 0);
+        const lit = Math.max(0.55, Math.min(1.38, 0.96 - (dxG + dyG) * 0.16));
+
+        let r, g, b;
+        if (lightPlate) {
+          // Sunlit Travertine Ceramic Wafer Plate (#FAF3E4) \u2014 ZERO black box!
+          r = 250 - grid * 10 - major * 16;
+          g = 244 - grid * 12 - major * 20;
+          b = 230 - grid * 15 - major * 24;
+          if (dens > 0.02) {
+            const core = Math.max(0, (dens - 0.55) * 2.0);
+            const sr = Math.min(255, Math.max(84, (tintRgb[0] * (1 - core * 0.52)) * lit));
+            const sg = Math.min(255, Math.max(42, (tintRgb[1] * (1 - core * 0.52)) * lit));
+            const sb = Math.min(255, Math.max(20, (tintRgb[2] * (1 - core * 0.45)) * lit));
+            r = r * (1 - dens) + sr * dens;
+            g = g * (1 - dens) + sg * dens;
+            b = b * (1 - dens) + sb * dens;
+          }
+        } else {
+          // Obsidian Monocrystalline Silicon Wafer (#05070C)
+          r = 5 + grid * 4 + major * 7;
+          g = 7 + grid * 7 + major * 14;
+          b = 12 + grid * 10 + major * 21;
+          if (dens > 0.02) {
+            const crest = Math.max(0, (dens - 0.45) * 1.9);
+            const sr = Math.min(255, (tintRgb[0] + 72 * crest) * lit);
+            const sg = Math.min(255, (tintRgb[1] + 98 * crest) * lit);
+            const sb = Math.min(255, (tintRgb[2] + 108 * crest) * lit);
+            r = r * (1 - dens) + sr * dens;
+            g = g * (1 - dens) + sg * dens;
+            b = b * (1 - dens) + sb * dens;
+          }
+        }
+        const o = idx * 4;
+        d[o] = r; d[o+1] = g; d[o+2] = b; d[o+3] = 255;
+      }
+    }
+    rec.octx.putImageData(rec.img, 0, 0);
+    return rec.off;
+  };
+  // Helper: Draw 45-degree chamfered Manhattan PCB trace with via bond pad & calm gliding optical packet
+  const drawManhattanTrace = (ctx, x0, y0, x1, y1, elbowX, col, pulseCol, phase) => {
+    ctx.strokeStyle = col; ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(elbowX, y0);
+    ctx.lineTo(elbowX + (Math.sign(x1-elbowX)*Math.abs(y1-y0)), y1);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+    // Circular micro-via pad at terminus
+    ctx.beginPath(); ctx.arc(x1, y1, 2.0, 0, Math.PI * 2);
+    ctx.fillStyle = col; ctx.fill();
+    // Calm smooth-gliding optical signal packet along horizontal segment
+    const u = ((phase % 1) + 1) % 1;
+    const alpha = Math.sin(u * Math.PI);
+    const px = x0 + (elbowX - x0) * u;
+    ctx.save();
+    ctx.globalAlpha = 0.85 * alpha;
+    ctx.fillStyle = pulseCol;
+    ctx.fillRect(px - 4, y0 - 1.1, 8, 2.2);
+    ctx.restore();
+  };
+
+  // 1. HERO WEB CANVAS \u2014 Bespoke Sand-to-Silicon Photolithography + Continuous Physical Chladni
+
+  const drawHero = (heroCv,t) => {
+    const hctx = heroCv.getContext('2d');
+    const rec = curRec();
+    const pct = rec.roof_pct;
+    const source = curHost().is_local ? 'LOCAL' : 'REFERENCE';
+    const light = isLightTheme();
+    const W = heroCv.width, H = heroCv.height;
+    const bg = hctx.createLinearGradient(0, 0, 0, H);
+    if (light) {
+      bg.addColorStop(0, '#FCF8EE'); bg.addColorStop(0.58, '#F2E7D2'); bg.addColorStop(1, '#E2CCA6');
+    } else {
+      bg.addColorStop(0, '#04060B'); bg.addColorStop(0.58, '#080D16'); bg.addColorStop(1, '#160D08');
+    }
+    hctx.fillStyle = bg; hctx.fillRect(0, 0, W, H);
+
+    // Whisper-slow desert dune topography with sculpted sunlit crests
+    const drift = t * 0.12;
+    const dune = (baseY, amp, freq, ph, cTop, cBot, crest) => {
+      hctx.beginPath(); hctx.moveTo(0, H);
+      for (let x = 0; x <= W; x += 3) {
+        const u = x / W;
+        const r = Math.sin(u * Math.PI * freq + ph + drift * 0.06);
+        const y = baseY - Math.sign(r) * Math.pow(Math.abs(r), 0.78) * amp;
+        hctx.lineTo(x, y);
+      }
+      hctx.lineTo(W, H); hctx.closePath();
+      const g = hctx.createLinearGradient(0, baseY - amp, 0, H);
+      g.addColorStop(0, cTop); g.addColorStop(1, cBot);
+      hctx.fillStyle = g; hctx.fill();
+      hctx.strokeStyle = crest; hctx.lineWidth = 1.25; hctx.stroke();
+    };
+    if (light) {
+      dune(148, 25, 2.1, 0.35, '#E9CA97', '#D6B17B', 'rgba(255,253,245,0.88)');
+      dune(180, 20, 2.6, 1.95, '#D49A5E', '#B8773D', 'rgba(255,248,234,0.92)');
+      dune(212, 14, 3.0, 3.70, '#B56B36', '#8C481D', 'rgba(255,244,220,0.95)');
+    } else {
+      dune(148, 25, 2.1, 0.35, '#2B180D', '#090708', 'rgba(242,203,120,0.42)');
+      dune(180, 20, 2.6, 1.95, '#4F2812', '#0C0706', 'rgba(227,139,72,0.74)');
+      dune(212, 14, 3.0, 3.70, '#743B18', '#090605', 'rgba(255,242,204,0.86)');
+    }
+
+    const dieS = 196, dieX = Math.round(W * 0.66 - dieS / 2), dieY = Math.round((H - dieS) / 2);
+
+    // Authentic 45-degree chamfered Manhattan PCB interconnect buses radiating cleanly from the wafer die
+    for (let i = 0; i < 12; i++) {
+      const py = dieY + 16 + i * 14.8;
+      const isCyan = i % 3 === 0;
+      const col = light
+        ? (isCyan ? 'rgba(13,95,103,0.40)' : 'rgba(154,70,23,0.30)')
+        : (isCyan ? 'rgba(95,211,216,0.36)' : 'rgba(227,139,72,0.28)');
+      const pCol = light ? (isCyan ? '#0D5F67' : '#9A4617') : (isCyan ? '#5FD3D8' : '#FFF2CC');
+      const lenL = 44 + ((i * 31) % 68);
+      const dyOff = (i % 2 === 0 ? -6 : 6);
+      drawManhattanTrace(hctx, dieX - 7, py, dieX - 7 - lenL, py + dyOff, dieX - 7 - lenL * 0.55, col, pCol, t * 0.16 + i * 0.19);
+      const lenR = W - (dieX + dieS + 18) - ((i * 23) % 34);
+      drawManhattanTrace(hctx, dieX + dieS + 7, py, dieX + dieS + 7 + lenR, py - dyOff, dieX + dieS + 7 + lenR * 0.58, col, pCol, t * 0.14 + i * 0.27);
+    }
+
+    // Bespoke Optical Telemetry Reticle HUD (with L-bracket Vernier corner fiducials)
+    const rx = 18, ry = 18, rw = 232, rh = 120;
+    hctx.fillStyle = light ? 'rgba(252,248,240,0.93)' : 'rgba(6,9,14,0.86)';
+    hctx.fillRect(rx, ry, rw, rh);
+    hctx.strokeStyle = light ? '#C0AC8E' : '#2C364A'; hctx.lineWidth = 1;
+    hctx.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
+    // Thin-film SiO2 diffraction top beam
+    const eg = hctx.createLinearGradient(rx, ry, rx + rw, ry);
+    if (light) { eg.addColorStop(0, '#9A4617'); eg.addColorStop(0.55, '#C47A36'); eg.addColorStop(1, '#0D5F67'); }
+    else { eg.addColorStop(0, '#E38B48'); eg.addColorStop(0.5, '#FFF2CC'); eg.addColorStop(1, '#5FD3D8'); }
+    hctx.fillStyle = eg; hctx.fillRect(rx, ry, rw, 2);
+    // Precision L-corner ticks
+    hctx.strokeStyle = light ? '#0D5F67' : '#5FD3D8'; hctx.lineWidth = 1.4;
+    hctx.beginPath();
+    hctx.moveTo(rx, ry + 10); hctx.lineTo(rx, ry); hctx.lineTo(rx + 10, ry);
+    hctx.moveTo(rx + rw - 10, ry + rh); hctx.lineTo(rx + rw, ry + rh); hctx.lineTo(rx + rw, ry + rh - 10);
+    hctx.stroke();
+
+    hctx.font = '700 9.2px ui-monospace, Menlo, monospace';
+    hctx.fillStyle = light ? '#0D5F67' : '#5FD3D8';
+    hctx.fillText(source + ' / MEMORY ROOF', rx + 11, ry + 21);
+    hctx.font = '700 38px ui-monospace, Menlo, monospace';
+    hctx.fillStyle = light ? '#4D4339' : '#F5EFE4';
+    hctx.fillText(pct == null ? 'Pending' : pct.toFixed(1)+'%', rx + 10, ry + 64);
+    hctx.font = '700 10.5px ui-monospace, Menlo, monospace';
+    hctx.fillStyle = light ? '#0E6D45' : '#3DD08F';
+    hctx.fillText(fmtRecVal(rec) + ' / ' + rec.kernel, rx + 11, ry + 86, rw - 22);
+    hctx.fillStyle = light ? '#4D4339' : '#B2A695';
+    hctx.font = '600 9.2px ui-monospace, Menlo, monospace';
+    const stateLbl = motion.matches ? 'STATIC' : paused ? 'PAUSED' : elapsed >= 6 ? 'SETTLED' : 'SETTLING';
+    hctx.fillText(`CHLADNI (${curM},${curN}) \xb7 ${stateLbl}`, rx + 11, ry + 105);
+
+    // Wafer Die Cavity + Copper/EUV Wirebond Perimeter
+    hctx.fillStyle = light ? '#EFE5D1' : '#05070B';
+    hctx.fillRect(dieX - 6, dieY - 6, dieS + 12, dieS + 12);
+    const rg = hctx.createLinearGradient(dieX - 6, dieY - 6, dieX + dieS + 6, dieY + dieS + 6);
+    if (light) { rg.addColorStop(0, '#9A4617'); rg.addColorStop(0.5, '#C4843E'); rg.addColorStop(1, '#0D5F67'); }
+    else { rg.addColorStop(0, '#E38B48'); rg.addColorStop(0.45, '#FFF2CC'); rg.addColorStop(0.75, '#5FD3D8'); rg.addColorStop(1, '#E38B48'); }
+    hctx.strokeStyle = rg; hctx.lineWidth = 1.5; hctx.strokeRect(dieX - 5.5, dieY - 5.5, dieS + 11, dieS + 11);
+    for (let k = 8; k < dieS - 6; k += 8) {
+      hctx.fillStyle = light ? ((k % 24 === 8) ? '#0D5F67' : '#9A4617') : ((k % 24 === 8) ? '#5FD3D8' : '#E38B48');
+      hctx.fillRect(dieX + k, dieY - 4, 3, 2.5); hctx.fillRect(dieX + k, dieY + dieS + 1.5, 3, 2.5);
+      hctx.fillRect(dieX - 4, dieY + k, 2.5, 3); hctx.fillRect(dieX + dieS + 1.5, dieY + k, 2.5, 3);
+    }
+
+    // TRUE CONTINUOUS PHYSICAL CHLADNI PLATE (ZERO ANTS!)
+    const tint = light
+      ? [132, 56, 18]
+      : [192, 128, 48];
+    const plate = renderPhysicalChladni('hero', dieS, light, tint, N_SAND);
+    hctx.drawImage(plate, dieX, dieY);
+
+    // Optical center crosshair reticle (crisp, museum-precision)
+    const cx = dieX + dieS / 2, cy = dieY + dieS / 2;
+    hctx.strokeStyle = light ? 'rgba(13,95,103,0.55)' : 'rgba(95,211,216,0.52)';
+    hctx.lineWidth = 1;
+    hctx.beginPath(); hctx.arc(cx, cy, 9, 0, Math.PI * 2); hctx.stroke();
+    hctx.beginPath();
+    hctx.moveTo(cx - 14, cy); hctx.lineTo(cx - 5, cy); hctx.moveTo(cx + 5, cy); hctx.lineTo(cx + 14, cy);
+    hctx.moveTo(cx, cy - 14); hctx.lineTo(cx, cy - 5); hctx.moveTo(cx, cy + 5); hctx.lineTo(cx, cy + 14);
+    hctx.stroke();
+  };
+
+  // 4. ANIMATED BAYER 8x8 PIXEL-ART MONOLITH (NIGHT OBSIDIAN + DAYLIGHT SANDSTONE)
+
+  const b8 = [
+     0,32, 8,40, 2,34,10,42, 48,16,56,24,50,18,58,26,
+    12,44, 4,36,14,46, 6,38, 60,28,52,20,62,30,54,22,
+     3,35,11,43, 1,33, 9,41, 51,19,59,27,49,17,57,25,
+    15,47, 7,39,13,45, 5,37, 63,31,55,23,61,29,53,21
+  ];
+  const palDark = [[6,8,14],[20,26,42],[72,38,18],[158,78,30],[227,139,72],[255,238,184],[95,211,216]];
+  const palLight = [[245,237,222],[226,216,196],[138,70,30],[186,108,52],[222,162,98],[255,250,236],[13,95,103]];
+  const drawPixelScene = (dpCv,frame) => {
+    const dpCtx = dpCv.getContext('2d');
+    const light = isLightTheme();
+    const pal = light ? palLight : palDark;
+    const W = dpCv.width, H = dpCv.height;
+    const img = dpCtx.createImageData(W, H), d = img.data;
+    const setPx = (x, y, pi) => {
+      if (x < 0 || y < 0 || x >= W || y >= H) return;
+      const o = (y * W + x) * 4, c = pal[pi];
+      d[o] = c[0]; d[o+1] = c[1]; d[o+2] = c[2]; d[o+3] = 255;
+    };
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const th = b8[(y & 7) * 8 + (x & 7)] / 64.0;
+        const dist = Math.hypot(x - 144, y - 18);
+        if (dist < 10) setPx(x, y, dist < 7 ? 5 : 4);
+        else setPx(x, y, (y / 44) + th * 0.45 > 0.85 ? 1 : 0);
+        if (!light && y < 28 && ((x * 73 + y * 139) % 193 === 0)) setPx(x, y, ((x + Math.floor(frame / 3)) % 6 === 0) ? 5 : 6);
+        if (light && y < 22 && ((x * 53 + y * 97) % 173 === 0)) setPx(x, y, 5);
+
+        const d1 = 42 - Math.abs(Math.sin(x * 0.028 + 0.4)) * 12;
+        if (y >= d1) {
+          const sl = Math.cos(x * 0.028 + 0.4) * Math.sign(Math.sin(x * 0.028 + 0.4));
+          setPx(x, y, (y - d1) < 1.5 && sl > 0 ? 4 : (sl > 0 ? 3 : 2));
+        }
+        const d2 = 55 - Math.sin(x * 0.036 + 2.2) * 10 - Math.cos(x * 0.072) * 3;
+        if (y >= d2) {
+          const sl = Math.cos(x * 0.036 + 2.2);
+          if (y - d2 < 2) setPx(x, y, 5);
+          else if (sl > -0.15) setPx(x, y, (y - d2) / 14 + th * 0.55 > 0.82 ? 3 : 4);
+          else setPx(x, y, (y - d2) / 12 + th * 0.5 > 0.65 ? (light ? 2 : 0) : 2);
+        }
+        if (y > 26 && y < 60 && ((x - frame + y * 19) % 79 === 0) && ((x + y) % 3 === 0)) setPx(x, y, light ? 2 : 5);
+
+        if (y >= 64) {
+          const pulseX = (frame * 3) % W;
+          const isPulse = Math.abs(x - pulseX) < 5 && y === 68;
+          const trace = (y === 68 && x > 10 && x < 170) || (y === 72 && x % 12 < 8) || (x % 22 === 0 && y > 65);
+          if (isPulse) setPx(x, y, light ? 2 : 5);
+          else if (trace) setPx(x, y, (x % 44 < 22) ? 6 : (light ? 3 : 4));
+          else setPx(x, y, (y === 64 && th > 0.4) ? 2 : 0);
+        }
+      }
+    }
+    for (let y = 14; y <= 64; y++) for (let x = 54; x <= 80; x++) {
+      const border = (x === 54 || x === 80 || y === 14);
+      if (light) setPx(x, y, border ? (y === 14 ? 6 : 2) : (((x + y) % 6 === 0) ? 1 : 5));
+      else setPx(x, y, border ? (y === 14 ? 6 : 4) : (((x + y) % 6 === 0) ? 1 : 0));
+    }
+    const runeCol = light ? ((frame % 18 < 3) ? 2 : 6) : ((frame % 18 < 3) ? 6 : 5);
+    [[61,22,12,2],[61,24,2,6],[61,30,12,2],[71,32,2,6],[61,38,12,2]].forEach(([rx,ry,rw,rh]) => {
+      for (let y = ry; y < ry + rh; y++) for (let x = rx; x < rx + rw; x++) setPx(x, y, runeCol);
+    });
+    const activeTickY = 18 + ((frame * 2) % 44);
+    for (let y = 18; y <= 60; y += 4) {
+      const c = Math.abs(y - activeTickY) < 4 ? (light ? 2 : 5) : 6;
+      setPx(52, y, c); setPx(82, y, c);
+    }
+    dpCtx.putImageData(img, 0, 0);
+  };
+
+  // Bespoke 32x32 Sprites with subtle travelling optical glint
+  const drawSprites = (light, frame) => {
+    const bg = light ? '#FAF5EA' : '#05070B';
+    const cu = light ? '#9A4617' : '#E38B48';
+    const hi = light ? '#864220' : '#FFF2CC';
+    const cy = light ? '#0D5F67' : '#5FD3D8';
+    const dm = light ? '#D7CBB6' : '#1D2432';
+    const dm2 = light ? '#E8DFCA' : '#14232A';
+    const glint = (frame % 48);
+    const makeSprite = (id, fn) => {
+      const cv = document.getElementById(id), ctx = cv.getContext('2d');
+      ctx.fillStyle = bg; ctx.fillRect(0, 0, 32, 32);
+      fn((x, y, c) => { ctx.fillStyle = c; ctx.fillRect(x, y, 1, 1); });
+    };
+    makeSprite('sprAgx', px => {
+      for (let i = 6; i < 26; i++) { px(i,6,cu); px(i,25,cu); px(6,i,cu); px(25,i,cu); }
+      for (let i = 8; i < 24; i += 3) {
+        const gPin = Math.abs(i - (glint % 32)) < 2 ? cy : hi;
+        px(i,3,gPin); px(i,4,cu); px(i,27,cu); px(i,28,gPin);
+        px(3,i,gPin); px(4,i,cu); px(27,i,cu); px(28,i,gPin);
+      }
+      for (let y = 9; y < 23; y++) for (let x = 9; x < 23; x++) px(x,y, (x===15||x===16||y===15||y===16)?dm:(((x+y)%2===0)?cy:dm2));
+      for (let y = 14; y < 18; y++) for (let x = 14; x < 18; x++) px(x,y,hi);
+    });
+    makeSprite('sprDune', px => {
+      for (let y = 2; y < 30; y++) for (let x = 2; x < 30; x++) {
+        const z = chladni((x-15.5)/13.5, (y-15.5)/13.5, curM, curN);
+        if (Math.abs(z) < 0.18) px(x, y, Math.abs(z) < 0.07 ? hi : cu);
+        else if (x===2||x===29||y===2||y===29) px(x, y, dm);
+      }
+      px(2,2,cy); px(29,2,cy); px(2,29,cy); px(29,29,cy);
+    });
+    makeSprite('sprRune', px => {
+      for (let i = 3; i <= 8; i++) {
+        px(i,3,cy); px(3,i,cy); px(31-i,3,cy); px(28,i,cy);
+        px(i,28,cy); px(3,31-i,cy); px(31-i,28,cy); px(28,31-i,cy);
+      }
+      const r = (x0,y0,w,h,c) => { for(let y=y0;y<y0+h;y++) for(let x=x0;x<x0+w;x++) px(x,y, (Math.abs((x+y)-glint)<2 ? cy : c)); };
+      r(9,7,14,3,hi); r(9,10,3,5,cu); r(9,15,14,3,hi); r(20,18,3,5,cu); r(9,22,14,3,hi);
+    });
+  };
+
+function plateMode(){
+ const vk=state.online?state.status?.vulkan:null
+ // Reference machines and the Evolve simulation never drive the live plate.
+ const roof=state.online?state.evolveData?.best_roof_pct:null
+ const agx=vk?.coopmat_live&&/asahi|honeykrisp|apple|agx|0x6f/i.test(vk.driver+' '+vk.device)
+ if(agx||roof>=99.9)return [3,7]
+ if(roof>=99||(state.runnerBusy&&state.runnerTrace&&!state.runnerOutput))return [4,5]
+ if(state.runnerBusy||(state.cmBusy&&state.cmMode==='agent')||(state.runnerOnline&&state.runnerModel))return [3,5]
+ return [2,3]
+}
+function updatePlateMode(){
+ const [m,n]=plateMode()
+ if(m===curM&&n===curN)return false
+ curM=m;curN=n;elapsed=0
+ if(motion.matches||paused)settlePlate()
+ return true
+}
+function renderArt(){
+ const mini=$('#chatPlate')
+ if(mini){
+  const light=isLightTheme()
+  mini.getContext('2d').drawImage(renderPhysicalChladni('chat',mini.width,light,light?[132,56,18]:[192,128,48],N_SAND),0,0)
+ }
+ const hero=$('#heroCanvas'), pixel=$('#dunePixel')
+ if(hero)drawHero(hero,elapsed)
+ if(pixel){
+  const tick=Math.floor(elapsed*9)
+  drawPixelScene(pixel,tick)
+  drawSprites(isLightTheme(),tick)
+ }
+}
+function settlePlate(){
+ for(let i=0;i<48;i++)stepChladniSand(curM,curN,.04)
+}
+let wakePlate=()=>{}
+function mountArt(){
+ const canvas=$('#heroCanvas')||$('#chatPlate')
+ if(!canvas){renderArt();return ()=>{}}
+ let frame=0, last=performance.now()
+ const tick=now=>{
+  const dt=Math.max(0,(now-last)/1000)
+  last=now
+  elapsed=Math.min(6,elapsed+dt)
+  stepChladniSand(curM,curN,Math.min(.05,dt))
+  renderArt()
+  frame=0
+  if(elapsed<6)frame=requestAnimationFrame(tick)
+  else $('#btnPause').textContent='Resume'
+ }
+ wakePlate=()=>{
+  canvas.setAttribute('aria-label','Chladni sand plate, mode '+curM+','+curN)
+  if(motion.matches||paused||elapsed>=6){renderArt();return}
+  if(!frame){
+   last=performance.now()
+   $('#btnPause').textContent='Pause'
+   frame=requestAnimationFrame(tick)
   }
-  line(square(1.044,0),'#f3ad64',.7,'#70411d')
-  line(square(1.028,0),'#603217',1,'#110e0d')
-  const topG=c.createLinearGradient(X-A,Y+B,X+A,Y-B)
-  ;['#70421c','#26190f','#161517','#0b0b0c','#372017','#b26a34'].forEach((v,i)=>topG.addColorStop(i/5,v))
-  line(square(.984,0),'#ffbf75',.8,topG)
-  line(square(.957,0),'#b2734299',.55)
-  for(let i=-42;i<43;i++){
-   const u=i/45
-   for(const s of [-1,1]){
-    line([proj(u,s*.992),proj(u,s*1.023)],'#e9ad67',1.1)
-    line([proj(s*.992,u),proj(s*1.023,u)],'#e9ad67',1.1)
-   }
-   line([proj(-.95,u),proj(.95,u)],'#ffd49b12',.4)
-   line([proj(u,-.95),proj(u,.95)],'#ffd49b12',.4)
-  }
-  c.globalCompositeOperation='screen'
-  light(X+.84*A,Y-.35*B,A*.65,['#fe963279','#dc702034','#e0601200'])
-  c.globalCompositeOperation='source-over'
-  const mask=c.createLinearGradient(0,0,W,0)
-  mask.addColorStop(0,'#0e0f10');mask.addColorStop(.28,'#0e0f10f7');mask.addColorStop(.52,'#0e0f1000');mask.addColorStop(1,'#0e0f1020')
-  c.fillStyle=mask;c.fillRect(0,0,W,H)
  }
- function seedField(){
-  seed=1299
-  grains=Array.from({length:Math.min(18000,Math.floor(A*92))},()=>({x:rnd()*1.88-.94,y:rnd()*1.88-.94,s:rnd(),t:rnd(),p:rnd()*pi*2}))
- }
- function step(rate,shake){
-  const [m,n,sign]=modes[mode],a=m*pi/2,b=n*pi/2
-  for(const g of grains){
-   const x=g.x+1,y=g.y+1,cx=cos(a*x),cy=cos(a*y),dx=cos(b*x),dy=cos(b*y)
-   const f=cx*dy+sign*dx*cy
-   const fx=-a*sin(a*x)*dy-sign*b*sin(b*x)*cy,fy=-b*cx*sin(b*y)-sign*a*dx*sin(a*y)
-   const k=-rate*f/(fx*fx+fy*fy+.08),jitter=shake*(.2+g.s)
-   g.x=limit(g.x+limit(k*fx,-.09,.09)+(rnd()-.5)*jitter,-.943,.943)
-   g.y=limit(g.y+limit(k*fy,-.09,.09)+(rnd()-.5)*jitter,-.943,.943)
-  }
- }
- function expose(t=0){
-  ctx.drawImage(base,0,0,W,H)
-  const inks=['#b86c3270','#ff963b80','#ffb65dba','#ffdb8ebe','#fff4d4ed']
-  ctx.globalCompositeOperation='lighter'
-  for(const g of grains){
-   const spread=.002+Math.pow(g.s,4)*.18
-   const u=g.x+spread*cos(g.p),v=g.y+spread*sin(g.p)
-   if(Math.max(Math.abs(u),Math.abs(v))>.95)continue
-   const z=(.45-g.s)*3-t*(3+g.t*18)*(.5+.5*cos(g.p+t*10))
-   const [x,y]=proj(u,v,z),r=(.3+.92*g.t*g.t)*Math.min(A/145,1.15)
-   ctx.fillStyle=inks[Math.floor(4.95*g.t*(1-.55*g.s))]
-   ctx.fillRect(x,y,r,.86*r)
-  }
-  ctx.globalCompositeOperation='source-over'
- }
- function fit(){
-  const w=canvas.clientWidth,h=canvas.clientHeight
-  if(!w||!h||(w===W&&h===H))return
-  W=w;H=h;X=W*.71;Y=H*.46;A=Math.min(H*.82,W*.245);B=A*.52
-  canvas.width=base.width=W*scale;canvas.height=base.height=H*scale
-  for(const q of [ctx,c])q.setTransform(scale,0,0,scale,0,0)
-  substrate();seedField();for(let i=0;i<11;i++)step(.46,.012);expose()
- }
- function tick(now){
-  const age=Math.max(0,Math.min(1,(now-start)/950)),t=(1-age)**2
-  step(.3,.007+.12*t);expose(t)
-  if(age<1)frame=requestAnimationFrame(tick)
- }
- function play(cycle){
-  cancelAnimationFrame(frame)
-  if(cycle){mode=(mode+1)%modes.length;state.waveMode=mode}
-  if(motion.matches){seedField();for(let i=0;i<11;i++)step(.46,.012);expose();return}
-  start=performance.now();frame=requestAnimationFrame(tick)
- }
- function disturb(e){
-  const r=canvas.getBoundingClientRect(),x=(e.clientX-r.left-X)/A,y=(e.clientY-r.top-Y)/B
-  for(const g of grains){
-   const dx=g.x-(x*.59+y*.41)/.5162,dy=g.y-(-x*.41+y*.59)/.5162
-   const k=.6*Math.exp(-12*(dx*dx+dy*dy))
-   g.x+=dx*k;g.y+=dy*k
-  }
-  play(false)
- }
- host.onpointerdown=e=>{drag=e.clientX}
- host.onpointermove=e=>{if(e.buttons&&drag!=null&&Math.abs(e.clientX-drag)>4&&!motion.matches)disturb(e)}
- host.onclick=e=>{if(e.detail===0||drag==null||Math.abs(e.clientX-drag)<5)play(true);drag=null}
- fit()
- const obs=new ResizeObserver(fit);obs.observe(canvas)
- return ()=>{obs.disconnect();cancelAnimationFrame(frame)}
+ if(!motion.matches&&!paused&&elapsed<6)renderArt()
+ wakePlate()
+ return ()=>{cancelAnimationFrame(frame);wakePlate=()=>{}}
+}
+function pixelArt(){
+ return `<div class="art" aria-hidden="true">
+  <canvas id="dunePixel" width="180" height="76"></canvas>
+  <div class="sprites">${[['sprAgx','AGX 0x6F'],['sprDune','CHLADNI'],['sprRune','SR RUNE']].map(([id,name])=>`<span><canvas id="${id}" width="32" height="32"></canvas>${name}</span>`).join('')}</div>
+ </div>`
 }
 
 function evolveClimbCanvas(canvas){
@@ -532,9 +976,10 @@ function evolveClimbCanvas(canvas){
  canvas.width=Math.round(W*dpr);canvas.height=Math.round(H*dpr)
  ctx.setTransform(dpr,0,0,dpr,0,0)
  ctx.clearRect(0,0,W,H)
- const ev=state.evolveData
- const liveHist=(ev&&Array.isArray(ev.climb_history)&&ev.climb_history.length)?ev.climb_history:null
- const hist=liveHist?liveHist.concat([state.candidate]):[98.1,98.5,98.85,99.05,99.3,99.55,99.7,state.candidate]
+ const hist=roofHistory()
+ const css=getComputedStyle(canvas)
+ ctx.fillStyle=css.getPropertyValue('--well-bg')
+ ctx.fillRect(0,0,W,H)
  const cellW=8,cellH=13,cols=Math.floor(W/cellW),rows=Math.floor(H/cellH)
  const ox=Math.floor((W-cols*cellW)/2),oy=Math.floor((H-rows*cellH)/2)
  const sx=cols*2,sy=rows*4
@@ -547,9 +992,9 @@ function evolveClimbCanvas(canvas){
   const yCurve=yOf(v)
   for(let y=0;y<sy;y++){
    const cx=ox+(x>>1)*cellW+((x&1)?5.2:2.2),cy=oy+(y>>2)*cellH+(y&3)*3.0+1.8
-   if(y===yGoal&&(x&1)===0){ctx.fillStyle='rgba(245,180,110,0.88)';ctx.beginPath();ctx.arc(cx,cy,1.15,0,6.283);ctx.fill();continue}
-   if(y===yFloor&&(x%4)<2){ctx.fillStyle='rgba(154,142,128,0.55)';ctx.beginPath();ctx.arc(cx,cy,0.95,0,6.283);ctx.fill();continue}
-   if(Math.abs(y-yCurve)<0.85){ctx.fillStyle=v>=99.0?'#ffbe78':'#d97c38';ctx.beginPath();ctx.arc(cx,cy,1.3,0,6.283);ctx.fill()}
+   if(y===yGoal&&(x&1)===0){ctx.fillStyle=css.getPropertyValue('--euv-cyan');ctx.beginPath();ctx.arc(cx,cy,1.15,0,6.283);ctx.fill();continue}
+   if(y===yFloor&&(x%4)<2){ctx.fillStyle=css.getPropertyValue('--ink-muted');ctx.beginPath();ctx.arc(cx,cy,0.95,0,6.283);ctx.fill();continue}
+   if(Math.abs(y-yCurve)<0.85){ctx.fillStyle=css.getPropertyValue('--copper');ctx.beginPath();ctx.arc(cx,cy,1.3,0,6.283);ctx.fill()}
    else if(y>yCurve&&((x+y)&1)===0){ctx.fillStyle='rgba(217,124,56,0.22)';ctx.beginPath();ctx.arc(cx,cy,0.9,0,6.283);ctx.fill()}
   }
  }
@@ -559,27 +1004,32 @@ function evolveClimbCanvas(canvas){
 function scalesHtml(p){
  const mark=Math.max(0,Math.min(100,Math.round((p-98)*50)))
  return `<div class="scales" role="img" aria-label="Memory roof ${p.toFixed(1)}%. Full range 0 to 100%. Vernier 98 to 100%. Floor 99.0%. Goal 99.9%.">
-  <div class="full"><div class="scalehead">Full scale <span>0–100%</span></div>
-  <div class="track"><i style="width:${limit(p,0,100)}%"></i></div><div class="nums"><span>0</span><span>50</span><span>100</span></div></div>
-  <div class="zoom"><div class="scalehead">Vernier <span>98–100% · 50×</span></div>
+  <div class="full"><div class="scalehead">Full scale <span>0\u2013100%</span></div>
+  <div class="track"><i style="width:${limit(p,0,100)}%"></i></div><div class="nums"><span>0%</span><span>50%</span><span>100%</span></div></div>
+  <div class="zoom"><div class="scalehead">Vernier <span>98\u2013100% \xb7 50\xd7</span></div>
   <div class="ruler">${Array.from({length:81},(_,i)=>`<i class="${i%20===0?'major':i%4===0?'mid':''} ${i===76?'goal':''}"></i>`).join('')}<b style="--mark:${mark}%"><strong>${p.toFixed(1)}</strong></b></div>
-  <div class="nums"><span>98</span><span>floor 99.0</span><span>goal 99.9</span></div></div></div>`
+  <div class="nums"><span>start 98%</span><span>floor 99.0</span><span>goal 99.9</span></div></div></div>`
 }
 
+function pauseButton(){
+ return `<button data-focus-id="action-pause" id="btnPause" data-action="pause" ${motion.matches?'disabled':''}>${motion.matches?'Static':paused||elapsed>=6?'Resume':'Pause'}</button>`
+}
 function displayHtml(){
  const h=curHost(),r=curRec(),pct=r.roof_pct
  const mainVal=pct!=null?pct.toFixed(1):(r.bw_gbs!=null?r.bw_gbs.toFixed(1):'n/a')
  const unit=pct!=null?'%':(r.bw_gbs!=null?'GB/s':'')
  const rateLine=pct!=null
-  ?(r.bw_gbs!=null?`${r.bw_gbs.toFixed(1)} GB/s · ${esc(h.device)}`:`${esc(h.device)} · roof receipt`)
-  :(r.slc?'Effective · *SLC':esc(h.device))
+  ?(r.bw_gbs!=null?`${r.bw_gbs.toFixed(1)} GB/s \xb7 ${esc(h.device)}`:`${esc(h.device)} \xb7 roof receipt`)
+  :(r.slc?'Effective \xb7 *SLC':esc(h.device))
  const refRight=h.roof?`DRAM ref ${h.roof} GB/s`:(h.summary||'Roof pending')
  return `<section class="display">
-  <div class="field"><button class="die" data-plate aria-label="Cycle Chladni standing wave" title="Click to cycle Chladni wave mode; drag to disturb"><canvas data-silicon></canvas><span>${icon('wave',16)}</span></button>
-  <div class="reading"><div class="over"><i></i>${pct!=null?'Memory roof':'Bandwidth'}</div>
-  <div class="big${pct!=null?'':' bandwidth'}">${esc(mainVal)}<span>${esc(unit)}</span></div>
-  <div class="under"><span>${esc(h.short)}</span><em>·</em><span>${esc(r.kernel)}</span></div>
-  <div class="rate">${rateLine}</div></div></div>
+  <canvas data-silicon id="heroCanvas" width="700" height="236" aria-label="Chladni sand plate, mode ${curM},${curN}"></canvas>
+  <div class="plateControls" role="group" aria-label="Chladni resonance">
+   ${pauseButton()}
+  </div>
+  <div class="strip"><div><small>${h.is_local?'Local':'Reference'} / ${esc(h.short)}</small>${esc(r.kernel)} &middot; <b>${esc(mainVal)}${unit}</b></div>
+   <div><small>Bandwidth</small>${rateLine}</div>
+   <div><button data-focus-id="action-chat" class="chatLink" data-action="chat">Local chat ${icon('go')}</button></div></div>
   ${pct!=null?scalesHtml(pct):`<div class="reference"><span>${esc(h.name)}</span><span>${esc(refRight)}</span></div>`}</section>`
 }
 
@@ -609,14 +1059,14 @@ function liveHostStrip(){
   <span class="metaItem">GPU <b>${esc(vk.device||'unknown')}</b></span>
   <span class="metaItem">CoopMat <b>${esc(vk.coopmat_status||'OFF')}</b></span>
   <span class="metaItem">Memory <b>${(mem.available_gib||0).toFixed(1)} / ${(mem.total_gib||0).toFixed(1)} GiB avail</b></span>
-  <span class="metaItem">Power <b>${esc(pwr)} · ${esc(watts)}</b></span>
+  <span class="metaItem">Power <b>${esc(pwr)} \xb7 ${esc(watts)}</b></span>
   <span class="metaItem">Services <b>${runUnits}/${units.length} running</b></span>
  </div>`
 }
 
 function pickHtml(kind,choices,idx,label){
  if(choices.length<=1)return `<div class="fixedKernel">${icon('cpu',16)} ${esc(choices[0]||'live')}</div>`
- return `<label class="pick" style="--angle:${-40+idx*42}deg"><i class="knob"></i><span>${esc(choices[idx])}</span>${icon('down',14)}<select aria-label="${esc(label)}" data-select="${esc(kind)}">${choices.map((v,i)=>`<option value="${i}" ${idx===i?'selected':''}>${esc(v)}</option>`).join('')}</select></label>`
+ return `<label class="pick"><select data-focus-id="select-${esc(kind)}" aria-label="${esc(label)}" data-select="${esc(kind)}">${choices.map((v,i)=>`<option value="${i}" ${idx===i?'selected':''}>${esc(v)}</option>`).join('')}</select></label>`
 }
 
 function overviewView(){
@@ -632,20 +1082,21 @@ function overviewView(){
   <div class="document">
    <article><div class="prose"><div class="caption">${icon('cpu',15)} ${state.reportIdx>1?'Reference':'Kernel'} analysis</div>
    <div aria-live="polite"><h1>${esc(curNote[0])}</h1><p>${esc(curNote[1])}</p></div></div>${marginsHtml()}</article>
-   <div class="questions">${['Summary','Roof','*SLC vs DRAM','Diagnostics'].map((s,i)=>`<button aria-pressed="${state.reportIdx===i}" data-report="${i}">${s}</button>`).join('')}</div>
+   <div class="questions">${['Summary','Roof','*SLC vs DRAM','Diagnostics'].map((s,i)=>`<button data-focus-id="report-${i}" aria-pressed="${state.reportIdx===i}" data-report="${i}">${s}</button>`).join('')}</div>
    ${liveHostStrip()}
+   ${pixelArt()}
   </div>
   <div class="dock">
    ${pickHtml('host',fleetMachines().map(d=>d.name),state.activeHost,'Machine')}
    ${pickHtml('kernel',(h.records||[]).map(x=>x.kernel),state.activeKernel,'Kernel')}
    <div class="push"></div>
-   <button class="ghostBtn" data-copy="sandrune doctor">${icon('copy',14)}<span>Copy doctor</span></button>
-   <button class="cta" data-ws="fleet">Fleet ${icon('go',15)}</button>
+   <button data-focus-id="copy-doctor" class="ghostBtn" data-copy="sandrune doctor">${icon('copy',14)}<span>Copy doctor</span></button>
+   <button data-focus-id="fleet-shortcut" class="cta" data-ws="fleet">Fleet ${icon('go',15)}</button>
   </div>`
 }
 
 function recCtl(label,key,opts){
- return `<label class="recCtl">${esc(label)}<select class="recSel" data-rec="${key}" aria-label="${esc(label)}">${opts.map(o=>`<option value="${esc(o[0])}" ${String(o[0])===String(state[key])?'selected':''}>${esc(o[1])}</option>`).join('')}</select></label>`
+ return `<label class="recCtl">${esc(label)}<select data-focus-id="rec-${key}" class="recSel" data-rec="${key}" aria-label="${esc(label)}">${opts.map(o=>`<option value="${esc(o[0])}" ${String(o[0])===String(state[key])?'selected':''}>${esc(o[1])}</option>`).join('')}</select></label>`
 }
 function shq(s){
  s=String(s==null?'':s)
@@ -672,7 +1123,7 @@ function pickCard(r,label,cls,launch,note){
   </div>
   ${r.summary?`<p>${esc(r.summary)}</p>`:''}
   ${note?`<p class="target" style="margin-top:6px">${esc(note)}</p>`:''}
-  ${launch?`<div class="cmdRow"><code>${esc(launch)}</code><button class="copyBtn" data-copy="${esc(launch)}">${icon('copy',13)}<span>Copy launch</span></button></div>`:''}
+  ${launch?`<div class="cmdRow"><code>${esc(launch)}</code><button data-focus-id="copy-best" class="copyBtn" data-copy="${esc(launch)}">${icon('copy',13)}<span>Copy launch</span></button></div>`:''}
  </div>`
 }
 function localBestCard(lb){
@@ -680,7 +1131,7 @@ function localBestCard(lb){
  return `<div class="recCard">
   <div class="recHead"><span class="badge ok">ALREADY ON DISK</span><b>${esc(lb.name)}</b><span class="badge">${esc(lb.quant||'?')}</span>${lb.meets_speed_floor?'<span class="badge ok">MEETS FLOOR</span>':'<span class="badge warn">BELOW FLOOR</span>'}</div>
   <div class="recStats"><span>est <b>${Number(lb.est_tg_tps||0).toFixed(1)} t/s</b></span><span><b>${Number(lb.size_gib||0).toFixed(2)} GiB</b> weights</span><span>KV <b>${esc(lb.kv_type||'?')}</b></span>${lb.is_moe?'<span>MoE</span>':''}</div>
-  <div class="cmdRow"><code>${esc(cmd)}</code><button class="copyBtn" data-copy="${esc(cmd)}">${icon('copy',13)}<span>Copy launch</span></button></div>
+  <div class="cmdRow"><code>${esc(cmd)}</code><button data-focus-id="copy-local" class="copyBtn" data-copy="${esc(cmd)}">${icon('copy',13)}<span>Copy launch</span></button></div>
  </div>`
 }
 function recommendPanel(){
@@ -689,7 +1140,7 @@ function recommendPanel(){
   ${recCtl('Context','recCtx',REC_CTXS)}
   ${recCtl('Min speed','recMinTps',REC_TPS)}
   ${recCtl('KV cache','recKv',REC_KVS)}
-  <button class="ghostBtn" data-action="recommend-refresh" ${state.recLoading?'disabled':''}>${icon('refresh',14)}<span>${state.recLoading?'Loading...':'Refresh'}</span></button>
+  <button data-focus-id="action-recommend-refresh" class="ghostBtn" data-action="recommend-refresh" ${state.recLoading?'disabled':''}>${icon('refresh',14)}<span>${state.recLoading?'Loading...':'Refresh'}</span></button>
  </div>`
  const d=state.recData
  let body=''
@@ -726,7 +1177,7 @@ async function loadRecommend(force){
  state.recAbort=ctl
  state.recLoading=true
  state.recError=''
- paint('[data-action="recommend-refresh"]')
+ paint()
  const qs=new URLSearchParams({task:state.recTask,ctx:String(state.recCtx),min_tps:String(state.recMinTps),kv:state.recKv,top:'3'})
  try{
   const data=await fetchJson('/api/recommend?'+qs.toString(),ctl?{signal:ctl.signal}:undefined)
@@ -741,7 +1192,7 @@ async function loadRecommend(force){
  }finally{
   if(seq===state.recSeq){
    state.recLoading=false
-   paint('[data-action="recommend-refresh"]')
+   paint()
   }
  }
 }
@@ -755,23 +1206,24 @@ function modelsView(){
  const sel=list.length?list[Math.min(state.activeModel,list.length-1)]:null
  const dirs=(md&&md.model_dirs&&md.model_dirs.length)?md.model_dirs.join(', '):'~/models'
  return `<div class="sheet">
+  ${!list.length?pixelArt():''}
   ${recommendPanel()}
-  <div class="caption" style="margin-top:18px">${icon('models',15)} Models · Local Inventory (${list.length})</div>
+  <div class="caption" style="margin-top:18px">${icon('models',15)} Models \xb7 Local Inventory (${list.length})</div>
   <h1>Memory budget</h1>
   <div class="budget">
    <strong>${avail.toFixed(1)} GiB available</strong> of ${tot.toFixed(1)} GiB (safe budget ~${(mem.safe_budget_gib||0).toFixed(1)} GiB)
    <div class="track"><i style="width:${usedPct.toFixed(1)}%"></i></div>
-   <div class="nums"><span>0</span><span>${(tot/2).toFixed(1)}</span><span>${tot.toFixed(1)} GiB</span></div>
+   <div class="nums"><span>0%</span><span>${(tot/2).toFixed(1)}</span><span>${tot.toFixed(1)} GiB</span></div>
   </div>
   ${list.length?`<div class="list">${list.map((m,i)=>{
    const cls=m.tag==='FITS_CLEAN'?'ok':(m.tag==='OOM_RISK'?'err':'warn')
-   return `<button data-model="${i}" class="record" aria-pressed="${i===state.activeModel}">
+   return `<button data-focus-id="model-${i}" data-model="${i}" class="record" aria-pressed="${i===state.activeModel}">
     <span><b>${esc(m.display_name)}</b><small>${esc(m.path_display)} ${esc(m.shards_note||'')}</small></span>
     <span class="measurement"><b>${m.size_gib.toFixed(2)} GiB</b><span class="badge ${cls}">${esc(m.tag)}</span></span>
     ${icon(i===state.activeModel?'check':'right',16)}</button>`
   }).join('')}</div>`:`<div class="emptyBox"><b>No local models found</b>Scanned: <code>${esc(dirs)}</code>. Set <code>SANDRUNE_MODELS_DIR</code> or place <code>.gguf</code> / <code>.kloop</code> / <code>.keng</code> files in <code>~/models</code>.</div>`}
-  ${sel?`<div class="cmdRow"><code>${esc(sel.advise_cmd)}</code><button class="copyBtn" data-copy="${esc(sel.advise_cmd)}">${icon('copy',13)}<span>Copy advise</span></button></div>
-  <div class="cmdRow"><code>${esc(sel.serve_cmd)}</code><button class="copyBtn" data-copy="${esc(sel.serve_cmd)}">${icon('copy',13)}<span>Copy serve</span></button></div>`:''}
+  ${sel?`<div class="cmdRow"><code>${esc(sel.advise_cmd)}</code><button data-focus-id="copy-advise" class="copyBtn" data-copy="${esc(sel.advise_cmd)}">${icon('copy',13)}<span>Copy advise</span></button></div>
+  <div class="cmdRow"><code>${esc(sel.serve_cmd)}</code><button data-focus-id="copy-serve" class="copyBtn" data-copy="${esc(sel.serve_cmd)}">${icon('copy',13)}<span>Copy serve</span></button></div>`:''}
  </div>`
 }
 
@@ -784,14 +1236,14 @@ function fleetView(){
  })
  const slcNote=(state.fleetData&&state.fleetData.slc_note)||'*SLC marks effective rates assisted by the system-level cache.'
  return `<div class="sheet">
-  <div class="caption">${icon('fleet',15)} Fleet · ${all.length} machines</div>
+  <div class="caption">${icon('fleet',15)} Fleet \xb7 ${all.length} machines</div>
   <h1>Memory bandwidth</h1>
   <div class="filters">
-   <button data-ff="all" aria-pressed="${state.fleetFilter==='all'}">All (${all.length})</button>
-   <button data-ff="f16" aria-pressed="${state.fleetFilter==='f16'}">f16 runs</button>
-   <button data-ff="roof" aria-pressed="${state.fleetFilter==='roof'}">Roof % measured</button>
+   <button data-focus-id="ff-all" data-ff="all" aria-pressed="${state.fleetFilter==='all'}">All (${all.length})</button>
+   <button data-focus-id="ff-f16" data-ff="f16" aria-pressed="${state.fleetFilter==='f16'}">f16 runs</button>
+   <button data-focus-id="ff-roof" data-ff="roof" aria-pressed="${state.fleetFilter==='roof'}">Roof % measured</button>
   </div>
-  <div class="list">${items.map(([i,m])=>`<button data-host="${i}" class="record" aria-pressed="${state.activeHost===i}">
+  <div class="list">${items.map(([i,m])=>`<button data-focus-id="host-${i}" data-host="${i}" class="record" aria-pressed="${state.activeHost===i}">
    <span><b>${esc(m.name)}</b><small>${esc(m.summary||m.device)}</small></span>
    <span>${(m.records||[]).map(r=>`<span class="measurement">${esc(r.kernel)} <b>${esc(fmtRecVal(r))}</b></span>`).join('')}</span>
    ${icon('right',15)}</button>`).join('')}</div>
@@ -799,12 +1251,16 @@ function fleetView(){
  </div>`
 }
 
+function roofHistory(){
+ const hist=state.evolveData?.climb_history
+ return [...(hist?.length?hist:[98.1,98.5,98.85,99.05,99.3,99.55,99.7]),state.candidate]
+}
 function evolveView(){
  const ev=state.evolveData
  const hasRuns=Boolean(ev&&ev.has_runs)
  const verdict=state.candidate<99.0?'Below floor':(state.candidate>=99.9?'Goal reached':'Above floor')
  return `<div class="sheet">
-  <div class="caption">${icon('evolve',15)} Evolve · ${hasRuns?'Live Receipts + Vernier':'Simulation (No Live Receipts)'}</div>
+  <div class="caption">${icon('evolve',15)} Evolve \xb7 ${hasRuns?'Live Receipts + Vernier':'Simulation (No Live Receipts)'}</div>
   <h1>${hasRuns?'Evolution telemetry':'No evolution receipts yet'}</h1>
   ${hasRuns?`<div class="grid2">
    <div class="statCard"><small>Receipts</small><b>${ev.receipt_count}</b></div>
@@ -812,13 +1268,18 @@ function evolveView(){
    <div class="statCard"><small>Parity tests</small><b>${ev.tests_passed} pass / ${ev.tests_failed} fail</b></div>
    <div class="statCard"><small>Best ABBA win</small><b>${ev.best_speedup_pct!=null?'+'+ev.best_speedup_pct.toFixed(1)+'%':'n/a'}</b></div>
   </div>`:`<div class="emptyBox"><b>No live receipts found in ~/.cache/sandrune/ or tools/sandrune/evolve/receipts/</b>Run <code>python3 -m tools.sandrune.evolve</code> to populate live generation receipts.</div>`}
-  <canvas class="evolveCanvas" data-evolve-wave></canvas>
+  ${pixelArt()}
+  <canvas aria-label="Roof history, table follows" class="evolveCanvas" data-evolve-wave></canvas>
+  <details data-history><summary data-focus-id="history">Roof history (${ev?.climb_history?.length?'measured':'simulation'})</summary>
+   <table><thead><tr><th>Step</th><th>Roof (%)</th></tr></thead><tbody>
+   ${roofHistory().map((v,i,a)=>`<tr><th scope="row">${i===a.length-1?'Candidate (simulated)':i+1}</th><td ${i===a.length-1?'class="proposed"':''}>${v.toFixed(1)}%</td></tr>`).join('')}
+   </tbody></table></details>
   <div class="display">
    <div class="sim"><span>Candidate (simulation)</span><b class="proposed">${state.candidate.toFixed(1)}%</b><span class="verdict">${verdict}</span></div>
    <div class="meter">${scalesHtml(state.candidate)}</div>
   </div>
-  <label class="adjust">Candidate roof (%) — simulation control (measured receipts remain unchanged)
-   <input type="range" min="98" max="100" step="0.1" value="${state.candidate}" aria-label="Simulated candidate roof">
+  <label class="adjust">Candidate roof (%) \u2014 simulation control (measured receipts remain unchanged)
+   <input data-focus-id="candidate" data-candidate type="range" min="98" max="100" step="0.1" value="${state.candidate}" aria-label="Simulated candidate roof">
    <span class="nums"><span>98.0</span><span>floor 99.0</span><span>goal 99.9</span></span>
   </label>
   ${hasRuns&&ev.entries&&ev.entries.length?`<div class="list">${ev.entries.slice(0,8).map(e=>`<div class="record" style="cursor:default">
@@ -835,20 +1296,20 @@ function cmHead(){
  const needsServer=state.cmMode!=='exec'
  return `<div class="runnerHead">
    <span class="pill ${state.runnerOnline?'':'offline'}"><i></i>${state.runnerOnline?'llama-server reachable':'llama-server offline'}</span>
-   <label class="recCtl" style="text-transform:none;letter-spacing:0">endpoint <input class="fieldInp" data-runner="url" value="${esc(state.runnerUrl)}" placeholder="http://127.0.0.1:8080" aria-label="Local llama-server endpoint" style="min-height:34px;width:auto;min-width:200px;max-width:100%"></label>
-   <button class="ghostBtn" data-action="probe-runner">${icon('refresh',14)}<span>Check endpoint</span></button>
+   <label class="recCtl" style="text-transform:none;letter-spacing:0">endpoint <input data-focus-id="runner-url" class="fieldInp" data-runner="url" value="${esc(state.runnerUrl)}" placeholder="http://127.0.0.1:8080" aria-label="Local llama-server endpoint" style="min-height:44px;width:auto;min-width:160px;max-width:100%"></label>
+   <button data-focus-id="action-probe-runner" class="ghostBtn" data-action="probe-runner">${icon('refresh',14)}<span>Check endpoint</span></button>
   </div>
-  ${needsServer&&!state.runnerOnline?`<div class="emptyBox"><b>No local llama-server detected at ${esc(state.runnerUrl)}</b>Start a local model server in your terminal, then click <strong>Check endpoint</strong>:<div class="cmdRow"><code>${esc(serveCmd)}</code><button class="copyBtn" data-copy="${esc(serveCmd)}">${icon('copy',13)}<span>Copy serve</span></button></div></div>`:''}`
+  ${needsServer&&!state.runnerOnline?`<div class="emptyBox"><b>No local llama-server detected at ${esc(state.runnerUrl)}</b>Start a local model server in your terminal, then click <strong>Check endpoint</strong>:<div class="cmdRow"><code>${esc(serveCmd)}</code><button data-focus-id="copy-endpoint" class="copyBtn" data-copy="${esc(serveCmd)}">${icon('copy',13)}<span>Copy serve</span></button></div></div>`:''}`
 }
 function sdkDrawer(){
  const m=state.sdk
  const caps=m&&Array.isArray(m.capabilities)?m.capabilities.length:0
  const label=m?('v'+esc(m.version||'?')+' | '+caps+' capabilities'):(state.sdkError?'unavailable':'loading')
  const spec=m&&typeof m.sdk_spec==='string'?m.sdk_spec:(state.sdkError||'Loading SDK manifest from /api/code/sdk ...')
- return `<details class="sdkDrawer" data-sdk-drawer${state.sdkOpen?' open':''}><summary>${icon('runner',14)}<span>sr SDK quick reference (typed)</span><span class="badge">${label}</span></summary><pre>${esc(spec)}</pre></details>`
+ return `<details class="sdkDrawer" data-sdk-drawer${state.sdkOpen?' open':''}><summary data-focus-id="sdk">${icon('runner',14)}<span>sr SDK quick reference (typed)</span><span class="badge">${label}</span></summary><pre>${esc(spec)}</pre></details>`
 }
 function timeoutCtl(){
- return `<label>timeout <select class="recSel" data-cm="timeout" aria-label="Execution timeout">${CM_TIMEOUTS.map(t=>`<option value="${t}" ${state.cmTimeout===t?'selected':''}>${t} s</option>`).join('')}</select></label>`
+ return `<label>timeout <select data-focus-id="cm-timeout" class="recSel" data-cm="timeout" aria-label="Execution timeout">${CM_TIMEOUTS.map(t=>`<option value="${t}" ${state.cmTimeout===t?'selected':''}>${t} s</option>`).join('')}</select></label>`
 }
 function codeReceiptHtml(r,compact){
  if(!r)return '<pre class="outPre">(No execution yet)</pre>'
@@ -867,18 +1328,18 @@ function codeReceiptHtml(r,compact){
 }
 function execPane(){
  const recipes=(state.sdk&&Array.isArray(state.sdk.recipes))?state.sdk.recipes:[]
- const chips=recipes.map((r,i)=>`<button class="chip" data-recipe="${i}" title="${esc(r.description||'')}">${esc(r.title||r.id||('Recipe '+(i+1)))}</button>`).join('')
+ const chips=recipes.map((r,i)=>`<button data-focus-id="recipe-${i}" class="chip" data-recipe="${i}" title="${esc(r.description||'')}">${esc(r.title||r.id||('Recipe '+(i+1)))}</button>`).join('')
  return `${sdkDrawer()}
   <div class="caption" style="margin-top:12px">Starter recipes (read-only sr.* calls; a chip fills the editor, Run executes)</div>
   <div class="chips">${chips||`<span class="caption">${esc(state.sdkError||'No recipes in the SDK manifest yet.')}</span>`}</div>
   <div class="runnerGrid">
-   <label><small>Python with the typed <code>sr</code> SDK; Tab indents, Ctrl+Enter or Cmd+Enter runs</small><textarea class="fieldInp codeEditor" data-cm="code" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Python code editor">${esc(state.cmCode)}</textarea></label>
+   <label><small>Python with the typed <code>sr</code> SDK; Tab indents, Escape then Tab leaves the editor, Ctrl+Enter or Cmd+Enter runs</small><textarea data-focus-id="cm-code" class="fieldInp codeEditor" data-cm="code" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Python code editor">${esc(state.cmCode)}</textarea></label>
    <div class="runnerHead">
     <span class="caption">${state.cmError?esc(state.cmError):'Sandboxed on this host; stdout, result and a per-call audit come back as a receipt.'}</span>
     <div class="cmTools">
      ${timeoutCtl()}
-     <button class="ghostBtn" data-action="cm-reset" ${state.cmSession?'':'disabled'}>Reset session</button>
-     <button class="cta" data-action="cm-run" ${state.cmBusy?'disabled':''}>${state.cmBusy?'Running...':'Run code'} ${icon('go',15)}</button>
+     <button data-focus-id="exec-reset" class="ghostBtn" data-action="cm-reset" ${state.cmSession?'':'disabled'}>Reset session</button>
+     <button data-focus-id="action-cm-run" class="cta" data-action="cm-run" ${state.cmBusy?'disabled':''}>${state.cmBusy?'Running...':'Run code'} ${icon('go',15)}</button>
     </div>
    </div>
    ${codeReceiptHtml(state.cmOutput,false)}
@@ -892,17 +1353,147 @@ function agentTraceHtml(out){
   ${turns.map(t=>`<div class="turn"><h3>Turn ${esc(t.turn)}</h3>${t.assistant_text?`<p>${esc(t.assistant_text)}</p>`:''}${t.code?`<code>${esc(t.code)}</code>`:''}${t.execution?codeReceiptHtml(t.execution,true):'<p class="caption">(no execution this turn)</p>'}</div>`).join('')}
   <div class="recCard best"><div class="recHead"><span class="badge ok">ANSWER</span></div><p style="white-space:pre-wrap">${esc(out.answer||'(empty answer)')}</p></div>`
 }
+let speechGeneration=0, speech=null, speechStatus=''
+function speechTools(){
+ return `<div class="cmTools" data-speech>
+  <button data-focus-id="action-mic" type="button" class="ghostBtn" data-action="mic" aria-pressed="${!!speech}" aria-label="${speech?'Stop dictation':'Start local dictation'}">${speech?'Stop':'Mic'}</button>
+  ${speech?'<button data-focus-id="action-mic-cancel" type="button" class="ghostBtn" data-action="mic-cancel">Cancel</button>':''}
+  <span role="status" class="caption">${esc(speechStatus)}</span></div>`
+}
+function refreshSpeech(){
+ const controls=$('[data-speech]')
+ if(controls)controls.outerHTML=speechTools()
+ const send=$('[data-action="send-prompt"]'), agent=$('[data-action="cm-agent"]')
+ if(send)send.disabled=!!speech||state.runnerBusy
+ if(agent)agent.disabled=!!speech||state.cmBusy
+}
+function mergeDraftAndTranscript(originalDraft,finalizedSegments,activeInterim){
+ const tail=[...finalizedSegments,activeInterim].map(x=>x.trim()).filter(Boolean).join(' ')
+ return originalDraft+(tail&&/\S$/.test(originalDraft)?' ':'')+tail
+}
+async function speechPost(action,token='',body=new Uint8Array(),signal){
+ const r=await fetch('/api/stt/'+action,{method:'POST',mode:'same-origin',redirect:'error',
+  headers:{'Content-Type':'application/octet-stream','X-Sandrune-STT':'1','X-STT-Session':token},
+  body,signal,keepalive:action==='close'})
+ if(!r.ok)throw new Error((await r.json()).error)
+ return r.json()
+}
+function speechError(error,fallback){
+ if(error.message==='local_unavailable')return 'Install vosk and set SANDRUNE_VOSK_MODEL to a local model.'
+ if(error.message==='stt_expired')return 'Dictation expired. Start again.'
+ return fallback
+}
+function closeSpeech(token){
+ if(token)speechPost('close',token).catch(()=>{})
+}
+function stopSpeech(cancel=false,status=''){
+ const current=speech
+ if(!current)return
+ speech=null
+ burstEnergy=0
+ speechStatus=status
+ current.abort.abort()
+ current.queue.length=0
+ if(current.processor){
+  current.processor.onaudioprocess=null
+  current.processor.disconnect()
+ }
+ current.stream?.getTracks().forEach(track=>track.stop())
+ current.context?.close().catch(()=>{})
+ closeSpeech(current.token)
+ if(cancel){
+  state[current.key]=current.originalDraft
+  const field=$(current.selector)
+  if(field){
+   field.value=current.originalDraft
+   field.setSelectionRange(current.start,current.end)
+  }
+ }
+ refreshSpeech()
+}
+async function pumpSpeech(current){
+ if(current.busy)return
+ current.busy=true
+ try{
+  while(speech?.sessionId===current.sessionId&&current.queue.length){
+   const result=await speechPost('chunk',current.token,current.queue.shift(),current.abort.signal)
+   if(speech?.sessionId!==current.sessionId)return
+   if(result.final)current.finalized.push(result.text)
+   const text=mergeDraftAndTranscript(current.originalDraft,current.finalized,result.final?'':result.text)
+   const field=$(current.selector)
+   if(!field){stopSpeech();return}
+   state[current.key]=field.value=text
+  }
+ }catch(error){
+  if(speech?.sessionId===current.sessionId)stopSpeech(false,speechError(error,'Cannot reach the local speech server.'))
+ }finally{current.busy=false}
+}
+async function startSpeech(){
+ if(speech)return
+ const agent=state.cmMode==='agent'
+ const selector=agent?'[data-cm="goal"]':'[data-runner="prompt"]'
+ const field=$(selector)
+ if(!field)return
+ const sessionId=++speechGeneration
+ const current=speech={sessionId,selector,key:agent?'cmGoal':'runnerPrompt',originalDraft:field.value,
+  start:field.selectionStart,end:field.selectionEnd,finalized:[],queue:[],abort:new AbortController()}
+ speechStatus='Checking local model...'
+ refreshSpeech()
+ let failure='Cannot reach the local speech server on 127.0.0.1.'
+ try{
+  if(location.hostname!=='127.0.0.1')throw new Error()
+  const {session}=await speechPost('start')
+  if(speech?.sessionId!==sessionId){closeSpeech(session);return}
+  current.token=session
+  failure='Allow microphone access and check your local audio device.'
+  speechStatus='Waiting for microphone permission...'
+  refreshSpeech()
+  const stream=await navigator.mediaDevices.getUserMedia({audio: true})
+  if(speech?.sessionId!==sessionId){stream.getTracks().forEach(track=>track.stop());return}
+  current.stream=stream
+  const interrupt=()=>{if(speech?.sessionId===sessionId)stopSpeech(false,'Microphone interrupted.')}
+  stream.getTracks().forEach(track=>{track.onended=track.onmute=interrupt})
+  const context=current.context=new AudioContext({sampleRate:16000})
+  await context.resume()
+  if(speech?.sessionId!==sessionId)return
+  if(context.sampleRate!==16000)throw new Error()
+  context.onstatechange=()=>{if(context.state!=='running')interrupt()}
+  const processor=current.processor=context.createScriptProcessor(4096,1,1)
+  processor.onaudioprocess=e=>{
+   if(speech?.sessionId!==sessionId)return
+   if(current.queue.length>=8){interrupt();return}
+   const samples=e.inputBuffer.getChannelData(0)
+   const pcm=new DataView(new ArrayBuffer(samples.length*2))
+   samples.forEach((x,i)=>pcm.setInt16(i*2,Math.max(-32768,Math.min(32767,x*32768)),true))
+   if(!motion.matches&&!paused){
+    const rms=Math.sqrt(samples.reduce((sum,x)=>sum+x*x,0)/samples.length)
+    burstEnergy=Math.min(1,rms*8)
+    if(burstEnergy>0){elapsed=0;wakePlate()}
+   }
+   current.queue.push(pcm.buffer)
+   pumpSpeech(current)
+  }
+  context.createMediaStreamSource(stream).connect(processor)
+  processor.connect(context.destination)
+  speechStatus='Listening locally'
+  refreshSpeech()
+ }catch(error){if(speech?.sessionId===sessionId)stopSpeech(false,speechError(error,failure))}
+}
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stopSpeech(false,'Stopped (tab hidden)')})
+window.addEventListener('pagehide',()=>stopSpeech())
+
 function agentPane(){
  return `<div class="runnerGrid">
-  <label><small>Goal for the Pi agent; every turn is model code, a sandboxed execution, and a capability audit</small><textarea class="fieldInp" data-cm="goal" placeholder="Example: which local model is best for coding at 32k context?" aria-label="Agent goal">${esc(state.cmGoal)}</textarea></label>
+  <label><small>Goal for the Pi agent; every turn is model code, a sandboxed execution, and a capability audit</small><textarea data-focus-id="cm-goal" class="fieldInp" data-cm="goal" placeholder="Example: which local model is best for coding at 32k context?" aria-label="Agent goal">${esc(state.cmGoal)}</textarea></label>
+  ${speechTools()}
   <div class="runnerHead">
    <span class="caption">${state.cmError?esc(state.cmError):'Talks only to the llama-server endpoint above; runs server-side, so no CORS setup is needed.'}</span>
    <div class="cmTools">
-    <label>model <input class="fieldInp" data-cm="model" value="${esc(state.cmModel)}" placeholder="default" aria-label="Model override" style="min-height:34px;width:auto;min-width:130px"></label>
-    <label>turns <select class="recSel" data-cm="turns" aria-label="Maximum agent turns">${CM_TURNS.map(t=>`<option value="${t}" ${state.cmTurns===t?'selected':''}>${t}</option>`).join('')}</select></label>
+    <label>model <input data-focus-id="cm-model" class="fieldInp" data-cm="model" value="${esc(state.cmModel)}" placeholder="default" aria-label="Model override" style="min-height:44px;width:auto;min-width:130px"></label>
+    <label>turns <select data-focus-id="cm-turns" class="recSel" data-cm="turns" aria-label="Maximum agent turns">${CM_TURNS.map(t=>`<option value="${t}" ${state.cmTurns===t?'selected':''}>${t}</option>`).join('')}</select></label>
     ${timeoutCtl()}
-    <button class="ghostBtn" data-action="cm-reset" ${state.cmSession?'':'disabled'}>Reset session</button>
-    <button class="cta" data-action="cm-agent" ${state.cmBusy?'disabled':''}>${state.cmBusy?'Thinking...':'Run agent'} ${icon('go',15)}</button>
+    <button data-focus-id="agent-reset" class="ghostBtn" data-action="cm-reset" ${state.cmSession?'':'disabled'}>Reset session</button>
+    <button data-focus-id="action-cm-agent" class="cta" data-action="cm-agent" ${speech||state.cmBusy?'disabled':''}>${state.cmBusy?'Thinking...':'Run agent'} ${icon('go',15)}</button>
    </div>
   </div>
   ${state.cmAgentOut?agentTraceHtml(state.cmAgentOut):'<pre class="outPre">(No agent run yet; state a goal and press Run agent)</pre>'}
@@ -910,16 +1501,21 @@ function agentPane(){
 }
 function promptPane(){
  return `<div class="runnerGrid">
-  <label><small>System instruction</small><input class="fieldInp" data-runner="system" value="${esc(state.runnerSystem)}"></label>
-  <label><small>Prompt</small><textarea class="fieldInp" data-runner="prompt" placeholder="Ask your local model...">${esc(state.runnerPrompt)}</textarea></label>
+  <label><small>System instruction</small><input data-focus-id="runner-system" class="fieldInp" data-runner="system" value="${esc(state.runnerSystem)}"></label>
+  <label><small>Prompt</small><textarea data-focus-id="runner-prompt" class="fieldInp" data-runner="prompt" placeholder="Ask your local model...">${esc(state.runnerPrompt)}</textarea></label>
+  ${speechTools()}
   <div class="runnerHead">
-   <span class="caption">${esc(state.runnerStats||'Ready; the browser talks straight to the localhost llama-server')}</span>
+   <span id="webStreamStat" class="caption" aria-live="polite">${esc(state.runnerStats||'Ready for local chat')}</span>
    <div class="barRight">
-    ${state.runnerOutput?`<button class="copyBtn" data-copy-output>${icon('copy',13)}<span>Copy output</span></button>`:''}
-    <button class="cta" data-action="send-prompt" ${state.runnerBusy?'disabled':''}>${state.runnerBusy?'Running...':'Send prompt'} ${icon('go',15)}</button>
+    ${state.runnerOutput?`<button data-focus-id="copy-output" class="copyBtn" data-copy-output>${icon('copy',13)}<span>Copy output</span></button>`:''}
+    <button data-focus-id="action-send-prompt" class="cta" data-action="send-prompt" ${speech||state.runnerBusy?'disabled':''}>${state.runnerBusy?'Running...':'Send prompt'} ${icon('go',15)}</button>
    </div>
   </div>
-  <pre class="outPre">${esc(state.runnerOutput||'(No response yet)')}</pre>
+  <details open data-thinking class="think-box" ${state.runnerTrace?'':'hidden'}>
+   <summary data-focus-id="thinking">&lt;THINKING TRACE&gt; <span id="webThinkMeta" aria-live="polite">${esc(state.traceMeta)}</span></summary>
+   <pre class="outPre" id="webThinkTxt">${esc(state.runnerTrace)}</pre>
+  </details>
+  <pre class="outPre" id="webAnsTxt" aria-live="polite">${esc(state.runnerOutput||'(No response yet)')}</pre>
  </div>`
 }
 function codeModeView(){
@@ -927,8 +1523,11 @@ function codeModeView(){
  return `<div class="sheet">
   <div class="caption">${icon('runner',15)} Code Mode | typed sr SDK, Pi agent loop, or a direct prompt</div>
   <h1>Code Mode</h1>
-  <div class="modeToggle" role="group" aria-label="Code Mode">${modes.map(m=>`<button data-cm-mode="${m[0]}" aria-pressed="${state.cmMode===m[0]}"><span>${esc(m[1])}<small>${esc(m[2])}</small></span></button>`).join('')}</div>
+  <div class="modeToggle" role="group" aria-label="Code Mode">${modes.map(m=>`<button data-focus-id="cm-mode-${m[0]}" data-cm-mode="${m[0]}" aria-pressed="${state.cmMode===m[0]}"><span>${esc(m[1])}<small>${esc(m[2])}</small></span></button>`).join('')}</div>
   ${cmHead()}
+  ${state.cmMode==='exec'?'':`<div class="plateControls">
+   <canvas id="chatPlate" width="96" height="96"></canvas>${pauseButton()}
+  </div>`}
   ${state.cmMode==='prompt'?promptPane():state.cmMode==='agent'?agentPane():execPane()}
  </div>`
 }
@@ -936,25 +1535,40 @@ function codeModeView(){
 function renderBar(){
  const studio=$('#studio')
  studio.dataset.theme=state.dark?'dark':'light'
- document.body.dataset.theme=state.dark?'dark':'light'
+ document.documentElement.dataset.theme=studio.dataset.theme
  $('#bar').innerHTML=`
   <div class="brand">${icon('logo',26)}<b>SandRunes</b></div>
   <div class="barRight">
    <span class="pill ${state.online?'':'offline'}" title="${esc(state.lastSync||'Not synced')}"><i></i>${state.online?'Live API':'Offline'}</span>
-   <button class="iconBtn" data-action="refresh" aria-label="Refresh telemetry" title="Refresh live probes">${icon('refresh',17)}</button>
-   <button class="iconBtn" data-action="theme" aria-label="Switch appearance" title="Switch dark or light theme">${icon(state.dark?'sun':'moon',18)}</button>
+   <button data-focus-id="action-refresh" class="iconBtn" data-action="refresh" aria-label="Refresh telemetry" title="Refresh live probes">${icon('refresh',17)}</button>
+   <button data-focus-id="action-theme" class="iconBtn" data-action="theme" aria-label="Switch appearance" title="Switch dark or light theme">${icon(state.dark?'sun':'moon',18)}</button>
   </div>`
 }
 
 function paint(focusSel){
+ const active=document.activeElement
+ if(!focusSel&&active?.dataset.focusId){
+  focusSel='[data-focus-id="'+CSS.escape(active.dataset.focusId)+'"]'
+ }
+ const selection=active?.selectionStart!=null?[active.selectionStart,active.selectionEnd,active.scrollTop]:null
+ const historyOpen=$('[data-history]')?.open
+ const traceOpen=$('[data-thinking]')?.open
+
  state.dispose.forEach(fn=>fn());state.dispose=[]
+ updatePlateMode()
  renderBar()
- const navHtml=Object.entries(tabsMap).map(([k,v])=>`<button data-ws="${k}" aria-pressed="${state.ws===k}">${icon(k,16)}<span>${v}</span></button>`).join('')
+ const navHtml=Object.entries(tabsMap).map(([k,v])=>`<button data-focus-id="ws-${k}" data-ws="${k}" aria-pressed="${state.ws===k}">${icon(k,16)}<span>${v}</span></button>`).join('')
  const bodyHtml=state.ws==='overview'?overviewView():state.ws==='models'?modelsView():state.ws==='fleet'?fleetView():state.ws==='evolve'?evolveView():codeModeView()
- $('#stage').innerHTML=`<section class="machine"><nav class="tools" aria-label="Workspace">${navHtml}<span class="serial">OPT-IN <i></i> GUI v4.1</span></nav>${bodyHtml}</section>`
- $$('canvas[data-silicon]').forEach(cv=>state.dispose.push(siliconCanvas(cv)))
+ $('#stage').innerHTML=`<section class="machine"><nav class="tools" aria-label="Workspace">${navHtml}<span class="serial">OPT-IN <i></i> GUI v6.0</span></nav>${bodyHtml}</section>`
+ state.dispose.push(mountArt())
  $$('canvas[data-evolve-wave]').forEach(cv=>state.dispose.push(evolveClimbCanvas(cv)))
- if(focusSel)$(focusSel)?.focus({preventScroll:true})
+ if(historyOpen&&$('[data-history]'))$('[data-history]').open=true
+ if(traceOpen===false&&$('[data-thinking]'))$('[data-thinking]').open=false
+ const next=focusSel&&$(focusSel)
+ if(next){
+  next.focus({preventScroll:true})
+  if(selection&&next.setSelectionRange){next.setSelectionRange(selection[0],selection[1]);next.scrollTop=selection[2]}
+ }
 }
 
 async function fetchJson(url,opts){
@@ -987,18 +1601,23 @@ async function syncAll(){
 }
 
 async function probeRunner(){
- const base=state.runnerUrl.replace(/\/+$/,'')
+ const generation=++state.probeGeneration
+ const base=state.runnerUrl.replace(/\/+$/,'').replace(/\/v1$/,'')
  try{
-  const r=await fetch(base+'/v1/models',{cache:'no-store'})
+  const url=new URL(base)
+  if(!['localhost','127.0.0.1','[::1]'].includes(url.hostname)||!['http:','https:'].includes(url.protocol))throw new Error('Local endpoints only')
+  const r=await fetch(base+'/v1/models',{cache:'no-store',redirect:'error'})
   if(!r.ok)throw new Error('HTTP '+r.status)
   const j=await r.json()
+  if(generation!==state.probeGeneration)return
   state.runnerOnline=true
   state.runnerModels=Array.isArray(j.data)?j.data.map(x=>x.id):[]
-  if(state.runnerModels.length)state.runnerModel=state.runnerModels[0]
-  state.runnerStats='Connected · '+(state.runnerModel||'local model')
+  state.runnerModel=state.runnerModels[0]||''
+  if(!state.runnerBusy)state.runnerStats='Connected \xb7 '+(state.runnerModel||'local model')
  }catch(_){
+  if(generation!==state.probeGeneration)return
   state.runnerOnline=false
-  state.runnerStats='Offline at '+base
+  if(!state.runnerBusy)state.runnerStats='Offline at '+base
  }
  paint()
 }
@@ -1020,7 +1639,7 @@ async function loadSdk(force){
  state.sdkError=''
  try{state.sdk=await fetchJson('/api/code/sdk')}
  catch(err){state.sdk=null;state.sdkError='SDK manifest unavailable: '+String(err&&err.message||err)}
- finally{state.sdkLoading=false;paint('[data-cm-mode="'+state.cmMode+'"]')}
+ finally{state.sdkLoading=false;paint()}
 }
 function ensureCmSession(){
  if(!state.cmSession){
@@ -1038,75 +1657,137 @@ async function runCode(){
  state.cmBusy=true
  state.cmError=''
  state.cmOutput=null
- paint('[data-action="cm-run"]')
+ paint()
  try{
   const j=await postJson('/api/code/exec',{code,timeout_s:state.cmTimeout,allow_chat:false,server_url:null,session_id:sid})
   state.cmOutput=j
   if(j&&j.session_id)state.cmSession=String(j.session_id)
  }catch(err){state.cmError='Exec failed: '+String(err&&err.message||err)}
- finally{state.cmBusy=false;paint('[data-action="cm-run"]')}
+ finally{state.cmBusy=false;paint()}
 }
 async function runAgent(){
- if(state.cmBusy)return
+ if(speech||state.cmBusy)return
  const goal=state.cmGoal
  if(!goal.trim()){state.cmError='State a goal for the agent first.';paint('[data-cm="goal"]');return}
  const sid=ensureCmSession()
  state.cmBusy=true
  state.cmError=''
  state.cmAgentOut=null
- paint('[data-action="cm-agent"]')
+ paint()
  try{
   const j=await postJson('/api/code/agent',{goal,server_url:state.runnerUrl,model:state.cmModel.trim()||null,max_turns:state.cmTurns,timeout_s:state.cmTimeout,allow_chat:true,session_id:sid})
   state.cmAgentOut=j
   if(j&&j.session_id)state.cmSession=String(j.session_id)
  }catch(err){state.cmError='Agent failed: '+String(err&&err.message||err)}
- finally{state.cmBusy=false;paint('[data-action="cm-agent"]')}
+ finally{state.cmBusy=false;paint()}
 }
 
 async function sendPrompt(){
- if(state.runnerBusy||!state.runnerPrompt.trim())return
- const base=state.runnerUrl.replace(/\/+$/,'')
- state.runnerBusy=true;state.runnerOutput='Waiting for local llama-server...';paint()
- const t0=performance.now()
+ if(speech||state.runnerBusy||!state.runnerPrompt.trim())return
+ state.probeGeneration++
+ const controller=new AbortController()
+ state.chatController=controller
+ state.runnerBusy=true
+ state.runnerOutput=state.runnerTrace=state.traceMeta=''
+ state.runnerStats='Waiting for local llama-server'
+ paint()
+ const start=performance.now()
+ let chunks=0,thoughts=0,total=null,done=false
  try{
-  const r=await fetch(base+'/v1/chat/completions',{
-   method:'POST',headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({
-    model:state.runnerModel||'local',
-    messages:[{role:'system',content:state.runnerSystem},{role:'user',content:state.runnerPrompt}],
-    temperature:0.2
-   })
+  const response=await fetch('/api/chat/stream',{
+   mode:'same-origin',redirect:'error',signal:controller.signal,
+   method:'POST',headers:{'Content-Type':'application/json',Accept:'text/event-stream'},
+   body:JSON.stringify({server_url:state.runnerUrl,model:state.runnerModel,
+    system:state.runnerSystem,prompt:state.runnerPrompt})
   })
-  if(!r.ok)throw new Error('HTTP '+r.status)
-  const j=await r.json()
-  const dt=Math.max(0.001,(performance.now()-t0)/1000)
-  const msg=j.choices&&j.choices[0]&&j.choices[0].message?j.choices[0].message.content:'(empty response)'
-  const toks=(j.usage&&j.usage.completion_tokens)||0
+  if(controller.signal.aborted)return
+  if(!response.ok)throw new Error((await response.json()).detail||'HTTP '+response.status)
+  const reader=response.body.getReader(), decoder=new TextDecoder()
+  let pending=''
+  while(!done){
+   const part=await reader.read()
+   if(controller.signal.aborted)return
+   if(part.done)throw new Error('Incomplete chat stream')
+   pending+=decoder.decode(part.value,{stream:true})
+   const events=pending.split(/\r?\n\r?\n/)
+   pending=events.pop()
+   for(const frame of events){
+    const data=frame.split(/\r?\n/).filter(line=>line.startsWith('data:'))
+     .map(line=>line.slice(5).replace(/^ /,'')).join('\n')
+    if(!data)continue
+    let delta
+    try{delta=JSON.parse(data)}catch{continue}
+    if(!delta||typeof delta!=='object'||Array.isArray(delta))continue
+    if(delta.error)throw new Error(delta.error)
+    const dt=Math.max(.001,(performance.now()-start)/1000)
+    // Each delta approximates one token until llama-server sends final usage.
+    if(delta.reasoning_content){
+     state.runnerTrace+=delta.reasoning_content
+     thoughts++;chunks++
+     state.traceMeta=`~${thoughts} tok / ${dt.toFixed(1)}s / ~${(thoughts/dt).toFixed(1)} t/s`
+    }
+    if(delta.content){state.runnerOutput+=delta.content;chunks++}
+    if(delta.completion_tokens!=null)total=delta.completion_tokens
+    done=!!delta.done
+    const phase=done?'Complete':state.runnerOutput?'Answering':'Thinking'
+    state.runnerStats=`${phase} / ${total??'~'+chunks} tok / ${dt.toFixed(1)}s / ${total==null?'~':''}${((total??chunks)/dt).toFixed(1)} t/s`
+    if(done)break
+   }
+   if(updatePlateMode())wakePlate()
+   if($('#webAnsTxt')){
+    $('[data-thinking]').hidden=!state.runnerTrace
+    $('#webThinkTxt').textContent=state.runnerTrace
+    $('#webThinkMeta').textContent=state.traceMeta
+    $('#webAnsTxt').textContent=state.runnerOutput
+    $('#webStreamStat').textContent=state.runnerStats
+   }
+  }
   state.runnerOnline=true
-  state.runnerOutput=msg
-  state.runnerStats=toks?`${toks} tokens in ${dt.toFixed(2)}s (${(toks/dt).toFixed(1)} tok/s)`:`Completed in ${dt.toFixed(2)}s`
  }catch(err){
+  if(controller.signal.aborted)return
   state.runnerOnline=false
-  state.runnerOutput='Request failed: '+String(err&&err.message||err)+'\nEnsure llama-server is running at '+base+' with CORS enabled or on localhost.'
-  state.runnerStats='Error'
+  state.runnerStats='Request failed: '+err.message
  }finally{
-  state.runnerBusy=false;paint()
+  if(state.chatController===controller){
+   state.chatController=null
+   state.runnerBusy=false;paint()
+  }
  }
 }
 
 const studio=$('#studio')
 studio.addEventListener('click',e=>{
  const b=e.target.closest('button')
- if(!b||b.hasAttribute('data-plate'))return
+ if(!b)return
  const d=b.dataset
- if(d.action==='theme'){state.dark=!state.dark;saveTheme(state.dark);renderBar();return}
+ if(d.action==='mic'){if(speech)stopSpeech();else startSpeech();return}
+ if(d.action==='mic-cancel'){stopSpeech(true);return}
+ if(d.ws||d.cmMode||d.host!=null||d.action==='chat'){
+  stopSpeech();speechStatus=''
+  state.probeGeneration++
+  if(state.chatController&&(d.host!=null||(d.ws&&d.ws!=='runner')||(d.cmMode&&d.cmMode!=='prompt'))){
+   state.chatController.abort()
+   state.chatController=null
+   state.runnerBusy=false
+   state.runnerStats='Chat stopped'
+  }
+ }
+ if(speech&&(d.action==='send-prompt'||d.action==='cm-agent'))return
+ if(d.action==='theme'){state.dark=!state.dark;saveTheme(state.dark);paint();return}
+ if(d.action==='pause'){
+  if(elapsed>=6){elapsed=0;paused=false}
+  else paused=!paused
+  if(paused)burstEnergy=0
+  paint();return
+ }
+ if(d.action==='chat'){state.ws='runner';state.cmMode='prompt';paint('[data-runner="prompt"]');return}
  if(d.action==='refresh'){syncAll();return}
  if(d.action==='probe-runner'){probeRunner();return}
  if(d.action==='send-prompt'){sendPrompt();return}
  if(d.action==='recommend-refresh'){loadRecommend(true);return}
  if(d.action==='cm-run'){runCode();return}
  if(d.action==='cm-agent'){runAgent();return}
- if(d.action==='cm-reset'){state.cmSession=null;state.cmOutput=null;state.cmAgentOut=null;state.cmError='Session reset; the next run starts a fresh sandbox.';paint('[data-action="cm-reset"]');return}
+ if(d.action==='cm-reset'){state.cmSession=null;state.cmOutput=null;state.cmAgentOut=null;state.cmError='Session reset; the next run starts a fresh sandbox.';paint('[data-cm="'+(state.cmMode==="exec"?"code":"goal")+'"]');return}
  if(d.copy!=null){copyText(d.copy,b);return}
  if('copyOutput' in d){copyText(state.runnerOutput,b);return}
  if(d.cmMode){state.cmMode=d.cmMode;state.cmError='';paint('[data-cm-mode="'+d.cmMode+'"]');if(d.cmMode!=='exec')probeRunner();return}
@@ -1119,6 +1800,7 @@ studio.addEventListener('click',e=>{
 })
 
 studio.addEventListener('input',e=>{
+ if(speech&&e.target.matches(speech.selector))stopSpeech()
  if(e.target.type==='range'){
   state.candidate=+e.target.value
   const v=state.candidate<99.0?'Below floor':(state.candidate>=99.9?'Goal reached':'Above floor')
@@ -1129,7 +1811,11 @@ studio.addEventListener('input',e=>{
   return
  }
  const rk=e.target.dataset.runner
- if(rk==='url')state.runnerUrl=e.target.value
+ if(rk==='url'){
+  state.runnerUrl=e.target.value
+  state.runnerOnline=false;state.runnerModel=''
+  if(updatePlateMode())wakePlate()
+ }
  else if(rk==='system')state.runnerSystem=e.target.value
  else if(rk==='prompt')state.runnerPrompt=e.target.value
  const ck=e.target.dataset.cm
@@ -1168,6 +1854,8 @@ studio.addEventListener('keydown',e=>{
  const ta=e.target
  if(!(ta instanceof HTMLTextAreaElement))return
  const isCode=ta.dataset.cm==='code'
+ if(isCode&&e.key==='Escape'){ta.dataset.leave='yes';return}
+ if(ta.dataset.leave){delete ta.dataset.leave;if(e.key==='Tab')return}
  if(isCode&&e.key==='Tab'&&!e.shiftKey&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
   e.preventDefault()
   ta.setRangeText('    ',ta.selectionStart,ta.selectionEnd,'end')
@@ -1176,12 +1864,15 @@ studio.addEventListener('keydown',e=>{
  }
  if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){
   e.preventDefault()
+  if(speech)return
   if(state.cmMode==='exec')runCode()
   else if(state.cmMode==='agent')runAgent()
   else sendPrompt()
  }
 })
 
+motion.addEventListener('change',()=>{if(motion.matches)settlePlate();paint()})
+osTheme.addEventListener('change',()=>{state.dark=readTheme();paint()})
 paint()
 syncAll()
 })()

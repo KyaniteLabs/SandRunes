@@ -1,5 +1,11 @@
 package tech.kyanitelabs.sandrune.ui
 
+import android.Manifest
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -16,6 +22,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -32,14 +39,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -52,6 +57,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -64,21 +70,23 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 /**
- * Flagship Silica Reticle v4.1 Android Jetpack Compose application shell.
+ * Flagship Silica Reticle v6.0 Android Jetpack Compose application shell.
  * Edge-to-edge Material 3 layout with Chat, Silicon Telemetry, and Models tabs.
  */
 @Composable
@@ -101,6 +109,8 @@ fun SandruneMobileApp(
     key(controller) {
         val uiStateHolder = remember(controller) { mutableStateOf(initialState) }
         val uiState = uiStateHolder.value
+        var auxiliary by remember { mutableStateOf<Int?>(null) }
+        val active = auxiliary ?: dockTabs.indexOf(uiState.activeTab)
         fun updateUiState(transform: (SandruneUiState) -> SandruneUiState) {
             uiStateHolder.value = transform(uiStateHolder.value)
         }
@@ -163,7 +173,7 @@ fun SandruneMobileApp(
             contentWindowInsets = WindowInsets.safeDrawing,
             topBar = {
                 SilicaTopHeader(
-                    title = uiState.activeTab.title,
+                    title = dockLabels[active],
                     subtitle = uiState.backend.label,
                     onRefresh = {
                         scope.launch {
@@ -174,13 +184,11 @@ fun SandruneMobileApp(
                 )
             },
             bottomBar = {
-                SilicaBottomNavigation(
-                    activeTab = uiState.activeTab,
-                    onSelectTab = { tab ->
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        updateUiState { it.copy(activeTab = tab) }
-                    }
-                )
+                WaferDock(active) { index ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    auxiliary = index.takeIf { it >= dockTabs.size }
+                    dockTabs.getOrNull(index)?.let { tab -> updateUiState { it.copy(activeTab = tab) } }
+                }
             }
         ) { innerPadding ->
             Box(
@@ -189,7 +197,24 @@ fun SandruneMobileApp(
                     .padding(innerPadding)
                     .consumeWindowInsets(innerPadding)
             ) {
-                when (uiState.activeTab) {
+                if (auxiliary != null) {
+                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (active == 3) {
+                            Text("Code Mode / local roof receipts", color = colors.textPrimary)
+                            uiState.kernelRecords.forEachIndexed { index, _ ->
+                                RoofReceipt(uiState.copy(selectedKernelIndex = index).roofMetrics)
+                            }
+                        } else {
+                            Text("Evolve / local throughput history", color = colors.textPrimary)
+                            MemoryRail(uiState)
+                            uiState.messages.mapNotNull { it.tokensPerSecond }.forEachIndexed { index, rate ->
+                                Text(String.format(Locale.US, "Run %d    %.1f t/s", index + 1, rate),
+                                    style = SilicaTextStyles.telemetryMono, color = colors.textSecondary)
+                            }
+                        }
+                    }
+                } else when (uiState.activeTab) {
                     SandruneMobileTab.CHAT -> ChatScreen(
                         state = uiState,
                         onPromptChange = { draft -> updateUiState { it.copy(promptDraft = draft) } },
@@ -248,12 +273,6 @@ fun SandruneMobileApp(
 
                     SandruneMobileTab.SILICON -> SiliconTelemetryScreen(
                         state = uiState,
-                        onCycleWaveMode = {
-                            updateUiState {
-                                val next = (it.waveModeIndex + 1) % ChladniMode.canonicalModes.size
-                                it.copy(waveModeIndex = next)
-                            }
-                        },
                         onSelectKernel = { idx ->
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             updateUiState { it.copy(selectedKernelIndex = idx) }
@@ -384,51 +403,44 @@ private fun SilicaTopHeader(
                     contentDescription = "Backend $subtitle. Tap to refresh telemetry."
                     role = Role.Button
                 }
-                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .padding(horizontal = 8.dp, vertical = 16.dp)
         )
     }
 }
 
+private val dockTabs = listOf(SandruneMobileTab.SILICON, SandruneMobileTab.CHAT, SandruneMobileTab.MODELS)
+private val dockLabels = listOf("Roof", "Chat", "Models", "Code", "Evolve")
+private val runePaths = listOf(
+    listOf(intArrayOf(2, 19, 2, 13, 9, 6, 14, 11, 20, 5, 20, 19), intArrayOf(16, 5, 20, 5, 20, 9)),
+    listOf(intArrayOf(3, 4, 21, 4, 21, 16, 12, 16, 7, 21, 7, 16, 3, 16, 3, 4), intArrayOf(7, 10, 17, 10)),
+    listOf(intArrayOf(5, 5, 19, 5, 19, 19, 5, 19, 5, 5), intArrayOf(9, 2, 9, 5), intArrayOf(15, 2, 15, 5), intArrayOf(9, 19, 9, 22), intArrayOf(15, 19, 15, 22), intArrayOf(2, 9, 5, 9), intArrayOf(2, 15, 5, 15), intArrayOf(19, 9, 22, 9), intArrayOf(19, 15, 22, 15)),
+    listOf(intArrayOf(8, 7, 3, 12, 8, 17), intArrayOf(16, 7, 21, 12, 16, 17), intArrayOf(12, 4, 12, 20)),
+    listOf(intArrayOf(3, 18, 10, 11, 14, 15, 21, 8), intArrayOf(15, 8, 21, 8, 21, 14), intArrayOf(3, 7, 7, 7, 7, 3)),
+
+)
+
 @Composable
-private fun SilicaBottomNavigation(
-    activeTab: SandruneMobileTab,
-    onSelectTab: (SandruneMobileTab) -> Unit
-) {
+private fun WaferDock(active: Int, onSelect: (Int) -> Unit) {
     val colors = LocalSilicaColors.current
-    NavigationBar(
-        modifier = Modifier.navigationBarsPadding(),
-        containerColor = colors.surface,
-        tonalElevation = 0.dp,
-        windowInsets = WindowInsets(0, 0, 0, 0)
-    ) {
-        SandruneMobileTab.entries.forEach { tab ->
-            val selected = (tab == activeTab)
-            NavigationBarItem(
-                selected = selected,
-                onClick = { onSelectTab(tab) },
-                icon = {
-                    SilicaTabIcon(
-                        tab = tab,
-                        tint = if (selected) colors.accentCopper else colors.textMuted,
-                        modifier = Modifier.size(22.dp)
-                    )
-                },
-                label = {
-                    Text(
-                        text = tab.title,
-                        style = SilicaTextStyles.microMono.copy(
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-                        )
-                    )
-                },
-                colors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = colors.accentCopper,
-                    selectedTextColor = colors.accentCopper,
-                    unselectedIconColor = colors.textMuted,
-                    unselectedTextColor = colors.textMuted,
-                    indicatorColor = colors.accentCopper.copy(alpha = 0.16f)
-                )
-            )
+    Row(Modifier.fillMaxWidth().background(colors.surface).navigationBarsPadding()) {
+        dockLabels.forEachIndexed { index, label ->
+            val tint = if (active == index) colors.accentCopper else colors.textMuted
+            Column(Modifier.weight(1f).clickable(role = Role.Tab) { onSelect(index) }
+                .semantics { selected = active == index }.padding(top = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Canvas(Modifier.size(24.dp)) {
+                    val unit = size.width / 24
+                    val path = Path()
+                    for (line in runePaths[index]) {
+                        path.moveTo(line[0]*unit, line[1]*unit)
+                        for (i in 2 until line.size step 2) path.lineTo(line[i]*unit, line[i+1]*unit)
+                    }
+                    drawPath(path, tint, style = Stroke(1.6.dp.toPx()))
+                }
+                Text(label, style = SilicaTextStyles.microMono, color = tint)
+                Box(Modifier.size(32.dp, 3.dp).background(if (active == index) tint else Color.Transparent))
+            }
         }
     }
 }
@@ -444,9 +456,43 @@ private fun ChatScreen(
     val colors = LocalSilicaColors.current
     val listState = rememberLazyListState()
 
+    val context = LocalContext.current
+    var draft by remember { mutableStateOf(TextFieldValue(state.promptDraft, TextRange(state.promptDraft.length))) }
+    val speech = remember(context) {
+        LocalSpeechDictation(context) { value ->
+            draft = value
+            onPromptChange(value.text)
+        }
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        speech.permissionResult(it)
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, speech) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> speech.resume()
+                Lifecycle.Event.ON_PAUSE -> speech.pause()
+                Lifecycle.Event.ON_STOP -> speech.interrupt()
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            speech.interrupt()
+        }
+    }
+    LaunchedEffect(state.promptDraft) {
+        if (state.promptDraft != draft.text) {
+            speech.interrupt()
+            draft = TextFieldValue(state.promptDraft, TextRange(state.promptDraft.length))
+        }
+    }
+
     LaunchedEffect(state.messages.size) {
         if (state.messages.isNotEmpty()) {
-            listState.animateScrollToItem(state.messages.size - 1)
+            listState.scrollToItem(state.messages.size - 1)
         }
     }
 
@@ -569,7 +615,9 @@ private fun ChatScreen(
                                 .padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Text(
+                            if (msg.role == ChatRole.ASSISTANT) {
+                                AgentOutput(msg.content)
+                            } else Text(
                                 text = msg.content,
                                 style = SilicaTextStyles.body,
                                 color = if (msg.role == ChatRole.SYSTEM) colors.criticalRed else colors.textPrimary
@@ -587,6 +635,7 @@ private fun ChatScreen(
             }
         }
 
+        if (state.isGenerating) StreamingOutput()
         HorizontalDivider(color = colors.borderHairline, thickness = 1.dp)
 
         Row(
@@ -597,9 +646,21 @@ private fun ChatScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            Button(
+                onClick = {
+                    if (speech.active) speech.stop()
+                    else speech.start(draft) { permission.launch(Manifest.permission.RECORD_AUDIO) }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = colors.surfaceWell, contentColor = colors.accentCopper),
+                contentPadding = PaddingValues(horizontal = 8.dp)
+            ) { Text(if (speech.active) "Stop" else "Mic", style = SilicaTextStyles.captionMono) }
             OutlinedTextField(
-                value = state.promptDraft,
-                onValueChange = onPromptChange,
+                value = draft,
+                onValueChange = { value ->
+                    if (value.text != draft.text) speech.interrupt()
+                    draft = value
+                    onPromptChange(value.text)
+                },
                 modifier = Modifier
                     .weight(1f)
                     .semantics { contentDescription = "Prompt input" },
@@ -618,22 +679,36 @@ private fun ChatScreen(
                 )
             )
 
-            Button(
-                onClick = onSend,
-                enabled = !state.isGenerating && !state.isLoadingModel && state.promptDraft.isNotBlank(),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.accentCopper,
-                    contentColor = colors.onAccent
-                ),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                modifier = Modifier.semantics { contentDescription = "Send prompt" }
-            ) {
-                Text(
-                    text = if (state.isGenerating) "..." else "Send",
-                    style = SilicaTextStyles.captionMono.copy(fontWeight = FontWeight.SemiBold)
-                )
+            if (speech.active) {
+                key("cancel") {
+                    Button(
+                        onClick = { speech.cancel() },
+                        modifier = Modifier.semantics { contentDescription = "Cancel dictation" }
+                    ) { Text("Cancel", style = SilicaTextStyles.captionMono) }
+                }
+            } else {
+                key("send") {
+                    Button(
+                        onClick = { if (!speech.active) onSend() },
+                        enabled = !state.isGenerating && !state.isLoadingModel && state.promptDraft.isNotBlank(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accentCopper,
+                            contentColor = colors.onAccent
+                        ),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                        modifier = Modifier.semantics { contentDescription = "Send prompt" }
+                    ) {
+                        Text(
+                            text = if (state.isGenerating) "..." else "Send",
+                            style = SilicaTextStyles.captionMono.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                    }
+                }
             }
+        }
+        if (speech.status.isNotEmpty()) {
+            Text(speech.status, color = colors.textMuted, style = SilicaTextStyles.microMono)
         }
     }
 }
@@ -641,27 +716,39 @@ private fun ChatScreen(
 @Composable
 private fun SiliconTelemetryScreen(
     state: SandruneUiState,
-    onCycleWaveMode: () -> Unit,
     onSelectKernel: (Int) -> Unit,
     onSelectBackend: (AndroidBackendType) -> Unit
 ) {
     val colors = LocalSilicaColors.current
     val metrics = state.roofMetrics
+    val stream = LocalSandruneStream.current
+    val streamingActive = state.isGenerating && !stream?.text.isNullOrEmpty()
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 10.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         SiliconRoofGauge(
             metrics = metrics,
-            waveModeIndex = state.waveModeIndex,
-            onCycleWaveMode = onCycleWaveMode
+            waveMode = ChladniMode.live(
+                roofPct = metrics.roofPercent,
+                thinkingActive = state.isGenerating && !streamingActive,
+                streamingActive = streamingActive,
+                voiceListening = LocalSandruneVoiceListening.current
+            )
         )
 
-        // Kernel segmented selector matching v4.1 handset spec.
+        MemoryRail(state)
+        if (state.isGenerating) StreamingOutput()
+        state.messages.lastOrNull()?.takeIf { it.role == ChatRole.ASSISTANT }?.let {
+            key(it.id) { AgentOutput(it.content) }
+        }
+        RoofReceipt(metrics)
+
+        // Kernel segmented selector matching v6.0 handset spec.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -676,7 +763,7 @@ private fun SiliconTelemetryScreen(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(40.dp)
+                        .height(48.dp)
                         .clip(RoundedCornerShape(9.dp))
                         .background(if (isSelected) colors.surface else Color.Transparent)
                         .clickable { onSelectKernel(idx) }
@@ -709,7 +796,7 @@ private fun SiliconTelemetryScreen(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(40.dp)
+                        .height(48.dp)
                         .clip(chipShape)
                         .background(
                             if (isSelected) colors.accentCopper.copy(alpha = 0.16f) else Color.Transparent
@@ -810,7 +897,7 @@ private fun SiliconTelemetryScreen(
         }
 
         Text(
-            text = "*SLC marks effective rates assisted by the system-level cache. Tap the standing-wave canvas to cycle Chladni modes (2,3), (3,5), (4,5), and (3,7).",
+            text = "*SLC marks effective rates assisted by the system-level cache. Tap the plate to pause or resume motion. Harmonics follow activity and memory roof utilization.",
             style = SilicaTextStyles.body.copy(fontSize = 12.sp, lineHeight = 18.sp),
             color = colors.textMuted,
             modifier = Modifier.padding(horizontal = 4.dp)
@@ -1152,62 +1239,132 @@ private fun SilicaLogoMark(color: Color, modifier: Modifier = Modifier) {
     }
 }
 
+
 @Composable
-private fun SilicaTabIcon(tab: SandruneMobileTab, tint: Color, modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier) {
-        val stroke = Stroke(width = 1.7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val w = size.width
-        val h = size.height
-        when (tab) {
-            SandruneMobileTab.CHAT -> {
-                val bubble = Path().apply {
-                    moveTo(w * 0.16f, h * 0.22f)
-                    lineTo(w * 0.84f, h * 0.22f)
-                    lineTo(w * 0.84f, h * 0.68f)
-                    lineTo(w * 0.42f, h * 0.68f)
-                    lineTo(w * 0.22f, h * 0.84f)
-                    lineTo(w * 0.22f, h * 0.68f)
-                    lineTo(w * 0.16f, h * 0.68f)
-                    close()
-                }
-                drawPath(bubble, color = tint, style = stroke)
-            }
+private fun RoofReceipt(metrics: SiliconRoofMetrics) {
+    val colors = LocalSilicaColors.current
+    val value = if (metrics.isSLCCacheAssisted) "*SLC" else
+        metrics.roofPercent?.let { String.format(Locale.US, "%.1f%%", it) } ?: "Unavailable"
+    Row(Modifier.fillMaxWidth().background(colors.surfaceWell).padding(12.dp)) {
+        Text("sr.roof(\"" + metrics.kernelName + "\")", Modifier.weight(1f),
+            style = SilicaTextStyles.captionMono, color = colors.accentCopper)
+        Text(value, style = SilicaTextStyles.captionMono, color = colors.textPrimary)
+    }
+}
 
-            SandruneMobileTab.SILICON -> {
-                val wave = Path().apply {
-                    moveTo(w * 0.08f, h * 0.50f)
-                    lineTo(w * 0.26f, h * 0.50f)
-                    lineTo(w * 0.38f, h * 0.16f)
-                    lineTo(w * 0.58f, h * 0.84f)
-                    lineTo(w * 0.72f, h * 0.38f)
-                    lineTo(w * 0.82f, h * 0.50f)
-                    lineTo(w * 0.92f, h * 0.50f)
-                }
-                drawPath(wave, color = tint, style = stroke)
-            }
+/** A host with incremental decode can provide the current turn without changing the JNI contract. */
+data class SandruneStreamSnapshot(
+    val reasoningText: String,
+    val text: String,
+    val reasoningTokenCount: Int? = null
+)
 
-            SandruneMobileTab.MODELS -> {
-                val top = Path().apply {
-                    moveTo(w * 0.50f, h * 0.14f)
-                    lineTo(w * 0.88f, h * 0.34f)
-                    lineTo(w * 0.50f, h * 0.54f)
-                    lineTo(w * 0.12f, h * 0.34f)
-                    close()
-                }
-                val mid = Path().apply {
-                    moveTo(w * 0.12f, h * 0.54f)
-                    lineTo(w * 0.50f, h * 0.74f)
-                    lineTo(w * 0.88f, h * 0.54f)
-                }
-                val bot = Path().apply {
-                    moveTo(w * 0.12f, h * 0.70f)
-                    lineTo(w * 0.50f, h * 0.90f)
-                    lineTo(w * 0.88f, h * 0.70f)
-                }
-                drawPath(top, color = tint, style = stroke)
-                drawPath(mid, color = tint, style = stroke)
-                drawPath(bot, color = tint, style = stroke)
+// Chat releases its recognizer on disposal. Hosts can report capture visible across tabs.
+val LocalSandruneVoiceListening = compositionLocalOf { false }
+val LocalSandruneStream = compositionLocalOf<SandruneStreamSnapshot?> { null }
+
+@Composable
+private fun StreamingOutput() {
+    val snapshot = LocalSandruneStream.current
+    Column(Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
+        if (snapshot != null) AgentOutput(snapshot.text, snapshot)
+        WaferCursor()
+    }
+}
+
+@Composable
+private fun WaferCursor() {
+    val reduced = systemReduceMotion()
+    var lit by remember { mutableStateOf(true) }
+    LaunchedEffect(reduced) {
+        while (!reduced) {
+            kotlinx.coroutines.delay(500)
+            lit = !lit
+        }
+    }
+    Text(if (lit || reduced) "Generating \u258C" else "Generating ",
+        Modifier.padding(8.dp), style = SilicaTextStyles.captionMono, color = LocalSilicaColors.current.euvCyan)
+}
+
+private val thought = Regex("""(?is)<(think|thinking)>(.*?)(?:</\1>|$)""")
+
+@Composable
+private fun AgentOutput(content: String, stream: SandruneStreamSnapshot? = null) {
+    val colors = LocalSilicaColors.current
+    val reasoningText = stream?.reasoningText ?: remember(content) { thought.findAll(content).joinToString("\n") { it.groupValues[2] }.trim() }
+    val text = stream?.text ?: remember(content) { thought.replace(content, "").trim() }
+    var expanded by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    if (reasoningText.isNotEmpty()) {
+        val count = stream?.reasoningTokenCount?.toString()
+            ?: "~" + reasoningText.split(Regex("\\s+")).size
+        Column(Modifier.fillMaxWidth().background(colors.euvCyanSoft)
+            .drawBehind { drawLine(colors.euvCyan, Offset.Zero, Offset(0f, size.height), 4.dp.toPx()) }
+            .padding(horizontal = 10.dp)) {
+            Text((if (expanded) "- " else "+ ") + "<THINKING TRACE>  $count tok",
+                Modifier.fillMaxWidth().clickable(role = Role.Button) { expanded = !expanded }
+                    .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
+                    .padding(vertical = 16.dp),
+                style = SilicaTextStyles.captionMono, color = colors.euvCyan)
+            if (expanded) Text(reasoningText, Modifier.padding(bottom = 10.dp),
+                style = SilicaTextStyles.captionMono, color = colors.textSecondary)
+        }
+    }
+    if (text.isNotEmpty()) Text(text, style = SilicaTextStyles.body, color = colors.textPrimary)
+}
+
+// Two measured rates per cell, bottom to top in each Braille column.
+private fun sparkline(samples: List<Float>): String {
+    val peak = max(0.001f, samples.maxOrNull() ?: 0f)
+    fun level(value: Float) = (value / peak * 4 + 0.5f).toInt().coerceIn(0, 4)
+    val left = intArrayOf(0, 64, 68, 70, 71)
+    val right = intArrayOf(0, 128, 160, 176, 184)
+    return samples.takeLast(20).chunked(2).joinToString("") {
+        (0x2800 + left[level(it[0])] + right[level(it.getOrNull(1) ?: 0f)]).toChar().toString()
+    }
+}
+
+@Composable
+private fun MemoryRail(state: SandruneUiState) {
+    val colors = LocalSilicaColors.current
+    val mem = state.memorySnapshot
+    val used = (mem.usedFraction * 16 + 0.5f).toInt()
+    val history = state.messages.mapNotNull { it.tokensPerSecond }
+    val label = if (mem.memTotalMiB > 0) String.format(Locale.US, "UMA %.1f / %.1f GiB",
+        mem.usedFraction * mem.memTotalMiB / 1024f, mem.memTotalMiB / 1024f) else "UMA unavailable"
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row {
+            Text(state.loadedModel?.name ?: "No model loaded", Modifier.weight(1f),
+                style = SilicaTextStyles.captionMono, color = colors.textPrimary)
+            state.lastTokensPerSecond?.let {
+                Text(String.format(Locale.US, "%.1f t/s", it), style = SilicaTextStyles.captionMono, color = colors.roofVerified)
             }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            repeat(16) { i ->
+                val tint = when {
+                    i >= used -> colors.borderHairline
+                    mem.lowMemory -> colors.criticalRed
+                    i == used - 1 -> colors.euvCyan
+                    i == used - 2 -> colors.accentCopper
+                    else -> colors.roofVerified
+                }
+                Box(Modifier.weight(1f).height(7.dp).background(tint))
+            }
+        }
+        Row {
+            Text(label, Modifier.weight(1f), style = SilicaTextStyles.microMono, color = colors.textSecondary)
+            val reduced = systemReduceMotion()
+            var visible by remember(history, reduced) { mutableStateOf(if (reduced) history.size else 0) }
+            LaunchedEffect(history, reduced) {
+                if (reduced) return@LaunchedEffect
+                visible = max(0, history.size - 20)
+                while (visible < history.size) {
+                    kotlinx.coroutines.delay(55)
+                    visible++
+                }
+            }
+            Text(sparkline(history.take(visible)), Modifier.clearAndSetSemantics { },
+                style = SilicaTextStyles.captionMono, color = colors.euvCyan)
         }
     }
 }

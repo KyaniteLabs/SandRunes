@@ -141,7 +141,6 @@ data class SiliconKernelRecord(
 data class SandruneUiState(
     val activeTab: SandruneMobileTab = SandruneMobileTab.SILICON,
     val themeMode: SilicaThemeMode = SilicaThemeMode.SYSTEM,
-    val waveModeIndex: Int = 1,
     val deviceName: String = "Android Vulkan 1.4",
     val backend: AndroidBackendType = AndroidBackendType.VULKAN_1_4,
     val kernelRecords: List<SiliconKernelRecord> = SiliconKernelRecord.defaultAndroidRecords,
@@ -575,3 +574,16 @@ class SandruneEngineController : Closeable {
         previous?.close()
     }
 }
+
+internal fun mergeDraftAndTranscript(
+    originalDraft: String,
+    finalizedSegments: List<String>,
+    activeInterim: String
+): String {
+    val tail = (finalizedSegments + activeInterim).map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
+    val separator = if (tail.isNotEmpty() && originalDraft.lastOrNull()?.isWhitespace() == false) " " else ""
+    return originalDraft + separator + tail
+}
+
+internal fun acceptSpeechResult(sessionId: Long, activeSessionId: Long?, finishing: Boolean, final: Boolean) =
+    sessionId == activeSessionId && (!finishing || final)

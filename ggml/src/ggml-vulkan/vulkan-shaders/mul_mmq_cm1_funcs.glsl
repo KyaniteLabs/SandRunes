@@ -595,22 +595,25 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 // ===== Framework macros =====
 
 #ifdef MUL_MAT_ID
+#define B_IN_BOUNDS(i) ((i) < _ne1)
 #define B_IB_CALC                                                                               \
-            const u16vec2 row_idx = row_ids[buf_ib];                                            \
+            const u16vec2 row_idx = B_IN_BOUNDS(buf_ib) ? row_ids[buf_ib] : u16vec2(0);         \
             const uint ib = pos_b_ib + row_idx.y * p.batch_stride_b / BK                        \
                           + (row_idx.x % p.ne11) * p.stride_b / BK;
 #else
+#define B_IN_BOUNDS(i) (ic * BN + (i) < p.N)
 #define B_IB_CALC                                                                               \
-            const uint ib = pos_b_ib + buf_ib * p.stride_b / BK;
+            const uint ib = pos_b_ib + (B_IN_BOUNDS(buf_ib) ? buf_ib : 0u) * p.stride_b / BK;
 #endif
 
 #define PREFETCH_BLOCK(blk)                                                                     \
     [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
         const uint buf_ib = loadc_a + li * loadstride_a;                                        \
         if (buf_ib < BM) {                                                                      \
-            const uint ib = pos_a_ib + buf_ib * p.stride_a / BK;                                \
+            const uint row = ir * BM + buf_ib < p.M ? buf_ib : 0u;                              \
+            const uint ib = pos_a_ib + row * p.stride_a / BK;                                   \
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
-                /* a k step past end_k re-reads an in-bounds block; its scale is zeroed below */ \
+                /* Tail lanes re-read a valid block. STORE_BLOCK_TO_LDS zeros their scales. */  \
                 const uint ib_k = ((blk) + ks * BK < end_k) ? (ib + ks) : ib;                   \
                 pre_a[li * BK_STEP + ks] = block_a_load(ib_k, loadr_a);                         \
             }                                                                                   \
@@ -632,7 +635,7 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
         const uint buf_ib = loadc_a + li * loadstride_a;                                        \
         if (buf_ib < BM) {                                                                      \
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
-                const bool in_bounds = (blk) + ks * BK < end_k;                                 \
+                const bool in_bounds = ir * BM + buf_ib < p.M && (blk) + ks * BK < end_k;       \
                 block_a_to_shmem(pre_a[li * BK_STEP + ks], buf_ib, ks, loadr_a, in_bounds);     \
             }                                                                                   \
         }                                                                                       \
@@ -641,7 +644,7 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
         const uint buf_ib = loadc_b + li * loadstride_b;                                        \
         if (buf_ib < BN) {                                                                      \
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
-                const bool in_bounds = (blk) + ks * BK < end_k;                                 \
+                const bool in_bounds = B_IN_BOUNDS(buf_ib) && (blk) + ks * BK < end_k;          \
                 block_b_to_shmem(pre_b[li * BK_STEP + ks], buf_ib, ks, loadr_b, in_bounds);     \
             }                                                                                   \
         }                                                                                       \

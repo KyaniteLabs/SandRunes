@@ -1,0 +1,82 @@
+#version 450
+
+#include "dequant_head.glsl"
+
+layout(local_size_x = 256) in;
+
+// KosmicKrisp requires a single block layout per binding.
+#if QUANT_R == 2
+layout (binding = 0) readonly buffer A16 { A_TYPE_PACKED16 data_a_packed16[]; };
+#else
+layout (binding = 0) readonly buffer A { A_TYPE data_a[]; };
+#endif
+layout (binding = 1) writeonly buffer D { f16vec4 data_d[]; };
+layout (binding = 2) readonly buffer R { int data_rows[]; };
+
+#if QUANT_R == 2
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint bits = uint(data_a_packed16[a_offset + ib].qs[iqs / 2]);
+    const uvec4 q = (uvec4(bits) >> uvec4(0, 4, 8, 12)) & 15u;
+#if defined(DATA_A_IQ4_NL)
+    return vec4(kvalues_iq4nl[q.x], kvalues_iq4nl[q.y], kvalues_iq4nl[q.z], kvalues_iq4nl[q.w]);
+#else
+    return vec4(q) - 8.0;
+#endif
+}
+#else
+#include "dequant_funcs.glsl"
+#endif
+
+void main() {
+#ifdef NEEDS_INIT_IQ_SHMEM
+    init_iq_shmem(gl_WorkGroupSize);
+#endif
+
+    // Each invocation unpacks 16 values within one whole quantization block.
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.nel / 16) {
+        return;
+    }
+
+    // [HS, NH, KV, NS] -> [HS, KV, NH, NS]. Only the source uses the row list.
+    const uint blocks_per_head = p.M / QUANT_K;
+    const uint nh = p.K, kv = p.stride_a;
+    const uint ib = i / (QUANT_K / 16);
+    const uint block_in_head = ib % blocks_per_head;
+    const uint head_idx = ib / blocks_per_head;
+    const uint list_idx = head_idx / nh;
+    const uint head = head_idx % nh;
+    const uint dst_head = (list_idx / kv * nh + head) * kv + list_idx % kv;
+    const uint dst = (dst_head * blocks_per_head + block_in_head) * (QUANT_K / 4);
+    const uint offset = (i * 16 % QUANT_K) / QUANT_R;
+
+    uint src = ib;
+    bool valid = true;
+    if (p.stride_b != 0) {
+        const uint row = uint(data_rows[list_idx]);
+        valid = row < p.stride_b;
+        src = valid ? (row * nh + head) * blocks_per_head + block_in_head : 0;
+    }
+
+    [[unroll]] for (uint j = 0; j < 16; j += 8) {
+        const uint q = offset + j / QUANT_R;
+        vec4 a = vec4(0.0), b = vec4(0.0);
+        if (valid) {
+#if QUANT_R == 2
+            const float d = float(data_a_packed16[src].d);
+#else
+            const float d = float(data_a[src].d);
+#endif
+            a = d * dequantize4(src, q, 0);
+            b = d * dequantize4(src, q + 4 / QUANT_R, 0);
+        }
+#if QUANT_R == 2
+        // Low and high nibbles belong to opposite halves of the block.
+        data_d[dst + q / 4] = f16vec4(vec4(a.xz, b.xz));
+        data_d[dst + q / 4 + QUANT_K / 8] = f16vec4(vec4(a.yw, b.yw));
+#else
+        data_d[dst + q / 4] = f16vec4(a);
+        data_d[dst + q / 4 + 1] = f16vec4(b);
+#endif
+    }
+}

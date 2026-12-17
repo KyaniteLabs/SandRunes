@@ -1,5 +1,8 @@
 package tech.kyanitelabs.sandrune.ui
 
+import android.os.Build
+import android.os.PowerManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -12,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
@@ -27,6 +29,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -111,23 +115,22 @@ data class SiliconRoofMetrics(
         return parts.joinToString(" \u00B7 ")
     }
 
-    fun buildAccessibilitySummary(): String {
-        val pathText = if (isSLCCacheAssisted) {
-            "System-level cache assisted."
-        } else {
-            "Direct DRAM path."
-        }
-        val pct = roofPercent
-        return if (pct != null) {
-            val pctStr = String.format(Locale.US, "%.1f", pct)
-            val bwStr = bandwidthGBs?.let { String.format(Locale.US, ", %.1f gigabytes per second", it) } ?: ""
-            val tpsStr = tokensPerSecond?.let { String.format(Locale.US, ", %.1f tokens per second", it) } ?: ""
-            "Memory roof $pctStr percent on $deviceName $kernelName using ${backend.label}$bwStr$tpsStr. $pathText Full range 0 to 100 percent. Magnified vernier 98 to 100 percent. Floor 99.0 percent. Goal 99.9 percent."
-        } else {
-            val bwStr = bandwidthGBs?.let { String.format(Locale.US, "%.1f gigabytes per second", it) } ?: "unavailable"
-            "Bandwidth $bwStr on $deviceName $kernelName using ${backend.label}. $pathText"
-        }
+    val accessibilitySummary: String
+        get() = accessibilitySummary("unavailable")
+
+    internal fun accessibilitySummary(systemLevel: String): String {
+        val thermal = thermalCelsius?.let { String.format(Locale.US, "%.1f degrees Celsius", it) } ?: systemLevel
+        return listOfNotNull(
+            roofPercent?.let { String.format(Locale.US, "Memory roof %.1f percent.", it) } ?: "Memory roof unavailable.",
+            deviceName, kernelName, "using", backend.label,
+            bandwidthGBs?.let { String.format(Locale.US, "%.1f gigabytes per second.", it) } ?: "Bandwidth unavailable.",
+            tokensPerSecond?.let { String.format(Locale.US, "%.1f tokens per second.", it) },
+            if (isSLCCacheAssisted) "System-level cache assisted." else "Direct DRAM path.",
+            "Floor 99.0 percent. Goal 99.9 percent.", "Thermal state", "$thermal."
+        ).joinToString(" ").trim().replace(Regex("\\s+"), " ")
     }
+
+    fun buildAccessibilitySummary(): String = accessibilitySummary
 
     companion object {
         const val FLOOR_PERCENT: Float = 99.0f
@@ -141,17 +144,25 @@ data class SiliconRoofMetrics(
 }
 
 /**
- * Flagship Silica Reticle v4.1 Silicon Roof Gauge with Chladni backdrop and 98-100% vernier scale.
+ * Flagship Silica Reticle v6.0 Silicon Roof Gauge with Chladni backdrop and 98-100% vernier scale.
  */
 @Composable
 fun SiliconRoofGauge(
     metrics: SiliconRoofMetrics,
-    waveModeIndex: Int,
-    onCycleWaveMode: () -> Unit,
+    waveMode: ChladniMode,
     modifier: Modifier = Modifier
 ) {
     val colors = LocalSilicaColors.current
-    val shape = RoundedCornerShape(14.dp)
+    val power = LocalContext.current.getSystemService(PowerManager::class.java)
+    val thermal = if (Build.VERSION.SDK_INT >= 29 && power != null) {
+        when (power.currentThermalStatus) {
+            PowerManager.THERMAL_STATUS_NONE -> "Nominal"
+            PowerManager.THERMAL_STATUS_LIGHT -> "Fair"
+            PowerManager.THERMAL_STATUS_MODERATE -> "Warm"
+            else -> "Thermal limit"
+        }
+    } else "unavailable"
+    val shape = RoundedCornerShape(10.dp)
 
     Column(
         modifier = modifier
@@ -160,27 +171,59 @@ fun SiliconRoofGauge(
             .background(colors.dieBackground)
             .border(1.dp, colors.borderHairline, shape)
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(178.dp)
-        ) {
-            ChladniWaveCanvas(
-                modeIndex = waveModeIndex,
-                onCycleMode = onCycleWaveMode,
-                roofPercent = metrics.roofPercent,
-                isInteractive = true,
-                modifier = Modifier.matchParentSize()
-            )
-
-            ReadingOverlay(
-                metrics = metrics,
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
-            )
+        Row(Modifier.fillMaxWidth().padding(10.dp).height(180.dp)) {
+            Column(Modifier.weight(0.42f).clearAndSetSemantics {
+                contentDescription = metrics.accessibilitySummary(thermal)
+            }, horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(Modifier.fillMaxWidth().height(132.dp), contentAlignment = Alignment.Center) {
+                    Canvas(Modifier.matchParentSize()) {
+                        val r = size.minDimension * 0.39f
+                        val origin = center - Offset(r, r)
+                        val arc = Size(r*2, r*2)
+                        val stroke = Stroke(r * 0.105f)
+                        drawArc(colors.dieTrackFill, 135f, 270f, false, origin, arc, style = stroke)
+                        drawArc(colors.accentCopper, 135f, 270f * metrics.clampedFullFraction,
+                            false, origin, arc, style = stroke)
+                        repeat(12) { i ->
+                            val angle = Math.toRadians(135.0 + i * 270.0 / 11)
+                            val axis = Offset(kotlin.math.cos(angle).toFloat(), kotlin.math.sin(angle).toFloat())
+                            val end = if (i % 3 == 0) 1.22f else 1.16f
+                            drawLine(colors.dieTextMuted, center + axis * (r*1.1f), center + axis * (r*end), 1.dp.toPx())
+                        }
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(metrics.roofPercent?.let { String.format(Locale.US, "%.1f%%", it) } ?: "--%",
+                            style = SilicaTextStyles.telemetryValue, color = colors.textPrimary)
+                        Text(metrics.bandwidthGBs?.let { String.format(Locale.US, "%.1f GB/s", it) } ?: "-- GB/s",
+                            style = SilicaTextStyles.microMono, color = colors.roofVerified)
+                    }
+                }
+                Text(metrics.memoryPathBadge, style = SilicaTextStyles.captionMono, color = colors.euvCyan)
+                Text(metrics.verdict.label, style = SilicaTextStyles.microMono, color = colors.textMuted)
+                metrics.tokensPerSecond?.let {
+                    Text(String.format(Locale.US, "%.1f t/s", it), style = SilicaTextStyles.microMono,
+                        color = colors.roofVerified)
+                }
+            }
+            Canvas(Modifier.weight(0.16f).height(132.dp)) {
+                repeat(6) { i ->
+                    val tint = if (i % 2 == 0) colors.euvCyan else colors.accentCopper
+                    val y = size.height * (i + 1) / 7
+                    val d = min(5.dp.toPx(), size.width / 4)
+                    val end = y + if (i % 2 == 0) -d else d
+                    val path = Path().apply {
+                        moveTo(0f, y)
+                        lineTo(center.x - d/2, y)
+                        lineTo(center.x + d/2, end)
+                        lineTo(size.width, end)
+                    }
+                    drawPath(path, tint.copy(alpha = 0.55f), style = Stroke(1.dp.toPx()))
+                    drawCircle(tint, 2.dp.toPx(), Offset(0f, y))
+                    drawCircle(tint, 2.dp.toPx(), Offset(size.width, end))
+                }
+            }
+            ChladniWaveCanvas(waveMode, Modifier.weight(0.42f))
         }
-
         HorizontalDivider(color = colors.dieDivider, thickness = 1.dp)
 
         val pct = metrics.roofPercent
@@ -190,127 +233,6 @@ fun SiliconRoofGauge(
             ReferenceFooter(metrics = metrics)
         }
     }
-}
-
-@Composable
-private fun ReadingOverlay(
-    metrics: SiliconRoofMetrics,
-    modifier: Modifier = Modifier
-) {
-    val colors = LocalSilicaColors.current
-    val dotColor = when (metrics.verdict) {
-        SiliconRoofVerdict.GOAL_REACHED,
-        SiliconRoofVerdict.FLOOR_CLEARED -> Color(0xFF39B980)
-        SiliconRoofVerdict.CACHE_ASSISTED -> Color(0xFFE2A441)
-        SiliconRoofVerdict.BELOW_FLOOR,
-        SiliconRoofVerdict.ROOF_UNAVAILABLE -> Color(0xFFFF994C)
-    }
-
-    Column(
-        modifier = modifier.semantics(mergeDescendants = true) {
-            contentDescription = metrics.buildAccessibilitySummary()
-        },
-        verticalArrangement = Arrangement.spacedBy(5.dp)
-    ) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(dotColor)
-            )
-
-            Text(
-                text = if (metrics.roofPercent != null) "MEMORY ROOF" else "BANDWIDTH",
-                style = SilicaTextStyles.microMono,
-                color = colors.dieTextSecondary
-            )
-
-            MemoryPathPill(isSLCCacheAssisted = metrics.isSLCCacheAssisted)
-
-            metrics.thermalCelsius?.let { tempC ->
-                Text(
-                    text = String.format(Locale.US, "%.0f C", tempC),
-                    style = SilicaTextStyles.microMono,
-                    color = if (tempC >= 48f) Color(0xFFE2A441) else colors.dieTextMuted,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x14FFFFFF))
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                )
-            }
-        }
-
-        Row(
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            val pct = metrics.roofPercent
-            val bw = metrics.bandwidthGBs
-            if (pct != null) {
-                Text(
-                    text = String.format(Locale.US, "%.1f", pct),
-                    style = SilicaTextStyles.heroReading,
-                    color = colors.dieTextPrimary
-                )
-                Text(
-                    text = "%",
-                    style = SilicaTextStyles.telemetryValue.copy(fontSize = 20.sp),
-                    color = Color(0xFFF5A15E),
-                    modifier = Modifier.padding(bottom = 6.dp)
-                )
-            } else if (bw != null) {
-                Text(
-                    text = String.format(Locale.US, "%.1f", bw),
-                    style = SilicaTextStyles.bandwidthReading,
-                    color = colors.dieTextPrimary
-                )
-                Text(
-                    text = "GB/s",
-                    style = SilicaTextStyles.telemetryMono.copy(fontSize = 15.sp),
-                    color = Color(0xFFF5A15E),
-                    modifier = Modifier.padding(bottom = 6.dp)
-                )
-            } else {
-                Text(
-                    text = "--",
-                    style = SilicaTextStyles.heroReading,
-                    color = colors.dieTextMuted
-                )
-            }
-        }
-
-        Text(
-            text = "${metrics.deviceName} \u00B7 ${metrics.kernelName}",
-            style = SilicaTextStyles.captionMono,
-            color = colors.dieTextSecondary
-        )
-
-        Text(
-            text = metrics.buildRateSummaryLine(),
-            style = SilicaTextStyles.microMono,
-            color = colors.dieTextMuted
-        )
-    }
-}
-
-@Composable
-private fun MemoryPathPill(isSLCCacheAssisted: Boolean) {
-    val tint = if (isSLCCacheAssisted) Color(0xFFE2A441) else Color(0xFF39B980)
-    val label = if (isSLCCacheAssisted) "*SLC" else "DRAM"
-    Text(
-        text = label,
-        style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.SemiBold),
-        color = tint,
-        modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(tint.copy(alpha = 0.16f))
-            .border(0.8.dp, tint.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
-            .padding(horizontal = 7.dp, vertical = 2.dp)
-    )
 }
 
 @Composable
@@ -364,7 +286,7 @@ private fun DualScaleFooter(
                 drawRoundRect(color = colors.dieTrackFill, cornerRadius = r)
                 drawRoundRect(
                     brush = Brush.horizontalGradient(
-                        listOf(Color(0xFFB9612F), Color(0xFFFFB772))
+                        listOf(colors.accentCopper, colors.accentBright)
                     ),
                     size = Size(size.width * metrics.clampedFullFraction, size.height),
                     cornerRadius = r
@@ -372,7 +294,7 @@ private fun DualScaleFooter(
                 for (step in 1 until 20) {
                     val x = size.width * (step / 20f)
                     drawLine(
-                        color = Color(0xFF171718),
+                        color = colors.onAccent,
                         start = Offset(x, 0f),
                         end = Offset(x, size.height),
                         strokeWidth = 1.2f
@@ -404,7 +326,7 @@ private fun DualScaleFooter(
                 Text(
                     text = String.format(Locale.US, "%.1f%%", percent),
                     style = SilicaTextStyles.captionMono.copy(fontWeight = FontWeight.SemiBold),
-                    color = Color(0xFFFFB46D)
+                    color = colors.accentBright
                 )
             }
 
@@ -421,7 +343,7 @@ private fun DualScaleFooter(
             ) {
                 Text("98", style = SilicaTextStyles.microMono, color = colors.dieTextMuted)
                 Text("floor 99.0", style = SilicaTextStyles.microMono, color = colors.dieTextMuted)
-                Text("goal 99.9", style = SilicaTextStyles.microMono, color = Color(0xFFFFC18C))
+                Text("goal 99.9", style = SilicaTextStyles.microMono, color = colors.accentBright)
             }
         }
     }
@@ -432,12 +354,13 @@ private fun VernierRulerCanvas(
     fraction: Float,
     modifier: Modifier = Modifier
 ) {
+    val colors = LocalSilicaColors.current
     Canvas(modifier = modifier) {
         val w = max(1f, size.width)
         val baselineY = 4.dp.toPx()
 
         drawLine(
-            color = Color(0xFFB1A99C),
+            color = colors.textMuted,
             start = Offset(0f, baselineY),
             end = Offset(w, baselineY),
             strokeWidth = 1.dp.toPx()
@@ -452,23 +375,23 @@ private fun VernierRulerCanvas(
             when {
                 i == SiliconRoofMetrics.GOAL_TICK_INDEX -> {
                     tickHeightDp = 17f
-                    tickColor = Color(0xFFFFAD67)
+                    tickColor = colors.accentBright
                 }
                 i == SiliconRoofMetrics.FLOOR_TICK_INDEX -> {
                     tickHeightDp = 14f
-                    tickColor = Color(0xFF39B980)
+                    tickColor = colors.roofVerified
                 }
                 i % 20 == 0 -> {
                     tickHeightDp = 13f
-                    tickColor = Color(0xFFF0EDE6)
+                    tickColor = colors.textPrimary
                 }
                 i % 4 == 0 -> {
                     tickHeightDp = 8f
-                    tickColor = Color(0xFFB6B0A7)
+                    tickColor = colors.textMuted
                 }
                 else -> {
                     tickHeightDp = 4f
-                    tickColor = Color(0xFF77746E)
+                    tickColor = colors.lineStrong
                 }
             }
 
@@ -483,7 +406,7 @@ private fun VernierRulerCanvas(
         val clamped = max(0f, min(1f, fraction))
         val markX = w * clamped
         drawLine(
-            color = Color(0xFFFFA05A),
+            color = colors.accentCopper,
             start = Offset(markX, 0f),
             end = Offset(markX, size.height),
             strokeWidth = 2.dp.toPx()
@@ -500,7 +423,7 @@ private fun VernierRulerCanvas(
                 lineTo(cx, tipY)
                 close()
             }
-            drawPath(path = chevron, color = Color(0xFFFFAB63))
+            drawPath(path = chevron, color = colors.accentCopper)
         }
     }
 }
