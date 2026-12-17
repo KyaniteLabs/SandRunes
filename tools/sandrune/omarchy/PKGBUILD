@@ -26,6 +26,11 @@ makedepends=(
   'vulkan-headers'
 )
 optdepends=(
+  'gcc: compile native CPU and Vulkan Evolve probes'
+  'shaderc: compile GLSL for Vulkan Evolve'
+  'spirv-tools: validate Vulkan Evolve SPIR-V'
+  'vulkan-headers: compile native Vulkan Evolve probes'
+  'cuda: compile native NVIDIA Evolve probes'
   'waybar: live SandRunes status HUD module'
   'hyprland: floating sandrune-tui windowrule and Super+Shift+I binding'
   'xdg-terminal-exec: default Omarchy terminal launcher for sandrune-tui'
@@ -88,6 +93,11 @@ package() {
   install -Dm644 tools/sandrune/local_stt.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/local_stt.py"
   install -Dm644 tools/sandrune/bench_matrix.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/bench_matrix.py"
   install -Dm644 tools/sandrune/sandrune_evolve.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/sandrune_evolve.py"
+  for source in bench_memory_roof.py bench_cuda_roof.py cuda_bench.cuh cuda_roof_probe.cu \
+                bench_metal_roof.py metal_bench.h metal_roof_probe.mm \
+                vk_roof_probe.cpp evolve/metal_runner.mm evolve/cuda_runner.cu evolve/vk_runner.cpp; do
+    install -Dm644 "tools/sandrune/${source}" "${pkgdir}/usr/share/sandrune/python/tools/sandrune/${source}"
+  done
   for pyf in tools/sandrune/evolve/*.py; do
     [[ "$(basename "$pyf")" == test_* ]] && continue
     install -Dm644 "$pyf" "${pkgdir}/usr/share/sandrune/python/${pyf}"
@@ -95,6 +105,15 @@ package() {
   for pyf in tools/sandrune/verify_spirv/*.py; do
     [[ "$(basename "$pyf")" == test_* ]] && continue
     install -Dm644 "$pyf" "${pkgdir}/usr/share/sandrune/python/${pyf}"
+  done
+
+  for shader in ggml/src/ggml-vulkan/vulkan-shaders/*.{comp,glsl}; do
+    install -Dm644 "$shader" "${pkgdir}/usr/share/sandrune/python/${shader}"
+  done
+
+  for source in baremetal/include/{bm,model}.h baremetal/core/{mem,quant}.c \
+                baremetal/kernels/x86_64/avx2.c baremetal/arch/aarch64/simd_neon.c; do
+    install -Dm644 "${source}" "${pkgdir}/usr/share/sandrune/python/${source}"
   done
 
   # Omarchy Waybar & Hyprland drop-in configs

@@ -46,11 +46,15 @@ class DeviceProfile:
     notes: str = ""
     driver_backend: str = ""
     prefer_f16_b: bool = False
+    device_name: str = ""
+    device_uuid: str = ""
+    slc_bytes_override: int = 0
 
     @property
     def slc_bytes(self) -> int:
         if self.driver_backend == "apple_metal":
-            return SLC_BYTES[METAL_DEVICES[self.name][0]]
+            ref = METAL_DEVICES.get(self.name)
+            return metal_slc_floor(ref[0] if ref else self.device_name, self.slc_bytes_override)
         return 0
 
     def identity_tuple(self) -> tuple[str, str, str]:
@@ -359,12 +363,42 @@ for _key, (_model, _cores, _bw, _estimate) in METAL_DEVICES.items():
     )
 
 
+def normalize_device_name(name: str, *, metal: bool = False) -> str:
+    normalized = " ".join(name.casefold().split())
+    return normalized.removesuffix(" gpu") if metal else normalized
+
+
+def metal_slc_floor(name: str, override: int = 0) -> int:
+    normalized = normalize_device_name(name, metal=True) if isinstance(name, str) else ""
+    for model, size in SLC_BYTES.items():
+        if normalized == model.casefold():
+            return size
+    return override or (64 << 20)
+
+
+def normalize_device_uuid(value: str) -> str:
+    return value.replace("-", "").lower()
+
+
 def matches_roof_device(profile: DeviceProfile, device: dict) -> bool:
-    if device["vendor_id"] != profile.vulkan_vendor_id:
+    if type(device.get("vendor_id")) is not int or device["vendor_id"] != profile.vulkan_vendor_id:
         return False
-    name = device["name"]
-    if profile.driver_backend == "apple_metal":
-        return name.removesuffix(" GPU") == METAL_DEVICES[profile.name][0]
+    name = device.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return False
+    if profile.device_uuid:
+        uuid = device.get("device_uuid", device.get("uuid"))
+        if not isinstance(uuid, str) or normalize_device_uuid(uuid) != normalize_device_uuid(profile.device_uuid):
+            return False
+    if (profile.driver_backend == "cuda") != (device.get("driver_name") == "cuda"):
+        return False
+    metal = profile.driver_backend == "apple_metal"
+    ref = METAL_DEVICES.get(profile.name) if metal else None
+    expected = ref[0] if ref else profile.device_name
+    if expected:
+        return normalize_device_name(name, metal=metal) == normalize_device_name(expected, metal=metal)
+    if metal:
+        return False
     patterns = {
         "nvidia_turing": r"turing|tu10[246]|tu11[67]|rtx ?20[678]0|gtx ?16[56]0",
         "amd_rdna2": r"rdna ?2|navi ?2[1-4]|gfx103\w|rx ?6\d{3}\w*",
@@ -378,10 +412,7 @@ def matches_roof_device(profile: DeviceProfile, device: dict) -> bool:
 
 
 def get_device_profile(name: str) -> DeviceProfile:
-    if name not in DEVICE_PROFILES:
-        valid = ", ".join(sorted(DEVICE_PROFILES))
-        raise KeyError(f"Unknown device profile {name!r}; expected one of: {valid}")
-    return DEVICE_PROFILES[name]
+    return resolve_device_profile(name)
 
 
 _BOOTSTRAPPED_PROFILES: Dict[str, DeviceProfile] = {}
@@ -433,7 +464,8 @@ def compute_occupancy(
 ) -> OccupancyEstimate:
     """Compute theoretical SM/CU active-warp occupancy including hardware reg cliffs."""
     ws = max(1, warp_size or profile.warp_size)
-    if profile.is_intel and not profile.coopmat_support:
+    gen9_eu = profile.vendor == "intel" and not profile.coopmat_support
+    if gen9_eu:
         # Gen9 EU executes SIMD16 when <= 128 GRFs and falls back to SIMD8 (>128 GRFs spills);
         # software WARP (16 vs 32) inside mul_mm_scalar does not alter hardware EU thread count.
         hw_simd = 16 if (regs_per_thread <= 0 or regs_per_thread <= profile.max_regs_per_thread) else 8
@@ -472,7 +504,7 @@ def compute_occupancy(
             # SIMD vector register file is shared across the vector lanes of one hardware thread.
             raw_warps = profile.regs_per_sm // max(1, regs_per_thread)
             warps_by_regs = (max(1, min(profile.max_warps_per_sm, raw_warps)) // warps_per_wg) * warps_per_wg
-        elif profile.is_intel and not profile.coopmat_support:
+        elif gen9_eu:
             max_w = profile.max_warps_per_sm if regs_per_thread <= profile.max_regs_per_thread else (profile.max_warps_per_sm // 2)
             blocks_by_r = min(profile.max_blocks_per_sm, max_w // warps_per_wg)
             warps_by_regs = blocks_by_r * warps_per_wg

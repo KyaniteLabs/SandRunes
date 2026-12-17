@@ -16,36 +16,39 @@ import tempfile
 
 if __package__:
     from . import bench_memory_roof as roof
-    from .evolve.device_profiles import SLC_BYTES
+    from .evolve.device_profiles import metal_slc_floor
 else:
     import bench_memory_roof as roof
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from tools.sandrune.evolve.device_profiles import SLC_BYTES
+    from tools.sandrune.evolve.device_profiles import metal_slc_floor
 
 SCHEMA_VERSION = roof.SCHEMA_VERSION
 
 
 def build_metal_binary(source: Path, output: Path) -> None:
-    subprocess.run(
-        [
-            "xcrun",
-            "-sdk",
-            "macosx",
-            "clang++",
-            "-std=c++17",
-            "-O3",
-            "-fobjc-arc",
-            str(source),
-            "-framework",
-            "Foundation",
-            "-framework",
-            "Metal",
-            "-o",
-            str(output),
-        ],
-        check=True,
-    )
+    try:
+        subprocess.run(
+            [
+                "xcrun",
+                "-sdk",
+                "macosx",
+                "clang++",
+                "-std=c++17",
+                "-O3",
+                "-fobjc-arc",
+                str(source),
+                "-framework",
+                "Foundation",
+                "-framework",
+                "Metal",
+                "-o",
+                str(output),
+            ],
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise roof.BackendUnavailable(f"Metal compilation failed: {exc}") from exc
 
 
 def validate_metal_roof_receipt(obj, max_receipt_age_hours=roof.DEFAULT_MAX_RECEIPT_AGE_HOURS):
@@ -60,6 +63,12 @@ def validate_metal_roof_receipt(obj, max_receipt_age_hours=roof.DEFAULT_MAX_RECE
     roof.require(
         data.get("checksum_algorithm") == "FNV-1a-32", "missing FNV-1a validation"
     )
+    roof.require(data.get("throttled") is False and data.get("low_power") is False,
+                 "Metal roof collected while throttled or in low-power mode")
+    for key in ("power_before", "power_after"):
+        power = roof._strict_dict(data.get(key), key)
+        roof.require(roof._strict_int(power.get("thermal_state"), "thermal_state") in (0, 1)
+                     and power.get("low_power") is False, "invalid Metal power telemetry")
     ck = data["checksums"]
     roof.require(
         ck["stream_copy_uvec4"] == ck["fill_entropy"], "copy checksum mismatch"
@@ -74,7 +83,7 @@ def validate_metal_roof_receipt(obj, max_receipt_age_hours=roof.DEFAULT_MAX_RECE
         )
 
     size = data["config"]["size_bytes"]
-    for name in ("stream_read_uvec4", "stream_copy_uvec4"):
+    for name in ("stream_read_uvec4", "stream_read_contig", "stream_copy_uvec4"):
         verify(data[name], name)
     verify(data.get("fp16_fma"), "peak_half")
     for name, entry in data["strided_modes"].items():
@@ -84,15 +93,15 @@ def validate_metal_roof_receipt(obj, max_receipt_age_hours=roof.DEFAULT_MAX_RECE
         roof.require(entry["bytes"] == 2 * size and math.isclose(
             entry["achieved_gbs"] * entry["flops_per_byte"], entry["achieved_gflops"], rel_tol=1e-6
         ), "wrong FP32 traffic or intensity")
-    slc = SLC_BYTES.get(dev["name"].removesuffix(" GPU"))
-    roof.require(slc is not None and data.get("slc_bytes") == slc
-                 and data.get("working_set_bytes") == 2 * size > slc, "invalid Metal working set")
+    slc = metal_slc_floor(dev["name"])
+    roof.require(data.get("working_set_bytes") == 2 * size > slc, "invalid Metal working set")
     roof.require(
         data["config"]["requested_device_bytes"] == 2 * data["config"]["size_bytes"],
         "wrong working set",
     )
-    roof.independent_rates(data, fp16=False)
-    bw, _, tf, _ = roof.independent_rates(data, fp16=True)
+    cold_threshold_bytes = max(slc // 2 + 1, 64 << 20)
+    roof.independent_rates(data, fp16=False, cold_threshold_bytes=cold_threshold_bytes)
+    bw, _, tf, _ = roof.independent_rates(data, fp16=True, cold_threshold_bytes=cold_threshold_bytes)
     for field, rate in (("ci95_low_gbps", bw), ("ci95_low_tflops", tf)):
         roof.require(
             math.isclose(
@@ -131,7 +140,8 @@ def run_probe(*, device=0, cold_pool_mib=128, iters=3, reps=11, probe_bin=None):
             capture_output=True,
             text=True,
         )
-        roof.require(result.returncode == 0, result.stderr or "Metal probe failed")
+        if result.returncode:
+            raise roof.BackendUnavailable(result.stderr.strip() or "Metal probe failed")
         data = parse_receipt(result.stdout)
         cfg = data["config"]
         roof.require(

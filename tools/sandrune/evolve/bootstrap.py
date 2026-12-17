@@ -6,18 +6,21 @@ import hashlib
 import json
 import math
 import os
+import sys
 import platform
 import re
 import shutil
 import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple, Union
 
 from .device_profiles import (
     DeviceProfile,
     compute_occupancy,
+    get_device_profile,
     register_bootstrapped_profile,
+    normalize_device_uuid,
 )
 
 PROBE_VERSION = "sandrunes.probe.v1"
@@ -189,6 +192,8 @@ class RawProbeData:
     cpu_l1d_bytes: int = 32768
     probe_version: str = PROBE_VERSION
     notes: str = ""
+    device_uuid: str = ""
+    slc_bytes_override: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         raw = asdict(self)
@@ -204,7 +209,7 @@ class RawProbeData:
     def from_dict(cls, data: Mapping[str, Any], *, strict_floats: bool = False) -> "RawProbeData":
         obj = _strict_dict(data, "RawProbeData")
         expected_keys = {f for f in cls.__dataclass_fields__}
-        missing = sorted(expected_keys - set(obj.keys()))
+        missing = sorted(expected_keys - {"device_uuid", "slc_bytes_override"} - set(obj.keys()))
         extra = sorted(set(obj.keys()) - expected_keys)
         if missing:
             raise ValueError(f"RawProbeData missing fields: {missing}")
@@ -264,6 +269,8 @@ class RawProbeData:
             cpu_peak_bw_gbs=flt(obj["cpu_peak_bw_gbs"], "probe.cpu_peak_bw_gbs"),
             cpu_peak_fp16_tflops=flt(obj["cpu_peak_fp16_tflops"], "probe.cpu_peak_fp16_tflops"),
             cpu_l1d_bytes=_strict_int(obj["cpu_l1d_bytes"], "probe.cpu_l1d_bytes"),
+            device_uuid=_strict_str(obj.get("device_uuid", ""), "probe.device_uuid", allow_empty=True),
+            slc_bytes_override=_strict_int(obj.get("slc_bytes_override", 0), "probe.slc_bytes_override"),
             probe_version=probe_ver,
             notes=_strict_str(obj["notes"], "probe.notes", allow_empty=True),
         )
@@ -445,6 +452,10 @@ REFERENCE_PROBES: Dict[str, RawProbeData] = {
 
 def validate_probe_bounds(probe: RawProbeData) -> None:
     """Reject physically impossible or non-finite probe hardware parameters."""
+    if probe.device_uuid and not re.fullmatch(r"[0-9a-f]{32}", normalize_device_uuid(probe.device_uuid)):
+        raise ValueError("invalid probe.device_uuid")
+    if probe.slc_bytes_override < 0:
+        raise ValueError("probe.slc_bytes_override must be nonnegative")
     if probe.vulkan_vendor_id < 0 or probe.vulkan_vendor_id > 0xFFFFFFFF:
         raise ValueError(f"vulkan_vendor_id out of 32-bit range: {probe.vulkan_vendor_id}")
     if probe.max_workgroup_size <= 0:
@@ -563,7 +574,7 @@ def _read_cpu_host_info(cpu_arch_override: Optional[str] = None) -> Dict[str, An
     try:
         p = Path("/proc/cpuinfo")
         if p.is_file():
-            cpuinfo_text = p.read_text(encoding="utf-8", errors="ignore").lower()
+            cpuinfo_text = p.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         cpuinfo_text = ""
 
@@ -573,17 +584,9 @@ def _read_cpu_host_info(cpu_arch_override: Optional[str] = None) -> Dict[str, An
             raise ValueError(f"Unsupported --cpu-arch {cpu_arch_override!r}; expected auto or one of {sorted(_ALLOWED_CPU_ISAS)}")
         isa = req
     else:
-        tokens = set(re.findall(r"[a-z0-9_]+", cpuinfo_text))
-        if "avx512f" in tokens:
-            isa = "avx512"
-        elif "avx2" in tokens:
-            isa = "avx2"
-        elif "asimd" in tokens or "neon" in tokens:
-            isa = "neon"
-        elif "sse4_2" in tokens:
-            isa = "sse4_2"
-        elif machine in ("aarch64", "arm64"):
-            isa = "neon"
+        from .baremetal_cpu_eval import detect_host_isa
+
+        isa = detect_host_isa(hardware=True)
 
     l1d_bytes = 32768
     try:
@@ -602,7 +605,16 @@ def _read_cpu_host_info(cpu_arch_override: Optional[str] = None) -> Dict[str, An
     # Conservative analytic baseline when live memory benchmark is absent
     est_bw = min(128.0, max(12.0, float(cores) * (4.0 if isa in ("neon", "avx2", "avx512") else 2.0)))
     est_tflops = min(4.0, max(0.08, float(cores) * (0.04 if isa == "avx512" else (0.025 if isa in ("neon", "avx2") else 0.008))))
+    cpu_name = re.search(r"^(?:model name|Hardware)\s*:\s*(.+)$", cpuinfo_text, re.MULTILINE)
+    if platform.system() == "Darwin":
+        try:
+            model = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=2).strip()
+        except (OSError, subprocess.SubprocessError):
+            model = ""
+    else:
+        model = cpu_name.group(1).strip() if cpu_name else ""
     return {
+        "device_name": model or f"CPU {machine} {isa.upper()}",
         "cpu_arch": machine,
         "cpu_isa": isa,
         "cpu_cores": cores,
@@ -612,7 +624,7 @@ def _read_cpu_host_info(cpu_arch_override: Optional[str] = None) -> Dict[str, An
     }
 
 
-def _parse_vulkaninfo_summary(txt: str) -> Optional[Dict[str, Any]]:
+def _parse_vulkaninfo_summary(txt: str, device_index: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """Parse first non-CPU (or CPU fallback) Vulkan physical device from vulkaninfo text."""
     blocks = re.split(r"(?=^GPU\d+:)", txt, flags=re.MULTILINE)
     gpu_blocks = [b for b in blocks if re.match(r"^GPU\d+:", b)]
@@ -630,9 +642,15 @@ def _parse_vulkaninfo_summary(txt: str) -> Optional[Dict[str, Any]]:
             return (4, 0)
         return (3, 0)
 
-    sel = min(gpu_blocks, key=_block_priority)
+    if device_index is None:
+        sel = min(gpu_blocks, key=_block_priority)
+    else:
+        sel = next((b for b in gpu_blocks if b.startswith(f"GPU{device_index}:")), None)
+        if sel is None:
+            return None
     name_m = re.search(r"deviceName\s*=\s*(.+)", sel)
     vid_m = re.search(r"vendorID\s*=\s*(0x[0-9a-fA-F]+|\d+)", sel)
+    uuid_m = re.search(r"deviceUUID\s*=\s*([0-9a-fA-F-]+)", sel)
     drv_m = re.search(r"driverName\s*=\s*(.+)", sel)
     api_m = re.search(r"apiVersion\s*=\s*(?:\d+\s*\()?([0-9]+\.[0-9]+\.[0-9]+)", sel)
     wg_m = re.search(r"maxComputeWorkGroupInvocations\s*=\s*(\d+)", sel)
@@ -684,15 +702,18 @@ def _parse_vulkaninfo_summary(txt: str) -> Optional[Dict[str, Any]]:
     else:
         coopmat_support = features.get("cooperativeMatrix", False)
 
+    uuid = normalize_device_uuid(uuid_m.group(1)) if uuid_m else ""
     return {
+        "device_index": int(sel[3:sel.index(":")]),
         "device_name": name_m.group(1).strip() if name_m else "Unknown Vulkan Device",
         "vulkan_vendor_id": vendor_id,
+        "device_uuid": "" if set(uuid) == {"0"} else uuid,
         "device_type": dev_type,
         "driver_name": drv_m.group(1).strip() if drv_m else "",
         "api_version": api_m.group(1).strip() if api_m else "1.3.0",
         "max_workgroup_size": max(32, int(wg_m.group(1))) if wg_m else 256,
-        "min_subgroup_size": max(4, min_sg),
-        "max_subgroup_size": max(4, max_sg),
+        "min_subgroup_size": max(1, min_sg),
+        "max_subgroup_size": max(1, max_sg),
         "warp_size": max(min_sg, min(sg, max_sg)),
         "max_shmem_bytes": max(0, int(sh_m.group(1))) if sh_m else 32768,
         "int_dot_product": features.get("shaderIntegerDotProduct", False),
@@ -701,39 +722,35 @@ def _parse_vulkaninfo_summary(txt: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def _probe_vulkan_device(device_index: Optional[int] = None, timeout: float = 2.0) -> Optional[Dict[str, Any]]:
+    if not shutil.which("vulkaninfo"):
+        return None
+    try:
+        proc = subprocess.run(["vulkaninfo"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, timeout=timeout)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    return _parse_vulkaninfo_summary(proc.stdout, device_index)
+
+
 def probe_host_device(
     *,
     enable_vulkaninfo: bool = True,
     vulkan_timeout_s: float = 2.0,
     cpu_arch: Optional[str] = None,
 ) -> RawProbeData:
-    """
-    Safely probe the local host CPU and optional Vulkan device.
+    """Probe local Vulkan attributes and fall back to the host CPU."""
+    vk = _probe_vulkan_device(timeout=vulkan_timeout_s) if enable_vulkaninfo else None
+    return _host_probe_data(_read_cpu_host_info(cpu_arch_override=cpu_arch), vk)
 
-    Falls back cleanly to a pure CPU probe when vulkaninfo or a Vulkan GPU driver
-    is unavailable. Never mutates /usr or executes GPU kernels.
-    """
-    cpu_info = _read_cpu_host_info(cpu_arch_override=cpu_arch)
-    vk_parsed: Optional[Dict[str, Any]] = None
 
-    if enable_vulkaninfo and shutil.which("vulkaninfo"):
-        try:
-            proc = subprocess.run(
-                ["vulkaninfo"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=vulkan_timeout_s,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                vk_parsed = _parse_vulkaninfo_summary(proc.stdout)
-        except (subprocess.SubprocessError, OSError):
-            vk_parsed = None
-
+def _host_probe_data(cpu_info: Dict[str, Any], vk_parsed: Optional[Dict[str, Any]]) -> RawProbeData:
     if vk_parsed is None or vk_parsed.get("device_type") == "cpu":
         isa = cpu_info["cpu_isa"]
         return RawProbeData(
-            device_name=f"CPU {cpu_info['cpu_arch']} {isa.upper()}",
+            device_name=cpu_info["device_name"],
             vulkan_vendor_id=0,
             device_type="cpu",
             driver_name="cpu_simd",
@@ -780,6 +797,7 @@ def probe_host_device(
     cm_dim = 8 if (vk_parsed["vulkan_vendor_id"] == 0x106B and coop) else (16 if coop else 0)
     return RawProbeData(
         device_name=vk_parsed["device_name"],
+        device_uuid=vk_parsed["device_uuid"],
         vulkan_vendor_id=int(vk_parsed["vulkan_vendor_id"]),
         device_type=str(vk_parsed["device_type"]),
         driver_name=str(vk_parsed["driver_name"]),
@@ -830,7 +848,43 @@ def load_probe_json(source: Union[str, Path, Mapping[str, Any]]) -> RawProbeData
     else:
         obj = source
     _assert_all_finite_json(obj, "probe")
+    if isinstance(obj, dict) and obj.get("backend") == "cuda":
+        return probe_cuda_device(obj)
+    if isinstance(obj, dict) and obj.get("backend") == "metal":
+        return probe_metal_device(obj)
     return RawProbeData.from_dict(obj, strict_floats=False)
+
+
+def probe_metal_device(receipt: Mapping[str, Any]) -> RawProbeData:
+    """Derive a runtime profile from a validated native Metal roof receipt."""
+    from ..bench_metal_roof import validate_metal_roof_receipt
+
+    data = validate_metal_roof_receipt(receipt)
+    dev = data["device"]
+    cpu = _read_cpu_host_info()
+    subgroup = _strict_int(dev.get("subgroup_size"), "device.subgroup_size")
+    recommended = _strict_int(dev.get("recommended_working_set_bytes"), "device.recommended_working_set_bytes")
+    if recommended < 0:
+        raise ValueError("recommended working set must be nonnegative")
+    return RawProbeData(
+        **{key: value for key, value in cpu.items() if key != "device_name"},
+        device_name=dev["name"],
+        device_uuid=dev["device_uuid"],
+        vulkan_vendor_id=dev["vendor_id"],
+        driver_name="apple_metal",
+        api_version="Metal",
+        max_workgroup_size=_strict_int(dev.get("max_workgroup_size"), "device.max_workgroup_size"),
+        min_subgroup_size=subgroup,
+        max_subgroup_size=subgroup,
+        warp_size=subgroup,
+        max_shmem_bytes=_strict_int(dev.get("max_shmem_bytes"), "device.max_shmem_bytes"),
+        slc_bytes_override=data["slc_bytes"],
+        peak_bw_gbs=float(data["stream_read_uvec4"]["gbs"]),
+        peak_fp16_tflops=float(data["measured_peak_tflops"]),
+        vram_guard_mib=data["config"]["alloc_limit_bytes"] / (1 << 20),
+        sm_count=1,  # Metal exposes no compute-unit count.
+        notes="Native Metal limits and measured STREAM/FP16 roof. Occupancy inputs are estimates.",
+    )
 
 
 def get_reference_probe(name: str) -> RawProbeData:
@@ -845,6 +899,8 @@ def _normalize_driver_backend(probe: RawProbeData, vendor: str) -> str:
     if probe.device_type == "cpu" or probe.vulkan_vendor_id == 0:
         return "cpu"
     drv = (probe.driver_name or "").strip().lower()
+    if drv == "cuda":
+        return "cuda"
     if "kosmickrisp" in drv or "kosmic" in drv:
         return "kosmickrisp"
     if "moltenvk" in drv or "molten" in drv:
@@ -883,8 +939,12 @@ def synthesize_device_profile(probe: RawProbeData, *, prefer_f16_b: bool = False
     else:
         vendor = _VENDOR_BY_ID.get(probe.vulkan_vendor_id, f"vk_0x{probe.vulkan_vendor_id:04x}")
         driver_backend = _normalize_driver_backend(probe, vendor)
-        if vendor == "apple":
-            if driver_backend == "moltenvk":
+        if driver_backend == "cuda":
+            arch = probe.api_version
+        elif vendor == "apple":
+            if driver_backend == "apple_metal":
+                arch = "APPLE_AGX_METAL"
+            elif driver_backend == "moltenvk":
                 arch = "APPLE_AGX_MOLTENVK"
             elif driver_backend == "kosmickrisp":
                 arch = "APPLE_AGX_KOSMICKRISP"
@@ -905,7 +965,7 @@ def synthesize_device_profile(probe: RawProbeData, *, prefer_f16_b: bool = False
         else max(probe.min_subgroup_size, min(32, probe.max_subgroup_size))
     )
 
-    slug = _sanitize_slug(probe.device_name, f"unseen_{vendor}")
+    slug = f"cuda_{probe.device_uuid}" if driver_backend == "cuda" else _sanitize_slug(probe.device_name, f"unseen_{vendor}")
     if vendor == "apple" and driver_backend:
         for stale_sfx in ("_moltenvk", "_kosmickrisp", "_honeykrisp", "_metal"):
             if slug.endswith(stale_sfx):
@@ -948,6 +1008,9 @@ def synthesize_device_profile(probe: RawProbeData, *, prefer_f16_b: bool = False
         notes=probe.notes or f"Synthesized zero-knowledge profile for vendor={vendor}.",
         driver_backend=driver_backend,
         prefer_f16_b=bool(prefer_f16_b),
+        device_name=probe.device_name,
+        device_uuid=normalize_device_uuid(probe.device_uuid),
+        slc_bytes_override=probe.slc_bytes_override,
     )
     validate_device_profile_bounds(prof)
     return register_bootstrapped_profile(prof)
@@ -1176,7 +1239,7 @@ def profile_from_dict(data: Mapping[str, Any]) -> DeviceProfile:
     """Strictly deserialize DeviceProfile rejecting coerced types, bool strings, and NaN/Inf."""
     obj = _strict_dict(data, "DeviceProfile")
     expected_keys = {f for f in DeviceProfile.__dataclass_fields__}
-    optional_keys = {"driver_backend", "prefer_f16_b"}
+    optional_keys = {"driver_backend", "prefer_f16_b", "device_name", "device_uuid", "slc_bytes_override"}
     required_keys = expected_keys - optional_keys
     missing = sorted(required_keys - set(obj.keys()))
     extra = sorted(set(obj.keys()) - expected_keys)
@@ -1224,6 +1287,9 @@ def profile_from_dict(data: Mapping[str, Any]) -> DeviceProfile:
         cache_line_bytes=_strict_int(obj["cache_line_bytes"], "profile.cache_line_bytes"),
         vram_guard_mib=_strict_float(obj["vram_guard_mib"], "profile.vram_guard_mib"),
         notes=_strict_str(obj["notes"], "profile.notes", allow_empty=True),
+        device_name=_strict_str(obj.get("device_name", ""), "profile.device_name", allow_empty=True),
+        device_uuid=_strict_str(obj.get("device_uuid", ""), "profile.device_uuid", allow_empty=True),
+        slc_bytes_override=_strict_int(obj.get("slc_bytes_override", 0), "profile.slc_bytes_override"),
         driver_backend=drv_backend,
         prefer_f16_b=prefer_f16_b,
     )
@@ -1366,6 +1432,8 @@ def verify_sealed_profile(payload: Any) -> Tuple[DeviceProfile, DeviceProfile, R
     if gpu_profile.prefer_f16_b and (gpu_profile.is_cpu or not probe.fp16_support):
         raise ValueError("gpu profile prefer_f16_b requires a GPU probe with fp16_support=True")
     expected_gpu = synthesize_device_profile(probe, prefer_f16_b=gpu_profile.prefer_f16_b)
+    if "device_name" not in obj["profile"] and "device_uuid" not in obj["probe"]:
+        gpu_profile = replace(gpu_profile, device_name=probe.device_name)
     if gpu_profile != expected_gpu:
         raise ValueError("gpu profile inconsistent with sealed probe")
     expected_cpu = synthesize_cpu_fallback_profile(probe, cpu_arch=derived_cpu_arch)
@@ -1425,6 +1493,7 @@ def run_bootstrap(
     verify_profile: Optional[Union[str, Path]] = None,
     cpu_arch: Optional[str] = None,
     prefer_f16_b: bool = False,
+    backend: str = "auto",
 ) -> Dict[str, Any]:
     """Unified entrypoint for CLI `sandrune bootstrap` and `evolve bootstrap`."""
     if verify_profile is not None:
@@ -1445,6 +1514,7 @@ def run_bootstrap(
     if probe_json is not None and fixture is not None:
         raise ValueError("Specify at most one of --probe-json or --fixture")
 
+    cuda_roof = None
     if fixture is not None:
         probe = get_reference_probe(fixture)
         source_kind = f"fixture:{fixture}"
@@ -1452,7 +1522,35 @@ def run_bootstrap(
         probe = load_probe_json(probe_json)
         source_kind = f"probe_json:{probe_json}"
     else:
-        probe = probe_host_device(cpu_arch=cpu_arch)
+        from ..bench_memory_roof import BackendUnavailable
+
+        if backend in ("auto", "cuda"):
+            from ..bench_cuda_roof import discover_device, run_probe
+
+            try:
+                device = discover_device(0)
+                cuda_roof = run_probe(discovery=device)
+                probe = probe_cuda_device(cuda_roof)
+            except (BackendUnavailable, OSError, subprocess.SubprocessError):
+                if backend == "cuda":
+                    raise
+            else:
+                backend = "cuda"
+        if backend == "metal" or (backend == "auto" and sys.platform == "darwin"):
+            from ..bench_metal_roof import run_probe
+
+            try:
+                probe = probe_metal_device(run_probe())
+            except (BackendUnavailable, OSError, subprocess.SubprocessError):
+                if backend == "metal":
+                    raise
+            else:
+                backend = "metal"
+        if backend not in ("cuda", "metal"):
+            vk = _probe_vulkan_device() if backend != "cpu" else None
+            if backend == "vulkan" and (vk is None or vk["device_type"] == "cpu"):
+                raise RuntimeError("No hardware Vulkan device discovered")
+            probe = _host_probe_data(_read_cpu_host_info(cpu_arch_override=cpu_arch), vk)
         source_kind = "host_probe"
 
     sealed = seal_runtime_profile(probe, cpu_arch=cpu_arch, prefer_f16_b=prefer_f16_b)
@@ -1474,4 +1572,92 @@ def run_bootstrap(
         "cpu_fallback_profile": profile_to_dict(cpu_prof),
         "arbitration": arb,
         "sealed_payload": sealed,
+        **({key: cuda_roof[key] for key in ("ceiling_proven", "cache_assisted", "calibration_status")}
+           if backend == "cuda" and cuda_roof is not None else {}),
     }
+
+
+def probe_cuda_device(receipt: Mapping[str, Any]) -> RawProbeData:
+    from ..bench_cuda_roof import validate_cuda_roof_receipt
+
+    roof = validate_cuda_roof_receipt(receipt)
+    device = roof["device"]
+    warp = device["warp_size"]
+    cpu = _read_cpu_host_info()
+    return RawProbeData(
+        **{key: value for key, value in cpu.items() if key != "device_name"},
+        device_name=device["name"], device_uuid=device["device_uuid"], vulkan_vendor_id=0x10DE,
+        driver_name="cuda", api_version=device["arch"],
+        device_type="integrated_gpu" if device["integrated"] else "discrete_gpu",
+        uma=device["integrated"], warp_size=warp, min_subgroup_size=warp, max_subgroup_size=warp,
+        max_workgroup_size=device["max_threads_per_block"], max_shmem_bytes=device["shared_mem_per_block"],
+        shmem_banks=warp, regs_per_sm=device["regs_per_multiprocessor"],
+        max_warps_per_sm=device["max_threads_per_multiprocessor"] // warp,
+        max_blocks_per_sm=device["max_blocks_per_multiprocessor"],
+        reg_alloc_granularity=1, max_regs_per_thread=device["regs_per_block"] // warp,
+        sm_count=device["multi_processor_count"], fp16_dot2=True,
+        # Positive conservative placeholders satisfy the profile schema when the roof cannot run.
+        peak_bw_gbs=roof.get("measured_stream_gbps", 10.0),
+        peak_fp16_tflops=roof.get("peak_fp16_tflops", 0.2),
+        notes=f"CUDA calibration_status={roof['calibration_status']}; "
+              f"cache_assisted={roof['cache_assisted']}; ceiling_proven=False.",
+        vram_guard_mib=roof["config"]["alloc_limit_bytes"] / (1 << 20),
+    )
+
+
+def bootstrap_cuda_device(device, roof, max_vram_mib):
+    """Register a UUID-scoped CUDA profile using runtime limits and measured rates."""
+    from ..bench_cuda_roof import device_identity, validate_device
+
+    validate_device(device)
+    probe = probe_cuda_device(roof)
+    if device_identity(device) != device_identity(roof["device"]):
+        raise ValueError("CUDA discovery and measured roof refer to different devices")
+    return synthesize_device_profile(replace(probe, vram_guard_mib=float(max_vram_mib)))
+
+
+def discover_evolve_target(backend="auto", *, device_name=None, gpu_index=None):
+    """Resolve a backend and its live discovery data without a chip-name default."""
+    if backend == "auto" and device_name:
+        explicit = get_device_profile(device_name)
+        backend = ("cpu" if explicit.is_cpu else "metal"
+                   if explicit.driver_backend == "apple_metal" else "vulkan")
+    from ..bench_memory_roof import BackendUnavailable
+
+    if backend == "auto":
+        for kind in ("cuda", "metal", "vulkan"):
+            try:
+                return discover_evolve_target(kind, gpu_index=gpu_index)
+            except (BackendUnavailable, OSError, subprocess.SubprocessError):
+                continue
+        backend = "cpu"
+    if backend == "cuda":
+        from ..bench_cuda_roof import discover_device
+
+        if device_name is not None:
+            raise ValueError("CUDA selects a visible device with --gpu-index")
+        index = 0 if gpu_index is None else gpu_index
+        dev = discover_device(index)
+        return backend, dev["index"], dev
+    if backend == "metal":
+        if sys.platform != "darwin":
+            raise BackendUnavailable("Metal requires a Darwin host")
+        from ..bench_metal_roof import run_probe
+
+        index = 0 if gpu_index is None else gpu_index
+        measured = run_probe(device=index)
+        profile = (get_device_profile(device_name) if device_name
+                   else synthesize_device_profile(probe_metal_device(measured)))
+        return backend, index, (profile, measured)
+    if backend == "vulkan":
+        if device_name is not None:
+            # Preserve the configured remote Vulkan target for named campaigns.
+            return backend, 1 if gpu_index is None else gpu_index, get_device_profile(device_name)
+        vk = _probe_vulkan_device(gpu_index)
+        if vk is None or vk["device_type"] == "cpu":
+            raise BackendUnavailable("No hardware Vulkan device discovered")
+        probe = _host_probe_data(_read_cpu_host_info(), vk)
+        return backend, vk["device_index"], synthesize_device_profile(probe)
+    if backend == "cpu":
+        return backend, None, synthesize_cpu_fallback_profile(probe_host_device(enable_vulkaninfo=False))
+    raise ValueError(f"Unsupported Evolve backend {backend!r}")

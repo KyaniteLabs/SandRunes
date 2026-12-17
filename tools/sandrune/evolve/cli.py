@@ -5,18 +5,28 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from ..bench_memory_roof import DEFAULT_MAX_RECEIPT_AGE_HOURS, load_independent_roof, validate_generated_at
+from ..bench_memory_roof import (
+    DEFAULT_MAX_RECEIPT_AGE_HOURS, has_small_vulkan_cold_evidence, load_independent_roof, validate_generated_at,
+)
 from .bootstrap import (
     REFERENCE_PROBES,
     _reject_json_constant,
     canonical_json_dumps,
+    discover_evolve_target,
     load_sealed_profile,
     run_bootstrap,
 )
-from .device_profiles import DEVICE_PROFILES, get_device_profile, matches_roof_device
+from .device_profiles import (
+    DEVICE_PROFILES, get_device_profile, matches_roof_device, normalize_device_name, normalize_device_uuid,
+)
 from .gf2_layout import (
     CuTeSwizzle,
     GeneralShearGF2,
@@ -258,6 +268,9 @@ def _ceiling_report(receipt: Dict[str, Any], roof: Optional[Dict[str, Any]], bac
               "roof_verdict": "uncalibrated", "floor_met": False, "goal_met": False}
     if roof is None:
         return result
+    if receipt.get("admitted") is False:
+        result["calibration_status"] = "uncalibrated_candidate_not_admitted"
+        return result
     validate_generated_at(roof, max_receipt_age_hours)
     result["roof_sha256"] = hashlib.sha256(canonical_json_dumps(roof).encode("ascii")).hexdigest()
     result["calibration_status"] = "uncalibrated_missing_candidate_evidence"
@@ -268,7 +281,11 @@ def _ceiling_report(receipt: Dict[str, Any], roof: Optional[Dict[str, Any]], bac
     ):
         return result
     device = roof["device"]
-    profile = get_device_profile(receipt["device"])
+    try:
+        profile = get_device_profile(receipt["device"])
+    except KeyError:
+        result["calibration_status"] = "uncalibrated_unknown_profile"
+        return result
     if (receipt.get("backend") != backend or roof.get("backend") != backend
             or (profile.driver_backend == "apple_metal") != (backend == "metal")):
         result["calibration_status"] = "uncalibrated_backend_mismatch"
@@ -276,7 +293,12 @@ def _ceiling_report(receipt: Dict[str, Any], roof: Optional[Dict[str, Any]], bac
     if not matches_roof_device(profile, device):
         result["calibration_status"] = "uncalibrated_profile_device_mismatch"
         return result
-    if (pair.get("device_name") != device["name"] or pair.get("device_uuid") != device["device_uuid"]
+    pair_name = pair.get("device_name")
+    pair_uuid = pair.get("device_uuid")
+    metal = backend == "metal"
+    if (not isinstance(pair_name, str) or not isinstance(pair_uuid, str)
+            or normalize_device_name(pair_name, metal=metal) != normalize_device_name(device["name"], metal=metal)
+            or normalize_device_uuid(pair_uuid) != normalize_device_uuid(device["device_uuid"])
             or pair.get("timing_source") != "gpu_timestamp"):
         result["calibration_status"] = "uncalibrated_device_mismatch"
         return result
@@ -285,18 +307,21 @@ def _ceiling_report(receipt: Dict[str, Any], roof: Optional[Dict[str, Any]], bac
     m, n, k = map(int, receipt["regime"].split("|")[-1].split("x"))
     if (g.device_profile, g.op, g.quant_type) != (profile.name, receipt["op"], receipt["quant"]):
         raise ValueError("campaign genome mismatch")
-    pool = pair.get("cold_pool_bytes")
+    pool = pair.get("candidate_cold_pool_bytes")
     if backend == "metal":
-        from .metal_campaign import invocation_fields, verify_binding
-        base = KernelGenome(g.op, g.quant_type, profile.name, bm=16, bn=16, f16acc=0)
+        from .metal_campaign import baseline_metal_genome, invocation_fields, verify_binding
+        base = baseline_metal_genome(profile, g.op, g.quant_type)
         verify_binding(pair, invocation_fields(base, g, m, n, k, receipt["seed"]))
         if pair.get("throttled") is not False or pair.get("low_power") is not False:
             return result
-        pool = pair.get("working_set_bytes")
+        pool = pair.get("cold_pool_bytes")
+    measured_cold = pair.get("cache_assisted") is False or (
+        backend == "vulkan" and has_small_vulkan_cold_evidence(roof)
+    )
     diag = diagnose_ceiling_gap(
         profile, g.op, g.quant_type, m, n, k, pair["b_median_us"],
         roof_receipt=roof, max_receipt_age_hours=max_receipt_age_hours, samples_us=pair.get("samples_b_us", ()),
-        cold_pool_bytes=pool if pair.get("cache_assisted") is False else None,
+        cold_pool_bytes=pool if measured_cold else None,
         fp16_accumulation=bool(g.f16acc), activation_type=mul_mm_b_type(g, profile),
     )
     for key in ("ceiling_proven", "calibration_status", "roof_verdict", "floor_met", "goal_met"):
@@ -305,52 +330,113 @@ def _ceiling_report(receipt: Dict[str, Any], roof: Optional[Dict[str, Any]], bac
     return result
 
 
+def _native_archive_path() -> Path:
+    root = os.environ.get("XDG_STATE_HOME")
+    return (Path(root) if root else Path.home() / ".local" / "state") / "sandrune" / "evolve.json"
+
+
 def _cmd_evolve(args: argparse.Namespace) -> int:
-    archive_path = Path(args.archive)
-    archive = ConstrainedMapElitesArchive.load(archive_path)
-    prof = get_device_profile(args.device)
-    metal = args.backend == "metal"
-    if metal != (prof.driver_backend == "apple_metal"):
-        raise ValueError("select a matching --device and --backend")
-    roof = load_independent_roof(args.roof_receipt, args.backend, args.max_receipt_age_hours) if args.roof_receipt else None
-    if args.gpu_index is None:
-        args.gpu_index = 0 if metal else 1
-    if args.cold_pool_mib is None:
-        args.cold_pool_mib = 128 if metal else (64 if roof else 0)
-    if metal:
-        from .metal_campaign import run_metal_campaign
-        receipt = run_metal_campaign(archive, prof, args, roof["device"]["device_uuid"] if roof else None)
+    if args.profile:
+        target = load_sealed_profile(args.profile)[0]
+        backend = {"apple_metal": "metal", "cuda": "cuda", "cpu": "cpu"}.get(target.driver_backend, "vulkan")
+        if args.backend not in ("auto", backend):
+            raise ValueError("Backend does not match the sealed profile")
+        index = args.gpu_index
+    elif args.device and args.backend == "metal":
+        backend, index, target = "metal", args.gpu_index, get_device_profile(args.device)
     else:
-        receipt = run_evolution_campaign(
-            archive=archive,
-            profile=prof,
-            op=args.op,
-            quant_type=args.quant,
-            m=args.m,
-            n=args.n,
-            k=args.k,
-            budget=args.budget,
-            gpu_index=args.gpu_index,
-            seed=args.seed,
-            compare_random=(not args.no_random),
-            iters=args.iters,
-            rounds=args.rounds,
-            abba_rounds=args.abba_rounds,
-            archive_path=archive_path,
-            cold_pool_mib=args.cold_pool_mib,
-            certify=roof is not None,
+        backend, index, target = discover_evolve_target(
+            args.backend, device_name=args.device, gpu_index=args.gpu_index,
         )
-    receipt["backend"] = args.backend
-    receipt.update(_ceiling_report(receipt, roof, args.backend, args.max_receipt_age_hours))
+    if backend == "cpu" and args.roof_receipt:
+        raise ValueError("CPU campaigns measure their own STREAM roof")
+    roof = load_independent_roof(args.roof_receipt, backend, args.max_receipt_age_hours) if args.roof_receipt else None
+    if index is None:
+        index = roof["device"]["index"] if roof else 0
+    args.gpu_index = index
+    args.op = args.op or ("mul_mat_vecq" if backend != "metal" else "mul_mat_vec_fp")
+    args.quant = args.quant or ("f16" if backend == "metal" else "q8_0")
+    vector = args.op in ("mul_mat_vecq", "mul_mat_vec_fp")
+    if backend != "cuda":
+        args.m = args.m if args.m is not None else (512 if backend == "cpu" else 4096)
+        args.n = args.n if args.n is not None else (1 if vector else 512)
+        args.k = args.k if args.k is not None else (4096 if vector else 14336)
+
+    if backend == "cpu":
+        from .baremetal_cpu_eval import search_baremetal_cpu_kernels
+
+        if not vector or args.n != 1:
+            raise ValueError("The native CPU campaign requires matvec with n=1")
+        receipt = search_baremetal_cpu_kernels(
+            args.quant, m=args.m, k=args.k, budget=args.budget, rounds=max(7, args.rounds),
+            iters_per_sample=args.iters, seed=args.seed, cold_pool_mib=args.cold_pool_mib or 0,
+            stream_rounds=max(7, args.rounds),
+        )
+        print(json.dumps({**receipt, "backend": "cpu"}, indent=2, allow_nan=False))
+        return 0
+
+    archive_path = (Path(args.archive) if args.archive else
+                    DEFAULT_ARCHIVE_PATH if args.device else _native_archive_path())
+    archive = ConstrainedMapElitesArchive.load(archive_path)
+    if backend == "cuda":
+        from .cuda_campaign import run_cuda_campaign
+
+        if args.profile:
+            from ..bench_cuda_roof import discover_device
+
+            selected = discover_device(index)
+            if not matches_roof_device(target, {**selected, "vendor_id": 0x10DE, "driver_name": "cuda"}):
+                raise ValueError("Live CUDA device does not match the sealed profile")
+            target = selected
+        receipt = run_cuda_campaign(archive, target, args, roof=roof)
+    elif backend == "metal":
+        from .metal_campaign import run_metal_campaign
+
+        if args.profile or not isinstance(target, tuple):
+            profile = target
+        else:
+            profile, measured_roof = target
+            roof = roof or measured_roof
+        if args.cold_pool_mib is None:
+            args.cold_pool_mib = 128
+        receipt = run_metal_campaign(archive, profile, args, roof["device"]["device_uuid"] if roof else None)
+        if roof:
+            receipt["roof"] = roof
+    else:
+        with tempfile.TemporaryDirectory(prefix="sandrune-vulkan-") as temp:
+            binary = None
+            if args.device is None and (not args.profile or not os.environ.get("SANDRUNE_EVOLVE_HOST")):
+                compiler = shutil.which("c++")
+                if compiler is None:
+                    raise RuntimeError("Local Vulkan evaluation requires a C++ compiler")
+                binary = Path(temp) / "vk_runner"
+                subprocess.run([compiler, "-O2", "-std=c++17", str(Path(__file__).with_name("vk_runner.cpp")),
+                                "-ldl", "-o", str(binary)], check=True, timeout=180)
+            receipt = run_evolution_campaign(
+                archive=archive, profile=target, op=args.op, quant_type=args.quant,
+                m=args.m, n=args.n, k=args.k, budget=args.budget, gpu_index=index,
+                seed=args.seed, compare_random=not args.no_random, iters=args.iters,
+                rounds=args.rounds, abba_rounds=args.abba_rounds, archive_path=archive_path,
+                local_runner=binary, max_vram_mib=args.max_vram_mib,
+                cold_pool_mib=args.cold_pool_mib if args.cold_pool_mib is not None else (roof["config"]["size_mib"] if roof else 0),
+                certify=roof is not None or binary is not None,
+            )
+    receipt["backend"] = backend
+    if backend in ("metal", "vulkan"):
+        receipt.update(_ceiling_report(receipt, roof, backend, args.max_receipt_age_hours))
     archive.save(archive_path)
     print(json.dumps(receipt, indent=2, allow_nan=False))
     return 0
 
 
 def _cmd_archive_report(args: argparse.Namespace) -> int:
-    archive_path = Path(args.archive)
+    archive_path = Path(args.archive) if args.archive else _native_archive_path()
+    if args.archive is None and not archive_path.is_file():
+        archive_path = DEFAULT_ARCHIVE_PATH
     archive = ConstrainedMapElitesArchive.load(archive_path)
     roof = load_independent_roof(args.roof_receipt, args.backend, args.max_receipt_age_hours) if args.roof_receipt else None
+    if args.profile:
+        load_sealed_profile(args.profile)
     if not archive.regimes:
         print(json.dumps(_ceiling_report({}, roof, args.backend, args.max_receipt_age_hours), sort_keys=True))
         print(f"Archive empty at {archive_path}")
@@ -449,12 +535,13 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
     try:
         res = run_bootstrap(
             probe_json=args.probe_json,
+            backend=args.backend,
             fixture=args.fixture,
             out_profile=args.out_profile,
             verify_profile=args.verify_profile,
             cpu_arch=args.cpu_arch,
         )
-    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+    except (OSError, RuntimeError, ValueError, KeyError, json.JSONDecodeError) as exc:
         if args.json:
             print(canonical_json_dumps({"verified": False, "error": str(exc)}, indent=2))
         else:
@@ -585,9 +672,9 @@ def _cmd_unified_gate(args: argparse.Namespace) -> int:
 
 
 def _cmd_baremetal_cpu(args: argparse.Namespace) -> int:
-    from .baremetal_cpu_eval import evolve_baremetal_cpu
+    from .baremetal_cpu_eval import search_baremetal_cpu_kernels
 
-    report = evolve_baremetal_cpu(
+    report = search_baremetal_cpu_kernels(
         args.quant,
         isa=args.isa,
         m=args.m,
@@ -640,17 +727,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp_sw.set_defaults(func=_cmd_prefilter_sweep)
 
     sp_ev = sub.add_parser("evolve", help="Run live constrained MAP-Elites + equal-budget random search campaign")
-    sp_ev.add_argument("--archive", default=str(DEFAULT_ARCHIVE_PATH))
-    sp_ev.add_argument("--device", default="nvidia_turing")
-    sp_ev.add_argument("--op", required=True)
-    sp_ev.add_argument("--quant", required=True)
-    sp_ev.add_argument("--m", type=int, default=4096)
-    sp_ev.add_argument("--n", type=int, default=512)
-    sp_ev.add_argument("--k", type=int, default=14336)
+    sp_ev.add_argument("--archive", type=Path)
+    sp_ev.add_argument("--backend", choices=("auto", "cuda", "metal", "vulkan", "cpu"), default="auto")
+    sp_ev.add_argument("--device", help="Named legacy profile. Omit for live discovery")
+    sp_ev.add_argument("--op")
+    sp_ev.add_argument("--quant")
+    sp_ev.add_argument("--m", type=int)
+    sp_ev.add_argument("--n", type=int)
+    sp_ev.add_argument("--k", type=int)
     sp_ev.add_argument("--budget", type=int, default=16)
     sp_ev.add_argument("--gpu-index", type=int)
-    sp_ev.add_argument("--metal-runner", type=Path)
+    sp_ev.add_argument("--max-vram-mib", type=int, default=128,
+                       help="Peak CUDA/Vulkan device memory budget in MiB")
+    sp_ev.add_argument("--roof-size-mib", type=int, help="MiB per CUDA roof buffer")
     sp_ev.add_argument("--cold-pool-mib", type=int)
+    sp_ev.add_argument("--metal-runner", type=Path)
     sp_ev.add_argument("--seed", type=int, default=42)
     sp_ev.add_argument("--iters", type=int, default=10)
     sp_ev.add_argument("--rounds", type=int, default=5)
@@ -659,9 +750,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ev.set_defaults(func=_cmd_evolve)
 
     sp_rep = sub.add_parser("archive-report", help="Summarize populated archive and ABBA receipts")
-    sp_rep.add_argument("--archive", default=str(DEFAULT_ARCHIVE_PATH))
+    sp_rep.add_argument("--archive", type=Path)
+    sp_rep.add_argument("--backend", choices=("metal", "vulkan"), default="vulkan")
     for command in (sp_ev, sp_rep):
-        command.add_argument("--backend", choices=("vulkan", "metal"), default="vulkan")
+        command.add_argument("--profile", type=Path, help="Sealed runtime device profile")
         command.add_argument("--max-receipt-age-hours", type=float, default=DEFAULT_MAX_RECEIPT_AGE_HOURS)
         command.add_argument("--roof-receipt", type=Path)
     sp_rep.set_defaults(func=_cmd_archive_report)
@@ -685,7 +777,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_kg.set_defaults(func=_cmd_verify_kill_gate)
 
     sp_bs = sub.add_parser("bootstrap", help="Zero-knowledge unseen-chip bootstrap + CPU NEON/AVX2 fallback arbitration")
-    sp_bs.add_argument("--probe-json", default=None, help="Path to RawProbeData JSON file")
+    sp_bs.add_argument("--backend", choices=["auto", "cuda", "metal", "vulkan", "cpu"], default="auto")
+    sp_bs.add_argument("--probe-json", default=None, help="Raw probe JSON or native Metal/CUDA roof receipt")
     sp_bs.add_argument("--fixture", default=None, choices=sorted(REFERENCE_PROBES), help="Synthetic unseen-chip reference probe")
     sp_bs.add_argument("--out-profile", default=None, help="Write sealed sandrunes.device_profile.v1 JSON file")
     sp_bs.add_argument("--verify-profile", default=None, help="Verify an existing sealed profile JSON fail-closed")
@@ -727,7 +820,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_bm.add_argument("--threads", type=int, default=0, help="Worker threads (0 = auto online cores)")
     sp_bm.add_argument("--cold-pool-mib", type=int, default=0, help="Cold weight buffer rotation pool size in MiB (0 = single buffer)")
     sp_bm.add_argument("--stream-size-mib", type=int, default=64, help="Per-array MiB for empirical STREAM roof probe")
-    sp_bm.add_argument("--stream-rounds", type=int, default=5, help="Measured rounds for empirical STREAM roof probe")
+    sp_bm.add_argument("--stream-rounds", type=int, default=7, help="Measured rounds for empirical STREAM roof probe")
     sp_bm.add_argument("--no-stream-roof", action="store_true", help="Skip empirical STREAM roof probe")
     sp_bm.add_argument("--seed", type=int, default=42)
     sp_bm.add_argument("--json-out", default="")
@@ -740,4 +833,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (ValueError, RuntimeError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2

@@ -23,6 +23,8 @@ import statistics
 import subprocess
 import tempfile
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -114,6 +116,33 @@ def _host_available_ram_bytes() -> Optional[int]:
             pass
 
     return None
+
+
+@lru_cache(maxsize=1)
+def host_cache_bytes() -> int:
+    """Bound cache residency using distinct data and unified cache instances."""
+    caches = {}
+    for index in Path("/sys/devices/system/cpu").glob("cpu[0-9]*/cache/index*"):
+        try:
+            if (index / "type").read_text().strip() not in ("Data", "Unified"):
+                continue
+            key = ((index / "level").read_text(), (index / "shared_cpu_list").read_text())
+            size = (index / "size").read_text().strip()
+            unit = {"K": 1 << 10, "M": 1 << 20}.get(size[-1:], 1)
+            caches[key] = int(size[:-1] if unit > 1 else size) * unit
+        except (OSError, ValueError):
+            return 0
+    if caches:
+        return sum(caches.values())
+    try:
+        cache = os.sysconf("SC_LEVEL3_CACHE_SIZE")
+    except (OSError, ValueError):
+        cache = 0
+    return max(0, cache)
+
+
+def generated_at() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def compute_cold_pool_slots(weight_bytes: int, cold_pool_mib: int = 0) -> int:
@@ -456,15 +485,19 @@ QUANT_LAYOUT: Dict[str, Dict[str, Any]] = {
 }
 
 
-def detect_host_isa() -> str:
-    """Detect the highest supported bare-metal CPU SIMD ISA on the current host."""
+def detect_host_isa(*, hardware: bool = False) -> str:
+    """Detect the hardware ISA or the fastest ISA supported by the code generator."""
     mach = platform.machine().lower()
     if mach in ("aarch64", "arm64"):
         return "neon"
     if mach in ("x86_64", "amd64"):
         feats = _host_cpu_features()
+        if hardware and "avx512f" in feats:
+            return "avx512"
         if "avx2" in feats and "fma" in feats:
             return "avx2"
+        if hardware and "sse4_2" in feats:
+            return "sse4_2"
     return "scalar"
 
 
@@ -574,6 +607,9 @@ class CpuAbbaResult:
     effective_working_set_bytes: int = 0
     effective_working_set_mib: float = 0.0
     cache_assisted: bool = True
+    samples_b_us: Tuple[float, ...] = ()
+    candidate_weight_bytes: int = 0
+    generated_at: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -1592,7 +1628,8 @@ static void bm_pool_exec(
 static double bench_one(
     bm_pool_t * pool, matvec_pair_t kp, const void * w, const void * xq, float * y,
     uint32_t m, uint32_t k, uint32_t iters,
-    size_t w_slot_bytes, uint32_t w_pool_slots, uint32_t * slot_cursor
+    size_t w_slot_bytes, uint32_t w_pool_slots, uint32_t * slot_cursor,
+    unsigned char * seen, uint32_t * seen_count
 ) {{
     const uint32_t start_slot = (w_pool_slots > 1u && slot_cursor) ? (*slot_cursor % w_pool_slots) : 0u;
     double t0 = now_us();
@@ -1600,6 +1637,13 @@ static double bench_one(
     double t1 = now_us();
     if (w_pool_slots > 1u && slot_cursor) {{
         *slot_cursor = (*slot_cursor + iters) % w_pool_slots;
+    }}
+    if (seen) {{
+        for (uint32_t i = 0; i < iters && i < w_pool_slots && *seen_count < w_pool_slots; ++i) {{
+            uint32_t slot = (start_slot + i) % w_pool_slots;
+            *seen_count += !seen[slot];
+            seen[slot] = 1;
+        }}
     }}
     return (t1 - t0) / (double)iters;
 }}
@@ -1752,34 +1796,41 @@ int main(int argc, char ** argv) {{
         return 3;
     }}
 
+    unsigned char * seen_b = calloc(pool_slots, 1u);
+    if (!seen_b) {{
+        bm_pool_destroy(&pool);
+        return 3;
+    }}
+    uint32_t visited_b = 0;
     for (uint32_t rd = 0u; rd < rounds; ++rd) {{
         if ((rd & 1u) == 0u) {{
             /* ABBA */
-            sa[rd * 2u + 0u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
-            sb[rd * 2u + 0u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
-            sb[rd * 2u + 1u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
-            sa[rd * 2u + 1u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
+            sa[rd * 2u + 0u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters, slot_bytes, pool_slots, &slot_cursor, NULL, NULL);
+            sb[rd * 2u + 0u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters, slot_bytes, pool_slots, &slot_cursor, seen_b, &visited_b);
+            sb[rd * 2u + 1u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters, slot_bytes, pool_slots, &slot_cursor, seen_b, &visited_b);
+            sa[rd * 2u + 1u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters, slot_bytes, pool_slots, &slot_cursor, NULL, NULL);
         }} else {{
             /* BAAB */
-            sb[rd * 2u + 0u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
-            sa[rd * 2u + 0u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
-            sa[rd * 2u + 1u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
-            sb[rd * 2u + 1u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters, slot_bytes, pool_slots, &slot_cursor);
+            sb[rd * 2u + 0u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters, slot_bytes, pool_slots, &slot_cursor, seen_b, &visited_b);
+            sa[rd * 2u + 0u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters, slot_bytes, pool_slots, &slot_cursor, NULL, NULL);
+            sa[rd * 2u + 1u] = bench_one(&pool, kp_a, w_buf, x_q, y_a, m, k, iters, slot_bytes, pool_slots, &slot_cursor, NULL, NULL);
+            sb[rd * 2u + 1u] = bench_one(&pool, kp_b, w_buf, x_q, y_b, m, k, iters, slot_bytes, pool_slots, &slot_cursor, seen_b, &visited_b);
         }}
     }}
 
     bm_pool_destroy(&pool);
 
+    free(seen_b);
     const uint64_t timed_slot_visits = (uint64_t)rounds * 4ull * (uint64_t)iters;
     const uint32_t visited_slots = (timed_slot_visits < (uint64_t)pool_slots)
         ? (uint32_t)(timed_slot_visits > 0ull ? timed_slot_visits : 1ull)
         : pool_slots;
     const size_t effective_ws_bytes = (size_t)visited_slots * slot_bytes + (size_t)nb * sizeof({x_t}) + (size_t)m * sizeof(float);
-    printf("{{\\"threads\\":%u,\\"cold_pool_slots\\":%u,\\"cold_pool_visited_slots\\":%u,\\"effective_working_set_bytes\\":%zu,"
+    printf("{{\\"candidate_visited_slots\\":%u,\\"threads\\":%u,\\"cold_pool_slots\\":%u,\\"cold_pool_visited_slots\\":%u,\\"effective_working_set_bytes\\":%zu,"
            "\\"a_nmse\\":%.12e,\\"b_nmse\\":%.12e,\\"a_max_abs\\":%.12e,\\"b_max_abs\\":%.12e,"
            "\\"a_max_rel\\":%.12e,\\"b_max_rel\\":%.12e,\\"max_ab_rel\\":%.12e,"
            "\\"a_nan\\":%d,\\"b_nan\\":%d,\\"max_ab_diff\\":%.12e,\\"a_samples_us\\":[",
-           n_threads, pool_slots, visited_slots, effective_ws_bytes, a_nmse, b_nmse, a_ma, b_ma, a_mr, b_mr, max_ab_rel, a_nan, b_nan, max_ab);
+           visited_b, n_threads, pool_slots, visited_slots, effective_ws_bytes, a_nmse, b_nmse, a_ma, b_ma, a_mr, b_mr, max_ab_rel, a_nan, b_nan, max_ab);
     for (uint32_t i = 0u; i < rounds * 2u; ++i) {{
         if (i > 0u) printf(",");
         printf("%.6f", sa[i]);
@@ -2010,16 +2061,30 @@ int main(int argc, char ** argv) {{
     (void)stream_dispatch(&pool, OP_COPY);
     (void)stream_dispatch(&pool, OP_TRIAD);
 
+    double expected = 5.0;
     for (uint32_t rd = 0u; rd < rounds; ++rd) {{
         t_read[rd] = stream_dispatch(&pool, OP_READ);
         double rsum = 0.0;
         for (uint32_t t = 0u; t < n_threads; ++t) rsum += partials[t];
+        if (rsum != expected * (double)n_elems) return 5;
         sink += rsum * 1e-12;
 
         t_copy[rd] = stream_dispatch(&pool, OP_COPY);
+        double copy_sum = 0.0;
+        for (size_t i = 0; i < n_elems; ++i) copy_sum += c[i];
+        if (copy_sum != expected * (double)n_elems) return 5;
         sink += c[0] * 1e-12;
 
         t_triad[rd] = stream_dispatch(&pool, OP_TRIAD);
+        expected = 2.0 + 3.0 * expected;
+        /* Reset outside the timed region to keep exact sums for any round count. */
+        double triad_sum = 0.0;
+        for (size_t i = 0; i < n_elems; ++i) {{
+            triad_sum += a[i];
+            a[i] = 5.0;
+        }}
+        if (triad_sum != expected * (double)n_elems) return 5;
+        expected = 5.0;
         sink += a[0] * 1e-12;
     }}
 
@@ -2070,6 +2135,9 @@ def measure_cpu_stream_roof(
     if type(rounds) is not int or rounds < 1:
         raise ValueError(f"rounds must be a positive integer, got {rounds!r}")
 
+    available = _host_available_ram_bytes()
+    if available is not None and 3 * (size_mib << 20) > available // 4:
+        raise ValueError("CPU STREAM arrays exceed the available memory guard")
     compiler = cc if cc is not None else detect_compiler()
     host_mach = platform.machine().lower()
     host_isa = detect_host_isa()
@@ -2109,12 +2177,14 @@ def measure_cpu_stream_roof(
 
     payload = json.loads(r_res.stdout.strip())
     arr_bytes = float(payload["array_bytes"])
+    cache_bytes = host_cache_bytes()
     read_us = [float(v) for v in payload["read_samples_us"]]
     copy_us = [float(v) for v in payload["copy_samples_us"]]
     triad_us = [float(v) for v in payload["triad_samples_us"]]
 
     if (
-        not read_us or not copy_us or not triad_us
+        not (len(read_us) == len(copy_us) == len(triad_us) == rounds)
+        or arr_bytes != size_mib * 2**20 or payload["threads"] != eff_threads
         or not math.isfinite(arr_bytes) or arr_bytes <= 0.0
         or any((not math.isfinite(v) or v <= 0.0) for v in (*read_us, *copy_us, *triad_us))
     ):
@@ -2145,6 +2215,13 @@ def measure_cpu_stream_roof(
         "threads": int(payload["threads"]),
         "size_mib": size_mib,
         "array_bytes": int(payload["array_bytes"]),
+        "generated_at": generated_at(),
+        "backend": "cpu",
+        "validation_ok": True,
+        "checksums": {"read": 5 * int(arr_bytes) // 8, "copy": 5 * int(arr_bytes) // 8,
+                      "triad": 17 * int(arr_bytes) // 8},
+        "cache_bytes": cache_bytes,
+        "cache_assisted": cache_bytes <= 0 or arr_bytes < COLD_DRAM_THRESHOLD_BYTES or arr_bytes <= cache_bytes,
         "rounds": rounds,
         "stream_read_gbps": round(read_peak, 4),
         "stream_copy_gbps": round(copy_peak, 4),
@@ -2383,7 +2460,8 @@ def evaluate_abba_pair(
     run_visited_slots = int(payload.get("cold_pool_visited_slots", min(run_pool_slots, max(1, rounds * 4 * iters_per_sample))))
     run_ws_bytes = int(payload.get("effective_working_set_bytes", effective_ws_bytes))
     run_ws_mib = round(run_ws_bytes / (1024.0 * 1024.0), 4)
-    run_cache_assisted = bool(run_ws_bytes < COLD_DRAM_THRESHOLD_BYTES)
+    cache_bytes = host_cache_bytes()
+    run_cache_assisted = cache_bytes <= 0 or run_ws_bytes < COLD_DRAM_THRESHOLD_BYTES or run_ws_bytes <= cache_bytes
     a_gflops = (flops / (a_med * 1e-6)) / 1e9 if a_med > 0.0 else 0.0
     b_gflops = (flops / (b_med * 1e-6)) / 1e9 if b_med > 0.0 else 0.0
     a_gbps = (total_bytes / (a_med * 1e-6)) / 1e9 if a_med > 0.0 else 0.0
@@ -2424,6 +2502,9 @@ def evaluate_abba_pair(
         effective_working_set_bytes=run_ws_bytes,
         effective_working_set_mib=run_ws_mib,
         cache_assisted=run_cache_assisted,
+        samples_b_us=tuple((lo + hi) / 2 for lo, hi in zip(b_samples[::2], b_samples[1::2])),
+        candidate_weight_bytes=int(payload["candidate_visited_slots"]) * int(traffic["weight_bytes"]),
+        generated_at=generated_at(),
     )
 
 
@@ -2471,6 +2552,9 @@ def measure_aa_noise_floor(
         "baseline_median_us": round(aa.a_median_us, 4),
         "baseline_gbps": round(aa.a_gbps, 4),
         "max_ab_diff": aa.max_ab_diff,
+        "samples_us": aa.samples_b_us,
+        "candidate_weight_bytes": aa.candidate_weight_bytes,
+        "generated_at": aa.generated_at,
     }
 
 
@@ -2564,7 +2648,7 @@ def search_baremetal_cpu_kernels(
     cc: Optional[str] = None,
     measure_stream_roof: bool = True,
     stream_size_mib: int = 64,
-    stream_rounds: int = 5,
+    stream_rounds: int = 7,
 ) -> Dict[str, Any]:
     """Adaptive evolutionary search over native bare-metal CPU matvec kernels with A/A noise gating."""
     if quant_type not in VALID_QUANTS:
@@ -2725,16 +2809,51 @@ def search_baremetal_cpu_kernels(
     dram_resident_shape = bool(
         (not measured_cache_assisted) and (measured_ws_bytes >= COLD_DRAM_THRESHOLD_BYTES)
     )
+    samples = best_eval.samples_b_us if best_eval else aa_cal.get("samples_us", ())
+    if samples and all(math.isfinite(t) and t > 0 for t in samples):
+        best_gbps = traffic["total_bytes"] / (1000 * statistics.median(samples))
     pct_stream_roof: Optional[float] = (
         round((best_gbps / empirical_dram_roof_gbps) * 100.0, 2)
         if (empirical_dram_roof_gbps is not None and empirical_dram_roof_gbps > 0.0)
         else None
     )
     calibration_status = classify_calibration_status(pct_stream_roof, measured_ws_bytes)
+    candidate_weight_bytes = best_eval.candidate_weight_bytes if best_eval else aa_cal.get("candidate_weight_bytes", 0)
+    cache_bytes = host_cache_bytes()
+    certified_pct = None
+    if (stream_roof and stream_roof.get("validation_ok") is True and stream_roof.get("rounds", 0) >= 7
+            and stream_roof.get("cache_assisted") is False and dram_resident_shape
+            and cache_bytes > 0 and candidate_weight_bytes > cache_bytes
+            and candidate_weight_bytes >= COLD_DRAM_THRESHOLD_BYTES
+            and len(samples) >= 7 and all(math.isfinite(t) and t > 0 for t in samples)):
+        from ..bench_memory_roof import validate_generated_at
+
+        try:
+            validate_generated_at(stream_roof)
+            validate_generated_at({"generated_at": best_eval.generated_at if best_eval else aa_cal.get("generated_at")})
+        except RuntimeError:
+            calibration_status = "uncalibrated_stale_evidence"
+        else:
+            certified_pct = traffic["total_bytes"] / (1000 * max(samples) * empirical_dram_roof_gbps) * 100
+    floor_met = (certified_pct is not None and certified_pct >= ROOF_FLOOR_PCT
+                 and calibration_status == "valid_dram_bound")
+    goal_met = floor_met and certified_pct >= ROOF_GOAL_PCT
 
     return {
+        "backend": "cpu",
+        "generated_at": generated_at(),
+        "ceiling_proven": goal_met,
+        "ceiling_ci_low_pct": certified_pct,
+        "candidate_weight_bytes": candidate_weight_bytes,
+        "floor_met": floor_met,
+        "goal_met": goal_met,
+        "roof_verdict": "goal_met" if goal_met else "floor_met" if floor_met else (
+            "anomaly_over_100" if calibration_status in ("roof_under_calibrated", "cache_assisted_over_100")
+            else "below_floor" if certified_pct is not None else "uncalibrated"
+        ),
         "quant_type": quant_type,
         "isa": base.isa,
+        "host_isa": detect_host_isa(hardware=True),
         "threads": eff_threads,
         "cold_pool_mib": cold_pool_mib,
         "cold_pool_slots": pool_slots,
@@ -2758,18 +2877,8 @@ def search_baremetal_cpu_kernels(
         "calibration_status": calibration_status,
         "roof_floor_pct": ROOF_FLOOR_PCT,
         "roof_goal_pct": ROOF_GOAL_PCT,
-        "meets_roof_floor": bool(
-            dram_resident_shape
-            and calibration_status == "valid_dram_bound"
-            and pct_stream_roof is not None
-            and pct_stream_roof >= ROOF_FLOOR_PCT
-        ),
-        "meets_roof_goal": bool(
-            dram_resident_shape
-            and calibration_status == "valid_dram_bound"
-            and pct_stream_roof is not None
-            and pct_stream_roof >= ROOF_GOAL_PCT
-        ),
+        "meets_roof_floor": floor_met,
+        "meets_roof_goal": goal_met,
         "best_genome": best_genome.canonical_dict(),
         "best_genome_id": best_genome.genome_id(),
         "best_speedup_pct": round(best_speedup, 4),
@@ -2801,7 +2910,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--threads", type=int, default=0, help="Worker threads (0 = auto online cores)")
     ap.add_argument("--cold-pool-mib", type=int, default=0, help="Cold weight buffer rotation pool size in MiB (0 = single buffer)")
     ap.add_argument("--stream-size-mib", type=int, default=64, help="Per-array size in MiB for empirical STREAM roof probe")
-    ap.add_argument("--stream-rounds", type=int, default=5, help="Measured rounds for empirical STREAM roof probe")
+    ap.add_argument("--stream-rounds", type=int, default=7, help="Measured rounds for empirical STREAM roof probe")
     ap.add_argument("--no-stream-roof", action="store_true", help="Skip empirical CPU STREAM roof probe")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--json-out", type=Path, default=None)

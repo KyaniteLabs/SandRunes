@@ -782,7 +782,8 @@ class TestFlywheelController(unittest.TestCase):
         )
         mock_abba_json = json.dumps({
             "mode": "abba",
-            "device_name": "NVIDIA GeForce RTX 2060",
+            "device_name": adreno_prof.device_name,
+            "vendor_id": adreno_prof.vulkan_vendor_id,
             "vram_peak_mib": 32.0,
             "ab_parity_ok": True,
             "max_ab_diff": 0.001,
@@ -794,7 +795,7 @@ class TestFlywheelController(unittest.TestCase):
         })
         with mock.patch("tools.sandrune.evolve.hardware_eval.ensure_remote_vk_runner", return_value="/tmp/vk_runner"), \
              mock.patch("tools.sandrune.evolve.hardware_eval._upload_spv", return_value="/tmp/fake.spv"), \
-             mock.patch("tools.sandrune.evolve.hardware_eval.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=mock_abba_json, stderr="")):
+             mock.patch("tools.sandrune.evolve.hardware_eval.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=mock_abba_json, stderr="")) as runner:
             ab_unseen = hardware_eval.run_remote_abba(
                 adreno_base, fake_em, adreno_cand, fake_em, 1024, 32, 1024, profile=adreno_prof
             )
@@ -803,6 +804,10 @@ class TestFlywheelController(unittest.TestCase):
             # Also resolves without explicit profile= via bootstrap registration
             ab_unseen2 = hardware_eval.run_remote_abba(adreno_base, fake_em, adreno_cand, fake_em, 1024, 32, 1024)
             self.assertTrue(ab_unseen2.ok)
+            wrong_device = dict(json.loads(mock_abba_json), device_name="NVIDIA GeForce RTX 2060", vendor_id=0x10DE)
+            runner.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(wrong_device), stderr="")
+            with self.assertRaisesRegex(RuntimeError, "does not match the probed profile"):
+                hardware_eval.run_remote_abba(adreno_base, fake_em, adreno_cand, fake_em, 1024, 32, 1024)
 
         # P1-6: Malformed JSON measurements and <=0/NaN medians reject fail-closed (never substitute baseline)
         with self.assertRaises(ValueError):
@@ -1164,7 +1169,7 @@ class TestFlywheelController(unittest.TestCase):
         # 3. Portable hardware_eval dispatch for non-Intel/non-NVIDIA UMA devices (Apple M1)
         vk_env, dev_args = hardware_eval._vk_env_and_device_args(0, profile=prof_uncal)
         self.assertEqual(vk_env, "")
-        self.assertEqual(dev_args, ["--device-match", "Apple"])
+        self.assertEqual(dev_args, ["--device-index", "0"])
         self.assertEqual(hardware_eval._expected_vendor_token(0, prof_uncal), "Apple")
         self.assertIn("sysctl -n hw.memsize", hardware_eval._uma_mem_probe_cmd())
         self.assertIn(r"sub(/^.*\//", hardware_eval._ps_conflict_filter(0))
@@ -1281,7 +1286,7 @@ class TestFlywheelController(unittest.TestCase):
             sealed_profile=sealed_uncal,
             evaluator=lambda *_a: meas_missing_stats,
         )
-        self.assertNotEqual(res_cal_loop.stopped_reason, "ceiling_reached")
+        self.assertNotEqual(res_cal_loop.stopped_reason, "search_target_reached")
         self.assertLess(res_cal_loop.best_sol_ratio, 0.95)
 
         # P0-1 & P0-2: _run_remote_random_control fails closed on ABBA failure, runs equal-budget trials, and populates export_patch receipt fields
@@ -1321,7 +1326,7 @@ class TestFlywheelController(unittest.TestCase):
             hardware_eval.REMOTE_VK_ICD = "/Library/Application Support/icd.json; id"
             env_q, args_q = hardware_eval._vk_env_and_device_args(0, profile=prof_cal)
             self.assertIn("'/Library/Application Support/icd.json; id'", env_q)
-            self.assertEqual(args_q, ["--device-match", "Apple"])
+            self.assertEqual(args_q, ["--device-index", "0"])
             hardware_eval.REMOTE_VK_ICD = ""
             nv_prof = flywheel.get_device_profile("nvidia_turing")
             env_nv0, args_nv0 = hardware_eval._vk_env_and_device_args(0, profile=nv_prof)
@@ -1330,7 +1335,7 @@ class TestFlywheelController(unittest.TestCase):
             self.assertEqual(hardware_eval._expected_vendor_token(0, nv_prof), "NVIDIA")
             env_ap1, args_ap1 = hardware_eval._vk_env_and_device_args(1, profile=prof_cal)
             self.assertEqual(env_ap1, "")
-            self.assertEqual(args_ap1, ["--device-match", "Apple"])
+            self.assertEqual(args_ap1, ["--device-index", "1"])
             self.assertEqual(hardware_eval._expected_vendor_token(1, prof_cal), "Apple")
         finally:
             hardware_eval.REMOTE_VK_ICD = orig_icd
@@ -1664,12 +1669,12 @@ class TestFlywheelController(unittest.TestCase):
             self.assertIsNone(res_meas_small.exported_patch_path)
             self.assertFalse(exp_path.exists())
 
-        # >= 64 MiB cold-DRAM run: 1.003 <= 1.005 jitter tolerance reaches the search target
-        res_cold = _run_case(cold_pool_mib=128, meas_cold_pool_bytes=128 * 1024 * 1024, sol_ratio=1.003)
+        # >= 256 MiB cold-DRAM run: 1.003 <= 1.005 jitter tolerance reaches the search target
+        res_cold = _run_case(cold_pool_mib=256, meas_cold_pool_bytes=256 * 1024 * 1024, sol_ratio=1.003)
         self.assertEqual(res_cold.stopped_reason, "search_target_reached")
 
-        # >= 64 MiB cold-DRAM run above 1.005 still fails closed
-        res_cold_over = _run_case(cold_pool_mib=128, meas_cold_pool_bytes=128 * 1024 * 1024, sol_ratio=1.006)
+        # >= 256 MiB cold-DRAM run above 1.005 still fails closed
+        res_cold_over = _run_case(cold_pool_mib=256, meas_cold_pool_bytes=256 * 1024 * 1024, sol_ratio=1.006)
         self.assertEqual(res_cold_over.stopped_reason, "roof_calibration_anomaly_over_100")
 
         # Order-independence: a 100.3% SOL candidate at 32 MiB residency MUST fail closed and

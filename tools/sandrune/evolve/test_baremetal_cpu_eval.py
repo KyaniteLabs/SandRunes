@@ -508,10 +508,10 @@ class TestBaremetalCpuEval(unittest.TestCase):
             "size_mib": 64,
             "array_bytes": 67108864,
             "rounds": 3,
-            "stream_read_gbps": 1.0,
-            "stream_copy_gbps": 1.0,
-            "stream_triad_gbps": 1.0,
-            "empirical_dram_roof_gbps": 1.0,
+            "stream_read_gbps": 0.001,
+            "stream_copy_gbps": 0.001,
+            "stream_triad_gbps": 0.001,
+            "empirical_dram_roof_gbps": 0.001,
             "empirical_roof_source": "stream_read",
         }
         with mock.patch.object(bce, "measure_cpu_stream_roof", return_value=low_stream):

@@ -330,8 +330,8 @@ def test_physics_saturation_calibration() -> None:
     check(bmr.compute_physics_saturation(99.89, 100.0, ci95_low_gbs=99.89)["roof_verdict"] == "floor_met", "99.89% is floor_met")
     check(bmr.compute_physics_saturation(99.90, 100.0, ci95_low_gbs=99.90)["roof_verdict"] == "goal_met", "99.90% must meet goal")
     check(
-        bmr.compute_physics_saturation(100.50, 100.0, ci95_low_gbs=99.90, cold_pool_bytes=128 * 1024 * 1024)["roof_verdict"] == "goal_met",
-        "100.50% with >=64 MiB cold pool within goal tolerance",
+        bmr.compute_physics_saturation(100.50, 100.0, ci95_low_gbs=99.90, cold_pool_bytes=256 * 1024 * 1024)["roof_verdict"] == "goal_met",
+        "100.50% with >=256 MiB cold pool within goal tolerance",
     )
     check(
         bmr.compute_physics_saturation(100.30, 100.0)["calibration_status"] == "cache_assisted_over_100",
@@ -346,7 +346,7 @@ def test_physics_saturation_calibration() -> None:
         "classify_calibration_status(None) must return uncalibrated",
     )
     check(
-        bmr.compute_physics_saturation(100.51, 100.0, cold_pool_bytes=128 * 1024 * 1024)["roof_verdict"] == "anomaly_over_100",
+        bmr.compute_physics_saturation(100.51, 100.0, cold_pool_bytes=256 * 1024 * 1024)["roof_verdict"] == "anomaly_over_100",
         "100.51% cold anomaly",
     )
     check(bmr.compute_physics_saturation(100.51, 100.0)["roof_verdict"] == "anomaly_over_100", "100.51% anomaly")
@@ -373,11 +373,11 @@ def test_physics_saturation_calibration() -> None:
     check(over["exceeds_empirical_roof"] is True, "34 > 32 exceeds_empirical_roof")
 
     # Physical calibration_status + pct_empirical_roof / pct_spec_bw reporting
-    cal_cold_ok = bmr.compute_physics_saturation(160.0, 165.0, 204.8, cold_pool_bytes=128 * 1024 * 1024)
+    cal_cold_ok = bmr.compute_physics_saturation(160.0, 165.0, 204.8, cold_pool_bytes=256 * 1024 * 1024)
     check_close(cal_cold_ok["pct_empirical_roof"], 100.0 * 160.0 / 165.0, 1e-6, "pct_empirical_roof")
     check_close(cal_cold_ok["pct_spec_bw"], 100.0 * 160.0 / 204.8, 1e-6, "pct_spec_bw")
     check(cal_cold_ok["calibration_status"] == "valid_dram_bound", "cold <= 100% must be valid_dram_bound")
-    cal_cold_under = bmr.compute_physics_saturation(168.0, 165.0, 204.8, cold_pool_bytes=128 * 1024 * 1024)
+    cal_cold_under = bmr.compute_physics_saturation(168.0, 165.0, 204.8, cold_pool_bytes=256 * 1024 * 1024)
     check(cal_cold_under["calibration_status"] == "roof_under_calibrated", "cold > 100.5% must be roof_under_calibrated")
     cal_cache_over = bmr.compute_physics_saturation(170.0, 165.0, 204.8, cold_pool_bytes=16 * 1024 * 1024)
     check(cal_cache_over["calibration_status"] == "cache_assisted_over_100", "small pool > 100% must be cache_assisted_over_100")

@@ -1771,9 +1771,10 @@ class TestEvolveV21DogfoodRegressions(unittest.TestCase):
                 self.assertTrue(d_eval["parity_ok"])
                 self.assertEqual(d_eval["cold_pool_mib"], 16)
                 self.assertGreater(d_eval["cold_pool_slots"], 1)
-                self.assertEqual(d_eval["cold_pool_visited_slots"], 8)
+                self.assertEqual(d_eval["cold_pool_visited_slots"], d_eval["cold_pool_slots"])
+                self.assertEqual(d_eval["effective_iters"] % d_eval["cold_pool_slots"], 0)
                 self.assertGreaterEqual(d_eval["cold_pool_allocated_bytes"], 16 * 1024 * 1024)
-                self.assertEqual(d_eval["cold_pool_bytes"], 8 * 73728)
+                self.assertEqual(d_eval["cold_pool_bytes"], d_eval["cold_pool_slots"] * 73728)
                 self.assertTrue(d_eval["cache_assisted"])
                 ev_obj = parse_eval_result_json(d_eval, 16.0)
                 self.assertEqual(ev_obj.cold_pool_mib, 16)
@@ -1824,18 +1825,20 @@ class TestEvolveV21DogfoodRegressions(unittest.TestCase):
                 self.assertEqual(ab_obj.cold_pool_mib, 16)
                 self.assertEqual(ab_obj.cold_pool_slots, d_abba["cold_pool_slots"])
                 self.assertTrue(ab_obj.cache_assisted)
+                self.assertEqual(ab_obj.cold_pool_visited_slots, d_abba["cold_pool_slots"])
+                self.assertEqual(ab_obj.cold_pool_allocated_bytes, d_abba["cold_pool_allocated_bytes"])
 
         # 4. Physical calibration_status classification across bench_memory_roof + flywheel
-        self.assertEqual(bmr.classify_calibration_status(98.5, 128 * 1024 * 1024), "valid_dram_bound")
-        self.assertEqual(bmr.classify_calibration_status(100.4, 128 * 1024 * 1024), "valid_dram_bound")
-        self.assertEqual(bmr.classify_calibration_status(100.6, 128 * 1024 * 1024), "roof_under_calibrated")
+        self.assertEqual(bmr.classify_calibration_status(98.5, 256 * 1024 * 1024), "valid_dram_bound")
+        self.assertEqual(bmr.classify_calibration_status(100.4, 256 * 1024 * 1024), "valid_dram_bound")
+        self.assertEqual(bmr.classify_calibration_status(100.6, 256 * 1024 * 1024), "roof_under_calibrated")
         self.assertEqual(bmr.classify_calibration_status(100.1, 16 * 1024 * 1024), "cache_assisted_over_100")
         self.assertEqual(bmr.classify_calibration_status(99.2, 16 * 1024 * 1024), "valid_dram_bound")
 
         agx = get_device_profile("apple_agx_m1")
         diag_under = diagnose_ceiling_gap(
             agx, "mul_mat_vecq", "q4_0", 4096, 1, 14336, 100.0,
-            measured_stream_bw_gbs=100.0, cold_pool_bytes=128 * 1024 * 1024,
+            measured_stream_bw_gbs=100.0, cold_pool_bytes=256 * 1024 * 1024,
         )
         self.assertEqual(diag_under.calibration_status, "uncalibrated_no_independent_roof")
         diag_cache = diagnose_ceiling_gap(
@@ -1845,7 +1848,7 @@ class TestEvolveV21DogfoodRegressions(unittest.TestCase):
         self.assertEqual(diag_cache.calibration_status, "uncalibrated_no_independent_roof")
         diag_valid = diagnose_ceiling_gap(
             agx, "mul_mat_vecq", "q4_0", 4096, 1, 14336, 500.0,
-            measured_stream_bw_gbs=100.0, cold_pool_bytes=128 * 1024 * 1024,
+            measured_stream_bw_gbs=100.0, cold_pool_bytes=256 * 1024 * 1024,
         )
         self.assertEqual(diag_valid.calibration_status, "uncalibrated_no_independent_roof")
         self.assertIn("pct_empirical_roof", diag_valid.to_dict())

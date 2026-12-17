@@ -5,12 +5,7 @@ using namespace bench;
 struct Shape {
     unsigned m, n, k, pad;
 };
-static NSDictionary *powerState() {
-    NSProcessInfo *info = NSProcessInfo.processInfo;
-    bool low = false;
-    if (@available(macOS 12.0, iOS 9.0, *)) low = info.isLowPowerModeEnabled;
-    return @{@"thermal_state": @(info.thermalState), @"low_power": @(low)};
-}
+
 struct Variant {
     NSString *sha256;
     NSDictionary *geometry() const {
@@ -33,9 +28,10 @@ struct Variant {
         for (auto byte : digest) [hex appendFormat:@"%02x", unsigned(byte)];
         sha256 = hex;
         p = gpu.pipeline(gpu.library(source), @"candidate");
-        check(p.threadExecutionWidth == 32, "unexpected SIMD width");
-        tg = args.number("--tg" + suffix, 128, 32, p.maxTotalThreadsPerThreadgroup);
-        check(tg % 32 == 0 && tg <= p.maxTotalThreadsPerThreadgroup, "invalid threads");
+        unsigned simd = args.number("--simd-width", 32, 1, 1024);
+        check(p.threadExecutionWidth == simd, "unexpected SIMD width");
+        tg = args.number("--tg" + suffix, 128, simd, p.maxTotalThreadsPerThreadgroup);
+        check(tg % simd == 0 && tg <= p.maxTotalThreadsPerThreadgroup, "invalid threads");
         bm = args.number("--bm" + suffix, 4, 1, 256);
         bn = args.number("--bn" + suffix, 1, 1, 256);
     }
@@ -201,7 +197,7 @@ extern "C" int sandrune_metal_abba(int argc, char **argv) {
             Args args(argc, argv,
                       {"--invocation-id", "--op", "--device", "--source", "--source-b", "--tg", "--tg-b", "--bm", "--bm-b", "--bn",
                        "--bn-b", "--m", "--n", "--k", "--quant", "--seed", "--cold-pool-mib", "--rounds",
-                       "--iters", "--json-out"});
+                       "--iters", "--simd-width", "--json-out"});
             string quant = args.args.at("--quant");
             if (quant == "f16")
                 evaluate<_Float16>(args);

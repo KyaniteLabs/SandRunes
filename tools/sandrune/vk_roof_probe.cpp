@@ -1916,6 +1916,18 @@ int main(int argc, char** argv) {
             }
         }
         const double stream_read_gbs = (double(size_bytes) / st_read.median_us) / 1000.0;
+        auto knee_probe = [&](uint64_t elements) {
+            RoofPushConstants pc{uint32_t(elements), 0, 0, 0, 1u, 0.0f, 0.0f, 0.0f};
+            uint32_t checksum = 0;
+            return benchmark_kernel(
+                vk, dev, q, cmd, fence, qp, use_gpu_ts, ts_mask, props.limits.timestampPeriod,
+                pipe_layout, p_read.pipeline(), dsets[1], pc, wg_stream, args.warmup, args.reps, bench_iters,
+                buf_sink, buf_sink_stg, sink_bytes, &checksum).median_us;
+        };
+        const double knee_small_us = knee_probe(n_uvec4 / 2);
+        const double knee_large_us = knee_probe(n_uvec4);
+        const bool crossed_cache_knee = knee_large_us > 2.0 * knee_small_us / 0.97;
+        const bool empirical_cold_verified = use_gpu_ts && !crossed_cache_knee;
         const double stream_read_unroll4_gbps = (double(size_bytes) / st_read_unroll4.median_us) / 1000.0;
 
         // Control 2: Raw contiguous uvec4 streaming copy roof (read src + write dst = 2 * size_bytes).
@@ -2044,7 +2056,14 @@ int main(int argc, char** argv) {
             std::cout << "],\n";
         };
         std::cout << "  \"generated_at\": \"" << generated_at_utc() << "\",\n";
-        std::cout << "  \"cache_assisted\": " << (size_bytes < (64ULL << 20) ? "true" : "false") << ",\n";
+        const bool empirical_small_gpu = empirical_cold_verified && size_bytes >= (64ULL << 20)
+            && device_type_name(props.deviceType) == "integrated_gpu";
+        const bool cache_assisted = crossed_cache_knee || (!empirical_small_gpu && size_bytes < (256ULL << 20));
+        std::cout << "  \"cache_assisted\": " << (cache_assisted ? "true" : "false") << ",\n";
+        std::cout << "  \"empirical_cold_verified\": " << (empirical_cold_verified ? "true" : "false") << ",\n";
+        std::cout << "  \"cache_knee_bytes\": " << (crossed_cache_knee ? size_bytes : 0) << ",\n";
+        std::cout << "  \"cache_knee_small_us\": " << knee_small_us << ",\n";
+        std::cout << "  \"cache_knee_large_us\": " << knee_large_us << ",\n";
         std::cout << "  \"backend\": \"vulkan\", \"validation_ok\": true,\n";
         std::cout << "  \"schema_version\": \"sandrunes.silicon_roof.v1\",\n";
         std::cout << "  \"units\": \"GB/s (1e9 B/s), GFLOP/s (1e9 FLOP/s), FLOP/B\",\n";

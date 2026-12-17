@@ -61,6 +61,7 @@ from .glsl_emitter import (
     validate_matmul_spirv_semantics,
 )
 from .hardware_eval import (
+    beats_random_control,
     REMOTE_FORWARDED_ENV_KEYS,
     REMOTE_HOST,
     AbbaResult,
@@ -966,9 +967,12 @@ def diagnose_ceiling_gap(
         if not matches_roof_device(profile, receipt["device"]):
             raise ValueError("roof device mismatch")
         stream_bw = roof.get_empirical_dram_roof_gbps(receipt)
-        if metal and stream_bw > profile.peak_bw_gbs * (roof.ROOF_ANOMALY_PCT / 100.0):
+        if metal and not profile.device_name and stream_bw > profile.peak_bw_gbs * (roof.ROOF_ANOMALY_PCT / 100.0):
             raise ValueError("STREAM exceeds physical bandwidth guard")
-        _, bw_upper, _, tf_upper = roof.independent_rates(receipt, fp16=metal and fp16)
+        _, bw_upper, _, tf_upper = roof.independent_rates(
+            receipt, fp16=metal and fp16,
+            cold_threshold_bytes=profile.slc_bytes // 2 + 1 if metal else roof.COLD_DRAM_THRESHOLD_BYTES,
+        )
         peak_tflops_ov = receipt["measured_peak_tflops"] if metal and fp16 else (
             None if fp16 or op in ("mul_mmq", "mul_mat_vecq", "mul_mm_cm1") else receipt["peak_fp32_gflops"] / 1000
         )
@@ -1028,7 +1032,14 @@ def diagnose_ceiling_gap(
     if roof_receipt is not None:
         samples = [_strict_non_bool_float(t, "sample_us", strictly_positive=True) for t in samples_us]
         pool = cold_pool_bytes or 0
-        cold = pool > profile.slc_bytes if metal else pool >= roof.COLD_DRAM_THRESHOLD_BYTES
+        if metal:
+            cold = pool > profile.slc_bytes
+        else:
+            minimum = roof.COLD_DRAM_THRESHOLD_BYTES
+            if roof.has_small_vulkan_cold_evidence(receipt):
+                minimum = min(minimum, receipt["config"]["size_bytes"])
+            minimum = max(minimum, profile.slc_bytes_override)
+            cold = min(pool, receipt["config"]["size_bytes"]) >= minimum
         if sol.sol_ratio > (roof.ROOF_ANOMALY_PCT / 100.0) or (not cold and sol.sol_ratio > 1.0):
             cal_status = "roof_under_calibrated" if cold else "cache_assisted_over_100"
             roof_verdict = "anomaly_over_100"
@@ -2706,7 +2717,7 @@ def run_flywheel_generation(
         spd = meas.speedup_pct()
         if config.min_speedup_pct > 0.0 and spd < config.min_speedup_pct:
             reasons.append(f"speedup_below_threshold:{spd:.2f}%<{config.min_speedup_pct:.2f}%")
-        if spd <= meas.random_control_speedup_pct:
+        if not beats_random_control(spd, meas.random_control_speedup_pct):
             reasons.append(
                 f"did_not_beat_random_control:{spd:.2f}%<={meas.random_control_speedup_pct:.2f}%"
             )

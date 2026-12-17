@@ -118,6 +118,9 @@ class CuTeSwizzle:
     col_bits: int
 
     def __post_init__(self) -> None:
+        if any(type(value) is not int for value in
+               (self.b_bits, self.m_base, self.s_shift, self.row_bits, self.col_bits)):
+            raise ValueError("Swizzle parameters must be integers")
         if self.b_bits < 0 or self.m_base < 0 or self.s_shift < 0:
             raise ValueError("Swizzle parameters must be non-negative")
         if self.b_bits > 0 and (self.m_base + self.b_bits > self.col_bits):
@@ -173,13 +176,14 @@ class CuTeSwizzle:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "CuTeSwizzle":
-        return cls(
-            b_bits=int(d["b_bits"]),
-            m_base=int(d["m_base"]),
-            s_shift=int(d["s_shift"]),
-            row_bits=int(d["row_bits"]),
-            col_bits=int(d["col_bits"]),
-        )
+        fields = ("b_bits", "m_base", "s_shift", "row_bits", "col_bits")
+        values: Dict[str, int] = {}
+        for key in fields:
+            val = d[key]
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"CuTeSwizzle.{key} must be a strict int, got {type(val).__name__}")
+            values[key] = val
+        return cls(**values)
 
 
 @dataclass(frozen=True)
