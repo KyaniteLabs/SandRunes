@@ -392,7 +392,6 @@ public struct SiliconKernelRecord: Identifiable, Equatable, Sendable {
 public final class SandruneMobileViewModel: ObservableObject {
     @Published public var selectedTab: SandruneMobileTab = .silicon
     @Published public var appearance: SilicaAppearance = .system
-    @Published public var waveModeIndex: Int = 1
 
     @Published public var deviceName: String
     @Published public var kernelRecords: [SiliconKernelRecord]

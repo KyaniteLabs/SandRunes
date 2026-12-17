@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Deterministic structural, parity, and hygiene tests for SandRunes v4.1 Mobile GUIs."""
+"""Deterministic structural, parity, and hygiene tests for SandRunes v6.0 Mobile GUIs."""
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import unittest
@@ -27,23 +28,45 @@ IOS_REQUIRED_FILES = [
 
 ANDROID_REQUIRED_FILES = [
     ANDROID_UI_DIR / "SilicaTheme.kt",
-    ANDROID_UI_DIR / "LocalSpeechDictation.kt",
     ANDROID_UI_DIR / "ChladniWaveCanvas.kt",
     ANDROID_UI_DIR / "SiliconRoofGauge.kt",
     ANDROID_UI_DIR / "SandruneMobileState.kt",
+    ANDROID_UI_DIR / "LocalSpeechDictation.kt",
     ANDROID_UI_DIR / "SandruneMobileApp.kt",
 ]
 
-SHARED_SILICA_HEX_TOKENS = {
-    "dark_background": "#0E1013",
-    "dark_surface": "#15181E",
-    "light_background": "#F6F4EF",
-    "light_surface": "#FFFFFF",
-    "dark_copper_accent": "#D48454",
-    "light_copper_accent": "#B25E31",
-    "dark_emerald_roof": "#39B980",
-    "light_emerald_roof": "#167F53",
-    "slc_amber": "#E2A441",
+# Canonical mobile palette in declaration order.
+PALETTE = {
+    "background": ("07090D", "F3ECDF"),
+    "surface": ("0C1018", "FCF8F0"),
+    "surfaceHi": ("131926", "EFE6D6"),
+    "surfaceWell": ("05070B", "F7F0E2"),
+    "textPrimary": ("F5EFE4", "191510"),
+    "textMuted": ("B2A695", "4D4339"),
+    "borderHairline": ("222A3A", "D2C5AE"),
+    "lineStrong": ("3A465E", "AA987E"),
+    "accentCopper": ("E38B48", "9A4617"),
+    "accentBright": ("FFB770", "7D360E"),
+    "sandGold": ("F2CB78", "7A510B"),
+    "euvCyan": ("5FD3D8", "0D5F67"),
+    "roofVerified": ("3DD08F", "0E6D45"),
+    "criticalRed": ("F06458", "B3261E"),
+    "onAccent": ("07090D", "FCF8F0"),
+    "textSecondary": ("B2A695", "4D4339"),
+    "dieBackground": ("05070B", "FAF3E4"),
+    "dieTextPrimary": ("F5EFE4", "191510"),
+    "dieTextSecondary": ("B2A695", "4D4339"),
+    "dieTextMuted": ("B2A695", "4D4339"),
+    "diePanelTop": ("131926", "FCF8F0"),
+    "diePanelBottom": ("05070B", "F7F0E2"),
+    "dieDivider": ("222A3A", "D2C5AE"),
+    "dieTrackFill": ("3A465E", "AA987E"),
+    "slcAmber": ("F2CB78", "7A510B"),
+    "slcBadgeText": ("F2CB78", "7A510B"),
+    "duneCream": ("FFF0C4", "FFF0C4"),
+    "duneOchre": ("B8672B", "9A4E1C"),
+    "duneUmber": ("4D2A15", "4D2A15"),
+    "focusRing": ("F5EFE4", "191510"),
 }
 
 BANNED_CODENAME_TERMS = (
@@ -189,7 +212,7 @@ def check_balanced_delimiters(source: str, *, is_swift: bool = False) -> list[st
 class TestMobileV41StructureAndSyntax(unittest.TestCase):
     def test_required_ios_and_android_ui_files_exist(self) -> None:
         for path in IOS_REQUIRED_FILES + ANDROID_REQUIRED_FILES:
-            self.assertTrue(path.is_file(), f"Missing required mobile v4.1 UI file: {path}")
+            self.assertTrue(path.is_file(), f"Missing required mobile v6.0 UI file: {path}")
             self.assertGreater(path.stat().st_size, 200, f"Unexpectedly empty file: {path}")
 
     def test_balanced_syntax_delimiters_for_all_swift_and_kotlin_files(self) -> None:
@@ -209,6 +232,12 @@ class TestMobileV41StructureAndSyntax(unittest.TestCase):
     def test_ios_target_avoids_ios17_only_apis_and_inout_canvas_bugs(self) -> None:
         for sf in IOS_REQUIRED_FILES:
             src = sf.read_text(encoding="utf-8")
+            for symbol in ("@Bindable", ".symbolEffect(", ".contentTransition(.numericText",
+                           ".containerRelativeFrame(", ".scrollTargetLayout(", ".scrollPosition(",
+                           ".scrollTargetBehavior(", ".smooth(", ".snappy(", ".bouncy(",
+                           ".phaseAnimator(", ".keyframeAnimator(", ".visualEffect(", ".onChange(of:initial:"):
+                self.assertNotIn(symbol, src)
+            self.assertNotRegex(src, r"\.onChange\([^\n]*(?:initial:|\)\s*\{\s*\w+\s*,\s*\w+\s+in)")
             self.assertNotIn("@Observable", src, f"iOS 17-only @Observable in {sf.name} breaks .iOS(.v16)")
             self.assertNotIn("ContentUnavailableView", src, f"iOS 17-only ContentUnavailableView in {sf.name}")
             self.assertNotIn(".sensoryFeedback", src, f"iOS 17-only .sensoryFeedback in {sf.name}")
@@ -220,15 +249,106 @@ class TestSilicaReticleDesignParity(unittest.TestCase):
         ios_theme = (IOS_UI_DIR / "SilicaTheme.swift").read_text(encoding="utf-8")
         android_theme = (ANDROID_UI_DIR / "SilicaTheme.kt").read_text(encoding="utf-8")
 
-        for token_name, hex_val in SHARED_SILICA_HEX_TOKENS.items():
-            self.assertIn(hex_val, ios_theme, f"iOS SilicaTheme.swift missing {token_name} ({hex_val})")
-            self.assertIn(hex_val, android_theme, f"Android SilicaTheme.kt missing {token_name} ({hex_val})")
-            compose_argb = "0xFF" + hex_val.lstrip("#")
-            self.assertIn(
-                compose_argb,
-                android_theme,
-                f"Android SilicaTheme.kt missing Compose Color({compose_argb}) for {token_name}",
-            )
+        self.assertEqual(len(PALETTE), 30)
+        for index, mode in enumerate(("dark", "light")):
+            swift = ios_theme.split(f"static let {mode} = SilicaHexPalette(", 1)[1].split("\n    )", 1)[0]
+            compose = android_theme.split(f"val {mode.title()}SilicaColors = SilicaColors(", 1)[1].split("\n)", 1)[0]
+            for field, pair in PALETTE.items():
+                value = pair[index]
+                name = re.sub("([A-Z])", r"_\1", field).upper()
+                self.assertIn(f'public let {field}Hex: String', ios_theme)
+                self.assertIn(f'{field}Hex: "#{value}"', swift)
+                self.assertIn(f'{field}: Color {{ Color(silicaHex: hex.{field}Hex)', ios_theme)
+                self.assertIn(f'{mode.upper()}_{name} = "#{value}"', android_theme)
+                if f'{field} = Color(' in compose:
+                    self.assertIn(f'{field} = Color(0xFF{value})', compose)
+                else:
+                    self.assertIn(f'{field}: Color get() = if (isDark) Color(0xFF{pair[0]}) '
+                                  f'else Color(0xFF{pair[1]})', android_theme)
+            for field in ("copper", "euvCyan", "roofOk", "fault", "gold", "line"):
+                alpha = 0.12 if index else (0.14 if field == "euvCyan" else 0.16)
+                name = re.sub("([A-Z])", r"_\1", field).upper()
+                self.assertIn(f'public let {field}SoftAlpha: Double', ios_theme)
+                self.assertIn(f'{field}SoftAlpha: {alpha}', swift)
+                self.assertIn(f'{mode.upper()}_{name}_SOFT_ALPHA = {alpha}f', android_theme)
+        self.assertNotIn("SilicaHexPalette.dark.", ios_theme)
+
+    def test_ceramic_plate_motion_and_instrument(self) -> None:
+        for files in (IOS_REQUIRED_FILES, ANDROID_REQUIRED_FILES):
+            wave, gauge = (f.read_text() for f in files[1:3])
+            self.assertNotRegex(wave + gauge, r"(?i)Color\.black|0xff[0-9a-f]{6}|#[0-9a-f]{6}")
+            for token in ("dieBackground", "dieTextPrimary", "euvCyan", "5500", "abs(z)",
+                          "gu*gu + gv*gv", "Pause ", "Resume "):
+                self.assertIn(token, wave)
+            for token in ("270", "135", "accentCopper", "euvCyan", "clampedFullFraction"):
+                self.assertIn(token, gauge)
+        swift = IOS_REQUIRED_FILES[1].read_text()
+        kotlin = ANDROID_REQUIRED_FILES[1].read_text()
+        self.assertIn(".allowsHitTesting(isInteractive && !reduceMotion)", swift)
+        self.assertIn("guard isInteractive && !paused && !reduceMotion else { return }", swift)
+        self.assertIn("LaunchedEffect(reduceMotion, isInteractive)", kotlin)
+        self.assertIn("if (reduceMotion || paused || !isInteractive) return@LaunchedEffect", kotlin)
+        self.assertIn("0..<12", IOS_REQUIRED_FILES[2].read_text())
+        self.assertIn("repeat(12)", ANDROID_REQUIRED_FILES[2].read_text())
+
+    def test_gauge_spoken_summary_parity(self) -> None:
+        swift = IOS_REQUIRED_FILES[2].read_text().split("public var accessibilitySummary:", 1)[1].split("#if", 1)[0]
+        kotlin = ANDROID_REQUIRED_FILES[2].read_text().split("val accessibilitySummary:", 1)[1].split("fun build", 1)[0]
+        expected = ["Memory roof %.1f percent.", "Memory roof unavailable.", "using",
+                    "%.1f gigabytes per second.", "Bandwidth unavailable.", "%.1f tokens per second.",
+                    "System-level cache assisted.", "Direct DRAM path.",
+                    "Floor 99.0 percent. Goal 99.9 percent.", "Thermal state"]
+        for source in (swift, kotlin):
+            phrases = re.findall(r'"([^"]*)"', source)
+            start = phrases.index(expected[0])
+            self.assertEqual(phrases[start:start + len(expected)], expected)
+            self.assertIn('deviceName, kernelName, "using", backend', source)
+        self.assertIn('joined(separator: " ")', swift)
+        self.assertIn('joinToString(" ")', kotlin)
+        self.assertIn("thermalLevel.label", swift)
+        self.assertIn("thermalCelsius", kotlin)
+
+    def test_dictation_only_updates_the_draft(self) -> None:
+        ios = IOS_REQUIRED_FILES[-1].read_text()
+        android = ANDROID_REQUIRED_FILES[-1].read_text()
+        self.assertIn("dictate($viewModel.promptDraft)", ios)
+        callback = android.split("LocalSpeechDictation(context) { value ->", 1)[1].split("}", 1)[0]
+        self.assertIn("draft = value", callback)
+        self.assertIn("onPromptChange(value.text)", callback)
+        self.assertNotIn("onSend", callback)
+        self.assertIn("sandruneDictation", ios)
+
+    def test_rune_paths_are_identical_and_chamfered(self) -> None:
+        ios = IOS_REQUIRED_FILES[-1].read_text()
+        android = ANDROID_REQUIRED_FILES[-1].read_text()
+        swift = ios.split("static let paths: [[[Int]]] = ", 1)[1].split("\n    ]", 1)[0] + "]"
+        kotlin = android.split("private val runePaths = ", 1)[1].split("\n)", 1)[0] + ")"
+        paths = ast.literal_eval(swift)
+        self.assertEqual(paths, ast.literal_eval(re.sub(r"(?:listOf|intArrayOf)\(", "[", kotlin).replace(")", "]")))
+        self.assertEqual(len(paths), 5)
+        for rune in paths:
+            for line in rune:
+                self.assertEqual(len(line) % 2, 0)
+                for i in range(2, len(line), 2):
+                    dx, dy = abs(line[i]-line[i-2]), abs(line[i+1]-line[i-1])
+                    self.assertTrue(dx == dy or not dx or not dy)
+        for app in (ios, android):
+            self.assertIn('"Roof", "Chat", "Models", "Code", "Evolve"', app)
+            self.assertIn("active ==", app)
+
+    def test_trace_is_display_only_and_memory_is_segmented(self) -> None:
+        for files in (IOS_REQUIRED_FILES, ANDROID_REQUIRED_FILES):
+            app = files[-1].read_text()
+            trace = app.split("private struct AgentOutput" if files is IOS_REQUIRED_FILES
+                              else "private fun AgentOutput", 1)[1].split("private fun sparkline", 1)[0]
+            for token in ("reasoningText", "expanded", "<THINKING TRACE>", " tok", "euvCyan", "text"):
+                self.assertIn(token, trace)
+            self.assertNotRegex(trace, r"\b(?:execute|eval|generate|sendPrompt)\(")
+            for token in ("sr.roof(", "WaferCursor", "0x2800", "sparkline", "MemoryRail",
+                          "SandruneStreamSnapshot", "reasoningTokenCount", "StreamingOutput",
+                          "stream?.reasoningText", "stream?.text"):
+                self.assertIn(token, app)
+            self.assertRegex(app, r"(?:repeat\(16\)|ForEach\(0\.\.<16)")
 
     def test_dark_light_themes_and_tabular_numeric_typography(self) -> None:
         ios_theme = (IOS_UI_DIR / "SilicaTheme.swift").read_text(encoding="utf-8")
@@ -256,7 +376,17 @@ class TestSilicaReticleDesignParity(unittest.TestCase):
             self.assertIn(f"ChladniMode(m: {m}, n: {n})", ios_wave)
             self.assertIn(f"ChladniMode({m}, {n})", android_wave)
 
-        for tok in ("TimelineView", "Canvas(", "accessibilityReduceMotion", "onTapGesture", "staticPhase"):
+        for wave, app in ((ios_wave, IOS_REQUIRED_FILES[-1]), (android_wave, ANDROID_REQUIRED_FILES[-1])):
+            source = app.read_text()
+            for signal in ("roofPct", "thinkingActive", "streamingActive", "voiceListening"):
+                self.assertIn(signal, wave)
+                self.assertIn(signal, source)
+            self.assertNotIn("waveModeIndex", source)
+            self.assertNotIn("cycle Chladni", source)
+            self.assertIn("togglePause()", wave)
+            self.assertIn("frozenMode", wave)
+
+        for tok in (".task(id:", "Canvas {", "accessibilityReduceMotion", "onTapGesture", "staticPhase"):
             self.assertIn(tok, ios_wave, f"Missing iOS Chladni capability: {tok}")
 
         for tok in (
@@ -315,7 +445,7 @@ class TestSilicaReticleDesignParity(unittest.TestCase):
             "UISelectionFeedbackGenerator",
             "UIImpactFeedbackGenerator",
             "UINotificationFeedbackGenerator",
-            "TabView",
+            "WaferRune",
             '"Chat"',
             '"Silicon"',
             '"Models"',
@@ -329,7 +459,7 @@ class TestSilicaReticleDesignParity(unittest.TestCase):
             "statusBarsPadding()",
             "navigationBarsPadding()",
             "imePadding()",
-            "NavigationBar",
+            "WaferDock",
             '"Chat"',
             '"Silicon"',
             '"Models"',

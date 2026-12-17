@@ -1,34 +1,30 @@
 package tech.kyanitelabs.sandrune.ui
 
 import android.content.Context
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
@@ -45,6 +41,8 @@ import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.random.Random
+import kotlinx.coroutines.delay
 
 /**
  * Harmonic eigenmode `(m, n)` for the Chladni standing-wave indicator.
@@ -55,17 +53,18 @@ data class ChladniMode(val m: Int, val n: Int) {
         get() = "($m,$n)"
 
     companion object {
-        val canonicalModes: List<ChladniMode> = listOf(
-            ChladniMode(2, 3),
-            ChladniMode(3, 5),
-            ChladniMode(4, 5),
-            ChladniMode(3, 7)
-        )
-
-        fun modeAt(index: Int): ChladniMode {
-            val count = canonicalModes.size
-            val safeIndex = ((index % count) + count) % count
-            return canonicalModes[safeIndex]
+        fun live(
+            roofPct: Float?,
+            thinkingActive: Boolean,
+            streamingActive: Boolean,
+            voiceListening: Boolean
+        ): ChladniMode = when {
+            voiceListening -> ChladniMode(3, 7)
+            thinkingActive -> ChladniMode(3, 5)
+            streamingActive -> ChladniMode(4, 5)
+            roofPct != null && roofPct >= SiliconRoofMetrics.GOAL_PERCENT -> ChladniMode(4, 5)
+            roofPct != null && roofPct >= SiliconRoofMetrics.FLOOR_PERCENT -> ChladniMode(3, 5)
+            else -> ChladniMode(2, 3)
         }
     }
 }
@@ -114,211 +113,110 @@ fun isReducedMotionEnabled(context: Context): Boolean {
     }.getOrDefault(false)
 }
 
+@Composable
+internal fun systemReduceMotion(): Boolean {
+    val context = LocalContext.current
+    var reduced by remember(context) { mutableStateOf(isReducedMotionEnabled(context)) }
+    DisposableEffect(context) {
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                reduced = isReducedMotionEnabled(context)
+            }
+        }
+        val uri = Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE)
+        context.contentResolver.registerContentObserver(uri, false, observer)
+        reduced = isReducedMotionEnabled(context)
+        onDispose { context.contentResolver.unregisterContentObserver(observer) }
+    }
+    return reduced
+}
+
 /**
- * Interactive Chladni standing-wave Canvas with tap-to-cycle modes and reduced-motion fallback.
+ * Interactive Chladni standing-wave Canvas with tap-to-pause motion and reduced-motion fallback.
  */
 @Composable
 fun ChladniWaveCanvas(
-    modeIndex: Int,
-    onCycleMode: () -> Unit,
+    mode: ChladniMode,
     modifier: Modifier = Modifier,
-    roofPercent: Float? = null,
     isInteractive: Boolean = true,
     reducedMotionOverride: Boolean? = null
 ) {
-    val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
-    val reduceMotion = reducedMotionOverride ?: remember(context) { isReducedMotionEnabled(context) }
-    val activeMode = ChladniMode.modeAt(modeIndex)
-
-    var phase by remember { mutableFloatStateOf(ChladniFieldMath.STATIC_PHASE) }
-
-    LaunchedEffect(reduceMotion) {
-        if (reduceMotion) {
-            phase = ChladniFieldMath.STATIC_PHASE
-            return@LaunchedEffect
-        }
-        var startNanos = 0L
-        while (true) {
-            withFrameNanos { frameTimeNanos ->
-                if (startNanos == 0L) {
-                    startNanos = frameTimeNanos
-                }
-                val elapsedSeconds = (frameTimeNanos - startNanos) / 1_000_000_000f
-                phase = elapsedSeconds * 1.1f
+    val reduceMotion = reducedMotionOverride ?: systemReduceMotion()
+    val colors = LocalSilicaColors.current
+    var frozenMode by remember { mutableStateOf<ChladniMode?>(null) }
+    val paused = frozenMode != null
+    val activeMode = frozenMode ?: mode
+    val togglePause = { frozenMode = if (paused) null else mode }
+    val grains = remember(activeMode) { SandPlate(activeMode) }
+    var frame by remember { mutableFloatStateOf(0f) }
+    androidx.compose.runtime.key(activeMode, paused, isInteractive) {
+        LaunchedEffect(reduceMotion, isInteractive) {
+            if (reduceMotion || paused || !isInteractive) return@LaunchedEffect
+            while (true) {
+                delay(40)
+                grains.step(activeMode)
+                frame++
             }
         }
     }
-
-    val interactiveModifier = if (isInteractive) {
-        modifier
-            .semantics {
-                contentDescription = "Standing wave indicator. Tap to cycle Chladni mode."
-                stateDescription = "Mode ${activeMode.label}"
-                role = Role.Button
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        val tap = if (isInteractive && !reduceMotion) Modifier.clickable(
+            role = Role.Button, onClickLabel = if (paused) "Resume motion" else "Pause motion"
+        ) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            togglePause()
+        } else Modifier
+        Canvas(Modifier.weight(1f).fillMaxWidth().then(tap).semantics {
+            contentDescription = "Chladni plate"
+            stateDescription = "Mode " + activeMode.label + if (reduceMotion || !isInteractive) ", static" else if (paused) ", paused" else ", running"
+        }) {
+            frame // Subscribe to simulation ticks in the draw phase.
+            val side = size.minDimension
+            val origin = center - Offset(side / 2, side / 2)
+            val square = Size(side, side)
+            drawRect(colors.dieBackground, origin, square)
+            drawRect(colors.lineStrong, origin, square, style = Stroke(1.dp.toPx()))
+            val quartz = if (colors.isDark) colors.sandGold else colors.dieTextPrimary
+            val highlight = if (colors.isDark) colors.duneCream else colors.euvCyan
+            for (i in grains.x.indices) {
+                val point = Offset(center.x + side * grains.x[i] / 2, center.y + side * grains.y[i] / 2)
+                drawCircle(if (i % 4 == 0) highlight else quartz, side * 0.0045f, point)
             }
-            .clickable {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onCycleMode()
-            }
-    } else {
-        modifier.semantics {
-            contentDescription = "Standing wave indicator"
-            stateDescription = "Mode ${activeMode.label}"
         }
-    }
-
-    Box(modifier = interactiveModifier) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawChladniField(
-                mode = activeMode,
-                phase = if (reduceMotion) ChladniFieldMath.STATIC_PHASE else phase,
-                roofPercent = roofPercent
-            )
-        }
-
-        if (isInteractive) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(10.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xB818120D))
-                    .border(1.dp, Color(0x4DFBD8A4), RoundedCornerShape(999.dp))
-                    .padding(horizontal = 9.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "MODE ${activeMode.label}",
-                    style = SilicaTextStyles.microMono,
-                    color = Color(0xFFFFD6A8)
-                )
+        if (isInteractive && !reduceMotion) {
+            TextButton(onClick = togglePause, modifier = Modifier.height(48.dp)) {
+                Text((if (paused) "Resume " else "Pause ") + activeMode.label, style = SilicaTextStyles.microMono)
             }
+        } else {
+            Text(activeMode.label, Modifier.height(48.dp), color = colors.euvCyan)
         }
     }
 }
 
-private fun DrawScope.drawChladniField(
-    mode: ChladniMode,
-    phase: Float,
-    roofPercent: Float?
-) {
-    val w = max(1f, size.width)
-    val h = max(1f, size.height)
+private class SandPlate(mode: ChladniMode) {
+    private fun noise() = Random.nextFloat() * 2f - 1f
+    val x = FloatArray(5500) { noise() }
+    val y = FloatArray(x.size) { noise() }
 
-    // Obsidian silicon substrate background.
-    drawRect(color = Color(0xFF0E0F10))
+    init { repeat(12) { step(mode) } }
 
-    // Warm copper radial glow centered on the right die face.
-    val glowCenter = Offset(w * 0.72f, h * 0.48f)
-    val glowRadius = max(w * 0.48f, h * 0.85f)
-    drawRect(
-        brush = Brush.radialGradient(
-            colors = listOf(
-                Color(0x3DD48454),
-                Color(0x1A7A3D1B),
-                Color(0x000E0F10)
-            ),
-            center = glowCenter,
-            radius = glowRadius
-        )
-    )
-
-    // Perspective silicon die framing lines.
-    drawSiliconDieOutline(w, h)
-
-    // Chladni standing-wave dot-matrix + traveling harmonic carrier ribbon.
-    val tol = ChladniFieldMath.nodalTolerance(roofPercent)
-    val cols = max(24, min(56, (w / 14f).toInt()))
-    val rows = max(14, min(26, (h / 14f).toInt()))
-    val stepX = w / cols.toFloat()
-    val stepY = h / rows.toFloat()
-    val baseRadius = max(1.6f, min(3.4f, min(stepX, stepY) * 0.22f))
-
-    for (col in 0 until cols) {
-        val nx = (col.toFloat() / max(1, cols - 1).toFloat()) * 2f - 1f
-        val carrier = ChladniFieldMath.carrierOffset(nx, mode, phase)
-        val ribbonRow = rows * 0.5f + carrier * rows * 0.34f
-        val xPos = (col + 0.5f) * stepX
-        val horizontalMask = max(0.18f, min(1f, (xPos / w - 0.16f) / 0.34f))
-
-        for (row in 0 until rows) {
-            val ny = (row.toFloat() / max(1, rows - 1).toFloat()) * 2f - 1f
-            val yPos = (row + 0.5f) * stepY
-            val amp = ChladniFieldMath.amplitude(nx, ny, mode, phase)
-            val ribDist = abs(row.toFloat() - ribbonRow)
-
-            if (ribDist < 0.72f) {
-                drawCircle(
-                    color = Color(0xFFFFCB8B).copy(alpha = 0.90f * horizontalMask),
-                    radius = baseRadius * 1.15f,
-                    center = Offset(xPos, yPos)
-                )
-            } else if (amp < tol) {
-                val lum = 1f - (amp / tol)
-                val alpha = (if (lum > 0.62f) 0.84f else (0.24f + lum * 0.46f)) * horizontalMask
-                val dotColor = if (lum > 0.62f) {
-                    Color(0xFFF09A4A).copy(alpha = alpha)
-                } else {
-                    Color(0xFFBA682C).copy(alpha = alpha)
-                }
-                drawCircle(
-                    color = dotColor,
-                    radius = if (lum > 0.62f) baseRadius else baseRadius * 0.82f,
-                    center = Offset(xPos, yPos)
-                )
-            } else if ((col % 4 == 0) && (row % 4 == 0)) {
-                drawCircle(
-                    color = Color(0xFF9B8C7C).copy(alpha = 0.14f * horizontalMask),
-                    radius = baseRadius * 0.55f,
-                    center = Offset(xPos, yPos)
-                )
-            }
+    fun step(mode: ChladniMode) {
+        val m = PI.toFloat() * mode.m
+        val n = PI.toFloat() * mode.n
+        for (i in x.indices) {
+            val u = x[i]
+            val v = y[i]
+            val z = cos(m*u)*cos(n*v) - cos(n*u)*cos(m*v)
+            val gu = -m*sin(m*u)*cos(n*v) + n*sin(n*u)*cos(m*v)
+            val gv = -n*cos(m*u)*sin(n*v) + m*cos(n*u)*sin(m*v)
+            // Orthogonal projection regularized at stationary points.
+            val drift = -0.42f * z / (gu*gu + gv*gv + 0.55f)
+            val kick = 0.044f * abs(z) + 0.002f
+            x[i] = reflect(u + gu*drift + noise()*kick)
+            y[i] = reflect(v + gv*drift + noise()*kick)
         }
     }
 
-    // Left legibility scrim for dominant telemetry reading.
-    drawRect(
-        brush = Brush.horizontalGradient(
-            0.0f to Color(0xF50E0F10),
-            0.34f to Color(0xE00E0F10),
-            0.62f to Color(0x000E0F10),
-            1.0f to Color(0x240E0F10)
-        )
-    )
-}
-
-private fun DrawScope.drawSiliconDieOutline(w: Float, h: Float) {
-    val cx = w * 0.74f
-    val cy = h * 0.50f
-    val halfW = min(w * 0.24f, h * 0.62f)
-    val halfH = halfW * 0.54f
-
-    val outer = Path().apply {
-        moveTo(cx, cy - halfH)
-        lineTo(cx + halfW, cy)
-        lineTo(cx, cy + halfH)
-        lineTo(cx - halfW, cy)
-        close()
-    }
-    drawPath(
-        path = outer,
-        color = Color(0x47D48454),
-        style = Stroke(width = 1.5f)
-    )
-
-    val scale = 0.84f
-    val inner = Path().apply {
-        moveTo(cx, cy - halfH * scale)
-        lineTo(cx + halfW * scale, cy)
-        lineTo(cx, cy + halfH * scale)
-        lineTo(cx - halfW * scale, cy)
-        close()
-    }
-    drawPath(
-        path = inner,
-        color = Color(0x24FFD49B),
-        style = Stroke(width = 1.0f)
-    )
+    private fun reflect(a: Float) = if (abs(a) > 0.985f) kotlin.math.sign(a) * (1.97f - abs(a)) else a
 }
