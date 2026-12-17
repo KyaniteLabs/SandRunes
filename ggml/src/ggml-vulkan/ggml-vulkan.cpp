@@ -4158,7 +4158,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             spec[14] = 1u;  // constantID=14: RDNA2 ROLL_SCALAR_K
         }
         if (!device->coopmat_support && !ggml_vk_agx_tuning_disabled() && spec.size() > 14) {
-            if (ggml_vk_is_kosmickrisp_apple(device) && spec[3] == 32u) {
+            if (ggml_vk_is_honeykrisp(device->driver_id) && spec[3] == 32u) {
+                // Stock (non-coopmat) Mesa Honeykrisp: rolled scalar K-loop cuts AGX register pressure across
+                // non-LUT quantized/SB8/MXFP4_SB16 BK=32 mul_mm tiles (+22.0% Q6_K, +18.4% Q3_K, +10.7% Q5_K,
+                // +9.5% Q2_K, +8.7% MXFP4_SB16, +7.1% Q8_0, +3.5% Q4_K; Qwopus3.5-4B pp512 +10.51%, LFM3-1.7B +6.36%).
+                spec[14] = 1u;  // constantID=14: Honeykrisp stock ROLL_SCALAR_K
+            } else if (ggml_vk_is_kosmickrisp_apple(device) && spec[3] == 32u) {
                 // Rolled scalar K-loop bounds register pressure on KosmicKrisp BK=32 tiles.
                 spec[14] = 1u;  // constantID=14: KosmicKrisp Apple ROLL_SCALAR_K
             } else if (ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device) && spec[3] == 32u &&
