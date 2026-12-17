@@ -381,6 +381,90 @@ class TestCodeModeHttpRoutes(unittest.TestCase):
         cls._cli_patcher.stop()
         cls.fx.close()
 
+    def test_chat_stream_isolated_from_code_and_tools(self) -> None:
+        requests = []
+        release_answer = threading.Event()
+
+        class LocalModel(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"reasoning_content":"sr.chat()","tool_calls":[{}]}}]}\n\n')
+                self.wfile.flush()
+                release_answer.wait(3)
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"answer"}}]}\n\n'
+                                 b'data: {"choices":[],"usage":{"completion_tokens":2}}\n\ndata: [DONE]\n\n')
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), LocalModel) as model:
+            worker = threading.Thread(target=model.serve_forever, daemon=True)
+            worker.start()
+            conn = http.client.HTTPConnection("127.0.0.1", self.fx.port, timeout=2)
+            try:
+                with mock.patch.object(ui_server, "_load_code_mode") as sdk:
+                    body = {"prompt": "local test", "server_url": f"http://127.0.0.1:{model.server_port}/v1"}
+                    conn.request("POST", "/api/chat/stream", json.dumps(body), {"Content-Type": "application/json"})
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+                    self.assertEqual(resp.getheader("Content-Type").split(";")[0], "text/event-stream")
+                    self.assertEqual(json.loads(resp.readline()[6:]), {"reasoning_content": "sr.chat()"})
+                    release_answer.set()
+                    events = [json.loads(line[6:]) for line in resp if line.startswith(b"data: ")]
+                    self.assertEqual(events, [{"content": "answer"}, {"completion_tokens": 2}, {"done": True}])
+                    sdk.assert_not_called()
+                    self.assertEqual(requests[0][0], "/v1/chat/completions")
+                    self.assertTrue(requests[0][1]["stream"])
+            finally:
+                release_answer.set()
+                conn.close()
+                model.shutdown()
+                worker.join(timeout=3)
+
+    def test_chat_rejects_redirects_and_surfaces_upstream_status(self) -> None:
+        class FailingModel(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(self.server.upstream_status)
+                self.send_header("Location", "https://example.org/")
+                self.end_headers()
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), FailingModel) as model:
+            worker = threading.Thread(target=model.serve_forever, daemon=True)
+            worker.start()
+            try:
+                for upstream_status in (307, 429, 503):
+                    model.upstream_status = upstream_status
+                    body = {"prompt": "private", "server_url": f"http://127.0.0.1:{model.server_port}"}
+                    status, _, error = _post_json(self.fx.port, "/api/chat/stream", body)
+                    self.assertEqual(status, 502)
+                    self.assertIn(str(upstream_status), error["detail"])
+                    self.assertNotIn("private", error["detail"])
+            finally:
+                model.shutdown()
+                worker.join(timeout=3)
+
+    def test_chat_uses_local_json_post_guards(self) -> None:
+        for headers, payload, expected in [
+            ({"Origin": "https://example.org"}, {}, 403),
+            ({"Host": "example.org"}, {}, 403),
+            ({"Sec-Fetch-Site": "cross-site"}, {}, 403),
+            ({"Content-Type": "text/plain"}, {}, 415),
+            ({}, {"server_url": "https://example.org"}, 400),
+            ({}, {"code": "print(1)"}, 400),
+            ({}, {"prompt": ""}, 400),
+        ]:
+            with self.subTest(headers=headers, payload=payload):
+                status, _, _ = _post_json(self.fx.port, "/api/chat/stream", {"prompt": "hello", **payload}, headers)
+                self.assertEqual(status, expected)
+
     def test_sdk_manifest_and_read_only_enforcement(self) -> None:
         fake = _FakeCodeMode()
         with mock.patch.object(ui_server, "_load_code_mode", return_value=fake):
@@ -392,9 +476,10 @@ class TestCodeModeHttpRoutes(unittest.TestCase):
         self.assertIn("default-src 'none'", headers["content-security-policy"])
 
         # GET on POST-only routes -> 405 with Allow: POST; other POST routes stay read-only
-        status, headers, body = _http("GET", self.fx.port, "/api/code/exec")
-        self.assertEqual(status, 405)
-        self.assertEqual(headers["allow"], "POST")
+        for route in ("/api/code/exec", "/api/chat/stream"):
+            status, headers, body = _http("GET", self.fx.port, route)
+            self.assertEqual(status, 405)
+            self.assertEqual(headers["allow"], "POST")
         status, headers, body = _post_json(self.fx.port, "/api/status", {"x": 1})
         self.assertEqual(status, 405)
         self.assertEqual(headers["allow"], "GET, HEAD")
@@ -795,8 +880,9 @@ class TestSpeechComposer(unittest.TestCase):
             def do_POST(self):
                 requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
                 self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                self.wfile.write(b'{"choices":[{"message":{"content":"ok"}}]}')
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
 
         model = http.server.HTTPServer(("127.0.0.1", 0), Model)
         self.addCleanup(model.server_close)
@@ -806,9 +892,10 @@ class TestSpeechComposer(unittest.TestCase):
         self.assertNotIn("webkitSpeechRecognition", source)
         self.assertNotIn("new SpeechRecognition", source)
         self.assertIn("esc(speechStatus)", source)
-        functions = source[source.index("let speechGeneration"):source.index("function agentPane")]
+        functions = source[source.index("function plateMode"):source.index("function updatePlateMode")]
+        functions += source[source.index("let speechGeneration"):source.index("function agentPane")]
         functions += source[source.index("async function sendPrompt"):source.index("studio.addEventListener('change'")]
-        functions += source[source.index("studio.addEventListener('keydown'"):source.index("\npaint()\nsyncAll()")]
+        functions += source[source.index("studio.addEventListener('keydown'"):source.index("\nmotion.addEventListener")]
         script = r"""
 const assert=require('node:assert/strict')
 const origin=process.argv[1], location=new URL(origin)
@@ -817,7 +904,9 @@ const events={}, listeners={addEventListener:(k,f)=>events[k]=f}, document=liste
 const field={value:state.runnerPrompt,selectionStart:2,selectionEnd:3,dataset:{runner:'prompt'},
  matches:()=>true,setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b}}
 const $=s=>s==='#studio'?listeners:s==='[data-speech]'?null:field
-const paint=()=>{},esc=x=>x
+const paint=()=>{},esc=x=>x,motion={matches:false},paused=false
+let burstEnergy=0,elapsed=6,wakes=0
+const wakePlate=()=>wakes++, updatePlateMode=()=>false
 class HTMLTextAreaElement {}
 Object.setPrototypeOf(field,HTMLTextAreaElement.prototype)
 let taps=0, stopped=0, processor, track
@@ -847,6 +936,25 @@ const audio=()=>processor.onaudioprocess({inputBuffer:{getChannelData:()=>new Fl
 const click=action=>events.click({target:{closest:()=>({hasAttribute:()=>false,dataset:{action}})}})
 """ + functions + r"""
 ;(async()=>{
+ assert.deepEqual(plateMode(),[2,3])
+ state.runnerOnline=true;state.runnerModel='loaded'
+ assert.deepEqual(plateMode(),[3,5])
+ state.runnerOnline=false;state.runnerBusy=true;state.runnerTrace='reason'
+ assert.deepEqual(plateMode(),[4,5])
+ state.runnerOutput='answer'
+ assert.deepEqual(plateMode(),[3,5])
+ state.runnerBusy=false;state.online=true;state.candidate=100
+ state.evolveData={best_roof_pct:98.99}
+ assert.deepEqual(plateMode(),[2,3])
+ state.evolveData.best_roof_pct=99
+ assert.deepEqual(plateMode(),[4,5])
+ state.evolveData.best_roof_pct=99.9
+ assert.deepEqual(plateMode(),[3,7])
+ state.evolveData=null
+ state.status={vulkan:{coopmat_live:true,driver:'Honeykrisp'}}
+ assert.deepEqual(plateMode(),[3,7])
+ state.online=false
+ assert.deepEqual(plateMode(),[2,3])
  assert.equal(taps,0)
  assert.match(speechError(Error('local_unavailable'),'offline'),/SANDRUNE_VOSK_MODEL/)
  assert.equal(speechError(Error('network'),'offline'),'offline')
@@ -875,7 +983,9 @@ const click=action=>events.click({target:{closest:()=>({hasAttribute:()=>false,d
  assert.equal(speechStatus,'Stopped (tab hidden)')
  document.hidden=false
  await startSpeech();hold=false;audio();await wait(()=>!speech.busy)
+ assert.equal(burstEnergy,1);assert.ok(wakes>0)
  click('mic');assert.equal(speech,null);assert.equal(stopped,5)
+ assert.equal(burstEnergy,0)
  assert.equal(field.value,'manual spoken')
  field.value+=' edited';events.input({target:field})
  click('send-prompt');await wait(()=>!state.runnerBusy)
@@ -919,10 +1029,9 @@ class TestWebGuiBundle(unittest.TestCase):
         self.assertLess(len(raw), 150 * 1024, "index.html must stay < 150 KB")
         self.assertLess(len(raw), ui_server.UI_MAX_BUNDLE_BYTES, "index.html must be < 280 KB")
         text = raw.decode("utf-8")
-        # No new non-ASCII glyphs beyond the pre-existing Silica Reticle design set
-        allowed = {"\u00b7", "\u2013", "\u2014", "\u00d7"}
-        non_ascii = {ch for ch in text if ord(ch) > 127}
-        self.assertTrue(non_ascii <= allowed, f"unexpected non-ASCII: {sorted(non_ascii - allowed)}")
+        self.assertTrue(raw.isascii())
+        self.assertIn("/api/chat/stream", text)
+        self.assertIn("data-thinking", text)
         # Zero external CDNs / scripts
         self.assertIsNone(re.search(r"<script[^>]+src=", text, re.IGNORECASE))
         self.assertIsNone(re.search(r"<link[^>]+href=[\"']https?://", text, re.IGNORECASE))
@@ -956,7 +1065,7 @@ class TestWebGuiBundle(unittest.TestCase):
         self.assertNotRegex(text, r"innerHTML=\$\{[^}]*r\.(stdout|error|result)")
         self.assertNotRegex(text, r"innerHTML=\$\{[^}]*out\.answer")
         # Existing v4.1 features remain
-        for token in ("Overview", "Fleet", "Evolve", "/api/status", "data-theme", "data-silicon", "98\u2013100%"):
+        for token in ("Overview", "Fleet", "Evolve", "/api/status", "data-theme", "data-silicon", "98\\u2013100%"):
             self.assertIn(token, text)
 
     def test_no_bare_asserts_and_ascii_in_production_python(self) -> None:
@@ -967,7 +1076,7 @@ class TestWebGuiBundle(unittest.TestCase):
             asserts = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
             self.assertEqual(asserts, [], f"bare assert in {path.name}: {asserts}")
         ui_non_ascii = {ch for ch in (TOOLS_DIR / "ui_server.py").read_text(encoding="utf-8") if ord(ch) > 127}
-        self.assertTrue(ui_non_ascii <= {"\u00b7"}, f"unexpected non-ASCII in ui_server.py: {ui_non_ascii}")
+        self.assertTrue(not ui_non_ascii, f"unexpected non-ASCII in ui_server.py: {ui_non_ascii}")
         self.assertEqual(
             {ch for ch in Path(__file__).read_text(encoding="utf-8") if ord(ch) > 127}, set(), "test file must be ASCII"
         )
@@ -997,7 +1106,7 @@ class TestTuiRecommendAndCodeMode(unittest.TestCase):
         self.assertIs(sandrune_tui._recommend_line_for(snap), line)
         for view in ("overview", "models", "fleet", "evolve"):
             for width in (50, 80, 100):
-                out = sandrune_tui.render_once(self._sample_snapshot(), use_color=False, view=view, wave_mode=1, width=width)
+                out = sandrune_tui.render_once(self._sample_snapshot(), use_color=False, view=view, width=width)
                 for ln in out.splitlines():
                     self.assertLessEqual(len(ln), width, f"overflow view={view} width={width}: {ln!r}")
         out = sandrune_tui.render_once(self._sample_snapshot(), use_color=False, view="overview", width=80)

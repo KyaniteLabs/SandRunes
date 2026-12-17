@@ -232,7 +232,9 @@ class TestCapture(unittest.TestCase):
         screen = mock.Mock()
         screen.getch.side_effect = [KeyboardInterrupt]
 
-        def suspend():
+        snap = tui.Snapshot(0, tui.MemInfo(16, 4), tui.ThermalInfo(), tui.VulkanInfo(), [], [], [], None)
+
+        def suspend(theme):
             signal.raise_signal(signal.SIGTSTP)
 
         def check_stop(pid, sig):
@@ -242,7 +244,7 @@ class TestCapture(unittest.TestCase):
 
         with mock.patch.object(tui, "CodeModeState", return_value=self.cm), \
                 mock.patch.object(tui, "init_colors", side_effect=suspend), \
-                mock.patch.object(tui, "collect_snapshot"), mock.patch.object(tui, "draw_dashboard"), \
+                mock.patch.object(tui, "collect_snapshot", return_value=snap), mock.patch.object(tui, "draw_dashboard"), \
                 mock.patch.object(tui, "draw_code_mode_overlay"), \
                 mock.patch.object(tui.os, "kill", side_effect=check_stop) as kill:
             tui.run_tui(screen, None, 1)

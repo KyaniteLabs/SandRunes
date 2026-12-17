@@ -39,6 +39,8 @@ PY_FILES = [
     REPO / "tools/sandrune/bench_matrix.py",
     REPO / "tools/sandrune/test_code_mode.py",
     REPO / "tools/sandrune/test_ui_code_mode.py",
+    REPO / "tools/sandrune/test_sandrune_ui_and_tui.py",
+    REPO / "tools/sandrune/test_tui_design.py",
     REPO / "tools/sandrune/test_model_recommender.py",
     REPO / "tools/sandrune/test_bench_matrix.py",
     REPO / "tools/sandrune/verify_formal.py",

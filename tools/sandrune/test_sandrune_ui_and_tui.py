@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -107,7 +108,8 @@ class TestProductionHygiene(unittest.TestCase):
         self.assertLess(len(raw), 150 * 1024, "index.html must be < 150 KB")
         self.assertLess(len(raw), ui_server.UI_MAX_BUNDLE_BYTES, "index.html must be < 280 KB")
 
-        text = raw.decode("utf-8")
+        text = raw.decode("ascii")
+        self.assertNotIn("data-mode=", text)
         # No external script/stylesheet/font CDNs
         self.assertIsNone(re.search(r"<script[^>]+src=", text, re.IGNORECASE))
         self.assertIsNone(re.search(r"<link[^>]+href=[\"']https?://", text, re.IGNORECASE))
@@ -116,7 +118,7 @@ class TestProductionHygiene(unittest.TestCase):
         self.assertNotIn("unpkg.com", text)
         self.assertNotIn("/home/", text)
 
-        # Required v4.1 desktop features
+        # Required v6 desktop features
         for token in (
             "Overview",
             "Models",
@@ -127,14 +129,184 @@ class TestProductionHygiene(unittest.TestCase):
             "/api/models",
             "/api/fleet",
             "/api/evolve",
-            "98–100%",
+            "98\\u2013100%",
             "floor 99.0",
             "goal 99.9",
             "data-theme",
             "clipboard",
             "data-silicon",
         ):
-            self.assertIn(token, text, f"Missing expected v4.1 GUI marker: {token}")
+            self.assertIn(token, text, f"Missing expected v6 GUI marker: {token}")
+
+
+    def test_web_theme_contract(self) -> None:
+        spec = (TOOLS_DIR.parents[1] / "DESIGN-SYSTEM.md").read_text()
+        html = (TOOLS_DIR / "ui_assets/index.html").read_text(encoding="ascii")
+        for theme in ("dark", "light"):
+            def declarations(source):
+                block = source.split(f':root[data-theme="{theme}"] {{', 1)[1].split("}", 1)[0]
+                pairs = re.findall(r"(--[\w-]+):\s*([^;]+);", block)
+                self.assertEqual(len(pairs), 36)
+                self.assertEqual(len(dict(pairs)), 36)
+                self.assertEqual(sum(value.startswith("#") for _, value in pairs), 24)
+                self.assertEqual(sum(value.startswith("rgba(") for _, value in pairs), 6)
+                return dict(pairs)
+
+            tokens = declarations(spec)
+            self.assertEqual(declarations(html), tokens)
+            for name in tokens:
+                self.assertIn(f"var({name})", html)
+
+    def test_waybar_stock_and_warning_styles(self) -> None:
+        css = (TOOLS_DIR / "omarchy/waybar-sandrune.css").read_text(encoding="ascii")
+        rules = dict(re.findall(r"^#custom-sandrune([\w.:]*)\s*\{([^}]+)\}", css, re.M))
+        self.assertIn("@foreground", rules[""])
+        self.assertIn("border-left-color: @sr_copper", rules[""])
+        self.assertIn("color: #F2CB78", rules[".warn"])
+        self.assertIn("background-color: mix(@background, #E0AF68", rules[".warn"])
+        self.assertIn("background-color:", rules[":hover"])
+        self.assertIn("background-color:", rules[".warn:hover"])
+
+    def test_live_chat_reduced_motion_navigation_and_focus(self) -> None:
+        chrome = shutil.which("chromium") or shutil.which("google-chrome")
+        if not chrome:
+            self.skipTest("Chromium required for browser streams")
+        html = (TOOLS_DIR / "ui_assets/index.html").read_text(encoding="ascii")
+        # Keep the real page, click handlers, stream reader and render cycle.
+        # Deliver frames manually so intermediate text is checked before EOF.
+        checks = r"""
+;(async()=>{
+ const check=(ok,label)=>{if(!ok)throw Error(label)}
+ const click=sel=>$(sel).click()
+ const unique=()=>{
+  const ids=$$('button,textarea,input,select,summary').map(el=>el.dataset.focusId)
+  check(ids.every(Boolean)&&new Set(ids).size===ids.length,'focus ids '+ids.join(','))
+ }
+ const streams=[]
+ window.fetch=async(url,opts)=>{
+  if(url!=='/api/chat/stream')return new Response('{"data":[]}')
+  check(opts.mode==='same-origin'&&opts.redirect==='error','fetch policy')
+  return new Response(new ReadableStream({start(c){streams.push({c,signal:opts.signal})}}))
+ }
+ const flush=()=>new Promise(resolve=>setTimeout(resolve,0))
+ const write=async(index,str)=>{
+  streams[index].c.enqueue(new TextEncoder().encode(str))
+  await flush()
+ }
+ check(motion.matches,'reduced motion')
+ unique()
+ state.cmSession='test'
+ click('[data-ws="runner"]')
+ for(const mode of ['exec','agent']){
+  click('[data-cm-mode="'+mode+'"]')
+  unique()
+  const reset=$('[data-action="cm-reset"]')
+  reset.focus()
+  paint()
+  check(document.activeElement.dataset.focusId===mode+'-reset','reset '+mode)
+ }
+ click('[data-cm-mode="prompt"]')
+ unique()
+ const prompt=$('[data-runner="prompt"]')
+ prompt.focus()
+ prompt.value='hello'
+ prompt.dispatchEvent(new Event('input',{bubbles:true}))
+ prompt.setSelectionRange(1,3)
+ paint()
+ check(document.activeElement.dataset.focusId==='runner-prompt'&&document.activeElement.selectionEnd===3,'caret')
+ const send=()=>click('[data-action="send-prompt"]')
+ send()
+ await write(0,': comment\r\n\r\ndata: broken\r\n\r\ndata: {"reasoning_content":\r\n')
+ await write(0,': ping\r\ndata: "plan"}\r\n\r')
+ await write(0,'\n')
+ check(!$('[data-thinking]').hidden&&$('#webThinkTxt').textContent==='plan','thinking')
+ check($('#webThinkMeta').textContent.includes('tok')&&$('#webStreamStat').textContent.startsWith('Thinking'),'trace stats')
+ await write(0,'data: {"done":true}\n\n')
+ check(!state.runnerBusy&&state.runnerOutput==='','thinking only')
+ send()
+ await write(1,'data:{"content":"answer"}\n\n')
+ check($('#webAnsTxt').textContent==='answer'&&$('[data-thinking]').hidden,'answer only')
+ check($('#webStreamStat').textContent.startsWith('Answering'),'live status')
+ click('[data-ws="overview"]')
+ click('[data-ws="runner"]')
+ send()
+ await write(2,'data: {"content":"fresh"}\n\n')
+ await write(1,'data: {"content":"stale","done":true}\n\n')
+ check(streams[1].signal.aborted&&state.runnerBusy&&$('#webAnsTxt').textContent==='fresh','stale stream')
+ await write(2,'data: {"done":true}\n\n')
+ check(!state.runnerBusy&&$('#webStreamStat').textContent.startsWith('Complete'),'complete')
+ document.body.dataset.chatResult='pass'
+})().catch(err=>document.body.dataset.chatResult=String(err))
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            page = Path(tmp) / "chat.html"
+            page.write_text(html.replace("\nsyncAll()\n})()", "\nsyncAll()\n" + checks + "\n})()"))
+            result = subprocess.run(
+                [chrome, "--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+                 "--force-prefers-reduced-motion",
+                 "--virtual-time-budget=3000", f"--user-data-dir={tmp}/profile", "--dump-dom", page.as_uri()],
+                capture_output=True, text=True, timeout=30, check=True,
+            )
+            match = re.search(r'data-chat-result="([^"]*)"', result.stdout)
+            self.assertIsNotNone(match, result.stderr[-500:])
+            self.assertEqual(match.group(1), "pass")
+
+    def test_light_canvases_pause_resume_and_editor_escape(self) -> None:
+        chrome = shutil.which("chromium") or shutil.which("google-chrome")
+        if not chrome:
+            self.skipTest("Chromium is required for the browser interaction test")
+        html = (TOOLS_DIR / "ui_assets/index.html").read_text(encoding="ascii")
+        # Control the frame clock so the test can inspect pause without a timing race.
+        setup = """
+        <script>
+        const frames = new Map()
+        let nextId = 0
+        window.requestAnimationFrame = fn => { frames.set(++nextId, fn); return nextId }
+        window.cancelAnimationFrame = id => frames.delete(id)
+        localStorage.setItem('sandrune_theme','dark')
+        </script>
+        """
+        checks = """
+        <script>
+        const find = selector => document.querySelector(selector)
+        find('[data-action="theme"]').click()
+        const checks = [document.documentElement.dataset.theme === 'light']
+        for (const id of ['heroCanvas','dunePixel','sprAgx','sprDune','sprRune']) {
+          const cv = document.getElementById(id)
+          const pixels = cv.getContext('2d').getImageData(0,0,cv.width,cv.height).data
+          let dark = 0
+          for (let i=0; i<pixels.length; i+=4)
+            if (Math.max(pixels[i],pixels[i+1],pixels[i+2]) < 50) dark++
+          checks.push(dark <= cv.width*cv.height*0.01)
+        }
+        const bounds = find('#btnPause').getBoundingClientRect()
+        checks.push(bounds.width >= 44 && bounds.height >= 44)
+        const mode = pair => find('#heroCanvas').getAttribute('aria-label').endsWith(pair)
+        checks.push(mode('2,3'))
+        find('#btnPause').click()
+        checks.push(frames.size === 0 && find('#btnPause').textContent === 'Resume')
+        find('#btnPause').click()
+        checks.push(frames.size === 1 && find('#btnPause').textContent === 'Pause')
+        find('[data-ws="runner"]').click()
+        const editor = find('[data-cm="code"]')
+        const press = key => editor.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}))
+        checks.push(!press('Tab'), press('Escape'), press('Tab'))
+        find('[data-cm-mode="prompt"]').click()
+        checks.push(!!find('#chatPlate'), !!find('[data-action="mic"]'))
+        document.body.dataset.results = JSON.stringify(checks)
+        </script>
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            page = Path(tmp) / "test.html"
+            page.write_text(html.replace("<script>", setup + "<script>", 1).replace("</body>", checks + "</body>"))
+            result = subprocess.run(
+                [chrome, "--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+                 f"--user-data-dir={tmp}/profile", "--dump-dom", page.as_uri()],
+                capture_output=True, text=True, timeout=30, check=True,
+            )
+            match = re.search(r'data-results="(\[.*?\])"', result.stdout)
+            self.assertIsNotNone(match, result.stderr[-500:])
+            self.assertEqual(json.loads(match.group(1)), [True] * 15)
 
 
 class TestBrailleWaveAndTUI(unittest.TestCase):
@@ -181,9 +353,9 @@ class TestBrailleWaveAndTUI(unittest.TestCase):
 
         vern = sandrune_tui.render_vernier_line(40, 99.7)
         self.assertEqual(len(vern), 40)
-        self.assertIn("│", vern)
-        self.assertIn("┃", vern)
-        self.assertIn("◆", vern)
+        self.assertIn("\u2502", vern)
+        self.assertIn("\u2503", vern)
+        self.assertIn("\u25c6", vern)
 
     def _sample_snapshot(self, evolve_summary=None) -> object:
         mem = sandrune_tui.MemInfo(total_gib=24.0, available_gib=16.5, swap_total_gib=4.0, swap_free_gib=3.5)
@@ -221,15 +393,15 @@ class TestBrailleWaveAndTUI(unittest.TestCase):
             fleet=fleet,
         )
 
-    def test_render_once_all_views_and_modes_and_widths(self) -> None:
+    def test_render_once_all_views_and_widths(self) -> None:
         snap = self._sample_snapshot()
         for view in ("overview", "models", "fleet", "evolve"):
             for width in (50, 80, 108):
-                out = sandrune_tui.render_once(snap, use_color=False, view=view, wave_mode=2, width=width)
+                out = sandrune_tui.render_once(snap, use_color=False, view=view, width=width)
                 self.assertIn("SANDRUNES", out)
                 self.assertIn("Overview", out)
                 if view == "overview":
-                    self.assertIn("MODE (4,5)", out)
+                    self.assertIn("MODE (3,7)", out)
                     self.assertIn("Floor 99.0%", out)
                     self.assertIn("Goal 99.9%", out)
                     self.assertIn("16.50 / 24.00 GiB avail", out)
@@ -277,7 +449,7 @@ class TestBrailleWaveAndTUI(unittest.TestCase):
             redirect_stdout(out),
             mock.patch.object(sandrune_tui, "collect_snapshot", return_value=snap),
         ):
-            rc = sandrune_tui.main(["--once", "--view", "evolve", "--wave-mode", "3", "--width", "80", "--no-color"])
+            rc = sandrune_tui.main(["--once", "--view", "evolve", "--width", "80", "--no-color"])
         self.assertEqual(rc, 0)
         self.assertIn("Evolve", out.getvalue())
 
@@ -295,7 +467,6 @@ class TestBrailleWaveAndTUI(unittest.TestCase):
 
             # Exercise full interactive run_tui keybindings without a real TTY
             keys = [
-                ord("w"),
                 ord("2"),
                 ord("j"),
                 ord("3"),
@@ -527,7 +698,7 @@ class TestOptInWebGUI(unittest.TestCase):
         snap = TestBrailleWaveAndTUI()._sample_snapshot()
         for width in (50, 80, 100):
             for view in ("overview", "models", "fleet", "evolve"):
-                out = sandrune_tui.render_once(snap, use_color=True, view=view, wave_mode=1, width=width)
+                out = sandrune_tui.render_once(snap, use_color=True, view=view, width=width)
                 for ln in out.splitlines():
                     stripped = ansi_csi.sub("", ln)
                     self.assertNotIn("\x1b", stripped, f"Torn ANSI escape on view={view} width={width}: {ln!r}")

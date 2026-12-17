@@ -10,7 +10,7 @@ layout(constant_id = 3) const uint PHASED_B = 0u;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
-void calc_superblock_n1(const uint a_offset, const uint b_offset, const uint itid8, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+void calc_superblock_n1(const uint a_offset, const uint b_offset, const uint itid8, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
     // 8 lanes/superblock: each lane loads ONE contiguous 128-bit uvec4 (16 B = 32 weights).
     // 8 lanes together issue a single 128-byte cache-line burst for qs[0..127] and process 4 superblocks/warp.
     const uint chunk = itid8 >> 1u; // 0..3 -> 64-weight group
@@ -52,7 +52,7 @@ void calc_superblock_n1(const uint a_offset, const uint b_offset, const uint iti
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const uvec4 hdr = data_a_packed128[ib].q4k[0];
         const uvec4 qv  = data_a_packed128[ib].q4k[1u + itid8];
-        ib += num_blocks_per_row;
+        ib += row_stride * num_blocks_per_row;
 
         const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(unpackHalf2x16(hdr.x));
         const uint32_t sy = hdr.y >> sh;
@@ -104,7 +104,7 @@ void calc_superblock_n1(const uint a_offset, const uint b_offset, const uint iti
     }
 }
 
-void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
     const uint y1_idx = i * QUANT_K + y_offset;
     const uint y2_idx = y1_idx + 128;
     const uint sh = v_im * 16u;
@@ -127,7 +127,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
             const uint qw_p = qw + phase * 16u;
             const bool is_hi = (phase != 0u);
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-                const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
+                const uint ib = a_offset + (first_row + n*row_stride) * num_blocks_per_row + i;
                 const uvec4 hdr = data_a_packed128[ib].q4k[0];
                 const vec2 dm = unpackHalf2x16(hdr.x);
                 const uint32_t sy = hdr.y >> sh;
@@ -177,7 +177,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
     }
 
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
+        const uint ib = a_offset + (first_row + n*row_stride) * num_blocks_per_row + i;
         const uvec4 hdr = data_a_packed128[ib].q4k[0];
         const vec2 dm = unpackHalf2x16(hdr.x);
 
@@ -249,8 +249,15 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 #endif
         const uint itid8 = tid & 7u;
         const uint ix8   = tid >> 3u;
+        const uint row_groups8 = mmv_row_groups(num_blocks_per_row, it_size8, num_rows);
+        if (row_groups8 > 1) {
+            const uint rs = ix8 / num_blocks_per_row;
+            calc_superblock_n1(a_offset, b_offset, itid8, ix8 % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups8, row_groups8);
+            reduce_result_row_groups(temp, row_groups8, rs, d_offset, first_row, tid);
+            return;
+        }
         for (uint i = ix8; i < num_blocks_per_row; i += it_size8) {
-            calc_superblock_n1(a_offset, b_offset, itid8, i, num_blocks_per_row, first_row, num_rows);
+            calc_superblock_n1(a_offset, b_offset, itid8, i, num_blocks_per_row, first_row, num_rows, 1u);
         }
     } else {
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
@@ -267,8 +274,15 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         const uint l0   = 4u * (2u * ir + v_in);
         const uint q_offset = 32u * v_im + l0;
         const uint y_offset = 64u * v_im + l0;
+        const uint row_groups = mmv_row_groups(num_blocks_per_row, it_size, num_rows);
+        if (row_groups > 1) {
+            const uint rs = ix / num_blocks_per_row;
+            calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, ix % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups, row_groups);
+            reduce_result_row_groups(temp, row_groups, rs, d_offset, first_row, tid);
+            return;
+        }
         for (uint i = ix; i < num_blocks_per_row; i += it_size) {
-            calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
+            calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows, 1u);
         }
     }
 
