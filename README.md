@@ -24,25 +24,25 @@ export SANDRUNE_BIN_DIR="$PWD/build-sandrune/bin"
 [![Formal Suite: 14/14 + 10 Verifiers](https://img.shields.io/badge/Formal%20Suite-14%2F14%20%2B%2010%20Verifiers%20PASS-success.svg)](#verification--honest-scope)
 [![Architectures: 185](https://img.shields.io/badge/Architectures-185%20Model%20Architectures-blue.svg)](#supported-quantizations--runtime-extensions)
 
-*Release note: The latest tagged release is `v0.6.0` (synced with `tools/sandrune/omarchy/PKGBUILD`). Post-`v0.6.0` work on `main` adds `SandRunes-Evolve`, cross-vendor silicon-roof tuning, macOS/Windows/Android/iOS support, and optional bare-metal UEFI mode ahead of the next tag. `llama-server` serves unauthenticated HTTP without TLS: keep `--host 127.0.0.1` unless behind an authenticated TLS reverse proxy or firewall.*
+*Release note: Synced for `v0.7.0` (matching `tools/sandrune/omarchy/PKGBUILD`; see [CHANGELOG.md](CHANGELOG.md) for full `v0.6.0` to `v0.7.0` release notes). `llama-server` serves unauthenticated HTTP without TLS: keep `--host 127.0.0.1` unless behind an authenticated TLS reverse proxy or firewall.*
 
 ---
 
 ## Cross-Vendor & Multi-Platform Headline Results
 
-Each entry comes directly from live hardware benchmarks (paired ON/OFF or symmetric ABBA) and verification runs recorded in this repository, separating `v0.6.0` tagged baselines from post-`v0.6.0` `main` gains.
+Each entry comes directly from live hardware benchmarks (paired ON/OFF or symmetric ABBA) and verification runs recorded in this repository for `v0.7.0`.
 
 | Target Hardware / Runtime | Workload | Baseline | SandRunes Result | Verified Gain / Roof |
 | :--- | :--- | ---: | ---: | :--- |
 | **Apple M1 Pro (Linux Honeykrisp, stock Mesa `26.3.1`)** | 1-bit `Bonsai-27B-Q1_0` (`tg64` / `pp16` / `pp512`, `-r 3`) | `6.03` / `5.65` / `24.95 t/s` *(upstream `03ab4fa`)* | **`15.53`** / **`33.50`** / **`50.52 t/s`** | **`2.58x`** `tg64`, **`5.93x`** `pp16`, **`2.02x`** `pp512` (no Mesa patch needed) |
 | **Apple M1 Pro (Linux Honeykrisp + `0x6f` `--coopmat`)** | Dense `MUL_MAT` (`4096x512x14336`) & `pp512` (`-fa 1`) | `972.9` / `955.7` / `817.7 GFLOPS` *(scalar)* | **`2.62`** (`q8_0`) / **`2.48`** (`q4_K`) / **`2.50 TFLOPS`** (`f16`), **`2.70 TFLOPS`** (`q4_0`) | **`2.59x-3.06x`** `MUL_MAT`, **`2.09x-2.65x`** dense `pp512`, `0` spills |
-| **Apple M1 Pro (Linux Honeykrisp `main`)** | `n=1` decode roof (`4096x1x14336`) & Zero-Bounce UMA | `7,401-52,416` cached pages; `v0.5` decode | **`156.4 GB/s`** `q8_0`, **`142.9`** `q4_0`, **`142.8`** `f16`, **`136.2`** `q4_K`; **`0 / 67,117`** pages | **`89.1%-96.5%`** empirical SB8/stream roof, `0` spills, **`0.0 MiB`** duplicate page cache |
-| **Apple M4 (macOS `24 GB`, MoltenVK & KosmicKrisp `main`)** | `Qwen4-35B-A3B-GSQ-RCO Q3_K` ([PR #58 receipt](docs/sandrune/receipts/APPLE-M4-QWEN4-35B-PR58-RECEIPT.md)) | Pre-PR #58 macOS Vulkan (`43d211b`) | MoltenVK **`+59.4%` `pp512` / `+12.2%` `tg64`** & **`+394.1%`** GDN (`4.94x`); KosmicKrisp **`+93.8%` `pp512`** | **`1,004/1,004`** targeted checks PASS (`e62d5da`); **`8,456/8,456`** `MUL_MAT`+`ID` x2 drivers (`1f8fa00`) |
-| **Apple M1 (macOS `8 GB`, MoltenVK & KosmicKrisp `main`)** | `n=1` decode & `Nanbeige4.3-3B` vs native Metal | Stock macOS Vulkan | **`58.3-62.3 GB/s`** (KK) / **`56.5-61.6 GB/s`** (MVK); **`+87.6%`** KK `pp512`, **`+22.6%`** MVK `tg64` | **`95.5%-106.4%`** empirical roof (`>100%` reflects L2/SLC cache residency vs cold STREAM; **`96.3%-101.8%`** of Metal on KK, **`93.3%-98.3%`** on MVK) |
+| **Apple M1 Pro (Linux Honeykrisp `v0.7.0`)** | `n=1` decode roof (`4096x1x14336`) & Zero-Bounce UMA | `7,401-52,416` cached pages; `v0.5` decode | **`156.4 GB/s`** `q8_0`, **`142.9`** `q4_0`, **`142.8`** `f16`, **`136.2`** `q4_K`; **`0 / 67,117`** pages | **`89.1%-96.5%`** empirical SB8/stream roof, `0` spills, **`0.0 MiB`** duplicate page cache |
+| **Apple M4 (macOS `24 GB`, MoltenVK & KosmicKrisp `v0.7.0`)** | `Qwen4-35B-A3B-GSQ-RCO Q3_K` ([PR #58 receipt](docs/sandrune/receipts/APPLE-M4-QWEN4-35B-PR58-RECEIPT.md)) | Pre-PR #58 macOS Vulkan (`43d211b`) | MoltenVK **`+59.4%` `pp512` / `+12.2%` `tg64`** & **`+394.1%`** GDN (`4.94x`); KosmicKrisp **`+93.8%` `pp512`** | **`1,004/1,004`** targeted checks PASS (`e62d5da`); **`8,456/8,456`** `MUL_MAT`+`ID` x2 drivers (`1f8fa00`) |
+| **Apple M1 (macOS `8 GB`, MoltenVK & KosmicKrisp `v0.7.0`)** | `n=1` decode & `Nanbeige4.3-3B` vs native Metal | Stock macOS Vulkan | **`58.3-62.3 GB/s`** (KK) / **`56.5-61.6 GB/s`** (MVK); **`+87.6%`** KK `pp512`, **`+22.6%`** MVK `tg64` | **`95.5%-106.4%`** empirical roof (`>100%` reflects L2/SLC cache residency vs cold STREAM; **`96.3%-101.8%`** of Metal on KK, **`93.3%-98.3%`** on MVK) |
 | **NVIDIA RTX 2060 Max-Q (Turing `DP4A` + `KHR_coopmat`)** | Evolved `cm1`, `n=1` roof, fused SwiGLU, MoE, partial GQA FA | Stock `cm1` / unfused / stock `gqa_ratio=1` | `Q6_K cm1` **`+64.4%`** (`9.25 TF`), `Q5_K cm1` **`+74.3%`** (`11.38 TF`), `Q5_K` **`243.92 GB/s`**, `SWIGLU_Q5_K` **`+17.6%`**, MoE up to **`+95.6%`**, GQA FA **`1.49x-3.24x`** | **`98.7%`** of `247.12 GB/s` empirical roof on `Q5_K`, `Q1_0` **`3.94x`** (`2.44 TF`), `0` spills |
 | **AMD Steam Deck (Van Gogh RDNA2, Mesa `RADV`)** | `88.0 GB/s` LPDDR5 decode (`952a089`) & MMQ prefill (`a378a90`) | Stock RADV / pre-Evolve RDNA2 | `q3_K` **`+12.2%`**, `q5_K` **`+10.0%`** (`81.1 GB/s`), `q2_K` **`+9.4%`**, `iq4_xs` **`+8.2%`**; `IQ4_NL` MMQ **`+79.9%`** (`2.51 TF`) | **`8/10`** quants at **`91.1%-93.7%`** of `88.0 GB/s` spec (**`95.4%-99.5%`** empirical roof), `0` VGPR spills |
 | **Intel UHD Graphics Gen9 (CML GT2, Mesa `ANV` non-DP4A)** | Zero-spill decode, fused SwiGLU/QKV, MoE, partial GQA FA | Stock ANV (`450:682` spills on `F16`) | `Q4_K` **`+48.7%`**, `Q5_K` **`+41.5%`**, `SWIGLU_IQ4_NL` **`+12.6%`**, MoE **`35/35`** wins up to **`+188.7%`**, GQA FA **`1.19x-2.16x`** | **`0:0`** GRF spills across tuned decode, fused, and partial GQA FA pipelines (`0 B` scratch) |
-| **OS-Less Bare-Metal UEFI (`x86-64` & `ARM64` SMP `main`)** | Freestanding `BOOTX64.EFI` & `BOOTAA64.EFI` inference | N/A (no OS kernel or libc) | `SSE2`/`AVX2+FMA` + LAPIC SMP + PCIe ECAM/GPU probe (`x86-64`); `NEON` + PSCI SMP `EL1`/`EL2` (`ARM64`) | QEMU/OVMF/AAVMF-verified **`0.000e+00` NMSE** bit-identical logits across `1` vs `4` cores |
+| **OS-Less Bare-Metal UEFI (`x86-64` & `ARM64` SMP `v0.7.0`)** | Freestanding `BOOTX64.EFI` & `BOOTAA64.EFI` inference | N/A (no OS kernel or libc) | `SSE2`/`AVX2+FMA` + LAPIC SMP + PCIe ECAM/RDNA2 PM4 staging (`x86-64`); `NEON` + PSCI SMP `EL1`/`EL2` (`ARM64`) | QEMU/OVMF/AAVMF-verified **`0.000e+00` NMSE** bit-identical logits across `1` vs `4` cores |
 
 *Model used for the Apple M1 Pro 1-bit headline: [prism-ml/Bonsai-27B-gguf](https://huggingface.co/prism-ml/Bonsai-27B-gguf) (`Bonsai-27B-Q1_0.gguf`, 3.53 GiB, by [PrismML](https://github.com/PrismML-Eng/llama.cpp)).*
 
@@ -61,7 +61,7 @@ We ran same-machine macOS head-to-head benchmarks comparing SandRunes Vulkan (`M
 Hand-tuning Vulkan shaders for every combination of GPU architecture, quantization format, and batch size does not scale. **`SandRunes-Evolve`** (`tools/sandrune/evolve/`) automates that search as a closed-loop, hardware-verified pipeline that discovers faster memory layouts, tile geometries, and reduction strategies without touching shared backend code during exploration.
 
 - **Constrained MAP-Elites + Island Evolution (`map_elites.py`, `gf2_layout.py`, `kernel_space.py`):** Searches discrete tile/warp/unroll genomes and `GF(2)` linear swizzle bit-matrices across occupancy, shared-memory, and layout niches, always scored against an equal-budget Random Search control.
-- **Persistent ABBA/BAAB Harness & A/A Noise Calibration (`vk_runner.cpp`, `hardware_eval.py`):** Compiles candidate SPIR-V modules into a standalone C++17 Vulkan runner using pre-recorded `SIMULTANEOUS_USE_BIT` command buffers, even/odd ABBA/BAAB alternation, quiet-`NaN` buffer poisoning, live `VK_KHR_pipeline_executable_properties` register/spill telemetry, and strict per-GPU VRAM/RAM guards (including `adb:<serial>` transport for Android).
+- **Persistent ABBA/BAAB Harness, Cold-DRAM Pool & A/A Noise Calibration (`vk_runner.cpp`, `hardware_eval.py`):** Compiles candidate SPIR-V modules into a standalone C++17 Vulkan runner using pre-recorded `SIMULTANEOUS_USE_BIT` command buffers, cold-DRAM rotating weight pools (`--cold-pool-mib`), even/odd ABBA/BAAB alternation, quiet-`NaN` buffer poisoning, live `VK_KHR_pipeline_executable_properties` register/spill telemetry, and strict per-GPU VRAM/RAM guards (including `adb:<serial>` transport for Android).
 - **5-Fold CV Ridge Surrogate & Formal Gates (`static_prefilter.py`, `unified_gate.py`, `verify_kill_gate.py`, `tools/sandrune/verify_spirv/`):** Filters candidates through exact shared-memory/bank-conflict models, a pure-Python 5-fold cross-validated `OnlineRidgeSurrogate` (with fail-closed analytical fallback), `spirv-val`, compiled-SPIR-V Z3 theorem checks, and an end-to-end `test-backend-ops` Kill Gate (`>= 5.0%` real gain, `0` spills, bit-exact parity).
 - **True-Silicon Memory-Roof Calibrator (`tools/sandrune/bench_memory_roof.py`, `tools/sandrune/vk_roof_probe.cpp`):** Measures a GPU's actual empirical DRAM read/copy roof (contiguous `uvec4`/`uvec2` streams with single-dispatch FNV checksum validation) separately from nominal datasheet specs, preventing >100% roof artifacts.
 - **Native CPU Evolve & Idempotent Patch Export (`baremetal_cpu_eval.py`, `export_patch.py`):** Evolves freestanding bare-metal `Q4_0`/`Q8_0`/`Q4_K`/`Q6_K` CPU micro-kernels (`AVX2+FMA` / `NEON` / scalar) and exports per-architecture, strictly gated C++/GLSL patches idempotently into `ggml-vulkan`.
@@ -76,12 +76,12 @@ SandRunes ships native build paths, runtime safety guards, and CI workflows acro
 
 | Platform | Runtime / Backend | Packaging, Guardrails & Key Paths |
 | :--- | :--- | :--- |
-| **Linux (`x86-64` & Asahi/Omarchy `ARM64`)** | Vulkan 1.3/1.4 (`Honeykrisp` + optional `0x6f`, `NVIDIA`, `RADV`, `ANV`) | Zero-Bounce UMA (`posix_fadvise` + `--load-mode dio`), `sandrune` / `sandrunes` CLI, `sandrune-tui`, Waybar/Hyprland configs, per-unit `systemd --user` cgroup caps, Arch [`PKGBUILD`](tools/sandrune/omarchy/PKGBUILD) |
+| **Linux (`x86-64` & Asahi/Omarchy `ARM64`)** | Vulkan 1.3/1.4 (`Honeykrisp` + optional `0x6f`, `NVIDIA`, `RADV`, `ANV`) | Zero-Bounce UMA (`posix_fadvise` + `--load-mode dio`), `sandrune` / `sandrunes` CLI, Silica Reticle `sandrune-tui` + opt-in `sandrune ui` GUI, Waybar/Hyprland configs, per-unit `systemd --user` cgroup caps, Arch [`PKGBUILD`](tools/sandrune/omarchy/PKGBUILD) |
 | **macOS (Apple Silicon `M1`-`M4`)** | `Metal`, `MoltenVK`, and `KosmicKrisp` Vulkan | Per-chip M1/M4 tile & decode tuning (`ggml_vk_is_apple_m4`), Darwin `sysctl`/`vm_stat` telemetry in `sandrune`, `GGML_VK_ENABLE_M4_TUNING` opt-in guard |
 | **Windows (`x86-64`)** | Vulkan 1.3/1.4 (`NVIDIA`, `AMD`, `Intel`) | UTF-8 Win32 `VkPipelineCache`, Win32 memory-mapped Engram loader, `vk_runner`/`vk_roof_probe` MSVC support, CP1252-safe `sandrune-tui --once`, [`sandrune-windows.yml`](.github/workflows/sandrune-windows.yml) |
-| **Android (`arm64-v8a`, API 28+)** | Android NDK Vulkan 1.3/1.4 | RAII C++17 JNI bridge with RFC 3629 UTF-16 safety & `/proc/meminfo` headroom guard, Kotlin `SandruneEngine`, Gradle AAR, `adb` Evolve transport ([`mobile/android/`](mobile/android/build_android.sh), [`sandrune-android.yml`](.github/workflows/sandrune-android.yml)) |
-| **iOS & iPadOS (`arm64`, iOS 16+)** | `ggml-metal` XCFramework + SwiftPM | Actor-isolated async Swift 5.9+ `SandruneEngine`, live Jetsam guard (`os_proc_available_memory` + `recommendedMaxWorkingSetSize`), deterministic [`build_xcframework.sh`](mobile/ios/build_xcframework.sh), [`sandrune-ios.yml`](.github/workflows/sandrune-ios.yml) |
-| **OS-Less Bare-Metal UEFI (`x86-64` & `ARM64` SMP)** | Freestanding `BOOTX64.EFI` & `BOOTAA64.EFI` (zero OS/libc) | `ExitBootServices` handoff, strict W^X private page tables, LAPIC (`x86-64`) & PSCI `EL1`/`EL2` (`ARM64`) SMP, `AVX2+FMA`/`NEON` `F32`/`F16`/`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K`, PCIe ECAM/GPU probe, Steam Deck USB boot target ([`baremetal/README.md`](baremetal/README.md), [`STEAMDECK-BAREMETAL.md`](baremetal/docs/STEAMDECK-BAREMETAL.md)) |
+| **Android (`arm64-v8a`, API 28+)** | Android NDK Vulkan 1.3/1.4 | RAII C++17 JNI bridge with RFC 3629 UTF-16 safety & `/proc/meminfo` headroom guard, Kotlin `SandruneEngine` + Silica Reticle Jetpack Compose GUI, Gradle AAR, `adb` Evolve transport ([`mobile/android/`](mobile/android/build_android.sh), [`sandrune-android.yml`](.github/workflows/sandrune-android.yml)) |
+| **iOS & iPadOS (`arm64`, iOS 16+)** | `ggml-metal` XCFramework + SwiftPM | Actor-isolated async Swift 5.9+ `SandruneEngine` + Silica Reticle SwiftUI GUI, live Jetsam guard (`os_proc_available_memory` + `recommendedMaxWorkingSetSize`), deterministic [`build_xcframework.sh`](mobile/ios/build_xcframework.sh), [`sandrune-ios.yml`](.github/workflows/sandrune-ios.yml) |
+| **OS-Less Bare-Metal UEFI (`x86-64` & `ARM64` SMP)** | Freestanding `BOOTX64.EFI` & `BOOTAA64.EFI` (zero OS/libc) | `ExitBootServices` handoff, strict W^X private page tables, LAPIC (`x86-64`) & PSCI `EL1`/`EL2` (`ARM64`) SMP, `AVX2+FMA`/`NEON` `F32`/`F16`/`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K`, PCIe ECAM + AMD RDNA2 PM4/MQD compute staging, Steam Deck USB boot target ([`baremetal/README.md`](baremetal/README.md), [`STEAMDECK-BAREMETAL.md`](baremetal/docs/STEAMDECK-BAREMETAL.md)) |
 
 ---
 
@@ -154,7 +154,7 @@ Recording rejected ideas saves other engineers from repeating dead ends. Every e
 
 ## Verified Benchmarks (Detailed Hardware Tables)
 
-Live hardware measurements break down by platform and operator class, separating tagged `v0.6.0` baselines from post-`v0.6.0` `main` gains.
+Live hardware measurements break down by platform and operator class across `v0.7.0` (noting historical `v0.5`/`v0.6.0` baselines where compared directly).
 
 ### 1. Apple Silicon Linux (M1 Pro `G13S C0`, `15.3 GiB` UMA, Mesa Honeykrisp)
 
@@ -191,17 +191,17 @@ Test platform: Apple MacBook Pro 14" M1 Pro (`200.0 GB/s` LPDDR5 spec, `166.9-16
 
 #### Quantized `n=1` Decode & Zero-Bounce UMA on M1 Pro (`4096x1x14336`)
 
-Post-`v0.6.0` `main` adds dedicated FP32-accumulating Honeykrisp `_agx` kernels (`AGX_ROLL_N1`, hoisted `uvec2` `Q8_0_SB8_K8`, `IQ4_NL_SB8_K16`, `Q4_0_SB8_K16`, 2-row pipelined `F16`, `Q5_K` pipe8) and default fused QKV/SwiGLU decode with `0` register spills:
+SandRunes `v0.7.0` adds dedicated FP32-accumulating Honeykrisp `_agx` kernels (`AGX_ROLL_N1`, hoisted `uvec2` `Q8_0_SB8_K8`, `IQ4_NL_SB8_K16`, `Q4_0_SB8_K16`, 2-row pipelined `F16`, `Q5_K` pipe8) and default fused QKV/SwiGLU decode with `0` register spills:
 
 - **1-Bit `Q1_0` Popcount + SB8 (`144 B`, stock Mesa):** `91.71 us` (`1.28 TFLOPS`, `B=8` default; `5.22x` to `7.28x` vs stock) / `81.75 us` (`1.44 TFLOPS`, `B=4`). `64/64` bit-identical greedy parity vs FP32 dequant reference (`sha256: ddfce75bbc52c03731718c402ba5199bd1d61df4bc6dcd8f760ff9e68174ed5e`).
-- **Honeykrisp `n=1` Bandwidth Roof (`main`, `0` spills):** `q8_0` **`156.4 GB/s`** (`148.8` pre-hoist = `96.4%` 64M SB8 roof), `q4_0` **`142.9 GB/s`** (`96.5%`+ 32M SB8 roof), `f16` **`142.8 GB/s`** (native FP32 B, `89.9%`+ 128M roof), `q6_K` **`142.3 GB/s`** (`92.1%` 64M SB8 roof), `q4_K` **`136.2 GB/s`** (`95.6%` 32M SB8 roof), `iq4_nl` **`133.0 GB/s`**, `q5_K` **`130.6 GB/s`**.
+- **Honeykrisp `n=1` Bandwidth Roof (`v0.7.0`, `0` spills):** `q8_0` **`156.4 GB/s`** (`148.8` pre-hoist = `96.4%` 64M SB8 roof), `q4_0` **`142.9 GB/s`** (`96.5%`+ 32M SB8 roof), `f16` **`142.8 GB/s`** (native FP32 B, `89.9%`+ 128M roof), `q6_K` **`142.3 GB/s`** (`92.1%` 64M SB8 roof), `q4_K` **`136.2 GB/s`** (`95.6%` 32M SB8 roof), `iq4_nl` **`133.0 GB/s`**, `q5_K` **`130.6 GB/s`**.
 - **Zero-Bounce UMA (`mincore()` on `LFM3-Omni-2B-Q4_K_M.gguf`, `1,048.7 MiB`, `67,117` 16 KiB pages):** Stock (`SANDRUNE_DISABLE_UMA_FADVISE=1`) pins `7,401` to `52,416` pages (`115.6` to `819.0 MiB`); SandRunes default (`posix_fadvise` on `mmap` and `read()`) pins **`0 / 67,117` pages (`0.0 MiB`)**.
 
 ### 2. Apple Silicon macOS (M1 `8 GB` & M4 `24 GB`, MoltenVK & KosmicKrisp)
 
-Post-`v0.6.0` `main` isolates macOS MoltenVK and KosmicKrisp tuning per chip (`ggml_vk_is_apple_m4` vs non-M4) with zero disturbance to Linux Honeykrisp or other GPU vendors:
+SandRunes `v0.7.0` isolates macOS MoltenVK and KosmicKrisp tuning per chip (`ggml_vk_is_apple_m4` vs non-M4) with zero disturbance to Linux Honeykrisp or other GPU vendors:
 
-| Hardware / Driver | Workload | Measured Result (`main`) | Comparison / Verification |
+| Hardware / Driver | Workload | Measured Result (`v0.7.0`) | Comparison / Verification |
 | :--- | :--- | :--- | :--- |
 | **Apple M4 (`24 GB`, MoltenVK)** | `Qwen4-35B-A3B-GSQ-RCO Q3_K` ([PR #58 receipt](docs/sandrune/receipts/APPLE-M4-QWEN4-35B-PR58-RECEIPT.md)) | **`+59.4%`** `pp512` (`47.35 -> 75.48 t/s`), **`+12.2%`** `tg64` (`7.44 -> 8.34 t/s`), **`+394.1%`** (`4.94x`) GDN `T=512`, **`+55.2%`** GDN `T=1`, **`+30.8%`** `256x8 q4_K n=1` | Warm BAAB (`43d211b` vs `ee95055`); `502/502` targeted checks PASS |
 | **Apple M4 (`24 GB`, KosmicKrisp)** | `Qwen4-35B-A3B-GSQ-RCO Q3_K` ([PR #58 receipt](docs/sandrune/receipts/APPLE-M4-QWEN4-35B-PR58-RECEIPT.md)) | **`+93.8%`** `pp512` (`29.91 -> 57.95 t/s`), `tg64` `8.50 t/s`, `256x8` MoE **`+30.3%`** `q8_0` / **`+14.9%`** `q3_K` / **`+11.2%`** `q2_K` / **`+7.8%`** `q4_K` | ABBA (`43d211b` vs `ee95055`); `502/502` targeted checks PASS |
