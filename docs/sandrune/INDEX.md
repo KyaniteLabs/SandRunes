@@ -28,6 +28,7 @@ Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, m
 
 ## Core Architecture & Engineering Documents
 
+- **[SandRunes Benchmarks (`BENCHMARKS.md`)](../../BENCHMARKS.md)**: Clean mid-December 2026 mainstream model speeds across all 6 hardware targets (`Qwen4-35B-A3B` on 16 GB Steam Deck, M4 Metal vs MoltenVK vs KosmicKrisp, M1 Pro `0x6f`, M1 8 GB, Intel Gen9, RTX 2060), Steam Deck Arch vs Bare-Metal comparison, and official manufacturer sampling table.
 - **[SandRunes README (`README.md`)](../../README.md)**: Cross-vendor headline results, `SandRunes-Evolve` overview, multi-platform & bare-metal support, architecture diagram, honest falsifications, verified benchmarks, and FAQ.
 - **[Changelog (`CHANGELOG.md`)](../../CHANGELOG.md)**: Release history and `v0.7.0` engineering summary.
 - **[Agent Guide (`AGENTS.md`)](../../AGENTS.md)**: Machine-first repo map, build/test/bench/formal commands, environment variable reference, and non-negotiable hardware invariants.

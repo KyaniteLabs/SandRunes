@@ -742,6 +742,125 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
+#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
+// Four invocations decode one 32-value tile. Only the first writes its scale(s).
+void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
+    if (!is_in_bounds) {
+        buf_a[buf_ib].qs[2 * iqs] = 0;
+        buf_a[buf_ib].qs[2 * iqs + 1] = 0;
+        if (iqs == 0) {
+#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS)
+            buf_a[buf_ib].d = 0.0f;
+#else
+            buf_a[buf_ib].dm = vec2(0.0f);
+#endif
+        }
+        return;
+    }
+
+    const uint ib_k = ib / 8;
+    const uint ib32 = ib % 8;
+
+#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M)
+#if defined(DATA_A_IQ1_S)
+    const uint qs = uint(data_a_packed16[ib_k].qs[2 * ib32 + iqs / 2]) >> (8 * (iqs & 1));
+    const uint qh = uint(data_a_packed16[ib_k].qh[ib32]);
+    const uint idx = (qs & 255) | (bitfieldExtract(qh, 3 * int(iqs), 3) << 8);
+    const int d8 = (qh & 0x8000u) != 0 ? -1 : 1;
+
+    if (iqs == 0) {
+        const float d = float(data_a_packed16[ib_k].d);
+        buf_a[buf_ib].d = d * float(2 * bitfieldExtract(qh, 12, 3) + 1) * 0.125f;
+    }
+#else
+    const uint qs = data_a_packed32[ib_k].qs[ib32] >> (8 * iqs);
+    const uint qh = data_a_packed32[ib_k].qh[ib32 / 2] >> (16 * (ib32 & 1) + 4 * iqs);
+    const uint idx = (qs & 255) | ((qh & 7) << 8);
+    const int d8 = (qh & 8) != 0 ? -1 : 1;
+
+    if (iqs == 0) {
+        // Assemble the fp16 block scale from the high nibbles using 32-bit shifts.
+        const uint sc0 = data_a_packed32[ib_k].scales[0];
+        const uint sc1 = data_a_packed32[ib_k].scales[1];
+        const uint d16 = ((sc0 >> 12) & 0xFu) | ((sc0 >> 24) & 0xF0u) |
+                         ((sc1 >> 4) & 0xF00u) | ((sc1 >> 16) & 0xF000u);
+        const float d = unpackHalf2x16(d16).x;
+        const uint sc = (ib32 < 4 ? sc0 : sc1) >> (16 * ((ib32 / 2) & 1) + 6 * (ib32 & 1));
+        buf_a[buf_ib].dm = d * vec2(2 * (sc & 7) + 1, 2 * ((sc >> 3) & 7) + 1) * 0.125f;
+    }
+#endif
+    // Fold the +/-1/8 delta into signed bytes as 8*g +/- 1 (range -9..9).
+    const int grid = int(iq1s_grid[idx]);
+    const ivec4 vals0 = ivec4(
+        bitfieldExtract(grid,  0, 2), bitfieldExtract(grid,  2, 2),
+        bitfieldExtract(grid,  4, 2), bitfieldExtract(grid,  6, 2)) * 8 + d8;
+    const ivec4 vals1 = ivec4(
+        bitfieldExtract(grid,  8, 2), bitfieldExtract(grid, 10, 2),
+        bitfieldExtract(grid, 12, 2), bitfieldExtract(grid, 14, 2)) * 8 + d8;
+#else
+#if defined(DATA_A_IQ2_XXS)
+    const uint qs = uint(data_a_packed16[ib_k].qs[4 * ib32 + iqs / 2]) >> (8 * (iqs & 1));
+    const uvec2 grid = iq2xxs_grid[qs & 255];
+    // Four 7-bit sign seeds followed by the tile scale.
+    const uint signs32 = pack32(u16vec2(data_a_packed16[ib_k].qs[4 * ib32 + 2], data_a_packed16[ib_k].qs[4 * ib32 + 3]));
+    const uint sign7 = bitfieldExtract(signs32, 7 * int(iqs), 7);
+    if (iqs == 0) {
+        buf_a[buf_ib].d = float(data_a_packed16[ib_k].d) * (0.5f + float(signs32 >> 28)) * 0.25f;
+    }
+#else
+#if defined(DATA_A_IQ2_S)
+    const uint offset = 2 * ib32 + iqs / 2;
+    const uint qs = uint(data_a_packed16[ib_k].qs[offset]) >> (8 * (iqs & 1));
+    const uint qh = uint(data_a_packed16[ib_k].qh[ib32 / 2]) >> (8 * (ib32 & 1) + 2 * iqs);
+    const uvec2 grid = iq2s_grid[(qs & 255) | ((qh & 3) << 8)];
+    const uint signs = uint(data_a_packed16[ib_k].qs[QUANT_K / 16 + offset]) >> (8 * (iqs & 1));
+#else
+    const uint qs = uint(data_a_packed16[ib_k].qs[4 * ib32 + iqs]);
+    const uvec2 grid = iq2xs_grid[qs & 511];
+    const uint sign7 = qs >> 9;
+#endif
+    if (iqs == 0) {
+        const uint scale = uint(data_a_packed16[ib_k].scales[ib32 / 2]) >> (8 * (ib32 & 1));
+        const float d = float(data_a_packed16[ib_k].d);
+        buf_a[buf_ib].dm = d * (vec2(scale & 15, (scale >> 4) & 15) + 0.5f) * 0.25f;
+    }
+#endif
+#if !defined(DATA_A_IQ2_S)
+    const uint signs = sign7 | ((bitCount(sign7) & 1) << 7);
+#endif
+    // Apply one sign bit per byte without branching.
+    const ivec4 m0 = -(ivec4(signs,      signs >> 1, signs >> 2, signs >> 3) & 1);
+    const ivec4 m1 = -(ivec4(signs >> 4, signs >> 5, signs >> 6, signs >> 7) & 1);
+    const ivec4 vals0 = (ivec4(unpack8(grid.x)) ^ m0) - m0;
+    const ivec4 vals1 = (ivec4(unpack8(grid.y)) ^ m1) - m1;
+#endif
+    buf_a[buf_ib].qs[2 * iqs    ] = mmq_a_store(pack32(i8vec4(vals0)));
+    buf_a[buf_ib].qs[2 * iqs + 1] = mmq_a_store(pack32(i8vec4(vals1)));
+}
+#endif
+
+#if defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
+void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
+    cache_a[reg_ib].dm = buf_a[buf_ib].dm;
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        cache_a[reg_ib].qs[iqs] = buf_a[buf_ib].qs[iqs];
+    }
+}
+
+ACC_TYPE mmq_dot_product(const uint ib_a) {
+    // Each half has its own scale, so remove the mixed-dot bias separately.
+    ivec2 q_sum = ivec2(0);
+    [[unroll]] for (uint iqs = 0; iqs < 4; iqs++) {
+        q_sum.x += mmq_dot(cache_a[ib_a].qs[iqs],     cache_b.qs[iqs]);
+        q_sum.y += mmq_dot(cache_a[ib_a].qs[iqs + 4], cache_b.qs[iqs + 4]);
+    }
+    if (MMQ_SUDOT) {
+        q_sum -= 128 * ivec2(cache_b_qsum[0], cache_b_qsum[1]);
+    }
+    return ACC_TYPE(float(cache_b.ds.x) * dot(cache_a[ib_a].dm, vec2(q_sum)));
+}
+#endif
+
 #if defined(DATA_A_IQ3_S)
 // 2-byte loads for IQ3_S blocks (110 bytes)
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
@@ -782,6 +901,9 @@ void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
     }
 }
 
+#endif
+
+#if defined(DATA_A_IQ3_S) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS)
 void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
     cache_a[reg_ib].d = buf_a[buf_ib].d;
 

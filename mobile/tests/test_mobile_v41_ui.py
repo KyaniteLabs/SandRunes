@@ -27,6 +27,7 @@ IOS_REQUIRED_FILES = [
 
 ANDROID_REQUIRED_FILES = [
     ANDROID_UI_DIR / "SilicaTheme.kt",
+    ANDROID_UI_DIR / "LocalSpeechDictation.kt",
     ANDROID_UI_DIR / "ChladniWaveCanvas.kt",
     ANDROID_UI_DIR / "SiliconRoofGauge.kt",
     ANDROID_UI_DIR / "SandruneMobileState.kt",
@@ -340,6 +341,43 @@ class TestSilicaReticleDesignParity(unittest.TestCase):
             lower = path.read_text(encoding="utf-8").lower()
             for term in BANNED_CODENAME_TERMS:
                 self.assertNotIn(term, lower, f"Disallowed corny term {term!r} found in {path.relative_to(REPO)}")
+
+    def test_android_offline_dictation_parity(self):
+        app = (ANDROID_UI_DIR / "SandruneMobileApp.kt").read_text()
+        controller = (ANDROID_UI_DIR / "LocalSpeechDictation.kt").read_text()
+        state = (ANDROID_UI_DIR / "SandruneMobileState.kt").read_text()
+        manifest = (ANDROID_DIR / "src/main/AndroidManifest.xml").read_text()
+        self.assertIn("android.permission.RECORD_AUDIO", manifest)
+        self.assertIn("android.speech.RecognitionService", manifest)
+        self.assertEqual(app.count("permission.launch("), 1)
+        self.assertIn("speech.start(draft) { permission.launch(", app)
+        for token in ("Build.VERSION.SDK_INT < 31", "isOnDeviceRecognitionAvailable(context)",
+                      "createOnDeviceSpeechRecognizer(context)", "EXTRA_PREFER_OFFLINE, true",
+                      "EXTRA_PARTIAL_RESULTS, true", "originalDraft = draft", "update(originalDraft)",
+                      "++generation", "old?.destroy()", "old?.cancel()", "abandonAudioFocusRequest",
+                      "change < 0", "if (final) finalizedSegments.add(text)", "if (final) interrupt()", "local.stopListening()",
+                      "handler.postDelayed(timeout, 3000L)", "handler.removeCallbacks",
+                      "ERROR_RECOGNIZER_BUSY", "ERROR_INSUFFICIENT_PERMISSIONS"):
+            self.assertIn(token, controller)
+        self.assertIn("acceptSpeechResult(sessionId, activeSessionId, finalizeTimeout != null, final)", controller)
+        self.assertIn("sessionId == activeSessionId && (!finishing || final)", state)
+        self.assertLess(controller.index("activeSessionId = null"), controller.index("old?.cancel()"))
+        self.assertIn("finalizedSegments + activeInterim", state)
+        self.assertIn("originalDraft + separator + tail", state)
+        for token in ("ON_PAUSE -> speech.pause()", "ON_STOP -> speech.interrupt()", "onDispose",
+                      "if (value.text != draft.text) speech.interrupt()", "speech.cancel()", '"Stop" else "Mic"'):
+            self.assertIn(token, app)
+        cancel, send = app.split('key("cancel")', 1)[1].split('key("send")', 1)
+        self.assertIn("speech.cancel()", cancel)
+        self.assertNotIn("onSend", cancel)
+        self.assertIn("if (!speech.active) onSend()", send)
+        self.assertNotIn("speech.cancel()", send)
+        self.assertLess(controller.index("focus = null"), controller.index("abandonAudioFocusRequest"))
+        self.assertIn("runCatching { audio?.abandonAudioFocusRequest", controller)
+        graceful = controller.split("fun stop()", 1)[1].split("fun interrupt(", 1)[0]
+        self.assertIn("local.stopListening()", graceful)
+        self.assertNotIn("activeSessionId = null", graceful)
+        self.assertNotRegex(controller, r"createSpeechRecognizer|onSend|println|Log\.|java.io|https?:")
 
     def test_local_gguf_file_picker_parity_ios_and_android(self) -> None:
         ios_state = (IOS_UI_DIR / "SandruneMobileState.swift").read_text(encoding="utf-8")

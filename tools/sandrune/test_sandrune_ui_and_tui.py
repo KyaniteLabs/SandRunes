@@ -221,15 +221,15 @@ class TestBrailleWaveAndTUI(unittest.TestCase):
             fleet=fleet,
         )
 
-    def test_render_once_all_views_and_modes_and_widths(self) -> None:
+    def test_render_once_all_views_and_widths(self) -> None:
         snap = self._sample_snapshot()
         for view in ("overview", "models", "fleet", "evolve"):
             for width in (50, 80, 108):
-                out = sandrune_tui.render_once(snap, use_color=False, view=view, wave_mode=2, width=width)
+                out = sandrune_tui.render_once(snap, use_color=False, view=view, width=width)
                 self.assertIn("SANDRUNES", out)
                 self.assertIn("Overview", out)
                 if view == "overview":
-                    self.assertIn("MODE (4,5)", out)
+                    self.assertIn("MODE (3,7)", out)
                     self.assertIn("Floor 99.0%", out)
                     self.assertIn("Goal 99.9%", out)
                     self.assertIn("16.50 / 24.00 GiB avail", out)
@@ -277,7 +277,7 @@ class TestBrailleWaveAndTUI(unittest.TestCase):
             redirect_stdout(out),
             mock.patch.object(sandrune_tui, "collect_snapshot", return_value=snap),
         ):
-            rc = sandrune_tui.main(["--once", "--view", "evolve", "--wave-mode", "3", "--width", "80", "--no-color"])
+            rc = sandrune_tui.main(["--once", "--view", "evolve", "--width", "80", "--no-color"])
         self.assertEqual(rc, 0)
         self.assertIn("Evolve", out.getvalue())
 
@@ -295,7 +295,6 @@ class TestBrailleWaveAndTUI(unittest.TestCase):
 
             # Exercise full interactive run_tui keybindings without a real TTY
             keys = [
-                ord("w"),
                 ord("2"),
                 ord("j"),
                 ord("3"),
@@ -527,7 +526,7 @@ class TestOptInWebGUI(unittest.TestCase):
         snap = TestBrailleWaveAndTUI()._sample_snapshot()
         for width in (50, 80, 100):
             for view in ("overview", "models", "fleet", "evolve"):
-                out = sandrune_tui.render_once(snap, use_color=True, view=view, wave_mode=1, width=width)
+                out = sandrune_tui.render_once(snap, use_color=True, view=view, width=width)
                 for ln in out.splitlines():
                     stripped = ansi_csi.sub("", ln)
                     self.assertNotIn("\x1b", stripped, f"Torn ANSI escape on view={view} width={width}: {ln!r}")

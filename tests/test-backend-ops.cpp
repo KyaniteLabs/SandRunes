@@ -7671,6 +7671,29 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// Give three experts 129, 128 and 1 rows, leaving the other five empty.
+struct test_mul_mat_id_skewed : public test_mul_mat_id {
+    explicit test_mul_mat_id_skewed(ggml_type type_a)
+        : test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, 67, 129, 2048) {}
+
+    std::string vars() override { return test_mul_mat_id::vars() + ",skewed=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+            } else if (!ggml_is_view_op(t->op)) {
+                // The two active slots are a strided view of the full ids tensor.
+                std::vector<int32_t> ids(n * n_mats, 0);
+                for (int64_t r = 0; r < n; ++r) {
+                    ids[r * n_mats + 1] = r == n - 1 ? n_mats - 1 : 1;
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ids.size() * sizeof(int32_t));
+            }
+        }
+    }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -11769,7 +11792,7 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
     }
 };
 
-// GGML_OP_FLASH_ATTN_EXT with fused PRO-KV low-rank RoPE mean add-back
+// GGML_OP_FLASH_ATTN_EXT with optional fused PRO-KV low-rank RoPE mean add-back
 struct test_flash_attn_ext_prokv : public test_case {
     const int64_t hs;
     const int64_t nh;
@@ -11781,9 +11804,10 @@ struct test_flash_attn_ext_prokv : public test_case {
     const bool large_cancel;
     const bool cell_major;
     const int64_t n_stream;
+    const bool prokv;
 
     std::string vars() override {
-        return VARS_TO_STR10(hs, nh, gqa, kv, nb, type_KV, kv_rows, large_cancel, cell_major, n_stream);
+        return VARS_TO_STR11(hs, nh, gqa, kv, nb, type_KV, kv_rows, large_cancel, cell_major, n_stream, prokv);
     }
 
     double max_nmse_err() override {
@@ -11792,9 +11816,9 @@ struct test_flash_attn_ext_prokv : public test_case {
 
     test_flash_attn_ext_prokv(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 16, int64_t kv = 256, int64_t nb = 1,
                               ggml_type type_KV = GGML_TYPE_F16, bool kv_rows = false, bool large_cancel = false,
-                              bool cell_major = false, int64_t n_stream = 1)
+                              bool cell_major = false, int64_t n_stream = 1, bool prokv = true)
         : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), type_KV(type_KV), kv_rows(kv_rows), large_cancel(large_cancel),
-          cell_major(cell_major), n_stream(n_stream) {}
+          cell_major(cell_major), n_stream(n_stream), prokv(prokv) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_kv_cache = kv_rows ? 2 * kv : kv;
@@ -11810,18 +11834,20 @@ struct test_flash_attn_ext_prokv : public test_case {
         ggml_tensor * v = cell_major ? ggml_permute(ctx, v_raw, 0, 2, 1, 3) : v_raw;
         ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_stream);
         ggml_tensor * r = kv_rows ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, n_stream) : nullptr;
-        ggml_tensor * p_q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh * gqa, n_stream);
-        ggml_tensor * basis = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hs, n_kv_cache);
         ggml_set_name(q, "q");
         ggml_set_name(k_raw, "k");
         ggml_set_name(v_raw, "v");
         ggml_set_name(m, "m");
         if (r) { ggml_set_name(r, "r"); }
-        ggml_set_name(p_q, "prokv_pq");
-        ggml_set_name(basis, "prokv_basis");
 
         ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f / sqrtf((float) hs), 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prokv(out, p_q, basis);
+        if (prokv) {
+            ggml_tensor * p_q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh * gqa, n_stream);
+            ggml_tensor * basis = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hs, n_kv_cache);
+            ggml_set_name(p_q, "prokv_pq");
+            ggml_set_name(basis, "prokv_basis");
+            ggml_flash_attn_ext_set_prokv(out, p_q, basis);
+        }
         ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_set_name(out, "out");
         return out;
@@ -15768,6 +15794,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16,     GGML_TYPE_BF16, 8, 2, false, 256,  4, 1024));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16,      GGML_TYPE_BF16, 8, 2, false, 256, 32, 1024));
 
+    // IQ1/IQ2 MMQ: multiple 256-value blocks, partial tiles and a full expert fan-out.
+    for (ggml_type type_a : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  64,  65, 512, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 128, 257, 768, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  67,  65, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 4, true, 64, 129, 512));
+        test_cases.emplace_back(new test_mul_mat_id_skewed(type_a));
+    }
+
     // token-tile boundary coverage. With n_used == n_mats every token routes to every expert, so
     // each expert receives exactly n rows, with no dependence on the random draw. mul_mm_id is used
     // from 32 tokens up: n = 32, 33, 47, 48, 49 reach it, leaving a last tile of 32, 1, 15, 16 and
@@ -16922,6 +16957,40 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // MLA shape: the V cache is a sub-view of the K cache, with quantized KV
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {8, 1},  113,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {8, 1}, 1024,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {8, 1},  129,  75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
+
+    // Quantized and asymmetric KV tiled prefill (nb >= 64)
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1},  113,  75, true, false, 0,  0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1},  113,  75, true, true,  8, 30, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1},   40,  75, true, false, 0,  0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1},  128, 129, true, true,  8, 30, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1},  129,  65, true, false, 0,  0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, false, false, 0, 0, 2, false));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1},  256,  75, true, false, 0,  0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true,  false, 64));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1},  113,  75, true, false, 0,  0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1},  113,  75, true, false, 0,  0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1},  113,  75, true, false, 0,  0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1},  113,  75, true, false, 0,  0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {1, 1},  129,  75, true, false, 0,  0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F32));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 128, 2, {4, 1},  129,  75, true, false, 0,  0, GGML_PREC_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1},  129,  75, true, false, 0,  0, GGML_PREC_F32, GGML_TYPE_Q1_0, GGML_TYPE_Q1_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1},  129,  75, true, false, 0,  0, GGML_PREC_F32, GGML_TYPE_Q2_0, GGML_TYPE_Q2_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1},  129,  75, true, false, 0,  0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
+    // Sandrune spherical/IQ4_NL KV tiled prefill: symmetric and asymmetric K/V with non-aligned tile tails
+    for (auto kv_pair : std::vector<std::pair<ggml_type, ggml_type>>{
+            {GGML_TYPE_SPH3_KV, GGML_TYPE_SPH3_KV},
+            {GGML_TYPE_SPH2_KV, GGML_TYPE_SPH2_KV},
+            {GGML_TYPE_IQ4_NL,  GGML_TYPE_IQ4_NL},
+            {GGML_TYPE_IQ4_NL,  GGML_TYPE_SPH3_KV},
+            {GGML_TYPE_SPH2_KV, GGML_TYPE_Q8_0},
+            {GGML_TYPE_Q8_0,    GGML_TYPE_SPH2_KV},
+            {GGML_TYPE_SPH3_KV, GGML_TYPE_Q4_0},
+            {GGML_TYPE_Q4_0,    GGML_TYPE_IQ4_NL},
+        }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1}, 113, 75, true, false, 0, 0, GGML_PREC_F32,
+            kv_pair.first, kv_pair.second));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1}, 113, 75, true, false, 0, 0, GGML_PREC_F32,
+            kv_pair.first, kv_pair.second, {0, 2, 1, 3}));
+    }
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {8, 1}, 1024,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {8, 1}, 4096,  24, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {8, 1}, 4096,  24, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false));
@@ -17017,6 +17086,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2, 16, 256, 64, GGML_TYPE_IQ4_NL, true,  false));
     test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2, 16, 256,  1, GGML_TYPE_F16,    false, true));
     test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2, 16, 256, 64, GGML_TYPE_F16,    false, true));
+    // Vulkan dequant+transpose at the 64-query threshold. Leave a partial workgroup
+    // and exercise both dense streams and shuffled rows from one shared cache.
+    for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_SPH3_KV, GGML_TYPE_SPH2_KV}) {
+        for (bool kv_rows : {false, true}) {
+            for (bool prokv : {false, true}) {
+                const int64_t hs = kv_rows && ggml_blck_size(type) == 128 ? 256 : 128;
+                test_cases.emplace_back(new test_flash_attn_ext_prokv(hs, 2, 2, 129, 64, type, kv_rows, false, true, 2, prokv));
+            }
+        }
+        for (int64_t hs : {128, 256}) {
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {2, 1}, 256, 256, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}, false));
+        }
+    }
+    // Dense cell-major K/V with independent packers, a mixed F16 fallback, and long-context mask modifiers.
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {2, 1},  256, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_SPH3_KV, GGML_TYPE_IQ4_NL, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {2, 1},  256, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_IQ4_NL, GGML_TYPE_F16,    {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {2, 1}, 4096, 64, true, true, 8.0f, 30.0f, GGML_PREC_F32, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL, {0, 2, 1, 3}, false));
+
     // Cell-major KV layout with shuffled kv_rows >= 64 triggers Vulkan compact_kv / PROKV_COMPACT
     test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2, 16, 256,  64, GGML_TYPE_Q8_0,   true,  false, true,  1));
     test_cases.emplace_back(new test_flash_attn_ext_prokv(128, 2, 16, 256,  64, GGML_TYPE_IQ4_NL, true,  false, true,  1));
@@ -17231,6 +17318,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 10.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_BF16, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_IQ4_NL, GGML_TYPE_SPH3_KV));
 
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {30000, 1, 1, 1}));
@@ -18068,6 +18159,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int bs : {1, 4, 8}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_XXS, GGML_TYPE_F32, 2048, bs, 2048, {1, 1}, {1, 1}));
     }
+    // Batched IQ1/IQ2 expert matmul above the matvec threshold. IQ2_XS is covered below.
+    for (int bs : {256, 512}) {
+        for (ggml_type type_a : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048));
+        }
+    }
     for (int bs : {1, 4, 8, 32, 64, 128, 256, 512}) {
         for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q1_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4}) {
             for (ggml_type type_b : {GGML_TYPE_F32}) {
@@ -18181,6 +18278,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     for (int64_t nq : {512, 1024}) {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 4096, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+    }
+    // Quantized / asymmetric KV prefill at the same 128/128 shape (CPU tiled FA path)
+    for (auto kv_pair : std::vector<std::pair<ggml_type, ggml_type>>{
+            {GGML_TYPE_F16,    GGML_TYPE_F16},
+            {GGML_TYPE_Q4_0,   GGML_TYPE_Q4_0},
+            {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL},
+            {GGML_TYPE_Q8_0,   GGML_TYPE_Q4_0},
+            {GGML_TYPE_Q4_0,   GGML_TYPE_Q8_0},
+        }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 4096, 512, true, false, 0, 0, GGML_PREC_F32,
+            kv_pair.first, kv_pair.second, {0, 2, 1, 3}, false));
     }
     // 32:2 (16:1) GQA decode & small-batch perf shapes (MiniCPM5 H=128 & H=256)
     for (int64_t hs : {128, 256}) {
