@@ -1414,50 +1414,7 @@ private struct SilicaMonolithStrip: View {
 
             HStack(spacing: 12) {
                 Canvas { ctx, size in
-                    let w = max(1.0, size.width)
-                    let h = max(1.0, size.height)
-                    ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(theme.dieBackground))
-
-                    // Layered pixel-stepped dunes behind monolith.
-                    var d1 = Path()
-                    d1.move(to: CGPoint(x: 0, y: h))
-                    var x = 0.0
-                    while x <= w {
-                        let y = h * 0.62 - abs(sin(x * 0.025 + 0.4)) * h * 0.16
-                        d1.addLine(to: CGPoint(x: x, y: y))
-                        x += 4.0
-                    }
-                    d1.addLine(to: CGPoint(x: w, y: h))
-                    d1.closeSubpath()
-                    ctx.fill(d1, with: .color(theme.duneOchre.opacity(theme.isDark ? 0.55 : 0.28)))
-
-                    // Ground PCB trace strip with animated optical packet.
-                    let traceY = h * 0.84
-                    ctx.fill(Path(CGRect(x: 0, y: h * 0.78, width: w, height: h * 0.22)), with: .color(theme.surfaceWell))
-                    var trace = Path()
-                    trace.move(to: CGPoint(x: 10, y: traceY))
-                    trace.addLine(to: CGPoint(x: w - 10, y: traceY))
-                    ctx.stroke(trace, with: .color(theme.euvCyan.opacity(0.45)), lineWidth: 1.5)
-                    let pulseX = 12.0 + Double((activeFrame * 6) % max(24, Int(w - 24)))
-                    ctx.fill(Path(CGRect(x: pulseX, y: traceY - 2, width: 14, height: 4)), with: .color(theme.euvCyan))
-
-                    // Central vertical silicon wafer monolith with animated side pins.
-                    let mw = min(44.0, w * 0.18)
-                    let mh = h * 0.66
-                    let mx = (w - mw) * 0.5
-                    let my = h * 0.14
-                    let monoRect = CGRect(x: mx, y: my, width: mw, height: mh)
-                    ctx.fill(Path(monoRect), with: .color(theme.surface))
-                    ctx.stroke(Path(monoRect), with: .color(theme.accentCopper), lineWidth: 1.5)
-                    ctx.fill(Path(CGRect(x: mx, y: my, width: mw, height: 2.5)), with: .color(theme.euvCyan))
-
-                    let activePin = activeFrame % 7
-                    for pin in 0..<7 {
-                        let py = my + 8.0 + Double(pin) * ((mh - 16.0) / 6.0)
-                        let pinCol = (pin == activePin) ? theme.euvCyan : theme.sandGold.opacity(0.75)
-                        ctx.fill(Path(CGRect(x: mx - 5, y: py, width: 4, height: 2.5)), with: .color(pinCol))
-                        ctx.fill(Path(CGRect(x: mx + mw + 1, y: py, width: 4, height: 2.5)), with: .color(pinCol))
-                    }
+                    drawMonolith(ctx: ctx, size: size, activeFrame: activeFrame)
                 }
                 .frame(height: 84)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -1486,6 +1443,54 @@ private struct SilicaMonolithStrip: View {
                 do { try await Task.sleep(nanoseconds: 140_000_000) } catch { return }
                 frame &+= 1
             }
+        }
+    }
+
+    private func drawMonolith(ctx: GraphicsContext, size: CGSize, activeFrame: Int) {
+        let w: Double = max(1.0, Double(size.width))
+        let h: Double = max(1.0, Double(size.height))
+        ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(theme.dieBackground))
+
+        // Layered pixel-stepped dunes behind monolith.
+        var d1 = Path()
+        d1.move(to: CGPoint(x: 0.0, y: h))
+        var x: Double = 0.0
+        while x <= w {
+            let y: Double = h * 0.62 - abs(sin(x * 0.025 + 0.4)) * h * 0.16
+            d1.addLine(to: CGPoint(x: x, y: y))
+            x += 4.0
+        }
+        d1.addLine(to: CGPoint(x: w, y: h))
+        d1.closeSubpath()
+        ctx.fill(d1, with: .color(theme.duneOchre.opacity(theme.isDark ? 0.55 : 0.28)))
+
+        // Ground PCB trace strip with animated optical packet.
+        let traceY: Double = h * 0.84
+        ctx.fill(Path(CGRect(x: 0.0, y: h * 0.78, width: w, height: h * 0.22)), with: .color(theme.surfaceWell))
+        var trace = Path()
+        trace.move(to: CGPoint(x: 10.0, y: traceY))
+        trace.addLine(to: CGPoint(x: w - 10.0, y: traceY))
+        ctx.stroke(trace, with: .color(theme.euvCyan.opacity(0.45)), lineWidth: 1.5)
+        let span: Int = max(24, Int(w - 24.0))
+        let pulseX: Double = 12.0 + Double((activeFrame * 6) % span)
+        ctx.fill(Path(CGRect(x: pulseX, y: traceY - 2.0, width: 14.0, height: 4.0)), with: .color(theme.euvCyan))
+
+        // Central vertical silicon wafer monolith with animated side pins.
+        let mw: Double = min(44.0, w * 0.18)
+        let mh: Double = h * 0.66
+        let mx: Double = (w - mw) * 0.5
+        let my: Double = h * 0.14
+        let monoRect = CGRect(x: mx, y: my, width: mw, height: mh)
+        ctx.fill(Path(monoRect), with: .color(theme.surface))
+        ctx.stroke(Path(monoRect), with: .color(theme.accentCopper), lineWidth: 1.5)
+        ctx.fill(Path(CGRect(x: mx, y: my, width: mw, height: 2.5)), with: .color(theme.euvCyan))
+
+        let activePin: Int = activeFrame % 7
+        for pin in 0..<7 {
+            let py: Double = my + 8.0 + Double(pin) * ((mh - 16.0) / 6.0)
+            let pinCol = (pin == activePin) ? theme.euvCyan : theme.sandGold.opacity(0.75)
+            ctx.fill(Path(CGRect(x: mx - 5.0, y: py, width: 4.0, height: 2.5)), with: .color(pinCol))
+            ctx.fill(Path(CGRect(x: mx + mw + 1.0, y: py, width: 4.0, height: 2.5)), with: .color(pinCol))
         }
     }
 
