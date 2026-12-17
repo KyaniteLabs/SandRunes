@@ -7,13 +7,42 @@ import SwiftUI
 import UniformTypeIdentifiers
 #endif
 
-/// Flagship Silica Reticle v6.0 native iOS SwiftUI entry point (Chat + Silicon Telemetry + Models).
+private let tabletLayoutMinWidth: CGFloat = 720
+private let phoneLandscapeMaxHeight: CGFloat = 520
+
+/// Intrinsic viewport geometry driving phone portrait, phone landscape, tablet portrait, and tablet landscape layouts.
+public struct SilicaViewportClass: Equatable, Sendable {
+    public let width: CGFloat
+    public let height: CGFloat
+
+    public init(width: CGFloat, height: CGFloat) {
+        self.width = width
+        self.height = height
+    }
+
+    public var isWide: Bool { width >= tabletLayoutMinWidth }
+    public var isCompactHeight: Bool { height > 0 && height < phoneLandscapeMaxHeight }
+    public var useNavRail: Bool { isWide || (width >= 600 && isCompactHeight) }
+    public var useTwoPane: Bool { isWide && !isCompactHeight }
+    public var isLandscapeTablet: Bool { isWide && width > height && !isCompactHeight }
+    public var heroStageHeight: CGFloat {
+        if isCompactHeight { return 184 }
+        if isLandscapeTablet { return 228 }
+        if isWide { return 236 }
+        return 216
+    }
+}
+
+/// Flagship Silica Reticle v6.0 native iOS/iPadOS SwiftUI entry point (adaptive portrait/landscape Command Deck).
 public struct SandruneMobileAppView: View {
     @State private var auxiliary: Int?
+    @State private var isShowingFileImporter: Bool = false
     private let dockTabs: [SandruneMobileTab] = [.silicon, .chat, .models]
     private let dockLabels = ["Roof", "Chat", "Models", "Code", "Evolve"]
     @StateObject private var viewModel: SandruneMobileViewModel
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.sandruneStream) private var stream
+    @Environment(\.sandruneVoiceListening) private var voiceListening
 
     @MainActor
     public init(viewModel: SandruneMobileViewModel? = nil) {
@@ -22,69 +51,399 @@ public struct SandruneMobileAppView: View {
 
     public var body: some View {
         let theme = SilicaTheme(colorScheme: colorScheme)
-
         let active = auxiliary ?? dockTabs.firstIndex(of: viewModel.selectedTab) ?? 0
-        VStack(spacing: 0) {
-            Group {
-                if active == 3 {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("Code Mode / local roof receipts")
-                            ForEach(viewModel.kernelRecords.indices, id: \.self) { i in
-                                let rec = viewModel.kernelRecords[i]
-                                RoofReceipt(kernel: rec.kernelName, percent: rec.roofPercent,
-                                            assisted: rec.isSLCCacheAssisted, theme: theme)
-                            }
-                        }.padding()
+
+        GeometryReader { geo in
+            let viewport = SilicaViewportClass(width: geo.size.width, height: geo.size.height)
+            let shellLayout = viewport.useNavRail
+                ? AnyLayout(HStackLayout(spacing: 0))
+                : AnyLayout(VStackLayout(spacing: 0))
+
+            shellLayout {
+                if viewport.useNavRail {
+                    waferNavRail(active: active, compactHeight: viewport.isCompactHeight, theme: theme)
+                    Rectangle()
+                        .fill(theme.borderHairline)
+                        .frame(width: 1)
+                }
+
+                VStack(spacing: 0) {
+                    if viewport.useNavRail {
+                        wideCommandHeader(active: active, compactHeight: viewport.isCompactHeight, theme: theme)
+                        Rectangle()
+                            .fill(theme.borderHairline)
+                            .frame(height: 1)
                     }
-                } else if active == 4 {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("Evolve / local throughput history")
-                            MemoryRail(viewModel: viewModel, theme: theme)
-                            let rates = viewModel.messages.compactMap { $0.tokensPerSecond }
-                            ForEach(rates.indices, id: \.self) { i in
-                                Text(String(format: "Run %d    %.1f t/s", i+1, rates[i]))
-                                    .font(SilicaTypography.telemetryMono)
-                            }
-                        }.padding()
-                    }
-                } else {
-                    switch viewModel.selectedTab {
-                    case .chat: ChatTabView(viewModel: viewModel)
-                    case .silicon: SiliconTelemetryTabView(viewModel: viewModel)
-                    case .models: ModelsSettingsTabView(viewModel: viewModel)
-                    }
+                    workspaceBody(active: active, viewport: viewport, theme: theme)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if !viewport.useNavRail {
+                    compactWaferDock(active: active, theme: theme)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            HStack(spacing: 0) {
-                ForEach(dockLabels.indices, id: \.self) { i in
-                    Button {
-                        SilicaHaptics.selectionChanged()
-                        auxiliary = i >= dockTabs.count ? i : nil
-                        if i < dockTabs.count { viewModel.selectedTab = dockTabs[i] }
-                    } label: {
-                        VStack(spacing: 5) {
-                            WaferRune(index: i).stroke(lineWidth: 1.6).frame(width: 24, height: 24)
-                            Text(dockLabels[i]).font(SilicaTypography.microMono)
-                            Rectangle().fill(active == i ? theme.accentCopper : Color.clear).frame(width: 32, height: 3)
-                        }
-                        .padding(.top, 8).frame(maxWidth: .infinity).contentShape(Rectangle())
-                    }
-                    .foregroundColor(active == i ? theme.accentCopper : theme.textMuted)
-                    .accessibilityAddTraits(active == i ? .isSelected : [])
-                }
-            }.background(theme.surface)
         }
         .background(theme.background)
         .foregroundColor(theme.textPrimary)
         .tint(theme.accentCopper)
         .preferredColorScheme(viewModel.appearance.colorScheme)
+        #if canImport(UniformTypeIdentifiers)
+        .fileImporter(
+            isPresented: $isShowingFileImporter,
+            allowedContentTypes: [.data, .item],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                if let pickedURL = urls.first {
+                    Task {
+                        if await viewModel.importLocalModel(from: pickedURL) != nil {
+                            await viewModel.refreshTelemetry()
+                        }
+                    }
+                }
+            case .failure(let error):
+                viewModel.statusError = "Failed to import GGUF model: \(error.localizedDescription)"
+                SilicaHaptics.notifyWarning()
+            }
+        }
+        #endif
         .task {
             await viewModel.loadPersistedModels()
             await viewModel.refreshTelemetry()
         }
+    }
+
+    private func selectDestination(_ index: Int) {
+        SilicaHaptics.selectionChanged()
+        auxiliary = index >= dockTabs.count ? index : nil
+        if index < dockTabs.count {
+            viewModel.selectedTab = dockTabs[index]
+        }
+    }
+
+    private func openChatWorkspace() {
+        SilicaHaptics.selectionChanged()
+        auxiliary = nil
+        viewModel.selectedTab = .chat
+    }
+
+    private func openModelsWorkspace() {
+        SilicaHaptics.selectionChanged()
+        auxiliary = nil
+        viewModel.selectedTab = .models
+    }
+
+    private func cycleAppearance() {
+        SilicaHaptics.selectionChanged()
+        switch viewModel.appearance {
+        case .system: viewModel.appearance = .dark
+        case .dark: viewModel.appearance = .light
+        case .light: viewModel.appearance = .system
+        }
+    }
+
+    private var appearanceIconName: String {
+        switch viewModel.appearance {
+        case .system: return "circle.lefthalf.filled"
+        case .dark: return "moon.fill"
+        case .light: return "sun.max.fill"
+        }
+    }
+
+    @ViewBuilder
+    private func workspaceBody(active: Int, viewport: SilicaViewportClass, theme: SilicaTheme) -> some View {
+        let streamingActive = viewModel.isGenerating && stream?.text.isEmpty == false
+        let liveMode = ChladniMode.live(
+            roofPct: viewModel.roofMetrics.roofPercent,
+            thinkingActive: viewModel.isGenerating && !streamingActive,
+            streamingActive: streamingActive,
+            voiceListening: voiceListening
+        )
+
+        if active == 3 {
+            CodeReceiptsWorkspaceView(
+                viewModel: viewModel,
+                viewport: viewport,
+                waveMode: liveMode,
+                theme: theme
+            )
+        } else if active == 4 {
+            EvolveLedgerWorkspaceView(
+                viewModel: viewModel,
+                viewport: viewport,
+                waveMode: liveMode,
+                theme: theme,
+                onOpenChat: openChatWorkspace
+            )
+        } else {
+            switch viewModel.selectedTab {
+            case .chat:
+                ChatTabView(
+                    viewModel: viewModel,
+                    viewport: viewport,
+                    onOpenModels: openModelsWorkspace
+                )
+            case .silicon:
+                SiliconTelemetryTabView(
+                    viewModel: viewModel,
+                    viewport: viewport,
+                    onOpenChat: openChatWorkspace,
+                    onOpenModels: openModelsWorkspace
+                )
+            case .models:
+                ModelsSettingsTabView(
+                    viewModel: viewModel,
+                    viewport: viewport,
+                    onRequestImport: { isShowingFileImporter = true }
+                )
+            }
+        }
+    }
+
+    private func waferNavRail(active: Int, compactHeight: Bool, theme: SilicaTheme) -> some View {
+        let railWidth: CGFloat = compactHeight ? 62 : 76
+        return ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: compactHeight ? 4 : 8) {
+                if !compactHeight {
+                    VStack(spacing: 4) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(theme.copperSoft)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(theme.accentCopper.opacity(0.45), lineWidth: 1)
+                                )
+                            WaferRune(index: 2)
+                                .stroke(theme.accentCopper, lineWidth: 1.6)
+                                .frame(width: 20, height: 20)
+                        }
+                        .frame(width: 40, height: 40)
+                        Text("MTL")
+                            .font(SilicaTypography.microMono.weight(.semibold))
+                            .foregroundColor(theme.textMuted)
+                    }
+                    .padding(.top, 12)
+                    .padding(.bottom, 4)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("SandRunes Metal workstation")
+
+                    Rectangle()
+                        .fill(theme.borderHairline)
+                        .frame(width: 36, height: 1)
+                }
+
+                ForEach(dockLabels.indices, id: \.self) { i in
+                    let isSelected = (active == i)
+                    Button {
+                        selectDestination(i)
+                    } label: {
+                        HStack(spacing: 0) {
+                            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                                .fill(isSelected ? theme.accentCopper : Color.clear)
+                                .frame(width: 3, height: compactHeight ? 24 : 32)
+                            VStack(spacing: compactHeight ? 2 : 4) {
+                                WaferRune(index: i)
+                                    .stroke(lineWidth: 1.6)
+                                    .frame(width: compactHeight ? 18 : 22, height: compactHeight ? 18 : 22)
+                                Text(dockLabels[i])
+                                    .font(SilicaTypography.microMono.weight(isSelected ? .semibold : .regular))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, compactHeight ? 5 : 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(isSelected ? theme.copperSoft : Color.clear)
+                                    .padding(.horizontal, 5)
+                            )
+                        }
+                        .frame(minHeight: compactHeight ? 44 : 54)
+                        .contentShape(Rectangle())
+                    }
+                    .foregroundColor(isSelected ? theme.accentCopper : theme.textMuted)
+                    .accessibilityLabel(dockLabels[i])
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+
+                Spacer(minLength: compactHeight ? 4 : 12)
+
+                Rectangle()
+                    .fill(theme.borderHairline)
+                    .frame(width: 36, height: 1)
+
+                Button {
+                    cycleAppearance()
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: appearanceIconName)
+                            .font(.system(size: compactHeight ? 14 : 16, weight: .medium))
+                        Text(viewModel.appearance.displayName)
+                            .font(SilicaTypography.microMono)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .frame(minWidth: 48, minHeight: 44)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .foregroundColor(theme.textSecondary)
+                .accessibilityLabel("Cycle appearance: \(viewModel.appearance.displayName)")
+
+                Button {
+                    Task { await viewModel.refreshTelemetry() }
+                    SilicaHaptics.lightImpact()
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: compactHeight ? 14 : 15, weight: .medium))
+                        Text("Sync")
+                            .font(SilicaTypography.microMono)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .frame(minWidth: 48, minHeight: 44)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .foregroundColor(theme.textSecondary)
+                .padding(.bottom, 8)
+                .accessibilityLabel("Refresh silicon telemetry")
+            }
+            .padding(.top, compactHeight ? 6 : 0)
+        }
+        .frame(width: railWidth)
+        .background(theme.surface)
+    }
+
+    private func wideCommandHeader(active: Int, compactHeight: Bool, theme: SilicaTheme) -> some View {
+        let metrics = viewModel.roofMetrics
+        let titles = ["SILICON ROOF", "WORKBENCH CHAT", "LOCAL MODELS", "ROOF RECEIPTS", "EVOLVE LEDGER"]
+        let sectionTitle = titles[max(0, min(active, titles.count - 1))]
+        let budget = viewModel.lastMemoryBudget
+        let totalGiB = Double(budget?.estimatedTotalBytes ?? 0) / 1073741824.0
+        let limitGiB = Double(budget?.effectiveLimitBytes ?? 0) / 1073741824.0
+
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(sectionTitle)
+                    .font(SilicaTypography.captionMono.weight(.semibold))
+                    .tracking(0.8)
+                    .foregroundColor(theme.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Text("\(metrics.deviceName) \u{00B7} \(metrics.backendLabel)")
+                    .font(SilicaTypography.microMono)
+                    .foregroundColor(theme.textMuted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: 210, alignment: .leading)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button {
+                        openModelsWorkspace()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(viewModel.loadedModel != nil ? theme.roofVerified : theme.slcAmber)
+                                .frame(width: 7, height: 7)
+                            Text(viewModel.loadedModel.map { "\($0.name) \($0.parameterScale) \u{00B7} \($0.quantFormat)" } ?? "No model loaded")
+                                .font(SilicaTypography.microMono.weight(.medium))
+                                .foregroundColor(theme.textPrimary)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(theme.surfaceWell)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().strokeBorder(theme.borderHairline, lineWidth: 1))
+                    }
+                    .frame(minHeight: 44)
+                    .accessibilityLabel("Active model status, open Models")
+
+                    HStack(spacing: 6) {
+                        Text(metrics.roofPercent.map { String(format: "%.1f%%", $0) } ?? "--%")
+                            .foregroundColor(theme.accentCopper)
+                        Text(metrics.bandwidthGBs.map { String(format: "%.1f GB/s", $0) } ?? "-- GB/s")
+                            .foregroundColor(theme.textSecondary)
+                        Text(metrics.memoryPathBadge)
+                            .foregroundColor(metrics.isSLCCacheAssisted ? theme.slcBadgeText : theme.roofVerified)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background((metrics.isSLCCacheAssisted ? theme.slcAmber : theme.roofVerified).opacity(0.16))
+                            .clipShape(Capsule())
+                    }
+                    .font(SilicaTypography.microMono.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(theme.surfaceWell)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().strokeBorder(theme.borderHairline, lineWidth: 1))
+
+                    if let tps = viewModel.lastTokensPerSecond {
+                        Text(String(format: "%.1f t/s", tps))
+                            .font(SilicaTypography.microMono.weight(.semibold))
+                            .foregroundColor(theme.roofVerified)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(theme.roofOkSoft)
+                            .clipShape(Capsule())
+                    }
+
+                    if limitGiB > 0 {
+                        Text(String(format: "%.1f/%.1f GiB", totalGiB, limitGiB))
+                            .font(SilicaTypography.microMono)
+                            .foregroundColor((budget?.fitsInBudget ?? true) ? theme.textSecondary : theme.criticalRed)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(theme.surfaceWell)
+                            .clipShape(Capsule())
+                    }
+                }
+            }
+
+            if active == 1 && !viewModel.messages.isEmpty {
+                Button("Clear") {
+                    viewModel.clearConversation()
+                }
+                .font(SilicaTypography.captionMono.weight(.semibold))
+                .foregroundColor(theme.accentCopper)
+                .frame(minWidth: 44, minHeight: 44)
+                .disabled(viewModel.isGenerating || viewModel.isLoadingModel)
+                .accessibilityLabel("Clear conversation")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, compactHeight ? 4 : 8)
+        .frame(minHeight: 44)
+        .background(theme.surface)
+    }
+
+    private func compactWaferDock(active: Int, theme: SilicaTheme) -> some View {
+        HStack(spacing: 0) {
+            ForEach(dockLabels.indices, id: \.self) { i in
+                Button {
+                    selectDestination(i)
+                } label: {
+                    VStack(spacing: 5) {
+                        WaferRune(index: i).stroke(lineWidth: 1.6).frame(width: 24, height: 24)
+                        Text(dockLabels[i])
+                            .font(SilicaTypography.microMono)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Rectangle().fill(active == i ? theme.accentCopper : Color.clear).frame(width: 32, height: 3)
+                    }
+                    .padding(.top, 8).frame(maxWidth: .infinity).contentShape(Rectangle())
+                }
+                .foregroundColor(active == i ? theme.accentCopper : theme.textMuted)
+                .accessibilityAddTraits(active == i ? .isSelected : [])
+            }
+        }
+        .background(theme.surface)
     }
 }
 
@@ -111,63 +470,62 @@ private struct WaferRune: Shape {
     }
 }
 
-/// On-device Metal inference chat view.
+/// On-device Metal inference chat view (single-column on phones, split workbench + live photolithography sidecar on tablets).
 public struct ChatTabView: View {
     @Environment(\.sandruneDictation) private var dictate
-    @Environment(\.sandruneVoiceListening) private var listening
+    @Environment(\.sandruneStream) private var stream
+    @Environment(\.sandruneVoiceListening) private var voiceListening
     @ObservedObject var viewModel: SandruneMobileViewModel
     @Environment(\.colorScheme) private var colorScheme
+    private let viewport: SilicaViewportClass
+    private let onOpenModels: (() -> Void)?
 
-    public init(viewModel: SandruneMobileViewModel) {
+    private let starterPrompts: [String] = [
+        "Explain Apple Silicon Metal memory bandwidth limits and how quantization reduces DRAM traffic.",
+        "Compare KV-cache memory growth at 4k vs 32k context under Jetsam headroom.",
+        "Outline a race-free async Swift actor pattern for streaming token generation."
+    ]
+
+    public init(
+        viewModel: SandruneMobileViewModel,
+        viewport: SilicaViewportClass = SilicaViewportClass(width: 390, height: 844),
+        onOpenModels: (() -> Void)? = nil
+    ) {
         self.viewModel = viewModel
+        self.viewport = viewport
+        self.onOpenModels = onOpenModels
     }
 
     public var body: some View {
         let theme = SilicaTheme(colorScheme: colorScheme)
 
         NavigationStack {
-            VStack(spacing: 0) {
-                telemetryStrip(theme: theme)
-
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 12) {
-                            if viewModel.messages.isEmpty {
-                                emptyConversationCard(theme: theme)
-                            } else {
-                                ForEach(viewModel.messages) { msg in
-                                    messageBubble(msg, theme: theme)
-                                        .id(msg.id)
-                                }
-                            }
-                        }
-                        .padding(16)
-                    }
-                    .onChange(of: viewModel.messages.count) { _ in
-                        if let lastID = viewModel.messages.last?.id {
-                            proxy.scrollTo(lastID, anchor: .bottom)
-                        }
+            GeometryReader { geo in
+                let sidecarWidth = min(440, max(320, geo.size.width * 0.39))
+                HStack(spacing: 0) {
+                    chatColumn(
+                        theme: theme,
+                        showInlineStrip: !viewport.useNavRail,
+                        constrainReadWidth: viewport.useNavRail
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if viewport.useTwoPane {
+                        Rectangle()
+                            .fill(theme.borderHairline)
+                            .frame(width: 1)
+                        chatSiliconSidecar(theme: theme)
+                            .frame(width: sidecarWidth)
+                            .frame(maxHeight: .infinity)
+                            .background(theme.surfaceWell.opacity(0.65))
                     }
                 }
-
-                Divider()
-                    .overlay(theme.borderHairline)
-
-                if viewModel.isGenerating { StreamingOutput(theme: theme) }
-                if let error = viewModel.statusError {
-                    Text(error)
-                        .font(SilicaTypography.captionMono)
-                        .foregroundColor(theme.criticalRed)
-                        .padding(.horizontal)
-                }
-                composerBar(theme: theme)
             }
             .background(theme.background.ignoresSafeArea())
             .navigationTitle("SandRunes")
             .onDisappear { viewModel.beforeSend?() }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
-                    if !viewModel.messages.isEmpty {
+                    if !viewport.useNavRail && !viewModel.messages.isEmpty {
                         Button("Clear") {
                             viewModel.clearConversation()
                         }
@@ -178,7 +536,176 @@ public struct ChatTabView: View {
                     }
                 }
             }
+            .modifier(SilicaNavBarVisibilityModifier(hidden: viewport.useNavRail))
         }
+    }
+
+    private func chatColumn(theme: SilicaTheme, showInlineStrip: Bool, constrainReadWidth: Bool) -> some View {
+        VStack(spacing: 0) {
+            if showInlineStrip {
+                telemetryStrip(theme: theme)
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        if viewModel.messages.isEmpty {
+                            emptyConversationCard(theme: theme)
+                        } else {
+                            ForEach(viewModel.messages) { msg in
+                                messageBubble(msg, theme: theme)
+                                    .id(msg.id)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: constrainReadWidth ? 740 : .infinity, alignment: .leading)
+                    .padding(16)
+                    .frame(maxWidth: .infinity)
+                }
+                .onChange(of: viewModel.messages.count) { _ in
+                    if let lastID = viewModel.messages.last?.id {
+                        proxy.scrollTo(lastID, anchor: .bottom)
+                    }
+                }
+            }
+
+            Divider()
+                .overlay(theme.borderHairline)
+
+            if viewModel.isGenerating {
+                StreamingOutput(theme: theme)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+            }
+            if let error = viewModel.statusError {
+                Text(error)
+                    .font(SilicaTypography.captionMono)
+                    .foregroundColor(theme.criticalRed)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+            }
+            composerBar(theme: theme, constrainReadWidth: constrainReadWidth)
+        }
+    }
+
+    private func chatSiliconSidecar(theme: SilicaTheme) -> some View {
+        let metrics = viewModel.roofMetrics
+        let streamingActive = viewModel.isGenerating && stream?.text.isEmpty == false
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("LIVE SILICON TELEMETRY")
+                        .font(SilicaTypography.microMono.weight(.semibold))
+                        .tracking(1.0)
+                        .foregroundColor(theme.textMuted)
+                    Spacer()
+                    Text(metrics.thermalLevel.label)
+                        .font(SilicaTypography.microMono)
+                        .foregroundColor(metrics.thermalLevel == .nominal ? theme.roofVerified : theme.slcAmber)
+                }
+
+                SiliconRoofGaugeView(
+                    metrics: metrics,
+                    waveMode: .live(
+                        roofPct: metrics.roofPercent,
+                        thinkingActive: viewModel.isGenerating && !streamingActive,
+                        streamingActive: streamingActive,
+                        voiceListening: voiceListening
+                    ),
+                    stageHeight: 204
+                )
+
+                MemoryRail(viewModel: viewModel, theme: theme)
+                    .padding(14)
+                    .silicaCard(cornerRadius: 12)
+
+                RoofReceipt(
+                    kernel: metrics.kernelName,
+                    percent: metrics.roofPercent,
+                    assisted: metrics.isSLCCacheAssisted,
+                    theme: theme
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .silicaHairlineBorder(cornerRadius: 10)
+
+                quickModelDeckCard(theme: theme)
+            }
+            .padding(16)
+        }
+    }
+
+    private func quickModelDeckCard(theme: SilicaTheme) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("LOCAL MODEL SWITCHER")
+                    .font(SilicaTypography.microMono.weight(.semibold))
+                    .tracking(1.0)
+                    .foregroundColor(theme.textMuted)
+                Spacer()
+                Button {
+                    if let open = onOpenModels {
+                        open()
+                    } else {
+                        viewModel.selectedTab = .models
+                    }
+                    SilicaHaptics.selectionChanged()
+                } label: {
+                    Text("All Models")
+                        .font(SilicaTypography.microMono.weight(.semibold))
+                        .foregroundColor(theme.accentCopper)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+            }
+
+            if viewModel.models.isEmpty {
+                Text("No local GGUF models staged yet. Open Models to import a local file.")
+                    .font(SilicaTypography.caption)
+                    .foregroundColor(theme.textSecondary)
+            } else {
+                ForEach(Array(viewModel.models.prefix(4))) { item in
+                    let isLoaded = (viewModel.loadedModelID == item.id)
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(item.name) \u{00B7} \(item.parameterScale)")
+                                .font(SilicaTypography.captionMono.weight(.semibold))
+                                .foregroundColor(isLoaded ? theme.accentCopper : theme.textPrimary)
+                                .lineLimit(1)
+                            Text(String(format: "%@ \u{00B7} %.1f GiB", item.quantFormat, item.sizeGiB))
+                                .font(SilicaTypography.microMono)
+                                .foregroundColor(theme.textMuted)
+                        }
+                        Spacer()
+                        Button {
+                            Task {
+                                if isLoaded {
+                                    await viewModel.unloadModel()
+                                } else {
+                                    await viewModel.loadModel(item)
+                                }
+                            }
+                        } label: {
+                            Text(isLoaded ? "Unload" : "Load")
+                                .font(SilicaTypography.microMono.weight(.semibold))
+                                .foregroundColor(isLoaded ? theme.textPrimary : theme.onAccent)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .background(isLoaded ? theme.surfaceWell : theme.accentCopper)
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .disabled(viewModel.isLoadingModel || viewModel.isGenerating)
+                        .accessibilityLabel("\(isLoaded ? "Unload" : "Load") \(item.name)")
+                    }
+                    if item.id != viewModel.models.prefix(4).last?.id {
+                        Divider().overlay(theme.borderHairline)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .silicaCard(cornerRadius: 12)
     }
 
     private func telemetryStrip(theme: SilicaTheme) -> some View {
@@ -222,7 +749,7 @@ public struct ChatTabView: View {
     }
 
     private func emptyConversationCard(theme: SilicaTheme) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("LOCAL METAL INFERENCE")
                 .font(SilicaTypography.microMono.weight(.semibold))
                 .tracking(1.0)
@@ -238,22 +765,60 @@ public struct ChatTabView: View {
 
             if viewModel.loadedModel == nil {
                 Button {
-                    viewModel.selectedTab = .models
+                    if let open = onOpenModels {
+                        open()
+                    } else {
+                        viewModel.selectedTab = .models
+                    }
                     SilicaHaptics.selectionChanged()
                 } label: {
                     Text("Open Models")
                         .font(SilicaTypography.captionMono.weight(.semibold))
                         .foregroundColor(theme.onAccent)
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
+                        .frame(minHeight: 44)
                         .background(theme.accentCopper)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                .padding(.top, 4)
+                .padding(.top, 2)
                 .accessibilityHint("Switch to Models tab to select a local GGUF model")
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("DRAFT STARTERS (POPULATES INPUT ONLY)")
+                        .font(SilicaTypography.microMono)
+                        .foregroundColor(theme.textMuted)
+                    ForEach(starterPrompts, id: \.self) { starter in
+                        Button {
+                            viewModel.promptDraft = starter
+                            SilicaHaptics.selectionChanged()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "arrow.turn.down.right")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(theme.accentCopper)
+                                Text(starter)
+                                    .font(SilicaTypography.caption)
+                                    .foregroundColor(theme.textPrimary)
+                                    .multilineTextAlignment(.leading)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(minHeight: 44)
+                            .background(theme.surfaceWell)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(theme.borderHairline, lineWidth: 1)
+                            )
+                        }
+                        .accessibilityLabel("Insert starter prompt: \(starter)")
+                    }
+                }
+                .padding(.top, 4)
             }
         }
-        .padding(16)
+        .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .silicaCard()
     }
@@ -292,13 +857,13 @@ public struct ChatTabView: View {
         .accessibilityElement(children: .contain)
     }
 
-    private func composerBar(theme: SilicaTheme) -> some View {
+    private func composerBar(theme: SilicaTheme, constrainReadWidth: Bool) -> some View {
         HStack(spacing: 10) {
             if let dictate = dictate {
                 Button { dictate($viewModel.promptDraft) } label: {
-                    Image(systemName: listening ? "stop.circle.fill" : "mic").frame(width: 44, height: 44)
+                    Image(systemName: voiceListening ? "stop.circle.fill" : "mic").frame(width: 44, height: 44)
                 }
-                .accessibilityLabel(listening ? "Stop dictation" : "Dictate locally")
+                .accessibilityLabel(voiceListening ? "Stop dictation" : "Dictate locally")
                 .disabled(viewModel.isGenerating || viewModel.isLoadingModel)
             }
             TextField("Ask local model...", text: $viewModel.promptDraft, axis: .vertical)
@@ -328,78 +893,346 @@ public struct ChatTabView: View {
             .disabled(viewModel.isGenerating || viewModel.isLoadingModel || viewModel.promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .accessibilityLabel("Send prompt")
         }
-        .padding(.horizontal, 14)
+        .frame(maxWidth: constrainReadWidth ? 740 : .infinity)
+        .padding(.horizontal, 16)
         .padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
         .background(theme.surface)
     }
 }
 
-/// Silicon Telemetry tab featuring the Silica Reticle v6.0 roof gauge and kernel diagnostics.
+/// Silicon Telemetry Command Deck with full-bleed Photolithography Hero, recessed hardware strip,
+/// editorial verdict + margin aside, animated monolith strip, and portrait/landscape adaptation.
 public struct SiliconTelemetryTabView: View {
     @Environment(\.sandruneStream) private var stream
     @Environment(\.sandruneVoiceListening) private var voiceListening
     @ObservedObject var viewModel: SandruneMobileViewModel
     @Environment(\.colorScheme) private var colorScheme
+    private let viewport: SilicaViewportClass
+    private let onOpenChat: (() -> Void)?
+    private let onOpenModels: (() -> Void)?
 
-    public init(viewModel: SandruneMobileViewModel) {
+    public init(
+        viewModel: SandruneMobileViewModel,
+        viewport: SilicaViewportClass = SilicaViewportClass(width: 390, height: 844),
+        onOpenChat: (() -> Void)? = nil,
+        onOpenModels: (() -> Void)? = nil
+    ) {
         self.viewModel = viewModel
+        self.viewport = viewport
+        self.onOpenChat = onOpenChat
+        self.onOpenModels = onOpenModels
     }
 
     public var body: some View {
         let theme = SilicaTheme(colorScheme: colorScheme)
         let metrics = viewModel.roofMetrics
         let streamingActive = viewModel.isGenerating && stream?.text.isEmpty == false
+        let waveMode = ChladniMode.live(
+            roofPct: metrics.roofPercent,
+            thinkingActive: viewModel.isGenerating && !streamingActive,
+            streamingActive: streamingActive,
+            voiceListening: voiceListening
+        )
 
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+        let scrollContent = ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                // Single structural hero slot preserves Chladni pause state and grain positions across rotation/resize.
+                VStack(spacing: 0) {
                     SiliconRoofGaugeView(
                         metrics: metrics,
-                        waveMode: .live(
-                            roofPct: metrics.roofPercent,
-                            thinkingActive: viewModel.isGenerating && !streamingActive,
-                            streamingActive: streamingActive,
-                            voiceListening: voiceListening
-                        )
+                        waveMode: waveMode,
+                        stageHeight: viewport.heroStageHeight
                     )
+                    hardwareTelemetryStrip(metrics: metrics, columns: viewport.useTwoPane ? 4 : 2, theme: theme)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(theme.borderHairline, lineWidth: 1)
+                )
 
+                if viewport.useTwoPane {
+                    // Asymmetric 58% / 42% Command Bay underneath the hero banner.
+                    HStack(alignment: .top, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 16) {
+                            if viewModel.kernelRecords.count > 1 {
+                                kernelSelector(theme: theme)
+                            }
+                            kernelReceiptsLedgerCard(theme: theme)
+                            editorialAnalysisCard(metrics: metrics, wide: viewport.isLandscapeTablet, theme: theme)
+                            SilicaMonolithStrip(waveMode: waveMode, theme: theme)
+                            Text("*SLC marks effective rates assisted by the system-level cache. Tap the plate to pause or resume motion. Harmonics follow activity and memory roof utilization.")
+                                .font(SilicaTypography.caption)
+                                .foregroundColor(theme.textMuted)
+                                .padding(.horizontal, 4)
+                        }
+                        .frame(maxWidth: .infinity)
+
+                        VStack(alignment: .leading, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("JETSAM MEMORY & THROUGHPUT")
+                                    .font(SilicaTypography.microMono.weight(.semibold))
+                                    .tracking(1.0)
+                                    .foregroundColor(theme.textMuted)
+                                MemoryRail(viewModel: viewModel, theme: theme)
+                            }
+                            .padding(16)
+                            .silicaCard()
+
+                            telemetryMarginsGrid(metrics: metrics, theme: theme)
+                            liveOutputMonitorCard(theme: theme)
+                            activeModelSummaryCard(theme: theme)
+                        }
+                        .frame(width: viewport.isLandscapeTablet ? 410 : 330)
+                    }
+                } else {
                     MemoryRail(viewModel: viewModel, theme: theme)
+                        .padding(14)
+                        .silicaCard(cornerRadius: 12)
+
                     if viewModel.isGenerating { StreamingOutput(theme: theme) }
                     if let last = viewModel.messages.last, last.role == .assistant {
                         AgentOutput(content: last.content, theme: theme).id(last.id)
                     }
                     RoofReceipt(kernel: metrics.kernelName, percent: metrics.roofPercent,
                                 assisted: metrics.isSLCCacheAssisted, theme: theme)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .silicaHairlineBorder(cornerRadius: 10)
 
                     if viewModel.kernelRecords.count > 1 {
                         kernelSelector(theme: theme)
                     }
 
                     telemetryMarginsGrid(metrics: metrics, theme: theme)
-
-                    analysisCard(metrics: metrics, theme: theme)
+                    editorialAnalysisCard(metrics: metrics, wide: false, theme: theme)
+                    SilicaMonolithStrip(waveMode: waveMode, theme: theme)
 
                     Text("*SLC marks effective rates assisted by the system-level cache. Tap the plate to pause or resume motion. Harmonics follow activity and memory roof utilization.")
                         .font(SilicaTypography.caption)
                         .foregroundColor(theme.textMuted)
                         .padding(.horizontal, 4)
                 }
-                .padding(16)
             }
-            .background(theme.background.ignoresSafeArea())
-            .navigationTitle("Roof")
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        Task { await viewModel.refreshTelemetry() }
-                        SilicaHaptics.lightImpact()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
+            .padding(16)
+        }
+        .background(theme.background.ignoresSafeArea())
+
+        NavigationStack {
+            scrollContent
+                .navigationTitle("Roof")
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        if !viewport.useNavRail {
+                            Button {
+                                Task { await viewModel.refreshTelemetry() }
+                                SilicaHaptics.lightImpact()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .accessibilityLabel("Refresh silicon telemetry")
+                        }
                     }
-                    .accessibilityLabel("Refresh silicon telemetry")
+                }
+                .modifier(SilicaNavBarVisibilityModifier(hidden: viewport.useNavRail))
+        }
+    }
+
+    private func hardwareTelemetryStrip(metrics: SiliconRoofMetrics, columns: Int, theme: SilicaTheme) -> some View {
+        let gridCols = Array(repeating: GridItem(.flexible(), spacing: 1), count: max(1, columns))
+        let bwText = metrics.bandwidthGBs.map { String(format: "%.1f GB/s", $0) } ?? "Pending"
+        let rateText = metrics.tokensPerSecond.map { String(format: "%.1f t/s", $0) } ?? metrics.verdict.rawValue
+
+        return LazyVGrid(columns: gridCols, spacing: 1) {
+            stripCell(kicker: "DEVICE", value: metrics.deviceName, highlight: theme.sandGold, theme: theme)
+            stripCell(kicker: "KERNEL", value: "\(metrics.kernelName) \u{00B7} \(metrics.backendLabel)", highlight: theme.accentCopper, theme: theme)
+            stripCell(kicker: "BANDWIDTH", value: bwText, highlight: theme.roofVerified, theme: theme)
+            stripCell(kicker: "STATUS", value: "\(metrics.memoryPathBadge) \u{00B7} \(rateText)", highlight: theme.euvCyan, theme: theme)
+        }
+        .background(theme.borderHairline)
+        .overlay(alignment: .top) {
+            Rectangle().fill(theme.borderHairline).frame(height: 1)
+        }
+    }
+
+    private func stripCell(kicker: String, value: String, highlight: Color, theme: SilicaTheme) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(kicker)
+                .font(SilicaTypography.microMono.weight(.semibold))
+                .tracking(0.8)
+                .foregroundColor(theme.textMuted)
+            Text(value)
+                .font(SilicaTypography.captionMono.weight(.semibold))
+                .foregroundColor(highlight)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(theme.surfaceHi)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func kernelReceiptsLedgerCard(theme: SilicaTheme) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("LOCAL ROOF RECEIPTS")
+                    .font(SilicaTypography.microMono.weight(.semibold))
+                    .tracking(1.0)
+                    .foregroundColor(theme.textMuted)
+                Spacer()
+                Text("\(viewModel.kernelRecords.count) kernels")
+                    .font(SilicaTypography.microMono)
+                    .foregroundColor(theme.textSecondary)
+            }
+
+            if viewModel.kernelRecords.isEmpty {
+                Text("No kernel telemetry records collected yet. Tap Sync to refresh.")
+                    .font(SilicaTypography.caption)
+                    .foregroundColor(theme.textSecondary)
+            } else {
+                ForEach(Array(viewModel.kernelRecords.enumerated()), id: \.element.id) { idx, rec in
+                    let isSelected = (idx == viewModel.selectedKernelIndex)
+                    let bwDesc = rec.bandwidthGBs.map { String(format: "%.1f GB/s", $0) } ?? "bandwidth pending"
+                    let pctDesc = rec.isSLCCacheAssisted ? "SLC cache assisted" : (rec.roofPercent.map { String(format: "%.1f percent", $0) } ?? "roof unavailable")
+                    Button {
+                        viewModel.selectKernel(index: idx)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Text(verbatim: "sr.roof(\"\(rec.kernelName)\")")
+                                .font(SilicaTypography.captionMono.weight(isSelected ? .semibold : .regular))
+                                .foregroundColor(isSelected ? theme.accentCopper : theme.textPrimary)
+                            Spacer()
+                            Text(rec.bandwidthGBs.map { String(format: "%.1f GB/s", $0) } ?? "-- GB/s")
+                                .font(SilicaTypography.captionMono)
+                                .foregroundColor(theme.textSecondary)
+                            Text(rec.isSLCCacheAssisted ? "*SLC" : (rec.roofPercent.map { String(format: "%.1f%%", $0) } ?? "Unavailable"))
+                                .font(SilicaTypography.captionMono.weight(.semibold))
+                                .foregroundColor(rec.isSLCCacheAssisted ? theme.slcBadgeText : theme.roofVerified)
+                                .frame(minWidth: 58, alignment: .trailing)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 44)
+                        .background(isSelected ? theme.copperSoft : theme.surfaceWell)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(isSelected ? theme.accentCopper.opacity(0.6) : theme.borderHairline, lineWidth: 1)
+                        )
+                    }
+                    .accessibilityLabel("Kernel \(rec.kernelName), \(bwDesc), \(pctDesc)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
         }
+        .padding(16)
+        .silicaCard()
+    }
+
+    private func liveOutputMonitorCard(theme: SilicaTheme) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("LIVE STREAM & TRACE MONITOR")
+                    .font(SilicaTypography.microMono.weight(.semibold))
+                    .tracking(1.0)
+                    .foregroundColor(theme.textMuted)
+                Spacer()
+                Button {
+                    if let open = onOpenChat {
+                        open()
+                    } else {
+                        viewModel.selectedTab = .chat
+                    }
+                    SilicaHaptics.selectionChanged()
+                } label: {
+                    Text("Open Chat")
+                        .font(SilicaTypography.microMono.weight(.semibold))
+                        .foregroundColor(theme.accentCopper)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+            }
+
+            if viewModel.isGenerating {
+                StreamingOutput(theme: theme)
+            } else if let last = viewModel.messages.last(where: { $0.role == .assistant }) {
+                AgentOutput(content: last.content, theme: theme).id(last.id)
+                if let tps = last.tokensPerSecond {
+                    Text(String(format: "Last turn \u{00B7} %.1f t/s", tps))
+                        .font(SilicaTypography.microMono)
+                        .foregroundColor(theme.roofVerified)
+                }
+            } else {
+                Text("No local turns recorded yet. Open Chat to stream tokens and inspect reasoning traces alongside live roof telemetry.")
+                    .font(SilicaTypography.caption)
+                    .foregroundColor(theme.textSecondary)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .silicaCard()
+    }
+
+    private func activeModelSummaryCard(theme: SilicaTheme) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("LOADED MODEL")
+                    .font(SilicaTypography.microMono.weight(.semibold))
+                    .tracking(1.0)
+                    .foregroundColor(theme.textMuted)
+                Spacer()
+                Button {
+                    if let open = onOpenModels {
+                        open()
+                    } else {
+                        viewModel.selectedTab = .models
+                    }
+                    SilicaHaptics.selectionChanged()
+                } label: {
+                    Text("Manage Models")
+                        .font(SilicaTypography.microMono.weight(.semibold))
+                        .foregroundColor(theme.accentCopper)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+            }
+
+            if let loaded = viewModel.loadedModel {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(loaded.name) \u{00B7} \(loaded.parameterScale)")
+                            .font(SilicaTypography.cardTitle)
+                            .foregroundColor(theme.textPrimary)
+                        Text(String(format: "%@ \u{00B7} %.1f GiB \u{00B7} ctx %d", loaded.quantFormat, loaded.sizeGiB, viewModel.contextSize))
+                            .font(SilicaTypography.captionMono)
+                            .foregroundColor(theme.textMuted)
+                    }
+                    Spacer()
+                    Button("Unload") {
+                        Task { await viewModel.unloadModel() }
+                    }
+                    .font(SilicaTypography.captionMono.weight(.semibold))
+                    .foregroundColor(theme.textPrimary)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(theme.surfaceWell)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .disabled(viewModel.isLoadingModel || viewModel.isGenerating)
+                    .accessibilityLabel("Unload \(loaded.name)")
+                }
+            } else {
+                Text("No local GGUF loaded. Select or import a model in Models to begin Metal inference.")
+                    .font(SilicaTypography.caption)
+                    .foregroundColor(theme.textSecondary)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .silicaCard()
     }
 
     private func kernelSelector(theme: SilicaTheme) -> some View {
@@ -413,7 +1246,7 @@ public struct SiliconTelemetryTabView: View {
                         .font(SilicaTypography.captionMono.weight(isSelected ? .semibold : .regular))
                         .foregroundColor(isSelected ? theme.textPrimary : theme.textMuted)
                         .frame(maxWidth: .infinity)
-                        .frame(minHeight: 40)
+                        .frame(minHeight: 44)
                         .background(isSelected ? theme.surface : Color.clear)
                         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
@@ -477,23 +1310,56 @@ public struct SiliconTelemetryTabView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func analysisCard(metrics: SiliconRoofMetrics, theme: SilicaTheme) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func editorialAnalysisCard(metrics: SiliconRoofMetrics, wide: Bool, theme: SilicaTheme) -> some View {
+        let floorText = metrics.marginAboveFloor.map { String(format: "%+.1f pt", $0) } ?? "--"
+        let goalText = metrics.marginToGoal.map { String(format: "%.1f pt", max(0.0, $0)) } ?? "--"
+        let narrative = VStack(alignment: .leading, spacing: 8) {
             Text("KERNEL ANALYSIS")
                 .font(SilicaTypography.microMono.weight(.semibold))
                 .tracking(1.0)
                 .foregroundColor(theme.textMuted)
-
             Text(analysisHeadline(metrics: metrics))
-                .font(SilicaTypography.sectionHeader)
+                .font(wide ? SilicaTypography.displayReading : SilicaTypography.sectionHeader)
                 .foregroundColor(theme.textPrimary)
-
             Text(analysisBody(metrics: metrics))
                 .font(SilicaTypography.body)
                 .foregroundColor(theme.textSecondary)
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
+
+        return Group {
+            if wide {
+                HStack(alignment: .center, spacing: 18) {
+                    narrative
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Rectangle()
+                        .fill(theme.borderHairline)
+                        .frame(width: 1, height: 84)
+                    VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Above floor")
+                                .font(SilicaTypography.microMono)
+                                .foregroundColor(theme.textMuted)
+                            Text(floorText)
+                                .font(SilicaTypography.telemetryValue)
+                                .foregroundColor((metrics.marginAboveFloor ?? -1) >= 0 ? theme.roofVerified : theme.accentCopper)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("To 99.9% goal")
+                                .font(SilicaTypography.microMono)
+                                .foregroundColor(theme.textMuted)
+                            Text(goalText)
+                                .font(SilicaTypography.telemetryValue)
+                                .foregroundColor(theme.accentCopper)
+                        }
+                    }
+                    .frame(minWidth: 112, alignment: .leading)
+                }
+            } else {
+                narrative
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(18)
         .silicaCard()
     }
 
@@ -525,77 +1391,290 @@ public struct SiliconTelemetryTabView: View {
     }
 }
 
+/// Bespoke animated Sand-to-Silicon Monolith & Micro-Sprite lithography strip matching the Web GUI art bay.
+private struct SilicaMonolithStrip: View {
+    let waveMode: ChladniMode
+    let theme: SilicaTheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var frame: Int = 0
+
+    var body: some View {
+        let activeFrame = reduceMotion ? 0 : frame
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("LITHOGRAPHY SILICON MONOLITH")
+                    .font(SilicaTypography.microMono.weight(.semibold))
+                    .tracking(1.0)
+                    .foregroundColor(theme.textMuted)
+                Spacer()
+                Text("MODE \(waveMode.label)")
+                    .font(SilicaTypography.microMono)
+                    .foregroundColor(theme.sandGold)
+            }
+
+            HStack(spacing: 12) {
+                Canvas { ctx, size in
+                    let w = max(1.0, size.width)
+                    let h = max(1.0, size.height)
+                    ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(theme.dieBackground))
+
+                    // Layered pixel-stepped dunes behind monolith.
+                    var d1 = Path()
+                    d1.move(to: CGPoint(x: 0, y: h))
+                    var x = 0.0
+                    while x <= w {
+                        let y = h * 0.62 - abs(sin(x * 0.025 + 0.4)) * h * 0.16
+                        d1.addLine(to: CGPoint(x: x, y: y))
+                        x += 4.0
+                    }
+                    d1.addLine(to: CGPoint(x: w, y: h))
+                    d1.closeSubpath()
+                    ctx.fill(d1, with: .color(theme.duneOchre.opacity(theme.isDark ? 0.55 : 0.28)))
+
+                    // Ground PCB trace strip with animated optical packet.
+                    let traceY = h * 0.84
+                    ctx.fill(Path(CGRect(x: 0, y: h * 0.78, width: w, height: h * 0.22)), with: .color(theme.surfaceWell))
+                    var trace = Path()
+                    trace.move(to: CGPoint(x: 10, y: traceY))
+                    trace.addLine(to: CGPoint(x: w - 10, y: traceY))
+                    ctx.stroke(trace, with: .color(theme.euvCyan.opacity(0.45)), lineWidth: 1.5)
+                    let pulseX = 12.0 + Double((activeFrame * 6) % max(24, Int(w - 24)))
+                    ctx.fill(Path(CGRect(x: pulseX, y: traceY - 2, width: 14, height: 4)), with: .color(theme.euvCyan))
+
+                    // Central vertical silicon wafer monolith with animated side pins.
+                    let mw = min(44.0, w * 0.18)
+                    let mh = h * 0.66
+                    let mx = (w - mw) * 0.5
+                    let my = h * 0.14
+                    let monoRect = CGRect(x: mx, y: my, width: mw, height: mh)
+                    ctx.fill(Path(monoRect), with: .color(theme.surface))
+                    ctx.stroke(Path(monoRect), with: .color(theme.accentCopper), lineWidth: 1.5)
+                    ctx.fill(Path(CGRect(x: mx, y: my, width: mw, height: 2.5)), with: .color(theme.euvCyan))
+
+                    let activePin = activeFrame % 7
+                    for pin in 0..<7 {
+                        let py = my + 8.0 + Double(pin) * ((mh - 16.0) / 6.0)
+                        let pinCol = (pin == activePin) ? theme.euvCyan : theme.sandGold.opacity(0.75)
+                        ctx.fill(Path(CGRect(x: mx - 5, y: py, width: 4, height: 2.5)), with: .color(pinCol))
+                        ctx.fill(Path(CGRect(x: mx + mw + 1, y: py, width: 4, height: 2.5)), with: .color(pinCol))
+                    }
+                }
+                .frame(height: 84)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(theme.borderHairline, lineWidth: 1)
+                )
+
+                HStack(spacing: 8) {
+                    spriteBadge(index: 2, label: "AGX", active: activeFrame % 3 == 0)
+                    spriteBadge(index: 0, label: "ROOF", active: activeFrame % 3 == 1)
+                    spriteBadge(index: 4, label: "EVOLVE", active: activeFrame % 3 == 2)
+                }
+            }
+        }
+        .padding(14)
+        .silicaCard(cornerRadius: 12)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("SandRunes lithography monolith illustration, mode \(waveMode.label)")
+        .task(id: reduceMotion) {
+            guard !reduceMotion else {
+                frame = 0
+                return
+            }
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 140_000_000) } catch { return }
+                frame &+= 1
+            }
+        }
+    }
+
+    private func spriteBadge(index: Int, label: String, active: Bool) -> some View {
+        VStack(spacing: 5) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(theme.surfaceWell)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(active ? theme.euvCyan.opacity(0.65) : theme.borderHairline, lineWidth: 1)
+                    )
+                WaferRune(index: index)
+                    .stroke(active ? theme.euvCyan : theme.accentCopper, lineWidth: 1.5)
+                    .frame(width: 22, height: 22)
+            }
+            .frame(width: 44, height: 44)
+            Text(label)
+                .font(SilicaTypography.microMono)
+                .foregroundColor(theme.sandGold)
+        }
+    }
+}
+
 /// Models & Settings tab with Jetsam memory budget meter, GGUF selector, and appearance toggle.
 public struct ModelsSettingsTabView: View {
     @ObservedObject var viewModel: SandruneMobileViewModel
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isShowingFileImporter: Bool = false
+    @State private var localFileImporter: Bool = false
+    private let viewport: SilicaViewportClass
+    private let onRequestImport: (() -> Void)?
 
-    public init(viewModel: SandruneMobileViewModel) {
+    public init(
+        viewModel: SandruneMobileViewModel,
+        viewport: SilicaViewportClass = SilicaViewportClass(width: 390, height: 844),
+        onRequestImport: (() -> Void)? = nil
+    ) {
         self.viewModel = viewModel
+        self.viewport = viewport
+        self.onRequestImport = onRequestImport
     }
 
     public var body: some View {
         let theme = SilicaTheme(colorScheme: colorScheme)
 
         #if canImport(UniformTypeIdentifiers)
-        modelsNavigationStack(theme: theme)
-            .fileImporter(
-                isPresented: $isShowingFileImporter,
-                allowedContentTypes: [.data, .item],
-                allowsMultipleSelection: false
-            ) { result in
-                switch result {
-                case .success(let urls):
-                    if let pickedURL = urls.first {
-                        Task {
-                            if await viewModel.importLocalModel(from: pickedURL) != nil {
-                                await viewModel.refreshTelemetry()
+        if onRequestImport != nil {
+            modelsContent(theme: theme)
+        } else {
+            modelsContent(theme: theme)
+                .fileImporter(
+                    isPresented: $localFileImporter,
+                    allowedContentTypes: [.data, .item],
+                    allowsMultipleSelection: false
+                ) { result in
+                    switch result {
+                    case .success(let urls):
+                        if let pickedURL = urls.first {
+                            Task {
+                                if await viewModel.importLocalModel(from: pickedURL) != nil {
+                                    await viewModel.refreshTelemetry()
+                                }
                             }
                         }
+                    case .failure(let error):
+                        viewModel.statusError = "Failed to import GGUF model: \(error.localizedDescription)"
+                        SilicaHaptics.notifyWarning()
                     }
-                case .failure(let error):
-                    viewModel.statusError = "Failed to import GGUF model: \(error.localizedDescription)"
-                    SilicaHaptics.notifyWarning()
                 }
-            }
+        }
         #else
-        modelsNavigationStack(theme: theme)
+        modelsContent(theme: theme)
         #endif
     }
 
-    private func modelsNavigationStack(theme: SilicaTheme) -> some View {
+    @ViewBuilder
+    private func modelsContent(theme: SilicaTheme) -> some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    memoryBudgetCard(theme: theme)
+            Group {
+                if viewport.useTwoPane {
+                    GeometryReader { geo in
+                        let railWidth = min(430, max(320, (geo.size.width - 48) * 0.42))
+                        HStack(alignment: .top, spacing: 16) {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 16) {
+                                    if let err = viewModel.statusError {
+                                        Text(err)
+                                            .font(SilicaTypography.captionMono)
+                                            .foregroundColor(theme.criticalRed)
+                                            .padding(12)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .silicaCard(cornerRadius: 10)
+                                    }
+                                    modelCatalogCard(theme: theme)
+                                }
+                                .padding(.vertical, 16)
+                            }
+                            .frame(maxWidth: .infinity)
 
-                    if let err = viewModel.statusError {
-                        Text(err)
-                            .font(SilicaTypography.captionMono)
-                            .foregroundColor(theme.criticalRed)
-                            .padding(12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .silicaCard(cornerRadius: 10)
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 16) {
+                                    memoryBudgetCard(theme: theme)
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text("SEGMENTED MEMORY RAIL")
+                                            .font(SilicaTypography.microMono.weight(.semibold))
+                                            .tracking(1.0)
+                                            .foregroundColor(theme.textMuted)
+                                        MemoryRail(viewModel: viewModel, theme: theme)
+                                    }
+                                    .padding(16)
+                                    .silicaCard()
+                                    selectedModelPreflightCard(theme: theme)
+                                    settingsCard(theme: theme)
+                                }
+                                .padding(.vertical, 16)
+                            }
+                            .frame(width: railWidth)
+                        }
+                        .padding(.horizontal, 16)
                     }
+                    .background(theme.background)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            memoryBudgetCard(theme: theme)
 
-                    modelCatalogCard(theme: theme)
+                            if let err = viewModel.statusError {
+                                Text(err)
+                                    .font(SilicaTypography.captionMono)
+                                    .foregroundColor(theme.criticalRed)
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .silicaCard(cornerRadius: 10)
+                            }
 
-                    settingsCard(theme: theme)
+                            modelCatalogCard(theme: theme)
+                            settingsCard(theme: theme)
+                        }
+                        .padding(16)
+                    }
+                    .background(theme.background.ignoresSafeArea())
                 }
-                .padding(16)
             }
-            .background(theme.background.ignoresSafeArea())
             .navigationTitle("Models")
+            .modifier(SilicaNavBarVisibilityModifier(hidden: viewport.useNavRail))
         }
+    }
+
+    private func selectedModelPreflightCard(theme: SilicaTheme) -> some View {
+        let model = viewModel.selectedModel
+        let budget = viewModel.lastMemoryBudget
+        let fits = budget?.fitsInBudget ?? true
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("SELECTED MODEL PREFLIGHT")
+                .font(SilicaTypography.microMono.weight(.semibold))
+                .tracking(1.0)
+                .foregroundColor(theme.textMuted)
+            if let model = model {
+                HStack {
+                    Text("\(model.name) \u{00B7} \(model.parameterScale)")
+                        .font(SilicaTypography.cardTitle)
+                        .foregroundColor(theme.textPrimary)
+                    Spacer()
+                    Text(fits ? "FITS" : "OVER LIMIT")
+                        .font(SilicaTypography.microMono.weight(.semibold))
+                        .foregroundColor(fits ? theme.roofVerified : theme.criticalRed)
+                }
+                Text(String(format: "Quant: %@ \u{00B7} Weights: %.2f GiB \u{00B7} Source: %@", model.quantFormat, model.sizeGiB, model.fileURL != nil ? "Staged local GGUF" : "Catalog entry (import file to load)"))
+                    .font(SilicaTypography.captionMono)
+                    .foregroundColor(theme.textSecondary)
+            } else {
+                Text("Select a model to inspect its Jetsam memory estimate.")
+                    .font(SilicaTypography.caption)
+                    .foregroundColor(theme.textSecondary)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .silicaCard()
     }
 
     private func memoryBudgetCard(theme: SilicaTheme) -> some View {
         let budget = viewModel.lastMemoryBudget
         let totalGiB = Double(budget?.estimatedTotalBytes ?? 0) / (1024.0 * 1024.0 * 1024.0)
-        let defaultLimitBytes: UInt64 = UInt64(4) * 1024 * 1024 * 1024
-        let limitGiB = max(0.1, Double(budget?.effectiveLimitBytes ?? defaultLimitBytes) / (1024.0 * 1024.0 * 1024.0))
-        let fraction = max(0.0, min(1.0, totalGiB / limitGiB))
+        let rawLimitBytes = budget?.effectiveLimitBytes ?? 0
+        let hasValidLimit = rawLimitBytes > 0
+        let limitGiB = hasValidLimit ? Double(rawLimitBytes) / (1024.0 * 1024.0 * 1024.0) : 0.0
+        let rawFrac = (hasValidLimit && limitGiB > 0) ? (totalGiB / limitGiB) : 0.0
+        let fraction = rawFrac.isFinite ? max(0.0, min(1.0, rawFrac)) : 0.0
         let fits = budget?.fitsInBudget ?? true
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -605,16 +1684,16 @@ public struct ModelsSettingsTabView: View {
                     .tracking(1.0)
                     .foregroundColor(theme.textMuted)
                 Spacer()
-                Text(fits ? "FITS HEADROOM" : "EXCEEDS LIMIT")
+                Text(hasValidLimit ? (fits ? "FITS HEADROOM" : "EXCEEDS LIMIT") : "PENDING")
                     .font(SilicaTypography.microMono.weight(.semibold))
-                    .foregroundColor(fits ? theme.roofVerified : theme.criticalRed)
+                    .foregroundColor(hasValidLimit ? (fits ? theme.roofVerified : theme.criticalRed) : theme.textMuted)
             }
 
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(String(format: "%.2f GiB", totalGiB))
                     .font(SilicaTypography.telemetryValue)
                     .foregroundColor(theme.textPrimary)
-                Text(String(format: "of %.2f GiB limit (512 MiB headroom)", limitGiB))
+                Text(hasValidLimit ? String(format: "of %.2f GiB limit (512 MiB headroom)", limitGiB) : "Jetsam budget pending")
                     .font(SilicaTypography.caption)
                     .foregroundColor(theme.textMuted)
             }
@@ -637,7 +1716,10 @@ public struct ModelsSettingsTabView: View {
     }
 
     private func modelCatalogCard(theme: SilicaTheme) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let rawLimitBytes = viewModel.lastMemoryBudget?.effectiveLimitBytes ?? 0
+        let limitGiB = rawLimitBytes > 0 ? Double(rawLimitBytes) / (1024.0 * 1024.0 * 1024.0) : 4.0
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("LOCAL GGUF LIBRARY")
                     .font(SilicaTypography.microMono.weight(.semibold))
@@ -646,12 +1728,17 @@ public struct ModelsSettingsTabView: View {
                 Spacer()
                 #if canImport(UniformTypeIdentifiers)
                 Button {
-                    isShowingFileImporter = true
+                    if let trigger = onRequestImport {
+                        trigger()
+                    } else {
+                        localFileImporter = true
+                    }
                     SilicaHaptics.selectionChanged()
                 } label: {
                     Label("Import GGUF", systemImage: "folder.badge.plus")
                         .font(SilicaTypography.captionMono.weight(.semibold))
                         .foregroundColor(theme.accentCopper)
+                        .frame(minHeight: 44)
                 }
                 .disabled(viewModel.isLoadingModel || viewModel.isGenerating)
                 .accessibilityLabel("Import local GGUF model")
@@ -659,57 +1746,73 @@ public struct ModelsSettingsTabView: View {
                 #endif
             }
 
-            ForEach(viewModel.models) { item in
-                let isSelected = (viewModel.selectedModelID == item.id)
-                let isLoaded = (viewModel.loadedModelID == item.id)
+            if viewModel.models.isEmpty {
+                Text("No models in library. Tap Import GGUF to add a local model file.")
+                    .font(SilicaTypography.caption)
+                    .foregroundColor(theme.textSecondary)
+            } else {
+                ForEach(viewModel.models) { item in
+                    let isSelected = (viewModel.selectedModelID == item.id)
+                    let isLoaded = (viewModel.loadedModelID == item.id)
+                    let fitsLimit = item.sizeGiB <= limitGiB
 
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("\(item.name) \u{00B7} \(item.parameterScale)")
-                            .font(SilicaTypography.cardTitle)
-                            .foregroundColor(isSelected ? theme.accentCopper : theme.textPrimary)
-                        Text(item.quantFormat)
-                            .font(SilicaTypography.captionMono)
-                            .foregroundColor(theme.textMuted)
-                    }
-
-                    Spacer()
-
-                    Text(String(format: "%.1f GiB", item.sizeGiB))
-                        .font(SilicaTypography.telemetryMono)
-                        .foregroundColor(theme.textSecondary)
-
-                    Button {
-                        Task {
-                            if isLoaded {
-                                await viewModel.unloadModel()
-                            } else {
-                                await viewModel.loadModel(item)
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 8) {
+                                Text("\(item.name) \u{00B7} \(item.parameterScale)")
+                                    .font(SilicaTypography.cardTitle)
+                                    .foregroundColor(isSelected ? theme.accentCopper : theme.textPrimary)
+                                Text(item.quantFormat)
+                                    .font(SilicaTypography.microMono.weight(.semibold))
+                                    .foregroundColor(theme.euvCyan)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(theme.euvCyanSoft)
+                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                             }
+                            Text(item.fileURL != nil ? "Staged local file" : (fitsLimit ? "Fits device headroom" : "Exceeds current Jetsam limit"))
+                                .font(SilicaTypography.microMono)
+                                .foregroundColor(fitsLimit ? theme.textMuted : theme.criticalRed)
                         }
-                    } label: {
-                        Text(isLoaded ? "Unload" : "Load")
-                            .font(SilicaTypography.captionMono.weight(.semibold))
-                            .foregroundColor(isLoaded ? theme.textPrimary : theme.onAccent)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(isLoaded ? theme.surfaceWell : theme.accentCopper)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-                    .disabled(viewModel.isLoadingModel || viewModel.isGenerating)
-                    .accessibilityLabel("\(isLoaded ? "Unload" : "Load") \(item.name) \(item.parameterScale)")
-                }
-                .padding(.vertical, 8)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    viewModel.selectedModelID = item.id
-                    Task { await viewModel.refreshTelemetry() }
-                    SilicaHaptics.selectionChanged()
-                }
 
-                if item.id != viewModel.models.last?.id {
-                    Divider()
-                        .overlay(theme.borderHairline)
+                        Spacer()
+
+                        Text(String(format: "%.1f GiB", item.sizeGiB))
+                            .font(SilicaTypography.telemetryMono)
+                            .foregroundColor(theme.textSecondary)
+
+                        Button {
+                            Task {
+                                if isLoaded {
+                                    await viewModel.unloadModel()
+                                } else {
+                                    await viewModel.loadModel(item)
+                                }
+                            }
+                        } label: {
+                            Text(isLoaded ? "Unload" : "Load")
+                                .font(SilicaTypography.captionMono.weight(.semibold))
+                                .foregroundColor(isLoaded ? theme.textPrimary : theme.onAccent)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .background(isLoaded ? theme.surfaceWell : theme.accentCopper)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                        .disabled(viewModel.isLoadingModel || viewModel.isGenerating)
+                        .accessibilityLabel("\(isLoaded ? "Unload" : "Load") \(item.name) \(item.parameterScale)")
+                    }
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        viewModel.selectedModelID = item.id
+                        Task { await viewModel.refreshTelemetry() }
+                        SilicaHaptics.selectionChanged()
+                    }
+
+                    if item.id != viewModel.models.last?.id {
+                        Divider()
+                            .overlay(theme.borderHairline)
+                    }
                 }
             }
         }
@@ -754,6 +1857,306 @@ public struct ModelsSettingsTabView: View {
         }
         .padding(16)
         .silicaCard()
+    }
+}
+
+private struct CodeReceiptsWorkspaceView: View {
+    @ObservedObject var viewModel: SandruneMobileViewModel
+    let viewport: SilicaViewportClass
+    let waveMode: ChladniMode
+    let theme: SilicaTheme
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if viewport.useTwoPane {
+                    GeometryReader { geo in
+                        let inspectorW = min(480, max(340, (geo.size.width - 48) * 0.48))
+                        HStack(alignment: .top, spacing: 16) {
+                            ScrollView {
+                                receiptsCard
+                                    .padding(.vertical, 16)
+                            }
+                            .frame(maxWidth: .infinity)
+
+                            ScrollView {
+                                inspectorColumn
+                                    .padding(.vertical, 16)
+                            }
+                            .frame(width: inspectorW)
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                    .background(theme.background)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            receiptsCard
+                            inspectorColumn
+                        }
+                        .padding(16)
+                    }
+                    .background(theme.background.ignoresSafeArea())
+                }
+            }
+            .navigationTitle("Code")
+            .modifier(SilicaNavBarVisibilityModifier(hidden: viewport.useNavRail))
+        }
+    }
+
+    private var receiptsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("CODE MODE / LOCAL ROOF RECEIPTS")
+                    .font(SilicaTypography.microMono.weight(.semibold))
+                    .tracking(1.0)
+                    .foregroundColor(theme.textMuted)
+                Spacer()
+                Text("\(viewModel.kernelRecords.count) verified")
+                    .font(SilicaTypography.microMono)
+                    .foregroundColor(theme.roofVerified)
+            }
+
+            if viewModel.kernelRecords.isEmpty {
+                Text("No local roof receipts recorded yet. Tap Sync to collect device kernel telemetry.")
+                    .font(SilicaTypography.caption)
+                    .foregroundColor(theme.textSecondary)
+            } else {
+                ForEach(viewModel.kernelRecords.indices, id: \.self) { i in
+                    let rec = viewModel.kernelRecords[i]
+                    let isSelected = (i == viewModel.selectedKernelIndex)
+                    let bwSpoken = rec.bandwidthGBs.map { String(format: "%.1f gigabytes per second", $0) } ?? "bandwidth pending"
+                    let pctSpoken = rec.isSLCCacheAssisted ? "SLC cache assisted" : (rec.roofPercent.map { String(format: "%.1f percent", $0) } ?? "roof unavailable")
+                    Button {
+                        viewModel.selectKernel(index: i)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            RoofReceipt(
+                                kernel: rec.kernelName,
+                                percent: rec.roofPercent,
+                                assisted: rec.isSLCCacheAssisted,
+                                theme: theme
+                            )
+                            HStack {
+                                Text(rec.bandwidthGBs.map { String(format: "Measured %.1f GB/s", $0) } ?? "Bandwidth pending")
+                                Spacer()
+                                if let ref = rec.dramReferenceGBs {
+                                    Text(String(format: "Ref %.1f GB/s", ref))
+                                }
+                            }
+                            .font(SilicaTypography.microMono)
+                            .foregroundColor(theme.textMuted)
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 8)
+                        }
+                        .frame(minHeight: 48)
+                        .background(theme.surfaceWell)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(isSelected ? theme.accentCopper : theme.borderHairline, lineWidth: isSelected ? 1.5 : 1)
+                        )
+                    }
+                    .accessibilityLabel("Roof receipt \(rec.kernelName), \(bwSpoken), \(pctSpoken)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+        }
+        .padding(16)
+        .silicaCard()
+    }
+
+    private var inspectorColumn: some View {
+        let metrics = viewModel.roofMetrics
+        return VStack(alignment: .leading, spacing: 14) {
+            SiliconRoofGaugeView(metrics: metrics, waveMode: waveMode, stageHeight: viewport.isCompactHeight ? 184 : 216)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("ACTIVE KERNEL MEMORY RAIL")
+                    .font(SilicaTypography.microMono.weight(.semibold))
+                    .tracking(1.0)
+                    .foregroundColor(theme.textMuted)
+                MemoryRail(viewModel: viewModel, theme: theme)
+            }
+            .padding(16)
+            .silicaCard()
+        }
+    }
+}
+
+private struct EvolveLedgerWorkspaceView: View {
+    @ObservedObject var viewModel: SandruneMobileViewModel
+    let viewport: SilicaViewportClass
+    let waveMode: ChladniMode
+    let theme: SilicaTheme
+    let onOpenChat: () -> Void
+
+    var body: some View {
+        let rates = viewModel.messages.compactMap { $0.tokensPerSecond }
+        NavigationStack {
+            Group {
+                if viewport.useTwoPane {
+                    GeometryReader { geo in
+                        let rightW = min(480, max(340, (geo.size.width - 48) * 0.48))
+                        HStack(alignment: .top, spacing: 16) {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 16) {
+                                    kpiStrip(rates: rates)
+                                    throughputLedgerCard(rates: rates)
+                                }
+                                .padding(.vertical, 16)
+                            }
+                            .frame(maxWidth: .infinity)
+
+                            ScrollView {
+                                saturationPanel
+                                    .padding(.vertical, 16)
+                            }
+                            .frame(width: rightW)
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                    .background(theme.background)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            kpiStrip(rates: rates)
+                            throughputLedgerCard(rates: rates)
+                            saturationPanel
+                        }
+                        .padding(16)
+                    }
+                    .background(theme.background.ignoresSafeArea())
+                }
+            }
+            .navigationTitle("Evolve")
+            .modifier(SilicaNavBarVisibilityModifier(hidden: viewport.useNavRail))
+        }
+    }
+
+    private func kpiStrip(rates: [Double]) -> some View {
+        let peak = rates.max()
+        let mean = rates.isEmpty ? nil : (rates.reduce(0, +) / Double(rates.count))
+        let latest = rates.last
+        return LazyVGrid(
+            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+            spacing: 10
+        ) {
+            kpiTile(label: "Measured runs", value: "\(rates.count)", color: theme.textPrimary)
+            kpiTile(label: "Latest rate", value: latest.map { String(format: "%.1f t/s", $0) } ?? "--", color: theme.roofVerified)
+            kpiTile(label: "Session mean", value: mean.map { String(format: "%.1f t/s", $0) } ?? "--", color: theme.euvCyan)
+            kpiTile(label: "Session peak", value: peak.map { String(format: "%.1f t/s", $0) } ?? "--", color: theme.accentCopper)
+        }
+    }
+
+    private func kpiTile(label: String, value: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(SilicaTypography.microMono)
+                .foregroundColor(theme.textMuted)
+            Text(value)
+                .font(SilicaTypography.telemetryValue)
+                .foregroundColor(color)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .silicaCard(cornerRadius: 12)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func throughputLedgerCard(rates: [Double]) -> some View {
+        let peak = max(0.001, rates.max() ?? 1.0)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("EVOLVE / LOCAL THROUGHPUT HISTORY")
+                    .font(SilicaTypography.microMono.weight(.semibold))
+                    .tracking(1.0)
+                    .foregroundColor(theme.textMuted)
+                Spacer()
+                Text("0-based scale")
+                    .font(SilicaTypography.microMono)
+                    .foregroundColor(theme.textMuted)
+            }
+
+            if rates.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("No measured inference runs in this session yet.")
+                        .font(SilicaTypography.body)
+                        .foregroundColor(theme.textSecondary)
+                    Button {
+                        onOpenChat()
+                    } label: {
+                        Text("Run a prompt in Chat")
+                            .font(SilicaTypography.captionMono.weight(.semibold))
+                            .foregroundColor(theme.onAccent)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .background(theme.accentCopper)
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                }
+            } else {
+                ForEach(rates.indices, id: \.self) { i in
+                    let fraction = max(0.0, min(1.0, rates[i] / peak))
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Text(String(format: "Run %d", i + 1))
+                                .font(SilicaTypography.captionMono)
+                                .foregroundColor(theme.textSecondary)
+                            Spacer()
+                            Text(String(format: "%.1f t/s", rates[i]))
+                                .font(SilicaTypography.telemetryMono.weight(.semibold))
+                                .foregroundColor(theme.textPrimary)
+                        }
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                    .fill(theme.surfaceWell)
+                                    .frame(height: 8)
+                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                    .fill(i == rates.count - 1 ? theme.accentCopper : theme.euvCyan)
+                                    .frame(width: max(4, geo.size.width * fraction), height: 8)
+                            }
+                        }
+                        .frame(height: 8)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
+        .padding(16)
+        .silicaCard()
+    }
+
+    private var saturationPanel: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("MEMORY & SPARKLINE")
+                    .font(SilicaTypography.microMono.weight(.semibold))
+                    .tracking(1.0)
+                    .foregroundColor(theme.textMuted)
+                MemoryRail(viewModel: viewModel, theme: theme)
+            }
+            .padding(16)
+            .silicaCard()
+
+            SiliconRoofGaugeView(
+                metrics: viewModel.roofMetrics,
+                waveMode: waveMode,
+                stageHeight: viewport.isCompactHeight ? 184 : 216
+            )
+        }
+    }
+}
+
+private struct SilicaNavBarVisibilityModifier: ViewModifier {
+    let hidden: Bool
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content.toolbar(hidden ? .hidden : .visible, for: .navigationBar)
+        #else
+        content
+        #endif
     }
 }
 
@@ -870,7 +2273,7 @@ private struct AgentOutput: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         VStack(alignment: .leading, spacing: 8) {
             if !reasoningText.isEmpty {
-                let count = stream?.reasoningTokenCount.map { String($0) }
+                let count = stream?.reasoningTokenCount.map(String.init)
                     ?? "~" + String(reasoningText.split(whereSeparator: { $0.isWhitespace }).count)
                 VStack(alignment: .leading, spacing: 0) {
                     Button { expanded.toggle() } label: {

@@ -20,7 +20,7 @@
 ## Personas and jobs
 - **Primary personas:** Local-AI hardware engineers (Linux/Asahi/Steam Deck/macOS/Windows) and mobile on-device inference power users (iOS/Android).
 - **User jobs:** Verify GPU/Vulkan/Metal health -> pick the best fitting 2026 model with official sampling -> run prompts/Code Mode/local voice dictation -> inspect empirical roof saturation and Evolve kernel progress.
-- **Key contexts of use:** Dim engineering desktops (Obsidian EUV Wafer dark), daylight laptops/phones (Sunlit Desert Erg light), SSH/TTY sessions (TUI UTF-8 Braille & `LC_ALL=C` ASCII), Waybar top-bar glancing.
+- **Key contexts of use:** Dim engineering desktops (Obsidian Basalt Silica dark), daylight laptops/phones (Sunlit Desert Erg light), SSH/TTY sessions (TUI UTF-8 Braille & `LC_ALL=C` ASCII), Waybar top-bar glancing.
 
 ## Information architecture
 - **Primary navigation:** 5-tab top reticle rail on Web (`Overview`, `Models`, `Fleet`, `Evolve`, `Code Mode`); `[1-4]` views + `[c]` Code Mode overlay + `[v]` local STT on TUI; adaptive bottom/rail tabs on Android & iOS.
@@ -33,7 +33,7 @@
 - **Principle 3 (Honest, Offline, Fail-Closed):** Never fabricate roof certainty, never leak host paths, never fall back to cloud STT or external CDNs.
 
 ## Visual language
-- **Color:** 30 semantic tokens + 6 soft alphas across Obsidian EUV Wafer (`#07090D`) and Sunlit Desert Erg (`#F3ECDF`) with `SiO2` diffraction spectrum (`#4D2A15 -> #E38B48 -> #F2CB78 -> #5FD3D8 -> #3DD08F`), theme-matched ceramic or quartz `--die-bg` cavity, and `>= 16:1` `--focus-ring` offsets. See `DESIGN-SYSTEM.md` Section 3.
+- **Color:** 30 semantic tokens + 6 soft alphas across Obsidian Basalt Silica (`#0D0B09`, OKLCH H=68 deg warm volcanic basalt) and Sunlit Desert Erg (`#F3ECDF`) with `SiO2` diffraction spectrum (`#4D2A15 -> #E38B48 -> #F2CB78 -> #5FD3D8 -> #3DD08F`), theme-matched ceramic or obsidian `--die-bg` cavity, and `>= 16:1` `--focus-ring` offsets. See `DESIGN-SYSTEM.md` Section 3.
 - **Typography:** Monospace instrument display (`JetBrains Mono` / `SF Mono` / `ui-monospace`, `tabular-nums lining-nums`) + offline geometric sans body (`IBM Plex Sans` / `Space Grotesk` / `DejaVu Sans`). Hard `12px` legibility floor.
 - **Spacing/layout rhythm:** `4px/8px` wafer grid; zone-tiered density (commanding hero plate + reticle contact sheets + dense calibrated telemetry).
 - **Shape/radius/elevation:** Tactile-recessed + architectural-ruled; concentric radii (`10px` outer, `6px` inner wells & controls); zero heavy drop shadows or pill CTAs.
@@ -60,7 +60,7 @@
 ## Interaction states
 - **Loading:** Non-shifting reticle skeleton / live API spinner; never wipes user input or focused element.
 - **Empty:** Bayer 8×8 pixel-art Dune-to-Silicon Monolith + single actionable CLI/picker hint.
-- **Error:** High-contrast `--fault` (`#F26856` / `#B62D1C`) banner with exact actionable remediation; zero fabricated `429` or swallowed errors.
+- **Error:** High-contrast `--fault` (`#F06458` / `#B62D1C`) banner with exact actionable remediation; zero fabricated `429` or swallowed errors.
 - **Success:** `--roof-ok` (`#3DD08F` / `#0E6D45`) lock badge + Chladni mode step-up `(4,5)` / `(3,7)`.
 - **Disabled / Offline:** Explicit local-only notice (e.g. offline STT unavailable — zero cloud fallback).
 

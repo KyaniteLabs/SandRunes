@@ -4,26 +4,26 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SandRunes &#183; Sand-to-Silicon</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2307090D'/%3E%3Cpath d='M24 6H8v10h16v10H8' stroke='%23E38B48' stroke-width='3' fill='none'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230D0B09'/%3E%3Cpath d='M24 6H8v10h16v10H8' stroke='%23E38B48' stroke-width='3' fill='none'/%3E%3C/svg%3E">
 <style>
 :root,
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #07090D;
-  --surface: #0A0C11;
-  --surface-hi: #121620;
-  --well: #050608;
-  --die-bg: #050608;
-  --die-ink: #F4EDE2;
-  --die-ink-muted: #B0A596;
-  --die-line: #232833;
-  --die-track: #3B4354;
-  --ink: #F4EDE2;
-  --ink-muted: #B0A596;
-  --line: #232833;
-  --line-hi: #3B4354;
+  --bg: #0D0B09;
+  --surface: #14110E;
+  --surface-hi: #1D1814;
+  --well: #090807;
+  --die-bg: #090807;
+  --die-ink: #F5EFE4;
+  --die-ink-muted: #B2A695;
+  --die-line: #2E2720;
+  --die-track: #50463D;
+  --ink: #F5EFE4;
+  --ink-muted: #B2A695;
+  --line: #2E2720;
+  --line-hi: #50463D;
   --copper: #E38B48;
-  --copper-hot: #FFB36B;
+  --copper-hot: #FFB770;
   --copper-soft: rgba(227, 139, 72, 0.16);
   --dune-gold: #F2CB78;
   --dune-cream: #FFF0C4;
@@ -33,10 +33,10 @@
   --euv-cyan-soft: rgba(95, 211, 216, 0.14);
   --roof-ok: #3DD08F;
   --roof-ok-soft: rgba(61, 208, 143, 0.16);
-  --fault: #F26856;
-  --fault-soft: rgba(242, 104, 86, 0.16);
-  --on-copper: #07090D;
-  --focus-ring: #F4EDE2;
+  --fault: #F06458;
+  --fault-soft: rgba(240, 100, 88, 0.16);
+  --on-copper: #0D0B09;
+  --focus-ring: #F5EFE4;
   --surface-rim: rgba(242, 203, 120, 0.16);
   --shade: rgba(0, 0, 0, 0.4);
   --r-outer: 10px;
@@ -620,10 +620,10 @@ let paused=false, elapsed=0, curM=2, curN=3
             b = b * (1 - dens) + sb * dens;
           }
         } else {
-          // Obsidian Monocrystalline Silicon Wafer (#05070C)
-          r = 5 + grid * 4 + major * 7;
-          g = 7 + grid * 7 + major * 14;
-          b = 12 + grid * 10 + major * 21;
+          // Obsidian Basalt Monocrystalline Silicon Wafer (#090807 -> #14110E -> #2E2720)
+          r = 9 + grid * 11 + major * 26;
+          g = 8 + grid * 9 + major * 22;
+          b = 7 + grid * 7 + major * 18;
           if (dens > 0.02) {
             const crest = Math.max(0, (dens - 0.45) * 1.9);
             const sr = Math.min(255, (tintRgb[0] + 72 * crest) * lit);
@@ -677,7 +677,7 @@ let paused=false, elapsed=0, curM=2, curN=3
     if (light) {
       bg.addColorStop(0, '#FCF8EE'); bg.addColorStop(0.58, '#F2E7D2'); bg.addColorStop(1, '#E2CCA6');
     } else {
-      bg.addColorStop(0, '#04060B'); bg.addColorStop(0.58, '#080D16'); bg.addColorStop(1, '#160D08');
+      bg.addColorStop(0, '#090807'); bg.addColorStop(0.58, '#14110E'); bg.addColorStop(1, '#160D08');
     }
     hctx.fillStyle = bg; hctx.fillRect(0, 0, W, H);
 
@@ -726,9 +726,9 @@ let paused=false, elapsed=0, curM=2, curN=3
 
     // Bespoke Optical Telemetry Reticle HUD (with L-bracket Vernier corner fiducials)
     const rx = 18, ry = 18, rw = 232, rh = 120;
-    hctx.fillStyle = light ? 'rgba(252,248,240,0.93)' : 'rgba(6,9,14,0.86)';
+    hctx.fillStyle = light ? 'rgba(252,248,240,0.93)' : 'rgba(9,8,7,0.88)';
     hctx.fillRect(rx, ry, rw, rh);
-    hctx.strokeStyle = light ? '#C0AC8E' : '#2C364A'; hctx.lineWidth = 1;
+    hctx.strokeStyle = light ? '#C0AC8E' : '#50463D'; hctx.lineWidth = 1;
     hctx.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
     // Thin-film SiO2 diffraction top beam
     const eg = hctx.createLinearGradient(rx, ry, rx + rw, ry);
@@ -757,7 +757,7 @@ let paused=false, elapsed=0, curM=2, curN=3
     hctx.fillText(`CHLADNI (${curM},${curN}) \xb7 ${stateLbl}`, rx + 11, ry + 105);
 
     // Wafer Die Cavity + Copper/EUV Wirebond Perimeter
-    hctx.fillStyle = light ? '#EFE5D1' : '#05070B';
+    hctx.fillStyle = light ? '#EFE5D1' : '#090807';
     hctx.fillRect(dieX - 6, dieY - 6, dieS + 12, dieS + 12);
     const rg = hctx.createLinearGradient(dieX - 6, dieY - 6, dieX + dieS + 6, dieY + dieS + 6);
     if (light) { rg.addColorStop(0, '#9A4617'); rg.addColorStop(0.5, '#C4843E'); rg.addColorStop(1, '#0D5F67'); }
@@ -795,7 +795,7 @@ let paused=false, elapsed=0, curM=2, curN=3
      3,35,11,43, 1,33, 9,41, 51,19,59,27,49,17,57,25,
     15,47, 7,39,13,45, 5,37, 63,31,55,23,61,29,53,21
   ];
-  const palDark = [[6,8,14],[20,26,42],[72,38,18],[158,78,30],[227,139,72],[255,238,184],[95,211,216]];
+  const palDark = [[9,8,7],[29,24,20],[72,38,18],[158,78,30],[227,139,72],[255,238,184],[95,211,216]];
   const palLight = [[245,237,222],[226,216,196],[138,70,30],[186,108,52],[222,162,98],[255,250,236],[13,95,103]];
   const drawPixelScene = (dpCv,frame) => {
     const dpCtx = dpCv.getContext('2d');
@@ -860,12 +860,12 @@ let paused=false, elapsed=0, curM=2, curN=3
 
   // Bespoke 32x32 Sprites with subtle travelling optical glint
   const drawSprites = (light, frame) => {
-    const bg = light ? '#FAF5EA' : '#05070B';
+    const bg = light ? '#FAF5EA' : '#090807';
     const cu = light ? '#9A4617' : '#E38B48';
     const hi = light ? '#864220' : '#FFF2CC';
     const cy = light ? '#0D5F67' : '#5FD3D8';
-    const dm = light ? '#D7CBB6' : '#1D2432';
-    const dm2 = light ? '#E8DFCA' : '#14232A';
+    const dm = light ? '#D7CBB6' : '#2E2720';
+    const dm2 = light ? '#E8DFCA' : '#1D1814';
     const glint = (frame % 48);
     const makeSprite = (id, fn) => {
       const cv = document.getElementById(id), ctx = cv.getContext('2d');

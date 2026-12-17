@@ -28,30 +28,30 @@ enum class SilicaThemeMode(val displayName: String) {
  * Canonical Silica Reticle v6.0 hex tokens mirrored 1:1 with iOS SilicaTheme.swift.
  */
 object SilicaHexTokens {
-    const val DARK_BACKGROUND = "#07090D"
-    const val DARK_SURFACE = "#0C1018"
-    const val DARK_SURFACE_HI = "#131926"
-    const val DARK_SURFACE_WELL = "#05070B"
+    const val DARK_BACKGROUND = "#0D0B09"
+    const val DARK_SURFACE = "#14110E"
+    const val DARK_SURFACE_HI = "#1D1814"
+    const val DARK_SURFACE_WELL = "#090807"
     const val DARK_TEXT_PRIMARY = "#F5EFE4"
     const val DARK_TEXT_MUTED = "#B2A695"
-    const val DARK_BORDER_HAIRLINE = "#222A3A"
-    const val DARK_LINE_STRONG = "#3A465E"
+    const val DARK_BORDER_HAIRLINE = "#2E2720"
+    const val DARK_LINE_STRONG = "#50463D"
     const val DARK_ACCENT_COPPER = "#E38B48"
     const val DARK_ACCENT_BRIGHT = "#FFB770"
     const val DARK_SAND_GOLD = "#F2CB78"
     const val DARK_EUV_CYAN = "#5FD3D8"
     const val DARK_ROOF_VERIFIED = "#3DD08F"
     const val DARK_CRITICAL_RED = "#F06458"
-    const val DARK_ON_ACCENT = "#07090D"
+    const val DARK_ON_ACCENT = "#0D0B09"
     const val DARK_TEXT_SECONDARY = "#B2A695"
-    const val DARK_DIE_BACKGROUND = "#05070B"
+    const val DARK_DIE_BACKGROUND = "#090807"
     const val DARK_DIE_TEXT_PRIMARY = "#F5EFE4"
     const val DARK_DIE_TEXT_SECONDARY = "#B2A695"
     const val DARK_DIE_TEXT_MUTED = "#B2A695"
-    const val DARK_DIE_PANEL_TOP = "#131926"
-    const val DARK_DIE_PANEL_BOTTOM = "#05070B"
-    const val DARK_DIE_DIVIDER = "#222A3A"
-    const val DARK_DIE_TRACK_FILL = "#3A465E"
+    const val DARK_DIE_PANEL_TOP = "#1D1814"
+    const val DARK_DIE_PANEL_BOTTOM = "#090807"
+    const val DARK_DIE_DIVIDER = "#2E2720"
+    const val DARK_DIE_TRACK_FILL = "#50463D"
     const val DARK_SLC_AMBER = "#F2CB78"
     const val DARK_SLC_BADGE_TEXT = "#F2CB78"
     const val DARK_DUNE_CREAM = "#FFF0C4"
@@ -128,8 +128,8 @@ data class SilicaColors(
     val criticalRed: Color,
     val onAccent: Color
 ) {
-    val surfaceHi: Color get() = if (isDark) Color(0xFF131926) else Color(0xFFEFE6D6)
-    val lineStrong: Color get() = if (isDark) Color(0xFF3A465E) else Color(0xFFAA987E)
+    val surfaceHi: Color get() = if (isDark) Color(0xFF1D1814) else Color(0xFFEFE6D6)
+    val lineStrong: Color get() = if (isDark) Color(0xFF50463D) else Color(0xFFAA987E)
     val sandGold: Color get() = if (isDark) Color(0xFFF2CB78) else Color(0xFF7A510B)
     val euvCyan: Color get() = if (isDark) Color(0xFF5FD3D8) else Color(0xFF0D5F67)
     val duneCream: Color get() = if (isDark) Color(0xFFFFF0C4) else Color(0xFFFFF0C4)
@@ -146,26 +146,26 @@ data class SilicaColors(
 
 val DarkSilicaColors = SilicaColors(
     isDark = true,
-    background = Color(0xFF07090D),
-    surface = Color(0xFF0C1018),
-    surfaceWell = Color(0xFF05070B),
+    background = Color(0xFF0D0B09),
+    surface = Color(0xFF14110E),
+    surfaceWell = Color(0xFF090807),
     textPrimary = Color(0xFFF5EFE4),
     textMuted = Color(0xFFB2A695),
-    borderHairline = Color(0xFF222A3A),
+    borderHairline = Color(0xFF2E2720),
     accentCopper = Color(0xFFE38B48),
     accentBright = Color(0xFFFFB770),
     roofVerified = Color(0xFF3DD08F),
     criticalRed = Color(0xFFF06458),
-    onAccent = Color(0xFF07090D),
+    onAccent = Color(0xFF0D0B09),
     textSecondary = Color(0xFFB2A695),
-    dieBackground = Color(0xFF05070B),
+    dieBackground = Color(0xFF090807),
     dieTextPrimary = Color(0xFFF5EFE4),
     dieTextSecondary = Color(0xFFB2A695),
     dieTextMuted = Color(0xFFB2A695),
-    diePanelTop = Color(0xFF131926),
-    diePanelBottom = Color(0xFF05070B),
-    dieDivider = Color(0xFF222A3A),
-    dieTrackFill = Color(0xFF3A465E),
+    diePanelTop = Color(0xFF1D1814),
+    diePanelBottom = Color(0xFF090807),
+    dieDivider = Color(0xFF2E2720),
+    dieTrackFill = Color(0xFF50463D),
     slcAmber = Color(0xFFF2CB78),
     slcBadgeText = Color(0xFFF2CB78),
 )

@@ -139,91 +139,66 @@ public struct SiliconRoofMetrics: Equatable, Sendable {
 }
 
 #if canImport(SwiftUI)
-/// Flagship Silica Reticle v6.0 silicon roof telemetry card with Chladni backdrop and 98-100% vernier.
+/// Flagship Silica Reticle v6.0 Sand-to-Silicon Photolithography Hero with drifting dunes,
+/// animated Manhattan PCB buses, Optical Telemetry Reticle HUD, Chladni wafer plate, and 98-100% vernier.
 public struct SiliconRoofGaugeView: View {
     public let metrics: SiliconRoofMetrics
     public let waveMode: ChladniMode
+    public let stageHeight: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var clockPhase: Double = ChladniFieldMath.staticPhase
 
-    public init(metrics: SiliconRoofMetrics, waveMode: ChladniMode) {
+    public init(metrics: SiliconRoofMetrics, waveMode: ChladniMode, stageHeight: CGFloat = 216) {
         self.metrics = metrics
         self.waveMode = waveMode
+        let safeHeight = stageHeight.isFinite ? stageHeight : 216
+        self.stageHeight = min(360, max(184, safeHeight))
     }
 
     public var body: some View {
         let theme = SilicaTheme(colorScheme: colorScheme)
+        let activePhase = reduceMotion ? ChladniFieldMath.staticPhase : clockPhase
 
         VStack(spacing: 0) {
             GeometryReader { geo in
-                HStack(spacing: 0) {
-                    VStack(spacing: 0) {
-                        ZStack {
-                            Canvas { ctx, size in
-                                let c = CGPoint(x: size.width/2, y: size.height/2)
-                                let r = min(size.width, size.height) * 0.39
-                                func arc(_ fraction: Double, _ color: Color) {
-                                    var path = Path()
-                                    path.addArc(center: c, radius: r, startAngle: .degrees(135),
-                                                endAngle: .degrees(135 + 270 * fraction), clockwise: false)
-                                    ctx.stroke(path, with: .color(color), lineWidth: r * 0.105)
-                                }
-                                arc(1, theme.dieTrackFill)
-                                if metrics.clampedFullFraction > 0 { arc(metrics.clampedFullFraction, theme.accentCopper) }
-                                for i in 0..<12 {
-                                    let angle = (135 + CGFloat(i) * 270 / 11) * CGFloat.pi / 180
-                                    func point(_ scale: CGFloat) -> CGPoint {
-                                        CGPoint(x: c.x + cos(angle)*r*scale, y: c.y + sin(angle)*r*scale)
-                                    }
-                                    var tick = Path()
-                                    tick.move(to: point(1.1))
-                                    tick.addLine(to: point(i % 3 == 0 ? 1.22 : 1.16))
-                                    ctx.stroke(tick, with: .color(theme.dieTextMuted), lineWidth: 1)
-                                }
-                            }
-                            VStack(spacing: 2) {
-                                Text(metrics.roofPercent.map { String(format: "%.1f%%", $0) } ?? "--%")
-                                    .font(SilicaTypography.telemetryValue).foregroundColor(theme.textPrimary)
-                                Text(metrics.bandwidthGBs.map { String(format: "%.1f GB/s", $0) } ?? "-- GB/s")
-                                    .font(SilicaTypography.microMono).foregroundColor(theme.roofVerified)
-                            }
-                            .lineLimit(1).minimumScaleFactor(0.6).frame(width: geo.size.width * 0.28)
-                        }
-                        .frame(height: 132)
-                        Text(metrics.memoryPathBadge).font(SilicaTypography.captionMono).foregroundColor(theme.euvCyan)
-                        Text(metrics.verdict.rawValue).font(SilicaTypography.microMono).foregroundColor(theme.textMuted)
-                        if let rate = metrics.tokensPerSecond {
-                            Text(String(format: "%.1f t/s", rate))
-                                .font(SilicaTypography.microMono).foregroundColor(theme.roofVerified)
-                        }
-                        Spacer(minLength: 0)
+                let wideHero = geo.size.width >= 520
+                let dialHeight = max(88, stageHeight - (wideHero ? 64 : 78))
+                let hPad: CGFloat = wideHero ? 16 : 10
+                let hudWidth = geo.size.width * (wideHero ? 0.44 : 0.46)
+                let plateWidth = min(stageHeight - 16, geo.size.width * (wideHero ? 0.42 : 0.44))
+                let busStart = hPad + hudWidth
+                let busEnd = max(busStart + 8, geo.size.width - hPad - plateWidth)
+                ZStack {
+                    photolithographyBackdrop(
+                        theme: theme,
+                        phase: activePhase,
+                        busStartX: busStart,
+                        busEndX: busEnd
+                    )
+
+                    HStack(spacing: wideHero ? 14 : 6) {
+                        reticleHUD(
+                            theme: theme,
+                            wideHero: wideHero,
+                            dialHeight: dialHeight,
+                            availableWidth: geo.size.width
+                        )
+                        .frame(width: hudWidth)
+
+                        Spacer(minLength: 4)
+
+                        ChladniWaveView(mode: waveMode)
+                            .frame(width: plateWidth)
                     }
-                    .frame(width: geo.size.width * 0.42)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(metrics.accessibilitySummary)
-                    Canvas { ctx, size in
-                        for i in 0..<6 {
-                            let tint = i % 2 == 0 ? theme.euvCyan : theme.accentCopper
-                            let y = size.height * CGFloat(i+1) / 7
-                            let d = min(5, size.width / 4)
-                            let end = y + (i % 2 == 0 ? -d : d)
-                            var path = Path()
-                            path.move(to: CGPoint(x: 0, y: y))
-                            path.addLine(to: CGPoint(x: (size.width-d)/2, y: y))
-                            path.addLine(to: CGPoint(x: (size.width+d)/2, y: end))
-                            path.addLine(to: CGPoint(x: size.width, y: end))
-                            ctx.stroke(path, with: .color(tint.opacity(0.55)), lineWidth: 1)
-                            for pad in [CGPoint(x: 0, y: y), CGPoint(x: size.width, y: end)] {
-                                ctx.fill(Path(ellipseIn: CGRect(x: pad.x-2, y: pad.y-2, width: 4, height: 4)), with: .color(tint))
-                            }
-                        }
-                    }
-                    .frame(width: geo.size.width * 0.16, height: 132).padding(.bottom, 48)
-                    ChladniWaveView(mode: waveMode)
-                        .frame(width: geo.size.width * 0.42)
+                    .padding(.horizontal, hPad)
+                    .padding(.vertical, 10)
                 }
             }
-            .frame(height: 180).padding(10)
+            .frame(height: stageHeight)
+            .clipped()
+
             Divider()
                 .overlay(theme.dieDivider)
 
@@ -234,90 +209,335 @@ public struct SiliconRoofGaugeView: View {
             }
         }
         .background(theme.dieBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(theme.borderHairline, lineWidth: 1)
         )
         .accessibilityElement(children: .contain)
+        .task(id: reduceMotion) {
+            guard !reduceMotion else {
+                clockPhase = ChladniFieldMath.staticPhase
+                return
+            }
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
+                clockPhase += 0.05
+            }
+        }
+    }
+
+    private func photolithographyBackdrop(
+        theme: SilicaTheme,
+        phase: Double,
+        busStartX: CGFloat,
+        busEndX: CGFloat
+    ) -> some View {
+        Canvas { ctx, size in
+            let w = max(1.0, size.width)
+            let h = max(1.0, size.height)
+
+            // Sky-to-erg vertical gradient (Obsidian Basalt Dark or Sunlit Travertine Erg Light).
+            ctx.fill(
+                Path(CGRect(origin: .zero, size: size)),
+                with: .linearGradient(
+                    Gradient(colors: [theme.diePanelTop, theme.dieBackground, theme.diePanelBottom]),
+                    startPoint: .zero,
+                    endPoint: CGPoint(x: 0, y: h)
+                )
+            )
+
+            // 3 sculpted desert dune ridges drifting whisper-slow across the hero bay.
+            let drift = phase * 0.14
+            func drawDune(baseFrac: Double, amp: Double, freq: Double, ph: Double, fill: Color, crest: Color) {
+                let baseY = h * baseFrac
+                var path = Path()
+                path.move(to: CGPoint(x: 0, y: h))
+                var x = 0.0
+                while x <= w {
+                    let u = x / w
+                    let r = sin(u * .pi * freq + ph + drift * 0.08)
+                    let mag = pow(abs(r), 0.78) * amp
+                    let y = baseY - (r >= 0 ? mag : -mag)
+                    path.addLine(to: CGPoint(x: x, y: y))
+                    x += 4.0
+                }
+                path.addLine(to: CGPoint(x: w, y: h))
+                path.closeSubpath()
+                ctx.fill(path, with: .color(fill))
+                ctx.stroke(path, with: .color(crest), lineWidth: 1.15)
+            }
+
+            if theme.isDark {
+                drawDune(baseFrac: 0.62, amp: h * 0.11, freq: 2.1, ph: 0.35, fill: theme.duneUmber.opacity(0.65), crest: theme.sandGold.opacity(0.32))
+                drawDune(baseFrac: 0.76, amp: h * 0.09, freq: 2.6, ph: 1.95, fill: theme.duneOchre.opacity(0.45), crest: theme.accentCopper.opacity(0.58))
+                drawDune(baseFrac: 0.89, amp: h * 0.06, freq: 3.0, ph: 3.70, fill: theme.accentCopper.opacity(0.32), crest: theme.duneCream.opacity(0.68))
+            } else {
+                drawDune(baseFrac: 0.62, amp: h * 0.11, freq: 2.1, ph: 0.35, fill: theme.sandGold.opacity(0.16), crest: theme.surface.opacity(0.85))
+                drawDune(baseFrac: 0.76, amp: h * 0.09, freq: 2.6, ph: 1.95, fill: theme.duneOchre.opacity(0.20), crest: theme.surface.opacity(0.90))
+                drawDune(baseFrac: 0.89, amp: h * 0.06, freq: 3.0, ph: 3.70, fill: theme.accentCopper.opacity(0.22), crest: theme.surface.opacity(0.95))
+            }
+
+            // 12 chamfered 45-degree Manhattan PCB interconnect buses flush-docked from HUD right edge to Chladni plate left edge.
+            let sx = max(4.0, min(w - 12.0, Double(busStartX)))
+            let ex = max(sx + 8.0, min(w - 4.0, Double(busEndX)))
+            let busMidSpan = max(8.0, ex - sx)
+            for i in 0..<12 {
+                let py = h * (0.12 + Double(i) * 0.068)
+                let isCyan = (i % 3 == 0)
+                let tint = isCyan ? theme.euvCyan : theme.accentCopper
+                let traceColor = tint.opacity(theme.isDark ? 0.34 : 0.36)
+                let pulseColor = isCyan ? theme.euvCyan : (theme.isDark ? theme.duneCream : theme.accentCopper)
+                let dyOff = (i % 2 == 0) ? -5.0 : 5.0
+                let elbow = sx + busMidSpan * 0.45
+
+                var trace = Path()
+                trace.move(to: CGPoint(x: sx, y: py))
+                trace.addLine(to: CGPoint(x: elbow, y: py))
+                trace.addLine(to: CGPoint(x: elbow + abs(dyOff), y: py + dyOff))
+                trace.addLine(to: CGPoint(x: ex, y: py + dyOff))
+                ctx.stroke(trace, with: .color(traceColor), lineWidth: 1.05)
+
+                // Micro-via pads docked at HUD and Chladni edges.
+                let padL = CGRect(x: sx - 1.8, y: py - 1.8, width: 3.6, height: 3.6)
+                let padR = CGRect(x: ex - 1.8, y: py + dyOff - 1.8, width: 3.6, height: 3.6)
+                ctx.fill(Path(ellipseIn: padL), with: .color(tint.opacity(0.65)))
+                ctx.fill(Path(ellipseIn: padR), with: .color(tint.opacity(0.65)))
+
+                // Calm gliding optical signal packet.
+                let u = ((phase * 0.22 + Double(i) * 0.17).truncatingRemainder(dividingBy: 1.0) + 1.0)
+                    .truncatingRemainder(dividingBy: 1.0)
+                let alpha = sin(u * .pi) * 0.85
+                let px = sx + (elbow - sx) * u
+                let pkt = CGRect(x: px - 4.0, y: py - 1.2, width: 8.0, height: 2.4)
+                ctx.fill(Path(pkt), with: .color(pulseColor.opacity(alpha)))
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func reticleHUD(theme: SilicaTheme, wideHero: Bool, dialHeight: CGFloat, availableWidth: CGFloat) -> some View {
+        ZStack(alignment: .topLeading) {
+            VStack(spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(metrics.backendLabel.uppercased() + (wideHero ? " / MEMORY ROOF" : " / ROOF"))
+                        .font(SilicaTypography.microMono.weight(.bold))
+                        .tracking(0.8)
+                        .foregroundColor(theme.euvCyan)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    Spacer(minLength: 4)
+                    Text(metrics.memoryPathBadge)
+                        .font(SilicaTypography.microMono.weight(.semibold))
+                        .foregroundColor(metrics.isSLCCacheAssisted ? theme.slcBadgeText : theme.roofVerified)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((metrics.isSLCCacheAssisted ? theme.slcAmber : theme.roofVerified).opacity(0.16))
+                        .clipShape(Capsule())
+                }
+
+                HStack(spacing: wideHero ? 12 : 6) {
+                    ZStack {
+                        Canvas { ctx, size in
+                            let c = CGPoint(x: size.width / 2, y: size.height / 2)
+                            let r = min(size.width, size.height) * 0.39
+                            var track = Path()
+                            track.addArc(center: c, radius: r, startAngle: .degrees(135),
+                                         endAngle: .degrees(405), clockwise: false)
+                            ctx.stroke(track, with: .color(theme.dieTrackFill), lineWidth: r * 0.115)
+                            for i in 0..<12 {
+                                let angle = (135 + CGFloat(i) * 270 / 11) * CGFloat.pi / 180
+                                func point(_ scale: CGFloat) -> CGPoint {
+                                    CGPoint(x: c.x + cos(angle) * r * scale, y: c.y + sin(angle) * r * scale)
+                                }
+                                var tick = Path()
+                                tick.move(to: point(1.1))
+                                tick.addLine(to: point(i % 3 == 0 ? 1.24 : 1.17))
+                                ctx.stroke(tick, with: .color(theme.dieTextMuted), lineWidth: 1)
+                            }
+                        }
+                        if metrics.clampedFullFraction > 0 {
+                            RoofArcShape(fraction: metrics.clampedFullFraction)
+                                .stroke(theme.accentCopper, style: StrokeStyle(lineWidth: max(4, dialHeight * 0.045), lineCap: .round))
+                                .animation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.82), value: metrics.clampedFullFraction)
+                        }
+                        VStack(spacing: 1) {
+                            Text(metrics.roofPercent.map { String(format: "%.1f%%", $0) } ?? "--%")
+                                .font(wideHero ? SilicaTypography.sectionHeader.monospacedDigit() : SilicaTypography.telemetryValue)
+                                .foregroundColor(theme.dieTextPrimary)
+                            Text(metrics.bandwidthGBs.map { String(format: "%.1f GB/s", $0) } ?? "-- GB/s")
+                                .font(SilicaTypography.microMono.weight(.semibold))
+                                .foregroundColor(theme.roofVerified)
+                        }
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.55)
+                        .frame(maxWidth: availableWidth * 0.24)
+                    }
+                    .frame(minHeight: 84, maxHeight: dialHeight)
+
+                    if wideHero {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(metrics.kernelName)
+                                .font(SilicaTypography.cardTitle.monospaced())
+                                .foregroundColor(theme.accentCopper)
+                                .lineLimit(1)
+                            Text(metrics.verdict.rawValue)
+                                .font(SilicaTypography.captionMono)
+                                .foregroundColor(theme.dieTextSecondary)
+                                .lineLimit(1)
+                            if let rate = metrics.tokensPerSecond {
+                                Text(String(format: "%.1f t/s", rate))
+                                    .font(SilicaTypography.captionMono.weight(.semibold))
+                                    .foregroundColor(theme.roofVerified)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(theme.roofOkSoft)
+                                    .clipShape(Capsule())
+                            }
+                            Text(metrics.thermalLevel.label)
+                                .font(SilicaTypography.microMono)
+                                .foregroundColor(metrics.thermalLevel == .nominal ? theme.dieTextMuted : theme.slcAmber)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+
+                if !wideHero {
+                    HStack(spacing: 6) {
+                        Text(metrics.verdict.rawValue)
+                            .font(SilicaTypography.microMono)
+                            .foregroundColor(theme.dieTextMuted)
+                            .lineLimit(1)
+                        if let rate = metrics.tokensPerSecond {
+                            Spacer(minLength: 2)
+                            Text(String(format: "%.1f t/s", rate))
+                                .font(SilicaTypography.microMono.weight(.semibold))
+                                .foregroundColor(theme.roofVerified)
+                        }
+                    }
+                }
+            }
+            .padding(wideHero ? 12 : 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(theme.surfaceWell.opacity(theme.isDark ? 0.86 : 0.92))
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(alignment: .top) {
+                // Thin-film SiO2 diffraction beam top edge.
+                LinearGradient(
+                    colors: [theme.accentCopper, theme.sandGold, theme.euvCyan],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(height: 2)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(theme.lineStrong.opacity(0.75), lineWidth: 1)
+            )
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(metrics.accessibilitySummary)
     }
 
     private func dualScaleFooter(percent: Double, theme: SilicaTheme) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // 0-100% full-range bar with 5% tick segments.
-            HStack(spacing: 10) {
+        let fullScaleView = VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
                 Text("Full scale")
                     .font(.system(.caption, design: .default).weight(.medium))
                     .foregroundColor(theme.dieTextPrimary)
                 Text("0\u{2013}100%")
                     .font(SilicaTypography.microMono)
                     .foregroundColor(theme.dieTextMuted)
-
-                GeometryReader { geo in
-                    let w = max(1, geo.size.width)
-                    let fillW = w * metrics.clampedFullFraction
-                    ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill(theme.dieTrackFill)
-                            .frame(height: 6)
-
-                        RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [
-                                        theme.accentCopper,
-                                        theme.accentBright
-                                    ],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            )
-                            .frame(width: fillW, height: 6)
-
-                        Canvas { ctx, size in
-                            for step in 1..<20 {
-                                let x = size.width * (Double(step) / 20.0)
-                                let tickRect = CGRect(x: x - 0.5, y: 0, width: 1.0, height: size.height)
-                                ctx.fill(Path(tickRect), with: .color(theme.onAccent))
-                            }
-                        }
-                        .frame(height: 6)
-                    }
-                }
-                .frame(height: 6)
+                Spacer(minLength: 0)
             }
 
-            Divider()
-                .overlay(theme.dieDivider)
+            GeometryReader { geo in
+                let w = max(1, geo.size.width)
+                let fillW = w * metrics.clampedFullFraction
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(theme.dieTrackFill)
+                        .frame(height: 6)
 
-            // 98-100% 50x magnified Vernier scale with 99.0% floor and 99.9% goal ticks.
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text("Vernier")
-                        .font(.system(.caption, design: .default).weight(.medium))
-                        .foregroundColor(theme.dieTextPrimary)
-                    Text("98\u{2013}100% \u{00B7} 50\u{00D7}")
-                        .font(SilicaTypography.microMono)
-                        .foregroundColor(theme.dieTextMuted)
-                    Spacer()
-                    Text(String(format: "%.1f%%", percent))
-                        .font(SilicaTypography.captionMono.weight(.semibold))
-                        .foregroundColor(theme.accentBright)
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [theme.duneOchre, theme.accentCopper, theme.sandGold],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: fillW, height: 6)
+                        .animation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.82), value: metrics.clampedFullFraction)
+
+                    Canvas { ctx, size in
+                        for step in 1..<20 {
+                            let x = size.width * (Double(step) / 20.0)
+                            let tickRect = CGRect(x: x - 0.5, y: 0, width: 1.0, height: size.height)
+                            ctx.fill(Path(tickRect), with: .color(theme.onAccent))
+                        }
+                    }
+                    .frame(height: 6)
                 }
+            }
+            .frame(height: 6)
 
-                VernierRulerCanvas(fraction: metrics.vernierFraction)
-                    .frame(height: 24)
+            HStack {
+                Text("0")
+                Spacer()
+                Text("50")
+                Spacer()
+                Text("100%")
+            }
+            .font(SilicaTypography.microMono)
+            .foregroundColor(theme.dieTextMuted)
+        }
 
-                HStack {
-                    Text("98")
-                    Spacer()
-                    Text("floor 99.0")
-                    Spacer()
-                    Text("goal 99.9")
-                        .foregroundColor(theme.accentBright)
-                }
-                .font(SilicaTypography.microMono)
-                .foregroundColor(theme.dieTextMuted)
+        let vernierView = VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Vernier")
+                    .font(.system(.caption, design: .default).weight(.medium))
+                    .foregroundColor(theme.dieTextPrimary)
+                Text("98\u{2013}100% \u{00B7} 50\u{00D7}")
+                    .font(SilicaTypography.microMono)
+                    .foregroundColor(theme.dieTextMuted)
+                Spacer()
+                Text(String(format: "%.1f%%", percent))
+                    .font(SilicaTypography.captionMono.weight(.semibold))
+                    .foregroundColor(theme.accentBright)
+            }
+
+            VernierRulerCanvas(fraction: metrics.vernierFraction)
+                .frame(height: 24)
+                .animation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.82), value: metrics.vernierFraction)
+
+            HStack {
+                Text("98")
+                Spacer()
+                Text("floor 99.0")
+                Spacer()
+                Text("goal 99.9")
+                    .foregroundColor(theme.accentBright)
+            }
+            .font(SilicaTypography.microMono)
+            .foregroundColor(theme.dieTextMuted)
+        }
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 18) {
+                fullScaleView
+                    .frame(minWidth: 180, maxWidth: 260)
+                Rectangle()
+                    .fill(theme.dieDivider)
+                    .frame(width: 1, height: 54)
+                vernierView
+                    .frame(minWidth: 280, maxWidth: .infinity)
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                fullScaleView
+                Divider().overlay(theme.dieDivider)
+                vernierView
             }
         }
         .padding(.horizontal, 16)
@@ -361,9 +581,37 @@ public struct SiliconRoofGaugeView: View {
     }
 }
 
-private struct VernierRulerCanvas: View {
-    let fraction: Double
+private struct RoofArcShape: Shape {
+    var fraction: Double
+
+    var animatableData: Double {
+        get { fraction }
+        set { fraction = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let c = CGPoint(x: rect.midX, y: rect.midY)
+        let r = min(rect.width, rect.height) * 0.39
+        var path = Path()
+        path.addArc(
+            center: c,
+            radius: r,
+            startAngle: .degrees(135),
+            endAngle: .degrees(135 + 270 * max(0.0, min(1.0, fraction))),
+            clockwise: false
+        )
+        return path
+    }
+}
+
+private struct VernierRulerCanvas: View, Animatable {
+    var fraction: Double
     @Environment(\.colorScheme) private var colorScheme
+
+    var animatableData: Double {
+        get { fraction }
+        set { fraction = newValue }
+    }
 
     var body: some View {
         let theme = SilicaTheme(colorScheme: colorScheme)

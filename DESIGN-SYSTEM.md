@@ -33,9 +33,9 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `reference` | orientation | **All 6 operator references fused:** Sand Dunes + Technological Runes + Macro Chip Photolithography + Height-Mapped Sand Cymatics + Monumental ASCII Art + Bayer 8×8 Pixel/Subpixel Art. | Directly honors every single reference named by Simon; visually impossible to mistake for any other AI tool. | Timid dark dashboard with a tiny wave thumbnail or generic fantasy runes. | confirmed |
 | `personality` | orientation | **Tactile Silicon Instrument** · **Empirical & Measured** · **Elemental Monumentality**. | SandRunes proves hardware roofs (`99.0-99.9%` LCB) with formal Z3/SPIR-V receipts; the UI must feel like an ASML wafer microscope set in the desert. | Plush consumer chat bubbles, faux-Linear flat gray boxes, or neon cyberpunk slop. | confirmed |
-| `aesthetic` | aesthetic | **Sand-to-Silicon Lithographic Cymatics** -- tactile-recessed obsidian wafer wells (`#050608`), sunlit barchan dune strata, thin-film `SiO2` diffraction edges (`#E38B48 -> #5FD3D8`), and carved reticle contact sheets. | Passes UI review Two-Era Rubric v2 (defeats both 2024 purple-gradient slop AND 2026 over-simplification flat-card slop). | Flat 1px `#0a0a0a` bento cards. | confirmed |
+| `aesthetic` | aesthetic | **Sand-to-Silicon Lithographic Cymatics** -- tactile-recessed obsidian basalt wafer wells (`#090807`), sunlit barchan dune strata, thin-film `SiO2` diffraction edges (`#E38B48 -> #5FD3D8`), and carved reticle contact sheets. | Passes UI review Two-Era Rubric v2 (defeats both 2024 purple-gradient slop AND 2026 over-simplification flat-card slop). | Flat 1px `#0a0a0a` bento cards. | confirmed |
 | `type` | aesthetic | **Zero-CDN Instrument Monospace Display + Geometric Humanist Body:** Display/Headings/Telemetry/Code/ASCII/Braille: `"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace` (`tabular-nums lining-nums`); Body prose: `"IBM Plex Sans", "Space Grotesk", "DejaVu Sans", sans-serif` (offline local fallback, never generic bare `system-ui` headline tell). | Passes TasteCheck `resources` (zero external font CDN) AND `templateSlop` (no generic `system-ui` display tell); rock-steady live `t/s` and `GB/s` tables. | External Google Fonts or bare `system-ui` display headings. | confirmed |
-| `color_mode` | aesthetic | **Full Dual-Theme Parity (ZERO Black Boxes in Light Mode):** `:root[data-theme="dark"]` **Obsidian EUV Wafer** (`#07090D`, glowing golden quartz on dark silicon) + `:root[data-theme="light"]` **Full Sunlit Desert Erg** (`#F3ECDF` / ceramic `#FAF3E4` Chladni plate with **dark iron-oxide magnetite & roasted-copper sand**, desert-paper TUI `#FAF5EA`, daylight Bayer 8×8 sandstone monolith, blueprint ceramic `32×32` sprites — **explicit ban on giant black squares in Light Mode**) + `prefers-color-scheme` + `@media (forced-colors: active)` + `prefers-contrast: more`. **30 Canonical Tokens + 6 Soft Alphas**. | Measured `>= 5.45:1` AA on every interactive/accent token and `>= 16:1` AAA on primary text & offset focus rings in BOTH themes (`516/516` verified). | Dark-only theme, black wells pasted inside light mode, or low-contrast (`1.39:1`) focus rings. | confirmed |
+| `color_mode` | aesthetic | **Full Dual-Theme Parity (ZERO Black Boxes in Light Mode, ZERO Cold Navy in Dark Mode):** `:root[data-theme="dark"]` **Obsidian Basalt Silica** (`#0D0B09`, OKLCH H=68 deg warm volcanic basalt matching Light Mode's desert mineral hue, glowing golden quartz on `#090807` obsidian silicon) + `:root[data-theme="light"]` **Full Sunlit Desert Erg** (`#F3ECDF` / ceramic `#FAF3E4` Chladni plate with **dark iron-oxide magnetite & roasted-copper sand**, desert-paper TUI `#FAF5EA`, daylight Bayer 8×8 sandstone monolith, blueprint ceramic `32×32` sprites — **explicit ban on giant black squares in Light Mode**) + `prefers-color-scheme` + `@media (forced-colors: active)` + `prefers-contrast: more`. **30 Canonical Tokens + 6 Soft Alphas**. | Measured `>= 4.51:1` AA on every interactive/accent token across all surfaces including `--well` (`>= 5.59:1` dark, `>= 5.15:1` light on `--bg`/`--surface`) and `>= 13.4:1` AAA on primary text & offset focus rings (`15.38-17.17:1` dark, `13.47-15.46:1` light) in BOTH themes. | Dark-only theme, cold blue-slate dark backgrounds, black wells pasted inside light mode, or low-contrast (`1.39:1`) focus rings. | confirmed |
 | `density_shape` | composition | **Zone-tiered tactile density** -- commanding full-bleed Hero Sand-Wafer Plate; hairline-ruled reticle contact sheets (`1px` internal mask streets instead of disconnected floating cards); dense calibrated tables & Code Mode well. **Concentric radii:** outer `10px`, inner wells `6px` (`r_inner = max(0, r_outer - pad)`), standalone controls `6px`, `>= 44×44px` Web/iOS & `>= 48×48dp` Android tap targets. | Eliminates TasteCheck `templateSlop` ("uniform 3-card grid") and `tapTargets` failures while preserving rich hardware bevels/recesses. | Generic 3-card grids or `999px` pill CTAs. | confirmed |
 | `structure_rhythm` | composition | **Photolithography Wafer-Die Reticle Grid (`4px/8px` scale):** Etched Reticle Topbar (Brand S-Rune + Live API + Theme toggle) -> Tab Rail (`Overview`, `Models`, `Fleet`, `Evolve`, `Code Mode`) -> Full-Bleed Dunes × EUV Wafer × Height-Mapped Chladni Hero -> Reticle Telemetry Strip -> Single-focus Workspace. Zero horizontal overflow at `320px` and `400%` zoom. | Clear hardware-first reading hierarchy on desktop (1440px), Steam Deck (1280×800), and mobile (390px/320px). | Multi-sidebar IDE bloat or centered marketing hero. | confirmed |
 | `signature` | distinctiveness | **Real 9,000-Grain Stochastic Chladni Sand-on-Wafer Plate fused with Barchan Dunes & EUV Traces** (Web `<canvas>` + Android `Canvas` + iOS `SwiftUI Canvas`) + **Column-Exact 2×4 Braille / 2×2 Quadrant / 1/8th-Block Subpixel Art** (TUI & Web micro-telemetry). **ZERO cosmetic mode buttons:** harmonic mode `(m,n)` is driven strictly by real live telemetry (`(2,3)` idle, `(3,5)` streaming decode, `(4,5)` thinking trace / roof floor `>=99%`, `(3,7)` `0x6f` peak / roof goal `>=99.9%`, live mic RMS during STT) — every UI button MUST perform a real operational action. | Unmistakable living signature across all 5 surfaces that visually encodes empirical roof attainment, live inference/thinking state, and local voice RMS without fake aesthetic controls. | Decorative disconnected SVG backgrounds or cosmetic `(3,5)/(4,5)/(3,7)` mode buttons. | confirmed |
@@ -51,21 +51,21 @@ The 30 tokens comprise 24 colors, three radii and three font stacks. Six translu
 ```css
 :root,
 :root[data-theme="dark"] {
-  --bg: #07090D;
-  --surface: #0A0C11;
-  --surface-hi: #121620;
-  --well: #050608;
-  --die-bg: #050608;
-  --die-ink: #F4EDE2;
-  --die-ink-muted: #B0A596;
-  --die-line: #232833;
-  --die-track: #3B4354;
-  --ink: #F4EDE2;
-  --ink-muted: #B0A596;
-  --line: #232833;
-  --line-hi: #3B4354;
+  --bg: #0D0B09;
+  --surface: #14110E;
+  --surface-hi: #1D1814;
+  --well: #090807;
+  --die-bg: #090807;
+  --die-ink: #F5EFE4;
+  --die-ink-muted: #B2A695;
+  --die-line: #2E2720;
+  --die-track: #50463D;
+  --ink: #F5EFE4;
+  --ink-muted: #B2A695;
+  --line: #2E2720;
+  --line-hi: #50463D;
   --copper: #E38B48;
-  --copper-hot: #FFB36B;
+  --copper-hot: #FFB770;
   --copper-soft: rgba(227, 139, 72, 0.16);
   --dune-gold: #F2CB78;
   --dune-cream: #FFF0C4;
@@ -75,10 +75,10 @@ The 30 tokens comprise 24 colors, three radii and three font stacks. Six translu
   --euv-cyan-soft: rgba(95, 211, 216, 0.14);
   --roof-ok: #3DD08F;
   --roof-ok-soft: rgba(61, 208, 143, 0.16);
-  --fault: #F26856;
-  --fault-soft: rgba(242, 104, 86, 0.16);
-  --on-copper: #07090D;
-  --focus-ring: #F4EDE2;
+  --fault: #F06458;
+  --fault-soft: rgba(240, 100, 88, 0.16);
+  --on-copper: #0D0B09;
+  --focus-ring: #F5EFE4;
   --surface-rim: rgba(242, 203, 120, 0.16);
   --shade: rgba(0, 0, 0, 0.4);
   --r-outer: 10px;

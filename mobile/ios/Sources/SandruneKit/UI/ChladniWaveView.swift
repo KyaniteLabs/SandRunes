@@ -72,7 +72,7 @@ public enum ChladniFieldMath {
 }
 
 #if canImport(SwiftUI)
-/// Interactive Chladni standing-wave Canvas with tap-to-pause motion and Reduce Motion support.
+/// Interactive laboratory optical Chladni wafer plate with reticle grid, acoustic vibration, and Reduce Motion support.
 public struct ChladniWaveView: View {
     private let liveMode: ChladniMode
     private let isInteractive: Bool
@@ -81,6 +81,7 @@ public struct ChladniWaveView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var frozenMode: ChladniMode?
     @State private var grains: [SandGrain] = []
+    @State private var tick: Int = 0
 
     public init(mode: ChladniMode, isInteractive: Bool = true) {
         self.liveMode = mode
@@ -95,25 +96,94 @@ public struct ChladniWaveView: View {
         let theme = SilicaTheme(colorScheme: colorScheme)
         let mode = frozenMode ?? liveMode
         let paused = frozenMode != nil
-        let quartz = theme.isDark ? theme.sandGold : theme.dieTextPrimary
-        let highlight = theme.isDark ? theme.duneCream : theme.euvCyan
+        let buzzColor = (theme.isDark ? theme.accentCopper : theme.duneOchre).opacity(0.45)
+        let quartz = (theme.isDark ? theme.sandGold : theme.accentCopper).opacity(0.88)
+        let ridgeCore = theme.isDark ? theme.duneCream : theme.dieTextPrimary
+        let glintColor = theme.isDark ? theme.euvCyan.opacity(0.85) : theme.euvCyan
+
         VStack(spacing: 0) {
             Canvas { context, size in
                 let side = min(size.width, size.height)
-                let rect = CGRect(x: (size.width-side)/2, y: (size.height-side)/2, width: side, height: side)
+                let rect = CGRect(x: (size.width - side) / 2, y: (size.height - side) / 2, width: side, height: side)
                 context.fill(Path(rect), with: .color(theme.dieBackground))
-                context.stroke(Path(rect), with: .color(theme.lineStrong), lineWidth: 1)
-                var sand = Path()
-                var glints = Path()
-                let r = side * 0.0045
-                for (i, grain) in grains.enumerated() {
-                    let x = rect.midX + CGFloat(grain.u)*side/2
-                    let y = rect.midY + CGFloat(grain.v)*side/2
-                    let dot = CGRect(x: x-r, y: y-r, width: 2*r, height: 2*r)
-                    if i % 4 == 0 { glints.addEllipse(in: dot) } else { sand.addEllipse(in: dot) }
+
+                // Etched wafer lithography reticle grid (minor + major pitch).
+                let minorStep = max(12.0, side / 12.0)
+                var minorGrid = Path()
+                var majorGrid = Path()
+                var stepIdx = 1
+                var pos = minorStep
+                while pos < side {
+                    let targetIsMajor = (stepIdx % 3 == 0)
+                    let gx = rect.minX + pos
+                    let gy = rect.minY + pos
+                    if targetIsMajor {
+                        majorGrid.move(to: CGPoint(x: gx, y: rect.minY))
+                        majorGrid.addLine(to: CGPoint(x: gx, y: rect.maxY))
+                        majorGrid.move(to: CGPoint(x: rect.minX, y: gy))
+                        majorGrid.addLine(to: CGPoint(x: rect.maxX, y: gy))
+                    } else {
+                        minorGrid.move(to: CGPoint(x: gx, y: rect.minY))
+                        minorGrid.addLine(to: CGPoint(x: gx, y: rect.maxY))
+                        minorGrid.move(to: CGPoint(x: rect.minX, y: gy))
+                        minorGrid.addLine(to: CGPoint(x: rect.maxX, y: gy))
+                    }
+                    pos += minorStep
+                    stepIdx += 1
                 }
-                context.fill(sand, with: .color(quartz))
-                context.fill(glints, with: .color(highlight))
+                context.stroke(minorGrid, with: .color(theme.dieDivider.opacity(0.45)), lineWidth: 0.6)
+                context.stroke(majorGrid, with: .color(theme.lineStrong.opacity(0.42)), lineWidth: 0.9)
+
+                // Outer wafer frame + L-bracket EUV cyan optical corner fiducials.
+                context.stroke(Path(rect), with: .color(theme.lineStrong), lineWidth: 1)
+                let fid = min(10.0, side * 0.08)
+                var fiducials = Path()
+                fiducials.move(to: CGPoint(x: rect.minX, y: rect.minY + fid))
+                fiducials.addLine(to: CGPoint(x: rect.minX, y: rect.minY))
+                fiducials.addLine(to: CGPoint(x: rect.minX + fid, y: rect.minY))
+                fiducials.move(to: CGPoint(x: rect.maxX - fid, y: rect.minY))
+                fiducials.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+                fiducials.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + fid))
+                fiducials.move(to: CGPoint(x: rect.minX, y: rect.maxY - fid))
+                fiducials.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+                fiducials.addLine(to: CGPoint(x: rect.minX + fid, y: rect.maxY))
+                fiducials.move(to: CGPoint(x: rect.maxX - fid, y: rect.maxY))
+                fiducials.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+                fiducials.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - fid))
+                context.stroke(fiducials, with: .color(theme.euvCyan), lineWidth: 1.4)
+
+                // 3-tier optical grain rendering: buzzing antinodes, settling slopes, luminous piled nodal ridges.
+                var buzzing = Path()
+                var settling = Path()
+                var ridges = Path()
+                var glints = Path()
+                let rBuzz = side * 0.0034
+                let rMid = side * 0.0046
+                let rCore = side * 0.0054
+                let phase = reduceMotion ? ChladniFieldMath.staticPhase : Double(tick) * 0.62
+                let halfSide = side * 0.48
+
+                for (i, grain) in grains.enumerated() {
+                    let e = grain.energy
+                    let vib = (!paused && !reduceMotion && e > 0.14)
+                        ? sin(phase + Double(i) * 0.37) * min(0.018, e * 0.012) * side
+                        : 0.0
+                    let x = rect.midX + CGFloat(grain.u) * halfSide
+                    let y = rect.midY + CGFloat(grain.v) * halfSide + CGFloat(vib)
+                    if e > 0.24 {
+                        buzzing.addEllipse(in: CGRect(x: x - rBuzz, y: y - rBuzz, width: 2 * rBuzz, height: 2 * rBuzz))
+                    } else if e > 0.08 {
+                        settling.addEllipse(in: CGRect(x: x - rMid, y: y - rMid, width: 2 * rMid, height: 2 * rMid))
+                    } else if i % 7 == 0 {
+                        glints.addEllipse(in: CGRect(x: x - rCore, y: y - rCore, width: 2 * rCore, height: 2 * rCore))
+                    } else {
+                        ridges.addEllipse(in: CGRect(x: x - rCore, y: y - rCore, width: 2 * rCore, height: 2 * rCore))
+                    }
+                }
+                context.fill(buzzing, with: .color(buzzColor))
+                context.fill(settling, with: .color(quartz))
+                context.fill(ridges, with: .color(ridgeCore))
+                context.fill(glints, with: .color(glintColor))
             }
             .contentShape(Rectangle())
             .onTapGesture {
@@ -124,17 +194,27 @@ public struct ChladniWaveView: View {
             .accessibilityLabel("Chladni plate")
             .accessibilityValue("Mode " + mode.label + ((reduceMotion || !isInteractive) ? ", static" : (paused ? ", paused" : ", running")))
             .accessibilityHint(isInteractive && !reduceMotion ? (paused ? "Resume motion" : "Pause motion") : "")
-            .task(id: mode) {
+            .task {
+                guard grains.isEmpty else { return }
                 var sample = (0..<5500).map { _ in SandGrain() }
-                for _ in 0..<12 { SandGrain.step(&sample, mode: mode) }
+                for _ in 0..<14 { SandGrain.step(&sample, mode: mode) }
                 grains = sample
+            }
+            .onChange(of: mode) { newMode in
+                // When static (Reduce Motion or non-interactive), settle the existing grains cleanly into the new eigenmode.
+                guard (reduceMotion || !isInteractive) && !grains.isEmpty else { return }
+                var next = grains
+                for _ in 0..<14 { SandGrain.step(&next, mode: newMode) }
+                grains = next
             }
             if isInteractive && !reduceMotion {
                 Button { togglePause() } label: {
-                    Text((paused ? "Resume " : "Pause ") + mode.label).frame(minWidth: 44, minHeight: 48)
+                    Text((paused ? "Resume " : "Pause ") + mode.label)
+                        .foregroundColor(theme.euvCyan)
+                        .frame(minWidth: 44, minHeight: 48)
                 }
             } else {
-                Text(mode.label).foregroundColor(theme.euvCyan).frame(height: 48)
+                Text(mode.label).foregroundColor(theme.euvCyan).frame(minHeight: 48)
             }
         }
         .font(SilicaTypography.microMono)
@@ -146,6 +226,7 @@ public struct ChladniWaveView: View {
                 var next = grains
                 SandGrain.step(&next, mode: mode)
                 grains = next
+                tick &+= 1
             }
         }
     }
@@ -154,6 +235,7 @@ public struct ChladniWaveView: View {
 private struct SandGrain {
     var u = Double.random(in: -1...1)
     var v = Double.random(in: -1...1)
+    var energy = 0.5
 
     static func step(_ grains: inout [SandGrain], mode: ChladniMode) {
         let m = Double.pi * Double(mode.m)
@@ -171,6 +253,7 @@ private struct SandGrain {
             let kick = 0.044 * abs(z) + 0.002
             grains[i].u = reflect(u + gu*drift + Double.random(in: -1...1)*kick)
             grains[i].v = reflect(v + gv*drift + Double.random(in: -1...1)*kick)
+            grains[i].energy = abs(z)
         }
     }
 }
