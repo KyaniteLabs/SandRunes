@@ -1665,7 +1665,17 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
         return false;
     }
     const bool fp4       = !ids && mmq_few_use_fp4(src0->type, prec_requested, cc);
-    const int  min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr, fp4);
+    int min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr, fp4);
+    // Keep unsupported paths disabled and leave the expert thresholds alone.
+    if (cc == GGML_CUDA_CC_ORIN && !ids && min_ncols > 0 && ncols >= 2 && ncols < min_ncols &&
+            src0->ne[0] >= 4096 && src0->ne[1] >= 2048 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].nsm == 8) {
+        switch (src0->type) {
+            case GGML_TYPE_Q4_K:   min_ncols = 2; break;
+            case GGML_TYPE_IQ4_XS: min_ncols = 3; break;
+            default: break;
+        }
+    }
     if (min_ncols == 0 || ncols < min_ncols || ncols > MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS) {
         return false;
     }

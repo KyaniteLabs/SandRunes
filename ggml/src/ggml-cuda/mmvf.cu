@@ -6,7 +6,19 @@
 #include "convert.cuh"
 
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
-#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_ORIN
+    // Orin has no native E4M3 conversion. Align both mantissas with FP16,
+    // then correct the exponent bias by 2^8, including subnormals and signed zero.
+    const uint32_t q = reinterpret_cast<const uint16_t *>(x)[col2];
+    const uint32_t lanes = __byte_perm(q, 0, 0x1404);
+    const uint32_t mag = lanes & 0x7f007f00u;
+    // Only magnitude 0x7f carries into the sign bit. Expand it to an FP16 NaN.
+    const uint32_t nan_mask = (mag + 0x01000100u) & 0x80008000u;
+    const uint32_t bits = (lanes & 0x80008000u) | (mag >> 1) | (nan_mask - (nan_mask >> 15));
+    half2 h;
+    memcpy(&h, &bits, sizeof(h));
+    return __half22float2(__hmul2(h, __float2half2_rn(256.0f)));
+#elif defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return ggml_cuda_cast<float2>(reinterpret_cast<const __nv_fp8x2_e4m3 *>(x)[col2]);
 #else
     return make_float2(ggml_cuda_cast<float>(x[2*col2]), ggml_cuda_cast<float>(x[2*col2 + 1]));

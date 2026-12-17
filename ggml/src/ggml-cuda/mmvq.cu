@@ -639,6 +639,9 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         return generic;
     }
     if (table_id == MMVQ_PARAMETERS_ORIN) {
+        if (type == GGML_TYPE_MXFP4 && ncols_dst == 2 && small_k) {
+            return 2;
+        }
         return calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC);
     }
     return 1;
@@ -682,6 +685,9 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
         }
     }
     if (table_id == MMVQ_PARAMETERS_ORIN) {
+        if (type == GGML_TYPE_MXFP4 && ncols_dst == 2 && small_k) {
+            return 4;
+        }
         switch (ncols_dst) {
             case 1:
                 if (small_k) {
@@ -1241,6 +1247,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const int     blocks_per_row_x      = ncols_x / qk;
     const int     blocks_per_iter_1warp = vdr * warp_size / qi;
 
+    // Reuse the multi-row variant to hide MXFP4 byte-load latency. Only
+    // launch complete groups of four rows, since all rows load weights.
+    const bool orin_mxfp4 = type == GGML_TYPE_MXFP4 && cc == GGML_CUDA_CC_ORIN && table_id == MMVQ_PARAMETERS_ORIN &&
+        !has_ids && nchannels_dst == 1 && nsamples_dst == 1 && ncols_x >= 4096 && nrows_x >= 2048 &&
+        nrows_x % 4 == 0 && ggml_cuda_info().devices[device].nsm == 8;
+
     const auto should_use_small_k = [&](int c_ncols_dst) {
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
@@ -1315,6 +1327,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
             // static, else MSVC lambda capture breaks the constexpr uses below
             static constexpr int c_ncols_dst = 1;
 
+            // With one token the column stride is used only as a row bound.
+            // For indexed output it spans all experts, so a partial block
+            // could otherwise overwrite the start of the next expert.
+            const int row_limit = has_ids && cc == GGML_CUDA_CC_ORIN && ggml_cuda_info().devices[device].nsm == 8
+                ? nrows_x : stride_col_dst;
+
             // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
             const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
                 constexpr bool c_small_k = decltype(small_k_tag)::value;
@@ -1328,13 +1346,13 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
                                                                               nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
                 mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters>(
-                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, row_limit,
                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
                     stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
                     stream);
             };
 
-            if (should_use_small_k(c_ncols_dst)) {
+            if (orin_mxfp4 || should_use_small_k(c_ncols_dst)) {
                 launch(std::true_type{},  std::false_type{});
             } else if (should_halve_iters()) {
                 launch(std::false_type{}, std::true_type{});
@@ -1344,6 +1362,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
         } break;
         case 2: {
             constexpr int c_ncols_dst = 2;
+            if constexpr (type == GGML_TYPE_MXFP4) {
+                if (orin_mxfp4) {
+                    const auto dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, true);
+                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, true>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd,
+                        stride_row_x, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y,
+                        stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                        dims.first, dims.second, 0, ids_stride, stream);
+                    break;
+                }
+            }
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,

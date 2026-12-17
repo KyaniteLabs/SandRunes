@@ -1767,7 +1767,15 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fu
             x_qs[i*sram_stride + kqs + 4 * sub + 1] = q1.x;
             x_qs[i*sram_stride + kqs + 4 * sub + 2] = q0.y;
             x_qs[i*sram_stride + kqs + 4 * sub + 3] = q1.y;
+#if defined(FP8_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_ORIN
+            // Align E4M3 with FP16. The bias correction is 256, halved for the doubled E2M1 table.
+            const uint32_t sc = bxi->d[sub];
+            const uint32_t mag = sc & 0x7f;
+            const uint16_t h = (mag << 7) | ((sc & 0x80) << 8);
+            x_df[i*sram_stride + ksc + sub] = mag == 0x7f ? 0.0f : __half2float(__ushort_as_half(h))*128.0f;
+#else
             x_df[i*sram_stride + ksc + sub] = ggml_cuda_ue4m3_to_fp32(bxi->d[sub]);
+#endif
 #else
             x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 0] = q0.x;
             x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 1] = q1.x;

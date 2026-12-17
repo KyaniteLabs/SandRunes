@@ -2270,7 +2270,22 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
-    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    // On the 8-SM Orin, the cost of repeating the weight decode per column
+    // overtakes a single MMQ tile earlier for large dense matrices.
+    bool use_mmvq = !use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
+    if (cc == GGML_CUDA_CC_ORIN && use_mmvq && ne11 > 1 && ne00 >= 4096 && ne01 >= 2048 &&
+            ne00 % 256 == 0 && ne01 % 128 == 0 && ne12 == 1 && ne13 == 1 &&
+            ggml_cuda_info().devices[ctx.device].nsm == 8 && ggml_cuda_should_use_mmq(src0->type, cc, ne11, 0)) {
+        switch (src0->type) {
+            case GGML_TYPE_Q5_1:  use_mmvq = ne11 < 4; break;
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+            case GGML_TYPE_MXFP4: use_mmvq = ne11 < 5; break;
+            case GGML_TYPE_Q5_0:  use_mmvq = ne11 < 6; break;
+            default: break;
+        }
+    }
+    if (use_mmvq) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;
