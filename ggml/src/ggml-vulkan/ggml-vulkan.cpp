@@ -7713,6 +7713,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                            (lanes_per_column == 4u || lanes_per_column == 8u || lanes_per_column == 32u)) {
                     // MoltenVK Apple M4 GDN prefill: share Q/K/G/beta in TG-SRAM across T_CHUNK=8 tokens (8.1 KiB shmem).
                     base_prefill_sg = (lanes_per_column == 4u) ? 4u : 8u;
+                } else if (device->vendor_id == VK_VENDOR_ID_AMD &&
+                           device->architecture == vk_device_architecture::AMD_RDNA2 &&
+                           !ggml_vk_agx_tuning_disabled() &&
+                           (gdn_subgroup_size == 32u || gdn_subgroup_size == 64u)) {
+                    // Steam Deck RDNA2 (RADV): share Q/K/G/beta in LDS across T_CHUNK=8 tokens (8.1-12.0 KiB shmem).
+                    // Hardware ABBA: Qwen3.5-4B +3.46%/+3.41%, Qwen4-35B-A3B +3.25%/+3.42%, Qwen3.5-9B +1.24%/+2.58%,
+                    // with zero decode regression via the dedicated single-subgroup decode pipeline.
+                    base_prefill_sg = 8u;
                 }
             }
             const uint32_t gdn_max_invoc = std::min(device->properties.limits.maxComputeWorkGroupInvocations,
