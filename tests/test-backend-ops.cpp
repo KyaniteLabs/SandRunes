@@ -15940,6 +15940,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128, 128, 4096, {1, 1}, {2, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 256, 4096, {1, 1}, {1, 1}));
 
+    // Full 64-column K-quant tiles, batched weight reuse, and the 32-column fallback.
+    for (ggml_type type : {GGML_TYPE_Q3_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 128, 128, 512, {2, 1}, {2, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32,  64, 128, 512, {1, 1}, {1, 1}));
+        for (int n : {64, 96, 128, 256, 512, 1024}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 128, n, 512, {1, 1}, {1, 1}));
+        }
+    }
+
     for (ggml_type type_a : all_types) {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1, 64, 256, {1,  1}, {1, 1}));
     }

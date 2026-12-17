@@ -1015,7 +1015,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     const bool use_tensor = has_tensor && !prec_f32;
 
-    const char * infix = use_tensor ? "_tensor" : "";
+    // On Apple9 reuse each dequantized Q3_K/Q6_K tile across 64 columns.
+    // Only full tiles qualify: the wide kernel loads both halves without masking.
+    const bool wide = props_dev->gpu_family == 9 && !use_tensor && !prec_f32 && !prec_bf16 &&
+        tsrc1 == GGML_TYPE_F32 && !bc_inp && !bc_out &&
+        op->ne[1] >= 128 && op->ne[1] % 64 == 0 && op->ne[0] % 64 == 0 &&
+        (tsrc0 == GGML_TYPE_Q3_K || tsrc0 == GGML_TYPE_Q6_K);
+    const char * infix = use_tensor ? "_tensor" : (wide ? "_wide" : "");
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
     snprintf(base, 256, "kernel_mul_mm%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
@@ -1045,9 +1051,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         res.smem = smem_a;
     } else {
         res.nr0 = 64;
-        res.nr1 = 32;
+        res.nr1 = wide ? 64 : 32;
 
-        res.smem = prec_f32 ? 12288 : (bc_out ? 8192 : (4096 + 2048));
+        res.smem = prec_f32 ? 12288 : ((bc_out || wide) ? 8192 : (4096 + 2048));
     }
 
     res.nsg = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
