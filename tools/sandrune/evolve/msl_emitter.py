@@ -67,19 +67,66 @@ kernel void candidate(device const {scalar} *a [[buffer(0)]],
         Acc sum=Acc(0);
 """
     if vec:
-        code += f"""        #pragma clang loop unroll_count({unroll})
-        for(uint j=lane;j<k;j+=32)
-            sum=fma(Acc(a[row*k+j]),Acc(b[col*k+j]),sum);
+        vec4 = "half4" if g.quant_type == "f16" else "float4"
+        acc4 = "half4" if g.f16acc else "float4"
+        # Exact 128-bit coalesced loads per lane: 2x half4 (16 B) for f16, 1x float4 (16 B) for f32.
+        # Contract: host binds buffer(0)/buffer(1) at >=16-byte aligned offsets (metal_runner aligns slots to 256 B).
+        if g.quant_type == "f16":
+            code += f"""        if ((k & 7u) == 0u) {{
+            uint k8 = k >> 3u;
+            device const {vec4} *a4 = (device const {vec4} *)(a + ulong(row)*ulong(k));
+            device const {vec4} *b4 = (device const {vec4} *)(b + ulong(col)*ulong(k));
+            {acc4} acc0 = {acc4}(0), acc1 = {acc4}(0);
+            #pragma clang loop unroll_count({unroll})
+            for(uint j=lane;j<k8;j+=32u) {{
+                uint idx = j << 1u;
+                acc0 = fma({acc4}(a4[idx]),      {acc4}(b4[idx]),      acc0);
+                acc1 = fma({acc4}(a4[idx + 1u]), {acc4}(b4[idx + 1u]), acc1);
+            }}
+            {acc4} accv = acc0 + acc1;
+            sum = (accv.x + accv.y) + (accv.z + accv.w);
+        }} else if ((k & 3u) == 0u) {{
+            uint k4 = k >> 2u;
+            device const {vec4} *a4 = (device const {vec4} *)(a + ulong(row)*ulong(k));
+            device const {vec4} *b4 = (device const {vec4} *)(b + ulong(col)*ulong(k));
+            {acc4} accv = {acc4}(0);
+            #pragma clang loop unroll_count({unroll})
+            for(uint j=lane;j<k4;j+=32u)
+                accv = fma({acc4}(a4[j]), {acc4}(b4[j]), accv);
+            sum = (accv.x + accv.y) + (accv.z + accv.w);
+        }} else {{
+            #pragma clang loop unroll_count({unroll})
+            for(uint j=lane;j<k;j+=32u)
+                sum=fma(Acc(a[ulong(row)*ulong(k)+j]),Acc(b[ulong(col)*ulong(k)+j]),sum);
+        }}
         sum=simd_sum(sum);
-        if(lane==0) out[col*m+row]=float(sum);
+        if(lane==0u) out[ulong(col)*ulong(m)+row]=float(sum);
+"""
+        else:
+            code += f"""        if ((k & 3u) == 0u) {{
+            uint k4 = k >> 2u;
+            device const {vec4} *a4 = (device const {vec4} *)(a + ulong(row)*ulong(k));
+            device const {vec4} *b4 = (device const {vec4} *)(b + ulong(col)*ulong(k));
+            {acc4} accv = {acc4}(0);
+            #pragma clang loop unroll_count({unroll})
+            for(uint j=lane;j<k4;j+=32u)
+                accv = fma({acc4}(a4[j]), {acc4}(b4[j]), accv);
+            sum = (accv.x + accv.y) + (accv.z + accv.w);
+        }} else {{
+            #pragma clang loop unroll_count({unroll})
+            for(uint j=lane;j<k;j+=32u)
+                sum=fma(Acc(a[ulong(row)*ulong(k)+j]),Acc(b[ulong(col)*ulong(k)+j]),sum);
+        }}
+        sum=simd_sum(sum);
+        if(lane==0u) out[ulong(col)*ulong(m)+row]=float(sum);
 """
     else:
         code += f"""        for(uint start=0;start<k;start+=BK) {{
             #pragma clang loop unroll_count({unroll})
             for(uint j=start;j<min(start+BK,k);++j)
-                sum=fma(Acc(a[row*k+j]),Acc(b[col*k+j]),sum);
+                sum=fma(Acc(a[ulong(row)*ulong(k)+j]),Acc(b[ulong(col)*ulong(k)+j]),sum);
         }}
-        out[col*m+row]=float(sum);
+        out[ulong(col)*ulong(m)+row]=float(sum);
 """
     code += "    }\n}\n"
     code.encode("ascii")
