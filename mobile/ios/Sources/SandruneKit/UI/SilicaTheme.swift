@@ -230,6 +230,184 @@ public enum SilicaTypography {
     public static let microMono = Font.system(.caption2, design: .monospaced).monospacedDigit()
 }
 
+/// Photolithographic ASCII topographic & wafer coordinate field backdrop (iOS 16+, live 15fps when motion enabled).
+public struct SilicaAsciiBackground: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public init() {}
+
+    public var body: some View {
+        let theme = SilicaTheme(colorScheme: colorScheme)
+        ZStack {
+            theme.background
+            TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: reduceMotion)) { timeline in
+                let phase = reduceMotion ? 0.0 : timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3600.0)
+                Canvas { ctx, size in
+                    drawAsciiField(ctx: ctx, size: size, theme: theme, phase: phase)
+                }
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func drawAsciiField(ctx: GraphicsContext, size: CGSize, theme: SilicaTheme, phase: Double) {
+        let cw: CGFloat = 18
+        let ch: CGFloat = 24
+        let cols = max(1, Int(ceil(size.width / cw)))
+        let rows = max(1, Int(ceil(size.height / ch)))
+        let ph = phase * 0.85
+        let scanPos = reduceMotion ? 18.0 : (phase * 7.5).truncatingRemainder(dividingBy: 48.0)
+        let cDot = theme.textMuted.opacity(theme.isDark ? 0.14 : 0.15)
+        let cMid = theme.accentCopper.opacity(theme.isDark ? 0.21 : 0.20)
+        let cCrest = theme.sandGold.opacity(theme.isDark ? 0.30 : 0.28)
+        let cEuv = theme.euvCyan.opacity(theme.isDark ? 0.24 : 0.23)
+        let cEuvHot = theme.euvCyan.opacity(theme.isDark ? 0.50 : 0.46)
+
+        for r in 0..<rows {
+            let v = (Double(r) / Double(max(1, rows))) * 2.0 - 1.0
+            let cy = CGFloat(r) * ch + ch * 0.5
+            let rowPulse = !reduceMotion && (r % 10 == 4)
+            let pktCol = rowPulse ? Int((phase * 12.0 + Double(r * 7)).truncatingRemainder(dividingBy: Double(max(1, cols)))) : -1
+            for c in 0..<cols {
+                let cx = CGFloat(c) * cw + cw * 0.5
+                let diag = (Double(c) * 0.62 + Double(r) * 0.94).truncatingRemainder(dividingBy: 48.0)
+                let rawDist = abs(diag - scanPos)
+                let inScan = min(rawDist, 48.0 - rawDist) < 2.2
+                if c % 8 == 0 && r % 6 == 0 {
+                    var plus = Path()
+                    plus.move(to: CGPoint(x: cx - 3.2, y: cy))
+                    plus.addLine(to: CGPoint(x: cx + 3.2, y: cy))
+                    plus.move(to: CGPoint(x: cx, y: cy - 3.2))
+                    plus.addLine(to: CGPoint(x: cx, y: cy + 3.2))
+                    ctx.stroke(plus, with: .color(inScan ? cEuvHot : cEuv), lineWidth: inScan ? 1.4 : 1.0)
+                    continue
+                }
+                if rowPulse && abs(c - pktCol) <= 1 {
+                    var pulse = Path()
+                    pulse.move(to: CGPoint(x: cx - 3.0, y: cy))
+                    pulse.addLine(to: CGPoint(x: cx + 3.0, y: cy))
+                    ctx.stroke(pulse, with: .color(c == pktCol ? cEuvHot : cCrest), lineWidth: 1.4)
+                    continue
+                }
+                let u = (Double(c) / Double(max(1, cols))) * 2.0 - 1.0
+                let dune = sin(u * 3.5 - ph + cos(v * 2.2 + ph * 0.45) * 0.72) * cos(v * 2.5 - ph * 0.35)
+                let wave = (cos(2.0 * .pi * (u * 0.68 + ph * 0.04)) * cos(3.0 * .pi * (v * 0.68 - ph * 0.03))
+                    - cos(3.0 * .pi * (u * 0.68 + ph * 0.04)) * cos(2.0 * .pi * (v * 0.68 - ph * 0.03))) * 0.34
+                let mag = abs(dune * 0.64 + wave) + (inScan ? 0.22 : 0.0)
+                if mag < 0.34 { continue }
+                if mag >= 0.76 {
+                    var star = Path()
+                    star.move(to: CGPoint(x: cx - 2.6, y: cy - 1.5))
+                    star.addLine(to: CGPoint(x: cx + 2.6, y: cy - 1.5))
+                    star.move(to: CGPoint(x: cx - 2.6, y: cy + 1.5))
+                    star.addLine(to: CGPoint(x: cx + 2.6, y: cy + 1.5))
+                    ctx.stroke(star, with: .color(inScan ? cEuvHot : cCrest), lineWidth: 1.15)
+                } else if mag >= 0.56 {
+                    var dash = Path()
+                    dash.move(to: CGPoint(x: cx - 2.4, y: cy))
+                    dash.addLine(to: CGPoint(x: cx + 2.4, y: cy))
+                    ctx.stroke(dash, with: .color(inScan ? cEuvHot : cMid), lineWidth: 1.0)
+                } else {
+                    let dot = CGRect(x: cx - 0.9, y: cy - 0.9, width: 1.8, height: 1.8)
+                    ctx.fill(Path(dot), with: .color(inScan ? cEuv : cDot))
+                }
+            }
+        }
+    }
+}
+
+/// Crisp ASCII top header rail (`+-- [ TITLE ] ----- [ TAG ] --+`) that never wraps or clips.
+public struct SilicaAsciiHeaderRail: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let title: String
+    public let rightTag: String?
+
+    public init(title: String, rightTag: String? = nil) {
+        self.title = title
+        self.rightTag = rightTag
+    }
+
+    public var body: some View {
+        let theme = SilicaTheme(colorScheme: colorScheme)
+        HStack(spacing: 4) {
+            Text("+--")
+                .font(SilicaTypography.microMono.weight(.bold))
+                .foregroundColor(theme.accentCopper)
+            Text("[ \(title.uppercased()) ]")
+                .font(SilicaTypography.microMono.weight(.semibold))
+                .tracking(0.6)
+                .foregroundColor(theme.accentCopper)
+                .lineLimit(1)
+            SilicaAsciiDashRule(color: theme.lineStrong)
+                .frame(height: 1)
+                .frame(maxWidth: .infinity)
+            if let tag = rightTag, !tag.isEmpty {
+                Text("[ \(tag.uppercased()) ]")
+                    .font(SilicaTypography.microMono.weight(.semibold))
+                    .tracking(0.5)
+                    .foregroundColor(theme.euvCyan)
+                    .lineLimit(1)
+                Text("--")
+                    .font(SilicaTypography.microMono.weight(.bold))
+                    .foregroundColor(theme.textMuted)
+            }
+            Text("+")
+                .font(SilicaTypography.microMono.weight(.bold))
+                .foregroundColor(theme.accentCopper)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct SilicaAsciiDashRule: View {
+    let color: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            var p = Path()
+            p.move(to: CGPoint(x: 0, y: size.height * 0.5))
+            p.addLine(to: CGPoint(x: size.width, y: size.height * 0.5))
+            ctx.stroke(
+                p,
+                with: .color(color),
+                style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+            )
+        }
+    }
+}
+
+private struct SilicaAsciiCornerOverlay: View {
+    let borderColor: Color
+    let cornerColor: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let rect = CGRect(x: 0.5, y: 0.5, width: max(0, size.width - 1), height: max(0, size.height - 1))
+            ctx.stroke(Path(rect), with: .color(borderColor), lineWidth: 1)
+            let arm: CGFloat = 4.0
+            let corners: [CGPoint] = [
+                CGPoint(x: 0.5, y: 0.5),
+                CGPoint(x: size.width - 0.5, y: 0.5),
+                CGPoint(x: 0.5, y: size.height - 0.5),
+                CGPoint(x: size.width - 0.5, y: size.height - 0.5)
+            ]
+            var marks = Path()
+            for pt in corners {
+                marks.move(to: CGPoint(x: pt.x - arm, y: pt.y))
+                marks.addLine(to: CGPoint(x: pt.x + arm, y: pt.y))
+                marks.move(to: CGPoint(x: pt.x, y: pt.y - arm))
+                marks.addLine(to: CGPoint(x: pt.x, y: pt.y + arm))
+            }
+            ctx.stroke(marks, with: .color(cornerColor), lineWidth: 1.4)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 private struct SilicaCardModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     let cornerRadius: CGFloat
@@ -238,10 +416,11 @@ private struct SilicaCardModifier: ViewModifier {
         let theme = SilicaTheme(colorScheme: colorScheme)
         content
             .background(theme.surface)
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(theme.borderHairline, lineWidth: 1)
+                SilicaAsciiCornerOverlay(
+                    borderColor: theme.lineStrong.opacity(0.78),
+                    cornerColor: theme.accentCopper
+                )
             )
     }
 }
@@ -254,8 +433,10 @@ private struct SilicaHairlineBorderModifier: ViewModifier {
         let theme = SilicaTheme(colorScheme: colorScheme)
         content
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(theme.borderHairline, lineWidth: 1)
+                SilicaAsciiCornerOverlay(
+                    borderColor: theme.borderHairline,
+                    cornerColor: theme.lineStrong
+                )
             )
     }
 }
@@ -268,10 +449,11 @@ private struct SilicaInstrumentWellModifier: ViewModifier {
         let theme = SilicaTheme(colorScheme: colorScheme)
         content
             .background(theme.surfaceWell)
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(theme.borderHairline, lineWidth: 1)
+                SilicaAsciiCornerOverlay(
+                    borderColor: theme.lineStrong.opacity(0.75),
+                    cornerColor: theme.euvCyan
+                )
             )
     }
 }

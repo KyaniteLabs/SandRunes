@@ -408,11 +408,12 @@ fun SandruneMobileApp(
         }
 
         BoxWithConstraints(modifier = modifier.fillMaxSize().background(colors.background)) {
+            SilicaAsciiBackground(modifier = Modifier.fillMaxSize())
             val viewport = SilicaViewport(widthDp = maxWidth.value, heightDp = maxHeight.value)
 
             Scaffold(
                 modifier = Modifier.fillMaxSize(),
-                containerColor = colors.background,
+                containerColor = Color.Transparent,
                 contentWindowInsets = WindowInsets.safeDrawing,
                 topBar = {
                     if (!viewport.useNavRail) {
@@ -952,9 +953,11 @@ private fun ChatScreen(
                         modifier = Modifier
                             .then(if (isWide) Modifier.widthIn(max = 740.dp) else Modifier)
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(colors.surface)
-                            .border(1.dp, colors.borderHairline, RoundedCornerShape(14.dp))
+                            .silicaAsciiFrame(
+                                borderColor = colors.lineStrong.copy(alpha = 0.78f),
+                                cornerColor = colors.accentCopper,
+                                backgroundColor = colors.surface
+                            )
                             .padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -1157,23 +1160,30 @@ private fun ChatScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.surface)
-                        .border(1.dp, colors.borderHairline, RoundedCornerShape(12.dp))
-                        .padding(14.dp)
+                        .silicaAsciiFrame(
+                            borderColor = colors.lineStrong.copy(alpha = 0.78f),
+                            cornerColor = colors.accentCopper,
+                            backgroundColor = colors.surface
+                        )
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    SilicaAsciiHeaderRail(title = "Memory Rail", rightTag = "UMA")
                     MemoryRail(state)
                 }
                 RoofReceipt(state.roofMetrics)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.surface)
-                        .border(1.dp, colors.borderHairline, RoundedCornerShape(12.dp))
+                        .silicaAsciiFrame(
+                            borderColor = colors.lineStrong.copy(alpha = 0.78f),
+                            cornerColor = colors.accentCopper,
+                            backgroundColor = colors.surface
+                        )
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    SilicaAsciiHeaderRail(title = "Active Model", rightTag = "GGUF")
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1446,13 +1456,20 @@ private fun SiliconTelemetryScreen(
             .padding(horizontal = if (useTwoPane) 16.dp else 10.dp, vertical = if (useTwoPane) 16.dp else 12.dp),
         verticalArrangement = Arrangement.spacedBy(if (useTwoPane) 16.dp else 14.dp)
     ) {
-        val heroShape = RoundedCornerShape(12.dp)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(heroShape)
-                .border(1.dp, colors.borderHairline, heroShape)
+                .silicaAsciiFrame(
+                    borderColor = colors.lineStrong.copy(alpha = 0.78f),
+                    cornerColor = colors.euvCyan,
+                    backgroundColor = colors.dieBackground
+                )
         ) {
+            SilicaAsciiHeaderRail(
+                title = "Chladni // ${liveMode.label}",
+                rightTag = "SILICON ROOF",
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+            )
             SiliconRoofGauge(
                 metrics = metrics,
                 waveMode = liveMode,
@@ -1476,12 +1493,15 @@ private fun SiliconTelemetryScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(colors.surface)
-                            .border(1.dp, colors.borderHairline, RoundedCornerShape(14.dp))
+                            .silicaAsciiFrame(
+                                borderColor = colors.lineStrong.copy(alpha = 0.78f),
+                                cornerColor = colors.accentCopper,
+                                backgroundColor = colors.surface
+                            )
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        SilicaAsciiHeaderRail(title = "Roof Receipts", rightTag = "DRAM")
                         Text("LOCAL ROOF RECEIPTS", style = SilicaTextStyles.microMono, color = colors.textMuted)
                         if (state.kernelRecords.isEmpty()) {
                             Text(
@@ -1533,12 +1553,15 @@ private fun SiliconTelemetryScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(colors.surface)
-                            .border(1.dp, colors.borderHairline, RoundedCornerShape(14.dp))
+                            .silicaAsciiFrame(
+                                borderColor = colors.lineStrong.copy(alpha = 0.78f),
+                                cornerColor = colors.accentCopper,
+                                backgroundColor = colors.surface
+                            )
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        SilicaAsciiHeaderRail(title = "Memory Rail", rightTag = "UMA")
                         Text("MEMORY & THROUGHPUT RAIL", style = SilicaTextStyles.microMono, color = colors.textMuted)
                         MemoryRail(state)
                     }
@@ -1546,12 +1569,15 @@ private fun SiliconTelemetryScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(colors.surface)
-                            .border(1.dp, colors.borderHairline, RoundedCornerShape(14.dp))
+                            .silicaAsciiFrame(
+                                borderColor = colors.lineStrong.copy(alpha = 0.78f),
+                                cornerColor = colors.accentCopper,
+                                backgroundColor = colors.surface
+                            )
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        SilicaAsciiHeaderRail(title = "Live Stream", rightTag = "SSE")
                         Row(
                             Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1586,12 +1612,15 @@ private fun SiliconTelemetryScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(colors.surface)
-                            .border(1.dp, colors.borderHairline, RoundedCornerShape(14.dp))
+                            .silicaAsciiFrame(
+                                borderColor = colors.lineStrong.copy(alpha = 0.78f),
+                                cornerColor = colors.accentCopper,
+                                backgroundColor = colors.surface
+                            )
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        SilicaAsciiHeaderRail(title = "Active Model", rightTag = "GGUF")
                         Row(
                             Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,

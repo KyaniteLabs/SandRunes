@@ -1631,7 +1631,7 @@ WORDMARK = (
 
 QUADRANTS = " \u2598\u259d\u2580\u2596\u258c\u259e\u259b\u2597\u259a\u2590\u259c\u2584\u2599\u259f\u2588"
 BLOCKS = " \u258f\u258e\u258d\u258c\u258b\u258a\u2589\u2588"
-ASCII_MAP = str.maketrans("\u250c\u2510\u2514\u2518\u2500\u2502\u253c\u252c\u2534\u2524\u251c\u25c6\u2591\u2554\u2550\u2557\u255a\u255d\u2551\u2026\u25cf\u2503", "++++-|+++++*.+=+++|.o|")
+ASCII_MAP = str.maketrans("\u250c\u2510\u2514\u2518\u2500\u2502\u253c\u252c\u2534\u2524\u251c\u25c6\u2591\u2554\u2550\u2557\u255a\u255d\u2551\u2026\u25cf\u2503\u25b8\u2022", "++++-|+++++*.+=+++|.o|>*")
 ASCII_MAP.update({0x2800 + i: " .:-=+*#@"[bin(i).count("1")] for i in range(256)})
 ASCII_MAP.update({ord(ch): " .:+#"[bin(i).count("1")] for i, ch in enumerate(QUADRANTS)})
 ASCII_MAP.update(str.maketrans(BLOCKS, " .:-=+*#@"))
@@ -1663,14 +1663,20 @@ def meters(snap: Snapshot, width: int) -> str:
     if guard.get("backend") == "uma":
         name, total, free = "RAM", snap.mem.total_gib, snap.mem.available_gib
     used = 100 * (1 - free / total) if total and free is not None else None
-    cells = max(4, (width - 40) // 2)
+    inner = max(46, int(width) - 4)
+    cells = max(4, min(26, (inner - 36) // 2))
 
     def meter(label, pct):
         if pct is None:
             return f"{label} pending"
         return f"{label} [{progress_bar(pct / 100, cells)}] {pct:.1f}%"
 
-    return meter("Silicon Roof", snap.evolve.best_roof_pct).ljust(width // 2 + 3) + meter(name, used)
+    left_s = meter("Silicon Roof", snap.evolve.best_roof_pct)
+    right_s = meter(name, used)
+    pad = "  " if width >= 54 else ""
+    avail = max(len(left_s) + len(right_s) + 1, int(width) - len(pad) * 2)
+    gap = max(1, avail - len(left_s) - len(right_s))
+    return pad + left_s + (" " * gap) + right_s
 
 
 def sunlight(x: int, row: int, frame: float) -> int:
@@ -1724,38 +1730,54 @@ def dunes(cols, frame):
 def inspection(width, mode, frame, previous=None, blend=1.0):
     """Yield positioned spans shared by the snapshot and curses renderers."""
     w = max(50, int(width))
-    die_w = min(22, max(16, w // 3))
-    left = max(12, (w - die_w) // 2)
-    mid = max(12, w - left - die_w)
-    right = max(0, w - left - mid)
-    l_slot = max(4, left - 1)
-    m_slot = max(4, mid - 1)
+    # Symmetric 3-column framed layout with 2-col outer margins (or 1-col at narrow widths)
+    pad = 2 if w >= 84 else 1
+    usable = w - pad * 2
+    # Two 3-char vertical gutters (" \u2502 ") between the 3 columns
+    die_w = min(24, max(21 if w >= 80 else 16, usable // 4))
+    rem = max(24, usable - die_w - 6)
+    l_slot = rem // 2
+    m_slot = rem - l_slot
+    x_l = pad
+    sep1 = x_l + l_slot + 1
+    x_m = x_l + l_slot + 3
+    sep2 = x_m + m_slot + 1
+    x_r = x_m + m_slot + 3
+    r_slot = max(0, w - pad - x_r)
     m, n = BRAILLE_WAVE_MODES[mode]
-    yield 0, 0, f"2x4 BRAILLE CHLADNI ({m},{n})"[:l_slot], C_GOLD
-    yield 0, left, "2x2 QUADRANT WIND DUNES"[:m_slot], C_GOLD
-    yield 0, left + mid, "MACRO DIE 128x128"[:right], C_GOLD
-    for y, line in enumerate(chladni(max(4, left - 2), 5, mode, frame, previous, blend)):
-        yield y + 1, 0, line[:l_slot], C_WAVE_BRIGHT if y == 2 else C_GOLD
-    for y, line in enumerate(dunes(max(4, mid - 2), frame)):
-        yield y + 1, left, line[:m_slot], (C_WAVE_BRIGHT, C_GOLD, C_ACCENT, C_ACCENT)[y]
-    yield 5, left, "SiO2  ->  Si  ->  EUV"[:m_slot], C_DIM
+    yield 0, x_l, f"[ 2x4 CHLADNI ({m},{n}) ]"[:l_slot], C_GOLD
+    yield 0, sep1, "\u2502", C_DIM
+    yield 0, x_m, "[ 2x2 WIND DUNES ]"[:m_slot], C_GOLD
+    yield 0, sep2, "\u2502", C_DIM
+    yield 0, x_r, "[ MACRO DIE 128x128 ]"[:r_slot], C_GOLD
+    for y, line in enumerate(chladni(max(4, l_slot), 5, mode, frame, previous, blend)):
+        yield y + 1, x_l, line[:l_slot], C_WAVE_BRIGHT if y == 2 else C_GOLD
+        yield y + 1, sep1, "\u2502", C_DIM
+    for y, line in enumerate(dunes(max(4, m_slot), frame)):
+        yield y + 1, x_m, line[:m_slot], (C_WAVE_BRIGHT, C_GOLD, C_ACCENT, C_ACCENT)[y]
+        yield y + 1, sep2, "\u2502", C_DIM
+    yield 5, x_m, "SiO2  ->  Si  ->  EUV"[:m_slot], C_DIM
+    yield 5, sep2, "\u2502", C_DIM
     die = ("  \u252c \u252c \u252c \u252c \u252c \u252c \u252c", "\u2524\u250c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u2510\u251c DRAM", "\u2524\u2502  128x128  \u2502\u251c ROOF",
            "\u2524\u2514\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u2518\u251c 0x6F", "  \u2534 \u2534 \u2534 \u2534 \u2534 \u2534 \u2534")
+    die_max = max(len(d) for d in die)
+    die_off = max(0, (r_slot - die_max) // 2)
     pin = int(frame / 2) % 14
     for y, line in enumerate(die):
-        clipped = line[:right]
+        clipped = line[: max(0, r_slot - die_off)]
+        rx = x_r + die_off
         if y == (0 if pin < 7 else 4):
             x = 2 + 2 * min(pin, 13 - pin)
             if x < len(clipped):
                 if x > 0:
-                    yield y + 1, left + mid, clipped[:x], C_DIM
-                yield y + 1, left + mid + x, clipped[x], C_EUV
+                    yield y + 1, rx, clipped[:x], C_DIM
+                yield y + 1, rx + x, clipped[x], C_EUV
                 if x + 1 < len(clipped):
-                    yield y + 1, left + mid + x + 1, clipped[x + 1:], C_DIM
+                    yield y + 1, rx + x + 1, clipped[x + 1:], C_DIM
             else:
-                yield y + 1, left + mid, clipped, C_DIM
+                yield y + 1, rx, clipped, C_DIM
         else:
-            yield y + 1, left + mid, clipped, C_DIM if y in (0, 4) else C_ACCENT
+            yield y + 1, rx, clipped, C_DIM if y in (0, 4) else C_ACCENT
 
 
 def banner_spans(frame):
@@ -2087,25 +2109,34 @@ def render_once(
         else:
             lines.extend(styled(inspection(w, wave_mode, 20), 6))
         lines.append(meters(snap, w))
-        vernier_w = max(20, w - 20)
-        lines.append(f"  98.0 {render_vernier_line(vernier_w, roof_pct)} 100.0%")
+        vernier_w = max(16, w - 18)
+        lines.append(f"  98.0% {render_vernier_line(vernier_w, roof_pct)} 100.0%")
         lines.append(f"  {roof_hdr}")
         lines.append("\u2500" * w)
 
         used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
-        bar = braille_bar(used_ratio * 100.0, 20 if not compact else 12)
+        bar = braille_bar(used_ratio * 100.0, 10 if w <= 84 else 20)
         mem_lbl = "UMA Mem  " if is_apple else "Memory   "
         pwr_lbl = "macsmc   " if is_apple else "Thermal  "
-        drv_line = f"Vulkan   : {vk.driver} (API {vk.api}, sg={vk.subgroup_size}, push_desc={'on' if vk.push_descriptor else 'off'})"
-        if vk.error:
-            drv_line += f"  [{vk.error}]"
+        if vk.error and w <= 84:
+            drv_line = f"  Vulkan   : {vk.driver} (API {vk.api}) [{vk.error}]"
+        else:
+            drv_line = f"  Vulkan   : {vk.driver} (API {vk.api}, sg={vk.subgroup_size}, push_desc={'on' if vk.push_descriptor else 'off'})"
+            if vk.error:
+                drv_line += f" [{vk.error}]"
         lines.append(drv_line)
-        lines.append(
-            f"{mem_lbl}: [{bar}] {mem.available_gib:.2f} / {mem.total_gib:.2f} GiB avail "
-            f"(safe ~{mem.safe_budget_gib:.1f} GiB | swap {mem.swap_used_gib:.2f}/{mem.swap_total_gib:.2f} GiB)"
-        )
-        lines.append(f"{pwr_lbl}: {watts_s}  |  fans: {fans_s}")
-        lines.append(_recommend_line_for(snap))
+        if w <= 84:
+            lines.append(
+                f"  {mem_lbl}: [{bar}] {mem.available_gib:.2f} / {mem.total_gib:.2f} GiB avail "
+                f"(safe ~{mem.safe_budget_gib:.1f}G)"
+            )
+        else:
+            lines.append(
+                f"  {mem_lbl}: [{bar}] {mem.available_gib:.2f} / {mem.total_gib:.2f} GiB avail "
+                f"(safe ~{mem.safe_budget_gib:.1f} GiB | swap {mem.swap_used_gib:.2f}/{mem.swap_total_gib:.2f} GiB)"
+            )
+        lines.append(f"  {pwr_lbl}: {watts_s}  |  fans: {fans_s}")
+        lines.append("  " + _recommend_line_for(snap))
 
         lines.append("")
         lines.append(ansi("33;1", "Services (systemd --user: sandrune-* / llama*)"))
@@ -2196,8 +2227,8 @@ def render_once(
             candidate=ev.best_roof_pct,
         )
         lines.extend("  " + wl for wl in wave_lines)
-        vernier_w = max(20, w - 20)
-        lines.append(f"  98.0 {render_vernier_line(vernier_w, ev.best_roof_pct)} 100.0%")
+        vernier_w = max(16, w - 18)
+        lines.append(f"  98.0% {render_vernier_line(vernier_w, ev.best_roof_pct)} 100.0%")
         lines.append(f"  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%  |  2x4 Braille climb")
         lines.append("\u2500" * w)
         if ev.has_runs:
@@ -2318,9 +2349,13 @@ def draw_box(
         safe_addstr(win, row, x, "\u2502", border_attr)
         safe_addstr(win, row, x + w - 1, "\u2502", border_attr)
     if title:
-        t = f" {title} "
+        t = f"[ {title} ]"
         if len(t) < w - 4:
             safe_addstr(win, y, x + 2, t, title_attr or border_attr)
+        else:
+            t_short = f" {title} "
+            if len(t_short) < w - 4:
+                safe_addstr(win, y, x + 2, t_short, title_attr or border_attr)
 
 
 def tag_attr(tag: str) -> int:
@@ -2492,21 +2527,22 @@ def draw_dashboard(
     if header_y:
         for y, x, text, pair in banner_spans(frame):
             safe_addstr(stdscr, y, (w - len(WORDMARK[0])) // 2 + x, text, curses.color_pair(pair))
-    dev_s = _clip_line(vk.device, 18 if compact else (34 if wide else 24))
-    title_left = f" \u25c6 SANDRUNES  {dev_s}{bw_s} "
-    safe_addstr(stdscr, header_y, 0, title_left, accent_b)
+    dev_s = _clip_line(vk.device, 14 if compact else (34 if wide else 24))
+    title_left = f"\u25c6 SANDRUNES  {dev_s}{bw_s}"
+    safe_addstr(stdscr, header_y, 1, title_left, accent_b)
 
-    coop_label = f" {cm_tag}:{vk.coopmat_status} "
+    coop_label = f"[{cm_tag}:{vk.coopmat_status}]"
     coop_attr = (
         curses.color_pair(C_OK) | curses.A_BOLD
         if vk.coopmat_status == "ACTIVE"
         else (curses.color_pair(C_WARN) | curses.A_BOLD if vk.coopmat_status == "READY" else dim)
     )
-    pwr_label = f" {power_src} "
+    pwr_label = f"[{power_src}]"
     pwr_attr = curses.color_pair(C_OK) if power_src == "AC" else curses.color_pair(C_WARN)
-    right_x = max(len(title_left) + 1, w - len(coop_label) - len(pwr_label) - 1)
+    right_w_hdr = len(coop_label) + 1 + len(pwr_label)
+    right_x = max(len(title_left) + 2, w - right_w_hdr - 1)
     safe_addstr(stdscr, header_y, right_x, coop_label, coop_attr)
-    safe_addstr(stdscr, header_y, right_x + len(coop_label), pwr_label, pwr_attr)
+    safe_addstr(stdscr, header_y, right_x + len(coop_label) + 1, pwr_label, pwr_attr)
 
     # -- Row 1: View Navigation Bar -------------------------------------------
     nx = 1
@@ -2553,8 +2589,9 @@ def draw_dashboard(
             safe_addstr(stdscr, card_y + 3, 2, _clip_line(drv_info, w - 4), dim)
             safe_addstr(stdscr, card_y + 4, 2, _clip_line(_recommend_line_for(snap), w - 4), accent)
         else:
-            left_w = max(34, (w * 56) // 100)
-            right_w = w - left_w
+            left_w = max(34, ((w - 1) * 56) // 100)
+            right_x = left_w + 1
+            right_w = w - right_x
             draw_box(stdscr, card_y, 0, card_h, left_w, title=("UMA Memory & Vulkan" if is_apple else "Memory & Vulkan"), border_attr=dim, title_attr=accent_b)
             used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
             bar_w = max(8, left_w - 30)
@@ -2566,16 +2603,16 @@ def draw_dashboard(
             )
             safe_addstr(stdscr, card_y + 1, 2, f"[{bar}] ", mem_attr)
             safe_addstr(stdscr, card_y + 1, 2 + len(bar) + 3, f"{mem.available_gib:4.1f}/{mem.total_gib:4.1f} GiB free", curses.A_BOLD)
-            safe_addstr(stdscr, card_y + 2, 2, _clip_line(f"Safe budget: ~{mem.safe_budget_gib:.1f} GiB | Swap: {mem.swap_used_gib:.2f}/{mem.swap_total_gib:.2f} GiB", left_w - 4), curses.A_NORMAL)
+            safe_addstr(stdscr, card_y + 2, 2, _clip_line(f"Safe ~{mem.safe_budget_gib:.1f} GiB | Swap {mem.swap_used_gib:.1f}/{mem.swap_total_gib:.1f} GiB", left_w - 4), curses.A_NORMAL)
             drv_info = f"{vk.driver} (VK {vk.api}, sg={vk.subgroup_size})" if not vk.error else vk.error
             safe_addstr(stdscr, card_y + 3, 2, _clip_line(f"Driver: {drv_info}", left_w - 4), dim)
             safe_addstr(stdscr, card_y + 4, 2, _clip_line(_recommend_line_for(snap), left_w - 4), accent)
 
-            draw_box(stdscr, card_y, left_w, card_h, right_w, title=("macsmc_hwmon" if is_apple else "Power & Thermals"), border_attr=dim, title_attr=accent_b)
-            safe_addstr(stdscr, card_y + 1, left_w + 2, _clip_line(f"Power : {watts_s}", right_w - 4), curses.A_NORMAL)
-            safe_addstr(stdscr, card_y + 2, left_w + 2, _clip_line(f"Fans  : {fans_s}", right_w - 4), curses.A_NORMAL)
+            draw_box(stdscr, card_y, right_x, card_h, right_w, title=("macsmc_hwmon" if is_apple else "Power & Thermals"), border_attr=dim, title_attr=accent_b)
+            safe_addstr(stdscr, card_y + 1, right_x + 2, _clip_line(f"Power : {watts_s}", right_w - 4), curses.A_NORMAL)
+            safe_addstr(stdscr, card_y + 2, right_x + 2, _clip_line(f"Fans  : {fans_s}", right_w - 4), curses.A_NORMAL)
             push_s = "push_desc" if vk.push_descriptor else "std_desc"
-            safe_addstr(stdscr, card_y + 3, left_w + 2, _clip_line(f"Levers: {cm_tag}={vk.coopmat_status.lower()} | {push_s}", right_w - 4), dim)
+            safe_addstr(stdscr, card_y + 3, right_x + 2, _clip_line(f"Levers: {cm_tag}={vk.coopmat_status.lower()} | {push_s}", right_w - 4), dim)
 
         rem_y = card_y + card_h
         rem_h = body_bot - rem_y
@@ -2621,7 +2658,7 @@ def draw_dashboard(
         mod_h = max(4, body_bot - mod_y)
         draw_box(stdscr, mod_y, 0, mod_h, w, title=f"Model Inventory ({len(snap.models)})", border_attr=dim, title_attr=accent_b)
         fit_col = "UMA FIT" if is_apple else "MEM FIT"
-        safe_addstr(stdscr, mod_y + 1, 2, _clip_line(f"{'SIZE':>9s}  {fit_col:<12s}  MODEL", w - 4), curses.A_BOLD | dim)
+        safe_addstr(stdscr, mod_y + 1, 3, _clip_line(f"{'SIZE':>10s}  {fit_col:<12s}  MODEL", w - 5), curses.A_BOLD | dim)
         row_y0 = mod_y + 2
         visible_rows = max(1, mod_h - 3)
         if snap.models:
@@ -2710,7 +2747,7 @@ def draw_dashboard(
             candidate=disp_pct,
         )
         ver_y = body_top + wave_h
-        safe_addstr(stdscr, ver_y, 1, f"98.0 {render_vernier_line(max(16, w - 14), disp_pct)} 100.0%", accent)
+        safe_addstr(stdscr, ver_y, 2, f"98.0% {render_vernier_line(max(16, w - 18), disp_pct)} 100.0%", accent)
 
         info_y = ver_y + 1
         info_h = max(4, body_bot - info_y)
@@ -2803,7 +2840,7 @@ HELP_TEXT = """SandRunes TUI Keybindings (Lithographic Cymatics v6.0)
   q / Esc         Close overlay or quit
 
 Default install is CLI + TUI only (stdlib curses, zero extra deps).
-To install the optional web GUI (< 280 KB):
+To install the optional web GUI (< 150 KB):
   sandrune ui install && sandrune ui serve
 """
 

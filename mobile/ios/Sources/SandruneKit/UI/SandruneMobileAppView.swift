@@ -84,7 +84,7 @@ public struct SandruneMobileAppView: View {
                 }
             }
         }
-        .background(theme.background)
+        .background { SilicaAsciiBackground() }
         .foregroundColor(theme.textPrimary)
         .tint(theme.accentCopper)
         .preferredColorScheme(viewModel.appearance.colorScheme)
@@ -520,7 +520,7 @@ public struct ChatTabView: View {
                     }
                 }
             }
-            .background(theme.background.ignoresSafeArea())
+            .background { SilicaAsciiBackground() }
             .navigationTitle("SandRunes")
             .onDisappear { viewModel.beforeSend?() }
             .toolbar {
@@ -1016,7 +1016,7 @@ public struct SiliconTelemetryTabView: View {
             }
             .padding(16)
         }
-        .background(theme.background.ignoresSafeArea())
+        .background { SilicaAsciiBackground() }
 
         NavigationStack {
             scrollContent
@@ -1133,6 +1133,7 @@ public struct SiliconTelemetryTabView: View {
 
     private func liveOutputMonitorCard(theme: SilicaTheme) -> some View {
         VStack(alignment: .leading, spacing: 10) {
+            SilicaAsciiHeaderRail(title: "Live Stream", rightTag: "SSE")
             HStack {
                 Text("LIVE STREAM & TRACE MONITOR")
                     .font(SilicaTypography.microMono.weight(.semibold))
@@ -1178,6 +1179,7 @@ public struct SiliconTelemetryTabView: View {
 
     private func activeModelSummaryCard(theme: SilicaTheme) -> some View {
         VStack(alignment: .leading, spacing: 10) {
+            SilicaAsciiHeaderRail(title: "Active Model", rightTag: "GGUF")
             HStack {
                 Text("LOADED MODEL")
                     .font(SilicaTypography.microMono.weight(.semibold))
@@ -1611,7 +1613,7 @@ public struct ModelsSettingsTabView: View {
                         }
                         .padding(.horizontal, 16)
                     }
-                    .background(theme.background)
+                    .background { SilicaAsciiBackground() }
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
@@ -1631,7 +1633,7 @@ public struct ModelsSettingsTabView: View {
                         }
                         .padding(16)
                     }
-                    .background(theme.background.ignoresSafeArea())
+                    .background { SilicaAsciiBackground() }
                 }
             }
             .navigationTitle("Models")
@@ -1892,7 +1894,7 @@ private struct CodeReceiptsWorkspaceView: View {
                         }
                         .padding(.horizontal, 16)
                     }
-                    .background(theme.background)
+                    .background { SilicaAsciiBackground() }
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
@@ -1901,7 +1903,7 @@ private struct CodeReceiptsWorkspaceView: View {
                         }
                         .padding(16)
                     }
-                    .background(theme.background.ignoresSafeArea())
+                    .background { SilicaAsciiBackground() }
                 }
             }
             .navigationTitle("Code")
@@ -2020,7 +2022,7 @@ private struct EvolveLedgerWorkspaceView: View {
                         }
                         .padding(.horizontal, 16)
                     }
-                    .background(theme.background)
+                    .background { SilicaAsciiBackground() }
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
@@ -2030,7 +2032,7 @@ private struct EvolveLedgerWorkspaceView: View {
                         }
                         .padding(16)
                     }
-                    .background(theme.background.ignoresSafeArea())
+                    .background { SilicaAsciiBackground() }
                 }
             }
             .navigationTitle("Evolve")
