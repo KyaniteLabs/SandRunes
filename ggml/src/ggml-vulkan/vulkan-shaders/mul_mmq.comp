@@ -151,7 +151,8 @@ shared block_b_cache buf_b[BN * BK_STEP];
 block_a_cache cache_a[WMITER * TM];
 block_b_cache cache_b;
 
-#if defined(DATA_A_Q8_0) || defined(DATA_A_MXFP4) || defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K)
+#if defined(DATA_A_Q8_0) || defined(DATA_A_MXFP4) || defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || \
+    defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K)
 // These quants are signed. MMQ_SUDOT gives them a bias and uses the sum of each half of the q8_1 block to remove it.
 #define MMQ_B_SUMS
 shared int32_t buf_b_qsum[MMQ_SUDOT ? BN * BK_STEP * 2 : 1];
@@ -255,24 +256,27 @@ void main() {
             const uint buf_ib = loadc_a + l;
             const uint ib = pos_a_ib + buf_ib * p.stride_a / BK;
             const uint iqs = loadr_a;
+            const bool valid_a = ir * BM + buf_ib < p.M;
 
             [[unroll]] for (uint k_step = 0; k_step < BK_STEP; k_step++) {
-                block_a_to_shmem(k_step * BM + buf_ib, ib + k_step, iqs, block + k_step * BK < end_k);
+                block_a_to_shmem(k_step * BM + buf_ib, ib + k_step, iqs, valid_a && block + k_step * BK < end_k);
             }
         }
         [[unroll]] for (uint l = 0; loadc_b + l < BN; l += loadstride_b) {
             const uint buf_ib = loadc_b + l;
 
 #ifdef MUL_MAT_ID
-            const u16vec2 row_idx = row_ids[buf_ib];
+            const bool valid_b = buf_ib < _ne1;
+            const u16vec2 row_idx = valid_b ? row_ids[buf_ib] : u16vec2(0);
             const uint ib = pos_b_ib + row_idx.y * p.batch_stride_b / BK + (row_idx.x % p.ne11) * p.stride_b / BK;
 #else
+            const bool valid_b = ic * BN + buf_ib < p.N;
             const uint ib = pos_b_ib + buf_ib * p.stride_b / BK;
 #endif
             const uint iqs = loadr_b;
 
             [[unroll]] for (uint k_step = 0; k_step < BK_STEP; k_step++) {
-                block_b_to_shmem(k_step * BN + buf_ib, ib + k_step, iqs, block + k_step * BK < end_k);
+                block_b_to_shmem(k_step * BN + buf_ib, ib + k_step, iqs, valid_b && block + k_step * BK < end_k);
             }
         }
 
