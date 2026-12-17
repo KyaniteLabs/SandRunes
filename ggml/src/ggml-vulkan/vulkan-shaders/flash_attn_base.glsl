@@ -36,6 +36,8 @@ const bool FLIP            = (Flags & 64) != 0;
 const bool FLIP_DIRECT     = (Flags & 128) != 0;
 const bool USE_BIAS        = BiasBins != 0;
 const bool USE_KV_ROWS     = (Flags & 512) != 0;
+const bool USE_PROKV       = (Flags & 1024) != 0;
+const bool PROKV_COMPACT   = (Flags & 2048) != 0;
 const bool GATHER_KV       = USE_SPARSE || USE_KV_ROWS;
 
 // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
@@ -98,7 +100,9 @@ layout (binding = 6) readonly buffer MO {uint32_t data_mask_opt[];};
 layout (binding = 7) readonly buffer KI {int32_t data_kv_indices[];};
 
 layout (binding = 8) readonly buffer BT {float data_bias_table[];};
+layout (binding = 8) readonly buffer PROKV_PQ4 {vec4 data_prokv_pqv4[];};
 layout (binding = 9) readonly buffer BI {int32_t data_bias_idx[];};
+layout (binding = 9) readonly buffer PROKV_BASIS4 {vec4 data_prokv_basisv4[];};
 
 // Use -FLT_MAX/2 rather than -inf to reduce the possibility of NaNs, e.g. when computing Mold-M.
 #define NEG_FLT_MAX_OVER_2 uintBitsToFloat(0xFEFFFFFF)
@@ -249,7 +253,7 @@ void init_indices()
         uint32_t per_blocks   = CEIL_DIV(total_blocks, p.k_num);
         start_j = min(split_k_index * per_blocks, total_blocks);
         end_j   = min((split_k_index + 1) * per_blocks, total_blocks);
-    } else if (USE_KV_ROWS) {
+    } else if (USE_KV_ROWS || PROKV_COMPACT) {
         kv_indices_base = iq3 * KV;
     }
 }
@@ -304,6 +308,28 @@ bool fa_bias_row(const in uint32_t r, out uint32_t query, out uint32_t head) {
 float fa_bias(const in uint32_t query, const in uint32_t head, const in uint32_t kv_col) {
     const uint32_t bin = uint32_t(data_bias_idx[query * p.KV + kv_col]);
     return data_bias_table[(query * p.neq2 + head) * BiasBins + bin];
+}
+
+// Query token and Q head of tile row r for fused PRO-KV p_q [HSK, p.ne2, p.neq2, p.ne3].
+bool fa_prokv_row(const in uint32_t r, out uint32_t tok, out uint32_t head) {
+    if (p.gqa_ratio > 1) {
+        tok  = GQA_TOK > 1 ? row_tok(r) : gqa_iq1;
+        head = GQA_TOK > 1 ? row_head(r) : iq2 + r;
+        return GQA_TOK > 1 ? row_valid(r) : r < N;
+    }
+    tok  = i * Br + r;
+    head = iq2;
+    return i * Br + r < N;
+}
+
+// Resolve original KV cache cell for PRO-KV basis indexing.
+// When PROKV_COMPACT is set, K/V were compacted into dense scratch columns 0..KV-1
+// while data_kv_indices still maps each scratch column lin to its cache cell (or -1).
+int32_t fa_prokv_cell(const in uint32_t lin, const in uint32_t kcol) {
+    if (PROKV_COMPACT) {
+        return lin < KV ? data_kv_indices[kv_indices_base + lin] : -1;
+    }
+    return int32_t(kcol);
 }
 
 #ifdef FA_KV_ROWS_SHMEM

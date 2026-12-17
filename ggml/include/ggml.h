@@ -2348,6 +2348,15 @@ extern "C" {
             struct ggml_tensor * bias,
             struct ggml_tensor * bias_idxs);
 
+    // Attach fused PRO-KV low-rank RoPE mean add-back inputs to FlashAttention:
+    //   p_q   : F32 [HSK, n_tok, n_head_q, n_batch] (pre-scaled by kq_scale)
+    //   basis : F32 [HSK, n_kv_cache, 1, 1] (cos/sin rows indexed by KV cell)
+    // Mutually exclusive with indexed bias (shares src[6]/src[7] slots).
+    GGML_API void ggml_flash_attn_ext_set_prokv(
+            struct ggml_tensor * a,
+            struct ggml_tensor * p_q,
+            struct ggml_tensor * basis);
+
     GGML_DEPRECATED(GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a),
             "use ggml_flash_attn_ext_bias_is_indexed instead");
 

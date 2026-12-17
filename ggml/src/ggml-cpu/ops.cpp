@@ -9086,8 +9086,12 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
-    const ggml_tensor * bias      = dst->src[6];
-    const ggml_tensor * bias_idxs = dst->src[7];
+    const bool has_prokv    = ggml_flash_attn_ext_has_prokv(dst);
+    const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
+    const ggml_tensor * bias        = bias_indexed ? dst->src[6] : nullptr;
+    const ggml_tensor * bias_idxs   = bias_indexed ? dst->src[7] : nullptr;
+    const ggml_tensor * prokv_pq    = has_prokv    ? dst->src[6] : nullptr;
+    const ggml_tensor * prokv_basis = has_prokv    ? dst->src[7] : nullptr;
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -9214,7 +9218,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             }
 
             const int64_t ik1 = rows ? rows[ic] : ic;
-            if (ik1 < 0) {
+            if (ik1 < 0 || ik1 >= nek1) {
                 continue;
             }
 
@@ -9224,6 +9228,16 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
 
             s = s*scale; // scale KQ value
+
+            if (prokv_pq && prokv_basis && ik1 < prokv_basis->ne[1]) {
+                float pb = 0.0f;
+                const float * pq_row = (const float *) ((const char *) prokv_pq->data +
+                        iq1 * prokv_pq->nb[1] + iq2 * prokv_pq->nb[2] + iq3 * prokv_pq->nb[3]);
+                const float * basis_col = (const float *) ((const char *) prokv_basis->data +
+                        ik1 * prokv_basis->nb[1]);
+                ggml_vec_dot_f32(DK, &pb, 0, pq_row, 0, basis_col, 0, 1);
+                s += pb;
+            }
 
             if (logit_softcap != 0.0f) {
                 s = logit_softcap*tanhf(s);
@@ -9405,8 +9419,9 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     const ggml_tensor * kv_rows = dst->src[5];
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
-    const ggml_tensor * bias      = dst->src[6];
-    const ggml_tensor * bias_idxs = dst->src[7];
+    const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
+    const ggml_tensor * bias      = bias_indexed ? dst->src[6] : nullptr;
+    const ggml_tensor * bias_idxs = bias_indexed ? dst->src[7] : nullptr;
     const int64_t n_bins = bias ? bias->ne[0] : 0;
 
     int ir = ir0;
@@ -9815,7 +9830,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
-        bool use_tiled = !use_ref &&
+        bool use_tiled = !use_ref && !ggml_flash_attn_ext_has_prokv(dst) &&
                                (q->type == GGML_TYPE_F32 &&
                                 kv_is_f32_or_f16 &&
                                 k->type == v->type &&
@@ -9848,7 +9863,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 void ggml_compute_forward_flash_attn_ext(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
-    GGML_ASSERT(!ggml_flash_attn_ext_has_bias(dst) || ggml_flash_attn_ext_bias_is_indexed(dst));
+    GGML_ASSERT(!ggml_flash_attn_ext_has_bias(dst) || ggml_flash_attn_ext_bias_is_indexed(dst) || ggml_flash_attn_ext_has_prokv(dst));
     switch (ggml_prec_get_acc(dst)) {
         case GGML_PREC_UNDEFINED:
         case GGML_PREC_F32:
