@@ -1287,8 +1287,6 @@ struct ggml_backend_sched {
 
     // set when the compute buffers are shared with other schedulers, see ggml_backend_sched_share_buffers
     struct ggml_backend_sched_shared * shared;
-    // the compute buffers were taken from another scheduler, which reserved them
-    bool buffers_borrowed;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2350,9 +2348,9 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         // a reallocation with an unchanged graph size means that the previous reservation was not sufficient
         const bool graph_size_changed = sched->prev_graph_size != sched->graph_size;
 
-        // a scheduler with borrowed buffers plans each new graph in the buffers reserved by another scheduler,
-        // so only a growth of the buffers is a reallocation
-        if (!sched->buffers_borrowed) {
+        // Either scheduler can replan inside the shared reservation without growing it.
+        const bool shared = ggml_gallocr_buf_pool_shared(sched->galloc);
+        if (!shared) {
             ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
         }
 
@@ -2362,14 +2360,14 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             ggml_backend_synchronize(sched->backends[i]);
         }
 
-        const size_t size_prev = sched->buffers_borrowed ? ggml_backend_sched_get_buffers_size(sched) : 0;
+        const size_t size_prev = shared ? ggml_backend_sched_get_buffers_size(sched) : 0;
 
         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
         }
 
-        if (sched->buffers_borrowed && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
+        if (shared && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
             ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
         }
         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
@@ -2818,6 +2816,32 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     return true;
 }
 
+ggml_backend_sched_t ggml_backend_sched_new_child(
+        ggml_backend_sched_t parent,
+        ggml_backend_t * backends,
+        ggml_backend_buffer_type_t * bufts,
+        int n_backends,
+        size_t graph_size,
+        bool parallel,
+        bool op_offload) {
+    GGML_ASSERT(parent && parent->n_backends == n_backends);
+    GGML_ASSERT(!parallel);
+    for (int i = 0; i < n_backends; i++) {
+        GGML_ASSERT(ggml_backend_get_device(backends[i]) == ggml_backend_get_device(parent->backends[i]));
+        ggml_backend_buffer_type_t buft = bufts ? bufts[i] : ggml_backend_get_default_buffer_type(backends[i]);
+        GGML_ASSERT(buft == parent->bufts[i]);
+    }
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, n_backends, graph_size, parallel, op_offload);
+    ggml_backend_sched_share_buffers(sched, parent);
+    return sched;
+}
+
+bool ggml_backend_sched_can_reuse(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    ggml_backend_sched_lease_scope lease(sched);
+    return sched->is_alloc && ggml_gallocr_can_reuse(sched->galloc);
+}
+
 void ggml_backend_sched_share_buffers(ggml_backend_sched_t sched, ggml_backend_sched_t src) {
     GGML_ASSERT(sched && src && sched != src);
     GGML_ASSERT(sched->n_backends == src->n_backends);
@@ -2847,7 +2871,6 @@ void ggml_backend_sched_share_buffers(ggml_backend_sched_t sched, ggml_backend_s
         std::lock_guard<std::mutex> lock(src->shared->mtx);
         sched->shared = src->shared;
         sched->shared->n_refs++;
-        sched->buffers_borrowed = true;
         sched->is_alloc = false;
     }
 }

@@ -361,6 +361,13 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);
     GGML_API bool                 ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph); // returns success
 
+    // Create a scheduler sharing the parent's compute buffers. Devices and buffer types must match.
+    GGML_API ggml_backend_sched_t ggml_backend_sched_new_child(ggml_backend_sched_t parent, ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
+
+    // Check graph validity without taking ownership (waits for any in-flight partner lease).
+    // Use ggml_backend_sched_acquire before writing inputs.
+    GGML_API bool                 ggml_backend_sched_can_reuse(ggml_backend_sched_t sched);
+
     // Allocate the graphs of sched in the compute buffers of src, the backends must use the same devices and buffer types
     // The buffers grow to fit the graphs of every scheduler that shares them, a graph that fits is not a reallocation of sched
     // Only one of the schedulers uses the buffers at a time: when another scheduler starts to use them, it first synchronizes
