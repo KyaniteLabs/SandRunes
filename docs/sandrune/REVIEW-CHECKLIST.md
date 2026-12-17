@@ -37,3 +37,15 @@ When adding or modifying a fused op in `ggml-vulkan.cpp`:
 - Run **one live delegate per review seat**; never spawn a duplicate review while another is still running on the same scope.
 - Keep review prompts scoped (`git diff <base>..<head>`) with explicit tool-call bounds for high-iteration models so reviews finish cleanly with concrete `file:line` verdicts.
 - Verify every P0/P1 fix on real hardware across both `KHR_coopmat` and scalar/non-DP4A paths before merging.
+
+## 5. Mobile UI (iOS Swift 5.9 / Android Compose) & Evolve Residency Gates
+
+- **Hygiene & ASCII scans:** Exclude build/cache directories (`build`, `.gradle`, `.build`, `__pycache__`, `.swiftpm`, `.git`) and include `.mm`, `.m`, `.cc`, `.modulemap`, `.plist`, `.xcprivacy`, `.gitignore`, and `.gitattributes` in source scans. Set `PYTHONDONTWRITEBYTECODE: "1"` in CI workflows that run Python tests after Gradle/Xcode builds.
+- **Swift 5.9 / Kotlin concurrency & file import safety:** Keep `@MainActor` initializers out of nonisolated default parameter expressions; stage large local model copies off `@MainActor` (`Task.detached`) while balancing `startAccessingSecurityScopedResource`; copy regular file bytes via streaming file handles rather than symlink-preserving `copyItem`; reject replacing an actively loaded model ID before opening document streams or touching disk; deduplicate case-insensitive model IDs on startup rediscovery; rethrow `CancellationException` cooperatively and delete temp files on cancel.
+- **Cold-DRAM residency & anomaly gates (`tools/sandrune/evolve/`):** Treat missing or unknown measured working-set bytes fail-closed (`1.000` ceiling, never fall back to requested `cold_pool_mib`); evaluate every admitted candidate against its own measured `effective_working_set_bytes` so archive selection and anomaly stops are strictly order-independent; suppress patch export after any anomaly stop.
+
+## 6. Benchmark Model Policy, Audit Routing & Pre-Run Fleet Checks
+
+- **Approved modern benchmark models:** Use `Qwen4-35B`, `Qwen3.8-27B`, or the smaller `Qwen3.5` line for Qwen runs, and latest `Gemma4` for Gemma runs (plus `MiniCPM5-15B-A2.5B`, `Bonsai-27B`, `LFM3`). Use an older Qwen/Gemma generation only when no equivalent size exists in those lines, and state the reason explicitly.
+- **Multi-model checks and balances:** Route critical engine/inference/harness reviews through independent passes (`DeepSeek V4.1 Flash 1214`, `Astra 6.3`, `Neon`, `GLM 5.4`); adjudicate findings against live code/tests before adopting; keep Claude Opus off inference code.
+- **Pre-run headless fleet verification:** Before remote benchmarks or host troubleshooting, verify live peers via `tailscale status`, `~/.ssh/config`, and `t3_environment_links`, check AC/battery state (`ACAD/online`, `BAT1/capacity`) on portable hosts, and verify local cache sizes (`du -sh`) rather than assuming metadata directories hold full weights. Use `npx -y @kyanitelabs/epoch monte-carlo-schedule` with snake_case `most_likely` for schedule forecasts.
