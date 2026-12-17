@@ -1,5 +1,6 @@
 package tech.kyanitelabs.sandrune.ui
 
+import android.provider.Settings
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -15,6 +16,11 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -24,6 +30,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -31,11 +38,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 
 /**
@@ -363,50 +372,84 @@ fun SilicaTheme(
 
 /**
  * Photolithographic ASCII topographic & wafer coordinate field backdrop (mirrors iOS SilicaAsciiBackground).
+ * Animates gently at ~15 fps and freezes cleanly when system animator duration scale is 0 (Reduce Motion).
  */
 @Composable
 fun SilicaAsciiBackground(modifier: Modifier = Modifier) {
     val colors = LocalSilicaColors.current
+    val context = LocalContext.current
+    val reduceMotion = remember(context) {
+        try {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        } catch (_: Exception) {
+            false
+        }
+    }
+    var phase by remember { mutableDoubleStateOf(0.0) }
+    LaunchedEffect(reduceMotion) {
+        if (reduceMotion) return@LaunchedEffect
+        while (true) {
+            delay(66L)
+            phase = (phase + 0.066) % 3600.0
+        }
+    }
     Canvas(modifier = modifier.clearAndSetSemantics {}.background(colors.background)) {
         val cw = 18.dp.toPx()
         val ch = 24.dp.toPx()
         val cols = max(1, ceil(size.width / cw).toInt())
         val rows = max(1, ceil(size.height / ch).toInt())
-        val cDot = colors.textMuted.copy(alpha = if (colors.isDark) 0.13f else 0.14f)
-        val cCrest = colors.accentCopper.copy(alpha = if (colors.isDark) 0.18f else 0.17f)
-        val cEuv = colors.euvCyan.copy(alpha = if (colors.isDark) 0.20f else 0.19f)
+        val ph = if (reduceMotion) 0.0 else phase * 0.85
+        val scanPos = if (reduceMotion) 18.0 else (phase * 7.5) % 48.0
+        val cDot = colors.textMuted.copy(alpha = if (colors.isDark) 0.14f else 0.15f)
+        val cMid = colors.accentCopper.copy(alpha = if (colors.isDark) 0.21f else 0.20f)
+        val cCrest = colors.sandGold.copy(alpha = if (colors.isDark) 0.30f else 0.28f)
+        val cEuv = colors.euvCyan.copy(alpha = if (colors.isDark) 0.24f else 0.23f)
+        val cEuvHot = colors.euvCyan.copy(alpha = if (colors.isDark) 0.50f else 0.46f)
         val strokePx = 1.dp.toPx()
-        val armPx = 3.dp.toPx()
-        val dashPx = 2.4.dp.toPx()
-        val eqGapPx = 1.4.dp.toPx()
-        val dotPx = 1.6.dp.toPx()
+        val hotStrokePx = 1.4.dp.toPx()
+        val armPx = 3.2.dp.toPx()
+        val dashPx = 2.5.dp.toPx()
+        val eqGapPx = 1.5.dp.toPx()
+        val dotPx = 1.8.dp.toPx()
 
         for (r in 0 until rows) {
             val v = (r.toDouble() / max(1, rows).toDouble()) * 2.0 - 1.0
             val cy = r * ch + ch * 0.5f
+            val rowPulse = !reduceMotion && (r % 10 == 4)
+            val pktCol = if (rowPulse) ((phase * 12.0 + r * 7.0) % max(1, cols).toDouble()).toInt() else -1
             for (c in 0 until cols) {
                 val cx = c * cw + cw * 0.5f
+                val diag = (c * 0.62 + r * 0.94) % 48.0
+                val rawDist = abs(diag - scanPos)
+                val inScan = min(rawDist, 48.0 - rawDist) < 2.2
                 if (c % 8 == 0 && r % 6 == 0) {
-                    drawLine(cEuv, Offset(cx - armPx, cy), Offset(cx + armPx, cy), strokeWidth = strokePx)
-                    drawLine(cEuv, Offset(cx, cy - armPx), Offset(cx, cy + armPx), strokeWidth = strokePx)
+                    val col = if (inScan) cEuvHot else cEuv
+                    val sw = if (inScan) hotStrokePx else strokePx
+                    drawLine(col, Offset(cx - armPx, cy), Offset(cx + armPx, cy), strokeWidth = sw)
+                    drawLine(col, Offset(cx, cy - armPx), Offset(cx, cy + armPx), strokeWidth = sw)
+                    continue
+                }
+                if (rowPulse && abs(c - pktCol) <= 1) {
+                    drawLine(if (c == pktCol) cEuvHot else cCrest, Offset(cx - 3.dp.toPx(), cy), Offset(cx + 3.dp.toPx(), cy), strokeWidth = hotStrokePx)
                     continue
                 }
                 val u = (c.toDouble() / max(1, cols).toDouble()) * 2.0 - 1.0
-                val dune = sin(u * 3.2 + cos(v * 2.1) * 0.6) * cos(v * 2.4)
-                val wave = (cos(2.0 * PI * u * 0.65) * cos(3.0 * PI * v * 0.65) -
-                    cos(3.0 * PI * u * 0.65) * cos(2.0 * PI * v * 0.65)) * 0.30
-                val mag = abs(dune * 0.65 + wave)
-                if (mag < 0.36) continue
+                val dune = sin(u * 3.5 - ph + cos(v * 2.2 + ph * 0.45) * 0.72) * cos(v * 2.5 - ph * 0.35)
+                val wave = (cos(2.0 * PI * (u * 0.68 + ph * 0.04)) * cos(3.0 * PI * (v * 0.68 - ph * 0.03)) -
+                    cos(3.0 * PI * (u * 0.68 + ph * 0.04)) * cos(2.0 * PI * (v * 0.68 - ph * 0.03))) * 0.34
+                val mag = abs(dune * 0.64 + wave) + (if (inScan) 0.22 else 0.0)
+                if (mag < 0.34) continue
                 when {
-                    mag >= 0.72 -> {
-                        drawLine(cCrest, Offset(cx - dashPx, cy - eqGapPx), Offset(cx + dashPx, cy - eqGapPx), strokeWidth = strokePx)
-                        drawLine(cCrest, Offset(cx - dashPx, cy + eqGapPx), Offset(cx + dashPx, cy + eqGapPx), strokeWidth = strokePx)
+                    mag >= 0.76 -> {
+                        val col = if (inScan) cEuvHot else cCrest
+                        drawLine(col, Offset(cx - dashPx, cy - eqGapPx), Offset(cx + dashPx, cy - eqGapPx), strokeWidth = strokePx * 1.15f)
+                        drawLine(col, Offset(cx - dashPx, cy + eqGapPx), Offset(cx + dashPx, cy + eqGapPx), strokeWidth = strokePx * 1.15f)
                     }
                     mag >= 0.56 -> {
-                        drawLine(cDot, Offset(cx - dashPx, cy), Offset(cx + dashPx, cy), strokeWidth = strokePx)
+                        drawLine(if (inScan) cEuvHot else cMid, Offset(cx - dashPx, cy), Offset(cx + dashPx, cy), strokeWidth = strokePx)
                     }
                     else -> {
-                        drawRect(cDot, topLeft = Offset(cx - dotPx * 0.5f, cy - dotPx * 0.5f), size = Size(dotPx, dotPx))
+                        drawRect(if (inScan) cEuv else cDot, topLeft = Offset(cx - dotPx * 0.5f, cy - dotPx * 0.5f), size = Size(dotPx, dotPx))
                     }
                 }
             }
