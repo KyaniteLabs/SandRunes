@@ -114,6 +114,7 @@ ninja -C build-hk -j 4 && ninja -C build-hk install
 | `SANDRUNE_COOPMAT` | unset (`0`) | Enables `--coopmat` by default in `sandrune` CLI subcommands |
 | `SANDRUNE_COOPMAT_ICD` | CLI fallback | Overrides path to isolated Mesa `asahi_icd.aarch64.json` |
 | `SANDRUNE_BIN_DIR` | auto-detect | Directory containing `llama-bench`, `llama-server`, `libggml-vulkan.so` |
+| `SANDRUNE_PRO_KV` | `0` | Enables PRO-KV v2 pre-RoPE key mean centering + fused in-tile F32 FlashAttention RoPE add-back (MiniCPM5, single-sequence) |
 | `SANDRUNE_PROF` | `0` | Enables hardware GPU timestamp profiling + AGX register/spill executable property stats |
 | `SANDRUNE_MODELS_DIR` | unset | Override model directory scanned by `sandrune models` and `sandrune-tui` |
 | `GGML_VK_AGX_ROLL_CM1` | `0` | Forces `ggml_vk_roll_bk_loop` on `0x6f` `cm1` pipelines (`0` keeps unrolled `BK=64`) |

@@ -427,7 +427,7 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t(((2u*(1 + n_stream) + 1u)*n_layer + 2u)*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -474,6 +474,65 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const bool is_mla = hparams.is_mla();
+
+    {
+        const char * env_prokv = getenv("SANDRUNE_PRO_KV");
+        if (env_prokv != nullptr && atoi(env_prokv) != 0) {
+            bool ok = true;
+            const char * reason = nullptr;
+            if (other || is_indexer || is_mla) {
+                ok = false; reason = "shared/indexer/MLA cache unsupported";
+            } else if (n_seq_max != 1 || n_stream != 1 || n_swa != 0) {
+                ok = false; reason = "requires n_seq_max==1, n_stream==1, n_swa==0";
+            } else if (model.arch != LLM_ARCH_MINICPM5_MOE) {
+                ok = false; reason = "architecture not wired for pre-RoPE centering";
+            } else if (hparams.f_max_alibi_bias != 0.0f || hparams.attn_soft_cap || hparams.n_pos_per_embd() != 1) {
+                ok = false; reason = "ALiBi/softcap/multi-pos RoPE unsupported";
+            } else if (hparams.rope_type != LLAMA_ROPE_TYPE_NEOX && hparams.rope_type != LLAMA_ROPE_TYPE_NORM) {
+                ok = false; reason = "requires NEOX or NORM RoPE";
+            } else if (hparams.n_rot() == 0 || (hparams.n_rot() % 2) != 0) {
+                ok = false; reason = "requires positive even n_rot";
+            }
+            if (ok) {
+                bool any_kv = false;
+                uint32_t ref_dk = 0;
+                const ggml_tensor * ref_freqs = nullptr;
+                for (uint32_t il = 0; il < n_layer; ++il) {
+                    if (!hparams.has_kv(il) || (filter && !filter(il))) {
+                        continue;
+                    }
+                    if (reuse && reuse(il) >= 0) {
+                        ok = false; reason = "KV layer reuse unsupported";
+                        break;
+                    }
+                    const uint32_t dk = hparams.n_embd_head_k(il);
+                    const uint32_t n_rot_il = hparams.n_rot(il);
+                    if (dk != n_rot_il || hparams.n_head_kv(il) == 0) {
+                        ok = false; reason = "requires full-dim RoPE with head_dim_k == n_rot";
+                        break;
+                    }
+                    if (!any_kv) {
+                        any_kv = true;
+                        ref_dk = dk;
+                        ref_freqs = model.layers[il].rope_freqs;
+                    } else if (dk != ref_dk || model.layers[il].rope_freqs != ref_freqs) {
+                        ok = false; reason = "non-uniform head_dim or rope_freqs across layers";
+                        break;
+                    }
+                }
+                if (ok && !any_kv) {
+                    ok = false; reason = "no active KV layers";
+                }
+            }
+            prokv_enabled = ok;
+            if (prokv_enabled) {
+                LLAMA_LOG_INFO("%s: SANDRUNE_PRO_KV=1 enabled (v2 fused in-tile FA, n_rot=%u, rope_type=%d)\n",
+                        __func__, hparams.n_rot(), (int) hparams.rope_type);
+            } else {
+                LLAMA_LOG_WARN("%s: SANDRUNE_PRO_KV=1 skipped (%s)\n", __func__, reason ? reason : "unsupported");
+            }
+        }
+    }
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -591,9 +650,17 @@ llama_kv_cache::llama_kv_cache(
             v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
+        ggml_tensor * k_prokv_mu = nullptr;
+        if (prokv_enabled && has_k) {
+            k_prokv_mu = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd_head_k(il), hparams.n_head_kv(il));
+            ggml_format_name(k_prokv_mu, "cache_%sk_prokv_mu_l%d", name_tag, il);
+        }
+
         map_layer_ids[il] = layers.size();
 
-        layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+        kv_layer l_entry = { il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, };
+        l_entry.k_prokv_mu = k_prokv_mu;
+        layers.push_back(std::move(l_entry));
     }
 
     if (reuse) {
@@ -620,11 +687,31 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    if (prokv_enabled && !layers.empty()) {
+        ggml_backend_buffer_type_t buft0 = ggml_backend_cpu_buffer_type();
+        if (offload) {
+            buft0 = ggml_backend_dev_buffer_type(model.dev_layer(layers[0].il));
+        }
+        ggml_context * ctx0_basis = ctx_for_buft(buft0);
+        if (!ctx0_basis) {
+            throw std::runtime_error("failed to create ggml context for PRO-KV basis");
+        }
+        k_prokv_basis = ggml_new_tensor_2d(ctx0_basis, GGML_TYPE_F32, hparams.n_rot(), kv_size);
+        ggml_format_name(k_prokv_basis, "cache_%sk_prokv_basis", name_tag);
+    }
+
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    if (prokv_enabled && k_prokv_basis && !no_alloc) {
+        ggml_backend_tensor_memset(k_prokv_basis, 0, 0, ggml_nbytes(k_prokv_basis));
+        prokv_basis_pos.assign(kv_size, (llama_pos) -2);
+        prokv_basis_host.assign((size_t) kv_size * hparams.n_rot(), 0.0f);
+        prokv_basis_all_dirty = false;
     }
 
     {
@@ -772,6 +859,30 @@ std::array<uint8_t, 32> llama_kv_cache::compute_state_policy_fingerprint() const
         ctx.update(k_v3_domain, sizeof(k_v3_domain));
         ctx.update(v3_state_binding_fp.data(), v3_state_binding_fp.size());
     }
+    if (prokv_enabled) {
+        static constexpr char k_prokv_domain[] = "SANDRUNE_PRO_KV_V2";
+        ctx.update(k_prokv_domain, sizeof(k_prokv_domain));
+        ctx.update_u32_le(1u);
+        ctx.update_i32_le(int32_t(hparams.rope_type));
+        ctx.update_u32_le(hparams.n_rot());
+        ctx.update_f32_le(hparams.rope_freq_base_train);
+        ctx.update_f32_le(hparams.rope_freq_scale_train);
+        ctx.update_f32_le(hparams.yarn_ext_factor);
+        ctx.update_f32_le(hparams.yarn_attn_factor);
+        ctx.update_f32_le(hparams.yarn_beta_fast);
+        ctx.update_f32_le(hparams.yarn_beta_slow);
+        ctx.update_u32_le(hparams.n_ctx_orig_yarn);
+        const ggml_tensor * rf = !layers.empty() ? model.layers[layers[0].il].rope_freqs : nullptr;
+        if (rf != nullptr && rf->buffer != nullptr) {
+            const size_t nbytes = ggml_nbytes(rf);
+            std::vector<uint8_t> raw(nbytes);
+            ggml_backend_tensor_get(rf, raw.data(), 0, nbytes);
+            ctx.update_u32_le(uint32_t(nbytes));
+            ctx.update(raw.data(), raw.size());
+        } else {
+            ctx.update_u32_le(0u);
+        }
+    }
     return ctx.final();
 }
 
@@ -897,6 +1008,34 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 }
 
+void llama_kv_cache::mark_prokv_basis_all_dirty() const {
+    if (!prokv_enabled) {
+        return;
+    }
+    prokv_basis_all_dirty = true;
+    prokv_dirty_cells.clear();
+}
+
+void llama_kv_cache::invalidate_prokv_mu_if_empty(bool cleared_data) {
+    if (!prokv_enabled) {
+        return;
+    }
+    if (v_cells.empty() || v_cells[0].get_used() == 0) {
+        prokv_mu_valid = false;
+        prokv_rope_fp_valid = false;
+        prokv_restored_rope_fp_valid = false;
+        prokv_dirty_cells.clear();
+        if (cleared_data && k_prokv_basis && k_prokv_basis->buffer) {
+            std::fill(prokv_basis_pos.begin(), prokv_basis_pos.end(), (llama_pos) -2);
+            std::fill(prokv_basis_host.begin(), prokv_basis_host.end(), 0.0f);
+            prokv_basis_all_dirty = false;
+        } else {
+            std::fill(prokv_basis_pos.begin(), prokv_basis_pos.end(), (llama_pos) -1);
+            prokv_basis_all_dirty = true;
+        }
+    }
+}
+
 void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
@@ -908,6 +1047,8 @@ void llama_kv_cache::clear(bool data) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
     }
+
+    invalidate_prokv_mu_if_empty(data);
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -964,12 +1105,21 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
+    mark_prokv_basis_all_dirty();
+    invalidate_prokv_mu_if_empty();
+
     return true;
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
+        return;
+    }
+
+    if (prokv_enabled && seq_id_src != seq_id_dst) {
+        LLAMA_LOG_ERROR("%s: seq_cp across distinct sequences (%d -> %d) is unsupported with SANDRUNE_PRO_KV=1\n",
+                __func__, seq_id_src, seq_id_dst);
         return;
     }
 
@@ -1084,6 +1234,9 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     if (new_head != cells.size() && new_head < head) {
         head = new_head;
     }
+
+    mark_prokv_basis_all_dirty();
+    invalidate_prokv_mu_if_empty();
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -1134,6 +1287,9 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     // If we freed up a slot, set head to it so searching can start there.
     // Otherwise we just start the next search from the beginning.
     head = new_head != cells.size() ? new_head : 0;
+
+    mark_prokv_basis_all_dirty();
+    invalidate_prokv_mu_if_empty();
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
@@ -1173,6 +1329,8 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
             cells.pos_div(i, d);
         }
     }
+
+    mark_prokv_basis_all_dirty();
 }
 
 llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
@@ -1661,6 +1819,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             }
 
             cells.pos_set(idx, ubatch.pos[i]);
+            if (prokv_enabled && !prokv_basis_all_dirty) {
+                prokv_dirty_cells.push_back(idx);
+            }
 
             if (ubatch.is_pos_2d() || ubatch.token || hparams.ple_n_heads > 0) {
                 llama_kv_cell_ext ext;
@@ -2160,6 +2321,209 @@ std::vector<ggml_tensor *> llama_kv_cache::get_v_equil_inv() const {
 
 std::vector<ggml_tensor *> llama_kv_cache::get_o_equil() const {
     return kv_collect_layer_tensors(hparams.n_layer_all, map_layer_ids, [&](int32_t idx) { return layers[idx].o_equil; });
+}
+
+bool llama_kv_cache::consume_prokv_init_mu() {
+    if (!prokv_enabled || prokv_mu_valid) {
+        return false;
+    }
+    if (!v_cells.empty() && v_cells[0].get_used() > 0) {
+        return false;
+    }
+    prokv_mu_valid = true;
+    return true;
+}
+
+std::vector<ggml_tensor *> llama_kv_cache::get_k_prokv_mu() const {
+    return kv_collect_layer_tensors(hparams.n_layer_all, map_layer_ids, [&](int32_t idx) { return layers[idx].k_prokv_mu; });
+}
+
+ggml_tensor * llama_kv_cache::get_k_prokv_basis(ggml_context * ctx, uint32_t n_kv) const {
+    if (!prokv_enabled || !k_prokv_basis) {
+        return nullptr;
+    }
+    return ggml_view_2d(ctx, k_prokv_basis, k_prokv_basis->ne[0], n_kv, k_prokv_basis->nb[1], 0);
+}
+
+void llama_kv_cache::set_input_prokv_basis(const llama_cparams & cparams) const {
+    if (!prokv_enabled || !k_prokv_basis || !k_prokv_basis->buffer || layers.empty()) {
+        return;
+    }
+
+    const uint32_t il_ref = layers[0].il;
+    const llama_rope_params rp = model.get_rope_params(cparams, il_ref);
+    const uint32_t n_rot = (uint32_t) rp.n_rot;
+    const uint32_t half  = n_rot / 2;
+    GGML_ASSERT(k_prokv_basis->type == GGML_TYPE_F32);
+    GGML_ASSERT((uint32_t) k_prokv_basis->ne[0] == n_rot);
+    GGML_ASSERT((n_rot % 2) == 0);
+
+    if (!prokv_rope_checked) {
+        for (size_t li = 1; li < layers.size(); ++li) {
+            const llama_rope_params rp_i = model.get_rope_params(cparams, layers[li].il);
+            GGML_ASSERT(rp_i.type == rp.type && rp_i.n_rot == rp.n_rot &&
+                        rp_i.freq_base == rp.freq_base && rp_i.freq_scale == rp.freq_scale &&
+                        rp_i.ext_factor == rp.ext_factor && rp_i.attn_factor == rp.attn_factor &&
+                        rp_i.beta_fast == rp.beta_fast && rp_i.beta_slow == rp.beta_slow &&
+                        rp_i.n_ctx_orig == rp.n_ctx_orig && rp_i.factors == rp.factors);
+        }
+        prokv_rope_checked = true;
+    }
+
+    if (!prokv_factors_cached) {
+        if (rp.factors != nullptr) {
+            prokv_factors_host.resize(half);
+            ggml_backend_tensor_get(rp.factors, prokv_factors_host.data(), 0, half * sizeof(float));
+        }
+        prokv_factors_cached = true;
+    }
+
+    {
+        skv_sha256_ctx rctx;
+        static constexpr char k_rdomain[] = "SANDRUNE_PRO_KV_ROPE_V1";
+        rctx.update(k_rdomain, sizeof(k_rdomain));
+        rctx.update_i32_le(int32_t(rp.type));
+        rctx.update_u32_le(n_rot);
+        rctx.update_f32_le(rp.freq_base);
+        rctx.update_f32_le(rp.freq_scale);
+        rctx.update_f32_le(rp.ext_factor);
+        rctx.update_f32_le(rp.attn_factor);
+        rctx.update_f32_le(rp.beta_fast);
+        rctx.update_f32_le(rp.beta_slow);
+        rctx.update_u32_le(uint32_t(rp.n_ctx_orig));
+        rctx.update_u32_le(uint32_t(prokv_factors_host.size()));
+        for (float f : prokv_factors_host) {
+            rctx.update_f32_le(f);
+        }
+        const std::array<uint8_t, 32> cur_fp = rctx.final();
+        if (prokv_restored_rope_fp_valid && cur_fp != prokv_restored_rope_fp) {
+            throw std::runtime_error("restored PRO-KV cache RoPE configuration does not match current context");
+        }
+        if (prokv_rope_fp_valid && cur_fp != prokv_rope_fp) {
+            prokv_basis_all_dirty = true;
+            std::fill(prokv_basis_pos.begin(), prokv_basis_pos.end(), (llama_pos) -1);
+        }
+        prokv_rope_fp = cur_fp;
+        prokv_rope_fp_valid = true;
+    }
+
+    const auto & cells = v_cells[0];
+    const uint32_t kv_cap = cells.size();
+    if (prokv_basis_pos.size() < kv_cap) {
+        prokv_basis_pos.assign(kv_cap, (llama_pos) -1);
+        prokv_basis_host.assign((size_t) kv_cap * n_rot, 0.0f);
+        prokv_basis_all_dirty = true;
+    }
+
+    const bool is_neox = (rp.type == LLAMA_ROPE_TYPE_NEOX);
+    const float theta_scale = powf(rp.freq_base, -2.0f / (float) n_rot);
+    float corr_dims[2] = { 0.0f, 0.0f };
+    if (rp.ext_factor != 0.0f) {
+        auto corr_dim = [&](float beta) -> float {
+            return (float) n_rot * logf((float) rp.n_ctx_orig / (beta * 2.0f * 3.14159265358979323846f)) / (2.0f * logf(rp.freq_base));
+        };
+        corr_dims[0] = std::max(0.0f, floorf(corr_dim(rp.beta_fast)));
+        corr_dims[1] = std::min((float) (n_rot - 1), ceilf(corr_dim(rp.beta_slow)));
+    }
+    const float mscale = rp.ext_factor != 0.0f
+        ? rp.attn_factor * (1.0f + 0.1f * logf(1.0f / rp.freq_scale))
+        : rp.attn_factor;
+
+    auto update_cell = [&](uint32_t j) -> bool {
+        if (j >= kv_cap) {
+            return false;
+        }
+        const llama_pos pos = !cells.is_empty(j) ? cells.pos_get(j) : (llama_pos) -2;
+        if (prokv_basis_pos[j] == pos) {
+            return false;
+        }
+        prokv_basis_pos[j] = pos;
+
+        float * col = prokv_basis_host.data() + (size_t) j * n_rot;
+        if (pos == (llama_pos) -2) {
+            memset(col, 0, n_rot * sizeof(float));
+            return true;
+        }
+
+        const float pos_f = (float) pos;
+        for (uint32_t k = 0; k < half; ++k) {
+            const float theta = pos_f * powf(theta_scale, (float) k);
+            const float ff = !prokv_factors_host.empty() ? prokv_factors_host[k] : 1.0f;
+            const float theta_extrap = theta / ff;
+            const float theta_interp = rp.freq_scale * theta_extrap;
+            float angle = theta_interp;
+            if (rp.ext_factor != 0.0f) {
+                const float y = ((float) k - corr_dims[0]) / std::max(0.001f, corr_dims[1] - corr_dims[0]);
+                const float ramp_mix = (1.0f - std::min(1.0f, std::max(0.0f, y))) * rp.ext_factor;
+                angle = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+            }
+            const float c = cosf(angle) * mscale;
+            const float s = sinf(angle) * mscale;
+            if (is_neox) {
+                col[k]        = c;
+                col[half + k] = s;
+            } else {
+                col[2 * k]     = c;
+                col[2 * k + 1] = s;
+            }
+        }
+        return true;
+    };
+
+    const size_t row_bytes = (size_t) n_rot * sizeof(float);
+    auto upload_run = [&](uint32_t run_start, uint32_t run_end) {
+        if (run_end <= run_start) {
+            return;
+        }
+        ggml_backend_tensor_set(
+            k_prokv_basis,
+            prokv_basis_host.data() + (size_t) run_start * n_rot,
+            (size_t) run_start * row_bytes,
+            (size_t) (run_end - run_start) * row_bytes);
+    };
+
+    if (prokv_basis_all_dirty) {
+        uint32_t run_start = kv_cap;
+        for (uint32_t j = 0; j < kv_cap; ++j) {
+            if (update_cell(j)) {
+                if (run_start == kv_cap) {
+                    run_start = j;
+                }
+            } else if (run_start != kv_cap) {
+                upload_run(run_start, j);
+                run_start = kv_cap;
+            }
+        }
+        if (run_start != kv_cap) {
+            upload_run(run_start, kv_cap);
+        }
+        prokv_basis_all_dirty = false;
+        prokv_dirty_cells.clear();
+    } else if (!prokv_dirty_cells.empty()) {
+        std::sort(prokv_dirty_cells.begin(), prokv_dirty_cells.end());
+        prokv_dirty_cells.erase(std::unique(prokv_dirty_cells.begin(), prokv_dirty_cells.end()), prokv_dirty_cells.end());
+        uint32_t run_start = kv_cap;
+        uint32_t run_end   = 0;
+        for (uint32_t j : prokv_dirty_cells) {
+            if (!update_cell(j)) {
+                continue;
+            }
+            if (run_start == kv_cap) {
+                run_start = j;
+                run_end   = j + 1;
+            } else if (j == run_end) {
+                run_end = j + 1;
+            } else {
+                upload_run(run_start, run_end);
+                run_start = j;
+                run_end   = j + 1;
+            }
+        }
+        if (run_start != kv_cap) {
+            upload_run(run_start, run_end);
+        }
+        prokv_dirty_cells.clear();
+    }
 }
 
 void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
@@ -2802,6 +3166,14 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
     const int64_t n_embd_head_k = hparams.n_embd_head_k(il);
     const int64_t n_cells       = ggml_nelements(k)/n_embd_k_gqa;
 
+    // For PRO-KV, keys already carry their RoPE magnitude (mscale) from insertion; delta-shifting
+    // must apply a unit-magnitude rotation so residual keys and the absolute RoPE basis agree.
+    float shift_attn_factor = rp.attn_factor;
+    if (prokv_enabled) {
+        const float yarn_m = rp.ext_factor != 0.0f ? (1.0f + 0.1f * logf(1.0f / rp.freq_scale)) : 1.0f;
+        shift_attn_factor = yarn_m > 0.0f ? (1.0f / yarn_m) : 1.0f;
+    }
+
     if (!ggml_is_quantized(k->type) && !ggml_needs_scale(k->type) && !rot && !k_equil && !rp.k_norm) {
         // we rotate only the n_rot dimensions
         ggml_tensor * k_rope =
@@ -2813,7 +3185,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
 
         return ggml_rope_ext_inplace(ctx, k_rope,
                 shift, rp.factors, rp.n_rot, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
-                rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+                rp.ext_factor, shift_attn_factor, rp.beta_fast, rp.beta_slow);
     }
 
     // convert to f32 -> RoPE -> convert back, on whole rows as a head is not always a multiple of the block size
@@ -2834,7 +3206,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
 
     tmp = ggml_rope_ext(ctx, tmp,
             shift, rp.factors, rp.n_rot, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
-            rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+            rp.ext_factor, shift_attn_factor, rp.beta_fast, rp.beta_slow);
     if (rp.n_offs > 0) {
         tmp = ggml_rope_set_offset(tmp, rp.n_offs);
     }
@@ -2913,6 +3285,10 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
         return;
+    }
+
+    if (prokv_enabled && get_has_shift()) {
+        throw std::runtime_error("cannot serialize PRO-KV state with pending unapplied K-shift");
     }
 
     if (has_v3_state_binding) {
@@ -3210,6 +3586,26 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             }
         }
     }
+
+    if (prokv_enabled) {
+        if (!prokv_mu_valid) {
+            throw std::runtime_error("cannot serialize non-empty PRO-KV state without valid key mean");
+        }
+        const uint32_t mu_valid = 1u;
+        io.write(&mu_valid, sizeof(mu_valid));
+        const uint32_t has_rope_fp = prokv_rope_fp_valid ? 1u : 0u;
+        io.write(&has_rope_fp, sizeof(has_rope_fp));
+        if (has_rope_fp) {
+            io.write(prokv_rope_fp.data(), prokv_rope_fp.size());
+        }
+        for (const auto & layer : layers) {
+            const uint64_t mu_nbytes = layer.k_prokv_mu ? (uint64_t) ggml_nbytes(layer.k_prokv_mu) : 0u;
+            io.write(&mu_nbytes, sizeof(mu_nbytes));
+            if (layer.k_prokv_mu && mu_nbytes > 0) {
+                io.write_tensor(layer.k_prokv_mu, 0, (size_t) mu_nbytes);
+            }
+        }
+    }
 }
 
 bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in) {
@@ -3224,6 +3620,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         }
 
         seq_rm(dest_seq_id, -1, -1);
+
+        if (prokv_enabled && cells.get_used() > 0) {
+            LLAMA_LOG_ERROR("%s: refusing sequence restore that would overwrite shared PRO-KV mean while other cells remain occupied\n", __func__);
+            return false;
+        }
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 
@@ -3564,6 +3965,44 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
     }
 
+    if (prokv_enabled) {
+        uint32_t mu_valid = 0u;
+        io.read(&mu_valid, sizeof(mu_valid));
+        if (mu_valid != 1u) {
+            LLAMA_LOG_ERROR("%s: non-empty PRO-KV state requires mu_valid == 1 (got %u)\n", __func__, mu_valid);
+            return false;
+        }
+        uint32_t has_rope_fp = 0u;
+        io.read(&has_rope_fp, sizeof(has_rope_fp));
+        if (has_rope_fp > 1u) {
+            LLAMA_LOG_ERROR("%s: invalid PRO-KV rope fingerprint flag (%u)\n", __func__, has_rope_fp);
+            return false;
+        }
+        if (has_rope_fp == 1u) {
+            io.read(prokv_restored_rope_fp.data(), prokv_restored_rope_fp.size());
+            prokv_restored_rope_fp_valid = true;
+        } else {
+            prokv_restored_rope_fp_valid = false;
+        }
+        for (const auto & layer : layers) {
+            uint64_t mu_nbytes_ref = 0u;
+            io.read(&mu_nbytes_ref, sizeof(mu_nbytes_ref));
+            const uint64_t mu_nbytes = layer.k_prokv_mu ? (uint64_t) ggml_nbytes(layer.k_prokv_mu) : 0u;
+            if (mu_nbytes != mu_nbytes_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched PRO-KV mu size (%llu != %llu, layer %u)\n",
+                        __func__, (unsigned long long) mu_nbytes, (unsigned long long) mu_nbytes_ref, layer.il);
+                return false;
+            }
+            if (layer.k_prokv_mu && mu_nbytes > 0) {
+                io.read_tensor(layer.k_prokv_mu, 0, (size_t) mu_nbytes);
+            }
+        }
+        prokv_mu_valid = true;
+        prokv_basis_all_dirty = true;
+        prokv_dirty_cells.clear();
+        std::fill(prokv_basis_pos.begin(), prokv_basis_pos.end(), (llama_pos) -1);
+    }
+
     return true;
 }
 
@@ -3682,6 +4121,7 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
     n_kv = kv->get_size();
+    prokv_init_mu = kv->is_prokv_enabled();
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
@@ -3737,6 +4177,7 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
+    prokv_init_mu = kv->consume_prokv_init_mu();
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
@@ -3824,6 +4265,22 @@ std::vector<ggml_tensor *> llama_kv_cache_context::get_v_equil_inv() const {
 
 std::vector<ggml_tensor *> llama_kv_cache_context::get_o_equil() const {
     return kv->get_o_equil();
+}
+
+bool llama_kv_cache_context::is_prokv_enabled() const {
+    return kv->is_prokv_enabled();
+}
+
+std::vector<ggml_tensor *> llama_kv_cache_context::get_k_prokv_mu() const {
+    return kv->get_k_prokv_mu();
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_prokv_basis(ggml_context * ctx) const {
+    return kv->get_k_prokv_basis(ctx, n_kv);
+}
+
+void llama_kv_cache_context::set_input_prokv_basis(const llama_cparams & cparams) const {
+    kv->set_input_prokv_basis(cparams);
 }
 
 void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {

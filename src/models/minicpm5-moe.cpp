@@ -1901,6 +1901,7 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
                 Qcur = build_rope(Qcur, inp_pos, islot);
                 cb(Qcur, "Qcur_rope", islot);
 
+                Kcur = build_prokv_center_k(inp_attn, Kcur, islot);
                 Kcur = build_rope(Kcur, inp_pos, islot);
                 cb(Kcur, "Kcur_rope", islot);
 
@@ -2337,6 +2338,7 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
             Qcur = build_rope(Qcur, inp_pos, slot);
             cb(Qcur, "Qcur_rope", slot);
 
+            Kcur = build_prokv_center_k(inp_attn, Kcur, slot);
             Kcur = build_rope(Kcur, inp_pos, slot);
             cb(Kcur, "Kcur_rope", slot);
 

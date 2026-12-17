@@ -251,6 +251,12 @@ public:
     std::vector<ggml_tensor *> get_v_equil_inv() const;
     std::vector<ggml_tensor *> get_o_equil() const;
 
+    bool                       is_prokv_enabled() const { return prokv_enabled; }
+    bool                       consume_prokv_init_mu();
+    std::vector<ggml_tensor *> get_k_prokv_mu() const;
+    ggml_tensor *              get_k_prokv_basis(ggml_context * ctx, uint32_t n_kv) const;
+    void                       set_input_prokv_basis(const llama_cparams & cparams) const;
+
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
 
@@ -309,7 +315,27 @@ private:
         ggml_tensor * k_equil     = nullptr;
         ggml_tensor * v_equil_inv = nullptr;
         ggml_tensor * o_equil     = nullptr;
+
+        ggml_tensor * k_prokv_mu  = nullptr; // F32 [head_dim_k, n_head_kv]
     };
+
+    bool prokv_enabled  = false;
+    bool prokv_mu_valid = false;
+    ggml_tensor * k_prokv_basis = nullptr;
+    mutable std::vector<llama_pos> prokv_basis_pos;
+    mutable std::vector<float>     prokv_basis_host;
+    mutable std::vector<uint32_t>  prokv_dirty_cells;
+    mutable bool                   prokv_basis_all_dirty = true;
+    mutable std::vector<float>     prokv_factors_host;
+    mutable bool                   prokv_factors_cached = false;
+    mutable bool                   prokv_rope_checked   = false;
+    mutable bool                   prokv_rope_fp_valid  = false;
+    mutable std::array<uint8_t, 32> prokv_rope_fp       = {};
+    mutable bool                   prokv_restored_rope_fp_valid = false;
+    mutable std::array<uint8_t, 32> prokv_restored_rope_fp      = {};
+
+    void invalidate_prokv_mu_if_empty(bool cleared_data = false);
+    void mark_prokv_basis_all_dirty() const;
 
     bool v_trans = true;  // the value tensor is transposed
 
@@ -504,6 +530,12 @@ public:
     std::vector<ggml_tensor *> get_v_equil_inv() const;
     std::vector<ggml_tensor *> get_o_equil() const;
 
+    bool                       is_prokv_enabled() const;
+    bool                       get_prokv_init_mu() const { return prokv_init_mu; }
+    std::vector<ggml_tensor *> get_k_prokv_mu() const;
+    ggml_tensor *              get_k_prokv_basis(ggml_context * ctx) const;
+    void                       set_input_prokv_basis(const llama_cparams & cparams) const;
+
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
@@ -552,4 +584,6 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    bool prokv_init_mu = false;
 };
