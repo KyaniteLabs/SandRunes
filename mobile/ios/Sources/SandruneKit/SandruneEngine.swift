@@ -13,6 +13,7 @@ public enum SandruneError: Error, Equatable, LocalizedError, Sendable {
     case tokenizeFailed(statusCode: Int32, message: String)
     case decodeFailed(statusCode: Int32, message: String)
     case bufferTooSmall(requiredBytes: Int)
+    case coolingDown
     case modelNotLoaded
     case backendUnavailable
     case internalError(statusCode: Int32, message: String)
@@ -35,6 +36,8 @@ public enum SandruneError: Error, Equatable, LocalizedError, Sendable {
             return "Metal decode failed (\(code)): \(message)"
         case .bufferTooSmall(let requiredBytes):
             return "Output buffer too small; required \(requiredBytes) bytes"
+        case .coolingDown:
+            return "Device is cooling down. Wait for it to cool, then retry."
         case .modelNotLoaded:
             return "No GGUF model is currently loaded"
         case .backendUnavailable:
@@ -85,14 +88,17 @@ public struct SandruneMemoryBudget: Equatable, Sendable {
         safetyHeadroomBytes: UInt64 = SandruneEngine.defaultSafetyHeadroomBytes,
         physicalMemoryBytes: UInt64,
         jetsamAvailableBytes: UInt64,
-        metalRecommendedMaxWorkingSetBytes: UInt64
+        metalRecommendedMaxWorkingSetBytes: UInt64,
+        jetsamQueried: Bool = false
     ) -> SandruneMemoryBudget {
         let effContext = contextSize == 0 ? SandruneEngine.defaultContextSize : contextSize
         let effKVPerToken = kvBytesPerToken == 0 ? SandruneEngine.defaultKVBytesPerToken : kvBytesPerToken
         let effHeadroom = safetyHeadroomBytes == 0 ? SandruneEngine.defaultSafetyHeadroomBytes : safetyHeadroomBytes
 
         let effectiveLimit: UInt64
-        if jetsamAvailableBytes > 0 && metalRecommendedMaxWorkingSetBytes > 0 {
+        if jetsamQueried && jetsamAvailableBytes == 0 {
+            effectiveLimit = 0
+        } else if jetsamAvailableBytes > 0 && metalRecommendedMaxWorkingSetBytes > 0 {
             effectiveLimit = min(jetsamAvailableBytes, metalRecommendedMaxWorkingSetBytes)
         } else if jetsamAvailableBytes > 0 {
             effectiveLimit = jetsamAvailableBytes
@@ -154,8 +160,33 @@ public protocol SandruneNativeBackend: Sendable {
     func freeContext(_ handle: OpaquePointer)
 }
 
+// Keep existing third-party backends source compatible. Only native sessions
+// that advertise these capabilities can receive template or cache operations.
+protocol ChatSessionBackend: SandruneNativeBackend {
+    func usesLFMChat(_ handle: OpaquePointer) -> Bool
+    func resetHistory(_ handle: OpaquePointer)
+    func lastTiming(_ handle: OpaquePointer) -> SandruneReplyTiming?
+}
+
 #if canImport(Sandrune)
-private struct LiveSandruneBackend: SandruneNativeBackend {
+private struct LiveSandruneBackend: ChatSessionBackend {
+    func usesLFMChat(_ handle: OpaquePointer) -> Bool {
+        sandrune_ios_lfm_chat(handle) != 0
+    }
+
+    func resetHistory(_ handle: OpaquePointer) {
+        sandrune_ios_reset_history(handle)
+    }
+
+    func lastTiming(_ handle: OpaquePointer) -> SandruneReplyTiming? {
+        let timing = sandrune_ios_last_timing(handle)
+        guard timing.count > 0 else { return nil }
+        return SandruneReplyTiming(
+            generatedTokens: Int(timing.count), reusedTokens: Int(timing.skipped),
+            timeToFirstToken: timing.first - timing.start, decodeDuration: timing.last - timing.first
+        )
+    }
+
     private static func convertBudget(_ raw: sandrune_ios_memory_budget_t) -> SandruneMemoryBudget {
         SandruneMemoryBudget(
             physicalMemoryBytes: raw.physical_memory_bytes,
@@ -186,6 +217,8 @@ private struct LiveSandruneBackend: SandruneNativeBackend {
     ) -> SandruneError {
         let msg = statusMessage(status)
         switch status {
+        case SANDRUNE_IOS_ERR_HEAT:
+            return .coolingDown
         case SANDRUNE_IOS_ERR_INVALID_ARG:
             return .invalidArgument(msg)
         case SANDRUNE_IOS_ERR_FILE_NOT_FOUND:
@@ -453,6 +486,11 @@ public actor SandruneEngine {
             }
         }
 
+        #if canImport(Sandrune)
+        if backend is LiveSandruneBackend, sandrune_ios_heat_wait() != 0 {
+            throw SandruneError.coolingDown
+        }
+        #endif
         unload()
 
         let result = try backend.initializeContext(
@@ -493,6 +531,41 @@ public actor SandruneEngine {
             temperature: temperature,
             topP: topP
         )
+    }
+
+    // Read timing on the same actor turn as generation, before the handle
+    // can change or another request can overwrite its counters.
+    func generate(
+        draft: String, history: [SandruneChatMessage],
+        maxTokens: Int32, temperature: Float, topP: Float
+    ) throws -> (String, SandruneReplyTiming?) {
+        guard let handle = contextBox?.pointer else { throw SandruneError.modelNotLoaded }
+        guard maxTokens > 0, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw SandruneError.invalidArgument("Enter a prompt and a positive reply length.")
+        }
+        let session = backend as? ChatSessionBackend
+        if history.isEmpty { session?.resetHistory(handle) }
+        let prompt = session?.usesLFMChat(handle) == true
+            ? Self.lfmPrompt(draft, history: history)
+            : draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = try backend.generateText(
+            handle: handle, prompt: prompt, maxTokens: maxTokens,
+            temperature: temperature, topP: topP
+        )
+        return (text, session?.lastTiming(handle))
+    }
+
+    static func lfmPrompt(_ draft: String, history: [SandruneChatMessage]) -> String {
+        var prompt = ""
+        for message in history {
+            switch message.role {
+            case .user: prompt += "<|im_start|>user\n"
+            case .assistant: prompt += "<|im_start|>assistant\n<think></think>"
+            case .system: continue
+            }
+            prompt += message.content + "<|im_end|>\n"
+        }
+        return prompt + "<|im_start|>user\n" + draft + "<|im_end|>\n<|im_start|>assistant\n<think></think>"
     }
 
     public func availableMemoryBytes() async -> UInt64 {
