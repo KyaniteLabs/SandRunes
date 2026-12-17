@@ -45,8 +45,11 @@ public:
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
     ~llama_moe_cache();
 
-    // the experts of w in the cache, nullptr if w is not cached
-    ggml_tensor * get_experts(const ggml_tensor * w) const;
+    // the experts of w on the device of layer il, nullptr if w is not cached there
+    ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const;
+
+    // the experts of w in the caches of all devices
+    std::vector<ggml_tensor *> get_experts_all(const ggml_tensor * w) const;
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 
@@ -60,7 +63,7 @@ public:
             ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
 
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
-    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
+    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const;
 
     // ggml_backend_sched copy callback, returns false if src is not a slot map
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
