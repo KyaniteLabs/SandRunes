@@ -7,7 +7,7 @@ Catches mechanical regressions before code review:
   2. Python AST + pyflakes lint on tools/sandrune/*.py and CLI/TUI scripts
   3. Shell syntax check on tools/sandrune/omarchy/PKGBUILD
   4. README.md dash hygiene (0 em-dashes, 0 en-dashes)
-  5. Version consistency across PKGBUILD, README.md, INDEX.md, llms.txt, docs/sandrune/llms.txt
+  5. Version consistency across PKGBUILD, README.md, CHANGELOG.md, INDEX.md, llms.txt, docs/sandrune/llms.txt
   6. Formal check count consistency across docs vs live verify_formal.py output
   7. IQ4_XS prescale constant sync between mul_mat_vec_iq4_xs.comp and docs
   8. Internal sprint-label leak check across public docs
@@ -46,6 +46,7 @@ PY_FILES = [
 ]
 PUBLIC_DOCS = [
     REPO / "README.md",
+    REPO / "CHANGELOG.md",
     REPO / "AGENTS.md",
     REPO / "llms.txt",
     REPO / "docs/sandrune/INDEX.md",
@@ -177,7 +178,7 @@ def check_doc_sync(errors: list[str], pkg_ver: str | None, formal_count: int | N
     # Version presence across primary release docs
     if pkg_ver:
         ver_tag = f"v{pkg_ver}"
-        for rel in ("README.md", "docs/sandrune/INDEX.md", "llms.txt", "docs/sandrune/llms.txt"):
+        for rel in ("README.md", "CHANGELOG.md", "docs/sandrune/INDEX.md", "llms.txt", "docs/sandrune/llms.txt"):
             txt = (REPO / rel).read_text(encoding="utf-8")
             if ver_tag not in txt:
                 fail(errors, f"{rel} missing current release tag {ver_tag}")
