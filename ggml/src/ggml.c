@@ -56,6 +56,40 @@
 
 static_assert(GGML_VERSION_MAJOR == 1, "major version update requires attending to all [TAG_GGML_VERSION_MAJOR_UPDATE] tags");
 
+#ifdef _MSC_VER
+#if defined(_WIN64)
+static volatile long long g_ggml_graph_mutation_gen = 1;
+#else
+static volatile LONG g_ggml_graph_mutation_gen = 1;
+#endif
+#else
+static uint64_t g_ggml_graph_mutation_gen = 1;
+#endif
+
+uint64_t ggml_graph_mutation_gen(void) {
+#ifdef _MSC_VER
+#if defined(_WIN64)
+    return (uint64_t) InterlockedCompareExchange64(&g_ggml_graph_mutation_gen, 0, 0);
+#else
+    return (uint64_t) InterlockedCompareExchange(&g_ggml_graph_mutation_gen, 0, 0);
+#endif
+#else
+    return __atomic_load_n(&g_ggml_graph_mutation_gen, __ATOMIC_ACQUIRE);
+#endif
+}
+
+void ggml_graph_mutation_bump(void) {
+#ifdef _MSC_VER
+#if defined(_WIN64)
+    InterlockedIncrement64(&g_ggml_graph_mutation_gen);
+#else
+    InterlockedIncrement(&g_ggml_graph_mutation_gen);
+#endif
+#else
+    __atomic_fetch_add(&g_ggml_graph_mutation_gen, 1, __ATOMIC_RELEASE);
+#endif
+}
+
 uint64_t ggml_graph_next_uid(void) {
 #ifdef _MSC_VER
 #if defined(_WIN32)
@@ -4304,6 +4338,7 @@ void ggml_soft_max_add_sinks(
         struct ggml_tensor * sinks) {
     if (!sinks) {
         a->src[2] = NULL;
+        ggml_graph_mutation_bump();
         return;
     }
 
@@ -4313,6 +4348,7 @@ void ggml_soft_max_add_sinks(
     GGML_ASSERT(sinks->type == GGML_TYPE_F32);
 
     a->src[2] = sinks;
+    ggml_graph_mutation_bump();
 }
 
 // ggml_soft_max_ext_back
@@ -5712,6 +5748,7 @@ void ggml_flash_attn_ext_set_sinks(
         struct ggml_tensor * sinks) {
     if (!sinks) {
         a->src[4] = NULL;
+        ggml_graph_mutation_bump();
         return;
     }
 
@@ -5720,6 +5757,7 @@ void ggml_flash_attn_ext_set_sinks(
     GGML_ASSERT(sinks->type == GGML_TYPE_F32);
 
     a->src[4] = sinks;
+    ggml_graph_mutation_bump();
 }
 
 // deprecated
@@ -5801,6 +5839,7 @@ void ggml_flash_attn_ext_set_bias(
     a->src[6] = bias;
     a->src[7] = bias_idxs;
     GGML_ASSERT(ggml_flash_attn_ext_set_bias_validate(a));
+    ggml_graph_mutation_bump();
 }
 
 static bool ggml_flash_attn_ext_set_prokv_validate(const struct ggml_tensor * a) {
@@ -7645,8 +7684,9 @@ static void ggml_compute_backward(
 }
 
 static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_tensor * node, bool compute) {
-    if (node->op != GGML_OP_NONE && compute) {
+    if (node->op != GGML_OP_NONE && compute && ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)) {
         node->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        ggml_graph_mutation_bump();
     }
 
     const size_t node_hash_pos = ggml_hash_find(&cgraph->visited_hash_set, node);
@@ -7669,6 +7709,7 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
     }
 
     // This is the first time we see this node in the current graph.
+    ggml_graph_mutation_bump();
     cgraph->visited_hash_set.keys[node_hash_pos] = node;
     ggml_bitset_set(cgraph->visited_hash_set.used, node_hash_pos);
     cgraph->use_counts[node_hash_pos] = 0;
@@ -7997,6 +8038,7 @@ void ggml_graph_cpy(struct ggml_cgraph * src, struct ggml_cgraph * dst) {
             dst->grad_accs[igrad_dst] = src->grad_accs[igrad_src];
         }
     }
+    ggml_graph_mutation_bump();
 }
 
 struct ggml_cgraph * ggml_graph_dup(struct ggml_context * ctx, struct ggml_cgraph * cgraph, bool force_grads) {
@@ -8058,6 +8100,7 @@ void ggml_graph_clear(struct ggml_cgraph * cgraph) {
     cgraph->n_leafs = 0;
     cgraph->n_nodes = 0;
     ggml_hash_set_reset(&cgraph->visited_hash_set);
+    ggml_graph_mutation_bump();
 }
 
 int ggml_graph_size(struct ggml_cgraph * cgraph) {
@@ -8086,6 +8129,7 @@ void ggml_graph_add_node(struct ggml_cgraph * cgraph, struct ggml_tensor * tenso
     GGML_ASSERT(cgraph->size > cgraph->n_nodes);
     cgraph->nodes[cgraph->n_nodes] = tensor;
     cgraph->n_nodes++;
+    ggml_graph_mutation_bump();
 }
 
 struct ggml_tensor * ggml_graph_get_tensor(const struct ggml_cgraph * cgraph, const char * name) {
@@ -8405,23 +8449,27 @@ void ggml_graph_dump_dot(const struct ggml_cgraph * gb, const struct ggml_cgraph
 void ggml_set_input(struct ggml_tensor * tensor) {
     GGML_ASSERT(tensor->op == GGML_OP_NONE);
     tensor->flags |= GGML_TENSOR_FLAG_INPUT;
+    ggml_graph_mutation_bump();
 }
 
 void ggml_set_output(struct ggml_tensor * tensor) {
     for (struct ggml_tensor * cur = tensor; cur != NULL; cur = cur->view_src) {
         cur->flags |= GGML_TENSOR_FLAG_OUTPUT;
     }
+    ggml_graph_mutation_bump();
 }
 
 void ggml_set_param(struct ggml_tensor * tensor) {
     GGML_ASSERT(tensor->op == GGML_OP_NONE);
     tensor->flags |= GGML_TENSOR_FLAG_PARAM;
+    ggml_graph_mutation_bump();
 }
 
 void ggml_set_loss(struct ggml_tensor * tensor) {
     GGML_ASSERT(ggml_is_scalar(tensor));
     GGML_ASSERT(tensor->type == GGML_TYPE_F32);
     tensor->flags |= GGML_TENSOR_FLAG_LOSS;
+    ggml_graph_mutation_bump();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

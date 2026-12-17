@@ -31,6 +31,8 @@ extern "C" {
 void ggml_print_backtrace(void);
 
 uint64_t ggml_graph_next_uid(void);
+GGML_API uint64_t ggml_graph_mutation_gen(void);
+GGML_API void ggml_graph_mutation_bump(void);
 
 #ifndef MIN
 #    define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -189,6 +191,7 @@ static void ggml_set_op_params(struct ggml_tensor * tensor, const void * params,
     GGML_ASSERT(tensor != NULL); // silence -Warray-bounds warnings
     assert(params_size <= GGML_MAX_OP_PARAMS);
     memcpy(tensor->op_params, params, params_size);
+    ggml_graph_mutation_bump();
 }
 
 static int32_t ggml_get_op_params_i32(const struct ggml_tensor * tensor, uint32_t i) {
@@ -216,11 +219,13 @@ static float ggml_get_op_params_f32(const struct ggml_tensor * tensor, uint32_t 
 static void ggml_set_op_params_i32(struct ggml_tensor * tensor, uint32_t i, int32_t value) {
     assert(i < GGML_MAX_OP_PARAMS / sizeof(int32_t));
     ((int32_t *)(tensor->op_params))[i] = value;
+    ggml_graph_mutation_bump();
 }
 
 static void ggml_set_op_params_f32(struct ggml_tensor * tensor, uint32_t i, float value) {
     assert(i < GGML_MAX_OP_PARAMS / sizeof(float));
     ((float *)(tensor->op_params))[i] = value;
+    ggml_graph_mutation_bump();
 }
 
 struct ggml_map_custom1_op_params {
