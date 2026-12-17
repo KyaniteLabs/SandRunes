@@ -854,11 +854,17 @@ static __global__ void mul_mat_vec_q(
             vgate = (const char *) vgate + kbx_base_bytes;
         }
     }
-    int kbx_row_offsets[rows_per_cuda_block];
+    const char * vx_rows[rows_per_cuda_block];
+    [[maybe_unused]] const char * vgate_rows[rows_per_cuda_block] = {};
 #pragma unroll
     for (int i = 0; i < rows_per_cuda_block; ++i) {
-        const int row_i = (rows_per_cuda_block == 1 || uint32_t(row0 + i) < nrows_x) ? i : 0;
-        kbx_row_offsets[i] = row_i*stride_row_x;
+        const size_t row_off_bytes = ((rows_per_cuda_block == 1 || uint32_t(row0 + i) < nrows_x) ? (size_t) i : (size_t) 0) * stride_row_x * ggml_cuda_type_traits<type>::bs;
+        vx_rows[i] = (const char *) vx + row_off_bytes;
+        if constexpr (has_fusion) {
+            if (use_gate) {
+                vgate_rows[i] = (const char *) vgate + row_off_bytes;
+            }
+        }
     }
 
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
@@ -874,13 +880,13 @@ static __global__ void mul_mat_vec_q(
             constexpr int pf_dist = type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q6_K ? 1 : 2;
             const int kbx_pf = kbx + pf_dist*blocks_per_iter;
             if (kbx_pf < blocks_per_row_x) {
+                const size_t off = (size_t) kbx_pf * ggml_cuda_type_traits<type>::bs;
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
-                    const size_t off = (size_t)(kbx_row_offsets[i] + kbx_pf) * ggml_cuda_type_traits<type>::bs;
-                    ggml_cuda_prefetch_l2((const char *) vx + off);
+                    ggml_cuda_prefetch_l2(vx_rows[i] + off);
                     if constexpr (has_fusion) {
                         if (use_gate) {
-                            ggml_cuda_prefetch_l2((const char *) vgate + off);
+                            ggml_cuda_prefetch_l2(vgate_rows[i] + off);
                         }
                     }
                 }
@@ -893,11 +899,11 @@ static __global__ void mul_mat_vec_q(
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
                 tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], kbx_row_offsets[i] + kbx, kqs);
+                    vx_rows[i], &y[j*stride_col_y + kby], kbx, kqs);
                 if constexpr (has_fusion) {
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_row_offsets[i] + kbx, kqs);
+                            vgate_rows[i], &y[j*stride_col_y + kby], kbx, kqs);
                     }
                 }
             }
@@ -1075,11 +1081,17 @@ static __global__ void mul_mat_vec_q_moe(
             vgate = (const char *) vgate + kbx_base_bytes;
         }
     }
-    int kbx_row_offsets[c_rows_per_block];
+    const char * vx_rows[c_rows_per_block];
+    [[maybe_unused]] const char * vgate_rows[c_rows_per_block] = {};
 #pragma unroll
     for (int i = 0; i < c_rows_per_block; ++i) {
-        const int row_i = (c_rows_per_block == 1 || uint32_t(row0 + i) < nrows_x) ? i : 0;
-        kbx_row_offsets[i] = row_i*stride_row_x;
+        const size_t row_off_bytes = ((c_rows_per_block == 1 || uint32_t(row0 + i) < nrows_x) ? (size_t) i : (size_t) 0) * stride_row_x * ggml_cuda_type_traits<type>::bs;
+        vx_rows[i] = (const char *) vx + row_off_bytes;
+        if constexpr (has_fusion) {
+            if (use_gate) {
+                vgate_rows[i] = (const char *) vgate + row_off_bytes;
+            }
+        }
     }
 
     // partial sum for each thread
@@ -1092,10 +1104,10 @@ static __global__ void mul_mat_vec_q_moe(
 
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
-            tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_row_offsets[i] + kbx, kqs);
+            tmp[i] += vec_dot_q_cuda(vx_rows[i], &y[kby], kbx, kqs);
             if constexpr (has_fusion) {
                 if (use_gate) {
-                    tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_row_offsets[i] + kbx, kqs);
+                    tmp_gate[i] += vec_dot_q_cuda(vgate_rows[i], &y[kby], kbx, kqs);
                 }
             }
         }
