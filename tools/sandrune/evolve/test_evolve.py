@@ -212,7 +212,7 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
         env, dev_args = _vk_env_and_device_args(1)
         self.assertIn("nvidia_icd.json", env)
         self.assertEqual(dev_args, ["--device-match", "NVIDIA"])
-        self.assertEqual(len(DEVICE_PROFILES), 7)
+        self.assertEqual(len(DEVICE_PROFILES), 11)
 
     def test_crossover_resets_mismatched_swizzle_and_bounds(self) -> None:
         import random
@@ -2509,7 +2509,6 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
             k_loop_unroll=0,
             origin="seeded",
         )
-        base_r2_mm_q8 = baseline_genome(rdna2, "mul_mm_scalar", "q8_0", 4096, 64, 4096)
         win_r2_mm_q8 = replace(win_r2_mm_q4k, quant_type="q8_0", k_loop_unroll=1)
         base_r2_mv_q4k = baseline_genome(rdna2, "mul_mat_vecq", "q4_K", 4096, 1, 14336)
         win_r2_mv_q4k = replace(
@@ -3414,6 +3413,185 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
             p2_txt = patch2_p.read_text(encoding="utf-8")
             self.assertIn("MMVQ_Q8_HOIST", p2_txt)
             self.assertIn("mmvq_spec = { 64u, 6u, i + 1, 2u };", p2_txt)
+
+
+class TestMetalEvolution(unittest.TestCase):
+    def test_native_profiles_and_msl(self):
+        from tools.sandrune.evolve.msl_emitter import emit_msl
+        from tools.sandrune.evolve.flywheel import canonical_export_device_name
+        for key, bandwidth in (("a17_pro", 51.2), ("a18_pro", 60.), ("m1", 68.25), ("m4", 120.)):
+            prof = get_device_profile("apple_" + key + "_metal")
+            self.assertEqual(canonical_export_device_name(prof), prof.name)
+            self.assertEqual((prof.driver_backend, prof.warp_size, prof.max_shmem_bytes, prof.peak_bw_gbs),
+                             ("apple_metal", 32, 32768, bandwidth))
+            for op in ("mul_mm_scalar", "mul_mat_vec_fp"):
+                g = KernelGenome(op, "f16", prof.name)
+                source = emit_msl(g)
+                self.assertTrue(source.isascii())
+                self.assertIn("kernel void candidate", source)
+                self.assertFalse(prof.coopmat_support)
+                from tools.sandrune.evolve.flywheel import cert_profile_for_device
+                with self.assertRaises(ValueError):
+                    cert_profile_for_device(prof)
+                with self.assertRaises(ValueError):
+                    emit_msl(replace(g, quant_type="f32", f16acc=1))
+                self.assertIn("using Acc = float", emit_msl(replace(g, quant_type="f32", f16acc=0)))
+                self.assertIn("using Acc = half", source)
+                self.assertIn("using Acc = float", emit_msl(replace(g, f16acc=0)))
+                self.assertEqual("simd_sum" in source, op == "mul_mat_vec_fp")
+                self.assertNotEqual(source, emit_msl(replace(g, block_size=256)))
+                with self.assertRaises(ValueError):
+                    emit_msl(replace(g, block_size=33))
+                with self.assertRaises(ValueError):
+                    emit_msl(replace(g, quant_type="q4_K"))
+
+    def test_independent_axes_and_thresholds(self):
+        from tools.sandrune.evolve.flywheel import diagnose_ceiling_gap
+        from tools.sandrune.test_bench_metal_roof import fixture
+        profile = get_device_profile("apple_a17_pro_metal")
+        def diagnose(ratio, compute=False, attached=True, noisy=False, pool=128):
+            us = 1000 / ratio
+            return diagnose_ceiling_gap(
+                profile, "mul_mm_scalar", "f16", 2048, 512, 4096, us,
+                bytes_moved=1e6 if compute else 32e6, flops=2e9 if compute else 1e6,
+                measured_stream_bw_gbs=32., measured_peak_tflops=2.,
+                roof_receipt=fixture() if attached else None, cold_pool_bytes=pool << 20,
+                samples_us=[us] * 10 + [us * (1.1 if noisy else 1)])
+        uncal = diagnose(1., attached=False)
+        self.assertFalse(uncal.ceiling_proven or uncal.floor_met or uncal.goal_met)
+        self.assertEqual(uncal.calibration_status, "uncalibrated_no_independent_roof")
+        self.assertEqual(uncal.roof_verdict, "uncalibrated")
+        for compute in (True, False):
+            self.assertEqual(diagnose(.995, compute).roof_verdict, "floor_met")
+            self.assertTrue(diagnose(1., compute).ceiling_proven)
+            self.assertEqual(diagnose(1., compute, noisy=True).roof_verdict, "unresolved")
+            self.assertEqual(diagnose(1.006, compute).roof_verdict, "anomaly_over_100")
+            self.assertFalse(diagnose(1., compute, pool=16).ceiling_proven)
+
+    def test_vulkan_receipt_requires_corresponding_samples(self):
+        from tools.sandrune.evolve.flywheel import diagnose_ceiling_gap
+        from tools.sandrune.test_bench_metal_roof import fixture
+        profile = get_device_profile("intel_uhd_gen9")
+        args = (profile, "mul_mat_vec_fp", "f32", 4096, 1, 4096, 1000.)
+        kwargs = dict(roof_receipt=fixture("vulkan"), cold_pool_bytes=128 << 20,
+                      bytes_moved=32e6, flops=1e6)
+        self.assertFalse(diagnose_ceiling_gap(*args, **kwargs).ceiling_proven)
+        self.assertTrue(diagnose_ceiling_gap(*args, **kwargs, samples_us=[1000.] * 11).ceiling_proven)
+        with self.assertRaises(ValueError):
+            diagnose_ceiling_gap(*args, **kwargs, samples_us=[999.] * 11)
+
+    def test_profile_and_pair_mismatches(self):
+        from tools.sandrune.evolve.cli import _ceiling_report
+        from tools.sandrune.test_bench_metal_roof import fixture
+        for backend, profile in (("vulkan", "nvidia_turing"), ("metal", "apple_a17_pro_metal")):
+            data = fixture(backend)
+            pair = dict(ok=True, a_parity_ok=True, b_parity_ok=True, ab_parity_ok=True,
+                        timing_source="gpu_timestamp", device_name=data["device"]["name"],
+                        device_uuid=data["device"]["device_uuid"], generated_at=data["generated_at"])
+            receipt = dict(device=profile, backend=backend, eval_kind="hardware", map_elites_abba=pair,
+                           map_elites_best=dict(feasible=True, eval_kind="hardware"))
+            for field in ("a_parity_ok", "b_parity_ok", "ab_parity_ok"):
+                pair[field] = False
+                self.assertFalse(_ceiling_report(receipt, data, backend)["ceiling_proven"])
+                pair[field] = True
+            wrong = dict(receipt, backend="metal" if backend == "vulkan" else "vulkan")
+            self.assertEqual(_ceiling_report(wrong, data, backend)["calibration_status"],
+                             "uncalibrated_backend_mismatch")
+            if backend == "vulkan":
+                for vendor, name in ((0x8086, "Intel UHD Graphics 630"), (0x10de, "GeForce RTX 4090")):
+                    data["device"].update(vendor_id=vendor, name=name)
+                    pair.update(device_name=name)
+                    self.assertEqual(_ceiling_report(receipt, data, backend)["calibration_status"],
+                                     "uncalibrated_profile_device_mismatch")
+                data["device"]["name"] = pair["device_name"] = "GeForce RTX 2060"
+            pair["generated_at"] = "2000-01-01T00:00:00Z"
+            with self.assertRaises(RuntimeError):
+                _ceiling_report(receipt, data, backend)
+
+    def test_cli_calibrates_fresh_pair_and_rechecks_archive(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import json
+        from unittest.mock import patch
+        from tools.sandrune.evolve.cli import main
+        from tools.sandrune.test_bench_metal_roof import fixture
+        data = fixture()
+        us = (4096 * 4096 * 2 + 4096 * 6) / 32000
+        variant = dict(median_us=us, gflops=2 * 4096**2 / us / 1000, nmse=0., parity_ok=True)
+        pair = dict(a=variant, b=variant, ab_parity_ok=True, max_ab_diff=0., speedup_pct=0.,
+                    samples_a_us=[us] * 11, samples_b_us=[us] * 11, cold_pool_bytes=128 << 20,
+                    cache_assisted=False, device_uuid=data["device"]["device_uuid"],
+                    device_name=data["device"]["name"], timing_source="gpu_timestamp")
+        def runner(cmd, **kwargs):
+            import hashlib
+            options = dict(zip(cmd[1::2], cmd[2::2]))
+            power = dict(thermal_state=0, low_power=False)
+            result = dict(pair, mode="abba", generated_at=data["generated_at"],
+                          op=options["--op"], invocation_id=options["--invocation-id"],
+                          dtype="f16", m=4096, n=1, k=4096, seed=42, device_index=0,
+                          dispatch_geometry={}, baab_alternation=True, cold_pool_slots=4,
+                          cold_pool_visited_slots=4, cold_pool_mib=128, effective_iters=12,
+                          working_set_bytes=(128 << 20) + 4096 * 6, slc_bytes=24 << 20,
+                          power_before=power, power_after=power, throttled=False, low_power=False)
+            for key, suffix in (("a", ""), ("b", "-b")):
+                src = Path(options["--source" + suffix]).read_bytes()
+                result[f"source_{key}_sha256"] = hashlib.sha256(src).hexdigest()
+                result["dispatch_geometry"][key] = {
+                    name: int(options["--" + name + suffix]) for name in ("tg", "bm", "bn")}
+            return json.dumps(result)
+
+        with tempfile.TemporaryDirectory() as td:
+            archive, path = Path(td) / "archive.json", Path(td) / "roof.json"
+            path.write_text(json.dumps(data))
+            common = ["--backend", "metal", "--archive", str(archive)]
+            attached = common + ["--roof-receipt", str(path)]
+            with patch("tools.sandrune.evolve.metal_campaign.subprocess.check_output",
+                       side_effect=runner), redirect_stdout(StringIO()) as output:
+                command = ["evolve", *attached, "--op", "mul_mat_vec_fp", "--quant", "f16",
+                           "--device", "apple_a17_pro_metal", "--n", "1", "--k", "4096",
+                           "--budget", "2", "--rounds", "11", "--no-random", "--metal-runner", "fixture"]
+                main(command)
+            self.assertTrue(json.loads(output.getvalue())["ceiling_proven"])
+            original = archive.read_bytes()
+            for change in (
+                lambda d: d.update(ab_parity_ok=False),
+                lambda d: d["b"].update(parity_ok=False),
+                lambda d: d["a"].update(parity_ok=False),
+                lambda d: d["b"].update(gflops=9999.),
+                lambda d: d.update(source_a_sha256="f" * 64),
+                lambda d: d.update(source_b_sha256="f" * 64),
+                lambda d: d.update(m=2048),
+                lambda d: d.update(invocation_id="replay"),
+                lambda d: d.update(baab_alternation=False),
+                lambda d: d["dispatch_geometry"]["a"].update(tg=7),
+                lambda d: d.update(throttled=True),
+                lambda d: d["power_after"].update(low_power=True),
+                lambda d: d.update(device_uuid="f" * 32),
+                lambda d: d.update(timing_source="host_wall_clock"),
+                lambda d: d.update(cache_assisted=True),
+                lambda d: d.update(generated_at="2000-01-01T00:00:00Z"),
+            ):
+                calls = []
+                def corrupt_final(cmd, **kwargs):
+                    calls.append(cmd)
+                    result = json.loads(runner(cmd))
+                    if len(calls) == 3:
+                        change(result)
+                    return json.dumps(result)
+                with patch("tools.sandrune.evolve.metal_campaign.subprocess.check_output",
+                           side_effect=corrupt_final), self.assertRaises(RuntimeError):
+                    main(command)
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(archive.read_bytes(), original)
+            for flags, verdict in ((common, "uncalibrated"), (attached, "goal_met")):
+                with redirect_stdout(StringIO()) as output:
+                    main(["archive-report", *flags])
+                self.assertIn(f'"roof_verdict": "{verdict}"', output.getvalue())
+            data["device"]["device_uuid"] = "f" * 32
+            path.write_text(json.dumps(data))
+            with redirect_stdout(StringIO()) as output:
+                main(["archive-report", *attached])
+            self.assertIn("uncalibrated_device_mismatch", output.getvalue())
 
 
 if __name__ == "__main__":

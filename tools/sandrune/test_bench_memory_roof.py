@@ -95,6 +95,7 @@ def make_valid_receipt() -> dict[str, Any]:
             "layout_efficiency_pct": 71.8212,
         },
     }
+    from datetime import datetime, timezone
     fma_sweep = []
     for fpb in bmr.FMA_SWEEP_POINTS:
         bytes_sz = 67108864
@@ -114,6 +115,8 @@ def make_valid_receipt() -> dict[str, Any]:
         })
     peak_gflops = max(x["achieved_gflops"] for x in fma_sweep)
     return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "cache_assisted": False,
         "schema_version": bmr.SCHEMA_VERSION,
         "units": "GB/s (1e9 B/s), GFLOP/s (1e9 FLOP/s), FLOP/B",
         "device": {
@@ -323,11 +326,11 @@ def test_physics_saturation_calibration() -> None:
 
     # 98.99% fails floor; 99.0% passes floor; 99.9% passes goal; >100.5% flags anomaly_over_100
     check(bmr.compute_physics_saturation(98.99, 100.0)["roof_verdict"] == "below_floor", "98.99% must fail floor")
-    check(bmr.compute_physics_saturation(99.00, 100.0)["roof_verdict"] == "floor_met", "99.00% must meet floor")
-    check(bmr.compute_physics_saturation(99.89, 100.0)["roof_verdict"] == "floor_met", "99.89% is floor_met")
-    check(bmr.compute_physics_saturation(99.90, 100.0)["roof_verdict"] == "goal_met", "99.90% must meet goal")
+    check(bmr.compute_physics_saturation(99.00, 100.0, ci95_low_gbs=99.00)["roof_verdict"] == "floor_met", "99.00% must meet floor")
+    check(bmr.compute_physics_saturation(99.89, 100.0, ci95_low_gbs=99.89)["roof_verdict"] == "floor_met", "99.89% is floor_met")
+    check(bmr.compute_physics_saturation(99.90, 100.0, ci95_low_gbs=99.90)["roof_verdict"] == "goal_met", "99.90% must meet goal")
     check(
-        bmr.compute_physics_saturation(100.50, 100.0, cold_pool_bytes=128 * 1024 * 1024)["roof_verdict"] == "goal_met",
+        bmr.compute_physics_saturation(100.50, 100.0, ci95_low_gbs=99.90, cold_pool_bytes=128 * 1024 * 1024)["roof_verdict"] == "goal_met",
         "100.50% with >=64 MiB cold pool within goal tolerance",
     )
     check(

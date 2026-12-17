@@ -144,6 +144,11 @@ class AbbaResult:
     cold_pool_slots: int = 1
     cold_pool_bytes: Optional[int] = None
     cache_assisted: Optional[bool] = None
+    samples_b_us: Tuple[float, ...] = ()
+    device_name: str = ""
+    generated_at: str = ""
+    device_uuid: str = ""
+    timing_source: str = ""
 
 
 def _opt_int(d: Mapping[str, Any], key: str) -> Optional[int]:
@@ -195,7 +200,10 @@ def _req_finite_float(
 ) -> float:
     if type(val) not in (int, float):
         raise ValueError(f"{name} must be int or float, got {val!r} ({type(val).__name__})")
-    fval = float(val)
+    try:
+        fval = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"{name} exceeds finite float range") from exc
     if not math.isfinite(fval):
         raise ValueError(f"{name} must be finite, got {val!r}")
     if strictly_positive and fval <= 0.0:
@@ -923,6 +931,11 @@ def parse_abba_result_json(data: Mapping[str, Any], est_mib: float) -> AbbaResul
     if not isinstance(a, Mapping) or not isinstance(b, Mapping):
         raise ValueError("ABBA JSON fields 'a' and 'b' must be mappings")
     return AbbaResult(
+        samples_b_us=tuple(sb),
+        device_name=data.get("device_name", ""),
+        generated_at=data.get("generated_at", ""),
+        device_uuid=data.get("device_uuid", ""),
+        timing_source=data.get("timing_source", ""),
         ok=True,
         a_parity_ok=_req_strict_bool(a, "parity_ok"),
         b_parity_ok=_req_strict_bool(b, "parity_ok"),

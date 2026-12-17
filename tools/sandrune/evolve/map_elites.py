@@ -274,7 +274,6 @@ def _seed_structured_candidates(
                     continue
                 if wm % tm != 0 or wn % tn != 0 or (bm // wm) * (bn // wn) != (bs // ws):
                     continue
-                import math
 
                 swz_a = CuTeSwizzle(1, 3, 4, int(math.log2(bm)), 5)
                 cand = KernelGenome(
@@ -517,9 +516,11 @@ def run_evolution_campaign(
     compare_random: bool = True,
     iters: int = 10,
     rounds: int = 5,
-    abba_rounds: int = 6,
+    abba_rounds: int = 11,
     archive_path: Optional[Path] = None,
     surrogate: Optional[OnlineRidgeSurrogate] = None,
+    cold_pool_mib: int = 0,
+    certify: bool = False,
 ) -> Dict[str, Any]:
     """
     Run Constrained MAP-Elites with GF(2) + static pre-filtering against equal-budget
@@ -729,9 +730,10 @@ def run_evolution_campaign(
     me_best = local_arch.best_entry(rkey, feasible_only=True) or local_arch.best_entry(rkey, feasible_only=False) or base_entry
     me_em = emit_and_compile(me_best.genome, profile)
     me_abba: Optional[AbbaResult] = None
-    if me_best.genome.genome_id() != base_g.genome_id():
+    if certify or me_best.genome.genome_id() != base_g.genome_id():
         me_abba = run_remote_abba(
             base_g, base_ver.emitted, me_best.genome, me_em,
+            cold_pool_mib=cold_pool_mib,
             m=m, n=n, k=k, gpu_index=gpu_index, warmup=3, iters=iters, rounds=abba_rounds, seed=seed, profile=profile,
         )
     me_wall_s = time.time() - t0
@@ -784,6 +786,7 @@ def run_evolution_campaign(
         if rnd_best_g.genome_id() != base_g.genome_id():
             rnd_abba = run_remote_abba(
                 base_g, base_ver.emitted, rnd_best_g, rnd_best_em,
+                cold_pool_mib=cold_pool_mib,
                 m=m, n=n, k=k, gpu_index=gpu_index, warmup=3, iters=iters, rounds=abba_rounds, seed=seed, profile=profile,
             )
         rnd_summary = {

@@ -5,6 +5,7 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <ctime>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -68,6 +69,7 @@ VK_DEFINE_HANDLE(VkFence);
 constexpr VkResult VK_SUCCESS = 0;
 constexpr VkDeviceSize VK_WHOLE_SIZE = ~0ULL;
 constexpr uint32_t VK_API_VERSION_1_3 = (0u << 29) | (1u << 22) | (3u << 12) | 0u;
+constexpr uint32_t VK_API_VERSION_1_1 = (1u << 22) | (1u << 12);
 constexpr uint32_t VK_API_VERSION_1_2 = (0u << 29) | (1u << 22) | (2u << 12) | 0u;
 
 constexpr VkStructureType VK_STRUCTURE_TYPE_APPLICATION_INFO = 0;
@@ -2054,6 +2056,20 @@ static std::pair<double, double> bootstrap_ci95_speedup(
     return {spds[25], spds[std::min(spds.size() - 1, size_t(975))]};
 }
 
+static std::string generated_at_utc() {
+    const std::time_t now = std::time(nullptr);
+    std::tm utc{};
+#ifdef _WIN32
+    if (gmtime_s(&utc, &now)) throw std::runtime_error("UTC clock unavailable");
+#else
+    if (!gmtime_r(&now, &utc)) throw std::runtime_error("UTC clock unavailable");
+#endif
+    char stamp[32];
+    if (!std::strftime(stamp, sizeof stamp, "%Y-%m-%dT%H:%M:%SZ", &utc))
+        throw std::runtime_error("invalid UTC time");
+    return stamp;
+}
+
 int main(int argc, char** argv) {
     std::string mode = "eval";
     std::string op = "mul_mm";  // "mul_mm" | "mul_mat_vecq" | "mul_mat_vec_fp"
@@ -2229,6 +2245,36 @@ int main(int argc, char** argv) {
             if (device_index < 0 || uint32_t(device_index) >= pd_count) throw std::runtime_error("device_index out of range");
             pd = pds[device_index];
             vk.vkGetPhysicalDeviceProperties(pd, &pd_props);
+        }
+
+        // Match vk_roof_probe's physical device UUID for independent calibration.
+        struct DeviceID {
+            VkStructureType sType;
+            void *pNext;
+            uint8_t uuid[16], driver[16], luid[8];
+            uint32_t mask, valid;
+        } id{};
+        id.sType = VkStructureType(1000071004);
+        struct Properties2 {
+            VkStructureType sType;
+            void *pNext;
+            VkPhysicalDeviceProperties properties;
+        } props2{VkStructureType(1000059001), &id, {}};
+        using GetProps2 = void (VKAPI_PTR *)(VkPhysicalDevice, Properties2 *);
+        auto get_props = reinterpret_cast<GetProps2>(vk.vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceProperties2"));
+        if (!get_props) {
+            get_props = reinterpret_cast<GetProps2>(vk.vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceProperties2KHR"));
+        }
+        const uint8_t *uuid = pd_props.pipelineCacheUUID;
+        if (get_props && pd_props.apiVersion >= VK_API_VERSION_1_1) {
+            get_props(pd, &props2);
+            if (std::any_of(id.uuid, id.uuid + 16, [](uint8_t b) { return b != 0; })) uuid = id.uuid;
+        }
+        std::string device_uuid;
+        for (unsigned i = 0; i < 16; ++i) {
+            const uint8_t byte = uuid[i];
+            device_uuid += "0123456789abcdef"[byte >> 4];
+            device_uuid += "0123456789abcdef"[byte & 15];
         }
 
         uint32_t ext_count = 0;
@@ -2569,6 +2615,8 @@ int main(int argc, char** argv) {
             std::cout << "{"
                       << "\"mode\":\"eval\""
                       << ",\"effective_iters\":" << effective_iters
+                      << ",\"generated_at\":\"" << generated_at_utc() << "\""
+                      << ",\"device_uuid\":\"" << device_uuid << "\""
                       << ",\"device_name\":\"" << json_escape(pd_props.deviceName) << "\""
                       << ",\"max_shmem_bytes\":" << pd_props.limits.maxComputeSharedMemorySize
                       << ",\"timestamp_period\":" << pd_props.limits.timestampPeriod
@@ -2723,6 +2771,8 @@ int main(int argc, char** argv) {
                       << ",\"ci95_low_pct\":" << ci95_low_pct
                       << ",\"ci95_high_pct\":" << ci95_high_pct
                       << ",\"ci95_width_pct\":" << ci95_width_pct
+                      << ",\"generated_at\":\"" << generated_at_utc() << "\""
+                      << ",\"device_uuid\":\"" << device_uuid << "\""
                       << ",\"device_name\":\"" << json_escape(pd_props.deviceName) << "\""
                       << ",\"timing_source\":\"" << (use_gpu_ts ? "gpu_timestamp" : "host_wall_clock") << "\""
                       << ",\"vram_peak_mib\":" << (double(vt.peak_bytes) / 1048576.0)

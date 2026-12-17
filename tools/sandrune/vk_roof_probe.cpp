@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <ctime>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -858,6 +859,7 @@ struct ScopedMappedMemory {
 };
 
 struct TimingStats {
+    std::vector<double> samples;
     double median_us = 0.0;
     double iqr_us = 0.0;
     double p95_us = 0.0;
@@ -1110,6 +1112,7 @@ static TimingStats summarize_samples(std::vector<double> samples) {
     double p75 = percentile_sorted(samples, 0.75);
     double p95 = percentile_sorted(samples, 0.95);
     TimingStats st;
+    st.samples = samples;
     st.median_us = med;
     st.iqr_us = std::max(0.0, p75 - p25);
     st.p95_us = std::max(med, p95);
@@ -1488,6 +1491,20 @@ static ProbeArgs parse_args(int argc, char** argv) {
         throw std::runtime_error("--spv-dir is required");
     }
     return a;
+}
+
+static std::string generated_at_utc() {
+    const std::time_t now = std::time(nullptr);
+    std::tm utc{};
+#ifdef _WIN32
+    if (gmtime_s(&utc, &now)) throw std::runtime_error("UTC clock unavailable");
+#else
+    if (!gmtime_r(&now, &utc)) throw std::runtime_error("UTC clock unavailable");
+#endif
+    char stamp[32];
+    if (!std::strftime(stamp, sizeof stamp, "%Y-%m-%dT%H:%M:%SZ", &utc))
+        throw std::runtime_error("invalid UTC time");
+    return stamp;
 }
 
 int main(int argc, char** argv) {
@@ -2019,6 +2036,16 @@ int main(int argc, char** argv) {
 
         // Emit strict machine-readable JSON.
         std::cout << "{\n";
+        auto emit_samples = [](const TimingStats &stats) {
+            std::cout << "    \"samples_us\": [";
+            for (size_t i = 0; i < stats.samples.size(); ++i) {
+                std::cout << (i ? ", " : "") << fmt_f(stats.samples[i], 9);
+            }
+            std::cout << "],\n";
+        };
+        std::cout << "  \"generated_at\": \"" << generated_at_utc() << "\",\n";
+        std::cout << "  \"cache_assisted\": " << (size_bytes < (64ULL << 20) ? "true" : "false") << ",\n";
+        std::cout << "  \"backend\": \"vulkan\", \"validation_ok\": true,\n";
         std::cout << "  \"schema_version\": \"sandrunes.silicon_roof.v1\",\n";
         std::cout << "  \"units\": \"GB/s (1e9 B/s), GFLOP/s (1e9 FLOP/s), FLOP/B\",\n";
         std::cout << "  \"device\": {\n";
@@ -2059,6 +2086,7 @@ int main(int argc, char** argv) {
         std::cout << "  },\n";
         std::cout << "  \"stream_read_uvec4\": {\n";
         std::cout << "    \"bytes\": " << size_bytes << ",\n";
+        emit_samples(st_read);
         std::cout << "    \"median_us\": " << fmt_f(st_read.median_us, 4) << ",\n";
         std::cout << "    \"iqr_us\": " << fmt_f(st_read.iqr_us, 4) << ",\n";
         std::cout << "    \"p95_us\": " << fmt_f(st_read.p95_us, 4) << ",\n";
@@ -2066,6 +2094,7 @@ int main(int argc, char** argv) {
         std::cout << "  },\n";
         std::cout << "  \"stream_read_unroll4\": {\n";
         std::cout << "    \"bytes\": " << size_bytes << ",\n";
+        emit_samples(st_read_unroll4);
         std::cout << "    \"median_us\": " << fmt_f(st_read_unroll4.median_us, 4) << ",\n";
         std::cout << "    \"iqr_us\": " << fmt_f(st_read_unroll4.iqr_us, 4) << ",\n";
         std::cout << "    \"p95_us\": " << fmt_f(st_read_unroll4.p95_us, 4) << ",\n";
@@ -2073,6 +2102,7 @@ int main(int argc, char** argv) {
         std::cout << "  },\n";
         std::cout << "  \"stream_copy_uvec4\": {\n";
         std::cout << "    \"bytes\": " << copy_bytes << ",\n";
+        emit_samples(st_copy);
         std::cout << "    \"median_us\": " << fmt_f(st_copy.median_us, 4) << ",\n";
         std::cout << "    \"iqr_us\": " << fmt_f(st_copy.iqr_us, 4) << ",\n";
         std::cout << "    \"p95_us\": " << fmt_f(st_copy.p95_us, 4) << ",\n";
@@ -2115,6 +2145,7 @@ int main(int argc, char** argv) {
             std::cout << "      \"flops_per_byte\": " << f.flops_per_byte << ",\n";
             std::cout << "      \"bytes\": " << f.bytes << ",\n";
             std::cout << "      \"flops\": " << f.flops << ",\n";
+            emit_samples(f.stats);
             std::cout << "      \"median_us\": " << fmt_f(f.stats.median_us, 4) << ",\n";
             std::cout << "      \"iqr_us\": " << fmt_f(f.stats.iqr_us, 4) << ",\n";
             std::cout << "      \"p95_us\": " << fmt_f(f.stats.p95_us, 4) << ",\n";
