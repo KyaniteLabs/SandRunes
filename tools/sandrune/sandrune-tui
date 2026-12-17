@@ -3,7 +3,7 @@
 sandrune-tui -- Flagship zero-dependency terminal UI for SandRunes.
 
 Pure Python 3 standard library (curses) -- zero third-party dependencies.
-Silica Reticle visual aesthetic with HiDPI 2x4 Unicode Braille standing-wave
+Lithographic Cymatics visual aesthetic with HiDPI 2x4 Unicode Braille standing-wave
 instrumentation and four focused views:
   1 Overview   Hardware, 2x4 Braille Chladni wave, memory/thermal & services
   2 Models     Memory budget meter & local GGUF/kloop/keng inventory
@@ -12,8 +12,8 @@ instrumentation and four focused views:
 
 Keybindings:
   1 / 2 / 3 / 4  Switch view (Overview, Models, Fleet, Evolve)
-  w              Cycle Chladni standing-wave mode (2,3) (3,5) (4,5) (3,7)
-  p              Pause / resume standing-wave animation
+  p              Pause / resume artwork
+  v / Ctrl-V     Dictate locally with Vosk, then review before sending
   j / k / Up/Dn  Move selection (or adjust Evolve candidate)
   a              Show `sandrune advise` popup for selected model
   d              Show `sandrune doctor` popup
@@ -38,6 +38,7 @@ import importlib.machinery
 import importlib.util
 import json
 import math
+import itertools
 import os
 import re
 import shutil
@@ -176,7 +177,9 @@ REFERENCE_FLEET: tuple[dict[str, object], ...] = (
     },
 )
 
-# Color pair IDs (Silica Reticle oxidized copper & warm slate palette, 256-color with 16-color fallback)
+# Color pair IDs (Lithographic Cymatics oxidized copper & warm slate palette, 256-color with 16-color fallback)
+C_EUV = 9
+C_GOLD = 10
 C_DEFAULT = 0
 C_ACCENT = 1        # Oxidized copper -- primary accent, active tabs, wave core
 C_OK = 2            # Green -- FITS_CLEAN, active service, 0x6f active
@@ -311,6 +314,79 @@ class Snapshot:
     evolve: EvolveSummary = field(default_factory=EvolveSummary)
     fleet: list[FleetRecord] = field(default_factory=list)
     recommend: str = ""  # lazy live Recommend line (best latest-catalog model for this host)
+    vram: dict[str, Any] | None = None
+
+
+@dataclass
+class ChatStream:
+    thinking: str = ""
+    answer: str = ""
+    count: int = 0
+    busy: bool = False
+    error: str = ""
+    cancelled: threading.Event = field(default_factory=threading.Event)
+
+    def receive(self, response):
+        # Only the display consumes SSE. Neither channel enters the recipe SDK.
+        while not self.cancelled.is_set():
+            line = response.readline(65537)
+            if not line:
+                raise ValueError("Chat stream ended before [DONE]")
+            if len(line) > 65536:
+                raise ValueError("Oversized chat event")
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                return
+            event = json.loads(data)
+            if not isinstance(event, dict):
+                continue
+            if event.get("error"):
+                raise ValueError(str(event["error"])[:256])
+            usage = event.get("usage")
+            details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
+            tokens = details.get("reasoning_tokens") if isinstance(details, dict) else None
+            if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0:
+                self.count = tokens
+            choices = event.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                continue
+            delta = choices[0].get("delta")
+            if not isinstance(delta, dict):
+                continue
+            thought = delta.get("reasoning_content")
+            if isinstance(thought, str) and thought:
+                self.thinking = (self.thinking + _sanitize_text(thought))[-512:]
+                self.count += 1
+            content = delta.get("content")
+            if isinstance(content, str) and content:
+                self.answer = (self.answer + _sanitize_text(content))[-512:]
+
+    def request(self, prompt):
+        conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=30)
+        try:
+            body = json.dumps({"messages": [{"role": "user", "content": prompt}],
+                               "stream": True, "max_tokens": 1024})
+            conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+            with conn.getresponse() as response:
+                if response.status != 200:
+                    raise ValueError(f"Chat HTTP {response.status}: {response.read(256).decode(errors='replace')}")
+                self.receive(response)
+        except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError, KeyError) as exc:
+            self.error = _sanitize_text(str(exc))
+        finally:
+            conn.close()
+            self.busy = False
+
+    def ticker(self, width):
+        thought = f"[THINK {self.count:02d}t] "
+        answer = "[STREAM] "
+
+        def tail(tag, text):
+            return (tag + text[max(0, len(text) + len(tag) - width):])[:width]
+        return (tail(thought, self.thinking),
+                tail(answer, self.error or self.answer or ("waiting..." if self.busy else "idle")))
 
 
 @dataclass
@@ -320,6 +396,7 @@ class CodeModeState:
     error: str = ""
     selected: int = 0
     result_lines: list[str] = field(default_factory=list)
+    chat: ChatStream = field(default_factory=ChatStream)
     editing: bool = False
     draft: str = ""
     speech: Any = None
@@ -358,9 +435,9 @@ class CodeModeState:
             self.stop_speech()
             self.open = self.editing = False
             return True
-        if not self.editing and ch not in (ord("v"), ord("i")):
+        if not self.editing and ch not in (22, ord("v"), ord("i"), ord("/")):
             return False
-        if not self.editing and ch == ord("i"):
+        if not self.editing and ch in (ord("i"), ord("/")):
             self.editing = True
         elif ch == 22 or (not self.editing and ch == ord("v")):
             if self.listening:
@@ -383,8 +460,8 @@ class CodeModeState:
         elif ch in (10, 13, curses.KEY_ENTER):
             if self.listening:
                 self.stop_speech()
-            elif self.draft.strip():
-                self.result_lines = _send_prompt(self.draft)
+            elif self.draft.strip() and not self.chat.busy:
+                self.chat = _send_prompt(self.draft)
         elif ch in (curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_HOME, curses.KEY_END,
                     8, 127, curses.KEY_BACKSPACE, curses.KEY_DC) or 32 <= ch < 127:
             self.stop_speech()
@@ -420,18 +497,22 @@ def _load_dictation():
 
 
 def _send_prompt(draft):
-    conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=30)
-    try:
-        body = json.dumps({"model": "local", "messages": [{"role": "user", "content": draft}]})
-        conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
-        response = conn.getresponse()
-        if response.status != 200:
-            return [f"[ERR] Local model returned HTTP {response.status}"]
-        return json.loads(response.read(1048576))["choices"][0]["message"]["content"].splitlines()
-    except Exception:
-        return ["[ERR] Check llama-server on 127.0.0.1:8080."]
-    finally:
-        conn.close()
+    chat = ChatStream(busy=True)
+    threading.Thread(target=chat.request, args=(draft,), daemon=True).start()
+    return chat
+
+
+def live_wave_mode(snap: Snapshot, cm: CodeModeState | None = None) -> int:
+    """Use the highest measured tier. Listening counts as active input."""
+    roof = snap.evolve.best_roof_pct or 0.0
+    vk = snap.vulkan
+    if roof >= GOAL_PCT or (vk.coopmat_status == "ACTIVE" and _is_apple_device(vk.device, vk.driver)):
+        return 3
+    if roof >= FLOOR_PCT or (cm and cm.chat.busy and cm.chat.thinking and not cm.chat.answer):
+        return 2
+    if (cm and (cm.listening or cm.chat.busy)) or any(u.active == "active" for u in snap.units):
+        return 1
+    return 0
 
 
 def _exe_name(binary: str) -> str:
@@ -1319,7 +1400,7 @@ def recommend_summary_line(snap: Snapshot, task: str = "general", ctx: int = 819
         import model_recommender  # noqa: PLC0415
 
         vk = snap.vulkan
-        vram_guard = _probe_tui_vram_guard(vk.device)
+        vram_guard = _vram(snap)
         hw = model_recommender.build_hardware_profile(
             vk={
                 "device": vk.device,
@@ -1457,7 +1538,9 @@ def draw_code_mode_overlay(stdscr: curses.window, cm: CodeModeState) -> None:
 
     inner_w = max(4, pw - 4)
     row = py + 1
-    last_row = py + ph - 2
+    last_row = py + ph - 4
+    for offset, line in enumerate(cm.chat.ticker(inner_w)):
+        safe_addstr(stdscr, last_row + 1 + offset, px + 2, line, curses.color_pair(C_EUV) if not offset else accent)
     recipes = [] if cm.editing else code_mode_recipes(cm.manifest)
     if cm.editing:
         pos = len(cm.draft) if cm.cursor is None else cm.cursor
@@ -1518,7 +1601,7 @@ def draw_code_mode_overlay(stdscr: curses.window, cm: CodeModeState) -> None:
 
 
 # -----------------------------------------------------------------------------
-# HiDPI 2x4 Unicode Braille Standing-Wave & Vernier Instruments (v4.1)
+# HiDPI 2x4 Unicode Braille Standing-Wave & Vernier Instruments (v6.0)
 # -----------------------------------------------------------------------------
 
 def braille_bar(pct: float, width: int) -> str:
@@ -1538,11 +1621,150 @@ def braille_bar(pct: float, width: int) -> str:
     return "".join(chars)
 
 
+WORDMARK = (
+    '\u2591\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u2591\u2588\u2588\u2588\u2588\u2588\u2557\u2591\u2588\u2588\u2588\u2557\u2591\u2591\u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u2591\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u2591\u2588\u2588\u2557\u2591\u2591\u2591\u2588\u2588\u2557\u2588\u2588\u2588\u2557\u2591\u2591\u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u2591\u2588\u2588\u2588\u2588\u2588\u2588\u2557',
+    '\u2588\u2588\u2554\u2550\u2550\u2550\u2550\u255d\u2588\u2588\u2554\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2557\u2591\u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2554\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2551\u2591\u2591\u2591\u2588\u2588\u2551\u2588\u2588\u2588\u2588\u2557\u2591\u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2550\u2550\u2550\u255d\u2588\u2588\u2554\u2550\u2550\u2550\u2550\u255d',
+    '\u255a\u2588\u2588\u2588\u2588\u2588\u2557\u2591\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2551\u2588\u2588\u2554\u2588\u2588\u2557\u2588\u2588\u2551\u2588\u2588\u2551\u2591\u2591\u2588\u2588\u2551\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255d\u2588\u2588\u2551\u2591\u2591\u2591\u2588\u2588\u2551\u2588\u2588\u2554\u2588\u2588\u2557\u2588\u2588\u2551\u2588\u2588\u2588\u2588\u2588\u2557\u2591\u2591\u255a\u2588\u2588\u2588\u2588\u2588\u2557\u2591',
+    '\u2591\u255a\u2550\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2554\u2550\u2550\u2588\u2588\u2551\u2588\u2588\u2551\u255a\u2588\u2588\u2588\u2588\u2551\u2588\u2588\u2551\u2591\u2591\u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2551\u2591\u2591\u2591\u2588\u2588\u2551\u2588\u2588\u2551\u255a\u2588\u2588\u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2550\u255d\u2591\u2591\u2591\u255a\u2550\u2550\u2550\u2588\u2588\u2557',
+    '\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255d\u2588\u2588\u2551\u2591\u2591\u2588\u2588\u2551\u2588\u2588\u2551\u2591\u255a\u2588\u2588\u2588\u2551\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255d\u2588\u2588\u2551\u2591\u2591\u2588\u2588\u2551\u255a\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255d\u2588\u2588\u2551\u2591\u255a\u2588\u2588\u2588\u2551\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255d',
+)
+
+QUADRANTS = " \u2598\u259d\u2580\u2596\u258c\u259e\u259b\u2597\u259a\u2590\u259c\u2584\u2599\u259f\u2588"
+BLOCKS = " \u258f\u258e\u258d\u258c\u258b\u258a\u2589\u2588"
+ASCII_MAP = str.maketrans("\u250c\u2510\u2514\u2518\u2500\u2502\u253c\u252c\u2534\u2524\u251c\u25c6\u2591\u2554\u2550\u2557\u255a\u255d\u2551\u2026\u25cf\u2503", "++++-|+++++*.+=+++|.o|")
+ASCII_MAP.update({0x2800 + i: " .:-=+*#@"[bin(i).count("1")] for i in range(256)})
+ASCII_MAP.update({ord(ch): " .:+#"[bin(i).count("1")] for i, ch in enumerate(QUADRANTS)})
+ASCII_MAP.update(str.maketrans(BLOCKS, " .:-=+*#@"))
+
+
+def _terminal_text(text: str) -> str:
+    locale = os.getenv("LC_ALL") or os.getenv("LC_CTYPE") or os.getenv("LANG")
+    if locale in ("C", "POSIX") or (getattr(sys.stdout, "encoding", None) or "utf-8").lower() not in ("utf-8", "utf8"):
+        return text.translate(ASCII_MAP).encode("ascii", "replace").decode()
+    return text
+
+
 def progress_bar(ratio: float, width: int) -> str:
-    w = max(4, width)
-    clamped = max(0.0, min(1.0, ratio))
-    filled = int(round(clamped * w))
-    return "█" * filled + "░" * (w - filled)
+    width = max(0, width)
+    full, part = divmod(round(min(1, max(0, ratio)) * width * 8), 8)
+    return (BLOCKS[8] * full + (BLOCKS[part] if part else "")).ljust(width)
+
+
+def _vram(snap: Snapshot) -> dict[str, Any]:
+    if snap.vram is None:
+        snap.vram = _probe_tui_vram_guard(snap.vulkan.device)
+    return snap.vram
+
+
+def meters(snap: Snapshot, width: int) -> str:
+    guard = _vram(snap)
+    total, free = guard.get("total_gib"), guard.get("free_gib")
+    name = "VRAM"
+    if guard.get("backend") == "uma":
+        name, total, free = "RAM", snap.mem.total_gib, snap.mem.available_gib
+    used = 100 * (1 - free / total) if total and free is not None else None
+    cells = max(4, (width - 40) // 2)
+
+    def meter(label, pct):
+        if pct is None:
+            return f"{label} pending"
+        return f"{label} [{progress_bar(pct / 100, cells)}] {pct:.1f}%"
+
+    return meter("Silicon Roof", snap.evolve.best_roof_pct).ljust(width // 2 + 3) + meter(name, used)
+
+
+def sunlight(x: int, row: int, frame: float) -> int:
+    distance = abs(x - row * 3 - ((frame * 1.4) % 96 - 12))
+    if distance < 2.6:
+        return C_WAVE_BRIGHT
+    if distance < 5.5:
+        return C_EUV
+    return C_GOLD if row < 2 else C_ACCENT if row < 4 else C_DIM
+
+
+def chladni(cols, rows, mode, frame, previous=None, blend=1.0):
+    """Blend plate displacements before thresholding the eight dots per cell."""
+    def axes(index):
+        m, n = BRAILLE_WAVE_MODES[index]
+        def axis(size):
+            return [(math.cos(m * t), math.cos(n * t))
+                    for t in (math.pi * (2 * i / (size - 1) - 1) for i in range(size))]
+        return axis(cols * 2), axis(rows * 4)
+
+    xs, ys = axes(mode)
+    morph = previous is not None and blend < 1
+    if morph:
+        old_x, old_y = axes(previous)
+        blend = blend * blend * (3 - 2 * blend)
+    tol = 0.21 + 0.025 * math.sin(frame * 0.1)
+    dots = ((1, 8), (2, 16), (4, 32), (64, 128))
+    grid = [[0] * cols for _ in range(rows)]
+    for y, (c, d) in enumerate(ys):
+        for x, (a, b) in enumerate(xs):
+            z = a * d - b * c
+            if morph:
+                a0, b0 = old_x[x]
+                c0, d0 = old_y[y]
+                z = blend * z + (1 - blend) * (a0 * d0 - b0 * c0)
+            if abs(z) < tol:
+                grid[y // 4][x // 2] |= dots[y % 4][x % 2]
+    return ["".join(chr(0x2800 + bits) for bits in row) for row in grid]
+
+
+def dunes(cols, frame):
+    grid = [[0] * cols for _ in range(4)]
+    for x in range(cols * 2):
+        crest = 4.6 - 2.2 * math.sin(x * .14 + frame * .0224) - .7 * math.cos(x * .24 - frame * .0128)
+        for y in range(8):
+            if y >= crest or (y < crest - .6 and (x - int(frame * 1.2) + y * 17) % 29 == 0):
+                grid[y // 2][x // 2] |= 1 << (2 * (y % 2) + x % 2)
+    return ["".join(QUADRANTS[mask] for mask in row) for row in grid]
+
+
+def inspection(width, mode, frame, previous=None, blend=1.0):
+    """Yield positioned spans shared by the snapshot and curses renderers."""
+    w = max(50, int(width))
+    die_w = min(22, max(16, w // 3))
+    left = max(12, (w - die_w) // 2)
+    mid = max(12, w - left - die_w)
+    right = max(0, w - left - mid)
+    l_slot = max(4, left - 1)
+    m_slot = max(4, mid - 1)
+    m, n = BRAILLE_WAVE_MODES[mode]
+    yield 0, 0, f"2x4 BRAILLE CHLADNI ({m},{n})"[:l_slot], C_GOLD
+    yield 0, left, "2x2 QUADRANT WIND DUNES"[:m_slot], C_GOLD
+    yield 0, left + mid, "MACRO DIE 128x128"[:right], C_GOLD
+    for y, line in enumerate(chladni(max(4, left - 2), 5, mode, frame, previous, blend)):
+        yield y + 1, 0, line[:l_slot], C_WAVE_BRIGHT if y == 2 else C_GOLD
+    for y, line in enumerate(dunes(max(4, mid - 2), frame)):
+        yield y + 1, left, line[:m_slot], (C_WAVE_BRIGHT, C_GOLD, C_ACCENT, C_ACCENT)[y]
+    yield 5, left, "SiO2  ->  Si  ->  EUV"[:m_slot], C_DIM
+    die = ("  \u252c \u252c \u252c \u252c \u252c \u252c \u252c", "\u2524\u250c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u2510\u251c DRAM", "\u2524\u2502  128x128  \u2502\u251c ROOF",
+           "\u2524\u2514\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u253c\u2500\u2518\u251c 0x6F", "  \u2534 \u2534 \u2534 \u2534 \u2534 \u2534 \u2534")
+    pin = int(frame / 2) % 14
+    for y, line in enumerate(die):
+        clipped = line[:right]
+        if y == (0 if pin < 7 else 4):
+            x = 2 + 2 * min(pin, 13 - pin)
+            if x < len(clipped):
+                if x > 0:
+                    yield y + 1, left + mid, clipped[:x], C_DIM
+                yield y + 1, left + mid + x, clipped[x], C_EUV
+                if x + 1 < len(clipped):
+                    yield y + 1, left + mid + x + 1, clipped[x + 1:], C_DIM
+            else:
+                yield y + 1, left + mid, clipped, C_DIM
+        else:
+            yield y + 1, left + mid, clipped, C_DIM if y in (0, 4) else C_ACCENT
+
+
+def banner_spans(frame):
+    for y, line in enumerate(WORDMARK):
+        def color(x):
+            return C_DIM if line[x] == "\u2591" else sunlight(x, y, frame)
+        for pair, group in itertools.groupby(range(len(line)), color):
+            xs = list(group)
+            yield y, xs[0], line[xs[0]:xs[-1] + 1], pair
 
 
 def _braille_wave_grid(
@@ -1680,7 +1902,7 @@ def render_braille_wave(
 def render_vernier_line(width: int, pct: float | None) -> str:
     """Render a crisp 98.0-100.0% vernier scale with floor 99.0% and goal 99.9% ticks."""
     w = max(16, width)
-    chars = ["─"] * w
+    chars = ["\u2500"] * w
 
     def idx_of(v: float) -> int:
         clamped = max(98.0, min(100.0, v))
@@ -1688,12 +1910,12 @@ def render_vernier_line(width: int, pct: float | None) -> str:
 
     floor_i = idx_of(FLOOR_PCT)
     goal_i = idx_of(GOAL_PCT)
-    chars[0] = "├"
-    chars[-1] = "┤"
-    chars[floor_i] = "│"
-    chars[goal_i] = "┃"
+    chars[0] = "\u251c"
+    chars[-1] = "\u2524"
+    chars[floor_i] = "\u2502"
+    chars[goal_i] = "\u2503"
     if pct is not None and 98.0 <= pct <= 100.0:
-        chars[idx_of(pct)] = "◆"
+        chars[idx_of(pct)] = "\u25c6"
     return "".join(chars)
 
 
@@ -1736,7 +1958,7 @@ def _clip_line(line: str, width: int) -> str:
             return line
         if width <= 3:
             return line[:width]
-        return line[: width - 1] + "…"
+        return line[: width - 1] + "\u2026"
 
     vis_len = len(_ANSI_CSI_RE.sub("", line))
     if vis_len <= width:
@@ -1770,7 +1992,7 @@ def _clip_line(line: str, width: int) -> str:
         seen_vis += take
 
     if width > 3:
-        out.append("…")
+        out.append("\u2026")
     if sgr_active:
         out.append("\x1b[0m")
     return "".join(out)
@@ -1780,11 +2002,26 @@ def render_once(
     snap: Snapshot,
     use_color: bool = False,
     view: str = "overview",
-    wave_mode: int = 1,
     width: int = 80,
+    theme: str = "auto",
 ) -> str:
     """Render a clean, non-interactive snapshot (works without a TTY)."""
+    use_color = use_color and not os.getenv("NO_COLOR")
+    wave_mode = live_wave_mode(snap)
+    palette = _palette(theme)
+
+    def styled(spans, height):
+        lines = [""] * height
+        offsets = [0] * height
+        for y, x, text, pair in spans:
+            lines[y] += " " * (x - offsets[y]) + ansi(f"38;5;{palette[pair - 1]}", text)
+            offsets[y] = x + len(text)
+        return lines
+
     def ansi(code: str, text: str) -> str:
+        if code in ("33;1", "32;1", "31;1", "90"):
+            pair = {"33;1": C_ACCENT, "32;1": C_OK, "31;1": C_ERR, "90": C_DIM}[code]
+            code = f"38;5;{palette[pair - 1]}"
         return f"\033[{code}m{text}\033[0m" if use_color else text
 
     w = max(50, int(width))
@@ -1813,24 +2050,17 @@ def render_once(
     nav_line = "  ".join(nav_parts)
 
     lines: list[str] = []
+    if not compact:
+        lines.extend(styled(banner_spans(20), 5))
+    brand = ansi("33;1", "\u25c6 SANDRUNES")
     lines.append(
-        f"{ansi('33;1', '◆ SANDRUNES')}  {vk.device}{bw_s}  |  {coop_styled}  |  PWR:{power_src}"
+        f"{brand}  {vk.device}{bw_s}  |  {coop_styled}  |  PWR:{power_src}"
     )
     lines.append(nav_line)
-    lines.append("─" * w)
+    lines.append("\u2500" * w)
 
     if view_norm == "overview":
         roof_pct = snap.evolve.best_roof_pct
-        wave_cols = max(24, w - 4)
-        wave_rows = 4 if not compact else 3
-        wave_lines = render_braille_wave(
-            cols=wave_cols,
-            rows=wave_rows,
-            mode_idx=wave_mode,
-            phase=0.65,
-            pct=roof_pct,
-            kind="compute",
-        )
         if compact:
             roof_hdr = (
                 f"Roof {roof_pct:.1f}% | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%"
@@ -1852,12 +2082,15 @@ def render_once(
                 )
             )
         lines.append(ansi("33;1", f"Standing Wave  MODE ({mn},{mm})  [2x4 Braille]"))
-        for wl in wave_lines:
-            lines.append(f"  {wl}")
+        if compact:
+            lines.extend("  " + wl for wl in chladni(w - 4, 3, wave_mode, 20))
+        else:
+            lines.extend(styled(inspection(w, wave_mode, 20), 6))
+        lines.append(meters(snap, w))
         vernier_w = max(20, w - 20)
         lines.append(f"  98.0 {render_vernier_line(vernier_w, roof_pct)} 100.0%")
         lines.append(f"  {roof_hdr}")
-        lines.append("─" * w)
+        lines.append("\u2500" * w)
 
         used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
         bar = braille_bar(used_ratio * 100.0, 20 if not compact else 12)
@@ -1914,7 +2147,7 @@ def render_once(
         lines.append(f"  [{braille_bar(used_ratio * 100.0, bar_w)}] {used_ratio * 100.0:5.1f}% used")
         dirs_note = ", ".join(compact_path(d) for d in snap.model_dirs) if snap.model_dirs else "none found"
         lines.append(f"  Dirs: {dirs_note}")
-        lines.append("─" * w)
+        lines.append("\u2500" * w)
         if snap.models:
             lines.append(f"  {'SIZE':>9s}  {'FIT':<12s}  MODEL")
             for m in snap.models:
@@ -1932,7 +2165,7 @@ def render_once(
         else:
             bar_w = 24
             lines.append(f"  {'Machine':<16s} {'Kernel':<7s} {'0':<1s}{' ' * max(1, bar_w - 4)}{'250':>3s}  Rate")
-        lines.append("─" * w)
+        lines.append("\u2500" * w)
         for rec in snap.fleet:
             pct_bar = min(100.0, (rec.bw_gbs / 250.0) * 100.0) if rec.bw_gbs is not None else 0.0
             b_str = braille_bar(pct_bar, bar_w)
@@ -1941,7 +2174,7 @@ def render_once(
                 lines.append(f"  {rec.short[:12]:<12s} {rec.kernel[:5]:<5s} {b_str} {val_s}")
             else:
                 lines.append(f"  {rec.short:<16s} {rec.kernel:<7s} {b_str}  {val_s}")
-        lines.append("─" * w)
+        lines.append("\u2500" * w)
         if compact:
             lines.append("  *SLC=cache-assisted; DRAM=reference bus.")
         else:
@@ -1962,12 +2195,11 @@ def render_once(
             history=ev.climb_history if ev.climb_history else None,
             candidate=ev.best_roof_pct,
         )
-        for wl in wave_lines:
-            lines.append(f"  {wl}")
+        lines.extend("  " + wl for wl in wave_lines)
         vernier_w = max(20, w - 20)
         lines.append(f"  98.0 {render_vernier_line(vernier_w, ev.best_roof_pct)} 100.0%")
         lines.append(f"  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%  |  2x4 Braille climb")
-        lines.append("─" * w)
+        lines.append("\u2500" * w)
         if ev.has_runs:
             lines.append(f"  Receipts : {ev.receipt_count} (latest: {ev.latest_source})")
             if ev.total_candidates > 0:
@@ -2000,50 +2232,43 @@ def render_once(
             lines.append("  Checked: ~/.cache/sandrune/ and tools/sandrune/evolve/receipts/")
             lines.append("  Run `python3 -m tools.sandrune.evolve` to generate receipts.")
 
-    lines.append("─" * w)
+    lines.append("\u2500" * w)
     lines.append(
-        "Keys: [1-4] view  [w] wave  [j/k] move  [a] advise  [d] doctor  [c] code  [r] refresh  [?] help  [q] quit"
+        "Keys: [1-4] view   [p] pause  [c] code  [v] voice  [?] help  [q] quit"
     )
-    return "\n".join(_clip_line(line, w) for line in lines)
+    return _terminal_text("\n".join(_clip_line(line, w) for line in lines))
 
 
 # -----------------------------------------------------------------------------
-# Curses TUI renderer (Silica Reticle aesthetic)
+# Curses TUI renderer (Lithographic Cymatics aesthetic)
 # -----------------------------------------------------------------------------
 
-def init_colors() -> None:
-    if not HAS_CURSES or curses is None or not curses.has_colors():
+def _palette(theme, colors=256):
+    if theme == "auto":
+        bg = os.getenv("COLORFGBG", "").split(";")[-1]
+        theme = "light" if bg in ("7", "15", "230", "231", "255") else "dark"
+    if colors < 256:
+        return (3, 2, 3, 1, 5, 0, 7, 4, 6, 3) if theme == "light" else (3, 2, 3, 1, 5, 7, 0, 7, 6, 3)
+    if theme == "light":
+        return (130, 22, 94, 88, 90, 239, 231, 233, 24, 94)
+    return (209, 114, 221, 203, 183, 247, 232, 230, 87, 222)
+
+
+def init_colors(theme="auto") -> None:
+    if not HAS_CURSES or os.getenv("NO_COLOR") or not curses.has_colors():
         return
     curses.start_color()
+    if curses.COLORS < 8:
+        return
+    palette = _palette(theme, curses.COLORS)
     try:
         curses.use_default_colors()
         bg = -1
     except curses.error:
-        bg = curses.COLOR_BLACK
-
-    use_256 = getattr(curses, "COLORS", 8) >= 256
-    copper = 209 if use_256 else curses.COLOR_YELLOW
-    copper_bright = 216 if use_256 else curses.COLOR_YELLOW
-    muted = 245 if use_256 else curses.COLOR_WHITE
-
-    try:
-        curses.init_pair(C_ACCENT, copper, bg)
-        curses.init_pair(C_OK, curses.COLOR_GREEN, bg)
-        curses.init_pair(C_WARN, curses.COLOR_YELLOW, bg)
-        curses.init_pair(C_ERR, curses.COLOR_RED, bg)
-        curses.init_pair(C_META, curses.COLOR_MAGENTA, bg)
-        curses.init_pair(C_DIM, muted, bg)
-        curses.init_pair(C_SELECT, curses.COLOR_BLACK, copper)
-        curses.init_pair(C_WAVE_BRIGHT, copper_bright, bg)
-    except curses.error:
-        curses.init_pair(C_ACCENT, curses.COLOR_YELLOW, bg)
-        curses.init_pair(C_OK, curses.COLOR_GREEN, bg)
-        curses.init_pair(C_WARN, curses.COLOR_YELLOW, bg)
-        curses.init_pair(C_ERR, curses.COLOR_RED, bg)
-        curses.init_pair(C_META, curses.COLOR_MAGENTA, bg)
-        curses.init_pair(C_DIM, curses.COLOR_BLUE, bg)
-        curses.init_pair(C_SELECT, curses.COLOR_BLACK, curses.COLOR_YELLOW)
-        curses.init_pair(C_WAVE_BRIGHT, curses.COLOR_YELLOW, bg)
+        bg = curses.COLOR_WHITE if palette[6] in (7, 231) else curses.COLOR_BLACK
+    for pair, fg in enumerate(palette, 1):
+        if pair < curses.COLOR_PAIRS:
+            curses.init_pair(pair, fg, palette[0] if pair == C_SELECT else bg)
 
 
 def safe_addstr(win: curses.window, y: int, x: int, text: str, attr: int = 0) -> None:
@@ -2053,7 +2278,14 @@ def safe_addstr(win: curses.window, y: int, x: int, text: str, attr: int = 0) ->
     avail = w - x - (1 if y == h - 1 else 0)
     if avail <= 0:
         return
-    clipped = text[:avail]
+    clipped = _terminal_text(text[:avail])
+    if not clipped.isascii():
+        # A double-width glyph can reach the reserved cell after character clipping.
+        for i, char in enumerate(clipped):
+            avail -= 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+            if avail < 0:
+                clipped = clipped[:i]
+                break
     try:
         win.addstr(y, x, clipped, attr)
     except curses.error:
@@ -2078,13 +2310,13 @@ def draw_box(
     if h < 2 or w < 4:
         return
 
-    top = "╭" + "─" * (w - 2) + "╮"
-    bot = "╰" + "─" * (w - 2) + "╯"
+    top = "\u250c" + "\u2500" * (w - 2) + "\u2510"
+    bot = "\u2514" + "\u2500" * (w - 2) + "\u2518"
     safe_addstr(win, y, x, top, border_attr)
     safe_addstr(win, y + h - 1, x, bot, border_attr)
     for row in range(y + 1, y + h - 1):
-        safe_addstr(win, row, x, "│", border_attr)
-        safe_addstr(win, row, x + w - 1, "│", border_attr)
+        safe_addstr(win, row, x, "\u2502", border_attr)
+        safe_addstr(win, row, x + w - 1, "\u2502", border_attr)
     if title:
         t = f" {title} "
         if len(t) < w - 4:
@@ -2222,14 +2454,19 @@ def draw_dashboard(
     list_offset: int,
     status_msg: str,
     view: str = "overview",
-    wave_mode: int = 1,
+    wave_mode: int | None = None,
     phase: float = 0.65,
     candidate_pct: float = 99.7,
+    paused: bool = False,
+    previous: int | None = None,
+    blend: float = 1.0,
 ) -> int:
     stdscr.erase()
+    if wave_mode is None:
+        wave_mode = live_wave_mode(snap)
     h, w = stdscr.getmaxyx()
     if h < 14 or w < 50:
-        safe_addstr(stdscr, 0, 0, "◆ SANDRUNES -- terminal too small (need >= 50x14)", curses.color_pair(C_WARN))
+        safe_addstr(stdscr, 0, 0, "\u25c6 SANDRUNES -- terminal too small (need >= 50x14)", curses.color_pair(C_WARN))
         safe_addstr(stdscr, 1, 0, f"Current: {w}x{h}  |  Press 'q' to quit", curses.A_DIM)
         stdscr.refresh()
         return list_offset
@@ -2250,9 +2487,14 @@ def draw_dashboard(
 
     # -- Row 0: Header Bar ----------------------------------------------------
     bw_s = f" ({vk.peak_bw_gbs:.0f} GB/s)" if (vk.peak_bw_gbs and not compact) else ""
+    frame = phase * 6
+    header_y = 5 if not compact and h >= 21 and view_norm == "overview" else 0
+    if header_y:
+        for y, x, text, pair in banner_spans(frame):
+            safe_addstr(stdscr, y, (w - len(WORDMARK[0])) // 2 + x, text, curses.color_pair(pair))
     dev_s = _clip_line(vk.device, 18 if compact else (34 if wide else 24))
-    title_left = f" ◆ SANDRUNES  {dev_s}{bw_s} "
-    safe_addstr(stdscr, 0, 0, title_left, accent_b)
+    title_left = f" \u25c6 SANDRUNES  {dev_s}{bw_s} "
+    safe_addstr(stdscr, header_y, 0, title_left, accent_b)
 
     coop_label = f" {cm_tag}:{vk.coopmat_status} "
     coop_attr = (
@@ -2263,8 +2505,8 @@ def draw_dashboard(
     pwr_label = f" {power_src} "
     pwr_attr = curses.color_pair(C_OK) if power_src == "AC" else curses.color_pair(C_WARN)
     right_x = max(len(title_left) + 1, w - len(coop_label) - len(pwr_label) - 1)
-    safe_addstr(stdscr, 0, right_x, coop_label, coop_attr)
-    safe_addstr(stdscr, 0, right_x + len(coop_label), pwr_label, pwr_attr)
+    safe_addstr(stdscr, header_y, right_x, coop_label, coop_attr)
+    safe_addstr(stdscr, header_y, right_x + len(coop_label), pwr_label, pwr_attr)
 
     # -- Row 1: View Navigation Bar -------------------------------------------
     nx = 1
@@ -2272,40 +2514,32 @@ def draw_dashboard(
         label = f" {idx} {VIEW_TITLES[vkey]} " if not compact else f" {idx}:{VIEW_TITLES[vkey][:4]} "
         is_act = vkey == view_norm
         attr = (curses.color_pair(C_SELECT) | curses.A_BOLD) if is_act else dim
-        safe_addstr(stdscr, 1, nx, label, attr)
+        safe_addstr(stdscr, header_y + 1, nx, label, attr)
         nx += len(label) + 1
     if not compact:
         mode_tag = f"MODE ({mn},{mm})  2x4 Braille"
         if nx + len(mode_tag) + 2 < w:
-            safe_addstr(stdscr, 1, w - len(mode_tag) - 1, mode_tag, dim)
+            safe_addstr(stdscr, header_y + 1, w - len(mode_tag) - 1, mode_tag, dim)
 
-    body_top = 2
+    body_top = header_y + 2
     body_bot = h - 1
     body_h = max(6, body_bot - body_top)
 
     if view_norm == "overview":
-        wave_h = 6 if (body_h >= 16 and not compact) else 5
-        roof_pct = snap.evolve.best_roof_pct
-        foot_l = (
-            f"Roof {roof_pct:.1f}% | Floor {FLOOR_PCT:.1f}% | DRAM"
-            if roof_pct is not None
-            else (f"DRAM ref {vk.peak_bw_gbs:.1f} GB/s | Floor {FLOOR_PCT:.1f}%" if vk.peak_bw_gbs else f"Floor {FLOOR_PCT:.1f}% | DRAM")
-        )
-        foot_r = f"Goal {GOAL_PCT:.1f}%" if not compact else ""
-        _draw_braille_widget(
-            stdscr,
-            y=body_top,
-            x=0,
-            h=wave_h,
-            w=w,
-            title=f"Standing Wave  MODE ({mn},{mm})",
-            footer_left=foot_l,
-            footer_right=foot_r,
-            mode_idx=wave_mode,
-            phase=phase,
-            pct=roof_pct,
-            kind="compute",
-        )
+        if not compact and body_h >= 13:
+            wave_h = 7
+            for y, x, text, pair in inspection(w, wave_mode, frame, previous, blend):
+                safe_addstr(stdscr, body_top + y, x, text, curses.color_pair(pair))
+            safe_addstr(stdscr, body_top + 6, 0, meters(snap, w), curses.color_pair(C_OK))
+        else:
+            wave_h = 5
+            roof_pct = snap.evolve.best_roof_pct
+            roof = f"Roof {roof_pct:.1f}%" if roof_pct is not None else "Roof pending"
+            footer = f"{roof} | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%"
+            draw_box(stdscr, body_top, 0, wave_h, w, f"Standing Wave  MODE ({mn},{mm})", dim, accent_b)
+            for y, line in enumerate(chladni(w - 4, wave_h - 3, wave_mode, frame, previous, blend)):
+                safe_addstr(stdscr, body_top + 1 + y, 2, line, accent)
+            safe_addstr(stdscr, body_top + wave_h - 2, 2, _clip_line(footer, w - 4), dim)
 
         card_y = body_top + wave_h
         card_h = 6
@@ -2345,7 +2579,7 @@ def draw_dashboard(
 
         rem_y = card_y + card_h
         rem_h = body_bot - rem_y
-        if rem_h >= 4:
+        if rem_h >= 3:
             svc_rows = min(max(1, len(snap.units)), 2 if rem_h < 9 else 3)
             svc_h = min(rem_h, svc_rows + 2)
             draw_box(stdscr, rem_y, 0, svc_h, w, title=f"Services ({len(snap.units)})", border_attr=dim, title_attr=accent_b)
@@ -2357,7 +2591,7 @@ def draw_dashboard(
                         if u.sub == "running"
                         else (curses.color_pair(C_ERR) if u.active == "failed" else curses.color_pair(C_WARN))
                     )
-                    safe_addstr(stdscr, rem_y + 1 + i, 2, f"● {st:14s}", st_attr)
+                    safe_addstr(stdscr, rem_y + 1 + i, 2, f"\u25cf {st:14s}", st_attr)
                     safe_addstr(stdscr, rem_y + 1 + i, 19, _clip_line(u.name, max(1, w - 21)), curses.A_NORMAL)
             else:
                 safe_addstr(stdscr, rem_y + 1, 2, "No active sandrune-* or llama* units (idle)", dim)
@@ -2409,7 +2643,7 @@ def draw_dashboard(
                 tag_col = f"{m.tag:<12s}"
                 name_col = f"{m.display_name}{shard}"
                 if idx == selected:
-                    row_text = f"▸ {size_col}  {tag_col}  {name_col}"
+                    row_text = f"\u25b8 {size_col}  {tag_col}  {name_col}"
                     padded = row_text.ljust(max(0, w - 3))[: max(0, w - 3)]
                     safe_addstr(stdscr, y_pos, 1, padded, curses.color_pair(C_SELECT) | curses.A_BOLD)
                 else:
@@ -2441,7 +2675,8 @@ def draw_dashboard(
             pct_b = min(100.0, (rec.bw_gbs / 250.0) * 100.0) if rec.bw_gbs is not None else 0.0
             b_str = braille_bar(pct_b, bar_w)
             rate_s = f"{rec.bw_gbs:5.1f}{'*' if rec.slc else ' '}" if rec.bw_gbs is not None else "  n/a "
-            line = f"{'▸' if idx == sel_f else ' '} {rec.short:<14s} {rec.kernel:<6s} {b_str}  {rate_s}"
+            pointer = "\u25b8" if idx == sel_f else " "
+            line = f"{pointer} {rec.short:<14s} {rec.kernel:<6s} {b_str}  {rate_s}"
             attr = (curses.color_pair(C_SELECT) | curses.A_BOLD) if idx == sel_f else (accent if rec.is_local else curses.A_NORMAL)
             safe_addstr(stdscr, body_top + 2 + r_i, 1, _clip_line(line.ljust(w - 3) if idx == sel_f else line, w - 3), attr)
 
@@ -2519,7 +2754,7 @@ def draw_dashboard(
                 sp_s = f"+{ent.speedup_pct:.1f}%" if ent.speedup_pct is not None else (
                     f"{ent.roof_pct:.1f}%" if ent.roof_pct is not None else ent.note
                 )
-                safe_addstr(stdscr, row, 2, _clip_line(f"• {ent.regime}  [{sp_s}]  ({ent.source})", w - 4), curses.A_NORMAL)
+                safe_addstr(stdscr, row, 2, _clip_line(f"\u2022 {ent.regime}  [{sp_s}]  ({ent.source})", w - 4), curses.A_NORMAL)
                 row += 1
         else:
             safe_addstr(stdscr, info_y + 1, 2, _clip_line("No evolution receipts found in ~/.cache/sandrune/ or tools/sandrune/evolve/.", w - 4), dim)
@@ -2534,14 +2769,12 @@ def draw_dashboard(
                 )
 
     # -- Bottom Keybind / Status Bar ------------------------------------------
-    if compact:
-        keys_bar = " [1-4] [w] wave [c] code [r] ref [?] [q] quit"
-    elif w < 100:
-        keys_bar = " [1-4] view [w] wave [j/k] [a] advise [d] doctor [c] code [?] help [q] quit"
-    else:
-        keys_bar = (
-            " [1-4] view [w] wave [j/k] move [a] advise [d] doctor [r] refresh [c] code [?] help [q] quit"
-        )
+    motion = "resume" if paused else "pause"
+    keys_bar = f" [1-4] [v] mic [p] {motion} [c] code [?] [q] quit"
+    if not compact:
+        keys_bar = f" [1-4] view [p] {motion} [c] code [v] voice [r] refresh [?] help [q] quit"
+    if w >= 110:
+        keys_bar += " [a] advise [d] doctor"
     safe_addstr(stdscr, h - 1, 0, keys_bar, accent)
     if status_msg:
         msg = f" {status_msg} "
@@ -2551,12 +2784,13 @@ def draw_dashboard(
     return list_offset
 
 
-HELP_TEXT = """SandRunes TUI Keybindings (Silica Reticle v4.1)
+HELP_TEXT = """SandRunes TUI Keybindings (Lithographic Cymatics v6.0)
 
   1 / 2 / 3 / 4   Switch view: Overview, Models, Fleet, Evolve
-  w               Cycle 2x4 Braille Chladni wave mode:
-                    0:(2,3)  1:(3,5)  2:(4,5)  3:(3,7)
-  p               Pause or resume standing-wave animation
+  p               Pause or resume all artwork
+  v / Ctrl-V      Local Vosk mic. Enter stops, Esc cancels. Review before sending.
+  /               In Code Mode, chat with local llama-server on port 8080
+                  THINK counts reasoning deltas until the server reports tokens
   j / k / Up / Dn Move row selection (or nudge Evolve candidate +/-0.1%)
   g / G           Jump to top / bottom of list
   a               Run `sandrune advise` for selected model
@@ -2579,7 +2813,7 @@ def run_tui(
     models_dir: str | None,
     interval: float,
     initial_view: str = "overview",
-    initial_wave_mode: int = 1,
+    theme: str = "auto",
 ) -> None:
     cm = CodeModeState()
     suspend = getattr(signal, "SIGTSTP", None)
@@ -2594,7 +2828,7 @@ def run_tui(
     else:
         suspend = None
     try:
-        _run_dashboard(stdscr, models_dir, interval, initial_view, initial_wave_mode, cm)
+        _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm)
     except KeyboardInterrupt:
         return
     finally:
@@ -2605,20 +2839,23 @@ def run_tui(
                 signal.signal(suspend, previous)
 
 
-def _run_dashboard(stdscr, models_dir, interval, initial_view, initial_wave_mode, cm):
+def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
     try:
         curses.curs_set(0)
     except curses.error:
         pass
     stdscr.keypad(True)
     stdscr.timeout(180)
-    init_colors()
+    init_colors(theme)
 
     snap = collect_snapshot(models_dir, cached_vulkan=None)
     last_refresh = time.monotonic()
-    t0 = time.monotonic()
+    last_tick = last_refresh
+    phase = 0.0
+    previous = None
+    changed = -2.0
     view = initial_view if initial_view in VALID_VIEWS else "overview"
-    wave_mode = int(initial_wave_mode) % len(BRAILLE_WAVE_MODES)
+    wave_mode = live_wave_mode(snap, cm)
     wave_paused = False
     candidate_pct = snap.evolve.best_roof_pct if snap.evolve.best_roof_pct is not None else 99.7
     selected = 0
@@ -2643,7 +2880,13 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, initial_wave_mode
             elif view == "fleet" and snap.fleet:
                 selected = min(selected, len(snap.fleet) - 1)
 
-        phase = 0.65 if wave_paused else ((now - t0) * 1.1)
+        if not wave_paused:
+            phase += now - last_tick
+            mode = live_wave_mode(snap, cm)
+            if mode != wave_mode:
+                previous, changed = wave_mode, phase
+                wave_mode = mode
+        last_tick = now
         list_offset = draw_dashboard(
             stdscr,
             snap,
@@ -2654,6 +2897,9 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, initial_wave_mode
             wave_mode=wave_mode,
             phase=phase,
             candidate_pct=candidate_pct,
+            paused=wave_paused,
+            previous=previous,
+            blend=min(1.0, (phase - changed) / 1.5),
         )
         if popup_title is not None:
             popup_scroll = draw_popup(stdscr, popup_title, popup_body, popup_scroll)
@@ -2682,12 +2928,20 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, initial_wave_mode
                 popup_scroll = max(0, popup_scroll - 10)
             continue
 
+        if not cm.open and ch in (22, ord("v"), ord("V")):
+            cm.open = True
+            if cm.manifest is None:
+                cm.manifest, cm.error = load_code_mode_manifest()
+            cm.prompt_key(22)
+            continue
         if cm.open:
             if cm.prompt_key(ch):
                 continue
             recipes = code_mode_recipes(cm.manifest)
             if ch in (27, ord("q"), ord("Q"), ord("c"), ord("C")):
                 cm.stop_speech()
+                cm.chat.cancelled.set()
+                cm.chat = ChatStream()
                 cm.open = False
                 status_msg = ""
             elif recipes and ch in (ord("j"), curses.KEY_DOWN):
@@ -2706,6 +2960,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, initial_wave_mode
                     draw_dashboard(
                         stdscr, snap, selected, list_offset, status_msg,
                         view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct,
+                        paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5),
                     )
                     draw_code_mode_overlay(stdscr, cm)
                     stdscr.refresh()
@@ -2740,10 +2995,6 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, initial_wave_mode
             view = VALID_VIEWS[ch - ord("1")]
             selected = 0
             list_offset = 0
-        elif ch in (ord("w"), ord("W")):
-            wave_mode = (wave_mode + 1) % len(BRAILLE_WAVE_MODES)
-            mn, mm = BRAILLE_WAVE_MODES[wave_mode]
-            status_msg = f"wave mode ({mn},{mm})"
         elif ch in (ord("p"), ord("P")):
             wave_paused = not wave_paused
             status_msg = "wave paused" if wave_paused else "wave live"
@@ -2755,6 +3006,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, initial_wave_mode
                 draw_dashboard(
                     stdscr, snap, selected, list_offset, status_msg,
                     view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct,
+                    paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5),
                 )
                 stdscr.refresh()
                 cm.manifest, cm.error = load_code_mode_manifest()
@@ -2786,7 +3038,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, initial_wave_mode
                 selected = len(snap.models) - 1
         elif ch in (ord("r"), ord("R")):
             status_msg = "refreshing..."
-            draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct)
+            draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5))
             stdscr.refresh()
             snap = collect_snapshot(models_dir, cached_vulkan=None)
             last_refresh = time.monotonic()
@@ -2802,7 +3054,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, initial_wave_mode
                 idx = min(selected, len(snap.models) - 1)
                 model = snap.models[idx]
                 status_msg = f"running sandrune advise {model.display_name}..."
-                draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct)
+                draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5))
                 stdscr.refresh()
                 popup_title = f"sandrune advise -- {model.display_name}"
                 popup_body = run_sandrune_subcmd(snap.sandrune_cli, ["advise", str(model.path)])
@@ -2810,7 +3062,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, initial_wave_mode
                 status_msg = ""
         elif ch in (ord("d"), ord("D")):
             status_msg = "running sandrune doctor..."
-            draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct)
+            draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5))
             stdscr.refresh()
             popup_title = "sandrune doctor"
             popup_body = run_sandrune_subcmd(snap.sandrune_cli, ["doctor"])
@@ -2823,7 +3075,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     prog_name = invoked if invoked in ("sandrune-tui", "sandrunes-tui") else "sandrune-tui"
     ap = argparse.ArgumentParser(
         prog=prog_name,
-        description="Zero-dependency Silica Reticle terminal UI for SandRunes (CLI: sandrune-tui / sandrunes-tui)",
+        description="Zero-dependency Lithographic Cymatics terminal UI for SandRunes (CLI: sandrune-tui / sandrunes-tui)",
     )
     ap.add_argument(
         "--once",
@@ -2835,13 +3087,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         choices=list(VALID_VIEWS),
         default="overview",
         help="Select view: overview, models, fleet, or evolve (default: overview)",
-    )
-    ap.add_argument(
-        "--wave-mode",
-        type=int,
-        choices=[0, 1, 2, 3],
-        default=1,
-        help="Select 2x4 Braille Chladni wave mode 0..3: (2,3), (3,5), (4,5), (3,7) (default: 1)",
     )
     ap.add_argument(
         "--width",
@@ -2865,6 +3110,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="Disable ANSI color escapes in --once output",
     )
+    ap.add_argument("--theme", choices=("auto", "dark", "light"),
+                    default=os.getenv("SANDRUNE_THEME", "auto"), help="Terminal palette (default: SANDRUNE_THEME or auto)")
     return ap.parse_args(argv)
 
 
@@ -2893,16 +3140,18 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --width must be >= 50", file=sys.stderr)
         return 2
 
-    if args.once or not HAS_CURSES or not (sys.stdin.isatty() and sys.stdout.isatty()):
+    # Curses itself writes cursor escapes, so NO_COLOR needs a plain snapshot.
+    plain = not os.getenv("TERM") or os.getenv("TERM") == "dumb" or bool(os.getenv("NO_COLOR"))
+    if args.once or plain or not HAS_CURSES or not (sys.stdin.isatty() and sys.stdout.isatty()):
         snap = collect_snapshot(args.models_dir, cached_vulkan=None)
-        use_color = (not args.no_color) and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+        use_color = not plain and (not args.no_color) and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
         _safe_stdout_print(
             render_once(
                 snap,
                 use_color=use_color,
                 view=args.view,
-                wave_mode=args.wave_mode,
                 width=args.width,
+                theme=args.theme,
             )
         )
         if not HAS_CURSES and not args.once and sys.stdin.isatty() and sys.stdout.isatty():
@@ -2914,7 +3163,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        curses.wrapper(run_tui, args.models_dir, args.interval, args.view, args.wave_mode)
+        curses.wrapper(run_tui, args.models_dir, args.interval, args.view, args.theme)
     except KeyboardInterrupt:
         return 0
     return 0
