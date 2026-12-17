@@ -230,6 +230,164 @@ public enum SilicaTypography {
     public static let microMono = Font.system(.caption2, design: .monospaced).monospacedDigit()
 }
 
+/// Photolithographic ASCII topographic & wafer coordinate field backdrop (iOS 16+).
+public struct SilicaAsciiBackground: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init() {}
+
+    public var body: some View {
+        let theme = SilicaTheme(colorScheme: colorScheme)
+        ZStack {
+            theme.background
+            Canvas { ctx, size in
+                drawAsciiField(ctx: ctx, size: size, theme: theme)
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func drawAsciiField(ctx: GraphicsContext, size: CGSize, theme: SilicaTheme) {
+        let cw: CGFloat = 18
+        let ch: CGFloat = 24
+        let cols = max(1, Int(ceil(size.width / cw)))
+        let rows = max(1, Int(ceil(size.height / ch)))
+        let cDot = theme.textMuted.opacity(theme.isDark ? 0.13 : 0.14)
+        let cCrest = theme.accentCopper.opacity(theme.isDark ? 0.18 : 0.17)
+        let cEuv = theme.euvCyan.opacity(theme.isDark ? 0.20 : 0.19)
+
+        for r in 0..<rows {
+            let v = (Double(r) / Double(max(1, rows))) * 2.0 - 1.0
+            let cy = CGFloat(r) * ch + ch * 0.5
+            for c in 0..<cols {
+                let cx = CGFloat(c) * cw + cw * 0.5
+                if c % 8 == 0 && r % 6 == 0 {
+                    var plus = Path()
+                    plus.move(to: CGPoint(x: cx - 3.0, y: cy))
+                    plus.addLine(to: CGPoint(x: cx + 3.0, y: cy))
+                    plus.move(to: CGPoint(x: cx, y: cy - 3.0))
+                    plus.addLine(to: CGPoint(x: cx, y: cy + 3.0))
+                    ctx.stroke(plus, with: .color(cEuv), lineWidth: 1.0)
+                    continue
+                }
+                let u = (Double(c) / Double(max(1, cols))) * 2.0 - 1.0
+                let dune = sin(u * 3.2 + cos(v * 2.1) * 0.6) * cos(v * 2.4)
+                let wave = (cos(2.0 * .pi * u * 0.65) * cos(3.0 * .pi * v * 0.65)
+                    - cos(3.0 * .pi * u * 0.65) * cos(2.0 * .pi * v * 0.65)) * 0.30
+                let mag = abs(dune * 0.65 + wave)
+                if mag < 0.36 { continue }
+                if mag >= 0.72 {
+                    var eq = Path()
+                    eq.move(to: CGPoint(x: cx - 2.5, y: cy - 1.4))
+                    eq.addLine(to: CGPoint(x: cx + 2.5, y: cy - 1.4))
+                    eq.move(to: CGPoint(x: cx - 2.5, y: cy + 1.4))
+                    eq.addLine(to: CGPoint(x: cx + 2.5, y: cy + 1.4))
+                    ctx.stroke(eq, with: .color(cCrest), lineWidth: 1.0)
+                } else if mag >= 0.56 {
+                    var dash = Path()
+                    dash.move(to: CGPoint(x: cx - 2.2, y: cy))
+                    dash.addLine(to: CGPoint(x: cx + 2.2, y: cy))
+                    ctx.stroke(dash, with: .color(cDot), lineWidth: 1.0)
+                } else {
+                    let dot = CGRect(x: cx - 0.8, y: cy - 0.8, width: 1.6, height: 1.6)
+                    ctx.fill(Path(dot), with: .color(cDot))
+                }
+            }
+        }
+    }
+}
+
+/// Crisp ASCII top header rail (`+-- [ TITLE ] ----- [ TAG ] --+`) that never wraps or clips.
+public struct SilicaAsciiHeaderRail: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let title: String
+    public let rightTag: String?
+
+    public init(title: String, rightTag: String? = nil) {
+        self.title = title
+        self.rightTag = rightTag
+    }
+
+    public var body: some View {
+        let theme = SilicaTheme(colorScheme: colorScheme)
+        HStack(spacing: 4) {
+            Text("+--")
+                .font(SilicaTypography.microMono.weight(.bold))
+                .foregroundColor(theme.accentCopper)
+            Text("[ \(title.uppercased()) ]")
+                .font(SilicaTypography.microMono.weight(.semibold))
+                .tracking(0.6)
+                .foregroundColor(theme.accentCopper)
+                .lineLimit(1)
+            SilicaAsciiDashRule(color: theme.lineStrong)
+                .frame(height: 1)
+                .frame(maxWidth: .infinity)
+            if let tag = rightTag, !tag.isEmpty {
+                Text("[ \(tag.uppercased()) ]")
+                    .font(SilicaTypography.microMono.weight(.semibold))
+                    .tracking(0.5)
+                    .foregroundColor(theme.euvCyan)
+                    .lineLimit(1)
+                Text("--")
+                    .font(SilicaTypography.microMono.weight(.bold))
+                    .foregroundColor(theme.textMuted)
+            }
+            Text("+")
+                .font(SilicaTypography.microMono.weight(.bold))
+                .foregroundColor(theme.accentCopper)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct SilicaAsciiDashRule: View {
+    let color: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            var p = Path()
+            p.move(to: CGPoint(x: 0, y: size.height * 0.5))
+            p.addLine(to: CGPoint(x: size.width, y: size.height * 0.5))
+            ctx.stroke(
+                p,
+                with: .color(color),
+                style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+            )
+        }
+    }
+}
+
+private struct SilicaAsciiCornerOverlay: View {
+    let borderColor: Color
+    let cornerColor: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let rect = CGRect(x: 0.5, y: 0.5, width: max(0, size.width - 1), height: max(0, size.height - 1))
+            ctx.stroke(Path(rect), with: .color(borderColor), lineWidth: 1)
+            let arm: CGFloat = 4.0
+            let corners: [CGPoint] = [
+                CGPoint(x: 0.5, y: 0.5),
+                CGPoint(x: size.width - 0.5, y: 0.5),
+                CGPoint(x: 0.5, y: size.height - 0.5),
+                CGPoint(x: size.width - 0.5, y: size.height - 0.5)
+            ]
+            var marks = Path()
+            for pt in corners {
+                marks.move(to: CGPoint(x: pt.x - arm, y: pt.y))
+                marks.addLine(to: CGPoint(x: pt.x + arm, y: pt.y))
+                marks.move(to: CGPoint(x: pt.x, y: pt.y - arm))
+                marks.addLine(to: CGPoint(x: pt.x, y: pt.y + arm))
+            }
+            ctx.stroke(marks, with: .color(cornerColor), lineWidth: 1.4)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 private struct SilicaCardModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     let cornerRadius: CGFloat
@@ -238,10 +396,11 @@ private struct SilicaCardModifier: ViewModifier {
         let theme = SilicaTheme(colorScheme: colorScheme)
         content
             .background(theme.surface)
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(theme.borderHairline, lineWidth: 1)
+                SilicaAsciiCornerOverlay(
+                    borderColor: theme.lineStrong.opacity(0.78),
+                    cornerColor: theme.accentCopper
+                )
             )
     }
 }
@@ -254,8 +413,10 @@ private struct SilicaHairlineBorderModifier: ViewModifier {
         let theme = SilicaTheme(colorScheme: colorScheme)
         content
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(theme.borderHairline, lineWidth: 1)
+                SilicaAsciiCornerOverlay(
+                    borderColor: theme.borderHairline,
+                    cornerColor: theme.lineStrong
+                )
             )
     }
 }
@@ -268,10 +429,11 @@ private struct SilicaInstrumentWellModifier: ViewModifier {
         let theme = SilicaTheme(colorScheme: colorScheme)
         content
             .background(theme.surfaceWell)
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(theme.borderHairline, lineWidth: 1)
+                SilicaAsciiCornerOverlay(
+                    borderColor: theme.lineStrong.opacity(0.75),
+                    cornerColor: theme.euvCyan
+                )
             )
     }
 }
