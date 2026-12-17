@@ -1049,6 +1049,16 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
     ggml_build_forward_expand(g.gf, slots);
 
+    // Visit both cached weight views first to keep the gate and up matmuls adjacent for fusion.
+    if (layer.gate_exps && layer.up_exps) {
+        ggml_tensor * gate = pimpl->get_experts(layer.gate_exps);
+        ggml_tensor * up   = pimpl->get_experts(layer.up_exps);
+        if (gate && up) {
+            ggml_build_forward_order(g.gf, gate);
+            ggml_build_forward_order(g.gf, up);
+        }
+    }
+
     // the misses computed from the host experts, read after the lookup has picked them
     ggml_tensor * cpu_ids = nullptr;
     if (cpu_map != nullptr) {
