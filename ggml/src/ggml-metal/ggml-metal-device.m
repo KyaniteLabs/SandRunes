@@ -29,6 +29,7 @@ static const NSInteger MTLGPUFamilyMetal3_GGML = 5001;
 static const NSInteger MTLGPUFamilyMetal4_GGML = 5002;
 
 // overload of MTLGPUFamilyAppleX (not available in some environments)
+static const NSInteger MTLGPUFamilyApple9_GGML  = 1009;
 static const NSInteger MTLGPUFamilyApple10_GGML = 1010;
 
 // MTLLanguageVersion4_0 is not present in older SDKs
@@ -1176,6 +1177,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 }
 
                 dev->props.has_tensor = ggml_metal_has_tensor(dev->mtl_device);
+                dev->props.has_apple9 = [dev->mtl_device supportsFamily:MTLGPUFamilyApple9_GGML];
 
                 // double-check that the tensor API compiles
                 if (dev->props.has_tensor) {

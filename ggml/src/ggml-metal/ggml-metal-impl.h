@@ -29,12 +29,14 @@
 
 #define N_R0_Q1_0 8
 #define N_SG_Q1_0 8
+#define N_SG_Q1_0_REG 2
 #define Q1_0_LUT_GROUPS 256
 #define Q1_0_LUT_STRIDE 17
 #define Q1_0_LUT_SMEM   (Q1_0_LUT_GROUPS * Q1_0_LUT_STRIDE * 4)
 
 #define N_R0_Q2_0 8
 #define N_SG_Q2_0 8
+#define N_SG_Q2_0_REG 2
 #define Q2_0_LUT_GROUPS 256
 #define Q2_0_LUT_STRIDE 17
 #define Q2_0_LUT_SMEM   (Q2_0_LUT_GROUPS * Q2_0_LUT_STRIDE * 4)
@@ -93,6 +95,7 @@
 
 #define N_R0_IQ2_S 4
 #define N_SG_IQ2_S 4
+#define N_SG_IQ2_S_REG 2
 #define N_R0_IQ2_S_SPLIT 8
 
 #define N_R0_IQ3_XXS 4

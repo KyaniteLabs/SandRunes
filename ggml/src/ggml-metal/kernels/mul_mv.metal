@@ -1,5 +1,84 @@
 #include "common.h"
 #include "dequantize.h"
+
+// Q1_0 dot product: dot = d * (2 * sum(yl[i] where bit=1) - sumy)
+inline float block_q_n_dot_y(device const block_q1_0 * qb_curr, float sumy, thread float * yl, int il) {
+    device const uint8_t * qs = qb_curr->qs + il / 8;
+    const uint8_t b0 = qs[0];
+    const uint8_t b1 = qs[1];
+
+    float acc = 0.0f;
+
+    acc += select(0.0f, yl[ 0], bool(b0 & 0x01));
+    acc += select(0.0f, yl[ 1], bool(b0 & 0x02));
+    acc += select(0.0f, yl[ 2], bool(b0 & 0x04));
+    acc += select(0.0f, yl[ 3], bool(b0 & 0x08));
+    acc += select(0.0f, yl[ 4], bool(b0 & 0x10));
+    acc += select(0.0f, yl[ 5], bool(b0 & 0x20));
+    acc += select(0.0f, yl[ 6], bool(b0 & 0x40));
+    acc += select(0.0f, yl[ 7], bool(b0 & 0x80));
+
+    acc += select(0.0f, yl[ 8], bool(b1 & 0x01));
+    acc += select(0.0f, yl[ 9], bool(b1 & 0x02));
+    acc += select(0.0f, yl[10], bool(b1 & 0x04));
+    acc += select(0.0f, yl[11], bool(b1 & 0x08));
+    acc += select(0.0f, yl[12], bool(b1 & 0x10));
+    acc += select(0.0f, yl[13], bool(b1 & 0x20));
+    acc += select(0.0f, yl[14], bool(b1 & 0x40));
+    acc += select(0.0f, yl[15], bool(b1 & 0x80));
+
+    return qb_curr->d * (2.0f * acc - sumy);
+}
+
+// Q2_0 dot: d * (sum_lo(y) + 2*sum_hi(y) - sumy) via per-bit conditional adds
+inline float block_q_n_dot_y(device const block_q2_0 * qb_curr, float sumy, thread float * yl, int il) {
+    device const uint8_t * qs = qb_curr->qs + (il / 4);
+    const uint8_t b0 = qs[0];
+    const uint8_t b1 = qs[1];
+    const uint8_t b2 = qs[2];
+    const uint8_t b3 = qs[3];
+
+    // Accumulate where low bit is set (bits 0,2,4,6 of each byte)
+    float acc_lo = 0.0f;
+    acc_lo += select(0.0f, yl[ 0], bool(b0 & 0x01));
+    acc_lo += select(0.0f, yl[ 1], bool(b0 & 0x04));
+    acc_lo += select(0.0f, yl[ 2], bool(b0 & 0x10));
+    acc_lo += select(0.0f, yl[ 3], bool(b0 & 0x40));
+    acc_lo += select(0.0f, yl[ 4], bool(b1 & 0x01));
+    acc_lo += select(0.0f, yl[ 5], bool(b1 & 0x04));
+    acc_lo += select(0.0f, yl[ 6], bool(b1 & 0x10));
+    acc_lo += select(0.0f, yl[ 7], bool(b1 & 0x40));
+    acc_lo += select(0.0f, yl[ 8], bool(b2 & 0x01));
+    acc_lo += select(0.0f, yl[ 9], bool(b2 & 0x04));
+    acc_lo += select(0.0f, yl[10], bool(b2 & 0x10));
+    acc_lo += select(0.0f, yl[11], bool(b2 & 0x40));
+    acc_lo += select(0.0f, yl[12], bool(b3 & 0x01));
+    acc_lo += select(0.0f, yl[13], bool(b3 & 0x04));
+    acc_lo += select(0.0f, yl[14], bool(b3 & 0x10));
+    acc_lo += select(0.0f, yl[15], bool(b3 & 0x40));
+
+    // Accumulate where high bit is set (bits 1,3,5,7 of each byte)
+    float acc_hi = 0.0f;
+    acc_hi += select(0.0f, yl[ 0], bool(b0 & 0x02));
+    acc_hi += select(0.0f, yl[ 1], bool(b0 & 0x08));
+    acc_hi += select(0.0f, yl[ 2], bool(b0 & 0x20));
+    acc_hi += select(0.0f, yl[ 3], bool(b0 & 0x80));
+    acc_hi += select(0.0f, yl[ 4], bool(b1 & 0x02));
+    acc_hi += select(0.0f, yl[ 5], bool(b1 & 0x08));
+    acc_hi += select(0.0f, yl[ 6], bool(b1 & 0x20));
+    acc_hi += select(0.0f, yl[ 7], bool(b1 & 0x80));
+    acc_hi += select(0.0f, yl[ 8], bool(b2 & 0x02));
+    acc_hi += select(0.0f, yl[ 9], bool(b2 & 0x08));
+    acc_hi += select(0.0f, yl[10], bool(b2 & 0x20));
+    acc_hi += select(0.0f, yl[11], bool(b2 & 0x80));
+    acc_hi += select(0.0f, yl[12], bool(b3 & 0x02));
+    acc_hi += select(0.0f, yl[13], bool(b3 & 0x08));
+    acc_hi += select(0.0f, yl[14], bool(b3 & 0x20));
+    acc_hi += select(0.0f, yl[15], bool(b3 & 0x80));
+
+    return qb_curr->d * (acc_lo + 2.0f * acc_hi - sumy);
+}
+
 // function for calculate inner product between half a q4_0 block and 16 floats (yl), sumy is SUM(yl[i])
 // il indicates where the q4 quants begin (0 or QK4_0/4)
 // we assume that the yl's have been multiplied with the appropriate scale factor
@@ -130,12 +209,13 @@ static inline void helper_mv_reduce_and_write(
     }
 }
 
-constant short FC_mul_mv_nsg   [[function_constant(FC_MUL_MV + 0)]];
-constant short FC_mul_mv_nxpsg [[function_constant(FC_MUL_MV + 1)]];
-constant short FC_mul_mv_ne12  [[function_constant(FC_MUL_MV + 2)]];
-constant short FC_mul_mv_r2    [[function_constant(FC_MUL_MV + 3)]];
-constant short FC_mul_mv_r3    [[function_constant(FC_MUL_MV + 4)]];
-constant bool  FC_mul_mv_split [[function_constant(FC_MUL_MV + 5)]];
+constant short FC_mul_mv_nsg    [[function_constant(FC_MUL_MV + 0)]];
+constant short FC_mul_mv_nxpsg  [[function_constant(FC_MUL_MV + 1)]];
+constant short FC_mul_mv_ne12   [[function_constant(FC_MUL_MV + 2)]];
+constant short FC_mul_mv_r2     [[function_constant(FC_MUL_MV + 3)]];
+constant short FC_mul_mv_r3     [[function_constant(FC_MUL_MV + 4)]];
+constant bool  FC_mul_mv_split  [[function_constant(FC_MUL_MV + 5)]];
+constant bool  FC_mul_mv_tg_lut [[function_constant(FC_MUL_MV + 6)]];
 
 template<typename block_q_type, short NR0, typename args_t>
 void mul_vec_q_n_f32_impl(
@@ -235,10 +315,6 @@ void kernel_mul_mv_q1_0_f32_impl(
         uint3  tgpig,
         ushort tiisg,
         ushort sgitg) {
-    // Cooperative 4-bit FP32 LUT in threadgroup memory: 256 4-element groups (8 Q1_0 blocks)
-    // x 17 stride (bank-conflict padded, 17,408 B total). Preserves full FP32 range and precision.
-    threadgroup float * lut = (threadgroup float *) shmem;
-
     const short NSG = FC_mul_mv_nsg;
     const int nb = args.ne00/QK1_0;
 
@@ -258,53 +334,91 @@ void kernel_mul_mv_q1_0_f32_impl(
 
     float sumf[nr0] = {0.f};
 
-    const short ix = tiisg >> 2;
-    const short iw = (tiisg & 3) * 2;
-    const short tid = sgitg * 32 + tiisg;
+    if (FC_mul_mv_tg_lut) {
+        // Cooperative 4-bit FP32 LUT in threadgroup memory: 256 4-element groups (8 Q1_0 blocks)
+        // x 17 stride (bank-conflict padded, 17,408 B total). Preserves full FP32 range and precision.
+        threadgroup float * lut = (threadgroup float *) shmem;
 
-    threadgroup const float * l0 = lut + (tiisg * 8 + 0) * Q1_0_LUT_STRIDE;
-    threadgroup const float * l1 = lut + (tiisg * 8 + 1) * Q1_0_LUT_STRIDE;
-    threadgroup const float * l2 = lut + (tiisg * 8 + 2) * Q1_0_LUT_STRIDE;
-    threadgroup const float * l3 = lut + (tiisg * 8 + 3) * Q1_0_LUT_STRIDE;
-    threadgroup const float * l4 = lut + (tiisg * 8 + 4) * Q1_0_LUT_STRIDE;
-    threadgroup const float * l5 = lut + (tiisg * 8 + 5) * Q1_0_LUT_STRIDE;
-    threadgroup const float * l6 = lut + (tiisg * 8 + 6) * Q1_0_LUT_STRIDE;
-    threadgroup const float * l7 = lut + (tiisg * 8 + 7) * Q1_0_LUT_STRIDE;
+        const short ix = tiisg >> 2;
+        const short iw = (tiisg & 3) * 2;
+        const short tid = sgitg * 32 + tiisg;
 
-    for (int ib_base = 0; ib_base < nb; ib_base += 8) {
-        const int n_groups = min(Q1_0_LUT_GROUPS, (nb - ib_base) * 32);
-        for (int g = tid; g < n_groups; g += NSG * 32) {
-            device const float4 * yg = (device const float4 *)(y + (uint64_t)ib_base * QK1_0) + g;
-            const float4 v = *yg;
-            const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
-            const float s00 = -a0 - a1, s01 = a0 - a1, s10 = -a0 + a1, s11 = a0 + a1;
-            const float t00 = -a2 - a3, t01 = a2 - a3, t10 = -a2 + a3, t11 = a2 + a3;
-            threadgroup float * dst_l = lut + g * Q1_0_LUT_STRIDE;
-            dst_l[ 0] = s00 + t00; dst_l[ 1] = s01 + t00; dst_l[ 2] = s10 + t00; dst_l[ 3] = s11 + t00;
-            dst_l[ 4] = s00 + t01; dst_l[ 5] = s01 + t01; dst_l[ 6] = s10 + t01; dst_l[ 7] = s11 + t01;
-            dst_l[ 8] = s00 + t10; dst_l[ 9] = s01 + t10; dst_l[10] = s10 + t10; dst_l[11] = s11 + t10;
-            dst_l[12] = s00 + t11; dst_l[13] = s01 + t11; dst_l[14] = s10 + t11; dst_l[15] = s11 + t11;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup const float * l0 = lut + (tiisg * 8 + 0) * Q1_0_LUT_STRIDE;
+        threadgroup const float * l1 = lut + (tiisg * 8 + 1) * Q1_0_LUT_STRIDE;
+        threadgroup const float * l2 = lut + (tiisg * 8 + 2) * Q1_0_LUT_STRIDE;
+        threadgroup const float * l3 = lut + (tiisg * 8 + 3) * Q1_0_LUT_STRIDE;
+        threadgroup const float * l4 = lut + (tiisg * 8 + 4) * Q1_0_LUT_STRIDE;
+        threadgroup const float * l5 = lut + (tiisg * 8 + 5) * Q1_0_LUT_STRIDE;
+        threadgroup const float * l6 = lut + (tiisg * 8 + 6) * Q1_0_LUT_STRIDE;
+        threadgroup const float * l7 = lut + (tiisg * 8 + 7) * Q1_0_LUT_STRIDE;
 
-        const int ib = ib_base + ix;
-        if (ib < nb && first_row < args.ne01) {
-            // Keep row clamp branchless inside FOR_UNROLL (branching regresses AGX unrolling by ~17%);
-            // out-of-range lanes are discarded at the final write.
-            FOR_UNROLL (short row = 0; row < nr0; ++row) {
-                const int r = min(first_row + row, args.ne01 - 1);
-                device const block_q1_0 * qb = (device const block_q1_0 *)(a_plane + (uint64_t)r * args.nb01) + ib;
-                device const uint16_t * qs16 = (device const uint16_t *) qb->qs + iw;
-                const uint b0 = qs16[0];
-                const uint b1 = qs16[1];
-                const float acc0 = (l0[b0 & 0xFu] + l1[(b0 >> 4) & 0xFu])
-                                 + (l2[(b0 >> 8) & 0xFu] + l3[(b0 >> 12) & 0xFu]);
-                const float acc1 = (l4[b1 & 0xFu] + l5[(b1 >> 4) & 0xFu])
-                                 + (l6[(b1 >> 8) & 0xFu] + l7[(b1 >> 12) & 0xFu]);
-                sumf[row] += float(qb->d) * (acc0 + acc1);
+        for (int ib_base = 0; ib_base < nb; ib_base += 8) {
+            const int n_groups = min(Q1_0_LUT_GROUPS, (nb - ib_base) * 32);
+            for (int g = tid; g < n_groups; g += NSG * 32) {
+                device const float4 * yg = (device const float4 *)(y + (uint64_t)ib_base * QK1_0) + g;
+                const float4 v = *yg;
+                const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
+                const float s00 = -a0 - a1, s01 = a0 - a1, s10 = -a0 + a1, s11 = a0 + a1;
+                const float t00 = -a2 - a3, t01 = a2 - a3, t10 = -a2 + a3, t11 = a2 + a3;
+                threadgroup float * dst_l = lut + g * Q1_0_LUT_STRIDE;
+                dst_l[ 0] = s00 + t00; dst_l[ 1] = s01 + t00; dst_l[ 2] = s10 + t00; dst_l[ 3] = s11 + t00;
+                dst_l[ 4] = s00 + t01; dst_l[ 5] = s01 + t01; dst_l[ 6] = s10 + t01; dst_l[ 7] = s11 + t01;
+                dst_l[ 8] = s00 + t10; dst_l[ 9] = s01 + t10; dst_l[10] = s10 + t10; dst_l[11] = s11 + t10;
+                dst_l[12] = s00 + t11; dst_l[13] = s01 + t11; dst_l[14] = s10 + t11; dst_l[15] = s11 + t11;
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const int ib = ib_base + ix;
+            if (ib < nb && first_row < args.ne01) {
+                // Keep row clamp branchless inside FOR_UNROLL (branching regresses AGX unrolling by ~17%);
+                // out-of-range lanes are discarded at the final write.
+                FOR_UNROLL (short row = 0; row < nr0; ++row) {
+                    const int r = min(first_row + row, args.ne01 - 1);
+                    device const block_q1_0 * qb = (device const block_q1_0 *)(a_plane + (uint64_t)r * args.nb01) + ib;
+                    device const uint16_t * qs16 = (device const uint16_t *) qb->qs + iw;
+                    const uint b0 = qs16[0];
+                    const uint b1 = qs16[1];
+                    const float acc0 = (l0[b0 & 0xFu] + l1[(b0 >> 4) & 0xFu])
+                                     + (l2[(b0 >> 8) & 0xFu] + l3[(b0 >> 12) & 0xFu]);
+                    const float acc1 = (l4[b1 & 0xFu] + l5[(b1 >> 4) & 0xFu])
+                                     + (l6[(b1 >> 8) & 0xFu] + l7[(b1 >> 12) & 0xFu]);
+                    sumf[row] += float(qb->d) * (acc0 + acc1);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        if (first_row >= args.ne01) {
+            return;
+        }
+
+        device const block_q1_0 * ax[nr0];
+        for (int row = 0; row < nr0; ++row) {
+            const int r = min(first_row + row, args.ne01 - 1);
+            ax[row] = (device const block_q1_0 *) (a_plane + (uint64_t)r * args.nb01);
+        }
+
+        float yl[16];
+
+        const short ix = (tiisg/8);
+        const short il = (tiisg%8)*16;
+
+        device const float * yb = y + ix*QK1_0 + il;
+
+        for (int ib = ix; ib < nb; ib += N_SIMDWIDTH/8) {
+            float sumy = 0.f;
+
+            FOR_UNROLL (short i = 0; i < 16; i++) {
+                yl[i] = yb[i];
+                sumy += yb[i];
+            }
+
+            FOR_UNROLL (short row = 0; row < nr0; row++) {
+                sumf[row] += block_q_n_dot_y(ax[row] + ib, sumy, yl, il);
+            }
+
+            yb += QK1_0 * (N_SIMDWIDTH/8);
+        }
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
@@ -341,10 +455,6 @@ void kernel_mul_mv_q2_0_f32_impl(
         uint3  tgpig,
         ushort tiisg,
         ushort sgitg) {
-    // Cooperative 4-bit FP32 LUT in threadgroup memory: 256 2-element pairs (8 Q2_0 blocks)
-    // x 17 stride (bank-conflict padded, 17,408 B total). Preserves full FP32 range and precision.
-    threadgroup float * lut = (threadgroup float *) shmem;
-
     const short NSG = FC_mul_mv_nsg;
     const int nb = args.ne00/QK2_0;
 
@@ -364,51 +474,90 @@ void kernel_mul_mv_q2_0_f32_impl(
 
     float sumf[nr0] = {0.f};
 
-    const short ix = tiisg >> 2;
-    const short iw = (tiisg & 3) * 2;
-    const short tid = sgitg * 32 + tiisg;
+    if (FC_mul_mv_tg_lut) {
+        // Cooperative 4-bit FP32 LUT in threadgroup memory: 256 2-element pairs (8 Q2_0 blocks)
+        // x 17 stride (bank-conflict padded, 17,408 B total). Preserves full FP32 range and precision.
+        threadgroup float * lut = (threadgroup float *) shmem;
 
-    threadgroup const float * l0 = lut + (tiisg * 8 + 0) * Q2_0_LUT_STRIDE;
-    threadgroup const float * l1 = lut + (tiisg * 8 + 1) * Q2_0_LUT_STRIDE;
-    threadgroup const float * l2 = lut + (tiisg * 8 + 2) * Q2_0_LUT_STRIDE;
-    threadgroup const float * l3 = lut + (tiisg * 8 + 3) * Q2_0_LUT_STRIDE;
-    threadgroup const float * l4 = lut + (tiisg * 8 + 4) * Q2_0_LUT_STRIDE;
-    threadgroup const float * l5 = lut + (tiisg * 8 + 5) * Q2_0_LUT_STRIDE;
-    threadgroup const float * l6 = lut + (tiisg * 8 + 6) * Q2_0_LUT_STRIDE;
-    threadgroup const float * l7 = lut + (tiisg * 8 + 7) * Q2_0_LUT_STRIDE;
+        const short ix = tiisg >> 2;
+        const short iw = (tiisg & 3) * 2;
+        const short tid = sgitg * 32 + tiisg;
 
-    for (int ib_base = 0; ib_base < nb; ib_base += 8) {
-        const int n_groups = min(Q2_0_LUT_GROUPS, (nb - ib_base) * 32);
-        for (int g = tid; g < n_groups; g += NSG * 32) {
-            device const float2 * yg = (device const float2 *)(y + (uint64_t)ib_base * QK2_0) + g;
-            const float2 v = *yg;
-            const float a0 = v[0], a1 = v[1];
-            const float u0 = -a0, u2 = a0, u3 = 2.0f * a0;
-            const float v0 = -a1, v2 = a1, v3 = 2.0f * a1;
-            threadgroup float * dst_l = lut + g * Q2_0_LUT_STRIDE;
-            dst_l[ 0] = u0 + v0; dst_l[ 1] = v0;   dst_l[ 2] = u2 + v0; dst_l[ 3] = u3 + v0;
-            dst_l[ 4] = u0;      dst_l[ 5] = 0.0f; dst_l[ 6] = u2;      dst_l[ 7] = u3;
-            dst_l[ 8] = u0 + v2; dst_l[ 9] = v2;   dst_l[10] = u2 + v2; dst_l[11] = u3 + v2;
-            dst_l[12] = u0 + v3; dst_l[13] = v3;   dst_l[14] = u2 + v3; dst_l[15] = u3 + v3;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup const float * l0 = lut + (tiisg * 8 + 0) * Q2_0_LUT_STRIDE;
+        threadgroup const float * l1 = lut + (tiisg * 8 + 1) * Q2_0_LUT_STRIDE;
+        threadgroup const float * l2 = lut + (tiisg * 8 + 2) * Q2_0_LUT_STRIDE;
+        threadgroup const float * l3 = lut + (tiisg * 8 + 3) * Q2_0_LUT_STRIDE;
+        threadgroup const float * l4 = lut + (tiisg * 8 + 4) * Q2_0_LUT_STRIDE;
+        threadgroup const float * l5 = lut + (tiisg * 8 + 5) * Q2_0_LUT_STRIDE;
+        threadgroup const float * l6 = lut + (tiisg * 8 + 6) * Q2_0_LUT_STRIDE;
+        threadgroup const float * l7 = lut + (tiisg * 8 + 7) * Q2_0_LUT_STRIDE;
 
-        const int ib = ib_base + ix;
-        if (ib < nb && first_row < args.ne01) {
-            FOR_UNROLL (short row = 0; row < nr0; ++row) {
-                const int r = min(first_row + row, args.ne01 - 1);
-                device const block_q2_0 * qb = (device const block_q2_0 *)(a_plane + (uint64_t)r * args.nb01) + ib;
-                device const uint16_t * qs16 = (device const uint16_t *) qb->qs + iw;
-                const uint b0 = qs16[0];
-                const uint b1 = qs16[1];
-                const float acc0 = (l0[b0 & 0xFu] + l1[(b0 >> 4) & 0xFu])
-                                 + (l2[(b0 >> 8) & 0xFu] + l3[(b0 >> 12) & 0xFu]);
-                const float acc1 = (l4[b1 & 0xFu] + l5[(b1 >> 4) & 0xFu])
-                                 + (l6[(b1 >> 8) & 0xFu] + l7[(b1 >> 12) & 0xFu]);
-                sumf[row] += float(qb->d) * (acc0 + acc1);
+        for (int ib_base = 0; ib_base < nb; ib_base += 8) {
+            const int n_groups = min(Q2_0_LUT_GROUPS, (nb - ib_base) * 32);
+            for (int g = tid; g < n_groups; g += NSG * 32) {
+                device const float2 * yg = (device const float2 *)(y + (uint64_t)ib_base * QK2_0) + g;
+                const float2 v = *yg;
+                const float a0 = v[0], a1 = v[1];
+                const float u0 = -a0, u2 = a0, u3 = 2.0f * a0;
+                const float v0 = -a1, v2 = a1, v3 = 2.0f * a1;
+                threadgroup float * dst_l = lut + g * Q2_0_LUT_STRIDE;
+                dst_l[ 0] = u0 + v0; dst_l[ 1] = v0;   dst_l[ 2] = u2 + v0; dst_l[ 3] = u3 + v0;
+                dst_l[ 4] = u0;      dst_l[ 5] = 0.0f; dst_l[ 6] = u2;      dst_l[ 7] = u3;
+                dst_l[ 8] = u0 + v2; dst_l[ 9] = v2;   dst_l[10] = u2 + v2; dst_l[11] = u3 + v2;
+                dst_l[12] = u0 + v3; dst_l[13] = v3;   dst_l[14] = u2 + v3; dst_l[15] = u3 + v3;
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const int ib = ib_base + ix;
+            if (ib < nb && first_row < args.ne01) {
+                FOR_UNROLL (short row = 0; row < nr0; ++row) {
+                    const int r = min(first_row + row, args.ne01 - 1);
+                    device const block_q2_0 * qb = (device const block_q2_0 *)(a_plane + (uint64_t)r * args.nb01) + ib;
+                    device const uint16_t * qs16 = (device const uint16_t *) qb->qs + iw;
+                    const uint b0 = qs16[0];
+                    const uint b1 = qs16[1];
+                    const float acc0 = (l0[b0 & 0xFu] + l1[(b0 >> 4) & 0xFu])
+                                     + (l2[(b0 >> 8) & 0xFu] + l3[(b0 >> 12) & 0xFu]);
+                    const float acc1 = (l4[b1 & 0xFu] + l5[(b1 >> 4) & 0xFu])
+                                     + (l6[(b1 >> 8) & 0xFu] + l7[(b1 >> 12) & 0xFu]);
+                    sumf[row] += float(qb->d) * (acc0 + acc1);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        if (first_row >= args.ne01) {
+            return;
+        }
+
+        device const block_q2_0 * ax[nr0];
+        for (int row = 0; row < nr0; ++row) {
+            const int r = min(first_row + row, args.ne01 - 1);
+            ax[row] = (device const block_q2_0 *) (a_plane + (uint64_t)r * args.nb01);
+        }
+
+        float yl[16];
+
+        // group 64: 4 sub-blocks of 16 weights per Q2_0 block
+        const short ix = (tiisg/4);
+        const short il = (tiisg%4)*16;
+
+        device const float * yb = y + ix*QK2_0 + il;
+
+        for (int ib = ix; ib < nb; ib += N_SIMDWIDTH/4) {
+            float sumy = 0.f;
+
+            FOR_UNROLL (short i = 0; i < 16; i++) {
+                yl[i] = yb[i];
+                sumy += yb[i];
+            }
+
+            FOR_UNROLL (short row = 0; row < nr0; row++) {
+                sumf[row] += block_q_n_dot_y(ax[row] + ib, sumy, yl, il);
+            }
+
+            yb += QK2_0 * (N_SIMDWIDTH/4);
+        }
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
@@ -2434,8 +2583,8 @@ void kernel_mul_mv_iq2_s_f32_impl(
     float yl[32];
     float sumf[nr0]={0.f};
 
-    threadgroup uint64_t * svalues = (threadgroup uint64_t *) shmem;
-    {
+    if (FC_mul_mv_tg_lut) {
+        threadgroup uint64_t * svalues = (threadgroup uint64_t *) shmem;
         const int tid = 32*sgitg + tiisg;
         const int stride = 32*NSG;
         for (int i = tid; i < 1024; i += stride) svalues[i] = iq2s_grid[i];
@@ -2469,12 +2618,24 @@ void kernel_mul_mv_iq2_s_f32_impl(
             const float d2 = db * (0.5f + (sc[0] >>  4));
 
             float2 sum = {0};
-            for (short l = 0; l < 2; ++l) {
-                const threadgroup uint8_t * grid1 = (const threadgroup uint8_t *)(svalues + (qs[l+0] | ((qh[0] << (8-2*l)) & 0x300)));
-                const threadgroup uint8_t * grid2 = (const threadgroup uint8_t *)(svalues + (qs[l+2] | ((qh[0] << (4-2*l)) & 0x300)));
-                for (short j = 0; j < 8; ++j) {
-                    sum[0] += yl[8*l + j +  0] * grid1[j] * select(1, -1, signs[l+0] & kmask_iq2xs[j]);
-                    sum[1] += yl[8*l + j + 16] * grid2[j] * select(1, -1, signs[l+2] & kmask_iq2xs[j]);
+            if (FC_mul_mv_tg_lut) {
+                threadgroup const uint64_t * svalues = (threadgroup const uint64_t *) shmem;
+                for (short l = 0; l < 2; ++l) {
+                    const threadgroup uint8_t * grid1 = (const threadgroup uint8_t *)(svalues + (qs[l+0] | ((qh[0] << (8-2*l)) & 0x300)));
+                    const threadgroup uint8_t * grid2 = (const threadgroup uint8_t *)(svalues + (qs[l+2] | ((qh[0] << (4-2*l)) & 0x300)));
+                    for (short j = 0; j < 8; ++j) {
+                        sum[0] += yl[8*l + j +  0] * grid1[j] * select(1, -1, signs[l+0] & kmask_iq2xs[j]);
+                        sum[1] += yl[8*l + j + 16] * grid2[j] * select(1, -1, signs[l+2] & kmask_iq2xs[j]);
+                    }
+                }
+            } else {
+                for (short l = 0; l < 2; ++l) {
+                    constant uint8_t * grid1 = (constant uint8_t *)(iq2s_grid + (qs[l+0] | ((qh[0] << (8-2*l)) & 0x300)));
+                    constant uint8_t * grid2 = (constant uint8_t *)(iq2s_grid + (qs[l+2] | ((qh[0] << (4-2*l)) & 0x300)));
+                    for (short j = 0; j < 8; ++j) {
+                        sum[0] += yl[8*l + j +  0] * grid1[j] * select(1, -1, signs[l+0] & kmask_iq2xs[j]);
+                        sum[1] += yl[8*l + j + 16] * grid2[j] * select(1, -1, signs[l+2] & kmask_iq2xs[j]);
+                    }
                 }
             }
             sumf[row] += d1 * sum[0] + d2 * sum[1];
