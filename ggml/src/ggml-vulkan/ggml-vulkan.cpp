@@ -6616,8 +6616,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_TQ2_0], "mul_mat_vec_id_tq2_0_f32",     arr_dmmv_id_tq2_0_f32_f32_len[reduc16],   arr_dmmv_id_tq2_0_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {agx_sg_mult*(rm_kq), 1, 1}, {wg_size_agx, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ1_S],   "mul_mat_vec_id_iq1_s_f32",   arr_dmmv_id_iq1_s_f32_f32_len[reduc16],   arr_dmmv_id_iq1_s_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {agx_sg_mult*rm_iq, 1, 1}, {wg_size_agx, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
         {
-            const uint32_t rm_iq_id = is_agx_sg ? 8u : rm_iq;
-            const uint32_t mult_iq_id = is_agx_sg ? 4u : 1u;
+            const bool is_rdna2_iq_id = !ggml_vk_agx_tuning_disabled() &&
+                                        device->vendor_id == VK_VENDOR_ID_AMD &&
+                                        device->architecture == vk_device_architecture::AMD_RDNA2 &&
+                                        w == DMMV_WG_SIZE_SUBGROUP && use_subgroups16 &&
+                                        subgroup_size16 <= 64u &&
+                                        device->properties.limits.maxComputeWorkGroupInvocations >= subgroup_size16 * 4u &&
+                                        device->properties.limits.maxComputeWorkGroupSize[0] >= subgroup_size16 * 4u;
+            const uint32_t rm_iq_id = (is_agx_sg || is_rdna2_iq_id) ? 8u : rm_iq;
+            const uint32_t mult_iq_id = (is_agx_sg || is_rdna2_iq_id) ? 4u : 1u;
             const uint32_t wg_iq_id = wg_size_subgroup16 * mult_iq_id;
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ1_M],   "mul_mat_vec_id_iq1_m_f32",   arr_dmmv_id_iq1_m_f32_f32_len[reduc16],   arr_dmmv_id_iq1_m_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {mult_iq_id*rm_iq_id, 1, 1}, {wg_iq_id, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ2_XXS], "mul_mat_vec_id_iq2_xxs_f32", arr_dmmv_id_iq2_xxs_f32_f32_len[reduc16], arr_dmmv_id_iq2_xxs_f32_f32_data[reduc16], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {mult_iq_id*rm_iq_id, 1, 1}, {wg_iq_id, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
@@ -14206,10 +14213,14 @@ static bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tens
     const bool disable_agx = ggml_vk_agx_tuning_disabled();
     if (disable_agx) return false;
     static const char * tpe_env = getenv("GGML_VK_MOE_VEC_MAX_TPE");
-    // Hardware-coopmat discrete GPUs (NVIDIA Tensor Cores, RDNA3/4 WMMA, Arc XMX) switch to
-    // cooperative matrix MUL_MAT_ID earlier (tpe > 2: 1.31x..2.25x faster), while non-coopmat
-    // GPUs and Honeykrisp AGX benefit from matvec up to tpe <= 8 (2.0x..4.9x faster).
-    const int64_t default_max_tpe = (device && device->coopmat_support && !ggml_vk_is_apple_agx_tuned(device->driver_id)) ? 2 : 8;
+    // Hardware-coopmat discrete GPUs (NVIDIA Tensor Cores, RDNA3/4 WMMA, Arc XMX) and AMD RDNA2
+    // switch to batched MUL_MAT_ID earlier (tpe > 2: +49%..+136% pp32..pp128 on Steam Deck RDNA2
+    // Qwen4-35B-A3B-IQ2XXS and MiniCPM5-15B-A2.5B-IQ4XS), while other non-coopmat GPUs and
+    // Honeykrisp AGX benefit from matvec up to tpe <= 8 (2.0x..4.9x faster).
+    const bool rdna2_tpe2 = device &&
+                            device->vendor_id == VK_VENDOR_ID_AMD &&
+                            device->architecture == vk_device_architecture::AMD_RDNA2;
+    const int64_t default_max_tpe = (device && ((device->coopmat_support && !ggml_vk_is_apple_agx_tuned(device->driver_id)) || rdna2_tpe2)) ? 2 : 8;
     const int64_t max_tpe = tpe_env ? (int64_t)atoi(tpe_env) : default_max_tpe;
     if (max_tpe > 0 && src0->ne[2] > 0 && ids->ne[1] <= 128 && ids->view_offs == 0 && src0->view_offs == 0 && dst->src[1]->view_offs == 0) {
         return (ids->ne[0] * ids->ne[1]) <= (src0->ne[2] * max_tpe);
