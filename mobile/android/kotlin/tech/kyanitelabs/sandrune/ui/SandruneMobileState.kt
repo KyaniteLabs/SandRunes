@@ -141,7 +141,6 @@ data class SiliconKernelRecord(
 data class SandruneUiState(
     val activeTab: SandruneMobileTab = SandruneMobileTab.SILICON,
     val themeMode: SilicaThemeMode = SilicaThemeMode.SYSTEM,
-    val waveModeIndex: Int = 1,
     val deviceName: String = "Android Vulkan 1.4",
     val backend: AndroidBackendType = AndroidBackendType.VULKAN_1_4,
     val kernelRecords: List<SiliconKernelRecord> = SiliconKernelRecord.defaultAndroidRecords,

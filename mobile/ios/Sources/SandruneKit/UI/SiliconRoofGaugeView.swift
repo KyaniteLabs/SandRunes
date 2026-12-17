@@ -125,51 +125,105 @@ public struct SiliconRoofMetrics: Equatable, Sendable {
     }
 
     public var accessibilitySummary: String {
-        if let pct = roofPercent {
-            let pctText = String(format: "%.1f", pct)
-            let bwText = bandwidthGBs.map { String(format: ", %.1f gigabytes per second", $0) } ?? ""
-            let tpsText = tokensPerSecond.map { String(format: ", %.1f tokens per second", $0) } ?? ""
-            let pathText = isSLCCacheAssisted ? "System-level cache assisted." : "Direct DRAM path."
-            return "Memory roof \(pctText) percent on \(deviceName) \(kernelName)\(bwText)\(tpsText). \(pathText) Full range 0 to 100 percent. Magnified vernier 98 to 100 percent. Floor 99.0 percent. Goal 99.9 percent. Thermal state \(thermalLevel.label)."
-        }
-        let bwText = bandwidthGBs.map { String(format: "%.1f gigabytes per second", $0) } ?? "Bandwidth unavailable"
-        let pathText = isSLCCacheAssisted ? "Effective rate assisted by system-level cache." : "Direct DRAM path."
-        return "Bandwidth \(bwText) on \(deviceName) \(kernelName). \(pathText) Thermal state \(thermalLevel.label)."
+        let parts: [String?] = [
+            roofPercent.map { String(format: "Memory roof %.1f percent.", $0) } ?? "Memory roof unavailable.",
+            deviceName, kernelName, "using", backendLabel,
+            bandwidthGBs.map { String(format: "%.1f gigabytes per second.", $0) } ?? "Bandwidth unavailable.",
+            tokensPerSecond.map { String(format: "%.1f tokens per second.", $0) },
+            isSLCCacheAssisted ? "System-level cache assisted." : "Direct DRAM path.",
+            "Floor 99.0 percent. Goal 99.9 percent.", "Thermal state", "\(thermalLevel.label)."
+        ]
+        return parts.compactMap { $0 }.joined(separator: " ")
+            .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 }
 
 #if canImport(SwiftUI)
-/// Flagship Silica Reticle v4.1 silicon roof telemetry card with Chladni backdrop and 98-100% vernier.
+/// Flagship Silica Reticle v6.0 silicon roof telemetry card with Chladni backdrop and 98-100% vernier.
 public struct SiliconRoofGaugeView: View {
     public let metrics: SiliconRoofMetrics
-    @Binding public var waveModeIndex: Int
+    public let waveMode: ChladniMode
 
     @Environment(\.colorScheme) private var colorScheme
 
-    public init(metrics: SiliconRoofMetrics, waveModeIndex: Binding<Int>) {
+    public init(metrics: SiliconRoofMetrics, waveMode: ChladniMode) {
         self.metrics = metrics
-        self._waveModeIndex = waveModeIndex
+        self.waveMode = waveMode
     }
 
     public var body: some View {
         let theme = SilicaTheme(colorScheme: colorScheme)
 
         VStack(spacing: 0) {
-            ZStack(alignment: .leading) {
-                ChladniWaveView(
-                    modeIndex: $waveModeIndex,
-                    roofPercent: metrics.roofPercent,
-                    isInteractive: true
-                )
-                .frame(height: 178)
-
-                readingOverlay(theme: theme)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 14)
-                    .allowsHitTesting(false)
+            GeometryReader { geo in
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        ZStack {
+                            Canvas { ctx, size in
+                                let c = CGPoint(x: size.width/2, y: size.height/2)
+                                let r = min(size.width, size.height) * 0.39
+                                func arc(_ fraction: Double, _ color: Color) {
+                                    var path = Path()
+                                    path.addArc(center: c, radius: r, startAngle: .degrees(135),
+                                                endAngle: .degrees(135 + 270 * fraction), clockwise: false)
+                                    ctx.stroke(path, with: .color(color), lineWidth: r * 0.105)
+                                }
+                                arc(1, theme.dieTrackFill)
+                                if metrics.clampedFullFraction > 0 { arc(metrics.clampedFullFraction, theme.accentCopper) }
+                                for i in 0..<12 {
+                                    let angle = (135 + CGFloat(i) * 270 / 11) * CGFloat.pi / 180
+                                    func point(_ scale: CGFloat) -> CGPoint {
+                                        CGPoint(x: c.x + cos(angle)*r*scale, y: c.y + sin(angle)*r*scale)
+                                    }
+                                    var tick = Path()
+                                    tick.move(to: point(1.1))
+                                    tick.addLine(to: point(i % 3 == 0 ? 1.22 : 1.16))
+                                    ctx.stroke(tick, with: .color(theme.dieTextMuted), lineWidth: 1)
+                                }
+                            }
+                            VStack(spacing: 2) {
+                                Text(metrics.roofPercent.map { String(format: "%.1f%%", $0) } ?? "--%")
+                                    .font(SilicaTypography.telemetryValue).foregroundColor(theme.textPrimary)
+                                Text(metrics.bandwidthGBs.map { String(format: "%.1f GB/s", $0) } ?? "-- GB/s")
+                                    .font(SilicaTypography.microMono).foregroundColor(theme.roofVerified)
+                            }
+                            .lineLimit(1).minimumScaleFactor(0.6).frame(width: geo.size.width * 0.28)
+                        }
+                        .frame(height: 132)
+                        Text(metrics.memoryPathBadge).font(SilicaTypography.captionMono).foregroundColor(theme.euvCyan)
+                        Text(metrics.verdict.rawValue).font(SilicaTypography.microMono).foregroundColor(theme.textMuted)
+                        if let rate = metrics.tokensPerSecond {
+                            Text(String(format: "%.1f t/s", rate))
+                                .font(SilicaTypography.microMono).foregroundColor(theme.roofVerified)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(width: geo.size.width * 0.42)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(metrics.accessibilitySummary)
+                    Canvas { ctx, size in
+                        for i in 0..<6 {
+                            let tint = i % 2 == 0 ? theme.euvCyan : theme.accentCopper
+                            let y = size.height * CGFloat(i+1) / 7
+                            let d = min(5, size.width / 4)
+                            let end = y + (i % 2 == 0 ? -d : d)
+                            var path = Path()
+                            path.move(to: CGPoint(x: 0, y: y))
+                            path.addLine(to: CGPoint(x: (size.width-d)/2, y: y))
+                            path.addLine(to: CGPoint(x: (size.width+d)/2, y: end))
+                            path.addLine(to: CGPoint(x: size.width, y: end))
+                            ctx.stroke(path, with: .color(tint.opacity(0.55)), lineWidth: 1)
+                            for pad in [CGPoint(x: 0, y: y), CGPoint(x: size.width, y: end)] {
+                                ctx.fill(Path(ellipseIn: CGRect(x: pad.x-2, y: pad.y-2, width: 4, height: 4)), with: .color(tint))
+                            }
+                        }
+                    }
+                    .frame(width: geo.size.width * 0.16, height: 132).padding(.bottom, 48)
+                    ChladniWaveView(mode: waveMode)
+                        .frame(width: geo.size.width * 0.42)
+                }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-
+            .frame(height: 180).padding(10)
             Divider()
                 .overlay(theme.dieDivider)
 
@@ -180,134 +234,12 @@ public struct SiliconRoofGaugeView: View {
             }
         }
         .background(theme.dieBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(theme.borderHairline, lineWidth: 1)
         )
         .accessibilityElement(children: .contain)
-    }
-
-    private func readingOverlay(theme: SilicaTheme) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(statusDotColor(theme: theme))
-                    .frame(width: 7, height: 7)
-                    .shadow(color: statusDotColor(theme: theme).opacity(0.65), radius: 4)
-
-                Text(metrics.roofPercent != nil ? "MEMORY ROOF" : "BANDWIDTH")
-                    .font(SilicaTypography.microMono.weight(.semibold))
-                    .tracking(1.1)
-                    .foregroundColor(theme.dieTextSecondary)
-
-                memoryPathPill(theme: theme)
-
-                thermalPill(theme: theme)
-            }
-
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                if let pct = metrics.roofPercent {
-                    Text(String(format: "%.1f", pct))
-                        .font(SilicaTypography.heroReading)
-                        .foregroundColor(theme.dieTextPrimary)
-                    Text("%")
-                        .font(.system(size: 22, weight: .medium, design: .monospaced))
-                        .foregroundColor(Color(silicaHex: "#F5A15E"))
-                } else if let bw = metrics.bandwidthGBs {
-                    Text(String(format: "%.1f", bw))
-                        .font(.system(size: 40, weight: .regular, design: .default).monospacedDigit())
-                        .foregroundColor(theme.dieTextPrimary)
-                    Text("GB/s")
-                        .font(.system(size: 16, weight: .medium, design: .monospaced))
-                        .foregroundColor(Color(silicaHex: "#F5A15E"))
-                } else {
-                    Text("--")
-                        .font(SilicaTypography.heroReading)
-                        .foregroundColor(theme.dieTextMuted)
-                }
-            }
-
-            HStack(spacing: 6) {
-                Text(metrics.deviceName)
-                Text("\u{00B7}")
-                    .foregroundColor(Color(silicaHex: "#958877"))
-                Text(metrics.kernelName)
-            }
-            .font(SilicaTypography.captionMono)
-            .foregroundColor(theme.dieTextSecondary)
-
-            Text(rateSummaryLine)
-                .font(SilicaTypography.microMono)
-                .foregroundColor(theme.dieTextMuted)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(metrics.accessibilitySummary)
-    }
-
-    private var rateSummaryLine: String {
-        var parts: [String] = []
-        if let bw = metrics.bandwidthGBs {
-            parts.append(String(format: "%.1f GB/s", bw))
-        }
-        if let tps = metrics.tokensPerSecond {
-            parts.append(String(format: "%.1f t/s", tps))
-        }
-        if metrics.isSLCCacheAssisted {
-            parts.append("Effective *SLC")
-        }
-        parts.append(metrics.backendLabel)
-        return parts.joined(separator: " \u{00B7} ")
-    }
-
-    private func statusDotColor(theme: SilicaTheme) -> Color {
-        switch metrics.verdict {
-        case .goalReached, .floorCleared:
-            return Color(silicaHex: SilicaHexPalette.dark.roofVerifiedHex)
-        case .cacheAssisted:
-            return Color(silicaHex: SilicaHexPalette.dark.slcAmberHex)
-        case .belowFloor, .roofUnavailable:
-            return Color(silicaHex: "#FF994C")
-        }
-    }
-
-    private func memoryPathPill(theme: SilicaTheme) -> some View {
-        let isSLC = metrics.isSLCCacheAssisted
-        let tint = isSLC
-            ? Color(silicaHex: SilicaHexPalette.dark.slcAmberHex)
-            : Color(silicaHex: SilicaHexPalette.dark.roofVerifiedHex)
-
-        return Text(metrics.memoryPathBadge)
-            .font(SilicaTypography.microMono.weight(.semibold))
-            .foregroundColor(tint)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(tint.opacity(0.16))
-            .clipShape(Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(tint.opacity(0.45), lineWidth: 0.8)
-            )
-    }
-
-    private func thermalPill(theme: SilicaTheme) -> some View {
-        let tint: Color
-        switch metrics.thermalLevel {
-        case .nominal:
-            tint = Color(silicaHex: "#BCBAB5")
-        case .fair:
-            tint = Color(silicaHex: SilicaHexPalette.dark.slcAmberHex)
-        case .serious, .critical:
-            tint = Color(silicaHex: "#E2635B")
-        }
-
-        return Text(metrics.thermalLevel.label)
-            .font(SilicaTypography.microMono)
-            .foregroundColor(tint)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Color.white.opacity(0.06))
-            .clipShape(Capsule())
     }
 
     private func dualScaleFooter(percent: Double, theme: SilicaTheme) -> some View {
@@ -333,8 +265,8 @@ public struct SiliconRoofGaugeView: View {
                             .fill(
                                 LinearGradient(
                                     colors: [
-                                        Color(silicaHex: "#B9612F"),
-                                        Color(silicaHex: "#FFB772")
+                                        theme.accentCopper,
+                                        theme.accentBright
                                     ],
                                     startPoint: .leading,
                                     endPoint: .trailing
@@ -346,7 +278,7 @@ public struct SiliconRoofGaugeView: View {
                             for step in 1..<20 {
                                 let x = size.width * (Double(step) / 20.0)
                                 let tickRect = CGRect(x: x - 0.5, y: 0, width: 1.0, height: size.height)
-                                ctx.fill(Path(tickRect), with: .color(Color(silicaHex: "#171718")))
+                                ctx.fill(Path(tickRect), with: .color(theme.onAccent))
                             }
                         }
                         .frame(height: 6)
@@ -370,7 +302,7 @@ public struct SiliconRoofGaugeView: View {
                     Spacer()
                     Text(String(format: "%.1f%%", percent))
                         .font(SilicaTypography.captionMono.weight(.semibold))
-                        .foregroundColor(Color(silicaHex: "#FFB46D"))
+                        .foregroundColor(theme.accentBright)
                 }
 
                 VernierRulerCanvas(fraction: metrics.vernierFraction)
@@ -382,7 +314,7 @@ public struct SiliconRoofGaugeView: View {
                     Text("floor 99.0")
                     Spacer()
                     Text("goal 99.9")
-                        .foregroundColor(Color(silicaHex: "#FFC18C"))
+                        .foregroundColor(theme.accentBright)
                 }
                 .font(SilicaTypography.microMono)
                 .foregroundColor(theme.dieTextMuted)
@@ -431,15 +363,17 @@ public struct SiliconRoofGaugeView: View {
 
 private struct VernierRulerCanvas: View {
     let fraction: Double
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let theme = SilicaTheme(colorScheme: colorScheme)
         Canvas { context, size in
             let width = max(1.0, size.width)
             let baselineY: Double = 4.0
 
             // Top ruler hairline.
             let lineRect = CGRect(x: 0, y: baselineY, width: width, height: 1.0)
-            context.fill(Path(lineRect), with: .color(Color(silicaHex: "#B1A99C")))
+            context.fill(Path(lineRect), with: .color(theme.textMuted))
 
             // 81 precision vernier ticks across 98.0..100.0%.
             let total = SiliconRoofMetrics.vernierTickCount
@@ -450,19 +384,19 @@ private struct VernierRulerCanvas: View {
 
                 if i == SiliconRoofMetrics.goalTickIndex {
                     tickHeight = 17.0
-                    tickColor = Color(silicaHex: "#FFAD67")
+                    tickColor = theme.accentBright
                 } else if i == SiliconRoofMetrics.floorTickIndex {
                     tickHeight = 14.0
-                    tickColor = Color(silicaHex: SilicaHexPalette.dark.roofVerifiedHex)
+                    tickColor = theme.roofVerified
                 } else if i % 20 == 0 {
                     tickHeight = 13.0
-                    tickColor = Color(silicaHex: "#F0EDE6")
+                    tickColor = theme.textPrimary
                 } else if i % 4 == 0 {
                     tickHeight = 8.0
-                    tickColor = Color(silicaHex: "#B6B0A7")
+                    tickColor = theme.textMuted
                 } else {
                     tickHeight = 4.0
-                    tickColor = Color(silicaHex: "#77746E")
+                    tickColor = theme.lineStrong
                 }
 
                 let tick = CGRect(x: x - 0.5, y: baselineY, width: 1.0, height: tickHeight)
@@ -473,7 +407,7 @@ private struct VernierRulerCanvas: View {
             let clamped = max(0.0, min(1.0, fraction))
             let markX = width * clamped
             let needleRect = CGRect(x: markX - 1.0, y: 0, width: 2.0, height: size.height)
-            context.fill(Path(needleRect), with: .color(Color(silicaHex: "#FFA05A")))
+            context.fill(Path(needleRect), with: .color(theme.accentCopper))
 
             if clamped > 0.005 && clamped < 0.995 {
                 let cx = max(5.0, min(width - 5.0, markX))
@@ -482,7 +416,7 @@ private struct VernierRulerCanvas: View {
                 chevron.addLine(to: CGPoint(x: cx + 4.5, y: 0))
                 chevron.addLine(to: CGPoint(x: cx, y: 5.5))
                 chevron.closeSubpath()
-                context.fill(chevron, with: .color(Color(silicaHex: "#FFAB63")))
+                context.fill(chevron, with: .color(theme.accentCopper))
             }
         }
     }
