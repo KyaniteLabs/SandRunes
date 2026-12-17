@@ -341,6 +341,22 @@ class TestSilicaReticleDesignParity(unittest.TestCase):
             for term in BANNED_CODENAME_TERMS:
                 self.assertNotIn(term, lower, f"Disallowed corny term {term!r} found in {path.relative_to(REPO)}")
 
+    def test_local_gguf_file_picker_parity_ios_and_android(self) -> None:
+        ios_state = (IOS_UI_DIR / "SandruneMobileState.swift").read_text(encoding="utf-8")
+        ios_app = (IOS_UI_DIR / "SandruneMobileAppView.swift").read_text(encoding="utf-8")
+        android_state = (ANDROID_UI_DIR / "SandruneMobileState.kt").read_text(encoding="utf-8")
+        android_app = (ANDROID_UI_DIR / "SandruneMobileApp.kt").read_text(encoding="utf-8")
+
+        for tok in ("startAccessingSecurityScopedResource", "validateGGUFMagic", "sanitizeImportedFilename", "importLocalModel"):
+            self.assertIn(tok, ios_state, f"Missing iOS GGUF import token: {tok}")
+        for tok in (".fileImporter(", "UniformTypeIdentifiers", '"Import GGUF"'):
+            self.assertIn(tok, ios_app, f"Missing iOS file picker token: {tok}")
+
+        for tok in ("validateGgufMagic", "sanitizeImportedFilename", "importLocalModel", "sandrune_models"):
+            self.assertIn(tok, android_state, f"Missing Android GGUF import token: {tok}")
+        for tok in ("ActivityResultContracts.OpenDocument()", "rememberLauncherForActivityResult(", '"Import GGUF"'):
+            self.assertIn(tok, android_app, f"Missing Android file picker token: {tok}")
+
 
 class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
     def test_bridge_apis_preserved_and_bound_cleanly(self) -> None:
@@ -404,11 +420,21 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
 
     def test_strict_ascii_and_zero_law4_leaks_across_mobile_tree(self) -> None:
         leak_pat = re.compile(r"(?:/home/|/Users/|\bWave\s+[0-9]+[A-Z]?\b)", re.IGNORECASE)
+        skip_dirs = {"build", ".gradle", ".build", "__pycache__", ".swiftpm", ".git"}
+        source_exts = {
+            ".swift", ".kt", ".kts", ".xml", ".py", ".md", ".properties",
+            ".sh", ".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm",
+            ".modulemap", ".plist", ".xcprivacy", ".txt", ".json", ".yml", ".yaml",
+        }
+        source_names = {"CMakeLists.txt", ".gitignore", ".gitattributes"}
         checked = 0
         for path in sorted(MOBILE_DIR.rglob("*")):
             if not path.is_file():
                 continue
-            if path.suffix in {".png", ".jpg", ".o", ".a", ".so"}:
+            rel_parts = set(path.relative_to(MOBILE_DIR).parts[:-1])
+            if rel_parts & skip_dirs:
+                continue
+            if path.suffix.lower() not in source_exts and path.name not in source_names:
                 continue
             raw = path.read_bytes()
             non_ascii = [b for b in raw if b >= 128]

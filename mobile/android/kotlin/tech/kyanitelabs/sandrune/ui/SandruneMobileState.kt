@@ -1,8 +1,22 @@
 package tech.kyanitelabs.sandrune.ui
 
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.compose.runtime.Immutable
 import java.io.Closeable
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.Locale
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -175,6 +189,296 @@ data class SandruneUiState(
                 isSLCCacheAssisted = rec.isSLCCacheAssisted
             )
         }
+
+    fun withImportedModel(entry: ModelCatalogEntry): SandruneUiState {
+        val updatedModels = if (models.any { it.id == entry.id }) {
+            models.map { if (it.id == entry.id) entry else it }
+        } else {
+            listOf(entry) + models
+        }
+        return copy(
+            models = updatedModels,
+            selectedModelId = entry.id,
+            statusError = null
+        )
+    }
+
+    fun withPersistedModels(persisted: List<ModelCatalogEntry>): SandruneUiState {
+        if (persisted.isEmpty()) return this
+        val existingIds = models.mapTo(HashSet()) { it.id }
+        val missing = persisted.filter { existingIds.add(it.id) }
+        if (missing.isEmpty()) return this
+        return copy(models = missing + models)
+    }
+}
+
+private const val IMPORTED_MODELS_DIR_NAME = "sandrune_models"
+private const val IMPORT_COPY_BUFFER_BYTES = 65536
+
+/**
+ * Validates that [header] begins with the canonical 4-byte ASCII `GGUF` magic (`0x47 0x47 0x55 0x46`).
+ */
+fun validateGgufMagic(header: ByteArray): Boolean {
+    return header.size >= 4 &&
+        header[0] == 0x47.toByte() &&
+        header[1] == 0x47.toByte() &&
+        header[2] == 0x55.toByte() &&
+        header[3] == 0x46.toByte()
+}
+
+/**
+ * Validates and sanitizes an imported GGUF display name, failing closed on traversal,
+ * path separators, control characters, hidden names, or non-`.gguf` extensions.
+ */
+fun sanitizeImportedFilename(raw: String): String {
+    if (raw.any { it.code < 0x20 || it.code == 0x7F }) {
+        throw IllegalArgumentException("Invalid filename: control characters are not allowed.")
+    }
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || trimmed == "." || trimmed == ".." || trimmed.startsWith(".")) {
+        throw IllegalArgumentException("Invalid filename: must not be empty or hidden.")
+    }
+    if (trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\')) {
+        throw IllegalArgumentException("Invalid filename: path separators and traversal are not allowed.")
+    }
+    if (!trimmed.lowercase(Locale.US).endsWith(".gguf")) {
+        throw IllegalArgumentException("Unsupported model file '$trimmed'. Select a .gguf file.")
+    }
+    val rawStem = trimmed.substring(0, trimmed.length - 5)
+    if (rawStem.isEmpty()) {
+        throw IllegalArgumentException("Invalid filename: stem before .gguf is empty.")
+    }
+    val sb = StringBuilder(rawStem.length)
+    for (ch in rawStem) {
+        val isSafe =
+            (ch in '0'..'9') ||
+            (ch in 'A'..'Z') ||
+            (ch in 'a'..'z') ||
+            ch == '.' || ch == '_' || ch == '-'
+        sb.append(if (isSafe) ch else '_')
+    }
+    val cleanStem = sb.toString().trim('.', '_')
+    if (cleanStem.isEmpty() || cleanStem.contains("..")) {
+        throw IllegalArgumentException("Invalid filename: sanitized stem is invalid.")
+    }
+    return "$cleanStem.gguf"
+}
+
+/**
+ * Copies a GGUF stream atomically into [modelsDir], verifying the 4-byte `GGUF` magic header
+ * before moving into place, rejecting replacement of an actively loaded model, checking
+ * [isActiveCheck] for cancellation during streaming, and cleaning any temporary file on error.
+ */
+fun importModelStreamToDirectory(
+    inputStream: InputStream,
+    rawDisplayName: String,
+    modelsDir: File,
+    loadedModelId: String? = null,
+    isActiveCheck: () -> Boolean = { true }
+): ModelCatalogEntry {
+    val sanitizedName = sanitizeImportedFilename(rawDisplayName)
+    val targetId = "local-${sanitizedName.lowercase(Locale.US)}"
+    if (loadedModelId != null && loadedModelId == targetId) {
+        throw IllegalStateException("Unload the currently loaded model before replacing $sanitizedName.")
+    }
+    if (!isActiveCheck()) {
+        throw CancellationException("Model import cancelled.")
+    }
+    if (!modelsDir.exists() && !modelsDir.mkdirs()) {
+        throw IllegalStateException("Unable to create models directory: ${modelsDir.absolutePath}")
+    }
+    val canonicalDir = modelsDir.canonicalFile
+    val destFile = File(canonicalDir, sanitizedName)
+    val expectedPrefix = canonicalDir.path.let { if (it.endsWith(File.separator)) it else it + File.separator }
+    if (!destFile.canonicalPath.startsWith(expectedPrefix)) {
+        throw IllegalArgumentException("Invalid filename: resolved path escapes models directory.")
+    }
+
+    val header = ByteArray(4)
+    var headerRead = 0
+    while (headerRead < 4) {
+        if (!isActiveCheck()) {
+            throw CancellationException("Model import cancelled.")
+        }
+        val n = inputStream.read(header, headerRead, 4 - headerRead)
+        if (n < 0) break
+        headerRead += n
+    }
+    if (headerRead < 4 || !validateGgufMagic(header)) {
+        throw IllegalArgumentException("Invalid GGUF file: missing GGUF magic header.")
+    }
+
+    val tmpFile = File.createTempFile(".import_", ".gguf.tmp", canonicalDir)
+    try {
+        FileOutputStream(tmpFile).use { fos ->
+            fos.write(header, 0, 4)
+            val buffer = ByteArray(IMPORT_COPY_BUFFER_BYTES)
+            while (true) {
+                if (!isActiveCheck()) {
+                    throw CancellationException("Model import cancelled.")
+                }
+                val read = inputStream.read(buffer)
+                if (read < 0) break
+                if (read > 0) {
+                    fos.write(buffer, 0, read)
+                }
+            }
+            fos.flush()
+            fos.fd.sync()
+        }
+
+        if (!isActiveCheck()) {
+            throw CancellationException("Model import cancelled.")
+        }
+
+        try {
+            Files.move(
+                tmpFile.toPath(),
+                destFile.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(
+                tmpFile.toPath(),
+                destFile.toPath(),
+                StandardCopyOption.REPLACE_EXISTING
+            )
+        }
+    } catch (t: Throwable) {
+        tmpFile.delete()
+        throw t
+    }
+
+    val stem = sanitizedName.substring(0, sanitizedName.length - 5)
+    val sizeGiB = (destFile.length().toDouble() / (1024.0 * 1024.0 * 1024.0)).toFloat()
+    return ModelCatalogEntry(
+        id = targetId,
+        name = stem,
+        parameterScale = "Local",
+        quantFormat = "GGUF",
+        sizeGiB = sizeGiB,
+        filePath = destFile.absolutePath
+    )
+}
+
+/**
+ * Discovers previously imported regular `.gguf` files inside [modelsDir] with valid `GGUF` magic.
+ * Ignores symbolic links, hidden/temporary files, and corrupt files.
+ */
+fun discoverImportedModels(modelsDir: File): List<ModelCatalogEntry> {
+    if (!modelsDir.exists() || !modelsDir.isDirectory) return emptyList()
+    val canonicalDir = modelsDir.canonicalFile
+    val expectedPrefix = canonicalDir.path.let { if (it.endsWith(File.separator)) it else it + File.separator }
+    val candidates = canonicalDir.listFiles()?.sortedBy { it.name.lowercase(Locale.US) }.orEmpty()
+    val discovered = ArrayList<ModelCatalogEntry>()
+    val seenIds = HashSet<String>()
+    for (file in candidates) {
+        val name = file.name
+        if (name.startsWith(".") || !name.lowercase(Locale.US).endsWith(".gguf")) continue
+        if (Files.isSymbolicLink(file.toPath()) || !file.isFile) continue
+        if (!file.canonicalPath.startsWith(expectedPrefix)) continue
+        val header = ByteArray(4)
+        val headerRead = runCatching {
+            FileInputStream(file).use { fis ->
+                var total = 0
+                while (total < 4) {
+                    val n = fis.read(header, total, 4 - total)
+                    if (n < 0) break
+                    total += n
+                }
+                total
+            }
+        }.getOrDefault(0)
+        if (headerRead < 4 || !validateGgufMagic(header)) continue
+        val stem = name.substring(0, name.length - 5)
+        val entryId = "local-${name.lowercase(Locale.US)}"
+        if (!seenIds.add(entryId)) continue
+        val sizeGiB = (file.length().toDouble() / (1024.0 * 1024.0 * 1024.0)).toFloat()
+        discovered.add(
+            ModelCatalogEntry(
+                id = entryId,
+                name = stem,
+                parameterScale = "Local",
+                quantFormat = "GGUF",
+                sizeGiB = sizeGiB,
+                filePath = file.absolutePath
+            )
+        )
+    }
+    return discovered
+}
+
+/**
+ * Scans app-private `filesDir/sandrune_models` on `Dispatchers.IO` to restore persisted local GGUFs.
+ */
+suspend fun loadPersistedModels(context: Context): List<ModelCatalogEntry> = withContext(Dispatchers.IO) {
+    runCatching {
+        discoverImportedModels(File(context.filesDir, IMPORTED_MODELS_DIR_NAME))
+    }.getOrDefault(emptyList())
+}
+
+private fun resolveDocumentDisplayName(context: Context, uri: Uri): String {
+    context.contentResolver.query(
+        uri,
+        arrayOf(OpenableColumns.DISPLAY_NAME),
+        null,
+        null,
+        null
+    )?.use { cursor ->
+        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+        if (nameIdx >= 0 && cursor.moveToFirst()) {
+            val displayName = cursor.getString(nameIdx)
+            if (!displayName.isNullOrBlank()) {
+                return displayName
+            }
+        }
+    }
+    val segment = uri.lastPathSegment
+    if (!segment.isNullOrBlank()) {
+        if (segment.contains("..")) {
+            throw IllegalArgumentException("Invalid filename: path traversal is not allowed.")
+        }
+        return segment.substringAfterLast('/').substringAfterLast(':')
+    }
+    throw IllegalArgumentException("Could not resolve filename for selected GGUF document.")
+}
+
+/**
+ * Copies a document picked via SAF `OpenDocument` into app-private `filesDir/sandrune_models`
+ * atomically after verifying `.gguf` filename safety, non-collision with [loadedModelId],
+ * and 4-byte `GGUF` magic bytes. Rethrows [CancellationException] cooperatively.
+ */
+suspend fun importLocalModel(
+    context: Context,
+    uri: Uri,
+    loadedModelId: String? = null
+): Result<ModelCatalogEntry> = withContext(Dispatchers.IO) {
+    try {
+        val displayName = resolveDocumentDisplayName(context, uri)
+        val sanitizedName = sanitizeImportedFilename(displayName)
+        val targetId = "local-${sanitizedName.lowercase(Locale.US)}"
+        if (loadedModelId != null && loadedModelId == targetId) {
+            throw IllegalStateException("Unload the currently loaded model before replacing $sanitizedName.")
+        }
+        val modelsDir = File(context.filesDir, IMPORTED_MODELS_DIR_NAME)
+        val stream = context.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Unable to open selected GGUF document stream.")
+        val entry = stream.use { input ->
+            importModelStreamToDirectory(
+                inputStream = input,
+                rawDisplayName = displayName,
+                modelsDir = modelsDir,
+                loadedModelId = loadedModelId,
+                isActiveCheck = { coroutineContext.isActive }
+            )
+        }
+        Result.success(entry)
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
 }
 
 /**

@@ -809,6 +809,120 @@ def test_silicon_kernel_record_and_ui_lifecycle_contracts() -> None:
     check("ownedController?.close()" in app_kt, "DisposableEffect must close only ownedController (not externalController)")
 
 
+def test_android_file_picker_and_kotlin_constructor_consistency() -> None:
+    kt_root = REPO_ROOT / "mobile/android/kotlin"
+    test_kt_root = REPO_ROOT / "mobile/android/src/test/kotlin"
+    state_kt = (kt_root / "tech/kyanitelabs/sandrune/ui/SandruneMobileState.kt").read_text(encoding="utf-8")
+    app_kt = (kt_root / "tech/kyanitelabs/sandrune/ui/SandruneMobileApp.kt").read_text(encoding="utf-8")
+    gradle_kts = (REPO_ROOT / "mobile/android/build.gradle.kts").read_text(encoding="utf-8")
+    gradle_props = (REPO_ROOT / "mobile/android/gradle.properties").read_text(encoding="utf-8")
+    wf = (REPO_ROOT / ".github/workflows/sandrune-android.yml").read_text(encoding="utf-8")
+
+    # 1. File picker & GGUF validation tokens
+    for tok in (
+        "fun validateGgufMagic(header: ByteArray): Boolean",
+        "fun sanitizeImportedFilename(raw: String): String",
+        "fun importModelStreamToDirectory(",
+        "suspend fun importLocalModel(",
+        "fun discoverImportedModels(modelsDir: File): List<ModelCatalogEntry>",
+        "suspend fun loadPersistedModels(context: Context): List<ModelCatalogEntry>",
+        "CancellationException",
+        "openInputStream(uri)",
+        "sandrune_models",
+        "AtomicMoveNotSupportedException",
+        "fun withImportedModel(entry: ModelCatalogEntry): SandruneUiState",
+        "fun withPersistedModels(persisted: List<ModelCatalogEntry>): SandruneUiState",
+    ):
+        check(tok in state_kt, f"SandruneMobileState.kt missing file-import contract token: {tok!r}")
+
+    for tok in (
+        "ActivityResultContracts.OpenDocument()",
+        "rememberLauncherForActivityResult(",
+        'arrayOf("*/*")',
+        '"Import GGUF"',
+        "importLocalModel(",
+    ):
+        check(tok in app_kt, f"SandruneMobileApp.kt missing OpenDocument picker token: {tok!r}")
+
+    # Sample catalog entries must remain fail-closed with filePath = null.
+    m_sample = re.search(r"val\s+sampleCatalog\s*:\s*List<ModelCatalogEntry>\s*=\s*listOf\s*\(", state_kt)
+    check(m_sample is not None, "Could not locate ModelCatalogEntry.sampleCatalog")
+    sample_body, _ = _extract_balanced_parens(state_kt, m_sample.end() - 1 if m_sample is not None else 0)
+    check("filePath" not in sample_body, "sampleCatalog entries must keep filePath = null (fail-closed)")
+    for m_entry in re.finditer(r"\bModelCatalogEntry\s*\(", sample_body):
+        entry_args, _ = _extract_balanced_parens(sample_body, m_entry.end() - 1)
+        check(
+            len(_split_top_level_args(entry_args)) == 5,
+            f"sampleCatalog entry must omit 6th filePath argument: {entry_args!r}",
+        )
+
+    # 2. Gradle + CI real Kotlin compilation gate tokens
+    check("androidx.activity:activity-compose:" in gradle_kts, "build.gradle.kts must declare androidx.activity:activity-compose")
+    check("sandrune.skipNativeBuild" in gradle_kts, "build.gradle.kts must support sandrune.skipNativeBuild for Kotlin-only CI")
+    check("android.useAndroidX=true" in gradle_props, "mobile/android/gradle.properties must enable android.useAndroidX=true")
+    check(
+        (test_kt_root / "tech/kyanitelabs/sandrune/ui/SandruneModelImportTest.kt").is_file(),
+        "Missing JVM unit test file SandruneModelImportTest.kt",
+    )
+    for wf_tok in (
+        "actions/setup-java@",
+        "gradle/actions/setup-gradle@",
+        "-Psandrune.skipNativeBuild=true",
+        ":compileDebugKotlin",
+        ":testDebugUnitTest",
+    ):
+        check(wf_tok in wf, f"sandrune-android.yml missing Kotlin CI gate token: {wf_tok!r}")
+
+    # 3. Constructor parameter consistency across ALL data classes in mobile/android/kotlin/
+    all_kt_files = sorted(kt_root.rglob("*.kt"))
+    test_kt_files = sorted(test_kt_root.rglob("*.kt")) if test_kt_root.is_dir() else []
+    data_classes: dict[str, set[str]] = {}
+    for kt_file in all_kt_files:
+        src = kt_file.read_text(encoding="utf-8")
+        for m_dc in re.finditer(r"\bdata\s+class\s+([A-Z][A-Za-z0-9_]*)\s*\(", src):
+            cls_name = m_dc.group(1)
+            decl_body, _ = _extract_balanced_parens(src, m_dc.end() - 1)
+            params = set(re.findall(r"\b(?:val|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:", decl_body))
+            check(len(params) > 0, f"data class {cls_name} has no parsed constructor params")
+            data_classes[cls_name] = params
+
+    check(
+        len(data_classes) >= 7,
+        f"Expected >= 7 Kotlin data classes in mobile/android/kotlin/, found {sorted(data_classes)}",
+    )
+
+    total_checked_calls = 0
+    for kt_file in all_kt_files + test_kt_files:
+        src = kt_file.read_text(encoding="utf-8")
+        for cls_name, declared in data_classes.items():
+            for m_call in re.finditer(rf"(?<![A-Za-z0-9_.]){re.escape(cls_name)}\s*\(", src):
+                prefix = src[max(0, m_call.start() - 32) : m_call.start()]
+                if re.search(r"\bdata\s+class\s+$", prefix):
+                    continue
+                total_checked_calls += 1
+                arg_text, _ = _extract_balanced_parens(src, m_call.end() - 1)
+                args = _split_top_level_args(arg_text)
+                check(
+                    len(args) <= len(declared),
+                    f"Too many arguments ({len(args)} > {len(declared)}) in {cls_name}(...) in {kt_file.relative_to(REPO_ROOT)}",
+                )
+                seen_named: set[str] = set()
+                for arg in args:
+                    named = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)", arg)
+                    if named is not None:
+                        pname = named.group(1)
+                        check(
+                            pname in declared,
+                            f"Invalid named argument {pname!r} in {cls_name}(...) in {kt_file.relative_to(REPO_ROOT)} (declared: {sorted(declared)})",
+                        )
+                        check(
+                            pname not in seen_named,
+                            f"Duplicate named argument {pname!r} in {cls_name}(...) in {kt_file.relative_to(REPO_ROOT)}",
+                        )
+                        seen_named.add(pname)
+    check(total_checked_calls >= 15, f"Expected >= 15 data class constructor calls checked, found {total_checked_calls}")
+
+
 def main() -> int:
     tests = (
         test_android_vulkan_loader_ordering_and_guards,
@@ -821,6 +935,7 @@ def main() -> int:
         test_android_ci_workflow_pins_and_permissions,
         test_ssh_non_regression_and_hygiene,
         test_silicon_kernel_record_and_ui_lifecycle_contracts,
+        test_android_file_picker_and_kotlin_constructor_consistency,
     )
     for fn in tests:
         fn()
@@ -859,6 +974,9 @@ class TestAndroidPortability(unittest.TestCase):
 
     def test_silicon_kernel_record_and_ui_lifecycle_contracts(self) -> None:
         test_silicon_kernel_record_and_ui_lifecycle_contracts()
+
+    def test_android_file_picker_and_kotlin_constructor_consistency(self) -> None:
+        test_android_file_picker_and_kotlin_constructor_consistency()
 
 
 if __name__ == "__main__":

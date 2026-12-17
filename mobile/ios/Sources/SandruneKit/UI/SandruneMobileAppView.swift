@@ -3,6 +3,10 @@ import Foundation
 #if canImport(SwiftUI)
 import SwiftUI
 
+#if canImport(UniformTypeIdentifiers)
+import UniformTypeIdentifiers
+#endif
+
 /// Flagship Silica Reticle v4.1 native iOS SwiftUI entry point (Chat + Silicon Telemetry + Models).
 public struct SandruneMobileAppView: View {
     @StateObject private var viewModel: SandruneMobileViewModel
@@ -38,6 +42,7 @@ public struct SandruneMobileAppView: View {
         .tint(theme.accentCopper)
         .preferredColorScheme(viewModel.appearance.colorScheme)
         .task {
+            await viewModel.loadPersistedModels()
             await viewModel.refreshTelemetry()
         }
     }
@@ -425,6 +430,7 @@ public struct SiliconTelemetryTabView: View {
 public struct ModelsSettingsTabView: View {
     @ObservedObject var viewModel: SandruneMobileViewModel
     @Environment(\.colorScheme) private var colorScheme
+    @State private var isShowingFileImporter: Bool = false
 
     public init(viewModel: SandruneMobileViewModel) {
         self.viewModel = viewModel
@@ -433,6 +439,33 @@ public struct ModelsSettingsTabView: View {
     public var body: some View {
         let theme = SilicaTheme(colorScheme: colorScheme)
 
+        #if canImport(UniformTypeIdentifiers)
+        modelsNavigationStack(theme: theme)
+            .fileImporter(
+                isPresented: $isShowingFileImporter,
+                allowedContentTypes: [.data, .item],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    if let pickedURL = urls.first {
+                        Task {
+                            if await viewModel.importLocalModel(from: pickedURL) != nil {
+                                await viewModel.refreshTelemetry()
+                            }
+                        }
+                    }
+                case .failure(let error):
+                    viewModel.statusError = "Failed to import GGUF model: \(error.localizedDescription)"
+                    SilicaHaptics.notifyWarning()
+                }
+            }
+        #else
+        modelsNavigationStack(theme: theme)
+        #endif
+    }
+
+    private func modelsNavigationStack(theme: SilicaTheme) -> some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -506,10 +539,26 @@ public struct ModelsSettingsTabView: View {
 
     private func modelCatalogCard(theme: SilicaTheme) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("LOCAL GGUF LIBRARY")
-                .font(SilicaTypography.microMono.weight(.semibold))
-                .tracking(1.0)
-                .foregroundColor(theme.textMuted)
+            HStack {
+                Text("LOCAL GGUF LIBRARY")
+                    .font(SilicaTypography.microMono.weight(.semibold))
+                    .tracking(1.0)
+                    .foregroundColor(theme.textMuted)
+                Spacer()
+                #if canImport(UniformTypeIdentifiers)
+                Button {
+                    isShowingFileImporter = true
+                    SilicaHaptics.selectionChanged()
+                } label: {
+                    Label("Import GGUF", systemImage: "folder.badge.plus")
+                        .font(SilicaTypography.captionMono.weight(.semibold))
+                        .foregroundColor(theme.accentCopper)
+                }
+                .disabled(viewModel.isLoadingModel || viewModel.isGenerating)
+                .accessibilityLabel("Import local GGUF model")
+                .accessibilityHint("Opens Files to import a local GGUF model")
+                #endif
+            }
 
             ForEach(viewModel.models) { item in
                 let isSelected = (viewModel.selectedModelID == item.id)

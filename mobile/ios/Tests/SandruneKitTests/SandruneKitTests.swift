@@ -368,6 +368,144 @@ final class SandruneKitTests: XCTestCase {
         let loadedAfter = await engine.isLoaded
         XCTAssertFalse(loadedAfter)
     }
+
+    @MainActor
+    func testImportLocalModelAcceptsValidGGUFMagicAndPopulatesCatalog() async throws {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("sandrune-import-ok-\(UUID().uuidString)", isDirectory: true)
+        let stagingDir = workDir.appendingPathComponent("staged", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        let srcURL = workDir.appendingPathComponent("Qwen3-4B-Q4_K.GGUF")
+        let ggufBytes = Data([0x47, 0x47, 0x55, 0x46, 0x03, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04])
+        try ggufBytes.write(to: srcURL)
+        let symURL = workDir.appendingPathComponent("Qwen3-4B-Sym.gguf")
+        try fm.createSymbolicLink(at: symURL, withDestinationURL: srcURL)
+
+        let vm = SandruneMobileViewModel(
+            models: SandruneModelItem.sampleCatalog,
+            modelsDirectory: stagingDir
+        )
+
+        let imported = await vm.importLocalModel(from: symURL)
+        XCTAssertNotNil(imported)
+        XCTAssertNil(vm.statusError)
+        XCTAssertNotNil(imported?.fileURL)
+        if let stagedURL = imported?.fileURL {
+            XCTAssertTrue(fm.fileExists(atPath: stagedURL.path))
+            XCTAssertEqual(stagedURL.lastPathComponent, "Qwen3-4B-Sym.gguf")
+            let vals = try stagedURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            XCTAssertEqual(vals.isRegularFile, true)
+            XCTAssertNotEqual(vals.isSymbolicLink, true)
+            let stagedHeader = try SandruneModelItem.readGGUFMagicHeader(from: stagedURL)
+            XCTAssertTrue(SandruneModelItem.validateGGUFMagic(stagedHeader))
+        }
+        XCTAssertEqual(vm.selectedModelID, imported?.id)
+        XCTAssertTrue(vm.models.contains(where: { $0.id == imported?.id && $0.fileURL != nil }))
+
+        // Reimporting a currently loaded model is rejected until unloaded.
+        vm.loadedModelID = imported?.id
+        let blocked = await vm.importLocalModel(from: symURL)
+        XCTAssertNil(blocked)
+        XCTAssertTrue(vm.statusError?.lowercased().contains("unload") == true)
+
+        // Fresh view model rediscovers persisted staged models across restarts.
+        let restartedVM = SandruneMobileViewModel(
+            models: SandruneModelItem.sampleCatalog,
+            modelsDirectory: stagingDir
+        )
+        await restartedVM.loadPersistedModels()
+        XCTAssertTrue(restartedVM.models.contains(where: { $0.id == imported?.id && $0.fileURL != nil }))
+
+        // Sample catalog entries remain fail-closed with fileURL == nil.
+        for sample in SandruneModelItem.sampleCatalog {
+            let match = vm.models.first(where: { $0.id == sample.id })
+            XCTAssertNotNil(match)
+            XCTAssertNil(match?.fileURL)
+        }
+    }
+
+    @MainActor
+    func testImportLocalModelRejectsInvalidGGUFMagicBytes() async throws {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("sandrune-import-bad-\(UUID().uuidString)", isDirectory: true)
+        let stagingDir = workDir.appendingPathComponent("staged", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        let badMagicURL = workDir.appendingPathComponent("fake-model.gguf")
+        try Data("NOT_GGUF_PAYLOAD".utf8).write(to: badMagicURL)
+
+        let badExtURL = workDir.appendingPathComponent("weights.bin")
+        try Data([0x47, 0x47, 0x55, 0x46, 0x03, 0x00, 0x00, 0x00]).write(to: badExtURL)
+
+        let vm = SandruneMobileViewModel(
+            models: SandruneModelItem.sampleCatalog,
+            modelsDirectory: stagingDir
+        )
+
+        let rejectedMagic = await vm.importLocalModel(from: badMagicURL)
+        XCTAssertNil(rejectedMagic)
+        XCTAssertNotNil(vm.statusError)
+        XCTAssertTrue(vm.statusError?.lowercased().contains("magic") == true)
+        XCTAssertEqual(vm.models, SandruneModelItem.sampleCatalog)
+        XCTAssertFalse(fm.fileExists(atPath: stagingDir.path))
+
+        let rejectedExt = await vm.importLocalModel(from: badExtURL)
+        XCTAssertNil(rejectedExt)
+        XCTAssertNotNil(vm.statusError)
+        XCTAssertTrue(vm.statusError?.lowercased().contains(".gguf") == true)
+        XCTAssertEqual(vm.models, SandruneModelItem.sampleCatalog)
+    }
+
+    @MainActor
+    func testImportLocalModelRejectsPathTraversalAndBadFilenames() async throws {
+        let badNames = [
+            "../escape.gguf",
+            "..hidden.gguf",
+            "sub/model.gguf",
+            "sub\\model.gguf",
+            "bad\u{0001}model.gguf",
+            ".gguf",
+            "   ",
+            "model.bin"
+        ]
+        for badName in badNames {
+            XCTAssertThrowsError(try SandruneModelItem.sanitizeImportedFilename(badName), "Expected rejection for \(badName)")
+        }
+
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("sandrune-import-trav-\(UUID().uuidString)", isDirectory: true)
+        let nestedDir = workDir.appendingPathComponent("nested", isDirectory: true)
+        let stagingDir = workDir.appendingPathComponent("staged", isDirectory: true)
+        try fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        // Place valid GGUF files on disk so rejection proves path/filename validation, not missing-file IO failure.
+        let validBytes = Data([0x47, 0x47, 0x55, 0x46, 0x03, 0x00, 0x00, 0x00])
+        try validBytes.write(to: workDir.appendingPathComponent("escape.gguf"))
+        let badBasenameURL = workDir.appendingPathComponent("..evil.gguf")
+        try validBytes.write(to: badBasenameURL)
+
+        let vm = SandruneMobileViewModel(
+            models: SandruneModelItem.sampleCatalog,
+            modelsDirectory: stagingDir
+        )
+
+        let traversalURL = URL(fileURLWithPath: "\(nestedDir.path)/../escape.gguf")
+        let rejectedTraversal = await vm.importLocalModel(from: traversalURL)
+        XCTAssertNil(rejectedTraversal)
+        XCTAssertNotNil(vm.statusError)
+        XCTAssertTrue(vm.statusError?.lowercased().contains("traversal") == true)
+        XCTAssertEqual(vm.models, SandruneModelItem.sampleCatalog)
+
+        let rejectedBadBase = await vm.importLocalModel(from: badBasenameURL)
+        XCTAssertNil(rejectedBadBase)
+        XCTAssertNotNil(vm.statusError)
+        XCTAssertTrue(vm.statusError?.lowercased().contains("filename") == true)
+        XCTAssertEqual(vm.models, SandruneModelItem.sampleCatalog)
+    }
 #endif
 
 #if canImport(Sandrune)
