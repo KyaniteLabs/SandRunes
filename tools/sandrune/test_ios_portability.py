@@ -293,6 +293,9 @@ class TestIOSBridgeAndABISymmetry(unittest.TestCase):
         self.assertIn("testJetsamBudget", tests_swift)
         self.assertIn("testEngineLifecycle", tests_swift)
         self.assertIn("testViewModelClearsLoadedModelIDWhenReplacementLoadFails", tests_swift)
+        self.assertIn("testImportLocalModelAcceptsValidGGUFMagicAndPopulatesCatalog", tests_swift)
+        self.assertIn("testImportLocalModelRejectsInvalidGGUFMagicBytes", tests_swift)
+        self.assertIn("testImportLocalModelRejectsPathTraversalAndBadFilenames", tests_swift)
 
         state_swift = (IOS_DIR / "Sources" / "SandruneKit" / "UI" / "SandruneMobileState.swift").read_text(
             encoding="utf-8"
@@ -308,6 +311,33 @@ class TestIOSBridgeAndABISymmetry(unittest.TestCase):
             m_load_catch.group("catch_body") if m_load_catch is not None else "",
             "loadModel catch block must clear loadedModelID = nil after failed replacement load",
         )
+
+        for tok in (
+            "startAccessingSecurityScopedResource()",
+            "stopAccessingSecurityScopedResource()",
+            "validateGGUFMagic",
+            "sanitizeImportedFilename",
+            "stageImportedModel",
+            "importLocalModel(from url: URL)",
+            "importCopyHandler",
+            "0x47, 0x47, 0x55, 0x46",
+            "applicationSupportDirectory",
+        ):
+            self.assertIn(tok, state_swift, f"Missing iOS file-import contract token in SandruneMobileState.swift: {tok}")
+
+        app_swift = (IOS_DIR / "Sources" / "SandruneKit" / "UI" / "SandruneMobileAppView.swift").read_text(
+            encoding="utf-8"
+        )
+        for tok in (
+            "#if canImport(UniformTypeIdentifiers)",
+            "import UniformTypeIdentifiers",
+            ".fileImporter(",
+            "allowedContentTypes: [.data, .item]",
+            "allowsMultipleSelection: false",
+            '"Import GGUF"',
+            "viewModel.importLocalModel(from:",
+        ):
+            self.assertIn(tok, app_swift, f"Missing iOS fileImporter token in SandruneMobileAppView.swift: {tok}")
 
     def test_ios_posix_compatibility_guards(self) -> None:
         loader = MODEL_LOADER_CPP.read_text(encoding="utf-8")

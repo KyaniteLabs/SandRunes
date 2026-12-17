@@ -3,6 +3,11 @@ plugins {
     id("org.jetbrains.kotlin.android") version "1.9.24"
 }
 
+val skipNativeBuild = providers.gradleProperty("sandrune.skipNativeBuild")
+    .map { it.equals("true", ignoreCase = true) }
+    .orElse(false)
+    .get()
+
 android {
     namespace = "tech.kyanitelabs.sandrune"
     compileSdk = 34
@@ -14,15 +19,17 @@ android {
             abiFilters += listOf("arm64-v8a")
         }
 
-        externalNativeBuild {
-            cmake {
-                arguments(
-                    "-DANDROID_STL=c++_shared",
-                    "-DGGML_VULKAN=ON",
-                    "-DBUILD_SHARED_LIBS=ON",
-                    "-DSANDRUNE_ANDROID_BUILD_JNI=ON",
-                    "-DSANDRUNE_ANDROID_BUILD_PROBES=OFF"
-                )
+        if (!skipNativeBuild) {
+            externalNativeBuild {
+                cmake {
+                    arguments(
+                        "-DANDROID_STL=c++_shared",
+                        "-DGGML_VULKAN=ON",
+                        "-DBUILD_SHARED_LIBS=ON",
+                        "-DSANDRUNE_ANDROID_BUILD_JNI=ON",
+                        "-DSANDRUNE_ANDROID_BUILD_PROBES=OFF"
+                    )
+                }
             }
         }
     }
@@ -55,12 +62,17 @@ android {
             manifest.srcFile("src/main/AndroidManifest.xml")
             kotlin.srcDirs("kotlin")
         }
+        getByName("test") {
+            kotlin.srcDirs("src/test/kotlin")
+        }
     }
 
-    externalNativeBuild {
-        cmake {
-            path = file("CMakeLists.txt")
-            version = "3.22.1"
+    if (!skipNativeBuild) {
+        externalNativeBuild {
+            cmake {
+                path = file("CMakeLists.txt")
+                version = "3.22.1"
+            }
         }
     }
 }
@@ -73,5 +85,7 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.runtime:runtime")
+    implementation("androidx.activity:activity-compose:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    testImplementation("junit:junit:4.13.2")
 }

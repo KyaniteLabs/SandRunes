@@ -33,8 +33,37 @@ public enum SandruneMobileTab: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Fail-closed validation errors when importing a local GGUF model file on iOS.
+public enum SandruneModelImportError: LocalizedError, Equatable, Sendable {
+    case nonFileURL
+    case invalidFilename(String)
+    case invalidExtension(String)
+    case unreadableFile(String)
+    case invalidGGUFMagic
+    case stagingFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .nonFileURL:
+            return "Only local file URLs can be imported."
+        case .invalidFilename(let reason):
+            return "Rejected unsafe model filename: \(reason)"
+        case .invalidExtension(let name):
+            return "Unsupported model file '\(name)'. Select a .gguf file."
+        case .unreadableFile(let reason):
+            return "Unable to read selected GGUF file: \(reason)"
+        case .invalidGGUFMagic:
+            return "Invalid GGUF file: missing GGUF magic header."
+        case .stagingFailed(let reason):
+            return "Failed to stage imported GGUF model: \(reason)"
+        }
+    }
+}
+
 /// Model descriptor for local GGUF inference selection on iOS.
 public struct SandruneModelItem: Identifiable, Equatable, Sendable {
+    public static let ggufMagicBytes: [UInt8] = [0x47, 0x47, 0x55, 0x46]
+
     public let id: String
     public let name: String
     public let parameterScale: String
@@ -60,6 +89,139 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
 
     public var estimatedBytes: UInt64 {
         UInt64(max(0.0, sizeGiB) * 1024.0 * 1024.0 * 1024.0)
+    }
+
+    public static func validateGGUFMagic(_ data: Data) -> Bool {
+        data.count >= 4 && data.prefix(4).elementsEqual(ggufMagicBytes)
+    }
+
+    public static func sanitizeImportedFilename(_ raw: String) throws -> String {
+        if raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+            throw SandruneModelImportError.invalidFilename("control characters are not allowed.")
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "." || trimmed == ".." || trimmed.hasPrefix(".") {
+            throw SandruneModelImportError.invalidFilename("filename must not be empty or hidden.")
+        }
+        if trimmed.contains("..") || trimmed.contains("/") || trimmed.contains("\\") {
+            throw SandruneModelImportError.invalidFilename("path separators and traversal sequences are not allowed.")
+        }
+        guard trimmed.lowercased().hasSuffix(".gguf") else {
+            throw SandruneModelImportError.invalidExtension(trimmed)
+        }
+        let stemEnd = trimmed.index(trimmed.endIndex, offsetBy: -5)
+        let rawStem = String(trimmed[..<stemEnd])
+        if rawStem.isEmpty {
+            throw SandruneModelImportError.invalidFilename("filename stem is empty.")
+        }
+        let mapped: [Character] = rawStem.unicodeScalars.map { scalar in
+            let v = scalar.value
+            let isSafe =
+                (v >= 0x30 && v <= 0x39) ||
+                (v >= 0x41 && v <= 0x5A) ||
+                (v >= 0x61 && v <= 0x7A) ||
+                v == 0x2E || v == 0x5F || v == 0x2D
+            return isSafe ? Character(scalar) : "_"
+        }
+        let cleanStem = String(mapped).trimmingCharacters(in: CharacterSet(charactersIn: "._"))
+        if cleanStem.isEmpty || cleanStem.contains("..") {
+            throw SandruneModelImportError.invalidFilename("sanitized filename stem is invalid.")
+        }
+        return "\(cleanStem).gguf"
+    }
+
+    public static func readGGUFMagicHeader(from url: URL) throws -> Data {
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            return try handle.read(upToCount: 4) ?? Data()
+        } catch {
+            throw SandruneModelImportError.unreadableFile(error.localizedDescription)
+        }
+    }
+
+    public static func defaultModelsDirectory(fileManager: FileManager = .default) throws -> URL {
+        let appSupport = try fileManager.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        return appSupport
+            .appendingPathComponent("SandRunes", isDirectory: true)
+            .appendingPathComponent("Models", isDirectory: true)
+    }
+
+    public static func stageImportedModel(
+        from sourceURL: URL,
+        sanitizedFilename: String,
+        destinationDirectory: URL? = nil,
+        fileManager: FileManager = .default
+    ) throws -> URL {
+        let verifiedName = try sanitizeImportedFilename(sanitizedFilename)
+        let modelsDir: URL
+        if let customDir = destinationDirectory {
+            modelsDir = customDir
+        } else {
+            modelsDir = try defaultModelsDirectory(fileManager: fileManager)
+        }
+        try fileManager.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+
+        let destURL = modelsDir.appendingPathComponent(verifiedName, isDirectory: false)
+        let dirPath = modelsDir.standardizedFileURL.path
+        let expectedPrefix = dirPath.hasSuffix("/") ? dirPath : (dirPath + "/")
+        guard destURL.standardizedFileURL.path.hasPrefix(expectedPrefix) else {
+            throw SandruneModelImportError.invalidFilename("resolved path escapes models directory.")
+        }
+
+        if sourceURL.standardizedFileURL == destURL.standardizedFileURL {
+            return destURL
+        }
+
+        let tempURL = modelsDir.appendingPathComponent(
+            ".\(verifiedName).\(UUID().uuidString).tmp",
+            isDirectory: false
+        )
+        do {
+            try fileManager.copyItem(at: sourceURL, to: tempURL)
+            let stagedHeader = try readGGUFMagicHeader(from: tempURL)
+            guard validateGGUFMagic(stagedHeader) else {
+                try? fileManager.removeItem(at: tempURL)
+                throw SandruneModelImportError.invalidGGUFMagic
+            }
+            if fileManager.fileExists(atPath: destURL.path) {
+                _ = try fileManager.replaceItemAt(destURL, withItemAt: tempURL)
+            } else {
+                try fileManager.moveItem(at: tempURL, to: destURL)
+            }
+            return destURL
+        } catch let importErr as SandruneModelImportError {
+            try? fileManager.removeItem(at: tempURL)
+            throw importErr
+        } catch {
+            try? fileManager.removeItem(at: tempURL)
+            throw SandruneModelImportError.stagingFailed(error.localizedDescription)
+        }
+    }
+
+    public static func importedItem(
+        from stagedURL: URL,
+        sanitizedFilename: String,
+        fileManager: FileManager = .default
+    ) -> SandruneModelItem {
+        let stem = sanitizedFilename.lowercased().hasSuffix(".gguf")
+            ? String(sanitizedFilename.dropLast(5))
+            : sanitizedFilename
+        let byteCount = (try? fileManager.attributesOfItem(atPath: stagedURL.path)[.size] as? NSNumber)?.uint64Value ?? 0
+        let sizeGiB = Double(byteCount) / (1024.0 * 1024.0 * 1024.0)
+        return SandruneModelItem(
+            id: "local-\(sanitizedFilename.lowercased())",
+            name: stem,
+            parameterScale: "Local",
+            quantFormat: "GGUF",
+            sizeGiB: sizeGiB,
+            fileURL: stagedURL
+        )
     }
 
     public static let sampleCatalog: [SandruneModelItem] = [
@@ -200,19 +362,29 @@ public final class SandruneMobileViewModel: ObservableObject {
     @Published public var promptDraft: String = ""
     @Published public var messages: [SandruneChatMessage] = []
 
+    public typealias ModelImportCopyHandler = (_ sourceURL: URL, _ sanitizedFilename: String) throws -> URL
+
     private let engine: SandruneEngine
+    private let importCopyHandler: ModelImportCopyHandler
 
     public init(
         engine: SandruneEngine = SandruneEngine(),
         deviceName: String = "Apple Silicon Metal",
         models: [SandruneModelItem] = SandruneModelItem.sampleCatalog,
-        kernelRecords: [SiliconKernelRecord] = SiliconKernelRecord.defaultAppleMetalRecords
+        kernelRecords: [SiliconKernelRecord] = SiliconKernelRecord.defaultAppleMetalRecords,
+        importCopyHandler: ModelImportCopyHandler? = nil
     ) {
         self.engine = engine
         self.deviceName = deviceName
         self.models = models
         self.selectedModelID = models.first?.id
         self.kernelRecords = kernelRecords
+        self.importCopyHandler = importCopyHandler ?? { sourceURL, sanitizedFilename in
+            try SandruneModelItem.stageImportedModel(
+                from: sourceURL,
+                sanitizedFilename: sanitizedFilename
+            )
+        }
     }
 
     public var activeKernelRecord: SiliconKernelRecord {
@@ -275,6 +447,48 @@ public final class SandruneMobileViewModel: ObservableObject {
         guard index >= 0 && index < kernelRecords.count else { return }
         selectedKernelIndex = index
         SilicaHaptics.selectionChanged()
+    }
+
+    @discardableResult
+    public func importLocalModel(from url: URL) -> SandruneModelItem? {
+        statusError = nil
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        do {
+            guard url.isFileURL else {
+                throw SandruneModelImportError.nonFileURL
+            }
+            if url.pathComponents.contains("..") {
+                throw SandruneModelImportError.invalidFilename("path traversal is not allowed.")
+            }
+            let sanitizedFilename = try SandruneModelItem.sanitizeImportedFilename(url.lastPathComponent)
+            let header = try SandruneModelItem.readGGUFMagicHeader(from: url)
+            guard SandruneModelItem.validateGGUFMagic(header) else {
+                throw SandruneModelImportError.invalidGGUFMagic
+            }
+            let stagedURL = try importCopyHandler(url, sanitizedFilename)
+            let item = SandruneModelItem.importedItem(
+                from: stagedURL,
+                sanitizedFilename: sanitizedFilename
+            )
+            if let existingIdx = models.firstIndex(where: { $0.id == item.id }) {
+                models[existingIdx] = item
+            } else {
+                models.insert(item, at: 0)
+            }
+            selectedModelID = item.id
+            SilicaHaptics.notifySuccess()
+            return item
+        } catch {
+            statusError = error.localizedDescription
+            SilicaHaptics.notifyWarning()
+            return nil
+        }
     }
 
     public func loadModel(_ item: SandruneModelItem, engramURL: URL? = nil) async {

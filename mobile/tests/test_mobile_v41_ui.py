@@ -341,6 +341,22 @@ class TestSilicaReticleDesignParity(unittest.TestCase):
             for term in BANNED_CODENAME_TERMS:
                 self.assertNotIn(term, lower, f"Disallowed corny term {term!r} found in {path.relative_to(REPO)}")
 
+    def test_local_gguf_file_picker_parity_ios_and_android(self) -> None:
+        ios_state = (IOS_UI_DIR / "SandruneMobileState.swift").read_text(encoding="utf-8")
+        ios_app = (IOS_UI_DIR / "SandruneMobileAppView.swift").read_text(encoding="utf-8")
+        android_state = (ANDROID_UI_DIR / "SandruneMobileState.kt").read_text(encoding="utf-8")
+        android_app = (ANDROID_UI_DIR / "SandruneMobileApp.kt").read_text(encoding="utf-8")
+
+        for tok in ("startAccessingSecurityScopedResource", "validateGGUFMagic", "sanitizeImportedFilename", "importLocalModel"):
+            self.assertIn(tok, ios_state, f"Missing iOS GGUF import token: {tok}")
+        for tok in (".fileImporter(", "UniformTypeIdentifiers", '"Import GGUF"'):
+            self.assertIn(tok, ios_app, f"Missing iOS file picker token: {tok}")
+
+        for tok in ("validateGgufMagic", "sanitizeImportedFilename", "importLocalModel", "sandrune_models"):
+            self.assertIn(tok, android_state, f"Missing Android GGUF import token: {tok}")
+        for tok in ("ActivityResultContracts.OpenDocument()", "rememberLauncherForActivityResult(", '"Import GGUF"'):
+            self.assertIn(tok, android_app, f"Missing Android file picker token: {tok}")
+
 
 class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
     def test_bridge_apis_preserved_and_bound_cleanly(self) -> None:

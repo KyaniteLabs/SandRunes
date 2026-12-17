@@ -1,5 +1,7 @@
 package tech.kyanitelabs.sandrune.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -59,6 +61,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -103,7 +106,36 @@ fun SandruneMobileApp(
 
         var nextMsgId by remember(controller) { mutableLongStateOf(1L) }
         val scope = rememberCoroutineScope()
+        val context = LocalContext.current
         val haptic = LocalHapticFeedback.current
+
+        val importModelLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.OpenDocument()
+        ) { uri ->
+            if (uri == null) return@rememberLauncherForActivityResult
+            val current = uiStateHolder.value
+            if (current.isLoadingModel || current.isGenerating) return@rememberLauncherForActivityResult
+            updateUiState { it.copy(isLoadingModel = true, statusError = null) }
+            scope.launch {
+                val res = importLocalModel(context = context, uri = uri)
+                res.fold(
+                    onSuccess = { imported ->
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        updateUiState {
+                            it.withImportedModel(imported).copy(isLoadingModel = false)
+                        }
+                    },
+                    onFailure = { err ->
+                        updateUiState {
+                            it.copy(
+                                isLoadingModel = false,
+                                statusError = err.message ?: "Failed to import GGUF model"
+                            )
+                        }
+                    }
+                )
+            }
+        }
 
         LaunchedEffect(controller) {
             val mem = controller.queryMemory()
@@ -222,6 +254,9 @@ fun SandruneMobileApp(
 
                     SandruneMobileTab.MODELS -> ModelsSettingsScreen(
                         state = uiState,
+                        onImportModel = {
+                            importModelLauncher.launch(arrayOf("*/*"))
+                        },
                         onSelectModel = { id ->
                             updateUiState { it.copy(selectedModelId = id) }
                         },
@@ -799,6 +834,7 @@ private fun MetricTile(
 @Composable
 private fun ModelsSettingsScreen(
     state: SandruneUiState,
+    onImportModel: () -> Unit,
     onSelectModel: (String) -> Unit,
     onToggleLoadModel: (ModelCatalogEntry) -> Unit,
     onSelectThemeMode: (SilicaThemeMode) -> Unit
@@ -884,7 +920,31 @@ private fun ModelsSettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("LOCAL GGUF LIBRARY", style = SilicaTextStyles.microMono, color = colors.textMuted)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("LOCAL GGUF LIBRARY", style = SilicaTextStyles.microMono, color = colors.textMuted)
+                Button(
+                    onClick = onImportModel,
+                    enabled = !state.isLoadingModel && !state.isGenerating,
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.surfaceWell,
+                        contentColor = colors.accentCopper
+                    ),
+                    modifier = Modifier.semantics {
+                        contentDescription = "Import local GGUF model"
+                    }
+                ) {
+                    Text(
+                        text = "Import GGUF",
+                        style = SilicaTextStyles.captionMono
+                    )
+                }
+            }
 
             state.models.forEachIndexed { idx, entry ->
                 val isSelected = (entry.id == state.selectedModelId)
