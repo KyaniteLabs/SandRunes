@@ -8,7 +8,7 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
-void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
     const uint y_idx = i * QUANT_K + y_offset;
     const f16vec2 c1024 = f16vec2(-1024.0);
     // 0x5400 has exp=21 (64.0, ULP=1/16): fp16(0x5400 | u) - 64.0 == u / 16.0 (exact power of 2; safe up to |b| ~ 2,911).
@@ -36,7 +36,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
             const uint s1 = data_a_packed32[ib].scales[2u * v_im + 1u];
             const uint qs_u32 = pack32(u16vec2(data_a_packed16[ib].qs[q_idx], data_a_packed16[ib].qs[q_idx + 8u]));
             const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a_packed32[ib].dm) * FLOAT_TYPE(16.0);
-            ib += num_blocks_per_row;
+            ib += row_stride * num_blocks_per_row;
 
             const f16vec2 sc0_e = unpackFloat2x16(( s0        & 0x000F000Fu) | 0x54005400u) + c64;
             const f16vec2 sc0_o = unpackFloat2x16(((s0 >> 8u) & 0x000F000Fu) | 0x54005400u) + c64;
@@ -85,7 +85,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
         const uint s1 = data_a_packed32[ib].scales[2u * v_im + 1u];
         const uint qs_u32 = pack32(u16vec2(data_a_packed16[ib].qs[q_idx], data_a_packed16[ib].qs[q_idx + 8u]));
         const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a_packed32[ib].dm) * FLOAT_TYPE(16.0);
-        ib += num_blocks_per_row;
+        ib += row_stride * num_blocks_per_row;
 
         {
             const f16vec2 sc0_e = unpackFloat2x16(( s0        & 0x000F000Fu) | 0x54005400u) + c64;
@@ -179,8 +179,16 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     }
 
+    const uint row_groups = mmv_row_groups(num_blocks_per_row, it_size, num_rows);
+    if (row_groups > 1) {
+        const uint rs = ix / num_blocks_per_row;
+        calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, ix % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups, row_groups);
+        reduce_result_row_groups(temp, row_groups, rs, d_offset, first_row, tid);
+        return;
+    }
+
     for (uint i = ix; i < num_blocks_per_row; i += it_size) {
-        calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
+        calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows, 1u);
     }
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);

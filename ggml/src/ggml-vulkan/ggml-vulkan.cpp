@@ -1739,6 +1739,26 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
                              (n_rows > 1 && hsk <= 256 && hsv <= 256 &&
                               result.block_cols == 32 && device->fp16 && kv_f16_or_f32))) ? 1 : 0;
 
+    // Honeykrisp stock scalar FA (Linux Asahi without coopmat): with row split, K/V loads from the buffer are the
+    // bottleneck. Staging them, and 8 subgroups for 16-row blocks, is 1.4x to 2.5x faster (upstream #34428, M3 Max).
+    // Without row split (hsk <= 64) staging is slower, so keep the defaults there.
+    // Stock scalar only: FA_COOPMAT1 on 0x6f keeps its own shmem_staging (falsified for quantized KV), and macOS
+    // KosmicKrisp / Intel ANV (driver id 28 / VK_VENDOR_ID_INTEL) never match the Honeykrisp driver id (26).
+    if (ggml_vk_is_honeykrisp(device->driver_id) && !device->coopmat_support &&
+        !ggml_vk_agx_tuning_disabled() && result.row_split == 4) {
+        vk_fa_tuning_params staged = result;
+        staged.shmem_staging = 1;
+        if (staged.block_rows == 16 &&
+            device->properties.limits.maxComputeWorkGroupInvocations >= staged.subgroup_size * 8 &&
+            device->properties.limits.maxComputeWorkGroupSize[0] >= staged.subgroup_size * 8) {
+            staged.row_split = 8;
+            staged.workgroup_size = std::min(staged.subgroup_size * 8, staged.block_cols * staged.d_split * staged.row_split);
+        }
+        if (ggml_vk_flash_attn_scalar_shmem_support(device, staged, hsk, hsv, f32acc, k_type, v_type)) {
+            result = staged;
+        }
+    }
+
     if (!reduce_block_rows && result.block_rows > 1 && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
         result.block_rows /= 2;
     }

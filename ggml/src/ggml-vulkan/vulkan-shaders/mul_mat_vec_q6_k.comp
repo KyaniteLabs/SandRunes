@@ -16,7 +16,7 @@ layout (binding = 0) readonly buffer ASb8Q6U64 { uvec2     data_a_q6_sb8_u64[]; 
 layout (binding = 0) readonly buffer ASb8Q6U32 { uint32_t  data_a_q6_sb8_u32[]; };
 layout (binding = 0) readonly buffer ASb8Q6F16 { float16_t data_a_q6_sb8_f16[]; };
 
-void calc_superblock_sb8_n1(const uint a_offset, const uint b_offset, const uint itid8, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+void calc_superblock_sb8_n1(const uint a_offset, const uint b_offset, const uint itid8, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
     // 8 lanes/block: each lane loads uvec2 (8 weights per group -> 32 weights across 4 groups)
     const uint v_im = itid8 >> 2u;
     const uint q_sub = itid8 & 3u;
@@ -51,7 +51,7 @@ void calc_superblock_sb8_n1(const uint a_offset, const uint b_offset, const uint
         const uint bi = ib & 7u;
         const uint sb_u64 = sb * 210u;
         const uint body_u64 = sb_u64 + bi * 26u;
-        ib += num_blocks_per_row;
+        ib += row_stride * num_blocks_per_row;
 
         const uvec2 ql0     = data_a_q6_sb8_u64[body_u64 + ql0_off];
         const uvec2 ql32    = data_a_q6_sb8_u64[body_u64 + ql32_off];
@@ -106,7 +106,7 @@ void calc_superblock_sb8_n1(const uint a_offset, const uint b_offset, const uint
     }
 }
 
-void calc_superblock_sb8_multi(const uint a_offset, const uint b_offset, const uint itid16, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+void calc_superblock_sb8_multi(const uint a_offset, const uint b_offset, const uint itid16, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
     // 16 lanes/block: subgroup>=32 uses 2-phase (n=2..8); SIMD16 uses 2-phase (n<=4) / 4-phase (n>4).
     const uint v_im  = itid16 >> 3u;
     const uint v_in  = itid16 & 7u;
@@ -143,7 +143,7 @@ void calc_superblock_sb8_multi(const uint a_offset, const uint b_offset, const u
                 const uint bi = ib & 7u;
                 const uint sb_u32 = sb * 420u;
                 const uint body_u32 = sb_u32 + bi * 52u;
-                ib += num_blocks_per_row;
+                ib += row_stride * num_blocks_per_row;
 
                 const uint32_t ql = data_a_q6_sb8_u32[body_u32 + ql_idx];
                 const uint32_t qh = data_a_q6_sb8_u32[body_u32 + qh_idx];
@@ -194,7 +194,7 @@ void calc_superblock_sb8_multi(const uint a_offset, const uint b_offset, const u
                 const uint bi = ib & 7u;
                 const uint sb_u32 = sb * 420u;
                 const uint body_u32 = sb_u32 + bi * 52u;
-                ib += num_blocks_per_row;
+                ib += row_stride * num_blocks_per_row;
 
                 const uint32_t ql = data_a_q6_sb8_u32[body_u32 + ql_idx];
                 const uint32_t qh = data_a_q6_sb8_u32[body_u32 + qh_idx];
@@ -212,7 +212,7 @@ void calc_superblock_sb8_multi(const uint a_offset, const uint b_offset, const u
     }
 }
 #else
-void calc_superblock(const uint a_offset, const uint b_offset, const uint ql_offset, const uint qh_offset, const uint s_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+void calc_superblock(const uint a_offset, const uint b_offset, const uint ql_offset, const uint qh_offset, const uint s_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
     const uint y_idx = i * QUANT_K + y_offset;
     const f16vec2 c1056 = f16vec2(-1056.0);
 
@@ -234,7 +234,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ql_off
     }
 
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
+        const uint ib = a_offset + (first_row + n*row_stride) * num_blocks_per_row + i;
 
         const uint ql_h = ql_offset >> 1u;
         const uint qh_h = qh_offset >> 1u;
@@ -311,15 +311,29 @@ void compute_outputs(const uint first_row, const uint num_rows) {
         const uint it_size8 = lane_cnt >> 3u;
         const uint itid8 = tid & 7u;
         const uint ix8   = tid >> 3u;
+        const uint row_groups8 = mmv_row_groups(num_blocks_per_row, it_size8, num_rows);
+        if (row_groups8 > 1) {
+            const uint rs = ix8 / num_blocks_per_row;
+            calc_superblock_sb8_n1(a_offset, b_offset, itid8, ix8 % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups8, row_groups8);
+            reduce_result_row_groups(temp, row_groups8, rs, d_offset, first_row, tid);
+            return;
+        }
         for (uint i = ix8; i < num_blocks_per_row; i += it_size8) {
-            calc_superblock_sb8_n1(a_offset, b_offset, itid8, i, num_blocks_per_row, first_row, num_rows);
+            calc_superblock_sb8_n1(a_offset, b_offset, itid8, i, num_blocks_per_row, first_row, num_rows, 1u);
         }
     } else {
         const uint it_size16 = lane_cnt >> 4u;
         const uint itid16 = tid & 15u;
         const uint ix16   = tid >> 4u;
+        const uint row_groups16 = mmv_row_groups(num_blocks_per_row, it_size16, num_rows);
+        if (row_groups16 > 1) {
+            const uint rs = ix16 / num_blocks_per_row;
+            calc_superblock_sb8_multi(a_offset, b_offset, itid16, ix16 % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups16, row_groups16);
+            reduce_result_row_groups(temp, row_groups16, rs, d_offset, first_row, tid);
+            return;
+        }
         for (uint i = ix16; i < num_blocks_per_row; i += it_size16) {
-            calc_superblock_sb8_multi(a_offset, b_offset, itid16, i, num_blocks_per_row, first_row, num_rows);
+            calc_superblock_sb8_multi(a_offset, b_offset, itid16, i, num_blocks_per_row, first_row, num_rows, 1u);
         }
     }
 
@@ -359,8 +373,16 @@ void compute_outputs(const uint first_row, const uint num_rows) {
         }
     }
 
+    const uint row_groups = mmv_row_groups(num_blocks_per_row, it_size, num_rows);
+    if (row_groups > 1) {
+        const uint rs = ix / num_blocks_per_row;
+        calc_superblock(a_offset, b_offset, ql_offset, qh_offset, s_offset, y_offset, ix % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups, row_groups);
+        reduce_result_row_groups(temp, row_groups, rs, d_offset, first_row, tid);
+        return;
+    }
+
     for (uint i = ix; i < num_blocks_per_row; i += it_size)
-        calc_superblock(a_offset, b_offset, ql_offset, qh_offset, s_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
+        calc_superblock(a_offset, b_offset, ql_offset, qh_offset, s_offset, y_offset, i, num_blocks_per_row, first_row, num_rows, 1u);
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
