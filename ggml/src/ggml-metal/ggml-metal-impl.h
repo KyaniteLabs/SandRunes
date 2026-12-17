@@ -63,7 +63,7 @@
 #define N_R0_Q2_K 4
 #define N_SG_Q2_K 2
 
-#define N_R0_Q3_K 2
+#define N_R0_Q3_K 4
 #define N_SG_Q3_K 2
 
 #define N_R0_Q4_K 2
@@ -76,11 +76,11 @@
 #define N_SG_Q6_K 2
 
 #define N_R0_IQ1_S 4
-#define N_SG_IQ1_S 2
+#define N_SG_IQ1_S 8
 #define N_R0_IQ1_S_SPLIT 8
 
 #define N_R0_IQ1_M 4
-#define N_SG_IQ1_M 2
+#define N_SG_IQ1_M 8
 #define N_R0_IQ1_M_SPLIT 8
 
 #define N_R0_IQ2_XXS 4
@@ -92,7 +92,7 @@
 #define N_R0_IQ2_XS_SPLIT 8
 
 #define N_R0_IQ2_S 4
-#define N_SG_IQ2_S 2
+#define N_SG_IQ2_S 4
 #define N_R0_IQ2_S_SPLIT 8
 
 #define N_R0_IQ3_XXS 4
