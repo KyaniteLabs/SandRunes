@@ -1,0 +1,829 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SandRunes · Silica Reticle</title>
+<style>
+:root{color-scheme:light dark}
+html,body{margin:0;padding:0;min-height:100%}
+body{background:#121314;color:#eeece8;transition:background-color .2s,color .2s}
+body[data-theme=light]{background:#efeee9;color:#222321}
+*{box-sizing:border-box}
+#studio{
+ --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+ --mono:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;
+ --serif:"Iowan Old Style","Palatino Linotype",Georgia,serif;
+ --hot:#ff9956;--outer:#eeece8;
+ --ink:#f4f2eb;--secondary-ink:#c6c5bf;--dim:#aaa9a3;--face:#1a1b1c;--well:#101112;
+ --rule:#ffffff21;--key:#303133;--top:#2c2d2f;--rim:#494a4b;--shade:#0005;
+ --lip:#ffffff1a;--etch:#0008;--foil:linear-gradient(155deg,#373839,#232425 52%,#2e3031);
+ --knurl:conic-gradient(from 40deg,#8a8986,#28292b,#777,#333,#aca9a2,#444,#888);
+ --cut:linear-gradient(130deg,#5c5d5f,#242526 62%,#3b3a38);
+ --ok:#69c98a;--warn:#f5b46e;--err:#eb7065;
+ color-scheme:dark;color:var(--outer);max-width:980px;margin:0 auto;padding:12px 16px 32px;
+ font:14px/1.5 var(--sans);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums;
+}
+#studio[data-theme=light]{
+ --outer:#222321;
+ --ink:#201f1c;--secondary-ink:#494841;--dim:#635f58;--face:#faf9f5;--well:#e9e8e4;
+ --rule:#2e281e26;--key:#fff;--top:#f8f7f4;--rim:#c4c1ba;--shade:#3623051c;
+ --lip:#ffffffec;--etch:#80643d33;--hot:#9e430c;
+ --foil:linear-gradient(150deg,#eeede9,#deddd9 60%,#eae9e4);
+ --cut:linear-gradient(130deg,#fff,#d9d8d2 65%,#fdfcf9);color-scheme:light;
+ --knurl:conic-gradient(from 40deg,#fff,#98958e,#fff,#a2a1a0,#fff,#89857f,#fff);
+ --ok:#1d7a42;--warn:#9e430c;--err:#b3342a;
+}
+svg{display:block;flex:none}
+button,select,input,textarea{font:inherit;color:inherit}
+button,select{cursor:pointer;touch-action:manipulation}
+button{appearance:none;background:none;padding:0;border:none;display:inline-flex;justify-content:center;align-items:center;gap:7px;transition:background-color .18s,color .18s,transform .16s cubic-bezier(.2,.8,.3,1)}
+button:focus-visible,.pick:focus-within,input:focus-visible,textarea:focus-visible{outline:2px solid var(--hot);outline-offset:-2px}
+button:active{transform:scale(.98)}
+#bar,.tools,.dock,.questions,.brand,.reference,.pick,.caption,.serial,.over,.scalehead,.nums,.sim,.barRight,.metaStrip,.cmdRow,.filters,.runnerHead{display:flex;align-items:center}
+#bar{justify-content:space-between;gap:10px;min-height:56px;padding:0 2px 10px}
+.brand{gap:9px;font-size:19px;letter-spacing:-.8px}
+.brand svg{color:var(--hot);stroke-width:1.4}
+.brand b{font-weight:650}
+.barRight{gap:8px}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font:11.5px var(--mono);color:var(--secondary-ink);background:var(--face);border:1px solid var(--rim)}
+.pill i{width:7px;height:7px;border-radius:50%;background:var(--ok)}
+.pill.offline i{background:var(--err)}
+.iconBtn{width:38px;height:38px;border-radius:50%;color:var(--outer)}
+.machine{color:var(--ink);border:1px solid var(--rim);border-radius:20px;background:var(--face);box-shadow:0 8px 20px -10px var(--shade),inset 0 1px var(--lip)}
+.tools{padding:0 19px;gap:22px;min-height:54px;border-radius:19px 19px 0 0;background:linear-gradient(var(--top),var(--face));box-shadow:inset 0 1px var(--lip);overflow-x:auto}
+.tools button{font-size:13px;color:var(--dim);position:relative;min-height:48px;font-weight:540;white-space:nowrap}
+.tools button[aria-pressed=true]{color:var(--ink)}
+.tools button[aria-pressed=true] svg,.caption svg,.record[aria-pressed=true]>svg{color:var(--hot)}
+.tools button[aria-pressed=true]:after{content:"";position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--hot)}
+.serial{gap:7px;margin-left:auto;color:var(--dim);font:10.5px var(--mono);letter-spacing:.08em;white-space:nowrap}
+.serial i{width:12px;border-bottom:1px solid}
+.panel{padding:5px 9px 0}
+.display{position:relative;background:#0e0f10;color:#fff8ee;box-shadow:0 1px 0 var(--lip),0 -1px 2px var(--shade),0 0 0 1px var(--etch);border-radius:12px}
+.display:after{content:"";position:absolute;inset:0;border-radius:inherit;box-shadow:inset 0 1px 6px #000a,inset 0 0 0 1px #10100d;pointer-events:none}
+.field{position:relative}
+.die{width:100%;display:block;height:clamp(195px,30vw,270px);border-radius:12px 12px 0 0;position:relative;touch-action:pan-y}
+.die canvas{display:block;width:100%;height:100%;border-radius:inherit}
+.die span{position:absolute;right:10px;bottom:10px;border:1px solid #fbd8a44a;border-radius:50%;display:grid;place-items:center;width:32px;height:32px;color:#ffd6a8;background:#18120d99}
+.die:active{transform:none}
+.die:hover span{background:#68401f}
+.reading{position:absolute;left:4.1%;top:50%;transform:translateY(-50%);pointer-events:none;max-width:55%}
+.over,.caption{font:500 11px/1.4 var(--mono);text-transform:uppercase;letter-spacing:.1em;gap:9px}
+.over{color:#dad6ce}
+.over i{height:6px;width:6px;border-radius:50%;background:#ff994c;box-shadow:0 0 9px #ff8f38a1}
+.big{font:450 clamp(54px,10vw,94px)/1.03 var(--sans);letter-spacing:-.07em;margin:8px 0 10px -.04em;font-variant-numeric:tabular-nums}
+.big.bandwidth{font-size:clamp(46px,8vw,78px)}
+.big span{color:#f5a15e;font-size:.42em;letter-spacing:-.04em;margin-left:.16em;font-weight:450}
+.big.bandwidth span{font-size:.34em;margin-left:.3em}
+.under{display:flex;gap:8px;white-space:nowrap;font:13px var(--mono);color:#e7ded3}
+.under em{color:#958877;font-style:normal}
+.rate{font:12px/1.5 var(--mono);color:#b8b5b1;margin-top:4px}
+.scales,.reference{border-top:1px solid #ffffff20;background:linear-gradient(180deg,#1b1b1b,#121314);border-radius:0 0 12px 12px;padding:15px 4.1% 16px}
+.scales{position:relative;display:grid;grid-template-columns:1fr 1.8fr;gap:8%}
+.reference,.scalehead,.nums,.sim{justify-content:space-between}
+.reference,.scalehead,.nums{font:11px/1.25 var(--mono)}
+.scalehead{font:520 12px/1.3 var(--sans);gap:8px;color:#efeee9}
+.zoom .scalehead{justify-content:flex-start;gap:12px}
+.scalehead span,.display .nums{font:11px var(--mono);color:#bcbab5}
+.full{position:relative}
+.scales:before{position:absolute;content:"";left:38%;top:17px;bottom:17px;border-right:1px solid #ffffff24}
+.track{margin:16px 0 12px;height:6px;background:#555;border-radius:2px;position:relative;overflow:hidden}
+.track i{display:block;height:inherit;background:linear-gradient(90deg,#b9612f,#ffb772);border-radius:2px}
+.full .track:after{content:"";position:absolute;inset:0;background:repeating-linear-gradient(to right,transparent 0 calc(5% - 1px),#171718 0 5%)}
+.nums{position:relative}
+.nums span:nth-child(2):not(:last-child){position:absolute;left:50%;transform:translateX(-50%)}
+.ruler{position:relative;border-top:1px solid #b1a99c;margin:10px 0 7px;height:17px;display:flex;justify-content:space-between}
+.ruler i{width:1px;height:4px;background:#77746e}
+.ruler i.mid{height:8px;background:#b6b0a7}
+.ruler i.major{height:13px;background:#f0ede6}
+.ruler i.goal{background:#ffad67;height:17px}
+.ruler b{position:absolute;top:-5px;height:24px;width:100%;left:0;--x:clamp(5px,var(--mark),calc(100% - 5px))}
+.ruler b:before{content:"";position:absolute;left:var(--mark);width:2px;transform:translateX(-50%);height:24px;background:#ffa05a;box-shadow:0 0 7px #ff964d99}
+.ruler b:after{content:"";position:absolute;left:calc(var(--x) - 5px);top:-1px;border:5px solid transparent;border-top:6px solid #ffab63}
+.ruler b strong{display:block;position:absolute;left:var(--mark);transform:translateX(-50%);bottom:calc(100% + 4px);font:600 12px var(--mono);color:#ffb46d}
+.ruler b[style*="100%"]:after,.ruler b[style="--mark:0%"]:after{display:none}
+.zoom .nums span:last-child{color:#ffc18c}
+.document,.sheet{padding:26px 5% 22px}
+article{display:grid;grid-template-columns:minmax(0,1fr) 24%;gap:6%}
+.caption{color:var(--dim);font-size:11px}
+h1{font:normal clamp(25px,4.2vw,36px)/1.12 var(--serif);letter-spacing:-.035em;text-wrap:balance;margin:11px 0 10px}
+p{margin:0;color:var(--secondary-ink);font-size:14.5px;line-height:1.57}
+aside{border-left:1px solid var(--rule);padding-left:20px;align-self:stretch;display:grid;align-content:center;gap:14px}
+small{display:block;font:12px/1.35 var(--sans);color:var(--dim)}
+aside b{font:500 19px/1.35 var(--mono);letter-spacing:-.04em}
+.target{font:12px var(--mono);color:var(--hot)}
+.questions{gap:18px;margin:12px 0 -4px;flex-wrap:wrap}
+.questions button{font-weight:500;color:var(--dim);min-height:40px;font-size:13px}
+.questions button[aria-pressed=true]{color:var(--hot);text-decoration:underline;text-underline-offset:6px}
+.metaStrip{margin-top:18px;padding-top:14px;border-top:1px solid var(--rule);gap:14px;flex-wrap:wrap;font:12px var(--mono);color:var(--secondary-ink)}
+.metaItem{background:var(--well);border:1px solid var(--rule);border-radius:8px;padding:7px 11px}
+.metaItem b{color:var(--ink);font-weight:600}
+.dock{background:var(--foil);border-top:1px solid var(--rule);box-shadow:inset 0 1px var(--lip);border-radius:0 0 19px 19px;padding:14px 4%;gap:10px;flex-wrap:wrap}
+.pick,.cta,.ghostBtn{position:relative;gap:9px;border-radius:10px;min-height:42px;font-size:13px;font-weight:560}
+.pick{box-shadow:0 1px var(--lip),inset 0 1px 3px var(--shade);background:var(--well);padding:0 12px 0 9px}
+.pick select{position:absolute;inset:0;width:100%;opacity:0}
+.knob{flex:none;position:relative;width:24px;height:24px;border-radius:50%;background:repeating-conic-gradient(#0005 0 4deg,transparent 4deg 10deg),var(--knurl);box-shadow:0 1px 3px #0007,0 0 0 1px var(--etch)}
+.knob:before,.knob:after{content:"";position:absolute;inset:3px;background:var(--cut);border-radius:50%;box-shadow:0 0 0 1px #0004,inset 0 1px var(--lip)}
+.knob:after{inset:3px auto auto calc(50% - 1px);width:2px;height:8px;background:var(--hot);border-radius:1px;transform-origin:1px 9px;transform:rotate(var(--angle))}
+.fixedKernel{display:flex;align-items:center;gap:7px;padding:0 10px;color:var(--secondary-ink);font:13px var(--mono)}
+.push{flex:1}
+.cta{background:linear-gradient(#ffb876,#ef8e49);box-shadow:0 1px 0 1px #863608,0 3px 5px #0003,inset 0 1px 1px #fff9;color:#301602;padding:0 16px;font-weight:620}
+.ghostBtn{background:var(--well);border:1px solid var(--rim);padding:0 13px;color:var(--ink)}
+.copyBtn{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;min-height:30px;border-radius:7px;background:var(--well);border:1px solid var(--rim);font:11.5px var(--mono);color:var(--secondary-ink)}
+.copyBtn.copied{border-color:var(--ok);color:var(--ok)}
+.list{margin:20px 0 14px;border-top:1px solid var(--rule)}
+.record{width:100%;min-height:66px;display:grid;grid-template-columns:1fr auto 18px;gap:14px;text-align:left;border-bottom:1px solid var(--rule);padding:10px 4px}
+.record b{font-weight:560}
+.record small{margin-top:3px}
+.record[aria-pressed=true]>span:first-child b{color:var(--hot)}
+.measurement{display:block;font:12.5px/1.7 var(--mono);text-align:right;color:var(--dim)}
+.measurement b{color:var(--ink)}
+.badge{display:inline-block;padding:2px 7px;border-radius:5px;font:11px var(--mono);border:1px solid var(--rule);margin-left:6px}
+.badge.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,transparent)}
+.badge.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 45%,transparent)}
+.badge.err{color:var(--err);border-color:color-mix(in srgb,var(--err) 45%,transparent)}
+.sheet p{font-size:14px;margin-bottom:14px}
+.budget{padding:20px;background:var(--well);border-radius:12px;border:1px solid var(--rule)}
+.budget strong{font-size:21px;font-weight:560}
+.budget .track{height:10px;background:var(--rule);margin:12px 0 8px}
+.budget .track i{background:var(--hot)}
+.cmdRow{justify-content:space-between;gap:10px;padding:10px 12px;border-radius:9px;background:var(--well);border:1px solid var(--rule);font:12px var(--mono);margin-top:10px;flex-wrap:wrap}
+.cmdRow code{overflow-x:auto;color:var(--ink)}
+.filters{gap:8px;margin:14px 0}
+.filters button{font:12px var(--mono);padding:0 12px;min-height:34px;border:1px solid var(--rule);border-radius:8px;color:var(--secondary-ink)}
+.filters button[aria-pressed=true]{background:color-mix(in srgb,var(--hot) 16%,transparent);color:var(--hot);border-color:color-mix(in srgb,var(--hot) 45%,transparent)}
+.sim{padding:18px 4%;font:13px var(--mono)}
+.sim b{font-size:28px;color:#ffb771}
+.adjust{display:block;padding:18px 0 10px}
+input[type=range]{display:block;width:100%;accent-color:var(--hot);min-height:40px;margin:0}
+.emptyBox{padding:20px;border-radius:12px;background:var(--well);border:1px dashed var(--rim);color:var(--secondary-ink);margin:14px 0}
+.emptyBox b{color:var(--ink);display:block;margin-bottom:6px}
+.evolveCanvas{display:block;width:100%;height:92px;border-radius:10px;background:#0b0908;border:1px solid rgba(240,164,88,.22);margin:12px 0}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin:14px 0}
+.statCard{padding:12px 14px;border-radius:10px;background:var(--well);border:1px solid var(--rule)}
+.statCard b{display:block;font:600 18px var(--mono);color:var(--ink);margin-top:4px}
+.runnerGrid{display:grid;gap:12px;margin-top:12px}
+.runnerHead{gap:10px;flex-wrap:wrap;justify-content:space-between}
+.fieldInp{width:100%;padding:9px 12px;border-radius:9px;border:1px solid var(--rim);background:var(--well);color:var(--ink);font:13px var(--mono)}
+textarea.fieldInp{min-height:92px;resize:vertical;font-family:var(--sans);line-height:1.5}
+.outPre{margin:0;padding:14px;border-radius:10px;background:var(--well);border:1px solid var(--rule);font:13px/1.55 var(--mono);white-space:pre-wrap;word-break:break-word;min-height:84px;color:var(--ink)}
+footer{padding:16px 3px 0;color:color-mix(in srgb,var(--outer) 78%,transparent);font:12px/1.55 var(--sans)}
+footer>div{display:grid;grid-template-columns:26% 1fr;padding:9px 0;border-bottom:1px solid color-mix(in srgb,var(--outer) 14%,transparent)}
+footer>div:last-child{border-bottom:none}
+footer strong,footer b{color:var(--outer);font-weight:560}
+code{font:1em var(--mono)}
+@media(hover:hover){
+ button:hover{color:var(--hot)}
+ .record:hover,.iconBtn:hover,.ghostBtn:hover,.copyBtn:hover{background:color-mix(in srgb,var(--hot) 10%,var(--well))}
+ .tools button:hover,.questions button:hover{color:var(--ink)}
+ .cta:hover{color:#2c160b;filter:brightness(1.06)}
+ .die:hover{color:inherit}
+ .pick:hover{box-shadow:inset 0 0 0 1px var(--hot)}
+}
+@media(max-width:660px){
+ .serial{display:none}.tools{gap:14px;padding:0 10px}
+ .scales{display:block}.scales:before,.full .nums{display:none}
+ .full{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:12px;border-bottom:1px solid #ffffff24;padding-bottom:10px;margin-bottom:10px}
+ .full .track{margin:0}
+ article{display:block}aside{border:0;padding:14px 0 0;grid-template-columns:1fr 1fr}
+ footer>div{display:block}footer b{display:block;margin-bottom:3px}
+}
+@media(prefers-reduced-motion:reduce){*,*:after,*:before{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<main id="studio">
+<header id="bar"></header>
+<div id="stage"></div>
+<footer>
+<div><b>Default install</b><section><strong>CLI + TUI only</strong> · 0 GUI files by default<br><code>sandrune</code> + <code>sandrune-tui</code> · Python stdlib curses · 0 extra dependencies</section></div>
+<div><b>Opt-in web GUI</b><section><code>sandrune ui install</code> · <code>sandrune ui serve</code> · &lt;280 KB · No Electron<br>Read-only localhost API (<code>127.0.0.1</code>) backed by live hardware probes</section></div>
+</footer>
+</main>
+<script>
+(()=>{
+'use strict';
+const pi=Math.PI,sin=Math.sin,cos=Math.cos,limit=(x,l,h)=>Math.max(l,Math.min(h,x))
+const motion=matchMedia('(prefers-reduced-motion: reduce)')
+const osTheme=matchMedia('(prefers-color-scheme: dark)')
+
+const icons={
+ logo:'<rect x="2" y="2" width="20" height="20" rx="5"/><circle cx="12" cy="12" r="6.1"/><path d="M5 5l14 14M5 19 19 5"/>',
+ sun:'<circle cx="12" cy="12" r="4.1"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2.3 2.3m11.4 11.4L20 20M4 20l2.3-2.3M17.7 6.3 20 4"/>',
+ moon:'<path d="M20.8 14.5A9.3 9.3 0 0 1 9.5 3.2a9.3 9.3 0 1 0 11.3 11.3Z"/>',
+ overview:'<path d="M2 12h4l3-9 5.2 18 3.1-12 1.8 3H22"/>',
+ models:'<path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/>',
+ fleet:'<rect x="8" y="2" width="8" height="6" rx="1.4"/><rect x="2" y="16" width="7" height="6" rx="1.4"/><rect x="15" y="16" width="7" height="6" rx="1.4"/><path d="M12 8v4m-6.5 4v-4h13v4"/>',
+ evolve:'<path d="M3 17 10 10l4 4 7-8m-6 0h6v6"/><circle cx="3" cy="17" r="1.5"/>',
+ runner:'<path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="m7 10 3 2-3 2m5 0h5"/>',
+ down:'<path d="m6 9 6 6 6-6"/>',
+ right:'<path d="m9 6 6 6-6 6"/>',
+ go:'<path d="M4 12h16m-7-7 7 7-7 7"/>',
+ check:'<path d="m4 12 5 5L20 6"/>',
+ wave:'<path d="M3 10v4m4.5-8v12M12 3v18m4.5-14v10M21 10v4"/>',
+ cpu:'<rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/><rect x="9" y="9" width="6" height="6" rx=".8"/>',
+ copy:'<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+ refresh:'<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>'
+}
+const icon=(id,size=17)=>`<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none">${icons[id]||''}</svg>`
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
+const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)]
+
+function readTheme(){
+ try{const t=localStorage.getItem('sandrune_theme');if(t==='dark'||t==='light')return t==='dark'}catch(_){}
+ return osTheme.matches
+}
+function saveTheme(isDark){
+ try{localStorage.setItem('sandrune_theme',isDark?'dark':'light')}catch(_){}
+}
+
+const tabsMap={overview:'Overview',models:'Models',fleet:'Fleet',evolve:'Evolve',runner:'Prompt Runner'}
+const state={
+ dark:readTheme(),
+ ws:'overview',
+ online:false,
+ loading:true,
+ lastSync:'',
+ status:null,
+ modelsData:null,
+ fleetData:null,
+ evolveData:null,
+ activeHost:0,
+ activeKernel:0,
+ activeModel:0,
+ reportIdx:0,
+ fleetFilter:'all',
+ candidate:99.7,
+ waveMode:0,
+ runnerUrl:'http://127.0.0.1:8080',
+ runnerModel:'',
+ runnerOnline:false,
+ runnerModels:[],
+ runnerSystem:'You are a concise, precise engineering assistant.',
+ runnerPrompt:'',
+ runnerOutput:'',
+ runnerStats:'',
+ runnerBusy:false,
+ dispose:[]
+}
+
+const fallbackFleet=[
+ {id:'steamdeck',name:'Steam Deck',short:'Steam Deck',device:'RDNA2',is_local:false,roof:84.9,
+  records:[{kernel:'f16',bw_gbs:84.6,roof_pct:99.7,slc:false},{kernel:'CPU q8_0',bw_gbs:null,roof_pct:99.4,slc:false}],
+  title:'Both kernels clear the floor.',text:'The Steam Deck GPU reaches 99.7% on f16. At 99.4% on q8_0, the CPU sits half a percentage point below the goal.',summary:'RDNA2 · f16 at 99.7%'},
+ {id:'m4air',name:'Apple M4 Air',short:'M4 Air',device:'Apple M4',is_local:false,roof:106.5,
+  records:[{kernel:'q4_0',bw_gbs:110.3,roof_pct:null,slc:true},{kernel:'q3_K',bw_gbs:107.8,roof_pct:null,slc:true},{kernel:'CPU',bw_gbs:92.6,roof_pct:null,slc:false}],
+  title:'Cache changes the comparison.',text:'The system-level cache assists both quantized kernels above the 106.5 GB/s DRAM reference. The CPU measures 92.6 GB/s.',summary:'DRAM ref 106.5 GB/s · *SLC'},
+ {id:'m1pro',name:'Omarchy M1 Pro',short:'M1 Pro',device:'Apple M1 Pro',is_local:false,roof:162.2,
+  records:[{kernel:'f16',bw_gbs:165.4,roof_pct:null,slc:false}],
+  title:'The f16 kernel gained 18.5%.',text:'The measured 165.4 GB/s exceeds the 162.2 GB/s reference as effective throughput.',summary:'DRAM ref 162.2 GB/s · +18.5%'},
+ {id:'m1mini',name:'Mac Mini M1',short:'Mac Mini M1',device:'Apple M1',is_local:false,roof:null,
+  records:[{kernel:'f16',bw_gbs:62.4,roof_pct:null,slc:false}],
+  title:'The M1 measures 62.4 GB/s.',text:'A matching measured memory roof is needed to compute the 99.0% floor margin.',summary:'Apple M1 · 62.4 GB/s'},
+ {id:'xps17',name:'Dell XPS 17',short:'XPS 17',device:'RTX 2060',is_local:false,roof:null,
+  records:[{kernel:'q6_K',bw_gbs:249.7,roof_pct:null,slc:false}],
+  title:'Six of eight quants reach the roof.',text:'The RTX 2060 measures 249.7 GB/s on q6_K across the Vulkan decode suite.',summary:'RTX 2060 · 249.7 GB/s'},
+ {id:'orin',name:'Jetson Orin Nano',short:'Orin Nano',device:'Jetson',is_local:false,roof:null,
+  records:[{kernel:'f16',bw_gbs:92.9,roof_pct:null,slc:false}],
+  title:'The Orin Nano measures 92.9 GB/s.',text:'A matching measured memory roof is needed to compute the percentage for this device.',summary:'Jetson · 92.9 GB/s'}
+]
+
+function fleetMachines(){
+ return (state.fleetData&&Array.isArray(state.fleetData.machines)&&state.fleetData.machines.length)?state.fleetData.machines:fallbackFleet
+}
+function curHost(){
+ const list=fleetMachines()
+ state.activeHost=Math.max(0,Math.min(state.activeHost,list.length-1))
+ return list[state.activeHost]
+}
+function curRec(){
+ const recs=curHost().records||[{kernel:'live',bw_gbs:null,roof_pct:null,slc:false}]
+ state.activeKernel=Math.max(0,Math.min(state.activeKernel,recs.length-1))
+ return recs[state.activeKernel]
+}
+function fmtRecVal(r,unit=true){
+ if(r.bw_gbs==null)return r.roof_pct!=null?(r.roof_pct.toFixed(1)+'%'):'n/a'
+ return r.bw_gbs.toFixed(1)+(unit?' GB/s':'')+(r.slc?' *SLC':'')
+}
+
+async function copyText(text,btn){
+ let ok=false
+ try{
+  if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(text);ok=true}
+ }catch(_){}
+ if(!ok){
+  const ta=document.createElement('textarea')
+  ta.value=text;ta.style.position='fixed';ta.style.opacity='0'
+  document.body.appendChild(ta);ta.select()
+  try{ok=document.execCommand('copy')}catch(_){}
+  ta.remove()
+ }
+ if(btn){
+  if(!btn.dataset.origHtml)btn.dataset.origHtml=btn.innerHTML
+  if(btn._copyTimer)clearTimeout(btn._copyTimer)
+  btn.classList.add('copied')
+  btn.innerHTML=icon('check',14)+'<span>'+(ok?'Copied':'Copy failed')+'</span>'
+  btn._copyTimer=setTimeout(()=>{btn.classList.remove('copied');btn.innerHTML=btn.dataset.origHtml;btn._copyTimer=null},1500)
+ }
+}
+
+function siliconCanvas(canvas){
+ const ctx=canvas.getContext('2d',{alpha:false}),base=document.createElement('canvas')
+ const c=base.getContext('2d'),scale=2,host=canvas.parentElement
+ let W,H,X,Y,A,B,frame,mode=state.waveMode%4,start=0,grains=[],seed,drag
+ const rnd=()=>(seed=Math.imul(1664525,seed)+1013904223>>>0)/4294967296
+ const modes=[[5,3,1],[4,2,-1],[4,2,1],[4,3,1]]
+ function line(pts,stroke,width,fill){
+  c.beginPath();pts.forEach(([x,y],i)=>i?c.lineTo(x,y):c.moveTo(x,y))
+  if(fill){c.closePath();c.fillStyle=fill;c.fill()}
+  if(stroke){c.lineWidth=width;c.strokeStyle=stroke;c.stroke()}
+ }
+ function light(x,y,r,ink){
+  const g=c.createRadialGradient(x,y,0,x,y,r)
+  ink.forEach((col,i)=>g.addColorStop(i/(ink.length-1),col))
+  c.fillStyle=g;c.fillRect(x-r,y-r,2*r,2*r)
+ }
+ const proj=(x,y,z=0)=>[X+A*(.59*x-.41*y)*(1+.065*(.41*x+.59*y)),Y+B*(.41*x+.59*y)*(1+.065*(.41*x+.59*y))+z]
+ const square=(k,z)=>[[-k,-k],[k,-k],[k,k],[-k,k],[-k,-k]].map(([x,y])=>proj(x,y,z))
+ function substrate(){
+  seed=1845;c.fillStyle='#0c0d0e';c.fillRect(0,0,W,H)
+  light(X+.6*A,Y-.8*B,A*1.85,['#a15420','#472513','#241b15','#10111300'])
+  light(X-.74*A,Y+.9*B,A,['#713416','#361f12','#110f0c00'])
+  for(let face=0;face<4;face++){
+   const p=(x,y)=>proj(...[[x,y],[y,-x],[-x,-y],[-y,x]][face],16)
+   for(let i=0;i<72;i++){
+    const a=(i-36)/36,b=1.16+(i%11)*.012,d=.15+.38*Math.abs(a)
+    const path=[p(.94,a),p(b,a),p(b+d,a+d*Math.sign(a)),p(b+d+.08+rnd()*1.0,a+d*Math.sign(a))]
+    line(path,'#09090999',1.4)
+    line(path,'rgba(236,143,68,'+(.1+rnd()*.42)+')',i%7===0?.95:.42)
+    line([p(1.03,a),p(1.13,a)],'#ffad62aa',1.4)
+   }
+  }
+  line(square(1.12,16),'#cf7c3c',.7,'#120d08')
+  line(square(1.09,15),'#4c321d',1,'#070708')
+  for(let i=13;i>=0;i--){
+   const metal=c.createLinearGradient(X-A,0,X+A,0)
+   ;['#9d5528','#351f11','#d08644','#ffd198','#3f2517','#ab6730','#5d3823'].forEach((v,idx)=>metal.addColorStop([0,.27,.54,.586,.6,.96,1][idx],v))
+   line(square(1.045,i),'#0006',.45,[0,3,4,9,11].includes(i)?metal:'#261914')
+  }
+  line(square(1.044,0),'#f3ad64',.7,'#70411d')
+  line(square(1.028,0),'#603217',1,'#110e0d')
+  const topG=c.createLinearGradient(X-A,Y+B,X+A,Y-B)
+  ;['#70421c','#26190f','#161517','#0b0b0c','#372017','#b26a34'].forEach((v,i)=>topG.addColorStop(i/5,v))
+  line(square(.984,0),'#ffbf75',.8,topG)
+  line(square(.957,0),'#b2734299',.55)
+  for(let i=-42;i<43;i++){
+   const u=i/45
+   for(const s of [-1,1]){
+    line([proj(u,s*.992),proj(u,s*1.023)],'#e9ad67',1.1)
+    line([proj(s*.992,u),proj(s*1.023,u)],'#e9ad67',1.1)
+   }
+   line([proj(-.95,u),proj(.95,u)],'#ffd49b12',.4)
+   line([proj(u,-.95),proj(u,.95)],'#ffd49b12',.4)
+  }
+  c.globalCompositeOperation='screen'
+  light(X+.84*A,Y-.35*B,A*.65,['#fe963279','#dc702034','#e0601200'])
+  c.globalCompositeOperation='source-over'
+  const mask=c.createLinearGradient(0,0,W,0)
+  mask.addColorStop(0,'#0e0f10');mask.addColorStop(.28,'#0e0f10f7');mask.addColorStop(.52,'#0e0f1000');mask.addColorStop(1,'#0e0f1020')
+  c.fillStyle=mask;c.fillRect(0,0,W,H)
+ }
+ function seedField(){
+  seed=1299
+  grains=Array.from({length:Math.min(18000,Math.floor(A*92))},()=>({x:rnd()*1.88-.94,y:rnd()*1.88-.94,s:rnd(),t:rnd(),p:rnd()*pi*2}))
+ }
+ function step(rate,shake){
+  const [m,n,sign]=modes[mode],a=m*pi/2,b=n*pi/2
+  for(const g of grains){
+   const x=g.x+1,y=g.y+1,cx=cos(a*x),cy=cos(a*y),dx=cos(b*x),dy=cos(b*y)
+   const f=cx*dy+sign*dx*cy
+   const fx=-a*sin(a*x)*dy-sign*b*sin(b*x)*cy,fy=-b*cx*sin(b*y)-sign*a*dx*sin(a*y)
+   const k=-rate*f/(fx*fx+fy*fy+.08),jitter=shake*(.2+g.s)
+   g.x=limit(g.x+limit(k*fx,-.09,.09)+(rnd()-.5)*jitter,-.943,.943)
+   g.y=limit(g.y+limit(k*fy,-.09,.09)+(rnd()-.5)*jitter,-.943,.943)
+  }
+ }
+ function expose(t=0){
+  ctx.drawImage(base,0,0,W,H)
+  const inks=['#b86c3270','#ff963b80','#ffb65dba','#ffdb8ebe','#fff4d4ed']
+  ctx.globalCompositeOperation='lighter'
+  for(const g of grains){
+   const spread=.002+Math.pow(g.s,4)*.18
+   const u=g.x+spread*cos(g.p),v=g.y+spread*sin(g.p)
+   if(Math.max(Math.abs(u),Math.abs(v))>.95)continue
+   const z=(.45-g.s)*3-t*(3+g.t*18)*(.5+.5*cos(g.p+t*10))
+   const [x,y]=proj(u,v,z),r=(.3+.92*g.t*g.t)*Math.min(A/145,1.15)
+   ctx.fillStyle=inks[Math.floor(4.95*g.t*(1-.55*g.s))]
+   ctx.fillRect(x,y,r,.86*r)
+  }
+  ctx.globalCompositeOperation='source-over'
+ }
+ function fit(){
+  const w=canvas.clientWidth,h=canvas.clientHeight
+  if(!w||!h||(w===W&&h===H))return
+  W=w;H=h;X=W*.71;Y=H*.46;A=Math.min(H*.82,W*.245);B=A*.52
+  canvas.width=base.width=W*scale;canvas.height=base.height=H*scale
+  for(const q of [ctx,c])q.setTransform(scale,0,0,scale,0,0)
+  substrate();seedField();for(let i=0;i<11;i++)step(.46,.012);expose()
+ }
+ function tick(now){
+  const age=Math.max(0,Math.min(1,(now-start)/950)),t=(1-age)**2
+  step(.3,.007+.12*t);expose(t)
+  if(age<1)frame=requestAnimationFrame(tick)
+ }
+ function play(cycle){
+  cancelAnimationFrame(frame)
+  if(cycle){mode=(mode+1)%modes.length;state.waveMode=mode}
+  if(motion.matches){seedField();for(let i=0;i<11;i++)step(.46,.012);expose();return}
+  start=performance.now();frame=requestAnimationFrame(tick)
+ }
+ function disturb(e){
+  const r=canvas.getBoundingClientRect(),x=(e.clientX-r.left-X)/A,y=(e.clientY-r.top-Y)/B
+  for(const g of grains){
+   const dx=g.x-(x*.59+y*.41)/.5162,dy=g.y-(-x*.41+y*.59)/.5162
+   const k=.6*Math.exp(-12*(dx*dx+dy*dy))
+   g.x+=dx*k;g.y+=dy*k
+  }
+  play(false)
+ }
+ host.onpointerdown=e=>{drag=e.clientX}
+ host.onpointermove=e=>{if(e.buttons&&drag!=null&&Math.abs(e.clientX-drag)>4&&!motion.matches)disturb(e)}
+ host.onclick=e=>{if(e.detail===0||drag==null||Math.abs(e.clientX-drag)<5)play(true);drag=null}
+ fit()
+ const obs=new ResizeObserver(fit);obs.observe(canvas)
+ return ()=>{obs.disconnect();cancelAnimationFrame(frame)}
+}
+
+function evolveClimbCanvas(canvas){
+ const ctx=canvas.getContext('2d')
+ const dpr=Math.min(devicePixelRatio||1,2)
+ const W=Math.max(240,canvas.clientWidth||620),H=Math.max(76,canvas.clientHeight||92)
+ canvas.width=Math.round(W*dpr);canvas.height=Math.round(H*dpr)
+ ctx.setTransform(dpr,0,0,dpr,0,0)
+ ctx.clearRect(0,0,W,H)
+ const ev=state.evolveData
+ const liveHist=(ev&&Array.isArray(ev.climb_history)&&ev.climb_history.length)?ev.climb_history:null
+ const hist=liveHist?liveHist.concat([state.candidate]):[98.1,98.5,98.85,99.05,99.3,99.55,99.7,state.candidate]
+ const cellW=8,cellH=13,cols=Math.floor(W/cellW),rows=Math.floor(H/cellH)
+ const ox=Math.floor((W-cols*cellW)/2),oy=Math.floor((H-rows*cellH)/2)
+ const sx=cols*2,sy=rows*4
+ const yOf=v=>Math.max(1,Math.min(sy-2,Math.round((1-(v-97.8)/2.4)*(sy-3))+1))
+ const yFloor=yOf(99.0),yGoal=yOf(99.9)
+ for(let x=0;x<sx;x++){
+  const fx=(x/Math.max(1,sx-1))*(hist.length-1)
+  const i0=Math.floor(fx),i1=Math.min(hist.length-1,i0+1),fr=fx-i0
+  const v=hist[i0]*(1-fr)+hist[i1]*fr
+  const yCurve=yOf(v)
+  for(let y=0;y<sy;y++){
+   const cx=ox+(x>>1)*cellW+((x&1)?5.2:2.2),cy=oy+(y>>2)*cellH+(y&3)*3.0+1.8
+   if(y===yGoal&&(x&1)===0){ctx.fillStyle='rgba(245,180,110,0.88)';ctx.beginPath();ctx.arc(cx,cy,1.15,0,6.283);ctx.fill();continue}
+   if(y===yFloor&&(x%4)<2){ctx.fillStyle='rgba(154,142,128,0.55)';ctx.beginPath();ctx.arc(cx,cy,0.95,0,6.283);ctx.fill();continue}
+   if(Math.abs(y-yCurve)<0.85){ctx.fillStyle=v>=99.0?'#ffbe78':'#d97c38';ctx.beginPath();ctx.arc(cx,cy,1.3,0,6.283);ctx.fill()}
+   else if(y>yCurve&&((x+y)&1)===0){ctx.fillStyle='rgba(217,124,56,0.22)';ctx.beginPath();ctx.arc(cx,cy,0.9,0,6.283);ctx.fill()}
+  }
+ }
+ return ()=>{}
+}
+
+function scalesHtml(p){
+ const mark=Math.max(0,Math.min(100,Math.round((p-98)*50)))
+ return `<div class="scales" role="img" aria-label="Memory roof ${p.toFixed(1)}%. Full range 0 to 100%. Vernier 98 to 100%. Floor 99.0%. Goal 99.9%.">
+  <div class="full"><div class="scalehead">Full scale <span>0–100%</span></div>
+  <div class="track"><i style="width:${limit(p,0,100)}%"></i></div><div class="nums"><span>0</span><span>50</span><span>100</span></div></div>
+  <div class="zoom"><div class="scalehead">Vernier <span>98–100% · 50×</span></div>
+  <div class="ruler">${Array.from({length:81},(_,i)=>`<i class="${i%20===0?'major':i%4===0?'mid':''} ${i===76?'goal':''}"></i>`).join('')}<b style="--mark:${mark}%"><strong>${p.toFixed(1)}</strong></b></div>
+  <div class="nums"><span>98</span><span>floor 99.0</span><span>goal 99.9</span></div></div></div>`
+}
+
+function displayHtml(){
+ const h=curHost(),r=curRec(),pct=r.roof_pct
+ const mainVal=pct!=null?pct.toFixed(1):(r.bw_gbs!=null?r.bw_gbs.toFixed(1):'n/a')
+ const unit=pct!=null?'%':(r.bw_gbs!=null?'GB/s':'')
+ const rateLine=pct!=null
+  ?(r.bw_gbs!=null?`${r.bw_gbs.toFixed(1)} GB/s · ${esc(h.device)}`:`${esc(h.device)} · roof receipt`)
+  :(r.slc?'Effective · *SLC':esc(h.device))
+ const refRight=h.roof?`DRAM ref ${h.roof} GB/s`:(h.summary||'Roof pending')
+ return `<section class="display">
+  <div class="field"><button class="die" data-plate aria-label="Cycle Chladni standing wave" title="Click to cycle Chladni wave mode; drag to disturb"><canvas data-silicon></canvas><span>${icon('wave',16)}</span></button>
+  <div class="reading"><div class="over"><i></i>${pct!=null?'Memory roof':'Bandwidth'}</div>
+  <div class="big${pct!=null?'':' bandwidth'}">${esc(mainVal)}<span>${esc(unit)}</span></div>
+  <div class="under"><span>${esc(h.short)}</span><em>·</em><span>${esc(r.kernel)}</span></div>
+  <div class="rate">${rateLine}</div></div></div>
+  ${pct!=null?scalesHtml(pct):`<div class="reference"><span>${esc(h.name)}</span><span>${esc(refRight)}</span></div>`}</section>`
+}
+
+function marginsHtml(){
+ const h=curHost(),r=curRec(),p=r.roof_pct
+ let stats=[]
+ if(p!=null){
+  stats=[['Above floor',(p>=99?'+':'')+(p-99).toFixed(1)+' pt'],['To goal',(99.9-p).toFixed(1)+' pt']]
+ }else if(h.roof){
+  stats=[['DRAM ref',h.roof+' GB/s'],['Tag',r.slc?'*SLC':'DRAM']]
+ }else{
+  stats=[['Kernel',r.kernel],['Roof','Pending']]
+ }
+ return `<aside><span class="target">${esc(r.kernel)}</span>${stats.map(([l,v])=>`<div><small>${esc(l)}</small><b>${esc(v)}</b></div>`).join('')}</aside>`
+}
+
+function liveHostStrip(){
+ const st=state.status
+ if(!st){
+  return `<div class="emptyBox"><b>Offline / disconnected from local API</b>Start the opt-in server with <code>sandrune ui serve</code> to stream live Vulkan, memory, thermal, model, and evolution telemetry.</div>`
+ }
+ const vk=st.vulkan||{},mem=st.memory||{},th=st.thermal||{},units=st.units||[]
+ const runUnits=units.filter(u=>u.sub==='running').length
+ const pwr=th.ac_online===true?'AC':(th.ac_online===false?'BAT':'n/a')
+ const watts=th.system_w!=null?`${th.system_w.toFixed(1)}W`:(th.heatpipe_w!=null?`${th.heatpipe_w.toFixed(1)}W GPU`:'n/a')
+ return `<div class="metaStrip">
+  <span class="metaItem">GPU <b>${esc(vk.device||'unknown')}</b></span>
+  <span class="metaItem">CoopMat <b>${esc(vk.coopmat_status||'OFF')}</b></span>
+  <span class="metaItem">Memory <b>${(mem.available_gib||0).toFixed(1)} / ${(mem.total_gib||0).toFixed(1)} GiB avail</b></span>
+  <span class="metaItem">Power <b>${esc(pwr)} · ${esc(watts)}</b></span>
+  <span class="metaItem">Services <b>${runUnits}/${units.length} running</b></span>
+ </div>`
+}
+
+function pickHtml(kind,choices,idx,label){
+ if(choices.length<=1)return `<div class="fixedKernel">${icon('cpu',16)} ${esc(choices[0]||'live')}</div>`
+ return `<label class="pick" style="--angle:${-40+idx*42}deg"><i class="knob"></i><span>${esc(choices[idx])}</span>${icon('down',14)}<select aria-label="${esc(label)}" data-select="${esc(kind)}">${choices.map((v,i)=>`<option value="${i}" ${idx===i?'selected':''}>${esc(v)}</option>`).join('')}</select></label>`
+}
+
+function overviewView(){
+ const h=curHost(),r=curRec(),p=r.roof_pct
+ const notes=[
+  [h.title||'Hardware telemetry',h.text||'Inspect live host hardware, memory budget, and fleet bandwidth measurements.'],
+  ['What counts as the roof?',p!=null?`The roof is the reference DRAM bandwidth for this device. At ${p.toFixed(1)}%, this kernel is ${(100-p).toFixed(1)} percentage points below reference. Acceptance floor is 99.0% and goal is 99.9%.`:'Divide sustained bandwidth by a matching hardware DRAM reference. System-level cache (*SLC) can lift effective throughput above DRAM without raising the DRAM ceiling.'],
+  ['Cache-assisted (*SLC) vs DRAM','Entries marked *SLC include system-level cache hits. Always compare *SLC effective bandwidth separately from cold DRAM bandwidth.'],
+  ['Local diagnostics','Run `sandrune doctor` for live Vulkan 1.4, subgroup, cooperative matrix, UMA/VRAM, and thermal receipts.']
+ ]
+ const curNote=notes[state.reportIdx%notes.length]
+ return `<div class="panel">${displayHtml()}</div>
+  <div class="document">
+   <article><div class="prose"><div class="caption">${icon('cpu',15)} ${state.reportIdx>1?'Reference':'Kernel'} analysis</div>
+   <div aria-live="polite"><h1>${esc(curNote[0])}</h1><p>${esc(curNote[1])}</p></div></div>${marginsHtml()}</article>
+   <div class="questions">${['Summary','Roof','*SLC vs DRAM','Diagnostics'].map((s,i)=>`<button aria-pressed="${state.reportIdx===i}" data-report="${i}">${s}</button>`).join('')}</div>
+   ${liveHostStrip()}
+  </div>
+  <div class="dock">
+   ${pickHtml('host',fleetMachines().map(d=>d.name),state.activeHost,'Machine')}
+   ${pickHtml('kernel',(h.records||[]).map(x=>x.kernel),state.activeKernel,'Kernel')}
+   <div class="push"></div>
+   <button class="ghostBtn" data-copy="sandrune doctor">${icon('copy',14)}<span>Copy doctor</span></button>
+   <button class="cta" data-ws="fleet">Fleet ${icon('go',15)}</button>
+  </div>`
+}
+
+function modelsView(){
+ const md=state.modelsData
+ const mem=(md&&md.memory)||(state.status&&state.status.memory)||{total_gib:0,available_gib:0,safe_budget_gib:8}
+ const list=(md&&Array.isArray(md.models))?md.models:[]
+ const tot=mem.total_gib||0,avail=mem.available_gib||0,used=Math.max(0,tot-avail)
+ const usedPct=tot>0?limit((used/tot)*100,0,100):0
+ const sel=list.length?list[Math.min(state.activeModel,list.length-1)]:null
+ const dirs=(md&&md.model_dirs&&md.model_dirs.length)?md.model_dirs.join(', '):'~/models'
+ return `<div class="sheet">
+  <div class="caption">${icon('models',15)} Models · Local Inventory (${list.length})</div>
+  <h1>Memory budget</h1>
+  <div class="budget">
+   <strong>${avail.toFixed(1)} GiB available</strong> of ${tot.toFixed(1)} GiB (safe budget ~${(mem.safe_budget_gib||0).toFixed(1)} GiB)
+   <div class="track"><i style="width:${usedPct.toFixed(1)}%"></i></div>
+   <div class="nums"><span>0</span><span>${(tot/2).toFixed(1)}</span><span>${tot.toFixed(1)} GiB</span></div>
+  </div>
+  ${list.length?`<div class="list">${list.map((m,i)=>{
+   const cls=m.tag==='FITS_CLEAN'?'ok':(m.tag==='OOM_RISK'?'err':'warn')
+   return `<button data-model="${i}" class="record" aria-pressed="${i===state.activeModel}">
+    <span><b>${esc(m.display_name)}</b><small>${esc(m.path_display)} ${esc(m.shards_note||'')}</small></span>
+    <span class="measurement"><b>${m.size_gib.toFixed(2)} GiB</b><span class="badge ${cls}">${esc(m.tag)}</span></span>
+    ${icon(i===state.activeModel?'check':'right',16)}</button>`
+  }).join('')}</div>`:`<div class="emptyBox"><b>No local models found</b>Scanned: <code>${esc(dirs)}</code>. Set <code>SANDRUNE_MODELS_DIR</code> or place <code>.gguf</code> / <code>.kloop</code> / <code>.keng</code> files in <code>~/models</code>.</div>`}
+  ${sel?`<div class="cmdRow"><code>${esc(sel.advise_cmd)}</code><button class="copyBtn" data-copy="${esc(sel.advise_cmd)}">${icon('copy',13)}<span>Copy advise</span></button></div>
+  <div class="cmdRow"><code>${esc(sel.serve_cmd)}</code><button class="copyBtn" data-copy="${esc(sel.serve_cmd)}">${icon('copy',13)}<span>Copy serve</span></button></div>`:''}
+ </div>`
+}
+
+function fleetView(){
+ const all=fleetMachines()
+ const items=all.map((m,i)=>[i,m]).filter(([,m])=>{
+  if(state.fleetFilter==='f16')return (m.records||[]).some(r=>r.kernel==='f16')
+  if(state.fleetFilter==='roof')return (m.records||[]).some(r=>r.roof_pct!=null)
+  return true
+ })
+ const slcNote=(state.fleetData&&state.fleetData.slc_note)||'*SLC marks effective rates assisted by the system-level cache.'
+ return `<div class="sheet">
+  <div class="caption">${icon('fleet',15)} Fleet · ${all.length} machines</div>
+  <h1>Memory bandwidth</h1>
+  <div class="filters">
+   <button data-ff="all" aria-pressed="${state.fleetFilter==='all'}">All (${all.length})</button>
+   <button data-ff="f16" aria-pressed="${state.fleetFilter==='f16'}">f16 runs</button>
+   <button data-ff="roof" aria-pressed="${state.fleetFilter==='roof'}">Roof % measured</button>
+  </div>
+  <div class="list">${items.map(([i,m])=>`<button data-host="${i}" class="record" aria-pressed="${state.activeHost===i}">
+   <span><b>${esc(m.name)}</b><small>${esc(m.summary||m.device)}</small></span>
+   <span>${(m.records||[]).map(r=>`<span class="measurement">${esc(r.kernel)} <b>${esc(fmtRecVal(r))}</b></span>`).join('')}</span>
+   ${icon('right',15)}</button>`).join('')}</div>
+  <p>${esc(slcNote)}</p>
+ </div>`
+}
+
+function evolveView(){
+ const ev=state.evolveData
+ const hasRuns=Boolean(ev&&ev.has_runs)
+ const verdict=state.candidate<99.0?'Below floor':(state.candidate>=99.9?'Goal reached':'Above floor')
+ return `<div class="sheet">
+  <div class="caption">${icon('evolve',15)} Evolve · ${hasRuns?'Live Receipts + Vernier':'Simulation (No Live Receipts)'}</div>
+  <h1>${hasRuns?'Evolution telemetry':'No evolution receipts yet'}</h1>
+  ${hasRuns?`<div class="grid2">
+   <div class="statCard"><small>Receipts</small><b>${ev.receipt_count}</b></div>
+   <div class="statCard"><small>Archive candidates</small><b>${ev.total_candidates} (${ev.eligible_candidates} ok)</b></div>
+   <div class="statCard"><small>Parity tests</small><b>${ev.tests_passed} pass / ${ev.tests_failed} fail</b></div>
+   <div class="statCard"><small>Best ABBA win</small><b>${ev.best_speedup_pct!=null?'+'+ev.best_speedup_pct.toFixed(1)+'%':'n/a'}</b></div>
+  </div>`:`<div class="emptyBox"><b>No live receipts found in ~/.cache/sandrune/ or tools/sandrune/evolve/receipts/</b>Run <code>python3 -m tools.sandrune.evolve</code> to populate live generation receipts.</div>`}
+  <canvas class="evolveCanvas" data-evolve-wave></canvas>
+  <div class="display">
+   <div class="sim"><span>Candidate (simulation)</span><b class="proposed">${state.candidate.toFixed(1)}%</b><span class="verdict">${verdict}</span></div>
+   <div class="meter">${scalesHtml(state.candidate)}</div>
+  </div>
+  <label class="adjust">Candidate roof (%) — simulation control (measured receipts remain unchanged)
+   <input type="range" min="98" max="100" step="0.1" value="${state.candidate}" aria-label="Simulated candidate roof">
+   <span class="nums"><span>98.0</span><span>floor 99.0</span><span>goal 99.9</span></span>
+  </label>
+  ${hasRuns&&ev.entries&&ev.entries.length?`<div class="list">${ev.entries.slice(0,8).map(e=>`<div class="record" style="cursor:default">
+   <span><b>${esc(e.regime)}</b><small>${esc(e.source)} ${esc(e.note||'')}</small></span>
+   <span class="measurement"><b>${e.speedup_pct!=null?'+'+e.speedup_pct.toFixed(1)+'%':(e.roof_pct!=null?e.roof_pct.toFixed(1)+'%':'receipt')}</b></span>
+   <span></span></div>`).join('')}</div>`:''}
+ </div>`
+}
+
+function runnerView(){
+ const md=state.modelsData
+ const localModels=(md&&Array.isArray(md.models))?md.models:[]
+ const firstModel=localModels.length?localModels[0]:null
+ const serveCmd=firstModel?firstModel.serve_cmd:'sandrune serve ~/models/model.gguf --alias local-model --port 8080 --foreground'
+ return `<div class="sheet">
+  <div class="caption">${icon('runner',15)} Prompt Runner · Local llama-server</div>
+  <h1>Run a local prompt</h1>
+  <div class="runnerHead">
+   <span class="pill ${state.runnerOnline?'':'offline'}"><i></i>${state.runnerOnline?'llama-server reachable':'llama-server offline'}</span>
+   <button class="ghostBtn" data-action="probe-runner">${icon('refresh',14)}<span>Check endpoint</span></button>
+  </div>
+  ${!state.runnerOnline?`<div class="emptyBox"><b>No local llama-server detected at ${esc(state.runnerUrl)}</b>Start a local model server in your terminal, then click <strong>Check endpoint</strong>:<div class="cmdRow"><code>${esc(serveCmd)}</code><button class="copyBtn" data-copy="${esc(serveCmd)}">${icon('copy',13)}<span>Copy serve</span></button></div></div>`:''}
+  <div class="runnerGrid">
+   <label><small>Local OpenAI-compatible endpoint</small><input class="fieldInp" data-runner="url" value="${esc(state.runnerUrl)}" placeholder="http://127.0.0.1:8080"></label>
+   <label><small>System instruction</small><input class="fieldInp" data-runner="system" value="${esc(state.runnerSystem)}"></label>
+   <label><small>Prompt</small><textarea class="fieldInp" data-runner="prompt" placeholder="Ask your local model...">${esc(state.runnerPrompt)}</textarea></label>
+   <div class="runnerHead">
+    <span class="caption">${esc(state.runnerStats||'Ready · Direct browser to localhost llama-server')}</span>
+    <div class="barRight">
+     ${state.runnerOutput?`<button class="copyBtn" data-copy-output>${icon('copy',13)}<span>Copy output</span></button>`:''}
+     <button class="cta" data-action="send-prompt" ${state.runnerBusy?'disabled':''}>${state.runnerBusy?'Running...':'Send prompt'} ${icon('go',15)}</button>
+    </div>
+   </div>
+   <pre class="outPre">${esc(state.runnerOutput||'(No response yet)')}</pre>
+  </div>
+ </div>`
+}
+
+function renderBar(){
+ const studio=$('#studio')
+ studio.dataset.theme=state.dark?'dark':'light'
+ document.body.dataset.theme=state.dark?'dark':'light'
+ $('#bar').innerHTML=`
+  <div class="brand">${icon('logo',26)}<b>SandRunes</b></div>
+  <div class="barRight">
+   <span class="pill ${state.online?'':'offline'}" title="${esc(state.lastSync||'Not synced')}"><i></i>${state.online?'Live API':'Offline'}</span>
+   <button class="iconBtn" data-action="refresh" aria-label="Refresh telemetry" title="Refresh live probes">${icon('refresh',17)}</button>
+   <button class="iconBtn" data-action="theme" aria-label="Switch appearance" title="Switch dark or light theme">${icon(state.dark?'sun':'moon',18)}</button>
+  </div>`
+}
+
+function paint(focusSel){
+ state.dispose.forEach(fn=>fn());state.dispose=[]
+ renderBar()
+ const navHtml=Object.entries(tabsMap).map(([k,v])=>`<button data-ws="${k}" aria-pressed="${state.ws===k}">${icon(k,16)}<span>${v}</span></button>`).join('')
+ const bodyHtml=state.ws==='overview'?overviewView():state.ws==='models'?modelsView():state.ws==='fleet'?fleetView():state.ws==='evolve'?evolveView():runnerView()
+ $('#stage').innerHTML=`<section class="machine"><nav class="tools" aria-label="Workspace">${navHtml}<span class="serial">OPT-IN <i></i> GUI v4.1</span></nav>${bodyHtml}</section>`
+ $$('canvas[data-silicon]').forEach(cv=>state.dispose.push(siliconCanvas(cv)))
+ $$('canvas[data-evolve-wave]').forEach(cv=>state.dispose.push(evolveClimbCanvas(cv)))
+ if(focusSel)$(focusSel)?.focus({preventScroll:true})
+}
+
+async function fetchJson(url){
+ const r=await fetch(url,{cache:'no-store',headers:{Accept:'application/json'}})
+ if(!r.ok)throw new Error('HTTP '+r.status)
+ return await r.json()
+}
+
+async function syncAll(){
+ if(location.protocol==='file:'){state.online=false;state.loading=false;paint();return}
+ try{
+  const [st,md,fl,ev]=await Promise.all([
+   fetchJson('/api/status'),fetchJson('/api/models'),fetchJson('/api/fleet'),fetchJson('/api/evolve')
+  ])
+  state.status=st;state.modelsData=md;state.fleetData=fl;state.evolveData=ev
+  if(ev&&typeof ev.best_roof_pct==='number'&&ev.best_roof_pct>=98&&ev.best_roof_pct<=100){
+   state.candidate=Number(ev.best_roof_pct.toFixed(1))
+  }
+  state.online=true;state.loading=false
+  state.lastSync='Synced '+new Date().toLocaleTimeString()
+ }catch(_){
+  state.online=false;state.loading=false
+ }
+ paint()
+}
+
+async function probeRunner(){
+ const base=state.runnerUrl.replace(/\/+$/,'')
+ try{
+  const r=await fetch(base+'/v1/models',{cache:'no-store'})
+  if(!r.ok)throw new Error('HTTP '+r.status)
+  const j=await r.json()
+  state.runnerOnline=true
+  state.runnerModels=Array.isArray(j.data)?j.data.map(x=>x.id):[]
+  if(state.runnerModels.length)state.runnerModel=state.runnerModels[0]
+  state.runnerStats='Connected · '+(state.runnerModel||'local model')
+ }catch(_){
+  state.runnerOnline=false
+  state.runnerStats='Offline at '+base
+ }
+ paint()
+}
+
+async function sendPrompt(){
+ if(state.runnerBusy||!state.runnerPrompt.trim())return
+ const base=state.runnerUrl.replace(/\/+$/,'')
+ state.runnerBusy=true;state.runnerOutput='Waiting for local llama-server...';paint()
+ const t0=performance.now()
+ try{
+  const r=await fetch(base+'/v1/chat/completions',{
+   method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({
+    model:state.runnerModel||'local',
+    messages:[{role:'system',content:state.runnerSystem},{role:'user',content:state.runnerPrompt}],
+    temperature:0.2
+   })
+  })
+  if(!r.ok)throw new Error('HTTP '+r.status)
+  const j=await r.json()
+  const dt=Math.max(0.001,(performance.now()-t0)/1000)
+  const msg=j.choices&&j.choices[0]&&j.choices[0].message?j.choices[0].message.content:'(empty response)'
+  const toks=(j.usage&&j.usage.completion_tokens)||0
+  state.runnerOnline=true
+  state.runnerOutput=msg
+  state.runnerStats=toks?`${toks} tokens in ${dt.toFixed(2)}s (${(toks/dt).toFixed(1)} tok/s)`:`Completed in ${dt.toFixed(2)}s`
+ }catch(err){
+  state.runnerOnline=false
+  state.runnerOutput='Request failed: '+String(err&&err.message||err)+'\nEnsure llama-server is running at '+base+' with CORS enabled or on localhost.'
+  state.runnerStats='Error'
+ }finally{
+  state.runnerBusy=false;paint()
+ }
+}
+
+const studio=$('#studio')
+studio.addEventListener('click',e=>{
+ const b=e.target.closest('button')
+ if(!b||b.hasAttribute('data-plate'))return
+ const d=b.dataset
+ if(d.action==='theme'){state.dark=!state.dark;saveTheme(state.dark);renderBar();return}
+ if(d.action==='refresh'){syncAll();return}
+ if(d.action==='probe-runner'){probeRunner();return}
+ if(d.action==='send-prompt'){sendPrompt();return}
+ if(d.copy!=null){copyText(d.copy,b);return}
+ if('copyOutput' in d){copyText(state.runnerOutput,b);return}
+ if(d.ws){state.ws=d.ws;paint('[data-ws="'+state.ws+'"]');if(state.ws==='runner')probeRunner();return}
+ if(d.report!=null){state.reportIdx=+d.report;paint('[data-report="'+state.reportIdx+'"]');return}
+ if(d.host!=null){state.activeHost=+d.host;state.activeKernel=0;state.reportIdx=0;state.ws='overview';paint('[data-ws="overview"]');return}
+ if(d.model!=null){state.activeModel=+d.model;paint('[data-model="'+state.activeModel+'"]');return}
+ if(d.ff){state.fleetFilter=d.ff;paint('[data-ff="'+state.fleetFilter+'"]');return}
+})
+
+studio.addEventListener('input',e=>{
+ if(e.target.type==='range'){
+  state.candidate=+e.target.value
+  const v=state.candidate<99.0?'Below floor':(state.candidate>=99.9?'Goal reached':'Above floor')
+  $$('.proposed').forEach(x=>x.textContent=state.candidate.toFixed(1)+'%')
+  $$('.verdict').forEach(x=>x.textContent=v)
+  $$('.meter').forEach(x=>x.innerHTML=scalesHtml(state.candidate))
+  $$('canvas[data-evolve-wave]').forEach(cv=>evolveClimbCanvas(cv))
+  return
+ }
+ const rk=e.target.dataset.runner
+ if(rk==='url')state.runnerUrl=e.target.value
+ else if(rk==='system')state.runnerSystem=e.target.value
+ else if(rk==='prompt')state.runnerPrompt=e.target.value
+})
+
+studio.addEventListener('change',e=>{
+ const k=e.target.dataset.select
+ if(!k)return
+ if(k==='host'){state.activeHost=+e.target.value;state.activeKernel=0;state.reportIdx=0}
+ else if(k==='kernel'){state.activeKernel=+e.target.value;state.reportIdx=0}
+ paint('[data-select="'+k+'"]')
+})
+
+paint()
+syncAll()
+})()
+</script>
+</body>
+</html>

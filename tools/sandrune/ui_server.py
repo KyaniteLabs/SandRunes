@@ -1,0 +1,854 @@
+#!/usr/bin/env python3
+"""
+Opt-in local Web GUI manager and read-only HTTP API server for SandRunes.
+
+Default installs ship CLI + TUI only (0 GUI files installed).
+Users explicitly opt in with:
+  sandrune ui install
+  sandrune ui serve
+
+Pure Python 3 standard library -- zero third-party dependencies, zero Electron.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.server
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import os
+import re
+import shlex
+import socket
+import stat
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+UI_VERSION = "4.1.0"
+UI_MAX_BUNDLE_BYTES = 280 * 1024
+INDEX_FILENAME = "index.html"
+MANIFEST_FILENAME = "manifest.json"
+
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z"
+)
+_ALIAS_CLEAN_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_TUI_MODULE_CACHE: Any = None
+_TUI_LOAD_LOCK = threading.Lock()
+
+
+def reject_control_chars(value: str, label: str) -> str:
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError(f"{label} contains disallowed control characters")
+    return value
+
+
+def sanitize_text(value: Any) -> str:
+    if value is None:
+        return ""
+    return "".join(ch if (ord(ch) >= 32 and ord(ch) != 127) else " " for ch in str(value))
+
+
+def sanitize_path_display(path: Path) -> str:
+    try:
+        rel = path.expanduser().resolve().relative_to(Path.home().resolve())
+        return sanitize_text(f"~/{rel}" if str(rel) != "." else "~")
+    except (ValueError, OSError):
+        return sanitize_text(str(path))
+
+
+def validate_host(host: str) -> str:
+    reject_control_chars(host, "--host")
+    if host.startswith("-"):
+        raise ValueError(f"invalid --host {host!r} (cannot start with '-')")
+    raw = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        ipaddress.ip_address(raw)
+        return raw
+    except ValueError:
+        pass
+    if _HOSTNAME_RE.match(host):
+        return host
+    raise ValueError(f"invalid --host {host!r} (must be valid IPv4, IPv6, or hostname)")
+
+
+def validate_port(port: int, allow_ephemeral: bool = False) -> int:
+    min_port = 0 if allow_ephemeral else 1
+    if not isinstance(port, int) or isinstance(port, bool) or port < min_port or port > 65535:
+        raise ValueError(f"invalid --port {port!r} (must be {min_port}..65535)")
+    return port
+
+
+def default_ui_dir(prefix: str | None = None) -> Path:
+    if prefix is not None:
+        reject_control_chars(prefix, "--prefix")
+        if not prefix.strip():
+            raise ValueError("--prefix must not be empty")
+        return Path(prefix).expanduser()
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg_data:
+        reject_control_chars(xdg_data, "XDG_DATA_HOME")
+        base = Path(xdg_data).expanduser()
+    else:
+        base = Path.home() / ".local" / "share"
+    return base / "sandrune" / "ui"
+
+
+def find_bundled_index() -> Path | None:
+    here = Path(__file__).resolve().parent
+    candidates = [
+        here / "ui_assets" / INDEX_FILENAME,
+        here.parent / "share" / "sandrune" / "ui_assets" / INDEX_FILENAME,
+        Path("/usr/share/sandrune/ui_assets") / INDEX_FILENAME,
+        Path("/opt/sandrune/share/sandrune/ui_assets") / INDEX_FILENAME,
+    ]
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def sha256_bytes(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _atomic_write_bytes(target: Path, payload: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".{target.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+    created = False
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(tmp_path), flags, 0o644)
+        created = True
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        if created:
+            try:
+                if tmp_path.is_symlink() or tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+UI_CSP_HEADER = (
+    "default-src 'none'; "
+    "script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*; "
+    "base-uri 'none'; "
+    "frame-ancestors 'self'; "
+    "form-action 'none'"
+)
+
+
+def _read_regular_file_nofollow(path: Path) -> bytes:
+    if path.is_symlink():
+        raise OSError(f"Refusing to follow symlink: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Not a regular file: {path.name}")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def ui_status(prefix: str | None = None) -> dict[str, Any]:
+    ui_dir = default_ui_dir(prefix)
+    idx_p = ui_dir / INDEX_FILENAME
+    man_p = ui_dir / MANIFEST_FILENAME
+    if ui_dir.is_symlink():
+        return {
+            "installed": True,
+            "verified": False,
+            "status": "corrupt",
+            "install_dir": sanitize_path_display(ui_dir),
+            "install_dir_abs": str(ui_dir),
+            "error": "Refusing symlinked UI install directory.",
+        }
+    if not idx_p.exists() and not idx_p.is_symlink() and not man_p.exists() and not man_p.is_symlink():
+        return {
+            "installed": False,
+            "verified": False,
+            "status": "not_installed",
+            "install_dir": sanitize_path_display(ui_dir),
+            "install_dir_abs": str(ui_dir),
+            "hint": "Run 'sandrune ui install' to install the opt-in web GUI (< 280 KB, zero Electron).",
+        }
+    if idx_p.is_symlink() or man_p.is_symlink():
+        return {
+            "installed": True,
+            "verified": False,
+            "status": "corrupt",
+            "install_dir": sanitize_path_display(ui_dir),
+            "install_dir_abs": str(ui_dir),
+            "error": "Refusing symlinked UI asset or manifest. Reinstall cleanly with 'sandrune ui install'.",
+        }
+    if not idx_p.is_file() or not man_p.is_file():
+        return {
+            "installed": True,
+            "verified": False,
+            "status": "corrupt",
+            "install_dir": sanitize_path_display(ui_dir),
+            "install_dir_abs": str(ui_dir),
+            "error": "Incomplete installation (missing index.html or manifest.json). Run 'sandrune ui install' to repair.",
+        }
+    try:
+        raw_html = _read_regular_file_nofollow(idx_p)
+        manifest = json.loads(_read_regular_file_nofollow(man_p).decode("utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        return {
+            "installed": True,
+            "verified": False,
+            "status": "corrupt",
+            "install_dir": sanitize_path_display(ui_dir),
+            "install_dir_abs": str(ui_dir),
+            "error": f"Failed to read UI installation: {sanitize_text(exc)}",
+        }
+    actual_sha = sha256_bytes(raw_html)
+    expected_sha = str(manifest.get("sha256", "")) if isinstance(manifest, dict) else ""
+    size_ok = 0 < len(raw_html) < UI_MAX_BUNDLE_BYTES
+    sha_ok = bool(expected_sha) and actual_sha == expected_sha
+    verified = size_ok and sha_ok
+    out: dict[str, Any] = {
+        "installed": True,
+        "verified": verified,
+        "status": "installed" if verified else "corrupt",
+        "install_dir": sanitize_path_display(ui_dir),
+        "install_dir_abs": str(ui_dir),
+        "bundle_bytes": len(raw_html),
+        "sha256": actual_sha,
+        "expected_sha256": expected_sha,
+        "version": sanitize_text(manifest.get("version", UI_VERSION)) if isinstance(manifest, dict) else UI_VERSION,
+    }
+    if not size_ok:
+        out["error"] = f"Bundle size {len(raw_html)} bytes violates limit (< {UI_MAX_BUNDLE_BYTES} bytes)"
+    elif not sha_ok:
+        out["error"] = "SHA-256 verification failed; run 'sandrune ui install' to reinstall cleanly."
+    return out
+
+
+def ui_install(prefix: str | None = None, source_index: Path | None = None) -> dict[str, Any]:
+    ui_dir = default_ui_dir(prefix)
+    if ui_dir.is_symlink():
+        raise ValueError(f"Refusing to install UI into symlinked directory: {sanitize_path_display(ui_dir)}")
+    if _is_unsafe_uninstall_target(ui_dir):
+        raise ValueError(f"Refusing to install UI into protected directory: {sanitize_path_display(ui_dir)}")
+    if (ui_dir / INDEX_FILENAME).is_symlink() or (ui_dir / MANIFEST_FILENAME).is_symlink():
+        raise ValueError("Refusing to overwrite symlinked UI files in target directory.")
+    src = source_index if source_index is not None else find_bundled_index()
+    if src is None or not src.is_file():
+        raise FileNotFoundError(
+            "Bundled SandRunes web GUI asset (ui_assets/index.html) not found."
+        )
+    raw_html = src.read_bytes()
+    if len(raw_html) == 0:
+        raise ValueError("Bundled index.html is empty")
+    if len(raw_html) >= UI_MAX_BUNDLE_BYTES:
+        raise ValueError(
+            f"Bundled index.html ({len(raw_html)} bytes) exceeds max limit ({UI_MAX_BUNDLE_BYTES} bytes)"
+        )
+
+    digest = sha256_bytes(raw_html)
+    manifest = {
+        "version": UI_VERSION,
+        "index_file": INDEX_FILENAME,
+        "size_bytes": len(raw_html),
+        "sha256": digest,
+        "installed_at": int(time.time()),
+    }
+    manifest_bytes = (
+        json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n"
+    ).encode("utf-8")
+
+    _atomic_write_bytes(ui_dir / INDEX_FILENAME, raw_html)
+    _atomic_write_bytes(ui_dir / MANIFEST_FILENAME, manifest_bytes)
+
+    verified = ui_status(prefix=str(ui_dir))
+    if not verified.get("verified"):
+        raise RuntimeError(
+            f"Post-install SHA-256 verification failed: {verified.get('error', 'unknown error')}"
+        )
+    return verified
+
+
+def _is_unsafe_uninstall_target(ui_dir: Path) -> bool:
+    try:
+        resolved = ui_dir.resolve()
+    except OSError:
+        resolved = ui_dir
+    unsafe = {Path("/"), Path("/usr"), Path("/etc"), Path("/var"), Path("/opt"), Path("/tmp")}
+    try:
+        unsafe.add(Path.home().resolve())
+    except OSError:
+        pass
+    return resolved in unsafe
+
+
+def ui_uninstall(prefix: str | None = None) -> dict[str, Any]:
+    ui_dir = default_ui_dir(prefix)
+    if ui_dir.is_symlink():
+        raise ValueError(
+            f"Refusing to uninstall through symlinked directory: {sanitize_path_display(ui_dir)}"
+        )
+    if _is_unsafe_uninstall_target(ui_dir):
+        raise ValueError(
+            f"Refusing to uninstall from protected path: {sanitize_path_display(ui_dir)}"
+        )
+
+    idx_p = ui_dir / INDEX_FILENAME
+    man_p = ui_dir / MANIFEST_FILENAME
+    if not ui_dir.exists():
+        return {
+            "removed": False,
+            "status": "not_installed",
+            "install_dir": sanitize_path_display(ui_dir),
+            "install_dir_abs": str(ui_dir),
+        }
+
+    removed_any = False
+    for p in (idx_p, man_p):
+        if p.is_file() or p.is_symlink():
+            p.unlink()
+            removed_any = True
+
+    for tmp in ui_dir.glob(".*.tmp.*"):
+        try:
+            if tmp.is_file():
+                tmp.unlink()
+        except OSError:
+            pass
+
+    try:
+        ui_dir.rmdir()
+        removed_any = True
+    except OSError:
+        # Directory not empty (e.g. user placed other files); leave intact safely.
+        pass
+
+    return {
+        "removed": removed_any,
+        "status": "uninstalled" if removed_any else "not_installed",
+        "install_dir": sanitize_path_display(ui_dir),
+        "install_dir_abs": str(ui_dir),
+    }
+
+
+def _load_tui_probe_module() -> Any:
+    global _TUI_MODULE_CACHE
+    if _TUI_MODULE_CACHE is not None:
+        return _TUI_MODULE_CACHE
+    with _TUI_LOAD_LOCK:
+        if _TUI_MODULE_CACHE is not None:
+            return _TUI_MODULE_CACHE
+        tui_path = Path(__file__).resolve().parent / "sandrune-tui"
+        if not tui_path.is_file():
+            return None
+        loader = importlib.machinery.SourceFileLoader("_sandrune_tui_probes", str(tui_path))
+        spec = importlib.util.spec_from_loader("_sandrune_tui_probes", loader)
+        if spec is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_sandrune_tui_probes"] = mod
+        loader.exec_module(mod)
+        _TUI_MODULE_CACHE = mod
+        return mod
+
+
+def _safe_alias_from_name(display_name: str) -> str:
+    stem = Path(display_name).stem.lower()
+    cleaned = _ALIAS_CLEAN_RE.sub("-", stem).strip(".-")
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "-")
+    if not cleaned or not cleaned[0].isalnum():
+        cleaned = "local-model"
+    return cleaned[:48]
+
+
+class LiveProbeProvider:
+    """Read-only live telemetry provider backed by real SandRunes host probes."""
+
+    def __init__(
+        self,
+        ui_meta: dict[str, Any],
+        models_dir: str | None = None,
+        cache_dir: Path | None = None,
+        evolve_dir: Path | None = None,
+    ) -> None:
+        self.ui_meta = dict(ui_meta)
+        self.models_dir = models_dir
+        self.cache_dir = cache_dir
+        self.evolve_dir = evolve_dir
+        self._cached_vk: Any = None
+        self._cached_vk_at: float = 0.0
+        self._vk_lock = threading.Lock()
+
+    def _get_vulkan(self, tui: Any) -> Any:
+        with self._vk_lock:
+            now = time.monotonic()
+            if self._cached_vk is None or (now - self._cached_vk_at) > 30.0:
+                self._cached_vk = tui.get_vulkan_info()
+                self._cached_vk_at = now
+            return self._cached_vk
+
+    def get_status(self) -> dict[str, Any]:
+        tui = _load_tui_probe_module()
+        if tui is None:
+            return {
+                "service": "sandrune-ui",
+                "timestamp": time.time(),
+                "platform": sys.platform,
+                "host_online": True,
+                "vulkan": {"device": "unknown", "driver": "unknown", "api": "unknown", "coopmat_status": "OFF"},
+                "memory": {"total_gib": 0.0, "available_gib": 0.0, "used_gib": 0.0, "safe_budget_gib": 8.0},
+                "thermal": {"ac_online": None, "system_w": None, "heatpipe_w": None, "fan_rpms": []},
+                "units": [],
+                "ui": {
+                    "version": self.ui_meta.get("version", UI_VERSION),
+                    "bundle_bytes": self.ui_meta.get("bundle_bytes", 0),
+                    "sha256": self.ui_meta.get("sha256", ""),
+                },
+            }
+        mem = tui.get_mem_info()
+        th = tui.get_thermal_info()
+        vk = self._get_vulkan(tui)
+        units = tui.get_systemd_units()
+        return {
+            "service": "sandrune-ui",
+            "timestamp": round(time.time(), 3),
+            "platform": sys.platform,
+            "host_online": True,
+            "vulkan": {
+                "device": sanitize_text(vk.device),
+                "driver": sanitize_text(vk.driver),
+                "api": sanitize_text(vk.api),
+                "subgroup_size": int(vk.subgroup_size),
+                "coopmat_live": bool(vk.coopmat_live),
+                "coopmat_status": sanitize_text(vk.coopmat_status),
+                "push_descriptor": bool(vk.push_descriptor),
+                "peak_bw_gbs": vk.peak_bw_gbs,
+                "error": sanitize_text(vk.error) if vk.error else None,
+            },
+            "memory": {
+                "total_gib": round(mem.total_gib, 3),
+                "available_gib": round(mem.available_gib, 3),
+                "used_gib": round(mem.used_gib, 3),
+                "safe_budget_gib": round(mem.safe_budget_gib, 3),
+                "swap_total_gib": round(mem.swap_total_gib, 3),
+                "swap_used_gib": round(mem.swap_used_gib, 3),
+            },
+            "thermal": {
+                "ac_online": th.ac_online,
+                "system_w": round(th.system_w, 2) if th.system_w is not None else None,
+                "heatpipe_w": round(th.heatpipe_w, 2) if th.heatpipe_w is not None else None,
+                "fan_rpms": [int(r) for r in th.fan_rpms],
+            },
+            "units": [
+                {
+                    "name": sanitize_text(u.name),
+                    "load": sanitize_text(u.load),
+                    "active": sanitize_text(u.active),
+                    "sub": sanitize_text(u.sub),
+                    "description": sanitize_text(u.description),
+                }
+                for u in units
+            ],
+            "ui": {
+                "version": sanitize_text(self.ui_meta.get("version", UI_VERSION)),
+                "bundle_bytes": int(self.ui_meta.get("bundle_bytes", 0)),
+                "sha256": sanitize_text(self.ui_meta.get("sha256", "")),
+            },
+        }
+
+    def get_models(self) -> dict[str, Any]:
+        tui = _load_tui_probe_module()
+        if tui is None:
+            return {"memory": {"total_gib": 0.0, "available_gib": 0.0, "safe_budget_gib": 8.0}, "model_dirs": [], "models": []}
+        mem = tui.get_mem_info()
+        dirs = tui.resolve_model_dirs(self.models_dir)
+        entries = tui.scan_models(dirs, mem)
+        models_out = []
+        for m in entries:
+            disp_path = sanitize_path_display(m.path)
+            alias = _safe_alias_from_name(m.display_name)
+            models_out.append({
+                "display_name": sanitize_text(m.display_name),
+                "path_display": disp_path,
+                "size_bytes": int(m.size_bytes),
+                "size_gib": round(m.size_gib, 3),
+                "tag": sanitize_text(m.tag),
+                "shards_note": sanitize_text(m.shards_note),
+                "advise_cmd": f"sandrune advise {shlex.quote(disp_path)}",
+                "serve_cmd": f"sandrune serve {shlex.quote(disp_path)} --alias {alias} --port 8080 --foreground",
+            })
+        return {
+            "memory": {
+                "total_gib": round(mem.total_gib, 3),
+                "available_gib": round(mem.available_gib, 3),
+                "safe_budget_gib": round(mem.safe_budget_gib, 3),
+            },
+            "model_dirs": [sanitize_path_display(d) for d in dirs],
+            "models": models_out,
+        }
+
+    def get_evolve(self) -> dict[str, Any]:
+        tui = _load_tui_probe_module()
+        if tui is None:
+            return {
+                "has_runs": False,
+                "receipt_count": 0,
+                "floor_pct": 99.0,
+                "goal_pct": 99.9,
+                "climb_history": [],
+                "entries": [],
+            }
+        ev = tui.collect_evolve_summary(cache_dir=self.cache_dir, evolve_dir=self.evolve_dir)
+        return {
+            "has_runs": bool(ev.has_runs),
+            "receipt_count": int(ev.receipt_count),
+            "latest_source": sanitize_text(ev.latest_source),
+            "device": sanitize_text(ev.device),
+            "total_candidates": int(ev.total_candidates),
+            "eligible_candidates": int(ev.eligible_candidates),
+            "failing_candidates": int(ev.failing_candidates),
+            "replay_coverage": ev.replay_coverage,
+            "held_out_coverage": ev.held_out_coverage,
+            "tests_passed": int(ev.tests_passed),
+            "tests_failed": int(ev.tests_failed),
+            "best_speedup_pct": round(ev.best_speedup_pct, 3) if ev.best_speedup_pct is not None else None,
+            "best_regime": sanitize_text(ev.best_regime),
+            "best_roof_pct": round(ev.best_roof_pct, 3) if ev.best_roof_pct is not None else None,
+            "floor_pct": float(tui.FLOOR_PCT),
+            "goal_pct": float(tui.GOAL_PCT),
+            "climb_history": [round(float(x), 3) for x in ev.climb_history],
+            "entries": [
+                {
+                    "source": sanitize_text(e.source),
+                    "regime": sanitize_text(e.regime),
+                    "speedup_pct": round(e.speedup_pct, 3) if e.speedup_pct is not None else None,
+                    "roof_pct": round(e.roof_pct, 3) if e.roof_pct is not None else None,
+                    "passed": int(e.passed),
+                    "failed": int(e.failed),
+                    "note": sanitize_text(e.note),
+                }
+                for e in ev.entries
+            ],
+        }
+
+    def get_fleet(self) -> dict[str, Any]:
+        tui = _load_tui_probe_module()
+        machines: list[dict[str, Any]] = []
+        if tui is not None:
+            vk = self._get_vulkan(tui)
+            ev = tui.collect_evolve_summary(cache_dir=self.cache_dir, evolve_dir=self.evolve_dir)
+            local_dev = sanitize_text(vk.device if vk.device and vk.device != "unknown" else "Local Host")
+            local_bw = vk.peak_bw_gbs
+            local_pct = ev.best_roof_pct
+            machines.append({
+                "id": "local",
+                "name": f"Local ({local_dev})",
+                "short": local_dev[:16],
+                "device": local_dev,
+                "is_local": True,
+                "roof": local_bw,
+                "records": [
+                    {
+                        "kernel": "live",
+                        "bw_gbs": local_bw,
+                        "roof_pct": round(local_pct, 2) if local_pct is not None else None,
+                        "slc": False,
+                    }
+                ],
+                "title": f"Local host: {local_dev}.",
+                "text": (
+                    f"Reference DRAM bandwidth is {local_bw:.1f} GB/s. "
+                    + (f"Latest evolution receipt reports {local_pct:.1f}% of roof." if local_pct is not None else "Run a local memory-roof probe to measure roof percentage.")
+                    if local_bw is not None
+                    else "Live local telemetry active. Run 'sandrune doctor' or 'sandrune bench' to measure local memory bandwidth."
+                ),
+                "summary": f"Local · {local_dev}" + (f" · DRAM ref {local_bw:.1f} GB/s" if local_bw else ""),
+            })
+            for ref in tui.REFERENCE_FLEET:
+                recs = [
+                    {
+                        "kernel": sanitize_text(ref["kernel"]),
+                        "bw_gbs": ref["bw_gbs"],
+                        "roof_pct": ref["roof_pct"],
+                        "slc": bool(ref["slc"]),
+                    }
+                ]
+                if ref["name"] == "Steam Deck":
+                    recs.append({"kernel": "CPU q8_0", "bw_gbs": None, "roof_pct": 99.4, "slc": False})
+                elif ref["name"] == "Apple M4 Air":
+                    recs.append({"kernel": "q3_K", "bw_gbs": 107.8, "roof_pct": None, "slc": True})
+                    recs.append({"kernel": "CPU", "bw_gbs": 92.6, "roof_pct": None, "slc": False})
+                machines.append({
+                    "id": _safe_alias_from_name(str(ref["name"])),
+                    "name": sanitize_text(ref["name"]),
+                    "short": sanitize_text(ref["short"]),
+                    "device": sanitize_text(ref["device"]),
+                    "is_local": False,
+                    "roof": ref["roof_gbs"],
+                    "records": recs,
+                    "title": sanitize_text(f"{ref['name']} ({ref['device']})."),
+                    "text": sanitize_text(ref["note"]),
+                    "summary": sanitize_text(f"{ref['device']} · {ref['note']}"),
+                })
+        return {
+            "machines": machines,
+            "slc_note": "*SLC marks effective rates assisted by the system-level cache.",
+        }
+
+
+class _SandruneUIHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        index_html: bytes,
+        provider: LiveProbeProvider,
+    ) -> None:
+        self.address_family = socket.AF_INET6 if ":" in str(server_address[0]) else socket.AF_INET
+        self.index_html = index_html
+        self.provider = provider
+        super().__init__(server_address, _SandruneUIRequestHandler)
+
+
+class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    def _send_bytes(
+        self,
+        status_code: int,
+        content_type: str,
+        body: bytes,
+        head_only: bool = False,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(status_code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", UI_CSP_HEADER)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def _send_json(
+        self,
+        status_code: int,
+        obj: Any,
+        head_only: bool = False,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        body = json.dumps(obj, sort_keys=True, ensure_ascii=True, allow_nan=False).encode("utf-8")
+        self._send_bytes(
+            status_code,
+            "application/json; charset=utf-8",
+            body,
+            head_only=head_only,
+            extra_headers=extra_headers,
+        )
+
+    def _handle_read(self, head_only: bool = False) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        route = parsed.path
+        srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
+        try:
+            if route in ("/", "/index.html"):
+                self._send_bytes(200, "text/html; charset=utf-8", srv.index_html, head_only=head_only)
+            elif route == "/api/health":
+                self._send_json(200, {"ok": True, "service": "sandrune-ui", "version": UI_VERSION}, head_only=head_only)
+            elif route == "/api/status":
+                self._send_json(200, srv.provider.get_status(), head_only=head_only)
+            elif route == "/api/models":
+                self._send_json(200, srv.provider.get_models(), head_only=head_only)
+            elif route == "/api/fleet":
+                self._send_json(200, srv.provider.get_fleet(), head_only=head_only)
+            elif route == "/api/evolve":
+                self._send_json(200, srv.provider.get_evolve(), head_only=head_only)
+            else:
+                self._send_json(404, {"error": "not_found", "path": sanitize_text(route)}, head_only=head_only)
+        except Exception as exc:
+            print(
+                f"sandrune-ui: 500 {sanitize_text(route)}: {sanitize_text(exc)!r}",
+                file=sys.stderr,
+            )
+            try:
+                self._send_json(
+                    500,
+                    {"error": "internal_error", "detail": type(exc).__name__},
+                    head_only=head_only,
+                )
+            except OSError:
+                pass
+
+    def send_error(
+        self,
+        code: int,
+        message: str | None = None,
+        explain: str | None = None,
+    ) -> None:
+        del explain
+        extra: dict[str, str] | None = {"Allow": "GET, HEAD"} if code in (405, 501) else None
+        head_only = getattr(self, "command", "") == "HEAD"
+        self.close_connection = True
+        try:
+            self._send_json(
+                int(code),
+                {
+                    "error": "http_error",
+                    "code": int(code),
+                    "detail": sanitize_text(message or "Request error"),
+                },
+                head_only=head_only,
+                extra_headers=extra,
+            )
+        except OSError:
+            pass
+
+    def do_GET(self) -> None:
+        self._handle_read(head_only=False)
+
+    def do_HEAD(self) -> None:
+        self._handle_read(head_only=True)
+
+    def _reject_write(self) -> None:
+        self._send_json(
+            405,
+            {"error": "method_not_allowed", "detail": "SandRunes UI API is strictly read-only"},
+            extra_headers={"Allow": "GET, HEAD"},
+        )
+
+    def do_POST(self) -> None:
+        self._reject_write()
+
+    def do_PUT(self) -> None:
+        self._reject_write()
+
+    def do_DELETE(self) -> None:
+        self._reject_write()
+
+    def do_PATCH(self) -> None:
+        self._reject_write()
+
+    def do_OPTIONS(self) -> None:
+        self._reject_write()
+
+    def do_TRACE(self) -> None:
+        self._reject_write()
+
+
+def create_ui_server(
+    host: str = "127.0.0.1",
+    port: int = 8090,
+    prefix: str | None = None,
+    models_dir: str | None = None,
+    allow_ephemeral_port: bool = False,
+    cache_dir: Path | None = None,
+    evolve_dir: Path | None = None,
+) -> tuple[_SandruneUIHTTPServer, dict[str, Any]]:
+    """Fail-closed constructor: requires verified opt-in UI installation before binding."""
+    clean_host = validate_host(host)
+    clean_port = validate_port(port, allow_ephemeral=allow_ephemeral_port)
+
+    st = ui_status(prefix=prefix)
+    if not st.get("installed"):
+        raise RuntimeError(
+            "SandRunes opt-in web GUI is not installed "
+            f"(checked {st['install_dir']}). Run 'sandrune ui install' first."
+        )
+    if not st.get("verified"):
+        raise RuntimeError(
+            f"SandRunes web GUI integrity check failed: {st.get('error', 'corrupt installation')}. "
+            "Run 'sandrune ui install' to reinstall cleanly."
+        )
+
+    idx_path = Path(st["install_dir_abs"]) / INDEX_FILENAME
+    html_bytes = _read_regular_file_nofollow(idx_path)
+    expected_sha = str(st.get("expected_sha256") or st.get("sha256") or "")
+    if not (0 < len(html_bytes) < UI_MAX_BUNDLE_BYTES) or sha256_bytes(html_bytes) != expected_sha:
+        raise RuntimeError(
+            "SandRunes web GUI bundle changed during load (SHA-256 mismatch). "
+            "Run 'sandrune ui install' to reinstall cleanly."
+        )
+    provider = LiveProbeProvider(
+        ui_meta=st,
+        models_dir=models_dir,
+        cache_dir=cache_dir,
+        evolve_dir=evolve_dir,
+    )
+    httpd = _SandruneUIHTTPServer((clean_host, clean_port), html_bytes, provider)
+    return httpd, st
+
+
+def serve_ui(
+    host: str = "127.0.0.1",
+    port: int = 8090,
+    prefix: str | None = None,
+    open_browser: bool = False,
+    models_dir: str | None = None,
+) -> int:
+    httpd, st = create_ui_server(host=host, port=port, prefix=prefix, models_dir=models_dir)
+    bound_host, bound_port = httpd.server_address[:2]
+    host_disp = f"[{bound_host}]" if ":" in str(bound_host) else str(bound_host)
+    url = f"http://{host_disp}:{bound_port}/"
+    print(f"SandRunes opt-in Web GUI v{st.get('version', UI_VERSION)} ({st.get('bundle_bytes', 0)} bytes)")
+    print(f"Serving read-only UI at {url}  (Ctrl+C to stop)")
+    try:
+        if open_browser:
+            try:
+                opened = webbrowser.open(url, new=2)
+                if not opened:
+                    print(
+                        f"sandrune-ui: could not launch browser automatically; open {url}",
+                        file=sys.stderr,
+                    )
+            except Exception as exc:
+                print(
+                    f"sandrune-ui: browser launch skipped ({sanitize_text(exc)}); open {url}",
+                    file=sys.stderr,
+                )
+        httpd.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        print("\nStopped SandRunes Web GUI.")
+    finally:
+        httpd.server_close()
+    return 0

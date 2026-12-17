@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
 """
-sandrune-tui — Zero-bloat, terminal-first Omarchy TUI for SandRunes (Apple Silicon Linux; aliases: sandrune-tui, sandrunes-tui).
+sandrune-tui -- Flagship zero-dependency terminal UI for SandRunes.
 
-Pure Python 3 standard library (curses) — zero external dependencies.
-Inherits the active terminal ANSI 16-color palette (~/.config/omarchy/current/theme/).
+Pure Python 3 standard library (curses) -- zero third-party dependencies.
+Silica Reticle visual aesthetic with HiDPI 2x4 Unicode Braille standing-wave
+instrumentation and four focused views:
+  1 Overview   Hardware, 2x4 Braille Chladni wave, memory/thermal & services
+  2 Models     Memory budget meter & local GGUF/kloop/keng inventory
+  3 Fleet      Local & reference memory bandwidth comparison (*SLC vs DRAM)
+  4 Evolve     Magnified 98-100% climb wave & live evolution receipt telemetry
 
 Keybindings:
-  j / k / ↑ / ↓  Move model selection
+  1 / 2 / 3 / 4  Switch view (Overview, Models, Fleet, Evolve)
+  w              Cycle Chladni standing-wave mode (2,3) (3,5) (4,5) (3,7)
+  p              Pause / resume standing-wave animation
+  j / k / Up/Dn  Move selection (or adjust Evolve candidate)
   a              Show `sandrune advise` popup for selected model
   d              Show `sandrune doctor` popup
-  r              Refresh hardware, Vulkan, services, and models
-  q              Quit
+  r              Refresh hardware, Vulkan, services, models, and receipts
+  ?              Toggle help overlay
+  q / Esc        Close overlay or quit
 
 Supports `--once` for non-interactive headless / CI snapshots without a TTY.
 """
@@ -20,6 +29,8 @@ from __future__ import annotations
 import argparse
 import ctypes
 import glob
+import json
+import math
 import os
 import re
 import shutil
@@ -37,6 +48,31 @@ except ImportError:
     HAS_CURSES = False
 
 SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+
+BRAILLE_WAVE_MODES: tuple[tuple[int, int], ...] = (
+    (2, 3),
+    (3, 5),
+    (4, 5),
+    (3, 7),
+)
+VALID_VIEWS: tuple[str, ...] = ("overview", "models", "fleet", "evolve")
+VIEW_TITLES: dict[str, str] = {
+    "overview": "Overview",
+    "models": "Models",
+    "fleet": "Fleet",
+    "evolve": "Evolve",
+}
+
+FLOOR_PCT = 99.0
+GOAL_PCT = 99.9
+
+# 2x4 Unicode Braille cell bit weights: [subrow 0..3][subcol 0..1]
+_BRAILLE_BITS: tuple[tuple[int, int], ...] = (
+    (0x01, 0x08),
+    (0x02, 0x10),
+    (0x04, 0x20),
+    (0x40, 0x80),
+)
 
 APPLE_SUSTAINED_BW_GBS = {
     "M4 Max": 464.0,
@@ -59,15 +95,86 @@ APPLE_SUSTAINED_BW_GBS = {
     "Orin": 102.0,
 }
 
-# ANSI color pair IDs (mapped onto terminal's 16-color Omarchy theme palette)
+# Verified reference fleet records (plain engineering measurements, honest DRAM/*SLC tags)
+REFERENCE_FLEET: tuple[dict[str, object], ...] = (
+    {
+        "name": "Steam Deck",
+        "short": "Steam Deck",
+        "device": "RDNA2",
+        "kernel": "f16",
+        "bw_gbs": 84.6,
+        "roof_pct": 99.7,
+        "roof_gbs": 84.9,
+        "slc": False,
+        "note": "Floor +0.7 pt on f16; CPU q8_0 at 99.4%",
+    },
+    {
+        "name": "Apple M4 Air",
+        "short": "M4 Air",
+        "device": "Apple M4",
+        "kernel": "q4_0",
+        "bw_gbs": 110.3,
+        "roof_pct": None,
+        "roof_gbs": 106.5,
+        "slc": True,
+        "note": "DRAM ref 106.5 GB/s; q3_K 107.8 GB/s *SLC; CPU 92.6 GB/s",
+    },
+    {
+        "name": "Omarchy M1 Pro",
+        "short": "M1 Pro",
+        "device": "Apple M1 Pro",
+        "kernel": "f16",
+        "bw_gbs": 165.4,
+        "roof_pct": None,
+        "roof_gbs": 162.2,
+        "slc": False,
+        "note": "DRAM ref 162.2 GB/s; +18.5% gain; effective throughput",
+    },
+    {
+        "name": "Mac Mini M1",
+        "short": "Mac Mini M1",
+        "device": "Apple M1",
+        "kernel": "f16",
+        "bw_gbs": 62.4,
+        "roof_pct": None,
+        "roof_gbs": None,
+        "slc": False,
+        "note": "Measured bandwidth; DRAM roof pending",
+    },
+    {
+        "name": "Dell XPS 17",
+        "short": "XPS 17",
+        "device": "RTX 2060",
+        "kernel": "q6_K",
+        "bw_gbs": 249.7,
+        "roof_pct": None,
+        "roof_gbs": None,
+        "slc": False,
+        "note": "6 of 8 quants at roof",
+    },
+    {
+        "name": "Jetson Orin Nano",
+        "short": "Orin Nano",
+        "device": "Jetson",
+        "kernel": "f16",
+        "bw_gbs": 92.9,
+        "roof_pct": None,
+        "roof_gbs": None,
+        "slc": False,
+        "note": "Measured bandwidth; matching DRAM roof pending",
+    },
+)
+
+# Color pair IDs (Silica Reticle oxidized copper & warm slate palette, 256-color with 16-color fallback)
 C_DEFAULT = 0
-C_ACCENT = 1    # Cyan  — borders, headers, brand glyph
-C_OK = 2        # Green — FITS_CLEAN, active service, 0x6f active
-C_WARN = 3      # Yellow — TIGHT_CGROUP, 0x6f ready, battery
-C_ERR = 4       # Red   — OOM_RISK, low UMA, failed service
-C_META = 5      # Magenta — ADDON, adapters
-C_DIM = 6       # Blue/White — secondary labels
-C_SELECT = 7    # Inverted highlight for selected model row
+C_ACCENT = 1        # Oxidized copper -- primary accent, active tabs, wave core
+C_OK = 2            # Green -- FITS_CLEAN, active service, 0x6f active
+C_WARN = 3          # Warm amber/yellow -- TIGHT_CGROUP, READY, floor/goal ticks
+C_ERR = 4           # Red -- OOM_RISK, low memory, failed unit
+C_META = 5          # Magenta -- ADDON, adapters
+C_DIM = 6           # Muted slate/gray -- hairlines, labels, empty reticle
+C_SELECT = 7        # Inverted copper selection bar
+C_WAVE_BRIGHT = 8   # Bright silica/copper harmonic ribbon
 
 
 @dataclass
@@ -135,6 +242,52 @@ class ModelEntry:
 
 
 @dataclass
+class FleetRecord:
+    name: str
+    short: str
+    device: str
+    kernel: str
+    bw_gbs: float | None = None
+    roof_pct: float | None = None
+    roof_gbs: float | None = None
+    slc: bool = False
+    note: str = ""
+    is_local: bool = False
+
+
+@dataclass
+class EvolveEntry:
+    source: str
+    regime: str
+    speedup_pct: float | None = None
+    roof_pct: float | None = None
+    passed: int = 0
+    failed: int = 0
+    note: str = ""
+
+
+@dataclass
+class EvolveSummary:
+    has_runs: bool = False
+    receipt_count: int = 0
+    latest_source: str = ""
+    device: str = ""
+    total_candidates: int = 0
+    eligible_candidates: int = 0
+    failing_candidates: int = 0
+    replay_coverage: float | None = None
+    held_out_coverage: float | None = None
+    tests_passed: int = 0
+    tests_failed: int = 0
+    best_speedup_pct: float | None = None
+    best_regime: str = ""
+    best_roof_pct: float | None = None
+    climb_history: list[float] = field(default_factory=list)
+    entries: list[EvolveEntry] = field(default_factory=list)
+    scanned_dirs: list[str] = field(default_factory=list)
+
+
+@dataclass
 class Snapshot:
     timestamp: float
     mem: MemInfo
@@ -144,12 +297,19 @@ class Snapshot:
     models: list[ModelEntry]
     model_dirs: list[Path]
     sandrune_cli: Path | None
+    evolve: EvolveSummary = field(default_factory=EvolveSummary)
+    fleet: list[FleetRecord] = field(default_factory=list)
 
 
 def _exe_name(binary: str) -> str:
     if sys.platform == "win32" and not binary.lower().endswith(".exe"):
         return f"{binary}.exe"
     return binary
+
+
+def _sanitize_text(text: str) -> str:
+    """Strip disallowed ASCII control characters from externally read strings."""
+    return "".join(ch if (ord(ch) >= 32 and ord(ch) != 127) else " " for ch in str(text))
 
 
 def read_text(path: str | Path) -> str:
@@ -435,7 +595,7 @@ def get_vulkan_info() -> VulkanInfo:
                 ):
                     m = re.search(pat, txt)
                     if m:
-                        setattr(vk, attr, m.group(1).strip())
+                        setattr(vk, attr, _sanitize_text(m.group(1).strip()))
                 m_api = re.search(r"apiVersion\s*=\s*(?:\d+\s*\()?([0-9]+\.[0-9]+\.[0-9]+)", txt)
                 if m_api:
                     vk.api = m_api.group(1).strip()
@@ -446,13 +606,12 @@ def get_vulkan_info() -> VulkanInfo:
                 vk.coopmat_live = "VK_KHR_cooperative_matrix" in txt
             else:
                 tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:]
-                vk.error = f"vulkaninfo exit {proc.returncode}" + (f": {tail[0]}" if tail else "")
+                vk.error = f"vulkaninfo exit {proc.returncode}" + (f": {_sanitize_text(tail[0])}" if tail else "")
         except (subprocess.SubprocessError, OSError) as exc:
             vk.error = f"vulkaninfo error: {exc}"
     else:
         vk.error = "vulkaninfo not found in PATH"
 
-    # Fallback to llama-bench --list-devices when vulkaninfo is unavailable (e.g. hybrid Linux/macOS/Windows)
     if vk.device == "unknown":
         cli_path = find_sandrune_cli()
         env_bin = os.environ.get("SANDRUNE_BIN_DIR", "").strip()
@@ -499,7 +658,7 @@ def get_vulkan_info() -> VulkanInfo:
                                 return (1, -int(mb))
                             return (2, -int(mb))
                         best_id, best_name, _ = min(devs, key=_drank)
-                        vk.device = best_name.strip()
+                        vk.device = _sanitize_text(best_name.strip())
                         vk.driver = best_id
                         vk.coopmat_live = "KHR_coopmat" in comb or "NV_coopmat" in comb
                         vk.error = None
@@ -547,15 +706,15 @@ def get_systemd_units() -> list[ServiceUnit]:
         if len(parts) < 4:
             continue
         unit_name, load, active, sub = parts[0], parts[1], parts[2], parts[3]
-        desc = parts[4].strip() if len(parts) > 4 else ""
+        desc = _sanitize_text(parts[4].strip()) if len(parts) > 4 else ""
         lower = unit_name.lower()
         if not any(k in lower for k in ("sandrune-", "llama", "minicpm", "embeddinggemma", "qwen", "ollama")):
             continue
         units.append(ServiceUnit(
-            name=unit_name.removesuffix(".service"),
-            load=load,
-            active=active,
-            sub=sub,
+            name=_sanitize_text(unit_name.removesuffix(".service")),
+            load=_sanitize_text(load),
+            active=_sanitize_text(active),
+            sub=_sanitize_text(sub),
             description=desc,
         ))
 
@@ -672,12 +831,241 @@ def scan_models(model_dirs: list[Path], mem: MemInfo) -> list[ModelEntry]:
             tag = "OOM_RISK"
         entries.append(ModelEntry(
             path=path,
-            display_name=disp,
+            display_name=_sanitize_text(disp),
             size_bytes=sz,
             tag=tag,
             shards_note=note,
         ))
     return entries
+
+
+def _safe_float(val: object) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        fv = float(val)
+        return fv if math.isfinite(fv) else None
+    return None
+
+
+def _safe_int(val: object) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    return None
+
+
+def collect_evolve_summary(
+    cache_dir: Path | None = None,
+    evolve_dir: Path | None = None,
+) -> EvolveSummary:
+    """Read live SandRunes-Evolve receipts from cache and repo evolve directories."""
+    summary = EvolveSummary()
+    script_dir = Path(__file__).resolve().parent
+
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    default_cache = (Path(xdg_cache).expanduser() if xdg_cache else (Path.home() / ".cache")) / "sandrune"
+    cdir = cache_dir if cache_dir is not None else default_cache
+    edir = evolve_dir if evolve_dir is not None else (script_dir / "evolve")
+
+    json_candidates: list[Path] = []
+    scanned: list[str] = []
+    for base in (cdir, cdir / "evolve", edir / "receipts", edir):
+        try:
+            if base.is_dir():
+                scanned.append(compact_path(base))
+                for p in sorted(base.glob("*.json")):
+                    if p.is_file():
+                        json_candidates.append(p)
+        except OSError:
+            continue
+
+    top_receipt = script_dir / "sandrune_evolve_receipt.json"
+    if evolve_dir is None and top_receipt.is_file():
+        json_candidates.append(top_receipt)
+
+    summary.scanned_dirs = list(dict.fromkeys(scanned))
+
+    seen_real: set[Path] = set()
+    parsed_files: list[tuple[float, Path, dict]] = []
+    for p in json_candidates:
+        try:
+            rp = p.resolve(strict=True)
+            if rp in seen_real:
+                continue
+            seen_real.add(rp)
+            st = rp.stat()
+            if st.st_size <= 0 or st.st_size > 4 * 1024 * 1024:
+                continue
+            data = json.loads(rp.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                continue
+            # Filter to recognizable evolve/roof/kill-gate receipt shapes
+            if not any(
+                k in data
+                for k in (
+                    "corpus_summary",
+                    "coverage_comparison",
+                    "test_backend_ops_perf_abba",
+                    "test_backend_ops_correctness",
+                    "roof_pct",
+                    "memory_roof_pct",
+                    "climb_history",
+                    "generations",
+                    "best_roof_pct",
+                    "candidates",
+                )
+            ):
+                continue
+            parsed_files.append((st.st_mtime, rp, data))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+
+    if not parsed_files:
+        return summary
+
+    parsed_files.sort(key=lambda item: item[0], reverse=True)
+    summary.has_runs = True
+    summary.receipt_count = len(parsed_files)
+    summary.latest_source = _sanitize_text(parsed_files[0][1].name)
+
+    climb_points: list[float] = []
+    entries: list[EvolveEntry] = []
+
+    for _, rpath, data in parsed_files:
+        src_name = _sanitize_text(rpath.name)
+
+        dev_val = data.get("device") or data.get("device_profile") or data.get("gpu")
+        if isinstance(dev_val, str) and dev_val.strip() and not summary.device:
+            summary.device = _sanitize_text(dev_val.strip())
+
+        cs = data.get("corpus_summary")
+        if isinstance(cs, dict):
+            summary.total_candidates = max(summary.total_candidates, _safe_int(cs.get("total_candidates")) or 0)
+            summary.eligible_candidates = max(summary.eligible_candidates, _safe_int(cs.get("eligible_total")) or 0)
+            summary.failing_candidates = max(summary.failing_candidates, _safe_int(cs.get("failing_total")) or 0)
+
+        cc = data.get("coverage_comparison")
+        if isinstance(cc, dict):
+            rep = cc.get("replay")
+            ho = cc.get("held_out")
+            if isinstance(rep, dict):
+                v = _safe_float(rep.get("island_db_coverage"))
+                if v is not None:
+                    summary.replay_coverage = v
+            if isinstance(ho, dict):
+                v = _safe_float(ho.get("island_db_coverage"))
+                if v is not None:
+                    summary.held_out_coverage = v
+
+        corr = data.get("test_backend_ops_correctness")
+        if isinstance(corr, dict):
+            summary.tests_passed += _safe_int(corr.get("total_passed")) or 0
+            summary.tests_failed += _safe_int(corr.get("total_failed")) or 0
+
+        abba_list = data.get("test_backend_ops_perf_abba")
+        if isinstance(abba_list, list):
+            for item in abba_list:
+                if not isinstance(item, dict):
+                    continue
+                regime = _sanitize_text(str(item.get("regime") or item.get("shape") or item.get("slot") or "kernel"))
+                sp = _safe_float(item.get("e2e_abba_speedup_pct"))
+                if sp is None:
+                    sp = _safe_float(item.get("archive_winner_vk_runner_abba_speedup_pct"))
+                rpct = _safe_float(item.get("roof_pct"))
+                if sp is not None and (summary.best_speedup_pct is None or sp > summary.best_speedup_pct):
+                    summary.best_speedup_pct = sp
+                    summary.best_regime = regime
+                if rpct is not None:
+                    climb_points.append(rpct)
+                    if summary.best_roof_pct is None or rpct > summary.best_roof_pct:
+                        summary.best_roof_pct = rpct
+                entries.append(EvolveEntry(
+                    source=src_name,
+                    regime=regime,
+                    speedup_pct=sp,
+                    roof_pct=rpct,
+                    passed=_safe_int(corr.get("total_passed")) or 0 if isinstance(corr, dict) else 0,
+                    failed=_safe_int(corr.get("total_failed")) or 0 if isinstance(corr, dict) else 0,
+                    note=_sanitize_text(str(item.get("shape") or "")),
+                ))
+
+        for rk in ("roof_pct", "memory_roof_pct", "best_roof_pct"):
+            rv = _safe_float(data.get(rk))
+            if rv is not None and 0.0 <= rv <= 120.0:
+                climb_points.append(rv)
+                if summary.best_roof_pct is None or rv > summary.best_roof_pct:
+                    summary.best_roof_pct = rv
+
+        hist = data.get("climb_history")
+        if isinstance(hist, list):
+            for hval in hist:
+                hv = _safe_float(hval)
+                if hv is not None and 0.0 <= hv <= 120.0:
+                    climb_points.append(hv)
+                    if summary.best_roof_pct is None or hv > summary.best_roof_pct:
+                        summary.best_roof_pct = hv
+
+        gens = data.get("generations")
+        if isinstance(gens, list):
+            for g in gens:
+                if isinstance(g, dict):
+                    gv = _safe_float(g.get("best_roof_pct") or g.get("roof_pct"))
+                    if gv is not None and 0.0 <= gv <= 120.0:
+                        climb_points.append(gv)
+                        if summary.best_roof_pct is None or gv > summary.best_roof_pct:
+                            summary.best_roof_pct = gv
+
+        if not abba_list and (isinstance(cs, dict) or summary.best_roof_pct is not None):
+            entries.append(EvolveEntry(
+                source=src_name,
+                regime=_sanitize_text(str(data.get("regime") or data.get("device") or "archive")),
+                speedup_pct=_safe_float(data.get("best_speedup_pct")),
+                roof_pct=_safe_float(data.get("best_roof_pct") or data.get("roof_pct")),
+                note=f"candidates={summary.total_candidates}" if summary.total_candidates else "",
+            ))
+
+    summary.climb_history = climb_points[-32:]
+    summary.entries = entries[:16]
+    return summary
+
+
+def build_fleet_records(vk: VulkanInfo, evolve: EvolveSummary) -> list[FleetRecord]:
+    records: list[FleetRecord] = []
+    local_dev = vk.device if vk.device and vk.device != "unknown" else "Local Host"
+    local_short = "Local Host" if local_dev == "Local Host" else f"Local:{local_dev[:10].strip()}"
+    local_note = (
+        f"DRAM ref {vk.peak_bw_gbs:.1f} GB/s"
+        if vk.peak_bw_gbs
+        else ("Local device; DRAM roof pending" if not vk.error else vk.error[:48])
+    )
+    records.append(FleetRecord(
+        name=f"Local ({local_dev})",
+        short=local_short,
+        device=local_dev,
+        kernel="live",
+        bw_gbs=vk.peak_bw_gbs,
+        roof_pct=evolve.best_roof_pct,
+        roof_gbs=vk.peak_bw_gbs,
+        slc=False,
+        note=local_note,
+        is_local=True,
+    ))
+    for item in REFERENCE_FLEET:
+        records.append(FleetRecord(
+            name=str(item["name"]),
+            short=str(item["short"]),
+            device=str(item["device"]),
+            kernel=str(item["kernel"]),
+            bw_gbs=_safe_float(item.get("bw_gbs")),
+            roof_pct=_safe_float(item.get("roof_pct")),
+            roof_gbs=_safe_float(item.get("roof_gbs")),
+            slc=bool(item.get("slc", False)),
+            note=str(item.get("note", "")),
+            is_local=False,
+        ))
+    return records
 
 
 def collect_snapshot(
@@ -690,6 +1078,8 @@ def collect_snapshot(
     units = get_systemd_units()
     dirs = resolve_model_dirs(models_dir)
     models = scan_models(dirs, mem)
+    evolve = collect_evolve_summary()
+    fleet = build_fleet_records(vk, evolve)
     return Snapshot(
         timestamp=time.time(),
         mem=mem,
@@ -699,6 +1089,8 @@ def collect_snapshot(
         models=models,
         model_dirs=dirs,
         sandrune_cli=find_sandrune_cli(),
+        evolve=evolve,
+        fleet=fleet,
     )
 
 
@@ -732,11 +1124,184 @@ def run_sandrune_subcmd(cli: Path | None, subcmd: list[str], timeout_s: int = 15
         return f"Failed to execute {cli}: {exc}"
 
 
+# -----------------------------------------------------------------------------
+# HiDPI 2x4 Unicode Braille Standing-Wave & Vernier Instruments (v4.1)
+# -----------------------------------------------------------------------------
+
+def braille_bar(pct: float, width: int) -> str:
+    """Render a 2x4 Unicode Braille horizontal meter (full=0x28FF, half=0x2847, empty=0x2800)."""
+    w = max(2, width)
+    clamped = max(0.0, min(100.0, pct))
+    dots = int(round(w * 2.0 * clamped / 100.0))
+    chars: list[str] = []
+    for i in range(w):
+        if dots >= 2 * i + 2:
+            bits = 0xFF
+        elif dots == 2 * i + 1:
+            bits = 0x47  # 71: left 4-dot column full
+        else:
+            bits = 0x00
+        chars.append(chr(0x2800 + bits))
+    return "".join(chars)
+
+
 def progress_bar(ratio: float, width: int) -> str:
     w = max(4, width)
     clamped = max(0.0, min(1.0, ratio))
     filled = int(round(clamped * w))
     return "█" * filled + "░" * (w - filled)
+
+
+def _braille_wave_grid(
+    cols: int,
+    rows: int,
+    mode_idx: int = 1,
+    phase: float = 0.65,
+    pct: float | None = None,
+    kind: str = "compute",
+    history: list[float] | None = None,
+    candidate: float | None = None,
+) -> tuple[list[str], list[list[int]]]:
+    """Compute exact 2x4 Unicode Braille dot-matrix lines and per-cell intensity class.
+
+    Intensity class per cell:
+      0 = empty / faint reticle
+      1 = Chladni nodal line / floor reference / dither fill
+      2 = primary harmonic ribbon / climb curve / goal line
+    """
+    c_count = max(4, int(cols))
+    r_count = max(1, int(rows))
+    sx = c_count * 2
+    sy = r_count * 4
+
+    masks = [[0] * c_count for _ in range(r_count)]
+    classes = [[0] * c_count for _ in range(r_count)]
+
+    def set_dot(px: int, py: int, cls: int) -> None:
+        if px < 0 or px >= sx or py < 0 or py >= sy:
+            return
+        cx = px >> 1
+        cy = py >> 2
+        masks[cy][cx] |= _BRAILLE_BITS[py & 3][px & 1]
+        if cls > classes[cy][cx]:
+            classes[cy][cx] = cls
+
+    if kind == "evolve":
+        pts: list[float] = []
+        if history:
+            pts = [max(97.8, min(100.1, float(v))) for v in history if math.isfinite(float(v))]
+        if candidate is not None and math.isfinite(float(candidate)):
+            cv = max(97.8, min(100.1, float(candidate)))
+            if not pts:
+                pts = [98.0, 98.4, 98.8, 99.0, 99.3, 99.5, 99.7, cv]
+            elif abs(pts[-1] - cv) > 1e-6:
+                pts = pts + [cv]
+
+        def y_of(v: float) -> int:
+            norm = (v - 97.8) / 2.4
+            return max(0, min(sy - 1, int(round((1.0 - norm) * max(1, sy - 3))) + 1))
+
+        y_floor = y_of(FLOOR_PCT)
+        y_goal = y_of(GOAL_PCT)
+
+        for x in range(sx):
+            if (x & 1) == 0:
+                set_dot(x, y_goal, 2)
+            if (x % 4) < 2:
+                set_dot(x, y_floor, 1)
+            if pts:
+                if len(pts) == 1:
+                    val = pts[0]
+                else:
+                    fx = (x / max(1, sx - 1)) * (len(pts) - 1)
+                    i0 = int(math.floor(fx))
+                    i1 = min(len(pts) - 1, i0 + 1)
+                    fr = fx - i0
+                    val = pts[i0] * (1.0 - fr) + pts[i1] * fr
+                y_curve = y_of(val)
+                ripple = math.sin(x * 0.18 - phase * 2.4) * 0.30
+                for y in range(sy):
+                    dist = abs(y - (y_curve + ripple))
+                    if dist < 0.85:
+                        set_dot(x, y, 2)
+                    elif y > y_curve and ((x + y) & 1) == 0 and (y - y_curve) <= max(3, sy // 3):
+                        set_dot(x, y, 1)
+    else:
+        mn, mm = BRAILLE_WAVE_MODES[int(mode_idx) % len(BRAILLE_WAVE_MODES)]
+        ref_pct = pct if pct is not None else 98.6
+        lock = max(0.0, min(1.0, (ref_pct - 90.0) / 10.0))
+        tol = 0.22 - lock * 0.05
+        sx_den = max(1, sx - 1)
+        sy_den = max(1, sy - 1)
+        for x in range(sx):
+            nx = (x / sx_den) * 2.0 - 1.0
+            env = 0.52 + 0.48 * math.cos(nx * 1.35)
+            carrier = (
+                math.sin(nx * math.pi * mn + phase) * 0.32
+                + math.cos(nx * math.pi * (mm * 0.5) - phase * 0.7) * 0.18
+            )
+            y_rib = (sy * 0.5) + carrier * (sy * 0.34) * env
+            c_mn_x = math.cos(mn * math.pi * nx * 0.5 + phase * 0.18)
+            c_mm_x = math.cos(mm * math.pi * nx * 0.5 - phase * 0.14)
+            for y in range(sy):
+                ny = (y / sy_den) * 2.0 - 1.0
+                rib_dist = abs(y - y_rib)
+                if rib_dist < 0.92:
+                    set_dot(x, y, 2)
+                    continue
+                chladni = abs(
+                    c_mn_x * math.cos(mm * math.pi * ny * 0.5)
+                    - c_mm_x * math.cos(mn * math.pi * ny * 0.5)
+                )
+                if chladni < tol:
+                    set_dot(x, y, 1)
+
+    lines = ["".join(chr(0x2800 + m) for m in row) for row in masks]
+    return lines, classes
+
+
+def render_braille_wave(
+    cols: int,
+    rows: int,
+    mode_idx: int = 1,
+    phase: float = 0.65,
+    pct: float | None = None,
+    kind: str = "compute",
+    history: list[float] | None = None,
+    candidate: float | None = None,
+) -> list[str]:
+    """Render a 2x4 Unicode Braille Chladni standing wave or 98-100% Evolve climb."""
+    lines, _ = _braille_wave_grid(
+        cols=cols,
+        rows=rows,
+        mode_idx=mode_idx,
+        phase=phase,
+        pct=pct,
+        kind=kind,
+        history=history,
+        candidate=candidate,
+    )
+    return lines
+
+
+def render_vernier_line(width: int, pct: float | None) -> str:
+    """Render a crisp 98.0-100.0% vernier scale with floor 99.0% and goal 99.9% ticks."""
+    w = max(16, width)
+    chars = ["─"] * w
+
+    def idx_of(v: float) -> int:
+        clamped = max(98.0, min(100.0, v))
+        return int(round(((clamped - 98.0) / 2.0) * (w - 1)))
+
+    floor_i = idx_of(FLOOR_PCT)
+    goal_i = idx_of(GOAL_PCT)
+    chars[0] = "├"
+    chars[-1] = "┤"
+    chars[floor_i] = "│"
+    chars[goal_i] = "┃"
+    if pct is not None and 98.0 <= pct <= 100.0:
+        chars[idx_of(pct)] = "◆"
+    return "".join(chars)
 
 
 def format_thermal_summary(t: ThermalInfo, is_apple: bool = True) -> tuple[str, str, str]:
@@ -756,10 +1321,83 @@ def compact_path(p: Path) -> str:
         return str(p)
 
 
-def render_once(snap: Snapshot, use_color: bool = False) -> str:
+def _format_fleet_val(rec: FleetRecord) -> str:
+    if rec.bw_gbs is not None:
+        tag = " *SLC" if rec.slc else " DRAM"
+        if rec.roof_pct is not None:
+            return f"{rec.bw_gbs:.1f} GB/s ({rec.roof_pct:.1f}%){tag}"
+        return f"{rec.bw_gbs:.1f} GB/s{tag}"
+    if rec.roof_pct is not None:
+        return f"{rec.roof_pct:.1f}% Roof"
+    return "n/a"
+
+
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
+
+
+def _clip_line(line: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if "\x1b[" not in line:
+        if len(line) <= width:
+            return line
+        if width <= 3:
+            return line[:width]
+        return line[: width - 1] + "…"
+
+    vis_len = len(_ANSI_CSI_RE.sub("", line))
+    if vis_len <= width:
+        return line
+
+    limit = width if width <= 3 else width - 1
+    out: list[str] = []
+    seen_vis = 0
+    sgr_active = False
+    pos = 0
+    for match in _ANSI_CSI_RE.finditer(line):
+        start, end = match.span()
+        if start > pos:
+            chunk = line[pos:start]
+            if seen_vis < limit:
+                take = min(len(chunk), limit - seen_vis)
+                out.append(chunk[:take])
+                seen_vis += take
+            if seen_vis >= limit:
+                break
+        seq = match.group(0)
+        out.append(seq)
+        if seq.endswith("m"):
+            sgr_active = seq not in ("\x1b[0m", "\x1b[m")
+        pos = end
+
+    if seen_vis < limit and pos < len(line):
+        chunk = line[pos:]
+        take = min(len(chunk), limit - seen_vis)
+        out.append(chunk[:take])
+        seen_vis += take
+
+    if width > 3:
+        out.append("…")
+    if sgr_active:
+        out.append("\x1b[0m")
+    return "".join(out)
+
+
+def render_once(
+    snap: Snapshot,
+    use_color: bool = False,
+    view: str = "overview",
+    wave_mode: int = 1,
+    width: int = 80,
+) -> str:
     """Render a clean, non-interactive snapshot (works without a TTY)."""
     def ansi(code: str, text: str) -> str:
         return f"\033[{code}m{text}\033[0m" if use_color else text
+
+    w = max(50, int(width))
+    compact = w < 80
+    view_norm = view if view in VALID_VIEWS else "overview"
+    mn, mm = BRAILLE_WAVE_MODES[int(wave_mode) % len(BRAILLE_WAVE_MODES)]
 
     vk = snap.vulkan
     mem = snap.mem
@@ -774,68 +1412,213 @@ def render_once(snap: Snapshot, use_color: bool = False) -> str:
     else:
         coop_styled = ansi("90", coop_badge)
 
-    bw_s = f" (~{vk.peak_bw_gbs:.0f} GB/s)" if vk.peak_bw_gbs else ""
-    used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
-    bar = progress_bar(used_ratio, 24)
-    mem_lbl = "UMA Mem  " if is_apple else "Memory   "
-    pwr_lbl = "macsmc   " if is_apple else "Thermal  "
+    bw_s = f" ({vk.peak_bw_gbs:.1f} GB/s DRAM)" if vk.peak_bw_gbs else ""
+    nav_parts = []
+    for idx, vkey in enumerate(VALID_VIEWS, 1):
+        lbl = f"[{idx}] {VIEW_TITLES[vkey]}"
+        nav_parts.append(ansi("33;1", lbl) if vkey == view_norm else lbl)
+    nav_line = "  ".join(nav_parts)
 
     lines: list[str] = []
     lines.append(
-        f"{ansi('36;1', '◆ SANDRUNES')}  "
-        f"{vk.device}{bw_s}  |  {coop_styled}  |  PWR:{power_src}"
+        f"{ansi('33;1', '◆ SANDRUNES')}  {vk.device}{bw_s}  |  {coop_styled}  |  PWR:{power_src}"
     )
-    lines.append("─" * 78)
-    drv_line = f"Vulkan   : {vk.driver} (API {vk.api}, subgroup={vk.subgroup_size}, push_desc={'on' if vk.push_descriptor else 'off'})"
-    if vk.error:
-        drv_line += f"  [{vk.error}]"
-    lines.append(drv_line)
-    lines.append(
-        f"{mem_lbl}: [{bar}] {mem.available_gib:.2f} / {mem.total_gib:.2f} GiB avail "
-        f"(safe ~{mem.safe_budget_gib:.1f} GiB | swap {mem.swap_used_gib:.2f}/{mem.swap_total_gib:.2f} GiB)"
-    )
-    lines.append(f"{pwr_lbl}: {watts_s}  |  fans: {fans_s}")
+    lines.append(nav_line)
+    lines.append("─" * w)
 
-    lines.append("")
-    lines.append(ansi("36;1", "Services (systemd --user: sandrune-* / llama*)"))
-    if snap.units:
-        for u in snap.units:
-            state = f"{u.active}/{u.sub}"
-            color = "32" if u.sub == "running" else ("31" if u.active == "failed" else "33")
-            desc = f" — {u.description}" if u.description else ""
-            lines.append(f"  {ansi(color, f'{state:16s}')} {u.name}{desc}")
-    else:
-        lines.append("  (no sandrune-* or llama* systemd user units found)")
-
-    lines.append("")
-    dirs_note = ", ".join(compact_path(d) for d in snap.model_dirs) if snap.model_dirs else "none found (checked ~/models, $XDG_DATA_HOME/sandrune/models)"
-    lines.append(ansi("36;1", f"Local Models ({len(snap.models)})") + f"  [{dirs_note}]")
-    if snap.models:
-        for m in snap.models:
-            tag_color = {
-                "FITS_CLEAN": "32",
-                "TIGHT_CGROUP": "33",
-                "OOM_RISK": "31",
-                "ADDON": "35",
-            }.get(m.tag, "37")
-            shard = f" {m.shards_note}" if m.shards_note else ""
-            lines.append(
-                f"  {m.size_gib:6.2f} GiB  {ansi(tag_color, f'{m.tag:12s}')}  {m.display_name}{shard}"
+    if view_norm == "overview":
+        roof_pct = snap.evolve.best_roof_pct
+        wave_cols = max(24, w - 4)
+        wave_rows = 4 if not compact else 3
+        wave_lines = render_braille_wave(
+            cols=wave_cols,
+            rows=wave_rows,
+            mode_idx=wave_mode,
+            phase=0.65,
+            pct=roof_pct,
+            kind="compute",
+        )
+        if compact:
+            roof_hdr = (
+                f"Roof {roof_pct:.1f}% | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%"
+                if roof_pct is not None
+                else (
+                    f"{vk.peak_bw_gbs:.1f} GB/s | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%"
+                    if vk.peak_bw_gbs
+                    else f"DRAM | Floor {FLOOR_PCT:.1f}% | Goal {GOAL_PCT:.1f}%"
+                )
             )
-    else:
-        lines.append("  (no .gguf / .kloop / .keng models found)")
+        else:
+            roof_hdr = (
+                f"Roof {roof_pct:.1f}%  |  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%  |  DRAM"
+                if roof_pct is not None
+                else (
+                    f"DRAM ref {vk.peak_bw_gbs:.1f} GB/s  |  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%"
+                    if vk.peak_bw_gbs
+                    else f"Roof pending  |  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%  |  DRAM"
+                )
+            )
+        lines.append(ansi("33;1", f"Standing Wave  MODE ({mn},{mm})  [2x4 Braille]"))
+        for wl in wave_lines:
+            lines.append(f"  {wl}")
+        vernier_w = max(20, w - 20)
+        lines.append(f"  98.0 {render_vernier_line(vernier_w, roof_pct)} 100.0%")
+        lines.append(f"  {roof_hdr}")
+        lines.append("─" * w)
 
-    lines.append("─" * 78)
-    lines.append("Interactive keys: [j/k/↑↓] select  [a] advise  [d] doctor  [r] refresh  [q] quit")
-    return "\n".join(lines)
+        used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
+        bar = braille_bar(used_ratio * 100.0, 20 if not compact else 12)
+        mem_lbl = "UMA Mem  " if is_apple else "Memory   "
+        pwr_lbl = "macsmc   " if is_apple else "Thermal  "
+        drv_line = f"Vulkan   : {vk.driver} (API {vk.api}, sg={vk.subgroup_size}, push_desc={'on' if vk.push_descriptor else 'off'})"
+        if vk.error:
+            drv_line += f"  [{vk.error}]"
+        lines.append(drv_line)
+        lines.append(
+            f"{mem_lbl}: [{bar}] {mem.available_gib:.2f} / {mem.total_gib:.2f} GiB avail "
+            f"(safe ~{mem.safe_budget_gib:.1f} GiB | swap {mem.swap_used_gib:.2f}/{mem.swap_total_gib:.2f} GiB)"
+        )
+        lines.append(f"{pwr_lbl}: {watts_s}  |  fans: {fans_s}")
+
+        lines.append("")
+        lines.append(ansi("33;1", "Services (systemd --user: sandrune-* / llama*)"))
+        if snap.units:
+            for u in snap.units:
+                state = f"{u.active}/{u.sub}"
+                color = "32" if u.sub == "running" else ("31" if u.active == "failed" else "33")
+                desc = f" -- {u.description}" if u.description else ""
+                lines.append(f"  {ansi(color, f'{state:16s}')} {u.name}{desc}")
+        else:
+            lines.append("  (no sandrune-* or llama* systemd user units found)")
+
+        lines.append("")
+        dirs_note = ", ".join(compact_path(d) for d in snap.model_dirs) if snap.model_dirs else "none found"
+        lines.append(ansi("33;1", f"Local Models ({len(snap.models)})") + f"  [{dirs_note}]")
+        if snap.models:
+            for m in snap.models[:8]:
+                tag_color = {
+                    "FITS_CLEAN": "32",
+                    "TIGHT_CGROUP": "33",
+                    "OOM_RISK": "31",
+                    "ADDON": "35",
+                }.get(m.tag, "37")
+                shard = f" {m.shards_note}" if m.shards_note else ""
+                lines.append(
+                    f"  {m.size_gib:6.2f} GiB  {ansi(tag_color, f'{m.tag:12s}')}  {m.display_name}{shard}"
+                )
+        else:
+            lines.append("  (no .gguf / .kloop / .keng models found)")
+
+    elif view_norm == "models":
+        used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
+        bar_w = max(14, min(36, w - 34))
+        lines.append(ansi("33;1", "Models  Memory Budget"))
+        lines.append(
+            f"  Available: {mem.available_gib:.2f} / {mem.total_gib:.2f} GiB  "
+            f"(safe budget ~{mem.safe_budget_gib:.1f} GiB)"
+        )
+        lines.append(f"  [{braille_bar(used_ratio * 100.0, bar_w)}] {used_ratio * 100.0:5.1f}% used")
+        dirs_note = ", ".join(compact_path(d) for d in snap.model_dirs) if snap.model_dirs else "none found"
+        lines.append(f"  Dirs: {dirs_note}")
+        lines.append("─" * w)
+        if snap.models:
+            lines.append(f"  {'SIZE':>9s}  {'FIT':<12s}  MODEL")
+            for m in snap.models:
+                shard = f" {m.shards_note}" if m.shards_note else ""
+                lines.append(f"  {m.size_gib:6.2f} GiB  {m.tag:<12s}  {m.display_name}{shard}")
+        else:
+            lines.append("  No .gguf / .kloop / .keng models found.")
+            lines.append("  Set SANDRUNE_MODELS_DIR or pass --models-dir DIR.")
+
+    elif view_norm == "fleet":
+        lines.append(ansi("33;1", f"Fleet  Memory Bandwidth ({len(snap.fleet)} machines)"))
+        if compact:
+            bar_w = 8
+            lines.append(f"  {'Machine':<12s} {'Kern':<5s} {'0':<1s}{' ' * max(1, bar_w - 4)}{'250':>3s} Rate")
+        else:
+            bar_w = 24
+            lines.append(f"  {'Machine':<16s} {'Kernel':<7s} {'0':<1s}{' ' * max(1, bar_w - 4)}{'250':>3s}  Rate")
+        lines.append("─" * w)
+        for rec in snap.fleet:
+            pct_bar = min(100.0, (rec.bw_gbs / 250.0) * 100.0) if rec.bw_gbs is not None else 0.0
+            b_str = braille_bar(pct_bar, bar_w)
+            val_s = _format_fleet_val(rec)
+            if compact:
+                lines.append(f"  {rec.short[:12]:<12s} {rec.kernel[:5]:<5s} {b_str} {val_s}")
+            else:
+                lines.append(f"  {rec.short:<16s} {rec.kernel:<7s} {b_str}  {val_s}")
+        lines.append("─" * w)
+        if compact:
+            lines.append("  *SLC=cache-assisted; DRAM=reference bus.")
+        else:
+            lines.append("  *SLC marks effective rates assisted by system-level cache; DRAM marks reference bus.")
+
+    elif view_norm == "evolve":
+        ev = snap.evolve
+        lines.append(ansi("33;1", "Evolve  Magnified 98.0-100.0% Climb"))
+        wave_cols = max(24, w - 4)
+        wave_rows = 4 if not compact else 3
+        wave_lines = render_braille_wave(
+            cols=wave_cols,
+            rows=wave_rows,
+            mode_idx=wave_mode,
+            phase=0.65,
+            pct=ev.best_roof_pct,
+            kind="evolve",
+            history=ev.climb_history if ev.climb_history else None,
+            candidate=ev.best_roof_pct,
+        )
+        for wl in wave_lines:
+            lines.append(f"  {wl}")
+        vernier_w = max(20, w - 20)
+        lines.append(f"  98.0 {render_vernier_line(vernier_w, ev.best_roof_pct)} 100.0%")
+        lines.append(f"  Floor {FLOOR_PCT:.1f}%  |  Goal {GOAL_PCT:.1f}%  |  2x4 Braille climb")
+        lines.append("─" * w)
+        if ev.has_runs:
+            lines.append(f"  Receipts : {ev.receipt_count} (latest: {ev.latest_source})")
+            if ev.total_candidates > 0:
+                lines.append(
+                    f"  Archive  : {ev.total_candidates} candidates "
+                    f"({ev.eligible_candidates} eligible, {ev.failing_candidates} failing)"
+                )
+            if ev.replay_coverage is not None or ev.held_out_coverage is not None:
+                rc = f"{ev.replay_coverage * 100.0:.1f}%" if ev.replay_coverage is not None else "n/a"
+                hc = f"{ev.held_out_coverage * 100.0:.1f}%" if ev.held_out_coverage is not None else "n/a"
+                lines.append(f"  Coverage : replay {rc}  |  held-out {hc}")
+            if ev.tests_passed > 0 or ev.tests_failed > 0:
+                lines.append(f"  Parity   : {ev.tests_passed} passed, {ev.tests_failed} failed")
+            if ev.best_speedup_pct is not None:
+                lines.append(f"  Best Win : +{ev.best_speedup_pct:.2f}% ({ev.best_regime})")
+            if ev.best_roof_pct is not None:
+                delta_floor = ev.best_roof_pct - FLOOR_PCT
+                delta_goal = GOAL_PCT - ev.best_roof_pct
+                lines.append(
+                    f"  Roof     : {ev.best_roof_pct:.2f}% "
+                    f"(floor {delta_floor:+.2f} pt, to goal {delta_goal:.2f} pt)"
+                )
+            for ent in ev.entries[:5]:
+                sp_s = f"+{ent.speedup_pct:.1f}%" if ent.speedup_pct is not None else (
+                    f"{ent.roof_pct:.1f}%" if ent.roof_pct is not None else ent.note
+                )
+                lines.append(f"    - {ent.regime}  [{sp_s}] ({ent.source})")
+        else:
+            lines.append("  No live evolution receipts found yet.")
+            lines.append("  Checked: ~/.cache/sandrune/ and tools/sandrune/evolve/receipts/")
+            lines.append("  Run `python3 -m tools.sandrune.evolve` to generate receipts.")
+
+    lines.append("─" * w)
+    lines.append(
+        "Keys: [1-4] view  [w] wave  [j/k] move  [a] advise  [d] doctor  [r] refresh  [?] help  [q] quit"
+    )
+    return "\n".join(_clip_line(line, w) for line in lines)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Curses TUI renderer
-# ─────────────────────────────────────────────────────────────────────────────
+# -----------------------------------------------------------------------------
+# Curses TUI renderer (Silica Reticle aesthetic)
+# -----------------------------------------------------------------------------
 
 def init_colors() -> None:
-    if not curses.has_colors():
+    if not HAS_CURSES or curses is None or not curses.has_colors():
         return
     curses.start_color()
     try:
@@ -844,18 +1627,34 @@ def init_colors() -> None:
     except curses.error:
         bg = curses.COLOR_BLACK
 
-    curses.init_pair(C_ACCENT, curses.COLOR_CYAN, bg)
-    curses.init_pair(C_OK, curses.COLOR_GREEN, bg)
-    curses.init_pair(C_WARN, curses.COLOR_YELLOW, bg)
-    curses.init_pair(C_ERR, curses.COLOR_RED, bg)
-    curses.init_pair(C_META, curses.COLOR_MAGENTA, bg)
-    curses.init_pair(C_DIM, curses.COLOR_BLUE, bg)
-    curses.init_pair(C_SELECT, curses.COLOR_BLACK, curses.COLOR_CYAN)
+    use_256 = getattr(curses, "COLORS", 8) >= 256
+    copper = 209 if use_256 else curses.COLOR_YELLOW
+    copper_bright = 216 if use_256 else curses.COLOR_YELLOW
+    muted = 245 if use_256 else curses.COLOR_WHITE
+
+    try:
+        curses.init_pair(C_ACCENT, copper, bg)
+        curses.init_pair(C_OK, curses.COLOR_GREEN, bg)
+        curses.init_pair(C_WARN, curses.COLOR_YELLOW, bg)
+        curses.init_pair(C_ERR, curses.COLOR_RED, bg)
+        curses.init_pair(C_META, curses.COLOR_MAGENTA, bg)
+        curses.init_pair(C_DIM, muted, bg)
+        curses.init_pair(C_SELECT, curses.COLOR_BLACK, copper)
+        curses.init_pair(C_WAVE_BRIGHT, copper_bright, bg)
+    except curses.error:
+        curses.init_pair(C_ACCENT, curses.COLOR_YELLOW, bg)
+        curses.init_pair(C_OK, curses.COLOR_GREEN, bg)
+        curses.init_pair(C_WARN, curses.COLOR_YELLOW, bg)
+        curses.init_pair(C_ERR, curses.COLOR_RED, bg)
+        curses.init_pair(C_META, curses.COLOR_MAGENTA, bg)
+        curses.init_pair(C_DIM, curses.COLOR_BLUE, bg)
+        curses.init_pair(C_SELECT, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+        curses.init_pair(C_WAVE_BRIGHT, curses.COLOR_YELLOW, bg)
 
 
 def safe_addstr(win: curses.window, y: int, x: int, text: str, attr: int = 0) -> None:
     h, w = win.getmaxyx()
-    if y < 0 or y >= h or x >= w:
+    if y < 0 or y >= h or x < 0 or x >= w:
         return
     avail = w - x - (1 if y == h - 1 else 0)
     if avail <= 0:
@@ -899,6 +1698,8 @@ def draw_box(
 
 
 def tag_attr(tag: str) -> int:
+    if not HAS_CURSES or curses is None:
+        return 0
     if tag == "FITS_CLEAN":
         return curses.color_pair(C_OK) | curses.A_BOLD
     if tag == "TIGHT_CGROUP":
@@ -917,8 +1718,8 @@ def draw_popup(stdscr: curses.window, title: str, body: str, scroll: int) -> int
     py = max(1, (h - ph) // 2)
     px = max(1, (w - pw) // 2)
 
-    inner_w = pw - 4
-    inner_h = ph - 3
+    inner_w = max(10, pw - 4)
+    inner_h = max(3, ph - 3)
 
     wrapped: list[str] = []
     for raw in body.splitlines() or [""]:
@@ -933,7 +1734,6 @@ def draw_popup(stdscr: curses.window, title: str, body: str, scroll: int) -> int
     max_scroll = max(0, len(wrapped) - inner_h)
     scroll = max(0, min(scroll, max_scroll))
 
-    # Clear background area inside popup
     for r in range(py, py + ph):
         safe_addstr(stdscr, r, px, " " * pw, curses.A_NORMAL)
 
@@ -963,174 +1763,386 @@ def draw_popup(stdscr: curses.window, title: str, body: str, scroll: int) -> int
     return scroll
 
 
+def _draw_braille_widget(
+    stdscr: curses.window,
+    y: int,
+    x: int,
+    h: int,
+    w: int,
+    title: str,
+    footer_left: str,
+    footer_right: str,
+    mode_idx: int,
+    phase: float,
+    pct: float | None,
+    kind: str,
+    history: list[float] | None = None,
+    candidate: float | None = None,
+) -> None:
+    if h < 4 or w < 14:
+        return
+    dim = curses.color_pair(C_DIM)
+    accent = curses.color_pair(C_ACCENT)
+    bright = curses.color_pair(C_WAVE_BRIGHT) | curses.A_BOLD
+    draw_box(stdscr, y, x, h, w, title=title, border_attr=dim, title_attr=accent | curses.A_BOLD)
+
+    inner_w = max(4, w - 4)
+    wave_rows = max(1, h - 3)
+    wlines, wclasses = _braille_wave_grid(
+        cols=inner_w,
+        rows=wave_rows,
+        mode_idx=mode_idx,
+        phase=phase,
+        pct=pct,
+        kind=kind,
+        history=history,
+        candidate=candidate,
+    )
+    for r_idx, line in enumerate(wlines):
+        row_y = y + 1 + r_idx
+        row_cls = wclasses[r_idx]
+        # Draw contiguous runs by class to minimize curses calls
+        start = 0
+        n = len(line)
+        while start < n:
+            cls = row_cls[start]
+            end = start + 1
+            while end < n and row_cls[end] == cls:
+                end += 1
+            attr = bright if cls == 2 else (accent if cls == 1 else dim)
+            safe_addstr(stdscr, row_y, x + 2 + start, line[start:end], attr)
+            start = end
+
+    foot_y = y + h - 2
+    if foot_y > y:
+        safe_addstr(stdscr, foot_y, x + 2, _clip_line(footer_left, inner_w), dim)
+        if footer_right and len(footer_right) + len(footer_left) + 2 < inner_w:
+            rx = x + w - 2 - len(footer_right)
+            safe_addstr(stdscr, foot_y, rx, footer_right, accent)
+
+
 def draw_dashboard(
     stdscr: curses.window,
     snap: Snapshot,
     selected: int,
     list_offset: int,
     status_msg: str,
+    view: str = "overview",
+    wave_mode: int = 1,
+    phase: float = 0.65,
+    candidate_pct: float = 99.7,
 ) -> int:
     stdscr.erase()
     h, w = stdscr.getmaxyx()
-    if h < 14 or w < 52:
-        safe_addstr(stdscr, 0, 0, "◆ SANDRUNES — terminal too small (need >= 52x14)", curses.color_pair(C_WARN))
+    if h < 14 or w < 50:
+        safe_addstr(stdscr, 0, 0, "◆ SANDRUNES -- terminal too small (need >= 50x14)", curses.color_pair(C_WARN))
         safe_addstr(stdscr, 1, 0, f"Current: {w}x{h}  |  Press 'q' to quit", curses.A_DIM)
         stdscr.refresh()
         return list_offset
 
+    compact = w < 80
+    wide = w >= 100
+    view_norm = view if view in VALID_VIEWS else "overview"
     accent = curses.color_pair(C_ACCENT)
     accent_b = accent | curses.A_BOLD
+    dim = curses.color_pair(C_DIM)
+
     vk = snap.vulkan
     mem = snap.mem
     is_apple = _is_apple_device(vk.device, vk.driver)
     power_src, watts_s, fans_s = format_thermal_summary(snap.thermal, is_apple=is_apple)
+    cm_tag = "0x6f" if is_apple else "CM"
+    mn, mm = BRAILLE_WAVE_MODES[int(wave_mode) % len(BRAILLE_WAVE_MODES)]
 
-    # ── Top Header Bar ───────────────────────────────────────────────────────
-    bw_s = f" (~{vk.peak_bw_gbs:.0f} GB/s)" if vk.peak_bw_gbs else ""
-    title_left = f" ◆ SANDRUNES  {vk.device}{bw_s} "
+    # -- Row 0: Header Bar ----------------------------------------------------
+    bw_s = f" ({vk.peak_bw_gbs:.0f} GB/s)" if (vk.peak_bw_gbs and not compact) else ""
+    dev_s = _clip_line(vk.device, 18 if compact else (34 if wide else 24))
+    title_left = f" ◆ SANDRUNES  {dev_s}{bw_s} "
     safe_addstr(stdscr, 0, 0, title_left, accent_b)
 
-    cm_tag = "0x6f" if is_apple else "CM"
-    coop_label = f" {cm_tag} {vk.coopmat_status} "
+    coop_label = f" {cm_tag}:{vk.coopmat_status} "
     coop_attr = (
         curses.color_pair(C_OK) | curses.A_BOLD
         if vk.coopmat_status == "ACTIVE"
-        else (curses.color_pair(C_WARN) | curses.A_BOLD if vk.coopmat_status == "READY" else curses.A_DIM)
+        else (curses.color_pair(C_WARN) | curses.A_BOLD if vk.coopmat_status == "READY" else dim)
     )
     pwr_label = f" {power_src} "
     pwr_attr = curses.color_pair(C_OK) if power_src == "AC" else curses.color_pair(C_WARN)
-
     right_x = max(len(title_left) + 1, w - len(coop_label) - len(pwr_label) - 1)
     safe_addstr(stdscr, 0, right_x, coop_label, coop_attr)
     safe_addstr(stdscr, 0, right_x + len(coop_label), pwr_label, pwr_attr)
 
-    # ── Row 1..5: UMA Memory & Power/Thermals Cards ──────────────────────────
-    card_y = 1
-    card_h = 5
-    left_w = max(26, (w * 56) // 100)
-    right_w = w - left_w
+    # -- Row 1: View Navigation Bar -------------------------------------------
+    nx = 1
+    for idx, vkey in enumerate(VALID_VIEWS, 1):
+        label = f" {idx} {VIEW_TITLES[vkey]} " if not compact else f" {idx}:{VIEW_TITLES[vkey][:4]} "
+        is_act = vkey == view_norm
+        attr = (curses.color_pair(C_SELECT) | curses.A_BOLD) if is_act else dim
+        safe_addstr(stdscr, 1, nx, label, attr)
+        nx += len(label) + 1
+    if not compact:
+        mode_tag = f"MODE ({mn},{mm})  2x4 Braille"
+        if nx + len(mode_tag) + 2 < w:
+            safe_addstr(stdscr, 1, w - len(mode_tag) - 1, mode_tag, dim)
 
-    # Left Card: Memory + Vulkan driver
-    draw_box(stdscr, card_y, 0, card_h, left_w, title=("UMA Memory & Vulkan" if is_apple else "Memory & Vulkan"), border_attr=accent, title_attr=accent_b)
-    used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
-    bar_w = max(8, left_w - 30)
-    bar = progress_bar(used_ratio, bar_w)
-    mem_attr = (
-        curses.color_pair(C_ERR) | curses.A_BOLD
-        if mem.available_gib < 2.0
-        else (curses.color_pair(C_WARN) if mem.available_gib < 4.0 else curses.color_pair(C_OK))
-    )
-    safe_addstr(stdscr, card_y + 1, 2, f"[{bar}] ", mem_attr)
-    safe_addstr(
-        stdscr,
-        card_y + 1,
-        2 + len(bar) + 3,
-        f"{mem.available_gib:4.1f}/{mem.total_gib:4.1f} GiB free",
-        curses.A_BOLD,
-    )
-    safe_addstr(
-        stdscr,
-        card_y + 2,
-        2,
-        f"Safe budget: ~{mem.safe_budget_gib:.1f} GiB  |  Swap: {mem.swap_used_gib:.2f}/{mem.swap_total_gib:.2f} GiB",
-        curses.A_NORMAL,
-    )
-    drv_info = f"{vk.driver} (VK {vk.api}, sg={vk.subgroup_size})" if not vk.error else vk.error
-    safe_addstr(stdscr, card_y + 3, 2, f"Driver: {drv_info}", curses.A_DIM)
+    body_top = 2
+    body_bot = h - 1
+    body_h = max(6, body_bot - body_top)
 
-    # Right Card: Power & Fans
-    draw_box(stdscr, card_y, left_w, card_h, right_w, title=("macsmc_hwmon" if is_apple else "Power & Thermals"), border_attr=accent, title_attr=accent_b)
-    safe_addstr(stdscr, card_y + 1, left_w + 2, f"Power : {watts_s}", curses.A_NORMAL)
-    safe_addstr(stdscr, card_y + 2, left_w + 2, f"Fans  : {fans_s}", curses.A_NORMAL)
-    push_s = "push_desc" if vk.push_descriptor else "std_desc"
-    safe_addstr(
-        stdscr,
-        card_y + 3,
-        left_w + 2,
-        f"Levers: {cm_tag}={vk.coopmat_status.lower()} | {push_s}",
-        curses.A_DIM,
-    )
-
-    # ── Services Panel ───────────────────────────────────────────────────────
-    svc_y = card_y + card_h
-    svc_rows = min(max(1, len(snap.units)), 3)
-    svc_h = svc_rows + 2
-    draw_box(
-        stdscr,
-        svc_y,
-        0,
-        svc_h,
-        w,
-        title=f"Systemd Units ({len(snap.units)})",
-        border_attr=accent,
-        title_attr=accent_b,
-    )
-    if snap.units:
-        for i, u in enumerate(snap.units[:svc_rows]):
-            st = f"{u.active}/{u.sub}"
-            st_attr = (
-                curses.color_pair(C_OK) | curses.A_BOLD
-                if u.sub == "running"
-                else (curses.color_pair(C_ERR) if u.active == "failed" else curses.color_pair(C_WARN))
-            )
-            safe_addstr(stdscr, svc_y + 1 + i, 2, f"● {st:15s}", st_attr)
-            desc = f" — {u.description}" if u.description else ""
-            safe_addstr(stdscr, svc_y + 1 + i, 20, f"{u.name}{desc}", curses.A_NORMAL)
-    else:
-        safe_addstr(stdscr, svc_y + 1, 2, "No active sandrune-* or llama* user units (idle)", curses.A_DIM)
-
-    # ── Model Inventory Table ────────────────────────────────────────────────
-    mod_y = svc_y + svc_h
-    mod_h = max(4, h - mod_y - 1)
-    dirs_str = ", ".join(compact_path(d) for d in snap.model_dirs) if snap.model_dirs else "no model dirs"
-    mod_title = f"Local Models ({len(snap.models)}) — {dirs_str}"
-    if len(mod_title) > w - 6:
-        mod_title = f"Local Models ({len(snap.models)})"
-    draw_box(stdscr, mod_y, 0, mod_h, w, title=mod_title, border_attr=accent, title_attr=accent_b)
-
-    # Column header
-    fit_col = "UMA FIT" if is_apple else "MEM FIT"
-    safe_addstr(stdscr, mod_y + 1, 2, f"{'SIZE':>9s}  {fit_col:<12s}  MODEL", curses.A_BOLD | curses.A_DIM)
-    body_y = mod_y + 2
-    visible_rows = max(1, mod_h - 3)
-
-    if snap.models:
-        if selected < list_offset:
-            list_offset = selected
-        elif selected >= list_offset + visible_rows:
-            list_offset = selected - visible_rows + 1
-        list_offset = max(0, min(list_offset, max(0, len(snap.models) - visible_rows)))
-
-        for row_idx in range(visible_rows):
-            idx = list_offset + row_idx
-            if idx >= len(snap.models):
-                break
-            m = snap.models[idx]
-            y_pos = body_y + row_idx
-            is_sel = idx == selected
-            shard = f" {m.shards_note}" if m.shards_note else ""
-            size_col = f"{m.size_gib:6.2f} GiB"
-            tag_col = f"{m.tag:<12s}"
-            name_col = f"{m.display_name}{shard}"
-            if is_sel:
-                row_text = f"▸ {size_col}  {tag_col}  {name_col}"
-                padded = row_text.ljust(max(0, w - 3))[: max(0, w - 3)]
-                safe_addstr(stdscr, y_pos, 1, padded, curses.color_pair(C_SELECT) | curses.A_BOLD)
-            else:
-                safe_addstr(stdscr, y_pos, 2, f" {size_col}  ", curses.A_NORMAL)
-                safe_addstr(stdscr, y_pos, 15, tag_col, tag_attr(m.tag))
-                safe_addstr(stdscr, y_pos, 29, name_col, curses.A_NORMAL)
-    else:
-        safe_addstr(
+    if view_norm == "overview":
+        wave_h = 6 if (body_h >= 16 and not compact) else 5
+        roof_pct = snap.evolve.best_roof_pct
+        foot_l = (
+            f"Roof {roof_pct:.1f}% | Floor {FLOOR_PCT:.1f}% | DRAM"
+            if roof_pct is not None
+            else (f"DRAM ref {vk.peak_bw_gbs:.1f} GB/s | Floor {FLOOR_PCT:.1f}%" if vk.peak_bw_gbs else f"Floor {FLOOR_PCT:.1f}% | DRAM")
+        )
+        foot_r = f"Goal {GOAL_PCT:.1f}%" if not compact else ""
+        _draw_braille_widget(
             stdscr,
-            body_y,
-            2,
-            "No .gguf / .kloop / .keng files found (set SANDRUNE_MODELS_DIR or --models-dir)",
-            curses.A_DIM,
+            y=body_top,
+            x=0,
+            h=wave_h,
+            w=w,
+            title=f"Standing Wave  MODE ({mn},{mm})",
+            footer_left=foot_l,
+            footer_right=foot_r,
+            mode_idx=wave_mode,
+            phase=phase,
+            pct=roof_pct,
+            kind="compute",
         )
 
-    # ── Bottom Keybind / Status Bar ──────────────────────────────────────────
-    keys_bar = " [j/k/↑↓] select  [a] advise  [d] doctor  [r] refresh  [q] quit"
+        card_y = body_top + wave_h
+        card_h = 5
+        if compact:
+            draw_box(stdscr, card_y, 0, card_h, w, title="Memory & Power", border_attr=dim, title_attr=accent_b)
+            used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
+            bar = braille_bar(used_ratio * 100.0, max(8, w - 28))
+            safe_addstr(stdscr, card_y + 1, 2, f"[{bar}] {mem.available_gib:.1f}/{mem.total_gib:.1f} GiB", curses.A_BOLD)
+            safe_addstr(stdscr, card_y + 2, 2, _clip_line(f"Pwr: {watts_s} | Safe ~{mem.safe_budget_gib:.1f}G", w - 4), curses.A_NORMAL)
+            drv_info = f"{vk.driver} VK {vk.api}" if not vk.error else vk.error
+            safe_addstr(stdscr, card_y + 3, 2, _clip_line(drv_info, w - 4), dim)
+        else:
+            left_w = max(34, (w * 56) // 100)
+            right_w = w - left_w
+            draw_box(stdscr, card_y, 0, card_h, left_w, title=("UMA Memory & Vulkan" if is_apple else "Memory & Vulkan"), border_attr=dim, title_attr=accent_b)
+            used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
+            bar_w = max(8, left_w - 30)
+            bar = braille_bar(used_ratio * 100.0, bar_w)
+            mem_attr = (
+                curses.color_pair(C_ERR) | curses.A_BOLD
+                if mem.available_gib < 2.0
+                else (curses.color_pair(C_WARN) if mem.available_gib < 4.0 else curses.color_pair(C_OK))
+            )
+            safe_addstr(stdscr, card_y + 1, 2, f"[{bar}] ", mem_attr)
+            safe_addstr(stdscr, card_y + 1, 2 + len(bar) + 3, f"{mem.available_gib:4.1f}/{mem.total_gib:4.1f} GiB free", curses.A_BOLD)
+            safe_addstr(stdscr, card_y + 2, 2, _clip_line(f"Safe budget: ~{mem.safe_budget_gib:.1f} GiB | Swap: {mem.swap_used_gib:.2f}/{mem.swap_total_gib:.2f} GiB", left_w - 4), curses.A_NORMAL)
+            drv_info = f"{vk.driver} (VK {vk.api}, sg={vk.subgroup_size})" if not vk.error else vk.error
+            safe_addstr(stdscr, card_y + 3, 2, _clip_line(f"Driver: {drv_info}", left_w - 4), dim)
+
+            draw_box(stdscr, card_y, left_w, card_h, right_w, title=("macsmc_hwmon" if is_apple else "Power & Thermals"), border_attr=dim, title_attr=accent_b)
+            safe_addstr(stdscr, card_y + 1, left_w + 2, _clip_line(f"Power : {watts_s}", right_w - 4), curses.A_NORMAL)
+            safe_addstr(stdscr, card_y + 2, left_w + 2, _clip_line(f"Fans  : {fans_s}", right_w - 4), curses.A_NORMAL)
+            push_s = "push_desc" if vk.push_descriptor else "std_desc"
+            safe_addstr(stdscr, card_y + 3, left_w + 2, _clip_line(f"Levers: {cm_tag}={vk.coopmat_status.lower()} | {push_s}", right_w - 4), dim)
+
+        rem_y = card_y + card_h
+        rem_h = body_bot - rem_y
+        if rem_h >= 4:
+            svc_rows = min(max(1, len(snap.units)), 2 if rem_h < 9 else 3)
+            svc_h = min(rem_h, svc_rows + 2)
+            draw_box(stdscr, rem_y, 0, svc_h, w, title=f"Services ({len(snap.units)})", border_attr=dim, title_attr=accent_b)
+            if snap.units:
+                for i, u in enumerate(snap.units[: max(1, svc_h - 2)]):
+                    st = f"{u.active}/{u.sub}"
+                    st_attr = (
+                        curses.color_pair(C_OK) | curses.A_BOLD
+                        if u.sub == "running"
+                        else (curses.color_pair(C_ERR) if u.active == "failed" else curses.color_pair(C_WARN))
+                    )
+                    safe_addstr(stdscr, rem_y + 1 + i, 2, f"● {st:14s}", st_attr)
+                    safe_addstr(stdscr, rem_y + 1 + i, 19, _clip_line(u.name, max(1, w - 21)), curses.A_NORMAL)
+            else:
+                safe_addstr(stdscr, rem_y + 1, 2, "No active sandrune-* or llama* units (idle)", dim)
+
+            mod_y = rem_y + svc_h
+            mod_h = body_bot - mod_y
+            if mod_h >= 4:
+                draw_box(stdscr, mod_y, 0, mod_h, w, title=f"Local Models ({len(snap.models)})", border_attr=dim, title_attr=accent_b)
+                vis = max(1, mod_h - 2)
+                if snap.models:
+                    for idx, m in enumerate(snap.models[:vis]):
+                        row_text = f"{m.size_gib:6.2f} GiB  {m.tag:<12s}  {m.display_name}"
+                        safe_addstr(stdscr, mod_y + 1 + idx, 2, _clip_line(row_text, w - 4), tag_attr(m.tag) if idx == 0 else curses.A_NORMAL)
+                else:
+                    safe_addstr(stdscr, mod_y + 1, 2, "No .gguf / .kloop / .keng models found", dim)
+
+    elif view_norm == "models":
+        bud_h = 4
+        draw_box(stdscr, body_top, 0, bud_h, w, title="Memory Budget", border_attr=dim, title_attr=accent_b)
+        used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
+        bar_w = max(10, min(42, w - 34))
+        bar = braille_bar(used_ratio * 100.0, bar_w)
+        safe_addstr(stdscr, body_top + 1, 2, f"[{bar}] {mem.available_gib:.2f}/{mem.total_gib:.2f} GiB free", accent_b)
+        safe_addstr(stdscr, body_top + 2, 2, _clip_line(f"Safe budget: ~{mem.safe_budget_gib:.1f} GiB  |  Models: {len(snap.models)}", w - 4), dim)
+
+        mod_y = body_top + bud_h
+        mod_h = max(4, body_bot - mod_y)
+        draw_box(stdscr, mod_y, 0, mod_h, w, title=f"Model Inventory ({len(snap.models)})", border_attr=dim, title_attr=accent_b)
+        fit_col = "UMA FIT" if is_apple else "MEM FIT"
+        safe_addstr(stdscr, mod_y + 1, 2, _clip_line(f"{'SIZE':>9s}  {fit_col:<12s}  MODEL", w - 4), curses.A_BOLD | dim)
+        row_y0 = mod_y + 2
+        visible_rows = max(1, mod_h - 3)
+        if snap.models:
+            selected = max(0, min(selected, len(snap.models) - 1))
+            if selected < list_offset:
+                list_offset = selected
+            elif selected >= list_offset + visible_rows:
+                list_offset = selected - visible_rows + 1
+            list_offset = max(0, min(list_offset, max(0, len(snap.models) - visible_rows)))
+
+            for r_i in range(visible_rows):
+                idx = list_offset + r_i
+                if idx >= len(snap.models):
+                    break
+                m = snap.models[idx]
+                y_pos = row_y0 + r_i
+                shard = f" {m.shards_note}" if m.shards_note else ""
+                size_col = f"{m.size_gib:6.2f} GiB"
+                tag_col = f"{m.tag:<12s}"
+                name_col = f"{m.display_name}{shard}"
+                if idx == selected:
+                    row_text = f"▸ {size_col}  {tag_col}  {name_col}"
+                    padded = row_text.ljust(max(0, w - 3))[: max(0, w - 3)]
+                    safe_addstr(stdscr, y_pos, 1, padded, curses.color_pair(C_SELECT) | curses.A_BOLD)
+                else:
+                    safe_addstr(stdscr, y_pos, 2, f" {size_col}  ", curses.A_NORMAL)
+                    safe_addstr(stdscr, y_pos, 15, tag_col, tag_attr(m.tag))
+                    safe_addstr(stdscr, y_pos, 29, _clip_line(name_col, max(1, w - 31)), curses.A_NORMAL)
+        else:
+            safe_addstr(stdscr, row_y0, 2, _clip_line("No .gguf / .kloop / .keng files found (set SANDRUNE_MODELS_DIR)", w - 4), dim)
+
+    elif view_norm == "fleet":
+        fleet = snap.fleet
+        list_h = max(6, body_h - 4)
+        draw_box(stdscr, body_top, 0, list_h, w, title=f"Fleet Bandwidth ({len(fleet)} machines)", border_attr=dim, title_attr=accent_b)
+        bar_w = 10 if compact else (28 if wide else 18)
+        hdr = f"  {'Machine':<14s} {'Kernel':<6s} {'0':<1s}{' ' * max(1, bar_w - 4)}{'250':>3s}  Rate"
+        safe_addstr(stdscr, body_top + 1, 1, _clip_line(hdr, w - 3), curses.A_BOLD | dim)
+        vis = max(1, list_h - 3)
+        sel_f = max(0, min(selected, max(0, len(fleet) - 1)))
+        if sel_f < list_offset:
+            list_offset = sel_f
+        elif sel_f >= list_offset + vis:
+            list_offset = sel_f - vis + 1
+        list_offset = max(0, min(list_offset, max(0, len(fleet) - vis)))
+        for r_i in range(vis):
+            idx = list_offset + r_i
+            if idx >= len(fleet):
+                break
+            rec = fleet[idx]
+            pct_b = min(100.0, (rec.bw_gbs / 250.0) * 100.0) if rec.bw_gbs is not None else 0.0
+            b_str = braille_bar(pct_b, bar_w)
+            rate_s = f"{rec.bw_gbs:5.1f}{'*' if rec.slc else ' '}" if rec.bw_gbs is not None else "  n/a "
+            line = f"{'▸' if idx == sel_f else ' '} {rec.short:<14s} {rec.kernel:<6s} {b_str}  {rate_s}"
+            attr = (curses.color_pair(C_SELECT) | curses.A_BOLD) if idx == sel_f else (accent if rec.is_local else curses.A_NORMAL)
+            safe_addstr(stdscr, body_top + 2 + r_i, 1, _clip_line(line.ljust(w - 3) if idx == sel_f else line, w - 3), attr)
+
+        det_y = body_top + list_h
+        det_h = max(3, body_bot - det_y)
+        draw_box(stdscr, det_y, 0, det_h, w, title="Machine Detail (*SLC = cache-assisted)", border_attr=dim, title_attr=accent_b)
+        if fleet:
+            cur = fleet[sel_f]
+            safe_addstr(stdscr, det_y + 1, 2, _clip_line(f"{cur.name} / {cur.device}  --  {_format_fleet_val(cur)}", w - 4), accent_b)
+            if det_h >= 4:
+                safe_addstr(stdscr, det_y + 2, 2, _clip_line(cur.note, w - 4), curses.A_NORMAL)
+
+    elif view_norm == "evolve":
+        ev = snap.evolve
+        wave_h = 6 if (body_h >= 14 and not compact) else 5
+        disp_pct = ev.best_roof_pct if ev.best_roof_pct is not None else candidate_pct
+        _draw_braille_widget(
+            stdscr,
+            y=body_top,
+            x=0,
+            h=wave_h,
+            w=w,
+            title="Evolve Climb  98.0-100.0%",
+            footer_left=f"--- floor {FLOOR_PCT:.1f}%",
+            footer_right=f"... goal {GOAL_PCT:.1f}%  ({disp_pct:.1f}%)",
+            mode_idx=wave_mode,
+            phase=phase,
+            pct=disp_pct,
+            kind="evolve",
+            history=ev.climb_history if ev.climb_history else None,
+            candidate=disp_pct,
+        )
+        ver_y = body_top + wave_h
+        safe_addstr(stdscr, ver_y, 1, f"98.0 {render_vernier_line(max(16, w - 14), disp_pct)} 100.0%", accent)
+
+        info_y = ver_y + 1
+        info_h = max(4, body_bot - info_y)
+        draw_box(
+            stdscr,
+            info_y,
+            0,
+            info_h,
+            w,
+            title=f"Evolution Receipts ({ev.receipt_count})" if ev.has_runs else "Evolution Receipts (empty)",
+            border_attr=dim,
+            title_attr=accent_b,
+        )
+        if ev.has_runs:
+            row = info_y + 1
+            if row < info_y + info_h - 1:
+                safe_addstr(
+                    stdscr,
+                    row,
+                    2,
+                    _clip_line(
+                        f"Latest: {ev.latest_source}  |  Candidates: {ev.total_candidates} "
+                        f"({ev.eligible_candidates} eligible)  |  Parity: {ev.tests_passed} pass/{ev.tests_failed} fail",
+                        w - 4,
+                    ),
+                    curses.A_BOLD,
+                )
+                row += 1
+            if row < info_y + info_h - 1 and ev.best_speedup_pct is not None:
+                safe_addstr(
+                    stdscr,
+                    row,
+                    2,
+                    _clip_line(f"Best Win: +{ev.best_speedup_pct:.2f}% on {ev.best_regime}", w - 4),
+                    curses.color_pair(C_OK) | curses.A_BOLD,
+                )
+                row += 1
+            for ent in ev.entries:
+                if row >= info_y + info_h - 1:
+                    break
+                sp_s = f"+{ent.speedup_pct:.1f}%" if ent.speedup_pct is not None else (
+                    f"{ent.roof_pct:.1f}%" if ent.roof_pct is not None else ent.note
+                )
+                safe_addstr(stdscr, row, 2, _clip_line(f"• {ent.regime}  [{sp_s}]  ({ent.source})", w - 4), curses.A_NORMAL)
+                row += 1
+        else:
+            safe_addstr(stdscr, info_y + 1, 2, _clip_line("No evolution receipts found in ~/.cache/sandrune/ or tools/sandrune/evolve/.", w - 4), dim)
+            if info_h >= 4:
+                verdict = "Goal reached" if candidate_pct >= GOAL_PCT else ("Above floor" if candidate_pct >= FLOOR_PCT else "Below floor")
+                safe_addstr(
+                    stdscr,
+                    info_y + 2,
+                    2,
+                    _clip_line(f"Candidate sim: {candidate_pct:.1f}% ({verdict})  --  press j/k to adjust +/-0.1%", w - 4),
+                    accent,
+                )
+
+    # -- Bottom Keybind / Status Bar ------------------------------------------
+    keys_bar = (
+        " [1-4] view [w] wave [j/k] move [a] advise [d] doctor [r] refresh [?] help [q] quit"
+        if not compact
+        else " [1-4] view [w] wave [r] ref [?] help [q] quit"
+    )
     safe_addstr(stdscr, h - 1, 0, keys_bar, accent)
     if status_msg:
         msg = f" {status_msg} "
@@ -1140,17 +2152,48 @@ def draw_dashboard(
     return list_offset
 
 
-def run_tui(stdscr: curses.window, models_dir: str | None, interval: float) -> None:
+HELP_TEXT = """SandRunes TUI Keybindings (Silica Reticle v4.1)
+
+  1 / 2 / 3 / 4   Switch view: Overview, Models, Fleet, Evolve
+  w               Cycle 2x4 Braille Chladni wave mode:
+                    0:(2,3)  1:(3,5)  2:(4,5)  3:(3,7)
+  p               Pause or resume standing-wave animation
+  j / k / Up / Dn Move row selection (or nudge Evolve candidate +/-0.1%)
+  g / G           Jump to top / bottom of list
+  a               Run `sandrune advise` for selected model
+  d               Run `sandrune doctor` hardware diagnostics
+  r               Force refresh hardware, models, services & receipts
+  ?               Toggle this help overlay
+  q / Esc         Close overlay or quit
+
+Default install is CLI + TUI only (stdlib curses, zero extra deps).
+To install the optional web GUI (< 280 KB):
+  sandrune ui install && sandrune ui serve
+"""
+
+
+def run_tui(
+    stdscr: curses.window,
+    models_dir: str | None,
+    interval: float,
+    initial_view: str = "overview",
+    initial_wave_mode: int = 1,
+) -> None:
     try:
         curses.curs_set(0)
     except curses.error:
         pass
     stdscr.keypad(True)
-    stdscr.timeout(250)
+    stdscr.timeout(180)
     init_colors()
 
     snap = collect_snapshot(models_dir, cached_vulkan=None)
     last_refresh = time.monotonic()
+    t0 = time.monotonic()
+    view = initial_view if initial_view in VALID_VIEWS else "overview"
+    wave_mode = int(initial_wave_mode) % len(BRAILLE_WAVE_MODES)
+    wave_paused = False
+    candidate_pct = snap.evolve.best_roof_pct if snap.evolve.best_roof_pct is not None else 99.7
     selected = 0
     list_offset = 0
     status_msg = ""
@@ -1164,12 +2207,23 @@ def run_tui(stdscr: curses.window, models_dir: str | None, interval: float) -> N
         if popup_title is None and (now - last_refresh) >= interval:
             snap = collect_snapshot(models_dir, cached_vulkan=snap.vulkan)
             last_refresh = now
-            if snap.models:
+            if view == "models" and snap.models:
                 selected = min(selected, len(snap.models) - 1)
-            else:
-                selected = 0
+            elif view == "fleet" and snap.fleet:
+                selected = min(selected, len(snap.fleet) - 1)
 
-        list_offset = draw_dashboard(stdscr, snap, selected, list_offset, status_msg)
+        phase = 0.65 if wave_paused else ((now - t0) * 1.1)
+        list_offset = draw_dashboard(
+            stdscr,
+            snap,
+            selected,
+            list_offset,
+            status_msg,
+            view=view,
+            wave_mode=wave_mode,
+            phase=phase,
+            candidate_pct=candidate_pct,
+        )
         if popup_title is not None:
             popup_scroll = draw_popup(stdscr, popup_title, popup_body, popup_scroll)
         stdscr.refresh()
@@ -1180,9 +2234,8 @@ def run_tui(stdscr: curses.window, models_dir: str | None, interval: float) -> N
         if ch == curses.KEY_RESIZE:
             continue
 
-        # Modal popup controls
         if popup_title is not None:
-            if ch in (27, ord("q"), ord("Q"), 10, 13, ord(" ")):
+            if ch in (27, ord("q"), ord("Q"), ord("?"), 10, 13, ord(" ")):
                 popup_title = None
                 popup_body = ""
                 popup_scroll = 0
@@ -1196,44 +2249,69 @@ def run_tui(stdscr: curses.window, models_dir: str | None, interval: float) -> N
                 popup_scroll = max(0, popup_scroll - 10)
             continue
 
-        # Main view controls
         status_msg = ""
         if ch in (ord("q"), ord("Q"), 27):
             return
+        elif ch in (ord("1"), ord("2"), ord("3"), ord("4")):
+            view = VALID_VIEWS[ch - ord("1")]
+            selected = 0
+            list_offset = 0
+        elif ch in (ord("w"), ord("W")):
+            wave_mode = (wave_mode + 1) % len(BRAILLE_WAVE_MODES)
+            mn, mm = BRAILLE_WAVE_MODES[wave_mode]
+            status_msg = f"wave mode ({mn},{mm})"
+        elif ch in (ord("p"), ord("P")):
+            wave_paused = not wave_paused
+            status_msg = "wave paused" if wave_paused else "wave live"
+        elif ch == ord("?"):
+            popup_title = "SandRunes TUI Help"
+            popup_body = HELP_TEXT
+            popup_scroll = 0
         elif ch in (ord("j"), curses.KEY_DOWN):
-            if snap.models:
+            if view == "evolve":
+                candidate_pct = max(98.0, min(100.0, round(candidate_pct - 0.1, 1)))
+            elif view == "fleet" and snap.fleet:
+                selected = min(len(snap.fleet) - 1, selected + 1)
+            elif snap.models:
                 selected = min(len(snap.models) - 1, selected + 1)
         elif ch in (ord("k"), curses.KEY_UP):
-            if snap.models:
+            if view == "evolve":
+                candidate_pct = max(98.0, min(100.0, round(candidate_pct + 0.1, 1)))
+            elif view == "fleet" and snap.fleet:
+                selected = max(0, selected - 1)
+            elif snap.models:
                 selected = max(0, selected - 1)
         elif ch == ord("g"):
             selected = 0
         elif ch == ord("G"):
-            if snap.models:
+            if view == "fleet" and snap.fleet:
+                selected = len(snap.fleet) - 1
+            elif snap.models:
                 selected = len(snap.models) - 1
         elif ch in (ord("r"), ord("R")):
             status_msg = "refreshing..."
-            draw_dashboard(stdscr, snap, selected, list_offset, status_msg)
+            draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct)
             stdscr.refresh()
             snap = collect_snapshot(models_dir, cached_vulkan=None)
             last_refresh = time.monotonic()
-            selected = min(selected, max(0, len(snap.models) - 1))
+            selected = 0
             status_msg = "refreshed"
         elif ch in (ord("a"), ord("A")):
             if not snap.models:
                 status_msg = "no model selected"
             else:
-                model = snap.models[selected]
+                idx = min(selected, len(snap.models) - 1)
+                model = snap.models[idx]
                 status_msg = f"running sandrune advise {model.display_name}..."
-                draw_dashboard(stdscr, snap, selected, list_offset, status_msg)
+                draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct)
                 stdscr.refresh()
-                popup_title = f"sandrune advise — {model.display_name}"
+                popup_title = f"sandrune advise -- {model.display_name}"
                 popup_body = run_sandrune_subcmd(snap.sandrune_cli, ["advise", str(model.path)])
                 popup_scroll = 0
                 status_msg = ""
         elif ch in (ord("d"), ord("D")):
             status_msg = "running sandrune doctor..."
-            draw_dashboard(stdscr, snap, selected, list_offset, status_msg)
+            draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct)
             stdscr.refresh()
             popup_title = "sandrune doctor"
             popup_body = run_sandrune_subcmd(snap.sandrune_cli, ["doctor"])
@@ -1246,12 +2324,31 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     prog_name = invoked if invoked in ("sandrune-tui", "sandrunes-tui") else "sandrune-tui"
     ap = argparse.ArgumentParser(
         prog=prog_name,
-        description="Omarchy-native terminal UI for SandRunes (Apple Silicon Linux local AI stack; CLI: sandrune-tui / sandrunes-tui)",
+        description="Zero-dependency Silica Reticle terminal UI for SandRunes (CLI: sandrune-tui / sandrunes-tui)",
     )
     ap.add_argument(
         "--once",
         action="store_true",
         help="Print a single non-interactive snapshot and exit (headless/CI-safe)",
+    )
+    ap.add_argument(
+        "--view",
+        choices=list(VALID_VIEWS),
+        default="overview",
+        help="Select view: overview, models, fleet, or evolve (default: overview)",
+    )
+    ap.add_argument(
+        "--wave-mode",
+        type=int,
+        choices=[0, 1, 2, 3],
+        default=1,
+        help="Select 2x4 Braille Chladni wave mode 0..3: (2,3), (3,5), (4,5), (3,7) (default: 1)",
+    )
+    ap.add_argument(
+        "--width",
+        type=int,
+        default=80,
+        help="Output column width for --once snapshot (default: 80, min: 50)",
     )
     ap.add_argument(
         "--models-dir",
@@ -1293,11 +2390,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.interval <= 0:
         print("ERROR: --interval must be > 0", file=sys.stderr)
         return 2
+    if args.width < 50:
+        print("ERROR: --width must be >= 50", file=sys.stderr)
+        return 2
 
     if args.once or not HAS_CURSES or not (sys.stdin.isatty() and sys.stdout.isatty()):
         snap = collect_snapshot(args.models_dir, cached_vulkan=None)
         use_color = (not args.no_color) and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
-        _safe_stdout_print(render_once(snap, use_color=use_color))
+        _safe_stdout_print(
+            render_once(
+                snap,
+                use_color=use_color,
+                view=args.view,
+                wave_mode=args.wave_mode,
+                width=args.width,
+            )
+        )
         if not HAS_CURSES and not args.once and sys.stdin.isatty() and sys.stdout.isatty():
             print(
                 "\nNOTE: Python 'curses' is unavailable on this platform; printed static snapshot. "
@@ -1307,7 +2415,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        curses.wrapper(run_tui, args.models_dir, args.interval)
+        curses.wrapper(run_tui, args.models_dir, args.interval, args.view, args.wave_mode)
     except KeyboardInterrupt:
         return 0
     return 0
