@@ -14,7 +14,7 @@ constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
 template<
     typename S0, typename S1,
     typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &),
-    typename T0, typename T1>
+    typename T0, typename T1, short NR1 = 32>
 kernel void kernel_mul_mm(
         constant ggml_metal_kargs_mul_mm & args,
         device const char * src0,
@@ -33,7 +33,15 @@ kernel void kernel_mul_mm(
     using T1_2x4 = typename value_type_2x4<T1>::type;
 
     constexpr int NR0 = 64;
-    constexpr int NR1 = 32;
+    constexpr int NB = NR1/16; // 8x8 B fragments per simdgroup
+
+    static_assert(NR1 == 32 || (NR1 == 64 && sizeof(S0) == 2 && sizeof(S1) == 2),
+                  "Wide tiles require 16-bit operands to fit in 8192 bytes");
+    // The masked input load stages only 32 columns. A masked 64x64 float
+    // store would need 16384 bytes. Reject either specialization before any access.
+    if (NR1 == 64 && (FC_mul_mm_bc_inp || FC_mul_mm_bc_out)) {
+        return;
+    }
 
     constexpr int NK  = 32;
     constexpr int NL0 = NK/16;
@@ -46,7 +54,7 @@ kernel void kernel_mul_mm(
     const int r0 = tgpig.y*NR0;
     const int r1 = tgpig.x*NR1;
 
-    // if this block is of 64x32 shape or smaller
+    // Clamp the number of rows and columns in the edge tile.
     const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
     const short nr1 = (args.ne1 - r1 < NR1) ? (args.ne1 - r1) : NR1;
 
@@ -75,11 +83,11 @@ kernel void kernel_mul_mm(
         + args.nb10*iy);
 
     S0_8x8 ma[4];
-    S1_8x8 mb[2];
+    S1_8x8 mb[NB];
 
-    simdgroup_float8x8 mc[8];
+    simdgroup_float8x8 mc[4*NB];
 
-    for (short i = 0; i < 8; i++){
+    for (short i = 0; i < 4*NB; i++){
         mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
     }
 
@@ -136,7 +144,7 @@ kernel void kernel_mul_mm(
               //const short lx = (tiitg/NL1)%8;
               //const short ly = i;
 
-                const short ib = 4*sx + sy;
+                const short ib = (NR1/8)*sx + sy;
 
                 *(sb + 64*ib + 8*ly + lx) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y + i) : 0;
             }
@@ -149,9 +157,14 @@ kernel void kernel_mul_mm(
 
             const short ly = (tiitg/NL1)%8;
 
-            const short ib = 4*sx + sy;
+            const short ib = (NR1/8)*sx + sy;
 
             *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)(*((device T1_2x4 *) y));
+            // The four simdgroups stage two 32-column panels for a full wide tile.
+            if (NR1 == 64) {
+                device const char * y_hi = (device const char *)y + 32*args.nb11;
+                *(threadgroup S1_2x4 *)(sb + 64*(ib + 4) + 8*ly) = (S1_2x4)(*((device const T1_2x4 *)y_hi));
+            }
         }
 
         il = (il + 2 < nl) ? il + 2 : il % 2;
@@ -163,7 +176,7 @@ kernel void kernel_mul_mm(
 
         // load matrices from threadgroup memory and conduct outer products
         threadgroup const S0 * lsma = (sa + 4*64*(sgitg%2));
-        threadgroup const S1 * lsmb = (sb + 2*64*(sgitg/2));
+        threadgroup const S1 * lsmb = (sb + NB*64*(sgitg/2));
 
         FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
             simdgroup_barrier(mem_flags::mem_none);
@@ -174,18 +187,18 @@ kernel void kernel_mul_mm(
 
             simdgroup_barrier(mem_flags::mem_none);
 
-            FOR_UNROLL (short i = 0; i < 2; i++) {
+            FOR_UNROLL (short i = 0; i < NB; i++) {
                 simdgroup_load(mb[i], lsmb + 64*i, 8, 0, false);
             }
 
             simdgroup_barrier(mem_flags::mem_none);
 
-            FOR_UNROLL (short i = 0; i < 8; i++){
+            FOR_UNROLL (short i = 0; i < 4*NB; i++){
                 simdgroup_multiply_accumulate(mc[i], mb[i/4], ma[i%4], mc[i]);
             }
 
             lsma += 8*64;
-            lsmb += 4*64;
+            lsmb += (NR1/8)*64;
         }
     }
 
@@ -193,18 +206,18 @@ kernel void kernel_mul_mm(
         // if no bounds checks on the output are needed, we can directly write to device memory
         device float * C = (device float *) dst +
             (r0 + 32*(sgitg &  1)) + \
-            (uint64_t) (r1 + 16*(sgitg >> 1))*args.ne0 + (uint64_t) im*args.ne1*args.ne0;
+            (uint64_t) (r1 + (NR1/2)*(sgitg >> 1))*args.ne0 + (uint64_t) im*args.ne1*args.ne0;
 
-        for (short i = 0; i < 8; i++) {
+        for (short i = 0; i < 4*NB; i++) {
             simdgroup_store(mc[i], C + 8*(i%4) + (uint64_t) 8*args.ne0*(i/4), args.ne0, 0, false);
         }
     } else {
         // block is smaller than 64x32, we should avoid writing data outside of the matrix
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        threadgroup float * temp_str = ((threadgroup float *) shmem) + 32*(sgitg&1) + (16*(sgitg >> 1))*NR0;
+        threadgroup float * temp_str = ((threadgroup float *) shmem) + 32*(sgitg&1) + ((NR1/2)*(sgitg >> 1))*NR0;
 
-        for (short i = 0; i < 8; i++) {
+        for (short i = 0; i < 4*NB; i++) {
             simdgroup_store(mc[i], temp_str + 8*(i%4) + 8*NR0*(i/4), NR0, 0, false);
         }
 
@@ -735,6 +748,10 @@ template [[host_name("kernel_mul_mm_q5_1_f32")]]    kernel mul_mm_t kernel_mul_m
 template [[host_name("kernel_mul_mm_q8_0_f32")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_q8_0,    2,     dequantize_q8_0,    float, float>;
 template [[host_name("kernel_mul_mm_mxfp4_f32")]]   kernel mul_mm_t kernel_mul_mm<half, half, block_mxfp4,   2,     dequantize_mxfp4,   float, float>;
 template [[host_name("kernel_mul_mm_nvfp4_f32")]]   kernel mul_mm_t kernel_mul_mm<half, half, block_nvfp4,   4,     dequantize_nvfp4,   float, float>;
+
+template [[host_name("kernel_mul_mm_wide_q3_K_f32")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_q3_K,    QK_NL, dequantize_q3_K,    float, float, 64>;
+template [[host_name("kernel_mul_mm_wide_q6_K_f32")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_q6_K,    QK_NL, dequantize_q6_K,    float, float, 64>;
+
 template [[host_name("kernel_mul_mm_q2_K_f32")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_q2_K,    QK_NL, dequantize_q2_K,    float, float>;
 template [[host_name("kernel_mul_mm_q3_K_f32")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_q3_K,    QK_NL, dequantize_q3_K,    float, float>;
 template [[host_name("kernel_mul_mm_q4_K_f32")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_q4_K,    QK_NL, dequantize_q4_K,    float, float>;
