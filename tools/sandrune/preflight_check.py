@@ -31,6 +31,8 @@ REPO = Path(__file__).resolve().parents[2]
 PY_FILES = [
     REPO / "tools/sandrune/sandrune",
     REPO / "tools/sandrune/sandrune-tui",
+    REPO / "tools/sandrune/model_recommender.py",
+    REPO / "tools/sandrune/test_model_recommender.py",
     REPO / "tools/sandrune/verify_formal.py",
     REPO / "tools/sandrune/verify_fwht_kq.py",
     REPO / "tools/sandrune/verify_q4_0_sb8.py",

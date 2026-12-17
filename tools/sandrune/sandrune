@@ -5,7 +5,8 @@ SandRunes CLI -- Apple Silicon Linux (Omarchy / Asahi / Mesa Honeykrisp) Inferen
 Subcommands (aliases: sandrune, sandrunes):
   sandrune doctor [--coopmat]         Hardware, Honeykrisp Vulkan, UMA, thermal & cache diagnostics
   sandrune models [dir]               Inventory local GGUF/kloop/keng/mmproj models with UMA fit verdict
-  sandrune advise <model>             Inspect GGUF metadata + Mac UMA/BW -> quant, MoE k, loop & KV advice
+  sandrune recommend [opts]           Recommend the best latest fast model for this machine's hardware
+  sandrune advise [model]             Inspect GGUF metadata + Mac UMA/BW (or recommend if model omitted)
   sandrune waybar                     Emit Omarchy-native Waybar JSON HUD (0x6f, active server, UMA, watts)
   sandrune bench <model> [opts]       Run llama-bench with live macsmc_hwmon watts + DRAM BW efficiency
   sandrune prof  <model> [opts]       Run SANDRUNE_PROF=1 (concurrent GPU timestamps + AGX reg/spill stats)
@@ -20,6 +21,7 @@ import ctypes
 import glob
 import ipaddress
 import json
+import math
 import os
 import random
 import re
@@ -33,6 +35,20 @@ import time
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2] if len(Path(__file__).resolve().parents) >= 3 else Path.cwd()
+_TOOL_DIR = Path(__file__).resolve().parent
+_MOD_SEARCH_DIRS = [str(_TOOL_DIR)]
+_env_pydir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+if _env_pydir:
+    _MOD_SEARCH_DIRS.extend([str(Path(_env_pydir) / "tools/sandrune"), _env_pydir])
+_MOD_SEARCH_DIRS.extend([
+    "/usr/share/sandrune/python/tools/sandrune",
+    "/opt/sandrune/share/sandrune/python/tools/sandrune",
+])
+for _d in _MOD_SEARCH_DIRS:
+    if _d not in sys.path and Path(_d).is_dir():
+        sys.path.insert(0, _d)
+
+import model_recommender as _model_rec  # noqa: E402
 
 SANDRUNE_BIN_FALLBACKS = [
     str(Path.cwd() / "build-sandrune/bin"),
@@ -48,26 +64,7 @@ MODEL_DIRS_DEFAULT = [
 ]
 
 # Measured / spec sustained memory bandwidth (GB/s) for roofline reporting
-KNOWN_GPU_BW_GBS = {
-    "M4 Max": 464.0,
-    "M4 Pro": 232.0,
-    "M4": 102.0,
-    "M3 Max": 340.0,
-    "M3 Pro": 127.5,
-    "M3": 85.0,
-    "M2 Ultra": 680.0,
-    "M2 Max": 340.0,
-    "M2 Pro": 170.0,
-    "M2": 85.0,
-    "M1 Ultra": 680.0,
-    "M1 Max": 340.0,
-    "M1 Pro": 168.6,   # directly measured on G13S
-    "M1": 58.0,
-    "RADV VANGOGH": 88.0,
-    "Custom GPU 0405": 88.0,
-    "RTX 2060": 264.0,
-    "Orin": 102.0,
-}
+KNOWN_GPU_BW_GBS = _model_rec.GPU_BANDWIDTH_GBS
 APPLE_SUSTAINED_BW_GBS = KNOWN_GPU_BW_GBS
 
 AB_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}\Z")
@@ -88,7 +85,7 @@ KOSMICKRISP_ICD_CANDIDATES = [
     for n in KOSMICKRISP_ICD_NAMES
 ]
 
-KV_TYPES_VALID = {"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"}
+KV_TYPES_VALID = {"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1", "sph3_kv", "sph2_kv"}
 SANDRUNE_DISABLE_PREFIXES = ("GGML_VK_DISABLE_", "SANDRUNE_DISABLE_")
 SANDRUNE_OVERRIDE_VARS = (
     "SANDRUNE_PROF",
@@ -842,10 +839,8 @@ def get_vulkan_summary(env: dict | None = None, device_selector: str = "auto") -
 
 
 def detect_peak_bw(device_name: str) -> float | None:
-    for chip, bw in APPLE_SUSTAINED_BW_GBS.items():
-        if chip in device_name:
-            return bw
-    return None
+    bw, _ = _model_rec.lookup_gpu_bandwidth(device_name)
+    return bw
 
 
 def require_model_file(model: str, check_gguf_magic: bool = True) -> Path:
@@ -1187,6 +1182,28 @@ def cmd_doctor(args):
     else:
         print(f"  VK_KHR_cooperative_matrix            : {'YES (native hardware matrix cores)' if vk['coopmat'] else 'NO'}")
     print(f"  VK_EXT_external_memory_host          : {'YES' if vk['external_memory_host'] else 'NO (using zero-bounce UMA loader)'}")
+    try:
+        hw_prof = _model_rec.build_hardware_profile(
+            vk=vk,
+            mem=mem,
+            vram_guard=vram_guard,
+            platform_name=sys.platform,
+            coopmat_icd_ready=(default_icd is not None),
+            device_selector=dev_sel,
+        )
+        rec_res = _model_rec.recommend_models(hw_prof, task="general", min_tps=15.0, ctx=8192, kv_type="auto", top=1)
+        rec_top = rec_res.get("best")
+        if rec_top is not None:
+            print(
+                f"Recommended Model: {rec_top['name']} ({rec_top['quant']}, KV={rec_top['kv_type']}) "
+                f"-- ~{rec_top['est_tg_tps']:.0f} t/s est, {rec_top['total_footprint_gib']:.1f} GiB total "
+                "(run `sandrune recommend` for details)"
+            )
+        else:
+            reason = (rec_res.get("constraints") or {}).get("no_fit_reason") or "no fitting model in live memory budget"
+            print(f"Recommended Model: NONE ({reason})")
+    except Exception as exc:
+        print(f"Recommended Model: unavailable ({type(exc).__name__})", file=sys.stderr)
 
 
 def cmd_models(args):
@@ -1412,7 +1429,182 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
     return meta
 
 
+def _discover_local_model_entries() -> list[dict]:
+    """Scan default model directories and return validated GGUF metadata summaries for local ranking."""
+    raw_dirs: list[str] = []
+    env_dir = os.environ.get("SANDRUNE_MODELS_DIR", "").strip()
+    if env_dir:
+        sep = ";" if sys.platform == "win32" else ":"
+        raw_dirs.extend(part for part in env_dir.split(sep) if part.strip())
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            raw_dirs.append(str(Path(local_app) / "sandrune/models"))
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    data_base = Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local/share")
+    raw_dirs.append(str(data_base / "sandrune/models"))
+    raw_dirs.extend(MODEL_DIRS_DEFAULT)
+    dirs: list[Path] = []
+    seen_dirs: set[Path] = set()
+    for d in raw_dirs:
+        dp = Path(d).expanduser()
+        if dp.is_dir():
+            rd = dp.resolve()
+            if rd not in seen_dirs:
+                seen_dirs.add(rd)
+                dirs.append(dp)
+    out: list[dict] = []
+    seen_real: set[Path] = set()
+    seen_sharded: set[tuple[Path, str, int]] = set()
+    for root in dirs:
+        try:
+            items = sorted(root.rglob("*.gguf"), key=lambda p: p.name)
+        except OSError:
+            continue
+        for f in items:
+            if "ggml-vocab" in f.name.lower() or _is_addon_model(f):
+                continue
+            try:
+                rp = f.resolve(strict=True)
+            except OSError:
+                continue
+            if not rp.is_file() or rp in seen_real:
+                continue
+            m = SHARD_RE.match(f.name)
+            target_path = rp
+            target_name = f.name
+            if m:
+                stem, expected = m.group(1), int(m.group(3))
+                key = (rp.parent, stem, expected)
+                if key in seen_sharded:
+                    continue
+                seen_sharded.add(key)
+                first_shard = rp.parent / f"{stem}-00001-of-{expected:05d}.gguf"
+                if not first_shard.is_file():
+                    continue
+                try:
+                    target_path = first_shard.resolve(strict=True)
+                    target_name = first_shard.name
+                except OSError:
+                    continue
+                if target_path in seen_real:
+                    continue
+            seen_real.add(target_path)
+            try:
+                total_b, n_sh, exp_sh = total_model_size_bytes(target_path)
+            except OSError:
+                continue
+            if exp_sh > 1 and n_sh != exp_sh:
+                continue
+            meta = read_gguf_metadata(target_path)
+            if meta.get("_version") not in (2, 3):
+                continue
+            arch = str(meta.get("general.architecture") or "unknown")
+            n_layers = _model_rec._safe_int(meta.get(f"{arch}.block_count"), 32)
+            n_heads = _model_rec._safe_int(meta.get(f"{arch}.attention.head_count"), 0)
+            n_kv_heads = _model_rec._safe_int(meta.get(f"{arch}.attention.head_count_kv"), n_heads or 4)
+            n_embd = _model_rec._safe_int(meta.get(f"{arch}.embedding_length"), 0)
+            head_dim = (n_embd // n_heads) if (n_embd > 0 and n_heads > 0 and n_embd % n_heads == 0) else 128
+            out.append({
+                "path": str(target_path),
+                "name": target_name,
+                "size_gib": total_b / (1024.0 ** 3),
+                "arch": arch,
+                "n_layers": n_layers,
+                "n_kv_heads": n_kv_heads,
+                "head_dim": head_dim,
+                "n_experts": _model_rec._safe_int(meta.get(f"{arch}.expert_count"), 0),
+                "k_used": _model_rec._safe_int(meta.get(f"{arch}.expert_used_count"), 0),
+            })
+    return out
+
+
+def cmd_recommend(args):
+    dev_sel = validate_device_arg(getattr(args, "device", "auto"))
+    cpu_only = bool(getattr(args, "cpu_only", False)) or dev_sel in ("CPU", "BLAS")
+    mem_override = getattr(args, "mem_gib", None)
+    bw_override = getattr(args, "bw_gbs", None)
+    task = getattr(args, "task", "general")
+    min_tps = float(getattr(args, "min_tps", 15.0))
+    ctx = int(getattr(args, "ctx", 8192))
+    kv_type = str(getattr(args, "kv_type", "auto")).lower()
+    top = int(getattr(args, "top", 3))
+    as_json = bool(getattr(args, "json", False))
+
+    if mem_override is not None and (not math.isfinite(mem_override) or mem_override <= 0):
+        raise SystemExit("ERROR: --mem-gib must be a finite number > 0")
+    if bw_override is not None and (not math.isfinite(bw_override) or bw_override <= 0):
+        raise SystemExit("ERROR: --bw-gbs must be a finite number > 0")
+    if not math.isfinite(min_tps) or min_tps <= 0:
+        raise SystemExit("ERROR: --min-tps must be a finite number > 0")
+    if ctx < _model_rec.MIN_CTX_TOKENS or ctx > _model_rec.MAX_CTX_TOKENS:
+        raise SystemExit(
+            f"ERROR: --ctx must be between {_model_rec.MIN_CTX_TOKENS} and {_model_rec.MAX_CTX_TOKENS}"
+        )
+    if top < 1 or top > 50:
+        raise SystemExit("ERROR: --top must be between 1 and 50")
+    if kv_type != "auto" and kv_type not in KV_TYPES_VALID:
+        raise SystemExit(f"ERROR: invalid --kv-type {kv_type!r} (valid: auto, {', '.join(sorted(KV_TYPES_VALID))})")
+
+    mem = get_mem_info_gib()
+    if mem_override is not None and bw_override is not None:
+        vk = {
+            "device": "CPU" if cpu_only else "Custom Target",
+            "driver": "override",
+            "coopmat": False,
+            "int_dot": True,
+            "all_devices": [],
+            "selected_id": "CPU" if cpu_only else None,
+        }
+        vram_guard = {"backend": "uma", "free_gib": None, "total_gib": None, "gtt_free_gib": None}
+        icd_ready = False
+    else:
+        vk_env = _configure_vulkan_driver_env(
+            os.environ.copy(),
+            coopmat=getattr(args, "coopmat", False),
+            allow_env_coopmat=True,
+        )
+        vk = get_vulkan_summary(env=vk_env, device_selector=dev_sel)
+        vram_guard = get_live_vram_guard_gib(preferred_device=vk["device"])
+        icd_ready = find_default_coopmat_icd() is not None
+
+    hw = _model_rec.build_hardware_profile(
+        vk=vk,
+        mem=mem,
+        vram_guard=vram_guard,
+        platform_name=sys.platform,
+        coopmat_icd_ready=icd_ready,
+        mem_gib_override=mem_override,
+        bw_gbs_override=bw_override,
+        cpu_only=cpu_only,
+        device_selector=dev_sel,
+    )
+    try:
+        result = _model_rec.recommend_models(
+            hw, task=task, min_tps=min_tps, ctx=ctx, kv_type=kv_type, top=top
+        )
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: {exc}")
+
+    local_best = None
+    if mem_override is None and bw_override is None:
+        local_entries = _discover_local_model_entries()
+        if local_entries:
+            local_best = _model_rec.rank_local_models(
+                local_entries, hw, min_tps=min_tps, ctx=ctx, kv_type=kv_type
+            )
+    result["local_best"] = local_best
+
+    if as_json:
+        print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
+    else:
+        print(_model_rec.format_recommendations_text(result, local_best=local_best))
+
+
 def cmd_advise(args):
+    if not getattr(args, "model", None):
+        cmd_recommend(args)
+        return
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     model_path = require_model_file(args.model)
     mem = get_mem_info_gib()
@@ -1943,7 +2135,7 @@ def cmd_serve(args):
         "--alias", args.alias,
         "--host", host,
         "--port", str(args.port),
-        "-ngl", "999",
+        "-ngl", "0" if dev_sel in ("CPU", "BLAS") else "999",
         "-fa", "on",
         "--load-mode", "dio",
         "-c", str(args.ctx),
@@ -2476,9 +2668,33 @@ def main():
     pm.add_argument("dir", nargs="?", default=None)
     pm.set_defaults(fn=cmd_models)
 
+    pr = sub.add_parser("recommend", help="Recommend the best latest fast model for this machine's hardware")
+    pr.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0, CPU)")
+    pr.add_argument("--task", default="general", choices=list(_model_rec.VALID_TASKS), help="Target workload focus")
+    pr.add_argument("--min-tps", type=float, default=15.0, help="Minimum interactive decode speed floor in tokens/sec (default: 15)")
+    pr.add_argument("--ctx", type=int, default=8192, help="Target context window for KV cache budgeting (default: 8192)")
+    pr.add_argument("--kv-type", default="auto", help="KV cache type (auto, q8_0, iq4_nl, q4_0, sph3_kv, sph2_kv, f16)")
+    pr.add_argument("--top", type=int, default=3, help="Number of top model picks to display (default: 3)")
+    pr.add_argument("--coopmat", action="store_true", help="Probe via SandRunes Mesa AGX 0x6f ICD")
+    pr.add_argument("--cpu-only", action="store_true", help="Force CPU-only memory/bandwidth estimation")
+    pr.add_argument("--mem-gib", type=float, default=None, help="Override usable memory in GiB (what-if / planning)")
+    pr.add_argument("--bw-gbs", type=float, default=None, help="Override sustained memory bandwidth in GB/s (what-if / planning)")
+    pr.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    pr.set_defaults(fn=cmd_recommend)
+
     pa = sub.add_parser("advise")
-    pa.add_argument("model", help="GGUF model to inspect for quant, MoE k, loop & memory tuning advice")
-    pa.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0)")
+    pa.add_argument("model", nargs="?", default=None, help="GGUF model to inspect (omit to recommend best latest model for this machine)")
+    pa.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0, CPU)")
+    pa.add_argument("--task", default="general", choices=list(_model_rec.VALID_TASKS), help="Target workload when recommending without a model")
+    pa.add_argument("--min-tps", type=float, default=15.0, help="Minimum decode speed floor in tokens/sec when recommending")
+    pa.add_argument("--ctx", type=int, default=8192, help="Target context window when recommending")
+    pa.add_argument("--kv-type", default="auto", help="KV cache type when recommending")
+    pa.add_argument("--top", type=int, default=3, help="Number of picks when recommending")
+    pa.add_argument("--coopmat", action="store_true", help="Probe via SandRunes Mesa AGX 0x6f ICD when recommending")
+    pa.add_argument("--cpu-only", action="store_true", help="Force CPU-only estimation when recommending")
+    pa.add_argument("--mem-gib", type=float, default=None, help="Override usable memory in GiB when recommending")
+    pa.add_argument("--bw-gbs", type=float, default=None, help="Override sustained bandwidth in GB/s when recommending")
+    pa.add_argument("--json", action="store_true", help="Emit machine-readable JSON when recommending")
     pa.set_defaults(fn=cmd_advise)
 
     pw = sub.add_parser("waybar")

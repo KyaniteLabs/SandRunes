@@ -80,9 +80,10 @@ package() {
   ln -sf sandrune     "${pkgdir}/usr/bin/sandrunes"
   ln -sf sandrune-tui "${pkgdir}/usr/bin/sandrunes-tui"
 
-  # SandRunes Python runtime modules for `sandrune bootstrap`
+  # SandRunes Python runtime modules for `sandrune bootstrap` & `sandrune recommend`
   install -dm755 "${pkgdir}/usr/share/sandrune/python/tools/sandrune/evolve"
   install -dm755 "${pkgdir}/usr/share/sandrune/python/tools/sandrune/verify_spirv"
+  install -Dm644 tools/sandrune/model_recommender.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/model_recommender.py"
   install -Dm644 tools/sandrune/sandrune_evolve.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/sandrune_evolve.py"
   for pyf in tools/sandrune/evolve/*.py; do
     [[ "$(basename "$pyf")" == test_* ]] && continue
