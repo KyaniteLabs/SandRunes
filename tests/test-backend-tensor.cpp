@@ -735,6 +735,371 @@ static bool test_mock() {
         test_mock_memset(false);
 }
 
+static bool test_async_copy(ggml_backend_dev_t dev) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+    if (!backend) {
+        return false;
+    }
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead()*8 + ggml_graph_overhead() + 1024;
+    params.no_alloc = true;
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    const int64_t n = 1024*1024;
+    ggml_tensor * src = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n);
+    ggml_tensor * dst = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n);
+    ggml_tensor * out = ggml_scale(ctx.get(), dst, 2.0f);
+    if (!ggml_backend_supports_op(backend.get(), out)) {
+        return true;
+    }
+    ggml_cgraph * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    if (!buffer) {
+        return false;
+    }
+
+    // Unpinned uploads can synchronize internally and hide missing queue dependencies.
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+    ggml_backend_buffer_ptr host_buffer(host_buft ? ggml_backend_buft_alloc_buffer(host_buft, n*sizeof(float)) : nullptr);
+    if (host_buft && !host_buffer) {
+        return false;
+    }
+    std::vector<float> input_storage(host_buft ? 0 : n), output(n);
+    float * input = host_buffer ? (float *) ggml_backend_buffer_get_base(host_buffer.get()) : input_storage.data();
+    for (bool compute : {false, true}) {
+        for (int run = 0; run < 8; ++run) {
+            for (int64_t i = 0; i < n; ++i) {
+                input[i] = float(1 + run + i % 127);
+            }
+            // The upload uses the transfer queue on some backends, while the copy uses the compute queue.
+            ggml_backend_tensor_set_async(backend.get(), src, input, 0, ggml_nbytes(src));
+            ggml_backend_tensor_copy_async(backend.get(), backend.get(), src, dst);
+            if (compute && ggml_backend_graph_compute_async(backend.get(), graph) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            ggml_backend_synchronize(backend.get());
+            ggml_backend_tensor_get(compute ? out : dst, output.data(), 0, ggml_nbytes(dst));
+            const float scale = compute ? 2.0f : 1.0f;
+            for (int64_t i = 0; i < n; ++i) {
+                if (output[i] != scale*input[i]) {
+                    fprintf(stderr, "async copy: compute=%d run=%d index=%lld got=%g expected=%g\n", compute, run, (long long) i, output[i], scale*input[i]);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Reverse order: device-to-device copy followed by a pinned upload to the same destination.
+    // On dedicated-transfer-queue devices, the upload must execute after the earlier copy.
+    for (int run = 0; run < 4; ++run) {
+        for (int64_t i = 0; i < n; ++i) {
+            input[i] = float(100 + run + i % 97);
+        }
+        ggml_backend_tensor_set(src, input, 0, ggml_nbytes(src));
+        for (int64_t i = 0; i < n; ++i) {
+            input[i] = float(500 + run + i % 83);
+        }
+        ggml_backend_tensor_copy_async(backend.get(), backend.get(), src, dst);
+        ggml_backend_tensor_set_async(backend.get(), dst, input, 0, ggml_nbytes(dst));
+        ggml_backend_synchronize(backend.get());
+        ggml_backend_tensor_get(dst, output.data(), 0, ggml_nbytes(dst));
+        for (int64_t i = 0; i < n; ++i) {
+            if (output[i] != input[i]) {
+                fprintf(stderr, "async reverse order: run=%d index=%lld got=%g expected=%g\n", run, (long long) i, output[i], input[i]);
+                return false;
+            }
+        }
+    }
+
+    // Two distinct backend contexts on the same device: copy must observe pending async uploads on backend_src.
+    ggml_backend_ptr backend2(ggml_backend_dev_init(dev, nullptr));
+    if (backend2) {
+        for (int run = 0; run < 4; ++run) {
+            for (int64_t i = 0; i < n; ++i) {
+                input[i] = float(900 + run + i % 71);
+            }
+            ggml_backend_tensor_set_async(backend.get(), src, input, 0, ggml_nbytes(src));
+            ggml_backend_tensor_copy_async(backend.get(), backend2.get(), src, dst);
+            ggml_backend_synchronize(backend2.get());
+            ggml_backend_tensor_get(dst, output.data(), 0, ggml_nbytes(dst));
+            for (int64_t i = 0; i < n; ++i) {
+                if (output[i] != input[i]) {
+                    fprintf(stderr, "async two-context copy: run=%d index=%lld got=%g expected=%g\n", run, (long long) i, output[i], input[i]);
+                    return false;
+                }
+            }
+            ggml_backend_synchronize(backend.get());
+        }
+
+        // Cross-context pinned readback -> upload: copy_async(backend, backend2, pinned, dst)
+        // must observe pending get_async on backend before backend2 uploads from pinned host memory.
+        if (host_buffer) {
+            ggml_init_params hp {};
+            hp.mem_size = ggml_tensor_overhead() * 4;
+            hp.no_alloc = true;
+            ggml_context_ptr hctx(ggml_init(hp));
+            if (!hctx) {
+                return false;
+            }
+            ggml_tensor * pinned_t = ggml_new_tensor_1d(hctx.get(), GGML_TYPE_F32, n);
+            if (ggml_backend_tensor_alloc(host_buffer.get(), pinned_t, ggml_backend_buffer_get_base(host_buffer.get())) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            std::vector<float> expected(n);
+            for (int run = 0; run < 4; ++run) {
+                for (int64_t i = 0; i < n; ++i) {
+                    expected[i] = float(1300 + run + i % 67);
+                }
+                ggml_backend_tensor_set(src, expected.data(), 0, ggml_nbytes(src));
+                ggml_backend_tensor_get_async(backend.get(), src, pinned_t->data, 0, ggml_nbytes(pinned_t));
+                ggml_backend_tensor_copy_async(backend.get(), backend2.get(), pinned_t, dst);
+                ggml_backend_synchronize(backend2.get());
+                ggml_backend_tensor_get(dst, output.data(), 0, ggml_nbytes(dst));
+                for (int64_t i = 0; i < n; ++i) {
+                    if (output[i] != expected[i]) {
+                        fprintf(stderr, "async cross-context pinned readback->copy: run=%d index=%lld got=%g expected=%g\n",
+                                run, (long long) i, output[i], expected[i]);
+                        return false;
+                    }
+                }
+                ggml_backend_synchronize(backend.get());
+            }
+
+            // Direct async set/get on a tensor allocated in Vulkan's pinned host buffer
+            // (gated to Vulkan because other backends such as CUDA require device-buffer tensors).
+            if (strncmp(ggml_backend_dev_name(dev), "Vulkan", 6) == 0 &&
+                ggml_backend_buffer_get_type(host_buffer.get()) == host_buft) {
+                std::vector<float> host_in(n), host_out(n);
+                for (int64_t i = 0; i < n; ++i) {
+                    host_in[i] = float(1700 + i % 59);
+                }
+                ggml_backend_tensor_set_async(backend.get(), pinned_t, host_in.data(), 0, ggml_nbytes(pinned_t));
+                ggml_backend_tensor_get_async(backend.get(), pinned_t, host_out.data(), 0, ggml_nbytes(pinned_t));
+                ggml_backend_synchronize(backend.get());
+                for (int64_t i = 0; i < n; ++i) {
+                    if (host_out[i] != host_in[i]) {
+                        fprintf(stderr, "async pinned host set/get mismatch: index=%lld got=%g expected=%g\n",
+                                (long long) i, host_out[i], host_in[i]);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    // Packed SoA Q4_0 full-copy and aligned subview async copy regression.
+    // Must use WEIGHTS buffer usage so eligible Vulkan devices actually pack into Q4_0_SB8.
+    {
+        ggml_init_params qp {};
+        qp.mem_size = ggml_tensor_overhead() * 16 + ggml_graph_overhead();
+        qp.no_alloc = true;
+        ggml_context_ptr qctx(ggml_init(qp));
+        if (!qctx) {
+            return false;
+        }
+        ggml_tensor * q_src = ggml_new_tensor_2d(qctx.get(), GGML_TYPE_Q4_0, 1024, 8);
+        ggml_tensor * q_dst = ggml_new_tensor_2d(qctx.get(), GGML_TYPE_Q4_0, 1024, 8);
+        const size_t half_bytes = 4 * q_src->nb[1];
+        ggml_tensor * q_src_sub = ggml_view_2d(qctx.get(), q_src, 1024, 4, q_src->nb[1], half_bytes);
+        ggml_tensor * q_dst_sub = ggml_view_2d(qctx.get(), q_dst, 1024, 4, q_dst->nb[1], 0);
+        ggml_backend_buffer_ptr qbuf(ggml_backend_alloc_ctx_tensors(qctx.get(), backend.get()));
+        if (!qbuf) {
+            return false;
+        }
+        ggml_backend_buffer_set_usage(qbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        const size_t qbytes = ggml_nbytes(q_src);
+        std::vector<uint8_t> src_bytes(qbytes), init_dst(qbytes), got_bytes(qbytes);
+        for (size_t i = 0; i < qbytes; ++i) {
+            src_bytes[i] = (uint8_t) ((i * 37u + 11u) & 0xffu);
+            init_dst[i]  = (uint8_t) ((i * 53u + 7u) & 0xffu);
+        }
+        // Keep every Q4_0 block's 2-byte FP16 scale finite and non-NaN (0x3400..0x3bff).
+        for (size_t off = 0; off + 18 <= qbytes; off += 18) {
+            uint16_t d_src = (uint16_t) (0x3400u + ((off / 18u) & 0x3ffu));
+            uint16_t d_dst = (uint16_t) (0x3600u + ((off / 18u) & 0x3ffu));
+            memcpy(src_bytes.data() + off, &d_src, sizeof(d_src));
+            memcpy(init_dst.data() + off, &d_dst, sizeof(d_dst));
+        }
+        ggml_backend_tensor_set(q_src, src_bytes.data(), 0, qbytes);
+        ggml_backend_tensor_set(q_dst, init_dst.data(), 0, qbytes);
+        ggml_backend_tensor_copy_async(backend.get(), backend.get(), q_src, q_dst);
+        ggml_backend_synchronize(backend.get());
+        ggml_backend_tensor_get(q_dst, got_bytes.data(), 0, qbytes);
+        if (memcmp(got_bytes.data(), src_bytes.data(), qbytes) != 0) {
+            fprintf(stderr, "async Q4_0 full packed copy mismatch\n");
+            return false;
+        }
+
+        // Also execute a MUL_MAT on q_dst vs q_src to verify GPU packed layout matches provenance.
+        ggml_init_params mp {};
+        mp.mem_size = ggml_tensor_overhead() * 8 + ggml_graph_overhead();
+        mp.no_alloc = true;
+        ggml_context_ptr mctx(ggml_init(mp));
+        if (!mctx) {
+            return false;
+        }
+        ggml_tensor * vec = ggml_new_tensor_1d(mctx.get(), GGML_TYPE_F32, 1024);
+        ggml_tensor * mm_src = ggml_mul_mat(mctx.get(), q_src, vec);
+        ggml_tensor * mm_dst = ggml_mul_mat(mctx.get(), q_dst, vec);
+        if (ggml_backend_supports_op(backend.get(), mm_src)) {
+            ggml_backend_buffer_ptr mbuf(ggml_backend_alloc_ctx_tensors(mctx.get(), backend.get()));
+            if (!mbuf) {
+                return false;
+            }
+            std::vector<float> v_in(1024, 0.125f), r_src(8), r_dst(8);
+            ggml_backend_tensor_set(vec, v_in.data(), 0, ggml_nbytes(vec));
+            ggml_cgraph * mg = ggml_new_graph(mctx.get());
+            ggml_build_forward_expand(mg, mm_src);
+            ggml_build_forward_expand(mg, mm_dst);
+            if (ggml_backend_graph_compute(backend.get(), mg) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            ggml_backend_tensor_get(mm_src, r_src.data(), 0, ggml_nbytes(mm_src));
+            ggml_backend_tensor_get(mm_dst, r_dst.data(), 0, ggml_nbytes(mm_dst));
+            if (memcmp(r_src.data(), r_dst.data(), ggml_nbytes(mm_src)) != 0) {
+                fprintf(stderr, "async Q4_0 packed MUL_MAT mismatch after full copy\n");
+                return false;
+            }
+        }
+
+        // Aligned subview copy: copy rows [4..8) of q_src into rows [0..4) of q_dst.
+        ggml_backend_tensor_set(q_dst, init_dst.data(), 0, qbytes);
+        ggml_backend_tensor_copy_async(backend.get(), backend.get(), q_src_sub, q_dst_sub);
+        ggml_backend_synchronize(backend.get());
+        ggml_backend_tensor_get(q_dst, got_bytes.data(), 0, qbytes);
+        if (memcmp(got_bytes.data(), src_bytes.data() + half_bytes, half_bytes) != 0 ||
+            memcmp(got_bytes.data() + half_bytes, init_dst.data() + half_bytes, half_bytes) != 0) {
+            fprintf(stderr, "async Q4_0 aligned subview packed copy mismatch\n");
+            return false;
+        }
+    }
+
+    // Nonzero-UID scheduler graph replay must observe in-place op_params mutations (e.g. ggml_rope_set_offset)
+    // while executing explicitly on Vulkan (gated to Vulkan because CUDA Graphs skip comparison on equal UIDs).
+    if (strncmp(ggml_backend_dev_name(dev), "Vulkan", 6) == 0) {
+        ggml_init_params rp {};
+        rp.mem_size = ggml_tensor_overhead() * 16 + ggml_graph_overhead();
+        rp.no_alloc = true;
+        ggml_context_ptr rctx(ggml_init(rp));
+        if (!rctx) {
+            return false;
+        }
+        ggml_tensor * x   = ggml_new_tensor_3d(rctx.get(), GGML_TYPE_F32, 64, 2, 1);
+        ggml_tensor * pos = ggml_new_tensor_1d(rctx.get(), GGML_TYPE_I32, 1);
+        ggml_set_input(x);
+        ggml_set_input(pos);
+        ggml_tensor * rop = ggml_rope_ext(rctx.get(), x, pos, nullptr, 32, 0, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_set_output(rop);
+        if (ggml_backend_supports_op(backend.get(), rop)) {
+            ggml_backend_ptr cpu_backend;
+            std::vector<ggml_backend_t> backends;
+            backends.push_back(backend.get());
+            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                if (!cpu_dev) {
+                    return false;
+                }
+                cpu_backend.reset(ggml_backend_dev_init(cpu_dev, nullptr));
+                if (!cpu_backend) {
+                    return false;
+                }
+                backends.push_back(cpu_backend.get());
+            }
+            ggml_backend_sched_t sched = ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), GGML_DEFAULT_GRAPH_SIZE, false, true);
+            if (!sched) {
+                return false;
+            }
+            ggml_cgraph * rgraph = ggml_new_graph(rctx.get());
+            ggml_build_forward_expand(rgraph, rop);
+            ggml_backend_sched_set_tensor_backend(sched, x, backend.get());
+            ggml_backend_sched_set_tensor_backend(sched, pos, backend.get());
+            ggml_backend_sched_set_tensor_backend(sched, rop, backend.get());
+            if (!ggml_backend_sched_alloc_graph(sched, rgraph)) {
+                ggml_backend_sched_free(sched);
+                return false;
+            }
+            if (ggml_backend_sched_get_tensor_backend(sched, rop) != backend.get()) {
+                fprintf(stderr, "nonzero-UID replay test failed to schedule ROPE on target backend\n");
+                ggml_backend_sched_free(sched);
+                return false;
+            }
+            std::vector<float> x_in(128), out0(128), out16(128), out16_ref(128);
+            for (size_t i = 0; i < x_in.size(); ++i) {
+                x_in[i] = float(1 + (i % 13)) * 0.25f;
+            }
+            int32_t p_in = 3;
+            ggml_backend_tensor_set(x, x_in.data(), 0, ggml_nbytes(x));
+            ggml_backend_tensor_set(pos, &p_in, 0, ggml_nbytes(pos));
+
+            // Run 3 times (warmup, capture, replay) with offset 0 via nonzero-UID scheduler split.
+            ggml_rope_set_offset(rop, 0);
+            for (int iter = 0; iter < 3; ++iter) {
+                ggml_backend_tensor_set(x, x_in.data(), 0, ggml_nbytes(x));
+                ggml_backend_tensor_set(pos, &p_in, 0, ggml_nbytes(pos));
+                if (ggml_backend_sched_graph_compute(sched, rgraph) != GGML_STATUS_SUCCESS) {
+                    ggml_backend_sched_free(sched);
+                    return false;
+                }
+            }
+            ggml_backend_tensor_get(rop, out0.data(), 0, ggml_nbytes(rop));
+
+            // Mutate op_params in place without reallocating or changing split UID.
+            ggml_rope_set_offset(rop, 16);
+            ggml_backend_tensor_set(x, x_in.data(), 0, ggml_nbytes(x));
+            ggml_backend_tensor_set(pos, &p_in, 0, ggml_nbytes(pos));
+            if (ggml_backend_sched_graph_compute(sched, rgraph) != GGML_STATUS_SUCCESS) {
+                ggml_backend_sched_free(sched);
+                return false;
+            }
+            ggml_backend_tensor_get(rop, out16.data(), 0, ggml_nbytes(rop));
+            ggml_backend_sched_free(sched);
+
+            // Compute fresh single-run reference with offset 16 directly on backend.
+            ggml_context_ptr ref_ctx(ggml_init(rp));
+            if (!ref_ctx) {
+                return false;
+            }
+            ggml_tensor * rx   = ggml_new_tensor_3d(ref_ctx.get(), GGML_TYPE_F32, 64, 2, 1);
+            ggml_tensor * rpos = ggml_new_tensor_1d(ref_ctx.get(), GGML_TYPE_I32, 1);
+            ggml_tensor * rrop = ggml_rope_ext(ref_ctx.get(), rx, rpos, nullptr, 32, 0, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            ggml_rope_set_offset(rrop, 16);
+            ggml_backend_buffer_ptr ref_buf(ggml_backend_alloc_ctx_tensors(ref_ctx.get(), backend.get()));
+            if (!ref_buf) {
+                return false;
+            }
+            ggml_backend_tensor_set(rx, x_in.data(), 0, ggml_nbytes(rx));
+            ggml_backend_tensor_set(rpos, &p_in, 0, ggml_nbytes(rpos));
+            ggml_cgraph * ref_graph = ggml_new_graph(ref_ctx.get());
+            ggml_build_forward_expand(ref_graph, rrop);
+            if (ggml_backend_graph_compute(backend.get(), ref_graph) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            ggml_backend_tensor_get(rrop, out16_ref.data(), 0, ggml_nbytes(rrop));
+
+            bool diff = false;
+            for (size_t i = 0; i < out0.size(); ++i) {
+                if (out0[i] != out16[i]) {
+                    diff = true;
+                }
+                if (out16[i] != out16_ref[i]) {
+                    fprintf(stderr, "nonzero-UID replay offset-16 mismatch vs ref: index=%zu got=%g expected=%g\n",
+                            i, out16[i], out16_ref[i]);
+                    return false;
+                }
+            }
+            if (!diff) {
+                fprintf(stderr, "nonzero-UID replay ignored ggml_rope_set_offset mutation\n");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -747,7 +1112,7 @@ int main() {
         const char * name = ggml_backend_dev_name(dev);
         ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
 
-        const bool ok = test_buft(buft);
+        const bool ok = test_buft(buft) && test_async_copy(dev);
         printf("%s %s\n", name, ok ? "PASSED" : "FAILED");
         if (ok) {
             n_ok++;

@@ -77,6 +77,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <shared_mutex>
 #include <mutex>
 #include <future>
@@ -935,6 +936,7 @@ struct vk_device_struct {
     PFN_vkGetDeviceFaultInfoEXT pfn_vkGetDeviceFaultInfoEXT {};
 
     bool serialize_submissions {};
+    bool limit_pending_work {};
 
     const ggml_cgraph * diag_cgraph {};
     int diag_prev_start = -1;
@@ -1324,6 +1326,7 @@ struct vk_device_struct {
     std::map<std::string, uint64_t> fusion_counts;
     bool disable_descriptor_reuse;
     std::atomic<uint64_t> buffer_destroy_count {};
+    std::atomic<uint64_t> soa_layout_gen {};
     bool disable_stream_k;
     bool force_stream_k;
     bool disable_host_visible_vidmem;
@@ -1388,8 +1391,8 @@ struct vk_subbuffer {
 };
 
 struct vk_semaphore {
-    vk::Semaphore s;
-    uint64_t value;
+    vk::Semaphore s {};
+    uint64_t value {};
 };
 
 struct vk_event {
@@ -1564,6 +1567,86 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+// Command buffer reuse: a repeated graph replays the command buffers captured on its second run.
+// Compact deduped snapshot of a ggml_tensor covering every field that can affect Vulkan execution
+// (type, buffer, buffer usage, ne, nb, op, op_params, flags, src, view_src, view_offs, data, extra).
+struct vk_graph_tensor_snap {
+    static constexpr size_t body_offset = offsetof(ggml_tensor, buffer);
+    static constexpr size_t body_size   = offsetof(ggml_tensor, name) - offsetof(ggml_tensor, buffer);
+    static_assert(
+        body_size == sizeof(ggml_tensor::buffer) + sizeof(ggml_tensor::ne) + sizeof(ggml_tensor::nb) +
+                     sizeof(ggml_tensor::op) + sizeof(ggml_tensor::op_params) + sizeof(ggml_tensor::flags) +
+                     sizeof(ggml_tensor::src) + sizeof(ggml_tensor::view_src) + sizeof(ggml_tensor::view_offs) +
+                     sizeof(ggml_tensor::data),
+        "unexpected padding inside ggml_tensor body slice");
+
+    const ggml_tensor * ptr;
+    ggml_type type;
+    ggml_backend_buffer_usage buf_usage;
+    void * extra;
+    uint8_t body[body_size];
+};
+
+struct vk_graph_node_check {
+    const ggml_tensor * node_ptr;
+    // cached hash slot in cgraph->visited_hash_set for O(1) use_count verification
+    size_t use_count_hash_pos;
+    int32_t use_count;
+};
+
+// everything one capture owns; the descriptor sets and command buffers are freed with their pools
+struct vk_graph_resources {
+    vk_command_pool cmd_pool;
+    std::vector<vk::DescriptorPool> descriptor_pools;
+    std::vector<vk::DescriptorSet> descriptor_sets;
+    // in submission order
+    std::vector<vk::CommandBuffer> cmd_buffers;
+    // the almost-ready fence is signaled after this many command buffers (0 for none)
+    size_t almost_ready_count = 0;
+
+    void destroy(vk::Device & dev) {
+        if (cmd_pool.pool) {
+            cmd_pool.destroy(dev);
+        }
+        for (auto & pool : descriptor_pools) {
+            dev.destroyDescriptorPool(pool);
+        }
+        descriptor_pools.clear();
+        descriptor_sets.clear();
+        cmd_buffers.clear();
+        almost_ready_count = 0;
+    }
+};
+
+struct vk_cached_graph {
+    uint64_t uid = 0;
+    uint64_t mutation_gen = 0;
+    ggml_cgraph_eval_order order = GGML_CGRAPH_EVAL_ORDER_LEFT_TO_RIGHT;
+    // a capture was started for the current graph
+    bool warmup_complete = false;
+    // submitted and not waited on yet; without SIMULTANEOUS_USE the command buffers can't be resubmitted until then
+    bool in_flight = false;
+    // the graph does something a replay can't repeat, so don't capture it until the graph changes
+    bool disabled = false;
+    // the capture missed part of the graph; try again on the next computation
+    bool capture_aborted = false;
+    // the device's fusion setting when the nodes were last compared, since a capture contains the fusion decisions
+    bool disable_fusion = false;
+    // the context's lookup count at this graph's last lookup, to find the least recently used graph
+    uint64_t last_use = 0;
+
+    std::vector<vk_graph_node_check> node_checks;
+    std::vector<vk_graph_tensor_snap> node_snaps;
+    // deduped non-node sources and transitive view_src bases, ordered topologically after their referrers
+    std::vector<vk_graph_tensor_snap> ext_snaps;
+
+    vk_graph_resources resources;
+
+    // buffer_destroy_count and soa_layout_gen when the capture started; any change since then invalidates the capture
+    uint64_t destroy_count_at_capture = 0;
+    uint64_t soa_layout_gen_at_capture = 0;
+};
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1583,6 +1666,7 @@ struct ggml_backend_vk_context {
     bool prealloc_mmid_groups_need_sync {};
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
+    bool fence_pending {};
     bool almost_ready_fence_pending {};
     // Set before op_add and unset after op_rms_norm to indicate that the add should
     // write partial sums to accumulate the square of the vector components
@@ -1590,6 +1674,7 @@ struct ggml_backend_vk_context {
     bool do_add_rms_partials;
 
     uint64_t last_total_flops {UINT64_MAX};
+    uint64_t pending_flops {};
 
     // Cache most recent tensor that was converted into prealloc_y, and what pipeline it used to convert.
     vk_pipeline_struct * prealloc_y_last_pipeline_used {};
@@ -1613,7 +1698,7 @@ struct ggml_backend_vk_context {
     vk_context_ref compute_ctx;
 
     vk_context_ref transfer_ctx;
-    vk_semaphore transfer_semaphore;
+    vk_semaphore transfer_semaphore {};
     uint64_t transfer_semaphore_last_submitted {};
 
     std::vector<vk_context_ref> tensor_ctxs;
@@ -1628,6 +1713,13 @@ struct ggml_backend_vk_context {
 
     vk_command_pool compute_cmd_pool;
     vk_command_pool transfer_cmd_pool;
+
+    // captured graphs, keyed by the graph's first node
+    std::unordered_map<const void *, std::unique_ptr<vk_cached_graph>> vk_graphs;
+    uint64_t vk_graph_lookup_count = 0;
+    vk_cached_graph * active_capture_graph = nullptr;
+    // pools of dropped captures, freed after the next synchronize
+    std::vector<vk_graph_resources> vk_graphs_retired;
 
     // number of additional consecutive nodes that are being fused with the
     // node currently being processed
