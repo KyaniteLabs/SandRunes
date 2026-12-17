@@ -997,7 +997,7 @@ class TestTuiRecommendAndCodeMode(unittest.TestCase):
         self.assertIs(sandrune_tui._recommend_line_for(snap), line)
         for view in ("overview", "models", "fleet", "evolve"):
             for width in (50, 80, 100):
-                out = sandrune_tui.render_once(self._sample_snapshot(), use_color=False, view=view, wave_mode=1, width=width)
+                out = sandrune_tui.render_once(self._sample_snapshot(), use_color=False, view=view, width=width)
                 for ln in out.splitlines():
                     self.assertLessEqual(len(ln), width, f"overflow view={view} width={width}: {ln!r}")
         out = sandrune_tui.render_once(self._sample_snapshot(), use_color=False, view="overview", width=80)
