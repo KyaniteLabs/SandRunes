@@ -365,6 +365,7 @@ struct llama_moe_cache::impl {
     };
 
     struct binding {
+        int32_t id;           // device
         int32_t il;
         int32_t ip;           // index of the bank
         ggml_tensor * cached; // view of the bank used in place of the host experts
@@ -389,7 +390,9 @@ struct llama_moe_cache::impl {
     std::vector<device> devices;
     std::vector<group> groups;
     std::vector<layer> layers;
-    std::unordered_map<const ggml_tensor *, binding> bindings; // host experts -> cached experts
+    // host experts -> cached experts, one binding for each device that caches them
+    // the layers that share their experts (e.g. the loop passes of inkling2_loop) can be on different devices with a layer split
+    std::unordered_map<const ggml_tensor *, std::vector<binding>> bindings;
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
 
     std::vector<int32_t> ids;
@@ -642,7 +645,7 @@ struct llama_moe_cache::impl {
                             ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
                         ggml_format_name(bound[k], "moe_cache.%s", scale->name);
                     }
-                    bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
+                    set_binding(l.experts[ip], { g.id, il, (int32_t) ip, cached, bound });
                 }
                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
@@ -817,26 +820,54 @@ struct llama_moe_cache::impl {
         return layers[il].cpu_map;
     }
 
-    ggml_tensor * get_experts(const ggml_tensor * w) const {
-        const auto it = bindings.find(w);
-        return it != bindings.end() ? it->second.cached : nullptr;
+    void set_binding(const ggml_tensor * w, const binding & b) {
+        std::vector<binding> & bs = bindings[w];
+        const auto it = std::find_if(bs.begin(), bs.end(), [&](const binding & o) { return o.id == b.id; });
+        if (it != bs.end()) {
+            *it = b;
+        } else {
+            bs.push_back(b);
+        }
     }
 
-    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
+    const binding * find_binding_dev(const ggml_tensor * w, int32_t id) const {
         const auto it = bindings.find(w);
-        return it != bindings.end() ? it->second.scales[kind] : nullptr;
+        if (it == bindings.end()) {
+            return nullptr;
+        }
+        const auto ib = std::find_if(it->second.begin(), it->second.end(), [&](const binding & b) { return b.id == id; });
+        return ib != it->second.end() ? &*ib : nullptr;
+    }
+
+    // the binding of w on the device of layer il
+    const binding * find_binding(const ggml_tensor * w, int32_t il) const {
+        if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+            return nullptr;
+        }
+        return find_binding_dev(w, groups[layers[il].ig].id);
+    }
+
+    ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const {
+        const binding * pb = find_binding(w, il);
+        return pb != nullptr ? pb->cached : nullptr;
+    }
+
+    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const {
+        const binding * pb = find_binding(w, il);
+        return pb != nullptr ? pb->scales[kind] : nullptr;
     }
 
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
-        const auto it = bindings.find(w);
-        if (it == bindings.end()) {
+        const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return d.backend == backend; });
+        if (it_dev == devices.end()) {
             return 0;
         }
-        const binding & b = it->second;
+        const binding * pb = find_binding_dev(w, (int32_t) (it_dev - devices.begin()));
+        if (pb == nullptr) {
+            return 0;
+        }
+        const binding & b = *pb;
         const group & g = groups[layers[b.il].ig];
-        if (backend != devices[g.id].backend) {
-            return 0;
-        }
 
         // large batches only read the cache, so the experts used in generation stay in it
         const int32_t * slots = g.lru.slot_map[b.il];
@@ -993,8 +1024,19 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const
 
 llama_moe_cache::~llama_moe_cache() = default;
 
-ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
-    return pimpl->get_experts(w);
+ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w, int32_t il) const {
+    return pimpl->get_experts(w, il);
+}
+
+std::vector<ggml_tensor *> llama_moe_cache::get_experts_all(const ggml_tensor * w) const {
+    std::vector<ggml_tensor *> res;
+    const auto it = pimpl->bindings.find(w);
+    if (it != pimpl->bindings.end()) {
+        for (const auto & b : it->second) {
+            res.push_back(b.cached);
+        }
+    }
+    return res;
 }
 
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
@@ -1016,13 +1058,13 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         if (w == nullptr) {
             continue;
         }
-        ggml_tensor * experts = pimpl->get_experts(w);
+        ggml_tensor * experts = pimpl->get_experts(w, il);
         if (experts == nullptr) {
             return {};
         }
         // the device of the cache must compute the matmul, else the scheduler copies the cache to another backend
-        ggml_tensor * w_s = g.get_weight_scale(w) ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr;
-        ggml_tensor * x_s = g.get_input_scale(w)  ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : nullptr;
+        ggml_tensor * w_s = g.get_weight_scale(w) ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : nullptr;
+        ggml_tensor * x_s = g.get_input_scale(w)  ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT, il)  : nullptr;
         ggml_tensor * b   = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0], w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
         if (!ggml_backend_supports_op(pimpl->backend(il), ggml_mul_mat_id_ext(ctx0, experts, b, selected_experts, w_s, x_s))) {
             return {};
@@ -1051,8 +1093,8 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     // Visit both cached weight views first to keep the gate and up matmuls adjacent for fusion.
     if (layer.gate_exps && layer.up_exps) {
-        ggml_tensor * gate = pimpl->get_experts(layer.gate_exps);
-        ggml_tensor * up   = pimpl->get_experts(layer.up_exps);
+        ggml_tensor * gate = pimpl->get_experts(layer.gate_exps, il);
+        ggml_tensor * up   = pimpl->get_experts(layer.up_exps, il);
         if (gate && up) {
             ggml_build_forward_order(g.gf, gate);
             ggml_build_forward_order(g.gf, up);
@@ -1085,8 +1127,8 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
     return experts;
 }
 
-ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
-    return pimpl->get_scales(w, kind);
+ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const {
+    return pimpl->get_scales(w, kind, il);
 }
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
