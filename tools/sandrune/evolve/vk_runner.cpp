@@ -883,7 +883,13 @@ static void dequant_row(const std::string& qtype, const uint8_t* row_ptr, int K,
         throw std::runtime_error("Invalid K <= 0 in dequant_row");
     }
     out.resize(size_t(K));
-    if (qtype == "f16") {
+    if (qtype == "f32") {
+        for (int i = 0; i < K; ++i) {
+            float value;
+            std::memcpy(&value, row_ptr + size_t(i) * sizeof(value), sizeof(value));
+            out[i] = double(value);
+        }
+    } else if (qtype == "f16") {
         const uint16_t* p = reinterpret_cast<const uint16_t*>(row_ptr);
         for (int i = 0; i < K; ++i) out[i] = double(f16_to_f32(p[i]));
     } else if (qtype == "q4_0") {
@@ -1120,7 +1126,12 @@ static void generate_a_host(const std::string& qtype, int M, int K, uint32_t see
     std::uniform_int_distribution<int> dist_sc(0, 15);
     std::uniform_real_distribution<float> dist_d(0.005f, 0.035f);
 
-    if (qtype == "f16") {
+    if (qtype == "f32") {
+        for (size_t i = 0; i < size_t(M) * K; ++i) {
+            float value = (int(dist_byte(rng)) - 128) / 128.0f;
+            std::memcpy(out_bytes.data() + i * sizeof(value), &value, sizeof(value));
+        }
+    } else if (qtype == "f16") {
         uint16_t* p = reinterpret_cast<uint16_t*>(out_bytes.data());
         for (size_t i = 0; i < size_t(M) * K; ++i) {
             float v = (int(dist_byte(rng)) - 128) / 128.0f;
@@ -1778,20 +1789,26 @@ static ParityStats verify_parity(
         dequant_row(qtype, a_bytes.data() + size_t(r) * rbytes, K, a_row);
         for (int c : cols) {
             const double* brow = b_f64.data() + size_t(c) * K;
-            double acc = 0.0;
-            for (int k = 0; k < K; ++k) acc += a_row[k] * brow[k];
+            double acc = 0.0, sum_abs = 0.0;
+            for (int k = 0; k < K; ++k) {
+                const double product = a_row[k] * brow[k];
+                acc += product;
+                sum_abs += std::abs(product);
+            }
             double got = double(gpu_out[size_t(c) * M + r]);
             double diff = std::abs(got - acc);
             err_sq += diff * diff;
             ref_sq += acc * acc;
             ps.max_abs = std::max(ps.max_abs, diff);
-            double rel = diff / std::max(1e-6, std::abs(acc));
+            // FP16 dequantization error scales with the terms even when they cancel.
+            const double scale = std::max({1e-6, std::abs(acc), std::ldexp(sum_abs, -8)});
+            double rel = diff / scale;
             ps.max_rel = std::max(ps.max_rel, rel);
             ps.checked_elems++;
         }
     }
     ps.nmse = (ref_sq > 0.0) ? (err_sq / ref_sq) : err_sq;
-    ps.ok = (ps.nan_inf == 0) && (ps.nmse < 5e-4);
+    ps.ok = (ps.nan_inf == 0) && (ps.nmse < 5e-4) && (ps.max_rel < 0.05);
     return ps;
 }
 
@@ -2079,6 +2096,7 @@ int main(int argc, char** argv) {
     double max_vram_mib = 150.0;
     int device_index = 0;
     std::string device_match = "";
+    std::string expected_device_uuid;
     int warmup = 3;
     int iters = 10;
     int rounds = 6;
@@ -2107,6 +2125,7 @@ int main(int argc, char** argv) {
             else if (a == "--max-vram-mib") max_vram_mib = parse_strict_double(need("--max-vram-mib"), "--max-vram-mib");
             else if (a == "--device-index") device_index = parse_strict_int(need("--device-index"), "--device-index");
             else if (a == "--device-match") device_match = need("--device-match");
+            else if (a == "--device-uuid") expected_device_uuid = need("--device-uuid");
             else if (a == "--warmup") warmup = parse_strict_int(need("--warmup"), "--warmup");
             else if (a == "--iters") iters = parse_strict_int(need("--iters"), "--iters");
             else if (a == "--rounds") rounds = parse_strict_int(need("--rounds"), "--rounds");
@@ -2276,6 +2295,9 @@ int main(int argc, char** argv) {
             device_uuid += "0123456789abcdef"[byte >> 4];
             device_uuid += "0123456789abcdef"[byte & 15];
         }
+        if (!expected_device_uuid.empty() && expected_device_uuid != device_uuid) {
+            throw std::runtime_error("selected Vulkan device UUID differs from the probed profile");
+        }
 
         uint32_t ext_count = 0;
         vk.vkEnumerateDeviceExtensionProperties(pd, nullptr, &ext_count, nullptr);
@@ -2429,7 +2451,7 @@ int main(int argc, char** argv) {
         }
         const VkDeviceSize buf_a_total_bytes = (pool_slots > 1) ? (VkDeviceSize(pool_slots) * aligned_a_bytes) : VkDeviceSize(a_bytes);
         const uint64_t cold_pool_allocated_bytes = uint64_t(a_bytes) * uint64_t(pool_slots);
-        constexpr uint64_t kColdDramThresholdBytes = 64ULL * 1024ULL * 1024ULL;
+        constexpr uint64_t kColdDramThresholdBytes = 256ULL << 20;
 
         ScopedGpuBuf buf_a = create_buf(vk, dev, mp, vt, buf_a_total_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         ScopedGpuBuf buf_b = create_buf(vk, dev, mp, vt, b_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -2572,7 +2594,7 @@ int main(int argc, char** argv) {
         double gflops_work = 2.0 * double(M) * double(N) * double(K);
 
         if (mode == "eval") {
-            int effective_iters = iters;
+            int effective_iters = int(((size_t(iters) + pool_slots - 1) / pool_slots) * pool_slots);
             record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters);
             if (use_gpu_ts) {
                 try {
@@ -2586,7 +2608,8 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            int scaled = scale_effective_iters(cmd_a, effective_iters);
+            const size_t target_iters = scale_effective_iters(cmd_a, effective_iters);
+            const int scaled = int(((target_iters + pool_slots - 1) / pool_slots) * pool_slots);
             if (scaled != effective_iters) {
                 effective_iters = scaled;
                 record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters);
@@ -2618,6 +2641,7 @@ int main(int argc, char** argv) {
                       << ",\"generated_at\":\"" << generated_at_utc() << "\""
                       << ",\"device_uuid\":\"" << device_uuid << "\""
                       << ",\"device_name\":\"" << json_escape(pd_props.deviceName) << "\""
+                      << ",\"vendor_id\":" << pd_props.vendorID
                       << ",\"max_shmem_bytes\":" << pd_props.limits.maxComputeSharedMemorySize
                       << ",\"timestamp_period\":" << pd_props.limits.timestampPeriod
                       << ",\"timing_source\":\"" << (use_gpu_ts ? "gpu_timestamp" : "host_wall_clock") << "\""
@@ -2685,7 +2709,7 @@ int main(int argc, char** argv) {
             bool ab_parity_ok = par_a.ok && par_b.ok && std::isfinite(max_ab_diff) && (max_ab_diff <= ab_tol);
 
             // Pre-record 2 persistent command buffers (A and B) once before warmup
-            int effective_iters = iters;
+            int effective_iters = int(((size_t(iters) + pool_slots - 1) / pool_slots) * pool_slots);
             record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters);
             record_persistent_batch_cmd(vk, cmd_b, qp, use_gpu_ts, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], effective_iters);
             if (use_gpu_ts) {
@@ -2701,7 +2725,8 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            int scaled = scale_effective_iters(cmd_a, effective_iters);
+            const size_t target_iters = scale_effective_iters(cmd_a, effective_iters);
+            const int scaled = int(((target_iters + pool_slots - 1) / pool_slots) * pool_slots);
             if (scaled != effective_iters) {
                 effective_iters = scaled;
                 record_persistent_batch_cmd(vk, cmd_a, qp, use_gpu_ts, pipe_a, ds_a, pc_ptr, pc_size, wgs_a[0], wgs_a[1], wgs_a[2], effective_iters);
@@ -2717,18 +2742,31 @@ int main(int argc, char** argv) {
                 }
                 return run_recorded_batch_us(vk, dev, q, cmd_a, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
             };
+            std::vector<bool> seen_b(pool_slots, false);
+            size_t visited_b = 0;
+            bool measuring = false;
             auto run_leg_b = [&]() -> double {
+                const size_t start_slot = slot_cursor;
                 if (pool_slots > 1) {
                     record_persistent_batch_cmd(vk, cmd_b, qp, use_gpu_ts, pipe_b, ds_b, pc_ptr, pc_size, wgs_b[0], wgs_b[1], wgs_b[2], effective_iters, slot_cursor);
                     slot_cursor = (slot_cursor + size_t(effective_iters)) % pool_slots;
                 }
-                return run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                const double sample = run_recorded_batch_us(vk, dev, q, cmd_b, fence, qp, pd_props.limits.timestampPeriod, use_gpu_ts, ts_mask, effective_iters);
+                if (measuring) {
+                    for (size_t i = 0; i < size_t(effective_iters) && i < pool_slots && visited_b < pool_slots; ++i) {
+                        const size_t slot = (start_slot + i) % pool_slots;
+                        visited_b += !seen_b[slot];
+                        seen_b[slot] = true;
+                    }
+                }
+                return sample;
             };
             for (int w = 0; w < warmup; ++w) {
                 run_leg_a();
                 run_leg_b();
             }
 
+            measuring = true;
             // Interleaved ABBA (even rounds) / BAAB (odd rounds)
             std::vector<double> samples_a, samples_b;
             for (int r = 0; r < rounds; ++r) {
@@ -2747,7 +2785,7 @@ int main(int argc, char** argv) {
                 samples_a.push_back(0.5 * (ta1 + ta2));
                 samples_b.push_back(0.5 * (tb1 + tb2));
             }
-            const size_t visited_slots = std::min<size_t>(pool_slots, size_t(rounds) * 4u * size_t(effective_iters));
+            const size_t visited_slots = visited_b;
             const uint64_t cold_pool_bytes = uint64_t(a_bytes) * uint64_t(visited_slots);
             const bool cache_assisted = (cold_pool_bytes < kColdDramThresholdBytes);
             double med_a = median_vec(samples_a);
@@ -2774,6 +2812,7 @@ int main(int argc, char** argv) {
                       << ",\"generated_at\":\"" << generated_at_utc() << "\""
                       << ",\"device_uuid\":\"" << device_uuid << "\""
                       << ",\"device_name\":\"" << json_escape(pd_props.deviceName) << "\""
+                      << ",\"vendor_id\":" << pd_props.vendorID
                       << ",\"timing_source\":\"" << (use_gpu_ts ? "gpu_timestamp" : "host_wall_clock") << "\""
                       << ",\"vram_peak_mib\":" << (double(vt.peak_bytes) / 1048576.0)
                       << ",\"cold_pool_mib\":" << cold_pool_mib
@@ -2781,6 +2820,7 @@ int main(int argc, char** argv) {
                       << ",\"cold_pool_visited_slots\":" << visited_slots
                       << ",\"cold_pool_allocated_bytes\":" << cold_pool_allocated_bytes
                       << ",\"cold_pool_bytes\":" << cold_pool_bytes
+                      << ",\"candidate_cold_pool_bytes\":" << cold_pool_bytes
                       << ",\"cache_assisted\":" << (cache_assisted ? "true" : "false")
                       << ",\"ab_parity_ok\":" << (ab_parity_ok ? "true" : "false")
                       << ",\"max_ab_diff\":" << (std::isfinite(max_ab_diff) ? max_ab_diff : 1e30)

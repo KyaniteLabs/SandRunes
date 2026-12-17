@@ -13,6 +13,7 @@ Subcommands (aliases: sandrune, sandrunes):
   sandrune prof  <model> [opts]       Run SANDRUNE_PROF=1 (concurrent GPU timestamps + AGX reg/spill stats)
   sandrune serve <model> [opts]       Generate/start cgroup-safe systemd user unit (AC/battery + MoE k/loop)
   sandrune preload [--coopmat] -- cmd Run any GGML app (whisper.cpp, sd.cpp, etc.) on SandRunes
+  sandrune evolve [opts]              Discover a compute backend and run native kernel search
   sandrune bootstrap [opts]           Zero-knowledge unseen-chip probe + CPU NEON/AVX2 arbitration
   sandrune ui {status|install|uninstall|serve}  Opt-in local Web GUI (< 280 KB, zero Electron)
 """
@@ -2438,6 +2439,7 @@ def cmd_bootstrap(args):
         eb = _load_evolve_bootstrap()
         res = eb.run_bootstrap(
             probe_json=args.probe_json,
+            backend=args.backend,
             fixture=args.fixture,
             out_profile=args.out_profile,
             verify_profile=args.verify_profile,
@@ -2777,7 +2779,16 @@ def cmd_code(args):
         raise SystemExit(1)
 
 
+def cmd_evolve(_args=None):
+    _load_evolve_bootstrap()
+    from tools.sandrune.evolve.cli import main as evolve_main
+
+    raise SystemExit(evolve_main(sys.argv[1:]))
+
+
 def main():
+    if sys.argv[1:2] == ["evolve"]:
+        cmd_evolve()
     invoked = Path(sys.argv[0]).name if sys.argv else "sandrune"
     prog_name = invoked if invoked in ("sandrune", "sandrunes") else "sandrune"
     ap = argparse.ArgumentParser(
@@ -2785,6 +2796,7 @@ def main():
         description="SandRunes - Apple Silicon Linux (Omarchy / Asahi / Mesa Honeykrisp) Inference Control Plane (CLI: sandrune / sandrunes)",
     )
     sub = ap.add_subparsers(dest="subcmd", required=True)
+    sub.add_parser("evolve", help="Discover a compute backend and run native kernel search").set_defaults(fn=cmd_evolve)
 
     pc = sub.add_parser("code", help="Run restricted Python locally, or start a REPL")
     action = pc.add_mutually_exclusive_group()
@@ -2919,6 +2931,7 @@ def main():
     )
     pbs.add_argument("--out-profile", default=None, help="Write sealed sandrunes.device_profile.v1 JSON")
     pbs.add_argument("--verify-profile", default=None, help="Verify an existing sealed profile JSON (fail-closed)")
+    pbs.add_argument("--backend", choices=["auto", "cuda", "metal", "vulkan", "cpu"], default="auto")
     pbs.add_argument("--cpu-arch", default=None, choices=["auto", "neon", "avx2", "avx512", "sse4_2", "scalar"], help="Override CPU SIMD fallback ISA")
     pbs.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     pbs.set_defaults(fn=cmd_bootstrap)

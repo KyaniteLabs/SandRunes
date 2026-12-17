@@ -14,6 +14,16 @@ kernel void stream_read_uvec4(INPUTS) {
     }
     dst[i]=v;
 }
+kernel void stream_read_contig(INPUTS, uint lane [[thread_index_in_threadgroup]],
+                               uint width [[threads_per_threadgroup]]) {
+    uint4 v=0;
+    uint base=(i-lane)*16+lane+p.offset;
+    for(uint j=0;j<16;j++) {
+        uint idx=base+j*width;
+        v ^= src[idx>=p.count ? idx-p.count : idx];
+    }
+    dst[i]=v;
+}
 kernel void stream_copy_uvec4(INPUTS) {
     uint idx=i+p.offset;
     dst[i]=src[idx>=p.count ? idx-p.count : idx];
@@ -63,6 +73,7 @@ extern "C" int sandrune_metal_roof(int argc, char **argv) {
             unsigned reps = args.number("--reps", 11, 7, 1000), iters = args.number("--iters", 3, 1, 1000);
             size_t bytes = mib * MiB, requested = 2 * bytes;
             GPU gpu(index, requested);
+            NSDictionary *powerBefore = powerState();
             Buffer src = gpu.buffer(bytes), dst = gpu.buffer(bytes);
             auto words = static_cast<uint32_t *>(src.contents);
             mt19937 rng(42);
@@ -113,6 +124,15 @@ extern "C" int sandrune_metal_roof(int argc, char **argv) {
                         for (unsigned j = 0; j < 16; j++) v ^= words[j * len / 4 + i];
                         append(v);
                     }
+                } else if ([name isEqualToString:@"stream_read_contig"]) {
+                    check(threads % width == 0, "partial Metal contiguous workgroup");
+                    for (size_t i = 0; i < threads; i++)
+                        for (unsigned k = 0; k < 4; k++) {
+                            uint32_t v = 0;
+                            for (unsigned j = 0; j < 16; j++)
+                                v ^= words[4 * ((i / width) * width * 16 + j * width + i % width) + k];
+                            append(v);
+                        }
                 } else if ([name isEqualToString:@"strided_qblock_read"]) {
                     for (unsigned i = 0; i < threads; i++) {
                         uint32_t v = 0;
@@ -167,7 +187,7 @@ extern "C" int sandrune_metal_roof(int argc, char **argv) {
             };
             unsigned count = bytes / 16;
             double roof = 0, lower = 0;
-            for (NSString *name in @[ @"stream_read_uvec4", @"stream_copy_uvec4" ]) {
+            for (NSString *name in @[ @"stream_read_uvec4", @"stream_read_contig", @"stream_copy_uvec4" ]) {
                 bool copy = [name isEqualToString:@"stream_copy_uvec4"];
                 size_t work = bytes * (copy ? 2 : 1);
                 NSMutableDictionary *s = measure(name, copy ? count : count / 16, {0, count, 0, 0}, work);
@@ -175,7 +195,8 @@ extern "C" int sandrune_metal_roof(int argc, char **argv) {
                 s[@"gbs"] = @(rate);
                 s[@"ci95_low_gbps"] = @(work / percentile(s[@"samples_us"], 1) / 1e3);
                 root[name] = s;
-                root[copy ? @"stream_copy_gbs" : @"stream_read_gbs"] = @(rate);
+                if (![name isEqualToString:@"stream_read_contig"])
+                    root[copy ? @"stream_copy_gbs" : @"stream_read_gbs"] = @(rate);
                 roof = max(roof, rate);
                 lower = max(lower, [s[@"ci95_low_gbps"] doubleValue]);
             }
@@ -222,6 +243,11 @@ extern "C" int sandrune_metal_roof(int argc, char **argv) {
             halfStats[@"flops"] = @(ops);
             NSString *uuid =
                 [NSString stringWithFormat:@"%032llx", (unsigned long long)gpu.device.registryID];
+            auto threads = gpu.device.maxThreadsPerThreadgroup;
+            auto pipeline = gpu.pipeline(lib, @"stream_read_uvec4");
+            NSUInteger recommended = 0;
+            if (@available(macOS 10.12, iOS 16.0, *))
+                recommended = gpu.device.recommendedMaxWorkingSetSize;
             root[@"device"] = @{
                 @"index" : @(index),
                 @"name" : gpu.device.name,
@@ -234,6 +260,10 @@ extern "C" int sandrune_metal_roof(int argc, char **argv) {
                 @"driver_name" : @"apple_metal",
                 @"driver_info" : @"registryID padded to 128 bits",
                 @"device_uuid" : uuid,
+                @"max_workgroup_size" : @(min(threads.width, pipeline.maxTotalThreadsPerThreadgroup)),
+                @"subgroup_size" : @(pipeline.threadExecutionWidth),
+                @"max_shmem_bytes" : @(gpu.device.maxThreadgroupMemoryLength),
+                @"recommended_working_set_bytes" : @(recommended),
                 @"timing_source" : @"gpu_timestamp",
                 @"timestamp_period_ns" : @1,
                 @"timestamp_valid_bits" : @64,
@@ -250,7 +280,14 @@ extern "C" int sandrune_metal_roof(int argc, char **argv) {
                 @"alloc_limit_bytes" : @(gpu.limit),
                 @"requested_device_bytes" : @(requested)
             };
+            NSDictionary *powerAfter = powerState();
+            NSInteger thermalBefore = [powerBefore[@"thermal_state"] integerValue];
+            NSInteger thermalAfter = [powerAfter[@"thermal_state"] integerValue];
             [root addEntriesFromDictionary:@{
+                @"power_before": powerBefore,
+                @"power_after": powerAfter,
+                @"throttled": @(thermalBefore < 0 || thermalAfter < 0 || thermalBefore >= 2 || thermalAfter >= 2),
+                @"low_power": @([powerBefore[@"low_power"] boolValue] || [powerAfter[@"low_power"] boolValue]),
                 @"schema_version" : @"sandrunes.silicon_roof.v1",
                 @"units" : @"GB/s (decimal), us, TFLOPS",
                 @"backend" : @"metal",

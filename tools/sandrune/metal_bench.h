@@ -29,7 +29,21 @@ inline size_t slcBytes(NSString *name) {
     if ([name isEqualToString:@"Apple M1"]) return 8 * MiB;
     if ([name isEqualToString:@"Apple M4"]) return 16 * MiB;
     if ([name isEqualToString:@"Apple A17 Pro"] || [name isEqualToString:@"Apple A18 Pro"]) return 24 * MiB;
-    throw runtime_error("unknown Metal SLC profile");
+    return 64 * MiB;
+}
+inline NSDictionary *powerState() {
+    NSProcessInfo *info = NSProcessInfo.processInfo;
+    NSInteger thermal = -1;
+    bool low = false;
+    if (@available(macOS 10.15, iOS 13.0, *)) {
+        thermal = info.thermalState;
+#if TARGET_OS_OSX
+        if (@available(macOS 12.0, *)) low = info.lowPowerModeEnabled;
+#else
+        low = info.lowPowerModeEnabled;
+#endif
+    }
+    return @{@"thermal_state": @(thermal), @"low_power": @(low)};
 }
 struct Args {
     map<string, string> args;

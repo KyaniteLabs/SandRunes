@@ -14,8 +14,10 @@ import uuid
 
 from ..bench_memory_roof import validate_generated_at, _reject_json_constant
 from ..bench_metal_roof import build_metal_binary
-from .device_profiles import METAL_DEVICES
-from .hardware_eval import parse_abba_result_json
+from .device_profiles import (
+    matches_roof_device, metal_slc_floor, normalize_device_uuid, register_bootstrapped_profile,
+)
+from .hardware_eval import beats_random_control, parse_abba_result_json
 from .kernel_space import KernelGenome
 from .map_elites import ArchiveEntry, regime_key
 from .msl_emitter import emit_msl, geometry
@@ -37,12 +39,23 @@ def verify_binding(raw, expected):
             raise RuntimeError(f"Metal invocation mismatch: {key}")
 
 
+def baseline_metal_genome(profile, op, quant):
+    simd = profile.warp_size
+    block = (min(profile.max_workgroup_size, max(simd, 128)) // simd) * simd
+    return KernelGenome(op, quant, profile.name, bm=16, bn=16, f16acc=0, warp_size=simd, block_size=block)
+
+
 def run_metal_campaign(archive, profile, args, expected_uuid=None):
+    register_bootstrapped_profile(profile)
+    if expected_uuid is not None:
+        expected_uuid = normalize_device_uuid(expected_uuid)
     key = regime_key(profile.name, args.op, args.quant, args.m, args.n, args.k)
     vector = args.op == "mul_mat_vec_fp"
-    base = KernelGenome(args.op, args.quant, profile.name, bm=16, bn=16, f16acc=0)
+    base = baseline_metal_genome(profile, args.op, args.quant)
     geometry(base)
-    choices = dict(block_size=(32, 64, 128, 256, 512), f16acc=(0, 1) if args.quant == "f16" else (0,))
+    widths = tuple(profile.warp_size * group for group in (1, 2, 4, 8, 16)
+                   if profile.warp_size * group <= profile.max_workgroup_size)
+    choices = dict(block_size=widths, f16acc=(0, 1) if args.quant == "f16" else (0,))
     if vector:
         choices.update(num_rows=(1, 2, 4, 8, 16), k_unroll=(1, 2, 4, 8))
     else:
@@ -93,6 +106,8 @@ def run_metal_campaign(archive, profile, args, expected_uuid=None):
                 "--cold-pool-mib",
                 str(args.cold_pool_mib),
             ]
+            if profile.warp_size != 32:
+                cmd.extend(["--simd-width", str(profile.warp_size)])
             for suffix, genome in (("", base), ("-b", g)):
                 path = work / f"candidate{suffix}.metal"
                 path.write_text(emit_msl(genome), encoding="ascii")
@@ -119,8 +134,9 @@ def run_metal_campaign(archive, profile, args, expected_uuid=None):
             expected.update(cold_pool_mib=args.cold_pool_mib, cold_pool_slots=slots,
                             cold_pool_visited_slots=slots, cold_pool_bytes=slots * payload,
                             effective_iters=((args.iters + slots - 1) // slots) * slots,
-                            working_set_bytes=working, slc_bytes=profile.slc_bytes,
-                            cache_assisted=working <= profile.slc_bytes, throttled=False, low_power=False)
+                            working_set_bytes=working,
+                            throttled=False, low_power=False)
+            expected["cache_assisted"] = working <= metal_slc_floor(raw.get("device_name"))
             verify_binding(raw, expected)
             for key in ("power_before", "power_after"):
                 state = raw.get(key)
@@ -145,10 +161,9 @@ def run_metal_campaign(archive, profile, args, expected_uuid=None):
             if not math.isclose(result.speedup_pct, (result.a_median_us / result.b_median_us - 1) * 100,
                                 abs_tol=1e-8):
                 raise RuntimeError("inconsistent Metal speedup")
-            if (
-                not isinstance(result.device_name, str) or result.device_name.removesuffix(" GPU")
-                != METAL_DEVICES[profile.name][0]
-            ):
+            if not matches_roof_device(profile, {
+                "vendor_id": 0x106B, "name": result.device_name, "device_uuid": result.device_uuid,
+            }):
                 raise RuntimeError("Metal device does not match requested profile")
             if not result.a_parity_ok:
                 raise RuntimeError("Metal baseline failed parity")
@@ -180,9 +195,10 @@ def run_metal_campaign(archive, profile, args, expected_uuid=None):
                     raise ValueError("Metal search space exhausted")
                 seen.add(g.genome_id())
                 result, _ = evaluate(g, args.rounds)
-                if not (result.b_parity_ok and result.ab_parity_ok):
+                if not (result.a_parity_ok and result.b_parity_ok and result.ab_parity_ok
+                        and result.b_median_us <= result.a_median_us):
                     continue
-                bd = (g.block_size // 32, g.num_rows if vector else g.bm, g.f16acc)
+                bd = (g.block_size // profile.warp_size, g.num_rows if vector else g.bm, g.f16acc)
                 entry = ArchiveEntry(
                     g,
                     True,
@@ -236,7 +252,12 @@ def run_metal_campaign(archive, profile, args, expected_uuid=None):
             "map_elites_abba": abba,
             "random_search_control": random_control,
         }
-        for entry in pending:
-            archive.insert(key, entry)
-        archive.abba_receipts[key] = receipt
+        admitted = abba["b_median_us"] <= abba["a_median_us"] and (
+            random_control is None or beats_random_control(abba["speedup_pct"], pair["speedup_pct"])
+        )
+        receipt["admitted"] = admitted
+        if admitted:
+            for entry in pending:
+                archive.insert(key, entry)
+            archive.abba_receipts[key] = receipt
         return receipt

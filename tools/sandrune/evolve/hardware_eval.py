@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from .device_profiles import DeviceProfile, resolve_device_profile
+from .device_profiles import DeviceProfile, matches_roof_device, normalize_device_uuid, resolve_device_profile
 from .glsl_emitter import EmittedShader, mul_mm_b_type
 from .kernel_space import QUANT_SPECS, KernelGenome
 
@@ -142,6 +142,8 @@ class AbbaResult:
     baab_alternation: bool = False
     cold_pool_mib: int = 0
     cold_pool_slots: int = 1
+    cold_pool_visited_slots: Optional[int] = None
+    cold_pool_allocated_bytes: Optional[int] = None
     cold_pool_bytes: Optional[int] = None
     cache_assisted: Optional[bool] = None
     samples_b_us: Tuple[float, ...] = ()
@@ -149,6 +151,7 @@ class AbbaResult:
     generated_at: str = ""
     device_uuid: str = ""
     timing_source: str = ""
+    candidate_cold_pool_bytes: Optional[int] = None
 
 
 def _opt_int(d: Mapping[str, Any], key: str) -> Optional[int]:
@@ -711,15 +714,17 @@ def _upload_spv(host: str, spv_path: Path) -> str:
     return remote_spv
 
 
-def _inline_safety_prefix(gpu_index: int, max_vram_mib: float) -> str:
+def _inline_safety_prefix(gpu_index: int, max_vram_mib: float, profile: Optional[DeviceProfile] = None) -> str:
     """Remote shell guard executed in the same SSH call right before vk_runner."""
     min_free = max(180, int(max_vram_mib) + 30)
-    ps_pipe = _ps_conflict_filter(gpu_index)
+    runtime_device = profile is not None and bool(profile.device_name or profile.device_uuid)
+    ps_pipe = _ps_conflict_filter(-1 if runtime_device else gpu_index)
     parts = [
         f"ACTIVE=$({ps_pipe})",
         'if [ -n "$ACTIVE" ]; then echo "CONFLICT:$ACTIVE" >&2; exit 91; fi',
     ]
-    if gpu_index == 1:
+    nvidia = profile.is_nvidia if runtime_device else gpu_index == 1
+    if nvidia:
         parts.extend([
             "EXTRA_APPS=$(nvidia-smi --query-compute-apps=process_name --format=csv,noheader | grep -v '/app/llama-server' || true)",
             'if [ -n "$EXTRA_APPS" ]; then echo "CONFLICT_APP:$EXTRA_APPS" >&2; exit 91; fi',
@@ -782,6 +787,15 @@ def _vk_env_and_device_args(gpu_index: int, profile: Optional[DeviceProfile] = N
     """Return loader-isolated ICD env + device match args so libvulkan picks the intended GPU."""
     vendor = (profile.vendor or "").strip().lower() if profile is not None else ""
     tok = _expected_vendor_token(gpu_index, profile)
+    if profile is not None and (profile.device_name or profile.device_uuid):
+        env = ""
+        if REMOTE_VK_ICD:
+            q_icd = shlex.quote(REMOTE_VK_ICD)
+            env = f"VK_DRIVER_FILES={q_icd} VK_ICD_FILENAMES={q_icd}"
+        device_args = ["--device-index", str(gpu_index)]
+        if profile.device_uuid:
+            device_args.extend(["--device-uuid", normalize_device_uuid(profile.device_uuid)])
+        return env, device_args
     if REMOTE_VK_ICD:
         q_icd = shlex.quote(REMOTE_VK_ICD)
         env = f"VK_DRIVER_FILES={q_icd} VK_ICD_FILENAMES={q_icd}"
@@ -813,16 +827,20 @@ def run_remote_eval(
     profile: Optional[DeviceProfile] = None,
     env_overrides: Tuple[Tuple[str, str], ...] = (),
     cold_pool_mib: int = 0,
+    local_runner: Optional[Path] = None,
 ) -> EvalResult:
     """Safely evaluate one compiled SPIR-V kernel on remote GPU via vk_runner."""
-    assert_safe_target(host, gpu_index)
+    if local_runner is None:
+        assert_safe_target(host, gpu_index)
+    elif gpu_index < 0 or max_vram_mib is None or not 0 < max_vram_mib < 150:
+        raise ValueError("Local Vulkan evaluation requires a device index and a cap below 150 MiB")
     if type(cold_pool_mib) is not int or cold_pool_mib < 0:
         raise ValueError(f"cold_pool_mib must be non-negative int, got {cold_pool_mib!r}")
     if env_overrides:
         unsupported = [k_env for k_env, _ in env_overrides if k_env not in REMOTE_FORWARDED_ENV_KEYS]
         if unsupported:
             raise ValueError(f"Remote vk_runner adapter does not forward env_overrides: {unsupported}")
-    adb_mode = is_adb_target(host)
+    adb_mode = local_runner is None and is_adb_target(host)
     default_cap = MAX_ANDROID_VRAM_MIB if adb_mode else (MAX_RTX2060_VRAM_MIB if gpu_index == 1 else MAX_INTEL_UMA_MIB)
     vram_cap = float(default_cap) if max_vram_mib is None else float(max_vram_mib)
     prof = resolve_device_profile(genome.device_profile, profile=profile)
@@ -833,13 +851,20 @@ def run_remote_eval(
     if est_mib > vram_cap:
         return EvalResult(False, False, 1.0, 0.0, 0.0, 0, None, None, None, None, None, 0.0, 0.0, est_mib, (), f"Estimated VRAM {est_mib:.1f} MiB > guard {vram_cap:.1f} MiB")
 
-    remote_bin = ensure_remote_vk_runner(host)
-    remote_spv = _upload_spv(host, emitted.spv_path)
-    if adb_mode:
-        vk_env = ""
-        dev_args = ["--device-index", str(gpu_index)]
+    if local_runner is not None:
+        remote_bin = str(local_runner.resolve())
+        remote_spv = str(emitted.spv_path.resolve())
+        vk_env, dev_args = "", ["--device-index", str(gpu_index)]
     else:
-        vk_env, dev_args = _vk_env_and_device_args(gpu_index, profile=prof)
+        remote_bin = ensure_remote_vk_runner(host)
+        remote_spv = _upload_spv(host, emitted.spv_path)
+        if adb_mode:
+            vk_env = ""
+            dev_args = ["--device-index", str(gpu_index)]
+        else:
+            vk_env, dev_args = _vk_env_and_device_args(gpu_index, profile=prof)
+    if (local_runner is not None or adb_mode) and prof.device_uuid:
+        dev_args.extend(["--device-uuid", normalize_device_uuid(prof.device_uuid)])
 
     args = [
         remote_bin,
@@ -859,7 +884,12 @@ def run_remote_eval(
         *_runner_flags(genome, emitted, ""),
     ])
     run_part = (f"{vk_env} " if vk_env else "") + " ".join(shlex.quote(a) for a in args)
-    if adb_mode:
+    if local_runner is not None:
+        res = subprocess.run(args, text=True, capture_output=True, timeout=300)
+        if res.returncode != 0:
+            return EvalResult(False, False, 1.0, 0.0, 0.0, 0, None, None, None, None, None, 0.0, 0.0, est_mib, (), res.stderr.strip())
+        data = json.loads(res.stdout.strip().splitlines()[-1])
+    elif adb_mode:
         rc, out_s, err_s, pulled_data = _adb_run_and_pull_json(
             host, run_part, min_avail_mib=ADB_MIN_AVAIL_MIB, max_temp_c=ADB_MAX_TEMP_C
         )
@@ -874,7 +904,7 @@ def run_remote_eval(
             return EvalResult(False, False, 1.0, 0.0, 0.0, 0, None, None, None, None, None, 0.0, 0.0, est_mib, (), err)
         data = pulled_data
     else:
-        env_cmd = _inline_safety_prefix(gpu_index, vram_cap) + run_part
+        env_cmd = _inline_safety_prefix(gpu_index, vram_cap, prof) + run_part
         res = subprocess.run(["ssh", "-o", "BatchMode=yes", host, env_cmd], text=True, capture_output=True)
         if res.returncode == 91:
             raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {res.stderr.strip()}")
@@ -887,7 +917,12 @@ def run_remote_eval(
 
     dev_name = str(data.get("device_name", ""))
     expected_tok = _expected_vendor_token(gpu_index, prof)
-    if expected_tok and not _vendor_matches_device_name(expected_tok, dev_name, is_adb=adb_mode):
+    if prof.device_name or prof.device_uuid:
+        if not matches_roof_device(prof, {
+            "name": dev_name, "device_uuid": data.get("device_uuid"), "vendor_id": data.get("vendor_id"),
+        }):
+            raise RuntimeError("Vulkan runner device does not match the probed profile")
+    elif expected_tok and not _vendor_matches_device_name(expected_tok, dev_name, is_adb=adb_mode):
         raise RuntimeError(f"Expected {expected_tok} device for gpu_index={gpu_index}, got {dev_name!r}")
     return parse_eval_result_json(data, est_mib)
 
@@ -920,6 +955,10 @@ def _bootstrap_ci_speedup(samples_a: List[float], samples_b: List[float], seed: 
         spds.append((ma - mb) / mb * 100.0)
     spds.sort()
     return (spds[25], spds[min(len(spds) - 1, 975)])
+
+
+def beats_random_control(speedup_pct: float, random_speedup_pct: float) -> bool:
+    return speedup_pct > random_speedup_pct
 
 
 def parse_abba_result_json(data: Mapping[str, Any], est_mib: float) -> AbbaResult:
@@ -965,7 +1004,10 @@ def parse_abba_result_json(data: Mapping[str, Any], est_mib: float) -> AbbaResul
         baab_alternation=_opt_strict_bool(data, "baab_alternation", default=False),
         cold_pool_mib=_opt_strict_int(data, "cold_pool_mib", default=0, min_val=0),
         cold_pool_slots=_opt_strict_int(data, "cold_pool_slots", default=1, min_val=1),
+        cold_pool_visited_slots=_opt_int(data, "cold_pool_visited_slots"),
+        cold_pool_allocated_bytes=_opt_int(data, "cold_pool_allocated_bytes"),
         cold_pool_bytes=_opt_int(data, "cold_pool_bytes"),
+        candidate_cold_pool_bytes=_opt_int(data, "candidate_cold_pool_bytes"),
         cache_assisted=(
             None if "cache_assisted" not in data or data["cache_assisted"] is None
             else _req_strict_bool(data, "cache_assisted")
@@ -994,9 +1036,13 @@ def _run_remote_paired_runner(
     profile: Optional[DeviceProfile],
     env_overrides: Tuple[Tuple[str, str], ...],
     cold_pool_mib: int = 0,
+    local_runner: Optional[Path] = None,
 ) -> Tuple[Optional[Dict[str, Any]], float, str]:
     """Execute vk_runner in paired 'abba' or 'aa' mode with strict safety & device checks."""
-    assert_safe_target(host, gpu_index)
+    if local_runner is None:
+        assert_safe_target(host, gpu_index)
+    elif gpu_index < 0 or max_vram_mib is None or not 0 < max_vram_mib < 150:
+        raise ValueError("Local Vulkan evaluation requires a device index and a cap below 150 MiB")
     if type(cold_pool_mib) is not int or cold_pool_mib < 0:
         raise ValueError(f"cold_pool_mib must be non-negative int, got {cold_pool_mib!r}")
     min_leg_ms = _req_finite_float(auto_min_leg_ms, "auto_min_leg_ms", min_val=0.0)
@@ -1004,7 +1050,7 @@ def _run_remote_paired_runner(
         unsupported = [k_env for k_env, _ in env_overrides if k_env not in REMOTE_FORWARDED_ENV_KEYS]
         if unsupported:
             raise ValueError(f"Remote vk_runner adapter does not forward env_overrides: {unsupported}")
-    adb_mode = is_adb_target(host)
+    adb_mode = local_runner is None and is_adb_target(host)
     default_cap = MAX_ANDROID_VRAM_MIB if adb_mode else (MAX_RTX2060_VRAM_MIB if gpu_index == 1 else MAX_INTEL_UMA_MIB)
     vram_cap = float(default_cap) if max_vram_mib is None else float(max_vram_mib)
     prof = resolve_device_profile(genome_a.device_profile, profile=profile)
@@ -1019,14 +1065,22 @@ def _run_remote_paired_runner(
     if est_mib > vram_cap:
         return None, est_mib, f"VRAM {est_mib:.1f} > {vram_cap:.1f}"
 
-    remote_bin = ensure_remote_vk_runner(host)
-    remote_spv_a = _upload_spv(host, emitted_a.spv_path)
-    remote_spv_b = remote_spv_a if emitted_b.spv_path == emitted_a.spv_path else _upload_spv(host, emitted_b.spv_path)
-    if adb_mode:
-        vk_env = ""
-        dev_args = ["--device-index", str(gpu_index)]
+    if local_runner is not None:
+        remote_bin = str(local_runner.resolve())
+        remote_spv_a = str(emitted_a.spv_path.resolve())
+        remote_spv_b = str(emitted_b.spv_path.resolve())
+        vk_env, dev_args = "", ["--device-index", str(gpu_index)]
     else:
-        vk_env, dev_args = _vk_env_and_device_args(gpu_index, profile=prof)
+        remote_bin = ensure_remote_vk_runner(host)
+        remote_spv_a = _upload_spv(host, emitted_a.spv_path)
+        remote_spv_b = remote_spv_a if emitted_b.spv_path == emitted_a.spv_path else _upload_spv(host, emitted_b.spv_path)
+        if adb_mode:
+            vk_env = ""
+            dev_args = ["--device-index", str(gpu_index)]
+        else:
+            vk_env, dev_args = _vk_env_and_device_args(gpu_index, profile=prof)
+    if (local_runner is not None or adb_mode) and prof.device_uuid:
+        dev_args.extend(["--device-uuid", normalize_device_uuid(prof.device_uuid)])
 
     args = [
         remote_bin,
@@ -1050,7 +1104,12 @@ def _run_remote_paired_runner(
         *_runner_flags(genome_b, emitted_b, "-b"),
     ])
     run_part = (f"{vk_env} " if vk_env else "") + " ".join(shlex.quote(a) for a in args)
-    if adb_mode:
+    if local_runner is not None:
+        res = subprocess.run(args, text=True, capture_output=True, timeout=300)
+        if res.returncode != 0:
+            return None, est_mib, res.stderr.strip() or res.stdout.strip()
+        data = json.loads(res.stdout.strip().splitlines()[-1])
+    elif adb_mode:
         rc, out_s, err_s, pulled_data = _adb_run_and_pull_json(
             host, run_part, min_avail_mib=ADB_MIN_AVAIL_MIB, max_temp_c=ADB_MAX_TEMP_C
         )
@@ -1064,7 +1123,7 @@ def _run_remote_paired_runner(
             return None, est_mib, err_s.strip() or out_s.strip()
         data = pulled_data
     else:
-        env_cmd = _inline_safety_prefix(gpu_index, vram_cap) + run_part
+        env_cmd = _inline_safety_prefix(gpu_index, vram_cap, prof) + run_part
         res = subprocess.run(["ssh", "-o", "BatchMode=yes", host, env_cmd], text=True, capture_output=True)
         if res.returncode == 91:
             raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {res.stderr.strip()}")
@@ -1076,7 +1135,12 @@ def _run_remote_paired_runner(
 
     dev_name = str(data.get("device_name", ""))
     expected_tok = _expected_vendor_token(gpu_index, prof)
-    if expected_tok and not _vendor_matches_device_name(expected_tok, dev_name, is_adb=adb_mode):
+    if prof.device_name or prof.device_uuid:
+        if not matches_roof_device(prof, {
+            "name": dev_name, "device_uuid": data.get("device_uuid"), "vendor_id": data.get("vendor_id"),
+        }):
+            raise RuntimeError("Vulkan runner device does not match the probed profile")
+    elif expected_tok and not _vendor_matches_device_name(expected_tok, dev_name, is_adb=adb_mode):
         raise RuntimeError(f"Expected {expected_tok} device for gpu_index={gpu_index}, got {dev_name!r}")
     return data, est_mib, ""
 
@@ -1100,6 +1164,7 @@ def run_remote_abba(
     env_overrides: Tuple[Tuple[str, str], ...] = (),
     auto_min_leg_ms: float = 0.0,
     cold_pool_mib: int = 0,
+    local_runner: Optional[Path] = None,
 ) -> AbbaResult:
     """Run interleaved A-B-B-A / B-A-A-B verification + timing on identical GPU buffers."""
     data, est_mib, err = _run_remote_paired_runner(
@@ -1107,7 +1172,7 @@ def run_remote_abba(
         host=host, gpu_index=gpu_index, max_vram_mib=max_vram_mib,
         warmup=warmup, iters=iters, rounds=rounds, seed=seed,
         auto_min_leg_ms=auto_min_leg_ms, profile=profile, env_overrides=env_overrides,
-        cold_pool_mib=cold_pool_mib,
+        cold_pool_mib=cold_pool_mib, local_runner=local_runner,
     )
     if data is None:
         return AbbaResult(False, False, False, False, 1.0, 1.0, 0.0, None, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, est_mib, err)

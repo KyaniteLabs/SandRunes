@@ -519,6 +519,8 @@ def run_evolution_campaign(
     abba_rounds: int = 11,
     archive_path: Optional[Path] = None,
     surrogate: Optional[OnlineRidgeSurrogate] = None,
+    local_runner: Optional[Path] = None,
+    max_vram_mib: Optional[float] = None,
     cold_pool_mib: int = 0,
     certify: bool = False,
 ) -> Dict[str, Any]:
@@ -541,7 +543,11 @@ def run_evolution_campaign(
     neutral_dedup_skipped = 0
     active_surrogate = surrogate if surrogate is not None else OnlineRidgeSurrogate(min_observations=6, n_folds=5, seed=seed)
     op_bandit = UCB1OperatorBandit(operators=_allowed_operators_for_op(op))
-    eval_source_str = f"remote_ssh:{REMOTE_HOST}:gpu{gpu_index}"
+    eval_source_str = "native_vulkan" if local_runner else f"remote_ssh:{REMOTE_HOST}:gpu{gpu_index}"
+    runner_args = {}
+    if local_runner is not None or max_vram_mib is not None or cold_pool_mib:
+        runner_args.update(local_runner=local_runner, max_vram_mib=max_vram_mib,
+                           cold_pool_mib=cold_pool_mib)
 
     def _safe_exec_sig(g: KernelGenome) -> str:
         try:
@@ -570,7 +576,7 @@ def run_evolution_campaign(
                 raise RuntimeError(f"Expected compiled SPIR-V for {gid}")
             res = run_remote_eval(
                 g, v.emitted, m=m, n=n, k=k, gpu_index=gpu_index,
-                warmup=2, iters=iters, rounds=rounds, seed=seed, profile=profile,
+                warmup=2, iters=iters, rounds=rounds, seed=seed, profile=profile, **runner_args,
             )
             hw_evals_used += 1
             eval_cache[gid] = (res, v)
@@ -733,8 +739,7 @@ def run_evolution_campaign(
     if certify or me_best.genome.genome_id() != base_g.genome_id():
         me_abba = run_remote_abba(
             base_g, base_ver.emitted, me_best.genome, me_em,
-            cold_pool_mib=cold_pool_mib,
-            m=m, n=n, k=k, gpu_index=gpu_index, warmup=3, iters=iters, rounds=abba_rounds, seed=seed, profile=profile,
+            m=m, n=n, k=k, gpu_index=gpu_index, warmup=3, iters=iters, rounds=abba_rounds, seed=seed, profile=profile, **runner_args,
         )
     me_wall_s = time.time() - t0
 
@@ -772,7 +777,7 @@ def run_evolution_campaign(
                 continue
             rres = run_remote_eval(
                 rg, rem, m=m, n=n, k=k, gpu_index=gpu_index,
-                warmup=2, iters=iters, rounds=rounds, seed=seed, profile=profile,
+                warmup=2, iters=iters, rounds=rounds, seed=seed, profile=profile, **runner_args,
             )
             rnd_evals += 1
             r_feas = _is_zero_spill_feasible(rres, require_reg_count=True)
@@ -786,8 +791,7 @@ def run_evolution_campaign(
         if rnd_best_g.genome_id() != base_g.genome_id():
             rnd_abba = run_remote_abba(
                 base_g, base_ver.emitted, rnd_best_g, rnd_best_em,
-                cold_pool_mib=cold_pool_mib,
-                m=m, n=n, k=k, gpu_index=gpu_index, warmup=3, iters=iters, rounds=abba_rounds, seed=seed, profile=profile,
+                m=m, n=n, k=k, gpu_index=gpu_index, warmup=3, iters=iters, rounds=abba_rounds, seed=seed, profile=profile, **runner_args,
             )
         rnd_summary = {
             "completed": True,

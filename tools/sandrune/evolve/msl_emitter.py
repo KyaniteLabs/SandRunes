@@ -11,8 +11,8 @@ from .kernel_space import KernelGenome
 
 def geometry(g: KernelGenome) -> tuple[int, int, int, int]:
     profile = get_device_profile(g.device_profile)
-    if profile.driver_backend != "apple_metal" or g.warp_size != 32:
-        raise ValueError("native Metal profile with SIMD width 32 required")
+    if profile.driver_backend != "apple_metal" or g.warp_size != profile.warp_size:
+        raise ValueError("genome SIMD width must match the Metal profile")
     if g.op not in ("mul_mat_vec_fp", "mul_mm_scalar") or g.quant_type not in (
         "f16",
         "f32",
@@ -22,14 +22,14 @@ def geometry(g: KernelGenome) -> tuple[int, int, int, int]:
         )
     vec = g.op == "mul_mat_vec_fp"
     dims = (
-        (g.num_rows, 1, 32, g.k_unroll) if vec else (g.bm, g.bn, g.bk, g.k_loop_unroll)
+        (g.num_rows, 1, g.warp_size, g.k_unroll) if vec else (g.bm, g.bn, g.bk, g.k_loop_unroll)
     )
     if any(type(x) is not int or not 1 <= x <= 256 for x in dims) or dims[-1] > 16:
         raise ValueError("invalid tile or unroll")
     if (
         type(g.block_size) is not int
-        or not 32 <= g.block_size <= profile.max_workgroup_size
-        or g.block_size % 32
+        or not g.warp_size <= g.block_size <= profile.max_workgroup_size
+        or g.block_size % g.warp_size
     ):
         raise ValueError("invalid threadgroup size")
     if (

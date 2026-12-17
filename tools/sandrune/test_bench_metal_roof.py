@@ -15,9 +15,10 @@ def fixture(backend="metal"):
     data = make_valid_receipt()
     data.update(backend=backend, validation_ok=True)
     data["device"]["name"] = "Intel(R) UHD Graphics 630 (CML GT2)"
-    size = 128 << 20
+    size_mib = 128 if backend == "metal" else 256
+    size = size_mib << 20
     data["config"].update(
-        size_mib=128, size_bytes=size, requested_device_bytes=2 * size
+        size_mib=size_mib, size_bytes=size, requested_device_bytes=2 * size
     )
     for name, work in (("stream_read_uvec4", size), ("stream_copy_uvec4", 2 * size)):
         block = data[name]
@@ -26,18 +27,22 @@ def fixture(backend="metal"):
             bytes=work,
             median_us=med,
             p95_us=med,
-            samples_us=[med] * 11,
+            samples_us=[med * (1 - 1e-8)] + [med] * 10,
             checksum=data["checksums"][name],
         )
     for block in data["fma_sweep"]:
         work = size * (2 if backend == "metal" else 1)
         us = work / block["achieved_gbs"] / 1000
         block.update(bytes=work, flops=work * block["flops_per_byte"], median_us=us,
-                     p95_us=us, samples_us=[us] * 11)
+                     p95_us=us, samples_us=[us * (1 - 1e-8)] + [us] * 10)
     if backend == "metal":
         data["device"].update(
             name="Apple A17 Pro GPU", driver_name="apple_metal", vendor_id=0x106B
         )
+        data["stream_read_contig"] = dict(data["stream_read_uvec4"])
+        data.update(throttled=False, low_power=False,
+                    power_before={"thermal_state": 0, "low_power": False},
+                    power_after={"thermal_state": 0, "low_power": False})
         data["checksums"].update(
             fill_entropy=data["checksums"]["stream_copy_uvec4"], peak_half=123
         )
@@ -49,14 +54,14 @@ def fixture(backend="metal"):
             ci95_low_gbps=32.0,
             ci95_low_tflops=2.0,
             measured_peak_tflops=2.0,
-            fp16_fma=dict(flops=ops, median_us=us, samples_us=[us] * 11, checksum=123),
+            fp16_fma=dict(flops=ops, median_us=us, samples_us=[us * (1 - 1e-8)] + [us] * 10, checksum=123),
         )
         checks = data["checksums"]
         checks.pop("strided_qblock_read")
         checks.pop("fma_intensity_sweep")
         entries = {**data["strided_modes"], "peak_half": data["fp16_fma"],
                    **{f"fp32_{b['flops_per_byte']}": b for b in data["fma_sweep"]}}
-        for name in ("stream_read_uvec4", "stream_copy_uvec4"):
+        for name in ("stream_read_uvec4", "stream_read_contig", "stream_copy_uvec4"):
             entries[name] = data[name]
         for i, (name, entry) in enumerate(entries.items()):
             value = checks.setdefault(name, i + 1234)
@@ -79,10 +84,10 @@ class TestMetalRoof(unittest.TestCase):
         )
 
     def test_all_cpu_references_required(self):
-        for i in range(14):
+        for i in range(15):
             for field in ("checksum", "expected_checksum"):
                 obj = fixture()
-                entries = [obj["stream_read_uvec4"], obj["stream_copy_uvec4"], obj["fp16_fma"],
+                entries = [obj["stream_read_uvec4"], obj["stream_copy_uvec4"], obj["stream_read_contig"], obj["fp16_fma"],
                            *obj["strided_modes"].values(), *obj["fma_sweep"]]
                 with self.subTest(i=i, field=field):
                     entries[i][field] ^= 1
@@ -143,6 +148,39 @@ class TestMetalRoof(unittest.TestCase):
                     else:
                         self.assertNotEqual(run.returncode, 0)
                         self.assertFalse(run.stdout)
+
+    def test_rejects_thermal_and_low_power_evidence(self):
+        for field in ("throttled", "low_power"):
+            obj = fixture()
+            obj[field] = True
+            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, "throttled"):
+                metal.validate_metal_roof_receipt(obj)
+
+    def test_vulkan_small_apu_plateau_does_not_admit_rx_6900_xt(self):
+        size = 64 << 20
+        obj = fixture("vulkan")
+        obj["config"].update(size_mib=64, size_bytes=size, requested_device_bytes=2 * size)
+        for block in (obj["stream_read_uvec4"], obj["stream_copy_uvec4"], *obj["fma_sweep"]):
+            for key in ("bytes", "median_us", "p95_us", "flops"):
+                if key in block:
+                    block[key] /= 4
+                    if key in ("bytes", "flops"):
+                        block[key] = int(block[key])
+            block["samples_us"] = [t / 4 for t in block["samples_us"]]
+        obj.update(empirical_cold_verified=True, cache_knee_bytes=0,
+                   cache_knee_small_us=1000., cache_knee_large_us=2000.)
+        roof.validate_independent_roof(obj, "vulkan")
+        obj["device"].update(name="AMD Radeon RX 6900 XT", device_type="discrete_gpu",
+                             vendor_id=0x1002, vendor="AMD")
+        with self.assertRaisesRegex(RuntimeError, "invalid cold pool"):
+            roof.validate_independent_roof(obj, "vulkan")
+
+    def test_rejects_invariant_timings(self):
+        obj = fixture()
+        block = obj["stream_read_contig"]
+        block["samples_us"] = [block["median_us"]] * obj["config"]["reps"]
+        with self.assertRaisesRegex(RuntimeError, "invariant GPU timings"):
+            metal.validate_metal_roof_receipt(obj)
 
     def test_invalid_evidence(self):
         for change in (

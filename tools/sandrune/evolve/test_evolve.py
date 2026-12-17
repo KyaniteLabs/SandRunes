@@ -3537,7 +3537,7 @@ class TestMetalEvolution(unittest.TestCase):
         from tools.sandrune.test_bench_metal_roof import fixture
         profile = get_device_profile("intel_uhd_gen9")
         args = (profile, "mul_mat_vec_fp", "f32", 4096, 1, 4096, 1000.)
-        kwargs = dict(roof_receipt=fixture("vulkan"), cold_pool_bytes=128 << 20,
+        kwargs = dict(roof_receipt=fixture("vulkan"), cold_pool_bytes=256 << 20,
                       bytes_moved=32e6, flops=1e6)
         self.assertFalse(diagnose_ceiling_gap(*args, **kwargs).ceiling_proven)
         self.assertTrue(diagnose_ceiling_gap(*args, **kwargs, samples_us=[1000.] * 11).ceiling_proven)
@@ -3573,6 +3573,12 @@ class TestMetalEvolution(unittest.TestCase):
                 _ceiling_report(receipt, data, backend)
 
     def test_cli_calibrates_fresh_pair_and_rechecks_archive(self):
+        self._check_metal_campaign(bootstrapped=False)
+
+    def test_unseen_metal_bootstrap_and_campaign(self):
+        self._check_metal_campaign(bootstrapped=True)
+
+    def _check_metal_campaign(self, *, bootstrapped):
         from contextlib import redirect_stdout
         from io import StringIO
         import json
@@ -3580,11 +3586,18 @@ class TestMetalEvolution(unittest.TestCase):
         from tools.sandrune.evolve.cli import main
         from tools.sandrune.test_bench_metal_roof import fixture
         data = fixture()
+        if bootstrapped:
+            data["device"].update(
+                name="Apple M5 Max GPU", device_uuid="123456789ABCDEF0" * 2,
+                max_workgroup_size=512, max_shmem_bytes=32768, subgroup_size=32,
+                recommended_working_set_bytes=8 << 30,
+            )
+            data["slc_bytes"] = 64 << 20
         us = (4096 * 4096 * 2 + 4096 * 6) / 32000
         variant = dict(median_us=us, gflops=2 * 4096**2 / us / 1000, nmse=0., parity_ok=True)
         pair = dict(a=variant, b=variant, ab_parity_ok=True, max_ab_diff=0., speedup_pct=0.,
                     samples_a_us=[us] * 11, samples_b_us=[us] * 11, cold_pool_bytes=128 << 20,
-                    cache_assisted=False, device_uuid=data["device"]["device_uuid"],
+                    cache_assisted=False, device_uuid=data["device"]["device_uuid"].lower(),
                     device_name=data["device"]["name"], timing_source="gpu_timestamp")
         def runner(cmd, **kwargs):
             import hashlib
@@ -3595,7 +3608,7 @@ class TestMetalEvolution(unittest.TestCase):
                           dtype="f16", m=4096, n=1, k=4096, seed=42, device_index=0,
                           dispatch_geometry={}, baab_alternation=True, cold_pool_slots=4,
                           cold_pool_visited_slots=4, cold_pool_mib=128, effective_iters=12,
-                          working_set_bytes=(128 << 20) + 4096 * 6, slc_bytes=24 << 20,
+                          working_set_bytes=(128 << 20) + 4096 * 6, slc_bytes=data["slc_bytes"],
                           power_before=power, power_after=power, throttled=False, low_power=False)
             for key, suffix in (("a", ""), ("b", "-b")):
                 src = Path(options["--source" + suffix]).read_bytes()
@@ -3609,6 +3622,21 @@ class TestMetalEvolution(unittest.TestCase):
             path.write_text(json.dumps(data))
             common = ["--backend", "metal", "--archive", str(archive)]
             attached = common + ["--roof-receipt", str(path)]
+            if bootstrapped:
+                from tools.sandrune.evolve.bootstrap import run_bootstrap, load_sealed_profile
+                from tools.sandrune.evolve.device_profiles import matches_roof_device
+
+                sealed = Path(td) / "sealed.json"
+                run_bootstrap(probe_json=path, out_profile=sealed)
+                profile = load_sealed_profile(sealed)[0]
+                self.assertEqual(profile.slc_bytes, 64 << 20)
+                self.assertEqual(profile.max_workgroup_size, 512)
+                self.assertEqual(profile.peak_fp16_tflops, 2.0)
+                self.assertTrue(matches_roof_device(profile, data["device"]))
+                self.assertTrue(matches_roof_device(profile, dict(data["device"], name=" apple m5 max ")))
+                self.assertFalse(matches_roof_device(profile, dict(data["device"], device_uuid="f" * 32)))
+                common.extend(["--profile", str(sealed)])
+                attached.extend(["--profile", str(sealed)])
             with patch("tools.sandrune.evolve.metal_campaign.subprocess.check_output",
                        side_effect=runner), redirect_stdout(StringIO()) as output:
                 command = ["evolve", *attached, "--op", "mul_mat_vec_fp", "--quant", "f16",
@@ -3617,6 +3645,29 @@ class TestMetalEvolution(unittest.TestCase):
                 main(command)
             self.assertTrue(json.loads(output.getvalue())["ceiling_proven"])
             original = archive.read_bytes()
+            with patch("tools.sandrune.evolve.metal_campaign.subprocess.check_output",
+                       side_effect=runner), redirect_stdout(StringIO()) as output:
+                self.assertEqual(main([flag for flag in command if flag != "--no-random"]), 0)
+            self.assertFalse(json.loads(output.getvalue())["admitted"])
+            self.assertEqual(archive.read_bytes(), original)
+
+            calls = []
+            def regress_final(cmd, **kwargs):
+                calls.append(cmd)
+                result = json.loads(runner(cmd))
+                if len(calls) == 3:
+                    slower_us = us * 1.01
+                    result["samples_b_us"] = [slower_us] * len(result["samples_b_us"])
+                    result["b"].update(median_us=slower_us, gflops=variant["gflops"] / 1.01)
+                    result["speedup_pct"] = (us / slower_us - 1) * 100
+                return json.dumps(result)
+
+            with patch("tools.sandrune.evolve.metal_campaign.subprocess.check_output",
+                       side_effect=regress_final), redirect_stdout(StringIO()) as output:
+                self.assertEqual(main(command), 0)
+            self.assertFalse(json.loads(output.getvalue())["admitted"])
+            self.assertEqual(archive.read_bytes(), original)
+
             for change in (
                 lambda d: d.update(ab_parity_ok=False),
                 lambda d: d["b"].update(parity_ok=False),
@@ -3631,6 +3682,7 @@ class TestMetalEvolution(unittest.TestCase):
                 lambda d: d.update(throttled=True),
                 lambda d: d["power_after"].update(low_power=True),
                 lambda d: d.update(device_uuid="f" * 32),
+                lambda d: d.update(device_name="Apple M5 Ultra GPU"),
                 lambda d: d.update(timing_source="host_wall_clock"),
                 lambda d: d.update(cache_assisted=True),
                 lambda d: d.update(generated_at="2000-01-01T00:00:00Z"),
@@ -3643,8 +3695,8 @@ class TestMetalEvolution(unittest.TestCase):
                         change(result)
                     return json.dumps(result)
                 with patch("tools.sandrune.evolve.metal_campaign.subprocess.check_output",
-                           side_effect=corrupt_final), self.assertRaises(RuntimeError):
-                    main(command)
+                           side_effect=corrupt_final):
+                    self.assertEqual(main(command), 2)
                 self.assertEqual(len(calls), 3)
                 self.assertEqual(archive.read_bytes(), original)
             for flags, verdict in ((common, "uncalibrated"), (attached, "goal_met")):
@@ -3655,7 +3707,8 @@ class TestMetalEvolution(unittest.TestCase):
             path.write_text(json.dumps(data))
             with redirect_stdout(StringIO()) as output:
                 main(["archive-report", *attached])
-            self.assertIn("uncalibrated_device_mismatch", output.getvalue())
+            expected = "uncalibrated_profile_device_mismatch" if bootstrapped else "uncalibrated_device_mismatch"
+            self.assertIn(expected, output.getvalue())
 
 
 if __name__ == "__main__":

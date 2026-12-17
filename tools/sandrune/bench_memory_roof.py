@@ -862,10 +862,24 @@ def validate_silicon_roof_receipt(obj: Any, max_receipt_age_hours=DEFAULT_MAX_RE
 ROOF_FLOOR_PCT = 99.0
 ROOF_GOAL_PCT = 99.9
 ROOF_ANOMALY_PCT = 100.5
-COLD_DRAM_THRESHOLD_BYTES = 64 * 1024 * 1024
+class BackendUnavailable(RuntimeError):
+    """The native toolchain or hardware backend is unavailable."""
 
 
-def independent_rates(data: Mapping[str, Any], *, fp16: bool) -> tuple[float, float, float, float]:
+COLD_DRAM_THRESHOLD_BYTES = 256 << 20
+UNKNOWN_GPU_COLD_POOL_MIB = 256
+
+
+def has_small_vulkan_cold_evidence(data: Mapping[str, Any]) -> bool:
+    return (
+        data.get("backend") == "vulkan"
+        and data.get("empirical_cold_verified") is True
+        and data["device"]["device_type"] == "integrated_gpu"
+        and data["config"]["size_bytes"] >= 64 << 20
+    )
+
+
+def independent_rates(data: Mapping[str, Any], *, fp16: bool, cold_threshold_bytes: int = COLD_DRAM_THRESHOLD_BYTES) -> tuple[float, float, float, float]:
     """Conservative median confidence bounds from independent dispatch batches.
 
     With >=7 repetitions the chance all samples lie on one side of the true
@@ -880,7 +894,19 @@ def independent_rates(data: Mapping[str, Any], *, fp16: bool) -> tuple[float, fl
     require(data.get("cache_assisted") is False, "cache-assisted probe")
     require(data.get("calibration_status") in (None, "valid_dram_bound"), "untrusted calibration")
     require(cfg["requested_device_bytes"] >= 2 * size, "pool allocation mismatch")
-    require(size == cfg["size_mib"] * 2**20 and size >= COLD_DRAM_THRESHOLD_BYTES, "invalid cold pool")
+    if data.get("backend") == "vulkan" and "empirical_cold_verified" in data:
+        small = _strict_number(data.get("cache_knee_small_us"), "cache knee half-size time")
+        large = _strict_number(data.get("cache_knee_large_us"), "cache knee full-size time")
+        require(min(small, large) > 0, "invalid cache knee timing")
+        crossed = large > 2 * small / 0.97
+        require(_strict_int(data.get("cache_knee_bytes"), "cache knee bytes") == (size if crossed else 0),
+                "inconsistent cache knee")
+        empirical = _strict_bool(data["empirical_cold_verified"], "empirical cold evidence")
+        require(empirical == (not crossed and data["device"]["timing_source"] == "gpu_timestamp"),
+                "inconsistent cache knee evidence")
+        if has_small_vulkan_cold_evidence(data):
+            cold_threshold_bytes = min(cold_threshold_bytes, size)
+    require(size == cfg["size_mib"] * 2**20 and size >= cold_threshold_bytes, "invalid cold pool")
     require(cfg["reps"] >= 7, "need at least seven roof samples")
     require(int(data["device"]["device_uuid"], 16) != 0, "missing device identity")
 
@@ -888,13 +914,15 @@ def independent_rates(data: Mapping[str, Any], *, fp16: bool) -> tuple[float, fl
         samples = block.get("samples_us")
         require(isinstance(samples, list) and len(samples) == cfg["reps"], "missing timing samples")
         times = [_strict_number(t, "sample_us") for t in samples]
-        require(min(times) > 0, "invalid GPU time")
+        require(min(times) > 0 and len(set(times)) > 1, "invalid or invariant GPU timings")
         med = statistics.median(times)
         require(math.isclose(med, _strict_number(block.get("median_us"), "median_us"), abs_tol=0.0001), "median mismatch")
         require(math.isclose(rate, work / med / scale, rel_tol=1e-5, abs_tol=1e-6), "inconsistent throughput")
         return work / max(times) / scale, work / min(times) / scale
 
     streams = ["stream_read_uvec4", "stream_copy_uvec4"]
+    if data.get("backend") == "metal":
+        streams.append("stream_read_contig")
     if "stream_read_unroll4" in data:
         streams.append("stream_read_unroll4")
     elif "stream_read_unroll4_gbps" in data:
@@ -921,6 +949,14 @@ def independent_rates(data: Mapping[str, Any], *, fp16: bool) -> tuple[float, fl
 
 
 def validate_independent_roof(obj: Any, backend: str, max_receipt_age_hours=DEFAULT_MAX_RECEIPT_AGE_HOURS) -> dict[str, Any]:
+    if backend == "cuda":
+        if __package__:
+            from .bench_cuda_roof import validate_cuda_roof_receipt
+        else:
+            from bench_cuda_roof import validate_cuda_roof_receipt
+        data = validate_cuda_roof_receipt(obj)
+        validate_generated_at(data, max_receipt_age_hours)
+        return data
     if backend == "metal":
         if __package__:
             from .bench_metal_roof import validate_metal_roof_receipt
@@ -939,6 +975,8 @@ def load_independent_roof(path: Path, backend: str, max_receipt_age_hours=DEFAUL
 
 def get_empirical_dram_roof_gbps(receipt: Mapping[str, Any]) -> float:
     """Return max(stream_read_gbs, stream_read_unroll4_gbps, stream_copy_gbs, empirical_dram_roof_gbps)."""
+    require(not (receipt.get("backend") == "cuda" and receipt.get("cache_assisted") is True),
+            "CUDA budget did not admit a cold DRAM roof")
     vals = [
         _strict_number(receipt.get("stream_read_gbs"), "receipt.stream_read_gbs"),
         _strict_number(receipt.get("stream_copy_gbs"), "receipt.stream_copy_gbs"),
@@ -1077,6 +1115,14 @@ def compute_physics_saturation(
 def load_receipt_json(path: Path, max_receipt_age_hours=DEFAULT_MAX_RECEIPT_AGE_HOURS) -> dict[str, Any]:
     raw = Path(path).read_text(encoding="utf-8")
     parsed = json.loads(raw, parse_constant=_reject_json_constant)
+    if isinstance(parsed, dict) and parsed.get("backend") == "cuda":
+        if __package__:
+            from .bench_cuda_roof import validate_cuda_roof_receipt
+        else:
+            from bench_cuda_roof import validate_cuda_roof_receipt
+        data = validate_cuda_roof_receipt(parsed)
+        validate_generated_at(data, max_receipt_age_hours)
+        return data
     return validate_silicon_roof_receipt(parsed, max_receipt_age_hours)
 
 
@@ -1225,7 +1271,7 @@ def run_probe_adb(
     adb_target: str,
     *,
     device: int = 0,
-    size_mib: int = 64,
+    size_mib: int = UNKNOWN_GPU_COLD_POOL_MIB,
     reps: int = 11,
     warmup: int = 3,
     iters: int = 3,
@@ -1363,7 +1409,7 @@ def run_probe_adb(
 def run_probe(
     *,
     device: int = 0,
-    size_mib: int = 64,
+    size_mib: int = UNKNOWN_GPU_COLD_POOL_MIB,
     reps: int = 11,
     warmup: int = 3,
     iters: int = 3,
@@ -1485,8 +1531,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     run_p = sub.add_parser("run", help="Run Vulkan silicon memory roof probe and emit JSON receipt")
     run_p.add_argument("--device", type=int, default=0)
-    run_p.add_argument("--backend", choices=("vulkan", "metal"), default="vulkan")
+    run_p.add_argument("--backend", choices=("vulkan", "metal", "cuda", "cpu"), default="vulkan")
     run_p.add_argument("--size-mib", "--cold-pool-mib", type=int, default=None)
+    run_p.add_argument("--max-vram-mib", type=int, default=128, help="CUDA allocation cap")
     run_p.add_argument("--reps", type=int, default=11)
     run_p.add_argument("--warmup", type=int, default=3)
     run_p.add_argument("--iters", type=int, default=3)
@@ -1504,7 +1551,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     cal_p = sub.add_parser("calibrate", help="Calibrate measured GB/s against a silicon roof receipt")
     cal_p.add_argument("--max-receipt-age-hours", type=float, default=DEFAULT_MAX_RECEIPT_AGE_HOURS)
-    cal_p.add_argument("--backend", choices=("vulkan", "metal"))
+    cal_p.add_argument("--backend", choices=("vulkan", "metal", "cuda"))
     source = cal_p.add_mutually_exclusive_group(required=True)
     source.add_argument("--receipt", type=Path)
     source.add_argument("--roof-receipt", type=Path)
@@ -1519,7 +1566,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(canonical_json_dumps({"out_dir": str(args.out_dir), "shaders": manifest}, indent=2))
         return 0
     if args.cmd == "run":
-        if args.backend == "metal":
+        if args.backend == "cuda":
+            require(not args.adb_target and not args.spv_dir and not args.probe_src, "incompatible Vulkan flags")
+            if __package__:
+                from .bench_cuda_roof import run_probe as run_cuda
+            else:
+                from bench_cuda_roof import run_probe as run_cuda
+            receipt = run_cuda(device=args.device, size_mib=args.size_mib, max_vram_mib=args.max_vram_mib,
+                               iters=args.iters, reps=args.reps, probe_bin=args.probe_bin)
+        elif args.backend == "cpu":
+            require(not args.adb_target and not args.spv_dir and not args.probe_src and not args.probe_bin,
+                    "incompatible GPU flags")
+            if not __package__:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+            from tools.sandrune.evolve.baremetal_cpu_eval import measure_cpu_stream_roof
+            receipt = measure_cpu_stream_roof(size_mib=64 if args.size_mib is None else args.size_mib, rounds=args.reps)
+        elif args.backend == "metal":
             require(not args.adb_target and not args.spv_dir and not args.probe_src, "incompatible Vulkan flags")
             if __package__:
                 from .bench_metal_roof import run_probe as run_metal
@@ -1530,7 +1592,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             receipt = run_probe(
                 device=args.device,
-                size_mib=64 if args.size_mib is None else args.size_mib,
+                size_mib=UNKNOWN_GPU_COLD_POOL_MIB if args.size_mib is None else args.size_mib,
                 reps=args.reps,
                 warmup=args.warmup,
                 iters=args.iters,
