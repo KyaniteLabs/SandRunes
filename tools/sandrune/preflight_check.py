@@ -31,7 +31,11 @@ REPO = Path(__file__).resolve().parents[2]
 PY_FILES = [
     REPO / "tools/sandrune/sandrune",
     REPO / "tools/sandrune/sandrune-tui",
+    REPO / "tools/sandrune/code_mode.py",
+    REPO / "tools/sandrune/ui_server.py",
     REPO / "tools/sandrune/model_recommender.py",
+    REPO / "tools/sandrune/test_code_mode.py",
+    REPO / "tools/sandrune/test_ui_code_mode.py",
     REPO / "tools/sandrune/test_model_recommender.py",
     REPO / "tools/sandrune/verify_formal.py",
     REPO / "tools/sandrune/verify_fwht_kq.py",

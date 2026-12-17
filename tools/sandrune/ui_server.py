@@ -8,6 +8,9 @@ Users explicitly opt in with:
   sandrune ui serve
 
 Pure Python 3 standard library -- zero third-party dependencies, zero Electron.
+All GET routes are read-only. The only POST routes are the Code Mode pair
+(/api/code/exec, /api/code/agent); they are localhost + same-origin only and
+refuse to run when the optional code_mode.py SDK module is not installed.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import importlib.machinery
 import importlib.util
 import ipaddress
 import json
+import math
 import os
 import re
 import shlex
@@ -29,12 +33,40 @@ import time
 import urllib.parse
 import webbrowser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 UI_VERSION = "4.1.0"
 UI_MAX_BUNDLE_BYTES = 280 * 1024
 INDEX_FILENAME = "index.html"
 MANIFEST_FILENAME = "manifest.json"
+
+# Code Mode (Pi-style typed `sr` SDK) HTTP surface. These are the only routes
+# that accept POST; they are same-origin + localhost-only and bounded.
+CODE_SDK_ROUTE = "/api/code/sdk"
+CODE_EXEC_ROUTE = "/api/code/exec"
+CODE_AGENT_ROUTE = "/api/code/agent"
+CODE_POST_ROUTES = frozenset({CODE_EXEC_ROUTE, CODE_AGENT_ROUTE})
+CODE_MAX_BODY_BYTES = 64 * 1024
+CODE_DEFAULT_TIMEOUT_S = 10.0
+CODE_TIMEOUT_MAX_S = 60.0
+CODE_AGENT_DEFAULT_TURNS = 6
+CODE_AGENT_MAX_TURNS = 12
+CODE_DEFAULT_SERVER_URL = "http://127.0.0.1:8080"
+CODE_SHORT_FIELD_MAX_LEN = 256
+CODE_SESSION_ID_MAX_LEN = 128
+CODE_EXEC_FIELDS = frozenset({"code", "timeout_s", "allow_chat", "server_url", "session_id"})
+CODE_AGENT_FIELDS = frozenset({"goal", "server_url", "model", "max_turns", "timeout_s", "allow_chat", "session_id"})
+CODE_MODULE_FILENAME = "code_mode.py"
+CODE_MODULE_REQUIRED_FUNCS = (
+    "get_sdk_manifest",
+    "build_default_host_handlers",
+    "execute_code",
+    "run_agent_loop",
+)
+_CODE_MODULE_FALLBACK_DIRS: tuple[str, ...] = (
+    "/usr/share/sandrune/python/tools/sandrune",
+    "/opt/sandrune/share/sandrune/python/tools/sandrune",
+)
 
 _HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*"
@@ -43,12 +75,326 @@ _HOSTNAME_RE = re.compile(
 _ALIAS_CLEAN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _TUI_MODULE_CACHE: Any = None
 _TUI_LOAD_LOCK = threading.Lock()
+_CLI_MODULE_CACHE: Any = None
+_CLI_LOAD_LOCK = threading.Lock()
+_CODE_LOAD_LOCK = threading.Lock()
 
 
-def reject_control_chars(value: str, label: str) -> str:
-    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+def reject_control_chars(value: str, label: str, *, allow_source_whitespace: bool = False) -> str:
+    allowed_ws = ("\n", "\r", "\t") if allow_source_whitespace else ()
+    if any((ord(c) < 32 and c not in allowed_ws) or ord(c) == 127 for c in value):
         raise ValueError(f"{label} contains disallowed control characters")
     return value
+
+
+class CodeModeUnavailable(RuntimeError):
+    """Raised when the optional code_mode.py SDK module is missing or incompatible."""
+
+
+class _RequestError(Exception):
+    """Control-flow error for the Code Mode POST routes carrying an HTTP status and JSON body."""
+
+    def __init__(self, status_code: int, error: str, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.payload = {"error": error, "detail": detail}
+
+
+def _reject_json_constant(name: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {name} is not allowed")
+
+
+def _code_mode_search_dirs() -> list[str]:
+    dirs = [str(Path(__file__).resolve().parent)]
+    env_dir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+    if env_dir:
+        base = Path(env_dir).expanduser()
+        dirs.extend([str(base / "tools" / "sandrune"), str(base)])
+    dirs.extend(_CODE_MODULE_FALLBACK_DIRS)
+    return dirs
+
+
+def _check_code_mode_interface(mod: Any) -> Any:
+    missing = [fn for fn in CODE_MODULE_REQUIRED_FUNCS if not callable(getattr(mod, fn, None))]
+    if missing:
+        raise CodeModeUnavailable(
+            f"{CODE_MODULE_FILENAME} is missing required function(s): {', '.join(missing)}"
+        )
+    return mod
+
+
+def _load_code_mode() -> Any:
+    """Lazily load the optional code_mode SDK module.
+
+    Search order: an already-imported ``code_mode`` module, the repo tool dir,
+    ``$SANDRUNE_PYTHON_DIR``, then the system share directories. Raises
+    CodeModeUnavailable (mapped to HTTP 503) when nothing usable is found.
+    """
+    mod = sys.modules.get("code_mode")
+    if mod is not None:
+        return _check_code_mode_interface(mod)
+    with _CODE_LOAD_LOCK:
+        mod = sys.modules.get("code_mode")
+        if mod is not None:
+            return _check_code_mode_interface(mod)
+        for cand_dir in _code_mode_search_dirs():
+            cand = Path(cand_dir) / CODE_MODULE_FILENAME
+            try:
+                if not cand.is_file():
+                    continue
+            except OSError:
+                continue
+            spec = importlib.util.spec_from_file_location("code_mode", cand)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            try:
+                spec.loader.exec_module(mod)
+            except Exception as exc:
+                print(
+                    f"sandrune-ui: {CODE_MODULE_FILENAME} failed to load from {cand}: {exc!r}",
+                    file=sys.stderr,
+                )
+                raise CodeModeUnavailable(
+                    f"{CODE_MODULE_FILENAME} failed to load ({type(exc).__name__}); see server log"
+                ) from exc
+            sys.modules["code_mode"] = mod
+            return _check_code_mode_interface(mod)
+    raise CodeModeUnavailable(
+        f"{CODE_MODULE_FILENAME} not found; install the SandRunes python tools or set SANDRUNE_PYTHON_DIR"
+    )
+
+
+def is_local_http_url(url: str) -> bool:
+    """SSRF guard: True only for http(s) URLs whose host is localhost, 127.0.0.0/8, or ::1."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        if parsed.query or parsed.fragment:
+            return False
+        if parsed.path not in ("", "/", "/v1", "/v1/"):
+            return False
+        port = parsed.port
+        if port is not None and not 1 <= port <= 65535:
+            return False
+        host = (parsed.hostname or "").strip().lower()
+        return host in ("localhost", "127.0.0.1", "::1")
+    except ValueError:
+        return False
+
+
+def _normalize_origin_host(scheme: str, host_hdr: str) -> str:
+    host = host_hdr.strip().lower()
+    if scheme == "http" and host.endswith(":80"):
+        return host[:-3]
+    if scheme == "https" and host.endswith(":443"):
+        return host[:-4]
+    return host
+
+
+def _is_local_host_header(value: str) -> bool:
+    host = value.strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        if end < 0:
+            return False
+        host = host[1:end]
+    elif host.count(":") == 1:
+        host, _, port = host.partition(":")
+        if not port.isdigit():
+            return False
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
+def default_llama_server_url() -> str:
+    env_url = os.environ.get("SANDRUNE_SERVER_URL", "").strip()
+    return env_url if is_local_http_url(env_url) else CODE_DEFAULT_SERVER_URL
+
+
+def _validate_code_timeout(value: Any) -> float:
+    if value is None:
+        return CODE_DEFAULT_TIMEOUT_S
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("timeout_s must be a number")
+    timeout = float(value)
+    if not math.isfinite(timeout) or timeout <= 0.0 or timeout > CODE_TIMEOUT_MAX_S:
+        raise ValueError(f"timeout_s must be finite and within (0, {CODE_TIMEOUT_MAX_S:g}]")
+    return timeout
+
+
+def _validate_code_bool(value: Any, label: str) -> bool:
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} must be a boolean")
+    return value
+
+
+def _validate_local_server_url(value: Any, default: str | None = None) -> str | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    if not isinstance(value, str):
+        raise ValueError("server_url must be a string")
+    url = value.strip()
+    if len(url) > CODE_SHORT_FIELD_MAX_LEN:
+        raise ValueError("server_url is too long")
+    reject_control_chars(url, "server_url")
+    if not is_local_http_url(url):
+        raise ValueError(
+            "server_url must be an http(s) URL on localhost (127.0.0.1, ::1, or localhost)"
+        )
+    return url
+
+
+def _validate_code_session_id(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("session_id must be a string")
+    session_id = value.strip()
+    if len(session_id) > CODE_SESSION_ID_MAX_LEN:
+        raise ValueError("session_id is too long")
+    reject_control_chars(session_id, "session_id")
+    return session_id or None
+
+
+def _validate_code_model(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("model must be a string")
+    model = value.strip()
+    if len(model) > CODE_SHORT_FIELD_MAX_LEN:
+        raise ValueError("model is too long")
+    reject_control_chars(model, "model")
+    return model or None
+
+
+def _validate_code_source(value: Any, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    if not value.strip():
+        raise ValueError(f"{label} must be a non-empty string")
+    return reject_control_chars(value, label, allow_source_whitespace=True)
+
+
+def _reject_unknown_fields(body: dict[str, Any], allowed: frozenset[str]) -> None:
+    unknown = sorted(str(k) for k in body if k not in allowed)
+    if unknown:
+        raise ValueError("unknown field(s): " + ", ".join(sanitize_text(k) for k in unknown))
+
+
+def build_code_exec_request(body: Any) -> dict[str, Any]:
+    """Validate a /api/code/exec JSON body into typed execute_code() keyword arguments."""
+    if not isinstance(body, dict):
+        raise ValueError("body must be a JSON object")
+    _reject_unknown_fields(body, CODE_EXEC_FIELDS)
+    server_url = _validate_local_server_url(body.get("server_url"))
+    return {
+        "code": _validate_code_source(body.get("code"), "code"),
+        "timeout_s": _validate_code_timeout(body.get("timeout_s")),
+        "allow_chat": _validate_code_bool(body.get("allow_chat"), "allow_chat"),
+        "server_url": server_url,
+        "session_id": _validate_code_session_id(body.get("session_id")),
+    }
+
+
+def build_code_agent_request(body: Any) -> dict[str, Any]:
+    """Validate a /api/code/agent JSON body into typed run_agent_loop() keyword arguments."""
+    if not isinstance(body, dict):
+        raise ValueError("body must be a JSON object")
+    _reject_unknown_fields(body, CODE_AGENT_FIELDS)
+    max_turns = body.get("max_turns")
+    if max_turns is None:
+        max_turns = CODE_AGENT_DEFAULT_TURNS
+    elif (
+        isinstance(max_turns, bool)
+        or not isinstance(max_turns, int)
+        or not 1 <= max_turns <= CODE_AGENT_MAX_TURNS
+    ):
+        raise ValueError(f"max_turns must be an integer within 1..{CODE_AGENT_MAX_TURNS}")
+    server_url = _validate_local_server_url(body.get("server_url"), default=default_llama_server_url())
+    if server_url is None:
+        server_url = CODE_DEFAULT_SERVER_URL
+    return {
+        "goal": _validate_code_source(body.get("goal"), "goal"),
+        "server_url": server_url,
+        "model": _validate_code_model(body.get("model")),
+        "max_turns": max_turns,
+        "timeout_s": _validate_code_timeout(body.get("timeout_s")),
+        "allow_chat": _validate_code_bool(body.get("allow_chat"), "allow_chat"),
+        "session_id": _validate_code_session_id(body.get("session_id")),
+    }
+
+
+def _dict_tolerant(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Adapt a live provider method so SDK handlers may pass args as kwargs or a single dict."""
+
+    def handler(*args: Any, **kwargs: Any) -> Any:
+        if len(args) == 1 and isinstance(args[0], dict) and not kwargs:
+            return fn(**args[0])
+        return fn(*args, **kwargs)
+
+    return handler
+
+
+def build_live_host_handlers(
+    code_mod: Any,
+    provider: Any,
+    *,
+    server_url: str | None,
+    allow_chat: bool,
+    chat_timeout_s: float = CODE_DEFAULT_TIMEOUT_S,
+) -> dict[str, Callable[..., Any]]:
+    """Build SDK-schema-compliant host handlers using code_mode's canonical typed probes."""
+    build_fn = code_mod.build_default_host_handlers
+    try:
+        handlers: dict[str, Callable[..., Any]] = dict(
+            build_fn(server_url=server_url, allow_chat=allow_chat, chat_timeout_s=chat_timeout_s)
+        )
+    except TypeError:
+        handlers = dict(build_fn(server_url=server_url, allow_chat=allow_chat))
+    models_dir = getattr(provider, "models_dir", None)
+    if models_dir:
+        orig_models = handlers.get("models")
+        if callable(orig_models):
+            def _models_with_dir() -> Any:
+                prev = os.environ.get("SANDRUNE_MODELS_DIR")
+                os.environ["SANDRUNE_MODELS_DIR"] = str(models_dir)
+                try:
+                    return orig_models()
+                finally:
+                    if prev is None:
+                        os.environ.pop("SANDRUNE_MODELS_DIR", None)
+                    else:
+                        os.environ["SANDRUNE_MODELS_DIR"] = prev
+            handlers["models"] = _models_with_dir
+    return handlers
+
+
+def _load_cli_probe_module() -> Any:
+    """Load the sibling sandrune CLI as a module for live VRAM + GGUF metadata probes (cached)."""
+    global _CLI_MODULE_CACHE
+    if _CLI_MODULE_CACHE is not None:
+        return _CLI_MODULE_CACHE
+    with _CLI_LOAD_LOCK:
+        if _CLI_MODULE_CACHE is not None:
+            return _CLI_MODULE_CACHE
+        cli_path = Path(__file__).resolve().parent / "sandrune"
+        if not cli_path.is_file():
+            return None
+        loader = importlib.machinery.SourceFileLoader("_sandrune_cli_probe", str(cli_path))
+        spec = importlib.util.spec_from_loader("_sandrune_cli_probe", loader)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_sandrune_cli_probe"] = mod
+        loader.exec_module(mod)
+        _CLI_MODULE_CACHE = mod
+        return mod
 
 
 def sanitize_text(value: Any) -> str:
@@ -407,6 +753,9 @@ class LiveProbeProvider:
         self._cached_vk: Any = None
         self._cached_vk_at: float = 0.0
         self._vk_lock = threading.Lock()
+        self._cached_local_entries: list[dict[str, Any]] | None = None
+        self._cached_local_entries_at: float = 0.0
+        self._entries_lock = threading.Lock()
 
     def _get_vulkan(self, tui: Any) -> Any:
         with self._vk_lock:
@@ -566,6 +915,7 @@ class LiveProbeProvider:
         min_tps: float = 15.0,
         ctx: int = 8192,
         top: int = 3,
+        kv_type: str = "auto",
     ) -> dict[str, Any]:
         tool_dir = str(Path(__file__).resolve().parent)
         if tool_dir not in sys.path:
@@ -601,21 +951,12 @@ class LiveProbeProvider:
             vram_guard["gtt_free_gib"] = mem_st.get("gtt_free_gib")
         else:
             # Query live NVIDIA/AMD VRAM directly when status does not carry VRAM fields.
-            cli_path = Path(__file__).resolve().parent / "sandrune"
-            if cli_path.is_file():
+            cli_mod = _load_cli_probe_module()
+            if cli_mod is not None:
                 try:
-                    import importlib.machinery  # noqa: PLC0415
-                    import importlib.util  # noqa: PLC0415
-                    spec = importlib.util.spec_from_loader(
-                        "_sandrune_cli_probe",
-                        importlib.machinery.SourceFileLoader("_sandrune_cli_probe", str(cli_path)),
-                    )
-                    if spec and spec.loader:
-                        cli_mod = importlib.util.module_from_spec(spec)
-                        spec.loader.exec_module(cli_mod)
-                        vram_guard = cli_mod.get_live_vram_guard_gib(preferred_device=device_name)
-                except Exception:
-                    pass
+                    vram_guard = cli_mod.get_live_vram_guard_gib(preferred_device=device_name)
+                except Exception as exc:
+                    print(f"sandrune-ui: live VRAM guard probe failed: {exc!r}", file=sys.stderr)
 
         hw = model_recommender.build_hardware_profile(
             vk=vk_stub,
@@ -623,9 +964,52 @@ class LiveProbeProvider:
             vram_guard=vram_guard,
             platform_name=sys.platform,
         )
-        return model_recommender.recommend_models(
-            hw, task=task, min_tps=min_tps, ctx=ctx, kv_type="auto", top=top
+        result = model_recommender.recommend_models(
+            hw, task=task, min_tps=min_tps, ctx=ctx, kv_type=kv_type, top=top
         )
+        result["local_best"] = self._rank_local_best(
+            model_recommender, hw, min_tps=min_tps, ctx=ctx, kv_type=kv_type
+        )
+        return result
+
+    def _rank_local_best(
+        self,
+        model_recommender: Any,
+        hw: Any,
+        *,
+        min_tps: float,
+        ctx: int,
+        kv_type: str,
+    ) -> dict[str, Any] | None:
+        """Best already-downloaded GGUF for this host, or None when no local models qualify."""
+        cli_mod = _load_cli_probe_module()
+        if cli_mod is None:
+            return None
+        try:
+            with self._entries_lock:
+                now = time.monotonic()
+                if self._cached_local_entries is None or (now - self._cached_local_entries_at) > 5.0:
+                    prev_dir = os.environ.get("SANDRUNE_MODELS_DIR")
+                    if self.models_dir:
+                        os.environ["SANDRUNE_MODELS_DIR"] = str(self.models_dir)
+                    try:
+                        self._cached_local_entries = list(cli_mod._discover_local_model_entries())  # noqa: SLF001
+                    finally:
+                        if self.models_dir:
+                            if prev_dir is None:
+                                os.environ.pop("SANDRUNE_MODELS_DIR", None)
+                            else:
+                                os.environ["SANDRUNE_MODELS_DIR"] = prev_dir
+                    self._cached_local_entries_at = now
+                entries = list(self._cached_local_entries)
+            if not entries:
+                return None
+            return model_recommender.rank_local_models(
+                entries, hw, min_tps=min_tps, ctx=ctx, kv_type=kv_type
+            )
+        except Exception as exc:
+            print(f"sandrune-ui: local model ranking failed: {exc!r}", file=sys.stderr)
+            return None
 
     def get_fleet(self) -> dict[str, Any]:
         tui = _load_tui_probe_module()
@@ -710,6 +1094,7 @@ class _SandruneUIHTTPServer(http.server.ThreadingHTTPServer):
 
 class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -755,6 +1140,14 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def _handle_read(self, head_only: bool = False) -> None:
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if not _is_local_host_header(host_hdr):
+            self._send_json(
+                403,
+                {"error": "forbidden_host", "detail": "Requests require a localhost Host header"},
+                head_only=head_only,
+            )
+            return
         parsed = urllib.parse.urlsplit(self.path)
         route = parsed.path
         srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
@@ -774,6 +1167,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             elif route == "/api/recommend":
                 qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
                 task = (qs.get("task") or ["general"])[0].strip().lower()
+                kv_type = (qs.get("kv") or ["auto"])[0].strip().lower()
                 try:
                     min_tps = float((qs.get("min_tps") or ["15"])[0])
                     ctx = int((qs.get("ctx") or ["8192"])[0])
@@ -781,12 +1175,39 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 except (ValueError, OverflowError):
                     self._send_json(400, {"error": "invalid_query_params"}, head_only=head_only)
                     return
+                if not math.isfinite(min_tps) or min_tps <= 0:
+                    self._send_json(
+                        400,
+                        {"error": "invalid_query_params", "detail": "min_tps must be finite and > 0"},
+                        head_only=head_only,
+                    )
+                    return
                 try:
-                    rec = srv.provider.get_recommend(task=task, min_tps=min_tps, ctx=ctx, top=max(1, min(top, 10)))
+                    rec = srv.provider.get_recommend(
+                        task=task, min_tps=min_tps, ctx=ctx, top=max(1, min(top, 10)), kv_type=kv_type
+                    )
                 except (ValueError, OverflowError) as exc:
                     self._send_json(400, {"error": sanitize_text(str(exc))}, head_only=head_only)
                     return
                 self._send_json(200, rec, head_only=head_only)
+            elif route == CODE_SDK_ROUTE:
+                try:
+                    manifest = _load_code_mode().get_sdk_manifest()
+                except CodeModeUnavailable as exc:
+                    self._send_json(
+                        503,
+                        {"error": "code_mode_unavailable", "detail": sanitize_text(str(exc))},
+                        head_only=head_only,
+                    )
+                    return
+                self._send_json(200, manifest, head_only=head_only)
+            elif route in CODE_POST_ROUTES:
+                self._send_json(
+                    405,
+                    {"error": "method_not_allowed", "detail": "Code Mode execution requires POST with a JSON body"},
+                    head_only=head_only,
+                    extra_headers={"Allow": "POST"},
+                )
             else:
                 self._send_json(404, {"error": "not_found", "path": sanitize_text(route)}, head_only=head_only)
         except Exception as exc:
@@ -836,11 +1257,119 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
     def _reject_write(self) -> None:
         self._send_json(
             405,
-            {"error": "method_not_allowed", "detail": "SandRunes UI API is strictly read-only"},
+            {
+                "error": "method_not_allowed",
+                "detail": "Only /api/code/exec and /api/code/agent accept POST; all other routes are read-only",
+            },
             extra_headers={"Allow": "GET, HEAD"},
         )
 
+    def _require_same_origin_json_post(self) -> None:
+        """CSRF + DNS-rebinding guard for the only state-changing routes.
+
+        The request must target a localhost Host header, carry a same-origin
+        Origin (when the browser sends one), a non-cross-site Sec-Fetch-Site,
+        and a JSON content type.
+        """
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if not _is_local_host_header(host_hdr):
+            raise _RequestError(403, "forbidden_host", "Code Mode POST requires a localhost Host header")
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        allowed_origins = {
+            f"http://{host_hdr}",
+            f"https://{host_hdr}",
+            f"http://{_normalize_origin_host('http', host_hdr)}",
+            f"https://{_normalize_origin_host('https', host_hdr)}",
+        }
+        if origin and origin not in allowed_origins:
+            raise _RequestError(403, "forbidden_origin", "Cross-origin POST is not allowed")
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+            raise _RequestError(403, "forbidden_cross_site", "Cross-site POST is not allowed")
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            raise _RequestError(415, "unsupported_media_type", "Content-Type must be application/json")
+
+    def _read_json_object(self, max_bytes: int) -> dict[str, Any]:
+        """Read a size-bounded JSON object body (NaN/Infinity tokens rejected at parse time)."""
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        if not raw_len.isascii() or not raw_len.isdigit():
+            raise _RequestError(400, "invalid_content_length", "Content-Length must be a positive integer")
+        length = int(raw_len)
+        if length <= 0:
+            raise _RequestError(400, "empty_body", "Request body must be a JSON object")
+        if length > max_bytes:
+            raise _RequestError(400, "body_too_large", f"Request body exceeds the {max_bytes} byte limit")
+        try:
+            raw = self.rfile.read(length)
+        except OSError as exc:
+            raise _RequestError(400, "read_failed", f"Could not read the request body ({type(exc).__name__})") from exc
+        if len(raw) != length:
+            raise _RequestError(400, "truncated_body", "Request body is shorter than Content-Length")
+        try:
+            body = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise _RequestError(400, "invalid_json", f"Body is not valid JSON ({sanitize_text(str(exc))})") from exc
+        if not isinstance(body, dict):
+            raise _RequestError(400, "invalid_body", "JSON body must be an object")
+        return body
+
+    def _handle_code_post(self, route: str) -> None:
+        srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
+        try:
+            self._require_same_origin_json_post()
+            body = self._read_json_object(CODE_MAX_BODY_BYTES)
+            if route == CODE_EXEC_ROUTE:
+                req = build_code_exec_request(body)
+            else:
+                req = build_code_agent_request(body)
+            code_mod = _load_code_mode()
+            handlers = build_live_host_handlers(
+                code_mod,
+                srv.provider,
+                server_url=req["server_url"],
+                allow_chat=req["allow_chat"],
+                chat_timeout_s=req["timeout_s"],
+            )
+            if route == CODE_EXEC_ROUTE:
+                receipt = code_mod.execute_code(
+                    req["code"],
+                    host_handlers=handlers,
+                    timeout_s=req["timeout_s"],
+                    allow_chat=req["allow_chat"],
+                    server_url=req["server_url"],
+                    session_id=req["session_id"],
+                )
+            else:
+                receipt = code_mod.run_agent_loop(
+                    req["goal"],
+                    server_url=req["server_url"],
+                    model=req["model"],
+                    host_handlers=handlers,
+                    max_turns=req["max_turns"],
+                    timeout_s=req["timeout_s"],
+                    allow_chat=req["allow_chat"],
+                    session_id=req["session_id"],
+                )
+            self._send_json(200, receipt)
+        except _RequestError as exc:
+            self._send_json(exc.status_code, exc.payload)
+        except CodeModeUnavailable as exc:
+            self._send_json(503, {"error": "code_mode_unavailable", "detail": sanitize_text(str(exc))})
+        except ValueError as exc:
+            self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
+        except Exception as exc:
+            print(f"sandrune-ui: 500 {sanitize_text(route)}: {sanitize_text(exc)!r}", file=sys.stderr)
+            try:
+                self._send_json(500, {"error": "internal_error", "detail": type(exc).__name__})
+            except OSError:
+                pass
+
     def do_POST(self) -> None:
+        route = urllib.parse.urlsplit(self.path).path
+        if route in CODE_POST_ROUTES:
+            self._handle_code_post(route)
+            return
         self._reject_write()
 
     def do_PUT(self) -> None:
@@ -915,6 +1444,7 @@ def serve_ui(
     url = f"http://{host_disp}:{bound_port}/"
     print(f"SandRunes opt-in Web GUI v{st.get('version', UI_VERSION)} ({st.get('bundle_bytes', 0)} bytes)")
     print(f"Serving read-only UI at {url}  (Ctrl+C to stop)")
+    print("Code Mode POST routes are localhost + same-origin only.")
     try:
         if open_browser:
             try:
