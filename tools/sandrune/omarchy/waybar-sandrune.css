@@ -1,55 +1,31 @@
-/*
- * Sandrune Waybar module styling — Omarchy theme-inheriting GTK3 CSS.
- *
- * Inherits `@foreground` and `@background` from:
- *   ~/.config/omarchy/current/theme/waybar.css
- *
- * Semantic classes emitted by `sandrune waybar`:
- *   .active  — at least one sandrune-* / llama* user unit is running
- *   .idle    — stack ready, no active inference server
- *   .warn    — UMA free memory below 2.0 GiB safe threshold
+/* GTK3 uses Omarchy's foreground/background for legible text in either theme.
+ * Accent inlays follow the host palette.
  */
-
-@define-color sandrune-fg     @foreground;
-@define-color sandrune-bg     @background;
-@define-color sandrune-accent @foreground;
-@define-color sandrune-warn   #e0af68;
+@define-color sr_copper mix(@foreground, #E38B48, 0.65);
+@define-color sr_cyan mix(@foreground, #5FD3D8, 0.65);
 
 #custom-sandrune {
-  color: @sandrune-fg;
-  background: transparent;
+  color: @foreground;
+  background-color: mix(@background, @foreground, 0.05);
+  margin: 2px 4px;
   padding: 0 10px;
-  margin: 0 2px;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  font-weight: 500;
-  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
-}
-
-#custom-sandrune:hover {
-  background-color: alpha(@sandrune-fg, 0.10);
-  border-color: alpha(@sandrune-fg, 0.18);
-}
-
-/* Active inference server running */
-#custom-sandrune.active {
-  color: @sandrune-accent;
-  background-color: alpha(@sandrune-fg, 0.12);
-  border-color: alpha(@sandrune-fg, 0.25);
+  border: 1px solid alpha(@foreground, 0.22);
+  border-radius: 10px;
+  border-left-color: @sr_copper;
+  border-right-color: @sr_cyan;
+  box-shadow: inset 0 1px alpha(@foreground, 0.08), inset 0 -1px alpha(@background, 0.8);
+  font-family: "JetBrains Mono", monospace;
   font-weight: 600;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
 
-/* Ready, no active inference unit */
-#custom-sandrune.idle {
-  color: alpha(@sandrune-fg, 0.68);
-  background-color: transparent;
-  border-color: transparent;
-}
-
-/* Low UMA headroom (< 2.0 GiB available) */
+#custom-sandrune.idle { background-color: @background; }
+#custom-sandrune.active { border-bottom-color: @sr_cyan; }
 #custom-sandrune.warn {
-  color: @sandrune-warn;
-  background-color: alpha(@sandrune-warn, 0.14);
-  border-color: alpha(@sandrune-warn, 0.40);
+  color: #F2CB78;
+  background-color: mix(@background, #E0AF68, 0.14);
+  border-color: #E0AF68;
   font-weight: 700;
 }
+#custom-sandrune:hover { background-color: mix(@background, @foreground, 0.12); }
+#custom-sandrune.warn:hover { background-color: mix(@background, #E0AF68, 0.24); }

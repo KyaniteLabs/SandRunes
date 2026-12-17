@@ -8,7 +8,7 @@ Users explicitly opt in with:
   sandrune ui serve
 
 Pure Python 3 standard library -- zero third-party dependencies, zero Electron.
-All GET routes are read-only. Code Mode and offline dictation (/api/stt/*) accept bounded
+All GET routes are read-only. Chat streaming, Code Mode and offline dictation (/api/stt/*) accept bounded
 same-origin POSTs on loopback only.
 """
 
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import http.client
 import http.server
 import importlib.machinery
 import importlib.util
@@ -36,7 +37,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Callable
 
-UI_VERSION = "4.1.0"
+UI_VERSION = "6.0.0"
 UI_MAX_BUNDLE_BYTES = 280 * 1024
 INDEX_FILENAME = "index.html"
 MANIFEST_FILENAME = "manifest.json"
@@ -497,7 +498,7 @@ UI_CSP_HEADER = (
     "script-src 'unsafe-inline'; "
     "style-src 'unsafe-inline'; "
     "img-src 'self' data:; "
-    "connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*; "
+    "connect-src 'self' http://127.0.0.1:* http://localhost:*; "
     "base-uri 'none'; "
     "frame-ancestors 'self'; "
     "form-action 'none'"
@@ -1042,7 +1043,7 @@ class LiveProbeProvider:
                     if local_bw is not None
                     else "Live local telemetry active. Run 'sandrune doctor' or 'sandrune bench' to measure local memory bandwidth."
                 ),
-                "summary": f"Local · {local_dev}" + (f" · DRAM ref {local_bw:.1f} GB/s" if local_bw else ""),
+                "summary": f"Local \u00b7 {local_dev}" + (f" \u00b7 DRAM ref {local_bw:.1f} GB/s" if local_bw else ""),
             })
             for ref in tui.REFERENCE_FLEET:
                 recs = [
@@ -1068,7 +1069,7 @@ class LiveProbeProvider:
                     "records": recs,
                     "title": sanitize_text(f"{ref['name']} ({ref['device']})."),
                     "text": sanitize_text(ref["note"]),
-                    "summary": sanitize_text(f"{ref['device']} · {ref['note']}"),
+                    "summary": sanitize_text(f"{ref['device']} \u00b7 {ref['note']}"),
                 })
         return {
             "machines": machines,
@@ -1260,10 +1261,10 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                     )
                     return
                 self._send_json(200, manifest, head_only=head_only)
-            elif route in CODE_POST_ROUTES:
+            elif route in CODE_POST_ROUTES or route == "/api/chat/stream":
                 self._send_json(
                     405,
-                    {"error": "method_not_allowed", "detail": "Code Mode execution requires POST with a JSON body"},
+                    {"error": "method_not_allowed", "detail": "This route requires POST with a JSON body"},
                     head_only=head_only,
                     extra_headers={"Allow": "POST"},
                 )
@@ -1318,7 +1319,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             405,
             {
                 "error": "method_not_allowed",
-                "detail": "Only /api/code/exec, /api/code/agent and /api/stt/* accept POST",
+                "detail": "Only /api/chat/stream, /api/code/exec, /api/code/agent and /api/stt/* accept POST",
             },
             extra_headers={"Allow": "GET, HEAD"},
         )
@@ -1332,7 +1333,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         """
         host_hdr = (self.headers.get("Host") or "").strip().lower()
         if not _is_local_host_header(host_hdr):
-            raise _RequestError(403, "forbidden_host", "Code Mode POST requires a localhost Host header")
+            raise _RequestError(403, "forbidden_host", "POST requires a localhost Host header")
         origin = (self.headers.get("Origin") or "").strip().lower()
         allowed_origins = {
             f"http://{host_hdr}",
@@ -1473,6 +1474,93 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 sessions.pop(token, None)
         self._send_json(status, result)
 
+    def _chat_event(self, event: dict[str, Any]) -> None:
+        self.wfile.write(b"data: " + json.dumps(event).encode("ascii") + b"\n\n")
+        self.wfile.flush()
+
+    def _handle_chat_stream(self) -> None:
+        if self.client_address[0] not in ("127.0.0.1", "::1"):
+            self.close_connection = True
+            self._send_json(403, {"error": "loopback_only"})
+            return
+        try:
+            self._require_same_origin_json_post()
+            body = self._read_json_object(CODE_MAX_BODY_BYTES)
+            _reject_unknown_fields(body, frozenset({"server_url", "model", "system", "prompt"}))
+            url = _validate_local_server_url(body.get("server_url"), CODE_DEFAULT_SERVER_URL)
+            target = urllib.parse.urlsplit(url)
+            messages = []
+            if body.get("system") not in (None, ""):
+                messages.append({"role": "system", "content": _validate_code_source(body["system"], "system")})
+            messages.append({"role": "user", "content": _validate_code_source(body.get("prompt"), "prompt")})
+            payload = json.dumps({
+                "model": _validate_code_model(body.get("model")) or "local",
+                "messages": messages, "temperature": 0.2, "stream": True,
+                "stream_options": {"include_usage": True},
+            })
+        except _RequestError as exc:
+            self._send_json(exc.status_code, exc.payload)
+            return
+        except ValueError as exc:
+            self._send_json(400, {"error": "invalid_request", "detail": str(exc)})
+            return
+
+        # Direct loopback connection. Never follow redirects or inherit proxy settings.
+        transport = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+        conn = transport(target.hostname, target.port, timeout=60)
+        streaming = False
+        try:
+            conn.request("POST", "/v1/chat/completions", payload, {"Content-Type": "application/json"})
+            with conn.getresponse() as response:
+                if response.status != 200 or response.headers.get_content_type() != "text/event-stream":
+                    self._send_json(502, {"error": "upstream_error",
+                                          "detail": f"Expected llama-server SSE, got HTTP {response.status}"})
+                    return
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                streaming = True
+                while True:
+                    line = response.readline(CODE_MAX_BODY_BYTES + 1)
+                    if not line or len(line) > CODE_MAX_BODY_BYTES:
+                        raise ValueError("Incomplete or oversized event")
+                    if not line.startswith(b"data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == b"[DONE]":
+                        self._chat_event({"done": True})
+                        return
+                    event = json.loads(data, parse_constant=_reject_json_constant)
+                    if not isinstance(event, dict) or "error" in event:
+                        raise ValueError("Invalid chat event")
+                    choices = event.get("choices")
+                    if not isinstance(choices, list):
+                        raise ValueError("Missing chat choices")
+                    delta = choices[0].get("delta", {}) if choices else {}
+                    # Forward text only, never tool calls or executable instructions.
+                    out = {k: delta[k] for k in ("reasoning_content", "content") if isinstance(delta.get(k), str)}
+                    usage = event.get("usage") or {}
+                    if isinstance(usage.get("completion_tokens"), int):
+                        out["completion_tokens"] = usage["completion_tokens"]
+                    if out:
+                        self._chat_event(out)
+        except (OSError, http.client.HTTPException, ValueError, AttributeError, RecursionError) as exc:
+            # Neither diagnostics nor logs may include transcript text.
+            detail = "Local chat stream failed (" + type(exc).__name__ + ")"
+            try:
+                if streaming:
+                    self._chat_event({"error": detail})
+                else:
+                    self._send_json(502, {"error": "upstream_error", "detail": detail})
+            except OSError:
+                return  # Browser disconnected.
+        finally:
+            conn.close()
+
     def do_POST(self) -> None:
         route = urllib.parse.urlsplit(self.path).path
         if route in ("/api/stt/start", "/api/stt/chunk", "/api/stt/close"):
@@ -1481,6 +1569,9 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._handle_stt(route)
             except OSError:
                 self.close_connection = True
+            return
+        if route == "/api/chat/stream":
+            self._handle_chat_stream()
             return
         if route in CODE_POST_ROUTES:
             self._handle_code_post(route)
@@ -1559,7 +1650,7 @@ def serve_ui(
     url = f"http://{host_disp}:{bound_port}/"
     print(f"SandRunes opt-in Web GUI v{st.get('version', UI_VERSION)} ({st.get('bundle_bytes', 0)} bytes)")
     print(f"Serving read-only UI at {url}  (Ctrl+C to stop)")
-    print("Code Mode and /api/stt/* POST routes require same-origin loopback access.")
+    print("Code Mode, /api/chat/stream and /api/stt/* POST routes require same-origin loopback access.")
     try:
         if open_browser:
             try:
