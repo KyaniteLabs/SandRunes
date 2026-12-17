@@ -3416,6 +3416,54 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
 
 
 class TestMetalEvolution(unittest.TestCase):
+    def test_metal_matrix_and_scalar_tail(self):
+        from tools.sandrune.evolve.msl_emitter import emit_msl
+        for dtype, scalar in (("f16", "half"), ("f32", "float")):
+            for tile, tg in ((32, 128), (64, 256), (64, 512)):
+                with self.subTest(dtype=dtype, tile=tile, tg=tg):
+                    g = KernelGenome("mul_mm_scalar", dtype, "apple_m1_metal",
+                                     bm=tile, bn=tile, bk=32, block_size=tg, f16acc=0)
+                    source = emit_msl(g)
+                    self.assertTrue(source.isascii())
+                    self.assertIn("#include <metal_simdgroup_matrix>", source)
+                    self.assertIn("row0 + BM <= m && col0 + BN <= n && (k & (BK - 1)) == 0u", source)
+                    fast, tail = source.split("return;")
+                    self.assertIn("simdgroup_float8x8 acc", fast)
+                    self.assertIn(f"simdgroup_{scalar}8x8 mb", fast)
+                    for name, index in (("a", "row"), ("b", "col")):
+                        self.assertIn(f"threadgroup {scalar} sh_{name}", fast)
+                        self.assertIn(f"device const {scalar}4 *)({name} + ulong({index}) * ulong(k)", fast)
+                    self.assertEqual(fast.count("threadgroup_barrier(mem_flags::mem_threadgroup)"), 2)
+                    self.assertNotRegex(fast.split("for (uint start")[1], r"[%/]")
+                    self.assertIn("simdgroup_multiply_accumulate(acc[ci][ri], mb[ci], ma[ri]", fast)
+                    self.assertIn("simdgroup_store(acc[ci][ri], out + ulong(col0", fast)
+                    self.assertIn("if(row>=m || col>=n) continue;", tail)
+                    self.assertIn("j<min(start+BK,k)", tail)
+                    self.assertIn("a[ulong(row)*ulong(k)+j]", tail)
+                    self.assertIn("out[ulong(col)*ulong(m)+row]=float(sum);", tail)
+
+    def test_metal_matrix_layout_limits(self):
+        from tools.sandrune.evolve.msl_emitter import _simdgroup_mm_layout, emit_msl
+        g = KernelGenome("mul_mm_scalar", "f16", "apple_m1_metal",
+                         bm=64, bn=64, bk=32, block_size=256, f16acc=0)
+        for changes in (dict(f16acc=1), dict(bm=8), dict(bn=8), dict(bk=4),
+                        dict(bm=24), dict(bn=48), dict(bk=24), dict(block_size=96),
+                        dict(block_size=128), dict(bm=16, bn=16),
+                        dict(quant_type="f32", bk=128), dict(bk=256)):
+            with self.subTest(changes=changes):
+                source = emit_msl(replace(g, **changes))
+                self.assertNotIn("metal_simdgroup_matrix", source)
+                self.assertNotIn("simdgroup_multiply_accumulate", source)
+                self.assertNotIn("threadgroup_barrier", source)
+                self.assertIn("out[ulong(col)*ulong(m)+row]=float(sum);", source)
+        for dtype, bk in (("f16", 128), ("f32", 64)):
+            boundary = replace(g, quant_type=dtype, bk=bk)
+            self.assertIn("simdgroup_store", emit_msl(boundary))
+        for bm, bn in ((64, 64), (16, 128), (128, 16)):
+            sgr, sgc, rm, rn = _simdgroup_mm_layout(g, bm, bn, 32)
+            self.assertEqual((sgr * sgc, sgr * rm * 8, sgc * rn * 8), (8, bm, bn))
+            self.assertLessEqual(rm * rn, 8)
+
     def test_native_profiles_and_msl(self):
         from tools.sandrune.evolve.msl_emitter import emit_msl
         from tools.sandrune.evolve.flywheel import canonical_export_device_name
