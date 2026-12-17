@@ -242,7 +242,8 @@ class TestProductionHygiene(unittest.TestCase):
             page = Path(tmp) / "chat.html"
             page.write_text(html.replace("\nsyncAll()\n})()", "\nsyncAll()\n" + checks + "\n})()"))
             result = subprocess.run(
-                [chrome, "--headless", "--disable-gpu", "--force-prefers-reduced-motion",
+                [chrome, "--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+                 "--force-prefers-reduced-motion",
                  "--virtual-time-budget=3000", f"--user-data-dir={tmp}/profile", "--dump-dom", page.as_uri()],
                 capture_output=True, text=True, timeout=30, check=True,
             )
@@ -299,7 +300,8 @@ class TestProductionHygiene(unittest.TestCase):
             page = Path(tmp) / "test.html"
             page.write_text(html.replace("<script>", setup + "<script>", 1).replace("</body>", checks + "</body>"))
             result = subprocess.run(
-                [chrome, "--headless", "--disable-gpu", f"--user-data-dir={tmp}/profile", "--dump-dom", page.as_uri()],
+                [chrome, "--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+                 f"--user-data-dir={tmp}/profile", "--dump-dom", page.as_uri()],
                 capture_output=True, text=True, timeout=30, check=True,
             )
             match = re.search(r'data-results="(\[.*?\])"', result.stdout)
