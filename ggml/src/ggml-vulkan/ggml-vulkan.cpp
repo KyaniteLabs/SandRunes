@@ -756,6 +756,16 @@ static inline bool ggml_vk_is_nvidia_turing_fused_mmv_eligible(const vk_device &
            device->subgroup_require_full_support;
 }
 
+static inline bool ggml_vk_is_amd_rdna2_fused_mmv_eligible(const vk_device & device) {
+    return device &&
+           !ggml_vk_agx_tuning_disabled() &&
+           device->vendor_id == VK_VENDOR_ID_AMD &&
+           device->architecture == vk_device_architecture::AMD_RDNA2 &&
+           device->fp16 &&
+           device->subgroup_arithmetic &&
+           device->subgroup_require_full_support;
+}
+
 // Per-(vendor, op, quant) default eligibility filter for auto-enabled projection fusion.
 // When the user explicitly sets GGML_VK_FUSE_{QKV,SWIGLU}_MMV=1, all supported layouts are allowed.
 static inline bool ggml_vk_fused_mmv_default_type_allowed(
@@ -785,6 +795,15 @@ static inline bool ggml_vk_fused_mmv_default_type_allowed(
         }
         // Verified 5-rep GPU-timestamp ABBA wins on RTX 2060 Max-Q: Q4_K (+7.9%), Q5_K (+17.6%), F16 (+2.6..+5.5%).
         return src0_type == GGML_TYPE_Q4_K || src0_type == GGML_TYPE_Q5_K || src0_type == GGML_TYPE_F16;
+    }
+    if (ggml_vk_is_amd_rdna2_fused_mmv_eligible(device)) {
+        if (kind == FUSED_MMV_KIND_QKV) {
+            // Steam Deck RDNA2 ABBA showed QKV fusion flat; keep QKV opt-in.
+            return false;
+        }
+        // Verified symmetric ABBA wins on Steam Deck RDNA2: Qwen3.5-4B (+4.3%), Qwen3.5-9B (+3.6..+4.4%), Gemma-4-E4B (+4.5..+6.6%).
+        return src0_type == GGML_TYPE_Q4_K || src0_type == GGML_TYPE_Q5_K ||
+               src0_type == GGML_TYPE_Q8_0 || src0_type == GGML_TYPE_F16;
     }
     if (ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device) &&
         !ggml_vk_apple_m4_experimental_enabled() &&
@@ -9442,9 +9461,11 @@ vk_device ggml_vk_get_device(size_t idx) {
               device->fp16 && device->subgroup_arithmetic && device->subgroup_require_full_support) ||
              ggml_vk_is_honeykrisp_fused_mmv_eligible(device) ||
              ggml_vk_is_intel_gen9_non_dp4a(device) ||
-             ggml_vk_is_nvidia_turing_fused_mmv_eligible(device))) {
+             ggml_vk_is_nvidia_turing_fused_mmv_eligible(device) ||
+             ggml_vk_is_amd_rdna2_fused_mmv_eligible(device))) {
             // Apple Silicon (macOS MoltenVK/non-M4 KosmicKrisp and Linux Honeykrisp), Intel Gen9 (Q4_0/IQ4_NL/F16),
-            // and NVIDIA Turing (Q4_K/Q5_K/F16) win on FFN decode by eliminating GLU dispatches + barriers;
+            // NVIDIA Turing (Q4_K/Q5_K/F16), and AMD RDNA2 (Q4_K/Q5_K/Q8_0/F16) win on FFN decode by eliminating
+            // GLU dispatches + barriers (RDNA2 uses wave-native SUBGROUP fused pipelines);
             // opt-out via GGML_VK_FUSE_SWIGLU_MMV=0 or GGML_VK_DISABLE_FUSION=1.
             device->fuse_swiglu_mmv = true;
         }
@@ -10235,9 +10256,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             (a_type == GGML_TYPE_Q4_K || a_type == GGML_TYPE_Q5_K || a_type == GGML_TYPE_Q6_K ||
              a_type == GGML_TYPE_Q8_0 || a_type == GGML_TYPE_Q4_0 || a_type == GGML_TYPE_IQ4_NL ||
              a_type == GGML_TYPE_IQ4_XS) &&
-            num_cols == 1u && m <= 8192u && k >= 1024u) {
-            // Tuned on Steam Deck RDNA2 (1002:163f, 88.0 GB/s spec / 83.82 GB/s empirical roof, all 0 spills):
-            // DMMV_WG_SIZE_LARGE (128t/256t hybrid reduction, MMVQ_K_UNROLL=1, 91.1%..93.7% spec / 95.7%..98.4% empirical roof).
+            num_cols == 1u && k >= 1024u) {
+            // Tuned on Steam Deck RDNA2 (1002:163f, 0 spills): DMMV_WG_SIZE_LARGE (128t/256t hybrid reduction,
+            // MMVQ_K_UNROLL=1) hits 95.7%..98.4% empirical roof on decode shapes and removes the m <= 8192 cliff
+            // for modern FFN (m=9216/12288) and lm_head (m=130560..262144) projections.
             dmmv_wg = DMMV_WG_SIZE_LARGE;
         }
         if (soa_layout == vk_soa_layout::Q8_0_SB8) {
