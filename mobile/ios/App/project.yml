@@ -1,0 +1,29 @@
+name: SandRunes
+packages:
+  SandruneKit:
+    path: ..
+targets:
+  SandRunes:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - SandRunesApp.swift
+      - Icons
+    dependencies:
+      - package: SandruneKit
+        product: SandruneKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kyanitelabs.SandRunes
+        INFOPLIST_FILE: Info.plist
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "Transcribe speech on this device into an editable draft."
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Use the microphone when you tap Dictate."
+        CODE_SIGN_ENTITLEMENTS: SandRunes.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        MARKETING_VERSION: "0.7.0"
+        CURRENT_PROJECT_VERSION: 84

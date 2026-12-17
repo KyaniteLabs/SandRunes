@@ -33,6 +33,7 @@ typedef enum sandrune_ios_status {
     SANDRUNE_IOS_ERR_TOKENIZE         = -6,
     SANDRUNE_IOS_ERR_DECODE           = -7,
     SANDRUNE_IOS_ERR_BUFFER_TOO_SMALL = -8,
+    SANDRUNE_IOS_ERR_HEAT             = -10,
     SANDRUNE_IOS_ERR_INTERNAL         = -9
 } sandrune_ios_status_t;
 
@@ -58,6 +59,23 @@ typedef struct sandrune_ios_memory_budget {
     uint64_t estimated_total_bytes;
     int32_t  fits_in_budget;
 } sandrune_ios_memory_budget_t;
+
+/* All times use a single monotonic clock. A rate needs at least two tokens. */
+typedef struct sandrune_ios_timing {
+    double start;
+    double first;
+    double last;
+    int32_t count;
+    int32_t prompt;
+    int32_t skipped;
+} sandrune_ios_timing_t;
+
+SANDRUNE_IOS_API sandrune_ios_timing_t sandrune_ios_last_timing(sandrune_ios_ctx_t * ctx);
+SANDRUNE_IOS_API void sandrune_ios_reset_history(sandrune_ios_ctx_t * ctx);
+SANDRUNE_IOS_API int32_t sandrune_ios_lfm_chat(const sandrune_ios_ctx_t * ctx);
+
+/* Negative while hot, positive seconds during cooldown, zero when ready. */
+SANDRUNE_IOS_API int32_t sandrune_ios_heat_wait(void);
 
 /* Returns a zero-initialized config populated with safe iOS defaults. */
 SANDRUNE_IOS_API sandrune_ios_config_t sandrune_ios_default_config(void);

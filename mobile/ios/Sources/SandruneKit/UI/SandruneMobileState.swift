@@ -304,6 +304,19 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
     ]
 }
 
+/// Seconds measured from the start of the native request on a monotonic clock.
+public struct SandruneReplyTiming: Equatable, Sendable {
+    public let generatedTokens: Int
+    public let reusedTokens: Int
+    public let timeToFirstToken: Double
+    public let decodeDuration: Double
+
+    public var tokensPerSecond: Double? {
+        guard generatedTokens > 1, decodeDuration.isFinite, decodeDuration > 0 else { return nil }
+        return Double(generatedTokens - 1) / decodeDuration
+    }
+}
+
 /// Chat turn model for on-device Metal inference.
 public struct SandruneChatMessage: Identifiable, Equatable, Sendable {
     public enum Role: String, Equatable, Sendable {
@@ -404,6 +417,8 @@ public final class SandruneMobileViewModel: ObservableObject {
     @Published public var isLoadingModel: Bool = false
     @Published public var isGenerating: Bool = false
     @Published public var lastTokensPerSecond: Double?
+    @Published public private(set) var lastReplyTiming: SandruneReplyTiming?
+    var beforeSend: (() -> Void)?
     @Published public var lastMemoryBudget: SandruneMemoryBudget?
     @Published public var availableBytes: UInt64 = 0
     @Published public var statusError: String?
@@ -581,6 +596,7 @@ public final class SandruneMobileViewModel: ObservableObject {
     }
 
     public func loadModel(_ item: SandruneModelItem, engramURL: URL? = nil) async {
+        guard !isGenerating, !isLoadingModel else { return }
         selectedModelID = item.id
         statusError = nil
         guard let url = item.fileURL else {
@@ -599,12 +615,14 @@ public final class SandruneMobileViewModel: ObservableObject {
                 engramURL: engramURL
             )
             lastMemoryBudget = budget
+            if loadedModelID != item.id { clearHistory() }
             loadedModelID = item.id
             thermalLevel = SandruneThermalLevel.current
             SilicaHaptics.notifySuccess()
         } catch {
             if !(await engine.isLoaded) {
                 loadedModelID = nil
+                clearHistory()
             }
             statusError = error.localizedDescription
             SilicaHaptics.notifyWarning()
@@ -612,56 +630,64 @@ public final class SandruneMobileViewModel: ObservableObject {
     }
 
     public func unloadModel() async {
+        guard !isGenerating, !isLoadingModel else { return }
+        isLoadingModel = true
+        defer { isLoadingModel = false }
         await engine.unload()
         loadedModelID = nil
+        clearHistory()
         SilicaHaptics.lightImpact()
     }
 
     public func sendPrompt() async {
-        let trimmed = promptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isGenerating else { return }
+        let draft = promptDraft
+        guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !isGenerating, !isLoadingModel else { return }
+        beforeSend?()
         statusError = nil
         promptDraft = ""
-
-        messages.append(SandruneChatMessage(role: .user, content: trimmed))
+        let history = messages
+        let pending = SandruneChatMessage(role: .user, content: draft)
+        messages.append(pending)
         isGenerating = true
-        let startTime = Date()
-        defer { isGenerating = false }
+        defer {
+            thermalLevel = SandruneThermalLevel.current
+            isGenerating = false
+        }
 
         do {
-            let output = try await engine.generate(
-                prompt: trimmed,
-                maxTokens: maxTokens,
-                temperature: temperature,
-                topP: topP
+            let (output, timing) = try await engine.generate(
+                draft: draft, history: history, maxTokens: maxTokens,
+                temperature: temperature, topP: topP
             )
-            let elapsed = max(0.001, Date().timeIntervalSince(startTime))
-            let approxTokens = max(1, output.split(whereSeparator: { $0.isWhitespace }).count)
-            let tps = Double(approxTokens) / elapsed
-            lastTokensPerSecond = tps
-            thermalLevel = SandruneThermalLevel.current
-            messages.append(
-                SandruneChatMessage(
-                    role: .assistant,
-                    content: output,
-                    tokensPerSecond: tps
-                )
-            )
+            lastReplyTiming = timing
+            lastTokensPerSecond = timing?.tokensPerSecond
+            messages.append(SandruneChatMessage(
+                role: .assistant, content: output,
+                tokensPerSecond: timing?.tokensPerSecond
+            ))
             SilicaHaptics.lightImpact()
         } catch {
+            messages.removeAll { $0.id == pending.id }
+            if promptDraft.isEmpty {
+                promptDraft = draft
+            } else if promptDraft != draft {
+                promptDraft = draft + "\n" + promptDraft
+            }
             statusError = error.localizedDescription
-            messages.append(
-                SandruneChatMessage(
-                    role: .system,
-                    content: error.localizedDescription
-                )
-            )
             SilicaHaptics.notifyWarning()
         }
     }
 
-    public func clearConversation() {
+    private func clearHistory() {
         messages.removeAll()
+        lastTokensPerSecond = nil
+        lastReplyTiming = nil
+    }
+
+    public func clearConversation() {
+        guard !isGenerating, !isLoadingModel else { return }
+        clearHistory()
         statusError = nil
     }
 }

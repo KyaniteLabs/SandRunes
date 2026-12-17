@@ -153,6 +153,7 @@ build_slice() {
     local cmake_args=(
         -S "${REPO_ROOT}"
         -B "${slice_build}"
+        "-DCMAKE_PROJECT_INCLUDE=${SCRIPT_DIR}/MetalSchedule.cmake"
         -DCMAKE_SYSTEM_NAME=iOS
         -DCMAKE_SYSTEM_PROCESSOR=arm64
         -DCMAKE_OSX_ARCHITECTURES=arm64
@@ -192,6 +193,7 @@ build_slice() {
         -isysroot "${sdk_path}" \
         -Wall \
         -Wextra \
+        -I"${REPO_ROOT}/src" \
         -I"${REPO_ROOT}/include" \
         -I"${REPO_ROOT}/ggml/include" \
         -I"${SCRIPT_DIR}/include" \

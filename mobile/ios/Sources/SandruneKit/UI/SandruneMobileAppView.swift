@@ -114,6 +114,7 @@ private struct WaferRune: Shape {
 /// On-device Metal inference chat view.
 public struct ChatTabView: View {
     @Environment(\.sandruneDictation) private var dictate
+    @Environment(\.sandruneVoiceListening) private var listening
     @ObservedObject var viewModel: SandruneMobileViewModel
     @Environment(\.colorScheme) private var colorScheme
 
@@ -153,10 +154,17 @@ public struct ChatTabView: View {
                     .overlay(theme.borderHairline)
 
                 if viewModel.isGenerating { StreamingOutput(theme: theme) }
+                if let error = viewModel.statusError {
+                    Text(error)
+                        .font(SilicaTypography.captionMono)
+                        .foregroundColor(theme.criticalRed)
+                        .padding(.horizontal)
+                }
                 composerBar(theme: theme)
             }
             .background(theme.background.ignoresSafeArea())
             .navigationTitle("SandRunes")
+            .onDisappear { viewModel.beforeSend?() }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     if !viewModel.messages.isEmpty {
@@ -165,6 +173,7 @@ public struct ChatTabView: View {
                         }
                         .font(SilicaTypography.captionMono)
                         .foregroundColor(theme.accentCopper)
+                        .disabled(viewModel.isGenerating || viewModel.isLoadingModel)
                         .accessibilityLabel("Clear conversation")
                     }
                 }
@@ -287,10 +296,10 @@ public struct ChatTabView: View {
         HStack(spacing: 10) {
             if let dictate = dictate {
                 Button { dictate($viewModel.promptDraft) } label: {
-                    Image(systemName: "mic").frame(width: 44, height: 44)
+                    Image(systemName: listening ? "stop.circle.fill" : "mic").frame(width: 44, height: 44)
                 }
-                .accessibilityLabel("Dictate locally")
-                .disabled(viewModel.isGenerating)
+                .accessibilityLabel(listening ? "Stop dictation" : "Dictate locally")
+                .disabled(viewModel.isGenerating || viewModel.isLoadingModel)
             }
             TextField("Ask local model...", text: $viewModel.promptDraft, axis: .vertical)
                 .lineLimit(1...4)
@@ -316,7 +325,7 @@ public struct ChatTabView: View {
             }
             .background(theme.accentCopper)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .disabled(viewModel.isGenerating || viewModel.promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(viewModel.isGenerating || viewModel.isLoadingModel || viewModel.promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .accessibilityLabel("Send prompt")
         }
         .padding(.horizontal, 14)
@@ -687,7 +696,7 @@ public struct ModelsSettingsTabView: View {
                             .background(isLoaded ? theme.surfaceWell : theme.accentCopper)
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    .disabled(viewModel.isLoadingModel)
+                    .disabled(viewModel.isLoadingModel || viewModel.isGenerating)
                     .accessibilityLabel("\(isLoaded ? "Unload" : "Load") \(item.name) \(item.parameterScale)")
                 }
                 .padding(.vertical, 8)

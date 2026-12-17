@@ -2,11 +2,21 @@ import Foundation
 import XCTest
 @testable import SandruneKit
 
-private final class MockSandruneBackend: SandruneNativeBackend, @unchecked Sendable {
+private final class MockSandruneBackend: ChatSessionBackend, @unchecked Sendable {
     private let lock = NSLock()
     var nextBudget: SandruneMemoryBudget
     var shouldRejectOOM: Bool = false
     var generatedOutput: String = "Sandrune Metal iOS response"
+    var lfm = false
+    var failGeneration = false
+    var resetCount = 0
+    var prompts: [String] = []
+    var timing: SandruneReplyTiming?
+
+    func usesLFMChat(_ handle: OpaquePointer) -> Bool { lfm }
+    func resetHistory(_ handle: OpaquePointer) { resetCount += 1 }
+    func lastTiming(_ handle: OpaquePointer) -> SandruneReplyTiming? { timing }
+
     var initCount: Int = 0
     var freeCount: Int = 0
     var lastEngramPath: String?
@@ -57,6 +67,9 @@ private final class MockSandruneBackend: SandruneNativeBackend, @unchecked Senda
     ) throws -> String {
         lock.lock()
         defer { lock.unlock() }
+        prompts.append(prompt)
+        if failGeneration { throw SandruneError.coolingDown }
+        if lfm { return generatedOutput }
         return "\(generatedOutput): \(prompt) (\(maxTokens))"
     }
 
@@ -68,6 +81,84 @@ private final class MockSandruneBackend: SandruneNativeBackend, @unchecked Senda
 }
 
 final class SandruneKitTests: XCTestCase {
+    func testDurationCountsIntervalsAndExcludesPrefill() {
+        func rate(_ n: Int, _ seconds: Double) -> Double? {
+            SandruneReplyTiming(generatedTokens: n, reusedTokens: 37,
+                                timeToFirstToken: 10, decodeDuration: seconds).tokensPerSecond
+        }
+        XCTAssertEqual(rate(11, 0.5), 20)
+        XCTAssertNil(rate(1, 0.5))
+        XCTAssertNil(rate(2, 0))
+        XCTAssertNil(rate(2, .nan))
+        XCTAssertNil(rate(0, 1))
+    }
+
+    func testMeasuredZeroAvailableMemoryIsNotSimulatorFallback() {
+        let budget = SandruneMemoryBudget.evaluate(
+            modelBytes: 16, contextSize: 32, kvBytesPerToken: 1, safetyHeadroomBytes: 1,
+            physicalMemoryBytes: 1024, jetsamAvailableBytes: 0,
+            metalRecommendedMaxWorkingSetBytes: 512, jetsamQueried: true
+        )
+        XCTAssertEqual(budget.effectiveLimitBytes, 0)
+        XCTAssertFalse(budget.fitsInBudget)
+    }
+
+    func testDictationReplacesInterimResultsWithoutDuplicatingDraft() {
+        var draft = DictationDraft("Starting here")
+        draft.replace("one")
+        draft.replace("one two")
+        draft.replace(" ")
+        XCTAssertEqual(draft.text, "Starting here one two")
+        XCTAssertEqual(draft.original, "Starting here")
+        var multiline = DictationDraft("Keep this\n")
+        multiline.replace("line")
+        XCTAssertEqual(multiline.text, "Keep this\nline")
+    }
+
+    @MainActor
+    func testSessionHistoryTimingAndManualRecovery() async throws {
+        let mock = MockSandruneBackend(budget: .evaluate(
+            modelBytes: 1024, physicalMemoryBytes: 8 << 30,
+            jetsamAvailableBytes: 4 << 30, metalRecommendedMaxWorkingSetBytes: 4 << 30
+        ))
+        mock.lfm = true
+        mock.generatedOutput = "  Lyon\n"
+        mock.timing = SandruneReplyTiming(generatedTokens: 3, reusedTokens: 0,
+                                         timeToFirstToken: 1, decodeDuration: 0.1)
+        let engine = SandruneEngine(backend: mock)
+        try await engine.load(modelURL: FileManager.default.temporaryDirectory.appendingPathComponent("model.gguf"))
+        let vm = SandruneMobileViewModel(engine: engine)
+        vm.promptDraft = "Where?"
+        await vm.sendPrompt()
+        XCTAssertEqual(mock.resetCount, 1)
+        XCTAssertEqual(vm.lastTokensPerSecond, 20)
+        XCTAssertEqual(vm.messages.last?.tokensPerSecond, 20)
+        vm.promptDraft = "Which country?"
+        mock.failGeneration = true
+        await vm.sendPrompt()
+        XCTAssertEqual(vm.messages.count, 2)
+        XCTAssertEqual(vm.promptDraft, "Which country?")
+        XCTAssertFalse(vm.isGenerating)
+        XCTAssertEqual(mock.prompts.count, 2)
+        XCTAssertEqual(mock.prompts.last, mock.prompts[0] + "  Lyon\n<|im_end|>\n<|im_start|>user\nWhich country?<|im_end|>\n<|im_start|>assistant\n<think></think>")
+        mock.failGeneration = false
+        await vm.sendPrompt()
+        XCTAssertEqual(mock.prompts[1], mock.prompts[2])
+        XCTAssertEqual(mock.resetCount, 1)
+        vm.clearConversation()
+        XCTAssertNil(vm.lastReplyTiming)
+        vm.promptDraft = "New topic"
+        await vm.sendPrompt()
+        XCTAssertEqual(mock.resetCount, 2)
+        XCTAssertFalse(mock.prompts.last!.contains("Lyon"))
+        mock.lfm = false
+        mock.timing = nil
+        vm.promptDraft = "  generic request  "
+        await vm.sendPrompt()
+        XCTAssertEqual(mock.prompts.last, "generic request")
+        XCTAssertNil(vm.lastTokensPerSecond)
+    }
+
     func testJetsamBudgetFitsWhenUnderEffectiveLimit() {
         let gib: UInt64 = 1024 * 1024 * 1024
         let mib: UInt64 = 1024 * 1024

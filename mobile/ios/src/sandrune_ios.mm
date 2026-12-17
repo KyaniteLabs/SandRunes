@@ -8,6 +8,12 @@
 
 #include "sandrune_ios.h"
 #include "llama.h"
+#include "llama-ext.h"
+#include "ThermalGate.hpp"
+#include <CommonCrypto/CommonDigest.h>
+#include <chrono>
+#include <fstream>
+#include <sys/utsname.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -23,7 +29,86 @@
 #include <sys/stat.h>
 #include <vector>
 
+namespace {
+double ticks() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+int heat_check() {
+    static std::mutex mutex;
+    static ThermalGate gate;
+    std::lock_guard<std::mutex> lock(mutex);
+    return gate.check(int(NSProcessInfo.processInfo.thermalState), ticks());
+}
+
+bool is_iphone_15_pro_max() {
+    struct utsname info{};
+    return uname(&info) == 0 && std::strcmp(info.machine, "iPhone16,2") == 0;
+}
+
+// The profile is tied to the two tested GGUF artifacts, including after a rename.
+enum class ChatModel { generic, lira, liquid };
+
+ChatModel identify_model(const char * path, uint64_t size) {
+    if (size != 1099627040ULL && size != 1099627808ULL) {
+        return ChatModel::generic;
+    }
+    std::ifstream input(path, std::ios::binary);
+    std::vector<char> chunk(1024 * 1024);
+    CC_SHA256_CTX hash;
+    CC_SHA256_Init(&hash);
+    while (input.read(chunk.data(), chunk.size()) || input.gcount()) {
+        if (sandrune_ios_heat_wait()) {
+            return ChatModel::generic;
+        }
+        CC_SHA256_Update(&hash, chunk.data(), static_cast<CC_LONG>(input.gcount()));
+    }
+    if (!input.eof() || input.bad()) {
+        return ChatModel::generic;
+    }
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &hash);
+    const char hex[] = "0123456789abcdef";
+    std::string id;
+    for (auto b : digest) {
+        id += hex[b >> 4];
+        id += hex[b & 15];
+    }
+    if (id == "194dad25a5b9941ebdf7b58c9949f6d7d501acf80cdbbdec742f14bf20490653") {
+        return ChatModel::lira;
+    }
+    if (id == "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4") {
+        return ChatModel::liquid;
+    }
+    return ChatModel::generic;
+}
+
+// Only the synchronous single-encoder branch consults this per-thread flag.
+// Queued workers keep their normal schedule; they never inherit another request.
+extern "C" int sandrune_ios_set_decode_scope(int enabled);
+struct DecodeSubmission {
+    int previous;
+    explicit DecodeSubmission(bool enabled) : previous(sandrune_ios_set_decode_scope(enabled)) {}
+    ~DecodeSubmission() { sandrune_ios_set_decode_scope(previous); }
+};
+} // namespace
+
+extern "C" SANDRUNE_IOS_API int32_t sandrune_ios_heat_wait(void) {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        (void) NSProcessInfo.processInfo.thermalState;
+        [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification
+            object:nil queue:nil usingBlock:^(NSNotification *) { (void) heat_check(); }];
+    });
+    return heat_check();
+}
+
 struct sandrune_ios_ctx {
+    std::vector<llama_token> committed;
+    sandrune_ios_timing_t timing{};
+    bool lfm_chat = false;
+    bool reuse_history = false;
+    bool early_submit = false;
     llama_model   * model   = nullptr;
     llama_context * lctx    = nullptr;
     uint32_t        n_ctx   = 0;
@@ -50,7 +135,12 @@ static uint64_t sat_mul_u64(uint64_t a, uint64_t b) {
 static uint64_t compute_effective_limit(
     uint64_t physical_bytes,
     uint64_t jetsam_avail_bytes,
-    uint64_t metal_working_set_bytes) {
+    uint64_t metal_working_set_bytes,
+    bool     jetsam_queried) {
+    // A real zero is a refusal. A simulator without this API has no reading.
+    if (jetsam_queried && jetsam_avail_bytes == 0ULL) {
+        return 0ULL;
+    }
     if (jetsam_avail_bytes > 0ULL && metal_working_set_bytes > 0ULL) {
         return std::min(jetsam_avail_bytes, metal_working_set_bytes);
     }
@@ -80,10 +170,11 @@ static sandrune_ios_status_t stat_regular_file_size(const char * path, uint64_t 
     return SANDRUNE_IOS_OK;
 }
 
-static void query_platform_memory(
+static bool query_platform_memory(
     uint64_t * out_physical,
     uint64_t * out_jetsam_avail,
     uint64_t * out_metal_max_working_set) {
+    bool jetsam_queried = false;
     uint64_t physical   = 0ULL;
     uint64_t jetsam     = 0ULL;
     uint64_t metal_ws   = 0ULL;
@@ -94,6 +185,7 @@ static void query_platform_memory(
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
         if (@available(iOS 13.0, *)) {
             jetsam = static_cast<uint64_t>(os_proc_available_memory());
+            jetsam_queried = true;
         }
 #endif
 
@@ -114,6 +206,7 @@ static void query_platform_memory(
     if (out_metal_max_working_set) {
         *out_metal_max_working_set = metal_ws;
     }
+    return jetsam_queried;
 }
 
 class ScopedEnvVar {
@@ -286,11 +379,11 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_memory_budget(
         uint64_t physical_bytes = 0ULL;
         uint64_t jetsam_bytes   = 0ULL;
         uint64_t metal_ws_bytes = 0ULL;
-        query_platform_memory(&physical_bytes, &jetsam_bytes, &metal_ws_bytes);
+        const bool jetsam_queried = query_platform_memory(&physical_bytes, &jetsam_bytes, &metal_ws_bytes);
 
-        const uint64_t effective_limit = compute_effective_limit(physical_bytes, jetsam_bytes, metal_ws_bytes);
-        const uint64_t est_kv_bytes    = sat_mul_u64(static_cast<uint64_t>(eff_ctx), eff_kv_per_tok);
-        const uint64_t est_total       = sat_add_u64(sat_add_u64(model_bytes, est_kv_bytes), eff_headroom);
+        const uint64_t effective_limit = compute_effective_limit(physical_bytes, jetsam_bytes, metal_ws_bytes, jetsam_queried);
+        const uint64_t est_kv_bytes = sat_mul_u64(static_cast<uint64_t>(eff_ctx), eff_kv_per_tok);
+        const uint64_t est_total = sat_add_u64(sat_add_u64(model_bytes, est_kv_bytes), eff_headroom);
 
         out_budget->physical_memory_bytes                   = physical_bytes;
         out_budget->jetsam_available_bytes                  = jetsam_bytes;
@@ -321,6 +414,7 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_init(
             return SANDRUNE_IOS_ERR_INVALID_ARG;
         }
         *out_ctx = nullptr;
+        if (sandrune_ios_heat_wait()) return SANDRUNE_IOS_ERR_HEAT;
 
         const uint32_t eff_ctx = (config->context_size == 0U)
             ? SANDRUNE_IOS_DEFAULT_CONTEXT_SIZE
@@ -356,6 +450,11 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_init(
             return SANDRUNE_IOS_ERR_OOM_HEADROOM;
         }
 
+        const ChatModel chat_model = identify_model(config->model_path, budget.estimated_model_bytes);
+        if (sandrune_ios_heat_wait()) {
+            return SANDRUNE_IOS_ERR_HEAT;
+        }
+
         std::call_once(g_llama_backend_once, []() {
             llama_backend_init();
         });
@@ -368,6 +467,7 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_init(
             std::lock_guard<std::mutex> env_lock(g_engram_env_mutex);
             ScopedEnvVar engram_env("KYANITE_ENGRAM_PATH", config->engram_path);
             ScopedEnvVar legacy_engram_env("LFM2_ENGRAM_ADAPTER", nullptr);
+            if (sandrune_ios_heat_wait()) return SANDRUNE_IOS_ERR_HEAT;
             model = llama_model_load_from_file(config->model_path, mparams);
         }
         if (!model) {
@@ -392,6 +492,18 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_init(
         cparams.offload_kqv          = true;
         cparams.no_perf              = true;
 
+
+        const bool use_profile = chat_model == ChatModel::lira && eff_ctx == 8192 &&
+            eff_batch == 512 && cparams.n_seq_max == 1 && !cparams.embeddings;
+        if (use_profile) {
+            cparams.n_outputs_max = 1;
+            cparams.swa_full = false;
+        }
+
+        if (sandrune_ios_heat_wait()) {
+            llama_model_free(model);
+            return SANDRUNE_IOS_ERR_HEAT;
+        }
         lctx = llama_init_from_model(model, cparams);
         if (!lctx) {
             llama_model_free(model);
@@ -399,6 +511,11 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_init(
             return SANDRUNE_IOS_ERR_CONTEXT_INIT;
         }
 
+        if (sandrune_ios_heat_wait()) {
+            llama_free(lctx);
+            llama_model_free(model);
+            return SANDRUNE_IOS_ERR_HEAT;
+        }
         wrapper = new (std::nothrow) sandrune_ios_ctx_t();
         if (!wrapper) {
             llama_free(lctx);
@@ -408,6 +525,9 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_init(
             return SANDRUNE_IOS_ERR_INTERNAL;
         }
 
+        wrapper->lfm_chat = chat_model != ChatModel::generic;
+        wrapper->reuse_history = use_profile;
+        wrapper->early_submit = use_profile && is_iphone_15_pro_max();
         wrapper->model   = model;
         wrapper->lctx    = lctx;
         wrapper->n_ctx   = llama_n_ctx(lctx);
@@ -459,16 +579,21 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_generate(
 
         std::lock_guard<std::mutex> lock(ctx->mu);
 
+        if (sandrune_ios_heat_wait()) return SANDRUNE_IOS_ERR_HEAT;
+        ctx->timing = {};
+        ctx->timing.start = ticks();
         const llama_vocab * vocab = llama_model_get_vocab(ctx->model);
         if (!vocab) {
             return SANDRUNE_IOS_ERR_INTERNAL;
         }
 
-        /* Reset KV cache for each standalone generation request. */
         llama_memory_t mem = llama_get_memory(ctx->lctx);
-        if (mem) {
-            llama_memory_clear(mem, true);
-        }
+        // Swapping invalidates the previous prefix on every early return.
+        std::vector<llama_token> previous;
+        previous.swap(ctx->committed);
+        const bool reuse = ctx->reuse_history && mem;
+        int reused = 0;
+        if (!reuse && mem) llama_memory_clear(mem, true);
 
         const int32_t prompt_len = static_cast<int32_t>(prompt_size);
         const int32_t probe = llama_tokenize(vocab, prompt, prompt_len, nullptr, 0, true, true);
@@ -499,8 +624,20 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_generate(
         }
 
         const int32_t step_limit = static_cast<int32_t>(std::max<uint32_t>(1U, ctx->n_batch));
-        llama_pos n_pos = 0;
-        for (int32_t offset = 0; offset < tokenized; offset += step_limit) {
+        if (reuse) {
+            if (!previous.empty() && previous.size() < size_t(tokenized) &&
+                std::equal(previous.begin(),previous.end(),prompt_tokens.begin()) &&
+                llama_memory_seq_pos_max(mem, 0) == llama_pos(previous.size() - 1)) {
+                reused = int(previous.size());
+            } else {
+                llama_memory_clear(mem, true);
+            }
+        }
+        ctx->timing.prompt = tokenized;
+        ctx->timing.skipped = reused;
+        llama_pos n_pos = reused;
+        for (int32_t offset = reused; offset < tokenized; offset += step_limit) {
+            if (sandrune_ios_heat_wait()) return SANDRUNE_IOS_ERR_HEAT;
             const int32_t chunk   = std::min<int32_t>(step_limit, tokenized - offset);
             const bool    is_last = (offset + chunk >= tokenized);
             if (!fill_batch_tokens(batch.ptr, prompt_tokens.data() + offset, chunk, n_pos, is_last)) {
@@ -510,6 +647,7 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_generate(
                 return SANDRUNE_IOS_ERR_DECODE;
             }
             n_pos += chunk;
+            if (sandrune_ios_heat_wait()) return SANDRUNE_IOS_ERR_HEAT;
         }
 
         llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
@@ -532,9 +670,15 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_generate(
         generated.reserve(std::min<size_t>(static_cast<size_t>(max_tokens) * 4U, 65536U));
 
         for (int32_t gen = 0; gen < max_tokens; ++gen) {
+            if (sandrune_ios_heat_wait()) return SANDRUNE_IOS_ERR_HEAT;
             const llama_token next_tok = llama_sampler_sample(sampler.ptr, ctx->lctx, -1);
+            if (sandrune_ios_heat_wait()) return SANDRUNE_IOS_ERR_HEAT;
             if (llama_vocab_is_eog(vocab, next_tok)) {
                 break;
+            }
+            ctx->timing.last = ticks();
+            if (ctx->timing.count++ == 0) {
+                ctx->timing.first = ctx->timing.last;
             }
             if (!append_token_piece(vocab, next_tok, generated)) {
                 return SANDRUNE_IOS_ERR_DECODE;
@@ -542,12 +686,14 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_generate(
             if (static_cast<uint32_t>(n_pos + 1) >= ctx->n_ctx || gen + 1 >= max_tokens) {
                 break;
             }
+            DecodeSubmission submission(ctx->early_submit);
             if (!fill_batch_tokens(batch.ptr, &next_tok, 1, n_pos, true)) {
                 return SANDRUNE_IOS_ERR_DECODE;
             }
             if (llama_process(ctx->lctx, LLAMA_PROCESS_TYPE_DECODE, batch.ptr) != 0) {
                 return SANDRUNE_IOS_ERR_DECODE;
             }
+            if (reuse) prompt_tokens.push_back(next_tok);
             n_pos += 1;
         }
 
@@ -567,6 +713,7 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_generate(
         if (!generated.empty()) {
             std::memcpy(out_buffer, generated.data(), generated.size());
         }
+        if (reuse) ctx->committed.swap(prompt_tokens);
         out_buffer[generated.size()] = '\0';
         return SANDRUNE_IOS_OK;
     } catch (...) {
@@ -613,9 +760,26 @@ SANDRUNE_IOS_API const char * sandrune_ios_status_string(sandrune_ios_status_t s
         case SANDRUNE_IOS_ERR_TOKENIZE:         return "Failed to tokenize prompt";
         case SANDRUNE_IOS_ERR_DECODE:           return "Failed during Metal decode";
         case SANDRUNE_IOS_ERR_BUFFER_TOO_SMALL: return "Output buffer too small";
+        case SANDRUNE_IOS_ERR_HEAT:             return "Waiting for the device to cool";
         case SANDRUNE_IOS_ERR_INTERNAL:         return "Internal error";
         default:                                return "Unknown status";
     }
+}
+
+SANDRUNE_IOS_API sandrune_ios_timing_t sandrune_ios_last_timing(sandrune_ios_ctx_t * ctx) {
+    if (!ctx) return {};
+    std::lock_guard<std::mutex> lock(ctx->mu);
+    return ctx->timing;
+}
+
+SANDRUNE_IOS_API int32_t sandrune_ios_lfm_chat(const sandrune_ios_ctx_t * ctx) {
+    return ctx && ctx->lfm_chat;
+}
+
+SANDRUNE_IOS_API void sandrune_ios_reset_history(sandrune_ios_ctx_t * ctx) {
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lock(ctx->mu);
+    ctx->committed.clear();
 }
 
 } // extern "C"

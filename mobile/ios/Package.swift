@@ -25,6 +25,8 @@ let package = Package(
                 .linkedFramework("Foundation"),
                 .linkedFramework("Metal"),
                 .linkedFramework("MetalKit"),
+                .linkedFramework("AVFAudio"),
+                .linkedFramework("Speech"),
                 .linkedFramework("Accelerate"),
                 .linkedLibrary("c++")
             ]
