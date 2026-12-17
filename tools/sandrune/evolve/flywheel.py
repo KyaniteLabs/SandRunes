@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import math
 import random
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import AbstractSet, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .. import bench_memory_roof as roof
 from ..sandrune_evolve import GateDecision
 from ..verify_spirv import cert_checker, event_verifier
 from .bootstrap import (
@@ -300,7 +302,7 @@ def classify_roof_attainment(
     ci95_low_ratio: Optional[float] = None,
     floor_ratio: float = 0.990,
     goal_ratio: float = 0.999,
-    anomaly_ratio: float = 1.005,
+    anomaly_ratio: float = (roof.ROOF_ANOMALY_PCT / 100.0),
 ) -> str:
     """Classify silicon roof attainment with 99.0% floor, 99.9% goal, and >100.5% anomaly guard."""
     if sol_ratio > anomaly_ratio:
@@ -313,11 +315,7 @@ def classify_roof_attainment(
         if sol_ratio >= floor_ratio:
             return "unresolved"
         return "below_floor"
-    if sol_ratio >= goal_ratio:
-        return "goal_met"
-    if sol_ratio >= floor_ratio:
-        return "floor_met"
-    return "below_floor"
+    return "unresolved" if sol_ratio >= floor_ratio else "below_floor"
 
 
 @dataclass(frozen=True)
@@ -353,9 +351,11 @@ class CeilingDiagnosis:
     floor_sol_ratio: float = 0.990
     floor_met: bool = False
     goal_met: bool = False
-    roof_verdict: str = "below_floor"
+    roof_verdict: str = "uncalibrated"
+    ceiling_proven: bool = False
+    ci95_low_ratio: Optional[float] = None
     cold_pool_bytes: Optional[int] = None
-    calibration_status: str = "valid_dram_bound"
+    calibration_status: str = "uncalibrated_no_independent_roof"
 
     def to_dict(self) -> Dict[str, Any]:
         out = {
@@ -387,6 +387,8 @@ class CeilingDiagnosis:
             "floor_met": self.floor_met,
             "goal_met": self.goal_met,
             "roof_verdict": self.roof_verdict,
+            "ceiling_proven": self.ceiling_proven,
+            "ci95_low_ratio": self.ci95_low_ratio,
             "cold_pool_bytes": self.cold_pool_bytes,
             "calibration_status": self.calibration_status,
             "sol_denominator_basis": self.sol_denominator_basis,
@@ -785,6 +787,8 @@ def canonical_export_device_name(profile: DeviceProfile) -> str:
     arch_up = (profile.arch or "").strip().upper()
     arch_low = arch_up.lower()
     backend_low = (profile.driver_backend or "").strip().lower()
+    if backend_low == "apple_metal" and name_low.endswith("_metal"):
+        return profile.name
     if profile.is_intel and not profile.coopmat_support and not profile.int_dot_product:
         return "intel_uhd_gen9"
     if profile.is_amd and not profile.coopmat_support and profile.fp16_dot2:
@@ -938,6 +942,11 @@ def diagnose_ceiling_gap(
     native_roof_bw_gbs: Optional[float] = None,
     measured_peak_tflops: Optional[float] = None,
     cold_pool_bytes: Optional[int] = None,
+    roof_receipt: Optional[Mapping[str, Any]] = None,
+    max_receipt_age_hours: float = roof.DEFAULT_MAX_RECEIPT_AGE_HOURS,
+    samples_us: Sequence[float] = (),
+    fp16_accumulation: Optional[bool] = None,
+    activation_type: Optional[str] = None,
 ) -> CeilingDiagnosis:
     """Measure baseline gap vs datasheet and measured hardware roofs while keeping denominators independent."""
     base_us = _strict_non_bool_float(baseline_us, "baseline_us", strictly_positive=True)
@@ -949,7 +958,25 @@ def diagnose_ceiling_gap(
     if cold_pool_bytes is not None:
         _strict_non_bool_int(cold_pool_bytes, "cold_pool_bytes", min_val=0)
 
+    metal = profile.driver_backend == "apple_metal"
+    fp16 = quant_type == "f16" if fp16_accumulation is None else fp16_accumulation
+    if roof_receipt is not None:
+        from .device_profiles import matches_roof_device
+        receipt = roof.validate_independent_roof(roof_receipt, "metal" if metal else "vulkan", max_receipt_age_hours)
+        if not matches_roof_device(profile, receipt["device"]):
+            raise ValueError("roof device mismatch")
+        stream_bw = roof.get_empirical_dram_roof_gbps(receipt)
+        if metal and stream_bw > profile.peak_bw_gbs * (roof.ROOF_ANOMALY_PCT / 100.0):
+            raise ValueError("STREAM exceeds physical bandwidth guard")
+        _, bw_upper, _, tf_upper = roof.independent_rates(receipt, fp16=metal and fp16)
+        peak_tflops_ov = receipt["measured_peak_tflops"] if metal and fp16 else (
+            None if fp16 or op in ("mul_mmq", "mul_mat_vecq", "mul_mm_cm1") else receipt["peak_fp32_gflops"] / 1000
+        )
+        floor_sol = max(0.990, floor_sol)
+        target_sol = max(0.999, floor_sol, target_sol)
+
     b_type = "q8_1_x4" if op in ("mul_mat_vecq", "mul_mmq") else ("f16" if op == "mul_mm_cm1" else "f32")
+    b_type = quant_type if metal else (activation_type or b_type)
     est_bytes, est_flops = estimate_workload_bytes_and_flops(op, quant_type, m, n, k, b_type=b_type)
     eff_bytes = est_bytes if bytes_moved is None else _strict_non_bool_float(bytes_moved, "bytes_moved", min_val=0.0)
     eff_flops = est_flops if flops is None else _strict_non_bool_float(flops, "flops", min_val=0.0)
@@ -959,7 +986,12 @@ def diagnose_ceiling_gap(
     datasheet_sol_ratio = datasheet_sol.sol_ratio
 
     # Measured SOL uses measured_stream_bw_gbs and/or measured_peak_tflops when supplied, controlling stopping score.
-    if stream_bw is not None or peak_tflops_ov is not None:
+    if roof_receipt is not None and peak_tflops_ov is None:
+        # Only the memory axis was measured for this instruction type.
+        sol = compute_sol_score(base_us, eff_bytes, 0., replace(profile, peak_bw_gbs=stream_bw))
+        measured_sol_ratio = sol.sol_ratio
+        sol_basis = "measured_stream_bw_roofline"
+    elif stream_bw is not None or peak_tflops_ov is not None:
         eff_prof = replace(
             profile,
             peak_bw_gbs=stream_bw if stream_bw is not None else profile.peak_bw_gbs,
@@ -987,25 +1019,35 @@ def diagnose_ceiling_gap(
     vs_stream_pct = None if stream_bw is None else (achieved_bw_gbs / stream_bw) * 100.0
     vs_native_pct = None if native_bw is None else (achieved_bw_gbs / native_bw) * 100.0
 
-    roof_verdict = classify_roof_attainment(
-        sol.sol_ratio,
-        floor_ratio=floor_sol,
-        goal_ratio=target_sol,
-    )
-    eff_cold_bytes = int(cold_pool_bytes) if cold_pool_bytes is not None else int(eff_bytes)
-    cold_thresh_bytes = 64 * 1024 * 1024
-    ref_pct = vs_stream_pct if vs_stream_pct is not None else (sol.sol_ratio * 100.0)
-    if eff_cold_bytes >= cold_thresh_bytes and ref_pct > 100.5:
-        cal_status = "roof_under_calibrated"
-    elif eff_cold_bytes < cold_thresh_bytes and ref_pct > 100.0:
-        cal_status = "cache_assisted_over_100"
-    else:
-        cal_status = "valid_dram_bound"
-    if cal_status != "valid_dram_bound":
-        roof_verdict = "anomaly_over_100"
-    floor_met = sol.sol_ratio >= floor_sol and cal_status == "valid_dram_bound" and roof_verdict != "anomaly_over_100"
-    goal_met = sol.sol_ratio >= target_sol and cal_status == "valid_dram_bound" and roof_verdict != "anomaly_over_100"
-    ceiling_reached = (sol.sol_ratio >= target_sol) and (cal_status == "valid_dram_bound") and (roof_verdict != "anomaly_over_100")
+    # Preserve the legacy workload estimate for search diagnostics only.
+    # Certification below always requires observed, visited bytes.
+    eff_cold_bytes = int(eff_bytes) if cold_pool_bytes is None and roof_receipt is None else cold_pool_bytes
+    low_ratio = None
+    roof_verdict = "uncalibrated"
+    cal_status = "uncalibrated_no_independent_roof"
+    if roof_receipt is not None:
+        samples = [_strict_non_bool_float(t, "sample_us", strictly_positive=True) for t in samples_us]
+        pool = cold_pool_bytes or 0
+        cold = pool > profile.slc_bytes if metal else pool >= roof.COLD_DRAM_THRESHOLD_BYTES
+        if sol.sol_ratio > (roof.ROOF_ANOMALY_PCT / 100.0) or (not cold and sol.sol_ratio > 1.0):
+            cal_status = "roof_under_calibrated" if cold else "cache_assisted_over_100"
+            roof_verdict = "anomaly_over_100"
+        elif not cold:
+            cal_status = "uncalibrated_cold_pool"
+        elif sol.bound_regime == "compute_bound" and peak_tflops_ov is None:
+            cal_status = "uncalibrated_no_compute_roof"
+        elif len(samples) < 7:
+            cal_status = "uncalibrated_insufficient_samples"
+        else:
+            if not math.isclose(statistics.median(samples), base_us, rel_tol=1e-5, abs_tol=1e-5):
+                raise ValueError("candidate median disagrees with ABBA samples")
+            low_ratio = max(eff_bytes / (bw_upper * 1e3),
+                            eff_flops / (tf_upper * 1e6) if peak_tflops_ov else 0.0) / max(samples)
+            cal_status = "valid_dram_bound" if sol.bound_regime == "memory_bound" else "valid_compute_bound"
+            roof_verdict = classify_roof_attainment(sol.sol_ratio, ci95_low_ratio=low_ratio,
+                                                    floor_ratio=floor_sol, goal_ratio=target_sol)
+    floor_met = roof_verdict in ("floor_met", "goal_met")
+    goal_met = ceiling_reached = roof_verdict == "goal_met"
     if ceiling_reached or roof_verdict == "anomaly_over_100":
         axes: Tuple[str, ...] = ()
     else:
@@ -1044,6 +1086,8 @@ def diagnose_ceiling_gap(
         floor_met=floor_met,
         goal_met=goal_met,
         roof_verdict=roof_verdict,
+        ceiling_proven=goal_met,
+        ci95_low_ratio=low_ratio,
         cold_pool_bytes=eff_cold_bytes,
         calibration_status=cal_status,
     )
@@ -1051,6 +1095,8 @@ def diagnose_ceiling_gap(
 
 def cert_profile_for_device(profile: DeviceProfile) -> str:
     """Map runtime DeviceProfile onto a verified cert_checker TARGET_PROFILE_CONTRACTS key without backend collapse."""
+    if profile.driver_backend == "apple_metal":
+        raise ValueError("no native Metal certificate profile")
     if canonical_export_device_name(profile) == "nvidia_turing":
         return "nvidia_turing_vulkan"
     if profile.is_intel and not profile.coopmat_support:
@@ -2745,7 +2791,7 @@ def run_flywheel_generation(
         cand_sol_r = verdict.sol_score.sol_ratio if verdict.sol_score is not None else 0.0
         cand_ws_bytes = int(meas.cold_pool_bytes) if meas.cold_pool_bytes is not None else None
         cand_anomaly_limit = (
-            1.005 if (cand_ws_bytes is not None and cand_ws_bytes >= 64 * 1024 * 1024) else 1.000
+            (roof.ROOF_ANOMALY_PCT / 100.0) if (cand_ws_bytes is not None and cand_ws_bytes >= 64 * 1024 * 1024) else 1.000
         )
         if cand_sol_r > cand_anomaly_limit:
             if "roof_calibration_anomaly_over_100" not in reasons:
@@ -2946,7 +2992,9 @@ def run_flywheel_loop(
         cold_pool_bytes=(capped_cold_mib * 1024 * 1024) if capped_cold_mib > 0 else None,
     )
 
-    if diagnosis.roof_verdict == "anomaly_over_100":
+    # Keep the existing plausibility stop separate from certification.
+    limit = (roof.ROOF_ANOMALY_PCT / 100.0) if (diagnosis.cold_pool_bytes or diagnosis.bytes_moved) >= roof.COLD_DRAM_THRESHOLD_BYTES else 1.0
+    if diagnosis.roof_verdict == "anomaly_over_100" or diagnosis.sol_score.sol_ratio > limit:
         return FlywheelResult(
             stopped_reason="roof_calibration_anomaly_over_100",
             diagnosis=diagnosis,
@@ -2965,9 +3013,9 @@ def run_flywheel_loop(
             archive=archive,
         )
 
-    if diagnosis.ceiling_reached:
+    if diagnosis.sol_score.sol_ratio >= config.target_sol_ratio:
         return FlywheelResult(
-            stopped_reason="baseline_ceiling_already_reached",
+            stopped_reason="baseline_search_target_reached",
             diagnosis=diagnosis,
             generations=(),
             best_outcome=None,
@@ -3141,7 +3189,7 @@ def run_flywheel_loop(
                     if (out_c.measurement is not None and out_c.measurement.cold_pool_bytes is not None)
                     else None
                 )
-                c_lim = 1.005 if (c_ws is not None and c_ws >= 64 * 1024 * 1024) else 1.000
+                c_lim = (roof.ROOF_ANOMALY_PCT / 100.0) if (c_ws is not None and c_ws >= 64 * 1024 * 1024) else 1.000
                 if c_sol > c_lim:
                     any_candidate_anomaly = True
                     break
@@ -3153,12 +3201,12 @@ def run_flywheel_loop(
                 and global_best.measurement.cold_pool_bytes is not None
             ):
                 measured_ws_bytes = int(global_best.measurement.cold_pool_bytes)
-            anomaly_limit = 1.005 if (measured_ws_bytes is not None and measured_ws_bytes >= 64 * 1024 * 1024) else 1.000
+            anomaly_limit = (roof.ROOF_ANOMALY_PCT / 100.0) if (measured_ws_bytes is not None and measured_ws_bytes >= 64 * 1024 * 1024) else 1.000
             if any_candidate_anomaly or global_best_sol > anomaly_limit:
                 stopped_reason = "roof_calibration_anomaly_over_100"
                 break
             if global_best_sol >= config.target_sol_ratio:
-                stopped_reason = "ceiling_reached"
+                stopped_reason = "search_target_reached"
                 break
             if stagnation_streak >= config.stagnation_limit:
                 # Wire BootstrapIslandEvolutionDB stagnation reset + donor migration before giving up!

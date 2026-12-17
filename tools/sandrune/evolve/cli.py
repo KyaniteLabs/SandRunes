@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from ..bench_memory_roof import DEFAULT_MAX_RECEIPT_AGE_HOURS, load_independent_roof, validate_generated_at
 from .bootstrap import (
     REFERENCE_PROBES,
     _reject_json_constant,
@@ -14,7 +16,7 @@ from .bootstrap import (
     load_sealed_profile,
     run_bootstrap,
 )
-from .device_profiles import DEVICE_PROFILES, get_device_profile
+from .device_profiles import DEVICE_PROFILES, get_device_profile, matches_roof_device
 from .gf2_layout import (
     CuTeSwizzle,
     GeneralShearGF2,
@@ -149,9 +151,14 @@ def _cmd_self_test(_args: argparse.Namespace) -> int:
     _require(estimate_vram_mib("mul_mm_cm1", "q4_K", 4096, 512, 14336) < 150.0, "Q4_K VRAM estimate exceeded 150 MiB")
     _require(estimate_vram_mib("mul_mm_cm1", "f16", 4096, 512, 14336) > 150.0, "F16 VRAM estimate unexpectedly below 150 MiB")
 
-    # 3. Multi-vendor static prefilter + glslc/spirv-val baseline smoke across all 7 profiles
+    # 3. Multi-vendor static prefilter + GLSL compilation and native Metal emission smoke tests
     smoke_ok = 0
     for name, prof in DEVICE_PROFILES.items():
+        if prof.driver_backend == "apple_metal":
+            from .msl_emitter import emit_msl
+            for op in ("mul_mm_scalar", "mul_mat_vec_fp"):
+                emit_msl(KernelGenome(op, "f16", name))
+            continue
         if prof.coopmat_support:
             pairs = [("mul_mm_cm1", "q4_K", 4096, 512, 14336), ("mul_mat_vecq", "q8_0", 4096, 1, 14336)]
         elif prof.is_cpu:
@@ -179,11 +186,15 @@ def _cmd_prefilter_sweep(args: argparse.Namespace) -> int:
     archive_path = Path(args.archive)
     archive = ConstrainedMapElitesArchive.load(archive_path) if archive_path.is_file() and not args.fresh else ConstrainedMapElitesArchive()
 
-    dev_names = [d.strip() for d in args.devices.split(",") if d.strip()] if args.devices else list(DEVICE_PROFILES.keys())
+    dev_names = [d.strip() for d in args.devices.split(",") if d.strip()] if args.devices else [
+        name for name, p in DEVICE_PROFILES.items() if p.driver_backend != "apple_metal"
+    ]
     results: List[Dict[str, Any]] = []
 
     for dev_name in dev_names:
         prof = get_device_profile(dev_name)
+        if prof.driver_backend == "apple_metal":
+            raise ValueError("SPIR-V sweep requires Vulkan. Use evolve --backend metal for MSL")
         regimes: List[tuple[str, str, int, int, int]] = []
         if prof.coopmat_support:
             regimes.extend([
@@ -238,27 +249,99 @@ def _cmd_prefilter_sweep(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ceiling_report(receipt: Dict[str, Any], roof: Optional[Dict[str, Any]], backend: str,
+                    max_receipt_age_hours: float = DEFAULT_MAX_RECEIPT_AGE_HOURS) -> Dict[str, Any]:
+    from .flywheel import diagnose_ceiling_gap
+    from .glsl_emitter import mul_mm_b_type
+
+    result: Dict[str, Any] = {"ceiling_proven": False, "calibration_status": "uncalibrated_no_independent_roof",
+              "roof_verdict": "uncalibrated", "floor_met": False, "goal_met": False}
+    if roof is None:
+        return result
+    validate_generated_at(roof, max_receipt_age_hours)
+    result["roof_sha256"] = hashlib.sha256(canonical_json_dumps(roof).encode("ascii")).hexdigest()
+    result["calibration_status"] = "uncalibrated_missing_candidate_evidence"
+    pair = receipt.get("map_elites_abba") or {}
+    best = receipt.get("map_elites_best") or {}
+    if receipt.get("eval_kind") != "hardware" or best.get("feasible") is not True or best.get("eval_kind") != "hardware" or any(
+        pair.get(key) is not True for key in ("ok", "a_parity_ok", "b_parity_ok", "ab_parity_ok")
+    ):
+        return result
+    device = roof["device"]
+    profile = get_device_profile(receipt["device"])
+    if (receipt.get("backend") != backend or roof.get("backend") != backend
+            or (profile.driver_backend == "apple_metal") != (backend == "metal")):
+        result["calibration_status"] = "uncalibrated_backend_mismatch"
+        return result
+    if not matches_roof_device(profile, device):
+        result["calibration_status"] = "uncalibrated_profile_device_mismatch"
+        return result
+    if (pair.get("device_name") != device["name"] or pair.get("device_uuid") != device["device_uuid"]
+            or pair.get("timing_source") != "gpu_timestamp"):
+        result["calibration_status"] = "uncalibrated_device_mismatch"
+        return result
+    validate_generated_at(pair, max_receipt_age_hours)
+    g = KernelGenome.from_dict(best["genome"])
+    m, n, k = map(int, receipt["regime"].split("|")[-1].split("x"))
+    if (g.device_profile, g.op, g.quant_type) != (profile.name, receipt["op"], receipt["quant"]):
+        raise ValueError("campaign genome mismatch")
+    pool = pair.get("cold_pool_bytes")
+    if backend == "metal":
+        from .metal_campaign import invocation_fields, verify_binding
+        base = KernelGenome(g.op, g.quant_type, profile.name, bm=16, bn=16, f16acc=0)
+        verify_binding(pair, invocation_fields(base, g, m, n, k, receipt["seed"]))
+        if pair.get("throttled") is not False or pair.get("low_power") is not False:
+            return result
+        pool = pair.get("working_set_bytes")
+    diag = diagnose_ceiling_gap(
+        profile, g.op, g.quant_type, m, n, k, pair["b_median_us"],
+        roof_receipt=roof, max_receipt_age_hours=max_receipt_age_hours, samples_us=pair.get("samples_b_us", ()),
+        cold_pool_bytes=pool if pair.get("cache_assisted") is False else None,
+        fp16_accumulation=bool(g.f16acc), activation_type=mul_mm_b_type(g, profile),
+    )
+    for key in ("ceiling_proven", "calibration_status", "roof_verdict", "floor_met", "goal_met"):
+        result[key] = getattr(diag, key)
+    result["ceiling_diagnosis"] = diag.to_dict()
+    return result
+
+
 def _cmd_evolve(args: argparse.Namespace) -> int:
     archive_path = Path(args.archive)
     archive = ConstrainedMapElitesArchive.load(archive_path)
     prof = get_device_profile(args.device)
-    receipt = run_evolution_campaign(
-        archive=archive,
-        profile=prof,
-        op=args.op,
-        quant_type=args.quant,
-        m=args.m,
-        n=args.n,
-        k=args.k,
-        budget=args.budget,
-        gpu_index=args.gpu_index,
-        seed=args.seed,
-        compare_random=(not args.no_random),
-        iters=args.iters,
-        rounds=args.rounds,
-        abba_rounds=args.abba_rounds,
-        archive_path=archive_path,
-    )
+    metal = args.backend == "metal"
+    if metal != (prof.driver_backend == "apple_metal"):
+        raise ValueError("select a matching --device and --backend")
+    roof = load_independent_roof(args.roof_receipt, args.backend, args.max_receipt_age_hours) if args.roof_receipt else None
+    if args.gpu_index is None:
+        args.gpu_index = 0 if metal else 1
+    if args.cold_pool_mib is None:
+        args.cold_pool_mib = 128 if metal else (64 if roof else 0)
+    if metal:
+        from .metal_campaign import run_metal_campaign
+        receipt = run_metal_campaign(archive, prof, args, roof["device"]["device_uuid"] if roof else None)
+    else:
+        receipt = run_evolution_campaign(
+            archive=archive,
+            profile=prof,
+            op=args.op,
+            quant_type=args.quant,
+            m=args.m,
+            n=args.n,
+            k=args.k,
+            budget=args.budget,
+            gpu_index=args.gpu_index,
+            seed=args.seed,
+            compare_random=(not args.no_random),
+            iters=args.iters,
+            rounds=args.rounds,
+            abba_rounds=args.abba_rounds,
+            archive_path=archive_path,
+            cold_pool_mib=args.cold_pool_mib,
+            certify=roof is not None,
+        )
+    receipt["backend"] = args.backend
+    receipt.update(_ceiling_report(receipt, roof, args.backend, args.max_receipt_age_hours))
     archive.save(archive_path)
     print(json.dumps(receipt, indent=2, allow_nan=False))
     return 0
@@ -267,12 +350,19 @@ def _cmd_evolve(args: argparse.Namespace) -> int:
 def _cmd_archive_report(args: argparse.Namespace) -> int:
     archive_path = Path(args.archive)
     archive = ConstrainedMapElitesArchive.load(archive_path)
+    roof = load_independent_roof(args.roof_receipt, args.backend, args.max_receipt_age_hours) if args.roof_receipt else None
     if not archive.regimes:
+        print(json.dumps(_ceiling_report({}, roof, args.backend, args.max_receipt_age_hours), sort_keys=True))
         print(f"Archive empty at {archive_path}")
         return 0
     print(f"Sandrune-Evolve Archive: {archive_path} ({len(archive.regimes)} regimes, {len(archive.abba_receipts)} ABBA campaigns)")
     for rkey in sorted(archive.regimes):
         best = archive.best_entry(rkey)
+        campaign = archive.abba_receipts.get(rkey, {})
+        if (best is None or campaign.get("regime") != rkey or
+                (campaign.get("map_elites_best") or {}).get("genome") != best.to_dict()["genome"]):
+            campaign = {}
+        print(json.dumps({"regime": rkey, **_ceiling_report(campaign, roof, args.backend, args.max_receipt_age_hours)}, sort_keys=True))
         cells = len(archive.populated_entries(rkey))
         if best is None:
             print(f"  {rkey}: cells={cells} no feasible elite")
@@ -558,16 +648,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ev.add_argument("--n", type=int, default=512)
     sp_ev.add_argument("--k", type=int, default=14336)
     sp_ev.add_argument("--budget", type=int, default=16)
-    sp_ev.add_argument("--gpu-index", type=int, default=1)
+    sp_ev.add_argument("--gpu-index", type=int)
+    sp_ev.add_argument("--metal-runner", type=Path)
+    sp_ev.add_argument("--cold-pool-mib", type=int)
     sp_ev.add_argument("--seed", type=int, default=42)
     sp_ev.add_argument("--iters", type=int, default=10)
     sp_ev.add_argument("--rounds", type=int, default=5)
-    sp_ev.add_argument("--abba-rounds", type=int, default=6)
+    sp_ev.add_argument("--abba-rounds", type=int, default=11)
     sp_ev.add_argument("--no-random", action="store_true")
     sp_ev.set_defaults(func=_cmd_evolve)
 
     sp_rep = sub.add_parser("archive-report", help="Summarize populated archive and ABBA receipts")
     sp_rep.add_argument("--archive", default=str(DEFAULT_ARCHIVE_PATH))
+    for command in (sp_ev, sp_rep):
+        command.add_argument("--backend", choices=("vulkan", "metal"), default="vulkan")
+        command.add_argument("--max-receipt-age-hours", type=float, default=DEFAULT_MAX_RECEIPT_AGE_HOURS)
+        command.add_argument("--roof-receipt", type=Path)
     sp_rep.set_defaults(func=_cmd_archive_report)
 
     sp_exp = sub.add_parser("export-patch", help="Export localized C++/GLSL patch from winning archive entries")

@@ -1,14 +1,16 @@
-"""Hardware profiles and exact SM/CU/core occupancy models across 5 GPU/CPU architectures."""
+"""Hardware profiles and SM/CU/core occupancy models for Vulkan, Metal and CPU."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Dict, Optional
+
 
 
 @dataclass(frozen=True)
 class DeviceProfile:
-    """Static architectural parameters for a target Vulkan GPU or CPU SIMD profile."""
+    """Static architectural parameters for a target GPU or CPU SIMD profile."""
 
     name: str
     vendor: str
@@ -44,6 +46,12 @@ class DeviceProfile:
     notes: str = ""
     driver_backend: str = ""
     prefer_f16_b: bool = False
+
+    @property
+    def slc_bytes(self) -> int:
+        if self.driver_backend == "apple_metal":
+            return SLC_BYTES[METAL_DEVICES[self.name][0]]
+        return 0
 
     def identity_tuple(self) -> tuple[str, str, str]:
         """Return explicit canonical (vendor, arch, driver_backend) identity."""
@@ -317,6 +325,56 @@ DEVICE_PROFILES: Dict[str, DeviceProfile] = {
         driver_backend="cpu",
     ),
 }
+
+
+# Estimated SLC sizes for cold working-set checks.
+SLC_BYTES = {
+    "Apple M1": 8 << 20,
+    "Apple M4": 16 << 20,
+    "Apple A17 Pro": 24 << 20,
+    "Apple A18 Pro": 24 << 20,
+}
+
+# Reference configurations only. Certification uses measured rates.
+METAL_DEVICES = {
+    "apple_a17_pro_metal": ("Apple A17 Pro", 6, 51.2, 4.3),
+    "apple_a18_pro_metal": ("Apple A18 Pro", 6, 60.0, 5.0),
+    "apple_m1_metal": ("Apple M1", 8, 68.25, 5.2),
+    "apple_m4_metal": ("Apple M4", 10, 120.0, 9.2),
+}
+for _key, (_model, _cores, _bw, _estimate) in METAL_DEVICES.items():
+    DEVICE_PROFILES[_key] = DeviceProfile(
+        vendor="apple", vulkan_vendor_id=0x106B, warp_size=32,
+        min_subgroup_size=32, max_subgroup_size=32, max_workgroup_size=1024,
+        max_shmem_bytes=32768, shmem_banks=32, shmem_bank_width_bytes=4,
+        broadcast_tg_sram=True, regs_per_sm=65536, max_warps_per_sm=32,
+        max_blocks_per_sm=16, reg_alloc_granularity=256, warp_alloc_granularity=1,
+        max_regs_per_thread=128, coopmat_support=False, coopmat_m=0, coopmat_n=0,
+        coopmat_k=0, coopmat_int_support=False, int_dot_product=False,
+        fp16_dot2=False, fp16_support=True,
+        name=_key, arch=_model.upper().replace(" ", "_"),
+        sm_count=_cores, peak_bw_gbs=_bw, peak_fp16_tflops=_estimate,
+        driver_backend="apple_metal", vram_guard_mib=512.0,
+        notes=f"{_model} native Metal. FP16 peak is an estimate.",
+    )
+
+
+def matches_roof_device(profile: DeviceProfile, device: dict) -> bool:
+    if device["vendor_id"] != profile.vulkan_vendor_id:
+        return False
+    name = device["name"]
+    if profile.driver_backend == "apple_metal":
+        return name.removesuffix(" GPU") == METAL_DEVICES[profile.name][0]
+    patterns = {
+        "nvidia_turing": r"turing|tu10[246]|tu11[67]|rtx ?20[678]0|gtx ?16[56]0",
+        "amd_rdna2": r"rdna ?2|navi ?2[1-4]|gfx103\w|rx ?6\d{3}\w*",
+        "amd_rdna3": r"rdna ?3|navi ?3[1-3]|gfx11\w\w|rx ?7\d{3}\w*",
+        "intel_uhd_gen9": r"gen ?9|(?:u?hd) graphics (?:5|6)\d\d|cml|kbl|skl|cfl",
+        "intel_xe1": r"xe1|iris\(r\) xe|iris xe|dg[12]|tgl|adl",
+        "apple_agx_m1": r"m1|g13g|g13s|g13c",
+    }
+    pattern = patterns.get(profile.name)
+    return bool(pattern and re.search(r"\b(?:" + pattern + r")\b", name, re.I))
 
 
 def get_device_profile(name: str) -> DeviceProfile:

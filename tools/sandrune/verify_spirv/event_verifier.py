@@ -21,7 +21,7 @@ import json
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Union
 
 KERNEL_CLASSES = frozenset(
     {
@@ -309,7 +309,7 @@ class UnknownOpEvent:
         )
 
 
-TraceEvent = MemoryEvent | BarrierEvent | UnknownOpEvent
+TraceEvent = Union[MemoryEvent, BarrierEvent, UnknownOpEvent]
 
 
 def _event_from_dict(data: dict[str, Any]) -> TraceEvent:

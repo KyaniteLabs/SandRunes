@@ -1226,7 +1226,7 @@ class TestGLM54AdversarialAuditRegressions(unittest.TestCase):
             candidates_per_generation=4,
         )
         res = run_flywheel_loop(cfg, sealed_profile=sealed)
-        self.assertEqual(res.diagnosis.roof_verdict, "anomaly_over_100")
+        self.assertEqual(res.diagnosis.roof_verdict, "uncalibrated")
         self.assertFalse(res.diagnosis.ceiling_reached)
         self.assertEqual(res.stopped_reason, "roof_calibration_anomaly_over_100")
         self.assertEqual(len(res.generations), 0)
@@ -1837,17 +1837,17 @@ class TestEvolveV21DogfoodRegressions(unittest.TestCase):
             agx, "mul_mat_vecq", "q4_0", 4096, 1, 14336, 100.0,
             measured_stream_bw_gbs=100.0, cold_pool_bytes=128 * 1024 * 1024,
         )
-        self.assertEqual(diag_under.calibration_status, "roof_under_calibrated")
+        self.assertEqual(diag_under.calibration_status, "uncalibrated_no_independent_roof")
         diag_cache = diagnose_ceiling_gap(
             agx, "mul_mat_vecq", "q4_0", 4096, 1, 14336, 100.0,
             measured_stream_bw_gbs=100.0, cold_pool_bytes=16 * 1024 * 1024,
         )
-        self.assertEqual(diag_cache.calibration_status, "cache_assisted_over_100")
+        self.assertEqual(diag_cache.calibration_status, "uncalibrated_no_independent_roof")
         diag_valid = diagnose_ceiling_gap(
             agx, "mul_mat_vecq", "q4_0", 4096, 1, 14336, 500.0,
             measured_stream_bw_gbs=100.0, cold_pool_bytes=128 * 1024 * 1024,
         )
-        self.assertEqual(diag_valid.calibration_status, "valid_dram_bound")
+        self.assertEqual(diag_valid.calibration_status, "uncalibrated_no_independent_roof")
         self.assertIn("pct_empirical_roof", diag_valid.to_dict())
         self.assertIn("pct_spec_bw", diag_valid.to_dict())
 

@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from unittest import mock
 
 from tools.sandrune.verify_spirv import event_verifier
@@ -589,7 +589,7 @@ class TestFlywheelController(unittest.TestCase):
     def test_stop_criteria(self) -> None:
         sealed, _ = _intel_sealed()
 
-        # 1. baseline_ceiling_already_reached -> 0 generations, 0 evaluator calls
+        # 1. Meeting the search target needs no further evaluations.
         calls = 0
 
         def counting_eval(c: flywheel.FlywheelCandidate, f: flywheel.FormalGateResult, d: flywheel.CeilingDiagnosis):
@@ -609,7 +609,9 @@ class TestFlywheelController(unittest.TestCase):
             candidates_per_generation=4,
         )
         res_fast = flywheel.run_flywheel_loop(cfg_fast, evaluator=counting_eval, sealed_profile=sealed)
-        self.assertEqual(res_fast.stopped_reason, "baseline_ceiling_already_reached")
+        self.assertEqual(res_fast.stopped_reason, "baseline_search_target_reached")
+        self.assertFalse(res_fast.diagnosis.ceiling_proven)
+        self.assertEqual(res_fast.diagnosis.roof_verdict, "uncalibrated")
         self.assertEqual(len(res_fast.generations), 0)
         self.assertEqual(calls, 0)
 
@@ -631,7 +633,7 @@ class TestFlywheelController(unittest.TestCase):
         self.assertEqual(len(res_anom.generations), 0)
         self.assertEqual(calls, 0)
 
-        # 2. ceiling_reached -> stops after generation hits target_sol_ratio
+        # 2. A search target alone cannot certify hardware saturation.
         with tempfile.TemporaryDirectory() as td:
             spv_dir = Path(td) / "spv"
             cfg_ceil = flywheel.FlywheelConfig(
@@ -651,7 +653,7 @@ class TestFlywheelController(unittest.TestCase):
                 evaluator=flywheel._deterministic_self_test_evaluator,
                 sealed_profile=sealed,
             )
-            self.assertEqual(res_ceil.stopped_reason, "ceiling_reached")
+            self.assertEqual(res_ceil.stopped_reason, "search_target_reached")
             self.assertEqual(len(res_ceil.generations), 1)
             self.assertGreaterEqual(res_ceil.best_sol_ratio, 0.16)
 
@@ -1150,12 +1152,12 @@ class TestFlywheelController(unittest.TestCase):
         sealed_uncal = seal_runtime_profile(raw_apple)
         prof_uncal, _, _, _ = flywheel.verify_sealed_profile(sealed_uncal)
         diag_uncal = flywheel.diagnose_ceiling_gap(prof_uncal, "mul_mm_scalar", "q4_K", 2048, 64, 2048, 611.33, target_sol_ratio=0.95)
-        self.assertEqual(diag_uncal.roof_verdict, "anomaly_over_100")
+        self.assertEqual(diag_uncal.roof_verdict, "uncalibrated")
         self.assertFalse(diag_uncal.ceiling_reached)
         diag_cal = flywheel.diagnose_ceiling_gap(
             prof_uncal, "mul_mm_scalar", "q4_K", 2048, 64, 2048, 611.33, target_sol_ratio=0.95, measured_peak_tflops=1.81
         )
-        self.assertEqual(diag_cal.roof_verdict, "below_floor")
+        self.assertEqual(diag_cal.roof_verdict, "uncalibrated")
         self.assertFalse(diag_cal.ceiling_reached)
         self.assertLess(diag_cal.sol_score.sol_ratio, 0.55)
 
@@ -1662,9 +1664,9 @@ class TestFlywheelController(unittest.TestCase):
             self.assertIsNone(res_meas_small.exported_patch_path)
             self.assertFalse(exp_path.exists())
 
-        # >= 64 MiB cold-DRAM run: 1.003 <= 1.005 jitter tolerance reaches ceiling cleanly
+        # >= 64 MiB cold-DRAM run: 1.003 <= 1.005 jitter tolerance reaches the search target
         res_cold = _run_case(cold_pool_mib=128, meas_cold_pool_bytes=128 * 1024 * 1024, sol_ratio=1.003)
-        self.assertEqual(res_cold.stopped_reason, "ceiling_reached")
+        self.assertEqual(res_cold.stopped_reason, "search_target_reached")
 
         # >= 64 MiB cold-DRAM run above 1.005 still fails closed
         res_cold_over = _run_case(cold_pool_mib=128, meas_cold_pool_bytes=128 * 1024 * 1024, sol_ratio=1.006)

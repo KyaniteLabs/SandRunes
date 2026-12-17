@@ -11,6 +11,7 @@ stream_read_gbs achieved on actual hardware.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -19,6 +20,7 @@ import os
 import re
 import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -509,7 +511,10 @@ def _strict_int(val: Any, name: str) -> int:
 
 def _strict_number(val: Any, name: str) -> float:
     require(type(val) in (int, float), f"{name} must be int or float (not bool), got {type(val).__name__}")
-    fval = float(val)
+    try:
+        fval = float(val)
+    except OverflowError:
+        require(False, f"{name} exceeds finite float range")
     require(math.isfinite(fval), f"{name} must be finite, got {val!r}")
     return fval
 
@@ -680,8 +685,27 @@ def _validate_timing_block(obj: Mapping[str, Any], name: str) -> tuple[float, fl
     return med, iqr, p95
 
 
-def validate_silicon_roof_receipt(obj: Any) -> dict[str, Any]:
+DEFAULT_MAX_RECEIPT_AGE_HOURS = 168
+
+
+def validate_generated_at(obj, max_receipt_age_hours=DEFAULT_MAX_RECEIPT_AGE_HOURS):
+    hours = _strict_number(max_receipt_age_hours, "max_receipt_age_hours")
+    require(hours > 0, "receipt age limit must be positive")
+    stamp = _strict_str(obj.get("generated_at"), "generated_at")
+    require(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)", stamp),
+            "generated_at must be ISO-8601 UTC")
+    try:
+        generated = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise RuntimeError("invalid generated_at") from exc
+    age = (datetime.now(timezone.utc) - generated).total_seconds()
+    require(0 <= age / 3600 <= hours, "stale or future generated_at")
+    return generated
+
+
+def validate_silicon_roof_receipt(obj: Any, max_receipt_age_hours=DEFAULT_MAX_RECEIPT_AGE_HOURS) -> dict[str, Any]:
     root = _strict_dict(obj, "receipt")
+    validate_generated_at(root, max_receipt_age_hours)
     _check_all_finite_json(root)
     schema = _strict_str(root.get("schema_version"), "receipt.schema_version")
     require(schema == SCHEMA_VERSION, f"Unexpected schema_version {schema!r}; expected {SCHEMA_VERSION!r}")
@@ -745,7 +769,7 @@ def validate_silicon_roof_receipt(obj: Any) -> dict[str, Any]:
     )
 
     ck = _strict_dict(root.get("checksums"), "receipt.checksums")
-    for name in SHADER_NAMES:
+    for name in (SHADER_NAMES[:3] if root.get("backend") == "metal" else SHADER_NAMES):
         cval = _strict_int(ck.get(name), f"checksums.{name}")
         require(cval > 0, f"checksums.{name} must be > 0, got {cval}")
 
@@ -841,6 +865,78 @@ ROOF_ANOMALY_PCT = 100.5
 COLD_DRAM_THRESHOLD_BYTES = 64 * 1024 * 1024
 
 
+def independent_rates(data: Mapping[str, Any], *, fp16: bool) -> tuple[float, float, float, float]:
+    """Conservative median confidence bounds from independent dispatch batches.
+
+    With >=7 repetitions the chance all samples lie on one side of the true
+    median is <=1/128 per tail. Use the fastest sample for each roof upper
+    bound and the slowest candidate sample for the attainment lower bound.
+    """
+    cfg = data["config"]
+    size = cfg["size_bytes"]
+    require(data.get("validation_ok") is True, "missing single-dispatch validation")
+    require(data["device"]["timing_source"] == "gpu_timestamp", "GPU timestamps required")
+    require(data["device"]["device_type"] in ("integrated_gpu", "discrete_gpu"), "physical GPU required")
+    require(data.get("cache_assisted") is False, "cache-assisted probe")
+    require(data.get("calibration_status") in (None, "valid_dram_bound"), "untrusted calibration")
+    require(cfg["requested_device_bytes"] >= 2 * size, "pool allocation mismatch")
+    require(size == cfg["size_mib"] * 2**20 and size >= COLD_DRAM_THRESHOLD_BYTES, "invalid cold pool")
+    require(cfg["reps"] >= 7, "need at least seven roof samples")
+    require(int(data["device"]["device_uuid"], 16) != 0, "missing device identity")
+
+    def bounds(block, work, scale, rate):
+        samples = block.get("samples_us")
+        require(isinstance(samples, list) and len(samples) == cfg["reps"], "missing timing samples")
+        times = [_strict_number(t, "sample_us") for t in samples]
+        require(min(times) > 0, "invalid GPU time")
+        med = statistics.median(times)
+        require(math.isclose(med, _strict_number(block.get("median_us"), "median_us"), abs_tol=0.0001), "median mismatch")
+        require(math.isclose(rate, work / med / scale, rel_tol=1e-5, abs_tol=1e-6), "inconsistent throughput")
+        return work / max(times) / scale, work / min(times) / scale
+
+    streams = ["stream_read_uvec4", "stream_copy_uvec4"]
+    if "stream_read_unroll4" in data:
+        streams.append("stream_read_unroll4")
+    elif "stream_read_unroll4_gbps" in data:
+        raise RuntimeError("unvalidated unroll4 rate")
+    rates = []
+    for key in streams:
+        block = data[key]
+        work = size * (2 if key == "stream_copy_uvec4" else 1)
+        require(block["bytes"] == work, "STREAM byte count mismatch")
+        rates.append(bounds(block, work, 1e3, block["gbs"]))
+    require(math.isclose(get_empirical_dram_roof_gbps(data), max(data[k]["gbs"] for k in streams)), "unmeasured DRAM peak")
+    if fp16:
+        block = data["fp16_fma"]
+        work = _strict_int(block.get("flops"), "fp16_fma.flops")
+        require(work == 65536 * 1024 * 32, "incorrect FP16 work count")
+        compute = [bounds(block, work, 1e6, _strict_number(data.get("measured_peak_tflops"), "measured_peak_tflops"))]
+    else:
+        compute = []
+        for block in data["fma_sweep"]:
+            require(block["flops"] == block["bytes"] * block["flops_per_byte"], "incorrect FP32 work count")
+            compute.append(bounds(block, block["flops"], 1e6, block["achieved_gflops"] / 1000))
+        require(math.isclose(data["peak_fp32_gflops"], max(b["achieved_gflops"] for b in data["fma_sweep"])), "inconsistent FP32 peak")
+    return tuple(max(x[i] for x in axis) for axis in (rates, compute) for i in (0, 1))
+
+
+def validate_independent_roof(obj: Any, backend: str, max_receipt_age_hours=DEFAULT_MAX_RECEIPT_AGE_HOURS) -> dict[str, Any]:
+    if backend == "metal":
+        if __package__:
+            from .bench_metal_roof import validate_metal_roof_receipt
+        else:
+            from bench_metal_roof import validate_metal_roof_receipt
+        return validate_metal_roof_receipt(obj, max_receipt_age_hours)
+    data = validate_silicon_roof_receipt(obj, max_receipt_age_hours)
+    require(backend == data.get("backend") == "vulkan" and data["device"]["driver_name"] != "apple_metal", "backend mismatch")
+    independent_rates(data, fp16=False)
+    return data
+
+
+def load_independent_roof(path: Path, backend: str, max_receipt_age_hours=DEFAULT_MAX_RECEIPT_AGE_HOURS) -> dict[str, Any]:
+    return validate_independent_roof(json.loads(path.read_text(), parse_constant=_reject_json_constant), backend, max_receipt_age_hours)
+
+
 def get_empirical_dram_roof_gbps(receipt: Mapping[str, Any]) -> float:
     """Return max(stream_read_gbs, stream_read_unroll4_gbps, stream_copy_gbs, empirical_dram_roof_gbps)."""
     vals = [
@@ -929,10 +1025,8 @@ def compute_physics_saturation(
             band = "unresolved"
         else:
             band = "below_floor"
-    elif pct_empirical >= ROOF_GOAL_PCT:
-        band = "goal_met"
     elif pct_empirical >= ROOF_FLOOR_PCT:
-        band = "floor_met"
+        band = "unresolved"
     else:
         band = "below_floor"
 
@@ -980,10 +1074,10 @@ def compute_physics_saturation(
     return out
 
 
-def load_receipt_json(path: Path) -> dict[str, Any]:
+def load_receipt_json(path: Path, max_receipt_age_hours=DEFAULT_MAX_RECEIPT_AGE_HOURS) -> dict[str, Any]:
     raw = Path(path).read_text(encoding="utf-8")
     parsed = json.loads(raw, parse_constant=_reject_json_constant)
-    return validate_silicon_roof_receipt(parsed)
+    return validate_silicon_roof_receipt(parsed, max_receipt_age_hours)
 
 
 def is_adb_target(target: str | None) -> bool:
@@ -1391,7 +1485,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     run_p = sub.add_parser("run", help="Run Vulkan silicon memory roof probe and emit JSON receipt")
     run_p.add_argument("--device", type=int, default=0)
-    run_p.add_argument("--size-mib", type=int, default=64)
+    run_p.add_argument("--backend", choices=("vulkan", "metal"), default="vulkan")
+    run_p.add_argument("--size-mib", "--cold-pool-mib", type=int, default=None)
     run_p.add_argument("--reps", type=int, default=11)
     run_p.add_argument("--warmup", type=int, default=3)
     run_p.add_argument("--iters", type=int, default=3)
@@ -1405,10 +1500,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_p.add_argument("--adb-target", type=str, default=None, help="Android adb target (adb:default or adb:<serial>)")
     run_p.add_argument("--min-avail-mib", type=int, default=512, help="Android /proc/meminfo MemAvailable floor (MiB)")
     run_p.add_argument("--max-temp-c", type=float, default=55.0, help="Android thermal_zone max temperature ceiling (C)")
-    run_p.add_argument("--out", type=Path, default=None)
+    run_p.add_argument("--out", "--json-out", type=Path, default=None)
 
     cal_p = sub.add_parser("calibrate", help="Calibrate measured GB/s against a silicon roof receipt")
-    cal_p.add_argument("--receipt", type=Path, required=True)
+    cal_p.add_argument("--max-receipt-age-hours", type=float, default=DEFAULT_MAX_RECEIPT_AGE_HOURS)
+    cal_p.add_argument("--backend", choices=("vulkan", "metal"))
+    source = cal_p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--receipt", type=Path)
+    source.add_argument("--roof-receipt", type=Path)
     cal_p.add_argument("--measured-gbs", type=float, required=True)
     cal_p.add_argument("--spec-gbs", type=float, default=None)
     cal_p.add_argument("--cold-pool-bytes", type=int, default=None)
@@ -1420,23 +1519,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(canonical_json_dumps({"out_dir": str(args.out_dir), "shaders": manifest}, indent=2))
         return 0
     if args.cmd == "run":
-        receipt = run_probe(
-            device=args.device,
-            size_mib=args.size_mib,
-            reps=args.reps,
-            warmup=args.warmup,
-            iters=args.iters,
-            probe_bin=args.probe_bin,
-            probe_src=args.probe_src,
-            spv_dir=args.spv_dir,
-            spec_gbs=args.spec_gbs,
-            measured_gbs=args.measured_gbs,
-            validate_spirv=args.validate_spirv,
-            adb_target=args.adb_target,
-            min_avail_mib=args.min_avail_mib,
-            max_temp_c=args.max_temp_c,
-            cold_pool_bytes=args.cold_pool_bytes,
-        )
+        if args.backend == "metal":
+            require(not args.adb_target and not args.spv_dir and not args.probe_src, "incompatible Vulkan flags")
+            if __package__:
+                from .bench_metal_roof import run_probe as run_metal
+            else:
+                from bench_metal_roof import run_probe as run_metal
+            receipt = run_metal(device=args.device, cold_pool_mib=128 if args.size_mib is None else args.size_mib,
+                                iters=args.iters, reps=args.reps, probe_bin=args.probe_bin)
+        else:
+            receipt = run_probe(
+                device=args.device,
+                size_mib=64 if args.size_mib is None else args.size_mib,
+                reps=args.reps,
+                warmup=args.warmup,
+                iters=args.iters,
+                probe_bin=args.probe_bin,
+                probe_src=args.probe_src,
+                spv_dir=args.spv_dir,
+                spec_gbs=args.spec_gbs,
+                measured_gbs=args.measured_gbs,
+                validate_spirv=args.validate_spirv,
+                adb_target=args.adb_target,
+                min_avail_mib=args.min_avail_mib,
+                max_temp_c=args.max_temp_c,
+                cold_pool_bytes=args.cold_pool_bytes,
+            )
         text = canonical_json_dumps(receipt, indent=2)
         if args.out is not None:
             args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -1444,7 +1552,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(text)
         return 0
     if args.cmd == "calibrate":
-        receipt = load_receipt_json(args.receipt)
+        if args.backend or args.roof_receipt:
+            receipt = load_independent_roof(args.roof_receipt or args.receipt, args.backend or "vulkan", args.max_receipt_age_hours)
+        else:
+            receipt = load_receipt_json(args.receipt, args.max_receipt_age_hours)
         emp_roof = get_empirical_dram_roof_gbps(receipt)
         cal = compute_physics_saturation(
             args.measured_gbs,
@@ -1452,6 +1563,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.spec_gbs,
             cold_pool_bytes=args.cold_pool_bytes,
         )
+        cal["ceiling_proven"] = False
+        if cal["roof_verdict"] == "unresolved":
+            cal["calibration_status"] = "uncalibrated_insufficient_samples"
+        cal["saturation_band"] = cal["roof_verdict"]
         print(canonical_json_dumps(cal, indent=2))
         return 0
     return 1
