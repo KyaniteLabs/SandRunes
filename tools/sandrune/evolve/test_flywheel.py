@@ -1670,6 +1670,102 @@ class TestFlywheelController(unittest.TestCase):
         res_cold_over = _run_case(cold_pool_mib=128, meas_cold_pool_bytes=128 * 1024 * 1024, sol_ratio=1.006)
         self.assertEqual(res_cold_over.stopped_reason, "roof_calibration_anomaly_over_100")
 
+        # Order-independence: a 100.3% SOL candidate at 32 MiB residency MUST fail closed and
+        # MUST NOT be admitted/exported even when paired in either order with a faster 99.8% candidate.
+        for order in (("anom_first", "normal_second"), ("normal_first", "anom_second")):
+            with tempfile.TemporaryDirectory() as td:
+                exp_path = Path(td) / f"order_{order[0]}.patch"
+                cfg_ord = flywheel.FlywheelConfig(
+                    op="mul_mat_vecq",
+                    quant_type="q4_K",
+                    m=4096,
+                    n=1,
+                    k=4096,
+                    baseline_us=100.0,
+                    measured_stream_bw_gbs=200.0,
+                    cold_pool_mib=128,
+                    target_sol_ratio=0.999,
+                    max_generations=1,
+                    candidates_per_generation=2,
+                    export_patch_path=exp_path,
+                )
+
+                def _make_ord_outcomes(cands: Sequence[flywheel.FlywheelCandidate], diag: flywheel.CeilingDiagnosis) -> Tuple[flywheel.GenerationReport, flywheel.CandidateOutcome, float, float]:
+                    from types import SimpleNamespace
+                    c0 = cands[0]
+                    c1 = cands[1] if len(cands) > 1 else cands[0]
+                    adm_anom = SimpleNamespace(
+                        admitted=False,
+                        candidate=None,
+                        sol_score=SimpleNamespace(sol_ratio=1.003),
+                        reasons=("roof_calibration_anomaly_over_100",),
+                    )
+                    adm_norm = SimpleNamespace(
+                        admitted=True,
+                        candidate=None,
+                        sol_score=SimpleNamespace(sol_ratio=0.998),
+                        reasons=(),
+                    )
+                    meas_anom = replace(_make_meas(diag, speedup_pct=5.0), cold_pool_bytes=32 * 1024 * 1024)
+                    meas_norm = replace(_make_meas(diag, speedup_pct=15.0), cold_pool_bytes=128 * 1024 * 1024)
+                    fg0 = flywheel.FormalGateResult(
+                        candidate_id=c0.genome.genome_id(),
+                        passed=True,
+                        reasons=(),
+                        prefilter=None,
+                        emitted=None,
+                        baseline_emitted=None,
+                        cert=None,
+                        bindings=None,
+                        trace=None,
+                        event_cert=None,
+                        cert_status="PASS",
+                        event_status="PASS",
+                        candidate_spv_sha256="a" * 64,
+                        baseline_spv_sha256="b" * 64,
+                    )
+                    out_anom = flywheel.CandidateOutcome(
+                        candidate=c0,
+                        formal_gate=fg0,
+                        measurement=meas_anom,
+                        admission=adm_anom,
+                        admitted=False,
+                        archive_inserted=False,
+                        reasons=(),
+                    )
+                    out_norm = flywheel.CandidateOutcome(
+                        candidate=c1,
+                        formal_gate=fg0,
+                        measurement=meas_norm,
+                        admission=adm_norm,
+                        admitted=True,
+                        archive_inserted=True,
+                        reasons=(),
+                    )
+                    pair = (out_anom, out_norm) if order[0] == "anom_first" else (out_norm, out_anom)
+                    rep = flywheel.GenerationReport(
+                        generation=1,
+                        evaluated_count=2,
+                        formal_rejected_count=0,
+                        admitted_count=1,
+                        best_candidate_id=c1.genome.genome_id(),
+                        best_speedup_pct=15.0,
+                        best_sol_ratio=0.998,
+                        stagnation_streak=0,
+                        outcomes=pair,
+                    )
+                    return rep, out_norm, 15.0, 0.998
+
+                with mock.patch.object(
+                    flywheel,
+                    "run_flywheel_generation",
+                    side_effect=lambda **kw: _make_ord_outcomes(kw["candidates"], kw["diagnosis"]),
+                ):
+                    res_ord = flywheel.run_flywheel_loop(cfg_ord, sealed_profile=sealed)
+                self.assertEqual(res_ord.stopped_reason, "roof_calibration_anomaly_over_100", order)
+                self.assertIsNone(res_ord.exported_patch_path, order)
+                self.assertFalse(exp_path.exists(), order)
+
 
 if __name__ == "__main__":
     unittest.main()

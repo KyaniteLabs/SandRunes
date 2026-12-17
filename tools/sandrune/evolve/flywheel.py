@@ -2742,6 +2742,15 @@ def run_flywheel_generation(
             if r not in reasons:
                 reasons.append(r)
 
+        cand_sol_r = verdict.sol_score.sol_ratio if verdict.sol_score is not None else 0.0
+        cand_ws_bytes = int(meas.cold_pool_bytes) if meas.cold_pool_bytes is not None else None
+        cand_anomaly_limit = (
+            1.005 if (cand_ws_bytes is not None and cand_ws_bytes >= 64 * 1024 * 1024) else 1.000
+        )
+        if cand_sol_r > cand_anomaly_limit:
+            if "roof_calibration_anomaly_over_100" not in reasons:
+                reasons.append("roof_calibration_anomaly_over_100")
+
         admitted = bool(verdict.admitted and len(reasons) == 0 and verdict.candidate is not None)
         inserted = False
         reg_ok = (meas.reg_count is not None and meas.reg_count > 0) or (
@@ -3116,6 +3125,27 @@ def run_flywheel_loop(
             rep = replace(rep, stagnation_streak=stagnation_streak)
             generations.append(rep)
 
+            any_candidate_anomaly = False
+            for out_c in rep.outcomes:
+                if "roof_calibration_anomaly_over_100" in out_c.reasons:
+                    any_candidate_anomaly = True
+                    break
+                c_adm = out_c.admission
+                c_sol = (
+                    float(c_adm.sol_score.sol_ratio)
+                    if (c_adm is not None and c_adm.sol_score is not None)
+                    else 0.0
+                )
+                c_ws = (
+                    int(out_c.measurement.cold_pool_bytes)
+                    if (out_c.measurement is not None and out_c.measurement.cold_pool_bytes is not None)
+                    else None
+                )
+                c_lim = 1.005 if (c_ws is not None and c_ws >= 64 * 1024 * 1024) else 1.000
+                if c_sol > c_lim:
+                    any_candidate_anomaly = True
+                    break
+
             measured_ws_bytes: Optional[int] = None
             if (
                 global_best is not None
@@ -3124,7 +3154,7 @@ def run_flywheel_loop(
             ):
                 measured_ws_bytes = int(global_best.measurement.cold_pool_bytes)
             anomaly_limit = 1.005 if (measured_ws_bytes is not None and measured_ws_bytes >= 64 * 1024 * 1024) else 1.000
-            if global_best_sol > anomaly_limit:
+            if any_candidate_anomaly or global_best_sol > anomaly_limit:
                 stopped_reason = "roof_calibration_anomaly_over_100"
                 break
             if global_best_sol >= config.target_sol_ratio:
