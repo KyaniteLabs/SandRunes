@@ -5,18 +5,21 @@ from __future__ import annotations
 
 import ast
 import http.client
+import http.server
 import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -690,6 +693,225 @@ class TestCodeModeHttpRoutes(unittest.TestCase):
         self.assertEqual(body["error"], "invalid_query_params")
 
 
+class TestSpeechComposer(unittest.TestCase):
+    def setUp(self):
+        self.server = _ServerFixture()
+        self.addCleanup(self.server.close)
+        self.origin = f"http://127.0.0.1:{self.server.port}"
+        self.headers = {"Origin": self.origin, "X-Sandrune-STT": "1", "Content-Type": "application/octet-stream"}
+
+    def post(self, action, body=b"", **extra):
+        return _http("POST", self.server.port, "/api/stt/" + action, body, {**self.headers, **extra})
+
+    def test_origin_host_csrf_size_and_private_errors(self):
+        with mock.patch.object(ui_server, "_new_recognizer") as create:
+            for headers in ({"Origin": ""}, {"Origin": "http://localhost"}, {"Host": "localhost"},
+                            {"Sec-Fetch-Site": "cross-site"}, {"X-Sandrune-STT": ""}, {"Content-Type": "text/plain"}):
+                self.assertEqual(self.post("start", **headers)[0], 403)
+            for bad in (b"", b"x", bytes(32002)):
+                self.assertEqual(self.post("chunk", bad)[0], 400)
+            create.assert_not_called()
+            logs = io.StringIO()
+            with redirect_stdout(logs), redirect_stderr(logs):
+                token = self.post("start")[2]["session"]
+                headers = {"X-STT-Session": token}
+                create.return_value.feed.return_value = {"final": False, "text": "private phrase"}
+                status, response_headers, data = self.post("chunk", b"12", **headers)
+                self.assertEqual(status, 200)
+                self.assertEqual(response_headers["cache-control"], "no-store")
+                self.assertEqual(data["text"], "private phrase")
+                create.return_value.feed.side_effect = ValueError("private phrase")
+                self.assertEqual(self.post("chunk", b"12", **headers)[2], {"error": "local_unavailable"})
+                self.assertFalse(self.server.httpd.stt_sessions)
+                create.side_effect = ImportError("missing")
+                self.assertEqual(self.post("start")[0], 503)
+            self.assertNotIn("private phrase", logs.getvalue())
+
+    def test_invalid_framing_and_expired_sessions(self):
+        for action in ("start", "close"):
+            self.assertEqual(self.post(action, b"12")[0], 400)
+        headers = "".join(f"{key}: {value}\r\n" for key, value in self.headers.items())
+        for framing, error in (("Transfer-Encoding: chunked\r\nContent-Length: 2", "invalid_length"),
+                               ("Content-Length: 2\r\nContent-Length: 2", "invalid_length"),
+                               ("Content-Length: 4", "truncated_body")):
+            raw = (f"POST /api/stt/chunk HTTP/1.1\r\nHost: 127.0.0.1:{self.server.port}\r\n"
+                   f"{headers}{framing}\r\nConnection: close\r\n\r\n12").encode()
+            status, _, body = _raw_request(self.server.port, raw, half_close=True)
+            self.assertEqual((status, json.loads(body)["error"]), (400, error))
+        with mock.patch.object(ui_server, "_new_recognizer") as create:
+            create.return_value.feed.return_value = {"text": "", "final": False}
+            first, second, third = [self.post("start")[2]["session"] for _ in range(3)]
+            for token in ("unknown", first):
+                status, _, response = self.post("chunk", b"12", **{"X-STT-Session": token})
+                self.assertEqual((status, response["error"]), (404, "stt_expired"))
+            for token in (second, third):
+                self.assertEqual(self.post("chunk", b"12", **{"X-STT-Session": token})[0], 200)
+
+    def test_permission_wait_and_idle_expiry(self):
+        with mock.patch.object(ui_server, "_new_recognizer"):
+            token = self.post("start")[2]["session"]
+            server = self.server.httpd
+            with server.stt_lock:
+                _, last, _ = server.stt_sessions[token]
+            with mock.patch.object(ui_server.time, "monotonic", return_value=last + 119):
+                server.service_actions()
+                self.assertIn(token, server.stt_sessions)
+            with mock.patch.object(ui_server.time, "monotonic", return_value=last + 121):
+                server.service_actions()
+                self.assertNotIn(token, server.stt_sessions)
+
+    def test_close_during_decode_does_not_resurrect_session(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def feed(pcm):
+            entered.set()
+            release.wait(3)
+            return {"text": "late", "final": False}
+
+        with mock.patch.object(ui_server, "_new_recognizer") as create:
+            create.return_value.feed.side_effect = feed
+            token = self.post("start")[2]["session"]
+            headers = {"X-STT-Session": token}
+            replies = []
+            worker = threading.Thread(target=lambda: replies.append(self.post("chunk", b"12", **headers)))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(self.post("close", **headers)[0], 200)
+            finally:
+                release.set()
+                worker.join(4)
+            self.assertEqual(replies[0][2], {"error": "stt_expired"})
+            self.assertFalse(self.server.httpd.stt_sessions)
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for browser state-machine execution")
+    def test_real_composer_pcm_to_local_model_only_after_manual_send(self):
+        requests = []
+
+        class Model(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"choices":[{"message":{"content":"ok"}}]}')
+
+        model = http.server.HTTPServer(("127.0.0.1", 0), Model)
+        self.addCleanup(model.server_close)
+        self.addCleanup(model.shutdown)
+        threading.Thread(target=model.serve_forever, daemon=True).start()
+        source = INDEX_PATH.read_text()
+        self.assertNotIn("webkitSpeechRecognition", source)
+        self.assertNotIn("new SpeechRecognition", source)
+        self.assertIn("esc(speechStatus)", source)
+        functions = source[source.index("let speechGeneration"):source.index("function agentPane")]
+        functions += source[source.index("async function sendPrompt"):source.index("studio.addEventListener('change'")]
+        functions += source[source.index("studio.addEventListener('keydown'"):source.index("\npaint()\nsyncAll()")]
+        script = r"""
+const assert=require('node:assert/strict')
+const origin=process.argv[1], location=new URL(origin)
+const state={cmMode:'prompt',runnerPrompt:'draft  ',runnerUrl:process.argv[2]}
+const events={}, listeners={addEventListener:(k,f)=>events[k]=f}, document=listeners, window=listeners
+const field={value:state.runnerPrompt,selectionStart:2,selectionEnd:3,dataset:{runner:'prompt'},
+ matches:()=>true,setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b}}
+const $=s=>s==='#studio'?listeners:s==='[data-speech]'?null:field
+const paint=()=>{},esc=x=>x
+class HTMLTextAreaElement {}
+Object.setPrototypeOf(field,HTMLTextAreaElement.prototype)
+let taps=0, stopped=0, processor, track
+const navigator={mediaDevices:{getUserMedia:async opts=>{
+ assert.deepEqual(opts,{audio:true})
+ taps++;track={stop(){stopped++}}
+ return {getTracks:()=>[track]}
+}}}
+class AudioContext{
+ sampleRate=16000
+ async resume(){}
+ async close(){}
+ createScriptProcessor(){return processor={connect(){},disconnect(){}}}
+ createMediaStreamSource(){return {connect(){}}}
+}
+let release
+const fetch=async(url,opts)=>{
+ if(!url.startsWith('/'))return globalThis.fetch(url,opts)
+ opts.headers.Origin=origin
+ const response=await globalThis.fetch(origin+url,opts)
+ if(url.endsWith('/chunk')&&hold)await new Promise(resolve=>{release=resolve})
+ return response
+}
+let hold=false
+const wait=async done=>{for(let i=0;i<300;i++){if(done())return;await new Promise(r=>setTimeout(r,5))}throw Error('timeout')}
+const audio=()=>processor.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array([0.5,-1])}})
+const click=action=>events.click({target:{closest:()=>({hasAttribute:()=>false,dataset:{action}})}})
+""" + functions + r"""
+;(async()=>{
+ assert.equal(taps,0)
+ assert.match(speechError(Error('local_unavailable'),'offline'),/SANDRUNE_VOSK_MODEL/)
+ assert.equal(speechError(Error('network'),'offline'),'offline')
+ await startSpeech()
+ assert.equal(taps,1)
+ assert.match(speechTools(),/aria-pressed="true"/)
+ let prevented=false
+ events.keydown({target:field,key:'Enter',ctrlKey:true,preventDefault(){prevented=true}})
+ assert.ok(prevented)
+ click('send-prompt')
+ assert.ok(!state.runnerBusy)
+ for(const text of ['draft  one','draft  one two','draft  one two three']){
+   audio();await wait(()=>!speech.busy);assert.equal(field.value,text)
+ }
+ click('mic-cancel')
+ assert.equal(field.value,'draft  ');assert.equal(field.selectionStart,2)
+ await startSpeech()
+ hold=true;audio();await wait(()=>release)
+ field.value='manual';events.input({target:field})
+ assert.equal(speech,null)
+ await startSpeech()
+ release();await new Promise(r=>setTimeout(r,20))
+ assert.equal(field.value,'manual')
+ track.onmute();assert.equal(speech,null)
+ await startSpeech();document.hidden=true;events.visibilitychange();assert.equal(speech,null)
+ assert.equal(speechStatus,'Stopped (tab hidden)')
+ document.hidden=false
+ await startSpeech();hold=false;audio();await wait(()=>!speech.busy)
+ click('mic');assert.equal(speech,null);assert.equal(stopped,5)
+ assert.equal(field.value,'manual spoken')
+ field.value+=' edited';events.input({target:field})
+ click('send-prompt');await wait(()=>!state.runnerBusy)
+ assert.equal(state.runnerOutput,'ok')
+ let grant
+ navigator.mediaDevices.getUserMedia=()=>new Promise(resolve=>{grant=resolve})
+ const pending=startSpeech()
+ await wait(()=>grant)
+ assert.equal(speechStatus,'Waiting for microphone permission...')
+ events.pagehide()
+ grant({getTracks:()=>[{stop(){stopped++}}]})
+ await pending
+ assert.equal(stopped,6)
+ assert.equal(speech,null)
+ assert.equal(field.value,'manual spoken edited')
+ console.log('DONE')
+})().catch(e => { console.error(e); process.exitCode = 1; })
+"""
+        vosk = mock.Mock()
+        decoder = vosk.KaldiRecognizer.return_value
+        decoder.AcceptWaveform.side_effect = [False, True, False, False, False]
+        decoder.PartialResult.side_effect = [json.dumps({"partial": t}) for t in ("one", "three", "late", "spoken")]
+        decoder.Result.return_value = '{"text":"one two"}'
+        with tempfile.TemporaryDirectory() as model_dir, mock.patch.dict(sys.modules, vosk=vosk), \
+                mock.patch.dict(os.environ, SANDRUNE_VOSK_MODEL=model_dir):
+            result = subprocess.run(["node", "-e", script, self.origin, f"http://127.0.0.1:{model.server_port}"],
+                                    capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr[:300])
+            self.assertEqual(result.stdout.strip(), b"DONE")
+            vosk.Model.assert_called_once_with(model_path=model_dir)
+            self.assertEqual(decoder.AcceptWaveform.call_args_list, [mock.call(b"\x00@\x00\x80")] * 5)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0][0], "/v1/chat/completions")
+        self.assertEqual(requests[0][1]["messages"][-1]["content"], "manual spoken edited")
+
+
 class TestWebGuiBundle(unittest.TestCase):
     def test_bundle_size_ascii_hooks_and_no_cdn(self) -> None:
         raw = INDEX_PATH.read_bytes()
@@ -738,7 +960,8 @@ class TestWebGuiBundle(unittest.TestCase):
             self.assertIn(token, text)
 
     def test_no_bare_asserts_and_ascii_in_production_python(self) -> None:
-        for path in (TOOLS_DIR / "ui_server.py", TUI_PATH):
+        self.assertTrue((TOOLS_DIR / "local_stt.py").read_bytes().isascii())
+        for path in (TOOLS_DIR / "ui_server.py", TUI_PATH, TOOLS_DIR / "local_stt.py"):
             source = path.read_text(encoding="utf-8")
             tree = ast.parse(source, filename=str(path))
             asserts = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
@@ -774,7 +997,7 @@ class TestTuiRecommendAndCodeMode(unittest.TestCase):
         self.assertIs(sandrune_tui._recommend_line_for(snap), line)
         for view in ("overview", "models", "fleet", "evolve"):
             for width in (50, 80, 100):
-                out = sandrune_tui.render_once(self._sample_snapshot(), use_color=False, view=view, wave_mode=1, width=width)
+                out = sandrune_tui.render_once(self._sample_snapshot(), use_color=False, view=view, width=width)
                 for ln in out.splitlines():
                     self.assertLessEqual(len(ln), width, f"overflow view={view} width={width}: {ln!r}")
         out = sandrune_tui.render_once(self._sample_snapshot(), use_color=False, view="overview", width=80)

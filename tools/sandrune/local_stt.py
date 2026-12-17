@@ -1,0 +1,162 @@
+"""Offline, in-memory 16 kHz mono PCM dictation for the GUI and terminal."""
+
+import json
+import os
+import queue
+import threading
+from pathlib import Path
+
+UNAVAILABLE = "Install vosk and set SANDRUNE_VOSK_MODEL to an unpacked local model."
+MIC_ERROR = "Check the local microphone and install sounddevice."
+
+
+def merge_draft_and_transcript(original, finalized, interim):
+    tail = " ".join(part.strip() for part in [*finalized, interim] if part.strip())
+    separator = " " if tail and original and not original[-1].isspace() else ""
+    return original + separator + tail
+
+
+_models = {}
+_model_lock = threading.Lock()
+
+
+class Recognizer:
+    def __init__(self):
+        # Never use the language/name constructors, which can fetch models.
+        path = os.environ.get("SANDRUNE_VOSK_MODEL")
+        if not path or not Path(path).is_dir():
+            raise RuntimeError(UNAVAILABLE)
+        import vosk
+        model_dir = Path(path).resolve()
+        with _model_lock:
+            if model_dir not in _models:
+                vosk.SetLogLevel(-1)
+                _models[model_dir] = vosk.Model(model_path=path)
+            self.model = _models[model_dir]
+        self.decoder = vosk.KaldiRecognizer(self.model, 16000)
+
+    def feed(self, pcm):
+        final = bool(self.decoder.AcceptWaveform(pcm))
+        result = self.decoder.Result() if final else self.decoder.PartialResult()
+        return {"final": final, "text": json.loads(result)["text" if final else "partial"]}
+
+
+class Dictation:
+    """Only the UI thread modifies drafts. Each worker owns one input queue."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.session_id = 0
+        self._active = None
+        self.stream = None
+        self.events = queue.SimpleQueue()
+        self._status = ""
+        self.text = ""
+
+    @property
+    def active_session_id(self):
+        with self._lock:
+            return self._active
+
+    @property
+    def status(self):
+        with self._lock:
+            return self._status
+
+    def start(self, draft):
+        self.stop()
+        frames = queue.Queue(maxsize=32)
+        with self._lock:
+            self.session_id += 1
+            sid = self._active = self.session_id
+            self.original = self.text = draft
+            self.finalized = []
+            self._status = "Loading offline model..."
+            self.frames = frames
+        try:
+            threading.Thread(target=self._decode, args=(sid, frames), daemon=True).start()
+        except Exception:
+            self.stop(sid=sid, error=UNAVAILABLE)
+            raise
+
+    def _decode(self, sid, frames):
+        try:
+            recognizer = Recognizer()
+            self.events.put((sid, "ready", None))
+            while sid == self.active_session_id:
+                try:
+                    pcm = frames.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                self.events.put((sid, "result", recognizer.feed(pcm)))
+        except Exception:
+            self.events.put((sid, "error", UNAVAILABLE))
+
+    def _listen(self, sid):
+        import sounddevice
+
+        def capture(data, count, timing, status):
+            if sid != self.active_session_id:
+                raise sounddevice.CallbackAbort
+            try:
+                if status and not getattr(status, "input_overflow", False):
+                    raise queue.Full
+                frames.put_nowait(bytes(data))
+            except queue.Full:
+                self.events.put((sid, "error", MIC_ERROR))
+                raise sounddevice.CallbackAbort
+
+        with self._lock:
+            if sid != self._active or self.stream is not None:
+                return
+            frames = self.frames
+            self.stream = sounddevice.RawInputStream(
+                samplerate=16000, channels=1, dtype="int16", blocksize=1600, callback=capture,
+                finished_callback=lambda: self.events.put((sid, "error", MIC_ERROR)),
+            )
+            self.stream.start()
+            self._status = "Listening"
+
+    def poll(self):
+        while not self.events.empty():
+            sid, kind, value = self.events.get_nowait()
+            if sid != self.active_session_id:
+                continue
+            if kind == "ready":
+                try:
+                    self._listen(sid)
+                except Exception:
+                    self.stop(sid=sid, error=MIC_ERROR)
+            elif kind == "error":
+                self.stop(sid=sid, error=value)
+            else:
+                with self._lock:
+                    if sid != self._active:
+                        continue
+                    interim = value["text"]
+                    if value["final"]:
+                        self.finalized.append(interim)
+                        interim = ""
+                    self.text = merge_draft_and_transcript(self.original, self.finalized, interim)
+
+    def stop(self, cancel=False, *, sid=None, error=""):
+        with self._lock:
+            if self._active is None or (sid is not None and sid != self._active):
+                return
+            if cancel:
+                self.text = self.original
+            sid, self._active = self._active, None
+            self._status = error
+            self.frames = None
+            stream, self.stream = self.stream, None
+        # PortAudio may wait for an in-flight callback. Never hold its lock here.
+        if stream is not None:
+            try:
+                try:
+                    stream.abort()
+                finally:
+                    stream.close()
+            except Exception:
+                with self._lock:
+                    if self.session_id == sid:
+                        self._status = MIC_ERROR

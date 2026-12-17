@@ -2164,6 +2164,24 @@ def cmd_serve(args):
         "--jinja",
         "--no-ui",
     ])
+    sampling_mode = getattr(args, "sampling", "auto")
+    if sampling_mode != "off":
+        try:
+            samp_spec = _model_rec.lookup_sampling_profile(
+                model_path.name,
+                mode=sampling_mode,
+                strict_mode=(sampling_mode != "auto"),
+            )
+            if samp_spec is None and arch:
+                samp_spec = _model_rec.lookup_sampling_profile(
+                    arch,
+                    mode=sampling_mode,
+                    strict_mode=(sampling_mode != "auto"),
+                )
+        except ValueError as exc:
+            raise SystemExit(f"ERROR: {exc}")
+        if samp_spec is not None:
+            exec_args.extend(samp_spec.to_cli_flags())
     extra_serve_env: dict[str, str] = {}
     icd = resolve_coopmat_icd(args.coopmat, allow_env=True)
     if icd is not None:
@@ -2872,6 +2890,12 @@ def main():
     ps.add_argument("--loop-passes", type=int, default=None, help="Number of recurrent loop passes T (1..16)")
     ps.add_argument("--loop-repulsion-beta", type=float, default=None, help="Cumulative cross-pass MoE expert repulsion beta (MINICPM5_LOOP_REPULSION_BETA)")
     ps.add_argument("--engram", default=None, help="Attach zero-VRAM CPU-resident .keng Engram v2 table")
+    ps.add_argument(
+        "--sampling",
+        choices=["auto", "thinking", "coding", "instruct", "off"],
+        default="auto",
+        help="Apply official manufacturer sampling flags (default: auto; --min-p 0 where required)",
+    )
     ps.add_argument("--profile", choices=["auto", "ac", "battery"], default="auto")
     ps.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
     ps.add_argument("--force", action="store_true", help="Overwrite existing unit/launcher without creating .bak")
