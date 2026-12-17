@@ -29,6 +29,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PY_FILES = [
+    REPO / "tools/sandrune/local_stt.py",
+    REPO / "tools/sandrune/test_local_stt.py",
     REPO / "tools/sandrune/sandrune",
     REPO / "tools/sandrune/sandrune-tui",
     REPO / "tools/sandrune/code_mode.py",
