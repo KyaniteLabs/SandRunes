@@ -560,6 +560,73 @@ class LiveProbeProvider:
             ],
         }
 
+    def get_recommend(
+        self,
+        task: str = "general",
+        min_tps: float = 15.0,
+        ctx: int = 8192,
+        top: int = 3,
+    ) -> dict[str, Any]:
+        tool_dir = str(Path(__file__).resolve().parent)
+        if tool_dir not in sys.path:
+            sys.path.insert(0, tool_dir)
+        import model_recommender  # noqa: PLC0415
+
+        status = self.get_status()
+        vk_st = status.get("vulkan") or {}
+        mem_st = status.get("memory") or {}
+        device_name = str(vk_st.get("device") or "unknown")
+        vk_stub: dict[str, Any] = {
+            "device": device_name,
+            "driver": str(vk_st.get("driver") or ""),
+            "coopmat": bool(vk_st.get("coopmat_live")),
+            "int_dot": vk_st.get("int_dot"),
+            "all_devices": vk_st.get("all_devices") or [],
+            "selected_id": vk_st.get("selected_id"),
+        }
+        mem_stub = {
+            "total": float(mem_st.get("total_gib") or 0.0),
+            "available": float(mem_st.get("available_gib") or 0.0),
+        }
+        vram_guard: dict[str, Any] = {
+            "backend": "uma",
+            "total_gib": None,
+            "free_gib": None,
+            "gtt_free_gib": None,
+        }
+        if mem_st.get("vram_total_gib") is not None:
+            vram_guard["backend"] = str(mem_st.get("vram_backend") or "uma")
+            vram_guard["total_gib"] = mem_st.get("vram_total_gib")
+            vram_guard["free_gib"] = mem_st.get("vram_free_gib")
+            vram_guard["gtt_free_gib"] = mem_st.get("gtt_free_gib")
+        else:
+            # Query live NVIDIA/AMD VRAM directly when status does not carry VRAM fields.
+            cli_path = Path(__file__).resolve().parent / "sandrune"
+            if cli_path.is_file():
+                try:
+                    import importlib.machinery  # noqa: PLC0415
+                    import importlib.util  # noqa: PLC0415
+                    spec = importlib.util.spec_from_loader(
+                        "_sandrune_cli_probe",
+                        importlib.machinery.SourceFileLoader("_sandrune_cli_probe", str(cli_path)),
+                    )
+                    if spec and spec.loader:
+                        cli_mod = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(cli_mod)
+                        vram_guard = cli_mod.get_live_vram_guard_gib(preferred_device=device_name)
+                except Exception:
+                    pass
+
+        hw = model_recommender.build_hardware_profile(
+            vk=vk_stub,
+            mem=mem_stub,
+            vram_guard=vram_guard,
+            platform_name=sys.platform,
+        )
+        return model_recommender.recommend_models(
+            hw, task=task, min_tps=min_tps, ctx=ctx, kv_type="auto", top=top
+        )
+
     def get_fleet(self) -> dict[str, Any]:
         tui = _load_tui_probe_module()
         machines: list[dict[str, Any]] = []
@@ -704,6 +771,22 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, srv.provider.get_fleet(), head_only=head_only)
             elif route == "/api/evolve":
                 self._send_json(200, srv.provider.get_evolve(), head_only=head_only)
+            elif route == "/api/recommend":
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                task = (qs.get("task") or ["general"])[0].strip().lower()
+                try:
+                    min_tps = float((qs.get("min_tps") or ["15"])[0])
+                    ctx = int((qs.get("ctx") or ["8192"])[0])
+                    top = int((qs.get("top") or ["3"])[0])
+                except (ValueError, OverflowError):
+                    self._send_json(400, {"error": "invalid_query_params"}, head_only=head_only)
+                    return
+                try:
+                    rec = srv.provider.get_recommend(task=task, min_tps=min_tps, ctx=ctx, top=max(1, min(top, 10)))
+                except (ValueError, OverflowError) as exc:
+                    self._send_json(400, {"error": sanitize_text(str(exc))}, head_only=head_only)
+                    return
+                self._send_json(200, rec, head_only=head_only)
             else:
                 self._send_json(404, {"error": "not_found", "path": sanitize_text(route)}, head_only=head_only)
         except Exception as exc:

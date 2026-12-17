@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Unit, invariant, and Roast-Committee regression tests for SandRunes Model Recommender."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import model_recommender as mr  # noqa: E402
+import ui_server  # noqa: E402
+
+
+def _write_minimal_gguf(path: Path, arch: str = "llama", extra_kv: dict[str, object] | None = None, size_pad: int = 0) -> None:
+    """Write a syntactically valid minimal GGUF v3 header for testing."""
+    kv = {"general.architecture": arch}
+    if extra_kv:
+        kv.update(extra_kv)
+    buf = bytearray()
+    buf += b"GGUF"
+    buf += struct.pack("<IQQ", 3, 0, len(kv))
+    for k, v in kv.items():
+        kb = k.encode("utf-8")
+        buf += struct.pack("<Q", len(kb)) + kb
+        if isinstance(v, str):
+            vb = v.encode("utf-8")
+            buf += struct.pack("<IQ", 8, len(vb)) + vb
+        elif isinstance(v, int):
+            buf += struct.pack("<II", 4, v)
+    if size_pad > len(buf):
+        buf += b"\x00" * (size_pad - len(buf))
+    path.write_bytes(bytes(buf))
+
+
+class TestModelRecommender(unittest.TestCase):
+    def test_sku_boundary_and_vendor_bandwidth_matching(self) -> None:
+        bw_m4_max, src_max = mr.lookup_gpu_bandwidth("Apple M4 Max (Honeykrisp)")
+        bw_m4, src_m4 = mr.lookup_gpu_bandwidth("Apple M4 (Honeykrisp)")
+        self.assertEqual(bw_m4_max, 464.0)
+        self.assertEqual(bw_m4, 102.0)
+        self.assertIn("M4 Max", src_max)
+        self.assertIn("M4", src_m4)
+
+        # Vendor/boundary collisions must NOT misfire
+        self.assertEqual(mr.lookup_gpu_bandwidth("NVIDIA RTX A1000 Laptop GPU")[0], None)
+        self.assertEqual(mr.lookup_gpu_bandwidth("NVIDIA Tesla M40")[0], None)
+        self.assertEqual(mr.lookup_gpu_bandwidth("NVIDIA T400")[0], None)
+
+        # Trademark-decorated Mesa/Intel names must match cleanly
+        bw_arc, _ = mr.lookup_gpu_bandwidth("Intel(R) Arc(TM) B580 Graphics")
+        self.assertEqual(bw_arc, 390.0)
+        bw_xe, _ = mr.lookup_gpu_bandwidth("Intel(R) Iris(R) Xe Graphics")
+        self.assertEqual(bw_xe, 55.0)
+
+        bw_ti, _ = mr.lookup_gpu_bandwidth("NVIDIA GeForce RTX 4070 Ti SUPER")
+        self.assertEqual(bw_ti, 570.0)
+        bw_nano, _ = mr.lookup_gpu_bandwidth("NVIDIA Jetson Orin Nano")
+        self.assertEqual(bw_nano, 58.0)
+        bw_deck, _ = mr.lookup_gpu_bandwidth("AMD Custom GPU 0405 (RADV VANGOGH)")
+        self.assertEqual(bw_deck, 88.0)
+
+    def test_catalog_modern_model_policy(self) -> None:
+        forbidden = ("qwen2", "qwen2.5", "qwen3-", "gemma2", "gemma-2", "gemma3", "gemma-3", "llama-2", "llama2")
+        for m in mr.MODEL_CATALOG:
+            self.assertGreaterEqual(m.release_year, 2026)
+            low_name = m.name.lower()
+            for bad in forbidden:
+                self.assertNotIn(bad, low_name, f"Deprecated model family in catalog: {m.name}")
+            self.assertGreater(len(m.quants), 0)
+
+    def test_sph_kv_exact_bytes_and_head_dim_block_compatibility(self) -> None:
+        self.assertAlmostEqual(mr.KV_BYTES_PER_ELEM["sph3_kv"], 50.0 / 128.0, places=9)
+        self.assertAlmostEqual(mr.KV_BYTES_PER_ELEM["sph2_kv"], 34.0 / 128.0, places=9)
+        self.assertFalse(mr.is_kv_type_compatible("sph2_kv", 64))
+        self.assertFalse(mr.is_kv_type_compatible("sph3_kv", 64))
+        self.assertTrue(mr.is_kv_type_compatible("sph2_kv", 128))
+        self.assertTrue(mr.is_kv_type_compatible("sph2_kv", 256))
+
+        # LFM3-1.7B (head_dim=64) must NEVER be selected when kv_type=sph2_kv
+        hw = mr.build_hardware_profile(
+            vk={"device": "Custom Target", "driver": "override", "coopmat": False, "int_dot": True},
+            mem={"total": 2.0, "available": 2.0},
+            vram_guard={"backend": "uma", "total_gib": None, "free_gib": None},
+            platform_name="linux",
+            mem_gib_override=2.0,
+            bw_gbs_override=100.0,
+        )
+        res = mr.recommend_models(hw, task="edge", min_tps=15.0, ctx=8192, kv_type="sph2_kv", top=5)
+        for rec in res["recommendations"]:
+            self.assertNotEqual(rec["model_id"], "lfm3-1.7b")
+
+    def test_live_free_memory_constrains_fit(self) -> None:
+        hw = mr.build_hardware_profile(
+            vk={"device": "NVIDIA GeForce RTX 2060", "driver": "NVIDIA 570", "coopmat": True, "int_dot": True},
+            mem={"total": 32.0, "available": 24.0},
+            vram_guard={"backend": "nvidia_vram", "total_gib": 6.0, "free_gib": 0.25},
+            platform_name="linux",
+        )
+        self.assertTrue(hw.live_constrained)
+        self.assertEqual(hw.safe_budget_gib, 0.0)
+        res = mr.recommend_models(hw, task="general", min_tps=15.0, ctx=8192)
+        self.assertIsNone(res["best"])
+        self.assertEqual(res["recommendations"], [])
+        self.assertIsNotNone(res["constraints"]["no_fit_reason"])
+
+    def test_hybrid_laptop_amd_igpu_ignores_nvidia_vram(self) -> None:
+        hw = mr.build_hardware_profile(
+            vk={"device": "AMD Radeon 780M", "driver": "Mesa RADV", "coopmat": False, "int_dot": True},
+            mem={"total": 32.0, "available": 28.0},
+            vram_guard={"backend": "nvidia_vram", "total_gib": 6.0, "free_gib": 5.5},
+            platform_name="linux",
+        )
+        self.assertEqual(hw.backend, "amd_vk")
+        self.assertNotEqual(hw.memory_kind, "nvidia_vram")
+        self.assertGreater(hw.safe_budget_gib, 16.0)
+
+    def test_auto_kv_considers_compressed_kv_to_meet_speed_floor(self) -> None:
+        hw = mr.build_hardware_profile(
+            vk={"device": "CPU", "driver": "override", "coopmat": False, "int_dot": True},
+            mem={"total": 16.0, "available": 16.0},
+            vram_guard={"backend": "uma", "total_gib": None, "free_gib": None},
+            platform_name="linux",
+            mem_gib_override=16.0,
+            bw_gbs_override=50.0,
+            cpu_only=True,
+        )
+        res = mr.recommend_models(hw, task="coding", min_tps=15.0, ctx=65536, kv_type="auto", top=3)
+        self.assertIsNotNone(res["best"])
+        self.assertTrue(res["best"]["meets_speed_floor"])
+        self.assertGreaterEqual(res["best"]["est_tg_tps"], 15.0)
+        self.assertIn("--device", res["best"]["flags"])
+        self.assertIn("CPU", res["best"]["flags"])
+
+    def test_no_fit_respects_task_constraint(self) -> None:
+        hw = mr.build_hardware_profile(
+            vk={"device": "CPU", "driver": "override", "coopmat": False, "int_dot": True},
+            mem={"total": 0.5, "available": 0.5},
+            vram_guard={"backend": "uma", "total_gib": None, "free_gib": None},
+            platform_name="linux",
+            mem_gib_override=0.5,
+            bw_gbs_override=100.0,
+            cpu_only=True,
+        )
+        res = mr.recommend_models(hw, task="vision", min_tps=15.0, ctx=8192)
+        self.assertIsNone(res["best"])
+        self.assertEqual(res["recommendations"], [])
+        self.assertIn("vision", res["constraints"]["no_fit_reason"])
+
+    def test_steam_deck_rdna2_recommendation(self) -> None:
+        hw = mr.build_hardware_profile(
+            vk={"device": "AMD Custom GPU 0405 (RADV VANGOGH)", "driver": "Mesa RADV", "coopmat": False, "int_dot": True},
+            mem={"total": 15.6, "available": 13.5},
+            vram_guard={"backend": "amdgpu_ttm", "total_gib": 14.8, "free_gib": 13.0, "gtt_free_gib": 12.0},
+            platform_name="linux",
+        )
+        self.assertEqual(hw.backend, "amd_vk")
+        self.assertEqual(hw.peak_bw_gbs, 88.0)
+        res = mr.recommend_models(hw, task="general", min_tps=15.0, ctx=8192, top=3)
+        best = res["best"]
+        self.assertIsNotNone(best)
+        self.assertEqual(best["model_id"], "minicpm5-15b-a2.5b")
+        self.assertGreaterEqual(best["est_tg_tps"], 25.0)
+        self.assertLessEqual(best["total_footprint_gib"], hw.safe_budget_gib)
+        self.assertTrue(best["meets_speed_floor"])
+
+    def test_apple_m4_max_64gb_recommendation(self) -> None:
+        hw = mr.build_hardware_profile(
+            vk={"device": "Apple M4 Max (Honeykrisp)", "driver": "Mesa 27.0", "coopmat": True, "int_dot": True},
+            mem={"total": 64.0, "available": 58.0},
+            vram_guard={"backend": "uma", "total_gib": None, "free_gib": None},
+            platform_name="linux",
+            coopmat_icd_ready=True,
+        )
+        res = mr.recommend_models(hw, task="general", min_tps=15.0, ctx=8192, top=3)
+        best = res["best"]
+        self.assertEqual(best["model_id"], "qwen4-35b-a3b")
+        self.assertEqual(best["quant"], "Q8_0")
+        self.assertIn("--coopmat", best["flags"])
+        self.assertGreaterEqual(best["est_tg_tps"], 70.0)
+
+    def test_rtx_2060_6gb_recommendation(self) -> None:
+        hw = mr.build_hardware_profile(
+            vk={"device": "NVIDIA GeForce RTX 2060", "driver": "NVIDIA 570", "coopmat": True, "int_dot": True},
+            mem={"total": 32.0, "available": 24.0},
+            vram_guard={"backend": "nvidia_vram", "total_gib": 6.0, "free_gib": 5.6},
+            platform_name="linux",
+        )
+        self.assertEqual(hw.memory_kind, "nvidia_vram")
+        res = mr.recommend_models(hw, task="general", min_tps=15.0, ctx=8192, top=3)
+        best = res["best"]
+        self.assertIsNotNone(best)
+        self.assertLessEqual(best["total_footprint_gib"], hw.safe_budget_gib)
+        self.assertGreaterEqual(best["est_tg_tps"], 25.0)
+
+    def test_vision_task_filtering(self) -> None:
+        hw = mr.build_hardware_profile(
+            vk={"device": "NVIDIA GeForce RTX 4090", "driver": "NVIDIA 570", "coopmat": True, "int_dot": True},
+            mem={"total": 64.0, "available": 56.0},
+            vram_guard={"backend": "nvidia_vram", "total_gib": 24.0, "free_gib": 23.5},
+            platform_name="linux",
+        )
+        res = mr.recommend_models(hw, task="vision", min_tps=15.0, ctx=8192, top=3)
+        self.assertGreater(len(res["recommendations"]), 0)
+        for rec in res["recommendations"]:
+            self.assertIn("vision", rec["tasks"])
+        self.assertEqual(res["best"]["family"], "Gemma4")
+
+    def test_local_ranking_prioritizes_speed_floor_and_sanitizes(self) -> None:
+        hw = mr.HardwareProfile(
+            device_name="NVIDIA GeForce RTX 2060", backend="nvidia_vk", memory_kind="nvidia_vram",
+            total_mem_gib=6.0, safe_budget_gib=5.2, live_free_gib=5.5,
+            peak_bw_gbs=264.0, eff_factor=0.65, bw_source="table:RTX 2060",
+        )
+        entries = [
+            {"path": "/m/big.gguf", "name": "big-dense-Q4_K_M.gguf", "size_gib": 4.4, "n_layers": 32, "n_kv_heads": 4, "head_dim": 128, "n_experts": 0, "k_used": 0},
+            {"path": "/m/fast\x1b[31m.gguf", "name": "fast-Q8_0\n.gguf", "size_gib": 1.2, "n_layers": 24, "n_kv_heads": 2, "head_dim": 128, "n_experts": 0, "k_used": 0},
+        ]
+        # At min_tps=50, 4.4 GiB dense (~35 t/s) misses the floor while 1.2 GiB (~120 t/s) meets it.
+        best_local = mr.rank_local_models(entries, hw, min_tps=50.0, ctx=8192, kv_type="q8_0")
+        self.assertIsNotNone(best_local)
+        self.assertTrue(best_local["meets_speed_floor"])
+        self.assertEqual(best_local["quant"], "Q8_0")
+        self.assertNotIn("\x1b", best_local["path"])
+        self.assertNotIn("\n", best_local["name"])
+
+    def test_nonfinite_and_bounds_validation(self) -> None:
+        hw = mr.HardwareProfile(
+            device_name="GPU", backend="amd_vk", memory_kind="uma",
+            total_mem_gib=16.0, safe_budget_gib=12.0, live_free_gib=12.0,
+            peak_bw_gbs=88.0, eff_factor=0.65, bw_source="override",
+        )
+        for bad_tps in (float("nan"), float("inf"), -1.0, 0.0):
+            with self.assertRaises(ValueError):
+                mr.recommend_models(hw, min_tps=bad_tps)
+        with self.assertRaises(ValueError):
+            mr.recommend_models(hw, ctx=10**9)
+
+    def test_ui_server_get_recommend_uses_vulkan_status_not_cpu(self) -> None:
+        prov = ui_server.LiveProbeProvider(ui_meta={})
+        fake_status = {
+            "vulkan": {
+                "device": "NVIDIA GeForce RTX 2060",
+                "driver": "NVIDIA 570.124",
+                "coopmat_live": True,
+                "int_dot": True,
+                "selected_id": "Vulkan0",
+            },
+            "memory": {
+                "total_gib": 32.0,
+                "available_gib": 24.0,
+                "vram_backend": "nvidia_vram",
+                "vram_total_gib": 6.0,
+                "vram_free_gib": 5.6,
+            },
+        }
+        with mock.patch.object(prov, "get_status", return_value=fake_status):
+            rec = prov.get_recommend(task="general", min_tps=15.0, ctx=8192, top=2)
+        self.assertEqual(rec["hardware"]["backend"], "nvidia_vk")
+        self.assertEqual(rec["hardware"]["peak_bw_gbs"], 264.0)
+        self.assertIsNotNone(rec["best"])
+        with self.assertRaises(ValueError):
+            with mock.patch.object(prov, "get_status", return_value=fake_status):
+                prov.get_recommend(task="general", min_tps=float("nan"), ctx=8192, top=2)
+
+    def test_shard_canonicalization_and_malformed_gguf_resilience(self) -> None:
+        cli_path = TOOLS_DIR / "sandrune"
+        spec = importlib.util.spec_from_loader(
+            "_sandrune_shard_test",
+            importlib.machinery.SourceFileLoader("_sandrune_shard_test", str(cli_path)),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Valid 2-shard model
+            _write_minimal_gguf(root / "demo-00001-of-00002.gguf", arch="minicpm5_moe", extra_kv={"minicpm5_moe.block_count": 28, "minicpm5_moe.expert_count": 64, "minicpm5_moe.expert_used_count": 8})
+            _write_minimal_gguf(root / "demo-00002-of-00002.gguf", arch="minicpm5_moe")
+            # Malformed GGUF (non-numeric expert_count string) & corrupt file (bad magic)
+            _write_minimal_gguf(root / "weird.gguf", arch="llama", extra_kv={"llama.expert_count": "unknown"})
+            (root / "corrupt.gguf").write_bytes(b"NOT_GGUF_DATA")
+
+            with mock.patch.dict(os.environ, {"SANDRUNE_MODELS_DIR": str(root)}):
+                entries = mod._discover_local_model_entries()
+            names = [e["name"] for e in entries]
+            self.assertIn("demo-00001-of-00002.gguf", names)
+            self.assertNotIn("demo-00002-of-00002.gguf", names)
+            self.assertNotIn("corrupt.gguf", names)
+            self.assertIn("weird.gguf", names)
+
+    def test_hermetic_cli_and_packaged_script_isolation(self) -> None:
+        cli = TOOLS_DIR / "sandrune"
+        # Hermetic CLI recommend + advise (no host probe)
+        for args in (
+            ["recommend", "--mem-gib", "24", "--bw-gbs", "102", "--json"],
+            ["advise", "--mem-gib", "24", "--bw-gbs", "102", "--json"],
+        ):
+            proc = subprocess.run(
+                [sys.executable, str(cli), *args],
+                capture_output=True, text=True, check=True, timeout=15,
+            )
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["catalog_year"], 2026)
+            self.assertIsNotNone(data["best"])
+            self.assertGreaterEqual(data["best"]["est_tg_tps"], 15.0)
+
+        # NaN rejected cleanly by CLI
+        bad = subprocess.run(
+            [sys.executable, str(cli), "recommend", "--mem-gib", "16", "--bw-gbs", "88", "--min-tps", "nan"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+
+        # Packaged Arch/Omarchy layout smoke test: script in /bin without sibling module, module in SANDRUNE_PYTHON_DIR
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = Path(td) / "bin"
+            py_dir = Path(td) / "py" / "tools" / "sandrune"
+            bin_dir.mkdir(parents=True)
+            py_dir.mkdir(parents=True)
+            copied_cli = bin_dir / "sandrune"
+            shutil.copy2(cli, copied_cli)
+            shutil.copy2(TOOLS_DIR / "model_recommender.py", py_dir / "model_recommender.py")
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            env["SANDRUNE_PYTHON_DIR"] = str(Path(td) / "py")
+            proc = subprocess.run(
+                [sys.executable, str(copied_cli), "recommend", "--mem-gib", "16", "--bw-gbs", "88", "--json"],
+                env=env, capture_output=True, text=True, check=True, timeout=15,
+            )
+            pkg_data = json.loads(proc.stdout)
+            self.assertIsNotNone(pkg_data["best"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -33,7 +33,7 @@ sandrune doctor --coopmat && sandrune-tui --once
 | `src/llama-model-loader.cpp` | Zero-Bounce UMA `posix_fadvise(POSIX_FADV_DONTNEED)` across both `mmap` and `read()` paths |
 | `src/models/kyanite_engram_v2.hpp` | Zero-VRAM CPU-resident `.keng` Engram v2 lookup runtime (`KYANITE_ENGRAM_PATH`) |
 | `src/models/lfm2moe.cpp`, `src/models/minicpm5-moe.cpp` & `src/models/models.h` | `.kloop` v2 recurrent loop state (`LFM2_LOOP_ADAPTER`, `LFM2_LOOP_PASSES`, `MINICPM5_LOOP_ADAPTER`), per-layer MoE `k(l)` schedule (`MINICPM5_LAYER_K_SCHEDULE`), and GPU-native cross-pass expert repulsion (`MINICPM5_LOOP_REPULSION_BETA`) |
-| `tools/sandrune/sandrune` | Multi-GPU cross-platform control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve` with `--device`, `--moe-k-schedule`, `--loop-repulsion-beta`, live VRAM/GTT guard, `preload`; alias: `tools/sandrune/sandrunes`) |
+| `tools/sandrune/sandrune` | Multi-GPU cross-platform control-plane CLI (`doctor`, `models`, `recommend`, `advise`, `waybar`, `bench`, `prof`, `serve` with `--device`, `--moe-k-schedule`, `--loop-repulsion-beta`, live VRAM/GTT guard, `preload`; alias: `tools/sandrune/sandrunes`) |
 | `tools/sandrune/sandrune-tui` | Zero-dependency Python `curses` TUI (`--once` headless mode supported; alias: `tools/sandrune/sandrunes-tui`) |
 | `tools/sandrune/verify_formal.py` | 4-method formal verification suite (Z3 SMT, BFS model checker, SymPy, Hypothesis) |
 | `tools/sandrune/preflight_check.py` | Deterministic pre-PR guardrail (`verify_formal.py`, `pyflakes`, `PKGBUILD`, dash/ASCII/version/doc sync) |
