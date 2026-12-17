@@ -2,24 +2,37 @@ package tech.kyanitelabs.sandrune.ui
 
 import android.os.Build
 import android.os.PowerManager
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,11 +47,17 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlinx.coroutines.delay
 
 /**
  * Android compute backend selector for telemetry display.
@@ -150,9 +169,24 @@ data class SiliconRoofMetrics(
 fun SiliconRoofGauge(
     metrics: SiliconRoofMetrics,
     waveMode: ChladniMode,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    stageHeight: androidx.compose.ui.unit.Dp = 216.dp
 ) {
     val colors = LocalSilicaColors.current
+    val reduceMotion = systemReduceMotion()
+    var clockPhase by remember { mutableFloatStateOf(ChladniFieldMath.STATIC_PHASE) }
+    LaunchedEffect(reduceMotion) {
+        if (reduceMotion) {
+            clockPhase = ChladniFieldMath.STATIC_PHASE
+            return@LaunchedEffect
+        }
+        while (true) {
+            delay(50)
+            clockPhase += 0.05f
+        }
+    }
+    val rawStageDp = if (stageHeight.value.isFinite()) stageHeight.value else 216f
+    val resolvedStageHeight = rawStageDp.coerceIn(184f, 360f).dp
     val power = LocalContext.current.getSystemService(PowerManager::class.java)
     val thermal = if (Build.VERSION.SDK_INT >= 29 && power != null) {
         when (power.currentThermalStatus) {
@@ -162,7 +196,18 @@ fun SiliconRoofGauge(
             else -> "Thermal limit"
         }
     } else "unavailable"
-    val shape = RoundedCornerShape(10.dp)
+    val shape = RoundedCornerShape(12.dp)
+    val activePhase = if (reduceMotion) ChladniFieldMath.STATIC_PHASE else clockPhase
+    val animatedFullFraction by animateFloatAsState(
+        targetValue = metrics.clampedFullFraction,
+        animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+        label = "roofArcFraction"
+    )
+    val animatedVernierFraction by animateFloatAsState(
+        targetValue = metrics.vernierFraction,
+        animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+        label = "roofVernierFraction"
+    )
 
     Column(
         modifier = modifier
@@ -171,64 +216,267 @@ fun SiliconRoofGauge(
             .background(colors.dieBackground)
             .border(1.dp, colors.borderHairline, shape)
     ) {
-        Row(Modifier.fillMaxWidth().padding(10.dp).height(180.dp)) {
-            Column(Modifier.weight(0.42f).clearAndSetSemantics {
-                contentDescription = metrics.accessibilitySummary(thermal)
-            }, horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(Modifier.fillMaxWidth().height(132.dp), contentAlignment = Alignment.Center) {
-                    Canvas(Modifier.matchParentSize()) {
-                        val r = size.minDimension * 0.39f
-                        val origin = center - Offset(r, r)
-                        val arc = Size(r*2, r*2)
-                        val stroke = Stroke(r * 0.105f)
-                        drawArc(colors.dieTrackFill, 135f, 270f, false, origin, arc, style = stroke)
-                        drawArc(colors.accentCopper, 135f, 270f * metrics.clampedFullFraction,
-                            false, origin, arc, style = stroke)
-                        repeat(12) { i ->
-                            val angle = Math.toRadians(135.0 + i * 270.0 / 11)
-                            val axis = Offset(kotlin.math.cos(angle).toFloat(), kotlin.math.sin(angle).toFloat())
-                            val end = if (i % 3 == 0) 1.22f else 1.16f
-                            drawLine(colors.dieTextMuted, center + axis * (r*1.1f), center + axis * (r*end), 1.dp.toPx())
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(resolvedStageHeight)
+        ) {
+            val wideHero = maxWidth >= 520.dp
+            val dialHeight = (resolvedStageHeight - (if (wideHero) 64.dp else 78.dp)).coerceAtLeast(84.dp)
+            val hudWeight = if (wideHero) 0.46f else 0.48f
+            val spacerWeight = if (wideHero) 0.12f else 0.08f
+            val plateWeight = if (wideHero) 0.42f else 0.44f
+            val hPadDp = if (wideHero) 16.dp else 10.dp
+            val gapDp = if (wideHero) 14.dp else 6.dp
+
+            // Full-bleed Sand-to-Silicon Photolithography backdrop: sculpted drifting dunes + 12 animated Manhattan buses.
+            Canvas(Modifier.fillMaxSize()) {
+                val w = max(1f, size.width)
+                val h = max(1f, size.height)
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        listOf(colors.diePanelTop, colors.dieBackground, colors.diePanelBottom)
+                    )
+                )
+
+                val drift = activePhase * 0.14f
+                fun drawDune(baseFrac: Float, amp: Float, freq: Float, ph: Float, fill: Color, crest: Color) {
+                    val baseY = h * baseFrac
+                    val path = Path().apply {
+                        moveTo(0f, h)
+                        var x = 0f
+                        while (x <= w) {
+                            val u = x / w
+                            val r = sin((u * PI * freq + ph + drift * 0.08).toDouble()).toFloat()
+                            val mag = abs(r).toDouble().pow(0.78).toFloat() * amp
+                            val y = baseY - if (r >= 0f) mag else -mag
+                            lineTo(x, y)
+                            x += 4f
+                        }
+                        lineTo(w, h)
+                        close()
+                    }
+                    drawPath(path, fill)
+                    drawPath(path, crest, style = Stroke(1.15.dp.toPx()))
+                }
+
+                if (colors.isDark) {
+                    drawDune(0.62f, h * 0.11f, 2.1f, 0.35f, colors.duneUmber.copy(alpha = 0.65f), colors.sandGold.copy(alpha = 0.32f))
+                    drawDune(0.76f, h * 0.09f, 2.6f, 1.95f, colors.duneOchre.copy(alpha = 0.45f), colors.accentCopper.copy(alpha = 0.58f))
+                    drawDune(0.89f, h * 0.06f, 3.0f, 3.70f, colors.accentCopper.copy(alpha = 0.32f), colors.duneCream.copy(alpha = 0.68f))
+                } else {
+                    drawDune(0.62f, h * 0.11f, 2.1f, 0.35f, colors.sandGold.copy(alpha = 0.16f), colors.surface.copy(alpha = 0.85f))
+                    drawDune(0.76f, h * 0.09f, 2.6f, 1.95f, colors.duneOchre.copy(alpha = 0.20f), colors.surface.copy(alpha = 0.90f))
+                    drawDune(0.89f, h * 0.06f, 3.0f, 3.70f, colors.accentCopper.copy(alpha = 0.22f), colors.surface.copy(alpha = 0.95f))
+                }
+
+                val padPx = hPadDp.toPx()
+                val gapPx = gapDp.toPx()
+                val usableW = max(16f, w - 2f * padPx - 2f * gapPx)
+                val totalWeight = hudWeight + spacerWeight + plateWeight
+                val busStartX = (padPx + usableW * (hudWeight / totalWeight)).coerceIn(4f, w - 12f)
+                val busEndX = (w - padPx - usableW * (plateWeight / totalWeight)).coerceIn(busStartX + 8f, w - 4f)
+                val busMidSpan = max(8f, busEndX - busStartX)
+                repeat(12) { i ->
+                    val py = h * (0.12f + i * 0.068f)
+                    val isCyan = (i % 3 == 0)
+                    val tint = if (isCyan) colors.euvCyan else colors.accentCopper
+                    val traceColor = tint.copy(alpha = if (colors.isDark) 0.34f else 0.36f)
+                    val pulseColor = if (isCyan) colors.euvCyan else if (colors.isDark) colors.duneCream else colors.accentCopper
+                    val dyOff = if (i % 2 == 0) -5.dp.toPx() else 5.dp.toPx()
+                    val elbow = busStartX + busMidSpan * 0.45f
+
+                    val path = Path().apply {
+                        moveTo(busStartX, py)
+                        lineTo(elbow, py)
+                        lineTo(elbow + abs(dyOff), py + dyOff)
+                        lineTo(busEndX, py + dyOff)
+                    }
+                    drawPath(path, traceColor, style = Stroke(1.05.dp.toPx()))
+                    drawCircle(tint.copy(alpha = 0.65f), 1.8.dp.toPx(), Offset(busStartX, py))
+                    drawCircle(tint.copy(alpha = 0.65f), 1.8.dp.toPx(), Offset(busEndX, py + dyOff))
+
+                    val rawU = (activePhase * 0.22f + i * 0.17f) % 1f
+                    val u = if (rawU < 0f) rawU + 1f else rawU
+                    val alpha = sin(u * PI).toFloat() * 0.85f
+                    val px = busStartX + (elbow - busStartX) * u
+                    drawRect(
+                        color = pulseColor.copy(alpha = alpha),
+                        topLeft = Offset(px - 4.dp.toPx(), py - 1.2.dp.toPx()),
+                        size = Size(8.dp.toPx(), 2.4.dp.toPx())
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = hPadDp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(gapDp)
+            ) {
+                val hudShape = RoundedCornerShape(9.dp)
+                Box(
+                    modifier = Modifier
+                        .weight(hudWeight)
+                        .fillMaxHeight()
+                        .clip(hudShape)
+                        .background(colors.surfaceWell.copy(alpha = if (colors.isDark) 0.86f else 0.92f))
+                        .border(1.dp, colors.lineStrong.copy(alpha = 0.75f), hudShape)
+                        .clearAndSetSemantics {
+                            contentDescription = metrics.accessibilitySummary(thermal)
+                        }
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp)
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(colors.accentCopper, colors.sandGold, colors.euvCyan)
+                                )
+                            )
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(if (wideHero) 12.dp else 8.dp),
+                        verticalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = metrics.backend.label.uppercase(Locale.US) + " / ROOF",
+                                style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.Bold),
+                                color = colors.euvCyan,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = metrics.memoryPathBadge,
+                                style = SilicaTextStyles.microMono.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (metrics.isSLCCacheAssisted) colors.slcBadgeText else colors.roofVerified,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(
+                                        (if (metrics.isSLCCacheAssisted) colors.slcAmber else colors.roofVerified).copy(alpha = 0.16f)
+                                    )
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth().weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(if (wideHero) 10.dp else 4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier.weight(1f).height(dialHeight),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Canvas(Modifier.matchParentSize()) {
+                                    val r = size.minDimension * 0.39f
+                                    val origin = center - Offset(r, r)
+                                    val arc = Size(r * 2, r * 2)
+                                    val stroke = Stroke(r * 0.115f)
+                                    drawArc(colors.dieTrackFill, 135f, 270f, false, origin, arc, style = stroke)
+                                    drawArc(
+                                        colors.accentCopper,
+                                        135f,
+                                        270f * animatedFullFraction,
+                                        false,
+                                        origin,
+                                        arc,
+                                        style = stroke
+                                    )
+                                    repeat(12) { i ->
+                                        val angle = Math.toRadians(135.0 + i * 270.0 / 11)
+                                        val axis = Offset(kotlin.math.cos(angle).toFloat(), kotlin.math.sin(angle).toFloat())
+                                        val end = if (i % 3 == 0) 1.24f else 1.17f
+                                        drawLine(colors.dieTextMuted, center + axis * (r * 1.1f), center + axis * (r * end), 1.dp.toPx())
+                                    }
+                                }
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        text = metrics.roofPercent?.let { String.format(Locale.US, "%.1f%%", it) } ?: "--%",
+                                        style = SilicaTextStyles.telemetryValue,
+                                        color = colors.dieTextPrimary,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = metrics.bandwidthGBs?.let { String.format(Locale.US, "%.1f GB/s", it) } ?: "-- GB/s",
+                                        style = SilicaTextStyles.microMono,
+                                        color = colors.roofVerified,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            if (wideHero) {
+                                Column(
+                                    modifier = Modifier.weight(0.95f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = metrics.kernelName,
+                                        style = SilicaTextStyles.telemetryMono.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.accentCopper,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = metrics.verdict.label,
+                                        style = SilicaTextStyles.captionMono,
+                                        color = colors.dieTextSecondary,
+                                        maxLines = 1
+                                    )
+                                    metrics.tokensPerSecond?.let { rate ->
+                                        Text(
+                                            text = String.format(Locale.US, "%.1f t/s", rate),
+                                            style = SilicaTextStyles.captionMono.copy(fontWeight = FontWeight.SemiBold),
+                                            color = colors.roofVerified
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!wideHero) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(metrics.verdict.label, style = SilicaTextStyles.microMono, color = colors.dieTextMuted)
+                                metrics.tokensPerSecond?.let {
+                                    Text(String.format(Locale.US, "%.1f t/s", it), style = SilicaTextStyles.microMono, color = colors.roofVerified)
+                                }
+                            }
                         }
                     }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(metrics.roofPercent?.let { String.format(Locale.US, "%.1f%%", it) } ?: "--%",
-                            style = SilicaTextStyles.telemetryValue, color = colors.textPrimary)
-                        Text(metrics.bandwidthGBs?.let { String.format(Locale.US, "%.1f GB/s", it) } ?: "-- GB/s",
-                            style = SilicaTextStyles.microMono, color = colors.roofVerified)
-                    }
                 }
-                Text(metrics.memoryPathBadge, style = SilicaTextStyles.captionMono, color = colors.euvCyan)
-                Text(metrics.verdict.label, style = SilicaTextStyles.microMono, color = colors.textMuted)
-                metrics.tokensPerSecond?.let {
-                    Text(String.format(Locale.US, "%.1f t/s", it), style = SilicaTextStyles.microMono,
-                        color = colors.roofVerified)
-                }
+
+                Spacer(Modifier.weight(spacerWeight))
+
+                ChladniWaveCanvas(
+                    mode = waveMode,
+                    modifier = Modifier
+                        .weight(plateWeight)
+                        .fillMaxHeight()
+                )
             }
-            Canvas(Modifier.weight(0.16f).height(132.dp)) {
-                repeat(6) { i ->
-                    val tint = if (i % 2 == 0) colors.euvCyan else colors.accentCopper
-                    val y = size.height * (i + 1) / 7
-                    val d = min(5.dp.toPx(), size.width / 4)
-                    val end = y + if (i % 2 == 0) -d else d
-                    val path = Path().apply {
-                        moveTo(0f, y)
-                        lineTo(center.x - d/2, y)
-                        lineTo(center.x + d/2, end)
-                        lineTo(size.width, end)
-                    }
-                    drawPath(path, tint.copy(alpha = 0.55f), style = Stroke(1.dp.toPx()))
-                    drawCircle(tint, 2.dp.toPx(), Offset(0f, y))
-                    drawCircle(tint, 2.dp.toPx(), Offset(size.width, end))
-                }
-            }
-            ChladniWaveCanvas(waveMode, Modifier.weight(0.42f))
         }
         HorizontalDivider(color = colors.dieDivider, thickness = 1.dp)
 
         val pct = metrics.roofPercent
         if (pct != null) {
-            DualScaleFooter(metrics = metrics, percent = pct)
+            DualScaleFooter(
+                metrics = metrics,
+                percent = pct,
+                fullFraction = animatedFullFraction,
+                vernierFraction = animatedVernierFraction
+            )
         } else {
             ReferenceFooter(metrics = metrics)
         }
@@ -238,7 +486,9 @@ fun SiliconRoofGauge(
 @Composable
 private fun DualScaleFooter(
     metrics: SiliconRoofMetrics,
-    percent: Float
+    percent: Float,
+    fullFraction: Float = metrics.clampedFullFraction,
+    vernierFraction: Float = metrics.vernierFraction
 ) {
     val colors = LocalSilicaColors.current
     val summary = String.format(
@@ -247,48 +497,36 @@ private fun DualScaleFooter(
         percent
     )
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(
-                Brush.verticalGradient(
-                    listOf(colors.diePanelTop, colors.diePanelBottom)
+    val fullScaleBlock: @Composable (Modifier) -> Unit = { m ->
+        Column(modifier = m, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Full scale",
+                    style = SilicaTextStyles.body.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                    color = colors.dieTextPrimary
                 )
-            )
-            .padding(horizontal = 16.dp, vertical = 14.dp)
-            .semantics(mergeDescendants = true) {
-                contentDescription = summary
-            },
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        // Full 0-100% segmented bar.
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(
-                text = "Full scale",
-                style = SilicaTextStyles.body.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
-                color = colors.dieTextPrimary
-            )
-            Text(
-                text = "0\u2013100%",
-                style = SilicaTextStyles.microMono,
-                color = colors.dieTextMuted
-            )
+                Text(
+                    text = "0\u2013100%",
+                    style = SilicaTextStyles.microMono,
+                    color = colors.dieTextMuted
+                )
+            }
             Canvas(
                 modifier = Modifier
-                    .weight(1f)
+                    .fillMaxWidth()
                     .height(6.dp)
             ) {
                 val r = CornerRadius(2.dp.toPx(), 2.dp.toPx())
                 drawRoundRect(color = colors.dieTrackFill, cornerRadius = r)
                 drawRoundRect(
                     brush = Brush.horizontalGradient(
-                        listOf(colors.accentCopper, colors.accentBright)
+                        listOf(colors.duneOchre, colors.accentCopper, colors.sandGold)
                     ),
-                    size = Size(size.width * metrics.clampedFullFraction, size.height),
+                    size = Size(size.width * fullFraction, size.height),
                     cornerRadius = r
                 )
                 for (step in 1 until 20) {
@@ -301,12 +539,16 @@ private fun DualScaleFooter(
                     )
                 }
             }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("0", style = SilicaTextStyles.microMono, color = colors.dieTextMuted)
+                Text("50", style = SilicaTextStyles.microMono, color = colors.dieTextMuted)
+                Text("100%", style = SilicaTextStyles.microMono, color = colors.dieTextMuted)
+            }
         }
+    }
 
-        HorizontalDivider(color = colors.dieDivider, thickness = 1.dp)
-
-        // Magnified 98-100% (50x) Vernier ruler.
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    val vernierBlock: @Composable (Modifier) -> Unit = { m ->
+        Column(modifier = m, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -331,7 +573,7 @@ private fun DualScaleFooter(
             }
 
             VernierRulerCanvas(
-                fraction = metrics.vernierFraction,
+                fraction = vernierFraction,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(24.dp)
@@ -344,6 +586,38 @@ private fun DualScaleFooter(
                 Text("98", style = SilicaTextStyles.microMono, color = colors.dieTextMuted)
                 Text("floor 99.0", style = SilicaTextStyles.microMono, color = colors.dieTextMuted)
                 Text("goal 99.9", style = SilicaTextStyles.microMono, color = colors.accentBright)
+            }
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    listOf(colors.diePanelTop, colors.diePanelBottom)
+                )
+            )
+            .padding(horizontal = 16.dp, vertical = 14.dp)
+            .semantics(mergeDescendants = true) {
+                contentDescription = summary
+            }
+    ) {
+        if (maxWidth >= 520.dp) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(18.dp)
+            ) {
+                fullScaleBlock(Modifier.weight(0.38f))
+                Box(Modifier.width(1.dp).height(54.dp).background(colors.dieDivider))
+                vernierBlock(Modifier.weight(0.62f))
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                fullScaleBlock(Modifier.fillMaxWidth())
+                HorizontalDivider(color = colors.dieDivider, thickness = 1.dp)
+                vernierBlock(Modifier.fillMaxWidth())
             }
         }
     }

@@ -35,32 +35,32 @@ ANDROID_REQUIRED_FILES = [
     ANDROID_UI_DIR / "SandruneMobileApp.kt",
 ]
 
-# Canonical mobile palette in declaration order.
+# Canonical mobile palette in declaration order (Obsidian Basalt Silica dark + Sunlit Desert Erg light).
 PALETTE = {
-    "background": ("07090D", "F3ECDF"),
-    "surface": ("0C1018", "FCF8F0"),
-    "surfaceHi": ("131926", "EFE6D6"),
-    "surfaceWell": ("05070B", "F7F0E2"),
+    "background": ("0D0B09", "F3ECDF"),
+    "surface": ("14110E", "FCF8F0"),
+    "surfaceHi": ("1D1814", "EFE6D6"),
+    "surfaceWell": ("090807", "F7F0E2"),
     "textPrimary": ("F5EFE4", "191510"),
     "textMuted": ("B2A695", "4D4339"),
-    "borderHairline": ("222A3A", "D2C5AE"),
-    "lineStrong": ("3A465E", "AA987E"),
+    "borderHairline": ("2E2720", "D2C5AE"),
+    "lineStrong": ("50463D", "AA987E"),
     "accentCopper": ("E38B48", "9A4617"),
     "accentBright": ("FFB770", "7D360E"),
     "sandGold": ("F2CB78", "7A510B"),
     "euvCyan": ("5FD3D8", "0D5F67"),
     "roofVerified": ("3DD08F", "0E6D45"),
     "criticalRed": ("F06458", "B3261E"),
-    "onAccent": ("07090D", "FCF8F0"),
+    "onAccent": ("0D0B09", "FCF8F0"),
     "textSecondary": ("B2A695", "4D4339"),
-    "dieBackground": ("05070B", "FAF3E4"),
+    "dieBackground": ("090807", "FAF3E4"),
     "dieTextPrimary": ("F5EFE4", "191510"),
     "dieTextSecondary": ("B2A695", "4D4339"),
     "dieTextMuted": ("B2A695", "4D4339"),
-    "diePanelTop": ("131926", "FCF8F0"),
-    "diePanelBottom": ("05070B", "F7F0E2"),
-    "dieDivider": ("222A3A", "D2C5AE"),
-    "dieTrackFill": ("3A465E", "AA987E"),
+    "diePanelTop": ("1D1814", "FCF8F0"),
+    "diePanelBottom": ("090807", "F7F0E2"),
+    "dieDivider": ("2E2720", "D2C5AE"),
+    "dieTrackFill": ("50463D", "AA987E"),
     "slcAmber": ("F2CB78", "7A510B"),
     "slcBadgeText": ("F2CB78", "7A510B"),
     "duneCream": ("FFF0C4", "FFF0C4"),
@@ -620,6 +620,117 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
                 )
             checked += 1
         self.assertGreaterEqual(checked, 20)
+
+    def test_tablet_ipad_adaptive_command_deck_parity(self) -> None:
+        ios_app = (IOS_UI_DIR / "SandruneMobileAppView.swift").read_text(encoding="utf-8")
+        ios_gauge = (IOS_UI_DIR / "SiliconRoofGaugeView.swift").read_text(encoding="utf-8")
+        ios_wave = (IOS_UI_DIR / "ChladniWaveView.swift").read_text(encoding="utf-8")
+        android_app = (ANDROID_UI_DIR / "SandruneMobileApp.kt").read_text(encoding="utf-8")
+        android_gauge = (ANDROID_UI_DIR / "SiliconRoofGauge.kt").read_text(encoding="utf-8")
+        android_wave = (ANDROID_UI_DIR / "ChladniWaveCanvas.kt").read_text(encoding="utf-8")
+
+        # Width + height intrinsic viewport adaptation (portrait, landscape, phone landscape, iPad/tablet; zero device-name branching).
+        self.assertIn("tabletLayoutMinWidth: CGFloat = 720", ios_app)
+        self.assertIn("phoneLandscapeMaxHeight: CGFloat = 520", ios_app)
+        self.assertIn("useTwoPane", ios_app)
+        self.assertIn("isLandscapeTablet", ios_app)
+        self.assertIn("isCompactHeight", ios_app)
+        self.assertIn("AnyLayout(HStackLayout(spacing: 0))", ios_app)
+        self.assertNotIn("userInterfaceIdiom", ios_app)
+
+        self.assertIn("BoxWithConstraints", android_app)
+        self.assertIn("widthDp >= 720f", android_app)
+        self.assertIn("useTwoPane", android_app)
+        self.assertIn("isLandscapeTablet", android_app)
+        self.assertIn("isCompactHeight", android_app)
+        self.assertIn("movableContentOf<", android_app)
+        self.assertIn("rememberSaveable", android_app)
+
+        # Obsidian Basalt Silica dark neutrals must never drift back to cold slate-blue (R >= G >= B).
+        for neutral in ("background", "surface", "surfaceHi", "surfaceWell", "borderHairline", "lineStrong"):
+            hx = PALETTE[neutral][0]
+            r, g, b = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
+            self.assertGreaterEqual(r, g, f"Dark neutral {neutral} (#{hx}) must stay warm obsidian (R >= G)")
+            self.assertGreaterEqual(g, b, f"Dark neutral {neutral} (#{hx}) must not have blue bias (G >= B)")
+
+        # Physical Chladni grain morphing preserves grains across mode transitions + Dynamic Type min-height labels.
+        self.assertNotIn(".task(id: mode)", ios_wave)
+        self.assertNotIn(".frame(height: 48)", ios_wave)
+        self.assertNotIn("remember(activeMode)", android_wave)
+        self.assertNotIn(".height(48.dp)", android_wave)
+
+        # Spring-gliding radial arc & vernier animations (disabled under Reduce Motion) + flush PCB bus docking.
+        self.assertIn("RoofArcShape", ios_gauge)
+        self.assertIn("reduceMotion ? nil : .spring", ios_gauge)
+        self.assertIn("busStartX:", ios_gauge)
+        self.assertIn("animateFloatAsState", android_gauge)
+        self.assertIn("if (reduceMotion) snap() else spring", android_gauge)
+        self.assertIn("usableW", android_gauge)
+
+        # Photolithography hero, hardware telemetry strip, monolith art, split chat sidecar, and structured Code/Evolve.
+        for tok in (
+            "waferNavRail",
+            "wideCommandHeader",
+            "chatSiliconSidecar",
+            "hardwareTelemetryStrip",
+            "SilicaMonolithStrip",
+            "editorialAnalysisCard",
+            "LIVE SILICON TELEMETRY",
+            "LOCAL MODEL SWITCHER",
+            "CODE MODE / LOCAL ROOF RECEIPTS",
+            "EVOLVE / LOCAL THROUGHPUT HISTORY",
+            "0-based scale",
+            "LIVE STREAM & TRACE MONITOR",
+            "viewport: viewport",
+        ):
+            self.assertIn(tok, ios_app, f"Missing iOS iPad/tablet token: {tok}")
+
+        for tok in (
+            "WaferNavRail",
+            "WideCommandHeader",
+            "HardwareTelemetryStrip",
+            "SilicaMonolithStrip",
+            "LIVE SILICON TELEMETRY",
+            "LOCAL MODEL SWITCHER",
+            "CODE MODE / LOCAL ROOF RECEIPTS",
+            "EVOLVE / LOCAL THROUGHPUT HISTORY",
+            "0-based scale",
+            "LIVE STREAM & TRACE MONITOR",
+            "viewport = vp",
+            "horizontalScroll(rememberScrollState())",
+        ):
+            self.assertIn(tok, android_app, f"Missing Android tablet token: {tok}")
+
+        # Full Photolithography Hero + 3-tier optical Chladni wafer plate + finite stageHeight clamping.
+        for src in (ios_gauge, android_gauge):
+            self.assertIn("drawDune", src)
+            self.assertIn("stageHeight", src)
+            self.assertIn("360", src)
+            self.assertIn("184", src)
+            self.assertIn("ViewThatFits" if src is ios_gauge else "maxWidth >= 520.dp", src)
+        for src in (ios_wave, android_wave):
+            self.assertIn("energy", src)
+            self.assertIn("minorStep", src)
+
+        # Single-NavigationStack iOS identity preservation + Android rememberSaveable pause state.
+        self.assertIn("SilicaNavBarVisibilityModifier", ios_app)
+        self.assertIn("rememberSaveable", android_wave)
+
+        # Static symbol-resolution guard: every referenced SilicaTextStyles.* / SilicaTypography.* member must exist.
+        android_theme = (ANDROID_UI_DIR / "SilicaTheme.kt").read_text(encoding="utf-8")
+        ios_theme = (IOS_UI_DIR / "SilicaTheme.swift").read_text(encoding="utf-8")
+        kt_styles = set(re.findall(r"\bval\s+([A-Za-z0-9_]+)\s*=\s*TextStyle\(", android_theme))
+        sw_styles = set(re.findall(r"\bpublic\s+static\s+let\s+([A-Za-z0-9_]+)\s*=\s*Font\.", ios_theme))
+        for src in (android_app, android_gauge, android_wave):
+            for used in re.findall(r"\bSilicaTextStyles\.([A-Za-z0-9_]+)", src):
+                self.assertIn(used, kt_styles, f"Unresolved Kotlin SilicaTextStyles.{used}")
+        for src in (ios_app, ios_gauge, ios_wave):
+            for used in re.findall(r"\bSilicaTypography\.([A-Za-z0-9_]+)", src):
+                self.assertIn(used, sw_styles, f"Unresolved Swift SilicaTypography.{used}")
+
+        # Zero hardcoded hex colors or Color.black in any app/gauge/wave UI file.
+        for src in (ios_app, ios_gauge, ios_wave, android_app, android_gauge, android_wave):
+            self.assertNotRegex(src, r"(?i)Color\.black|0xff[0-9a-f]{6}|#[0-9a-f]{6}")
 
 
 if __name__ == "__main__":

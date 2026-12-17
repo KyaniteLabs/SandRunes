@@ -9,7 +9,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -18,8 +18,10 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -144,12 +146,28 @@ fun ChladniWaveCanvas(
     val haptic = LocalHapticFeedback.current
     val reduceMotion = reducedMotionOverride ?: systemReduceMotion()
     val colors = LocalSilicaColors.current
-    var frozenMode by remember { mutableStateOf<ChladniMode?>(null) }
+    var frozenM by rememberSaveable { mutableIntStateOf(-1) }
+    var frozenN by rememberSaveable { mutableIntStateOf(-1) }
+    val frozenMode = if (frozenM > 0 && frozenN > 0) ChladniMode(frozenM, frozenN) else null
     val paused = frozenMode != null
     val activeMode = frozenMode ?: mode
-    val togglePause = { frozenMode = if (paused) null else mode }
-    val grains = remember(activeMode) { SandPlate(activeMode) }
+    val togglePause = {
+        if (paused) {
+            frozenM = -1
+            frozenN = -1
+        } else {
+            frozenM = mode.m
+            frozenN = mode.n
+        }
+    }
+    val grains = remember { SandPlate(activeMode) }
     var frame by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(activeMode, reduceMotion, isInteractive) {
+        if (reduceMotion || !isInteractive) {
+            repeat(14) { grains.step(activeMode) }
+            frame++
+        }
+    }
     androidx.compose.runtime.key(activeMode, paused, isInteractive) {
         LaunchedEffect(reduceMotion, isInteractive) {
             if (reduceMotion || paused || !isInteractive) return@LaunchedEffect
@@ -171,25 +189,66 @@ fun ChladniWaveCanvas(
             contentDescription = "Chladni plate"
             stateDescription = "Mode " + activeMode.label + if (reduceMotion || !isInteractive) ", static" else if (paused) ", paused" else ", running"
         }) {
-            frame // Subscribe to simulation ticks in the draw phase.
+            val tickVal = frame // Subscribe to simulation ticks in the draw phase.
             val side = size.minDimension
             val origin = center - Offset(side / 2, side / 2)
             val square = Size(side, side)
             drawRect(colors.dieBackground, origin, square)
+
+            // Etched wafer lithography reticle grid (minor + major pitch).
+            val minorStep = max(12.dp.toPx(), side / 12f)
+            var stepIdx = 1
+            var pos = minorStep
+            while (pos < side) {
+                val isMajor = (stepIdx % 3 == 0)
+                val gridColor = if (isMajor) colors.lineStrong.copy(alpha = 0.42f) else colors.dieDivider.copy(alpha = 0.45f)
+                val gridWidth = if (isMajor) 0.9.dp.toPx() else 0.6.dp.toPx()
+                drawLine(gridColor, Offset(origin.x + pos, origin.y), Offset(origin.x + pos, origin.y + side), gridWidth)
+                drawLine(gridColor, Offset(origin.x, origin.y + pos), Offset(origin.x + side, origin.y + pos), gridWidth)
+                pos += minorStep
+                stepIdx++
+            }
+
+            // Outer wafer frame + L-bracket EUV cyan optical corner fiducials.
             drawRect(colors.lineStrong, origin, square, style = Stroke(1.dp.toPx()))
-            val quartz = if (colors.isDark) colors.sandGold else colors.dieTextPrimary
-            val highlight = if (colors.isDark) colors.duneCream else colors.euvCyan
+            val fid = min(10.dp.toPx(), side * 0.08f)
+            val fidStroke = 1.4.dp.toPx()
+            drawLine(colors.euvCyan, Offset(origin.x, origin.y + fid), Offset(origin.x, origin.y), fidStroke)
+            drawLine(colors.euvCyan, Offset(origin.x, origin.y), Offset(origin.x + fid, origin.y), fidStroke)
+            drawLine(colors.euvCyan, Offset(origin.x + side - fid, origin.y), Offset(origin.x + side, origin.y), fidStroke)
+            drawLine(colors.euvCyan, Offset(origin.x + side, origin.y), Offset(origin.x + side, origin.y + fid), fidStroke)
+            drawLine(colors.euvCyan, Offset(origin.x, origin.y + side - fid), Offset(origin.x, origin.y + side), fidStroke)
+            drawLine(colors.euvCyan, Offset(origin.x, origin.y + side), Offset(origin.x + fid, origin.y + side), fidStroke)
+            drawLine(colors.euvCyan, Offset(origin.x + side - fid, origin.y + side), Offset(origin.x + side, origin.y + side), fidStroke)
+            drawLine(colors.euvCyan, Offset(origin.x + side, origin.y + side), Offset(origin.x + side, origin.y + side - fid), fidStroke)
+
+            val buzzColor = (if (colors.isDark) colors.accentCopper else colors.duneOchre).copy(alpha = 0.45f)
+            val quartz = (if (colors.isDark) colors.sandGold else colors.accentCopper).copy(alpha = 0.88f)
+            val ridgeCore = if (colors.isDark) colors.duneCream else colors.dieTextPrimary
+            val glintColor = if (colors.isDark) colors.euvCyan.copy(alpha = 0.85f) else colors.euvCyan
+            val phase = if (reduceMotion) ChladniFieldMath.STATIC_PHASE else tickVal * 0.62f
+            val halfSide = side * 0.48f
+
             for (i in grains.x.indices) {
-                val point = Offset(center.x + side * grains.x[i] / 2, center.y + side * grains.y[i] / 2)
-                drawCircle(if (i % 4 == 0) highlight else quartz, side * 0.0045f, point)
+                val e = grains.energy[i]
+                val vib = if (!paused && !reduceMotion && e > 0.14f) {
+                    sin(phase + i * 0.37f) * min(0.018f, e * 0.012f) * side
+                } else 0f
+                val point = Offset(center.x + halfSide * grains.x[i], center.y + halfSide * grains.y[i] + vib)
+                when {
+                    e > 0.24f -> drawCircle(buzzColor, side * 0.0034f, point)
+                    e > 0.08f -> drawCircle(quartz, side * 0.0046f, point)
+                    i % 7 == 0 -> drawCircle(glintColor, side * 0.0054f, point)
+                    else -> drawCircle(ridgeCore, side * 0.0054f, point)
+                }
             }
         }
         if (isInteractive && !reduceMotion) {
-            TextButton(onClick = togglePause, modifier = Modifier.height(48.dp)) {
-                Text((if (paused) "Resume " else "Pause ") + activeMode.label, style = SilicaTextStyles.microMono)
+            TextButton(onClick = togglePause, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text((if (paused) "Resume " else "Pause ") + activeMode.label, style = SilicaTextStyles.microMono, color = colors.euvCyan)
             }
         } else {
-            Text(activeMode.label, Modifier.height(48.dp), color = colors.euvCyan)
+            Text(activeMode.label, Modifier.heightIn(min = 48.dp), color = colors.euvCyan)
         }
     }
 }
@@ -198,8 +257,9 @@ private class SandPlate(mode: ChladniMode) {
     private fun noise() = Random.nextFloat() * 2f - 1f
     val x = FloatArray(5500) { noise() }
     val y = FloatArray(x.size) { noise() }
+    val energy = FloatArray(x.size) { 0.5f }
 
-    init { repeat(12) { step(mode) } }
+    init { repeat(14) { step(mode) } }
 
     fun step(mode: ChladniMode) {
         val m = PI.toFloat() * mode.m
@@ -215,6 +275,7 @@ private class SandPlate(mode: ChladniMode) {
             val kick = 0.044f * abs(z) + 0.002f
             x[i] = reflect(u + gu*drift + noise()*kick)
             y[i] = reflect(v + gv*drift + noise()*kick)
+            energy[i] = abs(z)
         }
     }
 

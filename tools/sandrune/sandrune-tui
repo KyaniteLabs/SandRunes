@@ -185,7 +185,7 @@ C_ACCENT = 1        # Oxidized copper -- primary accent, active tabs, wave core
 C_OK = 2            # Green -- FITS_CLEAN, active service, 0x6f active
 C_WARN = 3          # Warm amber/yellow -- TIGHT_CGROUP, READY, floor/goal ticks
 C_ERR = 4           # Red -- OOM_RISK, low memory, failed unit
-C_META = 5          # Magenta -- ADDON, adapters
+C_META = 5          # Warm sandstone ochre -- ADDON, adapters
 C_DIM = 6           # Muted slate/gray -- hairlines, labels, empty reticle
 C_SELECT = 7        # Inverted copper selection bar
 C_WAVE_BRIGHT = 8   # Bright silica/copper harmonic ribbon
@@ -2248,10 +2248,10 @@ def _palette(theme, colors=256):
         bg = os.getenv("COLORFGBG", "").split(";")[-1]
         theme = "light" if bg in ("7", "15", "230", "231", "255") else "dark"
     if colors < 256:
-        return (3, 2, 3, 1, 5, 0, 7, 4, 6, 3) if theme == "light" else (3, 2, 3, 1, 5, 7, 0, 7, 6, 3)
+        return (3, 2, 3, 1, 3, 0, 7, 4, 6, 3) if theme == "light" else (3, 2, 3, 1, 3, 7, 0, 7, 6, 3)
     if theme == "light":
-        return (130, 22, 94, 88, 90, 239, 231, 233, 24, 94)
-    return (209, 114, 221, 203, 183, 247, 232, 230, 87, 222)
+        return (130, 22, 94, 88, 136, 239, 231, 233, 24, 94)
+    return (209, 114, 221, 203, 180, 247, 232, 230, 87, 222)
 
 
 def init_colors(theme="auto") -> None:
