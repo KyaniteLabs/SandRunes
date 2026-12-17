@@ -10250,7 +10250,14 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
             }
         } else {
-            if (m <= 8192 && k >= 1024) {
+            // Intel Gen9 non-DP4A (24 EUs): DMMV_WG_SIZE_SUBGROUP already saturates all EUs above m=512
+            // for quantized n=1 decode and avoids shared-memory reduction barriers (+14.2% LFM2.5-1.2B Q8_0,
+            // +11.0% LFM3-1.7B Q4_K_M, +6.4% Qwen3.5-4B Q8_0, +1.5% Qwen3.5-4B Q4_K_M on Intel UHD CML GT2);
+            // keep non-quantized F16/F32/BF16 on LARGE (preserves intel_gen9_f16_n1 vec8-hybrid).
+            const uint32_t max_m = (!ggml_vk_agx_tuning_disabled() && num_cols == 1u &&
+                                    ggml_is_quantized(a_type) &&
+                                    ggml_vk_is_intel_gen9_non_dp4a(ctx->device)) ? 512u : 8192u;
+            if (m <= max_m && k >= 1024) {
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
             }
         }
