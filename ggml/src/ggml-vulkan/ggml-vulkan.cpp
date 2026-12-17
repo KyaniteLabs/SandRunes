@@ -620,6 +620,16 @@ static inline bool ggml_vk_intel_gen9_moe_tiles_eligible(const vk_device & devic
            ggml_vk_device_supports_wg256(device);
 }
 
+static inline bool ggml_vk_hk_scalar_8w_eligible(const vk_device & device) {
+    return device &&
+           ggml_vk_is_honeykrisp(device->driver_id) &&
+           !device->coopmat_support &&
+           !ggml_vk_agx_tuning_disabled() &&
+           device->fp16 &&
+           device->subgroup_size == 32u &&
+           ggml_vk_device_supports_wg256(device);
+}
+
 static inline bool ggml_vk_f16_b_mmv_enabled() {
     static const bool enabled = std::getenv("GGML_VK_DISABLE_F16_B_MMV") == nullptr;
     return enabled;
@@ -3716,6 +3726,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 s_warptile_mmqid = { 128, 64, 16, 32, 16, 16, 2, 2, 2, 1, 32 };
                 s_mmq_wg_denoms  = s_wg_denoms = s_mmqid_wg_denoms = { 64, 16, 1 };
                 s_align          = 32;
+                if (ggml_vk_hk_scalar_8w_eligible(device)) {
+                    // Stock non-coopmat Honeykrisp: 8-warp WMITER=1 tiles eliminate 4-warp WMITER=2 spills.
+                    m_warptile_mmq   = { 256,  64,  64, 32, 16, 32, 1, 4, 4, 1, 32 };
+                    l_warptile_mmq   = { 256, 128, 128, 32, 64, 32, 1, 8, 8, 1, 32 };
+                    m_mmq_wg_denoms  = {  64,  64, 1 };
+                    l_mmq_wg_denoms  = { 128, 128, 1 };
+                }
             } else {
                 // 4-warp (128-thread) 64x16 tile using native 8x8x8 AGX 0x6f coopmat
                 s_warptile       = { 128, 64, 16, 16, 16, 16, 2, tm_s, tn_s, tk_s, 32 };
@@ -4118,7 +4135,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             spec.push_back(0u);
         } else if (intel_roll_scalar_k ||
                    (!device->coopmat_support && !ggml_vk_agx_tuning_disabled() &&
-                    ((ggml_vk_is_kosmickrisp_apple(device) && spec.size() >= 4 && spec[3] == 32u) ||
+                    (((ggml_vk_is_kosmickrisp_apple(device) || ggml_vk_is_honeykrisp(device->driver_id)) && spec.size() >= 4 && spec[3] == 32u) ||
                      (ggml_vk_is_moltenvk_apple(device) &&
                       spec.size() >= 4 && spec[3] == 32u &&
                       spec[0] == 128u && spec[1] == 64u && spec[2] == 16u)))) {
@@ -5500,19 +5517,38 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             return 0;
         };
     } else {
-        device->matmul_tile_selector = [](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t /*shader_core_count*/,
-                                          const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
-            if (configs.size() <= 1) return 0;
-            for (uint32_t i = 0; i < configs.size(); ++i) {
-                if (configs[i].narrow_n_max != 0 && n <= configs[i].narrow_n_max) return i;
-            }
-            uint32_t last = (uint32_t)configs.size() - 1;
-            while (last > 0 && configs[last].narrow_n_max != 0) --last;
-            if (last == 0 || m <= 32 || n <= 32) return 0;
-            if (last == 1) return 1;
-            if (m <= 64 || n <= 64) return 1;
-            return last;
-        };
+        if (ggml_vk_hk_scalar_8w_eligible(device)) {
+            device->matmul_tile_selector = [](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t shader_core_count,
+                                              const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
+                if (configs.size() <= 1) return 0;
+                for (uint32_t i = 0; i < configs.size(); ++i) {
+                    if (configs[i].narrow_n_max != 0 && n <= configs[i].narrow_n_max) return i;
+                }
+                uint32_t last = (uint32_t)configs.size() - 1;
+                while (last > 0 && configs[last].narrow_n_max != 0) --last;
+                if (last == 0 || m <= 32 || n <= 32) return 0;
+                if (last == 1) return 1;
+                if (m <= 64 || n <= 64) return 1;
+                const uint32_t tiles_l = CEIL_DIV(m, configs[last].unaligned->wg_denoms[0]) *
+                                         CEIL_DIV(n, configs[last].unaligned->wg_denoms[1]);
+                if (tiles_l < std::max(16u, shader_core_count * 2u)) return 1;
+                return last;
+            };
+        } else {
+            device->matmul_tile_selector = [](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t /*shader_core_count*/,
+                                              const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
+                if (configs.size() <= 1) return 0;
+                for (uint32_t i = 0; i < configs.size(); ++i) {
+                    if (configs[i].narrow_n_max != 0 && n <= configs[i].narrow_n_max) return i;
+                }
+                uint32_t last = (uint32_t)configs.size() - 1;
+                while (last > 0 && configs[last].narrow_n_max != 0) --last;
+                if (last == 0 || m <= 32 || n <= 32) return 0;
+                if (last == 1) return 1;
+                if (m <= 64 || n <= 64) return 1;
+                return last;
+            };
+        }
         if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {
             device->matmul_id_tile_selector = [](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t /*shader_core_count*/,
                                                  const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
@@ -9365,7 +9401,9 @@ vk_device ggml_vk_get_device(size_t idx) {
                 const bool enable_agx_l = device->coopmat_support &&
                                           !disable_agx_s &&
                                           i != GGML_TYPE_BF16;
-                device->mul_mat_l[i] = enable_agx_l;
+                const bool enable_hk_scalar_l = ggml_vk_hk_scalar_8w_eligible(device) &&
+                                                ggml_is_quantized((ggml_type)i);
+                device->mul_mat_l[i] = enable_agx_l || enable_hk_scalar_l;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = !disable_agx_s;
                 device->mul_mat_id_l[i] = enable_agx_l;
