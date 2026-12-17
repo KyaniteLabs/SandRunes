@@ -48,7 +48,7 @@ def run_metal_campaign(archive, profile, args, expected_uuid=None):
     else:
         choices.update(
             bm=(8, 16, 32, 64),
-            bn=(4, 8, 16, 32),
+            bn=(4, 8, 16, 32, 64),
             bk=(8, 16, 32, 64),
             k_loop_unroll=(1, 2, 4, 8),
         )
