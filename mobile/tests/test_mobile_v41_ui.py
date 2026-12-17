@@ -732,6 +732,29 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
         for src in (ios_app, ios_gauge, ios_wave, android_app, android_gauge, android_wave):
             self.assertNotRegex(src, r"(?i)Color\.black|0xff[0-9a-f]{6}|#[0-9a-f]{6}")
 
+    def test_ascii_frame_and_background_parity(self) -> None:
+        ios_theme = (IOS_UI_DIR / "SilicaTheme.swift").read_text(encoding="ascii")
+        ios_app = (IOS_UI_DIR / "SandruneMobileAppView.swift").read_text(encoding="ascii")
+        android_theme = (ANDROID_UI_DIR / "SilicaTheme.kt").read_text(encoding="ascii")
+        android_app = (ANDROID_UI_DIR / "SandruneMobileApp.kt").read_text(encoding="ascii")
+
+        for sym in ("SilicaAsciiBackground", "SilicaAsciiHeaderRail", "SilicaAsciiCornerOverlay"):
+            self.assertIn(sym, ios_theme, f"Missing iOS ASCII primitive: {sym}")
+        self.assertIn("SilicaAsciiBackground()", ios_app)
+        self.assertIn("SilicaAsciiHeaderRail(", ios_app)
+        # Ensure no opaque legacy tab backgrounds occlude the iOS ASCII backdrop.
+        self.assertNotIn(".background(theme.background)", ios_app)
+        self.assertNotIn(".background(theme.background.ignoresSafeArea())", ios_app)
+
+        for sym in ("fun SilicaAsciiBackground(", "fun SilicaAsciiHeaderRail(", "fun Modifier.silicaAsciiFrame("):
+            self.assertIn(sym, android_theme, f"Missing Android ASCII primitive: {sym}")
+        self.assertIn(".clearAndSetSemantics {}", android_theme)
+        self.assertIn("SilicaAsciiBackground(", android_app)
+        self.assertIn('SilicaAsciiHeaderRail(title = "Live Stream", rightTag = "SSE")', android_app)
+        self.assertIn('SilicaAsciiHeaderRail(title = "Active Model", rightTag = "GGUF")', android_app)
+        self.assertIn(".silicaAsciiFrame(", android_app)
+        self.assertIn("containerColor = Color.Transparent", android_app)
+
 
 if __name__ == "__main__":
     os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
