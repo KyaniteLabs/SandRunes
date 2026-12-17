@@ -1,7 +1,10 @@
 package tech.kyanitelabs.sandrune.ui
 
 import androidx.compose.runtime.Immutable
+import java.io.Closeable
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import tech.kyanitelabs.sandrune.SandruneEngine
@@ -151,8 +154,7 @@ data class SandruneUiState(
                 roofPercent = null,
                 bandwidthGBs = null,
                 dramReferenceGBs = null,
-                isSLCCacheAssisted = false,
-                note = "No kernel calibration record available."
+                isSLCCacheAssisted = false
             )
         }
 
@@ -179,9 +181,11 @@ data class SandruneUiState(
  * Thread-safe bridge controller wrapping the existing `SandruneEngine` JNI API.
  * Preserves 100% of `SandruneEngine` contracts without modifying JNI signatures.
  */
-class SandruneEngineController {
+class SandruneEngineController : Closeable {
     private var activeEngine: SandruneEngine? = null
+    private var disposed: Boolean = false
     private val lock = Any()
+    private val lifecycleMutex = Mutex()
 
     val isLoaded: Boolean
         get() = synchronized(lock) { activeEngine?.isOpen == true }
@@ -203,19 +207,34 @@ class SandruneEngineController {
         nCtx: Int = 2048,
         nGpuLayers: Int = 99,
         engramPath: String? = null
-    ): Result<AndroidMemorySnapshot> = withContext(Dispatchers.IO) {
-        runCatching {
-            closeModelSync()
-            val opened = SandruneEngine.open(
-                modelPath = modelPath,
-                nCtx = nCtx,
-                nGpuLayers = nGpuLayers,
-                engramPath = engramPath
-            )
-            synchronized(lock) {
-                activeEngine = opened
+    ): Result<AndroidMemorySnapshot> = lifecycleMutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (synchronized(lock) { disposed }) {
+                    throw IllegalStateException("SandruneEngineController has been closed")
+                }
+                closeModelSync()
+                val opened = SandruneEngine.open(
+                    modelPath = modelPath,
+                    nCtx = nCtx,
+                    nGpuLayers = nGpuLayers,
+                    engramPath = engramPath
+                )
+                val toClose = synchronized(lock) {
+                    if (disposed) {
+                        opened
+                    } else {
+                        val prev = activeEngine
+                        activeEngine = opened
+                        prev
+                    }
+                }
+                toClose?.close()
+                if (toClose === opened) {
+                    throw IllegalStateException("SandruneEngineController has been closed")
+                }
+                AndroidMemorySnapshot.parse(opened.getMemoryInfo())
             }
-            AndroidMemorySnapshot.parse(opened.getMemoryInfo())
         }
     }
 
@@ -227,8 +246,20 @@ class SandruneEngineController {
         }
     }
 
-    suspend fun unloadModel() = withContext(Dispatchers.IO) {
-        closeModelSync()
+    suspend fun unloadModel() = lifecycleMutex.withLock {
+        withContext(Dispatchers.IO) {
+            closeModelSync()
+        }
+    }
+
+    override fun close() {
+        val previous = synchronized(lock) {
+            disposed = true
+            val cur = activeEngine
+            activeEngine = null
+            cur
+        }
+        previous?.close()
     }
 
     private fun closeModelSync() {

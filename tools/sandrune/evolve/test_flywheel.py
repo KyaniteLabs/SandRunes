@@ -1515,6 +1515,90 @@ class TestFlywheelController(unittest.TestCase):
             if expected_cold_bytes is not None:
                 self.assertIs(type(res.diagnosis.cold_pool_bytes), int)
 
+    def test_post_generation_anomaly_stop_is_residency_aware_at_100_3_pct(self) -> None:
+        sealed, _ = _turing_sealed()
+
+        def _run_case(
+            *,
+            cold_pool_mib: int,
+            meas_cold_pool_bytes: int | None,
+            sol_ratio: float = 1.003,
+        ) -> flywheel.FlywheelResult:
+            cfg = flywheel.FlywheelConfig(
+                op="mul_mat_vecq",
+                quant_type="q4_K",
+                m=4096,
+                n=1,
+                k=4096,
+                baseline_us=100.0,
+                measured_stream_bw_gbs=200.0,
+                cold_pool_mib=cold_pool_mib,
+                target_sol_ratio=0.999,
+                max_generations=2,
+                candidates_per_generation=1,
+            )
+
+            def fake_run_gen(**kwargs: Any) -> Tuple[flywheel.GenerationReport, flywheel.CandidateOutcome, float, float]:
+                cand = kwargs["candidates"][0]
+                diag = kwargs["diagnosis"]
+                fg = flywheel.FormalGateResult(
+                    candidate_id=cand.genome.genome_id(),
+                    passed=True,
+                    reasons=(),
+                    prefilter=None,
+                    emitted=None,
+                    baseline_emitted=None,
+                    cert=None,
+                    bindings=None,
+                    trace=None,
+                    event_cert=None,
+                    cert_status="PASS",
+                    event_status="PASS",
+                    candidate_spv_sha256="a" * 64,
+                    baseline_spv_sha256="b" * 64,
+                )
+                meas = replace(_make_meas(diag, speedup_pct=10.0), cold_pool_bytes=meas_cold_pool_bytes)
+                outcome = flywheel.CandidateOutcome(
+                    candidate=cand,
+                    formal_gate=fg,
+                    measurement=meas,
+                    admission=None,
+                    admitted=True,
+                    archive_inserted=True,
+                    reasons=(),
+                )
+                rep = flywheel.GenerationReport(
+                    generation=int(kwargs["generation"]),
+                    evaluated_count=1,
+                    formal_rejected_count=0,
+                    admitted_count=1,
+                    best_candidate_id=cand.genome.genome_id(),
+                    best_speedup_pct=10.0,
+                    best_sol_ratio=sol_ratio,
+                    stagnation_streak=0,
+                    outcomes=(outcome,),
+                )
+                return rep, outcome, 10.0, sol_ratio
+
+            with mock.patch.object(flywheel, "run_flywheel_generation", side_effect=fake_run_gen):
+                return flywheel.run_flywheel_loop(cfg, sealed_profile=sealed)
+
+        # < 64 MiB (via diagnosis default ~9 MiB): 1.003 > 1.000 MUST fail closed
+        res_small = _run_case(cold_pool_mib=0, meas_cold_pool_bytes=None, sol_ratio=1.003)
+        self.assertEqual(res_small.stopped_reason, "roof_calibration_anomaly_over_100")
+
+        # < 64 MiB reported by vk_runner (even when cold_pool_mib=128 requested): 1.003 > 1.000 MUST fail closed
+        res_meas_small = _run_case(cold_pool_mib=128, meas_cold_pool_bytes=32 * 1024 * 1024, sol_ratio=1.003)
+        self.assertEqual(res_meas_small.stopped_reason, "roof_calibration_anomaly_over_100")
+
+        # >= 64 MiB cold-DRAM run: 1.003 <= 1.005 jitter tolerance reaches ceiling cleanly
+        res_cold = _run_case(cold_pool_mib=128, meas_cold_pool_bytes=128 * 1024 * 1024, sol_ratio=1.003)
+        self.assertEqual(res_cold.stopped_reason, "ceiling_reached")
+
+        # >= 64 MiB cold-DRAM run above 1.005 still fails closed
+        res_cold_over = _run_case(cold_pool_mib=128, meas_cold_pool_bytes=128 * 1024 * 1024, sol_ratio=1.006)
+        self.assertEqual(res_cold_over.stopped_reason, "roof_calibration_anomaly_over_100")
+
 
 if __name__ == "__main__":
     unittest.main()

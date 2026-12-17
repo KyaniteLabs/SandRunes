@@ -300,6 +300,7 @@ public final class SandruneMobileViewModel: ObservableObject {
             thermalLevel = SandruneThermalLevel.current
             SilicaHaptics.notifySuccess()
         } catch {
+            loadedModelID = nil
             statusError = error.localizedDescription
             SilicaHaptics.notifyWarning()
         }

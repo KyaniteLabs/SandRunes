@@ -1350,7 +1350,7 @@ struct VramTracker {
     uint64_t peak_bytes = 0;
 
     VkDeviceMemory alloc_guarded(VkDeviceSize sz, uint32_t mem_type) {
-        if (cur_bytes + sz >= max_bytes) {
+        if (cur_bytes >= max_bytes || sz > max_bytes - cur_bytes) {
             std::ostringstream oss;
             oss << "VRAM guard triggered: requested=" << (sz / 1048576.0)
                 << " MiB + current=" << (cur_bytes / 1048576.0)
@@ -2127,6 +2127,10 @@ int main(int argc, char** argv) {
     }
     if (warmup < 0 || iters < 1 || rounds < 1 || !std::isfinite(auto_min_leg_ms) || auto_min_leg_ms < 0.0) {
         std::cerr << "{\"error\":\"Invalid warmup/iters/rounds/auto-min-leg-ms\"}\n";
+        return 2;
+    }
+    if (!std::isfinite(max_vram_mib) || max_vram_mib < 0.0 || max_vram_mib >= 1048576.0) {
+        std::cerr << "{\"error\":\"Invalid --max-vram-mib (expected finite value in [0, 1048576))\"}\n";
         return 2;
     }
     if (cold_pool_mib < 0 || cold_pool_mib > 16384) {
