@@ -71,6 +71,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
@@ -115,9 +116,19 @@ fun SandruneMobileApp(
             if (uri == null) return@rememberLauncherForActivityResult
             val current = uiStateHolder.value
             if (current.isLoadingModel || current.isGenerating) return@rememberLauncherForActivityResult
+            val activeLoadedId = current.loadedModelId
             updateUiState { it.copy(isLoadingModel = true, statusError = null) }
             scope.launch {
-                val res = importLocalModel(context = context, uri = uri)
+                val res = try {
+                    importLocalModel(
+                        context = context,
+                        uri = uri,
+                        loadedModelId = activeLoadedId
+                    )
+                } catch (ce: CancellationException) {
+                    updateUiState { it.copy(isLoadingModel = false) }
+                    throw ce
+                }
                 res.fold(
                     onSuccess = { imported ->
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -139,7 +150,8 @@ fun SandruneMobileApp(
 
         LaunchedEffect(controller) {
             val mem = controller.queryMemory()
-            updateUiState { it.copy(memorySnapshot = mem) }
+            val persisted = loadPersistedModels(context)
+            updateUiState { it.copy(memorySnapshot = mem).withPersistedModels(persisted) }
         }
 
     SilicaTheme(themeMode = uiState.themeMode) {

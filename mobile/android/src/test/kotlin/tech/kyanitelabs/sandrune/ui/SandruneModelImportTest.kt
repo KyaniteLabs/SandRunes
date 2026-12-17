@@ -3,6 +3,7 @@ package tech.kyanitelabs.sandrune.ui
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.nio.file.Files
+import kotlinx.coroutines.CancellationException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -96,6 +97,99 @@ class SandruneModelImportTest {
             }
             val leftovers = modelsDir.listFiles()?.toList().orEmpty()
             assertTrue("Expected zero leftover files after failed import", leftovers.isEmpty())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun importModelStreamToDirectoryRejectsReplacingLoadedModelBeforeTouchingDisk() {
+        val tempRoot = Files.createTempDirectory("sandrune-android-import-loaded-").toFile()
+        try {
+            val modelsDir = File(tempRoot, "sandrune_models")
+            val originalPayload = byteArrayOf(0x47, 0x47, 0x55, 0x46, 0x01, 0x01)
+            val first = importModelStreamToDirectory(
+                inputStream = ByteArrayInputStream(originalPayload),
+                rawDisplayName = "Qwen3-4B.gguf",
+                modelsDir = modelsDir
+            )
+            val replacementPayload = byteArrayOf(0x47, 0x47, 0x55, 0x46, 0x09, 0x09)
+            try {
+                importModelStreamToDirectory(
+                    inputStream = ByteArrayInputStream(replacementPayload),
+                    rawDisplayName = "Qwen3-4B.GGUF",
+                    modelsDir = modelsDir,
+                    loadedModelId = first.id
+                )
+                fail("Expected IllegalStateException when replacing currently loaded model")
+            } catch (e: IllegalStateException) {
+                assertTrue((e.message ?: "").lowercase().contains("unload"))
+            }
+            assertTrue(File(first.filePath!!).readBytes().contentEquals(originalPayload))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun importModelStreamToDirectoryCancelsCleanlyAndDeletesTempFile() {
+        val tempRoot = Files.createTempDirectory("sandrune-android-import-cancel-").toFile()
+        try {
+            val modelsDir = File(tempRoot, "sandrune_models")
+            val payload = ByteArray(131072) { 0x2A }
+            payload[0] = 0x47
+            payload[1] = 0x47
+            payload[2] = 0x55
+            payload[3] = 0x46
+            var checks = 0
+            try {
+                importModelStreamToDirectory(
+                    inputStream = ByteArrayInputStream(payload),
+                    rawDisplayName = "CancelMe.gguf",
+                    modelsDir = modelsDir,
+                    isActiveCheck = {
+                        checks += 1
+                        checks < 4
+                    }
+                )
+                fail("Expected CancellationException when isActiveCheck returns false")
+            } catch (_: CancellationException) {
+                // Expected cooperative cancellation.
+            }
+            val leftovers = modelsDir.listFiles()?.toList().orEmpty()
+            assertTrue("Expected zero leftover temp/dest files after cancellation", leftovers.isEmpty())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun discoverImportedModelsFindsValidGgufAndSkipsInvalidOrSymlinks() {
+        val tempRoot = Files.createTempDirectory("sandrune-android-discover-").toFile()
+        try {
+            val modelsDir = File(tempRoot, "sandrune_models")
+            val payload = byteArrayOf(0x47, 0x47, 0x55, 0x46, 0x03, 0x00, 0x00, 0x00)
+            val imported = importModelStreamToDirectory(
+                inputStream = ByteArrayInputStream(payload),
+                rawDisplayName = "Persisted-7B.gguf",
+                modelsDir = modelsDir
+            )
+            // Corrupt file, hidden temp file, and non-GGUF file should be ignored.
+            File(modelsDir, "corrupt.gguf").writeBytes("BAD!".toByteArray(Charsets.US_ASCII))
+            File(modelsDir, ".hidden.gguf").writeBytes(payload)
+            File(modelsDir, "notes.txt").writeText("ignore")
+            val externalFile = File(tempRoot, "external.gguf")
+            externalFile.writeBytes(payload)
+            Files.createSymbolicLink(File(modelsDir, "link.gguf").toPath(), externalFile.toPath())
+
+            val discovered = discoverImportedModels(modelsDir)
+            assertEquals(1, discovered.size)
+            assertEquals(imported.id, discovered.first().id)
+            assertEquals(imported.filePath, discovered.first().filePath)
+
+            val restoredState = SandruneUiState().withPersistedModels(discovered)
+            assertEquals(imported.id, restoredState.models.first().id)
+            assertEquals(ModelCatalogEntry.sampleCatalog.size + 1, restoredState.models.size)
         } finally {
             tempRoot.deleteRecursively()
         }

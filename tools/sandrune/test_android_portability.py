@@ -823,11 +823,15 @@ def test_android_file_picker_and_kotlin_constructor_consistency() -> None:
         "fun validateGgufMagic(header: ByteArray): Boolean",
         "fun sanitizeImportedFilename(raw: String): String",
         "fun importModelStreamToDirectory(",
-        "suspend fun importLocalModel(context: Context, uri: Uri): Result<ModelCatalogEntry>",
+        "suspend fun importLocalModel(",
+        "fun discoverImportedModels(modelsDir: File): List<ModelCatalogEntry>",
+        "suspend fun loadPersistedModels(context: Context): List<ModelCatalogEntry>",
+        "CancellationException",
         "openInputStream(uri)",
         "sandrune_models",
         "AtomicMoveNotSupportedException",
         "fun withImportedModel(entry: ModelCatalogEntry): SandruneUiState",
+        "fun withPersistedModels(persisted: List<ModelCatalogEntry>): SandruneUiState",
     ):
         check(tok in state_kt, f"SandruneMobileState.kt missing file-import contract token: {tok!r}")
 

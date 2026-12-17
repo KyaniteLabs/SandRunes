@@ -174,7 +174,13 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
             throw SandruneModelImportError.invalidFilename("resolved path escapes models directory.")
         }
 
-        if sourceURL.standardizedFileURL == destURL.standardizedFileURL {
+        let resolvedSource = sourceURL.resolvingSymlinksInPath()
+        let resourceValues = try? resolvedSource.resourceValues(forKeys: [.isRegularFileKey])
+        guard resourceValues?.isRegularFile == true else {
+            throw SandruneModelImportError.stagingFailed("selected item is not a regular file.")
+        }
+
+        if resolvedSource.standardizedFileURL == destURL.standardizedFileURL {
             return destURL
         }
 
@@ -183,11 +189,30 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
             isDirectory: false
         )
         do {
-            try fileManager.copyItem(at: sourceURL, to: tempURL)
-            let stagedHeader = try readGGUFMagicHeader(from: tempURL)
-            guard validateGGUFMagic(stagedHeader) else {
-                try? fileManager.removeItem(at: tempURL)
+            let srcHandle = try FileHandle(forReadingFrom: resolvedSource)
+            defer { try? srcHandle.close() }
+            let header = try srcHandle.read(upToCount: 4) ?? Data()
+            guard validateGGUFMagic(header) else {
                 throw SandruneModelImportError.invalidGGUFMagic
+            }
+            guard fileManager.createFile(atPath: tempURL.path, contents: nil) else {
+                throw SandruneModelImportError.stagingFailed("unable to create temporary staging file.")
+            }
+            let dstHandle = try FileHandle(forWritingTo: tempURL)
+            do {
+                try dstHandle.write(contentsOf: header)
+                while true {
+                    let chunk = try srcHandle.read(upToCount: 65536) ?? Data()
+                    if chunk.isEmpty {
+                        break
+                    }
+                    try dstHandle.write(contentsOf: chunk)
+                }
+                try dstHandle.synchronize()
+                try dstHandle.close()
+            } catch {
+                try? dstHandle.close()
+                throw error
             }
             if fileManager.fileExists(atPath: destURL.path) {
                 _ = try fileManager.replaceItemAt(destURL, withItemAt: tempURL)
@@ -202,6 +227,36 @@ public struct SandruneModelItem: Identifiable, Equatable, Sendable {
             try? fileManager.removeItem(at: tempURL)
             throw SandruneModelImportError.stagingFailed(error.localizedDescription)
         }
+    }
+
+    public static func discoverStagedModels(
+        in directory: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> [SandruneModelItem] {
+        let modelsDir: URL
+        if let customDir = directory {
+            modelsDir = customDir
+        } else if let defaultDir = try? defaultModelsDirectory(fileManager: fileManager) {
+            modelsDir = defaultDir
+        } else {
+            return []
+        }
+        guard let entries = try? fileManager.contentsOfDirectory(
+            at: modelsDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        var discovered: [SandruneModelItem] = []
+        for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let vals = try? entry.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard vals?.isRegularFile == true, vals?.isSymbolicLink != true else { continue }
+            guard let cleanName = try? sanitizeImportedFilename(entry.lastPathComponent) else { continue }
+            guard let header = try? readGGUFMagicHeader(from: entry), validateGGUFMagic(header) else { continue }
+            discovered.append(importedItem(from: entry, sanitizedFilename: cleanName, fileManager: fileManager))
+        }
+        return discovered
     }
 
     public static func importedItem(
@@ -362,16 +417,18 @@ public final class SandruneMobileViewModel: ObservableObject {
     @Published public var promptDraft: String = ""
     @Published public var messages: [SandruneChatMessage] = []
 
-    public typealias ModelImportCopyHandler = (_ sourceURL: URL, _ sanitizedFilename: String) throws -> URL
+    public typealias ModelImportCopyHandler = @Sendable (_ sourceURL: URL, _ sanitizedFilename: String) throws -> URL
 
     private let engine: SandruneEngine
     private let importCopyHandler: ModelImportCopyHandler
+    private let modelsDirectoryOverride: URL?
 
     public init(
         engine: SandruneEngine = SandruneEngine(),
         deviceName: String = "Apple Silicon Metal",
         models: [SandruneModelItem] = SandruneModelItem.sampleCatalog,
         kernelRecords: [SiliconKernelRecord] = SiliconKernelRecord.defaultAppleMetalRecords,
+        modelsDirectory: URL? = nil,
         importCopyHandler: ModelImportCopyHandler? = nil
     ) {
         self.engine = engine
@@ -379,11 +436,29 @@ public final class SandruneMobileViewModel: ObservableObject {
         self.models = models
         self.selectedModelID = models.first?.id
         self.kernelRecords = kernelRecords
+        self.modelsDirectoryOverride = modelsDirectory
         self.importCopyHandler = importCopyHandler ?? { sourceURL, sanitizedFilename in
             try SandruneModelItem.stageImportedModel(
                 from: sourceURL,
-                sanitizedFilename: sanitizedFilename
+                sanitizedFilename: sanitizedFilename,
+                destinationDirectory: modelsDirectory
             )
+        }
+    }
+
+    public func loadPersistedModels() async {
+        let dir = modelsDirectoryOverride
+        let discovered = await Task.detached(priority: .utility) {
+            SandruneModelItem.discoverStagedModels(in: dir)
+        }.value
+        guard !discovered.isEmpty else { return }
+        for item in discovered.reversed() {
+            if !models.contains(where: { $0.id == item.id }) {
+                models.insert(item, at: 0)
+            }
+        }
+        if selectedModelID == nil || selectedModel?.fileURL == nil {
+            selectedModelID = discovered.first?.id
         }
     }
 
@@ -450,14 +525,9 @@ public final class SandruneMobileViewModel: ObservableObject {
     }
 
     @discardableResult
-    public func importLocalModel(from url: URL) -> SandruneModelItem? {
+    public func importLocalModel(from url: URL) async -> SandruneModelItem? {
+        guard !isLoadingModel, !isGenerating else { return nil }
         statusError = nil
-        let didAccess = url.startAccessingSecurityScopedResource()
-        defer {
-            if didAccess {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
 
         do {
             guard url.isFileURL else {
@@ -467,15 +537,35 @@ public final class SandruneMobileViewModel: ObservableObject {
                 throw SandruneModelImportError.invalidFilename("path traversal is not allowed.")
             }
             let sanitizedFilename = try SandruneModelItem.sanitizeImportedFilename(url.lastPathComponent)
-            let header = try SandruneModelItem.readGGUFMagicHeader(from: url)
-            guard SandruneModelItem.validateGGUFMagic(header) else {
-                throw SandruneModelImportError.invalidGGUFMagic
+            let targetID = "local-\(sanitizedFilename.lowercased())"
+            if loadedModelID == targetID {
+                throw SandruneModelImportError.stagingFailed(
+                    "Unload \(sanitizedFilename) before replacing its GGUF file."
+                )
             }
-            let stagedURL = try importCopyHandler(url, sanitizedFilename)
-            let item = SandruneModelItem.importedItem(
-                from: stagedURL,
-                sanitizedFilename: sanitizedFilename
-            )
+
+            isLoadingModel = true
+            defer { isLoadingModel = false }
+
+            let copyHandler = importCopyHandler
+            let item: SandruneModelItem = try await Task.detached(priority: .userInitiated) {
+                let didAccess = url.startAccessingSecurityScopedResource()
+                defer {
+                    if didAccess {
+                        url.stopAccessingSecurityScopedResource()
+                    }
+                }
+                let header = try SandruneModelItem.readGGUFMagicHeader(from: url)
+                guard SandruneModelItem.validateGGUFMagic(header) else {
+                    throw SandruneModelImportError.invalidGGUFMagic
+                }
+                let stagedURL = try copyHandler(url, sanitizedFilename)
+                return SandruneModelItem.importedItem(
+                    from: stagedURL,
+                    sanitizedFilename: sanitizedFilename
+                )
+            }.value
+
             if let existingIdx = models.firstIndex(where: { $0.id == item.id }) {
                 models[existingIdx] = item
             } else {

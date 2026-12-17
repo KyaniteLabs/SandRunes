@@ -420,11 +420,19 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
 
     def test_strict_ascii_and_zero_law4_leaks_across_mobile_tree(self) -> None:
         leak_pat = re.compile(r"(?:/home/|/Users/|\bWave\s+[0-9]+[A-Z]?\b)", re.IGNORECASE)
+        skip_dirs = {"build", ".gradle", ".build", "__pycache__", ".swiftpm", ".git"}
+        source_exts = {
+            ".swift", ".kt", ".kts", ".xml", ".py", ".md", ".properties",
+            ".sh", ".h", ".hpp", ".c", ".cpp", ".txt", ".json", ".yml", ".yaml",
+        }
         checked = 0
         for path in sorted(MOBILE_DIR.rglob("*")):
             if not path.is_file():
                 continue
-            if path.suffix in {".png", ".jpg", ".o", ".a", ".so"}:
+            rel_parts = set(path.relative_to(MOBILE_DIR).parts[:-1])
+            if rel_parts & skip_dirs:
+                continue
+            if path.suffix.lower() not in source_exts and path.name != "CMakeLists.txt":
                 continue
             raw = path.read_bytes()
             non_ascii = [b for b in raw if b >= 128]

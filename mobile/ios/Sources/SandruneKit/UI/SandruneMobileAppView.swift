@@ -42,6 +42,7 @@ public struct SandruneMobileAppView: View {
         .tint(theme.accentCopper)
         .preferredColorScheme(viewModel.appearance.colorScheme)
         .task {
+            await viewModel.loadPersistedModels()
             await viewModel.refreshTelemetry()
         }
     }
@@ -448,8 +449,10 @@ public struct ModelsSettingsTabView: View {
                 switch result {
                 case .success(let urls):
                     if let pickedURL = urls.first {
-                        if viewModel.importLocalModel(from: pickedURL) != nil {
-                            Task { await viewModel.refreshTelemetry() }
+                        Task {
+                            if await viewModel.importLocalModel(from: pickedURL) != nil {
+                                await viewModel.refreshTelemetry()
+                            }
                         }
                     }
                 case .failure(let error):
