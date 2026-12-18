@@ -453,6 +453,89 @@ class CommandLine(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertFalse(json.loads(proc.stdout.strip())["ok"])
 
+    def test_mesh_peers_and_chat_peer_id(self):
+        seen_auth = []
+
+        class _MeshHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/health":
+                    body = b'{"status":"ok"}'
+                elif self.path == "/v1/models":
+                    body = json.dumps({"data": [{"id": "mesh-test-model"}]}).encode("utf-8")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                seen_auth.append(self.headers.get("Authorization"))
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "Mesh chat OK"}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), _MeshHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                prev_xdg = os.environ.get("XDG_CONFIG_HOME")
+                os.environ["XDG_CONFIG_HOME"] = td
+                try:
+                    mesh_mod = cm._mesh_module()
+                    self.assertIsNotNone(mesh_mod)
+                    saved = mesh_mod.save_mesh_peer(
+                        "127.0.0.1",
+                        srv.server_port,
+                        name="CodeModeMeshPeer",
+                        token="mesh-secret-tok",
+                    )
+                    pid = saved["id"]
+                    r_peers = cm.execute_code(
+                        "sr.peers(include_mdns=False, include_tailnet=False, include_local=False, timeout_s=1.0)"
+                    )
+                    self.assertTrue(r_peers["ok"], r_peers)
+                    self.assertNotIn("mesh-secret-tok", json.dumps(r_peers))
+                    peers = r_peers["result"]["peers"]
+                    match = [p for p in peers if p["id"] == pid]
+                    self.assertTrue(match and match[0]["online"] and "mesh-test-model" in match[0]["models"])
+
+                    # Invalid flag / timeout rejected
+                    r_bad = cm.execute_code("sr.peers(include_mdns='yes')")
+                    self.assertFalse(r_bad["ok"])
+
+                    # sr.chat via verified peer_id forwards Bearer token without exposing it
+                    r_chat = cm.execute_code(
+                        f"sr.chat('ping', peer_id={pid!r})",
+                        allow_chat=True,
+                    )
+                    self.assertTrue(r_chat["ok"], r_chat)
+                    self.assertEqual(r_chat["result"], "Mesh chat OK")
+                    self.assertEqual(seen_auth, ["Bearer mesh-secret-tok"])
+
+                    # Unknown peer_id rejected fail-closed
+                    r_unk = cm.execute_code("sr.chat('ping', peer_id='peer-000000000000')", allow_chat=True)
+                    self.assertFalse(r_unk["ok"])
+                finally:
+                    if prev_xdg is None:
+                        os.environ.pop("XDG_CONFIG_HOME", None)
+                    else:
+                        os.environ["XDG_CONFIG_HOME"] = prev_xdg
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
