@@ -544,12 +544,17 @@ static bool can_release_cells(const server_slot_info & slot) {
 int server_slot_sched::select_preempt_victim(const std::vector<server_slot_info> & slots, int id_failed, const std::vector<int32_t> & n_undecoded) const {
     GGML_ASSERT(slots.size() == n_undecoded.size());
 
+    bool found_failed = false;
     int32_t target_kloop_plan = -1;
     for (const auto & slot : slots) {
         if (slot.id == id_failed) {
             target_kloop_plan = slot.kloop_plan_index;
+            found_failed = true;
             break;
         }
+    }
+    if (!found_failed) {
+        return -1;
     }
 
     const server_slot_info * victim = nullptr;

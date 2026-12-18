@@ -254,11 +254,14 @@ private:
         return *p_;
     }
 
-    JsonVal parse_val() {
+    JsonVal parse_val(int depth = 0) {
+        if (depth > 64) {
+            throw std::runtime_error("keng JSON: nesting depth limit exceeded");
+        }
         skip_ws();
         const char c = peek();
-        if (c == '{') return parse_obj();
-        if (c == '[') return parse_arr();
+        if (c == '{') return parse_obj(depth + 1);
+        if (c == '[') return parse_arr(depth + 1);
         if (c == '"') {
             JsonVal v;
             v.type = JsonVal::J_STR;
@@ -340,22 +343,32 @@ private:
         std::string tok(start, static_cast<size_t>(p_ - start));
         JsonVal v;
         v.type = JsonVal::J_NUM;
-        v.num  = std::strtod(tok.c_str(), nullptr);
+        errno = 0;
+        char * end_d = nullptr;
+        v.num = std::strtod(tok.c_str(), &end_d);
+        if (errno == ERANGE || end_d != tok.c_str() + tok.size() || !std::isfinite(v.num)) {
+            throw std::runtime_error("keng JSON: numeric overflow or invalid float");
+        }
         if (!is_float) {
-            v.i64    = std::strtoll(tok.c_str(), nullptr, 10);
+            errno = 0;
+            char * end_i = nullptr;
+            v.i64 = std::strtoll(tok.c_str(), &end_i, 10);
+            if (errno == ERANGE || end_i != tok.c_str() + tok.size()) {
+                throw std::runtime_error("keng JSON: integer overflow");
+            }
             v.is_int = true;
         }
         return v;
     }
 
-    JsonVal parse_arr() {
+    JsonVal parse_arr(int depth) {
         ++p_; // '['
         JsonVal v;
         v.type = JsonVal::J_ARR;
         skip_ws();
         if (peek() == ']') { ++p_; return v; }
         while (true) {
-            v.arr.push_back(parse_val());
+            v.arr.push_back(parse_val(depth));
             skip_ws();
             char c = peek();
             if (c == ']') { ++p_; return v; }
@@ -364,7 +377,7 @@ private:
         }
     }
 
-    JsonVal parse_obj() {
+    JsonVal parse_obj(int depth) {
         ++p_; // '{'
         JsonVal v;
         v.type = JsonVal::J_OBJ;
@@ -376,7 +389,7 @@ private:
             skip_ws();
             if (peek() != ':') throw std::runtime_error("keng JSON: expected ':'");
             ++p_;
-            v.obj.emplace(std::move(k), parse_val());
+            v.obj.emplace(std::move(k), parse_val(depth));
             skip_ws();
             char c = peek();
             if (c == '}') { ++p_; return v; }
@@ -401,14 +414,20 @@ public:
     void open_file(const std::string & path) {
         close_mapping();
 #if KYANITE_ENGRAM_HAS_POSIX_MMAP
-        const int fd = ::open(path.c_str(), O_RDONLY);
+        int open_flags = O_RDONLY;
+#ifdef O_NOFOLLOW
+        open_flags |= O_NOFOLLOW;
+#endif
+        const int fd = ::open(path.c_str(), open_flags);
         if (fd < 0) {
             throw std::runtime_error("KYANITE_ENGRAM_PATH: cannot open " + path);
         }
         struct stat st{};
-        if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+        constexpr uint64_t KENG_MAX_FILE_BYTES = (64ULL << 30);
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+            static_cast<uint64_t>(st.st_size) > KENG_MAX_FILE_BYTES) {
             ::close(fd);
-            throw std::runtime_error("KYANITE_ENGRAM_PATH: invalid file size for " + path);
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: invalid file type or size for " + path);
         }
         const size_t fsize = static_cast<size_t>(st.st_size);
         void * ptr = ::mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -1867,7 +1886,21 @@ public:
 private:
     KengMmapFile mmap_;
 
-    const uint8_t * section_ptr(const JsonVal & sec, size_t expected_bytes, uint64_t payload_off, uint64_t payload_len) const {
+    static uint64_t checked_add_u64(uint64_t a, uint64_t b, const char * ctx) {
+        if (b > std::numeric_limits<uint64_t>::max() - a) {
+            throw std::runtime_error(std::string("KYANITE_ENGRAM_PATH: uint64 addition overflow in ") + ctx);
+        }
+        return a + b;
+    }
+
+    static size_t checked_mul_size(size_t a, size_t b, const char * ctx) {
+        if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+            throw std::runtime_error(std::string("KYANITE_ENGRAM_PATH: size_t multiplication overflow in ") + ctx);
+        }
+        return a * b;
+    }
+
+    const uint8_t * section_ptr(const JsonVal & sec, size_t expected_bytes, uint64_t payload_off, uint64_t payload_len, size_t align = 1) const {
         const uint64_t off    = sec.at("offset").as_u64();
         const uint64_t nbytes = sec.at("nbytes").as_u64();
         if (nbytes != expected_bytes) {
@@ -1877,7 +1910,11 @@ private:
         if (off > payload_len || nbytes > payload_len - off) {
             throw std::runtime_error("KYANITE_ENGRAM_PATH: section out of payload bounds");
         }
-        return mmap_.data() + payload_off + off;
+        const uint8_t * ptr = mmap_.data() + payload_off + off;
+        if (align > 1 && (reinterpret_cast<uintptr_t>(ptr) % align) != 0u) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: misaligned section pointer");
+        }
+        return ptr;
     }
 
     void init_from_file(const std::string & file_path, bool verify_sha256) {
@@ -1898,9 +1935,24 @@ private:
         if (pre.alignment == 0 || (pre.alignment & (pre.alignment - 1u)) != 0u) {
             throw std::runtime_error("KYANITE_ENGRAM_PATH: invalid alignment");
         }
-        if (pre.header_json_off + pre.header_json_len > pre.payload_off ||
-            pre.payload_off + pre.payload_len > mmap_.size()) {
+        constexpr uint64_t KENG_MAX_HEADER_JSON_BYTES = (16ULL << 20);
+        if (pre.header_json_off < sizeof(KengPreambleV1) ||
+            pre.header_json_len == 0 ||
+            pre.header_json_len > KENG_MAX_HEADER_JSON_BYTES) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: invalid header JSON bounds in " + file_path);
+        }
+        const uint64_t hdr_end = checked_add_u64(pre.header_json_off, pre.header_json_len, "header_json");
+        const uint64_t pay_end = checked_add_u64(pre.payload_off, pre.payload_len, "payload");
+        if (hdr_end > pre.payload_off || pay_end > static_cast<uint64_t>(mmap_.size())) {
             throw std::runtime_error("KYANITE_ENGRAM_PATH: corrupted section bounds in " + file_path);
+        }
+
+        std::array<uint8_t, 32> verified_digest{};
+        if (verify_sha256) {
+            verified_digest = sha256_bytes(mmap_.data() + pre.payload_off, static_cast<size_t>(pre.payload_len));
+            if (std::memcmp(verified_digest.data(), pre.payload_sha256_16, 16) != 0) {
+                throw std::runtime_error("KYANITE_ENGRAM_PATH: preamble SHA-256 integrity check failed for " + file_path);
+            }
         }
 
         const char * json_ptr = reinterpret_cast<const char *>(mmap_.data() + pre.header_json_off);
@@ -1910,22 +1962,32 @@ private:
         if (mode != "qwen4_ple") {
             throw std::runtime_error("KYANITE_ENGRAM_PATH: expected mode='qwen4_ple', got " + mode);
         }
-        hidden_size          = (int) hdr.at("hidden_size").as_i64();
-        vocab_size           = (int) hdr.at("vocab_size").as_i64();
-        canonical_vocab_size = (int) hdr.at("canonical_vocab_size").as_i64();
-        core_start           = (int) hdr.at("core_start").as_i64();
-        core_end             = (int) hdr.at("core_end").as_i64();
-        max_passes           = std::max(1, (int) hdr.at("max_passes").as_i64());
-        ngram_size           = (int) hdr.at("ngram_size").as_i64();
-        heads_per_ngram      = (int) hdr.at("heads_per_ngram").as_i64();
-        n_heads              = (int) hdr.at("n_heads").as_i64();
-        head_dim             = (int) hdr.at("head_dim").as_i64();
-        embed_dim            = (int) hdr.at("embed_dim").as_i64();
-        ple_rank             = (int) hdr.at("ple_rank").as_i64();
-        total_rows           = hdr.at("total_rows").as_i64();
-        engram_pad_id        = (int32_t) hdr.at("engram_pad_id").as_i64();
+        auto req_range_i64 = [&](const char * field, int64_t lo, int64_t hi) -> int64_t {
+            const int64_t v = hdr.at(field).as_i64();
+            if (v < lo || v > hi) {
+                throw std::runtime_error(std::string("KYANITE_ENGRAM_PATH: field out of bounds: ") + field);
+            }
+            return v;
+        };
+        hidden_size          = (int) req_range_i64("hidden_size", 1, 1 << 20);
+        vocab_size           = (int) req_range_i64("vocab_size", 1, 1 << 24);
+        canonical_vocab_size = (int) req_range_i64("canonical_vocab_size", 1, vocab_size);
+        core_start           = (int) req_range_i64("core_start", 0, 4096);
+        core_end             = (int) req_range_i64("core_end", core_start + 1, 4096);
+        max_passes           = (int) req_range_i64("max_passes", 1, 64);
+        ngram_size           = (int) req_range_i64("ngram_size", 2, 16);
+        heads_per_ngram      = (int) req_range_i64("heads_per_ngram", 1, 256);
+        n_heads              = (int) req_range_i64("n_heads", 1, 4096);
+        head_dim             = (int) req_range_i64("head_dim", 1, 65536);
+        embed_dim            = (int) req_range_i64("embed_dim", 1, 1 << 20);
+        ple_rank             = (int) req_range_i64("ple_rank", 1, 65536);
+        total_rows           = req_range_i64("total_rows", 1, std::numeric_limits<int32_t>::max());
+        engram_pad_id        = (int32_t) req_range_i64("engram_pad_id", 0, vocab_size - 1);
         mask_dead_tokens     = hdr.at("mask_dead_tokens").as_bool();
         norm_eps             = static_cast<float>(hdr.at("norm_eps").as_double());
+        if (!std::isfinite(norm_eps) || norm_eps <= 0.0f) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: invalid non-finite or non-positive norm_eps");
+        }
         table_is_q8_0        = (hdr.at("table_dtype").as_str() == "q8_0");
         const std::string dense_dt_str = hdr.at("dense_dtype").as_str();
         if (dense_dt_str == "f32") {
@@ -1939,7 +2001,8 @@ private:
         }
         payload_sha256       = hdr.at("payload_sha256").as_str();
 
-        if (n_heads != (ngram_size - 1) * heads_per_ngram || embed_dim != n_heads * head_dim) {
+        if ((int64_t) n_heads != (int64_t) (ngram_size - 1) * (int64_t) heads_per_ngram ||
+            (int64_t) embed_dim != (int64_t) n_heads * (int64_t) head_dim) {
             throw std::runtime_error("KYANITE_ENGRAM_PATH: inconsistent head/embed dims");
         }
         if (table_is_q8_0 && (head_dim % KENG_Q8_0_BLOCK_SIZE != 0)) {
@@ -1949,72 +2012,100 @@ private:
             ((embed_dim % KENG_Q8_0_BLOCK_SIZE != 0) || (ple_rank % KENG_Q8_0_BLOCK_SIZE != 0))) {
             throw std::runtime_error("KYANITE_ENGRAM_PATH: Q8_0 dense requires embed_dim and ple_rank divisible by 32");
         }
-        if (engram_pad_id < 0 || engram_pad_id >= vocab_size) {
-            throw std::runtime_error("KYANITE_ENGRAM_PATH: engram_pad_id out of range");
-        }
 
-        if (verify_sha256) {
-            const auto digest = sha256_bytes(mmap_.data() + pre.payload_off, static_cast<size_t>(pre.payload_len));
-            if (std::memcmp(digest.data(), pre.payload_sha256_16, 16) != 0 ||
-                sha256_hex(digest) != payload_sha256) {
-                throw std::runtime_error("KYANITE_ENGRAM_PATH: SHA-256 integrity check failed for " + file_path);
-            }
+        if (verify_sha256 && sha256_hex(verified_digest) != payload_sha256) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: SHA-256 header mismatch for " + file_path);
         }
 
         const auto & secs = hdr.at("sections");
         canonical_map = reinterpret_cast<const int32_t *>(
-            section_ptr(secs.at("canonical_map"), (size_t) vocab_size * sizeof(int32_t), pre.payload_off, pre.payload_len));
+            section_ptr(secs.at("canonical_map"), checked_mul_size((size_t) vocab_size, sizeof(int32_t), "canonical_map"),
+                        pre.payload_off, pre.payload_len, alignof(int32_t)));
         if (canonical_map[engram_pad_id] < 0) {
             throw std::runtime_error("KYANITE_ENGRAM_PATH: canonical_map[engram_pad_id] must be >= 0");
         }
+        for (int vi = 0; vi < vocab_size; ++vi) {
+            if (canonical_map[vi] < -1 || canonical_map[vi] >= canonical_vocab_size) {
+                throw std::runtime_error("KYANITE_ENGRAM_PATH: canonical_map entry out of range");
+            }
+        }
         multipliers = reinterpret_cast<const uint64_t *>(
-            section_ptr(secs.at("shared_multipliers"), (size_t) ngram_size * sizeof(uint64_t), pre.payload_off, pre.payload_len));
+            section_ptr(secs.at("shared_multipliers"), checked_mul_size((size_t) ngram_size, sizeof(uint64_t), "multipliers"),
+                        pre.payload_off, pre.payload_len, alignof(uint64_t)));
         head_vocab_sizes = reinterpret_cast<const uint32_t *>(
-            section_ptr(secs.at("shared_head_vocab_sizes"), (size_t) n_heads * sizeof(uint32_t), pre.payload_off, pre.payload_len));
+            section_ptr(secs.at("shared_head_vocab_sizes"), checked_mul_size((size_t) n_heads, sizeof(uint32_t), "head_vocab_sizes"),
+                        pre.payload_off, pre.payload_len, alignof(uint32_t)));
         head_offsets = reinterpret_cast<const uint32_t *>(
-            section_ptr(secs.at("shared_head_offsets"), (size_t) n_heads * sizeof(uint32_t), pre.payload_off, pre.payload_len));
+            section_ptr(secs.at("shared_head_offsets"), checked_mul_size((size_t) n_heads, sizeof(uint32_t), "head_offsets"),
+                        pre.payload_off, pre.payload_len, alignof(uint32_t)));
 
         for (int h = 0; h < n_heads; ++h) {
-            if ((int64_t) head_offsets[h] + (int64_t) head_vocab_sizes[h] > total_rows) {
+            if (head_vocab_sizes[h] == 0u) {
+                throw std::runtime_error("KYANITE_ENGRAM_PATH: head_vocab_sizes[h] must be > 0");
+            }
+            const uint64_t head_end = checked_add_u64((uint64_t) head_offsets[h], (uint64_t) head_vocab_sizes[h], "head_span");
+            if (head_end > (uint64_t) total_rows) {
                 throw std::runtime_error("KYANITE_ENGRAM_PATH: head offset + vocab_size exceeds total_rows");
             }
         }
 
         if (table_is_q8_0) {
-            const size_t n_blocks = (size_t) total_rows * (size_t) (head_dim / KENG_Q8_0_BLOCK_SIZE);
+            const size_t n_blocks = checked_mul_size((size_t) total_rows, (size_t) (head_dim / KENG_Q8_0_BLOCK_SIZE), "table_q8_blocks");
+            const size_t n_bytes  = checked_mul_size(n_blocks, sizeof(KengBlockQ8_0), "table_q8_bytes");
             table_q8 = reinterpret_cast<const KengBlockQ8_0 *>(
-                section_ptr(secs.at("shared_table"), n_blocks * sizeof(KengBlockQ8_0), pre.payload_off, pre.payload_len));
+                section_ptr(secs.at("shared_table"), n_bytes, pre.payload_off, pre.payload_len, alignof(KengBlockQ8_0)));
         } else {
-            const size_t n_elems = (size_t) total_rows * (size_t) head_dim;
+            const size_t n_elems = checked_mul_size((size_t) total_rows, (size_t) head_dim, "table_f32_elems");
+            const size_t n_bytes = checked_mul_size(n_elems, sizeof(float), "table_f32_bytes");
             table_f32 = reinterpret_cast<const float *>(
-                section_ptr(secs.at("shared_table"), n_elems * sizeof(float), pre.payload_off, pre.payload_len));
+                section_ptr(secs.at("shared_table"), n_bytes, pre.payload_off, pre.payload_len, alignof(float)));
         }
 
         const auto & layers_arr = secs.at("layers").arr;
+        if (layers_arr.size() > 4096u) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: excessive layer count");
+        }
         layers.clear();
         layer_id_to_slot.clear();
         layers.reserve(layers_arr.size());
 
         auto dense_matrix_bytes = [&](size_t rows, size_t cols) -> size_t {
             if (dense_dtype == KengDenseDtype::Q8_0) {
-                return rows * (cols / (size_t) KENG_Q8_0_BLOCK_SIZE) * sizeof(KengBlockQ8_0);
+                const size_t nb = checked_mul_size(rows, cols / (size_t) KENG_Q8_0_BLOCK_SIZE, "dense_q8_blocks");
+                return checked_mul_size(nb, sizeof(KengBlockQ8_0), "dense_q8_bytes");
             }
-            return rows * cols * (dense_dtype == KengDenseDtype::F16 ? sizeof(uint16_t) : sizeof(float));
+            const size_t ne = checked_mul_size(rows, cols, "dense_elems");
+            return checked_mul_size(ne, dense_dtype == KengDenseDtype::F16 ? sizeof(uint16_t) : sizeof(float), "dense_bytes");
         };
+        const size_t dense_align = (dense_dtype == KengDenseDtype::F32) ? alignof(float) : alignof(uint16_t);
 
         for (size_t m = 0; m < layers_arr.size(); ++m) {
             const auto & lobj = layers_arr[m];
             EngramLayerView lv{};
-            lv.layer_id      = (int32_t) lobj.at("layer_id").as_i64();
+            const int64_t lid_raw = lobj.at("layer_id").as_i64();
+            if (lid_raw < 0 || lid_raw > 4096) {
+                throw std::runtime_error("KYANITE_ENGRAM_PATH: invalid layer_id");
+            }
+            lv.layer_id = (int32_t) lid_raw;
+            if (layer_id_to_slot.find(lv.layer_id) != layer_id_to_slot.end()) {
+                throw std::runtime_error("KYANITE_ENGRAM_PATH: duplicate layer_id " + std::to_string(lv.layer_id));
+            }
             lv.dense_dtype   = dense_dtype;
             lv.down_proj_ptr = section_ptr(
-                lobj.at("down_proj"), dense_matrix_bytes((size_t) ple_rank, (size_t) embed_dim), pre.payload_off, pre.payload_len);
+                lobj.at("down_proj"), dense_matrix_bytes((size_t) ple_rank, (size_t) embed_dim),
+                pre.payload_off, pre.payload_len, dense_align);
+            const size_t up_rows = checked_mul_size((size_t) max_passes + 1u, (size_t) hidden_size, "up_kv_rows");
             lv.up_kv_ptr = section_ptr(
-                lobj.at("up_kv"), dense_matrix_bytes((size_t) (max_passes + 1) * (size_t) hidden_size, (size_t) ple_rank), pre.payload_off, pre.payload_len);
+                lobj.at("up_kv"), dense_matrix_bytes(up_rows, (size_t) ple_rank),
+                pre.payload_off, pre.payload_len, dense_align);
+            const size_t egate_bytes = checked_mul_size(
+                checked_mul_size((size_t) max_passes, (size_t) hidden_size, "egate_elems"),
+                sizeof(float), "egate_bytes");
             lv.egate = reinterpret_cast<const float *>(
-                section_ptr(lobj.at("egate"), (size_t) max_passes * (size_t) hidden_size * sizeof(float), pre.payload_off, pre.payload_len));
+                section_ptr(lobj.at("egate"), egate_bytes, pre.payload_off, pre.payload_len, alignof(float)));
+            const size_t alpha_bytes = checked_mul_size((size_t) max_passes, sizeof(float), "alpha_bytes");
             lv.alpha_engram = reinterpret_cast<const float *>(
-                section_ptr(lobj.at("alpha_engram"), (size_t) max_passes * sizeof(float), pre.payload_off, pre.payload_len));
+                section_ptr(lobj.at("alpha_engram"), alpha_bytes, pre.payload_off, pre.payload_len, alignof(float)));
             lv.tanh_alpha.resize((size_t) max_passes);
             for (int p = 0; p < max_passes; ++p) {
                 if (!std::isfinite(lv.alpha_engram[p])) {

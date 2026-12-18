@@ -1244,6 +1244,7 @@ private:
 
         kloop_tier_views.clear();
         kloop_tier_ctxs.clear();
+        kloop_tier_slot_releases.clear();
         kloop_probe_ctx.reset();
         kloop_threadpools.reset();
         kloop_tier_digests.clear();
@@ -1424,6 +1425,7 @@ private:
 
         kloop_tier_views.clear();
         kloop_tier_ctxs.clear();
+        kloop_tier_slot_releases.clear();
         kloop_probe_ctx.reset();
         kloop_threadpools.reset();
         kloop_tier_digests.clear();

@@ -417,14 +417,19 @@ int main() {
             return op->op != GGML_OP_FLASH_ATTN_EXT;
         };
 
-        const std::string tmp_path = (std::filesystem::temp_directory_path() / "sandrune-test-fa-auto-llama.gguf").string();
+        const auto unique_tag = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(reinterpret_cast<uintptr_t>(mctx_wrap));
+        const std::string tmp_path = (std::filesystem::temp_directory_path() / ("sandrune-test-fa-auto-llama-" + unique_tag + ".gguf")).string();
+        struct tmp_unlink_guard {
+            std::string p;
+            ~tmp_unlink_guard() { std::remove(p.c_str()); }
+        } unlink_guard{tmp_path};
         std::remove(tmp_path.c_str());
 
         gguf_context * gctx = gguf_init_empty();
         gguf_set_val_str(gctx, "general.architecture", "llama");
         gguf_set_val_u32(gctx, "llama.context_length", 32);
-        gguf_set_val_u32(gctx, "llama.embedding_length", 8);
-        gguf_set_val_u32(gctx, "llama.feed_forward_length", 8);
+        gguf_set_val_u32(gctx, "llama.embedding_length", 32);
+        gguf_set_val_u32(gctx, "llama.feed_forward_length", 32);
         gguf_set_val_u32(gctx, "llama.block_count", 1);
         gguf_set_val_u32(gctx, "llama.attention.head_count", 1);
         gguf_set_val_u32(gctx, "llama.attention.head_count_kv", 1);
@@ -451,18 +456,18 @@ int main() {
             }
             gguf_add_tensor(gctx, t);
         };
-        add_t("token_embd.weight", 8, 8, 0.25f);
-        add_t("output_norm.weight", 8, 0, 1.0f);
-        add_t("output.weight", 8, 8, 0.15f);
-        add_t("blk.0.attn_norm.weight", 8, 0, 1.0f);
-        add_t("blk.0.attn_q.weight", 8, 8, 0.2f);
-        add_t("blk.0.attn_k.weight", 8, 8, 0.2f);
-        add_t("blk.0.attn_v.weight", 8, 8, 0.2f);
-        add_t("blk.0.attn_output.weight", 8, 8, 0.2f);
-        add_t("blk.0.ffn_norm.weight", 8, 0, 1.0f);
-        add_t("blk.0.ffn_gate.weight", 8, 8, 0.2f);
-        add_t("blk.0.ffn_up.weight", 8, 8, 0.2f);
-        add_t("blk.0.ffn_down.weight", 8, 8, 0.2f);
+        add_t("token_embd.weight", 32, 8, 0.25f);
+        add_t("output_norm.weight", 32, 0, 1.0f);
+        add_t("output.weight", 32, 8, 0.15f);
+        add_t("blk.0.attn_norm.weight", 32, 0, 1.0f);
+        add_t("blk.0.attn_q.weight", 32, 32, 0.2f);
+        add_t("blk.0.attn_k.weight", 32, 32, 0.2f);
+        add_t("blk.0.attn_v.weight", 32, 32, 0.2f);
+        add_t("blk.0.attn_output.weight", 32, 32, 0.2f);
+        add_t("blk.0.ffn_norm.weight", 32, 0, 1.0f);
+        add_t("blk.0.ffn_gate.weight", 32, 32, 0.2f);
+        add_t("blk.0.ffn_up.weight", 32, 32, 0.2f);
+        add_t("blk.0.ffn_down.weight", 32, 32, 0.2f);
 
         GGML_ASSERT(gguf_write_to_file(gctx, tmp_path.c_str(), false));
         gguf_free(gctx);
