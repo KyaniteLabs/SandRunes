@@ -515,6 +515,39 @@ class TestModelRecommender(unittest.TestCase):
         self.assertTrue(glimmer_16g, "Expected Muse-Glimmer-1.5-30B IQ3_XS to fit on 16 GiB")
         self.assertEqual(glimmer_16g[0]["quant"], "IQ3_XS")
 
+    def test_serve_dry_run_draft_model_and_dflash_addon_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            model = tmp / "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+            draft = tmp / "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+            model.write_bytes(b"GGUF" + b"\x00" * 64)
+            draft.write_bytes(b"GGUF" + b"\x00" * 64)
+            fake_bin = tmp / "bin"
+            fake_bin.mkdir()
+            srv_bin = fake_bin / "llama-server"
+            srv_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            srv_bin.chmod(0o755)
+            env = {**os.environ, "SANDRUNE_BIN_DIR": str(fake_bin), "SANDRUNE_MODELS_DIR": str(tmp)}
+            cli_path = Path(__file__).resolve().parent / "sandrune"
+            p = subprocess.run(
+                [sys.executable, str(cli_path), "serve", str(model),
+                 "--draft-model", str(draft), "--alias", "glimmer", "--dry-run"],
+                capture_output=True, text=True, env=env, timeout=20,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+            self.assertIn("--model-draft", p.stdout)
+            self.assertIn("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", p.stdout)
+            self.assertIn('"-ngld" "999"', p.stdout)
+            self.assertIn('"--temp" "1"', p.stdout)
+            self.assertIn('"--top-k" "64"', p.stdout)
+            # Invalid --spec-type fails closed
+            p_bad = subprocess.run(
+                [sys.executable, str(cli_path), "serve", str(model),
+                 "--draft-model", str(draft), "--spec-type", "bad;cmd", "--alias", "glimmer", "--dry-run"],
+                capture_output=True, text=True, env=env, timeout=20,
+            )
+            self.assertNotEqual(p_bad.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

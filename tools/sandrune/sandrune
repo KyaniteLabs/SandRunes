@@ -506,7 +506,7 @@ def _is_addon_model(path: Path) -> bool:
     parts_l = {p.lower() for p in path.parts}
     if path.suffix.lower() in (".kloop", ".keng"):
         return True
-    if any(tok in name_l for tok in ("mmproj", "lora", "cvector")):
+    if any(tok in name_l for tok in ("mmproj", "lora", "cvector", "dflash")):
         return True
     if parts_l & {"loras", "lora", "cvectors", "cvector"}:
         return True
@@ -2117,6 +2117,12 @@ def cmd_serve(args):
         raise SystemExit(f"ERROR: invalid --kv-type {args.kv_type!r} (valid: {', '.join(sorted(KV_TYPES_VALID))})")
     model_path = require_model_file(args.model)
     mmproj_path = require_model_file(args.mmproj) if args.mmproj else None
+    draft_path = require_model_file(args.draft_model) if getattr(args, "draft_model", None) else None
+    spec_type = getattr(args, "spec_type", None)
+    if spec_type is not None:
+        reject_control_chars(spec_type, "--spec-type")
+        if not re.match(r"^[a-z0-9_,-]+$", spec_type):
+            raise SystemExit(f"ERROR: invalid --spec-type {spec_type!r}")
     loop_path = require_model_file(args.loop, check_gguf_magic=False) if args.loop else None
     engram_path = require_model_file(args.engram, check_gguf_magic=False) if args.engram else None
     if args.moe_k is not None and not (1 <= args.moe_k <= 256):
@@ -2154,6 +2160,8 @@ def cmd_serve(args):
             file=sys.stderr,
         )
     model_gb = total_model_size_bytes(model_path)[0] / (1024.0 ** 3)
+    if draft_path:
+        model_gb += total_model_size_bytes(draft_path)[0] / (1024.0 ** 3)
     if vram_guard["free_gib"] is not None and model_gb > vram_guard["free_gib"]:
         print(
             f"WARN: model ({model_gb:.2f} GiB) > live free GPU memory ({vram_guard['free_gib']:.2f} GiB via {vram_guard['backend']}); "
@@ -2176,6 +2184,13 @@ def cmd_serve(args):
         exec_args.extend(["-dev", vk["selected_id"]])
     if mmproj_path:
         exec_args.extend(["--mmproj", str(mmproj_path)])
+    if draft_path:
+        exec_args.extend([
+            "--model-draft", str(draft_path),
+            "-ngld", "0" if dev_sel in ("CPU", "BLAS") else "999",
+        ])
+    if spec_type:
+        exec_args.extend(["--spec-type", spec_type])
     if args.moe_k is not None:
         if not arch or not re.match(r"^[a-z0-9_]+$", arch):
             raise SystemExit("ERROR: --moe-k requires a GGUF with a valid general.architecture metadata key")
@@ -3056,6 +3071,8 @@ def main():
     ps.add_argument("--ctx", type=int, default=16384)
     ps.add_argument("--kv-type", default="q8_0")
     ps.add_argument("--mmproj", default=None, help="Optional multimodal projector GGUF")
+    ps.add_argument("--draft-model", "-md", default=None, help="Optional speculative / DFlash-2 draft model GGUF")
+    ps.add_argument("--spec-type", default=None, help="Optional speculative type override (default: inferred from draft GGUF metadata)")
     ps.add_argument("--moe-k", type=int, default=None, help="Override MoE active experts per token (width scaling k=n)")
     ps.add_argument("--moe-k-schedule", default=None, help="Per-layer MiniCPM5-MoE k(l) CSV schedule (MINICPM5_LAYER_K_SCHEDULE)")
     ps.add_argument("--loop", default=None, help="Attach .kloop v2/v3 looped-depth adapter")
