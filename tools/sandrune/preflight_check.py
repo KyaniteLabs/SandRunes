@@ -237,6 +237,91 @@ def check_doc_sync(errors: list[str], pkg_ver: str | None, formal_count: int | N
     ok("No internal sprint labels or fleet refs in public docs")
 
 
+def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
+    # 1. Verify mobile/ios/App/project.yml MARKETING_VERSION matches PKGBUILD pkgver
+    ios_proj = REPO / "mobile/ios/App/project.yml"
+    if pkg_ver and ios_proj.is_file():
+        m_ios = re.search(
+            r'^\s*MARKETING_VERSION:\s*"?([0-9]+\.[0-9]+\.[0-9]+)"?',
+            ios_proj.read_text(encoding="utf-8"),
+            re.M,
+        )
+        if not m_ios or m_ios.group(1) != pkg_ver:
+            fail(
+                errors,
+                f"mobile/ios/App/project.yml MARKETING_VERSION ({m_ios.group(1) if m_ios else 'missing'}) != PKGBUILD {pkg_ver}",
+            )
+        else:
+            ok(f"iOS MARKETING_VERSION {pkg_ver} synced with PKGBUILD")
+
+    # 2. Verify PKGBUILD installs all shipped runtime Python modules & UI asset
+    pkgbuild_txt = (REPO / "tools/sandrune/omarchy/PKGBUILD").read_text(encoding="utf-8")
+    required_pkg_assets = (
+        "tools/sandrune/model_recommender.py",
+        "tools/sandrune/code_mode.py",
+        "tools/sandrune/ui_server.py",
+        "tools/sandrune/ui_assets/index.html",
+        "tools/sandrune/local_stt.py",
+        "tools/sandrune/bench_matrix.py",
+        "tools/sandrune/sandrune_evolve.py",
+    )
+    missing_pkg = [a for a in required_pkg_assets if a not in pkgbuild_txt]
+    if missing_pkg:
+        fail(errors, f"PKGBUILD missing shipped runtime asset(s): {', '.join(missing_pkg)}")
+    else:
+        ok(f"PKGBUILD packages all {len(required_pkg_assets)} required runtime assets")
+
+    # 3. Verify all GitHub Actions workflows pin external actions to 40-hex SHAs & declare permissions
+    wf_dir = REPO / ".github/workflows"
+    if wf_dir.is_dir():
+        wf_issues: list[str] = []
+        for wf in sorted(wf_dir.glob("*.yml")):
+            txt = wf.read_text(encoding="utf-8")
+            if not re.search(r"^permissions:", txt, re.M):
+                wf_issues.append(f"{wf.name}: missing top-level permissions:")
+            for m in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", txt, re.M):
+                ref = m.group(1).strip().strip("'\"")
+                if ref.startswith("./"):
+                    continue
+                if not re.search(r"@[0-9a-f]{40}$", ref):
+                    wf_issues.append(f"{wf.name}: unpinned action '{ref}'")
+        if wf_issues:
+            fail(errors, "GitHub workflow supply-chain check failed:\n  " + "\n  ".join(wf_issues))
+        else:
+            ok("GitHub Actions workflows SHA-pinned with explicit permissions")
+
+    # 4. AST-verify loopback-only guard invariants in ui_server.py
+    ui_srv = REPO / "tools/sandrune/ui_server.py"
+    if ui_srv.is_file():
+        tree = ast.parse(ui_srv.read_text(encoding="utf-8"), filename=str(ui_srv))
+        fn_calls: dict[str, set[str]] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+                attrs = {n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)}
+                fn_calls[node.name] = names | attrs
+        ui_issues: list[str] = []
+        if "_is_loopback_bind_host" not in fn_calls.get("create_ui_server", set()):
+            ui_issues.append("create_ui_server missing _is_loopback_bind_host check")
+        for handler in ("_handle_read", "_handle_code_post", "_handle_chat_stream", "_handle_stt"):
+            syms = fn_calls.get(handler, set())
+            if "_is_loopback_peer" not in syms and "client_address" not in syms:
+                ui_issues.append(f"{handler} missing loopback peer check")
+        if ui_issues:
+            fail(errors, "ui_server.py loopback invariant check failed: " + "; ".join(ui_issues))
+        else:
+            ok("ui_server.py loopback bind & peer invariants verified by AST")
+
+    # 5. Keep AGENTS.md under 25 KB so harness context loading never truncates verification gates
+    agents_md = REPO / "AGENTS.md"
+    if agents_md.is_file():
+        sz = agents_md.stat().st_size
+        if sz > 25000:
+            fail(errors, f"AGENTS.md is {sz} bytes (> 25000 limit; move historical reference to docs/sandrune/)")
+        else:
+            ok(f"AGENTS.md size OK ({sz} bytes <= 25000)")
+
+
 def check_git_diff_and_ascii(errors: list[str], base: str) -> None:
     ref_res = run(["git", "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"])
     if ref_res.returncode != 0:
@@ -285,6 +370,7 @@ def main() -> int:
     formal_count = check_formal(errors, args.skip_formal)
     check_readme_dashes(errors)
     check_doc_sync(errors, pkg_ver, formal_count)
+    check_structural_invariants(errors, pkg_ver)
     check_git_diff_and_ascii(errors, args.base)
 
     if errors:
