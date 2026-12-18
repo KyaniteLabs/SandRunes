@@ -506,7 +506,9 @@ def _is_addon_model(path: Path) -> bool:
     parts_l = {p.lower() for p in path.parts}
     if path.suffix.lower() in (".kloop", ".keng"):
         return True
-    if any(tok in name_l for tok in ("mmproj", "lora", "cvector", "dflash")):
+    if any(tok in name_l for tok in ("mmproj", "lora", "cvector")):
+        return True
+    if re.search(r"(?:^|[-_.])dflash(?:$|[-_.0-9])", name_l):
         return True
     if parts_l & {"loras", "lora", "cvectors", "cvector"}:
         return True
@@ -2123,6 +2125,8 @@ def cmd_serve(args):
         reject_control_chars(spec_type, "--spec-type")
         if not re.match(r"^[a-z0-9_,-]+$", spec_type):
             raise SystemExit(f"ERROR: invalid --spec-type {spec_type!r}")
+        if (spec_type == "dflash" or spec_type.startswith("draft")) and draft_path is None:
+            raise SystemExit(f"ERROR: --spec-type {spec_type!r} requires --draft-model <drafter.gguf>")
     loop_path = require_model_file(args.loop, check_gguf_magic=False) if args.loop else None
     engram_path = require_model_file(args.engram, check_gguf_magic=False) if args.engram else None
     if args.moe_k is not None and not (1 <= args.moe_k <= 256):

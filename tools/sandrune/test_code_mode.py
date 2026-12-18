@@ -527,6 +527,16 @@ class CommandLine(unittest.TestCase):
                     # Unknown peer_id rejected fail-closed
                     r_unk = cm.execute_code("sr.chat('ping', peer_id='peer-000000000000')", allow_chat=True)
                     self.assertFalse(r_unk["ok"])
+
+                    # serve_cmd supports draft_model + spec_type and fails closed without draft_model for dflash
+                    r_srv = cm.execute_code(
+                        "sr.serve_cmd('/m/muse.gguf', draft_model='/m/dflash-muse.gguf', spec_type='dflash')"
+                    )
+                    self.assertTrue(r_srv["ok"], r_srv)
+                    self.assertIn("--draft-model", r_srv["result"]["cmd"])
+                    self.assertIn("--spec-type", r_srv["result"]["cmd"])
+                    r_srv_bad = cm.execute_code("sr.serve_cmd('/m/muse.gguf', spec_type='dflash')")
+                    self.assertFalse(r_srv_bad["ok"])
                 finally:
                     if prev_xdg is None:
                         os.environ.pop("XDG_CONFIG_HOME", None)

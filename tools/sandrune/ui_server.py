@@ -1650,6 +1650,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(403, {"error": "loopback_only"})
             return
         peer_token: str | None = None
+        resolved_peer: dict[str, Any] | None = None
         try:
             self._require_same_origin_json_post()
             body = self._read_json_object(CODE_MAX_BODY_BYTES)
@@ -1681,11 +1682,29 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
             return
 
-        # Direct loopback or verified private/Tailnet peer connection; never follow redirects or inherit proxies.
-        transport = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
-        target_host = "127.0.0.1" if (target.hostname or "").lower() == "localhost" else target.hostname
-        conn = transport(target_host, target.port, timeout=60)
+        # Direct loopback or DNS-pinned verified private/Tailnet peer connection; never follow redirects or inherit proxies.
         req_headers = {"Content-Type": "application/json"}
+        if resolved_peer is not None:
+            mesh_mod = _load_mesh_module()
+            if mesh_mod is None:
+                self._send_json(500, {"error": "mesh_unavailable", "detail": "Mesh module unavailable"})
+                return
+            try:
+                conn, pinned = mesh_mod.open_pinned_mesh_connection(
+                    str(resolved_peer["host"]),
+                    int(resolved_peer["port"]),
+                    scheme=str(resolved_peer.get("scheme", "http")),
+                    timeout_s=60,
+                )
+            except ValueError as exc:
+                self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
+                return
+            if pinned["pinned_ip"] != pinned["host"]:
+                req_headers["Host"] = pinned["host_header"]
+        else:
+            transport = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+            target_host = "127.0.0.1" if (target.hostname or "").lower() == "localhost" else target.hostname
+            conn = transport(target_host, target.port, timeout=60)
         if peer_token:
             req_headers["Authorization"] = f"Bearer {peer_token}"
         streaming = False

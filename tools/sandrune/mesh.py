@@ -28,6 +28,7 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import threading
@@ -223,7 +224,7 @@ def make_peer_id(canon_host: str, port: int) -> str:
 
 
 def is_valid_peer_id(peer_id: Any) -> bool:
-    return isinstance(peer_id, str) and bool(_PEER_ID_RE.match(peer_id.strip()))
+    return isinstance(peer_id, str) and bool(_PEER_ID_RE.fullmatch(peer_id))
 
 
 def generate_share_token() -> str:
@@ -947,6 +948,103 @@ class MeshAdvertiser:
 # ---------------------------------------------------------------------------
 
 
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that connects TCP to a pre-validated IP while keeping SNI for TLS."""
+
+    def __init__(
+        self,
+        pinned_ip: str,
+        port: int,
+        *,
+        server_hostname: str,
+        timeout: float = MESH_PROBE_TIMEOUT_S,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        super().__init__(pinned_ip, port, timeout=timeout, context=context)
+        self._pinned_ip = pinned_ip
+        self._sni_host = server_hostname
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._sni_host)
+        except Exception:
+            raw_sock.close()
+            raise
+
+
+def resolve_and_pin_mesh_host(host: str, port: int, *, scheme: str = "http") -> dict[str, Any]:
+    """
+    Validate a mesh endpoint and, when the host is a .local/.ts.net hostname,
+    resolve DNS once, validate EVERY returned IP through classify_mesh_host()
+    (blocking rogue mDNS / split-DNS / metadata rebinding), and return the
+    pinned numeric IP plus canonical Host header value.
+    """
+    ep = validate_mesh_endpoint(host, port, scheme=scheme)
+    canon = ep["host"]
+    if canon == "localhost":
+        pinned_ip = "127.0.0.1"
+    else:
+        try:
+            ipaddress.ip_address(canon)
+            pinned_ip = canon
+        except ValueError:
+            try:
+                infos = socket.getaddrinfo(canon, ep["port"], type=socket.SOCK_STREAM)
+            except OSError as exc:
+                raise ValueError(f"failed to resolve mesh host {canon!r}: {exc}") from exc
+            validated_ips: list[str] = []
+            for info in infos:
+                sockaddr = info[4]
+                if not sockaddr or not isinstance(sockaddr[0], str):
+                    continue
+                raw_ip = sockaddr[0].split("%", 1)[0]
+                resolved_ip, _ = classify_mesh_host(raw_ip)
+                try:
+                    ipaddress.ip_address(resolved_ip)
+                except ValueError as exc:
+                    raise ValueError(f"mesh host {canon!r} resolved to non-IP {resolved_ip!r}") from exc
+                if resolved_ip not in validated_ips:
+                    validated_ips.append(resolved_ip)
+            if not validated_ips:
+                raise ValueError(f"mesh host {canon!r} resolved to no usable addresses")
+            ipv4s = [addr for addr in validated_ips if ":" not in addr]
+            pinned_ip = ipv4s[0] if ipv4s else validated_ips[0]
+
+    default_port = 443 if ep["scheme"] == "https" else 80
+    host_part = f"[{canon}]" if ":" in canon else canon
+    host_header = host_part if ep["port"] == default_port else f"{host_part}:{ep['port']}"
+    return {
+        **ep,
+        "pinned_ip": pinned_ip,
+        "host_header": host_header,
+    }
+
+
+def open_pinned_mesh_connection(
+    host: str,
+    port: int,
+    *,
+    scheme: str = "http",
+    timeout_s: float = MESH_PROBE_TIMEOUT_S,
+) -> tuple[http.client.HTTPConnection, dict[str, Any]]:
+    """Open a direct HTTP(S) connection pinned to a pre-validated numeric IP (zero DNS rebinding)."""
+    pinned = resolve_and_pin_mesh_host(host, port, scheme=scheme)
+    if pinned["scheme"] == "https":
+        if pinned["pinned_ip"] != pinned["host"] and pinned["host"] != "localhost":
+            conn: http.client.HTTPConnection = _PinnedHTTPSConnection(
+                pinned["pinned_ip"],
+                int(pinned["port"]),
+                server_hostname=pinned["host"],
+                timeout=timeout_s,
+            )
+        else:
+            conn = http.client.HTTPSConnection(pinned["pinned_ip"], int(pinned["port"]), timeout=timeout_s)
+    else:
+        conn = http.client.HTTPConnection(pinned["pinned_ip"], int(pinned["port"]), timeout=timeout_s)
+    return conn, pinned
+
+
 def _http_get_json(
     host: str,
     port: int,
@@ -956,10 +1054,10 @@ def _http_get_json(
     token: str | None = None,
     timeout_s: float = MESH_PROBE_TIMEOUT_S,
 ) -> tuple[int, dict[str, Any] | None]:
-    transport = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-    target_host = "127.0.0.1" if host == "localhost" else host
-    conn = transport(target_host, port, timeout=timeout_s)
+    conn, pinned = open_pinned_mesh_connection(host, port, scheme=scheme, timeout_s=timeout_s)
     headers = {"Accept": "application/json"}
+    if pinned["pinned_ip"] != pinned["host"]:
+        headers["Host"] = pinned["host_header"]
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
@@ -1156,16 +1254,21 @@ def resolve_peer_for_chat(
     saved_path: Path | None = None,
 ) -> dict[str, Any]:
     """
-    Resolve a `peer_id` against the verified discovered peer list and re-validate
-    its endpoint (defense-in-depth SSRF guard). Attaches any saved bearer token
-    strictly in-memory for the outbound upstream request.
+    Resolve a `peer_id` against the verified discovered peer list, enforce live
+    online status, and resolve/pin its IP (defense-in-depth SSRF + DNS-rebinding
+    guard). Attaches any saved bearer token strictly in-memory for the outbound
+    upstream request.
     """
     if not is_valid_peer_id(peer_id):
         raise ValueError("invalid peer_id format")
     match = next((p for p in peers if p.get("id") == peer_id), None)
     if match is None:
         raise ValueError(f"unknown or offline mesh peer: {peer_id}")
-    ep = validate_mesh_endpoint(
+    status = str(match.get("status") or "").lower()
+    is_online = match.get("online") is True or (match.get("online") is None and status == "online")
+    if not is_online or (status and status != "online"):
+        raise ValueError(f"unknown or offline mesh peer: {peer_id}")
+    ep = resolve_and_pin_mesh_host(
         str(match["host"]),
         int(match["port"]),
         scheme=str(match.get("scheme", "http")),

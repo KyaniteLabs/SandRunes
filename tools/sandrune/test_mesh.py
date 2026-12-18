@@ -125,6 +125,63 @@ class TestSandruneMesh(unittest.TestCase):
         with self.assertRaises(ValueError):
             mesh.parse_mesh_target("http://100.64.10.20:8081/v1?x=1")
 
+    def test_dns_pinning_ssrf_rebinding_offline_peer_and_strict_peer_id(self) -> None:
+        # Strict peer_id validation rejects trailing newline or whitespace
+        self.assertTrue(mesh.is_valid_peer_id("peer-0123456789ab"))
+        self.assertFalse(mesh.is_valid_peer_id("peer-0123456789ab\n"))
+        self.assertFalse(mesh.is_valid_peer_id(" peer-0123456789ab"))
+        self.assertFalse(mesh.is_valid_peer_id("peer-0123456789ab "))
+
+        # Rogue .local / .ts.net DNS resolving to metadata, link-local, or public IP MUST fail closed
+        for bad_ip in ("169.254.169.254", "8.8.8.8", "fe80::1", "::ffff:169.254.169.254"):
+            fake_infos = [(2, 1, 6, "", (bad_ip, 8080))]
+            with mock.patch.object(mesh.socket, "getaddrinfo", return_value=fake_infos):
+                with self.assertRaises(ValueError, msg=f"expected DNS rejection for {bad_ip}"):
+                    mesh.resolve_and_pin_mesh_host("rogue.local", 8080)
+                with self.assertRaises(ValueError, msg=f"expected DNS rejection for {bad_ip}"):
+                    mesh.resolve_and_pin_mesh_host("rogue.tail1234.ts.net", 8080)
+
+        # Split-DNS returning one private IP + one metadata IP MUST also fail closed
+        mixed_infos = [
+            (2, 1, 6, "", ("192.168.1.50", 8080)),
+            (2, 1, 6, "", ("169.254.169.254", 8080)),
+        ]
+        with mock.patch.object(mesh.socket, "getaddrinfo", return_value=mixed_infos):
+            with self.assertRaises(ValueError):
+                mesh.resolve_and_pin_mesh_host("split.local", 8080)
+
+        # Valid .local resolving to RFC1918 pins directly to the numeric IP and preserves Host header
+        ok_infos = [(2, 1, 6, "", ("192.168.1.77", 8081))]
+        with mock.patch.object(mesh.socket, "getaddrinfo", return_value=ok_infos):
+            pinned = mesh.resolve_and_pin_mesh_host("studio.local", 8081)
+            self.assertEqual(pinned["pinned_ip"], "192.168.1.77")
+            self.assertEqual(pinned["host_header"], "studio.local:8081")
+            conn, _ = mesh.open_pinned_mesh_connection("studio.local", 8081, scheme="https")
+            self.assertIsInstance(conn, mesh._PinnedHTTPSConnection)
+            self.assertEqual(conn.host, "192.168.1.77")
+            self.assertEqual(conn._sni_host, "studio.local")
+            conn.close()
+
+        # resolve_peer_for_chat MUST reject offline and auth_required peers
+        pid = mesh.make_peer_id("192.168.1.77", 8081)
+        offline_peer = {
+            "id": pid,
+            "host": "192.168.1.77",
+            "port": 8081,
+            "scheme": "http",
+            "status": "offline",
+            "online": False,
+            "source": "saved",
+        }
+        with self.assertRaises(ValueError):
+            mesh.resolve_peer_for_chat(pid, [offline_peer])
+        auth_peer = {**offline_peer, "status": "auth_required", "online": False}
+        with self.assertRaises(ValueError):
+            mesh.resolve_peer_for_chat(pid, [auth_peer])
+        online_peer = {**offline_peer, "status": "online", "online": True}
+        resolved = mesh.resolve_peer_for_chat(pid, [online_peer])
+        self.assertEqual(resolved["pinned_ip"], "192.168.1.77")
+
     def test_mdns_wire_roundtrip(self) -> None:
         query = mesh.build_mdns_ptr_query()
         self.assertGreater(len(query), 12)

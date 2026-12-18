@@ -34,6 +34,7 @@ jobs:
           python3 -m unittest -v \
             tools/sandrune/test_sandrune_ui_and_tui.py \
             tools/sandrune/test_ui_code_mode.py \
+            tools/sandrune/test_mesh.py \
             tools/sandrune/test_local_stt.py \
             tools/sandrune/test_code_mode.py \
             tools/sandrune/test_model_recommender.py \

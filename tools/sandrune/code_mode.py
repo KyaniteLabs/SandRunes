@@ -32,7 +32,7 @@ sr.fleet() -> dict  # machines
 sr.peers(include_mdns=True, include_tailnet=True, include_local=True, timeout_s=1.2) -> dict  # discovered LAN/Tailnet mesh peers
 sr.evolve() -> dict  # local telemetry if available
 sr.doctor() -> dict  # health checks and warnings
-sr.serve_cmd(model, ctx=8192, kv_type="auto", host="127.0.0.1", port=8080, cpu_only=False) -> dict
+sr.serve_cmd(model, ctx=8192, kv_type="auto", host="127.0.0.1", port=8080, cpu_only=False, draft_model=None, spec_type=None) -> dict
     # cmd (argv), command (shell text). Preview only. Use a .gguf path.
 sr.help() -> str
 sr.chat(prompt, model=None, max_tokens=256, temperature=0.2, peer_id=None) -> str  # opt-in, localhost or verified mesh peer_id
@@ -121,20 +121,23 @@ def _complete(url, messages, model, max_tokens, temperature, timeout, *,
         parsed = urllib.parse.urlsplit(url if isinstance(url, str) else "")
         if not parsed.hostname or parsed.port is None:
             raise ValueError("invalid mesh peer endpoint")
-        ep = mesh_mod.validate_mesh_endpoint(parsed.hostname, int(parsed.port), scheme=parsed.scheme or "http")
-        secure = ep["scheme"] == "https"
-        host = "127.0.0.1" if ep["host"].lower() == "localhost" else ep["host"]
-        port = int(ep["port"])
+        conn, pinned = mesh_mod.open_pinned_mesh_connection(
+            parsed.hostname, int(parsed.port), scheme=parsed.scheme or "http", timeout_s=timeout
+        )
+        host_header = pinned["host_header"] if pinned["pinned_ip"] != pinned["host"] else None
     else:
         secure, host, port = _endpoint(url)
+        connection = http.client.HTTPSConnection if secure else http.client.HTTPConnection
+        conn = connection(host, port, timeout=timeout)
+        host_header = None
     payload = dict(messages=messages, max_tokens=max_tokens, temperature=temperature, stream=False)
     if model is not None:
         payload["model"] = _label("model", model, 256)
     headers = {"Content-Type": "application/json"}
+    if host_header:
+        headers["Host"] = host_header
     if bearer_token:
         headers["Authorization"] = f"Bearer {_label('bearer_token', bearer_token, 4096)}"
-    connection = http.client.HTTPSConnection if secure else http.client.HTTPConnection
-    conn = connection(host, port, timeout=timeout)
     try:
         conn.request("POST", "/v1/chat/completions", _json(payload), headers)
         with conn.getresponse() as response:
@@ -303,9 +306,19 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         data.pop("scanned_dirs", None)
         return _clean(data)
 
-    def serve_cmd(model, ctx=8192, kv_type="auto", host="127.0.0.1", port=8080, cpu_only=False):
+    def serve_cmd(model, ctx=8192, kv_type="auto", host="127.0.0.1", port=8080, cpu_only=False,
+                  draft_model=None, spec_type=None):
         if _label("model", model).startswith("-") or not model.lower().endswith(".gguf"):
             raise ValueError("expected a GGUF model path")
+        if draft_model is not None:
+            if _label("draft_model", draft_model).startswith("-") or not draft_model.lower().endswith(".gguf"):
+                raise ValueError("expected a GGUF draft_model path")
+        if spec_type is not None:
+            clean_spec = _label("spec_type", spec_type, 64)
+            if not re.fullmatch(r"[a-z0-9_,-]+", clean_spec):
+                raise ValueError("invalid spec_type")
+            if (clean_spec == "dflash" or clean_spec.startswith("draft")) and draft_model is None:
+                raise ValueError(f"spec_type {clean_spec!r} requires draft_model")
         _integer("ctx", ctx, 1, rec.MAX_CTX_TOKENS)
         _integer("port", port, 1, 65535)
         if type(cpu_only) is not bool or _label("kv_type", kv_type) not in cli.KV_TYPES_VALID | {"auto"}:
@@ -316,6 +329,10 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             raise ValueError(str(exc)) from exc
         cmd = ["sandrune", "serve", model, "--alias", "local", "--ctx", str(ctx), "--host", host,
                "--port", str(port), "--dry-run"]
+        if draft_model is not None:
+            cmd.extend(["--draft-model", draft_model])
+        if spec_type is not None:
+            cmd.extend(["--spec-type", spec_type])
         if kv_type != "auto":
             cmd.extend(["--kv-type", kv_type])
         if cpu_only:
