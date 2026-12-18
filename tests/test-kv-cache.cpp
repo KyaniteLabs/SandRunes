@@ -1,5 +1,11 @@
+#include "ggml-backend-impl.h"
+#include "gguf.h"
+#include "llama-context.h"
 #include "llama-kv-cache.h"
 #include "llama-model.h"
+
+#include <cstdio>
+#include <filesystem>
 
 #include <algorithm>
 #include <cfloat>
@@ -341,6 +347,195 @@ int main() {
                 GGML_ASSERT(v == 0.0f);
             }
         }
+    }
+
+    // PR #134 (#26460): direct end-to-end regression test exercising fa_auto_disabled == true KV recreation.
+    // Wraps the CPU device as a mock GPU device whose supports_op() returns false for FLASH_ATTN_EXT:
+    // resolve_fused_ops() detects the device mismatch, disables FA, and sched_reserve() recreates the
+    // empty F16 KV cache with transposed V (matching -fa off numerically) while skipping recreation for quantized V.
+    {
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        GGML_ASSERT(cpu_dev != nullptr);
+
+        struct mock_nofa_ctx {
+            ggml_backend_dev_t base;
+            ggml_backend_buffer_type mock_buft;
+            ggml_backend_device mock_dev;
+        };
+        auto * mctx_wrap = new mock_nofa_ctx{};
+        mctx_wrap->base = cpu_dev;
+
+        ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(cpu_dev);
+        mctx_wrap->mock_buft = *cpu_buft;
+        mctx_wrap->mock_buft.device = &mctx_wrap->mock_dev;
+        mctx_wrap->mock_buft.iface.get_name = [](ggml_backend_buffer_type_t) -> const char * { return "MockNoFA_Buf"; };
+
+        mctx_wrap->mock_dev.reg = cpu_dev->reg;
+        mctx_wrap->mock_dev.context = mctx_wrap;
+        mctx_wrap->mock_dev.iface = cpu_dev->iface;
+        mctx_wrap->mock_dev.iface.get_name = [](ggml_backend_dev_t) -> const char * { return "MockNoFA"; };
+        mctx_wrap->mock_dev.iface.get_description = [](ggml_backend_dev_t) -> const char * { return "Mock No-FA GPU"; };
+        mctx_wrap->mock_dev.iface.get_memory = [](ggml_backend_dev_t, size_t * free_b, size_t * total_b) {
+            *free_b = 1ULL << 30;
+            *total_b = 1ULL << 30;
+        };
+        mctx_wrap->mock_dev.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
+        mctx_wrap->mock_dev.iface.get_props = [](ggml_backend_dev_t dev, struct ggml_backend_dev_props * props) {
+            std::memset(props, 0, sizeof(*props));
+            props->name = "MockNoFA";
+            props->description = "Mock No-FA GPU";
+            props->memory_free = 1ULL << 30;
+            props->memory_total = 1ULL << 30;
+            props->type = GGML_BACKEND_DEVICE_TYPE_GPU;
+            (void) dev;
+        };
+        mctx_wrap->mock_dev.iface.get_buffer_type = [](ggml_backend_dev_t dev) -> ggml_backend_buffer_type_t {
+            return &static_cast<mock_nofa_ctx *>(dev->context)->mock_buft;
+        };
+        mctx_wrap->mock_dev.iface.get_host_buffer_type = nullptr;
+        mctx_wrap->mock_dev.iface.buffer_from_host_ptr = nullptr;
+        mctx_wrap->mock_dev.iface.init_backend = [](ggml_backend_dev_t dev, const char * params) -> ggml_backend_t {
+            auto * w = static_cast<mock_nofa_ctx *>(dev->context);
+            ggml_backend_t bk = w->base->iface.init_backend(w->base, params);
+            if (bk) {
+                bk->device = dev;
+            }
+            return bk;
+        };
+        mctx_wrap->mock_dev.iface.supports_op = [](ggml_backend_dev_t dev, const struct ggml_tensor * op) -> bool {
+            if (op->op == GGML_OP_FLASH_ATTN_EXT) {
+                return false;
+            }
+            auto * w = static_cast<mock_nofa_ctx *>(dev->context);
+            return w->base->iface.supports_op(w->base, op);
+        };
+        mctx_wrap->mock_dev.iface.supports_buft = [](ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) -> bool {
+            auto * w = static_cast<mock_nofa_ctx *>(dev->context);
+            return buft == &w->mock_buft || w->base->iface.supports_buft(w->base, buft);
+        };
+        mctx_wrap->mock_dev.iface.offload_op = [](ggml_backend_dev_t, const struct ggml_tensor * op) -> bool {
+            return op->op != GGML_OP_FLASH_ATTN_EXT;
+        };
+
+        const std::string tmp_path = (std::filesystem::temp_directory_path() / "sandrune-test-fa-auto-llama.gguf").string();
+        std::remove(tmp_path.c_str());
+
+        gguf_context * gctx = gguf_init_empty();
+        gguf_set_val_str(gctx, "general.architecture", "llama");
+        gguf_set_val_u32(gctx, "llama.context_length", 32);
+        gguf_set_val_u32(gctx, "llama.embedding_length", 8);
+        gguf_set_val_u32(gctx, "llama.feed_forward_length", 8);
+        gguf_set_val_u32(gctx, "llama.block_count", 1);
+        gguf_set_val_u32(gctx, "llama.attention.head_count", 1);
+        gguf_set_val_u32(gctx, "llama.attention.head_count_kv", 1);
+        gguf_set_val_f32(gctx, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+        gguf_set_val_str(gctx, "tokenizer.ggml.model", "llama");
+        const char * toks[8] = { "<unk>", "<s>", "</s>", "a", "b", "c", "d", "e" };
+        gguf_set_arr_str(gctx, "tokenizer.ggml.tokens", toks, 8);
+        const float scores[8] = { 0, 0, 0, -1, -2, -3, -4, -5 };
+        gguf_set_arr_data(gctx, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores, 8);
+        const int32_t ttypes[8] = { 2, 3, 3, 1, 1, 1, 1, 1 };
+        gguf_set_arr_data(gctx, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, ttypes, 8);
+        gguf_set_val_u32(gctx, "tokenizer.ggml.bos_token_id", 1);
+        gguf_set_val_u32(gctx, "tokenizer.ggml.eos_token_id", 2);
+
+        ggml_context_ptr wctx(ggml_init({ 4 * 1024 * 1024, nullptr, false }));
+        auto add_t = [&](const char * name, int64_t n0, int64_t n1, float seed) {
+            ggml_tensor * t = n1 > 0
+                ? ggml_new_tensor_2d(wctx.get(), GGML_TYPE_F32, n0, n1)
+                : ggml_new_tensor_1d(wctx.get(), GGML_TYPE_F32, n0);
+            ggml_set_name(t, name);
+            float * d = static_cast<float *>(t->data);
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+                d[i] = seed + 0.03f * float((i % 7) - 3);
+            }
+            gguf_add_tensor(gctx, t);
+        };
+        add_t("token_embd.weight", 8, 8, 0.25f);
+        add_t("output_norm.weight", 8, 0, 1.0f);
+        add_t("output.weight", 8, 8, 0.15f);
+        add_t("blk.0.attn_norm.weight", 8, 0, 1.0f);
+        add_t("blk.0.attn_q.weight", 8, 8, 0.2f);
+        add_t("blk.0.attn_k.weight", 8, 8, 0.2f);
+        add_t("blk.0.attn_v.weight", 8, 8, 0.2f);
+        add_t("blk.0.attn_output.weight", 8, 8, 0.2f);
+        add_t("blk.0.ffn_norm.weight", 8, 0, 1.0f);
+        add_t("blk.0.ffn_gate.weight", 8, 8, 0.2f);
+        add_t("blk.0.ffn_up.weight", 8, 8, 0.2f);
+        add_t("blk.0.ffn_down.weight", 8, 8, 0.2f);
+
+        GGML_ASSERT(gguf_write_to_file(gctx, tmp_path.c_str(), false));
+        gguf_free(gctx);
+
+        std::string logs;
+        llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+            if (level == GGML_LOG_LEVEL_INFO || level == GGML_LOG_LEVEL_WARN || level == GGML_LOG_LEVEL_ERROR) {
+                *static_cast<std::string *>(user_data) += text;
+            }
+        }, &logs);
+
+        ggml_backend_dev_t devs[2] = { &mctx_wrap->mock_dev, nullptr };
+        auto mparams = llama_model_default_params();
+        mparams.devices = devs;
+        mparams.n_gpu_layers = 99;
+        llama_model * m = llama_model_load_from_file(tmp_path.c_str(), mparams);
+        GGML_ASSERT(m != nullptr);
+
+        auto run_eval = [&](llama_flash_attn_type fa_type, std::vector<float> & out_logits) {
+            logs.clear();
+            auto cp = llama_context_default_params();
+            cp.n_ctx = 32;
+            cp.n_batch = 8;
+            cp.n_ubatch = 8;
+            cp.flash_attn_type = fa_type;
+            cp.type_k = GGML_TYPE_F16;
+            cp.type_v = GGML_TYPE_F16;
+            llama_context * c = llama_init_from_model(m, cp);
+            GGML_ASSERT(c != nullptr);
+            GGML_ASSERT(!c->get_cparams().flash_attn);
+            GGML_ASSERT(!c->get_cparams().auto_fa);
+            llama_batch_ext * batch = llama_batch_ext_init(c);
+            llama_batch_ext_add_token(batch, 0, 1);
+            const int32_t idx = llama_batch_ext_add_token(batch, 0, 3);
+            GGML_ASSERT(llama_batch_ext_set_output_logits(batch, idx, true));
+            GGML_ASSERT(llama_process(c, LLAMA_PROCESS_TYPE_DECODE, batch) == 0);
+            const float * lg = llama_get_logits_ith(c, idx);
+            GGML_ASSERT(lg != nullptr);
+            out_logits.assign(lg, lg + 8);
+            llama_batch_ext_free(batch);
+            llama_free(c);
+        };
+
+        std::vector<float> logits_auto, logits_off;
+        run_eval(LLAMA_FLASH_ATTN_TYPE_AUTO, logits_auto);
+        GGML_ASSERT(logs.find("flash attention disabled, recreating the memory with transposed V") != std::string::npos);
+
+        run_eval(LLAMA_FLASH_ATTN_TYPE_DISABLED, logits_off);
+        GGML_ASSERT(logs.find("recreating the memory with transposed V") == std::string::npos);
+        for (size_t i = 0; i < 8; ++i) {
+            GGML_ASSERT(std::isfinite(logits_auto[i]));
+            GGML_ASSERT(std::fabs(logits_auto[i] - logits_off[i]) < 1e-5f);
+        }
+
+        // Quantized V with -fa auto must NOT recreate memory with transposed V
+        logs.clear();
+        auto cp_qv = llama_context_default_params();
+        cp_qv.n_ctx = 32;
+        cp_qv.n_batch = 8;
+        cp_qv.n_ubatch = 8;
+        cp_qv.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        cp_qv.type_k = GGML_TYPE_F16;
+        cp_qv.type_v = GGML_TYPE_Q8_0;
+        llama_context * c_qv = llama_init_from_model(m, cp_qv);
+        GGML_ASSERT(logs.find("recreating the memory with transposed V") == std::string::npos);
+        if (c_qv) {
+            llama_free(c_qv);
+        }
+
+        llama_model_free(m);
+        llama_log_set(nullptr, nullptr);
+        std::remove(tmp_path.c_str());
+        delete mctx_wrap;
     }
 
     llama_backend_free();

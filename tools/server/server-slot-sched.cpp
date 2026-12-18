@@ -369,8 +369,9 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     bool update_cache = false;
 
     // a new request would take the cells that a paused request needs to resume, so it waits
+    // in .kloop v3 auto mode each tier owns a separate KV cache, so only check the task's tier
     for (const auto & slot : slots) {
-        if (slot.is_paused) {
+        if (slot.is_paused && (task.kloop_plan_index < 0 || slot.kloop_plan_index == task.kloop_plan_index)) {
             return {};
         }
     }
@@ -543,12 +544,24 @@ static bool can_release_cells(const server_slot_info & slot) {
 int server_slot_sched::select_preempt_victim(const std::vector<server_slot_info> & slots, int id_failed, const std::vector<int32_t> & n_undecoded) const {
     GGML_ASSERT(slots.size() == n_undecoded.size());
 
+    int32_t target_kloop_plan = -1;
+    for (const auto & slot : slots) {
+        if (slot.id == id_failed) {
+            target_kloop_plan = slot.kloop_plan_index;
+            break;
+        }
+    }
+
     const server_slot_info * victim = nullptr;
     int32_t n_cached_victim = 0;
     int n_candidates = 0;
 
     for (size_t i = 0; i < slots.size(); i++) {
         const auto & slot = slots[i];
+
+        if (target_kloop_plan >= 0 && slot.kloop_plan_index != target_kloop_plan) {
+            continue;
+        }
 
         if (!can_preempt(slot)) {
             continue;
@@ -579,6 +592,9 @@ int server_slot_sched::select_preempt_victim(const std::vector<server_slot_info>
     // the request that cannot get a cell is the only one that can be paused, it waits for the others that cannot be paused, unless they do not exist: then it does not fit on its own
     if (n_candidates == 1 && victim->id == id_failed) {
         const bool has_others = std::any_of(slots.begin(), slots.end(), [&](const server_slot_info & slot) {
+            if (target_kloop_plan >= 0 && slot.kloop_plan_index != target_kloop_plan) {
+                return false;
+            }
             return slot.id != victim->id && can_release_cells(slot);
         });
 
@@ -612,6 +628,9 @@ bool server_slot_sched::can_resume(const std::vector<server_slot_info> & slots, 
     int64_t n_others = 0;
 
     for (const auto & other : slots) {
+        if (slot->kloop_plan_index >= 0 && other.kloop_plan_index != slot->kloop_plan_index) {
+            continue;
+        }
         if (other.id != slot->id && can_release_cells(other)) {
             n_others += (other.is_paused ? other.n_preempt_tokens : other.prompt->n_tokens()) + 1;
         }

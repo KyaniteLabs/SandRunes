@@ -1174,6 +1174,7 @@ private:
     std::vector<llama_context_ptr>       kloop_tier_ctxs;
     std::vector<common_batch>            kloop_tier_views;
     std::vector<std::array<uint8_t, 32>> kloop_tier_digests;
+    std::vector<uint64_t>                kloop_tier_slot_releases;
     size_t                               kloop_tier_cursor = 0;
     uint64_t                             kloop_n_probes    = 0;
 
@@ -1706,6 +1707,7 @@ private:
                 }
 
                 kloop_v3_auto_active   = true;
+                kloop_tier_slot_releases.assign(kloop_tier_ctxs.size(), 0);
                 params_base.kv_unified = true;
                 ctx_tgt                = kloop_tier_ctxs[0].get();
                 SRV_INF("minicpm5 .kloop v3 auto pool admitted: Q=%u tiers, probe_cap=%u, scoring=%u, slots_per_tier=%d, total_slots=%u\n",
@@ -1981,6 +1983,14 @@ private:
 
             slot.callback_on_release = [this](int id_slot) {
                 n_slot_release++;
+                if (kloop_v3_auto_active) {
+                    if (server_slot * s = get_slot_by_id(id_slot)) {
+                        if (s->kloop_plan_index >= 0 &&
+                            static_cast<size_t>(s->kloop_plan_index) < kloop_tier_slot_releases.size()) {
+                            kloop_tier_slot_releases[static_cast<size_t>(s->kloop_plan_index)]++;
+                        }
+                    }
+                }
                 queue_tasks.pop_deferred_tasks(id_slot);
             };
 
@@ -2230,6 +2240,14 @@ private:
         }
 
         return nullptr;
+    }
+
+    uint64_t get_slot_release_epoch(int32_t kloop_plan_index) const {
+        if (kloop_v3_auto_active && kloop_plan_index >= 0 &&
+            static_cast<size_t>(kloop_plan_index) < kloop_tier_slot_releases.size()) {
+            return kloop_tier_slot_releases[static_cast<size_t>(kloop_plan_index)];
+        }
+        return n_slot_release;
     }
 
     std::vector<server_slot_info> get_slot_infos() const {
@@ -4274,6 +4292,9 @@ private:
     void pre_decode() {
         // the recomputed tokens of a paused request are decoded by now, it goes on where it was
         iterate(slots, [&](server_slot & slot) {
+            if (kloop_v3_auto_active && slot.ctx_tgt != ctx_tgt) {
+                return;
+            }
             if (slot.state == SLOT_STATE_PREEMPTED && slot.prompt.n_tokens() == (int32_t) slot.preempt_tokens.size()) {
                 SLT_INF(slot, "recomputed %d tokens, resuming the request\n", slot.prompt.n_tokens());
                 slot.state = slot.preempt_state;
@@ -4563,7 +4584,7 @@ private:
 
                 // paused because the KV cache was full: recompute the tokens it had, then go on where it was
                 if (slot.state == SLOT_STATE_PREEMPTED) {
-                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
+                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, get_slot_release_epoch(slot.kloop_plan_index), (int32_t) llama_n_ctx(ctx_tgt))) {
                         return;
                     }
 
@@ -5244,6 +5265,9 @@ private:
         victim->i_batch = -1;
 
         for (auto & slot : slots) {
+            if (kloop_v3_auto_active && slot.ctx_tgt != ctx_tgt) {
+                continue;
+            }
             if (slot.i_batch >= 0) {
                 slot.i_batch -= n_removed_before(slot.i_batch);
             }
@@ -5279,7 +5303,7 @@ private:
         // prompt_clear() ends the sharing, the recompute fills cells of its own
         victim->prompt_clear();
         victim->state         = SLOT_STATE_PREEMPTED;
-        victim->preempt_epoch = n_slot_release;
+        victim->preempt_epoch = get_slot_release_epoch(victim->kloop_plan_index);
 
         return true;
     }
