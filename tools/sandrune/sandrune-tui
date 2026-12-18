@@ -396,13 +396,18 @@ class ChatStream:
                 else:
                     ep = mmod.parse_mesh_target(raw_mesh_peer)
                     tok = None
-                    for sp in mmod.load_saved_peers():
-                        if sp["id"] == ep["id"] and sp.get("token"):
-                            tok = sp["token"]
-                            break
                 conn, pinned = mmod.open_pinned_mesh_connection(
                     ep["host"], int(ep["port"]), scheme=ep["scheme"], timeout_s=30
                 )
+                if not self.target_peer:
+                    for sp in mmod.load_saved_peers():
+                        if sp["id"] == pinned["id"] and sp.get("token"):
+                            allowed_tok, quarantined = mmod._token_allowed_for_pinned(sp, pinned)
+                            if quarantined:
+                                conn.close()
+                                raise ValueError("saved mesh peer scheme or pinned IP changed; refusing to send token")
+                            tok = allowed_tok
+                            break
                 if pinned["pinned_ip"] != pinned["host"]:
                     req_headers["Host"] = pinned["host_header"]
                 if tok:
@@ -443,6 +448,7 @@ class ChatStream:
                     auth_hdr = req_headers.get("Authorization", "")
                     if auth_hdr.startswith("Bearer ") and len(auth_hdr) > 7:
                         err_body = err_body.replace(auth_hdr[7:], "[REDACTED]")
+                        err_body = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", err_body)
                     raise ValueError(f"Chat HTTP {response.status}: {err_body}")
                 self.receive(response)
         except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError, KeyError, RecursionError) as exc:

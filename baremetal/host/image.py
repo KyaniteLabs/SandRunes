@@ -208,9 +208,9 @@ def build_esp_image(
 
             _run_tool(["mkfs.fat", "-F", "32", "-s", "1", "-n", "SANDRUNE", str(part_img)])
             _run_tool(["mmd", "-i", str(part_img), "::/EFI", "::/EFI/BOOT"], env=mtools_env)
-            _run_tool(["mcopy", "-i", str(part_img), str(efi_path), efi_esp_path], env=mtools_env)
-            _run_tool(["mcopy", "-i", str(part_img), str(model_path), "::/MODEL.GGUF"], env=mtools_env)
-            _run_tool(["mcopy", "-i", str(part_img), str(run_path), "::/RUN.BIN"], env=mtools_env)
+            _run_tool(["mcopy", "-i", str(part_img), str(efi_path.resolve()), efi_esp_path], env=mtools_env)
+            _run_tool(["mcopy", "-i", str(part_img), str(model_path.resolve()), "::/MODEL.GGUF"], env=mtools_env)
+            _run_tool(["mcopy", "-i", str(part_img), str(run_path.resolve()), "::/RUN.BIN"], env=mtools_env)
 
             # Insert partition at byte 1048576 without truncating backup GPT
             with tmp_img.open("r+b") as dst, part_img.open("rb") as src:

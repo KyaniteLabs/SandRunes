@@ -12,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -653,25 +654,27 @@ def _read_fw_blob(raw_path: Path, label: str, allowed_root: Path | None = None) 
     else:
         src = _require_ordinary_file(raw_path.resolve(), f"--{label.lower()}")
 
+    st_sz = src.stat().st_size
+    if st_sz == 0 or st_sz > _MAX_FW_DECOMPRESSED_BYTES:
+        raise SystemExit(f"ERROR: firmware component size invalid for {label} ({st_sz} bytes; limit {_MAX_FW_DECOMPRESSED_BYTES}): {src}")
     data = src.read_bytes()
-    if not data:
-        raise SystemExit(f"ERROR: empty firmware component for {label}: {src}")
 
     if data[:4] == _ZSTD_MAGIC or src.suffix.lower() == ".zst":
         if data[:4] != _ZSTD_MAGIC:
             raise SystemExit(f"ERROR: invalid zstd header for {label}: {src}")
         decompressed: bytes | None = None
         try:
-            from compression import zstd as _py_zstd  # type: ignore[import-not-found]
-            decompressed = _py_zstd.decompress(data)
+            import zstandard as _zstd_mod  # type: ignore[import-not-found]
+            dctx = _zstd_mod.ZstdDecompressor()
+            with dctx.stream_reader(data) as rdr:
+                decompressed = rdr.read(_MAX_FW_DECOMPRESSED_BYTES + 1)
         except Exception:
             decompressed = None
         if decompressed is None:
             try:
-                import zstandard as _zstd_mod  # type: ignore[import-not-found]
-                dctx = _zstd_mod.ZstdDecompressor()
-                with dctx.stream_reader(data) as rdr:
-                    decompressed = rdr.read(_MAX_FW_DECOMPRESSED_BYTES + 1)
+                from compression import zstd as _py_zstd  # type: ignore[import-not-found]
+                decomp = _py_zstd.ZstdDecompressor()
+                decompressed = decomp.decompress(data, max_length=_MAX_FW_DECOMPRESSED_BYTES + 1)
             except Exception:
                 decompressed = None
         if decompressed is None:
@@ -680,14 +683,23 @@ def _read_fw_blob(raw_path: Path, label: str, allowed_root: Path | None = None) 
                 raise SystemExit(
                     f"ERROR: {label} ({src.name}) is zstd-compressed but neither Python zstd nor 'zstd' CLI is available"
                 )
-            proc = subprocess.run(
+            with subprocess.Popen(
                 [zstd_bin, "-dc", "--", str(src)],
-                capture_output=True,
-                check=False,
-            )
-            if proc.returncode != 0:
-                raise SystemExit(f"ERROR: zstd decompression failed for {label}: {proc.stderr.decode('utf-8', 'replace').strip()}")
-            decompressed = proc.stdout
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ) as proc:
+                assert proc.stdout is not None and proc.stderr is not None
+                decompressed = proc.stdout.read(_MAX_FW_DECOMPRESSED_BYTES + 1)
+                if len(decompressed) > _MAX_FW_DECOMPRESSED_BYTES:
+                    proc.kill()
+                    proc.wait()
+                    raise SystemExit(
+                        f"ERROR: decompressed {label} exceeded {_MAX_FW_DECOMPRESSED_BYTES} byte cap"
+                    )
+                err_b = proc.stderr.read(4096)
+                rc = proc.wait()
+                if rc != 0:
+                    raise SystemExit(f"ERROR: zstd decompression failed for {label}: {err_b.decode('utf-8', 'replace').strip()}")
         if not decompressed or len(decompressed) > _MAX_FW_DECOMPRESSED_BYTES:
             raise SystemExit(
                 f"ERROR: decompressed {label} size invalid ({len(decompressed)} bytes; limit {_MAX_FW_DECOMPRESSED_BYTES})"
@@ -806,8 +818,16 @@ def cmd_pack_fw(args: argparse.Namespace) -> int:
     payload_sha = hashlib.sha256(payload).digest()
     srfw_hdr = struct.pack("<IIHHI", 0x57465253, 2, vendor_id, device_id, len(payload)) + payload_sha
     bundle = srfw_hdr + payload
-    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
-    tmp_path.write_bytes(bundle)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(bundle)
+            fh.flush()
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     os.replace(tmp_path, out_path)
 
     receipt = {
@@ -821,7 +841,16 @@ def cmd_pack_fw(args: argparse.Namespace) -> int:
         "components": manifest_entries,
     }
     manifest_path = out_path.with_suffix(".manifest.json")
-    manifest_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    mfd, mtmp_name = tempfile.mkstemp(prefix=f".{manifest_path.name}.", suffix=".tmp", dir=str(manifest_path.parent))
+    mtmp_path = Path(mtmp_name)
+    try:
+        with os.fdopen(mfd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(receipt, indent=2) + "\n")
+            fh.flush()
+    except Exception:
+        mtmp_path.unlink(missing_ok=True)
+        raise
+    os.replace(mtmp_path, manifest_path)
     print(json.dumps(receipt, indent=2))
     return 0
 

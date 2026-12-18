@@ -546,6 +546,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         full_attn_frac=0.20,
         n_kv_heads=8,
         head_dim=256,
+        swa_window=1024,
         tasks=("general", "reasoning", "vision"),
         base_quality=94.0,
         hf_hint="unsloth/gemma-4-31B-it-GGUF",
@@ -569,6 +570,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         full_attn_frac=0.20,
         n_kv_heads=8,
         head_dim=256,
+        swa_window=1024,
         tasks=("general", "reasoning", "vision"),
         base_quality=91.5,
         hf_hint="unsloth/gemma-4-26B-A4B-it-GGUF",
@@ -658,6 +660,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         full_attn_frac=0.20,
         n_kv_heads=4,
         head_dim=256,
+        swa_window=512,
         tasks=("general", "vision", "edge"),
         base_quality=79.5,
         hf_hint="unsloth/gemma-4-E4B-it-GGUF",
@@ -702,6 +705,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         full_attn_frac=0.20,
         n_kv_heads=2,
         head_dim=256,
+        swa_window=512,
         tasks=("general", "vision", "edge"),
         base_quality=72.5,
         hf_hint="unsloth/gemma-4-E2B-it-GGUF",
@@ -923,17 +927,20 @@ def estimate_kv_cache_gib(
     models both global full-attention layers (ctx cells) and SWA local layers
     (min(ctx, swa_window + ubatch) cells padded to 256 per llama-kv-cache-iswa.cpp:73).
     """
+    ctx_i = max(0, int(ctx))
+    if ctx_i <= 0:
+        return 0.0
     bpe = KV_BYTES_PER_ELEM.get(kv_type, 34.0 / 32.0)
     frac = max(0.05, min(1.0, full_attn_frac))
     if swa_window > 0 and frac < 1.0:
         n_global = max(1.0, float(n_layers) * frac)
         n_swa = max(0.0, float(n_layers) - n_global)
-        raw_swa_cells = min(int(ctx), int(swa_window) + max(0, int(ubatch)))
+        raw_swa_cells = min(ctx_i, int(swa_window) + max(0, int(ubatch)))
         padded_swa_cells = ((raw_swa_cells + 255) // 256) * 256 if raw_swa_cells > 0 else 0
-        eff_layer_tokens = n_global * float(ctx) + n_swa * float(padded_swa_cells)
+        eff_layer_tokens = n_global * float(ctx_i) + n_swa * float(padded_swa_cells)
     else:
         eff_layers = max(1.0, float(n_layers) * frac)
-        eff_layer_tokens = eff_layers * float(ctx)
+        eff_layer_tokens = eff_layers * float(ctx_i)
     total_bytes = 2.0 * eff_layer_tokens * float(n_kv_heads) * float(head_dim) * bpe
     return total_bytes / (1024.0 ** 3)
 

@@ -31,6 +31,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any
@@ -113,6 +114,8 @@ def classify_mesh_host(raw_host: str) -> tuple[str, str]:
     multicast, unspecified, or malformed hosts.
     """
     host = _normalize_host(raw_host)
+    if "%" in host:
+        raise ValueError(f"IPv6 zone IDs are not permitted in mesh host: {raw_host!r}")
     if host == "localhost":
         return "localhost", "loopback"
 
@@ -189,7 +192,8 @@ def parse_mesh_target(raw: str, default_port: int = MESH_DEFAULT_PORT) -> dict[s
             raise ValueError("peer URL must not include a custom path")
         if not parsed.hostname:
             raise ValueError(f"peer URL missing hostname: {raw!r}")
-        port = parsed.port or (443 if parsed.scheme.lower() == "https" else default_port)
+        raw_port = parsed.port
+        port = raw_port if raw_port is not None else (443 if parsed.scheme.lower() == "https" else default_port)
         return validate_mesh_endpoint(parsed.hostname, port, scheme=parsed.scheme.lower())
 
     scheme = "http"
@@ -265,10 +269,20 @@ def load_saved_peers(path: Path | None = None) -> list[dict[str, Any]]:
                 _reject_ctrl(clean_tok, "token")
             except ValueError:
                 clean_tok = None
+        pinned_ip_raw = item.get("pinned_ip")
+        clean_pin: str | None = None
+        if isinstance(pinned_ip_raw, str) and pinned_ip_raw.strip():
+            try:
+                p_host, _ = classify_mesh_host(pinned_ip_raw.strip())
+                ipaddress.ip_address(p_host)
+                clean_pin = p_host
+            except ValueError:
+                clean_pin = None
         out.append({
             **ep,
             "name": _sanitize_text(item.get("name") or ep["host"], 64) or ep["host"],
             "token": clean_tok,
+            "pinned_ip": clean_pin,
             "source": "saved",
         })
     return out
@@ -276,10 +290,14 @@ def load_saved_peers(path: Path | None = None) -> list[dict[str, Any]]:
 
 def _atomic_write_json_0600(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".tmp.{os.getpid()}")
     data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
     try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(data)
             fh.flush()
@@ -303,6 +321,7 @@ def save_mesh_peer(
     name: str | None = None,
     scheme: str = "http",
     token: str | None = None,
+    pinned_ip: str | None = None,
     path: Path | None = None,
 ) -> dict[str, Any]:
     ep = validate_mesh_endpoint(host, port, scheme=scheme)
@@ -310,6 +329,16 @@ def save_mesh_peer(
     clean_tok: str | None = None
     if token is not None and str(token).strip():
         clean_tok = _reject_ctrl(str(token).strip(), "token")
+    resolved_pin: str | None = None
+    if pinned_ip is not None and str(pinned_ip).strip():
+        p_host, _ = classify_mesh_host(str(pinned_ip).strip())
+        ipaddress.ip_address(p_host)
+        resolved_pin = p_host
+    else:
+        try:
+            resolved_pin = resolve_and_pin_mesh_host(ep["host"], ep["port"], scheme=ep["scheme"])["pinned_ip"]
+        except ValueError:
+            resolved_pin = None
     cfg = path or mesh_peers_path()
     peers = load_saved_peers(cfg)
     updated = False
@@ -317,6 +346,8 @@ def save_mesh_peer(
         if entry["id"] == ep["id"]:
             entry["name"] = clean_name
             entry["scheme"] = ep["scheme"]
+            if resolved_pin is not None:
+                entry["pinned_ip"] = resolved_pin
             if clean_tok is not None:
                 entry["token"] = clean_tok
             updated = True
@@ -331,6 +362,7 @@ def save_mesh_peer(
             "scheme": ep["scheme"],
             "name": clean_name,
             "token": clean_tok,
+            "pinned_ip": resolved_pin,
         })
     serial = [
         {
@@ -342,6 +374,7 @@ def save_mesh_peer(
                 "scheme": p["scheme"],
                 "name": p["name"],
                 "token": p.get("token"),
+                "pinned_ip": p.get("pinned_ip"),
             }.items()
             if v is not None
         }
@@ -356,6 +389,7 @@ def save_mesh_peer(
         "scheme": ep["scheme"],
         "transport": ep["transport"],
         "base_url": ep["base_url"],
+        "pinned_ip": resolved_pin,
         "has_token": bool(clean_tok),
     }
 
@@ -836,13 +870,15 @@ class MeshAdvertiser:
         return txt
 
     def start(self) -> str:
+        safe_name = self.node_name.lstrip("-") or "sandrune-node"
+        self.node_name = safe_name
         txt_args = [f"{k}={v}" for k, v in self.txt_map().items()]
         dns_sd = shutil.which("dns-sd")
         avahi = shutil.which("avahi-publish-service") or shutil.which("avahi-publish")
         try:
             if platform.system() == "Darwin" and dns_sd:
                 self._proc = subprocess.Popen(
-                    [dns_sd, "-R", self.node_name, MESH_SERVICE_TYPE, "local", str(self.port), *txt_args],
+                    [dns_sd, "-R", safe_name, MESH_SERVICE_TYPE, "local", str(self.port), *txt_args],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -852,7 +888,7 @@ class MeshAdvertiser:
                 cmd = [avahi]
                 if os.path.basename(avahi) == "avahi-publish":
                     cmd.append("-s")
-                cmd.extend([self.node_name, MESH_SERVICE_TYPE, str(self.port), *txt_args])
+                cmd.extend(["--", safe_name, MESH_SERVICE_TYPE, str(self.port), *txt_args])
                 self._proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.DEVNULL,
@@ -1028,7 +1064,7 @@ def open_connection_for_pinned(
 ) -> http.client.HTTPConnection:
     """Open a direct HTTP(S) connection from an already-validated resolve_and_pin_mesh_host() dict."""
     if pinned["scheme"] == "https":
-        if pinned["pinned_ip"] != pinned["host"] and pinned["host"] != "localhost":
+        if pinned["pinned_ip"] != pinned["host"]:
             return _PinnedHTTPSConnection(
                 pinned["pinned_ip"],
                 int(pinned["port"]),
@@ -1051,16 +1087,14 @@ def open_pinned_mesh_connection(
     return open_connection_for_pinned(pinned, timeout_s=timeout_s), pinned
 
 
-def _http_get_json(
-    host: str,
-    port: int,
+def _http_get_json_pinned(
+    pinned: dict[str, Any],
     path: str,
     *,
-    scheme: str = "http",
     token: str | None = None,
     timeout_s: float = MESH_PROBE_TIMEOUT_S,
 ) -> tuple[int, dict[str, Any] | None]:
-    conn, pinned = open_pinned_mesh_connection(host, port, scheme=scheme, timeout_s=timeout_s)
+    conn = open_connection_for_pinned(pinned, timeout_s=timeout_s)
     headers = {"Accept": "application/json"}
     if pinned["pinned_ip"] != pinned["host"]:
         headers["Host"] = pinned["host_header"]
@@ -1085,27 +1119,68 @@ def _http_get_json(
         conn.close()
 
 
+def _http_get_json(
+    host: str,
+    port: int,
+    path: str,
+    *,
+    scheme: str = "http",
+    token: str | None = None,
+    timeout_s: float = MESH_PROBE_TIMEOUT_S,
+) -> tuple[int, dict[str, Any] | None]:
+    pinned = resolve_and_pin_mesh_host(host, port, scheme=scheme)
+    return _http_get_json_pinned(pinned, path, token=token, timeout_s=timeout_s)
+
+
+def _token_allowed_for_pinned(
+    saved_entry: dict[str, Any],
+    pinned: dict[str, Any],
+) -> tuple[str | None, bool]:
+    """
+    Bind saved bearer tokens strictly to (scheme, pinned_ip) so LAN mDNS/DNS spoofing
+    or HTTPS->HTTP scheme downgrades can never exfiltrate a saved token.
+    Returns (token_or_none, quarantined_flag).
+    """
+    tok = saved_entry.get("token")
+    if not tok:
+        return None, False
+    saved_scheme = str(saved_entry.get("scheme", "http")).lower()
+    if saved_scheme != str(pinned.get("scheme", "http")).lower():
+        return None, True
+    saved_pin = saved_entry.get("pinned_ip")
+    cur_pin = pinned.get("pinned_ip")
+    if saved_pin:
+        if cur_pin != saved_pin:
+            return None, True
+    elif pinned["pinned_ip"] != pinned["host"] and saved_scheme != "https":
+        return None, True
+    return str(tok), False
+
+
 def probe_mesh_peer(
     candidate: dict[str, Any],
     *,
     timeout_s: float = MESH_PROBE_TIMEOUT_S,
 ) -> dict[str, Any]:
-    """Probe a validated SandRunes mesh peer on `/health` and `/v1/models`."""
+    """Probe a validated SandRunes mesh peer on `/health` (unauthenticated) and `/v1/models`."""
     ep = validate_mesh_endpoint(
         str(candidate["host"]),
         int(candidate["port"]),
         scheme=str(candidate.get("scheme", "http")),
     )
-    token = candidate.get("token")
+    has_saved_token = bool(candidate.get("token"))
     t0 = time.monotonic()
     status = "offline"
     auth_required = bool(candidate.get("auth_required", False))
+    token_quarantined = False
     models: list[str] = []
     latency_ms: float | None = None
 
     try:
-        h_code, h_body = _http_get_json(
-            ep["host"], ep["port"], "/health", scheme=ep["scheme"], token=token, timeout_s=timeout_s
+        pinned = resolve_and_pin_mesh_host(ep["host"], ep["port"], scheme=ep["scheme"])
+        # Never attach Authorization bearer tokens on /health discovery probes.
+        h_code, h_body = _http_get_json_pinned(
+            pinned, "/health", token=None, timeout_s=timeout_s
         )
         latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
         if h_code in (401, 403):
@@ -1113,8 +1188,9 @@ def probe_mesh_peer(
             auth_required = True
         elif h_code == 200 and (h_body is None or h_body.get("status") in (None, "ok", "loading model")):
             status = "online"
-            m_code, m_body = _http_get_json(
-                ep["host"], ep["port"], "/v1/models", scheme=ep["scheme"], token=token, timeout_s=timeout_s
+            models_token, token_quarantined = _token_allowed_for_pinned(candidate, pinned)
+            m_code, m_body = _http_get_json_pinned(
+                pinned, "/v1/models", token=models_token, timeout_s=timeout_s
             )
             if m_code in (401, 403):
                 status = "auth_required"
@@ -1151,7 +1227,8 @@ def probe_mesh_peer(
         "status": status,
         "online": status == "online",
         "auth_required": auth_required,
-        "has_token": bool(token),
+        "has_token": has_saved_token,
+        "token_quarantined": token_quarantined,
         "latency_ms": latency_ms,
         "models": models,
         "active_model": active_model,
@@ -1184,8 +1261,10 @@ def discover_mesh_peers(
         for field in ("gpu", "arch", "advertised_model", "dns_name", "os"):
             if not cur.get(field) and cand.get(field):
                 cur[field] = cand[field]
-        if not cur.get("token") and cand.get("token"):
+        if not cur.get("token") and cand.get("token") and cur.get("scheme") == cand.get("scheme"):
             cur["token"] = cand["token"]
+            if cand.get("pinned_ip") and not cur.get("pinned_ip"):
+                cur["pinned_ip"] = cand["pinned_ip"]
         if cur.get("source") in ("tailnet", "env") and cand.get("source") in ("saved", "mdns"):
             cur["name"] = cand.get("name") or cur["name"]
             cur["source"] = cand["source"]
@@ -1258,12 +1337,14 @@ def resolve_peer_for_chat(
     peers: list[dict[str, Any]],
     *,
     saved_path: Path | None = None,
+    trusted_only: bool = False,
 ) -> dict[str, Any]:
     """
     Resolve a `peer_id` against the verified discovered peer list, enforce live
     online status, and resolve/pin its IP (defense-in-depth SSRF + DNS-rebinding
-    guard). Attaches any saved bearer token strictly in-memory for the outbound
-    upstream request.
+    guard). Attaches any saved bearer token strictly when (scheme, pinned_ip)
+    matches the saved entry. When `trusted_only=True`, rejects unauthenticated
+    auto-discovered mDNS peers (allowing only saved, env, or loopback peers).
     """
     if not is_valid_peer_id(peer_id):
         raise ValueError("invalid peer_id format")
@@ -1274,6 +1355,13 @@ def resolve_peer_for_chat(
     is_online = match.get("online") is True or (match.get("online") is None and status == "online")
     if not is_online or (status and status != "online"):
         raise ValueError(f"unknown or offline mesh peer: {peer_id}")
+    if trusted_only:
+        src = str(match.get("source") or "").lower()
+        is_loc = match.get("is_local") is True or match.get("transport") == "loopback"
+        if not is_loc and src not in ("saved", "env", "local"):
+            raise ValueError(
+                f"refusing agent chat to untrusted auto-discovered peer {peer_id}; save it first with `sandrune peers --add`"
+            )
     ep = resolve_and_pin_mesh_host(
         str(match["host"]),
         int(match["port"]),
@@ -1282,7 +1370,12 @@ def resolve_peer_for_chat(
     token: str | None = None
     for sp in load_saved_peers(saved_path):
         if sp["id"] == ep["id"] and sp.get("token"):
-            token = sp["token"]
+            allowed_tok, quarantined = _token_allowed_for_pinned(sp, ep)
+            if quarantined:
+                raise ValueError(
+                    f"saved peer {ep['id']} scheme or pinned IP changed; refusing to send bearer token"
+                )
+            token = allowed_tok
             break
     return {
         **ep,

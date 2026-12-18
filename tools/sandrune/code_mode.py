@@ -150,6 +150,7 @@ def _complete(url, messages, model, max_tokens, temperature, timeout, *,
                 err_txt = _clean(response.read(512).decode(errors="replace"))
                 if clean_tok:
                     err_txt = err_txt.replace(clean_tok, "[REDACTED]")
+                    err_txt = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", err_txt)
                 raise RuntimeError(f"llama-server HTTP {response.status}: {err_txt}")
             raw = response.read(1048577)
             if len(raw) > 1048576:
@@ -211,7 +212,8 @@ def _script(name):
 
 
 def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bool = False,
-                                chat_timeout_s: float = 30.0) -> dict[str, Callable]:
+                                chat_timeout_s: float = 30.0,
+                                models_dir: str | Path | None = None) -> dict[str, Callable]:
     """Build a fixed capability table. Nothing supplied by Python selects a host callable by reflection."""
     import dataclasses
     import shlex
@@ -246,8 +248,12 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         return dict(ok=not info["warnings"], **info, telemetry=_clean(cli.get_macsmc_telemetry()))
 
     def models():
+        try:
+            entries = cli._discover_local_model_entries(models_dir=models_dir)
+        except TypeError:
+            entries = cli._discover_local_model_entries()
         return [_clean(dict(m, quant=rec.infer_quant_tag(m["name"])))
-                for m in cli._discover_local_model_entries()]
+                for m in entries]
 
     def rank(entries, task, ctx, min_tps, kv_type="auto", mem_gib=None, bw_gbs=None, cpu_only=False):
         _integer("ctx", ctx, rec.MIN_CTX_TOKENS, rec.MAX_CTX_TOKENS)
@@ -325,7 +331,8 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             clean_spec = _label("spec_type", spec_type, 64)
             if not re.fullmatch(r"[a-z0-9_,-]+", clean_spec):
                 raise ValueError("invalid spec_type")
-            if (clean_spec == "dflash" or clean_spec.startswith("draft")) and draft_model is None:
+            spec_tokens = [tok for tok in clean_spec.split(",") if tok]
+            if any(tok == "dflash" or tok.startswith("draft") for tok in spec_tokens) and draft_model is None:
                 raise ValueError(f"spec_type {clean_spec!r} requires draft_model")
         _integer("ctx", ctx, 1, rec.MAX_CTX_TOKENS)
         _integer("port", port, 1, 65535)
@@ -354,15 +361,17 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         _number("temperature", temperature, 2, zero=True)
         timeout_val = min(60.0, max(0.05, float(chat_timeout_s)))
         if peer_id is not None:
-            clean_peer_id = _label("peer_id", peer_id, 64).strip()
+            clean_peer_id = _label("peer_id", peer_id, 64)
             mesh_mod = _mesh_module()
             if mesh_mod is None:
                 raise RuntimeError("SandRunes mesh module unavailable")
+            if not mesh_mod.is_valid_peer_id(clean_peer_id):
+                raise ValueError("invalid peer_id format")
             discovered = mesh_mod.discover_mesh_peers(
                 include_mdns=True, include_tailnet=True, include_local=True,
                 timeout_s=min(2.0, timeout_val),
             )
-            resolved = mesh_mod.resolve_peer_for_chat(clean_peer_id, discovered)
+            resolved = mesh_mod.resolve_peer_for_chat(clean_peer_id, discovered, trusted_only=True)
             return _complete(
                 resolved["base_url"], [{"role": "user", "content": prompt}],
                 model, max_tokens, temperature, timeout_val,

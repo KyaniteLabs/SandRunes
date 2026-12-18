@@ -73,18 +73,24 @@ jobs:
           from pathlib import Path
 
           lock = json.loads(Path("baremetal/tests/fixture.lock").read_text(encoding="utf-8"))
+          name = str(lock["name"])
+          if Path(name).name != name or "/" in name or "\\" in name or name in ("", ".", ".."):
+              raise SystemExit(f"Invalid fixture name in fixture.lock: {name!r}")
+          if int(lock["size_bytes"]) <= 0 or int(lock["size_bytes"]) > 64 * 1024 * 1024:
+              raise SystemExit(f"Invalid fixture size_bytes: {lock['size_bytes']}")
           url = (
               f"https://huggingface.co/{lock['repo']}/resolve/"
-              f"{lock['revision']}/{lock['name']}"
+              f"{lock['revision']}/{name}"
           )
-          dst = Path("/tmp") / lock["name"]
-          urllib.request.urlretrieve(url, dst)
-          data = dst.read_bytes()
+          dst = Path("/tmp") / name
+          with urllib.request.urlopen(url, timeout=60) as resp:
+              data = resp.read(int(lock["size_bytes"]) + 1)
           if len(data) != lock["size_bytes"]:
               raise SystemExit(f"Fixture byte size mismatch: {len(data)} != {lock['size_bytes']}")
           actual_sha = hashlib.sha256(data).hexdigest()
           if actual_sha != lock["sha256"]:
               raise SystemExit(f"Fixture SHA-256 mismatch: {actual_sha} != {lock['sha256']}")
+          dst.write_bytes(data)
           EOF
           mkdir -p /tmp/bm-test
           python3 tools/sandrune/sandrune baremetal test --arch x86_64 --fixture /tmp/stories260K.gguf --out /tmp/bm-test
@@ -118,18 +124,24 @@ jobs:
           from pathlib import Path
 
           lock = json.loads(Path("baremetal/tests/fixture.lock").read_text(encoding="utf-8"))
+          name = str(lock["name"])
+          if Path(name).name != name or "/" in name or "\\" in name or name in ("", ".", ".."):
+              raise SystemExit(f"Invalid fixture name in fixture.lock: {name!r}")
+          if int(lock["size_bytes"]) <= 0 or int(lock["size_bytes"]) > 64 * 1024 * 1024:
+              raise SystemExit(f"Invalid fixture size_bytes: {lock['size_bytes']}")
           url = (
               f"https://huggingface.co/{lock['repo']}/resolve/"
-              f"{lock['revision']}/{lock['name']}"
+              f"{lock['revision']}/{name}"
           )
-          dst = Path("/tmp") / lock["name"]
-          urllib.request.urlretrieve(url, dst)
-          data = dst.read_bytes()
+          dst = Path("/tmp") / name
+          with urllib.request.urlopen(url, timeout=60) as resp:
+              data = resp.read(int(lock["size_bytes"]) + 1)
           if len(data) != lock["size_bytes"]:
               raise SystemExit(f"Fixture byte size mismatch: {len(data)} != {lock['size_bytes']}")
           actual_sha = hashlib.sha256(data).hexdigest()
           if actual_sha != lock["sha256"]:
               raise SystemExit(f"Fixture SHA-256 mismatch: {actual_sha} != {lock['sha256']}")
+          dst.write_bytes(data)
           EOF
           mkdir -p /tmp/bm-test-arm64
           python3 tools/sandrune/sandrune baremetal test --arch aarch64 --fixture /tmp/stories260K.gguf --out /tmp/bm-test-arm64
