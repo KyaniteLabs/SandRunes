@@ -2,6 +2,30 @@
 
 All notable changes to **SandRunes** (`KyaniteLabs/SandRunes`) are documented in this file.
 
+## [v0.8.1] - 2026-12-18
+
+Security, correctness, mobile lifecycle, packaging, and CI hardening release following the 6-pillar `v0.8.0` audit ([PR #122](https://github.com/KyaniteLabs/SandRunes/pull/122)).
+
+### Security & Control-Plane Hardening (`tools/sandrune/`)
+
+- **Loopback Enforcement (`ui_server.py`):** Restricted `create_ui_server()` to loopback bind hosts (`127.0.0.1`, `::1`, `localhost`) and enforced `_is_loopback_peer` across `_handle_read`, `_handle_code_post`, and `_handle_chat_stream`, closing a remote `/api/code/exec` & `/api/code/agent` bypass under `--host 0.0.0.0`.
+- **Copy-Paste Shell-Injection Fix (`ui_assets/index.html`):** Replaced `shq()` blacklist quoting with strict whitelist `/^[A-Za-z0-9_@%+=:,./-]+$/` (matching `shlex.quote`) so shell metacharacters (`;`, `|`, `&`, `()`, `<>`, `!`) in local GGUF filenames are always quoted.
+- **Sandbox, UI Server & Recommender (`code_mode.py`, `ui_server.py`, `sandrune`, `sandrune-tui`, `model_recommender.py`):** Added explicit boolean `seccomp` status to Code Mode receipts, acquired worker slots before `subprocess.Popen` with idempotent lock-guarded release, capped UI file reads (`max_bytes`), pinned `localhost -> 127.0.0.1` in `/api/chat/stream`, preserved `~/` expansion in display commands, hardened `ChatStream.request()` URL parsing and `RecursionError`/`NaN` handling in `sandrune-tui`, caught `RuntimeError` in `sandrune code`, and validated `kv_type` in `rank_local_models`.
+- **Offline STT Deadlock Fix (`local_stt.py`):** Constructed and started `sounddevice.RawInputStream` outside `Dictation._lock` so PortAudio callbacks cannot deadlock `Pa_StartStream`.
+
+### Engine Correctness (`src/`, `ggml/`)
+
+- **PRO-KV Restore Integrity (`llama-kv-cache.{h,cpp}`, `llama-memory*.h`, `llama-context.cpp`):** Preserved restored RoPE fingerprints across restore -> immediate re-save, rejected unbound non-empty snapshots (`has_rope_fp != 1`), and validated restored RoPE fingerprints upfront during `state_read_data` / `state_seq_read_data` with hybrid recurrent rollback.
+- **Vulkan & Cross-Backend Guards (`ggml-vulkan.cpp`, `ggml-backend.cpp`):** Added 512-invocation workgroup limit, `UINT32_MAX` flattened count, and `minStorageBufferOffsetAlignment` checks to `ggml_vk_can_fuse_snake`; replaced single scalar FA halving with a `row_split`-floored loop plus matching 13-arg `use_prokv=true` `supports_op` shmem validation; skipped no-op `soa_layout_gen` increments; batched `ggml_backend_tensor_copy_n` by contiguous destination `buft` runs to preserve mixed-backend copy ordering.
+- **CUDA MMVQ 64-Bit Offsets (`mmvq.cu`):** Widened destination, bias, and gate-bias pointer offsets to `size_t` and `calc_launch_params` numerator to `int64_t`.
+
+### iOS, Packaging & CI Supply Chain
+
+- **iOS Lifecycle & ABI Safety (`sandrune_ios.mm`, `VoiceInput.swift`, `project.yml`):** Retained the `NSNotificationCenter` thermal observer under ARC on a serialized `NSOperationQueue`, wrapped all remaining `extern "C"` exports in `try/catch (...)`, restored `draft.original` safely after `finish()` on dictation `cancel()`, moved `deinit` `AVAudioSession` cleanup onto `DispatchQueue.main.async`, and bumped `MARKETING_VERSION` to `0.8.1`.
+- **CI, Packaging & Docs (`.github/workflows/sandrune-ci.yml`, `PKGBUILD`, `preflight_check.py`, `README.md`, `BENCHMARKS.md`):** Pinned all GitHub Actions in `sandrune-ci.yml` to 40-hex SHAs with `permissions: { contents: read }`, expanded CI to run all 12 Python suites plus `thermal.cpp`, installed `ui_server.py` and `ui_assets/index.html` in `PKGBUILD`, expanded preflight lint and public-doc leak scans, and clarified M1 Pro Stock Mesa baseline labels.
+
+---
+
 ## [v0.8.0] - 2026-12-18
 
 Release preparation across `v0.7.0..main` (45 merged PRs through PR #120) with uncontended cross-silicon `v0.8.0` (`08f1c76`) vs `v0.7.0` (`01875f0`) verification across Apple M4 Metal (`Apple9`, 24 GB MBA & cooled 16 GB Mac Mini), Apple M1 Pro Linux (`Honeykrisp` scalar + `0x6f`), AMD RDNA2 (`Steam Deck` `RADV`), NVIDIA Jetson Orin Nano Super (`CUDA sm_87`), and Intel UHD Gen9 (`ANV`).

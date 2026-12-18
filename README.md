@@ -95,7 +95,7 @@ During generation, a GPU often spends much of its time reading weights. We measu
 
 ## Running locally
 
-The [CLI setup guide](docs/sandrune/HARDWARE.md#additional-setup) shows how to install the `sandrune` command. These options ship in v0.8.0.
+The [CLI setup guide](docs/sandrune/HARDWARE.md#additional-setup) shows how to install the `sandrune` command. These options ship in v0.8.1.
 
 - [`sandrune recommend`](tools/sandrune/sandrune) estimates which models fit your hardware.
 - [`sandrune serve --sampling auto`](BENCHMARKS.md#official-manufacturer-sampling-parameters-mid-december-2026) picks the manufacturer's sampling settings for recognized models.
