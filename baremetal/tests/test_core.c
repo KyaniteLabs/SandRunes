@@ -1773,6 +1773,241 @@ static int test_rdna2_psp_v2_bundle_and_ring(void) {
     return 1;
 }
 
+struct mock_psp_mmio_ctx {
+    struct bm_psp_ring * ring;
+    struct bm_psp_cmd_buf * cmds;
+    uint32_t bl_ready_after;
+    uint32_t bl_reads;
+    uint32_t ring_ready_after;
+    uint32_t ring_reads;
+    uint32_t ring_status_low;
+    uint32_t fail_cmd_index;
+    uint32_t fail_cmd_status;
+    uint32_t timeout_cmd_index;
+    uint32_t reg_ring_lo;
+    uint32_t reg_ring_hi;
+    uint32_t reg_ring_sz;
+    uint32_t reg_ring_ctrl;
+    uint32_t reg_wptr;
+    uint32_t doorbell_writes;
+    uint32_t last_wptr_dwords[16];
+};
+
+static uint32_t mock_psp_read32(void * vctx, uint32_t reg_dw) {
+    struct mock_psp_mmio_ctx * m = (struct mock_psp_mmio_ctx *)vctx;
+    if (reg_dw == BM_RDNA2_MM_MP0_SMN_C2PMSG_35) {
+        m->bl_reads += 1u;
+        if (m->bl_ready_after > 0u && m->bl_reads >= m->bl_ready_after) {
+            return BM_PSP_C2PMSG_READY_BIT;
+        }
+        return 0u;
+    }
+    if (reg_dw == BM_RDNA2_MM_MP0_SMN_C2PMSG_64) {
+        m->ring_reads += 1u;
+        if (m->ring_ready_after > 0u && m->ring_reads >= m->ring_ready_after) {
+            return BM_PSP_C2PMSG_READY_BIT | (m->ring_status_low & BM_PSP_C2PMSG_STATUS_MASK);
+        }
+        return m->reg_ring_ctrl;
+    }
+    return 0u;
+}
+
+static void mock_psp_write32(void * vctx, uint32_t reg_dw, uint32_t val) {
+    struct mock_psp_mmio_ctx * m = (struct mock_psp_mmio_ctx *)vctx;
+    if (reg_dw == BM_RDNA2_MM_MP0_SMN_C2PMSG_69) {
+        m->reg_ring_lo = val;
+    } else if (reg_dw == BM_RDNA2_MM_MP0_SMN_C2PMSG_70) {
+        m->reg_ring_hi = val;
+    } else if (reg_dw == BM_RDNA2_MM_MP0_SMN_C2PMSG_71) {
+        m->reg_ring_sz = val;
+    } else if (reg_dw == BM_RDNA2_MM_MP0_SMN_C2PMSG_64) {
+        m->reg_ring_ctrl = val;
+    } else if (reg_dw == BM_RDNA2_MM_MP0_SMN_C2PMSG_67) {
+        m->reg_wptr = val;
+        if (val > 0u && m->doorbell_writes < 16u) {
+            const uint32_t idx = m->doorbell_writes++;
+            m->last_wptr_dwords[idx] = val;
+            if (idx != m->timeout_cmd_index) {
+                if (idx == m->fail_cmd_index && m->cmds) {
+                    m->cmds[idx].resp_status = m->fail_cmd_status;
+                }
+                if (m->ring && m->ring->fence_mem) {
+                    *m->ring->fence_mem = idx + 1u;
+                }
+            }
+        }
+    }
+}
+
+static void mock_psp_udelay(void * vctx, uint32_t usec) {
+    (void)vctx;
+    (void)usec;
+}
+
+static int test_rdna2_psp_v2_wrapped_toc_asd_and_mmio_submit(void) {
+    /*
+     * 1. Build a realistic Linux amdgpu SRFW v2 bundle where PSP_TOC and PSP_ASD
+     *    carry 256-byte psp_firmware_header_v1_0 containers (matching live Steam Deck
+     *    /lib/firmware/amdgpu/vangogh_toc.bin and vangogh_asd.bin).
+     */
+    uint8_t toc_blob[320];
+    uint8_t asd_blob[384];
+    uint8_t rlc_blob[384];
+    uint8_t mec_blob[384];
+    make_fake_amd_ucode(toc_blob, sizeof(toc_blob), 0x01u);
+    make_fake_amd_ucode(asd_blob, sizeof(asd_blob), 0x21000119u);
+    make_fake_amd_ucode(rlc_blob, sizeof(rlc_blob), 0x64u);
+    make_fake_amd_ucode(mec_blob, sizeof(mec_blob), 0x86u);
+
+    uint8_t payload[4096];
+    memset(payload, 0, sizeof(payload));
+    const uint32_t fw_types[4] = {
+        BM_PSP_FW_TYPE_PSP_TOC, BM_PSP_FW_TYPE_PSP_ASD,
+        BM_PSP_FW_TYPE_RLC_G, BM_PSP_FW_TYPE_CP_MEC_ME1
+    };
+    const uint8_t * blobs[4] = { toc_blob, asd_blob, rlc_blob, mec_blob };
+    const uint32_t sizes[4] = {
+        (uint32_t)sizeof(toc_blob), (uint32_t)sizeof(asd_blob),
+        (uint32_t)sizeof(rlc_blob), (uint32_t)sizeof(mec_blob)
+    };
+    uint32_t u32_magic = BM_RDNA2_FW_BUNDLE_MAGIC;
+    uint32_t u32_n = 4u;
+    memcpy(payload + 0u, &u32_magic, 4);
+    memcpy(payload + 4u, &u32_n, 4);
+
+    uint32_t cur = 256u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        uint8_t * ep = payload + 16u + (size_t)i * 48u;
+        uint32_t ver = 0u;
+        memcpy(ep + 0u, &fw_types[i], 4);
+        memcpy(ep + 4u, &cur, 4);
+        memcpy(ep + 8u, &sizes[i], 4);
+        memcpy(ep + 12u, &ver, 4);
+        bm_sha256(blobs[i], sizes[i], ep + 16u);
+        memcpy(payload + cur, blobs[i], sizes[i]);
+        cur = (cur + sizes[i] + 255u) & ~255u;
+    }
+
+    struct bm_rdna2_fw_bundle bundle;
+    if (bm_rdna2_psp_parse_bundle(payload, cur, &bundle) != BM_OK ||
+        bundle.n_entries != 4u ||
+        bundle.entries[0].ucode_offset != 64u ||
+        bundle.entries[0].ucode_size != sizeof(toc_blob) - 64u ||
+        bundle.entries[0].ucode_version != 0x01u ||
+        bundle.entries[1].ucode_offset != 64u ||
+        bundle.entries[1].ucode_size != sizeof(asd_blob) - 64u ||
+        bundle.entries[1].ucode_version != 0x21000119u) {
+        fprintf(stderr, "FAIL: wrapped PSP_TOC/PSP_ASD header unwrap failed\n");
+        return 0;
+    }
+
+    struct bm_psp_rb_frame frames[BM_PSP_RING_FRAMES];
+    struct bm_psp_cmd_buf * cmds = (struct bm_psp_cmd_buf *)aligned_alloc(
+        64u, BM_PSP_MAX_STAGED_CMDS * sizeof(struct bm_psp_cmd_buf));
+    if (!cmds) return 0;
+    volatile uint32_t fence_mem = 0u;
+    struct bm_psp_ring ring;
+    if (bm_rdna2_psp_ring_init(&ring, frames, BM_PSP_RING_FRAMES, &fence_mem) != BM_OK) {
+        free(cmds);
+        return 0;
+    }
+
+    uint32_t staged = 0u;
+    if (bm_rdna2_psp_stage_bringup(
+            &ring, cmds, BM_PSP_MAX_STAGED_CMDS, &bundle,
+            0x02000000ull, BM_PSP_TMR_DEFAULT_BYTES, &staged) != BM_OK ||
+        staged != 5u) {
+        fprintf(stderr, "FAIL: wrapped PSP stage bringup failed staged=%u\n", staged);
+        free(cmds);
+        return 0;
+    }
+
+    /* Verify LOAD_TOC and LOAD_ASD point past the AMD header (+64) with unwrapped sizes */
+    const uint64_t toc_pa = ((uint64_t)cmds[0].param1 << 32) | cmds[0].param0;
+    const uint64_t asd_pa = ((uint64_t)cmds[2].param1 << 32) | cmds[2].param0;
+    if (cmds[0].cmd_id != BM_PSP_CMD_LOAD_TOC ||
+        toc_pa != (uint64_t)(uintptr_t)(bundle.entries[0].data_ptr + 64u) ||
+        cmds[0].param2 != sizeof(toc_blob) - 64u ||
+        cmds[2].cmd_id != BM_PSP_CMD_LOAD_ASD ||
+        asd_pa != (uint64_t)(uintptr_t)(bundle.entries[1].data_ptr + 64u) ||
+        cmds[2].param2 != sizeof(asd_blob) - 64u) {
+        fprintf(stderr, "FAIL: LOAD_TOC/LOAD_ASD did not strip psp_firmware_header\n");
+        free(cmds);
+        return 0;
+    }
+
+    /* 2. Happy-path MMIO submission via mock Van Gogh MP0 BAR5 */
+    {
+        struct mock_psp_mmio_ctx mctx;
+        memset(&mctx, 0, sizeof(mctx));
+        mctx.ring = &ring;
+        mctx.cmds = cmds;
+        mctx.bl_ready_after = 2u;
+        mctx.ring_ready_after = 2u;
+        mctx.fail_cmd_index = 99u;
+        mctx.timeout_cmd_index = 99u;
+
+        struct bm_rdna2_mmio_ops ops = { &mctx, mock_psp_read32, mock_psp_write32, mock_psp_udelay };
+        struct bm_psp_mmio_result res;
+        if (bm_rdna2_psp_mmio_submit_bringup(&ops, &ring, cmds, staged, 8u, &res) != BM_OK ||
+            res.cmds_completed != 5u || res.timed_out != 0u || res.last_resp_status != 0u ||
+            mctx.doorbell_writes != 5u ||
+            mctx.reg_ring_sz != BM_PSP_RING_FRAMES * sizeof(struct bm_psp_rb_frame) ||
+            mctx.reg_ring_ctrl != (BM_PSP_RING_TYPE_KM << BM_PSP_RING_CREATE_SHIFT) ||
+            mctx.last_wptr_dwords[0] != 8u || mctx.last_wptr_dwords[4] != 40u ||
+            bm_rdna2_psp_ring_pending(&ring) != 0u) {
+            fprintf(stderr, "FAIL: PSP MMIO happy path completed=%u doorbells=%u pending=%u\n",
+                    res.cmds_completed, mctx.doorbell_writes, bm_rdna2_psp_ring_pending(&ring));
+            free(cmds);
+            return 0;
+        }
+    }
+
+    /* 3. Negative MMIO paths: BL timeout, ring status error, fence timeout, PSP resp_status != 0 */
+    for (uint32_t neg = 0u; neg < 4u; ++neg) {
+        if (bm_rdna2_psp_ring_init(&ring, frames, BM_PSP_RING_FRAMES, &fence_mem) != BM_OK ||
+            bm_rdna2_psp_stage_bringup(
+                &ring, cmds, BM_PSP_MAX_STAGED_CMDS, &bundle,
+                0x02000000ull, BM_PSP_TMR_DEFAULT_BYTES, &staged) != BM_OK) {
+            free(cmds);
+            return 0;
+        }
+        struct mock_psp_mmio_ctx mctx;
+        memset(&mctx, 0, sizeof(mctx));
+        mctx.ring = &ring;
+        mctx.cmds = cmds;
+        mctx.bl_ready_after = (neg == 0u) ? 0u : 1u;
+        mctx.ring_ready_after = 1u;
+        mctx.ring_status_low = (neg == 1u) ? 0x000Bu : 0u;
+        mctx.timeout_cmd_index = (neg == 2u) ? 1u : 99u;
+        mctx.fail_cmd_index = (neg == 3u) ? 2u : 99u;
+        mctx.fail_cmd_status = 0xDEADu;
+
+        struct bm_rdna2_mmio_ops ops = { &mctx, mock_psp_read32, mock_psp_write32, mock_psp_udelay };
+        struct bm_psp_mmio_result res;
+        int rc = bm_rdna2_psp_mmio_submit_bringup(&ops, &ring, cmds, staged, 4u, &res);
+        if (rc != BM_ERR_GPU) {
+            fprintf(stderr, "FAIL: PSP MMIO negative case %u did not fail closed (rc=%d)\n", neg, rc);
+            free(cmds);
+            return 0;
+        }
+        if ((neg == 0u || neg == 2u) && res.timed_out != 1u) {
+            fprintf(stderr, "FAIL: PSP MMIO timeout case %u missing timed_out=1\n", neg);
+            free(cmds);
+            return 0;
+        }
+        if (neg == 3u && (res.last_resp_status != 0xDEADu || res.cmds_completed != 2u)) {
+            fprintf(stderr, "FAIL: PSP MMIO resp_status case mismatch status=0x%x completed=%u\n",
+                    res.last_resp_status, res.cmds_completed);
+            free(cmds);
+            return 0;
+        }
+    }
+
+    free(cmds);
+    return 1;
+}
+
 static int test_arm64_madt_gicc_spcr_fdt(void) {
     /* 1. ACPI MADT GICC (type 11, 80 bytes per entry): 4 enabled + 1 dup + 1 disabled */
     uint8_t madt[44u + 6u * 80u];
@@ -2753,6 +2988,7 @@ int main(int argc, char ** argv) {
     if (!test_gpu_ring_and_fw_verify()) return 1;
     if (!test_rdna2_pm4_mqd_and_probe()) return 1;
     if (!test_rdna2_psp_v2_bundle_and_ring()) return 1;
+    if (!test_rdna2_psp_v2_wrapped_toc_asd_and_mmio_submit()) return 1;
     if (!test_arm64_madt_gicc_spcr_fdt()) return 1;
     if (!test_scratch_width_2048()) return 1;
     if (!test_run_unaligned_vocab()) return 1;

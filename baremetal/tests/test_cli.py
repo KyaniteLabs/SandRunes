@@ -217,6 +217,77 @@ class TestBaremetalCli(unittest.TestCase):
             self.assertNotEqual(bad.returncode, 0)
             self.assertFalse((d / "BAD.BIN").exists())
 
+    def test_baremetal_pack_fw_from_dir_and_zstd(self) -> None:
+        import json
+        import shutil
+        import struct
+
+        def fake_amd_ucode(total_len: int, ucode_ver: int) -> bytes:
+            hdr_size = 64
+            ucode_off = 64
+            ucode_sz = total_len - ucode_off
+            hdr = struct.pack(
+                "<IIHHHHIIII",
+                total_len, hdr_size, 1, 0, 10, 3, ucode_ver, ucode_sz, ucode_off, 0,
+            )
+            return hdr + b"\x00" * (hdr_size - len(hdr)) + (b"\x3c" * ucode_sz)
+
+        zstd_bin = shutil.which("zstd")
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            fw_dir = d / "amdgpu"
+            fw_dir.mkdir()
+            blobs = {
+                "vangogh_toc.bin": fake_amd_ucode(192, 0x1),
+                "vangogh_asd.bin": fake_amd_ucode(256, 0x21000119),
+                "vangogh_rlc.bin": fake_amd_ucode(256, 0x64),
+                "vangogh_mec.bin": fake_amd_ucode(256, 0x86),
+                "vangogh_sdma.bin": fake_amd_ucode(256, 0x46),
+            }
+            for name, content in blobs.items():
+                p = fw_dir / name
+                p.write_bytes(content)
+                if zstd_bin:
+                    subprocess.run([zstd_bin, "-q", "--rm", str(p)], check=True)
+            # SteamOS ships vangogh_mec2.bin[.zst] as an in-directory relative symlink to vangogh_mec
+            mec_name = "vangogh_mec.bin.zst" if zstd_bin else "vangogh_mec.bin"
+            mec2_name = "vangogh_mec2.bin.zst" if zstd_bin else "vangogh_mec2.bin"
+            (fw_dir / mec2_name).symlink_to(mec_name)
+
+            out_bin = d / "GPU_FROM_DIR.BIN"
+            res = subprocess.run(
+                [
+                    sys.executable, str(_SANDRUNE_CLI), "baremetal", "pack-fw",
+                    "--from-dir", str(fw_dir),
+                    "--out", str(out_bin),
+                ],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            receipt = json.loads(res.stdout)
+            self.assertEqual(len(receipt["components"]), 6)
+            toc_entry = next(c for c in receipt["components"] if c["label"] == "PSP_TOC")
+            self.assertEqual(toc_entry["ucode_offset"], 64)
+            self.assertEqual(toc_entry["ucode_version"], 1)
+
+            # Negative: symlink escaping --from-dir must be rejected
+            outside = d / "escape.bin"
+            outside.write_bytes(fake_amd_ucode(256, 0x99))
+            (fw_dir / mec2_name).unlink()
+            (fw_dir / mec2_name).symlink_to(outside)
+            esc = subprocess.run(
+                [
+                    sys.executable, str(_SANDRUNE_CLI), "baremetal", "pack-fw",
+                    "--from-dir", str(fw_dir),
+                    "--out", str(d / "ESCAPE.BIN"),
+                ],
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(esc.returncode, 0)
+            self.assertFalse((d / "ESCAPE.BIN").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

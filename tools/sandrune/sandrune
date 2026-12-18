@@ -2566,13 +2566,19 @@ def cmd_baremetal(args):
     elif args.bm_cmd == "pack-fw":
         reject_control_chars(args.out, "--out")
         bm_argv.extend([
-            "--toc", args.toc,
-            "--rlc", args.rlc,
-            "--mec", args.mec,
             "--vendor", args.vendor,
             "--device", args.device,
             "--out", args.out,
         ])
+        if args.from_dir:
+            reject_control_chars(args.from_dir, "--from-dir")
+            bm_argv.extend(["--from-dir", args.from_dir])
+        if args.toc:
+            bm_argv.extend(["--toc", args.toc])
+        if args.rlc:
+            bm_argv.extend(["--rlc", args.rlc])
+        if args.mec:
+            bm_argv.extend(["--mec", args.mec])
         if args.asd:
             bm_argv.extend(["--asd", args.asd])
         if args.mec2:
@@ -2988,9 +2994,10 @@ def main():
     pbm_tst.set_defaults(fn=cmd_baremetal)
 
     pbm_pf = bm_sub.add_parser("pack-fw", help="Pack verified AMD Van Gogh microcode into SRFW v2 GPU.BIN")
-    pbm_pf.add_argument("--toc", required=True)
-    pbm_pf.add_argument("--rlc", required=True)
-    pbm_pf.add_argument("--mec", required=True)
+    pbm_pf.add_argument("--from-dir", default=None)
+    pbm_pf.add_argument("--toc", default=None)
+    pbm_pf.add_argument("--rlc", default=None)
+    pbm_pf.add_argument("--mec", default=None)
     pbm_pf.add_argument("--asd", default=None)
     pbm_pf.add_argument("--mec2", default=None)
     pbm_pf.add_argument("--sdma", default=None)

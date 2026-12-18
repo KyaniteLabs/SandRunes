@@ -171,6 +171,22 @@ int bm_rdna2_psp_parse_bundle(
             if (hdr_rc != BM_OK) {
                 return hdr_rc;
             }
+        } else if (fw_type == BM_PSP_FW_TYPE_PSP_TOC ||
+                   fw_type == BM_PSP_FW_TYPE_PSP_ASD) {
+            /*
+             * Real Linux amdgpu vangogh_toc.bin / vangogh_asd.bin wrap the signed PSP
+             * payload inside a 256-byte psp_firmware_header_v1_0 (common_firmware_header).
+             * Unwrap when present; retain raw extent for pre-stripped blobs.
+             */
+            uint32_t opt_off = 0u;
+            uint32_t opt_sz = 0u;
+            uint32_t opt_ver = 0u;
+            if (bm_rdna2_validate_amd_ucode_hdr(
+                    comp_ptr, (size_t)data_sz, &opt_off, &opt_sz, &opt_ver) == BM_OK) {
+                u_off = opt_off;
+                u_sz = opt_sz;
+                u_ver = opt_ver;
+            }
         }
 
         struct bm_rdna2_fw_component * dst = &out->entries[i];
@@ -352,12 +368,12 @@ int bm_rdna2_psp_stage_bringup(
 
     uint32_t ci = 0u;
 
-    /* 1. LOAD_TOC */
+    /* 1. LOAD_TOC (unwraps psp_firmware_header_v1_0 when present) */
     psp_fill_cmd_addr_size(
         &cmd_pool[ci],
         BM_PSP_CMD_LOAD_TOC,
-        (uint64_t)(uintptr_t)toc->data_ptr,
-        toc->data_size);
+        (uint64_t)(uintptr_t)(toc->data_ptr + toc->ucode_offset),
+        toc->ucode_size);
     psp_push_frame(ring, &cmd_pool[ci++]);
 
     /* 2. SETUP_TMR */
@@ -368,13 +384,13 @@ int bm_rdna2_psp_stage_bringup(
         tmr_size);
     psp_push_frame(ring, &cmd_pool[ci++]);
 
-    /* 3. Optional LOAD_ASD */
+    /* 3. Optional LOAD_ASD (unwraps psp_firmware_header_v1_0 when present) */
     if (asd) {
         psp_fill_cmd_addr_size(
             &cmd_pool[ci],
             BM_PSP_CMD_LOAD_ASD,
-            (uint64_t)(uintptr_t)asd->data_ptr,
-            asd->data_size);
+            (uint64_t)(uintptr_t)(asd->data_ptr + asd->ucode_offset),
+            asd->ucode_size);
         psp_push_frame(ring, &cmd_pool[ci++]);
     }
 
@@ -401,5 +417,138 @@ int bm_rdna2_psp_stage_bringup(
     if (out_staged_cmds) {
         *out_staged_cmds = ci;
     }
+    return BM_OK;
+}
+
+static int psp_poll_c2p_ready(
+    const struct bm_rdna2_mmio_ops * mmio,
+    uint32_t reg_dw,
+    uint32_t poll_iters,
+    uint32_t * out_val)
+{
+    uint32_t val = 0u;
+    for (uint32_t iter = 0u; iter < poll_iters; ++iter) {
+        val = mmio->read32(mmio->ctx, reg_dw);
+        if ((val & BM_PSP_C2PMSG_READY_BIT) != 0u) {
+            if (out_val) *out_val = val;
+            return BM_OK;
+        }
+        if (mmio->udelay) {
+            mmio->udelay(mmio->ctx, BM_PSP_POLL_STEP_US);
+        }
+    }
+    if (out_val) *out_val = val;
+    return BM_ERR_IO;
+}
+
+int bm_rdna2_psp_mmio_submit_bringup(
+    const struct bm_rdna2_mmio_ops * mmio,
+    struct bm_psp_ring * ring,
+    struct bm_psp_cmd_buf * cmd_pool,
+    uint32_t n_staged,
+    uint32_t poll_iters,
+    struct bm_psp_mmio_result * out_res)
+{
+    if (out_res) {
+        bm_memset(out_res, 0, sizeof(*out_res));
+    }
+    if (!mmio || !mmio->read32 || !mmio->write32 ||
+        !ring || !ring->frames || !ring->fence_mem || !cmd_pool ||
+        n_staged == 0u || n_staged > BM_PSP_MAX_STAGED_CMDS ||
+        n_staged > bm_rdna2_psp_ring_pending(ring) ||
+        poll_iters == 0u) {
+        return BM_ERR_ARG;
+    }
+
+    /* 1. Wait for Van Gogh PSP v11.5 bootloader readiness on C2PMSG_35 */
+    uint32_t bl_val = 0u;
+    if (psp_poll_c2p_ready(mmio, BM_RDNA2_MM_MP0_SMN_C2PMSG_35, poll_iters, &bl_val) != BM_OK) {
+        if (out_res) {
+            out_res->bl_ready_reg = bl_val;
+            out_res->timed_out = 1u;
+        }
+        return BM_ERR_GPU;
+    }
+    if (out_res) {
+        out_res->bl_ready_reg = bl_val;
+    }
+
+    /* 2. Program PSP KM ring descriptor (C2PMSG_69..71) and trigger ring create (C2PMSG_64) */
+    const uint64_t ring_pa = (uint64_t)(uintptr_t)ring->frames;
+    const uint32_t ring_bytes = ring->capacity * (uint32_t)sizeof(struct bm_psp_rb_frame);
+    mmio->write32(mmio->ctx, BM_RDNA2_MM_MP0_SMN_C2PMSG_69, (uint32_t)(ring_pa & 0xFFFFFFFFull));
+    mmio->write32(mmio->ctx, BM_RDNA2_MM_MP0_SMN_C2PMSG_70, (uint32_t)(ring_pa >> 32));
+    mmio->write32(mmio->ctx, BM_RDNA2_MM_MP0_SMN_C2PMSG_71, ring_bytes);
+    mmio->write32(mmio->ctx, BM_RDNA2_MM_MP0_SMN_C2PMSG_64,
+                  (BM_PSP_RING_TYPE_KM << BM_PSP_RING_CREATE_SHIFT));
+
+    uint32_t ring_ctrl = 0u;
+    if (psp_poll_c2p_ready(mmio, BM_RDNA2_MM_MP0_SMN_C2PMSG_64, poll_iters, &ring_ctrl) != BM_OK) {
+        if (out_res) {
+            out_res->ring_ctrl_reg = ring_ctrl;
+            out_res->timed_out = 1u;
+        }
+        return BM_ERR_GPU;
+    }
+    if (out_res) {
+        out_res->ring_ctrl_reg = ring_ctrl;
+    }
+    if ((ring_ctrl & BM_PSP_C2PMSG_STATUS_MASK) != 0u) {
+        return BM_ERR_GPU;
+    }
+
+    /* Reset doorbell wptr to 0 before ringing staged frames */
+    mmio->write32(mmio->ctx, BM_RDNA2_MM_MP0_SMN_C2PMSG_67, 0u);
+
+    /* 3. Submit each staged command frame sequentially via C2PMSG_67 (wptr in dwords) */
+    const uint32_t frame_dwords = (uint32_t)(sizeof(struct bm_psp_rb_frame) / sizeof(uint32_t));
+    for (uint32_t i = 0u; i < n_staged; ++i) {
+        const uint32_t slot = ring->rptr & ring->mask;
+        const uint32_t expected_fence = ring->frames[slot].fence_value;
+        const uint32_t cmd_id = cmd_pool[i].cmd_id;
+        if (expected_fence == 0u) {
+            return BM_ERR_GPU;
+        }
+        if (out_res) {
+            out_res->last_cmd_id = cmd_id;
+        }
+
+        const uint32_t next_wptr_dw = ((slot + 1u) & ring->mask) * frame_dwords;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        mmio->write32(mmio->ctx, BM_RDNA2_MM_MP0_SMN_C2PMSG_67, next_wptr_dw);
+
+        uint32_t done = 0u;
+        for (uint32_t iter = 0u; iter < poll_iters; ++iter) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (*ring->fence_mem >= expected_fence) {
+                done = 1u;
+                break;
+            }
+            if (mmio->udelay) {
+                mmio->udelay(mmio->ctx, BM_PSP_POLL_STEP_US);
+            }
+        }
+        if (!done) {
+            if (out_res) {
+                out_res->timed_out = 1u;
+            }
+            return BM_ERR_GPU;
+        }
+
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const uint32_t status = cmd_pool[i].resp_status;
+        if (out_res) {
+            out_res->last_resp_status = status;
+        }
+        if (status != 0u) {
+            return BM_ERR_GPU;
+        }
+
+        ring->rptr += 1u;
+        if (out_res) {
+            out_res->cmds_completed += 1u;
+        }
+    }
+
     return BM_OK;
 }
