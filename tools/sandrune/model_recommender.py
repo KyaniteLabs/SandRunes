@@ -1163,11 +1163,14 @@ def _runtime_overhead_gib(weights_gib: float) -> float:
 def _compatible_kv_candidates(
     head_dim: int,
     requested_kv: str,
+    *,
+    prefer_f16_tiny_kv: bool = False,
 ) -> tuple[str, ...]:
     if requested_kv != "auto":
         return (requested_kv,) if is_kv_type_compatible(requested_kv, head_dim) else ()
-    # Prefer standard q8_0 / iq4_nl first; also evaluate sph3_kv / sph2_kv when head_dim % 128 == 0.
-    cands = ["q8_0", "iq4_nl"]
+    # Prefer lossless f16 KV first when the model's f16 KV footprint is tiny (<= 0.50 GiB),
+    # avoiding quantized-KV FlashAttention overhead on sparse-KV / SWA / hybrid models.
+    cands = ["f16", "q8_0", "iq4_nl"] if prefer_f16_tiny_kv else ["q8_0", "iq4_nl"]
     if is_kv_type_compatible("sph3_kv", head_dim):
         cands.append("sph3_kv")
     if is_kv_type_compatible("sph2_kv", head_dim):
@@ -1231,7 +1234,14 @@ def recommend_models(
         if task_norm not in ("general", "all") and task_norm not in model.tasks:
             continue
 
-        kv_cands = _compatible_kv_candidates(model.head_dim, kv_norm)
+        f16_kv_probe = estimate_kv_cache_gib(
+            model.n_layers, model.full_attn_frac, model.n_kv_heads, model.head_dim, ctx, "f16"
+        )
+        kv_cands = _compatible_kv_candidates(
+            model.head_dim,
+            kv_norm,
+            prefer_f16_tiny_kv=(f16_kv_probe <= 0.60),
+        )
         if not kv_cands:
             continue
 

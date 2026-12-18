@@ -89,6 +89,7 @@ package() {
   install -dm755 "${pkgdir}/usr/share/sandrune/python/tools/sandrune/evolve"
   install -dm755 "${pkgdir}/usr/share/sandrune/python/tools/sandrune/verify_spirv"
   install -Dm644 tools/sandrune/model_recommender.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/model_recommender.py"
+  install -Dm644 tools/sandrune/roofline_ceiling.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/roofline_ceiling.py"
   install -Dm644 tools/sandrune/code_mode.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/code_mode.py"
   install -Dm644 tools/sandrune/mesh.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/mesh.py"
   install -Dm644 tools/sandrune/ui_server.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/ui_server.py"
