@@ -1,6 +1,6 @@
 # SandRunes Engineering Docs Hub: Cross-Vendor Vulkan, Evolve & Bare-Metal AI Inference
 
-Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, multi-platform & bare-metal guides, formal verification suites, and CLI/TUI control-plane references for **SandRunes** (`KyaniteLabs/SandRunes`, `v0.8.1`) across Apple Silicon (`M1`-`M4` Linux Honeykrisp & macOS Metal/MoltenVK/KosmicKrisp), NVIDIA Turing+ & Jetson Orin `sm_87`, AMD RDNA2 (`RADV`), Intel UHD Gen9 (`ANV`), Windows, Android NDK, iOS/iPadOS, and OS-less Bare-Metal UEFI (`x86-64` & `ARM64` SMP).
+Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, multi-platform & bare-metal guides, formal verification suites, and CLI/TUI control-plane references for **SandRunes** (`KyaniteLabs/SandRunes`, `v0.9.0`) across Apple Silicon (`M1`-`M4` Linux Honeykrisp & macOS Metal/MoltenVK/KosmicKrisp), NVIDIA Turing+ & Jetson Orin `sm_87`, AMD RDNA2 (`RADV`), Intel UHD Gen9 (`ANV`), Windows, Android NDK, iOS/iPadOS, and OS-less Bare-Metal UEFI (`x86-64` & `ARM64` SMP).
 
 > **Agent-First Manifest:** See [`docs/sandrune/llms.txt`](llms.txt) or the repo-root [`llms.txt`](../../llms.txt) for an `llmstxt.org`-formatted map of SandRunes documents, patches, verifiers, and recipes.
 
@@ -22,7 +22,7 @@ Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, m
 | **How do I benchmark vs stock Vulkan or profile GPU registers/spills?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune) | `sandrune bench <model.gguf> --compare-stock` and `sandrune prof <model.gguf>` (`SANDRUNE_PROF=1`) |
 | **How do I accelerate `whisper.cpp` / `sd.cpp` with SandRunes?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune) | `sandrune preload [--coopmat] -- <command> [args...]` |
 | **How do I package SandRunes on Arch / Omarchy?** | [`tools/sandrune/omarchy/PKGBUILD`](../../tools/sandrune/omarchy/PKGBUILD) | `makepkg -si` inside [`tools/sandrune/omarchy/`](../../tools/sandrune/omarchy) |
-| **Where is the SandRunes C++/GLSL Vulkan backend source?** | [`ggml-vulkan.cpp`](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp) | Repo root (`v0.8.1`) |
+| **Where is the SandRunes C++/GLSL Vulkan backend source?** | [`ggml-vulkan.cpp`](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp) | Repo root (`v0.9.0`) |
 
 ---
 
@@ -30,7 +30,7 @@ Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, m
 
 - **[SandRunes Benchmarks (`BENCHMARKS.md`)](../../BENCHMARKS.md)**: Clean mid-December 2026 mainstream model speeds across all 6 hardware targets (`Qwen4-35B-A3B` on 16 GB Steam Deck, M4 Metal vs MoltenVK vs KosmicKrisp, M1 Pro `0x6f`, M1 8 GB, Intel Gen9, RTX 2060), Steam Deck Arch vs Bare-Metal comparison, and official manufacturer sampling table.
 - **[SandRunes README (`README.md`)](../../README.md)**: Cross-vendor headline results, `SandRunes-Evolve` overview, multi-platform & bare-metal support, architecture diagram, honest falsifications, verified benchmarks, and FAQ.
-- **[Changelog (`CHANGELOG.md`)](../../CHANGELOG.md)**: Release history and `v0.8.1` engineering summary.
+- **[Changelog (`CHANGELOG.md`)](../../CHANGELOG.md)**: Release history and `v0.9.0` engineering summary.
 - **[Agent Guide (`AGENTS.md`)](../../AGENTS.md)**: Machine-first repo map, build/test/bench/formal commands, environment variable reference, and non-negotiable hardware invariants.
 - **[SandRunes-Evolve Engine (`tools/sandrune/evolve/README.md`)](../../tools/sandrune/evolve/README.md)**: Constrained MAP-Elites, `GF(2)` memory layout search, persistent ABBA/BAAB `vk_runner.cpp`, 5-fold CV Online Ridge surrogate, Kill Gate verification, and idempotent per-device patch export.
 - **[Bare-Metal UEFI Mode (`baremetal/README.md`)](../../baremetal/README.md)** and **[Steam Deck Guide (`baremetal/docs/STEAMDECK-BAREMETAL.md`)](../../baremetal/docs/STEAMDECK-BAREMETAL.md)**: Freestanding `BOOTX64.EFI` and `BOOTAA64.EFI` OS-less LLM runtimes with SMP, strict W^X paging, PCIe ECAM/GPU probe, and native CPU Evolve.
@@ -43,10 +43,10 @@ Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, m
 
 ## CLI, TUI, Verification & Packaging
 
-- **[`tools/sandrune/sandrune`](../../tools/sandrune/sandrune)** (alias: [`sandrunes`](../../tools/sandrune/sandrunes)): Multi-GPU cross-platform control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `preload`, `bootstrap`, `baremetal`, `ui`).
+- **[`tools/sandrune/sandrune`](../../tools/sandrune/sandrune)** (alias: [`sandrunes`](../../tools/sandrune/sandrunes)): Multi-GPU cross-platform control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `peers`, `preload`, `bootstrap`, `baremetal`, `ui`).
 - **[`tools/sandrune/sandrune-tui`](../../tools/sandrune/sandrune-tui)** (alias: [`sandrunes-tui`](../../tools/sandrune/sandrunes-tui)) & **[`tools/sandrune/ui_server.py`](../../tools/sandrune/ui_server.py)**: Pure-stdlib `curses` Silica Reticle dashboard (`--once` headless snapshot mode, Braille standing-wave renderer, vendor-agnostic `hwmon`/`nvidia-smi`/Darwin telemetry, active units, model inventory) plus strictly opt-in `sandrune ui` localhost web GUI.
 - **[`tools/sandrune/verify_formal.py`](../../tools/sandrune/verify_formal.py)** and **[`tools/sandrune/preflight_check.py`](../../tools/sandrune/preflight_check.py)**: `14/14` core formal/property checks (`10` Z3 SMT models covering `0x6f`, `Q1_0`, `IQ4_XS` `1/16` prescale, `COOPMAT_STAGE_ALIAS_BUF_A`, `COOPMAT_B_ROW_MAJOR`, and DP4A `uvec4`; `55`-state BFS `VkPipelineCache` check; `2` SymPy checks; `2,500` Hypothesis CLI fuzz cases) plus `10` standalone Z3/SymPy/Hypothesis verifiers (`verify_fwht_kq.py`, `verify_q4_0_sb8.py`, `verify_q5_0_fp16.py`, `verify_iq3_dp4a.py`, `verify_mxfp4_sb16.py`, `verify_batch3.py`, `verify_gdn_chunk16.py`, `verify_agx_pipeline.py`, `verify_vk_fusion.py`, `verify_qwen4_1m_wins.py`) and compiled-SPIR-V verification under [`tools/sandrune/verify_spirv/`](../../tools/sandrune/verify_spirv).
-- **[`tools/sandrune/omarchy/`](../../tools/sandrune/omarchy)** and **[`tools/sandrune/recipes/`](../../tools/sandrune/recipes/README.md)**: Waybar/Hyprland drop-ins, Arch `PKGBUILD` (`v0.8.0`), and 16 GiB MacBook TOML presets.
+- **[`tools/sandrune/omarchy/`](../../tools/sandrune/omarchy)** and **[`tools/sandrune/recipes/`](../../tools/sandrune/recipes/README.md)**: Waybar/Hyprland drop-ins, Arch `PKGBUILD` (`v0.9.0`), and 16 GiB MacBook TOML presets.
 
 ---
 
