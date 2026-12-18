@@ -356,10 +356,16 @@ struct bm_rdna2_state {
     uint64_t mqd_phys;
     uint64_t rptr_phys;
     uint64_t wptr_phys;
+    uint64_t psp_ring_phys;
+    uint64_t psp_tmr_phys;
     uint32_t mqd_ready;
     uint32_t pm4_ring_ready;
     uint32_t smoke_packets;
     uint32_t smoke_dwords;
+    uint32_t psp_bundle_verified;
+    uint32_t psp_components;
+    uint32_t psp_cmds_staged;
+    uint32_t psp_ring_ready;
 };
 
 /* Pre-assembled native RDNA2 (gfx1033) Wave32 compute kernels (256-byte aligned) */

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -343,6 +344,7 @@ def _run_hosted_core_tests(out_dir: Path, cases: list[tuple[Path, Path, Path]]) 
         _BM_ROOT / "core" / "console.c",
         _BM_ROOT / "gpu" / "gpu.c",
         _BM_ROOT / "gpu" / "amd_rdna2_pm4.c",
+        _BM_ROOT / "gpu" / "amd_rdna2_psp.c",
         _BM_ROOT / "arch" / "x86_64" / "acpi.c",
         _BM_ROOT / "arch" / "x86_64" / "pci.c",
         _BM_ROOT / "arch" / "x86_64" / "paging.c",
@@ -617,6 +619,111 @@ def cmd_test(args: argparse.Namespace) -> int:
     return 0
 
 
+def _validate_amd_common_ucode_hdr(data: bytes, label: str) -> tuple[int, int, int]:
+    if len(data) < 32:
+        raise SystemExit(f"ERROR: {label} is smaller than 32-byte AMD common_firmware_header ({len(data)} bytes)")
+    size_bytes, hdr_size, hdr_ver_major, _hdr_ver_minor, _ip_maj, _ip_min, ucode_ver, ucode_size, ucode_off, _crc = (
+        struct.unpack_from("<IIHHHHIIII", data, 0)
+    )
+    if hdr_ver_major == 0 or hdr_size < 32:
+        raise SystemExit(f"ERROR: {label} has invalid AMD firmware header (major={hdr_ver_major}, hdr_size={hdr_size})")
+    if size_bytes < hdr_size or size_bytes > len(data):
+        raise SystemExit(f"ERROR: {label} size_bytes={size_bytes} exceeds file size={len(data)}")
+    if ucode_size == 0 or ucode_off < hdr_size or (ucode_off + ucode_size) > size_bytes:
+        raise SystemExit(
+            f"ERROR: {label} ucode extent [{ucode_off}..{ucode_off + ucode_size}) invalid for size_bytes={size_bytes}"
+        )
+    return ucode_off, ucode_size, ucode_ver
+
+
+def cmd_pack_fw(args: argparse.Namespace) -> int:
+    out_path = Path(args.out).resolve()
+    _reject_ctrl(str(out_path), "--out")
+    if str(out_path).startswith("/dev/"):
+        raise SystemExit(f"ERROR: --out cannot target a device path: {out_path}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    vendor_id = int(args.vendor, 0)
+    device_id = int(args.device, 0)
+    if not (0 < vendor_id <= 0xFFFF) or not (0 <= device_id <= 0xFFFF):
+        raise SystemExit("ERROR: --vendor and --device must be valid 16-bit PCI IDs")
+
+    # (fw_type, arg_val, label, requires_amd_hdr)
+    specs = [
+        (0xFE, args.toc, "PSP_TOC", False),
+        (0xFD, args.asd, "PSP_ASD", False),
+        (13, args.rlc, "RLC_G", True),
+        (5, args.mec, "CP_MEC_ME1", True),
+        (6, args.mec2, "CP_MEC_ME2", True),
+        (14, args.sdma, "SDMA0", True),
+    ]
+
+    entries: list[tuple[int, str, bytes, int, bytes]] = []
+    for fw_type, raw_path, label, need_hdr in specs:
+        if not raw_path:
+            continue
+        src = _require_ordinary_file(Path(raw_path).resolve(), f"--{label.lower()}")
+        if Path(raw_path).is_symlink():
+            raise SystemExit(f"ERROR: symlink not permitted for {label}: {raw_path}")
+        blob = src.read_bytes()
+        if not blob:
+            raise SystemExit(f"ERROR: empty firmware component for {label}: {src}")
+        ucode_ver = 0
+        if need_hdr:
+            _, _, ucode_ver = _validate_amd_common_ucode_hdr(blob, label)
+        entries.append((fw_type, label, blob, ucode_ver, hashlib.sha256(blob).digest()))
+
+    present_types = {e[0] for e in entries}
+    if not {0xFE, 13, 5}.issubset(present_types):
+        raise SystemExit("ERROR: Van Gogh SRFW v2 bundle requires --toc, --rlc, and --mec")
+
+    table_end = 16 + len(entries) * 48
+    cur_off = (table_end + 255) & ~255
+    toc_bytes = bytearray(struct.pack("<IIII", 0x32424756, len(entries), 0, 0))
+    body = bytearray()
+    manifest_entries = []
+
+    for fw_type, label, blob, ucode_ver, digest in entries:
+        pad = cur_off - (table_end + len(body))
+        if pad > 0:
+            body.extend(b"\x00" * pad)
+        toc_bytes.extend(struct.pack("<IIII", fw_type, cur_off, len(blob), ucode_ver))
+        toc_bytes.extend(digest)
+        body.extend(blob)
+        manifest_entries.append({
+            "label": label,
+            "fw_type": fw_type,
+            "offset": cur_off,
+            "size": len(blob),
+            "ucode_version": ucode_ver,
+            "sha256": digest.hex(),
+        })
+        cur_off = ((cur_off + len(blob)) + 255) & ~255
+
+    payload = bytes(toc_bytes) + bytes(body)
+    payload_sha = hashlib.sha256(payload).digest()
+    srfw_hdr = struct.pack("<IIHHI", 0x57465253, 2, vendor_id, device_id, len(payload)) + payload_sha
+    bundle = srfw_hdr + payload
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    tmp_path.write_bytes(bundle)
+    os.replace(tmp_path, out_path)
+
+    receipt = {
+        "format": "SRFW-v2",
+        "vendor_id": f"0x{vendor_id:04x}",
+        "device_id": f"0x{device_id:04x}",
+        "total_bytes": len(bundle),
+        "payload_bytes": len(payload),
+        "bundle_sha256": hashlib.sha256(bundle).hexdigest(),
+        "payload_sha256": payload_sha.hex(),
+        "components": manifest_entries,
+    }
+    manifest_path = out_path.with_suffix(".manifest.json")
+    manifest_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(receipt, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="sandrune baremetal", description="SandRunes Bare-Metal Mode toolchain")
     sub = ap.add_subparsers(dest="bm_cmd", required=True)
@@ -652,6 +759,18 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--fixture", required=True)
     pt.add_argument("--out", required=True)
     pt.set_defaults(fn=cmd_test)
+
+    pf = sub.add_parser("pack-fw", help="Pack verified AMD Van Gogh microcode into SRFW v2 GPU.BIN")
+    pf.add_argument("--toc", required=True, help="Path to vangogh_toc.bin")
+    pf.add_argument("--rlc", required=True, help="Path to vangogh_rlc.bin")
+    pf.add_argument("--mec", required=True, help="Path to vangogh_mec.bin (ME1)")
+    pf.add_argument("--asd", default=None, help="Optional path to vangogh_asd.bin")
+    pf.add_argument("--mec2", default=None, help="Optional path to vangogh_mec2.bin (ME2)")
+    pf.add_argument("--sdma", default=None, help="Optional path to vangogh_sdma.bin")
+    pf.add_argument("--vendor", default="0x1002", help="PCI vendor ID (default 0x1002)")
+    pf.add_argument("--device", default="0x163f", help="PCI device ID (default 0x163f Van Gogh)")
+    pf.add_argument("--out", required=True, help="Output GPU.BIN path")
+    pf.set_defaults(fn=cmd_pack_fw)
 
     return ap
 

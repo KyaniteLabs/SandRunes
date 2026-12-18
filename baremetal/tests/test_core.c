@@ -1476,6 +1476,303 @@ static int test_rdna2_pm4_mqd_and_probe(void) {
     return 1;
 }
 
+static void make_fake_amd_ucode(uint8_t * buf, size_t total_len, uint32_t ucode_ver) {
+    memset(buf, 0xA5, total_len);
+    const uint32_t hdr_size = 64u;
+    const uint32_t ucode_off = 64u;
+    const uint32_t ucode_sz = (uint32_t)(total_len - ucode_off);
+    const uint32_t sz_bytes = (uint32_t)total_len;
+    const uint16_t hdr_maj = 2u;
+    const uint16_t hdr_min = 0u;
+    const uint16_t ip_maj = 10u;
+    const uint16_t ip_min = 3u;
+    const uint32_t crc = 0u;
+    memcpy(buf + 0u, &sz_bytes, 4);
+    memcpy(buf + 4u, &hdr_size, 4);
+    memcpy(buf + 8u, &hdr_maj, 2);
+    memcpy(buf + 10u, &hdr_min, 2);
+    memcpy(buf + 12u, &ip_maj, 2);
+    memcpy(buf + 14u, &ip_min, 2);
+    memcpy(buf + 16u, &ucode_ver, 4);
+    memcpy(buf + 20u, &ucode_sz, 4);
+    memcpy(buf + 24u, &ucode_off, 4);
+    memcpy(buf + 28u, &crc, 4);
+}
+
+static size_t build_srfw_v2_bundle(
+    uint8_t * out,
+    size_t out_cap,
+    int include_asd,
+    int include_mec1)
+{
+    uint8_t toc_blob[128];
+    uint8_t asd_blob[128];
+    uint8_t rlc_blob[192];
+    uint8_t mec1_blob[192];
+    memset(toc_blob, 0x11, sizeof(toc_blob));
+    memset(asd_blob, 0x22, sizeof(asd_blob));
+    make_fake_amd_ucode(rlc_blob, sizeof(rlc_blob), 0x00000105u);
+    make_fake_amd_ucode(mec1_blob, sizeof(mec1_blob), 0x00000037u);
+
+    const uint32_t types[4] = {
+        BM_PSP_FW_TYPE_PSP_TOC,
+        BM_PSP_FW_TYPE_PSP_ASD,
+        BM_PSP_FW_TYPE_RLC_G,
+        BM_PSP_FW_TYPE_CP_MEC_ME1
+    };
+    const uint8_t * ptrs[4] = { toc_blob, asd_blob, rlc_blob, mec1_blob };
+    const uint32_t sizes[4] = {
+        (uint32_t)sizeof(toc_blob),
+        (uint32_t)sizeof(asd_blob),
+        (uint32_t)sizeof(rlc_blob),
+        (uint32_t)sizeof(mec1_blob)
+    };
+    const uint32_t vers[4] = { 1u, 2u, 0x105u, 0x37u };
+    const int keep[4] = { 1, include_asd, 1, include_mec1 };
+
+    uint32_t n_ent = 0u;
+    for (int i = 0; i < 4; ++i) {
+        if (keep[i]) n_ent++;
+    }
+
+    const uint32_t table_end = BM_RDNA2_FW_BUNDLE_HDR_SIZE + n_ent * BM_RDNA2_FW_ENTRY_SIZE;
+    uint32_t cur_off = (table_end + 255u) & ~255u;
+    const uint32_t total_payload = cur_off + n_ent * 256u;
+    const size_t total_len = BM_GPU_FW_HDR_SIZE + total_payload;
+    if (total_len > out_cap) {
+        return 0u;
+    }
+
+    memset(out, 0, total_len);
+    uint8_t * payload = out + BM_GPU_FW_HDR_SIZE;
+    const uint32_t bmagic = BM_RDNA2_FW_BUNDLE_MAGIC;
+    const uint32_t flags = 0u;
+    const uint32_t resv = 0u;
+    memcpy(payload + 0u, &bmagic, 4);
+    memcpy(payload + 4u, &n_ent, 4);
+    memcpy(payload + 8u, &flags, 4);
+    memcpy(payload + 12u, &resv, 4);
+
+    uint32_t idx = 0u;
+    for (int i = 0; i < 4; ++i) {
+        if (!keep[i]) continue;
+        uint8_t * ep = payload + BM_RDNA2_FW_BUNDLE_HDR_SIZE + idx * BM_RDNA2_FW_ENTRY_SIZE;
+        memcpy(ep + 0u, &types[i], 4);
+        memcpy(ep + 4u, &cur_off, 4);
+        memcpy(ep + 8u, &sizes[i], 4);
+        memcpy(ep + 12u, &vers[i], 4);
+        memcpy(payload + cur_off, ptrs[i], sizes[i]);
+        bm_sha256(payload + cur_off, sizes[i], ep + 16u);
+        cur_off += 256u;
+        idx++;
+    }
+
+    const uint32_t srfw_magic = BM_GPU_FW_MAGIC;
+    const uint32_t srfw_ver = BM_GPU_FW_VERSION_V2;
+    const uint16_t ven = BM_PCI_VENDOR_AMD;
+    const uint16_t did = BM_PCI_DEV_VANGOGH;
+    memcpy(out + 0u, &srfw_magic, 4);
+    memcpy(out + 4u, &srfw_ver, 4);
+    memcpy(out + 8u, &ven, 2);
+    memcpy(out + 10u, &did, 2);
+    memcpy(out + 12u, &total_payload, 4);
+    bm_sha256(payload, total_payload, out + 16u);
+    return total_len;
+}
+
+static int test_rdna2_psp_v2_bundle_and_ring(void) {
+    /* 1. AMD common_firmware_header validation */
+    {
+        uint8_t ucode[192];
+        make_fake_amd_ucode(ucode, sizeof(ucode), 0x42u);
+        uint32_t u_off = 0u, u_sz = 0u, u_ver = 0u;
+        if (bm_rdna2_validate_amd_ucode_hdr(ucode, sizeof(ucode), &u_off, &u_sz, &u_ver) != BM_OK ||
+            u_off != 64u || u_sz != 128u || u_ver != 0x42u) {
+            fprintf(stderr, "FAIL: valid AMD ucode hdr rejected\n");
+            return 0;
+        }
+        if (bm_rdna2_validate_amd_ucode_hdr(ucode, 16u, NULL, NULL, NULL) != BM_ERR_TRUNCATED) return 0;
+        /* Zero major version rejected */
+        ucode[8] = 0u; ucode[9] = 0u;
+        if (bm_rdna2_validate_amd_ucode_hdr(ucode, sizeof(ucode), NULL, NULL, NULL) != BM_ERR_GPU) return 0;
+        /* Out-of-bounds ucode extent rejected */
+        make_fake_amd_ucode(ucode, sizeof(ucode), 0x42u);
+        uint32_t bad_sz = 256u;
+        memcpy(ucode + 20u, &bad_sz, 4);
+        if (bm_rdna2_validate_amd_ucode_hdr(ucode, sizeof(ucode), NULL, NULL, NULL) != BM_ERR_TRUNCATED) return 0;
+    }
+
+    /* 2. SRFW v2 bundle parse + negative rejection */
+    uint8_t fw[2048];
+    const size_t fw_len = build_srfw_v2_bundle(fw, sizeof(fw), 1, 1);
+    if (fw_len == 0u) {
+        fprintf(stderr, "FAIL: build_srfw_v2_bundle failed\n");
+        return 0;
+    }
+
+    uint8_t whole_sha[32];
+    bm_sha256(fw, fw_len, whole_sha);
+    struct bm_gpu_fw_header hdr;
+    const uint8_t * payload = NULL;
+    if (bm_gpu_fw_verify(fw, fw_len, BM_PCI_VENDOR_AMD, BM_PCI_DEV_VANGOGH, whole_sha, &hdr, &payload) != BM_OK ||
+        hdr.version != BM_GPU_FW_VERSION_V2 || !payload) {
+        fprintf(stderr, "FAIL: SRFW v2 outer verification failed\n");
+        return 0;
+    }
+
+    struct bm_rdna2_fw_bundle bundle;
+    if (bm_rdna2_psp_parse_bundle(payload, hdr.payload_size, &bundle) != BM_OK ||
+        bundle.n_entries != 4u || !bundle.has_toc || !bundle.has_asd ||
+        !bundle.has_rlc || !bundle.has_mec1) {
+        fprintf(stderr, "FAIL: valid SRFW v2 bundle parse failed\n");
+        return 0;
+    }
+
+    /* Tamper inside component payload -> BM_ERR_HASH */
+    fw[BM_GPU_FW_HDR_SIZE + 256u] ^= 0x01u;
+    if (bm_rdna2_psp_parse_bundle(payload, hdr.payload_size, &bundle) != BM_ERR_HASH) {
+        fprintf(stderr, "FAIL: tampered v2 component SHA accepted\n");
+        return 0;
+    }
+    fw[BM_GPU_FW_HDR_SIZE + 256u] ^= 0x01u;
+
+    /* Missing CP_MEC_ME1 rejected */
+    {
+        uint8_t incomplete[2048];
+        const size_t inc_len = build_srfw_v2_bundle(incomplete, sizeof(incomplete), 1, 0);
+        struct bm_gpu_fw_header ihdr;
+        const uint8_t * ipayload = NULL;
+        if (bm_gpu_fw_verify(incomplete, inc_len, BM_PCI_VENDOR_AMD, BM_PCI_DEV_VANGOGH, NULL, &ihdr, &ipayload) != BM_OK) {
+            return 0;
+        }
+        struct bm_rdna2_fw_bundle ibundle;
+        if (bm_rdna2_psp_parse_bundle(ipayload, ihdr.payload_size, &ibundle) != BM_ERR_GPU) {
+            fprintf(stderr, "FAIL: v2 bundle missing CP_MEC_ME1 accepted\n");
+            return 0;
+        }
+    }
+
+    /* 3. PSP ring atomic OOM & valid staging sequence */
+    {
+        struct bm_psp_rb_frame frames[BM_PSP_RING_FRAMES];
+        struct bm_psp_cmd_buf cmds[BM_PSP_MAX_STAGED_CMDS];
+        volatile uint32_t fence_mem = 0u;
+        struct bm_psp_ring ring;
+        if (bm_rdna2_psp_ring_init(&ring, frames, BM_PSP_RING_FRAMES, &fence_mem) != BM_OK) return 0;
+
+        /* Re-parse clean bundle */
+        if (bm_rdna2_psp_parse_bundle(payload, hdr.payload_size, &bundle) != BM_OK) return 0;
+
+        /* Misaligned TMR rejected without mutating ring */
+        uint32_t staged = 99u;
+        if (bm_rdna2_psp_stage_bringup(&ring, cmds, BM_PSP_MAX_STAGED_CMDS, &bundle, 0x01000010ull, BM_PSP_TMR_DEFAULT_BYTES, &staged) != BM_ERR_ARG ||
+            bm_rdna2_psp_ring_pending(&ring) != 0u) {
+            fprintf(stderr, "FAIL: misaligned TMR not rejected atomically\n");
+            return 0;
+        }
+
+        /* Too-small command pool rejected atomically (needs 5: TOC + TMR + ASD + RLC + MEC1) */
+        if (bm_rdna2_psp_stage_bringup(&ring, cmds, 4u, &bundle, 0x01000000ull, BM_PSP_TMR_DEFAULT_BYTES, &staged) != BM_ERR_OOM ||
+            bm_rdna2_psp_ring_pending(&ring) != 0u) {
+            fprintf(stderr, "FAIL: small cmd pool not rejected atomically\n");
+            return 0;
+        }
+
+        if (bm_rdna2_psp_stage_bringup(&ring, cmds, BM_PSP_MAX_STAGED_CMDS, &bundle, 0x02000000ull, BM_PSP_TMR_DEFAULT_BYTES, &staged) != BM_OK ||
+            staged != 5u || bm_rdna2_psp_ring_pending(&ring) != 5u) {
+            fprintf(stderr, "FAIL: valid PSP bringup staging failed staged=%u\n", staged);
+            return 0;
+        }
+        if (cmds[0].cmd_id != BM_PSP_CMD_LOAD_TOC ||
+            cmds[1].cmd_id != BM_PSP_CMD_SETUP_TMR ||
+            cmds[2].cmd_id != BM_PSP_CMD_LOAD_ASD ||
+            cmds[3].cmd_id != BM_PSP_CMD_LOAD_IP_FW || cmds[3].param2 != BM_PSP_FW_TYPE_RLC_G || cmds[3].param3 != 128u ||
+            cmds[4].cmd_id != BM_PSP_CMD_LOAD_IP_FW || cmds[4].param2 != BM_PSP_FW_TYPE_CP_MEC_ME1 || cmds[4].param3 != 128u ||
+            frames[0].fence_value != 1u || frames[4].fence_value != 5u) {
+            fprintf(stderr, "FAIL: PSP staged command sequence mismatch\n");
+            return 0;
+        }
+    }
+
+    /* 4. End-to-end bm_gpu_probe_and_init with Van Gogh ECAM + SRFW v2 bundle */
+    {
+        const size_t ecam_sz = 1u << 20;
+        uint8_t * ecam_bus = (uint8_t *)calloc(1u, ecam_sz);
+        const size_t pt_pages = 32u;
+        uint8_t * pt_pool = (uint8_t *)aligned_alloc(4096u, pt_pages * 4096u);
+        uint8_t * arena_mem = (uint8_t *)aligned_alloc(4096u, 32768u);
+        if (!pt_pool || !arena_mem || !ecam_bus) {
+            free(ecam_bus); free(pt_pool); free(arena_mem);
+            return 0;
+        }
+        memset(pt_pool, 0, pt_pages * 4096u);
+        memset(arena_mem, 0, 32768u);
+        memset(ecam_bus, 0xFF, ecam_sz);
+
+        uint8_t * dev2 = ecam_bus + (2u << 15);
+        memset(dev2, 0, 256u);
+        uint16_t vid = BM_PCI_VENDOR_AMD, did = BM_PCI_DEV_VANGOGH, cmd = 0x0002u;
+        memcpy(dev2 + 0x00u, &vid, 2);
+        memcpy(dev2 + 0x02u, &did, 2);
+        memcpy(dev2 + 0x04u, &cmd, 2);
+        dev2[0x09u] = 0x00u; dev2[0x0Au] = 0x00u; dev2[0x0Bu] = BM_PCI_CLASS_DISPLAY; dev2[0x0Eu] = 0x00u;
+        uint32_t bar0_lo = 0x8000000Cu, bar0_hi = 0x00000000u;
+        uint32_t bar2_lo = 0x9000000Cu, bar2_hi = 0x00000000u;
+        uint32_t bar5_mmio = 0xFE400000u;
+        memcpy(dev2 + 0x10u, &bar0_lo, 4);
+        memcpy(dev2 + 0x14u, &bar0_hi, 4);
+        memcpy(dev2 + 0x18u, &bar2_lo, 4);
+        memcpy(dev2 + 0x1Cu, &bar2_hi, 4);
+        memcpy(dev2 + 0x24u, &bar5_mmio, 4);
+
+        struct bm_boot b;
+        memset(&b, 0, sizeof(b));
+        b.map_ok = 1u;
+        b.pat_uc_idx = 3u;
+        b.pt_phys = (uint64_t)(uintptr_t)pt_pool;
+        b.pt_pages = pt_pages;
+        b.cr3_phys = (uint64_t)(uintptr_t)pt_pool;
+        b.pt_pages_used = 1ull;
+        b.mcfg.mcfg_found = 1u;
+        b.mcfg.ecam_mapped = 1u;
+        b.mcfg.ecam_mapped_start_bus = 0u;
+        b.mcfg.ecam_mapped_end_bus = 0u;
+        b.mcfg.n_entries = 1u;
+        b.mcfg.entries[0].base_addr = (uint64_t)(uintptr_t)ecam_bus;
+        b.mcfg.entries[0].start_bus = 0u;
+        b.mcfg.entries[0].end_bus = 0u;
+        b.gop.fb_phys = 0x80000000ull;
+        b.gop.fb_size = 1280ull * 800ull * 4ull;
+        b.gpu_fw_present = 1u;
+        b.gpu_fw_status = BM_FW_LOADED;
+        b.gpu_fw_phys = (uint64_t)(uintptr_t)fw;
+        b.gpu_fw_size = fw_len;
+        bm_sha256(fw, fw_len, b.gpu_fw_sha256);
+
+        struct bm_arena arena = { arena_mem, 32768u, 0u };
+        struct bm_gpu_state gs;
+        if (bm_gpu_probe_and_init(&b, &arena, &gs) != BM_OK ||
+            gs.fw_verified != 1u || gs.mmio_mapped != 1u ||
+            !gs.rdna2.mqd_ready || !gs.rdna2.pm4_ring_ready ||
+            !gs.rdna2.psp_bundle_verified || !gs.rdna2.psp_ring_ready ||
+            gs.rdna2.psp_components != 4u || gs.rdna2.psp_cmds_staged != 5u ||
+            gs.rdna2.psp_ring_phys == 0ull || (gs.rdna2.psp_ring_phys & 0xFFFull) != 0ull ||
+            gs.gpu_ready != 0u ||
+            strcmp(gs.fallback_reason, "rdna2_psp_v2_staged_hw_fence_pending") != 0) {
+            fprintf(stderr, "FAIL: Van Gogh SRFW v2 probe reason=%s psp_ver=%u cmds=%u ready=%u\n",
+                    gs.fallback_reason ? gs.fallback_reason : "(null)",
+                    gs.rdna2.psp_bundle_verified, gs.rdna2.psp_cmds_staged, gs.gpu_ready);
+            free(ecam_bus); free(pt_pool); free(arena_mem);
+            return 0;
+        }
+        free(ecam_bus);
+        free(pt_pool);
+        free(arena_mem);
+    }
+
+    return 1;
+}
+
 static int test_arm64_madt_gicc_spcr_fdt(void) {
     /* 1. ACPI MADT GICC (type 11, 80 bytes per entry): 4 enabled + 1 dup + 1 disabled */
     uint8_t madt[44u + 6u * 80u];
@@ -2455,6 +2752,7 @@ int main(int argc, char ** argv) {
     if (!test_pci_ecam_gop_and_paging_uc()) return 1;
     if (!test_gpu_ring_and_fw_verify()) return 1;
     if (!test_rdna2_pm4_mqd_and_probe()) return 1;
+    if (!test_rdna2_psp_v2_bundle_and_ring()) return 1;
     if (!test_arm64_madt_gicc_spcr_fdt()) return 1;
     if (!test_scratch_width_2048()) return 1;
     if (!test_run_unaligned_vocab()) return 1;

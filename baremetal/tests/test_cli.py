@@ -131,7 +131,7 @@ class TestBaremetalCli(unittest.TestCase):
     def test_baremetal_help_and_validation(self) -> None:
         res = subprocess.run([sys.executable, str(_SANDRUNE_CLI), "baremetal", "--help"], text=True, capture_output=True)
         self.assertEqual(res.returncode, 0)
-        for cmd in ("doctor", "build", "image", "test"):
+        for cmd in ("doctor", "build", "image", "test", "pack-fw"):
             self.assertIn(cmd, res.stdout)
 
         # Control character rejection
@@ -154,6 +154,68 @@ class TestBaremetalCli(unittest.TestCase):
                 capture_output=True,
             )
             self.assertNotEqual(miss.returncode, 0)
+
+    def test_baremetal_pack_fw_roundtrip_and_negative(self) -> None:
+        import hashlib
+        import json
+        import struct
+
+        def fake_amd_ucode(total_len: int, ucode_ver: int) -> bytes:
+            hdr_size = 64
+            ucode_off = 64
+            ucode_sz = total_len - ucode_off
+            hdr = struct.pack(
+                "<IIHHHHIIII",
+                total_len, hdr_size, 2, 0, 10, 3, ucode_ver, ucode_sz, ucode_off, 0,
+            )
+            return hdr + b"\x00" * (hdr_size - len(hdr)) + (b"\x5a" * ucode_sz)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            toc = d / "vangogh_toc.bin"
+            rlc = d / "vangogh_rlc.bin"
+            mec = d / "vangogh_mec.bin"
+            asd = d / "vangogh_asd.bin"
+            toc.write_bytes(b"\x11" * 128)
+            asd.write_bytes(b"\x22" * 128)
+            rlc.write_bytes(fake_amd_ucode(192, 0x105))
+            mec.write_bytes(fake_amd_ucode(192, 0x37))
+            out_bin = d / "GPU.BIN"
+
+            res = subprocess.run(
+                [
+                    sys.executable, str(_SANDRUNE_CLI), "baremetal", "pack-fw",
+                    "--toc", str(toc), "--rlc", str(rlc), "--mec", str(mec),
+                    "--asd", str(asd), "--out", str(out_bin),
+                ],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            receipt = json.loads(res.stdout)
+            self.assertEqual(receipt["format"], "SRFW-v2")
+            self.assertEqual(len(receipt["components"]), 4)
+            raw = out_bin.read_bytes()
+            self.assertEqual(len(raw), receipt["total_bytes"])
+            magic, ver, ven, dev, psz = struct.unpack_from("<IIHHI", raw, 0)
+            self.assertEqual((magic, ver, ven, dev), (0x57465253, 2, 0x1002, 0x163F))
+            self.assertEqual(psz, len(raw) - 48)
+            self.assertEqual(hashlib.sha256(raw[48:]).hexdigest(), raw[16:48].hex())
+
+            # Negative: corrupt AMD ucode header rejected
+            bad_rlc = d / "bad_rlc.bin"
+            bad_rlc.write_bytes(b"\x00" * 64)
+            bad = subprocess.run(
+                [
+                    sys.executable, str(_SANDRUNE_CLI), "baremetal", "pack-fw",
+                    "--toc", str(toc), "--rlc", str(bad_rlc), "--mec", str(mec),
+                    "--out", str(d / "BAD.BIN"),
+                ],
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertFalse((d / "BAD.BIN").exists())
 
 
 if __name__ == "__main__":
