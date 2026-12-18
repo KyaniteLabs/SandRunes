@@ -480,6 +480,41 @@ class TestModelRecommender(unittest.TestCase):
         with self.assertRaises(ValueError):
             mr.rank_local_models([], hw_zero, kv_type="invalid_kv")
 
+    def test_muse_glimmer_15_catalog_sampling_and_fit(self) -> None:
+        self.assertEqual(mr.detect_sampling_family("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"), "MuseGlimmer")
+        self.assertEqual(mr.detect_sampling_family("muse_glimmer_1_5_iq3_xs.gguf"), "MuseGlimmer")
+        spec = mr.lookup_sampling_profile("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", task="coding", mode="auto")
+        self.assertIsNotNone(spec)
+        assert spec is not None
+        self.assertEqual(spec.temp, 1.0)
+        self.assertEqual(spec.top_p, 0.95)
+        self.assertEqual(spec.top_k, 64)
+        self.assertEqual(spec.min_p, 0.0)
+
+        # 24 GiB Apple M4 fits official Meta INT4-Q4_K (14.61 GiB) with tiny 3:1 SWA KV
+        hw_24g = mr.build_hardware_profile(
+            vk={"device": "Apple M4", "driver": "Metal", "coopmat": False, "int_dot": True},
+            mem={"total": 24.0, "available": 20.5},
+            vram_guard={"backend": "darwin_metal", "total_gib": 24.0, "free_gib": 20.5},
+            platform_name="darwin",
+        )
+        res_24g = mr.recommend_models(hw_24g, task="coding", min_tps=4.0, ctx=16384, top=20)
+        glimmer_24g = [r for r in res_24g["recommendations"] if r["model_id"] == "muse-glimmer-1.5-30b"]
+        self.assertTrue(glimmer_24g, "Expected Muse-Glimmer-1.5-30B to fit on 24 GiB M4")
+        self.assertEqual(glimmer_24g[0]["quant"], "INT4-Q4_K")
+
+        # 16 GiB unified memory fits compact IQ3_XS (11.3 GiB)
+        hw_16g = mr.build_hardware_profile(
+            vk={"device": "Apple M4", "driver": "Metal", "coopmat": False, "int_dot": True},
+            mem={"total": 16.0, "available": 14.5},
+            vram_guard={"backend": "darwin_metal", "total_gib": 16.0, "free_gib": 14.5},
+            platform_name="darwin",
+        )
+        res_16g = mr.recommend_models(hw_16g, task="coding", min_tps=5.0, ctx=8192, top=20)
+        glimmer_16g = [r for r in res_16g["recommendations"] if r["model_id"] == "muse-glimmer-1.5-30b"]
+        self.assertTrue(glimmer_16g, "Expected Muse-Glimmer-1.5-30B IQ3_XS to fit on 16 GiB")
+        self.assertEqual(glimmer_16g[0]["quant"], "IQ3_XS")
+
 
 if __name__ == "__main__":
     unittest.main()
