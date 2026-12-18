@@ -431,6 +431,11 @@ const state={
  runnerModel:'',
  runnerOnline:false,
  runnerModels:[],
+ meshPeers:[],
+ selectedPeerId:'',
+ peerAddAddr:'',
+ peerAddName:'',
+ peerAddMsg:'',
  runnerSystem:'You are a concise, precise engineering assistant.',
  runnerPrompt:'',
  runnerOutput:'',runnerTrace:'',traceMeta:'',
@@ -1430,17 +1435,33 @@ function evolveView(){
  </div>`
 }
 
+function activeMeshPeer(){
+ return state.selectedPeerId?(state.meshPeers.find(p=>p.id===state.selectedPeerId)||null):null
+}
 function cmHead(){
  const serveCmd=state.modelsData&&Array.isArray(state.modelsData.models)&&state.modelsData.models.length
   ?state.modelsData.models[0].serve_cmd
-  :'sandrune serve ~/models/model.gguf --alias local-model --port 8080 --foreground'
+  :'sandrune serve ~/models/model.gguf --alias local-model --port 8080 --foreground --share'
  const needsServer=state.cmMode!=='exec'
+ const peer=activeMeshPeer()
+ const peerReady=peer?!!peer.online:state.runnerOnline
+ const statusTxt=peer
+  ?(peer.online?`Fleet \xb7 ${peer.name} [${peer.transport}]`:`Fleet offline \xb7 ${peer.name}`)
+  :(state.runnerOnline?'llama-server reachable':'llama-server offline')
+ const peerOpts=state.meshPeers.filter(p=>!p.is_local).map(p=>{
+  const mdl=p.active_model||(p.models&&p.models[0])||'no model'
+  const lat=p.latency_ms!=null?` \xb7 ${p.latency_ms}ms`:''
+  const st=p.online?'':` (${p.status})`
+  return `<option value="${esc(p.id)}" ${state.selectedPeerId===p.id?'selected':''}>${esc(p.name)} [${esc(p.transport)}] \xb7 ${esc(mdl)}${esc(lat)}${esc(st)}</option>`
+ }).join('')
  return `<div class="runnerHead">
-   <span class="pill ${state.runnerOnline?'':'offline'}"><i></i>${state.runnerOnline?'llama-server reachable':'llama-server offline'}</span>
-   <label class="recCtl" style="text-transform:none;letter-spacing:0">endpoint <input data-focus-id="runner-url" class="fieldInp" data-runner="url" value="${esc(state.runnerUrl)}" placeholder="http://127.0.0.1:8080" aria-label="Local llama-server endpoint" style="min-height:44px;width:auto;min-width:160px;max-width:100%"></label>
-   <button data-focus-id="action-probe-runner" class="ghostBtn" data-action="probe-runner">${icon('refresh',14)}<span>Check endpoint</span></button>
+   <span class="pill ${peerReady?'':'offline'}"><i></i>${esc(statusTxt)}</span>
+   ${state.cmMode==='prompt'?`<label class="recCtl" style="text-transform:none;letter-spacing:0">node <select data-focus-id="mesh-peer" class="recSel" data-mesh="peer" aria-label="Inference node (local or fleet mesh peer)"><option value="" ${!state.selectedPeerId?'selected':''}>Local (${esc(state.runnerUrl.replace(/^https?:\/\//,''))})</option>${peerOpts}</select></label>`:''}
+   ${!peer?`<label class="recCtl" style="text-transform:none;letter-spacing:0">endpoint <input data-focus-id="runner-url" class="fieldInp" data-runner="url" value="${esc(state.runnerUrl)}" placeholder="http://127.0.0.1:8080" aria-label="Local llama-server endpoint" style="min-height:44px;width:auto;min-width:160px;max-width:100%"></label>`:''}
+   <button data-focus-id="action-probe-runner" class="ghostBtn" data-action="probe-runner">${icon('refresh',14)}<span>${peer?'Refresh mesh':'Check endpoint'}</span></button>
   </div>
-  ${needsServer&&!state.runnerOnline?`<div class="emptyBox"><b>No local llama-server detected at ${esc(state.runnerUrl)}</b>Start a local model server in your terminal, then click <strong>Check endpoint</strong>:<div class="cmdRow"><code>${esc(serveCmd)}</code><button data-focus-id="copy-endpoint" class="copyBtn" data-copy="${esc(serveCmd)}">${icon('copy',13)}<span>Copy serve</span></button></div></div>`:''}`
+  ${state.cmMode==='prompt'?`<details class="sdkDrawer"><summary data-focus-id="mesh-add-summary"><span>+ Add Tailnet / LAN peer</span><span class="badge">${state.meshPeers.filter(p=>!p.is_local&&p.online).length} online</span></summary><div class="runnerHead" style="padding:10px 0 4px"><input data-focus-id="mesh-addr" class="fieldInp" data-mesh-in="addr" value="${esc(state.peerAddAddr)}" placeholder="100.x.y.z:8080 or box.ts.net:8080" aria-label="Tailnet or LAN peer address" style="min-height:44px;flex:1;min-width:180px"><input data-focus-id="mesh-name" class="fieldInp" data-mesh-in="name" value="${esc(state.peerAddName)}" placeholder="Label (e.g. M4 Air)" aria-label="Peer label" style="min-height:44px;width:150px"><button data-focus-id="action-mesh-add" class="ghostBtn" data-action="mesh-add">Save peer</button></div>${state.peerAddMsg?`<div class="caption">${esc(state.peerAddMsg)}</div>`:''}</details>`:''}
+  ${needsServer&&!peerReady?`<div class="emptyBox"><b>${peer?('Mesh peer '+esc(peer.name)+' is unreachable'):('No local llama-server detected at '+esc(state.runnerUrl))}</b>Start a local or shared fleet server, then click <strong>${peer?'Refresh mesh':'Check endpoint'}</strong>:<div class="cmdRow"><code>${esc(serveCmd)}</code><button data-focus-id="copy-endpoint" class="copyBtn" data-copy="${esc(serveCmd)}">${icon('copy',13)}<span>Copy serve</span></button></div></div>`:''}`
 }
 function sdkDrawer(){
  const m=state.sdk
@@ -1727,10 +1748,12 @@ async function fetchJson(url,opts){
 async function syncAll(){
  if(location.protocol==='file:'){state.online=false;state.loading=false;paint();return}
  try{
-  const [st,md,fl,ev]=await Promise.all([
-   fetchJson('/api/status'),fetchJson('/api/models'),fetchJson('/api/fleet'),fetchJson('/api/evolve')
+  const [st,md,fl,ev,pr]=await Promise.all([
+   fetchJson('/api/status'),fetchJson('/api/models'),fetchJson('/api/fleet'),fetchJson('/api/evolve'),
+   fetchJson('/api/peers').catch(()=>({peers:[]}))
   ])
   state.status=st;state.modelsData=md;state.fleetData=fl;state.evolveData=ev
+  state.meshPeers=Array.isArray(pr&&pr.peers)?pr.peers:[]
   if(ev&&typeof ev.best_roof_pct==='number'&&ev.best_roof_pct>=98&&ev.best_roof_pct<=100){
    state.candidate=Number(ev.best_roof_pct.toFixed(1))
   }
@@ -1742,7 +1765,38 @@ async function syncAll(){
  paint()
 }
 
+async function refreshPeers(force){
+ try{
+  const pr=await fetchJson(force?'/api/peers?refresh=1':'/api/peers')
+  state.meshPeers=Array.isArray(pr&&pr.peers)?pr.peers:[]
+  const p=activeMeshPeer()
+  if(p){
+   state.runnerModel=p.active_model||(p.models&&p.models[0])||''
+   if(!state.runnerBusy)state.runnerStats=p.online?`Fleet \xb7 ${p.name} [${p.transport}] \xb7 ${state.runnerModel||'model'}`:`Fleet offline \xb7 ${p.name}`
+  }
+ }catch(_){}
+ paint()
+}
+async function addMeshPeer(){
+ const addr=state.peerAddAddr.trim()
+ if(!addr){state.peerAddMsg='Enter a Tailnet or LAN host:port';paint();return}
+ state.peerAddMsg='Saving peer...'
+ paint()
+ try{
+  const res=await postJson('/api/peers',{action:'add',address:addr,name:state.peerAddName.trim()||null})
+  state.peerAddAddr='';state.peerAddName=''
+  state.peerAddMsg='Saved '+(res.peer&&res.peer.name||addr)+'. Probing...'
+  await refreshPeers(true)
+  if(res.peer&&res.peer.id)state.selectedPeerId=res.peer.id
+  state.peerAddMsg='Saved and selected '+(res.peer&&res.peer.name||addr)
+ }catch(err){
+  state.peerAddMsg=String(err&&err.message||err)
+ }
+ paint()
+}
+
 async function probeRunner(){
+ if(activeMeshPeer()){await refreshPeers(true);return}
  const generation=++state.probeGeneration
  const base=state.runnerUrl.replace(/\/+$/,'').replace(/\/v1$/,'')
  try{
@@ -1831,16 +1885,19 @@ async function sendPrompt(){
  state.chatController=controller
  state.runnerBusy=true
  state.runnerOutput=state.runnerTrace=state.traceMeta=''
- state.runnerStats='Waiting for local llama-server'
+ const peer=state.selectedPeerId&&Array.isArray(state.meshPeers)?(state.meshPeers.find(p=>p.id===state.selectedPeerId)||null):null
+ state.runnerStats=peer?`Waiting for ${peer.name} [${peer.transport}]`:'Waiting for local llama-server'
  paint()
  const start=performance.now()
  let chunks=0,thoughts=0,total=null,done=false
  try{
+  const chatBody=peer
+   ?{peer_id:peer.id,model:state.runnerModel||peer.active_model||'local',system:state.runnerSystem,prompt:state.runnerPrompt}
+   :{server_url:state.runnerUrl,model:state.runnerModel,system:state.runnerSystem,prompt:state.runnerPrompt}
   const response=await fetch('/api/chat/stream',{
    mode:'same-origin',redirect:'error',signal:controller.signal,
    method:'POST',headers:{'Content-Type':'application/json',Accept:'text/event-stream'},
-   body:JSON.stringify({server_url:state.runnerUrl,model:state.runnerModel,
-    system:state.runnerSystem,prompt:state.runnerPrompt})
+   body:JSON.stringify(chatBody)
   })
   if(controller.signal.aborted)return
   if(!response.ok)throw new Error((await response.json()).detail||'HTTP '+response.status)
@@ -1925,6 +1982,7 @@ studio.addEventListener('click',e=>{
  if(d.action==='chat'){state.ws='runner';state.cmMode='prompt';paint('[data-runner="prompt"]');return}
  if(d.action==='refresh'){syncAll();return}
  if(d.action==='probe-runner'){probeRunner();return}
+ if(d.action==='mesh-add'){addMeshPeer();return}
  if(d.action==='send-prompt'){sendPrompt();return}
  if(d.action==='recommend-refresh'){loadRecommend(true);return}
  if(d.action==='cm-run'){runCode();return}
@@ -1964,9 +2022,25 @@ studio.addEventListener('input',e=>{
  if(ck==='code')state.cmCode=e.target.value
  else if(ck==='goal')state.cmGoal=e.target.value
  else if(ck==='model')state.cmModel=e.target.value
+ const mk=e.target.dataset.meshIn
+ if(mk==='addr')state.peerAddAddr=e.target.value
+ else if(mk==='name')state.peerAddName=e.target.value
 })
 
 studio.addEventListener('change',e=>{
+ if(e.target.dataset.mesh==='peer'){
+  state.selectedPeerId=e.target.value
+  const p=activeMeshPeer()
+  if(p){
+   state.runnerModel=p.active_model||(p.models&&p.models[0])||''
+   state.runnerStats=p.online?`Fleet \xb7 ${p.name} [${p.transport}] \xb7 ${state.runnerModel||'model'}`:`Fleet offline \xb7 ${p.name}`
+  }else{
+   state.runnerModel=state.runnerModels[0]||''
+   state.runnerStats=state.runnerOnline?('Connected \xb7 '+(state.runnerModel||'local model')):'Ready for local chat'
+  }
+  paint('[data-mesh="peer"]')
+  return
+ }
  const k=e.target.dataset.select
  if(k){
   if(k==='host'){state.activeHost=+e.target.value;state.activeKernel=0;state.reportIdx=0}

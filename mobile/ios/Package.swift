@@ -23,6 +23,7 @@ let package = Package(
             path: "Sources/SandruneKit",
             linkerSettings: [
                 .linkedFramework("Foundation"),
+                .linkedFramework("Network"),
                 .linkedFramework("Metal"),
                 .linkedFramework("MetalKit"),
                 .linkedFramework("AVFAudio"),

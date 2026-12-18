@@ -790,6 +790,9 @@ class LiveProbeProvider:
         self._cached_local_entries: list[dict[str, Any]] | None = None
         self._cached_local_entries_at: float = 0.0
         self._entries_lock = threading.Lock()
+        self._cached_peers: list[dict[str, Any]] | None = None
+        self._cached_peers_at: float = 0.0
+        self._peers_lock = threading.Lock()
 
     def _get_vulkan(self, tui: Any) -> Any:
         with self._vk_lock:
@@ -1109,6 +1112,83 @@ class LiveProbeProvider:
             "slc_note": "*SLC marks effective rates assisted by the system-level cache.",
         }
 
+    def get_peers(self, *, refresh: bool = False) -> dict[str, Any]:
+        mesh_mod = _load_mesh_module()
+        if mesh_mod is None:
+            return {"peers": [], "count": 0, "service_type": "_sandrune._tcp"}
+        now = time.monotonic()
+        with self._peers_lock:
+            if not refresh and self._cached_peers is not None and (now - self._cached_peers_at) < 15.0:
+                peers = list(self._cached_peers)
+            else:
+                peers = mesh_mod.discover_mesh_peers(
+                    include_mdns=True,
+                    include_tailnet=True,
+                    include_local=True,
+                    timeout_s=0.9,
+                    mdns_timeout_s=0.4,
+                )
+                self._cached_peers = list(peers)
+                self._cached_peers_at = now
+        return {
+            "peers": peers,
+            "count": len(peers),
+            "service_type": mesh_mod.MESH_SERVICE_TYPE,
+        }
+
+    def add_peer(self, address: str, *, name: str | None = None, token: str | None = None) -> dict[str, Any]:
+        mesh_mod = _load_mesh_module()
+        if mesh_mod is None:
+            raise RuntimeError("Mesh module unavailable")
+        ep = mesh_mod.parse_mesh_target(address)
+        saved = mesh_mod.save_mesh_peer(
+            ep["host"], ep["port"], name=name, scheme=ep["scheme"], token=token
+        )
+        with self._peers_lock:
+            self._cached_peers = None
+            self._cached_peers_at = 0.0
+        return saved
+
+    def remove_peer(self, target: str) -> bool:
+        mesh_mod = _load_mesh_module()
+        if mesh_mod is None:
+            raise RuntimeError("Mesh module unavailable")
+        removed = mesh_mod.remove_mesh_peer(target)
+        with self._peers_lock:
+            self._cached_peers = None
+            self._cached_peers_at = 0.0
+        return removed
+
+    def resolve_mesh_peer(self, peer_id: str) -> dict[str, Any]:
+        mesh_mod = _load_mesh_module()
+        if mesh_mod is None:
+            raise ValueError("Mesh module unavailable")
+        if not mesh_mod.is_valid_peer_id(peer_id):
+            raise ValueError("invalid peer_id")
+        peers = self.get_peers(refresh=False).get("peers") or []
+        try:
+            return mesh_mod.resolve_peer_for_chat(peer_id, peers)
+        except ValueError:
+            peers = self.get_peers(refresh=True).get("peers") or []
+            return mesh_mod.resolve_peer_for_chat(peer_id, peers)
+
+
+_mesh_import_lock = threading.Lock()
+
+
+@functools.lru_cache(maxsize=1)
+def _load_mesh_module():
+    with _mesh_import_lock:
+        for directory in _code_mode_search_dirs():
+            path = Path(directory) / "mesh.py"
+            if path.is_file():
+                spec = importlib.util.spec_from_file_location("_sandrune_mesh", path)
+                if spec and spec.loader:
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    return module
+        return None
+
 
 _stt_import_lock = threading.Lock()
 
@@ -1263,6 +1343,10 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, srv.provider.get_models(), head_only=head_only)
             elif route == "/api/fleet":
                 self._send_json(200, srv.provider.get_fleet(), head_only=head_only)
+            elif route == "/api/peers":
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                refresh = (qs.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                self._send_json(200, srv.provider.get_peers(refresh=refresh), head_only=head_only)
             elif route == "/api/evolve":
                 self._send_json(200, srv.provider.get_evolve(), head_only=head_only)
             elif route == "/api/recommend":
@@ -1302,7 +1386,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                     )
                     return
                 self._send_json(200, manifest, head_only=head_only)
-            elif route in CODE_POST_ROUTES or route == "/api/chat/stream":
+            elif route in CODE_POST_ROUTES or route in ("/api/chat/stream", "/api/peers"):
                 self._send_json(
                     405,
                     {"error": "method_not_allowed", "detail": "This route requires POST with a JSON body"},
@@ -1523,7 +1607,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"data: " + json.dumps(event).encode("ascii") + b"\n\n")
         self.wfile.flush()
 
-    def _handle_chat_stream(self) -> None:
+    def _handle_peers_post(self) -> None:
         if not _is_loopback_peer(self.client_address[0]):
             self.close_connection = True
             self._send_json(403, {"error": "loopback_only"})
@@ -1531,8 +1615,55 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         try:
             self._require_same_origin_json_post()
             body = self._read_json_object(CODE_MAX_BODY_BYTES)
-            _reject_unknown_fields(body, frozenset({"server_url", "model", "system", "prompt"}))
-            url = _validate_local_server_url(body.get("server_url"), CODE_DEFAULT_SERVER_URL)
+            _reject_unknown_fields(body, frozenset({"action", "address", "name", "token", "target"}))
+            action = str(body.get("action") or "").strip().lower()
+            srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
+            if action == "add":
+                addr = body.get("address")
+                if not isinstance(addr, str) or not addr.strip():
+                    raise ValueError("address is required")
+                name = body.get("name")
+                if name is not None and not isinstance(name, str):
+                    raise ValueError("name must be a string")
+                token = body.get("token")
+                if token is not None and not isinstance(token, str):
+                    raise ValueError("token must be a string")
+                saved = srv.provider.add_peer(addr, name=name, token=token)
+                self._send_json(200, {"ok": True, "action": "added", "peer": saved})
+                return
+            if action == "remove":
+                target = body.get("target")
+                if not isinstance(target, str) or not target.strip():
+                    raise ValueError("target is required")
+                removed = srv.provider.remove_peer(target)
+                self._send_json(200, {"ok": True, "action": "removed", "removed": removed})
+                return
+            raise ValueError("action must be 'add' or 'remove'")
+        except _RequestError as exc:
+            self._send_json(exc.status_code, exc.payload)
+        except (ValueError, RuntimeError) as exc:
+            self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
+
+    def _handle_chat_stream(self) -> None:
+        if not _is_loopback_peer(self.client_address[0]):
+            self.close_connection = True
+            self._send_json(403, {"error": "loopback_only"})
+            return
+        peer_token: str | None = None
+        try:
+            self._require_same_origin_json_post()
+            body = self._read_json_object(CODE_MAX_BODY_BYTES)
+            _reject_unknown_fields(body, frozenset({"server_url", "peer_id", "model", "system", "prompt"}))
+            raw_peer_id = body.get("peer_id")
+            if raw_peer_id not in (None, ""):
+                if not isinstance(raw_peer_id, str):
+                    raise ValueError("peer_id must be a string")
+                srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
+                resolved_peer = srv.provider.resolve_mesh_peer(raw_peer_id.strip())
+                url = resolved_peer["base_url"]
+                peer_token = resolved_peer.get("token")
+            else:
+                url = _validate_local_server_url(body.get("server_url"), CODE_DEFAULT_SERVER_URL)
             target = urllib.parse.urlsplit(url)
             messages = []
             if body.get("system") not in (None, ""):
@@ -1550,13 +1681,16 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
             return
 
-        # Direct loopback connection. Pin localhost to numeric loopback; never follow redirects or inherit proxies.
+        # Direct loopback or verified private/Tailnet peer connection; never follow redirects or inherit proxies.
         transport = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
         target_host = "127.0.0.1" if (target.hostname or "").lower() == "localhost" else target.hostname
         conn = transport(target_host, target.port, timeout=60)
+        req_headers = {"Content-Type": "application/json"}
+        if peer_token:
+            req_headers["Authorization"] = f"Bearer {peer_token}"
         streaming = False
         try:
-            conn.request("POST", "/v1/chat/completions", payload, {"Content-Type": "application/json"})
+            conn.request("POST", "/v1/chat/completions", payload, req_headers)
             with conn.getresponse() as response:
                 if response.status != 200 or response.headers.get_content_type() != "text/event-stream":
                     self._send_json(502, {"error": "upstream_error",
@@ -1618,6 +1752,9 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         if route == "/api/chat/stream":
             self._handle_chat_stream()
+            return
+        if route == "/api/peers":
+            self._handle_peers_post()
             return
         if route in CODE_POST_ROUTES:
             self._handle_code_post(route)

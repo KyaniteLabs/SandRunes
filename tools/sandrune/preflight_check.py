@@ -34,6 +34,8 @@ PY_FILES = [
     REPO / "tools/sandrune/sandrune",
     REPO / "tools/sandrune/sandrune-tui",
     REPO / "tools/sandrune/code_mode.py",
+    REPO / "tools/sandrune/mesh.py",
+    REPO / "tools/sandrune/test_mesh.py",
     REPO / "tools/sandrune/ui_server.py",
     REPO / "tools/sandrune/model_recommender.py",
     REPO / "tools/sandrune/bench_matrix.py",
@@ -259,6 +261,7 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
     required_pkg_assets = (
         "tools/sandrune/model_recommender.py",
         "tools/sandrune/code_mode.py",
+        "tools/sandrune/mesh.py",
         "tools/sandrune/ui_server.py",
         "tools/sandrune/ui_assets/index.html",
         "tools/sandrune/local_stt.py",
@@ -303,7 +306,7 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
         ui_issues: list[str] = []
         if "_is_loopback_bind_host" not in fn_calls.get("create_ui_server", set()):
             ui_issues.append("create_ui_server missing _is_loopback_bind_host check")
-        for handler in ("_handle_read", "_handle_code_post", "_handle_chat_stream", "_handle_stt"):
+        for handler in ("_handle_read", "_handle_code_post", "_handle_chat_stream", "_handle_peers_post", "_handle_stt"):
             syms = fn_calls.get(handler, set())
             if "_is_loopback_peer" not in syms and "client_address" not in syms:
                 ui_issues.append(f"{handler} missing loopback peer check")
