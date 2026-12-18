@@ -1,6 +1,6 @@
 # Maintainer: KyaniteLabs <maintainers@kyanitelabs.org>
 pkgname=sandrune-git
-pkgver=0.8.0.r0.g0000000
+pkgver=0.8.1.r0.g0000000
 pkgrel=1
 pkgdesc='SandRunes: Multi-vendor Vulkan local AI stack for Apple Silicon (Honeykrisp AGX 0x6f), AMD RADV, NVIDIA & Intel ANV'
 arch=('aarch64' 'x86_64')

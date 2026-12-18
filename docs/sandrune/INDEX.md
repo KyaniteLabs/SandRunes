@@ -1,6 +1,6 @@
 # SandRunes Engineering Docs Hub: Cross-Vendor Vulkan, Evolve & Bare-Metal AI Inference
 
-Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, multi-platform & bare-metal guides, formal verification suites, and CLI/TUI control-plane references for **SandRunes** (`KyaniteLabs/SandRunes`, `v0.8.0`) across Apple Silicon (`M1`-`M4` Linux Honeykrisp & macOS Metal/MoltenVK/KosmicKrisp), NVIDIA Turing+ & Jetson Orin `sm_87`, AMD RDNA2 (`RADV`), Intel UHD Gen9 (`ANV`), Windows, Android NDK, iOS/iPadOS, and OS-less Bare-Metal UEFI (`x86-64` & `ARM64` SMP).
+Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, multi-platform & bare-metal guides, formal verification suites, and CLI/TUI control-plane references for **SandRunes** (`KyaniteLabs/SandRunes`, `v0.8.1`) across Apple Silicon (`M1`-`M4` Linux Honeykrisp & macOS Metal/MoltenVK/KosmicKrisp), NVIDIA Turing+ & Jetson Orin `sm_87`, AMD RDNA2 (`RADV`), Intel UHD Gen9 (`ANV`), Windows, Android NDK, iOS/iPadOS, and OS-less Bare-Metal UEFI (`x86-64` & `ARM64` SMP).
 
 > **Agent-First Manifest:** See [`docs/sandrune/llms.txt`](llms.txt) or the repo-root [`llms.txt`](../../llms.txt) for an `llmstxt.org`-formatted map of SandRunes documents, patches, verifiers, and recipes.
 
@@ -22,7 +22,7 @@ Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, m
 | **How do I benchmark vs stock Vulkan or profile GPU registers/spills?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune) | `sandrune bench <model.gguf> --compare-stock` and `sandrune prof <model.gguf>` (`SANDRUNE_PROF=1`) |
 | **How do I accelerate `whisper.cpp` / `sd.cpp` with SandRunes?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune) | `sandrune preload [--coopmat] -- <command> [args...]` |
 | **How do I package SandRunes on Arch / Omarchy?** | [`tools/sandrune/omarchy/PKGBUILD`](../../tools/sandrune/omarchy/PKGBUILD) | `makepkg -si` inside [`tools/sandrune/omarchy/`](../../tools/sandrune/omarchy) |
-| **Where is the SandRunes C++/GLSL Vulkan backend source?** | [`ggml-vulkan.cpp`](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp) | Repo root (`v0.8.0`) |
+| **Where is the SandRunes C++/GLSL Vulkan backend source?** | [`ggml-vulkan.cpp`](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp) | Repo root (`v0.8.1`) |
 
 ---
 
@@ -30,7 +30,7 @@ Canonical documentation, driver RFC patches, `SandRunes-Evolve` kernel search, m
 
 - **[SandRunes Benchmarks (`BENCHMARKS.md`)](../../BENCHMARKS.md)**: Clean mid-December 2026 mainstream model speeds across all 6 hardware targets (`Qwen4-35B-A3B` on 16 GB Steam Deck, M4 Metal vs MoltenVK vs KosmicKrisp, M1 Pro `0x6f`, M1 8 GB, Intel Gen9, RTX 2060), Steam Deck Arch vs Bare-Metal comparison, and official manufacturer sampling table.
 - **[SandRunes README (`README.md`)](../../README.md)**: Cross-vendor headline results, `SandRunes-Evolve` overview, multi-platform & bare-metal support, architecture diagram, honest falsifications, verified benchmarks, and FAQ.
-- **[Changelog (`CHANGELOG.md`)](../../CHANGELOG.md)**: Release history and `v0.8.0` engineering summary.
+- **[Changelog (`CHANGELOG.md`)](../../CHANGELOG.md)**: Release history and `v0.8.1` engineering summary.
 - **[Agent Guide (`AGENTS.md`)](../../AGENTS.md)**: Machine-first repo map, build/test/bench/formal commands, environment variable reference, and non-negotiable hardware invariants.
 - **[SandRunes-Evolve Engine (`tools/sandrune/evolve/README.md`)](../../tools/sandrune/evolve/README.md)**: Constrained MAP-Elites, `GF(2)` memory layout search, persistent ABBA/BAAB `vk_runner.cpp`, 5-fold CV Online Ridge surrogate, Kill Gate verification, and idempotent per-device patch export.
 - **[Bare-Metal UEFI Mode (`baremetal/README.md`)](../../baremetal/README.md)** and **[Steam Deck Guide (`baremetal/docs/STEAMDECK-BAREMETAL.md`)](../../baremetal/docs/STEAMDECK-BAREMETAL.md)**: Freestanding `BOOTX64.EFI` and `BOOTAA64.EFI` OS-less LLM runtimes with SMP, strict W^X paging, PCIe ECAM/GPU probe, and native CPU Evolve.
