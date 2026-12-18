@@ -37,12 +37,18 @@ PY_FILES = [
     REPO / "tools/sandrune/ui_server.py",
     REPO / "tools/sandrune/model_recommender.py",
     REPO / "tools/sandrune/bench_matrix.py",
+    REPO / "tools/sandrune/bench_memory_roof.py",
+    REPO / "tools/sandrune/bench_metal_roof.py",
+    REPO / "tools/sandrune/bench_cuda_roof.py",
     REPO / "tools/sandrune/test_code_mode.py",
     REPO / "tools/sandrune/test_ui_code_mode.py",
     REPO / "tools/sandrune/test_sandrune_ui_and_tui.py",
     REPO / "tools/sandrune/test_tui_design.py",
     REPO / "tools/sandrune/test_model_recommender.py",
     REPO / "tools/sandrune/test_bench_matrix.py",
+    REPO / "tools/sandrune/test_bench_memory_roof.py",
+    REPO / "tools/sandrune/test_bench_metal_roof.py",
+    REPO / "tools/sandrune/test_bench_cuda_roof.py",
     REPO / "tools/sandrune/verify_formal.py",
     REPO / "tools/sandrune/verify_fwht_kq.py",
     REPO / "tools/sandrune/verify_q4_0_sb8.py",
@@ -215,16 +221,20 @@ def check_doc_sync(errors: list[str], pkg_ver: str | None, formal_count: int | N
                 fail(errors, f"{rel} has stale IQ4_XS 1/128 reference (shader uses 1/16)")
         ok("IQ4_XS prescale constant (1/16) synced across shader and docs")
 
-    # Internal sprint-label leak scan
-    leak_pat = re.compile(r"\bWave\s+[0-9]+[A-Z]?\b", re.IGNORECASE)
+    # Internal sprint-label and fleet-runbook leak scan
+    leak_pat = re.compile(
+        r"\bWave\s+[0-9]+[A-Z]?\b|tailscale\s+status|t3_environment_links|~/.ssh/config"
+        r"|Astra\s+6\.3|GLM\s+5\.4|DeepSeek\s+V4\.1|keep\s+Claude\s+Opus\s+off",
+        re.IGNORECASE,
+    )
     for p in PUBLIC_DOCS:
         if not p.is_file():
             continue
         txt = p.read_text(encoding="utf-8")
         m = leak_pat.search(txt)
         if m:
-            fail(errors, f"Internal sprint label '{m.group(0)}' leaked in {p.relative_to(REPO)}")
-    ok("No internal sprint labels in public docs")
+            fail(errors, f"Internal label or fleet ref '{m.group(0)}' leaked in {p.relative_to(REPO)}")
+    ok("No internal sprint labels or fleet refs in public docs")
 
 
 def check_git_diff_and_ascii(errors: list[str], base: str) -> None:

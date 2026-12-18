@@ -126,8 +126,9 @@ class TestCapture(unittest.TestCase):
         stop = threading.Thread(target=d.stop)
         stop.start()
         try:
-            stop.join(.05)
-            self.assertTrue(stop.is_alive())
+            stop.join(2)
+            self.assertFalse(stop.is_alive())
+            self.assertIsNone(d.active_session_id)
         finally:
             release.set()
             worker.join(2)
@@ -274,6 +275,34 @@ class TestCapture(unittest.TestCase):
         self.assertFalse(self.cm.listening)
         self.assertEqual(signal.getsignal(signal.SIGTSTP), previous)
         self.audio.RawInputStream.return_value.close.assert_called_once()
+
+    def test_listen_does_not_hold_lock_across_stream_start(self):
+        # Regression test: PortAudio callback calling active_session_id during
+        # RawInputStream.start() must never deadlock against Dictation._lock.
+        d = self.speech
+        d.start("init")
+        sid = d.active_session_id
+        callback_ran = []
+
+        def fake_raw_stream(**kw):
+            cb = kw["callback"]
+            stream = mock.Mock()
+
+            def start_invokes_cb():
+                # Acquire lock from another thread while start() is in flight
+                t = threading.Thread(target=lambda: (cb(b"\x00\x00", 1, None, None), callback_ran.append(True)))
+                t.start()
+                t.join(timeout=2.0)
+                if t.is_alive():
+                    raise RuntimeError("DEADLOCK: _listen held _lock across RawInputStream.start()")
+
+            stream.start.side_effect = start_invokes_cb
+            return stream
+
+        self.audio.RawInputStream.side_effect = fake_raw_stream
+        d._listen(sid)
+        self.assertEqual(callback_ran, [True])
+        d.stop()
 
 
 if __name__ == "__main__":

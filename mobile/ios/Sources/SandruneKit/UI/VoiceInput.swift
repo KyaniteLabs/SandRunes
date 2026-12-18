@@ -32,10 +32,13 @@ import Sandrune
         request?.endAudio()
         recognition?.cancel()
         if activated {
-            let session = AVAudioSession.sharedInstance()
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
-            if let (category, mode, options) = oldSession {
-                try? session.setCategory(category, mode: mode, options: options)
+            let saved = oldSession
+            DispatchQueue.main.async {
+                let session = AVAudioSession.sharedInstance()
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                if let (category, mode, options) = saved {
+                    try? session.setCategory(category, mode: mode, options: options)
+                }
             }
         }
     }
@@ -231,7 +234,10 @@ import Sandrune
 
     func cancel() {
         guard busy else { return }
+        let original = draft.original
+        let restore = commit
         finish()
+        restore?(original)
     }
 
     private func finish(_ reason: String? = nil) {

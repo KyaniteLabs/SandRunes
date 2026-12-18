@@ -2768,7 +2768,7 @@ def cmd_code(args):
                     had_failure = True
                 lines.clear()
             report = None
-    except (OSError, ValueError, SystemExit) as exc:
+    except (OSError, ValueError, RuntimeError, SystemExit) as exc:
         report = {"ok": False, "error": _model_rec.sanitize_display_text(str(exc))}
     if report is None:
         if had_failure and not is_tty:

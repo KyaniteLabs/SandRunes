@@ -1241,7 +1241,7 @@ function recCtl(label,key,opts){
 }
 function shq(s){
  s=String(s==null?'':s)
- return /[\s'"`$\\]/.test(s)?"'"+s.replace(/'/g,"'\\''")+"'":s
+ return s&&/^[A-Za-z0-9_@%+=:,./-]+$/.test(s)?s:"'"+s.replace(/'/g,"'\\''")+"'"
 }
 function aliasOf(id){
  return String(id||'model').toLowerCase().replace(/\.gguf$/,'').replace(/[^a-z0-9._-]+/g,'-').slice(0,48)

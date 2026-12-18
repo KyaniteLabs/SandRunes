@@ -1356,6 +1356,12 @@ def rank_local_models(
     Evaluate already-downloaded local GGUF models on disk and pick the best one
     that fits this machine's safe memory budget at interactive speed.
     """
+    kv_norm = (kv_type or "auto").strip().lower()
+    if kv_norm != "auto" and kv_norm not in KV_BYTES_PER_ELEM:
+        raise ValueError(
+            f"Unsupported kv_type '{kv_type}'; expected 'auto' or one of {sorted(KV_BYTES_PER_ELEM)}"
+        )
+
     best_meeting: dict[str, Any] | None = None
     best_slow: dict[str, Any] | None = None
 
@@ -1377,7 +1383,7 @@ def rank_local_models(
         if head_dim <= 0:
             head_dim = 128
 
-        kv_cands = _compatible_kv_candidates(head_dim, kv_type if kv_type in KV_BYTES_PER_ELEM else "auto")
+        kv_cands = _compatible_kv_candidates(head_dim, kv_norm)
         if not kv_cands:
             continue
 

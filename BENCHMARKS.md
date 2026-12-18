@@ -2,7 +2,7 @@
 
 **Real speeds for models people actually run, across six machines (seven GPU targets).** Every `v0.8.0` row below comes from uncontended live hardware runs (`08f1c76` vs `v0.7.0` `01875f0`, `llama-bench -ngl 99 -fa 1 -r 3`) with production services temporarily paused and restored. Every model family also ships with its official manufacturer sampling profile verified from the upstream model card and checked with a live generation smoke test.
 
-- **Release commit:** `08f1c76` (`v0.8.0`) vs `01875f0` (`v0.7.0`)
+- **Release tag & measured engine commit:** `v0.8.0` (`095cad3`; C++/GLSL engine measured at `08f1c76`, identical engine code to `095cad3`) vs `v0.7.0` (`01875f0`)
 - **Models tested:** `Qwen4-35B-A3B` (`IQ2_XXS-192E` & `GSQ-RCO IQ3_XXS`), `MiniCPM5-15B-A2.5B`, `LFM2.5-24B-A2B`, `Bonsai-27B-Q1_0`, `LFM2.5-8B-A1B`, `Gemma4-E4B-it`, `Qwen3.5-9B`, `Qwen3.5-4B`, `Qwen3-4B`, `kg2-2547`, and `LFM2.5-1.2B`
 - **Reproduce or add your machine:** [`tools/sandrune/bench_matrix.py`](tools/sandrune/bench_matrix.py) and `sandrune bench`
 

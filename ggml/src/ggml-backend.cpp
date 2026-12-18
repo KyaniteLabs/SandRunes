@@ -894,23 +894,24 @@ void ggml_backend_tensor_copy_n(const struct ggml_tensor * const * srcs, struct 
     }
 
     if (!same_buft) {
-        std::vector<std::vector<size_t>> groups;
-        ggml_backend_tensor_buft_groups(n_tensors, [&](size_t i) {
-            return dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
-        }, groups);
-
-        for (size_t g = 0; g < groups.size(); g++) {
-            std::vector<const ggml_tensor *> g_srcs;
-            std::vector<ggml_tensor *> g_dsts;
-            g_srcs.reserve(groups[g].size());
-            g_dsts.reserve(groups[g].size());
-
-            for (size_t i : groups[g]) {
-                g_srcs.push_back(srcs[i]);
-                g_dsts.push_back(dsts[i]);
+        // Preserve sequential copy order across buffer types by batching only
+        // contiguous runs that share a destination buffer type. Grouping
+        // non-adjacent runs can reorder dependent copies (e.g. A->B(GPU),
+        // B->C(CPU), C->D(GPU)).
+        size_t i = 0;
+        while (i < n_tensors) {
+            ggml_backend_buffer_t run_buf = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
+            ggml_backend_buffer_type_t run_buft = run_buf->buft;
+            size_t j = i + 1;
+            while (j < n_tensors) {
+                ggml_backend_buffer_t next_buf = dsts[j]->view_src ? dsts[j]->view_src->buffer : dsts[j]->buffer;
+                if (next_buf->buft != run_buft) {
+                    break;
+                }
+                ++j;
             }
-
-            ggml_backend_tensor_copy_n(g_srcs.data(), g_dsts.data(), g_srcs.size());
+            ggml_backend_tensor_copy_n(srcs + i, dsts + i, j - i);
+            i = j;
         }
         return;
     }

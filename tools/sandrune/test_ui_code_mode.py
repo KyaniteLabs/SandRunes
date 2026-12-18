@@ -1285,6 +1285,90 @@ class TestTuiRecommendAndCodeMode(unittest.TestCase):
         self.assertEqual(win.oob_violations + win.bottom_right_violations, 0)
         self.assertTrue(any("Code Mode unavailable" in w[2] for w in win.history))
 
+    def test_v081_security_hardening_regressions(self) -> None:
+        # 1. create_ui_server refuses non-loopback bind hosts
+        with tempfile.TemporaryDirectory() as td:
+            prefix = str(Path(td) / "ui")
+            ui_server.ui_install(prefix=prefix)
+            for bad_host in ("0.0.0.0", "::", "192.168.1.5", "example.com"):
+                with self.assertRaises(ValueError):
+                    ui_server.create_ui_server(host=bad_host, port=0, prefix=prefix, allow_ephemeral_port=True)
+
+            # 2. _read_regular_file_nofollow honors max_bytes cap
+            big = Path(td) / "big.bin"
+            big.write_bytes(b"A" * 4096)
+            self.assertEqual(len(ui_server._read_regular_file_nofollow(big, max_bytes=128)), 128)
+
+        # 3. _quote_display_path preserves ~/ expansion while quoting special chars
+        self.assertEqual(ui_server._quote_display_path("~/models/my model.gguf"), "~/'models/my model.gguf'")
+        self.assertEqual(ui_server._quote_display_path("~/models/a.gguf"), "~/models/a.gguf")
+        self.assertEqual(ui_server._quote_display_path("~"), "~")
+
+        # 4. _is_loopback_peer accepts loopback (IPv4/IPv6/mapped) and rejects LAN IPs
+        self.assertTrue(ui_server._is_loopback_peer("127.0.0.1"))
+        self.assertTrue(ui_server._is_loopback_peer("::1"))
+        self.assertTrue(ui_server._is_loopback_peer("::ffff:127.0.0.1"))
+        self.assertFalse(ui_server._is_loopback_peer("192.168.68.63"))
+        self.assertFalse(ui_server._is_loopback_peer("10.0.0.5"))
+
+        # 5. index.html shq() quotes shell metacharacters (;, |, &, (), !, etc.)
+        html = INDEX_PATH.read_text(encoding="utf-8")
+        m = re.search(r"function shq\(s\)\{[^}]+\}", html)
+        self.assertIsNotNone(m)
+        if shutil.which("node"):
+            probe = (
+                m.group(0)
+                + "; console.log(JSON.stringify(["
+                + "shq('/tmp/x;id.gguf'), shq('a|b'), shq('a&b'), shq('a!b'), shq(''), shq('/safe/model_1.gguf')"
+                + "]));"
+            )
+            out = subprocess.check_output(["node", "-e", probe], text=True).strip()
+            vals = json.loads(out)
+            self.assertEqual(vals[0], "'/tmp/x;id.gguf'")
+            self.assertEqual(vals[1], "'a|b'")
+            self.assertEqual(vals[2], "'a&b'")
+            self.assertEqual(vals[3], "'a!b'")
+            self.assertEqual(vals[4], "''")
+            self.assertEqual(vals[5], "/safe/model_1.gguf")
+
+        # 6. TUI ChatStream rejects NaN JSON constants and catches RecursionError cleanly
+        cs_nan = sandrune_tui.ChatStream()
+        fake_resp = mock.Mock()
+        fake_resp.status = 200
+        fake_resp.readline = mock.Mock(side_effect=[b'data: {"x": NaN}\n', b"data: [DONE]\n"])
+        fake_resp.__enter__ = mock.Mock(return_value=fake_resp)
+        fake_resp.__exit__ = mock.Mock(return_value=False)
+        fake_conn = mock.Mock()
+        fake_conn.getresponse.return_value = fake_resp
+        with mock.patch.object(sandrune_tui.http.client, "HTTPConnection", return_value=fake_conn):
+            cs_nan.request("hello")
+        self.assertFalse(cs_nan.busy)
+        self.assertIn("non-finite", cs_nan.error)
+
+        cs_rec = sandrune_tui.ChatStream()
+        fake_resp2 = mock.Mock()
+        fake_resp2.status = 200
+        fake_resp2.readline = mock.Mock(side_effect=[b'data: {"x": 1}\n', b"data: [DONE]\n"])
+        fake_resp2.__enter__ = mock.Mock(return_value=fake_resp2)
+        fake_resp2.__exit__ = mock.Mock(return_value=False)
+        fake_conn2 = mock.Mock()
+        fake_conn2.getresponse.return_value = fake_resp2
+        with (
+            mock.patch.object(sandrune_tui.http.client, "HTTPConnection", return_value=fake_conn2),
+            mock.patch.object(sandrune_tui.json, "loads", side_effect=RecursionError("maximum recursion depth exceeded")),
+        ):
+            cs_rec.request("hello")
+        self.assertFalse(cs_rec.busy)
+        self.assertIn("recursion", cs_rec.error)
+
+        # 7. TUI ChatStream malformed or non-loopback SANDRUNE_SERVER_URL never wedges busy=True
+        for bad_url in ("http://127.0.0.1:99999", "http://127.0.0.1:abc", "http://[::1", "http://192.168.1.5:8080"):
+            cs_bad = sandrune_tui.ChatStream(busy=True)
+            with mock.patch.dict(os.environ, {"SANDRUNE_SERVER_URL": bad_url}):
+                cs_bad.request("hello")
+            self.assertFalse(cs_bad.busy, f"busy wedged for {bad_url!r}")
+            self.assertTrue(cs_bad.error, f"missing error for {bad_url!r}")
+
 
 if __name__ == "__main__":
     unittest.main()
