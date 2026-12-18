@@ -236,6 +236,21 @@ class SamplingSpec:
 # Official manufacturer-recommended sampling presets (verified against HF model cards
 # and generation_config.json). Explicit --min-p 0 overrides llama.cpp's 0.05 default.
 FAMILY_SAMPLING_PROFILES: dict[str, dict[str, SamplingSpec]] = {
+    "MuseGlimmer": {
+        "thinking": SamplingSpec(
+            mode="thinking", temp=1.0, top_p=0.95, top_k=64, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.0,
+            source="meta-models/Muse-Glimmer-1.5-30B-GGUF README (Meta official)",
+            notes="Official Meta Muse Glimmer 1.5 preset (xhigh reasoning effort for coding/agents)",
+            reasoning="on",
+        ),
+        "default": SamplingSpec(
+            mode="default", temp=1.0, top_p=0.95, top_k=64, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.0,
+            source="meta-models/Muse-Glimmer-1.5-30B-GGUF README (Meta official)",
+            notes="Official Meta Muse Glimmer 1.5 default sampling",
+        ),
+    },
     "Qwen4": {
         "thinking": SamplingSpec(
             mode="thinking", temp=1.0, top_p=0.95, top_k=20, min_p=0.0,
@@ -344,6 +359,8 @@ def detect_sampling_family(family_or_name: str) -> str | None:
     norm = _normalize_family_token(raw)
     if "bonsai" in norm:
         return "Bonsai"
+    if "glimmer" in norm or "museglimmer" in norm:
+        return "MuseGlimmer"
     if "qwen4" in norm:
         return "Qwen4"
     if "qwen35" in norm or "qwopus35" in norm:
@@ -437,6 +454,29 @@ class CatalogModel:
 
 # Curated latest mid-December 2026 open-weights catalog (aligned with SandRunes modern model policy).
 MODEL_CATALOG: tuple[CatalogModel, ...] = (
+    CatalogModel(
+        id="muse-glimmer-1.5-30b",
+        name="Muse-Glimmer-1.5-30B",
+        family="MuseGlimmer",
+        release_year=2026,
+        arch="dense",
+        total_params_b=29.6,
+        active_params_b=27.8,
+        n_layers=52,
+        full_attn_frac=0.25,
+        n_kv_heads=2,
+        head_dim=128,
+        tasks=("general", "coding", "reasoning"),
+        base_quality=97.0,
+        hf_hint="meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        summary="Meta dense 27.8B+1.8B ViT agentic coder (16:1 GQA, 3:1 SWA-2048 tiny KV, optional DFlash-2 drafter)",
+        quants=(
+            QuantVariant("Q8_0", 27.58, 27.58, 1.00, "near-lossless 8-bit", hf_hint="ggml-org/Muse-Glimmer-1.5-30B-GGUF"),
+            QuantVariant("Q4_K_M", 17.92, 17.92, 0.97, "standard 4-bit", hf_hint="ggml-org/Muse-Glimmer-1.5-30B-GGUF"),
+            QuantVariant("INT4-Q4_K", 14.61, 14.61, 0.96, "official Meta QAD INT4 4-bit (24 GiB fit)"),
+            QuantVariant("IQ3_XS", 11.30, 11.30, 0.92, "compact 3-bit single-pass from Q8_0 (16 GiB fit)"),
+        ),
+    ),
     CatalogModel(
         id="qwen4-35b-a3b",
         name="Qwen4-35B-A3B",
