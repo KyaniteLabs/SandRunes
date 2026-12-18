@@ -1690,12 +1690,16 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(500, {"error": "mesh_unavailable", "detail": "Mesh module unavailable"})
                 return
             try:
-                conn, pinned = mesh_mod.open_pinned_mesh_connection(
-                    str(resolved_peer["host"]),
-                    int(resolved_peer["port"]),
-                    scheme=str(resolved_peer.get("scheme", "http")),
-                    timeout_s=60,
-                )
+                if resolved_peer.get("pinned_ip"):
+                    pinned = resolved_peer
+                    conn = mesh_mod.open_connection_for_pinned(pinned, timeout_s=60)
+                else:
+                    conn, pinned = mesh_mod.open_pinned_mesh_connection(
+                        str(resolved_peer["host"]),
+                        int(resolved_peer["port"]),
+                        scheme=str(resolved_peer.get("scheme", "http")),
+                        timeout_s=60,
+                    )
             except ValueError as exc:
                 self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
                 return

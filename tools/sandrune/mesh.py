@@ -1021,6 +1021,24 @@ def resolve_and_pin_mesh_host(host: str, port: int, *, scheme: str = "http") -> 
     }
 
 
+def open_connection_for_pinned(
+    pinned: dict[str, Any],
+    *,
+    timeout_s: float = MESH_PROBE_TIMEOUT_S,
+) -> http.client.HTTPConnection:
+    """Open a direct HTTP(S) connection from an already-validated resolve_and_pin_mesh_host() dict."""
+    if pinned["scheme"] == "https":
+        if pinned["pinned_ip"] != pinned["host"] and pinned["host"] != "localhost":
+            return _PinnedHTTPSConnection(
+                pinned["pinned_ip"],
+                int(pinned["port"]),
+                server_hostname=pinned["host"],
+                timeout=timeout_s,
+            )
+        return http.client.HTTPSConnection(pinned["pinned_ip"], int(pinned["port"]), timeout=timeout_s)
+    return http.client.HTTPConnection(pinned["pinned_ip"], int(pinned["port"]), timeout=timeout_s)
+
+
 def open_pinned_mesh_connection(
     host: str,
     port: int,
@@ -1030,19 +1048,7 @@ def open_pinned_mesh_connection(
 ) -> tuple[http.client.HTTPConnection, dict[str, Any]]:
     """Open a direct HTTP(S) connection pinned to a pre-validated numeric IP (zero DNS rebinding)."""
     pinned = resolve_and_pin_mesh_host(host, port, scheme=scheme)
-    if pinned["scheme"] == "https":
-        if pinned["pinned_ip"] != pinned["host"] and pinned["host"] != "localhost":
-            conn: http.client.HTTPConnection = _PinnedHTTPSConnection(
-                pinned["pinned_ip"],
-                int(pinned["port"]),
-                server_hostname=pinned["host"],
-                timeout=timeout_s,
-            )
-        else:
-            conn = http.client.HTTPSConnection(pinned["pinned_ip"], int(pinned["port"]), timeout=timeout_s)
-    else:
-        conn = http.client.HTTPConnection(pinned["pinned_ip"], int(pinned["port"]), timeout=timeout_s)
-    return conn, pinned
+    return open_connection_for_pinned(pinned, timeout_s=timeout_s), pinned
 
 
 def _http_get_json(

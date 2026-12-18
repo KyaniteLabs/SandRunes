@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 #if canImport(Network)
 import Network
 #endif
@@ -174,11 +179,34 @@ public enum SandruneMeshValidator {
             throw SandruneMeshError.forbiddenHost(host)
         }
         if host.contains(":") {
-            // IPv6 literal checks: reject link-local fe80::/10, allow Tailscale ULA fd7a:115c:a1e0::/48 and fc00::/7
-            if host.hasPrefix("fd7a:115c:a1e0:") {
+            // Exact 16-byte IPv6 validation via inet_pton (rejects malformed prefixes like "fd:1::1" or zone IDs).
+            var addr6 = in6_addr()
+            guard host.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 else {
+                throw SandruneMeshError.forbiddenHost(host)
+            }
+            let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+            guard bytes.count == 16 else {
+                throw SandruneMeshError.forbiddenHost(host)
+            }
+            // Loopback ::1
+            if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 {
+                return ("::1", .loopback)
+            }
+            // Unspecified :: or multicast ff00::/8 or link-local fe80::/10
+            if bytes.allSatisfy({ $0 == 0 }) || bytes[0] == 0xff || (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) {
+                throw SandruneMeshError.forbiddenHost(host)
+            }
+            // IPv4-mapped IPv6 ::ffff:a.b.c.d -> unwrap and apply IPv4 SSRF guard
+            if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff {
+                let mappedV4 = "\(bytes[12]).\(bytes[13]).\(bytes[14]).\(bytes[15])"
+                return try classifyHost(mappedV4)
+            }
+            // Tailscale ULA fd7a:115c:a1e0::/48
+            if bytes[0] == 0xfd && bytes[1] == 0x7a && bytes[2] == 0x11 && bytes[3] == 0x5c && bytes[4] == 0xa1 && bytes[5] == 0xe0 {
                 return (host, .tailnet)
             }
-            if host.hasPrefix("fc") || host.hasPrefix("fd") {
+            // RFC4193 ULA fc00::/7
+            if (bytes[0] & 0xfe) == 0xfc {
                 return (host, .lan)
             }
             throw SandruneMeshError.forbiddenHost(host)
@@ -247,6 +275,88 @@ public enum SandruneMeshValidator {
 
         let classified = try classifyHost(hostPart)
         return ("http", classified.host, port, classified.transport)
+    }
+
+    public static func resolveAndPinEndpoint(
+        scheme: String,
+        host: String,
+        port: Int
+    ) throws -> (url: URL, hostHeader: String?, pinnedIP: String) {
+        let cleanScheme = scheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard cleanScheme == "http" || cleanScheme == "https" else {
+            throw SandruneMeshError.invalidAddress("unsupported scheme '\(scheme)'")
+        }
+        guard (1...65535).contains(port) else {
+            throw SandruneMeshError.invalidAddress("port out of range: \(port)")
+        }
+        let classified = try classifyHost(host)
+        let canon = classified.host
+        let pinnedIP: String
+        if canon == "localhost" {
+            pinnedIP = "127.0.0.1"
+        } else if parseIPv4(canon) != nil || canon.contains(":") {
+            pinnedIP = canon
+        } else {
+            // Resolve .local / .ts.net via getaddrinfo and validate EVERY returned IP (anti-SSRF / anti-rebinding).
+            var hints = addrinfo()
+            hints.ai_family = AF_UNSPEC
+            hints.ai_socktype = SOCK_STREAM
+            var resPtr: UnsafeMutablePointer<addrinfo>?
+            let rc = getaddrinfo(canon, String(port), &hints, &resPtr)
+            guard rc == 0, let first = resPtr else {
+                throw SandruneMeshError.peerUnavailable(canon)
+            }
+            defer { freeaddrinfo(first) }
+            var validatedIPs: [String] = []
+            var cur: UnsafeMutablePointer<addrinfo>? = first
+            while let ptr = cur {
+                let info = ptr.pointee
+                if let sa = info.ai_addr {
+                    if info.ai_family == AF_INET {
+                        var sin = sockaddr_in()
+                        memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                        if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                            let ipStr = String(cString: buf)
+                            let checked = try classifyHost(ipStr)
+                            if !validatedIPs.contains(checked.host) {
+                                validatedIPs.append(checked.host)
+                            }
+                        }
+                    } else if info.ai_family == AF_INET6 {
+                        var sin6 = sockaddr_in6()
+                        memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+                        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                        if inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                            let ipStr = String(cString: buf)
+                            let checked = try classifyHost(ipStr)
+                            if !validatedIPs.contains(checked.host) {
+                                validatedIPs.append(checked.host)
+                            }
+                        }
+                    }
+                }
+                cur = info.ai_next
+            }
+            guard !validatedIPs.isEmpty else {
+                throw SandruneMeshError.peerUnavailable(canon)
+            }
+            pinnedIP = validatedIPs.first(where: { !$0.contains(":") }) ?? validatedIPs[0]
+        }
+
+        let defaultPort = cleanScheme == "https" ? 443 : 80
+        let canonURLHost = canon.contains(":") ? "[\(canon)]" : canon
+        let pinnedURLHost = pinnedIP.contains(":") ? "[\(pinnedIP)]" : pinnedIP
+        // For HTTP, pin TCP directly to the validated numeric IP and preserve Host header.
+        // For HTTPS, keep the hostname for TLS SNI/certificate verification after validating all resolved IPs above.
+        let connectHost = (cleanScheme == "http") ? pinnedURLHost : canonURLHost
+        guard let url = URL(string: "\(cleanScheme)://\(connectHost):\(port)") else {
+            throw SandruneMeshError.invalidAddress("cannot construct URL for '\(canon):\(port)'")
+        }
+        let hostHeader: String? = (cleanScheme == "http" && pinnedIP != canon)
+            ? (port == defaultPort ? canonURLHost : "\(canonURLHost):\(port)")
+            : nil
+        return (url, hostHeader, pinnedIP)
     }
 
     public static func parseTXTDictionary(_ raw: [String: String]) -> (node: String, gpu: String, model: String, authRequired: Bool, tailnetIP: String) {
@@ -353,12 +463,18 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
 
     public func probe(peer: SandruneMeshPeer, token: String? = nil) async -> SandruneMeshPeer {
         var updated = peer
-        guard let baseURL = peer.baseURL else {
+        guard let resolved = try? SandruneMeshValidator.resolveAndPinEndpoint(
+            scheme: peer.scheme, host: peer.host, port: peer.port
+        ) else {
             updated.isOnline = false
             return updated
         }
+        let baseURL = resolved.url
         let start = Date()
         var healthReq = URLRequest(url: baseURL.appendingPathComponent("health"), timeoutInterval: 2.5)
+        if let hostHeader = resolved.hostHeader {
+            healthReq.setValue(hostHeader, forHTTPHeaderField: "Host")
+        }
         if let tok = token, !tok.isEmpty {
             healthReq.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
         }
@@ -380,6 +496,9 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             }
             updated.isOnline = true
             var modelsReq = URLRequest(url: baseURL.appendingPathComponent("v1/models"), timeoutInterval: 2.5)
+            if let hostHeader = resolved.hostHeader {
+                modelsReq.setValue(hostHeader, forHTTPHeaderField: "Host")
+            }
             if let tok = token, !tok.isEmpty {
                 modelsReq.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
             }
@@ -411,11 +530,11 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         topP: Float,
         onToken: (@MainActor @Sendable (String) -> Void)? = nil
     ) async throws -> (output: String, timing: SandruneReplyTiming) {
-        // Re-validate endpoint immediately before opening outbound network socket.
-        _ = try SandruneMeshValidator.classifyHost(peer.host)
-        guard let baseURL = peer.baseURL else {
-            throw SandruneMeshError.peerUnavailable(peer.name)
-        }
+        // Re-validate and DNS-pin endpoint immediately before opening outbound network socket.
+        let resolved = try SandruneMeshValidator.resolveAndPinEndpoint(
+            scheme: peer.scheme, host: peer.host, port: peer.port
+        )
+        let baseURL = resolved.url
         var apiMessages: [[String: String]] = []
         for msg in history where msg.role == .user || msg.role == .assistant {
             apiMessages.append(["role": msg.role.rawValue, "content": msg.content])
@@ -437,6 +556,9 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        if let hostHeader = resolved.hostHeader {
+            req.setValue(hostHeader, forHTTPHeaderField: "Host")
+        }
         if let tok = token, !tok.isEmpty {
             req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
         }

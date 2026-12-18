@@ -439,7 +439,11 @@ class ChatStream:
             conn.request("POST", "/v1/chat/completions", body, req_headers)
             with conn.getresponse() as response:
                 if response.status != 200:
-                    raise ValueError(f"Chat HTTP {response.status}: {response.read(256).decode(errors='replace')}")
+                    err_body = response.read(256).decode(errors="replace")
+                    auth_hdr = req_headers.get("Authorization", "")
+                    if auth_hdr.startswith("Bearer ") and len(auth_hdr) > 7:
+                        err_body = err_body.replace(auth_hdr[7:], "[REDACTED]")
+                    raise ValueError(f"Chat HTTP {response.status}: {err_body}")
                 self.receive(response)
         except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError, KeyError, RecursionError) as exc:
             self.error = _sanitize_text(str(exc))

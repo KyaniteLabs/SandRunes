@@ -110,7 +110,7 @@ def _endpoint(url):
 
 
 def _complete(url, messages, model, max_tokens, temperature, timeout, *,
-              allow_private_peer=False, bearer_token=None):
+              allow_private_peer=False, bearer_token=None, pinned_peer=None):
     import http.client
     import urllib.parse
 
@@ -118,12 +118,16 @@ def _complete(url, messages, model, max_tokens, temperature, timeout, *,
         mesh_mod = _mesh_module()
         if mesh_mod is None:
             raise RuntimeError("SandRunes mesh module unavailable")
-        parsed = urllib.parse.urlsplit(url if isinstance(url, str) else "")
-        if not parsed.hostname or parsed.port is None:
-            raise ValueError("invalid mesh peer endpoint")
-        conn, pinned = mesh_mod.open_pinned_mesh_connection(
-            parsed.hostname, int(parsed.port), scheme=parsed.scheme or "http", timeout_s=timeout
-        )
+        if pinned_peer is not None and isinstance(pinned_peer, dict) and pinned_peer.get("pinned_ip"):
+            pinned = pinned_peer
+            conn = mesh_mod.open_connection_for_pinned(pinned, timeout_s=timeout)
+        else:
+            parsed = urllib.parse.urlsplit(url if isinstance(url, str) else "")
+            if not parsed.hostname or parsed.port is None:
+                raise ValueError("invalid mesh peer endpoint")
+            conn, pinned = mesh_mod.open_pinned_mesh_connection(
+                parsed.hostname, int(parsed.port), scheme=parsed.scheme or "http", timeout_s=timeout
+            )
         host_header = pinned["host_header"] if pinned["pinned_ip"] != pinned["host"] else None
     else:
         secure, host, port = _endpoint(url)
@@ -136,13 +140,17 @@ def _complete(url, messages, model, max_tokens, temperature, timeout, *,
     headers = {"Content-Type": "application/json"}
     if host_header:
         headers["Host"] = host_header
-    if bearer_token:
-        headers["Authorization"] = f"Bearer {_label('bearer_token', bearer_token, 4096)}"
+    clean_tok = _label("bearer_token", bearer_token, 4096) if bearer_token else None
+    if clean_tok:
+        headers["Authorization"] = f"Bearer {clean_tok}"
     try:
         conn.request("POST", "/v1/chat/completions", _json(payload), headers)
         with conn.getresponse() as response:
             if response.status != 200:
-                raise RuntimeError(f"llama-server HTTP {response.status}: {_clean(response.read(512).decode(errors='replace'))}")
+                err_txt = _clean(response.read(512).decode(errors="replace"))
+                if clean_tok:
+                    err_txt = err_txt.replace(clean_tok, "[REDACTED]")
+                raise RuntimeError(f"llama-server HTTP {response.status}: {err_txt}")
             raw = response.read(1048577)
             if len(raw) > 1048576:
                 raise ValueError("completion response too large")
@@ -359,6 +367,7 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
                 resolved["base_url"], [{"role": "user", "content": prompt}],
                 model, max_tokens, temperature, timeout_val,
                 allow_private_peer=True, bearer_token=resolved.get("token"),
+                pinned_peer=resolved,
             )
         return _complete(server_url or _DEFAULT_URL, [{"role": "user", "content": prompt}],
                          model, max_tokens, temperature, timeout_val)

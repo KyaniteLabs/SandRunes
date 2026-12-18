@@ -668,11 +668,18 @@ final class SandruneKitTests: XCTestCase {
         let lan = try SandruneMeshValidator.parseEndpoint("192.168.1.42:8080")
         XCTAssertEqual(lan.transport, .lan)
 
-        // Rejected: cloud metadata, public internet, credentials in URL
+        // Rejected: cloud metadata, public internet, malformed IPv6, IPv4-mapped metadata, credentials in URL
         XCTAssertThrowsError(try SandruneMeshValidator.parseEndpoint("169.254.169.254:80"))
         XCTAssertThrowsError(try SandruneMeshValidator.parseEndpoint("8.8.8.8:8080"))
         XCTAssertThrowsError(try SandruneMeshValidator.parseEndpoint("https://evil.example:443"))
         XCTAssertThrowsError(try SandruneMeshValidator.parseEndpoint("http://user:pass@100.64.1.9:8080"))
+        XCTAssertThrowsError(try SandruneMeshValidator.classifyHost("fd:1::1"))
+        XCTAssertThrowsError(try SandruneMeshValidator.classifyHost("fe80::1"))
+        XCTAssertThrowsError(try SandruneMeshValidator.classifyHost("::ffff:169.254.169.254"))
+        XCTAssertEqual(try SandruneMeshValidator.classifyHost("fd7a:115c:a1e0::42").transport, .tailnet)
+        XCTAssertEqual(try SandruneMeshValidator.classifyHost("fd12:3456:789a::1").transport, .lan)
+        let pinnedLocal = try SandruneMeshValidator.resolveAndPinEndpoint(scheme: "http", host: "localhost", port: 8080)
+        XCTAssertEqual(pinnedLocal.pinnedIP, "127.0.0.1")
 
         // SSE delta parser
         let d1 = SandruneSSEDelta.parse(line: #"data: {"choices":[{"delta":{"content":"Hi","reasoning_content":"ok"}}],"usage":{"completion_tokens":2}}"#)
