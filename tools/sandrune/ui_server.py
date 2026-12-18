@@ -412,6 +412,34 @@ def sanitize_path_display(path: Path) -> str:
         return sanitize_text(str(path))
 
 
+def _is_loopback_peer(addr: str) -> bool:
+    if not addr:
+        return False
+    raw = addr.split("%", 1)[0].strip()
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped.is_loopback
+    return ip.is_loopback
+
+
+def _is_loopback_bind_host(host: str) -> bool:
+    raw = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if raw.strip().lower() == "localhost":
+        return True
+    return _is_loopback_peer(raw)
+
+
+def _quote_display_path(disp_path: str) -> str:
+    if disp_path == "~":
+        return "~"
+    if disp_path.startswith("~/"):
+        return "~/" + shlex.quote(disp_path[2:])
+    return shlex.quote(disp_path)
+
+
 def validate_host(host: str) -> str:
     reject_control_chars(host, "--host")
     if host.startswith("-"):
@@ -505,7 +533,7 @@ UI_CSP_HEADER = (
 )
 
 
-def _read_regular_file_nofollow(path: Path) -> bytes:
+def _read_regular_file_nofollow(path: Path, max_bytes: int | None = None) -> bytes:
     if path.is_symlink():
         raise OSError(f"Refusing to follow symlink: {path.name}")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -515,11 +543,16 @@ def _read_regular_file_nofollow(path: Path) -> bytes:
         if not stat.S_ISREG(st.st_mode):
             raise OSError(f"Not a regular file: {path.name}")
         chunks: list[bytes] = []
+        total = 0
         while True:
-            chunk = os.read(fd, 65536)
+            to_read = 65536 if max_bytes is None else min(65536, max_bytes - total)
+            if to_read <= 0:
+                break
+            chunk = os.read(fd, to_read)
             if not chunk:
                 break
             chunks.append(chunk)
+            total += len(chunk)
         return b"".join(chunks)
     finally:
         os.close(fd)
@@ -554,7 +587,7 @@ def ui_status(prefix: str | None = None) -> dict[str, Any]:
             "status": "corrupt",
             "install_dir": sanitize_path_display(ui_dir),
             "install_dir_abs": str(ui_dir),
-            "error": "Refusing symlinked UI asset or manifest. Reinstall cleanly with 'sandrune ui install'.",
+            "error": "Refusing symlinked UI asset or manifest. Remove the symlink or run 'sandrune ui uninstall' before 'sandrune ui install'.",
         }
     if not idx_p.is_file() or not man_p.is_file():
         return {
@@ -566,8 +599,8 @@ def ui_status(prefix: str | None = None) -> dict[str, Any]:
             "error": "Incomplete installation (missing index.html or manifest.json). Run 'sandrune ui install' to repair.",
         }
     try:
-        raw_html = _read_regular_file_nofollow(idx_p)
-        manifest = json.loads(_read_regular_file_nofollow(man_p).decode("utf-8"))
+        raw_html = _read_regular_file_nofollow(idx_p, max_bytes=UI_MAX_BUNDLE_BYTES + 1)
+        manifest = json.loads(_read_regular_file_nofollow(man_p, max_bytes=65536).decode("utf-8"))
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         return {
             "installed": True,
@@ -853,8 +886,8 @@ class LiveProbeProvider:
                 "size_gib": round(m.size_gib, 3),
                 "tag": sanitize_text(m.tag),
                 "shards_note": sanitize_text(m.shards_note),
-                "advise_cmd": f"sandrune advise {shlex.quote(disp_path)}",
-                "serve_cmd": f"sandrune serve {shlex.quote(disp_path)} --alias {alias} --port 8080 --foreground",
+                "advise_cmd": f"sandrune advise {_quote_display_path(disp_path)}",
+                "serve_cmd": f"sandrune serve {_quote_display_path(disp_path)} --alias {alias} --port 8080 --foreground",
             })
         return {
             "memory": {
@@ -1200,6 +1233,14 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def _handle_read(self, head_only: bool = False) -> None:
+        if not _is_loopback_peer(self.client_address[0]):
+            self.close_connection = True
+            self._send_json(
+                403,
+                {"error": "loopback_only", "detail": "Requests require a loopback peer"},
+                head_only=head_only,
+            )
+            return
         host_hdr = (self.headers.get("Host") or "").strip().lower()
         if not _is_local_host_header(host_hdr):
             self._send_json(
@@ -1375,6 +1416,10 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         return body
 
     def _handle_code_post(self, route: str) -> None:
+        if not _is_loopback_peer(self.client_address[0]):
+            self.close_connection = True
+            self._send_json(403, {"error": "loopback_only"})
+            return
         srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
         try:
             self._require_same_origin_json_post()
@@ -1479,7 +1524,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _handle_chat_stream(self) -> None:
-        if self.client_address[0] not in ("127.0.0.1", "::1"):
+        if not _is_loopback_peer(self.client_address[0]):
             self.close_connection = True
             self._send_json(403, {"error": "loopback_only"})
             return
@@ -1502,12 +1547,13 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(exc.status_code, exc.payload)
             return
         except ValueError as exc:
-            self._send_json(400, {"error": "invalid_request", "detail": str(exc)})
+            self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
             return
 
-        # Direct loopback connection. Never follow redirects or inherit proxy settings.
+        # Direct loopback connection. Pin localhost to numeric loopback; never follow redirects or inherit proxies.
         transport = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
-        conn = transport(target.hostname, target.port, timeout=60)
+        target_host = "127.0.0.1" if (target.hostname or "").lower() == "localhost" else target.hostname
+        conn = transport(target_host, target.port, timeout=60)
         streaming = False
         try:
             conn.request("POST", "/v1/chat/completions", payload, {"Content-Type": "application/json"})
@@ -1605,6 +1651,10 @@ def create_ui_server(
 ) -> tuple[_SandruneUIHTTPServer, dict[str, Any]]:
     """Fail-closed constructor: requires verified opt-in UI installation before binding."""
     clean_host = validate_host(host)
+    if not _is_loopback_bind_host(clean_host):
+        raise ValueError(
+            f"invalid --host {host!r}: SandRunes Web GUI only binds to loopback addresses (127.0.0.1, ::1, localhost)"
+        )
     clean_port = validate_port(port, allow_ephemeral=allow_ephemeral_port)
 
     st = ui_status(prefix=prefix)
@@ -1620,7 +1670,7 @@ def create_ui_server(
         )
 
     idx_path = Path(st["install_dir_abs"]) / INDEX_FILENAME
-    html_bytes = _read_regular_file_nofollow(idx_path)
+    html_bytes = _read_regular_file_nofollow(idx_path, max_bytes=UI_MAX_BUNDLE_BYTES + 1)
     expected_sha = str(st.get("expected_sha256") or st.get("sha256") or "")
     if not (0 < len(html_bytes) < UI_MAX_BUNDLE_BYTES) or sha256_bytes(html_bytes) != expected_sha:
         raise RuntimeError(

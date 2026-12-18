@@ -2345,18 +2345,11 @@ ggml_tensor * llama_kv_cache::get_k_prokv_basis(ggml_context * ctx, uint32_t n_k
     return ggml_view_2d(ctx, k_prokv_basis, k_prokv_basis->ne[0], n_kv, k_prokv_basis->nb[1], 0);
 }
 
-void llama_kv_cache::set_input_prokv_basis(const llama_cparams & cparams) const {
-    if (!prokv_enabled || !k_prokv_basis || !k_prokv_basis->buffer || layers.empty()) {
-        return;
-    }
-
+std::array<uint8_t, 32> llama_kv_cache::compute_prokv_rope_fp(const llama_cparams & cparams) const {
     const uint32_t il_ref = layers[0].il;
     const llama_rope_params rp = model.get_rope_params(cparams, il_ref);
     const uint32_t n_rot = (uint32_t) rp.n_rot;
     const uint32_t half  = n_rot / 2;
-    GGML_ASSERT(k_prokv_basis->type == GGML_TYPE_F32);
-    GGML_ASSERT((uint32_t) k_prokv_basis->ne[0] == n_rot);
-    GGML_ASSERT((n_rot % 2) == 0);
 
     if (!prokv_rope_checked) {
         for (size_t li = 1; li < layers.size(); ++li) {
@@ -2378,24 +2371,53 @@ void llama_kv_cache::set_input_prokv_basis(const llama_cparams & cparams) const 
         prokv_factors_cached = true;
     }
 
+    skv_sha256_ctx rctx;
+    static constexpr char k_rdomain[] = "SANDRUNE_PRO_KV_ROPE_V1";
+    rctx.update(k_rdomain, sizeof(k_rdomain));
+    rctx.update_i32_le(int32_t(rp.type));
+    rctx.update_u32_le(n_rot);
+    rctx.update_f32_le(rp.freq_base);
+    rctx.update_f32_le(rp.freq_scale);
+    rctx.update_f32_le(rp.ext_factor);
+    rctx.update_f32_le(rp.attn_factor);
+    rctx.update_f32_le(rp.beta_fast);
+    rctx.update_f32_le(rp.beta_slow);
+    rctx.update_u32_le(uint32_t(rp.n_ctx_orig));
+    rctx.update_u32_le(uint32_t(prokv_factors_host.size()));
+    for (float f : prokv_factors_host) {
+        rctx.update_f32_le(f);
+    }
+    return rctx.final();
+}
+
+void llama_kv_cache::validate_restored_state(const llama_cparams & cparams) {
+    if (!prokv_enabled || !prokv_restored_rope_fp_valid || layers.empty()) {
+        return;
+    }
+    const std::array<uint8_t, 32> cur_fp = compute_prokv_rope_fp(cparams);
+    if (cur_fp != prokv_restored_rope_fp) {
+        clear(true);
+        throw std::runtime_error("restored PRO-KV cache RoPE configuration does not match current context");
+    }
+    prokv_rope_fp = cur_fp;
+    prokv_rope_fp_valid = true;
+}
+
+void llama_kv_cache::set_input_prokv_basis(const llama_cparams & cparams) const {
+    if (!prokv_enabled || !k_prokv_basis || !k_prokv_basis->buffer || layers.empty()) {
+        return;
+    }
+
+    const uint32_t il_ref = layers[0].il;
+    const llama_rope_params rp = model.get_rope_params(cparams, il_ref);
+    const uint32_t n_rot = (uint32_t) rp.n_rot;
+    const uint32_t half  = n_rot / 2;
+    GGML_ASSERT(k_prokv_basis->type == GGML_TYPE_F32);
+    GGML_ASSERT((uint32_t) k_prokv_basis->ne[0] == n_rot);
+    GGML_ASSERT((n_rot % 2) == 0);
+
     {
-        skv_sha256_ctx rctx;
-        static constexpr char k_rdomain[] = "SANDRUNE_PRO_KV_ROPE_V1";
-        rctx.update(k_rdomain, sizeof(k_rdomain));
-        rctx.update_i32_le(int32_t(rp.type));
-        rctx.update_u32_le(n_rot);
-        rctx.update_f32_le(rp.freq_base);
-        rctx.update_f32_le(rp.freq_scale);
-        rctx.update_f32_le(rp.ext_factor);
-        rctx.update_f32_le(rp.attn_factor);
-        rctx.update_f32_le(rp.beta_fast);
-        rctx.update_f32_le(rp.beta_slow);
-        rctx.update_u32_le(uint32_t(rp.n_ctx_orig));
-        rctx.update_u32_le(uint32_t(prokv_factors_host.size()));
-        for (float f : prokv_factors_host) {
-            rctx.update_f32_le(f);
-        }
-        const std::array<uint8_t, 32> cur_fp = rctx.final();
+        const std::array<uint8_t, 32> cur_fp = compute_prokv_rope_fp(cparams);
         if (prokv_restored_rope_fp_valid && cur_fp != prokv_restored_rope_fp) {
             throw std::runtime_error("restored PRO-KV cache RoPE configuration does not match current context");
         }
@@ -3591,13 +3613,16 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         if (!prokv_mu_valid) {
             throw std::runtime_error("cannot serialize non-empty PRO-KV state without valid key mean");
         }
+        const bool has_fp = prokv_rope_fp_valid || prokv_restored_rope_fp_valid;
+        if (!has_fp) {
+            throw std::runtime_error("cannot serialize non-empty PRO-KV state without valid RoPE fingerprint");
+        }
         const uint32_t mu_valid = 1u;
         io.write(&mu_valid, sizeof(mu_valid));
-        const uint32_t has_rope_fp = prokv_rope_fp_valid ? 1u : 0u;
+        const uint32_t has_rope_fp = 1u;
         io.write(&has_rope_fp, sizeof(has_rope_fp));
-        if (has_rope_fp) {
-            io.write(prokv_rope_fp.data(), prokv_rope_fp.size());
-        }
+        const auto & fp = prokv_rope_fp_valid ? prokv_rope_fp : prokv_restored_rope_fp;
+        io.write(fp.data(), fp.size());
         for (const auto & layer : layers) {
             const uint64_t mu_nbytes = layer.k_prokv_mu ? (uint64_t) ggml_nbytes(layer.k_prokv_mu) : 0u;
             io.write(&mu_nbytes, sizeof(mu_nbytes));
@@ -3974,16 +3999,18 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
         uint32_t has_rope_fp = 0u;
         io.read(&has_rope_fp, sizeof(has_rope_fp));
-        if (has_rope_fp > 1u) {
-            LLAMA_LOG_ERROR("%s: invalid PRO-KV rope fingerprint flag (%u)\n", __func__, has_rope_fp);
+        if (has_rope_fp != 1u) {
+            LLAMA_LOG_ERROR("%s: non-empty PRO-KV state requires valid rope fingerprint (got %u)\n", __func__, has_rope_fp);
             return false;
         }
-        if (has_rope_fp == 1u) {
-            io.read(prokv_restored_rope_fp.data(), prokv_restored_rope_fp.size());
-            prokv_restored_rope_fp_valid = true;
-        } else {
-            prokv_restored_rope_fp_valid = false;
+        std::array<uint8_t, 32> restored_fp = {};
+        io.read(restored_fp.data(), restored_fp.size());
+        if (prokv_rope_fp_valid && restored_fp != prokv_rope_fp) {
+            LLAMA_LOG_ERROR("%s: restored PRO-KV rope fingerprint does not match active context\n", __func__);
+            return false;
         }
+        prokv_restored_rope_fp = restored_fp;
+        prokv_restored_rope_fp_valid = true;
         for (const auto & layer : layers) {
             uint64_t mu_nbytes_ref = 0u;
             io.read(&mu_nbytes_ref, sizeof(mu_nbytes_ref));

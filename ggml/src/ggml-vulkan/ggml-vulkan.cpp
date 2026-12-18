@@ -1795,7 +1795,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         }
     }
 
-    if (!reduce_block_rows && result.block_rows > 1 && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
+    while (!reduce_block_rows && result.block_rows > std::max(1u, result.row_split) && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
         result.block_rows /= 2;
     }
 
@@ -3138,11 +3138,20 @@ static void ggml_vk_soa_mark(const ggml_tensor * tensor, vk_soa_layout layout) {
             it = prev;
         }
     }
+    bool changed = false;
     while (it != buf_ctx->soa_ranges.end() && it->first < end) {
+        if (layout != vk_soa_layout::NONE && it->first == start && it->second.end_offset == end && it->second.layout == layout) {
+            return;
+        }
         it = buf_ctx->soa_ranges.erase(it);
+        changed = true;
     }
     if (layout != vk_soa_layout::NONE && end > start) {
         buf_ctx->soa_ranges[start] = {end, layout};
+        changed = true;
+    }
+    if (!changed) {
+        return;
     }
     buf_ctx->has_soa_ranges.store(!buf_ctx->soa_ranges.empty(), std::memory_order_release);
     if (auto dev = buf_ctx->device.lock()) {
@@ -22903,7 +22912,14 @@ bool ggml_vk_can_fuse_rms_norm_set_rows(ggml_backend_vk_context * ctx, const str
 }
 
 bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
-    GGML_UNUSED(ctx);
+    if (!ctx || !ctx->device) {
+        return false;
+    }
+    const auto & limits = ctx->device->properties.limits;
+    // snake.comp uses local_size_x = 512; decline fusion on devices with smaller workgroup limits.
+    if (limits.maxComputeWorkGroupInvocations < 512u || limits.maxComputeWorkGroupSize[0] < 512u) {
+        return false;
+    }
     if (!ggml_can_fuse(cgraph, node_idx, snake_pattern)) {
         return false;
     }
@@ -22953,6 +22969,21 @@ bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgr
     if (!ggml_is_contiguous(x) || !ggml_is_contiguous(add) ||
         !ggml_is_contiguous(a) || !ggml_is_contiguous(inv_b)) {
         return false;
+    }
+    // Push constants use 32-bit flattened element counts; reject >= 2^32 elements to prevent uint32 wrap.
+    const int64_t ne_total = ggml_nelements(x);
+    if (ne_total <= 0 || (uint64_t) ne_total > UINT32_MAX || x->ne[0] <= 0 || (uint64_t) x->ne[0] > UINT32_MAX) {
+        return false;
+    }
+    // Enforce storage buffer descriptor offset alignment for all bound operands (including views).
+    const auto align = limits.minStorageBufferOffsetAlignment;
+    if (align > 1) {
+        const ggml_tensor * operands[4] = { x, a, inv_b, add };
+        for (const ggml_tensor * t : operands) {
+            if (t->buffer && (vk_tensor_offset(t) + t->view_offs) % align != 0) {
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -25805,6 +25836,20 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (!coopmat2 && !(device->subgroup_shuffle && device->subgroup_vote)) {
                     // scalar/coopmat1 FA uses subgroupShuffle/subgroupAll
                     return false;
+                }
+                if (ggml_flash_attn_ext_has_prokv(op)) {
+                    const bool f32acc = true;
+                    const bool kv_rows = op->src[5] != nullptr;
+                    const uint32_t n_rows = (uint32_t) op->src[0]->ne[1];
+                    const uint32_t n_kv   = kv_rows ? (uint32_t) op->src[5]->ne[0] : (uint32_t) op->src[1]->ne[1];
+                    const uint32_t n_kv_heads = (uint32_t) op->src[1]->ne[2];
+                    const uint32_t qk_ratio = n_kv_heads > 0 ? (uint32_t) (op->src[0]->ne[2] / n_kv_heads) : 1u;
+                    const vk_fa_tuning_params fa_p = get_fa_tuning_params(device, HSK, HSV, n_rows, n_kv, n_kv_heads,
+                            op->src[1]->type, op->src[2]->type, f32acc, qk_ratio, kv_rows, /*allow_flip=*/false, /*use_prokv=*/true);
+                    if (fa_p.path == FA_SCALAR &&
+                        !ggml_vk_flash_attn_scalar_shmem_support(device, fa_p, HSK, HSV, f32acc, op->src[1]->type, op->src[2]->type)) {
+                        return false;
+                    }
                 }
                 return true;
             }

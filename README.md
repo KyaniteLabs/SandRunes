@@ -60,13 +60,13 @@ Compare **`pp512`** for processing a 512-token prompt and **`tg64`** for generat
 
 Our [v0.8.0 benchmarks](BENCHMARKS.md) cover **6 machines / 7 GPU targets** (`08f1c76` vs `v0.7.0` `01875f0`, uncontended runs with prod services paused and restored). Both speed columns show tokens per second.
 
-| Hardware and driver | Model and weight format | KV / depth | Prompt (pp512) | Generation (tg64) | vs baseline |
+| Hardware and driver | Model and weight format | KV / depth | Prompt (pp512) | Generation (tg64) | vs Stock Mesa / v0.7.0 |
 | --- | --- | --- | ---: | ---: | --- |
-| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | Qwen3-4B Q4_K_M | f16 / 0 | **390.37** / **217.26** | **31.00** / **30.59** | **2.42x** `0x6f` / **+34.8%** stock Mesa |
-| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | MiniCPM5-15B-A2.5B IQ4_XS | f16 / 0 | **414.81** / **205.21** | **32.67** / **31.61** | **2.17x** `0x6f` / **+8.8%** `tg64` |
-| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | LFM2.5-24B-A2B Q3_K_XL | f16 / 0 | **347.94** / **180.40** | **32.42** / **32.62** | **2.12x** `0x6f` / **+20.0%** `tg64` |
-| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | Qwen4-35B-A3B IQ2_XXS-192E | f16 / 0 | **231.49** / **128.73** | **20.15** / **19.58** | **2.03x** `0x6f` / **+42.4%** `tg64` |
-| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | Bonsai-27B Q1_0 | f16 / 0 | **61.99** / 46.16 | **16.77** / **16.42** | **+32.8%** `pp512` / **+6.5%** `tg64` |
+| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | Qwen3-4B Q4_K_M | f16 / 0 | **390.37** / **217.26** | **31.00** / **30.59** | **2.42x** `0x6f` / **+34.8%** scalar vs Stock Mesa |
+| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | MiniCPM5-15B-A2.5B IQ4_XS | f16 / 0 | **414.81** / **205.21** | **32.67** / **31.61** | **2.17x** `0x6f` / **+8.8%** `tg64` vs Stock Mesa |
+| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | LFM2.5-24B-A2B Q3_K_XL | f16 / 0 | **347.94** / **180.40** | **32.42** / **32.62** | **2.12x** `0x6f` / **+20.0%** `tg64` vs Stock Mesa |
+| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | Qwen4-35B-A3B IQ2_XXS-192E | f16 / 0 | **231.49** / **128.73** | **20.15** / **19.58** | **2.03x** `0x6f` / **+42.4%** `tg64` vs Stock Mesa (14.15 -> 20.15) |
+| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | Bonsai-27B Q1_0 | f16 / 0 | **61.99** / 46.16 | **16.77** / **16.42** | **+32.8%** `pp512` / **+6.5%** `tg64` vs Stock Mesa |
 | Steam Deck, 16 GB, AMD RDNA2 (`RADV`) | Qwen4-35B-A3B IQ2_XXS-192E | f16 / 0 | **190.82** | **23.52** | **+21.1%** `pp512` / **+10.5%** `tg64` vs v0.7.0 |
 | Steam Deck, AMD RDNA2 (`RADV`) | MiniCPM5-15B-A2.5B IQ4_XS | f16 / 0 | **291.14** | **35.57** | **+6.5%** `tg64` vs v0.7.0 |
 | Steam Deck, AMD RDNA2 (`RADV`) | Gemma4-E4B-it Q4_K_M | f16 / 0 | **415.67** | **23.46** | **+7.5%** `tg64` vs v0.7.0 |

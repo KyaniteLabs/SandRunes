@@ -256,6 +256,7 @@ public:
     std::vector<ggml_tensor *> get_k_prokv_mu() const;
     ggml_tensor *              get_k_prokv_basis(ggml_context * ctx, uint32_t n_kv) const;
     void                       set_input_prokv_basis(const llama_cparams & cparams) const;
+    void                       validate_restored_state(const llama_cparams & cparams) override;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
@@ -336,6 +337,7 @@ private:
 
     void invalidate_prokv_mu_if_empty(bool cleared_data = false);
     void mark_prokv_basis_all_dirty() const;
+    std::array<uint8_t, 32> compute_prokv_rope_fp(const llama_cparams & cparams) const;
 
     bool v_trans = true;  // the value tensor is transposed
 

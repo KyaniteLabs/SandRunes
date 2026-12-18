@@ -4864,6 +4864,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
         memory->state_read(io);
+        memory->validate_restored_state(cparams);
     }
 
     return io.n_bytes();
@@ -4883,6 +4884,7 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     }
     if (memory) {
         memory->state_read(io, seq_id, flags);
+        memory->validate_restored_state(cparams);
     }
 
     return io.n_bytes();

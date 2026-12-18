@@ -339,7 +339,7 @@ class ChatStream:
             data = line[5:].strip()
             if data == b"[DONE]":
                 return
-            event = json.loads(data)
+            event = json.loads(data, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non-finite JSON constant {c}")))
             if not isinstance(event, dict):
                 continue
             if event.get("error"):
@@ -364,8 +364,28 @@ class ChatStream:
                 self.answer = (self.answer + _sanitize_text(content))[-512:]
 
     def request(self, prompt):
-        conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=30)
+        conn = None
         try:
+            raw_url = os.environ.get("SANDRUNE_SERVER_URL", "").strip()
+            scheme, host, port = "http", "127.0.0.1", 8080
+            if raw_url:
+                import urllib.parse
+                p = urllib.parse.urlsplit(raw_url)
+                h = (p.hostname or "").strip().lower()
+                if (
+                    p.scheme not in ("http", "https")
+                    or h not in ("127.0.0.1", "localhost", "::1")
+                    or p.username is not None
+                    or p.password is not None
+                ):
+                    raise ValueError("SANDRUNE_SERVER_URL must be a local http(s) loopback URL")
+                scheme = p.scheme
+                host = "127.0.0.1" if h == "localhost" else h
+                port = p.port or (443 if scheme == "https" else 80)
+                if not 1 <= port <= 65535:
+                    raise ValueError("SANDRUNE_SERVER_URL port out of range")
+            transport = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+            conn = transport(host, port, timeout=30)
             body = json.dumps({"messages": [{"role": "user", "content": prompt}],
                                "stream": True, "max_tokens": 1024})
             conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
@@ -373,10 +393,11 @@ class ChatStream:
                 if response.status != 200:
                     raise ValueError(f"Chat HTTP {response.status}: {response.read(256).decode(errors='replace')}")
                 self.receive(response)
-        except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError, KeyError) as exc:
+        except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError, KeyError, RecursionError) as exc:
             self.error = _sanitize_text(str(exc))
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
             self.busy = False
 
     def ticker(self, width):

@@ -145,7 +145,7 @@ class Worker(unittest.TestCase):
     def execute(self, code, **kwargs):
         report = cm.execute_code(code, **kwargs)
         self.assertEqual(set(report), {"ok", "stdout", "stderr", "result", "error", "calls",
-                                       "duration_ms", "truncated", "session_id"})
+                                       "duration_ms", "truncated", "session_id", "seccomp"})
         json.dumps(report, allow_nan=False)
         return report
 
@@ -348,6 +348,10 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(json.loads(cli("--sdk", "--json").stdout), cm.get_sdk_manifest())
         self.assertEqual(cli("--exec", "print(6*7)").stdout, "42\n")
         proc = cli("--exec", "sr.help()", "--json")
+        rec = json.loads(proc.stdout)
+        self.assertIsInstance(rec.get("seccomp"), bool)
+        if sys.platform == "linux" and os.uname().machine in ("x86_64", "aarch64"):
+            self.assertTrue(rec["seccomp"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(json.loads(proc.stdout)["result"], cm.CODE_MODE_SDK_SPEC)
         for args in (("--exec", "import os"), ("--exec", "pass", "--timeout", "nan"),

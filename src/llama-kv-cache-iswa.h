@@ -82,6 +82,14 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
+    void validate_restored_state(const llama_cparams & cparams) override {
+        if (kv_base) {
+            kv_base->validate_restored_state(cparams);
+        }
+        if (kv_swa) {
+            kv_swa->validate_restored_state(cparams);
+        }
+    }
 
     //
     // llama_kv_cache_iswa specific API

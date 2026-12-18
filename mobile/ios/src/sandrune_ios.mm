@@ -94,13 +94,29 @@ struct DecodeSubmission {
 } // namespace
 
 extern "C" SANDRUNE_IOS_API int32_t sandrune_ios_heat_wait(void) {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        (void) NSProcessInfo.processInfo.thermalState;
-        [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification
-            object:nil queue:nil usingBlock:^(NSNotification *) { (void) heat_check(); }];
-    });
-    return heat_check();
+    try {
+        static std::once_flag once;
+        static id thermal_observer = nil;
+        static NSOperationQueue * thermal_queue = nil;
+        std::call_once(once, [] {
+            (void) NSProcessInfo.processInfo.thermalState;
+            thermal_queue = [[NSOperationQueue alloc] init];
+            thermal_queue.maxConcurrentOperationCount = 1;
+            thermal_observer = [NSNotificationCenter.defaultCenter
+                addObserverForName:NSProcessInfoThermalStateDidChangeNotification
+                object:nil
+                queue:thermal_queue
+                usingBlock:^(NSNotification *) {
+                    try {
+                        (void) heat_check();
+                    } catch (...) {
+                    }
+                }];
+        });
+        return heat_check();
+    } catch (...) {
+        return 0;
+    }
 }
 
 struct sandrune_ios_ctx {
@@ -767,19 +783,30 @@ SANDRUNE_IOS_API const char * sandrune_ios_status_string(sandrune_ios_status_t s
 }
 
 SANDRUNE_IOS_API sandrune_ios_timing_t sandrune_ios_last_timing(sandrune_ios_ctx_t * ctx) {
-    if (!ctx) return {};
-    std::lock_guard<std::mutex> lock(ctx->mu);
-    return ctx->timing;
+    try {
+        if (!ctx) return {};
+        std::lock_guard<std::mutex> lock(ctx->mu);
+        return ctx->timing;
+    } catch (...) {
+        return {};
+    }
 }
 
 SANDRUNE_IOS_API int32_t sandrune_ios_lfm_chat(const sandrune_ios_ctx_t * ctx) {
-    return ctx && ctx->lfm_chat;
+    try {
+        return ctx && ctx->lfm_chat;
+    } catch (...) {
+        return 0;
+    }
 }
 
 SANDRUNE_IOS_API void sandrune_ios_reset_history(sandrune_ios_ctx_t * ctx) {
-    if (!ctx) return;
-    std::lock_guard<std::mutex> lock(ctx->mu);
-    ctx->committed.clear();
+    try {
+        if (!ctx) return;
+        std::lock_guard<std::mutex> lock(ctx->mu);
+        ctx->committed.clear();
+    } catch (...) {
+    }
 }
 
 } // extern "C"

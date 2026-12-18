@@ -476,6 +476,10 @@ class TestModelRecommender(unittest.TestCase):
         self.assertIsNone(res_zero["best"])
         self.assertTrue(res_zero["constraints"]["no_fit_reason"])
 
+        # rank_local_models validates kv_type rather than silently downgrading
+        with self.assertRaises(ValueError):
+            mr.rank_local_models([], hw_zero, kv_type="invalid_kv")
+
 
 if __name__ == "__main__":
     unittest.main()

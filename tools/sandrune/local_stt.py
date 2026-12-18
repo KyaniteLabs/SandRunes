@@ -110,12 +110,35 @@ class Dictation:
             if sid != self._active or self.stream is not None:
                 return
             frames = self.frames
-            self.stream = sounddevice.RawInputStream(
-                samplerate=16000, channels=1, dtype="int16", blocksize=1600, callback=capture,
-                finished_callback=lambda: self.events.put((sid, "error", MIC_ERROR)),
-            )
-            self.stream.start()
-            self._status = "Listening"
+        # Construct and start PortAudio outside self._lock so callbacks reading
+        # self.active_session_id cannot deadlock against Pa_StartStream.
+        stream = sounddevice.RawInputStream(
+            samplerate=16000, channels=1, dtype="int16", blocksize=1600, callback=capture,
+            finished_callback=lambda: self.events.put((sid, "error", MIC_ERROR)),
+        )
+        try:
+            stream.start()
+        except Exception:
+            try:
+                stream.close()
+            except Exception:
+                pass
+            raise
+        discard = False
+        with self._lock:
+            if sid != self._active or self.stream is not None:
+                discard = True
+            else:
+                self.stream = stream
+                self._status = "Listening"
+        if discard:
+            try:
+                try:
+                    stream.abort()
+                finally:
+                    stream.close()
+            except Exception:
+                pass
 
     def poll(self):
         while not self.events.empty():

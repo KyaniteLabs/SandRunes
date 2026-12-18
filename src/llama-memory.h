@@ -8,6 +8,7 @@
 #include <functional>
 #include <vector>
 
+struct llama_cparams;
 struct llama_ubatch;
 
 class llama_batch_allocr;
@@ -156,6 +157,11 @@ struct llama_memory_i {
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
+
+    // validate restored state against the receiving context's runtime parameters (e.g. PRO-KV RoPE)
+    virtual void validate_restored_state(const llama_cparams & cparams) {
+        (void) cparams;
+    }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

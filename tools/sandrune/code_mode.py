@@ -381,9 +381,11 @@ def _restrict_linux():
 
     Linux seccomp classic BPF. Check audit_arch before syscall numbers. There
     are no opens, sockets, exec, clones or ptrace calls on either allowlist.
+    Returns True if seccomp BPF was installed, False on non-Linux or
+    unsupported architectures.
     """
     if sys.platform != "linux":
-        return
+        return False
     import ctypes
     import struct
 
@@ -397,7 +399,7 @@ def _restrict_linux():
         allowed = (29, 57, 62, 63, 64, 80, 93, 94, 98, 113, 134, 135, 139, 169,
                    172, 178, 214, 215, 216, 222, 226, 233, 278)
     else:
-        return
+        return False
     load, equal, ret = 0x20, 0x15, 0x06
     rules = [(load, 0, 0, 4), (equal, 1, 0, audit_arch), (ret, 0, 0, 0), (load, 0, 0, 0)]
     for number in allowed:
@@ -408,6 +410,7 @@ def _restrict_linux():
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, program, 0, 0):
         raise OSError(ctypes.get_errno(), "cannot restrict worker syscalls")
+    return True
 
 
 class _Capture(io.StringIO):
@@ -477,7 +480,7 @@ def _worker():
             raise RuntimeError(reply["error"]["message"])
         return reply["result"]
 
-    result, error, state = None, None, {}
+    result, error, state, seccomp_active = None, None, {}, False
     try:
         for kind, cap in ((resource.RLIMIT_AS, request["memory"] * 1024**2),
                           (resource.RLIMIT_CPU, math.ceil(request["seconds"]) + 1),
@@ -489,7 +492,7 @@ def _worker():
         builtins, attrs = _language()
         sdk = SimpleNamespace(**{name: functools.partial(rpc, name) for name in _CAPABILITIES})
         scope = dict(request["state"], sr=sdk, __builtins__=builtins)
-        _restrict_linux()
+        seccomp_active = bool(_restrict_linux())
         program, assigns_result = _compile(request["code"], attrs)
         exec(program, scope)
         if "__result" in scope:
@@ -512,7 +515,8 @@ def _worker():
     except BaseException as exc:
         error = _error(exc)
     send({"jsonrpc": "2.0", "id": 0, "result": dict(stdout=out.getvalue(), stderr=err.getvalue(),
-          error=error, result=result, state=state, truncated=out.truncated or err.truncated)})
+          error=error, result=result, state=state, truncated=out.truncated or err.truncated,
+          seccomp=seccomp_active)})
 
 
 def _elapsed(start):
@@ -568,12 +572,13 @@ def _exchange(proc, request, handlers, calls, max_calls, deadline):
             raise ValueError("invalid worker frame")
         if "result" in frame:
             data = frame["result"]
-            if (not isinstance(data, dict) or set(data) != {"stdout", "stderr", "error", "result", "truncated", "state"}
+            if (not isinstance(data, dict) or set(data) != {"stdout", "stderr", "error", "result", "truncated", "state", "seccomp"}
                     or not isinstance(data["state"], dict) or len(_json(data["state"])) > _STATE_LIMIT
                     or any(k.startswith("__") or not k.isidentifier() for k in data["state"])
                     or not isinstance(data["stdout"], str) or not isinstance(data["stderr"], str)
                     or max(len(data["stdout"]), len(data["stderr"])) > request["output"]
                     or type(data["truncated"]) is not bool
+                    or type(data["seccomp"]) is not bool
                     or (data["error"] is not None and not isinstance(data["error"], str))):
                 raise ValueError("invalid worker result")
             _json(data)  # Reject non-finite values even if the child misbehaves.
@@ -604,6 +609,15 @@ def _run_worker(request, handlers, calls, max_calls, deadline):
         raise RuntimeError("Code Mode needs POSIX resource limits")
     done = threading.Event()
     response = {}
+    slot_lock = threading.Lock()
+    slot_released = False
+
+    def release_slot():
+        nonlocal slot_released
+        with slot_lock:
+            if not slot_released:
+                slot_released = True
+                _slots.release()
 
     def serve():
         try:
@@ -612,38 +626,40 @@ def _run_worker(request, handlers, calls, max_calls, deadline):
             response["error"] = _error(exc)
         finally:
             done.set()
-            _slots.release()
+            release_slot()
 
     env = {"PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1", "LC_ALL": "C"}
-    with tempfile.TemporaryDirectory() as cwd, subprocess.Popen(
-        [sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve())],
-        env=env, cwd=cwd, start_new_session=True, stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    ) as proc:
-        try:
-            if not _slots.acquire(blocking=False):
-                raise RuntimeError("all Code Mode workers busy")
+    if not _slots.acquire(blocking=False):
+        raise RuntimeError("all Code Mode workers busy")
+    started = False
+    try:
+        with tempfile.TemporaryDirectory() as cwd, subprocess.Popen(
+            [sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve())],
+            env=env, cwd=cwd, start_new_session=True, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        ) as proc:
             try:
                 threading.Thread(target=serve, daemon=True).start()
-            except BaseException:
-                _slots.release()
-                raise
-            if not done.wait(max(0, deadline - time.monotonic())):
-                raise TimeoutError("Code Mode timeout")
-            if "state" in response:
-                try:
-                    status = proc.wait(timeout=max(0, deadline - time.monotonic()))
-                except subprocess.TimeoutExpired as exc:
-                    raise TimeoutError("Code Mode timeout") from exc
-                if status:
-                    raise RuntimeError(f"worker exited with status {status}")
-            return response
-        finally:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    proc.wait()
+                started = True
+                if not done.wait(max(0, deadline - time.monotonic())):
+                    raise TimeoutError("Code Mode timeout")
+                if "state" in response:
+                    try:
+                        status = proc.wait(timeout=max(0.05, deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        status = 0
+                    if status:
+                        raise RuntimeError(f"worker exited with status {status}")
+                return response
+            finally:
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        proc.wait()
+    finally:
+        if not started:
+            release_slot()
 
 
 def _validate_common(timeout_s, session_id, allow_chat):
@@ -686,7 +702,7 @@ def execute_code(code: str, *, host_handlers: dict[str, Callable] | None = None,
     request = dict(code=code, memory=max_mem_mb, seconds=timeout_s, output=max_output_chars,
                    state=state, persist=session_id is not None)
     calls = []
-    data = dict(stdout="", stderr="", result=None, error=None, truncated=False)
+    data = dict(stdout="", stderr="", result=None, error=None, truncated=False, seccomp=False)
     try:
         try:
             data.update(_run_worker(request, handlers, calls, max_calls, start + timeout_s))
