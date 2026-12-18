@@ -431,14 +431,26 @@ public final class SandruneMobileViewModel: ObservableObject {
     @Published public var promptDraft: String = ""
     @Published public var messages: [SandruneChatMessage] = []
 
+    // SandRunes Mesh: LAN (Bonjour _sandrune._tcp) + Tailnet peer inference state
+    @Published public var meshPeers: [SandruneMeshPeer] = []
+    @Published public var selectedMeshPeerID: String?
+    @Published public var isRefreshingMesh: Bool = false
+
     public typealias ModelImportCopyHandler = @Sendable (_ sourceURL: URL, _ sanitizedFilename: String) throws -> URL
 
+    private static let savedPeersDefaultsKey = "sandrune.mesh.savedPeers.v1"
     private let engine: SandruneEngine
+    private let remoteClient: SandruneRemoteChatClient
     private let importCopyHandler: ModelImportCopyHandler
     private let modelsDirectoryOverride: URL?
+    private var meshPeerTokens: [String: String] = [:]
+    #if canImport(Network)
+    private var bonjourBrowser: SandruneBonjourBrowser?
+    #endif
 
     public init(
         engine: SandruneEngine = SandruneEngine(),
+        remoteClient: SandruneRemoteChatClient = SandruneRemoteChatClient(),
         deviceName: String = "Apple Silicon Metal",
         models: [SandruneModelItem] = SandruneModelItem.sampleCatalog,
         kernelRecords: [SiliconKernelRecord] = SiliconKernelRecord.defaultAppleMetalRecords,
@@ -446,6 +458,7 @@ public final class SandruneMobileViewModel: ObservableObject {
         importCopyHandler: ModelImportCopyHandler? = nil
     ) {
         self.engine = engine
+        self.remoteClient = remoteClient
         self.deviceName = deviceName
         self.models = models
         self.selectedModelID = models.first?.id
@@ -458,6 +471,7 @@ public final class SandruneMobileViewModel: ObservableObject {
                 destinationDirectory: modelsDirectory
             )
         }
+        self.loadSavedMeshPeers()
     }
 
     public func loadPersistedModels() async {
@@ -505,6 +519,158 @@ public final class SandruneMobileViewModel: ObservableObject {
 
     public var loadedModel: SandruneModelItem? {
         models.first(where: { $0.id == loadedModelID })
+    }
+
+    public var selectedMeshPeer: SandruneMeshPeer? {
+        guard let pid = selectedMeshPeerID else { return nil }
+        return meshPeers.first(where: { $0.id == pid })
+    }
+
+    public var hasActiveInferenceTarget: Bool {
+        selectedMeshPeer != nil || loadedModel != nil
+    }
+
+    public var activeTargetLabel: String {
+        if let peer = selectedMeshPeer {
+            let mdl = peer.activeModel.isEmpty ? peer.transport.badgeText : peer.activeModel
+            return "Fleet \u{00B7} \(peer.name) \u{00B7} \(mdl)"
+        }
+        if let model = loadedModel {
+            return "\(model.name) \(model.parameterScale) \u{00B7} \(model.quantFormat)"
+        }
+        return "No model loaded"
+    }
+
+    public func startMeshDiscovery() {
+        #if canImport(Network)
+        if bonjourBrowser == nil {
+            bonjourBrowser = SandruneBonjourBrowser { [weak self] peer in
+                guard let self = self else { return }
+                self.upsertDiscoveredPeer(peer)
+                Task { await self.probeSinglePeer(id: peer.id) }
+            }
+        }
+        bonjourBrowser?.start()
+        #endif
+        Task { await refreshMeshPeers() }
+    }
+
+    public func stopMeshDiscovery() {
+        #if canImport(Network)
+        bonjourBrowser?.stop()
+        #endif
+    }
+
+    public func selectMeshPeer(_ id: String?) {
+        guard !isGenerating else { return }
+        if selectedMeshPeerID != id {
+            selectedMeshPeerID = id
+            clearHistory()
+            statusError = nil
+            SilicaHaptics.selectionChanged()
+        }
+    }
+
+    @discardableResult
+    public func addManualMeshPeer(address: String, name: String? = nil, token: String? = nil) throws -> SandruneMeshPeer {
+        let ep = try SandruneMeshValidator.parseEndpoint(address)
+        let trimmedName = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = trimmedName.isEmpty ? ep.host : trimmedName
+        let peer = SandruneMeshPeer(
+            name: label,
+            host: ep.host,
+            port: ep.port,
+            scheme: ep.scheme,
+            transport: ep.transport,
+            isOnline: false,
+            isSaved: true
+        )
+        upsertDiscoveredPeer(peer)
+        if let tok = token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
+            meshPeerTokens[peer.id] = tok
+        }
+        persistSavedMeshPeers()
+        selectedMeshPeerID = peer.id
+        Task { await probeSinglePeer(id: peer.id) }
+        return peer
+    }
+
+    public func removeMeshPeer(id: String) {
+        meshPeers.removeAll { $0.id == id }
+        meshPeerTokens.removeValue(forKey: id)
+        if selectedMeshPeerID == id {
+            selectedMeshPeerID = nil
+        }
+        persistSavedMeshPeers()
+    }
+
+    public func refreshMeshPeers() async {
+        guard !isRefreshingMesh else { return }
+        isRefreshingMesh = true
+        defer { isRefreshingMesh = false }
+        let snapshot = meshPeers
+        let client = remoteClient
+        let tokens = meshPeerTokens
+        var probed: [SandruneMeshPeer] = []
+        for peer in snapshot {
+            let res = await client.probe(peer: peer, token: tokens[peer.id])
+            probed.append(res)
+        }
+        for updated in probed {
+            upsertDiscoveredPeer(updated)
+        }
+    }
+
+    private func probeSinglePeer(id: String) async {
+        guard let peer = meshPeers.first(where: { $0.id == id }) else { return }
+        let res = await remoteClient.probe(peer: peer, token: meshPeerTokens[id])
+        upsertDiscoveredPeer(res)
+    }
+
+    public func upsertDiscoveredPeer(_ peer: SandruneMeshPeer) {
+        if let idx = meshPeers.firstIndex(where: { $0.id == peer.id }) {
+            var existing = meshPeers[idx]
+            if !peer.name.isEmpty && existing.name == existing.host {
+                existing.name = peer.name
+            } else if peer.isSaved {
+                existing.name = peer.name
+            }
+            if !peer.gpu.isEmpty { existing.gpu = peer.gpu }
+            if !peer.models.isEmpty { existing.models = peer.models }
+            if !peer.activeModel.isEmpty { existing.activeModel = peer.activeModel }
+            existing.latencyMs = peer.latencyMs ?? existing.latencyMs
+            existing.isOnline = peer.isOnline
+            existing.authRequired = peer.authRequired || existing.authRequired
+            existing.isSaved = existing.isSaved || peer.isSaved
+            meshPeers[idx] = existing
+        } else {
+            meshPeers.append(peer)
+        }
+        meshPeers.sort { a, b in
+            if a.isOnline != b.isOnline { return a.isOnline }
+            if a.transport != b.transport { return a.transport == .tailnet }
+            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+    }
+
+    private func loadSavedMeshPeers() {
+        guard let data = UserDefaults.standard.data(forKey: Self.savedPeersDefaultsKey),
+              let decoded = try? JSONDecoder().decode([SandruneMeshPeer].self, from: data)
+        else { return }
+        for var p in decoded {
+            if (try? SandruneMeshValidator.classifyHost(p.host)) != nil {
+                p.isSaved = true
+                p.isOnline = false
+                upsertDiscoveredPeer(p)
+            }
+        }
+    }
+
+    private func persistSavedMeshPeers() {
+        let saved = meshPeers.filter { $0.isSaved }
+        if let encoded = try? JSONEncoder().encode(saved) {
+            UserDefaults.standard.set(encoded, forKey: Self.savedPeersDefaultsKey)
+        }
     }
 
     public func refreshTelemetry() async {
@@ -656,17 +822,56 @@ public final class SandruneMobileViewModel: ObservableObject {
         }
 
         do {
-            let (output, timing) = try await engine.generate(
-                draft: draft, history: history, maxTokens: maxTokens,
-                temperature: temperature, topP: topP
-            )
-            lastReplyTiming = timing
-            lastTokensPerSecond = timing?.tokensPerSecond
-            messages.append(SandruneChatMessage(
-                role: .assistant, content: output,
-                tokensPerSecond: timing?.tokensPerSecond
-            ))
-            SilicaHaptics.lightImpact()
+            if let peer = selectedMeshPeer {
+                let placeholderID = UUID()
+                messages.append(SandruneChatMessage(id: placeholderID, role: .assistant, content: ""))
+                do {
+                    let (output, timing) = try await remoteClient.generate(
+                        peer: peer,
+                        token: meshPeerTokens[peer.id],
+                        draft: draft,
+                        history: history,
+                        maxTokens: maxTokens,
+                        temperature: temperature,
+                        topP: topP,
+                        onToken: { [weak self] partial in
+                            guard let self = self,
+                                  let idx = self.messages.firstIndex(where: { $0.id == placeholderID }) else { return }
+                            self.messages[idx] = SandruneChatMessage(
+                                id: placeholderID,
+                                role: .assistant,
+                                content: partial
+                            )
+                        }
+                    )
+                    lastReplyTiming = timing
+                    lastTokensPerSecond = timing.tokensPerSecond
+                    if let idx = messages.firstIndex(where: { $0.id == placeholderID }) {
+                        messages[idx] = SandruneChatMessage(
+                            id: placeholderID,
+                            role: .assistant,
+                            content: output,
+                            tokensPerSecond: timing.tokensPerSecond
+                        )
+                    }
+                    SilicaHaptics.lightImpact()
+                } catch {
+                    messages.removeAll { $0.id == placeholderID }
+                    throw error
+                }
+            } else {
+                let (output, timing) = try await engine.generate(
+                    draft: draft, history: history, maxTokens: maxTokens,
+                    temperature: temperature, topP: topP
+                )
+                lastReplyTiming = timing
+                lastTokensPerSecond = timing?.tokensPerSecond
+                messages.append(SandruneChatMessage(
+                    role: .assistant, content: output,
+                    tokensPerSecond: timing?.tokensPerSecond
+                ))
+                SilicaHaptics.lightImpact()
+            }
         } catch {
             messages.removeAll { $0.id == pending.id }
             if promptDraft.isEmpty {

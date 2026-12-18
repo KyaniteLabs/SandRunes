@@ -37,6 +37,11 @@ public struct SilicaViewportClass: Equatable, Sendable {
 public struct SandruneMobileAppView: View {
     @State private var auxiliary: Int?
     @State private var isShowingFileImporter: Bool = false
+    @State private var isShowingAddPeerSheet: Bool = false
+    @State private var newPeerAddress: String = ""
+    @State private var newPeerName: String = ""
+    @State private var newPeerToken: String = ""
+    @State private var newPeerError: String?
     private let dockTabs: [SandruneMobileTab] = [.silicon, .chat, .models]
     private let dockLabels = ["Roof", "Chat", "Models", "Code", "Evolve"]
     @StateObject private var viewModel: SandruneMobileViewModel
@@ -112,6 +117,63 @@ public struct SandruneMobileAppView: View {
         .task {
             await viewModel.loadPersistedModels()
             await viewModel.refreshTelemetry()
+            viewModel.startMeshDiscovery()
+        }
+        .sheet(isPresented: $isShowingAddPeerSheet) {
+            NavigationStack {
+                Form {
+                    Section("Tailnet or LAN SandRunes Server") {
+                        TextField("100.x.y.z:8080 or host.ts.net:8080", text: $newPeerAddress)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                            .keyboardType(.URL)
+                            #endif
+                        TextField("Display label (e.g. M4 Air)", text: $newPeerName)
+                        SecureField("Bearer token (optional)", text: $newPeerToken)
+                    }
+                    if let err = newPeerError {
+                        Section {
+                            Text(err)
+                                .foregroundColor(.red)
+                                .font(.footnote)
+                        }
+                    }
+                    Section {
+                        Text("Only RFC1918 LAN, Tailnet (100.64.0.0/10, *.ts.net), *.local, or loopback endpoints are permitted.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .navigationTitle("Add Fleet Peer")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") {
+                            newPeerError = nil
+                            isShowingAddPeerSheet = false
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Save") {
+                            do {
+                                _ = try viewModel.addManualMeshPeer(
+                                    address: newPeerAddress,
+                                    name: newPeerName,
+                                    token: newPeerToken
+                                )
+                                newPeerAddress = ""
+                                newPeerName = ""
+                                newPeerToken = ""
+                                newPeerError = nil
+                                isShowingAddPeerSheet = false
+                            } catch {
+                                newPeerError = error.localizedDescription
+                            }
+                        }
+                        .disabled(newPeerAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
         }
     }
 
@@ -183,7 +245,11 @@ public struct SandruneMobileAppView: View {
                 ChatTabView(
                     viewModel: viewModel,
                     viewport: viewport,
-                    onOpenModels: openModelsWorkspace
+                    onOpenModels: openModelsWorkspace,
+                    onAddMeshPeer: {
+                        newPeerError = nil
+                        isShowingAddPeerSheet = true
+                    }
                 )
             case .silicon:
                 SiliconTelemetryTabView(
@@ -344,17 +410,61 @@ public struct SandruneMobileAppView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    Button {
-                        openModelsWorkspace()
+                    Menu {
+                        Section("On-Device (Apple Silicon Metal)") {
+                            Button {
+                                viewModel.selectMeshPeer(nil)
+                            } label: {
+                                Label(
+                                    viewModel.loadedModel.map { "\($0.name) (\($0.quantFormat))" } ?? "On-Device (no GGUF loaded)",
+                                    systemImage: viewModel.selectedMeshPeerID == nil ? "checkmark.circle.fill" : "cpu"
+                                )
+                            }
+                            Button {
+                                openModelsWorkspace()
+                            } label: {
+                                Label("Manage Local Models...", systemImage: "square.stack.3d.up")
+                            }
+                        }
+                        Section("Fleet Mesh (LAN & Tailnet)") {
+                            if viewModel.meshPeers.isEmpty {
+                                Text("No LAN/Tailnet peers found yet")
+                            } else {
+                                ForEach(viewModel.meshPeers) { peer in
+                                    Button {
+                                        viewModel.selectMeshPeer(peer.id)
+                                    } label: {
+                                        Label(
+                                            "\(peer.name) \u{00B7} \(peer.displaySubtitle)",
+                                            systemImage: viewModel.selectedMeshPeerID == peer.id ? "checkmark.circle.fill" : (peer.isOnline ? "network" : "wifi.slash")
+                                        )
+                                    }
+                                }
+                            }
+                            Button {
+                                Task { await viewModel.refreshMeshPeers() }
+                            } label: {
+                                Label("Refresh Fleet Peers", systemImage: "arrow.clockwise")
+                            }
+                            Button {
+                                newPeerError = nil
+                                isShowingAddPeerSheet = true
+                            } label: {
+                                Label("Add Tailnet / LAN Host...", systemImage: "plus.circle")
+                            }
+                        }
                     } label: {
                         HStack(spacing: 6) {
                             Circle()
-                                .fill(viewModel.loadedModel != nil ? theme.roofVerified : theme.slcAmber)
+                                .fill(viewModel.hasActiveInferenceTarget ? theme.roofVerified : theme.slcAmber)
                                 .frame(width: 7, height: 7)
-                            Text(viewModel.loadedModel.map { "\($0.name) \($0.parameterScale) \u{00B7} \($0.quantFormat)" } ?? "No model loaded")
+                            Text(viewModel.activeTargetLabel)
                                 .font(SilicaTypography.microMono.weight(.medium))
                                 .foregroundColor(theme.textPrimary)
                                 .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(theme.textMuted)
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
@@ -363,7 +473,7 @@ public struct SandruneMobileAppView: View {
                         .overlay(Capsule().strokeBorder(theme.borderHairline, lineWidth: 1))
                     }
                     .frame(minHeight: 44)
-                    .accessibilityLabel("Active model status, open Models")
+                    .accessibilityLabel("Select on-device model or fleet mesh peer")
 
                     HStack(spacing: 6) {
                         Text(metrics.roofPercent.map { String(format: "%.1f%%", $0) } ?? "--%")
@@ -479,6 +589,7 @@ public struct ChatTabView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let viewport: SilicaViewportClass
     private let onOpenModels: (() -> Void)?
+    private let onAddMeshPeer: (() -> Void)?
 
     private let starterPrompts: [String] = [
         "Explain Apple Silicon Metal memory bandwidth limits and how quantization reduces DRAM traffic.",
@@ -489,11 +600,13 @@ public struct ChatTabView: View {
     public init(
         viewModel: SandruneMobileViewModel,
         viewport: SilicaViewportClass = SilicaViewportClass(width: 390, height: 844),
-        onOpenModels: (() -> Void)? = nil
+        onOpenModels: (() -> Void)? = nil,
+        onAddMeshPeer: (() -> Void)? = nil
     ) {
         self.viewModel = viewModel
         self.viewport = viewport
         self.onOpenModels = onOpenModels
+        self.onAddMeshPeer = onAddMeshPeer
     }
 
     public var body: some View {
@@ -711,14 +824,62 @@ public struct ChatTabView: View {
     private func telemetryStrip(theme: SilicaTheme) -> some View {
         let metrics = viewModel.roofMetrics
         return HStack(spacing: 10) {
-            Circle()
-                .fill(viewModel.loadedModel != nil ? theme.roofVerified : theme.slcAmber)
-                .frame(width: 8, height: 8)
+            Menu {
+                Section("On-Device (Metal)") {
+                    Button {
+                        viewModel.selectMeshPeer(nil)
+                    } label: {
+                        Label(
+                            viewModel.loadedModel.map { "\($0.name) (\($0.quantFormat))" } ?? "On-Device (no GGUF loaded)",
+                            systemImage: viewModel.selectedMeshPeerID == nil ? "checkmark.circle.fill" : "cpu"
+                        )
+                    }
+                }
+                Section("Fleet Mesh (LAN & Tailnet)") {
+                    if viewModel.meshPeers.isEmpty {
+                        Text("No peers discovered yet")
+                    } else {
+                        ForEach(viewModel.meshPeers) { peer in
+                            Button {
+                                viewModel.selectMeshPeer(peer.id)
+                            } label: {
+                                Label(
+                                    "\(peer.name) \u{00B7} \(peer.displaySubtitle)",
+                                    systemImage: viewModel.selectedMeshPeerID == peer.id ? "checkmark.circle.fill" : (peer.isOnline ? "network" : "wifi.slash")
+                                )
+                            }
+                        }
+                    }
+                    Button {
+                        Task { await viewModel.refreshMeshPeers() }
+                    } label: {
+                        Label("Refresh Fleet Peers", systemImage: "arrow.clockwise")
+                    }
+                    if let addPeer = onAddMeshPeer {
+                        Button {
+                            addPeer()
+                        } label: {
+                            Label("Add Tailnet / LAN Host...", systemImage: "plus.circle")
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(viewModel.hasActiveInferenceTarget ? theme.roofVerified : theme.slcAmber)
+                        .frame(width: 8, height: 8)
 
-            Text(viewModel.loadedModel.map { "\($0.name) \($0.parameterScale)" } ?? "No model loaded")
-                .font(SilicaTypography.captionMono.weight(.medium))
-                .foregroundColor(theme.textPrimary)
-                .lineLimit(1)
+                    Text(viewModel.activeTargetLabel)
+                        .font(SilicaTypography.captionMono.weight(.medium))
+                        .foregroundColor(theme.textPrimary)
+                        .lineLimit(1)
+
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(theme.textMuted)
+                }
+            }
+            .accessibilityLabel("Select on-device model or fleet mesh peer")
 
             Spacer()
 
@@ -728,7 +889,7 @@ public struct ChatTabView: View {
                     .foregroundColor(theme.accentCopper)
             }
 
-            Text(metrics.memoryPathBadge)
+            Text(viewModel.selectedMeshPeer?.transport.badgeText ?? metrics.memoryPathBadge)
                 .font(SilicaTypography.microMono.weight(.semibold))
                 .foregroundColor(metrics.isSLCCacheAssisted ? theme.slcBadgeText : theme.roofVerified)
                 .padding(.horizontal, 6)
@@ -745,21 +906,27 @@ public struct ChatTabView: View {
                 .foregroundColor(theme.borderHairline),
             alignment: .bottom
         )
-        .accessibilityElement(children: .combine)
     }
 
     private func emptyConversationCard(theme: SilicaTheme) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("LOCAL METAL INFERENCE")
+            Text(viewModel.selectedMeshPeer != nil ? "FLEET MESH INFERENCE" : "LOCAL METAL INFERENCE")
                 .font(SilicaTypography.microMono.weight(.semibold))
                 .tracking(1.0)
                 .foregroundColor(theme.textMuted)
 
-            Text(viewModel.loadedModel != nil ? "Ready for prompts." : "Load a local GGUF model to start.")
+            Text(
+                viewModel.selectedMeshPeer.map { "Connected to \($0.name) (\($0.transport.badgeText)). Ready for prompts." }
+                    ?? (viewModel.loadedModel != nil ? "Ready for prompts." : "Load a local GGUF model or pick a Fleet Mesh peer above.")
+            )
                 .font(SilicaTypography.cardTitle)
                 .foregroundColor(theme.textPrimary)
 
-            Text("Inference runs directly on Apple Silicon via Metal with Jetsam memory headroom enforcement.")
+            Text(
+                viewModel.selectedMeshPeer != nil
+                    ? "Streaming inference from your LAN/Tailnet SandRunes fleet peer with zero on-device model memory."
+                    : "Inference runs directly on Apple Silicon via Metal with Jetsam memory headroom enforcement, or seamlessly offloads to any SandRunes peer on your LAN/Tailnet."
+            )
                 .font(SilicaTypography.body)
                 .foregroundColor(theme.textSecondary)
 
@@ -866,7 +1033,11 @@ public struct ChatTabView: View {
                 .accessibilityLabel(voiceListening ? "Stop dictation" : "Dictate locally")
                 .disabled(viewModel.isGenerating || viewModel.isLoadingModel)
             }
-            TextField("Ask local model...", text: $viewModel.promptDraft, axis: .vertical)
+            TextField(
+                viewModel.selectedMeshPeer.map { "Ask \($0.name)..." } ?? "Ask local model...",
+                text: $viewModel.promptDraft,
+                axis: .vertical
+            )
                 .lineLimit(1...4)
                 .font(SilicaTypography.body)
                 .padding(.horizontal, 12)

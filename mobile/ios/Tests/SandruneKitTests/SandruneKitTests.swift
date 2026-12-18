@@ -654,6 +654,57 @@ final class SandruneKitTests: XCTestCase {
         XCTAssertTrue(vm.statusError?.lowercased().contains("filename") == true)
         XCTAssertEqual(vm.models, SandruneModelItem.sampleCatalog)
     }
+
+    @MainActor
+    func testMeshValidatorSSEAndZeroLocalModelPeerSelection() throws {
+        // Allowed: Tailnet CGNAT, .ts.net, RFC1918 LAN, .local, loopback
+        let ts = try SandruneMeshValidator.parseEndpoint("100.64.1.9:8081")
+        XCTAssertEqual(ts.transport, .tailnet)
+        XCTAssertEqual(ts.port, 8081)
+
+        let magic = try SandruneMeshValidator.parseEndpoint("http://m4-air.tail1234.ts.net:8080")
+        XCTAssertEqual(magic.transport, .tailnet)
+
+        let lan = try SandruneMeshValidator.parseEndpoint("192.168.1.42:8080")
+        XCTAssertEqual(lan.transport, .lan)
+
+        // Rejected: cloud metadata, public internet, credentials in URL
+        XCTAssertThrowsError(try SandruneMeshValidator.parseEndpoint("169.254.169.254:80"))
+        XCTAssertThrowsError(try SandruneMeshValidator.parseEndpoint("8.8.8.8:8080"))
+        XCTAssertThrowsError(try SandruneMeshValidator.parseEndpoint("https://evil.example:443"))
+        XCTAssertThrowsError(try SandruneMeshValidator.parseEndpoint("http://user:pass@100.64.1.9:8080"))
+
+        // SSE delta parser
+        let d1 = SandruneSSEDelta.parse(line: #"data: {"choices":[{"delta":{"content":"Hi","reasoning_content":"ok"}}],"usage":{"completion_tokens":2}}"#)
+        XCTAssertEqual(d1?.content, "Hi")
+        XCTAssertEqual(d1?.reasoningContent, "ok")
+        XCTAssertEqual(d1?.completionTokens, 2)
+        XCTAssertEqual(d1?.isDone, false)
+
+        let done = SandruneSSEDelta.parse(line: "data: [DONE]")
+        XCTAssertEqual(done?.isDone, true)
+
+        // Zero-local-model ViewModel becomes ready to chat as soon as a Fleet Mesh peer is selected
+        let vm = SandruneMobileViewModel(models: [])
+        XCTAssertNil(vm.loadedModel)
+        XCTAssertFalse(vm.hasActiveInferenceTarget)
+        let peer = SandruneMeshPeer(
+            name: "M4 Air",
+            host: "100.64.1.9",
+            port: 8081,
+            transport: .tailnet,
+            gpu: "Apple M4",
+            models: ["qwen4-35b-a3b"],
+            isOnline: true
+        )
+        vm.upsertDiscoveredPeer(peer)
+        vm.selectMeshPeer(peer.id)
+        XCTAssertTrue(vm.hasActiveInferenceTarget)
+        XCTAssertTrue(vm.activeTargetLabel.contains("M4 Air"))
+        XCTAssertTrue(vm.activeTargetLabel.contains("qwen4-35b-a3b"))
+        vm.removeMeshPeer(id: peer.id)
+        XCTAssertFalse(vm.hasActiveInferenceTarget)
+    }
 #endif
 
 #if canImport(Sandrune)

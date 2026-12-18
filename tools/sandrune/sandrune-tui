@@ -325,6 +325,10 @@ class ChatStream:
     busy: bool = False
     error: str = ""
     cancelled: threading.Event = field(default_factory=threading.Event)
+    target_peer: dict[str, Any] | None = None
+
+    def set_peer(self, peer: dict[str, Any] | None) -> None:
+        self.target_peer = dict(peer) if peer is not None else None
 
     def receive(self, response):
         # Only the display consumes SSE. Neither channel enters the recipe SDK.
@@ -367,8 +371,39 @@ class ChatStream:
         conn = None
         try:
             raw_url = os.environ.get("SANDRUNE_SERVER_URL", "").strip()
+            raw_mesh_peer = os.environ.get("SANDRUNE_MESH_PEER", "").strip()
             scheme, host, port = "http", "127.0.0.1", 8080
-            if raw_url:
+            req_headers = {"Content-Type": "application/json"}
+            model_name: str | None = None
+            if self.target_peer is not None or raw_mesh_peer:
+                import importlib.util
+                mesh_path = Path(__file__).resolve().parent / "mesh.py"
+                if not mesh_path.is_file():
+                    raise ValueError("SandRunes mesh module not found")
+                mspec = importlib.util.spec_from_file_location("_sandrune_tui_mesh", str(mesh_path))
+                if mspec is None or mspec.loader is None:
+                    raise ValueError("SandRunes mesh module unavailable")
+                mmod = importlib.util.module_from_spec(mspec)
+                mspec.loader.exec_module(mmod)
+                if self.target_peer is not None:
+                    ep = mmod.validate_mesh_endpoint(
+                        str(self.target_peer["host"]),
+                        int(self.target_peer["port"]),
+                        scheme=str(self.target_peer.get("scheme", "http")),
+                    )
+                    tok = self.target_peer.get("token")
+                    model_name = self.target_peer.get("active_model") or None
+                else:
+                    ep = mmod.parse_mesh_target(raw_mesh_peer)
+                    tok = None
+                    for sp in mmod.load_saved_peers():
+                        if sp["id"] == ep["id"] and sp.get("token"):
+                            tok = sp["token"]
+                            break
+                scheme, host, port = ep["scheme"], ("127.0.0.1" if ep["host"] == "localhost" else ep["host"]), ep["port"]
+                if tok:
+                    req_headers["Authorization"] = f"Bearer {tok}"
+            elif raw_url:
                 import urllib.parse
                 p = urllib.parse.urlsplit(raw_url)
                 h = (p.hostname or "").strip().lower()
@@ -386,9 +421,15 @@ class ChatStream:
                     raise ValueError("SANDRUNE_SERVER_URL port out of range")
             transport = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
             conn = transport(host, port, timeout=30)
-            body = json.dumps({"messages": [{"role": "user", "content": prompt}],
-                               "stream": True, "max_tokens": 1024})
-            conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+            payload_obj: dict[str, Any] = {
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": True,
+                "max_tokens": 1024,
+            }
+            if model_name:
+                payload_obj["model"] = model_name
+            body = json.dumps(payload_obj)
+            conn.request("POST", "/v1/chat/completions", body, req_headers)
             with conn.getresponse() as response:
                 if response.status != 200:
                     raise ValueError(f"Chat HTTP {response.status}: {response.read(256).decode(errors='replace')}")
@@ -935,6 +976,8 @@ def get_systemd_units() -> list[ServiceUnit]:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=2,
         )
         if proc.returncode != 0:

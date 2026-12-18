@@ -29,5 +29,16 @@
 			</array>
 		</dict>
 	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Discover and connect to SandRunes inference servers on your local network or Tailnet.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_sandrune._tcp</string>
+	</array>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 </dict>
 </plist>

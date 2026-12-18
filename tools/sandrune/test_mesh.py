@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""
+Unit and end-to-end tests for SandRunes Mesh (LAN mDNS + Tailnet peer discovery,
+SSRF guardrails, CLI peers/serve --share, and Web GUI /api/peers + /api/chat/stream).
+"""
+
+from __future__ import annotations
+
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+_HERE = Path(__file__).resolve().parent
+_REPO_ROOT = _HERE.parent.parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import mesh  # noqa: E402
+import ui_server  # noqa: E402
+
+
+class _MockLlamaHandler(http.server.BaseHTTPRequestHandler):
+    required_token: str | None = None
+    seen_auth_headers: list[str | None] = []
+    model_id: str = "qwen4-35b-a3b"
+
+    def log_message(self, format: str, *args) -> None:
+        return
+
+    def _authorized(self) -> bool:
+        auth = self.headers.get("Authorization")
+        self.__class__.seen_auth_headers.append(auth)
+        if not self.__class__.required_token:
+            return True
+        return auth == f"Bearer {self.__class__.required_token}"
+
+    def do_GET(self) -> None:
+        if not self._authorized():
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"unauthorized"}')
+            return
+        if self.path == "/health":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}')
+            return
+        if self.path == "/v1/models":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            body = json.dumps({"data": [{"id": self.__class__.model_id}]}).encode("utf-8")
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self) -> None:
+        if not self._authorized():
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"unauthorized"}')
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(length)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        frames = [
+            {"choices": [{"delta": {"reasoning_content": "plan "}}]},
+            {"choices": [{"delta": {"content": "hello from fleet"}}], "usage": {"completion_tokens": 3}},
+        ]
+        for ev in frames:
+            self.wfile.write(b"data: " + json.dumps(ev).encode("utf-8") + b"\n\n")
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+
+class TestSandruneMesh(unittest.TestCase):
+    def test_host_classification_and_ssrf_guard(self) -> None:
+        self.assertEqual(mesh.classify_mesh_host("127.0.0.1"), ("127.0.0.1", "loopback"))
+        self.assertEqual(mesh.classify_mesh_host("localhost"), ("localhost", "loopback"))
+        self.assertEqual(mesh.classify_mesh_host("100.64.0.5"), ("100.64.0.5", "tailnet"))
+        self.assertEqual(mesh.classify_mesh_host("100.127.255.254"), ("100.127.255.254", "tailnet"))
+        self.assertEqual(mesh.classify_mesh_host("fd7a:115c:a1e0::42"), ("fd7a:115c:a1e0::42", "tailnet"))
+        self.assertEqual(mesh.classify_mesh_host("m4-air.tail1234.ts.net"), ("m4-air.tail1234.ts.net", "tailnet"))
+        self.assertEqual(mesh.classify_mesh_host("192.168.1.42"), ("192.168.1.42", "lan"))
+        self.assertEqual(mesh.classify_mesh_host("10.0.0.12"), ("10.0.0.12", "lan"))
+        self.assertEqual(mesh.classify_mesh_host("172.20.10.4"), ("172.20.10.4", "lan"))
+        self.assertEqual(mesh.classify_mesh_host("studio.local"), ("studio.local", "lan"))
+
+        forbidden = [
+            "169.254.169.254",
+            "fe80::1",
+            "8.8.8.8",
+            "1.1.1.1",
+            "0.0.0.0",
+            "224.0.0.251",
+            "evil.example",
+            "127.0.0.1@evil.example",
+            "100.63.255.255",
+            "100.128.0.1",
+            "192.168.1.1\nX-Inject: 1",
+        ]
+        for bad in forbidden:
+            with self.assertRaises(ValueError, msg=f"expected rejection for {bad!r}"):
+                mesh.classify_mesh_host(bad)
+
+        ep = mesh.parse_mesh_target("http://100.64.10.20:8081")
+        self.assertEqual((ep["host"], ep["port"], ep["transport"]), ("100.64.10.20", 8081, "tailnet"))
+        with self.assertRaises(ValueError):
+            mesh.parse_mesh_target("http://user:pass@100.64.10.20:8081")
+        with self.assertRaises(ValueError):
+            mesh.parse_mesh_target("http://100.64.10.20:8081/v1?x=1")
+
+    def test_mdns_wire_roundtrip(self) -> None:
+        query = mesh.build_mdns_ptr_query()
+        self.assertGreater(len(query), 12)
+        pkt = mesh.build_mdns_service_response(
+            "m4-air",
+            "m4-air.local",
+            "192.168.1.77",
+            8081,
+            {
+                "v": "1",
+                "node": "M4 Air",
+                "arch": "arm64",
+                "gpu": "Apple M4",
+                "model": "qwen4-35b-a3b",
+                "auth": "bearer",
+                "ts": "100.64.1.9",
+            },
+        )
+        peers = mesh.parse_mdns_response(pkt)
+        self.assertEqual(len(peers), 1)
+        p = peers[0]
+        self.assertEqual(p["host"], "192.168.1.77")
+        self.assertEqual(p["port"], 8081)
+        self.assertEqual(p["transport"], "lan")
+        self.assertEqual(p["name"], "M4 Air")
+        self.assertEqual(p["gpu"], "Apple M4")
+        self.assertEqual(p["advertised_model"], "qwen4-35b-a3b")
+        self.assertTrue(p["auth_required"])
+        self.assertEqual(p["tailnet_ip"], "100.64.1.9")
+
+    def test_saved_peers_persistence_0600_and_tailnet_candidates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "mesh_peers.json"
+            saved = mesh.save_mesh_peer(
+                "100.64.1.9", 8081, name="M4 Air", token="sr_secret_tok_123", path=cfg
+            )
+            self.assertEqual(saved["transport"], "tailnet")
+            self.assertTrue(saved["has_token"])
+            self.assertNotIn("token", saved)
+            if os.name == "posix":
+                mode = stat.S_IMODE(cfg.stat().st_mode)
+                self.assertEqual(mode, 0o600)
+
+            loaded = mesh.load_saved_peers(cfg)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["token"], "sr_secret_tok_123")
+            self.assertTrue(mesh.remove_mesh_peer(saved["id"], path=cfg))
+            self.assertEqual(mesh.load_saved_peers(cfg), [])
+
+        mock_ts = {
+            "Self": {"TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"]},
+            "Peer": {
+                "a": {"Online": True, "HostName": "m4-air", "DNSName": "m4-air.ts.net.", "TailscaleIPs": ["100.64.1.9"], "OS": "macOS"},
+                "b": {"Online": False, "HostName": "offline-box", "DNSName": "offline.ts.net.", "TailscaleIPs": ["100.64.1.10"], "OS": "linux"},
+                "c": {"Online": True, "HostName": "bad-ip", "TailscaleIPs": ["8.8.8.8"], "OS": "linux"},
+            },
+        }
+        self.assertEqual(mesh.detect_local_tailnet_ip(mock_ts), "100.64.0.1")
+        cands = mesh.discover_tailnet_candidates(ports=(8080,), ts_status=mock_ts)
+        self.assertEqual(len(cands), 1)
+        self.assertEqual((cands[0]["name"], cands[0]["host"], cands[0]["port"]), ("m4-air", "100.64.1.9", 8080))
+
+    def test_live_probe_auth_and_ui_server_peer_chat_stream(self) -> None:
+        _MockLlamaHandler.required_token = "sr_fleet_test_token"
+        _MockLlamaHandler.seen_auth_headers = []
+        _MockLlamaHandler.model_id = "qwen4-35b-a3b"
+        llama_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockLlamaHandler)
+        llama_port = llama_srv.server_port
+        lt = threading.Thread(target=llama_srv.serve_forever, daemon=True)
+        lt.start()
+
+        try:
+            # 1. Unauthenticated probe detects auth_required cleanly
+            unauth = mesh.probe_mesh_peer({"host": "127.0.0.1", "port": llama_port, "name": "MockPeer"})
+            self.assertEqual(unauth["status"], "auth_required")
+            self.assertTrue(unauth["auth_required"])
+
+            # 2. Authenticated probe returns online + loaded model
+            auth_ok = mesh.probe_mesh_peer(
+                {"host": "127.0.0.1", "port": llama_port, "name": "MockPeer", "token": "sr_fleet_test_token"}
+            )
+            self.assertEqual(auth_ok["status"], "online")
+            self.assertEqual(auth_ok["models"], ["qwen4-35b-a3b"])
+            self.assertIsNotNone(auth_ok["latency_ms"])
+
+            # 3. End-to-end ui_server /api/peers + /api/chat/stream via peer_id
+            with tempfile.TemporaryDirectory() as td:
+                cfg_dir = Path(td)
+                with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(cfg_dir)}):
+                    saved = mesh.save_mesh_peer(
+                        "127.0.0.1", llama_port, name="MockFleet", token="sr_fleet_test_token"
+                    )
+                    provider = ui_server.LiveProbeProvider(ui_meta={"version": "test"})
+                    ui_srv = ui_server._SandruneUIHTTPServer(("127.0.0.1", 0), b"<html></html>", provider)
+                    ui_port = ui_srv.server_port
+                    ut = threading.Thread(target=ui_srv.serve_forever, daemon=True)
+                    ut.start()
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", ui_port, timeout=10)
+                        try:
+                            # GET /api/peers never leaks token
+                            conn.request("GET", "/api/peers?refresh=1")
+                            resp = conn.getresponse()
+                            self.assertEqual(resp.status, 200)
+                            body = json.loads(resp.read().decode("utf-8"))
+                            self.assertNotIn("sr_fleet_test_token", json.dumps(body))
+                            found = [p for p in body["peers"] if p["id"] == saved["id"]]
+                            self.assertEqual(len(found), 1)
+                            self.assertTrue(found[0]["online"])
+                            self.assertTrue(found[0]["has_token"])
+
+                            # POST /api/peers rejects public SSRF target
+                            bad_payload = json.dumps({"action": "add", "address": "http://169.254.169.254:80"})
+                            conn.request(
+                                "POST",
+                                "/api/peers",
+                                bad_payload,
+                                {
+                                    "Content-Type": "application/json",
+                                    "Origin": f"http://127.0.0.1:{ui_port}",
+                                },
+                            )
+                            bad_resp = conn.getresponse()
+                            _ = bad_resp.read()
+                            self.assertEqual(bad_resp.status, 400)
+
+                            # POST /api/chat/stream routes via verified peer_id with Bearer auth
+                            chat_payload = json.dumps({
+                                "peer_id": saved["id"],
+                                "model": "qwen4-35b-a3b",
+                                "prompt": "ping",
+                            })
+                            conn.request(
+                                "POST",
+                                "/api/chat/stream",
+                                chat_payload,
+                                {
+                                    "Content-Type": "application/json",
+                                    "Origin": f"http://127.0.0.1:{ui_port}",
+                                },
+                            )
+                            c_resp = conn.getresponse()
+                            self.assertEqual(c_resp.status, 200)
+                            raw_sse = c_resp.read().decode("utf-8")
+                            self.assertIn("hello from fleet", raw_sse)
+                            self.assertIn('"done": true', raw_sse)
+                            self.assertIn("Bearer sr_fleet_test_token", _MockLlamaHandler.seen_auth_headers)
+                        finally:
+                            conn.close()
+                    finally:
+                        ui_srv.shutdown()
+                        ui_srv.server_close()
+        finally:
+            llama_srv.shutdown()
+            llama_srv.server_close()
+
+    def test_cli_peers_add_remove_and_help(self) -> None:
+        cli = _REPO_ROOT / "tools" / "sandrune" / "sandrune"
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(os.environ, XDG_CONFIG_HOME=td)
+            res = subprocess.run(
+                [sys.executable, str(cli), "peers", "--add", "100.64.2.3:8081", "--name", "Deck", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            added = json.loads(res.stdout)
+            self.assertEqual(added["peer"]["transport"], "tailnet")
+            pid = added["peer"]["id"]
+
+            rm = subprocess.run(
+                [sys.executable, str(cli), "peers", "--remove", pid, "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rm.returncode, 0, rm.stderr + rm.stdout)
+            self.assertTrue(json.loads(rm.stdout)["removed"])
+
+            # Public internet host rejected cleanly
+            bad = subprocess.run(
+                [sys.executable, str(cli), "peers", "--add", "evil.example:8080"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

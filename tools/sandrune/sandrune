@@ -2072,9 +2072,43 @@ def cmd_serve(args):
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     if not ALIAS_RE.match(args.alias) or ".." in args.alias:
         raise SystemExit(f"ERROR: invalid --alias {args.alias!r} (must start with [A-Za-z0-9], allowed [A-Za-z0-9._-], no '..')")
-    host = validate_host(args.host)
-    if host not in ("127.0.0.1", "::1", "localhost"):
-        print(f"WARN: binding llama-server to non-loopback host {host!r} exposes an unauthenticated inference endpoint", file=sys.stderr)
+    share_enabled = bool(getattr(args, "share", False))
+    share_scope = getattr(args, "share_scope", "tailnet")
+    share_token_raw = getattr(args, "share_token", None)
+    share_name = getattr(args, "share_name", None)
+    if share_name is not None:
+        reject_control_chars(str(share_name), "--share-name")
+
+    mesh_mod = _load_mesh_module() if share_enabled else None
+    resolved_tailnet_ip = mesh_mod.detect_local_tailnet_ip() if mesh_mod is not None else None
+    raw_host = args.host
+    if share_enabled and raw_host in ("127.0.0.1", "::1", "localhost"):
+        if share_scope == "tailnet":
+            if not resolved_tailnet_ip:
+                raise SystemExit(
+                    "ERROR: --share --share-scope tailnet requires an active Tailnet IPv4 (100.64.0.0/10). "
+                    "Pass --share-scope lan or an explicit --host <ip>."
+                )
+            raw_host = resolved_tailnet_ip
+        else:
+            raw_host = "0.0.0.0"
+
+    host = validate_host(raw_host)
+    share_token: str | None = None
+    if share_token_raw is not None:
+        if share_token_raw == "auto":
+            share_token = (mesh_mod or _load_mesh_module()).generate_share_token()
+            print(f"Generated SandRunes mesh bearer token (save on client peers): {share_token}", file=sys.stderr)
+        else:
+            reject_control_chars(str(share_token_raw), "--share-token")
+            if not str(share_token_raw).strip():
+                raise SystemExit("ERROR: --share-token must not be empty")
+            share_token = str(share_token_raw).strip()
+    if host not in ("127.0.0.1", "::1", "localhost") and not share_token:
+        print(
+            f"WARN: binding llama-server to non-loopback host {host!r} without --share-token exposes an unauthenticated inference endpoint",
+            file=sys.stderr,
+        )
     if not (1 <= args.port <= 65535):
         raise SystemExit(f"ERROR: invalid --port {args.port} (must be 1..65535)")
     if not (1 <= args.ctx <= 1048576):
@@ -2240,6 +2274,8 @@ def cmd_serve(args):
                 extra_serve_env["MINICPM5_LOOP_REPULSION_BETA"] = rep_beta
     if engram_path is not None:
         extra_serve_env["KYANITE_ENGRAM_PATH"] = str(engram_path)
+    if share_token is not None:
+        extra_serve_env["LLAMA_API_KEY"] = share_token
 
     gpu_raw = vk["device"] if vk["device"] != "unknown" else "Vulkan"
     gpu_desc = re.sub(r"[\x00-\x1f\x7f\u0085\u2028\u2029]+", " ", gpu_raw).strip()
@@ -2250,8 +2286,28 @@ def cmd_serve(args):
             print(" ".join(quoter(a) for a in exec_args))
             return
         fg_env = sandrune_env(bdir, extra=extra_serve_env, coopmat=args.coopmat, allow_env_coopmat=True)
+        advertiser = None
+        if share_enabled and mesh_mod is not None:
+            advertiser = mesh_mod.MeshAdvertiser(
+                port=args.port,
+                node_name=share_name,
+                gpu=gpu_desc,
+                model=args.alias,
+                scope=share_scope,
+                auth_required=bool(share_token),
+                tailnet_ip=resolved_tailnet_ip,
+            )
+            adv_backend = advertiser.start()
+            print(
+                f"Advertising SandRunes mesh peer '{advertiser.node_name}' ({mesh_mod.MESH_SERVICE_TYPE}, scope={share_scope}, backend={adv_backend}) on {format_host_port(host, args.port)}",
+                file=sys.stderr,
+            )
         print(f"Starting llama-server in foreground on {format_host_port(host, args.port)}...")
-        proc = subprocess.run(exec_args, env=fg_env)
+        try:
+            proc = subprocess.run(exec_args, env=fg_env)
+        finally:
+            if advertiser is not None:
+                advertiser.stop()
         if proc.returncode != 0:
             raise SystemExit(proc.returncode if proc.returncode > 0 else 1)
         return
@@ -2591,6 +2647,93 @@ def cmd_baremetal(args):
     res = subprocess.run([sys.executable, str(helper), *bm_argv], check=False)
     if res.returncode != 0:
         raise SystemExit(res.returncode)
+
+
+def _load_mesh_module():
+    import importlib.util
+
+    here = Path(__file__).resolve().parent
+    candidates = [here / "mesh.py"]
+    env_py_dir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+    if env_py_dir:
+        candidates.append(Path(env_py_dir).expanduser() / "tools" / "sandrune" / "mesh.py")
+    candidates.extend([
+        _REPO_ROOT / "tools" / "sandrune" / "mesh.py",
+        here.parent / "share" / "sandrune" / "python" / "tools" / "sandrune" / "mesh.py",
+        Path("/usr/share/sandrune/python/tools/sandrune/mesh.py"),
+        Path("/opt/sandrune/share/sandrune/python/tools/sandrune/mesh.py"),
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location("sandrune_mesh", str(cand))
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    raise RuntimeError("SandRunes Mesh module (tools/sandrune/mesh.py) not found.")
+
+
+def cmd_peers(args):
+    try:
+        mesh_mod = _load_mesh_module()
+    except RuntimeError as exc:
+        raise SystemExit(f"ERROR: {exc}")
+
+    if getattr(args, "add", None):
+        try:
+            ep = mesh_mod.parse_mesh_target(args.add)
+            saved = mesh_mod.save_mesh_peer(
+                ep["host"],
+                ep["port"],
+                name=getattr(args, "name", None),
+                scheme=ep["scheme"],
+                token=getattr(args, "token", None),
+            )
+        except ValueError as exc:
+            raise SystemExit(f"ERROR: {exc}")
+        if getattr(args, "json", False):
+            print(json.dumps({"action": "added", "peer": saved}, indent=2))
+        else:
+            tok_note = " (bearer token saved)" if saved["has_token"] else ""
+            print(f"Saved mesh peer {saved['name']} [{saved['transport']}] {saved['base_url']} (id={saved['id']}){tok_note}")
+        return
+
+    if getattr(args, "remove", None):
+        removed = mesh_mod.remove_mesh_peer(args.remove)
+        if getattr(args, "json", False):
+            print(json.dumps({"action": "removed", "removed": removed, "target": args.remove}, indent=2))
+        elif removed:
+            print(f"Removed saved mesh peer {args.remove}")
+        else:
+            raise SystemExit(f"ERROR: saved mesh peer not found: {args.remove}")
+        return
+
+    timeout_s = float(getattr(args, "timeout", 1.2))
+    if not (0.1 <= timeout_s <= 15.0):
+        raise SystemExit("ERROR: --timeout must be in [0.1, 15.0]")
+    peers = mesh_mod.discover_mesh_peers(
+        include_mdns=not bool(getattr(args, "no_mdns", False)),
+        include_tailnet=not bool(getattr(args, "no_tailnet", False)),
+        include_local=not bool(getattr(args, "no_local", False)),
+        timeout_s=timeout_s,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps({"peers": peers, "count": len(peers)}, indent=2))
+        return
+    if not peers:
+        print("No SandRunes mesh peers found on LAN or Tailnet.")
+        print("Share a node with: sandrune serve <model.gguf> --alias <name> --foreground --share")
+        print("Or save a Tailnet/LAN peer: sandrune peers --add <100.x.y.z:8080> --name <label>")
+        return
+    print(f"{'NAME':20s} {'TRANSPORT':9s} {'STATUS':13s} {'LATENCY':8s} {'ADDRESS':24s} {'MODEL'}")
+    for p in peers:
+        lat = f"{p['latency_ms']:.1f}ms" if p.get("latency_ms") is not None else "--"
+        model_label = p.get("active_model") or (", ".join(p.get("models") or [])) or "--"
+        print(
+            f"{str(p['name'])[:20]:20s} {str(p['transport'])[:9]:9s} "
+            f"{str(p['status'])[:13]:13s} {lat:8s} "
+            f"{(str(p['host']) + ':' + str(p['port']))[:24]:24s} {model_label}"
+        )
 
 
 def _load_ui_server():
@@ -2936,7 +3079,24 @@ def main():
     ps.add_argument("--dry-run", action="store_true")
     ps.add_argument("--start", action="store_true")
     ps.add_argument("--foreground", action="store_true", help="Run llama-server directly in the foreground")
+    ps.add_argument("--share", action="store_true", help="Share this inference server over Tailnet/LAN and advertise _sandrune._tcp")
+    ps.add_argument("--share-scope", choices=["tailnet", "lan"], default="tailnet", help="Network scope for --share (default: tailnet)")
+    ps.add_argument("--share-token", default=None, help="Bearer API key for --share (pass 'auto' to generate a token via LLAMA_API_KEY)")
+    ps.add_argument("--share-name", default=None, help="Display name advertised on the SandRunes mesh")
     ps.set_defaults(fn=cmd_serve)
+
+    for peer_cmd in ("peers", "mesh"):
+        pm = sub.add_parser(peer_cmd, help="Discover, add, or remove LAN/Tailnet SandRunes inference peers")
+        pm.add_argument("--json", action="store_true", help="Output JSON")
+        pm.add_argument("--add", default=None, help="Save a Tailnet/LAN peer (host:port or http://host:port)")
+        pm.add_argument("--name", default=None, help="Display name for --add")
+        pm.add_argument("--token", default=None, help="Optional bearer token for --add (stored 0600)")
+        pm.add_argument("--remove", default=None, help="Remove a saved peer by peer_id, host:port, or name")
+        pm.add_argument("--no-mdns", action="store_true", help="Skip LAN mDNS discovery")
+        pm.add_argument("--no-tailnet", action="store_true", help="Skip Tailscale peer discovery")
+        pm.add_argument("--no-local", action="store_true", help="Skip local loopback probe")
+        pm.add_argument("--timeout", type=float, default=1.2, help="Per-peer probe timeout in seconds (default: 1.2)")
+        pm.set_defaults(fn=cmd_peers)
 
     pl = sub.add_parser("preload")
     pl.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
