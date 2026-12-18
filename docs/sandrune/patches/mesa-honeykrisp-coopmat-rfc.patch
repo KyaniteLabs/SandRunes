@@ -16,7 +16,7 @@ index 07f2c05..a0e9cfd 100644
 +         b_src = agx_mov(b, b_src);
 +      if (c.type != AGX_INDEX_NORMAL)
 +         c = agx_mov(b, c);
-+      assert(a.size == b_src.size && a.size <= dst.size);
++      assert(a.size == b_src.size && a.size <= dst.size && c.size == dst.size);
 +      agx_instr *I;
 +      if (instr->def.bit_size == 16)
 +         I = agx_simd_matrix_fmadd16_to(b, dst, a, b_src, c);
@@ -151,7 +151,21 @@ diff --git i/src/asahi/compiler/agx_register_allocate.c w/src/asahi/compiler/agx
 index 36ddcd5..882374f 100644
 --- i/src/asahi/compiler/agx_register_allocate.c
 +++ w/src/asahi/compiler/agx_register_allocate.c
-@@ -1135,7 +1135,16 @@ agx_ra_assign_local(struct ra_ctx *rctx)
+@@ -1033,6 +1033,12 @@ try_kill_early_sources(struct ra_ctx *rctx, const agx_instr *I,
+     */
+    if (region_base == region_end ||
+        (rctx->ssa_to_reg[I->src[first_source].value] & (dest_size - 1)) ||
++       dest_end > rctx->bound[RA_GPR] ||
++       /* BITSET_TEST_RANGE is inclusive on its upper bound; use
++        * BITSET_TEST_COUNT on [region_end, dest_end) so high-GPR shaders
++        * never read bit AGX_NUM_REGS (Mesa MR !47500) and never skip checking
++        * live tail registers when dest_end == AGX_NUM_REGS.
++        */
+        ((region_end < dest_end) &&
+-        BITSET_TEST_RANGE(rctx->used_regs[RA_GPR], region_end, dest_end)))
++        BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], region_end, dest_end - region_end)))
+       return;
+@@ -1135,7 +1141,16 @@ agx_ra_assign_local(struct ra_ctx *rctx)
           unsigned end = 0;
           unsigned start = 0;
  

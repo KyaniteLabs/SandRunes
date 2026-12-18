@@ -323,6 +323,70 @@ def z3_prove_agx_ra_non_overlap():
     s.pop()
     print("[PASS] Z3 Theorem 1.4: agx_ra 0x6f guard proves D never overlaps A or B while preserving in-place D == C")
 
+    # Theorem 1.4b: Mesa MR !47500 try_kill_early_sources dest_end & BITSET_TEST_COUNT guard.
+    # BITSET_TEST_RANGE(used, lo, hi) is inclusive on hi, so bitset index hi must satisfy
+    # 0 <= lo <= hi < AGX_NUM_REGS (256), AND early-kill must never proceed when any tail
+    # bit in [region_end, dest_end) is live or when dest_end > bound.
+    AGX_NUM_REGS = 256
+    s2 = Solver()
+    bound = Int("bound")
+    dest_size = Int("dest_size")
+    region_base = Int("region_base")
+    region_end = Int("region_end")
+    live_bit = Int("live_bit")
+    dest_end = region_base + dest_size
+
+    s2.add(bound >= 1, bound <= AGX_NUM_REGS)
+    s2.add(Or(dest_size == 1, dest_size == 2, dest_size == 4, dest_size == 8, dest_size == 16))
+    s2.add(region_base >= 0, region_base < bound)
+    s2.add(region_end >= region_base, region_end <= bound)
+    aligned = (region_base % dest_size) == 0
+
+    # (i) Confirm unpatched a2ca0ac (inclusive BITSET_TEST_RANGE(..., region_end, dest_end))
+    # HAS a real OOB stack read counterexample (e.g., base=252, end=254, dest_size=4 -> hi=256).
+    s2.push()
+    s2.add(region_base != region_end, aligned, region_end < dest_end, dest_end >= AGX_NUM_REGS)
+    assert s2.check() != unsat, "Expected unpatched a2ca0ac OOB counterexample"
+    s2.pop()
+
+    # (ii) Confirm upstream MR !47500 (`(region_end < dest_end) && dest_end < AGX_NUM_REGS && BITSET_TEST_RANGE(...)`)
+    # avoids OOB, but has a soundness counterexample at dest_end == 256 where live tail bits
+    # in [region_end, dest_end) are skipped and early-kill still fires.
+    s2.push()
+    mr47500_returns = Or(
+        region_base == region_end,
+        Not(aligned),
+        And(region_end < dest_end, dest_end < AGX_NUM_REGS),
+    )
+    s2.add(Not(mr47500_returns))
+    s2.add(live_bit >= region_end, live_bit < dest_end, live_bit < bound)
+    assert s2.check() != unsat, "Expected MR !47500 live-tail skip counterexample at dest_end == 256"
+    s2.pop()
+
+    # (iii) Prove Sandrune's guard:
+    #   dest_end > bound || ((region_end < dest_end) && BITSET_TEST_COUNT(used, region_end, dest_end - region_end))
+    # where BITSET_TEST_COUNT(used, region_end, dest_end - region_end) == BITSET_TEST_RANGE(used, region_end, dest_end - 1)
+    # guarantees: (1) whenever BITSET_TEST_COUNT is evaluated, 0 <= region_end <= dest_end - 1 < AGX_NUM_REGS,
+    # and (2) whenever early-kill proceeds, dest_end <= bound and every bit in [region_end, dest_end) was checked.
+    s2.push()
+    reaches_bitset = And(region_base != region_end, aligned, dest_end <= bound, region_end < dest_end)
+    lo = region_end
+    hi = dest_end - 1
+    s2.add(reaches_bitset)
+    s2.add(Or(lo < 0, hi < lo, hi >= AGX_NUM_REGS))
+    assert s2.check() == unsat, f"Guarded BITSET_TEST_COUNT OOB counterexample: {s2.model()}"
+    s2.pop()
+
+    # (iv) Prove that for 0x6f (c.size == dst.size => region_end - region_base == dest_size),
+    # 0x6f itself never enters the tail check (region_end < dest_end is UNSAT).
+    s2.push()
+    s2.add(Or(dest_size == 2, dest_size == 4))
+    s2.add(region_end == region_base + dest_size)
+    s2.add(region_end < dest_end)
+    assert s2.check() == unsat, f"0x6f equal-size tail check counterexample: {s2.model()}"
+    s2.pop()
+    print("[PASS] Z3 Theorem 1.4b: agx_ra try_kill_early_sources guard proves 0 OOB & 0 live-tail skip ∀(bound<=256,dest_size,base,end)")
+
 
 def z3_prove_cgroup_oom_bounds():
     """

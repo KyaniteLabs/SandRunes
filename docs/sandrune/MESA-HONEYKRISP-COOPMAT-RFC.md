@@ -3,7 +3,7 @@
 - **Date:** 2026-12-10
 - **Author:** Simon Gonzalez de Cruz (KyaniteLabs / Sandrune)
 - **Target Drivers:** Mesa `main` (`a2ca0ac`, `src/asahi/vulkan` + `src/asahi/compiler` + `src/compiler/nir`) & Linux `drm/asahi`
-- **RFC Patch Artifact:** `docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch` (`13` files, `+543/-5` lines, verified live on Apple M1 Pro `G13S C0`)
+- **RFC Patch Artifact:** `docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch` (`13` files, `+550/-6` lines, verified live on Apple M1 Pro `G13S C0`)
 - **Status:** **LIVE HARDWARE-VERIFIED ON APPLE M1 PRO** (`617/617` Mesa `main` build green in isolated Debian Trixie ARM64 Docker; full all-op `test-backend-ops` passing on real AGX `0x6f` matrix cores; Z3 Models `1.1`, `1.2`, `1.4`, `1.7`, `1.8` & SymPy `3.1` passing with `0` counterexamples; `2.05×`–`2.65×` real-model `-fa 1` prefill speedup measured in `v0.5.0`; pending upstream Mesa MR review & full `dEQP-VK.compute.cooperative_matrix.*` CTS)
 
 ---
@@ -15,7 +15,7 @@ On macOS, Metal exposes `simdgroup_matrix` (`8×8` FP16/FP32 MMA executed via Ap
 On Asahi Linux / Omarchy, Mesa Honeykrisp (`Vulkan 1.4.363`, `mesa 26.3.1`) does **not** yet expose `VK_KHR_cooperative_matrix`. As a result, `llama.cpp` / `Sandrune` cannot use `coopmat1` (`16×16×16`) during prompt prefill and falls back to scalar `mul_mm` shaders.
 
 Crucially:
-- **`VK_KHR_cooperative_matrix` is 100% userspace Mesa** (`+543/-5` LOC total across NIR + `agx` compiler + `hk` Vulkan frontend; **zero kernel/DRM changes required**).
+- **`VK_KHR_cooperative_matrix` is 100% userspace Mesa** (`+550/-6` LOC total across NIR + `agx` compiler + `hk` Vulkan frontend; **zero kernel/DRM changes required**).
 - **`VK_EXT_external_memory_host` is kernel-blocked** in `drm/asahi` today (documented in §5 below).
 
 ---
@@ -44,15 +44,15 @@ Verified from `dougallj/applegpu` PR #17, Apple Metal `mlx::steel::BaseMMAFrag<T
   3. `F32 × F32 + F32 -> F32` (`VK_COMPONENT_TYPE_FLOAT32_KHR` → `FLOAT32_KHR`)
   - Logical `16×16×16` matrices (used by `llama.cpp` / `Sandrune` `coopmat1` `mul_mm` and `flash_attn_cm1`) are decomposed in NIR via `nir_lower_cooperative_matrix_flexible_dimensions` (`m_gran = n_gran = k_gran = 8`) into `8×8×8` hardware tiles.
 
-### 2.2 Modified / Added Files (13 files, `+543/-5` lines)
+### 2.2 Modified / Added Files (13 files, `+550/-6` lines)
 Exact `git apply --stat docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch` breakdown:
 1. `src/compiler/nir/nir_intrinsics.py` (`+5`) — Adds `cmat_muladd_agx` intrinsic (`src_comp=[2, 2, 2]`, `dest_comp=2`, `bit_sizes=[16, 32]`, `flags=SUBGROUP_FLAGS`).
 2. `src/compiler/nir/nir_divergence_analysis.c` (`+1`) — Marks `nir_intrinsic_cmat_muladd_agx` divergent.
 3. `src/asahi/compiler/agx_opcodes.py` (`+3`) — Defines `simd_matrix_fmadd16` and `simd_matrix_fmadd32` (`encoding = (0x6F, 8, _)`, `srcs = 3`, `can_reorder = False`).
-4. `src/asahi/compiler/agx_compile.c` (`+20`) — Lowers `nir_intrinsic_cmat_muladd_agx` using `agx_recollect_vector` + `agx_mov` normalization for non-`AGX_INDEX_NORMAL` sources, emits `agx_simd_matrix_fmadd{16,32}_to`, and runs `agx_emit_cached_split(b, dst, 2)`.
+4. `src/asahi/compiler/agx_compile.c` (`+20`) — Lowers `nir_intrinsic_cmat_muladd_agx` using `agx_recollect_vector` + `agx_mov` normalization for non-`AGX_INDEX_NORMAL` sources, asserts `a.size == b_src.size && a.size <= dst.size && c.size == dst.size`, emits `agx_simd_matrix_fmadd{16,32}_to`, and runs `agx_emit_cached_split(b, dst, 2)`.
 5. `src/asahi/compiler/agx_lower_uniform_sources.c` (`+2`) — Returns `false` in `agx_instr_accepts_uniform` for `AGX_OPCODE_SIMD_MATRIX_FMADD16` / `AGX_OPCODE_SIMD_MATRIX_FMADD32`.
 6. `src/asahi/compiler/agx_optimizer.c` (`+16`) — Blocks copy-propagation of non-`AGX_INDEX_NORMAL` sources, `fmov` modifier propagation (`abs`/`neg` unsupported on `0x6f`), and immediate inlining into `simd_matrix_fmadd{16,32}`.
-7. `src/asahi/compiler/agx_register_allocate.c` (`+9`) — Adds the `s < 2` early-kill skip guard (`if (is_mma && (s < 2 || agx_is_equiv(I->src[s], I->src[0]) || agx_is_equiv(I->src[s], I->src[1]))) continue;`) in `agx_ra_assign_local` so destination `D` never overlaps `A` or `B` while preserving in-place accumulation `D == C`.
+7. `src/asahi/compiler/agx_register_allocate.c` (`+16/-1`) — Adds the `s < 2` early-kill skip guard (`if (is_mma && (s < 2 || agx_is_equiv(I->src[s], I->src[0]) || agx_is_equiv(I->src[s], I->src[1]))) continue;`) in `agx_ra_assign_local` so destination `D` never overlaps `A` or `B` while preserving in-place accumulation `D == C`, AND guards `try_kill_early_sources` against the Mesa `a2ca0ac` / MR !47500 `dest_end` bitset over-read (`dest_end > rctx->bound[RA_GPR]` + `BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], region_end, dest_end - region_end)`).
 8. `src/asahi/compiler/agx_pack.c` (`+41`) — Implements the 64-bit `0x6f` encoder with `pack_assert` guards: `!I->saturate`, `channels_m1 == 1`, even register alignment `(dv & 1) == 0` and `(sv & 1) == 0`, `AGX_INDEX_REGISTER`, `!abs && !neg`, and non-overlap `!(dv < sv + sn && sv < dv + dn)` for `s < 2`.
 9. `src/asahi/vulkan/hk_nir_lower_cooperative_matrix.c` (`+388`, new file) — Two-pass NIR lowering pass for `VK_KHR_cooperative_matrix`: `nir_lower_cooperative_matrix_flexible_dimensions` (`8×8×8` tiling), deref-preserving `cmat_*` intrinsic lowering (`cmat_construct`, `cmat_length`, `cmat_extract`, `cmat_insert`, `cmat_copy`, `cmat_load`, `cmat_store`, `cmat_muladd`, `cmat_unary_op`, `cmat_binary_op`, `cmat_scalar_op`, `cmat_bitcast`, `cmat_convert`), byte-stride pointer casting (`glsl_uint8_t_type()`) + `access` qualifier preservation (`nir_load_deref_with_access` / `nir_store_deref_with_access`) with coalesced `vec2` row-major and scalar column-major loads/stores, type remapping to `vec2`, and `nir_lower_var_copies`.
 10. `src/asahi/vulkan/hk_physical_device.c` (`+56`) — Gates `KHR_cooperative_matrix`, `cooperativeMatrix`, `cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT`, and `hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR` (6 configs: `8×8×8` & `16×16×16` × 3 type pairs, preserving `p->pNext`) behind `debug_get_bool_option("HK_ENABLE_COOPMAT", false)`.
@@ -65,7 +65,7 @@ Exact `git apply --stat docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch`
 - **Z3 Formal Proofs (`tools/sandrune/verify_formal.py`, 0 counterexamples):**
   - **Z3 Theorem 1.1:** Proves `hk_nir_lower_cooperative_matrix.c` 32-lane → `8×8` tile mapping is a total bijection (`64/64` unique coordinates, even `col0`, contiguous `vec2` row-major addresses for strides `8..65536`).
   - **Z3 Theorem 1.2:** Proves `agx_pack.c` 64-bit `0x6f` encoder has `0` pairwise bitfield collisions and exact bijective round-trip decode across all `256` registers and `F16`/`F32` modes.
-  - **Z3 Theorem 1.4:** Proves `agx_register_allocate.c` `s < 2` early-kill guard prevents destination `D` from overlapping `A` or `B` while preserving valid in-place accumulation `D == C`.
+  - **Z3 Theorem 1.4 & 1.4b:** Proves `agx_register_allocate.c` `s < 2` early-kill guard prevents destination `D` from overlapping `A` or `B` while preserving valid in-place accumulation `D == C`, AND proves our `try_kill_early_sources` `dest_end > rctx->bound[RA_GPR]` + `BITSET_TEST_COUNT` guard eliminates both the `a2ca0ac` inclusive `BITSET_TEST_RANGE(..., dest_end)` OOB read at `dest_end == 256` and upstream MR !47500's live-tail skip at `dest_end == 256` (while `c.size == dst.size` ensures `0x6f` itself always satisfies `region_end == dest_end`).
   - **SymPy 3.1:** Verifies `0x6f` `F16×F16+F32->F32` Higham inner-product error bound `gamma_256 = 1.53e-05 << 5e-4` test tolerance.
 
 ---
@@ -83,6 +83,19 @@ Before submitting upstream to `gitlab.freedesktop.org/mesa/mesa` (human-reviewed
    - Split `mesa-honeykrisp-coopmat-rfc.patch` cleanly into three reviewable commits: (1) `nir:` (`cmat_muladd_agx` + divergence), (2) `agx:` (`0x6f` opcode, compiler lowering, optimizer, RA guard, pack, disasm, validator, tests), and (3) `hk:` (`hk_nir_lower_cooperative_matrix.c`, `hk_shader.*`, `hk_physical_device.c`, `meson.build`).
 5. **Conformance Suite (`VK-GL-CTS`) & Robustness Audit:**
    - Run full `deqp-vk --deqp-case=dEQP-VK.compute.cooperative_matrix.*` with `HK_ENABLE_COOPMAT=1` on real `M1` / `M1 Pro` / `M2` hardware (`0` failures, clean `dmesg`), and audit `cooperativeMatrixRobustBufferAccess` / `ColumnMajor` edge cases.
+6. **Upstream Mesa Rebase Note (`try_kill_early_sources` / MR !47500):**
+   - Our pinned patch base (`a2ca0ac`) precedes Mesa MR !47500 (`5e418561`, `agx: Ensure dest_end is in range in try_kill_early_sources`). When rebasing onto post-MR !47500 Mesa `main`, replace the `try_kill_early_sources` hunk in `agx_register_allocate.c` with:
+     ```diff
+      if (region_base == region_end ||
+          (rctx->ssa_to_reg[I->src[first_source].value] & (dest_size - 1)) ||
+     -    ((region_end < dest_end) && dest_end < AGX_NUM_REGS &&
+     -     BITSET_TEST_RANGE(rctx->used_regs[RA_GPR], region_end, dest_end)))
+     +    dest_end > rctx->bound[RA_GPR] ||
+     +    ((region_end < dest_end) &&
+     +     BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], region_end, dest_end - region_end)))
+         return;
+     ```
+   - Note: `simd_matrix_fmadd{16,32}` itself satisfies `c.size == dst.size => region_end == dest_end` so `0x6f` does not enter the `region_end < dest_end` tail check; however, high-GPR coopmat shaders (`mul_mm`, `flash_attn_cm1` near `r127`) DO execute `try_kill_early_sources` on surrounding scalar/vector instructions, where `a2ca0ac` over-reads bit `256` (`AGX_NUM_REGS`) and MR !47500's `&& dest_end < AGX_NUM_REGS` skips checking live tail registers `[region_end, 256)` when `dest_end == 256`. Using `dest_end > rctx->bound[RA_GPR]` + `BITSET_TEST_COUNT` fixes both (proven in Z3 Theorem 1.4b).
 
 ---
 
