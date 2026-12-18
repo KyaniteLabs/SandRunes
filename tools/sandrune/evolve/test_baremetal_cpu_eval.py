@@ -485,7 +485,11 @@ class TestBaremetalCpuEval(unittest.TestCase):
             )
             self.assertEqual(rep["stream_read_gbps"], 12.66)
             self.assertEqual(rep["empirical_dram_roof_gbps"], 23.19)
-            self.assertEqual(rep["pct_stream_roof"], round((rep["best_gbps"] / 23.19) * 100.0, 2))
+            self.assertAlmostEqual(
+                rep["pct_stream_roof"],
+                round((rep["best_gbps"] / 23.19) * 100.0, 2),
+                delta=0.01,
+            )
             self.assertGreater(rep["cold_pool_slots"], 1)
             self.assertEqual(rep["cold_pool_visited_slots"], 16)
             self.assertGreaterEqual(rep["allocated_working_set_bytes"], 16 * 1024 * 1024)

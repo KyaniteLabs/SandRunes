@@ -263,7 +263,8 @@ int bm_gpu_fw_verify(
     const uint16_t device = rd_le16(blob + 10u);
     const uint32_t payload_size = bm_read_le32(blob + 12u);
 
-    if (magic != BM_GPU_FW_MAGIC || ver != BM_GPU_FW_VERSION) {
+    if (magic != BM_GPU_FW_MAGIC ||
+        (ver != BM_GPU_FW_VERSION && ver != BM_GPU_FW_VERSION_V2)) {
         return BM_ERR_GPU;
     }
     if (payload_size == 0u || (size_t)payload_size != (len - BM_GPU_FW_HDR_SIZE)) {
@@ -605,6 +606,64 @@ int bm_gpu_probe_and_init(struct bm_boot * b, struct bm_arena * arena, struct bm
             out->rdna2.pm4_ring_ready = 1u;
             out->rdna2.smoke_packets = 7u; /* 4x SET_SH_REG + ACQUIRE_MEM + DISPATCH_DIRECT + RELEASE_MEM */
             out->rdna2.smoke_dwords = bm_gpu_ring_pending(&out->ring);
+
+            if (fw_hdr.version == BM_GPU_FW_VERSION_V2) {
+                struct bm_rdna2_fw_bundle bundle;
+                if (bm_rdna2_psp_parse_bundle(fw_payload, (size_t)fw_hdr.payload_size, &bundle) != BM_OK) {
+                    out->fallback_reason = "rdna2_psp_bundle_invalid";
+                    return BM_OK;
+                }
+
+                struct bm_psp_rb_frame * psp_frames = (struct bm_psp_rb_frame *)bm_arena_alloc(
+                    arena, (size_t)BM_PSP_RING_FRAMES * sizeof(struct bm_psp_rb_frame), BM_PSP_RING_ALIGN);
+                struct bm_psp_cmd_buf * psp_cmds = (struct bm_psp_cmd_buf *)bm_arena_alloc(
+                    arena, (size_t)BM_PSP_MAX_STAGED_CMDS * sizeof(struct bm_psp_cmd_buf), BM_PSP_CMD_ALIGN);
+                volatile uint32_t * psp_fence = (volatile uint32_t *)bm_arena_alloc(
+                    arena, sizeof(uint32_t), 64u);
+                if (!psp_frames || !psp_cmds || !psp_fence) {
+                    out->fallback_reason = "rdna2_psp_ring_oom";
+                    return BM_OK;
+                }
+
+                struct bm_psp_ring psp_ring;
+                if (bm_rdna2_psp_ring_init(&psp_ring, psp_frames, BM_PSP_RING_FRAMES, psp_fence) != BM_OK) {
+                    out->fallback_reason = "rdna2_psp_ring_init_fail";
+                    return BM_OK;
+                }
+
+                /* Stage TMR descriptor aligned to 1 MiB using VRAM aperture base (or arena base) */
+                uint64_t tmr_phys = out->rdna2.apertures.vram_valid
+                    ? ((out->rdna2.apertures.vram_base + (uint64_t)(BM_PSP_TMR_ALIGN - 1u)) & ~((uint64_t)(BM_PSP_TMR_ALIGN - 1u)))
+                    : 0x01000000ull;
+                if (tmr_phys == 0ull) {
+                    tmr_phys = 0x01000000ull;
+                }
+
+                uint32_t staged_cmds = 0u;
+                if (bm_rdna2_psp_stage_bringup(
+                        &psp_ring,
+                        psp_cmds,
+                        BM_PSP_MAX_STAGED_CMDS,
+                        &bundle,
+                        tmr_phys,
+                        BM_PSP_TMR_DEFAULT_BYTES,
+                        &staged_cmds) != BM_OK) {
+                    out->fallback_reason = "rdna2_psp_stage_fail";
+                    return BM_OK;
+                }
+
+                out->rdna2.psp_ring_phys = (uint64_t)(uintptr_t)psp_frames;
+                out->rdna2.psp_tmr_phys = tmr_phys;
+                out->rdna2.psp_bundle_verified = 1u;
+                out->rdna2.psp_components = bundle.n_entries;
+                out->rdna2.psp_cmds_staged = staged_cmds;
+                out->rdna2.psp_ring_ready = 1u;
+
+                /* Honest gating: never claim gpu_ready without live silicon PSP + MEC EOP fence */
+                out->gpu_ready = 0u;
+                out->fallback_reason = "rdna2_psp_v2_staged_hw_fence_pending";
+                return BM_OK;
+            }
 
             /* Honest gating: never claim gpu_ready without live PSP/RLC/MEC hardware fence round-trip */
             out->gpu_ready = 0u;

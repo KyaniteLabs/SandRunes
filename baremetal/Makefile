@@ -55,7 +55,8 @@ CORE_SRCS := \
 	core/quant.c \
 	core/console.c \
 	gpu/gpu.c \
-	gpu/amd_rdna2_pm4.c
+	gpu/amd_rdna2_pm4.c \
+	gpu/amd_rdna2_psp.c
 
 ifeq ($(ARCH),x86_64)
 TARGET_TRIPLE := x86_64-unknown-windows-msvc

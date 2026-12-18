@@ -3,6 +3,7 @@
 
 #include "bm.h"
 #include "amd_rdna2_pm4.h"
+#include "amd_rdna2_psp.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -18,6 +19,7 @@ extern "C" {
 
 #define BM_GPU_FW_MAGIC      0x57465253u /* "SRFW" little-endian */
 #define BM_GPU_FW_VERSION    1u
+#define BM_GPU_FW_VERSION_V2 2u
 #define BM_GPU_FW_HDR_SIZE   48u
 
 enum bm_gpu_kind {
