@@ -2,6 +2,30 @@
 
 All notable changes to **SandRunes** (`KyaniteLabs/SandRunes`) are documented in this file.
 
+## [v0.9.0] - 2026-12-18
+
+Fleet Mesh inference across LAN and Tailnet devices, Bare-Metal AMD RDNA2 Van Gogh PSP v11.5 firmware staging & MMIO bring-up, Apple AGX `0x6f` formal register-overlap hardening, Vulkan `IQ3_XXS` matmul acceleration, and relocatable shared-library packaging (PRs [#124](https://github.com/KyaniteLabs/SandRunes/pull/124) through [#129](https://github.com/KyaniteLabs/SandRunes/pull/129)).
+
+### SandRunes Mesh: Cross-Device LAN & Tailnet Inference ([#129](https://github.com/KyaniteLabs/SandRunes/pull/129))
+
+- **Zero-Config Peer Discovery & Strict SSRF Guard (`tools/sandrune/mesh.py`, `tools/sandrune/test_mesh.py`):** Added a pure-stdlib RFC 6762/6763 `_sandrune._tcp` mDNS advertiser and browser (`dns-sd`, `avahi`, and raw UDP multicast fallback), Tailnet peer discovery (`100.64.0.0/10` and `*.ts.net`), `0600` saved peer persistence, and strict private-network validation rejecting link-local (`169.254.0.0/16`, `fe80::/10`), multicast, and public internet endpoints.
+- **CLI Sharing & Discovery (`tools/sandrune/sandrune`):** Added `sandrune serve --share [--share-scope tailnet|lan] [--share-token]` (passing bearer credentials via `LLAMA_API_KEY` environment rather than `argv` and keeping `--bind` loopback-safe by default) and `sandrune peers` / `sandrune mesh` (`--json`, `--add`, `--remove`, `--probe`).
+- **Web GUI & Terminal UI Routing (`tools/sandrune/ui_server.py`, `tools/sandrune/ui_assets/index.html`, `tools/sandrune/sandrune-tui`):** Added loopback-gated `GET`/`POST` `/api/peers` endpoints, verified `peer_id` SSE chat proxying in `/api/chat/stream`, an interactive Chat Node selector + `+ Add Tailnet / LAN peer` drawer in the Web UI, peer routing in `sandrune-tui`, and UTF-8 `LC_ALL=C` decoding hardening for systemd status reads.
+- **Native Mobile Mesh Clients (`mobile/ios/`, `mobile/android/`):** Added `SandruneMesh.swift` (`NWBrowser` Bonjour + Tailnet validator + `SandruneRemoteChatClient` SSE streaming) with an interactive Fleet Mesh picker & `+ Add Fleet Peer` sheet in `SandruneMobileAppView.swift` that works with zero local GGUF loaded on iPhone/iPad (`MARKETING_VERSION` `0.9.0`, build `86`), plus `SandruneMeshClient.kt` (`NsdManager` + Tailnet validator + SSE client) on Android.
+
+### Bare-Metal AMD RDNA2 Van Gogh GPU Bring-Up ([#126](https://github.com/KyaniteLabs/SandRunes/pull/126), [#128](https://github.com/KyaniteLabs/SandRunes/pull/128))
+
+- **PSP v11.5 `SRFW` v2 Multi-Component Staging (`baremetal/gpu/`):** Added the `VGB2` multi-component firmware bundle parser, Van Gogh PSP v11.5 ring/command staging, real SteamOS `psp_firmware_header_v1_0` 256-byte wrapper stripping for `vangogh_toc.bin` and `vangogh_asd.bin`, and an injectable BAR5 MP0 MMIO submitter (`bm_rdna2_psp_mmio_submit_bringup` across `C2PMSG_35`/`64`/`67`/`69..71`) with fail-closed negative tests under hosted C17 ASan/UBSan.
+- **Firmware Packer CLI (`sandrune baremetal pack-fw`):** Added `--from-dir` automatic component discovery with bounded `16 MiB` `.bin.zst` decompression and in-directory symlink validation, verified end-to-end against all 6 live Van Gogh firmware blobs.
+
+### Apple AGX `0x6f` Safety, Vulkan `IQ3_XXS`, Packaging & CI ([#124](https://github.com/KyaniteLabs/SandRunes/pull/124), [#125](https://github.com/KyaniteLabs/SandRunes/pull/125), [#127](https://github.com/KyaniteLabs/SandRunes/pull/127))
+
+- **AGX `0x6f` `dest_end` Guard (`mesa-honeykrisp-coopmat-rfc.patch`, `verify_formal.py`):** Added Z3 Theorem 1.4b and tightened the Mesa `0x6f` register-overlap guard to check full destination span `dest_end` against source registers.
+- **Vulkan `IQ3_XXS` `mul_mm` (`mul_mm_funcs.glsl`, `ggml-vulkan.cpp`):** Enabled `LOAD_VEC_A=8` vectorized shared-memory staging for `IQ3_XXS` cooperative-matrix and scalar `mul_mm`.
+- **Relocatable Shared-Lib RPATH & CI Guardrails (`CMakeLists.txt`, `.github/workflows/sandrune-ci.yml`, `preflight_check.py`):** Defaulted standalone `BUILD_SHARED_LIBS=ON` builds to `$ORIGIN` / `@loader_path` RPATH and wired full `preflight_check.py` invariants and `AGENTS.md` size-budget enforcement into CI.
+
+---
+
 ## [v0.8.1] - 2026-12-18
 
 Security, correctness, mobile lifecycle, packaging, and CI hardening release following the 6-pillar `v0.8.0` audit ([PR #122](https://github.com/KyaniteLabs/SandRunes/pull/122)).

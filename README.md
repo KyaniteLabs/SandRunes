@@ -95,9 +95,10 @@ During generation, a GPU often spends much of its time reading weights. We measu
 
 ## Running locally
 
-The [CLI setup guide](docs/sandrune/HARDWARE.md#additional-setup) shows how to install the `sandrune` command. These options ship in v0.8.1.
+The [CLI setup guide](docs/sandrune/HARDWARE.md#additional-setup) shows how to install the `sandrune` command. These options ship in v0.9.0.
 
 - [`sandrune recommend`](tools/sandrune/sandrune) estimates which models fit your hardware.
+- [`sandrune serve --share` & `sandrune peers`](tools/sandrune/mesh.py) discover and stream chat from other SandRunes nodes on your LAN (mDNS) or Tailnet across CLI, Web GUI, TUI, iOS/iPadOS and Android without loading a local model on your phone.
 - [`sandrune serve --sampling auto`](BENCHMARKS.md#official-manufacturer-sampling-parameters-mid-december-2026) picks the manufacturer's sampling settings for recognized models.
 - [Code Mode](tools/sandrune/code_mode.py) runs restricted Python with `sandrune code`.
 - [Local speech-to-text](tools/sandrune/local_stt.py) lets you dictate on Android, in the web UI and in the terminal UI. Dictation processes audio in memory without cloud calls, saved recordings or transcript logs.

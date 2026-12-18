@@ -1,11 +1,11 @@
 # SandRunes
 
-> Cross-vendor Vulkan, Metal, CUDA, and bare-metal LLM inference engine (`KyaniteLabs/SandRunes`, `v0.8.1`) built on `llama.cpp` + `SandRunes-Evolve`, covering Apple Silicon (`M1`-`M4` Linux Honeykrisp `0x6f` & macOS Metal/MoltenVK/KosmicKrisp), NVIDIA Turing+ & Jetson Orin `sm_87`, AMD RDNA2 (`RADV`), Intel UHD Gen9 (`ANV`), Windows, Android NDK, iOS/iPadOS, and OS-less Bare-Metal UEFI (`x86-64` & `ARM64` SMP).
+> Cross-vendor Vulkan, Metal, CUDA, and bare-metal LLM inference engine (`KyaniteLabs/SandRunes`, `v0.9.0`) built on `llama.cpp` + `SandRunes-Evolve`, covering Apple Silicon (`M1`-`M4` Linux Honeykrisp `0x6f` & macOS Metal/MoltenVK/KosmicKrisp), NVIDIA Turing+ & Jetson Orin `sm_87`, AMD RDNA2 (`RADV`), Intel UHD Gen9 (`ANV`), Windows, Android NDK, iOS/iPadOS, and OS-less Bare-Metal UEFI (`x86-64` & `ARM64` SMP).
 
 ## Documentation
 
 - [SandRunes Engineering Docs Hub](INDEX.md): Master navigation hub mapping engineering, Evolve, mobile, bare-metal, and ops questions to exact files and commands.
-- [Changelog](../../CHANGELOG.md): Release history and `v0.8.1` engineering summary.
+- [Changelog](../../CHANGELOG.md): Release history and `v0.9.0` engineering summary.
 - [SandRunes-Evolve Engine](../../tools/sandrune/evolve/README.md): Closed-loop evolutionary kernel optimizer (`GF(2)` layout search, constrained MAP-Elites, persistent ABBA/BAAB `vk_runner.cpp`, 5-fold CV Online Ridge surrogate, Kill Gate verification, native CPU Evolve, and idempotent patch export).
 - [Bare-Metal UEFI Mode](../../baremetal/README.md) & [Steam Deck Bare-Metal Guide](../../baremetal/docs/STEAMDECK-BAREMETAL.md): Freestanding `BOOTX64.EFI` and `BOOTAA64.EFI` OS-less LLM engines with SMP, strict W^X paging, and PCIe ECAM/GPU probe.
 - [Apple Silicon Parity Blueprint](MAC-PARITY-BLUEPRINT.md): Apple Silicon (`M1`-`M4`) block inventory, optimization levers, model compatibility matrix, and live M1 Pro hardware receipts.
@@ -19,7 +19,7 @@
 
 ## CLI, TUI, Roofline & Formal Verification
 
-- [SandRunes CLI (`sandrune` / `sandrunes`)](../../tools/sandrune/sandrune): Multi-GPU cross-platform control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `preload`, `bootstrap`, `baremetal`, `ui`).
+- [SandRunes CLI (`sandrune` / `sandrunes`)](../../tools/sandrune/sandrune) & [Fleet Mesh (`mesh.py`)](../../tools/sandrune/mesh.py): Multi-GPU cross-platform control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `peers`, `preload`, `bootstrap`, `baremetal`, `ui`) with LAN mDNS & Tailnet peer discovery.
 - [SandRunes Terminal UI (`sandrune-tui` / `sandrunes-tui`)](../../tools/sandrune/sandrune-tui) & [Opt-In Web GUI (`ui_server.py`)](../../tools/sandrune/ui_server.py): Zero-dependency `curses` Silica Reticle dashboard (`--once` headless snapshot mode, Braille standing-wave renderer, vendor-agnostic `hwmon`/`nvidia-smi`/Darwin telemetry, systemd unit status, model inventory) plus opt-in `sandrune ui` localhost web GUI.
 - [Empirical Memory-Roof Calibrator (`bench_memory_roof.py`)](../../tools/sandrune/bench_memory_roof.py) & [`vk_roof_probe.cpp`](../../tools/sandrune/vk_roof_probe.cpp): Standalone Vulkan 1.1+ DRAM read/copy roof probe with FNV checksum validation.
 - [Preflight Gate (`preflight_check.py`)](../../tools/sandrune/preflight_check.py) & [Core Verification Suite (`verify_formal.py`)](../../tools/sandrune/verify_formal.py): `14/14` core formal/property checks (`10` Z3 equation models covering `0x6f`, zero-`i2f`, `COOPMAT_STAGE_ALIAS_BUF_A`, `COOPMAT_B_ROW_MAJOR`, `Q1_0_SB8`/`B4`/`B6`/`B8` zero-bias, `IQ4_XS` `1/16` safe to `|b|=2,063` & exact at `2^-19`, and DP4A `uvec4 packed128`; `55`-state BFS `VkPipelineCache` model; `2` SymPy checks; `2,500` Hypothesis CLI fuzz cases) plus `10` standalone Z3/SymPy/Hypothesis verifiers and compiled-SPIR-V Z3 verification under [`tools/sandrune/verify_spirv/`](../../tools/sandrune/verify_spirv).
@@ -30,7 +30,7 @@
 - [iOS / iPadOS XCFramework Builder](../../mobile/ios/build_xcframework.sh): Deterministic `ggml-metal` XCFramework + SwiftPM builder with live Jetsam headroom guard.
 - [Waybar Module Config](../../tools/sandrune/omarchy/waybar-sandrune.jsonc) & [CSS](../../tools/sandrune/omarchy/waybar-sandrune.css): Drop-in `custom/sandrune` Waybar module.
 - [Hyprland Drop-In Config](../../tools/sandrune/omarchy/hyprland-sandrune.conf): Floating centered window rules for `sandrune-tui` and `Super+Shift+I` keybind.
-- [Arch / Omarchy `PKGBUILD`](../../tools/sandrune/omarchy/PKGBUILD): `sandrune-git` package (`v0.8.1`).
+- [Arch / Omarchy `PKGBUILD`](../../tools/sandrune/omarchy/PKGBUILD): `sandrune-git` package (`v0.9.0`).
 
 ## Declarative 16 GiB Mac Recipes
 
@@ -41,4 +41,4 @@
 
 ## Optional: Runtime Source Repository
 
-- [SandRunes Vulkan Backend (`ggml-vulkan.cpp`)](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp): Cross-vendor `ggml-vulkan` engine (`v0.8.0`) with Apple Honeykrisp `0x6f` & 8-warp scalar prefill, macOS M1/M4 MoltenVK & KosmicKrisp tuning, NVIDIA Turing+ DP4A + evolved `cm1`, AMD RDNA2 `RADV` 9-quant MoE wave64 + command-buffer replay, Intel UHD Gen9 zero-spill SIMD8/16 + `i915` guard, FP32-safe fused QKV/SwiGLU decode, partial GQA FlashAttention folding, native QSA `top_k_rows` & GDN fusions, lossless SB8/SB16/SB2 SoA repacks, `Q1_0` popcount, `SANDRUNE_PROF=1`, and atomic `vk_pipeline_cache_*.bin`.
+- [SandRunes Vulkan Backend (`ggml-vulkan.cpp`)](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp): Cross-vendor `ggml-vulkan` engine (`v0.9.0`) with Apple Honeykrisp `0x6f` & 8-warp scalar prefill, macOS M1/M4 MoltenVK & KosmicKrisp tuning, NVIDIA Turing+ DP4A + evolved `cm1`, AMD RDNA2 `RADV` 9-quant MoE wave64 + command-buffer replay, Intel UHD Gen9 zero-spill SIMD8/16 + `i915` guard, FP32-safe fused QKV/SwiGLU decode, partial GQA FlashAttention folding, native QSA `top_k_rows` & GDN fusions, lossless SB8/SB16/SB2 SoA repacks, `Q1_0` popcount, `SANDRUNE_PROF=1`, and atomic `vk_pipeline_cache_*.bin`.
