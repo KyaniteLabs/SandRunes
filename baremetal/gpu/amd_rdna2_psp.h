@@ -59,6 +59,32 @@ extern "C" {
 #define BM_PSP_TMR_DEFAULT_BYTES  (4u * 1024u * 1024u)
 #define BM_PSP_TMR_ALIGN          (1024u * 1024u)
 
+/* Van Gogh MP0 PSP v11.5 MMIO handshake constants (psp_v11_0.c) */
+#define BM_PSP_C2PMSG_READY_BIT   0x80000000u
+#define BM_PSP_C2PMSG_STATUS_MASK 0x0000FFFFu
+#define BM_PSP_RING_TYPE_KM       2u
+#define BM_PSP_RING_CREATE_SHIFT  16u
+#define BM_PSP_POLL_STEP_US       10u
+#define BM_PSP_DEFAULT_POLL_ITERS 50000u
+
+/* Injectable BAR5 MMIO transport (real UC MMIO on silicon; mockable in hosted tests) */
+struct bm_rdna2_mmio_ops {
+    void * ctx;
+    uint32_t (*read32)(void * ctx, uint32_t reg_dw_offset);
+    void (*write32)(void * ctx, uint32_t reg_dw_offset, uint32_t val);
+    void (*udelay)(void * ctx, uint32_t usec);
+};
+
+/* Execution receipt for PSP v11.5 MMIO ring create + sequential command submission */
+struct bm_psp_mmio_result {
+    uint32_t bl_ready_reg;
+    uint32_t ring_ctrl_reg;
+    uint32_t cmds_completed;
+    uint32_t last_cmd_id;
+    uint32_t last_resp_status;
+    uint32_t timed_out;
+};
+
 /* Parsed metadata for a single validated component inside an SRFW v2 bundle */
 struct bm_rdna2_fw_component {
     uint32_t fw_type;
@@ -162,6 +188,20 @@ int bm_rdna2_psp_stage_bringup(
     uint64_t tmr_phys,
     uint32_t tmr_size,
     uint32_t * out_staged_cmds);
+
+/*
+ * Execute a staged Van Gogh PSP v11.5 bring-up over BAR5 MP0 MMIO registers.
+ * Polls C2PMSG_35 bootloader readiness, creates the KM ring via C2PMSG_69..71/64,
+ * and submits each staged command sequentially via C2PMSG_67 with bounded fence
+ * polling and resp_status == 0 verification. Strictly fail-closed on any error.
+ */
+int bm_rdna2_psp_mmio_submit_bringup(
+    const struct bm_rdna2_mmio_ops * mmio,
+    struct bm_psp_ring * ring,
+    struct bm_psp_cmd_buf * cmd_pool,
+    uint32_t n_staged,
+    uint32_t poll_iters,
+    struct bm_psp_mmio_result * out_res);
 
 #ifdef __cplusplus
 }

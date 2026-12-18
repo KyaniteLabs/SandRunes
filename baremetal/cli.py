@@ -636,6 +636,89 @@ def _validate_amd_common_ucode_hdr(data: bytes, label: str) -> tuple[int, int, i
     return ucode_off, ucode_size, ucode_ver
 
 
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+_MAX_FW_DECOMPRESSED_BYTES = 16 * 1024 * 1024
+
+
+def _read_fw_blob(raw_path: Path, label: str, allowed_root: Path | None = None) -> bytes:
+    if raw_path.is_symlink():
+        if allowed_root is None:
+            raise SystemExit(f"ERROR: symlink not permitted for {label}: {raw_path}")
+        resolved = raw_path.resolve()
+        try:
+            resolved.relative_to(allowed_root)
+        except ValueError:
+            raise SystemExit(f"ERROR: symlink escapes --from-dir for {label}: {raw_path} -> {resolved}")
+        src = _require_ordinary_file(resolved, f"--{label.lower()}")
+    else:
+        src = _require_ordinary_file(raw_path.resolve(), f"--{label.lower()}")
+
+    data = src.read_bytes()
+    if not data:
+        raise SystemExit(f"ERROR: empty firmware component for {label}: {src}")
+
+    if data[:4] == _ZSTD_MAGIC or src.suffix.lower() == ".zst":
+        if data[:4] != _ZSTD_MAGIC:
+            raise SystemExit(f"ERROR: invalid zstd header for {label}: {src}")
+        decompressed: bytes | None = None
+        try:
+            from compression import zstd as _py_zstd  # type: ignore[import-not-found]
+            decompressed = _py_zstd.decompress(data)
+        except Exception:
+            decompressed = None
+        if decompressed is None:
+            try:
+                import zstandard as _zstd_mod  # type: ignore[import-not-found]
+                dctx = _zstd_mod.ZstdDecompressor()
+                with dctx.stream_reader(data) as rdr:
+                    decompressed = rdr.read(_MAX_FW_DECOMPRESSED_BYTES + 1)
+            except Exception:
+                decompressed = None
+        if decompressed is None:
+            zstd_bin = shutil.which("zstd")
+            if not zstd_bin:
+                raise SystemExit(
+                    f"ERROR: {label} ({src.name}) is zstd-compressed but neither Python zstd nor 'zstd' CLI is available"
+                )
+            proc = subprocess.run(
+                [zstd_bin, "-dc", "--", str(src)],
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise SystemExit(f"ERROR: zstd decompression failed for {label}: {proc.stderr.decode('utf-8', 'replace').strip()}")
+            decompressed = proc.stdout
+        if not decompressed or len(decompressed) > _MAX_FW_DECOMPRESSED_BYTES:
+            raise SystemExit(
+                f"ERROR: decompressed {label} size invalid ({len(decompressed)} bytes; limit {_MAX_FW_DECOMPRESSED_BYTES})"
+            )
+        return decompressed
+    return data
+
+
+def _resolve_from_dir(fw_dir: Path, stem: str) -> Path | None:
+    for suffix in (".bin", ".bin.zst"):
+        cand = fw_dir / f"{stem}{suffix}"
+        if cand.exists() or cand.is_symlink():
+            return cand
+    return None
+
+
+def _try_parse_amd_common_ucode_hdr(data: bytes) -> tuple[int, int, int] | None:
+    if len(data) < 32:
+        return None
+    size_bytes, hdr_size, hdr_ver_major, _hdr_ver_minor, _ip_maj, _ip_min, ucode_ver, ucode_size, ucode_off, _crc = (
+        struct.unpack_from("<IIHHHHIIII", data, 0)
+    )
+    if hdr_ver_major == 0 or hdr_size < 32:
+        return None
+    if size_bytes < hdr_size or size_bytes > len(data):
+        return None
+    if ucode_size == 0 or ucode_off < hdr_size or (ucode_off + ucode_size) > size_bytes:
+        return None
+    return ucode_off, ucode_size, ucode_ver
+
+
 def cmd_pack_fw(args: argparse.Namespace) -> int:
     out_path = Path(args.out).resolve()
     _reject_ctrl(str(out_path), "--out")
@@ -648,34 +731,51 @@ def cmd_pack_fw(args: argparse.Namespace) -> int:
     if not (0 < vendor_id <= 0xFFFF) or not (0 <= device_id <= 0xFFFF):
         raise SystemExit("ERROR: --vendor and --device must be valid 16-bit PCI IDs")
 
-    # (fw_type, arg_val, label, requires_amd_hdr)
+    from_dir_raw = getattr(args, "from_dir", None)
+    from_dir: Path | None = None
+    if from_dir_raw:
+        _reject_ctrl(str(from_dir_raw), "--from-dir")
+        from_dir = Path(from_dir_raw).resolve()
+        if not from_dir.is_dir():
+            raise SystemExit(f"ERROR: --from-dir is not a directory: {from_dir}")
+
+    # (fw_type, arg_val, stem, label, requires_amd_hdr)
     specs = [
-        (0xFE, args.toc, "PSP_TOC", False),
-        (0xFD, args.asd, "PSP_ASD", False),
-        (13, args.rlc, "RLC_G", True),
-        (5, args.mec, "CP_MEC_ME1", True),
-        (6, args.mec2, "CP_MEC_ME2", True),
-        (14, args.sdma, "SDMA0", True),
+        (0xFE, args.toc, "vangogh_toc", "PSP_TOC", False),
+        (0xFD, args.asd, "vangogh_asd", "PSP_ASD", False),
+        (13, args.rlc, "vangogh_rlc", "RLC_G", True),
+        (5, args.mec, "vangogh_mec", "CP_MEC_ME1", True),
+        (6, args.mec2, "vangogh_mec2", "CP_MEC_ME2", True),
+        (14, args.sdma, "vangogh_sdma", "SDMA0", True),
     ]
 
-    entries: list[tuple[int, str, bytes, int, bytes]] = []
-    for fw_type, raw_path, label, need_hdr in specs:
-        if not raw_path:
+    entries: list[tuple[int, str, bytes, int, int, int, bytes]] = []
+    for fw_type, raw_path, stem, label, need_hdr in specs:
+        src_path: Path | None = None
+        allowed_root: Path | None = None
+        if raw_path:
+            _reject_ctrl(str(raw_path), f"--{label.lower()}")
+            src_path = Path(raw_path)
+        elif from_dir is not None:
+            src_path = _resolve_from_dir(from_dir, stem)
+            allowed_root = from_dir
+        if src_path is None:
             continue
-        src = _require_ordinary_file(Path(raw_path).resolve(), f"--{label.lower()}")
-        if Path(raw_path).is_symlink():
-            raise SystemExit(f"ERROR: symlink not permitted for {label}: {raw_path}")
-        blob = src.read_bytes()
-        if not blob:
-            raise SystemExit(f"ERROR: empty firmware component for {label}: {src}")
+        blob = _read_fw_blob(src_path, label, allowed_root=allowed_root)
+        ucode_off = 0
+        ucode_sz = len(blob)
         ucode_ver = 0
         if need_hdr:
-            _, _, ucode_ver = _validate_amd_common_ucode_hdr(blob, label)
-        entries.append((fw_type, label, blob, ucode_ver, hashlib.sha256(blob).digest()))
+            ucode_off, ucode_sz, ucode_ver = _validate_amd_common_ucode_hdr(blob, label)
+        else:
+            opt = _try_parse_amd_common_ucode_hdr(blob)
+            if opt is not None:
+                ucode_off, ucode_sz, ucode_ver = opt
+        entries.append((fw_type, label, blob, ucode_off, ucode_sz, ucode_ver, hashlib.sha256(blob).digest()))
 
     present_types = {e[0] for e in entries}
     if not {0xFE, 13, 5}.issubset(present_types):
-        raise SystemExit("ERROR: Van Gogh SRFW v2 bundle requires --toc, --rlc, and --mec")
+        raise SystemExit("ERROR: Van Gogh SRFW v2 bundle requires --toc, --rlc, and --mec (or --from-dir)")
 
     table_end = 16 + len(entries) * 48
     cur_off = (table_end + 255) & ~255
@@ -683,7 +783,7 @@ def cmd_pack_fw(args: argparse.Namespace) -> int:
     body = bytearray()
     manifest_entries = []
 
-    for fw_type, label, blob, ucode_ver, digest in entries:
+    for fw_type, label, blob, ucode_off, ucode_sz, ucode_ver, digest in entries:
         pad = cur_off - (table_end + len(body))
         if pad > 0:
             body.extend(b"\x00" * pad)
@@ -695,6 +795,8 @@ def cmd_pack_fw(args: argparse.Namespace) -> int:
             "fw_type": fw_type,
             "offset": cur_off,
             "size": len(blob),
+            "ucode_offset": ucode_off,
+            "ucode_size": ucode_sz,
             "ucode_version": ucode_ver,
             "sha256": digest.hex(),
         })
@@ -761,12 +863,13 @@ def build_parser() -> argparse.ArgumentParser:
     pt.set_defaults(fn=cmd_test)
 
     pf = sub.add_parser("pack-fw", help="Pack verified AMD Van Gogh microcode into SRFW v2 GPU.BIN")
-    pf.add_argument("--toc", required=True, help="Path to vangogh_toc.bin")
-    pf.add_argument("--rlc", required=True, help="Path to vangogh_rlc.bin")
-    pf.add_argument("--mec", required=True, help="Path to vangogh_mec.bin (ME1)")
-    pf.add_argument("--asd", default=None, help="Optional path to vangogh_asd.bin")
-    pf.add_argument("--mec2", default=None, help="Optional path to vangogh_mec2.bin (ME2)")
-    pf.add_argument("--sdma", default=None, help="Optional path to vangogh_sdma.bin")
+    pf.add_argument("--from-dir", default=None, help="Auto-discover vangogh_*.bin[.zst] from firmware directory")
+    pf.add_argument("--toc", default=None, help="Path to vangogh_toc.bin[.zst]")
+    pf.add_argument("--rlc", default=None, help="Path to vangogh_rlc.bin[.zst]")
+    pf.add_argument("--mec", default=None, help="Path to vangogh_mec.bin[.zst] (ME1)")
+    pf.add_argument("--asd", default=None, help="Optional path to vangogh_asd.bin[.zst]")
+    pf.add_argument("--mec2", default=None, help="Optional path to vangogh_mec2.bin[.zst] (ME2)")
+    pf.add_argument("--sdma", default=None, help="Optional path to vangogh_sdma.bin[.zst]")
     pf.add_argument("--vendor", default="0x1002", help="PCI vendor ID (default 0x1002)")
     pf.add_argument("--device", default="0x163f", help="PCI device ID (default 0x163f Van Gogh)")
     pf.add_argument("--out", required=True, help="Output GPU.BIN path")
