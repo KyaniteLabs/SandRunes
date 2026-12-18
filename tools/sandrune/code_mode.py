@@ -29,12 +29,13 @@ sr.recommend(task="general", ctx=8192, min_tps=15.0, kv_type="auto", mem_gib=Non
     # tasks: general, coding, reasoning, vision, edge, all
 sr.advise(model_path=None, task="general", ctx=8192, min_tps=15.0) -> dict
 sr.fleet() -> dict  # machines
+sr.peers(include_mdns=True, include_tailnet=True, include_local=True, timeout_s=1.2) -> dict  # discovered LAN/Tailnet mesh peers
 sr.evolve() -> dict  # local telemetry if available
 sr.doctor() -> dict  # health checks and warnings
 sr.serve_cmd(model, ctx=8192, kv_type="auto", host="127.0.0.1", port=8080, cpu_only=False) -> dict
     # cmd (argv), command (shell text). Preview only. Use a .gguf path.
 sr.help() -> str
-sr.chat(prompt, model=None, max_tokens=256, temperature=0.2) -> str  # opt-in, localhost only
+sr.chat(prompt, model=None, max_tokens=256, temperature=0.2, peer_id=None) -> str  # opt-in, localhost or verified mesh peer_id
 """
 
 _CAPABILITIES = re.findall(r"^sr\.(\w+)\(", CODE_MODE_SDK_SPEC, re.M)
@@ -108,17 +109,34 @@ def _endpoint(url):
     return secure, "::1" if host == "[::1]" else "127.0.0.1", port
 
 
-def _complete(url, messages, model, max_tokens, temperature, timeout):
+def _complete(url, messages, model, max_tokens, temperature, timeout, *,
+              allow_private_peer=False, bearer_token=None):
     import http.client
+    import urllib.parse
 
-    secure, host, port = _endpoint(url)
+    if allow_private_peer:
+        mesh_mod = _mesh_module()
+        if mesh_mod is None:
+            raise RuntimeError("SandRunes mesh module unavailable")
+        parsed = urllib.parse.urlsplit(url if isinstance(url, str) else "")
+        if not parsed.hostname or parsed.port is None:
+            raise ValueError("invalid mesh peer endpoint")
+        ep = mesh_mod.validate_mesh_endpoint(parsed.hostname, int(parsed.port), scheme=parsed.scheme or "http")
+        secure = ep["scheme"] == "https"
+        host = "127.0.0.1" if ep["host"].lower() == "localhost" else ep["host"]
+        port = int(ep["port"])
+    else:
+        secure, host, port = _endpoint(url)
     payload = dict(messages=messages, max_tokens=max_tokens, temperature=temperature, stream=False)
     if model is not None:
         payload["model"] = _label("model", model, 256)
+    headers = {"Content-Type": "application/json"}
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {_label('bearer_token', bearer_token, 4096)}"
     connection = http.client.HTTPSConnection if secure else http.client.HTTPConnection
     conn = connection(host, port, timeout=timeout)
     try:
-        conn.request("POST", "/v1/chat/completions", _json(payload), {"Content-Type": "application/json"})
+        conn.request("POST", "/v1/chat/completions", _json(payload), headers)
         with conn.getresponse() as response:
             if response.status != 200:
                 raise RuntimeError(f"llama-server HTTP {response.status}: {_clean(response.read(512).decode(errors='replace'))}")
@@ -140,6 +158,22 @@ def _complete(url, messages, model, max_tokens, temperature, timeout):
             return answer
     finally:
         conn.close()
+
+
+@functools.lru_cache(maxsize=1)
+def _mesh_module():
+    root = Path(__file__).resolve().parent
+    path = root / "mesh.py"
+    if not path.is_file():
+        return None
+    key = "_code_mode_mesh"
+    spec = importlib.util.spec_from_file_location(key, str(path))
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 @functools.lru_cache(maxsize=2)
@@ -242,6 +276,25 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         records = tui.build_fleet_records(tui.get_vulkan_info(), tui.collect_evolve_summary())
         return {"machines": [_clean(dataclasses.asdict(row)) for row in records]}
 
+    def peers(include_mdns=True, include_tailnet=True, include_local=True, timeout_s=1.2):
+        for flag_name, flag_val in (("include_mdns", include_mdns),
+                                    ("include_tailnet", include_tailnet),
+                                    ("include_local", include_local)):
+            if type(flag_val) is not bool:
+                raise ValueError(f"{flag_name} must be a bool")
+        _number("timeout_s", timeout_s, 10.0)
+        mesh_mod = _mesh_module()
+        if mesh_mod is None:
+            return {"peers": [], "count": 0}
+        discovered = mesh_mod.discover_mesh_peers(
+            include_mdns=include_mdns,
+            include_tailnet=include_tailnet,
+            include_local=include_local,
+            timeout_s=float(timeout_s),
+        )
+        safe = [{k: v for k, v in p.items() if k != "token"} for p in discovered]
+        return _clean({"peers": safe, "count": len(safe)})
+
     def evolve():
         tui = _script("sandrune-tui")
         if tui is None:
@@ -269,16 +322,33 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             cmd.extend(["--device", "CPU"])
         return {"cmd": cmd, "command": shlex.join(cmd)}
 
-    def chat(prompt, model=None, max_tokens=256, temperature=0.2):
+    def chat(prompt, model=None, max_tokens=256, temperature=0.2, peer_id=None):
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 32768:
             raise ValueError("invalid prompt")
         _integer("max_tokens", max_tokens, 1, 8192)
         _number("temperature", temperature, 2, zero=True)
+        timeout_val = min(60.0, max(0.05, float(chat_timeout_s)))
+        if peer_id is not None:
+            clean_peer_id = _label("peer_id", peer_id, 64).strip()
+            mesh_mod = _mesh_module()
+            if mesh_mod is None:
+                raise RuntimeError("SandRunes mesh module unavailable")
+            discovered = mesh_mod.discover_mesh_peers(
+                include_mdns=True, include_tailnet=True, include_local=True,
+                timeout_s=min(2.0, timeout_val),
+            )
+            resolved = mesh_mod.resolve_peer_for_chat(clean_peer_id, discovered)
+            return _complete(
+                resolved["base_url"], [{"role": "user", "content": prompt}],
+                model, max_tokens, temperature, timeout_val,
+                allow_private_peer=True, bearer_token=resolved.get("token"),
+            )
         return _complete(server_url or _DEFAULT_URL, [{"role": "user", "content": prompt}],
-                         model, max_tokens, temperature, min(60.0, max(0.05, float(chat_timeout_s))))
+                         model, max_tokens, temperature, timeout_val)
 
     handlers = dict(status=status, models=models, recommend=recommend, advise=advise, fleet=fleet,
-                    evolve=evolve, doctor=doctor, serve_cmd=serve_cmd, help=lambda: CODE_MODE_SDK_SPEC)
+                    peers=peers, evolve=evolve, doctor=doctor, serve_cmd=serve_cmd,
+                    help=lambda: CODE_MODE_SDK_SPEC)
     if allow_chat:
         handlers["chat"] = chat
     return handlers
