@@ -2,6 +2,41 @@
 
 All notable changes to **SandRunes** (`KyaniteLabs/SandRunes`) are documented in this file.
 
+## [v0.8.0] - 2026-12-18
+
+Release preparation across `v0.7.0..main` (45 merged PRs through PR #120) with uncontended cross-silicon `v0.8.0` (`08f1c76`) vs `v0.7.0` (`01875f0`) verification across Apple M4 Metal (`Apple9`, 24 GB MBA & cooled 16 GB Mac Mini), Apple M1 Pro Linux (`Honeykrisp` scalar + `0x6f`), AMD RDNA2 (`Steam Deck` `RADV`), NVIDIA Jetson Orin Nano Super (`CUDA sm_87`), and Intel UHD Gen9 (`ANV`).
+
+### Apple Silicon Metal (`ggml-metal`: Apple7 / Apple9)
+
+- **Apple9 Quantized-KV FlashAttention Decode (#114):** Reuses unpacked KV across grouped query heads (`nq=1`) and F16 scratch storage (`nq=4`) on Apple9 (`+42.7%` median across 58 cells, `5,669/5,669` `FLASH_ATTN_EXT` PASS). Verified on cooled M4 Mac Mini: `q4_0` `kv=2048 nb=4` **`+77.3%`** (`301.9 -> 170.4 us`), `q4_0` `kv=4096 nb=4` **`+52.9%`**, `q8_0` `kv=4096 nb=4` **`+29.9%`**, `q8_0` `kv=2048 nb=4` **`+26.1%`**, `LFM2.5-8B-A1B` `q4_0` KV @ `d=2048` **`79.3 t/s`** (matching `f16` KV at 1/4 memory).
+- **Apple9 64x64 Wide `mul_mm` Prefill & TG-LUT Gate (#113, #115):** Added `64x64` wide `mul_mm` tiles for aligned Apple9 `Q3_K`/`Q6_K` (`+9-14%` peak prefill) and gated `Q1_0`/`Q2_0`/`IQ2_S` TG-LUT off on Apple9 (`+109.7%` `Q1_0` / `+124.3%` `Q2_0` vs un-gated TG-LUT; M4 Mac Mini `Bonsai-27B-Q1_0` `69.0 pp512 / 20.3 tg64`).
+- **Apple7/Apple9 Quantized Matvec & Qwen4/MoE Cache (#93, #101, #103, #106, #108):** Cooperative 4-bit FP32 TG-LUT on Apple7/Apple8 (`Q1_0 +20.2%`, `Q2_0 +16.6%`, `IQ1_S`/`IQ1_M`/`IQ2_S` `+13-18%`), `Q3_K` coalescing (M4 Mac Mini `Q3_K` `n=1` **`+67.1%`**, `510.3 -> 305.3 us`), and upstream `#34164`/`#34911`/`#34985`/`#34789` ports (`Qwen4-35B-A3B IQ3_XXS` M4 Air `pp512` `224.0 -> 250.5 t/s`, **`+11.8%`**).
+
+### Cross-Vendor Vulkan Engine (`ggml-vulkan`: Honeykrisp, RDNA2, Intel ANV)
+
+- **Apple M1 Pro Linux Honeykrisp Stock Scalar & `0x6f` (#86, #97, #107):** Added 8-warp `WMITER=1` scalar `mul_mm` tiles + occupancy selector, `ROLL_SCALAR_K`, and scalar FA staging on stock non-coopmat Mesa. Uncontended M1 Pro Linux receipts (`08f1c76`, `1,360/1,360` `MUL_MAT_ID` PASS):
+  - `Qwen3-4B Q4_K_M`: `pp512` `161.1` (Stock Mesa) -> **`217.3 t/s` (`+34.8%` `v0.8.0` stock Mesa)** -> **`390.4 t/s` (`2.42x` `0x6f`)** | `tg64` `26.2 -> 31.0 t/s` (`+18.4%`).
+  - `MiniCPM5-15B IQ4_XS`: `pp512` `191.5 -> 205.2` (scalar) -> **`414.8 t/s` (`2.17x` `0x6f`)** | `tg64` `30.0 -> 32.7 t/s` (`+8.8%`).
+  - `LFM2.5-24B-A2B Q3_K`: `pp512` `164.5 -> 180.4` (scalar) -> **`347.9 t/s` (`2.12x` `0x6f`)** | `tg64` `27.2 -> 32.6 t/s` (`+20.0%`).
+  - `Qwen4-35B-A3B IQ2_XXS` (`47.5B`, 192E): `pp512` `113.8 -> 128.7` (`+13.1%` scalar) -> **`231.5 t/s` (`2.03x` `0x6f`)** | `tg64` `14.2 -> 20.2 t/s` (`+42.4%`).
+  - `Bonsai-27B Q1_0`: `pp512` `46.7 ->` **`62.0 t/s` (`+32.8%`)** | `tg64` `15.8 -> 16.8 t/s` (`+6.5%`).
+- **AMD RDNA2 Steam Deck (`RADV`) (#84, #94, #96, #109, #116, #118):** Added hardened Vulkan command-buffer replay, 9-quant MoE `q8_1` wave64 (`+3-21%`), 4-subgroup LDS IQ MoE matvec + `max_tpe=2` (`+49-136%` MoE prefill), GDN SLM chunked prefill, SwiGLU decode fusion + `m<=8192` cliff fix, short-K `Q4_K`/`Q8_0`, `IQ1`/`IQ2` integer-dot `mul_mmq`, and `cpy_tensor_n` interval guard. Verified **`10/10` real-model cells positive** vs `v0.7.0` (`1,372/1,372` `MUL_MAT_ID` PASS): `Qwen4-35B-A3B IQ2_XXS` **`157.5 -> 190.8 t/s` `pp512` (`+21.1%`) / `21.3 -> 23.5 t/s` `tg64` (`+10.5%`)**, `MiniCPM5-15B` **`+6.5%`**, `Gemma4-E4B` **`+7.5%`**, `Qwen3.5-4B` **`+6.5%`**, `Qwen3.5-9B` **`+5.2%`**.
+- **Intel UHD Gen9 (`ANV` non-DP4A) (#98, #116):** Tightened `DMMV_WG_SIZE_SUBGROUP` above `m=512` (`LFM2.5-1.2B Q8_0` `tg64` **`+13.1%`**, `7.08 -> 8.01 t/s`) and added the `i915` pending-work guard (`device->limit_pending_work`), eliminating silent 20-second `ErrorDeviceLost` kernel hangcheck cancellations on long 27B prefills (`Bonsai-27B-Q1_0` now completes all 27.6 TFLOPs cleanly at `281-288 GFLOP/s`, `5.53-5.66 t/s`, `1,372/1,372` `MUL_MAT_ID` PASS).
+- **PRO-KV v2, `dequant_transpose` & Upstream Ports (#80, #83, #87, #100, #102):** Added PRO-KV v2 fused in-tile F32 FlashAttention RoPE add-back, `dequant_transpose` pre-pass (`Q4_0`/`IQ4_NL`/`SPH2_KV`/`SPH3_KV`), tiled CPU FlashAttention for quantized/asymmetric KV (`#33664`), child compute buffer sharing (`#34202`), and misaligned `MUL_MAT_ID` / `SNAKE` / `ggml-alloc` fixes (`#34898`, `#34679`, `#34678`, `#34737`).
+
+### NVIDIA CUDA (`ggml-cuda`: Jetson Orin Nano `sm_87` & Universal `mmvq.cu`)
+
+- **Jetson Orin Nano Super `sm_87` (8-SM) Kernels (#119):** Optimized FP8/NVFP4/MXFP4/Q4/Q5/IQ4_XS kernels and guarded `Q3_K` tail (`F8_E4M3 N=1 +266.6%`, `Q5_1 N=8 +70.2%`, `Q4_0 N=8 +67.2%`, `Q4_1 N=8 +64.5%`, `IQ4_XS N=5 +45.3%`, `Q5_0 N=8 +41.4%`, `MXFP4 N=1 +29.9%`, `NVFP4 N=512 +19.4%`, `Q4_K N=2/3 +14.0%/+12.0%`; `4,148/4,148` executed ops + 65,536/65,536 FP8 + 256/256 NVFP4 bit-exact).
+- **Universal CUDA `mmvq.cu` Bounds & 64-Bit Rebase (#120):** Bounded partial-row bias reads and destination stores by `nrows_x` across all CUDA GPUs, clamped partial-block weight/gate/prefetch reads to `row0`, rebased per-row pointers in 64-bit `size_t` before K (preventing 32-bit `INT_MAX` overflow on large multi-expert / strided tensors), and added 22 odd-M (`m=45`) regression tests (`0` `nvcc 12.6.68` warnings across `sm_75/80/87/89`; `2,936/2,936` `MUL_MAT` PASS on Jetson `CUDA0`).
+
+### SandRunes v6.0 UI, Mobile, STT & `SandRunes-Evolve`
+
+- **Obsidian Basalt Silica v6.0 Design System & Craft Audit (#85, #89, #91, #92, #111, #112, #117):** Shipped the Obsidian Basalt Silica dark palette, iPad/tablet adaptive Command Deck, animated 15fps photolithographic ASCII backdrop + instrument frames across Web GUI, `sandrune-tui`, Android Compose, and iOS SwiftUI (`TasteCheck 2.0.1` CI gate, native iOS chat & on-device dictation, strictly local STT across Web/TUI/Android).
+- **Universal Blind `SandRunes-Evolve` (#88, #95, #99, #105):** Added native Apple Metal ceiling probe + `simdgroup_matrix 8x8` + 128-bit coalesced MSL emitter, universal blind CUDA backend (`--backend auto`), and 4-API unseen-chip hardening.
+- **Verification & Guardrails:** Updated `tools/sandrune/verify_batch3.py` Z3 AST proof for the 5th AMD RDNA2 GDN SLM branch and refreshed `tools/sandrune/evolve/export_patch.py` `dmmv_wg` anchor after PR #98.
+
+---
+
 ## [v0.7.0] - 2026-12-17
 
 Release preparation synced across `v0.6.0..main` (70+ merged PRs through PR #74) for `v0.7.0`.

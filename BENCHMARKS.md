@@ -1,14 +1,89 @@
-# SandRunes Benchmarks (Mid-December 2026)
+# SandRunes Benchmarks (`v0.8.0`, December 2026)
 
-**Real speeds for models people actually run, across five machines (six GPU targets).** Every row below comes from live hardware runs with `llama-bench -ngl 99 -fa 1 -r 3` (`-lm dio` on Linux UMA / RADV) unless a footnote explicitly marks a historical `v0.7.0` receipt. Every model family also ships with its official manufacturer sampling profile verified from the upstream model card and checked with a live generation smoke test.
+**Real speeds for models people actually run, across six machines (seven GPU targets).** Every `v0.8.0` row below comes from uncontended live hardware runs (`08f1c76` vs `v0.7.0` `01875f0`, `llama-bench -ngl 99 -fa 1 -r 3`) with production services temporarily paused and restored. Every model family also ships with its official manufacturer sampling profile verified from the upstream model card and checked with a live generation smoke test.
 
-- **Commit:** `e3b5c8f` (`main`, post-`v0.7.0`; `v0.7.0` receipts noted explicitly where cited)
-- **Models tested:** `Qwen4-35B-A3B`, `MiniCPM5-15B-A2.5B`, `Gemma4-E4B-it`, `Qwen3.5-9B`, `Qwen3.5-4B`, `Qwopus3.5-4B-Coder-MTP`, `Bonsai-27B-Q1_0`, and `LFM3-1.7B`
+- **Release commit:** `08f1c76` (`v0.8.0`) vs `01875f0` (`v0.7.0`)
+- **Models tested:** `Qwen4-35B-A3B` (`IQ2_XXS-192E` & `GSQ-RCO IQ3_XXS`), `MiniCPM5-15B-A2.5B`, `LFM2.5-24B-A2B`, `Bonsai-27B-Q1_0`, `LFM2.5-8B-A1B`, `Gemma4-E4B-it`, `Qwen3.5-9B`, `Qwen3.5-4B`, `Qwen3-4B`, `kg2-2547`, and `LFM2.5-1.2B`
 - **Reproduce or add your machine:** [`tools/sandrune/bench_matrix.py`](tools/sandrune/bench_matrix.py) and `sandrune bench`
 
 ---
 
-## Headline Matrix Across All 6 GPU Targets (5 Machines)
+## `v0.8.0` (`08f1c76`) vs `v0.7.0` (`01875f0`) Uncontended Release Scorecard
+
+### 1. Apple M1 Pro Linux (`15 GiB`, Mesa Honeykrisp: Stock Mesa vs `v0.7.0` vs `v0.8.0` Scalar vs `v0.8.0` + `0x6f`)
+
+Correctness: `1,360 / 1,360` `MUL_MAT_ID` PASS (`08f1c76` + `0x6f`).
+
+| Model | Size | Metric | Stock Mesa (`DISABLE_AGX`) | `v0.7.0` Scalar | `v0.8.0` Scalar (Stock Mesa) | `v0.8.0` + `0x6f` Coopmat | Headline Gain |
+| :--- | ---: | :---: | ---: | ---: | ---: | ---: | :--- |
+| **`Qwen3-4B-Instruct Q4_K_M`** | 2.32 GiB | `pp512` | 161.12 | 161.33 | **217.26** | **390.37** | **2.42x** `0x6f` / **+34.8%** stock Mesa |
+| **`Qwen3-4B-Instruct Q4_K_M`** | 2.32 GiB | `tg64` | 26.18 | 29.58 | **30.59** | **31.00** | **+18.4%** vs Stock Mesa |
+| **`MiniCPM5-15B-A2.5B IQ4_XS`** | 8.03 GiB | `pp512` | 191.46 | 190.13 | **205.21** | **414.81** | **2.17x** `0x6f` / **+7.9%** scalar |
+| **`MiniCPM5-15B-A2.5B IQ4_XS`** | 8.03 GiB | `tg64` | 30.03 | 30.35 | **31.61** | **32.67** | **+8.8%** vs Stock Mesa |
+| **`LFM2.5-24B-A2B Q3_K_XL`** | 10.19 GiB | `pp512` | 164.48 | 165.43 | **180.40** | **347.94** | **2.12x** `0x6f` / **+9.7%** scalar |
+| **`LFM2.5-24B-A2B Q3_K_XL`** | 10.19 GiB | `tg64` | 27.18 | 31.82 | **32.62** | **32.42** | **+20.0%** vs Stock Mesa |
+| **`Qwen4-35B-A3B IQ2_XXS-192E`** | 10.26 GiB | `pp512` | 113.82 | 114.01 | **128.73** | **231.49** | **2.03x** `0x6f` / **+13.1%** scalar |
+| **`Qwen4-35B-A3B IQ2_XXS-192E`** | 10.26 GiB | `tg64` | 14.15 | 19.32 | **19.58** | **20.15** | **+42.4%** vs Stock Mesa |
+| **`Bonsai-27B Q1_0`** | 3.53 GiB | `pp512` | 46.69 | 46.78 | 46.16 | **61.99** | **+32.8%** `0x6f` |
+| **`Bonsai-27B Q1_0`** | 3.53 GiB | `tg64` | 15.75 | 15.85 | **16.42** | **16.77** | **+6.5%** vs Stock Mesa |
+
+### 2. Steam Deck (`14 GiB`, AMD RDNA2 `RADV`, `v0.7.0` -> `v0.8.0`: `10/10` Cells Positive)
+
+Correctness: `1,372 / 1,372` `MUL_MAT_ID` PASS (`08f1c76`).
+
+| Model | Size | `v0.7.0` `pp512` | `v0.8.0` `pp512` | `pp512` Delta | `v0.7.0` `tg64` | `v0.8.0` `tg64` | `tg64` Delta |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`Qwen4-35B-A3B IQ2_XXS-192E`** | 10.26 GiB | 157.53 | **190.82** | **+21.1%** | 21.28 | **23.52** | **+10.5%** |
+| **`MiniCPM5-15B-A2.5B IQ4_XS`** | 8.03 GiB | 287.39 | **291.14** | +1.3% | 33.40 | **35.57** | **+6.5%** |
+| **`Gemma4-E4B-it Q4_K_M`** | 4.62 GiB | 405.58 | **415.67** | +2.5% | 21.82 | **23.46** | **+7.5%** |
+| **`Qwen3.5-4B Q4_K_M`** | 2.54 GiB | 257.58 | **265.34** | +3.0% | 22.84 | **24.32** | **+6.5%** |
+| **`Qwen3.5-9B Q4_K_M`** | 5.28 GiB | 144.06 | **144.90** | +0.6% | 13.75 | **14.47** | **+5.2%** |
+
+### 3. Apple M4 Metal (`Apple9`: 24 GB M4 MacBook Air & Cooled 16 GB M4 Mac Mini)
+
+Correctness: **`9,786 / 9,786`** (`MUL_MAT` `2,843` + `MUL_MAT_ID` `1,274` + `FLASH_ATTN_EXT` `5,669`) PASS on BOTH machines.
+
+| Machine & Workload | `v0.7.0` (`01875f0`) | `v0.8.0` (`08f1c76`) | Delta / Gain |
+| :--- | ---: | ---: | :--- |
+| **M4 Air 24G:** `Qwen4-35B-A3B-GSQ-RCO IQ3_XXS` (`q8_0` KV) `pp512` / `tg64` | 224.00 / 21.73 t/s | **250.50 / 22.36 t/s** | **+11.8%** `pp512` / +2.9% `tg64` |
+| **M4 Air 24G:** `kg2-2547-Q4_K_M` (`f16` KV) `pp512` / `tg64` | 447.72 / 45.15 t/s | **489.17 / 54.12 t/s** | **+9.3%** `pp512` / **+19.9%** `tg64` |
+| **M4 Mac Mini 16G:** `LFM2.5-8B-A1B Q4_K_M` (`q4_0` KV @ `d=2048`) `tg64` | 77.19 t/s | **79.30 t/s** | **+2.7%** (matches `f16` `79.35 t/s` at 1/4 KV RAM) |
+| **M4 Mac Mini 16G:** `Bonsai-27B Q1_0` (`26.9B`) `pp512` / `tg64` | 68.89 / 20.17 t/s | **68.95 / 20.30 t/s** | +0.6% `tg64` (1-bit 27B at 20.3 t/s) |
+| **M4 Mac Mini 16G:** `MUL_MAT` `Q3_K` `4096x1x14336` (PR #108) | 510.25 us (230.2 GF) | **305.33 us (384.6 GF)** | **+67.1%** |
+| **M4 Mac Mini 16G:** `FLASH_ATTN_EXT` `q4_0` `kv=2048 nb=4` (PR #114) | 301.94 us (444.5 GF) | **170.35 us (787.9 GF)** | **+77.3%** |
+| **M4 Mac Mini 16G:** `FLASH_ATTN_EXT` `q4_0` `kv=4096 nb=4` (PR #114) | 484.74 us (553.8 GF) | **317.06 us (846.6 GF)** | **+52.9%** |
+| **M4 Mac Mini 16G:** `FLASH_ATTN_EXT` `q8_0` `kv=4096 nb=4` (PR #114) | 430.47 us (623.6 GF) | **331.49 us (809.8 GF)** | **+29.9%** |
+
+### 4. NVIDIA Jetson Orin Nano Super (`8 GB`, Linux CUDA `sm_87`, 8 SMs)
+
+Correctness: `2,936 / 2,936` `MUL_MAT` PASS (`08f1c76`, including `12/12` `m=45` odd-M tests) + PR #119 `4,148/4,148` executed ops (`65,536/65,536` FP8 & `256/256` NVFP4 bit-exact) + `nvcc 12.6.68` `0` warnings across `sm_75;80;87;89`. *(Note: build with `-DGGML_CUDA_NO_VMM=ON` on 8 GB Jetson UMA to avoid `cuMemCreate` VMM over-reservation on large `MUL_MAT_ID` sweeps.)*
+
+| Kernel (`CUDA0`, `sm_87` ABBA, PR #119) | Headline Speedup | Worst-vs-Best Pair Floor |
+| :--- | ---: | ---: |
+| `F8_E4M3` `N=1` | **+266.6%** | +263.3% |
+| `Q5_1` `N=8` | **+70.2%** | +68.0% |
+| `Q4_0` `N=8` | **+67.2%** | +66.7% |
+| `Q4_1` `N=8` | **+64.5%** | +60.4% |
+| `IQ4_XS` `N=5` | **+45.3%** | +42.5% |
+| `Q5_0` `N=8` | **+41.4%** | +38.0% |
+| `MXFP4` `N=1` | **+29.9%** | +29.9% |
+| `NVFP4` `N=512` | **+19.4%** | +19.2% |
+| `Q4_K` `N=2` / `N=3` | **+14.0% / +12.0%** | +12.6% / +10.1% |
+
+### 5. Intel UHD Gen9 (`Dell XPS 17`, Linux Vulkan `ANV`, `i915` Hangcheck Fix)
+
+Correctness: `1,372 / 1,372` `MUL_MAT_ID` PASS (`08f1c76`, `Vulkan0` Intel UHD CML GT2).
+
+| Model | Size | `v0.7.0` `pp512` / `tg64` | `v0.8.0` `pp512` / `tg64` | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **`LFM2.5-1.2B Q8_0`** | 1.16 GiB | 107.52 / 7.08 t/s | **105.92 / 8.01 t/s** | **`+13.1%` `tg64`** (PR #98) |
+| **`Gemma4-E4B-it Q4_K_M`** | 4.62 GiB | 43.11 / 3.93 t/s | **43.46 / 3.71 t/s** | Completes cleanly in 11.8 s |
+| **`Qwen3.5-4B Q4_K_M`** | 2.80 GiB | 29.41 / 3.56 t/s | **28.34 / 3.54 t/s** | `0:0` GRF spills |
+| **`Bonsai-27B Q1_0`** | 3.53 GiB | *25.29 (i915 20s kill!)* / 2.86 t/s | **5.66 / 2.92 t/s** | **PR #116 fixed silent 20s `ErrorDeviceLost` hang**; full 27.6 TFLOPs at 281-288 GFLOP/s |
+
+---
+
+## Earlier Mid-December 2026 Multi-Driver Matrix (`e3b5c8f` Reference)
 
 | Machine (RAM / Driver) | Real-World Model | Size | KV / Depth | Prompt (`pp512`) | Generation (`tg64`) | Notes |
 | :--- | :--- | ---: | :---: | ---: | ---: | :--- |
@@ -154,7 +229,7 @@ All three models passed their official manufacturer sampling smoke tests (`Qwen3
 | **`LFM3-1.7B`** | `Q4_K_M` | 1.02 GiB | **37.45 +/- 1.18** | **10.79 +/- 0.03** | Best responsive edge pick on Intel iGPU |
 | **`Gemma4-E4B-it`** | `Q4_K_M` | 4.64 GiB | **25.41 +/- 0.06** | **4.09 +/- 0.04** | `0:0` GRF spills |
 | **`Qwen3.5-4B`** | `Q4_K_M` | 2.55 GiB | **25.50 +/- 0.03** | **4.06 +/- 0.02** | `0:0` GRF spills |
-| **`Bonsai-27B`** | `Q1_0` | 3.53 GiB | **25.49 +/- 0.02** | **3.58 +/- 0.00** | 27B 1-bit model running on a laptop iGPU |
+| **`Bonsai-27B`** | `Q1_0` | 3.53 GiB | *25.49 (i915 20s kill; fixed to 5.66 full-exec in v0.8.0)* | **3.58 +/- 0.00** | Pre-PR #116 hit i915 20s hangcheck (`ErrorDeviceLost`); fixed in `v0.8.0` |
 
 ---
 

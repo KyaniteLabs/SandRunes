@@ -1,6 +1,6 @@
 # Maintainer: KyaniteLabs <maintainers@kyanitelabs.org>
 pkgname=sandrune-git
-pkgver=0.7.0.r0.g0000000
+pkgver=0.8.0.r0.g0000000
 pkgrel=1
 pkgdesc='SandRunes: Multi-vendor Vulkan local AI stack for Apple Silicon (Honeykrisp AGX 0x6f), AMD RADV, NVIDIA & Intel ANV'
 arch=('aarch64' 'x86_64')
@@ -45,7 +45,7 @@ pkgver() {
   if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
     git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
   else
-    printf '0.7.0.r%s.g%s\n' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+    printf '0.8.0.r%s.g%s\n' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
   fi
 }
 

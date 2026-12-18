@@ -6,13 +6,13 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="docs/sandrune/INDEX.md">Docs</a> ·
-  <a href="https://github.com/KyaniteLabs/SandRunes/releases/tag/v0.7.0">v0.7.0</a> ·
+  <a href="https://github.com/KyaniteLabs/SandRunes/releases/tag/v0.8.0">v0.8.0</a> ·
   <a href="LICENSE">MIT</a>
 </p>
 
 # SandRunes
 
-**SandRunes is a [llama.cpp](https://github.com/ggml-org/llama.cpp) fork for running local language models on Apple, AMD, NVIDIA and Intel GPUs.** It tunes the Vulkan code that reads model weights and computes each token. Use your existing GGUF files with `llama-cli`, `llama-bench` and `llama-server`.
+**SandRunes is a [llama.cpp](https://github.com/ggml-org/llama.cpp) fork for running local language models on Apple, AMD, NVIDIA and Intel GPUs.** It tunes the Vulkan, Metal and CUDA code that reads model weights and computes each token. Use your existing GGUF files with `llama-cli`, `llama-bench` and `llama-server`.
 
 It started with a 16 GB M1 Pro MacBook Pro running Omarchy Linux. How much faster could it run a model before the hardware became the limit? In [v0.4.0](https://github.com/KyaniteLabs/SandRunes/releases/tag/v0.4.0), we compared one-bit Bonsai 27B with upstream llama.cpp. Generation went from **6.03 to 15.53 tokens/s** on the stock Mesa driver.
 
@@ -58,23 +58,25 @@ Compare **`pp512`** for processing a 512-token prompt and **`tg64`** for generat
 
 ### Running a model
 
-Our [mid-December 2026 benchmarks](BENCHMARKS.md) cover **5 machines / 6 GPU targets**. The Dell has two GPUs. We ran models on its Intel GPU and used earlier kernel measurements for the RTX 2060 below.
+Our [v0.8.0 benchmarks](BENCHMARKS.md) cover **6 machines / 7 GPU targets** (`08f1c76` vs `v0.7.0` `01875f0`, uncontended runs with prod services paused and restored). Both speed columns show tokens per second.
 
-These runs used `e3b5c8f` (after v0.7.0). Both speed columns show tokens per second. Depth counts tokens already in the KV cache.
+| Hardware and driver | Model and weight format | KV / depth | Prompt (pp512) | Generation (tg64) | vs baseline |
+| --- | --- | --- | ---: | ---: | --- |
+| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | Qwen3-4B Q4_K_M | f16 / 0 | **390.37** / **217.26** | **31.00** / **30.59** | **2.42x** `0x6f` / **+34.8%** stock Mesa |
+| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | MiniCPM5-15B-A2.5B IQ4_XS | f16 / 0 | **414.81** / **205.21** | **32.67** / **31.61** | **2.17x** `0x6f` / **+8.8%** `tg64` |
+| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | LFM2.5-24B-A2B Q3_K_XL | f16 / 0 | **347.94** / **180.40** | **32.42** / **32.62** | **2.12x** `0x6f` / **+20.0%** `tg64` |
+| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | Qwen4-35B-A3B IQ2_XXS-192E | f16 / 0 | **231.49** / **128.73** | **20.15** / **19.58** | **2.03x** `0x6f` / **+42.4%** `tg64` |
+| Apple M1 Pro, 16 GB, Asahi Linux (`0x6f` / stock Mesa) | Bonsai-27B Q1_0 | f16 / 0 | **61.99** / 46.16 | **16.77** / **16.42** | **+32.8%** `pp512` / **+6.5%** `tg64` |
+| Steam Deck, 16 GB, AMD RDNA2 (`RADV`) | Qwen4-35B-A3B IQ2_XXS-192E | f16 / 0 | **190.82** | **23.52** | **+21.1%** `pp512` / **+10.5%** `tg64` vs v0.7.0 |
+| Steam Deck, AMD RDNA2 (`RADV`) | MiniCPM5-15B-A2.5B IQ4_XS | f16 / 0 | **291.14** | **35.57** | **+6.5%** `tg64` vs v0.7.0 |
+| Steam Deck, AMD RDNA2 (`RADV`) | Gemma4-E4B-it Q4_K_M | f16 / 0 | **415.67** | **23.46** | **+7.5%** `tg64` vs v0.7.0 |
+| Apple M4 MacBook Air, 24 GB, Metal | Qwen4-35B-A3B-GSQ-RCO IQ3_XXS | q8_0 / 0 | **250.50** | **22.36** | **+11.8%** `pp512` vs v0.7.0 |
+| Apple M4 Mac Mini, 16 GB, Metal | LFM2.5-8B-A1B Q4_K_M | q4_0 / 2048 | **966.39** (d=0) | **79.30** (d=2048) | Matches `f16` KV at 1/4 KV memory |
+| Apple M4 Mac Mini, 16 GB, Metal | Bonsai-27B Q1_0 | f16 / 0 | **68.95** | **20.30** | Cooled Apple9 1-bit (`Q3_K` n=1 **+67.1%**) |
+| Dell XPS 17, Intel UHD Gen9 (`ANV`) | LFM2.5-1.2B Q8_0 | f16 / 0 | **105.92** | **8.01** | **+13.1%** `tg64` vs v0.7.0 |
+| Dell XPS 17, Intel UHD Gen9 (`ANV`) | Bonsai-27B Q1_0 | f16 / 0 | **5.66** | **2.92** | Completes 27.6 TFLOPs cleanly (`i915` fix, 288 GFLOP/s)* |
 
-| Hardware and driver | Model and weight format | KV / depth | Prompt (pp512) | Generation (tg64) |
-| --- | --- | --- | ---: | ---: |
-| M4 MacBook Air, 24 GB, MoltenVK | Qwen4-35B-A3B-GSQ-RCO IQ3_XXS | iq4_nl / 4096 | 98.50 | 13.56 |
-| Steam Deck, 16 GB, RADV | Qwen4-35B-A3B IQ2_XXS-192E | f16 / 0 | 157.68 | 21.31 |
-| Steam Deck, RADV | MiniCPM5-15B-A2.5B IQ4_XS | f16 / 0 | 286.27 | 33.77 |
-| Steam Deck, RADV | Qwen3.5-9B Q4_K_M | f16 / 0 | 143.31 | 13.74 |
-| M1 Pro, 16 GB, Asahi Linux with `0x6f` | Qwopus3.5-4B-Coder-MTP Q4_K_M | f16 / 0 | 334.52 | 26.97 |
-| M1 Pro, Asahi Linux with `0x6f` | LFM3-1.7B Q4_K_M | f16 / 0 | 957.39 | 58.61 |
-| M1 Mac mini, 8 GB, Metal / MoltenVK / KosmicKrisp | Qwen3.5-4B Q4_K_M | f16 / 0 | 212.72 / 142.97 / 118.24 | 19.19 / 12.65 / 15.96 |
-| Dell XPS 17, Intel UHD Gen9, ANV | LFM3-1.7B Q4_K_M | f16 / 0 | 37.45 | 10.79 |
-| Dell XPS 17, Intel UHD Gen9, ANV | Bonsai-27B Q1_0 | f16 / 0 | 25.49 | 3.58 |
-
-The Deck fit all 10.27 GiB of the 192-expert Qwen4 weights on the GPU. See [BENCHMARKS.md](BENCHMARKS.md) for the full matrix, long-context tests and official sampling settings.
+*Intel UHD honesty note: our earlier `v0.7.0` table listed `25.49 t/s` for `Bonsai-27B Q1_0` on Intel UHD Gen9; `SANDRUNE_PROF=1` bisect proved that pre-PR #116 runs silently died at Intel `i915`'s 20-second kernel hangcheck (`ErrorDeviceLost`, `512 / 20.3s`). SandRunes `v0.8.0` drains pending work so all 27.6 TFLOPs finish cleanly without GPU resets. See [BENCHMARKS.md](BENCHMARKS.md) for the full matrix, Jetson Orin Nano `sm_87` CUDA gains (`+266.6%` FP8, `+70.2%` Q5_1, `+67.2%` Q4_0), and official sampling settings.*
 
 ### Finding the hardware limit
 
@@ -93,7 +95,7 @@ During generation, a GPU often spends much of its time reading weights. We measu
 
 ## Running locally
 
-The [CLI setup guide](docs/sandrune/HARDWARE.md#additional-setup) shows how to install the `sandrune` command. These options include features added to main after v0.7.0.
+The [CLI setup guide](docs/sandrune/HARDWARE.md#additional-setup) shows how to install the `sandrune` command. These options ship in v0.8.0.
 
 - [`sandrune recommend`](tools/sandrune/sandrune) estimates which models fit your hardware.
 - [`sandrune serve --sampling auto`](BENCHMARKS.md#official-manufacturer-sampling-parameters-mid-december-2026) picks the manufacturer's sampling settings for recognized models.

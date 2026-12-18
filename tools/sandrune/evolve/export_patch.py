@@ -888,61 +888,39 @@ def _patch_ggml_vulkan_cpp(
             f"    }}"
         )
     if sg_overrides:
-        wg_anchor = (
+        wg_prefix = (
             "            if ((intel_gen9_q6_sb8_n1 ? (m <= 8192) : (m < 4096)) && k >= 1024) {\n"
             "                dmmv_wg = DMMV_WG_SIZE_LARGE;\n"
             "            }\n"
             "        } else {\n"
-            "            if (m <= 8192 && k >= 1024) {\n"
+            "            // Intel Gen9 non-DP4A (24 EUs): DMMV_WG_SIZE_SUBGROUP already saturates all EUs above m=512\n"
+            "            // for quantized n=1 decode and avoids shared-memory reduction barriers (+14.2% LFM2.5-1.2B Q8_0,\n"
+            "            // +11.0% LFM3-1.7B Q4_K_M, +6.4% Qwen3.5-4B Q8_0, +1.5% Qwen3.5-4B Q4_K_M on Intel UHD CML GT2);\n"
+            "            // keep non-quantized F16/F32/BF16 on LARGE (preserves intel_gen9_f16_n1 vec8-hybrid).\n"
+            "            const uint32_t max_m = (!ggml_vk_agx_tuning_disabled() && num_cols == 1u &&\n"
+            "                                    ggml_is_quantized(a_type) &&\n"
+            "                                    ggml_vk_is_intel_gen9_non_dp4a(ctx->device)) ? 512u : 8192u;\n"
+            "            if (m <= max_m && k >= 1024) {\n"
             "                dmmv_wg = DMMV_WG_SIZE_LARGE;\n"
             "            }\n"
             "        }\n"
             "    }\n"
             "\n"
+        )
+        wg_suffix = (
             "    if (b_type == GGML_TYPE_Q8_1) {\n"
             "        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {\n"
             "            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;\n"
             "        }"
         )
-        wg_replacement = (
-            "            if ((intel_gen9_q6_sb8_n1 ? (m <= 8192) : (m < 4096)) && k >= 1024) {\n"
-            "                dmmv_wg = DMMV_WG_SIZE_LARGE;\n"
-            "            }\n"
-            "        } else {\n"
-            "            if (m <= 8192 && k >= 1024) {\n"
-            "                dmmv_wg = DMMV_WG_SIZE_LARGE;\n"
-            "            }\n"
-            "        }\n"
-            "    }\n"
-            "\n"
-            + "\n".join(sg_overrides)
-            + "\n\n    if (b_type == GGML_TYPE_Q8_1) {\n"
-            "        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {\n"
-            "            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;\n"
-            "        }"
-        )
+        wg_anchor = wg_prefix + wg_suffix
+        wg_replacement = wg_prefix + "\n".join(sg_overrides) + "\n\n" + wg_suffix
         existing_sg_re = re.compile(
-            re.escape(
-                "            if ((intel_gen9_q6_sb8_n1 ? (m <= 8192) : (m < 4096)) && k >= 1024) {\n"
-                "                dmmv_wg = DMMV_WG_SIZE_LARGE;\n"
-                "            }\n"
-                "        } else {\n"
-                "            if (m <= 8192 && k >= 1024) {\n"
-                "                dmmv_wg = DMMV_WG_SIZE_LARGE;\n"
-                "            }\n"
-                "        }\n"
-                "    }\n"
-                "\n"
-            )
+            re.escape(wg_prefix)
             + r"(?:    if \(b_type == GGML_TYPE_Q8_1 && !ggml_vk_agx_tuning_disabled\(\) &&\n"
             r"        ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
             r"        ctx->device->architecture == vk_device_architecture::NVIDIA_TURING &&.*?\n    \}\n)+"
-            + re.escape(
-                "\n    if (b_type == GGML_TYPE_Q8_1) {\n"
-                "        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {\n"
-                "            dmmv_wg = DMMV_WG_SIZE_SUBGROUP;\n"
-                "        }"
-            ),
+            + re.escape("\n" + wg_suffix),
             re.DOTALL,
         )
         if existing_sg_re.search(src):

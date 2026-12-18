@@ -1255,7 +1255,7 @@ def verify_ggml_vulkan_predicates(vk_cpp: str) -> None:
     gdn_loop_body, _ = extract_delimited(clean, m_gdn_loop.end() - 1, "{", "}")
 
     gdn_assigns = list(re.finditer(r"\bbase_prefill_sg\s*=(?!=)", gdn_loop_body))
-    require(len(gdn_assigns) == 4, f"Expected exactly 4 assignments to base_prefill_sg (1u, 16u, 8u, Apple M4 4u/8u), got {len(gdn_assigns)}")
+    require(len(gdn_assigns) == 5, f"Expected exactly 5 assignments to base_prefill_sg (1u, 16u, 8u, Apple M4 4u/8u, AMD RDNA2 8u), got {len(gdn_assigns)}")
 
     m_base_init = re.search(r"\buint32_t\s+base_prefill_sg\s*=\s*1u\s*;", gdn_loop_body)
     require(m_base_init is not None, "Missing `uint32_t base_prefill_sg = 1u;` init")
@@ -1267,7 +1267,7 @@ def verify_ggml_vulkan_predicates(vk_cpp: str) -> None:
     require(not clean_has_else_after(gdn_loop_body, outer_end), "Unexpected else on outer GDN guard")
     outer_cond_ast = parse_cpp_expr(outer_cond_str)
 
-    # Parse Intel `if`, NVIDIA `else if`, and Apple M4 `else if` inside `outer_body`
+    # Parse Intel `if`, NVIDIA `else if`, Apple M4 `else if`, and AMD RDNA2 `else if` inside `outer_body`
     p0 = skip_ws(outer_body, 0)
     m_intel_if = re.match(r"if\s*\(", outer_body[p0:])
     require(m_intel_if is not None, "Missing Intel `if (...)` inside GDN prefill_sg guard")
@@ -1283,8 +1283,19 @@ def verify_ggml_vulkan_predicates(vk_cpp: str) -> None:
     require(m_m4_elif is not None, "Missing Apple M4 `else if (...)` inside GDN prefill_sg guard")
     m4_cond_str, m4_cond_end = extract_delimited(outer_body, p2 + m_m4_elif.end() - 1, "(", ")")
     m4_body, m4_end = extract_delimited(outer_body, skip_ws(outer_body, m4_cond_end), "{", "}")
-    require(not clean_has_else_after(outer_body, m4_end), "Unexpected trailing else inside GDN prefill_sg guard")
-    require("base_prefill_sg = 16u;" in intel_body and "base_prefill_sg = 8u;" in nv_body and "base_prefill_sg = (lanes_per_column == 4u) ? 4u : 8u;" in m4_body, "Unexpected GDN base_prefill_sg targets")
+    p3 = skip_ws(outer_body, m4_end)
+    m_rdna2_elif = re.match(r"else\s+if\s*\(", outer_body[p3:])
+    require(m_rdna2_elif is not None, "Missing AMD RDNA2 `else if (...)` inside GDN prefill_sg guard")
+    rdna2_cond_str, rdna2_cond_end = extract_delimited(outer_body, p3 + m_rdna2_elif.end() - 1, "(", ")")
+    rdna2_body, rdna2_end = extract_delimited(outer_body, skip_ws(outer_body, rdna2_cond_end), "{", "}")
+    require(not clean_has_else_after(outer_body, rdna2_end), "Unexpected trailing else inside GDN prefill_sg guard")
+    require(
+        "base_prefill_sg = 16u;" in intel_body
+        and "base_prefill_sg = 8u;" in nv_body
+        and "base_prefill_sg = (lanes_per_column == 4u) ? 4u : 8u;" in m4_body
+        and "base_prefill_sg = 8u;" in rdna2_body,
+        "Unexpected GDN base_prefill_sg targets",
+    )
 
     # Downstream shared-memory & workgroup invocation clamps
     require(
@@ -1303,15 +1314,20 @@ def verify_ggml_vulkan_predicates(vk_cpp: str) -> None:
     is_mvk_sym = z3.Bool("is_mvk_sym")
     is_m4_sym = z3.Bool("is_m4_sym")
     agx_dis_sym = z3.Bool("agx_dis_sym")
+    dev_arch_sym = z3.BitVec("dev_arch_sym", 32)
+    ARCH_RDNA2, ARCH_OTHER = 1, 2
 
     gdn_env: dict[str, object] = {
         "S_V": S_V_sym,
         "use_subgroup_ops": use_sg_ops,
         "device->subgroup_require_full_support": sg_req_full,
         "device->vendor_id": vendor_id,
+        "device->architecture": dev_arch_sym,
         "device": z3.BitVecVal(0, 32),
         "VK_VENDOR_ID_INTEL": z3.BitVecVal(VID_INTEL, 32),
         "VK_VENDOR_ID_NVIDIA": z3.BitVecVal(VID_NVIDIA, 32),
+        "VK_VENDOR_ID_AMD": z3.BitVecVal(VID_AMD, 32),
+        "vk_device_architecture::AMD_RDNA2": z3.BitVecVal(ARCH_RDNA2, 32),
         "device->subgroup_size_control": sg_sz_ctrl,
         "gdn_subgroup_size": gdn_sg_sz,
         "device->subgroup_size": dev_sg_sz,
@@ -1325,8 +1341,10 @@ def verify_ggml_vulkan_predicates(vk_cpp: str) -> None:
     s_gdn = z3.Solver()
     s_gdn.add(z3.Or(S_V_sym == 16, S_V_sym == 32, S_V_sym == 64, S_V_sym == 128))
     s_gdn.add(z3.ULE(vendor_id, VID_OTHER))
+    s_gdn.add(z3.Or(dev_arch_sym == ARCH_RDNA2, dev_arch_sym == ARCH_OTHER))
     s_gdn.add(z3.Implies(is_mvk_sym, vendor_id == VID_APPLE))
     s_gdn.add(z3.Implies(is_m4_sym, vendor_id == VID_APPLE))
+    s_gdn.add(z3.Implies(dev_arch_sym == ARCH_RDNA2, vendor_id == VID_AMD))
     s_gdn.add(z3.Or(gdn_sg_sz == 8, gdn_sg_sz == 16, gdn_sg_sz == 32, gdn_sg_sz == 64))
     s_gdn.add(z3.Or(dev_sg_sz == 8, dev_sg_sz == 16, dev_sg_sz == 32, dev_sg_sz == 64))
     s_gdn.add(z3.Or(lpc_sym == 1, lpc_sym == 4, lpc_sym == 8, lpc_sym == 16, lpc_sym == 32))
@@ -1335,27 +1353,48 @@ def verify_ggml_vulkan_predicates(vk_cpp: str) -> None:
     p_intel = _as_bool(lower_cpp_ast_to_z3(parse_cpp_expr(intel_cond_str), gdn_env, gdn_funcs))
     p_nv = _as_bool(lower_cpp_ast_to_z3(parse_cpp_expr(nv_cond_str), gdn_env, gdn_funcs))
     p_m4 = _as_bool(lower_cpp_ast_to_z3(parse_cpp_expr(m4_cond_str), gdn_env, gdn_funcs))
+    p_rdna2 = _as_bool(lower_cpp_ast_to_z3(parse_cpp_expr(rdna2_cond_str), gdn_env, gdn_funcs))
 
     exp_outer = z3.And(S_V_sym == 128, use_sg_ops, sg_req_full)
     exp_intel = z3.And(vendor_id == VID_INTEL, sg_sz_ctrl, gdn_sg_sz == 16, lpc_sym == 16)
     exp_nv = z3.And(vendor_id == VID_NVIDIA, z3.Or(sg_sz_ctrl, gdn_sg_sz == dev_sg_sz), gdn_sg_sz == 32, lpc_sym == 8)
     exp_m4 = z3.And(is_mvk_sym, is_m4_sym, z3.Not(agx_dis_sym), gdn_sg_sz == 32, z3.Or(lpc_sym == 4, lpc_sym == 8, lpc_sym == 32))
+    exp_rdna2 = z3.And(vendor_id == VID_AMD, dev_arch_sym == ARCH_RDNA2, z3.Not(agx_dis_sym), z3.Or(gdn_sg_sz == 32, gdn_sg_sz == 64))
 
     s_gdn.push()
-    s_gdn.add(z3.Or(p_outer != exp_outer, p_intel != exp_intel, p_nv != exp_nv, p_m4 != exp_m4))
+    s_gdn.add(z3.Or(p_outer != exp_outer, p_intel != exp_intel, p_nv != exp_nv, p_m4 != exp_m4, p_rdna2 != exp_rdna2))
     require(s_gdn.check() == z3.unsat, "Parsed GDN base_prefill_sg conditions differ from specification")
     s_gdn.pop()
 
     m4_sg = z3.If(lpc_sym == 4, z3.BitVecVal(4, 32), z3.BitVecVal(8, 32))
-    eff_sg = z3.If(p_outer, z3.If(p_intel, z3.BitVecVal(16, 32), z3.If(p_nv, z3.BitVecVal(8, 32), z3.If(p_m4, m4_sg, z3.BitVecVal(1, 32)))), z3.BitVecVal(1, 32))
+    eff_sg = z3.If(
+        p_outer,
+        z3.If(
+            p_intel,
+            z3.BitVecVal(16, 32),
+            z3.If(
+                p_nv,
+                z3.BitVecVal(8, 32),
+                z3.If(p_m4, m4_sg, z3.If(p_rdna2, z3.BitVecVal(8, 32), z3.BitVecVal(1, 32))),
+            ),
+        ),
+        z3.BitVecVal(1, 32),
+    )
     s_gdn.push()
     s_gdn.add(z3.UGT(eff_sg, 1), z3.Not(z3.And(sg_req_full, use_sg_ops, S_V_sym == 128)))
     require(s_gdn.check() == z3.unsat, "GDN SLM multi-SG enabled without full subgroup/S_V=128 guard")
     s_gdn.pop()
 
     s_gdn.push()
-    s_gdn.add(z3.Or(vendor_id == VID_AMD, vendor_id == VID_OTHER, z3.And(vendor_id == VID_APPLE, z3.Or(z3.Not(is_mvk_sym), z3.Not(is_m4_sym), agx_dis_sym))), eff_sg != 1)
-    require(s_gdn.check() == z3.unsat, "GDN SLM multi-SG leaked to non-Intel/non-NVIDIA/non-MoltenVK-M4 vendor")
+    s_gdn.add(
+        z3.Or(
+            vendor_id == VID_OTHER,
+            z3.And(vendor_id == VID_AMD, z3.Or(dev_arch_sym != ARCH_RDNA2, agx_dis_sym)),
+            z3.And(vendor_id == VID_APPLE, z3.Or(z3.Not(is_mvk_sym), z3.Not(is_m4_sym), agx_dis_sym)),
+        ),
+        eff_sg != 1,
+    )
+    require(s_gdn.check() == z3.unsat, "GDN SLM multi-SG leaked to non-Intel/non-NVIDIA/non-MoltenVK-M4/non-RDNA2 vendor")
     s_gdn.pop()
 
 
