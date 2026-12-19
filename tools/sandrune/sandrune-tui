@@ -605,7 +605,7 @@ class CodeModeState:
             if self.listening:
                 self.stop_speech()
             elif self.draft.strip() and not self.chat.busy:
-                self.chat = _send_prompt(self.draft, session_id=self.chat.session_id)
+                self.chat = _send_prompt(self.draft)
         elif ch in (curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_HOME, curses.KEY_END,
                     8, 127, curses.KEY_BACKSPACE, curses.KEY_DC) or 32 <= ch < 127:
             self.stop_speech()
@@ -640,8 +640,8 @@ def _load_dictation():
     raise RuntimeError("Local speech module unavailable")
 
 
-def _send_prompt(draft, session_id=None):
-    chat = ChatStream(busy=True, auto_code=True, session_id=session_id or "tui-chat")
+def _send_prompt(draft):
+    chat = ChatStream(busy=True, auto_code=True, session_id="tui-chat")
     threading.Thread(target=chat.request, args=(draft,), daemon=True).start()
     return chat
 
