@@ -1099,6 +1099,7 @@ void process_shaders() {
         string_to_spv("mul_mat_vec_iq3_xxs_sb8_f16_f32_subgroup", "mul_mat_vec_iq3_xxs.comp", merge_maps(base_dict, merge_maps(iq3_xxs_sb8_f16_b, {{"USE_SUBGROUP_ADD", "1"}})));
         string_to_spv("mul_mat_vec_iq3_xxs_sb8_f32_f32_subgroup_no_shmem", "mul_mat_vec_iq3_xxs.comp", merge_maps(base_dict, merge_maps(iq3_xxs_sb8_f32_b, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}})));
         string_to_spv("mul_mat_vec_iq3_xxs_sb8_f16_f32_subgroup_no_shmem", "mul_mat_vec_iq3_xxs.comp", merge_maps(base_dict, merge_maps(iq3_xxs_sb8_f16_b, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}})));
+        string_to_spv("mul_mat_vec_iq3_xxs_sb8_f16_f32_sm2_subgroup_no_shmem", "mul_mat_vec_iq3_xxs.comp", merge_maps(base_dict, merge_maps(iq3_xxs_sb8_f16_b, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"IQ3_SMASK2", "1"}})));
         string_to_spv("mul_mat_vec_id_iq3_xxs_sb8_f32_f32", "mul_mat_vec_iq3_xxs.comp", merge_maps(base_dict, merge_maps(iq3_xxs_sb8_f32_b, {{"MUL_MAT_ID", "1"}})));
         string_to_spv("mul_mat_vec_id_iq3_xxs_sb8_f32_f32_subgroup", "mul_mat_vec_iq3_xxs.comp", merge_maps(base_dict, merge_maps(iq3_xxs_sb8_f32_b, {{"MUL_MAT_ID", "1"}, {"USE_SUBGROUP_ADD", "1"}})));
         string_to_spv("mul_mat_vec_id_iq3_xxs_sb8_f32_f32_subgroup_no_shmem", "mul_mat_vec_iq3_xxs.comp", merge_maps(base_dict, merge_maps(iq3_xxs_sb8_f32_b, {{"MUL_MAT_ID", "1"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}})));

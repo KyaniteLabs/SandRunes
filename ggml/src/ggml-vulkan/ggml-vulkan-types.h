@@ -1197,6 +1197,8 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_dequant_mul_mat_vec_iq3_xxs_sb8_f32_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_iq3_xxs_sb8_f16_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq3_xxs_sb8_f16_f32_sm2_hi[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq3_xxs_sb8_f16_f32_sm2_longk[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_iq3_xxs_sb8_id_f32[DMMV_WG_SIZE_COUNT];
 
     vk_pipeline pipeline_dequant_mul_mat_vec_iq3_s_sb8_f32_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];

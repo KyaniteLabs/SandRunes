@@ -15,8 +15,12 @@ layout (binding = 0) readonly buffer ASb8Iq3XxsU32 { uint32_t  data_a_iq3xxs_sb8
 layout (binding = 0) readonly buffer ASb8Iq3XxsF16 { float16_t data_a_iq3xxs_sb8_f16[]; };
 #endif
 
-shared uvec2 sh_g3[256];     // 2 KB pre-decoded packed (g_e, g_o) scaled by 0.25
+shared uvec2 sh_g3[256];     // 2 KB pre-decoded packed (g_01, g_23) scaled by 0.25
+#ifdef IQ3_SMASK2
+shared uvec2 sh_smask2[256]; // 2 KB pre-decoded 7-bit + parity sign masks (2x uvec2 per s7)
+#else
 shared uvec4 sh_smask[128];  // 2 KB pre-decoded 7-bit + parity sign masks
+#endif
 
 void init_agx_iq3xxs_luts() {
     const uint lid = gl_LocalInvocationID.x;
@@ -25,19 +29,31 @@ void init_agx_iq3xxs_luts() {
     for (uint i = lid; i < 256u; i += wg) {
         const uint g = iq_grid[IQ3XXS_GRID_OFFSET / 4 + i];
         // 0x5C00 = 256.0 in fp16 (LSB = 0.25), so (0x5C00|b) - 256.0 == 0.25 * b exactly (4x fp16 headroom).
-        const f16vec2 g_e = unpackFloat2x16((g & 0x00FF00FFu) | 0x5C005C00u) + c256;
-        const f16vec2 g_o = unpackFloat2x16(((g >> 8u) & 0x00FF00FFu) | 0x5C005C00u) + c256;
-        sh_g3[i] = uvec2(packFloat2x16(g_e), packFloat2x16(g_o));
+        // Pack contiguous (g0, g1) and (g2, g3) so data_b_v4 uses native .xy/.zw halves without .xz/.yw swizzles.
+        const f16vec2 g_01 = unpackFloat2x16(((g & 0x000000FFu) | ((g & 0x0000FF00u) << 8u)) | 0x5C005C00u) + c256;
+        const f16vec2 g_23 = unpackFloat2x16((((g >> 16u) & 0x000000FFu) | ((g >> 8u) & 0x00FF0000u)) | 0x5C005C00u) + c256;
+        sh_g3[i] = uvec2(packFloat2x16(g_01), packFloat2x16(g_23));
     }
     for (uint s7 = lid; s7 < 128u; s7 += wg) {
         const uint sign = s7 | ((bitCount(s7) & 1u) << 7u);
         const uint s4 = sign >> 4u;
-        sh_smask[s7] = uvec4(
-            ((sign & 1u) << 15u) | ((sign & 4u) << 29u),
-            ((sign & 2u) << 14u) | ((sign & 8u) << 28u),
-            ((s4 & 1u) << 15u) | ((s4 & 4u) << 29u),
-            ((s4 & 2u) << 14u) | ((s4 & 8u) << 28u)
+#ifdef IQ3_SMASK2
+        sh_smask2[s7 << 1u] = uvec2(
+            ((sign & 1u) << 15u) | ((sign & 2u) << 30u),
+            ((sign & 4u) << 13u) | ((sign & 8u) << 28u)
         );
+        sh_smask2[(s7 << 1u) | 1u] = uvec2(
+            ((s4 & 1u) << 15u) | ((s4 & 2u) << 30u),
+            ((s4 & 4u) << 13u) | ((s4 & 8u) << 28u)
+        );
+#else
+        sh_smask[s7] = uvec4(
+            ((sign & 1u) << 15u) | ((sign & 2u) << 30u),
+            ((sign & 4u) << 13u) | ((sign & 8u) << 28u),
+            ((s4 & 1u) << 15u) | ((s4 & 2u) << 30u),
+            ((s4 & 4u) << 13u) | ((s4 & 8u) << 28u)
+        );
+#endif
     }
     barrier();
 }
@@ -63,21 +79,31 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
             const uint qw = (qs_w >> (16u * l)) & 0xFFFFu;
             const uvec2 g0 = sh_g3[qw & 0xFFu];
             const uvec2 g1 = sh_g3[qw >> 8u];
+#ifdef IQ3_SMASK2
+            const uint sm_i = bitfieldExtract(s14, int(7u * l), 7) << 1u;
+            const uvec2 sm0 = sh_smask2[sm_i];
+            const uvec2 sm1 = sh_smask2[sm_i | 1u];
+            const f16vec2 w0_e = unpackFloat2x16(g0.x ^ sm0.x);
+            const f16vec2 w0_o = unpackFloat2x16(g0.y ^ sm0.y);
+            const f16vec2 w1_e = unpackFloat2x16(g1.x ^ sm1.x);
+            const f16vec2 w1_o = unpackFloat2x16(g1.y ^ sm1.y);
+#else
             const uvec4 sm = sh_smask[bitfieldExtract(s14, int(7u * l), 7)];
             const f16vec2 w0_e = unpackFloat2x16(g0.x ^ sm.x);
             const f16vec2 w0_o = unpackFloat2x16(g0.y ^ sm.y);
             const f16vec2 w1_e = unpackFloat2x16(g1.x ^ sm.z);
             const f16vec2 w1_o = unpackFloat2x16(g1.y ^ sm.w);
+#endif
 
             [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
                 if (j < batch_n_cols) {
                     const uint base_b = ((batch_b_off[j] + y_idx) >> 2u) + 2u * l;
                     const vec4 b0 = vec4(data_b_v4[base_b + 0u]);
                     const vec4 b4 = vec4(data_b_v4[base_b + 1u]);
-                    const f16vec2 acc = fma(f16vec2(b0.xz), w0_e,
-                                        fma(f16vec2(b0.yw), w0_o,
-                                        fma(f16vec2(b4.xz), w1_e,
-                                            f16vec2(b4.yw) * w1_o)));
+                    const f16vec2 acc = fma(f16vec2(b0.xy), w0_e,
+                                        fma(f16vec2(b0.zw), w0_o,
+                                        fma(f16vec2(b4.xy), w1_e,
+                                            f16vec2(b4.zw) * w1_o)));
                     temp[j][n] = fma(db, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
                 }
             }
@@ -93,10 +119,10 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
             const uint base_b = ((b_offset + y_idx) >> 2u) + 2u * l;
             const B_TYPEV4 b0 = data_b_v4[base_b + 0u];
             const B_TYPEV4 b4 = data_b_v4[base_b + 1u];
-            b0_eu[l] = packFloat2x16(f16vec2(b0.xz));
-            b0_ou[l] = packFloat2x16(f16vec2(b0.yw));
-            b4_eu[l] = packFloat2x16(f16vec2(b4.xz));
-            b4_ou[l] = packFloat2x16(f16vec2(b4.yw));
+            b0_eu[l] = packFloat2x16(f16vec2(b0.xy));
+            b0_ou[l] = packFloat2x16(f16vec2(b0.zw));
+            b4_eu[l] = packFloat2x16(f16vec2(b4.xy));
+            b4_ou[l] = packFloat2x16(f16vec2(b4.zw));
         }
 
         uint ibi = a_offset + first_row * num_blocks_per_row + i;
@@ -127,6 +153,22 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 #endif
                 const uvec2 g0 = sh_g3[qw & 0xFFu];
                 const uvec2 g1 = sh_g3[qw >> 8u];
+#ifdef IQ3_SMASK2
+                const uint sm_i = bitfieldExtract(signscale, int(7u * l), 7) << 1u;
+                const uvec2 sm0 = sh_smask2[sm_i];
+                const uvec2 sm1 = sh_smask2[sm_i | 1u];
+                if (l == 0u) {
+                    acc = fma(unpackFloat2x16(b0_eu[0] ^ sm0.x), unpackFloat2x16(g0.x),
+                          fma(unpackFloat2x16(b0_ou[0] ^ sm0.y), unpackFloat2x16(g0.y),
+                          fma(unpackFloat2x16(b4_eu[0] ^ sm1.x), unpackFloat2x16(g1.x),
+                              unpackFloat2x16(b4_ou[0] ^ sm1.y) * unpackFloat2x16(g1.y))));
+                } else {
+                    acc = fma(unpackFloat2x16(b0_eu[l] ^ sm0.x), unpackFloat2x16(g0.x),
+                          fma(unpackFloat2x16(b0_ou[l] ^ sm0.y), unpackFloat2x16(g0.y),
+                          fma(unpackFloat2x16(b4_eu[l] ^ sm1.x), unpackFloat2x16(g1.x),
+                          fma(unpackFloat2x16(b4_ou[l] ^ sm1.y), unpackFloat2x16(g1.y), acc))));
+                }
+#else
                 const uvec4 sm = sh_smask[bitfieldExtract(signscale, int(7u * l), 7)];
                 if (l == 0u) {
                     acc = fma(unpackFloat2x16(b0_eu[0] ^ sm.x), unpackFloat2x16(g0.x),
@@ -139,6 +181,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
                           fma(unpackFloat2x16(b4_eu[l] ^ sm.z), unpackFloat2x16(g1.x),
                           fma(unpackFloat2x16(b4_ou[l] ^ sm.w), unpackFloat2x16(g1.y), acc))));
                 }
+#endif
             }
             temp[0][n] = fma(db, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[0][n]);
             ibi += num_blocks_per_row;
@@ -152,7 +195,11 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
     const uint y_idx = i * QUANT_K + 16u * itid;
 
     FLOAT_TYPE dbs[NUM_ROWS];
+#ifdef IQ3_SMASK2
+    uint s14p[(NUM_ROWS + 1u) / 2u];
+#else
     uint s14s[NUM_ROWS];
+#endif
     uint qs_w[NUM_ROWS];
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
@@ -173,38 +220,117 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
             data_a_packed16[ibi].qs[4u * ib32 + 2u * half_id + 1u]));
 #endif
         dbs[n] = FLOAT_TYPE(d * fma(float(signscale >> 28u), 2.0, 1.0));
+#ifdef IQ3_SMASK2
+        const uint s14_v = bitfieldExtract(signscale, int(14u * half_id), 14);
+        if ((n & 1u) == 0u) {
+            s14p[n >> 1u] = s14_v;
+        } else {
+            s14p[n >> 1u] |= (s14_v << 16u);
+        }
+#else
         s14s[n] = bitfieldExtract(signscale, int(14u * half_id), 14);
+#endif
         ibi += num_blocks_per_row;
     }
 
+    if (NUM_ROWS >= 3u && (NUM_COLS == 3u || NUM_COLS == 4u)) {
+        // Sub-phase 4-weight B-outer path for NR>=3 at N=3..4: holds only 8 f16vec2 B regs and 0 w[] arrays,
+        // halving B loads per row and LUT init/barrier overhead vs NR=2 while staying under the 96-GPR cliff.
+#ifdef IQ3_SMASK2
+        const uint b_y = b_offset + y_idx;
+#endif
+        [[dont_unroll]] for (uint p_idx = 0u; p_idx < 4u; ++p_idx) {
+            f16vec2 b_01[NUM_COLS], b_23[NUM_COLS];
+            [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+#ifdef IQ3_SMASK2
+                const uint base_b = ((j * p.batch_stride_b + b_y) >> 2u) + p_idx;
+#else
+                const uint base_b = ((j * p.batch_stride_b + b_offset + y_idx) >> 2u) + p_idx;
+#endif
+                const B_TYPEV4 bv = data_b_v4[base_b];
+                b_01[j] = f16vec2(bv.xy);
+                b_23[j] = f16vec2(bv.zw);
+            }
+            const uint l = p_idx >> 1u;
+            const uint hi_bit = p_idx & 1u;
+            const uint qs_shift = 8u * p_idx;
+#ifndef IQ3_SMASK2
+            const int s7_shift = int(7u * l);
+#endif
+            [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
+                const uvec2 g = sh_g3[(qs_w[n] >> qs_shift) & 0xFFu];
+#ifdef IQ3_SMASK2
+                const uint s14 = (s14p[n >> 1u] >> ((n & 1u) * 16u)) & 0x3FFFu;
+                const uint s7 = ((l != 0u) ? (s14 >> 7u) : s14) & 0x7Fu;
+                const uvec2 sm2 = sh_smask2[(s7 << 1u) | hi_bit];
+#else
+                const uvec4 sm = sh_smask[bitfieldExtract(s14s[n], s7_shift, 7)];
+                const uvec2 sm2 = (hi_bit != 0u) ? sm.zw : sm.xy;
+#endif
+                const f16vec2 w_01 = unpackFloat2x16(g.x ^ sm2.x);
+                const f16vec2 w_23 = unpackFloat2x16(g.y ^ sm2.y);
+                const FLOAT_TYPE db = dbs[n];
+                [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+                    const f16vec2 acc = fma(b_01[j], w_01, b_23[j] * w_23);
+#ifdef IQ3_SMASK2
+                    // 0.25x grid over 4 weights: safe to |b| <= 4,366.9 in fp16 (vs N=1's 287.3); cuts f16->f32 cvts 2x.
+                    temp[j][n] = fma(db, FLOAT_TYPE(acc.x + acc.y), temp[j][n]);
+#else
+                    temp[j][n] = fma(db, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
+#endif
+                }
+            }
+        }
+        return;
+    }
+
     [[dont_unroll]] for (uint l = 0u; l < 2u; ++l) {
-        f16vec2 w0_e[NUM_ROWS], w0_o[NUM_ROWS], w1_e[NUM_ROWS], w1_o[NUM_ROWS];
+        f16vec2 w0_01[NUM_ROWS], w0_23[NUM_ROWS], w1_01[NUM_ROWS], w1_23[NUM_ROWS];
         [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
             const uint qw = (qs_w[n] >> (16u * l)) & 0xFFFFu;
+#ifdef IQ3_SMASK2
+            const uint s14 = (s14p[n >> 1u] >> ((n & 1u) * 16u)) & 0x3FFFu;
+            const uint s7 = ((l != 0u) ? (s14 >> 7u) : s14) & 0x7Fu;
+            const uvec2 g0 = sh_g3[qw & 0xFFu];
+            const uvec2 g1 = sh_g3[qw >> 8u];
+            const uint sm_i = s7 << 1u;
+            const uvec2 sm0 = sh_smask2[sm_i];
+            const uvec2 sm1 = sh_smask2[sm_i | 1u];
+            w0_01[n] = unpackFloat2x16(g0.x ^ sm0.x);
+            w0_23[n] = unpackFloat2x16(g0.y ^ sm0.y);
+            w1_01[n] = unpackFloat2x16(g1.x ^ sm1.x);
+            w1_23[n] = unpackFloat2x16(g1.y ^ sm1.y);
+#else
             const uint s7 = bitfieldExtract(s14s[n], int(7u * l), 7);
             const uvec2 g0 = sh_g3[qw & 0xFFu];
             const uvec2 g1 = sh_g3[qw >> 8u];
             const uvec4 sm = sh_smask[s7];
-            w0_e[n] = unpackFloat2x16(g0.x ^ sm.x);
-            w0_o[n] = unpackFloat2x16(g0.y ^ sm.y);
-            w1_e[n] = unpackFloat2x16(g1.x ^ sm.z);
-            w1_o[n] = unpackFloat2x16(g1.y ^ sm.w);
+            w0_01[n] = unpackFloat2x16(g0.x ^ sm.x);
+            w0_23[n] = unpackFloat2x16(g0.y ^ sm.y);
+            w1_01[n] = unpackFloat2x16(g1.x ^ sm.z);
+            w1_23[n] = unpackFloat2x16(g1.y ^ sm.w);
+#endif
         }
 
         [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
             const uint base_b = ((j * p.batch_stride_b + b_offset + y_idx) >> 2u) + 2u * l;
             const B_TYPEV4 b0 = data_b_v4[base_b + 0u];
             const B_TYPEV4 b4 = data_b_v4[base_b + 1u];
-            const f16vec2 b0_e = f16vec2(b0.xz);
-            const f16vec2 b0_o = f16vec2(b0.yw);
-            const f16vec2 b4_e = f16vec2(b4.xz);
-            const f16vec2 b4_o = f16vec2(b4.yw);
+            const f16vec2 b0_01 = f16vec2(b0.xy);
+            const f16vec2 b0_23 = f16vec2(b0.zw);
+            const f16vec2 b4_01 = f16vec2(b4.xy);
+            const f16vec2 b4_23 = f16vec2(b4.zw);
             [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
-                const f16vec2 acc = fma(b0_e, w0_e[n],
-                                    fma(b0_o, w0_o[n],
-                                    fma(b4_e, w1_e[n],
-                                        b4_o * w1_o[n])));
+                const f16vec2 acc = fma(b0_01, w0_01[n],
+                                    fma(b0_23, w0_23[n],
+                                    fma(b4_01, w1_01[n],
+                                        b4_23 * w1_23[n])));
+#ifdef IQ3_SMASK2
+                // 0.25x grid over 8 weights: safe to |b| <= 2,183.5 in fp16 (vs N=1's 287.3); cuts f16->f32 cvts 2x.
+                temp[j][n] = fma(dbs[n], FLOAT_TYPE(acc.x + acc.y), temp[j][n]);
+#else
                 temp[j][n] = fma(dbs[n], FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
+#endif
             }
         }
     }

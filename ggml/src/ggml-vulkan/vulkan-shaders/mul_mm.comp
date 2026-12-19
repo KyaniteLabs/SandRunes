@@ -38,6 +38,10 @@ layout (constant_id = 12) const uint MmTypeA = 0;
 layout (constant_id = 16) const bool MM_WIDE_P16 = true;
 #endif
 
+#if defined(DATA_A_IQ3_XXS) && defined(FLOAT16) && defined(COOPMAT) && (LOAD_VEC_A == 8)
+#define MM_IQ3XXS_GRID_F16 1
+#endif
+
 #include "types.glsl"
 #include "dot_product_funcs.glsl"
 #include "utils.glsl"

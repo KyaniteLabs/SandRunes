@@ -267,6 +267,22 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const f16vec2 db2 = f16vec2(float16_t(d * fma(float(signs >> 28u), 2.0, 1.0)));
     const uint32_t sign7 = bitfieldExtract(signs, 7 * int(iqs_in32), 7);
     const uint sign8 = sign7 | ((uint(bitCount(sign7)) & 1u) << 7u);
+#if defined(MM_IQ3XXS_GRID_F16)
+    // Pre-decoded 0.25x-scaled packed FP16 grid (uvec2 TG-SRAM) + Z3-proven mul-mask sign gen.
+    const uvec2 g0 = iq3xxs_grid_f16[qs16 & 0xFFu];
+    const uvec2 g1 = iq3xxs_grid_f16[qs16 >> 8u];
+    const uint s_lo = sign8 & 0xFu;
+    const uint s_hi = sign8 >> 4u;
+    const uint s01 = (s_lo * 0x40008000u) & 0x80008000u;
+    const uint s23 = (s_lo * 0x10002000u) & 0x80008000u;
+    const uint s45 = (s_hi * 0x40008000u) & 0x80008000u;
+    const uint s67 = (s_hi * 0x10002000u) & 0x80008000u;
+
+    store_a(col, k_pair + 0, db2 * unpackFloat2x16(g0.x ^ s01));
+    store_a(col, k_pair + 1, db2 * unpackFloat2x16(g0.y ^ s23));
+    store_a(col, k_pair + 2, db2 * unpackFloat2x16(g1.x ^ s45));
+    store_a(col, k_pair + 3, db2 * unpackFloat2x16(g1.y ^ s67));
+#else
     const uint g0 = iq3xxs_grid[qs16 & 0xFFu];
     const uint g1 = iq3xxs_grid[qs16 >> 8u];
     const f16vec2 c256 = f16vec2(-256.0);
@@ -274,15 +290,18 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const f16vec2 m23 = unpackFloat2x16((((g0 >> 16u) & 0x000000FFu) | ((g0 >> 8u) & 0x00FF0000u)) | 0x5C005C00u) + c256;
     const f16vec2 m45 = unpackFloat2x16(((g1 & 0x000000FFu) | ((g1 & 0x0000FF00u) << 8u)) | 0x5C005C00u) + c256;
     const f16vec2 m67 = unpackFloat2x16((((g1 >> 16u) & 0x000000FFu) | ((g1 >> 8u) & 0x00FF0000u)) | 0x5C005C00u) + c256;
-    const uint s01 = ((sign8 &   1u) << 15u) | ((sign8 &   2u) << 30u);
-    const uint s23 = ((sign8 &   4u) << 13u) | ((sign8 &   8u) << 28u);
-    const uint s45 = ((sign8 &  16u) << 11u) | ((sign8 &  32u) << 26u);
-    const uint s67 = ((sign8 &  64u) <<  9u) | ((sign8 & 128u) << 24u);
+    const uint s_lo = sign8 & 0xFu;
+    const uint s_hi = sign8 >> 4u;
+    const uint s01 = (s_lo * 0x40008000u) & 0x80008000u;
+    const uint s23 = (s_lo * 0x10002000u) & 0x80008000u;
+    const uint s45 = (s_hi * 0x40008000u) & 0x80008000u;
+    const uint s67 = (s_hi * 0x10002000u) & 0x80008000u;
 
     store_a(col, k_pair + 0, db2 * unpackFloat2x16(packFloat2x16(m01) ^ s01));
     store_a(col, k_pair + 1, db2 * unpackFloat2x16(packFloat2x16(m23) ^ s23));
     store_a(col, k_pair + 2, db2 * unpackFloat2x16(packFloat2x16(m45) ^ s45));
     store_a(col, k_pair + 3, db2 * unpackFloat2x16(packFloat2x16(m67) ^ s67));
+#endif
 #else
     const float db = d * 0.5 * (0.5 + float(signs >> 28));
     const uint32_t sign7 = bitfieldExtract(signs, 7 * int(iqs_in32), 7);
