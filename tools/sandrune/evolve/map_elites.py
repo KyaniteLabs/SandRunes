@@ -185,7 +185,7 @@ class ConstrainedMapElitesArchive:
             },
             "abba_receipts": self.abba_receipts,
         }
-        from ..common import atomic_write_json
+        from ..sandrune_common import atomic_write_json
 
         atomic_write_json(
             path,

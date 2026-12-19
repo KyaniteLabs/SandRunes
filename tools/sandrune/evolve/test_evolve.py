@@ -3746,7 +3746,7 @@ class TestMapElitesAtomicSave(unittest.TestCase):
             before_bytes = arch_path.read_bytes()
             other = ConstrainedMapElitesArchive()
             other.abba_receipts["corrupt"] = {"ok": False}
-            with patch("tools.sandrune.common.os.replace", side_effect=OSError("disk full")):
+            with patch("tools.sandrune.sandrune_common.os.replace", side_effect=OSError("disk full")):
                 with self.assertRaises(OSError):
                     other.save(arch_path)
             self.assertEqual(arch_path.read_bytes(), before_bytes)

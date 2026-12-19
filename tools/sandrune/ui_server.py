@@ -523,7 +523,10 @@ def sha256_bytes(payload: bytes) -> str:
 
 
 def _atomic_write_bytes(target: Path, payload: bytes) -> None:
-    import common as _sr_common
+    try:
+        from . import sandrune_common as _sr_common
+    except ImportError:
+        import sandrune_common as _sr_common
 
     _sr_common.atomic_write_bytes(target, payload, mode=0o644, refuse_symlink=True)
 

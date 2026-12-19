@@ -1266,12 +1266,12 @@ def _sanitize_terminal_text(val: object, max_len: int = 256) -> str:
 
 
 def _atomic_write_text_0600(path: Path, text: str, encoding: str = "utf-8", mode: int = 0o600) -> None:
-    """Atomic symlink-safe durable write via common.atomic_write_text (with standalone fallback)."""
+    """Atomic symlink-safe durable write via sandrune_common.atomic_write_text (with standalone fallback)."""
     here = str(Path(__file__).resolve().parent)
     try:
         if here not in sys.path:
             sys.path.insert(0, here)
-        import common as _sr_common  # type: ignore[import-not-found]
+        import sandrune_common as _sr_common  # type: ignore[import-not-found]
         _sr_common.atomic_write_text(path, text, encoding=encoding, mode=mode)
         return
     except ImportError:

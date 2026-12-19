@@ -1004,7 +1004,7 @@ class TestAndroidPortability(unittest.TestCase):
         state_kt = (
             REPO_ROOT / "mobile/android/kotlin/tech/kyanitelabs/sandrune/ui/SandruneMobileState.kt"
         ).read_text(encoding="utf-8")
-        self.assertIn("val backupFile = File(destDir,", state_kt)
+        self.assertIn("val backupFile = File(canonicalDir,", state_kt)
         self.assertIn("backupFile.toPath(), destFile.toPath()", state_kt)
         self.assertIn("clamping SANDRUNE_ANDROID_MIN_MEM_MIB", jni_src)
 

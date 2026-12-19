@@ -339,7 +339,7 @@ fun importModelStreamToDirectory(
             )
         } catch (_: AtomicMoveNotSupportedException) {
             // Preserve any existing model file across a non-atomic move via backup + rollback.
-            val backupFile = File(destDir, ".${destFile.name}.bak")
+            val backupFile = File(canonicalDir, ".${destFile.name}.bak")
             val hadExisting = destFile.exists()
             if (backupFile.exists()) {
                 backupFile.delete()

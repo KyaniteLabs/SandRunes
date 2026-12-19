@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ..common import atomic_write_bytes
+from ..sandrune_common import atomic_write_bytes
 
 DEFAULT_MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
 

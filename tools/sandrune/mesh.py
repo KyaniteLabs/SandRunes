@@ -288,7 +288,10 @@ def load_saved_peers(path: Path | None = None) -> list[dict[str, Any]]:
 
 
 def _atomic_write_json_0600(path: Path, payload: dict[str, Any]) -> None:
-    import common as _sr_common
+    try:
+        from . import sandrune_common as _sr_common
+    except ImportError:
+        import sandrune_common as _sr_common
 
     _sr_common.atomic_write_json(path, payload, mode=0o600, ensure_ascii=False, refuse_symlink=True)
 
