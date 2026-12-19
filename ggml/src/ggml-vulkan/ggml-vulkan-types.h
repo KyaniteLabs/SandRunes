@@ -290,6 +290,23 @@ static constexpr uint32_t GGML_VK_TYPE_Q6_K_SB8   = 143u;
 static constexpr uint32_t GGML_VK_TYPE_Q4_0_SB8   = 144u;
 static constexpr uint32_t GGML_VK_TYPE_MXFP4_SB16 = 145u;
 
+static_assert(GGML_VK_TYPE_Q1_0_SB8   > static_cast<uint32_t>(GGML_TYPE_COUNT));
+static_assert(GGML_VK_TYPE_Q8_0_SB8   > static_cast<uint32_t>(GGML_TYPE_COUNT));
+static_assert(GGML_VK_TYPE_Q6_K_SB8   > static_cast<uint32_t>(GGML_TYPE_COUNT));
+static_assert(GGML_VK_TYPE_Q4_0_SB8   > static_cast<uint32_t>(GGML_TYPE_COUNT));
+static_assert(GGML_VK_TYPE_MXFP4_SB16 > static_cast<uint32_t>(GGML_TYPE_COUNT));
+static_assert(GGML_VK_TYPE_Q1_0_SB8 != GGML_VK_TYPE_Q8_0_SB8 &&
+              GGML_VK_TYPE_Q1_0_SB8 != GGML_VK_TYPE_Q6_K_SB8 &&
+              GGML_VK_TYPE_Q1_0_SB8 != GGML_VK_TYPE_Q4_0_SB8 &&
+              GGML_VK_TYPE_Q1_0_SB8 != GGML_VK_TYPE_MXFP4_SB16 &&
+              GGML_VK_TYPE_Q8_0_SB8 != GGML_VK_TYPE_Q6_K_SB8 &&
+              GGML_VK_TYPE_Q8_0_SB8 != GGML_VK_TYPE_Q4_0_SB8 &&
+              GGML_VK_TYPE_Q8_0_SB8 != GGML_VK_TYPE_MXFP4_SB16 &&
+              GGML_VK_TYPE_Q6_K_SB8 != GGML_VK_TYPE_Q4_0_SB8 &&
+              GGML_VK_TYPE_Q6_K_SB8 != GGML_VK_TYPE_MXFP4_SB16 &&
+              GGML_VK_TYPE_Q4_0_SB8 != GGML_VK_TYPE_MXFP4_SB16,
+              "GGML_VK_TYPE_* virtual MmTypeA IDs must be pairwise distinct");
+
 enum class vk_soa_layout : uint8_t {
     NONE       = 0,
     Q1_0_SB8   = 1,
@@ -306,6 +323,7 @@ enum class vk_soa_layout : uint8_t {
 enum class vk_soa_range_state : uint8_t {
     PACKED    = 0,
     UNPACKING = 1,
+    WRITING   = 2,
 };
 
 struct vk_soa_range {
@@ -839,6 +857,10 @@ struct vk_soa_layout_traits {
 };
 
 static constexpr vk_soa_layout_traits ggml_vk_soa_layout_traits_for(vk_soa_layout layout) {
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch-enum"
+#endif
     switch (layout) {
         case vk_soa_layout::NONE:
             return { GGML_TYPE_COUNT, 0u, 0u, false, FUSED_MMV_LAYOUT_COUNT, "NONE" };
@@ -861,6 +883,9 @@ static constexpr vk_soa_layout_traits ggml_vk_soa_layout_traits_for(vk_soa_layou
         case vk_soa_layout::IQ3_S_SB8:
             return { GGML_TYPE_IQ3_S, 880u, 0u, true, FUSED_MMV_LAYOUT_COUNT, "IQ3_S_SB8" };
     }
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
     return { GGML_TYPE_COUNT, 0u, 0u, false, FUSED_MMV_LAYOUT_COUNT, "UNKNOWN" };
 }
 
@@ -924,6 +949,11 @@ struct vk_device_tunables {
     bool     disable_conv_halo            = false;
     bool     disable_gdn_fusion           = false;
     bool     disable_graph_replay         = false;
+    int8_t   mm_wide_p16_override         = -1; // -1 unset, 0 disable, 1 force
+    int8_t   l2_norm_subgroup_override    = -1;
+    bool     disable_gdn_chunked          = false;
+    bool     disable_gdn_chunk16          = false;
+    uint32_t keepalive_seconds            = 0u;
 };
 
 class vk_memory_logger;
@@ -1893,6 +1923,7 @@ struct ggml_backend_vk_buffer_context {
     std::atomic<bool> has_soa_ranges{false};
     std::mutex soa_mutex;
     std::condition_variable soa_cv;
+    uint32_t soa_readers = 0; // Active host readers pinning PACKED ranges against unpack/overwrite
     std::map<size_t, vk_soa_range> soa_ranges; // [offset, end_offset) -> unified SoA layout + FSM state
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
