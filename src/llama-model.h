@@ -1003,6 +1003,9 @@ struct llama_model {
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
 
+    // optional owned Kyanite Engram v2 runtime (type-erased shared_ptr for RAII teardown)
+    std::shared_ptr<void> engram_v2_rt;
+
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 

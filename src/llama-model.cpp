@@ -1626,6 +1626,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    engram_v2_rt.reset();
     for (auto * lora : loras) {
         delete lora;
     }
@@ -2275,10 +2276,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
 #if defined(__linux__)
     // This path is supplied by the controller only for a verified external RAM keeper.
-    const char * owner_file = std::getenv("SANDRUNE_PLE_RESIDENT_FILE");
-    if (!owner_file || !owner_file[0]) {
-        owner_file = std::getenv("QWEN4OP_PLE_RESIDENT_FILE");
-    }
+    const char * owner_file = sandrune_getenv_with_legacy("SANDRUNE_PLE_RESIDENT_FILE", "QWEN4OP_PLE_RESIDENT_FILE");
     if (owner_file) {
         auto * table = per_layer_tok_embd;
         if (arch == LLM_ARCH_QWEN4EXP && table && table->buffer && table->type == GGML_TYPE_Q5_0 &&
@@ -3305,7 +3303,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr,
                             filter,
                             nullptr,
-                            nullptr);
+                            nullptr,
+                            "",
+                            false,
+                            nullptr,
+                            cparams.kv_policy_path.c_str());
                 } else {
                     // Main context: DSA cache for the trunk layers only - the nextn
                     // layer(s) are never attended by the trunk graph.
@@ -3422,7 +3424,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         nullptr,
                         nullptr,
                         nullptr,
-                        nullptr);
+                        nullptr,
+                        "",
+                        false,
+                        nullptr,
+                        cparams.kv_policy_path.c_str());
             } break;
         case LLM_ARCH_HY_V4:
             {
@@ -3444,7 +3450,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr,
                             nullptr,
                             nullptr,
-                            nullptr);
+                            nullptr,
+                            "",
+                            false,
+                            nullptr,
+                            cparams.kv_policy_path.c_str());
                 } else {
                     // only "full" layers own an indexer, so the shared layers need no indexer cache
                     llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return hparams.is_indexer_full(il); };
@@ -3492,7 +3502,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr,
                             filter,
                             nullptr,
-                            nullptr);
+                            nullptr,
+                            "",
+                            false,
+                            nullptr,
+                            cparams.kv_policy_path.c_str());
                 } else {
                     // main context: DSA cache for the trunk full-attention layers plus a window-sized SWA cache
                     llama_kv_cache::layer_filter_cb filter_mla = nullptr;
@@ -3846,7 +3860,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 nullptr,
                                 "",
                                 false,
-                                is_kloop_v3_active() ? &cparams.kloop_v3_plan_digest : nullptr);
+                                is_kloop_v3_active() ? &cparams.kloop_v3_plan_digest : nullptr,
+                                cparams.kv_policy_path.c_str());
                     }
                 }
             }
@@ -3906,6 +3921,9 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.disable_uma_fadvise         =*/ false,
+        /*.engram_path                 =*/ nullptr,
+        /*.loop_adapter_path           =*/ nullptr,
     };
 
     return result;

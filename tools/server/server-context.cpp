@@ -316,7 +316,7 @@ struct server_slot {
     tts_ctx tts;
 
     // speculative decoding
-    common_speculative * spec;
+    common_speculative * spec = nullptr;
 
     llama_tokens spec_draft;
 
@@ -367,12 +367,15 @@ struct server_slot {
 
     server_prompt prompt;
 
-    // KV preemption: tokens to recompute, the state to go back to and the number of releases seen when it was paused
+    // KV preemption: bundled into an optional snapshot so fields cannot desynchronize
     // the checkpoints stay valid, the recompute makes the same tokens
-    llama_tokens preempt_tokens;
-    decltype(server_prompt::checkpoints) preempt_checkpoints;
-    slot_state   preempt_state = SLOT_STATE_IDLE;
-    uint64_t     preempt_epoch = 0;
+    struct preempt_snapshot {
+        llama_tokens tokens;
+        decltype(server_prompt::checkpoints) checkpoints;
+        slot_state   state = SLOT_STATE_IDLE;
+        uint64_t     epoch = 0;
+    };
+    std::optional<preempt_snapshot> preempt;
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
@@ -483,8 +486,7 @@ struct server_slot {
         generated_token_probs.clear();
         json_schema = json();
 
-        preempt_tokens.clear();
-        preempt_checkpoints.clear();
+        preempt.reset();
 
         task_prev = std::move(task);
         task.reset();
@@ -495,7 +497,9 @@ struct server_slot {
 
         n_predict_max = -1;
 
-        llama_set_sampler(ctx_tgt, id, nullptr);
+        if (ctx_tgt) {
+            llama_set_sampler(ctx_tgt, id, nullptr);
+        }
 
         // clear alora start
         alora_invocation_start = -1;
@@ -1075,19 +1079,43 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 // server_context_impl (private implementation)
 //
 
+static const char * sandrune_getenv_with_legacy(const char * primary, const char * legacy) {
+    const char * p = (primary && primary[0] != '\0') ? std::getenv(primary) : nullptr;
+    const char * l = (legacy && legacy[0] != '\0') ? std::getenv(legacy) : nullptr;
+    const bool has_p = (p != nullptr && p[0] != '\0');
+    const bool has_l = (l != nullptr && l[0] != '\0');
+    if (has_p && has_l && std::strcmp(p, l) != 0) {
+        static std::mutex mu;
+        static std::unordered_set<std::string> warned;
+        std::lock_guard<std::mutex> lk(mu);
+        const std::string key = std::string("conflict:") + primary + ":" + legacy;
+        if (warned.insert(key).second) {
+            SRV_WRN("conflicting env vars %s and legacy %s; using %s\n", primary, legacy, primary);
+        }
+        return p;
+    }
+    if (has_p) {
+        return p;
+    }
+    if (has_l) {
+        static std::mutex mu;
+        static std::unordered_set<std::string> warned;
+        std::lock_guard<std::mutex> lk(mu);
+        if (warned.insert(legacy).second) {
+            SRV_WRN("legacy env var %s is deprecated; use %s instead\n", legacy, primary);
+        }
+        return l;
+    }
+    return nullptr;
+}
+
 struct server_context_impl {
     const bool sandrune_spec_prompt_view = [] {
-        const char * flag = std::getenv("SANDRUNE_SPEC_PROMPT_VIEW");
-        if (!flag || !flag[0]) {
-            flag = std::getenv("QWEN4OP_SPEC_PROMPT_VIEW");
-        }
+        const char * flag = sandrune_getenv_with_legacy("SANDRUNE_SPEC_PROMPT_VIEW", "QWEN4OP_SPEC_PROMPT_VIEW");
         return flag && flag[0] == '1' && flag[1] == '\0';
     }();
     const bool sandrune_spec_prompt_timing = [] {
-        const char * flag = std::getenv("SANDRUNE_SPEC_PROMPT_TIMING");
-        if (!flag || !flag[0]) {
-            flag = std::getenv("QWEN4OP_SPEC_PROMPT_TIMING");
-        }
+        const char * flag = sandrune_getenv_with_legacy("SANDRUNE_SPEC_PROMPT_TIMING", "QWEN4OP_SPEC_PROMPT_TIMING");
         return flag && flag[0] == '1' && flag[1] == '\0';
     }();
     uint64_t sandrune_spec_prompt_rounds = 0;
@@ -1236,6 +1264,37 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        for (server_slot & slot : slots) {
+            slot.preempt.reset();
+            slot.task.reset();
+            slot.task_prev.reset();
+            slot.prompt.clear();
+            slot.prompt.kloop_plan_index = -1;
+            slot.prompt.kloop_plan_digest.fill(0);
+            slot.spec_draft.clear();
+            slot.spec_draft_q.clear();
+            slot.spec_i_batch.clear();
+            slot.spec_ckpt.clear();
+            slot.spec_is_replay = false;
+            slot.spec_prompt_text_only = false;
+            slot.mbatch.reset();
+            slot.tts.reset();
+            slot.audio_stream.reset();
+            slot.audio_wait = false;
+            slot.audio_commit_rows.clear();
+            slot.inp_embd.clear();
+            slot.rt.reset();
+            slot.ctx_tgt = nullptr;
+            slot.ctx_dft = nullptr;
+            slot.mctx    = nullptr;
+            slot.spec    = nullptr;
+            slot.mem     = {};
+            slot.state   = SLOT_STATE_IDLE;
+            slot.i_batch = -1;
+            slot.kloop_plan_index = -1;
+        }
+        batch.clear();
+
         spec.reset();
         spec_init.reset();
 
@@ -1261,7 +1320,7 @@ private:
         mctx = nullptr;
     }
 
-    void handle_sleeping_state(bool new_state) {
+    bool handle_sleeping_state(bool new_state) {
         GGML_ASSERT(sleeping != new_state);
         if (new_state) {
             if (callback_state) {
@@ -1270,13 +1329,22 @@ private:
             }
             SRV_INF("%s", "server is entering sleeping state\n");
             destroy();
+            sleeping = true;
+            return true;
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
             if (!load_model(params_base)) {
-                GGML_ABORT("failed to reload model after sleeping");
+                SRV_ERR("%s", "failed to reload model after sleeping; staying in sleeping state\n");
+                destroy();
+                if (callback_state) {
+                    callback_state(SERVER_STATE_SLEEPING, {});
+                }
+                sleeping = true;
+                return false;
             }
+            sleeping = false;
+            return true;
         }
-        sleeping = new_state;
     }
 
     struct load_progress_data {
@@ -2103,7 +2171,7 @@ private:
             update_slots();
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
-            handle_sleeping_state(sleeping);
+            return handle_sleeping_state(sleeping);
         });
 
         metrics.init();
@@ -2258,12 +2326,12 @@ private:
             server_slot_info info = { slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.kloop_plan_index };
 
             info.is_running = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
-            info.is_paused = slot.state == SLOT_STATE_PREEMPTED;
+            info.is_paused = slot.state == SLOT_STATE_PREEMPTED && slot.preempt.has_value();
             info.is_alora = lora_all_alora(slot.lora);
             info.is_text_only = slot.prompt.tokens.n_media() == 0;
             info.audio_wait = slot.audio_wait;
-            info.preempt_epoch = slot.preempt_epoch;
-            info.n_preempt_tokens = (int32_t) slot.preempt_tokens.size();
+            info.preempt_epoch = slot.preempt ? slot.preempt->epoch : 0;
+            info.n_preempt_tokens = slot.preempt ? (int32_t) slot.preempt->tokens.size() : 0;
 
             res.push_back(info);
         }
@@ -4297,11 +4365,11 @@ private:
             if (kloop_v3_auto_active && slot.ctx_tgt != ctx_tgt) {
                 return;
             }
-            if (slot.state == SLOT_STATE_PREEMPTED && slot.prompt.n_tokens() == (int32_t) slot.preempt_tokens.size()) {
+            if (slot.state == SLOT_STATE_PREEMPTED && slot.preempt && slot.prompt.n_tokens() == (int32_t) slot.preempt->tokens.size()) {
                 SLT_INF(slot, "recomputed %d tokens, resuming the request\n", slot.prompt.n_tokens());
-                slot.state = slot.preempt_state;
-                slot.preempt_tokens.clear();
-                slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
+                slot.state = slot.preempt->state;
+                slot.prompt.checkpoints = std::move(slot.preempt->checkpoints);
+                slot.preempt.reset();
 
                 if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
@@ -4586,13 +4654,14 @@ private:
 
                 // paused because the KV cache was full: recompute the tokens it had, then go on where it was
                 if (slot.state == SLOT_STATE_PREEMPTED) {
+                    GGML_ASSERT(slot.preempt.has_value());
                     if (!slot_sched.can_resume(get_slot_infos(), slot.id, get_slot_release_epoch(slot.kloop_plan_index), (int32_t) llama_n_ctx(ctx_tgt))) {
                         return;
                     }
 
                     // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
-                    while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
-                        const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
+                    while (slot.prompt.n_tokens() < (int32_t) slot.preempt->tokens.size() && batch.size() < n_batch) {
+                        const llama_token cur_tok = slot.preempt->tokens[slot.prompt.n_tokens()];
                         add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), /* is_prompt = */ false);
                         slot.prompt.tokens.push_back(cur_tok);
                     }
@@ -5090,10 +5159,7 @@ private:
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
                             static const bool short_tail_checkpoint = [] {
-                                const char * flag = std::getenv("SANDRUNE_SHORT_TAIL_CHECKPOINT");
-                                if (!flag || !flag[0]) {
-                                    flag = std::getenv("QWEN4OP_SHORT_TAIL_CHECKPOINT");
-                                }
+                                const char * flag = sandrune_getenv_with_legacy("SANDRUNE_SHORT_TAIL_CHECKPOINT", "QWEN4OP_SHORT_TAIL_CHECKPOINT");
                                 return flag && flag[0] == '1' && flag[1] == '\0';
                             }();
                             const int tail_ubatch = short_tail_checkpoint ? std::min(n_ubatch, 64) : n_ubatch;
@@ -5281,6 +5347,7 @@ private:
         const int32_t n_removed = n_removed_before(batch.size());
         batch.remove_slot(victim->id, off);
 
+        GGML_ASSERT(victim->prompt.n_tokens() >= n_removed);
         victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_removed);
 
         // the drafts were in the entries removed above, they are made again after resuming
@@ -5292,20 +5359,25 @@ private:
             victim->spec_is_replay = false;
         }
 
-        if (victim->state != SLOT_STATE_PREEMPTED) {
-            victim->preempt_tokens = victim->prompt.tokens.get_text_tokens();
-            victim->preempt_checkpoints = std::move(victim->prompt.checkpoints);
-            victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
+        if (victim->state != SLOT_STATE_PREEMPTED || !victim->preempt) {
+            server_slot::preempt_snapshot snap;
+            snap.tokens      = victim->prompt.tokens.get_text_tokens();
+            snap.checkpoints = std::move(victim->prompt.checkpoints);
+            snap.state       = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
+            snap.epoch       = get_slot_release_epoch(victim->kloop_plan_index);
+            victim->preempt  = std::move(snap);
+        } else {
+            victim->preempt->epoch = get_slot_release_epoch(victim->kloop_plan_index);
         }
 
         metrics.n_kv_preempted++;
+        // n_kv_preempted_tokens counts only decoded KV tokens cleared (undecoded tokens were removed above)
         metrics.n_kv_preempted_tokens += victim->prompt.n_tokens();
 
         // cells shared with another slot (see copy_prefix_to) stay with it, only the cells of this request are freed
         // prompt_clear() ends the sharing, the recompute fills cells of its own
         victim->prompt_clear();
-        victim->state         = SLOT_STATE_PREEMPTED;
-        victim->preempt_epoch = get_slot_release_epoch(victim->kloop_plan_index);
+        victim->state = SLOT_STATE_PREEMPTED;
 
         return true;
     }
@@ -6295,6 +6367,7 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
     //       so that on sleep phase, the callback is called before ctx is destroyed
     queue_tasks.on_sleeping_state([this](bool is_sleeping) {
         update_cached_responses(is_sleeping);
+        return true;
     });
 }
 

@@ -4,9 +4,11 @@
 #include "fit.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 
 static constexpr int MEASURE_TIMEOUT = 300; // seconds, then the measure child is killed
+static constexpr int UNLOAD_TIMEOUT  = 30;  // seconds, bound make_room wait on LRU unload
 
 //
 // server_model_memory
@@ -295,12 +297,28 @@ void server_models_sched::make_room(const std::string & name) {
         }
         SRV_INF("limits reached, removing LRU name=%s\n", lru_model_name.c_str());
         models.unload(lru_model_name);
-        // wait for unload to complete
+        // wait for unload to complete (bounded, never default-insert zombie entries)
         {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(UNLOAD_TIMEOUT);
             std::unique_lock<std::mutex> lk(models.mutex);
-            models.cv.wait(lk, [this, &lru_model_name]() {
-                return models.mapping[lru_model_name].meta.status == SERVER_MODEL_STATUS_UNLOADED;
+            const bool done = models.cv.wait_until(lk, deadline, [this, &lru_model_name]() {
+                auto it = models.mapping.find(lru_model_name);
+                if (it == models.mapping.end()) {
+                    return true; // removed concurrently
+                }
+                const auto status = it->second.meta.status;
+                if (status == SERVER_MODEL_STATUS_UNLOADED ||
+                    status == SERVER_MODEL_STATUS_DOWNLOADED ||
+                    status == SERVER_MODEL_STATUS_INCOMPLETE) {
+                    return true;
+                }
+                return !it->second.meta.is_running() && status != SERVER_MODEL_STATUS_DOWNLOADING;
             });
+            if (!done) {
+                SRV_ERR("timed out after %ds waiting for LRU model name=%s to unload\n",
+                    UNLOAD_TIMEOUT, lru_model_name.c_str());
+                return;
+            }
         }
     }
 }

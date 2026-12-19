@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
@@ -55,6 +56,7 @@ struct llama_cparams {
     bool op_offload;
     bool kv_unified;
     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
+    std::string kv_policy_path; // resolved once at context init (explicit param or SANDRUNE_KV_POLICY)
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs

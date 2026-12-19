@@ -41,6 +41,49 @@ int32_t llama_minicpm5_get_active_passes(void) {
 
 namespace {
 
+// RAII scope guard for g_minicpm5_active_passes_override TLS so early returns
+// and exceptions always restore the prior override value.
+class ScopedActivePassesOverride {
+public:
+    explicit ScopedActivePassesOverride(int32_t passes)
+        : prev_(g_minicpm5_active_passes_override) {
+        g_minicpm5_active_passes_override = passes;
+    }
+    ~ScopedActivePassesOverride() {
+        g_minicpm5_active_passes_override = prev_;
+    }
+    ScopedActivePassesOverride(const ScopedActivePassesOverride &) = delete;
+    ScopedActivePassesOverride & operator=(const ScopedActivePassesOverride &) = delete;
+private:
+    int32_t prev_;
+};
+
+} // namespace
+
+namespace {
+
+static int32_t parse_plan_index_env(const char * env_idx, uint32_t Q) {
+    if (env_idx == nullptr) {
+        return -1;
+    }
+    const std::string tok = kyanite::io::trim_ascii(env_idx);
+    if (tok.empty()) {
+        return -1;
+    }
+    uint64_t parsed = 0u;
+    for (char ch : tok) {
+        if (ch < '0' || ch > '9') {
+            throw std::runtime_error("MINICPM5_LOOP_PLAN_IDX: invalid integer '" + tok + "'");
+        }
+        parsed = parsed * 10u + static_cast<uint64_t>(ch - '0');
+        if (parsed >= Q) {
+            throw std::runtime_error(
+                "MINICPM5_LOOP_PLAN_IDX: plan index " + tok + " out of range for Q=" + std::to_string(Q));
+        }
+    }
+    return static_cast<int32_t>(parsed);
+}
+
 static const char * getenv_minicpm5_or_lfm2(const char * primary, const char * fallback) {
     const char * v = std::getenv(primary);
     if (v && v[0] != '\0') {
@@ -581,41 +624,17 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
         // Respect explicit MINICPM5_LOOP_PLAN_IDX pin consistently across model queries,
         // llama_init_from_model, and llama-server (never treat a pinned model as auto).
         {
-            const char * env_idx = std::getenv("MINICPM5_LOOP_PLAN_IDX");
-            if (env_idx != nullptr) {
-                std::string s(env_idx);
-                size_t a = 0;
-                while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) {
-                    ++a;
+            const int32_t parsed = parse_plan_index_env(std::getenv("MINICPM5_LOOP_PLAN_IDX"), parsed_bundle->header.Q);
+            if (parsed >= 0) {
+                if (pass_spec.kind == kv3::PassSpecKind::TIER &&
+                    static_cast<uint32_t>(parsed) != pass_spec.plan_index) {
+                    throw std::runtime_error(
+                        "MINICPM5_LOOP_PLAN_IDX conflicts with MINICPM5_LOOP_PASS_SPEC=tier=" +
+                        std::to_string(pass_spec.plan_index));
                 }
-                size_t b = s.size();
-                while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) {
-                    --b;
-                }
-                if (a < b) {
-                    const std::string tok = s.substr(a, b - a);
-                    uint64_t parsed = 0u;
-                    for (char ch : tok) {
-                        if (ch < '0' || ch > '9') {
-                            throw std::runtime_error("MINICPM5_LOOP_PLAN_IDX: invalid integer '" + tok + "'");
-                        }
-                        parsed = parsed * 10u + static_cast<uint64_t>(ch - '0');
-                        if (parsed >= parsed_bundle->header.Q) {
-                            throw std::runtime_error(
-                                "MINICPM5_LOOP_PLAN_IDX: plan index " + tok + " out of range for Q=" +
-                                std::to_string(parsed_bundle->header.Q));
-                        }
-                    }
-                    if (pass_spec.kind == kv3::PassSpecKind::TIER &&
-                        static_cast<uint32_t>(parsed) != pass_spec.plan_index) {
-                        throw std::runtime_error(
-                            "MINICPM5_LOOP_PLAN_IDX conflicts with MINICPM5_LOOP_PASS_SPEC=tier=" +
-                            std::to_string(pass_spec.plan_index));
-                    }
-                    if (pass_spec.kind == kv3::PassSpecKind::AUTO) {
-                        pass_spec.kind       = kv3::PassSpecKind::TIER;
-                        pass_spec.plan_index = static_cast<uint32_t>(parsed);
-                    }
+                if (pass_spec.kind == kv3::PassSpecKind::AUTO) {
+                    pass_spec.kind       = kv3::PassSpecKind::TIER;
+                    pass_spec.plan_index = static_cast<uint32_t>(parsed);
                 }
             }
         }
@@ -1395,8 +1414,8 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
             ggml_backend_buffer_get_size(loop_buf) / (1024.0 * 1024.0),
             ggml_backend_buffer_name(loop_buf));
     }
-    // Kyanite Engram v2 (qwen4_ple Q8_0) — 100% no-op unless KYANITE_ENGRAM_PATH is set
-    kyanite::engram_v2::Registry::attach(this, n_embd, n_vocab);
+    // Kyanite Engram v2 (qwen4_ple Q8_0) - 100% no-op unless engram_path or KYANITE_ENGRAM_PATH is set
+    engram_v2_rt = kyanite::engram_v2::EngramV2Runtime::load_from_params(params.engram_path, n_embd, n_vocab);
 }
 
 void llama_model_minicpm5_moe::post_arch_tensors(llama_model_loader &) {
@@ -1637,38 +1656,15 @@ int32_t llama_model_minicpm5_moe::kloop_v3_resolve_plan_index(int32_t requested_
     }
 
     // Optional explicit fixed-plan env selector (MINICPM5_LOOP_PLAN_IDX) for Patch 4 / testing
-    const char * env_idx = std::getenv("MINICPM5_LOOP_PLAN_IDX");
-    if (env_idx != nullptr) {
-        std::string s(env_idx);
-        size_t a = 0;
-        while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) {
-            ++a;
+    const int32_t parsed = parse_plan_index_env(std::getenv("MINICPM5_LOOP_PLAN_IDX"), Q);
+    if (parsed >= 0) {
+        if (loop_v3_pass_spec.kind == kyanite::minicpm5_kloop_v3::PassSpecKind::TIER &&
+            static_cast<uint32_t>(parsed) != loop_v3_pass_spec.plan_index) {
+            throw std::runtime_error(
+                "MINICPM5_LOOP_PLAN_IDX conflicts with MINICPM5_LOOP_PASS_SPEC=tier=" +
+                std::to_string(loop_v3_pass_spec.plan_index));
         }
-        size_t b = s.size();
-        while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) {
-            --b;
-        }
-        if (a < b) {
-            const std::string tok = s.substr(a, b - a);
-            uint64_t parsed = 0u;
-            for (char ch : tok) {
-                if (ch < '0' || ch > '9') {
-                    throw std::runtime_error("MINICPM5_LOOP_PLAN_IDX: invalid integer '" + tok + "'");
-                }
-                parsed = parsed * 10u + static_cast<uint64_t>(ch - '0');
-                if (parsed >= Q) {
-                    throw std::runtime_error(
-                        "MINICPM5_LOOP_PLAN_IDX: plan index " + tok + " out of range for Q=" + std::to_string(Q));
-                }
-            }
-            if (loop_v3_pass_spec.kind == kyanite::minicpm5_kloop_v3::PassSpecKind::TIER &&
-                static_cast<uint32_t>(parsed) != loop_v3_pass_spec.plan_index) {
-                throw std::runtime_error(
-                    "MINICPM5_LOOP_PLAN_IDX conflicts with MINICPM5_LOOP_PASS_SPEC=tier=" +
-                    std::to_string(loop_v3_pass_spec.plan_index));
-            }
-            return static_cast<int32_t>(parsed);
-        }
+        return parsed;
     }
 
     namespace kv3 = kyanite::minicpm5_kloop_v3;

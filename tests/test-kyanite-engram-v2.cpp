@@ -385,6 +385,71 @@ void test_keng_mmap_file_readonly() {
     std::remove(path.c_str());
 }
 
+void test_engram_v2_raii_ownership_and_detach() {
+    // Type-erased std::shared_ptr<void> (as stored on llama_model::engram_v2_rt)
+    // must invoke ~EngramV2Runtime() deterministically on owner reset.
+    std::weak_ptr<EngramV2Runtime> weak;
+    {
+        auto typed = std::make_shared<EngramV2Runtime>();
+        weak = typed;
+        std::shared_ptr<void> erased = std::move(typed);
+        fail_if(weak.expired(), "EngramV2Runtime must remain alive while type-erased owner holds it");
+        erased.reset();
+        fail_if(!weak.expired(), "EngramV2Runtime must be destroyed when type-erased owner resets");
+    }
+
+    // Registry::detach must clear stale model_key entries so address reuse cannot alias.
+    int dummy_key = 0;
+    fail_if(kyanite::engram_v2::Registry::get(&dummy_key) != nullptr, "fresh key must not resolve");
+    kyanite::engram_v2::Registry::detach(&dummy_key);
+    fail_if(kyanite::engram_v2::Registry::get(&dummy_key) != nullptr, "detach on missing key must be safe no-op");
+}
+
+void test_pass2_json_and_strict_env_parsers() {
+    // P2-02: JsonVal::as_u64() must reject negative integers and floating-point numbers.
+    {
+        const auto neg = kyanite::engram_v2::MiniJsonParser("-1", 2).parse();
+        bool threw = false;
+        try { (void) neg.as_u64(); } catch (const std::runtime_error &) { threw = true; }
+        fail_if(!threw, "JsonVal::as_u64() must reject negative integer");
+    }
+    {
+        const auto flt = kyanite::engram_v2::MiniJsonParser("3.5", 3).parse();
+        bool threw = false;
+        try { (void) flt.as_u64(); } catch (const std::runtime_error &) { threw = true; }
+        fail_if(!threw, "JsonVal::as_u64() must reject floating-point number");
+    }
+    {
+        const auto ok = kyanite::engram_v2::MiniJsonParser("42", 2).parse();
+        fail_if(ok.as_u64() != 42u, "JsonVal::as_u64() must accept non-negative integer");
+    }
+
+    // P2-11 / P2-16: strict parsers must reject prefix-only/malformed values.
+    {
+        bool threw = false;
+        try { (void) kyanite::io::parse_strict_bool01("0true", "TEST_BOOL"); }
+        catch (const std::runtime_error &) { threw = true; }
+        fail_if(!threw, "parse_strict_bool01 must reject '0true'");
+        fail_if(kyanite::io::parse_strict_bool01("0", "TEST_BOOL") != false, "expected false");
+        fail_if(kyanite::io::parse_strict_bool01("1", "TEST_BOOL") != true, "expected true");
+    }
+    {
+        bool threw = false;
+        try { (void) kyanite::io::parse_strict_f32("abc", 0.0f, 1.0f, "TEST_FLOAT"); }
+        catch (const std::runtime_error &) { threw = true; }
+        fail_if(!threw, "parse_strict_f32 must reject 'abc'");
+        fail_if(std::fabs(kyanite::io::parse_strict_f32("0.5", 0.0f, 1.0f, "TEST_FLOAT") - 0.5f) > 1e-6f,
+                "expected 0.5");
+    }
+    {
+        bool threw = false;
+        try { (void) kyanite::io::parse_strict_i64("8080abc", 1, 65535, "TEST_INT"); }
+        catch (const std::runtime_error &) { threw = true; }
+        fail_if(!threw, "parse_strict_i64 must reject trailing garbage");
+        fail_if(kyanite::io::parse_strict_i64("8080", 1, 65535, "TEST_INT") != 8080, "expected 8080");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -393,6 +458,8 @@ int main() {
     test_active_pass_count_and_zero_alpha_skip();
     test_outer_pass0_only_bounds_and_edge_cases();
     test_keng_mmap_file_readonly();
+    test_engram_v2_raii_ownership_and_detach();
+    test_pass2_json_and_strict_env_parsers();
     std::printf("ALL KYANITE ENGRAM V2 UNIT TESTS PASSED\n");
     return 0;
 }

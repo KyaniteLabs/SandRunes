@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdio>
 #include <functional>
 #include <future>
@@ -169,17 +170,32 @@ static bool request_origin_is_allowed(const std::string & cors_origins, const ht
 
 // For Google Cloud Platform deployment compatibility
 struct gcp_params {
-    bool enabled;
+    bool enabled = false;
+    bool valid   = true;
+    std::string error;
     std::string path_health;
     std::string path_predict;
-    int port;
+    int port = 8080;
 
     // Ref: https://docs.cloud.google.com/vertex-ai/docs/predictions/custom-container-requirements#aip-variables
     gcp_params() {
         enabled = getenv("AIP_MODE", "") == "PREDICTION";
+        if (!enabled) {
+            return;
+        }
         path_health = getenv("AIP_HEALTH_ROUTE", "", true); // default: using the route defined in server.cpp
         path_predict = getenv("AIP_PREDICT_ROUTE", "/predict", true);
-        port = std::stoi(getenv("AIP_HTTP_PORT", "8080"));
+        const std::string port_str = getenv("AIP_HTTP_PORT", "8080");
+        int parsed = 0;
+        const char * begin = port_str.data();
+        const char * end   = begin + port_str.size();
+        const auto res = std::from_chars(begin, end, parsed);
+        if (res.ec != std::errc{} || res.ptr != end || parsed < 1 || parsed > 65535) {
+            valid = false;
+            error = "invalid AIP_HTTP_PORT='" + port_str + "' (expected integer in [1, 65535])";
+            return;
+        }
+        port = parsed;
     }
 
     static std::string getenv(const char * name, const std::string & default_value, bool ensure_leading_slash = false) {
@@ -197,6 +213,10 @@ struct gcp_params {
 
 bool server_http_context::init(const common_params & params) {
     const gcp_params gcp;
+    if (!gcp.valid) {
+        SRV_ERR("Google Cloud Platform compat: %s\n", gcp.error.c_str());
+        return false;
+    }
 
     path_prefix = params.api_prefix;
     port = params.port;

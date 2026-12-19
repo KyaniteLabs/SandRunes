@@ -1,4 +1,5 @@
 #include "models.h"
+#include "sandrune_io.hpp"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "ggml-qsa.h"
@@ -472,7 +473,9 @@ public:
         GGML_UNUSED(params);
         const char * env_path = std::getenv("QWEN4_MTP_VOCAB_IDS_PATH");
         const char * env_lim  = std::getenv("QWEN4_MTP_VOCAB_LIMIT");
-        const int64_t cur_lim = env_lim ? std::atoll(env_lim) : 0;
+        const int64_t cur_lim = (env_lim && env_lim[0] != '\0')
+            ? kyanite::io::parse_strict_i64(env_lim, 0, n_vocab, "QWEN4_MTP_VOCAB_LIMIT")
+            : 0;
         if (!env_path || env_path[0] == '\0' || cur_lim != vocab_limit) {
             return false;
         }
@@ -1397,8 +1400,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     const char * env_vocab_ids_path = std::getenv("QWEN4_MTP_VOCAB_IDS_PATH");
     const char * env_vocab_limit    = std::getenv("QWEN4_MTP_VOCAB_LIMIT");
-    const int64_t mtp_vocab_limit   = env_vocab_limit ? std::atoll(env_vocab_limit) : 0;
     const int64_t n_vocab           = model.output->ne[1];
+    const int64_t mtp_vocab_limit   = (env_vocab_limit && env_vocab_limit[0] != '\0')
+        ? kyanite::io::parse_strict_i64(env_vocab_limit, 0, n_vocab, "QWEN4_MTP_VOCAB_LIMIT")
+        : 0;
     const bool skip_logits          = cparams.embeddings && pooling_type != LLAMA_POOLING_TYPE_NONE;
 
     std::vector<int32_t> mtp_vocab_ids;

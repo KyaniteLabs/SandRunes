@@ -32,8 +32,12 @@ static server_http_res_ptr proxy_request(const server_http_req & req, std::strin
         parsed_url.path = "/";
     }
 
-    if (!parsed_url.password.empty()) {
+    if (!parsed_url.user.empty() || !parsed_url.password.empty()) {
         throw std::runtime_error("authentication in target URL is not supported");
+    }
+
+    if (target_url.find('#') != std::string::npos) {
+        throw std::runtime_error("fragments in target URL are not supported");
     }
 
     if (parsed_url.scheme != "http" && parsed_url.scheme != "https") {

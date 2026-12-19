@@ -956,10 +956,14 @@ public:
     bool file_size(const std::string & path, uintmax_t & out_size) const override {
         auto res = exec({"sh", "-c", "wc -c < \"$1\"", "_", resolve(path)}, 64, true);
         if (res.exit_code != 0 || res.timed_out) return false;
+        const std::string s = string_strip(res.output);
+        if (s.empty() || s[0] == '-') return false;
         try {
-            size_t pos;
-            out_size = (uintmax_t) std::stoull(res.output, &pos);
-        } catch (...) {
+            size_t pos = 0;
+            const unsigned long long v = std::stoull(s, &pos);
+            if (pos != s.size()) return false;
+            out_size = (uintmax_t) v;
+        } catch (const std::exception &) {
             return false;
         }
         return true;

@@ -365,6 +365,11 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool disable_uma_fadvise; // skip Linux posix_fadvise(POSIX_FADV_DONTNEED) after GPU load
+
+        // optional explicit paths replacing ambient env vars (NULL = fallback to env)
+        const char * engram_path;       // overrides KYANITE_ENGRAM_PATH / LFM2_ENGRAM_ADAPTER
+        const char * loop_adapter_path; // overrides LFM2_LOOP_ADAPTER / MINICPM5_LOOP_ADAPTER
     };
 
     struct llama_sampler_seq_config {
@@ -436,6 +441,9 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // optional explicit KV policy path replacing SANDRUNE_KV_POLICY env var (NULL = fallback to env)
+        const char * kv_policy_path;
     };
 
     struct llama_model_tensor_override {

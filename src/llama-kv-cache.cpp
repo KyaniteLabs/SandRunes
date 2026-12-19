@@ -4,6 +4,7 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "models/sandrune_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -36,15 +37,10 @@ struct skv_policy {
     std::vector<skv_layer_policy> layers;
 };
 
-template <typename T>
-static void skv_read_exact(std::ifstream & f, T & dst, const char * path, const char * what) {
-    if (!f.read(reinterpret_cast<char *>(&dst), sizeof(T))) {
-        throw std::runtime_error(format("failed reading %s from SANDRUNE_KV_POLICY '%s'", what, path));
-    }
-}
+static constexpr uint64_t SKV_POLICY_MAX_FILE_BYTES = 64ULL * 1024ULL * 1024ULL;
 
 static void skv_read_scales(
-        std::ifstream & f,
+        kyanite::io::SpanCursor & r,
         std::vector<float> & dst,
         uint32_t n_head_kv,
         uint32_t head_dim,
@@ -55,10 +51,11 @@ static void skv_read_scales(
         return;
     }
     const size_t n_elem = size_t(n_head_kv) * size_t(head_dim);
-    dst.resize(n_elem);
-    if (!f.read(reinterpret_cast<char *>(dst.data()), std::streamsize(n_elem * sizeof(float)))) {
+    if (n_elem > r.remaining() / sizeof(float)) {
         throw std::runtime_error(format("truncated %s scales at layer %u in SANDRUNE_KV_POLICY '%s'", kind, il, path));
     }
+    dst.resize(n_elem);
+    r.read_bytes(dst.data(), n_elem * sizeof(float), "SANDRUNE_KV_POLICY", kind);
     for (float v : dst) {
         if (!std::isfinite(v) || std::fabs(v) < 1e-6f || std::fabs(v) > 1e6f) {
             throw std::runtime_error(format("invalid %s scale value (%g) at layer %u in SANDRUNE_KV_POLICY '%s'", kind, double(v), il, path));
@@ -93,24 +90,15 @@ static void skv_validate_n_rot(int32_t n_rot, uint32_t head_dim, uint32_t il, co
 }
 
 static skv_policy load_skv_policy(const char * path, const llama_hparams & hparams) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) {
-        throw std::runtime_error(format("failed to open SANDRUNE_KV_POLICY '%s'", path));
-    }
-    const auto file_size = f.tellg();
-    if (file_size < 16) {
-        throw std::runtime_error(format("SANDRUNE_KV_POLICY '%s' is too small", path));
-    }
-    f.seekg(0, std::ios::beg);
+    const std::vector<uint8_t> raw = kyanite::io::read_regular_file_bounded(
+        path, SKV_POLICY_MAX_FILE_BYTES, "SANDRUNE_KV_POLICY", 16u);
+    kyanite::io::SpanCursor r{ raw.data(), raw.size(), 0u };
 
     char magic[4] = {};
-    uint32_t version = 0;
-    uint32_t n_layer = 0;
-    uint32_t flags   = 0;
-    skv_read_exact(f, magic,   path, "magic");
-    skv_read_exact(f, version, path, "version");
-    skv_read_exact(f, n_layer, path, "n_layer");
-    skv_read_exact(f, flags,   path, "flags");
+    r.read_bytes(magic, 4u, "SANDRUNE_KV_POLICY", "magic");
+    const uint32_t version = r.read_u32_le("SANDRUNE_KV_POLICY", "version");
+    const uint32_t n_layer = r.read_u32_le("SANDRUNE_KV_POLICY", "n_layer");
+    const uint32_t flags   = r.read_u32_le("SANDRUNE_KV_POLICY", "flags");
 
     if (std::memcmp(magic, "SKVP", 4) != 0 || version != 1 || flags > 3) {
         throw std::runtime_error(format("invalid SKVP header in SANDRUNE_KV_POLICY '%s'", path));
@@ -123,26 +111,23 @@ static skv_policy load_skv_policy(const char * path, const llama_hparams & hpara
     skv_policy pol;
     pol.layers.resize(n_layer);
 
+    bool any_type_or_rot = false;
+    bool any_equil       = false;
+
     for (uint32_t il = 0; il < n_layer; ++il) {
         auto & lp = pol.layers[il];
-        skv_read_exact(f, lp.type_k,      path, "type_k");
-        skv_read_exact(f, lp.type_v,      path, "type_v");
-        skv_read_exact(f, lp.n_rot_k,     path, "n_rot_k");
-        skv_read_exact(f, lp.n_rot_v,     path, "n_rot_v");
-        skv_read_exact(f, lp.n_head_kv_k, path, "n_head_kv_k");
-        skv_read_exact(f, lp.head_dim_k,  path, "head_dim_k");
-        skv_read_exact(f, lp.n_head_kv_v, path, "n_head_kv_v");
-        skv_read_exact(f, lp.head_dim_v,  path, "head_dim_v");
+        lp.type_k      = r.read_i32_le("SANDRUNE_KV_POLICY", "type_k");
+        lp.type_v      = r.read_i32_le("SANDRUNE_KV_POLICY", "type_v");
+        lp.n_rot_k     = r.read_i32_le("SANDRUNE_KV_POLICY", "n_rot_k");
+        lp.n_rot_v     = r.read_i32_le("SANDRUNE_KV_POLICY", "n_rot_v");
+        lp.n_head_kv_k = r.read_u32_le("SANDRUNE_KV_POLICY", "n_head_kv_k");
+        lp.head_dim_k  = r.read_u32_le("SANDRUNE_KV_POLICY", "head_dim_k");
+        lp.n_head_kv_v = r.read_u32_le("SANDRUNE_KV_POLICY", "n_head_kv_v");
+        lp.head_dim_v  = r.read_u32_le("SANDRUNE_KV_POLICY", "head_dim_v");
 
         if (!hparams.has_kv(il)) {
-            if (lp.type_k != -1 || lp.type_v != -1) {
-                if (lp.type_k < -1 || lp.type_k >= int32_t(GGML_TYPE_COUNT) ||
-                    lp.type_v < -1 || lp.type_v >= int32_t(GGML_TYPE_COUNT)) {
-                    throw std::runtime_error(format("invalid ggml_type at non-KV layer %u in SANDRUNE_KV_POLICY '%s'", il, path));
-                }
-            }
-            if (lp.n_rot_k < -1 || lp.n_rot_v < -1) {
-                throw std::runtime_error(format("invalid n_rot at non-KV layer %u in SANDRUNE_KV_POLICY '%s'", il, path));
+            if (lp.type_k != -1 || lp.type_v != -1 || lp.n_rot_k != -1 || lp.n_rot_v != -1) {
+                throw std::runtime_error(format("non-KV layer %u cannot specify type/rot overrides in '%s'", il, path));
             }
             if (lp.n_head_kv_k != 0 || lp.head_dim_k != 0 || lp.n_head_kv_v != 0 || lp.head_dim_v != 0) {
                 throw std::runtime_error(format("non-KV layer %u cannot specify equilibration scales in '%s'", il, path));
@@ -160,6 +145,10 @@ static skv_policy load_skv_policy(const char * path, const llama_hparams & hpara
         skv_validate_n_rot(lp.n_rot_k, dk, il, "n_rot_k", path);
         skv_validate_n_rot(lp.n_rot_v, dv, il, "n_rot_v", path);
 
+        if (lp.type_k != -1 || lp.type_v != -1 || lp.n_rot_k != -1 || lp.n_rot_v != -1) {
+            any_type_or_rot = true;
+        }
+
         if ((lp.n_head_kv_k != 0 || lp.head_dim_k != 0) &&
             (lp.n_head_kv_k != h_kv || lp.head_dim_k != dk || h_q == 0 || (h_q % h_kv) != 0)) {
             throw std::runtime_error(format("d_k shape mismatch at layer %u in SANDRUNE_KV_POLICY '%s'", il, path));
@@ -169,12 +158,22 @@ static skv_policy load_skv_policy(const char * path, const llama_hparams & hpara
             throw std::runtime_error(format("d_v shape mismatch at layer %u in SANDRUNE_KV_POLICY '%s'", il, path));
         }
 
-        skv_read_scales(f, lp.d_k, lp.n_head_kv_k, lp.head_dim_k, path, il, "d_k");
-        skv_read_scales(f, lp.d_v, lp.n_head_kv_v, lp.head_dim_v, path, il, "d_v");
+        skv_read_scales(r, lp.d_k, lp.n_head_kv_k, lp.head_dim_k, path, il, "d_k");
+        skv_read_scales(r, lp.d_v, lp.n_head_kv_v, lp.head_dim_v, path, il, "d_v");
+        if (!lp.d_k.empty() || !lp.d_v.empty()) {
+            any_equil = true;
+        }
     }
 
-    if (f.tellg() != file_size) {
+    if (r.remaining() != 0) {
         throw std::runtime_error(format("trailing bytes in SANDRUNE_KV_POLICY '%s'", path));
+    }
+
+    const uint32_t expected_flags = (any_type_or_rot ? 1u : 0u) | (any_equil ? 2u : 0u);
+    if (flags != expected_flags) {
+        throw std::runtime_error(format(
+            "SKVP flags mismatch in SANDRUNE_KV_POLICY '%s': got %u, expected %u",
+            path, flags, expected_flags));
     }
 
     return pol;
@@ -376,7 +375,8 @@ llama_kv_cache::llama_kv_cache(
     const  layer_share_cb & share,
                const char * name_tag,
                      bool   is_indexer,
-    const std::array<uint8_t, 32> * v3_state_binding) :
+    const std::array<uint8_t, 32> * v3_state_binding,
+               const char * kv_policy_path) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     has_v3_state_binding(v3_state_binding != nullptr),
@@ -401,7 +401,7 @@ llama_kv_cache::llama_kv_cache(
 
     std::unique_ptr<skv_policy> policy;
     if (!other && !is_indexer) {
-        const char * env_policy = getenv("SANDRUNE_KV_POLICY");
+        const char * env_policy = (kv_policy_path != nullptr) ? kv_policy_path : getenv("SANDRUNE_KV_POLICY");
         if (env_policy != nullptr && env_policy[0] != '\0') {
             if (model.is_kloop_v3_active()) {
                 throw std::runtime_error(

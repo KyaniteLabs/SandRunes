@@ -1450,6 +1450,22 @@ void test_p1_1_truncated_adapter_probe_fail_closed() {
         CHECK_THROWS(kv3::probe_kloop_adapter_file(p.string()), "unsupported KLOP version");
     }
     CHECK_THROWS(kv3::probe_kloop_adapter_file((tmp.path() / "does_not_exist.kloop").string()), "cannot open");
+#if !defined(_WIN32)
+    // Symlink must be rejected by probe_kloop_adapter_file (O_NOFOLLOW)
+    {
+        const auto target = tmp.write_exclusive("real_v3.kloop", golden.data(), 8u);
+        const auto link   = tmp.path() / "link_v3.kloop";
+        std::filesystem::create_symlink(target, link);
+        CHECK_THROWS(kv3::probe_kloop_adapter_file(link.string()), "cannot open");
+    }
+    // guard_pre_arch_selection must fail closed for unreadable/truncated LFM2_LOOP_ADAPTER too
+    {
+        const auto trunc_lfm = tmp.write_exclusive("trunc_lfm.kloop", golden.data(), 4u);
+        CHECK_THROWS(kv3::guard_pre_arch_selection(nullptr, trunc_lfm.string().c_str(), nullptr, "llama", {}), "truncated");
+        const std::string missing_lfm = (tmp.path() / "missing_lfm.kloop").string();
+        CHECK_THROWS(kv3::guard_pre_arch_selection(nullptr, missing_lfm.c_str(), nullptr, "llama", {}), "cannot open");
+    }
+#endif
 
     // 8-byte prefix of golden v3 identifies KLOP_V3 -> dispatches to v3 where both
     // MINICPM5_LOOP_PASSES=1 and truncated header fail closed (never falls back to stock).
@@ -6013,11 +6029,15 @@ static void test_patch5_error_handling_and_nonfinite_refusal(int32_t n_gpu_layer
         CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), bad_tok_neg, 2, &score, &plan) < 0);
         CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), bad_tok_hi,  2, &score, &plan) < 0);
 
-        // TLS T=1 bypass MUST be rejected on both U=1 and U>=2
-        llama_minicpm5_set_active_passes(1);
-        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), toks, 1, &score, &plan) < 0);
-        CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), toks, 4, &score, &plan) < 0);
-        llama_minicpm5_set_active_passes(0);
+        // TLS T=1 bypass MUST be rejected on both U=1 and U>=2 (RAII guard restores prior TLS value)
+        {
+            struct ScopedPasses {
+                explicit ScopedPasses(int32_t v) { llama_minicpm5_set_active_passes(v); }
+                ~ScopedPasses() { llama_minicpm5_set_active_passes(0); }
+            } guard(1);
+            CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), toks, 1, &score, &plan) < 0);
+            CHECK(llama_minicpm5_probe_prompt(probe_ctx.get(), toks, 4, &score, &plan) < 0);
+        }
 
         // Nonfinite score refusal + scratch probe KV cleared on error path
         ggml_tensor * out_t = m_auto->output;

@@ -564,7 +564,7 @@ int server_slot_sched::select_preempt_victim(const std::vector<server_slot_info>
     for (size_t i = 0; i < slots.size(); i++) {
         const auto & slot = slots[i];
 
-        if (target_kloop_plan >= 0 && slot.kloop_plan_index != target_kloop_plan) {
+        if (slot.kloop_plan_index != target_kloop_plan) {
             continue;
         }
 
@@ -597,7 +597,7 @@ int server_slot_sched::select_preempt_victim(const std::vector<server_slot_info>
     // the request that cannot get a cell is the only one that can be paused, it waits for the others that cannot be paused, unless they do not exist: then it does not fit on its own
     if (n_candidates == 1 && victim->id == id_failed) {
         const bool has_others = std::any_of(slots.begin(), slots.end(), [&](const server_slot_info & slot) {
-            if (target_kloop_plan >= 0 && slot.kloop_plan_index != target_kloop_plan) {
+            if (slot.kloop_plan_index != target_kloop_plan) {
                 return false;
             }
             return slot.id != victim->id && can_release_cells(slot);
@@ -633,7 +633,7 @@ bool server_slot_sched::can_resume(const std::vector<server_slot_info> & slots, 
     int64_t n_others = 0;
 
     for (const auto & other : slots) {
-        if (slot->kloop_plan_index >= 0 && other.kloop_plan_index != slot->kloop_plan_index) {
+        if (other.kloop_plan_index != slot->kloop_plan_index) {
             continue;
         }
         if (other.id != slot->id && can_release_cells(other)) {
