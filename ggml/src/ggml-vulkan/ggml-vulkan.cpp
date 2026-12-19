@@ -1587,6 +1587,7 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
 #endif
 
     try {
+        std::lock_guard<std::mutex> lock(device->pipeline_cache_mutex);
         pipeline->pipeline = device->device.createComputePipeline(device->pipeline_cache, compute_pipeline_create_info).value;
         if (device->pipeline_cache) {
             device->pipeline_cache_gen.fetch_add(1, std::memory_order_release);
@@ -22322,6 +22323,8 @@ void ggml_backend_vk_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_ten
         return;
     }
 
+    ggml_vk_buffer_invalidate_bf16_f16_cache(buf);
+
     const size_t write_start = vk_tensor_offset(tensor) + tensor->view_offs + offset;
     const uint32_t val32 = (uint32_t)value * 0x01010101;
     const vk_soa_layout soa_layout = ggml_vk_soa_base_layout(tensor);
@@ -22416,6 +22419,8 @@ void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor
         return;
     }
 
+    ggml_vk_buffer_invalidate_bf16_f16_cache(buf);
+
     const bool full_base = ggml_vk_soa_is_full_base_write(tensor, offset, size);
     const vk_soa_layout soa_elig = full_base ? ggml_vk_tensor_soa_eligible(tensor) : vk_soa_layout::NONE;
     const vk_soa_layout soa_live = ggml_vk_soa_base_layout(tensor);
@@ -22454,6 +22459,8 @@ void ggml_backend_vk_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_ten
     if (size == 0 || n_copies == 0) {
         return;
     }
+
+    ggml_vk_buffer_invalidate_bf16_f16_cache(buf);
 
     const bool full_base = ggml_vk_soa_is_full_base_write_2d(tensor, offset, size, n_copies, stride_tensor);
     const vk_soa_layout soa_elig = full_base ? ggml_vk_tensor_soa_eligible(tensor) : vk_soa_layout::NONE;
@@ -22560,6 +22567,7 @@ bool ggml_backend_vk_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_
         vk_buffer dst_buf = dst_buf_ctx->dev_buffer;
 
         vk_soa_write_tx tx(update_mark ? dst_buf_ctx : nullptr, dst, dst_layout);
+        ggml_vk_buffer_invalidate_bf16_f16_cache(dst_buf);
         ggml_vk_buffer_copy(dst_buf, vk_tensor_offset(dst) + dst->view_offs, src_buf, vk_tensor_offset(src) + src->view_offs, ggml_nbytes(src));
         tx.commit();
 
@@ -22590,6 +22598,7 @@ void ggml_backend_vk_buffer_set_tensor_n(ggml_backend_buffer_t buffer, ggml_tens
         if (sizes[i] == 0) {
             continue;
         }
+        ggml_vk_buffer_invalidate_bf16_f16_cache(ggml_vk_tensor_dev_buffer(tensors[i]));
         const ggml_tensor * base_i = tensors[i]->view_src ? tensors[i]->view_src : tensors[i];
         auto * elem_buf_ctx = static_cast<ggml_backend_vk_buffer_context *>(base_i->buffer->context);
         const bool full_base = ggml_vk_soa_is_full_base_write(tensors[i], offsets[i], sizes[i]);
@@ -22723,6 +22732,9 @@ bool ggml_backend_vk_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const ggm
         regions[i] = { ggml_vk_tensor_dev_buffer(dsts[i]), vk_tensor_offset(dsts[i]) + dsts[i]->view_offs,
                        ggml_vk_tensor_dev_buffer(srcs[i]), vk_tensor_offset(srcs[i]) + srcs[i]->view_offs, ggml_nbytes(srcs[i]) };
     }
+    for (size_t i = 0; i < n_tensors; i++) {
+        ggml_vk_buffer_invalidate_bf16_f16_cache(ggml_vk_tensor_dev_buffer(dsts[i]));
+    }
     ggml_vk_buffer_copy_n(regions.data(), n_tensors);
     for (auto & tx : txs) {
         tx->commit();
@@ -22751,6 +22763,7 @@ void ggml_backend_vk_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
 
     // set all bytes of a u32 to the same 1 byte value
     uint32_t val32 = (uint32_t)value * 0x01010101;
+    ggml_vk_buffer_invalidate_bf16_f16_cache(ctx->dev_buffer);
     ggml_vk_buffer_memset(ctx->dev_buffer, 0, val32, buffer->size);
 }
 
