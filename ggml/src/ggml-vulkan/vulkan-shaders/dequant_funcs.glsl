@@ -513,14 +513,27 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 #endif
 
 #if defined(DATA_A_IQ3_XXS)
+#ifdef IQ3_XXS_SB8
+layout (binding = 0) readonly buffer ASb8Iq3XxsU32 { uint32_t  data_a_iq3xxs_sb8_u32[]; };
+layout (binding = 0) readonly buffer ASb8Iq3XxsF16 { float16_t data_a_iq3xxs_sb8_f16[]; };
+#endif
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint ib4 = iqs / 4u;
     const uint ib32 = iqs / 32u;
+#ifdef IQ3_XXS_SB8
+    const uint idx = a_offset + ib;
+    const uint sb = idx >> 3u;
+    const uint bi = idx & 7u;
+    const uint body_u32 = sb * 196u + bi * 24u;
+    const uint qs = (data_a_iq3xxs_sb8_u32[body_u32 + (ib4 >> 2u)] >> (8u * (ib4 & 3u))) & 0xFFu;
+    const uint signs = data_a_iq3xxs_sb8_u32[body_u32 + 16u + ib32];
+#else
     const uint is = QUANT_K / 4 + 4 * ib32;
     const uint qs = (uint(data_a_packed16[a_offset + ib].qs[ib4 >> 1u]) >> (8u * (ib4 & 1u))) & 0xFFu;
     // Scales are stored as packed 7+7+7+7+4 bits (4 sign tuples and 1 int4 scale)
     const uint signs = pack32(u16vec2(data_a_packed16[a_offset + ib].qs[is / 2],
         data_a_packed16[a_offset + ib].qs[is / 2 + 1]));
+#endif
     const float db = 0.5 * (0.5 + (signs >> 28));
     const uint sign7 = bitfieldExtract(signs, 7 * (int(ib4 / 2) % 4), 7);
     // Add parity bit
@@ -537,10 +550,19 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     const uint ib4 = iqs / 4u;
     const uint ib32 = iqs / 32u;
+#ifdef IQ3_XXS_SB8
+    const uint idx = a_offset + ib;
+    const uint sb = idx >> 3u;
+    const uint bi = idx & 7u;
+    const uint body_u32 = sb * 196u + bi * 24u;
+    const uint qs = (data_a_iq3xxs_sb8_u32[body_u32 + (ib4 >> 2u)] >> (8u * (ib4 & 3u))) & 0xFFu;
+    const uint signs = data_a_iq3xxs_sb8_u32[body_u32 + 16u + ib32];
+#else
     const uint is = QUANT_K / 4 + 4 * ib32;
     const uint qs = (uint(data_a_packed16[a_offset + ib].qs[ib4 >> 1u]) >> (8u * (ib4 & 1u))) & 0xFFu;
     const uint signs = pack32(u16vec2(data_a_packed16[a_offset + ib].qs[is / 2],
         data_a_packed16[a_offset + ib].qs[is / 2 + 1]));
+#endif
     const float db = 0.5 * (0.5 + (signs >> 28));
     const uint sign7 = bitfieldExtract(signs, 7 * (int(ib4 / 2) % 4), 7);
     // Add parity bit
@@ -561,14 +583,30 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 #endif
 
 #if defined(DATA_A_IQ3_S)
+#ifdef IQ3_S_SB8
+layout (binding = 0) readonly buffer ASb8Iq3SU32 { uint32_t  data_a_iq3s_sb8_u32[]; };
+layout (binding = 0) readonly buffer ASb8Iq3SF16 { float16_t data_a_iq3s_sb8_f16[]; };
+#endif
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint ib4 = iqs / 4u;
     const uint ib8 = iqs / 8u;
     const uint ib32 = iqs / 32u;
+#ifdef IQ3_S_SB8
+    const uint idx = a_offset + ib;
+    const uint sb = idx >> 3u;
+    const uint bi = idx & 7u;
+    const uint sb_u32 = sb * 220u;
+    const uint body_u32 = sb_u32 + bi * 26u;
+    const uint qs = (data_a_iq3s_sb8_u32[body_u32 + (ib4 >> 2u)] >> (8u * (ib4 & 3u))) & 0xFFu;
+    const uint qh = (data_a_iq3s_sb8_u32[body_u32 + 24u + (ib32 >> 2u)] >> (8u * (ib32 & 3u))) & 0xFFu;
+    const uint sign = ((data_a_iq3s_sb8_u32[body_u32 + 16u + (ib8 >> 2u)] >> (8u * (ib8 & 3u))) & 0xFFu) >> (iqs % 8u);
+    const uint scale_nib = (data_a_iq3s_sb8_u32[sb_u32 + 208u + bi] >> (4u * ib32)) & 0xFu;
+#else
     const uint qs = (uint(data_a_packed16[a_offset + ib].qs[ib4 >> 1u]) >> (8u * (ib4 & 1u))) & 0xFFu;
     const uint qh = (uint(data_a_packed16[a_offset + ib].qh[ib32 >> 1u]) >> (8u * (ib32 & 1u))) & 0xFFu;
     const uint sign = ((uint(data_a_packed16[a_offset + ib].signs[ib8 >> 1u]) >> (8u * (ib8 & 1u))) & 0xFFu) >> (iqs % 8u);
     const uint scale_nib = (uint(data_a_packed16[a_offset + ib].scales[ib32 >> 2u]) >> (4u * (ib32 & 3u))) & 0xFu;
+#endif
     bool sign0 = (sign & 1u) != 0u;
     bool sign1 = (sign & 2u) != 0u;
     const float db = float(1u + 2u * scale_nib);
@@ -582,10 +620,22 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     const uint ib4 = iqs / 4u;
     const uint ib8 = iqs / 8u;
     const uint ib32 = iqs / 32u;
+#ifdef IQ3_S_SB8
+    const uint idx = a_offset + ib;
+    const uint sb = idx >> 3u;
+    const uint bi = idx & 7u;
+    const uint sb_u32 = sb * 220u;
+    const uint body_u32 = sb_u32 + bi * 26u;
+    const uint qs = (data_a_iq3s_sb8_u32[body_u32 + (ib4 >> 2u)] >> (8u * (ib4 & 3u))) & 0xFFu;
+    const uint qh = (data_a_iq3s_sb8_u32[body_u32 + 24u + (ib32 >> 2u)] >> (8u * (ib32 & 3u))) & 0xFFu;
+    const uint sign = ((data_a_iq3s_sb8_u32[body_u32 + 16u + (ib8 >> 2u)] >> (8u * (ib8 & 3u))) & 0xFFu) >> (iqs % 8u);
+    const uint scale_nib = (data_a_iq3s_sb8_u32[sb_u32 + 208u + bi] >> (4u * ib32)) & 0xFu;
+#else
     const uint qs = (uint(data_a_packed16[a_offset + ib].qs[ib4 >> 1u]) >> (8u * (ib4 & 1u))) & 0xFFu;
     const uint qh = (uint(data_a_packed16[a_offset + ib].qh[ib32 >> 1u]) >> (8u * (ib32 & 1u))) & 0xFFu;
     const uint sign = ((uint(data_a_packed16[a_offset + ib].signs[ib8 >> 1u]) >> (8u * (ib8 & 1u))) & 0xFFu) >> (iqs % 8u);
     const uint scale_nib = (uint(data_a_packed16[a_offset + ib].scales[ib32 >> 2u]) >> (4u * (ib32 & 3u))) & 0xFu;
+#endif
     bool sign0 = (sign & 1u) != 0u;
     bool sign1 = (sign & 2u) != 0u;
     bool sign2 = (sign & 4u) != 0u;
@@ -858,7 +908,17 @@ vec2 get_dm(uint ib, uint a_offset) {
     const uint idx = a_offset + ib;
     return vec2(float(data_a_iq4_nl_sb8_b[idx >> 3u].d[idx & 7u]), 0);
 }
-#elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || (defined(DATA_A_IQ4_XS) && !defined(IQ4_XS_SB2))
+#elif defined(DATA_A_IQ3_XXS) && defined(IQ3_XXS_SB8)
+vec2 get_dm(uint ib, uint a_offset) {
+    const uint idx = a_offset + ib;
+    return vec2(float(data_a_iq3xxs_sb8_f16[(idx >> 3u) * 392u + 384u + (idx & 7u)]), 0);
+}
+#elif defined(DATA_A_IQ3_S) && defined(IQ3_S_SB8)
+vec2 get_dm(uint ib, uint a_offset) {
+    const uint idx = a_offset + ib;
+    return vec2(float(data_a_iq3s_sb8_f16[(idx >> 3u) * 440u + 432u + (idx & 7u)]), 0);
+}
+#elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || (defined(DATA_A_IQ3_XXS) && !defined(IQ3_XXS_SB8)) || (defined(DATA_A_IQ3_S) && !defined(IQ3_S_SB8)) || (defined(DATA_A_IQ4_XS) && !defined(IQ4_XS_SB2))
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(float(data_a_packed16[a_offset + ib].d), 0);
 }

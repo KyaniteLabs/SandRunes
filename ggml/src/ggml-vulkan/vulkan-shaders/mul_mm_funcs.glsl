@@ -244,12 +244,24 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const uint ib32 = iqs / 4;
     const uint iqs_in32 = iqs & 3;
 
-    const uint qs16 = uint(data_a_packed16[ib].qs[iqs]);
-    const uint signs = pack32(u16vec2(
-        data_a_packed16[ib].qs[32 + 2 * ib32],
-        data_a_packed16[ib].qs[33 + 2 * ib32]
-    ));
-    const float db = float(data_a_packed16[ib].d) * 0.5 * (0.5 + float(signs >> 28));
+    float d;
+    uint qs16, signs;
+    if (IQ3_XXS_SB8 != 0u) {
+        const uint sb = ib >> 3u;
+        const uint bi = ib & 7u;
+        const uint body_u32 = sb * 196u + bi * 24u;
+        d = float(data_a_iq3xxs_sb8_f16[sb * 392u + 384u + bi]);
+        qs16 = uint(data_a_iq3xxs_sb8_u16[(body_u32 << 1u) + iqs]);
+        signs = data_a_iq3xxs_sb8_u32[body_u32 + 16u + ib32];
+    } else {
+        d = float(data_a_packed16[ib].d);
+        qs16 = uint(data_a_packed16[ib].qs[iqs]);
+        signs = pack32(u16vec2(
+            data_a_packed16[ib].qs[32 + 2 * ib32],
+            data_a_packed16[ib].qs[33 + 2 * ib32]
+        ));
+    }
+    const float db = d * 0.5 * (0.5 + float(signs >> 28));
     const uint32_t sign7 = bitfieldExtract(signs, 7 * int(iqs_in32), 7);
     const uint sign8 = sign7 | (uint(bitCount(sign7)) << 7);
     const ivec4 vals0 = ivec4(unpack8(iq3xxs_grid[qs16 & 0xFFu]));
@@ -266,14 +278,26 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 #else
     const uint ib = idx / 64;
     const uint iqs = idx % 64;
-    const uint is = QUANT_K_IQ3_XXS / 4 + 4 * (iqs / 8);
+    const uint ib32 = iqs / 8;
 
-    const float d = float(data_a_packed16[ib].d);
-    const uint qs = (uint(data_a_packed16[ib].qs[iqs >> 1u]) >> (8u * (iqs & 1u))) & 0xFFu;
-    const uint signs = pack32(u16vec2(
-        data_a_packed16[ib].qs[is/2],
-        data_a_packed16[ib].qs[is/2+1]
-    ));
+    float d;
+    uint qs, signs;
+    if (IQ3_XXS_SB8 != 0u) {
+        const uint sb = ib >> 3u;
+        const uint bi = ib & 7u;
+        const uint body_u32 = sb * 196u + bi * 24u;
+        d = float(data_a_iq3xxs_sb8_f16[sb * 392u + 384u + bi]);
+        qs = (data_a_iq3xxs_sb8_u32[body_u32 + (iqs >> 2u)] >> (8u * (iqs & 3u))) & 0xFFu;
+        signs = data_a_iq3xxs_sb8_u32[body_u32 + 16u + ib32];
+    } else {
+        const uint is = QUANT_K_IQ3_XXS / 4 + 4 * ib32;
+        d = float(data_a_packed16[ib].d);
+        qs = (uint(data_a_packed16[ib].qs[iqs >> 1u]) >> (8u * (iqs & 1u))) & 0xFFu;
+        signs = pack32(u16vec2(
+            data_a_packed16[ib].qs[is/2],
+            data_a_packed16[ib].qs[is/2+1]
+        ));
+    }
     const float db = d * 0.5 * (0.5 + (signs >> 28));
     const uint32_t sign7 = bitfieldExtract(signs, 7 * (int(iqs / 2) % 4), 7);
     const uint sign = (sign7 | (bitCount(sign7) << 7)) >> (4 * (idx % 2));
@@ -295,11 +319,25 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const uint iqs = idx % 64;
     const uint iqh = iqs / 8;
 
-    const float d = float(data_a_packed16[ib].d);
-    const uint qs = (uint(data_a_packed16[ib].qs[iqs >> 1u]) >> (8u * (iqs & 1u))) & 0xFFu;
-    const uint qh = (uint(data_a_packed16[ib].qh[iqh >> 1u]) >> (8u * (iqh & 1u))) & 0xFFu;
-    const uint sign = (uint(data_a_packed16[ib].signs[iqs >> 2u]) >> (4u * (iqs & 3u))) & 0xFu;
-    const uint scale = (uint(data_a_packed16[ib].scales[iqh >> 2u]) >> (4u * (iqh & 3u))) & 0xFu;
+    float d;
+    uint qs, qh, sign, scale;
+    if (IQ3_S_SB8 != 0u) {
+        const uint sb = ib >> 3u;
+        const uint bi = ib & 7u;
+        const uint sb_u32 = sb * 220u;
+        const uint body_u32 = sb_u32 + bi * 26u;
+        d = float(data_a_iq3s_sb8_f16[sb * 440u + 432u + bi]);
+        qs = (data_a_iq3s_sb8_u32[body_u32 + (iqs >> 2u)] >> (8u * (iqs & 3u))) & 0xFFu;
+        qh = (data_a_iq3s_sb8_u32[body_u32 + 24u + (iqh >> 2u)] >> (8u * (iqh & 3u))) & 0xFFu;
+        sign = (data_a_iq3s_sb8_u32[body_u32 + 16u + (iqs >> 3u)] >> (4u * (iqs & 7u))) & 0xFu;
+        scale = (data_a_iq3s_sb8_u32[sb_u32 + 208u + bi] >> (4u * iqh)) & 0xFu;
+    } else {
+        d = float(data_a_packed16[ib].d);
+        qs = (uint(data_a_packed16[ib].qs[iqs >> 1u]) >> (8u * (iqs & 1u))) & 0xFFu;
+        qh = (uint(data_a_packed16[ib].qh[iqh >> 1u]) >> (8u * (iqh & 1u))) & 0xFFu;
+        sign = (uint(data_a_packed16[ib].signs[iqs >> 2u]) >> (4u * (iqs & 3u))) & 0xFu;
+        scale = (uint(data_a_packed16[ib].scales[iqh >> 2u]) >> (4u * (iqh & 3u))) & 0xFu;
+    }
     const float db = d * float(1u + 2u * scale);
     const uint32_t grid = iq3s_grid[qs | ((qh << (8 - (iqs % 8))) & 256)];
     const vec4 v = db * vec4(unpack8(grid));

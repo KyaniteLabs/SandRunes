@@ -9,6 +9,12 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
+#ifdef IQ3_XXS_SB8
+layout (binding = 0) readonly buffer ASb8Iq3XxsU64 { uvec2     data_a_iq3xxs_sb8_u64[]; };
+layout (binding = 0) readonly buffer ASb8Iq3XxsU32 { uint32_t  data_a_iq3xxs_sb8_u32[]; };
+layout (binding = 0) readonly buffer ASb8Iq3XxsF16 { float16_t data_a_iq3xxs_sb8_f16[]; };
+#endif
+
 shared f16vec4 sh_g3[256];     // 2 KB pre-decoded (g_e.x, g_e.y, g_o.x, g_o.y)
 shared uvec4 sh_smask[128];  // 2 KB pre-decoded 7-bit + parity sign masks
 
@@ -94,14 +100,26 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 
         uint ibi = a_offset + first_row * num_blocks_per_row + i;
         [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
+#ifdef IQ3_XXS_SB8
+            const uint sb = ibi >> 3u;
+            const uint bi = ibi & 7u;
+            const float d = float(data_a_iq3xxs_sb8_f16[sb * 392u + 384u + bi]);
+            const uvec2 qs2 = data_a_iq3xxs_sb8_u64[sb * 98u + bi * 12u + ib32];
+            const uint signscale = data_a_iq3xxs_sb8_u32[sb * 196u + bi * 24u + 16u + ib32];
+#else
             const float d = float(data_a_packed16[ibi].d);
             const uint signscale = pack32(u16vec2(
                 data_a_packed16[ibi].qs[QUANT_K / 8u + 2u * ib32],
                 data_a_packed16[ibi].qs[QUANT_K / 8u + 2u * ib32 + 1u]));
+#endif
             const FLOAT_TYPE db = FLOAT_TYPE(d * 0.5 * (0.5 + float(signscale >> 28u)));
             FLOAT_TYPE row_sum = FLOAT_TYPE(0);
             [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+#ifdef IQ3_XXS_SB8
+                const uint qw = ((l < 2u ? qs2.x : qs2.y) >> (16u * (l & 1u))) & 0xFFFFu;
+#else
                 const uint qw = uint(data_a_packed16[ibi].qs[4u * ib32 + l]);
+#endif
                 const f16vec4 g0 = sh_g3[qw & 0xFFu];
                 const f16vec4 g1 = sh_g3[qw >> 8u];
                 const uvec4 sm = sh_smask[bitfieldExtract(signscale, int(7u * l), 7)];
@@ -127,15 +145,24 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
     uint qs_w[NUM_ROWS];
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
+#ifdef IQ3_XXS_SB8
+        const uint sb = ibi >> 3u;
+        const uint bi = ibi & 7u;
+        const uint body_u32 = sb * 196u + bi * 24u;
+        const float d = float(data_a_iq3xxs_sb8_f16[sb * 392u + 384u + bi]);
+        const uint signscale = data_a_iq3xxs_sb8_u32[body_u32 + 16u + ib32];
+        qs_w[n] = data_a_iq3xxs_sb8_u32[body_u32 + 2u * ib32 + half_id];
+#else
         const float d = float(data_a_packed16[ibi].d);
         const uint signscale = pack32(u16vec2(
             data_a_packed16[ibi].qs[QUANT_K / 8u + 2u * ib32],
             data_a_packed16[ibi].qs[QUANT_K / 8u + 2u * ib32 + 1u]));
-        dbs[n] = FLOAT_TYPE(d * 0.5 * (0.5 + float(signscale >> 28u)));
-        s14s[n] = bitfieldExtract(signscale, int(14u * half_id), 14);
         qs_w[n] = pack32(u16vec2(
             data_a_packed16[ibi].qs[4u * ib32 + 2u * half_id],
             data_a_packed16[ibi].qs[4u * ib32 + 2u * half_id + 1u]));
+#endif
+        dbs[n] = FLOAT_TYPE(d * 0.5 * (0.5 + float(signscale >> 28u)));
+        s14s[n] = bitfieldExtract(signscale, int(14u * half_id), 14);
         ibi += num_blocks_per_row;
     }
 

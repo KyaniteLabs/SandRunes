@@ -6,7 +6,12 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef IQ3_S_SB8
+layout (binding = 0) readonly buffer ASb8Iq3SU32 { uint32_t  data_a_u32[]; };
+layout (binding = 0) readonly buffer ASb8Iq3SF16 { float16_t data_a_f16[]; };
+#else
 layout (binding = 0) readonly buffer A {block_iq3_s_packed16 data_a[];};
+#endif
 layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
 
 void main() {
@@ -23,6 +28,23 @@ void main() {
     const uint is = gl_LocalInvocationID.x % 8;
     const uint b_idx = 256 * ib + 32 * is;
 
+#ifdef IQ3_S_SB8
+    const uint sb = ib >> 3u;
+    const uint bi = ib & 7u;
+    const uint sb_u32 = sb * 220u;
+    const uint body_u32 = sb_u32 + bi * 26u;
+    const float d = float(data_a_f16[sb * 440u + 432u + bi]);
+    const uint scale_nib = (data_a_u32[sb_u32 + 208u + bi] >> (4u * is)) & 0xFu;
+    const float db = d * float(1u + 2u * scale_nib);
+    const uint qh = (data_a_u32[body_u32 + 24u + (is >> 2u)] >> (8u * (is & 3u))) & 0xFFu;
+    const uint qs_lo = data_a_u32[body_u32 + 2u * is + 0u];
+    const uint qs_hi = data_a_u32[body_u32 + 2u * is + 1u];
+    const uint sgn32 = data_a_u32[body_u32 + 16u + is];
+    [[unroll]] for (uint l = 0; l < 8; ++l) {
+        const uint qs = ((l < 4u ? qs_lo : qs_hi) >> (8u * (l & 3u))) & 0xFFu;
+        const uint gidx = qs | ((qh << (8 - l)) & 256);
+        const uint signs = (sgn32 >> (4u * l)) & 0xFu;
+#else
     const float d = float(data_a[ib].d);
     const uint scale_nib = (uint(data_a[ib].scales[is >> 2u]) >> (4u * (is & 3u))) & 0xFu;
     const float db = d * float(1u + 2u * scale_nib);
@@ -34,6 +56,7 @@ void main() {
         const uint qs = (uint(data_a[ib].qs[iqs >> 1u]) >> (8u * (iqs & 1u))) & 0xFFu;
         const uint gidx = qs | ((qh << (8 - l)) & 256);
         const uint signs = (uint(data_a[ib].signs[iqs >> 2u]) >> (4u * (iqs & 3u))) & 0xFu;
+#endif
         const u8vec4 grid = unpack8(iq3s_grid[gidx]);
         data_b[b_idx + 4 * l + 0] = D_TYPE(db * grid.x * ((signs & 1u) != 0u ? -1.0 : 1.0));
         data_b[b_idx + 4 * l + 1] = D_TYPE(db * grid.y * ((signs & 2u) != 0u ? -1.0 : 1.0));

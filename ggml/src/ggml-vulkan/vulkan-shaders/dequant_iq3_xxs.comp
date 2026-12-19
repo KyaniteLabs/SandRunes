@@ -4,7 +4,12 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef IQ3_XXS_SB8
+layout (binding = 0) readonly buffer ASb8Iq3XxsU32 { uint32_t  data_a_u32[]; };
+layout (binding = 0) readonly buffer ASb8Iq3XxsF16 { float16_t data_a_f16[]; };
+#else
 layout (binding = 0) readonly buffer A {block_iq3_xxs data_a[];};
+#endif
 layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
 
 void main() {
@@ -20,8 +25,17 @@ void main() {
 
     const uint is = gl_LocalInvocationID.x % 8;
     const uint b_idx = 256 * ib + 32 * is;
-    const uint s_idx = QUANT_K / 4 + 4 * is;
 
+#ifdef IQ3_XXS_SB8
+    const uint sb = ib >> 3u;
+    const uint bi = ib & 7u;
+    const uint body_u32 = sb * 196u + bi * 24u;
+    const float d = float(data_a_f16[sb * 392u + 384u + bi]);
+    const uint signscale = data_a_u32[body_u32 + 16u + is];
+    const uint qs_lo = data_a_u32[body_u32 + 2u * is + 0u];
+    const uint qs_hi = data_a_u32[body_u32 + 2u * is + 1u];
+#else
+    const uint s_idx = QUANT_K / 4 + 4 * is;
     const float d = float(data_a[ib].d);
     uint signscale = pack32(u8vec4(
         data_a[ib].qs[s_idx + 0],
@@ -29,14 +43,21 @@ void main() {
         data_a[ib].qs[s_idx + 2],
         data_a[ib].qs[s_idx + 3]
     ));
+#endif
     const float db = d * (0.5 + (signscale >> 28)) * 0.5;
 
     [[unroll]] for (uint l = 0; l < 4; ++l) {
         const uint sign7 = bitfieldExtract(signscale, 7 * int(l), 7);
         // Restore parity bit.
         const uint sign8 = sign7 | (bitCount(sign7) << 7);
+#ifdef IQ3_XXS_SB8
+        const uint qw = ((l < 2u ? qs_lo : qs_hi) >> (16u * (l & 1u))) & 0xFFFFu;
+        const uint qs0 = qw & 0xFFu;
+        const uint qs1 = qw >> 8u;
+#else
         const uint qs0 = data_a[ib].qs[8 * is + 2 * l];
         const uint qs1 = data_a[ib].qs[8 * is + 2 * l + 1];
+#endif
         const u8vec4 grid0 = unpack8(iq3xxs_grid[qs0]);
         const u8vec4 grid1 = unpack8(iq3xxs_grid[qs1]);
         data_b[b_idx + 8 * l + 0] = D_TYPE(db * grid0.x * ((sign8 & 1) != 0 ? -1.0 : 1.0));

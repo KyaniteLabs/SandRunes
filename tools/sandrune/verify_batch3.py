@@ -643,15 +643,32 @@ def verify_iq_single_binding0(shdir: Path, overrides: dict[str, str] | None = No
         ("DATA_A_IQ3_XXS", "A_PACKED16", "data_a_packed16"),
         ("DATA_A_IQ3_S", "A_PACKED16", "data_a_packed16"),
     ]
+    mm_sb8_aliases = {
+        "DATA_A_IQ3_XXS": {
+            ("A_IQ3_XXS_SB8_U32", "uint32_t", "data_a_iq3xxs_sb8_u32"),
+            ("A_IQ3_XXS_SB8_U16", "uint16_t", "data_a_iq3xxs_sb8_u16"),
+            ("A_IQ3_XXS_SB8_F16", "float16_t", "data_a_iq3xxs_sb8_f16"),
+        },
+        "DATA_A_IQ3_S": {
+            ("A_IQ3_S_SB8_U32", "uint32_t", "data_a_iq3s_sb8_u32"),
+            ("A_IQ3_S_SB8_F16", "float16_t", "data_a_iq3s_sb8_f16"),
+        },
+    }
     for macro, exp_blk, exp_var in mm_strict:
         for mode_tag, mdefs in (("dense", {}), ("mmid", {"MUL_MAT_ID": "1"})):
             defs = {**mm_common, macro: "1", **mdefs}
             pre, _, env, fmac = preprocess_glsl_with_sources("mul_mm.comp", defs, shdir, overrides)
             b0, body_no_decls = extract_binding0_buffers(pre, env, fmac)
-            require(len(b0) == 1, f"mul_mm.comp ({macro}, {mode_tag}): expected 1 active binding=0 buffer, got {b0}")
+            allowed_extra = mm_sb8_aliases.get(macro, set())
+            b0_set = set(b0)
+            b0_core = [entry for entry in b0 if entry not in allowed_extra]
             require(
-                b0[0][0] == exp_blk and b0[0][2] == exp_var,
-                f"mul_mm.comp ({macro}, {mode_tag}): expected ({exp_blk}, {exp_var}), got {b0[0]}",
+                len(b0_core) == 1 and b0_set.issubset({b0_core[0]} | allowed_extra),
+                f"mul_mm.comp ({macro}, {mode_tag}): expected 1 core binding=0 buffer (+ optional SB8 aliases), got {b0}",
+            )
+            require(
+                b0_core[0][0] == exp_blk and b0_core[0][2] == exp_var,
+                f"mul_mm.comp ({macro}, {mode_tag}): expected ({exp_blk}, {exp_var}), got {b0_core[0]}",
             )
             require("data_a[" not in body_no_decls, f"mul_mm.comp ({macro}, {mode_tag}): unexpected data_a[] usage")
             refs = find_referenced_buffer_vars(body_no_decls, [exp_var])
