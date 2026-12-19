@@ -275,6 +275,9 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
         "tools/sandrune/model_recommender.py",
         "tools/sandrune/code_mode.py",
         "tools/sandrune/mesh.py",
+        "tools/sandrune/mesh_node.py",
+        "tools/sandrune/mesh_router.py",
+        "tools/sandrune/mesh_split.py",
         "tools/sandrune/mcp_bridge.py",
         "tools/sandrune/ui_server.py",
         "tools/sandrune/ui_assets/index.html",
@@ -378,15 +381,29 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
 
         ui_issues: list[str] = []
         if not _has_entry_guard(
-            fn_nodes.get("create_ui_server"), 4, {"_is_loopback_bind_host"},
+            fn_nodes.get("create_ui_server"), 6, {"_is_loopback_bind_host"},
             allow_raise_only=True, require_negated=True,
         ):
             ui_issues.append("create_ui_server missing early 'if not _is_loopback_bind_host' raise guard")
-        for handler in ("_handle_read", "_handle_code_post", "_handle_chat_stream", "_handle_peers_post"):
+        if not _has_entry_guard(
+            fn_nodes.get("_peer_allowed"), 5, {"_is_loopback_peer"}, require_negated=False,
+        ) or not _has_entry_guard(
+            fn_nodes.get("_peer_allowed"), 5, {"allow_tailnet"}, require_negated=True,
+        ):
+            ui_issues.append("_peer_allowed missing early '_is_loopback_peer' / 'if not allow_tailnet' fail-closed guards")
+        for handler in (
+            "_handle_read",
+            "_handle_code_post",
+            "_handle_chat_stream",
+            "_handle_peers_post",
+            "_handle_mesh_control_post",
+            "_handle_auth_login",
+            "_handle_auth_logout",
+        ):
             if not _has_entry_guard(
-                fn_nodes.get(handler), 1, {"_is_loopback_peer"}, require_negated=True,
+                fn_nodes.get(handler), 1, {"_is_loopback_peer", "_peer_allowed"}, require_negated=True,
             ):
-                ui_issues.append(f"{handler} missing first-statement 'if not _is_loopback_peer' return guard")
+                ui_issues.append(f"{handler} missing first-statement 'if not _is_loopback_peer/_peer_allowed' return guard")
         if not _has_entry_guard(
             fn_nodes.get("_handle_stt"), 3, {"client_address"}, require_neq=True,
         ):
@@ -394,7 +411,7 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
         if ui_issues:
             fail(errors, "ui_server.py loopback entry-guard check failed: " + "; ".join(ui_issues))
         else:
-            ok("ui_server.py loopback bind & peer entry-guard invariants verified by AST")
+            ok("ui_server.py loopback/tailnet bind & peer entry-guard invariants verified by AST")
 
     # 5. Keep AGENTS.md under 25 KB so harness context loading never truncates verification gates
     agents_md = REPO / "AGENTS.md"

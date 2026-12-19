@@ -337,6 +337,17 @@ code{font:1em var(--font-mono)}
 .think-box summary{background:var(--euv-cyan-soft);cursor:pointer;padding:12px;font:700 13px/1.6 var(--font-mono);color:var(--euv-cyan)}
 #webThinkMeta{color:var(--ink-muted)}
 #webThinkTxt{max-height:18rem;overflow:auto;color:var(--secondary-ink);border:0}
+.mKpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin:10px 0 14px}
+.mTopo{border:1px solid var(--rim);background:var(--well);padding:8px;overflow-x:auto}
+.mTopo svg{width:100%;min-width:560px;height:auto}
+.mNode{cursor:pointer}
+.mSplit{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:12px;margin-top:12px}
+.mTblWrap{overflow-x:auto;border:1px solid var(--rule);background:var(--well)}
+.mTbl td,.mTbl th{padding:7px 8px;font-size:12px;white-space:nowrap}
+.mRow{cursor:pointer}
+.mRow:hover{background:var(--surface-hi)}
+.mAct{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+@media(max-width:780px){.mSplit{grid-template-columns:1fr}}
 table{width:100%;border-collapse:collapse;font:13px var(--font-mono)}
 th,td{text-align:left;padding:8px;border-bottom:1px solid var(--rule)}
 @media(max-width:520px){
@@ -383,6 +394,7 @@ const icons={
  overview:'<path d="M2 12h4l3-9 5.2 18 3.1-12 1.8 3H22"/>',
  models:'<path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/>',
  fleet:'<rect x="8" y="2" width="8" height="6" rx="1.4"/><rect x="2" y="16" width="7" height="6" rx="1.4"/><rect x="15" y="16" width="7" height="6" rx="1.4"/><path d="M12 8v4m-6.5 4v-4h13v4"/>',
+ mesh:'<circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.5 11l9-4M7.5 13l9 4M19 8.5v7"/>',
  evolve:'<path d="M3 17 10 10l4 4 7-8m-6 0h6v6"/><circle cx="3" cy="17" r="1.5"/>',
  runner:'<path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="m7 10 3 2-3 2m5 0h5"/>',
  down:'<path d="m6 9 6 6 6-6"/>',
@@ -406,7 +418,7 @@ function saveTheme(isDark){
  try{localStorage.setItem('sandrune_theme',isDark?'dark':'light')}catch(_){}
 }
 
-const tabsMap={overview:'Overview',models:'Models',fleet:'Fleet',evolve:'Evolve',runner:'Chat'}
+const tabsMap={overview:'Overview',models:'Models',mesh:'Mesh',fleet:'Fleet',evolve:'Evolve',runner:'Chat'}
 const REC_TASKS=[['general','General'],['coding','Coding'],['reasoning','Reasoning'],['vision','Vision'],['edge','Edge']]
 const REC_CTXS=[[4096,'4k'],[8192,'8k'],[16384,'16k'],[32768,'32k'],[65536,'64k']]
 const REC_TPS=[[15,'15 t/s'],[25,'25 t/s'],[40,'40 t/s']]
@@ -443,6 +455,25 @@ const state={
  runnerOnline:false,
  runnerModels:[],
  meshPeers:[],
+ meshTopo:null,
+ meshCalls:{active:[],recent:[],totals:{}},
+ meshCtrl:{disabled_nodes:[],circuit_breakers:{},route_overrides:{}},
+ meshSse:'off',
+ meshSelId:'',
+ meshFilter:'all',
+ meshPaused:false,
+ meshCallIdx:-1,
+ meshModelSel:'',
+ meshMsg:'',
+ splitData:null,
+ splitSize:'20G',
+ splitCtx:8192,
+ splitStrat:'auto',
+ splitDerp:false,
+ splitBusy:false,
+ uiAuthReq:false,
+ uiAuthTok:'',
+ uiAuthMsg:'',
  selectedPeerId:'',
  peerAddAddr:'',
  peerAddName:'',
@@ -1227,6 +1258,7 @@ function liveHostStrip(){
   <span class="metaItem">Memory <b>${(mem.available_gib||0).toFixed(1)} / ${(mem.total_gib||0).toFixed(1)} GiB avail</b></span>
   <span class="metaItem">Power <b>${esc(pwr)} \xb7 ${esc(watts)}</b></span>
   <span class="metaItem">Services <b>${runUnits}/${units.length} running</b></span>
+  ${state.meshTopo&&state.meshTopo.counts?`<span class="metaItem">Mesh <b>${state.meshTopo.counts.serving||0} srv / ${state.meshTopo.counts.standby||0} sby / ${state.meshTopo.counts.client_only||0} cli</b></span>`:''}
  </div>`
 }
 
@@ -1393,6 +1425,140 @@ function modelsView(){
  </div>`
 }
 
+function meshNodes(){return state.meshTopo&&Array.isArray(state.meshTopo.nodes)?state.meshTopo.nodes:[]}
+function meshSparkSvg(vals){
+ const arr=(Array.isArray(vals)?vals:[]).filter(v=>typeof v==='number'&&v>0)
+ if(!arr.length)return '<svg class="sparkSvg" viewBox="0 0 180 34" aria-label="Decode sparkline"><line x1="0" y1="32" x2="180" y2="32" stroke="var(--rule)"/></svg>'
+ const maxV=Math.max(10,...arr),step=arr.length>1?180/(arr.length-1):180
+ const pts=arr.map((v,i)=>`${(i*step).toFixed(1)},${(32-(v/maxV)*28).toFixed(1)}`).join(' ')
+ return `<svg class="sparkSvg" viewBox="0 0 180 34" aria-label="Decode throughput sparkline"><line x1="0" y1="32" x2="180" y2="32" stroke="var(--rule)"/><polyline fill="none" stroke="var(--euv-cyan)" stroke-width="1.8" points="${pts}"/><text x="2" y="10" fill="var(--ink-muted)" font-size="9" font-family="var(--font-mono)">${maxV.toFixed(0)} t/s</text></svg>`
+}
+function meshColor(n,activeSet){
+ if(n.drained||(n.circuit&&!n.circuit.half_open))return 'var(--fault)'
+ if(activeSet.has(n.id)||activeSet.has(n.node_id))return 'var(--euv-cyan)'
+ if(n.role==='serving'&&n.online)return 'var(--roof-ok)'
+ if(n.role==='rpc-worker')return 'var(--euv-cyan)'
+ if(n.role==='standby')return 'var(--dune-gold)'
+ return 'var(--ink-muted)'
+}
+function meshTopoSvg(nodes,activeSet,ctrl){
+ const clients=nodes.filter(n=>n.role==='client-only')
+ const compute=nodes.filter(n=>['serving','rpc-worker','standby'].includes(n.role))
+ const other=nodes.filter(n=>n.role==='tailnet-peer')
+ const rows=Math.max(1,clients.length,compute.length)
+ const H=Math.max(200,48+rows*56)
+ const rY=H/2-26
+ const cbN=Object.keys(ctrl.circuit_breakers||{}).length
+ const ovr=ctrl.route_overrides&&ctrl.route_overrides.default?'PIN':'AUTO'
+ const box=(x,y,w,h,n,idx)=>{
+  const col=meshColor(n,activeSet),sel=state.meshSelId===n.id
+  const sub=n.role==='serving'?(n.active_model||'serving'):(n.role==='rpc-worker'?('rpc:'+((n.rpc&&n.rpc.port)||50052)):(n.role==='client-only'?'client-only':n.status))
+  const tag=(n.link_mode||'').startsWith('relay:')?'DERP':(n.link_mode==='direct'?'DIR':(n.is_local?'LOC':(n.transport||'').toUpperCase()))
+  return `<g class="mNode" role="button" tabindex="0" data-focus-id="mnode-${idx}" data-mnode="${esc(n.id)}" aria-label="${esc(n.name+' '+n.role)}"><rect x="${x}" y="${y}" width="${w}" height="${h}" fill="var(--surface)" stroke="${sel?'var(--copper)':col}" stroke-width="${sel?2.2:1.3}"/><rect x="${x}" y="${y}" width="4" height="${h}" fill="${col}"/><text x="${x+10}" y="${y+16}" fill="var(--ink)" font-size="11" font-weight="700" font-family="var(--font-mono)">${esc(String(n.name).slice(0,20))}</text><text x="${x+10}" y="${y+31}" fill="var(--ink-muted)" font-size="10" font-family="var(--font-mono)">${esc(String(sub).slice(0,22))}</text><text x="${x+w-8}" y="${y+16}" text-anchor="end" fill="${col}" font-size="9" font-family="var(--font-mono)">${esc(tag)}</text></g>`
+ }
+ let g='',idx=0
+ clients.forEach((n,i)=>{
+  const y=24+i*56
+  g+=`<path d="M188 ${y+21} C225 ${y+21} 230 ${rY+26} 262 ${rY+26}" fill="none" stroke="var(--rule)" stroke-width="1.2"/>`
+  g+=box(12,y,176,42,n,idx++)
+ })
+ if(!clients.length){
+  g+=`<path d="M188 ${rY+26} L262 ${rY+26}" stroke="var(--rule)" stroke-width="1.2"/><rect x="12" y="${rY+5}" width="176" height="42" fill="var(--surface)" stroke="var(--rule)"/><text x="22" y="${rY+23}" fill="var(--ink)" font-size="11" font-family="var(--font-mono)">CLI / Web / Mobile</text><text x="22" y="${rY+37}" fill="var(--ink-muted)" font-size="10" font-family="var(--font-mono)">Clients (P0)</text>`
+ }
+ g+=`<rect x="262" y="${rY}" width="166" height="52" fill="var(--surface-hi)" stroke="var(--copper)" stroke-width="1.6"/><text x="272" y="${rY+18}" fill="var(--dune-gold)" font-size="11" font-weight="700" font-family="var(--font-mono)">MESH ROUTER</text><text x="272" y="${rY+34}" fill="var(--ink-muted)" font-size="10" font-family="var(--font-mono)">${ovr} | ${cbN} open CB</text><text x="272" y="${rY+46}" fill="var(--euv-cyan)" font-size="9" font-family="var(--font-mono)">${activeSet.size} active | prefix-LRU</text>`
+ compute.forEach((n,i)=>{
+  const y=24+i*56,col=meshColor(n,activeSet),act=activeSet.has(n.id)
+  const dash=(n.link_mode||'').startsWith('relay:')?'stroke-dasharray="4 3"':''
+  g+=`<path d="M428 ${rY+26} C460 ${rY+26} 465 ${y+21} 498 ${y+21}" fill="none" stroke="${col}" stroke-width="${act?2.4:1.3}" ${dash}/>`
+  g+=box(498,y,210,42,n,idx++)
+ })
+ const otLbl=other.length?`Tailnet peers (no beacon): ${other.slice(0,5).map(x=>x.name).join(', ')}${other.length>5?' +'+(other.length-5):''}`:'No non-SandRunes Tailnet peers'
+ return `<div class="mTopo"><svg viewBox="0 0 720 ${H}" role="img" aria-label="Live SandRunes mesh topology">${g}</svg><div class="caption" style="margin-top:6px">${esc(otLbl)}</div></div>`
+}
+function meshView(){
+ if(state.uiAuthReq){
+  return `<div class="sheet"><div class="emptyBox"><b>Tailnet UI locked</b>Enter the bearer token printed by <code>sandrune ui serve --tailnet</code>.<div class="runnerHead" style="margin-top:10px"><input data-focus-id="ui-auth-tok" class="fieldInp" type="password" data-ui-auth="tok" value="${esc(state.uiAuthTok)}" placeholder="sr_ui_..." aria-label="UI unlock token" style="min-height:44px;flex:1"><button data-focus-id="action-ui-unlock" class="cta" data-action="ui-unlock">Unlock</button></div>${state.uiAuthMsg?`<p>${esc(state.uiAuthMsg)}</p>`:''}</div></div>`
+ }
+ const nodes=meshNodes(),t=state.meshTopo||{},c=t.counts||{},ts=t.tailscale||{},ctrl=state.meshCtrl||{}
+ const calls=state.meshCalls||{},tot=calls.totals||t.kpi||{},act=Array.isArray(calls.active)?calls.active:[]
+ const activeSet=new Set(act.map(x=>x.node_id))
+ const okPct=tot.window_calls>0?((100*(tot.ok||0))/tot.window_calls).toFixed(1)+'%':'100.0%'
+ const hot=nodes.reduce((m,n)=>typeof n.thermal_c==='number'&&(m==null||n.thermal_c>m)?n.thermal_c:m,null)
+ const sb=nodes.reduce((a,n)=>a+(n.slots_busy||0),0),st=nodes.reduce((a,n)=>a+(n.slots_total||0),0)
+ const sel=nodes.find(n=>n.id===state.meshSelId)||nodes[0]||null
+ if(sel&&!state.meshSelId)state.meshSelId=sel.id
+ const recent=(Array.isArray(calls.recent)?calls.recent:[]).filter(r=>{
+  if(state.meshFilter==='failover')return !!r.failover
+  if(state.meshFilter==='error')return (r.status||0)>=400
+  if(state.meshFilter==='stream')return !!r.stream
+  return true
+ })
+ const selAv=sel&&Array.isArray(sel.available_models)?sel.available_models:[]
+ if(selAv.length&&!selAv.some(m=>m.name===state.meshModelSel))state.meshModelSel=selAv[0].name
+ const selRoleNext=sel&&sel.role_mode==='client-only'?'auto':'client-only'
+ const isOvr=sel&&ctrl.route_overrides&&ctrl.route_overrides.default===sel.id
+ const sd=state.splitData,rec=sd&&sd.recommended_plan
+ return `<div class="sheet">
+  <div class="runnerHead" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+   <div class="caption">${icon('mesh',15)} Mesh Command Deck \xb7 ${ts.available?esc((ts.online_count||0)+'/'+(ts.total_count||0)+' Tailnet'):'LAN / Local'}</div>
+   <div class="mAct" style="margin:0">
+    <span class="pill ${state.meshSse==='live'?'':'offline'}"><i></i>${state.meshSse==='live'?'LIVE SSE':'POLL'}</span>
+    <button data-focus-id="m-refresh" class="ghostBtn" data-action="mesh-refresh">${icon('refresh',14)}<span>Refresh</span></button>
+    <button data-focus-id="m-clear-cb" class="ghostBtn" data-action="mesh-clear-all">Clear CBs</button>
+    <button data-focus-id="m-reset-ovr" class="ghostBtn" data-action="mesh-reset">Reset</button>
+   </div>
+  </div>
+  <div class="mKpi">
+   <div class="statCard"><small>Fleet Roles</small><b>${c.serving||0} srv \xb7 ${c.standby||0} sby</b><span class="caption">${c.rpc_worker||0} rpc \xb7 ${c.client_only||0} cli \xb7 ${c.tailnet_other||0} other</span></div>
+   <div class="statCard"><small>Calls (${tot.window_calls||0})</small><b>${okPct}</b><span class="caption">${act.length} live \xb7 ${tot.failovers||0} fo \xb7 ${tot.errors||0} err</span></div>
+   <div class="statCard"><small>Throughput</small><b>${tot.latest_tps!=null?tot.latest_tps.toFixed(1)+' t/s':'--'}</b>${meshSparkSvg(tot.spark_tps)}</div>
+   <div class="statCard"><small>Thermal &amp; Slots</small><b>${hot!=null?hot.toFixed(1)+'C':'--'}</b><span class="caption">${sb}/${st} slots busy</span></div>
+  </div>
+  ${meshTopoSvg(nodes,activeSet,ctrl)}
+  <div class="mSplit">
+   <div class="aBox" style="padding:12px">
+    <div class="asideHead">[ NODE INSPECTOR ]</div>
+    ${sel?`<div><b>${esc(sel.name)}</b> <span class="badge ${sel.role==='serving'?'ok':(sel.role==='client-only'?'':'warn')}">${esc(sel.role)}</span> <span class="badge">${esc(sel.discovery_mode||'')}</span>${sel.drained?' <span class="badge err">DRAINED</span>':''}${sel.circuit?' <span class="badge err">CB OPEN</span>':''}</div>
+    <p class="caption" style="margin:6px 0">${esc(sel.host)}:${esc(sel.port)} \xb7 ${esc(sel.link_mode||'unknown')} \xb7 ${esc(sel.engine||'no engine')} ${esc(sel.sandrune_version||'')}<br>HW: ${esc(sel.gpu||sel.os||'unknown')} ${sel.safe_budget_gib!=null?' \xb7 '+sel.safe_budget_gib+' GiB safe':''} ${sel.thermal_c!=null?' \xb7 '+sel.thermal_c+'C':''}</p>
+    <div class="mAct">
+     ${sel.role==='serving'?`<button data-focus-id="m-drain" class="ghostBtn" data-action="mesh-drain" data-nid="${esc(sel.id)}" data-dis="${sel.drained?'0':'1'}">${sel.drained?'Enable':'Drain'}</button>`:''}
+     ${sel.circuit?`<button data-focus-id="m-cb-one" class="ghostBtn" data-action="mesh-clear-one" data-nid="${esc(sel.id)}">Clear CB</button>`:''}
+     ${sel.role==='serving'?`<button data-focus-id="m-pin" class="ghostBtn" data-action="mesh-pin" data-nid="${esc(isOvr?'auto':sel.id)}">${isOvr?'Unpin':'Pin default'}</button><button data-focus-id="m-chat" class="cta" data-action="mesh-chat" data-nid="${esc(sel.id)}">Test Chat</button>`:''}
+     ${sel.control_enabled?`<button data-focus-id="m-role" class="ghostBtn" data-action="mesh-role" data-nid="${esc(sel.id)}" data-rmode="${selRoleNext}">Set ${selRoleNext}</button><button data-focus-id="m-rpc" class="ghostBtn" data-action="${sel.rpc&&sel.rpc.active?'mesh-rpc-stop':'mesh-rpc-start'}" data-nid="${esc(sel.id)}">${sel.rpc&&sel.rpc.active?'Stop RPC':'Start RPC'}</button>`:''}
+    </div>
+    ${sel.control_enabled&&sel.role!=='client-only'?`<div class="runnerHead" style="margin-top:8px"><select data-focus-id="m-mdl-sel" class="recSel" data-mesh="modelSel" aria-label="Model to start or swap">${selAv.map(m=>`<option value="${esc(m.name)}" ${state.meshModelSel===m.name?'selected':''}>${esc(m.name)} (${m.size_gib}G)</option>`).join('')}</select><button data-focus-id="m-mdl-swap" class="ghostBtn" data-action="mesh-swap" data-nid="${esc(sel.id)}">Start/Swap</button><button data-focus-id="m-mdl-stop" class="ghostBtn" data-action="mesh-stop" data-nid="${esc(sel.id)}">Stop</button></div>`:''}
+    ${state.meshMsg?`<div class="caption" style="margin-top:6px">${esc(state.meshMsg)}</div>`:''}`:'<div class="caption">No nodes discovered yet. Start <code>sandrune node</code> or click Refresh.</div>'}
+   </div>
+   <div class="aBox" style="padding:12px">
+    <div class="asideHead">[ SPLIT PREVIEW // ggml-rpc ]</div>
+    <div class="runnerHead" style="gap:6px;flex-wrap:wrap">
+     <input data-focus-id="sp-size" class="fieldInp" data-split="size" value="${esc(state.splitSize)}" placeholder="20G or model" aria-label="Model size or name" style="min-height:44px;width:96px">
+     <select data-focus-id="sp-strat" class="recSel" data-split="strat" aria-label="Split strategy">${['auto','min-latency','balanced-pipeline','memory-weighted'].map(s=>`<option value="${s}" ${state.splitStrat===s?'selected':''}>${s}</option>`).join('')}</select>
+     <button data-focus-id="sp-run" class="ghostBtn" data-action="split-preview" ${state.splitBusy?'disabled':''}>${state.splitBusy?'...':'Preview'}</button>
+    </div>
+    ${rec?`<div class="caption" style="margin-top:6px"><b>${esc(rec.strategy)}</b> \xb7 est ${rec.est_tg_tps} t/s \xb7 net ${rec.network_overhead_pct}% \xb7 ${rec.node_count} node(s)</div>
+    ${rec.allocations.map(a=>`<div class="caption">${esc(a.name)}: L${a.layers_start}-${a.layers_end} [${esc(a.link_label)}] ${a.mem_delta_gib}G (${a.mem_after_free_gib}G free)</div>`).join('')}
+    <div class="cmdRow" style="margin-top:6px"><code>${esc(rec.serve_cmd)}</code><button data-focus-id="sp-copy" class="copyBtn" data-copy="${esc(rec.serve_cmd)}" aria-label="Copy serve command">${icon('copy',13)}</button></div>`
+    :(sd?'<div class="caption" style="margin-top:6px">No feasible placement across discovered nodes.</div>':'<div class="caption" style="margin-top:6px">Preview layer splitting, memory deltas, and RDMA/LAN vs DERP links before loading.</div>')}
+    ${sd&&sd.excluded_nodes&&sd.excluded_nodes.length?`<div class="caption">Pruned: ${esc(sd.excluded_nodes.map(x=>x.name+' ('+x.reason+')').join(', '))}</div>`:''}
+   </div>
+  </div>
+  <div class="runnerHead" style="justify-content:space-between;margin-top:14px;flex-wrap:wrap;gap:8px">
+   <div class="filters" style="margin:0">
+    ${[['all','All'],['failover','Failovers'],['error','Errors'],['stream','Stream']].map(([k,lbl])=>`<button data-focus-id="mf-${k}" data-mf="${k}" aria-pressed="${state.meshFilter===k}">${lbl}</button>`).join('')}
+   </div>
+   <button data-focus-id="m-pause" class="ghostBtn" data-action="mesh-pause">${state.meshPaused?'Resume feed':'Pause feed'}</button>
+  </div>
+  <div class="mTblWrap"><table class="mTbl"><thead><tr><th>Time</th><th>Route</th><th>Node / Model</th><th>Status</th><th>Tok (cache)</th><th>t/s</th><th>TTFT / Lat</th><th>FO</th></tr></thead><tbody>
+   ${recent.length?recent.slice(0,25).map((r,i)=>{
+    const cp=r.prompt_tokens>0&&r.cached_tokens>0?Math.round(100*r.cached_tokens/r.prompt_tokens)+'%':''
+    return `<tr class="mRow" data-call-idx="${i}"><td>${esc((r.ts||'').slice(11,19))}</td><td>${esc(r.route)}</td><td>${esc(r.node)} / ${esc(String(r.model||'').slice(0,22))}</td><td>${esc(r.status)}</td><td>${r.prompt_tokens||0}/${r.completion_tokens||0}${cp?' ('+cp+')':''}</td><td>${r.tok_per_sec!=null?r.tok_per_sec.toFixed(1):'-'}</td><td>${r.ttft_ms!=null?r.ttft_ms.toFixed(0):'-'}/${(r.latency_ms||0).toFixed(0)}ms</td><td>${esc(r.failover||'-')}</td></tr>`
+   }).join(''):'<tr><td colspan="8" class="caption">No calls logged yet. Send a prompt in Chat to illuminate the mesh.</td></tr>'}
+  </tbody></table></div>
+  ${state.meshCallIdx>=0&&recent[state.meshCallIdx]?`<div class="emptyBox" style="margin-top:8px"><b>Call ${esc(recent[state.meshCallIdx].call_id)}</b> ${esc(recent[state.meshCallIdx].error||recent[state.meshCallIdx].prompt_preview||'')}</div>`:''}
+ </div>`
+}
+
 function fleetView(){
  const all=fleetMachines()
  const items=all.map((m,i)=>[i,m]).filter(([,m])=>{
@@ -1468,15 +1634,16 @@ function cmHead(){
  const statusTxt=peer
   ?(peer.online?`Fleet \xb7 ${peer.name} [${peer.transport}]`:`Fleet offline \xb7 ${peer.name}`)
   :(state.runnerOnline?'llama-server reachable':'llama-server offline')
- const peerOpts=state.meshPeers.filter(p=>!p.is_local).map(p=>{
+ const peerOpts=meshNodes().filter(p=>p.role==='serving'&&!p.is_local).concat(state.meshPeers.filter(p=>!p.is_local&&!meshNodes().some(n=>n.id===p.id))).map(p=>{
   const mdl=p.active_model||(p.models&&p.models[0])||'no model'
   const lat=p.latency_ms!=null?` \xb7 ${p.latency_ms}ms`:''
+  const lk=(p.link_mode||'').startsWith('relay:')?' [DERP]':(p.link_mode==='direct'?' [direct]':'')
   const st=p.online?'':` (${p.status})`
-  return `<option value="${esc(p.id)}" ${state.selectedPeerId===p.id?'selected':''}>${esc(p.name)} [${esc(p.transport)}] \xb7 ${esc(mdl)}${esc(lat)}${esc(st)}</option>`
+  return `<option value="${esc(p.id)}" ${state.selectedPeerId===p.id?'selected':''}>${esc(p.name)} [${esc(p.transport)}]${lk} \xb7 ${esc(mdl)}${esc(lat)}${esc(st)}</option>`
  }).join('')
  return `<div class="runnerHead">
    <span class="pill ${peerReady?'':'offline'}"><i></i>${esc(statusTxt)}</span>
-   ${state.cmMode==='prompt'?`<label class="recCtl" style="text-transform:none;letter-spacing:0">node <select data-focus-id="mesh-peer" class="recSel" data-mesh="peer" aria-label="Inference node (local or fleet mesh peer)"><option value="" ${!state.selectedPeerId?'selected':''}>Local (${esc(state.runnerUrl.replace(/^https?:\/\//,''))})</option>${peerOpts}</select></label>`:''}
+   ${state.cmMode==='prompt'?`<label class="recCtl" style="text-transform:none;letter-spacing:0">node <select data-focus-id="mesh-peer" class="recSel" data-mesh="peer" aria-label="Inference node (local or fleet mesh peer)"><option value="" ${!state.selectedPeerId?'selected':''}>Local (${esc(state.runnerUrl.replace(/^https?:\/\//,''))})</option><option value="__auto__" ${state.selectedPeerId==='__auto__'?'selected':''}>Auto (Smart Fleet Router)</option>${peerOpts}</select></label>`:''}
    ${!peer?`<label class="recCtl" style="text-transform:none;letter-spacing:0">endpoint <input data-focus-id="runner-url" class="fieldInp" data-runner="url" value="${esc(state.runnerUrl)}" placeholder="http://127.0.0.1:8080" aria-label="Local llama-server endpoint" style="min-height:44px;width:auto;min-width:160px;max-width:100%"></label>`:''}
    <button data-focus-id="action-probe-runner" class="ghostBtn" data-action="probe-runner">${icon('refresh',14)}<span>${peer?'Refresh mesh':'Check endpoint'}</span></button>
   </div>
@@ -1763,7 +1930,7 @@ function paint(focusSel){
  updatePlateMode()
  renderBar()
  const navHtml=Object.entries(tabsMap).map(([k,v])=>`<button data-focus-id="ws-${k}" data-ws="${k}" aria-pressed="${state.ws===k}">${icon(k,16)}<span>${v}</span></button>`).join('')
- const bodyHtml=state.ws==='overview'?overviewView():state.ws==='models'?modelsView():state.ws==='fleet'?fleetView():state.ws==='evolve'?evolveView():codeModeView()
+ const bodyHtml=state.ws==='overview'?overviewView():state.ws==='models'?modelsView():state.ws==='mesh'?meshView():state.ws==='fleet'?fleetView():state.ws==='evolve'?evolveView():codeModeView()
  const wsTag=(tabsMap[state.ws]||'Overview').toUpperCase()
  $('#stage').innerHTML=`<section class="machine">${asciiRail('SANDRUNES // '+wsTag,'GUI v6.0')}<nav class="tools" aria-label="Workspace">${navHtml}<span class="serial">OPT-IN <i></i> ASCII</span></nav>${bodyHtml}${asciiRail('','127.0.0.1 // LOCAL',true)}</section>`
  state.dispose.push(mountArt())
@@ -1788,6 +1955,58 @@ async function fetchJson(url,opts){
  return j
 }
 
+let meshEs=null
+function closeMeshSSE(){if(meshEs){try{meshEs.close()}catch(_){}meshEs=null}state.meshSse='off'}
+function connectMeshSSE(){
+ if(location.protocol==='file:'||typeof EventSource!=='function'||state.uiAuthReq){state.meshSse='poll';return}
+ closeMeshSSE()
+ try{
+  meshEs=new EventSource('/api/mesh/stream')
+  state.meshSse='poll'
+  meshEs.onopen=()=>{state.meshSse='live';if(state.ws==='mesh')paint()}
+  meshEs.addEventListener('snapshot',e=>{try{const d=JSON.parse(e.data);state.meshCalls=d;if(d.control)state.meshCtrl=d.control;state.meshSse='live';if(state.ws==='mesh')paint()}catch(_){}})
+  meshEs.addEventListener('call_start',e=>{try{const c=JSON.parse(e.data);state.meshCalls.active=[c,...(state.meshCalls.active||[]).filter(x=>x.call_id!==c.call_id)];if(state.ws==='mesh'&&!state.meshPaused)paint()}catch(_){}})
+  meshEs.addEventListener('call_done',e=>{try{const c=JSON.parse(e.data);state.meshCalls.active=(state.meshCalls.active||[]).filter(x=>x.call_id!==c.call_id);if(!state.meshPaused)state.meshCalls.recent=[c,...(state.meshCalls.recent||[])].slice(0,500);if(state.ws==='mesh')paint()}catch(_){}})
+  meshEs.addEventListener('control',e=>{try{state.meshCtrl=JSON.parse(e.data);if(state.ws==='mesh')paint()}catch(_){}})
+  meshEs.addEventListener('topology',()=>{if(state.ws==='mesh')refreshMeshTopo(true)})
+  meshEs.onerror=()=>{closeMeshSSE();state.meshSse='poll'}
+ }catch(_){state.meshSse='poll'}
+}
+async function refreshMeshTopo(force){
+ if(location.protocol==='file:')return
+ try{
+  const [tp,cl]=await Promise.all([fetchJson(force?'/api/mesh/topology?refresh=1':'/api/mesh/topology'),fetchJson('/api/mesh/calls')])
+  state.uiAuthReq=false;state.meshTopo=tp;if(tp.control)state.meshCtrl=tp.control;state.meshCalls=cl
+ }catch(err){
+  if(String(err&&err.message||err).includes('HTTP 401'))state.uiAuthReq=true
+ }
+ paint()
+}
+async function runSplitPreview(){
+ state.splitBusy=true;paint()
+ try{
+  const qs=new URLSearchParams({model:state.splitSize||'20G',ctx:String(state.splitCtx||8192),strategy:state.splitStrat||'auto',allow_derp:state.splitDerp?'1':'0'})
+  state.splitData=await fetchJson('/api/mesh/placements?'+qs.toString())
+ }catch(err){state.meshMsg=String(err&&err.message||err)}
+ finally{state.splitBusy=false;paint()}
+}
+async function meshCtrlPost(payload,msg){
+ state.meshMsg='Applying...'
+ paint()
+ try{
+  const res=await postJson('/api/mesh/control',payload)
+  if(res&&res.control)state.meshCtrl=res.control
+  state.meshMsg=msg||'Applied'
+  await refreshMeshTopo(true)
+ }catch(err){state.meshMsg=String(err&&err.message||err);paint()}
+}
+async function unlockUi(){
+ try{
+  await postJson('/api/auth/login',{token:state.uiAuthTok})
+  state.uiAuthReq=false;state.uiAuthMsg='';state.uiAuthTok=''
+  await syncAll();await refreshMeshTopo(true);connectMeshSSE()
+ }catch(err){state.uiAuthMsg=String(err&&err.message||err);paint()}
+}
 async function syncAll(){
  if(location.protocol==='file:'){state.online=false;state.loading=false;paint();return}
  try{
@@ -1796,6 +2015,7 @@ async function syncAll(){
    fetchJson('/api/peers').catch(()=>({peers:[]})),
    fetchJson('/api/mcp').catch(()=>({servers:[]}))
   ])
+  state.uiAuthReq=false
   state.status=st;state.modelsData=md;state.fleetData=fl;state.evolveData=ev
   state.meshPeers=Array.isArray(pr&&pr.peers)?pr.peers:[]
   state.mcpServers=Array.isArray(mc&&mc.servers)?mc.servers:[]
@@ -1804,7 +2024,8 @@ async function syncAll(){
   }
   state.online=true;state.loading=false
   state.lastSync='Synced '+new Date().toLocaleTimeString()
- }catch(_){
+ }catch(err){
+  if(String(err&&err.message||err).includes('HTTP 401'))state.uiAuthReq=true
   state.online=false;state.loading=false
  }
  paint()
@@ -1978,9 +2199,11 @@ async function sendPrompt(){
  const start=performance.now()
  let chunks=0,thoughts=0,total=null,done=false,usedCode=false
  try{
-  const chatBody=peer
-   ?{peer_id:peer.id,model:state.runnerModel||peer.active_model||'local',system:state.runnerSystem,prompt:promptText}
-   :{server_url:state.runnerUrl,model:state.runnerModel,system:state.runnerSystem,prompt:promptText}
+  const chatBody=state.selectedPeerId==='__auto__'
+   ?{peer_id:'__auto__',route:'auto',model:state.runnerModel||'local',system:state.runnerSystem,prompt:promptText}
+   :(peer
+    ?{peer_id:peer.id,model:state.runnerModel||peer.active_model||'local',system:state.runnerSystem,prompt:promptText}
+    :{server_url:state.runnerUrl,model:state.runnerModel,system:state.runnerSystem,prompt:promptText})
   if(history.length)chatBody.history=history
   if(useAuto){
    chatBody.auto_code=true
@@ -2084,7 +2307,13 @@ async function sendPrompt(){
 const studio=$('#studio')
 studio.addEventListener('click',e=>{
  const b=e.target.closest('button')
- if(!b)return
+ if(!b){
+  const mn=e.target.closest('[data-mnode]')
+  if(mn&&mn.dataset.mnode){state.meshSelId=mn.dataset.mnode;paint();return}
+  const cr=e.target.closest('[data-call-idx]')
+  if(cr&&cr.dataset.callIdx!=null){state.meshCallIdx=+cr.dataset.callIdx;paint();return}
+  return
+ }
  const d=b.dataset
  if(d.action==='mic'){if(speech)stopSpeech();else startSpeech();return}
  if(d.action==='mic-cancel'){stopSpeech(true);return}
@@ -2107,7 +2336,23 @@ studio.addEventListener('click',e=>{
   paint();return
  }
  if(d.action==='chat'){state.ws='runner';state.cmMode='prompt';refreshMcp();paint('[data-runner="prompt"]');return}
- if(d.action==='refresh'){syncAll();return}
+ if(d.action==='refresh'){syncAll();if(state.ws==='mesh')refreshMeshTopo(true);return}
+ if(d.action==='mesh-refresh'){refreshMeshTopo(true);return}
+ if(d.action==='mesh-clear-all'){meshCtrlPost({action:'clear_circuit',node_id:'all'},'Cleared all circuits');return}
+ if(d.action==='mesh-clear-one'){meshCtrlPost({action:'clear_circuit',node_id:d.nid},'Cleared circuit');return}
+ if(d.action==='mesh-reset'){meshCtrlPost({action:'reset_overrides'},'Reset overrides');return}
+ if(d.action==='mesh-drain'){meshCtrlPost({action:'drain',node_id:d.nid,disabled:d.dis==='1'},d.dis==='1'?'Node drained':'Node enabled');return}
+ if(d.action==='mesh-pin'){meshCtrlPost({action:'set_override',route:'default',target:d.nid},d.nid==='auto'?'Route set to Auto':'Pinned default node');return}
+ if(d.action==='mesh-role'){meshCtrlPost({action:'set_node_role',node_id:d.nid,role_mode:d.rmode},'Role updated');return}
+ if(d.action==='mesh-swap'){meshCtrlPost({action:'model_swap',node_id:d.nid,model:state.meshModelSel||undefined},'Swap sent');return}
+ if(d.action==='mesh-stop'){meshCtrlPost({action:'model_stop',node_id:d.nid},'Stop sent');return}
+ if(d.action==='mesh-rpc-start'){meshCtrlPost({action:'rpc_start',node_id:d.nid},'RPC start sent');return}
+ if(d.action==='mesh-rpc-stop'){meshCtrlPost({action:'rpc_stop',node_id:d.nid},'RPC stop sent');return}
+ if(d.action==='mesh-chat'){state.selectedPeerId=d.nid;state.ws='runner';state.cmMode='prompt';paint('[data-runner="prompt"]');return}
+ if(d.action==='mesh-pause'){state.meshPaused=!state.meshPaused;paint();return}
+ if(d.action==='split-preview'){runSplitPreview();return}
+ if(d.action==='ui-unlock'){unlockUi();return}
+ if(d.mf){state.meshFilter=d.mf;paint('[data-mf="'+d.mf+'"]');return}
  if(d.action==='probe-runner'){probeRunner();return}
  if(d.action==='mesh-add'){addMeshPeer();return}
  if(d.action==='mcp-add'){addMcpServer();return}
@@ -2122,7 +2367,7 @@ studio.addEventListener('click',e=>{
  if('copyOutput' in d){copyText(state.runnerOutput,b);return}
  if(d.cmMode){state.cmMode=d.cmMode;state.cmError='';paint('[data-cm-mode="'+d.cmMode+'"]');if(d.cmMode!=='exec')probeRunner();return}
  if(d.recipe!=null){const r=state.sdk&&Array.isArray(state.sdk.recipes)?state.sdk.recipes[+d.recipe]:null;if(r&&typeof r.code==='string'){state.cmCode=r.code;state.cmOutput=null;state.cmError='';paint('[data-cm="code"]')}return}
- if(d.ws){state.ws=d.ws;paint('[data-ws="'+state.ws+'"]');if(state.ws==='runner'){loadSdk(false);refreshMcp();if(state.cmMode!=='exec')probeRunner()}if(state.ws==='models')loadRecommend(false);return}
+ if(d.ws){state.ws=d.ws;paint('[data-ws="'+state.ws+'"]');if(state.ws==='mesh'){refreshMeshTopo(false);connectMeshSSE()}else{closeMeshSSE()}if(state.ws==='runner'){loadSdk(false);refreshMcp();if(state.cmMode!=='exec')probeRunner()}if(state.ws==='models')loadRecommend(false);return}
  if(d.report!=null){state.reportIdx=+d.report;paint('[data-report="'+state.reportIdx+'"]');return}
  if(d.host!=null){state.activeHost=+d.host;state.activeKernel=0;state.reportIdx=0;state.ws='overview';paint('[data-ws="overview"]');return}
  if(d.model!=null){state.activeModel=+d.model;paint('[data-model="'+state.activeModel+'"]');return}
@@ -2159,6 +2404,8 @@ studio.addEventListener('input',e=>{
  if(mcpIn==='name')state.mcpAddName=e.target.value
  else if(mcpIn==='url')state.mcpAddUrl=e.target.value
  else if(mcpIn==='desc')state.mcpAddDesc=e.target.value
+ if(e.target.dataset.split==='size')state.splitSize=e.target.value
+ if(e.target.dataset.uiAuth==='tok')state.uiAuthTok=e.target.value
 })
 
 studio.addEventListener('change',e=>{
@@ -2172,6 +2419,8 @@ studio.addEventListener('change',e=>{
   paint('[data-chat-opt="allowMcp"]')
   return
  }
+ if(e.target.dataset.mesh==='modelSel'){state.meshModelSel=e.target.value;return}
+ if(e.target.dataset.split==='strat'){state.splitStrat=e.target.value;return}
  if(e.target.dataset.mesh==='peer'){
   state.selectedPeerId=e.target.value
   const p=activeMeshPeer()
@@ -2211,6 +2460,15 @@ studio.addEventListener('toggle',e=>{
 },true)
 
 studio.addEventListener('keydown',e=>{
+ if((e.key==='Enter'||e.key===' ')&&e.target&&e.target.closest){
+  const mn=e.target.closest('[data-mnode]')
+  if(mn&&mn.dataset.mnode){
+   e.preventDefault()
+   state.meshSelId=mn.dataset.mnode
+   paint(mn.dataset.focusId?'[data-focus-id="'+mn.dataset.focusId+'"]':undefined)
+   return
+  }
+ }
  const ta=e.target
  if(!(ta instanceof HTMLTextAreaElement))return
  const isCode=ta.dataset.cm==='code'

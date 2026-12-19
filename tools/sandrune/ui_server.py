@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import hmac
 import http.client
+import http.cookies
 import http.server
 import importlib.machinery
 import importlib.util
@@ -803,6 +805,19 @@ class LiveProbeProvider:
         self._cached_peers: list[dict[str, Any]] | None = None
         self._cached_peers_at: float = 0.0
         self._peers_lock = threading.Lock()
+        self._cached_topo: dict[str, Any] | None = None
+        self._cached_topo_at: float = 0.0
+        self._topo_lock = threading.Lock()
+        self._router: Any = None
+        self._router_lock = threading.Lock()
+
+    def get_router(self) -> Any:
+        with self._router_lock:
+            if self._router is None:
+                rmod = _load_mesh_router_module()
+                if rmod is not None:
+                    self._router = rmod.MeshRouter()
+            return self._router
 
     def _get_vulkan(self, tui: Any) -> Any:
         with self._vk_lock:
@@ -1146,17 +1161,34 @@ class LiveProbeProvider:
             "service_type": mesh_mod.MESH_SERVICE_TYPE,
         }
 
-    def add_peer(self, address: str, *, name: str | None = None, token: str | None = None) -> dict[str, Any]:
+    def add_peer(
+        self,
+        address: str,
+        *,
+        name: str | None = None,
+        token: str | None = None,
+        control_token: str | None = None,
+        beacon_port: int | None = None,
+    ) -> dict[str, Any]:
         mesh_mod = _load_mesh_module()
         if mesh_mod is None:
             raise RuntimeError("Mesh module unavailable")
         ep = mesh_mod.parse_mesh_target(address)
         saved = mesh_mod.save_mesh_peer(
-            ep["host"], ep["port"], name=name, scheme=ep["scheme"], token=token
+            ep["host"],
+            ep["port"],
+            name=name,
+            scheme=ep["scheme"],
+            token=token,
+            control_token=control_token,
+            beacon_port=beacon_port,
         )
         with self._peers_lock:
             self._cached_peers = None
             self._cached_peers_at = 0.0
+        with self._topo_lock:
+            self._cached_topo = None
+            self._cached_topo_at = 0.0
         return saved
 
     def remove_peer(self, target: str) -> bool:
@@ -1167,7 +1199,208 @@ class LiveProbeProvider:
         with self._peers_lock:
             self._cached_peers = None
             self._cached_peers_at = 0.0
+        with self._topo_lock:
+            self._cached_topo = None
+            self._cached_topo_at = 0.0
         return removed
+
+    def get_mesh_topology(self, *, refresh: bool = False) -> dict[str, Any]:
+        mesh_mod = _load_mesh_module()
+        router = self.get_router()
+        ctrl = router.control_state() if router is not None else {
+            "disabled_nodes": [], "circuit_breakers": {}, "route_overrides": {}, "circuit_ttl_s": 30.0
+        }
+        kpi = router.hub.kpi_summary() if router is not None else {
+            "active": 0, "window_calls": 0, "ok": 0, "errors": 0, "failovers": 0,
+            "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0,
+            "p50_tps": None, "latest_tps": None, "spark_tps": [], "per_node_ewma_tps": {}, "per_node_stats": {},
+        }
+        if mesh_mod is None:
+            return {
+                "generated_at": time.time(),
+                "tailscale": {"available": False, "self_ip": None, "online_count": 0, "total_count": 0},
+                "counts": {"serving": 0, "standby": 0, "rpc_worker": 0, "client_only": 0, "tailnet_other": 0, "offline": 0, "sandrune_total": 0, "total": 0},
+                "nodes": [],
+                "control": ctrl,
+                "kpi": kpi,
+            }
+        now = time.monotonic()
+        with self._topo_lock:
+            cached = self._cached_topo
+            age = now - self._cached_topo_at
+        if cached is not None and ((not refresh and age < 10.0) or (refresh and age < 2.0)):
+            topo = dict(cached)
+        else:
+            topo = mesh_mod.discover_mesh_topology(
+                include_mdns=True,
+                include_tailnet=True,
+                include_local=True,
+                timeout_s=0.7,
+                mdns_timeout_s=0.35,
+            )
+            with self._topo_lock:
+                self._cached_topo = dict(topo)
+                self._cached_topo_at = time.monotonic()
+        disabled = set(ctrl.get("disabled_nodes") or [])
+        cb_map = ctrl.get("circuit_breakers") or {}
+        per_stats = kpi.get("per_node_stats") or {}
+        enriched_nodes: list[dict[str, Any]] = []
+        for raw_n in topo.get("nodes") or []:
+            nid = str(raw_n.get("id") or "")
+            n_copy = dict(raw_n)
+            n_copy["drained"] = nid in disabled
+            n_copy["circuit"] = cb_map.get(nid)
+            n_copy["perf"] = per_stats.get(nid)
+            enriched_nodes.append(n_copy)
+        topo["nodes"] = enriched_nodes
+        topo["control"] = ctrl
+        topo["kpi"] = kpi
+        return topo
+
+    def get_mesh_calls(self) -> dict[str, Any]:
+        router = self.get_router()
+        if router is None:
+            return {"server_time": "", "active": [], "recent": [], "totals": {}, "control": {}}
+        snap = router.hub.snapshot_payload()
+        snap["control"] = router.control_state()
+        return snap
+
+    def get_mesh_placements(
+        self,
+        *,
+        model: str | None = None,
+        weights_gib: float | None = None,
+        n_ctx: int = 8192,
+        kv_type: str = "q8_0",
+        strategy: str = "auto",
+        allow_derp: bool = False,
+        max_nodes: int = 4,
+    ) -> dict[str, Any]:
+        smod = _load_mesh_split_module()
+        if smod is None:
+            raise RuntimeError("Mesh split planner module unavailable")
+        topo = self.get_mesh_topology(refresh=False)
+        nodes = topo.get("nodes") or []
+        chosen_name = (model or "").strip() or None
+        chosen_weights = weights_gib
+        if chosen_name and chosen_weights is None:
+            local_models = (self.get_models().get("models") or [])
+            for m in local_models:
+                if m.get("display_name") == chosen_name:
+                    chosen_weights = float(m.get("size_gib") or 0.0) or None
+                    break
+        if not chosen_name and chosen_weights is None:
+            chosen_weights = 20.0
+            chosen_name = "example-20GiB-model"
+        spec = smod.estimate_model_requirements(
+            chosen_name,
+            weights_gib=chosen_weights,
+            n_ctx=n_ctx,
+            kv_type=kv_type,
+            model_name=chosen_name,
+        )
+        ctrl = topo.get("control") or {}
+        disabled = set(ctrl.get("disabled_nodes") or [])
+        return smod.plan_mesh_split(
+            nodes,
+            spec,
+            strategy=strategy,
+            allow_derp=allow_derp,
+            max_nodes=max_nodes,
+            disabled_ids=disabled,
+        )
+
+    def apply_mesh_control(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        action = str(payload.get("action") or "").strip().lower()
+        router = self.get_router()
+        if action in ("drain", "clear_circuit", "set_override", "reset_overrides"):
+            if router is None:
+                return 503, {"error": "router_unavailable"}
+            try:
+                res = router.apply_control(payload)
+            except ValueError as exc:
+                return 400, {"error": "invalid_request", "detail": sanitize_text(exc)}
+            return 200, res
+
+        beacon_routes = {
+            "model_start": "/v1/node/model/start",
+            "model_stop": "/v1/node/model/stop",
+            "model_swap": "/v1/node/model/swap",
+            "set_node_role": "/v1/node/role",
+            "rpc_start": "/v1/node/rpc/start",
+            "rpc_stop": "/v1/node/rpc/stop",
+        }
+        if action not in beacon_routes:
+            return 400, {"error": "invalid_action", "detail": f"Unknown mesh control action: {sanitize_text(action)}"}
+        node_id = str(payload.get("node_id") or "").strip()
+        if not node_id:
+            return 400, {"error": "invalid_request", "detail": "node_id is required"}
+        mesh_mod = _load_mesh_module()
+        if mesh_mod is None:
+            return 503, {"error": "mesh_unavailable"}
+        topo = self.get_mesh_topology(refresh=False)
+        node = next(
+            (n for n in topo.get("nodes") or [] if n.get("id") == node_id or n.get("node_id") == node_id),
+            None,
+        )
+        if node is None:
+            return 404, {"error": "node_not_found", "detail": "Target mesh node not found"}
+        if not node.get("control_enabled"):
+            return 403, {"error": "control_disabled", "detail": "Remote node beacon does not have control enabled"}
+        bport = int(node.get("beacon_port") or mesh_mod.MESH_NODE_DEFAULT_PORT)
+        try:
+            pinned = mesh_mod.resolve_and_pin_mesh_host(
+                str(node["host"]), bport, scheme=str(node.get("scheme", "http"))
+            )
+        except ValueError as exc:
+            return 400, {"error": "invalid_node_host", "detail": sanitize_text(exc)}
+
+        ctrl_token: str | None = None
+        for sp in mesh_mod.load_saved_peers():
+            if sp["host"].lower() == str(node["host"]).lower():
+                tok, quarantined = mesh_mod._resolve_control_token_for_pinned(sp, pinned)
+                if quarantined:
+                    return 403, {"error": "token_quarantined", "detail": "Saved control token quarantined (IP/scheme mismatch)"}
+                if tok:
+                    ctrl_token = tok
+                    break
+        if not ctrl_token and node.get("is_local"):
+            nmod = _load_mesh_node_module()
+            if nmod is not None:
+                ncfg = nmod.load_node_config()
+                if ncfg.get("control_token"):
+                    ctrl_token = str(ncfg["control_token"])
+        if not ctrl_token:
+            return 401, {"error": "control_token_required", "detail": "Save node --control-token with `sandrune peers --add` first"}
+
+        fwd: dict[str, Any] = {}
+        if action in ("model_start", "model_swap"):
+            for k in ("model", "port", "alias", "ctx", "kv_type"):
+                if payload.get(k) is not None:
+                    fwd[k] = payload[k]
+        elif action == "model_stop":
+            if payload.get("port") is not None:
+                fwd["port"] = payload["port"]
+        elif action == "set_node_role":
+            fwd["role_mode"] = str(payload.get("role_mode") or "auto")
+        elif action == "rpc_start":
+            for k in ("port", "use_cache", "device", "threads"):
+                if payload.get(k) is not None:
+                    fwd[k] = payload[k]
+
+        try:
+            code, body = mesh_mod._http_post_json_pinned(
+                pinned, beacon_routes[action], fwd, token=ctrl_token, timeout_s=15.0
+            )
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            return 502, {"error": "beacon_unreachable", "detail": sanitize_text(exc)}
+
+        with self._topo_lock:
+            self._cached_topo = None
+            self._cached_topo_at = 0.0
+        if router is not None:
+            router.hub.publish("topology", {"refresh": True})
+        return code, (body if isinstance(body, dict) else {"ok": 200 <= code < 300})
 
     def resolve_mesh_peer(self, peer_id: str, *, trusted_only: bool = False) -> dict[str, Any]:
         mesh_mod = _load_mesh_module()
@@ -1184,6 +1417,9 @@ class LiveProbeProvider:
 
 
 _mesh_import_lock = threading.Lock()
+_mesh_router_lock = threading.Lock()
+_mesh_split_lock = threading.Lock()
+_mesh_node_lock = threading.Lock()
 _mcp_import_lock = threading.Lock()
 
 
@@ -1194,6 +1430,48 @@ def _load_mesh_module():
             path = Path(directory) / "mesh.py"
             if path.is_file():
                 spec = importlib.util.spec_from_file_location("_sandrune_mesh", path)
+                if spec and spec.loader:
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    return module
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _load_mesh_router_module():
+    with _mesh_router_lock:
+        for directory in _code_mode_search_dirs():
+            path = Path(directory) / "mesh_router.py"
+            if path.is_file():
+                spec = importlib.util.spec_from_file_location("_sandrune_mesh_router", path)
+                if spec and spec.loader:
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    return module
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _load_mesh_split_module():
+    with _mesh_split_lock:
+        for directory in _code_mode_search_dirs():
+            path = Path(directory) / "mesh_split.py"
+            if path.is_file():
+                spec = importlib.util.spec_from_file_location("_sandrune_mesh_split", path)
+                if spec and spec.loader:
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    return module
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _load_mesh_node_module():
+    with _mesh_node_lock:
+        for directory in _code_mode_search_dirs():
+            path = Path(directory) / "mesh_node.py"
+            if path.is_file():
+                spec = importlib.util.spec_from_file_location("_sandrune_mesh_node", path)
                 if spec and spec.loader:
                     module = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(module)
@@ -1246,13 +1524,33 @@ class _SandruneUIHTTPServer(http.server.ThreadingHTTPServer):
         server_address: tuple[str, int],
         index_html: bytes,
         provider: LiveProbeProvider,
+        *,
+        allow_tailnet: bool = False,
+        auth_token: str | None = None,
     ) -> None:
         self.address_family = socket.AF_INET6 if ":" in str(server_address[0]) else socket.AF_INET
         self.stt_lock = threading.Lock()
         self.stt_sessions = {}
         self.index_html = index_html
         self.provider = provider
+        self.allow_tailnet = bool(allow_tailnet)
+        self.auth_token = auth_token
+        self._session_secret = secrets.token_bytes(32)
+        self._shutdown_event = threading.Event()
         super().__init__(server_address, _SandruneUIRequestHandler)
+
+    def make_session_cookie(self) -> str:
+        return hmac.new(self._session_secret, b"sr-ui-session-v1", hashlib.sha256).hexdigest()
+
+    def verify_session_cookie(self, value: str) -> bool:
+        if not value or not self.auth_token:
+            return False
+        expected = self.make_session_cookie()
+        return hmac.compare_digest(value.strip(), expected)
+
+    def shutdown(self) -> None:
+        self._shutdown_event.set()
+        super().shutdown()
 
     def feed_stt(self, token, pcm):
         expired = 404, {"error": "stt_expired"}
@@ -1343,8 +1641,75 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             extra_headers=extra_headers,
         )
 
+    def _peer_allowed(self) -> bool:
+        srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
+        peer_ip = str(self.client_address[0] or "")
+        if _is_loopback_peer(peer_ip):
+            return True
+        if not srv.allow_tailnet:
+            return False
+        mesh_mod = _load_mesh_module()
+        if mesh_mod is None:
+            return False
+        try:
+            _canon, transport = mesh_mod.classify_mesh_host(peer_ip.split("%", 1)[0])
+        except ValueError:
+            return False
+        return transport in ("loopback", "tailnet")
+
+    def _host_header_allowed(self, host_hdr: str) -> bool:
+        srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
+        srv_port = getattr(srv, "server_port", None)
+        if _is_local_host_header(host_hdr, expected_port=srv_port):
+            return True
+        if not getattr(srv, "allow_tailnet", False):
+            return False
+        h = host_hdr.strip().lower()
+        port_num: int | None = None
+        if h.startswith("["):
+            end = h.find("]")
+            if end < 0:
+                return False
+            rest = h[end + 1 :]
+            if rest:
+                if not (rest.startswith(":") and rest[1:].isascii() and rest[1:].isdigit()):
+                    return False
+                port_num = int(rest[1:])
+            h = h[1:end]
+        elif h.count(":") == 1:
+            h, _, port_s = h.partition(":")
+            if not (port_s.isascii() and port_s.isdigit()):
+                return False
+            port_num = int(port_s)
+        if srv_port is not None and (80 if port_num is None else port_num) != int(srv_port):
+            return False
+        bound_host = str(srv.server_address[0]).strip().lower()
+        if h == bound_host:
+            return True
+        return h.endswith(".ts.net")
+
+    def _is_tailnet_authenticated(self) -> bool:
+        srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
+        if not getattr(srv, "allow_tailnet", False) or not srv.auth_token:
+            return True
+        auth_hdr = (self.headers.get("Authorization") or "").strip()
+        if auth_hdr.startswith("Bearer "):
+            if hmac.compare_digest(auth_hdr[7:].strip(), srv.auth_token):
+                return True
+        raw_cookie = self.headers.get("Cookie") or ""
+        if raw_cookie:
+            jar = http.cookies.SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+                morsel = jar.get("sr_ui_session")
+                if morsel is not None and srv.verify_session_cookie(morsel.value):
+                    return True
+            except http.cookies.CookieError:
+                pass
+        return False
+
     def _handle_read(self, head_only: bool = False) -> None:
-        if not _is_loopback_peer(self.client_address[0]):
+        if not self._peer_allowed():
             self.close_connection = True
             self._send_json(
                 403,
@@ -1353,11 +1718,10 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
         host_hdr = (self.headers.get("Host") or "").strip().lower()
-        srv_port = getattr(self.server, "server_port", None)
-        if not _is_local_host_header(host_hdr, expected_port=srv_port):
+        if not self._host_header_allowed(host_hdr):
             self._send_json(
                 403,
-                {"error": "forbidden_host", "detail": "Requests require a localhost Host header matching this port"},
+                {"error": "forbidden_host", "detail": "Requests require a matching Host header for this port"},
                 head_only=head_only,
             )
             return
@@ -1369,12 +1733,24 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             except _RequestError as exc:
                 self._send_json(exc.status_code, exc.payload, head_only=head_only)
                 return
+            if route != "/api/health" and not self._is_tailnet_authenticated():
+                self._send_json(
+                    401,
+                    {"error": "auth_required", "auth_required": True, "detail": "UI bearer token required"},
+                    head_only=head_only,
+                )
+                return
         srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
         try:
             if route in ("/", "/index.html"):
                 self._send_bytes(200, "text/html; charset=utf-8", srv.index_html, head_only=head_only)
             elif route == "/api/health":
-                self._send_json(200, {"ok": True, "service": "sandrune-ui", "version": UI_VERSION}, head_only=head_only)
+                self._send_json(200, {
+                    "ok": True,
+                    "service": "sandrune-ui",
+                    "version": UI_VERSION,
+                    "auth_required": bool(getattr(srv, "allow_tailnet", False) and srv.auth_token),
+                }, head_only=head_only)
             elif route == "/api/status":
                 self._send_json(200, srv.provider.get_status(), head_only=head_only)
             elif route == "/api/models":
@@ -1385,6 +1761,43 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
                 refresh = (qs.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
                 self._send_json(200, srv.provider.get_peers(refresh=refresh), head_only=head_only)
+            elif route == "/api/mesh/topology":
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                refresh = (qs.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                self._send_json(200, srv.provider.get_mesh_topology(refresh=refresh), head_only=head_only)
+            elif route == "/api/mesh/calls":
+                self._send_json(200, srv.provider.get_mesh_calls(), head_only=head_only)
+            elif route == "/api/mesh/placements":
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                model_q = (qs.get("model") or [""])[0].strip() or None
+                strategy_q = (qs.get("strategy") or ["auto"])[0].strip().lower()
+                kv_q = (qs.get("kv") or ["q8_0"])[0].strip().lower()
+                allow_derp = (qs.get("allow_derp") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                raw_wg = (qs.get("weights_gib") or [""])[0].strip()
+                raw_ctx = (qs.get("ctx") or ["8192"])[0].strip()
+                raw_max = (qs.get("max_nodes") or ["4"])[0].strip()
+                try:
+                    wg = float(raw_wg) if raw_wg else None
+                    ctx_v = int(raw_ctx)
+                    max_n = int(raw_max)
+                except (ValueError, OverflowError):
+                    self._send_json(400, {"error": "invalid_query_params"}, head_only=head_only)
+                    return
+                try:
+                    plan = srv.provider.get_mesh_placements(
+                        model=model_q, weights_gib=wg, n_ctx=ctx_v, kv_type=kv_q,
+                        strategy=strategy_q, allow_derp=allow_derp, max_nodes=max_n,
+                    )
+                except (ValueError, RuntimeError) as exc:
+                    self._send_json(400, {"error": sanitize_text(exc)}, head_only=head_only)
+                    return
+                self._send_json(200, plan, head_only=head_only)
+            elif route == "/api/mesh/stream":
+                if head_only:
+                    self._send_bytes(200, "text/event-stream; charset=utf-8", b"", head_only=True)
+                    return
+                self._handle_mesh_sse()
+                return
             elif route == "/api/mcp":
                 bridge = _load_mcp_bridge_module()
                 servers = bridge.list_mcp_servers_public() if bridge is not None else []
@@ -1428,7 +1841,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                     )
                     return
                 self._send_json(200, manifest, head_only=head_only)
-            elif route in CODE_POST_ROUTES or route in ("/api/chat/stream", "/api/peers", "/api/mcp"):
+            elif route in CODE_POST_ROUTES or route in ("/api/chat/stream", "/api/peers", "/api/mcp", "/api/mesh/control", "/api/auth/login", "/api/auth/logout"):
                 self._send_json(
                     405,
                     {"error": "method_not_allowed", "detail": "This route requires POST with a JSON body"},
@@ -1495,14 +1908,15 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         """Shared Host, Origin, and Sec-Fetch-Site guard for API GET and POST routes."""
         label = "POST" if is_post else "API read"
         host_hdr = (self.headers.get("Host") or "").strip().lower()
-        srv_port = getattr(self.server, "server_port", None)
-        if not _is_local_host_header(host_hdr, expected_port=srv_port):
-            detail = f"{'POST' if is_post else 'Requests'} require a localhost Host header matching this port"
+        if not self._host_header_allowed(host_hdr):
+            detail = f"{'POST' if is_post else 'Requests'} require a matching Host header for this port"
             raise _RequestError(403, "forbidden_host", detail)
         origin = (self.headers.get("Origin") or "").strip().lower()
         allowed_origins = {
             f"http://{host_hdr}",
             f"http://{_normalize_origin_host('http', host_hdr)}",
+            f"https://{host_hdr}",
+            f"https://{_normalize_origin_host('https', host_hdr)}",
         }
         if origin and origin not in allowed_origins:
             raise _RequestError(403, "forbidden_origin", f"Cross-origin {label} is not allowed")
@@ -1662,15 +2076,113 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"data: " + json.dumps(event).encode("ascii") + b"\n\n")
         self.wfile.flush()
 
-    def _handle_peers_post(self) -> None:
-        if not _is_loopback_peer(self.client_address[0]):
+    def _handle_mesh_sse(self) -> None:
+        import queue as _queue
+
+        srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
+        router = srv.provider.get_router()
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if router is None:
+            try:
+                self.wfile.write(b"event: snapshot\ndata: {}\n\n")
+                self.wfile.flush()
+            except OSError:
+                return
+            return
+        sub = router.hub.subscribe()
+        try:
+            snap = router.hub.snapshot_payload()
+            snap["control"] = router.control_state()
+            self.wfile.write(b"event: snapshot\ndata: " + json.dumps(snap, ensure_ascii=True).encode("ascii") + b"\n\n")
+            self.wfile.flush()
+            while not srv._shutdown_event.is_set():
+                try:
+                    ev_type, payload = sub.get(timeout=0.5)
+                    frame = f"event: {ev_type}\ndata: {json.dumps(payload, ensure_ascii=True)}\n\n".encode("ascii")
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+                except _queue.Empty:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+        except OSError:
+            return
+        finally:
+            router.hub.unsubscribe(sub)
+
+    def _handle_auth_login(self) -> None:
+        if not self._peer_allowed():
+            self.close_connection = True
+            self._send_json(403, {"error": "loopback_only"})
+            return
+        srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
+        try:
+            self._require_same_origin_json_post()
+            body = self._read_json_object(4096)
+        except _RequestError as exc:
+            self._send_json(exc.status_code, exc.payload)
+            return
+        if not getattr(srv, "allow_tailnet", False) or not srv.auth_token:
+            self._send_json(200, {"ok": True, "auth_required": False})
+            return
+        tok = str(body.get("token") or "").strip()
+        if not tok or not hmac.compare_digest(tok, srv.auth_token):
+            self._send_json(401, {"error": "invalid_token", "auth_required": True})
+            return
+        cookie = f"sr_ui_session={srv.make_session_cookie()}; HttpOnly; SameSite=Strict; Path=/"
+        self._send_json(200, {"ok": True, "authenticated": True}, extra_headers={"Set-Cookie": cookie})
+
+    def _handle_auth_logout(self) -> None:
+        if not self._peer_allowed():
+            self.close_connection = True
+            self._send_json(403, {"error": "loopback_only"})
+            return
+        try:
+            self._require_same_origin_request(is_post=True)
+        except _RequestError as exc:
+            self._send_json(exc.status_code, exc.payload)
+            return
+        cookie = "sr_ui_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+        self._send_json(200, {"ok": True, "authenticated": False}, extra_headers={"Set-Cookie": cookie})
+
+    def _handle_mesh_control_post(self) -> None:
+        if not self._peer_allowed():
             self.close_connection = True
             self._send_json(403, {"error": "loopback_only"})
             return
         try:
             self._require_same_origin_json_post()
+            if not self._is_tailnet_authenticated():
+                raise _RequestError(401, "auth_required", "UI bearer token required")
+            body = self._read_json_object(16 * 1024)
+            srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
+            code, payload = srv.provider.apply_mesh_control(body)
+            self._send_json(code, payload)
+        except _RequestError as exc:
+            self._send_json(exc.status_code, exc.payload)
+        except (ValueError, RuntimeError) as exc:
+            self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
+
+    def _handle_peers_post(self) -> None:
+        if not self._peer_allowed():
+            self.close_connection = True
+            self._send_json(403, {"error": "loopback_only"})
+            return
+        try:
+            self._require_same_origin_json_post()
+            if not self._is_tailnet_authenticated():
+                raise _RequestError(401, "auth_required", "UI bearer token required")
             body = self._read_json_object(CODE_MAX_BODY_BYTES)
-            _reject_unknown_fields(body, frozenset({"action", "address", "name", "token", "target"}))
+            _reject_unknown_fields(
+                body,
+                frozenset({"action", "address", "name", "token", "control_token", "beacon_port", "target"}),
+            )
             action = str(body.get("action") or "").strip().lower()
             srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
             if action == "add":
@@ -1683,7 +2195,15 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 token = body.get("token")
                 if token is not None and not isinstance(token, str):
                     raise ValueError("token must be a string")
-                saved = srv.provider.add_peer(addr, name=name, token=token)
+                ctrl_tok = body.get("control_token")
+                if ctrl_tok is not None and not isinstance(ctrl_tok, str):
+                    raise ValueError("control_token must be a string")
+                bport = body.get("beacon_port")
+                if bport is not None and (isinstance(bport, bool) or not isinstance(bport, int)):
+                    raise ValueError("beacon_port must be an integer")
+                saved = srv.provider.add_peer(
+                    addr, name=name, token=token, control_token=ctrl_tok, beacon_port=bport
+                )
                 self._send_json(200, {"ok": True, "action": "added", "peer": saved})
                 return
             if action == "remove":
@@ -1846,20 +2366,25 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         return conn, req_headers
 
     def _handle_chat_stream(self) -> None:
-        if not _is_loopback_peer(self.client_address[0]):
+        if not self._peer_allowed():
             self.close_connection = True
             self._send_json(403, {"error": "loopback_only"})
             return
         peer_token: str | None = None
         resolved_peer: dict[str, Any] | None = None
+        route_label = "local"
+        failover_label = ""
         srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
+        router = srv.provider.get_router()
         try:
             self._require_same_origin_json_post()
+            if not self._is_tailnet_authenticated():
+                raise _RequestError(401, "auth_required", "UI bearer token required")
             body = self._read_json_object(CODE_MAX_BODY_BYTES)
             _reject_unknown_fields(
                 body,
                 frozenset({
-                    "server_url", "peer_id", "model", "system", "prompt",
+                    "server_url", "peer_id", "route", "model", "system", "prompt",
                     "auto_code", "history", "session_id", "max_turns", "timeout_s", "allow_chat", "allow_mcp",
                 }),
             )
@@ -1868,10 +2393,51 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             allow_mcp = _validate_code_bool(body.get("allow_mcp"), "allow_mcp")
             history_msgs = self._validate_chat_history_payload(body.get("history"))
             raw_peer_id = body.get("peer_id")
+            raw_route = str(body.get("route") or "").strip().lower()
+            model_name = _validate_code_model(body.get("model")) or "local"
             local_url: str | None = None
-            if raw_peer_id not in (None, ""):
+            if raw_peer_id == "__auto__" or (raw_peer_id in (None, "") and raw_route == "auto"):
+                route_label = "auto"
+                if router is None:
+                    raise ValueError("Smart fleet router unavailable")
+                topo = srv.provider.get_mesh_topology(refresh=False)
+                cands = router.select_candidates(
+                    topo.get("nodes") or [],
+                    messages=history_msgs + [{"role": "user", "content": str(body.get("prompt") or "")}],
+                    requested_model=model_name,
+                    route="default",
+                )
+                if not cands:
+                    raise ValueError("No healthy serving mesh nodes available")
+                chosen = cands[0]
+                if len(cands) > 1 and chosen.get("circuit") and chosen["circuit"].get("half_open"):
+                    failover_label = f"half-open->{chosen.get('name')}"
+                mesh_mod = _load_mesh_module()
+                if mesh_mod is None:
+                    raise ValueError("Mesh module unavailable")
+                resolved_peer = mesh_mod.resolve_and_pin_mesh_host(
+                    str(chosen["host"]), int(chosen["port"]), scheme=str(chosen.get("scheme", "http"))
+                )
+                resolved_peer["name"] = chosen.get("name", resolved_peer["host"])
+                resolved_peer["link_mode"] = chosen.get("link_mode", "unknown")
+                if auto_code or allow_chat or allow_mcp:
+                    src = str(chosen.get("source") or "").lower()
+                    if not chosen.get("is_local") and src not in ("saved", "env", "local"):
+                        auto_code = False
+                        allow_chat = False
+                        allow_mcp = False
+                for sp in mesh_mod.load_saved_peers():
+                    if sp["id"] == resolved_peer["id"] and sp.get("token"):
+                        tok_ok, _q = mesh_mod._token_allowed_for_pinned(sp, resolved_peer)
+                        peer_token = tok_ok
+                        break
+                url = resolved_peer["base_url"]
+                if model_name == "local" and chosen.get("active_model"):
+                    model_name = str(chosen["active_model"])
+            elif raw_peer_id not in (None, ""):
                 if not isinstance(raw_peer_id, str):
                     raise ValueError("peer_id must be a string")
+                route_label = "peer"
                 resolved_peer = srv.provider.resolve_mesh_peer(
                     raw_peer_id, trusted_only=(auto_code or allow_chat or allow_mcp)
                 )
@@ -1881,7 +2447,6 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 url = _validate_local_server_url(body.get("server_url"), CODE_DEFAULT_SERVER_URL)
                 local_url = url
             target = urllib.parse.urlsplit(url)
-            model_name = _validate_code_model(body.get("model")) or "local"
             user_system = (
                 _validate_code_source(body["system"], "system")
                 if body.get("system") not in (None, "")
@@ -1936,6 +2501,28 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         stream_bytes = 0
         steps_run = 0
         turns_limit = max_turns if auto_code else 1
+        call_id: str | None = None
+        call_t0 = time.monotonic()
+        call_ttft_ms: float | None = None
+        call_comp_toks = 0
+        call_prompt_toks = 0
+        call_cached_toks = 0
+        node_id_tel = str(resolved_peer.get("id") if resolved_peer else "local")
+        node_name_tel = str(resolved_peer.get("name", resolved_peer.get("host")) if resolved_peer else "Local")
+        link_tel = str(resolved_peer.get("link_mode", "self") if resolved_peer else "self")
+        if router is not None:
+            call_id = router.hub.start_call(
+                route=route_label,
+                node_id=node_id_tel,
+                node_name=node_name_tel,
+                model=model_name,
+                priority="P0",
+                client="web-ui",
+                stream=True,
+                link_mode=link_tel,
+                failover=failover_label,
+                prompt_preview=prompt_text[:96],
+            )
         try:
             for turn_idx in range(1, turns_limit + 1):
                 payload = json.dumps({
@@ -2012,16 +2599,38 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                             # Forward text only, never raw tool calls or executable instructions.
                             out = {k: delta[k] for k in ("reasoning_content", "content") if isinstance(delta.get(k), str)}
                             if "content" in out:
+                                if call_ttft_ms is None:
+                                    call_ttft_ms = (time.monotonic() - call_t0) * 1000.0
                                 turn_chunks.append(out["content"])
+                                call_comp_toks += 1
+                            elif "reasoning_content" in out and call_ttft_ms is None:
+                                call_ttft_ms = (time.monotonic() - call_t0) * 1000.0
                             usage = event.get("usage") or {}
                             if isinstance(usage.get("completion_tokens"), int):
                                 out["completion_tokens"] = usage["completion_tokens"]
+                                call_comp_toks = usage["completion_tokens"]
+                            if isinstance(usage.get("prompt_tokens"), int):
+                                call_prompt_toks = usage["prompt_tokens"]
+                            pdet = usage.get("prompt_tokens_details")
+                            if isinstance(pdet, dict) and isinstance(pdet.get("cached_tokens"), int):
+                                call_cached_toks = pdet["cached_tokens"]
                             if out:
                                 self._chat_event(out)
                 finally:
                     conn.close()
 
                 if not auto_code:
+                    if router is not None and call_id is not None:
+                        lat_ms = (time.monotonic() - call_t0) * 1000.0
+                        dec_s = max(0.001, (lat_ms - (call_ttft_ms or 0.0)) / 1000.0)
+                        tps = (call_comp_toks / dec_s) if call_comp_toks > 0 else None
+                        router.hub.finish_call(
+                            call_id, status=200, ttft_ms=call_ttft_ms, latency_ms=lat_ms,
+                            tok_per_sec=tps, prompt_tokens=call_prompt_toks,
+                            completion_tokens=call_comp_toks, cached_tokens=call_cached_toks,
+                        )
+                        router.record_success(node_id_tel, model=model_name)
+                        call_id = None
                     self._chat_event({"done": True})
                     return
 
@@ -2033,6 +2642,17 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 else:
                     blocks = []
                 if not blocks:
+                    if router is not None and call_id is not None:
+                        lat_ms = (time.monotonic() - call_t0) * 1000.0
+                        dec_s = max(0.001, (lat_ms - (call_ttft_ms or 0.0)) / 1000.0)
+                        tps = (call_comp_toks / dec_s) if call_comp_toks > 0 else None
+                        router.hub.finish_call(
+                            call_id, status=200, ttft_ms=call_ttft_ms, latency_ms=lat_ms,
+                            tok_per_sec=tps, prompt_tokens=call_prompt_toks,
+                            completion_tokens=call_comp_toks, cached_tokens=call_cached_toks,
+                        )
+                        router.record_success(node_id_tel, model=model_name)
+                        call_id = None
                     self._chat_event({
                         "done": True,
                         "used_code": steps_run > 0,
@@ -2101,6 +2721,8 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             except OSError:
                 return  # Browser disconnected.
         finally:
+            if router is not None and call_id is not None:
+                router.hub.finish_call(call_id, status=502, error="stream ended or failed")
             if ephemeral_session and code_mod is not None and session_key is not None:
                 try:
                     code_mod.clear_session(session_key)
@@ -2116,8 +2738,17 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             except OSError:
                 self.close_connection = True
             return
+        if route == "/api/auth/login":
+            self._handle_auth_login()
+            return
+        if route == "/api/auth/logout":
+            self._handle_auth_logout()
+            return
         if route == "/api/chat/stream":
             self._handle_chat_stream()
+            return
+        if route == "/api/mesh/control":
+            self._handle_mesh_control_post()
             return
         if route == "/api/peers":
             self._handle_peers_post()
@@ -2154,13 +2785,31 @@ def create_ui_server(
     allow_ephemeral_port: bool = False,
     cache_dir: Path | None = None,
     evolve_dir: Path | None = None,
+    allow_tailnet: bool = False,
+    auth_token: str | None = None,
 ) -> tuple[_SandruneUIHTTPServer, dict[str, Any]]:
     """Fail-closed constructor: requires verified opt-in UI installation before binding."""
     clean_host = validate_host(host)
-    if not _is_loopback_bind_host(clean_host):
+    if not (_is_loopback_bind_host(clean_host) or allow_tailnet):
         raise ValueError(
             f"invalid --host {host!r}: SandRunes Web GUI only binds to loopback addresses (127.0.0.1, ::1, localhost)"
         )
+    resolved_token: str | None = None
+    if allow_tailnet:
+        mesh_mod = _load_mesh_module()
+        if mesh_mod is None:
+            raise RuntimeError("Mesh module required for --tailnet UI binding")
+        _canon, transport = mesh_mod.classify_mesh_host(clean_host)
+        if transport not in ("loopback", "tailnet"):
+            raise ValueError(
+                f"invalid --host {host!r}: --tailnet Web GUI only binds to Tailnet (100.64.0.0/10) or loopback addresses"
+            )
+        if auth_token == "auto":
+            resolved_token = f"sr_ui_{secrets.token_urlsafe(24)}"
+        elif auth_token is not None and str(auth_token).strip():
+            resolved_token = reject_control_chars(str(auth_token).strip(), "--auth-token")
+        else:
+            raise ValueError("--tailnet Web GUI requires a non-empty --auth-token (or 'auto')")
     clean_port = validate_port(port, allow_ephemeral=allow_ephemeral_port)
 
     st = ui_status(prefix=prefix)
@@ -2189,7 +2838,13 @@ def create_ui_server(
         cache_dir=cache_dir,
         evolve_dir=evolve_dir,
     )
-    httpd = _SandruneUIHTTPServer((clean_host, clean_port), html_bytes, provider)
+    httpd = _SandruneUIHTTPServer(
+        (clean_host, clean_port),
+        html_bytes,
+        provider,
+        allow_tailnet=allow_tailnet,
+        auth_token=resolved_token,
+    )
     return httpd, st
 
 
@@ -2199,14 +2854,27 @@ def serve_ui(
     prefix: str | None = None,
     open_browser: bool = False,
     models_dir: str | None = None,
+    allow_tailnet: bool = False,
+    auth_token: str | None = None,
 ) -> int:
-    httpd, st = create_ui_server(host=host, port=port, prefix=prefix, models_dir=models_dir)
+    httpd, st = create_ui_server(
+        host=host,
+        port=port,
+        prefix=prefix,
+        models_dir=models_dir,
+        allow_tailnet=allow_tailnet,
+        auth_token=auth_token,
+    )
     bound_host, bound_port = httpd.server_address[:2]
     host_disp = f"[{bound_host}]" if ":" in str(bound_host) else str(bound_host)
     url = f"http://{host_disp}:{bound_port}/"
     print(f"SandRunes opt-in Web GUI v{st.get('version', UI_VERSION)} ({st.get('bundle_bytes', 0)} bytes)")
-    print(f"Serving read-only UI at {url}  (Ctrl+C to stop)")
-    print("Code Mode, /api/chat/stream and /api/stt/* POST routes require same-origin loopback access.")
+    if allow_tailnet and httpd.auth_token:
+        print(f"Serving token-gated Tailnet UI at {url}  (Ctrl+C to stop)")
+        print(f"Tailnet UI unlock token: {httpd.auth_token}", file=sys.stderr)
+    else:
+        print(f"Serving read-only UI at {url}  (Ctrl+C to stop)")
+        print("Code Mode, /api/chat/stream and /api/stt/* POST routes require same-origin loopback access.")
     try:
         if open_browser:
             try:
