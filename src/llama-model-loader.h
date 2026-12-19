@@ -69,6 +69,7 @@ struct llama_model_loader {
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
     static const int TENSOR_NO_SCALE        = 1 << 6; // this weight takes no dequantization scale
+    static const int TENSOR_ALLOW_NE0_PAD_256 = 1 << 7; // opt-in: allow GGUF ne[0] zero-padded up to the next multiple of 256 (exact match on ne[1..3])
 
     int n_kv      = 0;
     int n_tensors = 0;
@@ -244,7 +245,8 @@ struct llama_model_loader {
             const std::string & name,
             const std::vector<int64_t> & ne,
             bool required,
-            bool allow_reshape) const;
+            bool allow_reshape,
+            bool allow_ne0_pad_256 = false) const;
 
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,

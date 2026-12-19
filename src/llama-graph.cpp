@@ -2701,7 +2701,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(up, "ffn_moe_up", il);
         } else {
             // separate gate and up path
-            up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached, il); // [n_ff, n_expert_used, n_tokens]
+            // opt-in ne[0] zero-padding: pad local copies of cur so up_exps padding
+            // never mutates the input seen by gate_exps. No-op when they match.
+            ggml_tensor * cur_up = cur;
+            if (up_exps != nullptr && up_exps->ne[0] > cur_up->ne[0]) {
+                cur_up = ggml_pad(ctx0, cur_up, up_exps->ne[0] - cur_up->ne[0], 0, 0, 0);
+                cb(cur_up, "ffn_moe_inp_padded_up", il);
+            }
+            up = build_lora_mm_id(up_exps, cur_up, ids, mm_ids, cached, il); // [n_ff, n_expert_used, n_tokens]
             cb(up, "ffn_moe_up", il);
 
             if (up_exps_b) {
@@ -2710,7 +2717,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
 
             if (gate_exps) {
-                cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached, il); // [n_ff, n_expert_used, n_tokens]
+                ggml_tensor * cur_gate = cur;
+                if (gate_exps->ne[0] > cur_gate->ne[0]) {
+                    cur_gate = ggml_pad(ctx0, cur_gate, gate_exps->ne[0] - cur_gate->ne[0], 0, 0, 0);
+                    cb(cur_gate, "ffn_moe_inp_padded_gate", il);
+                }
+                cur = build_lora_mm_id(gate_exps, cur_gate, ids, mm_ids, cached, il); // [n_ff, n_expert_used, n_tokens]
                 cb(cur, "ffn_moe_gate", il);
             } else {
                 cur = up;
@@ -2818,6 +2830,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (use_amax) {
             amax_src1 = build_amax_src1_f16(cur);
             cur = amax_src1.res;
+        }
+
+        // opt-in ne[0] zero-padding: the activation output is padded to the (possibly padded)
+        // contraction axis of down_exps. Output ne[1] is untouched. No-op when they match.
+        if (down_exps != nullptr && down_exps->ne[0] > cur->ne[0]) {
+            cur = ggml_pad(ctx0, cur, down_exps->ne[0] - cur->ne[0], 0, 0, 0);
+            cb(cur, "ffn_moe_inp_padded_down", il);
         }
 
         ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, il); // [n_embd, n_expert_used, n_tokens]
