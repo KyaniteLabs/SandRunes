@@ -657,9 +657,11 @@ class MeshRouter:
                     resp = conn.getresponse()
                     if resp.status >= 500:
                         resp.read(4096)
+                        resp.close()
                         raise OSError(f"upstream HTTP {resp.status}")
                     if resp.status >= 400:
                         err_txt = resp.read(4096).decode("utf-8", "replace")
+                        resp.close()
                         self.hub.finish_call(call_id, status=resp.status, error=err_txt[:120])
                         raise RuntimeError(f"mesh peer {nname} returned HTTP {resp.status}")
                     while True:
@@ -696,7 +698,22 @@ class MeshRouter:
                                     emitted_any = True
                                 if on_event is not None:
                                     on_event(delta)
-                    reusable = not resp.will_close
+                    drained_ok = True
+                    if not resp.will_close and not resp.isclosed():
+                        try:
+                            leftover = resp.read(4097)
+                            if len(leftover) > 4096:
+                                drained_ok = False
+                        except (OSError, http.client.HTTPException):
+                            drained_ok = False
+                    resp.close()
+                    last_resp = getattr(conn, "_HTTPConnection__response", None)
+                    reusable = (
+                        drained_ok
+                        and (not resp.will_close)
+                        and resp.isclosed()
+                        and (last_resp is None or last_resp.isclosed())
+                    )
                     lat_ms = (time.monotonic() - t0) * 1000.0
                     eff_toks = comp_toks if comp_toks > 0 else len(content_parts)
                     tps = (eff_toks / max(0.001, (lat_ms - (first_tok_ms or 0.0)) / 1000.0)) if eff_toks > 0 else None

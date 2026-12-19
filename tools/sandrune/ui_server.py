@@ -2396,6 +2396,8 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             raw_route = str(body.get("route") or "").strip().lower()
             model_name = _validate_code_model(body.get("model")) or "local"
             local_url: str | None = None
+            auto_candidates: list[tuple[dict[str, Any], urllib.parse.SplitResult, str | None, str, str, str, str]] = []
+            auto_primary_name = ""
             if raw_peer_id == "__auto__" or (raw_peer_id in (None, "") and raw_route == "auto"):
                 route_label = "auto"
                 if router is None:
@@ -2409,31 +2411,43 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
                 if not cands:
                     raise ValueError("No healthy serving mesh nodes available")
-                chosen = cands[0]
-                if len(cands) > 1 and chosen.get("circuit") and chosen["circuit"].get("half_open"):
-                    failover_label = f"half-open->{chosen.get('name')}"
                 mesh_mod = _load_mesh_module()
                 if mesh_mod is None:
                     raise ValueError("Mesh module unavailable")
-                resolved_peer = mesh_mod.resolve_and_pin_mesh_host(
-                    str(chosen["host"]), int(chosen["port"]), scheme=str(chosen.get("scheme", "http"))
-                )
-                resolved_peer["name"] = chosen.get("name", resolved_peer["host"])
-                resolved_peer["link_mode"] = chosen.get("link_mode", "unknown")
-                if auto_code or allow_chat or allow_mcp:
-                    src = str(chosen.get("source") or "").lower()
-                    if not chosen.get("is_local") and src not in ("saved", "env", "local"):
-                        auto_code = False
-                        allow_chat = False
-                        allow_mcp = False
-                for sp in mesh_mod.load_saved_peers():
-                    if sp["id"] == resolved_peer["id"] and sp.get("token"):
-                        tok_ok, _q = mesh_mod._token_allowed_for_pinned(sp, resolved_peer)
-                        peer_token = tok_ok
-                        break
+                saved_peers_cache = mesh_mod.load_saved_peers()
+                for cand in cands:
+                    if auto_code or allow_chat or allow_mcp:
+                        src = str(cand.get("source") or "").lower()
+                        if not cand.get("is_local") and src not in ("saved", "env", "local"):
+                            continue
+                    try:
+                        rp = mesh_mod.resolve_and_pin_mesh_host(
+                            str(cand["host"]), int(cand["port"]), scheme=str(cand.get("scheme", "http"))
+                        )
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    cname = str(cand.get("name", rp["host"]))
+                    clink = str(cand.get("link_mode", "unknown"))
+                    rp["name"] = cname
+                    rp["link_mode"] = clink
+                    ctok: str | None = None
+                    for sp in saved_peers_cache:
+                        if sp["id"] == rp["id"] and sp.get("token"):
+                            tok_ok, quarantined = mesh_mod._token_allowed_for_pinned(sp, rp)
+                            if quarantined:
+                                ctok = None
+                                break
+                            ctok = tok_ok
+                            break
+                    cmodel = str(cand["active_model"]) if (model_name == "local" and cand.get("active_model")) else model_name
+                    auto_candidates.append((rp, urllib.parse.urlsplit(rp["base_url"]), ctok, str(cand.get("id") or rp["id"]), cname, clink, cmodel))
+                if not auto_candidates:
+                    raise ValueError("No eligible trusted serving mesh nodes available")
+                auto_primary_name = auto_candidates[0][4]
+                if len(cands) > 1 and cands[0].get("circuit") and cands[0]["circuit"].get("half_open"):
+                    failover_label = f"half-open->{auto_primary_name}"
+                resolved_peer, target, peer_token, _, _, _, model_name = auto_candidates[0]
                 url = resolved_peer["base_url"]
-                if model_name == "local" and chosen.get("active_model"):
-                    model_name = str(chosen["active_model"])
             elif raw_peer_id not in (None, ""):
                 if not isinstance(raw_peer_id, str):
                     raise ValueError("peer_id must be a string")
@@ -2525,42 +2539,78 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             )
         try:
             for turn_idx in range(1, turns_limit + 1):
-                payload = json.dumps({
-                    "model": model_name,
-                    "messages": messages, "temperature": 0.2, "stream": True,
-                    "stream_options": {"include_usage": True},
-                })
-                try:
-                    conn, req_headers = self._open_chat_upstream(resolved_peer, target, peer_token)
-                except RuntimeError as exc:
+                turn_chunks: list[str] = []
+                cand_plan = (
+                    auto_candidates
+                    if (route_label == "auto" and not streaming and auto_candidates)
+                    else [(resolved_peer, target, peer_token, node_id_tel, node_name_tel, link_tel, model_name)]
+                )
+                conn = None
+                response = None
+                last_fail_code = 502
+                last_fail_msg = "Expected llama-server SSE"
+                for c_idx, (c_rp, c_target, c_tok, c_nid, c_name, c_link, c_model) in enumerate(cand_plan):
+                    payload = json.dumps({
+                        "model": c_model,
+                        "messages": messages, "temperature": 0.2, "stream": True,
+                        "stream_options": {"include_usage": True},
+                    })
+                    try:
+                        c_conn, c_headers = self._open_chat_upstream(c_rp, c_target, c_tok)
+                    except RuntimeError as exc:
+                        if route_label == "auto" and not streaming and c_idx + 1 < len(cand_plan):
+                            if router is not None:
+                                router.record_failure(c_nid, str(exc))
+                            continue
+                        if streaming:
+                            self._chat_event({"error": sanitize_text(str(exc))})
+                        else:
+                            self._send_json(500, {"error": "mesh_unavailable", "detail": sanitize_text(str(exc))})
+                        return
+                    except ValueError as exc:
+                        if streaming:
+                            self._chat_event({"error": sanitize_text(str(exc))})
+                        else:
+                            self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
+                        return
+                    try:
+                        c_conn.request("POST", "/v1/chat/completions", payload, c_headers)
+                        c_resp = c_conn.getresponse()
+                        if c_resp.status == 200 and c_resp.headers.get_content_type() == "text/event-stream":
+                            conn = c_conn
+                            response = c_resp
+                            resolved_peer, target, peer_token = c_rp, c_target, c_tok
+                            node_id_tel, node_name_tel, link_tel, model_name = c_nid, c_name, c_link, c_model
+                            if route_label == "auto" and c_idx > 0:
+                                failover_label = f"{auto_primary_name}->{c_name}"
+                            break
+                        last_fail_msg = f"Expected llama-server SSE, got HTTP {c_resp.status}"
+                        last_fail_code = 502
+                        c_resp.close()
+                        c_conn.close()
+                        if c_resp.status >= 500 and router is not None:
+                            router.record_failure(c_nid, f"HTTP {c_resp.status}")
+                        if route_label == "auto" and not streaming and c_resp.status >= 500 and c_idx + 1 < len(cand_plan):
+                            continue
+                        break
+                    except (OSError, http.client.HTTPException) as exc:
+                        c_conn.close()
+                        if router is not None:
+                            router.record_failure(c_nid, type(exc).__name__)
+                        last_fail_msg = f"Upstream error ({type(exc).__name__})"
+                        if route_label == "auto" and not streaming and c_idx + 1 < len(cand_plan):
+                            continue
+                        break
+
+                if conn is None or response is None:
                     if streaming:
-                        self._chat_event({"error": sanitize_text(str(exc))})
+                        self._chat_event({"error": last_fail_msg})
                     else:
-                        self._send_json(500, {"error": "mesh_unavailable", "detail": sanitize_text(str(exc))})
-                    return
-                except ValueError as exc:
-                    if streaming:
-                        self._chat_event({"error": sanitize_text(str(exc))})
-                    else:
-                        self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
+                        self._send_json(last_fail_code, {"error": "upstream_error", "detail": last_fail_msg})
                     return
 
-                turn_chunks: list[str] = []
                 try:
-                    conn.request("POST", "/v1/chat/completions", payload, req_headers)
-                    with conn.getresponse() as response:
-                        if response.status != 200 or response.headers.get_content_type() != "text/event-stream":
-                            if streaming:
-                                self._chat_event({"error": f"Expected llama-server SSE, got HTTP {response.status}"})
-                            else:
-                                self._send_json(
-                                    502,
-                                    {
-                                        "error": "upstream_error",
-                                        "detail": f"Expected llama-server SSE, got HTTP {response.status}",
-                                    },
-                                )
-                            return
+                    with response:
                         if not streaming:
                             self.close_connection = True
                             self.send_response(200)
@@ -2625,7 +2675,9 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                         dec_s = max(0.001, (lat_ms - (call_ttft_ms or 0.0)) / 1000.0)
                         tps = (call_comp_toks / dec_s) if call_comp_toks > 0 else None
                         router.hub.finish_call(
-                            call_id, status=200, ttft_ms=call_ttft_ms, latency_ms=lat_ms,
+                            call_id, status=200, node_id=node_id_tel, node_name=node_name_tel,
+                            model=model_name, link_mode=link_tel, failover=failover_label,
+                            ttft_ms=call_ttft_ms, latency_ms=lat_ms,
                             tok_per_sec=tps, prompt_tokens=call_prompt_toks,
                             completion_tokens=call_comp_toks, cached_tokens=call_cached_toks,
                         )
@@ -2647,7 +2699,9 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                         dec_s = max(0.001, (lat_ms - (call_ttft_ms or 0.0)) / 1000.0)
                         tps = (call_comp_toks / dec_s) if call_comp_toks > 0 else None
                         router.hub.finish_call(
-                            call_id, status=200, ttft_ms=call_ttft_ms, latency_ms=lat_ms,
+                            call_id, status=200, node_id=node_id_tel, node_name=node_name_tel,
+                            model=model_name, link_mode=link_tel, failover=failover_label,
+                            ttft_ms=call_ttft_ms, latency_ms=lat_ms,
                             tok_per_sec=tps, prompt_tokens=call_prompt_toks,
                             completion_tokens=call_comp_toks, cached_tokens=call_cached_toks,
                         )

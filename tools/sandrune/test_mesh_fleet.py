@@ -132,19 +132,22 @@ class _MockSSEChatHandler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         _ = self.rfile.read(length)
         if self.__class__.fail_mode:
+            err_body = b"unavailable"
             self.send_response(503)
+            self.send_header("Content-Length", str(len(err_body)))
             self.end_headers()
-            self.wfile.write(b"unavailable")
+            self.wfile.write(err_body)
             return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
         ev = {
             "choices": [{"delta": {"content": f"hi from {self.__class__.label}"}}],
             "usage": {"prompt_tokens": 20, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 12}},
         }
-        self.wfile.write(b"data: " + json.dumps(ev).encode("utf-8") + b"\n\n")
-        self.wfile.write(b"data: [DONE]\n\n")
+        sse_body = b"data: " + json.dumps(ev).encode("utf-8") + b"\n\ndata: [DONE]\n\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(sse_body)))
+        self.end_headers()
+        self.wfile.write(sse_body)
         self.wfile.flush()
 
 
@@ -305,6 +308,7 @@ class TestMeshNodeAndDiscovery(unittest.TestCase):
             c1.request("GET", "/health")
             r1 = c1.getresponse()
             r1.read()
+            r1.close()
             pool.release(pinned, c1)
             c2 = pool.acquire(pinned, timeout_s=5.0)
             self.assertIs(c1, c2)
@@ -406,13 +410,21 @@ class TestMeshRouterAndUIServer(unittest.TestCase):
             )
             self.assertEqual(res["node"], "NodeB")
             self.assertEqual(res["failover"], "NodeA->NodeB")
+            # Second sequential call must succeed cleanly even when upstream sends trailing bytes after [DONE].
+            res2 = router.stream_chat_routed(
+                nodes=nodes,
+                body={"model": "qwen-test", "messages": [{"role": "user", "content": "hello mesh"}]},
+                route="auto",
+                priority="P0",
+            )
+            self.assertEqual(res2["node"], "NodeB")
             self.assertIn("peer-aaaaaaaaaaaa", router.control_state()["circuit_breakers"])
             ph = mesh_router.compute_prefix_hash([{"role": "user", "content": "hello mesh"}])
             self.assertEqual(router.lookup_prefix_node(ph, "qwen-test"), "peer-bbbbbbbbbbbb")
 
             kpi = router.hub.kpi_summary()
             self.assertEqual(kpi["failovers"], 1)
-            self.assertEqual(kpi["ok"], 1)
+            self.assertEqual(kpi["ok"], 2)
             self.assertEqual(kpi["errors"], 1)
             self.assertTrue(len(kpi["spark_tps"]) >= 1)
 
@@ -589,6 +601,68 @@ class TestMeshRouterAndUIServer(unittest.TestCase):
                 beacon_srv.shutdown()
                 beacon_srv.server_close()
                 bt.join(timeout=3)
+
+    def test_ui_chat_stream_auto_failover_and_telemetry(self) -> None:
+        class _Fail503(_MockSSEChatHandler):
+            label = "FailA"
+            fail_mode = True
+
+        class _OkSSE(_MockSSEChatHandler):
+            label = "OkB"
+            fail_mode = False
+
+        srv_a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Fail503)
+        srv_b = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OkSSE)
+        ta = threading.Thread(target=srv_a.serve_forever, daemon=True)
+        tb = threading.Thread(target=srv_b.serve_forever, daemon=True)
+        ta.start()
+        tb.start()
+        with tempfile.TemporaryDirectory() as td:
+            prefix = str(Path(td) / "ui")
+            ui_server.ui_install(prefix=prefix)
+            httpd, _ = ui_server.create_ui_server(
+                host="127.0.0.1", port=0, prefix=prefix, allow_ephemeral_port=True
+            )
+            ut = threading.Thread(target=httpd.serve_forever, daemon=True)
+            ut.start()
+            try:
+                fake_topo = {
+                    "nodes": [
+                        {"id": "peer-fail", "node_id": "peer-fail", "name": "FailA", "host": "127.0.0.1", "port": srv_a.server_port, "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": True, "link_mode": "self", "active_model": "qwen-test", "models": ["qwen-test"], "slots_total": 2, "slots_busy": 0},
+                        {"id": "peer-ok", "node_id": "peer-ok", "name": "OkB", "host": "127.0.0.1", "port": srv_b.server_port, "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": False, "transport": "lan", "link_mode": "direct", "active_model": "qwen-test", "models": ["qwen-test"], "slots_total": 2, "slots_busy": 0},
+                    ],
+                    "counts": {"serving": 2, "total": 2},
+                    "control": {"disabled_nodes": [], "circuit_breakers": {}, "route_overrides": {}},
+                    "kpi": {},
+                }
+                with mock.patch.object(httpd.provider, "get_mesh_topology", return_value=fake_topo):
+                    conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)
+                    body = json.dumps({"peer_id": "__auto__", "route": "auto", "model": "qwen-test", "prompt": "hi"})
+                    conn.request("POST", "/api/chat/stream", body=body, headers={"Content-Type": "application/json"})
+                    r = conn.getresponse()
+                    self.assertEqual(r.status, 200)
+                    sse_txt = r.read().decode("utf-8")
+                    self.assertIn("hi from OkB", sse_txt)
+                    self.assertIn('"done": true', sse_txt)
+
+                    conn.request("GET", "/api/mesh/calls")
+                    cr = conn.getresponse()
+                    self.assertEqual(cr.status, 200)
+                    calls = json.loads(cr.read().decode("utf-8"))
+                    self.assertEqual(calls["recent"][0]["failover"], "FailA->OkB")
+                    self.assertEqual(calls["recent"][0]["node"], "OkB")
+                    self.assertIn("peer-fail", calls["control"]["circuit_breakers"])
+                    conn.close()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                ut.join(timeout=3)
+                srv_a.shutdown()
+                srv_a.server_close()
+                srv_b.shutdown()
+                srv_b.server_close()
+                ta.join(timeout=3)
+                tb.join(timeout=3)
 
 
 class TestTUIAndCLIMesh(unittest.TestCase):

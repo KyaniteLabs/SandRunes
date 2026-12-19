@@ -1410,7 +1410,8 @@ class PinnedConnectionPool:
         return open_connection_for_pinned(pinned, timeout_s=timeout_s)
 
     def release(self, pinned: dict[str, Any], conn: http.client.HTTPConnection) -> None:
-        if conn.sock is None:
+        last_resp = getattr(conn, "_HTTPConnection__response", None)
+        if conn.sock is None or (last_resp is not None and not last_resp.isclosed()):
             self.discard(conn)
             return
         key = self._key(pinned)
