@@ -677,13 +677,14 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             reqText += "Content-Length: \(body.count)\r\n"
         }
         reqText += "\r\n"
-        var reqData = Data(reqText.utf8)
-        if let body = body { reqData.append(body) }
+        var reqBuf = Data(reqText.utf8)
+        if let body = body { reqBuf.append(body) }
+        let reqData = reqBuf
 
         return try await withCheckedThrowingContinuation { cont in
             var resumed = false
             var responseData = Data()
-            func finish(_ result: Result<(Int, Data), Error>) {
+            func finish(_ result: Result<(statusCode: Int, body: Data), Error>) {
                 guard !resumed else { return }
                 resumed = true
                 conn.cancel()
@@ -716,7 +717,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                             finish(.failure(SandruneMeshError.invalidResponse("missing HTTP status")))
                             return
                         }
-                        finish(.success((code, Data(responseData[range.upperBound...]))))
+                        finish(.success((statusCode: code, body: Data(responseData[range.upperBound...]))))
                     } else {
                         receiveMore()
                     }
