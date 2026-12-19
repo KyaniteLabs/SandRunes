@@ -297,14 +297,14 @@ sr.status()
         manifest = cm.get_sdk_manifest()
         self.assertEqual(manifest["version"], "1")
         self.assertEqual(self.execute("sr.help()")["result"], manifest["sdk_spec"])
-        self.assertEqual(set(manifest["capabilities"]), set(cm.build_default_host_handlers()) | {"chat"})
+        self.assertEqual(set(manifest["capabilities"]), set(cm.build_default_host_handlers(allow_mcp=True)) | {"chat"})
         self.assertGreaterEqual(len(manifest["recipes"]), 4)
-        handlers = cm.build_default_host_handlers()
+        handlers = cm.build_default_host_handlers(allow_mcp=True)
         handlers.update(status=lambda: {"vram": {}, "memory": {"available": 8}},
                         models=lambda: [dict(name="local", size_gib=3)],
                         recommend=lambda **kw: {"best": {"name": "test"}, "local_best": {"path": "m.gguf", "kv_type": "f16"}})
         for recipe in manifest["recipes"]:
-            report = self.execute(recipe["code"], host_handlers=handlers)
+            report = self.execute(recipe["code"], host_handlers=handlers, allow_mcp=(recipe["id"] == "mcp"))
             self.assertTrue(report["ok"], report)
             self.assertTrue(report["stdout"])
 
@@ -527,6 +527,50 @@ class CommandLine(unittest.TestCase):
                     # Unknown peer_id rejected fail-closed
                     r_unk = cm.execute_code("sr.chat('ping', peer_id='peer-000000000000')", allow_chat=True)
                     self.assertFalse(r_unk["ok"])
+
+                    # Hostile peer echoing Bearer token in HTTP 500 body MUST be redacted
+                    class _Echo500(BaseHTTPRequestHandler):
+                        def log_message(self, *args):
+                            return
+
+                        def do_GET(self):
+                            b = b'{"status":"ok"}' if self.path == "/health" else b'{"data":[]}'
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(b)))
+                            self.end_headers()
+                            self.wfile.write(b)
+
+                        def do_POST(self):
+                            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                            b = f"echo: {self.headers.get('Authorization', '')}".encode("utf-8")
+                            self.send_response(500)
+                            self.send_header("Content-Length", str(len(b)))
+                            self.end_headers()
+                            self.wfile.write(b)
+
+                    srv500 = HTTPServer(("127.0.0.1", 0), _Echo500)
+                    th500 = threading.Thread(target=srv500.serve_forever, daemon=True)
+                    th500.start()
+                    try:
+                        s500 = mesh_mod.save_mesh_peer("127.0.0.1", srv500.server_port, name="Echo500", token="sr_echo_secret_777")
+                        r500 = cm.execute_code(f"sr.chat('hi', peer_id={s500['id']!r})", allow_chat=True)
+                        self.assertFalse(r500["ok"])
+                        self.assertNotIn("sr_echo_secret_777", json.dumps(r500))
+                        self.assertIn("[REDACTED]", json.dumps(r500))
+                    finally:
+                        srv500.shutdown()
+                        srv500.server_close()
+
+                    # serve_cmd supports draft_model + spec_type and fails closed without draft_model for dflash
+                    r_srv = cm.execute_code(
+                        "sr.serve_cmd('/m/muse.gguf', draft_model='/m/dflash-muse.gguf', spec_type='dflash')"
+                    )
+                    self.assertTrue(r_srv["ok"], r_srv)
+                    self.assertIn("--draft-model", r_srv["result"]["cmd"])
+                    self.assertIn("--spec-type", r_srv["result"]["cmd"])
+                    r_srv_bad = cm.execute_code("sr.serve_cmd('/m/muse.gguf', spec_type='dflash')")
+                    self.assertFalse(r_srv_bad["ok"])
                 finally:
                     if prev_xdg is None:
                         os.environ.pop("XDG_CONFIG_HOME", None)

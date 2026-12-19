@@ -291,6 +291,17 @@ textarea.fieldInp{min-height:92px;resize:vertical;font-family:var(--font-sans);l
 .turn>p{white-space:pre-wrap}
 .turn>pre{margin:6px 0 0;font:12px/1.5 var(--font-mono);white-space:pre-wrap;word-break:break-word;color:var(--ink)}
 .turn>code{display:block;font:12px/1.5 var(--font-mono);white-space:pre-wrap;word-break:break-word;color:var(--secondary-ink);background:var(--face);border:1px solid var(--rule);border-radius:0;padding:8px 10px}
+.chatThread{display:grid;gap:10px;margin:4px 0}
+.chatMsg{padding:12px 14px;border:1px solid var(--rim);background:var(--well);border-radius:0}
+.chatMsg.user{border-left:3px solid var(--hot)}
+.chatMsg.assistant{border-left:3px solid var(--euv-cyan)}
+.chatRole{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font:600 11.5px var(--font-mono);color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin-bottom:6px}
+.chatBody{margin:0;white-space:pre-wrap;word-break:break-word;font:13.5px/1.55 var(--font-sans);color:var(--ink)}
+.chatStep{margin:8px 0;border:1px solid var(--rule);border-left:3px solid var(--hot);background:var(--face)}
+.chatStep summary{cursor:pointer;padding:8px 10px;font:600 12px var(--font-mono);color:var(--secondary-ink);min-height:44px;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.chatStepBody{padding:0 10px 10px}
+.autoToggle{display:inline-flex;align-items:center;gap:8px;font:600 12px var(--font-mono);color:var(--ink);cursor:pointer;min-height:44px;padding:0 8px;border:1px solid var(--rim);background:var(--well)}
+.autoToggle input{min-width:18px!important;min-height:18px!important;width:18px;height:18px;accent-color:var(--hot)}
 footer{margin-top:16px;border:1px solid var(--rim);background:var(--surface);color:var(--secondary-ink);font:12px/1.55 var(--font-sans)}
 footer .fRow{display:grid;grid-template-columns:210px 1fr;gap:14px;padding:10px 16px;border-bottom:1px dashed var(--rule)}
 footer .fRow:last-child{border-bottom:none}
@@ -395,13 +406,13 @@ function saveTheme(isDark){
  try{localStorage.setItem('sandrune_theme',isDark?'dark':'light')}catch(_){}
 }
 
-const tabsMap={overview:'Overview',models:'Models',fleet:'Fleet',evolve:'Evolve',runner:'Code Mode'}
+const tabsMap={overview:'Overview',models:'Models',fleet:'Fleet',evolve:'Evolve',runner:'Chat'}
 const REC_TASKS=[['general','General'],['coding','Coding'],['reasoning','Reasoning'],['vision','Vision'],['edge','Edge']]
 const REC_CTXS=[[4096,'4k'],[8192,'8k'],[16384,'16k'],[32768,'32k'],[65536,'64k']]
 const REC_TPS=[[15,'15 t/s'],[25,'25 t/s'],[40,'40 t/s']]
 const REC_KVS=[['auto','Auto'],['f16','f16'],['q8_0','q8_0'],['iq4_nl','iq4_nl'],['sph3_kv','sph3_kv'],['sph2_kv','sph2_kv']]
 const CM_TIMEOUTS=[5,10,20,30,60]
-const CM_TURNS=[1,2,3,4,6,8,12]
+const CM_TURNS=[1,2,3,4,5,6,8]
 const state={
  dark:readTheme(),
  ws:'overview',
@@ -436,21 +447,30 @@ const state={
  peerAddAddr:'',
  peerAddName:'',
  peerAddMsg:'',
+ mcpServers:[],
+ mcpAddName:'',
+ mcpAddUrl:'',
+ mcpAddDesc:'',
+ mcpMsg:'',
+ allowMcp:false,
  runnerSystem:'You are a concise, precise engineering assistant.',
  runnerPrompt:'',
  runnerOutput:'',runnerTrace:'',traceMeta:'',
  runnerStats:'',
  runnerBusy:false,
+ autoCode:true,
+ chatMessages:[],
+ chatSteps:[],
  probeGeneration:0,
- cmMode:'exec',
+ cmMode:'prompt',
  cmCode:'',
- cmTimeout:10,
+ cmTimeout:15,
  cmSession:null,
  cmOutput:null,
  cmAgentOut:null,
  cmGoal:'',
  cmModel:'',
- cmTurns:6,
+ cmTurns:5,
  cmBusy:false,
  cmError:'',
  sdk:null,
@@ -1460,33 +1480,46 @@ function cmHead(){
    ${!peer?`<label class="recCtl" style="text-transform:none;letter-spacing:0">endpoint <input data-focus-id="runner-url" class="fieldInp" data-runner="url" value="${esc(state.runnerUrl)}" placeholder="http://127.0.0.1:8080" aria-label="Local llama-server endpoint" style="min-height:44px;width:auto;min-width:160px;max-width:100%"></label>`:''}
    <button data-focus-id="action-probe-runner" class="ghostBtn" data-action="probe-runner">${icon('refresh',14)}<span>${peer?'Refresh mesh':'Check endpoint'}</span></button>
   </div>
-  ${state.cmMode==='prompt'?`<details class="sdkDrawer"><summary data-focus-id="mesh-add-summary"><span>+ Add Tailnet / LAN peer</span><span class="badge">${state.meshPeers.filter(p=>!p.is_local&&p.online).length} online</span></summary><div class="runnerHead" style="padding:10px 0 4px"><input data-focus-id="mesh-addr" class="fieldInp" data-mesh-in="addr" value="${esc(state.peerAddAddr)}" placeholder="100.x.y.z:8080 or box.ts.net:8080" aria-label="Tailnet or LAN peer address" style="min-height:44px;flex:1;min-width:180px"><input data-focus-id="mesh-name" class="fieldInp" data-mesh-in="name" value="${esc(state.peerAddName)}" placeholder="Label (e.g. M4 Air)" aria-label="Peer label" style="min-height:44px;width:150px"><button data-focus-id="action-mesh-add" class="ghostBtn" data-action="mesh-add">Save peer</button></div>${state.peerAddMsg?`<div class="caption">${esc(state.peerAddMsg)}</div>`:''}</details>`:''}
+  ${state.cmMode==='prompt'?`<details class="sdkDrawer"><summary data-focus-id="mesh-add-summary"><span>+ Add Tailnet / LAN peer</span><span class="badge">${state.meshPeers.filter(p=>!p.is_local&&p.online).length} online</span></summary><div class="runnerHead" style="padding:10px 0 4px"><input data-focus-id="mesh-addr" class="fieldInp" data-mesh-in="addr" value="${esc(state.peerAddAddr)}" placeholder="100.x.y.z:8080 or box.ts.net:8080" aria-label="Tailnet or LAN peer address" style="min-height:44px;flex:1;min-width:180px"><input data-focus-id="mesh-name" class="fieldInp" data-mesh-in="name" value="${esc(state.peerAddName)}" placeholder="Label (e.g. M4 Air)" aria-label="Peer label" style="min-height:44px;width:150px"><button data-focus-id="action-mesh-add" class="ghostBtn" data-action="mesh-add">Save peer</button></div>${state.peerAddMsg?`<div class="caption">${esc(state.peerAddMsg)}</div>`:''}</details>
+  <details class="sdkDrawer"><summary data-focus-id="mcp-summary"><span>MCP Bridge (host-mediated via Code Mode)</span><span class="badge">${state.mcpServers.length} configured</span></summary><div style="padding:10px 12px 12px">${state.mcpServers.length?state.mcpServers.map((s,i)=>`<div class="runnerHead" style="padding:6px 0;border-bottom:1px dashed var(--rule)"><span><strong>${esc(s.name)}</strong> <span class="badge">${esc(s.transport)}</span>${s.read_only?' <span class="badge">read-only</span>':''}${s.description?` <span class="caption">${esc(s.description)}</span>`:''}</span><button data-focus-id="mcp-rm-${i}" class="ghostBtn" data-action="mcp-remove" data-mcp-name="${esc(s.name)}">Remove</button></div>`).join(''):'<div class="caption">No MCP servers configured. Tools are discovered on demand via mcp.tools() with zero prompt bloat.</div>'}<div class="runnerHead" style="padding-top:10px"><input data-focus-id="mcp-name" class="fieldInp" data-mcp-in="name" value="${esc(state.mcpAddName)}" placeholder="HTTP server name" aria-label="MCP server name" style="min-height:44px;width:150px"><input data-focus-id="mcp-url" class="fieldInp" data-mcp-in="url" value="${esc(state.mcpAddUrl)}" placeholder="http://127.0.0.1:3000/mcp" aria-label="MCP HTTP endpoint" style="min-height:44px;flex:1;min-width:200px"><button data-focus-id="action-mcp-add" class="ghostBtn" data-action="mcp-add">Save HTTP MCP</button></div><div class="caption" style="margin-top:6px">Stdio MCP servers are CLI-only for security: <code>sandrune mcp add &lt;name&gt; --transport stdio --cmd '...'</code></div>${state.mcpMsg?`<div class="caption" style="margin-top:6px">${esc(state.mcpMsg)}</div>`:''}</div></details>`:''}
   ${needsServer&&!peerReady?`<div class="emptyBox"><b>${peer?('Mesh peer '+esc(peer.name)+' is unreachable'):('No local llama-server detected at '+esc(state.runnerUrl))}</b>Start a local or shared fleet server, then click <strong>${peer?'Refresh mesh':'Check endpoint'}</strong>:<div class="cmdRow"><code>${esc(serveCmd)}</code><button data-focus-id="copy-endpoint" class="copyBtn" data-copy="${esc(serveCmd)}">${icon('copy',13)}<span>Copy serve</span></button></div></div>`:''}`
 }
 function sdkDrawer(){
  const m=state.sdk
- const caps=m&&Array.isArray(m.capabilities)?m.capabilities.length:0
+ const caps=(m&&Array.isArray(m.capabilities)?m.capabilities.length:0)+(m&&Array.isArray(m.mcp_capabilities)?m.mcp_capabilities.length:0)
  const label=m?('v'+esc(m.version||'?')+' | '+caps+' capabilities'):(state.sdkError?'unavailable':'loading')
  const spec=m&&typeof m.sdk_spec==='string'?m.sdk_spec:(state.sdkError||'Loading SDK manifest from /api/code/sdk ...')
- return `<details class="sdkDrawer" data-sdk-drawer${state.sdkOpen?' open':''}><summary data-focus-id="sdk">${icon('runner',14)}<span>sr SDK quick reference (typed)</span><span class="badge">${label}</span></summary><pre>${esc(spec)}</pre></details>`
+ return `<details class="sdkDrawer" data-sdk-drawer${state.sdkOpen?' open':''}><summary data-focus-id="sdk">${icon('runner',14)}<span>sr + mcp SDK quick reference (typed)</span><span class="badge">${label}</span></summary><pre>${esc(spec)}</pre></details>`
 }
 function timeoutCtl(){
  return `<label>timeout <select data-focus-id="cm-timeout" class="recSel" data-cm="timeout" aria-label="Execution timeout">${CM_TIMEOUTS.map(t=>`<option value="${t}" ${state.cmTimeout===t?'selected':''}>${t} s</option>`).join('')}</select></label>`
+}
+function capLabel(name,idx){
+ const raw=String(name||('call'+(idx+1)))
+ return raw.indexOf('.')>=0?raw:('sr.'+raw)
 }
 function codeReceiptHtml(r,compact){
  if(!r)return '<pre class="outPre">(No execution yet)</pre>'
  const ok=!!r.ok
  const calls=Array.isArray(r.calls)?r.calls:[]
- const badges=calls.map((c,i)=>`<span class="audit ${c&&c.ok===false?'err':'ok'}">sr.${esc((c&&c.capability)||('call'+(i+1)))} | ${c&&c.ok===false?'ERR':'ok'} | ${Number((c&&c.duration_ms)||0).toFixed(0)} ms</span>`).join('')
+ const badges=calls.map((c,i)=>`<span class="audit ${c&&c.ok===false?'err':'ok'}">${esc(capLabel(c&&c.capability,i))} | ${c&&c.ok===false?'ERR':'ok'} | ${Number((c&&c.duration_ms)||0).toFixed(0)} ms</span>`).join('')
  const res=r.result
  const resultTxt=res!=null?(typeof res==='string'?res:(()=>{try{return JSON.stringify(res,null,2)}catch(_){return String(res)}})()):''
  const stderr=compact?'':String(r.stderr||'').trim()
  return `<div class="runnerHead" style="margin-top:4px"><span class="statusPill ${ok?'ok':'err'}" role="status"><i></i>${ok?'OK':'ERR'} | ${Number(r.duration_ms||0).toFixed(0)} ms | ${calls.length} call${calls.length===1?'':'s'}</span>${r.truncated?'<span class="badge warn">output truncated</span>':''}${!compact&&r.session_id?`<span class="badge">session ${esc(String(r.session_id).slice(0,12))}</span>`:''}</div>
-  <div class="auditRow" aria-label="Capability audit">${badges||'<span class="caption">no sr.* calls recorded</span>'}</div>
+  <div class="auditRow" aria-label="Capability audit">${badges||'<span class="caption">no sr.* or mcp.* calls recorded</span>'}</div>
   ${r.error?`<div class="emptyBox" style="margin:8px 0"><b>Error</b>${esc(r.error)}</div>`:''}
   <pre class="outPre">${esc(String(r.stdout||'').trim()||'(no stdout)')}</pre>
   ${!compact&&resultTxt?`<div class="caption" style="margin-top:8px">result</div><pre class="outPre">${esc(resultTxt)}</pre>`:''}
   ${stderr?`<div class="caption" style="margin-top:8px">stderr</div><pre class="outPre">${esc(stderr)}</pre>`:''}`
+}
+function chatStepCardsHtml(steps,pfx){
+ if(!Array.isArray(steps)||!steps.length)return ''
+ const tag=pfx||'live'
+ return steps.map((s,idx)=>{
+  const calls=Array.isArray(s.calls)?s.calls:[]
+  return `<details class="chatStep"><summary data-focus-id="chat-step-${tag}-${idx}"><span>Code Mode step ${esc(s.turn)}</span><span class="statusPill ${s.ok?'ok':'err'}"><i></i>${s.ok?'OK':'ERR'} | ${calls.length} call${calls.length===1?'':'s'} | ${Number(s.duration_ms||0).toFixed(0)} ms</span></summary><div class="chatStepBody">${s.code?`<pre class="outPre" style="margin-bottom:8px;min-height:0">${esc(s.code)}</pre>`:''}${codeReceiptHtml(s,true)}</div></details>`
+ }).join('')
 }
 function execPane(){
  const recipes=(state.sdk&&Array.isArray(state.sdk.recipes))?state.sdk.recipes:[]
@@ -1662,35 +1695,45 @@ function agentPane(){
  </div>`
 }
 function promptPane(){
+ const historyHtml=state.chatMessages.length?`<div class="chatThread" aria-label="Conversation history">${state.chatMessages.map((m,i)=>`<div class="chatMsg ${m.role==='user'?'user':'assistant'}"><div class="chatRole"><span>${m.role==='user'?'You':'SandRunes'}</span>${m.meta?`<span class="badge">${esc(m.meta)}</span>`:''}</div>${m.trace?`<details class="think-box" style="margin-bottom:8px"><summary data-focus-id="msg-think-${i}">&lt;THINKING TRACE&gt;</summary><pre class="outPre" style="border:0">${esc(m.trace)}</pre></details>`:''}${chatStepCardsHtml(m.steps,'m'+i)}<p class="chatBody">${esc(m.content)}</p></div>`).join('')}</div>`:''
+ const showLive=state.runnerBusy||state.runnerOutput||state.runnerTrace||state.chatSteps.length
  return `<div class="runnerGrid">
-  <label><small>System instruction</small><input data-focus-id="runner-system" class="fieldInp" data-runner="system" value="${esc(state.runnerSystem)}"></label>
-  <label><small>Prompt</small><textarea data-focus-id="runner-prompt" class="fieldInp" data-runner="prompt" placeholder="Ask your local model...">${esc(state.runnerPrompt)}</textarea></label>
+  ${historyHtml}
+  <div class="chatMsg assistant" ${showLive?'':'hidden'}><div class="chatRole"><span>${state.runnerBusy?'SandRunes (streaming)':'Latest reply'}</span>${state.autoCode?'<span class="badge">Auto Code Mode</span>':''}</div>
+   <details open data-thinking class="think-box" ${state.runnerTrace?'':'hidden'}>
+    <summary data-focus-id="thinking">&lt;THINKING TRACE&gt; <span id="webThinkMeta" aria-live="polite">${esc(state.traceMeta)}</span></summary>
+    <pre class="outPre" id="webThinkTxt">${esc(state.runnerTrace)}</pre>
+   </details>
+   <div id="webSteps">${chatStepCardsHtml(state.chatSteps,'live')}</div>
+   <pre class="outPre" id="webAnsTxt" aria-live="polite">${esc(state.runnerOutput||'(No response yet)')}</pre>
+  </div>
+  <details class="sdkDrawer"><summary data-focus-id="sys-summary"><span>System instruction</span><span class="badge">optional</span></summary><div style="padding:8px 12px 12px"><input data-focus-id="runner-system" class="fieldInp" data-runner="system" value="${esc(state.runnerSystem)}"></div></details>
+  <label><small>Message (Ctrl+Enter or Cmd+Enter to send)</small><textarea data-focus-id="runner-prompt" class="fieldInp" data-runner="prompt" placeholder="Ask anything, or ask about your GPUs, models, fleet peers, or configured MCP tools...">${esc(state.runnerPrompt)}</textarea></label>
   ${speechTools()}
   <div class="runnerHead">
-   <span id="webStreamStat" class="caption" aria-live="polite">${esc(state.runnerStats||'Ready for local chat')}</span>
-   <div class="barRight">
-    ${state.runnerOutput?`<button data-focus-id="copy-output" class="copyBtn" data-copy-output>${icon('copy',13)}<span>Copy output</span></button>`:''}
-    <button data-focus-id="action-send-prompt" class="cta" data-action="send-prompt" ${speech||state.runnerBusy?'disabled':''}>${state.runnerBusy?'Running...':'Send prompt'} ${icon('go',15)}</button>
+   <span id="webStreamStat" class="caption" aria-live="polite">${esc(state.runnerStats||'Ready for unified chat')}</span>
+   <div class="cmTools">
+    <label class="autoToggle"><input data-focus-id="chat-auto-code" type="checkbox" data-chat-opt="autoCode" ${state.autoCode?'checked':''}><span>Auto Code Mode</span></label>
+    ${state.autoCode?`<label class="autoToggle"><input data-focus-id="chat-allow-mcp" type="checkbox" data-chat-opt="allowMcp" ${state.allowMcp?'checked':''}><span>Allow MCP</span></label>`:''}
+    ${state.autoCode?`<label>turns <select data-focus-id="cm-turns" class="recSel" data-cm="turns" aria-label="Maximum Code Mode turns">${CM_TURNS.map(t=>`<option value="${t}" ${state.cmTurns===t?'selected':''}>${t}</option>`).join('')}</select></label>`:''}
+    ${state.chatMessages.length||state.cmSession?`<button data-focus-id="chat-new" class="ghostBtn" data-action="chat-new">New chat</button>`:''}
+    ${state.runnerOutput?`<button data-focus-id="copy-output" class="copyBtn" data-copy-output>${icon('copy',13)}<span>Copy</span></button>`:''}
+    <button data-focus-id="action-send-prompt" class="cta" data-action="send-prompt" ${speech||state.runnerBusy?'disabled':''}>${state.runnerBusy?'Running...':'Send'} ${icon('go',15)}</button>
    </div>
   </div>
-  <details open data-thinking class="think-box" ${state.runnerTrace?'':'hidden'}>
-   <summary data-focus-id="thinking">&lt;THINKING TRACE&gt; <span id="webThinkMeta" aria-live="polite">${esc(state.traceMeta)}</span></summary>
-   <pre class="outPre" id="webThinkTxt">${esc(state.runnerTrace)}</pre>
-  </details>
-  <pre class="outPre" id="webAnsTxt" aria-live="polite">${esc(state.runnerOutput||'(No response yet)')}</pre>
  </div>`
 }
 function codeModeView(){
- const modes=[['exec','Sandbox Python','POST /api/code/exec'],['agent','Pi Agent','POST /api/code/agent'],['prompt','Direct Prompt','Prompt Runner']]
+ const modes=[['prompt','Chat','Unified + Auto Code Mode'],['exec','Sandbox Python','POST /api/code/exec']]
  return `<div class="sheet">
-  <div class="caption">${icon('runner',15)} Code Mode | typed sr SDK, Pi agent loop, or a direct prompt</div>
-  <h1>Code Mode</h1>
-  <div class="modeToggle" role="group" aria-label="Code Mode">${modes.map(m=>`<button data-focus-id="cm-mode-${m[0]}" data-cm-mode="${m[0]}" aria-pressed="${state.cmMode===m[0]}"><span>${esc(m[1])}<small>${esc(m[2])}</small></span></button>`).join('')}</div>
+  <div class="caption">${icon('runner',15)} Unified Chat | streams directly, enters sandboxed sr.* + mcp.* Code Mode automatically when needed</div>
+  <h1>${state.cmMode==='exec'?'Sandbox Python':'Chat'}</h1>
+  <div class="modeToggle" role="group" aria-label="Chat and Code Mode">${modes.map(m=>`<button data-focus-id="cm-mode-${m[0]}" data-cm-mode="${m[0]}" aria-pressed="${state.cmMode===m[0]}"><span>${esc(m[1])}<small>${esc(m[2])}</small></span></button>`).join('')}</div>
   ${cmHead()}
   ${state.cmMode==='exec'?'':`<div class="plateControls">
    <canvas id="chatPlate" width="96" height="96"></canvas>${pauseButton()}
   </div>`}
-  ${state.cmMode==='prompt'?promptPane():state.cmMode==='agent'?agentPane():execPane()}
+  ${state.cmMode==='exec'?execPane():promptPane()}
  </div>`
 }
 
@@ -1748,12 +1791,14 @@ async function fetchJson(url,opts){
 async function syncAll(){
  if(location.protocol==='file:'){state.online=false;state.loading=false;paint();return}
  try{
-  const [st,md,fl,ev,pr]=await Promise.all([
+  const [st,md,fl,ev,pr,mc]=await Promise.all([
    fetchJson('/api/status'),fetchJson('/api/models'),fetchJson('/api/fleet'),fetchJson('/api/evolve'),
-   fetchJson('/api/peers').catch(()=>({peers:[]}))
+   fetchJson('/api/peers').catch(()=>({peers:[]})),
+   fetchJson('/api/mcp').catch(()=>({servers:[]}))
   ])
   state.status=st;state.modelsData=md;state.fleetData=fl;state.evolveData=ev
   state.meshPeers=Array.isArray(pr&&pr.peers)?pr.peers:[]
+  state.mcpServers=Array.isArray(mc&&mc.servers)?mc.servers:[]
   if(ev&&typeof ev.best_roof_pct==='number'&&ev.best_roof_pct>=98&&ev.best_roof_pct<=100){
    state.candidate=Number(ev.best_roof_pct.toFixed(1))
   }
@@ -1871,29 +1916,79 @@ async function runAgent(){
  state.cmAgentOut=null
  paint()
  try{
-  const j=await postJson('/api/code/agent',{goal,server_url:state.runnerUrl,model:state.cmModel.trim()||null,max_turns:state.cmTurns,timeout_s:state.cmTimeout,allow_chat:true,session_id:sid})
+  const j=await postJson('/api/code/agent',{goal,server_url:state.runnerUrl,model:state.cmModel.trim()||null,max_turns:state.cmTurns,timeout_s:state.cmTimeout,allow_chat:false,session_id:sid})
   state.cmAgentOut=j
   if(j&&j.session_id)state.cmSession=String(j.session_id)
  }catch(err){state.cmError='Agent failed: '+String(err&&err.message||err)}
  finally{state.cmBusy=false;paint()}
 }
 
+async function refreshMcp(){
+ try{
+  const mc=await fetchJson('/api/mcp')
+  state.mcpServers=Array.isArray(mc&&mc.servers)?mc.servers:[]
+ }catch(_){}
+ paint()
+}
+async function addMcpServer(){
+ const name=state.mcpAddName.trim()
+ if(!name){state.mcpMsg='Enter a server name';paint();return}
+ const u=state.mcpAddUrl.trim()
+ if(!u){state.mcpMsg='Enter an HTTP/HTTPS MCP URL';paint();return}
+ const payload={action:'add',name,transport:'http',url:u,description:state.mcpAddDesc.trim()}
+ state.mcpMsg='Saving HTTP MCP server...'
+ paint()
+ try{
+  await postJson('/api/mcp',payload)
+  state.mcpAddName='';state.mcpAddUrl='';state.mcpAddDesc=''
+  state.mcpMsg='Saved HTTP MCP server '+name
+  await refreshMcp()
+ }catch(err){
+  state.mcpMsg=String(err&&err.message||err)
+  paint()
+ }
+}
+async function removeMcpServer(name){
+ if(!name)return
+ try{
+  await postJson('/api/mcp',{action:'remove',name})
+  state.mcpMsg='Removed MCP server '+name
+  await refreshMcp()
+ }catch(err){
+  state.mcpMsg=String(err&&err.message||err)
+  paint()
+ }
+}
+
 async function sendPrompt(){
  if(speech||state.runnerBusy||!state.runnerPrompt.trim())return
  state.probeGeneration++
+ const promptText=state.runnerPrompt.trim()
+ const useAuto=!!state.autoCode
+ const history=Array.isArray(state.chatMessages)?state.chatMessages.slice(-20).map(m=>({role:m.role,content:m.content})):[]
+ const sid=useAuto&&typeof ensureCmSession==='function'?ensureCmSession():null
  const controller=new AbortController()
  state.chatController=controller
  state.runnerBusy=true
  state.runnerOutput=state.runnerTrace=state.traceMeta=''
+ state.chatSteps=[]
  const peer=state.selectedPeerId&&Array.isArray(state.meshPeers)?(state.meshPeers.find(p=>p.id===state.selectedPeerId)||null):null
  state.runnerStats=peer?`Waiting for ${peer.name} [${peer.transport}]`:'Waiting for local llama-server'
  paint()
  const start=performance.now()
- let chunks=0,thoughts=0,total=null,done=false
+ let chunks=0,thoughts=0,total=null,done=false,usedCode=false
  try{
   const chatBody=peer
-   ?{peer_id:peer.id,model:state.runnerModel||peer.active_model||'local',system:state.runnerSystem,prompt:state.runnerPrompt}
-   :{server_url:state.runnerUrl,model:state.runnerModel,system:state.runnerSystem,prompt:state.runnerPrompt}
+   ?{peer_id:peer.id,model:state.runnerModel||peer.active_model||'local',system:state.runnerSystem,prompt:promptText}
+   :{server_url:state.runnerUrl,model:state.runnerModel,system:state.runnerSystem,prompt:promptText}
+  if(history.length)chatBody.history=history
+  if(useAuto){
+   chatBody.auto_code=true
+   if(state.allowMcp)chatBody.allow_mcp=true
+   if(sid)chatBody.session_id=sid
+   if(state.cmTurns)chatBody.max_turns=state.cmTurns
+   if(state.cmTimeout)chatBody.timeout_s=state.cmTimeout
+  }
   const response=await fetch('/api/chat/stream',{
    mode:'same-origin',redirect:'error',signal:controller.signal,
    method:'POST',headers:{'Content-Type':'application/json',Accept:'text/event-stream'},
@@ -1918,6 +2013,22 @@ async function sendPrompt(){
     try{delta=JSON.parse(data)}catch{continue}
     if(!delta||typeof delta!=='object'||Array.isArray(delta))continue
     if(delta.error)throw new Error(delta.error)
+    if(delta.session_id)state.cmSession=String(delta.session_id)
+    if(delta.status==='running_code'){
+     state.runnerStats='Running sandboxed Code Mode (step '+delta.turn+')...'
+     continue
+    }
+    if(delta.code_step){
+     usedCode=true
+     state.chatSteps.push(delta.code_step)
+     if($('#webSteps')&&typeof chatStepCardsHtml==='function')$('#webSteps').innerHTML=chatStepCardsHtml(state.chatSteps,'live')
+     continue
+    }
+    if(delta.turn_reset){
+     state.runnerOutput=''
+     if($('#webAnsTxt'))$('#webAnsTxt').textContent=''
+     continue
+    }
     const dt=Math.max(.001,(performance.now()-start)/1000)
     // Each delta approximates one token until llama-server sends final usage.
     if(delta.reasoning_content){
@@ -1927,24 +2038,40 @@ async function sendPrompt(){
     }
     if(delta.content){state.runnerOutput+=delta.content;chunks++}
     if(delta.completion_tokens!=null)total=delta.completion_tokens
+    if(delta.used_code)usedCode=true
     done=!!delta.done
-    const phase=done?'Complete':state.runnerOutput?'Answering':'Thinking'
+    const phase=done?(usedCode?'Complete (Code Mode)':'Complete'):state.runnerOutput?'Answering':'Thinking'
     state.runnerStats=`${phase} / ${total??'~'+chunks} tok / ${dt.toFixed(1)}s / ${total==null?'~':''}${((total??chunks)/dt).toFixed(1)} t/s`
     if(done)break
    }
    if(updatePlateMode())wakePlate()
    if($('#webAnsTxt')){
-    $('[data-thinking]').hidden=!state.runnerTrace
-    $('#webThinkTxt').textContent=state.runnerTrace
-    $('#webThinkMeta').textContent=state.traceMeta
+    if($('[data-thinking]'))$('[data-thinking]').hidden=!state.runnerTrace
+    if($('#webThinkTxt'))$('#webThinkTxt').textContent=state.runnerTrace
+    if($('#webThinkMeta'))$('#webThinkMeta').textContent=state.traceMeta
     $('#webAnsTxt').textContent=state.runnerOutput
-    $('#webStreamStat').textContent=state.runnerStats
+    if($('#webStreamStat'))$('#webStreamStat').textContent=state.runnerStats
    }
   }
   state.runnerOnline=true
+  if(Array.isArray(state.chatMessages)){
+   const uContent=promptText.slice(0,16384)
+   const aContent=String(state.runnerOutput||'').trim().slice(0,16384)
+   if(uContent)state.chatMessages.push({role:'user',content:uContent})
+   if(aContent){
+    state.chatMessages.push({
+     role:'assistant',
+     content:aContent,
+     trace:state.runnerTrace,
+     steps:state.chatSteps.slice(),
+     meta:usedCode?('Code Mode ('+state.chatSteps.length+' step'+(state.chatSteps.length===1?'':'s')+')'):'direct'
+    })
+   }
+   if(state.chatMessages.length>40)state.chatMessages=state.chatMessages.slice(-40)
+  }
  }catch(err){
   if(controller.signal.aborted)return
-  state.runnerOnline=false
+  if(!usedCode)state.runnerOnline=false
   state.runnerStats='Request failed: '+err.message
  }finally{
   if(state.chatController===controller){
@@ -1979,10 +2106,13 @@ studio.addEventListener('click',e=>{
   if(paused)burstEnergy=0
   paint();return
  }
- if(d.action==='chat'){state.ws='runner';state.cmMode='prompt';paint('[data-runner="prompt"]');return}
+ if(d.action==='chat'){state.ws='runner';state.cmMode='prompt';refreshMcp();paint('[data-runner="prompt"]');return}
  if(d.action==='refresh'){syncAll();return}
  if(d.action==='probe-runner'){probeRunner();return}
  if(d.action==='mesh-add'){addMeshPeer();return}
+ if(d.action==='mcp-add'){addMcpServer();return}
+ if(d.action==='mcp-remove'){removeMcpServer(d.mcpName);return}
+ if(d.action==='chat-new'){state.chatMessages=[];state.chatSteps=[];state.runnerOutput='';state.runnerTrace='';state.traceMeta='';state.cmSession=null;state.runnerStats='Started a new chat session';paint('[data-runner="prompt"]');return}
  if(d.action==='send-prompt'){sendPrompt();return}
  if(d.action==='recommend-refresh'){loadRecommend(true);return}
  if(d.action==='cm-run'){runCode();return}
@@ -1992,7 +2122,7 @@ studio.addEventListener('click',e=>{
  if('copyOutput' in d){copyText(state.runnerOutput,b);return}
  if(d.cmMode){state.cmMode=d.cmMode;state.cmError='';paint('[data-cm-mode="'+d.cmMode+'"]');if(d.cmMode!=='exec')probeRunner();return}
  if(d.recipe!=null){const r=state.sdk&&Array.isArray(state.sdk.recipes)?state.sdk.recipes[+d.recipe]:null;if(r&&typeof r.code==='string'){state.cmCode=r.code;state.cmOutput=null;state.cmError='';paint('[data-cm="code"]')}return}
- if(d.ws){state.ws=d.ws;paint('[data-ws="'+state.ws+'"]');if(state.ws==='runner'){loadSdk(false);if(state.cmMode!=='exec')probeRunner()}if(state.ws==='models')loadRecommend(false);return}
+ if(d.ws){state.ws=d.ws;paint('[data-ws="'+state.ws+'"]');if(state.ws==='runner'){loadSdk(false);refreshMcp();if(state.cmMode!=='exec')probeRunner()}if(state.ws==='models')loadRecommend(false);return}
  if(d.report!=null){state.reportIdx=+d.report;paint('[data-report="'+state.reportIdx+'"]');return}
  if(d.host!=null){state.activeHost=+d.host;state.activeKernel=0;state.reportIdx=0;state.ws='overview';paint('[data-ws="overview"]');return}
  if(d.model!=null){state.activeModel=+d.model;paint('[data-model="'+state.activeModel+'"]');return}
@@ -2025,9 +2155,23 @@ studio.addEventListener('input',e=>{
  const mk=e.target.dataset.meshIn
  if(mk==='addr')state.peerAddAddr=e.target.value
  else if(mk==='name')state.peerAddName=e.target.value
+ const mcpIn=e.target.dataset.mcpIn
+ if(mcpIn==='name')state.mcpAddName=e.target.value
+ else if(mcpIn==='url')state.mcpAddUrl=e.target.value
+ else if(mcpIn==='desc')state.mcpAddDesc=e.target.value
 })
 
 studio.addEventListener('change',e=>{
+ if(e.target.dataset.chatOpt==='autoCode'){
+  state.autoCode=!!e.target.checked
+  paint('[data-chat-opt="autoCode"]')
+  return
+ }
+ if(e.target.dataset.chatOpt==='allowMcp'){
+  state.allowMcp=!!e.target.checked
+  paint('[data-chat-opt="allowMcp"]')
+  return
+ }
  if(e.target.dataset.mesh==='peer'){
   state.selectedPeerId=e.target.value
   const p=activeMeshPeer()

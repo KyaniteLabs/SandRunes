@@ -12,6 +12,8 @@
 #endif
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -8637,30 +8639,45 @@ vk_device ggml_vk_get_device(size_t idx) {
             GGML_LOG_DEBUG("ggml_vulkan: WARNING: Async execution disabled on certain Intel devices.\n");
         }
 
+        auto parse_env_u64 = [](const char * name, const char * val, uint64_t fallback) -> uint64_t {
+            try {
+                size_t idx = 0;
+                const unsigned long long parsed = std::stoull(val, &idx, 10);
+                if (idx == 0 || val[idx] != '\0') {
+                    GGML_LOG_WARN("ggml_vulkan: ignoring invalid %s=%s\n", name, val);
+                    return fallback;
+                }
+                return static_cast<uint64_t>(parsed);
+            } catch (const std::exception &) {
+                GGML_LOG_WARN("ggml_vulkan: ignoring out-of-range %s=%s\n", name, val);
+                return fallback;
+            }
+        };
+
         const char* GGML_VK_FORCE_MAX_ALLOCATION_SIZE = getenv("GGML_VK_FORCE_MAX_ALLOCATION_SIZE");
+        const uint64_t default_max_alloc = maintenance4_support
+            ? std::min(props3.maxMemoryAllocationSize, props4.maxBufferSize)
+            : props3.maxMemoryAllocationSize;
 
         if (GGML_VK_FORCE_MAX_ALLOCATION_SIZE != nullptr) {
-            device->max_memory_allocation_size = std::stoull(GGML_VK_FORCE_MAX_ALLOCATION_SIZE);
-        } else if (maintenance4_support) {
-            device->max_memory_allocation_size = std::min(props3.maxMemoryAllocationSize, props4.maxBufferSize);
+            device->max_memory_allocation_size = parse_env_u64("GGML_VK_FORCE_MAX_ALLOCATION_SIZE", GGML_VK_FORCE_MAX_ALLOCATION_SIZE, default_max_alloc);
         } else {
-            device->max_memory_allocation_size = props3.maxMemoryAllocationSize;
+            device->max_memory_allocation_size = default_max_alloc;
         }
 
         const char* GGML_VK_FORCE_MAX_BUFFER_SIZE = getenv("GGML_VK_FORCE_MAX_BUFFER_SIZE");
+        const uint64_t default_max_buf = maintenance4_support ? props4.maxBufferSize : device->max_memory_allocation_size;
 
         if (GGML_VK_FORCE_MAX_BUFFER_SIZE != nullptr) {
-            device->max_buffer_size = std::stoull(GGML_VK_FORCE_MAX_BUFFER_SIZE);
-        } else if (maintenance4_support) {
-            device->max_buffer_size = props4.maxBufferSize;
+            device->max_buffer_size = parse_env_u64("GGML_VK_FORCE_MAX_BUFFER_SIZE", GGML_VK_FORCE_MAX_BUFFER_SIZE, default_max_buf);
         } else {
-            device->max_buffer_size = device->max_memory_allocation_size;
+            device->max_buffer_size = default_max_buf;
         }
 
         const char* GGML_VK_SUBALLOCATION_BLOCK_SIZE = getenv("GGML_VK_SUBALLOCATION_BLOCK_SIZE");
 
         if (GGML_VK_SUBALLOCATION_BLOCK_SIZE != nullptr) {
-            device->suballocation_block_size = std::stoull(GGML_VK_SUBALLOCATION_BLOCK_SIZE);
+            device->suballocation_block_size = parse_env_u64("GGML_VK_SUBALLOCATION_BLOCK_SIZE", GGML_VK_SUBALLOCATION_BLOCK_SIZE, 1024ull * 1024ull * 1024ull);
         } else {
             // Limit batching of allocations to 1GB by default to avoid fragmentation issues
             device->suballocation_block_size = 1024*1024*1024;
@@ -8722,7 +8739,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->max_nodes_per_submit = (ggml_vk_is_apple_mesa(device->driver_id) && !ggml_vk_agx_tuning_disabled()) ? 4096 : 100;
         const char* GGML_VK_MAX_NODES_PER_SUBMIT = getenv("GGML_VK_MAX_NODES_PER_SUBMIT");
         if (GGML_VK_MAX_NODES_PER_SUBMIT != nullptr) {
-            uint32_t max_nodes_per_submit = std::stoul(GGML_VK_MAX_NODES_PER_SUBMIT);
+            const uint64_t parsed_nodes = parse_env_u64("GGML_VK_MAX_NODES_PER_SUBMIT", GGML_VK_MAX_NODES_PER_SUBMIT, device->max_nodes_per_submit);
+            uint32_t max_nodes_per_submit = static_cast<uint32_t>(std::min<uint64_t>(parsed_nodes, std::numeric_limits<uint32_t>::max()));
             device->max_nodes_per_submit = std::max(max_nodes_per_submit, 1u);
         }
 
@@ -9404,9 +9422,6 @@ vk_device ggml_vk_get_device(size_t idx) {
                     device->pipeline_cache_path = cache_path;
 #if defined(_WIN32)
                     std::ifstream ifs(std::filesystem::u8path(cache_path), std::ios::binary | std::ios::ate);
-#else
-                    std::ifstream ifs(cache_path, std::ios::binary | std::ios::ate);
-#endif
                     if (ifs.is_open()) {
                         std::streamsize sz = ifs.tellg();
                         if (sz > 0 && sz < (256ll * 1024ll * 1024ll)) {
@@ -9417,6 +9432,33 @@ vk_device ggml_vk_get_device(size_t idx) {
                             }
                         }
                     }
+#else
+                    int c_flags = O_RDONLY;
+#ifdef O_NOFOLLOW
+                    c_flags |= O_NOFOLLOW;
+#endif
+                    const int cfd = ::open(cache_path.c_str(), c_flags);
+                    if (cfd >= 0) {
+                        struct stat cst{};
+                        if (::fstat(cfd, &cst) == 0 && S_ISREG(cst.st_mode) &&
+                            cst.st_size > 0 && cst.st_size < (256ll * 1024ll * 1024ll)) {
+                            init_data.resize(static_cast<size_t>(cst.st_size));
+                            size_t off = 0;
+                            while (off < init_data.size()) {
+                                const ssize_t n = ::read(cfd, init_data.data() + off, init_data.size() - off);
+                                if (n < 0 && errno == EINTR) {
+                                    continue;
+                                }
+                                if (n <= 0) {
+                                    init_data.clear();
+                                    break;
+                                }
+                                off += static_cast<size_t>(n);
+                            }
+                        }
+                        ::close(cfd);
+                    }
+#endif
                 }
                 vk::PipelineCacheCreateInfo pcci({}, init_data.size(), init_data.empty() ? nullptr : init_data.data());
                 try {
@@ -21393,9 +21435,6 @@ static void ggml_vk_save_pipeline_cache(vk_device_struct * dev) {
 #if defined(_WIN32)
         std::filesystem::path tmp_fs_path = std::filesystem::u8path(tmp_path);
         std::ofstream ofs(tmp_fs_path, std::ios::binary | std::ios::trunc);
-#else
-        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-#endif
         if (!ofs.is_open()) {
             GGML_LOG_WARN("ggml_vulkan: cannot open temp pipeline cache %s for write\n", tmp_path.c_str());
             return;
@@ -21405,13 +21444,42 @@ static void ggml_vk_save_pipeline_cache(vk_device_struct * dev) {
         if (!ofs) {
             GGML_LOG_WARN("ggml_vulkan: failed writing pipeline cache %s\n", tmp_path.c_str());
             std::error_code rm_ec;
-#if defined(_WIN32)
             std::filesystem::remove(tmp_fs_path, rm_ec);
-#else
-            std::filesystem::remove(tmp_path, rm_ec);
-#endif
             return;
         }
+#else
+        int w_flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_NOFOLLOW
+        w_flags |= O_NOFOLLOW;
+#endif
+        const int wfd = ::open(tmp_path.c_str(), w_flags, 0600);
+        if (wfd < 0) {
+            GGML_LOG_WARN("ggml_vulkan: cannot create temp pipeline cache %s for write (errno=%d)\n", tmp_path.c_str(), errno);
+            return;
+        }
+        bool write_ok = true;
+        size_t written = 0;
+        while (written < data.size()) {
+            const ssize_t n = ::write(wfd, data.data() + written, data.size() - written);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                write_ok = false;
+                break;
+            }
+            written += static_cast<size_t>(n);
+        }
+        if (::close(wfd) != 0) {
+            write_ok = false;
+        }
+        if (!write_ok) {
+            GGML_LOG_WARN("ggml_vulkan: failed writing pipeline cache %s\n", tmp_path.c_str());
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            return;
+        }
+#endif
 #if defined(_WIN32)
         const std::wstring tmp_w = tmp_fs_path.wstring();
         const std::wstring dst_w = p.wstring();

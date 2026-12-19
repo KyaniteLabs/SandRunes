@@ -3,16 +3,29 @@ package tech.kyanitelabs.sandrune
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.Proxy
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 /**
  * SandRunes Mesh client for Android: NsdManager LAN (_sandrune._tcp.) discovery,
- * Tailnet (100.64.0.0/10 / *.ts.net) SSRF-safe validation, and streaming SSE
- * chat completions against any shared SandRunes node without loading a local GGUF.
+ * Tailnet (100.64.0.0/10 / *.ts.net) SSRF-safe validation + single-lookup DNS pinning,
+ * Proxy.NO_PROXY isolation, and streaming SSE chat completions against any shared
+ * SandRunes node without loading a local GGUF.
  */
 enum class MeshTransport(val badge: String) {
     TAILNET("TAILNET"),
@@ -29,24 +42,62 @@ data class MeshPeer(
     val transport: MeshTransport,
     val gpu: String = "",
     val activeModel: String = "",
-    val authRequired: Boolean = false
+    val authRequired: Boolean = false,
+    val pinnedIp: String? = null
 ) {
     val baseUrl: String
         get() = "$scheme://${if (host.contains(':')) "[$host]" else host}:$port"
 }
 
+data class PinnedMeshEndpoint(
+    val canonicalHost: String,
+    val pinnedIp: String,
+    val port: Int,
+    val scheme: String,
+    val transport: MeshTransport,
+    val hostHeader: String
+)
+
 object SandruneMeshValidator {
     const val SERVICE_TYPE = "_sandrune._tcp."
+    const val MAX_TXT_FIELD_LEN = 128
+    const val MAX_SSE_TOTAL_BYTES = 4 * 1024 * 1024
+    const val MAX_SSE_LINE_CHARS = 65536
     private val LABEL_RE = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
-    fun peerId(host: String, port: Int): String {
-        val raw = "${host.lowercase()}:$port".toByteArray(StandardCharsets.UTF_8)
-        var hash = -3750763034362895579L // 0xcbf29ce484222325
-        for (b in raw) {
-            hash = hash xor (b.toLong() and 0xffL)
-            hash *= 1099511628211L
+    fun sanitizeTxtField(raw: String?, maxLen: Int = MAX_TXT_FIELD_LEN): String {
+        if (raw.isNullOrEmpty()) return ""
+        val sb = StringBuilder(minOf(raw.length, maxLen))
+        for (ch in raw) {
+            if (sb.length >= maxLen) break
+            if (ch.code in 32..126) {
+                sb.append(ch)
+            }
         }
-        return "peer-%012x".format(hash and 0x0000ffffffffffffL)
+        return sb.toString().trim()
+    }
+
+    fun peerId(host: String, port: Int): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("${host.lowercase()}:$port".toByteArray(StandardCharsets.UTF_8))
+        val sb = StringBuilder("peer-")
+        for (i in 0 until 6) {
+            sb.append("%02x".format(digest[i].toInt() and 0xff))
+        }
+        return sb.toString()
+    }
+
+    fun validateScheme(rawScheme: String): String {
+        val s = rawScheme.trim().lowercase()
+        require(s == "http" || s == "https") { "Invalid mesh scheme: $rawScheme" }
+        return s
+    }
+
+    fun validateToken(token: String?): String? {
+        if (token.isNullOrBlank()) return null
+        val t = token.trim()
+        require(t.none { it.code < 32 || it.code == 127 }) { "Control characters not permitted in bearer token" }
+        return t
     }
 
     fun classifyHost(rawHost: String): Pair<String, MeshTransport> {
@@ -62,29 +113,19 @@ object SandruneMeshValidator {
         }
         host = host.lowercase()
         require(host.isNotEmpty() && host.length <= 253) { "Invalid host length" }
-        require(host.none { it in charArrayOf('/', '\\', '@', '?', '#', ' ', '\t') }) {
+        require(host.none { it in charArrayOf('/', '\\', '@', '?', '#', ' ', '\t', '%') }) {
             "Malformed mesh host: $rawHost"
         }
-        if (host == "localhost" || host == "::1") {
-            return host to MeshTransport.LOOPBACK
+        if (host == "localhost") {
+            return "localhost" to MeshTransport.LOOPBACK
         }
         val ipv4 = parseIpv4(host)
         if (ipv4 != null) {
-            val a = ipv4[0]
-            val b = ipv4[1]
-            require(a != 0 && a < 224) { "Multicast/unspecified host rejected: $host" }
-            if (a == 127) return host to MeshTransport.LOOPBACK
-            require(!(a == 169 && b == 254)) { "Link-local/metadata host rejected: $host" }
-            if (a == 100 && b in 64..127) return host to MeshTransport.TAILNET
-            if (a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168)) {
-                return host to MeshTransport.LAN
-            }
-            throw IllegalArgumentException("Public IPv4 host rejected: $host")
+            val canon = "${ipv4[0]}.${ipv4[1]}.${ipv4[2]}.${ipv4[3]}"
+            return classifyIpv4Bytes(ipv4, canon)
         }
         if (host.contains(':')) {
-            if (host.startsWith("fd7a:115c:a1e0:")) return host to MeshTransport.TAILNET
-            if (host.startsWith("fc") || host.startsWith("fd")) return host to MeshTransport.LAN
-            throw IllegalArgumentException("Public or link-local IPv6 rejected: $host")
+            return classifyIpv6Literal(host)
         }
         val labels = host.split(".")
         require(labels.size >= 2 && labels.all { LABEL_RE.matches(it) }) { "Invalid hostname: $rawHost" }
@@ -93,17 +134,162 @@ object SandruneMeshValidator {
         throw IllegalArgumentException("Only RFC1918 LAN, Tailnet (100.64/10, *.ts.net), *.local, or localhost allowed")
     }
 
+    private fun classifyIpv4Bytes(ipv4: IntArray, canon: String): Pair<String, MeshTransport> {
+        val a = ipv4[0]
+        val b = ipv4[1]
+        require(a != 0 && a < 224) { "Multicast/unspecified host rejected: $canon" }
+        if (a == 127) return canon to MeshTransport.LOOPBACK
+        require(!(a == 169 && b == 254)) { "Link-local/metadata host rejected: $canon" }
+        if (a == 100 && b in 64..127) return canon to MeshTransport.TAILNET
+        if (a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168)) {
+            return canon to MeshTransport.LAN
+        }
+        throw IllegalArgumentException("Public IPv4 host rejected: $canon")
+    }
+
+    private fun classifyIpv6Literal(host: String): Pair<String, MeshTransport> {
+        require(!host.contains('%')) { "IPv6 zone IDs rejected: $host" }
+        // Only allow hex digits, colons, and dots (for IPv4-mapped IPv6); never trigger DNS lookup.
+        require(host.all { it in '0'..'9' || it in 'a'..'f' || it == ':' || it == '.' }) {
+            "Malformed IPv6 literal: $host"
+        }
+        val addr = runCatching { InetAddress.getByName("[$host]") }.getOrNull()
+            ?: throw IllegalArgumentException("Invalid IPv6 literal: $host")
+        if (addr is Inet4Address) {
+            val raw = addr.address
+            val v4 = intArrayOf(raw[0].toInt() and 0xff, raw[1].toInt() and 0xff, raw[2].toInt() and 0xff, raw[3].toInt() and 0xff)
+            return classifyIpv4Bytes(v4, "${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}")
+        }
+        require(addr is Inet6Address) { "Invalid IPv6 literal: $host" }
+        val bytes = addr.address
+        require(bytes.size == 16) { "Invalid IPv6 byte length" }
+        val canon = (addr.hostAddress ?: host).substringBefore('%').lowercase()
+        // Reject unspecified (::) and multicast (ff00::/8)
+        require(!addr.isAnyLocalAddress && !addr.isMulticastAddress) { "Multicast/unspecified IPv6 rejected: $canon" }
+        if (addr.isLoopbackAddress) return canon to MeshTransport.LOOPBACK
+        // Reject link-local (fe80::/10)
+        val b0 = bytes[0].toInt() and 0xff
+        val b1 = bytes[1].toInt() and 0xff
+        require(!(b0 == 0xfe && (b1 and 0xc0) == 0x80)) { "IPv6 link-local rejected: $canon" }
+        // Tailscale IPv6 ULA prefix fd7a:115c:a1e0::/48
+        if (b0 == 0xfd && b1 == 0x7a &&
+            (bytes[2].toInt() and 0xff) == 0x11 && (bytes[3].toInt() and 0xff) == 0x5c &&
+            (bytes[4].toInt() and 0xff) == 0xa1 && (bytes[5].toInt() and 0xff) == 0xe0
+        ) {
+            return canon to MeshTransport.TAILNET
+        }
+        // RFC4193 ULA fc00::/7
+        if ((b0 and 0xfe) == 0xfc) {
+            return canon to MeshTransport.LAN
+        }
+        throw IllegalArgumentException("Public or non-ULA IPv6 rejected: $canon")
+    }
+
+    fun isIpLiteral(canonHost: String): Boolean =
+        parseIpv4(canonHost) != null || canonHost.contains(':')
+
+    /**
+     * Validate host, scheme, and port; resolve DNS once for .local/.ts.net hosts,
+     * validate EVERY returned IP via classifyHost(), and return a pinned numeric IP.
+     */
+    fun resolveAndPinEndpoint(
+        host: String,
+        port: Int,
+        scheme: String = "http",
+        expectedPinnedIp: String? = null
+    ): PinnedMeshEndpoint {
+        val cleanScheme = validateScheme(scheme)
+        require(port in 1..65535) { "Invalid peer port: $port" }
+        val (canon, transport) = classifyHost(host)
+        val pinnedIp = when {
+            canon == "localhost" -> "127.0.0.1"
+            isIpLiteral(canon) -> canon
+            else -> {
+                val addrs = InetAddress.getAllByName(canon)
+                require(addrs.isNotEmpty()) { "Failed to resolve mesh host: $canon" }
+                val validated = mutableListOf<String>()
+                for (a in addrs) {
+                    val rawIp = (a.hostAddress ?: continue).substringBefore('%')
+                    val (vIp, _) = classifyHost(rawIp)
+                    require(isIpLiteral(vIp)) { "Mesh host resolved to non-IP: $vIp" }
+                    if (vIp !in validated) validated.add(vIp)
+                }
+                require(validated.isNotEmpty()) { "Mesh host resolved to no usable addresses: $canon" }
+                if (!expectedPinnedIp.isNullOrBlank()) {
+                    require(expectedPinnedIp in validated) {
+                        "Pinned IP mismatch for $canon (expected $expectedPinnedIp, resolved $validated)"
+                    }
+                    expectedPinnedIp
+                } else {
+                    validated.firstOrNull { !it.contains(':') } ?: validated.first()
+                }
+            }
+        }
+        if (!expectedPinnedIp.isNullOrBlank() && pinnedIp != expectedPinnedIp) {
+            throw IllegalArgumentException("Pinned IP mismatch for $canon (expected $expectedPinnedIp, got $pinnedIp)")
+        }
+        val defaultPort = if (cleanScheme == "https") 443 else 80
+        val hostPart = if (canon.contains(':')) "[$canon]" else canon
+        val hostHeader = if (port == defaultPort) hostPart else "$hostPart:$port"
+        return PinnedMeshEndpoint(
+            canonicalHost = canon,
+            pinnedIp = pinnedIp,
+            port = port,
+            scheme = cleanScheme,
+            transport = transport,
+            hostHeader = hostHeader
+        )
+    }
+
     private fun parseIpv4(host: String): IntArray? {
         val parts = host.split(".")
         if (parts.size != 4) return null
         val out = IntArray(4)
         for (i in 0..3) {
-            val v = parts[i].toIntOrNull() ?: return null
+            val p = parts[i]
+            if (p.isEmpty() || p.length > 3) return null
+            // Reject octal-ambiguous leading zeros (e.g. 172.016.0.1, 010.0.0.1)
+            if (p.length > 1 && p[0] == '0') return null
+            if (!p.all { it in '0'..'9' }) return null
+            val v = p.toIntOrNull() ?: return null
             if (v !in 0..255) return null
             out[i] = v
         }
         return out
     }
+}
+
+private class PinnedSniSSLSocketFactory(
+    private val delegate: SSLSocketFactory,
+    private val sniHost: String
+) : SSLSocketFactory() {
+    override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+    override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+    private fun configureSni(sock: java.net.Socket): java.net.Socket {
+        if (sock is SSLSocket && !SandruneMeshValidator.isIpLiteral(sniHost)) {
+            val params = sock.sslParameters
+            params.serverNames = listOf(SNIHostName(sniHost))
+            params.endpointIdentificationAlgorithm = "HTTPS"
+            sock.sslParameters = params
+        }
+        return sock
+    }
+
+    override fun createSocket(s: java.net.Socket, host: String, port: Int, autoClose: Boolean) =
+        configureSni(delegate.createSocket(s, sniHost, port, autoClose))
+
+    override fun createSocket(host: String, port: Int) =
+        configureSni(delegate.createSocket(host, port))
+
+    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int) =
+        configureSni(delegate.createSocket(host, port, localHost, localPort))
+
+    override fun createSocket(host: InetAddress, port: Int) =
+        configureSni(delegate.createSocket(host, port))
+
+    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int) =
+        configureSni(delegate.createSocket(address, port, localAddress, localPort))
 }
 
 class SandruneMeshClient(context: Context? = null) {
@@ -120,7 +306,7 @@ class SandruneMeshClient(context: Context? = null) {
                 mgr.resolveService(serviceInfo, object : NsdManager.ResolveListener {
                     override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
                     override fun onServiceResolved(info: NsdServiceInfo) {
-                        val addr = info.host?.hostAddress ?: return
+                        val addr = info.host?.hostAddress?.substringBefore('%') ?: return
                         val port = info.port
                         if (port !in 1..65535) return
                         val (canonHost, transport) = runCatching {
@@ -128,18 +314,20 @@ class SandruneMeshClient(context: Context? = null) {
                         }.getOrNull() ?: return
                         val attrs = info.attributes
                         fun attr(k: String): String =
-                            attrs[k]?.toString(StandardCharsets.UTF_8)?.trim().orEmpty()
-                        val node = attr("node").ifEmpty { info.serviceName }
+                            SandruneMeshValidator.sanitizeTxtField(attrs[k]?.toString(StandardCharsets.UTF_8))
+                        val node = attr("node").ifEmpty { SandruneMeshValidator.sanitizeTxtField(info.serviceName) }
                         onPeer(
                             MeshPeer(
                                 id = SandruneMeshValidator.peerId(canonHost, port),
-                                name = node,
+                                name = node.ifEmpty { canonHost },
                                 host = canonHost,
                                 port = port,
+                                scheme = "http",
                                 transport = transport,
                                 gpu = attr("gpu"),
                                 activeModel = attr("model"),
-                                authRequired = attr("auth").equals("bearer", ignoreCase = true)
+                                authRequired = attr("auth").equals("bearer", ignoreCase = true),
+                                pinnedIp = canonHost
                             )
                         )
                     }
@@ -163,7 +351,8 @@ class SandruneMeshClient(context: Context? = null) {
 
     /**
      * Stream a prompt against a validated LAN/Tailnet SandRunes server using
-     * OpenAI-compatible `/v1/chat/completions` SSE with redirects disabled.
+     * OpenAI-compatible `/v1/chat/completions` SSE with single-lookup IP pinning,
+     * Proxy.NO_PROXY isolation, safe JSONObject serialization, and redirects disabled.
      */
     fun streamChat(
         peer: MeshPeer,
@@ -172,9 +361,17 @@ class SandruneMeshClient(context: Context? = null) {
         maxTokens: Int = 512,
         onDelta: (String) -> Unit
     ): String {
-        SandruneMeshValidator.classifyHost(peer.host)
-        require(peer.port in 1..65535) { "Invalid peer port: ${peer.port}" }
-        val conn = (URL("${peer.baseUrl}/v1/chat/completions").openConnection() as HttpURLConnection).apply {
+        require(maxTokens in 1..32768) { "Invalid maxTokens: $maxTokens" }
+        val cleanToken = SandruneMeshValidator.validateToken(token)
+        val pinned = SandruneMeshValidator.resolveAndPinEndpoint(
+            host = peer.host,
+            port = peer.port,
+            scheme = peer.scheme,
+            expectedPinnedIp = peer.pinnedIp
+        )
+        val ipUrlHost = if (pinned.pinnedIp.contains(':')) "[${pinned.pinnedIp}]" else pinned.pinnedIp
+        val targetUrl = URL("${pinned.scheme}://$ipUrlHost:${pinned.port}/v1/chat/completions")
+        val conn = (targetUrl.openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
             instanceFollowRedirects = false
             requestMethod = "POST"
             connectTimeout = 5000
@@ -182,18 +379,35 @@ class SandruneMeshClient(context: Context? = null) {
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Accept", "text/event-stream")
-            if (!token.isNullOrBlank()) {
-                setRequestProperty("Authorization", "Bearer ${token.trim()}")
+            if (pinned.pinnedIp != pinned.canonicalHost) {
+                setRequestProperty("Host", pinned.hostHeader)
+            }
+            if (this is HttpsURLConnection && pinned.pinnedIp != pinned.canonicalHost) {
+                val baseFactory = sslSocketFactory ?: (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                sslSocketFactory = PinnedSniSSLSocketFactory(baseFactory, pinned.canonicalHost)
+                val defaultVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+                hostnameVerifier = HostnameVerifier { _, session ->
+                    defaultVerifier.verify(pinned.canonicalHost, session)
+                }
+            }
+            if (cleanToken != null) {
+                setRequestProperty("Authorization", "Bearer $cleanToken")
             }
         }
-        val escapedPrompt = prompt
-            .replace("\\", "\\\\")
-            .replace("\"", "\\\"")
-            .replace("\n", "\\n")
-            .replace("\r", "\\r")
-        val model = peer.activeModel.ifEmpty { "local" }.replace("\"", "")
-        val payload = """{"model":"$model","messages":[{"role":"user","content":"$escapedPrompt"}],"max_tokens":$maxTokens,"stream":true}"""
+        val safeModel = SandruneMeshValidator.sanitizeTxtField(peer.activeModel).ifEmpty { "local" }
+        val msgObj = JSONObject().apply {
+            put("role", "user")
+            put("content", prompt)
+        }
+        val bodyObj = JSONObject().apply {
+            put("model", safeModel)
+            put("messages", JSONArray().put(msgObj))
+            put("max_tokens", maxTokens)
+            put("stream", true)
+        }
+        val payload = bodyObj.toString()
         val full = StringBuilder()
+        var totalBytes = 0
         try {
             conn.outputStream.use { it.write(payload.toByteArray(StandardCharsets.UTF_8)) }
             val code = conn.responseCode
@@ -201,37 +415,24 @@ class SandruneMeshClient(context: Context? = null) {
             BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { reader ->
                 while (true) {
                     val line = reader.readLine() ?: break
+                    if (line.length > SandruneMeshValidator.MAX_SSE_LINE_CHARS) {
+                        throw IllegalStateException("SSE line exceeded safety cap")
+                    }
+                    totalBytes += line.length + 1
+                    if (totalBytes > SandruneMeshValidator.MAX_SSE_TOTAL_BYTES) {
+                        throw IllegalStateException("SSE stream exceeded safety byte cap")
+                    }
                     if (!line.startsWith("data:")) continue
                     val data = line.substring(5).trim()
                     if (data == "[DONE]") break
-                    val marker = "\"content\":\""
-                    val idx = data.indexOf(marker)
-                    if (idx >= 0) {
-                        val sb = StringBuilder()
-                        var i = idx + marker.length
-                        while (i < data.length) {
-                            val ch = data[i]
-                            if (ch == '\\' && i + 1 < data.length) {
-                                when (val nxt = data[i + 1]) {
-                                    'n' -> sb.append('\n')
-                                    'r' -> sb.append('\r')
-                                    't' -> sb.append('\t')
-                                    '"', '\\' -> sb.append(nxt)
-                                    else -> sb.append(nxt)
-                                }
-                                i += 2
-                            } else if (ch == '"') {
-                                break
-                            } else {
-                                sb.append(ch)
-                                i += 1
-                            }
-                        }
-                        if (sb.isNotEmpty()) {
-                            val chunk = sb.toString()
-                            full.append(chunk)
-                            onDelta(chunk)
-                        }
+                    val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
+                    val choices = obj.optJSONArray("choices") ?: continue
+                    if (choices.length() == 0) continue
+                    val delta = choices.optJSONObject(0)?.optJSONObject("delta") ?: continue
+                    val chunk = delta.optString("content", "")
+                    if (chunk.isNotEmpty()) {
+                        full.append(chunk)
+                        onDelta(chunk)
                     }
                 }
             }

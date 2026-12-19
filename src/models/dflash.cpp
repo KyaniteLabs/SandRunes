@@ -558,11 +558,35 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     auto * output = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur);
+    const int64_t n_vocab_full = (int64_t) model.vocab.n_tokens();
 
-    // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
-    if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
-        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
+    // Opt-in lossless draft LM-head vocab pruning (SANDRUNE_DRAFT_VOCAB_LIMIT):
+    // projects only the top M rows of the shared target LM head during drafting
+    // and pads excluded rows with -INFINITY so the DFlash2 selector / sampler
+    // never picks excluded tokens while target verification remains full-vocab lossless.
+    int64_t draft_vocab_limit = 0;
+    if (!model.d2t) {
+        const char * env_lim = std::getenv("SANDRUNE_DRAFT_VOCAB_LIMIT");
+        if (env_lim && env_lim[0] != '\0') {
+            char * endp = nullptr;
+            const long long parsed = std::strtoll(env_lim, &endp, 10);
+            const int64_t min_k = std::max<int64_t>(256, (int64_t) hparams.dflash_selector_top_k);
+            if (endp != env_lim && *endp == '\0' && parsed >= min_k && parsed < n_vocab_full && parsed < output->ne[1]) {
+                draft_vocab_limit = (int64_t) parsed;
+            }
+        }
+    }
+
+    if (draft_vocab_limit > 0) {
+        ggml_tensor * sub_output = ggml_view_2d(ctx0, output, output->ne[0], draft_vocab_limit, output->nb[1], 0);
+        cur = build_lora_mm(sub_output, cur);
+    } else {
+        cur = build_lora_mm(output, cur);
+
+        // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
+        if (!model.d2t && cur->ne[0] > n_vocab_full) {
+            cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, n_vocab_full, cur->ne[1], cur->nb[1], 0));
+        }
     }
 
     // DFlash2 feeds these logits to the selector, so they need the target's output
@@ -576,6 +600,12 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
             cur = ggml_tanh(ctx0, cur);
             cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);
         }
+    }
+
+    if (draft_vocab_limit > 0) {
+        const int64_t n_pad = n_vocab_full - draft_vocab_limit;
+        ggml_tensor * neg_inf = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pad, cur->ne[1]), -INFINITY);
+        cur = ggml_concat(ctx0, cur, neg_inf, 0);
     }
 
     // reduced-draft-vocab exports: scatter the draft logits to the target vocabulary via d2t

@@ -9,6 +9,11 @@
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace kyanite {
 namespace minicpm5_kloop_v3 {
@@ -400,6 +405,51 @@ KloopFormat probe_kloop_adapter_file(const std::string & path) {
 }
 
 std::vector<uint8_t> read_file_snapshot(const std::string & path) {
+#if !defined(_WIN32)
+    int open_flags = O_RDONLY;
+#ifdef O_NOFOLLOW
+    open_flags |= O_NOFOLLOW;
+#endif
+    const int fd = ::open(path.c_str(), open_flags);
+    if (fd < 0) {
+        detail::fail_msg("file", "cannot open adapter file: " + path);
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        detail::fail_msg("file", "adapter path is not a regular file: " + path);
+    }
+    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > KLOOP_V3_MAX_FILE_BYTES) {
+        ::close(fd);
+        detail::fail_at("file_length", 0u,
+            "file size exceeds 512 MiB limit (reported=" + std::to_string(st.st_size) + ")");
+    }
+    std::vector<uint8_t> buf;
+    buf.reserve(static_cast<size_t>(st.st_size));
+    uint8_t chunk[65536];
+    while (true) {
+        const ssize_t got = ::read(fd, chunk, sizeof(chunk));
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ::close(fd);
+            detail::fail_msg("file", "I/O error reading adapter file: " + path);
+        }
+        if (got == 0) {
+            break;
+        }
+        const uint64_t new_size = static_cast<uint64_t>(buf.size()) + static_cast<uint64_t>(got);
+        if (new_size > KLOOP_V3_MAX_FILE_BYTES) {
+            ::close(fd);
+            detail::fail_at("file_length", static_cast<uint64_t>(buf.size()),
+                "file size exceeds 512 MiB limit while reading");
+        }
+        buf.insert(buf.end(), chunk, chunk + static_cast<size_t>(got));
+    }
+    ::close(fd);
+    return buf;
+#else
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         detail::fail_msg("file", "cannot open adapter file: " + path);
@@ -441,6 +491,7 @@ std::vector<uint8_t> read_file_snapshot(const std::string & path) {
         detail::fail_msg("file", "I/O error reading adapter file: " + path);
     }
     return buf;
+#endif
 }
 
 KloopV3Bundle parse_kloop_v3(const std::vector<uint8_t> & snapshot) {

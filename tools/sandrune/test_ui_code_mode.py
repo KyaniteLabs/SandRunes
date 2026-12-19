@@ -289,7 +289,7 @@ class TestSsrfAndValidationHelpers(unittest.TestCase):
 
     def test_build_code_exec_request_defaults_and_rejections(self) -> None:
         req = ui_server.build_code_exec_request({"code": "  print(1)\n"})
-        self.assertEqual(req, {"code": "  print(1)\n", "timeout_s": 10.0, "allow_chat": False, "server_url": None, "session_id": None})
+        self.assertEqual(req, {"code": "  print(1)\n", "timeout_s": 10.0, "allow_chat": False, "allow_mcp": False, "server_url": None, "session_id": None})
         full = ui_server.build_code_exec_request({
             "code": "print(1)", "timeout_s": 60, "allow_chat": True, "server_url": "http://localhost:1234", "session_id": " s1 ",
         })
@@ -524,7 +524,10 @@ class TestCodeModeHttpRoutes(unittest.TestCase):
         self.assertGreaterEqual(len(manifest["recipes"]), 4)
         for rec in manifest["recipes"]:
             with self.subTest(recipe=rec["id"]):
-                st, _h, body = _post_json(self.fx.port, "/api/code/exec", {"code": rec["code"], "timeout_s": 10.0})
+                payload = {"code": rec["code"], "timeout_s": 10.0}
+                if rec["id"] == "mcp":
+                    payload["allow_mcp"] = True
+                st, _h, body = _post_json(self.fx.port, "/api/code/exec", payload)
                 self.assertEqual(st, 200, body)
                 self.assertTrue(body["ok"], f"recipe {rec['id']} failed: {body}")
         # DNS-rebinding Host guard must apply to GET routes too (GLM M4)
@@ -1048,13 +1051,13 @@ class TestWebGuiBundle(unittest.TestCase):
             "Copy launch", "'sph3_kv'", "'iq4_nl'",
         ):
             self.assertIn(token, text, f"Missing Recommend panel hook: {token}")
-        # Code Mode workspace (upgraded Prompt Runner tab)
+        # Unified Chat + Sandbox Python workspace + MCP Bridge hooks
         for token in (
-            "codeModeView", "Code Mode", "Prompt Runner", "/api/code/sdk", "/api/code/exec", "/api/code/agent",
-            "Sandbox Python", "Pi Agent", "Direct Prompt", "data-cm-mode=\"${m[0]}\"", "['exec','Sandbox Python'",
-            "['agent','Pi Agent'", "['prompt','Direct Prompt'",
-            "data-recipe=", "data-cm=\"code\"", "data-cm=\"goal\"", "data-cm=\"timeout\"", "data-cm=\"turns\"", "cm-reset", "cm-run", "cm-agent",
-            "sr SDK quick reference", "codeReceiptHtml", "agentTraceHtml", "Capability audit", "Reset session", "Run code", "Run agent",
+            "codeModeView", "Code Mode", "/api/code/sdk", "/api/code/exec", "/api/mcp",
+            "Sandbox Python", "Auto Code Mode", "MCP Bridge", "data-cm-mode=\"${m[0]}\"",
+            "['prompt','Chat','Unified + Auto Code Mode']", "['exec','Sandbox Python','POST /api/code/exec']",
+            "data-recipe=", "data-cm=\"code\"", "data-cm=\"timeout\"", "data-cm=\"turns\"", "cm-reset", "cm-run",
+            "sr + mcp SDK quick reference", "codeReceiptHtml", "chatStepCardsHtml", "Capability audit", "Reset session", "Run code",
             "e.key==='Tab'", "ctrlKey||e.metaKey", "textContent", "JSON.stringify",
         ):
             self.assertIn(token, text, f"Missing Code Mode hook: {token}")

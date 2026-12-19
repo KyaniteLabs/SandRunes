@@ -7,6 +7,7 @@ Subcommands (aliases: sandrune, sandrunes):
   sandrune models [dir]               Inventory local GGUF/kloop/keng/mmproj models with UMA fit verdict
   sandrune recommend [opts]           Recommend the best latest fast model for this machine's hardware
   sandrune advise [model]             Inspect GGUF metadata + Mac UMA/BW (or recommend if model omitted)
+  sandrune ceiling <model> [opts]     Exact GGUF tensor-level decode & speculative roofline ceiling
   sandrune code [opts]                Run restricted Python with the SandRunes SDK
   sandrune waybar                     Emit Omarchy-native Waybar JSON HUD (0x6f, active server, UMA, watts)
   sandrune bench <model> [opts]       Run llama-bench with live macsmc_hwmon watts + DRAM BW efficiency
@@ -19,7 +20,12 @@ Subcommands (aliases: sandrune, sandrunes):
 """
 
 import argparse
+from contextlib import contextmanager
 import ctypes
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import glob
 import ipaddress
 import json
@@ -32,6 +38,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -60,6 +67,13 @@ except ModuleNotFoundError as exc:
     if exc.name != "model_recommender" or sys.argv[1:2] != ["bootstrap"]:
         raise
     _model_rec = None
+
+try:
+    import roofline_ceiling as _roof  # noqa: E402
+except ModuleNotFoundError as exc:
+    if exc.name != "roofline_ceiling":
+        raise
+    _roof = None
 
 SANDRUNE_BIN_FALLBACKS = [
     str(Path.cwd() / "build-sandrune/bin"),
@@ -506,7 +520,9 @@ def _is_addon_model(path: Path) -> bool:
     parts_l = {p.lower() for p in path.parts}
     if path.suffix.lower() in (".kloop", ".keng"):
         return True
-    if any(tok in name_l for tok in ("mmproj", "lora", "cvector", "dflash")):
+    if any(tok in name_l for tok in ("mmproj", "lora", "cvector")):
+        return True
+    if re.search(r"(?:^|[-_.])dflash(?:$|[-_.0-9])", name_l):
         return True
     if parts_l & {"loras", "lora", "cvectors", "cvector"}:
         return True
@@ -1182,6 +1198,16 @@ def cmd_doctor(args):
     default_icd = find_default_coopmat_icd()
     if sys.platform == "darwin" and is_apple:
         print("  Metal Backend                        : ACTIVE (Apple Silicon macOS)")
+        if _roof is not None:
+            iogpu = _roof.get_macos_iogpu_wired_limit(mem["total"])
+            if iogpu is not None:
+                mode_s = "default ~75% RAM" if iogpu["is_default"] else "custom sysctl"
+                print(f"  macOS iogpu.wired_limit_mb           : {iogpu['configured_mb']} MB (effective ~{iogpu['effective_gib']:.2f} GiB, {mode_s})")
+                if iogpu["is_default"] and iogpu["recommended_max_mb"] > 0:
+                    print(
+                        f"    HINT: for larger models near unified RAM limit, raise temporarily via "
+                        f"'sudo sysctl iogpu.wired_limit_mb={iogpu['recommended_max_mb']}' (resets to 0 on reboot)"
+                    )
         kk_icd = find_kosmickrisp_icd()
         kk_msg = str(kk_icd) if kk_icd is not None else "NOT FOUND (install LunarG macOS Vulkan SDK >= 1.4 for KosmicKrisp)"
         print(f"  Mesa KosmicKrisp Vulkan 1.4 ICD      : {kk_msg}")
@@ -1215,6 +1241,41 @@ def cmd_doctor(args):
             print(f"Recommended Model: NONE ({reason})")
     except Exception as exc:
         print(f"Recommended Model: unavailable ({type(exc).__name__})", file=sys.stderr)
+
+
+def _sanitize_terminal_text(val: object, max_len: int = 256) -> str:
+    """Strip ANSI escape sequences and C0/C1 control chars before printing untrusted paths/metadata."""
+    s = str(val)
+    s = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", s)
+    s = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", s)
+    s = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", s)
+    return s.strip()[:max_len]
+
+
+def _atomic_write_text_0600(path: Path, text: str, encoding: str = "utf-8", mode: int = 0o600) -> None:
+    """Atomic symlink-safe write via mkstemp + fchmod + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        try:
+            os.fchmod(fd, mode)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "w", encoding=encoding) as fh:
+            fh.write(text)
+            fh.flush()
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
 
 
 def cmd_models(args):
@@ -1258,7 +1319,7 @@ def cmd_models(args):
         try:
             entries = list(root.rglob("*"))
         except OSError as exc:
-            print(f"WARN: skipping unreadable dir {root}: {exc}", file=sys.stderr)
+            print(f"WARN: skipping unreadable dir {_sanitize_terminal_text(root)}: {_sanitize_terminal_text(exc)}", file=sys.stderr)
             continue
         for f in entries:
             if f.suffix.lower() not in exts:
@@ -1269,7 +1330,7 @@ def cmd_models(args):
                 rp = f.resolve(strict=True)
                 st = rp.stat()
             except OSError as exc:
-                print(f"WARN: skipping broken entry {f}: {exc}", file=sys.stderr)
+                print(f"WARN: skipping broken entry {_sanitize_terminal_text(f)}: {_sanitize_terminal_text(exc)}", file=sys.stderr)
                 continue
             if not rp.is_file() or rp in seen_real:
                 continue
@@ -1305,7 +1366,7 @@ def cmd_models(args):
             tag = "TIGHT_CGROUP"
         else:
             tag = "OOM_RISK"
-        print(f"  {gb:6.2f} GiB | {tag:12s} | {f}{note}")
+        print(f"  {gb:6.2f} GiB | {tag:12s} | {_sanitize_terminal_text(f)}{_sanitize_terminal_text(note)}")
 
 
 def _parse_bench_metrics(stdout: str) -> dict[str, float]:
@@ -1383,7 +1444,12 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
                     return ""
                 return fh.read(slen).decode("utf-8", errors="replace")
 
-            def skip_val(vtype: int):
+            steps = [0]
+
+            def skip_val(vtype: int, depth: int = 0):
+                steps[0] += 1
+                if depth > 2 or steps[0] > 2_000_000:
+                    raise ValueError("gguf metadata nesting/step limit exceeded")
                 if vtype in scalar_fmts:
                     fmt, sz = scalar_fmts[vtype]
                     buf = fh.read(sz)
@@ -1405,6 +1471,9 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
                         if alen > 2_000_000:
                             raise ValueError("string array too large")
                         for _ in range(alen):
+                            steps[0] += 1
+                            if steps[0] > 2_000_000:
+                                raise ValueError("gguf metadata step limit exceeded")
                             lb = fh.read(8)
                             if len(lb) < 8:
                                 raise EOFError
@@ -1414,7 +1483,7 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
                     if alen > 200000:
                         raise ValueError("array too large")
                     for _ in range(alen):
-                        skip_val(atype)
+                        skip_val(atype, depth + 1)
                     return None
                 raise ValueError(f"unknown gguf type {vtype}")
 
@@ -1424,7 +1493,7 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
                 if len(tbuf) < 4:
                     break
                 vtype = struct.unpack("<I", tbuf)[0]
-                v = skip_val(vtype)
+                v = skip_val(vtype, 0)
                 if v is not None and any(
                     k.endswith(s) for s in (
                         "general.architecture", "general.name", "general.file_type",
@@ -1432,21 +1501,26 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
                         ".block_count", ".context_length", ".embedding_length",
                         ".expert_count", ".expert_used_count", ".attention.head_count",
                         ".attention.head_count_kv",
+                        ".attention.key_length", ".attention.value_length",
+                        ".attention.sliding_window", ".full_attention_interval",
                     )
                 ):
                     meta[k] = v
-    except (OSError, EOFError, struct.error, ValueError, OverflowError):
+    except (OSError, EOFError, struct.error, ValueError, OverflowError, RecursionError):
         pass
     return meta
 
 
-def _discover_local_model_entries() -> list[dict]:
+def _discover_local_model_entries(models_dir: str | Path | None = None) -> list[dict]:
     """Scan default model directories and return validated GGUF metadata summaries for local ranking."""
     raw_dirs: list[str] = []
-    env_dir = os.environ.get("SANDRUNE_MODELS_DIR", "").strip()
-    if env_dir:
-        sep = ";" if sys.platform == "win32" else ":"
-        raw_dirs.extend(part for part in env_dir.split(sep) if part.strip())
+    if models_dir is not None and str(models_dir).strip():
+        raw_dirs.append(str(models_dir).strip())
+    else:
+        env_dir = os.environ.get("SANDRUNE_MODELS_DIR", "").strip()
+        if env_dir:
+            sep = ";" if sys.platform == "win32" else ":"
+            raw_dirs.extend(part for part in env_dir.split(sep) if part.strip())
     if sys.platform == "win32":
         local_app = os.environ.get("LOCALAPPDATA", "").strip()
         if local_app:
@@ -1655,12 +1729,36 @@ def cmd_advise(args):
         fit = "OOM_RISK"
 
     print("=== SANDRUNES HARDWARE-AWARE MODEL ADVISOR ===")
-    print(f"Model        : {model_path.name} ({model_gb:.2f} GiB" + (f", {n_shards}/{exp_shards} shards)" if exp_shards > 1 else ")"))
-    print(f"Architecture : {arch} | layers={n_layers or '?'} | max_ctx={ctx_max or '?'} | MoE={f'{n_exp} experts (k={k_used})' if n_exp > 1 else 'dense'}")
+    print(f"Model        : {_sanitize_terminal_text(model_path.name)} ({model_gb:.2f} GiB" + (f", {n_shards}/{exp_shards} shards)" if exp_shards > 1 else ")"))
+    print(f"Architecture : {_sanitize_terminal_text(arch)} | layers={n_layers or '?'} | max_ctx={ctx_max or '?'} | MoE={f'{n_exp} experts (k={k_used})' if n_exp > 1 else 'dense'}")
     print(f"Memory Fit   : {fit} (safe budget ~{safe_budget:.1f} GiB on {mem_desc})")
     if vram_guard["free_gib"] is not None and model_gb > vram_guard["free_gib"]:
         print(f"Live Warning : model ({model_gb:.2f} GiB) > current live free GPU memory ({vram_guard['free_gib']:.2f} GiB); check co-resident services: {vram_guard['active_llm_units'] or vram_guard['active_llm_pids']}")
-    if peak_bw and model_gb > 0:
+    iogpu = _roof.get_macos_iogpu_wired_limit(mem["total"]) if (_roof is not None and sys.platform == "darwin") else None
+    if iogpu is not None:
+        print(f"macOS Metal  : iogpu.wired_limit_mb={iogpu['configured_mb']} MB (effective ~{iogpu['effective_gib']:.2f} GiB)")
+        if model_gb > iogpu["effective_gib"] and iogpu["recommended_max_mb"] > 0:
+            print(
+                f"Live Warning : model ({model_gb:.2f} GiB) exceeds macOS wired GPU limit ({iogpu['effective_gib']:.2f} GiB); "
+                f"raise temporarily with 'sudo sysctl iogpu.wired_limit_mb={iogpu['recommended_max_mb']}' or drop layers (-ngl)."
+            )
+    ceiling_info = _roof.compute_gguf_ceiling(
+        model_path,
+        bw_gbs=peak_bw,
+        ctx=getattr(args, "ctx", 8192),
+        kv_type=getattr(args, "kv_type", "auto"),
+    ) if _roof is not None else None
+    if ceiling_info is not None and ceiling_info.get("decode_ceiling_tps") is not None:
+        bpt_gb = ceiling_info["bytes_per_token_gb"]
+        ceil_tps = ceiling_info["decode_ceiling_tps"]
+        est_tps = ceil_tps * 0.70
+        print(
+            f"Exact Roof   : {bpt_gb:.3f} GB/tok active ({ceiling_info['dense_gb']:.2f} dense + "
+            f"{ceiling_info['moe_active_gb']:.2f} MoE + {ceiling_info['lm_head_gb']:.2f} lm_head + "
+            f"KV {ceiling_info['kv_full_gib']:.3f} GiB {ceiling_info['kv_type']})"
+        )
+        print(f"Est. Decode  : ~{est_tps:.1f} t/s real / {ceil_tps:.1f} t/s theoretical ceiling on {vk['device']} (~{peak_bw:.0f} GB/s)")
+    elif peak_bw and model_gb > 0:
         active_frac = (min(1.0, (k_used / n_exp) * 1.35 + 0.12) if n_exp > 1 and k_used > 0 else 1.0)
         est_active_gb = (total_b / 1e9) * active_frac
         est_tps = (peak_bw * 0.65) / max(0.2, est_active_gb)
@@ -1668,28 +1766,128 @@ def cmd_advise(args):
 
     print("Recommendations:")
     is_1bit = any(t in model_path.name.upper() for t in ("IQ1_", "Q1_0"))
+    rec_kv = "q8_0"
+    rec_kv_reason = "auto_q8_0"
+    if _roof is not None:
+        rec_kv, _, rec_kv_reason = _roof.recommend_serve_kv_type(
+            meta, model_gb, getattr(args, "ctx", 8192), safe_budget, requested_kv="auto",
+        )
+    kv_flag_s = f"-ctk {rec_kv} -ctv {rec_kv}" + (" (lossless tiny-KV auto)" if rec_kv_reason == "auto_tiny_kv_f16" else "")
     if fit == "OOM_RISK":
         if is_1bit:
             print(f"  [QUANT] Model ({model_gb:.1f} GiB) exceeds safe budget ({safe_budget:.1f} GiB) even at 1-bit -> use a smaller parameter class or partial CPU offload (-ngl).")
         else:
             print(f"  [QUANT] Model ({model_gb:.1f} GiB) exceeds safe budget ({safe_budget:.1f} GiB) -> drop to IQ2_XXS / Q2_0 / Q1_0 (1-bit popcount) or UD-IQ1_M.")
     elif fit == "TIGHT_CGROUP":
-        print("  [KV]    Tight memory fit -> use -ctk q4_0 -ctv q4_0 (or q8_0) + --load-mode dio + cgroup MemoryMax via `sandrune serve`.")
+        print(f"  [KV]    Tight memory fit -> use {kv_flag_s} (or q4_0) + --load-mode dio + cgroup MemoryMax via `sandrune serve`.")
     elif is_1bit:
-        print("  [KV]    Clean memory fit -> use -ctk q8_0 -ctv q8_0 -fa on (Q1_0 popcount decode runs natively across Apple/AMD/NVIDIA/Intel Vulkan).")
+        print(f"  [KV]    Clean memory fit -> use {kv_flag_s} -fa on (Q1_0 popcount decode runs natively across Apple/AMD/NVIDIA/Intel Vulkan).")
     elif is_apple_linux:
-        print("  [KV]    Clean memory fit -> use -ctk q8_0 -ctv q8_0 -fa on; enable `--coopmat` for 1.32x..2.65x AGX 0x6f prefill (2.09x..2.65x dense).")
+        print(f"  [KV]    Clean memory fit -> use {kv_flag_s} -fa on; enable `--coopmat` for 1.32x..2.65x AGX 0x6f prefill (2.09x..2.65x dense).")
     else:
         cm_note = "native KHR_coopmat matrix cores active" if vk["coopmat"] else "Vulkan decode/prefill tuned for this GPU"
-        print(f"  [KV]    Clean memory fit -> use -ctk q8_0 -ctv q8_0 -fa on ({cm_note}).")
+        print(f"  [KV]    Clean memory fit -> use {kv_flag_s} -fa on ({cm_note}).")
     if n_exp > 1 and k_used > 0:
         hi_k = min(n_exp, k_used + max(2, k_used // 3))
         print(f"  [WIDTH] Sparse MoE detected ({n_exp} experts, default k={k_used}) -> test `--moe-k {hi_k}` (or `--moe-k-schedule` on MiniCPM5) for higher accuracy with zero extra RAM.")
     siblings = list(model_path.parent.glob("*.kloop")) + list(model_path.parent.glob("*.keng"))
     if siblings:
-        print(f"  [DEPTH] Found local SandRunes adapters: {', '.join(s.name for s in siblings[:4])} -> attach with `--loop` / `--engram`.")
+        print(f"  [DEPTH] Found local SandRunes adapters: {', '.join(_sanitize_terminal_text(s.name) for s in siblings[:4])} -> attach with `--loop` / `--engram`.")
     else:
         print("  [DEPTH] Supports zero-extra-VRAM `.kloop` v2 depth escalation (T=1 -> T=2) and CPU-resident Q8 `.keng` Engram v2 memory.")
+
+
+def cmd_ceiling(args):
+    if _roof is None:
+        raise SystemExit("ERROR: roofline_ceiling module unavailable")
+    dev_sel = validate_device_arg(getattr(args, "device", "auto"))
+    if args.ctx < 1 or args.ctx > 1048576:
+        raise SystemExit(f"ERROR: invalid --ctx {args.ctx} (must be 1..1048576)")
+    if args.kv_type != "auto" and args.kv_type not in KV_TYPES_VALID:
+        raise SystemExit(f"ERROR: invalid --kv-type {args.kv_type!r}")
+    if args.accept_len < 1.0 or not math.isfinite(args.accept_len):
+        raise SystemExit(f"ERROR: invalid --accept-len {args.accept_len!r} (must be >= 1.0)")
+    if args.draft_vocab_limit is not None and not (256 <= args.draft_vocab_limit <= 1048576):
+        raise SystemExit(f"ERROR: invalid --draft-vocab-limit {args.draft_vocab_limit} (must be 256..1048576)")
+    if args.bw_gbs is not None and (args.bw_gbs <= 0.0 or not math.isfinite(args.bw_gbs)):
+        raise SystemExit(f"ERROR: invalid --bw-gbs {args.bw_gbs!r} (must be > 0)")
+
+    model_path = require_model_file(args.model)
+    draft_path = require_model_file(args.draft_model) if getattr(args, "draft_model", None) else None
+    bw_gbs = args.bw_gbs
+    device_name = "manual"
+    if bw_gbs is None:
+        vk = get_vulkan_summary(device_selector=dev_sel)
+        device_name = vk.get("device") or "unknown"
+        bw_gbs = detect_peak_bw(device_name)
+
+    res = _roof.compute_gguf_ceiling(
+        model_path,
+        bw_gbs=bw_gbs,
+        ctx=args.ctx,
+        kv_type=args.kv_type,
+        draft_path=draft_path,
+        accept_len=args.accept_len,
+        draft_vocab_limit=args.draft_vocab_limit,
+    )
+    res["device"] = device_name
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2, allow_nan=False))
+        return
+
+    print("=== SANDRUNES EXACT GGUF ROOFLINE CEILING ===")
+    print(f"Model           : {res['model']} ({res['file_gib']:.2f} GiB, {res['shards']} shard(s), {res['n_tensors']} tensors)")
+    moe_s = f"{res['n_experts']} experts (k={res['k_used']})" if res["n_experts"] > 1 else "dense"
+    print(f"Architecture    : {res['arch']} | vocab={res['n_vocab'] or '?'} | {moe_s}")
+    print(
+        f"Active Bytes/Tok: {res['bytes_per_token_gb']:.3f} GB "
+        f"(dense={res['dense_gb']:.3f} + moe_active={res['moe_active_gb']:.3f} + "
+        f"lm_head={res['lm_head_gb']:.3f} + kv_mid@{res['ctx']}={res['kv_full_gib'] * 0.5:.3f} GiB [{res['kv_type']}])"
+    )
+    if res["vision_gb"] > 0:
+        print(f"Vision/MMProj   : {res['vision_gb']:.3f} GB (excluded from text decode bytes/tok)")
+    if res["decode_ceiling_tps"] is not None:
+        print(f"Decode Ceiling  : {res['decode_ceiling_tps']:.2f} t/s @ {res['bw_gbs']:.1f} GB/s ({device_name})")
+    else:
+        print(f"Decode Ceiling  : unknown bandwidth for {device_name} (pass --bw-gbs <GB/s>)")
+    spec = res.get("speculative")
+    if spec is not None:
+        lim_s = f", vocab_limit={spec['draft_vocab_limit']}" if spec.get("draft_vocab_limit") else ""
+        head_s = "shared target lm_head" if spec["shared_lm_head"] else "own lm_head"
+        print(
+            f"Speculative     : draft={spec['draft_model']} ({head_s}{lim_s}) | "
+            f"draft_step={spec['draft_step_gb']:.3f} GB | accept={spec['accept_len']:.1f} tok"
+        )
+        if spec["spec_ceiling_tps"] is not None:
+            print(
+                f"Spec Ceiling    : {spec['spec_ceiling_tps']:.2f} t/s "
+                f"({spec['bytes_per_emitted_token_gb']:.3f} GB/emitted tok)"
+            )
+
+
+@contextmanager
+def _acquire_bench_lock(no_lock: bool = False):
+    """Advisory single-owner GPU benchmark lock to prevent concurrent noisy runs."""
+    if no_lock or fcntl is None:
+        yield
+        return
+    lock_dir = _cache_dir()
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / "sandrune_bench.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"Waiting for active GPU benchmark lock ({lock_path})...", file=sys.stderr)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def cmd_waybar(args):
@@ -1843,6 +2041,9 @@ def cmd_bench(args):
     n_exp = int(meta.get(f"{arch}.expert_count") or 0)
     k_used = int(meta.get(f"{arch}.expert_used_count") or 0)
     active_frac = (min(1.0, (k_used / n_exp) + 0.08) if (n_exp > 1 and k_used > 0) else 1.0)
+    exact_ceiling = _roof.compute_gguf_ceiling(model_path, bw_gbs=peak_bw) if _roof is not None else None
+    exact_bpt_gb = (exact_ceiling["bytes_per_token"] / 1e9) if exact_ceiling is not None else (total_b * active_frac / 1e9)
+    exact_ceil_tps = exact_ceiling["decode_ceiling_tps"] if exact_ceiling is not None else None
     params_raw = meta.get("general.parameter_count")
     b_res_note = ""
     if isinstance(params_raw, int) and params_raw > 0:
@@ -1884,9 +2085,11 @@ def cmd_bench(args):
         tg_tps = _parse_tg_tps(p.stdout)
         bw_note = ""
         if tg_tps is not None and model_gb > 0:
-            est_gbs = tg_tps * (total_b * active_frac / 1e9)
-            bw_tag = "est_active_bw~" if active_frac < 1.0 else "tg_bw~"
-            if peak_bw:
+            est_gbs = tg_tps * exact_bpt_gb
+            bw_tag = "active_bw~" if (exact_ceiling is not None or active_frac < 1.0) else "tg_bw~"
+            if exact_ceil_tps and exact_ceil_tps > 0:
+                bw_note = f" | {bw_tag}{est_gbs:.1f} GB/s ({tg_tps / exact_ceil_tps * 100.0:.0f}% of {exact_ceil_tps:.1f} t/s ceiling)"
+            elif peak_bw:
                 bw_note = f" | {bw_tag}{est_gbs:.1f} GB/s ({est_gbs / peak_bw * 100.0:.0f}% roofline)"
             else:
                 bw_note = f" | {bw_tag}{est_gbs:.1f} GB/s"
@@ -1987,20 +2190,53 @@ def cmd_bench(args):
             "allow_env_cm": stock_allow_env_cm,
         })
 
+    abba_mode = bool(getattr(args, "abba", False))
+    max_reg_pct = float(getattr(args, "max_regression_pct", 3.0))
+    if not (0.0 <= max_reg_pct <= 100.0) or not math.isfinite(max_reg_pct):
+        raise SystemExit("ERROR: --max-regression-pct must be in 0..100")
+    if abba_mode:
+        if _roof is None:
+            raise SystemExit("ERROR: roofline_ceiling module unavailable for --abba")
+        if len(arms) != 2:
+            raise SystemExit("ERROR: --abba requires exactly 2 arms (combine with --baseline-bin, --ablate, or --compare-stock)")
+        if arms[0]["name"] == "BASELINE":
+            ctrl_arm, cand_arm = arms[0], arms[1]
+        elif arms[1]["name"] == "STOCK":
+            ctrl_arm, cand_arm = arms[1], arms[0]
+        else:
+            ctrl_arm, cand_arm = arms[0], arms[1]
+        with _acquire_bench_lock(getattr(args, "no_lock", False)):
+            print(f"\n=== Symmetric ABBA Gate: {ctrl_arm['name']} (A1) -> {cand_arm['name']} (B1) -> {cand_arm['name']} (B2) -> {ctrl_arm['name']} (A2) ===")
+            m_a1 = run_once(ctrl_arm["bdir"], f"A1 {ctrl_arm['label']}", ctrl_arm["env"], ctrl_arm["coopmat"], ctrl_arm["allow_env_cm"])
+            m_b1 = run_once(cand_arm["bdir"], f"B1 {cand_arm['label']}", cand_arm["env"], cand_arm["coopmat"], cand_arm["allow_env_cm"])
+            m_b2 = run_once(cand_arm["bdir"], f"B2 {cand_arm['label']}", cand_arm["env"], cand_arm["coopmat"], cand_arm["allow_env_cm"])
+            m_a2 = run_once(ctrl_arm["bdir"], f"A2 {ctrl_arm['label']}", ctrl_arm["env"], ctrl_arm["coopmat"], ctrl_arm["allow_env_cm"])
+        abba_res = _roof.evaluate_abba_dominance(m_a1, m_b1, m_b2, m_a2, max_regression_pct=max_reg_pct)
+        print(f"\n=== ABBA DOMINANCE GATE ({ctrl_arm['name']} vs {cand_arm['name']}) ===")
+        for k, row in abba_res["metrics"].items():
+            print(
+                f"  {k:6s} | A1={row['a1']:.2f} B1={row['b1']:.2f} B2={row['b2']:.2f} A2={row['a2']:.2f} "
+                f"| med {row['base_med']:.2f} -> {row['cand_med']:.2f} t/s ({row['delta_pct']:+.2f}%, drift={row['drift_pct']:+.2f}%) "
+                f"| beats_both={row['beats_both_controls']} | {row['status']}"
+            )
+        print(f"Verdict: {abba_res['verdict']}")
+        return
+
     paired_mode = bool(ablate_env or base_bdir is not None)
     n_rounds = ab_pairs if (paired_mode and len(arms) > 1) else 1
     results: dict[str, dict[str, list[float]]] = {a["name"]: {} for a in arms}
     rng = random.Random(getattr(args, "seed", 42))
 
-    for r_idx in range(n_rounds):
-        order = list(arms)
-        if paired_mode and len(order) > 1:
-            rng.shuffle(order)
-            print(f"\n=== Paired Ablation Round {r_idx + 1}/{n_rounds} (order: {' -> '.join(a['name'] for a in order)}) ===")
-        for arm in order:
-            m = run_once(arm["bdir"], arm["label"], arm["env"], arm["coopmat"], arm["allow_env_cm"])
-            for k, val in m.items():
-                results[arm["name"]].setdefault(k, []).append(val)
+    with _acquire_bench_lock(getattr(args, "no_lock", False)):
+        for r_idx in range(n_rounds):
+            order = list(arms)
+            if paired_mode and len(order) > 1:
+                rng.shuffle(order)
+                print(f"\n=== Paired Ablation Round {r_idx + 1}/{n_rounds} (order: {' -> '.join(a['name'] for a in order)}) ===")
+            for arm in order:
+                m = run_once(arm["bdir"], arm["label"], arm["env"], arm["coopmat"], arm["allow_env_cm"])
+                for k, val in m.items():
+                    results[arm["name"]].setdefault(k, []).append(val)
 
     if len(arms) > 1:
         ref_arm = "BASELINE" if "BASELINE" in results else "TUNED"
@@ -2078,6 +2314,8 @@ def cmd_serve(args):
     share_name = getattr(args, "share_name", None)
     if share_name is not None:
         reject_control_chars(str(share_name), "--share-name")
+        if str(share_name).strip().startswith("-"):
+            raise SystemExit("ERROR: --share-name must not start with '-'")
 
     mesh_mod = _load_mesh_module() if share_enabled else None
     resolved_tailnet_ip = mesh_mod.detect_local_tailnet_ip() if mesh_mod is not None else None
@@ -2113,16 +2351,25 @@ def cmd_serve(args):
         raise SystemExit(f"ERROR: invalid --port {args.port} (must be 1..65535)")
     if not (1 <= args.ctx <= 1048576):
         raise SystemExit(f"ERROR: invalid --ctx {args.ctx} (must be 1..1048576)")
-    if args.kv_type not in KV_TYPES_VALID:
-        raise SystemExit(f"ERROR: invalid --kv-type {args.kv_type!r} (valid: {', '.join(sorted(KV_TYPES_VALID))})")
+    if args.kv_type != "auto" and args.kv_type not in KV_TYPES_VALID:
+        raise SystemExit(f"ERROR: invalid --kv-type {args.kv_type!r} (valid: auto, {', '.join(sorted(KV_TYPES_VALID))})")
     model_path = require_model_file(args.model)
     mmproj_path = require_model_file(args.mmproj) if args.mmproj else None
     draft_path = require_model_file(args.draft_model) if getattr(args, "draft_model", None) else None
+    draft_vocab_limit = getattr(args, "draft_vocab_limit", None)
+    if draft_vocab_limit is not None:
+        if draft_path is None:
+            raise SystemExit("ERROR: --draft-vocab-limit requires --draft-model <draft.gguf>")
+        if not (256 <= draft_vocab_limit <= 1048576):
+            raise SystemExit(f"ERROR: invalid --draft-vocab-limit {draft_vocab_limit} (must be 256..1048576)")
     spec_type = getattr(args, "spec_type", None)
     if spec_type is not None:
         reject_control_chars(spec_type, "--spec-type")
         if not re.match(r"^[a-z0-9_,-]+$", spec_type):
             raise SystemExit(f"ERROR: invalid --spec-type {spec_type!r}")
+        spec_tokens = [tok for tok in spec_type.split(",") if tok]
+        if any(tok == "dflash" or tok.startswith("draft") for tok in spec_tokens) and draft_path is None:
+            raise SystemExit(f"ERROR: --spec-type {spec_type!r} requires --draft-model <drafter.gguf>")
     loop_path = require_model_file(args.loop, check_gguf_magic=False) if args.loop else None
     engram_path = require_model_file(args.engram, check_gguf_magic=False) if args.engram else None
     if args.moe_k is not None and not (1 <= args.moe_k <= 256):
@@ -2173,6 +2420,25 @@ def cmd_serve(args):
     batch = 512 if profile == "ac" else 256
     meta = read_gguf_metadata(model_path)
     arch = str(meta.get("general.architecture", ""))
+    safe_serve_budget = float(vram_guard["total_gib"] - 0.75) if (
+        vram_guard["backend"] == "nvidia_vram" and vram_guard["total_gib"]
+    ) else float(mem_high)
+    if _roof is not None:
+        effective_kv_type, est_kv_gib, _kv_reason = _roof.recommend_serve_kv_type(
+            meta, model_gb, args.ctx, safe_serve_budget, requested_kv=args.kv_type,
+        )
+        iogpu = _roof.get_macos_iogpu_wired_limit(total) if sys.platform == "darwin" else None
+        if iogpu is not None:
+            est_needed = model_gb + est_kv_gib + max(0.35, min(1.5, model_gb * 0.05))
+            if est_needed > iogpu["effective_gib"] and iogpu["recommended_max_mb"] > 0:
+                print(
+                    f"WARN: estimated Metal footprint ({est_needed:.2f} GiB) exceeds macOS iogpu.wired_limit_mb "
+                    f"({iogpu['effective_gib']:.2f} GiB); raise temporarily via "
+                    f"'sudo sysctl iogpu.wired_limit_mb={iogpu['recommended_max_mb']}' or reduce --ctx.",
+                    file=sys.stderr,
+                )
+    else:
+        effective_kv_type = "q8_0" if args.kv_type == "auto" else args.kv_type
 
     exec_args = [
         str(bdir / _exe_name("llama-server")),
@@ -2207,8 +2473,8 @@ def cmd_serve(args):
         "-t", str(threads),
         "-b", str(batch),
         "-ub", "128",
-        "-ctk", args.kv_type,
-        "-ctv", args.kv_type,
+        "-ctk", effective_kv_type,
+        "-ctv", effective_kv_type,
         "--cache-ram", "0",
         "--no-context-shift",
         "--jinja",
@@ -2289,6 +2555,8 @@ def cmd_serve(args):
                 extra_serve_env["MINICPM5_LOOP_REPULSION_BETA"] = rep_beta
     if engram_path is not None:
         extra_serve_env["KYANITE_ENGRAM_PATH"] = str(engram_path)
+    if draft_vocab_limit is not None:
+        extra_serve_env["SANDRUNE_DRAFT_VOCAB_LIMIT"] = str(draft_vocab_limit)
     if share_token is not None:
         extra_serve_env["LLAMA_API_KEY"] = share_token
 
@@ -2358,12 +2626,13 @@ def cmd_serve(args):
             print(ps_text)
             return
         svc_dir.mkdir(parents=True, exist_ok=True)
-        if ps_path.exists() and ps_path.read_text(encoding="utf-8-sig", errors="replace") != ps_text:
-            if not args.force:
+        if ps_path.exists() and not ps_path.is_symlink():
+            old_ps = ps_path.read_text(encoding="utf-8-sig", errors="replace")
+            if old_ps != ps_text and not args.force:
                 bak = ps_path.with_suffix(".ps1.bak")
-                shutil.copy2(ps_path, bak)
+                _atomic_write_text_0600(bak, old_ps, encoding="utf-8-sig", mode=0o600)
                 print(f"Backed up existing launcher to {bak}", file=sys.stderr)
-        ps_path.write_text(ps_text, encoding="utf-8-sig")
+        _atomic_write_text_0600(ps_path, ps_text, encoding="utf-8-sig", mode=0o600)
         print(f"Wrote {ps_path} (profile={profile}, MemoryHigh={mem_high}G, MemoryMax={mem_max}G)")
         print(f'Start with: powershell -NoProfile -ExecutionPolicy Bypass -File "{ps_path}"')
         if args.start:
@@ -2377,18 +2646,26 @@ def cmd_serve(args):
                 raise SystemExit(f"ERROR: failed to start {ps_name}: {exc}")
         return
 
+    unit_name = f"sandrune-{args.alias}.service"
+    unit_dir = Path.home() / ".config/systemd/user"
+    unit_path = unit_dir / unit_name
+    secret_env_path = unit_dir / f"sandrune-{args.alias}.env"
     exec_cmd = " ".join(systemd_quote_arg(a) for a in exec_args)
     ld_dirs = [str(bdir)]
     if (bdir.parent / "lib").is_dir():
         ld_dirs.append(str(bdir.parent / "lib"))
     env_lines = [systemd_env_line("LD_LIBRARY_PATH", ":".join(ld_dirs))]
+    secret_env_lines: list[str] = []
     for k, v in extra_serve_env.items():
-        env_lines.append(systemd_env_line(k, v))
+        if k == "LLAMA_API_KEY":
+            esc_v = v.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
+            secret_env_lines.append(f'LLAMA_API_KEY="{esc_v}"')
+        else:
+            env_lines.append(systemd_env_line(k, v))
+    if secret_env_lines:
+        env_lines.append(f"EnvironmentFile={systemd_quote_arg(str(secret_env_path))}")
     env_block = "\n".join(env_lines)
 
-    unit_name = f"sandrune-{args.alias}.service"
-    unit_dir = Path.home() / ".config/systemd/user"
-    unit_path = unit_dir / unit_name
     gpu_desc_systemd = gpu_desc.replace("%", "%%")
     unit_text = f"""[Unit]
 Description=SandRunes ({args.alias}, profile={profile}) on {gpu_desc_systemd} (:{args.port})
@@ -2413,12 +2690,15 @@ WantedBy=default.target
         print(unit_text)
         return
     unit_dir.mkdir(parents=True, exist_ok=True)
-    if unit_path.exists() and unit_path.read_text(encoding="utf-8", errors="replace") != unit_text:
-        if not args.force:
+    if secret_env_lines:
+        _atomic_write_text_0600(secret_env_path, "\n".join(secret_env_lines) + "\n", encoding="utf-8", mode=0o600)
+    if unit_path.exists() and not unit_path.is_symlink():
+        old_unit = unit_path.read_text(encoding="utf-8", errors="replace")
+        if old_unit != unit_text and not args.force:
             bak = unit_path.with_suffix(".service.bak")
-            shutil.copy2(unit_path, bak)
+            _atomic_write_text_0600(bak, old_unit, encoding="utf-8", mode=0o600)
             print(f"Backed up existing unit to {bak}", file=sys.stderr)
-    unit_path.write_text(unit_text, encoding="utf-8")
+    _atomic_write_text_0600(unit_path, unit_text, encoding="utf-8", mode=0o600)
     print(f"Wrote {unit_path} (profile={profile}, MemoryHigh={mem_high}G, MemoryMax={mem_max}G)")
     if args.start:
         try:
@@ -2695,6 +2975,19 @@ def cmd_peers(args):
         raise SystemExit(f"ERROR: {exc}")
 
     if getattr(args, "add", None):
+        tok_val = getattr(args, "token", None)
+        if getattr(args, "token_stdin", False):
+            tok_val = sys.stdin.readline().strip()
+            if not tok_val:
+                raise SystemExit("ERROR: --token-stdin received empty input")
+        elif getattr(args, "token_file", None):
+            tf = Path(str(args.token_file)).expanduser()
+            try:
+                tok_val = tf.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise SystemExit(f"ERROR: failed to read --token-file: {exc}")
+            if not tok_val:
+                raise SystemExit("ERROR: --token-file is empty")
         try:
             ep = mesh_mod.parse_mesh_target(args.add)
             saved = mesh_mod.save_mesh_peer(
@@ -2702,7 +2995,7 @@ def cmd_peers(args):
                 ep["port"],
                 name=getattr(args, "name", None),
                 scheme=ep["scheme"],
-                token=getattr(args, "token", None),
+                token=tok_val,
             )
         except ValueError as exc:
             raise SystemExit(f"ERROR: {exc}")
@@ -2959,6 +3252,266 @@ def cmd_code(args):
         raise SystemExit(1)
 
 
+def _load_mcp_bridge_module():
+    import importlib.util
+
+    root = Path(__file__).resolve().parent
+    candidates = [root / "mcp_bridge.py"]
+    env_dir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+    if env_dir:
+        base = Path(env_dir).expanduser()
+        candidates.extend([base / "tools" / "sandrune" / "mcp_bridge.py", base / "mcp_bridge.py"])
+    candidates.extend([
+        Path("/usr/share/sandrune/python/tools/sandrune/mcp_bridge.py"),
+        Path("/opt/sandrune/share/sandrune/python/tools/sandrune/mcp_bridge.py"),
+    ])
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("_sandrune_mcp_bridge", str(path))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["_sandrune_mcp_bridge"] = mod
+                spec.loader.exec_module(mod)
+                return mod
+    raise RuntimeError("SandRunes MCP bridge module (tools/sandrune/mcp_bridge.py) not found.")
+
+
+def cmd_mcp(args):
+    import shlex
+
+    try:
+        bridge = _load_mcp_bridge_module()
+    except RuntimeError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)}, allow_nan=False))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+
+    sub = getattr(args, "mcp_cmd", "list")
+    try:
+        if sub == "list":
+            servers = bridge.list_mcp_servers_public()
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": True, "servers": servers, "count": len(servers)}, allow_nan=False))
+                return
+            if not servers:
+                print("No MCP servers configured. Add one with: sandrune mcp add <name> --transport stdio --cmd '...'")
+                return
+            for s in servers:
+                target = s.get("url") or str(s.get("command") or "").strip()
+                ro = " (read-only)" if s.get("read_only") else ""
+                desc = f" -- {s['description']}" if s.get("description") else ""
+                print(f"  {s['name']} [{s['transport']}]{ro} {target}{desc}")
+            return
+
+        if sub == "add":
+            import stat as _stat
+
+            env_map = {}
+            for item in (getattr(args, "env", None) or []):
+                if "=" not in item:
+                    raise ValueError(f"invalid --env {item!r} (expected KEY=VALUE)")
+                k, v = item.split("=", 1)
+                env_map[k] = v
+            token = getattr(args, "token", None)
+            if getattr(args, "token_stdin", False):
+                raw_stdin = sys.stdin.read(4097)
+                if len(raw_stdin) > 4096:
+                    raise ValueError("--token-stdin exceeds 4096 byte cap")
+                token = raw_stdin.strip()
+            elif getattr(args, "token_file", None):
+                tf = Path(args.token_file).expanduser()
+                if tf.is_symlink():
+                    raise ValueError("--token-file must not be a symlink")
+                fd = os.open(str(tf), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    st = os.fstat(fd)
+                    if not _stat.S_ISREG(st.st_mode):
+                        raise ValueError("--token-file must be a regular file")
+                    raw_tok = os.read(fd, 4097)
+                    if len(raw_tok) > 4096:
+                        raise ValueError("--token-file exceeds 4096 byte cap")
+                    token = raw_tok.decode("utf-8").strip()
+                finally:
+                    os.close(fd)
+            command = None
+            cmd_args = None
+            if args.transport == "stdio":
+                if not args.cmd:
+                    raise ValueError("--cmd is required for stdio transport")
+                parts = shlex.split(args.cmd)
+                if not parts:
+                    raise ValueError("--cmd must not be empty")
+                command = parts[0]
+                cmd_args = parts[1:]
+            saved = bridge.save_mcp_server(
+                name=args.name,
+                transport=args.transport,
+                command=command,
+                args=cmd_args,
+                url=getattr(args, "url", None),
+                env=env_map or None,
+                token=token,
+                allow_public=bool(getattr(args, "allow_public", False)),
+                read_only=bool(getattr(args, "read_only", False)),
+                description=getattr(args, "description", "") or "",
+            )
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": True, "action": "added", "server": saved}, allow_nan=False))
+            else:
+                print(f"Saved MCP server {saved['name']!r} [{saved['transport']}].")
+            return
+
+        if sub == "remove":
+            removed = bridge.remove_mcp_server(args.name)
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": True, "action": "removed", "removed": removed}, allow_nan=False))
+            else:
+                print(f"Removed MCP server {args.name!r}." if removed else f"MCP server {args.name!r} not found.")
+            return
+
+        if sub == "tools":
+            disc = bridge.discover_mcp_tools(
+                args.name,
+                query=getattr(args, "query", None),
+                timeout_s=float(getattr(args, "timeout", 15.0)),
+            )
+            tools = disc.get("tools", []) if isinstance(disc, dict) else list(disc or [])
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": True, "server": args.name, "tools": tools, "count": len(tools)}, allow_nan=False))
+                return
+            if not tools:
+                print(f"No tools matched on MCP server {args.name!r}.")
+                return
+            for t in tools:
+                desc = f" -- {t['description']}" if t.get("description") else ""
+                print(f"  {t['name']}{desc}")
+            return
+
+        raise ValueError(f"unknown mcp subcommand {sub!r}")
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        msg = _model_rec.sanitize_display_text(str(exc)) if _model_rec else str(exc)
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": msg}, allow_nan=False))
+        else:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        raise SystemExit(1)
+
+
+def cmd_chat(args):
+    try:
+        import code_mode
+    except ImportError as exc:
+        msg = f"Code Mode runtime unavailable ({exc}); install SandRunes Python modules or set SANDRUNE_PYTHON_DIR"
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": msg}, allow_nan=False))
+        else:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        raise SystemExit(1)
+
+    def display(value):
+        return "".join(c for c in str(value) if c.isprintable() or c in "\n\t")
+
+    auto_code = not bool(getattr(args, "no_auto_code", False))
+    allow_mcp = bool(auto_code and not getattr(args, "no_mcp", False))
+    llm_timeout = args.llm_timeout if getattr(args, "llm_timeout", None) is not None else max(60.0, float(args.timeout))
+    prompt_arg = getattr(args, "prompt", None)
+
+    if prompt_arg is not None:
+        try:
+            report = code_mode.run_unified_chat_turn(
+                prompt_arg,
+                system=getattr(args, "system", None),
+                server_url=args.server,
+                peer_id=getattr(args, "peer", None),
+                model=getattr(args, "model", None),
+                auto_code=auto_code,
+                max_turns=args.max_turns,
+                timeout_s=args.timeout,
+                completion_timeout_s=llm_timeout,
+                allow_chat=bool(getattr(args, "allow_chat", False)),
+                allow_mcp=allow_mcp,
+                session_id=getattr(args, "session", None),
+            )
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            report = {"ok": False, "error": _model_rec.sanitize_display_text(str(exc)) if _model_rec else str(exc)}
+        if getattr(args, "json", False):
+            print(json.dumps(report, allow_nan=False))
+        else:
+            if report.get("steps"):
+                for step in report["steps"]:
+                    ex = step.get("execution") or {}
+                    calls = len(ex.get("calls") or [])
+                    print(f"[code step {step.get('turn')}: {'ok' if ex.get('ok') else 'err'}, {calls} calls, {ex.get('duration_ms', 0):.0f} ms]", file=sys.stderr)
+            if report.get("answer"):
+                print(display(report["answer"]))
+            if report.get("error"):
+                print(display(report["error"]), file=sys.stderr)
+        if not report.get("ok"):
+            raise SystemExit(1)
+        return
+
+    # Interactive unified multi-turn chat REPL
+    session = args.session or "chat-repl"
+    history = []
+    is_tty = sys.stdin.isatty()
+    had_failure = False
+    while True:
+        try:
+            line = input("you> " if (is_tty and not args.json) else "")
+        except EOFError:
+            break
+        text = line.strip()
+        if not text:
+            continue
+        if text in ("quit", "exit", "/quit", "/exit"):
+            break
+        if text == "/reset":
+            history.clear()
+            code_mode.clear_session(session)
+            if not args.json:
+                print("[chat history and sandbox session reset]")
+            continue
+        try:
+            report = code_mode.run_unified_chat_turn(
+                text,
+                history=history[-20:],
+                system=getattr(args, "system", None),
+                server_url=args.server,
+                peer_id=getattr(args, "peer", None),
+                model=getattr(args, "model", None),
+                auto_code=auto_code,
+                max_turns=args.max_turns,
+                timeout_s=args.timeout,
+                completion_timeout_s=llm_timeout,
+                allow_chat=bool(getattr(args, "allow_chat", False)),
+                allow_mcp=allow_mcp,
+                session_id=session,
+            )
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            report = {"ok": False, "error": _model_rec.sanitize_display_text(str(exc)) if _model_rec else str(exc)}
+        if getattr(args, "json", False):
+            print(json.dumps(report, allow_nan=False))
+        else:
+            if report.get("steps"):
+                for step in report["steps"]:
+                    ex = step.get("execution") or {}
+                    calls = len(ex.get("calls") or [])
+                    print(f"[code step {step.get('turn')}: {'ok' if ex.get('ok') else 'err'}, {calls} calls]", file=sys.stderr)
+            if report.get("answer"):
+                print(display(report["answer"]))
+            if report.get("error"):
+                print(display(report["error"]), file=sys.stderr)
+        if report.get("ok"):
+            history.append({"role": "user", "content": text})
+            history.append({"role": "assistant", "content": report["answer"]})
+        else:
+            had_failure = True
+    if had_failure and not is_tty:
+        raise SystemExit(1)
+
+
 def cmd_evolve(_args=None):
     _load_evolve_bootstrap()
     from tools.sandrune.evolve.cli import main as evolve_main
@@ -2993,6 +3546,56 @@ def main():
     pc.add_argument("--session", metavar="ID", help="In-memory session within this process")
     pc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     pc.set_defaults(fn=cmd_code)
+
+    pch = sub.add_parser("chat", help="Unified chat with automatic sandboxed Code Mode (sr.* + mcp.*)")
+    pch.add_argument("prompt", nargs="?", default=None, help="Single-turn prompt (omit for interactive multi-turn chat)")
+    pch.add_argument("--server", default="http://127.0.0.1:8080", help="Loopback llama-server URL")
+    pch.add_argument("--peer", default=None, help="Fleet mesh peer_id (overrides --server)")
+    pch.add_argument("--model", default=None, help="Model name override")
+    pch.add_argument("--system", default=None, help="Optional system instruction")
+    pch.add_argument("--no-auto-code", action="store_true", help="Disable automatic Code Mode tool routing")
+    pch.add_argument("--max-turns", type=int, default=6, help="Max Code Mode tool turns (default: 6)")
+    pch.add_argument("--timeout", type=float, default=15.0, metavar="SECONDS", help="Per-snippet sandbox timeout")
+    pch.add_argument("--llm-timeout", type=float, default=None, metavar="SECONDS", help="Per-turn LLM completion timeout")
+    pch.add_argument("--allow-chat", action="store_true", help="Enable sr.chat inside sandboxed snippets")
+    pch.add_argument("--no-mcp", action="store_true", help="Disable host-mediated mcp.* bridge in unified chat")
+    pch.add_argument("--session", metavar="ID", help="Persist sandbox JSON state under session ID")
+    pch.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pch.set_defaults(fn=cmd_chat)
+
+    pmcp = sub.add_parser("mcp", help="Manage host-mediated MCP servers exposed to Code Mode (mcp.*)")
+    mcp_sub = pmcp.add_subparsers(dest="mcp_cmd", required=True)
+
+    pmcp_ls = mcp_sub.add_parser("list", help="List configured MCP servers (public metadata, zero secrets)")
+    pmcp_ls.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pmcp_ls.set_defaults(fn=cmd_mcp)
+
+    pmcp_add = mcp_sub.add_parser("add", help="Register a local stdio or SSRF-safe HTTP/SSE MCP server")
+    pmcp_add.add_argument("name", help="Server identifier (e.g. fs, github, memory)")
+    pmcp_add.add_argument("--transport", required=True, choices=["stdio", "http"], help="MCP transport")
+    pmcp_add.add_argument("--cmd", default=None, help="Command line for stdio transport")
+    pmcp_add.add_argument("--url", default=None, help="Endpoint URL for http transport")
+    pmcp_add.add_argument("--env", action="append", default=None, help="Environment override KEY=VALUE (stdio only)")
+    pmcp_add.add_argument("--token", default=None, help="Optional bearer token (prefer --token-stdin or --token-file)")
+    pmcp_add.add_argument("--token-stdin", action="store_true", help="Read bearer token from stdin")
+    pmcp_add.add_argument("--token-file", default=None, help="Read bearer token from a file")
+    pmcp_add.add_argument("--allow-public", action="store_true", help="Allow public HTTPS endpoint (requires https://)")
+    pmcp_add.add_argument("--read-only", action="store_true", help="Allow discovery (mcp.tools) only; block mcp.call")
+    pmcp_add.add_argument("--description", default="", help="Short description shown to Code Mode")
+    pmcp_add.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pmcp_add.set_defaults(fn=cmd_mcp)
+
+    pmcp_rm = mcp_sub.add_parser("remove", help="Remove a configured MCP server")
+    pmcp_rm.add_argument("name", help="Server identifier")
+    pmcp_rm.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pmcp_rm.set_defaults(fn=cmd_mcp)
+
+    pmcp_tl = mcp_sub.add_parser("tools", help="Discover tools exposed by a configured MCP server")
+    pmcp_tl.add_argument("name", help="Server identifier")
+    pmcp_tl.add_argument("--query", default=None, help="Optional substring filter on tool names/descriptions")
+    pmcp_tl.add_argument("--timeout", type=float, default=15.0, help="Discovery timeout in seconds")
+    pmcp_tl.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pmcp_tl.set_defaults(fn=cmd_mcp)
 
     pd = sub.add_parser("doctor")
     pd.add_argument("--coopmat", action="store_true", help="Inspect Vulkan capabilities through SandRunes Mesa AGX 0x6f ICD")
@@ -3033,6 +3636,18 @@ def main():
     pa.add_argument("--json", action="store_true", help="Emit machine-readable JSON when recommending")
     pa.set_defaults(fn=cmd_advise)
 
+    pceil = sub.add_parser("ceiling", help="Exact GGUF tensor-level decode & speculative roofline ceiling")
+    pceil.add_argument("model", help="GGUF model path")
+    pceil.add_argument("--device", default="auto", help="Select GPU device for bandwidth lookup (auto, Vulkan0, MTL0)")
+    pceil.add_argument("--ctx", type=int, default=8192, help="Target context window for mid-context KV bytes (default: 8192)")
+    pceil.add_argument("--kv-type", default="auto", help="KV cache type (auto, f16, q8_0, q4_0, iq4_nl, ...)")
+    pceil.add_argument("--draft-model", "-md", default=None, help="Optional speculative / DFlash-2 draft GGUF")
+    pceil.add_argument("--accept-len", type=float, default=3.0, help="Expected accepted tokens per verify step (default: 3.0)")
+    pceil.add_argument("--draft-vocab-limit", type=int, default=None, help="Optional lossless draft LM-head vocab cap")
+    pceil.add_argument("--bw-gbs", type=float, default=None, help="Override sustained memory bandwidth in GB/s")
+    pceil.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pceil.set_defaults(fn=cmd_ceiling)
+
     pw = sub.add_parser("waybar")
     pw.set_defaults(fn=cmd_waybar)
 
@@ -3047,6 +3662,9 @@ def main():
     pb.add_argument("--ablate", action="append", default=None, help="Single-factor env toggle KEY=VAL for randomized paired ablation")
     pb.add_argument("--baseline-bin", default=None, help="Baseline bin dir containing llama-bench for 3-baseline ablation")
     pb.add_argument("--ab-pairs", type=int, default=2, help="Number of randomized paired rounds when using --ablate/--baseline-bin")
+    pb.add_argument("--abba", action="store_true", help="Run symmetric A1 -> B1 -> B2 -> A2 dominance gate (requires 2 arms)")
+    pb.add_argument("--max-regression-pct", type=float, default=3.0, help="Max allowed regression percent for --abba gate (default: 3.0)")
+    pb.add_argument("--no-lock", action="store_true", help="Skip advisory GPU benchmark flock serialization")
     pb.add_argument("--seed", type=int, default=42, help="RNG seed for randomized arm ordering in paired ablation")
     pb.add_argument("--no-cache", action="store_true", help="Disable VK/Mesa shader caches and force SANDRUNE_PROF=0")
     pb.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
@@ -3069,9 +3687,10 @@ def main():
     ps.add_argument("--host", default="127.0.0.1")
     ps.add_argument("--port", type=int, default=8080)
     ps.add_argument("--ctx", type=int, default=16384)
-    ps.add_argument("--kv-type", default="q8_0")
+    ps.add_argument("--kv-type", default="auto", help="KV cache type (default: auto -- f16 when <=0.5 GiB, else q8_0)")
     ps.add_argument("--mmproj", default=None, help="Optional multimodal projector GGUF")
     ps.add_argument("--draft-model", "-md", default=None, help="Optional speculative / DFlash-2 draft model GGUF")
+    ps.add_argument("--draft-vocab-limit", type=int, default=None, help="Optional lossless DFlash-2 draft LM-head top-M vocab cap (SANDRUNE_DRAFT_VOCAB_LIMIT)")
     ps.add_argument("--spec-type", default=None, help="Optional speculative type override (default: inferred from draft GGUF metadata)")
     ps.add_argument("--moe-k", type=int, default=None, help="Override MoE active experts per token (width scaling k=n)")
     ps.add_argument("--moe-k-schedule", default=None, help="Per-layer MiniCPM5-MoE k(l) CSV schedule (MINICPM5_LAYER_K_SCHEDULE)")
@@ -3107,7 +3726,9 @@ def main():
         pm.add_argument("--json", action="store_true", help="Output JSON")
         pm.add_argument("--add", default=None, help="Save a Tailnet/LAN peer (host:port or http://host:port)")
         pm.add_argument("--name", default=None, help="Display name for --add")
-        pm.add_argument("--token", default=None, help="Optional bearer token for --add (stored 0600)")
+        pm.add_argument("--token", default=None, help="Optional bearer token for --add (stored 0600; prefer --token-stdin/--token-file)")
+        pm.add_argument("--token-stdin", action="store_true", help="Read bearer token for --add from stdin (avoids argv/ps exposure)")
+        pm.add_argument("--token-file", default=None, help="Read bearer token for --add from a 0600 file (avoids argv/ps exposure)")
         pm.add_argument("--remove", default=None, help="Remove a saved peer by peer_id, host:port, or name")
         pm.add_argument("--no-mdns", action="store_true", help="Skip LAN mDNS discovery")
         pm.add_argument("--no-tailnet", action="store_true", help="Skip Tailscale peer discovery")
