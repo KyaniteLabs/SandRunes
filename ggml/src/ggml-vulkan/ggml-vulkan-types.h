@@ -1572,6 +1572,9 @@ struct vk_buffer_struct {
 
     vk_device device;
 
+    mutable std::mutex bf16_f16_mtx;
+    mutable std::map<std::pair<uint64_t, uint64_t>, bool> bf16_f16_safe;
+
     ~vk_buffer_struct() {
         if (size == 0) {
             return;

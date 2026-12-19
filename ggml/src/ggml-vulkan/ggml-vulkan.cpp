@@ -1036,6 +1036,10 @@ static inline bool ggml_vk_agx_bk32_pingpong_enabled() {
     return ggml_vk_env_is_enabled("GGML_VK_AGX_BK32_PINGPONG", false);
 }
 
+static inline bool ggml_vk_agx_bf16_f16_enabled() {
+    return ggml_vk_env_is_enabled("GGML_VK_AGX_BF16_F16", true);
+}
+
 static inline bool ggml_vk_q1_0_popcnt_disabled() {
     return !ggml_vk_resolve_tribool_env("GGML_VK_Q1_0_POPCNT", "GGML_VK_DISABLE_Q1_0_POPCNT", true);
 }
@@ -12395,6 +12399,81 @@ static ggml_type ggml_vk_mul_mat_b_type(
     return f16_type;
 }
 
+static bool ggml_vk_agx_bf16_f16_eligible(
+        ggml_backend_vk_context * ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        bool x_non_contig,
+        int64_t ne11) {
+    if (!ggml_vk_agx_bf16_f16_enabled()) {
+        return false;
+    }
+    if (!ggml_vk_is_honeykrisp(ctx->device->driver_id) ||
+        !ctx->device->coopmat_support || ctx->device->coopmat2 ||
+        ctx->device->coopmat_bf16_support || !ctx->device->fp16 ||
+        ggml_vk_agx_tuning_disabled()) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_BF16 || src1->type != GGML_TYPE_F32 ||
+        x_non_contig || ne11 > 32 || !ggml_is_contiguous(src0) ||
+        ctx->device->pipeline_contig_cpy_bf16_f16 == nullptr) {
+        return false;
+    }
+    const int64_t n_elems = ggml_nelements(src0);
+    if (n_elems < 1048576 || src0->data == nullptr || src0->buffer == nullptr ||
+        ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return false;
+    }
+    vk_buffer buf = nullptr;
+    size_t off = 0;
+    bool host_uma = false;
+    if (ctx->device->uma) {
+        ggml_vk_host_get(ctx->device, src0->data, buf, off);
+        host_uma = (buf != nullptr);
+    }
+    if (!buf) {
+        auto * buf_ctx = (ggml_backend_vk_buffer_context *) src0->buffer->context;
+        buf = buf_ctx ? buf_ctx->dev_buffer : nullptr;
+        off = vk_tensor_offset(src0) + src0->view_offs;
+    }
+    if (!buf) {
+        return false;
+    }
+    const std::pair<uint64_t, uint64_t> key = { (uint64_t) off, (uint64_t) n_elems };
+    {
+        std::lock_guard<std::mutex> lock(buf->bf16_f16_mtx);
+        auto it = buf->bf16_f16_safe.find(key);
+        if (it != buf->bf16_f16_safe.end()) {
+            return it->second;
+        }
+    }
+    // Only scan directly readable host memory (UMA mmap/host-mapped or host-backed).
+    const uint16_t * p = nullptr;
+    if (host_uma || ggml_backend_buffer_is_host(src0->buffer)) {
+        p = reinterpret_cast<const uint16_t *>(src0->data);
+    } else if (ctx->device->uma && buf->ptr != nullptr && off + (size_t) n_elems * sizeof(uint16_t) <= buf->size) {
+        p = reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(buf->ptr) + off);
+    }
+    if (!p) {
+        std::lock_guard<std::mutex> lock(buf->bf16_f16_mtx);
+        buf->bf16_f16_safe.emplace(key, false);
+        return false;
+    }
+    bool ok = true;
+    for (int64_t i = 0; i < n_elems; ++i) {
+        // Finite BF16 with exp < 143 (|w| <= 65280) fits finite F16 (<= 65504) with no overflow/Inf/NaN.
+        if ((p[i] & 0x7F80u) >= 0x4780u) {
+            ok = false;
+            break;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(buf->bf16_f16_mtx);
+        buf->bf16_f16_safe.emplace(key, ok);
+    }
+    return ok;
+}
+
 static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k) {
     VK_LOG_DEBUG("ggml_vk_mul_mat_q_f16((" << src0 << ", name=" << src0->name << ", type=" << ggml_type_name(src0->type) << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << ggml_type_name(src1->type) << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
@@ -12525,8 +12604,9 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     const bool x_non_contig = (ctx->device->coopmat2 && src0->type == GGML_TYPE_F32) ||
                               !ggml_vk_dim01_contiguous(src0);
-    // If src0 is BF16, try to use a BF16 x BF16 multiply
-    ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
+    const bool bf16_to_f16 = ggml_vk_agx_bf16_f16_eligible(ctx, src0, src1, x_non_contig, ne11);
+    // If src0 is BF16 (and not range-verified for Honeykrisp F16), try a BF16 x BF16 multiply
+    ggml_type f16_type = (src0->type == GGML_TYPE_BF16 && !bf16_to_f16) ? GGML_TYPE_BF16 : GGML_TYPE_F16;
 
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
     const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
@@ -12537,22 +12617,23 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
                              ctx->device->architecture == vk_device_architecture::AMD_RDNA2 &&
                              !is_coopmat && ctx->device->fp16 && ctx->device->dot2_f16 &&
                              src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32;
-    const bool prefer_f16_b = (is_coopmat && (ggml_is_quantized(src0->type) || (!ctx->device->tunables.agx_tuning_disabled && ggml_vk_is_apple_agx_tuned(ctx->device->driver_id) && src0->type == GGML_TYPE_F16)) && src1->type == GGML_TYPE_F32) || rdna2_f16_b;
+    const bool prefer_f16_b = (is_coopmat && (ggml_is_quantized(src0->type) || (!ctx->device->tunables.agx_tuning_disabled && ggml_vk_is_apple_agx_tuned(ctx->device->driver_id) && (src0->type == GGML_TYPE_F16 || bf16_to_f16))) && src1->type == GGML_TYPE_F32) || rdna2_f16_b;
 
-    const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
+    const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, bf16_to_f16 ? GGML_TYPE_F16 : src0->type, src1, f16_type,
                                         ggml_prec_get_acc(dst), false, can_quantize_y, prefer_f16_b, src0_soa);
 
     const bool quantize_y       = y_kernel_type == GGML_TYPE_Q8_1;
     const bool y_f32_kernel     = y_kernel_type == GGML_TYPE_F32;
     const bool y_needs_reformat = !quantize_y && (!ggml_vk_dim01_contiguous(src1) || y_kernel_type != src1->type);
 
-    ggml_type mmp_type_a = src0->type;
+    ggml_type mmp_type_a = bf16_to_f16 ? GGML_TYPE_F16 : src0->type;
     const ggml_type mmp_type_b = y_kernel_type;
     GGML_ASSERT(src0_soa == vk_soa_layout::NONE || (src0->view_offs % ggml_vk_soa_sb_bytes(src0_soa)) == 0);
-    const std::vector<vk_matmul_pipeline_pair> * mmp_map =
-        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, src0_soa);
+    const std::vector<vk_matmul_pipeline_pair> * mmp_map = bf16_to_f16
+        ? nullptr
+        : ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, src0_soa);
 
-    const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig;
+    const bool qx_needs_dequant = bf16_to_f16 || mmp_map == nullptr || x_non_contig;
     const bool qy_needs_dequant = y_needs_reformat;
 
     if (qx_needs_dequant) {
@@ -12615,6 +12696,8 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     if (x_non_contig) {
         to_fp16_vk_0 = ggml_vk_get_cpy_pipeline(ctx, src0, nullptr, f16_type);
+    } else if (bf16_to_f16) {
+        to_fp16_vk_0 = ctx->device->pipeline_contig_cpy_bf16_f16;
     } else {
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
@@ -12761,6 +12844,8 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     if (x_non_contig) {
         ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_0, src0, ggml_vk_subbuffer(ctx, d_Qx, qx_buf_offset), ggml_vk_subbuffer(ctx, d_X, 0));
+    } else if (bf16_to_f16) {
+        ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_0, src0, vk_subbuffer{ d_Qx, qx_buf_offset, qx_sz }, vk_subbuffer{ d_X, 0, x_sz });
     } else if (qx_needs_dequant) {
         const std::vector<uint32_t> pc = { (uint32_t)ne01, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)(ggml_nelements(src0)) };
         ggml_vk_dispatch_pipeline(ctx, subctx, to_fp16_vk_0, { vk_subbuffer{ d_Qx, qx_buf_offset, qx_sz }, vk_subbuffer{ d_X, 0, x_sz } }, pc, { (uint32_t)(x_ne), 1, 1});
