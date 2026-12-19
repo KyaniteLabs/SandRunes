@@ -605,5 +605,313 @@ class TestServeLeversCli(unittest.TestCase):
         self.assertIn("ctx/slot=2048", err)
 
 
+def _spec_cfg(**over) -> dict:
+    cfg = {
+        "ctx": 8192,
+        "kv_type": "f16",
+        "w_scale": 1.0,
+        "spec": {
+            "n_draft": 4,
+            "acceptance": 0.65,
+            "draft_body_gib": 1.60,
+            "draft_head_gib": 0.70,
+            "draft_vocab": 32768,
+            "draft_params_b": 0.8,
+            "draft_sync_ms": 0.5,
+            "draft_kv_mb": 24.0,
+        },
+    }
+    cfg.update(over)
+    return cfg
+
+
+class TestCoupledRoofModel(unittest.TestCase):
+    """TP-04 coupled W/K/A roof equations, no double counting, deterministic output."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.anchor = rc.load_device_anchors()["m1pro_hk_0x6f"]
+        cls.model = rc.load_model_catalog()["muse_glimmer_1p5_30b_iq3_s"]
+
+    def test_decode_overlap_roof_never_below_serial_floor(self) -> None:
+        res = rc.evaluate_roof(self.anchor, self.model, {"ctx": 8192, "kv_type": "f16"})
+        self.assertEqual(res["mode"], "decode")
+        self.assertGreaterEqual(res["coupled_roof_tps"], res["serial_floor_tps"])
+        self.assertLessEqual(res["step_ms"], res["serial_step_ms"])
+        # The serial floor is the sum of every charged component (no term dropped).
+        self.assertAlmostEqual(
+            sum(res["component_ms"].values()), res["serial_step_ms"], places=2
+        )
+
+    def test_no_double_counting_w_and_k_track_weight_scale(self) -> None:
+        base = rc.evaluate_roof(self.anchor, self.model, {"ctx": 8192, "kv_type": "f16", "w_scale": 1.0})
+        half = rc.evaluate_roof(self.anchor, self.model, {"ctx": 8192, "kv_type": "f16", "w_scale": 0.5})
+        # W is charged once and scales; K and A are untouched by weight scaling.
+        self.assertAlmostEqual(half["component_ms"]["W"], base["component_ms"]["W"] / 2.0, places=3)
+        self.assertAlmostEqual(half["component_ms"]["K"], base["component_ms"]["K"], places=6)
+        self.assertAlmostEqual(half["component_ms"]["A"], base["component_ms"]["A"], places=6)
+
+    def test_spec_verify_token_cost_and_draft_disjoint(self) -> None:
+        decode = rc.evaluate_roof(self.anchor, self.model, {"ctx": 8192, "kv_type": "f16"})
+        spec = rc.evaluate_roof(self.anchor, self.model, _spec_cfg())
+        self.assertEqual(spec["mode"], "speculate")
+        # Verify pass charges verify_tokens worth of KV traffic, not a single token.
+        self.assertEqual(spec["verify_tokens"], 1 + 4)
+        ratio = spec["component_ms"]["K"] / decode["component_ms"]["K"]
+        self.assertAlmostEqual(ratio, float(spec["verify_tokens"]), places=2)
+        # Draft bytes are a separate pool from target verify bytes (never summed into one metric).
+        self.assertGreater(spec["draft_bytes_per_emitted_gb"], 0.0)
+        self.assertGreater(spec["target_bytes_per_emitted_gb"], 0.0)
+        # accept_len is capped at the number of verified tokens.
+        self.assertLessEqual(spec["accept_len"], float(spec["verify_tokens"]))
+
+    def test_draft_cost_independent_of_target_weight_scale(self) -> None:
+        s1 = rc.evaluate_roof(self.anchor, self.model, _spec_cfg(w_scale=1.0))
+        s2 = rc.evaluate_roof(self.anchor, self.model, _spec_cfg(w_scale=0.5))
+        # Draft body/sync do not depend on the target model's weight scaling.
+        self.assertAlmostEqual(s2["component_ms"]["draft"], s1["component_ms"]["draft"], places=6)
+        self.assertAlmostEqual(s2["component_ms"]["W"], s1["component_ms"]["W"] / 2.0, places=3)
+
+    def test_prefix_cache_shrinks_prefill_only(self) -> None:
+        cfg0 = _spec_cfg(prompt_tokens=8192, gen_tokens=256, prefix_hit=0.0)
+        cfg1 = _spec_cfg(prompt_tokens=8192, gen_tokens=256, prefix_hit=0.75)
+        r0 = rc.evaluate_roof(self.anchor, self.model, cfg0)
+        r1 = rc.evaluate_roof(self.anchor, self.model, cfg1)
+        # Decode cost is unchanged by prefix caching; prefill and total turn time shrink.
+        self.assertEqual(r1["agent_decode_ms"], r0["agent_decode_ms"])
+        self.assertLess(r1["agent_prefill_ms"], r0["agent_prefill_ms"])
+        self.assertAlmostEqual(r1["agent_prefill_ms"], r0["agent_prefill_ms"] * 0.25, places=2)
+        self.assertLess(r1["agent_turn_ms"], r0["agent_turn_ms"])
+
+    def test_kv_bytes_unknown_type_fails_closed(self) -> None:
+        with self.assertRaises(rc.RoofModelError):
+            rc.kv_bytes_per_token(self.model, 8192, "no_such_kv")
+
+    def test_tracks_are_reported_side_by_side_not_summed(self) -> None:
+        lossless = {"ctx": 8192, "kv_type": "f16"}
+        gated = {"ctx": 8192, "kv_type": "sph3_kv", "w_scale": 0.85}
+        tracks = rc.evaluate_tracks(self.anchor, self.model, lossless, gated)
+        self.assertEqual(tracks["lossless"]["track"], "lossless")
+        self.assertEqual(tracks["kld_gated"]["track"], "kld_gated")
+        # The gated track is an independent measurement, not an addition to the lossless roof.
+        self.assertNotAlmostEqual(
+            tracks["kld_gated"]["coupled_roof_tps"],
+            tracks["lossless"]["coupled_roof_tps"] + tracks["kld_gated"]["coupled_roof_tps"],
+        )
+        self.assertAlmostEqual(
+            tracks["kld_gated_speedup_vs_lossless"],
+            tracks["kld_gated"]["coupled_roof_tps"] / tracks["lossless"]["coupled_roof_tps"],
+            places=3,
+        )
+
+    def test_report_and_evaluation_are_deterministic(self) -> None:
+        a = rc.evaluate_roof(self.anchor, self.model, _spec_cfg())
+        b = rc.evaluate_roof(self.anchor, self.model, _spec_cfg())
+        self.assertEqual(json.dumps(a, sort_keys=True), json.dumps(b, sort_keys=True))
+        r1 = rc.run_roof_report("m1pro_hk_0x6f", "muse_glimmer_1p5_30b_iq3_s")
+        r2 = rc.run_roof_report("m1pro_hk_0x6f", "muse_glimmer_1p5_30b_iq3_s")
+        self.assertEqual(r1, r2)
+        self.assertIn("lossless spec roof", r1)
+
+    def test_tradeoff_print_is_deterministic_and_ascii(self) -> None:
+        txt = rc.format_kv_quant_tradeoff(self.anchor, self.model, ctxs=(4096,), kv_types=("f16", "q4_0"))
+        self.assertEqual(txt, rc.format_kv_quant_tradeoff(self.anchor, self.model, ctxs=(4096,), kv_types=("f16", "q4_0")))
+        self.assertTrue(all(ord(ch) < 128 for ch in txt))
+        self.assertIn("speedup_vs_f16", txt)
+
+
+class TestAnchorLoadingFailsClosed(unittest.TestCase):
+    """Model spec and device anchor loading must fail clearly when metadata is missing."""
+
+    def test_missing_anchor_file_raises(self) -> None:
+        with self.assertRaises(rc.RoofModelError):
+            rc.load_device_anchors("/nonexistent/anchors.json")
+
+    def test_anchor_missing_required_field_raises(self) -> None:
+        with self.assertRaises(rc.RoofModelError) as cm:
+            rc.parse_device_anchor({"id": "x", "label": "X", "bw_source": "s"})
+        self.assertIn("bw_gbs", str(cm.exception))
+
+    def test_anchor_compute_requires_source(self) -> None:
+        with self.assertRaises(rc.RoofModelError):
+            rc.parse_device_anchor(
+                {"id": "x", "label": "X", "bw_gbs": 10.0, "bw_source": "s", "compute_tflops": 1.0}
+            )
+
+    def test_required_device_id_missing_raises(self) -> None:
+        with self.assertRaises(rc.RoofModelError) as cm:
+            rc.load_device_anchors(required_ids=("no_such_device",))
+        self.assertIn("no_such_device", str(cm.exception))
+
+    def test_model_spec_missing_field_raises(self) -> None:
+        with self.assertRaises(rc.RoofModelError) as cm:
+            rc.parse_model_spec({"id": "m", "name": "M", "arch": "dense"})
+        self.assertIn("n_layers", str(cm.exception))
+
+    def test_model_catalog_required_id_missing_raises(self) -> None:
+        with self.assertRaises(rc.RoofModelError):
+            rc.load_model_catalog(required_ids=("no_such_model",))
+
+    def test_model_spec_from_gguf_missing_metadata_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # A GGUF with an architecture but no block_count/embedding_length.
+            bare = root / "bare.gguf"
+            _write_synthetic_gguf(
+                bare,
+                meta=[("general.architecture", 8, "llama")],
+                tensors=[("token_embd.weight", (4096, 4096), 12)],
+            )
+            with self.assertRaises(rc.RoofModelError):
+                rc.load_model_spec_from_gguf(bare, active_params_b=4.0)
+
+            # A complete-enough GGUF yields a spec; passing active_params_b=None is refused.
+            full = root / "full.gguf"
+            _write_synthetic_gguf(
+                full,
+                meta=[
+                    ("general.architecture", 8, "llama"),
+                    ("llama.block_count", 4, 32),
+                    ("llama.embedding_length", 4, 4096),
+                    ("llama.attention.head_count", 4, 32),
+                    ("llama.attention.head_count_kv", 4, 8),
+                    ("llama.attention.key_length", 4, 128),
+                ],
+                tensors=[("token_embd.weight", (4096, 131072), 12)],
+            )
+            spec = rc.load_model_spec_from_gguf(full, active_params_b=4.0)
+            self.assertEqual(spec.n_layers, 32)
+            self.assertEqual(spec.n_kv_heads, 8)
+            self.assertEqual(spec.vocab, 131072)
+            with self.assertRaises(rc.RoofModelError):
+                rc.load_model_spec_from_gguf(full, active_params_b=None)
+
+
+class TestQualityGates(unittest.TestCase):
+    """TP-01 pre-registered KLD/PPL/NIAH gates that fail closed."""
+
+    def test_pass_and_per_metric_failures(self) -> None:
+        ok = rc.evaluate_quality_gate("default", kld=0.01, ppl_delta_pct=0.2, niah=0.97)
+        self.assertEqual(ok["verdict"], "PASS")
+        self.assertEqual(ok["failures"], [])
+        for metric, kwargs in (
+            ("kld", {"kld": 0.9, "ppl_delta_pct": 0.2, "niah": 0.97}),
+            ("ppl", {"kld": 0.01, "ppl_delta_pct": 9.0, "niah": 0.97}),
+            ("niah", {"kld": 0.01, "ppl_delta_pct": 0.2, "niah": 0.1}),
+        ):
+            with self.subTest(metric=metric):
+                res = rc.evaluate_quality_gate("default", **kwargs)
+                self.assertEqual(res["verdict"], "FAIL")
+                self.assertIn(metric, res["failures"])
+
+    def test_missing_metric_fails_closed(self) -> None:
+        res = rc.evaluate_quality_gate("default", kld=0.01, ppl_delta_pct=None, niah=0.97)
+        self.assertEqual(res["verdict"], "FAIL_MISSING_METRIC")
+        self.assertIn("ppl_delta_pct", res["missing"])
+
+    def test_nan_fails_closed(self) -> None:
+        res = rc.evaluate_quality_gate("default", kld=float("nan"), ppl_delta_pct=0.1, niah=0.95)
+        self.assertEqual(res["verdict"], "FAIL")
+        self.assertIn("kld", res["failures"])
+
+    def test_unknown_track_is_refused(self) -> None:
+        with self.assertRaises(rc.RoofModelError):
+            rc.evaluate_quality_gate("no_such_track", kld=0.0, ppl_delta_pct=0.0, niah=1.0)
+
+    def test_registry_is_pre_registered_and_ordered(self) -> None:
+        for name, th in rc.QUALITY_GATE_REGISTRY.items():
+            with self.subTest(track=name):
+                self.assertGreater(th.kld_max, 0.0)
+                self.assertGreater(th.ppl_delta_pct_max, 0.0)
+                self.assertTrue(0.0 < th.niah_min <= 1.0)
+        self.assertTrue(rc.QUALITY_GATE_REGISTRY_VERSION)
+
+
+class TestAbbaLedger(unittest.TestCase):
+    """TP-02 persistent ABBA receipt schema validation, verdicts, and stacking."""
+
+    def _receipt(self, **over) -> dict:
+        base = dict(
+            receipt_id="r1",
+            baseline_commit="620cb52|clean",
+            device="m1pro_hk_0x6f",
+            driver="Honeykrisp 27.0",
+            model="muse_glimmer_1p5_30b_iq3_s",
+            quant="IQ3_S",
+            context=8192,
+            kv_policy="f16",
+            draft_config={"n_draft": 4, "acceptance": 0.65},
+            delta_tps=3.4,
+            delta_kld=0.002,
+            delta_ram_gib=0.0,
+            delta_spills=0,
+            stacking_interaction="independent",
+            config={"lever": "dflash2"},
+            receipt_path="receipts/roof_model_receipt.md",
+        )
+        base.update(over)
+        return rc.build_abba_receipt(**base)
+
+    def test_valid_receipt_roundtrip_and_missing_fields(self) -> None:
+        receipt = self._receipt()
+        self.assertEqual(rc.validate_abba_receipt(receipt), [])
+        for field in rc.ABBA_RECEIPT_FIELDS:
+            broken = dict(receipt)
+            broken.pop(field)
+            with self.subTest(field=field):
+                self.assertTrue(rc.validate_abba_receipt(broken))
+        # An invalid enum for the stacking field is refused by the builder.
+        with self.assertRaises(rc.RoofModelError):
+            self._receipt(stacking_interaction="guessed")
+
+    def test_verdicts(self) -> None:
+        win = self._receipt(delta_tps=5.0)
+        self.assertEqual(rc.abba_receipt_verdict(win), "PASS_WIN")
+        hold = self._receipt(delta_tps=0.0)
+        self.assertEqual(rc.abba_receipt_verdict(hold), "HOLD_NO_DOMINANCE")
+        regress = self._receipt(delta_tps=-9.0)
+        self.assertEqual(rc.abba_receipt_verdict(regress), "FAIL_REGRESSION")
+        blocked = self._receipt(delta_tps=5.0, quality_gate={"verdict": "FAIL", "failures": ["kld"]})
+        self.assertEqual(rc.abba_receipt_verdict(blocked), "BLOCKED_QUALITY")
+
+    def test_ledger_persistence_and_duplicate_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td) / "abba_ledger.jsonl"
+            self.assertEqual(rc.load_abba_ledger(ledger), [])
+            rc.append_abba_receipt(ledger, self._receipt())
+            rows = rc.load_abba_ledger(ledger)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["id"], "r1")
+            # Same id refused without replace=True, then overwritten with replace=True.
+            with self.assertRaises(rc.RoofModelError):
+                rc.append_abba_receipt(ledger, self._receipt(delta_tps=1.0))
+            rc.append_abba_receipt(ledger, self._receipt(delta_tps=1.0), replace=True)
+            rows2 = rc.load_abba_ledger(ledger)
+            self.assertEqual(len(rows2), 1)
+            self.assertEqual(rows2[0]["delta_tps"], 1.0)
+
+    def test_invalid_receipt_is_not_persisted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td) / "abba_ledger.jsonl"
+            bad = self._receipt()
+            bad.pop("receipt_path")
+            with self.assertRaises(rc.RoofModelError):
+                rc.append_abba_receipt(ledger, bad)
+            self.assertFalse(ledger.exists())
+
+    def test_stacking_multiplier_skips_subsumed_and_refuses_unknown(self) -> None:
+        entries = [
+            {"id": "a", "tps_multiplier": 1.5, "stacking_interaction": "independent"},
+            {"id": "b", "tps_multiplier": 2.0, "stacking_interaction": "independent"},
+            {"id": "c", "tps_multiplier": 9.9, "stacking_interaction": "subsumed"},
+        ]
+        res = rc.stack_multiplier(entries)
+        self.assertAlmostEqual(res["stacked_multiplier"], 3.0, places=6)
+        self.assertEqual(res["counted"], ["a", "b"])
+        self.assertEqual(res["subsumed"], ["c"])
+        with self.assertRaises(rc.RoofModelError):
+            rc.stack_multiplier([{"id": "d", "tps_multiplier": 1.1, "stacking_interaction": "interacting"}])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,8 @@ without loading weights into RAM.
 
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass
+import json
 import math
 import os
 from pathlib import Path
@@ -629,3 +631,979 @@ def evaluate_abba_dominance(
     else:
         verdict = "HOLD_NO_DOMINANCE"
     return {"verdict": verdict, "metrics": metrics_out}
+
+
+# =====================================================================================
+# TP-04 coupled W/K/A roof model, TP-01 fail-closed quality gates, and TP-02
+# persistent ABBA receipt ledger.
+#
+# This block is additive: every existing CLI/API symbol above keeps its behavior.
+# Anchor data is loaded from repo sources (design_space/roof_*.json) and fails closed
+# when a required field or device/model id is missing. Roof values are speed-of-light
+# bounds derived from measured device anchors plus catalog specs, never silicon
+# measurements; the strict lossless track and the KLD-gated track are always reported
+# side by side and never summed.
+# =====================================================================================
+
+_ROOF_DIR = Path(__file__).resolve().parent
+
+GB = 1_000_000_000.0
+GIB = 1024.0 ** 3
+
+DEFAULT_DEVICE_ANCHORS_PATH = _ROOF_DIR / "design_space" / "roof_device_anchors.json"
+DEFAULT_MODEL_CATALOG_PATH = _ROOF_DIR / "design_space" / "roof_model_catalog.json"
+
+
+class RoofModelError(ValueError):
+    """Fail-closed error for an invalid anchor, model spec, receipt, or quality gate."""
+
+
+def _read_json_source(path: Path, label: str | None = None) -> Any:
+    """Read a repo JSON anchor/catalog file, failing closed with a clear message."""
+    name = label or str(path)
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise RoofModelError(f"{name}: anchor source not found at {path}") from exc
+    except OSError as exc:
+        raise RoofModelError(f"{name}: cannot read anchor source {path}: {exc}") from exc
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RoofModelError(f"{name}: invalid JSON in {path}: {exc}") from exc
+
+
+# --- Device anchors ------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class DeviceAnchor:
+    id: str
+    label: str
+    bw_gbs: float
+    bw_is_empirical: bool
+    compute_tflops: float | None
+    compute_is_measured: bool
+    ram_gib: float
+    bw_source: str
+    compute_source: str
+
+
+def parse_device_anchor(raw: Any, *, where: str = "device") -> DeviceAnchor:
+    """Validate one device anchor dict, raising RoofModelError listing missing fields."""
+    if not isinstance(raw, dict):
+        raise RoofModelError(f"{where}: anchor must be a JSON object, got {type(raw).__name__}")
+    missing = [k for k in ("id", "label", "bw_gbs", "bw_source") if not str(raw.get(k, "")).strip()]
+    if missing:
+        raise RoofModelError(f"{where}: missing required device anchor field(s): {', '.join(missing)}")
+    try:
+        bw = float(raw["bw_gbs"])
+    except (TypeError, ValueError) as exc:
+        raise RoofModelError(f"{where}: bw_gbs must be numeric (got {raw['bw_gbs']!r})") from exc
+    if not (bw > 0.0):
+        raise RoofModelError(f"{where}: bw_gbs must be > 0 (got {bw!r})")
+    comp_raw = raw.get("compute_tflops")
+    comp: float | None
+    if comp_raw is None:
+        comp = None
+    else:
+        try:
+            comp = float(comp_raw)
+        except (TypeError, ValueError) as exc:
+            raise RoofModelError(f"{where}: compute_tflops must be numeric or null (got {comp_raw!r})") from exc
+        if not (comp > 0.0):
+            raise RoofModelError(f"{where}: compute_tflops must be > 0 or null (got {comp!r})")
+        if not str(raw.get("compute_source", "")).strip():
+            raise RoofModelError(f"{where}: compute_source is required when compute_tflops is set")
+    return DeviceAnchor(
+        id=str(raw["id"]).strip(),
+        label=str(raw["label"]).strip(),
+        bw_gbs=bw,
+        bw_is_empirical=bool(raw.get("bw_is_empirical", False)),
+        compute_tflops=comp,
+        compute_is_measured=bool(raw.get("compute_is_measured", False)),
+        ram_gib=float(raw.get("ram_gib") or 0.0),
+        bw_source=str(raw["bw_source"]).strip(),
+        compute_source=str(raw.get("compute_source") or "").strip(),
+    )
+
+
+def load_device_anchors(
+    path: Path | str | None = None,
+    *,
+    required_ids: tuple[str, ...] = (),
+) -> dict[str, DeviceAnchor]:
+    """Load device bandwidth/compute anchors from the repo source, failing closed.
+
+    ``required_ids`` names device ids the caller depends on; a missing id raises.
+    """
+    p = Path(path) if path is not None else DEFAULT_DEVICE_ANCHORS_PATH
+    data = _read_json_source(p)
+    entries = data.get("devices") if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        raise RoofModelError(f"{p.name}: expected a 'devices' list or a JSON array of anchors")
+    anchors: dict[str, DeviceAnchor] = {}
+    for i, raw in enumerate(entries):
+        anchor = parse_device_anchor(raw, where=f"{p.name}.devices[{i}]")
+        if anchor.id in anchors:
+            raise RoofModelError(f"{p.name}: duplicate device id {anchor.id!r}")
+        anchors[anchor.id] = anchor
+    for rid in required_ids:
+        if rid not in anchors:
+            raise RoofModelError(
+                f"{p.name}: required device anchor {rid!r} not found (have: {', '.join(sorted(anchors))})"
+            )
+    return anchors
+
+
+# --- Model specs ---------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ModelSpec:
+    id: str
+    name: str
+    arch: str
+    total_params_b: float
+    active_params_b: float
+    quant_gib: float
+    n_layers: int
+    full_attn_frac: float
+    n_kv_heads: int
+    head_dim: int
+    swa_window: int | None
+    n_embd: int
+    vocab: int
+    act_mb_per_token: float
+    lm_head_gib_estimate: float
+    measured_tg_tps: float | None = None
+    measured_source: str = ""
+
+
+_MODEL_REQUIRED_FIELDS = (
+    "id", "name", "arch", "total_params_b", "active_params_b", "quant_gib",
+    "n_layers", "full_attn_frac", "n_kv_heads", "head_dim", "n_embd", "vocab",
+)
+
+
+def parse_model_spec(raw: Any, *, where: str = "model") -> ModelSpec:
+    """Validate one model spec dict, raising RoofModelError listing missing fields."""
+    if not isinstance(raw, dict):
+        raise RoofModelError(f"{where}: model spec must be a JSON object, got {type(raw).__name__}")
+    missing = [k for k in _MODEL_REQUIRED_FIELDS if k not in raw]
+    if missing:
+        raise RoofModelError(f"{where}: missing required model field(s): {', '.join(missing)}")
+
+    def _num(key: str) -> float:
+        try:
+            return float(raw[key])
+        except (TypeError, ValueError) as exc:
+            raise RoofModelError(f"{where}: field {key!r} must be numeric (got {raw[key]!r})") from exc
+
+    def _pos_int(key: str) -> int:
+        value = int(raw[key])
+        if value <= 0:
+            raise RoofModelError(f"{where}: field {key!r} must be a positive integer (got {value})")
+        return value
+
+    n_layers = _pos_int("n_layers")
+    n_kv_heads = _pos_int("n_kv_heads")
+    head_dim = _pos_int("head_dim")
+    n_embd = _pos_int("n_embd")
+    vocab = _pos_int("vocab")
+    frac = _num("full_attn_frac")
+    if not (0.0 < frac <= 1.0):
+        raise RoofModelError(f"{where}: full_attn_frac must be in (0, 1] (got {frac!r})")
+    active = _num("active_params_b")
+    if not (active > 0.0):
+        raise RoofModelError(f"{where}: active_params_b must be > 0 (got {active!r})")
+    swa_raw = raw.get("swa_window")
+    swa = int(swa_raw) if swa_raw else None
+    return ModelSpec(
+        id=str(raw["id"]).strip(),
+        name=str(raw["name"]).strip(),
+        arch=str(raw["arch"]).strip(),
+        total_params_b=_num("total_params_b"),
+        active_params_b=active,
+        quant_gib=_num("quant_gib"),
+        n_layers=n_layers,
+        full_attn_frac=frac,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        swa_window=swa,
+        n_embd=n_embd,
+        vocab=vocab,
+        act_mb_per_token=float(raw.get("act_mb_per_token") or 0.0),
+        lm_head_gib_estimate=float(raw.get("lm_head_gib_estimate") or 0.0),
+        measured_tg_tps=(float(raw["measured_tg_tps"]) if raw.get("measured_tg_tps") is not None else None),
+        measured_source=str(raw.get("measured_source") or "").strip(),
+    )
+
+
+def load_model_catalog(
+    path: Path | str | None = None,
+    *,
+    required_ids: tuple[str, ...] = (),
+) -> dict[str, ModelSpec]:
+    """Load the model geometry catalog from the repo source, failing closed."""
+    p = Path(path) if path is not None else DEFAULT_MODEL_CATALOG_PATH
+    data = _read_json_source(p)
+    entries = data.get("models") if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        raise RoofModelError(f"{p.name}: expected a 'models' list or a JSON array of model specs")
+    models: dict[str, ModelSpec] = {}
+    for i, raw in enumerate(entries):
+        spec = parse_model_spec(raw, where=f"{p.name}.models[{i}]")
+        if spec.id in models:
+            raise RoofModelError(f"{p.name}: duplicate model id {spec.id!r}")
+        models[spec.id] = spec
+    for rid in required_ids:
+        if rid not in models:
+            raise RoofModelError(
+                f"{p.name}: required model {rid!r} not found (have: {', '.join(sorted(models))})"
+            )
+    return models
+
+
+def load_model_spec_from_gguf(
+    path: Path | str,
+    *,
+    active_params_b: float | None,
+    total_params_b: float | None = None,
+    quant_gib: float | None = None,
+    act_mb_per_token: float = 0.0,
+    lm_head_gib_estimate: float = 0.0,
+) -> ModelSpec:
+    """Derive a ModelSpec from GGUF geometry, failing closed on missing metadata.
+
+    Per-token ``active_params_b`` cannot be read from the header alone (MoE routing),
+    so the caller must supply it; passing ``None`` is refused.
+    """
+    p = Path(path)
+    if active_params_b is None or float(active_params_b) <= 0.0:
+        raise RoofModelError(f"{p.name}: active_params_b (per-token parameters) is required and must be > 0")
+    meta, tensors = read_gguf_header_and_tensors(p)
+    arch = str(meta.get("general.architecture") or "").strip()
+    if not arch:
+        raise RoofModelError(f"{p.name}: GGUF has no general.architecture metadata")
+
+    def _meta_int(suffix: str) -> int:
+        key = f"{arch}.{suffix}"
+        val = meta.get(key)
+        if val is None:
+            raise RoofModelError(f"{p.name}: GGUF missing required metadata {key!r}")
+        return int(val)
+
+    n_layers = _meta_int("block_count")
+    n_embd = _meta_int("embedding_length")
+    n_head = _meta_int("attention.head_count")
+    if "attention.head_count_kv" in meta:
+        n_kv_heads = int(meta[f"{arch}.attention.head_count_kv"])
+    else:
+        n_kv_heads = max(1, n_head // 4)
+    head_dim = int(meta.get(f"{arch}.attention.key_length") or (n_embd // max(1, n_head)))
+    swa_window = int(meta.get(f"{arch}.attention.sliding_window") or 0) or None
+    full_interval = int(meta.get(f"{arch}.full_attention_interval") or 0)
+    if swa_window and full_interval > 1:
+        full_attn_frac = max(1, n_layers // full_interval) / float(n_layers)
+    elif arch in ("qwen35", "qwen35moe", "qwen4", "qwen4exp", "qwen4moe"):
+        full_attn_frac = 0.25
+    else:
+        full_attn_frac = 1.0
+
+    vocab = 0
+    for t in tensors:
+        if str(t["name"]) in _LM_HEAD_NAMES or str(t["name"]) == "token_embd.weight":
+            dims = t.get("dims") or ()
+            if len(dims) >= 2:
+                vocab = max(vocab, int(dims[1]))
+    if vocab <= 0:
+        raise RoofModelError(f"{p.name}: GGUF has no vocabulary dimension on lm_head/token_embd")
+
+    file_bytes = p.stat().st_size if p.is_file() else 0
+    if quant_gib is not None:
+        qgib = float(quant_gib)
+    elif file_bytes > 0:
+        qgib = file_bytes / GIB
+    else:
+        raise RoofModelError(f"{p.name}: quant_gib unavailable (empty file and none supplied)")
+
+    return ModelSpec(
+        id=p.stem,
+        name=p.name,
+        arch=arch,
+        total_params_b=float(total_params_b) if total_params_b else float(active_params_b),
+        active_params_b=float(active_params_b),
+        quant_gib=qgib,
+        n_layers=n_layers,
+        full_attn_frac=full_attn_frac,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        swa_window=swa_window,
+        n_embd=n_embd,
+        vocab=vocab,
+        act_mb_per_token=float(act_mb_per_token),
+        lm_head_gib_estimate=float(lm_head_gib_estimate),
+    )
+
+
+# --- Coupled W/K/A roof equations ----------------------------------------------------
+
+def model_bits_per_weight(model: ModelSpec) -> float:
+    """Effective bits per weight implied by the on-disk quant size."""
+    if model.total_params_b <= 0:
+        return 0.0
+    return (model.quant_gib * GIB * 8.0) / (model.total_params_b * 1e9)
+
+
+def active_weight_gb(model: ModelSpec) -> float:
+    """Active weight bytes read per token, in GB."""
+    return (model.active_params_b * 1e9 * model_bits_per_weight(model) / 8.0) / GB
+
+
+def lm_head_gb(model: ModelSpec) -> float:
+    return model.lm_head_gib_estimate * GIB / GB
+
+
+def kv_bytes_per_token(model: ModelSpec, ctx: int, kv_type: str) -> float:
+    """KV cache bytes read per decode step at ``ctx`` (full layers read ctx, SWA a window)."""
+    if kv_type not in KV_BYTES_PER_ELEM:
+        raise RoofModelError(f"unknown kv_type {kv_type!r} (known: {', '.join(sorted(KV_BYTES_PER_ELEM))})")
+    ctx_i = max(0, int(ctx))
+    bpe = KV_BYTES_PER_ELEM[kv_type]
+    per_layer_per_token = model.n_kv_heads * model.head_dim * 2.0 * bpe
+    full_layers = int(round(model.n_layers * model.full_attn_frac))
+    rest = model.n_layers - full_layers
+    if model.swa_window is not None:
+        swa_layers = rest
+        gdn_layers = 0
+    else:
+        swa_layers = 0
+        gdn_layers = rest
+    tokens_swa = min(ctx_i, model.swa_window) if model.swa_window else 0
+    total = full_layers * per_layer_per_token * ctx_i
+    total += swa_layers * per_layer_per_token * tokens_swa
+    total += gdn_layers * 64_000.0
+    return total
+
+
+def roof_bottleneck_shares(components: dict[str, float]) -> dict[str, float]:
+    """Normalized shares of the serial component times (sum to 1 or all zeros)."""
+    total = sum(max(0.0, v) for v in components.values())
+    if total <= 0.0:
+        return {k: 0.0 for k in components}
+    return {k: round(max(0.0, v) / total, 4) for k, v in components.items()}
+
+
+def _prefill_cost_ms(anchor: DeviceAnchor, model: ModelSpec, cfg: dict, decode_tps: float) -> dict[str, float]:
+    """Prefill-only prefix-cache accounting: cache hits shrink prompt prefill, not decode."""
+    c = anchor.compute_tflops * 1e12 * float(cfg.get("compute_scale", 1.0)) if anchor.compute_tflops else None
+    if c:
+        pp_tps = c / (2.0 * model.active_params_b * 1e9)
+    else:
+        pp_tps = (anchor.bw_gbs * 1e9) / ((active_weight_gb(model) * GIB) * 3.0)
+    prompt_tokens = int(cfg.get("prompt_tokens", 8192))
+    gen_tokens = int(cfg.get("gen_tokens", 256))
+    prefix_hit = min(1.0, max(0.0, float(cfg.get("prefix_hit", 0.0))))
+    prefill_tokens = prompt_tokens * (1.0 - prefix_hit)
+    prefill_ms = (prefill_tokens / pp_tps) * 1000.0
+    decode_ms = (gen_tokens / decode_tps) * 1000.0 if decode_tps > 0 else 0.0
+    return {
+        "prefill_tps_roof": round(pp_tps, 3),
+        "prompt_tokens": prompt_tokens,
+        "gen_tokens": gen_tokens,
+        "prefix_hit": round(prefix_hit, 4),
+        "agent_prefill_ms": round(prefill_ms, 2),
+        "agent_decode_ms": round(decode_ms, 2),
+        "agent_turn_ms": round(prefill_ms + decode_ms, 2),
+    }
+
+
+def evaluate_roof(
+    anchor: DeviceAnchor,
+    model: ModelSpec,
+    cfg: dict,
+    *,
+    track: str = "lossless",
+) -> dict[str, Any]:
+    """Coupled W/K/A roof for one (device, model, config) at decode or speculative step.
+
+    Returns both the overlap roof (max of memory, compute) and the serial floor.
+    ``track`` labels the quality track ("lossless" or "kld_gated"); it is never summed.
+    """
+    if track not in ("lossless", "kld_gated"):
+        raise RoofModelError(f"unknown track {track!r} (use 'lossless' or 'kld_gated')")
+    ctx = int(cfg.get("ctx", 8192))
+    kv_type = str(cfg.get("kv_type", "f16"))
+    w_scale = float(cfg.get("w_scale", 1.0))
+    overhead_ms = float(cfg.get("overhead_ms", 0.0))
+    bw = anchor.bw_gbs * 1e9
+    compute_scale = float(cfg.get("compute_scale", 1.0))
+    c = anchor.compute_tflops * 1e12 * compute_scale if anchor.compute_tflops else None
+
+    w_gb = active_weight_gb(model) * w_scale
+    kv_gb = kv_bytes_per_token(model, ctx, kv_type) / GB
+    a_gb = model.act_mb_per_token / 1000.0
+    flops = 2.0 * model.active_params_b * 1e9
+    spec = cfg.get("spec")
+
+    result: dict[str, Any] = {"track": track, "device": anchor.id, "model": model.id, "cfg": dict(cfg)}
+
+    if not spec:
+        t_w = (w_gb * GB) / bw
+        t_k = (kv_gb * GB) / bw
+        t_a = (a_gb * GB) / bw
+        t_c = (flops / c) if c else 0.0
+        t_o = overhead_ms / 1000.0
+        t_total_serial = t_w + t_k + t_a + t_c + t_o
+        t_mem = t_w + t_k + t_a
+        t_overlap = max(t_mem, t_c) + t_o
+        result.update({
+            "mode": "decode",
+            "ctx": ctx,
+            "kv_type": kv_type,
+            "verify_tokens": 1,
+            "w_gb": round(w_gb, 4),
+            "kv_gb": round(kv_gb, 4),
+            "a_gb": round(a_gb, 4),
+            "bw_roof_tps": round(1.0 / t_mem, 3) if t_mem > 0 else None,
+            "coupled_roof_tps": round(1.0 / t_overlap, 3),
+            "serial_floor_tps": round(1.0 / t_total_serial, 3),
+            "step_ms": round(t_overlap * 1000.0, 3),
+            "serial_step_ms": round(t_total_serial * 1000.0, 3),
+            "compute_bound": bool(t_c > t_mem and t_c > t_o),
+            "memory_bound": bool(t_mem > t_c and t_mem > t_o),
+            "component_ms": {
+                "W": round(t_w * 1000.0, 4), "K": round(t_k * 1000.0, 4),
+                "A": round(t_a * 1000.0, 4), "compute": round(t_c * 1000.0, 4),
+                "overhead": round(t_o * 1000.0, 4),
+            },
+            "bottleneck_shares": roof_bottleneck_shares({
+                "W": t_w, "K": t_k, "A": t_a, "compute": t_c, "overhead": t_o,
+            }),
+        })
+    else:
+        nd = int(spec.get("n_draft", 4))
+        acc_rate = float(spec.get("acceptance", 0.65))
+        verify_tokens = 1 + nd
+        accept_len = min(float(verify_tokens), 1.0 + acc_rate * nd)
+        draft_body_gb = float(spec.get("draft_body_gib", 1.6)) * GIB / GB
+        draft_head_full_gb = float(spec.get("draft_head_gib", model.lm_head_gib_estimate)) * GIB / GB
+        draft_vocab = spec.get("draft_vocab")
+        if draft_vocab and model.vocab and 0 < int(draft_vocab) < model.vocab:
+            eff_draft_head_gb = draft_head_full_gb * (float(draft_vocab) / float(model.vocab))
+        else:
+            eff_draft_head_gb = draft_head_full_gb
+        draft_kv_gb = float(spec.get("draft_kv_mb", 4.0)) / 1000.0
+        draft_act_gb = 0.002
+        draft_params_b = float(spec.get("draft_params_b", 0.5))
+        draft_sync_ms = float(spec.get("draft_sync_ms", 0.5))
+
+        t_vw = (w_gb * GB) / bw
+        kv_verify_gb = kv_gb * verify_tokens
+        t_vk = (kv_verify_gb * GB) / bw
+        t_va = (a_gb * verify_tokens * GB) / bw
+        t_vc = (flops * verify_tokens / c) if c else 0.0
+        t_vo = overhead_ms / 1000.0
+        t_v_mem = t_vw + t_vk + t_va
+        t_verify = max(t_v_mem, t_vc) + t_vo
+        t_verify_serial = t_v_mem + t_vc + t_vo
+
+        draft_bytes_gb = draft_body_gb + eff_draft_head_gb + draft_kv_gb + draft_act_gb
+        t_dm = (draft_bytes_gb * GB) / bw
+        t_dc = (2.0 * draft_params_b * 1e9 * nd / c) if c else 0.0
+        t_dsync = draft_sync_ms / 1000.0
+        t_draft = max(t_dm, t_dc) + t_dsync
+        t_draft_serial = t_dm + t_dc + t_dsync
+        t_total = t_verify + t_draft
+        t_total_serial = t_verify_serial + t_draft_serial
+        emitted_tps = accept_len / t_total
+        draft_bytes_per_emitted_gb = draft_bytes_gb / accept_len
+        target_bytes_per_emitted_gb = (w_gb + kv_verify_gb + a_gb * verify_tokens) / accept_len
+        result.update({
+            "mode": "speculate",
+            "ctx": ctx,
+            "kv_type": kv_type,
+            "n_draft": nd,
+            "verify_tokens": verify_tokens,
+            "accept_len": round(accept_len, 3),
+            "draft_vocab": draft_vocab,
+            "w_gb": round(w_gb, 4),
+            "kv_gb_per_step": round(kv_gb, 4),
+            "draft_body_gb": round(draft_body_gb, 4),
+            "eff_draft_head_gb": round(eff_draft_head_gb, 4),
+            "draft_bytes_per_emitted_gb": round(draft_bytes_per_emitted_gb, 4),
+            "target_bytes_per_emitted_gb": round(target_bytes_per_emitted_gb, 4),
+            "verify_ms": round(t_verify * 1000.0, 3),
+            "verify_serial_ms": round(t_verify_serial * 1000.0, 3),
+            "draft_ms": round(t_draft * 1000.0, 3),
+            "coupled_roof_tps": round(emitted_tps, 3),
+            "serial_floor_tps": round(accept_len / t_total_serial, 3),
+            "verify_compute_bound": bool(t_vc > t_v_mem),
+            "bw_equiv_roof_tps": round(
+                bw / ((target_bytes_per_emitted_gb + draft_bytes_per_emitted_gb) * GB), 3
+            ),
+            "component_ms": {
+                "W": round(t_vw * 1000.0, 4), "K": round(t_vk * 1000.0, 4),
+                "A": round(t_va * 1000.0, 4), "compute": round(t_vc * 1000.0, 4),
+                "overhead": round((t_vo + t_dsync) * 1000.0, 4), "draft": round(t_dm * 1000.0, 4),
+            },
+            "bottleneck_shares": roof_bottleneck_shares({
+                "W": t_vw, "K": t_vk, "A": t_va, "compute": t_vc,
+                "overhead": t_vo + t_dsync, "draft": t_dm,
+            }),
+        })
+
+    result.update(_prefill_cost_ms(anchor, model, cfg, float(result["coupled_roof_tps"])))
+    return result
+
+
+def evaluate_tracks(
+    anchor: DeviceAnchor,
+    model: ModelSpec,
+    lossless_cfg: dict,
+    kld_cfg: dict | None = None,
+) -> dict[str, Any]:
+    """Report the strict lossless roof beside the KLD-gated roof, never summed.
+
+    ``kld_cfg`` must be a distinct config (different kv_type / w_scale / spec); the two
+    tracks are independent measurements, so no component is double-counted between them.
+    """
+    out: dict[str, Any] = {"lossless": evaluate_roof(anchor, model, lossless_cfg, track="lossless")}
+    out["kld_gated"] = (
+        evaluate_roof(anchor, model, kld_cfg, track="kld_gated") if kld_cfg is not None else None
+    )
+    if out["kld_gated"] is not None:
+        base = float(out["lossless"]["coupled_roof_tps"])
+        gated = float(out["kld_gated"]["coupled_roof_tps"])
+        out["kld_gated_speedup_vs_lossless"] = round(gated / base, 4) if base > 0 else None
+    return out
+
+
+# --- Pre-registered, fail-closed quality gates (TP-01) -------------------------------
+
+QUALITY_GATE_REGISTRY_VERSION = "2026-12-19"
+
+@dataclass(frozen=True)
+class QualityThresholds:
+    kld_max: float
+    ppl_delta_pct_max: float
+    niah_min: float
+
+
+# Pre-registered acceptance thresholds. A KLD-gated lever may only ship behind these
+# gates: mean KLD must not exceed kld_max, perplexity must not rise by more than
+# ppl_delta_pct_max percent, and NIAH retrieval accuracy must not fall below niah_min.
+QUALITY_GATE_REGISTRY: dict[str, QualityThresholds] = {
+    "default": QualityThresholds(kld_max=0.05, ppl_delta_pct_max=1.0, niah_min=0.90),
+    "qwen3_4b": QualityThresholds(kld_max=0.04, ppl_delta_pct_max=1.0, niah_min=0.92),
+    "minicpm5": QualityThresholds(kld_max=0.05, ppl_delta_pct_max=1.5, niah_min=0.88),
+    "muse_glimmer": QualityThresholds(kld_max=0.03, ppl_delta_pct_max=1.0, niah_min=0.90),
+    "cross_vendor": QualityThresholds(kld_max=0.05, ppl_delta_pct_max=1.5, niah_min=0.90),
+}
+
+
+def evaluate_quality_gate(
+    track: str,
+    *,
+    kld: float | None,
+    ppl_delta_pct: float | None,
+    niah: float | None,
+    registry: dict[str, QualityThresholds] | None = None,
+) -> dict[str, Any]:
+    """Evaluate the pre-registered KLD/PPL/NIAH gate for one track, failing closed.
+
+    An unregistered track is refused. A missing metric yields FAIL_MISSING_METRIC
+    (never a silent pass). NaN fails closed because every comparison is False.
+    """
+    reg = registry if registry is not None else QUALITY_GATE_REGISTRY
+    if track not in reg:
+        raise RoofModelError(f"unknown quality-gate track {track!r} (registered: {', '.join(sorted(reg))})")
+    th = reg[track]
+    thresholds = asdict(th)
+    missing = [n for n, v in (("kld", kld), ("ppl_delta_pct", ppl_delta_pct), ("niah", niah)) if v is None]
+    if missing:
+        return {
+            "track": track,
+            "verdict": "FAIL_MISSING_METRIC",
+            "missing": missing,
+            "thresholds": thresholds,
+            "registry_version": QUALITY_GATE_REGISTRY_VERSION,
+        }
+    failures: list[str] = []
+    if not (float(kld) <= th.kld_max):  # type: ignore[arg-type]  # NaN fails here
+        failures.append("kld")
+    if not (float(ppl_delta_pct) <= th.ppl_delta_pct_max):  # type: ignore[arg-type]
+        failures.append("ppl")
+    if not (float(niah) >= th.niah_min):  # type: ignore[arg-type]
+        failures.append("niah")
+    return {
+        "track": track,
+        "verdict": "PASS" if not failures else "FAIL",
+        "failures": failures,
+        "kld": float(kld),  # type: ignore[arg-type]
+        "ppl_delta_pct": float(ppl_delta_pct),  # type: ignore[arg-type]
+        "niah": float(niah),  # type: ignore[arg-type]
+        "thresholds": thresholds,
+        "registry_version": QUALITY_GATE_REGISTRY_VERSION,
+    }
+
+
+# --- Persistent ABBA receipt ledger (TP-02) ------------------------------------------
+
+ABBA_RECEIPT_SCHEMA_VERSION = 1
+
+# Required receipt fields: identity, provenance, geometry, measured deltas, and how
+# the lever stacks with other levers. See ticket TP-02.
+ABBA_RECEIPT_FIELDS: tuple[str, ...] = (
+    "id",
+    "baseline_commit",
+    "device",
+    "driver",
+    "model",
+    "quant",
+    "context",
+    "kv_policy",
+    "draft_config",
+    "delta_tps",
+    "delta_kld",
+    "delta_ram_gib",
+    "delta_spills",
+    "stacking_interaction",
+    "config",
+    "receipt_path",
+)
+
+ABBA_STACKING_INTERACTIONS: tuple[str, ...] = ("independent", "subsumed", "interacting", "unknown")
+
+
+def validate_abba_receipt(receipt: Any) -> list[str]:
+    """Validate one receipt against the ABBA ledger schema; return error strings."""
+    errors: list[str] = []
+    if not isinstance(receipt, dict):
+        return [f"receipt must be a JSON object, got {type(receipt).__name__}"]
+    for key in ABBA_RECEIPT_FIELDS:
+        if key not in receipt:
+            errors.append(f"missing required field {key!r}")
+    for key in ("id", "baseline_commit", "device", "driver", "model", "quant", "kv_policy", "receipt_path"):
+        if key in receipt and not str(receipt[key]).strip():
+            errors.append(f"field {key!r} must be a non-empty string")
+    if "context" in receipt:
+        try:
+            if int(receipt["context"]) <= 0:
+                errors.append("field 'context' must be a positive integer")
+        except (TypeError, ValueError):
+            errors.append("field 'context' must be an integer")
+    for key in ("delta_tps", "delta_kld", "delta_ram_gib"):
+        if key in receipt and not isinstance(receipt[key], (int, float)):
+            errors.append(f"field {key!r} must be numeric")
+    if "delta_spills" in receipt and not isinstance(receipt["delta_spills"], int):
+        errors.append("field 'delta_spills' must be an integer")
+    if "draft_config" in receipt and not isinstance(receipt["draft_config"], dict):
+        errors.append("field 'draft_config' must be an object")
+    if "config" in receipt and not isinstance(receipt["config"], dict):
+        errors.append("field 'config' must be an object")
+    if "stacking_interaction" in receipt and str(receipt["stacking_interaction"]) not in ABBA_STACKING_INTERACTIONS:
+        errors.append(
+            f"field 'stacking_interaction' must be one of {', '.join(ABBA_STACKING_INTERACTIONS)}"
+        )
+    if "quality_gate" in receipt and receipt["quality_gate"] is not None:
+        if not isinstance(receipt["quality_gate"], dict) or "verdict" not in receipt["quality_gate"]:
+            errors.append("field 'quality_gate' must be null or an object with a 'verdict'")
+    return errors
+
+
+def build_abba_receipt(
+    *,
+    receipt_id: str,
+    baseline_commit: str,
+    device: str,
+    driver: str,
+    model: str,
+    quant: str,
+    context: int,
+    kv_policy: str,
+    draft_config: dict | None = None,
+    delta_tps: float = 0.0,
+    delta_kld: float = 0.0,
+    delta_ram_gib: float = 0.0,
+    delta_spills: int = 0,
+    stacking_interaction: str = "unknown",
+    config: dict | None = None,
+    receipt_path: str = "",
+    quality_gate: dict | None = None,
+) -> dict[str, Any]:
+    """Assemble and validate one ABBA receipt (raises RoofModelError when invalid)."""
+    receipt: dict[str, Any] = {
+        "schema_version": ABBA_RECEIPT_SCHEMA_VERSION,
+        "id": str(receipt_id),
+        "baseline_commit": str(baseline_commit),
+        "device": str(device),
+        "driver": str(driver),
+        "model": str(model),
+        "quant": str(quant),
+        "context": int(context),
+        "kv_policy": str(kv_policy),
+        "draft_config": dict(draft_config or {}),
+        "delta_tps": float(delta_tps),
+        "delta_kld": float(delta_kld),
+        "delta_ram_gib": float(delta_ram_gib),
+        "delta_spills": int(delta_spills),
+        "stacking_interaction": str(stacking_interaction),
+        "config": dict(config or {}),
+        "receipt_path": str(receipt_path),
+        "quality_gate": quality_gate,
+    }
+    errors = validate_abba_receipt(receipt)
+    if errors:
+        raise RoofModelError("invalid ABBA receipt: " + "; ".join(errors))
+    return receipt
+
+
+def abba_receipt_verdict(
+    receipt: dict[str, Any],
+    *,
+    max_regression_pct: float = 3.0,
+    win_epsilon_tps: float = 0.0,
+) -> str:
+    """Verdict for a measured receipt: quality-blocked, regression, win, or hold."""
+    gate = receipt.get("quality_gate")
+    if isinstance(gate, dict) and gate.get("verdict") not in (None, "PASS"):
+        return "BLOCKED_QUALITY"
+    delta = float(receipt.get("delta_tps", 0.0))
+    if delta < -abs(max_regression_pct):
+        return "FAIL_REGRESSION"
+    if delta > abs(win_epsilon_tps):
+        return "PASS_WIN"
+    return "HOLD_NO_DOMINANCE"
+
+
+def load_abba_ledger(path: Path | str) -> list[dict[str, Any]]:
+    """Read a JSONL receipt ledger, failing closed on malformed lines."""
+    p = Path(path)
+    if not p.is_file():
+        return []
+    entries: list[dict[str, Any]] = []
+    for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            entries.append(json.loads(line))
+        except json.JSONDecodeError as exc:
+            raise RoofModelError(f"{p.name}:{lineno}: invalid ledger JSON: {exc}") from exc
+    return entries
+
+
+def append_abba_receipt(
+    path: Path | str,
+    receipt: dict[str, Any],
+    *,
+    replace: bool = False,
+) -> dict[str, Any]:
+    """Validate and persist one receipt to a JSONL ledger, refusing silent duplicates.
+
+    Writes atomically (temp file + rename) so a crash cannot corrupt the ledger.
+    """
+    errors = validate_abba_receipt(receipt)
+    if errors:
+        raise RoofModelError("invalid ABBA receipt: " + "; ".join(errors))
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    existing = load_abba_ledger(p)
+    rid = str(receipt["id"])
+    kept = [e for e in existing if str(e.get("id")) != rid]
+    if not replace and len(kept) != len(existing):
+        raise RoofModelError(f"{p.name}: receipt id {rid!r} already present (pass replace=True to overwrite)")
+    lines = [json.dumps(e, sort_keys=True) for e in kept]
+    lines.append(json.dumps(receipt, sort_keys=True))
+    tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return receipt
+
+
+def stack_multiplier(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compose non-subsumed lever multipliers without double counting.
+
+    Only ``independent`` entries multiply; ``subsumed`` entries are ignored (their lever
+    is already accounted by another) so a combined stack is never inflated; an
+    ``interacting`` or ``unknown`` entry is refused rather than guessed.
+    """
+    product = 1.0
+    counted: list[str] = []
+    ignored: list[str] = []
+    for entry in entries:
+        kind = str(entry.get("stacking_interaction", "unknown"))
+        if kind == "independent":
+            product *= float(entry.get("tps_multiplier", 1.0))
+            counted.append(str(entry.get("id", "")))
+        elif kind == "subsumed":
+            ignored.append(str(entry.get("id", "")))
+        else:
+            raise RoofModelError(
+                f"cannot stack entry {entry.get('id')!r}: stacking_interaction={kind!r} "
+                "(resolve to independent/subsumed before composing)"
+            )
+    return {"stacked_multiplier": round(product, 6), "counted": counted, "subsumed": ignored}
+
+
+# --- Tradeoff summary prints ---------------------------------------------------------
+
+def kv_quant_tradeoff(
+    anchor: DeviceAnchor,
+    model: ModelSpec,
+    *,
+    ctxs: tuple[int, ...] = (4096, 16384),
+    kv_types: tuple[str, ...] = ("f16", "q8_0", "q4_0", "sph3_kv", "sph2_kv"),
+    w_scale: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Per-context roof t/s across KV quantiztions for the KV/quant tradeoff print."""
+    rows: list[dict[str, Any]] = []
+    for ctx in ctxs:
+        baseline = evaluate_roof(anchor, model, {"ctx": ctx, "kv_type": "f16", "w_scale": w_scale})
+        base_tps = float(baseline["coupled_roof_tps"])
+        for kv_type in kv_types:
+            res = evaluate_roof(anchor, model, {"ctx": ctx, "kv_type": kv_type, "w_scale": w_scale})
+            tps = float(res["coupled_roof_tps"])
+            rows.append({
+                "ctx": ctx,
+                "kv_type": kv_type,
+                "kv_gb": res["kv_gb"],
+                "roof_tps": tps,
+                "speedup_vs_f16": round(tps / base_tps, 4) if base_tps > 0 else None,
+            })
+    return rows
+
+
+def format_kv_quant_tradeoff(
+    anchor: DeviceAnchor,
+    model: ModelSpec,
+    *,
+    ctxs: tuple[int, ...] = (4096, 16384),
+    kv_types: tuple[str, ...] = ("f16", "q8_0", "q4_0", "sph3_kv", "sph2_kv"),
+) -> str:
+    """Deterministic text tradeoff table for KV/quant choices on one device/model."""
+    rows = kv_quant_tradeoff(anchor, model, ctxs=ctxs, kv_types=kv_types)
+    lines = [f"KV/quant tradeoff roof: {model.id} on {anchor.id}"]
+    lines.append("ctx  kv_type   kv_gb   roof_tps  speedup_vs_f16")
+    for row in rows:
+        speed = row["speedup_vs_f16"]
+        lines.append(
+            f"{row['ctx']:>5}  {row['kv_type']:<8}  {row['kv_gb']:.4f}  "
+            f"{row['roof_tps']:>8.3f}  {('n/a' if speed is None else f'{speed:.3f}x')}"
+        )
+    return "\n".join(lines)
+
+
+def format_quality_track_tradeoff(
+    anchor: DeviceAnchor,
+    model: ModelSpec,
+    lossless_cfg: dict,
+    kld_cfg: dict | None,
+) -> str:
+    """Deterministic comparison of the lossless and KLD-gated tracks (never summed)."""
+    tracks = evaluate_tracks(anchor, model, lossless_cfg, kld_cfg)
+    lines = [f"Quality track roof: {model.id} on {anchor.id}"]
+    lossless = tracks["lossless"]
+    lines.append(
+        f"lossless    ctx={lossless['ctx']} kv={lossless['kv_type']} "
+        f"roof={lossless['coupled_roof_tps']:.3f} t/s serial={lossless['serial_floor_tps']:.3f} t/s"
+    )
+    gated = tracks.get("kld_gated")
+    if gated is not None:
+        lines.append(
+            f"kld_gated   ctx={gated['ctx']} kv={gated['kv_type']} "
+            f"roof={gated['coupled_roof_tps']:.3f} t/s serial={gated['serial_floor_tps']:.3f} t/s"
+        )
+        lines.append(f"kld_gated_speedup_vs_lossless={tracks.get('kld_gated_speedup_vs_lossless')}")
+    else:
+        lines.append("kld_gated   n/a (no KLD-gated config supplied)")
+    return "\n".join(lines)
+
+
+def lm_head_size_table(
+    *,
+    vocabs: tuple[int, ...] = (131072, 151936, 202048, 262144),
+    hidden_sizes: tuple[int, ...] = (2560, 4096, 6656),
+    quant_bpw: dict[str, float] | None = None,
+) -> list[dict[str, Any]]:
+    """Parametric lm_head size table (GB) for vocab x hidden x quant."""
+    bpw_map = quant_bpw or {"q4_K": 4.5, "q6_K": 6.5625, "q8_0": 8.5, "f16": 16.0}
+    rows: list[dict[str, Any]] = []
+    for vocab in vocabs:
+        for hidden in hidden_sizes:
+            for quant, bpw in bpw_map.items():
+                rows.append({
+                    "vocab": vocab,
+                    "hidden": hidden,
+                    "quant": quant,
+                    "lm_head_gb": round(vocab * hidden * bpw / 8.0 / GB, 4),
+                })
+    return rows
+
+
+def run_roof_report(
+    device_id: str,
+    model_id: str,
+    *,
+    anchors: dict[str, DeviceAnchor] | None = None,
+    models: dict[str, ModelSpec] | None = None,
+) -> str:
+    """Compose a deterministic multi-section roof report from the repo anchor sources."""
+    anchor_map = anchors if anchors is not None else load_device_anchors(required_ids=(device_id,))
+    model_map = models if models is not None else load_model_catalog(required_ids=(model_id,))
+    if device_id not in anchor_map:
+        raise RoofModelError(f"device anchor {device_id!r} not provided")
+    if model_id not in model_map:
+        raise RoofModelError(f"model {model_id!r} not provided")
+    anchor = anchor_map[device_id]
+    model = model_map[model_id]
+
+    lossless_cfg = {"ctx": 8192, "kv_type": "f16", "w_scale": 1.0}
+    spec_cfg = {
+        "ctx": 8192, "kv_type": "f16", "w_scale": 1.0,
+        "spec": {
+            "n_draft": 4, "acceptance": 0.65, "draft_body_gib": 1.60,
+            "draft_head_gib": model.lm_head_gib_estimate, "draft_vocab": 32768,
+            "draft_params_b": 0.8, "draft_sync_ms": 0.5, "draft_kv_mb": 24.0,
+        },
+    }
+    kld_cfg = {
+        "ctx": 8192, "kv_type": "sph3_kv", "w_scale": 0.85,
+        "spec": dict(spec_cfg["spec"]),
+    }
+
+    base = evaluate_roof(anchor, model, lossless_cfg)
+    spec = evaluate_roof(anchor, model, spec_cfg)
+    lines = [
+        f"Roof report: {model.name} on {anchor.label}",
+        f"active weight {base['w_gb']:.3f} GB/token, f16 KV {base['kv_gb']:.4f} GB at ctx {base['ctx']}",
+        f"lossless decode roof {base['coupled_roof_tps']:.3f} t/s "
+        f"(serial floor {base['serial_floor_tps']:.3f} t/s)",
+        f"lossless spec roof   {spec['coupled_roof_tps']:.3f} t/s "
+        f"(serial floor {spec['serial_floor_tps']:.3f} t/s, accept_len {spec['accept_len']})",
+        "",
+        format_quality_track_tradeoff(anchor, model, lossless_cfg, kld_cfg),
+        "",
+        format_kv_quant_tradeoff(anchor, model),
+    ]
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Print the coupled roof report and KV/quant tradeoff for one device/model pair."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    device_id = args[0] if args else "m1pro_hk_0x6f"
+    model_id = args[1] if len(args) > 1 else "muse_glimmer_1p5_30b_iq3_s"
+    try:
+        print(run_roof_report(device_id, model_id))
+    except RoofModelError as exc:
+        print(f"ERROR: {exc}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

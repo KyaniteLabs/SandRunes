@@ -1,0 +1,77 @@
+{
+  "schema": "sandrune.roof.device_anchors.v1",
+  "human_sources": [
+    "docs/sandrune/HARDWARE.md",
+    "BENCHMARKS.md",
+    "tools/sandrune/model_recommender.py"
+  ],
+  "note": "Machine-readable projection of the device bandwidth and compute anchors cited in HARDWARE.md / BENCHMARKS.md. Values are speed-of-light roofs, not per-model measurements. bw_gbs is the memory roof used by the coupled W/K/A model; compute_tflops is the sustained large-GEMM peak (null when no receipt exists and only a memory roof is claimed).",
+  "devices": [
+    {
+      "id": "m1pro_hk_0x6f",
+      "label": "Apple M1 Pro 16 GiB Linux Honeykrisp 0x6f",
+      "bw_gbs": 166.9,
+      "bw_is_empirical": true,
+      "compute_tflops": 2.70,
+      "compute_is_measured": true,
+      "ram_gib": 16.0,
+      "bw_source": "docs/sandrune/HARDWARE.md empirical vk_roof_probe stream read roof 166.9-167.1 GB/s (166.9 used)",
+      "compute_source": "docs/sandrune/HARDWARE.md q4_0 coopmat pp512 2.70 TFLOPS"
+    },
+    {
+      "id": "m4_metal",
+      "label": "Apple M4 24 GiB Metal/MoltenVK",
+      "bw_gbs": 120.0,
+      "bw_is_empirical": false,
+      "compute_tflops": null,
+      "compute_is_measured": false,
+      "ram_gib": 24.0,
+      "bw_source": "docs/sandrune/HARDWARE.md LPDDR5X nominal 120.0 GB/s (no empirical vk_roof_probe receipt)",
+      "compute_source": "not measured; memory roof only"
+    },
+    {
+      "id": "steamdeck_rdna2",
+      "label": "AMD Steam Deck RDNA2 (Van Gogh, RADV)",
+      "bw_gbs": 84.1,
+      "bw_is_empirical": true,
+      "compute_tflops": 2.51,
+      "compute_is_measured": true,
+      "ram_gib": 16.0,
+      "bw_source": "docs/sandrune/HARDWARE.md spec 88.0 GB/s, empirical 83.8-84.1 GB/s (84.1 used)",
+      "compute_source": "docs/sandrune/HARDWARE.md IQ4_NL MMQ 2.51 TFLOPS"
+    },
+    {
+      "id": "rtx2060_maxq",
+      "label": "NVIDIA RTX 2060 Max-Q (Turing)",
+      "bw_gbs": 247.12,
+      "bw_is_empirical": true,
+      "compute_tflops": 11.86,
+      "compute_is_measured": true,
+      "ram_gib": 6.0,
+      "bw_source": "docs/sandrune/HARDWARE.md empirical roof 247.12 GB/s, Q5_K 243.92 GB/s",
+      "compute_source": "docs/sandrune/HARDWARE.md Q4_K n=512 cm1 11.86 TFLOPS"
+    },
+    {
+      "id": "intel_gen9",
+      "label": "Intel UHD Gen9 (CML GT2, ANV)",
+      "bw_gbs": 32.0,
+      "bw_is_empirical": false,
+      "compute_tflops": 0.288,
+      "compute_is_measured": true,
+      "ram_gib": 16.0,
+      "bw_source": "tools/sandrune/model_recommender.py UHD Graphics 32.0 GB/s (nominal)",
+      "compute_source": "BENCHMARKS.md Bonsai-27B Q1_0 281-288 GFLOP/s -> 0.288 TFLOPS"
+    },
+    {
+      "id": "m1_8gb",
+      "label": "Apple M1 8 GiB (KosmicKrisp/MoltenVK)",
+      "bw_gbs": 62.3,
+      "bw_is_empirical": true,
+      "compute_tflops": null,
+      "compute_is_measured": false,
+      "ram_gib": 8.0,
+      "bw_source": "docs/sandrune/HARDWARE.md spec 68.25 GB/s; measured 58.3-62.3 GB/s (62.3 used)",
+      "compute_source": "compute not measured in cited receipts"
+    }
+  ]
+}
