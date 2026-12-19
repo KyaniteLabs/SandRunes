@@ -2383,6 +2383,7 @@ struct llama_model_minicpm5_moe : public llama_model_base {
 
     // Open-Channel v5 recurrent loop runtime state (env-gated via MINICPM5_LOOP_ADAPTER / LFM2_LOOP_ADAPTER)
     std::string                    loop_adapter_path;
+    std::vector<uint8_t>           loop_v2_snapshot;
     int                            loop_passes            = 1;
     float                          loop_cd_omega          = 0.0f;
     int                            loop_n_phys            = 0; // dynamic hparams.n_layer() (28L on MiniCPM5-15B-A2.5B)
@@ -2972,6 +2973,7 @@ struct llama_model_lfm2moe : public llama_model_base {
 
     // Open-Channel v5 recurrent loop runtime state (env-gated via LFM2_LOOP_ADAPTER)
     std::string                  loop_adapter_path;
+    std::vector<uint8_t>         loop_v2_snapshot;
     int                          loop_passes            = 1;
     float                        loop_cd_omega          = 0.0f;
     int                          loop_n_phys            = 0; // dynamic hparams.n_layer() (24L 8B, 40L 24B, etc.)
