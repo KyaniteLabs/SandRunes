@@ -920,15 +920,18 @@ def _run_worker(request, handlers, calls, max_calls, deadline):
                 if "state" in response:
                     try:
                         status = proc.wait(timeout=max(0.05, deadline - time.monotonic()))
-                    except subprocess.TimeoutExpired:
-                        status = 0
+                    except subprocess.TimeoutExpired as exc:
+                        raise TimeoutError("worker failed to exit before deadline") from exc
                     if status:
                         raise RuntimeError(f"worker exited with status {status}")
                 return response
             finally:
                 if proc.poll() is None:
                     try:
-                        os.killpg(proc.pid, signal.SIGKILL)
+                        if os.name == "posix":
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
                     except ProcessLookupError:
                         pass
                     try:
@@ -1228,7 +1231,8 @@ def build_unified_chat_system_prompt(user_system: str | None = None, *,
             if bridge is not None:
                 try:
                     server_list = bridge.list_mcp_servers_public()
-                except Exception:
+                except Exception as exc:
+                    print(f"sandrune code-mode: failed to list MCP servers ({type(exc).__name__})", file=sys.stderr)
                     server_list = []
         if server_list:
             safe_catalog = []
@@ -1325,7 +1329,8 @@ def run_unified_chat_turn(prompt: str, *, history: list[dict] | None = None,
                 try:
                     raw_servers = host_handlers["mcp.servers"]()
                     mcp_servers = raw_servers if isinstance(raw_servers, list) else []
-                except Exception:
+                except Exception as exc:
+                    print(f"sandrune code-mode: mcp.servers handler failed ({type(exc).__name__})", file=sys.stderr)
                     mcp_servers = []
             elif mcp_config_path is not None:
                 bridge = _mcp_bridge_module()

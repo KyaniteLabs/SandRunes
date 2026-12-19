@@ -48,7 +48,8 @@ if str(_HERE) not in sys.path:
 
 try:
     import mesh as _mesh  # noqa: E402
-except Exception:
+except Exception as _mesh_exc:
+    print(f"sandrune mcp_bridge: mesh module unavailable ({type(_mesh_exc).__name__})", file=sys.stderr)
     _mesh = None
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -208,32 +209,9 @@ def mcp_config_path() -> Path:
 
 
 def _atomic_write_json_0600(path: Path, payload: dict[str, Any]) -> None:
-    if path.is_symlink():
-        raise ValueError(f"refusing to write through symlinked MCP config: {path.name}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp = Path(tmp_name)
-    try:
-        try:
-            os.fchmod(fd, 0o600)
-        except (AttributeError, OSError):
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    import common as _sr_common
+
+    _sr_common.atomic_write_json(path, payload, mode=0o600, ensure_ascii=True, refuse_symlink=True)
 
 
 def _read_regular_file_nofollow(path: Path, max_bytes: int = 256 * 1024) -> bytes:
@@ -920,8 +898,11 @@ def _http_rpc_exchange(
             _post_one({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, sid)
         except TimeoutError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            print(
+                f"sandrune mcp_bridge: notifications/initialized failed ({_safe_error_text(exc, secrets_list, 120)})",
+                file=sys.stderr,
+            )
         _, res_msg, _ = _post_one({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}, sid)
         if not isinstance(res_msg, dict):
             raise RuntimeError("MCP server returned empty response")

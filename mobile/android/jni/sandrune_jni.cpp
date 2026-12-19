@@ -331,18 +331,29 @@ MemInfoSnapshot read_proc_meminfo() {
 
 uint64_t get_min_headroom_mib() {
     const char* env_val = std::getenv("SANDRUNE_ANDROID_MIN_MEM_MIB");
-    if (!env_val || env_val[0] == '\0' || !std::isdigit(static_cast<unsigned char>(env_val[0]))) {
+    if (!env_val) {
+        return kDefaultMinHeadroomMiB;
+    }
+    if (env_val[0] == '\0' || !std::isdigit(static_cast<unsigned char>(env_val[0]))) {
+        log_error("get_min_headroom_mib: ignoring invalid SANDRUNE_ANDROID_MIN_MEM_MIB='%s' (using default %llu MiB)",
+                  env_val, static_cast<unsigned long long>(kDefaultMinHeadroomMiB));
         return kDefaultMinHeadroomMiB;
     }
     errno = 0;
     char* end = nullptr;
     const unsigned long long parsed = std::strtoull(env_val, &end, 10);
     if (errno != 0 || end == env_val || *end != '\0') {
+        log_error("get_min_headroom_mib: ignoring malformed SANDRUNE_ANDROID_MIN_MEM_MIB='%s' (using default %llu MiB)",
+                  env_val, static_cast<unsigned long long>(kDefaultMinHeadroomMiB));
         return kDefaultMinHeadroomMiB;
     }
     const uint64_t clamped = std::max<uint64_t>(
         kMinHeadroomFloorMiB,
         std::min<uint64_t>(kMaxHeadroomCeilMiB, static_cast<uint64_t>(parsed)));
+    if (clamped != static_cast<uint64_t>(parsed)) {
+        log_error("get_min_headroom_mib: clamping SANDRUNE_ANDROID_MIN_MEM_MIB=%llu to %llu MiB",
+                  parsed, static_cast<unsigned long long>(clamped));
+    }
     return clamped;
 }
 

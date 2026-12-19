@@ -1138,3 +1138,35 @@ def test_task_gate_2b_mode_and_completion_audit():
     bad_partial["lfm3"]["seq_len_results"]["4096"]["geom_equil_d4_2b"]["tasks"]["niah"]["n"] = 4
     ok_p, info_p = audit_run_completion(bad_partial, ["lfm3"], expected_windows_per_stratum=0)
     assert not ok_p and any("geom_equil_d4_2b:incomplete_niah" in x for x in info_p["issues"])
+
+
+def test_pass2_export_skv_and_artifact_framing_guards() -> None:
+    import io
+    import re
+    import struct
+    from tools.sandrune.m3_geom_kv import artifact_framing, export_skv
+
+    # Cross-check GGML_TYPE_IDS against ggml/include/ggml.h enum ggml_type.
+    hdr = (Path(__file__).resolve().parents[3] / "ggml/include/ggml.h").read_text(encoding="utf-8")
+    m = re.search(r"enum\s+ggml_type\s*\{(.*?)\};", hdr, re.S)
+    assert m is not None
+    cpp_ids = {name.lower(): int(val) for name, val in re.findall(r"\bGGML_TYPE_([A-Z0-9_]+)\s*=\s*(\d+)", m.group(1))}
+    for k, v in export_skv.GGML_TYPE_IDS.items():
+        if k == "inherit":
+            continue
+        assert cpp_ids.get(k) == v, f"GGML_TYPE_IDS mismatch for {k}: py={v}, cpp={cpp_ids.get(k)}"
+
+    # Bounded GGUF reader rejects oversized strings, oversized arrays, and deep nesting.
+    with pytest.raises(ValueError):
+        export_skv._read_gguf_str(io.BytesIO(struct.pack("<Q", export_skv._MAX_GGUF_STR_BYTES + 1)))
+    with pytest.raises(ValueError):
+        export_skv._read_gguf_val(io.BytesIO(struct.pack("<IQ", 4, export_skv._MAX_GGUF_ARRAY_LEN + 1)), 9)
+    with pytest.raises(ValueError):
+        export_skv._read_gguf_val(io.BytesIO(b""), 8, depth=export_skv._MAX_GGUF_NESTING_DEPTH + 1)
+
+    # parse_framed_artifacts rejects duplicate names and oversized declared sizes.
+    frame = artifact_framing.format_framed_artifact("a.json", b"{}\n")
+    with pytest.raises(ValueError):
+        artifact_framing.parse_framed_artifacts(frame + "\n" + frame)
+    with pytest.raises(ValueError):
+        artifact_framing.parse_framed_artifacts(frame, max_artifact_bytes=1)

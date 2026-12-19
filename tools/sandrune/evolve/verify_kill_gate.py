@@ -39,7 +39,11 @@ from .map_elites import DEFAULT_ARCHIVE_PATH, ConstrainedMapElitesArchive
 REPO_ROOT = Path(__file__).resolve().parents[3]
 REMOTE_VERIFY_ROOT = "/tmp/sandrune-evolve-verify"
 REMOTE_INTEL_VERIFY_ROOT = "/tmp/sandrune-evolve-verify-intel"
-STOCK_BIN_DIR = os.environ.get("SANDRUNE_STOCK_BIN_DIR", "/opt/sandrune/bin")
+def get_stock_bin_dir() -> str:
+    return os.environ.get("SANDRUNE_STOCK_BIN_DIR", "/opt/sandrune/bin")
+
+
+STOCK_BIN_DIR = "/opt/sandrune/bin"
 DEFAULT_RECEIPT_PATH = Path(__file__).resolve().parent / "receipts" / "kill_gate_receipt.json"
 DEFAULT_INTEL_RECEIPT_PATH = Path(__file__).resolve().parent / "receipts" / "kill_gate_receipt_intel_uhd_gen9.json"
 
@@ -363,8 +367,9 @@ def run_kill_gate_verification(
 
     patched_bin = f"{REMOTE_VERIFY_ROOT}/build/bin/test-backend-ops"
     patched_lib = f"{REMOTE_VERIFY_ROOT}/build/bin"
-    stock_bin = f"{STOCK_BIN_DIR}/test-backend-ops"
-    stock_lib = STOCK_BIN_DIR
+    stock_dir = get_stock_bin_dir()
+    stock_bin = f"{stock_dir}/test-backend-ops"
+    stock_lib = stock_dir
 
     # 1. Bounded (<150 MiB VRAM) test-backend-ops correctness suites on RTX 2060 (Vulkan0 under nvidia_icd.json).
     # Excludes single huge allocators: quant N=4096 (173 MiB), F16 N=2105344 (>385 MiB), and MUL_MAT_ID m=2880 / N=65536 (153-200 MiB).
@@ -689,8 +694,9 @@ def run_intel_kill_gate_verification(
 
     patched_bin = f"{REMOTE_INTEL_VERIFY_ROOT}/build/bin/test-backend-ops"
     patched_lib = f"{REMOTE_INTEL_VERIFY_ROOT}/build/bin"
-    stock_bin = f"{STOCK_BIN_DIR}/test-backend-ops"
-    stock_lib = STOCK_BIN_DIR
+    stock_dir = get_stock_bin_dir()
+    stock_bin = f"{stock_dir}/test-backend-ops"
+    stock_lib = stock_dir
 
     # 1. Real test-backend-ops correctness on Vulkan0 across target quants, F16, and F32 (excludes N=2105344)
     test_suites = [

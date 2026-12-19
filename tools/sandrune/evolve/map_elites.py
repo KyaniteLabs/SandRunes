@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import tempfile
 import random
 import time
 from dataclasses import asdict, dataclass
@@ -187,21 +185,18 @@ class ConstrainedMapElitesArchive:
             },
             "abba_receipts": self.abba_receipts,
         }
-        data = json.dumps(payload, indent=2, sort_keys=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-        tmp = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-        except Exception:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        from ..common import atomic_write_json
+
+        atomic_write_json(
+            path,
+            payload,
+            mode=0o644,
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+            trailing_newline=False,
+            refuse_symlink=True,
+        )
 
     @classmethod
     def load(cls, path: Path = DEFAULT_ARCHIVE_PATH) -> "ConstrainedMapElitesArchive":

@@ -325,6 +325,29 @@ class TestCapture(unittest.TestCase):
             stt.clear_model_cache()
             self.assertEqual(len(stt._models), 0)
 
+    def test_decode_distinguishes_setup_vs_runtime_error(self):
+        d = self.speech
+        d.start("init")
+        sid = d.active_session_id
+        d.stop()
+        fake_rec = mock.Mock()
+        fake_rec.feed.side_effect = RuntimeError("decode boom")
+        with mock.patch.object(stt, "Recognizer", return_value=fake_rec):
+            import queue as _q
+            frames = _q.Queue()
+            frames.put(b"\x00\x00")
+            with d._lock:
+                d._active = sid
+            d._decode(sid, frames)
+        events = []
+        while not d.events.empty():
+            events.append(d.events.get())
+        err_msgs = [msg for _, kind, msg in events if kind == "error"]
+        self.assertTrue(err_msgs)
+        self.assertIn(stt.STT_RUNTIME_ERROR, err_msgs[-1])
+        self.assertIn("RuntimeError", err_msgs[-1])
+        self.assertNotEqual(err_msgs[-1], stt.UNAVAILABLE)
+
 
 if __name__ == "__main__":
     unittest.main()

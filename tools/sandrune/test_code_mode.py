@@ -684,6 +684,53 @@ class CommandLine(unittest.TestCase):
             body = json.loads(obs.split("\n", 1)[1])
             self.assertTrue(body["truncated"])
 
+    def test_run_worker_timeout_expired_not_masked_and_override_vars_synced(self):
+        proc = mock.Mock()
+        proc.pid = 515151
+        proc.poll.return_value = None
+        proc.wait.side_effect = [subprocess.TimeoutExpired("worker", 0.1), -9]
+        proc.stdin = mock.Mock()
+        proc.stdout = mock.Mock()
+        proc.__enter__ = mock.Mock(return_value=proc)
+        proc.__exit__ = mock.Mock(return_value=False)
+
+        def _fake_thread(target=None, daemon=True):
+            th = mock.Mock()
+            th.start.side_effect = target
+            return th
+
+        with mock.patch("subprocess.Popen", return_value=proc), \
+                mock.patch("os.killpg"), \
+                mock.patch("threading.Thread", side_effect=_fake_thread), \
+                mock.patch.object(
+                    cm, "_exchange",
+                    return_value={"stdout": "", "stderr": "", "error": None, "result": 1, "truncated": False, "seccomp": True, "state": {}},
+                ):
+            with self.assertRaisesRegex(TimeoutError, "failed to exit"):
+                cm._run_worker(
+                    {"code": "pass", "memory": 64, "seconds": 1.0, "output": 256, "state": {}, "persist": False},
+                    {}, [], 4, time.monotonic() + 1.0,
+                )
+
+        # Verify SANDRUNE_OVERRIDE_VARS covers suffix _DISABLE and FORCE_* Vulkan flags.
+        cli_src = (TOOLS / "sandrune").read_text(encoding="utf-8")
+        for var in (
+            "GGML_VK_FA_SPARSE_DISABLE",
+            "GGML_VK_FA_QTOK_FOLD_DISABLE",
+            "GGML_VK_FORCE_Q6_K_SB8",
+            "GGML_VK_FORCE_Q4_0_SB8",
+            "GGML_VK_FORCE_IQ3_SB8",
+            "GGML_VK_FORCE_MMVQ",
+            "GGML_VK_FORCE_STREAM_K",
+            "GGML_VK_AGX_PREFETCH_B",
+            "GGML_VK_AGX_BK32_PINGPONG",
+            "GGML_VK_Q1_0_SG_SIZE",
+            "GGML_VK_ENABLE_MEMORY_PRIORITY",
+            "GGML_VK_FORCE_XE_FA",
+            "SANDRUNE_PIPELINE_CACHE",
+        ):
+            self.assertIn(f'"{var}"', cli_src, f"Missing {var} in SANDRUNE_OVERRIDE_VARS")
+
 
 if __name__ == "__main__":
     unittest.main()

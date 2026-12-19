@@ -338,11 +338,28 @@ fun importModelStreamToDirectory(
                 StandardCopyOption.ATOMIC_MOVE
             )
         } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(
-                tmpFile.toPath(),
-                destFile.toPath(),
-                StandardCopyOption.REPLACE_EXISTING
-            )
+            // Preserve any existing model file across a non-atomic move via backup + rollback.
+            val backupFile = File(destDir, ".${destFile.name}.bak")
+            val hadExisting = destFile.exists()
+            if (backupFile.exists()) {
+                backupFile.delete()
+            }
+            if (hadExisting) {
+                Files.move(destFile.toPath(), backupFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            try {
+                Files.move(tmpFile.toPath(), destFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                if (hadExisting) {
+                    backupFile.delete()
+                }
+            } catch (moveErr: Throwable) {
+                if (hadExisting && backupFile.exists() && !destFile.exists()) {
+                    runCatching {
+                        Files.move(backupFile.toPath(), destFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    }
+                }
+                throw moveErr
+            }
         }
     } catch (t: Throwable) {
         tmpFile.delete()

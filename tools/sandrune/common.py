@@ -1,0 +1,103 @@
+"""Shared stdlib-only helpers for SandRunes Python control-plane tools."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+
+
+def atomic_write_bytes(
+    path: Path,
+    payload: bytes,
+    *,
+    mode: int = 0o600,
+    refuse_symlink: bool = True,
+    fsync_dir: bool = True,
+) -> None:
+    """Write bytes atomically via mkstemp + fchmod + fsync + os.replace."""
+    if refuse_symlink and path.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {path.name}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        try:
+            os.fchmod(fd, mode)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+    if fsync_dir and os.name == "posix":
+        dir_fd = -1
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+        finally:
+            if dir_fd >= 0:
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    pass
+
+
+def atomic_write_text(
+    path: Path,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    mode: int = 0o600,
+    refuse_symlink: bool = True,
+    fsync_dir: bool = True,
+) -> None:
+    """Write text atomically using atomic_write_bytes."""
+    atomic_write_bytes(
+        path,
+        text.encode(encoding),
+        mode=mode,
+        refuse_symlink=refuse_symlink,
+        fsync_dir=fsync_dir,
+    )
+
+
+def atomic_write_json(
+    path: Path,
+    payload: Any,
+    *,
+    mode: int = 0o600,
+    ensure_ascii: bool = True,
+    sort_keys: bool = True,
+    indent: int | None = 2,
+    trailing_newline: bool = True,
+    refuse_symlink: bool = True,
+    fsync_dir: bool = True,
+) -> None:
+    """Serialize JSON and persist atomically via atomic_write_text."""
+    text = json.dumps(payload, indent=indent, sort_keys=sort_keys, ensure_ascii=ensure_ascii)
+    if trailing_newline:
+        text += "\n"
+    atomic_write_text(
+        path,
+        text,
+        encoding="utf-8",
+        mode=mode,
+        refuse_symlink=refuse_symlink,
+        fsync_dir=fsync_dir,
+    )

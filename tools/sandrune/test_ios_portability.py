@@ -533,6 +533,14 @@ class TestIOSWorkflowSupplyChainAndASCII(unittest.TestCase):
         for case in vectors["peer_ids"][:2]:
             self.assertIn(case["expected"], tests_swift)
 
+    def test_heat_wait_fails_closed_on_exception(self) -> None:
+        bridge = BRIDGE_FILE.read_text(encoding="utf-8")
+        idx = bridge.index("int32_t sandrune_ios_heat_wait(void)")
+        body = bridge[idx : idx + 1200]
+        self.assertIn("return SANDRUNE_IOS_ERR_HEAT;", body)
+        self.assertIn("heat_check(-1);", body)
+        self.assertNotIn("return 0;\n    }\n}", body)
+
 
 if __name__ == "__main__":
     # Honor PYTHONDONTWRITEBYTECODE cleanly when run directly.

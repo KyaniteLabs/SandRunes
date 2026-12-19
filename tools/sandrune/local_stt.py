@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 
 UNAVAILABLE = "Install vosk and set SANDRUNE_VOSK_MODEL to an unpacked local model."
+STT_RUNTIME_ERROR = "Offline speech decoder encountered a runtime error."
 MIC_ERROR = "Check the local microphone and install sounddevice."
 
 
@@ -93,15 +94,21 @@ class Dictation:
     def _decode(self, sid, frames):
         try:
             recognizer = Recognizer()
-            self.events.put((sid, "ready", None))
-            while sid == self.active_session_id:
-                try:
-                    pcm = frames.get(timeout=0.2)
-                except queue.Empty:
-                    continue
-                self.events.put((sid, "result", recognizer.feed(pcm)))
         except Exception:
             self.events.put((sid, "error", UNAVAILABLE))
+            return
+        self.events.put((sid, "ready", None))
+        while sid == self.active_session_id:
+            try:
+                pcm = frames.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                res = recognizer.feed(pcm)
+            except Exception as exc:
+                self.events.put((sid, "error", f"{STT_RUNTIME_ERROR} ({type(exc).__name__})"))
+                return
+            self.events.put((sid, "result", res))
 
     def _listen(self, sid):
         import sounddevice

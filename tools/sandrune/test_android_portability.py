@@ -1000,6 +1000,13 @@ class TestAndroidPortability(unittest.TestCase):
             5,
             "ScopedEnvVar (ctor, set, unset, dtor) and nativeInit must lock env_init_mutex()",
         )
+        # P2-26: Android model import non-atomic fallback keeps backup/rollback & JNI logs headroom clamping.
+        state_kt = (
+            REPO_ROOT / "mobile/android/kotlin/tech/kyanitelabs/sandrune/ui/SandruneMobileState.kt"
+        ).read_text(encoding="utf-8")
+        self.assertIn("val backupFile = File(destDir,", state_kt)
+        self.assertIn("backupFile.toPath(), destFile.toPath()", state_kt)
+        self.assertIn("clamping SANDRUNE_ANDROID_MIN_MEM_MIB", jni_src)
 
 
 if __name__ == "__main__":

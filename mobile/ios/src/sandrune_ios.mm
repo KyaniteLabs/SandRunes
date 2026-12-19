@@ -34,11 +34,12 @@ double ticks() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-int heat_check() {
+int heat_check(int override_state = -2) {
     static std::mutex mutex;
     static ThermalGate gate;
     std::lock_guard<std::mutex> lock(mutex);
-    return gate.check(int(NSProcessInfo.processInfo.thermalState), ticks());
+    const int state = (override_state == -2) ? int(NSProcessInfo.processInfo.thermalState) : override_state;
+    return gate.check(state, ticks());
 }
 
 bool is_iphone_15_pro_max() {
@@ -110,12 +111,17 @@ extern "C" SANDRUNE_IOS_API int32_t sandrune_ios_heat_wait(void) {
                     try {
                         (void) heat_check();
                     } catch (...) {
+                        // Fail closed: force thermal gate into hot/backoff state on observer failure.
+                        try {
+                            (void) heat_check(-1);
+                        } catch (...) {
+                        }
                     }
                 }];
         });
         return heat_check();
     } catch (...) {
-        return 0;
+        return SANDRUNE_IOS_ERR_HEAT;
     }
 }
 

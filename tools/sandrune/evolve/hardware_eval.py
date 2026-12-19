@@ -18,7 +18,20 @@ from .device_profiles import DeviceProfile, matches_roof_device, normalize_devic
 from .glsl_emitter import EmittedShader, mul_mm_b_type
 from .kernel_space import QUANT_SPECS, KernelGenome
 
-REMOTE_HOST = os.environ.get("SANDRUNE_EVOLVE_HOST", "gpu-worker")
+def get_remote_host() -> str:
+    return os.environ.get("SANDRUNE_EVOLVE_HOST", "gpu-worker")
+
+
+def get_forbidden_host_tokens() -> Tuple[str, ...]:
+    raw = os.environ.get("SANDRUNE_EVOLVE_FORBIDDEN_HOSTS", "localhost,127.0.0.1,blocked-host")
+    return tuple(t.strip().lower() for t in raw.split(",") if t.strip())
+
+
+def get_remote_vk_icd() -> str:
+    return os.environ.get("SANDRUNE_EVOLVE_VK_ICD", "").strip()
+
+
+REMOTE_HOST = "gpu-worker"
 REMOTE_BIN_DIR = "/tmp/sandrune-evolve-bin"
 REMOTE_SPV_DIR = "/tmp/sandrune-evolve-spv"
 ADB_REMOTE_DIR = "/data/local/tmp/sandrune-evolve"
@@ -26,11 +39,7 @@ ADB_REMOTE_BIN_DIR = f"{ADB_REMOTE_DIR}/bin"
 ADB_REMOTE_SPV_DIR = f"{ADB_REMOTE_DIR}/spv"
 ADB_REMOTE_OUT_DIR = f"{ADB_REMOTE_DIR}/out"
 ADB_LOCAL_BIN_ENV = "SANDRUNE_ANDROID_VK_RUNNER"
-FORBIDDEN_HOST_TOKENS = tuple(
-    t.strip().lower()
-    for t in os.environ.get("SANDRUNE_EVOLVE_FORBIDDEN_HOSTS", "localhost,127.0.0.1,blocked-host").split(",")
-    if t.strip()
-)
+FORBIDDEN_HOST_TOKENS: Tuple[str, ...] = ("localhost", "127.0.0.1", "blocked-host")
 MAX_RTX2060_VRAM_MIB = 150.0
 MAX_INTEL_UMA_MIB = 512.0
 MAX_ANDROID_VRAM_MIB = 256.0
@@ -76,7 +85,7 @@ def _parse_adb_max_temp_c() -> float:
 MIN_INTEL_HOST_AVAIL_MIB = _parse_min_uma_avail_mib()
 ADB_MIN_AVAIL_MIB = _parse_adb_min_avail_mib()
 ADB_MAX_TEMP_C = _parse_adb_max_temp_c()
-REMOTE_VK_ICD = os.environ.get("SANDRUNE_EVOLVE_VK_ICD", "").strip()
+REMOTE_VK_ICD = ""
 REMOTE_FORWARDED_ENV_KEYS: frozenset[str] = frozenset()
 
 _RUNNER_READY_HOSTS: set[str] = set()
@@ -452,13 +461,14 @@ def assert_safe_target(host: str, gpu_index: int) -> None:
             raise RuntimeError(f"Invalid GPU index {gpu_index}")
         return
     low = host.lower().strip()
-    for tok in FORBIDDEN_HOST_TOKENS:
+    for tok in get_forbidden_host_tokens():
         if tok == low or low.startswith(tok + "."):
             raise RuntimeError(f"SAFETY VIOLATION: target host {host!r} is strictly off-limits!")
     if low in ("localhost", "127.0.0.1", ""):
         raise RuntimeError("SAFETY VIOLATION: refusing local GPU evaluation on localhost/loopback!")
-    if host != REMOTE_HOST:
-        raise RuntimeError(f"Unsupported remote GPU host {host!r}; only {REMOTE_HOST!r} is configured.")
+    expected_host = get_remote_host()
+    if host != expected_host:
+        raise RuntimeError(f"Unsupported remote GPU host {host!r}; only {expected_host!r} is configured.")
     if gpu_index not in (0, 1):
         raise RuntimeError(f"Invalid GPU index {gpu_index}")
 
@@ -778,7 +788,7 @@ def _expected_vendor_token(gpu_index: int, profile: Optional[DeviceProfile] = No
             return "AMD"
         if v == "arm":
             return "ARM"
-        if v == "qualcomm" and (gpu_index == 0 or bool(REMOTE_VK_ICD)):
+        if v == "qualcomm" and (gpu_index == 0 or bool(get_remote_vk_icd())):
             return "Qualcomm"
     return "NVIDIA" if gpu_index == 1 else "Intel"
 
@@ -787,17 +797,18 @@ def _vk_env_and_device_args(gpu_index: int, profile: Optional[DeviceProfile] = N
     """Return loader-isolated ICD env + device match args so libvulkan picks the intended GPU."""
     vendor = (profile.vendor or "").strip().lower() if profile is not None else ""
     tok = _expected_vendor_token(gpu_index, profile)
+    vk_icd = get_remote_vk_icd()
     if profile is not None and (profile.device_name or profile.device_uuid):
         env = ""
-        if REMOTE_VK_ICD:
-            q_icd = shlex.quote(REMOTE_VK_ICD)
+        if vk_icd:
+            q_icd = shlex.quote(vk_icd)
             env = f"VK_DRIVER_FILES={q_icd} VK_ICD_FILENAMES={q_icd}"
         device_args = ["--device-index", str(gpu_index)]
         if profile.device_uuid:
             device_args.extend(["--device-uuid", normalize_device_uuid(profile.device_uuid)])
         return env, device_args
-    if REMOTE_VK_ICD:
-        q_icd = shlex.quote(REMOTE_VK_ICD)
+    if vk_icd:
+        q_icd = shlex.quote(vk_icd)
         env = f"VK_DRIVER_FILES={q_icd} VK_ICD_FILENAMES={q_icd}"
         return env, ["--device-match", tok] if tok else ["--device-index", str(gpu_index)]
     if vendor in ("apple", "amd", "arm") or (vendor == "qualcomm" and gpu_index == 0):

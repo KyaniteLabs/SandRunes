@@ -289,29 +289,9 @@ def load_saved_peers(path: Path | None = None) -> list[dict[str, Any]]:
 
 
 def _atomic_write_json_0600(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp = Path(tmp_name)
-    try:
-        try:
-            os.fchmod(fd, 0o600)
-        except (AttributeError, OSError):
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(data)
-            fh.flush()
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    import common as _sr_common
+
+    _sr_common.atomic_write_json(path, payload, mode=0o600, ensure_ascii=False, refuse_symlink=True)
 
 
 def _serialize_peer(peer: dict[str, Any]) -> dict[str, Any]:

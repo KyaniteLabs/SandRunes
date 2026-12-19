@@ -116,20 +116,33 @@ SANDRUNE_OVERRIDE_VARS = (
     "SANDRUNE_PROF",
     "SANDRUNE_PROF_FILTER",
     "SANDRUNE_PUSH_DESCRIPTORS",
+    "SANDRUNE_PIPELINE_CACHE",
     "GGML_VK_ENABLE_MMID_BATCH",
+    "GGML_VK_ENABLE_MEMORY_PRIORITY",
     "GGML_VK_Q1_0_POPCNT",
     "GGML_VK_Q1_0_LUT4",
     "GGML_VK_Q1_0_BITS",
+    "GGML_VK_Q1_0_SG_SIZE",
     "GGML_VK_Q1_0_MM_MIN_N",
     "GGML_VK_Q1_0_CM_MIN_N",
     "GGML_VK_AGX_CORES",
     "GGML_VK_AGX_SMALL_M_LARGE",
     "GGML_VK_AGX_ROLL_CM1",
     "GGML_VK_AGX_ID_BK",
+    "GGML_VK_AGX_PREFETCH_B",
+    "GGML_VK_AGX_BK32_PINGPONG",
     "GGML_VK_MM_WIDE_P16",
     "GGML_VK_MOE_VEC_MAX_TPE",
     "GGML_VK_FORCE_FA_FLIP",
+    "GGML_VK_FORCE_IQ3_SB8",
+    "GGML_VK_FORCE_MMVQ",
+    "GGML_VK_FORCE_Q4_0_SB8",
+    "GGML_VK_FORCE_Q6_K_SB8",
+    "GGML_VK_FORCE_STREAM_K",
+    "GGML_VK_FORCE_XE_FA",
     "GGML_VK_FA_PARTIAL_GQA_DISABLE",
+    "GGML_VK_FA_QTOK_FOLD_DISABLE",
+    "GGML_VK_FA_SPARSE_DISABLE",
     "GGML_VK_KOSMICKRISP_AGX_TUNING",
     "GGML_VK_L2_NORM_SUBGROUP",
     "GGML_VK_ENABLE_M4_TUNING",
@@ -1253,7 +1266,18 @@ def _sanitize_terminal_text(val: object, max_len: int = 256) -> str:
 
 
 def _atomic_write_text_0600(path: Path, text: str, encoding: str = "utf-8", mode: int = 0o600) -> None:
-    """Atomic symlink-safe write via mkstemp + fchmod + os.replace."""
+    """Atomic symlink-safe durable write via common.atomic_write_text (with standalone fallback)."""
+    here = str(Path(__file__).resolve().parent)
+    try:
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import common as _sr_common  # type: ignore[import-not-found]
+        _sr_common.atomic_write_text(path, text, encoding=encoding, mode=mode)
+        return
+    except ImportError:
+        pass
+    if path.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {path.name}")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp = Path(tmp_name)
@@ -1265,6 +1289,7 @@ def _atomic_write_text_0600(path: Path, text: str, encoding: str = "utf-8", mode
         with os.fdopen(fd, "w", encoding=encoding) as fh:
             fh.write(text)
             fh.flush()
+            os.fsync(fh.fileno())
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
@@ -2690,14 +2715,19 @@ WantedBy=default.target
         print(unit_text)
         return
     unit_dir.mkdir(parents=True, exist_ok=True)
+    # Snapshot both prior unit and prior secret env file so systemctl failures roll back cleanly.
+    had_prev_secret = secret_env_path.exists() and not secret_env_path.is_symlink()
+    prev_secret_text = secret_env_path.read_text(encoding="utf-8", errors="replace") if had_prev_secret else None
+    had_prev_unit = unit_path.exists() and not unit_path.is_symlink()
+    prev_unit_text = unit_path.read_text(encoding="utf-8", errors="replace") if had_prev_unit else None
+    wrote_secret = False
     if secret_env_lines:
         _atomic_write_text_0600(secret_env_path, "\n".join(secret_env_lines) + "\n", encoding="utf-8", mode=0o600)
-    if unit_path.exists() and not unit_path.is_symlink():
-        old_unit = unit_path.read_text(encoding="utf-8", errors="replace")
-        if old_unit != unit_text and not args.force:
-            bak = unit_path.with_suffix(".service.bak")
-            _atomic_write_text_0600(bak, old_unit, encoding="utf-8", mode=0o600)
-            print(f"Backed up existing unit to {bak}", file=sys.stderr)
+        wrote_secret = True
+    if had_prev_unit and prev_unit_text is not None and prev_unit_text != unit_text and not args.force:
+        bak = unit_path.with_suffix(".service.bak")
+        _atomic_write_text_0600(bak, prev_unit_text, encoding="utf-8", mode=0o600)
+        print(f"Backed up existing unit to {bak}", file=sys.stderr)
     _atomic_write_text_0600(unit_path, unit_text, encoding="utf-8", mode=0o600)
     print(f"Wrote {unit_path} (profile={profile}, MemoryHigh={mem_high}G, MemoryMax={mem_max}G)")
     if args.start:
@@ -2706,8 +2736,27 @@ WantedBy=default.target
             subprocess.run(["systemctl", "--user", "restart", unit_name], check=True, capture_output=True, text=True)
         except (subprocess.CalledProcessError, FileNotFoundError) as exc:
             err = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+            rollback_notes: list[str] = []
+            try:
+                if had_prev_unit and prev_unit_text is not None:
+                    _atomic_write_text_0600(unit_path, prev_unit_text, encoding="utf-8", mode=0o600)
+                    rollback_notes.append(f"restored {unit_path}")
+                else:
+                    unit_path.unlink(missing_ok=True)
+                    rollback_notes.append(f"removed {unit_path}")
+                if wrote_secret:
+                    if had_prev_secret and prev_secret_text is not None:
+                        _atomic_write_text_0600(secret_env_path, prev_secret_text, encoding="utf-8", mode=0o600)
+                        rollback_notes.append(f"restored {secret_env_path}")
+                    else:
+                        secret_env_path.unlink(missing_ok=True)
+                        rollback_notes.append(f"removed {secret_env_path}")
+                subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, capture_output=True, text=True)
+            except OSError as rb_exc:
+                rollback_notes.append(f"rollback error: {rb_exc}")
             raise SystemExit(
                 f"ERROR: failed to start {unit_name}: {err}\n"
+                f"Rollback: {'; '.join(rollback_notes)}\n"
                 f"Check logs with: journalctl --user -u {unit_name} -n 50 --no-pager"
             )
         print(f"Started {unit_name} on {format_host_port(host, args.port)}")
