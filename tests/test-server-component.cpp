@@ -1155,6 +1155,77 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+static void test_server_slot_sched_kloop_v3_preempt_isolation(testing & t) {
+    server_slot_sched sched;
+
+    // 2 tiers (kloop_plan_index 0 and 1), 3 slots each:
+    // Tier 0: slot 0 (idle), slot 1 (running task 10, 40 tokens), slot 2 (running task 11, 30 tokens)
+    // Tier 1: slot 3 (idle), slot 4 (running task 20, 80 tokens), slot 5 (running task 21, 90 tokens)
+    std::vector<server_prompt> prompts(6);
+    for (int tok = 0; tok < 40; tok++) { prompts[1].tokens.push_back(tok + 1); }
+    for (int tok = 0; tok < 30; tok++) { prompts[2].tokens.push_back(tok + 1); }
+    for (int tok = 0; tok < 80; tok++) { prompts[4].tokens.push_back(tok + 1); }
+    for (int tok = 0; tok < 90; tok++) { prompts[5].tokens.push_back(tok + 1); }
+
+    server_task t10(SERVER_TASK_TYPE_COMPLETION); t10.id = 10; t10.kloop_plan_index = 0;
+    server_task t11(SERVER_TASK_TYPE_COMPLETION); t11.id = 11; t11.kloop_plan_index = 0;
+    server_task t20(SERVER_TASK_TYPE_COMPLETION); t20.id = 20; t20.kloop_plan_index = 1;
+    server_task t21(SERVER_TASK_TYPE_COMPLETION); t21.id = 21; t21.kloop_plan_index = 1;
+
+    std::vector<server_slot_info> slots(6);
+    for (int i = 0; i < 6; i++) {
+        slots[i].id = i;
+        slots[i].prompt = &prompts[i];
+        slots[i].kloop_plan_index = (i < 3) ? 0 : 1;
+        slots[i].is_text_only = true;
+    }
+    slots[1].task = &t10; slots[1].is_processing = true; slots[1].is_running = true;
+    slots[2].task = &t11; slots[2].is_processing = true; slots[2].is_running = true;
+    slots[4].task = &t20; slots[4].is_processing = true; slots[4].is_running = true;
+    slots[5].task = &t21; slots[5].is_processing = true; slots[5].is_running = true;
+
+    const std::vector<int32_t> n_undecoded(6, 0);
+
+    t.test("victim selection stays inside failing tier", [&](testing & t) {
+        // Tier 1 has newer tasks (id=20, 21), but slot 1 failed in Tier 0 -> MUST evict slot 2 (Tier 0), NEVER Tier 1
+        t.assert_equal("evicts newest slot in Tier 0", 2, sched.select_preempt_victim(slots, 1, n_undecoded));
+        // Tier 1 failure evicts newest slot in Tier 1 (slot 5)
+        t.assert_equal("evicts newest slot in Tier 1", 5, sched.select_preempt_victim(slots, 4, n_undecoded));
+    });
+
+    t.test("single-candidate has_others ignores other tiers", [&](testing & t) {
+        auto solo = slots;
+        solo[2].is_processing = false;
+        solo[2].is_running = false;
+        solo[2].task = nullptr;
+        // Tier 0 now has only slot 1; Tier 1 still has running slots 4 & 5, which must NOT count as releasable cells for Tier 0
+        t.assert_equal("returns -1 when Tier 0 has no other active slots", -1, sched.select_preempt_victim(solo, 1, n_undecoded));
+    });
+
+    t.test("can_resume and select isolate tiers", [&](testing & t) {
+        auto paused = slots;
+        server_prompt empty_prompt;
+        paused[2].prompt = &empty_prompt;
+        paused[2].is_paused = true;
+        paused[2].is_running = false;
+        paused[2].n_preempt_tokens = 30;
+        paused[2].preempt_epoch = 0;
+
+        // Tier 0 n_ctx = 100: Tier 0 others = 40+1 = 41, plus 30+1 = 72 <= 100 (must resume even though Tier 1 holds 172 tokens!)
+        t.assert_true("Tier 0 resumes despite Tier 1 occupancy", sched.can_resume(paused, 2, 1, 100));
+
+        // New Tier 0 task waits because Tier 0 has paused slot 2
+        server_task new_t0(SERVER_TASK_TYPE_COMPLETION);
+        new_t0.kloop_plan_index = 0;
+        t.assert_equal("new Tier 0 task waits", -1, sched.select(paused, new_t0, {}, nullptr).id_slot);
+
+        // New Tier 1 task proceeds onto idle Tier 1 slot 3 because Tier 1 has no paused slots
+        server_task new_t1(SERVER_TASK_TYPE_COMPLETION);
+        new_t1.kloop_plan_index = 1;
+        t.assert_equal("new Tier 1 task takes idle Tier 1 slot", 3, sched.select(paused, new_t1, {}, nullptr).id_slot);
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1174,6 +1245,7 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
     t.test("server_slot_sched_paused", test_server_slot_sched_paused);
+    t.test("server_slot_sched_kloop_v3_preempt_isolation", test_server_slot_sched_kloop_v3_preempt_isolation);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_response_terminate", test_server_response_terminate);
     t.test("server_queue_deferred_order", test_server_queue_deferred_order);

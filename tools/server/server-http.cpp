@@ -368,8 +368,24 @@ bool server_http_context::init_listener(const common_params & params) {
             req_api_key = req_api_key.substr(prefix.size());
         }
 
-        // validate the API key
-        if (std::find(api_keys.begin(), api_keys.end(), req_api_key) != api_keys.end()) {
+        // validate the API key using constant-time byte comparison to prevent timing side-channels
+        auto ct_equal = [](const std::string & a, const std::string & b) -> bool {
+            const size_t max_len = std::max(a.size(), b.size());
+            volatile unsigned char diff = static_cast<unsigned char>(a.size() != b.size());
+            for (size_t i = 0; i < max_len; ++i) {
+                const unsigned char ca = i < a.size() ? static_cast<unsigned char>(a[i]) : 0u;
+                const unsigned char cb = i < b.size() ? static_cast<unsigned char>(b[i]) : 0u;
+                diff = static_cast<unsigned char>(diff | (ca ^ cb));
+            }
+            return diff == 0u;
+        };
+        bool key_ok = false;
+        for (const auto & k : api_keys) {
+            if (ct_equal(k, req_api_key)) {
+                key_ok = true;
+            }
+        }
+        if (key_ok) {
             return true; // API key is valid
         }
 
