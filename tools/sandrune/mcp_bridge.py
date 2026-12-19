@@ -693,6 +693,7 @@ def _parse_mcp_http_response(
     if ctype == "text/event-stream":
         total = 0
         data_lines: list[bytes] = []
+        line_buf = bytearray()
 
         def _flush_event() -> dict[str, Any] | None:
             if not data_lines:
@@ -711,16 +712,28 @@ def _parse_mcp_http_response(
 
         while True:
             _set_resp_sock_timeout(resp, deadline)
-            line = resp.readline(min(65536, MCP_MAX_WIRE_BYTES + 1 - total))
-            if not line:
+            chunk = resp.readline(min(65536, MCP_MAX_WIRE_BYTES + 1 - total))
+            if not chunk:
+                if line_buf:
+                    stripped = bytes(line_buf).rstrip(b"\r\n")
+                    line_buf.clear()
+                    if stripped.startswith(b"data:"):
+                        part = stripped[5:]
+                        if part.startswith(b" "):
+                            part = part[1:]
+                        data_lines.append(part)
                 matched = _flush_event()
                 if matched is not None:
                     return matched
                 break
-            total += len(line)
+            total += len(chunk)
             if total > MCP_MAX_WIRE_BYTES:
                 raise ValueError("MCP HTTP SSE response exceeded 1 MiB cap")
-            stripped = line.rstrip(b"\r\n")
+            line_buf.extend(chunk)
+            if not chunk.endswith(b"\n"):
+                continue
+            stripped = bytes(line_buf).rstrip(b"\r\n")
+            line_buf.clear()
             if not stripped:
                 matched = _flush_event()
                 if matched is not None:
@@ -889,6 +902,7 @@ def discover_mcp_tools(
     if not isinstance(tools_raw, list):
         tools_raw = []
     compact: list[dict[str, Any]] = []
+    matched_overflow = False
     for item in tools_raw:
         if not isinstance(item, dict):
             continue
@@ -898,15 +912,16 @@ def discover_mcp_tools(
             continue
         if q and (q not in tname.lower() and q not in tdesc.lower()):
             continue
+        if len(compact) >= MCP_MAX_TOOLS_RETURN:
+            matched_overflow = True
+            break
         schema = item.get("inputSchema") or item.get("input_schema") or {}
         compact.append({
             "name": tname,
             "description": tdesc,
             "input_schema": _clean_json(schema) if isinstance(schema, dict) else {},
         })
-        if len(compact) >= MCP_MAX_TOOLS_RETURN:
-            break
-    truncated = len(compact) < len(tools_raw) and not q
+    truncated = matched_overflow
     payload = {
         "server": entry["name"],
         "count": len(compact),

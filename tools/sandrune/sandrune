@@ -3316,7 +3316,10 @@ def cmd_mcp(args):
                 env_map[k] = v
             token = getattr(args, "token", None)
             if getattr(args, "token_stdin", False):
-                token = sys.stdin.read(8192).strip()
+                raw_stdin = sys.stdin.read(4097)
+                if len(raw_stdin) > 4096:
+                    raise ValueError("--token-stdin exceeds 4096 byte cap")
+                token = raw_stdin.strip()
             elif getattr(args, "token_file", None):
                 tf = Path(args.token_file).expanduser()
                 if tf.is_symlink():

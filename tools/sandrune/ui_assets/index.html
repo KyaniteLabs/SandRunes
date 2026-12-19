@@ -1996,7 +1996,6 @@ async function sendPrompt(){
   })
   if(controller.signal.aborted)return
   if(!response.ok)throw new Error((await response.json()).detail||'HTTP '+response.status)
-  let streamConnected=true
   const reader=response.body.getReader(), decoder=new TextDecoder()
   let pending=''
   while(!done){
@@ -2158,7 +2157,6 @@ studio.addEventListener('input',e=>{
  else if(mk==='name')state.peerAddName=e.target.value
  const mcpIn=e.target.dataset.mcpIn
  if(mcpIn==='name')state.mcpAddName=e.target.value
- else if(mcpIn==='cmd')state.mcpAddCmd=e.target.value
  else if(mcpIn==='url')state.mcpAddUrl=e.target.value
  else if(mcpIn==='desc')state.mcpAddDesc=e.target.value
 })

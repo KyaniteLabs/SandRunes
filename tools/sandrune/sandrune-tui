@@ -440,9 +440,9 @@ class ChatStream:
         use_auto = bool(self.auto_code and env_auto)
         # Never let an untrusted LAN mDNS peer drive automatic Code Mode.
         if use_auto and self.target_peer:
-            trust = str(self.target_peer.get("trust") or "").strip().lower()
+            source = str(self.target_peer.get("source") or "").strip().lower()
             is_local = bool(self.target_peer.get("is_local"))
-            if not is_local and trust not in ("saved", "tailnet", "trusted"):
+            if not is_local and source not in ("saved", "env", "local"):
                 use_auto = False
         code_mod = None
         if use_auto:

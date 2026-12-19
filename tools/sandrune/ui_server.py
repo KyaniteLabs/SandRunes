@@ -1790,7 +1790,13 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 timeout_s = _validate_code_timeout(body.get("timeout_s")) if body.get("timeout_s") is not None else 15.0
                 disc = bridge.discover_mcp_tools(name, query=query, timeout_s=timeout_s)
                 tools = disc.get("tools", []) if isinstance(disc, dict) else list(disc or [])
-                self._send_json(200, {"ok": True, "server": name, "tools": tools, "count": len(tools)})
+                out_disc: dict[str, Any] = {"ok": True, "server": name, "tools": tools, "count": len(tools)}
+                if isinstance(disc, dict):
+                    if "total_reported" in disc:
+                        out_disc["total_reported"] = disc["total_reported"]
+                    if disc.get("truncated"):
+                        out_disc["truncated"] = True
+                self._send_json(200, out_disc)
                 return
             raise ValueError("action must be 'add', 'remove', or 'tools'")
         except _RequestError as exc:
@@ -2051,7 +2057,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
 
                 code = "\n".join(blocks)
                 self._chat_event({"status": "running_code", "turn": turn_idx})
-                step_deadline = time.monotonic() + float(timeout_s)
+                step_deadline = min(stream_deadline, time.monotonic() + float(timeout_s))
                 step_handlers = build_live_host_handlers(
                     code_mod,
                     srv.provider,

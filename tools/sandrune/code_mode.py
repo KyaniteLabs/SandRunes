@@ -7,6 +7,7 @@ not a public or multi-tenant Python execution service.
 from __future__ import annotations
 
 import ast
+import contextvars
 import functools
 import importlib.machinery
 import importlib.util
@@ -49,6 +50,7 @@ _ALL_CAPABILITIES = tuple(_CAPABILITIES) + tuple(_MCP_CAPABILITIES)
 _DEFAULT_URL = "http://127.0.0.1:8080"
 _FRAME_LIMIT = 4 * 1024 * 1024
 _STATE_LIMIT = 65536
+_ACTIVE_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("_active_deadline", default=None)
 
 
 def get_sdk_manifest() -> dict:
@@ -309,8 +311,11 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
 
     def _remaining_timeout(cap: float) -> float:
         base = min(cap, max(0.05, float(chat_timeout_s)))
-        if deadline_fn is not None:
-            rem = float(deadline_fn()) - time.monotonic()
+        ctx_dl = _ACTIVE_DEADLINE.get()
+        fn_dl = float(deadline_fn()) if deadline_fn is not None else None
+        eff_dl = min(ctx_dl, fn_dl) if (ctx_dl is not None and fn_dl is not None) else (ctx_dl if ctx_dl is not None else fn_dl)
+        if eff_dl is not None:
+            rem = eff_dl - time.monotonic()
             if rem <= 0.0:
                 raise TimeoutError("Code Mode deadline exceeded")
             return min(base, max(0.05, rem))
@@ -871,11 +876,13 @@ def _run_worker(request, handlers, calls, max_calls, deadline):
                 _slots.release()
 
     def serve():
+        tok = _ACTIVE_DEADLINE.set(deadline)
         try:
             response.update(_exchange(proc, request, handlers, calls, max_calls, deadline))
         except (Exception, SystemExit) as exc:
             response["error"] = _error(exc)
         finally:
+            _ACTIVE_DEADLINE.reset(tok)
             done.set()
             release_slot()
 
@@ -1122,6 +1129,7 @@ def clear_session(session_id: str) -> bool:
     with _session_lock:
         existed = _sessions.pop(clean_id, None) is not None
         _session_gen += 1
+        _session_cleared_gen.pop(clean_id, None)
         _session_cleared_gen[clean_id] = _session_gen
         while len(_session_cleared_gen) > 256:
             oldest = next(iter(_session_cleared_gen))
