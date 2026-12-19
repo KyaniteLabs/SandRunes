@@ -171,7 +171,23 @@ jobs:
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
           cmake --build build-asan -j "$(nproc)" --target \
-            test-minicpm5-compounding-loop test-kv-cache test-server-component
+            test-minicpm5-compounding-loop test-kv-cache test-server-component llama-server
           ./build-asan/bin/test-kv-cache
           ./build-asan/bin/test-server-component
           ./build-asan/bin/test-minicpm5-compounding-loop
+
+      - name: Live llama-server security & .kloop v3 regression (fail-closed)
+        # Runs the offline, local-synthetic-GGUF live server tests against the freshly built
+        # llama-server. SANDRUNE_CI_REQUIRE_* turns a missing binary into a hard failure instead
+        # of a silent skip, so the guards can never regress to a false green. The sanitizer
+        # enforcement gate stays in the step above; here the assertions (HTTP status codes) are
+        # what must fail closed, so leak detection is off and sanitizer diagnostics are non-fatal.
+        env:
+          SANDRUNE_TEST_BUILD_DIR: ${{ github.workspace }}/build-asan
+          SANDRUNE_CI_REQUIRE_KLOOP_V3: "1"
+          SANDRUNE_CI_REQUIRE_SERVER_SECURITY: "1"
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: |
+          python3 -m unittest -v tools.sandrune.test_kloop_v3_server
+          python3 -m unittest -v tools.sandrune.test_server_security
