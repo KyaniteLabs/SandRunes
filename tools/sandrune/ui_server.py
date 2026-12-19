@@ -55,8 +55,8 @@ CODE_AGENT_MAX_TURNS = 12
 CODE_DEFAULT_SERVER_URL = "http://127.0.0.1:8080"
 CODE_SHORT_FIELD_MAX_LEN = 256
 CODE_SESSION_ID_MAX_LEN = 128
-CODE_EXEC_FIELDS = frozenset({"code", "timeout_s", "allow_chat", "server_url", "session_id"})
-CODE_AGENT_FIELDS = frozenset({"goal", "server_url", "model", "max_turns", "timeout_s", "allow_chat", "session_id"})
+CODE_EXEC_FIELDS = frozenset({"code", "timeout_s", "allow_chat", "allow_mcp", "server_url", "session_id"})
+CODE_AGENT_FIELDS = frozenset({"goal", "server_url", "model", "max_turns", "timeout_s", "allow_chat", "allow_mcp", "session_id"})
 CODE_MODULE_FILENAME = "code_mode.py"
 CODE_MODULE_REQUIRED_FUNCS = (
     "get_sdk_manifest",
@@ -196,8 +196,9 @@ def _normalize_origin_host(scheme: str, host_hdr: str) -> str:
     return host
 
 
-def _is_local_host_header(value: str) -> bool:
+def _is_local_host_header(value: str, expected_port: int | None = None) -> bool:
     host = value.strip().lower()
+    port_num: int | None = None
     if host.startswith("["):
         end = host.find("]")
         if end < 0:
@@ -206,12 +207,20 @@ def _is_local_host_header(value: str) -> bool:
         if rest:
             if not (rest.startswith(":") and rest[1:].isascii() and rest[1:].isdigit()):
                 return False
+            port_num = int(rest[1:])
         host = host[1:end]
     elif host.count(":") == 1:
         host, _, port = host.partition(":")
         if not (port.isascii() and port.isdigit()):
             return False
-    return host in ("localhost", "127.0.0.1", "::1")
+        port_num = int(port)
+    if host not in ("localhost", "127.0.0.1", "::1"):
+        return False
+    if expected_port is not None:
+        effective_port = 80 if port_num is None else port_num
+        if effective_port != int(expected_port):
+            return False
+    return True
 
 
 def default_llama_server_url() -> str:
@@ -302,6 +311,7 @@ def build_code_exec_request(body: Any) -> dict[str, Any]:
         "code": _validate_code_source(body.get("code"), "code"),
         "timeout_s": _validate_code_timeout(body.get("timeout_s")),
         "allow_chat": _validate_code_bool(body.get("allow_chat"), "allow_chat"),
+        "allow_mcp": _validate_code_bool(body.get("allow_mcp"), "allow_mcp"),
         "server_url": server_url,
         "session_id": _validate_code_session_id(body.get("session_id")),
     }
@@ -331,6 +341,7 @@ def build_code_agent_request(body: Any) -> dict[str, Any]:
         "max_turns": max_turns,
         "timeout_s": _validate_code_timeout(body.get("timeout_s")),
         "allow_chat": _validate_code_bool(body.get("allow_chat"), "allow_chat"),
+        "allow_mcp": _validate_code_bool(body.get("allow_mcp"), "allow_mcp"),
         "session_id": _validate_code_session_id(body.get("session_id")),
     }
 
@@ -352,7 +363,9 @@ def build_live_host_handlers(
     *,
     server_url: str | None,
     allow_chat: bool,
+    allow_mcp: bool = False,
     chat_timeout_s: float = CODE_DEFAULT_TIMEOUT_S,
+    deadline_fn: Callable[[], float] | None = None,
 ) -> dict[str, Callable[..., Any]]:
     """Build SDK-schema-compliant host handlers using code_mode's canonical typed probes."""
     models_dir = getattr(provider, "models_dir", None)
@@ -362,15 +375,28 @@ def build_live_host_handlers(
             build_fn(
                 server_url=server_url,
                 allow_chat=allow_chat,
+                allow_mcp=allow_mcp,
                 chat_timeout_s=chat_timeout_s,
                 models_dir=models_dir,
+                deadline_fn=deadline_fn,
             )
         )
     except TypeError:
         try:
-            handlers = dict(build_fn(server_url=server_url, allow_chat=allow_chat, chat_timeout_s=chat_timeout_s))
+            handlers = dict(
+                build_fn(
+                    server_url=server_url,
+                    allow_chat=allow_chat,
+                    allow_mcp=allow_mcp,
+                    chat_timeout_s=chat_timeout_s,
+                    models_dir=models_dir,
+                )
+            )
         except TypeError:
-            handlers = dict(build_fn(server_url=server_url, allow_chat=allow_chat))
+            try:
+                handlers = dict(build_fn(server_url=server_url, allow_chat=allow_chat, chat_timeout_s=chat_timeout_s))
+            except TypeError:
+                handlers = dict(build_fn(server_url=server_url, allow_chat=allow_chat))
     return handlers
 
 
@@ -1156,7 +1182,7 @@ class LiveProbeProvider:
             self._cached_peers_at = 0.0
         return removed
 
-    def resolve_mesh_peer(self, peer_id: str) -> dict[str, Any]:
+    def resolve_mesh_peer(self, peer_id: str, *, trusted_only: bool = False) -> dict[str, Any]:
         mesh_mod = _load_mesh_module()
         if mesh_mod is None:
             raise ValueError("Mesh module unavailable")
@@ -1164,10 +1190,10 @@ class LiveProbeProvider:
             raise ValueError("invalid peer_id")
         peers = self.get_peers(refresh=False).get("peers") or []
         try:
-            return mesh_mod.resolve_peer_for_chat(peer_id, peers)
+            return mesh_mod.resolve_peer_for_chat(peer_id, peers, trusted_only=trusted_only)
         except ValueError:
             peers = self.get_peers(refresh=True).get("peers") or []
-            return mesh_mod.resolve_peer_for_chat(peer_id, peers)
+            return mesh_mod.resolve_peer_for_chat(peer_id, peers, trusted_only=trusted_only)
 
 
 _mesh_import_lock = threading.Lock()
@@ -1334,10 +1360,11 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
         host_hdr = (self.headers.get("Host") or "").strip().lower()
-        if not _is_local_host_header(host_hdr):
+        srv_port = getattr(self.server, "server_port", None)
+        if not _is_local_host_header(host_hdr, expected_port=srv_port):
             self._send_json(
                 403,
-                {"error": "forbidden_host", "detail": "Requests require a localhost Host header"},
+                {"error": "forbidden_host", "detail": "Requests require a localhost Host header matching this port"},
                 head_only=head_only,
             )
             return
@@ -1347,9 +1374,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             origin = (self.headers.get("Origin") or "").strip().lower()
             allowed_origins = {
                 f"http://{host_hdr}",
-                f"https://{host_hdr}",
                 f"http://{_normalize_origin_host('http', host_hdr)}",
-                f"https://{_normalize_origin_host('https', host_hdr)}",
             }
             if origin and origin not in allowed_origins:
                 self._send_json(
@@ -1496,14 +1521,13 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         and a JSON content type.
         """
         host_hdr = (self.headers.get("Host") or "").strip().lower()
-        if not _is_local_host_header(host_hdr):
-            raise _RequestError(403, "forbidden_host", "POST requires a localhost Host header")
+        srv_port = getattr(self.server, "server_port", None)
+        if not _is_local_host_header(host_hdr, expected_port=srv_port):
+            raise _RequestError(403, "forbidden_host", "POST requires a localhost Host header matching this port")
         origin = (self.headers.get("Origin") or "").strip().lower()
         allowed_origins = {
             f"http://{host_hdr}",
-            f"https://{host_hdr}",
             f"http://{_normalize_origin_host('http', host_hdr)}",
-            f"https://{_normalize_origin_host('https', host_hdr)}",
         }
         if origin and origin not in allowed_origins:
             raise _RequestError(403, "forbidden_origin", "Cross-origin POST is not allowed")
@@ -1552,33 +1576,40 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             else:
                 req = build_code_agent_request(body)
             code_mod = _load_code_mode()
+            exec_deadline = time.monotonic() + float(req["timeout_s"])
             handlers = build_live_host_handlers(
                 code_mod,
                 srv.provider,
                 server_url=req["server_url"],
                 allow_chat=req["allow_chat"],
+                allow_mcp=req["allow_mcp"],
                 chat_timeout_s=req["timeout_s"],
+                deadline_fn=(lambda: exec_deadline) if route == CODE_EXEC_ROUTE else None,
             )
             if route == CODE_EXEC_ROUTE:
-                receipt = code_mod.execute_code(
-                    req["code"],
-                    host_handlers=handlers,
-                    timeout_s=req["timeout_s"],
-                    allow_chat=req["allow_chat"],
-                    server_url=req["server_url"],
-                    session_id=req["session_id"],
-                )
+                exec_kw: dict[str, Any] = {
+                    "host_handlers": handlers,
+                    "timeout_s": req["timeout_s"],
+                    "allow_chat": req["allow_chat"],
+                    "server_url": req["server_url"],
+                    "session_id": req["session_id"],
+                }
+                if req["allow_mcp"]:
+                    exec_kw["allow_mcp"] = True
+                receipt = code_mod.execute_code(req["code"], **exec_kw)
             else:
-                receipt = code_mod.run_agent_loop(
-                    req["goal"],
-                    server_url=req["server_url"],
-                    model=req["model"],
-                    host_handlers=handlers,
-                    max_turns=req["max_turns"],
-                    timeout_s=req["timeout_s"],
-                    allow_chat=req["allow_chat"],
-                    session_id=req["session_id"],
-                )
+                agent_kw: dict[str, Any] = {
+                    "server_url": req["server_url"],
+                    "model": req["model"],
+                    "host_handlers": handlers,
+                    "max_turns": req["max_turns"],
+                    "timeout_s": req["timeout_s"],
+                    "allow_chat": req["allow_chat"],
+                    "session_id": req["session_id"],
+                }
+                if req["allow_mcp"]:
+                    agent_kw["allow_mcp"] = True
+                receipt = code_mod.run_agent_loop(req["goal"], **agent_kw)
             self._send_json(200, receipt)
         except _RequestError as exc:
             self._send_json(exc.status_code, exc.payload)
@@ -1694,32 +1725,51 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             _reject_unknown_fields(
                 body,
                 frozenset({
-                    "action", "name", "transport", "command", "args", "url",
-                    "env", "token", "allow_public", "description", "query", "timeout_s",
+                    "action", "name", "transport", "url",
+                    "token", "allow_public", "read_only", "description", "query", "timeout_s",
                 }),
             )
             bridge = _load_mcp_bridge_module()
             if bridge is None:
                 self._send_json(503, {"error": "mcp_unavailable", "detail": "MCP bridge module unavailable"})
                 return
-            action = str(body.get("action") or "").strip().lower()
+            raw_action = body.get("action")
+            if not isinstance(raw_action, str):
+                raise ValueError("action must be a string")
+            action = raw_action.strip().lower()
             if action == "add":
                 name = body.get("name")
                 transport = body.get("transport")
                 if not isinstance(name, str) or not name.strip():
                     raise ValueError("name is required")
                 if not isinstance(transport, str) or not transport.strip():
-                    raise ValueError("transport is required ('stdio' or 'http')")
+                    raise ValueError("transport is required ('http')")
+                t_norm = transport.strip().lower()
+                if t_norm == "stdio":
+                    raise _RequestError(
+                        403,
+                        "stdio_cli_only",
+                        "Registering stdio MCP servers is CLI-only for security (run 'sandrune mcp add <name> --transport stdio --cmd ...').",
+                    )
+                if t_norm != "http":
+                    raise ValueError("Web GUI MCP registration only supports 'http' transport")
+                raw_url = body.get("url")
+                if not isinstance(raw_url, str) or not raw_url.strip():
+                    raise ValueError("url must be a non-empty string")
+                raw_token = body.get("token")
+                if raw_token is not None and not isinstance(raw_token, str):
+                    raise ValueError("token must be a string")
+                raw_desc = body.get("description")
+                if raw_desc is not None and not isinstance(raw_desc, str):
+                    raise ValueError("description must be a string")
                 saved = bridge.save_mcp_server(
                     name=name,
-                    transport=transport,
-                    command=body.get("command"),
-                    args=body.get("args"),
-                    url=body.get("url"),
-                    env=body.get("env"),
-                    token=body.get("token"),
+                    transport="http",
+                    url=raw_url,
+                    token=raw_token,
                     allow_public=_validate_code_bool(body.get("allow_public"), "allow_public"),
-                    description=str(body.get("description") or ""),
+                    read_only=_validate_code_bool(body.get("read_only"), "read_only"),
+                    description=raw_desc or "",
                 )
                 self._send_json(200, {"ok": True, "action": "added", "server": saved})
                 return
@@ -1819,17 +1869,21 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 body,
                 frozenset({
                     "server_url", "peer_id", "model", "system", "prompt",
-                    "auto_code", "history", "session_id", "max_turns", "timeout_s", "allow_chat",
+                    "auto_code", "history", "session_id", "max_turns", "timeout_s", "allow_chat", "allow_mcp",
                 }),
             )
             auto_code = _validate_code_bool(body.get("auto_code"), "auto_code")
+            allow_chat = _validate_code_bool(body.get("allow_chat"), "allow_chat")
+            allow_mcp = _validate_code_bool(body.get("allow_mcp"), "allow_mcp")
             history_msgs = self._validate_chat_history_payload(body.get("history"))
             raw_peer_id = body.get("peer_id")
             local_url: str | None = None
             if raw_peer_id not in (None, ""):
                 if not isinstance(raw_peer_id, str):
                     raise ValueError("peer_id must be a string")
-                resolved_peer = srv.provider.resolve_mesh_peer(raw_peer_id)
+                resolved_peer = srv.provider.resolve_mesh_peer(
+                    raw_peer_id, trusted_only=(auto_code or allow_chat or allow_mcp)
+                )
                 url = resolved_peer["base_url"]
                 peer_token = resolved_peer.get("token")
             else:
@@ -1844,7 +1898,6 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             prompt_text = _validate_code_source(body.get("prompt"), "prompt")
             req_session_id = _validate_code_session_id(body.get("session_id"))
-            allow_chat = _validate_code_bool(body.get("allow_chat"), "allow_chat")
             timeout_s = _validate_code_timeout(body.get("timeout_s")) if body.get("timeout_s") is not None else 15.0
             raw_max_turns = body.get("max_turns")
             if raw_max_turns is None:
@@ -1855,23 +1908,18 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 max_turns = raw_max_turns
 
             code_mod = None
-            handlers = None
             session_key = req_session_id
             ephemeral_session = False
+            effective_allow_mcp = bool(allow_mcp and auto_code)
             messages: list[dict[str, str]] = []
             if auto_code:
                 code_mod = _load_code_mode()
-                handlers = build_live_host_handlers(
-                    code_mod,
-                    srv.provider,
-                    server_url=local_url if allow_chat else None,
-                    allow_chat=allow_chat,
-                    chat_timeout_s=timeout_s,
-                )
-                bridge = _load_mcp_bridge_module()
-                mcp_servers = bridge.list_mcp_servers_public() if bridge is not None else []
+                mcp_servers: list[dict[str, Any]] = []
+                if effective_allow_mcp:
+                    bridge = _load_mcp_bridge_module()
+                    mcp_servers = bridge.list_mcp_servers_public() if bridge is not None else []
                 sys_prompt = code_mod.build_unified_chat_system_prompt(
-                    user_system, allow_chat=allow_chat, allow_mcp=True, mcp_servers=mcp_servers,
+                    user_system, allow_chat=allow_chat, allow_mcp=effective_allow_mcp, mcp_servers=mcp_servers,
                 )
                 messages.append({"role": "system", "content": sys_prompt})
                 if session_key is None:
@@ -1987,7 +2035,12 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 turn_text = "".join(turn_chunks)
-                blocks = code_mod.extract_python_blocks(turn_text) if code_mod is not None else []
+                if code_mod is not None and callable(getattr(code_mod, "extract_tool_python_blocks", None)):
+                    blocks = code_mod.extract_tool_python_blocks(turn_text, require_sdk_ref=(steps_run == 0))
+                elif code_mod is not None:
+                    blocks = code_mod.extract_python_blocks(turn_text)
+                else:
+                    blocks = []
                 if not blocks:
                     self._chat_event({
                         "done": True,
@@ -1998,12 +2051,22 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
 
                 code = "\n".join(blocks)
                 self._chat_event({"status": "running_code", "turn": turn_idx})
+                step_deadline = time.monotonic() + float(timeout_s)
+                step_handlers = build_live_host_handlers(
+                    code_mod,
+                    srv.provider,
+                    server_url=local_url if allow_chat else None,
+                    allow_chat=allow_chat,
+                    allow_mcp=effective_allow_mcp,
+                    chat_timeout_s=timeout_s,
+                    deadline_fn=lambda: step_deadline,
+                )
                 report = code_mod.execute_code(
                     code,
-                    host_handlers=handlers,
+                    host_handlers=step_handlers,
                     timeout_s=timeout_s,
                     allow_chat=allow_chat,
-                    allow_mcp=True,
+                    allow_mcp=effective_allow_mcp,
                     server_url=local_url if allow_chat else None,
                     session_id=session_key,
                 )
@@ -2022,12 +2085,17 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                         "truncated": bool(report.get("truncated", False)),
                     }
                 })
-                obs = {k: report.get(k) for k in ("error", "stdout", "stderr", "result", "truncated")}
+                obs_msg = (
+                    code_mod.format_observation(report)
+                    if callable(getattr(code_mod, "format_observation", None))
+                    else "Observation\n" + json.dumps(
+                        {k: report.get(k) for k in ("error", "stdout", "stderr", "result", "truncated")},
+                        allow_nan=False,
+                        separators=(",", ":"),
+                    )[:8192]
+                )
                 messages.append({"role": "assistant", "content": turn_text})
-                messages.append({
-                    "role": "user",
-                    "content": "Observation\n" + json.dumps(obs, allow_nan=False, separators=(",", ":"))[:8192],
-                })
+                messages.append({"role": "user", "content": obs_msg})
                 if turn_idx < turns_limit:
                     self._chat_event({"turn_reset": turn_idx + 1})
             self._chat_event({"error": "maximum turns reached", "done": True, "used_code": steps_run > 0})

@@ -3299,12 +3299,15 @@ def cmd_mcp(args):
                 print("No MCP servers configured. Add one with: sandrune mcp add <name> --transport stdio --cmd '...'")
                 return
             for s in servers:
-                target = s.get("url") or " ".join([s.get("command") or "", *(s.get("args") or [])]).strip()
+                target = s.get("url") or str(s.get("command") or "").strip()
+                ro = " (read-only)" if s.get("read_only") else ""
                 desc = f" -- {s['description']}" if s.get("description") else ""
-                print(f"  {s['name']} [{s['transport']}] {target}{desc}")
+                print(f"  {s['name']} [{s['transport']}]{ro} {target}{desc}")
             return
 
         if sub == "add":
+            import stat as _stat
+
             env_map = {}
             for item in (getattr(args, "env", None) or []):
                 if "=" not in item:
@@ -3313,12 +3316,22 @@ def cmd_mcp(args):
                 env_map[k] = v
             token = getattr(args, "token", None)
             if getattr(args, "token_stdin", False):
-                token = sys.stdin.read().strip()
+                token = sys.stdin.read(8192).strip()
             elif getattr(args, "token_file", None):
                 tf = Path(args.token_file).expanduser()
                 if tf.is_symlink():
                     raise ValueError("--token-file must not be a symlink")
-                token = tf.read_text(encoding="utf-8").strip()
+                fd = os.open(str(tf), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    st = os.fstat(fd)
+                    if not _stat.S_ISREG(st.st_mode):
+                        raise ValueError("--token-file must be a regular file")
+                    raw_tok = os.read(fd, 4097)
+                    if len(raw_tok) > 4096:
+                        raise ValueError("--token-file exceeds 4096 byte cap")
+                    token = raw_tok.decode("utf-8").strip()
+                finally:
+                    os.close(fd)
             command = None
             cmd_args = None
             if args.transport == "stdio":
@@ -3338,6 +3351,7 @@ def cmd_mcp(args):
                 env=env_map or None,
                 token=token,
                 allow_public=bool(getattr(args, "allow_public", False)),
+                read_only=bool(getattr(args, "read_only", False)),
                 description=getattr(args, "description", "") or "",
             )
             if getattr(args, "json", False):
@@ -3373,7 +3387,7 @@ def cmd_mcp(args):
             return
 
         raise ValueError(f"unknown mcp subcommand {sub!r}")
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
         msg = _model_rec.sanitize_display_text(str(exc)) if _model_rec else str(exc)
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": msg}, allow_nan=False))
@@ -3397,6 +3411,7 @@ def cmd_chat(args):
         return "".join(c for c in str(value) if c.isprintable() or c in "\n\t")
 
     auto_code = not bool(getattr(args, "no_auto_code", False))
+    allow_mcp = bool(auto_code and not getattr(args, "no_mcp", False))
     llm_timeout = args.llm_timeout if getattr(args, "llm_timeout", None) is not None else max(60.0, float(args.timeout))
     prompt_arg = getattr(args, "prompt", None)
 
@@ -3413,9 +3428,10 @@ def cmd_chat(args):
                 timeout_s=args.timeout,
                 completion_timeout_s=llm_timeout,
                 allow_chat=bool(getattr(args, "allow_chat", False)),
+                allow_mcp=allow_mcp,
                 session_id=getattr(args, "session", None),
             )
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
             report = {"ok": False, "error": _model_rec.sanitize_display_text(str(exc)) if _model_rec else str(exc)}
         if getattr(args, "json", False):
             print(json.dumps(report, allow_nan=False))
@@ -3467,9 +3483,10 @@ def cmd_chat(args):
                 timeout_s=args.timeout,
                 completion_timeout_s=llm_timeout,
                 allow_chat=bool(getattr(args, "allow_chat", False)),
+                allow_mcp=allow_mcp,
                 session_id=session,
             )
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
             report = {"ok": False, "error": _model_rec.sanitize_display_text(str(exc)) if _model_rec else str(exc)}
         if getattr(args, "json", False):
             print(json.dumps(report, allow_nan=False))
@@ -3538,6 +3555,7 @@ def main():
     pch.add_argument("--timeout", type=float, default=15.0, metavar="SECONDS", help="Per-snippet sandbox timeout")
     pch.add_argument("--llm-timeout", type=float, default=None, metavar="SECONDS", help="Per-turn LLM completion timeout")
     pch.add_argument("--allow-chat", action="store_true", help="Enable sr.chat inside sandboxed snippets")
+    pch.add_argument("--no-mcp", action="store_true", help="Disable host-mediated mcp.* bridge in unified chat")
     pch.add_argument("--session", metavar="ID", help="Persist sandbox JSON state under session ID")
     pch.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     pch.set_defaults(fn=cmd_chat)
@@ -3559,6 +3577,7 @@ def main():
     pmcp_add.add_argument("--token-stdin", action="store_true", help="Read bearer token from stdin")
     pmcp_add.add_argument("--token-file", default=None, help="Read bearer token from a file")
     pmcp_add.add_argument("--allow-public", action="store_true", help="Allow public HTTPS endpoint (requires https://)")
+    pmcp_add.add_argument("--read-only", action="store_true", help="Allow discovery (mcp.tools) only; block mcp.call")
     pmcp_add.add_argument("--description", default="", help="Short description shown to Code Mode")
     pmcp_add.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     pmcp_add.set_defaults(fn=cmd_mcp)

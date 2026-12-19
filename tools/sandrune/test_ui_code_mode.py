@@ -289,7 +289,7 @@ class TestSsrfAndValidationHelpers(unittest.TestCase):
 
     def test_build_code_exec_request_defaults_and_rejections(self) -> None:
         req = ui_server.build_code_exec_request({"code": "  print(1)\n"})
-        self.assertEqual(req, {"code": "  print(1)\n", "timeout_s": 10.0, "allow_chat": False, "server_url": None, "session_id": None})
+        self.assertEqual(req, {"code": "  print(1)\n", "timeout_s": 10.0, "allow_chat": False, "allow_mcp": False, "server_url": None, "session_id": None})
         full = ui_server.build_code_exec_request({
             "code": "print(1)", "timeout_s": 60, "allow_chat": True, "server_url": "http://localhost:1234", "session_id": " s1 ",
         })
@@ -524,7 +524,10 @@ class TestCodeModeHttpRoutes(unittest.TestCase):
         self.assertGreaterEqual(len(manifest["recipes"]), 4)
         for rec in manifest["recipes"]:
             with self.subTest(recipe=rec["id"]):
-                st, _h, body = _post_json(self.fx.port, "/api/code/exec", {"code": rec["code"], "timeout_s": 10.0})
+                payload = {"code": rec["code"], "timeout_s": 10.0}
+                if rec["id"] == "mcp":
+                    payload["allow_mcp"] = True
+                st, _h, body = _post_json(self.fx.port, "/api/code/exec", payload)
                 self.assertEqual(st, 200, body)
                 self.assertTrue(body["ok"], f"recipe {rec['id']} failed: {body}")
         # DNS-rebinding Host guard must apply to GET routes too (GLM M4)

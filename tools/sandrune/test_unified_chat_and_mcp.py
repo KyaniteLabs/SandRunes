@@ -218,13 +218,19 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
         http_res = mcp_bridge.call_mcp_tool("fleet", "fleet_note", {"tag": "m1pro"}, config_path=self.mcp_cfg)
         self.assertEqual(http_res["text"], "note=m1pro")
 
-        # 4. SSRF & metadata & public-HTTP & token redaction guards
+        # 4. SSRF & metadata & ipv4-mapped & non-global allow_public & public-HTTP & token redaction guards
         for bad_url, allow_pub in (
             ("http://169.254.169.254/latest/meta-data", False),
             ("https://169.254.169.254/mcp", True),
+            ("https://[::ffff:169.254.169.254]/mcp", True),
+            ("https://127.0.0.1/mcp", True),
+            ("https://10.0.0.1/mcp", True),
+            ("https://100.64.0.1/mcp", True),
+            ("https://[fd00:ec2::254]/mcp", True),
             ("http://[fe80::1]/mcp", False),
             ("http://8.8.8.8/mcp", False),
             ("http://8.8.8.8/mcp", True),
+            ("http://:@127.0.0.1/mcp", False),
             ("file:///etc/passwd", False),
         ):
             with self.assertRaises(ValueError, msg=f"Should reject {bad_url!r} (allow_public={allow_pub})"):
@@ -232,7 +238,52 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
                     name="bad", transport="http", url=bad_url, allow_public=allow_pub, config_path=self.mcp_cfg
                 )
 
-        # Redact bearer token on 401 error
+        # Unpinned plaintext http:// hostname with bearer token rejected offline (P1-4)
+        with mock.patch("socket.getaddrinfo", side_effect=OSError("NXDOMAIN")):
+            with self.assertRaises(ValueError):
+                mcp_bridge.save_mcp_server(
+                    name="offline-tok",
+                    transport="http",
+                    url="http://offline-box.local:8080/mcp",
+                    token="secret-tok-1234",
+                    config_path=self.mcp_cfg,
+                )
+
+        # Query strings stripped in public summaries (P2-9)
+        q_saved = mcp_bridge.save_mcp_server(
+            name="qtest",
+            transport="http",
+            url=f"http://127.0.0.1:{self.http_mcp_port}/mcp?api_key=supersecret99",
+            config_path=self.mcp_cfg,
+        )
+        self.assertNotIn("supersecret99", q_saved["url"])
+        self.assertTrue(q_saved.get("has_query"))
+        mcp_bridge.remove_mcp_server("qtest", config_path=self.mcp_cfg)
+
+        # Read-only MCP server allows discovery but blocks mcp.call (P1-7)
+        mcp_bridge.save_mcp_server(
+            name="ro-calc",
+            transport="stdio",
+            command=sys.executable,
+            args=[str(self.mock_stdio)],
+            read_only=True,
+            config_path=self.mcp_cfg,
+        )
+        self.assertEqual(len(mcp_bridge.discover_mcp_tools("ro-calc", config_path=self.mcp_cfg)["tools"]), 2)
+        with self.assertRaises(ValueError):
+            mcp_bridge.call_mcp_tool("ro-calc", "add_numbers", {"a": 1, "b": 2}, config_path=self.mcp_cfg)
+        mcp_bridge.remove_mcp_server("ro-calc", config_path=self.mcp_cfg)
+
+        # Corrupt MCP config is NEVER silently overwritten (P2-15)
+        corrupt_cfg = self.tmp_path / "corrupt_mcp.json"
+        corrupt_cfg.write_text("{broken json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            mcp_bridge.save_mcp_server(
+                name="x", transport="http", url=f"http://127.0.0.1:{self.http_mcp_port}/mcp", config_path=corrupt_cfg
+            )
+        self.assertEqual(corrupt_cfg.read_text(encoding="utf-8"), "{broken json")
+
+        # Redact bearer token on 401 error (and no unredacted __cause__) (P2-8)
         mcp_bridge.save_mcp_server(
             name="badtok",
             transport="http",
@@ -243,6 +294,7 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             mcp_bridge.discover_mcp_tools("badtok", config_path=self.mcp_cfg)
         self.assertNotIn("wrong-secret-xyz", str(ctx.exception))
+        self.assertIsNone(ctx.exception.__cause__)
 
     def test_code_mode_chains_sr_and_mcp_inside_sandbox(self):
         mcp_bridge.save_mcp_server(
@@ -252,7 +304,12 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
             args=[str(self.mock_stdio)],
             config_path=self.mcp_cfg,
         )
-        handlers = code_mode.build_default_host_handlers(mcp_config_path=self.mcp_cfg)
+        # Default execute_code has allow_mcp=False (P1-6 fail-closed)
+        rep_denied = code_mode.execute_code("mcp.servers()", mcp_config_path=self.mcp_cfg)
+        self.assertFalse(rep_denied["ok"])
+        self.assertIn("disabled capability: mcp.servers", rep_denied["error"])
+
+        handlers = code_mode.build_default_host_handlers(allow_mcp=True, mcp_config_path=self.mcp_cfg)
         handlers["status"] = lambda: {"hardware": {"cpu": "Apple M1 Pro"}}
         code = (
             'st = sr.status()\n'
@@ -262,7 +319,7 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
             'saved_total = out["text"]\n'
             'print(st["hardware"]["cpu"], srvs, tools, saved_total)\n'
         )
-        rep = code_mode.execute_code(code, host_handlers=handlers, session_id="s-chain-1")
+        rep = code_mode.execute_code(code, host_handlers=handlers, allow_mcp=True, session_id="s-chain-1")
         self.assertTrue(rep["ok"], rep)
         self.assertIn("Apple M1 Pro", rep["stdout"])
         self.assertIn("sum=15", rep["stdout"])
@@ -270,13 +327,19 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
         self.assertEqual(caps, ["status", "mcp.servers", "mcp.tools", "mcp.call"])
 
         # Session state persists across turns without leaking sr/mcp namespace objects
-        rep2 = code_mode.execute_code('print("persisted:", saved_total)', host_handlers=handlers, session_id="s-chain-1")
+        rep2 = code_mode.execute_code('print("persisted:", saved_total)', host_handlers=handlers, allow_mcp=True, session_id="s-chain-1")
         self.assertTrue(rep2["ok"], rep2)
         self.assertIn("persisted: sum=15", rep2["stdout"])
         code_mode.clear_session("s-chain-1")
 
+        # format_observation always emits valid balanced JSON even on huge stdout (P1-7)
+        obs_txt = code_mode.format_observation({"stdout": "A" * 20000, "stderr": "", "error": None, "result": {"k": "B" * 10000}, "truncated": False})
+        self.assertLessEqual(len(obs_txt), 8192 + len("Observation\n"))
+        obs_parsed = json.loads(obs_txt.split("\n", 1)[1])
+        self.assertTrue(obs_parsed["truncated"])
+
         # Worker stays locked: direct subprocess/socket/open still blocked even with mcp enabled
-        rep_escape = code_mode.execute_code("import os", host_handlers=handlers)
+        rep_escape = code_mode.execute_code("import os", host_handlers=handlers, allow_mcp=True)
         self.assertFalse(rep_escape["ok"])
         self.assertIn("restricted import", rep_escape["error"])
 
@@ -289,25 +352,26 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
             description="Arithmetic helper",
             config_path=self.mcp_cfg,
         )
-        handlers = code_mode.build_default_host_handlers(mcp_config_path=self.mcp_cfg)
+        handlers = code_mode.build_default_host_handlers(allow_mcp=True, mcp_config_path=self.mcp_cfg)
 
-        # Case A: Normal question -> direct answer, zero code execution
+        # Case A: Normal question (even with an illustrative ```python snippet!) -> direct answer, ZERO code execution (P2-21)
         seen_direct: list[list[dict]] = []
 
         def direct_llm(msgs):
             seen_direct.append(msgs)
-            return "Photosynthesis converts sunlight into chemical energy."
+            return "Here is a prime checker:\n```python\ndef is_prime(n):\n    return n > 1\n```"
 
         r_direct = code_mode.run_unified_chat_turn(
-            "What is photosynthesis?",
+            "Write a Python prime checker",
             host_handlers=handlers,
             completion_fn=direct_llm,
+            allow_mcp=True,
             mcp_config_path=self.mcp_cfg,
         )
         self.assertTrue(r_direct["ok"], r_direct)
         self.assertFalse(r_direct["used_code"])
         self.assertEqual(r_direct["steps"], [])
-        self.assertIn("sunlight", r_direct["answer"])
+        self.assertIn("def is_prime", r_direct["answer"])
         # System prompt lists server name, NEVER raw tool schemas like add_numbers/inputSchema
         sys_msg = seen_direct[0][0]["content"]
         self.assertIn("calc", sys_msg)
@@ -323,6 +387,7 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
             "Add 100 and 23 using calc MCP",
             host_handlers=handlers,
             completion_fn=lambda _msgs: next(turns),
+            allow_mcp=True,
             session_id="u-sess-1",
             mcp_config_path=self.mcp_cfg,
         )
@@ -344,12 +409,12 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
         t.start()
         try:
             with mock.patch.dict(os.environ, {"SANDRUNE_MCP_CONFIG": str(self.mcp_cfg)}):
-                # 1. POST /api/mcp add (same-origin allowed, cross-origin blocked)
+                # 1a. Cross-origin POST /api/mcp blocked (403)
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                 conn.request(
                     "POST",
                     "/api/mcp",
-                    json.dumps({"action": "add", "name": "calc", "transport": "stdio", "command": sys.executable, "args": [str(self.mock_stdio)]}),
+                    json.dumps({"action": "add", "name": "fleet", "transport": "http", "url": f"http://127.0.0.1:{self.http_mcp_port}/mcp"}),
                     {"Content-Type": "application/json", "Origin": "http://evil.example"},
                 )
                 resp = conn.getresponse()
@@ -357,11 +422,33 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
                 self.assertEqual(resp.status, 403)
                 conn.close()
 
+                # 1b. Stdio registration on Web GUI POST /api/mcp is BLOCKED (403, CLI-only for security: P1-1)
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                 conn.request(
                     "POST",
                     "/api/mcp",
-                    json.dumps({"action": "add", "name": "calc", "transport": "stdio", "command": sys.executable, "args": [str(self.mock_stdio)], "description": "Calc"}),
+                    json.dumps({"action": "add", "name": "evil", "transport": "stdio", "url": "http://127.0.0.1:1/x"}),
+                    {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
+                )
+                resp = conn.getresponse()
+                err_stdio = json.loads(resp.read())
+                self.assertEqual(resp.status, 403, err_stdio)
+                self.assertEqual(err_stdio["error"], "stdio_cli_only")
+                conn.close()
+
+                # 1c. Same-origin HTTP MCP registration succeeds on Web GUI POST /api/mcp
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request(
+                    "POST",
+                    "/api/mcp",
+                    json.dumps({
+                        "action": "add",
+                        "name": "fleet",
+                        "transport": "http",
+                        "url": f"http://127.0.0.1:{self.http_mcp_port}/mcp",
+                        "token": _MockHttpMcpHandler.expected_token,
+                        "description": "Fleet HTTP MCP",
+                    }),
                     {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
                 )
                 resp = conn.getresponse()
@@ -370,19 +457,20 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
                 self.assertTrue(data["ok"])
                 conn.close()
 
-                # 2. GET /api/mcp lists configured server
+                # 2. GET /api/mcp lists configured server without secrets
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                 conn.request("GET", "/api/mcp")
                 resp = conn.getresponse()
                 listing = json.loads(resp.read())
                 self.assertEqual(resp.status, 200)
-                self.assertEqual([s["name"] for s in listing["servers"]], ["calc"])
+                self.assertEqual([s["name"] for s in listing["servers"]], ["fleet"])
+                self.assertNotIn(_MockHttpMcpHandler.expected_token, json.dumps(listing))
                 conn.close()
 
-                # 3. POST /api/chat/stream with auto_code=True executes sandboxed MCP call & streams final reply
+                # 3. POST /api/chat/stream with auto_code=True + allow_mcp=True executes sandboxed MCP call & streams final reply
                 _MockStreamingLlamaHandler.scripted_replies = [
-                    '```python\nval = mcp.call("calc", "add_numbers", {"a": 7, "b": 8})["text"]\nprint(val)\n```',
-                    "The sum is 15.",
+                    '```python\nval = mcp.call("fleet", "fleet_note", {"tag": "ui15"})["text"]\nprint(val)\n```',
+                    "The fleet note is note=ui15.",
                 ]
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
                 conn.request(
@@ -390,8 +478,9 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
                     "/api/chat/stream",
                     json.dumps({
                         "server_url": f"http://127.0.0.1:{self.llama_port}",
-                        "prompt": "Compute 7+8 via calc",
+                        "prompt": "Fetch fleet note ui15",
                         "auto_code": True,
+                        "allow_mcp": True,
                         "session_id": "ui-chat-1",
                         "max_turns": 4,
                     }),
@@ -410,11 +499,19 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
                 code_steps = [e["code_step"] for e in events if "code_step" in e]
                 self.assertEqual(len(code_steps), 1, events)
                 self.assertTrue(code_steps[0]["ok"])
-                self.assertIn("sum=15", code_steps[0]["stdout"])
+                self.assertIn("note=ui15", code_steps[0]["stdout"])
                 done_ev = [e for e in events if e.get("done")]
                 self.assertTrue(done_ev and done_ev[-1]["used_code"])
-                self.assertIn("The sum is 15.", "".join(e.get("content", "") for e in events))
+                self.assertIn("note=ui15", "".join(e.get("content", "") for e in events))
                 code_mode.clear_session("ui-chat-1")
+
+                # 4. Wrong port in Host header rejected (P2-17)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request("GET", "/api/health", headers={"Host": f"127.0.0.1:{port + 1}"})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+                conn.close()
         finally:
             httpd.shutdown()
             httpd.server_close()

@@ -33,6 +33,7 @@ import re
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -92,6 +93,10 @@ def _redact_secrets(text: str, secrets_list: list[str]) -> str:
     return out
 
 
+def _safe_error_text(exc: Any, secrets_list: list[str], max_len: int = 300) -> str:
+    return _sanitize_text(_redact_secrets(str(exc), secrets_list), max_len)
+
+
 def _clean_json(value: Any, depth: int = 0) -> Any:
     if depth > 12:
         raise ValueError("MCP payload nested too deeply")
@@ -144,6 +149,8 @@ def mcp_config_path() -> Path:
 
 
 def _atomic_write_json_0600(path: Path, payload: dict[str, Any]) -> None:
+    if path.is_symlink():
+        raise ValueError(f"refusing to write through symlinked MCP config: {path.name}")
     path.parent.mkdir(parents=True, exist_ok=True)
     data = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -156,6 +163,7 @@ def _atomic_write_json_0600(path: Path, payload: dict[str, Any]) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(data)
             fh.flush()
+            os.fsync(fh.fileno())
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
@@ -167,6 +175,30 @@ def _atomic_write_json_0600(path: Path, payload: dict[str, Any]) -> None:
         os.chmod(path, 0o600)
     except OSError:
         pass
+
+
+def _read_regular_file_nofollow(path: Path, max_bytes: int = 256 * 1024) -> bytes:
+    if path.is_symlink():
+        raise ValueError(f"refusing symlinked MCP config: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"MCP config is not a regular file: {path.name}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("MCP config exceeds maximum size cap")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def _resolve_mcp_http_url(
@@ -181,7 +213,7 @@ def _resolve_mcp_http_url(
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
         raise ValueError(f"unsupported MCP URL scheme {scheme!r} (expected http or https)")
-    if parsed.username or parsed.password or parsed.fragment:
+    if parsed.username is not None or parsed.password is not None or parsed.fragment:
         raise ValueError("MCP URL must not contain credentials or fragment")
     if not parsed.hostname:
         raise ValueError("MCP URL missing hostname")
@@ -194,6 +226,8 @@ def _resolve_mcp_http_url(
         path = f"{path}?{parsed.query}"
 
     host = parsed.hostname.strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("MCP URL missing hostname")
     if "%" in host:
         raise ValueError("IPv6 zone IDs are not permitted in MCP URL")
 
@@ -205,14 +239,19 @@ def _resolve_mcp_http_url(
             raise ValueError(f"MCP server pinned IP changed (expected {expected_pinned_ip}, got {pinned['pinned_ip']})")
         return {**pinned, "path": path}
 
-    # Explicit opt-in public MCP server: must use HTTPS and still block metadata/link-local/rebinding.
+    # Explicit opt-in public MCP server: must use HTTPS and resolve ONLY to globally routable IPs.
     if scheme != "https":
         raise ValueError("public MCP servers require https://")
     try:
         ip_obj = ipaddress.ip_address(host)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
         ips = [ip_obj]
     except ValueError:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            raise ValueError(f"failed to resolve MCP host {host!r}") from None
         ips = []
         for info in infos:
             sa = info[4]
@@ -227,8 +266,16 @@ def _resolve_mcp_http_url(
     if not ips:
         raise ValueError(f"failed to resolve MCP host {host!r}")
     for ip_obj in ips:
-        if ip_obj.is_unspecified or ip_obj.is_multicast:
-            raise ValueError(f"MCP host resolved to unspecified/multicast IP {ip_obj}")
+        if (
+            not ip_obj.is_global
+            or ip_obj.is_unspecified
+            or ip_obj.is_multicast
+            or ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_reserved
+        ):
+            raise ValueError(f"public MCP host resolved to non-global IP {ip_obj}")
         if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _LINK_LOCAL_V4:
             raise ValueError(f"MCP host resolved to link-local/metadata IP {ip_obj}")
         if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _LINK_LOCAL_V6:
@@ -283,6 +330,7 @@ def _validate_server_entry(name: str, item: dict[str, Any]) -> dict[str, Any]:
     if transport not in ("stdio", "http"):
         raise ValueError(f"MCP server {clean_name!r} transport must be 'stdio' or 'http'")
     enabled = bool(item.get("enabled", True))
+    read_only = bool(item.get("read_only", False))
     description = _sanitize_text(item.get("description") or "", 160)
 
     if transport == "stdio":
@@ -307,6 +355,7 @@ def _validate_server_entry(name: str, item: dict[str, Any]) -> dict[str, Any]:
             "command": clean_cmd,
             "env": clean_env,
             "enabled": enabled,
+            "read_only": read_only,
             "description": description,
         }
 
@@ -318,6 +367,8 @@ def _validate_server_entry(name: str, item: dict[str, Any]) -> dict[str, Any]:
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
         raise ValueError(f"MCP http server {clean_name!r} invalid scheme")
+    if parsed.username is not None or parsed.password is not None or parsed.fragment:
+        raise ValueError(f"MCP http server {clean_name!r} URL must not contain credentials or fragment")
     if allow_public and scheme != "https":
         raise ValueError(f"MCP http server {clean_name!r} allow_public requires https")
     tok = item.get("token")
@@ -336,20 +387,28 @@ def _validate_server_entry(name: str, item: dict[str, Any]) -> dict[str, Any]:
         "pinned_ip": clean_pin,
         "allow_public": allow_public,
         "enabled": enabled,
+        "read_only": read_only,
         "description": description,
     }
 
 
-def load_mcp_servers(path: Path | None = None, *, config_path: Path | None = None) -> dict[str, dict[str, Any]]:
+def load_mcp_servers(
+    path: Path | None = None, *, config_path: Path | None = None, strict: bool = False
+) -> dict[str, dict[str, Any]]:
     cfg = path or config_path or mcp_config_path()
-    if not cfg.is_file() or cfg.is_symlink():
+    if not cfg.exists() and not cfg.is_symlink():
         return {}
     try:
-        raw = json.loads(cfg.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw_bytes = _read_regular_file_nofollow(cfg)
+        raw = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"refusing to overwrite unreadable or corrupt MCP config ({type(exc).__name__})") from None
         return {}
     servers_obj = raw.get("servers") if isinstance(raw, dict) else None
     if not isinstance(servers_obj, dict):
+        if strict:
+            raise ValueError("refusing to overwrite corrupt MCP config (missing 'servers' object)")
         return {}
     out: dict[str, dict[str, Any]] = {}
     for name, item in list(servers_obj.items())[:MCP_MAX_SERVERS]:
@@ -372,6 +431,7 @@ def save_mcp_server(
     token: str | None = None,
     allow_public: bool = False,
     enabled: bool = True,
+    read_only: bool = False,
     description: str = "",
     path: Path | None = None,
     config_path: Path | None = None,
@@ -380,6 +440,7 @@ def save_mcp_server(
     raw_entry: dict[str, Any] = {
         "transport": transport,
         "enabled": bool(enabled),
+        "read_only": bool(read_only),
         "description": description,
     }
     if transport == "stdio":
@@ -406,9 +467,13 @@ def save_mcp_server(
                 _mesh.classify_mesh_host(parsed.hostname)
             elif not parsed.hostname:
                 raise
+            if raw_entry.get("token") and (parsed.scheme or "").lower() == "http":
+                raise ValueError(
+                    "refusing to save bearer token for unpinned plaintext http:// MCP server; use https:// or a resolvable host"
+                ) from None
     entry = _validate_server_entry(clean_name, raw_entry)
     cfg = path or config_path or mcp_config_path()
-    servers = load_mcp_servers(cfg)
+    servers = load_mcp_servers(cfg, strict=True)
     if clean_name not in servers and len(servers) >= MCP_MAX_SERVERS:
         raise ValueError(f"MCP server limit ({MCP_MAX_SERVERS}) reached")
     servers[clean_name] = entry
@@ -423,7 +488,7 @@ def save_mcp_server(
 def remove_mcp_server(name: str, path: Path | None = None, *, config_path: Path | None = None) -> bool:
     clean_name = validate_server_name(name)
     cfg = path or config_path or mcp_config_path()
-    servers = load_mcp_servers(cfg)
+    servers = load_mcp_servers(cfg, strict=True)
     if clean_name not in servers:
         return False
     del servers[clean_name]
@@ -432,18 +497,28 @@ def remove_mcp_server(name: str, path: Path | None = None, *, config_path: Path 
     return True
 
 
+def _public_url_without_query(raw_url: str) -> tuple[str, bool]:
+    parsed = urllib.parse.urlsplit(raw_url)
+    redacted = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+    return redacted, bool(parsed.query)
+
+
 def _public_server_summary(entry: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {
         "name": entry["name"],
         "transport": entry["transport"],
         "enabled": bool(entry.get("enabled", True)),
+        "read_only": bool(entry.get("read_only", False)),
         "description": entry.get("description", ""),
     }
     if entry["transport"] == "stdio":
         out["command"] = entry["command"][0]
         out["env_keys"] = sorted(entry.get("env", {}).keys())
     else:
-        out["url"] = entry["url"]
+        safe_url, has_query = _public_url_without_query(entry["url"])
+        out["url"] = safe_url
+        if has_query:
+            out["has_query"] = True
         out["has_token"] = bool(entry.get("token"))
         out["allow_public"] = bool(entry.get("allow_public", False))
         if entry.get("pinned_ip"):
@@ -566,7 +641,7 @@ def _stdio_rpc_exchange(
                         result_box["result"] = msg.get("result")
                         break
             except Exception as exc:
-                result_box["error"] = _redact_secrets(_sanitize_text(exc, 300), secrets_list)
+                result_box["error"] = _safe_error_text(exc, secrets_list, 300)
             finally:
                 done.set()
 
@@ -598,25 +673,78 @@ def _stdio_rpc_exchange(
 # ---------------------------------------------------------------------------
 
 
-def _parse_mcp_http_response(resp: http.client.HTTPResponse, expected_id: int) -> dict[str, Any]:
-    raw = resp.read(MCP_MAX_WIRE_BYTES + 1)
-    if len(raw) > MCP_MAX_WIRE_BYTES:
-        raise ValueError("MCP HTTP response exceeded 1 MiB cap")
+def _set_resp_sock_timeout(resp: http.client.HTTPResponse, deadline: float) -> None:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("MCP HTTP server timed out")
+    fp = getattr(resp, "fp", None)
+    raw_sock = getattr(getattr(fp, "raw", None), "_sock", None)
+    if raw_sock is not None and hasattr(raw_sock, "settimeout"):
+        try:
+            raw_sock.settimeout(max(0.05, rem))
+        except OSError:
+            pass
+
+
+def _parse_mcp_http_response(
+    resp: http.client.HTTPResponse, expected_id: int, deadline: float
+) -> dict[str, Any]:
     ctype = (resp.headers.get_content_type() or "").lower()
     if ctype == "text/event-stream":
-        for line in raw.splitlines():
-            if not line.startswith(b"data:"):
-                continue
-            payload = line[5:].strip()
+        total = 0
+        data_lines: list[bytes] = []
+
+        def _flush_event() -> dict[str, Any] | None:
+            if not data_lines:
+                return None
+            payload = b"\n".join(data_lines).strip()
+            data_lines.clear()
             if not payload or payload == b"[DONE]":
-                continue
+                return None
             try:
                 obj = json.loads(payload.decode("utf-8", errors="replace"))
             except ValueError:
-                continue
+                return None
             if isinstance(obj, dict) and obj.get("id") == expected_id:
                 return obj
+            return None
+
+        while True:
+            _set_resp_sock_timeout(resp, deadline)
+            line = resp.readline(min(65536, MCP_MAX_WIRE_BYTES + 1 - total))
+            if not line:
+                matched = _flush_event()
+                if matched is not None:
+                    return matched
+                break
+            total += len(line)
+            if total > MCP_MAX_WIRE_BYTES:
+                raise ValueError("MCP HTTP SSE response exceeded 1 MiB cap")
+            stripped = line.rstrip(b"\r\n")
+            if not stripped:
+                matched = _flush_event()
+                if matched is not None:
+                    return matched
+                continue
+            if stripped.startswith(b"data:"):
+                part = stripped[5:]
+                if part.startswith(b" "):
+                    part = part[1:]
+                data_lines.append(part)
         raise RuntimeError("MCP SSE response did not contain matching JSON-RPC result")
+
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        _set_resp_sock_timeout(resp, deadline)
+        chunk = resp.read(min(16384, MCP_MAX_WIRE_BYTES + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > MCP_MAX_WIRE_BYTES:
+            raise ValueError("MCP HTTP response exceeded 1 MiB cap")
+    raw = b"".join(chunks)
     obj = json.loads(raw.decode("utf-8", errors="replace"))
     if isinstance(obj, list):
         for item in obj:
@@ -636,6 +764,7 @@ def _http_rpc_exchange(
 ) -> Any:
     tok = entry.get("token")
     secrets_list = [tok] if tok else []
+    deadline = time.monotonic() + max(0.2, min(float(timeout_s), MCP_MAX_TIMEOUT_S))
     pinned = _resolve_mcp_http_url(
         entry["url"],
         allow_public=bool(entry.get("allow_public", False)),
@@ -643,9 +772,22 @@ def _http_rpc_exchange(
     )
     if tok and str(entry.get("scheme", "http")).lower() != pinned["scheme"]:
         raise ValueError("MCP server scheme mismatch; refusing to send bearer token")
+    if tok and pinned["scheme"] == "http" and not entry.get("pinned_ip"):
+        raise ValueError("refusing to send bearer token over unpinned plaintext http:// MCP server")
+
+    def _clean_sid(raw_sid: str | None) -> str | None:
+        if not isinstance(raw_sid, str) or not raw_sid.strip() or len(raw_sid) > 256:
+            return None
+        try:
+            return _reject_ctrl(raw_sid.strip(), "Mcp-Session-Id")
+        except ValueError:
+            return None
 
     def _post_one(payload: dict[str, Any], session_id: str | None) -> tuple[int, dict[str, Any] | None, str | None]:
-        conn = _open_pinned_mcp_http(pinned, timeout_s=max(0.2, min(float(timeout_s), MCP_MAX_TIMEOUT_S)))
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"MCP HTTP server {entry['name']!r} timed out")
+        conn = _open_pinned_mcp_http(pinned, timeout_s=max(0.05, rem))
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -659,17 +801,22 @@ def _http_rpc_exchange(
         try:
             conn.request("POST", pinned["path"], json.dumps(payload).encode("utf-8"), headers)
             resp = conn.getresponse()
-            new_sid = resp.headers.get("Mcp-Session-Id") or session_id
+            hdr_sid = _clean_sid(resp.headers.get("Mcp-Session-Id"))
+            new_sid = hdr_sid or session_id
             if resp.status == 202:
+                _set_resp_sock_timeout(resp, deadline)
                 _ = resp.read(1024)
                 return 202, None, new_sid
             if resp.status != 200:
-                err_txt = _redact_secrets(_sanitize_text(resp.read(512).decode("utf-8", errors="replace")), secrets_list)
+                _set_resp_sock_timeout(resp, deadline)
+                raw_err = resp.read(2048).decode("utf-8", errors="replace")
+                err_txt = _safe_error_text(raw_err, secrets_list, 256)
                 raise RuntimeError(f"MCP HTTP {resp.status}: {err_txt}")
             if "id" not in payload:
+                _set_resp_sock_timeout(resp, deadline)
                 _ = resp.read(1024)
                 return 200, None, new_sid
-            parsed = _parse_mcp_http_response(resp, int(payload["id"]))
+            parsed = _parse_mcp_http_response(resp, int(payload["id"]), deadline)
             return 200, parsed, new_sid
         finally:
             conn.close()
@@ -692,6 +839,8 @@ def _http_rpc_exchange(
             raise RuntimeError(f"MCP initialize failed: {init_msg['error']}")
         try:
             _post_one({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, sid)
+        except TimeoutError:
+            raise
         except Exception:
             pass
         _, res_msg, _ = _post_one({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}, sid)
@@ -702,8 +851,10 @@ def _http_rpc_exchange(
             emsg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
             raise RuntimeError(f"MCP error: {emsg}")
         return res_msg.get("result")
+    except TimeoutError as exc:
+        raise TimeoutError(_safe_error_text(exc, secrets_list, 300)) from None
     except Exception as exc:
-        raise RuntimeError(_redact_secrets(_sanitize_text(exc, 300), secrets_list)) from exc
+        raise RuntimeError(_safe_error_text(exc, secrets_list, 300)) from None
 
 
 # ---------------------------------------------------------------------------
@@ -755,12 +906,20 @@ def discover_mcp_tools(
         })
         if len(compact) >= MCP_MAX_TOOLS_RETURN:
             break
-    return _bound_json_payload({
+    truncated = len(compact) < len(tools_raw) and not q
+    payload = {
         "server": entry["name"],
         "count": len(compact),
         "total_reported": len(tools_raw),
         "tools": compact,
-    })
+    }
+    while len(json.dumps(payload, allow_nan=False, ensure_ascii=True)) > MCP_MAX_RESULT_BYTES and compact:
+        truncated = True
+        compact.pop()
+        payload["count"] = len(compact)
+    if truncated:
+        payload["truncated"] = True
+    return payload
 
 
 def call_mcp_tool(
@@ -773,6 +932,8 @@ def call_mcp_tool(
     config_path: Path | None = None,
 ) -> dict[str, Any]:
     entry = _require_enabled_server(server_name, path=path or config_path)
+    if entry.get("read_only"):
+        raise ValueError(f"MCP server {entry['name']!r} is configured read_only; mcp.call is disabled")
     clean_tool = validate_tool_name(tool_name)
     args_obj = {} if arguments is None else arguments
     if not isinstance(args_obj, dict):

@@ -412,7 +412,7 @@ const REC_CTXS=[[4096,'4k'],[8192,'8k'],[16384,'16k'],[32768,'32k'],[65536,'64k'
 const REC_TPS=[[15,'15 t/s'],[25,'25 t/s'],[40,'40 t/s']]
 const REC_KVS=[['auto','Auto'],['f16','f16'],['q8_0','q8_0'],['iq4_nl','iq4_nl'],['sph3_kv','sph3_kv'],['sph2_kv','sph2_kv']]
 const CM_TIMEOUTS=[5,10,20,30,60]
-const CM_TURNS=[1,2,3,4,6,8,12]
+const CM_TURNS=[1,2,3,4,5,6,8]
 const state={
  dark:readTheme(),
  ws:'overview',
@@ -449,11 +449,10 @@ const state={
  peerAddMsg:'',
  mcpServers:[],
  mcpAddName:'',
- mcpAddTransport:'stdio',
- mcpAddCmd:'',
  mcpAddUrl:'',
  mcpAddDesc:'',
  mcpMsg:'',
+ allowMcp:false,
  runnerSystem:'You are a concise, precise engineering assistant.',
  runnerPrompt:'',
  runnerOutput:'',runnerTrace:'',traceMeta:'',
@@ -1482,7 +1481,7 @@ function cmHead(){
    <button data-focus-id="action-probe-runner" class="ghostBtn" data-action="probe-runner">${icon('refresh',14)}<span>${peer?'Refresh mesh':'Check endpoint'}</span></button>
   </div>
   ${state.cmMode==='prompt'?`<details class="sdkDrawer"><summary data-focus-id="mesh-add-summary"><span>+ Add Tailnet / LAN peer</span><span class="badge">${state.meshPeers.filter(p=>!p.is_local&&p.online).length} online</span></summary><div class="runnerHead" style="padding:10px 0 4px"><input data-focus-id="mesh-addr" class="fieldInp" data-mesh-in="addr" value="${esc(state.peerAddAddr)}" placeholder="100.x.y.z:8080 or box.ts.net:8080" aria-label="Tailnet or LAN peer address" style="min-height:44px;flex:1;min-width:180px"><input data-focus-id="mesh-name" class="fieldInp" data-mesh-in="name" value="${esc(state.peerAddName)}" placeholder="Label (e.g. M4 Air)" aria-label="Peer label" style="min-height:44px;width:150px"><button data-focus-id="action-mesh-add" class="ghostBtn" data-action="mesh-add">Save peer</button></div>${state.peerAddMsg?`<div class="caption">${esc(state.peerAddMsg)}</div>`:''}</details>
-  <details class="sdkDrawer"><summary data-focus-id="mcp-summary"><span>MCP Bridge (host-mediated via Code Mode)</span><span class="badge">${state.mcpServers.length} configured</span></summary><div style="padding:10px 12px 12px">${state.mcpServers.length?state.mcpServers.map((s,i)=>`<div class="runnerHead" style="padding:6px 0;border-bottom:1px dashed var(--rule)"><span><strong>${esc(s.name)}</strong> <span class="badge">${esc(s.transport)}</span>${s.description?` <span class="caption">${esc(s.description)}</span>`:''}</span><button data-focus-id="mcp-rm-${i}" class="ghostBtn" data-action="mcp-remove" data-mcp-name="${esc(s.name)}">Remove</button></div>`).join(''):'<div class="caption">No MCP servers configured. Tools are discovered on demand via mcp.tools() with zero prompt bloat.</div>'}<div class="runnerHead" style="padding-top:10px"><input data-focus-id="mcp-name" class="fieldInp" data-mcp-in="name" value="${esc(state.mcpAddName)}" placeholder="Server name (e.g. fs)" aria-label="MCP server name" style="min-height:44px;width:130px"><select data-focus-id="mcp-transport" class="recSel" data-mcp-in="transport" aria-label="MCP transport"><option value="stdio" ${state.mcpAddTransport==='stdio'?'selected':''}>stdio</option><option value="http" ${state.mcpAddTransport==='http'?'selected':''}>http</option></select>${state.mcpAddTransport==='stdio'?`<input data-focus-id="mcp-cmd" class="fieldInp" data-mcp-in="cmd" value="${esc(state.mcpAddCmd)}" placeholder="Command (e.g. npx -y @modelcontextprotocol/server-memory)" aria-label="MCP stdio command" style="min-height:44px;flex:1;min-width:200px">`:`<input data-focus-id="mcp-url" class="fieldInp" data-mcp-in="url" value="${esc(state.mcpAddUrl)}" placeholder="http://127.0.0.1:3000/mcp" aria-label="MCP HTTP endpoint" style="min-height:44px;flex:1;min-width:200px">`}<button data-focus-id="action-mcp-add" class="ghostBtn" data-action="mcp-add">Save MCP</button></div>${state.mcpMsg?`<div class="caption" style="margin-top:6px">${esc(state.mcpMsg)}</div>`:''}</div></details>`:''}
+  <details class="sdkDrawer"><summary data-focus-id="mcp-summary"><span>MCP Bridge (host-mediated via Code Mode)</span><span class="badge">${state.mcpServers.length} configured</span></summary><div style="padding:10px 12px 12px">${state.mcpServers.length?state.mcpServers.map((s,i)=>`<div class="runnerHead" style="padding:6px 0;border-bottom:1px dashed var(--rule)"><span><strong>${esc(s.name)}</strong> <span class="badge">${esc(s.transport)}</span>${s.read_only?' <span class="badge">read-only</span>':''}${s.description?` <span class="caption">${esc(s.description)}</span>`:''}</span><button data-focus-id="mcp-rm-${i}" class="ghostBtn" data-action="mcp-remove" data-mcp-name="${esc(s.name)}">Remove</button></div>`).join(''):'<div class="caption">No MCP servers configured. Tools are discovered on demand via mcp.tools() with zero prompt bloat.</div>'}<div class="runnerHead" style="padding-top:10px"><input data-focus-id="mcp-name" class="fieldInp" data-mcp-in="name" value="${esc(state.mcpAddName)}" placeholder="HTTP server name" aria-label="MCP server name" style="min-height:44px;width:150px"><input data-focus-id="mcp-url" class="fieldInp" data-mcp-in="url" value="${esc(state.mcpAddUrl)}" placeholder="http://127.0.0.1:3000/mcp" aria-label="MCP HTTP endpoint" style="min-height:44px;flex:1;min-width:200px"><button data-focus-id="action-mcp-add" class="ghostBtn" data-action="mcp-add">Save HTTP MCP</button></div><div class="caption" style="margin-top:6px">Stdio MCP servers are CLI-only for security: <code>sandrune mcp add &lt;name&gt; --transport stdio --cmd '...'</code></div>${state.mcpMsg?`<div class="caption" style="margin-top:6px">${esc(state.mcpMsg)}</div>`:''}</div></details>`:''}
   ${needsServer&&!peerReady?`<div class="emptyBox"><b>${peer?('Mesh peer '+esc(peer.name)+' is unreachable'):('No local llama-server detected at '+esc(state.runnerUrl))}</b>Start a local or shared fleet server, then click <strong>${peer?'Refresh mesh':'Check endpoint'}</strong>:<div class="cmdRow"><code>${esc(serveCmd)}</code><button data-focus-id="copy-endpoint" class="copyBtn" data-copy="${esc(serveCmd)}">${icon('copy',13)}<span>Copy serve</span></button></div></div>`:''}`
 }
 function sdkDrawer(){
@@ -1715,6 +1714,7 @@ function promptPane(){
    <span id="webStreamStat" class="caption" aria-live="polite">${esc(state.runnerStats||'Ready for unified chat')}</span>
    <div class="cmTools">
     <label class="autoToggle"><input data-focus-id="chat-auto-code" type="checkbox" data-chat-opt="autoCode" ${state.autoCode?'checked':''}><span>Auto Code Mode</span></label>
+    ${state.autoCode?`<label class="autoToggle"><input data-focus-id="chat-allow-mcp" type="checkbox" data-chat-opt="allowMcp" ${state.allowMcp?'checked':''}><span>Allow MCP</span></label>`:''}
     ${state.autoCode?`<label>turns <select data-focus-id="cm-turns" class="recSel" data-cm="turns" aria-label="Maximum Code Mode turns">${CM_TURNS.map(t=>`<option value="${t}" ${state.cmTurns===t?'selected':''}>${t}</option>`).join('')}</select></label>`:''}
     ${state.chatMessages.length||state.cmSession?`<button data-focus-id="chat-new" class="ghostBtn" data-action="chat-new">New chat</button>`:''}
     ${state.runnerOutput?`<button data-focus-id="copy-output" class="copyBtn" data-copy-output>${icon('copy',13)}<span>Copy</span></button>`:''}
@@ -1933,23 +1933,15 @@ async function refreshMcp(){
 async function addMcpServer(){
  const name=state.mcpAddName.trim()
  if(!name){state.mcpMsg='Enter a server name';paint();return}
- const payload={action:'add',name,transport:state.mcpAddTransport,description:state.mcpAddDesc.trim()}
- if(state.mcpAddTransport==='stdio'){
-  const parts=state.mcpAddCmd.trim().split(/\s+/).filter(Boolean)
-  if(!parts.length){state.mcpMsg='Enter a stdio command';paint();return}
-  payload.command=parts[0]
-  payload.args=parts.slice(1)
- }else{
-  const u=state.mcpAddUrl.trim()
-  if(!u){state.mcpMsg='Enter an HTTP/HTTPS MCP URL';paint();return}
-  payload.url=u
- }
- state.mcpMsg='Saving MCP server...'
+ const u=state.mcpAddUrl.trim()
+ if(!u){state.mcpMsg='Enter an HTTP/HTTPS MCP URL';paint();return}
+ const payload={action:'add',name,transport:'http',url:u,description:state.mcpAddDesc.trim()}
+ state.mcpMsg='Saving HTTP MCP server...'
  paint()
  try{
   await postJson('/api/mcp',payload)
-  state.mcpAddName='';state.mcpAddCmd='';state.mcpAddUrl='';state.mcpAddDesc=''
-  state.mcpMsg='Saved MCP server '+name
+  state.mcpAddName='';state.mcpAddUrl='';state.mcpAddDesc=''
+  state.mcpMsg='Saved HTTP MCP server '+name
   await refreshMcp()
  }catch(err){
   state.mcpMsg=String(err&&err.message||err)
@@ -1992,6 +1984,7 @@ async function sendPrompt(){
   if(history.length)chatBody.history=history
   if(useAuto){
    chatBody.auto_code=true
+   if(state.allowMcp)chatBody.allow_mcp=true
    if(sid)chatBody.session_id=sid
    if(state.cmTurns)chatBody.max_turns=state.cmTurns
    if(state.cmTimeout)chatBody.timeout_s=state.cmTimeout
@@ -2003,6 +1996,7 @@ async function sendPrompt(){
   })
   if(controller.signal.aborted)return
   if(!response.ok)throw new Error((await response.json()).detail||'HTTP '+response.status)
+  let streamConnected=true
   const reader=response.body.getReader(), decoder=new TextDecoder()
   let pending=''
   while(!done){
@@ -2033,6 +2027,7 @@ async function sendPrompt(){
     }
     if(delta.turn_reset){
      state.runnerOutput=''
+     if($('#webAnsTxt'))$('#webAnsTxt').textContent=''
      continue
     }
     const dt=Math.max(.001,(performance.now()-start)/1000)
@@ -2061,19 +2056,23 @@ async function sendPrompt(){
   }
   state.runnerOnline=true
   if(Array.isArray(state.chatMessages)){
-   state.chatMessages.push({role:'user',content:promptText})
-   state.chatMessages.push({
-    role:'assistant',
-    content:state.runnerOutput,
-    trace:state.runnerTrace,
-    steps:state.chatSteps.slice(),
-    meta:usedCode?('Code Mode ('+state.chatSteps.length+' step'+(state.chatSteps.length===1?'':'s')+')'):'direct'
-   })
+   const uContent=promptText.slice(0,16384)
+   const aContent=String(state.runnerOutput||'').trim().slice(0,16384)
+   if(uContent)state.chatMessages.push({role:'user',content:uContent})
+   if(aContent){
+    state.chatMessages.push({
+     role:'assistant',
+     content:aContent,
+     trace:state.runnerTrace,
+     steps:state.chatSteps.slice(),
+     meta:usedCode?('Code Mode ('+state.chatSteps.length+' step'+(state.chatSteps.length===1?'':'s')+')'):'direct'
+    })
+   }
    if(state.chatMessages.length>40)state.chatMessages=state.chatMessages.slice(-40)
   }
  }catch(err){
   if(controller.signal.aborted)return
-  state.runnerOnline=false
+  if(!usedCode)state.runnerOnline=false
   state.runnerStats='Request failed: '+err.message
  }finally{
   if(state.chatController===controller){
@@ -2108,7 +2107,7 @@ studio.addEventListener('click',e=>{
   if(paused)burstEnergy=0
   paint();return
  }
- if(d.action==='chat'){state.ws='runner';state.cmMode='prompt';paint('[data-runner="prompt"]');return}
+ if(d.action==='chat'){state.ws='runner';state.cmMode='prompt';refreshMcp();paint('[data-runner="prompt"]');return}
  if(d.action==='refresh'){syncAll();return}
  if(d.action==='probe-runner'){probeRunner();return}
  if(d.action==='mesh-add'){addMeshPeer();return}
@@ -2124,7 +2123,7 @@ studio.addEventListener('click',e=>{
  if('copyOutput' in d){copyText(state.runnerOutput,b);return}
  if(d.cmMode){state.cmMode=d.cmMode;state.cmError='';paint('[data-cm-mode="'+d.cmMode+'"]');if(d.cmMode!=='exec')probeRunner();return}
  if(d.recipe!=null){const r=state.sdk&&Array.isArray(state.sdk.recipes)?state.sdk.recipes[+d.recipe]:null;if(r&&typeof r.code==='string'){state.cmCode=r.code;state.cmOutput=null;state.cmError='';paint('[data-cm="code"]')}return}
- if(d.ws){state.ws=d.ws;paint('[data-ws="'+state.ws+'"]');if(state.ws==='runner'){loadSdk(false);if(state.cmMode!=='exec')probeRunner()}if(state.ws==='models')loadRecommend(false);return}
+ if(d.ws){state.ws=d.ws;paint('[data-ws="'+state.ws+'"]');if(state.ws==='runner'){loadSdk(false);refreshMcp();if(state.cmMode!=='exec')probeRunner()}if(state.ws==='models')loadRecommend(false);return}
  if(d.report!=null){state.reportIdx=+d.report;paint('[data-report="'+state.reportIdx+'"]');return}
  if(d.host!=null){state.activeHost=+d.host;state.activeKernel=0;state.reportIdx=0;state.ws='overview';paint('[data-ws="overview"]');return}
  if(d.model!=null){state.activeModel=+d.model;paint('[data-model="'+state.activeModel+'"]');return}
@@ -2170,9 +2169,9 @@ studio.addEventListener('change',e=>{
   paint('[data-chat-opt="autoCode"]')
   return
  }
- if(e.target.dataset.mcpIn==='transport'){
-  state.mcpAddTransport=e.target.value
-  paint('[data-mcp-in="transport"]')
+ if(e.target.dataset.chatOpt==='allowMcp'){
+  state.allowMcp=!!e.target.checked
+  paint('[data-chat-opt="allowMcp"]')
   return
  }
  if(e.target.dataset.mesh==='peer'){
