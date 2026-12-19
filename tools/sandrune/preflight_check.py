@@ -402,10 +402,11 @@ def check_cross_layer_invariants(errors: list[str], strict_invariants: bool = Fa
         else:
             ok("Mesa Honeykrisp patch has 0 debug-only assert()/pack_assert() calls")
 
-    # 3. Hard gate: Virtual MmTypeA ID parity across ggml_type_ids.glsl, verify_agx_pipeline.py, and ggml-vulkan.cpp (D1-04/D7-01)
+    # 3. Hard gate: Virtual MmTypeA ID parity across ggml_type_ids.glsl, verify_agx_pipeline.py, ggml-vulkan-types.h, and ggml-vulkan.cpp (D1-04/D7-01)
     ids_glsl = REPO / "ggml/src/ggml-vulkan/vulkan-shaders/ggml_type_ids.glsl"
     agx_ver = REPO / "tools/sandrune/verify_agx_pipeline.py"
     vk_cpp = REPO / "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
+    vk_types = REPO / "ggml/src/ggml-vulkan/ggml-vulkan-types.h"
     if ids_glsl.is_file() and agx_ver.is_file() and vk_cpp.is_file():
         glsl_ids = {
             m.group(1): int(m.group(2))
@@ -416,21 +417,28 @@ def check_cross_layer_invariants(errors: list[str], strict_invariants: bool = Fa
             for m in re.finditer(r'"(GGML_TYPE_\w+_SB\d+)":\s*(\d+)', agx_ver.read_text(encoding="utf-8"))
         }
         vk_txt = vk_cpp.read_text(encoding="utf-8")
+        vk_types_txt = vk_types.read_text(encoding="utf-8") if vk_types.is_file() else ""
         id_issues: list[str] = []
         if glsl_ids != py_ids:
             id_issues.append(f"ggml_type_ids.glsl {glsl_ids} != verify_agx_pipeline.py {py_ids}")
         for name, val in sorted(glsl_ids.items()):
-            if f"{val}u" not in vk_txt:
-                id_issues.append(f"{name}={val}u not referenced in ggml-vulkan.cpp")
+            vk_const = name.replace("GGML_TYPE_", "GGML_VK_TYPE_", 1)
+            defined_in_types = re.search(rf"\b{vk_const}\s*=\s*{val}u\b", vk_types_txt) is not None
+            used_via_traits = (
+                defined_in_types
+                and re.search(r"ggml_vk_soa_layout_traits_for\([^)]*\)\.mm_type_a\b", vk_txt) is not None
+            )
+            if f"{val}u" not in vk_txt and not used_via_traits:
+                id_issues.append(f"{name}={val}u not referenced in ggml-vulkan.cpp or GGML_VK_TYPE_* traits")
         if id_issues:
             fail(errors, "Virtual MmTypeA ID parity failed: " + "; ".join(id_issues))
         else:
             ok(f"Virtual MmTypeA ID parity verified ({len(glsl_ids)} SB IDs)")
 
-    # 4. SoA layout exhaustiveness in ggml_vk_soa_sb_bytes (D7-01/P2-28)
-    vk_types = REPO / "ggml/src/ggml-vulkan/ggml-vulkan-types.h"
+    # 4. SoA layout exhaustiveness in ggml_vk_soa_sb_bytes / ggml_vk_soa_layout_traits_for (D7-01/P2-28)
     if vk_types.is_file() and vk_cpp.is_file():
-        m_enum = re.search(r"enum class vk_soa_layout\s*:[^{]*\{([^}]+)\}", vk_types.read_text(encoding="utf-8"))
+        vk_types_txt = vk_types.read_text(encoding="utf-8")
+        m_enum = re.search(r"enum class vk_soa_layout\s*:[^{]*\{([^}]+)\}", vk_types_txt)
         if m_enum:
             members = [
                 tok.split("=")[0].strip()
@@ -440,11 +448,19 @@ def check_cross_layer_invariants(errors: list[str], strict_invariants: bool = Fa
             non_none = [m for m in members if m and m != "NONE"]
             vk_txt = vk_cpp.read_text(encoding="utf-8")
             m_sb = re.search(r"ggml_vk_soa_sb_bytes\s*\([^)]*\)\s*\{(.*?)\n\}", vk_txt, re.S)
-            missing_sb = [m for m in non_none if not m_sb or f"vk_soa_layout::{m}" not in m_sb.group(1)]
-            if missing_sb:
-                fail(errors, f"ggml_vk_soa_sb_bytes missing vk_soa_layout case(s): {', '.join(missing_sb)}")
+            sb_body = m_sb.group(1) if m_sb else ""
+            if "ggml_vk_soa_layout_traits_for" in sb_body:
+                m_tr = re.search(r"ggml_vk_soa_layout_traits_for\s*\([^)]*\)\s*\{(.*?)\n\}", vk_types_txt, re.S)
+                check_body = m_tr.group(1) if m_tr else ""
+                check_label = "ggml_vk_soa_layout_traits_for"
             else:
-                ok(f"ggml_vk_soa_sb_bytes covers all {len(non_none)} vk_soa_layout members")
+                check_body = sb_body
+                check_label = "ggml_vk_soa_sb_bytes"
+            missing_sb = [m for m in non_none if f"vk_soa_layout::{m}" not in check_body]
+            if missing_sb:
+                fail(errors, f"{check_label} missing vk_soa_layout case(s): {', '.join(missing_sb)}")
+            else:
+                ok(f"{check_label} covers all {len(non_none)} vk_soa_layout members")
 
     # 5. Cross-PR tracked invariants (WARN on origin/main until Wave 1/2B land; FAIL under --strict-invariants)
     # (a) Engram v2 Registry::attach / Registry::detach pairing (D3-01)
