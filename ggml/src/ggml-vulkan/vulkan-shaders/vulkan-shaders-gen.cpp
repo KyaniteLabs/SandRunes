@@ -330,7 +330,10 @@ static bool generate_dep_file = true;
 void decrement_compile_count(uint32_t * count) {
     if (count) {
         std::lock_guard<std::mutex> guard(compile_count_mutex);
-        assert(compile_count > 0);
+        if (compile_count == 0) {
+            std::cerr << "vulkan-shaders-gen: internal error: compile_count underflow\n";
+            std::abort();
+        }
         compile_count--;
         compile_count_cond.notify_all();
     }

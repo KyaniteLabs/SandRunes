@@ -2355,6 +2355,29 @@ def _exec_cpp_block(body: str, env: dict[str, Any]) -> tuple[bool, Any]:
                         return True, val
             continue
 
+        # Handle `return { e0, e1, e2, e3 };` for vk_effective_mm_layout
+        if m := re.match(r"^return\s*\{([\s\S]+)\}\s*;$", stmt):
+            raw_elems = m.group(1)
+            parts: list[str] = []
+            depth = 0
+            cur_s = 0
+            for idx, ch in enumerate(raw_elems):
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    depth -= 1
+                elif ch == "," and depth == 0:
+                    parts.append(raw_elems[cur_s:idx].strip())
+                    cur_s = idx + 1
+            parts.append(raw_elems[cur_s:].strip())
+            vals = [eval_ast(parse_expr_str(p), env) for p in parts if p]
+            return True, {
+                "eff_bk": int(vals[0]),
+                "alias_buf_a": bool(vals[1]),
+                "banks": int(vals[2]),
+                "shmem_bytes": int(vals[3]),
+            }
+
         # Handle `return EXPR;`
         if m := re.match(r"^return\s+([\s\S]+);$", stmt):
             return True, eval_ast(parse_expr_str(m.group(1)), env)
@@ -2382,7 +2405,7 @@ def _exec_cpp_block(body: str, env: dict[str, Any]) -> tuple[bool, Any]:
 
         # Handle `[static] [const] TYPE VAR = EXPR;`
         if m := re.match(
-            r"^(?:static\s+)?(?:const\s+|constexpr\s+)?(?:bool|uint32_t|int|size_t|std::vector<uint32_t>)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([\s\S]+);$",
+            r"^(?:static\s+)?(?:const\s+|constexpr\s+)?(?:bool|uint32_t|int|size_t|std::vector<uint32_t>|vk_effective_mm_layout)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([\s\S]+);$",
             stmt,
         ):
             env[m.group(1)] = eval_ast(parse_expr_str(m.group(2)), env)
@@ -2425,7 +2448,7 @@ def _extract_cpp_runtime(cpp_src: str) -> dict[str, Callable[..., Any]]:
     def _get_fn_body(fn_name: str) -> tuple[list[str], str]:
         hdr, body = extract_brace_block(
             clean,
-            rf"static\s+(?:inline\s+)?(?:bool|uint32_t)\s+{fn_name}\s*\(([^)]*)\)\s*\{{",
+            rf"static\s+(?:inline\s+)?(?:bool|uint32_t|vk_effective_mm_layout)\s+{fn_name}\s*\(([^)]*)\)\s*\{{",
         )
         m_p = re.search(r"\(([^)]*)\)", hdr)
         params: list[str] = []
@@ -2443,6 +2466,8 @@ def _extract_cpp_runtime(cpp_src: str) -> dict[str, Callable[..., Any]]:
     _, bk64_safe_body = _get_fn_body("ggml_vk_agx_bk64_safe")
     pp_elig_params, pp_elig_body = _get_fn_body("ggml_vk_agx_bk32_pingpong_eligible")
     pref_elig_params, pref_elig_body = _get_fn_body("ggml_vk_agx_prefetch_b_eligible")
+    _, lut_fn_body = _get_fn_body("ggml_vk_quant_lut_bytes")
+    _, eff_mm_body = _get_fn_body("ggml_vk_effective_mm_layout")
     _, shmem_body = _get_fn_body("ggml_vk_matmul_shmem_support")
 
     # Extract `agx_pad0_sp`, `create_mm_pipelines` clamping & `apply_agx_pipe_spec`
@@ -2458,21 +2483,21 @@ def _extract_cpp_runtime(cpp_src: str) -> dict[str, Callable[..., Any]]:
         r"auto\s+apply_agx_pipe_spec\s*=\s*\[&\]\s*\(std::vector<uint32_t>&\s+spec\)\s*\{",
     )
 
-    # Extract `switch (src0_type)` LUT size table from shmem_body so lut_size is parsed too
-    m_sw = re.search(r"uint32_t\s+lut_size\s*=\s*0;\s*switch\s*\(\s*src0_type\s*\)\s*\{([\s\S]*?)\}", shmem_body)
-    require(m_sw is not None, "Missing lut_size switch in ggml_vk_matmul_shmem_support")
+    # Extract `switch (src0_type)` LUT size table from ggml_vk_quant_lut_bytes
+    m_sw = re.search(r"switch\s*\(\s*src0_type\s*\)\s*\{([\s\S]*?)\}", lut_fn_body)
+    require(m_sw is not None, "Missing switch in ggml_vk_quant_lut_bytes")
     lut_table: dict[int, int] = {}
     pending_cases: list[int] = []
     for ln in m_sw.group(1).splitlines():  # type: ignore[union-attr]
         ln = ln.strip()
         if mc := re.match(r"^case\s+(GGML_TYPE_[A-Z0-9_]+)\s*:$", ln):
             pending_cases.append(GGML_TYPES[mc.group(1)])
-        elif ml := re.match(r"^lut_size\s*=\s*([^;]+);$", ln):
+        elif ml := re.match(r"^return\s+([^;]+);$", ln):
             val = int(eval_ast(parse_expr_str(ml.group(1)), {"sizeof": lambda _: 4, "float": "float"}))
             for c in pending_cases:
                 lut_table[c] = val
             pending_cases.clear()
-    shmem_body_no_sw = shmem_body[: m_sw.start()] + shmem_body[m_sw.end() :]  # type: ignore[union-attr]
+    shmem_body_no_sw = shmem_body
 
     def _make_cpp_eval(env_vars: dict[str, str | None]) -> dict[str, Callable[..., Any]]:
         def _getenv(k: str) -> str | None:
@@ -2481,10 +2506,22 @@ def _extract_cpp_runtime(cpp_src: str) -> dict[str, Callable[..., Any]]:
         def _atoi(s: str | None) -> int:
             return int(s) if s is not None else 0
 
+        def _env_is_enabled(k: str, default_val: bool = False) -> bool:
+            s = env_vars.get(k)
+            if s is None or s == "":
+                return default_val
+            if s == "1":
+                return True
+            if s == "0":
+                return False
+            return default_val
+
         base_env: dict[str, Any] = {
             **GGML_TYPES,
             "getenv": _getenv,
             "atoi": _atoi,
+            "ggml_vk_env_is_enabled": _env_is_enabled,
+            "ggml_vk_quant_lut_bytes": lambda t: lut_table.get(int(t), 0),
             "sizeof": lambda _: 2,  # ggml_fp16_t = 2, uint16_t = 2 (float handled as 4 below)
             "VK_VENDOR_ID_INTEL": 0x8086,
             "vk::DriverId::eIntelProprietaryWindows": 5,
@@ -2556,26 +2593,40 @@ def _extract_cpp_runtime(cpp_src: str) -> dict[str, Callable[..., Any]]:
             _, v = _exec_cpp_block(pref_elig_body, e)
             return bool(v)
 
-        def shmem_support(dev: dict[str, Any], wt: list[int], mul_mat_id: bool, src0_type: int) -> dict[str, Any]:
+        def eff_mm_layout(
+            dev: dict[str, Any], wt: list[int], mul_mat_id: bool, f16acc: bool, src0_type: int, src1_type: int
+        ) -> dict[str, Any]:
             e = {
                 **base_env,
-                "device": dev, "warptile": list(wt), "mul_mat_id": mul_mat_id, "src0_type": src0_type,
-                "lut_size": lut_table.get(src0_type, 0),
+                "device": dev, "warptile": list(wt), "mul_mat_id": mul_mat_id,
+                "f16acc": f16acc, "src0_type": src0_type, "src1_type": src1_type,
                 "ggml_vk_is_apple_agx_tuned": is_agx_tuned,
                 "ggml_vk_agx_tuning_disabled": agx_tuning_disabled,
                 "ggml_vk_agx_bk32_pingpong_eligible": pp_eligible,
                 "ggml_vk_agx_bk64_safe": bk64_safe,
             }
+            ret, val = _exec_cpp_block(eff_mm_body, e)
+            require(ret and isinstance(val, dict), "ggml_vk_effective_mm_layout did not return struct")
+            return val
+
+        def shmem_support(dev: dict[str, Any], wt: list[int], mul_mat_id: bool, src0_type: int) -> dict[str, Any]:
+            lf16 = eff_mm_layout(dev, wt, mul_mat_id, True, src0_type, GGML_TYPES["GGML_TYPE_F16"])
+            lf32 = eff_mm_layout(dev, wt, mul_mat_id, False, src0_type, GGML_TYPES["GGML_TYPE_F16"])
+            e = {
+                **base_env,
+                "device": dev, "warptile": list(wt), "mul_mat_id": mul_mat_id, "src0_type": src0_type,
+                "ggml_vk_effective_mm_layout": eff_mm_layout,
+            }
             ret, val = _exec_cpp_block(shmem_body_no_sw, e)
             require(ret, "ggml_vk_matmul_shmem_support did not return")
             return {
                 "supported": bool(val),
-                "eff_bk_f16": int(e["eff_bk_f16"]),
-                "eff_bk_f32": int(e["eff_bk_f32"]),
-                "total_f16": int(e["total_f16"]),
-                "total_f32": int(e["total_f32"]),
+                "eff_bk_f16": int(lf16["eff_bk"]),
+                "eff_bk_f32": int(lf32["eff_bk"]),
+                "total_f16": int(lf16["shmem_bytes"]),
+                "total_f32": int(lf32["shmem_bytes"]),
                 "total_size": int(e["total_size"]),
-                "pingpong_f16": bool(e["pingpong_f16"]),
+                "pingpong_f16": bool(lf16["banks"] == 2),
             }
 
         def build_pipeline_spec(dev: dict[str, Any], tc: dict[str, Any], key: dict[str, Any]) -> dict[str, Any]:
@@ -2587,6 +2638,7 @@ def _extract_cpp_runtime(cpp_src: str) -> dict[str, Callable[..., Any]]:
                 "ggml_vk_agx_bk64_safe": bk64_safe,
                 "ggml_vk_agx_bk32_pingpong_eligible": pp_eligible,
                 "ggml_vk_agx_prefetch_b_eligible": pref_eligible,
+                "ggml_vk_effective_mm_layout": eff_mm_layout,
             }
             _exec_cpp_block(clamp_block, e)
             spec = list(tc_local["warptile"][:11]) + [1, 0, 0]
@@ -2616,13 +2668,19 @@ def verify_cpp_extraction(cpp_src: str) -> None:
     """Proof 4: Verify extracted C++ predicates, Honeykrisp-only gating, FP32 64x64 shmem, and SpecId wiring."""
     factory = _extract_cpp_runtime(cpp_src)["factory"]
 
-    def make_dev(driver_id: int, max_shmem: int = 32768) -> dict[str, Any]:
+    def make_dev(driver_id: int, max_shmem: int = 32768, env: dict[str, str] | None = None) -> dict[str, Any]:
+        ev = env or {}
         return {
             "driver_id": driver_id,
             "vendor_id": 0x106B,
             "coopmat_support": True,
             "coopmat2": False,
             "fp16": True,
+            "tunables": {
+                "agx_tuning_disabled": ev.get("GGML_VK_DISABLE_AGX_TUNING") == "1",
+                "agx_bk32_pingpong": ev.get("GGML_VK_AGX_BK32_PINGPONG") == "1",
+                "agx_prefetch_b": ev.get("GGML_VK_AGX_PREFETCH_B") == "1",
+            },
             "properties": {"limits": {"maxComputeSharedMemorySize": max_shmem}},
         }
 
@@ -2638,14 +2696,15 @@ def verify_cpp_extraction(cpp_src: str) -> None:
     require(not rt_zero["pp_enabled"]() and not rt_zero["pref_enabled"](), "Env '0' must disable both predicates")
 
     # 2. P2-4 Honeykrisp-only gating (driver 26 admitted; KosmicKrisp driver 28 with AGX tuning REJECTED)
-    rt_both = factory({
+    env_both = {
         "GGML_VK_AGX_BK32_PINGPONG": "1",
         "GGML_VK_AGX_PREFETCH_B": "1",
         "GGML_VK_KOSMICKRISP_AGX_TUNING": "1",
-    })
-    hk_dev = make_dev(26)
-    kk_dev = make_dev(28)
-    nv_dev = make_dev(4)
+    }
+    rt_both = factory(env_both)
+    hk_dev = make_dev(26, env=env_both)
+    kk_dev = make_dev(28, env=env_both)
+    nv_dev = make_dev(4, env=env_both)
 
     require(rt_both["pp_eligible"](hk_dev, wt_128, False, True, GGML_TYPES["GGML_TYPE_Q8_0"], GGML_TYPES["GGML_TYPE_F16"]),
             "Honeykrisp (26) 128x128 Q8_0 f16acc must be ping-pong eligible")
@@ -2677,7 +2736,7 @@ def verify_cpp_extraction(cpp_src: str) -> None:
     require(sh_m_32k["eff_bk_f32"] == 64, f"P2-5: Expected 64x64 eff_bk_f32=64, got {sh_m_32k['eff_bk_f32']}")
     require(sh_m_32k["total_f32"] == 17408 and sh_m_32k["total_size"] == 17408,
             f"P2-5: Expected 64x64 FP32 shmem=17408 B, got {sh_m_32k}")
-    sh_m_16k = rt_both["shmem_support"](make_dev(26, 16384), wt_64, False, GGML_TYPES["GGML_TYPE_Q8_0"])
+    sh_m_16k = rt_both["shmem_support"](make_dev(26, 16384, env=env_both), wt_64, False, GGML_TYPES["GGML_TYPE_Q8_0"])
     require(not sh_m_16k["supported"], "P2-5: 64x64 requiring 17408 B for FP32 MUST be rejected under 16384 B limit")
 
     # 5. SpecId 18 / 19 builder & BK=32 clamping
@@ -2690,9 +2749,11 @@ def verify_cpp_extraction(cpp_src: str) -> None:
     require(len(pp_res["spec"]) >= 20 and pp_res["spec"][18] == 0 and pp_res["spec"][19] == 1,
             f"Expected spec[18]=0, spec[19]=1, got {pp_res['spec']}")
 
-    rt_pref_only = factory({"GGML_VK_AGX_PREFETCH_B": "1"})
+    env_pref = {"GGML_VK_AGX_PREFETCH_B": "1"}
+    rt_pref_only = factory(env_pref)
+    hk_pref_dev = make_dev(26, env=env_pref)
     pref_res = rt_pref_only["build_pipeline_spec"](
-        hk_dev, {"warptile": wt_128, "align": 64},
+        hk_pref_dev, {"warptile": wt_128, "align": 64},
         {"type_a": GGML_TYPES["GGML_TYPE_Q8_0"], "type_b": GGML_TYPES["GGML_TYPE_F16"], "mul_mat_id": False, "f16acc": True},
     )
     require(pref_res["agx_prefetch_b"] and not pref_res["agx_bk32_pp"], "Expected prefetch_b active")
@@ -2907,8 +2968,8 @@ def run_negative_mutation_tests(mm_src: str, funcs_src: str, cpp_src: str) -> No
     def _mut_bypass_env_getter() -> None:
         m_cpp = _apply_sub(
             cpp_src,
-            'getenv("GGML_VK_AGX_BK32_PINGPONG") != nullptr && atoi(getenv("GGML_VK_AGX_BK32_PINGPONG")) != 0;',
-            "true;",
+            'return ggml_vk_env_is_enabled("GGML_VK_AGX_BK32_PINGPONG", false);',
+            "return true;",
             "bypass opt-in env-var getter",
         )
         verify_cpp_extraction(m_cpp)
@@ -2916,8 +2977,8 @@ def run_negative_mutation_tests(mm_src: str, funcs_src: str, cpp_src: str) -> No
     def _mut_remove_honeykrisp_gate() -> None:
         m_cpp = _apply_sub(
             cpp_src,
-            "if (!ggml_vk_is_honeykrisp(device->driver_id) || ggml_vk_agx_tuning_disabled()) {\n        return false;\n    }\n    if (!f16acc",
-            "if (!ggml_vk_is_apple_agx_tuned(device->driver_id) || ggml_vk_agx_tuning_disabled()) {\n        return false;\n    }\n    if (!f16acc",
+            "if (!ggml_vk_is_honeykrisp(device->driver_id) || device->tunables.agx_tuning_disabled) {\n        return false;\n    }\n    if (!f16acc",
+            "if (!ggml_vk_is_apple_agx_tuned(device->driver_id) || device->tunables.agx_tuning_disabled) {\n        return false;\n    }\n    if (!f16acc",
             "remove ggml_vk_is_honeykrisp gate (allow KosmicKrisp)",
         )
         verify_cpp_extraction(m_cpp)
@@ -2925,8 +2986,8 @@ def run_negative_mutation_tests(mm_src: str, funcs_src: str, cpp_src: str) -> No
     def _mut_remove_honeykrisp_gate_pref() -> None:
         m_cpp = _apply_sub(
             cpp_src,
-            "if (!ggml_vk_is_honeykrisp(device->driver_id) || ggml_vk_agx_tuning_disabled()) {\n        return false;\n    }\n    if (ggml_vk_agx_bk32_pingpong_eligible",
-            "if (!ggml_vk_is_apple_agx_tuned(device->driver_id) || ggml_vk_agx_tuning_disabled()) {\n        return false;\n    }\n    if (ggml_vk_agx_bk32_pingpong_eligible",
+            "if (!ggml_vk_is_honeykrisp(device->driver_id) || device->tunables.agx_tuning_disabled) {\n        return false;\n    }\n    if (ggml_vk_agx_bk32_pingpong_eligible",
+            "if (!ggml_vk_is_apple_agx_tuned(device->driver_id) || device->tunables.agx_tuning_disabled) {\n        return false;\n    }\n    if (ggml_vk_agx_bk32_pingpong_eligible",
             "remove ggml_vk_is_honeykrisp gate in prefetch_b (allow KosmicKrisp)",
         )
         verify_cpp_extraction(m_cpp)
@@ -2934,9 +2995,9 @@ def run_negative_mutation_tests(mm_src: str, funcs_src: str, cpp_src: str) -> No
     def _mut_corrupt_fp32_bk() -> None:
         m_cpp = _apply_sub(
             cpp_src,
-            "const uint32_t eff_bk_f32 = (agx_pad0_sh && base_bk == 64 && is_128x128) ? 32u : base_bk;",
-            "const uint32_t eff_bk_f32 = (agx_pad0_sh && eff_bk_f16 == 64 && is_128x128) ? 32u : eff_bk_f16;",
-            "corrupt FP32 BK accounting via eff_bk_f16",
+            "const bool clamp_128 = agx_pad0_sh && base_bk == 64 && is_128x128 && (!f16acc || mul_mat_id);",
+            "const bool clamp_128 = agx_pad0_sh && base_bk == 64 && is_128x128 && (f16acc || mul_mat_id);",
+            "corrupt FP32 BK accounting by inverting !f16acc",
         )
         verify_cpp_extraction(m_cpp)
 

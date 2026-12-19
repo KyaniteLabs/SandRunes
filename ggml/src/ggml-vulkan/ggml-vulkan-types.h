@@ -283,6 +283,30 @@ struct vk_pipeline_struct {
 
 typedef std::weak_ptr<vk_pipeline_struct> vk_pipeline_ref;
 
+// Virtual shader-only MmTypeA IDs - must match vulkan-shaders/ggml_type_ids.glsl.
+static constexpr uint32_t GGML_VK_TYPE_Q1_0_SB8   = 141u;
+static constexpr uint32_t GGML_VK_TYPE_Q8_0_SB8   = 142u;
+static constexpr uint32_t GGML_VK_TYPE_Q6_K_SB8   = 143u;
+static constexpr uint32_t GGML_VK_TYPE_Q4_0_SB8   = 144u;
+static constexpr uint32_t GGML_VK_TYPE_MXFP4_SB16 = 145u;
+
+static_assert(GGML_VK_TYPE_Q1_0_SB8   > static_cast<uint32_t>(GGML_TYPE_COUNT));
+static_assert(GGML_VK_TYPE_Q8_0_SB8   > static_cast<uint32_t>(GGML_TYPE_COUNT));
+static_assert(GGML_VK_TYPE_Q6_K_SB8   > static_cast<uint32_t>(GGML_TYPE_COUNT));
+static_assert(GGML_VK_TYPE_Q4_0_SB8   > static_cast<uint32_t>(GGML_TYPE_COUNT));
+static_assert(GGML_VK_TYPE_MXFP4_SB16 > static_cast<uint32_t>(GGML_TYPE_COUNT));
+static_assert(GGML_VK_TYPE_Q1_0_SB8 != GGML_VK_TYPE_Q8_0_SB8 &&
+              GGML_VK_TYPE_Q1_0_SB8 != GGML_VK_TYPE_Q6_K_SB8 &&
+              GGML_VK_TYPE_Q1_0_SB8 != GGML_VK_TYPE_Q4_0_SB8 &&
+              GGML_VK_TYPE_Q1_0_SB8 != GGML_VK_TYPE_MXFP4_SB16 &&
+              GGML_VK_TYPE_Q8_0_SB8 != GGML_VK_TYPE_Q6_K_SB8 &&
+              GGML_VK_TYPE_Q8_0_SB8 != GGML_VK_TYPE_Q4_0_SB8 &&
+              GGML_VK_TYPE_Q8_0_SB8 != GGML_VK_TYPE_MXFP4_SB16 &&
+              GGML_VK_TYPE_Q6_K_SB8 != GGML_VK_TYPE_Q4_0_SB8 &&
+              GGML_VK_TYPE_Q6_K_SB8 != GGML_VK_TYPE_MXFP4_SB16 &&
+              GGML_VK_TYPE_Q4_0_SB8 != GGML_VK_TYPE_MXFP4_SB16,
+              "GGML_VK_TYPE_* virtual MmTypeA IDs must be pairwise distinct");
+
 enum class vk_soa_layout : uint8_t {
     NONE       = 0,
     Q1_0_SB8   = 1,
@@ -296,9 +320,16 @@ enum class vk_soa_layout : uint8_t {
     IQ3_S_SB8   = 9,
 };
 
+enum class vk_soa_range_state : uint8_t {
+    PACKED    = 0,
+    UNPACKING = 1,
+    WRITING   = 2,
+};
+
 struct vk_soa_range {
     size_t end_offset = 0;
     vk_soa_layout layout = vk_soa_layout::NONE;
+    vk_soa_range_state state = vk_soa_range_state::PACKED;
 };
 
 struct vk_matmul_pipeline_key {
@@ -816,6 +847,115 @@ enum fused_mmv_layout {
     FUSED_MMV_LAYOUT_COUNT = 12,
 };
 
+struct vk_soa_layout_traits {
+    ggml_type        base_type;
+    size_t           sb_bytes;
+    uint32_t         mm_type_a;
+    bool             uses_spec17;
+    fused_mmv_layout fused_mmv;
+    const char *     name;
+};
+
+static constexpr vk_soa_layout_traits ggml_vk_soa_layout_traits_for(vk_soa_layout layout) {
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch-enum"
+#endif
+    switch (layout) {
+        case vk_soa_layout::NONE:
+            return { GGML_TYPE_COUNT, 0u, 0u, false, FUSED_MMV_LAYOUT_COUNT, "NONE" };
+        case vk_soa_layout::Q1_0_SB8:
+            return { GGML_TYPE_Q1_0, 144u, GGML_VK_TYPE_Q1_0_SB8, false, FUSED_MMV_LAYOUT_COUNT, "Q1_0_SB8" };
+        case vk_soa_layout::Q8_0_SB8:
+            return { GGML_TYPE_Q8_0, 272u, GGML_VK_TYPE_Q8_0_SB8, false, FUSED_MMV_LAYOUT_Q8_0_SB8, "Q8_0_SB8" };
+        case vk_soa_layout::IQ4_XS_SB2:
+            return { GGML_TYPE_IQ4_XS, 272u, 0u, true, FUSED_MMV_LAYOUT_COUNT, "IQ4_XS_SB2" };
+        case vk_soa_layout::Q6_K_SB8:
+            return { GGML_TYPE_Q6_K, 1680u, GGML_VK_TYPE_Q6_K_SB8, false, FUSED_MMV_LAYOUT_Q6_K_SB8, "Q6_K_SB8" };
+        case vk_soa_layout::Q4_0_SB8:
+            return { GGML_TYPE_Q4_0, 144u, GGML_VK_TYPE_Q4_0_SB8, false, FUSED_MMV_LAYOUT_Q4_0_SB8, "Q4_0_SB8" };
+        case vk_soa_layout::IQ4_NL_SB8:
+            return { GGML_TYPE_IQ4_NL, 144u, 0u, true, FUSED_MMV_LAYOUT_IQ4_NL_SB8, "IQ4_NL_SB8" };
+        case vk_soa_layout::MXFP4_SB16:
+            return { GGML_TYPE_MXFP4, 272u, GGML_VK_TYPE_MXFP4_SB16, false, FUSED_MMV_LAYOUT_COUNT, "MXFP4_SB16" };
+        case vk_soa_layout::IQ3_XXS_SB8:
+            return { GGML_TYPE_IQ3_XXS, 784u, 0u, true, FUSED_MMV_LAYOUT_COUNT, "IQ3_XXS_SB8" };
+        case vk_soa_layout::IQ3_S_SB8:
+            return { GGML_TYPE_IQ3_S, 880u, 0u, true, FUSED_MMV_LAYOUT_COUNT, "IQ3_S_SB8" };
+    }
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+    return { GGML_TYPE_COUNT, 0u, 0u, false, FUSED_MMV_LAYOUT_COUNT, "UNKNOWN" };
+}
+
+static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::Q1_0_SB8).sb_bytes == 144u);
+static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::Q8_0_SB8).sb_bytes == 272u);
+static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::IQ4_XS_SB2).sb_bytes == 272u);
+static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::Q6_K_SB8).sb_bytes == 1680u);
+static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::Q4_0_SB8).sb_bytes == 144u);
+static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::IQ4_NL_SB8).sb_bytes == 144u);
+static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::MXFP4_SB16).sb_bytes == 272u);
+static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::IQ3_XXS_SB8).sb_bytes == 784u);
+static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::IQ3_S_SB8).sb_bytes == 880u);
+static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::Q1_0_SB8).mm_type_a == 141u);
+static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::Q8_0_SB8).mm_type_a == 142u);
+static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::Q6_K_SB8).mm_type_a == 143u);
+static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::Q4_0_SB8).mm_type_a == 144u);
+static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::MXFP4_SB16).mm_type_a == 145u);
+
+// Per-device snapshot of Vulkan tuning env vars (evaluated once at device init).
+struct vk_device_tunables {
+    bool     agx_tuning_disabled          = false;
+    bool     kosmickrisp_agx_tuning       = false;
+    bool     moe_tpe_tile_disabled        = false;
+    bool     f16_b_mmv_enabled            = true;
+    bool     apple_m4_experimental        = false;
+    bool     mm_norobust_disabled         = false;
+    uint32_t agx_id_bk                    = 32u;
+    bool     agx_prefetch_b               = false;
+    bool     agx_bk32_pingpong            = false;
+    bool     agx_roll_cm1                 = false;
+    bool     agx_small_m_large            = true;
+    bool     q1_0_popcnt_enabled          = true;
+    bool     disable_q1_0_sb8             = false;
+    bool     disable_q8_0_sb8             = false;
+    bool     disable_iq4_xs_sb2           = false;
+    int8_t   q6_k_sb8_override            = -1; // -1 unset, 0 disable, 1 force
+    int8_t   q4_0_sb8_override            = -1;
+    bool     disable_iq4_nl_sb8           = false;
+    bool     disable_mxfp4_sb16           = false;
+    int8_t   iq3_sb8_override             = -1;
+    bool     enable_q1_0_lut4             = false;
+    int32_t  q1_0_cm_min_n                = -1;
+    int32_t  q1_0_mm_min_n                = -1;
+    uint32_t q1_0_sg_size_req             = 0u;
+    uint32_t q1_0_bits_req                = 8u;
+    int8_t   mmid_batch_override          = -1; // -1 unset, 0 disable, 1 force
+    int8_t   push_desc_override           = -1;
+    int8_t   stream_k_override            = -1;
+    int8_t   mmvq_override                = -1;
+    bool     has_moe_vec_max_tpe          = false;
+    int64_t  moe_vec_max_tpe              = 0;
+    bool     disable_fa_flip              = false;
+    bool     force_fa_flip                = false;
+    bool     force_fa_flip_kvsep          = false;
+    bool     force_fa_flip_direct         = false;
+    bool     disable_fa_partial_gqa       = false;
+    bool     disable_fa_sparse            = false;
+    bool     disable_fa_qtok_fold         = false;
+    bool     disable_conv3d_split_k       = false;
+    bool     disable_conv2d_split_k       = false;
+    bool     disable_conv_halo            = false;
+    bool     disable_gdn_fusion           = false;
+    bool     disable_graph_replay         = false;
+    int8_t   mm_wide_p16_override         = -1; // -1 unset, 0 disable, 1 force
+    int8_t   l2_norm_subgroup_override    = -1;
+    bool     disable_gdn_chunked          = false;
+    bool     disable_gdn_chunk16          = false;
+    uint32_t keepalive_seconds            = 0u;
+};
+
 class vk_memory_logger;
 
 struct vk_device_struct {
@@ -939,6 +1079,8 @@ struct vk_device_struct {
 
     bool serialize_submissions {};
     bool limit_pending_work {};
+    bool warned_placeholder_cores {};
+    vk_device_tunables tunables {};
 
     const ggml_cgraph * diag_cgraph {};
     int diag_prev_start = -1;
@@ -1780,7 +1922,9 @@ struct ggml_backend_vk_buffer_context {
     std::string name;
     std::atomic<bool> has_soa_ranges{false};
     std::mutex soa_mutex;
-    std::map<size_t, vk_soa_range> soa_ranges; // [offset, end_offset) -> unified SoA layout
+    std::condition_variable soa_cv;
+    uint32_t soa_readers = 0; // Active host readers pinning PACKED ranges against unpack/overwrite
+    std::map<size_t, vk_soa_range> soa_ranges; // [offset, end_offset) -> unified SoA layout + FSM state
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
         device(device),

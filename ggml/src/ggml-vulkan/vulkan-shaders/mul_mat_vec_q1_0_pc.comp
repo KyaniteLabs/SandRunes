@@ -147,7 +147,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
                     }
                 }
             }
-        } else {
+        } else if (SG_SIZE == 64u) {
             const uint sb_off  = tid >> 5u;
             const uint qs_lane = tid & 31u;
             const uint d_lane  = (tid >> 2u) & 7u;
