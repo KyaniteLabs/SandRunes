@@ -120,7 +120,9 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false,
         // optional cryptographic binding for MiniCPM5 .kloop v3 virtual-slot caches
-        const std::array<uint8_t, 32> * v3_state_binding = nullptr);
+        const std::array<uint8_t, 32> * v3_state_binding = nullptr,
+        // optional pre-resolved SANDRUNE_KV_POLICY path ("" = explicitly none, nullptr = env fallback)
+                 const char *   kv_policy_path = nullptr);
 
     ~llama_kv_cache() = default;
 

@@ -73,7 +73,8 @@ std::filesystem::path get_server_exec_path() {
         // resolve any symlinks to get absolute path
         try {
             return std::filesystem::canonical(std::filesystem::path(small_path));
-        } catch (...) {
+        } catch (const std::exception & e) {
+            SRV_WRN("failed to canonicalize executable path '%s': %s\n", small_path, e.what());
             return std::filesystem::path(small_path);
         }
     } else {
@@ -82,7 +83,8 @@ std::filesystem::path get_server_exec_path() {
         if (_NSGetExecutablePath(buf.data(), &size) == 0) {
             try {
                 return std::filesystem::canonical(std::filesystem::path(buf.data()));
-            } catch (...) {
+            } catch (const std::exception & e) {
+                SRV_WRN("failed to canonicalize executable path '%s': %s\n", buf.data(), e.what());
                 return std::filesystem::path(buf.data());
             }
         }
@@ -1412,6 +1414,12 @@ bool server_addr_is_public(const std::string & addr) {
 }
 
 std::string server_resolve_public_addr(const std::string & host, bool allow_private) {
+    if (host.empty()) {
+        throw std::invalid_argument("cannot resolve empty host");
+    }
+    if (host.find('%') != std::string::npos || host.find_first_of("\r\n\t /\\@#?") != std::string::npos) {
+        throw std::invalid_argument("invalid characters in host: " + host);
+    }
     std::vector<std::string> addrs;
     httplib::hosted_at(host, addrs);
     if (addrs.empty()) {

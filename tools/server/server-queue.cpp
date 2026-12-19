@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <iterator>
+#include <stdexcept>
 #include <thread>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -111,6 +112,7 @@ void server_queue::pop_deferred_tasks(int id_slot) {
 void server_queue::wait_until_no_sleep() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     if (sleeping) {
+        wake_failed = false;
         if (!req_stop_sleeping) {
             QUE_DBG("%s", "requesting to stop sleeping\n");
             req_stop_sleeping = true;
@@ -118,8 +120,11 @@ void server_queue::wait_until_no_sleep() {
         }
         QUE_DBG("%s", "waiting until no sleep\n");
         condition_tasks.wait(lock, [&]{
-            return !sleeping;
+            return !sleeping || wake_failed || !running;
         });
+        if (sleeping) {
+            throw std::runtime_error("failed to wake server from sleeping state");
+        }
     }
     n_inflight++;
 }
@@ -328,28 +333,41 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             if (should_sleep()) {
                 QUE_INF("%s", "entering sleeping state\n");
                 sleeping = true;
+                wake_failed = false;
                 // Call order cb0 -> cb1 -> cb{N}
                 for (auto & cb : callback_sleeping_state) {
                     cb(true);
                 }
                 req_stop_sleeping = false;
-                // wait until we are requested to exit sleeping state
-                condition_tasks.wait(lock, [&]{
-                    return (!running || req_stop_sleeping);
-                });
-                if (!running) { // may changed during sleep
-                    break; // terminate
+                // stay in sleeping state until wake succeeds or queue terminates
+                while (running && sleeping) {
+                    condition_tasks.wait(lock, [&]{
+                        return (!running || req_stop_sleeping);
+                    });
+                    if (!running) { // may changed during sleep
+                        break; // terminate
+                    }
+                    QUE_INF("%s", "exiting sleeping state\n");
+                    req_stop_sleeping = false;
+                    // Call order cb{N} -> cb1 -> cb0
+                    bool wake_ok = true;
+                    for (size_t i = callback_sleeping_state.size(); i > 0; i--) {
+                        if (!callback_sleeping_state[i - 1](false)) {
+                            wake_ok = false;
+                            break;
+                        }
+                    }
+                    if (wake_ok) {
+                        wake_failed = false;
+                        sleeping = false;
+                        time_last_task = ggml_time_ms();
+                        condition_tasks.notify_all(); // notify wait_until_no_sleep()
+                    } else {
+                        wake_failed = true;
+                        condition_tasks.notify_all(); // unblock waiting requests with error
+                    }
                 }
-                QUE_INF("%s", "exiting sleeping state\n");
-                req_stop_sleeping = false;
-                // Call order cb{N} -> cb1 -> cb0
-                for (size_t i = callback_sleeping_state.size(); i > 0; i--) {
-                    callback_sleeping_state[i - 1](false);
-                }
-                sleeping = false;
-                time_last_task = ggml_time_ms();
-                condition_tasks.notify_all(); // notify wait_until_no_sleep()
-                break; // process new tasks
+                break; // process new tasks or terminate
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{

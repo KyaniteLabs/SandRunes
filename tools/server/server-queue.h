@@ -18,6 +18,7 @@ private:
     bool running  = false;
     bool sleeping = false;
     bool req_stop_sleeping = false;
+    bool wake_failed = false;
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
 
@@ -45,7 +46,7 @@ private:
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
-    std::vector<std::function<void(bool)>>    callback_sleeping_state;
+    std::vector<std::function<bool(bool)>>    callback_sleeping_state;
 
 public:
     ~server_queue() { worker_stop(); }
@@ -138,7 +139,8 @@ public:
     // entering sleep: queue.sleeping = true --> cb0(true) --> cb1(true) --> cb2(true)
     // leaving sleep: cb2(false) --> cb1(false) --> cb0(false) --> queue.sleeping = false
     // note: caller will hold mutex_tasks while calling the callbacks
-    void on_sleeping_state(std::function<void(bool)> callback) {
+    // callbacks return false on wake failure so sleeping remains true and retryable
+    void on_sleeping_state(std::function<bool(bool)> callback) {
         callback_sleeping_state.push_back(std::move(callback));
     }
 

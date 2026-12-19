@@ -117,10 +117,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 
         // Optional independent quantization for the QSA indexer cache (e.g. q4_0 while main KV is q8_0/f16).
         ggml_type idx_type_k = type_k;
-        const char * idx_type_env = std::getenv("SANDRUNE_QSA_INDEX_TYPE");
-        if (!idx_type_env || !idx_type_env[0]) {
-            idx_type_env = std::getenv("QWEN4OP_QSA_INDEX_TYPE");
-        }
+        const char * idx_type_env = sandrune_getenv_with_legacy("SANDRUNE_QSA_INDEX_TYPE", "QWEN4OP_QSA_INDEX_TYPE");
         if (idx_type_env && idx_type_env[0]) {
             const std::string s(idx_type_env);
             if      (s == "q4_0") idx_type_k = GGML_TYPE_Q4_0;

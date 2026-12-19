@@ -1,8 +1,10 @@
 #include "minicpm5-kloop-v3.h"
 #include "kyanite_sha256.hpp"
+#include "sandrune_io.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -355,14 +357,21 @@ KloopFormat detect_kloop_format(const uint8_t * data, size_t len, uint32_t * out
 }
 
 KloopFormat detect_kloop_format_file(const std::string & path, uint32_t * out_version) {
+    uint8_t peek[8] = {};
+    size_t got = 0u;
+#if !defined(_WIN32)
+    kyanite::io::ScopedFd sfd(kyanite::io::open_regular_nofollow_fd(path, "kloop v3 error [field=file]"));
+    got = kyanite::io::read_exact_fd(sfd.get(), peek, sizeof(peek), path, "kloop v3 error [field=file]");
+#else
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         detail::fail_msg("file", "cannot open adapter file: " + path);
     }
-    uint8_t peek[8] = {};
     in.read(reinterpret_cast<char *>(peek), static_cast<std::streamsize>(sizeof(peek)));
-    const std::streamsize got = in.gcount();
-    if (got < 8) {
+    const std::streamsize n = in.gcount();
+    got = (n > 0) ? static_cast<size_t>(n) : 0u;
+#endif
+    if (got < 8u) {
         if (out_version != nullptr) {
             *out_version = 0u;
         }
@@ -390,108 +399,30 @@ KloopFormat probe_kloop_adapter_header(const uint8_t * data, size_t len, const s
 }
 
 KloopFormat probe_kloop_adapter_file(const std::string & path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        detail::fail_msg("file", "cannot open adapter file: " + path);
-    }
     uint8_t peek[8] = {};
-    in.read(reinterpret_cast<char *>(peek), static_cast<std::streamsize>(sizeof(peek)));
-    const std::streamsize got = in.gcount();
-    if (got < 8) {
-        detail::fail_at("magic", 0u,
-            "truncated adapter header (< 8 bytes, got " + std::to_string(got) + ") in " + path);
-    }
-    return probe_kloop_adapter_header(peek, static_cast<size_t>(got), path);
-}
-
-std::vector<uint8_t> read_file_snapshot(const std::string & path) {
+    size_t got = 0u;
 #if !defined(_WIN32)
-    int open_flags = O_RDONLY;
-#ifdef O_NOFOLLOW
-    open_flags |= O_NOFOLLOW;
-#endif
-    const int fd = ::open(path.c_str(), open_flags);
-    if (fd < 0) {
-        detail::fail_msg("file", "cannot open adapter file: " + path);
-    }
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        ::close(fd);
-        detail::fail_msg("file", "adapter path is not a regular file: " + path);
-    }
-    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > KLOOP_V3_MAX_FILE_BYTES) {
-        ::close(fd);
-        detail::fail_at("file_length", 0u,
-            "file size exceeds 512 MiB limit (reported=" + std::to_string(st.st_size) + ")");
-    }
-    std::vector<uint8_t> buf;
-    buf.reserve(static_cast<size_t>(st.st_size));
-    uint8_t chunk[65536];
-    while (true) {
-        const ssize_t got = ::read(fd, chunk, sizeof(chunk));
-        if (got < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            ::close(fd);
-            detail::fail_msg("file", "I/O error reading adapter file: " + path);
-        }
-        if (got == 0) {
-            break;
-        }
-        const uint64_t new_size = static_cast<uint64_t>(buf.size()) + static_cast<uint64_t>(got);
-        if (new_size > KLOOP_V3_MAX_FILE_BYTES) {
-            ::close(fd);
-            detail::fail_at("file_length", static_cast<uint64_t>(buf.size()),
-                "file size exceeds 512 MiB limit while reading");
-        }
-        buf.insert(buf.end(), chunk, chunk + static_cast<size_t>(got));
-    }
-    ::close(fd);
-    return buf;
+    kyanite::io::ScopedFd sfd(kyanite::io::open_regular_nofollow_fd(path, "kloop v3 error [field=file]"));
+    got = kyanite::io::read_exact_fd(sfd.get(), peek, sizeof(peek), path, "kloop v3 error [field=file]");
 #else
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         detail::fail_msg("file", "cannot open adapter file: " + path);
     }
-
-    std::vector<uint8_t> buf;
-    in.seekg(0, std::ios::end);
-    const std::streamoff end_pos = in.tellg();
-    if (end_pos > 0) {
-        const uint64_t reported = static_cast<uint64_t>(end_pos);
-        if (reported > KLOOP_V3_MAX_FILE_BYTES) {
-            detail::fail_at("file_length", 0u,
-                "file size exceeds 512 MiB limit (reported=" + std::to_string(reported) + ")");
-        }
-        size_t reserve_sz = 0u;
-        if (detail::checked_to_size_t(reported, reserve_sz)) {
-            buf.reserve(reserve_sz);
-        }
-    }
-    in.seekg(0, std::ios::beg);
-    if (!in) {
-        detail::fail_msg("file", "failed to seek adapter file: " + path);
-    }
-
-    uint8_t chunk[65536];
-    while (in) {
-        in.read(reinterpret_cast<char *>(chunk), static_cast<std::streamsize>(sizeof(chunk)));
-        const std::streamsize got = in.gcount();
-        if (got > 0) {
-            const uint64_t new_size = static_cast<uint64_t>(buf.size()) + static_cast<uint64_t>(got);
-            if (new_size > KLOOP_V3_MAX_FILE_BYTES) {
-                detail::fail_at("file_length", static_cast<uint64_t>(buf.size()),
-                    "file size exceeds 512 MiB limit while reading");
-            }
-            buf.insert(buf.end(), chunk, chunk + static_cast<size_t>(got));
-        }
-    }
-    if (!in.eof()) {
-        detail::fail_msg("file", "I/O error reading adapter file: " + path);
-    }
-    return buf;
+    in.read(reinterpret_cast<char *>(peek), static_cast<std::streamsize>(sizeof(peek)));
+    const std::streamsize n = in.gcount();
+    got = (n > 0) ? static_cast<size_t>(n) : 0u;
 #endif
+    if (got < 8u) {
+        detail::fail_at("magic", 0u,
+            "truncated adapter header (< 8 bytes, got " + std::to_string(got) + ") in " + path);
+    }
+    return probe_kloop_adapter_header(peek, got, path);
+}
+
+std::vector<uint8_t> read_file_snapshot(const std::string & path) {
+    return kyanite::io::read_regular_file_bounded(
+        path, KLOOP_V3_MAX_FILE_BYTES, "kloop v3 error [field=file_length, offset=0]");
 }
 
 KloopV3Bundle parse_kloop_v3(const std::vector<uint8_t> & snapshot) {
@@ -1600,20 +1531,11 @@ void guard_pre_arch_selection(
             "explicit --override-kv for 'general.architecture' is forbidden when MINICPM5_LOOP_ADAPTER is set");
     }
 
-    // 2. If only LFM2_LOOP_ADAPTER is set and it points to a .kloop v3 file, forbid arch override and non-MiniCPM5.
+    // 2. If only LFM2_LOOP_ADAPTER is set, probe fail-closed via O_NOFOLLOW/S_ISREG
+    //    and if it is a .kloop v3 file, forbid arch override and non-MiniCPM5.
     if (!has_mcpm5_env && has_lfm2_env) {
-        bool lfm2_is_v3 = false;
-        {
-            std::ifstream in(env_lfm2_adapter, std::ios::binary);
-            if (in) {
-                uint8_t peek[8] = {};
-                in.read(reinterpret_cast<char *>(peek), static_cast<std::streamsize>(sizeof(peek)));
-                if (in.gcount() == 8 && detect_kloop_format(peek, sizeof(peek)) == KloopFormat::KLOP_V3) {
-                    lfm2_is_v3 = true;
-                }
-            }
-        }
-        if (lfm2_is_v3) {
+        const KloopFormat fmt = probe_kloop_adapter_file(env_lfm2_adapter);
+        if (fmt == KloopFormat::KLOP_V3) {
             if (has_arch_override) {
                 detail::fail_msg("kv_override",
                     "explicit --override-kv for 'general.architecture' is forbidden with .kloop v3");

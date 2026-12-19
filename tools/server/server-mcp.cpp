@@ -254,15 +254,26 @@ json server_mcp_transport::send_rpc(const json & request, const std::function<bo
     };
 
     std::string frame;
+    int consecutive_malformed = 0;
+    static constexpr int kMaxConsecutiveMalformed = 16;
     while (from_server.read(frame, stop, false)) {
         json reply;
         try {
             reply = json::parse(frame);
-        } catch (...) {
+            consecutive_malformed = 0;
+        } catch (const std::exception & e) {
+            consecutive_malformed++;
+            SRV_WRN("MCP '%s': skipping malformed JSON-RPC frame (%d/%d): %s\n",
+                name.c_str(), consecutive_malformed, kMaxConsecutiveMalformed, e.what());
+            if (consecutive_malformed >= kMaxConsecutiveMalformed) {
+                SRV_ERR("MCP '%s': aborting RPC after %d consecutive malformed frames\n",
+                    name.c_str(), consecutive_malformed);
+                break;
+            }
             if (std::chrono::steady_clock::now() >= deadline) {
                 break;
             }
-            continue; // skip malformed frame
+            continue;
         }
         // no id: a notification. mismatched id: a stale reply from a timed-out request (ids are monotonic, never a future one)
         if (!has_id || (reply.contains("id") && reply.at("id") == request.at("id"))) {
@@ -461,13 +472,31 @@ static std::vector<std::string> mcp_parent_env() {
     return env;
 }
 
-// parent env with the config overrides applied, in "KEY=VALUE" form
+// Minimal safe allowlist of parent environment keys inherited by MCP children.
+// Avoids leaking API keys, tokens, or credentials from the server process env.
+static bool mcp_is_safe_parent_env_key(const std::string & key) {
+    static const char * const kAllow[] = {
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM",
+        "TMPDIR", "TMP", "TEMP",
+        "LANG", "LC_ALL", "LC_CTYPE",
+        "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+        "SystemRoot", "COMSPEC", "PATHEXT", "APPDATA", "LOCALAPPDATA", "USERPROFILE",
+    };
+    for (const char * k : kAllow) {
+        if (key == k) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// sanitized parent env with the config overrides applied, in "KEY=VALUE" form
 static std::vector<std::string> mcp_build_env(const std::map<std::string, std::string> & overrides) {
     std::vector<std::string> env;
     for (auto & e : mcp_parent_env()) {
         size_t eq = e.find('=');
         std::string key = eq == std::string::npos ? e : e.substr(0, eq);
-        if (overrides.find(key) == overrides.end()) {
+        if (mcp_is_safe_parent_env_key(key) && overrides.find(key) == overrides.end()) {
             env.push_back(e);
         }
     }
@@ -494,12 +523,7 @@ bool server_mcp_stdio::start() {
     argv_s.insert(argv_s.end(), config.args.begin(), config.args.end());
 
     int options = subprocess_option_no_window | subprocess_option_search_user_path;
-    std::vector<std::string> envp_s;
-    if (config.env.empty()) {
-        options |= subprocess_option_inherit_environment;
-    } else {
-        envp_s = mcp_build_env(config.env);
-    }
+    std::vector<std::string> envp_s = mcp_build_env(config.env);
 
     auto handle = std::make_unique<process_handle>();
     bool ok = handle->sp.create(argv_s, options, envp_s, config.cwd.empty() ? nullptr : config.cwd.c_str());

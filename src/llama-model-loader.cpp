@@ -2178,21 +2178,34 @@ bool llama_model_loader::load_all_data(
         // Sandrune Zero-Bounce UMA: drop duplicate Linux page-cache copy of GPU-uploaded GGUF
         // across BOTH mmap and read() paths so 15-16 GiB Apple Silicon Macs never hold 2x RAM.
         {
-            static const bool disable_fadvise = getenv("SANDRUNE_DISABLE_UMA_FADVISE") && atoi(getenv("SANDRUNE_DISABLE_UMA_FADVISE")) != 0;
-            if (!disable_fadvise && has_loaded_gpu_buf && (!lmlocks || lmlocks->empty())) {
+            const char * env_disable_fadvise = getenv("SANDRUNE_DISABLE_UMA_FADVISE");
+            const bool disable_fadvise = this->disable_uma_fadvise || (env_disable_fadvise && atoi(env_disable_fadvise) != 0);
+            if (!disable_fadvise && !use_direct_io && has_loaded_gpu_buf && (!lmlocks || lmlocks->empty())) {
                 for (size_t idx = 0; idx < files.size(); idx++) {
                     if (!files[idx]) continue;
                     int fd = files[idx]->file_id();
                     if ((use_mmap || lazy.any()) && idx < mmaps_used.size()) {
                         const auto & mu = mmaps_used.at(idx);
                         if (mu.first > 0) {
-                            posix_fadvise(fd, 0, (off_t)mu.first, POSIX_FADV_DONTNEED);
+                            const int rc = posix_fadvise(fd, 0, (off_t)mu.first, POSIX_FADV_DONTNEED);
+                            if (rc != 0) {
+                                LLAMA_LOG_WARN("%s: posix_fadvise(POSIX_FADV_DONTNEED) failed on fd=%d off=0 len=%zu: %s\n",
+                                    __func__, fd, mu.first, strerror(rc));
+                            }
                         }
                         if (mu.second != 0) {
-                            posix_fadvise(fd, (off_t)mu.second, 0, POSIX_FADV_DONTNEED);
+                            const int rc = posix_fadvise(fd, (off_t)mu.second, 0, POSIX_FADV_DONTNEED);
+                            if (rc != 0) {
+                                LLAMA_LOG_WARN("%s: posix_fadvise(POSIX_FADV_DONTNEED) failed on fd=%d off=%zu len=0: %s\n",
+                                    __func__, fd, mu.second, strerror(rc));
+                            }
                         }
                     } else {
-                        posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                        const int rc = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                        if (rc != 0) {
+                            LLAMA_LOG_WARN("%s: posix_fadvise(POSIX_FADV_DONTNEED) failed on fd=%d off=0 len=0: %s\n",
+                                __func__, fd, strerror(rc));
+                        }
                     }
                 }
             }

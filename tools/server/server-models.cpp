@@ -938,6 +938,22 @@ void server_models::load_models() {
     } else {
         // RELOAD: diff the new preset list against the current mapping and reconcile
         is_reloading = true;
+        struct reloading_guard {
+            bool & flag;
+            std::condition_variable & cv;
+            std::unique_lock<std::mutex> & lk;
+            bool active = true;
+            ~reloading_guard() {
+                if (!active) {
+                    return;
+                }
+                if (!lk.owns_lock()) {
+                    lk.lock();
+                }
+                flag = false;
+                cv.notify_all();
+            }
+        } reload_guard{ is_reloading, cv, lk };
 
         // find running models whose source was removed or whose preset changed
         std::vector<std::string> to_unload;
@@ -1064,6 +1080,7 @@ void server_models::load_models() {
 
         // clear reload flag under the lock, this releases the load() calls waiting on !is_reloading
         is_reloading = false;
+        reload_guard.active = false;
         cv.notify_all();
 
         log_available_models();

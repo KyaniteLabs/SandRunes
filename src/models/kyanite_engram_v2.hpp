@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "kyanite_sha256.hpp"
+#include "sandrune_io.hpp"
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
@@ -87,6 +88,8 @@ enum class KengDenseDtype : uint8_t {
 };
 
 // Exact 64-byte `.keng` v1 binary preamble (matches `convert_engram_v2_to_keng.py`)
+static constexpr uint32_t KENG_FLAG_HEADER_AUTHENTICATED = 1u << 1;
+
 struct KengPreambleV1 {
     char     magic[4];
     uint32_t version;
@@ -191,14 +194,18 @@ struct JsonVal {
     }
 
     int64_t as_i64() const {
-        if (type != J_NUM) {
-            throw std::runtime_error("keng JSON: expected number");
+        if (type != J_NUM || !is_int) {
+            throw std::runtime_error("keng JSON: expected integer number");
         }
-        return is_int ? i64 : static_cast<int64_t>(num);
+        return i64;
     }
 
     uint64_t as_u64() const {
-        return static_cast<uint64_t>(as_i64());
+        const int64_t v = as_i64();
+        if (v < 0) {
+            throw std::runtime_error("keng JSON: expected non-negative integer");
+        }
+        return static_cast<uint64_t>(v);
     }
 
     double as_double() const {
@@ -516,19 +523,8 @@ public:
         mapped_size_     = fsize;
         is_mmap_         = true;
 #else
-        std::ifstream in(path, std::ios::binary | std::ios::ate);
-        if (!in) {
-            throw std::runtime_error("KYANITE_ENGRAM_PATH: cannot open " + path);
-        }
-        const std::streamsize sz = in.tellg();
-        if (sz <= 0) {
-            throw std::runtime_error("KYANITE_ENGRAM_PATH: empty file " + path);
-        }
-        in.seekg(0, std::ios::beg);
-        owned_buf_.resize(static_cast<size_t>(sz));
-        if (!in.read(reinterpret_cast<char *>(owned_buf_.data()), sz)) {
-            throw std::runtime_error("KYANITE_ENGRAM_PATH: read failed for " + path);
-        }
+        owned_buf_ = kyanite::io::read_regular_file_bounded(
+            path, static_cast<uint64_t>(KENG_MAX_FILE_BYTES), "KYANITE_ENGRAM_PATH", 1u);
         mapped_ptr_  = owned_buf_.data();
         mapped_size_ = owned_buf_.size();
         is_mmap_     = false;
@@ -1336,20 +1332,33 @@ public:
 #endif
     }
 
-    static std::shared_ptr<EngramV2Runtime> load_from_env(int64_t expected_hidden = -1, int64_t expected_vocab = -1) {
-        std::string env_path = getenv_utf8("KYANITE_ENGRAM_PATH");
-        if (env_path.empty()) {
-            env_path = getenv_utf8("LFM2_ENGRAM_ADAPTER");
+    static bool parse_verify_sha256_env() {
+        const std::string env_v = getenv_utf8("KYANITE_ENGRAM_VERIFY_SHA256");
+        if (env_v.empty()) {
+            return true; // enabled by default for fail-closed integrity verification
         }
-        if (env_path.empty()) {
+        return kyanite::io::parse_strict_bool01(env_v.c_str(), "KYANITE_ENGRAM_VERIFY_SHA256");
+    }
+
+    static std::shared_ptr<EngramV2Runtime> load_from_params(
+        const char * explicit_path,
+        int64_t      expected_hidden = -1,
+        int64_t      expected_vocab  = -1
+    ) {
+        std::string resolved_path;
+        if (explicit_path != nullptr && explicit_path[0] != '\0') {
+            resolved_path = explicit_path;
+        } else {
+            resolved_path = getenv_utf8("KYANITE_ENGRAM_PATH");
+            if (resolved_path.empty()) {
+                resolved_path = getenv_utf8("LFM2_ENGRAM_ADAPTER");
+            }
+        }
+        if (resolved_path.empty()) {
             return nullptr;
         }
-        bool verify = true;
-        const std::string env_v = getenv_utf8("KYANITE_ENGRAM_VERIFY_SHA256");
-        if (!env_v.empty() && env_v[0] == '0') {
-            verify = false;
-        }
-        auto rt = load_file(env_path, verify);
+        const bool verify = parse_verify_sha256_env();
+        auto rt = load_file(resolved_path, verify);
         if (expected_hidden > 0 && rt->hidden_size != (int) expected_hidden) {
             throw std::runtime_error("KYANITE_ENGRAM_PATH: hidden_size mismatch (" +
                 std::to_string(rt->hidden_size) + " vs model " + std::to_string(expected_hidden) + ")");
@@ -1359,6 +1368,10 @@ public:
                 std::to_string(rt->vocab_size) + " vs model " + std::to_string(expected_vocab) + ")");
         }
         return rt;
+    }
+
+    static std::shared_ptr<EngramV2Runtime> load_from_env(int64_t expected_hidden = -1, int64_t expected_vocab = -1) {
+        return load_from_params(nullptr, expected_hidden, expected_vocab);
     }
 
     int find_layer_slot(int layer_id) const {
@@ -1900,6 +1913,8 @@ private:
         return a * b;
     }
 
+    mutable std::vector<std::pair<uint64_t, uint64_t>> seen_sections_;
+
     const uint8_t * section_ptr(const JsonVal & sec, size_t expected_bytes, uint64_t payload_off, uint64_t payload_len, size_t align = 1) const {
         const uint64_t off    = sec.at("offset").as_u64();
         const uint64_t nbytes = sec.at("nbytes").as_u64();
@@ -1909,6 +1924,15 @@ private:
         }
         if (off > payload_len || nbytes > payload_len - off) {
             throw std::runtime_error("KYANITE_ENGRAM_PATH: section out of payload bounds");
+        }
+        if (nbytes > 0u) {
+            const uint64_t end = off + nbytes;
+            for (const auto & prev : seen_sections_) {
+                if (off < prev.second && prev.first < end) {
+                    throw std::runtime_error("KYANITE_ENGRAM_PATH: overlapping payload sections detected");
+                }
+            }
+            seen_sections_.emplace_back(off, end);
         }
         const uint8_t * ptr = mmap_.data() + payload_off + off;
         if (align > 1 && (reinterpret_cast<uintptr_t>(ptr) % align) != 0u) {
@@ -1950,8 +1974,21 @@ private:
         std::array<uint8_t, 32> verified_digest{};
         if (verify_sha256) {
             verified_digest = sha256_bytes(mmap_.data() + pre.payload_off, static_cast<size_t>(pre.payload_len));
-            if (std::memcmp(verified_digest.data(), pre.payload_sha256_16, 16) != 0) {
-                throw std::runtime_error("KYANITE_ENGRAM_PATH: preamble SHA-256 integrity check failed for " + file_path);
+            if ((pre.flags & KENG_FLAG_HEADER_AUTHENTICATED) != 0u) {
+                KengPreambleV1 pre_zero = pre;
+                std::memset(pre_zero.payload_sha256_16, 0, sizeof(pre_zero.payload_sha256_16));
+                kyanite::sha256::Sha256 h;
+                h.update(reinterpret_cast<const uint8_t *>(&pre_zero), sizeof(pre_zero));
+                h.update(mmap_.data() + pre.header_json_off, static_cast<size_t>(pre.header_json_len));
+                h.update(mmap_.data() + pre.payload_off, static_cast<size_t>(pre.payload_len));
+                const auto full_digest = h.finalize();
+                if (std::memcmp(full_digest.data(), pre.payload_sha256_16, 16) != 0) {
+                    throw std::runtime_error("KYANITE_ENGRAM_PATH: preamble+header SHA-256 integrity check failed for " + file_path);
+                }
+            } else {
+                if (std::memcmp(verified_digest.data(), pre.payload_sha256_16, 16) != 0) {
+                    throw std::runtime_error("KYANITE_ENGRAM_PATH: preamble SHA-256 integrity check failed for " + file_path);
+                }
             }
         }
 
@@ -2017,6 +2054,7 @@ private:
             throw std::runtime_error("KYANITE_ENGRAM_PATH: SHA-256 header mismatch for " + file_path);
         }
 
+        seen_sections_.clear();
         const auto & secs = hdr.at("sections");
         canonical_map = reinterpret_cast<const int32_t *>(
             section_ptr(secs.at("canonical_map"), checked_mul_size((size_t) vocab_size, sizeof(int32_t), "canonical_map"),
@@ -2354,10 +2392,10 @@ inline llm_graph_input_kyanite_engram_v2 * attach_graph_input(
     int64_t              n_tokens
 ) {
     (void) ubatch;
-    auto rt = Registry::get(model);
-    if (!rt) {
+    if (!model || !model->engram_v2_rt) {
         return nullptr; // 100% no-op when KYANITE_ENGRAM_PATH is unset!
     }
+    auto rt = std::static_pointer_cast<EngramV2Runtime>(model->engram_v2_rt);
     const size_t n_layers = rt->layers.size();
     std::vector<int> active_passes(n_layers, 0);
     bool any_active = false;

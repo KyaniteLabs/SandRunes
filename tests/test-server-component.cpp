@@ -1224,6 +1224,41 @@ static void test_server_slot_sched_kloop_v3_preempt_isolation(testing & t) {
         new_t1.kloop_plan_index = 1;
         t.assert_equal("new Tier 1 task takes idle Tier 1 slot", 3, sched.select(paused, new_t1, {}, nullptr).id_slot);
     });
+
+    t.test("unassigned kloop_plan_index -1 stays isolated from active tiers", [&](testing & t) {
+        auto mixed = slots;
+        server_prompt p_unassigned;
+        for (int tok = 0; tok < 50; tok++) { p_unassigned.tokens.push_back(tok + 1); }
+        server_task t_unassigned(SERVER_TASK_TYPE_COMPLETION);
+        t_unassigned.id = 99;
+        t_unassigned.kloop_plan_index = -1;
+
+        server_slot_info unassigned;
+        unassigned.id = 6;
+        unassigned.prompt = &p_unassigned;
+        unassigned.kloop_plan_index = -1;
+        unassigned.is_text_only = true;
+        unassigned.task = &t_unassigned;
+        unassigned.is_processing = true;
+        unassigned.is_running = true;
+        mixed.push_back(unassigned);
+
+        std::vector<int32_t> n_undecoded_mixed(7, 0);
+
+        // Slot 6 has the newest task id (99) but plan -1: MUST NOT be evicted for Tier 0 (slot 1)
+        t.assert_equal("Tier 0 does not evict plan -1 slot", 2, sched.select_preempt_victim(mixed, 1, n_undecoded_mixed));
+        // Slot 6 failing with plan -1 MUST NOT evict Tier 0 or Tier 1 slots
+        t.assert_equal("plan -1 does not evict tier slots", -1, sched.select_preempt_victim(mixed, 6, n_undecoded_mixed));
+
+        // Paused slot 6 (plan -1) ignores Tier 0 and Tier 1 occupancy when resuming
+        server_prompt empty_p;
+        mixed[6].prompt = &empty_p;
+        mixed[6].is_paused = true;
+        mixed[6].is_running = false;
+        mixed[6].n_preempt_tokens = 50;
+        mixed[6].preempt_epoch = 0;
+        t.assert_true("plan -1 resumes ignoring tier slots", sched.can_resume(mixed, 6, 1, 60));
+    });
 }
 
 int main(int argc, char ** argv) {
