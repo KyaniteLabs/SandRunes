@@ -10,6 +10,9 @@ Covers:
      makes) pads ffn_up_exps (E, 1856, 2688) -> (E, 1856, 2816) and ffn_down_exps
      (E, 2688, 1856) -> (E, 2688, 2048) with an exact zero tail, and leaves the tensor
      untouched when the opt-in flag is off.
+  1b. The padding eagerly materializes a lazy/meta tensor wrapper (default lazy
+     conversion mode): `torch.zeros(device=t.device)` on a lazy tensor would otherwise
+     yield a data-less meta tensor and silently drop the expert weights.
   2. The mathematical bit-exactness invariant `x_pad @ W_pad.T == x @ W.T` on random
      FP32 and FP16 arrays (zero padding cannot change a dot product).
   3. Class-attribute defaults of the opt-in flag.
@@ -142,6 +145,37 @@ class TestNemotronHPad(unittest.TestCase):
         obj = self._bare_instance(pad=True)
         t = _torch.randn(2, 512, 256, dtype=_torch.float32)
         self.assertIs(obj._maybe_pad_experts_ne0_256(t), t)  # type: ignore[attr-defined]
+
+    def test_pad_materializes_lazy_tensor(self) -> None:
+        # Default lazy conversion hands the merge loop a lazy/meta wrapper; padding must
+        # force it eager so the zero buffer lands on real storage (not a data-less meta
+        # tensor) and the expert weights survive.
+        assert _torch is not None
+        from conversion.base import LazyTorchTensor
+
+        obj = self._bare_instance(pad=True)
+        e, out_f, in_f = 2, 1856, 2688
+        real = [_torch.randn(out_f, in_f, dtype=_torch.float32) for _ in range(e)]
+        # truly lazy wrappers: _data is unset until to_eager() forces the func
+        lazy = [
+            LazyTorchTensor(
+                meta=LazyTorchTensor.meta_with_dtype_and_shape(_torch.float32, (out_f, in_f)),
+                args=(t,),
+                func=lambda t: t,
+            )
+            for t in real
+        ]
+        stacked = _torch.stack(lazy, dim=0)
+        self.assertTrue(stacked.is_meta)  # precondition: the lazy wrapper is a meta tensor
+
+        out = obj._maybe_pad_experts_ne0_256(stacked)  # type: ignore[attr-defined]
+        eager = LazyTorchTensor.to_eager(out)
+
+        self.assertEqual(tuple(eager.shape), (e, out_f, in_f + _pad_len(in_f)))
+        self.assertFalse(eager.is_meta)
+        self.assertEqual(eager.device.type, "cpu")
+        self.assertTrue(_torch.equal(eager[..., :in_f], _torch.stack(real, dim=0)))
+        self.assertEqual(int(_torch.count_nonzero(eager[..., in_f:])), 0)
 
     def test_bit_exact_fp32_torch(self) -> None:
         assert _torch is not None

@@ -670,6 +670,9 @@ class NemotronHModel(GraniteHybridModel):
     def _pad_experts_ne0_256(t: Tensor) -> Tensor:
         # GGML ne[0] is the contraction (input) axis: the last axis of the stacked
         # (n_experts, out_features, in_features) tensor. Zero-pad it to the next multiple of 256.
+        # Materialize lazy/meta wrappers first: torch.zeros(device=t.device) on a lazy tensor
+        # yields a data-less "meta" tensor, silently dropping the weights in default lazy mode.
+        t = gguf.LazyBase.to_eager(t)
         n_in = t.shape[-1]
         pad = (-n_in) % 256
         if pad == 0:
