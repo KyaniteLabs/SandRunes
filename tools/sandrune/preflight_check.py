@@ -38,6 +38,8 @@ PY_FILES = [
     REPO / "tools/sandrune/test_mesh.py",
     REPO / "tools/sandrune/ui_server.py",
     REPO / "tools/sandrune/model_recommender.py",
+    REPO / "tools/sandrune/roofline_ceiling.py",
+    REPO / "tools/sandrune/test_inference_levers.py",
     REPO / "tools/sandrune/bench_matrix.py",
     REPO / "tools/sandrune/bench_memory_roof.py",
     REPO / "tools/sandrune/bench_metal_roof.py",

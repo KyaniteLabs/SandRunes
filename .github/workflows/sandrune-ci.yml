@@ -38,6 +38,7 @@ jobs:
             tools/sandrune/test_local_stt.py \
             tools/sandrune/test_code_mode.py \
             tools/sandrune/test_model_recommender.py \
+            tools/sandrune/test_inference_levers.py \
             tools/sandrune/test_bench_matrix.py \
             tools/sandrune/test_bench_cuda_roof.py \
             tools/sandrune/test_bench_metal_roof.py \

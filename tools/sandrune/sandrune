@@ -7,6 +7,7 @@ Subcommands (aliases: sandrune, sandrunes):
   sandrune models [dir]               Inventory local GGUF/kloop/keng/mmproj models with UMA fit verdict
   sandrune recommend [opts]           Recommend the best latest fast model for this machine's hardware
   sandrune advise [model]             Inspect GGUF metadata + Mac UMA/BW (or recommend if model omitted)
+  sandrune ceiling <model> [opts]     Exact GGUF tensor-level decode & speculative roofline ceiling
   sandrune code [opts]                Run restricted Python with the SandRunes SDK
   sandrune waybar                     Emit Omarchy-native Waybar JSON HUD (0x6f, active server, UMA, watts)
   sandrune bench <model> [opts]       Run llama-bench with live macsmc_hwmon watts + DRAM BW efficiency
@@ -19,7 +20,12 @@ Subcommands (aliases: sandrune, sandrunes):
 """
 
 import argparse
+from contextlib import contextmanager
 import ctypes
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import glob
 import ipaddress
 import json
@@ -61,6 +67,13 @@ except ModuleNotFoundError as exc:
     if exc.name != "model_recommender" or sys.argv[1:2] != ["bootstrap"]:
         raise
     _model_rec = None
+
+try:
+    import roofline_ceiling as _roof  # noqa: E402
+except ModuleNotFoundError as exc:
+    if exc.name != "roofline_ceiling":
+        raise
+    _roof = None
 
 SANDRUNE_BIN_FALLBACKS = [
     str(Path.cwd() / "build-sandrune/bin"),
@@ -1185,6 +1198,16 @@ def cmd_doctor(args):
     default_icd = find_default_coopmat_icd()
     if sys.platform == "darwin" and is_apple:
         print("  Metal Backend                        : ACTIVE (Apple Silicon macOS)")
+        if _roof is not None:
+            iogpu = _roof.get_macos_iogpu_wired_limit(mem["total"])
+            if iogpu is not None:
+                mode_s = "default ~75% RAM" if iogpu["is_default"] else "custom sysctl"
+                print(f"  macOS iogpu.wired_limit_mb           : {iogpu['configured_mb']} MB (effective ~{iogpu['effective_gib']:.2f} GiB, {mode_s})")
+                if iogpu["is_default"] and iogpu["recommended_max_mb"] > 0:
+                    print(
+                        f"    HINT: for larger models near unified RAM limit, raise temporarily via "
+                        f"'sudo sysctl iogpu.wired_limit_mb={iogpu['recommended_max_mb']}' (resets to 0 on reboot)"
+                    )
         kk_icd = find_kosmickrisp_icd()
         kk_msg = str(kk_icd) if kk_icd is not None else "NOT FOUND (install LunarG macOS Vulkan SDK >= 1.4 for KosmicKrisp)"
         print(f"  Mesa KosmicKrisp Vulkan 1.4 ICD      : {kk_msg}")
@@ -1478,6 +1501,8 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
                         ".block_count", ".context_length", ".embedding_length",
                         ".expert_count", ".expert_used_count", ".attention.head_count",
                         ".attention.head_count_kv",
+                        ".attention.key_length", ".attention.value_length",
+                        ".attention.sliding_window", ".full_attention_interval",
                     )
                 ):
                     meta[k] = v
@@ -1709,7 +1734,31 @@ def cmd_advise(args):
     print(f"Memory Fit   : {fit} (safe budget ~{safe_budget:.1f} GiB on {mem_desc})")
     if vram_guard["free_gib"] is not None and model_gb > vram_guard["free_gib"]:
         print(f"Live Warning : model ({model_gb:.2f} GiB) > current live free GPU memory ({vram_guard['free_gib']:.2f} GiB); check co-resident services: {vram_guard['active_llm_units'] or vram_guard['active_llm_pids']}")
-    if peak_bw and model_gb > 0:
+    iogpu = _roof.get_macos_iogpu_wired_limit(mem["total"]) if (_roof is not None and sys.platform == "darwin") else None
+    if iogpu is not None:
+        print(f"macOS Metal  : iogpu.wired_limit_mb={iogpu['configured_mb']} MB (effective ~{iogpu['effective_gib']:.2f} GiB)")
+        if model_gb > iogpu["effective_gib"] and iogpu["recommended_max_mb"] > 0:
+            print(
+                f"Live Warning : model ({model_gb:.2f} GiB) exceeds macOS wired GPU limit ({iogpu['effective_gib']:.2f} GiB); "
+                f"raise temporarily with 'sudo sysctl iogpu.wired_limit_mb={iogpu['recommended_max_mb']}' or drop layers (-ngl)."
+            )
+    ceiling_info = _roof.compute_gguf_ceiling(
+        model_path,
+        bw_gbs=peak_bw,
+        ctx=getattr(args, "ctx", 8192),
+        kv_type=getattr(args, "kv_type", "auto"),
+    ) if _roof is not None else None
+    if ceiling_info is not None and ceiling_info.get("decode_ceiling_tps") is not None:
+        bpt_gb = ceiling_info["bytes_per_token_gb"]
+        ceil_tps = ceiling_info["decode_ceiling_tps"]
+        est_tps = ceil_tps * 0.70
+        print(
+            f"Exact Roof   : {bpt_gb:.3f} GB/tok active ({ceiling_info['dense_gb']:.2f} dense + "
+            f"{ceiling_info['moe_active_gb']:.2f} MoE + {ceiling_info['lm_head_gb']:.2f} lm_head + "
+            f"KV {ceiling_info['kv_full_gib']:.3f} GiB {ceiling_info['kv_type']})"
+        )
+        print(f"Est. Decode  : ~{est_tps:.1f} t/s real / {ceil_tps:.1f} t/s theoretical ceiling on {vk['device']} (~{peak_bw:.0f} GB/s)")
+    elif peak_bw and model_gb > 0:
         active_frac = (min(1.0, (k_used / n_exp) * 1.35 + 0.12) if n_exp > 1 and k_used > 0 else 1.0)
         est_active_gb = (total_b / 1e9) * active_frac
         est_tps = (peak_bw * 0.65) / max(0.2, est_active_gb)
@@ -1717,20 +1766,27 @@ def cmd_advise(args):
 
     print("Recommendations:")
     is_1bit = any(t in model_path.name.upper() for t in ("IQ1_", "Q1_0"))
+    rec_kv = "q8_0"
+    rec_kv_reason = "auto_q8_0"
+    if _roof is not None:
+        rec_kv, _, rec_kv_reason = _roof.recommend_serve_kv_type(
+            meta, model_gb, getattr(args, "ctx", 8192), safe_budget, requested_kv="auto",
+        )
+    kv_flag_s = f"-ctk {rec_kv} -ctv {rec_kv}" + (" (lossless tiny-KV auto)" if rec_kv_reason == "auto_tiny_kv_f16" else "")
     if fit == "OOM_RISK":
         if is_1bit:
             print(f"  [QUANT] Model ({model_gb:.1f} GiB) exceeds safe budget ({safe_budget:.1f} GiB) even at 1-bit -> use a smaller parameter class or partial CPU offload (-ngl).")
         else:
             print(f"  [QUANT] Model ({model_gb:.1f} GiB) exceeds safe budget ({safe_budget:.1f} GiB) -> drop to IQ2_XXS / Q2_0 / Q1_0 (1-bit popcount) or UD-IQ1_M.")
     elif fit == "TIGHT_CGROUP":
-        print("  [KV]    Tight memory fit -> use -ctk q4_0 -ctv q4_0 (or q8_0) + --load-mode dio + cgroup MemoryMax via `sandrune serve`.")
+        print(f"  [KV]    Tight memory fit -> use {kv_flag_s} (or q4_0) + --load-mode dio + cgroup MemoryMax via `sandrune serve`.")
     elif is_1bit:
-        print("  [KV]    Clean memory fit -> use -ctk q8_0 -ctv q8_0 -fa on (Q1_0 popcount decode runs natively across Apple/AMD/NVIDIA/Intel Vulkan).")
+        print(f"  [KV]    Clean memory fit -> use {kv_flag_s} -fa on (Q1_0 popcount decode runs natively across Apple/AMD/NVIDIA/Intel Vulkan).")
     elif is_apple_linux:
-        print("  [KV]    Clean memory fit -> use -ctk q8_0 -ctv q8_0 -fa on; enable `--coopmat` for 1.32x..2.65x AGX 0x6f prefill (2.09x..2.65x dense).")
+        print(f"  [KV]    Clean memory fit -> use {kv_flag_s} -fa on; enable `--coopmat` for 1.32x..2.65x AGX 0x6f prefill (2.09x..2.65x dense).")
     else:
         cm_note = "native KHR_coopmat matrix cores active" if vk["coopmat"] else "Vulkan decode/prefill tuned for this GPU"
-        print(f"  [KV]    Clean memory fit -> use -ctk q8_0 -ctv q8_0 -fa on ({cm_note}).")
+        print(f"  [KV]    Clean memory fit -> use {kv_flag_s} -fa on ({cm_note}).")
     if n_exp > 1 and k_used > 0:
         hi_k = min(n_exp, k_used + max(2, k_used // 3))
         print(f"  [WIDTH] Sparse MoE detected ({n_exp} experts, default k={k_used}) -> test `--moe-k {hi_k}` (or `--moe-k-schedule` on MiniCPM5) for higher accuracy with zero extra RAM.")
@@ -1739,6 +1795,99 @@ def cmd_advise(args):
         print(f"  [DEPTH] Found local SandRunes adapters: {', '.join(_sanitize_terminal_text(s.name) for s in siblings[:4])} -> attach with `--loop` / `--engram`.")
     else:
         print("  [DEPTH] Supports zero-extra-VRAM `.kloop` v2 depth escalation (T=1 -> T=2) and CPU-resident Q8 `.keng` Engram v2 memory.")
+
+
+def cmd_ceiling(args):
+    if _roof is None:
+        raise SystemExit("ERROR: roofline_ceiling module unavailable")
+    dev_sel = validate_device_arg(getattr(args, "device", "auto"))
+    if args.ctx < 1 or args.ctx > 1048576:
+        raise SystemExit(f"ERROR: invalid --ctx {args.ctx} (must be 1..1048576)")
+    if args.kv_type != "auto" and args.kv_type not in KV_TYPES_VALID:
+        raise SystemExit(f"ERROR: invalid --kv-type {args.kv_type!r}")
+    if args.accept_len < 1.0 or not math.isfinite(args.accept_len):
+        raise SystemExit(f"ERROR: invalid --accept-len {args.accept_len!r} (must be >= 1.0)")
+    if args.draft_vocab_limit is not None and not (256 <= args.draft_vocab_limit <= 1048576):
+        raise SystemExit(f"ERROR: invalid --draft-vocab-limit {args.draft_vocab_limit} (must be 256..1048576)")
+    if args.bw_gbs is not None and (args.bw_gbs <= 0.0 or not math.isfinite(args.bw_gbs)):
+        raise SystemExit(f"ERROR: invalid --bw-gbs {args.bw_gbs!r} (must be > 0)")
+
+    model_path = require_model_file(args.model)
+    draft_path = require_model_file(args.draft_model) if getattr(args, "draft_model", None) else None
+    bw_gbs = args.bw_gbs
+    device_name = "manual"
+    if bw_gbs is None:
+        vk = get_vulkan_summary(device_selector=dev_sel)
+        device_name = vk.get("device") or "unknown"
+        bw_gbs = detect_peak_bw(device_name)
+
+    res = _roof.compute_gguf_ceiling(
+        model_path,
+        bw_gbs=bw_gbs,
+        ctx=args.ctx,
+        kv_type=args.kv_type,
+        draft_path=draft_path,
+        accept_len=args.accept_len,
+        draft_vocab_limit=args.draft_vocab_limit,
+    )
+    res["device"] = device_name
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2, allow_nan=False))
+        return
+
+    print("=== SANDRUNES EXACT GGUF ROOFLINE CEILING ===")
+    print(f"Model           : {res['model']} ({res['file_gib']:.2f} GiB, {res['shards']} shard(s), {res['n_tensors']} tensors)")
+    moe_s = f"{res['n_experts']} experts (k={res['k_used']})" if res["n_experts"] > 1 else "dense"
+    print(f"Architecture    : {res['arch']} | vocab={res['n_vocab'] or '?'} | {moe_s}")
+    print(
+        f"Active Bytes/Tok: {res['bytes_per_token_gb']:.3f} GB "
+        f"(dense={res['dense_gb']:.3f} + moe_active={res['moe_active_gb']:.3f} + "
+        f"lm_head={res['lm_head_gb']:.3f} + kv_mid@{res['ctx']}={res['kv_full_gib'] * 0.5:.3f} GiB [{res['kv_type']}])"
+    )
+    if res["vision_gb"] > 0:
+        print(f"Vision/MMProj   : {res['vision_gb']:.3f} GB (excluded from text decode bytes/tok)")
+    if res["decode_ceiling_tps"] is not None:
+        print(f"Decode Ceiling  : {res['decode_ceiling_tps']:.2f} t/s @ {res['bw_gbs']:.1f} GB/s ({device_name})")
+    else:
+        print(f"Decode Ceiling  : unknown bandwidth for {device_name} (pass --bw-gbs <GB/s>)")
+    spec = res.get("speculative")
+    if spec is not None:
+        lim_s = f", vocab_limit={spec['draft_vocab_limit']}" if spec.get("draft_vocab_limit") else ""
+        head_s = "shared target lm_head" if spec["shared_lm_head"] else "own lm_head"
+        print(
+            f"Speculative     : draft={spec['draft_model']} ({head_s}{lim_s}) | "
+            f"draft_step={spec['draft_step_gb']:.3f} GB | accept={spec['accept_len']:.1f} tok"
+        )
+        if spec["spec_ceiling_tps"] is not None:
+            print(
+                f"Spec Ceiling    : {spec['spec_ceiling_tps']:.2f} t/s "
+                f"({spec['bytes_per_emitted_token_gb']:.3f} GB/emitted tok)"
+            )
+
+
+@contextmanager
+def _acquire_bench_lock(no_lock: bool = False):
+    """Advisory single-owner GPU benchmark lock to prevent concurrent noisy runs."""
+    if no_lock or fcntl is None:
+        yield
+        return
+    lock_dir = _cache_dir()
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / "sandrune_bench.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"Waiting for active GPU benchmark lock ({lock_path})...", file=sys.stderr)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def cmd_waybar(args):
@@ -1892,6 +2041,9 @@ def cmd_bench(args):
     n_exp = int(meta.get(f"{arch}.expert_count") or 0)
     k_used = int(meta.get(f"{arch}.expert_used_count") or 0)
     active_frac = (min(1.0, (k_used / n_exp) + 0.08) if (n_exp > 1 and k_used > 0) else 1.0)
+    exact_ceiling = _roof.compute_gguf_ceiling(model_path, bw_gbs=peak_bw) if _roof is not None else None
+    exact_bpt_gb = (exact_ceiling["bytes_per_token"] / 1e9) if exact_ceiling is not None else (total_b * active_frac / 1e9)
+    exact_ceil_tps = exact_ceiling["decode_ceiling_tps"] if exact_ceiling is not None else None
     params_raw = meta.get("general.parameter_count")
     b_res_note = ""
     if isinstance(params_raw, int) and params_raw > 0:
@@ -1933,9 +2085,11 @@ def cmd_bench(args):
         tg_tps = _parse_tg_tps(p.stdout)
         bw_note = ""
         if tg_tps is not None and model_gb > 0:
-            est_gbs = tg_tps * (total_b * active_frac / 1e9)
-            bw_tag = "est_active_bw~" if active_frac < 1.0 else "tg_bw~"
-            if peak_bw:
+            est_gbs = tg_tps * exact_bpt_gb
+            bw_tag = "active_bw~" if (exact_ceiling is not None or active_frac < 1.0) else "tg_bw~"
+            if exact_ceil_tps and exact_ceil_tps > 0:
+                bw_note = f" | {bw_tag}{est_gbs:.1f} GB/s ({tg_tps / exact_ceil_tps * 100.0:.0f}% of {exact_ceil_tps:.1f} t/s ceiling)"
+            elif peak_bw:
                 bw_note = f" | {bw_tag}{est_gbs:.1f} GB/s ({est_gbs / peak_bw * 100.0:.0f}% roofline)"
             else:
                 bw_note = f" | {bw_tag}{est_gbs:.1f} GB/s"
@@ -2036,20 +2190,53 @@ def cmd_bench(args):
             "allow_env_cm": stock_allow_env_cm,
         })
 
+    abba_mode = bool(getattr(args, "abba", False))
+    max_reg_pct = float(getattr(args, "max_regression_pct", 3.0))
+    if not (0.0 <= max_reg_pct <= 100.0) or not math.isfinite(max_reg_pct):
+        raise SystemExit("ERROR: --max-regression-pct must be in 0..100")
+    if abba_mode:
+        if _roof is None:
+            raise SystemExit("ERROR: roofline_ceiling module unavailable for --abba")
+        if len(arms) != 2:
+            raise SystemExit("ERROR: --abba requires exactly 2 arms (combine with --baseline-bin, --ablate, or --compare-stock)")
+        if arms[0]["name"] == "BASELINE":
+            ctrl_arm, cand_arm = arms[0], arms[1]
+        elif arms[1]["name"] == "STOCK":
+            ctrl_arm, cand_arm = arms[1], arms[0]
+        else:
+            ctrl_arm, cand_arm = arms[0], arms[1]
+        with _acquire_bench_lock(getattr(args, "no_lock", False)):
+            print(f"\n=== Symmetric ABBA Gate: {ctrl_arm['name']} (A1) -> {cand_arm['name']} (B1) -> {cand_arm['name']} (B2) -> {ctrl_arm['name']} (A2) ===")
+            m_a1 = run_once(ctrl_arm["bdir"], f"A1 {ctrl_arm['label']}", ctrl_arm["env"], ctrl_arm["coopmat"], ctrl_arm["allow_env_cm"])
+            m_b1 = run_once(cand_arm["bdir"], f"B1 {cand_arm['label']}", cand_arm["env"], cand_arm["coopmat"], cand_arm["allow_env_cm"])
+            m_b2 = run_once(cand_arm["bdir"], f"B2 {cand_arm['label']}", cand_arm["env"], cand_arm["coopmat"], cand_arm["allow_env_cm"])
+            m_a2 = run_once(ctrl_arm["bdir"], f"A2 {ctrl_arm['label']}", ctrl_arm["env"], ctrl_arm["coopmat"], ctrl_arm["allow_env_cm"])
+        abba_res = _roof.evaluate_abba_dominance(m_a1, m_b1, m_b2, m_a2, max_regression_pct=max_reg_pct)
+        print(f"\n=== ABBA DOMINANCE GATE ({ctrl_arm['name']} vs {cand_arm['name']}) ===")
+        for k, row in abba_res["metrics"].items():
+            print(
+                f"  {k:6s} | A1={row['a1']:.2f} B1={row['b1']:.2f} B2={row['b2']:.2f} A2={row['a2']:.2f} "
+                f"| med {row['base_med']:.2f} -> {row['cand_med']:.2f} t/s ({row['delta_pct']:+.2f}%, drift={row['drift_pct']:+.2f}%) "
+                f"| beats_both={row['beats_both_controls']} | {row['status']}"
+            )
+        print(f"Verdict: {abba_res['verdict']}")
+        return
+
     paired_mode = bool(ablate_env or base_bdir is not None)
     n_rounds = ab_pairs if (paired_mode and len(arms) > 1) else 1
     results: dict[str, dict[str, list[float]]] = {a["name"]: {} for a in arms}
     rng = random.Random(getattr(args, "seed", 42))
 
-    for r_idx in range(n_rounds):
-        order = list(arms)
-        if paired_mode and len(order) > 1:
-            rng.shuffle(order)
-            print(f"\n=== Paired Ablation Round {r_idx + 1}/{n_rounds} (order: {' -> '.join(a['name'] for a in order)}) ===")
-        for arm in order:
-            m = run_once(arm["bdir"], arm["label"], arm["env"], arm["coopmat"], arm["allow_env_cm"])
-            for k, val in m.items():
-                results[arm["name"]].setdefault(k, []).append(val)
+    with _acquire_bench_lock(getattr(args, "no_lock", False)):
+        for r_idx in range(n_rounds):
+            order = list(arms)
+            if paired_mode and len(order) > 1:
+                rng.shuffle(order)
+                print(f"\n=== Paired Ablation Round {r_idx + 1}/{n_rounds} (order: {' -> '.join(a['name'] for a in order)}) ===")
+            for arm in order:
+                m = run_once(arm["bdir"], arm["label"], arm["env"], arm["coopmat"], arm["allow_env_cm"])
+                for k, val in m.items():
+                    results[arm["name"]].setdefault(k, []).append(val)
 
     if len(arms) > 1:
         ref_arm = "BASELINE" if "BASELINE" in results else "TUNED"
@@ -2164,11 +2351,17 @@ def cmd_serve(args):
         raise SystemExit(f"ERROR: invalid --port {args.port} (must be 1..65535)")
     if not (1 <= args.ctx <= 1048576):
         raise SystemExit(f"ERROR: invalid --ctx {args.ctx} (must be 1..1048576)")
-    if args.kv_type not in KV_TYPES_VALID:
-        raise SystemExit(f"ERROR: invalid --kv-type {args.kv_type!r} (valid: {', '.join(sorted(KV_TYPES_VALID))})")
+    if args.kv_type != "auto" and args.kv_type not in KV_TYPES_VALID:
+        raise SystemExit(f"ERROR: invalid --kv-type {args.kv_type!r} (valid: auto, {', '.join(sorted(KV_TYPES_VALID))})")
     model_path = require_model_file(args.model)
     mmproj_path = require_model_file(args.mmproj) if args.mmproj else None
     draft_path = require_model_file(args.draft_model) if getattr(args, "draft_model", None) else None
+    draft_vocab_limit = getattr(args, "draft_vocab_limit", None)
+    if draft_vocab_limit is not None:
+        if draft_path is None:
+            raise SystemExit("ERROR: --draft-vocab-limit requires --draft-model <draft.gguf>")
+        if not (256 <= draft_vocab_limit <= 1048576):
+            raise SystemExit(f"ERROR: invalid --draft-vocab-limit {draft_vocab_limit} (must be 256..1048576)")
     spec_type = getattr(args, "spec_type", None)
     if spec_type is not None:
         reject_control_chars(spec_type, "--spec-type")
@@ -2227,6 +2420,25 @@ def cmd_serve(args):
     batch = 512 if profile == "ac" else 256
     meta = read_gguf_metadata(model_path)
     arch = str(meta.get("general.architecture", ""))
+    safe_serve_budget = float(vram_guard["total_gib"] - 0.75) if (
+        vram_guard["backend"] == "nvidia_vram" and vram_guard["total_gib"]
+    ) else float(mem_high)
+    if _roof is not None:
+        effective_kv_type, est_kv_gib, _kv_reason = _roof.recommend_serve_kv_type(
+            meta, model_gb, args.ctx, safe_serve_budget, requested_kv=args.kv_type,
+        )
+        iogpu = _roof.get_macos_iogpu_wired_limit(total) if sys.platform == "darwin" else None
+        if iogpu is not None:
+            est_needed = model_gb + est_kv_gib + max(0.35, min(1.5, model_gb * 0.05))
+            if est_needed > iogpu["effective_gib"] and iogpu["recommended_max_mb"] > 0:
+                print(
+                    f"WARN: estimated Metal footprint ({est_needed:.2f} GiB) exceeds macOS iogpu.wired_limit_mb "
+                    f"({iogpu['effective_gib']:.2f} GiB); raise temporarily via "
+                    f"'sudo sysctl iogpu.wired_limit_mb={iogpu['recommended_max_mb']}' or reduce --ctx.",
+                    file=sys.stderr,
+                )
+    else:
+        effective_kv_type = "q8_0" if args.kv_type == "auto" else args.kv_type
 
     exec_args = [
         str(bdir / _exe_name("llama-server")),
@@ -2261,8 +2473,8 @@ def cmd_serve(args):
         "-t", str(threads),
         "-b", str(batch),
         "-ub", "128",
-        "-ctk", args.kv_type,
-        "-ctv", args.kv_type,
+        "-ctk", effective_kv_type,
+        "-ctv", effective_kv_type,
         "--cache-ram", "0",
         "--no-context-shift",
         "--jinja",
@@ -2343,6 +2555,8 @@ def cmd_serve(args):
                 extra_serve_env["MINICPM5_LOOP_REPULSION_BETA"] = rep_beta
     if engram_path is not None:
         extra_serve_env["KYANITE_ENGRAM_PATH"] = str(engram_path)
+    if draft_vocab_limit is not None:
+        extra_serve_env["SANDRUNE_DRAFT_VOCAB_LIMIT"] = str(draft_vocab_limit)
     if share_token is not None:
         extra_serve_env["LLAMA_API_KEY"] = share_token
 
@@ -3112,6 +3326,18 @@ def main():
     pa.add_argument("--json", action="store_true", help="Emit machine-readable JSON when recommending")
     pa.set_defaults(fn=cmd_advise)
 
+    pceil = sub.add_parser("ceiling", help="Exact GGUF tensor-level decode & speculative roofline ceiling")
+    pceil.add_argument("model", help="GGUF model path")
+    pceil.add_argument("--device", default="auto", help="Select GPU device for bandwidth lookup (auto, Vulkan0, MTL0)")
+    pceil.add_argument("--ctx", type=int, default=8192, help="Target context window for mid-context KV bytes (default: 8192)")
+    pceil.add_argument("--kv-type", default="auto", help="KV cache type (auto, f16, q8_0, q4_0, iq4_nl, ...)")
+    pceil.add_argument("--draft-model", "-md", default=None, help="Optional speculative / DFlash-2 draft GGUF")
+    pceil.add_argument("--accept-len", type=float, default=3.0, help="Expected accepted tokens per verify step (default: 3.0)")
+    pceil.add_argument("--draft-vocab-limit", type=int, default=None, help="Optional lossless draft LM-head vocab cap")
+    pceil.add_argument("--bw-gbs", type=float, default=None, help="Override sustained memory bandwidth in GB/s")
+    pceil.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pceil.set_defaults(fn=cmd_ceiling)
+
     pw = sub.add_parser("waybar")
     pw.set_defaults(fn=cmd_waybar)
 
@@ -3126,6 +3352,9 @@ def main():
     pb.add_argument("--ablate", action="append", default=None, help="Single-factor env toggle KEY=VAL for randomized paired ablation")
     pb.add_argument("--baseline-bin", default=None, help="Baseline bin dir containing llama-bench for 3-baseline ablation")
     pb.add_argument("--ab-pairs", type=int, default=2, help="Number of randomized paired rounds when using --ablate/--baseline-bin")
+    pb.add_argument("--abba", action="store_true", help="Run symmetric A1 -> B1 -> B2 -> A2 dominance gate (requires 2 arms)")
+    pb.add_argument("--max-regression-pct", type=float, default=3.0, help="Max allowed regression percent for --abba gate (default: 3.0)")
+    pb.add_argument("--no-lock", action="store_true", help="Skip advisory GPU benchmark flock serialization")
     pb.add_argument("--seed", type=int, default=42, help="RNG seed for randomized arm ordering in paired ablation")
     pb.add_argument("--no-cache", action="store_true", help="Disable VK/Mesa shader caches and force SANDRUNE_PROF=0")
     pb.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
@@ -3148,9 +3377,10 @@ def main():
     ps.add_argument("--host", default="127.0.0.1")
     ps.add_argument("--port", type=int, default=8080)
     ps.add_argument("--ctx", type=int, default=16384)
-    ps.add_argument("--kv-type", default="q8_0")
+    ps.add_argument("--kv-type", default="auto", help="KV cache type (default: auto -- f16 when <=0.5 GiB, else q8_0)")
     ps.add_argument("--mmproj", default=None, help="Optional multimodal projector GGUF")
     ps.add_argument("--draft-model", "-md", default=None, help="Optional speculative / DFlash-2 draft model GGUF")
+    ps.add_argument("--draft-vocab-limit", type=int, default=None, help="Optional lossless DFlash-2 draft LM-head top-M vocab cap (SANDRUNE_DRAFT_VOCAB_LIMIT)")
     ps.add_argument("--spec-type", default=None, help="Optional speculative type override (default: inferred from draft GGUF metadata)")
     ps.add_argument("--moe-k", type=int, default=None, help="Override MoE active experts per token (width scaling k=n)")
     ps.add_argument("--moe-k-schedule", default=None, help="Per-layer MiniCPM5-MoE k(l) CSV schedule (MINICPM5_LAYER_K_SCHEDULE)")
