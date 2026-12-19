@@ -1700,6 +1700,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return;
         }
 
+        const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+        GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+        const int64_t row_stride = (int64_t) selector_top_k * ((int64_t) selector_top_k + 1);
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -1710,9 +1714,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             const int32_t n_block_tokens = n_block[seq_id];
 
             auto & result = *dp.result;
-
-            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
@@ -1731,7 +1732,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
-                const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                const float * row = lattice + (size_t) (beg + i) * row_stride;
                 const int32_t top_k = selector_top_k;
                 const float * scores = row + top_k + (size_t) predecessor * top_k;
 
@@ -1881,6 +1882,9 @@ public:
             return;
         }
 
+        const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+        GGML_ASSERT(lattice && "LiliCorr scorer produced no lattice");
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -1890,9 +1894,6 @@ public:
             const int32_t beg = i_block_beg[seq_id];
 
             auto & result = *dp.result;
-
-            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-            GGML_ASSERT(lattice && "LiliCorr scorer produced no lattice");
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < params.n_max + 1; ++i) {

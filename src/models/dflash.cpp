@@ -561,9 +561,11 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     const int64_t n_vocab_full = (int64_t) model.vocab.n_tokens();
 
     // Opt-in lossless draft LM-head vocab pruning (SANDRUNE_DRAFT_VOCAB_LIMIT):
-    // projects only the top M rows of the shared target LM head during drafting
-    // and pads excluded rows with -INFINITY so the DFlash2 selector / sampler
-    // never picks excluded tokens while target verification remains full-vocab lossless.
+    // projects only the top M rows of the shared target LM head during drafting.
+    // When DFlash2 builds the selector with no raw logits requested (n_outputs == 0),
+    // skip the full-vocab -INFINITY pad-back so selector top_k runs strictly over
+    // the M projected rows; excluded tail rows are never materialized while token
+    // IDs stay exact global IDs and target verification remains full-vocab lossless.
     int64_t draft_vocab_limit = 0;
     if (!model.d2t) {
         const char * env_lim = std::getenv("SANDRUNE_DRAFT_VOCAB_LIMIT");
@@ -602,7 +604,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
         }
     }
 
-    if (draft_vocab_limit > 0) {
+    if (draft_vocab_limit > 0 && !(model.dflash_selector_hidden && n_outputs == 0)) {
         const int64_t n_pad = n_vocab_full - draft_vocab_limit;
         ggml_tensor * neg_inf = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pad, cur->ne[1]), -INFINITY);
         cur = ggml_concat(ctx0, cur, neg_inf, 0);
