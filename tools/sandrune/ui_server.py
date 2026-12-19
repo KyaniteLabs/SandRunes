@@ -202,10 +202,14 @@ def _is_local_host_header(value: str) -> bool:
         end = host.find("]")
         if end < 0:
             return False
+        rest = host[end + 1 :]
+        if rest:
+            if not (rest.startswith(":") and rest[1:].isascii() and rest[1:].isdigit()):
+                return False
         host = host[1:end]
     elif host.count(":") == 1:
         host, _, port = host.partition(":")
-        if not port.isdigit():
+        if not (port.isascii() and port.isdigit()):
             return False
     return host in ("localhost", "127.0.0.1", "::1")
 
@@ -351,28 +355,22 @@ def build_live_host_handlers(
     chat_timeout_s: float = CODE_DEFAULT_TIMEOUT_S,
 ) -> dict[str, Callable[..., Any]]:
     """Build SDK-schema-compliant host handlers using code_mode's canonical typed probes."""
+    models_dir = getattr(provider, "models_dir", None)
     build_fn = code_mod.build_default_host_handlers
     try:
         handlers: dict[str, Callable[..., Any]] = dict(
-            build_fn(server_url=server_url, allow_chat=allow_chat, chat_timeout_s=chat_timeout_s)
+            build_fn(
+                server_url=server_url,
+                allow_chat=allow_chat,
+                chat_timeout_s=chat_timeout_s,
+                models_dir=models_dir,
+            )
         )
     except TypeError:
-        handlers = dict(build_fn(server_url=server_url, allow_chat=allow_chat))
-    models_dir = getattr(provider, "models_dir", None)
-    if models_dir:
-        orig_models = handlers.get("models")
-        if callable(orig_models):
-            def _models_with_dir() -> Any:
-                prev = os.environ.get("SANDRUNE_MODELS_DIR")
-                os.environ["SANDRUNE_MODELS_DIR"] = str(models_dir)
-                try:
-                    return orig_models()
-                finally:
-                    if prev is None:
-                        os.environ.pop("SANDRUNE_MODELS_DIR", None)
-                    else:
-                        os.environ["SANDRUNE_MODELS_DIR"] = prev
-            handlers["models"] = _models_with_dir
+        try:
+            handlers = dict(build_fn(server_url=server_url, allow_chat=allow_chat, chat_timeout_s=chat_timeout_s))
+        except TypeError:
+            handlers = dict(build_fn(server_url=server_url, allow_chat=allow_chat))
     return handlers
 
 
@@ -1026,17 +1024,12 @@ class LiveProbeProvider:
             with self._entries_lock:
                 now = time.monotonic()
                 if self._cached_local_entries is None or (now - self._cached_local_entries_at) > 5.0:
-                    prev_dir = os.environ.get("SANDRUNE_MODELS_DIR")
-                    if self.models_dir:
-                        os.environ["SANDRUNE_MODELS_DIR"] = str(self.models_dir)
                     try:
+                        self._cached_local_entries = list(
+                            cli_mod._discover_local_model_entries(models_dir=self.models_dir)  # noqa: SLF001
+                        )
+                    except TypeError:
                         self._cached_local_entries = list(cli_mod._discover_local_model_entries())  # noqa: SLF001
-                    finally:
-                        if self.models_dir:
-                            if prev_dir is None:
-                                os.environ.pop("SANDRUNE_MODELS_DIR", None)
-                            else:
-                                os.environ["SANDRUNE_MODELS_DIR"] = prev_dir
                     self._cached_local_entries_at = now
                 entries = list(self._cached_local_entries)
             if not entries:
@@ -1118,18 +1111,22 @@ class LiveProbeProvider:
             return {"peers": [], "count": 0, "service_type": "_sandrune._tcp"}
         now = time.monotonic()
         with self._peers_lock:
-            if not refresh and self._cached_peers is not None and (now - self._cached_peers_at) < 15.0:
-                peers = list(self._cached_peers)
-            else:
-                peers = mesh_mod.discover_mesh_peers(
-                    include_mdns=True,
-                    include_tailnet=True,
-                    include_local=True,
-                    timeout_s=0.9,
-                    mdns_timeout_s=0.4,
-                )
+            cached = list(self._cached_peers) if self._cached_peers is not None else None
+            age = now - self._cached_peers_at
+        # Rate-limit forced refreshes to avoid cross-site/loopback probe storms; never hold _peers_lock across network I/O.
+        if cached is not None and ((not refresh and age < 15.0) or (refresh and age < 3.0)):
+            peers = cached
+        else:
+            peers = mesh_mod.discover_mesh_peers(
+                include_mdns=True,
+                include_tailnet=True,
+                include_local=True,
+                timeout_s=0.9,
+                mdns_timeout_s=0.4,
+            )
+            with self._peers_lock:
                 self._cached_peers = list(peers)
-                self._cached_peers_at = now
+                self._cached_peers_at = time.monotonic()
         return {
             "peers": peers,
             "count": len(peers),
@@ -1331,6 +1328,29 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         parsed = urllib.parse.urlsplit(self.path)
         route = parsed.path
+        if route.startswith("/api/"):
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            allowed_origins = {
+                f"http://{host_hdr}",
+                f"https://{host_hdr}",
+                f"http://{_normalize_origin_host('http', host_hdr)}",
+                f"https://{_normalize_origin_host('https', host_hdr)}",
+            }
+            if origin and origin not in allowed_origins:
+                self._send_json(
+                    403,
+                    {"error": "forbidden_origin", "detail": "Cross-origin API read is not allowed"},
+                    head_only=head_only,
+                )
+                return
+            sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+                self._send_json(
+                    403,
+                    {"error": "forbidden_cross_site", "detail": "Cross-site API read is not allowed"},
+                    head_only=head_only,
+                )
+                return
         srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
         try:
             if route in ("/", "/index.html"):
@@ -1650,6 +1670,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(403, {"error": "loopback_only"})
             return
         peer_token: str | None = None
+        resolved_peer: dict[str, Any] | None = None
         try:
             self._require_same_origin_json_post()
             body = self._read_json_object(CODE_MAX_BODY_BYTES)
@@ -1659,7 +1680,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 if not isinstance(raw_peer_id, str):
                     raise ValueError("peer_id must be a string")
                 srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
-                resolved_peer = srv.provider.resolve_mesh_peer(raw_peer_id.strip())
+                resolved_peer = srv.provider.resolve_mesh_peer(raw_peer_id)
                 url = resolved_peer["base_url"]
                 peer_token = resolved_peer.get("token")
             else:
@@ -1681,11 +1702,33 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
             return
 
-        # Direct loopback or verified private/Tailnet peer connection; never follow redirects or inherit proxies.
-        transport = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
-        target_host = "127.0.0.1" if (target.hostname or "").lower() == "localhost" else target.hostname
-        conn = transport(target_host, target.port, timeout=60)
+        # Direct loopback or DNS-pinned verified private/Tailnet peer connection; never follow redirects or inherit proxies.
         req_headers = {"Content-Type": "application/json"}
+        if resolved_peer is not None:
+            mesh_mod = _load_mesh_module()
+            if mesh_mod is None:
+                self._send_json(500, {"error": "mesh_unavailable", "detail": "Mesh module unavailable"})
+                return
+            try:
+                if resolved_peer.get("pinned_ip"):
+                    pinned = resolved_peer
+                    conn = mesh_mod.open_connection_for_pinned(pinned, timeout_s=60)
+                else:
+                    conn, pinned = mesh_mod.open_pinned_mesh_connection(
+                        str(resolved_peer["host"]),
+                        int(resolved_peer["port"]),
+                        scheme=str(resolved_peer.get("scheme", "http")),
+                        timeout_s=60,
+                    )
+            except ValueError as exc:
+                self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
+                return
+            if pinned["pinned_ip"] != pinned["host"]:
+                req_headers["Host"] = pinned["host_header"]
+        else:
+            transport = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+            target_host = "127.0.0.1" if (target.hostname or "").lower() == "localhost" else target.hostname
+            conn = transport(target_host, target.port, timeout=60)
         if peer_token:
             req_headers["Authorization"] = f"Bearer {peer_token}"
         streaming = False
@@ -1701,13 +1744,24 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
                 self.send_header("Connection", "close")
                 self.end_headers()
                 streaming = True
+                stream_bytes = 0
+                stream_deadline = time.monotonic() + 300.0
+                max_stream_bytes = 4 * 1024 * 1024
                 while True:
+                    if time.monotonic() > stream_deadline:
+                        raise ValueError("Chat stream exceeded wall-clock deadline")
                     line = response.readline(CODE_MAX_BODY_BYTES + 1)
                     if not line or len(line) > CODE_MAX_BODY_BYTES:
                         raise ValueError("Incomplete or oversized event")
+                    stream_bytes += len(line)
+                    if stream_bytes > max_stream_bytes:
+                        raise ValueError("Chat stream exceeded total byte cap")
                     if not line.startswith(b"data:"):
                         continue
                     data = line[5:].strip()

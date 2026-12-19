@@ -642,6 +642,9 @@ public final class SandruneMobileViewModel: ObservableObject {
             existing.isOnline = peer.isOnline
             existing.authRequired = peer.authRequired || existing.authRequired
             existing.isSaved = existing.isSaved || peer.isSaved
+            if existing.pinnedIP == nil, let pin = peer.pinnedIP {
+                existing.pinnedIP = pin
+            }
             meshPeers[idx] = existing
         } else {
             meshPeers.append(peer)
@@ -658,7 +661,12 @@ public final class SandruneMobileViewModel: ObservableObject {
               let decoded = try? JSONDecoder().decode([SandruneMeshPeer].self, from: data)
         else { return }
         for var p in decoded {
-            if (try? SandruneMeshValidator.classifyHost(p.host)) != nil {
+            let validScheme = (p.scheme == "http" || p.scheme == "https")
+            let validPort = (1...65535).contains(p.port)
+            if validScheme && validPort && (try? SandruneMeshValidator.classifyHost(p.host)) != nil {
+                if let pin = p.pinnedIP, (try? SandruneMeshValidator.classifyHost(pin)) == nil {
+                    p.pinnedIP = nil
+                }
                 p.isSaved = true
                 p.isOnline = false
                 upsertDiscoveredPeer(p)

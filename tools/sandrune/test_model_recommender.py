@@ -503,17 +503,36 @@ class TestModelRecommender(unittest.TestCase):
         self.assertTrue(glimmer_24g, "Expected Muse-Glimmer-1.5-30B to fit on 24 GiB M4")
         self.assertEqual(glimmer_24g[0]["quant"], "INT4-Q4_K")
 
-        # 16 GiB unified memory fits compact IQ3_XS (11.3 GiB)
-        hw_16g = mr.build_hardware_profile(
+        # 16 GiB macOS Metal (12.0 GiB safe working-set budget) honestly rejects full-offload IQ3_S (12.52 GiB total)
+        hw_16g_mac = mr.build_hardware_profile(
             vk={"device": "Apple M4", "driver": "Metal", "coopmat": False, "int_dot": True},
             mem={"total": 16.0, "available": 14.5},
             vram_guard={"backend": "darwin_metal", "total_gib": 16.0, "free_gib": 14.5},
             platform_name="darwin",
         )
-        res_16g = mr.recommend_models(hw_16g, task="coding", min_tps=5.0, ctx=8192, top=20)
-        glimmer_16g = [r for r in res_16g["recommendations"] if r["model_id"] == "muse-glimmer-1.5-30b"]
-        self.assertTrue(glimmer_16g, "Expected Muse-Glimmer-1.5-30B IQ3_XS to fit on 16 GiB")
-        self.assertEqual(glimmer_16g[0]["quant"], "IQ3_XS")
+        res_16g_mac = mr.recommend_models(hw_16g_mac, task="coding", min_tps=5.0, ctx=8192, top=20)
+        glimmer_16g_mac = [r for r in res_16g_mac["recommendations"] if r["model_id"] == "muse-glimmer-1.5-30b"]
+        self.assertEqual(glimmer_16g_mac, [], "IQ3_S (12.52 GiB) exceeds 16 GiB macOS Metal working-set budget")
+
+        # 16 GiB dedicated VRAM GPU fits compact IQ3_S (11.82 GiB, single-pass from Q8_0) cleanly
+        hw_16g_vram = mr.build_hardware_profile(
+            vk={"device": "NVIDIA GeForce RTX 4080", "driver": "NVIDIA 570", "coopmat": True, "int_dot": True},
+            mem={"total": 32.0, "available": 28.0},
+            vram_guard={"backend": "nvidia_vram", "total_gib": 16.0, "free_gib": 15.2},
+            platform_name="linux",
+        )
+        res_16g_vram = mr.recommend_models(hw_16g_vram, task="coding", min_tps=15.0, ctx=8192, top=20)
+        glimmer_16g_vram = [r for r in res_16g_vram["recommendations"] if r["model_id"] == "muse-glimmer-1.5-30b"]
+        self.assertTrue(glimmer_16g_vram, "Expected Muse-Glimmer-1.5-30B IQ3_S to fit on 16 GiB dedicated VRAM")
+        self.assertEqual(glimmer_16g_vram[0]["quant"], "IQ3_S")
+
+        # Interleaved SWA KV math must include both global + padded SWA layers (llama-kv-cache-iswa.cpp:73)
+        kv_2k = mr.estimate_kv_cache_gib(52, 0.25, 2, 128, 2048, "q8_0", swa_window=2048)
+        kv_8k = mr.estimate_kv_cache_gib(52, 0.25, 2, 128, 8192, "q8_0", swa_window=2048)
+        kv_global_only_2k = mr.estimate_kv_cache_gib(52, 0.25, 2, 128, 2048, "q8_0")
+        self.assertAlmostEqual(kv_2k, 4.0 * kv_global_only_2k, places=6)
+        self.assertAlmostEqual(kv_2k, 0.053955, places=4)
+        self.assertAlmostEqual(kv_8k, 0.104538, places=4)
 
     def test_serve_dry_run_draft_model_and_dflash_addon_filter(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -547,6 +566,29 @@ class TestModelRecommender(unittest.TestCase):
                 capture_output=True, text=True, env=env, timeout=20,
             )
             self.assertNotEqual(p_bad.returncode, 0)
+            # --spec-type dflash / draft-simple without --draft-model fails fast
+            p_missing_draft = subprocess.run(
+                [sys.executable, str(cli_path), "serve", str(model),
+                 "--spec-type", "dflash", "--alias", "glimmer", "--dry-run"],
+                capture_output=True, text=True, env=env, timeout=20,
+            )
+            self.assertNotEqual(p_missing_draft.returncode, 0)
+            # Non-draft spec-type (e.g. ngram-mod) still works without --draft-model
+            p_ngram = subprocess.run(
+                [sys.executable, str(cli_path), "serve", str(model),
+                 "--spec-type", "ngram-mod", "--alias", "glimmer", "--dry-run"],
+                capture_output=True, text=True, env=env, timeout=20,
+            )
+            self.assertEqual(p_ngram.returncode, 0, p_ngram.stderr + p_ngram.stdout)
+            # Token-bounded dflash addon filter: catches dflash-*, ignores goldflash-*
+            loader = importlib.machinery.SourceFileLoader("_sr_cli_addon", str(cli_path))
+            spec = importlib.util.spec_from_loader("_sr_cli_addon", loader)
+            assert spec is not None and spec.loader is not None
+            cli_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(cli_mod)
+            self.assertTrue(cli_mod._is_addon_model(draft))
+            self.assertTrue(cli_mod._is_addon_model(tmp / "Muse-dflash2.gguf"))
+            self.assertFalse(cli_mod._is_addon_model(tmp / "goldflash-7b-Q4_K_M.gguf"))
 
 
 if __name__ == "__main__":

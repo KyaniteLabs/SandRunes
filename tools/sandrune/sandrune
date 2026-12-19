@@ -38,6 +38,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -519,7 +520,9 @@ def _is_addon_model(path: Path) -> bool:
     parts_l = {p.lower() for p in path.parts}
     if path.suffix.lower() in (".kloop", ".keng"):
         return True
-    if any(tok in name_l for tok in ("mmproj", "lora", "cvector", "dflash")):
+    if any(tok in name_l for tok in ("mmproj", "lora", "cvector")):
+        return True
+    if re.search(r"(?:^|[-_.])dflash(?:$|[-_.0-9])", name_l):
         return True
     if parts_l & {"loras", "lora", "cvectors", "cvector"}:
         return True
@@ -1240,6 +1243,41 @@ def cmd_doctor(args):
         print(f"Recommended Model: unavailable ({type(exc).__name__})", file=sys.stderr)
 
 
+def _sanitize_terminal_text(val: object, max_len: int = 256) -> str:
+    """Strip ANSI escape sequences and C0/C1 control chars before printing untrusted paths/metadata."""
+    s = str(val)
+    s = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", s)
+    s = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", s)
+    s = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", s)
+    return s.strip()[:max_len]
+
+
+def _atomic_write_text_0600(path: Path, text: str, encoding: str = "utf-8", mode: int = 0o600) -> None:
+    """Atomic symlink-safe write via mkstemp + fchmod + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        try:
+            os.fchmod(fd, mode)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "w", encoding=encoding) as fh:
+            fh.write(text)
+            fh.flush()
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def cmd_models(args):
     mem = get_mem_info_gib()
     safe_budget = max(1.0, mem["total"] - 4.0) if mem["total"] > 0 else 8.0
@@ -1281,7 +1319,7 @@ def cmd_models(args):
         try:
             entries = list(root.rglob("*"))
         except OSError as exc:
-            print(f"WARN: skipping unreadable dir {root}: {exc}", file=sys.stderr)
+            print(f"WARN: skipping unreadable dir {_sanitize_terminal_text(root)}: {_sanitize_terminal_text(exc)}", file=sys.stderr)
             continue
         for f in entries:
             if f.suffix.lower() not in exts:
@@ -1292,7 +1330,7 @@ def cmd_models(args):
                 rp = f.resolve(strict=True)
                 st = rp.stat()
             except OSError as exc:
-                print(f"WARN: skipping broken entry {f}: {exc}", file=sys.stderr)
+                print(f"WARN: skipping broken entry {_sanitize_terminal_text(f)}: {_sanitize_terminal_text(exc)}", file=sys.stderr)
                 continue
             if not rp.is_file() or rp in seen_real:
                 continue
@@ -1328,7 +1366,7 @@ def cmd_models(args):
             tag = "TIGHT_CGROUP"
         else:
             tag = "OOM_RISK"
-        print(f"  {gb:6.2f} GiB | {tag:12s} | {f}{note}")
+        print(f"  {gb:6.2f} GiB | {tag:12s} | {_sanitize_terminal_text(f)}{_sanitize_terminal_text(note)}")
 
 
 def _parse_bench_metrics(stdout: str) -> dict[str, float]:
@@ -1406,7 +1444,12 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
                     return ""
                 return fh.read(slen).decode("utf-8", errors="replace")
 
-            def skip_val(vtype: int):
+            steps = [0]
+
+            def skip_val(vtype: int, depth: int = 0):
+                steps[0] += 1
+                if depth > 2 or steps[0] > 2_000_000:
+                    raise ValueError("gguf metadata nesting/step limit exceeded")
                 if vtype in scalar_fmts:
                     fmt, sz = scalar_fmts[vtype]
                     buf = fh.read(sz)
@@ -1428,6 +1471,9 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
                         if alen > 2_000_000:
                             raise ValueError("string array too large")
                         for _ in range(alen):
+                            steps[0] += 1
+                            if steps[0] > 2_000_000:
+                                raise ValueError("gguf metadata step limit exceeded")
                             lb = fh.read(8)
                             if len(lb) < 8:
                                 raise EOFError
@@ -1437,7 +1483,7 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
                     if alen > 200000:
                         raise ValueError("array too large")
                     for _ in range(alen):
-                        skip_val(atype)
+                        skip_val(atype, depth + 1)
                     return None
                 raise ValueError(f"unknown gguf type {vtype}")
 
@@ -1447,7 +1493,7 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
                 if len(tbuf) < 4:
                     break
                 vtype = struct.unpack("<I", tbuf)[0]
-                v = skip_val(vtype)
+                v = skip_val(vtype, 0)
                 if v is not None and any(
                     k.endswith(s) for s in (
                         "general.architecture", "general.name", "general.file_type",
@@ -1460,18 +1506,21 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
                     )
                 ):
                     meta[k] = v
-    except (OSError, EOFError, struct.error, ValueError, OverflowError):
+    except (OSError, EOFError, struct.error, ValueError, OverflowError, RecursionError):
         pass
     return meta
 
 
-def _discover_local_model_entries() -> list[dict]:
+def _discover_local_model_entries(models_dir: str | Path | None = None) -> list[dict]:
     """Scan default model directories and return validated GGUF metadata summaries for local ranking."""
     raw_dirs: list[str] = []
-    env_dir = os.environ.get("SANDRUNE_MODELS_DIR", "").strip()
-    if env_dir:
-        sep = ";" if sys.platform == "win32" else ":"
-        raw_dirs.extend(part for part in env_dir.split(sep) if part.strip())
+    if models_dir is not None and str(models_dir).strip():
+        raw_dirs.append(str(models_dir).strip())
+    else:
+        env_dir = os.environ.get("SANDRUNE_MODELS_DIR", "").strip()
+        if env_dir:
+            sep = ";" if sys.platform == "win32" else ":"
+            raw_dirs.extend(part for part in env_dir.split(sep) if part.strip())
     if sys.platform == "win32":
         local_app = os.environ.get("LOCALAPPDATA", "").strip()
         if local_app:
@@ -1680,8 +1729,8 @@ def cmd_advise(args):
         fit = "OOM_RISK"
 
     print("=== SANDRUNES HARDWARE-AWARE MODEL ADVISOR ===")
-    print(f"Model        : {model_path.name} ({model_gb:.2f} GiB" + (f", {n_shards}/{exp_shards} shards)" if exp_shards > 1 else ")"))
-    print(f"Architecture : {arch} | layers={n_layers or '?'} | max_ctx={ctx_max or '?'} | MoE={f'{n_exp} experts (k={k_used})' if n_exp > 1 else 'dense'}")
+    print(f"Model        : {_sanitize_terminal_text(model_path.name)} ({model_gb:.2f} GiB" + (f", {n_shards}/{exp_shards} shards)" if exp_shards > 1 else ")"))
+    print(f"Architecture : {_sanitize_terminal_text(arch)} | layers={n_layers or '?'} | max_ctx={ctx_max or '?'} | MoE={f'{n_exp} experts (k={k_used})' if n_exp > 1 else 'dense'}")
     print(f"Memory Fit   : {fit} (safe budget ~{safe_budget:.1f} GiB on {mem_desc})")
     if vram_guard["free_gib"] is not None and model_gb > vram_guard["free_gib"]:
         print(f"Live Warning : model ({model_gb:.2f} GiB) > current live free GPU memory ({vram_guard['free_gib']:.2f} GiB); check co-resident services: {vram_guard['active_llm_units'] or vram_guard['active_llm_pids']}")
@@ -1743,7 +1792,7 @@ def cmd_advise(args):
         print(f"  [WIDTH] Sparse MoE detected ({n_exp} experts, default k={k_used}) -> test `--moe-k {hi_k}` (or `--moe-k-schedule` on MiniCPM5) for higher accuracy with zero extra RAM.")
     siblings = list(model_path.parent.glob("*.kloop")) + list(model_path.parent.glob("*.keng"))
     if siblings:
-        print(f"  [DEPTH] Found local SandRunes adapters: {', '.join(s.name for s in siblings[:4])} -> attach with `--loop` / `--engram`.")
+        print(f"  [DEPTH] Found local SandRunes adapters: {', '.join(_sanitize_terminal_text(s.name) for s in siblings[:4])} -> attach with `--loop` / `--engram`.")
     else:
         print("  [DEPTH] Supports zero-extra-VRAM `.kloop` v2 depth escalation (T=1 -> T=2) and CPU-resident Q8 `.keng` Engram v2 memory.")
 
@@ -2265,6 +2314,8 @@ def cmd_serve(args):
     share_name = getattr(args, "share_name", None)
     if share_name is not None:
         reject_control_chars(str(share_name), "--share-name")
+        if str(share_name).strip().startswith("-"):
+            raise SystemExit("ERROR: --share-name must not start with '-'")
 
     mesh_mod = _load_mesh_module() if share_enabled else None
     resolved_tailnet_ip = mesh_mod.detect_local_tailnet_ip() if mesh_mod is not None else None
@@ -2318,7 +2369,7 @@ def cmd_serve(args):
             raise SystemExit(f"ERROR: invalid --spec-type {spec_type!r}")
         spec_tokens = [tok for tok in spec_type.split(",") if tok]
         if any(tok == "dflash" or tok.startswith("draft") for tok in spec_tokens) and draft_path is None:
-            raise SystemExit(f"ERROR: --spec-type {spec_type!r} requires --draft-model <draft.gguf>")
+            raise SystemExit(f"ERROR: --spec-type {spec_type!r} requires --draft-model <drafter.gguf>")
     loop_path = require_model_file(args.loop, check_gguf_magic=False) if args.loop else None
     engram_path = require_model_file(args.engram, check_gguf_magic=False) if args.engram else None
     if args.moe_k is not None and not (1 <= args.moe_k <= 256):
@@ -2575,12 +2626,13 @@ def cmd_serve(args):
             print(ps_text)
             return
         svc_dir.mkdir(parents=True, exist_ok=True)
-        if ps_path.exists() and ps_path.read_text(encoding="utf-8-sig", errors="replace") != ps_text:
-            if not args.force:
+        if ps_path.exists() and not ps_path.is_symlink():
+            old_ps = ps_path.read_text(encoding="utf-8-sig", errors="replace")
+            if old_ps != ps_text and not args.force:
                 bak = ps_path.with_suffix(".ps1.bak")
-                shutil.copy2(ps_path, bak)
+                _atomic_write_text_0600(bak, old_ps, encoding="utf-8-sig", mode=0o600)
                 print(f"Backed up existing launcher to {bak}", file=sys.stderr)
-        ps_path.write_text(ps_text, encoding="utf-8-sig")
+        _atomic_write_text_0600(ps_path, ps_text, encoding="utf-8-sig", mode=0o600)
         print(f"Wrote {ps_path} (profile={profile}, MemoryHigh={mem_high}G, MemoryMax={mem_max}G)")
         print(f'Start with: powershell -NoProfile -ExecutionPolicy Bypass -File "{ps_path}"')
         if args.start:
@@ -2594,18 +2646,26 @@ def cmd_serve(args):
                 raise SystemExit(f"ERROR: failed to start {ps_name}: {exc}")
         return
 
+    unit_name = f"sandrune-{args.alias}.service"
+    unit_dir = Path.home() / ".config/systemd/user"
+    unit_path = unit_dir / unit_name
+    secret_env_path = unit_dir / f"sandrune-{args.alias}.env"
     exec_cmd = " ".join(systemd_quote_arg(a) for a in exec_args)
     ld_dirs = [str(bdir)]
     if (bdir.parent / "lib").is_dir():
         ld_dirs.append(str(bdir.parent / "lib"))
     env_lines = [systemd_env_line("LD_LIBRARY_PATH", ":".join(ld_dirs))]
+    secret_env_lines: list[str] = []
     for k, v in extra_serve_env.items():
-        env_lines.append(systemd_env_line(k, v))
+        if k == "LLAMA_API_KEY":
+            esc_v = v.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
+            secret_env_lines.append(f'LLAMA_API_KEY="{esc_v}"')
+        else:
+            env_lines.append(systemd_env_line(k, v))
+    if secret_env_lines:
+        env_lines.append(f"EnvironmentFile={systemd_quote_arg(str(secret_env_path))}")
     env_block = "\n".join(env_lines)
 
-    unit_name = f"sandrune-{args.alias}.service"
-    unit_dir = Path.home() / ".config/systemd/user"
-    unit_path = unit_dir / unit_name
     gpu_desc_systemd = gpu_desc.replace("%", "%%")
     unit_text = f"""[Unit]
 Description=SandRunes ({args.alias}, profile={profile}) on {gpu_desc_systemd} (:{args.port})
@@ -2630,12 +2690,15 @@ WantedBy=default.target
         print(unit_text)
         return
     unit_dir.mkdir(parents=True, exist_ok=True)
-    if unit_path.exists() and unit_path.read_text(encoding="utf-8", errors="replace") != unit_text:
-        if not args.force:
+    if secret_env_lines:
+        _atomic_write_text_0600(secret_env_path, "\n".join(secret_env_lines) + "\n", encoding="utf-8", mode=0o600)
+    if unit_path.exists() and not unit_path.is_symlink():
+        old_unit = unit_path.read_text(encoding="utf-8", errors="replace")
+        if old_unit != unit_text and not args.force:
             bak = unit_path.with_suffix(".service.bak")
-            shutil.copy2(unit_path, bak)
+            _atomic_write_text_0600(bak, old_unit, encoding="utf-8", mode=0o600)
             print(f"Backed up existing unit to {bak}", file=sys.stderr)
-    unit_path.write_text(unit_text, encoding="utf-8")
+    _atomic_write_text_0600(unit_path, unit_text, encoding="utf-8", mode=0o600)
     print(f"Wrote {unit_path} (profile={profile}, MemoryHigh={mem_high}G, MemoryMax={mem_max}G)")
     if args.start:
         try:
@@ -2912,6 +2975,19 @@ def cmd_peers(args):
         raise SystemExit(f"ERROR: {exc}")
 
     if getattr(args, "add", None):
+        tok_val = getattr(args, "token", None)
+        if getattr(args, "token_stdin", False):
+            tok_val = sys.stdin.readline().strip()
+            if not tok_val:
+                raise SystemExit("ERROR: --token-stdin received empty input")
+        elif getattr(args, "token_file", None):
+            tf = Path(str(args.token_file)).expanduser()
+            try:
+                tok_val = tf.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise SystemExit(f"ERROR: failed to read --token-file: {exc}")
+            if not tok_val:
+                raise SystemExit("ERROR: --token-file is empty")
         try:
             ep = mesh_mod.parse_mesh_target(args.add)
             saved = mesh_mod.save_mesh_peer(
@@ -2919,7 +2995,7 @@ def cmd_peers(args):
                 ep["port"],
                 name=getattr(args, "name", None),
                 scheme=ep["scheme"],
-                token=getattr(args, "token", None),
+                token=tok_val,
             )
         except ValueError as exc:
             raise SystemExit(f"ERROR: {exc}")
@@ -3340,7 +3416,9 @@ def main():
         pm.add_argument("--json", action="store_true", help="Output JSON")
         pm.add_argument("--add", default=None, help="Save a Tailnet/LAN peer (host:port or http://host:port)")
         pm.add_argument("--name", default=None, help="Display name for --add")
-        pm.add_argument("--token", default=None, help="Optional bearer token for --add (stored 0600)")
+        pm.add_argument("--token", default=None, help="Optional bearer token for --add (stored 0600; prefer --token-stdin/--token-file)")
+        pm.add_argument("--token-stdin", action="store_true", help="Read bearer token for --add from stdin (avoids argv/ps exposure)")
+        pm.add_argument("--token-file", default=None, help="Read bearer token for --add from a 0600 file (avoids argv/ps exposure)")
         pm.add_argument("--remove", default=None, help="Remove a saved peer by peer_id, host:port, or name")
         pm.add_argument("--no-mdns", action="store_true", help="Skip LAN mDNS discovery")
         pm.add_argument("--no-tailnet", action="store_true", help="Skip Tailscale peer discovery")
