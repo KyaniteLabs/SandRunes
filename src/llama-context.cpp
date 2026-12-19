@@ -1487,7 +1487,7 @@ float * llama_context::get_embeddings_nextn_ith(int32_t i) {
             throw std::runtime_error("no nextn embeddings");
         }
 
-        const uint32_t n_embd = model.hparams.n_embd_out();
+        const uint32_t n_embd = embd_nextn_row_width ? embd_nextn_row_width : model.hparams.n_embd_out();
 
         if (!cparams.embeddings_nextn_masked) {
             // unmasked: nextn rows are stored densely, indexed by raw token position.
@@ -2075,7 +2075,17 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (sampler && can_offload) {
         auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
 
-        sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
+        if (!sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq)) {
+            LLAMA_LOG_WARN("%s: sampler '%s' for seq_id = %d failed backend_init; falling back to CPU\n", __func__, llama_sampler_name(sampler), seq_id);
+
+            if (sampling.samplers.count(seq_id) > 0) {
+                sched_need_reserve = true;
+            }
+
+            sampling.samplers.erase(seq_id);
+
+            return false;
+        }
 
         sampling.samplers[seq_id] = sampler;
 
@@ -2436,7 +2446,11 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
         GGML_ASSERT(backend_h != nullptr);
 
-        const uint32_t n_embd = hparams.n_embd_out();
+        const uint32_t n_embd_out = hparams.n_embd_out();
+        const uint32_t n_embd     = (t_h_nextn->ne[0] > 0 && t_h_nextn->ne[0] < (int64_t) n_embd_out)
+            ? (uint32_t) t_h_nextn->ne[0]
+            : n_embd_out;
+        embd_nextn_row_width = n_embd;
         GGML_ASSERT(n_outputs*n_embd <= (int64_t) embd_nextn.size);
         ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data, 0, n_outputs*n_embd*sizeof(float));
     }
@@ -2974,7 +2988,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
-                const uint32_t n_embd  = hparams.n_embd_out();
+                const uint32_t n_embd_out = hparams.n_embd_out();
+                const uint32_t n_embd     = (t_h_nextn->ne[0] > 0 && t_h_nextn->ne[0] < (int64_t) n_embd_out)
+                    ? (uint32_t) t_h_nextn->ne[0]
+                    : n_embd_out;
+                GGML_ASSERT(offset == 0 || embd_nextn_row_width == n_embd);
+                embd_nextn_row_width = n_embd;
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
@@ -3601,7 +3620,8 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 void llama_context::output_reorder() {
     const uint64_t n_vocab     = model.vocab.n_tokens();
     const uint64_t n_embd      = model.hparams.n_embd;
-    const uint64_t n_embd_out  = model.hparams.n_embd_out();
+    const uint64_t n_embd_out   = model.hparams.n_embd_out();
+    const uint64_t n_embd_nextn = embd_nextn_row_width ? embd_nextn_row_width : n_embd_out;
 
     for (size_t s = 0; s < output_swaps.size(); ++s) {
         const uint64_t i0 = output_swaps[s].i0;
@@ -3620,8 +3640,8 @@ void llama_context::output_reorder() {
         }
 
         if (embd_nextn.size > 0 && cparams.embeddings_nextn_masked) {
-            for (uint64_t k = 0; k < n_embd_out; k++) {
-                std::swap(embd_nextn.data[i0*n_embd_out + k], embd_nextn.data[i1*n_embd_out + k]);
+            for (uint64_t k = 0; k < n_embd_nextn; k++) {
+                std::swap(embd_nextn.data[i0*n_embd_nextn + k], embd_nextn.data[i1*n_embd_nextn + k]);
             }
         }
 
@@ -3662,8 +3682,8 @@ void llama_context::output_reorder() {
             const int32_t j = embd_batch_idxs[i];
             GGML_ASSERT(j >= 0 && (size_t) j < embd_batch_idxs.size());
             if (embd_nextn.has_data() && !cparams.embeddings_nextn_masked) {
-                for (size_t k = 0; k < n_embd_out; ++k) {
-                    std::swap(embd_nextn.data[i*n_embd_out + k], embd_nextn.data[j*n_embd_out + k]);
+                for (size_t k = 0; k < n_embd_nextn; ++k) {
+                    std::swap(embd_nextn.data[i*n_embd_nextn + k], embd_nextn.data[j*n_embd_nextn + k]);
                 }
             }
             for (auto & layer : embd_layer_inp) {

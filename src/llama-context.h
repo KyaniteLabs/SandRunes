@@ -375,10 +375,12 @@ private:
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
     buffer_view<float> embd = {nullptr, 0};
 
-    // hidden state required by the nextn layers (2-dimensional array: [n_outputs][n_embd])
+    // hidden state required by the nextn layers (2-dimensional array: [n_outputs][row_width])
     // populated only when cparams.embeddings_nextn is enabled and the model graph
-    // sets llm_graph_result::t_h_nextn
+    // sets llm_graph_result::t_h_nextn; row_width defaults to n_embd_out() and may
+    // be narrower for compact selector lattices (e.g. DFlash2)
     buffer_view<float> embd_nextn = {nullptr, 0};
+    uint32_t embd_nextn_row_width = 0;
 
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
