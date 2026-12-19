@@ -12296,8 +12296,10 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         t0 == GGML_TYPE_Q6_K && src0_soa == vk_soa_layout::NONE &&
         ggml_vk_src1_prec_allows_q8(dst) &&
         ne11 == 1 && ne01 >= 2048 && ne01 <= 8192 && ne00 >= 4096;
+    const bool f16_b_hk_iq3_sb8_n2 = f16_b_hk && ne11 == 2 &&
+        t0 == GGML_TYPE_IQ3_XXS && src0_soa == vk_soa_layout::IQ3_XXS_SB8;
     const bool cast_y_f16 = use_f16_b_mmv &&
-        ((f16_b_hk && f16_b_type_hk && ne11 >= 3) || f16_b_hk_n1 || f16_b_kk_m4_n1 || f16_b_apple_macos || f16_b_intel_eligible || f16_b_nv_turing_q6_n1) &&
+        ((f16_b_hk && f16_b_type_hk && ne11 >= 3) || f16_b_hk_iq3_sb8_n2 || f16_b_hk_n1 || f16_b_kk_m4_n1 || f16_b_apple_macos || f16_b_intel_eligible || f16_b_nv_turing_q6_n1) &&
         src1->type == GGML_TYPE_F32 && ggml_vk_dim01_contiguous(src1) &&
         !swap_inputs && (ne00 * ne01) >= (8ull * 1024ull * 1024ull);
     const bool y_non_contig = !ggml_vk_dim01_contiguous(src1) || widen_bf16 || cast_y_f16;
