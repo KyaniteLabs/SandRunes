@@ -1871,7 +1871,7 @@ async function runAgent(){
  state.cmAgentOut=null
  paint()
  try{
-  const j=await postJson('/api/code/agent',{goal,server_url:state.runnerUrl,model:state.cmModel.trim()||null,max_turns:state.cmTurns,timeout_s:state.cmTimeout,allow_chat:true,session_id:sid})
+  const j=await postJson('/api/code/agent',{goal,server_url:state.runnerUrl,model:state.cmModel.trim()||null,max_turns:state.cmTurns,timeout_s:state.cmTimeout,allow_chat:false,session_id:sid})
   state.cmAgentOut=j
   if(j&&j.session_id)state.cmSession=String(j.session_id)
  }catch(err){state.cmError='Agent failed: '+String(err&&err.message||err)}

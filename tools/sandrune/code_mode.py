@@ -32,7 +32,7 @@ sr.fleet() -> dict  # machines
 sr.peers(include_mdns=True, include_tailnet=True, include_local=True, timeout_s=1.2) -> dict  # discovered LAN/Tailnet mesh peers
 sr.evolve() -> dict  # local telemetry if available
 sr.doctor() -> dict  # health checks and warnings
-sr.serve_cmd(model, ctx=8192, kv_type="auto", host="127.0.0.1", port=8080, cpu_only=False) -> dict
+sr.serve_cmd(model, ctx=8192, kv_type="auto", host="127.0.0.1", port=8080, cpu_only=False, draft_model=None, spec_type=None) -> dict
     # cmd (argv), command (shell text). Preview only. Use a .gguf path.
 sr.help() -> str
 sr.chat(prompt, model=None, max_tokens=256, temperature=0.2, peer_id=None) -> str  # opt-in, localhost or verified mesh peer_id
@@ -110,7 +110,7 @@ def _endpoint(url):
 
 
 def _complete(url, messages, model, max_tokens, temperature, timeout, *,
-              allow_private_peer=False, bearer_token=None):
+              allow_private_peer=False, bearer_token=None, pinned_peer=None):
     import http.client
     import urllib.parse
 
@@ -118,28 +118,40 @@ def _complete(url, messages, model, max_tokens, temperature, timeout, *,
         mesh_mod = _mesh_module()
         if mesh_mod is None:
             raise RuntimeError("SandRunes mesh module unavailable")
-        parsed = urllib.parse.urlsplit(url if isinstance(url, str) else "")
-        if not parsed.hostname or parsed.port is None:
-            raise ValueError("invalid mesh peer endpoint")
-        ep = mesh_mod.validate_mesh_endpoint(parsed.hostname, int(parsed.port), scheme=parsed.scheme or "http")
-        secure = ep["scheme"] == "https"
-        host = "127.0.0.1" if ep["host"].lower() == "localhost" else ep["host"]
-        port = int(ep["port"])
+        if pinned_peer is not None and isinstance(pinned_peer, dict) and pinned_peer.get("pinned_ip"):
+            pinned = pinned_peer
+            conn = mesh_mod.open_connection_for_pinned(pinned, timeout_s=timeout)
+        else:
+            parsed = urllib.parse.urlsplit(url if isinstance(url, str) else "")
+            if not parsed.hostname or parsed.port is None:
+                raise ValueError("invalid mesh peer endpoint")
+            conn, pinned = mesh_mod.open_pinned_mesh_connection(
+                parsed.hostname, int(parsed.port), scheme=parsed.scheme or "http", timeout_s=timeout
+            )
+        host_header = pinned["host_header"] if pinned["pinned_ip"] != pinned["host"] else None
     else:
         secure, host, port = _endpoint(url)
+        connection = http.client.HTTPSConnection if secure else http.client.HTTPConnection
+        conn = connection(host, port, timeout=timeout)
+        host_header = None
     payload = dict(messages=messages, max_tokens=max_tokens, temperature=temperature, stream=False)
     if model is not None:
         payload["model"] = _label("model", model, 256)
     headers = {"Content-Type": "application/json"}
-    if bearer_token:
-        headers["Authorization"] = f"Bearer {_label('bearer_token', bearer_token, 4096)}"
-    connection = http.client.HTTPSConnection if secure else http.client.HTTPConnection
-    conn = connection(host, port, timeout=timeout)
+    if host_header:
+        headers["Host"] = host_header
+    clean_tok = _label("bearer_token", bearer_token, 4096) if bearer_token else None
+    if clean_tok:
+        headers["Authorization"] = f"Bearer {clean_tok}"
     try:
         conn.request("POST", "/v1/chat/completions", _json(payload), headers)
         with conn.getresponse() as response:
             if response.status != 200:
-                raise RuntimeError(f"llama-server HTTP {response.status}: {_clean(response.read(512).decode(errors='replace'))}")
+                err_txt = _clean(response.read(512).decode(errors="replace"))
+                if clean_tok:
+                    err_txt = err_txt.replace(clean_tok, "[REDACTED]")
+                    err_txt = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", err_txt)
+                raise RuntimeError(f"llama-server HTTP {response.status}: {err_txt}")
             raw = response.read(1048577)
             if len(raw) > 1048576:
                 raise ValueError("completion response too large")
@@ -200,7 +212,8 @@ def _script(name):
 
 
 def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bool = False,
-                                chat_timeout_s: float = 30.0) -> dict[str, Callable]:
+                                chat_timeout_s: float = 30.0,
+                                models_dir: str | Path | None = None) -> dict[str, Callable]:
     """Build a fixed capability table. Nothing supplied by Python selects a host callable by reflection."""
     import dataclasses
     import shlex
@@ -235,8 +248,12 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         return dict(ok=not info["warnings"], **info, telemetry=_clean(cli.get_macsmc_telemetry()))
 
     def models():
+        try:
+            entries = cli._discover_local_model_entries(models_dir=models_dir)
+        except TypeError:
+            entries = cli._discover_local_model_entries()
         return [_clean(dict(m, quant=rec.infer_quant_tag(m["name"])))
-                for m in cli._discover_local_model_entries()]
+                for m in entries]
 
     def rank(entries, task, ctx, min_tps, kv_type="auto", mem_gib=None, bw_gbs=None, cpu_only=False):
         _integer("ctx", ctx, rec.MIN_CTX_TOKENS, rec.MAX_CTX_TOKENS)
@@ -303,9 +320,20 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         data.pop("scanned_dirs", None)
         return _clean(data)
 
-    def serve_cmd(model, ctx=8192, kv_type="auto", host="127.0.0.1", port=8080, cpu_only=False):
+    def serve_cmd(model, ctx=8192, kv_type="auto", host="127.0.0.1", port=8080, cpu_only=False,
+                  draft_model=None, spec_type=None):
         if _label("model", model).startswith("-") or not model.lower().endswith(".gguf"):
             raise ValueError("expected a GGUF model path")
+        if draft_model is not None:
+            if _label("draft_model", draft_model).startswith("-") or not draft_model.lower().endswith(".gguf"):
+                raise ValueError("expected a GGUF draft_model path")
+        if spec_type is not None:
+            clean_spec = _label("spec_type", spec_type, 64)
+            if not re.fullmatch(r"[a-z0-9_,-]+", clean_spec):
+                raise ValueError("invalid spec_type")
+            spec_tokens = [tok for tok in clean_spec.split(",") if tok]
+            if any(tok == "dflash" or tok.startswith("draft") for tok in spec_tokens) and draft_model is None:
+                raise ValueError(f"spec_type {clean_spec!r} requires draft_model")
         _integer("ctx", ctx, 1, rec.MAX_CTX_TOKENS)
         _integer("port", port, 1, 65535)
         if type(cpu_only) is not bool or _label("kv_type", kv_type) not in cli.KV_TYPES_VALID | {"auto"}:
@@ -316,6 +344,10 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             raise ValueError(str(exc)) from exc
         cmd = ["sandrune", "serve", model, "--alias", "local", "--ctx", str(ctx), "--host", host,
                "--port", str(port), "--dry-run"]
+        if draft_model is not None:
+            cmd.extend(["--draft-model", draft_model])
+        if spec_type is not None:
+            cmd.extend(["--spec-type", spec_type])
         if kv_type != "auto":
             cmd.extend(["--kv-type", kv_type])
         if cpu_only:
@@ -329,19 +361,22 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         _number("temperature", temperature, 2, zero=True)
         timeout_val = min(60.0, max(0.05, float(chat_timeout_s)))
         if peer_id is not None:
-            clean_peer_id = _label("peer_id", peer_id, 64).strip()
+            clean_peer_id = _label("peer_id", peer_id, 64)
             mesh_mod = _mesh_module()
             if mesh_mod is None:
                 raise RuntimeError("SandRunes mesh module unavailable")
+            if not mesh_mod.is_valid_peer_id(clean_peer_id):
+                raise ValueError("invalid peer_id format")
             discovered = mesh_mod.discover_mesh_peers(
                 include_mdns=True, include_tailnet=True, include_local=True,
                 timeout_s=min(2.0, timeout_val),
             )
-            resolved = mesh_mod.resolve_peer_for_chat(clean_peer_id, discovered)
+            resolved = mesh_mod.resolve_peer_for_chat(clean_peer_id, discovered, trusted_only=True)
             return _complete(
                 resolved["base_url"], [{"role": "user", "content": prompt}],
                 model, max_tokens, temperature, timeout_val,
                 allow_private_peer=True, bearer_token=resolved.get("token"),
+                pinned_peer=resolved,
             )
         return _complete(server_url or _DEFAULT_URL, [{"role": "user", "content": prompt}],
                          model, max_tokens, temperature, timeout_val)

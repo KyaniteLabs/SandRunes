@@ -396,11 +396,20 @@ class ChatStream:
                 else:
                     ep = mmod.parse_mesh_target(raw_mesh_peer)
                     tok = None
+                conn, pinned = mmod.open_pinned_mesh_connection(
+                    ep["host"], int(ep["port"]), scheme=ep["scheme"], timeout_s=30
+                )
+                if not self.target_peer:
                     for sp in mmod.load_saved_peers():
-                        if sp["id"] == ep["id"] and sp.get("token"):
-                            tok = sp["token"]
+                        if sp["id"] == pinned["id"] and sp.get("token"):
+                            allowed_tok, quarantined = mmod._token_allowed_for_pinned(sp, pinned)
+                            if quarantined:
+                                conn.close()
+                                raise ValueError("saved mesh peer scheme or pinned IP changed; refusing to send token")
+                            tok = allowed_tok
                             break
-                scheme, host, port = ep["scheme"], ("127.0.0.1" if ep["host"] == "localhost" else ep["host"]), ep["port"]
+                if pinned["pinned_ip"] != pinned["host"]:
+                    req_headers["Host"] = pinned["host_header"]
                 if tok:
                     req_headers["Authorization"] = f"Bearer {tok}"
             elif raw_url:
@@ -419,8 +428,11 @@ class ChatStream:
                 port = p.port or (443 if scheme == "https" else 80)
                 if not 1 <= port <= 65535:
                     raise ValueError("SANDRUNE_SERVER_URL port out of range")
-            transport = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-            conn = transport(host, port, timeout=30)
+                transport = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+                conn = transport(host, port, timeout=30)
+            else:
+                transport = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+                conn = transport(host, port, timeout=30)
             payload_obj: dict[str, Any] = {
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": True,
@@ -432,7 +444,12 @@ class ChatStream:
             conn.request("POST", "/v1/chat/completions", body, req_headers)
             with conn.getresponse() as response:
                 if response.status != 200:
-                    raise ValueError(f"Chat HTTP {response.status}: {response.read(256).decode(errors='replace')}")
+                    err_body = response.read(256).decode(errors="replace")
+                    auth_hdr = req_headers.get("Authorization", "")
+                    if auth_hdr.startswith("Bearer ") and len(auth_hdr) > 7:
+                        err_body = err_body.replace(auth_hdr[7:], "[REDACTED]")
+                        err_body = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", err_body)
+                    raise ValueError(f"Chat HTTP {response.status}: {err_body}")
                 self.receive(response)
         except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError, KeyError, RecursionError) as exc:
             self.error = _sanitize_text(str(exc))

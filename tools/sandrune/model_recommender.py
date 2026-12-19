@@ -450,6 +450,7 @@ class CatalogModel:
     hf_hint: str
     summary: str
     quants: tuple[QuantVariant, ...]
+    swa_window: int = 0
 
 
 # Curated latest mid-December 2026 open-weights catalog (aligned with SandRunes modern model policy).
@@ -474,8 +475,9 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
             QuantVariant("Q8_0", 27.58, 27.58, 1.00, "near-lossless 8-bit", hf_hint="ggml-org/Muse-Glimmer-1.5-30B-GGUF"),
             QuantVariant("Q4_K_M", 17.92, 17.92, 0.97, "standard 4-bit", hf_hint="ggml-org/Muse-Glimmer-1.5-30B-GGUF"),
             QuantVariant("INT4-Q4_K", 14.61, 14.61, 0.96, "official Meta QAD INT4 4-bit (24 GiB fit)"),
-            QuantVariant("IQ3_XS", 11.30, 11.30, 0.92, "compact 3-bit single-pass from Q8_0 (16 GiB fit)"),
+            QuantVariant("IQ3_S", 11.82, 11.82, 0.93, "compact 3-bit single-pass from Q8_0 (16 GiB VRAM / 16 GiB Mac -ngl 48)"),
         ),
+        swa_window=2048,
     ),
     CatalogModel(
         id="qwen4-35b-a3b",
@@ -544,6 +546,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         full_attn_frac=0.20,
         n_kv_heads=8,
         head_dim=256,
+        swa_window=1024,
         tasks=("general", "reasoning", "vision"),
         base_quality=94.0,
         hf_hint="unsloth/gemma-4-31B-it-GGUF",
@@ -567,6 +570,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         full_attn_frac=0.20,
         n_kv_heads=8,
         head_dim=256,
+        swa_window=1024,
         tasks=("general", "reasoning", "vision"),
         base_quality=91.5,
         hf_hint="unsloth/gemma-4-26B-A4B-it-GGUF",
@@ -656,6 +660,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         full_attn_frac=0.20,
         n_kv_heads=4,
         head_dim=256,
+        swa_window=512,
         tasks=("general", "vision", "edge"),
         base_quality=79.5,
         hf_hint="unsloth/gemma-4-E4B-it-GGUF",
@@ -700,6 +705,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         full_attn_frac=0.20,
         n_kv_heads=2,
         head_dim=256,
+        swa_window=512,
         tasks=("general", "vision", "edge"),
         base_quality=72.5,
         hf_hint="unsloth/gemma-4-E2B-it-GGUF",
@@ -911,11 +917,31 @@ def estimate_kv_cache_gib(
     head_dim: int,
     ctx: int,
     kv_type: str,
+    *,
+    swa_window: int = 0,
+    ubatch: int = 512,
 ) -> float:
-    """Compute exact KV cache footprint in GiB for given context length and KV type."""
+    """Compute exact KV cache footprint in GiB for given context length and KV type.
+
+    For interleaved SWA architectures (swa_window > 0 and full_attn_frac < 1.0),
+    models both global full-attention layers (ctx cells) and SWA local layers
+    (min(ctx, swa_window + ubatch) cells padded to 256 per llama-kv-cache-iswa.cpp:73).
+    """
+    ctx_i = max(0, int(ctx))
+    if ctx_i <= 0:
+        return 0.0
     bpe = KV_BYTES_PER_ELEM.get(kv_type, 34.0 / 32.0)
-    eff_layers = max(1.0, float(n_layers) * max(0.05, min(1.0, full_attn_frac)))
-    total_bytes = 2.0 * eff_layers * float(n_kv_heads) * float(head_dim) * float(ctx) * bpe
+    frac = max(0.05, min(1.0, full_attn_frac))
+    if swa_window > 0 and frac < 1.0:
+        n_global = max(1.0, float(n_layers) * frac)
+        n_swa = max(0.0, float(n_layers) - n_global)
+        raw_swa_cells = min(ctx_i, int(swa_window) + max(0, int(ubatch)))
+        padded_swa_cells = ((raw_swa_cells + 255) // 256) * 256 if raw_swa_cells > 0 else 0
+        eff_layer_tokens = n_global * float(ctx_i) + n_swa * float(padded_swa_cells)
+    else:
+        eff_layers = max(1.0, float(n_layers) * frac)
+        eff_layer_tokens = eff_layers * float(ctx_i)
+    total_bytes = 2.0 * eff_layer_tokens * float(n_kv_heads) * float(head_dim) * bpe
     return total_bytes / (1024.0 ** 3)
 
 
@@ -1242,7 +1268,13 @@ def recommend_models(
             overhead = _runtime_overhead_gib(qv.size_gib)
             for chosen_kv in kv_cands:
                 kv_gib = estimate_kv_cache_gib(
-                    model.n_layers, model.full_attn_frac, model.n_kv_heads, model.head_dim, ctx, chosen_kv
+                    model.n_layers,
+                    model.full_attn_frac,
+                    model.n_kv_heads,
+                    model.head_dim,
+                    ctx,
+                    chosen_kv,
+                    swa_window=model.swa_window,
                 )
                 total_gib = qv.size_gib + kv_gib + overhead
                 if total_gib > hw.safe_budget_gib:
