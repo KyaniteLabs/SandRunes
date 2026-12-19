@@ -28,46 +28,27 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-PY_FILES = [
-    REPO / "tools/sandrune/local_stt.py",
-    REPO / "tools/sandrune/test_local_stt.py",
-    REPO / "tools/sandrune/sandrune",
-    REPO / "tools/sandrune/sandrune-tui",
-    REPO / "tools/sandrune/code_mode.py",
-    REPO / "tools/sandrune/mesh.py",
-    REPO / "tools/sandrune/mcp_bridge.py",
-    REPO / "tools/sandrune/test_mesh.py",
-    REPO / "tools/sandrune/test_unified_chat_and_mcp.py",
-    REPO / "tools/sandrune/ui_server.py",
-    REPO / "tools/sandrune/model_recommender.py",
-    REPO / "tools/sandrune/roofline_ceiling.py",
-    REPO / "tools/sandrune/test_inference_levers.py",
-    REPO / "tools/sandrune/bench_matrix.py",
-    REPO / "tools/sandrune/bench_memory_roof.py",
-    REPO / "tools/sandrune/bench_metal_roof.py",
-    REPO / "tools/sandrune/bench_cuda_roof.py",
-    REPO / "tools/sandrune/test_code_mode.py",
-    REPO / "tools/sandrune/test_ui_code_mode.py",
-    REPO / "tools/sandrune/test_sandrune_ui_and_tui.py",
-    REPO / "tools/sandrune/test_tui_design.py",
-    REPO / "tools/sandrune/test_model_recommender.py",
-    REPO / "tools/sandrune/test_bench_matrix.py",
-    REPO / "tools/sandrune/test_bench_memory_roof.py",
-    REPO / "tools/sandrune/test_bench_metal_roof.py",
-    REPO / "tools/sandrune/test_bench_cuda_roof.py",
-    REPO / "tools/sandrune/verify_formal.py",
-    REPO / "tools/sandrune/verify_fwht_kq.py",
-    REPO / "tools/sandrune/verify_q4_0_sb8.py",
-    REPO / "tools/sandrune/verify_q5_0_fp16.py",
-    REPO / "tools/sandrune/verify_iq3_dp4a.py",
-    REPO / "tools/sandrune/verify_mxfp4_sb16.py",
-    REPO / "tools/sandrune/verify_batch3.py",
-    REPO / "tools/sandrune/verify_gdn_chunk16.py",
-    REPO / "tools/sandrune/verify_agx_pipeline.py",
-    REPO / "tools/sandrune/verify_vk_fusion.py",
-    REPO / "tools/sandrune/verify_qwen4_1m_wins.py",
-    REPO / "tools/sandrune/preflight_check.py",
-]
+# Files with pre-existing pyflakes unused imports outside Wave 2A scope (tracked for follow-up).
+PYFLAKES_PENDING_CLEANUP = (
+    "tools/sandrune/m3_geom_kv/codecs.py",
+    "tools/sandrune/m3_geom_kv/eval_m3.py",
+    "tools/sandrune/m3_geom_kv/run_colab_m3.py",
+    "tools/sandrune/m3_geom_kv/test_m3_unit.py",
+)
+
+
+def discover_py_files() -> list[Path]:
+    discovered = sorted(
+        p for p in (REPO / "tools/sandrune").rglob("*.py")
+        if "__pycache__" not in p.parts
+    )
+    for script in (REPO / "tools/sandrune/sandrune", REPO / "tools/sandrune/sandrune-tui"):
+        if script.is_file():
+            discovered.append(script)
+    return discovered
+
+
+PY_FILES = discover_py_files()
 PUBLIC_DOCS = [
     REPO / "README.md",
     REPO / "BENCHMARKS.md",
@@ -93,28 +74,55 @@ def ok(msg: str) -> None:
     print(f"[PASS] {msg}")
 
 
-def check_python_syntax_and_lint(errors: list[str]) -> None:
+def warn_or_fail(errors: list[str], strict: bool, msg: str) -> None:
+    if strict:
+        fail(errors, msg)
+    else:
+        print(f"[WARN] {msg}")
+
+
+def check_python_syntax_and_lint(errors: list[str], require_tools: bool = False, strict: bool = False) -> None:
     for p in PY_FILES:
         try:
             ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
         except SyntaxError as exc:
             fail(errors, f"Python syntax error in {p.relative_to(REPO)}: {exc}")
             return
-    ok(f"Python AST parse ({len(PY_FILES)} files)")
+    ok(f"Python AST parse ({len(PY_FILES)} auto-discovered files)")
 
     if shutil.which("pyflakes"):
-        cmd = ["pyflakes", *[str(p) for p in PY_FILES]]
+        cmd = ["pyflakes"]
     elif shutil.which("uv"):
-        cmd = ["uv", "run", "--no-project", "--with", "pyflakes", "pyflakes", *[str(p) for p in PY_FILES]]
+        cmd = ["uv", "run", "--no-project", "--with", "pyflakes", "pyflakes"]
     else:
-        print("[SKIP] pyflakes not available on PATH and uv not found")
+        msg = "pyflakes not available on PATH and uv not found"
+        if require_tools:
+            fail(errors, msg)
+        else:
+            print(f"[SKIP] {msg}")
         return
 
-    res = run(cmd)
+    strict_files = [
+        str(p) for p in PY_FILES
+        if strict or str(p.relative_to(REPO)).replace("\\", "/") not in PYFLAKES_PENDING_CLEANUP
+    ]
+    deferred_files = [
+        str(p) for p in PY_FILES
+        if not strict and str(p.relative_to(REPO)).replace("\\", "/") in PYFLAKES_PENDING_CLEANUP
+    ]
+    res = run([*cmd, *strict_files])
     if res.returncode != 0:
         fail(errors, f"pyflakes failed:\n{res.stdout}{res.stderr}".strip())
     else:
-        ok(f"pyflakes clean ({len(PY_FILES)} files)")
+        ok(f"pyflakes clean ({len(strict_files)} files)")
+    if deferred_files:
+        dres = run([*cmd, *deferred_files])
+        if dres.returncode != 0:
+            warn_or_fail(
+                errors,
+                strict,
+                f"pyflakes pending cleanup ({len(deferred_files)} m3_geom_kv files):\n{dres.stdout}{dres.stderr}".strip(),
+            )
 
 
 def check_pkgbuild(errors: list[str]) -> str | None:
@@ -170,6 +178,12 @@ def check_formal(errors: list[str], skip_formal: bool) -> int | None:
         "tools/sandrune/verify_qwen4_1m_wins.py",
     ):
         extra = REPO / extra_rel
+        if extra.name == "verify_agx_pipeline.py" and not all(
+            shutil.which(t) or (Path("/usr/bin") / t).is_file()
+            for t in ("glslc", "spirv-val", "spirv-opt")
+        ):
+            print(f"[SKIP] {extra.name} (glslc/spirv-val/spirv-opt not installed on host)")
+            continue
         if shutil.which("uv"):
             ecmd = [
                 "uv", "run", "--no-project",
@@ -298,27 +312,60 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
         else:
             ok("GitHub Actions workflows SHA-pinned with explicit permissions")
 
-    # 4. AST-verify loopback-only guard invariants in ui_server.py
+    # 4. AST-verify loopback-only ENTRY guards in ui_server.py (P2-32: reject dead/late guards)
     ui_srv = REPO / "tools/sandrune/ui_server.py"
     if ui_srv.is_file():
         tree = ast.parse(ui_srv.read_text(encoding="utf-8"), filename=str(ui_srv))
-        fn_calls: dict[str, set[str]] = {}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef):
-                names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
-                attrs = {n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)}
-                fn_calls[node.name] = names | attrs
+        fn_nodes = {
+            node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+        }
+
+        def _non_doc_body(fn: ast.FunctionDef) -> list[ast.stmt]:
+            body = fn.body
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                return body[1:]
+            return body
+
+        def _has_name_or_attr(node: ast.AST, targets: set[str]) -> bool:
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Name) and sub.id in targets:
+                    return True
+                if isinstance(sub, ast.Attribute) and sub.attr in targets:
+                    return True
+            return False
+
+        def _body_exits(stmts: list[ast.stmt]) -> bool:
+            return bool(stmts) and isinstance(stmts[-1], (ast.Return, ast.Raise))
+
+        def _has_entry_guard(fn: ast.FunctionDef | None, max_stmt_idx: int, targets: set[str], allow_raise_only: bool = False) -> bool:
+            if fn is None:
+                return False
+            for stmt in _non_doc_body(fn)[:max_stmt_idx]:
+                if isinstance(stmt, ast.If) and _has_name_or_attr(stmt.test, targets):
+                    if allow_raise_only:
+                        if isinstance(stmt.body[-1], ast.Raise):
+                            return True
+                    elif _body_exits(stmt.body):
+                        return True
+            return False
+
         ui_issues: list[str] = []
-        if "_is_loopback_bind_host" not in fn_calls.get("create_ui_server", set()):
-            ui_issues.append("create_ui_server missing _is_loopback_bind_host check")
-        for handler in ("_handle_read", "_handle_code_post", "_handle_chat_stream", "_handle_peers_post", "_handle_stt"):
-            syms = fn_calls.get(handler, set())
-            if "_is_loopback_peer" not in syms and "client_address" not in syms:
-                ui_issues.append(f"{handler} missing loopback peer check")
+        if not _has_entry_guard(fn_nodes.get("create_ui_server"), 4, {"_is_loopback_bind_host"}, allow_raise_only=True):
+            ui_issues.append("create_ui_server missing early _is_loopback_bind_host raise guard")
+        for handler in ("_handle_read", "_handle_code_post", "_handle_chat_stream", "_handle_peers_post"):
+            if not _has_entry_guard(fn_nodes.get(handler), 1, {"_is_loopback_peer"}):
+                ui_issues.append(f"{handler} missing first-statement _is_loopback_peer return guard")
+        if not _has_entry_guard(fn_nodes.get("_handle_stt"), 3, {"client_address"}):
+            ui_issues.append("_handle_stt missing early client_address return guard")
         if ui_issues:
-            fail(errors, "ui_server.py loopback invariant check failed: " + "; ".join(ui_issues))
+            fail(errors, "ui_server.py loopback entry-guard check failed: " + "; ".join(ui_issues))
         else:
-            ok("ui_server.py loopback bind & peer invariants verified by AST")
+            ok("ui_server.py loopback bind & peer entry-guard invariants verified by AST")
 
     # 5. Keep AGENTS.md under 25 KB so harness context loading never truncates verification gates
     agents_md = REPO / "AGENTS.md"
@@ -328,6 +375,130 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
             fail(errors, f"AGENTS.md is {sz} bytes (> 25000 limit; move historical reference to docs/sandrune/)")
         else:
             ok(f"AGENTS.md size OK ({sz} bytes <= 25000)")
+
+
+def check_cross_layer_invariants(errors: list[str], strict_invariants: bool = False) -> None:
+    # 1. Hard gate: zero raw assert() in ggml/src/ggml-metal/ (P2-25 Metal leg)
+    metal_dir = REPO / "ggml/src/ggml-metal"
+    if metal_dir.is_dir():
+        metal_asserts: list[str] = []
+        raw_assert_pat = re.compile(r"\bassert\s*\(")
+        for p in sorted(metal_dir.iterdir()):
+            if p.suffix in (".c", ".cpp", ".h", ".m", ".mm"):
+                for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                    if raw_assert_pat.search(line):
+                        metal_asserts.append(f"{p.name}:{lineno}")
+        if metal_asserts:
+            fail(errors, f"Raw assert() found in ggml-metal (use GGML_ASSERT): {', '.join(metal_asserts[:10])}")
+        else:
+            ok("ggml-metal has 0 raw assert() calls")
+
+    # 2. Hard gate: zero -DNDEBUG-strippable assert()/pack_assert() added in Mesa Honeykrisp patch (D2-01/P2-08)
+    mesa_patch = REPO / "docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch"
+    if mesa_patch.is_file():
+        patch_asserts = re.findall(r"^\+.*\b(?:pack_)?assert\s*\(", mesa_patch.read_text(encoding="utf-8"), re.M)
+        if patch_asserts:
+            fail(errors, f"Mesa patch adds {len(patch_asserts)} debug-only assert()/pack_assert() call(s)")
+        else:
+            ok("Mesa Honeykrisp patch has 0 debug-only assert()/pack_assert() calls")
+
+    # 3. Hard gate: Virtual MmTypeA ID parity across ggml_type_ids.glsl, verify_agx_pipeline.py, and ggml-vulkan.cpp (D1-04/D7-01)
+    ids_glsl = REPO / "ggml/src/ggml-vulkan/vulkan-shaders/ggml_type_ids.glsl"
+    agx_ver = REPO / "tools/sandrune/verify_agx_pipeline.py"
+    vk_cpp = REPO / "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
+    if ids_glsl.is_file() and agx_ver.is_file() and vk_cpp.is_file():
+        glsl_ids = {
+            m.group(1): int(m.group(2))
+            for m in re.finditer(r"^#define\s+(GGML_TYPE_\w+_SB\d+)\s+(\d+)u\b", ids_glsl.read_text(encoding="utf-8"), re.M)
+        }
+        py_ids = {
+            m.group(1): int(m.group(2))
+            for m in re.finditer(r'"(GGML_TYPE_\w+_SB\d+)":\s*(\d+)', agx_ver.read_text(encoding="utf-8"))
+        }
+        vk_txt = vk_cpp.read_text(encoding="utf-8")
+        id_issues: list[str] = []
+        if glsl_ids != py_ids:
+            id_issues.append(f"ggml_type_ids.glsl {glsl_ids} != verify_agx_pipeline.py {py_ids}")
+        for name, val in sorted(glsl_ids.items()):
+            if f"{val}u" not in vk_txt:
+                id_issues.append(f"{name}={val}u not referenced in ggml-vulkan.cpp")
+        if id_issues:
+            fail(errors, "Virtual MmTypeA ID parity failed: " + "; ".join(id_issues))
+        else:
+            ok(f"Virtual MmTypeA ID parity verified ({len(glsl_ids)} SB IDs)")
+
+    # 4. SoA layout exhaustiveness in ggml_vk_soa_sb_bytes (D7-01/P2-28)
+    vk_types = REPO / "ggml/src/ggml-vulkan/ggml-vulkan-types.h"
+    if vk_types.is_file() and vk_cpp.is_file():
+        m_enum = re.search(r"enum class vk_soa_layout\s*:[^{]*\{([^}]+)\}", vk_types.read_text(encoding="utf-8"))
+        if m_enum:
+            members = [
+                tok.split("=")[0].strip()
+                for tok in m_enum.group(1).split(",")
+                if tok.strip() and not tok.strip().startswith("//")
+            ]
+            non_none = [m for m in members if m and m != "NONE"]
+            vk_txt = vk_cpp.read_text(encoding="utf-8")
+            m_sb = re.search(r"ggml_vk_soa_sb_bytes\s*\([^)]*\)\s*\{(.*?)\n\}", vk_txt, re.S)
+            missing_sb = [m for m in non_none if not m_sb or f"vk_soa_layout::{m}" not in m_sb.group(1)]
+            if missing_sb:
+                fail(errors, f"ggml_vk_soa_sb_bytes missing vk_soa_layout case(s): {', '.join(missing_sb)}")
+            else:
+                ok(f"ggml_vk_soa_sb_bytes covers all {len(non_none)} vk_soa_layout members")
+
+    # 5. Cross-PR tracked invariants (WARN on origin/main until Wave 1/2B land; FAIL under --strict-invariants)
+    # (a) Engram v2 Registry::attach / Registry::detach pairing (D3-01)
+    attach_count = 0
+    detach_count = 0
+    for p in (REPO / "src").rglob("*"):
+        if p.suffix in (".h", ".hpp", ".c", ".cpp"):
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            attach_count += len(re.findall(r"Registry::attach\s*\(", txt))
+            detach_count += len(re.findall(r"Registry::detach\s*\(", txt))
+    if attach_count > 0 and detach_count == 0:
+        warn_or_fail(errors, strict_invariants, f"Engram v2 Registry::attach ({attach_count}) has 0 Registry::detach callers (D3-01, pending t3-fix-runtime)")
+    else:
+        ok(f"Engram v2 Registry lifecycle paired (attach={attach_count}, detach={detach_count})")
+
+    # (b) SANDRUNE_OVERRIDE_VARS sync vs ggml-vulkan.cpp GGML_VK_FORCE_* / *_DISABLE (P2-13)
+    cli_path = REPO / "tools/sandrune/sandrune"
+    if cli_path.is_file() and vk_cpp.is_file():
+        cli_txt = cli_path.read_text(encoding="utf-8")
+        vk_txt = vk_cpp.read_text(encoding="utf-8")
+        m_ov = re.search(r"SANDRUNE_OVERRIDE_VARS\s*=\s*\((.*?)\)", cli_txt, re.S)
+        ov_vars = set(re.findall(r'"([A-Z0-9_]+)"', m_ov.group(1))) if m_ov else set()
+        vk_flags = set(re.findall(r'"(GGML_VK_FORCE_[A-Z0-9_]+|GGML_VK_[A-Z0-9_]+_DISABLE)"', vk_txt))
+        missing_ov = sorted(vk_flags - ov_vars)
+        if missing_ov:
+            warn_or_fail(
+                errors, strict_invariants,
+                f"SANDRUNE_OVERRIDE_VARS missing {len(missing_ov)} Vulkan flag(s) (P2-13, pending t3-fix-control): {', '.join(missing_ov)}",
+            )
+        else:
+            ok(f"SANDRUNE_OVERRIDE_VARS covers all {len(vk_flags)} FORCE/*_DISABLE Vulkan flags")
+
+    # (c) Shared Mesh SSRF vector fixture parity (D6-02/P2-27)
+    vec_exists = any((REPO / rel).is_file() for rel in ("tools/sandrune/mesh_host_vectors.json", "tests/mesh_ssrf_vectors.json"))
+    if not vec_exists:
+        warn_or_fail(errors, strict_invariants, "Shared Mesh SSRF conformance vector fixture missing (D6-02/P2-27, pending t3-fix-control)")
+    else:
+        ok("Shared Mesh SSRF conformance vector fixture present")
+
+    # (d) mobile/ ThermalGate mutex & tools/server make_room bounded wait (D6-01/D4-01)
+    tg = REPO / "mobile/ios/src/ThermalGate.hpp"
+    if tg.is_file():
+        tg_txt = tg.read_text(encoding="utf-8")
+        if "std::mutex" not in tg_txt:
+            warn_or_fail(errors, strict_invariants, "mobile/ios/src/ThermalGate.hpp includes <mutex> without std::mutex member (D6-01, pending t3-fix-control)")
+        else:
+            ok("mobile/ios/src/ThermalGate.hpp synchronized with std::mutex")
+    sm_sched = REPO / "tools/server/server-models-sched.cpp"
+    if sm_sched.is_file():
+        sm_txt = sm_sched.read_text(encoding="utf-8")
+        if "models.cv.wait(" in sm_txt and "models.cv.wait_for(" not in sm_txt:
+            warn_or_fail(errors, strict_invariants, "tools/server/server-models-sched.cpp uses unbounded models.cv.wait() (D4-01, pending t3-fix-runtime)")
+        else:
+            ok("tools/server/server-models-sched.cpp uses bounded wait_for()")
 
 
 def check_git_diff_and_ascii(errors: list[str], base: str) -> None:
@@ -346,39 +517,55 @@ def check_git_diff_and_ascii(errors: list[str], base: str) -> None:
             return
     ok(f"git diff --check clean (base={base})")
 
-    # Check added C/C++/GLSL lines strictly against validated base ref
-    diff_res = run(["git", "diff", "-U0", base, "--", "*.c", "*.cpp", "*.h", "*.hpp", "*.comp", "*.glsl"])
+    # Check added C/C++/ObjC/GLSL lines strictly against validated base ref
+    diff_res = run(["git", "diff", "-U0", base, "--", "*.c", "*.cpp", "*.h", "*.hpp", "*.m", "*.mm", "*.comp", "*.glsl"])
     if diff_res.returncode != 0:
         fail(errors, f"git diff -U0 {base} failed:\n{diff_res.stderr}".strip())
         return
 
     bad_files: list[str] = []
+    bad_asserts: list[str] = []
     cur_file = ""
+    raw_assert_pat = re.compile(r"\bassert\s*\(")
     for line in diff_res.stdout.splitlines():
         if line.startswith("+++ b/"):
             cur_file = line[6:]
         elif line.startswith("+") and not line.startswith("+++"):
             if any(ord(ch) >= 128 for ch in line):
                 bad_files.append(f"{cur_file}: {line[1:].strip()[:80]}")
+            if (
+                cur_file.endswith((".c", ".cpp", ".h", ".hpp", ".m", ".mm"))
+                and "/tests/" not in f"/{cur_file}"
+                and not cur_file.startswith("tests/")
+                and raw_assert_pat.search(line[1:])
+            ):
+                bad_asserts.append(f"{cur_file}: {line[1:].strip()[:80]}")
     if bad_files:
-        fail(errors, "Non-ASCII characters added in C/C++/GLSL:\n  " + "\n  ".join(bad_files[:10]))
+        fail(errors, "Non-ASCII characters added in C/C++/ObjC/GLSL:\n  " + "\n  ".join(bad_files[:10]))
     else:
-        ok("Added C/C++/GLSL lines are strictly ASCII")
+        ok("Added C/C++/ObjC/GLSL lines are strictly ASCII")
+    if bad_asserts:
+        fail(errors, "New raw assert() added in non-test C/C++/ObjC (use GGML_ASSERT):\n  " + "\n  ".join(bad_asserts[:10]))
+    else:
+        ok("No new raw assert() added in non-test C/C++/ObjC")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Sandrune deterministic preflight check")
     ap.add_argument("--skip-formal", action="store_true", help="Skip verify_formal.py")
-    ap.add_argument("--base", default="HEAD", help="Git ref for C/C++/GLSL ASCII diff check (default: HEAD)")
+    ap.add_argument("--base", default="HEAD", help="Git ref for C/C++/ObjC/GLSL ASCII diff check (default: HEAD)")
+    ap.add_argument("--require-tools", action="store_true", help="Fail closed if pyflakes/uv is missing")
+    ap.add_argument("--strict-invariants", action="store_true", help="Treat cross-PR Wave 1/2B invariants as hard failures")
     args = ap.parse_args()
 
     errors: list[str] = []
-    check_python_syntax_and_lint(errors)
+    check_python_syntax_and_lint(errors, require_tools=args.require_tools, strict=args.strict_invariants)
     pkg_ver = check_pkgbuild(errors)
     formal_count = check_formal(errors, args.skip_formal)
     check_readme_dashes(errors)
     check_doc_sync(errors, pkg_ver, formal_count)
     check_structural_invariants(errors, pkg_ver)
+    check_cross_layer_invariants(errors, strict_invariants=args.strict_invariants)
     check_git_diff_and_ascii(errors, args.base)
 
     if errors:

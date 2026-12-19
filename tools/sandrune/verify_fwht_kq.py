@@ -8,6 +8,7 @@ Formal verification for Baseline 1 Final Levers:
 """
 
 import math
+from pathlib import Path
 import numpy as np
 from hypothesis import given, settings, strategies as st
 from z3 import BitVec, Or, Solver, unsat
@@ -244,7 +245,24 @@ def prove_kq_fp16_exactness():
     print("EXHAUSTIVE FP16 PASS: 64/64 Q2_K and 512/512 Q3_K pre-multiplied wq values are 100% bit-exact in FP16 with 2x safer half-split bounds (|b|<=5822 Q2_K, |b|<=4094 Q3_K).")
 
 
+def verify_shader_source_grounding():
+    repo = Path(__file__).resolve().parents[2]
+    fwht_src = (repo / "ggml/src/ggml-vulkan/vulkan-shaders/fwht.comp").read_text(encoding="utf-8")
+    for token in ("USE_VEC4 != 0u", "FWHT_SHMEM", "FWHT_MUL", "tid ^ s", "i * BLOCK_SIZE + tid", "v.x + v.y, v.x - v.y"):
+        assert token in fwht_src, f"fwht.comp missing grounded token: {token}"
+
+    q2_src = (repo / "ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q2_k.comp").read_text(encoding="utf-8")
+    for token in ("f16vec2(-1024.0)", "f16vec2(-64.0)", "0x54005400u"):
+        assert token in q2_src, f"mul_mat_vec_q2_k.comp missing grounded token: {token}"
+
+    q3_src = (repo / "ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q3_k.comp").read_text(encoding="utf-8")
+    for token in ("f16vec2(-1028.0)", "f16vec2(-33.0)", "0x50005000u"):
+        assert token in q3_src, f"mul_mat_vec_q3_k.comp missing grounded token: {token}"
+    print("SOURCE GROUNDING PASS: fwht.comp, mul_mat_vec_q2_k.comp, and mul_mat_vec_q3_k.comp match verified constants.")
+
+
 if __name__ == "__main__":
+    verify_shader_source_grounding()
     prove_fwht_vec4_z3()
     prop_fwht_vec4_differential()
     print("HYPOTHESIS PASS: 200/200 differential FWHT vec4 tests (subgroup+shmem, F32/F16, MUL/plain, odd n_rows) matched <= 1e-4.")

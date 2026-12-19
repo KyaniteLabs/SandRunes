@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Formal verification for Q5_0 overflow-safe zero-i2f FP16 unpack and two-sided IEEE-754 bounds."""
 
+from pathlib import Path
 import struct
 import numpy as np
 import z3
@@ -108,7 +109,25 @@ def proof_3_z3_symbolic_bounds():
     print("  [PASS] Z3 symbolic FP32 overflow & subnormal underflow bounds proved (unsat).")
 
 
+def proof_0_shader_source_grounding():
+    print("[0/3] Grounding Q5_0 zero-i2f constants against mul_mat_vec.comp...")
+    repo = Path(__file__).resolve().parents[2]
+    mmv_src = (repo / "ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp").read_text(encoding="utf-8")
+    for token in (
+        "defined(DATA_A_Q5_0)",
+        "const f16vec2 c1040 = f16vec2(-1040.0);",
+        "0x02040810u",
+        "0x10101010u",
+        "0x001F001Fu",
+        "0x0F0F0F0Fu",
+        "0x64006400u",
+    ):
+        assert token in mmv_src, f"mul_mat_vec.comp missing grounded Q5_0 token: {token}"
+    print("  [PASS] Live mul_mat_vec.comp Q5_0 constants match verified proof model.")
+
+
 def main() -> int:
+    proof_0_shader_source_grounding()
     proof_1_q5_0_bit_trick()
     proof_2_two_sided_fp16_fp32_bounds()
     proof_3_z3_symbolic_bounds()

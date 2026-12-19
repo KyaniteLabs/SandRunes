@@ -1113,17 +1113,42 @@ const char * ggml_metal_device_id_token(enum ggml_metal_device_id id) {
     return "GGML_METAL_DEVICE_GENERIC";
 }
 
+static bool ggml_metal_env_resolve_pair(const char * disable_name, const char * enable_name, bool default_val) {
+    const char * env_disable = getenv(disable_name);
+    const char * env_enable  = getenv(enable_name);
+
+    if (env_disable != NULL && env_enable != NULL) {
+        GGML_LOG_WARN("%s: both %s and %s are set; %s takes precedence\n",
+                      __func__, disable_name, enable_name, disable_name);
+        return false;
+    }
+    if (env_disable != NULL) {
+        return false;
+    }
+    if (env_enable != NULL) {
+        return true;
+    }
+    return default_val;
+}
+
+static bool ggml_metal_env_parse_bool(const char * name, bool default_val) {
+    const char * env = getenv(name);
+    if (env == NULL || env[0] == '\0') {
+        return default_val;
+    }
+    if (strcmp(env, "0") == 0) {
+        return false;
+    }
+    if (strcmp(env, "1") == 0) {
+        return true;
+    }
+    GGML_LOG_WARN("%s: ignoring invalid %s=%s (expected 0 or 1)\n", __func__, name, env);
+    return default_val;
+}
+
 static bool ggml_metal_has_tensor(id<MTLDevice> device) {
     if (![device supportsFamily:MTLGPUFamilyMetal4_GGML]) {
         return false;
-    }
-
-    if (getenv("GGML_METAL_TENSOR_DISABLE") != NULL) {
-        return false;
-    }
-
-    if (getenv("GGML_METAL_TENSOR_ENABLE") != NULL) {
-        return true;
     }
 
     // enable the tensor API by default for M5+ and A19+
@@ -1132,18 +1157,20 @@ static bool ggml_metal_has_tensor(id<MTLDevice> device) {
     // - M4, M4 Max: no significant difference
     //
     // TODO: try to update the tensor API kernels to at least match the simdgroup performance
-    if ([device supportsFamily:MTLGPUFamilyApple10_GGML]) {
-        return true;
-    }
+    const bool default_val = [device supportsFamily:MTLGPUFamilyApple10_GGML];
+    const bool enabled = ggml_metal_env_resolve_pair(
+        "GGML_METAL_TENSOR_DISABLE", "GGML_METAL_TENSOR_ENABLE", default_val);
 
-    GGML_LOG_INFO("%s: tensor API disabled for pre-M5 and pre-A19 devices\n", __func__);
-    return false;
+    if (!enabled && getenv("GGML_METAL_TENSOR_DISABLE") == NULL && !default_val) {
+        GGML_LOG_INFO("%s: tensor API disabled for pre-M5 and pre-A19 devices\n", __func__);
+    }
+    return enabled;
 }
 
 ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
     ggml_metal_device_t dev = calloc(1, sizeof(struct ggml_metal_device));
 
-    assert(dev != NULL);
+    GGML_ASSERT(dev != NULL);
 
     @autoreleasepool {
         if (dev->mtl_device == nil) {
@@ -1289,12 +1316,14 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 // In case of eGPU, shared memory may be preferable.
                 dev->props.use_shared_buffers |= [dev->mtl_device location] == MTLDeviceLocationExternal;
 #endif
-                if (getenv("GGML_METAL_SHARED_BUFFERS_DISABLE") != NULL) {
-                    dev->props.use_shared_buffers = false;
-                }
-                if (getenv("GGML_METAL_SHARED_BUFFERS_ENABLE") != NULL) {
-                    dev->props.use_shared_buffers = true;
-                }
+                dev->props.use_shared_buffers = ggml_metal_env_resolve_pair(
+                    "GGML_METAL_SHARED_BUFFERS_DISABLE", "GGML_METAL_SHARED_BUFFERS_ENABLE",
+                    dev->props.use_shared_buffers);
+
+                dev->props.wide_mm_disabled = !ggml_metal_env_parse_bool("GGML_METAL_WIDE_MM", true);
+                // Apple9+ Dynamic Caching contends with large TG-SRAM LUTs on Q1_0/Q2_0/IQ2_S;
+                // keep the register/constant-memory path on Apple9+ and TG-LUT on Apple7/Apple8.
+                dev->props.mul_mv_tg_lut = ggml_metal_env_parse_bool("GGML_METAL_MUL_MV_TG_LUT", !dev->props.has_apple9);
 
                 dev->props.device_id = ggml_metal_device_id_parse([[dev->mtl_device name] UTF8String]);
 
@@ -1388,7 +1417,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
 }
 
 void ggml_metal_device_free(ggml_metal_device_t dev) {
-    assert(dev != NULL);
+    GGML_ASSERT(dev != NULL);
 
     @autoreleasepool {
         ggml_metal_fusion_info_free(dev->finfo);
@@ -2146,10 +2175,18 @@ static bool ggml_metal_buffer_rset_init(ggml_metal_buffer_t buf) {
         desc.label = @"ggml_metal";
         desc.initialCapacity = buf->n_buffers;
 
-        NSError * error;
+        NSError * error = nil;
         buf->rset = [buf->dev->mtl_device newResidencySetWithDescriptor:desc error:&error];
-        if (error) {
-            GGML_LOG_ERROR("%s: error: %s\n", __func__, [[error description] UTF8String]);
+        if (error || buf->rset == nil) {
+            if (error) {
+                GGML_LOG_ERROR("%s: error: %s\n", __func__, [[error description] UTF8String]);
+            } else {
+                GGML_LOG_ERROR("%s: error: newResidencySetWithDescriptor returned nil\n", __func__);
+            }
+            if (buf->rset != nil) {
+                [buf->rset release];
+                buf->rset = nil;
+            }
             [desc release];
             return false;
         }
@@ -2196,6 +2233,25 @@ static void * ggml_metal_host_malloc(size_t n) {
     }
 
     return data;
+}
+
+static void ggml_metal_buffer_cleanup_partial(ggml_metal_buffer_t buf) {
+    if (!buf) {
+        return;
+    }
+    @autoreleasepool {
+        for (int i = 0; i < buf->n_buffers; i++) {
+            if (buf->buffers[i].metal != nil) {
+                [buf->buffers[i].metal release];
+                buf->buffers[i].metal = nil;
+            }
+        }
+    }
+    if (buf->is_shared && buf->owned && buf->all_data != NULL) {
+        vm_deallocate((vm_map_t)mach_task_self(), (vm_address_t)buf->all_data, buf->all_size);
+        buf->all_data = NULL;
+    }
+    free(buf);
 }
 
 ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size, bool shared) {
@@ -2249,7 +2305,7 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
 
     if (size_aligned > 0 && (res->all_data == NULL || res->buffers[0].metal == nil)) {
         GGML_LOG_ERROR("%s: error: failed to allocate buffer, size = %8.2f MiB\n", __func__, size_aligned / 1024.0 / 1024.0);
-        free(res);
+        ggml_metal_buffer_cleanup_partial(res);
         return NULL;
     }
 
@@ -2257,7 +2313,7 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
 
     if (!ggml_metal_buffer_rset_init(res)) {
         GGML_LOG_ERROR("%s: error: failed to initialize residency set\n", __func__);
-        free(res);
+        ggml_metal_buffer_cleanup_partial(res);
         return NULL;
     }
 
@@ -2335,7 +2391,7 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 
                 if (res->buffers[res->n_buffers].metal == nil) {
                     GGML_LOG_ERROR("%s: error: failed to allocate buffer, size = %8.2f MiB\n", __func__, size_step_aligned / 1024.0 / 1024.0);
-                    free(res);
+                    ggml_metal_buffer_cleanup_partial(res);
                     return NULL;
                 }
             }
@@ -2354,7 +2410,7 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 
     if (!ggml_metal_buffer_rset_init(res)) {
         GGML_LOG_ERROR("%s: error: failed to initialize residency set\n", __func__);
-        free(res);
+        ggml_metal_buffer_cleanup_partial(res);
         return NULL;
     }
 

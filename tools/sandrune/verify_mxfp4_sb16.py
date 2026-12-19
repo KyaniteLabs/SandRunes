@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Formal verification for MXFP4_SB16 272-byte SoA layout, aliasing, and bounds."""
 
+from pathlib import Path
+import re
 import struct
 import numpy as np
 import z3
@@ -253,7 +255,25 @@ def proof_6_dp4a_q8_1_scale_order():
     print(f"  [PASS] (q_sum*0.5)*dsb.x bounded [{float(min_nonzero_q_scaled):.3e}, {float(max_q_scaled):.4e}] and MMQ FP32 staging max={float(max_q_scaled_mmq):.4e} << FLT_MAX; e=254/251 DP4A & MMQ finite.")
 
 
+def proof_0_shader_source_grounding():
+    print("[0/6] Grounding MXFP4_SB16 structs & LUT against live GLSL source...")
+    repo = Path(__file__).resolve().parents[2]
+    types_src = (repo / "ggml/src/ggml-vulkan/vulkan-shaders/types.glsl").read_text(encoding="utf-8")
+    m = re.search(r"const int8_t kvalues_mxfp4_const\[16\]\s*=\s*\{([^}]+)\};", types_src, re.S)
+    assert m, "types.glsl missing kvalues_mxfp4_const[16]"
+    parsed_lut = tuple(int(v) for v in re.findall(r"int8_t\((-?\d+)\)", m.group(1)))
+    assert parsed_lut == KVALUES_MXFP4, f"MXFP4 LUT drift: shader={parsed_lut} != proof={KVALUES_MXFP4}"
+
+    dq_src = (repo / "ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl").read_text(encoding="utf-8")
+    for token in ("struct block_mxfp4_sb16_bytes", "uint8_t qs[256];", "uint8_t e[16];", "(bi << 4u) + iqs", "* 0.5"):
+        assert token in dq_src, f"dequant_funcs.glsl missing grounded MXFP4_SB16 token: {token}"
+    ids_src = (repo / "ggml/src/ggml-vulkan/vulkan-shaders/ggml_type_ids.glsl").read_text(encoding="utf-8")
+    assert "#define GGML_TYPE_MXFP4_SB16 145u" in ids_src, "ggml_type_ids.glsl missing GGML_TYPE_MXFP4_SB16 145u"
+    print("  [PASS] kvalues_mxfp4_const[16], block_mxfp4_sb16_bytes, indexing, and virtual ID 145u match live source.")
+
+
 def main():
+    proof_0_shader_source_grounding()
     proof_1_layout_bijection()
     proof_2_std430_aliasing()
     proof_3_sh_agx_pair_bounds()

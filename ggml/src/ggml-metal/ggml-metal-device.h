@@ -317,6 +317,8 @@ struct ggml_metal_device_props {
     bool has_apple9;
     bool use_residency_sets;
     bool use_shared_buffers;
+    bool wide_mm_disabled;
+    bool mul_mv_tg_lut;
 
     enum ggml_metal_device_id device_id;
     int gpu_family;
