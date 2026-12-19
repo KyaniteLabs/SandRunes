@@ -8,6 +8,205 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
+#ifdef Q2_K_SB4
+layout (constant_id = 3) const uint SB4_PHASED_MULTI = 0u;
+
+layout (binding = 0) readonly buffer ASb4Q2U64   { uvec2    data_a_q2_sb4_u64[]; };
+layout (binding = 0) readonly buffer ASb4Q2U32   { uint32_t data_a_q2_sb4_u32[]; };
+layout (binding = 0) readonly buffer ASb4Q2F16V2 { f16vec2  data_a_q2_sb4_f16v2[]; };
+
+void calc_superblock_sb4_n1(const uint a_offset, const uint b_offset, const uint itid8, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
+    // 8 lanes/block: 3 aligned loads/block (uvec2 scales, uvec2 qs, f16vec2 dm)
+    const uint v_im  = itid8 >> 2u;
+    const uint v_in  = itid8 & 3u;
+    const uint sh_sc = (v_in >> 1u) << 3u;
+    const uint y_idx = i * QUANT_K + (v_im << 7u) + (v_in << 3u);
+    const uint b0 = (b_offset + y_idx) >> 2u;
+
+    f16vec2 by0_e0, by0_o0, by0_e1, by0_o1;
+    f16vec2 by32_e0, by32_o0, by32_e1, by32_o1;
+    f16vec2 by64_e0, by64_o0, by64_e1, by64_o1;
+    f16vec2 by96_e0, by96_o0, by96_e1, by96_o1;
+    {
+        const B_TYPEV4 v0 = data_b_v4[b0      ]; by0_e0  = f16vec2(v0.xz); by0_o0  = f16vec2(v0.yw);
+        const B_TYPEV4 v1 = data_b_v4[b0 +  1u]; by0_e1  = f16vec2(v1.xz); by0_o1  = f16vec2(v1.yw);
+        const B_TYPEV4 v2 = data_b_v4[b0 +  8u]; by32_e0 = f16vec2(v2.xz); by32_o0 = f16vec2(v2.yw);
+        const B_TYPEV4 v3 = data_b_v4[b0 +  9u]; by32_e1 = f16vec2(v3.xz); by32_o1 = f16vec2(v3.yw);
+        const B_TYPEV4 v4 = data_b_v4[b0 + 16u]; by64_e0 = f16vec2(v4.xz); by64_o0 = f16vec2(v4.yw);
+        const B_TYPEV4 v5 = data_b_v4[b0 + 17u]; by64_e1 = f16vec2(v5.xz); by64_o1 = f16vec2(v5.yw);
+        const B_TYPEV4 v6 = data_b_v4[b0 + 24u]; by96_e0 = f16vec2(v6.xz); by96_o0 = f16vec2(v6.yw);
+        const B_TYPEV4 v7 = data_b_v4[b0 + 25u]; by96_e1 = f16vec2(v7.xz); by96_o1 = f16vec2(v7.yw);
+    }
+
+    const f16vec2 c1024 = f16vec2(-1024.0);
+    const f16vec2 c64   = f16vec2(-64.0);
+    const uint qs_off   = 2u + (v_im << 2u) + v_in;
+
+    // Precompute 8-element activation sums once outside num_rows (f16 safe to |b| <= 4,366).
+    const f16vec2 bs01 = f16vec2(
+        ((by0_e0.x  + by0_o0.x)  + (by0_e0.y  + by0_o0.y))  + ((by0_e1.x  + by0_o1.x)  + (by0_e1.y  + by0_o1.y)),
+        ((by32_e0.x + by32_o0.x) + (by32_e0.y + by32_o0.y)) + ((by32_e1.x + by32_o1.x) + (by32_e1.y + by32_o1.y)));
+    const f16vec2 bs23 = f16vec2(
+        ((by64_e0.x + by64_o0.x) + (by64_e0.y + by64_o0.y)) + ((by64_e1.x + by64_o1.x) + (by64_e1.y + by64_o1.y)),
+        ((by96_e0.x + by96_o0.x) + (by96_e0.y + by96_o0.y)) + ((by96_e1.x + by96_o1.x) + (by96_e1.y + by96_o1.y)));
+
+    uint ib = a_offset + first_row * num_blocks_per_row + i;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint sb = ib >> 2u;
+        const uint bi = ib & 3u;
+        const uint sb_u32 = sb * 84u;
+        const uint body_u64 = sb * 42u + bi * 10u;
+        ib += row_stride * num_blocks_per_row;
+
+        const uvec2 sc = data_a_q2_sb4_u64[body_u64 + v_im];
+        const uvec2 qs = data_a_q2_sb4_u64[body_u64 + qs_off];
+        const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a_q2_sb4_f16v2[sb_u32 + 80u + bi]) * FLOAT_TYPE(16.0);
+
+        const f16vec2 sc0 = unpackFloat2x16(((sc.x >> sh_sc) & 0x000F000Fu) | 0x54005400u) + c64;
+        const f16vec2 sc1 = unpackFloat2x16(((sc.y >> sh_sc) & 0x000F000Fu) | 0x54005400u) + c64;
+        const f16vec2 mn0 = unpackFloat2x16(((sc.x >> (sh_sc + 4u)) & 0x000F000Fu) | 0x54005400u) + c64;
+        const f16vec2 mn1 = unpackFloat2x16(((sc.y >> (sh_sc + 4u)) & 0x000F000Fu) | 0x54005400u) + c64;
+
+        f16vec2 s01;
+        f16vec2 s23;
+        {
+            const f16vec2 p0 = fma(unpackFloat2x16((qs.x & 0x00030003u) | 0x64006400u) + c1024, by0_e0,
+                                   (unpackFloat2x16(((qs.x >> 8u) & 0x00030003u) | 0x64006400u) + c1024) * by0_o0)
+                             + fma(unpackFloat2x16((qs.y & 0x00030003u) | 0x64006400u) + c1024, by0_e1,
+                                   (unpackFloat2x16(((qs.y >> 8u) & 0x00030003u) | 0x64006400u) + c1024) * by0_o1);
+            s01.x = p0.x + p0.y;
+        }
+        {
+            const f16vec2 p1 = fma(unpackFloat2x16(((qs.x >> 2u) & 0x00030003u) | 0x64006400u) + c1024, by32_e0,
+                                   (unpackFloat2x16(((qs.x >> 10u) & 0x00030003u) | 0x64006400u) + c1024) * by32_o0)
+                             + fma(unpackFloat2x16(((qs.y >> 2u) & 0x00030003u) | 0x64006400u) + c1024, by32_e1,
+                                   (unpackFloat2x16(((qs.y >> 10u) & 0x00030003u) | 0x64006400u) + c1024) * by32_o1);
+            s01.y = p1.x + p1.y;
+        }
+        {
+            const f16vec2 p2 = fma(unpackFloat2x16(((qs.x >> 4u) & 0x00030003u) | 0x64006400u) + c1024, by64_e0,
+                                   (unpackFloat2x16(((qs.x >> 12u) & 0x00030003u) | 0x64006400u) + c1024) * by64_o0)
+                             + fma(unpackFloat2x16(((qs.y >> 4u) & 0x00030003u) | 0x64006400u) + c1024, by64_e1,
+                                   (unpackFloat2x16(((qs.y >> 12u) & 0x00030003u) | 0x64006400u) + c1024) * by64_o1);
+            s23.x = p2.x + p2.y;
+        }
+        {
+            const f16vec2 p3 = fma(unpackFloat2x16(((qs.x >> 6u) & 0x00030003u) | 0x64006400u) + c1024, by96_e0,
+                                   (unpackFloat2x16(((qs.x >> 14u) & 0x00030003u) | 0x64006400u) + c1024) * by96_o0)
+                             + fma(unpackFloat2x16(((qs.y >> 6u) & 0x00030003u) | 0x64006400u) + c1024, by96_e1,
+                                   (unpackFloat2x16(((qs.y >> 14u) & 0x00030003u) | 0x64006400u) + c1024) * by96_o1);
+            s23.y = p3.x + p3.y;
+        }
+
+        // 0x5400 scales are in [0, 15/16], so s01.x*sc0.x + s01.y*sc0.y <= 22.5 * |b| (safe to |b| <= 2,911).
+        const FLOAT_TYPE sum1 = FLOAT_TYPE(fma(s01.x, sc0.x, s01.y * sc0.y)) + FLOAT_TYPE(fma(s23.x, sc1.x, s23.y * sc1.y));
+        const FLOAT_TYPE sum2 = FLOAT_TYPE(fma(bs01.x, mn0.x, bs01.y * mn0.y)) + FLOAT_TYPE(fma(bs23.x, mn1.x, bs23.y * mn1.y));
+        temp[0][n] = fma(dm.x, sum1, fma(-dm.y, sum2, temp[0][n]));
+    }
+}
+
+void calc_superblock_sb4_multi(const uint a_offset, const uint b_offset, const uint itid16, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
+    // 16 lanes/block: 2-phase (n<=4 or subgroup>=32) / 4-phase (SIMD16 n>4)
+    const uint v_im  = itid16 >> 3u;
+    const uint v_in  = itid16 & 7u;
+    const uint sh_sc = (v_in >> 2u) << 3u;
+    const uint y_idx = i * QUANT_K + (v_im << 7u) + (v_in << 2u);
+
+    const f16vec2 c1024 = f16vec2(-1024.0);
+    const f16vec2 c64   = f16vec2(-64.0);
+    const uint ib_base  = a_offset + first_row * num_blocks_per_row + i;
+    const uint qs_off   = 4u + (v_im << 3u) + v_in;
+
+    if (SB4_PHASED_MULTI == 0u || NUM_COLS <= 4u) {
+        [[dont_unroll]] for (uint phase = 0u; phase < 2u; ++phase) {
+            f16vec2 by_a_e[NUM_COLS], by_a_o[NUM_COLS];
+            f16vec2 by_b_e[NUM_COLS], by_b_o[NUM_COLS];
+            f16vec2 bs_ab[NUM_COLS];
+            const uint b_a = b_offset + y_idx + (phase << 6u);
+            const uint b_b = b_a + 32u;
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const B_TYPEV4 va = data_b_v4[(j * p.batch_stride_b + b_a) >> 2u];
+                const B_TYPEV4 vb = data_b_v4[(j * p.batch_stride_b + b_b) >> 2u];
+                by_a_e[j] = f16vec2(va.xz); by_a_o[j] = f16vec2(va.yw);
+                by_b_e[j] = f16vec2(vb.xz); by_b_o[j] = f16vec2(vb.yw);
+                const f16vec2 ra = by_a_e[j] + by_a_o[j];
+                const f16vec2 rb = by_b_e[j] + by_b_o[j];
+                bs_ab[j] = f16vec2(ra.x + ra.y, rb.x + rb.y);
+            }
+
+            const uint sc_off  = (v_im << 1u) + phase;
+            const uint q_sh_a  = phase << 2u;
+            const uint q_sh_b  = q_sh_a + 2u;
+
+            uint ib = ib_base;
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const uint sb = ib >> 2u;
+                const uint bi = ib & 3u;
+                const uint sb_u32 = sb * 84u;
+                const uint body_u32 = sb_u32 + bi * 20u;
+                ib += row_stride * num_blocks_per_row;
+
+                const uint32_t sc_u = data_a_q2_sb4_u32[body_u32 + sc_off];
+                const uint32_t qs   = data_a_q2_sb4_u32[body_u32 + qs_off];
+                const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a_q2_sb4_f16v2[sb_u32 + 80u + bi]) * FLOAT_TYPE(16.0);
+                const f16vec2 sc = unpackFloat2x16(((sc_u >> sh_sc) & 0x000F000Fu) | 0x54005400u) + c64;
+                const f16vec2 mn = unpackFloat2x16(((sc_u >> (sh_sc + 4u)) & 0x000F000Fu) | 0x54005400u) + c64;
+
+                const f16vec2 qae = unpackFloat2x16(((qs >> q_sh_a) & 0x00030003u) | 0x64006400u) + c1024;
+                const f16vec2 qao = unpackFloat2x16(((qs >> (q_sh_a + 8u)) & 0x00030003u) | 0x64006400u) + c1024;
+                const f16vec2 qbe = unpackFloat2x16(((qs >> q_sh_b) & 0x00030003u) | 0x64006400u) + c1024;
+                const f16vec2 qbo = unpackFloat2x16(((qs >> (q_sh_b + 8u)) & 0x00030003u) | 0x64006400u) + c1024;
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const f16vec2 p0 = fma(qae, by_a_e[j], qao * by_a_o[j]);
+                    const f16vec2 p1 = fma(qbe, by_b_e[j], qbo * by_b_o[j]);
+                    const f16vec2 s2 = f16vec2(p0.x + p0.y, p1.x + p1.y);
+                    temp[j][n] = fma(dm.x, FLOAT_TYPE(fma(s2.x, sc.x, s2.y * sc.y)),
+                                 fma(-dm.y, FLOAT_TYPE(fma(bs_ab[j].x, mn.x, bs_ab[j].y * mn.y)), temp[j][n]));
+                }
+            }
+        }
+    } else {
+        [[dont_unroll]] for (uint g = 0u; g < 4u; ++g) {
+            f16vec2 by_e[NUM_COLS], by_o[NUM_COLS];
+            const uint b_g = b_offset + y_idx + (g << 5u);
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const B_TYPEV4 vg = data_b_v4[(j * p.batch_stride_b + b_g) >> 2u];
+                by_e[j] = f16vec2(vg.xz);
+                by_o[j] = f16vec2(vg.yw);
+            }
+
+            const uint sc_off  = (v_im << 1u) + (g >> 1u);
+            const uint sc_byte = ((g & 1u) << 1u) + (v_in >> 2u);
+            const uint q_sh    = g << 1u;
+
+            uint ib = ib_base;
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const uint sb = ib >> 2u;
+                const uint bi = ib & 3u;
+                const uint sb_u32 = sb * 84u;
+                const uint body_u32 = sb_u32 + bi * 20u;
+                ib += row_stride * num_blocks_per_row;
+
+                const uint32_t sc_b = (data_a_q2_sb4_u32[body_u32 + sc_off] >> (sc_byte << 3u)) & 0xFFu;
+                const uint32_t qs   = data_a_q2_sb4_u32[body_u32 + qs_off];
+                const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a_q2_sb4_f16v2[sb_u32 + 80u + bi]);
+                const FLOAT_TYPE dg = dm.x * FLOAT_TYPE(sc_b & 0xFu);
+                const FLOAT_TYPE mg = -dm.y * FLOAT_TYPE(sc_b >> 4u);
+
+                const uint32_t q  = (qs >> q_sh) & 0x03030303u;
+                const f16vec2 qe  = unpackFloat2x16((q & 0x00030003u) | 0x64006400u) + c1024;
+                const f16vec2 qo  = unpackFloat2x16(((q >> 8u) & 0x00030003u) | 0x64006400u) + c1024;
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const f16vec2 pg = fma(qe, by_e[j], qo * by_o[j]);
+                    const f16vec2 rg = by_e[j] + by_o[j];
+                    temp[j][n] = fma(FLOAT_TYPE(pg.x) + FLOAT_TYPE(pg.y), dg, fma(FLOAT_TYPE(rg.x) + FLOAT_TYPE(rg.y), mg, temp[j][n]));
+                }
+            }
+        }
+    }
+}
+#else
+
 void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
     const uint y_idx = i * QUANT_K + y_offset;
     const f16vec2 c1024 = f16vec2(-1024.0);
@@ -151,7 +350,62 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
         }
     }
 }
+#endif
 
+#ifdef Q2_K_SB4
+void compute_outputs(const uint first_row, const uint num_rows) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+    const uint tid = gl_SubgroupInvocationID;
+    const uint lane_cnt = gl_SubgroupSize;
+#else
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane_cnt = gl_WorkGroupSize.x;
+#endif
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    if (NUM_COLS == 1u) {
+        const uint it_size8 = lane_cnt >> 3u;
+        const uint itid8 = tid & 7u;
+        const uint ix8   = tid >> 3u;
+        const uint row_groups8 = mmv_row_groups(num_blocks_per_row, it_size8, num_rows);
+        if (row_groups8 > 1) {
+            const uint rs = ix8 / num_blocks_per_row;
+            calc_superblock_sb4_n1(a_offset, b_offset, itid8, ix8 % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups8, row_groups8);
+            reduce_result_row_groups(temp, row_groups8, rs, d_offset, first_row, tid);
+            return;
+        }
+        for (uint i = ix8; i < num_blocks_per_row; i += it_size8) {
+            calc_superblock_sb4_n1(a_offset, b_offset, itid8, i, num_blocks_per_row, first_row, num_rows, 1u);
+        }
+    } else {
+        const uint it_size16 = lane_cnt >> 4u;
+        const uint itid16 = tid & 15u;
+        const uint ix16   = tid >> 4u;
+        const uint row_groups16 = mmv_row_groups(num_blocks_per_row, it_size16, num_rows);
+        if (row_groups16 > 1) {
+            const uint rs = ix16 / num_blocks_per_row;
+            calc_superblock_sb4_multi(a_offset, b_offset, itid16, ix16 % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups16, row_groups16);
+            reduce_result_row_groups(temp, row_groups16, rs, d_offset, first_row, tid);
+            return;
+        }
+        for (uint i = ix16; i < num_blocks_per_row; i += it_size16) {
+            calc_superblock_sb4_multi(a_offset, b_offset, itid16, i, num_blocks_per_row, first_row, num_rows, 1u);
+        }
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+#else
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     uint a_offset, b_offset, d_offset;
     get_offsets(a_offset, b_offset, d_offset);
@@ -193,6 +447,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
+#endif
 
 void main() {
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM

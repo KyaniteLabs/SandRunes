@@ -1,10 +1,19 @@
 #version 450
+#ifdef Q2_K_SB4
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 
 #include "dequant_head.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef Q2_K_SB4
+layout (binding = 0) readonly buffer ASb4Q2U32   { uint32_t data_a_u32[]; };
+layout (binding = 0) readonly buffer ASb4Q2F16V2 { f16vec2  data_a_f16v2[]; };
+#else
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+#endif
 layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
 
 void main() {
@@ -21,6 +30,29 @@ void main() {
 
         const uint y_idx = i * QUANT_K + 128 * ip + il;
 
+#ifdef Q2_K_SB4
+        const uint sb = i >> 2u;
+        const uint bi = i & 3u;
+        const uint sb_u32 = sb * 84u;
+        const uint body_u32 = sb_u32 + bi * 20u;
+
+        const uint ql_idx = 32u * ip + il;
+        const uint qs = (data_a_u32[body_u32 + 4u + (ql_idx >> 2u)] >> ((ql_idx & 3u) << 3u)) & 0xFFu;
+        const uint sc_lo = data_a_u32[body_u32 + (ip << 1u) + 0u];
+        const uint sc_hi = data_a_u32[body_u32 + (ip << 1u) + 1u];
+        const uint sc_sh = (il >> 4u) << 3u;
+        const uint s0 = (sc_lo >> sc_sh) & 0xFFu;
+        const uint s2 = (sc_lo >> (sc_sh + 16u)) & 0xFFu;
+        const uint s4 = (sc_hi >> sc_sh) & 0xFFu;
+        const uint s6 = (sc_hi >> (sc_sh + 16u)) & 0xFFu;
+        const vec2 dm = vec2(data_a_f16v2[sb_u32 + 80u + bi]);
+        const FLOAT_TYPE dall = FLOAT_TYPE(dm.x);
+        const FLOAT_TYPE dmin = FLOAT_TYPE(dm.y);
+        data_b[y_idx +  0] = D_TYPE(dall * FLOAT_TYPE((s0 & 0xFu) * ((qs >> 0u) & 3u)) - dmin * FLOAT_TYPE(s0 >> 4u));
+        data_b[y_idx + 32] = D_TYPE(dall * FLOAT_TYPE((s2 & 0xFu) * ((qs >> 2u) & 3u)) - dmin * FLOAT_TYPE(s2 >> 4u));
+        data_b[y_idx + 64] = D_TYPE(dall * FLOAT_TYPE((s4 & 0xFu) * ((qs >> 4u) & 3u)) - dmin * FLOAT_TYPE(s4 >> 4u));
+        data_b[y_idx + 96] = D_TYPE(dall * FLOAT_TYPE((s6 & 0xFu) * ((qs >> 6u) & 3u)) - dmin * FLOAT_TYPE(s6 >> 4u));
+#else
         const uint ql_idx = 32 * ip + il;
         const uint8_t qs = data_a[i].qs[32 * ip + il];
 
@@ -30,5 +62,6 @@ void main() {
         data_b[y_idx + 32] = D_TYPE(dall * FLOAT_TYPE((data_a[i].scales[is+2] & 0xF) * ((qs >> 2) & 3)) - dmin * FLOAT_TYPE(data_a[i].scales[is+2] >> 4));
         data_b[y_idx + 64] = D_TYPE(dall * FLOAT_TYPE((data_a[i].scales[is+4] & 0xF) * ((qs >> 4) & 3)) - dmin * FLOAT_TYPE(data_a[i].scales[is+4] >> 4));
         data_b[y_idx + 96] = D_TYPE(dall * FLOAT_TYPE((data_a[i].scales[is+6] & 0xF) * ((qs >> 6) & 3)) - dmin * FLOAT_TYPE(data_a[i].scales[is+6] >> 4));
+#endif
     }
 }

@@ -1039,6 +1039,82 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
             store_a(col, k_pair + 1u, FLOAT_TYPEV2(v.zw));
 #endif
         }
+    } else if (MmTypeA == GGML_TYPE_Q2_K_SB4) {
+        if (MM_WIDE_P16) {
+            const uint idx = pos_a + src_col * p.stride_a / mm_load_vec_a() + row;
+            const uint k_pair = row * 4u;
+
+            const uint ib = idx >> 5u;                      // 8 values per idx
+            const uint j = idx & 31u;                       // 0..31
+
+            const uint scalesi = j >> 1u;                   // 0..15
+            const uint qsshift = ((j & 15u) >> 2u) << 1u;   // 0,2,4,6
+
+            const uint sb = ib >> 2u;
+            const uint bi = ib & 3u;
+            const uint sb_u32 = sb * 84u;
+            const uint body_u32 = sb_u32 + bi * 20u;
+            const uint body_u64 = sb * 42u + bi * 10u;
+
+            const uvec2 qs_v = a_q2_k_sb4_u64.data[body_u64 + 2u + (((j >> 4u) << 2u) | (j & 3u))];
+            const uint qw0 = (qs_v.x >> qsshift) & 0x03030303u;
+            const uint qw1 = (qs_v.y >> qsshift) & 0x03030303u;
+            const uint scales = (a_q2_k_sb4_u32.data[body_u32 + (scalesi >> 2u)] >> ((scalesi & 3u) << 3u)) & 0xFFu;
+#if defined(FLOAT16) && defined(ACC_TYPE_MAX)
+            // Zero-i2f FP16 scale unpack: 0x5400 gives 64.0 + nibble/16.0 (exact power of 2).
+            const f16vec2 dm_h = a_q2_k_sb4_f16v2.data[sb_u32 + 80u + bi] * f16vec2(16.0, -16.0);
+            const f16vec2 sm_h = unpackFloat2x16(((scales & 0x0Fu) | ((scales & 0xF0u) << 12u)) | 0x54005400u) - f16vec2(64.0);
+            const f16vec2 d = f16vec2(dm_h.x * sm_h.x);
+            const f16vec2 m = f16vec2(dm_h.y * sm_h.y);
+            const f16vec2 c1024 = f16vec2(1024.0);
+            store_a(col, k_pair,      fma(d, unpackFloat2x16(((qw0 & 0x00FFu) | ((qw0 & 0xFF00u) << 8u)) | 0x64006400u) - c1024, m));
+            store_a(col, k_pair + 1u, fma(d, unpackFloat2x16((((qw0 >> 16u) & 0x00FFu) | ((qw0 >> 8u) & 0xFF0000u)) | 0x64006400u) - c1024, m));
+            store_a(col, k_pair + 2u, fma(d, unpackFloat2x16(((qw1 & 0x00FFu) | ((qw1 & 0xFF00u) << 8u)) | 0x64006400u) - c1024, m));
+            store_a(col, k_pair + 3u, fma(d, unpackFloat2x16((((qw1 >> 16u) & 0x00FFu) | ((qw1 >> 8u) & 0xFF0000u)) | 0x64006400u) - c1024, m));
+#else
+            const vec2 dm = vec2(a_q2_k_sb4_f16v2.data[sb_u32 + 80u + bi]);
+            const float d_s = dm.x * float(scales & 0xFu);
+            const float m_s = -dm.y * float(scales >> 4u);
+            const vec4 v0 = d_s * vec4(unpack8(qw0)) + m_s;
+            const vec4 v1 = d_s * vec4(unpack8(qw1)) + m_s;
+            store_a(col, k_pair,      FLOAT_TYPEV2(v0.xy));
+            store_a(col, k_pair + 1u, FLOAT_TYPEV2(v0.zw));
+            store_a(col, k_pair + 2u, FLOAT_TYPEV2(v1.xy));
+            store_a(col, k_pair + 3u, FLOAT_TYPEV2(v1.zw));
+#endif
+        } else {
+            const uint idx = pos_a + src_col * p.stride_a / mm_load_vec_a() + row;
+            const uint k_pair = row * 2u;
+
+            const uint ib = idx >> 6u;                      // 4 values per idx
+            const uint iqs = idx & 63u;                     // 0..63
+
+            const uint scalesi = iqs >> 2u;                 // 0..15
+            const uint qsshift = ((iqs & 31u) >> 3u) << 1u; // 0,2,4,6
+            const uint qsi_u32 = ((iqs >> 5u) << 3u) | (iqs & 7u);
+
+            const uint sb = ib >> 2u;
+            const uint bi = ib & 3u;
+            const uint sb_u32 = sb * 84u;
+            const uint body_u32 = sb_u32 + bi * 20u;
+
+            const uint qw = (a_q2_k_sb4_u32.data[body_u32 + 4u + qsi_u32] >> qsshift) & 0x03030303u;
+            const uint scales = (a_q2_k_sb4_u32.data[body_u32 + (scalesi >> 2u)] >> ((scalesi & 3u) << 3u)) & 0xFFu;
+            const vec2 dm = vec2(a_q2_k_sb4_f16v2.data[sb_u32 + 80u + bi]);
+#if defined(FLOAT16) && defined(ACC_TYPE_MAX)
+            const f16vec2 d = f16vec2(dm.x * float(scales & 0xFu));
+            const f16vec2 m = f16vec2(-dm.y * float(scales >> 4u));
+            const f16vec2 c1024 = f16vec2(1024.0);
+            store_a(col, k_pair,      fma(d, unpackFloat2x16(((qw & 0x00FFu) | ((qw & 0xFF00u) << 8u)) | 0x64006400u) - c1024, m));
+            store_a(col, k_pair + 1u, fma(d, unpackFloat2x16((((qw >> 16u) & 0x00FFu) | ((qw >> 8u) & 0xFF0000u)) | 0x64006400u) - c1024, m));
+#else
+            const float d_s = dm.x * float(scales & 0xFu);
+            const float m_s = -dm.y * float(scales >> 4u);
+            const vec4 v = d_s * vec4(unpack8(qw)) + m_s;
+            store_a(col, k_pair,      FLOAT_TYPEV2(v.xy));
+            store_a(col, k_pair + 1u, FLOAT_TYPEV2(v.zw));
+#endif
+        }
     } else if (MmTypeA == GGML_TYPE_Q3_K) {
         if (MM_WIDE_P16) {
             const uint idx = pos_a + src_col * p.stride_a / mm_load_vec_a() + row;
@@ -1109,6 +1185,95 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
             store_a(col, k_pair, FLOAT_TYPEV2(dl * (qs.x - hm.x),
                                             dl * (qs.y - hm.y)));
+#endif
+        }
+    } else if (MmTypeA == GGML_TYPE_Q3_K_SB8) {
+        if (MM_WIDE_P16) {
+            const uint idx = pos_a + src_col * p.stride_a / mm_load_vec_a() + row;
+            const uint k_pair = row * 4u;
+
+            const uint ib = idx >> 5u;                      // 8 values per idx
+            const uint j = idx & 31u;                       // 0..31
+
+            const uint n = j >> 4u;                         // 0,1
+            const uint halfsplit = (j >> 2u) & 3u;          // 0,1,2,3
+            const uint qsshift = halfsplit << 1u;           // 0,2,4,6
+            const uint hmshift = (n << 2u) | halfsplit;     // 0..7
+            const uint is = j >> 1u;                        // 0..15
+
+            const uint sb = ib >> 3u;
+            const uint bi = ib & 7u;
+            const uint sb_u32 = sb * 220u;
+            const uint body_u64 = sb * 110u + bi * 12u;
+            const uint sc_u32 = sb_u32 + 192u + bi * 3u;
+
+            const uint sc_lo = a_q3_k_sb8_u32.data[sc_u32 + ((is & 7u) >> 2u)] >> ((is & 3u) << 3u);
+            const uint sc_hi = a_q3_k_sb8_u32.data[sc_u32 + 2u] >> ((is & 3u) << 3u);
+            const uint us = ((sc_lo >> ((is >> 3u) << 2u)) & 0xFu)
+                          | (((sc_hi >> ((is >> 2u) << 1u)) & 3u) << 4u);
+
+            const uvec2 qs_v = a_q3_k_sb8_u64.data[body_u64 + 4u + (n << 2u) + (j & 3u)];
+            const uvec2 hm_v = a_q3_k_sb8_u64.data[body_u64 + (j & 3u)];
+            const uint qb0 = ((qs_v.x >> qsshift) & 0x03030303u) | (((hm_v.x >> hmshift) & 0x01010101u) << 2u);
+            const uint qb1 = ((qs_v.y >> qsshift) & 0x03030303u) | (((hm_v.y >> hmshift) & 0x01010101u) << 2u);
+#if defined(FLOAT16) && defined(ACC_TYPE_MAX)
+            // Zero-i2f FP16 scale unpack: 0x5000 gives 32.0 + us/32.0 -> - 33.0 = (us - 32)/32.0 (exact).
+            const float16_t dl_s = a_q3_k_sb8_f16.data[sb * 440u + 432u + bi] * float16_t(32.0);
+            const float16_t sc_h = unpackFloat2x16((us & 0x3Fu) | 0x5000u).x - float16_t(33.0);
+            const f16vec2 dlv = f16vec2(dl_s * sc_h);
+            const f16vec2 c1028 = f16vec2(1028.0);
+            store_a(col, k_pair,      (unpackFloat2x16(((qb0 & 0x00FFu) | ((qb0 & 0xFF00u) << 8u)) | 0x64006400u) - c1028) * dlv);
+            store_a(col, k_pair + 1u, (unpackFloat2x16((((qb0 >> 16u) & 0x00FFu) | ((qb0 >> 8u) & 0xFF0000u)) | 0x64006400u) - c1028) * dlv);
+            store_a(col, k_pair + 2u, (unpackFloat2x16(((qb1 & 0x00FFu) | ((qb1 & 0xFF00u) << 8u)) | 0x64006400u) - c1028) * dlv);
+            store_a(col, k_pair + 3u, (unpackFloat2x16((((qb1 >> 16u) & 0x00FFu) | ((qb1 >> 8u) & 0xFF0000u)) | 0x64006400u) - c1028) * dlv);
+#else
+            const float dl = float(a_q3_k_sb8_f16.data[sb * 440u + 432u + bi]) * float(int(us) - 32);
+            const vec4 v0 = (vec4(unpack8(qb0)) - 4.0f) * dl;
+            const vec4 v1 = (vec4(unpack8(qb1)) - 4.0f) * dl;
+            store_a(col, k_pair,      FLOAT_TYPEV2(v0.xy));
+            store_a(col, k_pair + 1u, FLOAT_TYPEV2(v0.zw));
+            store_a(col, k_pair + 2u, FLOAT_TYPEV2(v1.xy));
+            store_a(col, k_pair + 3u, FLOAT_TYPEV2(v1.zw));
+#endif
+        } else {
+            const uint idx = pos_a + src_col * p.stride_a / mm_load_vec_a() + row;
+            const uint k_pair = row * mm_load_vec_a() / 2;
+
+            const uint ib = idx / 128u;                  // 2 values per idx
+            const uint iqs = idx % 128u;                 // 0..127
+
+            const uint n = iqs / 64u;                    // 0,1
+            const uint qsi = n * 32u + (iqs % 16u) * 2u; // 0,2,4..62
+            const uint hmi =           (iqs % 16u) * 2u; // 0,2,4..30
+            const uint is = iqs / 8u;                    // 0..15
+            const uint halfsplit = ((iqs % 64u) / 16u);  // 0,1,2,3
+            const uint qsshift = halfsplit * 2u;         // 0,2,4,6
+
+            const uint sb = ib >> 3u;
+            const uint bi = ib & 7u;
+            const uint sb_u32 = sb * 220u;
+            const uint body_u32 = sb_u32 + bi * 24u;
+            const uint sc_u32 = sb_u32 + 192u + bi * 3u;
+
+            const uint sc_lo = (a_q3_k_sb8_u32.data[sc_u32 + ((is & 7u) >> 2u)] >> ((is & 3u) << 3u)) & 0xFFu;
+            const uint sc_hi = (a_q3_k_sb8_u32.data[sc_u32 + 2u] >> ((is & 3u) << 3u)) & 0xFFu;
+            const int8_t us = int8_t(((sc_lo >> (4u * (is >> 3u))) & 0xFu)
+                                    | (((sc_hi >> (2u * (is >> 2u))) & 3u) << 4u));
+            const float dl = float(a_q3_k_sb8_f16.data[sb * 440u + 432u + bi]) * float(us - 32);
+
+            const uint qs_u16 = (a_q3_k_sb8_u32.data[body_u32 + 8u + (qsi >> 2u)] >> (8u * (qsi & 2u))) & 0xFFFFu;
+            const uint hm_u16 = (a_q3_k_sb8_u32.data[body_u32 + (hmi >> 2u)] >> (8u * (hmi & 2u))) & 0xFFFFu;
+#if defined(FLOAT16) && defined(ACC_TYPE_MAX)
+            const uint qbits = (qs_u16 >> qsshift) & 0x0303u;
+            const uint hbits = ((hm_u16 >> (4u * n + halfsplit)) & 0x0101u) << 2u;
+            const uint qb = qbits | hbits;
+            const f16vec2 qv = unpackFloat2x16(((qb & 0x00FFu) | ((qb & 0xFF00u) << 8u)) | 0x64006400u) - f16vec2(1028.0);
+            store_a(col, k_pair, f16vec2(dl) * qv);
+#else
+            const vec2 qs = vec2(unpack8((qs_u16 >> qsshift) & 0x0303u).xy);
+            const vec2 hm = vec2(unpack8(((hm_u16 >> (4u * n + halfsplit)) & 0x0101u ^ 0x0101u) << 2u).xy);
+            store_a(col, k_pair, FLOAT_TYPEV2(dl * (qs.x - hm.x),
+                                              dl * (qs.y - hm.y)));
 #endif
         }
     } else if (MmTypeA == GGML_TYPE_Q4_K) {

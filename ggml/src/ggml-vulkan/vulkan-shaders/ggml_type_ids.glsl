@@ -45,5 +45,9 @@
 #define GGML_TYPE_Q4_0_SB8 144u
 // Virtual shader-only MmTypeA ID for 16-block SoA superblock MXFP4 (272B aligned).
 #define GGML_TYPE_MXFP4_SB16 145u
+// Virtual shader-only MmTypeA ID for 8-block SoA superblock Q3_K (880B aligned).
+#define GGML_TYPE_Q3_K_SB8 146u
+// Virtual shader-only MmTypeA ID for 4-block SoA superblock Q2_K (336B aligned).
+#define GGML_TYPE_Q2_K_SB4 147u
 
 #endif // !defined(GGML_TYPE_IDS_COMP)
