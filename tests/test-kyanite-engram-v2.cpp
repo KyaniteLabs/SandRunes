@@ -621,6 +621,26 @@ void test_pass2_json_and_strict_env_parsers() {
     }
 }
 
+void test_worker_pool_partial_dispatch_stress() {
+    // Regression for the TSan data race in KengWorkerPool::worker_loop: idle workers
+    // (tid > active_workers_) must acknowledge every generation before parallel_for returns.
+    // Alternating count=2 (main + one active worker) with count=16 (every worker) dispatches
+    // to a partially idle pool on every iteration.
+    auto & pool = kyanite::engram_v2::detail::KengWorkerPool::global();
+    for (int iter = 0; iter < 200; ++iter) {
+        const size_t count = (iter % 2 == 0) ? (size_t) 2 : (size_t) 16;
+        std::vector<int> hits(count, 0);
+        pool.parallel_for(count, [&](size_t i) {
+            if (i < count) {
+                hits[i] += 1;
+            }
+        });
+        for (size_t i = 0; i < count; ++i) {
+            fail_if(hits[i] != 1, "parallel_for must invoke fn exactly once per index");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -632,6 +652,7 @@ int main() {
     test_engram_v2_raii_ownership();
     test_keng_flags_and_header_authentication();
     test_pass2_json_and_strict_env_parsers();
+    test_worker_pool_partial_dispatch_stress();
     std::printf("ALL KYANITE ENGRAM V2 UNIT TESTS PASSED\n");
     return 0;
 }
