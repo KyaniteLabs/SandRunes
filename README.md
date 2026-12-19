@@ -6,7 +6,7 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="docs/sandrune/INDEX.md">Docs</a> ·
-  <a href="https://github.com/KyaniteLabs/SandRunes/releases/tag/v0.8.0">v0.8.0</a> ·
+  <a href="https://github.com/KyaniteLabs/SandRunes/releases/tag/v0.9.0">v0.9.0</a> ·
   <a href="LICENSE">MIT</a>
 </p>
 
@@ -98,6 +98,9 @@ During generation, a GPU often spends much of its time reading weights. We measu
 The [CLI setup guide](docs/sandrune/HARDWARE.md#additional-setup) shows how to install the `sandrune` command. These options ship in v0.9.0.
 
 - [`sandrune recommend`](tools/sandrune/sandrune) estimates which models fit your hardware.
+- [`sandrune recipes`](tools/sandrune/serve_recipes.py) lists receipt-backed per-model/per-device serve recipes, and [`sandrune serve --recipe auto`](tools/sandrune/serve_recipes.py) applies one automatically (explicit flags still win).
+- [`sandrune ceiling`](tools/sandrune/roofline_ceiling.py) prints the exact tensor-level decode and speculative roofline ceiling for a GGUF on your device.
+- [`sandrune serve --cors-origins`](tools/sandrune/sandrune) pins the server's CORS origins; loopback binds default to `localhost` so the DNS-rebinding and CSRF guards stay on.
 - [`sandrune serve --share` & `sandrune peers`](tools/sandrune/mesh.py) discover and stream chat from other SandRunes nodes on your LAN (mDNS) or Tailnet across CLI, Web GUI, TUI, iOS/iPadOS and Android without loading a local model on your phone.
 - [`sandrune serve --sampling auto`](BENCHMARKS.md#official-manufacturer-sampling-parameters-mid-december-2026) picks the manufacturer's sampling settings for recognized models.
 - [Code Mode](tools/sandrune/code_mode.py) runs restricted Python with `sandrune code`.
