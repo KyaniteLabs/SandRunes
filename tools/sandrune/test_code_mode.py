@@ -297,14 +297,14 @@ sr.status()
         manifest = cm.get_sdk_manifest()
         self.assertEqual(manifest["version"], "1")
         self.assertEqual(self.execute("sr.help()")["result"], manifest["sdk_spec"])
-        self.assertEqual(set(manifest["capabilities"]), set(cm.build_default_host_handlers()) | {"chat"})
+        self.assertEqual(set(manifest["capabilities"]), set(cm.build_default_host_handlers(allow_mcp=True)) | {"chat"})
         self.assertGreaterEqual(len(manifest["recipes"]), 4)
-        handlers = cm.build_default_host_handlers()
+        handlers = cm.build_default_host_handlers(allow_mcp=True)
         handlers.update(status=lambda: {"vram": {}, "memory": {"available": 8}},
                         models=lambda: [dict(name="local", size_gib=3)],
                         recommend=lambda **kw: {"best": {"name": "test"}, "local_best": {"path": "m.gguf", "kv_type": "f16"}})
         for recipe in manifest["recipes"]:
-            report = self.execute(recipe["code"], host_handlers=handlers)
+            report = self.execute(recipe["code"], host_handlers=handlers, allow_mcp=(recipe["id"] == "mcp"))
             self.assertTrue(report["ok"], report)
             self.assertTrue(report["stdout"])
 

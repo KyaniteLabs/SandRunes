@@ -3252,6 +3252,266 @@ def cmd_code(args):
         raise SystemExit(1)
 
 
+def _load_mcp_bridge_module():
+    import importlib.util
+
+    root = Path(__file__).resolve().parent
+    candidates = [root / "mcp_bridge.py"]
+    env_dir = os.environ.get("SANDRUNE_PYTHON_DIR", "").strip()
+    if env_dir:
+        base = Path(env_dir).expanduser()
+        candidates.extend([base / "tools" / "sandrune" / "mcp_bridge.py", base / "mcp_bridge.py"])
+    candidates.extend([
+        Path("/usr/share/sandrune/python/tools/sandrune/mcp_bridge.py"),
+        Path("/opt/sandrune/share/sandrune/python/tools/sandrune/mcp_bridge.py"),
+    ])
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("_sandrune_mcp_bridge", str(path))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["_sandrune_mcp_bridge"] = mod
+                spec.loader.exec_module(mod)
+                return mod
+    raise RuntimeError("SandRunes MCP bridge module (tools/sandrune/mcp_bridge.py) not found.")
+
+
+def cmd_mcp(args):
+    import shlex
+
+    try:
+        bridge = _load_mcp_bridge_module()
+    except RuntimeError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)}, allow_nan=False))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+
+    sub = getattr(args, "mcp_cmd", "list")
+    try:
+        if sub == "list":
+            servers = bridge.list_mcp_servers_public()
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": True, "servers": servers, "count": len(servers)}, allow_nan=False))
+                return
+            if not servers:
+                print("No MCP servers configured. Add one with: sandrune mcp add <name> --transport stdio --cmd '...'")
+                return
+            for s in servers:
+                target = s.get("url") or str(s.get("command") or "").strip()
+                ro = " (read-only)" if s.get("read_only") else ""
+                desc = f" -- {s['description']}" if s.get("description") else ""
+                print(f"  {s['name']} [{s['transport']}]{ro} {target}{desc}")
+            return
+
+        if sub == "add":
+            import stat as _stat
+
+            env_map = {}
+            for item in (getattr(args, "env", None) or []):
+                if "=" not in item:
+                    raise ValueError(f"invalid --env {item!r} (expected KEY=VALUE)")
+                k, v = item.split("=", 1)
+                env_map[k] = v
+            token = getattr(args, "token", None)
+            if getattr(args, "token_stdin", False):
+                raw_stdin = sys.stdin.read(4097)
+                if len(raw_stdin) > 4096:
+                    raise ValueError("--token-stdin exceeds 4096 byte cap")
+                token = raw_stdin.strip()
+            elif getattr(args, "token_file", None):
+                tf = Path(args.token_file).expanduser()
+                if tf.is_symlink():
+                    raise ValueError("--token-file must not be a symlink")
+                fd = os.open(str(tf), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    st = os.fstat(fd)
+                    if not _stat.S_ISREG(st.st_mode):
+                        raise ValueError("--token-file must be a regular file")
+                    raw_tok = os.read(fd, 4097)
+                    if len(raw_tok) > 4096:
+                        raise ValueError("--token-file exceeds 4096 byte cap")
+                    token = raw_tok.decode("utf-8").strip()
+                finally:
+                    os.close(fd)
+            command = None
+            cmd_args = None
+            if args.transport == "stdio":
+                if not args.cmd:
+                    raise ValueError("--cmd is required for stdio transport")
+                parts = shlex.split(args.cmd)
+                if not parts:
+                    raise ValueError("--cmd must not be empty")
+                command = parts[0]
+                cmd_args = parts[1:]
+            saved = bridge.save_mcp_server(
+                name=args.name,
+                transport=args.transport,
+                command=command,
+                args=cmd_args,
+                url=getattr(args, "url", None),
+                env=env_map or None,
+                token=token,
+                allow_public=bool(getattr(args, "allow_public", False)),
+                read_only=bool(getattr(args, "read_only", False)),
+                description=getattr(args, "description", "") or "",
+            )
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": True, "action": "added", "server": saved}, allow_nan=False))
+            else:
+                print(f"Saved MCP server {saved['name']!r} [{saved['transport']}].")
+            return
+
+        if sub == "remove":
+            removed = bridge.remove_mcp_server(args.name)
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": True, "action": "removed", "removed": removed}, allow_nan=False))
+            else:
+                print(f"Removed MCP server {args.name!r}." if removed else f"MCP server {args.name!r} not found.")
+            return
+
+        if sub == "tools":
+            disc = bridge.discover_mcp_tools(
+                args.name,
+                query=getattr(args, "query", None),
+                timeout_s=float(getattr(args, "timeout", 15.0)),
+            )
+            tools = disc.get("tools", []) if isinstance(disc, dict) else list(disc or [])
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": True, "server": args.name, "tools": tools, "count": len(tools)}, allow_nan=False))
+                return
+            if not tools:
+                print(f"No tools matched on MCP server {args.name!r}.")
+                return
+            for t in tools:
+                desc = f" -- {t['description']}" if t.get("description") else ""
+                print(f"  {t['name']}{desc}")
+            return
+
+        raise ValueError(f"unknown mcp subcommand {sub!r}")
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        msg = _model_rec.sanitize_display_text(str(exc)) if _model_rec else str(exc)
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": msg}, allow_nan=False))
+        else:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        raise SystemExit(1)
+
+
+def cmd_chat(args):
+    try:
+        import code_mode
+    except ImportError as exc:
+        msg = f"Code Mode runtime unavailable ({exc}); install SandRunes Python modules or set SANDRUNE_PYTHON_DIR"
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": msg}, allow_nan=False))
+        else:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        raise SystemExit(1)
+
+    def display(value):
+        return "".join(c for c in str(value) if c.isprintable() or c in "\n\t")
+
+    auto_code = not bool(getattr(args, "no_auto_code", False))
+    allow_mcp = bool(auto_code and not getattr(args, "no_mcp", False))
+    llm_timeout = args.llm_timeout if getattr(args, "llm_timeout", None) is not None else max(60.0, float(args.timeout))
+    prompt_arg = getattr(args, "prompt", None)
+
+    if prompt_arg is not None:
+        try:
+            report = code_mode.run_unified_chat_turn(
+                prompt_arg,
+                system=getattr(args, "system", None),
+                server_url=args.server,
+                peer_id=getattr(args, "peer", None),
+                model=getattr(args, "model", None),
+                auto_code=auto_code,
+                max_turns=args.max_turns,
+                timeout_s=args.timeout,
+                completion_timeout_s=llm_timeout,
+                allow_chat=bool(getattr(args, "allow_chat", False)),
+                allow_mcp=allow_mcp,
+                session_id=getattr(args, "session", None),
+            )
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            report = {"ok": False, "error": _model_rec.sanitize_display_text(str(exc)) if _model_rec else str(exc)}
+        if getattr(args, "json", False):
+            print(json.dumps(report, allow_nan=False))
+        else:
+            if report.get("steps"):
+                for step in report["steps"]:
+                    ex = step.get("execution") or {}
+                    calls = len(ex.get("calls") or [])
+                    print(f"[code step {step.get('turn')}: {'ok' if ex.get('ok') else 'err'}, {calls} calls, {ex.get('duration_ms', 0):.0f} ms]", file=sys.stderr)
+            if report.get("answer"):
+                print(display(report["answer"]))
+            if report.get("error"):
+                print(display(report["error"]), file=sys.stderr)
+        if not report.get("ok"):
+            raise SystemExit(1)
+        return
+
+    # Interactive unified multi-turn chat REPL
+    session = args.session or "chat-repl"
+    history = []
+    is_tty = sys.stdin.isatty()
+    had_failure = False
+    while True:
+        try:
+            line = input("you> " if (is_tty and not args.json) else "")
+        except EOFError:
+            break
+        text = line.strip()
+        if not text:
+            continue
+        if text in ("quit", "exit", "/quit", "/exit"):
+            break
+        if text == "/reset":
+            history.clear()
+            code_mode.clear_session(session)
+            if not args.json:
+                print("[chat history and sandbox session reset]")
+            continue
+        try:
+            report = code_mode.run_unified_chat_turn(
+                text,
+                history=history[-20:],
+                system=getattr(args, "system", None),
+                server_url=args.server,
+                peer_id=getattr(args, "peer", None),
+                model=getattr(args, "model", None),
+                auto_code=auto_code,
+                max_turns=args.max_turns,
+                timeout_s=args.timeout,
+                completion_timeout_s=llm_timeout,
+                allow_chat=bool(getattr(args, "allow_chat", False)),
+                allow_mcp=allow_mcp,
+                session_id=session,
+            )
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            report = {"ok": False, "error": _model_rec.sanitize_display_text(str(exc)) if _model_rec else str(exc)}
+        if getattr(args, "json", False):
+            print(json.dumps(report, allow_nan=False))
+        else:
+            if report.get("steps"):
+                for step in report["steps"]:
+                    ex = step.get("execution") or {}
+                    calls = len(ex.get("calls") or [])
+                    print(f"[code step {step.get('turn')}: {'ok' if ex.get('ok') else 'err'}, {calls} calls]", file=sys.stderr)
+            if report.get("answer"):
+                print(display(report["answer"]))
+            if report.get("error"):
+                print(display(report["error"]), file=sys.stderr)
+        if report.get("ok"):
+            history.append({"role": "user", "content": text})
+            history.append({"role": "assistant", "content": report["answer"]})
+        else:
+            had_failure = True
+    if had_failure and not is_tty:
+        raise SystemExit(1)
+
+
 def cmd_evolve(_args=None):
     _load_evolve_bootstrap()
     from tools.sandrune.evolve.cli import main as evolve_main
@@ -3286,6 +3546,56 @@ def main():
     pc.add_argument("--session", metavar="ID", help="In-memory session within this process")
     pc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     pc.set_defaults(fn=cmd_code)
+
+    pch = sub.add_parser("chat", help="Unified chat with automatic sandboxed Code Mode (sr.* + mcp.*)")
+    pch.add_argument("prompt", nargs="?", default=None, help="Single-turn prompt (omit for interactive multi-turn chat)")
+    pch.add_argument("--server", default="http://127.0.0.1:8080", help="Loopback llama-server URL")
+    pch.add_argument("--peer", default=None, help="Fleet mesh peer_id (overrides --server)")
+    pch.add_argument("--model", default=None, help="Model name override")
+    pch.add_argument("--system", default=None, help="Optional system instruction")
+    pch.add_argument("--no-auto-code", action="store_true", help="Disable automatic Code Mode tool routing")
+    pch.add_argument("--max-turns", type=int, default=6, help="Max Code Mode tool turns (default: 6)")
+    pch.add_argument("--timeout", type=float, default=15.0, metavar="SECONDS", help="Per-snippet sandbox timeout")
+    pch.add_argument("--llm-timeout", type=float, default=None, metavar="SECONDS", help="Per-turn LLM completion timeout")
+    pch.add_argument("--allow-chat", action="store_true", help="Enable sr.chat inside sandboxed snippets")
+    pch.add_argument("--no-mcp", action="store_true", help="Disable host-mediated mcp.* bridge in unified chat")
+    pch.add_argument("--session", metavar="ID", help="Persist sandbox JSON state under session ID")
+    pch.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pch.set_defaults(fn=cmd_chat)
+
+    pmcp = sub.add_parser("mcp", help="Manage host-mediated MCP servers exposed to Code Mode (mcp.*)")
+    mcp_sub = pmcp.add_subparsers(dest="mcp_cmd", required=True)
+
+    pmcp_ls = mcp_sub.add_parser("list", help="List configured MCP servers (public metadata, zero secrets)")
+    pmcp_ls.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pmcp_ls.set_defaults(fn=cmd_mcp)
+
+    pmcp_add = mcp_sub.add_parser("add", help="Register a local stdio or SSRF-safe HTTP/SSE MCP server")
+    pmcp_add.add_argument("name", help="Server identifier (e.g. fs, github, memory)")
+    pmcp_add.add_argument("--transport", required=True, choices=["stdio", "http"], help="MCP transport")
+    pmcp_add.add_argument("--cmd", default=None, help="Command line for stdio transport")
+    pmcp_add.add_argument("--url", default=None, help="Endpoint URL for http transport")
+    pmcp_add.add_argument("--env", action="append", default=None, help="Environment override KEY=VALUE (stdio only)")
+    pmcp_add.add_argument("--token", default=None, help="Optional bearer token (prefer --token-stdin or --token-file)")
+    pmcp_add.add_argument("--token-stdin", action="store_true", help="Read bearer token from stdin")
+    pmcp_add.add_argument("--token-file", default=None, help="Read bearer token from a file")
+    pmcp_add.add_argument("--allow-public", action="store_true", help="Allow public HTTPS endpoint (requires https://)")
+    pmcp_add.add_argument("--read-only", action="store_true", help="Allow discovery (mcp.tools) only; block mcp.call")
+    pmcp_add.add_argument("--description", default="", help="Short description shown to Code Mode")
+    pmcp_add.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pmcp_add.set_defaults(fn=cmd_mcp)
+
+    pmcp_rm = mcp_sub.add_parser("remove", help="Remove a configured MCP server")
+    pmcp_rm.add_argument("name", help="Server identifier")
+    pmcp_rm.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pmcp_rm.set_defaults(fn=cmd_mcp)
+
+    pmcp_tl = mcp_sub.add_parser("tools", help="Discover tools exposed by a configured MCP server")
+    pmcp_tl.add_argument("name", help="Server identifier")
+    pmcp_tl.add_argument("--query", default=None, help="Optional substring filter on tool names/descriptions")
+    pmcp_tl.add_argument("--timeout", type=float, default=15.0, help="Discovery timeout in seconds")
+    pmcp_tl.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    pmcp_tl.set_defaults(fn=cmd_mcp)
 
     pd = sub.add_parser("doctor")
     pd.add_argument("--coopmat", action="store_true", help="Inspect Vulkan capabilities through SandRunes Mesa AGX 0x6f ICD")

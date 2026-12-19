@@ -326,12 +326,17 @@ class ChatStream:
     error: str = ""
     cancelled: threading.Event = field(default_factory=threading.Event)
     target_peer: dict[str, Any] | None = None
+    auto_code: bool = False
+    session_id: str | None = None
+    step_lines: list[str] = field(default_factory=list)
+    _turn_chunks: list[str] = field(default_factory=list)
 
     def set_peer(self, peer: dict[str, Any] | None) -> None:
         self.target_peer = dict(peer) if peer is not None else None
 
     def receive(self, response):
-        # Only the display consumes SSE. Neither channel enters the recipe SDK.
+        # Only the display consumes SSE; raw chunks are buffered for optional auto Code Mode.
+        self._turn_chunks = []
         while not self.cancelled.is_set():
             line = response.readline(65537)
             if not line:
@@ -365,97 +370,157 @@ class ChatStream:
                 self.count += 1
             content = delta.get("content")
             if isinstance(content, str) and content:
+                self._turn_chunks.append(content)
                 self.answer = (self.answer + _sanitize_text(content))[-512:]
 
-    def request(self, prompt):
-        conn = None
-        try:
-            raw_url = os.environ.get("SANDRUNE_SERVER_URL", "").strip()
-            raw_mesh_peer = os.environ.get("SANDRUNE_MESH_PEER", "").strip()
-            scheme, host, port = "http", "127.0.0.1", 8080
-            req_headers = {"Content-Type": "application/json"}
-            model_name: str | None = None
-            if self.target_peer is not None or raw_mesh_peer:
-                import importlib.util
-                mesh_path = Path(__file__).resolve().parent / "mesh.py"
-                if not mesh_path.is_file():
-                    raise ValueError("SandRunes mesh module not found")
-                mspec = importlib.util.spec_from_file_location("_sandrune_tui_mesh", str(mesh_path))
-                if mspec is None or mspec.loader is None:
-                    raise ValueError("SandRunes mesh module unavailable")
-                mmod = importlib.util.module_from_spec(mspec)
-                mspec.loader.exec_module(mmod)
-                if self.target_peer is not None:
-                    ep = mmod.validate_mesh_endpoint(
-                        str(self.target_peer["host"]),
-                        int(self.target_peer["port"]),
-                        scheme=str(self.target_peer.get("scheme", "http")),
-                    )
-                    tok = self.target_peer.get("token")
-                    model_name = self.target_peer.get("active_model") or None
-                else:
-                    ep = mmod.parse_mesh_target(raw_mesh_peer)
-                    tok = None
-                conn, pinned = mmod.open_pinned_mesh_connection(
-                    ep["host"], int(ep["port"]), scheme=ep["scheme"], timeout_s=30
+    def _open_conn(self):
+        raw_url = os.environ.get("SANDRUNE_SERVER_URL", "").strip()
+        raw_mesh_peer = os.environ.get("SANDRUNE_MESH_PEER", "").strip()
+        scheme, host, port = "http", "127.0.0.1", 8080
+        req_headers = {"Content-Type": "application/json"}
+        model_name: str | None = None
+        if self.target_peer is not None or raw_mesh_peer:
+            mesh_path = Path(__file__).resolve().parent / "mesh.py"
+            if not mesh_path.is_file():
+                raise ValueError("SandRunes mesh module not found")
+            mspec = importlib.util.spec_from_file_location("_sandrune_tui_mesh", str(mesh_path))
+            if mspec is None or mspec.loader is None:
+                raise ValueError("SandRunes mesh module unavailable")
+            mmod = importlib.util.module_from_spec(mspec)
+            mspec.loader.exec_module(mmod)
+            if self.target_peer is not None:
+                ep = mmod.validate_mesh_endpoint(
+                    str(self.target_peer["host"]),
+                    int(self.target_peer["port"]),
+                    scheme=str(self.target_peer.get("scheme", "http")),
                 )
-                if not self.target_peer:
-                    for sp in mmod.load_saved_peers():
-                        if sp["id"] == pinned["id"] and sp.get("token"):
-                            allowed_tok, quarantined = mmod._token_allowed_for_pinned(sp, pinned)
-                            if quarantined:
-                                conn.close()
-                                raise ValueError("saved mesh peer scheme or pinned IP changed; refusing to send token")
-                            tok = allowed_tok
-                            break
-                if pinned["pinned_ip"] != pinned["host"]:
-                    req_headers["Host"] = pinned["host_header"]
-                if tok:
-                    req_headers["Authorization"] = f"Bearer {tok}"
-            elif raw_url:
-                import urllib.parse
-                p = urllib.parse.urlsplit(raw_url)
-                h = (p.hostname or "").strip().lower()
-                if (
-                    p.scheme not in ("http", "https")
-                    or h not in ("127.0.0.1", "localhost", "::1")
-                    or p.username is not None
-                    or p.password is not None
-                ):
-                    raise ValueError("SANDRUNE_SERVER_URL must be a local http(s) loopback URL")
-                scheme = p.scheme
-                host = "127.0.0.1" if h == "localhost" else h
-                port = p.port or (443 if scheme == "https" else 80)
-                if not 1 <= port <= 65535:
-                    raise ValueError("SANDRUNE_SERVER_URL port out of range")
-                transport = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-                conn = transport(host, port, timeout=30)
+                tok = self.target_peer.get("token")
+                model_name = self.target_peer.get("active_model") or None
             else:
-                transport = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-                conn = transport(host, port, timeout=30)
-            payload_obj: dict[str, Any] = {
-                "messages": [{"role": "user", "content": prompt}],
-                "stream": True,
-                "max_tokens": 1024,
-            }
-            if model_name:
-                payload_obj["model"] = model_name
-            body = json.dumps(payload_obj)
-            conn.request("POST", "/v1/chat/completions", body, req_headers)
-            with conn.getresponse() as response:
-                if response.status != 200:
-                    err_body = response.read(256).decode(errors="replace")
-                    auth_hdr = req_headers.get("Authorization", "")
-                    if auth_hdr.startswith("Bearer ") and len(auth_hdr) > 7:
-                        err_body = err_body.replace(auth_hdr[7:], "[REDACTED]")
-                        err_body = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", err_body)
-                    raise ValueError(f"Chat HTTP {response.status}: {err_body}")
-                self.receive(response)
+                ep = mmod.parse_mesh_target(raw_mesh_peer)
+                tok = None
+            conn, pinned = mmod.open_pinned_mesh_connection(
+                ep["host"], int(ep["port"]), scheme=ep["scheme"], timeout_s=30
+            )
+            if not self.target_peer:
+                for sp in mmod.load_saved_peers():
+                    if sp["id"] == pinned["id"] and sp.get("token"):
+                        allowed_tok, quarantined = mmod._token_allowed_for_pinned(sp, pinned)
+                        if quarantined:
+                            conn.close()
+                            raise ValueError("saved mesh peer scheme or pinned IP changed; refusing to send token")
+                        tok = allowed_tok
+                        break
+            if pinned["pinned_ip"] != pinned["host"]:
+                req_headers["Host"] = pinned["host_header"]
+            if tok:
+                req_headers["Authorization"] = f"Bearer {tok}"
+            return conn, req_headers, model_name
+        if raw_url:
+            import urllib.parse
+            p = urllib.parse.urlsplit(raw_url)
+            h = (p.hostname or "").strip().lower()
+            if (
+                p.scheme not in ("http", "https")
+                or h not in ("127.0.0.1", "localhost", "::1")
+                or p.username is not None
+                or p.password is not None
+            ):
+                raise ValueError("SANDRUNE_SERVER_URL must be a local http(s) loopback URL")
+            scheme = p.scheme
+            host = "127.0.0.1" if h == "localhost" else h
+            port = p.port or (443 if scheme == "https" else 80)
+            if not 1 <= port <= 65535:
+                raise ValueError("SANDRUNE_SERVER_URL port out of range")
+        transport = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        return transport(host, port, timeout=30), req_headers, model_name
+
+    def request(self, prompt):
+        env_auto = os.environ.get("SANDRUNE_TUI_AUTO_CODE", "1").strip().lower() not in ("0", "false", "no")
+        use_auto = bool(self.auto_code and env_auto)
+        # Never let an untrusted LAN mDNS peer drive automatic Code Mode.
+        if use_auto and self.target_peer:
+            source = str(self.target_peer.get("source") or "").strip().lower()
+            is_local = bool(self.target_peer.get("is_local"))
+            if not is_local and source not in ("saved", "env", "local"):
+                use_auto = False
+        code_mod = None
+        if use_auto:
+            try:
+                code_mod = _load_code_mode()
+                if not callable(getattr(code_mod, "extract_python_blocks", None)):
+                    code_mod = None
+            except Exception:
+                code_mod = None
+        messages: list[dict[str, str]] = []
+        if code_mod is not None and callable(getattr(code_mod, "build_unified_chat_system_prompt", None)):
+            messages.append({"role": "system", "content": code_mod.build_unified_chat_system_prompt(allow_mcp=False)})
+        messages.append({"role": "user", "content": prompt})
+        max_turns = 4 if code_mod is not None else 1
+        steps_run = 0
+        completed = False
+        try:
+            for turn_idx in range(1, max_turns + 1):
+                if self.cancelled.is_set():
+                    completed = True
+                    break
+                conn = None
+                try:
+                    conn, req_headers, model_name = self._open_conn()
+                    payload_obj: dict[str, Any] = {
+                        "messages": messages,
+                        "stream": True,
+                        "max_tokens": 1024,
+                    }
+                    if model_name:
+                        payload_obj["model"] = model_name
+                    body = json.dumps(payload_obj)
+                    conn.request("POST", "/v1/chat/completions", body, req_headers)
+                    with conn.getresponse() as response:
+                        if response.status != 200:
+                            err_body = response.read(256).decode(errors="replace")
+                            auth_hdr = req_headers.get("Authorization", "")
+                            if auth_hdr.startswith("Bearer ") and len(auth_hdr) > 7:
+                                err_body = err_body.replace(auth_hdr[7:], "[REDACTED]")
+                                err_body = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", err_body)
+                            raise ValueError(f"Chat HTTP {response.status}: {err_body}")
+                        self.receive(response)
+                finally:
+                    if conn is not None:
+                        conn.close()
+                if code_mod is None or self.cancelled.is_set():
+                    completed = True
+                    break
+                turn_text = "".join(self._turn_chunks)
+                if callable(getattr(code_mod, "extract_tool_python_blocks", None)):
+                    blocks = code_mod.extract_tool_python_blocks(turn_text, require_sdk_ref=(steps_run == 0))
+                else:
+                    blocks = code_mod.extract_python_blocks(turn_text)
+                if not blocks:
+                    completed = True
+                    break
+                code = "\n".join(blocks)
+                report = code_mod.execute_code(code, timeout_s=15.0, allow_mcp=False, session_id=self.session_id)
+                steps_run += 1
+                self.step_lines = format_code_receipt(report, f"auto code step {turn_idx}")
+                obs_msg = (
+                    code_mod.format_observation(report)
+                    if callable(getattr(code_mod, "format_observation", None))
+                    else "Observation\n" + json.dumps(
+                        {k: report.get(k) for k in ("error", "stdout", "stderr", "result", "truncated")},
+                        allow_nan=False,
+                        separators=(",", ":"),
+                    )[:8192]
+                )
+                messages.append({"role": "assistant", "content": turn_text})
+                messages.append({"role": "user", "content": obs_msg})
+                if turn_idx < max_turns:
+                    self.answer = ""
+            if not completed and not self.error and not self.cancelled.is_set():
+                self.error = "maximum turns reached"
         except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError, KeyError, RecursionError) as exc:
             self.error = _sanitize_text(str(exc))
         finally:
-            if conn is not None:
-                conn.close()
             self.busy = False
 
     def ticker(self, width):
@@ -576,7 +641,7 @@ def _load_dictation():
 
 
 def _send_prompt(draft):
-    chat = ChatStream(busy=True)
+    chat = ChatStream(busy=True, auto_code=True, session_id="tui-chat")
     threading.Thread(target=chat.request, args=(draft,), daemon=True).start()
     return chat
 
@@ -1576,8 +1641,9 @@ def format_code_receipt(receipt: dict[str, Any], title: str) -> list[str]:
     lines = [head]
     for call in calls[:6]:
         cap = _sanitize_text(str(call.get("capability") or "call"))
+        cap_label = cap if "." in cap else f"sr.{cap}"
         call_ms = _safe_float(call.get("duration_ms")) or 0.0
-        lines.append(f"  sr.{cap}: {'ERR' if call.get('ok') is False else 'ok'} ({call_ms:.0f} ms)")
+        lines.append(f"  {cap_label}: {'ERR' if call.get('ok') is False else 'ok'} ({call_ms:.0f} ms)")
     stdout = str(receipt.get("stdout") or "").rstrip()
     if stdout:
         lines.extend(f"  {_sanitize_text(ln)}" for ln in stdout.splitlines()[:8])

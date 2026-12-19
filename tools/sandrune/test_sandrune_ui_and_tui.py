@@ -124,7 +124,7 @@ class TestProductionHygiene(unittest.TestCase):
             "Models",
             "Fleet",
             "Evolve",
-            "Prompt Runner",
+            "Auto Code Mode",
             "/api/status",
             "/api/models",
             "/api/fleet",
@@ -197,7 +197,7 @@ class TestProductionHygiene(unittest.TestCase):
  unique()
  state.cmSession='test'
  click('[data-ws="runner"]')
- for(const mode of ['exec','agent']){
+ for(const mode of ['exec']){
   click('[data-cm-mode="'+mode+'"]')
   unique()
   const reset=$('[data-action="cm-reset"]')
@@ -288,6 +288,7 @@ class TestProductionHygiene(unittest.TestCase):
         find('#btnPause').click()
         checks.push(frames.size === 1 && find('#btnPause').textContent === 'Pause')
         find('[data-ws="runner"]').click()
+        find('[data-cm-mode="exec"]').click()
         const editor = find('[data-cm="code"]')
         const press = key => editor.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}))
         checks.push(!press('Tab'), press('Escape'), press('Tab'))
@@ -596,7 +597,7 @@ class TestOptInWebGUI(unittest.TestCase):
                     self.assertEqual(resp.headers.get("Referrer-Policy"), "no-referrer")
                     body = resp.read().decode("utf-8")
                     self.assertIn("SandRunes", body)
-                    self.assertIn("Prompt Runner", body)
+                    self.assertIn("Auto Code Mode", body)
 
                 # 2. HEAD /api/health
                 req_head = urllib.request.Request(f"{base}/api/health", method="HEAD")

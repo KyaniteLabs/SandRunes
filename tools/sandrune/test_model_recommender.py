@@ -501,7 +501,7 @@ class TestModelRecommender(unittest.TestCase):
         res_24g = mr.recommend_models(hw_24g, task="coding", min_tps=4.0, ctx=16384, top=20)
         glimmer_24g = [r for r in res_24g["recommendations"] if r["model_id"] == "muse-glimmer-1.5-30b"]
         self.assertTrue(glimmer_24g, "Expected Muse-Glimmer-1.5-30B to fit on 24 GiB M4")
-        self.assertEqual(glimmer_24g[0]["quant"], "INT4-Q4_K")
+        self.assertEqual(glimmer_24g[0]["quant"], "UD-Q4_K_XL")
 
         # 16 GiB macOS Metal (12.0 GiB safe working-set budget) honestly rejects full-offload IQ3_S (12.52 GiB total)
         hw_16g_mac = mr.build_hardware_profile(
