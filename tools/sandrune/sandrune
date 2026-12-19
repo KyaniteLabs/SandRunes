@@ -13,6 +13,7 @@ Subcommands (aliases: sandrune, sandrunes):
   sandrune bench <model> [opts]       Run llama-bench with live macsmc_hwmon watts + DRAM BW efficiency
   sandrune prof  <model> [opts]       Run SANDRUNE_PROF=1 (concurrent GPU timestamps + AGX reg/spill stats)
   sandrune serve <model> [opts]       Generate/start cgroup-safe systemd user unit (AC/battery + MoE k/loop)
+  sandrune recipes [opts]             List receipt-backed per-model/per-device serve recipes (--recipe)
   sandrune preload [--coopmat] -- cmd Run any GGML app (whisper.cpp, sd.cpp, etc.) on SandRunes
   sandrune evolve [opts]              Discover a compute backend and run native kernel search
   sandrune bootstrap [opts]           Zero-knowledge unseen-chip probe + CPU NEON/AVX2 arbitration
@@ -74,6 +75,13 @@ except ModuleNotFoundError as exc:
     if exc.name != "roofline_ceiling":
         raise
     _roof = None
+
+try:
+    import serve_recipes as _recipes  # noqa: E402
+except ModuleNotFoundError as exc:
+    if exc.name != "serve_recipes":
+        raise
+    _recipes = None
 
 SANDRUNE_BIN_FALLBACKS = [
     str(Path.cwd() / "build-sandrune/bin"),
@@ -2490,6 +2498,107 @@ def _validate_serve_levers(args, *, ctx: int, has_draft: bool, default_batch: in
     return lv
 
 
+def _explicit_dests(parser, argv: list[str]) -> set[str]:
+    """Dests the user passed explicitly (argparse keeps no record; defaults are indistinguishable)."""
+    options = getattr(parser, "_option_string_actions", {}) or {}
+    dests: set[str] = set()
+    for tok in argv:
+        if tok == "--":
+            break
+        action = options.get(tok.partition("=")[0])
+        if action is not None:
+            dests.add(action.dest)
+    return dests
+
+
+def _apply_serve_recipe(args, *, recipe_mode: str, explicit: set[str], model_path: Path, meta: dict,
+                        draft_path: Path | None, vk: dict, mem: dict, vram_guard: dict,
+                        dev_sel: str, budget_gib: float, default_batch: int):
+    """TP-05 / SV-13 opt-in recipe auto-config: receipt-backed levers, explicit CLI flags always win.
+
+    Returns a merged namespace; prints the deterministic recipe plan (predicted t/s, worst-case
+    RAM budget, per-lever receipt status) to stderr and fails closed when the worst-case
+    ``ctx x slots`` footprint exceeds the safe serve budget or a kld_gated gate does not PASS.
+    """
+    if _recipes is None or _model_rec is None or _roof is None:
+        raise SystemExit("ERROR: --recipe needs the serve_recipes, model_recommender and roofline_ceiling modules")
+    hw = _model_rec.build_hardware_profile(vk=vk, mem=mem, vram_guard=vram_guard, platform_name=sys.platform)
+    device_id = _recipes.detect_recipe_device(hw.backend)
+    merged = argparse.Namespace(**vars(args))
+    try:
+        selection = _recipes.select_recipe(
+            model_path.name, device_id,
+            mode="auto" if recipe_mode == "auto" else "explicit",
+            recipe_id=None if recipe_mode == "auto" else recipe_mode,
+        )
+        recipe = selection.recipe
+        if recipe is not None:
+            if "ctx" not in explicit:
+                merged.ctx = int(recipe.ctx)
+            if "kv_type" not in explicit:
+                merged.kv_type = recipe.kv_type
+            if "parallel" not in explicit:
+                merged.parallel = int(recipe.parallel)
+            if "batch_size" not in explicit:
+                merged.batch_size = recipe.batch
+            if "ubatch_size" not in explicit:
+                merged.ubatch_size = recipe.ubatch
+            if "coopmat" not in explicit:
+                merged.coopmat = False
+                if recipe.coopmat:
+                    if os.environ.get("SANDRUNE_COOPMAT_ICD", "").strip() or find_default_coopmat_icd() is not None:
+                        merged.coopmat = True
+                    else:
+                        print(
+                            "WARN: recipe coopmat lever skipped: no Honeykrisp 0x6f ICD found "
+                            "(install the mesa-hk-coopmat prefix or set SANDRUNE_COOPMAT_ICD)",
+                            file=sys.stderr,
+                        )
+            if "ctx_overflow" not in explicit and "ctx_shift" not in explicit:
+                merged.ctx_overflow = recipe.ctx_overflow
+            if "cache_ram" not in explicit and recipe.cache_ram is not None:
+                merged.cache_ram = recipe.cache_ram
+            if "moe_cache_mib" not in explicit and recipe.moe_cache_mib is not None:
+                merged.moe_cache_mib = recipe.moe_cache_mib
+            if "moe_cache_cpu_share" not in explicit and recipe.moe_cache_cpu_share is not None:
+                merged.moe_cache_cpu_share = recipe.moe_cache_cpu_share
+            if "draft_model" not in explicit and "draft_vocab_limit" not in explicit and recipe.draft_vocab_limit is not None:
+                merged.draft_vocab_limit = recipe.draft_vocab_limit
+        # Base weights only: cmd_serve's model_gb already folds the drafter in, and the recipe
+        # memory plan adds draft_gib on top, so pass the model size without the drafter here.
+        base_model_gb = total_model_size_bytes(model_path)[0] / (1024.0 ** 3)
+        draft_gb = total_model_size_bytes(draft_path)[0] / (1024.0 ** 3) if draft_path else 0.0
+        ubatch = int(merged.ubatch_size) if getattr(merged, "ubatch_size", None) is not None else _recipes.DEFAULT_UBATCH
+        batch_val = int(merged.batch_size) if getattr(merged, "batch_size", None) is not None else int(default_batch)
+        moe_mib = int(merged.moe_cache_mib) if getattr(merged, "moe_cache_mib", None) is not None else 0
+        device_anchor = None
+        model_spec = None
+        try:
+            anchors = _roof.load_device_anchors(required_ids=_recipes.RECIPE_DEVICE_IDS)
+            catalog = _roof.load_model_catalog()
+            device_anchor = anchors.get(device_id) if device_id else None
+            if recipe is not None:
+                model_spec = next((catalog[mid] for mid in recipe.models if mid in catalog), None)
+        except _roof.RoofModelError:
+            pass
+        plan = _recipes.plan_serve_recipe(
+            selection, meta, base_model_gb,
+            ctx=int(merged.ctx), parallel=int(merged.parallel), kv_type=str(merged.kv_type),
+            budget_gib=float(budget_gib), ubatch=ubatch, draft_gib=draft_gb, moe_cache_mib=moe_mib,
+            coopmat=bool(merged.coopmat), vendor=_roof.deduce_kv_vendor(str(vk.get("driver") or vk.get("device") or "")),
+            is_metal=_device_is_metal(vk, dev_sel), ctx_fixed=("ctx" in explicit) or recipe is None,
+            kv_fixed="kv_type" in explicit,
+            batch=batch_val, device_anchor=device_anchor, model_spec=model_spec, model_filename=str(model_path),
+        )
+    except (_recipes.RecipeError, _roof.RoofModelError) as exc:
+        raise SystemExit(f"ERROR: {exc}")
+    merged.ctx = int(plan["ctx"])
+    if plan["kv_plan"] is not None and "kv_type" not in explicit:
+        merged.kv_type = str(plan["kv_plan"]["kv_type"])
+    print(_recipes.format_recipe_plan(plan), file=sys.stderr)
+    return merged
+
+
 def cmd_serve(args):
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     if not ALIAS_RE.match(args.alias) or ".." in args.alias:
@@ -2610,6 +2719,28 @@ def cmd_serve(args):
     safe_serve_budget = float(vram_guard["total_gib"] - 0.75) if (
         vram_guard["backend"] == "nvidia_vram" and vram_guard["total_gib"]
     ) else float(mem_high)
+    recipe_mode = str(getattr(args, "recipe", "off") or "off").strip().lower()
+    if recipe_mode != "off":
+        args = _apply_serve_recipe(
+            args, recipe_mode=recipe_mode, explicit=set(getattr(args, "explicit", ()) or ()),
+            model_path=model_path, meta=meta, draft_path=draft_path,
+            vk=vk, mem=mem, vram_guard=vram_guard, dev_sel=dev_sel,
+            budget_gib=safe_serve_budget, default_batch=batch,
+        )
+        # The recipe rewrites ctx/kv/slots/batch/overflow on the merged namespace, so everything
+        # cmd_serve already derived from the pre-recipe args must be re-derived here; otherwise
+        # the generated unit silently ignores the recipe's levers.
+        if not (1 <= args.ctx <= 1048576):
+            raise SystemExit(f"ERROR: invalid --ctx {args.ctx} (must be 1..1048576)")
+        if args.kv_type != "auto" and args.kv_type not in KV_TYPES_VALID:
+            raise SystemExit(f"ERROR: invalid --kv-type {args.kv_type!r} (valid: auto, {', '.join(sorted(KV_TYPES_VALID))})")
+        draft_vocab_limit = getattr(args, "draft_vocab_limit", None)
+        if draft_vocab_limit is not None:
+            if draft_path is None:
+                raise SystemExit("ERROR: recipe draft-vocab-cap requires --draft-model <draft.gguf>")
+            if not (256 <= draft_vocab_limit <= 1048576):
+                raise SystemExit(f"ERROR: invalid --draft-vocab-limit {draft_vocab_limit} (must be 256..1048576)")
+        levers = _validate_serve_levers(args, ctx=args.ctx, has_draft=draft_path is not None, default_batch=batch)
     est_kv_gib = None
     kv_extra: dict = {}
     if levers["ubatch_explicit"]:
@@ -3006,6 +3137,20 @@ WantedBy=default.target
                 f"Check logs with: journalctl --user -u {unit_name} -n 50 --no-pager"
             )
         print(f"Started {unit_name} on {format_host_port(host, args.port)}")
+
+
+def cmd_recipes(args):
+    if _recipes is None:
+        raise SystemExit("ERROR: serve_recipes module unavailable")
+    device = getattr(args, "device", None)
+    if device is not None and device not in _recipes.RECIPE_DEVICE_IDS:
+        raise SystemExit(
+            f"ERROR: unknown --device {device!r} (valid: {', '.join(_recipes.RECIPE_DEVICE_IDS)})"
+        )
+    if getattr(args, "json", False):
+        print(json.dumps(_recipes.registry_to_dict(), indent=2, sort_keys=True))
+    else:
+        print(_recipes.format_recipe_catalog(device=device))
 
 
 def cmd_preload(args):
@@ -4023,6 +4168,10 @@ def main():
     )
     ps.add_argument("--profile", choices=["auto", "ac", "battery"], default="auto")
     ps.add_argument("--coopmat", action="store_true", help="Enable SandRunes Mesa Honeykrisp AGX 0x6f matrix cores")
+    ps.add_argument(
+        "--recipe", default="off",
+        help="Opt-in receipt-backed recipe auto-config (TP-05/SV-13): off (default), auto (look up this model on this device), or a recipe id; explicit flags win; see `sandrune recipes`",
+    )
     ps.add_argument("--force", action="store_true", help="Overwrite existing unit/launcher without creating .bak")
     ps.add_argument("--dry-run", action="store_true")
     ps.add_argument("--start", action="store_true")
@@ -4032,6 +4181,11 @@ def main():
     ps.add_argument("--share-token", default=None, help="Bearer API key for --share (pass 'auto' to generate a token via LLAMA_API_KEY)")
     ps.add_argument("--share-name", default=None, help="Display name advertised on the SandRunes mesh")
     ps.set_defaults(fn=cmd_serve)
+
+    prec = sub.add_parser("recipes", help="List receipt-backed per-model/per-device serve recipes (for `serve --recipe`)")
+    prec.add_argument("--json", action="store_true", help="Emit the full recipe registry as JSON")
+    prec.add_argument("--device", default=None, help="Restrict the table to one device profile")
+    prec.set_defaults(fn=cmd_recipes)
 
     for peer_cmd in ("peers", "mesh"):
         pm = sub.add_parser(peer_cmd, help="Discover, add, or remove LAN/Tailnet SandRunes inference peers")
@@ -4153,6 +4307,8 @@ def main():
             args.extra = unknown
     else:
         args = ap.parse_args(argv)
+    if getattr(args, "fn", None) is cmd_serve:
+        args.explicit = _explicit_dests(ps, argv)
     args.fn(args)
 
 

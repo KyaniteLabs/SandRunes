@@ -24,6 +24,7 @@ if str(TOOLS_DIR) not in sys.path:
 
 import model_recommender as mr  # noqa: E402
 import roofline_ceiling as rc  # noqa: E402
+import serve_recipes as sr  # noqa: E402
 
 CLI_PATH = TOOLS_DIR / "sandrune"
 
@@ -1090,6 +1091,350 @@ class TestServeKvPolicyPlanner(unittest.TestCase):
         self.assertTrue(all(ord(ch) < 128 for ch in first))
         self.assertIn("predicted KV", first)
         self.assertIn("quality gate", first)
+
+
+class TestServeRecipes(unittest.TestCase):
+    """TP-05 / SV-13 receipt-backed per-model/per-device serve recipes."""
+
+    QWEN3_FILE = "Qwen3-4B-Instruct-Q4_K_M.gguf"
+    LFM3_FILE = "LFM3-1.7B-Q4_K_M.gguf"
+    TINY_META = {k: v for k, _t, v in MUSE_SERVE_META}
+    LARGE_META = {
+        "general.architecture": "llama",
+        "llama.block_count": 64,
+        "llama.embedding_length": 8192,
+        "llama.attention.head_count": 64,
+        "llama.attention.head_count_kv": 8,
+        "llama.attention.key_length": 128,
+        "llama.attention.value_length": 128,
+    }
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.registry = sr.load_recipe_registry()
+
+    def test_registry_covers_every_target_device_with_explicit_labels(self) -> None:
+        devices = {r.device for r in self.registry.values()}
+        self.assertEqual(devices, set(sr.RECIPE_DEVICE_IDS))
+        self.assertEqual(
+            set(sr.RECIPE_DEVICE_IDS),
+            {"m1pro_hk_0x6f", "m4_metal", "steamdeck_rdna2", "rtx2060_maxq", "intel_gen9"},
+        )
+        for device_id, backend in sr.RECIPE_DEVICE_BACKENDS.items():
+            self.assertEqual(sr.detect_recipe_device(backend), device_id)
+        self.assertIsNone(sr.detect_recipe_device("cpu"))
+        for recipe in self.registry.values():
+            with self.subTest(recipe=recipe.id):
+                self.assertIn(recipe.label, sr.RECIPE_LABELS)
+                self.assertEqual(set(recipe.receipt_status), set(sr.LEVER_ORDER))
+                for status in recipe.receipt_status.values():
+                    self.assertIn(status.split(":", 1)[0].strip(), sr.RECEIPT_STATUSES)
+                # a lossless recipe never carries a lossy KV arm, and vice versa
+                if recipe.label == "lossless":
+                    self.assertIn(recipe.kv_type, ("auto", "f16"))
+                    self.assertIsNone(recipe.quality)
+                else:
+                    self.assertNotIn(recipe.kv_type, ("auto", "f16"))
+
+    def test_lookup_returns_the_receipt_backed_recipe_for_each_device(self) -> None:
+        cases = (
+            (self.QWEN3_FILE, "m1pro_hk_0x6f", "m1pro-qwen3-4b-q4km-0x6f-f16", "receipted"),
+            ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf", "m4_metal", "m4-qwen4-35b-a3b-iq3xxs-f16", "receipted"),
+            ("Qwen4-35B-A3B-IQ2_XXS-192E.gguf", "steamdeck_rdna2", "steamdeck-qwen4-35b-a3b-iq2xxs-f16", "receipted"),
+            (self.LFM3_FILE, "intel_gen9", "intel-gen9-lfm3-1p7b-q4km-f16", "receipted"),
+            # kernel-receipted GPU with no end-to-end model run: never labelled "receipted"
+            (self.LFM3_FILE, "rtx2060_maxq", "rtx2060-lfm3-1p7b-q4km-f16", "policy"),
+        )
+        for fname, device, recipe_id, status in cases:
+            with self.subTest(fname=fname, device=device):
+                sel = sr.select_recipe(fname, device, registry=self.registry)
+                self.assertIsNotNone(sel.recipe)
+                self.assertEqual(sel.recipe.id, recipe_id)
+                self.assertEqual(sel.status, status)
+                self.assertEqual(sel.recipe.device, device)
+                self.assertEqual(sel.device_id, device)
+                self.assertTrue(sr.recipe_matches_filename(sel.recipe, fname))
+        self.assertEqual(sr.recipe_selection_status(self.registry["rtx2060-lfm3-1p7b-q4km-f16"]), "policy")
+        self.assertEqual(sr.recipe_selection_status(self.registry["m1pro-qwen3-4b-q4km-0x6f-f16"]), "receipted")
+        self.assertEqual(set(sr.SELECTION_STATUSES), {"receipted", "policy", "fallback"})
+
+    def test_unknown_model_or_device_falls_back_to_sv01_defaults(self) -> None:
+        sel = sr.select_recipe("Totally-Unknown-9B-Q8_0.gguf", "m1pro_hk_0x6f", registry=self.registry)
+        self.assertIsNone(sel.recipe)
+        self.assertEqual(sel.status, "fallback")
+        self.assertIn("SV-01", sel.reason)
+        no_device = sr.select_recipe(self.QWEN3_FILE, None, registry=self.registry)
+        self.assertIsNone(no_device.recipe)
+        self.assertEqual(no_device.status, "fallback")
+        plan = sr.plan_serve_recipe(
+            sel, self.LARGE_META, 4.0,
+            ctx=8192, parallel=1, kv_type="auto", budget_gib=16.0, ctx_fixed=True,
+            model_filename="Totally-Unknown-9B-Q8_0.gguf",
+        )
+        self.assertEqual(plan["status"], "fallback")
+        self.assertEqual(plan["label"], "lossless")
+        self.assertFalse(plan["promotable"])
+        self.assertTrue(all(row["status"].startswith("fallback:") for row in plan["levers"]))
+        self.assertIsNone(plan["predicted"]["receipted_tg64_tps"])
+        self.assertIsNone(plan["predicted"]["receipted_pp512_tps"])
+
+    def test_kld_gated_recipes_fail_closed(self) -> None:
+        gated = [r for r in self.registry.values() if r.label == "kld_gated"]
+        self.assertTrue(gated)
+        for recipe in gated:
+            with self.subTest(recipe=recipe.id):
+                gate = sr.evaluate_recipe_gate(recipe)
+                self.assertIsNotNone(gate)
+                self.assertNotEqual(gate["verdict"], "PASS")
+                self.assertFalse(sr.recipe_is_promotable(recipe))
+                with self.assertRaises(sr.RecipeError) as cm:
+                    sr.select_recipe(
+                        "model.gguf", recipe.device, mode="explicit", recipe_id=recipe.id,
+                        registry=self.registry,
+                    )
+                self.assertIn("kld_gated", str(cm.exception))
+        # auto never promotes one either: a registry holding only the gated arm falls back
+        only_gated = {r.id: r for r in gated if r.device == "m1pro_hk_0x6f"}
+        sel = sr.select_recipe(self.LFM3_FILE, "m1pro_hk_0x6f", registry=only_gated)
+        self.assertIsNone(sel.recipe)
+        self.assertEqual(sel.status, "fallback")
+        self.assertIsNotNone(sel.gate)
+        self.assertNotEqual(sel.gate["verdict"], "PASS")
+
+    def test_kld_gated_recipe_promotes_only_behind_a_passing_gate(self) -> None:
+        base = self.registry["m1pro-lfm3-1p7b-q4km-0x6f-iq4nl-kld"]
+        passing = sr.ServeRecipe(**{
+            **vars(base),
+            "quality": sr.QualityReceipt(
+                track="default", kld=0.01, ppl_delta_pct=0.2, niah=0.97, source="unit-test receipt",
+            ),
+        })
+        self.assertEqual(sr.evaluate_recipe_gate(passing)["verdict"], "PASS")
+        self.assertTrue(sr.recipe_is_promotable(passing))
+        sel = sr.select_recipe(self.LFM3_FILE, "m1pro_hk_0x6f", registry={passing.id: passing})
+        self.assertIsNotNone(sel.recipe)
+        self.assertEqual(sel.recipe.id, passing.id)
+        self.assertEqual(sel.status, "receipted")
+        # a failing metric on the same receipt is enough to keep it unpromotable
+        failing = sr.ServeRecipe(**{
+            **vars(base),
+            "quality": sr.QualityReceipt(
+                track="default", kld=0.01, ppl_delta_pct=9.0, niah=0.97, source="unit-test receipt",
+            ),
+        })
+        self.assertEqual(sr.evaluate_recipe_gate(failing)["verdict"], "FAIL")
+        self.assertFalse(sr.recipe_is_promotable(failing))
+
+    def test_explicit_selection_rejects_unknown_id_and_wrong_device(self) -> None:
+        with self.assertRaises(sr.RecipeError):
+            sr.select_recipe("m.gguf", "m1pro_hk_0x6f", mode="explicit", recipe_id="nope", registry=self.registry)
+        with self.assertRaises(sr.RecipeError) as cm:
+            sr.select_recipe(
+                "m.gguf", "m4_metal", mode="explicit",
+                recipe_id="m1pro-qwen3-4b-q4km-0x6f-f16", registry=self.registry,
+            )
+        self.assertIn("targets device", str(cm.exception))
+        with self.assertRaises(sr.RecipeError):
+            sr.select_recipe("m.gguf", "m1pro_hk_0x6f", mode="explicit", registry=self.registry)
+        with self.assertRaises(sr.RecipeError):
+            sr.select_recipe("m.gguf", "m1pro_hk_0x6f", mode="sideways", registry=self.registry)
+
+    def test_registry_validation_fails_closed_on_a_mislabelled_recipe(self) -> None:
+        base = self.registry["m1pro-qwen3-4b-q4km-0x6f-f16"]
+        mislabelled = sr.ServeRecipe(**{**vars(base), "kv_type": "q8_0"})
+        with self.assertRaises(sr.RecipeError) as cm:
+            sr.load_recipe_registry([mislabelled])
+        self.assertIn("lossless recipes may only use lossless KV", str(cm.exception))
+        unknown_device = sr.ServeRecipe(**{**vars(base), "id": "bogus-device", "device": "no_such_device"})
+        with self.assertRaises(sr.RecipeError):
+            sr.load_recipe_registry([unknown_device])
+        with self.assertRaises(sr.RecipeError):
+            sr.load_recipe_registry([base, base])  # duplicate id
+
+    def test_worst_case_ctx_x_slots_guard_refuses_oom(self) -> None:
+        # 64-layer dense model: 0.25 MiB of f16 KV per token, so slots x ctx is what OOMs.
+        one = sr.plan_recipe_memory(self.LARGE_META, 4.0, ctx=16384, parallel=1, kv_type="f16", budget_gib=16.0)
+        self.assertEqual(one["worst_ctx"], 16384)
+        self.assertTrue(one["fits"])
+        four = sr.plan_recipe_memory(self.LARGE_META, 4.0, ctx=16384, parallel=4, kv_type="f16", budget_gib=16.0)
+        self.assertEqual(four["worst_ctx"], 16384 * 4)
+        self.assertGreater(four["kv_worst_gib"], one["kv_worst_gib"])
+        self.assertFalse(four["fits"])
+        self.assertLess(four["headroom_gib"], 0.0)
+
+        sel = sr.select_recipe(self.QWEN3_FILE, "m1pro_hk_0x6f", registry=self.registry)
+        with self.assertRaises(sr.RecipeError) as cm:
+            sr.plan_serve_recipe(
+                sel, self.LARGE_META, 4.0,
+                ctx=16384, parallel=4, kv_type="f16", budget_gib=16.0, ctx_fixed=True,
+            )
+        self.assertIn("worst-case ctx x slots", str(cm.exception))
+        # a recipe ctx is stepped down the ladder until the worst case fits
+        plan = sr.plan_serve_recipe(
+            sel, self.LARGE_META, 4.0,
+            ctx=16384, parallel=4, kv_type="f16", budget_gib=16.0, ctx_fixed=False,
+        )
+        self.assertEqual(plan["ctx"], 8192)
+        self.assertEqual(plan["ctx_reason"], "stepped_down_from_16384")
+        self.assertTrue(plan["fits"])
+        self.assertEqual(plan["memory"]["worst_ctx"], 8192 * 4)
+        # the guard is judged on the final (ctx, KV) pair, not the pre-step plan
+        self.assertAlmostEqual(
+            plan["memory"]["kv_worst_gib"],
+            rc.estimate_gguf_kv_gib(self.LARGE_META, 8192 * 4, plan["kv_type"], ubatch=128, n_seq=4),
+            places=3,
+        )
+
+    def test_explicit_kv_type_flag_wins_over_the_policy_planner(self) -> None:
+        gated = self.registry["m1pro-lfm3-1p7b-q4km-0x6f-iq4nl-kld"]
+        sel = sr.RecipeSelection(gated, "receipted", "unit test", "m1pro_hk_0x6f", sr.evaluate_recipe_gate(gated))
+        common = dict(ctx=16384, parallel=1, budget_gib=16.0, ctx_fixed=True)
+        # default: the planner blocks the lossy arm and falls back to lossless f16
+        blocked = sr.plan_serve_recipe(sel, self.TINY_META, 1.0, kv_type="iq4_nl", **common)
+        self.assertEqual(blocked["kv_type"], "f16")
+        self.assertIsNotNone(blocked["kv_plan"])
+        # explicit user flag: kept as requested, with the planner's proposal recorded
+        kept = sr.plan_serve_recipe(sel, self.TINY_META, 1.0, kv_type="iq4_nl", kv_fixed=True, **common)
+        self.assertEqual(kept["kv_type"], "iq4_nl")
+        self.assertIsNone(kept["kv_plan"])
+        self.assertIn("kept", kept["kv_reason"])
+        # explicit SPH on Metal: the planner refuses, an explicit flag is not a promotion
+        with self.assertRaises(rc.RoofModelError):
+            sr.plan_serve_recipe(sel, self.TINY_META, 1.0, kv_type="sph3_kv", is_metal=True, **common)
+        metal = sr.plan_serve_recipe(
+            sel, self.TINY_META, 1.0, kv_type="sph3_kv", is_metal=True, kv_fixed=True, **common,
+        )
+        self.assertEqual(metal["kv_type"], "sph3_kv")
+
+    def test_plan_and_registry_output_is_deterministic_and_ascii(self) -> None:
+        sel = sr.select_recipe(self.QWEN3_FILE, "m1pro_hk_0x6f", registry=self.registry)
+        kwargs = dict(
+            ctx=32768, parallel=1, kv_type="f16", budget_gib=16.0, ctx_fixed=True,
+            model_filename=self.QWEN3_FILE,
+        )
+        first = sr.format_recipe_plan(sr.plan_serve_recipe(sel, self.TINY_META, 2.3, **kwargs))
+        second = sr.format_recipe_plan(sr.plan_serve_recipe(sel, self.TINY_META, 2.3, **kwargs))
+        self.assertEqual(first, second)
+        self.assertTrue(all(ord(ch) < 128 for ch in first))
+        self.assertIn("Recipe plan: m1pro-qwen3-4b-q4km-0x6f-f16", first)
+        self.assertIn("predicted: receipted tg64", first)
+        self.assertIn("RAM budget (worst-case ctx x slots", first)
+        self.assertIn("quality gate: none (lossless recipe)", first)
+        self.assertEqual(sr.format_recipe_catalog(self.registry), sr.format_recipe_catalog(sr.load_recipe_registry()))
+        self.assertEqual(
+            json.dumps(sr.registry_to_dict(self.registry), sort_keys=True),
+            json.dumps(sr.registry_to_dict(), sort_keys=True),
+        )
+
+
+class TestServeRecipesCli(unittest.TestCase):
+    """`sandrune serve --recipe` wiring: recipe levers reach the launcher, explicit flags win."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._td = tempfile.TemporaryDirectory()
+        root = Path(cls._td.name)
+        cls.model = root / "Qwen3-4B-Instruct-Q4_K_M.gguf"
+        _write_synthetic_gguf(
+            cls.model,
+            meta=MUSE_SERVE_META,
+            tensors=[("blk.0.attn_q.weight", (4096, 4096), 12)],
+        )
+        cls.bin_dir = root / "bin"
+        cls.bin_dir.mkdir()
+        fake = cls.bin_dir / "llama-server"
+        fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake.chmod(0o755)
+        cls.cli = _load_cli()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._td.cleanup()
+
+    def _serve(self, *extra: str) -> tuple[list[str], str]:
+        argv = ["sandrune", "serve", str(self.model), "--alias", "t", "--foreground", "--dry-run", *extra]
+        rec_stub = mock.Mock()
+        rec_stub.VALID_TASKS = tuple(getattr(self.cli._model_rec, "VALID_TASKS", ("chat", "code")))
+        rec_stub.build_hardware_profile = mock.Mock(return_value=argparse.Namespace(backend="apple_linux_vk"))
+        rec_stub.lookup_sampling_profile = mock.Mock(return_value=None)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(sys, "argv", argv))
+            stack.enter_context(mock.patch.object(self.cli, "_model_rec", rec_stub))
+            stack.enter_context(mock.patch.object(self.cli, "find_sandrune_bin", return_value=self.bin_dir))
+            stack.enter_context(mock.patch.object(
+                self.cli, "get_vulkan_summary",
+                return_value={"device": "Apple M1 Pro", "driver": "Honeykrisp 0x6f", "all_devices": [], "selected_id": None},
+            ))
+            stack.enter_context(mock.patch.object(self.cli, "get_mem_info_gib", return_value={"total": 16.0, "available": 12.0}))
+            stack.enter_context(mock.patch.object(
+                self.cli, "get_live_vram_guard_gib",
+                return_value={"backend": "none", "total_gib": None, "free_gib": None, "active_llm_units": [], "active_llm_pids": []},
+            ))
+            stack.enter_context(mock.patch.object(self.cli, "get_macsmc_telemetry", return_value={"ac_online": True}))
+            stack.enter_context(mock.patch.object(
+                self.cli, "read_gguf_metadata", return_value={k: v for k, _t, v in MUSE_SERVE_META},
+            ))
+            stack.enter_context(mock.patch.object(self.cli, "find_default_coopmat_icd", return_value=None))
+            stack.enter_context(mock.patch.object(self.cli, "resolve_coopmat_icd", return_value=None))
+            stack.enter_context(mock.patch.object(self.cli, "_device_is_metal", return_value=False))
+            stack.enter_context(mock.patch.dict(os.environ, {"SANDRUNE_COOPMAT_ICD": ""}))
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(contextlib.redirect_stderr(err))
+            self.cli.main()
+        tokens = [tok.strip('"') for tok in out.getvalue().strip().split(" ")]
+        return tokens, err.getvalue()
+
+    def test_recipe_is_opt_in_and_defaults_are_untouched(self) -> None:
+        tokens, err = self._serve()
+        self.assertNotIn("Recipe plan:", err)
+        self.assertEqual(tokens[tokens.index("-c") + 1], "16384")  # parser default
+        self.assertEqual(tokens[tokens.index("-np") + 1], "1")
+        self.assertEqual(tokens[tokens.index("-ub") + 1], "128")
+
+    def test_recipe_levers_reach_the_launcher(self) -> None:
+        tokens, err = self._serve("--recipe", "auto")
+        self.assertIn("Recipe plan: m1pro-qwen3-4b-q4km-0x6f-f16", err)
+        self.assertIn("status=receipted", err)
+        self.assertIn("RAM budget (worst-case ctx x slots", err)
+        # the recipe's ctx and lossless KV arm land on the exec args, not just the plan text
+        self.assertEqual(tokens[tokens.index("-c") + 1], "32768")
+        self.assertEqual(tokens[tokens.index("-ctk") + 1], "f16")
+        self.assertEqual(tokens[tokens.index("-ctv") + 1], "f16")
+        self.assertEqual(tokens[tokens.index("-np") + 1], "1")
+
+    def test_explicit_flags_win_over_the_recipe(self) -> None:
+        tokens, _err = self._serve("--recipe", "auto", "--ctx", "8192", "--kv-type", "q8_0")
+        self.assertEqual(tokens[tokens.index("-c") + 1], "8192")
+        self.assertEqual(tokens[tokens.index("-ctk") + 1], "q8_0")
+
+    def test_unknown_recipe_id_fails_closed(self) -> None:
+        with self.assertRaises(SystemExit) as cm:
+            self._serve("--recipe", "no-such-recipe")
+        self.assertIn("unknown recipe", str(cm.exception))
+
+    def test_recipes_subcommand_lists_filters_and_emits_json(self) -> None:
+        table = subprocess.run(
+            [sys.executable, str(CLI_PATH), "recipes", "--device", "m4_metal"],
+            text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(table.returncode, 0, table.stderr)
+        self.assertIn("m4-qwen4-35b-a3b-iq3xxs-f16", table.stdout)
+        self.assertNotIn("steamdeck", table.stdout)
+        payload = subprocess.run(
+            [sys.executable, str(CLI_PATH), "recipes", "--json"],
+            text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(payload.returncode, 0, payload.stderr)
+        doc = json.loads(payload.stdout)
+        self.assertEqual(doc["schema"], sr.RECIPE_SCHEMA_VERSION)
+        self.assertEqual(len(doc["recipes"]), len(sr.SERVE_RECIPES))
+        bad = subprocess.run(
+            [sys.executable, str(CLI_PATH), "recipes", "--device", "nope"],
+            text=True, capture_output=True, check=False,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("unknown --device", bad.stderr)
 
 
 if __name__ == "__main__":
