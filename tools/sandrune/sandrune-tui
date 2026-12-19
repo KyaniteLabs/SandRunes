@@ -67,12 +67,13 @@ BRAILLE_WAVE_MODES: tuple[tuple[int, int], ...] = (
     (4, 5),
     (3, 7),
 )
-VALID_VIEWS: tuple[str, ...] = ("overview", "models", "fleet", "evolve")
+VALID_VIEWS: tuple[str, ...] = ("overview", "models", "fleet", "evolve", "mesh")
 VIEW_TITLES: dict[str, str] = {
     "overview": "Overview",
     "models": "Models",
     "fleet": "Fleet",
     "evolve": "Evolve",
+    "mesh": "Mesh",
 }
 
 FLOOR_PCT = 99.0
@@ -315,6 +316,7 @@ class Snapshot:
     fleet: list[FleetRecord] = field(default_factory=list)
     recommend: str = ""  # lazy live Recommend line (best latest-catalog model for this host)
     vram: dict[str, Any] | None = None
+    mesh: dict[str, Any] | None = None
 
 
 @dataclass
@@ -1437,6 +1439,100 @@ def build_fleet_records(vk: VulkanInfo, evolve: EvolveSummary) -> list[FleetReco
     return records
 
 
+def collect_mesh_snapshot(timeout_s: float = 0.6) -> dict[str, Any] | None:
+    """Best-effort lazy Tailnet + LAN beacon topology snapshot."""
+    for d in _code_mode_search_dirs():
+        cand = d / "mesh.py"
+        if cand.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location("_sandrune_tui_mesh_topo", str(cand))
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod.discover_mesh_topology(timeout_s=timeout_s, mdns_timeout_s=0.3)
+            except Exception:
+                return None
+    return None
+
+
+def _filter_mesh_nodes(
+    mesh_data: dict[str, Any] | None,
+    role_filter: str = "all",
+) -> list[dict[str, Any]]:
+    nodes = list((mesh_data or {}).get("nodes") or [])
+    if role_filter == "sandrune":
+        return [n for n in nodes if n.get("sandrune_installed")]
+    if role_filter == "serving":
+        return [n for n in nodes if n.get("role") == "serving"]
+    if role_filter == "client-only":
+        return [n for n in nodes if n.get("role") == "client-only"]
+    return nodes
+
+
+def _mesh_role_tag(role: str) -> str:
+    return {
+        "serving": "SRV",
+        "rpc-worker": "RPC",
+        "standby": "SBY",
+        "client-only": "CLI",
+        "tailnet-peer": "TS ",
+    }.get(str(role or ""), "TS ")
+
+
+def _mesh_link_tag(node: dict[str, Any]) -> str:
+    lm = str(node.get("link_mode") or "")
+    if lm.startswith("relay:"):
+        return "DERP"
+    if lm == "direct":
+        return "DIR "
+    if lm == "self" or node.get("is_local"):
+        return "LOC "
+    if str(node.get("transport") or "") == "lan":
+        return "LAN "
+    return "UNK "
+
+
+def _run_split_preview_text(snap: Snapshot) -> str:
+    nodes = list((snap.mesh or {}).get("nodes") or [])
+    if not nodes:
+        snap.mesh = collect_mesh_snapshot(timeout_s=0.6)
+        nodes = list((snap.mesh or {}).get("nodes") or [])
+    smod = None
+    for d in _code_mode_search_dirs():
+        cand = d / "mesh_split.py"
+        if cand.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location("_sandrune_tui_split", str(cand))
+                if spec and spec.loader:
+                    smod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(smod)
+                    break
+            except Exception:
+                smod = None
+    if smod is None:
+        return "mesh_split.py unavailable."
+    if snap.models:
+        m = snap.models[0]
+        spec = smod.estimate_model_requirements(m.display_name, weights_gib=max(0.5, m.size_gib), model_name=m.display_name)
+    else:
+        spec = smod.estimate_model_requirements("20G", model_name="example-20G")
+    res = smod.plan_mesh_split(nodes, spec, strategy="auto", allow_derp=False)
+    out = [f"Model: {spec['name']} ({spec['total_gib']:.1f} GiB @ {spec['n_ctx']} ctx, {spec['n_layers']}L)"]
+    rec = res.get("recommended_plan")
+    if not rec:
+        out.append("No feasible placement across discovered nodes.")
+        if res.get("derp_blocked_count"):
+            out.append(f"DERP-relayed nodes blocked: {res['derp_blocked_count']}")
+    else:
+        out.append(f"Recommended: {rec['strategy']} | est {rec['est_tg_tps']:.1f} t/s | net {rec['network_overhead_pct']:.1f}%")
+        for a in rec.get("allocations") or []:
+            out.append(f"  {a['name'][:18]:18s} L{a['layers_start']}-{a['layers_end']} [{a['link_label']}] {a['mem_delta_gib']:.1f}G")
+        out.append(f"cmd: {rec['serve_cmd']}")
+    for ex in res.get("excluded_nodes") or []:
+        out.append(f"  pruned: {ex['name']} ({ex['reason']})")
+    return "\n".join(out)
+
+
 def collect_snapshot(
     models_dir: str | None,
     cached_vulkan: VulkanInfo | None = None,
@@ -2416,9 +2512,29 @@ def render_once(
             lines.append("  Checked: ~/.cache/sandrune/ and tools/sandrune/evolve/receipts/")
             lines.append("  Run `python3 -m tools.sandrune.evolve` to generate receipts.")
 
+    elif view_norm == "mesh":
+        md = snap.mesh or {}
+        c = md.get("counts") or {}
+        ts = md.get("tailscale") or {}
+        nodes = _filter_mesh_nodes(md, "all")
+        lines.append(ansi("33;1", f"Mesh  Tailnet {ts.get('online_count',0)}/{ts.get('total_count',0)} | {c.get('serving',0)} srv | {c.get('standby',0)} sby | {c.get('client_only',0)} cli"))
+        lines.append(f"  {'ROLE':4s} {'NAME':14s} {'LINK':4s} {'STATUS':8s} {'MODEL / HW'}")
+        lines.append("\u2500" * w)
+        if nodes:
+            for n in nodes[:12]:
+                rt = _mesh_role_tag(str(n.get("role") or ""))
+                lt = _mesh_link_tag(n)
+                st = str(n.get("status") or "")[:8]
+                det = str(n.get("active_model") or n.get("gpu") or n.get("os") or "--")
+                lines.append(f"  {rt:<4s} {str(n.get('name',''))[:14]:<14s} {lt:<4s} {st:<8s} {det}")
+        else:
+            lines.append("  No mesh nodes discovered yet. Start `sandrune node`.")
+        lines.append("\u2500" * w)
+        lines.append("  Keys: [f] filter [Enter] chat [s] split [x] drain")
+
     lines.append("\u2500" * w)
     lines.append(
-        "Keys: [1-4] view   [p] pause  [c] code  [v] voice  [?] help  [q] quit"
+        "Keys: [1-5] view   [p] pause  [c] code  [v] voice  [?] help  [q] quit"
     )
     return _terminal_text("\n".join(_clip_line(line, w) for line in lines))
 
@@ -2648,6 +2764,8 @@ def draw_dashboard(
     paused: bool = False,
     previous: int | None = None,
     blend: float = 1.0,
+    mesh_filter: str = "all",
+    drained_ids: set[str] | None = None,
 ) -> int:
     stdscr.erase()
     if wave_mode is None:
@@ -2958,11 +3076,59 @@ def draw_dashboard(
                     accent,
                 )
 
+    elif view_norm == "mesh":
+        md = snap.mesh or {}
+        c = md.get("counts") or {}
+        ts = md.get("tailscale") or {}
+        nodes = _filter_mesh_nodes(md, mesh_filter)
+        drained = drained_ids or set()
+        list_h = max(6, body_h - 4)
+        title = f"Mesh [{mesh_filter}]  {c.get('serving',0)} srv / {c.get('standby',0)} sby / {c.get('client_only',0)} cli  TS:{ts.get('online_count',0)}/{ts.get('total_count',0)}"
+        draw_box(stdscr, body_top, 0, list_h, w, title=title, border_attr=dim, title_attr=accent_b)
+        safe_addstr(stdscr, body_top + 1, 2, _clip_line(f"  {'ROLE':4s} {'NAME':14s} {'LINK':4s} {'STAT':7s} {'MODEL / HW'}", w - 4), curses.A_BOLD | dim)
+        vis = max(1, list_h - 3)
+        sel_m = max(0, min(selected, max(0, len(nodes) - 1)))
+        if sel_m < list_offset:
+            list_offset = sel_m
+        elif sel_m >= list_offset + vis:
+            list_offset = sel_m - vis + 1
+        list_offset = max(0, min(list_offset, max(0, len(nodes) - vis)))
+        if nodes:
+            for r_i in range(vis):
+                idx = list_offset + r_i
+                if idx >= len(nodes):
+                    break
+                n = nodes[idx]
+                nid = str(n.get("id") or "")
+                rt = _mesh_role_tag(str(n.get("role") or ""))
+                lt = _mesh_link_tag(n)
+                st = "DRAIN" if nid in drained else str(n.get("status") or "")[:7]
+                det = str(n.get("active_model") or n.get("gpu") or n.get("os") or "--")
+                ptr = ">" if idx == sel_m else " "
+                line = f"{ptr} {rt:<4s} {str(n.get('name',''))[:14]:<14s} {lt:<4s} {st:<7s} {det}"
+                attr = (curses.color_pair(C_SELECT) | curses.A_BOLD) if idx == sel_m else (
+                    curses.color_pair(C_WARN) if nid in drained else (curses.color_pair(C_OK) if n.get("role") == "serving" else curses.A_NORMAL)
+                )
+                safe_addstr(stdscr, body_top + 2 + r_i, 1, _clip_line(line.ljust(w - 3) if idx == sel_m else line, w - 3), attr)
+        else:
+            safe_addstr(stdscr, body_top + 2, 2, _clip_line("No nodes match filter. Press [r] refresh or [f] filter.", w - 4), dim)
+
+        det_y = body_top + list_h
+        det_h = max(3, body_bot - det_y)
+        draw_box(stdscr, det_y, 0, det_h, w, title="Node Detail ([Enter] chat [f] filter [s] split [x] drain)", border_attr=dim, title_attr=accent_b)
+        if nodes:
+            cur = nodes[sel_m]
+            lat_s = f"{cur['latency_ms']:.1f}ms" if cur.get("latency_ms") is not None else "--"
+            th_s = f"{cur['thermal_c']:.1f}C" if cur.get("thermal_c") is not None else "--"
+            safe_addstr(stdscr, det_y + 1, 2, _clip_line(f"{cur.get('name')} | {cur.get('host')}:{cur.get('port')} | {cur.get('link_mode','')} | {lat_s} | {th_s}", w - 4), accent_b)
+            if det_h >= 4:
+                safe_addstr(stdscr, det_y + 2, 2, _clip_line(f"role={cur.get('role')} mode={cur.get('discovery_mode')} eng={cur.get('engine','')} slots={cur.get('slots_busy',0)}/{cur.get('slots_total',0)} safe={cur.get('safe_budget_gib')}G", w - 4), curses.A_NORMAL)
+
     # -- Bottom Keybind / Status Bar ------------------------------------------
     motion = "resume" if paused else "pause"
-    keys_bar = f" [1-4] [v] mic [p] {motion} [c] code [?] [q] quit"
+    keys_bar = f" [1-5] [v] mic [p] {motion} [c] code [?] [q] quit"
     if not compact:
-        keys_bar = f" [1-4] view [p] {motion} [c] code [v] voice [r] refresh [?] help [q] quit"
+        keys_bar = f" [1-5] view [p] {motion} [c] code [v] voice [r] refresh [?] help [q] quit"
     if w >= 110:
         keys_bar += " [a] advise [d] doctor"
     safe_addstr(stdscr, h - 1, 0, keys_bar, accent)
@@ -2976,7 +3142,8 @@ def draw_dashboard(
 
 HELP_TEXT = """SandRunes TUI Keybindings (Lithographic Cymatics v6.0)
 
-  1 / 2 / 3 / 4   Switch view: Overview, Models, Fleet, Evolve
+  1/2/3/4/5       Switch view: Overview, Models, Fleet, Evolve, Mesh
+  f / s / x / Ent In Mesh: filter role, split preview, drain, chat with node
   p               Pause or resume all artwork
   v / Ctrl-V      Local Vosk mic. Enter stops, Esc cancels. Review before sending.
   /               In Code Mode, chat with local llama-server on port 8080
@@ -3051,6 +3218,8 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
     selected = 0
     list_offset = 0
     status_msg = ""
+    mesh_filter = "all"
+    drained_ids: set[str] = set()
 
     popup_title: str | None = None
     popup_body: str = ""
@@ -3090,6 +3259,8 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             paused=wave_paused,
             previous=previous,
             blend=min(1.0, (phase - changed) / 1.5),
+            mesh_filter=mesh_filter,
+            drained_ids=drained_ids,
         )
         if popup_title is not None:
             popup_scroll = draw_popup(stdscr, popup_title, popup_body, popup_scroll)
@@ -3180,11 +3351,46 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
         status_msg = ""
         if ch in (ord("q"), ord("Q"), 27):
             return
-        elif ch in (ord("1"), ord("2"), ord("3"), ord("4")):
+        elif ch in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5")):
             cm.stop_speech()
             view = VALID_VIEWS[ch - ord("1")]
             selected = 0
             list_offset = 0
+            if view == "mesh" and snap.mesh is None:
+                snap.mesh = collect_mesh_snapshot(timeout_s=0.6)
+        elif view == "mesh" and ch in (ord("f"), ord("F")):
+            modes = ("all", "sandrune", "serving", "client-only")
+            mesh_filter = modes[(modes.index(mesh_filter) + 1) % len(modes)]
+            selected = 0
+            list_offset = 0
+            status_msg = f"filter: {mesh_filter}"
+        elif view == "mesh" and ch in (ord("s"), ord("S")):
+            popup_title = "Distributed Layer Split Preview (ggml-rpc)"
+            popup_body = _run_split_preview_text(snap)
+            popup_scroll = 0
+        elif view == "mesh" and ch in (ord("x"), ord("X")):
+            mnodes = _filter_mesh_nodes(snap.mesh, mesh_filter)
+            if mnodes:
+                cur_n = mnodes[min(selected, len(mnodes) - 1)]
+                nid = str(cur_n.get("id") or "")
+                if nid in drained_ids:
+                    drained_ids.discard(nid)
+                    status_msg = f"enabled {cur_n.get('name')}"
+                elif nid:
+                    drained_ids.add(nid)
+                    status_msg = f"drained {cur_n.get('name')}"
+        elif view == "mesh" and ch in (10, 13, curses.KEY_ENTER):
+            mnodes = _filter_mesh_nodes(snap.mesh, mesh_filter)
+            if mnodes:
+                cur_n = mnodes[min(selected, len(mnodes) - 1)]
+                if cur_n.get("role") == "serving" and cur_n.get("online"):
+                    cm.chat.set_peer(cur_n)
+                    cm.open = True
+                    if cm.manifest is None:
+                        cm.manifest, cm.error = load_code_mode_manifest()
+                    status_msg = f"target: {cur_n.get('name')}"
+                else:
+                    status_msg = "select an online serving node to chat"
         elif ch in (ord("p"), ord("P")):
             wave_paused = not wave_paused
             status_msg = "wave paused" if wave_paused else "wave live"
@@ -3208,6 +3414,10 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
         elif ch in (ord("j"), curses.KEY_DOWN):
             if view == "evolve":
                 candidate_pct = max(98.0, min(100.0, round(candidate_pct - 0.1, 1)))
+            elif view == "mesh":
+                mnodes = _filter_mesh_nodes(snap.mesh, mesh_filter)
+                if mnodes:
+                    selected = min(len(mnodes) - 1, selected + 1)
             elif view == "fleet" and snap.fleet:
                 selected = min(len(snap.fleet) - 1, selected + 1)
             elif snap.models:
@@ -3215,6 +3425,10 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
         elif ch in (ord("k"), curses.KEY_UP):
             if view == "evolve":
                 candidate_pct = max(98.0, min(100.0, round(candidate_pct + 0.1, 1)))
+            elif view == "mesh":
+                mnodes = _filter_mesh_nodes(snap.mesh, mesh_filter)
+                if mnodes:
+                    selected = max(0, selected - 1)
             elif view == "fleet" and snap.fleet:
                 selected = max(0, selected - 1)
             elif snap.models:
@@ -3222,7 +3436,11 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
         elif ch == ord("g"):
             selected = 0
         elif ch == ord("G"):
-            if view == "fleet" and snap.fleet:
+            if view == "mesh":
+                mnodes = _filter_mesh_nodes(snap.mesh, mesh_filter)
+                if mnodes:
+                    selected = len(mnodes) - 1
+            elif view == "fleet" and snap.fleet:
                 selected = len(snap.fleet) - 1
             elif snap.models:
                 selected = len(snap.models) - 1
@@ -3231,6 +3449,8 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5))
             stdscr.refresh()
             snap = collect_snapshot(models_dir, cached_vulkan=None)
+            if view == "mesh":
+                snap.mesh = collect_mesh_snapshot(timeout_s=0.6)
             last_refresh = time.monotonic()
             selected = 0
             cm.manifest = None
@@ -3334,6 +3554,8 @@ def main(argv: list[str] | None = None) -> int:
     plain = not os.getenv("TERM") or os.getenv("TERM") == "dumb" or bool(os.getenv("NO_COLOR"))
     if args.once or plain or not HAS_CURSES or not (sys.stdin.isatty() and sys.stdout.isatty()):
         snap = collect_snapshot(args.models_dir, cached_vulkan=None)
+        if args.view == "mesh":
+            snap.mesh = collect_mesh_snapshot(timeout_s=0.6)
         use_color = not plain and (not args.no_color) and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
         _safe_stdout_print(
             render_once(

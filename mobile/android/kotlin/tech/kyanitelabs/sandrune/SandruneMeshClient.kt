@@ -33,6 +33,24 @@ enum class MeshTransport(val badge: String) {
     LOOPBACK("LOCAL")
 }
 
+enum class NodeRole(val wire: String) {
+    SERVING("serving"),
+    STANDBY("standby"),
+    RPC_WORKER("rpc-worker"),
+    CLIENT_ONLY("client-only"),
+    TAILNET_PEER("tailnet-peer")
+}
+
+data class NodeManifest(
+    val nodeName: String,
+    val role: NodeRole,
+    val sandruneVersion: String,
+    val gpu: String,
+    val thermalC: Double?,
+    val rpcActive: Boolean,
+    val rdmaCapable: Boolean
+)
+
 data class MeshPeer(
     val id: String,
     val name: String,
@@ -43,7 +61,16 @@ data class MeshPeer(
     val gpu: String = "",
     val activeModel: String = "",
     val authRequired: Boolean = false,
-    val pinnedIp: String? = null
+    val pinnedIp: String? = null,
+    val role: NodeRole = NodeRole.SERVING,
+    val linkMode: String = "unknown",
+    val sandruneInstalled: Boolean = true,
+    val thermalC: Double? = null,
+    val slotsBusy: Int = 0,
+    val slotsTotal: Int = 0,
+    val beaconPort: Int? = null,
+    val rpcActive: Boolean = false,
+    val rdmaCapable: Boolean = false
 ) {
     val baseUrl: String
         get() = "$scheme://${if (host.contains(':')) "[$host]" else host}:$port"
@@ -60,6 +87,9 @@ data class PinnedMeshEndpoint(
 
 object SandruneMeshValidator {
     const val SERVICE_TYPE = "_sandrune._tcp."
+    const val NODE_SERVICE_TYPE = "_sandrune-node._tcp."
+    const val DEFAULT_BEACON_PORT = 7331
+    val LOCAL_DEVICE_ROLE = NodeRole.CLIENT_ONLY
     const val MAX_TXT_FIELD_LEN = 128
     const val MAX_SSE_TOTAL_BYTES = 4 * 1024 * 1024
     const val MAX_SSE_LINE_CHARS = 65536
@@ -394,6 +424,66 @@ class SandruneMeshClient(context: Context? = null) {
         val listener = activeListener ?: return
         activeListener = null
         runCatching { mgr.stopServiceDiscovery(listener) }
+    }
+
+    /**
+     * Probe a SandRunes Node Beacon (/v1/node/manifest) using single-lookup
+     * DNS pinning, Proxy.NO_PROXY isolation, and redirects disabled.
+     */
+    fun probeNodeManifest(
+        host: String,
+        port: Int = SandruneMeshValidator.DEFAULT_BEACON_PORT,
+        scheme: String = "http",
+        timeoutMs: Int = 2000
+    ): NodeManifest? {
+        val pinned = runCatching {
+            SandruneMeshValidator.resolveAndPinEndpoint(host = host, port = port, scheme = scheme)
+        }.getOrNull() ?: return null
+        val ipUrlHost = if (pinned.pinnedIp.contains(':')) "[${pinned.pinnedIp}]" else pinned.pinnedIp
+        val targetUrl = URL("${pinned.scheme}://$ipUrlHost:${pinned.port}/v1/node/manifest")
+        val conn = (targetUrl.openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+            instanceFollowRedirects = false
+            requestMethod = "GET"
+            connectTimeout = timeoutMs
+            readTimeout = timeoutMs
+            setRequestProperty("Accept", "application/json")
+            if (pinned.pinnedIp != pinned.canonicalHost) {
+                setRequestProperty("Host", pinned.hostHeader)
+            }
+            if (this is HttpsURLConnection && pinned.pinnedIp != pinned.canonicalHost) {
+                val baseFactory = sslSocketFactory ?: (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                sslSocketFactory = PinnedSniSSLSocketFactory(baseFactory, pinned.canonicalHost)
+                val defaultVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+                hostnameVerifier = HostnameVerifier { _, session ->
+                    defaultVerifier.verify(pinned.canonicalHost, session)
+                }
+            }
+        }
+        return try {
+            if (conn.responseCode != 200) return null
+            val raw = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            if (raw.length > 262144) return null
+            val obj = JSONObject(raw)
+            if (obj.optString("service") != "sandrune-node") return null
+            val wireRole = obj.optString("role", "standby")
+            val role = NodeRole.values().firstOrNull { it.wire == wireRole } ?: NodeRole.STANDBY
+            val hw = obj.optJSONObject("hardware")
+            val rpc = obj.optJSONObject("rpc")
+            val thermalVal = if (hw != null && hw.has("thermal_c") && !hw.isNull("thermal_c")) hw.optDouble("thermal_c") else null
+            NodeManifest(
+                nodeName = SandruneMeshValidator.sanitizeTxtField(obj.optString("node_name", pinned.canonicalHost)),
+                role = role,
+                sandruneVersion = SandruneMeshValidator.sanitizeTxtField(obj.optString("sandrune_version", "")),
+                gpu = SandruneMeshValidator.sanitizeTxtField(hw?.optString("gpu", "")),
+                thermalC = thermalVal,
+                rpcActive = rpc?.optBoolean("active", false) ?: false,
+                rdmaCapable = rpc?.optBoolean("rdma", false) ?: false
+            )
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn.disconnect()
+        }
     }
 
     /**

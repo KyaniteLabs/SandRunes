@@ -32,6 +32,71 @@ public enum SandruneMeshTransport: String, Codable, Equatable, Sendable {
     }
 }
 
+/// Authoritative mesh node role reported by a SandRunes Node Beacon.
+public enum SandruneNodeRole: String, Codable, Equatable, Sendable {
+    case serving
+    case standby
+    case rpcWorker = "rpc-worker"
+    case clientOnly = "client-only"
+    case tailnetPeer = "tailnet-peer"
+}
+
+/// Lightweight manifest parsed from a remote SandRunes Node Beacon (/v1/node/manifest).
+public struct SandruneNodeManifest: Equatable, Sendable {
+    public let nodeName: String
+    public let role: SandruneNodeRole
+    public let sandruneVersion: String
+    public let gpu: String
+    public let thermalC: Double?
+    public let rpcActive: Bool
+    public let rdmaCapable: Bool
+}
+
+public extension SandruneMeshValidator {
+    /// Probe /v1/node/manifest over a validated LAN/Tailnet/loopback endpoint with redirects disabled.
+    static func probeNodeManifest(
+        host: String,
+        port: Int = defaultBeaconPort,
+        scheme: String = "http",
+        timeoutSeconds: TimeInterval = 2.0
+    ) async -> SandruneNodeManifest? {
+        guard port >= 1 && port <= 65535 else { return nil }
+        let cleanScheme = scheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard cleanScheme == "http" || cleanScheme == "https" else { return nil }
+        guard let classified = try? classifyHost(host) else { return nil }
+        let urlHost = classified.host.contains(":") ? "[\(classified.host)]" : classified.host
+        guard let url = URL(string: "\(cleanScheme)://\(urlHost):\(port)/v1/node/manifest") else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSeconds)
+        req.httpMethod = "GET"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        cfg.httpShouldSetCookies = false
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
+        guard let (data, resp) = try? await session.data(for: req),
+              let httpResp = resp as? HTTPURLResponse,
+              httpResp.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (obj["service"] as? String) == "sandrune-node" else {
+            return nil
+        }
+        let rawRole = (obj["role"] as? String) ?? "standby"
+        let role = SandruneNodeRole(rawValue: rawRole) ?? .standby
+        let hw = obj["hardware"] as? [String: Any]
+        let rpc = obj["rpc"] as? [String: Any]
+        return SandruneNodeManifest(
+            nodeName: (obj["node_name"] as? String) ?? classified.host,
+            role: role,
+            sandruneVersion: (obj["sandrune_version"] as? String) ?? "",
+            gpu: (hw?["gpu"] as? String) ?? "",
+            thermalC: hw?["thermal_c"] as? Double,
+            rpcActive: (rpc?["active"] as? Bool) ?? false,
+            rdmaCapable: (rpc?["rdma"] as? Bool) ?? false
+        )
+    }
+}
+
 /// Discovered or saved SandRunes inference server on the local network or Tailnet.
 public struct SandruneMeshPeer: Identifiable, Equatable, Codable, Sendable {
     public let id: String
@@ -48,6 +113,15 @@ public struct SandruneMeshPeer: Identifiable, Equatable, Codable, Sendable {
     public var authRequired: Bool
     public var isSaved: Bool
     public var pinnedIP: String?
+    public var role: SandruneNodeRole
+    public var linkMode: String
+    public var sandruneInstalled: Bool
+    public var thermalC: Double?
+    public var slotsBusy: Int
+    public var slotsTotal: Int
+    public var beaconPort: Int?
+    public var rpcActive: Bool
+    public var rdmaCapable: Bool
 
     public init(
         id: String? = nil,
@@ -63,7 +137,16 @@ public struct SandruneMeshPeer: Identifiable, Equatable, Codable, Sendable {
         isOnline: Bool = false,
         authRequired: Bool = false,
         isSaved: Bool = false,
-        pinnedIP: String? = nil
+        pinnedIP: String? = nil,
+        role: SandruneNodeRole = .serving,
+        linkMode: String = "unknown",
+        sandruneInstalled: Bool = true,
+        thermalC: Double? = nil,
+        slotsBusy: Int = 0,
+        slotsTotal: Int = 0,
+        beaconPort: Int? = nil,
+        rpcActive: Bool = false,
+        rdmaCapable: Bool = false
     ) {
         let canonHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.id = id ?? SandruneMeshValidator.peerID(host: canonHost, port: port)
@@ -80,6 +163,15 @@ public struct SandruneMeshPeer: Identifiable, Equatable, Codable, Sendable {
         self.authRequired = authRequired
         self.isSaved = isSaved
         self.pinnedIP = pinnedIP
+        self.role = role
+        self.linkMode = linkMode
+        self.sandruneInstalled = sandruneInstalled
+        self.thermalC = thermalC
+        self.slotsBusy = slotsBusy
+        self.slotsTotal = slotsTotal
+        self.beaconPort = beaconPort
+        self.rpcActive = rpcActive
+        self.rdmaCapable = rdmaCapable
     }
 
     public var baseURL: URL? {
@@ -131,7 +223,10 @@ public enum SandruneMeshError: LocalizedError, Equatable, Sendable {
 /// Strict private-network and Tailnet SSRF validator matching `tools/sandrune/mesh.py`.
 public enum SandruneMeshValidator {
     public static let bonjourServiceType = "_sandrune._tcp"
+    public static let nodeServiceType = "_sandrune-node._tcp"
     public static let defaultPort = 8080
+    public static let defaultBeaconPort = 7331
+    public static let localDeviceRole = SandruneNodeRole.clientOnly
 
     private static func sha256Bytes(_ input: [UInt8]) -> [UInt8] {
         // Pure-Swift FIPS 180-4 SHA-256 fallback so peerID matches Python/Kotlin
