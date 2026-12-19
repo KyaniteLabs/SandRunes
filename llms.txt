@@ -41,7 +41,7 @@ SandRunes (`v0.9.0`) supports 185 model architectures across all 29 GGUF data ty
 
 ## Multi-Platform, Mobile & CLI Integration
 
-- [tools/sandrune/sandrune](tools/sandrune/sandrune) (alias: `sandrunes`), [tools/sandrune/mesh.py](tools/sandrune/mesh.py), [tools/sandrune/sandrune-tui](tools/sandrune/sandrune-tui) (alias: `sandrunes-tui`), & [tools/sandrune/ui_server.py](tools/sandrune/ui_server.py): Multi-GPU cross-platform control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `peers`, `preload`, `bootstrap`, `baremetal`, `ui`), LAN mDNS & Tailnet peer mesh discovery, Silica Reticle curses TUI, and opt-in localhost web GUI.
+- [tools/sandrune/sandrune](tools/sandrune/sandrune) (alias: `sandrunes`), [mesh.py](tools/sandrune/mesh.py), [mesh_node.py](tools/sandrune/mesh_node.py), [mesh_router.py](tools/sandrune/mesh_router.py), [mesh_split.py](tools/sandrune/mesh_split.py), [sandrune-tui](tools/sandrune/sandrune-tui) (alias: `sandrunes-tui`), & [ui_server.py](tools/sandrune/ui_server.py): Multi-GPU control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve --mesh-split`, `peers --topology`, `node`, `router`, `rpc`, `split`, `preload`, `bootstrap`, `baremetal`, `ui serve --tailnet`), Tailnet/LAN role discovery, smart failover SSE routing, heterogeneous `ggml-rpc` splitting, Silica Reticle curses TUI (`--view mesh`), and opt-in web GUI with Mesh Command Deck.
 - [mobile/android/build_android.sh](mobile/android/build_android.sh): Native Android NDK `arm64-v8a` Vulkan + JNI/AAR builder.
 - [mobile/ios/build_xcframework.sh](mobile/ios/build_xcframework.sh): Native iOS/iPadOS `Metal` XCFramework + SwiftPM builder with Jetsam headroom guard.
 
