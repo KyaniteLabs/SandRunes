@@ -1534,6 +1534,7 @@ function meshView(){
     <div class="runnerHead" style="gap:6px;flex-wrap:wrap">
      <input data-focus-id="sp-size" class="fieldInp" data-split="size" value="${esc(state.splitSize)}" placeholder="20G or model" aria-label="Model size or name" style="min-height:44px;width:96px">
      <select data-focus-id="sp-strat" class="recSel" data-split="strat" aria-label="Split strategy">${['auto','min-latency','balanced-pipeline','memory-weighted'].map(s=>`<option value="${s}" ${state.splitStrat===s?'selected':''}>${s}</option>`).join('')}</select>
+     <label class="caption"><input data-focus-id="sp-derp" type="checkbox" data-split="derp" ${state.splitDerp?'checked':''}>DERP</label>
      <button data-focus-id="sp-run" class="ghostBtn" data-action="split-preview" ${state.splitBusy?'disabled':''}>${state.splitBusy?'...':'Preview'}</button>
     </div>
     ${rec?`<div class="caption" style="margin-top:6px"><b>${esc(rec.strategy)}</b> \xb7 est ${rec.est_tg_tps} t/s \xb7 net ${rec.network_overhead_pct}% \xb7 ${rec.node_count} node(s)</div>
@@ -1955,22 +1956,30 @@ async function fetchJson(url,opts){
  return j
 }
 
-let meshEs=null
-function closeMeshSSE(){if(meshEs){try{meshEs.close()}catch(_){}meshEs=null}state.meshSse='off'}
+let meshEs=null,meshPoll=null
+function recomputeMeshTotals(){
+ const rc=Array.isArray(state.meshCalls.recent)?state.meshCalls.recent:[]
+ let ok=0,err=0,fo=0,sp=[]
+ for(const r of rc){if((r.status||0)>=400)err++;else ok++;if(r.failover)fo++;if(typeof r.tok_per_sec==='number'&&r.tok_per_sec>0)sp.push(r.tok_per_sec)}
+ state.meshCalls.totals=Object.assign({},state.meshCalls.totals,{window_calls:rc.length,ok,errors:err,failovers:fo,latest_tps:sp[0]??null,spark_tps:sp.slice(0,32).reverse()})
+}
+function stopMeshPoll(){if(meshPoll){clearInterval(meshPoll);meshPoll=null}}
+function startMeshPoll(){if(meshPoll||location.protocol==='file:')return;meshPoll=setInterval(()=>{if(state.ws==='mesh'&&state.meshSse==='poll'&&!state.meshPaused)refreshMeshTopo(false)},5000)}
+function closeMeshSSE(){stopMeshPoll();if(meshEs){try{meshEs.close()}catch(_){}meshEs=null}state.meshSse='off'}
 function connectMeshSSE(){
- if(location.protocol==='file:'||typeof EventSource!=='function'||state.uiAuthReq){state.meshSse='poll';return}
+ if(location.protocol==='file:'||typeof EventSource!=='function'||state.uiAuthReq){state.meshSse='poll';startMeshPoll();return}
  closeMeshSSE()
  try{
   meshEs=new EventSource('/api/mesh/stream')
   state.meshSse='poll'
-  meshEs.onopen=()=>{state.meshSse='live';if(state.ws==='mesh')paint()}
-  meshEs.addEventListener('snapshot',e=>{try{const d=JSON.parse(e.data);state.meshCalls=d;if(d.control)state.meshCtrl=d.control;state.meshSse='live';if(state.ws==='mesh')paint()}catch(_){}})
+  meshEs.onopen=()=>{stopMeshPoll();state.meshSse='live';if(state.ws==='mesh')paint()}
+  meshEs.addEventListener('snapshot',e=>{try{const d=JSON.parse(e.data);state.meshCalls=d;if(d.control)state.meshCtrl=d.control;stopMeshPoll();state.meshSse='live';if(state.ws==='mesh')paint()}catch(_){}})
   meshEs.addEventListener('call_start',e=>{try{const c=JSON.parse(e.data);state.meshCalls.active=[c,...(state.meshCalls.active||[]).filter(x=>x.call_id!==c.call_id)];if(state.ws==='mesh'&&!state.meshPaused)paint()}catch(_){}})
-  meshEs.addEventListener('call_done',e=>{try{const c=JSON.parse(e.data);state.meshCalls.active=(state.meshCalls.active||[]).filter(x=>x.call_id!==c.call_id);if(!state.meshPaused)state.meshCalls.recent=[c,...(state.meshCalls.recent||[])].slice(0,500);if(state.ws==='mesh')paint()}catch(_){}})
+  meshEs.addEventListener('call_done',e=>{try{const c=JSON.parse(e.data);state.meshCalls.active=(state.meshCalls.active||[]).filter(x=>x.call_id!==c.call_id);if(!state.meshPaused){state.meshCalls.recent=[c,...(state.meshCalls.recent||[])].slice(0,500);recomputeMeshTotals()}if(state.ws==='mesh')paint()}catch(_){}})
   meshEs.addEventListener('control',e=>{try{state.meshCtrl=JSON.parse(e.data);if(state.ws==='mesh')paint()}catch(_){}})
   meshEs.addEventListener('topology',()=>{if(state.ws==='mesh')refreshMeshTopo(true)})
-  meshEs.onerror=()=>{closeMeshSSE();state.meshSse='poll'}
- }catch(_){state.meshSse='poll'}
+  meshEs.onerror=()=>{closeMeshSSE();state.meshSse='poll';startMeshPoll()}
+ }catch(_){state.meshSse='poll';startMeshPoll()}
 }
 async function refreshMeshTopo(force){
  if(location.protocol==='file:')return
@@ -2421,6 +2430,7 @@ studio.addEventListener('change',e=>{
  }
  if(e.target.dataset.mesh==='modelSel'){state.meshModelSel=e.target.value;return}
  if(e.target.dataset.split==='strat'){state.splitStrat=e.target.value;return}
+ if(e.target.dataset.split==='derp'){state.splitDerp=!!e.target.checked;return}
  if(e.target.dataset.mesh==='peer'){
   state.selectedPeerId=e.target.value
   const p=activeMeshPeer()

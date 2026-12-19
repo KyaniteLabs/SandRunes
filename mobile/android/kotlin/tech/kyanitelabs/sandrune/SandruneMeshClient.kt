@@ -461,8 +461,20 @@ class SandruneMeshClient(context: Context? = null) {
         }
         return try {
             if (conn.responseCode != 200) return null
-            val raw = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-            if (raw.length > 262144) return null
+            val rawBytes = conn.inputStream.use { stream ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(4096)
+                var total = 0
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > 262144) return null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+            val raw = String(rawBytes, StandardCharsets.UTF_8)
             val obj = JSONObject(raw)
             if (obj.optString("service") != "sandrune-node") return null
             val wireRole = obj.optString("role", "standby")

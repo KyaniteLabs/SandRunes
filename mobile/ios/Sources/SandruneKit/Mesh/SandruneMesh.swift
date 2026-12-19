@@ -52,8 +52,21 @@ public struct SandruneNodeManifest: Equatable, Sendable {
     public let rdmaCapable: Bool
 }
 
+private final class SandruneNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 public extension SandruneMeshValidator {
-    /// Probe /v1/node/manifest over a validated LAN/Tailnet/loopback endpoint with redirects disabled.
+    /// Probe /v1/node/manifest over a validated, IP-pinned LAN/Tailnet/loopback endpoint
+    /// with redirects denied, response size capped at 256 KiB, and text fields sanitized.
     static func probeNodeManifest(
         host: String,
         port: Int = defaultBeaconPort,
@@ -63,33 +76,43 @@ public extension SandruneMeshValidator {
         guard port >= 1 && port <= 65535 else { return nil }
         let cleanScheme = scheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard cleanScheme == "http" || cleanScheme == "https" else { return nil }
-        guard let classified = try? classifyHost(host) else { return nil }
-        let urlHost = classified.host.contains(":") ? "[\(classified.host)]" : classified.host
+        guard let resolved = try? await resolveAndPinEndpointAsync(scheme: cleanScheme, host: host, port: port) else { return nil }
+        let reqHost = cleanScheme == "http" ? resolved.pinnedIP : resolved.canonicalHost
+        let urlHost = reqHost.contains(":") ? "[\(reqHost)]" : reqHost
         guard let url = URL(string: "\(cleanScheme)://\(urlHost):\(port)/v1/node/manifest") else { return nil }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSeconds)
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if cleanScheme == "http", let hh = resolved.hostHeader {
+            req.setValue(hh, forHTTPHeaderField: "Host")
+        }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
         cfg.httpShouldSetCookies = false
-        let session = URLSession(configuration: cfg)
+        let delegate = SandruneNoRedirectDelegate()
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         guard let (data, resp) = try? await session.data(for: req),
               let httpResp = resp as? HTTPURLResponse,
               httpResp.statusCode == 200,
+              data.count <= 262_144,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (obj["service"] as? String) == "sandrune-node" else {
             return nil
         }
-        let rawRole = (obj["role"] as? String) ?? "standby"
-        let role = SandruneNodeRole(rawValue: rawRole) ?? .standby
+        func clean(_ raw: String?) -> String {
+            let s = (raw ?? "").unicodeScalars.filter { $0.value >= 32 && $0.value != 127 }
+            return String(String.UnicodeScalarView(s)).trimmingCharacters(in: .whitespacesAndNewlines).prefix(128).description
+        }
+        let rawRole = clean(obj["role"] as? String)
+        let role = SandruneNodeRole(rawValue: rawRole.isEmpty ? "standby" : rawRole) ?? .standby
         let hw = obj["hardware"] as? [String: Any]
         let rpc = obj["rpc"] as? [String: Any]
         return SandruneNodeManifest(
-            nodeName: (obj["node_name"] as? String) ?? classified.host,
+            nodeName: clean((obj["node_name"] as? String) ?? resolved.canonicalHost),
             role: role,
-            sandruneVersion: (obj["sandrune_version"] as? String) ?? "",
-            gpu: (hw?["gpu"] as? String) ?? "",
+            sandruneVersion: clean(obj["sandrune_version"] as? String),
+            gpu: clean(hw?["gpu"] as? String),
             thermalC: hw?["thermal_c"] as? Double,
             rpcActive: (rpc?["active"] as? Bool) ?? false,
             rdmaCapable: (rpc?["rdma"] as? Bool) ?? false

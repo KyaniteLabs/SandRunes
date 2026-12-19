@@ -2440,6 +2440,29 @@ def discover_mesh_peers(
     return probed
 
 
+def detect_self_tailnet_dns() -> str | None:
+    """Return this host's normalized lowercase Tailnet MagicDNS name, or None."""
+    try:
+        info = inspect_tailnet_peers()
+    except Exception:
+        return None
+    for peer in info.get("peers") or []:
+        if peer.get("is_self"):
+            dns = str(peer.get("dns_name") or "").strip().rstrip(".").lower()
+            if dns and dns.endswith(".ts.net"):
+                return dns
+    return None
+
+
+def is_trusted_mesh_node(node: dict[str, Any]) -> bool:
+    """Return True for loopback, local, env, or explicitly saved peers (excludes unverified mDNS)."""
+    if node.get("is_local") is True:
+        return True
+    if str(node.get("transport") or "").lower() == "loopback":
+        return True
+    return str(node.get("source") or "").lower() in ("saved", "env", "local")
+
+
 def resolve_peer_for_chat(
     peer_id: str,
     peers: list[dict[str, Any]],
@@ -2463,13 +2486,10 @@ def resolve_peer_for_chat(
     is_online = match.get("online") is True or (match.get("online") is None and status == "online")
     if not is_online or (status and status != "online"):
         raise ValueError(f"unknown or offline mesh peer: {peer_id}")
-    if trusted_only:
-        src = str(match.get("source") or "").lower()
-        is_loc = match.get("is_local") is True or match.get("transport") == "loopback"
-        if not is_loc and src not in ("saved", "env", "local"):
-            raise ValueError(
-                f"refusing agent chat to untrusted auto-discovered peer {peer_id}; save it first with `sandrune peers --add`"
-            )
+    if trusted_only and not is_trusted_mesh_node(match):
+        raise ValueError(
+            f"refusing agent chat to untrusted auto-discovered peer {peer_id}; save it first with `sandrune peers --add`"
+        )
     ep = resolve_and_pin_mesh_host(
         str(match["host"]),
         int(match["port"]),

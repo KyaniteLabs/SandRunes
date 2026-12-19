@@ -1357,7 +1357,13 @@ class LiveProbeProvider:
 
         ctrl_token: str | None = None
         for sp in mesh_mod.load_saved_peers():
-            if sp["host"].lower() == str(node["host"]).lower():
+            sp_bport = sp.get("beacon_port")
+            sp_port_ok = (int(sp_bport) == bport) if sp_bport is not None else (int(sp.get("port", 8080)) == int(node.get("port", 8080)))
+            if (
+                sp["host"].lower() == str(node["host"]).lower()
+                and str(sp.get("scheme", "http")).lower() == str(node.get("scheme", "http")).lower()
+                and sp_port_ok
+            ):
                 tok, quarantined = mesh_mod._resolve_control_token_for_pinned(sp, pinned)
                 if quarantined:
                     return 403, {"error": "token_quarantined", "detail": "Saved control token quarantined (IP/scheme mismatch)"}
@@ -1535,18 +1541,46 @@ class _SandruneUIHTTPServer(http.server.ThreadingHTTPServer):
         self.provider = provider
         self.allow_tailnet = bool(allow_tailnet)
         self.auth_token = auth_token
-        self._session_secret = secrets.token_bytes(32)
+        mesh_mod = _load_mesh_module() if self.allow_tailnet else None
+        self.tailnet_dns_name: str | None = (
+            mesh_mod.detect_self_tailnet_dns() if (self.allow_tailnet and mesh_mod is not None) else None
+        )
+        self._session_lock = threading.Lock()
+        self._sessions: dict[str, float] = {}
         self._shutdown_event = threading.Event()
         super().__init__(server_address, _SandruneUIRequestHandler)
 
     def make_session_cookie(self) -> str:
-        return hmac.new(self._session_secret, b"sr-ui-session-v1", hashlib.sha256).hexdigest()
+        tok = secrets.token_urlsafe(32)
+        now = time.monotonic()
+        with self._session_lock:
+            expired = [k for k, exp in self._sessions.items() if exp <= now]
+            for k in expired:
+                self._sessions.pop(k, None)
+            while len(self._sessions) >= 64:
+                self._sessions.pop(next(iter(self._sessions)), None)
+            self._sessions[tok] = now + 43200.0
+        return tok
 
     def verify_session_cookie(self, value: str) -> bool:
-        if not value or not self.auth_token:
+        clean = value.strip()
+        if not clean or not self.auth_token:
             return False
-        expected = self.make_session_cookie()
-        return hmac.compare_digest(value.strip(), expected)
+        now = time.monotonic()
+        with self._session_lock:
+            expired = [k for k, exp in self._sessions.items() if exp <= now]
+            for k in expired:
+                self._sessions.pop(k, None)
+            return any(hmac.compare_digest(clean, active) for active in self._sessions)
+
+    def revoke_session_cookie(self, value: str) -> None:
+        clean = value.strip()
+        if not clean:
+            return
+        with self._session_lock:
+            for active in list(self._sessions):
+                if hmac.compare_digest(clean, active):
+                    self._sessions.pop(active, None)
 
     def shutdown(self) -> None:
         self._shutdown_event.set()
@@ -1686,7 +1720,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         bound_host = str(srv.server_address[0]).strip().lower()
         if h == bound_host:
             return True
-        return h.endswith(".ts.net")
+        return bool(srv.tailnet_dns_name and h == srv.tailnet_dns_name)
 
     def _is_tailnet_authenticated(self) -> bool:
         srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
@@ -1915,8 +1949,6 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         allowed_origins = {
             f"http://{host_hdr}",
             f"http://{_normalize_origin_host('http', host_hdr)}",
-            f"https://{host_hdr}",
-            f"https://{_normalize_origin_host('https', host_hdr)}",
         }
         if origin and origin not in allowed_origins:
             raise _RequestError(403, "forbidden_origin", f"Cross-origin {label} is not allowed")
@@ -2072,6 +2104,40 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 sessions.pop(token, None)
         self._send_json(status, result)
 
+    def _finish_router_call(
+        self,
+        router: Any,
+        call_id: str | None,
+        *,
+        node_id_tel: str,
+        node_name_tel: str,
+        model_name: str,
+        link_tel: str,
+        failover_label: str,
+        call_t0: float,
+        call_ttft_ms: float | None,
+        call_prompt_toks: int,
+        call_comp_toks: int,
+        call_cached_toks: int,
+        messages: list[dict[str, str]],
+    ) -> None:
+        if router is None or call_id is None:
+            return None
+        lat_ms = (time.monotonic() - call_t0) * 1000.0
+        dec_s = max(0.001, (lat_ms - (call_ttft_ms or 0.0)) / 1000.0)
+        tps = (call_comp_toks / dec_s) if call_comp_toks > 0 else None
+        router.hub.finish_call(
+            call_id, status=200, node_id=node_id_tel, node_name=node_name_tel,
+            model=model_name, link_mode=link_tel, failover=failover_label,
+            ttft_ms=call_ttft_ms, latency_ms=lat_ms,
+            tok_per_sec=tps, prompt_tokens=call_prompt_toks,
+            completion_tokens=call_comp_toks, cached_tokens=call_cached_toks,
+        )
+        rmod = _load_mesh_router_module()
+        ph = rmod.compute_prefix_hash(messages) if rmod is not None else ""
+        router.record_success(node_id_tel, prefix_hash=ph, model=model_name)
+        return None
+
     def _chat_event(self, event: dict[str, Any]) -> None:
         self.wfile.write(b"data: " + json.dumps(event).encode("ascii") + b"\n\n")
         self.wfile.flush()
@@ -2148,6 +2214,17 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         except _RequestError as exc:
             self._send_json(exc.status_code, exc.payload)
             return
+        srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
+        raw_cookie = self.headers.get("Cookie") or ""
+        if raw_cookie:
+            jar = http.cookies.SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+                morsel = jar.get("sr_ui_session")
+                if morsel is not None:
+                    srv.revoke_session_cookie(morsel.value)
+            except http.cookies.CookieError:
+                pass
         cookie = "sr_ui_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
         self._send_json(200, {"ok": True, "authenticated": False}, extra_headers={"Set-Cookie": cookie})
 
@@ -2416,10 +2493,8 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                     raise ValueError("Mesh module unavailable")
                 saved_peers_cache = mesh_mod.load_saved_peers()
                 for cand in cands:
-                    if auto_code or allow_chat or allow_mcp:
-                        src = str(cand.get("source") or "").lower()
-                        if not cand.get("is_local") and src not in ("saved", "env", "local"):
-                            continue
+                    if (auto_code or allow_chat or allow_mcp) and not mesh_mod.is_trusted_mesh_node(cand):
+                        continue
                     try:
                         rp = mesh_mod.resolve_and_pin_mesh_host(
                             str(cand["host"]), int(cand["port"]), scheme=str(cand.get("scheme", "http"))
@@ -2670,19 +2745,13 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                     conn.close()
 
                 if not auto_code:
-                    if router is not None and call_id is not None:
-                        lat_ms = (time.monotonic() - call_t0) * 1000.0
-                        dec_s = max(0.001, (lat_ms - (call_ttft_ms or 0.0)) / 1000.0)
-                        tps = (call_comp_toks / dec_s) if call_comp_toks > 0 else None
-                        router.hub.finish_call(
-                            call_id, status=200, node_id=node_id_tel, node_name=node_name_tel,
-                            model=model_name, link_mode=link_tel, failover=failover_label,
-                            ttft_ms=call_ttft_ms, latency_ms=lat_ms,
-                            tok_per_sec=tps, prompt_tokens=call_prompt_toks,
-                            completion_tokens=call_comp_toks, cached_tokens=call_cached_toks,
-                        )
-                        router.record_success(node_id_tel, model=model_name)
-                        call_id = None
+                    call_id = self._finish_router_call(
+                        router, call_id, node_id_tel=node_id_tel, node_name_tel=node_name_tel,
+                        model_name=model_name, link_tel=link_tel, failover_label=failover_label,
+                        call_t0=call_t0, call_ttft_ms=call_ttft_ms,
+                        call_prompt_toks=call_prompt_toks, call_comp_toks=call_comp_toks,
+                        call_cached_toks=call_cached_toks, messages=messages,
+                    )
                     self._chat_event({"done": True})
                     return
 
@@ -2694,19 +2763,13 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 else:
                     blocks = []
                 if not blocks:
-                    if router is not None and call_id is not None:
-                        lat_ms = (time.monotonic() - call_t0) * 1000.0
-                        dec_s = max(0.001, (lat_ms - (call_ttft_ms or 0.0)) / 1000.0)
-                        tps = (call_comp_toks / dec_s) if call_comp_toks > 0 else None
-                        router.hub.finish_call(
-                            call_id, status=200, node_id=node_id_tel, node_name=node_name_tel,
-                            model=model_name, link_mode=link_tel, failover=failover_label,
-                            ttft_ms=call_ttft_ms, latency_ms=lat_ms,
-                            tok_per_sec=tps, prompt_tokens=call_prompt_toks,
-                            completion_tokens=call_comp_toks, cached_tokens=call_cached_toks,
-                        )
-                        router.record_success(node_id_tel, model=model_name)
-                        call_id = None
+                    call_id = self._finish_router_call(
+                        router, call_id, node_id_tel=node_id_tel, node_name_tel=node_name_tel,
+                        model_name=model_name, link_tel=link_tel, failover_label=failover_label,
+                        call_t0=call_t0, call_ttft_ms=call_ttft_ms,
+                        call_prompt_toks=call_prompt_toks, call_comp_toks=call_comp_toks,
+                        call_cached_toks=call_cached_toks, messages=messages,
+                    )
                     self._chat_event({
                         "done": True,
                         "used_code": steps_run > 0,

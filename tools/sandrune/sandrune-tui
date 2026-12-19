@@ -3446,7 +3446,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
                 selected = len(snap.models) - 1
         elif ch in (ord("r"), ord("R")):
             status_msg = "refreshing..."
-            draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5))
+            draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5), mesh_filter=mesh_filter, drained_ids=drained_ids)
             stdscr.refresh()
             snap = collect_snapshot(models_dir, cached_vulkan=None)
             if view == "mesh":
@@ -3464,7 +3464,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
                 idx = min(selected, len(snap.models) - 1)
                 model = snap.models[idx]
                 status_msg = f"running sandrune advise {model.display_name}..."
-                draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5))
+                draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5), mesh_filter=mesh_filter, drained_ids=drained_ids)
                 stdscr.refresh()
                 popup_title = f"sandrune advise -- {model.display_name}"
                 popup_body = run_sandrune_subcmd(snap.sandrune_cli, ["advise", str(model.path)])

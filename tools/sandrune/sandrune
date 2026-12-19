@@ -2901,7 +2901,7 @@ def cmd_serve(args):
         exec_args.extend(["--moe-cache-mib", str(levers["moe_cache_mib"])])
     if levers["moe_cache_cpu_share"] is not None:
         exec_args.extend(["--moe-cache-cpu-share", repr(float(levers["moe_cache_cpu_share"]))])
-    # Wave 2: distributed ggml-rpc layer splitting (--mesh-split / --rpc-nodes).
+    # Distributed ggml-rpc layer splitting (--mesh-split / --rpc-nodes).
     mesh_split_flag = bool(getattr(args, "mesh_split", False))
     raw_rpc_nodes = getattr(args, "rpc_nodes", None)
     allow_derp_split = bool(getattr(args, "allow_derp", False))
@@ -4528,7 +4528,7 @@ def main():
     prouter.add_argument("--json", action="store_true", help="Output JSON")
     prouter.set_defaults(fn=cmd_router)
 
-    prpc = sub.add_parser("rpc", help="Start a local ggml-rpc-server worker for Wave 2 layer splitting")
+    prpc = sub.add_parser("rpc", help="Start a local ggml-rpc-server worker for distributed layer splitting")
     prpc.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     prpc.add_argument("--port", type=int, default=50052, help="RPC port (default: 50052)")
     prpc.add_argument("--tailnet", action="store_true", help="Bind to active Tailnet IPv4")

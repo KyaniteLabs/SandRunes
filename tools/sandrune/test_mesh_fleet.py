@@ -297,6 +297,75 @@ class TestMeshNodeAndDiscovery(unittest.TestCase):
         plist = mesh_node.render_launchd_plist(role_mode="auto", port=7331, tailnet=True, node_name="Mac & Mini")
         self.assertIn("Mac &amp; Mini", plist)
 
+    def test_security_guards_router_and_beacon(self) -> None:
+        # _systemd_escape must escape backslashes before quotes.
+        self.assertEqual(mesh_node._systemd_escape(r'a\b"c%d$e'), r'a\\b\"c%%d$$e')
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "models").mkdir()
+            b_cfg = {"node_name": "sec-b", "role_mode": "auto", "port": 0, "allow_control": True, "control_token": "sr_sec_tok", "serve_ports": [59995], "rpc_port": 59994}
+            b_srv = mesh_node.SandruneNodeServer(("127.0.0.1", 0), mesh_node.NodeState(config=b_cfg, models_dir=root / "models", config_path=root / "node.json"), tailnet_only=True)
+            router = mesh_router.MeshRouter()
+            r_srv = mesh_router.SandruneRouterHTTPServer(("127.0.0.1", 0), router, auth_token=None)
+            bt = threading.Thread(target=b_srv.serve_forever, daemon=True)
+            rt = threading.Thread(target=r_srv.serve_forever, daemon=True)
+            bt.start()
+            rt.start()
+            try:
+                # Beacon rejects foreign Host header (403).
+                bc = http.client.HTTPConnection("127.0.0.1", b_srv.server_port, timeout=5)
+                bc.request("GET", "/v1/node/manifest", headers={"Host": f"evil.example:{b_srv.server_port}"})
+                r = bc.getresponse()
+                self.assertEqual(r.status, 403)
+                r.read()
+
+                # Beacon returns 400 (not 500) on port: null and rejects LAN host when tailnet_only=True.
+                bh = {"Authorization": "Bearer sr_sec_tok", "Content-Type": "application/json"}
+                bc.request("POST", "/v1/node/model/start", body=json.dumps({"model": "x.gguf", "port": None}), headers=bh)
+                r = bc.getresponse()
+                self.assertEqual(r.status, 400)
+                r.read()
+
+                bc.request("POST", "/v1/node/rpc/start", body=json.dumps({"host": "192.168.1.10"}), headers=bh)
+                r = bc.getresponse()
+                self.assertEqual(r.status, 400)
+                r.read()
+                bc.close()
+
+                # Router enforces Host, Origin, Sec-Fetch-Site, and JSON Content-Type.
+                rc = http.client.HTTPConnection("127.0.0.1", r_srv.server_port, timeout=5)
+                rc.request("GET", "/v1/mesh/calls", headers={"Host": f"rebind.example:{r_srv.server_port}"})
+                r = rc.getresponse()
+                self.assertEqual(r.status, 403)
+                r.read()
+
+                rc.request("POST", "/v1/mesh/control", body="{}", headers={"Origin": "http://evil.example", "Content-Type": "application/json"})
+                r = rc.getresponse()
+                self.assertEqual(r.status, 403)
+                r.read()
+
+                rc.request("POST", "/v1/mesh/control", body="{}", headers={"Content-Type": "text/plain"})
+                r = rc.getresponse()
+                self.assertEqual(r.status, 415)
+                r.read()
+                rc.close()
+
+                # Router rejects untrusted mDNS-only peers by default.
+                with self.assertRaises(RuntimeError):
+                    router.stream_chat_routed(
+                        nodes=[{"id": "peer-m11111111111", "name": "Bad\r\nEvil", "host": "127.0.0.1", "port": 1, "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": False, "transport": "lan", "source": "mdns"}],
+                        body={"messages": [{"role": "user", "content": "hi"}]},
+                    )
+            finally:
+                router.close()
+                r_srv.shutdown()
+                r_srv.server_close()
+                b_srv.shutdown()
+                b_srv.server_close()
+                rt.join(timeout=3)
+                bt.join(timeout=3)
+
     def test_pinned_connection_pool_reuse(self) -> None:
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockSSEChatHandler)
         t = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -364,6 +433,8 @@ class TestMeshSplitWave2(unittest.TestCase):
         # RDMA interface 192.168.10.2:50052 preferred over Tailnet 100.64.0.2.
         self.assertEqual(rec["rpc_arg"], "192.168.10.2:50052")
         self.assertIn("--tensor-split", rec["serve_cmd"])
+        self.assertNotIn("--split-mode", rec["serve_cmd"])
+        self.assertNotIn("--mesh-split", rec["serve_cmd"])
         # Fill-fastest assigns more layers to faster Studio than MiniFast.
         alloc_by_name = {a["name"]: a for a in rec["allocations"]}
         self.assertGreater(alloc_by_name["Studio"]["layer_count"], alloc_by_name["MiniFast"]["layer_count"])
@@ -373,6 +444,16 @@ class TestMeshSplitWave2(unittest.TestCase):
         # Overriding allow_derp admits SlowDerp.
         res_derp = mesh_split.plan_mesh_split(nodes, spec, strategy="auto", allow_derp=True)
         self.assertEqual(res_derp["derp_blocked_count"], 0)
+
+        # balanced-pipeline iteratively prunes multiple slow remote stragglers.
+        strag_nodes = [
+            {"id": "c1", "name": "FastCoord", "host": "127.0.0.1", "is_local": True, "role": "serving", "status": "online", "safe_budget_gib": 36.0, "peak_bw_gbs": 400.0, "link_mode": "self"},
+            {"id": "s1", "name": "Slow1", "host": "100.64.0.2", "is_local": False, "role": "rpc-worker", "status": "online", "safe_budget_gib": 16.0, "peak_bw_gbs": 20.0, "transport": "tailnet", "link_mode": "direct", "latency_ms": 20.0},
+            {"id": "s2", "name": "Slow2", "host": "100.64.0.3", "is_local": False, "role": "rpc-worker", "status": "online", "safe_budget_gib": 16.0, "peak_bw_gbs": 15.0, "transport": "tailnet", "link_mode": "direct", "latency_ms": 25.0},
+        ]
+        res_bp = mesh_split.plan_mesh_split(strag_nodes, mesh_split.estimate_model_requirements("m-18G", weights_gib=18.0, n_layers=48), strategy="balanced-pipeline")
+        pruned = [e["name"] for e in res_bp["excluded_nodes"] if e["reason"] == "pruned_straggler"]
+        self.assertGreaterEqual(len(pruned), 2)
 
 
 class TestMeshRouterAndUIServer(unittest.TestCase):
@@ -396,11 +477,12 @@ class TestMeshRouterAndUIServer(unittest.TestCase):
         try:
             nodes = [
                 {"id": "peer-aaaaaaaaaaaa", "name": "NodeA", "host": "127.0.0.1", "port": srv_a.server_port, "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": True, "link_mode": "self", "models": ["qwen-test"], "active_model": "qwen-test", "slots_total": 2, "slots_busy": 0},
-                {"id": "peer-bbbbbbbbbbbb", "name": "NodeB", "host": "127.0.0.1", "port": srv_b.server_port, "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": False, "transport": "lan", "link_mode": "direct", "models": ["qwen-test"], "active_model": "qwen-test", "slots_total": 2, "slots_busy": 0},
+                {"id": "peer-bbbbbbbbbbbb", "name": "NodeB", "host": "127.0.0.1", "port": srv_b.server_port, "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": False, "transport": "lan", "source": "saved", "link_mode": "direct", "models": ["qwen-test"], "active_model": "qwen-test", "slots_total": 2, "slots_busy": 0},
+                {"id": "peer-dddddddddddd", "name": "RogueMdns", "host": "127.0.0.1", "port": srv_b.server_port, "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": False, "transport": "lan", "source": "mdns", "link_mode": "direct", "models": ["qwen-test"], "active_model": "qwen-test", "slots_total": 2, "slots_busy": 0},
                 {"id": "peer-cccccccccccc", "name": "Phone", "host": "100.64.0.9", "port": 7331, "scheme": "http", "role": "client-only", "status": "online", "online": False},
             ]
             # Client-only node never selected.
-            self.assertIsNone(router.score_candidate(nodes[2]))
+            self.assertIsNone(router.score_candidate(nodes[3]))
             # Route fails over from A (503) to B (200), opens circuit on A, and caches prefix affinity for B.
             res = router.stream_chat_routed(
                 nodes=nodes,
@@ -520,6 +602,22 @@ class TestMeshRouterAndUIServer(unittest.TestCase):
                 first_ev = sse_resp.readline().decode("utf-8")
                 self.assertEqual(first_ev.strip(), "event: snapshot")
                 sse_conn.close()
+
+                # Wildcard *.ts.net Host header is rejected under --tailnet
+                conn.request("GET", "/api/mesh/topology", headers={"Cookie": cookie, "Host": f"evil.ts.net:{port}"})
+                r = conn.getresponse()
+                self.assertEqual(r.status, 403)
+                r.read()
+
+                # Logout revokes session cookie server-side
+                conn.request("POST", "/api/auth/logout", headers={"Cookie": cookie})
+                r = conn.getresponse()
+                self.assertEqual(r.status, 200)
+                r.read()
+                conn.request("GET", "/api/mesh/topology", headers={"Cookie": cookie})
+                r = conn.getresponse()
+                self.assertEqual(r.status, 401)
+                r.read()
                 conn.close()
             finally:
                 t0 = time.monotonic()
@@ -864,7 +962,7 @@ class TestMeshCodeModeAgent(unittest.TestCase):
             "counts": {"serving": 2, "client_only": 1, "total": 3},
             "nodes": [
                 {"id": "peer-aaaaaaaaaaaa", "name": "FailNode", "host": "127.0.0.1", "port": s_fail.server_port, "base_url": f"http://127.0.0.1:{s_fail.server_port}", "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": True, "link_mode": "self", "active_model": "qwen"},
-                {"id": "peer-bbbbbbbbbbbb", "name": "OkNode", "host": "127.0.0.1", "port": s_ok.server_port, "base_url": f"http://127.0.0.1:{s_ok.server_port}", "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": False, "transport": "lan", "link_mode": "direct", "active_model": "qwen", "safe_budget_gib": 24.0, "peak_bw_gbs": 200.0},
+                {"id": "peer-bbbbbbbbbbbb", "name": "OkNode", "host": "127.0.0.1", "port": s_ok.server_port, "base_url": f"http://127.0.0.1:{s_ok.server_port}", "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": False, "transport": "lan", "source": "saved", "link_mode": "direct", "active_model": "qwen", "safe_budget_gib": 24.0, "peak_bw_gbs": 200.0},
                 {"id": "peer-cccccccccccc", "name": "ClientOnly", "host": "100.64.0.9", "port": 7331, "scheme": "http", "role": "client-only", "status": "online", "online": False},
             ],
         }
@@ -885,6 +983,17 @@ class TestMeshCodeModeAgent(unittest.TestCase):
                 self.assertTrue(turn["used_code"])
                 self.assertGreaterEqual(turn["total_calls"], 2)
                 self.assertIn("single-node", turn["answer"])
+
+            # Untrusted mDNS-only peers are excluded from Code Mode auto-routing.
+            untrusted_topo = {
+                "counts": {"serving": 1, "total": 1},
+                "nodes": [
+                    {"id": "peer-mdns11111111", "name": "Rogue", "host": "127.0.0.1", "port": s_ok.server_port, "base_url": f"http://127.0.0.1:{s_ok.server_port}", "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": False, "transport": "lan", "source": "mdns", "link_mode": "direct", "active_model": "qwen"},
+                ],
+            }
+            with mock.patch.object(cm_mesh, "discover_mesh_topology", return_value=untrusted_topo):
+                rep_block = code_mode.execute_code("sr.chat('secret', peer_id='auto')", allow_chat=True, timeout_s=10)
+                self.assertFalse(rep_block["ok"])
         finally:
             s_fail.shutdown()
             s_fail.server_close()

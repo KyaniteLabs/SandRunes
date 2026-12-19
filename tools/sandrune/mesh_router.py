@@ -570,6 +570,7 @@ class MeshRouter:
         on_event: Callable[[dict[str, Any]], None] | None = None,
         saved_path: Path | None = None,
         timeout_s: float = 90.0,
+        trusted_only: bool = True,
     ) -> dict[str, Any]:
         """
         Execute an OpenAI-compatible chat completion across ranked mesh candidates
@@ -585,7 +586,7 @@ class MeshRouter:
                 break
         prefix_hash = compute_prefix_hash(messages)
         candidates = self.select_candidates(
-            nodes,
+            [n for n in nodes if mesh.is_trusted_mesh_node(n)] if trusted_only else nodes,
             messages=messages,
             requested_model=req_model,
             route=route,
@@ -780,6 +781,7 @@ class SandruneRouterHTTPServer(http.server.ThreadingHTTPServer):
         self.router = router
         self.auth_token = auth_token
         self.tailnet_only = bool(tailnet_only)
+        self.tailnet_dns_name: str | None = mesh.detect_self_tailnet_dns() if self.tailnet_only else None
         self._shutdown_event = threading.Event()
         super().__init__(server_address, _RouterRequestHandler)
 
@@ -804,7 +806,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         if extra:
             for k, v in extra.items():
-                self.send_header(k, v)
+                self.send_header(_sanitize_text(k, 64), _sanitize_text(v, 160))
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
@@ -825,6 +827,51 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             return False
         return hmac.compare_digest(auth[7:].strip(), srv.auth_token)
 
+    def _check_request_origin(self, *, is_post: bool) -> tuple[int, str] | None:
+        srv: SandruneRouterHTTPServer = self.server  # type: ignore[assignment]
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if not host_hdr:
+            return 403, "forbidden_host"
+        h = host_hdr
+        port_num: int | None = None
+        if h.startswith("["):
+            end = h.find("]")
+            if end < 0:
+                return 403, "forbidden_host"
+            rest = h[end + 1 :]
+            if rest:
+                if not (rest.startswith(":") and rest[1:].isascii() and rest[1:].isdigit()):
+                    return 403, "forbidden_host"
+                port_num = int(rest[1:])
+            h = h[1:end]
+        elif h.count(":") == 1:
+            h, _, port_s = h.partition(":")
+            if not (port_s.isascii() and port_s.isdigit()):
+                return 403, "forbidden_host"
+            port_num = int(port_s)
+        expected_port = getattr(srv, "server_port", None)
+        if expected_port is not None and (80 if port_num is None else port_num) != int(expected_port):
+            return 403, "forbidden_host"
+        bound_host = str(srv.server_address[0]).strip().lower().strip("[]")
+        allowed_hosts = {bound_host, "127.0.0.1", "::1", "localhost"} if bound_host in ("127.0.0.1", "::1", "localhost") else {bound_host}
+        if srv.tailnet_only and srv.tailnet_dns_name:
+            allowed_hosts.add(srv.tailnet_dns_name)
+        if h not in allowed_hosts:
+            return 403, "forbidden_host"
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin:
+            norm_host = host_hdr[:-3] if host_hdr.endswith(":80") else host_hdr
+            if origin not in {f"http://{host_hdr}", f"http://{norm_host}"}:
+                return 403, "forbidden_origin"
+        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch and sec_fetch not in ("same-origin", "none"):
+            return 403, "forbidden_cross_site"
+        if is_post:
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return 415, "unsupported_media_type"
+        return None
+
     def do_GET(self) -> None:
         srv: SandruneRouterHTTPServer = self.server  # type: ignore[assignment]
         path = self.path.split("?", 1)[0]
@@ -833,6 +880,10 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         if not self._authorized():
             self._send_json(401, {"error": "unauthorized"})
+            return
+        origin_err = self._check_request_origin(is_post=False)
+        if origin_err is not None:
+            self._send_json(origin_err[0], {"error": origin_err[1]})
             return
         if path == "/v1/mesh/topology":
             topo = mesh.discover_mesh_topology()
@@ -887,6 +938,10 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._authorized():
             self._send_json(401, {"error": "unauthorized"})
+            return
+        origin_err = self._check_request_origin(is_post=True)
+        if origin_err is not None:
+            self._send_json(origin_err[0], {"error": origin_err[1]})
             return
         srv: SandruneRouterHTTPServer = self.server  # type: ignore[assignment]
         path = self.path.split("?", 1)[0]
@@ -960,12 +1015,12 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(503, {"error": _sanitize_text(exc, 160)})
                 return
             extra = {
-                "X-Sandrune-Node": str(res["node"]),
-                "X-Sandrune-Call-Id": str(res["call_id"]),
-                "X-Sandrune-Link": str(res["link_mode"]),
+                "X-Sandrune-Node": _sanitize_text(res["node"], 64),
+                "X-Sandrune-Call-Id": _sanitize_text(res["call_id"], 48),
+                "X-Sandrune-Link": _sanitize_text(res["link_mode"], 24),
             }
             if res.get("failover"):
-                extra["X-Sandrune-Failover"] = str(res["failover"])
+                extra["X-Sandrune-Failover"] = _sanitize_text(res["failover"], 96)
             self._send_json(200, {
                 "id": res["call_id"],
                 "object": "chat.completion",

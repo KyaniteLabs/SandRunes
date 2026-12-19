@@ -321,7 +321,7 @@ def _complete_auto_routed(messages, model, max_tokens, temperature, timeout_val,
     router = router_mod.MeshRouter()
     try:
         candidates = router.select_candidates(
-            topo.get("nodes") or [],
+            [n for n in (topo.get("nodes") or []) if mesh_mod.is_trusted_mesh_node(n)],
             messages=messages,
             requested_model=model or "",
             route="auto",
@@ -593,8 +593,8 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
                     if entry.get("name") == clean_model or entry.get("display_name") == clean_model:
                         w_gib = float(entry.get("size_gib") or 0.0) or None
                         break
-            except Exception:
-                pass
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(f"sandrune code-mode: local model lookup skipped ({type(exc).__name__})", file=sys.stderr)
         if not clean_model and w_gib is None:
             clean_model = "example-20GiB-model"
             w_gib = 20.0

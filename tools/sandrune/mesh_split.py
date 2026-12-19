@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-SandRunes Wave 2 Distributed Layer-Splitting Planner (`ggml-rpc`).
+SandRunes Distributed Layer-Splitting Planner (`ggml-rpc`).
 
 Combines:
   - `exo`-style placement preview (exact per-node layer allocation, memory delta
@@ -341,8 +341,8 @@ def _evaluate_plan(
 
     if is_split:
         serve_cmd = (
-            f"sandrune serve {model['name']} --mesh-split --split-strategy {strategy} "
-            f"--rpc-nodes {rpc_arg} --tensor-split {tensor_split_arg} --split-mode layer"
+            f"sandrune serve {model['name']} --alias split "
+            f"--rpc-nodes {rpc_arg} --tensor-split {tensor_split_arg}"
         )
     else:
         serve_cmd = f"sandrune serve {model['name']}"
@@ -442,7 +442,7 @@ def plan_mesh_split(
     disabled_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """
-    Compute ranked Wave 2 ggml-rpc placement previews across discovered mesh nodes.
+    Compute ranked ggml-rpc placement previews across discovered mesh nodes.
     """
     strat = str(strategy or "auto").strip().lower()
     if strat not in SPLIT_STRATEGIES:
@@ -527,27 +527,31 @@ def plan_mesh_split(
             if alloc is None:
                 continue
             cand = _evaluate_plan(strategy=s_name, model=model_spec, items=pool, alloc_layers=alloc)
-            # Halda straggler pruning: drop slowest remote node if remaining nodes still fit and beat est_tg_tps.
-            while len(pool) >= 2 and s_name == "balanced-pipeline":
-                non_zero_idx = [i for i, c in enumerate(alloc) if c > 0]
+            # Straggler pruning: iteratively drop slowest remote node while remaining nodes fit and beat est_tg_tps.
+            cur_pool = list(pool)
+            cur_alloc = list(alloc)
+            while len(cur_pool) >= 2 and s_name == "balanced-pipeline":
+                non_zero_idx = [i for i, c in enumerate(cur_alloc) if c > 0]
                 if len(non_zero_idx) <= 1:
                     break
                 slowest_i = min(
-                    (i for i in non_zero_idx if not pool[i]["is_coordinator"]),
-                    key=lambda i: pool[i]["bw"] / (1.0 + pool[i]["link"]["rtt_ms"]),
+                    (i for i in non_zero_idx if not cur_pool[i]["is_coordinator"]),
+                    key=lambda i: cur_pool[i]["bw"] / (1.0 + cur_pool[i]["link"]["rtt_ms"]),
                     default=-1,
                 )
                 if slowest_i < 0:
                     break
-                reduced = [pool[i] for i in non_zero_idx if i != slowest_i]
+                reduced = [cur_pool[i] for i in non_zero_idx if i != slowest_i]
                 reduced_alloc = _allocate_weighted(reduced, n_layers, gib_per_layer, "bw")
                 if reduced_alloc is None:
                     break
                 reduced_plan = _evaluate_plan(strategy=s_name, model=model_spec, items=reduced, alloc_layers=reduced_alloc)
                 if reduced_plan["est_tg_tps"] > cand["est_tg_tps"]:
-                    excluded.append({"name": str(pool[slowest_i]["node"].get("name", "")), "reason": "pruned_straggler"})
+                    excluded.append({"name": str(cur_pool[slowest_i]["node"].get("name", "")), "reason": "pruned_straggler"})
                     cand = reduced_plan
-                    break
+                    cur_pool = reduced
+                    cur_alloc = reduced_alloc
+                    continue
                 break
             # Record any zero-layer nodes in min-latency/weighted plans honestly.
             for item, count in zip(pool, alloc):

@@ -178,7 +178,7 @@ def save_node_config(cfg: dict[str, Any], path: Path | None = None) -> None:
         "role_mode": cfg.get("role_mode", "auto") if cfg.get("role_mode") in NODE_VALID_ROLE_MODES else "auto",
         "port": int(cfg.get("port", NODE_DEFAULT_PORT)),
         "allow_control": bool(cfg.get("allow_control", False)),
-        "serve_ports": [int(p) for p in (cfg.get("serve_ports") or [8080]) if isinstance(p, int) and 1 <= p <= 65535],
+        "serve_ports": [int(p) for p in (cfg.get("serve_ports") or [8080]) if isinstance(p, int) and not isinstance(p, bool) and 1 <= p <= 65535],
         "rpc_port": int(cfg.get("rpc_port", RPC_DEFAULT_PORT)),
         "thermal_reject_c": float(cfg.get("thermal_reject_c", 85.0)),
         "thermal_abort_c": float(cfg.get("thermal_abort_c", 95.0)),
@@ -894,11 +894,16 @@ class NodeState:
             self._hw_cache_at = time.monotonic()
         return hw, models, has_rdma, ifaces, free_gib, tot_gib
 
+    def get_config_copy(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self.config)
+
     def build_manifest(self) -> dict[str, Any]:
+        cfg = self.get_config_copy()
         hw, models, has_rdma, ifaces, free_gib, tot_gib = self._collect_hw_and_models()
         managed = set(self.model_manager.managed_ports())
         ports: list[int] = []
-        for p in [*sorted(managed), *(self.config.get("serve_ports") or [8080])]:
+        for p in [*sorted(managed), *(cfg.get("serve_ports") or [8080])]:
             if p not in ports:
                 ports.append(int(p))
         servers: list[dict[str, Any]] = []
@@ -907,19 +912,19 @@ class NodeState:
             if info is not None:
                 servers.append(info)
         rpc_st = self.rpc_manager.status()
-        role_mode = str(self.config.get("role_mode", "auto"))
+        role_mode = str(cfg.get("role_mode", "auto"))
         role = compute_node_role(role_mode, servers, bool(rpc_st["active"]))
         return {
             "service": "sandrune-node",
             "protocol": NODE_PROTOCOL_VERSION,
-            "node_name": self.config.get("node_name", "sandrune-node"),
+            "node_name": cfg.get("node_name", "sandrune-node"),
             "role": role,
             "role_mode": role_mode,
             "sandrune_installed": True,
             "sandrune_version": self.version,
             "engine": "SandRunes",
-            "control_enabled": bool(self.config.get("allow_control", False) and self.config.get("control_token")),
-            "auth_required": bool(self.config.get("control_token")),
+            "control_enabled": bool(cfg.get("allow_control", False) and cfg.get("control_token")),
+            "auth_required": bool(cfg.get("control_token")),
             "hardware": hw,
             "servers": servers,
             "available_models": models,
@@ -965,6 +970,7 @@ class SandruneNodeServer(http.server.ThreadingHTTPServer):
         self.address_family = socket.AF_INET6 if ":" in str(server_address[0]) else socket.AF_INET
         self.node_state = node_state
         self.tailnet_only = bool(tailnet_only)
+        self.tailnet_dns_name: str | None = mesh.detect_self_tailnet_dns() if self.tailnet_only else None
         super().__init__(server_address, _NodeRequestHandler)
 
 
@@ -997,9 +1003,63 @@ class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
             return transport in ("loopback", "tailnet")
         return transport in ("loopback", "tailnet", "lan")
 
+    def _host_header_allowed(self) -> bool:
+        srv: SandruneNodeServer = self.server  # type: ignore[assignment]
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if not host_hdr:
+            return False
+        h = host_hdr
+        port_num: int | None = None
+        if h.startswith("["):
+            end = h.find("]")
+            if end < 0:
+                return False
+            rest = h[end + 1 :]
+            if rest:
+                if not (rest.startswith(":") and rest[1:].isascii() and rest[1:].isdigit()):
+                    return False
+                port_num = int(rest[1:])
+            h = h[1:end]
+        elif h.count(":") == 1:
+            h, _, port_s = h.partition(":")
+            if not (port_s.isascii() and port_s.isdigit()):
+                return False
+            port_num = int(port_s)
+        expected_port = getattr(srv, "server_port", None)
+        if expected_port is not None and (80 if port_num is None else port_num) != int(expected_port):
+            return False
+        bound_host = str(srv.server_address[0]).strip().lower().strip("[]")
+        allowed_hosts = {bound_host, "127.0.0.1", "::1", "localhost"} if bound_host in ("127.0.0.1", "::1", "localhost") else {bound_host}
+        if srv.tailnet_only and srv.tailnet_dns_name:
+            allowed_hosts.add(srv.tailnet_dns_name)
+        return h in allowed_hosts
+
+    @staticmethod
+    def _parse_opt_port(raw: Any, default: int | None) -> int | None:
+        if raw is None:
+            return default
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValueError("port must be an integer in 1..65535")
+        if not (1 <= raw <= 65535):
+            raise ValueError("port must be an integer in 1..65535")
+        return raw
+
+    def _validate_tailnet_host(self, raw_host: Any) -> str | None:
+        srv: SandruneNodeServer = self.server  # type: ignore[assignment]
+        if raw_host is None or (isinstance(raw_host, str) and not raw_host.strip()):
+            return str(srv.server_address[0]) if srv.tailnet_only else None
+        if not isinstance(raw_host, str):
+            raise ValueError("host must be a string")
+        clean = _reject_ctrl(raw_host.strip(), "host")
+        if srv.tailnet_only:
+            _canon, transport = mesh.classify_mesh_host(clean)
+            if transport not in ("loopback", "tailnet"):
+                raise ValueError("tailnet-only beacon restricts host to loopback or Tailnet addresses")
+        return clean
+
     def _require_control_auth(self) -> tuple[int, dict[str, Any]] | None:
         srv: SandruneNodeServer = self.server  # type: ignore[assignment]
-        cfg = srv.node_state.config
+        cfg = srv.node_state.get_config_copy()
         if not cfg.get("allow_control") or not cfg.get("control_token"):
             return 403, {"error": "control_disabled", "detail": "Node control is disabled on this beacon"}
         auth_hdr = (self.headers.get("Authorization") or "").strip()
@@ -1030,6 +1090,9 @@ class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
         if not self._client_allowed():
             self._send_json(403, {"error": "forbidden_peer"})
             return
+        if not self._host_header_allowed():
+            self._send_json(403, {"error": "forbidden_host"})
+            return
         srv: SandruneNodeServer = self.server  # type: ignore[assignment]
         path = self.path.split("?", 1)[0]
         if path == "/v1/node/health":
@@ -1052,6 +1115,9 @@ class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
         if not self._client_allowed():
             self._send_json(403, {"error": "forbidden_peer"})
             return
+        if not self._host_header_allowed():
+            self._send_json(403, {"error": "forbidden_host"})
+            return
         auth_err = self._require_control_auth()
         if auth_err is not None:
             self._send_json(auth_err[0], auth_err[1])
@@ -1073,7 +1139,7 @@ class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         # Client-only nodes refuse every model and RPC server mutation.
-        if srv.node_state.config.get("role_mode") == "client-only" and path in (
+        if srv.node_state.get_config_copy().get("role_mode") == "client-only" and path in (
             "/v1/node/model/start",
             "/v1/node/model/swap",
             "/v1/node/rpc/start",
@@ -1086,37 +1152,48 @@ class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             if path == "/v1/node/model/start":
+                raw_p = body["port"] if "port" in body else 8080
+                if raw_p is None:
+                    raise ValueError("port must be an integer in 1..65535")
+                port_val = self._parse_opt_port(raw_p, 8080)
+                if port_val is None:
+                    raise ValueError("port must be an integer in 1..65535")
                 res = srv.node_state.model_manager.start_model(
                     model=str(body.get("model", "")),
-                    port=int(body.get("port", 8080)),
+                    port=port_val,
                     alias=body.get("alias"),
                     ctx=body.get("ctx"),
                     kv_type=str(body.get("kv_type", "auto")),
-                    host=body.get("host"),
+                    host=self._validate_tailnet_host(body.get("host")),
                     serve_token=body.get("serve_token"),
                 )
                 self._send_json(200, res)
             elif path == "/v1/node/model/stop":
-                raw_port = body.get("port")
                 res = srv.node_state.model_manager.stop_model(
-                    port=int(raw_port) if raw_port is not None else None
+                    port=self._parse_opt_port(body.get("port"), None)
                 )
                 self._send_json(200 if res.get("ok") else 404, res)
             elif path == "/v1/node/model/swap":
+                raw_p = body["port"] if "port" in body else 8080
+                if raw_p is None:
+                    raise ValueError("port must be an integer in 1..65535")
+                port_val = self._parse_opt_port(raw_p, 8080)
+                if port_val is None:
+                    raise ValueError("port must be an integer in 1..65535")
                 res = srv.node_state.model_manager.swap_model(
                     model=str(body.get("model", "")),
-                    port=int(body.get("port", 8080)),
+                    port=port_val,
                     alias=body.get("alias"),
                     ctx=body.get("ctx"),
                     kv_type=str(body.get("kv_type", "auto")),
-                    host=body.get("host"),
+                    host=self._validate_tailnet_host(body.get("host")),
                     serve_token=body.get("serve_token"),
                 )
                 self._send_json(200, res)
             elif path == "/v1/node/rpc/start":
                 res = srv.node_state.rpc_manager.start(
-                    host=body.get("host"),
-                    port=int(body["port"]) if body.get("port") is not None else None,
+                    host=self._validate_tailnet_host(body.get("host")),
+                    port=self._parse_opt_port(body.get("port"), None),
                     use_cache=bool(body.get("use_cache", True)),
                     device=body.get("device"),
                     threads=body.get("threads"),
@@ -1138,7 +1215,7 @@ class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
 
 
 def _systemd_escape(arg: str) -> str:
-    return arg.replace("%", "%%").replace("$", "$$").replace('"', '\\"')
+    return arg.replace("\\", "\\\\").replace("%", "%%").replace("$", "$$").replace('"', '\\"')
 
 
 def render_systemd_unit(
