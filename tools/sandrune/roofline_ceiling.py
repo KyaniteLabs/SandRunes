@@ -242,8 +242,13 @@ def estimate_gguf_kv_gib(
     kv_type: str,
     *,
     ubatch: int = 512,
+    n_seq: int = 1,
 ) -> float:
-    """Compute exact KV cache footprint in GiB from GGUF metadata (including interleaved SWA)."""
+    """Compute exact KV cache footprint in GiB from GGUF metadata (including interleaved SWA).
+
+    ``ctx`` is the total context (``-c``); with ``n_seq`` server slots the SWA ring grows to
+    ``window * n_seq + ubatch`` cells while global-attention layers still share ``ctx`` cells.
+    """
     ctx_i = max(0, int(ctx))
     if ctx_i <= 0:
         return 0.0
@@ -272,7 +277,7 @@ def estimate_gguf_kv_gib(
 
     bpe = KV_BYTES_PER_ELEM.get(kv_type, 34.0 / 32.0)
     if swa_window > 0 and n_swa > 0:
-        raw_swa = min(ctx_i, swa_window + max(0, int(ubatch)))
+        raw_swa = min(ctx_i, swa_window * max(1, int(n_seq)) + max(0, int(ubatch)))
         padded_swa = ((raw_swa + 255) // 256) * 256 if raw_swa > 0 else 0
         eff_layer_tokens = float(n_global) * float(ctx_i) + float(n_swa) * float(padded_swa)
     else:
@@ -287,6 +292,9 @@ def recommend_serve_kv_type(
     ctx: int,
     safe_budget_gib: float,
     requested_kv: str = "auto",
+    *,
+    ubatch: int = 512,
+    n_seq: int = 1,
 ) -> tuple[str, float, str]:
     """
     Resolve `--kv-type auto` for `sandrune serve`:
@@ -295,14 +303,85 @@ def recommend_serve_kv_type(
     overhead on low-KV-layer models like Muse-Glimmer-1.5 and Qwen4). Falls back to `q8_0`.
     """
     if requested_kv != "auto":
-        kv_g = estimate_gguf_kv_gib(meta, ctx, requested_kv)
+        kv_g = estimate_gguf_kv_gib(meta, ctx, requested_kv, ubatch=ubatch, n_seq=n_seq)
         return requested_kv, kv_g, "explicit"
-    f16_kv = estimate_gguf_kv_gib(meta, ctx, "f16")
-    q8_kv = estimate_gguf_kv_gib(meta, ctx, "q8_0")
+    f16_kv = estimate_gguf_kv_gib(meta, ctx, "f16", ubatch=ubatch, n_seq=n_seq)
+    q8_kv = estimate_gguf_kv_gib(meta, ctx, "q8_0", ubatch=ubatch, n_seq=n_seq)
     overhead = max(0.35, min(1.5, model_gib * 0.05))
     if f16_kv <= 0.60 and (model_gib + f16_kv + overhead) <= safe_budget_gib:
         return "f16", f16_kv, "auto_tiny_kv_f16"
     return "q8_0", q8_kv, "auto_q8_0"
+
+
+# --- `sandrune serve` multi-turn / agent levers (SV-01) -------------------------------------
+SERVE_MAX_PARALLEL = 16
+SERVE_MIN_SLOT_CTX = 256
+SERVE_CACHE_RAM_AUTO_CAP_MIB = 2048
+SERVE_CACHE_RAM_AUTO_MIN_MIB = 256
+SERVE_CACHE_RAM_HEADROOM_FRACTION = 0.5
+
+
+def serve_overhead_gib(model_gib: float) -> float:
+    """Runtime overhead reserved on top of weights + KV (matches recommend_serve_kv_type)."""
+    return max(0.35, min(1.5, float(model_gib) * 0.05))
+
+
+def serve_headroom_gib(
+    model_gib: float,
+    kv_gib: float,
+    safe_budget_gib: float,
+    *,
+    host_only_budget: bool = False,
+) -> float:
+    """GiB left inside the safe serve budget after weights, KV and runtime overhead.
+
+    ``host_only_budget`` is for discrete-GPU hosts where weights live in VRAM and only
+    the host-side prompt cache competes for system RAM.
+    """
+    overhead = serve_overhead_gib(model_gib)
+    if host_only_budget:
+        return float(safe_budget_gib) - overhead - 1.0
+    return float(safe_budget_gib) - (float(model_gib) + float(kv_gib) + overhead)
+
+
+def plan_serve_parallel(ctx: int, parallel: int) -> int:
+    """Validate ``-np``; ``ctx`` is the TOTAL context that the server splits across slots."""
+    if not (1 <= int(parallel) <= SERVE_MAX_PARALLEL):
+        raise ValueError(f"invalid --parallel {parallel} (must be 1..{SERVE_MAX_PARALLEL})")
+    if int(ctx) // int(parallel) < SERVE_MIN_SLOT_CTX:
+        raise ValueError(
+            f"--parallel {parallel} leaves {int(ctx) // int(parallel)} ctx tokens per slot "
+            f"(< {SERVE_MIN_SLOT_CTX}); raise --ctx (total, split across slots) or lower --parallel"
+        )
+    return int(parallel)
+
+
+def plan_serve_cache_ram(headroom_gib: float, requested: str | int | None = "auto") -> tuple[int, str]:
+    """Resolve ``--cache-ram`` to a bounded MiB value; never returns an unbounded (-1) cache.
+
+    ``auto`` spends at most half of the remaining safe headroom (cap 2 GiB) and turns the
+    prompt cache off when less than 256 MiB would be left for it.
+    """
+    headroom_mib = int(math.floor(max(0.0, float(headroom_gib)) * 1024.0))
+    if requested is None or requested == "auto":
+        mib = min(SERVE_CACHE_RAM_AUTO_CAP_MIB, int(headroom_mib * SERVE_CACHE_RAM_HEADROOM_FRACTION))
+        if mib < SERVE_CACHE_RAM_AUTO_MIN_MIB:
+            return 0, "auto_off_no_headroom"
+        return (mib // 64) * 64, "auto_bounded"
+    try:
+        mib = int(requested)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid --cache-ram {requested!r} (use 'auto' or MiB >= 0)") from exc
+    if mib < 0:
+        raise ValueError("invalid --cache-ram: unbounded (-1) prompt cache is refused on UMA; pass 'auto' or MiB >= 0")
+    if mib == 0:
+        return 0, "explicit_off"
+    if mib > headroom_mib:
+        raise ValueError(
+            f"--cache-ram {mib} MiB exceeds the safe headroom ({headroom_mib} MiB left after weights + KV + overhead); "
+            "lower it, shrink --ctx/--kv-type, or use 'auto'"
+        )
+    return mib, "explicit"
 
 
 def compute_gguf_ceiling(

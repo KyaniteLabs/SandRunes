@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -346,6 +350,259 @@ class TestInferenceOptimisationLevers(unittest.TestCase):
             self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
             self.assertIn("SANDRUNE_DRAFT_VOCAB_LIMIT=32768", proc_ok.stdout)
             self.assertIn('"-ctk" "f16" "-ctv" "f16"', proc_ok.stdout)
+
+
+MUSE_SERVE_META = [
+    ("general.architecture", 8, "muse_glimmer"),
+    ("muse_glimmer.block_count", 4, 52),
+    ("muse_glimmer.embedding_length", 4, 6656),
+    ("muse_glimmer.attention.head_count", 4, 52),
+    ("muse_glimmer.attention.head_count_kv", 4, 4),
+    ("muse_glimmer.attention.key_length", 4, 128),
+    ("muse_glimmer.attention.value_length", 4, 128),
+    ("muse_glimmer.attention.sliding_window", 4, 1024),
+    ("muse_glimmer.full_attention_interval", 4, 4),
+]
+
+
+class TestServePlanners(unittest.TestCase):
+    """Pure-function tests for the SV-01 serve lever planners (no host access)."""
+
+    def test_parallel_bounds_and_total_ctx_split(self) -> None:
+        self.assertEqual(rc.plan_serve_parallel(16384, 1), 1)
+        self.assertEqual(rc.plan_serve_parallel(16384, 16), 16)
+        for bad in (0, -1, 17):
+            with self.assertRaises(ValueError):
+                rc.plan_serve_parallel(16384, bad)
+        # --ctx is the total: 1024 / 8 = 128 tokens per slot is refused
+        with self.assertRaises(ValueError) as cm:
+            rc.plan_serve_parallel(1024, 8)
+        self.assertIn("per slot", str(cm.exception))
+        self.assertEqual(rc.plan_serve_parallel(2048, 8), 8)
+
+    def test_cache_ram_auto_is_bounded_and_turns_off_without_headroom(self) -> None:
+        # Large headroom: capped at 2048 MiB (never unbounded)
+        mib, why = rc.plan_serve_cache_ram(40.0, "auto")
+        self.assertEqual((mib, why), (2048, "auto_bounded"))
+        # Moderate headroom: half of it, 64 MiB aligned
+        mib, why = rc.plan_serve_cache_ram(1.5, "auto")
+        self.assertEqual(why, "auto_bounded")
+        self.assertEqual(mib, 768)
+        self.assertEqual(mib % 64, 0)
+        # Less than 2x the 256 MiB floor -> prompt cache stays off (the old hardcoded 0 only when it must be)
+        self.assertEqual(rc.plan_serve_cache_ram(0.4, "auto"), (0, "auto_off_no_headroom"))
+        self.assertEqual(rc.plan_serve_cache_ram(-3.0, "auto"), (0, "auto_off_no_headroom"))
+        self.assertEqual(rc.plan_serve_cache_ram(1.5, None)[1], "auto_bounded")
+
+    def test_cache_ram_explicit_values_fail_closed(self) -> None:
+        self.assertEqual(rc.plan_serve_cache_ram(0.0, 0), (0, "explicit_off"))
+        self.assertEqual(rc.plan_serve_cache_ram(2.0, "512"), (512, "explicit"))
+        with self.assertRaises(ValueError) as cm:
+            rc.plan_serve_cache_ram(1.0, -1)
+        self.assertIn("unbounded", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            rc.plan_serve_cache_ram(1.0, 2048)  # > 1024 MiB headroom
+        self.assertIn("exceeds the safe headroom", str(cm.exception))
+        with self.assertRaises(ValueError):
+            rc.plan_serve_cache_ram(1.0, "lots")
+
+    def test_headroom_accounts_for_weights_kv_and_overhead(self) -> None:
+        h = rc.serve_headroom_gib(10.0, 0.5, 12.0)
+        self.assertAlmostEqual(h, 12.0 - (10.0 + 0.5 + 0.5), places=6)  # overhead = 5% of weights
+        self.assertLess(rc.serve_headroom_gib(12.0, 0.5, 12.0), 0.0)
+        # discrete GPU: weights live in VRAM, only host overhead + 1 GiB are reserved
+        self.assertAlmostEqual(rc.serve_headroom_gib(30.0, 5.0, 16.0, host_only_budget=True), 16.0 - 1.5 - 1.0, places=6)
+
+    def test_kv_estimate_grows_with_slots_and_ubatch_only_in_swa_ring(self) -> None:
+        meta = {k: v for k, _t, v in MUSE_SERVE_META}
+        base = rc.estimate_gguf_kv_gib(meta, 16384, "f16")
+        self.assertEqual(rc.estimate_gguf_kv_gib(meta, 16384, "f16", n_seq=1), base)
+        multi = rc.estimate_gguf_kv_gib(meta, 16384, "f16", n_seq=4, ubatch=128)
+        self.assertGreater(multi, base * 0.9)
+        self.assertGreater(
+            rc.estimate_gguf_kv_gib(meta, 16384, "f16", n_seq=8, ubatch=128),
+            rc.estimate_gguf_kv_gib(meta, 16384, "f16", n_seq=2, ubatch=128),
+        )
+        # the SWA ring never exceeds the total context
+        self.assertEqual(
+            rc.estimate_gguf_kv_gib(meta, 2048, "f16", n_seq=16),
+            rc.estimate_gguf_kv_gib(meta, 2048, "f16", n_seq=32),
+        )
+        k, g, why = rc.recommend_serve_kv_type(meta, 11.0, 16384, 18.0, requested_kv="auto", n_seq=16, ubatch=1024)
+        self.assertEqual(k, "q8_0")  # many slots push the f16 estimate over the tiny-KV threshold
+
+
+class TestServeLeversCli(unittest.TestCase):
+    """`sandrune serve --dry-run` flag plumbing + fail-closed validation (SV-01)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._td = tempfile.TemporaryDirectory()
+        root = Path(cls._td.name)
+        cls.model = root / "Muse-Glimmer-1.5-30B-IQ3_S.gguf"
+        cls.moe_model = root / "moe.gguf"
+        cls.draft = root / "draft.gguf"
+        cls.policy = root / "kv.skvp"
+        tensors = [("blk.0.attn_q.weight", (4096, 4096), 12), ("output.weight", (4096, 65536), 14)]
+        _write_synthetic_gguf(cls.model, meta=MUSE_SERVE_META, tensors=tensors)
+        _write_synthetic_gguf(cls.moe_model, meta=MUSE_SERVE_META + [("muse_glimmer.expert_count", 4, 64)], tensors=tensors)
+        _write_synthetic_gguf(cls.draft, meta=[("general.architecture", 8, "dflash")], tensors=[("blk.0.attn_q.weight", (4096, 4096), 1)])
+        cls.policy.write_bytes(b"SKVP")
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "llama-server"
+        fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake.chmod(0o755)
+        cls.env = dict(os.environ, SANDRUNE_BIN_DIR=str(bin_dir))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._td.cleanup()
+
+    def _serve(self, *extra: str, model: Path | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(CLI_PATH), "serve", str(model or self.model), "--alias", "t", "--dry-run", *extra],
+            text=True, capture_output=True, env=self.env, check=False,
+        )
+
+    @staticmethod
+    def _argv(proc: subprocess.CompletedProcess) -> list[str]:
+        line = next(ln for ln in proc.stdout.splitlines() if ln.startswith("ExecStart="))
+        return [tok.strip('"') for tok in line[len("ExecStart="):].split(" ")]
+
+    def test_defaults_keep_every_uma_invariant_and_bound_the_cache(self) -> None:
+        proc = self._serve()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv = self._argv(proc)
+        for flag, val in (("-np", "1"), ("-ub", "128"), ("-fa", "on"), ("--load-mode", "dio")):
+            self.assertEqual(argv[argv.index(flag) + 1], val, flag)
+        for flag in ("--jinja", "--no-ui", "--no-context-shift"):
+            self.assertIn(flag, argv)
+        self.assertNotIn("--context-shift", argv)
+        cache = int(argv[argv.index("--cache-ram") + 1])
+        self.assertTrue(0 <= cache <= rc.SERVE_CACHE_RAM_AUTO_CAP_MIB, cache)  # bounded, never -1
+        self.assertIn(f"INFO: prompt cache --cache-ram {cache} MiB", proc.stderr)
+        self.assertIn("slots=1", proc.stderr)
+
+    def test_every_new_flag_is_passed_through(self) -> None:
+        proc = self._serve(
+            "--parallel", "4", "--ctx", "16384", "--batch-size", "1024", "--ubatch-size", "256",
+            "--cache-ram", "64", "--cache-reuse", "256", "--cache-idle-slots", "--ctx-checkpoints", "8",
+            "--ctx-overflow", "shift", "--kv-policy", str(self.policy),
+            "--draft-model", str(self.draft), "--spec-draft-n-max", "15", "--spec-draft-n-min", "2",
+            "--spec-draft-p-min", "0.5", "--spec-draft-ubatch", "64", "--spec-draft-threads", "4",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv = self._argv(proc)
+        pairs = {
+            "-np": "4", "-b": "1024", "-ub": "256", "--cache-ram": "64", "--cache-reuse": "256",
+            "--ctx-checkpoints": "8", "--spec-draft-n-max": "15", "--spec-draft-n-min": "2",
+            "--spec-draft-p-min": "0.5", "--spec-draft-n-ubatch": "64", "--spec-draft-threads": "4",
+        }
+        for flag, val in pairs.items():
+            self.assertEqual(argv[argv.index(flag) + 1], val, flag)
+        self.assertIn("--cache-idle-slots", argv)
+        self.assertIn("--context-shift", argv)
+        self.assertNotIn("--no-context-shift", argv)
+        self.assertIn(f"SANDRUNE_KV_POLICY={self.policy}", proc.stdout)
+        self.assertIn("ctx/slot=4096", proc.stderr)  # --ctx is the TOTAL, split across slots
+
+    def test_ctx_shift_alias_and_conflict(self) -> None:
+        proc = self._serve("--ctx-shift")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("--context-shift", self._argv(proc))
+        bad = self._serve("--ctx-shift", "--ctx-overflow", "error")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("conflicts", bad.stderr)
+
+    def test_no_cache_idle_slots_and_moe_cache_passthrough(self) -> None:
+        proc = self._serve("--cache-ram", "64", "--no-cache-idle-slots", "--moe-cache-mib", "512",
+                           "--moe-cache-cpu-share", "0.25", model=self.moe_model)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv = self._argv(proc)
+        self.assertIn("--no-cache-idle-slots", argv)
+        self.assertEqual(argv[argv.index("--moe-cache-mib") + 1], "512")
+        self.assertEqual(argv[argv.index("--moe-cache-cpu-share") + 1], "0.25")
+
+    def test_invalid_inputs_fail_closed(self) -> None:
+        cases = [
+            (("--cache-ram", "-1"), "unbounded"),
+            (("--cache-ram", "lots"), "invalid --cache-ram"),
+            (("--cache-ram", "999999999"), "exceeds the safe headroom"),
+            (("--parallel", "0"), "invalid --parallel"),
+            (("--parallel", "17"), "invalid --parallel"),
+            (("--parallel", "4", "--ctx", "512"), "per slot"),
+            (("--batch-size", "0"), "invalid --batch-size"),
+            (("--ubatch-size", "1024", "--batch-size", "512"), "must be <="),
+            (("--cache-reuse", "-5"), "invalid --cache-reuse"),
+            (("--ctx-checkpoints", "65"), "invalid --ctx-checkpoints"),
+            (("--cache-ram", "0", "--cache-idle-slots"), "requires a prompt cache"),
+            (("--spec-draft-n-max", "8"), "require --draft-model"),
+            (("--spec-draft-n-min", "9", "--spec-draft-n-max", "8", "--draft-model", str(self.draft)), "must be <="),
+            (("--spec-draft-p-min", "1.5", "--draft-model", str(self.draft)), "invalid --spec-draft-p-min"),
+            (("--moe-cache-mib", "64"), "requires a MoE GGUF"),
+            (("--moe-cache-cpu-share", "2.0", "--moe-cache-mib", "1"), "invalid --moe-cache-cpu-share"),
+            (("--kv-policy", "/nonexistent/policy.skvp"), "ERROR"),
+        ]
+        for extra, needle in cases:
+            with self.subTest(extra=extra):
+                proc = self._serve(*extra)
+                self.assertNotEqual(proc.returncode, 0, f"{extra} unexpectedly succeeded")
+                self.assertIn(needle, proc.stderr)
+
+    def _run_in_process(self, *, total_gib: float, **over) -> tuple[str, str]:
+        cli = _load_cli()
+        ns = argparse.Namespace(
+            model=str(self.model), alias="t", device="auto", host="127.0.0.1", port=8080, ctx=16384, kv_type="auto",
+            mmproj=None, draft_model=None, draft_vocab_limit=None, spec_type=None, moe_k=None, moe_k_schedule=None,
+            loop=None, loop_plan=None, loop_passes=None, loop_repulsion_beta=None, engram=None, sampling="off",
+            profile="ac", coopmat=False, force=False, dry_run=True, start=False, foreground=False, share=False,
+            share_scope="tailnet", share_token=None, share_name=None,
+            parallel=1, batch_size=None, ubatch_size=None, cache_ram="auto", cache_reuse=None, cache_idle_slots=None,
+            ctx_checkpoints=None, ctx_overflow=None, ctx_shift=False, kv_policy=None, moe_cache_mib=None,
+            moe_cache_cpu_share=None, spec_draft_n_max=None, spec_draft_n_min=None, spec_draft_p_min=None,
+            spec_draft_ubatch=None, spec_draft_threads=None,
+        )
+        for k, v in over.items():
+            setattr(ns, k, v)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"SANDRUNE_BIN_DIR": self.env["SANDRUNE_BIN_DIR"]}), \
+             mock.patch.object(cli, "get_mem_info_gib", return_value={"total": total_gib, "available": total_gib, "swap_total": 0.0, "swap_free": 0.0}), \
+             mock.patch.object(cli, "get_vulkan_summary", return_value={"device": "Apple M1 Pro", "driver": "test", "all_devices": [], "selected_id": None, "coopmat": False}), \
+             mock.patch.object(cli, "get_live_vram_guard_gib", return_value={"backend": "uma", "free_gib": None, "total_gib": None, "gtt_free_gib": None, "active_llm_units": [], "active_llm_pids": []}), \
+             mock.patch.object(cli, "get_macsmc_telemetry", return_value={"ac_online": True, "system_w": None, "heatpipe_w": None, "fan_rpms": [], "source": "none"}), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            cli.cmd_serve(ns)
+        return out.getvalue(), err.getvalue()
+
+    def test_16gib_uma_fit_guard_and_cache_sizing(self) -> None:
+        # 16 GiB host -> MemoryHigh 12 GiB. The tiny synthetic model leaves ample headroom: cache auto-sizes at the cap.
+        out, _err = self._run_in_process(total_gib=16.0)
+        self.assertIn('"--cache-ram" "2048"', out)
+        # 4 GiB host -> MemoryHigh 3 GiB. Auto still bounded by half the remaining headroom, never more.
+        out, _err = self._run_in_process(total_gib=4.0)
+        cache = int(out.split('"--cache-ram" "')[1].split('"')[0])
+        self.assertLess(cache, 2048)
+        self.assertEqual(cache % 64, 0)
+        # An explicit cache bigger than the 4 GiB host headroom is refused, not clamped.
+        with self.assertRaises(SystemExit) as cm:
+            self._run_in_process(total_gib=4.0, cache_ram="4096")
+        self.assertIn("exceeds the safe headroom", str(cm.exception))
+
+    def test_worst_case_ctx_times_slots_is_refused_on_small_uma(self) -> None:
+        # 3 GiB host (MemoryHigh 2): a 1M-token context split across 16 slots cannot fit weights + KV + overhead.
+        with self.assertRaises(SystemExit) as cm:
+            self._run_in_process(total_gib=4.0, ctx=1048576, parallel=16, kv_type="f16")
+        self.assertIn("safe budget", str(cm.exception))
+        # an explicit larger micro-batch is fit-checked the same way
+        with self.assertRaises(SystemExit):
+            self._run_in_process(total_gib=4.0, ctx=1048576, ubatch_size=4096, kv_type="f16")
+
+    def test_slot_isolation_total_ctx_is_split_not_multiplied(self) -> None:
+        out, err = self._run_in_process(total_gib=16.0, parallel=4, ctx=8192)
+        self.assertIn('"-np" "4"', out)
+        self.assertIn('"-c" "8192"', out)  # total context is unchanged: llama-server divides it by -np
+        self.assertIn("ctx/slot=2048", err)
 
 
 if __name__ == "__main__":

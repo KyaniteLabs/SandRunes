@@ -2379,6 +2379,105 @@ def cmd_prof(args):
         sys.exit(p.returncode if p.returncode > 0 else 1)
 
 
+SERVE_BATCH_MAX = 8192
+SERVE_CTX_CHECKPOINTS_MAX = 64
+SERVE_SPEC_N_MAX = 256
+
+
+def _serve_int(value, name: str, lo: int, hi: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not (lo <= value <= hi):
+        raise SystemExit(f"ERROR: invalid {name} {value!r} (must be {lo}..{hi})")
+    return value
+
+
+def _validate_serve_levers(args, *, ctx: int, has_draft: bool, default_batch: int) -> dict:
+    """Validate SV-01 serve levers and normalise them; None means 'leave the server default'.
+
+    Memory-dependent decisions (cache-ram sizing, slot fit) happen later in cmd_serve once
+    the model, KV and safe budget are known.
+    """
+    lv: dict = {}
+    lv["parallel"] = _serve_int(getattr(args, "parallel", 1), "--parallel", 1, 16)
+    if ctx // lv["parallel"] < 256:
+        raise SystemExit(
+            f"ERROR: --parallel {lv['parallel']} leaves {ctx // lv['parallel']} ctx tokens per slot (< 256); "
+            "--ctx is the TOTAL context split across slots: raise --ctx or lower --parallel"
+        )
+
+    batch = getattr(args, "batch_size", None)
+    ubatch = getattr(args, "ubatch_size", None)
+    if batch is not None:
+        _serve_int(batch, "--batch-size", 1, SERVE_BATCH_MAX)
+    if ubatch is not None:
+        _serve_int(ubatch, "--ubatch-size", 1, SERVE_BATCH_MAX)
+    eff_batch = batch if batch is not None else default_batch
+    eff_ub = ubatch if ubatch is not None else 128
+    if eff_ub > eff_batch:
+        if batch is not None:
+            raise SystemExit(f"ERROR: --ubatch-size {eff_ub} must be <= --batch-size {eff_batch}")
+        eff_batch = eff_ub
+    lv["batch"] = eff_batch
+    lv["ubatch"] = eff_ub
+    lv["ubatch_explicit"] = ubatch is not None
+
+    cache_req = getattr(args, "cache_ram", "auto")
+    cache_req = "auto" if cache_req is None else str(cache_req).strip().lower()
+    if cache_req != "auto":
+        try:
+            int(cache_req)
+        except ValueError:
+            raise SystemExit(f"ERROR: invalid --cache-ram {cache_req!r} (use 'auto' or MiB >= 0)")
+    lv["cache_ram_request"] = cache_req
+
+    reuse = getattr(args, "cache_reuse", None)
+    lv["cache_reuse"] = None if reuse is None else _serve_int(reuse, "--cache-reuse", 0, ctx)
+    lv["cache_idle_slots"] = getattr(args, "cache_idle_slots", None)
+    cp = getattr(args, "ctx_checkpoints", None)
+    lv["ctx_checkpoints"] = None if cp is None else _serve_int(cp, "--ctx-checkpoints", 0, SERVE_CTX_CHECKPOINTS_MAX)
+
+    overflow = getattr(args, "ctx_overflow", None)
+    if getattr(args, "ctx_shift", False):
+        if overflow == "error":
+            raise SystemExit("ERROR: --ctx-shift conflicts with --ctx-overflow error")
+        overflow = "shift"
+    lv["overflow"] = overflow or "error"
+
+    kvp = getattr(args, "kv_policy", None)
+    lv["kv_policy"] = require_model_file(kvp, check_gguf_magic=False) if kvp else None
+
+    moe_mib = getattr(args, "moe_cache_mib", None)
+    lv["moe_cache_mib"] = None if moe_mib is None else _serve_int(moe_mib, "--moe-cache-mib", 0, 1048576)
+    share = getattr(args, "moe_cache_cpu_share", None)
+    if share is not None and not (isinstance(share, float) and 0.0 <= share <= 1.0):
+        raise SystemExit(f"ERROR: invalid --moe-cache-cpu-share {share!r} (must be 0.0..1.0)")
+    lv["moe_cache_cpu_share"] = share
+
+    spec: dict = {}
+    n_max = getattr(args, "spec_draft_n_max", None)
+    n_min = getattr(args, "spec_draft_n_min", None)
+    p_min = getattr(args, "spec_draft_p_min", None)
+    d_ub = getattr(args, "spec_draft_ubatch", None)
+    d_thr = getattr(args, "spec_draft_threads", None)
+    if n_max is not None:
+        spec["--spec-draft-n-max"] = str(_serve_int(n_max, "--spec-draft-n-max", 1, SERVE_SPEC_N_MAX))
+    if n_min is not None:
+        spec["--spec-draft-n-min"] = str(_serve_int(n_min, "--spec-draft-n-min", 0, SERVE_SPEC_N_MAX))
+    if n_max is not None and n_min is not None and n_min > n_max:
+        raise SystemExit(f"ERROR: --spec-draft-n-min {n_min} must be <= --spec-draft-n-max {n_max}")
+    if p_min is not None:
+        if not (isinstance(p_min, float) and 0.0 <= p_min <= 1.0):
+            raise SystemExit(f"ERROR: invalid --spec-draft-p-min {p_min!r} (must be 0.0..1.0)")
+        spec["--spec-draft-p-min"] = repr(float(p_min))
+    if d_ub is not None:
+        spec["--spec-draft-n-ubatch"] = str(_serve_int(d_ub, "--spec-draft-ubatch", 1, SERVE_BATCH_MAX))
+    if d_thr is not None:
+        spec["--spec-draft-threads"] = str(_serve_int(d_thr, "--spec-draft-threads", 1, 64))
+    if spec and not has_draft:
+        raise SystemExit("ERROR: --spec-draft-* flags require --draft-model <drafter.gguf>")
+    lv["spec"] = spec
+    return lv
+
+
 def cmd_serve(args):
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     if not ALIAS_RE.match(args.alias) or ".." in args.alias:
@@ -2493,14 +2592,21 @@ def cmd_serve(args):
 
     threads = 6 if profile == "ac" else 4
     batch = 512 if profile == "ac" else 256
+    levers = _validate_serve_levers(args, ctx=args.ctx, has_draft=draft_path is not None, default_batch=batch)
     meta = read_gguf_metadata(model_path)
     arch = str(meta.get("general.architecture", ""))
     safe_serve_budget = float(vram_guard["total_gib"] - 0.75) if (
         vram_guard["backend"] == "nvidia_vram" and vram_guard["total_gib"]
     ) else float(mem_high)
+    est_kv_gib = None
+    kv_extra: dict = {}
+    if levers["ubatch_explicit"]:
+        kv_extra["ubatch"] = levers["ubatch"]
+    if levers["parallel"] > 1:
+        kv_extra["n_seq"] = levers["parallel"]
     if _roof is not None:
         effective_kv_type, est_kv_gib, _kv_reason = _roof.recommend_serve_kv_type(
-            meta, model_gb, args.ctx, safe_serve_budget, requested_kv=args.kv_type,
+            meta, model_gb, args.ctx, safe_serve_budget, requested_kv=args.kv_type, **kv_extra,
         )
         iogpu = _roof.get_macos_iogpu_wired_limit(total) if sys.platform == "darwin" else None
         if iogpu is not None:
@@ -2514,6 +2620,42 @@ def cmd_serve(args):
                 )
     else:
         effective_kv_type = "q8_0" if args.kv_type == "auto" else args.kv_type
+
+    # SV-01: memory-dependent decisions. Slots / explicit ubatch grow the footprint: fail closed when
+    # weights + KV + runtime overhead no longer fit the safe budget. The prompt cache is sized from
+    # whatever headroom remains and is never unbounded.
+    nvidia_vram = bool(vram_guard["backend"] == "nvidia_vram" and vram_guard["total_gib"])
+    if _roof is None:
+        if levers["parallel"] != 1 or levers["cache_ram_request"] not in ("auto", "0"):
+            raise SystemExit("ERROR: roofline_ceiling module unavailable (needed to size --parallel / --cache-ram)")
+        cache_ram_mib, cache_reason = 0, "roof_unavailable"
+    else:
+        if (levers["parallel"] > 1 or levers["ubatch_explicit"]) and est_kv_gib is not None:
+            need = model_gb + est_kv_gib + _roof.serve_overhead_gib(model_gb)
+            if not nvidia_vram and need > safe_serve_budget:
+                raise SystemExit(
+                    f"ERROR: --parallel {levers['parallel']} / --ubatch-size {levers['ubatch']} need ~{need:.2f} GiB "
+                    f"(weights {model_gb:.2f} + KV {est_kv_gib:.2f} + overhead) > safe budget {safe_serve_budget:.2f} GiB; "
+                    "lower --ctx/--parallel/--ubatch-size or use a smaller --kv-type"
+                )
+        headroom = _roof.serve_headroom_gib(
+            model_gb, est_kv_gib or 0.0, float(mem_high) if nvidia_vram else safe_serve_budget,
+            host_only_budget=nvidia_vram,
+        )
+        try:
+            cache_ram_mib, cache_reason = _roof.plan_serve_cache_ram(headroom, levers["cache_ram_request"])
+        except ValueError as exc:
+            raise SystemExit(f"ERROR: {exc}")
+    if levers["cache_idle_slots"] is True and cache_ram_mib == 0:
+        raise SystemExit(
+            f"ERROR: --cache-idle-slots requires a prompt cache (--cache-ram resolved to 0: {cache_reason})"
+        )
+    if levers["moe_cache_mib"] is not None or levers["moe_cache_cpu_share"] is not None:
+        if int(meta.get(f"{arch}.expert_count") or 0) <= 0:
+            raise SystemExit("ERROR: --moe-cache-* requires a MoE GGUF (no <arch>.expert_count in metadata)")
+    if levers["overflow"] == "shift" and mmproj_path is not None:
+        print("WARN: --ctx-overflow shift is ignored by llama-server with --mmproj (multimodal); overflow stays an explicit error", file=sys.stderr)
+    print(f"INFO: prompt cache --cache-ram {cache_ram_mib} MiB ({cache_reason}); slots={levers['parallel']} ctx/slot={args.ctx // levers['parallel']}", file=sys.stderr)
 
     exec_args = [
         str(bdir / _exe_name("llama-server")),
@@ -2544,17 +2686,29 @@ def cmd_serve(args):
         "-fa", "on",
         "--load-mode", "dio",
         "-c", str(args.ctx),
-        "-np", "1",
+        "-np", str(levers["parallel"]),
         "-t", str(threads),
-        "-b", str(batch),
-        "-ub", "128",
+        "-b", str(levers["batch"]),
+        "-ub", str(levers["ubatch"]),
         "-ctk", effective_kv_type,
         "-ctv", effective_kv_type,
-        "--cache-ram", "0",
-        "--no-context-shift",
+        "--cache-ram", str(cache_ram_mib),
+        "--context-shift" if levers["overflow"] == "shift" else "--no-context-shift",
         "--jinja",
         "--no-ui",
     ])
+    if levers["cache_reuse"] is not None:
+        exec_args.extend(["--cache-reuse", str(levers["cache_reuse"])])
+    if levers["cache_idle_slots"] is not None:
+        exec_args.append("--cache-idle-slots" if levers["cache_idle_slots"] else "--no-cache-idle-slots")
+    if levers["ctx_checkpoints"] is not None:
+        exec_args.extend(["--ctx-checkpoints", str(levers["ctx_checkpoints"])])
+    if levers["moe_cache_mib"] is not None:
+        exec_args.extend(["--moe-cache-mib", str(levers["moe_cache_mib"])])
+    if levers["moe_cache_cpu_share"] is not None:
+        exec_args.extend(["--moe-cache-cpu-share", repr(float(levers["moe_cache_cpu_share"]))])
+    for spec_flag, spec_val in levers["spec"].items():
+        exec_args.extend([spec_flag, spec_val])
     sampling_mode = getattr(args, "sampling", "auto")
     if sampling_mode != "off":
         try:
@@ -2628,6 +2782,10 @@ def cmd_serve(args):
                 extra_serve_env[f"{loop_prefix}_PASSES"] = str(args.loop_passes)
             if rep_beta is not None:
                 extra_serve_env["MINICPM5_LOOP_REPULSION_BETA"] = rep_beta
+    if levers["kv_policy"] is not None:
+        if loop_path is not None and _inspect_kloop_v3_header(loop_path)[0]:
+            raise SystemExit("ERROR: --kv-policy is forbidden with .kloop v3 (SANDRUNE_KV_POLICY is rejected by the runtime)")
+        extra_serve_env["SANDRUNE_KV_POLICY"] = str(levers["kv_policy"])
     if engram_path is not None:
         extra_serve_env["KYANITE_ENGRAM_PATH"] = str(engram_path)
     if draft_vocab_limit is not None:
@@ -3789,6 +3947,23 @@ def main():
     ps.add_argument("--ctx", type=int, default=16384)
     ps.add_argument("--kv-type", default="auto", help="KV cache type (default: auto -- f16 when <=0.5 GiB, else q8_0)")
     ps.add_argument("--mmproj", default=None, help="Optional multimodal projector GGUF")
+    ps.add_argument("--parallel", "-np", type=int, default=1, help="Server slots 1..16 (default 1). --ctx is the TOTAL context, split across slots; fails closed if weights + KV do not fit")
+    ps.add_argument("--batch-size", "-b", type=int, default=None, help="Logical batch size (default: 512 on AC, 256 on battery)")
+    ps.add_argument("--ubatch-size", "-ub", type=int, default=None, help="Physical micro-batch (default 128); raises the KV/SWA estimate and is fit-checked")
+    ps.add_argument("--cache-ram", default="auto", help="Host prompt-cache MiB: 'auto' (default; half of remaining safe headroom, max 2048, off if < 256), 0 = off, or MiB. Unbounded (-1) is refused on UMA")
+    ps.add_argument("--cache-reuse", type=int, default=None, help="Min chunk size (tokens) to reuse from the cache via KV shifting (server default when omitted)")
+    ps.add_argument("--cache-idle-slots", action=argparse.BooleanOptionalAction, default=None, help="Save idle slots to the prompt cache (requires --cache-ram > 0)")
+    ps.add_argument("--ctx-checkpoints", type=int, default=None, help="Max context checkpoints per slot, 0..64 (server default when omitted)")
+    ps.add_argument("--ctx-overflow", choices=["error", "shift"], default=None, help="When the prompt reaches --ctx: 'error' (default, explicit API error, history never silently dropped) or 'shift' (opt-in context shift)")
+    ps.add_argument("--ctx-shift", action="store_true", help="Alias for --ctx-overflow shift (silently drops the oldest tokens)")
+    ps.add_argument("--kv-policy", default=None, help="Per-layer KV policy file (SANDRUNE_KV_POLICY)")
+    ps.add_argument("--moe-cache-mib", type=int, default=None, help="GPU cache MiB for MoE experts kept on the CPU (MoE GGUF only)")
+    ps.add_argument("--moe-cache-cpu-share", type=float, default=None, help="Share 0..1 of MoE cache misses computed on the CPU (MoE GGUF only)")
+    ps.add_argument("--spec-draft-n-max", type=int, default=None, help="Max drafted tokens per round (requires --draft-model)")
+    ps.add_argument("--spec-draft-n-min", type=int, default=None, help="Min drafted tokens per round (requires --draft-model)")
+    ps.add_argument("--spec-draft-p-min", type=float, default=None, help="Min draft token probability 0..1 (requires --draft-model)")
+    ps.add_argument("--spec-draft-ubatch", type=int, default=None, help="Draft context micro-batch (requires --draft-model)")
+    ps.add_argument("--spec-draft-threads", type=int, default=None, help="Draft CPU threads (requires --draft-model)")
     ps.add_argument("--draft-model", "-md", default=None, help="Optional speculative / DFlash-2 draft model GGUF")
     ps.add_argument("--draft-vocab-limit", type=int, default=None, help="Optional lossless DFlash-2 draft LM-head top-M vocab cap (SANDRUNE_DRAFT_VOCAB_LIMIT)")
     ps.add_argument("--spec-type", default=None, help="Optional speculative type override (default: inferred from draft GGUF metadata)")
