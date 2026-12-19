@@ -13,8 +13,10 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -326,6 +328,44 @@ inline bool parse_strict_bool01(const char * raw, const char * name) {
     }
     throw std::runtime_error(
         std::string(name) + ": invalid boolean '" + s + "' (expected 0/1/false/true)");
+}
+
+using LegacyEnvWarnFn = void (*)(const char * primary, const char * legacy, bool conflict);
+
+// Single shared resolver for SandRunes env vars with optional legacy alias (e.g. QWEN4OP_*).
+// Emits a one-time warning per (primary, legacy) conflict or legacy usage via warn_fn.
+inline const char * getenv_with_legacy(
+    const char *    primary,
+    const char *    legacy,
+    LegacyEnvWarnFn warn_fn = nullptr
+) {
+    const char * p = (primary && primary[0] != '\0') ? std::getenv(primary) : nullptr;
+    const char * l = (legacy && legacy[0] != '\0') ? std::getenv(legacy) : nullptr;
+    const bool has_p = (p != nullptr && p[0] != '\0');
+    const bool has_l = (l != nullptr && l[0] != '\0');
+    if (has_p && has_l && std::strcmp(p, l) != 0) {
+        static std::mutex mu;
+        static std::unordered_set<std::string> warned;
+        std::lock_guard<std::mutex> lk(mu);
+        const std::string key = std::string("conflict:") + primary + ":" + legacy;
+        if (warn_fn != nullptr && warned.insert(key).second) {
+            warn_fn(primary, legacy, true);
+        }
+        return p;
+    }
+    if (has_p) {
+        return p;
+    }
+    if (has_l) {
+        static std::mutex mu;
+        static std::unordered_set<std::string> warned;
+        std::lock_guard<std::mutex> lk(mu);
+        if (warn_fn != nullptr && warned.insert(legacy).second) {
+            warn_fn(primary, legacy, false);
+        }
+        return l;
+    }
+    return nullptr;
 }
 
 } // namespace io

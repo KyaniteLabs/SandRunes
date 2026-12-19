@@ -22,7 +22,6 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import struct
 import sys
@@ -195,15 +194,12 @@ def encode_vocab_map_text(
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        tmp_path.write_bytes(data)
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
+        from . import sandrune_common as _sr_common
+    except ImportError:
+        import sandrune_common as _sr_common
+
+    _sr_common.atomic_write_bytes(path, data, mode=0o644, refuse_symlink=True)
 
 
 def write_vocab_map_binary(

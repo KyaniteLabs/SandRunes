@@ -1,5 +1,6 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
+#include "models/sandrune_io.hpp"
 
 #include "ggml-backend.h"
 #include "gguf.h"
@@ -18,6 +19,16 @@ struct llama_logger_state {
 };
 
 static llama_logger_state g_logger_state;
+
+const char * sandrune_getenv_with_legacy(const char * primary, const char * legacy) {
+    return kyanite::io::getenv_with_legacy(primary, legacy, [](const char * p, const char * l, bool conflict) {
+        if (conflict) {
+            LLAMA_LOG_WARN("sandrune_getenv_with_legacy: conflicting env vars %s and legacy %s; using %s\n", p, l, p);
+        } else {
+            LLAMA_LOG_WARN("sandrune_getenv_with_legacy: legacy env var %s is deprecated; use %s instead\n", l, p);
+        }
+    });
+}
 
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows) {
     if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer) || n_rows == 0) {

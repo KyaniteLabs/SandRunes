@@ -799,10 +799,10 @@ class TestMatrixMeceAndArtifactReproducibility(unittest.TestCase):
             m_path.write_bytes(m_orig)
 
             # P2-10: per-file replacement cleans up temp file if os.replace fails
-            with mock.patch("tools.sandrune.design_space.matrix.os.replace", side_effect=OSError("disk full")):
+            with mock.patch("tools.sandrune.sandrune_common.os.replace", side_effect=OSError("disk full")):
                 with self.assertRaises(OSError):
                     matrix._atomic_write_ascii(tmp_dir / "atomic_fail.json", "{}\n")
-            self.assertEqual([p for p in tmp_dir.iterdir() if ".tmp." in p.name], [])
+            self.assertEqual([p for p in tmp_dir.iterdir() if ".tmp" in p.name], [])
 
             # P2-10: crash between receipt and matrix write leaves detectable pair mismatch;
             # verify_artifacts() fails closed and --write-artifacts recovers cleanly.

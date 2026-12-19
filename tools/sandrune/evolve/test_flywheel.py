@@ -1321,13 +1321,11 @@ class TestFlywheelController(unittest.TestCase):
             self.assertEqual(rc_ok.budget, 2)  # type: ignore[union-attr]
 
         # P1-5: hardware_eval shlex quoting, vendor/index routing, and --device-index flag
-        orig_icd = hardware_eval.REMOTE_VK_ICD
-        try:
-            hardware_eval.REMOTE_VK_ICD = "/Library/Application Support/icd.json; id"
+        with mock.patch.object(hardware_eval, "get_remote_vk_icd", return_value="/Library/Application Support/icd.json; id"):
             env_q, args_q = hardware_eval._vk_env_and_device_args(0, profile=prof_cal)
             self.assertIn("'/Library/Application Support/icd.json; id'", env_q)
             self.assertEqual(args_q, ["--device-index", "0"])
-            hardware_eval.REMOTE_VK_ICD = ""
+        with mock.patch.object(hardware_eval, "get_remote_vk_icd", return_value=""):
             nv_prof = flywheel.get_device_profile("nvidia_turing")
             env_nv0, args_nv0 = hardware_eval._vk_env_and_device_args(0, profile=nv_prof)
             self.assertIn("nvidia_icd.json", env_nv0)
@@ -1337,8 +1335,6 @@ class TestFlywheelController(unittest.TestCase):
             self.assertEqual(env_ap1, "")
             self.assertEqual(args_ap1, ["--device-index", "1"])
             self.assertEqual(hardware_eval._expected_vendor_token(1, prof_cal), "Apple")
-        finally:
-            hardware_eval.REMOTE_VK_ICD = orig_icd
         self.assertNotIn("Pages purgeable", hardware_eval._uma_mem_probe_cmd())
 
         # P2-6: 5th load_b prefetch tail loop is also unrolled -> dont_unroll under load_unroll=0

@@ -997,6 +997,8 @@ def get_vulkan_info() -> VulkanInfo:
             if lb.is_file() and os.access(lb, os.X_OK):
                 try:
                     env_lb = os.environ.copy()
+                    if sys.platform == "darwin":
+                        env_lb.setdefault("AGX_RELAX_CDM_CTXSTORE_TIMEOUT", "1")
                     if sys.platform == "win32":
                         p_parts = [str(lb.parent)]
                         if (lb.parent.parent / "lib").is_dir():
@@ -1473,8 +1475,12 @@ def run_sandrune_subcmd(cli: Path | None, subcmd: list[str], timeout_s: int = 15
         cmd_argv = [str(cli), *subcmd]
         if sys.platform == "win32" and cli.suffix.lower() not in (".exe", ".bat", ".cmd"):
             cmd_argv = [sys.executable, str(cli), *subcmd]
+        sub_env = os.environ.copy()
+        if sys.platform == "darwin":
+            sub_env.setdefault("AGX_RELAX_CDM_CTXSTORE_TIMEOUT", "1")
         proc = subprocess.run(
             cmd_argv,
+            env=sub_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

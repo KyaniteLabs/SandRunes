@@ -18,6 +18,7 @@
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+#include "../../src/models/sandrune_io.hpp"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1080,33 +1081,13 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 //
 
 static const char * sandrune_getenv_with_legacy(const char * primary, const char * legacy) {
-    const char * p = (primary && primary[0] != '\0') ? std::getenv(primary) : nullptr;
-    const char * l = (legacy && legacy[0] != '\0') ? std::getenv(legacy) : nullptr;
-    const bool has_p = (p != nullptr && p[0] != '\0');
-    const bool has_l = (l != nullptr && l[0] != '\0');
-    if (has_p && has_l && std::strcmp(p, l) != 0) {
-        static std::mutex mu;
-        static std::unordered_set<std::string> warned;
-        std::lock_guard<std::mutex> lk(mu);
-        const std::string key = std::string("conflict:") + primary + ":" + legacy;
-        if (warned.insert(key).second) {
-            SRV_WRN("conflicting env vars %s and legacy %s; using %s\n", primary, legacy, primary);
+    return kyanite::io::getenv_with_legacy(primary, legacy, [](const char * p, const char * l, bool conflict) {
+        if (conflict) {
+            SRV_WRN("conflicting env vars %s and legacy %s; using %s\n", p, l, p);
+        } else {
+            SRV_WRN("legacy env var %s is deprecated; use %s instead\n", l, p);
         }
-        return p;
-    }
-    if (has_p) {
-        return p;
-    }
-    if (has_l) {
-        static std::mutex mu;
-        static std::unordered_set<std::string> warned;
-        std::lock_guard<std::mutex> lk(mu);
-        if (warned.insert(legacy).second) {
-            SRV_WRN("legacy env var %s is deprecated; use %s instead\n", legacy, primary);
-        }
-        return l;
-    }
-    return nullptr;
+    });
 }
 
 struct server_context_impl {

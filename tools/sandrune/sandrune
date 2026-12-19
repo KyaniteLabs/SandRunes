@@ -117,8 +117,46 @@ SANDRUNE_OVERRIDE_VARS = (
     "SANDRUNE_PROF_FILTER",
     "SANDRUNE_PUSH_DESCRIPTORS",
     "SANDRUNE_PIPELINE_CACHE",
+    "SANDRUNE_KV_POLICY",
+    "SANDRUNE_PRO_KV",
+    "KYANITE_ENGRAM_PATH",
+    "KYANITE_ENGRAM_VERIFY_SHA256",
+    "KYANITE_ENGRAM_THREADS",
+    "LFM2_ENGRAM_ADAPTER",
+    "LFM2_LOOP_ADAPTER",
+    "LFM2_LOOP_PASSES",
+    "LFM2_LOOP_CD_OMEGA",
+    "LFM2_LOOP_ROUTER_DELTAS",
+    "LFM2_LOOP_EARLY_EXIT",
+    "LFM2_LOOP_HALT_THRESH",
+    "MINICPM5_LOOP_ADAPTER",
+    "MINICPM5_LOOP_PASSES",
+    "MINICPM5_LOOP_CD_OMEGA",
+    "MINICPM5_LOOP_ROUTER_DELTAS",
+    "MINICPM5_LOOP_EARLY_EXIT",
+    "MINICPM5_LOOP_HALT_THRESH",
+    "MINICPM5_LOOP_PASS_SPEC",
+    "MINICPM5_LOOP_PLAN_IDX",
+    "MINICPM5_LAYER_K_SCHEDULE",
+    "MINICPM5_LOOP_REPULSION_BETA",
+    "GGML_VK_ALLOW_GRAPHICS_QUEUE",
+    "GGML_VK_ALLOW_SYSMEM_FALLBACK",
+    "GGML_VK_ASYNC_USE_TRANSFER_QUEUE",
+    "GGML_VK_DEBUG_MARKERS",
     "GGML_VK_ENABLE_MMID_BATCH",
     "GGML_VK_ENABLE_MEMORY_PRIORITY",
+    "GGML_VK_KEEPALIVE",
+    "GGML_VK_MAX_NODES_PER_SUBMIT",
+    "GGML_VK_MEMORY_LOGGER",
+    "GGML_VK_PERF_LOGGER",
+    "GGML_VK_PERF_LOGGER_CONCURRENT",
+    "GGML_VK_PERF_LOGGER_FREQUENCY",
+    "GGML_VK_PIPELINE_STATS",
+    "GGML_VK_PREFER_HOST_MEMORY",
+    "GGML_VK_SERIALIZE_SUBMISSIONS",
+    "GGML_VK_SUBALLOCATION_BLOCK_SIZE",
+    "GGML_VK_SYNC_LOGGER",
+    "GGML_VK_VISIBLE_DEVICES",
     "GGML_VK_Q1_0_POPCNT",
     "GGML_VK_Q1_0_LUT4",
     "GGML_VK_Q1_0_BITS",
@@ -998,6 +1036,9 @@ def sandrune_env(
             ld_parts.append(env[lib_env])
         env[lib_env] = ":".join(ld_parts)
 
+    if sys.platform == "darwin":
+        env.setdefault("AGX_RELAX_CDM_CTXSTORE_TIMEOUT", "1")
+
         if add_preload:
             preload_libs = []
             lib_names = ("libsandrune.dylib", "libggml-vulkan.dylib", "libggml-metal.dylib") if sys.platform == "darwin" else ("libsandrune.so", "libggml-vulkan.so")
@@ -1267,14 +1308,14 @@ def _sanitize_terminal_text(val: object, max_len: int = 256) -> str:
     return s.strip()[:max_len]
 
 
-def _atomic_write_text_0600(path: Path, text: str, encoding: str = "utf-8", mode: int = 0o600) -> None:
-    """Atomic symlink-safe durable write via sandrune_common.atomic_write_text (with standalone fallback)."""
+def _atomic_write_bytes_0600(path: Path, payload: bytes, mode: int = 0o600) -> None:
+    """Atomic symlink-safe durable binary write via sandrune_common.atomic_write_bytes."""
     here = str(Path(__file__).resolve().parent)
     try:
         if here not in sys.path:
             sys.path.insert(0, here)
         import sandrune_common as _sr_common  # type: ignore[import-not-found]
-        _sr_common.atomic_write_text(path, text, encoding=encoding, mode=mode)
+        _sr_common.atomic_write_bytes(path, payload, mode=mode)
         return
     except ImportError:
         pass
@@ -1288,8 +1329,8 @@ def _atomic_write_text_0600(path: Path, text: str, encoding: str = "utf-8", mode
             os.fchmod(fd, mode)
         except (AttributeError, OSError):
             pass
-        with os.fdopen(fd, "w", encoding=encoding) as fh:
-            fh.write(text)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
     except Exception:
@@ -1303,6 +1344,11 @@ def _atomic_write_text_0600(path: Path, text: str, encoding: str = "utf-8", mode
         os.chmod(path, mode)
     except OSError:
         pass
+
+
+def _atomic_write_text_0600(path: Path, text: str, encoding: str = "utf-8", mode: int = 0o600) -> None:
+    """Atomic symlink-safe durable write via sandrune_common.atomic_write_text."""
+    _atomic_write_bytes_0600(path, text.encode(encoding), mode=mode)
 
 
 def cmd_models(args):
@@ -2717,20 +2763,21 @@ WantedBy=default.target
         print(unit_text)
         return
     unit_dir.mkdir(parents=True, exist_ok=True)
-    # Snapshot both prior unit and prior secret env file so systemctl failures roll back cleanly.
+    # Snapshot both prior unit and prior secret env file losslessly as raw bytes so rollback is exact.
     had_prev_secret = secret_env_path.exists() and not secret_env_path.is_symlink()
-    prev_secret_text = secret_env_path.read_text(encoding="utf-8", errors="replace") if had_prev_secret else None
+    prev_secret_bytes = secret_env_path.read_bytes() if had_prev_secret else None
     had_prev_unit = unit_path.exists() and not unit_path.is_symlink()
-    prev_unit_text = unit_path.read_text(encoding="utf-8", errors="replace") if had_prev_unit else None
+    prev_unit_bytes = unit_path.read_bytes() if had_prev_unit else None
+    unit_bytes = unit_text.encode("utf-8")
     wrote_secret = False
     if secret_env_lines:
         _atomic_write_text_0600(secret_env_path, "\n".join(secret_env_lines) + "\n", encoding="utf-8", mode=0o600)
         wrote_secret = True
-    if had_prev_unit and prev_unit_text is not None and prev_unit_text != unit_text and not args.force:
+    if had_prev_unit and prev_unit_bytes is not None and prev_unit_bytes != unit_bytes and not args.force:
         bak = unit_path.with_suffix(".service.bak")
-        _atomic_write_text_0600(bak, prev_unit_text, encoding="utf-8", mode=0o600)
+        _atomic_write_bytes_0600(bak, prev_unit_bytes, mode=0o600)
         print(f"Backed up existing unit to {bak}", file=sys.stderr)
-    _atomic_write_text_0600(unit_path, unit_text, encoding="utf-8", mode=0o600)
+    _atomic_write_bytes_0600(unit_path, unit_bytes, mode=0o600)
     print(f"Wrote {unit_path} (profile={profile}, MemoryHigh={mem_high}G, MemoryMax={mem_max}G)")
     if args.start:
         try:
@@ -2740,15 +2787,15 @@ WantedBy=default.target
             err = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
             rollback_notes: list[str] = []
             try:
-                if had_prev_unit and prev_unit_text is not None:
-                    _atomic_write_text_0600(unit_path, prev_unit_text, encoding="utf-8", mode=0o600)
+                if had_prev_unit and prev_unit_bytes is not None:
+                    _atomic_write_bytes_0600(unit_path, prev_unit_bytes, mode=0o600)
                     rollback_notes.append(f"restored {unit_path}")
                 else:
                     unit_path.unlink(missing_ok=True)
                     rollback_notes.append(f"removed {unit_path}")
                 if wrote_secret:
-                    if had_prev_secret and prev_secret_text is not None:
-                        _atomic_write_text_0600(secret_env_path, prev_secret_text, encoding="utf-8", mode=0o600)
+                    if had_prev_secret and prev_secret_bytes is not None:
+                        _atomic_write_bytes_0600(secret_env_path, prev_secret_bytes, mode=0o600)
                         rollback_notes.append(f"restored {secret_env_path}")
                     else:
                         secret_env_path.unlink(missing_ok=True)

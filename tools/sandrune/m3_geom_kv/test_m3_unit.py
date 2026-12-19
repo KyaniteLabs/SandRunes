@@ -9,13 +9,11 @@ from pathlib import Path
 import pytest
 import torch
 
-from m3_geom_kv import HEAD_DIM, KVALUES_IQ4NL
+from m3_geom_kv import KVALUES_IQ4NL
 from m3_geom_kv.artifact_framing import format_framed_artifact, parse_framed_artifacts, write_verified_artifacts
 from m3_geom_kv.codecs import (
     IdentityKVCodec,
-    beta_sphere_codebook,
     build_codec,
-    conway_sloane_nearest_d4,
     d4_codebook_256,
     d4_lattice_quant,
     fwht,

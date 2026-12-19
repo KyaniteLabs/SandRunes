@@ -755,6 +755,17 @@ def read_skv(path: Path) -> SKVPolicy:
     if off != len(data):
         raise ValueError(f"Trailing {len(data) - off} bytes in {path}")
 
+    any_type_or_rot = any(
+        lp.type_k != -1 or lp.type_v != -1 or lp.n_rot_k != -1 or lp.n_rot_v != -1
+        for lp in layers
+    )
+    any_equil = any(bool(lp.d_k or lp.d_v) for lp in layers)
+    expected_flags = (1 if any_type_or_rot else 0) | (2 if any_equil else 0)
+    if flags != expected_flags:
+        raise ValueError(
+            f"SKVP flags mismatch in {path}: got {flags}, expected {expected_flags}"
+        )
+
     return SKVPolicy(version=version, flags=flags, layers=layers)
 
 

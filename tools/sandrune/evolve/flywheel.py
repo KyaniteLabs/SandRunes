@@ -63,7 +63,7 @@ from .glsl_emitter import (
 from .hardware_eval import (
     beats_random_control,
     REMOTE_FORWARDED_ENV_KEYS,
-    REMOTE_HOST,
+    get_remote_host,
     AbbaResult,
     estimate_vram_mib,
     run_remote_abba,
@@ -2281,7 +2281,7 @@ def _eval_candidate_remote_abba(
         config.m,
         config.n,
         config.k,
-        host=config.eval_host or REMOTE_HOST,
+        host=config.eval_host or get_remote_host(),
         gpu_index=config.eval_gpu_index,
         max_vram_mib=config.max_vram_mib,
         warmup=config.warmup,
@@ -2292,7 +2292,7 @@ def _eval_candidate_remote_abba(
         env_overrides=cand.env_overrides,
         **cold_kw,
     )
-    eval_source = f"remote_ssh:{config.eval_host or REMOTE_HOST}:gpu{config.eval_gpu_index}"
+    eval_source = f"remote_ssh:{config.eval_host or get_remote_host()}:gpu{config.eval_gpu_index}"
     if not res.ok:
         fallback_us = _strict_non_bool_float(diagnosis.baseline_us, "diagnosis.baseline_us", strictly_positive=True)
         a_us = (
@@ -2439,7 +2439,7 @@ def _run_remote_random_control(
             config.m,
             config.n,
             config.k,
-            host=config.eval_host or REMOTE_HOST,
+            host=config.eval_host or get_remote_host(),
             gpu_index=config.eval_gpu_index,
             max_vram_mib=config.max_vram_mib,
             warmup=config.warmup,

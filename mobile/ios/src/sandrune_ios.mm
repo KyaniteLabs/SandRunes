@@ -231,49 +231,7 @@ static bool query_platform_memory(
     return jetsam_queried;
 }
 
-class ScopedEnvVar {
-public:
-    ScopedEnvVar(const char * name, const char * value)
-        : name_(name ? name : ""), active_(false), had_previous_(false) {
-        if (name_.empty()) {
-            return;
-        }
-        const char * prev = std::getenv(name_.c_str());
-        if (prev != nullptr) {
-            had_previous_ = true;
-            previous_     = prev;
-        }
-        if (value != nullptr && value[0] != '\0') {
-            if (setenv(name_.c_str(), value, 1) == 0) {
-                active_ = true;
-            }
-        } else if (had_previous_) {
-            if (unsetenv(name_.c_str()) == 0) {
-                active_ = true;
-            }
-        }
-    }
-
-    ~ScopedEnvVar() {
-        if (!active_) {
-            return;
-        }
-        if (had_previous_) {
-            setenv(name_.c_str(), previous_.c_str(), 1);
-        } else {
-            unsetenv(name_.c_str());
-        }
-    }
-
-    ScopedEnvVar(const ScopedEnvVar &) = delete;
-    ScopedEnvVar & operator=(const ScopedEnvVar &) = delete;
-
-private:
-    std::string name_;
-    std::string previous_;
-    bool        active_;
-    bool        had_previous_;
-};
+// Process-wide env vars are never mutated during model load; engram_path is passed via llama_model_params.
 
 struct ScopedBatchExt {
     llama_batch_ext * ptr = nullptr;
@@ -484,11 +442,12 @@ SANDRUNE_IOS_API sandrune_ios_status_t sandrune_ios_init(
         llama_model_params mparams = llama_model_default_params();
         mparams.n_gpu_layers       = (config->n_gpu_layers < 0) ? 999 : config->n_gpu_layers;
         mparams.load_mode          = LLAMA_LOAD_MODE_MMAP;
+        if (config->engram_path != nullptr && config->engram_path[0] != '\0') {
+            mparams.engram_path = config->engram_path;
+        }
 
         {
             std::lock_guard<std::mutex> env_lock(g_engram_env_mutex);
-            ScopedEnvVar engram_env("KYANITE_ENGRAM_PATH", config->engram_path);
-            ScopedEnvVar legacy_engram_env("LFM2_ENGRAM_ADAPTER", nullptr);
             if (sandrune_ios_heat_wait()) return SANDRUNE_IOS_ERR_HEAT;
             model = llama_model_load_from_file(config->model_path, mparams);
         }

@@ -18,7 +18,6 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 if __package__ in (None, ""):
     _PKG_PARENT = str(Path(__file__).resolve().parent.parent)

@@ -279,7 +279,18 @@ void server_models_sched::make_room(const std::string & name) {
         };
         if (!measured()) {
             SRV_INF("waiting for the memory measurement of model name=%s\n", name.c_str());
-            models.cv.wait(lk, measured);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(MEASURE_TIMEOUT);
+            const bool done = models.cv.wait_until(lk, deadline, [this, &name, &measured]() {
+                return models.stopping.load(std::memory_order_relaxed) || measured();
+            });
+            if (!done) {
+                SRV_ERR("timed out after %ds waiting for memory measurement of model name=%s\n",
+                    MEASURE_TIMEOUT, name.c_str());
+                return;
+            }
+            if (models.stopping.load(std::memory_order_relaxed)) {
+                return;
+            }
         }
     }
 

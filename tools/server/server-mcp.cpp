@@ -480,6 +480,8 @@ static bool mcp_is_safe_parent_env_key(const std::string & key) {
         "TMPDIR", "TMP", "TEMP",
         "LANG", "LC_ALL", "LC_CTYPE",
         "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+        "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "PYTHONPATH", "NODE_PATH", "VIRTUAL_ENV",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
         "SystemRoot", "COMSPEC", "PATHEXT", "APPDATA", "LOCALAPPDATA", "USERPROFILE",
     };
     for (const char * k : kAllow) {

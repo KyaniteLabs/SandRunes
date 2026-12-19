@@ -20,7 +20,6 @@ import math
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 
 from . import HEAD_DIM, KVALUES_IQ4NL
 from .discquant_kv_bridge import SPH2_PAIR16_CENTROIDS, SPH3_PAIR64_CENTROIDS

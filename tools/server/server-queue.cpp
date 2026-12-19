@@ -351,9 +351,11 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                     req_stop_sleeping = false;
                     // Call order cb{N} -> cb1 -> cb0
                     bool wake_ok = true;
+                    size_t failed_at = 0;
                     for (size_t i = callback_sleeping_state.size(); i > 0; i--) {
                         if (!callback_sleeping_state[i - 1](false)) {
                             wake_ok = false;
+                            failed_at = i;
                             break;
                         }
                     }
@@ -363,6 +365,10 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                         time_last_task = ggml_time_ms();
                         condition_tasks.notify_all(); // notify wait_until_no_sleep()
                     } else {
+                        // Revert any callbacks that already transitioned awake before the failure.
+                        for (size_t j = failed_at; j < callback_sleeping_state.size(); ++j) {
+                            callback_sleeping_state[j](true);
+                        }
                         wake_failed = true;
                         condition_tasks.notify_all(); // unblock waiting requests with error
                     }

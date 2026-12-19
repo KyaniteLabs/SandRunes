@@ -341,21 +341,30 @@ fun importModelStreamToDirectory(
             // Preserve any existing model file across a non-atomic move via backup + rollback.
             val backupFile = File(canonicalDir, ".${destFile.name}.bak")
             val hadExisting = destFile.exists()
-            if (backupFile.exists()) {
-                backupFile.delete()
+            if (backupFile.exists() && !backupFile.delete()) {
+                throw IllegalStateException("Unable to clear stale backup file: ${backupFile.name}")
             }
             if (hadExisting) {
                 Files.move(destFile.toPath(), backupFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
             try {
                 Files.move(tmpFile.toPath(), destFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                if (hadExisting) {
-                    backupFile.delete()
+                if (hadExisting && backupFile.exists() && !backupFile.delete()) {
+                    throw IllegalStateException("Imported ${destFile.name} but failed to remove backup ${backupFile.name}")
                 }
             } catch (moveErr: Throwable) {
-                if (hadExisting && backupFile.exists() && !destFile.exists()) {
-                    runCatching {
+                if (hadExisting && backupFile.exists()) {
+                    // Restore backup even if a partial/0-byte destFile was created before failure.
+                    val restoreResult = runCatching {
                         Files.move(backupFile.toPath(), destFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    }
+                    restoreResult.exceptionOrNull()?.let { restoreErr ->
+                        moveErr.addSuppressed(
+                            IllegalStateException(
+                                "Rollback failed restoring ${backupFile.name} -> ${destFile.name}: ${restoreErr.message}",
+                                restoreErr
+                            )
+                        )
                     }
                 }
                 throw moveErr
@@ -386,6 +395,22 @@ fun discoverImportedModels(modelsDir: File): List<ModelCatalogEntry> {
     if (!modelsDir.exists() || !modelsDir.isDirectory) return emptyList()
     val canonicalDir = modelsDir.canonicalFile
     val expectedPrefix = canonicalDir.path.let { if (it.endsWith(File.separator)) it else it + File.separator }
+    // Startup recovery: restore orphaned .<name>.gguf.bak backups left by an interrupted non-atomic replace.
+    val initialEntries = canonicalDir.listFiles().orEmpty()
+    for (bak in initialEntries) {
+        val bname = bak.name
+        if (!bname.startsWith(".") || !bname.endsWith(".bak") || bname.length <= 5) continue
+        if (Files.isSymbolicLink(bak.toPath()) || !bak.isFile) continue
+        val targetName = bname.substring(1, bname.length - 4)
+        if (!targetName.lowercase(Locale.US).endsWith(".gguf")) continue
+        val targetFile = File(canonicalDir, targetName)
+        if (!targetFile.canonicalPath.startsWith(expectedPrefix)) continue
+        if (!targetFile.exists() || targetFile.length() == 0L) {
+            runCatching {
+                Files.move(bak.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
+    }
     val candidates = canonicalDir.listFiles()?.sortedBy { it.name.lowercase(Locale.US) }.orEmpty()
     val discovered = ArrayList<ModelCatalogEntry>()
     val seenIds = HashSet<String>()

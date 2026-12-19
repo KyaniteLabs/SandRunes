@@ -103,38 +103,8 @@ struct buffer_view {
 void replace_all(std::string & s, const std::string & search, const std::string & replace);
 
 // Resolve a SandRunes env var with an optional legacy alias (e.g. QWEN4OP_*).
-// Emits a one-time warning when the legacy alias is used or conflicts with primary.
-static inline const char * sandrune_getenv_with_legacy(const char * primary, const char * legacy) {
-    const char * p = (primary && primary[0] != '\0') ? std::getenv(primary) : nullptr;
-    const char * l = (legacy && legacy[0] != '\0') ? std::getenv(legacy) : nullptr;
-    const bool has_p = (p != nullptr && p[0] != '\0');
-    const bool has_l = (l != nullptr && l[0] != '\0');
-    if (has_p && has_l && std::strcmp(p, l) != 0) {
-        static std::mutex mu;
-        static std::unordered_set<std::string> warned;
-        std::lock_guard<std::mutex> lk(mu);
-        const std::string key = std::string("conflict:") + primary + ":" + legacy;
-        if (warned.insert(key).second) {
-            LLAMA_LOG_WARN("%s: conflicting env vars %s and legacy %s; using %s\n",
-                __func__, primary, legacy, primary);
-        }
-        return p;
-    }
-    if (has_p) {
-        return p;
-    }
-    if (has_l) {
-        static std::mutex mu;
-        static std::unordered_set<std::string> warned;
-        std::lock_guard<std::mutex> lk(mu);
-        if (warned.insert(legacy).second) {
-            LLAMA_LOG_WARN("%s: legacy env var %s is deprecated; use %s instead\n",
-                __func__, legacy, primary);
-        }
-        return l;
-    }
-    return nullptr;
-}
+// Single out-of-line definition in llama-impl.cpp avoids per-TU duplicate state.
+const char * sandrune_getenv_with_legacy(const char * primary, const char * legacy);
 
 // TODO: rename to llama_format ?
 LLAMA_ATTRIBUTE_FORMAT(1, 2)

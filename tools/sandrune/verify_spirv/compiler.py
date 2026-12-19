@@ -25,7 +25,6 @@ def default_cache_dir() -> Path:
     return Path(os.environ.get("TMPDIR", "/tmp")) / "sandrune-verify-spirv-cache"
 
 
-DEFAULT_CACHE_DIR = Path("/tmp/sandrune-verify-spirv-cache")
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SHADER_DIR = REPO_ROOT / "ggml" / "src" / "ggml-vulkan" / "vulkan-shaders"
 

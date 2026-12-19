@@ -27,7 +27,7 @@ from .hardware_eval import (
     MAX_INTEL_UMA_MIB,
     MAX_RTX2060_VRAM_MIB,
     MIN_INTEL_HOST_AVAIL_MIB,
-    REMOTE_HOST,
+    get_remote_host,
     assert_safe_target,
     check_remote_safety,
     estimate_vram_mib,
@@ -76,9 +76,10 @@ def _build_provenance_sha256(patch_path: Path, repo_root: Path = REPO_ROOT) -> s
 
 def _sync_and_build_remote(
     patch_path: Path,
-    host: str = REMOTE_HOST,
+    host: Optional[str] = None,
     verify_root: str = REMOTE_VERIFY_ROOT,
 ) -> str:
+    host = host if host is not None else get_remote_host()
     assert_safe_target(host, 1)
     if not patch_path.is_file() or not patch_path.read_text(encoding="utf-8").strip():
         raise RuntimeError(f"Patch missing or empty: {patch_path}")
@@ -338,10 +339,11 @@ def run_kill_gate_verification(
     patch_path: Path = DEFAULT_PATCH_PATH,
     receipt_path: Path = DEFAULT_RECEIPT_PATH,
     archive_path: Path = DEFAULT_ARCHIVE_PATH,
-    host: str = REMOTE_HOST,
+    host: Optional[str] = None,
     skip_build: bool = False,
 ) -> Dict[str, Any]:
     """Run real test-backend-ops correctness + interleaved ABBA perf verification bound to exported winners."""
+    host = host if host is not None else get_remote_host()
     assert_safe_target(host, 1)
     archive = ConstrainedMapElitesArchive.load(archive_path)
     winners = get_verified_turing_winners(archive, min_speedup_pct=5.0)
@@ -665,10 +667,11 @@ def run_intel_kill_gate_verification(
     patch_path: Path = DEFAULT_INTEL_PATCH_PATH,
     receipt_path: Path = DEFAULT_INTEL_RECEIPT_PATH,
     archive_path: Path = DEFAULT_ARCHIVE_PATH,
-    host: str = REMOTE_HOST,
+    host: Optional[str] = None,
     skip_build: bool = False,
 ) -> Dict[str, Any]:
     """Run real test-backend-ops correctness + interleaved ABBA + spill elimination Kill Gate on Intel UHD Gen9 Vulkan0."""
+    host = host if host is not None else get_remote_host()
     assert_safe_target(host, 0)
     archive = ConstrainedMapElitesArchive.load(archive_path)
     winners = get_verified_intel_gen9_winners(archive, min_speedup_pct=5.0)

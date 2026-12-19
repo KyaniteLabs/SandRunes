@@ -467,6 +467,71 @@ final class SandruneKitTests: XCTestCase {
         XCTAssertEqual(slcMetrics.vernierFraction, 0.0, accuracy: 1e-6)
     }
 
+    func testSharedMeshSSRFVectorsLive() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // SandruneKitTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // ios
+            .deletingLastPathComponent() // mobile
+            .deletingLastPathComponent() // repo root
+        let vecURL = repoRoot.appendingPathComponent("tests/mesh_ssrf_vectors.json")
+        let vecData = try Data(contentsOf: vecURL)
+        guard let root = try JSONSerialization.jsonObject(with: vecData) as? [String: Any] else {
+            XCTFail("tests/mesh_ssrf_vectors.json must be a JSON object")
+            return
+        }
+
+        let allowed = root["allowed_hosts"] as? [[String: Any]] ?? []
+        XCTAssertFalse(allowed.isEmpty, "allowed_hosts must be non-empty")
+        for entry in allowed {
+            let input = entry["input"] as? String ?? ""
+            let expectedCanon = entry["canonical"] as? String ?? ""
+            let expectedTransport = entry["transport"] as? String ?? ""
+            let res = try SandruneMeshValidator.classifyHost(input)
+            XCTAssertEqual(res.host, expectedCanon, "canonical host mismatch for \(input)")
+            let actualTransport: String
+            switch res.transport {
+            case .loopback: actualTransport = "loopback"
+            case .lan: actualTransport = "lan"
+            case .tailnet: actualTransport = "tailnet"
+            }
+            XCTAssertEqual(actualTransport, expectedTransport, "transport mismatch for \(input)")
+        }
+
+        let rejected = root["rejected_hosts"] as? [String] ?? []
+        XCTAssertFalse(rejected.isEmpty, "rejected_hosts must be non-empty")
+        for bad in rejected {
+            XCTAssertThrowsError(try SandruneMeshValidator.classifyHost(bad), "expected reject for \(bad)")
+        }
+
+        let peerIDs = root["peer_ids"] as? [[String: Any]] ?? []
+        XCTAssertFalse(peerIDs.isEmpty, "peer_ids must be non-empty")
+        for entry in peerIDs {
+            let host = entry["host"] as? String ?? ""
+            let port = entry["port"] as? Int ?? 0
+            let expected = entry["expected"] as? String ?? ""
+            XCTAssertEqual(SandruneMeshValidator.peerID(host: host, port: port), expected, "peerID mismatch for \(host):\(port)")
+        }
+
+        let framingRejected = root["http_framing_rejected"] as? [[String: Any]] ?? []
+        XCTAssertFalse(framingRejected.isEmpty, "http_framing_rejected must be non-empty")
+        for entry in framingRejected {
+            let method = entry["method"] as? String ?? ""
+            let path = entry["path"] as? String ?? ""
+            let hostHeader = entry["host_header"] as? String ?? ""
+            let headers = entry["headers"] as? [String: String] ?? [:]
+            XCTAssertThrowsError(
+                try SandruneMeshValidator.validateHTTPRequestFraming(
+                    method: method,
+                    path: path,
+                    hostHeader: hostHeader,
+                    headers: headers
+                ),
+                "expected framing reject for \(method) \(path)"
+            )
+        }
+    }
+
 #if canImport(SwiftUI)
     @MainActor
     func testViewModelClearsLoadedModelIDWhenReplacementLoadFails() async {
