@@ -898,8 +898,8 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         const uint ib = idx / 16;
         const uint iqs = idx & 0xfu;
 
-        const FLOAT_TYPE d  = FLOAT_TYPE(a_q1_0.data[ib].d);
-        const uint bits = uint(a_q1_0.data[ib].qs[iqs]);
+        const FLOAT_TYPE d  = FLOAT_TYPE(a_q1_0_p16.data[ib].d);
+        const uint bits = uint(a_q1_0_p16.data[ib].qs[iqs / 2]) >> (8 * (iqs & 1));
 
 #ifdef FLOAT16
         const uint dd = packFloat2x16(f16vec2(d, d));

@@ -163,7 +163,7 @@ struct block_q8_0_sb8 {
     uvec2     qs[32];
     float16_t d[8];
 };
-layout (binding = 0) readonly buffer BUF_Q1_0     { block_q1_0 data[];     } a_q1_0;
+layout (binding = 0) readonly buffer BUF_Q1_0_P16 { block_q1_0_packed16 data[]; } a_q1_0_p16;
 layout (binding = 0) readonly buffer BUF_Q1_0_SB8 { block_q1_0_sb8 data[]; } a_q1_0_sb8;
 layout (binding = 0) readonly buffer BUF_Q4_0_SB8     { block_q4_0_sb8 data[];     } a_q4_0_sb8;
 layout (binding = 0) readonly buffer BUF_Q4_0_SB8_U32 { block_q4_0_sb8_u32 data[]; } a_q4_0_sb8_u32;
