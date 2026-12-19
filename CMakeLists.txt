@@ -276,7 +276,9 @@ if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
     add_subdirectory(tools)
 endif()
 
-if (LLAMA_BUILD_APP)
+# The app links the server/cli impl libraries, which only exist when
+# LLAMA_BUILD_SERVER is ON, so it must not be configured without them.
+if (LLAMA_BUILD_APP AND LLAMA_BUILD_SERVER)
     add_subdirectory(app)
 endif()
 
