@@ -108,6 +108,9 @@ def _clean(data, *, keep_whitespace=False):
 
 def format_observation(report: dict, max_bytes: int = 8192) -> str:
     """Serialize a Code Mode execution report into valid, bounded JSON without mid-string slicing."""
+    header = "Observation\n"
+    header_bytes = len(header.encode("utf-8"))
+    payload_budget = max(0, max_bytes - header_bytes)
     obs = {
         "error": report.get("error"),
         "stdout": report.get("stdout", ""),
@@ -116,11 +119,11 @@ def format_observation(report: dict, max_bytes: int = 8192) -> str:
         "truncated": bool(report.get("truncated", False)),
     }
     encoded = _json(obs)
-    if len(encoded) <= max_bytes:
-        return "Observation\n" + encoded
+    if len(encoded.encode("utf-8")) <= payload_budget:
+        return header + encoded
     obs["truncated"] = True
     # Shrink largest fields cleanly while preserving valid JSON.
-    budget = max(256, max_bytes - 192)
+    budget = max(256, payload_budget - 192)
     if isinstance(obs["result"], str) and len(obs["result"]) > budget // 3:
         obs["result"] = obs["result"][: budget // 3]
     elif obs["result"] is not None:
@@ -132,7 +135,7 @@ def format_observation(report: dict, max_bytes: int = 8192) -> str:
         if isinstance(val, str) and len(val) > budget // 3:
             obs[field] = val[: budget // 3]
     encoded = _json(obs)
-    while len(encoded) > max_bytes:
+    while len(encoded.encode("utf-8")) > payload_budget:
         # Progressively halve remaining string fields until valid JSON fits.
         shrank = False
         for field in ("stdout", "stderr", "result", "error"):
@@ -142,12 +145,18 @@ def format_observation(report: dict, max_bytes: int = 8192) -> str:
                 shrank = True
         if not shrank:
             obs["result"] = None
-            obs["stdout"] = str(obs.get("stdout") or "")[:128]
-            obs["stderr"] = str(obs.get("stderr") or "")[:128]
-            encoded = _json(obs)
+            for cap in (128, 64, 32, 16, 8, 4, 0):
+                obs["stdout"] = str(obs.get("stdout") or "")[:cap]
+                obs["stderr"] = str(obs.get("stderr") or "")[:cap]
+                if obs.get("error") is not None:
+                    obs["error"] = str(obs["error"])[:cap]
+                encoded = _json(obs)
+                if len(encoded.encode("utf-8")) <= payload_budget:
+                    break
             break
         encoded = _json(obs)
-    return "Observation\n" + encoded
+    out = header + encoded
+    return out
 
 
 def _json(value):
@@ -748,6 +757,11 @@ def _worker():
         mcp_sdk = SimpleNamespace(**{name: functools.partial(rpc, f"mcp.{name}") for name in _MCP_METHODS})
         scope = dict(request["state"], sr=sdk, mcp=mcp_sdk, __builtins__=builtins)
         seccomp_active = bool(_restrict_linux())
+        if not seccomp_active and not bool(request.get("allow_unsandboxed", False)):
+            raise RuntimeError(
+                "OS syscall sandbox (Linux seccomp-BPF) is unavailable on this platform/architecture; "
+                "set SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE=1 to explicitly allow unsandboxed execution"
+            )
         program, assigns_result = _compile(request["code"], attrs)
         exec(program, scope)
         if "__result" in scope:
@@ -896,8 +910,10 @@ def _run_worker(request, handlers, calls, max_calls, deadline):
             env=env, cwd=cwd, start_new_session=True, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         ) as proc:
+            serve_thread = None
             try:
-                threading.Thread(target=serve, daemon=True).start()
+                serve_thread = threading.Thread(target=serve, daemon=True)
+                serve_thread.start()
                 started = True
                 if not done.wait(max(0, deadline - time.monotonic())):
                     raise TimeoutError("Code Mode timeout")
@@ -914,7 +930,19 @@ def _run_worker(request, handlers, calls, max_calls, deadline):
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
                     except ProcessLookupError:
-                        proc.wait()
+                        pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if serve_thread is not None:
+                    serve_thread.join(timeout=2.0)
+                for stream in (proc.stdin, proc.stdout):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
     finally:
         if not started:
             release_slot()
@@ -976,8 +1004,9 @@ def execute_code(code: str, *, host_handlers: dict[str, Callable] | None = None,
             _active_sessions[session_id] = _active_sessions.get(session_id, 0) + 1
     else:
         state = {}
+    allow_unsandboxed = os.environ.get("SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE") == "1"
     request = dict(code=code, memory=max_mem_mb, seconds=timeout_s, output=max_output_chars,
-                   state=state, persist=session_id is not None)
+                   state=state, persist=session_id is not None, allow_unsandboxed=allow_unsandboxed)
     calls = []
     data = dict(stdout="", stderr="", result=None, error=None, truncated=False, seccomp=False)
     try:

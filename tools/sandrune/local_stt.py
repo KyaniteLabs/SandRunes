@@ -1,5 +1,6 @@
 """Offline, in-memory 16 kHz mono PCM dictation for the GUI and terminal."""
 
+from collections import OrderedDict
 import json
 import os
 import queue
@@ -16,8 +17,14 @@ def merge_draft_and_transcript(original, finalized, interim):
     return original + separator + tail
 
 
-_models = {}
+_MAX_CACHED_MODELS = 2
+_models = OrderedDict()
 _model_lock = threading.Lock()
+
+
+def clear_model_cache():
+    with _model_lock:
+        _models.clear()
 
 
 class Recognizer:
@@ -29,9 +36,13 @@ class Recognizer:
         import vosk
         model_dir = Path(path).resolve()
         with _model_lock:
-            if model_dir not in _models:
+            if model_dir in _models:
+                _models.move_to_end(model_dir)
+            else:
                 vosk.SetLogLevel(-1)
                 _models[model_dir] = vosk.Model(model_path=path)
+                while len(_models) > _MAX_CACHED_MODELS:
+                    _models.popitem(last=False)
             self.model = _models[model_dir]
         self.decoder = vosk.KaldiRecognizer(self.model, 16000)
 

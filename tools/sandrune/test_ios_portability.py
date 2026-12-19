@@ -484,6 +484,55 @@ class TestIOSWorkflowSupplyChainAndASCII(unittest.TestCase):
                 f"Non-ASCII byte(s) found in {path.relative_to(REPO)}",
             )
 
+    def test_thermal_gate_mutex_and_native_stress_test(self) -> None:
+        import shutil
+        import tempfile
+
+        header = (IOS_DIR / "src" / "ThermalGate.hpp").read_text(encoding="utf-8")
+        self.assertIn("std::mutex", header)
+        self.assertIn("std::lock_guard<std::mutex>", header)
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if cxx is not None:
+            test_cpp = IOS_DIR / "Tests" / "Native" / "thermal.cpp"
+            with tempfile.TemporaryDirectory() as td:
+                exe = Path(td) / "thermal_test"
+                res = subprocess.run(
+                    [cxx, "-std=c++17", "-pthread", "-Wall", "-Wextra", str(test_cpp), "-o", str(exe)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                run_res = subprocess.run([str(exe)], capture_output=True, text=True)
+                self.assertEqual(run_res.returncode, 0, run_res.stderr)
+
+    def test_mesh_ssrf_vectors_and_swift_parity_guards(self) -> None:
+        import json
+
+        vec_path = REPO / "tests" / "mesh_ssrf_vectors.json"
+        self.assertTrue(vec_path.is_file(), f"Missing shared vectors: {vec_path}")
+        raw_vec = vec_path.read_bytes()
+        self.assertFalse(any(b >= 128 for b in raw_vec), "mesh_ssrf_vectors.json must be strict ASCII")
+        vectors = json.loads(raw_vec.decode("utf-8"))
+        self.assertGreaterEqual(len(vectors["allowed_hosts"]), 10)
+        self.assertGreaterEqual(len(vectors["rejected_hosts"]), 15)
+        self.assertGreaterEqual(len(vectors["peer_ids"]), 4)
+        self.assertGreaterEqual(len(vectors["http_framing_rejected"]), 4)
+
+        mesh_swift = (IOS_DIR / "Sources" / "SandruneKit" / "Mesh" / "SandruneMesh.swift").read_text(encoding="utf-8")
+        self.assertNotIn("0xcbf29ce484222325", mesh_swift, "FNV-1a fallback must be removed")
+        self.assertIn("private static func sha256Bytes(", mesh_swift)
+        self.assertIn('"%"', mesh_swift)
+        self.assertIn("validateHTTPRequestFraming(", mesh_swift)
+        guard_idx = mesh_swift.index("try SandruneMeshValidator.validateHTTPRequestFraming(")
+        interp_idx = mesh_swift.index('var reqText = "\\(method) \\(path) HTTP/1.1')
+        self.assertLess(guard_idx, interp_idx)
+
+        tests_swift = TESTS_SWIFT.read_text(encoding="utf-8")
+        self.assertIn("validateHTTPRequestFraming", tests_swift)
+        self.assertIn("fe80::1%eth0", tests_swift)
+        for case in vectors["peer_ids"][:2]:
+            self.assertIn(case["expected"], tests_swift)
+
 
 if __name__ == "__main__":
     # Honor PYTHONDONTWRITEBYTECODE cleanly when run directly.

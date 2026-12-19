@@ -3711,5 +3711,48 @@ class TestMetalEvolution(unittest.TestCase):
             self.assertIn(expected, output.getvalue())
 
 
+class TestMapElitesAtomicSave(unittest.TestCase):
+    def test_concurrent_saves_and_error_cleanup(self) -> None:
+        import os
+        import threading
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            arch_path = Path(td) / "archive.json"
+            errors: list[Exception] = []
+
+            def writer(worker_id: int) -> None:
+                try:
+                    for i in range(15):
+                        arch = ConstrainedMapElitesArchive()
+                        arch.abba_receipts[f"w{worker_id}_{i}"] = {"ok": True, "i": i}
+                        arch.save(arch_path)
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=writer, args=(w,)) for w in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+
+            self.assertEqual(errors, [])
+            loaded = ConstrainedMapElitesArchive.load(arch_path)
+            self.assertTrue(loaded.abba_receipts)
+            leftover_tmps = list(Path(td).glob("*.tmp"))
+            self.assertEqual(leftover_tmps, [])
+
+            # Inject os.replace failure: must clean up temp file and preserve existing archive.
+            before_bytes = arch_path.read_bytes()
+            other = ConstrainedMapElitesArchive()
+            other.abba_receipts["corrupt"] = {"ok": False}
+            with patch("tools.sandrune.evolve.map_elites.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    other.save(arch_path)
+            self.assertEqual(arch_path.read_bytes(), before_bytes)
+            self.assertEqual(list(Path(td).glob("*.tmp")), [])
+            self.assertFalse(os.path.exists(arch_path.with_suffix(".tmp")))
+
+
 if __name__ == "__main__":
     unittest.main()

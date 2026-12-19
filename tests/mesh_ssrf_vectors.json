@@ -1,0 +1,115 @@
+{
+  "version": 1,
+  "allowed_hosts": [
+    {"input": "127.0.0.1", "canonical": "127.0.0.1", "transport": "loopback"},
+    {"input": "localhost", "canonical": "localhost", "transport": "loopback"},
+    {"input": "::1", "canonical": "::1", "transport": "loopback"},
+    {"input": "192.168.1.42", "canonical": "192.168.1.42", "transport": "lan"},
+    {"input": "10.0.0.12", "canonical": "10.0.0.12", "transport": "lan"},
+    {"input": "172.20.10.4", "canonical": "172.20.10.4", "transport": "lan"},
+    {"input": "100.64.0.5", "canonical": "100.64.0.5", "transport": "tailnet"},
+    {"input": "100.127.255.254", "canonical": "100.127.255.254", "transport": "tailnet"},
+    {"input": "fd7a:115c:a1e0::42", "canonical": "fd7a:115c:a1e0::42", "transport": "tailnet"},
+    {"input": "fd12:3456:789a::1", "canonical": "fd12:3456:789a::1", "transport": "lan"},
+    {"input": "::ffff:192.168.1.10", "canonical": "192.168.1.10", "transport": "lan"},
+    {"input": "studio.local", "canonical": "studio.local", "transport": "lan"},
+    {"input": "STUDIO.LOCAL.", "canonical": "studio.local", "transport": "lan"},
+    {"input": "m4-air.tail1234.ts.net", "canonical": "m4-air.tail1234.ts.net", "transport": "tailnet"}
+  ],
+  "rejected_hosts": [
+    "",
+    "169.254.169.254",
+    "fe80::1",
+    "fe80::1%eth0",
+    "fd12:3456:789a::1%lo0",
+    "studio.local%2f",
+    "::ffff:169.254.169.254",
+    "::ffff:8.8.8.8",
+    "8.8.8.8",
+    "1.1.1.1",
+    "0.0.0.0",
+    "::",
+    "224.0.0.251",
+    "ff02::1",
+    "100.63.255.255",
+    "100.128.0.1",
+    "fd:1::1",
+    "evil.example",
+    "127.0.0.1@evil.example",
+    "192.168.1.1/admin",
+    "192.168.1.1?x=1",
+    "192.168.1.1#frag",
+    "192.168.1.1\\evil",
+    "192.168.1.1\r\nX-Inject: 1",
+    "192.168.1.1\nX-Inject: 1"
+  ],
+  "peer_ids": [
+    {"host": "127.0.0.1", "port": 8080, "expected": "peer-b678fa77dde4"},
+    {"host": "192.168.1.42", "port": 8080, "expected": "peer-3f52eec8f577"},
+    {"host": "100.64.1.9", "port": 8081, "expected": "peer-710c8f8240f0"},
+    {"host": "fd7a:115c:a1e0::42", "port": 8080, "expected": "peer-c53c74f4952b"},
+    {"host": "studio.local", "port": 8081, "expected": "peer-c0dba446df59"},
+    {"host": "m4-air.tail1234.ts.net", "port": 8080, "expected": "peer-ab15287edb87"}
+  ],
+  "dns_pinning_cases": [
+    {
+      "name": "single_ipv4_default",
+      "host": "studio.local",
+      "port": 8081,
+      "resolved_ips": ["192.168.1.77"],
+      "expected_pinned_ip": null,
+      "expect_ok": true,
+      "expect_pinned_ip": "192.168.1.77"
+    },
+    {
+      "name": "dual_stack_prefers_ipv4",
+      "host": "studio.local",
+      "port": 8081,
+      "resolved_ips": ["fd12:3456:789a::77", "192.168.1.77"],
+      "expected_pinned_ip": null,
+      "expect_ok": true,
+      "expect_pinned_ip": "192.168.1.77"
+    },
+    {
+      "name": "dual_stack_accepts_ipv6_pin",
+      "host": "studio.local",
+      "port": 8081,
+      "resolved_ips": ["192.168.1.77", "fd12:3456:789a::77"],
+      "expected_pinned_ip": "fd12:3456:789a::77",
+      "expect_ok": true,
+      "expect_pinned_ip": "fd12:3456:789a::77"
+    },
+    {
+      "name": "multi_ipv4_accepts_secondary_pin",
+      "host": "studio.local",
+      "port": 8081,
+      "resolved_ips": ["192.168.1.77", "192.168.1.78"],
+      "expected_pinned_ip": "192.168.1.78",
+      "expect_ok": true,
+      "expect_pinned_ip": "192.168.1.78"
+    },
+    {
+      "name": "mismatched_pin_rejected",
+      "host": "studio.local",
+      "port": 8081,
+      "resolved_ips": ["192.168.1.77", "192.168.1.78"],
+      "expected_pinned_ip": "192.168.1.99",
+      "expect_ok": false
+    },
+    {
+      "name": "split_dns_metadata_rejected_even_with_valid_pin",
+      "host": "split.local",
+      "port": 8080,
+      "resolved_ips": ["192.168.1.50", "169.254.169.254"],
+      "expected_pinned_ip": "192.168.1.50",
+      "expect_ok": false
+    }
+  ],
+  "http_framing_rejected": [
+    {"method": "GET\r\nEvil: 1", "path": "/health", "host_header": "studio.local:8080", "headers": {}},
+    {"method": "GET", "path": "/health HTTP/1.1\r\nX-Inj: 1", "host_header": "studio.local:8080", "headers": {}},
+    {"method": "GET", "path": "/health", "host_header": "studio.local\r\nX-Inj: 1", "headers": {}},
+    {"method": "GET", "path": "/health", "host_header": "studio.local:8080", "headers": {"X-Bad\r\nKey": "v"}},
+    {"method": "GET", "path": "/health", "host_header": "studio.local:8080", "headers": {"Authorization": "Bearer abc\r\nX-Inj: 1"}}
+  ]
+}

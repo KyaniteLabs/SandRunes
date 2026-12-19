@@ -4,10 +4,12 @@
 #include <mutex>
 
 class ThermalGate {
+    std::mutex mu_;
     bool hot = false;
     double since = -1.0;
 public:
     int check(int state, double now) {
+        std::lock_guard<std::mutex> lock(mu_);
         if (state < 0 || state >= 2) {
             hot = true;
             since = -1.0;

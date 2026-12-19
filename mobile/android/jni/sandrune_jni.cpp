@@ -175,10 +175,13 @@ jstring make_jstring_from_utf8(JNIEnv* env, const std::string& utf8) {
     return env->NewString(utf16.data(), static_cast<jsize>(utf16.size()));
 }
 
+std::recursive_mutex& env_init_mutex();
+
 class ScopedEnvVar {
 public:
     explicit ScopedEnvVar(const char* name) : name_(name ? name : "") {
         if (!name_.empty()) {
+            std::lock_guard<std::recursive_mutex> lock(env_init_mutex());
             const char* cur = std::getenv(name_.c_str());
             if (cur != nullptr) {
                 had_prev_ = true;
@@ -192,12 +195,14 @@ public:
 
     void set(const std::string& value) {
         if (!name_.empty()) {
+            std::lock_guard<std::recursive_mutex> lock(env_init_mutex());
             setenv(name_.c_str(), value.c_str(), 1);
         }
     }
 
     void unset() {
         if (!name_.empty()) {
+            std::lock_guard<std::recursive_mutex> lock(env_init_mutex());
             unsetenv(name_.c_str());
         }
     }
@@ -206,6 +211,7 @@ public:
         if (name_.empty()) {
             return;
         }
+        std::lock_guard<std::recursive_mutex> lock(env_init_mutex());
         if (had_prev_) {
             setenv(name_.c_str(), prev_val_.c_str(), 1);
         } else {
@@ -394,8 +400,8 @@ SessionRegistry& session_registry() {
     return reg;
 }
 
-std::mutex& env_init_mutex() {
-    static std::mutex mu;
+std::recursive_mutex& env_init_mutex() {
+    static std::recursive_mutex mu;
     return mu;
 }
 
@@ -508,7 +514,7 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeInit(
 
         auto session = std::make_shared<SandruneSession>();
         {
-            std::lock_guard<std::mutex> env_lock(env_init_mutex());
+            std::lock_guard<std::recursive_mutex> env_lock(env_init_mutex());
             ScopedEnvVar guard_kyanite_engram("KYANITE_ENGRAM_PATH");
             ScopedEnvVar guard_lfm2_engram("LFM2_ENGRAM_ADAPTER");
             if (!engram_path.empty()) {

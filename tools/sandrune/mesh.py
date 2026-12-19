@@ -314,6 +314,23 @@ def _atomic_write_json_0600(path: Path, payload: dict[str, Any]) -> None:
         pass
 
 
+def _serialize_peer(peer: dict[str, Any]) -> dict[str, Any]:
+    """Serialize a saved peer record consistently across add/update and remove."""
+    return {
+        k: v
+        for k, v in {
+            "id": peer["id"],
+            "host": peer["host"],
+            "port": peer["port"],
+            "scheme": peer["scheme"],
+            "name": peer["name"],
+            "token": peer.get("token"),
+            "pinned_ip": peer.get("pinned_ip"),
+        }.items()
+        if v is not None
+    }
+
+
 def save_mesh_peer(
     host: str,
     port: int = MESH_DEFAULT_PORT,
@@ -364,22 +381,7 @@ def save_mesh_peer(
             "token": clean_tok,
             "pinned_ip": resolved_pin,
         })
-    serial = [
-        {
-            k: v
-            for k, v in {
-                "id": p["id"],
-                "host": p["host"],
-                "port": p["port"],
-                "scheme": p["scheme"],
-                "name": p["name"],
-                "token": p.get("token"),
-                "pinned_ip": p.get("pinned_ip"),
-            }.items()
-            if v is not None
-        }
-        for p in peers
-    ]
+    serial = [_serialize_peer(p) for p in peers]
     _atomic_write_json_0600(cfg, {"version": 1, "peers": serial})
     return {
         "id": ep["id"],
@@ -413,21 +415,7 @@ def remove_mesh_peer(target: str, path: Path | None = None) -> bool:
     ]
     if len(kept) == len(peers):
         return False
-    serial = [
-        {
-            k: v
-            for k, v in {
-                "id": p["id"],
-                "host": p["host"],
-                "port": p["port"],
-                "scheme": p["scheme"],
-                "name": p["name"],
-                "token": p.get("token"),
-            }.items()
-            if v is not None
-        }
-        for p in kept
-    ]
+    serial = [_serialize_peer(p) for p in kept]
     _atomic_write_json_0600(cfg, {"version": 1, "peers": serial})
     return True
 
@@ -1009,15 +997,28 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
-def resolve_and_pin_mesh_host(host: str, port: int, *, scheme: str = "http") -> dict[str, Any]:
+def resolve_and_pin_mesh_host(
+    host: str,
+    port: int,
+    *,
+    scheme: str = "http",
+    expected_pinned_ip: str | None = None,
+) -> dict[str, Any]:
     """
     Validate a mesh endpoint and, when the host is a .local/.ts.net hostname,
     resolve DNS once, validate EVERY returned IP through classify_mesh_host()
     (blocking rogue mDNS / split-DNS / metadata rebinding), and return the
     pinned numeric IP plus canonical Host header value.
+    When expected_pinned_ip is provided, accept it if present anywhere in the
+    validated address list (matching iOS/Android pin semantics).
     """
     ep = validate_mesh_endpoint(host, port, scheme=scheme)
     canon = ep["host"]
+    norm_expected: str | None = None
+    if expected_pinned_ip is not None and expected_pinned_ip.strip():
+        exp_host, _ = classify_mesh_host(expected_pinned_ip.strip())
+        ipaddress.ip_address(exp_host)
+        norm_expected = exp_host
     if canon == "localhost":
         pinned_ip = "127.0.0.1"
     else:
@@ -1044,8 +1045,20 @@ def resolve_and_pin_mesh_host(host: str, port: int, *, scheme: str = "http") -> 
                     validated_ips.append(resolved_ip)
             if not validated_ips:
                 raise ValueError(f"mesh host {canon!r} resolved to no usable addresses")
-            ipv4s = [addr for addr in validated_ips if ":" not in addr]
-            pinned_ip = ipv4s[0] if ipv4s else validated_ips[0]
+            if norm_expected is not None:
+                if norm_expected not in validated_ips:
+                    raise ValueError(
+                        f"mesh host {canon!r} pinned IP mismatch (expected {norm_expected}, got {validated_ips})"
+                    )
+                pinned_ip = norm_expected
+            else:
+                ipv4s = [addr for addr in validated_ips if ":" not in addr]
+                pinned_ip = ipv4s[0] if ipv4s else validated_ips[0]
+
+    if norm_expected is not None and pinned_ip != norm_expected:
+        raise ValueError(
+            f"mesh host {canon!r} pinned IP mismatch (expected {norm_expected}, got {pinned_ip})"
+        )
 
     default_port = 443 if ep["scheme"] == "https" else 80
     host_part = f"[{canon}]" if ":" in canon else canon
