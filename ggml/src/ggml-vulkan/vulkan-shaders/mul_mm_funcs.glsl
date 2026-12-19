@@ -261,6 +261,29 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
             data_a_packed16[ib].qs[33 + 2 * ib32]
         ));
     }
+#if defined(FLOAT16)
+    // Zero-i2f fp16 decode keeping 1 KB iq3xxs_grid (0 extra shmem):
+    // 0x5C00 = 256.0 in fp16 (LSB = 0.25), exact for all grid bytes [4..62].
+    const f16vec2 db2 = f16vec2(float16_t(d * fma(float(signs >> 28u), 2.0, 1.0)));
+    const uint32_t sign7 = bitfieldExtract(signs, 7 * int(iqs_in32), 7);
+    const uint sign8 = sign7 | ((uint(bitCount(sign7)) & 1u) << 7u);
+    const uint g0 = iq3xxs_grid[qs16 & 0xFFu];
+    const uint g1 = iq3xxs_grid[qs16 >> 8u];
+    const f16vec2 c256 = f16vec2(-256.0);
+    const f16vec2 m01 = unpackFloat2x16(((g0 & 0x000000FFu) | ((g0 & 0x0000FF00u) << 8u)) | 0x5C005C00u) + c256;
+    const f16vec2 m23 = unpackFloat2x16((((g0 >> 16u) & 0x000000FFu) | ((g0 >> 8u) & 0x00FF0000u)) | 0x5C005C00u) + c256;
+    const f16vec2 m45 = unpackFloat2x16(((g1 & 0x000000FFu) | ((g1 & 0x0000FF00u) << 8u)) | 0x5C005C00u) + c256;
+    const f16vec2 m67 = unpackFloat2x16((((g1 >> 16u) & 0x000000FFu) | ((g1 >> 8u) & 0x00FF0000u)) | 0x5C005C00u) + c256;
+    const uint s01 = ((sign8 &   1u) << 15u) | ((sign8 &   2u) << 30u);
+    const uint s23 = ((sign8 &   4u) << 13u) | ((sign8 &   8u) << 28u);
+    const uint s45 = ((sign8 &  16u) << 11u) | ((sign8 &  32u) << 26u);
+    const uint s67 = ((sign8 &  64u) <<  9u) | ((sign8 & 128u) << 24u);
+
+    store_a(col, k_pair + 0, db2 * unpackFloat2x16(packFloat2x16(m01) ^ s01));
+    store_a(col, k_pair + 1, db2 * unpackFloat2x16(packFloat2x16(m23) ^ s23));
+    store_a(col, k_pair + 2, db2 * unpackFloat2x16(packFloat2x16(m45) ^ s45));
+    store_a(col, k_pair + 3, db2 * unpackFloat2x16(packFloat2x16(m67) ^ s67));
+#else
     const float db = d * 0.5 * (0.5 + float(signs >> 28));
     const uint32_t sign7 = bitfieldExtract(signs, 7 * int(iqs_in32), 7);
     const uint sign8 = sign7 | (uint(bitCount(sign7)) << 7);
@@ -275,6 +298,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
     store_a(col, k_pair + 2, FLOAT_TYPEV2(v1.xy));
     store_a(col, k_pair + 3, FLOAT_TYPEV2(v1.zw));
+#endif
 #else
     const uint ib = idx / 64;
     const uint iqs = idx % 64;
