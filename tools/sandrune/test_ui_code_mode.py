@@ -1048,13 +1048,13 @@ class TestWebGuiBundle(unittest.TestCase):
             "Copy launch", "'sph3_kv'", "'iq4_nl'",
         ):
             self.assertIn(token, text, f"Missing Recommend panel hook: {token}")
-        # Code Mode workspace (upgraded Prompt Runner tab)
+        # Unified Chat + Sandbox Python workspace + MCP Bridge hooks
         for token in (
-            "codeModeView", "Code Mode", "Prompt Runner", "/api/code/sdk", "/api/code/exec", "/api/code/agent",
-            "Sandbox Python", "Pi Agent", "Direct Prompt", "data-cm-mode=\"${m[0]}\"", "['exec','Sandbox Python'",
-            "['agent','Pi Agent'", "['prompt','Direct Prompt'",
-            "data-recipe=", "data-cm=\"code\"", "data-cm=\"goal\"", "data-cm=\"timeout\"", "data-cm=\"turns\"", "cm-reset", "cm-run", "cm-agent",
-            "sr SDK quick reference", "codeReceiptHtml", "agentTraceHtml", "Capability audit", "Reset session", "Run code", "Run agent",
+            "codeModeView", "Code Mode", "/api/code/sdk", "/api/code/exec", "/api/mcp",
+            "Sandbox Python", "Auto Code Mode", "MCP Bridge", "data-cm-mode=\"${m[0]}\"",
+            "['prompt','Chat','Unified + Auto Code Mode']", "['exec','Sandbox Python','POST /api/code/exec']",
+            "data-recipe=", "data-cm=\"code\"", "data-cm=\"timeout\"", "data-cm=\"turns\"", "cm-reset", "cm-run",
+            "sr + mcp SDK quick reference", "codeReceiptHtml", "chatStepCardsHtml", "Capability audit", "Reset session", "Run code",
             "e.key==='Tab'", "ctrlKey||e.metaKey", "textContent", "JSON.stringify",
         ):
             self.assertIn(token, text, f"Missing Code Mode hook: {token}")

@@ -1171,6 +1171,7 @@ class LiveProbeProvider:
 
 
 _mesh_import_lock = threading.Lock()
+_mcp_import_lock = threading.Lock()
 
 
 @functools.lru_cache(maxsize=1)
@@ -1180,6 +1181,20 @@ def _load_mesh_module():
             path = Path(directory) / "mesh.py"
             if path.is_file():
                 spec = importlib.util.spec_from_file_location("_sandrune_mesh", path)
+                if spec and spec.loader:
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    return module
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _load_mcp_bridge_module():
+    with _mcp_import_lock:
+        for directory in _code_mode_search_dirs():
+            path = Path(directory) / "mcp_bridge.py"
+            if path.is_file():
+                spec = importlib.util.spec_from_file_location("_sandrune_mcp_bridge", path)
                 if spec and spec.loader:
                     module = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(module)
@@ -1367,6 +1382,10 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
                 refresh = (qs.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
                 self._send_json(200, srv.provider.get_peers(refresh=refresh), head_only=head_only)
+            elif route == "/api/mcp":
+                bridge = _load_mcp_bridge_module()
+                servers = bridge.list_mcp_servers_public() if bridge is not None else []
+                self._send_json(200, {"servers": servers, "count": len(servers)}, head_only=head_only)
             elif route == "/api/evolve":
                 self._send_json(200, srv.provider.get_evolve(), head_only=head_only)
             elif route == "/api/recommend":
@@ -1406,7 +1425,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                     )
                     return
                 self._send_json(200, manifest, head_only=head_only)
-            elif route in CODE_POST_ROUTES or route in ("/api/chat/stream", "/api/peers"):
+            elif route in CODE_POST_ROUTES or route in ("/api/chat/stream", "/api/peers", "/api/mcp"):
                 self._send_json(
                     405,
                     {"error": "method_not_allowed", "detail": "This route requires POST with a JSON body"},
@@ -1464,7 +1483,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             405,
             {
                 "error": "method_not_allowed",
-                "detail": "Only /api/chat/stream, /api/code/exec, /api/code/agent and /api/stt/* accept POST",
+                "detail": "Only /api/chat/stream, /api/peers, /api/mcp, /api/code/exec, /api/code/agent and /api/stt/* accept POST",
             },
             extra_headers={"Allow": "GET, HEAD"},
         )
@@ -1664,65 +1683,117 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         except (ValueError, RuntimeError) as exc:
             self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
 
-    def _handle_chat_stream(self) -> None:
+    def _handle_mcp_post(self) -> None:
         if not _is_loopback_peer(self.client_address[0]):
             self.close_connection = True
             self._send_json(403, {"error": "loopback_only"})
             return
-        peer_token: str | None = None
-        resolved_peer: dict[str, Any] | None = None
         try:
             self._require_same_origin_json_post()
             body = self._read_json_object(CODE_MAX_BODY_BYTES)
-            _reject_unknown_fields(body, frozenset({"server_url", "peer_id", "model", "system", "prompt"}))
-            raw_peer_id = body.get("peer_id")
-            if raw_peer_id not in (None, ""):
-                if not isinstance(raw_peer_id, str):
-                    raise ValueError("peer_id must be a string")
-                srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
-                resolved_peer = srv.provider.resolve_mesh_peer(raw_peer_id)
-                url = resolved_peer["base_url"]
-                peer_token = resolved_peer.get("token")
-            else:
-                url = _validate_local_server_url(body.get("server_url"), CODE_DEFAULT_SERVER_URL)
-            target = urllib.parse.urlsplit(url)
-            messages = []
-            if body.get("system") not in (None, ""):
-                messages.append({"role": "system", "content": _validate_code_source(body["system"], "system")})
-            messages.append({"role": "user", "content": _validate_code_source(body.get("prompt"), "prompt")})
-            payload = json.dumps({
-                "model": _validate_code_model(body.get("model")) or "local",
-                "messages": messages, "temperature": 0.2, "stream": True,
-                "stream_options": {"include_usage": True},
-            })
+            _reject_unknown_fields(
+                body,
+                frozenset({
+                    "action", "name", "transport", "command", "args", "url",
+                    "env", "token", "allow_public", "description", "query", "timeout_s",
+                }),
+            )
+            bridge = _load_mcp_bridge_module()
+            if bridge is None:
+                self._send_json(503, {"error": "mcp_unavailable", "detail": "MCP bridge module unavailable"})
+                return
+            action = str(body.get("action") or "").strip().lower()
+            if action == "add":
+                name = body.get("name")
+                transport = body.get("transport")
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("name is required")
+                if not isinstance(transport, str) or not transport.strip():
+                    raise ValueError("transport is required ('stdio' or 'http')")
+                saved = bridge.save_mcp_server(
+                    name=name,
+                    transport=transport,
+                    command=body.get("command"),
+                    args=body.get("args"),
+                    url=body.get("url"),
+                    env=body.get("env"),
+                    token=body.get("token"),
+                    allow_public=_validate_code_bool(body.get("allow_public"), "allow_public"),
+                    description=str(body.get("description") or ""),
+                )
+                self._send_json(200, {"ok": True, "action": "added", "server": saved})
+                return
+            if action == "remove":
+                name = body.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("name is required")
+                removed = bridge.remove_mcp_server(name)
+                self._send_json(200, {"ok": True, "action": "removed", "removed": removed})
+                return
+            if action == "tools":
+                name = body.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("name is required")
+                query = body.get("query")
+                if query is not None and not isinstance(query, str):
+                    raise ValueError("query must be a string")
+                timeout_s = _validate_code_timeout(body.get("timeout_s")) if body.get("timeout_s") is not None else 15.0
+                disc = bridge.discover_mcp_tools(name, query=query, timeout_s=timeout_s)
+                tools = disc.get("tools", []) if isinstance(disc, dict) else list(disc or [])
+                self._send_json(200, {"ok": True, "server": name, "tools": tools, "count": len(tools)})
+                return
+            raise ValueError("action must be 'add', 'remove', or 'tools'")
         except _RequestError as exc:
             self._send_json(exc.status_code, exc.payload)
-            return
-        except ValueError as exc:
+        except (ValueError, RuntimeError) as exc:
             self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
-            return
 
-        # Direct loopback or DNS-pinned verified private/Tailnet peer connection; never follow redirects or inherit proxies.
+    def _validate_chat_history_payload(self, history: Any) -> list[dict[str, str]]:
+        if history is None:
+            return []
+        if not isinstance(history, list):
+            raise ValueError("history must be a list of message objects")
+        if len(history) > 40:
+            raise ValueError("history exceeds maximum of 40 messages")
+        cleaned: list[dict[str, str]] = []
+        total_chars = 0
+        for item in history:
+            if not isinstance(item, dict):
+                raise ValueError("history items must be JSON objects")
+            role = item.get("role")
+            content = item.get("content")
+            if role not in ("user", "assistant"):
+                raise ValueError("history role must be 'user' or 'assistant'")
+            text = _validate_code_source(content, "history.content")
+            if len(text) > 16384:
+                raise ValueError("history message exceeds 16384 characters")
+            total_chars += len(text)
+            if total_chars > 65536:
+                raise ValueError("history total length exceeds 65536 characters")
+            cleaned.append({"role": role, "content": text})
+        return cleaned
+
+    def _open_chat_upstream(
+        self,
+        resolved_peer: dict[str, Any] | None,
+        target: urllib.parse.SplitResult,
+        peer_token: str | None,
+    ) -> tuple[http.client.HTTPConnection, dict[str, str]]:
         req_headers = {"Content-Type": "application/json"}
         if resolved_peer is not None:
             mesh_mod = _load_mesh_module()
             if mesh_mod is None:
-                self._send_json(500, {"error": "mesh_unavailable", "detail": "Mesh module unavailable"})
-                return
-            try:
-                if resolved_peer.get("pinned_ip"):
-                    pinned = resolved_peer
-                    conn = mesh_mod.open_connection_for_pinned(pinned, timeout_s=60)
-                else:
-                    conn, pinned = mesh_mod.open_pinned_mesh_connection(
-                        str(resolved_peer["host"]),
-                        int(resolved_peer["port"]),
-                        scheme=str(resolved_peer.get("scheme", "http")),
-                        timeout_s=60,
-                    )
-            except ValueError as exc:
-                self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
-                return
+                raise RuntimeError("Mesh module unavailable")
+            if resolved_peer.get("pinned_ip"):
+                pinned = resolved_peer
+                conn = mesh_mod.open_connection_for_pinned(pinned, timeout_s=60)
+            else:
+                conn, pinned = mesh_mod.open_pinned_mesh_connection(
+                    str(resolved_peer["host"]),
+                    int(resolved_peer["port"]),
+                    scheme=str(resolved_peer.get("scheme", "http")),
+                    timeout_s=60,
+                )
             if pinned["pinned_ip"] != pinned["host"]:
                 req_headers["Host"] = pinned["host_header"]
         else:
@@ -1731,57 +1802,235 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             conn = transport(target_host, target.port, timeout=60)
         if peer_token:
             req_headers["Authorization"] = f"Bearer {peer_token}"
-        streaming = False
+        return conn, req_headers
+
+    def _handle_chat_stream(self) -> None:
+        if not _is_loopback_peer(self.client_address[0]):
+            self.close_connection = True
+            self._send_json(403, {"error": "loopback_only"})
+            return
+        peer_token: str | None = None
+        resolved_peer: dict[str, Any] | None = None
+        srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
         try:
-            conn.request("POST", "/v1/chat/completions", payload, req_headers)
-            with conn.getresponse() as response:
-                if response.status != 200 or response.headers.get_content_type() != "text/event-stream":
-                    self._send_json(502, {"error": "upstream_error",
-                                          "detail": f"Expected llama-server SSE, got HTTP {response.status}"})
+            self._require_same_origin_json_post()
+            body = self._read_json_object(CODE_MAX_BODY_BYTES)
+            _reject_unknown_fields(
+                body,
+                frozenset({
+                    "server_url", "peer_id", "model", "system", "prompt",
+                    "auto_code", "history", "session_id", "max_turns", "timeout_s", "allow_chat",
+                }),
+            )
+            auto_code = _validate_code_bool(body.get("auto_code"), "auto_code")
+            history_msgs = self._validate_chat_history_payload(body.get("history"))
+            raw_peer_id = body.get("peer_id")
+            local_url: str | None = None
+            if raw_peer_id not in (None, ""):
+                if not isinstance(raw_peer_id, str):
+                    raise ValueError("peer_id must be a string")
+                resolved_peer = srv.provider.resolve_mesh_peer(raw_peer_id)
+                url = resolved_peer["base_url"]
+                peer_token = resolved_peer.get("token")
+            else:
+                url = _validate_local_server_url(body.get("server_url"), CODE_DEFAULT_SERVER_URL)
+                local_url = url
+            target = urllib.parse.urlsplit(url)
+            model_name = _validate_code_model(body.get("model")) or "local"
+            user_system = (
+                _validate_code_source(body["system"], "system")
+                if body.get("system") not in (None, "")
+                else None
+            )
+            prompt_text = _validate_code_source(body.get("prompt"), "prompt")
+            req_session_id = _validate_code_session_id(body.get("session_id"))
+            allow_chat = _validate_code_bool(body.get("allow_chat"), "allow_chat")
+            timeout_s = _validate_code_timeout(body.get("timeout_s")) if body.get("timeout_s") is not None else 15.0
+            raw_max_turns = body.get("max_turns")
+            if raw_max_turns is None:
+                max_turns = 5
+            elif isinstance(raw_max_turns, bool) or not isinstance(raw_max_turns, int) or not 1 <= raw_max_turns <= 8:
+                raise ValueError("max_turns must be an integer within 1..8")
+            else:
+                max_turns = raw_max_turns
+
+            code_mod = None
+            handlers = None
+            session_key = req_session_id
+            ephemeral_session = False
+            messages: list[dict[str, str]] = []
+            if auto_code:
+                code_mod = _load_code_mode()
+                handlers = build_live_host_handlers(
+                    code_mod,
+                    srv.provider,
+                    server_url=local_url if allow_chat else None,
+                    allow_chat=allow_chat,
+                    chat_timeout_s=timeout_s,
+                )
+                bridge = _load_mcp_bridge_module()
+                mcp_servers = bridge.list_mcp_servers_public() if bridge is not None else []
+                sys_prompt = code_mod.build_unified_chat_system_prompt(
+                    user_system, allow_chat=allow_chat, allow_mcp=True, mcp_servers=mcp_servers,
+                )
+                messages.append({"role": "system", "content": sys_prompt})
+                if session_key is None:
+                    session_key = secrets.token_hex(16)
+                    ephemeral_session = True
+            elif user_system is not None:
+                messages.append({"role": "system", "content": user_system})
+            messages.extend(history_msgs)
+            messages.append({"role": "user", "content": prompt_text})
+        except _RequestError as exc:
+            self._send_json(exc.status_code, exc.payload)
+            return
+        except CodeModeUnavailable as exc:
+            self._send_json(503, {"error": "code_mode_unavailable", "detail": sanitize_text(str(exc))})
+            return
+        except ValueError as exc:
+            self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
+            return
+
+        streaming = False
+        stream_deadline = time.monotonic() + 300.0
+        max_stream_bytes = 4 * 1024 * 1024
+        stream_bytes = 0
+        steps_run = 0
+        turns_limit = max_turns if auto_code else 1
+        try:
+            for turn_idx in range(1, turns_limit + 1):
+                payload = json.dumps({
+                    "model": model_name,
+                    "messages": messages, "temperature": 0.2, "stream": True,
+                    "stream_options": {"include_usage": True},
+                })
+                try:
+                    conn, req_headers = self._open_chat_upstream(resolved_peer, target, peer_token)
+                except RuntimeError as exc:
+                    if streaming:
+                        self._chat_event({"error": sanitize_text(str(exc))})
+                    else:
+                        self._send_json(500, {"error": "mesh_unavailable", "detail": sanitize_text(str(exc))})
                     return
-                self.close_connection = True
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("X-Frame-Options", "DENY")
-                self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                streaming = True
-                stream_bytes = 0
-                stream_deadline = time.monotonic() + 300.0
-                max_stream_bytes = 4 * 1024 * 1024
-                while True:
-                    if time.monotonic() > stream_deadline:
-                        raise ValueError("Chat stream exceeded wall-clock deadline")
-                    line = response.readline(CODE_MAX_BODY_BYTES + 1)
-                    if not line or len(line) > CODE_MAX_BODY_BYTES:
-                        raise ValueError("Incomplete or oversized event")
-                    stream_bytes += len(line)
-                    if stream_bytes > max_stream_bytes:
-                        raise ValueError("Chat stream exceeded total byte cap")
-                    if not line.startswith(b"data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == b"[DONE]":
-                        self._chat_event({"done": True})
-                        return
-                    event = json.loads(data, parse_constant=_reject_json_constant)
-                    if not isinstance(event, dict) or "error" in event:
-                        raise ValueError("Invalid chat event")
-                    choices = event.get("choices")
-                    if not isinstance(choices, list):
-                        raise ValueError("Missing chat choices")
-                    delta = choices[0].get("delta", {}) if choices else {}
-                    # Forward text only, never tool calls or executable instructions.
-                    out = {k: delta[k] for k in ("reasoning_content", "content") if isinstance(delta.get(k), str)}
-                    usage = event.get("usage") or {}
-                    if isinstance(usage.get("completion_tokens"), int):
-                        out["completion_tokens"] = usage["completion_tokens"]
-                    if out:
-                        self._chat_event(out)
+                except ValueError as exc:
+                    if streaming:
+                        self._chat_event({"error": sanitize_text(str(exc))})
+                    else:
+                        self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
+                    return
+
+                turn_chunks: list[str] = []
+                try:
+                    conn.request("POST", "/v1/chat/completions", payload, req_headers)
+                    with conn.getresponse() as response:
+                        if response.status != 200 or response.headers.get_content_type() != "text/event-stream":
+                            if streaming:
+                                self._chat_event({"error": f"Expected llama-server SSE, got HTTP {response.status}"})
+                            else:
+                                self._send_json(
+                                    502,
+                                    {
+                                        "error": "upstream_error",
+                                        "detail": f"Expected llama-server SSE, got HTTP {response.status}",
+                                    },
+                                )
+                            return
+                        if not streaming:
+                            self.close_connection = True
+                            self.send_response(200)
+                            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                            self.send_header("Cache-Control", "no-store")
+                            self.send_header("X-Content-Type-Options", "nosniff")
+                            self.send_header("X-Frame-Options", "DENY")
+                            self.send_header("Referrer-Policy", "no-referrer")
+                            self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            streaming = True
+                            if auto_code and session_key is not None:
+                                self._chat_event({"auto_code": True, "session_id": session_key})
+                        while True:
+                            if time.monotonic() > stream_deadline:
+                                raise ValueError("Chat stream exceeded wall-clock deadline")
+                            line = response.readline(CODE_MAX_BODY_BYTES + 1)
+                            if not line or len(line) > CODE_MAX_BODY_BYTES:
+                                raise ValueError("Incomplete or oversized event")
+                            stream_bytes += len(line)
+                            if stream_bytes > max_stream_bytes:
+                                raise ValueError("Chat stream exceeded total byte cap")
+                            if not line.startswith(b"data:"):
+                                continue
+                            data = line[5:].strip()
+                            if data == b"[DONE]":
+                                break
+                            event = json.loads(data, parse_constant=_reject_json_constant)
+                            if not isinstance(event, dict) or "error" in event:
+                                raise ValueError("Invalid chat event")
+                            choices = event.get("choices")
+                            if not isinstance(choices, list):
+                                raise ValueError("Missing chat choices")
+                            delta = choices[0].get("delta", {}) if choices else {}
+                            # Forward text only, never raw tool calls or executable instructions.
+                            out = {k: delta[k] for k in ("reasoning_content", "content") if isinstance(delta.get(k), str)}
+                            if "content" in out:
+                                turn_chunks.append(out["content"])
+                            usage = event.get("usage") or {}
+                            if isinstance(usage.get("completion_tokens"), int):
+                                out["completion_tokens"] = usage["completion_tokens"]
+                            if out:
+                                self._chat_event(out)
+                finally:
+                    conn.close()
+
+                if not auto_code:
+                    self._chat_event({"done": True})
+                    return
+
+                turn_text = "".join(turn_chunks)
+                blocks = code_mod.extract_python_blocks(turn_text) if code_mod is not None else []
+                if not blocks:
+                    self._chat_event({
+                        "done": True,
+                        "used_code": steps_run > 0,
+                        "session_id": session_key,
+                    })
+                    return
+
+                code = "\n".join(blocks)
+                self._chat_event({"status": "running_code", "turn": turn_idx})
+                report = code_mod.execute_code(
+                    code,
+                    host_handlers=handlers,
+                    timeout_s=timeout_s,
+                    allow_chat=allow_chat,
+                    allow_mcp=True,
+                    server_url=local_url if allow_chat else None,
+                    session_id=session_key,
+                )
+                steps_run += 1
+                self._chat_event({
+                    "code_step": {
+                        "turn": turn_idx,
+                        "code": code,
+                        "ok": bool(report.get("ok")),
+                        "stdout": report.get("stdout", ""),
+                        "stderr": report.get("stderr", ""),
+                        "result": report.get("result"),
+                        "error": report.get("error"),
+                        "calls": report.get("calls", []),
+                        "duration_ms": report.get("duration_ms", 0.0),
+                        "truncated": bool(report.get("truncated", False)),
+                    }
+                })
+                obs = {k: report.get(k) for k in ("error", "stdout", "stderr", "result", "truncated")}
+                messages.append({"role": "assistant", "content": turn_text})
+                messages.append({
+                    "role": "user",
+                    "content": "Observation\n" + json.dumps(obs, allow_nan=False, separators=(",", ":"))[:8192],
+                })
+                if turn_idx < turns_limit:
+                    self._chat_event({"turn_reset": turn_idx + 1})
+            self._chat_event({"error": "maximum turns reached", "done": True, "used_code": steps_run > 0})
         except (OSError, http.client.HTTPException, ValueError, AttributeError, RecursionError) as exc:
             # Neither diagnostics nor logs may include transcript text.
             detail = "Local chat stream failed (" + type(exc).__name__ + ")"
@@ -1793,7 +2042,11 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             except OSError:
                 return  # Browser disconnected.
         finally:
-            conn.close()
+            if ephemeral_session and code_mod is not None and session_key is not None:
+                try:
+                    code_mod.clear_session(session_key)
+                except Exception:
+                    pass
 
     def do_POST(self) -> None:
         route = urllib.parse.urlsplit(self.path).path
@@ -1809,6 +2062,9 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         if route == "/api/peers":
             self._handle_peers_post()
+            return
+        if route == "/api/mcp":
+            self._handle_mcp_post()
             return
         if route in CODE_POST_ROUTES:
             self._handle_code_post(route)

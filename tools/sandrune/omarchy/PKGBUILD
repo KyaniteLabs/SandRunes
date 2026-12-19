@@ -91,6 +91,7 @@ package() {
   install -Dm644 tools/sandrune/model_recommender.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/model_recommender.py"
   install -Dm644 tools/sandrune/code_mode.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/code_mode.py"
   install -Dm644 tools/sandrune/mesh.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/mesh.py"
+  install -Dm644 tools/sandrune/mcp_bridge.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/mcp_bridge.py"
   install -Dm644 tools/sandrune/ui_server.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/ui_server.py"
   install -Dm644 tools/sandrune/ui_assets/index.html "${pkgdir}/usr/share/sandrune/ui_assets/index.html"
   install -Dm644 tools/sandrune/ui_assets/index.html "${pkgdir}/usr/share/sandrune/python/tools/sandrune/ui_assets/index.html"
