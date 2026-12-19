@@ -342,7 +342,7 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
             self.assertIn("GGML_TYPE_Q8_0", ptxt)
             self.assertIn("GGML_TYPE_Q4_K", ptxt)
             self.assertIn("gl_SubgroupInvocationID", ptxt)
-            self.assertIn("+    if (b_type == GGML_TYPE_Q8_1 && !ggml_vk_agx_tuning_disabled() &&", ptxt)
+            self.assertIn("+    if (b_type == GGML_TYPE_Q8_1 && !ctx->device->tunables.agx_tuning_disabled &&", ptxt)
             self.assertIn("+        dmmv_wg = DMMV_WG_SIZE_SUBGROUP;", ptxt)
             self.assertGreater(ptxt.index("dmmv_wg = DMMV_WG_SIZE_LARGE;"), 0)
             self.assertGreater(
@@ -645,7 +645,7 @@ class TestPrefilterEmitterArchiveSafety(unittest.TestCase):
             "random_search_control": {"completed": True, "abba_vs_baseline": {"speedup_pct": 10.0}},
         }
         self.assertIsNone(select_intel_gen9_winner(base_arch, "mul_mm_scalar", "q4_K", 4096, 64, 4096))
-        intel_guard = "device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled()"
+        intel_guard = "device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !device->tunables.agx_tuning_disabled"
         with tempfile.TemporaryDirectory() as td:
             arch_path = Path(td) / "archive.json"
             arch.save(arch_path)
@@ -3112,7 +3112,7 @@ class TestLlmAsmHighRoiUpgrades(unittest.TestCase):
 
         # 2. Verify strictly-gated NVIDIA_TURING MMVQ Round 3 winners (full guarded branches)
         turing_guard = (
-            "if (!ggml_vk_agx_tuning_disabled() &&\n"
+            "if (!device->tunables.agx_tuning_disabled &&\n"
             "                        device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
             "                        device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
             "                        use_subgroups && subgroup_size_int == 32u &&\n"
