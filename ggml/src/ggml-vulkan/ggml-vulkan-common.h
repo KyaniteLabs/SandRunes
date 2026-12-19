@@ -69,6 +69,12 @@ void ggml_vk_buffer_memset_async(vk_context& ctx, vk_buffer& dst, size_t offset,
 void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t size);
 vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t size);
 
+// Call right before mutating a buffer: every memoized bf16->f16 safety verdict is stale once its bytes change.
+inline void ggml_vk_buffer_invalidate_bf16_f16_cache(const vk_buffer & buf) {
+    std::lock_guard<std::mutex> lock(buf->bf16_f16_mtx);
+    buf->bf16_f16_safe.clear();
+}
+
 // pipelines
 size_t vk_tensor_offset(const ggml_tensor * tensor);
 uint32_t get_misalign_bytes(const ggml_backend_vk_context * ctx, const ggml_tensor * t);
