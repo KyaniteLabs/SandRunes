@@ -925,6 +925,18 @@ def detect_peak_bw(device_name: str) -> float | None:
     return bw
 
 
+def _device_is_metal(vk: dict, device_selector: str) -> bool:
+    """True when the selected device is Apple Metal (no SPH3/SPH2 KV kernel path)."""
+    sel = str(device_selector or "").strip().upper()
+    if sel.startswith("MTL"):
+        return True
+    driver = str(vk.get("driver") or "").strip().lower()
+    device = str(vk.get("device") or "").strip().lower()
+    if driver.startswith("mtl") or "metal" in driver or "moltenvk" in driver:
+        return True
+    return "metal" in device or "moltenvk" in device
+
+
 def require_model_file(model: str, check_gguf_magic: bool = True) -> Path:
     reject_control_chars(model, "model path")
     p = Path(model).expanduser()
@@ -2620,6 +2632,31 @@ def cmd_serve(args):
                 )
     else:
         effective_kv_type = "q8_0" if args.kv_type == "auto" else args.kv_type
+
+    # KV-02/KV-16: guard SPH/SKVP off on Metal (no SPH KV kernel path there).
+    metal_device = _device_is_metal(vk, dev_sel)
+    if metal_device and effective_kv_type in ("sph3_kv", "sph2_kv"):
+        print(
+            f"WARN: {effective_kv_type} KV has no SPH kernel path on Metal; falling back to f16",
+            file=sys.stderr,
+        )
+        effective_kv_type = "f16"
+    # KV-02/KV-16: when a policy artifact is supplied, verify it and report the
+    # predicted KV memory / quality tradeoff (fail closed only when a sidecar is present).
+    if _roof is not None and levers["kv_policy"] is not None:
+        try:
+            _kv_plan = _roof.plan_serve_kv_policy(
+                meta, model_gb, args.ctx, safe_serve_budget,
+                requested_kv=args.kv_type,
+                vendor=_roof.deduce_kv_vendor(str(vk.get("driver") or vk.get("device") or "")),
+                is_metal=metal_device,
+                skv_artifact=levers["kv_policy"],
+                ubatch=levers["ubatch"],
+                n_seq=levers["parallel"],
+            )
+            print(_roof.format_serve_kv_policy_plan(_kv_plan), file=sys.stderr)
+        except _roof.RoofModelError as exc:
+            raise SystemExit(f"ERROR: {exc}")
 
     # SV-01: memory-dependent decisions. Slots / explicit ubatch grow the footprint: fail closed when
     # weights + KV + runtime overhead no longer fit the safe budget. The prompt cache is sized from
