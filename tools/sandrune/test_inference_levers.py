@@ -913,5 +913,184 @@ class TestAbbaLedger(unittest.TestCase):
             rc.stack_multiplier([{"id": "d", "tps_multiplier": 1.1, "stacking_interaction": "interacting"}])
 
 
+class TestServeKvPolicyPlanner(unittest.TestCase):
+    """KV-02 / KV-16 serve-level KV dtype auto-policy planner (per-layer, fail-closed)."""
+
+    TINY_SWA_META = {k: v for k, _t, v in MUSE_SERVE_META}
+    LARGE_META = {
+        "general.architecture": "llama",
+        "llama.block_count": 64,
+        "llama.embedding_length": 8192,
+        "llama.attention.head_count": 64,
+        "llama.attention.head_count_kv": 8,
+        "llama.attention.key_length": 128,
+        "llama.attention.value_length": 128,
+    }
+    PASS_Q = {"kld": 0.01, "ppl_delta_pct": 0.2, "niah": 0.97}
+    FAIL_Q = {"kld": 0.90, "ppl_delta_pct": 0.2, "niah": 0.97}
+
+    def test_tiny_kv_swa_keeps_lossless_f16(self) -> None:
+        plan = rc.plan_serve_kv_policy(self.TINY_SWA_META, 11.82, 16384, 18.0, requested_kv="auto")
+        self.assertEqual(plan["kv_type"], "f16")
+        self.assertEqual(plan["reason"], "auto_tiny_kv_f16")
+        self.assertLess(plan["kv_gib"], 0.60)
+        self.assertFalse(plan["selective"])
+
+    def test_lossy_default_requires_passing_quality_budget(self) -> None:
+        # No budget -> fail closed to lossless f16.
+        no_budget = rc.plan_serve_kv_policy(self.LARGE_META, 20.0, 32768, 48.0)
+        self.assertEqual(no_budget["kv_type"], "f16")
+        self.assertEqual(no_budget["reason"], "auto_no_quality_budget_f16")
+        self.assertIsNone(no_budget["quality_gate"])
+        # Failing budget -> fail closed to lossless f16.
+        fail = rc.plan_serve_kv_policy(self.LARGE_META, 20.0, 32768, 48.0, quality=self.FAIL_Q)
+        self.assertEqual(fail["kv_type"], "f16")
+        self.assertEqual(fail["reason"], "auto_quality_gate_f16")
+        self.assertEqual(fail["quality_gate"]["verdict"], "FAIL")
+        # Passing budget -> a lossy default with a measured KV reduction.
+        ok = rc.plan_serve_kv_policy(self.LARGE_META, 20.0, 32768, 48.0, quality=self.PASS_Q)
+        self.assertIn(ok["kv_type"], ("sph3_kv", "sph2_kv", "iq4_nl"))
+        self.assertEqual(ok["reason"], f"auto_kld_{ok['kv_type']}")
+        self.assertGreater(ok["savings_vs_f16_pct"], 50.0)
+        self.assertEqual(ok["quality_gate"]["verdict"], "PASS")
+
+    def test_missing_quality_metric_fails_closed(self) -> None:
+        # A budget with a missing metric is never a silent pass.
+        plan = rc.plan_serve_kv_policy(
+            self.LARGE_META, 20.0, 32768, 48.0,
+            quality={"kld": 0.01, "niah": 0.97},
+        )
+        self.assertEqual(plan["quality_gate"]["verdict"], "FAIL_MISSING_METRIC")
+        self.assertEqual(plan["kv_type"], "f16")
+
+    def test_metal_guard_refuses_sph(self) -> None:
+        # Auto on Metal stays lossless without a budget.
+        auto = rc.plan_serve_kv_policy(self.LARGE_META, 20.0, 32768, 48.0, is_metal=True)
+        self.assertEqual(auto["kv_type"], "f16")
+        self.assertEqual(auto["reason"], "auto_metal_lossless_f16")
+        # Auto on Metal with a passing budget uses a Metal-capable lossy type (q8_0), never SPH.
+        kld = rc.plan_serve_kv_policy(self.LARGE_META, 20.0, 32768, 48.0, vendor="metal", quality=self.PASS_Q)
+        self.assertEqual(kld["kv_type"], "q8_0")
+        # Explicit SPH on Metal is refused (no SPH kernel path).
+        for sph in ("sph3_kv", "sph2_kv"):
+            with self.subTest(sph=sph):
+                with self.assertRaises(rc.RoofModelError):
+                    rc.plan_serve_kv_policy(
+                        self.LARGE_META, 20.0, 32768, 48.0, is_metal=True, requested_kv=sph,
+                    )
+
+    def test_agx_prefers_selective_policy_over_uniform_sph3(self) -> None:
+        # Without an artifact, AGX avoids uniform sph3_kv (the -11.05% decode tax) for iq4_nl.
+        no_art = rc.plan_serve_kv_policy(self.LARGE_META, 20.0, 32768, 48.0, vendor="agx", quality=self.PASS_Q)
+        self.assertEqual(no_art["kv_type"], "iq4_nl")
+        self.assertEqual(no_art["reason"], "auto_agx_no_uniform_sph3")
+        # With generation enabled, AGX emits a non-uniform selective SKVP artifact.
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "kv.skvp"
+            plan = rc.plan_serve_kv_policy(
+                self.LARGE_META, 20.0, 32768, 48.0,
+                vendor="agx", quality=self.PASS_Q, skv_generate=True, skv_out=out,
+            )
+            self.assertEqual(plan["kv_type"], "skvp")
+            self.assertEqual(plan["reason"], "auto_agx_selective_35b")
+            self.assertTrue(plan["selective"])
+            self.assertTrue(plan["artifact_verified"])
+            self.assertEqual(len(set(plan["per_layer_types"].values())), 2)
+            self.assertIn("sph3_kv", set(plan["per_layer_types"].values()))
+            self.assertEqual(plan["env"]["SANDRUNE_KV_POLICY"], str(out))
+
+    def test_skv_artifact_roundtrip_sha_and_fingerprint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "kv.skvp"
+            rc.plan_serve_kv_policy(
+                self.LARGE_META, 20.0, 32768, 48.0,
+                vendor="agx", quality=self.PASS_Q, skv_generate=True, skv_out=out,
+            )
+            info = rc.verify_skv_artifact(out, self.LARGE_META)
+            self.assertTrue(info["verified"])
+            self.assertEqual(info["n_layer"], 64)
+            self.assertTrue(Path(str(info["sidecar"])).is_file())
+            # Tampering the artifact bytes trips the SHA-256 sidecar check.
+            raw = bytearray(out.read_bytes())
+            raw[-1] ^= 0xFF
+            out.write_bytes(bytes(raw))
+            with self.assertRaises(rc.RoofModelError):
+                rc.verify_skv_artifact(out, self.LARGE_META)
+            # A clean artifact for a different model geometry is refused by the fingerprint.
+            rc.plan_serve_kv_policy(
+                self.LARGE_META, 20.0, 32768, 48.0,
+                vendor="agx", quality=self.PASS_Q, skv_generate=True, skv_out=out,
+            )
+            with self.assertRaises(rc.RoofModelError):
+                rc.verify_skv_artifact(out, self.TINY_SWA_META)
+            # A policy file with no sidecar is reported unverified but flows through unless required.
+            bare = Path(td) / "bare.skvp"
+            bare.write_bytes(b"SKVP")
+            self.assertFalse(rc.verify_skv_artifact(bare, self.LARGE_META)["verified"])
+            with self.assertRaises(rc.RoofModelError):
+                rc.verify_skv_artifact(bare, self.LARGE_META, require_sidecar=True)
+
+    def test_explicit_skvp_requires_artifact(self) -> None:
+        with self.assertRaises(rc.RoofModelError):
+            rc.plan_serve_kv_policy(self.LARGE_META, 20.0, 32768, 48.0, requested_kv="skvp")
+
+    def test_explicit_lossy_blocked_by_quality_gate(self) -> None:
+        plan = rc.plan_serve_kv_policy(
+            self.LARGE_META, 20.0, 32768, 48.0, requested_kv="sph3_kv", quality=self.FAIL_Q,
+        )
+        self.assertEqual(plan["kv_type"], "f16")
+        self.assertEqual(plan["reason"], "explicit_quality_blocked_f16")
+
+    def test_uniform_policy_estimate_matches_existing_estimator(self) -> None:
+        uniform = {il: "f16" for il in range(52)}
+        self.assertAlmostEqual(
+            rc.estimate_policy_kv_gib(self.TINY_SWA_META, 16384, uniform),
+            rc.estimate_gguf_kv_gib(self.TINY_SWA_META, 16384, "f16"),
+            places=9,
+        )
+
+    def test_recommend_serve_kv_type_extended_backward_compatible(self) -> None:
+        # Legacy calls keep the exact prior behavior.
+        kv, _g, reason = rc.recommend_serve_kv_type(self.TINY_SWA_META, 11.82, 16384, 18.0, requested_kv="auto")
+        self.assertEqual((kv, reason), ("f16", "auto_tiny_kv_f16"))
+        kv2, _g2, reason2 = rc.recommend_serve_kv_type(self.LARGE_META, 20.0, 32768, 48.0, requested_kv="auto")
+        self.assertEqual((kv2, reason2), ("q8_0", "auto_q8_0"))
+        # Extended: a lossy policy is chosen only behind a passing quality budget.
+        kv3, _g3, reason3 = rc.recommend_serve_kv_type(
+            self.LARGE_META, 20.0, 32768, 48.0, requested_kv="auto",
+            lossy_policy="sph3_kv", quality=self.PASS_Q,
+        )
+        self.assertEqual((kv3, reason3), ("sph3_kv", "auto_kld_sph3_kv"))
+        kv4, _g4, reason4 = rc.recommend_serve_kv_type(
+            self.LARGE_META, 20.0, 32768, 48.0, requested_kv="auto",
+            lossy_policy="sph3_kv", quality=self.FAIL_Q,
+        )
+        self.assertEqual((kv4, reason4), ("f16", "auto_quality_gate_f16"))
+        # Metal never selects an SPH lossy policy.
+        kv5, _g5, reason5 = rc.recommend_serve_kv_type(
+            self.LARGE_META, 20.0, 32768, 48.0, requested_kv="auto",
+            lossy_policy="sph3_kv", quality=self.PASS_Q, is_metal=True,
+        )
+        self.assertEqual((kv5, reason5), ("f16", "auto_metal_no_sph_f16"))
+
+    def test_vendor_deduction(self) -> None:
+        self.assertEqual(rc.deduce_kv_vendor("Apple M1 Pro ... Honeykrisp 0x6f"), rc.KV_VENDOR_AGX)
+        self.assertEqual(rc.deduce_kv_vendor("Apple M4 24 GiB Metal/MoltenVK"), rc.KV_VENDOR_METAL)
+        self.assertEqual(rc.deduce_kv_vendor("MTL0"), rc.KV_VENDOR_METAL)
+        self.assertEqual(rc.deduce_kv_vendor("NVIDIA RTX 2060"), rc.KV_VENDOR_VULKAN)
+        self.assertEqual(rc.deduce_kv_vendor("CPU"), rc.KV_VENDOR_CPU)
+        self.assertTrue(rc.kv_has_sph(rc.KV_VENDOR_AGX))
+        self.assertFalse(rc.kv_has_sph(rc.KV_VENDOR_METAL))
+
+    def test_plan_format_is_ascii_and_deterministic(self) -> None:
+        plan = rc.plan_serve_kv_policy(self.LARGE_META, 20.0, 32768, 48.0, quality=self.PASS_Q)
+        first = rc.format_serve_kv_policy_plan(plan)
+        second = rc.format_serve_kv_policy_plan(plan)
+        self.assertEqual(first, second)
+        self.assertTrue(all(ord(ch) < 128 for ch in first))
+        self.assertIn("predicted KV", first)
+        self.assertIn("quality gate", first)
+
+
 if __name__ == "__main__":
     unittest.main()

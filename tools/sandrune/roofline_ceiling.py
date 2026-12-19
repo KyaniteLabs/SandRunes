@@ -10,6 +10,7 @@ without loading weights into RAM.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import hashlib
 import json
 import math
 import os
@@ -297,13 +298,25 @@ def recommend_serve_kv_type(
     *,
     ubatch: int = 512,
     n_seq: int = 1,
+    vendor: str = "vulkan",
+    is_metal: bool = False,
+    quality: dict[str, Any] | None = None,
+    quality_track: str = "default",
+    lossy_policy: str | None = None,
 ) -> tuple[str, float, str]:
     """
     Resolve `--kv-type auto` for `sandrune serve`:
     Prefers lossless `f16` KV on tiny-KV / SWA / hybrid models when `f16` KV <= 0.50 GiB
     and fits cleanly inside the safe memory budget (avoiding quantized-KV FlashAttention
     overhead on low-KV-layer models like Muse-Glimmer-1.5 and Qwen4). Falls back to `q8_0`.
+
+    KV-16 extension (all keyword-only, default behavior unchanged):
+    when `lossy_policy` names a lossy KV type, it is only selected behind a *passing*
+    pre-registered quality budget (`quality` + `quality_track`); a missing or failing
+    budget falls back to lossless `f16` (fail closed). SPH/SKVP policies are refused on
+    Metal (`is_metal` / `vendor == "metal"`), which has no SPH kernel path.
     """
+    metal = _resolve_metal(is_metal, vendor)
     if requested_kv != "auto":
         kv_g = estimate_gguf_kv_gib(meta, ctx, requested_kv, ubatch=ubatch, n_seq=n_seq)
         return requested_kv, kv_g, "explicit"
@@ -312,7 +325,589 @@ def recommend_serve_kv_type(
     overhead = max(0.35, min(1.5, model_gib * 0.05))
     if f16_kv <= 0.60 and (model_gib + f16_kv + overhead) <= safe_budget_gib:
         return "f16", f16_kv, "auto_tiny_kv_f16"
+    if lossy_policy is not None:
+        if lossy_policy not in KV_BYTES_PER_ELEM:
+            raise RoofModelError(f"unknown lossy --kv-type {lossy_policy!r}")
+        if metal and lossy_policy in SPH_KV_TYPES:
+            return "f16", f16_kv, "auto_metal_no_sph_f16"
+        gate = _quality_gate_or_none(quality, quality_track)
+        if gate is not None and gate.get("verdict") == "PASS":
+            lossy_g = estimate_gguf_kv_gib(meta, ctx, lossy_policy, ubatch=ubatch, n_seq=n_seq)
+            return lossy_policy, lossy_g, f"auto_kld_{lossy_policy}"
+        return "f16", f16_kv, "auto_quality_gate_f16"
     return "q8_0", q8_kv, "auto_q8_0"
+
+
+# =====================================================================================
+# KV-02 / KV-16: serve-level per-request KV dtype auto-policy planner.
+#
+# A serve session has three inputs the old `recommend_serve_kv_type` ignored: the device
+# vendor (SPH has no Metal path), a pre-registered KLD/PPL/NIAH quality budget, and an
+# optional SKVP v1 per-layer policy artifact. This block adds a planner that selects a
+# per-layer policy (f16 / iq4_nl / sph3_kv / sph2_kv / SKVP), writes or loads a
+# SHA-256-verified SKVP artifact, reports the `SANDRUNE_KV_POLICY` export and the predicted
+# KV memory / quality tradeoff, and fails closed above the quality budget.
+#
+# The block is additive: `recommend_serve_kv_type` keeps its exact prior behavior for
+# callers that do not pass the new keyword arguments, and every symbol above is untouched.
+# =====================================================================================
+
+KV_VENDOR_VULKAN = "vulkan"
+KV_VENDOR_AGX = "agx"
+KV_VENDOR_METAL = "metal"
+KV_VENDOR_CPU = "cpu"
+
+SPH_KV_TYPES = frozenset({"sph3_kv", "sph2_kv"})
+SKVP_POLICY_ID = "skvp"
+LOSSY_KV_TYPES = frozenset({
+    "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl", "sph3_kv", "sph2_kv",
+})
+SERVE_KV_TYPES: tuple[str, ...] = tuple(sorted(KV_BYTES_PER_ELEM)) + (SKVP_POLICY_ID,)
+
+# Uniform sph3_kv decode tax measured on AGX 0x6f (Stock tg64) in
+# docs/sandrune/M3-GEOMETRIC-KV-PHASE2-REPORT.md; selective policies avoid it.
+AGX_UNIFORM_SPH3_TG64_PENALTY_PCT = -11.05
+
+SKVP_FINGERPRINT_SCHEMA = "sandrune.skvp.fingerprint.v1"
+
+
+def _resolve_metal(is_metal: bool | None, vendor: str) -> bool:
+    if is_metal is not None:
+        return bool(is_metal)
+    return str(vendor or "").strip().lower() in (KV_VENDOR_METAL, "darwin_metal", "mtl")
+
+
+def deduce_kv_vendor(device_id_or_label: str) -> str:
+    """Map a device id/label to the KV capability vendor used by the planner."""
+    s = str(device_id_or_label or "").strip().lower()
+    if "metal" in s or "moltenvk" in s or s.startswith("mtl") or s.split(" ")[0] == "mtl":
+        return KV_VENDOR_METAL
+    if "0x6f" in s or "agx" in s or "honeykrisp" in s:
+        return KV_VENDOR_AGX
+    if s in ("cpu", "blas") or s.startswith("cpu ") or s.startswith("blas"):
+        return KV_VENDOR_CPU
+    return KV_VENDOR_VULKAN
+
+
+def kv_has_sph(vendor: str) -> bool:
+    """SPH3/SPH2 KV kernels exist only off Metal (Vulkan / CPU scopes)."""
+    return str(vendor or "").strip().lower() != KV_VENDOR_METAL
+
+
+def _quality_gate_or_none(quality: dict[str, Any] | None, track: str) -> dict[str, Any] | None:
+    if quality is None:
+        return None
+    if not isinstance(quality, dict):
+        raise RoofModelError("quality budget must be a dict with kld / ppl_delta_pct / niah")
+    unknown = set(quality) - {"kld", "ppl_delta_pct", "niah"}
+    if unknown:
+        raise RoofModelError(f"unknown quality metric(s): {', '.join(sorted(unknown))}")
+    return evaluate_quality_gate(
+        track,
+        kld=quality.get("kld"),
+        ppl_delta_pct=quality.get("ppl_delta_pct"),
+        niah=quality.get("niah"),
+    )
+
+
+def _kv_layer_group_counts(meta: dict[str, Any]) -> tuple[int, int, int, int]:
+    """(n_layers, n_global, n_swa, swa_window) using the same rules as estimate_gguf_kv_gib."""
+    arch = str(meta.get("general.architecture") or "")
+    n_layers = int(meta.get(f"{arch}.block_count") or 32)
+    swa_window = int(meta.get(f"{arch}.attention.sliding_window") or 0)
+    full_interval = int(meta.get(f"{arch}.full_attention_interval") or 0)
+    if swa_window > 0 and full_interval > 1:
+        n_global = max(1, n_layers // full_interval)
+        n_swa = max(0, n_layers - n_global)
+    elif arch == "muse_glimmer" and swa_window > 0:
+        n_global = max(1, n_layers // 4)
+        n_swa = max(0, n_layers - n_global)
+    elif arch in ("qwen35", "qwen35moe", "qwen4", "qwen4exp", "qwen4moe"):
+        n_global = max(1, n_layers // 4)
+        n_swa = 0
+    else:
+        n_global = n_layers
+        n_swa = 0
+    return n_layers, n_global, n_swa, swa_window
+
+
+def estimate_policy_kv_gib(
+    meta: dict[str, Any],
+    ctx: int,
+    layer_types: dict[int, str],
+    *,
+    ubatch: int = 512,
+    n_seq: int = 1,
+) -> float:
+    """KV cache footprint in GiB for a per-layer type map.
+
+    Matches ``estimate_gguf_kv_gib`` exactly when every layer shares one type (the
+    first ``n_global`` layers are charged ``ctx`` cells, the rest the padded SWA ring).
+    """
+    ctx_i = max(0, int(ctx))
+    if ctx_i <= 0:
+        return 0.0
+    arch = str(meta.get("general.architecture") or "")
+    n_layers, n_global, n_swa, swa_window = _kv_layer_group_counts(meta)
+    n_embd = int(meta.get(f"{arch}.embedding_length") or 4096)
+    n_head = int(meta.get(f"{arch}.attention.head_count") or 32)
+    n_kv = int(meta.get(f"{arch}.attention.head_count_kv") or max(1, n_head // 4))
+    head_k = int(meta.get(f"{arch}.attention.key_length") or (n_embd // max(1, n_head)))
+    head_v = int(meta.get(f"{arch}.attention.value_length") or head_k)
+    if swa_window > 0 and n_swa > 0:
+        raw_swa = min(ctx_i, swa_window * max(1, int(n_seq)) + max(0, int(ubatch)))
+        padded_swa = ((raw_swa + 255) // 256) * 256 if raw_swa > 0 else 0
+    else:
+        padded_swa = 0
+    total = 0.0
+    for il in range(n_layers):
+        bpe = KV_BYTES_PER_ELEM.get(str(layer_types.get(il, "f16")), KV_BYTES_PER_ELEM["f16"])
+        tokens = float(ctx_i) if il < n_global else float(padded_swa)
+        total += float(n_kv) * float(head_k + head_v) * bpe * tokens
+    return total / (1024.0 ** 3)
+
+
+def select_selective_kv_layers(
+    meta: dict[str, Any],
+    *,
+    expensive: str = "iq4_nl",
+    cheap: str = "sph3_kv",
+    protect_first: int = 2,
+    protect_last: int = 2,
+) -> dict[int, str]:
+    """Per-layer type map that protects full-attention and edge layers.
+
+    Full-attention (global) layers and the first/last few layers keep the more
+    accurate `expensive` type; the rest use the cheaper `cheap` type. The map is
+    forced non-uniform on multi-layer models so it is a targeted policy, not a
+    uniform SPH3 that pays the AGX decode penalty.
+    """
+    if expensive not in KV_BYTES_PER_ELEM or cheap not in KV_BYTES_PER_ELEM:
+        raise RoofModelError("selective KV types must have known KV byte widths")
+    if expensive == cheap:
+        raise RoofModelError("selective policy needs two distinct KV types")
+    n_layers, n_global, _n_swa, _swa = _kv_layer_group_counts(meta)
+    layers: dict[int, str] = {}
+    for il in range(n_layers):
+        global_layer = il < n_global
+        edge = (il < n_global + int(protect_first)) or (il >= n_layers - int(protect_last))
+        layers[il] = expensive if (global_layer or edge) else cheap
+    if len(set(layers.values())) == 1 and n_layers > 1:
+        last = n_layers - 1
+        layers[last] = expensive if layers[last] == cheap else cheap
+    return layers
+
+
+def _skv_module() -> Any:
+    """Lazily load the standalone SKVP exporter without importing the m3_geom_kv package."""
+    import importlib.util
+
+    name = "_sandrune_export_skv"
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    p = Path(__file__).resolve().parent / "m3_geom_kv" / "export_skv.py"
+    if not p.is_file():
+        raise RoofModelError(f"SKVP exporter not found: {p}")
+    spec = importlib.util.spec_from_file_location(name, p)
+    if spec is None or spec.loader is None:
+        raise RoofModelError("cannot load the SKVP exporter module")
+    mod = importlib.util.module_from_spec(spec)
+    # dataclasses resolves annotations through sys.modules; register before executing.
+    sys.modules[name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return mod
+
+
+def sha256_file(path: Path | str) -> str:
+    """Streaming SHA-256 of a file on disk."""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def model_kv_fingerprint(meta: dict[str, Any]) -> str:
+    """SHA-256 fingerprint of the KV geometry an SKVP policy must match."""
+    arch = str(meta.get("general.architecture") or "")
+    n_layer = int(meta.get(f"{arch}.block_count") or 0)
+    n_head = int(meta.get(f"{arch}.attention.head_count") or 0)
+    hkv_raw = meta.get(f"{arch}.attention.head_count_kv")
+    if isinstance(hkv_raw, (list, tuple)):
+        hkv = len(hkv_raw)
+    else:
+        hkv = int(hkv_raw or max(1, n_head // 4))
+    head_k = int(meta.get(f"{arch}.attention.key_length") or 0)
+    head_v = int(meta.get(f"{arch}.attention.value_length") or head_k)
+    stub = int(meta.get(f"{arch}.full_attention_interval") or 0)
+    canon = f"skvp-fp1|{arch}|{n_layer}|{n_head}|{hkv}|{head_k}|{head_v}|{stub}"
+    return hashlib.sha256(canon.encode("ascii")).hexdigest()
+
+
+def _kv_export_layout(meta: dict[str, Any]) -> tuple[Any, Any]:
+    """(module, ModelKVLayout) for SKVP export; requires a uniform, sp-capable layout."""
+    mod = _skv_module()
+    arch = str(meta.get("general.architecture") or "")
+    n_layers, _g, _s, _w = _kv_layer_group_counts(meta)
+    n_embd = int(meta.get(f"{arch}.embedding_length") or 4096)
+    n_head = int(meta.get(f"{arch}.attention.head_count") or 32)
+    hkv_raw = meta.get(f"{arch}.attention.head_count_kv")
+    if isinstance(hkv_raw, (list, tuple)):
+        raise RoofModelError("selective SKVP policy requires a scalar (uniform) head_count_kv")
+    n_kv = int(hkv_raw or max(1, n_head // 4))
+    head_k = int(meta.get(f"{arch}.attention.key_length") or (n_embd // max(1, n_head)))
+    head_v = int(meta.get(f"{arch}.attention.value_length") or head_k)
+    if head_k % 128 != 0 or head_v % 128 != 0:
+        raise RoofModelError(
+            f"selective SPH policy needs head_dim divisible by 128 (got k={head_k}, v={head_v})"
+        )
+    layout = mod.ModelKVLayout(
+        arch=arch, n_layer=n_layers, n_head_kv_per_layer=[n_kv] * n_layers,
+        head_dim_k=head_k, head_dim_v=head_v,
+    )
+    return mod, layout
+
+
+def build_selective_skv_policy(
+    meta: dict[str, Any],
+    *,
+    expensive: str = "iq4_nl",
+    cheap: str = "sph3_kv",
+    protect_first: int = 2,
+    protect_last: int = 2,
+    seed: int = 2026,
+) -> tuple[Any, dict[int, str]]:
+    """Build a selective SKVP v1 policy object plus its per-layer type map."""
+    mod, layout = _kv_export_layout(meta)
+    layer_types = select_selective_kv_layers(
+        meta, expensive=expensive, cheap=cheap, protect_first=protect_first, protect_last=protect_last,
+    )
+    for name in (expensive, cheap):
+        if name not in mod.GGML_TYPE_IDS:
+            raise RoofModelError(f"unknown ggml type {name!r} for selective SKVP policy")
+    type_map = {il: mod.GGML_TYPE_IDS[t] for il, t in layer_types.items()}
+    policy = mod.build_layer_type_policy(layout, type_map, seed=seed)
+    return policy, layer_types
+
+
+def generate_selective_skv_artifact(
+    meta: dict[str, Any],
+    *,
+    skv_out: Path | str,
+    sensitivity_json: Path | str | None = None,
+    seed: int = 2026,
+) -> tuple[dict[str, str], dict[int, str]]:
+    """Build (selective_35b when a sensitivity map is supplied) and write an SKVP artifact.
+
+    Returns the written artifact info and the resulting per-layer type-name map.
+    """
+    mod, layout = _kv_export_layout(meta)
+    if sensitivity_json is not None:
+        policy = mod.build_skv_policy(
+            layout,
+            mode="selective_35b",
+            sensitivity_json=Path(sensitivity_json),
+            test_fixture_scales=True,
+            seed=seed,
+        )
+        layer_types = {
+            il: mod.ID_TO_GGML_TYPE[lp.type_k]
+            for il, lp in enumerate(policy.layers)
+            if lp.type_k >= 0
+        }
+    else:
+        policy, layer_types = build_selective_skv_policy(meta, seed=seed)
+    art = write_skv_artifact(policy, skv_out, meta)
+    info = verify_skv_artifact(art["artifact_path"], meta, require_sidecar=True)
+    art["verified"] = bool(info["verified"])
+    art["n_layer"] = int(info["n_layer"] or 0)
+    return art, layer_types
+
+
+def write_skv_artifact(
+    policy: Any,
+    out_path: Path | str,
+    meta: dict[str, Any],
+) -> dict[str, str]:
+    """Write an SKVP artifact plus a SHA-256 + model-fingerprint sidecar.
+
+    The sidecar (``<artifact>.sha256``) is written atomically and lets a later
+    ``verify_skv_artifact`` reject a tampered artifact or a policy built for a
+    different model geometry.
+    """
+    mod = _skv_module()
+    out = Path(out_path)
+    mod.write_skv(policy, out)
+    sha = sha256_file(out)
+    fp = model_kv_fingerprint(meta)
+    sidecar = out.with_name(out.name + ".sha256")
+    payload = {
+        "schema": SKVP_FINGERPRINT_SCHEMA,
+        "sha256": sha,
+        "fingerprint": fp,
+        "n_layer": len(policy.layers),
+    }
+    tmp = sidecar.with_name(sidecar.name + ".tmp")
+    tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, sidecar)
+    return {"artifact_path": str(out), "sha256": sha, "fingerprint": fp, "sidecar": str(sidecar)}
+
+
+def verify_skv_artifact(
+    path: Path | str,
+    meta: dict[str, Any],
+    *,
+    require_sidecar: bool = False,
+) -> dict[str, Any]:
+    """Verify an SKVP artifact against its SHA-256/fingerprint sidecar.
+
+    With a sidecar present, a SHA-256 or model-fingerprint mismatch raises
+    ``RoofModelError`` (fail closed). With ``require_sidecar`` the missing sidecar
+    is also refused. Without a sidecar (and not required) the artifact is reported
+    as unverified, so a legacy policy file still flows through to the runtime.
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise RoofModelError(f"SKVP artifact not found: {p}")
+    sha = sha256_file(p)
+    fp = model_kv_fingerprint(meta)
+    sidecar = p.with_name(p.name + ".sha256")
+    info: dict[str, Any] = {
+        "artifact_path": str(p),
+        "sha256": sha,
+        "fingerprint": fp,
+        "sidecar": str(sidecar) if sidecar.is_file() else None,
+        "expected_sha256": None,
+        "expected_fingerprint": None,
+        "verified": False,
+        "n_layer": None,
+    }
+    if not sidecar.is_file():
+        if require_sidecar:
+            raise RoofModelError(f"SKVP sidecar missing for {p} (expected {sidecar.name})")
+        return info
+    try:
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RoofModelError(f"SKVP sidecar unreadable: {sidecar}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RoofModelError(f"SKVP sidecar malformed: {sidecar}")
+    exp_sha = data.get("sha256")
+    exp_fp = data.get("fingerprint")
+    info["expected_sha256"] = exp_sha
+    info["expected_fingerprint"] = exp_fp
+    if exp_sha and exp_sha != sha:
+        raise RoofModelError(
+            f"SKVP SHA-256 mismatch for {p}: on-disk {sha[:16]}... != sidecar {str(exp_sha)[:16]}..."
+        )
+    if exp_fp and exp_fp != fp:
+        raise RoofModelError(
+            "SKVP model-geometry fingerprint mismatch: policy built for a different model/layout"
+        )
+    mod = _skv_module()
+    policy = mod.read_skv(p)
+    info["n_layer"] = len(policy.layers)
+    if int(meta.get(f"{str(meta.get('general.architecture') or '')}.block_count") or 0) not in (0, len(policy.layers)):
+        raise RoofModelError(
+            f"SKVP n_layer mismatch: policy {len(policy.layers)} != model block_count"
+        )
+    info["verified"] = True
+    return info
+
+
+def plan_serve_kv_policy(
+    meta: dict[str, Any],
+    model_gib: float,
+    ctx: int,
+    safe_budget_gib: float,
+    *,
+    requested_kv: str = "auto",
+    vendor: str = KV_VENDOR_VULKAN,
+    is_metal: bool | None = None,
+    quality: dict[str, Any] | None = None,
+    quality_track: str = "default",
+    skv_artifact: Path | str | None = None,
+    skv_generate: bool = False,
+    skv_out: Path | str | None = None,
+    sensitivity_json: Path | str | None = None,
+    sliding_layers: tuple[int, ...] = (),
+    sliding_window: int = 256,
+    budget_bpb: float = 3.50,
+    ubatch: int = 512,
+    n_seq: int = 1,
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """Serve-level KV dtype/policy planner (KV-02 / KV-16).
+
+    Selects a lossless `f16` baseline, a uniform lossy type (`iq4_nl` / `sph3_kv` /
+    `sph2_kv`), or a selective `SKVP` per-layer artifact. Lossy *defaults* require a
+    passing pre-registered quality budget and fall back to `f16` when the budget is
+    missing or failing (fail closed). Metal has no SPH path, so SPH is refused there.
+    A supplied SKVP artifact is loaded and SHA-256/fingerprint-verified.
+    """
+    del sliding_layers, sliding_window, budget_bpb  # reserved for calibrated sensitivity inputs
+    metal = _resolve_metal(is_metal, vendor)
+    if requested_kv != "auto" and requested_kv not in SERVE_KV_TYPES:
+        raise RoofModelError(
+            f"unknown --kv-type {requested_kv!r} (valid: auto, {', '.join(SERVE_KV_TYPES)})"
+        )
+    f16_kv = estimate_gguf_kv_gib(meta, ctx, "f16", ubatch=ubatch, n_seq=n_seq)
+    q8_kv = estimate_gguf_kv_gib(meta, ctx, "q8_0", ubatch=ubatch, n_seq=n_seq)
+    overhead = serve_overhead_gib(model_gib)
+    gate = _quality_gate_or_none(quality, quality_track)
+    warnings: list[str] = []
+
+    def _result(kv_type: str, kv_gib: float, reason: str, **extra: Any) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "requested": requested_kv,
+            "kv_type": kv_type,
+            "reason": reason,
+            "vendor": vendor,
+            "is_metal": metal,
+            "kv_gib": round(kv_gib, 6),
+            "f16_gib": round(f16_kv, 6),
+            "q8_0_gib": round(q8_kv, 6),
+            "overhead_gib": round(overhead, 6),
+            "fits": (model_gib + kv_gib + overhead) <= safe_budget_gib,
+            "savings_vs_f16_pct": round((1.0 - kv_gib / f16_kv) * 100.0, 2) if f16_kv > 0 else 0.0,
+            "quality_gate": gate,
+            "kld_estimate": None,
+            "per_layer_types": None,
+            "selective": False,
+            "artifact_path": None,
+            "artifact_sha256": None,
+            "artifact_fingerprint": None,
+            "artifact_verified": False,
+            "warnings": list(warnings),
+            "env": {},
+        }
+        out.update(extra)
+        return out
+
+    def _lossy_choice() -> str:
+        # sph3_kv is the headline lossy KV (best bytes); iq4_nl where SPH is unavailable.
+        return "sph3_kv" if kv_has_sph(vendor) else "iq4_nl"
+
+    # --- Explicit request ------------------------------------------------------------------
+    if requested_kv != "auto":
+        if requested_kv == SKVP_POLICY_ID:
+            if skv_artifact is None:
+                raise RoofModelError("--kv-type skvp requires an SKVP artifact (--kv-policy)")
+            info = verify_skv_artifact(skv_artifact, meta)
+            kv_gib = estimate_gguf_kv_gib(meta, ctx, "sph3_kv", ubatch=ubatch, n_seq=n_seq)
+            return _result(
+                SKVP_POLICY_ID, kv_gib, "explicit_skvp",
+                artifact_path=info["artifact_path"],
+                artifact_sha256=info["sha256"],
+                artifact_fingerprint=info["fingerprint"],
+                artifact_verified=info["verified"],
+                env={"SANDRUNE_KV_POLICY": info["artifact_path"]},
+                kld_estimate=(quality or {}).get("kld"),
+            )
+        if metal and requested_kv in SPH_KV_TYPES:
+            raise RoofModelError(
+                f"{requested_kv} KV has no SPH kernel path on Metal; use f16 or q8_0"
+            )
+        if requested_kv in SPH_KV_TYPES and not kv_has_sph(vendor):
+            raise RoofModelError(f"{requested_kv} KV is unsupported on vendor {vendor!r}")
+        if requested_kv in LOSSY_KV_TYPES and gate is not None and gate.get("verdict") != "PASS":
+            warnings.append("explicit lossy KV blocked by the quality gate; kept lossless f16")
+            return _result("f16", f16_kv, "explicit_quality_blocked_f16")
+        if requested_kv in LOSSY_KV_TYPES and gate is None:
+            warnings.append("explicit lossy KV selected without a quality budget")
+        if vendor == KV_VENDOR_AGX and requested_kv == "sph3_kv":
+            warnings.append(
+                f"uniform sph3_kv carries a {AGX_UNIFORM_SPH3_TG64_PENALTY_PCT:.2f}% AGX tg64 penalty; "
+                "prefer a selective policy"
+            )
+            if skv_generate and skv_out is not None:
+                art, layer_types = generate_selective_skv_artifact(
+                    meta, skv_out=skv_out, sensitivity_json=sensitivity_json, seed=seed,
+                )
+                kv_gib = estimate_policy_kv_gib(meta, ctx, layer_types, ubatch=ubatch, n_seq=n_seq)
+                return _result(
+                    SKVP_POLICY_ID, kv_gib, "explicit_agx_selective_35b",
+                    per_layer_types=layer_types, selective=True,
+                    artifact_path=art["artifact_path"], artifact_sha256=art["sha256"],
+                    artifact_fingerprint=art["fingerprint"], artifact_verified=art["verified"],
+                    env={"SANDRUNE_KV_POLICY": art["artifact_path"]},
+                )
+        kv_gib = estimate_gguf_kv_gib(meta, ctx, requested_kv, ubatch=ubatch, n_seq=n_seq)
+        return _result(requested_kv, kv_gib, "explicit")
+
+    # --- Auto request ----------------------------------------------------------------------
+    if f16_kv <= 0.60 and (model_gib + f16_kv + overhead) <= safe_budget_gib:
+        return _result("f16", f16_kv, "auto_tiny_kv_f16")
+
+    if metal:
+        # No SPH on Metal: a lossy q8_0 only behind a passing gate, else lossless f16.
+        if gate is not None and gate.get("verdict") == "PASS":
+            return _result("q8_0", q8_kv, "auto_metal_kld_q8_0", kld_estimate=(quality or {}).get("kld"))
+        reason = "auto_metal_lossless_f16" if gate is None else "auto_quality_gate_f16"
+        return _result("f16", f16_kv, reason)
+
+    # Non-tiny, non-Metal: any lossy default needs a passing quality budget (fail closed).
+    if gate is None or gate.get("verdict") != "PASS":
+        reason = "auto_no_quality_budget_f16" if gate is None else "auto_quality_gate_f16"
+        return _result("f16", f16_kv, reason)
+
+    # AGX: prefer a selective policy over uniform sph3_kv (avoids the -11.05% decode tax).
+    if vendor == KV_VENDOR_AGX:
+        if skv_generate and skv_out is not None:
+            art, layer_types = generate_selective_skv_artifact(
+                meta, skv_out=skv_out, sensitivity_json=sensitivity_json, seed=seed,
+            )
+            kv_gib = estimate_policy_kv_gib(meta, ctx, layer_types, ubatch=ubatch, n_seq=n_seq)
+            return _result(
+                SKVP_POLICY_ID, kv_gib, "auto_agx_selective_35b",
+                per_layer_types=layer_types, selective=True,
+                artifact_path=art["artifact_path"], artifact_sha256=art["sha256"],
+                artifact_fingerprint=art["fingerprint"], artifact_verified=art["verified"],
+                env={"SANDRUNE_KV_POLICY": art["artifact_path"]},
+                kld_estimate=(quality or {}).get("kld"),
+            )
+        # No artifact path: avoid uniform sph3_kv, use the uniform iq4_nl alternative.
+        kv_gib = estimate_gguf_kv_gib(meta, ctx, "iq4_nl", ubatch=ubatch, n_seq=n_seq)
+        warnings.append("no selective SKVP artifact available; chose iq4_nl over uniform sph3_kv")
+        return _result("iq4_nl", kv_gib, "auto_agx_no_uniform_sph3", kld_estimate=(quality or {}).get("kld"))
+
+    lossy = _lossy_choice()
+    kv_gib = estimate_gguf_kv_gib(meta, ctx, lossy, ubatch=ubatch, n_seq=n_seq)
+    return _result(lossy, kv_gib, f"auto_kld_{lossy}", kld_estimate=(quality or {}).get("kld"))
+
+
+def format_serve_kv_policy_plan(plan: dict[str, Any]) -> str:
+    """Deterministic ASCII summary of a serve KV-policy plan (memory + quality tradeoff)."""
+    lines = [
+        "KV policy plan: "
+        f"{plan['requested']} -> {plan['kv_type']} ({plan['reason']})",
+        f"vendor={plan['vendor']} metal={plan['is_metal']} fits={plan['fits']}",
+        f"predicted KV: {plan['kv_gib'] * 1024.0:.2f} MiB "
+        f"(f16 {plan['f16_gib'] * 1024.0:.2f} MiB, q8_0 {plan['q8_0_gib'] * 1024.0:.2f} MiB, "
+        f"{plan['savings_vs_f16_pct']:.2f}% vs f16)",
+    ]
+    if plan.get("selective"):
+        lines.append("selective per-layer policy active (SKVP artifact)")
+    if plan.get("artifact_path"):
+        lines.append(
+            f"SKVP artifact: {plan['artifact_path']} sha256={str(plan['artifact_sha256'])[:16]}... "
+            f"verified={plan['artifact_verified']}"
+        )
+    gate = plan.get("quality_gate")
+    if gate is not None:
+        lines.append(f"quality gate: {gate['verdict']} (track={gate.get('track')})")
+    elif plan.get("kld_estimate") is not None:
+        lines.append(f"kld estimate: {plan['kld_estimate']}")
+    else:
+        lines.append("quality budget: none supplied (lossless f16 default)")
+    for w in plan.get("warnings", []):
+        lines.append(f"WARN: {w}")
+    return "\n".join(lines)
 
 
 # --- `sandrune serve` multi-turn / agent levers (SV-01) -------------------------------------
