@@ -1,5 +1,6 @@
 #include "../../src/ThermalGate.hpp"
 #include <cassert>
+#include <cstdlib>
 #include <thread>
 #include <vector>
 
@@ -25,9 +26,13 @@ int main() {
                 const double now = 100.0 + static_cast<double>(i) * 0.05;
                 const int rc = shared.check(state, now);
                 if (state < 0 || state >= 2) {
-                    assert(rc < 0);
+                    if (!(rc < 0)) {
+                        std::abort();
+                    }
                 } else {
-                    assert(rc >= 0);
+                    if (!(rc >= 0)) {
+                        std::abort();
+                    }
                 }
             }
         });
