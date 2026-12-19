@@ -288,6 +288,16 @@ def validate_host(host: str) -> str:
     raise SystemExit(f"ERROR: invalid --host {host!r} (must be valid IPv4, IPv6, or hostname)")
 
 
+def _host_is_loopback(host: str) -> bool:
+    """True when the resolved bind host is loopback only ('localhost', 127.0.0.0/8, ::1)."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def format_host_port(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
@@ -2644,6 +2654,20 @@ def cmd_serve(args):
         )
     if not (1 <= args.port <= 65535):
         raise SystemExit(f"ERROR: invalid --port {args.port} (must be 1..65535)")
+    # F-1: llama-server defaults cors_origins to "*", which short-circuits its DNS-rebinding
+    # (Host) and CSRF (Origin / Sec-Fetch-Site) guards. Pin "localhost" for loopback binds
+    # unless the caller passed an explicit --cors-origins; non-loopback binds keep the
+    # upstream default so --share-token / reverse-proxy flows are unaffected.
+    cors_origins_raw = getattr(args, "cors_origins", None)
+    if cors_origins_raw is not None:
+        reject_control_chars(str(cors_origins_raw), "--cors-origins")
+        if not str(cors_origins_raw).strip():
+            raise SystemExit("ERROR: --cors-origins must not be empty")
+        cors_origins = str(cors_origins_raw).strip()
+    elif _host_is_loopback(host):
+        cors_origins = "localhost"
+    else:
+        cors_origins = None
     if not (1 <= args.ctx <= 1048576):
         raise SystemExit(f"ERROR: invalid --ctx {args.ctx} (must be 1..1048576)")
     if args.kv_type != "auto" and args.kv_type not in KV_TYPES_VALID:
@@ -2865,6 +2889,8 @@ def cmd_serve(args):
         "--jinja",
         "--no-ui",
     ])
+    if cors_origins is not None:
+        exec_args.extend(["--cors-origins", cors_origins])
     if levers["cache_reuse"] is not None:
         exec_args.extend(["--cache-reuse", str(levers["cache_reuse"])])
     if levers["cache_idle_slots"] is not None:
@@ -4126,6 +4152,7 @@ def main():
     ps.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0)")
     ps.add_argument("--host", default="127.0.0.1")
     ps.add_argument("--port", type=int, default=8080)
+    ps.add_argument("--cors-origins", default=None, help="Comma-separated allowed CORS origins passed to llama-server (default: 'localhost' for loopback binds, which enables the DNS-rebinding and CSRF guards; '*', the upstream default, disables them)")
     ps.add_argument("--ctx", type=int, default=16384)
     ps.add_argument("--kv-type", default="auto", help="KV cache type (default: auto -- f16 when <=0.5 GiB, else q8_0)")
     ps.add_argument("--mmproj", default=None, help="Optional multimodal projector GGUF")

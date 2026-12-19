@@ -173,7 +173,11 @@ class TestKloopV3Server(unittest.TestCase):
 
     def _require_bins(self) -> tuple[Path, Path]:
         if self.server_bin is None or self.fixtures is None:
-            self.skipTest("Set SANDRUNE_TEST_BUILD_DIR to run live llama-server .kloop v3 tests")
+            msg = "Set SANDRUNE_TEST_BUILD_DIR to run live llama-server .kloop v3 tests"
+            # CI fail-closed guard: never let all 10 live tests silently skip on the runner.
+            if os.environ.get("SANDRUNE_CI_REQUIRE_KLOOP_V3", "").strip().lower() in ("1", "true", "yes"):
+                self.fail(msg)
+            self.skipTest(msg)
         return self.server_bin, self.fixtures
 
     def _run_expect_startup_fail(self, args: list[str], env_extra: dict[str, str]) -> tuple[int, str]:
