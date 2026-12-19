@@ -1,0 +1,992 @@
+#!/usr/bin/env python3
+"""
+SandRunes Smart Fleet Router & Live SSE Telemetry Hub.
+
+Features:
+  - KV-prefix affinity LRU hashing (routes multi-turn conversations back to the
+    same warm node/slot for lower TTFT).
+  - Slot, thermal headroom, throughput (EWMA tok/s), and Direct-vs-DERP link scoring.
+  - Strictly excludes client-only, offline, drained, thermally aborted, and
+    open-circuit nodes from inference routing.
+  - P0/P1/P2 priority gate so interactive UI/CLI prompts jump ahead of batch jobs.
+  - Persistent HTTP/1.1 keep-alive pool via mesh.PinnedConnectionPool.
+  - Automatic pre-first-byte failover with exponential-backoff half-open circuit breakers.
+  - Bounded SSE pub/sub hub + 500-call ring buffer + 32-point tok/s sparkline.
+
+Pure Python 3 standard library -- zero third-party dependencies.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict, deque
+import hashlib
+import heapq
+import hmac
+import http.client
+import http.server
+import itertools
+import json
+import math
+from pathlib import Path
+import queue
+import socket
+import sys
+import threading
+import time
+from typing import Any, Callable
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import mesh  # noqa: E402
+
+ROUTER_DEFAULT_PORT = 8088
+MAX_RECENT_CALLS = 500
+SPARK_LEN = 32
+PREFIX_CACHE_MAX = 256
+PREFIX_CACHE_TTL_S = 900.0
+CIRCUIT_BASE_TTL_S = 30.0
+CIRCUIT_MAX_TTL_S = 120.0
+PRIORITY_MAP = {"P0": 0, "P1": 1, "P2": 2}
+
+
+def _sanitize_text(value: Any, max_len: int = 160) -> str:
+    if value is None:
+        return ""
+    cleaned = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in str(value)).strip()
+    return cleaned[:max_len]
+
+
+def _utc_iso(ts: float | None = None) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() if ts is None else ts))
+
+
+def _percentile(values: list[float], pct: float) -> float | None:
+    if not values:
+        return None
+    s = sorted(values)
+    idx = min(len(s) - 1, max(0, int(math.ceil((pct / 100.0) * len(s))) - 1))
+    return round(s[idx], 2)
+
+
+def compute_prefix_hash(messages: list[dict[str, Any]] | None) -> str:
+    """Stable SHA-256 prefix hash over system + first user message for KV-cache affinity."""
+    if not messages or not isinstance(messages, list):
+        return ""
+    parts: list[str] = []
+    for msg in messages[:4]:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        if role in ("system", "user"):
+            content = str(msg.get("content") or "")[:4096]
+            parts.append(f"{role}:{content}")
+            if role == "user":
+                break
+    if not parts:
+        return ""
+    return hashlib.sha256("\n".join(parts).encode("utf-8", "replace")).hexdigest()[:24]
+
+
+class PriorityGate:
+    """Thread-safe priority gate letting P0 interactive calls preempt queued P2 batch calls."""
+
+    def __init__(self, max_concurrent: int = 8) -> None:
+        self._max = max(1, int(max_concurrent))
+        self._active = 0
+        self._seq = itertools.count()
+        self._waiters: list[tuple[int, int]] = []
+        self._cond = threading.Condition()
+
+    def acquire(self, priority: str = "P1", timeout_s: float = 30.0) -> bool:
+        prio = PRIORITY_MAP.get(str(priority or "P1").upper(), 1)
+        ticket = (prio, next(self._seq))
+        deadline = time.monotonic() + max(0.1, float(timeout_s))
+        with self._cond:
+            if self._active < self._max and not self._waiters:
+                self._active += 1
+                return True
+            heapq.heappush(self._waiters, ticket)
+            while True:
+                if self._active < self._max and self._waiters and self._waiters[0] == ticket:
+                    heapq.heappop(self._waiters)
+                    self._active += 1
+                    return True
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    try:
+                        self._waiters.remove(ticket)
+                        heapq.heapify(self._waiters)
+                    except ValueError:
+                        pass
+                    return False
+                self._cond.wait(timeout=rem)
+
+    def release(self) -> None:
+        with self._cond:
+            if self._active > 0:
+                self._active -= 1
+            self._cond.notify_all()
+
+
+class MeshTelemetryHub:
+    """Thread-safe active/recent call ledger + bounded SSE pub/sub fan-out."""
+
+    def __init__(self, maxlen: int = MAX_RECENT_CALLS) -> None:
+        self._lock = threading.Lock()
+        self._seq = itertools.count(1)
+        self.active_calls: dict[str, dict[str, Any]] = {}
+        self.recent_calls: deque[dict[str, Any]] = deque(maxlen=maxlen)
+        self._subscribers: set[queue.Queue[tuple[str, dict[str, Any]]]] = set()
+        self._ewma_tps: dict[str, float] = {}
+
+    def subscribe(self) -> queue.Queue[tuple[str, dict[str, Any]]]:
+        q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=64)
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[tuple[str, dict[str, Any]]]) -> None:
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def publish(self, event_type: str, payload: dict[str, Any]) -> None:
+        with self._lock:
+            subs = list(self._subscribers)
+        for q in subs:
+            try:
+                q.put_nowait((event_type, payload))
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait((event_type, payload))
+                except queue.Full:
+                    pass
+
+    def start_call(
+        self,
+        *,
+        route: str,
+        node_id: str,
+        node_name: str,
+        model: str,
+        priority: str = "P1",
+        client: str = "ui",
+        stream: bool = True,
+        link_mode: str = "unknown",
+        failover: str = "",
+        prompt_preview: str = "",
+    ) -> str:
+        call_id = f"c-{int(time.time())}-{next(self._seq):04d}"
+        rec: dict[str, Any] = {
+            "call_id": call_id,
+            "ts": _utc_iso(),
+            "started_at": time.monotonic(),
+            "route": _sanitize_text(route or "auto", 48),
+            "node_id": _sanitize_text(node_id, 48),
+            "node": _sanitize_text(node_name, 64),
+            "model": _sanitize_text(model, 96),
+            "priority": _sanitize_text(priority or "P1", 8),
+            "client": _sanitize_text(client or "ui", 32),
+            "stream": bool(stream),
+            "link_mode": _sanitize_text(link_mode or "unknown", 24),
+            "failover": _sanitize_text(failover, 96),
+            "prompt_preview": _sanitize_text(prompt_preview, 96),
+            "status": 0,
+            "ttft_ms": None,
+            "latency_ms": 0.0,
+            "tok_per_sec": None,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "error": "",
+        }
+        with self._lock:
+            self.active_calls[call_id] = rec
+            pub = {k: v for k, v in rec.items() if k != "started_at"}
+        self.publish("call_start", pub)
+        return call_id
+
+    def finish_call(
+        self,
+        call_id: str,
+        *,
+        status: int = 200,
+        node_id: str | None = None,
+        node_name: str | None = None,
+        model: str | None = None,
+        link_mode: str | None = None,
+        failover: str | None = None,
+        ttft_ms: float | None = None,
+        latency_ms: float | None = None,
+        tok_per_sec: float | None = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cached_tokens: int = 0,
+        error: str = "",
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            rec = self.active_calls.pop(call_id, None)
+            if rec is None:
+                return None
+            started = float(rec.pop("started_at", time.monotonic()))
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            rec["status"] = int(status)
+            if node_id is not None:
+                rec["node_id"] = _sanitize_text(node_id, 48)
+            if node_name is not None:
+                rec["node"] = _sanitize_text(node_name, 64)
+            if model is not None:
+                rec["model"] = _sanitize_text(model, 96)
+            if link_mode is not None:
+                rec["link_mode"] = _sanitize_text(link_mode, 24)
+            if failover is not None:
+                rec["failover"] = _sanitize_text(failover, 96)
+            rec["ttft_ms"] = round(float(ttft_ms), 1) if ttft_ms is not None and math.isfinite(float(ttft_ms)) else None
+            rec["latency_ms"] = round(float(latency_ms) if latency_ms is not None else elapsed_ms, 1)
+            tps = float(tok_per_sec) if tok_per_sec is not None and math.isfinite(float(tok_per_sec)) and float(tok_per_sec) >= 0 else None
+            rec["tok_per_sec"] = round(tps, 2) if tps is not None else None
+            rec["prompt_tokens"] = max(0, int(prompt_tokens))
+            rec["completion_tokens"] = max(0, int(completion_tokens))
+            rec["cached_tokens"] = max(0, int(cached_tokens))
+            rec["error"] = _sanitize_text(error, 160)
+            self.recent_calls.appendleft(rec)
+            if tps is not None and tps > 0 and rec["node_id"]:
+                prev = self._ewma_tps.get(rec["node_id"])
+                self._ewma_tps[rec["node_id"]] = tps if prev is None else (0.7 * prev + 0.3 * tps)
+            pub = dict(rec)
+        self.publish("call_done", pub)
+        return pub
+
+    def get_ewma_tps(self, node_id: str) -> float | None:
+        with self._lock:
+            val = self._ewma_tps.get(node_id)
+            return round(val, 2) if val is not None else None
+
+    def kpi_summary(self) -> dict[str, Any]:
+        with self._lock:
+            recent = list(self.recent_calls)
+            active_n = len(self.active_calls)
+            ewma_map = {k: round(v, 2) for k, v in self._ewma_tps.items()}
+        ok_n = sum(1 for c in recent if 200 <= int(c.get("status") or 0) < 400)
+        err_n = sum(1 for c in recent if int(c.get("status") or 0) >= 400)
+        fo_n = sum(1 for c in recent if c.get("failover"))
+        p_tok = sum(int(c.get("prompt_tokens") or 0) for c in recent)
+        c_tok = sum(int(c.get("completion_tokens") or 0) for c in recent)
+        k_tok = sum(int(c.get("cached_tokens") or 0) for c in recent)
+        tps_vals = [float(c["tok_per_sec"]) for c in recent if isinstance(c.get("tok_per_sec"), (int, float)) and c["tok_per_sec"] > 0]
+        per_node: dict[str, list[float]] = {}
+        for c in recent:
+            nid = str(c.get("node_id") or "")
+            tv = c.get("tok_per_sec")
+            if nid and isinstance(tv, (int, float)) and tv > 0:
+                per_node.setdefault(nid, []).append(float(tv))
+        per_node_stats = {
+            nid: {"p50_tps": _percentile(vals, 50), "p95_tps": _percentile(vals, 95), "count": len(vals)}
+            for nid, vals in per_node.items()
+        }
+        spark_tps = [
+            round(float(c["tok_per_sec"]), 2)
+            for c in reversed(recent)
+            if isinstance(c.get("tok_per_sec"), (int, float)) and c["tok_per_sec"] > 0
+        ][-SPARK_LEN:]
+        return {
+            "active": active_n,
+            "window_calls": len(recent),
+            "ok": ok_n,
+            "errors": err_n,
+            "failovers": fo_n,
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "cached_tokens": k_tok,
+            "p50_tps": _percentile(tps_vals, 50),
+            "latest_tps": round(tps_vals[0], 2) if tps_vals else None,
+            "spark_tps": spark_tps,
+            "per_node_ewma_tps": ewma_map,
+            "per_node_stats": per_node_stats,
+        }
+
+    def snapshot_payload(self) -> dict[str, Any]:
+        with self._lock:
+            active = [{k: v for k, v in c.items() if k != "started_at"} for c in self.active_calls.values()]
+            recent = list(self.recent_calls)
+        return {
+            "server_time": _utc_iso(),
+            "active": active,
+            "recent": recent,
+            "totals": self.kpi_summary(),
+        }
+
+
+class MeshRouter:
+    """
+    Smart SandRunes Fleet Router with KV-prefix affinity, slot/thermal/link scoring,
+    priority queueing, persistent keep-alive pooling, circuit breakers, and live telemetry.
+    """
+
+    def __init__(
+        self,
+        *,
+        hub: MeshTelemetryHub | None = None,
+        circuit_base_ttl_s: float = CIRCUIT_BASE_TTL_S,
+        max_concurrent: int = 8,
+    ) -> None:
+        self.hub = hub if hub is not None else MeshTelemetryHub()
+        self.pool = mesh.PinnedConnectionPool(idle_ttl_s=30.0, max_per_key=4, max_keys=64)
+        self.gate = PriorityGate(max_concurrent=max_concurrent)
+        self._lock = threading.Lock()
+        self._circuit_base_ttl = max(1.0, float(circuit_base_ttl_s))
+        self.disabled_nodes: set[str] = set()
+        self.circuit_breakers: dict[str, dict[str, Any]] = {}
+        self.route_overrides: dict[str, str] = {}
+        self._prefix_affinity: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
+
+    def control_state(self) -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            cb_out: dict[str, dict[str, Any]] = {}
+            for nid, cb in self.circuit_breakers.items():
+                cb_out[nid] = {
+                    **cb,
+                    "half_open": now >= float(cb.get("until", 0.0)),
+                    "remaining_s": round(max(0.0, float(cb.get("until", 0.0)) - now), 1),
+                }
+            return {
+                "disabled_nodes": sorted(self.disabled_nodes),
+                "circuit_breakers": cb_out,
+                "route_overrides": dict(self.route_overrides),
+                "circuit_ttl_s": self._circuit_base_ttl,
+            }
+
+    def record_failure(self, node_id: str, error: str) -> None:
+        if not node_id:
+            return
+        now = time.time()
+        with self._lock:
+            prev = self.circuit_breakers.get(node_id)
+            failures = (int(prev["failures"]) + 1) if prev else 1
+            ttl = min(CIRCUIT_MAX_TTL_S, self._circuit_base_ttl * (2 ** min(failures - 1, 2)))
+            self.circuit_breakers[node_id] = {
+                "opened_at": now,
+                "until": now + ttl,
+                "failures": failures,
+                "last_error": _sanitize_text(error, 120),
+            }
+        self.hub.publish("control", self.control_state())
+
+    def record_success(self, node_id: str, prefix_hash: str = "", model: str = "") -> None:
+        changed = False
+        now = time.time()
+        with self._lock:
+            if node_id in self.circuit_breakers:
+                self.circuit_breakers.pop(node_id, None)
+                changed = True
+            if prefix_hash:
+                key = (prefix_hash, model.lower())
+                self._prefix_affinity[key] = (node_id, now)
+                self._prefix_affinity.move_to_end(key)
+                while len(self._prefix_affinity) > PREFIX_CACHE_MAX:
+                    self._prefix_affinity.popitem(last=False)
+        if changed:
+            self.hub.publish("control", self.control_state())
+
+    def lookup_prefix_node(self, prefix_hash: str, model: str = "") -> str | None:
+        if not prefix_hash:
+            return None
+        key = (prefix_hash, model.lower())
+        now = time.time()
+        with self._lock:
+            entry = self._prefix_affinity.get(key)
+            if entry is None:
+                return None
+            nid, ts = entry
+            if (now - ts) > PREFIX_CACHE_TTL_S:
+                self._prefix_affinity.pop(key, None)
+                return None
+            self._prefix_affinity.move_to_end(key)
+            return nid
+
+    def apply_control(self, payload: dict[str, Any]) -> dict[str, Any]:
+        action = str(payload.get("action") or "").strip().lower()
+        with self._lock:
+            if action == "drain":
+                nid = str(payload.get("node_id") or "").strip()
+                if not nid:
+                    raise ValueError("node_id is required for drain")
+                if bool(payload.get("disabled", True)):
+                    self.disabled_nodes.add(nid)
+                else:
+                    self.disabled_nodes.discard(nid)
+            elif action == "clear_circuit":
+                nid = str(payload.get("node_id") or "all").strip()
+                if nid == "all":
+                    self.circuit_breakers.clear()
+                else:
+                    self.circuit_breakers.pop(nid, None)
+            elif action == "set_override":
+                route = _sanitize_text(payload.get("route") or "default", 32).lower()
+                target = str(payload.get("target") or "auto").strip()
+                if not route:
+                    raise ValueError("route must not be empty")
+                if target in ("", "auto", "none"):
+                    self.route_overrides.pop(route, None)
+                else:
+                    self.route_overrides[route] = _sanitize_text(target, 64)
+            elif action == "reset_overrides":
+                self.disabled_nodes.clear()
+                self.circuit_breakers.clear()
+                self.route_overrides.clear()
+            else:
+                raise ValueError(f"unknown router control action: {action!r}")
+        state = self.control_state()
+        self.hub.publish("control", state)
+        return {"ok": True, "action": action, "control": state}
+
+    def score_candidate(
+        self,
+        node: dict[str, Any],
+        *,
+        prefix_node_id: str | None = None,
+        requested_model: str = "",
+        now: float | None = None,
+    ) -> float | None:
+        """
+        Score an eligible serving node. Returns None if the node must be excluded
+        (client-only, standby, rpc-worker, tailnet-peer, offline, drained,
+        thermally aborted, or open circuit).
+        """
+        ts = time.time() if now is None else now
+        if str(node.get("role") or "") != "serving":
+            return None
+        if node.get("status") != "online" or not node.get("online"):
+            return None
+        nid = str(node.get("id") or node.get("node_id") or "")
+        with self._lock:
+            if nid in self.disabled_nodes:
+                return None
+            cb = self.circuit_breakers.get(nid)
+            half_open = False
+            if cb is not None:
+                if ts < float(cb.get("until", 0.0)):
+                    return None
+                half_open = True
+
+        t_c = node.get("thermal_c")
+        t_abt = node.get("thermal_abort_c")
+        if isinstance(t_c, (int, float)) and isinstance(t_abt, (int, float)) and t_c >= t_abt:
+            return None
+
+        score = 50.0
+        if half_open:
+            score -= 10.0
+
+        req_m = requested_model.strip().lower()
+        models_low = [str(m).lower() for m in (node.get("models") or [])]
+        active_low = str(node.get("active_model") or "").lower()
+        if req_m and req_m not in ("auto", "local", "default"):
+            if req_m == active_low or req_m in models_low:
+                score += 40.0
+            elif any(req_m in m or m in req_m for m in models_low if m):
+                score += 20.0
+
+        slots_tot = int(node.get("slots_total") or 0)
+        slots_busy = int(node.get("slots_busy") or 0)
+        has_free_slot = True
+        if slots_tot > 0:
+            free = max(0, slots_tot - slots_busy)
+            has_free_slot = free > 0
+            score += 25.0 * (free / slots_tot) if has_free_slot else -40.0
+
+        is_warm_hot = False
+        t_rej = node.get("thermal_reject_c")
+        if isinstance(t_c, (int, float)) and isinstance(t_rej, (int, float)) and t_c >= t_rej:
+            score -= 30.0
+            is_warm_hot = True
+
+        if prefix_node_id and nid == prefix_node_id and has_free_slot and not is_warm_hot:
+            score += 35.0
+
+        ewma = self.hub.get_ewma_tps(nid)
+        if ewma is not None and ewma > 0:
+            score += min(20.0, ewma / 4.0)
+
+        transport = str(node.get("transport") or "lan").lower()
+        link_mode = str(node.get("link_mode") or "unknown").lower()
+        if transport == "loopback" or node.get("is_local"):
+            score += 10.0
+        elif link_mode.startswith("relay:"):
+            score -= 25.0
+        elif link_mode in ("direct", "self") or transport == "lan":
+            score += 6.0
+
+        lat = node.get("latency_ms")
+        if isinstance(lat, (int, float)) and math.isfinite(float(lat)) and lat >= 0:
+            score -= min(15.0, float(lat) / 25.0)
+
+        return round(score, 3)
+
+    def select_candidates(
+        self,
+        nodes: list[dict[str, Any]],
+        *,
+        messages: list[dict[str, Any]] | None = None,
+        requested_model: str = "",
+        route: str = "default",
+    ) -> list[dict[str, Any]]:
+        prefix_hash = compute_prefix_hash(messages)
+        prefix_nid = self.lookup_prefix_node(prefix_hash, requested_model)
+        now = time.time()
+        scored: list[tuple[float, dict[str, Any]]] = []
+        with self._lock:
+            override_target = self.route_overrides.get(route.lower()) or self.route_overrides.get("default")
+        for node in nodes:
+            sc = self.score_candidate(
+                node,
+                prefix_node_id=prefix_nid,
+                requested_model=requested_model,
+                now=now,
+            )
+            if sc is None:
+                continue
+            nid = str(node.get("id") or node.get("node_id") or "")
+            if override_target and (nid == override_target or str(node.get("name") or "") == override_target):
+                sc += 1000.0
+            scored.append((sc, node))
+        scored.sort(key=lambda pair: -pair[0])
+        return [n for _, n in scored]
+
+    def stream_chat_routed(
+        self,
+        *,
+        nodes: list[dict[str, Any]],
+        body: dict[str, Any],
+        route: str = "auto",
+        priority: str = "P1",
+        client: str = "router",
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        saved_path: Path | None = None,
+        timeout_s: float = 90.0,
+    ) -> dict[str, Any]:
+        """
+        Execute an OpenAI-compatible chat completion across ranked mesh candidates
+        with priority gating, keep-alive pooling, automatic pre-first-byte failover,
+        and live telemetry hub recording.
+        """
+        messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+        req_model = str(body.get("model") or "")
+        prompt_preview = ""
+        for msg in reversed(messages):
+            if isinstance(msg, dict) and str(msg.get("role") or "") == "user":
+                prompt_preview = str(msg.get("content") or "")[:96]
+                break
+        prefix_hash = compute_prefix_hash(messages)
+        candidates = self.select_candidates(
+            nodes,
+            messages=messages,
+            requested_model=req_model,
+            route=route,
+        )
+        if not candidates:
+            raise RuntimeError("no healthy serving mesh nodes available")
+
+        if not self.gate.acquire(priority=priority, timeout_s=min(timeout_s, 30.0)):
+            raise RuntimeError("router concurrency queue timed out")
+
+        try:
+            saved_by_id = {sp["id"]: sp for sp in mesh.load_saved_peers(saved_path)}
+            last_err = ""
+            primary_name = str(candidates[0].get("name") or candidates[0].get("host") or "")
+            for idx, cand in enumerate(candidates):
+                nid = str(cand.get("id") or "")
+                nname = str(cand.get("name") or cand.get("host") or "")
+                link_mode = str(cand.get("link_mode") or "unknown")
+                model_use = req_model if req_model and req_model != "auto" else (cand.get("active_model") or "local")
+                failover_tag = f"{primary_name}->{nname}" if idx > 0 else ""
+                call_id = self.hub.start_call(
+                    route=route,
+                    node_id=nid,
+                    node_name=nname,
+                    model=model_use,
+                    priority=priority,
+                    client=client,
+                    stream=bool(body.get("stream", True)),
+                    link_mode=link_mode,
+                    failover=failover_tag,
+                    prompt_preview=prompt_preview,
+                )
+                t0 = time.monotonic()
+                first_tok_ms: float | None = None
+                content_parts: list[str] = []
+                prompt_toks = 0
+                comp_toks = 0
+                cached_toks = 0
+                emitted_any = False
+                conn: http.client.HTTPConnection | None = None
+                pinned: dict[str, Any] | None = None
+                reusable = False
+                try:
+                    pinned = mesh.resolve_and_pin_mesh_host(
+                        str(cand["host"]),
+                        int(cand["port"]),
+                        scheme=str(cand.get("scheme", "http")),
+                    )
+                    token = None
+                    sp = saved_by_id.get(nid)
+                    if sp and sp.get("token"):
+                        token, quarantined = mesh._token_allowed_for_pinned(sp, pinned)
+                        if quarantined:
+                            raise ValueError("saved bearer token quarantined due to IP/scheme mismatch")
+                    conn = self.pool.acquire(pinned, timeout_s=timeout_s)
+                    out_body = {**body, "model": model_use, "stream": True}
+                    raw_payload = json.dumps(out_body, ensure_ascii=True).encode("utf-8")
+                    headers = {
+                        "Content-Type": "application/json",
+                        "Accept": "text/event-stream",
+                        "Content-Length": str(len(raw_payload)),
+                        "Connection": "keep-alive",
+                    }
+                    if pinned["pinned_ip"] != pinned["host"]:
+                        headers["Host"] = pinned["host_header"]
+                    if token:
+                        headers["Authorization"] = f"Bearer {token}"
+                    conn.request("POST", "/v1/chat/completions", body=raw_payload, headers=headers)
+                    resp = conn.getresponse()
+                    if resp.status >= 500:
+                        resp.read(4096)
+                        raise OSError(f"upstream HTTP {resp.status}")
+                    if resp.status >= 400:
+                        err_txt = resp.read(4096).decode("utf-8", "replace")
+                        self.hub.finish_call(call_id, status=resp.status, error=err_txt[:120])
+                        raise RuntimeError(f"mesh peer {nname} returned HTTP {resp.status}")
+                    while True:
+                        line = resp.readline(65536)
+                        if not line:
+                            break
+                        text = line.decode("utf-8", "replace").strip()
+                        if not text.startswith("data:"):
+                            continue
+                        data_s = text[5:].strip()
+                        if data_s == "[DONE]":
+                            break
+                        try:
+                            ev = json.loads(data_s)
+                        except ValueError:
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+                        usage = ev.get("usage")
+                        if isinstance(usage, dict):
+                            prompt_toks = int(usage.get("prompt_tokens") or prompt_toks)
+                            comp_toks = int(usage.get("completion_tokens") or comp_toks)
+                            pd = usage.get("prompt_tokens_details")
+                            if isinstance(pd, dict):
+                                cached_toks = int(pd.get("cached_tokens") or cached_toks)
+                        choices = ev.get("choices")
+                        if isinstance(choices, list) and choices:
+                            delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                            if isinstance(delta, dict):
+                                if first_tok_ms is None and (delta.get("content") or delta.get("reasoning_content")):
+                                    first_tok_ms = (time.monotonic() - t0) * 1000.0
+                                if delta.get("content"):
+                                    content_parts.append(str(delta["content"]))
+                                    emitted_any = True
+                                if on_event is not None:
+                                    on_event(delta)
+                    reusable = not resp.will_close
+                    lat_ms = (time.monotonic() - t0) * 1000.0
+                    eff_toks = comp_toks if comp_toks > 0 else len(content_parts)
+                    tps = (eff_toks / max(0.001, (lat_ms - (first_tok_ms or 0.0)) / 1000.0)) if eff_toks > 0 else None
+                    self.record_success(nid, prefix_hash=prefix_hash, model=model_use)
+                    finished = self.hub.finish_call(
+                        call_id,
+                        status=200,
+                        ttft_ms=first_tok_ms,
+                        latency_ms=lat_ms,
+                        tok_per_sec=tps,
+                        prompt_tokens=prompt_toks,
+                        completion_tokens=eff_toks,
+                        cached_tokens=cached_toks,
+                    )
+                    return {
+                        "ok": True,
+                        "call_id": call_id,
+                        "node_id": nid,
+                        "node": nname,
+                        "model": model_use,
+                        "link_mode": link_mode,
+                        "failover": failover_tag,
+                        "content": "".join(content_parts),
+                        "usage": {
+                            "prompt_tokens": prompt_toks,
+                            "completion_tokens": comp_toks or eff_toks,
+                            "cached_tokens": cached_toks,
+                        },
+                        "telemetry": finished,
+                    }
+                except (OSError, http.client.HTTPException, ValueError) as exc:
+                    last_err = _sanitize_text(exc, 120)
+                    self.record_failure(nid, last_err)
+                    self.hub.finish_call(call_id, status=502, error=last_err)
+                    if emitted_any:
+                        raise RuntimeError(f"stream interrupted on {nname}: {last_err}") from exc
+                finally:
+                    if conn is not None and pinned is not None:
+                        if reusable:
+                            self.pool.release(pinned, conn)
+                        else:
+                            self.pool.discard(conn)
+            raise RuntimeError(f"all mesh candidates failed: {last_err}")
+        finally:
+            self.gate.release()
+
+    def close(self) -> None:
+        self.pool.close_all()
+
+
+class SandruneRouterHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        router: MeshRouter,
+        *,
+        auth_token: str | None = None,
+        tailnet_only: bool = False,
+    ) -> None:
+        self.address_family = socket.AF_INET6 if ":" in str(server_address[0]) else socket.AF_INET
+        self.router = router
+        self.auth_token = auth_token
+        self.tailnet_only = bool(tailnet_only)
+        self._shutdown_event = threading.Event()
+        super().__init__(server_address, _RouterRequestHandler)
+
+    def shutdown(self) -> None:
+        self._shutdown_event.set()
+        super().shutdown()
+
+
+class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 60
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    def _send_json(self, code: int, obj: dict[str, Any], extra: dict[str, str] | None = None) -> None:
+        body = json.dumps(obj, sort_keys=True, ensure_ascii=True, allow_nan=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if extra:
+            for k, v in extra.items():
+                self.send_header(k, v)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorized(self) -> bool:
+        srv: SandruneRouterHTTPServer = self.server  # type: ignore[assignment]
+        peer_ip = str(self.client_address[0] or "").split("%", 1)[0]
+        try:
+            _canon, transport = mesh.classify_mesh_host(peer_ip)
+        except ValueError:
+            return False
+        if srv.tailnet_only and transport not in ("loopback", "tailnet"):
+            return False
+        if not srv.auth_token:
+            return transport == "loopback"
+        auth = (self.headers.get("Authorization") or "").strip()
+        if not auth.startswith("Bearer "):
+            return False
+        return hmac.compare_digest(auth[7:].strip(), srv.auth_token)
+
+    def do_GET(self) -> None:
+        srv: SandruneRouterHTTPServer = self.server  # type: ignore[assignment]
+        path = self.path.split("?", 1)[0]
+        if path == "/health":
+            self._send_json(200, {"status": "ok", "service": "sandrune-router"})
+            return
+        if not self._authorized():
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        if path == "/v1/mesh/topology":
+            topo = mesh.discover_mesh_topology()
+            topo["control"] = srv.router.control_state()
+            topo["kpi"] = srv.router.hub.kpi_summary()
+            self._send_json(200, topo)
+            return
+        if path == "/v1/mesh/calls":
+            snap = srv.router.hub.snapshot_payload()
+            snap["control"] = srv.router.control_state()
+            self._send_json(200, snap)
+            return
+        if path == "/v1/models":
+            topo = mesh.discover_mesh_topology()
+            ids: list[str] = []
+            for n in topo["nodes"]:
+                if n["role"] == "serving" and n["online"]:
+                    for m in n.get("models") or []:
+                        if m not in ids:
+                            ids.append(m)
+            self._send_json(200, {"object": "list", "data": [{"id": mid, "object": "model"} for mid in ids]})
+            return
+        if path == "/v1/mesh/stream":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            sub = srv.router.hub.subscribe()
+            try:
+                snap = srv.router.hub.snapshot_payload()
+                snap["control"] = srv.router.control_state()
+                self.wfile.write(b"event: snapshot\ndata: " + json.dumps(snap, ensure_ascii=True).encode("ascii") + b"\n\n")
+                self.wfile.flush()
+                while not srv._shutdown_event.is_set():
+                    try:
+                        ev_type, payload = sub.get(timeout=1.0)
+                        frame = f"event: {ev_type}\ndata: {json.dumps(payload, ensure_ascii=True)}\n\n".encode("ascii")
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                    except queue.Empty:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+            except OSError:
+                return
+            finally:
+                srv.router.hub.unsubscribe(sub)
+            return
+        self._send_json(404, {"error": "not_found"})
+
+    def do_POST(self) -> None:
+        if not self._authorized():
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        srv: SandruneRouterHTTPServer = self.server  # type: ignore[assignment]
+        path = self.path.split("?", 1)[0]
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        if not raw_len.isascii() or not raw_len.isdigit():
+            self._send_json(400, {"error": "invalid_content_length"})
+            return
+        length = int(raw_len)
+        if length <= 0 or length > 512 * 1024:
+            self._send_json(400, {"error": "invalid_body_size"})
+            return
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (OSError, ValueError):
+            self._send_json(400, {"error": "invalid_json"})
+            return
+        if not isinstance(body, dict):
+            self._send_json(400, {"error": "body_must_be_object"})
+            return
+        if path == "/v1/mesh/control":
+            try:
+                self._send_json(200, srv.router.apply_control(body))
+            except ValueError as exc:
+                self._send_json(400, {"error": _sanitize_text(exc, 120)})
+            return
+        if path == "/v1/chat/completions":
+            topo = mesh.discover_mesh_topology()
+            route = self.headers.get("X-Mesh-Route") or "auto"
+            prio = self.headers.get("X-Mesh-Priority") or "P1"
+            client = self.headers.get("X-Mesh-Client") or "api"
+            want_stream = bool(body.get("stream", False))
+            if want_stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                def _emit(delta: dict[str, Any]) -> None:
+                    chunk = {"choices": [{"index": 0, "delta": delta}]}
+                    self.wfile.write(b"data: " + json.dumps(chunk).encode("utf-8") + b"\n\n")
+                    self.wfile.flush()
+
+                try:
+                    srv.router.stream_chat_routed(
+                        nodes=topo["nodes"],
+                        body=body,
+                        route=route,
+                        priority=prio,
+                        client=client,
+                        on_event=_emit,
+                    )
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (OSError, RuntimeError) as exc:
+                    try:
+                        self.wfile.write(b"data: " + json.dumps({"error": _sanitize_text(exc, 120)}).encode("utf-8") + b"\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                return
+            try:
+                res = srv.router.stream_chat_routed(
+                    nodes=topo["nodes"],
+                    body=body,
+                    route=route,
+                    priority=prio,
+                    client=client,
+                )
+            except RuntimeError as exc:
+                self._send_json(503, {"error": _sanitize_text(exc, 160)})
+                return
+            extra = {
+                "X-Sandrune-Node": str(res["node"]),
+                "X-Sandrune-Call-Id": str(res["call_id"]),
+                "X-Sandrune-Link": str(res["link_mode"]),
+            }
+            if res.get("failover"):
+                extra["X-Sandrune-Failover"] = str(res["failover"])
+            self._send_json(200, {
+                "id": res["call_id"],
+                "object": "chat.completion",
+                "model": res["model"],
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": res["content"]},
+                    "finish_reason": "stop",
+                }],
+                "usage": res["usage"],
+            }, extra=extra)
+            return
+        self._send_json(404, {"error": "not_found"})
+
+
+def serve_router(
+    *,
+    host: str = "127.0.0.1",
+    port: int = ROUTER_DEFAULT_PORT,
+    auth_token: str | None = None,
+    tailnet_only: bool = False,
+) -> int:
+    canon_host, transport = mesh.classify_mesh_host(host)
+    if tailnet_only and transport not in ("loopback", "tailnet"):
+        raise ValueError(f"--tailnet router host must be Tailnet or loopback, got {host!r}")
+    tok = auth_token
+    if tailnet_only and not tok:
+        tok = mesh.generate_share_token()
+        print(f"Generated SandRunes router bearer token: {tok}", file=sys.stderr)
+    router = MeshRouter()
+    httpd = SandruneRouterHTTPServer((canon_host, int(port)), router, auth_token=tok, tailnet_only=tailnet_only)
+    bound_h, bound_p = httpd.server_address[:2]
+    print(f"SandRunes Smart Fleet Router listening on {bound_h}:{bound_p} (tailnet_only={tailnet_only})")
+    try:
+        httpd.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        print("\nStopped SandRunes Smart Fleet Router.")
+    finally:
+        router.close()
+        httpd.server_close()
+    return 0
