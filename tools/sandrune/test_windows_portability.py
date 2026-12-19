@@ -117,7 +117,12 @@ class TestWindowsPortability(unittest.TestCase):
                 "LOCALAPPDATA": str(local_app),
                 "PATH": r"C:\Windows\System32",
             }
-            with mock.patch.object(sys, "platform", "win32"), mock.patch.dict(os.environ, env_patch, clear=False):
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")
+            }
+            clean_env.update(env_patch)
+            with mock.patch.object(sys, "platform", "win32"), mock.patch.dict(os.environ, clean_env, clear=True):
                 self.assertEqual(sandrune_cli.find_sandrune_bin("llama-bench"), bin_dir.resolve())
                 self.assertEqual(sandrune_cli.find_sandrune_bin("llama-server"), bin_dir.resolve())
                 self.assertEqual(sandrune_cli._cache_dir(), local_app / "sandrune")
