@@ -10,7 +10,6 @@
 #include "ggml-metal-fusion.h"
 #include "ggml-metal-tuning.h"
 
-#include <cassert>
 #include <algorithm>
 #include <limits>
 #include <cmath>
@@ -77,15 +76,15 @@ struct ggml_metal_op {
     }
 
     ggml_tensor * node(int i) const {
-        assert(i >= 0 && i < (int) idxs.size());
+        GGML_ASSERT(i >= 0 && i < (int) idxs.size());
         return ggml_graph_node(gf, idxs[i]);
     }
 
     // consult the fusion table for the longest pattern starting at i0
     // returns the matching pattern (nullptr if no fusion) and sets *n_out to the number of nodes
     const ggml_metal_fusion * can_fuse(int i0, enum ggml_metal_fusion_mode mode, int * n_out) const {
-        assert(use_fusion());
-        assert(i0 >= 0 && i0 < n_nodes());
+        GGML_ASSERT(use_fusion());
+        GGML_ASSERT(i0 >= 0 && i0 < n_nodes());
 
         return ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), i0, mode, n_out);
     }
@@ -3040,7 +3039,7 @@ static int64_t ggml_metal_op_mul_mat_id_max_tiles(const ggml_tensor * op) {
 }
 
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_MUL_MAT_ID);
+    GGML_ASSERT(op->op == GGML_OP_MUL_MAT_ID);
 
     // row map of kernel_mul_mm_id: total tile count + one
     // (expert, first entry, valid rows) descriptor per tile
@@ -3050,7 +3049,7 @@ size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
 }
 
 size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_MUL_MAT_ID);
+    GGML_ASSERT(op->op == GGML_OP_MUL_MAT_ID);
 
     const int64_t ne02 = op->src[0]->ne[2]; // n_expert
     const int64_t ne20 = op->src[2]->ne[0]; // n_expert_used
@@ -3323,7 +3322,7 @@ int ggml_metal_op_add_id(ggml_metal_op_t ctx, int idx) {
 }
 
 bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     const int64_t ne00 = op->src[0]->ne[0]; // head size
     const int64_t ne01 = op->src[0]->ne[1]; // batch size
@@ -3335,7 +3334,7 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
 static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op);
 
 static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool has_tensor) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     if (!has_tensor || ggml_metal_op_flash_attn_ext_use_vec(op)) {
         return false;
@@ -3383,7 +3382,7 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool
 // the mask (src[3]) remains the single source of truth: finite entries are the valid KV positions,
 // n_kv_max is only an upper bound on their number per mask row, used to size the index lists
 static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     // K/V row lists are handled by the dense kernels, not by the sparse path
     if (op->src[5] != nullptr) {
@@ -3449,7 +3448,7 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
 // the dequantized V is then a view of the dequantized K and does not need its own dequant or scratch
 // - ref: https://github.com/ggml-org/llama.cpp/pull/13435
 static bool ggml_metal_op_flash_attn_ext_v_is_view_of_k(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     const ggml_tensor * K = op->src[1];
     const ggml_tensor * V = op->src[2];
@@ -3459,7 +3458,7 @@ static bool ggml_metal_op_flash_attn_ext_v_is_view_of_k(const ggml_tensor * op) 
 
 // the type of the K/V buffer that the flash attention kernels read
 static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     const ggml_type type = op->src[1]->type;
 
@@ -3501,7 +3500,7 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
 }
 
 static bool ggml_metal_op_flash_attn_ext_dequant_kv(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     return ggml_is_quantized(op->src[1]->type) &&
         ggml_metal_op_flash_attn_ext_kv_type(op) == GGML_TYPE_F16;
@@ -3509,7 +3508,7 @@ static bool ggml_metal_op_flash_attn_ext_dequant_kv(const ggml_tensor * op) {
 
 // size of the F16 dequantized K tensor; the dequantized V tensor follows it in the same scratch buffer
 static size_t ggml_metal_op_flash_attn_ext_kv_f16_k_size(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
 
@@ -3517,7 +3516,7 @@ static size_t ggml_metal_op_flash_attn_ext_kv_f16_k_size(const ggml_tensor * op)
 }
 
 size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
@@ -3581,7 +3580,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
 }
 
 size_t ggml_metal_op_flash_attn_ext_extra_blk(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
   //GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
@@ -3620,7 +3619,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_blk(const ggml_tensor * op) {
 }
 
 size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
@@ -3648,7 +3647,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
 }
 
 size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     // note: always reserve the temp buffer to avoid graph reallocations
 
@@ -3670,7 +3669,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
 // size of the sparse index lists: one list of KV indices per mask row,
 // padded with -1 up to a multiple of OP_FLASH_ATTN_EXT_VEC_NCPSG
 size_t ggml_metal_op_flash_attn_ext_extra_idx(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     GGML_TENSOR_LOCALS( int32_t, ne3, op->src[3], ne);
 
@@ -3687,7 +3686,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_idx(const ggml_tensor * op) {
 
 // size of the contiguous buffers holding the K/V rows referenced by the kv_rows lists
 size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     const ggml_tensor * kv_rows = op->src[5];
 
@@ -3853,7 +3852,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     uint64_t nb23_attn = nb23;
 
     if (dequant_kv) {
-        assert(ggml_metal_op_flash_attn_ext_extra_kv_f16(op) != 0);
+        GGML_ASSERT(ggml_metal_op_flash_attn_ext_extra_kv_f16(op) != 0);
 
         const bool v_is_view_of_k = ggml_metal_op_flash_attn_ext_v_is_view_of_k(op);
 
@@ -3941,7 +3940,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     }
 
     if (rows_gather) {
-        assert(ggml_metal_op_flash_attn_ext_extra_rows(op) != 0);
+        GGML_ASSERT(ggml_metal_op_flash_attn_ext_extra_rows(op) != 0);
 
         const bool v_is_view_of_k = ggml_metal_op_flash_attn_ext_v_is_view_of_k(op);
 
@@ -4013,7 +4012,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         const int nsg   = OP_FLASH_ATTN_EXT_TENSOR_NSG;
 
         if (has_mask) {
-            assert(ggml_metal_op_flash_attn_ext_extra_blk(op) != 0);
+            GGML_ASSERT(ggml_metal_op_flash_attn_ext_extra_blk(op) != 0);
 
             ggml_metal_kargs_flash_attn_ext_blk args0 = {
                 /*.ne01 =*/ ne01,
@@ -4114,7 +4113,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         const bool has_kvpad = ne11_attn % ncpsg != 0;
 
         if (has_kvpad) {
-            assert(ggml_metal_op_flash_attn_ext_extra_pad(op) != 0);
+            GGML_ASSERT(ggml_metal_op_flash_attn_ext_extra_pad(op) != 0);
 
             ggml_metal_kargs_flash_attn_ext_pad args0 = {
                 /*.ne11    =*/(int32_t) ne11_attn,
@@ -4144,8 +4143,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_pad,  4);
             ggml_metal_encoder_set_buffer  (enc, pad_gather_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0, 5);
 
-            assert(ne12 == ne22);
-            assert(ne13 == ne23);
+            GGML_ASSERT(ne12 == ne22);
+            GGML_ASSERT(ne13 == ne23);
 
             ggml_metal_encoder_dispatch_threadgroups(enc, ncpsg, std::max(ne12, ne32), std::max<int64_t>(ne_12_3_attn, ne33), 32, 1, 1);
 
@@ -4153,7 +4152,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         }
 
         if (has_mask) {
-            assert(ggml_metal_op_flash_attn_ext_extra_blk(op) != 0);
+            GGML_ASSERT(ggml_metal_op_flash_attn_ext_extra_blk(op) != 0);
 
             ggml_metal_kargs_flash_attn_ext_blk args0 = {
                 /*.ne01 =*/ ne01,
@@ -4290,7 +4289,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         const bool has_kvpad = !use_sparse && ne11_attn % ncpsg != 0;
 
         if (use_sparse) {
-            assert(ggml_metal_op_flash_attn_ext_extra_idx(op) != 0);
+            GGML_ASSERT(ggml_metal_op_flash_attn_ext_extra_idx(op) != 0);
 
             GGML_ASSERT(ne30 == ne11);
 
@@ -4322,7 +4321,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         }
 
         if (has_kvpad) {
-            assert(ggml_metal_op_flash_attn_ext_extra_pad(op) != 0);
+            GGML_ASSERT(ggml_metal_op_flash_attn_ext_extra_pad(op) != 0);
 
             ggml_metal_kargs_flash_attn_ext_pad args0 = {
                 /*.ne11    =*/(int32_t) ne11_attn,
@@ -4352,8 +4351,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_pad,  4);
             ggml_metal_encoder_set_buffer  (enc, pad_gather_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0, 5);
 
-            assert(ne12 == ne22);
-            assert(ne13 == ne23);
+            GGML_ASSERT(ne12 == ne22);
+            GGML_ASSERT(ne13 == ne23);
 
             ggml_metal_encoder_dispatch_threadgroups(enc, ncpsg, std::max(ne12, ne32), std::max<int64_t>(ne_12_3_attn, ne33), 32, 1, 1);
 
@@ -4503,7 +4502,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne01 + nqptg - 1)/nqptg, (args.ne02 + nhptg - 1)/nhptg, args.ne03*nwg, 32, nsg, 1);
         } else {
             // sanity checks
-            assert(ggml_metal_op_flash_attn_ext_extra_tmp(op) != 0);
+            GGML_ASSERT(ggml_metal_op_flash_attn_ext_extra_tmp(op) != 0);
 
             GGML_ASSERT(ne01*ne02*ne03 == ne1*ne2*ne3);
             GGML_ASSERT((uint64_t)ne1*ne2*ne3 <= (1u << 31));
@@ -5172,7 +5171,7 @@ static int ggml_metal_op_conv_2d_nsplit(const ggml_tensor * op, int32_t * nk) {
 }
 
 size_t ggml_metal_op_conv_2d_extra_tmp(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_CONV_2D);
+    GGML_ASSERT(op->op == GGML_OP_CONV_2D);
 
     const int nsplit = ggml_metal_op_conv_2d_nsplit(op, nullptr);
 
@@ -5948,7 +5947,7 @@ int ggml_metal_op_timestep_embedding(ggml_metal_op_t ctx, int idx) {
 }
 
 size_t ggml_metal_op_argmax_extra(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_ARGMAX);
+    GGML_ASSERT(op->op == GGML_OP_ARGMAX);
 
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne01 = op->src[0]->ne[1];

@@ -2,7 +2,7 @@ diff --git i/src/asahi/compiler/agx_compile.c w/src/asahi/compiler/agx_compile.c
 index 07f2c05..a0e9cfd 100644
 --- i/src/asahi/compiler/agx_compile.c
 +++ w/src/asahi/compiler/agx_compile.c
-@@ -1666,6 +1666,26 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
+@@ -1666,6 +1666,29 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
                              agx_src_index(&instr->src[1]));
     }
  
@@ -16,7 +16,10 @@ index 07f2c05..a0e9cfd 100644
 +         b_src = agx_mov(b, b_src);
 +      if (c.type != AGX_INDEX_NORMAL)
 +         c = agx_mov(b, c);
-+      assert(a.size == b_src.size && a.size <= dst.size && c.size == dst.size);
++      if (!(a.size == b_src.size && a.size <= dst.size && c.size == dst.size)) {
++         fprintf(stderr, "agx 0x6f invariant violation: operand size mismatch\n");
++         abort();
++      }
 +      agx_instr *I;
 +      if (instr->def.bit_size == 16)
 +         I = agx_simd_matrix_fmadd16_to(b, dst, a, b_src, c);
@@ -99,7 +102,7 @@ diff --git i/src/asahi/compiler/agx_pack.c w/src/asahi/compiler/agx_pack.c
 index 6236c3c..88d281a 100644
 --- i/src/asahi/compiler/agx_pack.c
 +++ w/src/asahi/compiler/agx_pack.c
-@@ -558,6 +558,47 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
+@@ -558,6 +558,58 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
                 agx_instr *I, enum u_tristate needs_g13x_coherency)
  {
     switch (I->op) {
@@ -109,37 +112,48 @@ index 6236c3c..88d281a 100644
 +       * bits[6:0]=0x6f, bit[15]=0, bit[26]=is_f32, bit[27]=1, bit[63]=1.
 +       * Paired registers: D@7..14 + ex@60, A@16 + ex@58 + mod@52,
 +       *                   B@28 + ex@56,    C@40 + ex@54.
++       * Checks below stay active under -DNDEBUG (Release Mesa builds).
 +       */
++#define AGX_0X6F_REQUIRE(cond, msg)                                           \
++   do {                                                                       \
++      if (!(cond)) {                                                          \
++         fprintf(stderr, "agx_pack 0x6f invariant violation: %s\n", (msg));   \
++         abort();                                                             \
++      }                                                                       \
++   } while (0)
 +      const bool is_f32 = (I->op == AGX_OPCODE_SIMD_MATRIX_FMADD32);
-+      pack_assert(I, !I->saturate);
-+      pack_assert(I, I->dest[0].channels_m1 == 1);
++      AGX_0X6F_REQUIRE(!I->saturate, "saturate modifier unsupported");
++      AGX_0X6F_REQUIRE(I->dest[0].channels_m1 == 1, "dst must be paired vec2");
 +      const unsigned dv = I->dest[0].value;
 +      const unsigned dn = agx_index_size_16(I->dest[0]);
-+      pack_assert(I, (dv & 1) == 0);
++      AGX_0X6F_REQUIRE((dv & 1) == 0, "dst register pair must be even-aligned");
 +
 +      uint64_t raw = 0x6Full | (1ull << 27) | (1ull << 63) | (is_f32 ? (1ull << 26) : 0ull);
 +
 +      unsigned D = agx_pack_alu_dst(I, I->dest[0]);
++      AGX_0X6F_REQUIRE(D <= 0x1FFu, "dst register encoding overflows 9 bits");
 +      raw |= (uint64_t)(D & BITFIELD_MASK(8)) << 7;
 +      raw |= (uint64_t)(D >> 8) << 60;
 +
 +      for (unsigned s = 0; s < 3; ++s) {
-+         pack_assert(I, I->src[s].type == AGX_INDEX_REGISTER);
-+         pack_assert(I, !I->src[s].abs && !I->src[s].neg);
-+         pack_assert(I, I->src[s].channels_m1 == 1);
++         AGX_0X6F_REQUIRE(I->src[s].type == AGX_INDEX_REGISTER, "src must be GPR");
++         AGX_0X6F_REQUIRE(!I->src[s].abs && !I->src[s].neg, "abs/neg modifiers unsupported");
++         AGX_0X6F_REQUIRE(I->src[s].channels_m1 == 1, "src must be paired vec2");
 +         const unsigned sv = I->src[s].value;
 +         const unsigned sn = agx_index_size_16(I->src[s]);
-+         pack_assert(I, (sv & 1) == 0);
++         AGX_0X6F_REQUIRE((sv & 1) == 0, "src register pair must be even-aligned");
 +         if (s < 2) {
-+            pack_assert(I, !(dv < sv + sn && sv < dv + dn));
++            AGX_0X6F_REQUIRE(!(dv < sv + sn && sv < dv + dn), "dst overlaps A or B");
 +         }
 +         unsigned src = agx_pack_alu_src(I, I->src[s]);
++         AGX_0X6F_REQUIRE(src <= 0x7FFu, "src register encoding overflows 11 bits");
 +         unsigned src_short = src & BITFIELD_MASK(10);
 +         unsigned src_ext   = src >> 10;
 +         /* bits [53:52] stay 0 (abs/neg modifiers disallowed above) */
 +         raw |= (uint64_t)src_short << (16u + 12u * s);
 +         raw |= (uint64_t)src_ext   << (58u - 2u * s);
 +      }
++#undef AGX_0X6F_REQUIRE
 +      memcpy(util_dynarray_grow_bytes(emission, 1, 8), &raw, 8);
 +      break;
 +   }
@@ -187,7 +201,7 @@ new file mode 100644
 index 0000000..7f1bf45
 --- /dev/null
 +++ w/src/asahi/vulkan/hk_nir_lower_cooperative_matrix.c
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,412 @@
 +/*
 + * Copyright © 2026 KyaniteLabs (Sandrune Project)
 + * Based on Mesa panvk/radv cooperative matrix lowering (MIT)
@@ -197,6 +211,17 @@ index 0000000..7f1bf45
 +#include "hk_shader.h"
 +#include "nir_builder.h"
 +#include "util/hash_table.h"
++#include <stdio.h>
++#include <stdlib.h>
++
++/* Release-safe invariant check (never stripped by -DNDEBUG). */
++#define HK_CMAT_REQUIRE(cond, msg)                                            \
++   do {                                                                       \
++      if (!(cond)) {                                                          \
++         fprintf(stderr, "hk_cmat invariant violation: %s\n", (msg));         \
++         abort();                                                             \
++      }                                                                       \
++   } while (0)
 +
 +/*
 + * Apple AGX simdgroup_multiply_accumulate (opcode 0x6f) operates on an 8x8x8
@@ -314,15 +339,23 @@ index 0000000..7f1bf45
 +      nir_intrinsic_matrix_layout(intr) == GLSL_MATRIX_LAYOUT_ROW_MAJOR;
 +   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
 +   const unsigned length = hk_cmat_length(desc, ctx);
-+   assert(length == 2 && desc.rows == HK_CMAT_HW_DIM && desc.cols == HK_CMAT_HW_DIM);
++   HK_CMAT_REQUIRE(length == 2 && desc.rows == HK_CMAT_HW_DIM && desc.cols == HK_CMAT_HW_DIM,
++                   "expected lowered 8x8 AGX cooperative matrix fragment (length == 2)");
 +
 +   nir_deref_instr *orig_deref = nir_src_as_deref(intr->src[is_load]);
 +   unsigned ptr_stride_B = nir_deref_instr_array_stride(orig_deref);
 +   if (ptr_stride_B == 0) {
++      ptr_stride_B = glsl_get_explicit_stride(orig_deref->type);
++   }
++   if (ptr_stride_B == 0 && (glsl_type_is_scalar(orig_deref->type) ||
++                             glsl_type_is_vector(orig_deref->type))) {
 +      ptr_stride_B = glsl_get_vector_elements(orig_deref->type) *
 +                     (glsl_get_bit_size(orig_deref->type) / 8);
 +   }
-+   assert(ptr_stride_B > 0);
++   if (ptr_stride_B == 0) {
++      ptr_stride_B = glsl_get_cl_size(orig_deref->type);
++   }
++   HK_CMAT_REQUIRE(ptr_stride_B > 0, "cooperative matrix load/store ptr_stride_B must be > 0");
 +
 +   const struct glsl_type *elem_type = glsl_scalar_type(desc.element_type);
 +   const unsigned elem_size_B = glsl_base_type_bit_size(desc.element_type) / 8;
@@ -439,19 +472,21 @@ index 0000000..7f1bf45
 +      return hk_lower_cmat_load_store(b, intr, ctx);
 +
 +   case nir_intrinsic_cmat_muladd: {
-+      assert(!nir_intrinsic_saturate(intr));
++      HK_CMAT_REQUIRE(!nir_intrinsic_saturate(intr), "saturating cmat_muladd unsupported");
 +      const struct glsl_cmat_description d_desc = hk_cmat_src_desc(intr->src[0]);
 +      const struct glsl_cmat_description a_desc = hk_cmat_src_desc(intr->src[1]);
 +      const struct glsl_cmat_description b_desc = hk_cmat_src_desc(intr->src[2]);
 +      const struct glsl_cmat_description c_desc = hk_cmat_src_desc(intr->src[3]);
-+      assert(glsl_base_type_is_float(d_desc.element_type) &&
-+             glsl_base_type_is_float(a_desc.element_type) &&
-+             glsl_base_type_is_float(b_desc.element_type) &&
-+             glsl_base_type_is_float(c_desc.element_type));
++      HK_CMAT_REQUIRE(glsl_base_type_is_float(d_desc.element_type) &&
++                      glsl_base_type_is_float(a_desc.element_type) &&
++                      glsl_base_type_is_float(b_desc.element_type) &&
++                      glsl_base_type_is_float(c_desc.element_type),
++                      "AGX 0x6f requires floating-point matrix operands");
 +      nir_def *a = hk_load_cmat(b, intr->src[1], ctx);
 +      nir_def *b_mat = hk_load_cmat(b, intr->src[2], ctx);
 +      nir_def *acc = hk_load_cmat(b, intr->src[3], ctx);
-+      assert(a->bit_size == b_mat->bit_size && a->bit_size <= acc->bit_size);
++      HK_CMAT_REQUIRE(a->bit_size == b_mat->bit_size && a->bit_size <= acc->bit_size,
++                      "AGX 0x6f operand bit-size mismatch");
 +      nir_def *res = nir_cmat_muladd_agx(b, acc->bit_size, a, b_mat, acc);
 +      hk_store_cmat(b, intr->src[0], res);
 +      nir_instr_remove(instr);
@@ -531,9 +566,12 @@ index 0000000..7f1bf45
 +               nir_var_function_temp | nir_var_shader_temp, NULL);
 +   }
 +
++   /* AGX hardware subgroups are 32 lanes wide (matching 8x8x8 2-elem/lane layout). */
++   const unsigned sg_size = nir->info.cs.subgroup_size ? nir->info.cs.subgroup_size : 32;
++   HK_CMAT_REQUIRE(sg_size == 32, "AGX 0x6f cooperative matrix requires subgroup_size == 32");
 +   struct hk_cmat_ctx ctx = {
 +      .type_mapping = _mesa_pointer_hash_table_create(NULL),
-+      .subgroup_size = 32,
++      .subgroup_size = sg_size,
 +   };
 +
 +   /* Pass 1: Lower all cmat_* intrinsics while deref->type still carries glsl_cmat_description */

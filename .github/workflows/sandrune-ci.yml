@@ -14,22 +14,36 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
       - name: Install verification dependencies
-        run: python -m pip install --upgrade pip z3-solver hypothesis sympy pyflakes
+        run: python -m pip install --upgrade pip z3-solver hypothesis sympy numpy pyflakes
 
       - name: Lint CLI, TUI, PKGBUILD & Structural Preflight Gates
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           python -m py_compile tools/sandrune/sandrune tools/sandrune/sandrune-tui tools/sandrune/verify_formal.py
           bash -n tools/sandrune/omarchy/PKGBUILD
-          python tools/sandrune/preflight_check.py --skip-formal --base HEAD
+          BASE_REF="${PR_BASE_SHA:-$PUSH_BEFORE_SHA}"
+          if [ -z "$BASE_REF" ] || [ "$BASE_REF" = "0000000000000000000000000000000000000000" ]; then
+            if git rev-parse --verify --quiet HEAD~1 >/dev/null; then
+              BASE_REF="HEAD~1"
+            else
+              BASE_REF="HEAD"
+            fi
+          fi
+          echo "Using preflight --base $BASE_REF"
+          python tools/sandrune/preflight_check.py --skip-formal --require-tools --base "$BASE_REF"
           python tools/sandrune/sandrune-tui --once
 
-      - name: Verify TUI, Web GUI, Code Mode, Recommender, Roofline & Mobile Gates
+      - name: Verify TUI, Web GUI, Code Mode, Recommender, Roofline, Evolve, KLoop & Mobile Gates
         run: |
           python3 -m unittest -v \
             tools/sandrune/test_sandrune_ui_and_tui.py \
@@ -45,6 +59,24 @@ jobs:
             tools/sandrune/test_bench_metal_roof.py \
             tools/sandrune/test_bench_memory_roof.py \
             tools/sandrune/test_android_portability.py \
+            tools/sandrune/test_ios_portability.py \
+            tools/sandrune/test_windows_portability.py \
+            tools/sandrune/test_kloop_v3_cli.py \
+            tools/sandrune/test_kloop_v3_server.py \
+            tools/sandrune/test_gdn_chunk_oracle.py \
+            tools/sandrune/test_moe_flashqla.py \
+            tools/sandrune/test_mtp_tvd_audit.py \
+            tools/sandrune/test_mtp_varlen_scheduler.py \
+            tools/sandrune/test_mtp_vocab_map.py \
+            tools/sandrune/test_sandrune_evolve.py \
+            tools/sandrune/evolve/test_auto_tune.py \
+            tools/sandrune/evolve/test_blind_devices.py \
+            tools/sandrune/evolve/test_bootstrap_evolve.py \
+            tools/sandrune/evolve/test_cuda_evolve.py \
+            tools/sandrune/m3_geom_kv/test_m35_sph_discquant.py \
+            tools/sandrune/verify_spirv/test_cert_checker.py \
+            tools/sandrune/verify_spirv/test_event_verifier.py \
+            tools/sandrune/verify_spirv/test_stack1_dag_cross_stage.py \
             mobile/tests/test_mobile_v41_ui.py
           if [ -f tools/sandrune/test_tui_design.py ]; then
             python3 -m unittest -v tools/sandrune/test_tui_design.py
@@ -85,8 +117,29 @@ jobs:
               raise SystemExit(f"TasteCheck {audit['verdict']}, review {issues}")
           PY
 
-      - name: Run 14/14 formal verification & Hypothesis CLI fuzz suite
-        run: python tools/sandrune/verify_formal.py
+      - name: Run 14/14 formal verification, shader proof scripts & Hypothesis CLI fuzz suite
+        run: |
+          python tools/sandrune/verify_formal.py
+          for script in \
+            tools/sandrune/verify_fwht_kq.py \
+            tools/sandrune/verify_q4_0_sb8.py \
+            tools/sandrune/verify_q5_0_fp16.py \
+            tools/sandrune/verify_iq3_dp4a.py \
+            tools/sandrune/verify_mxfp4_sb16.py \
+            tools/sandrune/verify_batch3.py \
+            tools/sandrune/verify_gdn_chunk16.py \
+            tools/sandrune/verify_agx_pipeline.py \
+            tools/sandrune/verify_vk_fusion.py \
+            tools/sandrune/verify_qwen4_1m_wins.py; do
+            if [ "$script" = "tools/sandrune/verify_agx_pipeline.py" ]; then
+              if ! command -v glslc >/dev/null || ! command -v spirv-val >/dev/null || ! command -v spirv-opt >/dev/null; then
+                echo "=== SKIP $script (glslc/spirv-val/spirv-opt unavailable on runner) ==="
+                continue
+              fi
+            fi
+            echo "=== Running $script ==="
+            python "$script"
+          done
 
       - name: Verify documentation links & recipe syntax
         run: |

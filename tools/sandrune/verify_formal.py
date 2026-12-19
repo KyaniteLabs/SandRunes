@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import re
 from collections import deque
 from pathlib import Path
 
@@ -419,24 +420,54 @@ def z3_prove_cgroup_oom_bounds():
 # =============================================================================
 
 
+def _verify_pipeline_cache_cpp_ordering() -> None:
+    """Bind Model 2.1 directly to live ggml-vulkan.cpp generation-counter statements."""
+    vk_cpp = (Path(__file__).resolve().parents[2] / "ggml/src/ggml-vulkan/ggml-vulkan.cpp").read_text(encoding="utf-8")
+    m_fn = re.search(r"static void ggml_vk_save_pipeline_cache\(vk_device_struct \* dev\)\s*\{(.*?)\n\}\s*\n", vk_cpp, re.S)
+    assert m_fn, "ggml_vk_save_pipeline_cache() not found in ggml-vulkan.cpp"
+    body = m_fn.group(1)
+
+    idx_lock = body.find("std::lock_guard<std::mutex> lock(dev->pipeline_cache_mutex);")
+    idx_load = body.find("const uint64_t gen = dev->pipeline_cache_gen.load(std::memory_order_acquire);")
+    idx_skip = body.find("if (gen == dev->pipeline_cache_saved_gen)")
+    idx_rename = body.find("std::filesystem::rename(")
+    idx_store = body.find("dev->pipeline_cache_saved_gen = gen;")
+    assert -1 not in (idx_lock, idx_load, idx_skip, idx_rename, idx_store), (
+        "ggml_vk_save_pipeline_cache missing expected pipeline_cache_gen ordering statements"
+    )
+    assert idx_lock < idx_load < idx_skip < idx_rename < idx_store, (
+        "ggml_vk_save_pipeline_cache ordering violated (lock < load < skip < rename < saved_gen=gen)"
+    )
+    assert "pipeline_cache_gen.fetch_add(1, std::memory_order_release)" in vk_cpp, (
+        "ggml-vulkan.cpp missing release-ordered pipeline_cache_gen.fetch_add(1)"
+    )
+
+
 def model_check_pipeline_cache_protocol():
     """
-    Abstract explicit-state BFS model matching ggml_vk_save_pipeline_cache():
-      - Writer 1 & Writer 2 contend on pipeline_cache_mutex (`lock_owner` in 0,1,2)
-      - Holding the mutex: check dirty -> open .tmp.<pid>.<seq> -> write -> rename()
-        -> clear dirty=False -> release mutex (error paths unlink .tmp & keep dirty=True)
-      - Concurrent Reader process observes `file_state` at EVERY reachable state
-        without holding the mutex.
-    Explicit scope limits: does NOT model SIGKILL mid-write or OS fsync/power-loss.
+    Explicit-state BFS model of ggml_vk_save_pipeline_cache() using real monotonic
+    generation counters (pipeline_cache_gen, pipeline_cache_saved_gen):
+      - Writer 1 & Writer 2 contend on pipeline_cache_mutex (lock_owner in 0,1,2)
+      - Holding the mutex:
+          load seen_gen = pipeline_cache_gen (acquire)
+          if seen_gen == saved_gen -> release lock, skip
+          open .tmp.<pid>.<seq> -> write -> rename() -> saved_gen = seen_gen -> release
+          (error paths unlink .tmp and leave saved_gen unchanged)
+      - Concurrent pipeline build increments gen (bounded to MAX_GEN = 2) at any state,
+        including AFTER Writer loads seen_gen and BEFORE Writer stores saved_gen = seen_gen.
+      - Concurrent Reader observes file_state at EVERY reachable state without holding mutex.
+    Explicit scope limits: does NOT model SIGKILL mid-write or cross-process writers.
     State tuple:
-      (lock_owner, dirty, w1_pc, w2_pc, tmp1_state, tmp2_state, file_state)
+      (lock_owner, gen, saved_gen, w1_pc, w1_seen, w2_pc, w2_seen, tmp1, tmp2, file_gen, file_state)
     """
+    _verify_pipeline_cache_cpp_ordering()
+    max_gen = 2
     # Program counters:
-    # 0=start, 1=locked_checked_dirty, 2=opened_tmp, 3=wrote_tmp, 4=renamed, 5=done_or_aborted
+    # 0=start, 1=locked_loaded_gen, 2=opened_tmp, 3=wrote_tmp, 4=renamed, 5=done_or_aborted
     start_states = [
-        (0, True, 0, 0, "absent", "absent", "absent"),
-        (0, True, 0, 0, "absent", "absent", "valid_old"),
-        (0, True, 0, 0, "absent", "absent", "corrupt_initial"),
+        (0, 1, 0, 0, 0, 0, 0, "absent", "absent", 0, "absent"),
+        (0, 1, 0, 0, 0, 0, 0, "absent", "absent", 0, "valid_old"),
+        (0, 1, 0, 0, 0, 0, 0, "absent", "absent", 0, "corrupt_initial"),
     ]
     visited = set()
     q = deque(start_states)
@@ -448,67 +479,81 @@ def model_check_pipeline_cache_protocol():
         if st_cur in visited:
             continue
         visited.add(st_cur)
-        lock, dirty, w1, w2, t1, t2, fstate = st_cur
+        lock, gen, saved_gen, w1, w1_seen, w2, w2_seen, t1, t2, fgen, fstate = st_cur
 
         # CONCURRENT READER OBSERVATION at every reachable state:
-        # Main cache file is NEVER partial/half-written!
         reader_observations += 1
         assert fstate in ("absent", "valid_old", "valid_new", "corrupt_initial"), f"Reader saw torn file: {st_cur}"
         # MUTUAL EXCLUSION INVARIANT: At most ONE writer can hold the mutex!
         assert not (w1 in (1, 2, 3, 4) and w2 in (1, 2, 3, 4)), f"Double-save race: {st_cur}"
+        # MONOTONICITY INVARIANT: saved_gen never exceeds gen or file_gen when valid_new
+        assert saved_gen <= gen, f"saved_gen exceeded gen: {st_cur}"
+        if fstate == "valid_new":
+            assert fgen >= saved_gen, f"saved_gen ahead of persisted file_gen: {st_cur}"
+
+        # Concurrent pipeline build increments gen (release) without holding save mutex
+        if gen < max_gen:
+            transitions += 1
+            ns = (lock, gen + 1, saved_gen, w1, w1_seen, w2, w2_seen, t1, t2, fgen, fstate)
+            if ns not in visited:
+                q.append(ns)
 
         def step_writer(idx):
             nonlocal transitions
             pc = w1 if idx == 1 else w2
+            seen = w1_seen if idx == 1 else w2_seen
             t = t1 if idx == 1 else t2
             nexts = []
             if pc == 0:
                 if lock == 0:
-                    if dirty:
-                        nexts.append((idx, dirty, 1, t, fstate))
+                    if gen != saved_gen:
+                        nexts.append((idx, gen, saved_gen, 1, gen, t, fgen, fstate))
                     else:
-                        nexts.append((0, dirty, 5, t, fstate))
+                        nexts.append((0, gen, saved_gen, 5, seen, t, fgen, fstate))
             elif pc == 1:
-                # Open tmp fails -> release lock, dirty stays True, tmp absent
-                nexts.append((0, dirty, 5, "absent", fstate))
+                # Open tmp fails -> release lock, saved_gen unchanged, tmp absent
+                nexts.append((0, gen, saved_gen, 5, seen, "absent", fgen, fstate))
                 # Open tmp succeeds -> tmp is partial
-                nexts.append((idx, dirty, 2, "partial", fstate))
+                nexts.append((idx, gen, saved_gen, 2, seen, "partial", fgen, fstate))
             elif pc == 2:
-                # Write fails -> remove(tmp), release lock, dirty stays True
-                nexts.append((0, dirty, 5, "absent", fstate))
-                # Write succeeds -> tmp complete
-                nexts.append((idx, dirty, 3, "complete", fstate))
+                # Write fails -> remove(tmp), release lock, saved_gen unchanged
+                nexts.append((0, gen, saved_gen, 5, seen, "absent", fgen, fstate))
+                # Write succeeds -> tmp complete (capturing snapshot at seen)
+                nexts.append((idx, gen, saved_gen, 3, seen, "complete", fgen, fstate))
             elif pc == 3:
-                # Rename fails -> remove(tmp), release lock, file untouched, dirty stays True
-                nexts.append((0, dirty, 5, "absent", fstate))
-                # Rename succeeds atomically -> tmp gone, file is valid_new
-                nexts.append((idx, dirty, 4, "absent", "valid_new"))
+                # Rename fails -> remove(tmp), release lock, file untouched, saved_gen unchanged
+                nexts.append((0, gen, saved_gen, 5, seen, "absent", fgen, fstate))
+                # Rename succeeds atomically -> tmp gone, file carries snapshot seen
+                nexts.append((idx, gen, saved_gen, 4, seen, "absent", seen, "valid_new"))
             elif pc == 4:
-                # Post-rename dirty.store(false) + unlock (matches ggml-vulkan.cpp:15989)
-                nexts.append((0, False, 5, "absent", fstate))
+                # Post-rename saved_gen = seen (never overwrites concurrent gen increment) + unlock
+                nexts.append((0, gen, seen, 5, seen, "absent", fgen, fstate))
 
-            for nl, nd, npc, nt, nf in nexts:
+            for nl, ng, nsg, npc, nseen, nt, nfgen, nf in nexts:
                 transitions += 1
-                ns = (nl, nd, npc, w2, nt, t2, nf) if idx == 1 else (nl, nd, w1, npc, t1, nt, nf)
+                if idx == 1:
+                    ns = (nl, ng, nsg, npc, nseen, w2, w2_seen, nt, t2, nfgen, nf)
+                else:
+                    ns = (nl, ng, nsg, w1, w1_seen, npc, nseen, t1, nt, nfgen, nf)
                 if ns not in visited:
                     q.append(ns)
 
         step_writer(1)
         step_writer(2)
 
-    # Verify terminal states: mutex released, zero orphan .tmp files, and if file became valid_new then dirty is False
+    # Verify terminal states: mutex released, zero orphan .tmp, no lost-update when saved_gen == gen
     for st_cur in visited:
-        lock, dirty, w1, w2, t1, t2, fstate = st_cur
+        lock, gen, saved_gen, w1, w1_seen, w2, w2_seen, t1, t2, fgen, fstate = st_cur
         if w1 == 5 and w2 == 5:
             assert lock == 0, f"Mutex leaked in terminal state: {st_cur}"
             assert t1 == "absent" and t2 == "absent", f"Orphan tmp file leaked in terminal state: {st_cur}"
-            if fstate == "valid_new":
-                assert not dirty, f"Dirty flag still true after successful save: {st_cur}"
+            if saved_gen == gen:
+                assert fstate == "valid_new" and fgen == gen, f"Lost update detected: {st_cur}"
 
     print(
-        f"[PASS] Model Check 2.1: Abstract VkPipelineCache mutex + post-rename model verified across "
+        f"[PASS] Model Check 2.1: Live-bound VkPipelineCache gen/saved_gen BFS verified across "
         f"{len(visited)} reachable states, {transitions} interleavings & {reader_observations} concurrent reader checks "
-        f"(0 torn reads, 0 double-writes, 0 orphan .tmp in clean error exits; excludes SIGKILL/fsync)"
+        f"(0 torn reads, 0 lost updates, 0 double-writes, 0 orphan .tmp; excludes SIGKILL/cross-process)"
     )
 
 
@@ -773,11 +818,29 @@ def z3_prove_v05_zero_i2f_identities():
     print("[PASS] Z3 Model 1.6: zero-i2f FP16 bit-cast & power-of-2 overflow-safe scaling identities (Q8_0, Q4_K, Q3_K, Q2_K, Q6_K) exact across 100% of inputs")
 
 
+def _parse_agx_warptiles_from_cpp() -> dict[str, tuple[int, int, int, str, int]]:
+    """Parse Honeykrisp AGX warptile tuples directly from ggml-vulkan.cpp."""
+    vk_cpp = (Path(__file__).resolve().parents[2] / "ggml/src/ggml-vulkan/ggml-vulkan.cpp").read_text(encoding="utf-8")
+    m_blk = re.search(r"if\s*\(\s*agx_l_enabled\s*\)\s*\{(.*?)\n\s*\}", vk_cpp, re.S)
+    assert m_blk, "if (agx_l_enabled) block not found in ggml-vulkan.cpp"
+    block = m_blk.group(1)
+    parsed: dict[str, tuple[int, int, int, str, int]] = {}
+    for name in ("l_warptile", "m_warptile", "m_warptile_id", "l_warptile_id"):
+        m = re.search(
+            rf"\b{name}\s*=\s*\{{\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+|agx_id_bk)\s*,\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*[^,]+\s*,\s*[^,]+\s*,\s*[^,]+\s*,\s*(\d+)\s*\}}\s*;",
+            block,
+        )
+        assert m, f"Could not parse {name} inside if (agx_l_enabled) block"
+        threads, bm, bn, bk_tok, sg = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+        parsed[name] = (int(threads), int(bm), int(bn), bk_tok, int(sg))
+    return parsed
+
+
 def z3_prove_coopmat_stage_alias_and_shmem():
     """
     Model 1.7: Prove COOPMAT_STAGE_ALIAS_BUF_A OOB-impossibility for all valid warptiles
     (using buf_a[max(BM * SHMEM_STRIDE, NUM_WARPS * (TM * TN / 2))]) and verify exact
-    <= 32,768 B AGX TG-SRAM budgets for 128x128 BK=64, 64x64 BK=64, and 128x64 BK=64.
+    <= 32,768 B AGX TG-SRAM budgets parsed LIVE from ggml-vulkan.cpp.
     """
     s = Solver()
     BM, BK, PAD, NW, TM, TN = Int("BM"), Int("BK"), Int("PAD"), Int("NW"), Int("TM"), Int("TN")
@@ -795,23 +858,36 @@ def z3_prove_coopmat_stage_alias_and_shmem():
     s.add(Or(idx < 0, idx >= buf_a_elems))
     assert s.check() == unsat, f"COOPMAT_STAGE_ALIAS_BUF_A OOB counterexample: {s.model()}"
 
-    # Verify concrete AGX & Intel Xe shared-memory budgets
-    agx_configs = [
-        ("AGX 128x128 BK=64 f16acc", 128, 128, 64, 16, 8, 8, 0, 0, 32768),
-        ("AGX 64x64 BK=64 f16acc",    64,  64, 64,  4, 8, 8, 0, 0, 16384),
-        ("AGX 128x32 BK=64 MoE",     128,  32, 64,  8, 8, 8, 0, 128, 20608),
-        ("AGX 128x64 BK=64 MoE",     128,  64, 64,  8, 8, 8, 0, 256, 24832),
-        ("AGX 128x128 BK=32 IQ2_S",  128, 128, 32, 16, 8, 8, 0, 8192 + 4096, 28672),
-    ]
-    for label, bm, bn, bk, nw, tm, tn, pad, extra, expected in agx_configs:
+    # Parse live Honeykrisp warptiles from ggml-vulkan.cpp and verify TG-SRAM budgets
+    wt = _parse_agx_warptiles_from_cpp()
+    agx_configs = []
+    for name, extra_fn, bk_vals in (
+        ("l_warptile", lambda bn: 0, None),
+        ("m_warptile", lambda bn: 0, None),
+        ("m_warptile_id", lambda bn: bn * 2 * 2, (32, 64)),
+        ("l_warptile_id", lambda bn: bn * 2 * 2, (32, 64)),
+    ):
+        threads, bm, bn, bk_tok, sg = wt[name]
+        nw = threads // sg
+        assert threads % sg == 0, f"{name}: threads={threads} not divisible by sg={sg}"
+        bks = bk_vals if bk_tok == "agx_id_bk" else (int(bk_tok),)
+        for bk in bks:
+            cap = 16384 if (name.endswith("_id") and bk == 32) else 32768
+            agx_configs.append((f"AGX {name} {bm}x{bn} BK={bk}", bm, bn, bk, nw, 8, 8, 0, extra_fn(bn), cap))
+
+    # Also verify LUT quant BK=32 clamp headroom on l_warptile
+    lt, lbm, lbn, _, lsg = wt["l_warptile"]
+    agx_configs.append((f"AGX {lbm}x{lbn} BK=32 IQ2_S", lbm, lbn, 32, lt // lsg, 8, 8, 0, 8192 + 4096, 32768))
+
+    for label, bm, bn, bk, nw, tm, tn, pad, extra, cap in agx_configs:
         buf_a_b = max(bm * (bk // 2 + pad), nw * (tm * tn // 2)) * 4
         buf_b_b = bk * (bn + 2 * pad) * 2
         total = buf_a_b + buf_b_b + extra
-        assert total == expected and total <= 32768, f"{label}: {total} != {expected}"
+        assert total <= cap, f"{label}: {total} > cap {cap}"
     # Intel Xe safety check (128x128 BK=16, 32 warps, TM=8, TN=16)
     xe_elems = max(128 * 8, 32 * 64)
     assert xe_elems == 2048
-    print("[PASS] Z3 Model 1.7: COOPMAT_STAGE_ALIAS_BUF_A OOB-impossible across all warptiles (AGX 128x128 BK=64 = 32,768 B exact; Intel Xe safe)")
+    print(f"[PASS] Z3 Model 1.7: COOPMAT_STAGE_ALIAS_BUF_A OOB-impossible across all warptiles ({len(agx_configs)} live-parsed AGX configs <= cap; Intel Xe safe)")
 
 
 def z3_prove_coopmat_b_row_major_bounds():

@@ -3,6 +3,7 @@
 32-bit overflow-free shader indexing, and shader equivalence vs AoS Q4_0)."""
 
 import math
+from pathlib import Path
 import struct
 import numpy as np
 import sympy as sp
@@ -396,7 +397,22 @@ def proof_4_k8_and_q8_1_p128():
     print("  [PASS] Z3 proved Q4_0_SB8_K8 contiguous coalescing and Q8_1_x4_packed128 alignment.")
 
 
+def proof_0_shader_source_grounding():
+    print("[0/4] Grounding Q4_0_SB8 layout constants against real GLSL shader source...")
+    repo = Path(__file__).resolve().parents[2]
+    dq_src = (repo / "ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl").read_text(encoding="utf-8")
+    for token in ("struct block_q4_0_sb8_bytes", "uint8_t   qs[128];", "float16_t d[8];", "bi * 16u + iqs"):
+        assert token in dq_src, f"dequant_funcs.glsl missing grounded Q4_0_SB8 token: {token}"
+    mmv_src = (repo / "ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp").read_text(encoding="utf-8")
+    for token in ("defined(DATA_A_Q4_0) && defined(Q4_0_SB8)", "Q4_0_SB8_K16", "Q4_0_SB8_K8"):
+        assert token in mmv_src, f"mul_mat_vec.comp missing grounded Q4_0_SB8 token: {token}"
+    ids_src = (repo / "ggml/src/ggml-vulkan/vulkan-shaders/ggml_type_ids.glsl").read_text(encoding="utf-8")
+    assert "#define GGML_TYPE_Q4_0_SB8 144u" in ids_src, "ggml_type_ids.glsl missing GGML_TYPE_Q4_0_SB8 144u"
+    print("  [PASS] Q4_0_SB8 shader structs, indexing, and virtual type ID match live source.")
+
+
 if __name__ == "__main__":
+    proof_0_shader_source_grounding()
     proof_1_std430_and_bijection()
     proof_2_fp16_bit_tricks_and_indexing()
     proof_3_hypothesis_kernels()

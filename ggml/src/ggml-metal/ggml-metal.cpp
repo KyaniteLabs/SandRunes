@@ -1097,17 +1097,23 @@ ggml_backend_reg_t ggml_backend_metal_reg(void) {
         static std::mutex mutex;
         std::lock_guard<std::mutex> lock(mutex);
 
-        const char * env = getenv("GGML_METAL_DEVICES");
-        if (env) {
-            g_devices = atoi(env);
-        }
-
         static std::vector<ggml_backend_device_ptr> devs;
 
         if (!initialized) {
-            // workaround macOS limitation (kIOGPUCommandBufferCallbackErrorImpactingInteractivity) until proper fix becomes possible
-            // ref: https://github.com/ggml-org/llama.cpp/issues/20141#issuecomment-4272947703
-            setenv("AGX_RELAX_CDM_CTXSTORE_TIMEOUT", "1", true);
+            const char * env = getenv("GGML_METAL_DEVICES");
+            if (env) {
+                char * end = nullptr;
+                const long n = strtol(env, &end, 10);
+                if (end != env && *end == '\0' && n > 0 && n <= 64) {
+                    g_devices = (int) n;
+                } else {
+                    GGML_LOG_WARN("%s: ignoring invalid GGML_METAL_DEVICES=%s\n", __func__, env);
+                }
+            }
+
+            // Do not mutate process-global environ with setenv() here (POSIX UB with concurrent getenv()).
+            // Users hitting kIOGPUCommandBufferCallbackErrorImpactingInteractivity (llama.cpp #20141)
+            // should export AGX_RELAX_CDM_CTXSTORE_TIMEOUT=1 before process launch.
 
             static ggml_backend_metal_reg_ptr reg_ctx(ggml_backend_metal_reg_init());
 

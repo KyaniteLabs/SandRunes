@@ -6,7 +6,6 @@
 
 #include "ggml-impl.h"
 
-#include <cassert>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -350,7 +349,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_glu(ggml_metal_l
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sum(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_SUM);
+    GGML_ASSERT(op->op == GGML_OP_SUM);
 
     char base[256];
     char name[256];
@@ -1017,11 +1016,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     // On Apple9 reuse each dequantized K-quant/IQ3 tile across 64 columns.
     // Only full tiles qualify: the wide kernel loads both halves without masking.
-    const bool wide_disabled = []() {
-        const char * env = getenv("GGML_METAL_WIDE_MM");
-        return env != nullptr && atoi(env) == 0;
-    }();
-    const bool wide = !wide_disabled && props_dev->gpu_family == 9 && !use_tensor && !prec_f32 && !prec_bf16 &&
+    const bool wide = !props_dev->wide_mm_disabled && props_dev->gpu_family == 9 && !use_tensor && !prec_f32 && !prec_bf16 &&
         tsrc1 == GGML_TYPE_F32 && !bc_inp && !bc_out &&
         op->ne[1] >= 128 && op->ne[1] % 64 == 0 && op->ne[0] % 64 == 0 &&
         (tsrc0 == GGML_TYPE_Q3_K || tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q6_K ||
@@ -1066,14 +1061,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     return res;
 }
 
-static bool ggml_metal_mul_mv_use_tg_lut(const ggml_metal_device_props * props_dev) {
-    if (const char * env = getenv("GGML_METAL_MUL_MV_TG_LUT")) {
-        return atoi(env) != 0;
+static bool ggml_metal_mul_mv_use_tg_lut(const ggml_metal_device_props * props_dev, size_t required_smem) {
+    if (!props_dev->mul_mv_tg_lut) {
+        return false;
     }
-
-    // Apple9+ Dynamic Caching contends with large TG-SRAM LUTs on Q1_0/Q2_0/IQ2_S;
-    // keep the register/constant-memory path on Apple9+ and TG-LUT on Apple7/Apple8.
-    return !props_dev->has_apple9;
+    if (required_smem > props_dev->max_theadgroup_memory_size) {
+        GGML_LOG_WARN("%s: requested TG LUT smem (%zu B) exceeds device limit (%zu B), falling back to register path\n",
+                      __func__, required_smem, props_dev->max_theadgroup_memory_size);
+        return false;
+    }
+    return true;
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
@@ -1120,17 +1117,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_Q1_0:
             {
-                tg_lut = ggml_metal_mul_mv_use_tg_lut(props_dev);
+                const size_t lut_smem = GGML_PAD(Q1_0_LUT_SMEM, 16);
+                tg_lut = ggml_metal_mul_mv_use_tg_lut(props_dev, lut_smem);
                 nsg  = tg_lut ? N_SG_Q1_0 : N_SG_Q1_0_REG;
                 nr0  = N_R0_Q1_0;
-                smem = tg_lut ? GGML_PAD(Q1_0_LUT_SMEM, 16) : 0;
+                smem = tg_lut ? lut_smem : 0;
             } break;
         case GGML_TYPE_Q2_0:
             {
-                tg_lut = ggml_metal_mul_mv_use_tg_lut(props_dev);
+                const size_t lut_smem = GGML_PAD(Q2_0_LUT_SMEM, 16);
+                tg_lut = ggml_metal_mul_mv_use_tg_lut(props_dev, lut_smem);
                 nsg  = tg_lut ? N_SG_Q2_0 : N_SG_Q2_0_REG;
                 nr0  = N_R0_Q2_0;
-                smem = tg_lut ? GGML_PAD(Q2_0_LUT_SMEM, 16) : 0;
+                smem = tg_lut ? lut_smem : 0;
             } break;
         case GGML_TYPE_Q4_0:
             {
@@ -1244,10 +1243,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_IQ2_S:
             {
-                tg_lut = ggml_metal_mul_mv_use_tg_lut(props_dev);
+                const size_t lut_smem = 1024*8;
+                tg_lut = ggml_metal_mul_mv_use_tg_lut(props_dev, lut_smem);
                 nsg  = tg_lut ? N_SG_IQ2_S : N_SG_IQ2_S_REG;
                 nr0  = N_R0_IQ2_S;
-                smem = tg_lut ? 1024*8 : 0;
+                smem = tg_lut ? lut_smem : 0;
 
                 const int nb32 = ne00/32;
                 if (nb32 < 32 && (32 % nb32) == 0) {
@@ -1444,17 +1444,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } break;
         case GGML_TYPE_Q1_0:
             {
-                tg_lut = ggml_metal_mul_mv_use_tg_lut(props_dev);
+                const size_t lut_smem = GGML_PAD(Q1_0_LUT_SMEM, 16);
+                tg_lut = ggml_metal_mul_mv_use_tg_lut(props_dev, lut_smem);
                 nsg  = tg_lut ? N_SG_Q1_0 : N_SG_Q1_0_REG;
                 nr0  = N_R0_Q1_0;
-                smem = tg_lut ? GGML_PAD(Q1_0_LUT_SMEM, 16) : 0;
+                smem = tg_lut ? lut_smem : 0;
             } break;
         case GGML_TYPE_Q2_0:
             {
-                tg_lut = ggml_metal_mul_mv_use_tg_lut(props_dev);
+                const size_t lut_smem = GGML_PAD(Q2_0_LUT_SMEM, 16);
+                tg_lut = ggml_metal_mul_mv_use_tg_lut(props_dev, lut_smem);
                 nsg  = tg_lut ? N_SG_Q2_0 : N_SG_Q2_0_REG;
                 nr0  = N_R0_Q2_0;
-                smem = tg_lut ? GGML_PAD(Q2_0_LUT_SMEM, 16) : 0;
+                smem = tg_lut ? lut_smem : 0;
             } break;
         case GGML_TYPE_Q4_0:
             {
@@ -1568,10 +1570,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } break;
         case GGML_TYPE_IQ2_S:
             {
-                tg_lut = ggml_metal_mul_mv_use_tg_lut(props_dev);
+                const size_t lut_smem = 1024*8;
+                tg_lut = ggml_metal_mul_mv_use_tg_lut(props_dev, lut_smem);
                 nsg  = tg_lut ? N_SG_IQ2_S : N_SG_IQ2_S_REG;
                 nr0  = N_R0_IQ2_S;
-                smem = tg_lut ? 1024*8 : 0;
+                smem = tg_lut ? lut_smem : 0;
 
                 const int nb32 = ne00/32;
                 if (nb32 < 32 && (32 % nb32) == 0) {
@@ -1698,7 +1701,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_final(ggm
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argsort(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_ARGSORT);
+    GGML_ASSERT(op->op == GGML_OP_ARGSORT);
 
     char base[256];
     char name[256];
@@ -1724,7 +1727,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argsort(ggml_met
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argsort_merge(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_ARGSORT);
+    GGML_ASSERT(op->op == GGML_OP_ARGSORT);
 
     char base[256];
     char name[256];
@@ -1766,7 +1769,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fwht(ggml_metal_
 
 // note: reuse the argsort kernel for the bitonic top_k fallback
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_TOP_K);
+    GGML_ASSERT(op->op == GGML_OP_TOP_K);
 
     char base[256];
     char name[256];
@@ -1793,7 +1796,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k(ggml_metal
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_TOP_K);
+    GGML_ASSERT(op->op == GGML_OP_TOP_K);
 
     char base[256];
     char name[256];
@@ -1810,7 +1813,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix(ggml
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_merge(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_TOP_K);
+    GGML_ASSERT(op->op == GGML_OP_TOP_K);
 
     char base[256];
     char name[256];
@@ -1887,7 +1890,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_p
         bool    has_mask,
         bool    has_rows,
         int32_t ncpsg) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_UNUSED(op);
 
     char base[256];
@@ -1930,7 +1933,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_p
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_kv_f16(
         ggml_metal_library_t lib,
         const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     char base[256];
 
@@ -1949,7 +1952,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_b
         const struct ggml_tensor * op,
         int32_t nqptg,
         int32_t ncpsg) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_UNUSED(op);
 
     char base[256];
@@ -1995,7 +1998,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_t
         bool has_bias,
         bool has_scap,
         enum ggml_type kv_type) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     char base[256];
     char name[256];
@@ -2037,7 +2040,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         enum ggml_type kv_type,
         int32_t ns10,
         int32_t ns20) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     char base[256];
     char name[256];
@@ -2096,7 +2099,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_r
         ggml_metal_library_t lib,
         const ggml_tensor * op,
         enum ggml_type kv_type) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     char base[256];
 
@@ -2117,8 +2120,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_r
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(
         ggml_metal_library_t lib,
         const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
-    assert(op->src[3]);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->src[3]);
 
     char name[256];
 
@@ -2151,7 +2154,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         enum ggml_type kv_type,
         int32_t ns10,
         int32_t ns20) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     char base[256];
     char name[256];
@@ -2216,7 +2219,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         const ggml_tensor * op,
         int32_t dv,
         int32_t nwg) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     char base[256];
     char name[256];
@@ -2321,7 +2324,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one(ggml_met
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_L2_NORM);
+    GGML_ASSERT(op->op == GGML_OP_L2_NORM);
 
     char base[256];
     char name[256];
@@ -2346,7 +2349,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm(ggml_met
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_group_norm(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_GROUP_NORM);
+    GGML_ASSERT(op->op == GGML_OP_GROUP_NORM);
 
     GGML_ASSERT(ggml_is_contiguous_rows(op->src[0]));
 
@@ -2384,7 +2387,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_group_norm(ggml_
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_library_t lib, const ggml_tensor * op, int n_fuse) {
-    assert(op->op == GGML_OP_NORM || op->op == GGML_OP_RMS_NORM);
+    GGML_ASSERT(op->op == GGML_OP_NORM || op->op == GGML_OP_RMS_NORM);
 
     GGML_ASSERT(ggml_is_contiguous_rows(op->src[0]));
 
@@ -2432,7 +2435,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_scale(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_NORM || op->op == GGML_OP_RMS_NORM);
+    GGML_ASSERT(op->op == GGML_OP_NORM || op->op == GGML_OP_RMS_NORM);
 
     GGML_ASSERT(ggml_is_contiguous_rows(op->src[0]));
 
@@ -2468,7 +2471,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_scale(ggml_
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rope(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_ROPE || op->op == GGML_OP_ROPE_BACK);
+    GGML_ASSERT(op->op == GGML_OP_ROPE || op->op == GGML_OP_ROPE_BACK);
 
     const bool is_back = op->op == GGML_OP_ROPE_BACK;
 
@@ -2512,7 +2515,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rope(ggml_metal_
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_im2col(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_IM2COL);
+    GGML_ASSERT(op->op == GGML_OP_IM2COL);
 
     GGML_TENSOR_LOCALS(int64_t, ne0, op->src[0], ne);
 
@@ -2543,7 +2546,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_im2col(ggml_meta
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_transpose_1d(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_CONV_TRANSPOSE_1D);
+    GGML_ASSERT(op->op == GGML_OP_CONV_TRANSPOSE_1D);
 
     GGML_ASSERT(ggml_is_contiguous(op->src[0]));
     GGML_ASSERT(ggml_is_contiguous(op->src[1]));
@@ -2566,7 +2569,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_transpose_1
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_col2im_1d(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_COL2IM_1D);
+    GGML_ASSERT(op->op == GGML_OP_COL2IM_1D);
 
     GGML_ASSERT(ggml_is_contiguous(op->src[0]));
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);
@@ -2603,7 +2606,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_snake(ggml_metal
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_transpose_2d(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_CONV_TRANSPOSE_2D);
+    GGML_ASSERT(op->op == GGML_OP_CONV_TRANSPOSE_2D);
 
     GGML_ASSERT(ggml_is_contiguous(op->src[0]));
     GGML_ASSERT(ggml_is_contiguous(op->src[1]));
@@ -2626,7 +2629,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_transpose_2
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_CONV_2D);
+    GGML_ASSERT(op->op == GGML_OP_CONV_2D);
 
     GGML_ASSERT(ggml_is_contiguous(op->src[0]));
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32);
@@ -2648,7 +2651,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d(ggml_met
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_mm(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_CONV_2D);
+    GGML_ASSERT(op->op == GGML_OP_CONV_2D);
 
     GGML_ASSERT(ggml_is_contiguous(op->src[0]));
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32);
@@ -2699,7 +2702,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_mm(ggml_
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_mm_reduce(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_CONV_2D);
+    GGML_ASSERT(op->op == GGML_OP_CONV_2D);
     GGML_UNUSED(op);
 
     const char * name = "kernel_conv_2d_mm_reduce";
@@ -2713,7 +2716,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_mm_reduc
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_dw(ggml_metal_library_t lib, const ggml_tensor * op, bool tiled) {
-    assert(op->op == GGML_OP_CONV_2D_DW);
+    GGML_ASSERT(op->op == GGML_OP_CONV_2D_DW);
 
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16 || op->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT(op->src[1]->type == GGML_TYPE_F32);
@@ -2736,7 +2739,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_dw(ggml_
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_3d(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_CONV_3D);
+    GGML_ASSERT(op->op == GGML_OP_CONV_3D);
 
     GGML_ASSERT(ggml_is_contiguous(op->src[0]));
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32);
@@ -2758,7 +2761,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_3d(ggml_met
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_upscale(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_UPSCALE);
+    GGML_ASSERT(op->op == GGML_OP_UPSCALE);
 
     char base[256];
     char name[256];
@@ -2792,7 +2795,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_upscale(ggml_met
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_roll(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_ROLL);
+    GGML_ASSERT(op->op == GGML_OP_ROLL);
 
     char base[256];
     char name[256];
@@ -2809,7 +2812,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_roll(ggml_metal_
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pad(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_PAD);
+    GGML_ASSERT(op->op == GGML_OP_PAD);
 
     char base[256];
     char name[256];
@@ -2834,7 +2837,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pad(ggml_metal_l
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pad_reflect_1d(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_PAD_REFLECT_1D);
+    GGML_ASSERT(op->op == GGML_OP_PAD_REFLECT_1D);
 
     char base[256];
     char name[256];
@@ -2851,7 +2854,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pad_reflect_1d(g
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_arange(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_ARANGE);
+    GGML_ASSERT(op->op == GGML_OP_ARANGE);
 
     char base[256];
     char name[256];
@@ -2868,7 +2871,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_arange(ggml_meta
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_timestep_embedding(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_TIMESTEP_EMBEDDING);
+    GGML_ASSERT(op->op == GGML_OP_TIMESTEP_EMBEDDING);
 
     char base[256];
     char name[256];
@@ -2885,7 +2888,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_timestep_embeddi
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_opt_step_adamw(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_OPT_STEP_ADAMW);
+    GGML_ASSERT(op->op == GGML_OP_OPT_STEP_ADAMW);
 
     char base[256];
     char name[256];
@@ -2902,7 +2905,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_opt_step_adamw(g
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_opt_step_sgd(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_OPT_STEP_SGD);
+    GGML_ASSERT(op->op == GGML_OP_OPT_STEP_SGD);
 
     char base[256];
     char name[256];
@@ -2919,7 +2922,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_opt_step_sgd(ggm
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_silu_back(ggml_metal_library_t lib, const ggml_tensor * op) {
-    assert(op->op == GGML_OP_SILU_BACK);
+    GGML_ASSERT(op->op == GGML_OP_SILU_BACK);
 
     char base[256];
     char name[256];
@@ -2953,7 +2956,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_memset(ggml_meta
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_count_equal(ggml_metal_library_t lib, const ggml_tensor *  op) {
-    assert(op->op == GGML_OP_COUNT_EQUAL);
+    GGML_ASSERT(op->op == GGML_OP_COUNT_EQUAL);
 
     GGML_TENSOR_LOCALS(int64_t, ne0, op->src[0], ne);
 
