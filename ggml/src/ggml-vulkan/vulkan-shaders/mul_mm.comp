@@ -119,6 +119,15 @@ struct block_iq4_nl_sb8_u16 {
     float16_t d[8];
 };
 layout (binding = 0) readonly buffer A_IQ4_NL_SB8 { block_iq4_nl_sb8_u16 data_a_iq4_nl_sb8_u16[]; };
+#elif defined(DATA_A_IQ3_XXS)
+layout (constant_id = 17) const uint IQ3_XXS_SB8 = 0u;
+layout (binding = 0) readonly buffer A_IQ3_XXS_SB8_U32 { uint32_t  data_a_iq3xxs_sb8_u32[]; };
+layout (binding = 0) readonly buffer A_IQ3_XXS_SB8_U16 { uint16_t  data_a_iq3xxs_sb8_u16[]; };
+layout (binding = 0) readonly buffer A_IQ3_XXS_SB8_F16 { float16_t data_a_iq3xxs_sb8_f16[]; };
+#elif defined(DATA_A_IQ3_S)
+layout (constant_id = 17) const uint IQ3_S_SB8 = 0u;
+layout (binding = 0) readonly buffer A_IQ3_S_SB8_U32 { uint32_t  data_a_iq3s_sb8_u32[]; };
+layout (binding = 0) readonly buffer A_IQ3_S_SB8_F16 { float16_t data_a_iq3s_sb8_f16[]; };
 #endif
 #else
 // Unpacked struct aliases
