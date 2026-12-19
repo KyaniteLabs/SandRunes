@@ -385,7 +385,7 @@ void test_keng_mmap_file_readonly() {
     std::remove(path.c_str());
 }
 
-void test_engram_v2_raii_ownership_and_detach() {
+void test_engram_v2_raii_ownership() {
     // Type-erased std::shared_ptr<void> (as stored on llama_model::engram_v2_rt)
     // must invoke ~EngramV2Runtime() deterministically on owner reset.
     std::weak_ptr<EngramV2Runtime> weak;
@@ -397,12 +397,183 @@ void test_engram_v2_raii_ownership_and_detach() {
         erased.reset();
         fail_if(!weak.expired(), "EngramV2Runtime must be destroyed when type-erased owner resets");
     }
+}
 
-    // Registry::detach must clear stale model_key entries so address reuse cannot alias.
-    int dummy_key = 0;
-    fail_if(kyanite::engram_v2::Registry::get(&dummy_key) != nullptr, "fresh key must not resolve");
-    kyanite::engram_v2::Registry::detach(&dummy_key);
-    fail_if(kyanite::engram_v2::Registry::get(&dummy_key) != nullptr, "detach on missing key must be safe no-op");
+void test_keng_flags_and_header_authentication() {
+    using kyanite::engram_v2::KengPreambleV1;
+    using kyanite::engram_v2::KENG_FLAG_DENSE_F16;
+    using kyanite::engram_v2::KENG_FLAG_DENSE_Q8_0;
+    using kyanite::engram_v2::KENG_FLAG_HEADER_AUTHENTICATED;
+    using kyanite::engram_v2::KENG_FLAG_MASK_DEAD;
+    using kyanite::engram_v2::KENG_FLAG_TABLE_Q8_0;
+    using kyanite::engram_v2::KENG_VERSION;
+
+    const uint32_t all_flags[] = {
+        KENG_FLAG_TABLE_Q8_0,
+        KENG_FLAG_DENSE_F16,
+        KENG_FLAG_MASK_DEAD,
+        KENG_FLAG_DENSE_Q8_0,
+        KENG_FLAG_HEADER_AUTHENTICATED,
+    };
+    for (size_t i = 0; i < 5; ++i) {
+        fail_if(all_flags[i] == 0u, "KENG flag bit must be non-zero");
+        for (size_t j = i + 1; j < 5; ++j) {
+            fail_if((all_flags[i] & all_flags[j]) != 0u, "KENG flag bits must be pairwise disjoint");
+        }
+    }
+
+    auto build_keng_file = [](const std::string & path, uint32_t flags, bool tamper_header_json) {
+        const uint32_t hidden = 4;
+        const uint32_t vocab  = 4;
+        const uint32_t ngram  = 2;
+        const uint32_t hpn    = 1;
+        const uint32_t nh     = 1;
+        const uint32_t hd     = 4;
+        const uint32_t ed     = 4;
+        const uint32_t rank   = 2;
+        const uint32_t mp     = 1;
+        const uint32_t rows   = 2;
+
+        std::vector<uint8_t> payload;
+        auto append_aligned = [&](const void * src, size_t nbytes, size_t align) -> uint64_t {
+            while ((payload.size() % align) != 0u) {
+                payload.push_back(0u);
+            }
+            const uint64_t off = static_cast<uint64_t>(payload.size());
+            const auto * b = static_cast<const uint8_t *>(src);
+            payload.insert(payload.end(), b, b + nbytes);
+            return off;
+        };
+
+        const int32_t  cmap[vocab] = {0, 1, 2, 3};
+        const uint64_t mult[ngram] = {1315423911ULL, 2654435761ULL};
+        const uint32_t hvsz[nh]    = {rows};
+        const uint32_t hoff[nh]    = {0u};
+        const float    tbl[rows * hd] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f};
+        const uint16_t down_f16[rank * ed] = {0, 0, 0, 0, 0, 0, 0, 0};
+        const uint16_t up_f16[(mp + 1) * hidden * rank] = {0};
+        const float    egate[mp * hidden] = {1.0f, 1.0f, 1.0f, 1.0f};
+        const float    alpha[mp] = {0.25f};
+
+        const uint64_t o_cmap = append_aligned(cmap, sizeof(cmap), alignof(int32_t));
+        const uint64_t o_mult = append_aligned(mult, sizeof(mult), alignof(uint64_t));
+        const uint64_t o_hvsz = append_aligned(hvsz, sizeof(hvsz), alignof(uint32_t));
+        const uint64_t o_hoff = append_aligned(hoff, sizeof(hoff), alignof(uint32_t));
+        const uint64_t o_tbl  = append_aligned(tbl, sizeof(tbl), alignof(float));
+        const uint64_t o_down = append_aligned(down_f16, sizeof(down_f16), alignof(uint16_t));
+        const uint64_t o_up   = append_aligned(up_f16, sizeof(up_f16), alignof(uint16_t));
+        const uint64_t o_eg   = append_aligned(egate, sizeof(egate), alignof(float));
+        const uint64_t o_al   = append_aligned(alpha, sizeof(alpha), alignof(float));
+
+        const auto pay_sha = kyanite::engram_v2::sha256_bytes(payload.data(), payload.size());
+        const std::string pay_hex = kyanite::engram_v2::sha256_hex(pay_sha);
+
+        auto make_hdr = [&](int pad_id) {
+            char buf[2048];
+            const int n = std::snprintf(
+                buf, sizeof(buf),
+                "{\"mode\":\"qwen4_ple\",\"hidden_size\":%u,\"vocab_size\":%u,\"canonical_vocab_size\":%u,"
+                "\"core_start\":0,\"core_end\":1,\"max_passes\":%u,\"ngram_size\":%u,\"heads_per_ngram\":%u,"
+                "\"n_heads\":%u,\"head_dim\":%u,\"embed_dim\":%u,\"ple_rank\":%u,\"total_rows\":%u,"
+                "\"engram_pad_id\":%d,\"mask_dead_tokens\":true,\"norm_eps\":0.00001,"
+                "\"table_dtype\":\"f32\",\"dense_dtype\":\"f16\",\"payload_sha256\":\"%s\","
+                "\"sections\":{"
+                "\"canonical_map\":{\"offset\":%llu,\"nbytes\":%zu},"
+                "\"shared_multipliers\":{\"offset\":%llu,\"nbytes\":%zu},"
+                "\"shared_head_vocab_sizes\":{\"offset\":%llu,\"nbytes\":%zu},"
+                "\"shared_head_offsets\":{\"offset\":%llu,\"nbytes\":%zu},"
+                "\"shared_table\":{\"offset\":%llu,\"nbytes\":%zu},"
+                "\"layers\":[{\"layer_id\":0,"
+                "\"down_proj\":{\"offset\":%llu,\"nbytes\":%zu},"
+                "\"up_kv\":{\"offset\":%llu,\"nbytes\":%zu},"
+                "\"egate\":{\"offset\":%llu,\"nbytes\":%zu},"
+                "\"alpha_engram\":{\"offset\":%llu,\"nbytes\":%zu}}]}}",
+                hidden, vocab, vocab, mp, ngram, hpn, nh, hd, ed, rank, rows, pad_id, pay_hex.c_str(),
+                (unsigned long long) o_cmap, sizeof(cmap),
+                (unsigned long long) o_mult, sizeof(mult),
+                (unsigned long long) o_hvsz, sizeof(hvsz),
+                (unsigned long long) o_hoff, sizeof(hoff),
+                (unsigned long long) o_tbl, sizeof(tbl),
+                (unsigned long long) o_down, sizeof(down_f16),
+                (unsigned long long) o_up, sizeof(up_f16),
+                (unsigned long long) o_eg, sizeof(egate),
+                (unsigned long long) o_al, sizeof(alpha));
+            fail_if(n <= 0 || (size_t) n >= sizeof(buf), "header JSON buffer overflow");
+            return std::string(buf, (size_t) n);
+        };
+
+        std::string hdr_json = make_hdr(0);
+        const uint64_t hdr_off = sizeof(KengPreambleV1);
+        const uint64_t hdr_len = static_cast<uint64_t>(hdr_json.size());
+        const uint64_t pay_off = (hdr_off + hdr_len + 15u) & ~uint64_t(15u);
+
+        KengPreambleV1 pre{};
+        std::memcpy(pre.magic, "KENG", 4);
+        pre.version         = KENG_VERSION;
+        pre.flags           = flags;
+        pre.alignment       = 16u;
+        pre.header_json_off = hdr_off;
+        pre.header_json_len = hdr_len;
+        pre.payload_off     = pay_off;
+        pre.payload_len     = static_cast<uint64_t>(payload.size());
+        std::memset(pre.payload_sha256_16, 0, sizeof(pre.payload_sha256_16));
+
+        if ((flags & KENG_FLAG_HEADER_AUTHENTICATED) != 0u) {
+            kyanite::sha256::Sha256 h;
+            h.update(reinterpret_cast<const uint8_t *>(&pre), sizeof(pre));
+            h.update(reinterpret_cast<const uint8_t *>(hdr_json.data()), hdr_json.size());
+            h.update(payload.data(), payload.size());
+            const auto full = h.finalize();
+            std::memcpy(pre.payload_sha256_16, full.data(), 16);
+        } else {
+            std::memcpy(pre.payload_sha256_16, pay_sha.data(), 16);
+        }
+
+        if (tamper_header_json) {
+            // Mutate engram_pad_id (same length!) while preserving payload_sha256.
+            hdr_json = make_hdr(1);
+            fail_if(hdr_json.size() != hdr_len, "tampered header JSON length changed");
+        }
+
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        fail_if(!ofs.is_open(), "failed to open synthetic keng file");
+        ofs.write(reinterpret_cast<const char *>(&pre), sizeof(pre));
+        ofs.write(hdr_json.data(), static_cast<std::streamsize>(hdr_json.size()));
+        const size_t pad = static_cast<size_t>(pay_off - (hdr_off + hdr_len));
+        if (pad > 0) {
+            std::vector<char> zeros(pad, 0);
+            ofs.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+        }
+        ofs.write(reinterpret_cast<const char *>(payload.data()), static_cast<std::streamsize>(payload.size()));
+        fail_if(!ofs, "failed to write synthetic keng file");
+    };
+
+    const std::string p_f16    = "test_keng_dense_f16_only.keng";
+    const std::string p_auth   = "test_keng_hdr_auth_ok.keng";
+    const std::string p_tamper = "test_keng_hdr_auth_tamper.keng";
+
+    // 1. KENG_FLAG_DENSE_F16 alone must NOT trigger KENG_FLAG_HEADER_AUTHENTICATED!
+    build_keng_file(p_f16, KENG_FLAG_DENSE_F16, false);
+    auto rt_f16 = EngramV2Runtime::load_file(p_f16, /*verify_sha256=*/true);
+    fail_if(rt_f16 == nullptr || rt_f16->dense_dtype != KengDenseDtype::F16, "DENSE_F16 alone failed to load");
+    std::remove(p_f16.c_str());
+
+    // 2. KENG_FLAG_DENSE_F16 | KENG_FLAG_HEADER_AUTHENTICATED valid file loads cleanly.
+    build_keng_file(p_auth, KENG_FLAG_DENSE_F16 | KENG_FLAG_HEADER_AUTHENTICATED, false);
+    auto rt_auth = EngramV2Runtime::load_file(p_auth, /*verify_sha256=*/true);
+    fail_if(rt_auth == nullptr || rt_auth->engram_pad_id != 0, "HEADER_AUTHENTICATED valid file failed to load");
+    std::remove(p_auth.c_str());
+
+    // 3. KENG_FLAG_HEADER_AUTHENTICATED with tampered header_json MUST fail closed!
+    build_keng_file(p_tamper, KENG_FLAG_DENSE_F16 | KENG_FLAG_HEADER_AUTHENTICATED, true);
+    bool rejected = false;
+    try {
+        (void) EngramV2Runtime::load_file(p_tamper, /*verify_sha256=*/true);
+    } catch (const std::runtime_error &) {
+        rejected = true;
+    }
+    std::remove(p_tamper.c_str());
+    fail_if(!rejected, "tampered header_json with KENG_FLAG_HEADER_AUTHENTICATED must be rejected");
 }
 
 void test_pass2_json_and_strict_env_parsers() {
@@ -458,7 +629,8 @@ int main() {
     test_active_pass_count_and_zero_alpha_skip();
     test_outer_pass0_only_bounds_and_edge_cases();
     test_keng_mmap_file_readonly();
-    test_engram_v2_raii_ownership_and_detach();
+    test_engram_v2_raii_ownership();
+    test_keng_flags_and_header_authentication();
     test_pass2_json_and_strict_env_parsers();
     std::printf("ALL KYANITE ENGRAM V2 UNIT TESTS PASSED\n");
     return 0;

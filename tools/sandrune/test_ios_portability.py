@@ -217,8 +217,7 @@ class TestIOSBridgeAndABISymmetry(unittest.TestCase):
             "NSProcessInfo",
             "physicalMemory",
             "recommendedMaxWorkingSetSize",
-            "KYANITE_ENGRAM_PATH",
-            "LFM2_ENGRAM_ADAPTER",
+            "mparams.engram_path",
             "llama_n_batch(lctx)",
             "SANDRUNE_IOS_ERR_OOM_HEADROOM",
             "65536U",
@@ -237,6 +236,8 @@ class TestIOSBridgeAndABISymmetry(unittest.TestCase):
             4,
             "All 4 throwing extern C entrypoints (memory_budget, init, generate, free) must catch C++ exceptions",
         )
+        self.assertNotIn("setenv(", bridge, "iOS bridge must pass engram_path via llama_model_params, never setenv()")
+        self.assertNotIn("unsetenv(", bridge, "iOS bridge must pass engram_path via llama_model_params, never unsetenv()")
 
         init_idx = bridge.index("sandrune_ios_init(")
         init_body = bridge[init_idx:]
@@ -486,6 +487,7 @@ class TestIOSWorkflowSupplyChainAndASCII(unittest.TestCase):
 
     def test_thermal_gate_mutex_and_native_stress_test(self) -> None:
         import shutil
+        import sys
         import tempfile
 
         header = (IOS_DIR / "src" / "ThermalGate.hpp").read_text(encoding="utf-8")
@@ -504,6 +506,17 @@ class TestIOSWorkflowSupplyChainAndASCII(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 run_res = subprocess.run([str(exe)], capture_output=True, text=True)
                 self.assertEqual(run_res.returncode, 0, run_res.stderr)
+                tsan_exe = Path(td) / "thermal_test_tsan"
+                tsan_res = subprocess.run(
+                    [cxx, "-std=c++17", "-O1", "-g", "-fsanitize=thread", "-pthread", str(test_cpp), "-o", str(tsan_exe)],
+                    capture_output=True,
+                    text=True,
+                )
+                if tsan_res.returncode == 0:
+                    setarch = shutil.which("setarch")
+                    run_cmd = [setarch, os.uname().machine, "-R", str(tsan_exe)] if (setarch and hasattr(os, "uname") and sys.platform == "linux") else [str(tsan_exe)]
+                    tsan_run = subprocess.run(run_cmd, capture_output=True, text=True)
+                    self.assertEqual(tsan_run.returncode, 0, f"TSan failed:\n{tsan_run.stdout}\n{tsan_run.stderr}")
 
     def test_mesh_ssrf_vectors_and_swift_parity_guards(self) -> None:
         import json

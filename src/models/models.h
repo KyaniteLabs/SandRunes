@@ -3391,6 +3391,8 @@ struct llama_model_qwen4exp : public llama_model_base {
             const std::vector<int32_t> & ids,
             const std::string          & ids_sha256) const;
 
+    int64_t mtp_vocab_limit = 0; // resolved & validated once at model load from QWEN4_MTP_VOCAB_LIMIT
+
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }

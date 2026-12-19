@@ -530,7 +530,7 @@ def _uma_mem_probe_cmd() -> str:
 
 
 def check_remote_safety(
-    host: str = REMOTE_HOST,
+    host: Optional[str] = None,
     gpu_index: int = 1,
     max_vram_mib: Optional[float] = None,
     *,
@@ -538,6 +538,7 @@ def check_remote_safety(
     max_temp_c: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Verify remote uptime, active benchmarks on target GPU, and memory/thermal bounds before running."""
+    host = host if host is not None else get_remote_host()
     assert_safe_target(host, gpu_index)
     if is_adb_target(host):
         avail_floor = ADB_MIN_AVAIL_MIB if min_avail_mib is None else int(min_avail_mib)
@@ -640,11 +641,12 @@ def check_remote_safety(
 
 
 def ensure_remote_vk_runner(
-    host: str = REMOTE_HOST,
+    host: Optional[str] = None,
     force_rebuild: bool = False,
     local_bin: Optional[Path] = None,
 ) -> str:
     """Deploy vk_runner to remote SSH host (compiling from source) or Android adb target (pushing NDK binary)."""
+    host = host if host is not None else get_remote_host()
     if is_adb_target(host):
         assert_safe_target(host, 0)
         remote_bin = _validate_adb_remote_path(f"{ADB_REMOTE_BIN_DIR}/vk_runner")
@@ -828,7 +830,7 @@ def run_remote_eval(
     m: int,
     n: int,
     k: int,
-    host: str = REMOTE_HOST,
+    host: Optional[str] = None,
     gpu_index: int = 1,
     max_vram_mib: Optional[float] = None,
     warmup: int = 2,
@@ -841,6 +843,7 @@ def run_remote_eval(
     local_runner: Optional[Path] = None,
 ) -> EvalResult:
     """Safely evaluate one compiled SPIR-V kernel on remote GPU via vk_runner."""
+    host = host if host is not None else get_remote_host()
     if local_runner is None:
         assert_safe_target(host, gpu_index)
     elif gpu_index < 0 or max_vram_mib is None or not 0 < max_vram_mib < 150:
@@ -1164,7 +1167,7 @@ def run_remote_abba(
     m: int,
     n: int,
     k: int,
-    host: str = REMOTE_HOST,
+    host: Optional[str] = None,
     gpu_index: int = 1,
     max_vram_mib: Optional[float] = None,
     warmup: int = 3,
@@ -1178,6 +1181,7 @@ def run_remote_abba(
     local_runner: Optional[Path] = None,
 ) -> AbbaResult:
     """Run interleaved A-B-B-A / B-A-A-B verification + timing on identical GPU buffers."""
+    host = host if host is not None else get_remote_host()
     data, est_mib, err = _run_remote_paired_runner(
         "abba", genome_a, emitted_a, genome_b, emitted_b, m, n, k,
         host=host, gpu_index=gpu_index, max_vram_mib=max_vram_mib,
@@ -1196,7 +1200,7 @@ def calibrate_aa_noise_floor(
     m: int,
     n: int,
     k: int,
-    host: str = REMOTE_HOST,
+    host: Optional[str] = None,
     gpu_index: int = 1,
     max_vram_mib: Optional[float] = None,
     warmup: int = 3,
@@ -1209,6 +1213,7 @@ def calibrate_aa_noise_floor(
     cold_pool_mib: int = 0,
 ) -> Tuple[float, float, float]:
     """Run A/A self-calibration via vk_runner and return (noise_floor_pct, ci95_low_pct, ci95_high_pct)."""
+    host = host if host is not None else get_remote_host()
     data, est_mib, err = _run_remote_paired_runner(
         "aa", genome, emitted, genome, emitted, m, n, k,
         host=host, gpu_index=gpu_index, max_vram_mib=max_vram_mib,
@@ -1226,8 +1231,9 @@ def calibrate_aa_noise_floor(
     return (float(noise_floor_pct), float(parsed.ci95_low_pct), float(parsed.ci95_high_pct))
 
 
-def run_remote_z3_proofs(swizzle_specs: List[Dict[str, Any]], host: str = REMOTE_HOST) -> Dict[str, Any]:
+def run_remote_z3_proofs(swizzle_specs: List[Dict[str, Any]], host: Optional[str] = None) -> Dict[str, Any]:
     """Execute Z3 formal proofs on the configured remote SSH host via uv z3-solver (bijection, inverse, physical bounds, fragment contiguity)."""
+    host = host if host is not None else get_remote_host()
     assert_safe_target(host, 1)
     payload_json = json.dumps(swizzle_specs)
     remote_script = f"""

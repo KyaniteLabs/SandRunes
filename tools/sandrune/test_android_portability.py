@@ -557,9 +557,7 @@ def test_jni_kotlin_gradle_contracts() -> None:
     for tok in (
         "/proc/meminfo",
         "MemAvailable:",
-        "KYANITE_ENGRAM_PATH",
-        "LFM2_ENGRAM_ADAPTER",
-        "ScopedEnvVar",
+        "mparams.engram_path",
         "LlamaModelDeleter",
         "LlamaContextDeleter",
         "ScopedJniUtfChars",
@@ -995,11 +993,9 @@ class TestAndroidPortability(unittest.TestCase):
 
         jni_src = (REPO_ROOT / "mobile/android/jni/sandrune_jni.cpp").read_text(encoding="utf-8")
         self.assertIn("std::recursive_mutex& env_init_mutex()", jni_src)
-        self.assertGreaterEqual(
-            jni_src.count("std::lock_guard<std::recursive_mutex>"),
-            5,
-            "ScopedEnvVar (ctor, set, unset, dtor) and nativeInit must lock env_init_mutex()",
-        )
+        self.assertNotIn("setenv(", jni_src, "mobile JNI must pass engram_path via llama_model_params, never setenv()")
+        self.assertNotIn("unsetenv(", jni_src, "mobile JNI must pass engram_path via llama_model_params, never unsetenv()")
+        self.assertIn("mparams.engram_path = engram_path.c_str()", jni_src)
         # P2-26: Android model import non-atomic fallback keeps backup/rollback & JNI logs headroom clamping.
         state_kt = (
             REPO_ROOT / "mobile/android/kotlin/tech/kyanitelabs/sandrune/ui/SandruneMobileState.kt"

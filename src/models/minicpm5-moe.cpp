@@ -1,5 +1,6 @@
 #include "models.h"
 #include "kyanite_sha256.hpp"
+#include "kloop_v2_loader.hpp"
 #define KYANITE_ENGRAM_V2_WITH_GGML
 #include "kyanite_engram_v2.hpp"
 
@@ -38,27 +39,6 @@ int32_t llama_minicpm5_get_active_passes(void) {
     return g_minicpm5_active_passes_override;
 }
 }
-
-namespace {
-
-// RAII scope guard for g_minicpm5_active_passes_override TLS so early returns
-// and exceptions always restore the prior override value.
-class ScopedActivePassesOverride {
-public:
-    explicit ScopedActivePassesOverride(int32_t passes)
-        : prev_(g_minicpm5_active_passes_override) {
-        g_minicpm5_active_passes_override = passes;
-    }
-    ~ScopedActivePassesOverride() {
-        g_minicpm5_active_passes_override = prev_;
-    }
-    ScopedActivePassesOverride(const ScopedActivePassesOverride &) = delete;
-    ScopedActivePassesOverride & operator=(const ScopedActivePassesOverride &) = delete;
-private:
-    int32_t prev_;
-};
-
-} // namespace
 
 namespace {
 
@@ -112,172 +92,6 @@ static bool env_is_nonblank(const char * name) {
 
 static bool env_either_nonblank(const char * primary, const char * fallback) {
     return env_is_nonblank(primary) || env_is_nonblank(fallback);
-}
-
-// Legacy 40-byte KLOOP4 (v4) header: struct.pack("<8sIIIIIIII", ...)
-struct kloop_legacy_v4_header {
-    char     magic[8];
-    uint32_t version;
-    uint32_t hidden_size;
-    uint32_t core_start;
-    uint32_t core_end;
-    uint32_t mixer_rank;
-    uint32_t delta_rms_match;
-    uint32_t n_mixers;
-    uint32_t reserved;
-};
-static_assert(sizeof(kloop_legacy_v4_header) == 40, "kloop_legacy_v4_header must be 40 bytes");
-
-// Canonical 64-byte KLOP v1/v2 header: exact bit-for-bit match with
-// v5/convert_loop_to_kloop_v2.py HEADER_FMT = "<4sIIIIIIIIIIIIfII"
-struct kloop_v2_header {
-    char     magic[4];          // "KLOP"
-    uint32_t version;           // 1 or 2 (or 4 when normalized from legacy KLOOP4)
-    uint32_t flags;             // bitmask of minicpm5_kloop_flags
-    uint32_t hidden_size;       // e.g. 2048
-    uint32_t core_start;        // e.g. 3 (MiniCPM5-15B-A2.5B)
-    uint32_t core_end;          // e.g. 23 (half-open [3, 23) = 20 core MoE layers)
-    uint32_t mixer_rank;        // e.g. 128
-    uint32_t n_mixers;          // e.g. 6: entry + sparse mixers (6, 10, 14, 18, 22)
-    uint32_t max_passes;        // e.g. 6 -> n_pass_slots = max_passes - 1
-    uint32_t num_moe_layers;    // e.g. 20 (or 0 if no router deltas)
-    uint32_t num_experts;       // e.g. 160 (or 0 if no router deltas)
-    uint32_t router_delta_rank; // e.g. 0 (bias-only) or 8 (bias + rank-8 gate delta)
-    uint32_t depth_scale_mode;  // 0=none, 1=inv_sqrt_pass, 2=inv_sqrt_T
-    float    halt_threshold;    // default 0.5f
-    uint32_t reserved0;         // 0
-    uint32_t reserved1;         // 0
-};
-static_assert(sizeof(kloop_v2_header) == 64, "kloop_v2_header must be 64 bytes");
-static_assert(offsetof(kloop_v2_header, flags) == 8, "flags offset mismatch");
-static_assert(offsetof(kloop_v2_header, max_passes) == 32, "max_passes offset mismatch");
-static_assert(offsetof(kloop_v2_header, depth_scale_mode) == 48, "depth_scale_mode offset mismatch");
-static_assert(offsetof(kloop_v2_header, halt_threshold) == 52, "halt_threshold offset mismatch");
-static_assert(offsetof(kloop_v2_header, reserved1) == 60, "reserved1 offset mismatch");
-
-static kloop_v2_header read_kloop_header_stream(std::istream & in, const std::string & path, bool & is_legacy_v4) {
-    char peek[8] = {};
-    if (!in.read(peek, sizeof(peek))) {
-        throw std::runtime_error("MINICPM5_LOOP_ADAPTER: truncated magic in " + path);
-    }
-
-    if (std::memcmp(peek, "KLOOP4\0\0", 8) == 0) {
-        kloop_legacy_v4_header leg{};
-        std::memcpy(leg.magic, peek, 8);
-        if (!in.read(reinterpret_cast<char *>(&leg) + 8, sizeof(leg) - 8)) {
-            throw std::runtime_error("MINICPM5_LOOP_ADAPTER: truncated KLOOP4 header in " + path);
-        }
-        if (leg.version != 4) {
-            throw std::runtime_error("MINICPM5_LOOP_ADAPTER: unsupported KLOOP4 version in " + path);
-        }
-        kloop_v2_header hdr{};
-        std::memcpy(hdr.magic, "KLOP", 4);
-        hdr.version           = 4;
-        hdr.flags             = leg.delta_rms_match ? MINICPM5_KLOOP_FLAG_DELTA_RMS_MATCH : 0u;
-        hdr.hidden_size       = leg.hidden_size;
-        hdr.core_start        = leg.core_start;
-        hdr.core_end          = leg.core_end;
-        hdr.mixer_rank        = leg.mixer_rank;
-        hdr.n_mixers          = leg.n_mixers;
-        hdr.max_passes        = 2;
-        hdr.num_moe_layers    = 0;
-        hdr.num_experts       = 0;
-        hdr.router_delta_rank = 0;
-        hdr.depth_scale_mode  = 0;
-        hdr.halt_threshold    = 0.5f;
-        hdr.reserved0         = 0;
-        hdr.reserved1         = 0;
-        is_legacy_v4          = true;
-        return hdr;
-    }
-
-    if (std::memcmp(peek, "KLOP", 4) == 0) {
-        kloop_v2_header hdr{};
-        std::memcpy(&hdr, peek, 8);
-        if (!in.read(reinterpret_cast<char *>(&hdr) + 8, sizeof(hdr) - 8)) {
-            throw std::runtime_error("MINICPM5_LOOP_ADAPTER: truncated KLOP header in " + path);
-        }
-        if (hdr.version != 1 && hdr.version != 2) {
-            throw std::runtime_error("MINICPM5_LOOP_ADAPTER: unsupported KLOP version in " + path);
-        }
-        is_legacy_v4 = false;
-        return hdr;
-    }
-
-    throw std::runtime_error("MINICPM5_LOOP_ADAPTER: unrecognized magic in " + path);
-}
-
-static void validate_kloop_v2_header_bounds(
-    const kloop_v2_header & hdr,
-    bool is_legacy_v4,
-    int64_t expected_embd,
-    int loop_n_phys,
-    uint32_t expected_experts,
-    size_t snapshot_bytes,
-    const char * env_label) {
-    if ((int64_t) hdr.hidden_size != expected_embd || expected_embd <= 0) {
-        throw std::runtime_error(std::string(env_label) + ": hidden_size mismatch");
-    }
-    if (!(0 < (int) hdr.core_start && (int) hdr.core_start < (int) hdr.core_end && (int) hdr.core_end <= loop_n_phys)) {
-        throw std::runtime_error(std::string(env_label) + ": invalid core range for model n_layer");
-    }
-    if (hdr.mixer_rank == 0 || hdr.mixer_rank > 4096u) {
-        throw std::runtime_error(std::string(env_label) + ": mixer_rank out of bounds (1..4096)");
-    }
-    if (hdr.n_mixers == 0 || hdr.n_mixers > 4096u) {
-        throw std::runtime_error(std::string(env_label) + ": n_mixers out of bounds (1..4096)");
-    }
-    const uint32_t eff_max_passes = std::max(2u, hdr.max_passes);
-    if (eff_max_passes > 16u) {
-        throw std::runtime_error(std::string(env_label) + ": max_passes out of bounds (2..16)");
-    }
-    const uint64_t D = hdr.hidden_size;
-    const uint64_t R = hdr.mixer_rank;
-    const uint64_t n_pass_slots = eff_max_passes - 1u;
-    const bool has_pass_scales = !is_legacy_v4 && hdr.version >= 2 && ((hdr.flags & MINICPM5_KLOOP_FLAG_HAS_PASS_SCALES) != 0);
-    const bool has_router_bias = !is_legacy_v4 && hdr.version >= 2 && ((hdr.flags & MINICPM5_KLOOP_FLAG_HAS_ROUTER_BIAS) != 0)
-                                 && hdr.num_moe_layers > 0 && hdr.num_experts > 0;
-    const bool has_router_lora = has_router_bias && ((hdr.flags & MINICPM5_KLOOP_FLAG_HAS_ROUTER_LORA) != 0)
-                                 && hdr.router_delta_rank > 0;
-    const bool has_halting_head = !is_legacy_v4 && hdr.version >= 2 && ((hdr.flags & MINICPM5_KLOOP_FLAG_HAS_HALTING_HEAD) != 0);
-
-    uint64_t required_bytes = is_legacy_v4 ? sizeof(kloop_legacy_v4_header) : sizeof(kloop_v2_header);
-    const uint64_t per_mixer_floats = 3u * D + 3u * D * R + (has_pass_scales ? n_pass_slots : 0u);
-    const uint64_t per_mixer_bytes  = sizeof(int32_t) + sizeof(float) + per_mixer_floats * sizeof(float);
-    if (per_mixer_bytes > (uint64_t) snapshot_bytes || (uint64_t) hdr.n_mixers > ((uint64_t) snapshot_bytes - required_bytes) / per_mixer_bytes) {
-        throw std::runtime_error(std::string(env_label) + ": mixer payload exceeds adapter file size");
-    }
-    required_bytes += (uint64_t) hdr.n_mixers * per_mixer_bytes;
-    if (has_router_bias) {
-        if (hdr.num_moe_layers > (uint32_t) loop_n_phys || hdr.num_experts != expected_experts) {
-            throw std::runtime_error(std::string(env_label) + ": invalid router delta layer/expert count");
-        }
-        if (hdr.router_delta_rank > 1024u) {
-            throw std::runtime_error(std::string(env_label) + ": router_delta_rank out of bounds");
-        }
-        const uint64_t n_ml = hdr.num_moe_layers;
-        const uint64_t n_ex = hdr.num_experts;
-        const uint64_t rr   = hdr.router_delta_rank;
-        uint64_t r_bytes = n_ml * sizeof(int32_t) + (n_pass_slots * n_ml * n_ex) * sizeof(float);
-        if (has_router_lora) {
-            r_bytes += (n_pass_slots * rr * D + n_pass_slots * n_ml * n_ex * rr) * sizeof(float);
-        }
-        if (r_bytes > (uint64_t) snapshot_bytes - required_bytes) {
-            throw std::runtime_error(std::string(env_label) + ": router delta payload exceeds adapter file size");
-        }
-        required_bytes += r_bytes;
-    }
-    if (has_halting_head) {
-        const uint64_t h_bytes = (2u * D + 1u) * sizeof(float);
-        if (h_bytes > (uint64_t) snapshot_bytes - required_bytes) {
-            throw std::runtime_error(std::string(env_label) + ": halting head payload exceeds adapter file size");
-        }
-    }
-}
-
-static kloop_v2_header read_kloop_header_snapshot(const std::vector<uint8_t> & snap, const std::string & path, bool & is_legacy_v4) {
-    std::istringstream in(std::string(reinterpret_cast<const char *>(snap.data()), snap.size()), std::ios::binary);
-    return read_kloop_header_stream(in, path, is_legacy_v4);
 }
 
 } // namespace
@@ -507,7 +321,9 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
     loop_n_phys = (int) hparams.n_layer();
     type = LLM_TYPE_UNKNOWN;
 
-    const char * env_adapter = getenv_minicpm5_or_lfm2("MINICPM5_LOOP_ADAPTER", "LFM2_LOOP_ADAPTER");
+    const char * env_adapter = (params.loop_adapter_path != nullptr && params.loop_adapter_path[0] != '\0')
+        ? params.loop_adapter_path
+        : getenv_minicpm5_or_lfm2("MINICPM5_LOOP_ADAPTER", "LFM2_LOOP_ADAPTER");
 
     // Probe adapter header magic before any legacy pass-count branching:
     // unreadable, truncated (< 8 B), unrecognized, or unsupported adapter files fail closed
@@ -756,41 +572,35 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
     if (env_adapter != nullptr) {
         int passes = 2;
         if (const char * env_p = getenv_minicpm5_or_lfm2("MINICPM5_LOOP_PASSES", "LFM2_LOOP_PASSES")) {
-            passes = std::atoi(env_p);
+            passes = kyanite::io::parse_strict_i32(env_p, 2, 16, "MINICPM5_LOOP_PASSES");
         }
         float omega = 0.0f;
         if (const char * env_o = getenv_minicpm5_or_lfm2("MINICPM5_LOOP_CD_OMEGA", "LFM2_LOOP_CD_OMEGA")) {
-            omega = std::strtof(env_o, nullptr);
+            omega = kyanite::io::parse_strict_f32(env_o, -100.0f, 100.0f, "MINICPM5_LOOP_CD_OMEGA");
         }
         bool use_router_deltas = true;
         if (const char * env_rd = getenv_minicpm5_or_lfm2("MINICPM5_LOOP_ROUTER_DELTAS", "LFM2_LOOP_ROUTER_DELTAS")) {
-            use_router_deltas = std::atoi(env_rd) != 0;
+            use_router_deltas = kyanite::io::parse_strict_bool01(env_rd, "MINICPM5_LOOP_ROUTER_DELTAS");
         }
         // Ouro halting head is OFF by default; enabled explicitly via
         // MINICPM5_LOOP_HALT_THRESH (> 0) or MINICPM5_LOOP_EARLY_EXIT=1 (or LFM2_* aliases).
         bool  halt_requested  = false;
         float halt_thresh_env = -1.0f;
-        if (const char * env_ee = getenv_minicpm5_or_lfm2("MINICPM5_LOOP_EARLY_EXIT", "LFM2_LOOP_EARLY_EXIT")) {
-            if (std::atoi(env_ee) != 0) {
-                halt_requested = true;
-            }
-        }
-        if (const char * env_ht = getenv_minicpm5_or_lfm2("MINICPM5_LOOP_HALT_THRESH", "LFM2_LOOP_HALT_THRESH")) {
-            const float val = std::strtof(env_ht, nullptr);
-            if (val > 0.0f) {
-                halt_thresh_env = val;
-                halt_requested  = true;
-            } else {
-                halt_requested = false;
-            }
-        }
+        kyanite::kloop_v2::resolve_halt_env(
+            getenv_minicpm5_or_lfm2("MINICPM5_LOOP_EARLY_EXIT", "LFM2_LOOP_EARLY_EXIT"),
+            getenv_minicpm5_or_lfm2("MINICPM5_LOOP_HALT_THRESH", "LFM2_LOOP_HALT_THRESH"),
+            "MINICPM5_LOOP_EARLY_EXIT",
+            "MINICPM5_LOOP_HALT_THRESH",
+            halt_requested,
+            halt_thresh_env);
 
         if (passes >= 2) {
             // Single-open TOCTOU-safe snapshot (O_NOFOLLOW + S_ISREG + <= 512 MiB)
             loop_v2_snapshot = kyanite::minicpm5_kloop_v3::read_file_snapshot(env_adapter);
             bool is_legacy_v4 = false;
-            const kloop_v2_header hdr = read_kloop_header_snapshot(loop_v2_snapshot, env_adapter, is_legacy_v4);
-            validate_kloop_v2_header_bounds(
+            const auto hdr = kyanite::kloop_v2::read_header_snapshot(
+                loop_v2_snapshot, env_adapter, "MINICPM5_LOOP_ADAPTER", is_legacy_v4);
+            kyanite::kloop_v2::validate_header_bounds(
                 hdr, is_legacy_v4, (int64_t) hparams.n_embd, loop_n_phys,
                 hparams.n_expert, loop_v2_snapshot.size(), "MINICPM5_LOOP_ADAPTER");
 
@@ -815,7 +625,11 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
             const int n_core  = loop_core_end - loop_core_start;
             const int n_coda  = loop_n_phys - loop_core_end;
             const int n_total = loop_n_phys + (loop_passes - 1) * n_core + (loop_use_cd ? n_coda : 0);
-            GGML_ASSERT(n_total <= (int) LLAMA_MAX_LAYERS);
+            if (n_total > (int) LLAMA_MAX_LAYERS) {
+                throw std::runtime_error(
+                    "MINICPM5_LOOP_ADAPTER: expanded layer count (" + std::to_string(n_total) +
+                    ") exceeds LLAMA_MAX_LAYERS (" + std::to_string(LLAMA_MAX_LAYERS) + ")");
+            }
 
             auto copy_layer_hparams = [&](int dst, int src) {
                 hparams.n_head_arr[dst]        = hparams.n_head_arr[src];
@@ -1156,111 +970,43 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
             }
         }
 
+        // Release validated snapshot via RAII on all exits (success or throw) after section 3 parsing.
+        struct ScopedSnapshotClear {
+            std::vector<uint8_t> & buf;
+            ~ScopedSnapshotClear() {
+                buf.clear();
+                buf.shrink_to_fit();
+            }
+        } snapshot_guard{ loop_v2_snapshot };
+
         // Load .kloop (legacy KLOOP4 v4 or KLOP v1/v2) tensors strictly from the validated single-open snapshot
-        if (loop_v2_snapshot.empty()) {
-            throw std::runtime_error("MINICPM5_LOOP_ADAPTER: missing validated adapter snapshot for " + loop_adapter_path);
-        }
-        std::istringstream in(
-            std::string(reinterpret_cast<const char *>(loop_v2_snapshot.data()), loop_v2_snapshot.size()),
-            std::ios::binary);
-        bool is_legacy_v4 = false;
-        const kloop_v2_header hdr = read_kloop_header_stream(in, loop_adapter_path, is_legacy_v4);
-        validate_kloop_v2_header_bounds(
-            hdr, is_legacy_v4, (int64_t) hparams.n_embd, loop_n_phys,
-            hparams.n_expert, loop_v2_snapshot.size(), "MINICPM5_LOOP_ADAPTER");
-        // Release raw snapshot bytes once parsed into stream
+        const auto parsed = kyanite::kloop_v2::parse_snapshot(
+            loop_v2_snapshot, loop_adapter_path, (int64_t) hparams.n_embd, loop_n_phys,
+            hparams.n_layer_dense_lead, hparams.n_expert, "MINICPM5_LOOP_ADAPTER");
+        const auto & hdr                   = parsed.hdr;
+        const int64_t D                    = (int64_t) hdr.hidden_size;
+        const int64_t R                    = (int64_t) hdr.mixer_rank;
+        const size_t  n_mix                = parsed.mixers.size();
+        const int     n_pass_slots         = parsed.n_pass_slots;
+        const bool    has_pass_scales      = parsed.has_pass_scales;
+        const bool    has_router_bias      = parsed.has_router_bias;
+        const bool    has_router_lora      = parsed.has_router_lora;
+        const bool    has_halting_head     = parsed.has_halting_head;
+        const auto &  blobs                = parsed.mixers;
+        const auto &  raw_moe_layer_ids    = parsed.moe_layer_ids;
+        const auto &  raw_router_bias      = parsed.router_bias;
+        const auto &  raw_router_lora_down = parsed.router_lora_down;
+        const auto &  raw_router_lora_up   = parsed.router_lora_up;
+        const auto &  raw_halt_norm        = parsed.halt_norm;
+        const auto &  raw_halt_proj_w      = parsed.halt_proj_w;
+        const auto &  raw_halt_proj_b      = parsed.halt_proj_b;
+        const int64_t n_moe_l              = (int64_t) hdr.num_moe_layers;
+        const int64_t n_exp                = (int64_t) hdr.num_experts;
+        const int64_t r_rank               = (int64_t) hdr.router_delta_rank;
+
+        // Release snapshot only after all sections are fully deserialized and validated.
         loop_v2_snapshot.clear();
         loop_v2_snapshot.shrink_to_fit();
-
-        const int64_t D            = (int64_t) hdr.hidden_size;
-        const int64_t R            = (int64_t) hdr.mixer_rank;
-        const size_t  n_mix        = (size_t) hdr.n_mixers;
-        const int     n_pass_slots = std::max(1, (int) hdr.max_passes - 1);
-
-        const bool has_pass_scales  = !is_legacy_v4 && hdr.version >= 2 && ((hdr.flags & MINICPM5_KLOOP_FLAG_HAS_PASS_SCALES) != 0);
-        const bool has_router_bias  = !is_legacy_v4 && hdr.version >= 2 && ((hdr.flags & MINICPM5_KLOOP_FLAG_HAS_ROUTER_BIAS) != 0)
-                                      && hdr.num_moe_layers > 0 && hdr.num_experts > 0;
-        const bool has_router_lora  = has_router_bias && ((hdr.flags & MINICPM5_KLOOP_FLAG_HAS_ROUTER_LORA) != 0)
-                                      && hdr.router_delta_rank > 0;
-        const bool has_halting_head = !is_legacy_v4 && hdr.version >= 2 && ((hdr.flags & MINICPM5_KLOOP_FLAG_HAS_HALTING_HEAD) != 0);
-
-        // Section 1: Open-Channel mixers (+ optional per-pass scales)
-        struct raw_mixer_blob {
-            int32_t            layer_id;
-            float              tanh_ds;
-            std::vector<float> norm_h;
-            std::vector<float> norm_s;
-            std::vector<float> w_down;
-            std::vector<float> w_up;
-            std::vector<float> tanh_gate;
-            std::vector<float> pass_scales;
-        };
-        std::vector<raw_mixer_blob> blobs(n_mix);
-        for (size_t m = 0; m < n_mix; ++m) {
-            auto & b = blobs[m];
-            in.read(reinterpret_cast<char *>(&b.layer_id), sizeof(b.layer_id));
-            in.read(reinterpret_cast<char *>(&b.tanh_ds),  sizeof(b.tanh_ds));
-            b.norm_h.resize((size_t) D);
-            b.norm_s.resize((size_t) D);
-            b.w_down.resize((size_t) (R * 2 * D));
-            b.w_up.resize((size_t) (D * R));
-            b.tanh_gate.resize((size_t) D);
-            in.read(reinterpret_cast<char *>(b.norm_h.data()),    (std::streamsize) (b.norm_h.size()    * sizeof(float)));
-            in.read(reinterpret_cast<char *>(b.norm_s.data()),    (std::streamsize) (b.norm_s.size()    * sizeof(float)));
-            in.read(reinterpret_cast<char *>(b.w_down.data()),    (std::streamsize) (b.w_down.size()    * sizeof(float)));
-            in.read(reinterpret_cast<char *>(b.w_up.data()),      (std::streamsize) (b.w_up.size()      * sizeof(float)));
-            in.read(reinterpret_cast<char *>(b.tanh_gate.data()), (std::streamsize) (b.tanh_gate.size() * sizeof(float)));
-            if (has_pass_scales) {
-                b.pass_scales.resize((size_t) n_pass_slots);
-                in.read(reinterpret_cast<char *>(b.pass_scales.data()), (std::streamsize) (b.pass_scales.size() * sizeof(float)));
-            }
-            if (!in) {
-                throw std::runtime_error("MINICPM5_LOOP_ADAPTER: truncated mixer data in " + loop_adapter_path);
-            }
-        }
-
-        // Section 2: Pass-Conditioned MoE Router Deltas (bias + optional rank-r LoRA)
-        std::vector<int32_t> raw_moe_layer_ids;
-        std::vector<float>   raw_router_bias;
-        std::vector<float>   raw_router_lora_down;
-        std::vector<float>   raw_router_lora_up;
-        const int64_t n_moe_l  = (int64_t) hdr.num_moe_layers;
-        const int64_t n_exp    = (int64_t) hdr.num_experts;
-        const int64_t r_rank   = (int64_t) hdr.router_delta_rank;
-        if (has_router_bias) {
-            if (n_exp != (int64_t) hparams.n_expert) {
-                throw std::runtime_error("MINICPM5_LOOP_ADAPTER: router num_experts mismatch");
-            }
-            raw_moe_layer_ids.resize((size_t) n_moe_l);
-            raw_router_bias.resize((size_t) (n_pass_slots * n_moe_l * n_exp));
-            in.read(reinterpret_cast<char *>(raw_moe_layer_ids.data()), (std::streamsize) (raw_moe_layer_ids.size() * sizeof(int32_t)));
-            in.read(reinterpret_cast<char *>(raw_router_bias.data()),   (std::streamsize) (raw_router_bias.size()   * sizeof(float)));
-            if (has_router_lora) {
-                raw_router_lora_down.resize((size_t) (n_pass_slots * r_rank * D));
-                raw_router_lora_up.resize((size_t) (n_pass_slots * n_moe_l * n_exp * r_rank));
-                in.read(reinterpret_cast<char *>(raw_router_lora_down.data()), (std::streamsize) (raw_router_lora_down.size() * sizeof(float)));
-                in.read(reinterpret_cast<char *>(raw_router_lora_up.data()),   (std::streamsize) (raw_router_lora_up.size()   * sizeof(float)));
-            }
-            if (!in) {
-                throw std::runtime_error("MINICPM5_LOOP_ADAPTER: truncated router delta data in " + loop_adapter_path);
-            }
-        }
-
-        // Section 3: Optional Ouro Halting Head
-        std::vector<float> raw_halt_norm;
-        std::vector<float> raw_halt_proj_w;
-        std::vector<float> raw_halt_proj_b;
-        if (has_halting_head) {
-            raw_halt_norm.resize((size_t) D);
-            raw_halt_proj_w.resize((size_t) D);
-            raw_halt_proj_b.resize(1);
-            in.read(reinterpret_cast<char *>(raw_halt_norm.data()),   (std::streamsize) (raw_halt_norm.size()   * sizeof(float)));
-            in.read(reinterpret_cast<char *>(raw_halt_proj_w.data()), (std::streamsize) (raw_halt_proj_w.size() * sizeof(float)));
-            in.read(reinterpret_cast<char *>(raw_halt_proj_b.data()), (std::streamsize) (raw_halt_proj_b.size() * sizeof(float)));
-            if (!in) {
-                throw std::runtime_error("MINICPM5_LOOP_ADAPTER: truncated halting head data in " + loop_adapter_path);
-            }
-        }
 
         const size_t n_tensors =
             n_mix * 5

@@ -8,10 +8,14 @@
 #include "../tools/server/server-slot-sched.h"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <regex>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1261,6 +1265,76 @@ static void test_server_slot_sched_kloop_v3_preempt_isolation(testing & t) {
     });
 }
 
+static void test_mesh_ssrf_vectors(testing & t) {
+    const std::vector<std::string> candidates = {
+        "tests/mesh_ssrf_vectors.json",
+        "../tests/mesh_ssrf_vectors.json",
+        "../../tests/mesh_ssrf_vectors.json",
+    };
+    std::string raw;
+    for (const auto & p : candidates) {
+        std::ifstream ifs(p, std::ios::binary);
+        if (ifs.is_open()) {
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            raw = oss.str();
+            break;
+        }
+    }
+    t.assert_true("loaded tests/mesh_ssrf_vectors.json", !raw.empty());
+    if (raw.empty()) {
+        return;
+    }
+
+    const auto doc = json::parse(raw);
+    auto is_ip_literal = [](const std::string & s) -> bool {
+        unsigned char buf[16];
+        return inet_pton(AF_INET, s.c_str(), buf) == 1 || inet_pton(AF_INET6, s.c_str(), buf) == 1;
+    };
+
+    size_t allowed_ip_checked = 0;
+    for (const auto & item : doc.at("allowed_hosts")) {
+        const std::string input = item.at("input").get<std::string>();
+        if (is_ip_literal(input)) {
+            t.assert_true("allowed mesh IP is non-public: " + input, !server_addr_is_public(input));
+            ++allowed_ip_checked;
+        }
+    }
+    t.assert_true("checked allowed IP literals", allowed_ip_checked >= 8);
+
+    size_t rejected_checked = 0;
+    for (const auto & item : doc.at("rejected_hosts")) {
+        const std::string bad = item.get<std::string>();
+        const bool has_bad_char = bad.empty() || bad.find('%') != std::string::npos ||
+            bad.find_first_of("\r\n\t /\\@#?") != std::string::npos;
+        if (has_bad_char) {
+            bool threw = false;
+            try {
+                (void) server_resolve_public_addr(bad, false);
+            } catch (const std::invalid_argument &) {
+                threw = true;
+            }
+            t.assert_true("server_resolve_public_addr rejects malformed host: " + bad, threw);
+            if (bad.find('%') != std::string::npos) {
+                t.assert_true("server_addr_is_public rejects scoped/encoded host: " + bad, !server_addr_is_public(bad));
+            }
+            ++rejected_checked;
+        } else if (is_ip_literal(bad)) {
+            // In server_addr_is_public: metadata/link-local/unspecified/multicast MUST be non-public;
+            // public IPs (8.8.8.8, 1.1.1.1, ::ffff:8.8.8.8, non-CGNAT 100.63/100.128) MUST be public.
+            const bool is_pub = server_addr_is_public(bad);
+            if (bad == "8.8.8.8" || bad == "1.1.1.1" || bad == "::ffff:8.8.8.8" ||
+                bad == "100.63.255.255" || bad == "100.128.0.1" || bad == "fd:1::1") {
+                t.assert_true("public IP classified public: " + bad, is_pub);
+            } else {
+                t.assert_true("special-use IP classified non-public: " + bad, !is_pub);
+            }
+            ++rejected_checked;
+        }
+    }
+    t.assert_true("checked rejected SSRF vectors", rejected_checked >= 15);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1281,6 +1355,7 @@ int main(int argc, char ** argv) {
     t.test("server_prompt_reuse", test_server_prompt_reuse);
     t.test("server_slot_sched_paused", test_server_slot_sched_paused);
     t.test("server_slot_sched_kloop_v3_preempt_isolation", test_server_slot_sched_kloop_v3_preempt_isolation);
+    t.test("mesh_ssrf_vectors", test_mesh_ssrf_vectors);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_response_terminate", test_server_response_terminate);
     t.test("server_queue_deferred_order", test_server_queue_deferred_order);

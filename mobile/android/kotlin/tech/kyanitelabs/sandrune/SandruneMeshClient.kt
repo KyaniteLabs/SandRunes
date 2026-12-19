@@ -163,7 +163,7 @@ object SandruneMeshValidator {
         require(addr is Inet6Address) { "Invalid IPv6 literal: $host" }
         val bytes = addr.address
         require(bytes.size == 16) { "Invalid IPv6 byte length" }
-        val canon = (addr.hostAddress ?: host).substringBefore('%').lowercase()
+        val canon = formatIpv6Rfc5952(bytes)
         // Reject unspecified (::) and multicast (ff00::/8)
         require(!addr.isAnyLocalAddress && !addr.isMulticastAddress) { "Multicast/unspecified IPv6 rejected: $canon" }
         if (addr.isLoopbackAddress) return canon to MeshTransport.LOOPBACK
@@ -239,6 +239,53 @@ object SandruneMeshValidator {
             transport = transport,
             hostHeader = hostHeader
         )
+    }
+
+    private fun formatIpv6Rfc5952(bytes: ByteArray): String {
+        val h = IntArray(8) { i ->
+            ((bytes[i * 2].toInt() and 0xff) shl 8) or (bytes[i * 2 + 1].toInt() and 0xff)
+        }
+        var bestStart = -1
+        var bestLen = 0
+        var curStart = -1
+        var curLen = 0
+        for (i in 0 until 8) {
+            if (h[i] == 0) {
+                if (curStart == -1) {
+                    curStart = i
+                    curLen = 1
+                } else {
+                    curLen++
+                }
+                if (curLen > bestLen) {
+                    bestStart = curStart
+                    bestLen = curLen
+                }
+            } else {
+                curStart = -1
+                curLen = 0
+            }
+        }
+        if (bestLen < 2) {
+            bestStart = -1
+            bestLen = 0
+        }
+        val sb = StringBuilder()
+        var i = 0
+        while (i < 8) {
+            if (i == bestStart) {
+                sb.append("::")
+                i += bestLen
+                if (i >= 8) break
+            } else {
+                if (sb.isNotEmpty() && sb[sb.length - 1] != ':') {
+                    sb.append(':')
+                }
+                sb.append(h[i].toString(16))
+                i++
+            }
+        }
+        return sb.toString()
     }
 
     private fun parseIpv4(host: String): IntArray? {

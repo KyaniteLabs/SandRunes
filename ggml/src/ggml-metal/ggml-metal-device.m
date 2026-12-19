@@ -1113,20 +1113,56 @@ const char * ggml_metal_device_id_token(enum ggml_metal_device_id id) {
     return "GGML_METAL_DEVICE_GENERIC";
 }
 
-static bool ggml_metal_env_resolve_pair(const char * disable_name, const char * enable_name, bool default_val) {
-    const char * env_disable = getenv(disable_name);
-    const char * env_enable  = getenv(enable_name);
+static bool ggml_metal_ascii_ieq(const char * a, const char * b) {
+    while (*a != '\0' && *b != '\0') {
+        unsigned char ca = (unsigned char) *a++;
+        unsigned char cb = (unsigned char) *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char) (ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char) (cb + ('a' - 'A'));
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return *a == '\0' && *b == '\0';
+}
 
-    if (env_disable != NULL && env_enable != NULL) {
-        GGML_LOG_WARN("%s: both %s and %s are set; %s takes precedence\n",
+static int ggml_metal_env_parse_tristate(const char * name) {
+    const char * env = getenv(name);
+    if (env == NULL || env[0] == '\0') {
+        return -1;
+    }
+    if (ggml_metal_ascii_ieq(env, "0") || ggml_metal_ascii_ieq(env, "false") ||
+        ggml_metal_ascii_ieq(env, "no") || ggml_metal_ascii_ieq(env, "off")) {
+        return 0;
+    }
+    if (ggml_metal_ascii_ieq(env, "1") || ggml_metal_ascii_ieq(env, "true") ||
+        ggml_metal_ascii_ieq(env, "yes") || ggml_metal_ascii_ieq(env, "on")) {
+        return 1;
+    }
+    GGML_LOG_WARN("%s: ignoring invalid %s=%s (expected 0/1/false/true)\n", __func__, name, env);
+    return -1;
+}
+
+static bool ggml_metal_env_resolve_pair(const char * disable_name, const char * enable_name, bool default_val) {
+    const int dis = ggml_metal_env_parse_tristate(disable_name);
+    const int ena = ggml_metal_env_parse_tristate(enable_name);
+
+    if (dis == 1 && ena == 1) {
+        GGML_LOG_WARN("%s: both %s and %s are enabled; %s takes precedence\n",
                       __func__, disable_name, enable_name, disable_name);
         return false;
     }
-    if (env_disable != NULL) {
+    if (dis == 1) {
         return false;
     }
-    if (env_enable != NULL) {
+    if (ena == 1) {
         return true;
+    }
+    if (dis == 0) {
+        return true;
+    }
+    if (ena == 0) {
+        return false;
     }
     return default_val;
 }

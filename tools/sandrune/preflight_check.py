@@ -28,13 +28,8 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-# Files with pre-existing pyflakes unused imports outside Wave 2A scope (tracked for follow-up).
-PYFLAKES_PENDING_CLEANUP = (
-    "tools/sandrune/m3_geom_kv/codecs.py",
-    "tools/sandrune/m3_geom_kv/eval_m3.py",
-    "tools/sandrune/m3_geom_kv/run_colab_m3.py",
-    "tools/sandrune/m3_geom_kv/test_m3_unit.py",
-)
+# Pre-existing pyflakes deferred cleanup list (kept empty; all files must pass cleanly).
+PYFLAKES_PENDING_CLEANUP: tuple[str, ...] = ()
 
 
 def discover_py_files() -> list[Path]:
@@ -342,26 +337,60 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
         def _body_exits(stmts: list[ast.stmt]) -> bool:
             return bool(stmts) and isinstance(stmts[-1], (ast.Return, ast.Raise))
 
-        def _has_entry_guard(fn: ast.FunctionDef | None, max_stmt_idx: int, targets: set[str], allow_raise_only: bool = False) -> bool:
+        def _is_negated_target(expr: ast.expr, targets: set[str]) -> bool:
+            if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+                return _has_name_or_attr(expr.operand, targets)
+            return False
+
+        def _is_ineq_target(expr: ast.expr, targets: set[str]) -> bool:
+            for sub in ast.walk(expr):
+                if isinstance(sub, ast.Compare) and _has_name_or_attr(sub.left, targets):
+                    if any(isinstance(op, ast.NotEq) for op in sub.ops):
+                        return True
+            return False
+
+        def _has_entry_guard(
+            fn: ast.FunctionDef | None,
+            max_stmt_idx: int,
+            targets: set[str],
+            allow_raise_only: bool = False,
+            require_negated: bool = False,
+            require_neq: bool = False,
+        ) -> bool:
             if fn is None:
                 return False
             for stmt in _non_doc_body(fn)[:max_stmt_idx]:
-                if isinstance(stmt, ast.If) and _has_name_or_attr(stmt.test, targets):
+                if isinstance(stmt, ast.If):
+                    if require_negated:
+                        matched = _is_negated_target(stmt.test, targets)
+                    elif require_neq:
+                        matched = _is_ineq_target(stmt.test, targets)
+                    else:
+                        matched = _has_name_or_attr(stmt.test, targets)
+                    if not matched:
+                        continue
                     if allow_raise_only:
-                        if isinstance(stmt.body[-1], ast.Raise):
+                        if stmt.body and isinstance(stmt.body[-1], ast.Raise):
                             return True
                     elif _body_exits(stmt.body):
                         return True
             return False
 
         ui_issues: list[str] = []
-        if not _has_entry_guard(fn_nodes.get("create_ui_server"), 4, {"_is_loopback_bind_host"}, allow_raise_only=True):
-            ui_issues.append("create_ui_server missing early _is_loopback_bind_host raise guard")
+        if not _has_entry_guard(
+            fn_nodes.get("create_ui_server"), 4, {"_is_loopback_bind_host"},
+            allow_raise_only=True, require_negated=True,
+        ):
+            ui_issues.append("create_ui_server missing early 'if not _is_loopback_bind_host' raise guard")
         for handler in ("_handle_read", "_handle_code_post", "_handle_chat_stream", "_handle_peers_post"):
-            if not _has_entry_guard(fn_nodes.get(handler), 1, {"_is_loopback_peer"}):
-                ui_issues.append(f"{handler} missing first-statement _is_loopback_peer return guard")
-        if not _has_entry_guard(fn_nodes.get("_handle_stt"), 3, {"client_address"}):
-            ui_issues.append("_handle_stt missing early client_address return guard")
+            if not _has_entry_guard(
+                fn_nodes.get(handler), 1, {"_is_loopback_peer"}, require_negated=True,
+            ):
+                ui_issues.append(f"{handler} missing first-statement 'if not _is_loopback_peer' return guard")
+        if not _has_entry_guard(
+            fn_nodes.get("_handle_stt"), 3, {"client_address"}, require_neq=True,
+        ):
+            ui_issues.append("_handle_stt missing early 'client_address != ...' return guard")
         if ui_issues:
             fail(errors, "ui_server.py loopback entry-guard check failed: " + "; ".join(ui_issues))
         else:
@@ -377,21 +406,101 @@ def check_structural_invariants(errors: list[str], pkg_ver: str | None) -> None:
             ok(f"AGENTS.md size OK ({sz} bytes <= 25000)")
 
 
+def _strip_c_comments(src: str) -> str:
+    """Strip C/C++/ObjC line and block comments while preserving line breaks."""
+    def _repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok.startswith(("/*", "//")):
+            return "\n" * tok.count("\n")
+        return tok
+    return re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', _repl, src, flags=re.S)
+
+
 def check_cross_layer_invariants(errors: list[str], strict_invariants: bool = False) -> None:
-    # 1. Hard gate: zero raw assert() in ggml/src/ggml-metal/ (P2-25 Metal leg)
-    metal_dir = REPO / "ggml/src/ggml-metal"
-    if metal_dir.is_dir():
-        metal_asserts: list[str] = []
-        raw_assert_pat = re.compile(r"\bassert\s*\(")
-        for p in sorted(metal_dir.iterdir()):
-            if p.suffix in (".c", ".cpp", ".h", ".m", ".mm"):
-                for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+    raw_assert_pat = re.compile(r"\bassert\s*\(")
+    env_mut_pat = re.compile(r"\b(?:setenv|unsetenv)\s*\(")
+    unsafe_num_pat = re.compile(r"\b(?:atoi|stoi|stoul)\s*\(|\bstrtof\s*\([^,]+,\s*nullptr\s*\)")
+
+    # 1. Hard gate: zero raw assert() in SandRunes-owned C++/ObjC++/Metal (ggml-metal + src/models + mobile)
+    owned_assert_dirs = (
+        REPO / "ggml/src/ggml-metal",
+        REPO / "src/models",
+        REPO / "mobile/android/jni",
+        REPO / "mobile/ios/src",
+    )
+    owned_asserts: list[str] = []
+    for d in owned_assert_dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.iterdir()):
+            if p.suffix in (".c", ".cpp", ".h", ".hpp", ".m", ".mm"):
+                clean = _strip_c_comments(p.read_text(encoding="utf-8", errors="ignore"))
+                for lineno, line in enumerate(clean.splitlines(), 1):
                     if raw_assert_pat.search(line):
-                        metal_asserts.append(f"{p.name}:{lineno}")
-        if metal_asserts:
-            fail(errors, f"Raw assert() found in ggml-metal (use GGML_ASSERT): {', '.join(metal_asserts[:10])}")
-        else:
-            ok("ggml-metal has 0 raw assert() calls")
+                        owned_asserts.append(f"{p.relative_to(REPO)}:{lineno}")
+    if owned_asserts:
+        fail(errors, f"Raw assert() found in SandRunes-owned C++/ObjC++/Metal (use GGML_ASSERT): {', '.join(owned_asserts[:10])}")
+    else:
+        ok("SandRunes-owned C++/ObjC++/Metal have 0 raw assert() calls")
+
+    # 1b. Hard gate: zero setenv()/unsetenv() in library & mobile native paths
+    env_mut_hits: list[str] = []
+    for d in (REPO / "src", REPO / "mobile/android/jni", REPO / "mobile/ios/src", REPO / "ggml/src/ggml-metal"):
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*")):
+            if p.is_file() and p.suffix in (".c", ".cpp", ".h", ".hpp", ".m", ".mm"):
+                clean = _strip_c_comments(p.read_text(encoding="utf-8", errors="ignore"))
+                for lineno, line in enumerate(clean.splitlines(), 1):
+                    if env_mut_pat.search(line):
+                        env_mut_hits.append(f"{p.relative_to(REPO)}:{lineno}")
+    if env_mut_hits:
+        fail(errors, f"setenv()/unsetenv() forbidden in library/mobile paths: {', '.join(env_mut_hits[:10])}")
+    else:
+        ok("Library and mobile native paths have 0 setenv()/unsetenv() calls")
+
+    # 1c. Hard gate: zero unguarded atoi/stoi/stoul/strtof(..., nullptr) in SandRunes-owned adapter & mobile files
+    owned_parse_files = (
+        REPO / "src/models/kloop_v2_loader.hpp",
+        REPO / "src/models/lfm2moe.cpp",
+        REPO / "src/models/minicpm5-moe.cpp",
+        REPO / "src/models/minicpm5-kloop-v3.cpp",
+        REPO / "src/models/kyanite_engram_v2.hpp",
+        REPO / "mobile/android/jni/sandrune_jni.cpp",
+        REPO / "mobile/ios/src/sandrune_ios.mm",
+    )
+    parse_hits: list[str] = []
+    for p in owned_parse_files:
+        if not p.is_file():
+            continue
+        clean = _strip_c_comments(p.read_text(encoding="utf-8", errors="ignore"))
+        for lineno, line in enumerate(clean.splitlines(), 1):
+            if unsafe_num_pat.search(line):
+                parse_hits.append(f"{p.relative_to(REPO)}:{lineno}")
+    if parse_hits:
+        fail(errors, f"Unguarded atoi/stoi/stoul/strtof found in SandRunes-owned code: {', '.join(parse_hits[:10])}")
+    else:
+        ok("SandRunes-owned adapter/mobile files have 0 unguarded atoi/stoi/stoul/strtof calls")
+
+    # 1d. Hard gate: zero raw std::ifstream in POSIX-path adapter loaders (use O_NOFOLLOW snapshot loader)
+    ifstream_hits: list[str] = []
+    for rel in (
+        "src/models/kloop_v2_loader.hpp",
+        "src/models/lfm2moe.cpp",
+        "src/models/minicpm5-moe.cpp",
+        "src/models/kyanite_engram_v2.hpp",
+    ):
+        p = REPO / rel
+        if not p.is_file():
+            continue
+        clean = _strip_c_comments(p.read_text(encoding="utf-8", errors="ignore"))
+        for lineno, line in enumerate(clean.splitlines(), 1):
+            if "std::ifstream" in line:
+                ifstream_hits.append(f"{rel}:{lineno}")
+    if ifstream_hits:
+        fail(errors, f"Raw std::ifstream found in adapter loader (use O_NOFOLLOW snapshot): {', '.join(ifstream_hits[:10])}")
+    else:
+        ok("Adapter loaders have 0 raw std::ifstream calls")
 
     # 2. Hard gate: zero -DNDEBUG-strippable assert()/pack_assert() added in Mesa Honeykrisp patch (D2-01/P2-08)
     mesa_patch = REPO / "docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch"
@@ -510,11 +619,13 @@ def check_cross_layer_invariants(errors: list[str], strict_invariants: bool = Fa
             ok("mobile/ios/src/ThermalGate.hpp synchronized with std::mutex")
     sm_sched = REPO / "tools/server/server-models-sched.cpp"
     if sm_sched.is_file():
-        sm_txt = sm_sched.read_text(encoding="utf-8")
-        if "models.cv.wait(" in sm_txt and "models.cv.wait_for(" not in sm_txt:
-            warn_or_fail(errors, strict_invariants, "tools/server/server-models-sched.cpp uses unbounded models.cv.wait() (D4-01, pending t3-fix-runtime)")
+        sm_txt = _strip_c_comments(sm_sched.read_text(encoding="utf-8"))
+        has_unbounded = "models.cv.wait(" in sm_txt
+        has_bounded = ("models.cv.wait_for(" in sm_txt) or ("models.cv.wait_until(" in sm_txt)
+        if has_unbounded or not has_bounded:
+            warn_or_fail(errors, strict_invariants, "tools/server/server-models-sched.cpp uses unbounded models.cv.wait() (use wait_for/wait_until)")
         else:
-            ok("tools/server/server-models-sched.cpp uses bounded wait_for()")
+            ok("tools/server/server-models-sched.cpp uses bounded wait_for()/wait_until()")
 
 
 def check_git_diff_and_ascii(errors: list[str], base: str) -> None:

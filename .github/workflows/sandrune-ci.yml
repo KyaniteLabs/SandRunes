@@ -21,10 +21,18 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install verification dependencies
-        run: python -m pip install --upgrade pip z3-solver hypothesis sympy numpy pyflakes
+      - name: Install shader validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslc spirv-tools
+          glslc --version
+          spirv-val --version
+          spirv-opt --version
 
-      - name: Lint CLI, TUI, PKGBUILD & Structural Preflight Gates
+      - name: Install verification dependencies
+        run: python -m pip install --upgrade pip pytest z3-solver hypothesis sympy numpy pyflakes
+
+      - name: Lint CLI, TUI, PKGBUILD, Strict Preflight & Formal Gates
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
@@ -40,48 +48,27 @@ jobs:
             fi
           fi
           echo "Using preflight --base $BASE_REF"
-          python tools/sandrune/preflight_check.py --skip-formal --require-tools --base "$BASE_REF"
+          python tools/sandrune/preflight_check.py --strict-invariants --require-tools --base "$BASE_REF"
           python tools/sandrune/sandrune-tui --once
 
-      - name: Verify TUI, Web GUI, Code Mode, Recommender, Roofline, Evolve, KLoop & Mobile Gates
+      - name: Auto-discover and run all Python test suites
         run: |
-          python3 -m unittest -v \
-            tools/sandrune/test_sandrune_ui_and_tui.py \
-            tools/sandrune/test_ui_code_mode.py \
-            tools/sandrune/test_mesh.py \
-            tools/sandrune/test_unified_chat_and_mcp.py \
-            tools/sandrune/test_local_stt.py \
-            tools/sandrune/test_code_mode.py \
-            tools/sandrune/test_model_recommender.py \
-            tools/sandrune/test_inference_levers.py \
-            tools/sandrune/test_bench_matrix.py \
-            tools/sandrune/test_bench_cuda_roof.py \
-            tools/sandrune/test_bench_metal_roof.py \
-            tools/sandrune/test_bench_memory_roof.py \
-            tools/sandrune/test_android_portability.py \
-            tools/sandrune/test_ios_portability.py \
-            tools/sandrune/test_windows_portability.py \
-            tools/sandrune/test_kloop_v3_cli.py \
-            tools/sandrune/test_kloop_v3_server.py \
-            tools/sandrune/test_gdn_chunk_oracle.py \
-            tools/sandrune/test_moe_flashqla.py \
-            tools/sandrune/test_mtp_tvd_audit.py \
-            tools/sandrune/test_mtp_varlen_scheduler.py \
-            tools/sandrune/test_mtp_vocab_map.py \
-            tools/sandrune/test_sandrune_evolve.py \
-            tools/sandrune/evolve/test_auto_tune.py \
-            tools/sandrune/evolve/test_blind_devices.py \
-            tools/sandrune/evolve/test_bootstrap_evolve.py \
-            tools/sandrune/evolve/test_cuda_evolve.py \
-            tools/sandrune/m3_geom_kv/test_m35_sph_discquant.py \
-            tools/sandrune/verify_spirv/test_cert_checker.py \
-            tools/sandrune/verify_spirv/test_event_verifier.py \
-            tools/sandrune/verify_spirv/test_stack1_dag_cross_stage.py \
-            mobile/tests/test_mobile_v41_ui.py
-          if [ -f tools/sandrune/test_tui_design.py ]; then
-            python3 -m unittest -v tools/sandrune/test_tui_design.py
-          fi
-          c++ -std=c++17 -Wall -Wextra -Werror mobile/ios/Tests/Native/thermal.cpp -o /tmp/test_thermal && /tmp/test_thermal && rm -f /tmp/test_thermal
+          mapfile -t UNIT_TESTS < <(
+            find tools/sandrune mobile/tests -name 'test_*.py' \
+              ! -path 'tools/sandrune/m3_geom_kv/test_m3_unit.py' \
+              ! -path 'tools/sandrune/evolve/test_baremetal_cpu_eval.py' \
+              | sort
+          )
+          echo "Running ${#UNIT_TESTS[@]} auto-discovered unittest modules"
+          python3 -m unittest -v "${UNIT_TESTS[@]}"
+          c++ -std=c++17 -O1 -g -fsanitize=thread -pthread -Wall -Wextra -Werror \
+            mobile/ios/Tests/Native/thermal.cpp -o /tmp/test_thermal_tsan && setarch "$(uname -m)" -R /tmp/test_thermal_tsan && rm -f /tmp/test_thermal_tsan
+
+      - name: Run m3_geom_kv unit tests (CPU torch)
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install transformers
+          PYTHONPATH="tools/sandrune:." pytest -v tools/sandrune/m3_geom_kv/test_m3_unit.py
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -117,30 +104,6 @@ jobs:
               raise SystemExit(f"TasteCheck {audit['verdict']}, review {issues}")
           PY
 
-      - name: Run 14/14 formal verification, shader proof scripts & Hypothesis CLI fuzz suite
-        run: |
-          python tools/sandrune/verify_formal.py
-          for script in \
-            tools/sandrune/verify_fwht_kq.py \
-            tools/sandrune/verify_q4_0_sb8.py \
-            tools/sandrune/verify_q5_0_fp16.py \
-            tools/sandrune/verify_iq3_dp4a.py \
-            tools/sandrune/verify_mxfp4_sb16.py \
-            tools/sandrune/verify_batch3.py \
-            tools/sandrune/verify_gdn_chunk16.py \
-            tools/sandrune/verify_agx_pipeline.py \
-            tools/sandrune/verify_vk_fusion.py \
-            tools/sandrune/verify_qwen4_1m_wins.py; do
-            if [ "$script" = "tools/sandrune/verify_agx_pipeline.py" ]; then
-              if ! command -v glslc >/dev/null || ! command -v spirv-val >/dev/null || ! command -v spirv-opt >/dev/null; then
-                echo "=== SKIP $script (glslc/spirv-val/spirv-opt unavailable on runner) ==="
-                continue
-              fi
-            fi
-            echo "=== Running $script ==="
-            python "$script"
-          done
-
       - name: Verify documentation links & recipe syntax
         run: |
           python - <<'EOF'
@@ -168,3 +131,47 @@ jobs:
                   assert target.exists(), f"Broken local link in {f}: {u}"
           print("ALL_DOCS_AND_RECIPES_OK")
           EOF
+
+  cpp-sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Install C++ build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libcurl4-openssl-dev
+
+      - name: Run standalone Engram v2 & ThermalGate sanitizers (ASan/UBSan + TSan)
+        run: |
+          c++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Isrc/models tests/test-kyanite-engram-v2.cpp -pthread -o /tmp/test_engram_asan
+          /tmp/test_engram_asan
+          c++ -std=c++17 -O1 -g -fsanitize=thread -fno-omit-frame-pointer \
+            -Isrc/models tests/test-kyanite-engram-v2.cpp -pthread -o /tmp/test_engram_tsan
+          setarch "$(uname -m)" -R /tmp/test_engram_tsan
+          c++ -std=c++17 -O1 -g -fsanitize=thread -pthread -Wall -Wextra -Werror \
+            mobile/ios/Tests/Native/thermal.cpp -o /tmp/test_thermal_tsan
+          setarch "$(uname -m)" -R /tmp/test_thermal_tsan
+          rm -f /tmp/test_engram_asan /tmp/test_engram_tsan /tmp/test_thermal_tsan
+
+      - name: Build & run targeted C++ tests with ASan/UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          cmake -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DGGML_VULKAN=OFF \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build-asan -j "$(nproc)" --target \
+            test-minicpm5-compounding-loop test-kv-cache test-server-component
+          ./build-asan/bin/test-kv-cache
+          ./build-asan/bin/test-server-component
+          ./build-asan/bin/test-minicpm5-compounding-loop

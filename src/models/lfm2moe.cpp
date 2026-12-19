@@ -15,248 +15,8 @@
 #include <sstream>
 #include <stdexcept>
 #include "minicpm5-kloop-v3.h"
+#include "kloop_v2_loader.hpp"
 #include "sandrune_io.hpp"
-#include <unordered_set>
-
-namespace {
-
-// Legacy 40-byte KLOOP4 (v4) header: struct.pack("<8sIIIIIIII", ...)
-struct kloop_legacy_v4_header {
-    char     magic[8];
-    uint32_t version;
-    uint32_t hidden_size;
-    uint32_t core_start;
-    uint32_t core_end;
-    uint32_t mixer_rank;
-    uint32_t delta_rms_match;
-    uint32_t n_mixers;
-    uint32_t reserved;
-};
-static_assert(sizeof(kloop_legacy_v4_header) == 40, "kloop_legacy_v4_header must be 40 bytes");
-
-// Canonical 64-byte KLOP v1/v2 header: exact bit-for-bit match with
-// v5/convert_loop_to_kloop_v2.py HEADER_FMT = "<4sIIIIIIIIIIIIfII"
-struct kloop_v2_header {
-    char     magic[4];          // "KLOP"
-    uint32_t version;           // 1 or 2 (or 4 when normalized from legacy KLOOP4)
-    uint32_t flags;             // bitmask of kloop_flags
-    uint32_t hidden_size;       // e.g. 2048
-    uint32_t core_start;        // e.g. 3 (8B) or 5 (24B)
-    uint32_t core_end;          // e.g. 19 (8B) or 35 (24B)
-    uint32_t mixer_rank;        // e.g. 128
-    uint32_t n_mixers;          // entry + sparse layer mixers
-    uint32_t max_passes;        // e.g. 6 -> n_pass_slots = max_passes - 1
-    uint32_t num_moe_layers;    // e.g. 16 (or 0 if no router deltas)
-    uint32_t num_experts;       // e.g. 32 (or 0 if no router deltas)
-    uint32_t router_delta_rank; // e.g. 0 (bias-only) or 8 (bias + rank-8 gate delta)
-    uint32_t depth_scale_mode;  // 0=none, 1=inv_sqrt_pass, 2=inv_sqrt_T
-    float    halt_threshold;    // default 0.5f
-    uint32_t reserved0;         // 0
-    uint32_t reserved1;         // 0
-};
-static_assert(sizeof(kloop_v2_header) == 64, "kloop_v2_header must be 64 bytes");
-static_assert(offsetof(kloop_v2_header, flags) == 8, "flags offset mismatch");
-static_assert(offsetof(kloop_v2_header, max_passes) == 32, "max_passes offset mismatch");
-static_assert(offsetof(kloop_v2_header, depth_scale_mode) == 48, "depth_scale_mode offset mismatch");
-static_assert(offsetof(kloop_v2_header, halt_threshold) == 52, "halt_threshold offset mismatch");
-static_assert(offsetof(kloop_v2_header, reserved1) == 60, "reserved1 offset mismatch");
-
-static kloop_v2_header read_kloop_header_cursor(kyanite::io::SpanCursor & cur, const std::string & path, bool & is_legacy_v4) {
-    static constexpr const char * TAG = "LFM2_LOOP_ADAPTER";
-    char peek[8] = {};
-    if (cur.remaining() < sizeof(peek)) {
-        throw std::runtime_error("LFM2_LOOP_ADAPTER: truncated magic in " + path);
-    }
-    cur.read_bytes(peek, sizeof(peek), TAG, "magic");
-
-    if (std::memcmp(peek, "KLOOP4\0\0", 8) == 0) {
-        const uint32_t leg_version         = cur.read_u32_le(TAG, "legacy version");
-        const uint32_t leg_hidden_size     = cur.read_u32_le(TAG, "legacy hidden_size");
-        const uint32_t leg_core_start      = cur.read_u32_le(TAG, "legacy core_start");
-        const uint32_t leg_core_end        = cur.read_u32_le(TAG, "legacy core_end");
-        const uint32_t leg_mixer_rank      = cur.read_u32_le(TAG, "legacy mixer_rank");
-        const uint32_t leg_delta_rms_match = cur.read_u32_le(TAG, "legacy delta_rms_match");
-        const uint32_t leg_n_mixers        = cur.read_u32_le(TAG, "legacy n_mixers");
-        (void) cur.read_u32_le(TAG, "legacy reserved");
-        if (leg_version != 4) {
-            throw std::runtime_error("LFM2_LOOP_ADAPTER: unsupported KLOOP4 version in " + path);
-        }
-        kloop_v2_header hdr{};
-        std::memcpy(hdr.magic, "KLOP", 4);
-        hdr.version           = 4;
-        hdr.flags             = leg_delta_rms_match ? KLOOP_FLAG_DELTA_RMS_MATCH : 0u;
-        hdr.hidden_size       = leg_hidden_size;
-        hdr.core_start        = leg_core_start;
-        hdr.core_end          = leg_core_end;
-        hdr.mixer_rank        = leg_mixer_rank;
-        hdr.n_mixers          = leg_n_mixers;
-        hdr.max_passes        = 2;
-        hdr.num_moe_layers    = 0;
-        hdr.num_experts       = 0;
-        hdr.router_delta_rank = 0;
-        hdr.depth_scale_mode  = 0;
-        hdr.halt_threshold    = 0.5f;
-        hdr.reserved0         = 0;
-        hdr.reserved1         = 0;
-        is_legacy_v4          = true;
-        return hdr;
-    }
-
-    if (std::memcmp(peek, "KLOP", 4) == 0) {
-        kloop_v2_header hdr{};
-        std::memcpy(hdr.magic, peek, 4);
-        std::memcpy(&hdr.version, peek + 4, 4); // LE normalized below
-        {
-            const uint8_t * vb = reinterpret_cast<const uint8_t *>(peek + 4);
-            hdr.version = static_cast<uint32_t>(vb[0]) |
-                          (static_cast<uint32_t>(vb[1]) << 8) |
-                          (static_cast<uint32_t>(vb[2]) << 16) |
-                          (static_cast<uint32_t>(vb[3]) << 24);
-        }
-        if (hdr.version != 1 && hdr.version != 2) {
-            throw std::runtime_error("LFM2_LOOP_ADAPTER: unsupported KLOP version in " + path);
-        }
-        hdr.flags             = cur.read_u32_le(TAG, "flags");
-        hdr.hidden_size       = cur.read_u32_le(TAG, "hidden_size");
-        hdr.core_start        = cur.read_u32_le(TAG, "core_start");
-        hdr.core_end          = cur.read_u32_le(TAG, "core_end");
-        hdr.mixer_rank        = cur.read_u32_le(TAG, "mixer_rank");
-        hdr.n_mixers          = cur.read_u32_le(TAG, "n_mixers");
-        hdr.max_passes        = cur.read_u32_le(TAG, "max_passes");
-        hdr.num_moe_layers    = cur.read_u32_le(TAG, "num_moe_layers");
-        hdr.num_experts       = cur.read_u32_le(TAG, "num_experts");
-        hdr.router_delta_rank = cur.read_u32_le(TAG, "router_delta_rank");
-        hdr.depth_scale_mode  = cur.read_u32_le(TAG, "depth_scale_mode");
-        hdr.halt_threshold    = cur.read_f32_le(TAG, "halt_threshold");
-        hdr.reserved0         = cur.read_u32_le(TAG, "reserved0");
-        hdr.reserved1         = cur.read_u32_le(TAG, "reserved1");
-        is_legacy_v4          = false;
-        return hdr;
-    }
-
-    throw std::runtime_error("LFM2_LOOP_ADAPTER: unrecognized magic in " + path);
-}
-
-static void validate_lfm2_kloop_v2_header_bounds(
-    const kloop_v2_header & hdr,
-    bool is_legacy_v4,
-    int64_t expected_embd,
-    int loop_n_phys,
-    uint32_t expected_experts,
-    size_t snapshot_bytes) {
-    static constexpr const char * TAG = "LFM2_LOOP_ADAPTER";
-    static constexpr uint32_t KLOOP_V2_VALID_FLAGS_MASK =
-        KLOOP_FLAG_DELTA_RMS_MATCH |
-        KLOOP_FLAG_HAS_PASS_SCALES |
-        KLOOP_FLAG_HAS_ROUTER_BIAS |
-        KLOOP_FLAG_HAS_ROUTER_LORA |
-        KLOOP_FLAG_HAS_HALTING_HEAD;
-    if ((hdr.flags & ~KLOOP_V2_VALID_FLAGS_MASK) != 0u) {
-        throw std::runtime_error("LFM2_LOOP_ADAPTER: unknown header flags bits set");
-    }
-    if (hdr.depth_scale_mode > 2u) {
-        throw std::runtime_error("LFM2_LOOP_ADAPTER: invalid depth_scale_mode (expected 0..2)");
-    }
-    if (!std::isfinite(hdr.halt_threshold)) {
-        throw std::runtime_error("LFM2_LOOP_ADAPTER: non-finite halt_threshold");
-    }
-    if ((int64_t) hdr.hidden_size != expected_embd || expected_embd <= 0) {
-        throw std::runtime_error("LFM2_LOOP_ADAPTER: hidden_size mismatch");
-    }
-    if (!(0 < (int) hdr.core_start && (int) hdr.core_start < (int) hdr.core_end && (int) hdr.core_end <= loop_n_phys)) {
-        throw std::runtime_error("LFM2_LOOP_ADAPTER: invalid core range for model n_layer");
-    }
-    if (hdr.mixer_rank == 0 || hdr.mixer_rank > 4096u) {
-        throw std::runtime_error("LFM2_LOOP_ADAPTER: mixer_rank out of bounds (1..4096)");
-    }
-    if (hdr.n_mixers == 0 || hdr.n_mixers > 4096u) {
-        throw std::runtime_error("LFM2_LOOP_ADAPTER: n_mixers out of bounds (1..4096)");
-    }
-    const uint32_t eff_max_passes = std::max(2u, hdr.max_passes);
-    if (eff_max_passes > 16u) {
-        throw std::runtime_error("LFM2_LOOP_ADAPTER: max_passes out of bounds (2..16)");
-    }
-    const uint64_t D = hdr.hidden_size;
-    const uint64_t R = hdr.mixer_rank;
-    const uint64_t n_pass_slots = eff_max_passes - 1u;
-    const bool has_pass_scales = !is_legacy_v4 && hdr.version >= 2 && ((hdr.flags & KLOOP_FLAG_HAS_PASS_SCALES) != 0);
-    const bool has_router_bias = !is_legacy_v4 && hdr.version >= 2 && ((hdr.flags & KLOOP_FLAG_HAS_ROUTER_BIAS) != 0)
-                                 && hdr.num_moe_layers > 0 && hdr.num_experts > 0;
-    const bool has_router_lora = has_router_bias && ((hdr.flags & KLOOP_FLAG_HAS_ROUTER_LORA) != 0)
-                                 && hdr.router_delta_rank > 0;
-    const bool has_halting_head = !is_legacy_v4 && hdr.version >= 2 && ((hdr.flags & KLOOP_FLAG_HAS_HALTING_HEAD) != 0);
-
-    uint64_t required_bytes = is_legacy_v4 ? sizeof(kloop_legacy_v4_header) : sizeof(kloop_v2_header);
-    const uint64_t d_times_r = kyanite::io::checked_mul_u64(D, R, TAG, "D*R");
-    const uint64_t per_mixer_floats = kyanite::io::checked_add_u64(
-        kyanite::io::checked_add_u64(
-            kyanite::io::checked_mul_u64(3u, D, TAG, "3*D"),
-            kyanite::io::checked_mul_u64(3u, d_times_r, TAG, "3*D*R"),
-            TAG, "mixer floats"),
-        has_pass_scales ? n_pass_slots : 0u, TAG, "mixer pass_scales");
-    const uint64_t per_mixer_bytes = kyanite::io::checked_add_u64(
-        sizeof(int32_t) + sizeof(float),
-        kyanite::io::checked_mul_u64(per_mixer_floats, sizeof(float), TAG, "per_mixer_bytes"),
-        TAG, "per_mixer_total");
-    if (per_mixer_bytes > (uint64_t) snapshot_bytes ||
-        (uint64_t) hdr.n_mixers > ((uint64_t) snapshot_bytes - required_bytes) / per_mixer_bytes) {
-        throw std::runtime_error("LFM2_LOOP_ADAPTER: mixer payload exceeds adapter file size");
-    }
-    required_bytes = kyanite::io::checked_add_u64(
-        required_bytes,
-        kyanite::io::checked_mul_u64(hdr.n_mixers, per_mixer_bytes, TAG, "all_mixers_bytes"),
-        TAG, "required_after_mixers");
-    if (has_router_bias) {
-        if (hdr.num_moe_layers > (uint32_t) loop_n_phys || hdr.num_experts != expected_experts) {
-            throw std::runtime_error("LFM2_LOOP_ADAPTER: invalid router delta layer/expert count");
-        }
-        if (hdr.router_delta_rank > 1024u) {
-            throw std::runtime_error("LFM2_LOOP_ADAPTER: router_delta_rank out of bounds");
-        }
-        const uint64_t n_ml = hdr.num_moe_layers;
-        const uint64_t n_ex = hdr.num_experts;
-        const uint64_t rr   = hdr.router_delta_rank;
-        uint64_t r_bytes = kyanite::io::checked_add_u64(
-            kyanite::io::checked_mul_u64(n_ml, sizeof(int32_t), TAG, "moe_layer_ids"),
-            kyanite::io::checked_mul_u64(
-                kyanite::io::checked_mul_u64(kyanite::io::checked_mul_u64(n_pass_slots, n_ml, TAG, "p*ml"), n_ex, TAG, "p*ml*ex"),
-                sizeof(float), TAG, "router_bias_bytes"),
-            TAG, "r_bytes");
-        if (has_router_lora) {
-            const uint64_t lora_d = kyanite::io::checked_mul_u64(
-                kyanite::io::checked_mul_u64(kyanite::io::checked_mul_u64(n_pass_slots, rr, TAG, "p*rr"), D, TAG, "p*rr*D"),
-                sizeof(float), TAG, "lora_down");
-            const uint64_t lora_u = kyanite::io::checked_mul_u64(
-                kyanite::io::checked_mul_u64(
-                    kyanite::io::checked_mul_u64(kyanite::io::checked_mul_u64(n_pass_slots, n_ml, TAG, "p*ml"), n_ex, TAG, "p*ml*ex"),
-                    rr, TAG, "p*ml*ex*rr"),
-                sizeof(float), TAG, "lora_up");
-            r_bytes = kyanite::io::checked_add_u64(
-                r_bytes,
-                kyanite::io::checked_add_u64(lora_d, lora_u, TAG, "lora_total"),
-                TAG, "r_bytes_lora");
-        }
-        if (r_bytes > (uint64_t) snapshot_bytes - required_bytes) {
-            throw std::runtime_error("LFM2_LOOP_ADAPTER: router delta payload exceeds adapter file size");
-        }
-        required_bytes = kyanite::io::checked_add_u64(required_bytes, r_bytes, TAG, "required_after_router");
-    }
-    if (has_halting_head) {
-        const uint64_t h_bytes = kyanite::io::checked_mul_u64(
-            kyanite::io::checked_add_u64(kyanite::io::checked_mul_u64(2u, D, TAG, "2*D"), 1u, TAG, "2*D+1"),
-            sizeof(float), TAG, "halt_bytes");
-        if (h_bytes > (uint64_t) snapshot_bytes - required_bytes) {
-            throw std::runtime_error("LFM2_LOOP_ADAPTER: halting head payload exceeds adapter file size");
-        }
-    }
-}
-
-static kloop_v2_header read_kloop_header_snapshot(const std::vector<uint8_t> & snap, const std::string & path, bool & is_legacy_v4) {
-    kyanite::io::SpanCursor cur{ snap.data(), snap.size(), 0u };
-    return read_kloop_header_cursor(cur, path, is_legacy_v4);
-}
-
-} // namespace
 
 llama_model_lfm2moe::~llama_model_lfm2moe() {
     if (loop_buf) {
@@ -309,24 +69,22 @@ void llama_model_lfm2moe::load_arch_hparams(llama_model_loader & ml) {
         // LFM2_LOOP_HALT_THRESH (> 0) or LFM2_LOOP_EARLY_EXIT=1.
         bool  halt_requested  = false;
         float halt_thresh_env = -1.0f;
-        if (const char * env_ee = std::getenv("LFM2_LOOP_EARLY_EXIT"); env_ee && env_ee[0] != '\0') {
-            halt_requested = kyanite::io::parse_strict_bool01(env_ee, "LFM2_LOOP_EARLY_EXIT");
-        }
-        if (const char * env_ht = std::getenv("LFM2_LOOP_HALT_THRESH"); env_ht && env_ht[0] != '\0') {
-            const float val = kyanite::io::parse_strict_f32(env_ht, 0.0f, 1.0f, "LFM2_LOOP_HALT_THRESH");
-            if (val > 0.0f) {
-                halt_thresh_env = val;
-                halt_requested  = true;
-            }
-        }
+        kyanite::kloop_v2::resolve_halt_env(
+            std::getenv("LFM2_LOOP_EARLY_EXIT"),
+            std::getenv("LFM2_LOOP_HALT_THRESH"),
+            "LFM2_LOOP_EARLY_EXIT",
+            "LFM2_LOOP_HALT_THRESH",
+            halt_requested,
+            halt_thresh_env);
 
         if (passes >= 2) {
             loop_v2_snapshot = kyanite::minicpm5_kloop_v3::read_file_snapshot(env_adapter);
             bool is_legacy_v4 = false;
-            const kloop_v2_header hdr = read_kloop_header_snapshot(loop_v2_snapshot, env_adapter, is_legacy_v4);
-            validate_lfm2_kloop_v2_header_bounds(
+            const auto hdr = kyanite::kloop_v2::read_header_snapshot(
+                loop_v2_snapshot, env_adapter, "LFM2_LOOP_ADAPTER", is_legacy_v4);
+            kyanite::kloop_v2::validate_header_bounds(
                 hdr, is_legacy_v4, (int64_t) hparams.n_embd, loop_n_phys,
-                hparams.n_expert, loop_v2_snapshot.size());
+                hparams.n_expert, loop_v2_snapshot.size(), "LFM2_LOOP_ADAPTER");
 
             loop_adapter_path      = env_adapter;
             loop_passes            = passes;
@@ -449,116 +207,39 @@ void llama_model_lfm2moe::load_arch_tensors(llama_model_loader &) {
             }
         }
 
+        // Release validated snapshot via RAII on all exits (success or throw) after section 3 parsing.
+        struct ScopedSnapshotClear {
+            std::vector<uint8_t> & buf;
+            ~ScopedSnapshotClear() {
+                buf.clear();
+                buf.shrink_to_fit();
+            }
+        } snapshot_guard{ loop_v2_snapshot };
+
         // Load .kloop (legacy KLOOP4 v4 or KLOP v1/v2) tensors strictly from the validated single-open snapshot
-        if (loop_v2_snapshot.empty()) {
-            throw std::runtime_error("LFM2_LOOP_ADAPTER: missing validated adapter snapshot for " + loop_adapter_path);
-        }
-        static constexpr const char * TAG = "LFM2_LOOP_ADAPTER";
-        kyanite::io::SpanCursor cur{ loop_v2_snapshot.data(), loop_v2_snapshot.size(), 0u };
-        bool is_legacy_v4 = false;
-        const kloop_v2_header hdr = read_kloop_header_cursor(cur, loop_adapter_path, is_legacy_v4);
-        validate_lfm2_kloop_v2_header_bounds(
-            hdr, is_legacy_v4, (int64_t) hparams.n_embd, loop_n_phys,
-            hparams.n_expert, loop_v2_snapshot.size());
-
-        const int64_t D            = (int64_t) hdr.hidden_size;
-        const int64_t R            = (int64_t) hdr.mixer_rank;
-        const size_t  n_mix        = (size_t) hdr.n_mixers;
-        const int     n_pass_slots = std::max(1, (int) hdr.max_passes - 1);
-
-        const bool has_pass_scales  = !is_legacy_v4 && hdr.version >= 2 && ((hdr.flags & KLOOP_FLAG_HAS_PASS_SCALES) != 0);
-        const bool has_router_bias  = !is_legacy_v4 && hdr.version >= 2 && ((hdr.flags & KLOOP_FLAG_HAS_ROUTER_BIAS) != 0)
-                                      && hdr.num_moe_layers > 0 && hdr.num_experts > 0;
-        const bool has_router_lora  = has_router_bias && ((hdr.flags & KLOOP_FLAG_HAS_ROUTER_LORA) != 0)
-                                      && hdr.router_delta_rank > 0;
-        const bool has_halting_head = !is_legacy_v4 && hdr.version >= 2 && ((hdr.flags & KLOOP_FLAG_HAS_HALTING_HEAD) != 0);
-
-        // Section 1: Open-Channel mixers (+ optional per-pass scales)
-        struct raw_mixer_blob {
-            int32_t            layer_id;
-            float              tanh_ds;
-            std::vector<float> norm_h;
-            std::vector<float> norm_s;
-            std::vector<float> w_down;
-            std::vector<float> w_up;
-            std::vector<float> tanh_gate;
-            std::vector<float> pass_scales;
-        };
-        std::vector<raw_mixer_blob> blobs(n_mix);
-        std::unordered_set<int32_t> seen_mixer_layers;
-        for (size_t m = 0; m < n_mix; ++m) {
-            auto & b = blobs[m];
-            b.layer_id = cur.read_i32_le(TAG, "mixer layer_id");
-            b.tanh_ds  = cur.read_f32_le(TAG, "mixer tanh_ds");
-            if (b.layer_id < 0 || b.layer_id >= loop_n_phys) {
-                throw std::runtime_error("LFM2_LOOP_ADAPTER: mixer layer_id out of range: " + std::to_string(b.layer_id));
-            }
-            if (!seen_mixer_layers.insert(b.layer_id).second) {
-                throw std::runtime_error("LFM2_LOOP_ADAPTER: duplicate mixer layer_id: " + std::to_string(b.layer_id));
-            }
-            if (!std::isfinite(b.tanh_ds)) {
-                throw std::runtime_error("LFM2_LOOP_ADAPTER: non-finite mixer tanh_ds");
-            }
-            cur.read_f32_vec(b.norm_h,    (size_t) D,           TAG, "mixer norm_h");
-            cur.read_f32_vec(b.norm_s,    (size_t) D,           TAG, "mixer norm_s");
-            cur.read_f32_vec(b.w_down,    (size_t) (R * 2 * D), TAG, "mixer w_down");
-            cur.read_f32_vec(b.w_up,      (size_t) (D * R),     TAG, "mixer w_up");
-            cur.read_f32_vec(b.tanh_gate, (size_t) D,           TAG, "mixer tanh_gate");
-            kyanite::io::validate_all_finite(b.norm_h,    TAG, "mixer norm_h");
-            kyanite::io::validate_all_finite(b.norm_s,    TAG, "mixer norm_s");
-            kyanite::io::validate_all_finite(b.w_down,    TAG, "mixer w_down");
-            kyanite::io::validate_all_finite(b.w_up,      TAG, "mixer w_up");
-            kyanite::io::validate_all_finite(b.tanh_gate, TAG, "mixer tanh_gate");
-            if (has_pass_scales) {
-                cur.read_f32_vec(b.pass_scales, (size_t) n_pass_slots, TAG, "mixer pass_scales");
-                kyanite::io::validate_all_finite(b.pass_scales, TAG, "mixer pass_scales");
-            }
-        }
-
-        // Section 2: Pass-Conditioned MoE Router Deltas (bias + optional rank-r LoRA)
-        std::vector<int32_t> raw_moe_layer_ids;
-        std::vector<float>   raw_router_bias;
-        std::vector<float>   raw_router_lora_down;
-        std::vector<float>   raw_router_lora_up;
-        const int64_t n_moe_l  = (int64_t) hdr.num_moe_layers;
-        const int64_t n_exp    = (int64_t) hdr.num_experts;
-        const int64_t r_rank   = (int64_t) hdr.router_delta_rank;
-        if (has_router_bias) {
-            if (n_exp != (int64_t) hparams.n_expert) {
-                throw std::runtime_error("LFM2_LOOP_ADAPTER: router num_experts mismatch");
-            }
-            cur.read_i32_vec(raw_moe_layer_ids, (size_t) n_moe_l, TAG, "moe_layer_ids");
-            std::unordered_set<int32_t> seen_moe_layers;
-            for (int32_t ml_id : raw_moe_layer_ids) {
-                if (ml_id < (int32_t) hparams.n_layer_dense_lead || ml_id >= loop_n_phys) {
-                    throw std::runtime_error("LFM2_LOOP_ADAPTER: moe_layer_id out of range: " + std::to_string(ml_id));
-                }
-                if (!seen_moe_layers.insert(ml_id).second) {
-                    throw std::runtime_error("LFM2_LOOP_ADAPTER: duplicate moe_layer_id: " + std::to_string(ml_id));
-                }
-            }
-            cur.read_f32_vec(raw_router_bias, (size_t) (n_pass_slots * n_moe_l * n_exp), TAG, "router_bias");
-            kyanite::io::validate_all_finite(raw_router_bias, TAG, "router_bias");
-            if (has_router_lora) {
-                cur.read_f32_vec(raw_router_lora_down, (size_t) (n_pass_slots * r_rank * D), TAG, "router_lora_down");
-                cur.read_f32_vec(raw_router_lora_up,   (size_t) (n_pass_slots * n_moe_l * n_exp * r_rank), TAG, "router_lora_up");
-                kyanite::io::validate_all_finite(raw_router_lora_down, TAG, "router_lora_down");
-                kyanite::io::validate_all_finite(raw_router_lora_up,   TAG, "router_lora_up");
-            }
-        }
-
-        // Section 3: Optional Ouro Halting Head
-        std::vector<float> raw_halt_norm;
-        std::vector<float> raw_halt_proj_w;
-        std::vector<float> raw_halt_proj_b;
-        if (has_halting_head) {
-            cur.read_f32_vec(raw_halt_norm,   (size_t) D, TAG, "halt_norm");
-            cur.read_f32_vec(raw_halt_proj_w, (size_t) D, TAG, "halt_proj_w");
-            cur.read_f32_vec(raw_halt_proj_b, 1u,         TAG, "halt_proj_b");
-            kyanite::io::validate_all_finite(raw_halt_norm,   TAG, "halt_norm");
-            kyanite::io::validate_all_finite(raw_halt_proj_w, TAG, "halt_proj_w");
-            kyanite::io::validate_all_finite(raw_halt_proj_b, TAG, "halt_proj_b");
-        }
+        const auto parsed = kyanite::kloop_v2::parse_snapshot(
+            loop_v2_snapshot, loop_adapter_path, (int64_t) hparams.n_embd, loop_n_phys,
+            hparams.n_layer_dense_lead, hparams.n_expert, "LFM2_LOOP_ADAPTER");
+        const auto & hdr              = parsed.hdr;
+        const int64_t D               = (int64_t) hdr.hidden_size;
+        const int64_t R               = (int64_t) hdr.mixer_rank;
+        const size_t  n_mix           = parsed.mixers.size();
+        const int     n_pass_slots    = parsed.n_pass_slots;
+        const bool    has_pass_scales = parsed.has_pass_scales;
+        const bool    has_router_bias = parsed.has_router_bias;
+        const bool    has_router_lora = parsed.has_router_lora;
+        const bool    has_halting_head = parsed.has_halting_head;
+        const auto &  blobs           = parsed.mixers;
+        const auto &  raw_moe_layer_ids    = parsed.moe_layer_ids;
+        const auto &  raw_router_bias      = parsed.router_bias;
+        const auto &  raw_router_lora_down = parsed.router_lora_down;
+        const auto &  raw_router_lora_up   = parsed.router_lora_up;
+        const auto &  raw_halt_norm        = parsed.halt_norm;
+        const auto &  raw_halt_proj_w      = parsed.halt_proj_w;
+        const auto &  raw_halt_proj_b      = parsed.halt_proj_b;
+        const int64_t n_moe_l         = (int64_t) hdr.num_moe_layers;
+        const int64_t n_exp           = (int64_t) hdr.num_experts;
+        const int64_t r_rank          = (int64_t) hdr.router_delta_rank;
 
         // Release snapshot only after all sections are fully deserialized and validated.
         loop_v2_snapshot.clear();

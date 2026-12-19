@@ -553,17 +553,17 @@ def _patch_ggml_vulkan_cpp(
         ]
         anchor = None
         for cand_anchor in (
-            "        if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {\n            if (!device->coopmat_support) {",
-            "        if (ggml_vk_is_honeykrisp(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {\n            if (!device->coopmat_support) {",
-            "        if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {",
-            "        if (ggml_vk_is_honeykrisp(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {",
+            "        if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !device->tunables.agx_tuning_disabled) {\n            if (!device->coopmat_support) {",
+            "        if (ggml_vk_is_honeykrisp(device->driver_id) && !device->tunables.agx_tuning_disabled) {\n            if (!device->coopmat_support) {",
+            "        if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !device->tunables.agx_tuning_disabled) {",
+            "        if (ggml_vk_is_honeykrisp(device->driver_id) && !device->tunables.agx_tuning_disabled) {",
         ):
             if cand_anchor in src:
                 anchor = cand_anchor
                 break
         _require_anchor(anchor is not None, "Cannot locate AGX tuning anchor in ggml-vulkan.cpp")
         block = (
-            "        if (!ggml_vk_agx_tuning_disabled() &&\n"
+            "        if (!device->tunables.agx_tuning_disabled &&\n"
             "            device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
             "            device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
             "            device->coopmat_support) {\n"
@@ -572,7 +572,7 @@ def _patch_ggml_vulkan_cpp(
             + str(anchor)
         )
         existing_mm_m_re = re.compile(
-            r"        if \(!ggml_vk_agx_tuning_disabled\(\) &&\n"
+            r"        if \(!device->tunables.agx_tuning_disabled &&\n"
             r"            device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
             r"            device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
             r"            device->coopmat_support\) \{\n"
@@ -636,7 +636,7 @@ def _patch_ggml_vulkan_cpp(
             wt_var = f"wt_nv_l_{idx_e}"
             wt_csv = ", ".join(f"{v}u" for v in wt_vals)
             branch_lines.append(
-                f"            {kw} (type == {enum_str} && !ggml_vk_agx_tuning_disabled() &&\n"
+                f"            {kw} (type == {enum_str} && !device->tunables.agx_tuning_disabled &&\n"
                 "                device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
                 "                device->architecture != vk_device_architecture::NVIDIA_PRE_TURING &&\n"
                 f"                device->coopmat_m == {wt_vals[7]}u && device->coopmat_n == {wt_vals[8]}u && device->coopmat_k == {wt_vals[9]}u &&\n"
@@ -689,7 +689,9 @@ def _patch_ggml_vulkan_cpp(
     mm_n16 = winners.get("mm_n16")
     if mm_n32 is not None or mm_n16 is not None:
         n_anchor = (
-            "        const uint32_t wm = subgroup_size > 32 ? 32 : 16;\n"
+            "        const uint32_t wm = (agx_narrow && bn == 32u && bm == 128u) ? 32u\n"
+            "                          : (bn == 8u) ? 16u\n"
+            "                          : (subgroup_size > 32 ? 32u : 16u);\n"
             "        const uint32_t wn = std::min(bn, subgroup_size > 64 ? 32u : 16u);\n"
             "        const uint32_t subgroup_count = (bm / wm) * (bn / wn);\n"
             "        const uint32_t workgroup_size = subgroup_count * subgroup_size;"
@@ -699,7 +701,7 @@ def _patch_ggml_vulkan_cpp(
             if pair is None:
                 continue
             existing_n_re = re.compile(
-                rf"        if \(bn == {target_bn}u && type == GGML_TYPE_Q4_K && !ggml_vk_agx_tuning_disabled\(\) &&\n"
+                rf"        if \(bn == {target_bn}u && type == GGML_TYPE_Q4_K && !device->tunables.agx_tuning_disabled &&\n"
                 r"            device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
                 r"            device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
                 r".*?            return;\n        \}\n",
@@ -708,7 +710,7 @@ def _patch_ggml_vulkan_cpp(
             src = existing_n_re.sub("", src)
             g, spd, _, _ = pair
             overrides.append(
-                f"        if (bn == {target_bn}u && type == GGML_TYPE_Q4_K && !ggml_vk_agx_tuning_disabled() &&\n"
+                f"        if (bn == {target_bn}u && type == GGML_TYPE_Q4_K && !device->tunables.agx_tuning_disabled &&\n"
                 f"            device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
                 f"            device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
                 f"            subgroup_size == {g.warp_size}u && tm == {g.tm}u && tn == {g.tn}u && tk == {g.tk}u &&\n"
@@ -859,7 +861,7 @@ def _patch_ggml_vulkan_cpp(
     sg_overrides: List[str] = []
     if mv_q8 is not None and mv_q8[0].reduction == "subgroup_no_shmem":
         sg_overrides.append(
-            f"    if (b_type == GGML_TYPE_Q8_1 && !ggml_vk_agx_tuning_disabled() &&\n"
+            f"    if (b_type == GGML_TYPE_Q8_1 && !ctx->device->tunables.agx_tuning_disabled &&\n"
             f"        ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
             f"        ctx->device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
             f"        a_type == GGML_TYPE_Q8_0 && num_cols == 1u) {{\n"
@@ -869,7 +871,7 @@ def _patch_ggml_vulkan_cpp(
         )
     if mv_q4k_n1 is not None and mv_q4k_n1[0].reduction == "subgroup_no_shmem":
         sg_overrides.append(
-            f"    if (b_type == GGML_TYPE_Q8_1 && !ggml_vk_agx_tuning_disabled() &&\n"
+            f"    if (b_type == GGML_TYPE_Q8_1 && !ctx->device->tunables.agx_tuning_disabled &&\n"
             f"        ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
             f"        ctx->device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
             f"        a_type == GGML_TYPE_Q4_K && num_cols == 1u) {{\n"
@@ -879,7 +881,7 @@ def _patch_ggml_vulkan_cpp(
         )
     if mv_q4k_n4 is not None and mv_q4k_n4[0].reduction == "subgroup_no_shmem":
         sg_overrides.append(
-            f"    if (b_type == GGML_TYPE_Q8_1 && !ggml_vk_agx_tuning_disabled() &&\n"
+            f"    if (b_type == GGML_TYPE_Q8_1 && !ctx->device->tunables.agx_tuning_disabled &&\n"
             f"        ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
             f"        ctx->device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
             f"        a_type == GGML_TYPE_Q4_K && num_cols > 1u) {{\n"
@@ -897,7 +899,7 @@ def _patch_ggml_vulkan_cpp(
             "            // for quantized n=1 decode and avoids shared-memory reduction barriers (+14.2% LFM2.5-1.2B Q8_0,\n"
             "            // +11.0% LFM3-1.7B Q4_K_M, +6.4% Qwen3.5-4B Q8_0, +1.5% Qwen3.5-4B Q4_K_M on Intel UHD CML GT2);\n"
             "            // keep non-quantized F16/F32/BF16 on LARGE (preserves intel_gen9_f16_n1 vec8-hybrid).\n"
-            "            const uint32_t max_m = (!ggml_vk_agx_tuning_disabled() && num_cols == 1u &&\n"
+            "            const uint32_t max_m = (!ctx->device->tunables.agx_tuning_disabled && num_cols == 1u &&\n"
             "                                    ggml_is_quantized(a_type) &&\n"
             "                                    ggml_vk_is_intel_gen9_non_dp4a(ctx->device)) ? 512u : 8192u;\n"
             "            if (m <= max_m && k >= 1024) {\n"
@@ -917,7 +919,7 @@ def _patch_ggml_vulkan_cpp(
         wg_replacement = wg_prefix + "\n".join(sg_overrides) + "\n\n" + wg_suffix
         existing_sg_re = re.compile(
             re.escape(wg_prefix)
-            + r"(?:    if \(b_type == GGML_TYPE_Q8_1 && !ggml_vk_agx_tuning_disabled\(\) &&\n"
+            + r"(?:    if \(b_type == GGML_TYPE_Q8_1 && !ctx->device->tunables.agx_tuning_disabled &&\n"
             r"        ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
             r"        ctx->device->architecture == vk_device_architecture::NVIDIA_TURING &&.*?\n    \}\n)+"
             + re.escape("\n" + wg_suffix),
@@ -1326,7 +1328,7 @@ def _patch_intel_ggml_vulkan_cpp(
     mm_m_f16 = winners.get("mm_m_f16")
 
     existing_warptile_re = re.compile(
-        r"        if \(device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled\(\)\) \{\n(.*?)\n        \}",
+        r"        if \(device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !device->tunables.agx_tuning_disabled\) \{\n(.*?)\n        \}",
         re.DOTALL,
     )
     existing_matches = list(existing_warptile_re.finditer(src))
@@ -1338,7 +1340,7 @@ def _patch_intel_ggml_vulkan_cpp(
         existing_s, existing_m_f16, existing_m_q = _split_intel_warptile_sections(existing_matches[0].group(1))
 
     lines: List[str] = [
-        "        if (device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled()) {",
+        "        if (device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !device->tunables.agx_tuning_disabled) {",
         "            // Evolved by Sandrune-Evolve: eliminate Gen9 >128-GRF spills -> SIMD16",
     ]
     needs_roll = False
@@ -1395,7 +1397,7 @@ def _patch_intel_ggml_vulkan_cpp(
     if (mm_m_q4k is not None and mm_m_q4k[0].bk == 64) or (mm_s_q4k is not None and mm_s_q4k[0].bk == 64):
         # Clamp BK=64 -> 32 for non-bk64-safe LUT quants (block_k constraints) and keep align=64 for BK=64 quants.
         intel_bk64_guard = (
-            "            if (device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled() &&\n"
+            "            if (device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !device->tunables.agx_tuning_disabled &&\n"
             "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {"
         )
         if intel_bk64_guard in src:
@@ -1416,7 +1418,7 @@ def _patch_intel_ggml_vulkan_cpp(
                     break
             _require_anchor(old_hk_clamp is not None, "Cannot locate create_mm_pipelines BK=64 clamp anchor in ggml-vulkan.cpp")
             new_hk_clamp = (
-                "            if (device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled() &&\n"
+                "            if (device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !device->tunables.agx_tuning_disabled &&\n"
                 "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {\n"
                 "                if (!ggml_vk_agx_bk64_safe(key.type_a)) {\n"
                 "                    tc.warptile[3] = 32;\n"
@@ -1435,7 +1437,7 @@ def _patch_intel_ggml_vulkan_cpp(
 
     intel_roll_decl = (
         "    const bool intel_roll_scalar_k = device->vendor_id == VK_VENDOR_ID_INTEL && "
-        "!device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled();"
+        "!device->coopmat_support && !device->integer_dot_product && !device->tunables.agx_tuning_disabled;"
     )
     if intel_roll_decl in src:
         _require_anchor(
@@ -2013,7 +2015,7 @@ def _patch_amd_rdna2_ggml_vulkan_cpp(
             g, spd, _, _ = pair
             kw = "if" if not mm_branches else "} else if"
             mm_branches.append(
-                f"                {kw} (type == {enum_str} && !ggml_vk_agx_tuning_disabled() &&\n"
+                f"                {kw} (type == {enum_str} && !device->tunables.agx_tuning_disabled &&\n"
                 "                    device->vendor_id == VK_VENDOR_ID_AMD &&\n"
                 "                    device->architecture == vk_device_architecture::AMD_RDNA2 &&\n"
                 "                    !device->coopmat_support) {\n"
@@ -2063,7 +2065,7 @@ def _patch_amd_rdna2_ggml_vulkan_cpp(
         existing_roll_re = re.compile(
             r"        if \(device->vendor_id == VK_VENDOR_ID_AMD &&\n"
             r"            device->architecture == vk_device_architecture::AMD_RDNA2 &&\n"
-            r"            !device->coopmat_support && !ggml_vk_agx_tuning_disabled\(\) &&.*?\n"
+            r"            !device->coopmat_support && !device->tunables.agx_tuning_disabled &&.*?\n"
             r"            spec\[14\] = 1u;  // constantID=14: RDNA2 ROLL_SCALAR_K\n"
             r"        \}\n",
             re.DOTALL,
@@ -2072,7 +2074,7 @@ def _patch_amd_rdna2_ggml_vulkan_cpp(
             roll_block = (
                 "        if (device->vendor_id == VK_VENDOR_ID_AMD &&\n"
                 "            device->architecture == vk_device_architecture::AMD_RDNA2 &&\n"
-                "            !device->coopmat_support && !ggml_vk_agx_tuning_disabled() &&\n"
+                "            !device->coopmat_support && !device->tunables.agx_tuning_disabled &&\n"
                 f"            spec.size() > 14 && ({' || '.join(roll_conds)})) {{\n"
                 "            // Evolved by Sandrune-Evolve on AMD RDNA2: rolled scalar K-loop\n"
                 "            spec[14] = 1u;  // constantID=14: RDNA2 ROLL_SCALAR_K\n"
@@ -2104,7 +2106,7 @@ def _patch_amd_rdna2_ggml_vulkan_cpp(
             needs_hoist_spec = (g.use_hoist == 0 and g.quant_type == "q4_K") or needs_q8_hoist
             sg_mult = max(1, g.block_size // max(1, g.warp_size)) if g.reduction == "subgroup_no_shmem" else 1
             b_lines = [
-                f"                    {kw} (!ggml_vk_agx_tuning_disabled() &&",
+                f"                    {kw} (!device->tunables.agx_tuning_disabled &&",
                 "                        device->vendor_id == VK_VENDOR_ID_AMD &&",
                 "                        device->architecture == vk_device_architecture::AMD_RDNA2 &&",
                 f"                        ((device->subgroup_size == {g.warp_size}u) || (device->subgroup_size_control && device->subgroup_min_size <= {g.warp_size}u && device->subgroup_max_size >= {g.warp_size}u)) &&",
@@ -2125,7 +2127,7 @@ def _patch_amd_rdna2_ggml_vulkan_cpp(
             g, spd, _, _ = pair
             w_macro = "DMMV_WG_SIZE_SUBGROUP" if g.reduction == "subgroup_no_shmem" else "DMMV_WG_SIZE_LARGE"
             wg_branches.append(
-                "        if (!ggml_vk_agx_tuning_disabled() &&\n"
+                "        if (!ctx->device->tunables.agx_tuning_disabled &&\n"
                 "            ctx->device->vendor_id == VK_VENDOR_ID_AMD &&\n"
                 "            ctx->device->architecture == vk_device_architecture::AMD_RDNA2 &&\n"
                 f"            ((ctx->device->subgroup_size == {g.warp_size}u) || (ctx->device->subgroup_size_control && ctx->device->subgroup_min_size <= {g.warp_size}u && ctx->device->subgroup_max_size >= {g.warp_size}u)) &&\n"
@@ -2143,7 +2145,7 @@ def _patch_amd_rdna2_ggml_vulkan_cpp(
             "                                            1, true, use_subgroups, req_sg_int);"
         )
         pipe_branch_body = (
-            r" \(!ggml_vk_agx_tuning_disabled\(\) &&\n"
+            r" \(!device->tunables.agx_tuning_disabled &&\n"
             r"                        device->vendor_id == VK_VENDOR_ID_AMD &&\n"
             r"                        device->architecture == vk_device_architecture::AMD_RDNA2 &&\n"
             r"                        \(\(device->subgroup_size == \d+u\) \|\| \(device->subgroup_size_control && device->subgroup_min_size <= \d+u && device->subgroup_max_size >= \d+u\)\) &&\n"
@@ -2275,7 +2277,7 @@ def _patch_amd_rdna2_ggml_vulkan_cpp(
 
         ret_anchor = "        return ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[dmmv_wg][a_type][num_cols-1];"
         single_rdna2_wg_block = (
-            r"        if \(!ggml_vk_agx_tuning_disabled\(\) &&\n"
+            r"        if \(!ctx->device->tunables.agx_tuning_disabled &&\n"
             r"            ctx->device->vendor_id == VK_VENDOR_ID_AMD &&\n"
             r"            ctx->device->architecture == vk_device_architecture::AMD_RDNA2 &&\n"
             r"            \(\(ctx->device->subgroup_size == \d+u\) \|\| \(ctx->device->subgroup_size_control && ctx->device->subgroup_min_size <= \d+u && ctx->device->subgroup_max_size >= \d+u\)\) &&\n"

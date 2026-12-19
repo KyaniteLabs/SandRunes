@@ -465,8 +465,12 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
     // Pre-selection guard for .kloop v3: reject general.architecture KV overrides and
     // non-MiniCPM5 targets BEFORE model-class selection.
     {
-        const char * env_mcpm5 = std::getenv("MINICPM5_LOOP_ADAPTER");
-        const char * env_lfm2  = std::getenv("LFM2_LOOP_ADAPTER");
+        const char * env_mcpm5 = (params.loop_adapter_path != nullptr && params.loop_adapter_path[0] != '\0')
+            ? params.loop_adapter_path
+            : std::getenv("MINICPM5_LOOP_ADAPTER");
+        const char * env_lfm2  = (params.loop_adapter_path != nullptr && params.loop_adapter_path[0] != '\0')
+            ? nullptr
+            : std::getenv("LFM2_LOOP_ADAPTER");
         const char * env_spec  = std::getenv("MINICPM5_LOOP_PASS_SPEC");
         if ((env_mcpm5 && env_mcpm5[0] != '\0') ||
             (env_lfm2  && env_lfm2[0]  != '\0') ||
@@ -3275,7 +3279,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         hparams.swa_type,
                         nullptr,
                         filter_idx,
-                        nullptr);
+                        nullptr,
+                        cparams.kv_policy_path.c_str());
             } break;
         case LLM_ARCH_GLM_DSA:
         case LLM_ARCH_DEEPSEEK32:
@@ -3331,7 +3336,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             hparams.swa_type,
                             filter_mla,
                             filter_lid,
-                            nullptr);
+                            nullptr,
+                            cparams.kv_policy_path.c_str());
                 }
             } break;
         case LLM_ARCH_MISTRAL_LARGE4:
@@ -3358,7 +3364,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         hparams.swa_type,
                         nullptr,
                         filter_lid,
-                        reuse);
+                        reuse,
+                        cparams.kv_policy_path.c_str());
             } break;
         case LLM_ARCH_GLM5_NEXT:
             {
@@ -3403,7 +3410,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     /* unified           */ cparams.kv_unified,
                     /* filter_attn       */ std::move(filter_attn),
                     /* filter_recr       */ std::move(filter_recr),
-                    /* filter_idx        */ std::move(filter_idx));
+                    /* filter_idx        */ std::move(filter_idx),
+                    /* kv_policy_path    */ cparams.kv_policy_path.c_str());
             } break;
         case LLM_ARCH_MOSHI:
             {
@@ -3473,7 +3481,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             hparams.swa_type,
                             nullptr,
                             filter_lid,
-                            nullptr);
+                            nullptr,
+                            cparams.kv_policy_path.c_str());
                 }
             } break;
         case LLM_ARCH_DOTS3NOTE:
@@ -3529,7 +3538,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             cparams.n_ubatch,
                             filter_mla,
                             filter_lid,
-                            nullptr);
+                            nullptr,
+                            cparams.kv_policy_path.c_str());
                 }
             } break;
         case LLM_ARCH_DEEPSEEK41:
@@ -3557,7 +3567,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr,
                             filter_mtp,
                             nullptr,
-                            nullptr);
+                            nullptr,
+                            cparams.kv_policy_path.c_str());
                 } else {
                     res = new llama_kv_cache_dsv4(
                             *this,
@@ -3597,7 +3608,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr,
                             nullptr,
                             nullptr,
-                            nullptr);
+                            nullptr,
+                            cparams.kv_policy_path.c_str());
                     break;
                 }
             }
@@ -3703,7 +3715,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                            /* kv_policy_path    */ cparams.kv_policy_path.c_str());
                     } else if (needs_mem_idx) {
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
@@ -3725,7 +3738,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            /* kv_policy_path    */ cparams.kv_policy_path.c_str());
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,
@@ -3745,7 +3759,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                            /* kv_policy_path    */ cparams.kv_policy_path.c_str());
                     }
                 } else {
                     llama_kv_cache::layer_filter_cb filter = nullptr;
@@ -3819,7 +3834,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     mem_other,
                                     filter,
                                     reuse,
-                                    share);
+                                    share,
+                                    cparams.kv_policy_path.c_str());
                         } else {
                             res = new llama_kv_cache_iswa(
                                     *this,
@@ -3836,7 +3852,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     nullptr,
                                     filter,
                                     reuse,
-                                    share);
+                                    share,
+                                    cparams.kv_policy_path.c_str());
                         }
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());

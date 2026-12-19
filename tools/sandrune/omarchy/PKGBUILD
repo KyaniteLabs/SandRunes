@@ -87,6 +87,7 @@ package() {
 
   # SandRunes Python runtime modules for `sandrune bootstrap` & `sandrune recommend`
   install -dm755 "${pkgdir}/usr/share/sandrune/python/tools/sandrune/evolve"
+  install -dm755 "${pkgdir}/usr/share/sandrune/python/tools/sandrune/m3_geom_kv"
   install -dm755 "${pkgdir}/usr/share/sandrune/python/tools/sandrune/verify_spirv"
   install -Dm644 tools/sandrune/sandrune_common.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/sandrune_common.py"
   install -Dm644 tools/sandrune/model_recommender.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/model_recommender.py"
@@ -106,6 +107,10 @@ package() {
     install -Dm644 "tools/sandrune/${source}" "${pkgdir}/usr/share/sandrune/python/tools/sandrune/${source}"
   done
   for pyf in tools/sandrune/evolve/*.py; do
+    [[ "$(basename "$pyf")" == test_* ]] && continue
+    install -Dm644 "$pyf" "${pkgdir}/usr/share/sandrune/python/${pyf}"
+  done
+  for pyf in tools/sandrune/m3_geom_kv/*.py; do
     [[ "$(basename "$pyf")" == test_* ]] && continue
     install -Dm644 "$pyf" "${pkgdir}/usr/share/sandrune/python/${pyf}"
   done

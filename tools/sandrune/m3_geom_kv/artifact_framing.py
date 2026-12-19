@@ -9,8 +9,6 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ..sandrune_common import atomic_write_bytes
-
 DEFAULT_MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
 
 _BEGIN_RE = re.compile(
@@ -53,6 +51,8 @@ def parse_framed_artifacts(
     cur_bytes: int = 0
     cur_sha: str = ""
     cur_chunks: list[str] = []
+    cur_b64_len: int = 0
+    max_b64_len: int = 0
 
     for raw_line in stdout_text.splitlines():
         line = raw_line.strip()
@@ -69,6 +69,8 @@ def parse_framed_artifacts(
                     )
                 cur_sha = m.group(3)
                 cur_chunks = []
+                cur_b64_len = 0
+                max_b64_len = ((cur_bytes + 2) // 3) * 4
             elif "===M3_ARTIFACT_BEGIN" in line or "===M3_ARTIFACT_END" in line:
                 raise ValueError(f"Malformed artifact marker line: {line!r}")
             continue
@@ -90,8 +92,16 @@ def parse_framed_artifacts(
                 )
             artifacts[cur_name] = decoded
             cur_name = None
+            cur_chunks = []
+            cur_b64_len = 0
+            max_b64_len = 0
             continue
 
+        cur_b64_len += len(line)
+        if cur_b64_len > max_b64_len or cur_b64_len > ((max_artifact_bytes + 2) // 3) * 4:
+            raise ValueError(
+                f"Artifact {cur_name!r} body size {cur_b64_len} base64 chars exceeds cap {max_b64_len}"
+            )
         cur_chunks.append(line)
 
     if cur_name is not None:
@@ -100,8 +110,18 @@ def parse_framed_artifacts(
     return artifacts
 
 
+def _load_atomic_write_bytes():
+    """Import shared atomic_write_bytes lazily so flat Colab bundles stay stdlib-only."""
+    try:
+        from ..sandrune_common import atomic_write_bytes
+    except ImportError:
+        from sandrune_common import atomic_write_bytes
+    return atomic_write_bytes
+
+
 def write_verified_artifacts(stdout_text: str, out_dir: Path) -> dict[str, dict[str, Any]]:
     """Extract, verify, and atomically write artifacts to out_dir; return manifest."""
+    atomic_write_bytes = _load_atomic_write_bytes()
     parsed = parse_framed_artifacts(stdout_text)
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest: dict[str, dict[str, Any]] = {}

@@ -46,7 +46,7 @@ def atomic_write_bytes(
     if fsync_dir and os.name == "posix":
         dir_fd = -1
         try:
-            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            dir_fd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             os.fsync(dir_fd)
         except OSError:
             pass

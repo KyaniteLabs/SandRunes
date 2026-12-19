@@ -472,11 +472,7 @@ public:
     bool can_reuse(const llm_graph_params & params) override {
         GGML_UNUSED(params);
         const char * env_path = std::getenv("QWEN4_MTP_VOCAB_IDS_PATH");
-        const char * env_lim  = std::getenv("QWEN4_MTP_VOCAB_LIMIT");
-        const int64_t cur_lim = (env_lim && env_lim[0] != '\0')
-            ? kyanite::io::parse_strict_i64(env_lim, 0, n_vocab, "QWEN4_MTP_VOCAB_LIMIT")
-            : 0;
-        if (!env_path || env_path[0] == '\0' || cur_lim != vocab_limit) {
+        if (!env_path || env_path[0] == '\0') {
             return false;
         }
         std::vector<int32_t> cur_ids;
@@ -677,6 +673,10 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_out }, 0);
         LLAMA_LOG_INFO("%s: Qwen4 MTP using d2t draft-vocab trim (draft_vocab_size = %lld)\n",
                 __func__, (long long) n_vocab_out);
+    }
+
+    if (const char * env_vocab_limit = std::getenv("QWEN4_MTP_VOCAB_LIMIT"); env_vocab_limit && env_vocab_limit[0] != '\0') {
+        mtp_vocab_limit = kyanite::io::parse_strict_i64(env_vocab_limit, 0, n_vocab_out, "QWEN4_MTP_VOCAB_LIMIT");
     }
 
     // A standalone MTP draft may omit token_embd.weight (or opt into sharing via SANDRUNE_MTP_SHARE_EMBD=1
@@ -1399,11 +1399,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res->t_embd = cur;
 
     const char * env_vocab_ids_path = std::getenv("QWEN4_MTP_VOCAB_IDS_PATH");
-    const char * env_vocab_limit    = std::getenv("QWEN4_MTP_VOCAB_LIMIT");
     const int64_t n_vocab           = model.output->ne[1];
-    const int64_t mtp_vocab_limit   = (env_vocab_limit && env_vocab_limit[0] != '\0')
-        ? kyanite::io::parse_strict_i64(env_vocab_limit, 0, n_vocab, "QWEN4_MTP_VOCAB_LIMIT")
-        : 0;
+    const auto * qwen4_model_lim    = dynamic_cast<const llama_model_qwen4exp *>(&model);
+    const int64_t mtp_vocab_limit   = qwen4_model_lim ? qwen4_model_lim->mtp_vocab_limit : 0;
     const bool skip_logits          = cparams.embeddings && pooling_type != LLAMA_POOLING_TYPE_NONE;
 
     std::vector<int32_t> mtp_vocab_ids;

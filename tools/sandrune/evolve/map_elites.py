@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .device_profiles import DeviceProfile
 from .gf2_layout import CuTeSwizzle, WarpLanePermGF2
 from .glsl_emitter import emit_and_compile, executable_signature
-from .hardware_eval import AbbaResult, EvalResult, REMOTE_HOST, run_remote_abba, run_remote_eval
+from .hardware_eval import AbbaResult, EvalResult, get_remote_host, run_remote_abba, run_remote_eval
 from .kernel_space import (
     KernelGenome,
     UCB1OperatorBandit,
@@ -552,7 +552,7 @@ def run_evolution_campaign(
     neutral_dedup_skipped = 0
     active_surrogate = surrogate if surrogate is not None else OnlineRidgeSurrogate(min_observations=6, n_folds=5, seed=seed)
     op_bandit = UCB1OperatorBandit(operators=_allowed_operators_for_op(op))
-    eval_source_str = "native_vulkan" if local_runner else f"remote_ssh:{REMOTE_HOST}:gpu{gpu_index}"
+    eval_source_str = "native_vulkan" if local_runner else f"remote_ssh:{get_remote_host()}:gpu{gpu_index}"
     runner_args = {}
     if local_runner is not None or max_vram_mib is not None or cold_pool_mib:
         runner_args.update(local_runner=local_runner, max_vram_mib=max_vram_mib,

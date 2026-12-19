@@ -22,7 +22,6 @@ import argparse
 import hashlib
 import json
 import math
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -644,25 +643,15 @@ def build_design_space_matrix(receipt: dict[str, Any]) -> dict[str, Any]:
 
 def _atomic_write_ascii(target_path: Path, text: str) -> None:
     """
-    Atomically write strict ASCII text to target_path via a hidden same-directory
-    temp file (.<name>.tmp.<pid>), flush + os.fsync(), and os.replace().
-    Cleans up the temp file on any write/sync/replace failure.
+    Atomically write strict ASCII text to target_path via shared sandrune_common
+    (mkstemp + fchmod + fsync + os.replace + POSIX directory fsync).
     """
-    raw = text.encode("ascii")
-    tmp_path = target_path.parent / f".{target_path.name}.tmp.{os.getpid()}"
     try:
-        with open(tmp_path, "wb") as handle:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target_path)
-    except BaseException:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
-        raise
+        from .. import sandrune_common as _sr_common
+    except ImportError:
+        import sandrune_common as _sr_common
+
+    _sr_common.atomic_write_text(target_path, text, encoding="ascii", mode=0o644, refuse_symlink=True)
 
 
 def write_artifacts(out_dir: Path = DEFAULT_DIR) -> tuple[Path, Path]:

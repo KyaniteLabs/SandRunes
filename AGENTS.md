@@ -129,7 +129,7 @@ ninja -C build-hk -j 4 && ninja -C build-hk install
 | `LFM2_LOOP_ROUTER_DELTAS` | unset | Optional `.kloop` v2 per-pass MoE router delta toggle |
 | `LFM2_LOOP_EARLY_EXIT` / `LFM2_LOOP_HALT_THRESH` | unset | Optional `.kloop` v2 adaptive early-exit threshold |
 | `QWEN4_MTP_VOCAB_LIMIT` | unset | Optional vocab cap for Qwen4 MTP speculative head |
-| `KYANITE_ENGRAM_VERIFY_SHA256` | `0` | Enforce SHA-256 verification when loading `.keng` tables |
+| `KYANITE_ENGRAM_VERIFY_SHA256` | `1` | Enforce SHA-256 verification when loading `.keng` tables |
 | `SANDRUNE_PROF_FILTER` | `""` | Substring filter for `SANDRUNE_PROF=1` pipeline dump (e.g. `mul_mat_vec`) |
 | `SANDRUNE_PIPELINE_CACHE` | `$XDG_CACHE_HOME/sandrune/vk_pipeline_cache_<uuid>.bin` | Overrides persistent disk `VkPipelineCache` path |
 | `SANDRUNE_DISABLE_PIPELINE_CACHE` | `0` | Disables disk `VkPipelineCache` load/save |
@@ -150,7 +150,7 @@ ninja -C build-hk -j 4 && ninja -C build-hk install
 | `GGML_VK_Q1_0_MM_MIN_N` | `9` (AGX) / `7` (other) | Minimum `n` threshold for `mul_mm_q1_0_pc.comp` |
 | `GGML_VK_Q1_0_CM_MIN_N` | `128` (AGX) / `32` (`KHR_coopmat`) | Minimum `n` threshold for `Q1_0_SB8` native `mul_mm` `KHR_coopmat` path |
 | `LFM2_LOOP_ADAPTER` / `MINICPM5_LOOP_ADAPTER` | unset | Path to `.kloop` v2 recurrent loop adapter |
-| `LFM2_LOOP_PASSES` | model default | Number of recurrent loop passes `T` (`1..16`) |
+| `LFM2_LOOP_PASSES` | model default | Number of recurrent loop passes `T` (`2..16`) |
 | `KYANITE_ENGRAM_PATH` | unset | Path to zero-VRAM CPU-resident `.keng` Engram v2 table |
 | `KYANITE_ENGRAM_THREADS` | auto | Worker thread count for CPU Engram v2 lookups |
 

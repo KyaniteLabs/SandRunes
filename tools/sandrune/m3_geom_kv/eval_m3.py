@@ -17,7 +17,6 @@ from __future__ import annotations
 import argparse
 import gc
 import math
-import os
 import sys
 import time
 from dataclasses import dataclass
@@ -57,7 +56,6 @@ from .attention_hook import (
     use_m3_kv_codecs,
 )
 from .codecs import (
-    AsymmetricKVCodec,
     BaseKVCodec,
     IdentityKVCodec,
     build_codec,

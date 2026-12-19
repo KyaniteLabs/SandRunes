@@ -75,11 +75,31 @@ namespace engram_v2 {
 
 static constexpr int32_t  DSV41_ENGRAM_DEAD     = -1;
 static constexpr uint32_t KENG_VERSION          = 1;
-static constexpr uint32_t KENG_FLAG_TABLE_Q8_0  = 1u << 0;
-static constexpr uint32_t KENG_FLAG_DENSE_F16   = 1u << 1;
-static constexpr uint32_t KENG_FLAG_MASK_DEAD   = 1u << 2;
-static constexpr uint32_t KENG_FLAG_DENSE_Q8_0  = 1u << 3;
-static constexpr int      KENG_Q8_0_BLOCK_SIZE  = 32;
+static constexpr uint32_t KENG_FLAG_TABLE_Q8_0           = 1u << 0;
+static constexpr uint32_t KENG_FLAG_DENSE_F16            = 1u << 1;
+static constexpr uint32_t KENG_FLAG_MASK_DEAD            = 1u << 2;
+static constexpr uint32_t KENG_FLAG_DENSE_Q8_0           = 1u << 3;
+static constexpr uint32_t KENG_FLAG_HEADER_AUTHENTICATED = 1u << 4;
+static constexpr int      KENG_Q8_0_BLOCK_SIZE           = 32;
+
+static_assert(
+    (KENG_FLAG_TABLE_Q8_0 != 0u) &&
+    (KENG_FLAG_DENSE_F16 != 0u) &&
+    (KENG_FLAG_MASK_DEAD != 0u) &&
+    (KENG_FLAG_DENSE_Q8_0 != 0u) &&
+    (KENG_FLAG_HEADER_AUTHENTICATED != 0u) &&
+    ((KENG_FLAG_TABLE_Q8_0 & KENG_FLAG_DENSE_F16) == 0u) &&
+    ((KENG_FLAG_TABLE_Q8_0 & KENG_FLAG_MASK_DEAD) == 0u) &&
+    ((KENG_FLAG_TABLE_Q8_0 & KENG_FLAG_DENSE_Q8_0) == 0u) &&
+    ((KENG_FLAG_TABLE_Q8_0 & KENG_FLAG_HEADER_AUTHENTICATED) == 0u) &&
+    ((KENG_FLAG_DENSE_F16  & KENG_FLAG_MASK_DEAD) == 0u) &&
+    ((KENG_FLAG_DENSE_F16  & KENG_FLAG_DENSE_Q8_0) == 0u) &&
+    ((KENG_FLAG_DENSE_F16  & KENG_FLAG_HEADER_AUTHENTICATED) == 0u) &&
+    ((KENG_FLAG_MASK_DEAD  & KENG_FLAG_DENSE_Q8_0) == 0u) &&
+    ((KENG_FLAG_MASK_DEAD  & KENG_FLAG_HEADER_AUTHENTICATED) == 0u) &&
+    ((KENG_FLAG_DENSE_Q8_0 & KENG_FLAG_HEADER_AUTHENTICATED) == 0u),
+    "KENG_FLAG_* constants must be distinct non-overlapping bits"
+);
 
 enum class KengDenseDtype : uint8_t {
     F32  = 0,
@@ -88,8 +108,6 @@ enum class KengDenseDtype : uint8_t {
 };
 
 // Exact 64-byte `.keng` v1 binary preamble (matches `convert_engram_v2_to_keng.py`)
-static constexpr uint32_t KENG_FLAG_HEADER_AUTHENTICATED = 1u << 1;
-
 struct KengPreambleV1 {
     char     magic[4];
     uint32_t version;
@@ -1187,9 +1205,13 @@ public:
         static KengWorkerPool pool([]() {
             unsigned int hw = std::thread::hardware_concurrency();
             if (hw == 0) hw = 1;
-            if (const char * env_t = std::getenv("KYANITE_ENGRAM_THREADS")) {
-                int req = std::atoi(env_t);
-                if (req > 0) hw = (unsigned int) req;
+            if (const char * env_t = std::getenv("KYANITE_ENGRAM_THREADS"); env_t && env_t[0] != '\0') {
+                errno = 0;
+                char * end_t = nullptr;
+                const long req = std::strtol(env_t, &end_t, 10);
+                if (errno == 0 && end_t != env_t && *end_t == '\0' && req > 0 && req <= 256) {
+                    hw = (unsigned int) req;
+                }
             }
             return (int) std::min<unsigned int>(hw, 8u);
         }());
@@ -1973,19 +1995,30 @@ private:
 
         std::array<uint8_t, 32> verified_digest{};
         if (verify_sha256) {
-            verified_digest = sha256_bytes(mmap_.data() + pre.payload_off, static_cast<size_t>(pre.payload_len));
+            const uint8_t * pay_ptr = mmap_.data() + pre.payload_off;
+            const size_t    pay_len = static_cast<size_t>(pre.payload_len);
             if ((pre.flags & KENG_FLAG_HEADER_AUTHENTICATED) != 0u) {
+                // Single streaming pass over payload: authenticate preamble+header+payload
+                // and compute payload digest simultaneously without reading multi-GiB mmap twice.
                 KengPreambleV1 pre_zero = pre;
                 std::memset(pre_zero.payload_sha256_16, 0, sizeof(pre_zero.payload_sha256_16));
-                kyanite::sha256::Sha256 h;
-                h.update(reinterpret_cast<const uint8_t *>(&pre_zero), sizeof(pre_zero));
-                h.update(mmap_.data() + pre.header_json_off, static_cast<size_t>(pre.header_json_len));
-                h.update(mmap_.data() + pre.payload_off, static_cast<size_t>(pre.payload_len));
-                const auto full_digest = h.finalize();
+                kyanite::sha256::Sha256 h_full;
+                kyanite::sha256::Sha256 h_payload;
+                h_full.update(reinterpret_cast<const uint8_t *>(&pre_zero), sizeof(pre_zero));
+                h_full.update(mmap_.data() + pre.header_json_off, static_cast<size_t>(pre.header_json_len));
+                constexpr size_t kChunk = 1u << 20;
+                for (size_t off = 0; off < pay_len; off += kChunk) {
+                    const size_t n = std::min(kChunk, pay_len - off);
+                    h_full.update(pay_ptr + off, n);
+                    h_payload.update(pay_ptr + off, n);
+                }
+                const auto full_digest = h_full.finalize();
+                verified_digest = h_payload.finalize();
                 if (std::memcmp(full_digest.data(), pre.payload_sha256_16, 16) != 0) {
                     throw std::runtime_error("KYANITE_ENGRAM_PATH: preamble+header SHA-256 integrity check failed for " + file_path);
                 }
             } else {
+                verified_digest = sha256_bytes(pay_ptr, pay_len);
                 if (std::memcmp(verified_digest.data(), pre.payload_sha256_16, 16) != 0) {
                     throw std::runtime_error("KYANITE_ENGRAM_PATH: preamble SHA-256 integrity check failed for " + file_path);
                 }
@@ -2157,47 +2190,8 @@ private:
     }
 };
 
-// ----------------------------------------------------------------------------
-// 8. Thread-Safe Model Registry (100% No-Op When KYANITE_ENGRAM_PATH Is Unset)
-// ----------------------------------------------------------------------------
-
-class Registry {
-public:
-    static std::shared_ptr<EngramV2Runtime> attach(const void * model_key, int64_t n_embd, int64_t n_vocab) {
-        auto rt = EngramV2Runtime::load_from_env(n_embd, n_vocab);
-        if (!rt) {
-            return nullptr;
-        }
-        std::lock_guard<std::mutex> lk(mutex());
-        table()[model_key] = rt;
-        return rt;
-    }
-
-    static std::shared_ptr<EngramV2Runtime> get(const void * model_key) {
-        std::lock_guard<std::mutex> lk(mutex());
-        auto it = table().find(model_key);
-        return (it == table().end()) ? nullptr : it->second;
-    }
-
-    static void detach(const void * model_key) {
-        std::lock_guard<std::mutex> lk(mutex());
-        table().erase(model_key);
-    }
-
-private:
-    static std::mutex & mutex() {
-        static std::mutex m;
-        return m;
-    }
-
-    static std::unordered_map<const void *, std::shared_ptr<EngramV2Runtime>> & table() {
-        static std::unordered_map<const void *, std::shared_ptr<EngramV2Runtime>> t;
-        return t;
-    }
-};
-
 // ============================================================================
-// 9. Optional `llama.cpp` / GGML Graph Integration
+// 8. Optional `llama.cpp` / GGML Graph Integration
 // ============================================================================
 #if defined(KYANITE_ENGRAM_V2_WITH_GGML)
 
