@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -604,6 +605,68 @@ class TestServeLeversCli(unittest.TestCase):
         self.assertIn('"-np" "4"', out)
         self.assertIn('"-c" "8192"', out)  # total context is unchanged: llama-server divides it by -np
         self.assertIn("ctx/slot=2048", err)
+
+    def test_default_loopback_serve_pins_cors_origins_localhost(self) -> None:
+        # F-1: a loopback bind must not leave llama-server at cors_origins="*" (which disables
+        # the DNS-rebinding and CSRF guards); the launcher pins "localhost" by default.
+        proc = self._serve()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv = self._argv(proc)
+        self.assertEqual(argv[argv.index("--cors-origins") + 1], "localhost")
+
+    def test_all_loopback_hosts_pin_localhost_cors(self) -> None:
+        for host in ("127.0.0.1", "127.0.0.2", "::1", "localhost"):
+            with self.subTest(host=host):
+                proc = self._serve("--host", host)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                argv = self._argv(proc)
+                self.assertEqual(argv[argv.index("--cors-origins") + 1], "localhost")
+
+    def test_explicit_cors_origins_passthrough(self) -> None:
+        proc = self._serve("--cors-origins", "https://a.example,https://b.example")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv = self._argv(proc)
+        self.assertEqual(argv[argv.index("--cors-origins") + 1], "https://a.example,https://b.example")
+
+    def test_non_loopback_serve_keeps_upstream_default_cors(self) -> None:
+        # Non-loopback binds (e.g. the --share-token flows) must not be rewritten to localhost.
+        proc = self._serve("--host", "0.0.0.0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("--cors-origins", self._argv(proc))
+
+    def test_cors_origins_control_chars_fail_closed(self) -> None:
+        proc = self._serve("--cors-origins", "bad\x1bcors")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("control characters", proc.stderr)
+
+    def test_cors_origins_empty_fails_closed(self) -> None:
+        proc = self._serve("--cors-origins", "   ")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("--cors-origins must not be empty", proc.stderr)
+
+
+class TestMacosMetalChildEnv(unittest.TestCase):
+    """P3-4: the launcher exports AGX_RELAX_CDM_CTXSTORE_TIMEOUT=1 on the child env (macOS Metal)."""
+
+    def _child_env(self, platform: str, extra: dict) -> dict:
+        cli = _load_cli()
+        fake_sys = types.SimpleNamespace(platform=platform)
+        with mock.patch.object(cli, "sys", fake_sys), \
+             mock.patch.object(cli, "_configure_vulkan_driver_env", side_effect=lambda env, **kw: env), \
+             mock.patch.object(cli, "_append_darwin_vulkan_lib_dirs", lambda env: None), \
+             mock.patch.dict(os.environ, {}, clear=True):
+            return cli.sandrune_env(TOOLS_DIR, extra=extra, coopmat=False, allow_env_coopmat=True)
+
+    def test_macos_sets_agx_relax_without_overriding_explicit(self) -> None:
+        env = self._child_env("darwin", {})
+        self.assertEqual(env.get("AGX_RELAX_CDM_CTXSTORE_TIMEOUT"), "1")
+        # An explicit caller value (e.g. disabling the relax) is preserved, not overridden.
+        env0 = self._child_env("darwin", {"AGX_RELAX_CDM_CTXSTORE_TIMEOUT": "0"})
+        self.assertEqual(env0.get("AGX_RELAX_CDM_CTXSTORE_TIMEOUT"), "0")
+
+    def test_non_macos_does_not_set_agx_relax(self) -> None:
+        env = self._child_env("linux", {})
+        self.assertNotIn("AGX_RELAX_CDM_CTXSTORE_TIMEOUT", env)
 
 
 def _spec_cfg(**over) -> dict:

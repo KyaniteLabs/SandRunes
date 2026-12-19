@@ -1186,13 +1186,19 @@ public:
         active_total_   = active;
         active_workers_ = active - 1;
         done_count_.store(0, std::memory_order_relaxed);
-        gen_.fetch_add(1, std::memory_order_release);
-        if (sleeping_workers_.load(std::memory_order_acquire) > 0) {
+        // Dekker pair with worker_loop: seq_cst on the gen_ publish and the sleeper check
+        // (vs. the worker's sleeper count and gen_ predicate); release/acquire permits the
+        // store-load reorder on ARM64 (Apple Silicon) and a missed wakeup.
+        gen_.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> lk(mu_);
             cv_start_.notify_all();
         }
         thunk(task_ctx_, 0, count, active);
-        while (done_count_.load(std::memory_order_acquire) < active_workers_) {
+        // Wait for every worker, not just the active ones: idle workers are still reading
+        // active_workers_ for this generation and fn lives in the caller's scope.
+        const int n_workers = (int) workers_.size();
+        while (done_count_.load(std::memory_order_acquire) < n_workers) {
 #if KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH
             _mm_pause();
 #else
@@ -1227,7 +1233,7 @@ private:
             // Brief spin before sleeping for ultra-low wakeup latency during autoregressive decode
             bool woke = false;
             for (int spin = 0; spin < 256; ++spin) {
-                if (gen_.load(std::memory_order_acquire) != my_gen) {
+                if (gen_.load(std::memory_order_seq_cst) != my_gen) {
                     woke = true;
                     break;
                 }
@@ -1236,18 +1242,20 @@ private:
 #endif
             }
             if (!woke) {
-                sleeping_workers_.fetch_add(1, std::memory_order_acq_rel);
+                sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_start_.wait(lk, [&]() { return gen_.load(std::memory_order_acquire) != my_gen || stop_.load(std::memory_order_acquire); });
+                cv_start_.wait(lk, [&]() { return gen_.load(std::memory_order_seq_cst) != my_gen || stop_.load(std::memory_order_acquire); });
                 lk.unlock();
-                sleeping_workers_.fetch_sub(1, std::memory_order_acq_rel);
+                sleeping_workers_.fetch_sub(1, std::memory_order_seq_cst);
             }
             if (stop_.load(std::memory_order_acquire)) return;
-            my_gen = gen_.load(std::memory_order_acquire);
+            my_gen = gen_.load(std::memory_order_seq_cst);
             if (tid <= active_workers_) {
                 task_thunk_(task_ctx_, tid, task_count_, active_total_);
-                done_count_.fetch_add(1, std::memory_order_release);
             }
+            // Idle workers ack too so parallel_for can wait on all workers_.size() before
+            // overwriting task_* or letting fn leave scope.
+            done_count_.fetch_add(1, std::memory_order_release);
         }
     }
 
