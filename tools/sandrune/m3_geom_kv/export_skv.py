@@ -673,6 +673,53 @@ def build_skv_policy(
     return SKVPolicy(version=SKVP_VERSION, flags=flags, layers=layers)
 
 
+def build_layer_type_policy(
+    layout: ModelKVLayout,
+    layer_types: dict[int, int],
+    *,
+    seed: int = 2026,
+    attach_scales: bool = True,
+) -> SKVPolicy:
+    """Build an SKVP policy from an explicit per-layer ggml type map.
+
+    Used by the serve KV-policy planner for vendor-scoped selective policies
+    (for example iq4_nl on full-attention layers and sph3_kv elsewhere). Each
+    listed KV layer gets the same type for K and V; unlisted or non-KV layers
+    inherit the runtime default (-1). When ``attach_scales`` is set, deterministic
+    in-range equilibration scales are attached so the policy exercises the
+    equilibration path; they are planning fixtures, not calibrated values.
+    """
+    layers: list[LayerPolicy] = []
+    any_type_or_rot = False
+    any_equil = False
+    for il in range(layout.n_layer):
+        if not layout.has_kv(il) or il not in layer_types:
+            layers.append(LayerPolicy())
+            continue
+        tid = int(layer_types[il])
+        if tid not in ID_TO_GGML_TYPE or tid < 0:
+            raise ValueError(f"Unsupported ggml_type id {tid} for layer {il}")
+        hkv = layout.n_head_kv_per_layer[il]
+        dk = layout.head_dim_k
+        dv = layout.head_dim_v
+        lp = LayerPolicy(
+            type_k=tid,
+            type_v=tid,
+            n_rot_k=_default_rot_for_type(tid, "k", dk),
+            n_rot_v=_default_rot_for_type(tid, "v", dv),
+        )
+        any_type_or_rot = True
+        if attach_scales:
+            lp.n_head_kv_k, lp.head_dim_k = hkv, dk
+            lp.n_head_kv_v, lp.head_dim_v = hkv, dv
+            lp.d_k = _fixture_scales(il, "k", hkv, dk, seed, True)
+            lp.d_v = _fixture_scales(il, "v", hkv, dv, seed, True)
+            any_equil = True
+        layers.append(lp)
+    flags = (1 if any_type_or_rot else 0) | (2 if any_equil else 0)
+    return SKVPolicy(version=SKVP_VERSION, flags=flags, layers=layers)
+
+
 def write_skv(policy: SKVPolicy, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
