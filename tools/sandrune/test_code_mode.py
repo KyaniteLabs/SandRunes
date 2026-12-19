@@ -580,6 +580,157 @@ class CommandLine(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_fail_closed_without_seccomp_and_explicit_opt_in(self):
+        import io as _io
+        import resource as _res
+
+        def _run_inproc(allow_unsandboxed):
+            req = {
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "execute",
+                "params": {
+                    "code": "result = 42",
+                    "memory": 256,
+                    "seconds": 5.0,
+                    "output": 4096,
+                    "state": {},
+                    "persist": False,
+                    "allow_unsandboxed": allow_unsandboxed,
+                },
+            }
+            fake_in = _io.BytesIO(json.dumps(req).encode("ascii") + b"\n")
+            fake_out = _io.BytesIO()
+            fake_stdin = mock.Mock(buffer=fake_in)
+            fake_stdout = mock.Mock(buffer=fake_out)
+            with mock.patch.object(cm, "_restrict_linux", return_value=False), \
+                    mock.patch.object(_res, "setrlimit"), \
+                    mock.patch.object(sys, "stdin", fake_stdin), \
+                    mock.patch.object(sys, "stdout", fake_stdout), \
+                    mock.patch.object(sys, "stderr", _io.StringIO()):
+                cm._worker()
+            return json.loads(fake_out.getvalue().decode("ascii"))["result"]
+
+        denied = _run_inproc(False)
+        self.assertFalse(denied["seccomp"])
+        self.assertIsNone(denied["result"])
+        self.assertIn("SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE", denied["error"] or "")
+
+        allowed = _run_inproc(True)
+        self.assertFalse(allowed["seccomp"])
+        self.assertIsNone(allowed["error"])
+        self.assertEqual(allowed["result"], 42)
+
+        seen_requests = []
+
+        def _capture_worker(request, *_args):
+            seen_requests.append(dict(request))
+            return {"stdout": "", "stderr": "", "error": None, "result": 1, "truncated": False, "seccomp": True, "state": {}}
+
+        with mock.patch.object(cm, "_run_worker", side_effect=_capture_worker):
+            for val, expected in ((None, False), ("0", False), ("true", False), ("1", True)):
+                env_patch = {} if val is None else {"SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE": val}
+                with mock.patch.dict(os.environ, env_patch, clear=False):
+                    if val is None:
+                        os.environ.pop("SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE", None)
+                    seen_requests.clear()
+                    cm.execute_code("pass")
+                    self.assertEqual(seen_requests[0]["allow_unsandboxed"], expected)
+
+    def test_run_worker_reaps_killed_process_and_joins_thread(self):
+        import signal as _signal
+
+        proc = mock.Mock()
+        proc.pid = 424242
+        proc.poll.return_value = None
+        proc.wait.return_value = -9
+        proc.stdin = mock.Mock()
+        proc.stdout = mock.Mock()
+        proc.__enter__ = mock.Mock(return_value=proc)
+        proc.__exit__ = mock.Mock(return_value=False)
+
+        fake_thread = mock.Mock()
+        done_event = mock.Mock()
+        done_event.wait.return_value = False  # Simulate timeout
+
+        with mock.patch("subprocess.Popen", return_value=proc), \
+                mock.patch("os.killpg") as mock_killpg, \
+                mock.patch("threading.Thread", return_value=fake_thread), \
+                mock.patch("threading.Event", return_value=done_event):
+            with self.assertRaises(TimeoutError):
+                cm._run_worker(
+                    {"code": "pass", "memory": 64, "seconds": 1.0, "output": 256, "state": {}, "persist": False},
+                    {}, [], 4, time.monotonic() + 0.1,
+                )
+        mock_killpg.assert_called_once_with(424242, _signal.SIGKILL)
+        proc.wait.assert_called_once_with(timeout=2.0)
+        fake_thread.join.assert_called_once_with(timeout=2.0)
+
+    def test_format_observation_counts_header_and_caps_error(self):
+        # Exact boundary where JSON alone equals max_bytes: header (+12 B) must still fit.
+        base = {"error": None, "stdout": "x" * 100, "stderr": "", "result": None, "truncated": False}
+        exact_json_len = len(cm._json(base).encode("utf-8"))
+        out = cm.format_observation(base, max_bytes=exact_json_len)
+        self.assertLessEqual(len(out.encode("utf-8")), exact_json_len)
+        self.assertTrue(out.startswith("Observation\n"))
+        parsed = json.loads(out.split("\n", 1)[1])
+        self.assertTrue(parsed["truncated"])
+
+        # Huge error string must be bounded so total observation fits max_bytes.
+        big_err = {"error": "E" * 2000, "stdout": "S" * 500, "stderr": "R" * 500, "result": "V" * 500, "truncated": False}
+        for limit in (96, 128, 256, 512):
+            obs = cm.format_observation(big_err, max_bytes=limit)
+            self.assertLessEqual(len(obs.encode("utf-8")), limit, f"overflowed limit={limit}: {len(obs.encode('utf-8'))}")
+            body = json.loads(obs.split("\n", 1)[1])
+            self.assertTrue(body["truncated"])
+
+    def test_run_worker_timeout_expired_not_masked_and_override_vars_synced(self):
+        proc = mock.Mock()
+        proc.pid = 515151
+        proc.poll.return_value = None
+        proc.wait.side_effect = [subprocess.TimeoutExpired("worker", 0.1), -9]
+        proc.stdin = mock.Mock()
+        proc.stdout = mock.Mock()
+        proc.__enter__ = mock.Mock(return_value=proc)
+        proc.__exit__ = mock.Mock(return_value=False)
+
+        def _fake_thread(target=None, daemon=True):
+            th = mock.Mock()
+            th.start.side_effect = target
+            return th
+
+        with mock.patch("subprocess.Popen", return_value=proc), \
+                mock.patch("os.killpg"), \
+                mock.patch("threading.Thread", side_effect=_fake_thread), \
+                mock.patch.object(
+                    cm, "_exchange",
+                    return_value={"stdout": "", "stderr": "", "error": None, "result": 1, "truncated": False, "seccomp": True, "state": {}},
+                ):
+            with self.assertRaisesRegex(TimeoutError, "failed to exit"):
+                cm._run_worker(
+                    {"code": "pass", "memory": 64, "seconds": 1.0, "output": 256, "state": {}, "persist": False},
+                    {}, [], 4, time.monotonic() + 1.0,
+                )
+
+        # Verify SANDRUNE_OVERRIDE_VARS covers suffix _DISABLE and FORCE_* Vulkan flags.
+        cli_src = (TOOLS / "sandrune").read_text(encoding="utf-8")
+        for var in (
+            "GGML_VK_FA_SPARSE_DISABLE",
+            "GGML_VK_FA_QTOK_FOLD_DISABLE",
+            "GGML_VK_FORCE_Q6_K_SB8",
+            "GGML_VK_FORCE_Q4_0_SB8",
+            "GGML_VK_FORCE_IQ3_SB8",
+            "GGML_VK_FORCE_MMVQ",
+            "GGML_VK_FORCE_STREAM_K",
+            "GGML_VK_AGX_PREFETCH_B",
+            "GGML_VK_AGX_BK32_PINGPONG",
+            "GGML_VK_Q1_0_SG_SIZE",
+            "GGML_VK_ENABLE_MEMORY_PRIORITY",
+            "GGML_VK_FORCE_XE_FA",
+            "SANDRUNE_PIPELINE_CACHE",
+        ):
+            self.assertIn(f'"{var}"', cli_src, f"Missing {var} in SANDRUNE_OVERRIDE_VARS")
+
 
 if __name__ == "__main__":
     unittest.main()

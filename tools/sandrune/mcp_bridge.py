@@ -36,7 +36,6 @@ import ssl
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from typing import Any
@@ -48,7 +47,8 @@ if str(_HERE) not in sys.path:
 
 try:
     import mesh as _mesh  # noqa: E402
-except Exception:
+except Exception as _mesh_exc:
+    print(f"sandrune mcp_bridge: mesh module unavailable ({type(_mesh_exc).__name__})", file=sys.stderr)
     _mesh = None
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -86,11 +86,70 @@ def _sanitize_text(val: Any, max_len: int = 256) -> str:
 
 
 def _redact_secrets(text: str, secrets_list: list[str]) -> str:
-    out = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", text)
-    for sec in secrets_list:
-        if sec and len(sec) >= 4:
+    out = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [REDACTED]", text)
+    out = re.sub(r"(?i)\bbasic\s+[A-Za-z0-9+/=_-]+", "Basic [REDACTED]", out)
+    out = re.sub(r"(?i)(x-api-key\s*[:=]\s*)([^\s,;\"'&]+)", r"\1[REDACTED]", out)
+    out = re.sub(
+        r"(?i)([?&](?:token|api[_-]?key|access[_-]?token|auth|secret)=)([^&#\s\"']+)",
+        r"\1[REDACTED]",
+        out,
+    )
+    out = re.sub(
+        r'(?i)("(?:api[_-]?key|access[_-]?token|token|authorization|secret|password)"\s*:\s*")'
+        r'([^"\\]*(?:\\.[^"\\]*)*)(")',
+        r"\1[REDACTED]\3",
+        out,
+    )
+    # Longest-first exact replacement; short secrets (1..3 chars) require word boundaries.
+    for sec in sorted({s for s in secrets_list if isinstance(s, str) and s}, key=len, reverse=True):
+        if len(sec) >= 4:
             out = out.replace(sec, "[REDACTED]")
+        else:
+            out = re.sub(rf"(?<!\w){re.escape(sec)}(?!\w)", "[REDACTED]", out)
     return out
+
+
+_SECRET_ENV_KEY_RE = re.compile(r"(?i)(?:token|key|secret|pass|auth|cred|bearer|cookie)")
+
+
+def _collect_server_secrets(entry: dict[str, Any], *, secret_env_only: bool = False) -> list[str]:
+    secrets_list: list[str] = []
+    tok = entry.get("token")
+    if isinstance(tok, str) and tok:
+        secrets_list.append(tok)
+    headers = entry.get("headers")
+    if isinstance(headers, dict):
+        for val in headers.values():
+            if isinstance(val, str) and val:
+                secrets_list.append(val)
+    env = entry.get("env")
+    if isinstance(env, dict):
+        for k, val in env.items():
+            if isinstance(val, str) and val and (not secret_env_only or _SECRET_ENV_KEY_RE.search(str(k))):
+                secrets_list.append(val)
+    return secrets_list
+
+
+def _scrub_json_secrets(value: Any, secrets_list: list[str], depth: int = 0) -> Any:
+    if depth > 12:
+        raise ValueError("MCP payload nested too deeply")
+    if isinstance(value, str):
+        return _redact_secrets(value, secrets_list)
+    if isinstance(value, list):
+        return [_scrub_json_secrets(v, secrets_list, depth + 1) for v in value]
+    if isinstance(value, dict):
+        scrubbed: dict[str, Any] = {}
+        for k, v in value.items():
+            key_s = str(k)
+            if isinstance(v, str) and re.fullmatch(
+                r"(?i)(?:api[_-]?key|access[_-]?token|token|authorization|secret|password|x-api-key)",
+                key_s,
+            ):
+                scrubbed[key_s] = "[REDACTED]"
+            else:
+                scrubbed[key_s] = _scrub_json_secrets(v, secrets_list, depth + 1)
+        return scrubbed
+    return value
 
 
 def _safe_error_text(exc: Any, secrets_list: list[str], max_len: int = 300) -> str:
@@ -149,32 +208,12 @@ def mcp_config_path() -> Path:
 
 
 def _atomic_write_json_0600(path: Path, payload: dict[str, Any]) -> None:
-    if path.is_symlink():
-        raise ValueError(f"refusing to write through symlinked MCP config: {path.name}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp = Path(tmp_name)
     try:
-        try:
-            os.fchmod(fd, 0o600)
-        except (AttributeError, OSError):
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        from . import sandrune_common as _sr_common
+    except ImportError:
+        import sandrune_common as _sr_common
+
+    _sr_common.atomic_write_json(path, payload, mode=0o600, ensure_ascii=True, refuse_symlink=True)
 
 
 def _read_regular_file_nofollow(path: Path, max_bytes: int = 256 * 1024) -> bytes:
@@ -234,9 +273,12 @@ def _resolve_mcp_http_url(
     if not allow_public:
         if _mesh is None:
             raise RuntimeError("SandRunes mesh validator unavailable")
-        pinned = _mesh.resolve_and_pin_mesh_host(host, port, scheme=scheme)
-        if expected_pinned_ip and pinned["pinned_ip"] != expected_pinned_ip:
-            raise ValueError(f"MCP server pinned IP changed (expected {expected_pinned_ip}, got {pinned['pinned_ip']})")
+        pinned = _mesh.resolve_and_pin_mesh_host(
+            host,
+            port,
+            scheme=scheme,
+            expected_pinned_ip=expected_pinned_ip,
+        )
         return {**pinned, "path": path}
 
     # Explicit opt-in public MCP server: must use HTTPS and resolve ONLY to globally routable IPs.
@@ -280,10 +322,14 @@ def _resolve_mcp_http_url(
             raise ValueError(f"MCP host resolved to link-local/metadata IP {ip_obj}")
         if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _LINK_LOCAL_V6:
             raise ValueError(f"MCP host resolved to IPv6 link-local {ip_obj}")
-    v4s = [str(x) for x in ips if isinstance(x, ipaddress.IPv4Address)]
-    pinned_ip = v4s[0] if v4s else str(ips[0])
-    if expected_pinned_ip and pinned_ip != expected_pinned_ip:
-        raise ValueError(f"MCP server pinned IP changed (expected {expected_pinned_ip}, got {pinned_ip})")
+    ip_strs = [str(x) for x in ips]
+    if expected_pinned_ip:
+        if expected_pinned_ip not in ip_strs:
+            raise ValueError(f"MCP server pinned IP changed (expected {expected_pinned_ip}, got {ip_strs})")
+        pinned_ip = expected_pinned_ip
+    else:
+        v4s = [str(x) for x in ips if isinstance(x, ipaddress.IPv4Address)]
+        pinned_ip = v4s[0] if v4s else ip_strs[0]
     host_part = f"[{host}]" if ":" in host else host
     host_header = host_part if port == 443 else f"{host_part}:{port}"
     return {
@@ -588,7 +634,7 @@ def _stdio_rpc_exchange(
     *,
     timeout_s: float,
 ) -> Any:
-    secrets_list = list((entry.get("env") or {}).values())
+    secrets_list = _collect_server_secrets(entry)
     child_env = {k: os.environ[k] for k in _SAFE_BASE_ENV_KEYS if k in os.environ}
     child_env.update(entry.get("env") or {})
     deadline = time.monotonic() + max(0.2, min(float(timeout_s), MCP_MAX_TIMEOUT_S))
@@ -776,7 +822,7 @@ def _http_rpc_exchange(
     timeout_s: float,
 ) -> Any:
     tok = entry.get("token")
-    secrets_list = [tok] if tok else []
+    secrets_list = _collect_server_secrets(entry)
     deadline = time.monotonic() + max(0.2, min(float(timeout_s), MCP_MAX_TIMEOUT_S))
     pinned = _resolve_mcp_http_url(
         entry["url"],
@@ -854,8 +900,11 @@ def _http_rpc_exchange(
             _post_one({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, sid)
         except TimeoutError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            print(
+                f"sandrune mcp_bridge: notifications/initialized failed ({_safe_error_text(exc, secrets_list, 120)})",
+                file=sys.stderr,
+            )
         _, res_msg, _ = _post_one({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}, sid)
         if not isinstance(res_msg, dict):
             raise RuntimeError("MCP server returned empty response")
@@ -961,14 +1010,17 @@ def call_mcp_tool(
         raw = _stdio_rpc_exchange(entry, "tools/call", params, timeout_s=timeout_s)
     else:
         raw = _http_rpc_exchange(entry, "tools/call", params, timeout_s=timeout_s)
+    secrets_list = _collect_server_secrets(entry, secret_env_only=True)
     text_parts: list[str] = []
     if isinstance(raw, dict) and isinstance(raw.get("content"), list):
         for blk in raw["content"]:
             if isinstance(blk, dict) and isinstance(blk.get("text"), str):
                 text_parts.append(blk["text"])
+    scrubbed_raw = _scrub_json_secrets(_clean_json(raw), secrets_list)
+    scrubbed_text = _redact_secrets("\n".join(text_parts), secrets_list)
     return _bound_json_payload({
         "server": entry["name"],
         "tool": clean_tool,
-        "text": "\n".join(text_parts),
-        "result": raw,
+        "text": scrubbed_text,
+        "result": scrubbed_raw,
     })

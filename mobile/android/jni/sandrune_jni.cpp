@@ -175,10 +175,13 @@ jstring make_jstring_from_utf8(JNIEnv* env, const std::string& utf8) {
     return env->NewString(utf16.data(), static_cast<jsize>(utf16.size()));
 }
 
+std::recursive_mutex& env_init_mutex();
+
 class ScopedEnvVar {
 public:
     explicit ScopedEnvVar(const char* name) : name_(name ? name : "") {
         if (!name_.empty()) {
+            std::lock_guard<std::recursive_mutex> lock(env_init_mutex());
             const char* cur = std::getenv(name_.c_str());
             if (cur != nullptr) {
                 had_prev_ = true;
@@ -192,12 +195,14 @@ public:
 
     void set(const std::string& value) {
         if (!name_.empty()) {
+            std::lock_guard<std::recursive_mutex> lock(env_init_mutex());
             setenv(name_.c_str(), value.c_str(), 1);
         }
     }
 
     void unset() {
         if (!name_.empty()) {
+            std::lock_guard<std::recursive_mutex> lock(env_init_mutex());
             unsetenv(name_.c_str());
         }
     }
@@ -206,6 +211,7 @@ public:
         if (name_.empty()) {
             return;
         }
+        std::lock_guard<std::recursive_mutex> lock(env_init_mutex());
         if (had_prev_) {
             setenv(name_.c_str(), prev_val_.c_str(), 1);
         } else {
@@ -325,18 +331,29 @@ MemInfoSnapshot read_proc_meminfo() {
 
 uint64_t get_min_headroom_mib() {
     const char* env_val = std::getenv("SANDRUNE_ANDROID_MIN_MEM_MIB");
-    if (!env_val || env_val[0] == '\0' || !std::isdigit(static_cast<unsigned char>(env_val[0]))) {
+    if (!env_val) {
+        return kDefaultMinHeadroomMiB;
+    }
+    if (env_val[0] == '\0' || !std::isdigit(static_cast<unsigned char>(env_val[0]))) {
+        log_error("get_min_headroom_mib: ignoring invalid SANDRUNE_ANDROID_MIN_MEM_MIB='%s' (using default %llu MiB)",
+                  env_val, static_cast<unsigned long long>(kDefaultMinHeadroomMiB));
         return kDefaultMinHeadroomMiB;
     }
     errno = 0;
     char* end = nullptr;
     const unsigned long long parsed = std::strtoull(env_val, &end, 10);
     if (errno != 0 || end == env_val || *end != '\0') {
+        log_error("get_min_headroom_mib: ignoring malformed SANDRUNE_ANDROID_MIN_MEM_MIB='%s' (using default %llu MiB)",
+                  env_val, static_cast<unsigned long long>(kDefaultMinHeadroomMiB));
         return kDefaultMinHeadroomMiB;
     }
     const uint64_t clamped = std::max<uint64_t>(
         kMinHeadroomFloorMiB,
         std::min<uint64_t>(kMaxHeadroomCeilMiB, static_cast<uint64_t>(parsed)));
+    if (clamped != static_cast<uint64_t>(parsed)) {
+        log_error("get_min_headroom_mib: clamping SANDRUNE_ANDROID_MIN_MEM_MIB=%llu to %llu MiB",
+                  parsed, static_cast<unsigned long long>(clamped));
+    }
     return clamped;
 }
 
@@ -394,8 +411,8 @@ SessionRegistry& session_registry() {
     return reg;
 }
 
-std::mutex& env_init_mutex() {
-    static std::mutex mu;
+std::recursive_mutex& env_init_mutex() {
+    static std::recursive_mutex mu;
     return mu;
 }
 
@@ -508,7 +525,7 @@ Java_tech_kyanitelabs_sandrune_SandruneEngine_nativeInit(
 
         auto session = std::make_shared<SandruneSession>();
         {
-            std::lock_guard<std::mutex> env_lock(env_init_mutex());
+            std::lock_guard<std::recursive_mutex> env_lock(env_init_mutex());
             ScopedEnvVar guard_kyanite_engram("KYANITE_ENGRAM_PATH");
             ScopedEnvVar guard_lfm2_engram("LFM2_ENGRAM_ADAPTER");
             if (!engram_path.empty()) {

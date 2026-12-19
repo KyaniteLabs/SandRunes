@@ -1,5 +1,6 @@
 """Offline, in-memory 16 kHz mono PCM dictation for the GUI and terminal."""
 
+from collections import OrderedDict
 import json
 import os
 import queue
@@ -7,6 +8,7 @@ import threading
 from pathlib import Path
 
 UNAVAILABLE = "Install vosk and set SANDRUNE_VOSK_MODEL to an unpacked local model."
+STT_RUNTIME_ERROR = "Offline speech decoder encountered a runtime error."
 MIC_ERROR = "Check the local microphone and install sounddevice."
 
 
@@ -16,8 +18,14 @@ def merge_draft_and_transcript(original, finalized, interim):
     return original + separator + tail
 
 
-_models = {}
+_MAX_CACHED_MODELS = 2
+_models = OrderedDict()
 _model_lock = threading.Lock()
+
+
+def clear_model_cache():
+    with _model_lock:
+        _models.clear()
 
 
 class Recognizer:
@@ -29,9 +37,13 @@ class Recognizer:
         import vosk
         model_dir = Path(path).resolve()
         with _model_lock:
-            if model_dir not in _models:
+            if model_dir in _models:
+                _models.move_to_end(model_dir)
+            else:
                 vosk.SetLogLevel(-1)
                 _models[model_dir] = vosk.Model(model_path=path)
+                while len(_models) > _MAX_CACHED_MODELS:
+                    _models.popitem(last=False)
             self.model = _models[model_dir]
         self.decoder = vosk.KaldiRecognizer(self.model, 16000)
 
@@ -82,15 +94,21 @@ class Dictation:
     def _decode(self, sid, frames):
         try:
             recognizer = Recognizer()
-            self.events.put((sid, "ready", None))
-            while sid == self.active_session_id:
-                try:
-                    pcm = frames.get(timeout=0.2)
-                except queue.Empty:
-                    continue
-                self.events.put((sid, "result", recognizer.feed(pcm)))
         except Exception:
             self.events.put((sid, "error", UNAVAILABLE))
+            return
+        self.events.put((sid, "ready", None))
+        while sid == self.active_session_id:
+            try:
+                pcm = frames.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                res = recognizer.feed(pcm)
+            except Exception as exc:
+                self.events.put((sid, "error", f"{STT_RUNTIME_ERROR} ({type(exc).__name__})"))
+                return
+            self.events.put((sid, "result", res))
 
     def _listen(self, sid):
         import sounddevice

@@ -21,7 +21,11 @@ from pathlib import Path
 
 from .spv_parser import SpvModule, parse_spirv_bytes
 
-DEFAULT_CACHE_DIR = Path(os.environ.get("TMPDIR", "/tmp")) / "sandrune-verify-spirv-cache"
+def default_cache_dir() -> Path:
+    return Path(os.environ.get("TMPDIR", "/tmp")) / "sandrune-verify-spirv-cache"
+
+
+DEFAULT_CACHE_DIR = Path("/tmp/sandrune-verify-spirv-cache")
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SHADER_DIR = REPO_ROOT / "ggml" / "src" / "ggml-vulkan" / "vulkan-shaders"
 
@@ -224,10 +228,12 @@ def _run_glslc_and_val(
 def compile_shader(
     spec: ShaderSpec,
     shader_dir: Path = DEFAULT_SHADER_DIR,
-    cache_dir: Path = DEFAULT_CACHE_DIR,
+    cache_dir: Path | None = None,
     use_cache: bool = True,
 ) -> CompiledShader:
     """Compile a Sandrune ShaderSpec via glslc and validate via spirv-val."""
+    if cache_dir is None:
+        cache_dir = default_cache_dir()
     src_path = shader_dir / spec.source
     if not src_path.is_file():
         raise FileNotFoundError(f"Shader source not found: {src_path}")
@@ -248,9 +254,16 @@ def compile_shader(
         if cached_spv.is_file():
             return CompiledShader(spec=spec, spv_bytes=cached_spv.read_bytes(), spv_path=cached_spv, validated=True, cached=True)
 
-        tmp_spv = cache_dir / f".{spec.name}-{key_hash}.{os.getpid()}.tmp.spv"
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{spec.name}-{key_hash}.", suffix=".tmp.spv", dir=str(cache_dir))
+        os.close(tmp_fd)
+        tmp_spv = Path(tmp_name)
         try:
             data = _run_glslc_and_val(src_path, shader_dir, tmp_spv, spec.defines, spec.target_env, spec.optimize)
+            try:
+                with tmp_spv.open("rb") as fh:
+                    os.fsync(fh.fileno())
+            except OSError:
+                pass
             os.replace(tmp_spv, cached_spv)
         finally:
             if tmp_spv.exists():
@@ -286,11 +299,13 @@ def compile_glsl_source(
 def compile_shaders(
     names: list[str] | None = None,
     shader_dir: Path = DEFAULT_SHADER_DIR,
-    cache_dir: Path = DEFAULT_CACHE_DIR,
+    cache_dir: Path | None = None,
     workers: int = 4,
     use_cache: bool = True,
 ) -> dict[str, CompiledShader]:
     """Compile selected (or all) SANDRUNE_SHADERS using at most 4 worker threads."""
+    if cache_dir is None:
+        cache_dir = default_cache_dir()
     target_names = names if names is not None else list(SANDRUNE_SHADERS.keys())
     capped_workers = max(1, min(4, workers))
     specs = [SANDRUNE_SHADERS[n] for n in target_names]

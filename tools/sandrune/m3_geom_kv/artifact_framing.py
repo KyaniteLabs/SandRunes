@@ -5,10 +5,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
 import re
 from pathlib import Path
 from typing import Any
+
+from ..sandrune_common import atomic_write_bytes
+
+DEFAULT_MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
 
 _BEGIN_RE = re.compile(
     r"^===M3_ARTIFACT_BEGIN name=([A-Za-z0-9._-]+) bytes=(\d+) sha256=([0-9a-f]{64})===$"
@@ -37,8 +40,14 @@ def emit_json_artifact(name: str, obj: Any) -> tuple[int, str]:
     return len(raw), digest
 
 
-def parse_framed_artifacts(stdout_text: str) -> dict[str, bytes]:
+def parse_framed_artifacts(
+    stdout_text: str,
+    *,
+    max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
+) -> dict[str, bytes]:
     """Parse and SHA-256 verify all framed artifacts from captured stdout."""
+    if max_artifact_bytes <= 0:
+        raise ValueError(f"max_artifact_bytes must be positive, got {max_artifact_bytes}")
     artifacts: dict[str, bytes] = {}
     cur_name: str | None = None
     cur_bytes: int = 0
@@ -51,7 +60,13 @@ def parse_framed_artifacts(stdout_text: str) -> dict[str, bytes]:
             m = _BEGIN_RE.match(line)
             if m:
                 cur_name = m.group(1)
+                if cur_name in artifacts:
+                    raise ValueError(f"Duplicate artifact frame name: {cur_name!r}")
                 cur_bytes = int(m.group(2))
+                if cur_bytes > max_artifact_bytes:
+                    raise ValueError(
+                        f"Artifact {cur_name!r} declared size {cur_bytes} exceeds cap {max_artifact_bytes}"
+                    )
                 cur_sha = m.group(3)
                 cur_chunks = []
             elif "===M3_ARTIFACT_BEGIN" in line or "===M3_ARTIFACT_END" in line:
@@ -94,9 +109,7 @@ def write_verified_artifacts(stdout_text: str, out_dir: Path) -> dict[str, dict[
         dest = (out_dir / name).resolve()
         if dest.parent != out_dir.resolve():
             raise ValueError(f"Refusing path escape for artifact {name!r}")
-        tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
-        tmp.write_bytes(raw)
-        os.replace(tmp, dest)
+        atomic_write_bytes(dest, raw, mode=0o644)
         sha = hashlib.sha256(raw).hexdigest()
         # Verify written file round-trip from disk.
         disk_raw = dest.read_bytes()

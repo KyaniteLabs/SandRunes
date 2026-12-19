@@ -31,7 +31,6 @@ import socket
 import ssl
 import struct
 import subprocess
-import tempfile
 import threading
 import time
 from typing import Any
@@ -289,29 +288,29 @@ def load_saved_peers(path: Path | None = None) -> list[dict[str, Any]]:
 
 
 def _atomic_write_json_0600(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp = Path(tmp_name)
     try:
-        try:
-            os.fchmod(fd, 0o600)
-        except (AttributeError, OSError):
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(data)
-            fh.flush()
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        from . import sandrune_common as _sr_common
+    except ImportError:
+        import sandrune_common as _sr_common
+
+    _sr_common.atomic_write_json(path, payload, mode=0o600, ensure_ascii=False, refuse_symlink=True)
+
+
+def _serialize_peer(peer: dict[str, Any]) -> dict[str, Any]:
+    """Serialize a saved peer record consistently across add/update and remove."""
+    return {
+        k: v
+        for k, v in {
+            "id": peer["id"],
+            "host": peer["host"],
+            "port": peer["port"],
+            "scheme": peer["scheme"],
+            "name": peer["name"],
+            "token": peer.get("token"),
+            "pinned_ip": peer.get("pinned_ip"),
+        }.items()
+        if v is not None
+    }
 
 
 def save_mesh_peer(
@@ -364,22 +363,7 @@ def save_mesh_peer(
             "token": clean_tok,
             "pinned_ip": resolved_pin,
         })
-    serial = [
-        {
-            k: v
-            for k, v in {
-                "id": p["id"],
-                "host": p["host"],
-                "port": p["port"],
-                "scheme": p["scheme"],
-                "name": p["name"],
-                "token": p.get("token"),
-                "pinned_ip": p.get("pinned_ip"),
-            }.items()
-            if v is not None
-        }
-        for p in peers
-    ]
+    serial = [_serialize_peer(p) for p in peers]
     _atomic_write_json_0600(cfg, {"version": 1, "peers": serial})
     return {
         "id": ep["id"],
@@ -413,21 +397,7 @@ def remove_mesh_peer(target: str, path: Path | None = None) -> bool:
     ]
     if len(kept) == len(peers):
         return False
-    serial = [
-        {
-            k: v
-            for k, v in {
-                "id": p["id"],
-                "host": p["host"],
-                "port": p["port"],
-                "scheme": p["scheme"],
-                "name": p["name"],
-                "token": p.get("token"),
-            }.items()
-            if v is not None
-        }
-        for p in kept
-    ]
+    serial = [_serialize_peer(p) for p in kept]
     _atomic_write_json_0600(cfg, {"version": 1, "peers": serial})
     return True
 
@@ -1009,15 +979,28 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
-def resolve_and_pin_mesh_host(host: str, port: int, *, scheme: str = "http") -> dict[str, Any]:
+def resolve_and_pin_mesh_host(
+    host: str,
+    port: int,
+    *,
+    scheme: str = "http",
+    expected_pinned_ip: str | None = None,
+) -> dict[str, Any]:
     """
     Validate a mesh endpoint and, when the host is a .local/.ts.net hostname,
     resolve DNS once, validate EVERY returned IP through classify_mesh_host()
     (blocking rogue mDNS / split-DNS / metadata rebinding), and return the
     pinned numeric IP plus canonical Host header value.
+    When expected_pinned_ip is provided, accept it if present anywhere in the
+    validated address list (matching iOS/Android pin semantics).
     """
     ep = validate_mesh_endpoint(host, port, scheme=scheme)
     canon = ep["host"]
+    norm_expected: str | None = None
+    if expected_pinned_ip is not None and expected_pinned_ip.strip():
+        exp_host, _ = classify_mesh_host(expected_pinned_ip.strip())
+        ipaddress.ip_address(exp_host)
+        norm_expected = exp_host
     if canon == "localhost":
         pinned_ip = "127.0.0.1"
     else:
@@ -1044,8 +1027,20 @@ def resolve_and_pin_mesh_host(host: str, port: int, *, scheme: str = "http") -> 
                     validated_ips.append(resolved_ip)
             if not validated_ips:
                 raise ValueError(f"mesh host {canon!r} resolved to no usable addresses")
-            ipv4s = [addr for addr in validated_ips if ":" not in addr]
-            pinned_ip = ipv4s[0] if ipv4s else validated_ips[0]
+            if norm_expected is not None:
+                if norm_expected not in validated_ips:
+                    raise ValueError(
+                        f"mesh host {canon!r} pinned IP mismatch (expected {norm_expected}, got {validated_ips})"
+                    )
+                pinned_ip = norm_expected
+            else:
+                ipv4s = [addr for addr in validated_ips if ":" not in addr]
+                pinned_ip = ipv4s[0] if ipv4s else validated_ips[0]
+
+    if norm_expected is not None and pinned_ip != norm_expected:
+        raise ValueError(
+            f"mesh host {canon!r} pinned IP mismatch (expected {norm_expected}, got {pinned_ip})"
+        )
 
     default_port = 443 if ep["scheme"] == "https" else 80
     host_part = f"[{canon}]" if ":" in canon else canon

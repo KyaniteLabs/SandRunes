@@ -496,6 +496,81 @@ class TestSandruneMesh(unittest.TestCase):
             self.assertNotEqual(r_dash.returncode, 0)
             self.assertIn("--share-name", r_dash.stderr)
 
+    def test_remove_mesh_peer_preserves_pinned_ip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "mesh_peers.json"
+            a = mesh.save_mesh_peer(
+                "studio.local",
+                8081,
+                name="StudioA",
+                token="tok_a",
+                pinned_ip="192.168.1.10",
+                path=cfg,
+            )
+            b = mesh.save_mesh_peer(
+                "mini.local",
+                8082,
+                name="MiniB",
+                token="tok_b",
+                pinned_ip="192.168.1.20",
+                path=cfg,
+            )
+            self.assertTrue(mesh.remove_mesh_peer(b["id"], path=cfg))
+            remaining = mesh.load_saved_peers(cfg)
+            self.assertEqual(len(remaining), 1)
+            self.assertEqual(remaining[0]["id"], a["id"])
+            self.assertEqual(remaining[0]["pinned_ip"], "192.168.1.10")
+            self.assertEqual(remaining[0]["token"], "tok_a")
+
+    def test_shared_mesh_ssrf_conformance_vectors(self) -> None:
+        import mcp_bridge
+
+        vec_path = _REPO_ROOT / "tests" / "mesh_ssrf_vectors.json"
+        vectors = json.loads(vec_path.read_text(encoding="utf-8"))
+
+        for case in vectors["allowed_hosts"]:
+            canon, transport = mesh.classify_mesh_host(case["input"])
+            self.assertEqual(canon, case["canonical"], case)
+            self.assertEqual(transport, case["transport"], case)
+
+        for bad in vectors["rejected_hosts"]:
+            with self.assertRaises(ValueError, msg=f"expected rejection for {bad!r}"):
+                mesh.classify_mesh_host(bad)
+
+        for case in vectors["peer_ids"]:
+            self.assertEqual(mesh.make_peer_id(case["host"], case["port"]), case["expected"], case)
+
+        for case in vectors["dns_pinning_cases"]:
+            infos = [
+                (10 if ":" in ip else 2, 1, 6, "", (ip, case["port"]))
+                for ip in case["resolved_ips"]
+            ]
+            with mock.patch.object(mesh.socket, "getaddrinfo", return_value=infos):
+                if case["expect_ok"]:
+                    pinned = mesh.resolve_and_pin_mesh_host(
+                        case["host"],
+                        case["port"],
+                        expected_pinned_ip=case["expected_pinned_ip"],
+                    )
+                    self.assertEqual(pinned["pinned_ip"], case["expect_pinned_ip"], case["name"])
+                    mcp_pinned = mcp_bridge._resolve_mcp_http_url(
+                        f"http://{case['host']}:{case['port']}/mcp",
+                        expected_pinned_ip=case["expected_pinned_ip"],
+                    )
+                    self.assertEqual(mcp_pinned["pinned_ip"], case["expect_pinned_ip"], case["name"])
+                else:
+                    with self.assertRaises(ValueError, msg=case["name"]):
+                        mesh.resolve_and_pin_mesh_host(
+                            case["host"],
+                            case["port"],
+                            expected_pinned_ip=case["expected_pinned_ip"],
+                        )
+                    with self.assertRaises(ValueError, msg=case["name"]):
+                        mcp_bridge._resolve_mcp_http_url(
+                            f"http://{case['host']}:{case['port']}/mcp",
+                            expected_pinned_ip=case["expected_pinned_ip"],
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

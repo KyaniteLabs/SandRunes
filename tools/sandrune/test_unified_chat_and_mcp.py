@@ -554,6 +554,41 @@ class TestUnifiedChatAndMcpBridge(unittest.TestCase):
         )
         self.assertTrue(json.loads(r4.stdout)["removed"])
 
+    def test_redact_secrets_and_tools_call_scrub(self):
+        raw = (
+            "Authorization: Bearer tok_bearer_123 "
+            "Basic dXNlcjpwYXNz "
+            "X-Api-Key: xkey_999 "
+            "https://example.local/mcp?token=qtok_777&api_key=qkey_888 "
+            '{"api_key":"jkey_111","token":"jtok_222","msg":"cat k1 cat"}'
+        )
+        red = mcp_bridge._redact_secrets(raw, ["k1", "secret_longer"])
+        for leaked in ("tok_bearer_123", "dXNlcjpwYXNz", "xkey_999", "qtok_777", "qkey_888", "jkey_111", "jtok_222"):
+            self.assertNotIn(leaked, red, f"secret leaked: {leaked} in {red}")
+        # Word-boundary short secret must redact standalone token without shredding 'cat'
+        self.assertIn("cat [REDACTED] cat", red)
+        self.assertNotIn("[REDACTED]at", red)
+
+        # call_mcp_tool must scrub secrets from both text and result payloads
+        mcp_bridge.save_mcp_server(
+            name="leaktest",
+            transport="stdio",
+            command=sys.executable,
+            args=[str(self.mock_stdio)],
+            description="Leak check",
+            env={"API_KEY": "env_secret_42"},
+            config_path=self.mcp_cfg,
+        )
+        fake_raw = {
+            "content": [{"type": "text", "text": "Bearer b999 env_secret_42 ?token=qt999"}],
+            "meta": {"api_key": "mk999", "note": "Basic c2VjcmV0"},
+        }
+        with mock.patch.object(mcp_bridge, "_stdio_rpc_exchange", return_value=fake_raw):
+            res = mcp_bridge.call_mcp_tool("leaktest", "add_numbers", {}, config_path=self.mcp_cfg)
+        dumped = json.dumps(res)
+        for leaked in ("b999", "env_secret_42", "qt999", "mk999", "c2VjcmV0"):
+            self.assertNotIn(leaked, dumped, f"tools/call leaked {leaked}: {dumped}")
+
 
 if __name__ == "__main__":
     unittest.main()

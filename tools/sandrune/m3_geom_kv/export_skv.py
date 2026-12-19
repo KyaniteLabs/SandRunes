@@ -154,40 +154,65 @@ def parse_ggml_type(spec: str | int) -> int:
     return val
 
 
-def _read_gguf_str(f) -> str:
+_MAX_GGUF_STR_BYTES = 16 * 1024 * 1024
+_MAX_GGUF_ARRAY_LEN = 1_000_000
+_MAX_GGUF_META_BYTES = 64 * 1024 * 1024
+_MAX_GGUF_NESTING_DEPTH = 8
+
+
+def _read_gguf_str(f, budget: list[int] | None = None) -> str:
     raw = f.read(8)
     if len(raw) != 8:
         raise ValueError("Truncated GGUF string length")
     (n,) = struct.unpack("<Q", raw)
+    if n > _MAX_GGUF_STR_BYTES:
+        raise ValueError(f"GGUF string length {n} exceeds cap {_MAX_GGUF_STR_BYTES}")
+    if budget is not None:
+        if n > budget[0]:
+            raise ValueError("GGUF metadata exceeds total byte cap")
+        budget[0] -= n
     data = f.read(n)
     if len(data) != n:
         raise ValueError("Truncated GGUF string payload")
     return data.decode("utf-8", errors="replace")
 
 
-def _read_gguf_val(f, vtype: int):
+def _read_gguf_val(f, vtype: int, depth: int = 0, budget: list[int] | None = None):
+    if depth > _MAX_GGUF_NESTING_DEPTH:
+        raise ValueError(f"GGUF metadata nesting exceeds {_MAX_GGUF_NESTING_DEPTH}")
     if vtype in _GGUF_SCALAR_FMTS:
         fmt = "<" + _GGUF_SCALAR_FMTS[vtype]
         sz = struct.calcsize(fmt)
+        if budget is not None:
+            if sz > budget[0]:
+                raise ValueError("GGUF metadata exceeds total byte cap")
+            budget[0] -= sz
         raw = f.read(sz)
         if len(raw) != sz:
             raise ValueError(f"Truncated GGUF scalar type {vtype}")
         return struct.unpack(fmt, raw)[0]
     if vtype == 8:
-        return _read_gguf_str(f)
+        return _read_gguf_str(f, budget=budget)
     if vtype == 9:
         hdr = f.read(12)
         if len(hdr) != 12:
             raise ValueError("Truncated GGUF array header")
         et, ln = struct.unpack("<IQ", hdr)
+        if ln > _MAX_GGUF_ARRAY_LEN:
+            raise ValueError(f"GGUF array length {ln} exceeds cap {_MAX_GGUF_ARRAY_LEN}")
         if et in _GGUF_SCALAR_FMTS:
             fmt = "<" + _GGUF_SCALAR_FMTS[et]
             esz = struct.calcsize(fmt)
-            buf = f.read(esz * ln)
-            if len(buf) != esz * ln:
+            total = esz * ln
+            if budget is not None:
+                if total > budget[0]:
+                    raise ValueError("GGUF metadata exceeds total byte cap")
+                budget[0] -= total
+            buf = f.read(total)
+            if len(buf) != total:
                 raise ValueError("Truncated GGUF scalar array")
             return [x[0] for x in struct.iter_unpack(fmt, buf)]
-        return [_read_gguf_val(f, et) for _ in range(ln)]
+        return [_read_gguf_val(f, et, depth=depth + 1, budget=budget) for _ in range(ln)]
     raise ValueError(f"Unsupported GGUF metadata type {vtype}")
 
 
@@ -200,12 +225,18 @@ def inspect_gguf_kv_layout(gguf_path: Path) -> ModelKVLayout:
         magic, ver, _n_tens, n_kv = struct.unpack("<4sIQQ", hdr)
         if magic != b"GGUF" or ver < 2:
             raise ValueError(f"Invalid GGUF header ({magic!r}, v={ver}) in {gguf_path}")
+        if n_kv > _MAX_GGUF_ARRAY_LEN:
+            raise ValueError(f"GGUF metadata entry count {n_kv} exceeds cap {_MAX_GGUF_ARRAY_LEN}")
 
         meta: dict[str, object] = {}
+        budget = [_MAX_GGUF_META_BYTES]
         for _ in range(n_kv):
-            key = _read_gguf_str(f)
-            (vtype,) = struct.unpack("<I", f.read(4))
-            val = _read_gguf_val(f, vtype)
+            key = _read_gguf_str(f, budget=budget)
+            raw_vt = f.read(4)
+            if len(raw_vt) != 4:
+                raise ValueError("Truncated GGUF metadata value type")
+            (vtype,) = struct.unpack("<I", raw_vt)
+            val = _read_gguf_val(f, vtype, depth=0, budget=budget)
             meta[key] = val
 
     arch = str(meta.get("general.architecture", ""))

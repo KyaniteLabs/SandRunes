@@ -185,9 +185,18 @@ class ConstrainedMapElitesArchive:
             },
             "abba_receipts": self.abba_receipts,
         }
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-        tmp.replace(path)
+        from ..sandrune_common import atomic_write_json
+
+        atomic_write_json(
+            path,
+            payload,
+            mode=0o644,
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+            trailing_newline=False,
+            refuse_symlink=True,
+        )
 
     @classmethod
     def load(cls, path: Path = DEFAULT_ARCHIVE_PATH) -> "ConstrainedMapElitesArchive":

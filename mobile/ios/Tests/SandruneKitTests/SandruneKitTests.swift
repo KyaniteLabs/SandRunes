@@ -675,9 +675,19 @@ final class SandruneKitTests: XCTestCase {
         XCTAssertThrowsError(try SandruneMeshValidator.parseEndpoint("http://user:pass@100.64.1.9:8080"))
         XCTAssertThrowsError(try SandruneMeshValidator.classifyHost("fd:1::1"))
         XCTAssertThrowsError(try SandruneMeshValidator.classifyHost("fe80::1"))
+        XCTAssertThrowsError(try SandruneMeshValidator.classifyHost("fe80::1%eth0"))
+        XCTAssertThrowsError(try SandruneMeshValidator.classifyHost("studio.local%2f"))
         XCTAssertThrowsError(try SandruneMeshValidator.classifyHost("::ffff:169.254.169.254"))
         XCTAssertEqual(try SandruneMeshValidator.classifyHost("fd7a:115c:a1e0::42").transport, .tailnet)
         XCTAssertEqual(try SandruneMeshValidator.classifyHost("fd12:3456:789a::1").transport, .lan)
+        XCTAssertEqual(SandruneMeshValidator.peerID(host: "127.0.0.1", port: 8080), "peer-b678fa77dde4")
+        XCTAssertEqual(SandruneMeshValidator.peerID(host: "192.168.1.42", port: 8080), "peer-3f52eec8f577")
+        XCTAssertThrowsError(try SandruneMeshValidator.validateHTTPRequestFraming(
+            method: "GET\r\nEvil: 1", path: "/health", hostHeader: "studio.local:8080", headers: [:]
+        ))
+        XCTAssertThrowsError(try SandruneMeshValidator.validateHTTPRequestFraming(
+            method: "GET", path: "/health", hostHeader: "studio.local:8080", headers: ["Authorization": "Bearer a\r\nX-Inj: 1"]
+        ))
         let pinnedLocal = try SandruneMeshValidator.resolveAndPinEndpoint(scheme: "http", host: "localhost", port: 8080)
         XCTAssertEqual(pinnedLocal.pinnedIP, "127.0.0.1")
 

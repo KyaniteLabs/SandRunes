@@ -978,6 +978,36 @@ class TestAndroidPortability(unittest.TestCase):
     def test_android_file_picker_and_kotlin_constructor_consistency(self) -> None:
         test_android_file_picker_and_kotlin_constructor_consistency()
 
+    def test_android_mesh_ssrf_and_jni_env_mutex_parity(self) -> None:
+        vec_path = REPO_ROOT / "tests" / "mesh_ssrf_vectors.json"
+        self.assertTrue(vec_path.is_file(), f"Missing shared vectors: {vec_path}")
+        vectors = json.loads(vec_path.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(vectors["allowed_hosts"]), 10)
+        self.assertGreaterEqual(len(vectors["rejected_hosts"]), 15)
+
+        kt_src = (REPO_ROOT / "mobile/android/kotlin/tech/kyanitelabs/sandrune/SandruneMeshClient.kt").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('MessageDigest.getInstance("SHA-256")', kt_src)
+        self.assertIn("'%'", kt_src)
+        self.assertIn("require(expectedPinnedIp in validated)", kt_src)
+        self.assertIn("validated.firstOrNull { !it.contains(':') } ?: validated.first()", kt_src)
+
+        jni_src = (REPO_ROOT / "mobile/android/jni/sandrune_jni.cpp").read_text(encoding="utf-8")
+        self.assertIn("std::recursive_mutex& env_init_mutex()", jni_src)
+        self.assertGreaterEqual(
+            jni_src.count("std::lock_guard<std::recursive_mutex>"),
+            5,
+            "ScopedEnvVar (ctor, set, unset, dtor) and nativeInit must lock env_init_mutex()",
+        )
+        # P2-26: Android model import non-atomic fallback keeps backup/rollback & JNI logs headroom clamping.
+        state_kt = (
+            REPO_ROOT / "mobile/android/kotlin/tech/kyanitelabs/sandrune/ui/SandruneMobileState.kt"
+        ).read_text(encoding="utf-8")
+        self.assertIn("val backupFile = File(canonicalDir,", state_kt)
+        self.assertIn("backupFile.toPath(), destFile.toPath()", state_kt)
+        self.assertIn("clamping SANDRUNE_ANDROID_MIN_MEM_MIB", jni_src)
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

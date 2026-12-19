@@ -304,6 +304,50 @@ class TestCapture(unittest.TestCase):
         self.assertEqual(callback_ran, [True])
         d.stop()
 
+    def test_recognizer_model_cache_lru_eviction(self):
+        stt.clear_model_cache()
+        self.addCleanup(stt.clear_model_cache)
+        with tempfile.TemporaryDirectory() as td:
+            d1, d2, d3 = Path(td) / "m1", Path(td) / "m2", Path(td) / "m3"
+            for d in (d1, d2, d3):
+                d.mkdir()
+            vosk = mock.Mock()
+            vosk.Model.side_effect = lambda model_path: f"model:{model_path}"
+            with mock.patch.dict(sys.modules, vosk=vosk):
+                for d in (d1, d2, d1, d3):
+                    with mock.patch.dict(os.environ, SANDRUNE_VOSK_MODEL=str(d)):
+                        stt.Recognizer()
+            # Max cache size is 2; hitting d1 refreshed it so d2 was evicted when d3 loaded.
+            self.assertEqual(len(stt._models), stt._MAX_CACHED_MODELS)
+            self.assertIn(d1.resolve(), stt._models)
+            self.assertIn(d3.resolve(), stt._models)
+            self.assertNotIn(d2.resolve(), stt._models)
+            stt.clear_model_cache()
+            self.assertEqual(len(stt._models), 0)
+
+    def test_decode_distinguishes_setup_vs_runtime_error(self):
+        d = self.speech
+        d.start("init")
+        sid = d.active_session_id
+        d.stop()
+        fake_rec = mock.Mock()
+        fake_rec.feed.side_effect = RuntimeError("decode boom")
+        with mock.patch.object(stt, "Recognizer", return_value=fake_rec):
+            import queue as _q
+            frames = _q.Queue()
+            frames.put(b"\x00\x00")
+            with d._lock:
+                d._active = sid
+            d._decode(sid, frames)
+        events = []
+        while not d.events.empty():
+            events.append(d.events.get())
+        err_msgs = [msg for _, kind, msg in events if kind == "error"]
+        self.assertTrue(err_msgs)
+        self.assertIn(stt.STT_RUNTIME_ERROR, err_msgs[-1])
+        self.assertIn("RuntimeError", err_msgs[-1])
+        self.assertNotEqual(err_msgs[-1], stt.UNAVAILABLE)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -523,26 +523,12 @@ def sha256_bytes(payload: bytes) -> str:
 
 
 def _atomic_write_bytes(target: Path, payload: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.parent / f".{target.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
-    created = False
     try:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(tmp_path), flags, 0o644)
-        created = True
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-    except Exception:
-        if created:
-            try:
-                if tmp_path.is_symlink() or tmp_path.exists():
-                    tmp_path.unlink()
-            except OSError:
-                pass
-        raise
+        from . import sandrune_common as _sr_common
+    except ImportError:
+        import sandrune_common as _sr_common
+
+    _sr_common.atomic_write_bytes(target, payload, mode=0o644, refuse_symlink=True)
 
 
 UI_CSP_HEADER = (
@@ -1047,15 +1033,16 @@ class LiveProbeProvider:
         if cli_mod is None:
             return None
         try:
+            discover_fn = getattr(cli_mod, "discover_local_model_entries", None) or cli_mod._discover_local_model_entries  # noqa: SLF001
             with self._entries_lock:
                 now = time.monotonic()
                 if self._cached_local_entries is None or (now - self._cached_local_entries_at) > 5.0:
-                    try:
-                        self._cached_local_entries = list(
-                            cli_mod._discover_local_model_entries(models_dir=self.models_dir)  # noqa: SLF001
-                        )
-                    except TypeError:
-                        self._cached_local_entries = list(cli_mod._discover_local_model_entries())  # noqa: SLF001
+                    import inspect
+
+                    if "models_dir" in inspect.signature(discover_fn).parameters:
+                        self._cached_local_entries = list(discover_fn(models_dir=self.models_dir))
+                    else:
+                        self._cached_local_entries = list(discover_fn())
                     self._cached_local_entries_at = now
                 entries = list(self._cached_local_entries)
             if not entries:
@@ -1281,10 +1268,16 @@ class _SandruneUIHTTPServer(http.server.ThreadingHTTPServer):
                     return expired
             try:
                 result = decoder.feed(pcm)
-            except Exception:
-                # Backend errors may contain private speech.
+            except Exception as exc:
+                # Backend errors may contain private speech; record only class count.
                 with self.stt_lock:
                     self.stt_sessions.pop(token, None)
+                    counts = getattr(self, "stt_error_counts", None)
+                    if counts is None:
+                        counts = {}
+                        self.stt_error_counts = counts
+                    cls_name = type(exc).__name__
+                    counts[cls_name] = counts.get(cls_name, 0) + 1
                 return 503, {"error": "local_unavailable"}
             with self.stt_lock:
                 if token not in self.stt_sessions:
@@ -1371,25 +1364,10 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         route = parsed.path
         if route.startswith("/api/"):
-            origin = (self.headers.get("Origin") or "").strip().lower()
-            allowed_origins = {
-                f"http://{host_hdr}",
-                f"http://{_normalize_origin_host('http', host_hdr)}",
-            }
-            if origin and origin not in allowed_origins:
-                self._send_json(
-                    403,
-                    {"error": "forbidden_origin", "detail": "Cross-origin API read is not allowed"},
-                    head_only=head_only,
-                )
-                return
-            sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-            if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
-                self._send_json(
-                    403,
-                    {"error": "forbidden_cross_site", "detail": "Cross-site API read is not allowed"},
-                    head_only=head_only,
-                )
+            try:
+                self._require_same_origin_request(is_post=False)
+            except _RequestError as exc:
+                self._send_json(exc.status_code, exc.payload, head_only=head_only)
                 return
         srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
         try:
@@ -1513,6 +1491,26 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             extra_headers={"Allow": "GET, HEAD"},
         )
 
+    def _require_same_origin_request(self, *, is_post: bool) -> str:
+        """Shared Host, Origin, and Sec-Fetch-Site guard for API GET and POST routes."""
+        label = "POST" if is_post else "API read"
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        srv_port = getattr(self.server, "server_port", None)
+        if not _is_local_host_header(host_hdr, expected_port=srv_port):
+            detail = f"{'POST' if is_post else 'Requests'} require a localhost Host header matching this port"
+            raise _RequestError(403, "forbidden_host", detail)
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        allowed_origins = {
+            f"http://{host_hdr}",
+            f"http://{_normalize_origin_host('http', host_hdr)}",
+        }
+        if origin and origin not in allowed_origins:
+            raise _RequestError(403, "forbidden_origin", f"Cross-origin {label} is not allowed")
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+            raise _RequestError(403, "forbidden_cross_site", f"Cross-site {label} is not allowed")
+        return host_hdr
+
     def _require_same_origin_json_post(self) -> None:
         """CSRF + DNS-rebinding guard for the only state-changing routes.
 
@@ -1520,20 +1518,7 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         Origin (when the browser sends one), a non-cross-site Sec-Fetch-Site,
         and a JSON content type.
         """
-        host_hdr = (self.headers.get("Host") or "").strip().lower()
-        srv_port = getattr(self.server, "server_port", None)
-        if not _is_local_host_header(host_hdr, expected_port=srv_port):
-            raise _RequestError(403, "forbidden_host", "POST requires a localhost Host header matching this port")
-        origin = (self.headers.get("Origin") or "").strip().lower()
-        allowed_origins = {
-            f"http://{host_hdr}",
-            f"http://{_normalize_origin_host('http', host_hdr)}",
-        }
-        if origin and origin not in allowed_origins:
-            raise _RequestError(403, "forbidden_origin", "Cross-origin POST is not allowed")
-        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
-            raise _RequestError(403, "forbidden_cross_site", "Cross-site POST is not allowed")
+        self._require_same_origin_request(is_post=True)
         ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if ctype != "application/json":
             raise _RequestError(415, "unsupported_media_type", "Content-Type must be application/json")
