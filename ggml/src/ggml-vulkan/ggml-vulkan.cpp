@@ -2129,7 +2129,23 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         }
     }
 
-    while (!reduce_block_rows && result.block_rows > std::max(1u, result.row_split) && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
+    // On AMD RDNA scalar path (HSK=HSV in {64, 128}, large batch), Wave32 with row_split=2 and Q in registers is ~2x faster than Wave64 + dummy shmem limiter.
+    if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN &&
+        device->subgroup_size_control && device->subgroup_min_size <= 32 &&
+        n_rows >= 64 && (hsk == 64 || hsk == 128) && hsv == hsk &&
+        ((k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16) ||
+         (k_type == GGML_TYPE_Q8_0 && v_type == GGML_TYPE_Q8_0))) {
+        result.subgroup_size = 32;
+        result.row_split = 2;
+        result.workgroup_size = 64;
+        result.block_rows = 16;
+        result.block_cols = 32;
+        result.d_split = hsk / 16;
+        result.shmem_staging = 0;
+        result.q_in_regs = true;
+    }
+
+    while ((!reduce_block_rows || result.q_in_regs) && result.block_rows > std::max(1u, result.row_split) && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
         result.block_rows /= 2;
     }
 
@@ -2160,7 +2176,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
     // This targets an occupancy of 4 subgroups per SIMD.
     if (device->vendor_id == VK_VENDOR_ID_AMD && device->properties.limits.maxComputeSharedMemorySize == 65536) {
-        if (device->architecture != AMD_GCN && n_rows >= 64 && hsk <= 128) {
+        if (device->architecture != AMD_GCN && n_rows >= 64 && hsk <= 128 && !result.q_in_regs) {
             // 30kb target for hsk > 64, 26kb for <= 64 due to smaller workgroup size
             // Values are guessed, tested on RDNA2
             result.limit_occupancy_shmem = (hsk <= 64 ? 26 : 30) * 1024 / 4 / 4;
@@ -15705,6 +15721,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint64_t v_scratch_offset = ROUNDUP_POW2(k_sz, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
     // K and V share one scratch buffer, so the sum must fit in one allocation
     const uint64_t dequant_kv_sz = v_scratch_offset + v_sz;
+    const uint64_t kv_scratch_limit = std::min<uint64_t>({ctx->device->max_buffer_size, ctx->device->max_memory_allocation_size, SIZE_MAX});
     const bool copy_dense_kv = kv_raw_strided && !kv_rows;
     vk_pipeline & pack_k = kv_raw_strided ? ctx->device->pipeline_fa_kv_rows_copy : ctx->device->pipeline_dequant_transpose[k->type];
     vk_pipeline & pack_v = kv_raw_strided ? ctx->device->pipeline_fa_kv_rows_copy : ctx->device->pipeline_dequant_transpose[v->type];
@@ -15722,8 +15739,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
                                 k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
                                 v_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
-                                dequant_kv_sz <= ctx->device->max_buffer_size &&
-                                dequant_kv_sz <= ctx->device->max_memory_allocation_size &&
+                                dequant_kv_sz <= kv_scratch_limit &&
                                 (copy_dense_kv || (pack_fits(pack_k, k_nel) && pack_fits(pack_v, v_nel))) &&
                                 // Intel Xe1 regresses, see PR 25494
                                 (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
@@ -16176,7 +16192,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     if (use_dequant_kv) {
         if (ctx->prealloc_size_x < dequant_kv_sz) {
-            ctx->prealloc_size_x = dequant_kv_sz;
+            // Growing scratch waits for the GPU. Grow in 16 MiB steps to avoid a wait on every ubatch.
+            constexpr uint64_t step = 16 * 1024 * 1024;
+            ctx->prealloc_size_x = std::min(ROUNDUP_POW2(dequant_kv_sz, step), kv_scratch_limit);
             ggml_vk_preallocate_buffers(ctx, subctx);
         }
         vk_subbuffer k_dst = vk_subbuffer{ ctx->prealloc_x, 0,    k_sz };
