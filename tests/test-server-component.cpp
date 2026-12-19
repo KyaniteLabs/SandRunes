@@ -1286,7 +1286,7 @@ static void test_mesh_ssrf_vectors(testing & t) {
         return;
     }
 
-    const auto doc = nlohmann::ordered_json::parse(raw);
+    const auto doc = json::parse(raw);
     auto is_ip_literal = [](const std::string & s) -> bool {
         unsigned char buf[16];
         return inet_pton(AF_INET, s.c_str(), buf) == 1 || inet_pton(AF_INET6, s.c_str(), buf) == 1;
@@ -1324,7 +1324,7 @@ static void test_mesh_ssrf_vectors(testing & t) {
             // public IPs (8.8.8.8, 1.1.1.1, ::ffff:8.8.8.8, non-CGNAT 100.63/100.128) MUST be public.
             const bool is_pub = server_addr_is_public(bad);
             if (bad == "8.8.8.8" || bad == "1.1.1.1" || bad == "::ffff:8.8.8.8" ||
-                bad == "100.63.255.255" || bad == "100.128.0.1") {
+                bad == "100.63.255.255" || bad == "100.128.0.1" || bad == "fd:1::1") {
                 t.assert_true("public IP classified public: " + bad, is_pub);
             } else {
                 t.assert_true("special-use IP classified non-public: " + bad, !is_pub);

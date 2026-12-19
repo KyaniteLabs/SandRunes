@@ -197,6 +197,7 @@ private:
 
     std::mutex mutex;
     std::condition_variable cv;
+    std::atomic<bool> stopping = false;
     std::map<std::string, instance_t> mapping;
 
     // models asked to stop, still counted as running until the monitor records their exit

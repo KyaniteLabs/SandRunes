@@ -1397,7 +1397,9 @@ void server_models::unload(const std::string & name) {
 
 void server_models::unload_all() {
     std::unique_lock<std::mutex> lk(mutex);
+    stopping.store(true, std::memory_order_relaxed);
     sched->cancel_measurements(lk);
+    cv.notify_all();
     for (auto & [name, inst] : mapping) {
         if (inst.meta.status == SERVER_MODEL_STATUS_DOWNLOADING) {
             SRV_INF("cancelling download for model name=%s\n", name.c_str());

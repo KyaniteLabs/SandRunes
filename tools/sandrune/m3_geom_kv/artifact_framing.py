@@ -9,11 +9,6 @@ import re
 from pathlib import Path
 from typing import Any
 
-try:
-    from ..sandrune_common import atomic_write_bytes
-except ImportError:
-    from sandrune_common import atomic_write_bytes
-
 DEFAULT_MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
 
 _BEGIN_RE = re.compile(
@@ -115,8 +110,18 @@ def parse_framed_artifacts(
     return artifacts
 
 
+def _load_atomic_write_bytes():
+    """Import shared atomic_write_bytes lazily so flat Colab bundles stay stdlib-only."""
+    try:
+        from ..sandrune_common import atomic_write_bytes
+    except ImportError:
+        from sandrune_common import atomic_write_bytes
+    return atomic_write_bytes
+
+
 def write_verified_artifacts(stdout_text: str, out_dir: Path) -> dict[str, dict[str, Any]]:
     """Extract, verify, and atomically write artifacts to out_dir; return manifest."""
+    atomic_write_bytes = _load_atomic_write_bytes()
     parsed = parse_framed_artifacts(stdout_text)
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest: dict[str, dict[str, Any]] = {}
