@@ -92,6 +92,7 @@ package() {
   install -Dm644 tools/sandrune/sandrune_common.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/sandrune_common.py"
   install -Dm644 tools/sandrune/model_recommender.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/model_recommender.py"
   install -Dm644 tools/sandrune/roofline_ceiling.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/roofline_ceiling.py"
+  install -Dm644 tools/sandrune/serve_recipes.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/serve_recipes.py"
   install -Dm644 tools/sandrune/code_mode.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/code_mode.py"
   install -Dm644 tools/sandrune/mesh.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/mesh.py"
   install -Dm644 tools/sandrune/mcp_bridge.py "${pkgdir}/usr/share/sandrune/python/tools/sandrune/mcp_bridge.py"
