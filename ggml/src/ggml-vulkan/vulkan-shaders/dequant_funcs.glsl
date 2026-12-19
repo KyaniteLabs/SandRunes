@@ -967,6 +967,32 @@ vec2 get_dm(uint ib, uint a_offset) {
 #endif
 
 #if defined(DATA_A_Q2_K)
+#ifdef Q2_K_SB4
+layout (binding = 0) readonly buffer ASb4Q2U32   { uint32_t data_a_q2_sb4_u32[]; };
+layout (binding = 0) readonly buffer ASb4Q2F16V2 { f16vec2  data_a_q2_sb4_f16v2[]; };
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    iqs /= 2u;
+    const uint qsi = (iqs / 64u) * 32u + (iqs % 16u) * 2u; // 0,2,4..30 or 32..62
+    const uint scalesi = iqs / 8u;                         // 0..15
+    const uint qsshift = ((iqs % 64u) / 16u) * 2u;         // 0,2,4,6
+
+    const uint idx = a_offset + ib;
+    const uint sb = idx >> 2u;
+    const uint bi = idx & 3u;
+    const uint sb_u32 = sb * 84u;
+    const uint body_u32 = sb_u32 + bi * 20u;
+
+    const uint qs_u16 = (data_a_q2_sb4_u32[body_u32 + 4u + (qsi >> 2u)] >> (8u * (qsi & 2u))) & 0xFFFFu;
+    const uvec2 qs = uvec2(qs_u16 & 0xFFu, qs_u16 >> 8u);
+    const uint scales = (data_a_q2_sb4_u32[body_u32 + (scalesi >> 2u)] >> ((scalesi & 3u) << 3u)) & 0xFFu;
+    const vec2 dm = vec2(data_a_q2_sb4_f16v2[sb_u32 + 80u + bi]);
+
+    return dm.x * float(scales & 0xFu) * vec2((qs >> qsshift) & 3u) - dm.y * float(scales >> 4u);
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(1, 0);
+}
+#else
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     iqs /= 2;
     const uint qsi = (iqs / 64) * 32 + (iqs % 16) * 2; // 0,2,4..30
@@ -982,6 +1008,7 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(1, 0);
 }
+#endif
 #endif
 
 #if defined(DATA_A_TQ1_0)
@@ -1014,6 +1041,41 @@ vec2 get_dm(uint ib, uint a_offset) {
 #endif
 
 #if defined(DATA_A_Q3_K)
+#ifdef Q3_K_SB8
+layout (binding = 0) readonly buffer ASb8Q3U32 { uint32_t  data_a_q3_sb8_u32[]; };
+layout (binding = 0) readonly buffer ASb8Q3F16 { float16_t data_a_q3_sb8_f16[]; };
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    iqs /= 2u;
+    const uint n = iqs / 64u;
+    const uint qsi = n * 32u + (iqs % 16u) * 2u;
+    const uint hmi =           (iqs % 16u) * 2u;
+    const uint is = iqs / 8u;
+    const uint halfsplit = ((iqs % 64u) / 16u);
+    const uint qsshift = halfsplit * 2u;
+    const uint m = 1u << (4u * n + halfsplit);
+
+    const uint idx = a_offset + ib;
+    const uint sb = idx >> 3u;
+    const uint bi = idx & 7u;
+    const uint sb_u32 = sb * 220u;
+    const uint body_u32 = sb_u32 + bi * 24u;
+    const uint sc_u32 = sb_u32 + 192u + bi * 3u;
+
+    const uint sc_lo = (data_a_q3_sb8_u32[sc_u32 + ((is & 7u) >> 2u)] >> ((is & 3u) << 3u)) & 0xFFu;
+    const uint sc_hi = (data_a_q3_sb8_u32[sc_u32 + 2u] >> ((is & 3u) << 3u)) & 0xFFu;
+    const int8_t us = int8_t(((sc_lo >> (4u * (is >> 3u))) & 0xFu) | (((sc_hi >> (2u * (is >> 2u))) & 3u) << 4u));
+    const float dl = float(data_a_q3_sb8_f16[sb * 440u + 432u + bi]) * float(us - 32);
+
+    const uint qs_u16 = (data_a_q3_sb8_u32[body_u32 + 8u + (qsi >> 2u)] >> (8u * (qsi & 2u))) & 0xFFFFu;
+    const uint hm_u16 = (data_a_q3_sb8_u32[body_u32 + (hmi >> 2u)] >> (8u * (hmi & 2u))) & 0xFFFFu;
+    const int q0 = int((qs_u16 >> qsshift) & 3u) - (((hm_u16 & m) != 0u) ? 0 : 4);
+    const int q1 = int(((qs_u16 >> 8u) >> qsshift) & 3u) - ((((hm_u16 >> 8u) & m) != 0u) ? 0 : 4);
+    return vec2(dl * float(q0), dl * float(q1));
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(1, 0);
+}
+#else
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     iqs /= 2;
     const uint n = iqs / 64;                     // 0,1
@@ -1035,6 +1097,7 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(1, 0);
 }
+#endif
 #endif
 
 #if defined(DATA_A_Q4_K)

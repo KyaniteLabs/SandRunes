@@ -94,6 +94,8 @@ GGML_TYPES: dict[str, int] = {
     "GGML_TYPE_Q6_K_SB8": 143,
     "GGML_TYPE_Q4_0_SB8": 144,
     "GGML_TYPE_MXFP4_SB16": 145,
+    "GGML_TYPE_Q3_K_SB8": 146,
+    "GGML_TYPE_Q2_K_SB4": 147,
 }
 LUT_QUANT_NAMES = (
     "GGML_TYPE_IQ1_S",

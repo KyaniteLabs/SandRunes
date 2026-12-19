@@ -1,10 +1,19 @@
 #version 450
+#ifdef Q3_K_SB8
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 
 #include "dequant_head.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef Q3_K_SB8
+layout (binding = 0) readonly buffer ASb8Q3U32 { uint32_t  data_a_u32[]; };
+layout (binding = 0) readonly buffer ASb8Q3F16 { float16_t data_a_f16[]; };
+#else
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+#endif
 layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
 
 void main() {
@@ -25,6 +34,28 @@ void main() {
         const uint is = 8*n + 2*j + is0;
         const uint shift = 2*j;
 
+#ifdef Q3_K_SB8
+        const uint sb = i >> 3u;
+        const uint bi = i & 7u;
+        const uint sb_u32 = sb * 220u;
+        const uint body_u32 = sb_u32 + bi * 24u;
+        const uint sc_u32 = sb_u32 + 192u + bi * 3u;
+
+        const uint sc_lo = (data_a_u32[sc_u32 + ((is & 7u) >> 2u)] >> ((is & 3u) << 3u)) & 0xFFu;
+        const uint sc_hi = (data_a_u32[sc_u32 + 2u] >> ((is & 3u) << 3u)) & 0xFFu;
+        const int8_t us = int8_t(((sc_lo >> (4u * (is >> 3u))) & 0xFu) | (((sc_hi >> (2u * (is >> 2u))) & 3u) << 4u));
+        const FLOAT_TYPE d_all = FLOAT_TYPE(data_a_f16[sb * 440u + 432u + bi]);
+        const FLOAT_TYPE dl    = d_all * FLOAT_TYPE(us - 32);
+
+        const uint y_idx = i * QUANT_K + 128u * n + 32u * j;
+        const uint qs_u32 = data_a_u32[body_u32 + 8u + (n << 3u) + (l0 >> 2u)];
+        const uint hm_u32 = data_a_u32[body_u32 + (l0 >> 2u)];
+        [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+            const uint qb = (qs_u32 >> (8u * l + shift)) & 3u;
+            const uint hb = ((hm_u32 >> (8u * l + 4u * n + j)) & 1u) != 0u ? 0u : 4u;
+            data_b[y_idx + l0 + l] = D_TYPE(dl * FLOAT_TYPE(int(qb) - int(hb)));
+        }
+#else
         const int8_t us = int8_t(is <  4 ? (data_a[i].scales[is-0] & 0xF) | (((data_a[i].scales[is+8] >> 0) & 3) << 4) :
                                  is <  8 ? (data_a[i].scales[is-0] & 0xF) | (((data_a[i].scales[is+4] >> 2) & 3) << 4) :
                                  is < 12 ? (data_a[i].scales[is-8] >>  4) | (((data_a[i].scales[is+0] >> 4) & 3) << 4) :
@@ -38,5 +69,6 @@ void main() {
         for (uint l = l0; l < l0 + 4; ++l) {
             data_b[y_idx + l] = D_TYPE(dl * FLOAT_TYPE(int8_t((data_a[i].qs[qs_idx + l] >> shift) & 3) - (((data_a[i].hmask[l] & m) != 0) ? 0 : 4)));
         }
+#endif
     }
 }

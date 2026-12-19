@@ -917,6 +917,8 @@ layout (binding = IQ_GRID_BINDING) readonly buffer IQGrid { uint32_t iq_grid[]; 
 #ifndef AGX_NO_IQ_SHMEM
 #if defined(DATA_A_IQ3_S)
 shared uint32_t iq3s_grid[512];
+#elif defined(MM_IQ3XXS_GRID_F16)
+shared uvec2 iq3xxs_grid_f16[256];
 #else
 shared uint32_t iq3xxs_grid[256];
 #endif
@@ -945,12 +947,25 @@ void init_iq_shmem(uvec3 wgsize) {}
 #define NEEDS_INIT_IQ_SHMEM
 void init_iq_shmem(uvec3 wgsize)
 {
+#if defined(MM_IQ3XXS_GRID_F16)
+    const f16vec2 c256 = f16vec2(-256.0);
+    [[unroll]] for (uint i = 0; i < iq3xxs_grid_f16.length(); i += wgsize.x) {
+        if (iq3xxs_grid_f16.length() % wgsize.x == 0 || i + gl_LocalInvocationIndex.x < iq3xxs_grid_f16.length()) {
+            const uint idx = i + gl_LocalInvocationIndex.x;
+            const uint g = iq_grid[IQ3XXS_GRID_OFFSET / 4 + idx];
+            const f16vec2 g_01 = unpackFloat2x16(((g & 0x000000FFu) | ((g & 0x0000FF00u) << 8u)) | 0x5C005C00u) + c256;
+            const f16vec2 g_23 = unpackFloat2x16((((g >> 16u) & 0x000000FFu) | ((g >> 8u) & 0x00FF0000u)) | 0x5C005C00u) + c256;
+            iq3xxs_grid_f16[idx] = uvec2(packFloat2x16(g_01), packFloat2x16(g_23));
+        }
+    }
+#else
     // copy the table into shared memory and sync
     [[unroll]] for (uint i = 0; i < iq3xxs_grid.length(); i += wgsize.x) {
         if (iq3xxs_grid.length() % wgsize.x == 0 || i + gl_LocalInvocationIndex.x < iq3xxs_grid.length()) {
             iq3xxs_grid[i + gl_LocalInvocationIndex.x] = iq_grid[IQ3XXS_GRID_OFFSET / 4 + i + gl_LocalInvocationIndex.x];  // bytes to uint32 index
         }
     }
+#endif
     barrier();
 }
 #endif
