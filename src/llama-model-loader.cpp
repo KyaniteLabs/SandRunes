@@ -1079,7 +1079,8 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
         const std::string & name,
         const std::vector<int64_t> & ne,
         bool required,
-        bool allow_reshape) const {
+        bool allow_reshape,
+        bool allow_ne0_pad_256) const {
     const struct ggml_tensor * cur = get_tensor_meta(name.c_str());
 
     if (cur == NULL) {
@@ -1103,7 +1104,13 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
         }
     } else {
         for (size_t i = 0; i < GGML_MAX_DIMS; ++i) {
-            if ((i < ne.size() && ne[i] != cur->ne[i]) || (i >= ne.size() && cur->ne[i] != 1)) {
+            const int64_t ne_exp = i < ne.size() ? ne[i] : 1;
+            if (cur->ne[i] != ne_exp) {
+                // opt-in: allow ne[0] to be zero-padded up to (but not beyond) the next multiple of 256
+                if (i == 0 && allow_ne0_pad_256 &&
+                        cur->ne[0] >= ne_exp && cur->ne[0] < ne_exp + 256 && cur->ne[0] % 256 == 0) {
+                    continue;
+                }
                 is_ok = false;
                 break;
             }
@@ -1602,7 +1609,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     LLAMA_LOG_DEBUG("%s: loading tensor %s\n", __func__, tn.str().c_str());
-    const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED), flags & TENSOR_ALLOW_RESHAPE);
+    const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED), flags & TENSOR_ALLOW_RESHAPE, flags & TENSOR_ALLOW_NE0_PAD_256);
     if (cur == NULL) {
         return NULL;
     }

@@ -124,6 +124,12 @@ class ModelBase:
     mtp_only: bool = False
     no_mtp: bool = False
 
+    # opt-in: zero-pad the MoE expert contraction axis (GGML ne[0]) to a multiple of 256.
+    # Set by main() before instantiation; architectures that support it opt in by
+    # setting supports_moe_ne0_pad = True on their model class.
+    supports_moe_ne0_pad: bool = False
+    pad_moe_ne0_256: bool = False
+
     def __init__(self, dir_model: Path, ftype: gguf.LlamaFileType, fname_out: Path, *, is_big_endian: bool = False,
                  use_temp_file: bool = False, eager: bool = False,
                  metadata_override: Path | None = None, model_name: str | None = None,

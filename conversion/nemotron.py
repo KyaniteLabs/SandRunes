@@ -427,6 +427,7 @@ class NemotronHModel(GraniteHybridModel):
     model_arch = gguf.MODEL_ARCH.NEMOTRON_H
     is_moe: bool = False
     supports_mtp_export = True
+    supports_moe_ne0_pad = True
     _experts: list[dict[str, Tensor]] | None = None
     # tokens past the embedding rows (left out of the vocab), and special tokens that are printed as text
     _vocab_skip: tuple[str, ...] = ()
@@ -665,6 +666,22 @@ class NemotronHModel(GraniteHybridModel):
         special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
         special_vocab.add_to_gguf(self.gguf_writer)
 
+    @staticmethod
+    def _pad_experts_ne0_256(t: Tensor) -> Tensor:
+        # GGML ne[0] is the contraction (input) axis: the last axis of the stacked
+        # (n_experts, out_features, in_features) tensor. Zero-pad it to the next multiple of 256.
+        n_in = t.shape[-1]
+        pad = (-n_in) % 256
+        if pad == 0:
+            return t
+        out = torch.zeros((*t.shape[:-1], n_in + pad), dtype=t.dtype, device=t.device)
+        out[..., :n_in] = t
+        return out
+
+    def _maybe_pad_experts_ne0_256(self, t: Tensor) -> Tensor:
+        # opt-in: gated by the class attribute set by main() from --pad-moe-ne0-256
+        return self._pad_experts_ne0_256(t) if self.pad_moe_ne0_256 else t
+
     _MTP_SPECIAL_RENAMES = {
         "mtp.layers.0.enorm.weight":           "model.layers.{bid}.enorm.weight",
         "mtp.layers.0.hnorm.weight":           "model.layers.{bid}.hnorm.weight",
@@ -741,6 +758,7 @@ class NemotronHModel(GraniteHybridModel):
                             del self._experts[bid][ename]
 
                         data_torch = torch.stack(datas, dim=0)
+                        data_torch = self._maybe_pad_experts_ne0_256(data_torch)
                         merged_name = f"model.layers.{bid}.mlp.experts.{w_name}.weight"
 
                         yield from ModelBase.modify_tensors(self, data_torch, merged_name, bid)

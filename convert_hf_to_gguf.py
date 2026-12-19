@@ -162,6 +162,11 @@ def parse_args() -> argparse.Namespace:
         help="Fuse gate_exps and up_exps tensors into a single gate_up_exps tensor for MoE models.",
     )
     parser.add_argument(
+        "--pad-moe-ne0-256", action="store_true",
+        help="Zero-pad the MoE expert contraction axis (GGML ne[0]) of ffn_up_exps/ffn_down_exps to the next multiple of 256 "
+             "(Nemotron-H MoE). Enables imatrix IQ2_XXS/IQ2_XS quants. Default off; unpadded GGUFs keep working either way.",
+    )
+    parser.add_argument(
         "--fp8-as-q8", action="store_true",
         help="Store tensors dequantized from FP8 as Q8_0 instead of BF16/F16.",
     )
@@ -310,6 +315,12 @@ def main() -> None:
                 model_class.no_mtp = True
             if args.mtp:
                 model_class.mtp_only = True
+
+        if args.pad_moe_ne0_256:
+            if not getattr(model_class, "supports_moe_ne0_pad", False):
+                logger.error("--pad-moe-ne0-256 is not supported for %s", model_architecture)
+                sys.exit(1)
+            model_class.pad_moe_ne0_256 = True
 
         model_instance = model_class(dir_model, output_type, fname_out,
                                      is_big_endian=args.bigendian, use_temp_file=args.use_temp_file,
