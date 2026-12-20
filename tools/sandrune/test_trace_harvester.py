@@ -237,6 +237,15 @@ class SanitizerTests(unittest.TestCase):
         safe = "src/models/foo.cpp and /usr/local/bin/tool and README.md and version 1.2.3.4"
         self.assertEqual(th.sanitize_text(safe), safe)
 
+    def test_dash_encoded_pi_home_paths_scrubbed(self) -> None:
+        out = th.sanitize_text(
+            "session dir --home-alice-.t3-worktrees-proj--/s.jsonl "
+            "and --Users-bob-src--/models/x.gguf"
+        )
+        self.assertNotIn("alice", out)
+        self.assertNotIn("bob", out)
+        self.assertIn("--" + th.HOME_PLACEHOLDER + "-", out)
+
 
 class ExportAndResilienceTests(unittest.TestCase):
     def test_malformed_and_truncated_lines_never_crash(self) -> None:
@@ -307,6 +316,34 @@ class ExportAndResilienceTests(unittest.TestCase):
             blob = out_path.read_text(encoding="utf-8")
             self.assertNotIn("/home/alice", blob)
             self.assertNotIn("100.88.12.34", blob)
+            self.assertIn(th.HOME_PLACEHOLDER, blob)
+
+    def test_dash_encoded_pi_paths_scrubbed_in_export(self) -> None:
+        lines = [
+            _session_line("sess-dash"),
+            _message(
+                "assistant",
+                [
+                    {
+                        "type": "text",
+                        "text": "resume --home-alice-.t3-worktrees-proj-- then load --Users-bob-src--",
+                    }
+                ],
+                usage=_usage(100, 10, 0),
+                stop="stop",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Directory name mirrors Pi's dash-encoded session dir so the
+            # exported source_path carries it too.
+            session_dir = Path(tmpdir) / "--home-alice-.t3-worktrees-proj--"
+            session_dir.mkdir()
+            src = _write(str(session_dir), "dash.jsonl", lines)
+            out_path = Path(tmpdir) / "traces.jsonl"
+            th.main([str(src), "--out", str(out_path), "--include-traces"])
+            blob = out_path.read_text(encoding="utf-8")
+            self.assertNotIn("alice", blob)
+            self.assertNotIn("bob", blob)
             self.assertIn(th.HOME_PLACEHOLDER, blob)
 
 

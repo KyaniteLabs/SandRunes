@@ -48,6 +48,11 @@ ERROR_STOP_REASONS = ("error",)
 PASS_STOP_REASONS = ("stop", "end", "endturn")
 
 _HOME_RE = re.compile(r"/(?:home|Users)/[^/\s\"'`]+")
+# Pi encodes session directory names with dashes for path separators, e.g.
+# "--home-alice-.t3-worktrees-proj--" / "--Users-bob-src--", so the leading
+# "/home/<user>" is gone and _HOME_RE cannot see it. Scrub the dash-encoded
+# form too: "--(?:home|Users)-<user>-" -> "--<HOME>-".
+_DASH_HOME_RE = re.compile(r"--(?:home|Users)-[^/\s-]+-")
 _TOKEN_RE = re.compile(
     r"Bearer\s+[A-Za-z0-9._\-]+"
     r"|\bsk-[A-Za-z0-9._\-]{8,}"
@@ -88,6 +93,7 @@ def sanitize_text(text: Any) -> Any:
     if not isinstance(text, str):
         return text
     out = _TOKEN_RE.sub(TOKEN_PLACEHOLDER, text)
+    out = _DASH_HOME_RE.sub("--" + HOME_PLACEHOLDER + "-", out)
     out = _HOME_RE.sub(HOME_PLACEHOLDER, out)
     out = _IPV4_RE.sub(_ipv4_repl, out)
     out = _TSNET_RE.sub(TAILNET_HOST_PLACEHOLDER, out)
