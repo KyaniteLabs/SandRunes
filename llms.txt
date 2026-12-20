@@ -10,6 +10,7 @@ SandRunes (`v0.9.0`) supports 185 model architectures across all 29 GGUF data ty
 - [CHANGELOG.md](CHANGELOG.md): Release history and `v0.9.0` engineering summary.
 - [AGENTS.md](AGENTS.md): Machine-first instructions for AI coding agents: repo layout, build/test/bench/formal commands, environment variable table, hardware invariants, and verification gates.
 - [docs/sandrune/INDEX.md](docs/sandrune/INDEX.md): Cross-document engineering hub with quick-lookup table for humans and agents.
+- [docs/sandrune/COMPUTE-MULTIPLIERS.md](docs/sandrune/COMPUTE-MULTIPLIERS.md): Exhaustive inventory of 96 addable compute multipliers (speculative decoding, KV/attention, MoE, quantization, kernels, serving, tooling, drivers), shipped baseline, and falsified exclusions.
 - [docs/sandrune/REVIEW-CHECKLIST.md](docs/sandrune/REVIEW-CHECKLIST.md): Reviewer checklist for custom Vulkan SoA layouts, graph fusions, and two-sided FP16 bounds.
 - [tools/sandrune/evolve/README.md](tools/sandrune/evolve/README.md): `SandRunes-Evolve` closed-loop kernel optimizer (MAP-Elites, `GF(2)` layout search, persistent ABBA/BAAB `vk_runner.cpp`, 5-fold CV Ridge surrogate, Kill Gate, and idempotent patch export).
 - [baremetal/README.md](baremetal/README.md): Optional OS-less Bare-Metal UEFI engine (`BOOTX64.EFI` & `BOOTAA64.EFI` SMP, strict W^X paging, PCIe ECAM/GPU probe, native CPU Evolve) and [Steam Deck bare-metal guide](baremetal/docs/STEAMDECK-BAREMETAL.md).
