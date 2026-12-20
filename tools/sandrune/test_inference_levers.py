@@ -487,10 +487,13 @@ class TestServeLeversCli(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._td.cleanup()
 
-    def _serve(self, *extra: str, model: Path | None = None) -> subprocess.CompletedProcess:
+    def _serve(
+        self, *extra: str, model: Path | None = None, env_override: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess:
+        env = dict(self.env, **env_override) if env_override else self.env
         return subprocess.run(
             [sys.executable, str(CLI_PATH), "serve", str(model or self.model), "--alias", "t", "--dry-run", *extra],
-            text=True, capture_output=True, env=self.env, check=False,
+            text=True, capture_output=True, env=env, check=False,
         )
 
     @staticmethod
@@ -534,6 +537,47 @@ class TestServeLeversCli(unittest.TestCase):
         self.assertNotIn("--no-context-shift", argv)
         self.assertIn(f"SANDRUNE_KV_POLICY={self.policy}", proc.stdout)
         self.assertIn("ctx/slot=4096", proc.stderr)  # --ctx is the TOTAL, split across slots
+
+    def test_kv16_auto_policy_env_swaps_the_auto_kv_dtype(self) -> None:
+        # ctx 32768 pushes the SWA f16 KV estimate over the tiny-KV threshold: legacy auto = q8_0.
+        legacy = self._serve("--ctx", "32768")
+        self.assertEqual(legacy.returncode, 0, legacy.stderr)
+        argv = self._argv(legacy)
+        self.assertEqual(argv[argv.index("-ctk") + 1], "q8_0")
+        self.assertNotIn("KV policy plan:", legacy.stderr)
+        off = self._serve("--ctx", "32768", env_override={"SANDRUNE_KV_AUTO_POLICY": "0"})
+        self.assertEqual(self._argv(off)[self._argv(off).index("-ctk") + 1], "q8_0")
+        self.assertNotIn("KV policy plan:", off.stderr)
+
+        # Opt-in with a passing budget: the full planner picks a lossy dtype and prints the tradeoff.
+        on = self._serve("--ctx", "32768", env_override={"SANDRUNE_KV_AUTO_POLICY": '{"kld": 0.01, "ppl_delta_pct": 0.2, "niah": 0.97}'})
+        self.assertEqual(on.returncode, 0, on.stderr)
+        self.assertIn("KV policy plan: auto -> ", on.stderr)
+        self.assertIn("quality gate: PASS", on.stderr)
+        self.assertIn("INFO: KV-16 auto-policy (SANDRUNE_KV_AUTO_POLICY): q8_0 -> ", on.stderr)
+        argv = self._argv(on)
+        chosen = argv[argv.index("-ctk") + 1]
+        self.assertIn(chosen, ("sph3_kv", "iq4_nl"))  # vendor-dependent (AGX avoids uniform sph3_kv)
+        self.assertEqual(argv[argv.index("-ctv") + 1], chosen)
+
+        # A failing budget fails closed to lossless f16 (never silently lossy).
+        fail = self._serve("--ctx", "32768", env_override={"SANDRUNE_KV_AUTO_POLICY": '{"kld": 0.90, "ppl_delta_pct": 0.2, "niah": 0.97}'})
+        self.assertEqual(fail.returncode, 0, fail.stderr)
+        self.assertIn("(auto_quality_gate_f16)", fail.stderr)
+        argv = self._argv(fail)
+        self.assertEqual(argv[argv.index("-ctk") + 1], "f16")
+
+        # An explicit --kv-type is never overridden by the policy.
+        explicit = self._serve("--ctx", "32768", "--kv-type", "q4_0", env_override={"SANDRUNE_KV_AUTO_POLICY": '{"kld": 0.01, "ppl_delta_pct": 0.2, "niah": 0.97}'})
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertIn("WARN: explicit --kv-type q4_0 wins over SANDRUNE_KV_AUTO_POLICY", explicit.stderr)
+        argv = self._argv(explicit)
+        self.assertEqual(argv[argv.index("-ctk") + 1], "q4_0")
+
+        # A budget-less switch is refused instead of silently failing closed.
+        bad = self._serve("--ctx", "32768", env_override={"SANDRUNE_KV_AUTO_POLICY": "1"})
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("ERROR: SANDRUNE_KV_AUTO_POLICY must be 0/off or a JSON quality budget", bad.stderr)
 
     def test_ctx_shift_alias_and_conflict(self) -> None:
         proc = self._serve("--ctx-shift")
@@ -1024,6 +1068,30 @@ class TestServeKvPolicyPlanner(unittest.TestCase):
         self.assertEqual(plan["kv_type"], "f16")
         self.assertEqual(plan["reason"], "auto_tiny_kv_f16")
         self.assertLess(plan["kv_gib"], 0.60)
+
+    def test_kv16_auto_policy_env_is_opt_in_and_validated(self) -> None:
+        self.assertIsNone(rc.parse_kv_auto_policy_env(None))
+        self.assertIsNone(rc.parse_kv_auto_policy_env(""))
+        self.assertIsNone(rc.parse_kv_auto_policy_env("0"))
+        self.assertIsNone(rc.parse_kv_auto_policy_env("off"))
+        self.assertEqual(
+            rc.parse_kv_auto_policy_env('{"kld": 0.02, "ppl_delta_pct": 0.5, "niah": 0.95}'),
+            {"kld": 0.02, "ppl_delta_pct": 0.5, "niah": 0.95},
+        )
+        for bad in ("1", "true", "[0.02]", "{not json", '{"kld": 0.02, "kld_v": 1.0}'):
+            with self.assertRaises(rc.RoofModelError, msg=bad):
+                rc.parse_kv_auto_policy_env(bad)
+        self.assertEqual(rc.KV_AUTO_POLICY_ENV, "SANDRUNE_KV_AUTO_POLICY")
+        self.assertIn(rc.KV_AUTO_POLICY_ENV, _load_cli().SANDRUNE_OVERRIDE_VARS)
+
+    def test_serve_kv_type_from_plan_maps_skvp_to_sph3_base(self) -> None:
+        plan = rc.plan_serve_kv_policy(self.LARGE_META, 20.0, 32768, 48.0, quality=self.PASS_Q)
+        self.assertEqual(plan["kv_type"], "sph3_kv")
+        self.assertEqual(rc.serve_kv_type_from_plan(plan), ("sph3_kv", plan["kv_gib"]))
+        skvp = dict(plan, kv_type=rc.SKVP_POLICY_ID, kv_gib=1.5)
+        self.assertEqual(rc.serve_kv_type_from_plan(skvp), ("sph3_kv", 1.5))
+        with self.assertRaises(rc.RoofModelError):
+            rc.serve_kv_type_from_plan(dict(plan, kv_type="not_a_type"))
         self.assertFalse(plan["selective"])
 
     def test_lossy_default_requires_passing_quality_budget(self) -> None:

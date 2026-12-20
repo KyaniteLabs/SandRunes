@@ -881,6 +881,49 @@ def plan_serve_kv_policy(
     return _result(lossy, kv_gib, f"auto_kld_{lossy}", kld_estimate=(quality or {}).get("kld"))
 
 
+KV_AUTO_POLICY_ENV = "SANDRUNE_KV_AUTO_POLICY"
+_KV_AUTO_QUALITY_METRICS = frozenset({"kld", "ppl_delta_pct", "niah"})
+
+
+def parse_kv_auto_policy_env(raw: str | None) -> dict[str, Any] | None:
+    """KV-16 opt-in switch for `sandrune serve --kv-type auto`.
+
+    Unset / `0` / `off` keeps the legacy f16-or-q8_0 default. Any other value must be a
+    JSON quality budget (``{"kld": .., "ppl_delta_pct": .., "niah": ..}``, the estimated
+    KLD/PPL/NIAH cost of lossy KV) that the per-request planner gates every lossy dtype
+    on. A bare `1` is refused: without a budget the planner would silently fail closed.
+    """
+    text = str(raw or "").strip()
+    if not text or text.lower() in ("0", "off", "false", "no"):
+        return None
+    try:
+        quality = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RoofModelError(
+            f"{KV_AUTO_POLICY_ENV} must be 0/off or a JSON quality budget object: {exc.msg}"
+        ) from None
+    if not isinstance(quality, dict):
+        raise RoofModelError(f"{KV_AUTO_POLICY_ENV} must be 0/off or a JSON quality budget object")
+    unknown = set(quality) - _KV_AUTO_QUALITY_METRICS
+    if unknown:
+        raise RoofModelError(f"unknown quality metric(s): {', '.join(sorted(unknown))}")
+    return quality
+
+
+def serve_kv_type_from_plan(plan: dict[str, Any]) -> tuple[str, float]:
+    """Map a planner plan onto the uniform `-ctk/-ctv` type and KV GiB `serve` launches with.
+
+    A selective `skvp` plan is launched as its `sph3_kv` base type; the per-layer artifact
+    itself travels through `SANDRUNE_KV_POLICY` (``plan["env"]``).
+    """
+    kv_type = str(plan["kv_type"])
+    if kv_type == SKVP_POLICY_ID:
+        kv_type = "sph3_kv"
+    elif kv_type not in KV_BYTES_PER_ELEM:
+        raise RoofModelError(f"planner returned a non-uniform KV type {kv_type!r}")
+    return kv_type, float(plan["kv_gib"])
+
+
 def format_serve_kv_policy_plan(plan: dict[str, Any]) -> str:
     """Deterministic ASCII summary of a serve KV-policy plan (memory + quality tradeoff)."""
     lines = [
