@@ -2170,6 +2170,30 @@ bool llama_model_loader::load_all_data(
     // wait until all lazy tensors have been mapped so mmaps_used covers every lazy shard before unmapping
     if (!final_cleanup_done && size_done >= size_data && lazy_mapped.size() >= lazy.count()) {
         final_cleanup_done = true;
+#if defined(__linux__)
+        const char * env_disable_fadvise = getenv("SANDRUNE_DISABLE_UMA_FADVISE");
+        const bool disable_fadvise = this->disable_uma_fadvise || (env_disable_fadvise && atoi(env_disable_fadvise) != 0);
+        const bool uma_evict_ok = !disable_fadvise && !use_direct_io && has_loaded_gpu_buf && (!lmlocks || lmlocks->empty());
+        // Sandrune Zero-Bounce UMA: drop this process's read-only PTEs on the page-cache copy
+        // of a GPU-uploaded GGUF BEFORE the fragments are unmapped, so the following
+        // posix_fadvise(POSIX_FADV_DONTNEED) can actually evict the clean pages. fadvise alone
+        // cannot evict pages the process still has mapped. Only the ranges outside the span
+        // served from mmap are dropped; tensors read lazily from the mapping stay resident.
+        // Read-only file-backed mappings only: use_mlock (lmlocks non-empty), --load-mode dio
+        // (use_direct_io) and CPU-resident lookups reading straight from the mapping all skip it.
+        if (uma_evict_ok && (use_mmap || lazy.any())) {
+            for (uint32_t idx = 0; idx < mappings.size(); idx++) {
+                const auto & mmap_used = mmaps_used.at(idx);
+                auto & mapping = mappings.at(idx);
+                if (mmap_used.first > 0) {
+                    mapping->evict_range(0, mmap_used.first);
+                }
+                if (mmap_used.second != 0) {
+                    mapping->evict_range(mmap_used.second, mapping->size() - mmap_used.second);
+                }
+            }
+        }
+#endif
         // unmap offloaded tensors and metadata (also release non-lazy file mappings when only lazy tensors used mmap)
         if (use_mmap || lazy.any()) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
@@ -2185,9 +2209,7 @@ bool llama_model_loader::load_all_data(
         // Sandrune Zero-Bounce UMA: drop duplicate Linux page-cache copy of GPU-uploaded GGUF
         // across BOTH mmap and read() paths so 15-16 GiB Apple Silicon Macs never hold 2x RAM.
         {
-            const char * env_disable_fadvise = getenv("SANDRUNE_DISABLE_UMA_FADVISE");
-            const bool disable_fadvise = this->disable_uma_fadvise || (env_disable_fadvise && atoi(env_disable_fadvise) != 0);
-            if (!disable_fadvise && !use_direct_io && has_loaded_gpu_buf && (!lmlocks || lmlocks->empty())) {
+            if (uma_evict_ok) {
                 for (size_t idx = 0; idx < files.size(); idx++) {
                     if (!files[idx]) continue;
                     int fd = files[idx]->file_id();
