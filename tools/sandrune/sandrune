@@ -2580,6 +2580,8 @@ def _validate_serve_levers(args, *, ctx: int, has_draft: bool, default_batch: in
         spec["--spec-draft-n-ubatch"] = str(_serve_int(d_ub, "--spec-draft-ubatch", 1, SERVE_BATCH_MAX))
     if d_thr is not None:
         spec["--spec-draft-threads"] = str(_serve_int(d_thr, "--spec-draft-threads", 1, 64))
+    if spec and not has_draft:
+        raise SystemExit("ERROR: --spec-draft-* flags require --draft-model <drafter.gguf>")
     place = _spec_draft_place_arg(args)
     if place is not None and not has_draft:
         raise SystemExit("ERROR: --spec-draft-place requires --draft-model <drafter.gguf>")
