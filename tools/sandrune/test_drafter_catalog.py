@@ -20,6 +20,7 @@ Run under both normal and -O modes:
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
 import struct
@@ -267,6 +268,77 @@ class TestSidecarDetection(unittest.TestCase):
             self.assertIsNone(by_name[junk_bare.name].drafter_id)
             self.assertFalse(by_name[junk_bare.name].resolved)
 
+    def test_empty_base_stem_returns_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            target = d / "-00001-of-00002.gguf"
+            target.write_bytes(b"\x00")
+            (d / "model.draft-eagle3.gguf").write_bytes(b"\x00")
+            (d / "other.mtp.q8_0.gguf").write_bytes(b"\x00")
+            (d / "-eagle3-draft.gguf").write_bytes(b"\x00")
+            self.assertEqual(dc.detect_sidecar_drafters(target), [])
+
+    def test_full_path_and_c1_bidi_control_chars_rejected(self) -> None:
+        bad_chars = ["\n", "\x7f", "\x80", "\x85", "\x9f", "\u202a", "\u202e", "\u2066", "\u2069"]
+        for ch in bad_chars:
+            with self.assertRaises(dc.DrafterCatalogError, msg=f"target parent char {ch!r}"):
+                dc.detect_sidecar_drafters(Path(f"/tmp/bad{ch}dir/model.gguf"))
+            with self.assertRaises(dc.DrafterCatalogError, msg=f"search_dir char {ch!r}"):
+                dc.detect_sidecar_drafters(Path("/tmp/ok/model.gguf"), [Path(f"/tmp/bad{ch}dir/sub")])
+            with self.assertRaises(dc.DrafterCatalogError, msg=f"source char {ch!r}"):
+                dc.build_conversion_plan(f"org/bad{ch}model", "draft-eagle3")
+
+    def test_sidecar_token_quant_matching_strict(self) -> None:
+        for tok, expected in [
+            ("eagle3.q8_0", "draft-eagle3"),
+            ("eagle3.iq4_xs", "draft-eagle3"),
+            ("eagle3.q4_k_m", "draft-eagle3"),
+            ("dflash2.q6_k", "draft-dflash2"),
+            ("mtp.f16", "draft-mtp"),
+            ("simple.bf16", "draft-simple"),
+            ("eagle3.mxfp4", "draft-eagle3"),
+            ("draft-eagle3.q8_0", "draft-eagle3"),
+            ("eagle3.q8_0.draft", "draft-eagle3"),
+            ("eagle3.draft.q8_0", "draft-eagle3"),
+            ("eagle3_draft", "draft-eagle3"),
+            ("draft_eagle3", "draft-eagle3"),
+            ("draft", dc._UNRESOLVED),
+            ("draft.q8_0", dc._UNRESOLVED),
+            ("draft-f16", dc._UNRESOLVED),
+        ]:
+            self.assertEqual(dc._resolve_sidecar_token(tok), expected, tok)
+
+        for bad in [
+            "eagle3.q4_not_a_quant",
+            "eagle3.q9.extra",
+            "eagle3.iq4_fake",
+            "eagle3.f16.foo",
+            "draft-eagle3.q4_not_a_quant",
+            "draft-eagle3.f16.foo",
+            "eagle3.q8_0.extra",
+            "eagle3..q8_0",
+            "eagle3.q4",
+            "eagle3.iq4",
+            "draft.",
+            "draft.q8_0.extra",
+            "draft.q4_not_a_quant",
+        ]:
+            self.assertIsNone(dc._resolve_sidecar_token(bad), bad)
+
+    @unittest.skipIf(dc.rc is None, "roofline_ceiling not importable")
+    def test_draft_quant_sidecar_uses_header_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            target = d / "qwen3-32b.gguf"
+            target.write_bytes(b"\x00")
+            sidecar = d / "qwen3-32b.draft.q8_0.gguf"
+            _write_minimal_gguf(sidecar, arch="dflash2")
+            matches = dc.detect_sidecar_drafters(target)
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(matches[0].drafter_id, "draft-dflash2")
+            self.assertTrue(matches[0].resolved)
+            self.assertEqual(matches[0].source, "gguf-header")
+
 
 class TestFitEstimator(unittest.TestCase):
     """Verify VRAM fit gating and the accept-rate speedup math."""
@@ -337,6 +409,54 @@ class TestFitEstimator(unittest.TestCase):
         with self.assertRaises(dc.DrafterCatalogError):
             dc.estimate_drafter_fit(*good[:-1], True)
 
+    def test_overflow_and_non_finite_computed_metrics_rejected(self) -> None:
+        with self.assertRaises(dc.DrafterCatalogError):
+            dc._positive_finite(10 ** 400, "huge")
+        with self.assertRaises(dc.DrafterCatalogError):
+            dc.estimate_drafter_fit(10 ** 400, 8.0, 16.0, self.mtp_qwen4, "code")
+        # net_tps = tokens_per_pass * tps / (1.15 + n * c) overflows to inf
+        with self.assertRaises(dc.DrafterCatalogError):
+            dc.estimate_drafter_fit(10.0, 1e308, 16.0, self.mtp_qwen4, "code")
+        # total_vram = tgt + draft overflows to inf
+        huge_draft = dataclasses.replace(self.mtp_qwen4, est_size_gib=1e308)
+        with self.assertRaises(dc.DrafterCatalogError):
+            dc.estimate_drafter_fit(1e308, 8.0, 1e308, huge_draft, "code")
+        # huge integer n_max triggers OverflowError during float multiply
+        huge_n = dataclasses.replace(self.mtp_qwen4, recommended_n_max=10 ** 400)
+        with self.assertRaises(dc.DrafterCatalogError):
+            dc.estimate_drafter_fit(10.0, 8.0, 16.0, huge_n, "code")
+
+    def test_drafter_entry_fields_validated_in_fit(self) -> None:
+        bad_entries = [
+            dataclasses.replace(self.eagle3_q8b, est_size_gib=0.0),
+            dataclasses.replace(self.eagle3_q8b, est_size_gib=-1.0),
+            dataclasses.replace(self.eagle3_q8b, est_size_gib=float("nan")),
+            dataclasses.replace(self.eagle3_q8b, est_size_gib=True),  # type: ignore[arg-type]
+            dataclasses.replace(self.eagle3_q8b, est_size_gib=10 ** 400),  # type: ignore[arg-type]
+            dataclasses.replace(self.eagle3_q8b, draft_cost_ratio=0.0),
+            dataclasses.replace(self.eagle3_q8b, draft_cost_ratio=float("inf")),
+            dataclasses.replace(self.eagle3_q8b, draft_cost_ratio=False),  # type: ignore[arg-type]
+            dataclasses.replace(self.eagle3_q8b, expected_accept_rate=None),  # type: ignore[arg-type]
+            dataclasses.replace(self.eagle3_q8b, expected_accept_rate={}),
+            dataclasses.replace(self.eagle3_q8b, expected_accept_rate={"code": 0.0}),
+            dataclasses.replace(self.eagle3_q8b, expected_accept_rate={"code": 1.0}),
+            dataclasses.replace(self.eagle3_q8b, expected_accept_rate={"code": 1.2}),
+            dataclasses.replace(self.eagle3_q8b, expected_accept_rate={"code": float("nan")}),
+            dataclasses.replace(self.eagle3_q8b, expected_accept_rate={"code": float("inf")}),
+            dataclasses.replace(self.eagle3_q8b, expected_accept_rate={"code": True}),  # type: ignore[dict-item]
+            dataclasses.replace(self.eagle3_q8b, expected_accept_rate={"code": "0.5"}),  # type: ignore[dict-item]
+            dataclasses.replace(self.eagle3_q8b, recommended_n_max=0),
+            dataclasses.replace(self.eagle3_q8b, recommended_n_max=-2),
+            dataclasses.replace(self.eagle3_q8b, recommended_n_max=True),  # type: ignore[arg-type]
+            dataclasses.replace(self.eagle3_q8b, recommended_n_max=False),  # type: ignore[arg-type]
+            dataclasses.replace(self.eagle3_q8b, recommended_n_max=2.5),  # type: ignore[arg-type]
+            dataclasses.replace(self.eagle3_q8b, recommended_n_max="4"),  # type: ignore[arg-type]
+            dataclasses.replace(self.eagle3_q8b, recommended_n_max=None),  # type: ignore[arg-type]
+        ]
+        for entry in bad_entries:
+            with self.assertRaises(dc.DrafterCatalogError, msg=f"bad entry {entry!r}"):
+                dc.estimate_drafter_fit(4.95, 8.0, 16.0, entry, "code")
+
 
 class TestConversionPlan(unittest.TestCase):
     """Verify deterministic safe argv plans and fail-closed validation."""
@@ -394,6 +514,27 @@ class TestConversionPlan(unittest.TestCase):
             dc.build_conversion_plan("a\x7fb.gguf", "draft-mtp")
         with self.assertRaises(dc.DrafterCatalogError):
             dc.build_conversion_plan("org/model", "draft-mtp", "q8\n0")
+
+    def test_rejects_leading_dash_and_self_overwrite(self) -> None:
+        for bad in [
+            "-evil.gguf",
+            "--outfile=/tmp/pwn",
+            "org/-foo",
+            "/models/-evil.gguf",
+            "-org/model",
+            "org/model/-sub",
+        ]:
+            with self.assertRaises(dc.DrafterCatalogError, msg=f"leading dash {bad!r}"):
+                dc.build_conversion_plan(bad, "draft-eagle3")
+        with self.assertRaises(dc.DrafterCatalogError):
+            dc.build_conversion_plan("qwen3-8b.eagle3.q8_0.gguf", "draft-eagle3", "q8_0")
+        with self.assertRaises(dc.DrafterCatalogError):
+            dc.build_conversion_plan("/models/qwen3-8b.eagle3.f16.gguf", "draft-eagle3", "f16")
+        with self.assertRaises(dc.DrafterCatalogError):
+            dc.build_conversion_plan("org/model", "draft-eagle3", "f16")
+        # Internal hyphens remain valid.
+        plan = dc.build_conversion_plan("org/qwen3-8b-eagle3", "draft-eagle3", "q8_0")
+        self.assertEqual(plan["source_kind"], "hf_repo")
 
 
 class TestCLI(unittest.TestCase):
@@ -504,6 +645,33 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 2)
             code, _ = self._run(["plan", "Qwen3-8B", "--spec-type", "draft-mtp"])
         self.assertEqual(code, 1)  # draft-mtp is not verified for Qwen3-8B
+
+    def test_cli_target_size_zero_and_clean_error_handling(self) -> None:
+        cases = [
+            ["--json", "match", "Qwen3-8B", "--target-size", "0"],
+            ["--json", "plan", "Qwen3-8B", "--target-size", "0"],
+            ["--json", "match", "Qwen3-8B", "--target-size", "-1"],
+            ["--json", "plan", "Qwen3-8B", "--vram", "nan"],
+            ["--json", "plan", "Qwen3-8B", "--target-tps", "inf"],
+            ["--json", "plan", "Qwen3-8B", "--source", "../evil.gguf"],
+            ["--json", "plan", "Qwen3-8B", "--source=-evil.gguf"],
+            ["--json", "plan", "Qwen3-8B", "--source", "org/-foo"],
+            ["--json", "plan", "Qwen3-8B", "--out-quant", "bogus"],
+            ["--json", "plan", "Qwen3-8B", "--out-quant", "f16"],
+        ]
+        for argv in cases:
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                code = dc.main(argv)
+            self.assertEqual(code, 2, f"argv={argv} err={err_buf.getvalue()!r}")
+            self.assertEqual(out_buf.getvalue(), "", f"argv={argv} emitted stdout on error")
+            self.assertIn("ERROR:", err_buf.getvalue(), f"argv={argv}")
+            self.assertNotIn("Traceback", err_buf.getvalue(), f"argv={argv}")
+
+    def test_all_json_dumps_disallow_nan(self) -> None:
+        src = Path(dc.__file__).read_text(encoding="utf-8")
+        self.assertEqual(src.count("json.dumps("), 3)
+        self.assertEqual(src.count("allow_nan=False"), 3)
 
 
 if __name__ == "__main__":

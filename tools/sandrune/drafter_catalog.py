@@ -126,7 +126,9 @@ QUANTIZE_BIN = "./build-sandrune/bin/llama-quantize"
 
 _UNRESOLVED = "draft"
 _SHARD_SUFFIX_RE = re.compile(r"-\d{5}-of-\d{5}$", re.IGNORECASE)
-_QUANT_TOKEN_RE = re.compile(r"(?:q\d(?:_\d)?(?:_k)?(?:_[ms])?|iq\d_\w+|iq\d|f16|bf16|mxfp4)$")
+_QUANT_TOKEN_RE = re.compile(
+    r"^(?:q[2-8]_(?:0|1|k(?:_[sml])?)|iq(?:1_[sm]|2_(?:xxs|xs|s)|3_(?:xxs|xs|s)|4_(?:nl|xs))|f16|bf16|mxfp4)$"
+)
 DRAFTER_ALIASES_SHORT: frozenset[str] = frozenset({
     "eagle", "eagle3", "dflash", "dflash2", "dspark", "lilicorr", "mtp", "simple",
 })
@@ -552,8 +554,18 @@ class SidecarMatch:
         }
 
 
+def _is_forbidden_control_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        cp < 32
+        or 0x7F <= cp <= 0x9F
+        or 0x202A <= cp <= 0x202E
+        or 0x2066 <= cp <= 0x2069
+    )
+
+
 def _reject_control_chars(value: str, label: str) -> None:
-    if any(ord(ch) < 32 or ch == chr(127) for ch in value):
+    if any(_is_forbidden_control_char(ch) for ch in value):
         raise DrafterCatalogError(f"{label} contains control characters: {value!r}")
 
 
@@ -564,22 +576,38 @@ def _resolve_sidecar_token(token: str) -> str | None:
     sidecar, or None when the suffix does not name a drafter.
     """
     token = token.lower()
-    parts = re.split(r"[-._]", token)
-    if not parts:
+    parts = re.split(r"[-.]", token)
+    if not parts or any(not p for p in parts):
         return None
+    if len(parts) == 1 and "_" in parts[0]:
+        sub = parts[0].split("_")
+        if len(sub) == 2 and all(sub) and "draft" in sub:
+            parts = sub
     start = 0
+    has_leading_draft = False
     if parts[0] == "draft":
         if len(parts) == 1:
             return _UNRESOLVED
+        if len(parts) == 2 and _QUANT_TOKEN_RE.fullmatch(parts[1]):
+            return _UNRESOLVED
+        has_leading_draft = True
         start = 1
     family = _DRAFTER_ALIASES.get(parts[start])
     if family is None:
         return None
     rest = parts[start + 1:]
-    if "draft" in rest:
+    if not rest:
         return family
-    if not rest or _QUANT_TOKEN_RE.match(rest[0]):
+    if has_leading_draft:
+        return family if (len(rest) == 1 and _QUANT_TOKEN_RE.fullmatch(rest[0])) else None
+    if rest == ["draft"]:
         return family
+    if len(rest) == 1 and _QUANT_TOKEN_RE.fullmatch(rest[0]):
+        return family
+    if len(rest) == 2 and "draft" in rest:
+        other = rest[0] if rest[1] == "draft" else rest[1]
+        if _QUANT_TOKEN_RE.fullmatch(other):
+            return family
     return None
 
 
@@ -616,15 +644,17 @@ def detect_sidecar_drafters(
         raise DrafterCatalogError(f"target_gguf_path must be a pathlib.Path, got {type(target_gguf_path).__name__}")
     if not target_gguf_path.name:
         raise DrafterCatalogError("target_gguf_path must have a file name")
-    _reject_control_chars(target_gguf_path.name, "target_gguf_path")
+    _reject_control_chars(str(target_gguf_path), "target_gguf_path")
 
     dirs = [target_gguf_path.parent] if search_dirs is None else list(search_dirs)
     for d in dirs:
         if not isinstance(d, Path):
             raise DrafterCatalogError(f"search_dirs entries must be pathlib.Path, got {d!r}")
-        _reject_control_chars(d.name, "search_dir")
+        _reject_control_chars(str(d), "search_dir")
 
     base_stem = _target_base_stem(target_gguf_path).lower()
+    if not base_stem:
+        return []
     try:
         target_real = target_gguf_path.resolve()
     except OSError:
@@ -683,7 +713,10 @@ def detect_sidecar_drafters(
 def _positive_finite(value: Any, label: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise DrafterCatalogError(f"{label} must be a real number (bools rejected), got {value!r}")
-    v = float(value)
+    try:
+        v = float(value)
+    except OverflowError as exc:
+        raise DrafterCatalogError(f"{label} overflows float, got {value!r}") from exc
     if not math.isfinite(v):
         raise DrafterCatalogError(f"{label} must be finite (NaN/Inf rejected), got {value!r}")
     if v <= 0.0:
@@ -716,11 +749,51 @@ def estimate_drafter_fit(
     draft = _positive_finite(drafter_entry.est_size_gib, "drafter_entry.est_size_gib")
     cost = _positive_finite(drafter_entry.draft_cost_ratio, "drafter_entry.draft_cost_ratio")
 
-    alpha = drafter_entry.expected_accept_rate[task_class]
+    if (
+        not isinstance(drafter_entry.expected_accept_rate, dict)
+        or task_class not in drafter_entry.expected_accept_rate
+    ):
+        raise DrafterCatalogError(
+            f"drafter_entry.expected_accept_rate missing task_class {task_class!r}"
+        )
+    alpha = _positive_finite(
+        drafter_entry.expected_accept_rate[task_class],
+        f"drafter_entry.expected_accept_rate[{task_class!r}]",
+    )
+    if not alpha < 1.0:
+        raise DrafterCatalogError(
+            f"drafter_entry.expected_accept_rate[{task_class!r}] must be < 1, got {alpha!r}"
+        )
+
     n = drafter_entry.recommended_n_max
-    tokens_per_pass = 1.0 + sum(alpha ** k for k in range(1, n + 1))
-    net_tps = tokens_per_pass * tps / (VERIFY_OVERHEAD + n * cost)
-    total_vram = tgt + draft
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        raise DrafterCatalogError(
+            f"drafter_entry.recommended_n_max must be an int >= 1, got {n!r}"
+        )
+
+    try:
+        tokens_per_pass = (
+            1.0 + sum(alpha ** k for k in range(1, n + 1))
+            if n <= 1024
+            else 1.0 + alpha * (1.0 - alpha ** n) / (1.0 - alpha)
+        )
+        net_tps = tokens_per_pass * tps / (VERIFY_OVERHEAD + n * cost)
+        speedup = net_tps / tps
+        total_vram = tgt + draft
+        vram_headroom = budget - total_vram
+    except OverflowError as exc:
+        raise DrafterCatalogError(f"fit calculation overflowed: {exc}") from exc
+
+    for metric_name, metric_val in (
+        ("tokens_per_pass", tokens_per_pass),
+        ("net_tps", net_tps),
+        ("speedup", speedup),
+        ("total_vram_gib", total_vram),
+        ("vram_headroom_gib", vram_headroom),
+    ):
+        if not math.isfinite(metric_val):
+            raise DrafterCatalogError(f"computed {metric_name} is non-finite: {metric_val!r}")
+
     return {
         "schema": SCHEMA,
         "drafter_id": drafter_entry.drafter_id,
@@ -731,14 +804,14 @@ def estimate_drafter_fit(
         "vram_budget_gib": budget,
         "draft_vram_gib": draft,
         "total_vram_gib": total_vram,
-        "vram_headroom_gib": budget - total_vram,
+        "vram_headroom_gib": vram_headroom,
         "fits": total_vram <= budget,
         "accept_rate": alpha,
         "n_max": n,
         "draft_cost_ratio": cost,
         "tokens_per_pass": tokens_per_pass,
         "net_tps": net_tps,
-        "speedup": net_tps / tps,
+        "speedup": speedup,
         "recommended_flags": list(drafter_entry.recommended_flags),
     }
 
@@ -761,6 +834,15 @@ def _canonical_source_stem(source: str) -> str:
     return _sanitize_base_name(".".join(segments))
 
 
+def _same_path(a: Path, b: Path) -> bool:
+    if a == b or str(a) == str(b):
+        return True
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return False
+
+
 def _validate_source(source: str | Path) -> tuple[str, str]:
     if isinstance(source, Path):
         s = str(source)
@@ -779,6 +861,8 @@ def _validate_source(source: str | Path) -> tuple[str, str]:
             raise DrafterCatalogError(f"source path traversal component {comp!r} rejected: {s!r}")
         if comp == "" and i != 0:
             raise DrafterCatalogError(f"source contains an empty path component: {s!r}")
+        if comp.startswith("-"):
+            raise DrafterCatalogError(f"source component must not start with '-': {s!r}")
     if s.lower().endswith(".gguf"):
         kind = "gguf"
     elif len(components) >= 2 and components[0] and Path(s).is_dir():
@@ -816,14 +900,24 @@ def build_conversion_plan(
     if kind == "gguf":
         base = _canonical_source_stem(source)
         out_dir = Path(source).parent
-        steps = [[QUANTIZE_BIN, source, str(out_dir / f"{base}.{short}.{out_quant}.gguf"), out_quant]]
+        out_path = out_dir / f"{base}.{short}.{out_quant}.gguf"
+        if _same_path(out_path, Path(source)):
+            raise DrafterCatalogError(
+                f"refusing conversion plan that overwrites source file in place: {source!r}"
+            )
+        steps = [[QUANTIZE_BIN, source, str(out_path), out_quant]]
     else:
         base = _sanitize_base_name(source.rstrip("/").split("/")[-1])
         out_dir = Path(".") if kind == "hf_repo" else Path(source).parent
         staged_f16 = str(out_dir / f"{base}.{short}.f16.gguf")
+        out_path = out_dir / f"{base}.{short}.{out_quant}.gguf"
+        if _same_path(Path(staged_f16), out_path):
+            raise DrafterCatalogError(
+                f"refusing conversion plan where out_quant={out_quant!r} overwrites staged f16 path: {staged_f16!r}"
+            )
         steps = [
             ["python3", CONVERT_SCRIPT, source, "--outfile", staged_f16],
-            [QUANTIZE_BIN, staged_f16, str(out_dir / f"{base}.{short}.{out_quant}.gguf"), out_quant],
+            [QUANTIZE_BIN, staged_f16, str(out_path), out_quant],
         ]
     return {
         "schema": SCHEMA,
@@ -857,7 +951,11 @@ def _resolve_cli_target(query: str) -> tuple[list[DrafterEntry], Path | None]:
 
 
 def _fit_for_entry(args: argparse.Namespace, entry: DrafterEntry) -> dict[str, Any]:
-    target_size = args.target_size if args.target_size else TARGET_MODELS[entry.target_model].ref_size_gib
+    target_size = (
+        args.target_size
+        if args.target_size is not None
+        else TARGET_MODELS[entry.target_model].ref_size_gib
+    )
     return estimate_drafter_fit(target_size, args.target_tps, args.vram, entry, args.task)
 
 
@@ -874,7 +972,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
             "schema": SCHEMA,
             "families": list(DRAFTER_FAMILIES),
             "entries": [e.to_dict() for e in entries],
-        }, indent=2, sort_keys=True))
+        }, indent=2, sort_keys=True, allow_nan=False))
         return 0
     for e in entries:
         rates = ", ".join(f"{t}={e.expected_accept_rate[t]:.2f}" for t in TASK_CLASSES)
@@ -902,7 +1000,7 @@ def _cmd_match(args: argparse.Namespace) -> int:
             "entries": [e.to_dict() for e in entries],
             "sidecars": [s.to_dict() for s in sidecars],
             "fits": fits,
-        }, indent=2, sort_keys=True))
+        }, indent=2, sort_keys=True, allow_nan=False))
         return 0
     for e in entries:
         fit = fits[f"{e.drafter_id}|{e.target_model}"]
@@ -951,7 +1049,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             "entry": entry.to_dict(),
             "fit": fit,
             "conversion": plan,
-        }, indent=2, sort_keys=True))
+        }, indent=2, sort_keys=True, allow_nan=False))
         return 0
     print(f"plan: {entry.drafter_id} x {entry.target_model} [{args.task}]")
     print(f"  fit:    {'FITS' if fit['fits'] else 'OVER BUDGET'} "
@@ -1000,7 +1098,11 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.set_defaults(func=_cmd_plan)
 
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (DrafterCatalogError, ValueError, OverflowError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
