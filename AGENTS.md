@@ -133,7 +133,7 @@ ninja -C build-hk -j 4 && ninja -C build-hk install
 | `MINICPM5_LAYER_K_SCHEDULE` | unset | Comma-separated per-layer MoE active expert counts `k(l)` (`1..1024`) for MiniCPM5 |
 | `MINICPM5_LOOP_PASS_SPEC` / `MINICPM5_LOOP_PLAN_IDX` | unset | `.kloop` v3 plan selection (`fixed`/`auto`/`0`/`easy`/`1`/`medium`/`2`/`hard`) and its resolved tier index (`sandrune serve --loop-plan`/`--kloop-plan`) |
 | `SANDRUNE_KV_POLICY` | unset | Per-layer KV dtype policy artifact loaded by the runtime (planned by `sandrune serve --kv-policy` / `roofline_ceiling.py`; SHA-256 + model-geometry verified; refused with `.kloop` v3) |
-| `SANDRUNE_DRAFT_VOCAB_LIMIT` | unset | Lossless DFlash-2 draft LM-head top-M vocab cap (`sandrune serve --draft-vocab-limit`) |
+| `SANDRUNE_DRAFT_VOCAB_LIMIT` | unset | Lossless draft LM-head top-M vocab tail cap for every full-vocab drafter (DFlash-2, EAGLE-3, DSpark, Qwen4 MTP; SP-09, `sandrune serve --draft-vocab-limit`; floor 256; `QWEN4_MTP_VOCAB_LIMIT` keeps precedence for Qwen4 MTP) |
 | `SANDRUNE_ALLOW_UNSANDBOXED_CODE_MODE` | unset | Explicitly allows Code Mode to run unsandboxed when Linux seccomp-BPF is unavailable (default: fail closed) |
 | `MINICPM5_LOOP_REPULSION_BETA` | unset (`0`) | Cumulative cross-pass MoE expert repulsion penalty `beta` (`0.0..100.0`) for MiniCPM5 `.kloop` (`T >= 2`) |
 | `LFM2_LOOP_CD_OMEGA` | unset | Optional `.kloop` v2 residual damping coefficient |

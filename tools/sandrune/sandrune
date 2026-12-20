@@ -129,6 +129,7 @@ SANDRUNE_OVERRIDE_VARS = (
     "SANDRUNE_KV_POLICY",
     "SANDRUNE_PRO_KV",
     "KYANITE_ENGRAM_PATH",
+    "SANDRUNE_DRAFT_VOCAB_LIMIT",
     "KYANITE_ENGRAM_VERIFY_SHA256",
     "KYANITE_ENGRAM_THREADS",
     "LFM2_ENGRAM_ADAPTER",
@@ -4559,7 +4560,7 @@ def main():
     ps.add_argument("--spec-draft-ubatch", type=int, default=None, help="Draft context micro-batch (requires --draft-model)")
     ps.add_argument("--spec-draft-threads", type=int, default=None, help="Draft CPU threads (requires --draft-model)")
     ps.add_argument("--draft-model", "-md", default=None, help="Optional speculative / DFlash-2 draft model GGUF")
-    ps.add_argument("--draft-vocab-limit", type=int, default=None, help="Optional lossless DFlash-2 draft LM-head top-M vocab cap (SANDRUNE_DRAFT_VOCAB_LIMIT)")
+    ps.add_argument("--draft-vocab-limit", type=int, default=None, help="Optional lossless draft LM-head top-M vocab cap for every full-vocab drafter (DFlash-2, EAGLE-3, DSpark, Qwen4 MTP; SANDRUNE_DRAFT_VOCAB_LIMIT)")
     ps.add_argument("--spec-type", default=None, help="Optional speculative type override (default: inferred from draft GGUF metadata)")
     ps.add_argument("--moe-k", type=int, default=None, help="Override MoE active experts per token (width scaling k=n)")
     ps.add_argument("--moe-k-schedule", default=None, help="Per-layer MiniCPM5-MoE k(l) CSV schedule (MINICPM5_LAYER_K_SCHEDULE)")

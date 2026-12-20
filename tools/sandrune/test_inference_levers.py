@@ -353,6 +353,32 @@ class TestInferenceOptimisationLevers(unittest.TestCase):
             self.assertIn("SANDRUNE_DRAFT_VOCAB_LIMIT=32768", proc_ok.stdout)
             self.assertIn('"-ctk" "f16" "-ctv" "f16"', proc_ok.stdout)
 
+            # 4. SP-09: the cap is drafter-wide, so a non-DFlash spec type still exports the env
+            proc_eagle = subprocess.run(
+                [
+                    sys.executable,
+                    str(CLI_PATH),
+                    "serve",
+                    str(model_p),
+                    "--alias",
+                    "muse-test",
+                    "--draft-model",
+                    str(draft_p),
+                    "--spec-type",
+                    "draft-eagle3",
+                    "--draft-vocab-limit",
+                    "16384",
+                    "--dry-run",
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc_eagle.returncode, 0, proc_eagle.stderr)
+            self.assertIn("SANDRUNE_DRAFT_VOCAB_LIMIT=16384", proc_eagle.stdout)
+            self.assertIn('"--spec-type" "draft-eagle3"', proc_eagle.stdout)
+
 
 MUSE_SERVE_META = [
     ("general.architecture", 8, "muse_glimmer"),
