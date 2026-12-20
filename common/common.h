@@ -425,6 +425,11 @@ struct common_params_speculative {
     int32_t hybrid_copy_max_len = 0;     // optional extended cap for verbatim copy streaks (0 = uncapped)
     int32_t max_verify_rows     = 0;     // per-step verify-row cap across active sequences (0 = uncapped)
 
+    // SP-01: opt-in adaptive confidence-gated draft length - a per-request rolling acceptance
+    // controller sets the per-round draft cap for draft-simple and ngram-* (off = legacy static n_max)
+    bool    adaptive        = false;
+    int32_t adaptive_window = 16;    // rolling window of draft rounds (1..256)
+
     bool has_dft() const {
         return !draft.mparams.empty();
     }

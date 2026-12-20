@@ -410,6 +410,146 @@ inline int64_t common_speculative_effective_verify_rows(int32_t n_active_seqs, i
 }
 
 // -----------------------------------------------------------------------------
+// Mechanism 5: Adaptive confidence-gated draft length (SP-01)
+// -----------------------------------------------------------------------------
+//
+// Rolling per-request acceptance controller. Every completed draft round pushes
+// (n_accepted, n_drafted) and the next round's draft cap becomes
+//
+//   n_max_effective = clamp(floor + ceil(ratio * (cap - floor)), floor, cap)
+//
+// with ratio = sum(accepted) / sum(drafted) over the last `window` rounds. An
+// empty window yields `cap` (the configured n_max), so the first rounds behave
+// exactly like the static policy; an all-rejected window collapses to `floor`
+// and an all-accepted one stays at `cap`. The floor keeps the controller
+// exploratory: a few tokens are always drafted, so the window keeps refreshing
+// and the cap grows back once acceptance recovers.
+//
+// The within-round early abort (stop drafting at the first low-confidence token)
+// stays with common_speculative_confidence_tracker (p_min / p_cum_min); this
+// controller only decides how long a round may run.
+//
+// Determinism: the cap is computed with exact integer arithmetic (ceil of a
+// ratio), no RNG, no floating-point state.
+
+struct common_speculative_adaptive_nmax {
+    static constexpr int32_t WINDOW_MIN = 1;
+    static constexpr int32_t WINDOW_MAX = 256;
+
+    int32_t window = 16;
+
+    common_speculative_adaptive_nmax() = default;
+
+    explicit common_speculative_adaptive_nmax(int32_t window_val) {
+        set_window(window_val);
+    }
+
+    static int32_t clamp_window(int32_t w) {
+        if (w < WINDOW_MIN) {
+            return WINDOW_MIN;
+        }
+        if (w > WINDOW_MAX) {
+            return WINDOW_MAX;
+        }
+        return w;
+    }
+
+    void set_window(int32_t w) {
+        window = clamp_window(w);
+        reset();
+    }
+
+    void reset() {
+        hist_acc.assign(static_cast<size_t>(window), 0);
+        hist_drf.assign(static_cast<size_t>(window), 0);
+        head    = 0;
+        count   = 0;
+        sum_acc = 0;
+        sum_drf = 0;
+    }
+
+    bool empty() const {
+        return count == 0;
+    }
+
+    bool full() const {
+        return count == static_cast<size_t>(window);
+    }
+
+    // Record one completed round. A round that offered nothing carries no
+    // information and does not consume a window slot.
+    void push(int32_t n_accepted, int32_t n_drafted) {
+        if (n_drafted <= 0) {
+            return;
+        }
+        if (hist_acc.size() != static_cast<size_t>(window)) {
+            reset();
+        }
+        const int32_t a = n_accepted > 0 ? n_accepted : 0;
+        if (full()) {
+            sum_acc -= hist_acc[head];
+            sum_drf -= hist_drf[head];
+        } else {
+            ++count;
+        }
+        hist_acc[head] = a;
+        hist_drf[head] = n_drafted;
+        sum_acc += a;
+        sum_drf += n_drafted;
+        head = (head + 1) % static_cast<size_t>(window);
+    }
+
+    // accepted / drafted over the window, clamped to [0, 1] (0 when nothing was drafted)
+    float ratio() const {
+        if (sum_drf <= 0) {
+            return 0.0f;
+        }
+        const double r = static_cast<double>(sum_acc) / static_cast<double>(sum_drf);
+        return r > 1.0 ? 1.0f : static_cast<float>(r);
+    }
+
+    int64_t sum_accepted() const {
+        return sum_acc;
+    }
+
+    int64_t sum_drafted() const {
+        return sum_drf;
+    }
+
+    size_t samples() const {
+        return count;
+    }
+
+    // Per-round draft cap in [floor, cap]; the configured cap while the window is empty.
+    int32_t n_max_effective(int32_t cap, int32_t floor) const {
+        if (cap < 0) {
+            cap = 0;
+        }
+        if (floor < 0) {
+            floor = 0;
+        }
+        if (floor > cap) {
+            floor = cap;
+        }
+        if (count == 0 || sum_drf <= 0 || cap == floor) {
+            return cap;
+        }
+        // floor + ceil(accepted / drafted * (cap - floor)), in exact integer arithmetic
+        const int64_t span = static_cast<int64_t>(cap) - static_cast<int64_t>(floor);
+        const int64_t n    = static_cast<int64_t>(floor) + (sum_acc * span + sum_drf - 1) / sum_drf;
+        return static_cast<int32_t>(std::min<int64_t>(std::max<int64_t>(n, floor), cap));
+    }
+
+private:
+    std::vector<int32_t> hist_acc;
+    std::vector<int32_t> hist_drf;
+    size_t head    = 0; // oldest sample once full, next free slot otherwise
+    size_t count   = 0; // valid samples, <= window
+    int64_t sum_acc = 0;
+    int64_t sum_drf = 0;
+};
+
+// -----------------------------------------------------------------------------
 // Mechanism 4: Bounded longest-suffix retrieval drafter (SP-04)
 // -----------------------------------------------------------------------------
 //
