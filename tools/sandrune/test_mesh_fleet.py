@@ -1683,6 +1683,303 @@ class TestMeshRouterAdvanced(unittest.TestCase):
                 loaded.close()
 
 
+class _ReasoningFinishUpstream(http.server.BaseHTTPRequestHandler):
+    """Mock mesh peer that reasons, then answers, then ends with finish_reason=length."""
+
+    protocol_version = "HTTP/1.1"
+    last_body: dict = {}
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length)
+        try:
+            type(self).last_body = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            type(self).last_body = {}
+        frames = [
+            {"choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": "pondering "}}]},
+            {"choices": [{"index": 0, "delta": {"reasoning_content": "the mesh"}}]},
+            {"choices": [{"index": 0, "delta": {"content": "HI!"}}]},
+            {
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 21, "completion_tokens": 64},
+            },
+        ]
+        payload = b"".join(b"data: " + json.dumps(f).encode("ascii") + b"\n\n" for f in frames) + b"data: [DONE]\n\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+        self.wfile.flush()
+
+
+def _reasoning_serving_node(port: int) -> dict:
+    return {
+        "id": "peer-aaaaaaaaaaaa", "node_id": "peer-aaaaaaaaaaaa", "name": "NodeA",
+        "host": "127.0.0.1", "port": port, "scheme": "http", "role": "serving",
+        "status": "online", "online": True, "is_local": True, "transport": "loopback",
+        "source": "saved", "link_mode": "self", "models": ["cascade-3-30b-a3b"],
+        "active_model": "cascade-3-30b-a3b", "slots_total": 2, "slots_busy": 0,
+    }
+
+
+class TestMeshRouterAnthropicAndProbeResilience(unittest.TestCase):
+    """Regression coverage for the three live-operator PR #164 defects:
+    missing /v1/messages ingress, dropped reasoning_content/finish_reason on the
+    non-stream chat path, and spurious 503 from transient 0.8s peer-probe flaps."""
+
+    def _start_router(self) -> mesh_router.SandruneRouterHTTPServer:
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        srv = mesh_router.SandruneRouterHTTPServer(("127.0.0.1", 0), router, auth_token=None)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    def _start_upstream(self) -> http.server.ThreadingHTTPServer:
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ReasoningFinishUpstream)
+        self.addCleanup(up.shutdown)
+        self.addCleanup(up.server_close)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        return up
+
+    @staticmethod
+    def _read_sse(resp: http.client.HTTPResponse) -> list[tuple[str, dict]]:
+        events: list[tuple[str, dict]] = []
+        buf = b""
+        while True:
+            line = resp.readline()
+            if not line or line in (b"\n", b"\r\n"):
+                frame = buf.decode("utf-8")
+                buf = b""
+                if frame.startswith("event: "):
+                    ev, _, data_s = frame.partition("\n")
+                    events.append((ev.removeprefix("event: ").strip(), json.loads(data_s.removeprefix("data: ").strip())))
+                if any(name == "message_stop" for name, _ in events):
+                    return events
+            else:
+                buf += line
+
+    def test_anthropic_messages_non_stream_translates_reasoning_and_stop_reason(self) -> None:
+        up = self._start_upstream()
+        srv = self._start_router()
+        node = _reasoning_serving_node(up.server_port)
+        topo = {"nodes": [node], "counts": {}, "tailscale": {"available": False}}
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+        with mock.patch.object(srv, "get_topology", return_value=topo):
+            body = json.dumps({
+                "model": "cascade-3-30b-a3b", "max_tokens": 64,
+                "system": "You are terse.",
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "Say HI"}]}],
+                "thinking": {"type": "enabled", "budget_tokens": 32},
+                "output_config": {"effort": "low"},
+            })
+            conn.request("POST", "/v1/messages", body=body, headers={
+                "Content-Type": "application/json", "anthropic-version": "2023-06-01",
+            })
+            resp = conn.getresponse()
+            payload = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertIn("application/json", resp.getheader("Content-Type", ""))
+            self.assertEqual(resp.getheader("anthropic-version"), "2023-06-01")
+            self.assertEqual(resp.getheader("X-Sandrune-Node"), "NodeA")
+            self.assertEqual(payload["type"], "message")
+            self.assertEqual(payload["role"], "assistant")
+            self.assertEqual(payload["model"], "cascade-3-30b-a3b")
+            self.assertEqual(payload["stop_reason"], "max_tokens")
+            self.assertIsNone(payload["stop_sequence"])
+            self.assertEqual(payload["content"], [
+                {"type": "thinking", "thinking": "pondering the mesh"},
+                {"type": "text", "text": "HI!"},
+            ])
+            self.assertEqual(payload["usage"], {"input_tokens": 21, "output_tokens": 64})
+            self.assertTrue(str(payload["id"]).startswith("msg_"))
+            # The upstream peer must have received the translated OpenAI body:
+            # system message, thinking passthrough, max_tokens, forced stream.
+            up_body = _ReasoningFinishUpstream.last_body
+            self.assertEqual(up_body.get("messages"), [
+                {"role": "system", "content": "You are terse."},
+                {"role": "user", "content": "Say HI"},
+            ])
+            self.assertEqual(up_body.get("max_tokens"), 64)
+            self.assertEqual(up_body.get("thinking"), {"type": "enabled", "budget_tokens": 32})
+            self.assertEqual(up_body.get("thinking_budget_tokens"), 32)
+            self.assertEqual(up_body.get("reasoning_budget_tokens"), 32)
+            self.assertEqual(up_body.get("reasoning_effort"), "low")
+            self.assertEqual(up_body.get("stream_options"), {"include_usage": True})
+            self.assertIs(up_body.get("stream"), True)
+
+            # Disabled thinking maps budget to 0 and disables enable_thinking.
+            conn.request("POST", "/v1/messages", body=json.dumps({
+                "model": "cascade-3-30b-a3b", "max_tokens": 32,
+                "messages": [{"role": "user", "content": "Say HI"}],
+                "thinking": {"type": "disabled"},
+            }), headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 200)
+            up_dis = _ReasoningFinishUpstream.last_body
+            self.assertEqual(up_dis.get("thinking_budget_tokens"), 0)
+            self.assertEqual(up_dis.get("reasoning_budget_tokens"), 0)
+            self.assertIs((up_dis.get("chat_template_kwargs") or {}).get("enable_thinking"), False)
+            self.assertEqual(up_dis.get("stream_options"), {"include_usage": True})
+
+            # Anthropic-shaped validation errors fail closed.
+            conn.request("POST", "/v1/messages", body=json.dumps({"model": "m", "messages": [
+                {"role": "user", "content": "x"}]}),
+                headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            err = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 400)
+            self.assertEqual(err["type"], "error")
+            self.assertEqual(err["error"]["type"], "invalid_request_error")
+            conn.request("POST", "/v1/messages", body=json.dumps({"model": "m", "max_tokens": 8, "messages": []}),
+                         headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            err = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 400)
+            self.assertEqual(err["error"]["type"], "invalid_request_error")
+            conn.close()
+
+    def test_anthropic_messages_stream_emits_content_block_events(self) -> None:
+        up = self._start_upstream()
+        srv = self._start_router()
+        node = _reasoning_serving_node(up.server_port)
+        topo = {"nodes": [node], "counts": {}, "tailscale": {"available": False}}
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+        with mock.patch.object(srv, "get_topology", return_value=topo):
+            body = json.dumps({
+                "model": "cascade-3-30b-a3b", "max_tokens": 64, "stream": True,
+                "messages": [{"role": "user", "content": "Say HI"}],
+            })
+            conn.request("POST", "/v1/messages", body=body, headers={
+                "Content-Type": "application/json", "anthropic-version": "2023-06-01",
+            })
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertIn("text/event-stream", resp.getheader("Content-Type", ""))
+            events = self._read_sse(resp)
+            names = [name for name, _ in events]
+            self.assertEqual(names[0], "message_start")
+            self.assertEqual(names[-1], "message_stop")
+            self.assertEqual(names, [
+                "message_start",
+                "content_block_start", "content_block_delta", "content_block_delta", "content_block_stop",
+                "content_block_start", "content_block_delta", "content_block_stop",
+                "message_delta", "message_stop",
+            ])
+            message = events[0][1]["message"]
+            self.assertEqual(message["type"], "message")
+            self.assertEqual(message["role"], "assistant")
+            self.assertEqual(message["stop_reason"], None)
+            thinking_idx = [p["index"] for n, p in events if n == "content_block_start" and p["content_block"]["type"] == "thinking"]
+            text_idx = [p["index"] for n, p in events if n == "content_block_start" and p["content_block"]["type"] == "text"]
+            self.assertEqual(thinking_idx, [0])
+            self.assertEqual(text_idx, [1])
+            thinking_txt = "".join(
+                p["delta"]["thinking"] for n, p in events
+                if n == "content_block_delta" and p["delta"]["type"] == "thinking_delta"
+            )
+            text_txt = "".join(
+                p["delta"]["text"] for n, p in events
+                if n == "content_block_delta" and p["delta"]["type"] == "text_delta"
+            )
+            self.assertEqual(thinking_txt, "pondering the mesh")
+            self.assertEqual(text_txt, "HI!")
+            self.assertEqual([p["index"] for n, p in events if n == "content_block_stop"], [0, 1])
+            deltas = [p for n, p in events if n == "message_delta"]
+            self.assertEqual(len(deltas), 1)
+            self.assertEqual(deltas[0]["delta"]["stop_reason"], "max_tokens")
+            self.assertEqual(deltas[0]["usage"], {"input_tokens": 21, "output_tokens": 64})
+            conn.close()
+
+    def test_chat_completions_preserves_reasoning_content_and_finish_reason(self) -> None:
+        up = self._start_upstream()
+        srv = self._start_router()
+        node = _reasoning_serving_node(up.server_port)
+        topo = {"nodes": [node], "counts": {}, "tailscale": {"available": False}}
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+        with mock.patch.object(srv, "get_topology", return_value=topo):
+            body = json.dumps({"model": "cascade-3-30b-a3b", "stream": False, "max_tokens": 64,
+                               "messages": [{"role": "user", "content": "Say HI"}]})
+            conn.request("POST", "/v1/chat/completions", body=body,
+                         headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            payload = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            choice = payload["choices"][0]
+            # A reasoning model that spent all tokens reasoning must surface both
+            # the upstream reasoning text and the truthful "length" truncation.
+            self.assertEqual(choice["finish_reason"], "length")
+            self.assertEqual(choice["message"]["content"], "HI!")
+            self.assertEqual(choice["message"]["reasoning_content"], "pondering the mesh")
+            self.assertEqual(choice["message"]["role"], "assistant")
+            self.assertEqual(payload["usage"]["completion_tokens"], 64)
+            conn.close()
+
+    def test_transient_probe_flap_retries_then_serves_last_known_good(self) -> None:
+        up = self._start_upstream()
+        srv = self._start_router()
+        node = _reasoning_serving_node(up.server_port)
+        healthy = {"nodes": [node], "counts": {}, "tailscale": {"available": False}}
+        empty = {"nodes": [], "counts": {}, "tailscale": {"available": False}}
+        phase = {"calls": 0}
+
+        def _flappy_discovery() -> dict:
+            phase["calls"] += 1
+            return dict(healthy) if phase["calls"] == 1 else dict(empty)
+
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+        body = json.dumps({"model": "cascade-3-30b-a3b", "stream": False, "max_tokens": 64,
+                           "messages": [{"role": "user", "content": "Say HI"}]})
+        with mock.patch.object(mesh_router.mesh, "discover_mesh_topology", side_effect=_flappy_discovery):
+            # Turn one: healthy discovery seeds the last-known-good snapshot.
+            conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            payload = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(payload["choices"][0]["message"]["content"], "HI!")
+            self.assertEqual(phase["calls"], 1)
+
+            # The 5s topology cache expires and discovery flaps empty (a live
+            # tailnet peer missed by the 0.8s probe window): the router must
+            # retry discovery once, then serve the last-known-good snapshot
+            # instead of answering a spurious 503.
+            srv._topology_cache_at = 0.0
+            conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            payload = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(payload["choices"][0]["message"]["content"], "HI!")
+            self.assertEqual(phase["calls"], 3)
+
+            # Once the last-known-good snapshot expires the honest empty
+            # topology returns and inference fails closed again.
+            srv._topology_cache_at = 0.0
+            srv._topology_last_good_at = time.monotonic() - (mesh_router.LAST_GOOD_TOPO_TTL_S + 1.0)
+            conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            payload = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 503)
+            self.assertIn("no healthy serving mesh nodes", payload.get("error", ""))
+            self.assertEqual(phase["calls"], 4)  # expired fallback: no retry round
+
+        # Control-plane invalidation must drop the stale snapshot so drains are
+        # never masked by a last-known-good topology.
+        phase["calls"] = 0
+        with mock.patch.object(mesh_router.mesh, "discover_mesh_topology", return_value=dict(healthy)):
+            srv.get_topology(refresh=True)
+        self.assertIsNotNone(srv._topology_last_good)
+        srv.invalidate_topology()
+        self.assertIsNone(srv._topology_last_good)
+        conn.close()
+
+
 class TestUIServerMeshHardening(unittest.TestCase):
     """PR #164 deferral: UI chat routing gate/pool, loopback-only agent paths, throttles."""
 

@@ -1872,8 +1872,13 @@ bool llama_model_loader::load_all_data(
         alignment = std::max(file->read_alignment(), alignment);
     }
 
-    // Buffer size: balance between memory usage and I/O efficiency
-    const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024;
+    // Buffer size: balance between memory usage and I/O efficiency.
+    // max_read_size is a multiple of the widest read alignment so a per-file
+    // chunk cap stays a multiple of that file's alignment; buffer_size leaves
+    // room for the up-to-(alignment-1) bytes of head padding needed to reach an
+    // aligned pointer inside the buffer (so delta + read_size <= buffer_size).
+    const size_t max_read_size = alignment != 1 ? std::max<size_t>(alignment, (LLAMA_DIRECT_IO_BUFFER_SIZE / alignment) * alignment) : 1 * 1024 * 1024;
+    const size_t buffer_size = alignment != 1 ? max_read_size + alignment : max_read_size;
 
     std::vector<ggml_backend_buffer_t> host_buffers;
     std::vector<ggml_backend_event_t> events;
@@ -1958,6 +1963,38 @@ bool llama_model_loader::load_all_data(
             ggml_backend_dev_name(ggml_backend_get_device(upload_backend)),
             ggml_backend_buft_name(ggml_backend_buffer_get_type(bufs[0])),
             ggml_backend_name(upload_backend));
+    }
+
+    // Some backends (e.g. Vulkan on Linux) back the host buffer with a mapped
+    // device allocation (VMA flags VM_IO | VM_PFNMAP). Linux O_DIRECT read() rejects
+    // such pages with EFAULT, which would permanently disable direct I/O for the
+    // whole model and pollute the page cache. Probe the host buffer once and, when
+    // it cannot take O_DIRECT reads, stage reads through one reusable aligned CPU
+    // bounce buffer instead of giving up on direct I/O.
+    ggml_backend_buffer_ptr dio_bounce_buf;
+    void * dio_bounce_aligned = nullptr;
+    if (upload_backend && alignment > 1 && !host_ptrs.empty()) {
+        const llama_file * probe_file = nullptr;
+        for (const auto & file : files) {
+            if (file->has_direct_io()) {
+                probe_file = file.get();
+                break;
+            }
+        }
+        if (probe_file && !probe_file->supports_direct_io_buffer(host_ptrs[0], buffer_size)) {
+            dio_bounce_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buffer_size));
+            if (dio_bounce_buf) {
+                void * bounce_base = ggml_backend_buffer_get_base(dio_bounce_buf.get());
+                if (probe_file->supports_direct_io_buffer(bounce_base, buffer_size)) {
+                    dio_bounce_aligned = reinterpret_cast<void *>(
+                        (reinterpret_cast<uintptr_t>(bounce_base) + alignment - 1) & ~(static_cast<uintptr_t>(alignment) - 1));
+                    LLAMA_LOG_INFO("%s: Direct I/O using an aligned CPU bounce buffer for non-pinnable backend host memory\n", __func__);
+                } else {
+                    // even the CPU bounce buffer cannot take O_DIRECT reads; keep the old path
+                    dio_bounce_buf.reset();
+                }
+            }
+        }
     }
 
     std::vector<ggml_tensor *> tensors;
@@ -2053,6 +2090,7 @@ bool llama_model_loader::load_all_data(
                 if (upload_backend) {
                     size_t offset = weight->offs;
                     alignment = file->read_alignment();
+                    const size_t file_align = alignment;
                     size_t aligned_offset = offset & ~(alignment - 1);
                     size_t offset_from_alignment = offset - aligned_offset;
                     file->seek(aligned_offset, SEEK_SET);
@@ -2061,20 +2099,37 @@ bool llama_model_loader::load_all_data(
                     size_t read_start = aligned_offset;
                     size_t read_end = (offset + n_size + alignment - 1) & ~(alignment - 1);
 
+                    // Cap each chunk to a multiple of this file's alignment, so
+                    // read_size % file_align == 0 and, with the up-to-(alignment-1)
+                    // head padding into the buffer, delta + read_size <= buffer_size.
+                    const size_t chunk_cap = file_align != 1
+                        ? std::max<size_t>(file_align, (max_read_size / file_align) * file_align)
+                        : max_read_size;
+
                     size_t bytes_read = 0;
                     size_t data_read = 0;  // Actual tensor data copied (excluding padding)
 
                     while (bytes_read < read_end - read_start) {
-                        size_t read_size = std::min<size_t>(buffer_size, read_end - read_start - bytes_read);
+                        size_t read_size = std::min<size_t>(chunk_cap, read_end - read_start - bytes_read);
 
                         // Align the destination pointer within the pinned buffer
                         uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[buffer_idx]) + alignment - 1) & ~(alignment - 1);
 
-                        // Wait for previous upload to complete before reusing buffer
-                        ggml_backend_event_synchronize(events[buffer_idx]);
+                        if (dio_bounce_aligned != nullptr) {
+                            // Read the aligned chunk into the reusable bounce buffer first so the
+                            // NVMe I/O overlaps the previous slot's asynchronous GPU upload.
+                            ptr_dest_aligned = reinterpret_cast<uintptr_t>(dio_bounce_aligned);
+                            file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
 
-                        // Read aligned chunk from file
-                        file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
+                            // Wait for previous upload to complete before reusing the pinned buffer
+                            ggml_backend_event_synchronize(events[buffer_idx]);
+                        } else {
+                            // Wait for previous upload to complete before reusing buffer
+                            ggml_backend_event_synchronize(events[buffer_idx]);
+
+                            // Read aligned chunk from file
+                            file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
+                        }
 
                         // Calculate actual data portion (excluding alignment padding)
                         uintptr_t ptr_data = ptr_dest_aligned;
@@ -2092,8 +2147,14 @@ bool llama_model_loader::load_all_data(
                         }
 
                         // Async upload actual data to GPU
-                        ggml_backend_tensor_set_async(upload_backend, cur,
-                                                      reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
+                        void * upload_src = reinterpret_cast<void *>(ptr_data);
+                        if (dio_bounce_aligned != nullptr) {
+                            // Copy only the tensor data out of the aligned bounce buffer into the
+                            // pinned slot, which stays valid until the slot is synchronised again.
+                            std::memcpy(host_ptrs[buffer_idx], reinterpret_cast<const void *>(ptr_data), data_to_copy);
+                            upload_src = host_ptrs[buffer_idx];
+                        }
+                        ggml_backend_tensor_set_async(upload_backend, cur, upload_src, data_read, data_to_copy);
                         ggml_backend_event_record(events[buffer_idx], upload_backend);
 
                         data_read += data_to_copy;
