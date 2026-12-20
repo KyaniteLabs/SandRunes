@@ -265,6 +265,25 @@ Example Video:
 - ngram-map-k looks for a previous matching n-gram and inserts the following m-gram but uses an internal hash-map of n-grams in the current context window.
 - ngram-mod uses a hash pool which is shared across all server slots. The hash pool is a map from n-gram hash to the next token (not the next m-gram as in ngram-map).
 
+### Adaptive Draft Length (`--spec-draft-adapt`)
+
+Opt-in (SP-01). A per-request rolling acceptance controller replaces the static
+`n_max` as the per-round draft cap for `draft-simple` and the `ngram-*` drafters.
+After every verified round it records `(accepted, drafted)` over the last
+`--spec-draft-adapt-window` rounds and sets the next cap to
+`clamp(n_min + ceil(accepted / drafted * (n_max - n_min)), n_min, n_max)` (the
+floor is `max(1, n_min)`). An empty window drafts at the configured `n_max`, an
+all-rejected window collapses to the floor and an all-accepted one stays at the
+cap, so a poor stretch shortens the drafts (fewer wasted verify rows) and
+recovers as acceptance returns. The state resets at the beginning of each
+generation.
+
+The within-round early abort is unchanged: it is the `--spec-draft-p-min` /
+p-cum tracker of the draft model, which stops the round at the first
+low-confidence token. The `ngram-*` drafters carry no per-token probability, so
+for them only the rolling cap applies. With the flag off the code path is the
+legacy static `n_max` for every drafter.
+
 ## Command-Line Options
 
 If a draft model is combined with a draftless decoding the draftless decoding has higher precedence.
@@ -319,6 +338,14 @@ Use exactly one of these options:
 --spec-draft-p-min, --draft-p-min       P
                                         minimum speculative decoding probability (greedy) (default: 0.00)
                                         (env: LLAMA_ARG_SPEC_DRAFT_P_MIN)
+--spec-draft-adapt, --no-spec-draft-adapt
+                                        adaptive confidence-gated draft length (SP-01): a per-request rolling
+                                        acceptance controller sets the per-round draft cap between n_min and n_max
+                                        for draft-simple and ngram-* (default: disabled)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_ADAPT)
+--spec-draft-adapt-window               N
+                                        rolling window of draft rounds used by --spec-draft-adapt, 1..256 (default: 16)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_ADAPT_WINDOW)
 --spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft  N
                                         max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)
                                         (env: LLAMA_ARG_N_GPU_LAYERS_DRAFT)

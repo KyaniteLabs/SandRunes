@@ -355,6 +355,10 @@ void main() {
     }
 
     [[unroll]] for (uint t = 0; t < D / KT; ++t) {
+#ifdef GDN_REPLAY
         coopMatStore(state[t], data_dst, p.s_off + state_base + t * KT, D, ROW);
+#else
+        coopMatStore(state[t], data_state_out, state_base + t * KT, D, ROW);
+#endif
     }
 }
