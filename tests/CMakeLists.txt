@@ -381,6 +381,8 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 if (GGML_VULKAN)
     llama_build_and_test(test-vk-soa-integrity.cpp LABEL "behavior backend" LINK ggml)
     llama_build_and_test(test-vk-fusion.cpp        LABEL "behavior backend" LINK ggml)
+    llama_build_and_test(test-vk-prefill-fusion.cpp LABEL "behavior backend" LINK ggml)
+    target_include_directories(test-vk-prefill-fusion PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-vulkan)
 endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
