@@ -653,9 +653,20 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
     if (body.contains("thinking")) {
         json thinking = json_value(body, "thinking", json::object());
         std::string thinking_type = json_value(thinking, "type", std::string());
-        if (thinking_type == "enabled") {
-            int budget_tokens = json_value(thinking, "budget_tokens", 10000);
-            oai_body["thinking_budget_tokens"] = budget_tokens;
+        if (thinking_type == "enabled" || thinking_type == "disabled") {
+            bool enable_thinking = thinking_type == "enabled";
+            if (enable_thinking) {
+                int budget_tokens = json_value(thinking, "budget_tokens", 10000);
+                oai_body["thinking_budget_tokens"] = budget_tokens;
+            } else {
+                oai_body["thinking_budget_tokens"] = 0;
+            }
+            if (!oai_body.contains("chat_template_kwargs") || !oai_body["chat_template_kwargs"].is_object()) {
+                oai_body["chat_template_kwargs"] = json::object();
+            }
+            if (!oai_body["chat_template_kwargs"].contains("enable_thinking")) {
+                oai_body["chat_template_kwargs"]["enable_thinking"] = enable_thinking;
+            }
         }
     }
 
