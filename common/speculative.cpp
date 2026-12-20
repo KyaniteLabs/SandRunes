@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "speculative-policy.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -357,6 +358,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        std::vector<common_speculative_confidence_tracker> conf(
+                n_seq, common_speculative_confidence_tracker(params.p_min, params.p_cum_min));
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -419,8 +422,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                // only collect high-confidence draft tokens (per-token p_min and optional cumulative p_cum_min)
+                if (!conf[seq_id].step(cur_p->data[0].p)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -804,6 +807,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        std::vector<common_speculative_confidence_tracker> conf(
+                n_seq, common_speculative_confidence_tracker(params.p_min, params.p_cum_min));
 
         // Complete the deferred boundary pair (dp.id_last, pending_g_last) at memory
         // pos pending_pos_last. dp.id_last is target's freshest sample (= corrected
@@ -868,9 +873,9 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 const llama_token id = cur_p->data[0].id;
 
-                // only collect very high-confidence draft tokens
+                // only collect high-confidence draft tokens (per-token p_min and optional cumulative p_cum_min)
                 // (configurable via --spec-draft-p-min, set to 0.0 to disable early-stop)
-                if (cur_p->data[0].p < params.p_min) {
+                if (!conf[seq_id].step(cur_p->data[0].p)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -884,7 +889,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 result.push_back(id);
 
-                if (params.n_max <= (int) result.size()) {
+                if ((params.n_max <= (int) result.size()) ||
+                    (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -1335,6 +1341,7 @@ public:
             auto * smpl = smpls[seq_id].get();
 
             auto & result = *dp.result;
+            common_speculative_confidence_tracker conf(params.p_min, params.p_cum_min);
 
             // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
             for (int32_t i = 1; i < n_block_tokens; ++i) {
@@ -1350,7 +1357,7 @@ public:
 
                 const llama_token id = cur_p->data[0].id;
 
-                if (cur_p->data[0].p < params.p_min) {
+                if (!conf.step(cur_p->data[0].p)) {
                     break;
                 }
 
@@ -1729,6 +1736,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
+            common_speculative_confidence_tracker conf(params.p_min, params.p_cum_min);
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
@@ -1738,7 +1746,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                if (conf.enabled() || sample) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1746,7 +1754,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
+                    if (!conf.step(1.0f / sum)) {
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
@@ -1895,6 +1903,8 @@ public:
 
             auto & result = *dp.result;
 
+            common_speculative_confidence_tracker conf(params.p_min, params.p_cum_min);
+
             int32_t predecessor = 0;
             for (int32_t i = 1; i < params.n_max + 1; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -1903,13 +1913,13 @@ public:
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f) {
+                if (conf.enabled()) {
                     // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
                     float sum = 0.0f;
                     for (int32_t k = 0; k < top_k; ++k) {
                         sum += std::exp(scores[k] - scores[predecessor]);
                     }
-                    if (1.0f / sum < params.p_min) {
+                    if (!conf.step(1.0f / sum)) {
                         break;
                     }
                 }
@@ -2322,6 +2332,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        std::vector<common_speculative_confidence_tracker> conf(
+                n_seq, common_speculative_confidence_tracker(params.p_min, params.p_cum_min));
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2408,8 +2420,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                // only collect high-confidence draft tokens (per-token p_min and optional cumulative p_cum_min)
+                if (!conf[seq_id].step(cur_p->data[0].p)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2427,7 +2439,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                if ((params.n_max <= (int) result.size()) ||
+                    (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -3230,6 +3243,36 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+static bool common_speculative_type_is_lookup(common_speculative_type type) {
+    static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+    switch (type) {
+        case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+        case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool common_speculative_type_is_model(common_speculative_type type) {
+    static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+    switch (type) {
+        case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            return true;
+        default:
+            return false;
+    }
+}
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -3240,6 +3283,10 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    // opt-in speculative policy (safe defaults preserve 100% legacy behavior)
+    common_speculative_policy_config policy;
+    bool has_hybrid_pair = false;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -3699,10 +3746,26 @@ common_speculative_output_limits common_speculative_get_output_limits(
 // initialization of the speculative decoding system
 //
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq) {
+    common_speculative_policy_config policy_base;
+    policy_base.p_cum_min           = params.draft.p_cum_min;
+    policy_base.hybrid_arbitration  = params.hybrid_arbitration;
+    policy_base.hybrid_min_copy_len = params.hybrid_min_copy_len;
+    policy_base.hybrid_copy_max_len = params.hybrid_copy_max_len;
+    policy_base.max_verify_rows     = params.max_verify_rows;
+
+    const common_speculative_policy_config policy = common_speculative_policy_resolve_env(policy_base);
+
+    common_params_speculative params_eff = params;
+    params_eff.draft.p_cum_min           = policy.p_cum_min;
+    params_eff.hybrid_arbitration        = policy.hybrid_arbitration;
+    params_eff.hybrid_min_copy_len       = policy.hybrid_min_copy_len;
+    params_eff.hybrid_copy_max_len       = policy.hybrid_copy_max_len;
+    params_eff.max_verify_rows           = policy.max_verify_rows;
+
     // Compute the implementations to use based on the config and their order of preference
     std::vector<common_speculative_config> configs = {}; // list of speculative configs to try
     {
-        uint32_t enabled_configs = common_get_enabled_speculative_configs(params.types);
+        uint32_t enabled_configs = common_get_enabled_speculative_configs(params_eff.types);
 
         // the DFlash family types share the draft context, so one run uses at most one of them
         const uint32_t dflash_configs = enabled_configs & (
@@ -3714,7 +3777,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
         auto add_config_if_enabled = [&](common_speculative_type type, bool available = true) {
             if (available && (enabled_configs & (1u << type))) {
-                configs.emplace_back(type, params);
+                configs.emplace_back(type, params_eff);
             }
         };
 
@@ -3864,16 +3927,36 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
     });
 
-    if (params.draft.probabilistic && params.draft.p_min > 0.0f && uses_p_min) {
-        LOG_WRN("%s: --spec-draft-p-min %.2f stops sampled drafts early, consider setting it to 0 with --spec-draft-sampling probabilistic\n",
-                __func__, (double) params.draft.p_min);
+    if (params_eff.draft.probabilistic && (params_eff.draft.p_min > 0.0f || params_eff.draft.p_cum_min > 0.0f) && uses_p_min) {
+        LOG_WRN("%s: --spec-draft-p-min %.2f / p_cum_min %.2f stops sampled drafts early, consider setting them to 0 with --spec-draft-sampling probabilistic\n",
+                __func__, (double) params_eff.draft.p_min, (double) params_eff.draft.p_cum_min);
+    }
+
+    const bool has_lookup_impl = std::any_of(impls.begin(), impls.end(), [](const auto & impl) {
+        return common_speculative_type_is_lookup(impl->type);
+    });
+    const bool has_model_impl = std::any_of(impls.begin(), impls.end(), [](const auto & impl) {
+        return common_speculative_type_is_model(impl->type);
+    });
+    const bool has_hybrid_pair = has_lookup_impl && has_model_impl;
+
+    if (!policy.is_default()) {
+        SPC_INF("speculative policy: p_cum_min=%.3f, hybrid=%s (pair=%s, min_copy=%d, copy_max=%d), max_verify_rows=%d\n",
+                (double) policy.p_cum_min,
+                policy.hybrid_arbitration ? "on" : "off",
+                has_hybrid_pair ? "yes" : "no",
+                policy.hybrid_min_copy_len,
+                policy.hybrid_copy_max_len,
+                policy.max_verify_rows);
     }
 
     common_speculative_ptr result(new common_speculative {
-        /* .dparams     = */ common_speculative_draft_params_vec(n_seq),
-        /* .impls       = */ std::move(impls),
-        /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
-        /* .synth_probs = */ {},
+        /* .dparams         = */ common_speculative_draft_params_vec(n_seq),
+        /* .impls           = */ std::move(impls),
+        /* .impl_last       = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
+        /* .synth_probs     = */ {},
+        /* .policy          = */ policy,
+        /* .has_hybrid_pair = */ has_hybrid_pair,
     });
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
@@ -3954,21 +4037,98 @@ void common_speculative_draft(common_speculative * spec) {
 
     auto & dparams = spec->dparams;
 
-    {
-        int n_drafting = 0;
+    int n_drafting_initial = 0;
 
+    for (auto & dp : dparams) {
+        GGML_ASSERT(!dp.drafting || dp.result->empty());
+
+        if (dp.drafting) {
+            n_drafting_initial++;
+        }
+    }
+
+    if (n_drafting_initial == 0) {
+        return;
+    }
+
+    // Mechanism 3: weight-bound verify-row budget allocator (0 = uncapped default)
+    const int32_t verify_cap = common_speculative_verify_row_draft_cap(
+            spec->policy.max_verify_rows, n_drafting_initial);
+
+    if (verify_cap == 0) {
+        SPC_DBG("verify-row budget saturated (max_verify_rows=%d, n_active_seqs=%d), skipping draft\n",
+                spec->policy.max_verify_rows, n_drafting_initial);
         for (auto & dp : dparams) {
-            GGML_ASSERT(!dp.drafting || dp.result->empty());
+            dp.drafting = false;
+        }
+        return;
+    }
 
-            if (dp.drafting) {
-                n_drafting++;
+    std::vector<int32_t> saved_n_max;
+    if (verify_cap > 0) {
+        saved_n_max.resize(dparams.size());
+        int n_remaining = 0;
+        for (size_t seq_id = 0; seq_id < dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
+            saved_n_max[seq_id] = dp.n_max;
+            if (!dp.drafting) {
+                continue;
+            }
+            dp.n_max = common_speculative_apply_verify_budget(dp.n_max, verify_cap);
+            if (dp.n_max == 0) {
+                dp.drafting = false;
+            } else {
+                n_remaining++;
             }
         }
-
-        if (n_drafting == 0) {
+        if (n_remaining == 0) {
+            for (size_t seq_id = 0; seq_id < dparams.size(); ++seq_id) {
+                dparams[seq_id].n_max = saved_n_max[seq_id];
+            }
             return;
         }
     }
+
+    // Mechanism 2: hybrid lookup + model-drafter arbitration (opt-in, active only when both exist)
+    const bool use_hybrid = spec->policy.hybrid_arbitration && spec->has_hybrid_pair;
+
+    std::vector<llama_tokens>              stashed_lookup;
+    std::vector<common_speculative_impl *> stashed_lookup_impl;
+    const llama_tokens                     empty_tokens;
+    if (use_hybrid) {
+        stashed_lookup.resize(dparams.size());
+        stashed_lookup_impl.assign(dparams.size(), nullptr);
+    }
+
+    auto commit_draft = [&](llama_seq_id seq_id, common_speculative_impl * winner, int32_t max_len) {
+        auto & dp     = dparams[seq_id];
+        auto & result = *dp.result;
+
+        dp.drafting = false;
+
+        if (max_len > 0 && (int32_t) result.size() > max_len) {
+            SPC_DBG("truncating draft to %d tokens\n", max_len);
+            result.resize(max_len);
+
+            // trim the candidates only if the drafter produced them (n-gram drafters do not)
+            if (dp.result_q && !dp.result_q->empty()) {
+                dp.result_q->resize(max_len);
+            }
+        }
+
+        if (!result.empty()) {
+            SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
+                    common_speculative_type_to_str(winner->type).c_str(),
+                    dp.prompt ? dp.prompt->size() : (size_t) 0,
+                    winner->n_call_draft, result.size());
+
+            // remember which implementation was used
+            spec->impl_last[seq_id] = winner;
+
+            winner->n_gen_drafts++;
+            winner->n_gen_tokens += result.size();
+        }
+    };
 
     for (auto & impl : spec->impls) {
         {
@@ -3976,6 +4136,9 @@ void common_speculative_draft(common_speculative * spec) {
             impl->draft(dparams);
             impl->n_call_draft++;
         }
+
+        const bool is_lookup = common_speculative_type_is_lookup(impl->type);
+        const bool is_model  = common_speculative_type_is_model(impl->type);
 
         int n_drafting = 0;
 
@@ -3988,33 +4151,52 @@ void common_speculative_draft(common_speculative * spec) {
 
             auto & result = *dp.result;
 
-            // a new draft has been sampled
-            if (dp.drafting && !result.empty()) {
-                dp.drafting = false;
-
-                if (dp.n_max > 0) {
-                    if (!result.empty() && (int) result.size() > dp.n_max) {
-                        SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
-                        result.resize(dp.n_max);
-
-                        // trim the candidates only if the drafter produced them (n-gram drafters do not)
-                        if (dp.result_q && !dp.result_q->empty()) {
-                            dp.result_q->resize(dp.n_max);
+            if (use_hybrid && is_lookup) {
+                if (!result.empty()) {
+                    if (common_speculative_lookup_preempts_model(result.size(), spec->policy.hybrid_min_copy_len)) {
+                        const auto decision = common_speculative_arbitrate_hybrid(
+                                result,
+                                empty_tokens,
+                                spec->policy.hybrid_min_copy_len,
+                                spec->policy.hybrid_copy_max_len,
+                                dp.n_max);
+                        stashed_lookup[seq_id].clear();
+                        stashed_lookup_impl[seq_id] = nullptr;
+                        commit_draft(seq_id, impl.get(), decision.max_len);
+                    } else {
+                        // short chance n-gram hit: stash and let model drafter run to arbitrate
+                        if (result.size() > stashed_lookup[seq_id].size()) {
+                            stashed_lookup[seq_id] = std::move(result);
+                            stashed_lookup_impl[seq_id] = impl.get();
                         }
+                        result.clear();
                     }
                 }
-
+            } else if (use_hybrid && is_model && !stashed_lookup[seq_id].empty()) {
                 if (!result.empty()) {
-                    SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
-                            common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
-                            impl.get()->n_call_draft, result.size());
-
-                    // remember which implementation was used
-                    spec->impl_last[seq_id] = impl.get();
-
-                    impl->n_gen_drafts++;
-                    impl->n_gen_tokens += result.size();
+                    const auto decision = common_speculative_arbitrate_hybrid(
+                            stashed_lookup[seq_id],
+                            result,
+                            spec->policy.hybrid_min_copy_len,
+                            spec->policy.hybrid_copy_max_len,
+                            dp.n_max);
+                    if (decision.use_lookup()) {
+                        result = std::move(stashed_lookup[seq_id]);
+                        if (dp.result_q) {
+                            dp.result_q->clear();
+                        }
+                        common_speculative_impl * lookup_winner = stashed_lookup_impl[seq_id];
+                        stashed_lookup[seq_id].clear();
+                        stashed_lookup_impl[seq_id] = nullptr;
+                        commit_draft(seq_id, lookup_winner, decision.max_len);
+                    } else {
+                        stashed_lookup[seq_id].clear();
+                        stashed_lookup_impl[seq_id] = nullptr;
+                        commit_draft(seq_id, impl.get(), decision.max_len);
+                    }
                 }
+            } else if (!result.empty()) {
+                commit_draft(seq_id, impl.get(), dp.n_max);
             }
 
             if (dp.drafting) {
@@ -4027,12 +4209,41 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    // if hybrid arbitration stashed a short lookup and no model draft succeeded, fall back to lookup
+    if (use_hybrid) {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting || stashed_lookup[seq_id].empty() || stashed_lookup_impl[seq_id] == nullptr) {
+                continue;
+            }
+            const auto decision = common_speculative_arbitrate_hybrid(
+                    stashed_lookup[seq_id],
+                    empty_tokens,
+                    spec->policy.hybrid_min_copy_len,
+                    spec->policy.hybrid_copy_max_len,
+                    dp.n_max);
+            if (decision.use_lookup() && decision.max_len > 0) {
+                *dp.result = std::move(stashed_lookup[seq_id]);
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
+                commit_draft(seq_id, stashed_lookup_impl[seq_id], decision.max_len);
+            }
+        }
+    }
+
     // these sequences failed to generate a draft
     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
         auto & dp = dparams[seq_id];
 
         if (dp.drafting) {
             dp.drafting = false;
+        }
+    }
+
+    if (!saved_n_max.empty()) {
+        for (size_t seq_id = 0; seq_id < dparams.size(); ++seq_id) {
+            dparams[seq_id].n_max = saved_n_max[seq_id];
         }
     }
 }

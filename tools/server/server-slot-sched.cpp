@@ -129,11 +129,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
+        // protected-LRU-prefix-cache-segment: evict oldest probationary entries first,
+        // keep the protected segment (shared/hot prefixes) within 50% of the byte budget
         while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
-
-            states.pop_front();
+            evict_one(/* by_tokens = */ false, limit_size / 2);
         }
     }
 
@@ -237,7 +236,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
 
-    // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
+    // an empty erase gives a mutable iterator to the same entry, its prompt is copied out below
     const auto it_best = states.erase(it_found, it_found);
 
     if (it_best != states.end()) {
@@ -282,9 +281,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
         }
 
-        prompt = std::move(it_best->prompt);
+        // give the slot its own copy of the cached prompt and keep the entry in the cache:
+        // protected-LRU-prefix-cache-segment keeps shared/hot prefixes available for the
+        // next request instead of dropping them on the first reuse
+        prompt = it_best->prompt.clone();
 
-        states.erase(it_best);
+        note_hit(it_best);
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
     }
@@ -292,12 +294,89 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     return true;
 }
 
+void server_prompt_cache::enforce_protected_cap(bool by_tokens, size_t protected_cap) {
+    const auto cost = [by_tokens](const server_prompt_cache_state & state) -> size_t {
+        return by_tokens ? (size_t) state.prompt.n_tokens() : state.size();
+    };
+
+    size_t protected_cost = 0;
+    for (const auto & state : states) {
+        if (state.is_protected) {
+            protected_cost += cost(state);
+        }
+    }
+
+    if (protected_cost > protected_cap) {
+        for (auto it = states.begin(); it != states.end() && protected_cost > protected_cap; ++it) {
+            if (it->is_protected) {
+                it->is_protected = false;
+                protected_cost -= cost(*it);
+            }
+        }
+    }
+}
+
+// protected-LRU-prefix-cache-segment: hit accounting and promotion to the protected segment
+void server_prompt_cache::note_hit(std::list<server_prompt_cache_state>::iterator it) {
+    it->hit_count++;
+
+    // a prefix that served at least two requests is worth protecting from one-off noise
+    if (!it->is_protected && it->hit_count >= 2) {
+        it->is_protected = true;
+    }
+
+    // refresh recency: the reused entry becomes the MRU back of the list
+    states.splice(states.end(), states, it);
+
+    // promotions must respect the same protected cap as eviction; otherwise a burst of
+    // shared prefixes could leave no protected memory for live probationary entries
+    if (limit_size > 0) {
+        enforce_protected_cap(/* by_tokens = */ false, limit_size / 2);
+    }
+    if (limit_tokens > 0) {
+        const size_t n_tok        = n_tokens();
+        const size_t size_bytes   = size();
+        const float  size_per_tok = std::max<float>(1.0f, float(size_bytes) / (std::max<size_t>(1, n_tok)));
+        const size_t limit_tokens_cur = limit_size > 0 ? std::max<size_t>(limit_tokens, limit_size / size_per_tok) : limit_tokens;
+        enforce_protected_cap(/* by_tokens = */ true, limit_tokens_cur / 2);
+    }
+}
+
+// protected-LRU-prefix-cache-segment: erase one entry under the SLRU policy
+bool server_prompt_cache::evict_one(bool by_tokens, size_t protected_cap) {
+    if (states.empty()) {
+        return false;
+    }
+
+    // the protected segment may not exceed its cap: demote the oldest protected entries first
+    enforce_protected_cap(by_tokens, protected_cap);
+
+    // evict the oldest probationary entry; fall back to the oldest protected entry
+    auto victim = states.end();
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (!it->is_protected) {
+            victim = it;
+            break;
+        }
+    }
+    if (victim == states.end()) {
+        victim = states.begin();
+    }
+
+    SRV_WRN(" - cache limit reached, removing %s entry (size = %.3f MiB)\n",
+            victim->is_protected ? "protected" : "probationary",
+            victim->size() / (1024.0 * 1024.0));
+
+    states.erase(victim);
+
+    return true;
+}
+
 void server_prompt_cache::update() {
     if (limit_size > 0) {
+        // protected-LRU-prefix-cache-segment: SLRU eviction, protected segment capped at 50%
         while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
-
-            states.pop_front();
+            evict_one(/* by_tokens = */ false, limit_size / 2);
         }
     }
 
@@ -308,11 +387,9 @@ void server_prompt_cache::update() {
     const size_t limit_tokens_cur = limit_size > 0 ? std::max<size_t>(limit_tokens, limit_size/size_per_token) : limit_tokens;
 
     if (limit_tokens > 0) {
+        // protected-LRU-prefix-cache-segment: SLRU eviction on the token budget as well
         while (!states.empty() && n_tokens() > limit_tokens_cur) {
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
-
-            states.pop_front();
+            evict_one(/* by_tokens = */ true, limit_tokens_cur / 2);
         }
     }
 

@@ -7,6 +7,7 @@ set(TARGET server-context)
 add_library(${TARGET} STATIC
     server-chat.cpp
     server-chat.h
+    server-checkpoint-policy.h
     server-task.cpp
     server-task.h
     server-queue.cpp

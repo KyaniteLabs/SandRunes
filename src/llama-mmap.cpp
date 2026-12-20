@@ -802,6 +802,45 @@ struct llama_mmap::impl {
         mapped_fragments = std::move(new_mapped_fragments);
     }
 
+    // Sandrune Zero-Bounce UMA: align [offset, offset + size) to interior pages via
+    // align_range(), clamp it to the mapping overflow-safely, intersect it with the
+    // fragments this object still has mapped, and madvise(MADV_DONTNEED) each resulting
+    // run so the kernel can release its clean page-cache copy once
+    // posix_fadvise(POSIX_FADV_DONTNEED) is called on the file.
+    // Only read-only file-backed mappings reach here (llama_mmap maps PROT_READ).
+    void evict_range(size_t offset, size_t size) {
+#if defined(MADV_DONTNEED)
+        if (size == 0 || addr == nullptr || offset >= this->size) {
+            return;
+        }
+        const long ps = sysconf(_SC_PAGESIZE);
+        if (ps <= 0) {
+            return;
+        }
+        const size_t page_size = (size_t) ps;
+        const size_t end = offset + std::min(size, this->size - offset);
+        for (const auto & frag : mapped_fragments) {
+            size_t beg  = std::max(offset, frag.first);
+            size_t last = std::min(end, frag.second);
+            if (beg >= last) {
+                continue;
+            }
+            align_range(&beg, &last, page_size);
+            if (beg >= last) {
+                continue;
+            }
+            // madvise failure is advisory and must never fail a load: log and continue.
+            if (madvise((uint8_t *) addr + beg, last - beg, MADV_DONTNEED)) {
+                LLAMA_LOG_DEBUG("%s: madvise(MADV_DONTNEED) failed on addr=%p len=%zu: %s\n",
+                        __func__, (uint8_t *) addr + beg, last - beg, strerror(errno));
+            }
+        }
+#else
+        GGML_UNUSED(offset);
+        GGML_UNUSED(size);
+#endif
+    }
+
     ~impl() {
         for (const auto & frag : mapped_fragments) {
             if (munmap((char *) addr + frag.first, frag.second - frag.first)) {
@@ -866,6 +905,11 @@ struct llama_mmap::impl {
         GGML_UNUSED(last);
     }
 
+    void evict_range(size_t offset, size_t size) {
+        GGML_UNUSED(offset);
+        GGML_UNUSED(size);
+    }
+
     ~impl() {
         if (hMapping) {
             if (addr) {
@@ -896,6 +940,11 @@ struct llama_mmap::impl {
 
         throw std::runtime_error("mmap not supported");
     }
+
+    void evict_range(size_t offset, size_t size) {
+        GGML_UNUSED(offset);
+        GGML_UNUSED(size);
+    }
 #endif
 
     void * addr;
@@ -910,6 +959,7 @@ size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+void llama_mmap::evict_range(size_t offset, size_t size) { pimpl->evict_range(offset, size); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
