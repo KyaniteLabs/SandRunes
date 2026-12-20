@@ -254,7 +254,7 @@ struct ggml_custom_op_params {
 
 // the id of an internal op (see ggml_custom_4d), NULL for any other node
 static inline const char * ggml_internal_op_id(const struct ggml_tensor * tensor) {
-    if (tensor->op != GGML_OP_CUSTOM) {
+    if (tensor == NULL || tensor->op != GGML_OP_CUSTOM) {
         return NULL;
     }
     struct ggml_custom_op_params p;

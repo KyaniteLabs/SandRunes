@@ -374,6 +374,126 @@ static uint64_t fnv_hash(const uint8_t * data, size_t len, uint64_t hash = 0xcbf
     return hash;
 }
 
+// Stable wire encoding for internal GGML_OP_CUSTOM nodes.
+// Process-local function and userdata pointers must never cross the RPC boundary.
+// Wire layout inside op_params[0..GGML_INTERNAL_OP_PARAMS - 1] (32 bytes):
+//   [0..1] uint64_t magic (RPC_CUSTOM_OP_MAGIC, non-zero so legacy Vulkan/CUDA fail closed)
+//   [2]    int32_t  n_tasks
+//   [3]    uint32_t tag (1..N, zero is invalid)
+//   [4..5] uint64_t userdata_zero (always 0 on wire)
+//   [6..7] uint32_t reserved (always 0 on wire)
+// Trailing words op_params[GGML_INTERNAL_OP_PARAMS..] carry op-specific scalars verbatim.
+static constexpr uint64_t RPC_CUSTOM_OP_MAGIC = 0x5250435F494F5031ULL;
+
+static_assert(GGML_INTERNAL_OP_PARAMS == 8, "RPC custom op wire format requires GGML_INTERNAL_OP_PARAMS == 8");
+static_assert(GGML_MAX_OP_PARAMS / sizeof(int32_t) >= 16, "RPC custom op wire format requires >= 16 op_params words");
+static_assert(sizeof(ggml_custom_op_params) <= GGML_INTERNAL_OP_PARAMS * sizeof(int32_t),
+              "ggml_custom_op_params exceeds GGML_INTERNAL_OP_PARAMS");
+
+struct rpc_internal_op_entry {
+    uint32_t     tag;
+    const char * id;
+};
+
+static constexpr rpc_internal_op_entry rpc_internal_ops[] = {
+    { 1u, "ggml_internal_saxpy"              },
+    { 2u, "ggml_internal_top_k_rows"         },
+    { 3u, "qwen4op_qsa_compact_indices_v1"   },
+    { 4u, "qwen4op_qsa_compact_mask_v1"      },
+    { 5u, "qwen4op_qsa_pool_mean_v1"         },
+    { 6u, "qwen4op_qsa_decode_scan_v1"       },
+    { 7u, "qwen4op_qsa_decode_scan_shape_v1" },
+};
+
+static uint32_t rpc_internal_op_tag_from_id(const char * id) {
+    if (id == nullptr) {
+        return 0u;
+    }
+    for (const auto & entry : rpc_internal_ops) {
+        if (strcmp(entry.id, id) == 0) {
+            return entry.tag;
+        }
+    }
+    return 0u;
+}
+
+static const char * rpc_internal_op_id_from_tag(uint32_t tag) {
+    for (const auto & entry : rpc_internal_ops) {
+        if (entry.tag == tag) {
+            return entry.id;
+        }
+    }
+    return nullptr;
+}
+
+static bool rpc_encode_custom_op_params(const int32_t * src, int32_t * dst) {
+    constexpr size_t n_words = GGML_MAX_OP_PARAMS / sizeof(int32_t);
+    int32_t tmp[n_words];
+    memcpy(tmp, src, sizeof(tmp));
+    memset(dst, 0, sizeof(tmp));
+
+    ggml_custom_op_params p;
+    memcpy(&p, tmp, sizeof(p));
+    if (p.fun != NULL || p.userdata == NULL) {
+        return false;
+    }
+    const uint32_t tag = rpc_internal_op_tag_from_id((const char *) p.userdata);
+    if (tag == 0u) {
+        return false;
+    }
+
+    const uint64_t magic = RPC_CUSTOM_OP_MAGIC;
+    const int32_t  n_tasks = p.n_tasks;
+    const uint64_t userdata_zero = 0u;
+    const uint32_t reserved = 0u;
+    memcpy(&dst[0], &magic, sizeof(magic));
+    memcpy(&dst[2], &n_tasks, sizeof(n_tasks));
+    memcpy(&dst[3], &tag, sizeof(tag));
+    memcpy(&dst[4], &userdata_zero, sizeof(userdata_zero));
+    memcpy(&dst[6], &reserved, sizeof(reserved));
+    memcpy(&dst[7], &reserved, sizeof(reserved));
+    memcpy(&dst[GGML_INTERNAL_OP_PARAMS], &tmp[GGML_INTERNAL_OP_PARAMS],
+           (n_words - GGML_INTERNAL_OP_PARAMS) * sizeof(int32_t));
+    return true;
+}
+
+static bool rpc_decode_custom_op_params(const int32_t * src, int32_t * dst) {
+    constexpr size_t n_words = GGML_MAX_OP_PARAMS / sizeof(int32_t);
+    int32_t tmp[n_words];
+    memcpy(tmp, src, sizeof(tmp));
+    memset(dst, 0, sizeof(tmp));
+
+    uint64_t magic = 0u;
+    int32_t  n_tasks = 0;
+    uint32_t tag = 0u;
+    uint64_t userdata_zero = 0u;
+    uint32_t reserved0 = 0u;
+    uint32_t reserved1 = 0u;
+    memcpy(&magic, &tmp[0], sizeof(magic));
+    memcpy(&n_tasks, &tmp[2], sizeof(n_tasks));
+    memcpy(&tag, &tmp[3], sizeof(tag));
+    memcpy(&userdata_zero, &tmp[4], sizeof(userdata_zero));
+    memcpy(&reserved0, &tmp[6], sizeof(reserved0));
+    memcpy(&reserved1, &tmp[7], sizeof(reserved1));
+
+    if (magic != RPC_CUSTOM_OP_MAGIC || userdata_zero != 0u || reserved0 != 0u || reserved1 != 0u) {
+        return false;
+    }
+    const char * canonical_id = rpc_internal_op_id_from_tag(tag);
+    if (canonical_id == nullptr) {
+        return false;
+    }
+
+    ggml_custom_op_params p = {};
+    p.fun = NULL;
+    p.n_tasks = n_tasks;
+    p.userdata = const_cast<char *>(canonical_id);
+    memcpy(dst, &p, sizeof(p));
+    memcpy(&dst[GGML_INTERNAL_OP_PARAMS], &tmp[GGML_INTERNAL_OP_PARAMS],
+           (n_words - GGML_INTERNAL_OP_PARAMS) * sizeof(int32_t));
+    return true;
+}
+
 // full layout of the op and its sources, without ids, addresses, names and buffers
 // used as the cache key for both supports_op and get_alloc_size
 static uint64_t op_layout_key(const ggml_tensor * op) {
@@ -395,7 +515,11 @@ static uint64_t op_layout_key(const ggml_tensor * op) {
         key[i].type = t->type;
         if (i == 0) {
             key[i].op = t->op;
-            memcpy(key[i].op_params, t->op_params, sizeof(key[i].op_params));
+            if (t->op == GGML_OP_CUSTOM) {
+                rpc_encode_custom_op_params(t->op_params, key[i].op_params);
+            } else {
+                memcpy(key[i].op_params, t->op_params, sizeof(key[i].op_params));
+            }
         }
         for (int j = 0; j < GGML_MAX_DIMS; j++) {
             key[i].ne[j] = t->ne[j];
@@ -953,8 +1077,12 @@ static rpc_tensor serialize_tensor(const ggml_tensor * tensor, const rpc_dispatc
         result.nb[i] = tensor->nb[i];
     }
     result.op = tensor->op;
-    for (uint32_t i = 0; i < GGML_MAX_OP_PARAMS / sizeof(int32_t); i++) {
-        result.op_params[i] = tensor->op_params[i];
+    if (tensor->op == GGML_OP_CUSTOM) {
+        rpc_encode_custom_op_params(tensor->op_params, result.op_params);
+    } else {
+        for (uint32_t i = 0; i < GGML_MAX_OP_PARAMS / sizeof(int32_t); i++) {
+            result.op_params[i] = tensor->op_params[i];
+        }
     }
     result.flags = tensor->flags;
     for (uint32_t i = 0; i < GGML_MAX_SRC; i++) {
@@ -1593,8 +1721,9 @@ public:
     bool set_tensor(socket_ptr sock, uint64_t input_size);
     bool set_tensor_2d(const std::vector<uint8_t> & input);
     bool set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rpc_msg_set_tensor_hash_rsp & response);
-    bool get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response);
-    bool get_tensor_2d(const rpc_msg_tensor_2d_req & request, std::vector<uint8_t> & response);
+    bool get_tensor(const rpc_msg_get_tensor_req & request, const uint8_t *& out_data, size_t & out_size);
+    bool get_tensor_2d(const rpc_msg_tensor_2d_req & request, const uint8_t *& out_data, size_t & out_size);
+    void release_large_get_tensor_buf();
     bool copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_copy_tensor_rsp & response);
     bool graph_compute(const std::vector<uint8_t> & input);
     bool graph_recompute(const rpc_msg_graph_recompute_req & request);
@@ -1662,6 +1791,9 @@ private:
     std::vector<comm_state> comm_states;
     // SET_TENSOR data is received in chunks through this buffer
     std::vector<uint8_t> set_tensor_buf;
+    // GET_TENSOR / GET_TENSOR_2D reuse this buffer to avoid per-call allocation and zero-fill
+    static constexpr size_t RPC_GET_TENSOR_BUF_RETAIN_MAX = 16 * 1024 * 1024;
+    std::vector<uint8_t> get_tensor_buf;
     ggml_context_ptr req_ctx;
 };
 
@@ -1964,8 +2096,15 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
     }
     result->buffer = buffer;
     result->op = (ggml_op) tensor->op;
-    for (uint32_t i = 0; i < GGML_MAX_OP_PARAMS / sizeof(int32_t); i++) {
-        result->op_params[i] = tensor->op_params[i];
+    if (result->op == GGML_OP_CUSTOM) {
+        if (!rpc_decode_custom_op_params(tensor->op_params, result->op_params)) {
+            LOG_DBG2("[%s] sanitized unknown GGML_OP_CUSTOM tensor '%.*s'\n",
+                     __func__, (int) sizeof(tensor->name), tensor->name);
+        }
+    } else {
+        for (uint32_t i = 0; i < GGML_MAX_OP_PARAMS / sizeof(int32_t); i++) {
+            result->op_params[i] = tensor->op_params[i];
+        }
     }
     result->flags = tensor->flags;
     result->data = reinterpret_cast<void *>(tensor->data);
@@ -2130,7 +2269,13 @@ bool rpc_server::init_tensor(const rpc_msg_init_tensor_req & request) {
     return true;
 }
 
-bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response) {
+void rpc_server::release_large_get_tensor_buf() {
+    if (get_tensor_buf.capacity() > RPC_GET_TENSOR_BUF_RETAIN_MAX) {
+        std::vector<uint8_t>().swap(get_tensor_buf);
+    }
+}
+
+bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, const uint8_t *& out_data, size_t & out_size) {
     sync_all_backends();
     ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
     if (!rpc_check_region(__func__, tensor, request.offset, request.size)) {
@@ -2140,23 +2285,40 @@ bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, std::vector<
              rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, request.offset,
              rpc_log_format_size(request.size).c_str());
 
-    response.resize(request.size, 0);
-    ggml_backend_tensor_get(tensor, response.data(), request.offset, request.size);
+    if (get_tensor_buf.size() < request.size) {
+        get_tensor_buf.resize(request.size);
+    }
+    if (request.size > 0) {
+        ggml_backend_tensor_get(tensor, get_tensor_buf.data(), request.offset, request.size);
+    }
+    out_data = get_tensor_buf.data();
+    out_size = request.size;
     return true;
 }
 
-bool rpc_server::get_tensor_2d(const rpc_msg_tensor_2d_req & request, std::vector<uint8_t> & response) {
+bool rpc_server::get_tensor_2d(const rpc_msg_tensor_2d_req & request, const uint8_t *& out_data, size_t & out_size) {
     sync_all_backends();
     ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
     if (!rpc_check_region(__func__, tensor, request.offset, request.size, request.n_copies, request.stride)) {
+        return false;
+    }
+    if (request.n_copies > 0 && request.size > SIZE_MAX / request.n_copies) {
+        LOG_ERROR("[%s] transfer size overflows size_t\n", __func__);
         return false;
     }
     LOG_DBG2("[%s] tensor: %s, buffer: %p, data: %p, offset: %" PRIu64 ", size: %s, n_copies: %" PRIu64 ", stride: %" PRIu64 "\n",
             __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, request.offset,
             rpc_log_format_size(request.size).c_str(), request.n_copies, request.stride);
 
-    response.resize(request.size * request.n_copies, 0);
-    ggml_backend_tensor_get_2d(tensor, response.data(), request.offset, request.size, request.n_copies, request.stride, request.size);
+    const size_t total_size = (size_t) request.size * (size_t) request.n_copies;
+    if (get_tensor_buf.size() < total_size) {
+        get_tensor_buf.resize(total_size);
+    }
+    if (total_size > 0) {
+        ggml_backend_tensor_get_2d(tensor, get_tensor_buf.data(), request.offset, request.size, request.n_copies, request.stride, request.size);
+    }
+    out_data = get_tensor_buf.data();
+    out_size = total_size;
     return true;
 }
 
@@ -2748,8 +2910,26 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 case RPC_CMD_INIT_TENSOR:       ok = rpc_serve<RPC_CMD_INIT_TENSOR>      (sock, server, &rpc_server::init_tensor);       break;
                 case RPC_CMD_MEMSET_TENSOR:     ok = rpc_serve<RPC_CMD_MEMSET_TENSOR>    (sock, server, &rpc_server::memset_tensor);     break;
                 case RPC_CMD_SET_TENSOR_HASH:   ok = rpc_serve<RPC_CMD_SET_TENSOR_HASH>  (sock, server, &rpc_server::set_tensor_hash);   break;
-                case RPC_CMD_GET_TENSOR:        ok = rpc_serve<RPC_CMD_GET_TENSOR>       (sock, server, &rpc_server::get_tensor);        break;
-                case RPC_CMD_GET_TENSOR_2D:     ok = rpc_serve<RPC_CMD_GET_TENSOR_2D>    (sock, server, &rpc_server::get_tensor_2d);     break;
+                case RPC_CMD_GET_TENSOR: {
+                    rpc_msg_get_tensor_req request;
+                    const uint8_t * out_data = nullptr;
+                    size_t out_size = 0;
+                    ok = recv_msg(sock, &request, sizeof(request)) &&
+                         server.get_tensor(request, out_data, out_size) &&
+                         send_msg(sock, out_data, out_size);
+                    server.release_large_get_tensor_buf();
+                    break;
+                }
+                case RPC_CMD_GET_TENSOR_2D: {
+                    rpc_msg_tensor_2d_req request;
+                    const uint8_t * out_data = nullptr;
+                    size_t out_size = 0;
+                    ok = recv_msg(sock, &request, sizeof(request)) &&
+                         server.get_tensor_2d(request, out_data, out_size) &&
+                         send_msg(sock, out_data, out_size);
+                    server.release_large_get_tensor_buf();
+                    break;
+                }
                 case RPC_CMD_COPY_TENSOR:       ok = rpc_serve<RPC_CMD_COPY_TENSOR>      (sock, server, &rpc_server::copy_tensor);       break;
                 case RPC_CMD_GRAPH_RECOMPUTE:   ok = rpc_serve<RPC_CMD_GRAPH_RECOMPUTE>  (sock, server, &rpc_server::graph_recompute);   break;
                 case RPC_CMD_COMM_INIT:         ok = rpc_serve<RPC_CMD_COMM_INIT>        (sock, server, &rpc_server::comm_init);         break;

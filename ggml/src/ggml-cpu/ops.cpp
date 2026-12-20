@@ -12800,6 +12800,9 @@ static const struct {
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
+    if (id == nullptr) {
+        return nullptr;
+    }
     for (const auto & op : ggml_internal_ops) {
         if (strcmp(op.id, id) == 0) {
             return op.fun;
@@ -12823,9 +12826,9 @@ void ggml_compute_forward_custom(
 
     if (p.fun == NULL) {
         const char * id = (const char *) p.userdata;
-        const ggml_internal_op_fun fun = ggml_internal_op_find(id);
+        const ggml_internal_op_fun fun = id != NULL ? ggml_internal_op_find(id) : nullptr;
         if (fun == nullptr) {
-            GGML_ABORT("%s: unknown internal op '%s'", __func__, id);
+            GGML_ABORT("%s: unknown internal op '%s'", __func__, id ? id : "(null)");
         }
         fun(params, dst);
         return;
