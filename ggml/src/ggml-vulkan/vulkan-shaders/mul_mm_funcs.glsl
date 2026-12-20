@@ -184,9 +184,28 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const uint scale = (uint(data_a_packed16[ib].scales[ib32 >> 1u]) >> (8u * (ib32 & 1u) + 2u * (ib8 & 2u))) & 0xFu;
     const FLOAT_TYPE db = FLOAT_TYPE(d * 0.25 * (0.5 + scale));
     const uint qs = uint(data_a_packed16[ib].qs[4u * ib32 + ib8]);
-    const uint sign7 = qs >> 9;
-    const uint sign = sign7 | (bitCount(sign7) << 7);
-    const uvec2 grid = iq2xs_grid[qs & 511];
+    const uint sign7 = qs >> 9u;
+    const uint sign = sign7 | ((bitCount(sign7) & 1u) << 7u);
+    const uvec2 grid = iq2xs_grid[qs & 511u];
+#ifdef FLOAT16
+    // Branchless packed f16x2-XOR sign apply. Store offset-encoded contiguous f16 pairs
+    // (grid byte + 1024.0), subtract the bias in f16, then XOR the per-lane sign bits.
+    // Grid bytes are 0..127, so (1024 + byte) is exact in f16 and -byte survives XOR exactly.
+    const uint m0 = ((sign &   1u) << 15u) | ((sign &   2u) << 30u);
+    const uint m1 = ((sign &   4u) << 13u) | ((sign &   8u) << 28u);
+    const uint m2 = ((sign &  16u) << 11u) | ((sign &  32u) << 26u);
+    const uint m3 = ((sign &  64u) <<  9u) | ((sign & 128u) << 24u);
+    const uint o0 = ((grid.x & 0x000000FFu) | ((grid.x << 8u) & 0x00FF0000u)) | 0x64006400u;
+    const uint o1 = (((grid.x & 0x00FF0000u) >> 16u) | ((grid.x & 0xFF000000u) >> 8u)) | 0x64006400u;
+    const uint o2 = ((grid.y & 0x000000FFu) | ((grid.y << 8u) & 0x00FF0000u)) | 0x64006400u;
+    const uint o3 = (((grid.y & 0x00FF0000u) >> 16u) | ((grid.y & 0xFF000000u) >> 8u)) | 0x64006400u;
+    const f16vec2 bias = f16vec2(-1024.0);
+
+    store_a(col, k_pair,     db * unpackFloat2x16(packFloat2x16(unpackFloat2x16(o0) + bias) ^ m0));
+    store_a(col, k_pair + 1, db * unpackFloat2x16(packFloat2x16(unpackFloat2x16(o1) + bias) ^ m1));
+    store_a(col, k_pair + 2, db * unpackFloat2x16(packFloat2x16(unpackFloat2x16(o2) + bias) ^ m2));
+    store_a(col, k_pair + 3, db * unpackFloat2x16(packFloat2x16(unpackFloat2x16(o3) + bias) ^ m3));
+#else
     const vec4 grid0 = vec4(unpack8(grid.x));
     const vec4 grid1 = vec4(unpack8(grid.y));
 
@@ -201,6 +220,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
     store_a(col, k_pair + 3, db * FLOAT_TYPEV2((sign &  64) != 0 ? -grid1.z : grid1.z,
                                             (sign & 128) != 0 ? -grid1.w : grid1.w));
+#endif
 
 #elif defined(DATA_A_IQ2_S)
     const uint idx = pos_a + src_col * p.stride_a / LOAD_VEC_A + row;

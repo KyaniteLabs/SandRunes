@@ -3145,6 +3145,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         {
             ggml_metal_kargs_mul_mm_id_zero args = {
                 /*.ne0  =*/ ne0,
+                /*.ne02 =*/ ne02,
                 /*.nb1  =*/ nb1,
                 /*.nb2  =*/ nb2,
                 /*.nb21 =*/ nb21,

@@ -9,9 +9,39 @@
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
+// Track 4 Lever #3 (Part A) runtime toggles. Default 0 keeps the pre-optimisation code path for
+// every pipeline that does not pass these constants (so the non-id f16 variants stay byte-equivalent);
+// the MUL_MAT_ID_VEC pipeline supplies 1/1 so symmetric ABBA is a single env flag:
+//   GGML_VK_DISABLE_IQ2_XS_SHMEM_GRID=1 -> constant 3 := 0
+//   GGML_VK_DISABLE_IQ2_XS_PREFETCH=1   -> constant 4 := 0
+layout(constant_id = 3) const uint IQ2XS_SHMEM_GRID = 0u;
+layout(constant_id = 4) const uint IQ2XS_PREFETCH   = 0u;
+
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
 shared uvec4 sh_smask[128];
+#if defined(AGX_NO_IQ_SHMEM) && !defined(MUL_MAT_ID_BATCH)
+// Part A: keep the 4 KiB iq2xs codebook in TG-SRAM on the no-shmem AGX path. The copy below runs
+// before the existing smask barrier, so no extra barrier is added (2 + 4 = 6 KiB total shmem).
+// Excluded from the MUL_MAT_ID_BATCH variant so that shader keeps its original shared budget.
+shared uvec2 iq2xs_grid[512];
+#define IQ2XS_HAS_SHMEM_GRID
+#endif
+
+uvec2 iq2xs_load_grid(const uint qs) {
+#ifdef AGX_NO_IQ_SHMEM
+#ifdef IQ2XS_HAS_SHMEM_GRID
+    return (IQ2XS_SHMEM_GRID != 0u)
+        ? iq2xs_grid[qs & 511u]
+        : iq_grid[IQ2XS_GRID_OFFSET / 8u + (qs & 511u)];
+#else
+    return iq_grid[IQ2XS_GRID_OFFSET / 8u + (qs & 511u)];
+#endif
+#else
+    return iq2xs_grid[qs & 511u];
+#endif
+}
+
 void init_agx_iq2xs_smask() {
     const uint lid = gl_LocalInvocationID.x;
     const uint wg = gl_WorkGroupSize.x;
@@ -25,6 +55,13 @@ void init_agx_iq2xs_smask() {
             ((s4 & 2u) << 14u) | ((s4 & 8u) << 28u)
         );
     }
+#ifdef IQ2XS_HAS_SHMEM_GRID
+    if (IQ2XS_SHMEM_GRID != 0u) {
+        for (uint g = lid; g < 512u; g += wg) {
+            iq2xs_grid[g] = iq_grid[IQ2XS_GRID_OFFSET / 8u + g];
+        }
+    }
+#endif
     barrier();
 }
 
@@ -84,6 +121,49 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
             b4_ou[l] = packFloat2x16(f16vec2(b4.yw));
         }
 
+        if (IQ2XS_PREFETCH != 0u) {
+            // Part A DEPTH=2 paired-row prefetch. Issue row n+1's packed header (d, packed scales
+            // word, qs[2*itid], qs[2*itid+1]) before consuming row n, so the dependent
+            // qs -> sh_smask/grid load chain overlaps across rows. Row addresses advance by the
+            // constant num_blocks_per_row stride; lookahead is kept at 2 to stay off the VGPR cliff.
+            uint ibi = a_offset + first_row * num_blocks_per_row + i;
+            uint qs_r0 = uint(data_a_packed16[ibi].qs[2u * itid]);
+            uint qs_r1 = uint(data_a_packed16[ibi].qs[2u * itid + 1u]);
+            float d_r = float(data_a_packed16[ibi].d);
+            uint sc_r = uint(data_a_packed16[ibi].scales[ib32 >> 1u]);
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const uint qs0 = qs_r0;
+                const uint qs1 = qs_r1;
+                const uint sc_cur = sc_r;
+                const FLOAT_TYPE db = FLOAT_TYPE(d_r * (0.125 + float((sc_cur >> (8u * (ib32 & 1u) + nibble_shift)) & 0xFu) * 0.25));
+                const uint ibi_next = ibi + num_blocks_per_row;
+                if (n + 1u < num_rows) {
+                    qs_r0 = uint(data_a_packed16[ibi_next].qs[2u * itid]);
+                    qs_r1 = uint(data_a_packed16[ibi_next].qs[2u * itid + 1u]);
+                    d_r = float(data_a_packed16[ibi_next].d);
+                    sc_r = uint(data_a_packed16[ibi_next].scales[ib32 >> 1u]);
+                }
+                [[unroll]] for (uint l = 0u; l < 2u; ++l) {
+                    const uint qs = (l == 0u) ? qs0 : qs1;
+                    const uint s7 = qs >> 9u;
+                    const uvec4 sm = sh_smask[s7];
+                    const uvec2 grid = iq2xs_load_grid(qs);
+                    const f16vec2 g0_e = unpackFloat2x16((grid.x & 0x00FF00FFu) | 0x64006400u) + c1024;
+                    const f16vec2 g0_o = unpackFloat2x16(((grid.x >> 8u) & 0x00FF00FFu) | 0x64006400u) + c1024;
+                    const f16vec2 g1_e = unpackFloat2x16((grid.y & 0x00FF00FFu) | 0x64006400u) + c1024;
+                    const f16vec2 g1_o = unpackFloat2x16(((grid.y >> 8u) & 0x00FF00FFu) | 0x64006400u) + c1024;
+
+                    const f16vec2 acc = fma(unpackFloat2x16(b0_eu[l] ^ sm.x), g0_e,
+                                        fma(unpackFloat2x16(b0_ou[l] ^ sm.y), g0_o,
+                                        fma(unpackFloat2x16(b4_eu[l] ^ sm.z), g1_e,
+                                            unpackFloat2x16(b4_ou[l] ^ sm.w) * g1_o)));
+                    temp[0][n] = fma(db, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[0][n]);
+                }
+                ibi = ibi_next;
+            }
+            return;
+        }
+
         uint ibi = a_offset + first_row * num_blocks_per_row + i;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
             const float d = float(data_a_packed16[ibi].d);
@@ -93,11 +173,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
                 const uint qs = uint(data_a_packed16[ibi].qs[2u * itid + l]);
                 const uint s7 = qs >> 9u;
                 const uvec4 sm = sh_smask[s7];
-#ifdef AGX_NO_IQ_SHMEM
-                const uvec2 grid = iq_grid[IQ2XS_GRID_OFFSET / 8 + (qs & 511u)];
-#else
-                const uvec2 grid = iq2xs_grid[qs & 511u];
-#endif
+                const uvec2 grid = iq2xs_load_grid(qs);
                 const f16vec2 g0_e = unpackFloat2x16((grid.x & 0x00FF00FFu) | 0x64006400u) + c1024;
                 const f16vec2 g0_o = unpackFloat2x16(((grid.x >> 8u) & 0x00FF00FFu) | 0x64006400u) + c1024;
                 const f16vec2 g1_e = unpackFloat2x16((grid.y & 0x00FF00FFu) | 0x64006400u) + c1024;
@@ -136,11 +212,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
             const uint qs = uint(data_a_packed16[ibi].qs[2u * itid + l]);
             ibi += num_blocks_per_row;
             const uvec4 sm = sh_smask[qs >> 9u];
-#ifdef AGX_NO_IQ_SHMEM
-            const uvec2 grid = iq_grid[IQ2XS_GRID_OFFSET / 8 + (qs & 511u)];
-#else
-            const uvec2 grid = iq2xs_grid[qs & 511u];
-#endif
+            const uvec2 grid = iq2xs_load_grid(qs);
             const f16vec2 w0_e = unpackFloat2x16(packFloat2x16(unpackFloat2x16((grid.x & 0x00FF00FFu) | 0x64006400u) + c1024) ^ sm.x);
             const f16vec2 w0_o = unpackFloat2x16(packFloat2x16(unpackFloat2x16(((grid.x >> 8u) & 0x00FF00FFu) | 0x64006400u) + c1024) ^ sm.y);
             const f16vec2 w1_e = unpackFloat2x16(packFloat2x16(unpackFloat2x16((grid.y & 0x00FF00FFu) | 0x64006400u) + c1024) ^ sm.z);
@@ -162,8 +234,20 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     uint a_offset, b_offset = 0u, d_offset = 0u;
 #ifdef MUL_MAT_ID_BATCH
     get_offsets_batch(a_offset);
+#ifdef MUL_MAT_ID
+    // MO-01: pruned slot (id < 0) -> zero row, no expert weight reads, no GEMM
+    if (mm_id_skip_slot_batch(first_row, num_rows)) {
+        return;
+    }
+#endif
 #else
     get_offsets(a_offset, b_offset, d_offset);
+#ifdef MUL_MAT_ID
+    // MO-01: pruned slot (id < 0) -> zero row, no expert weight reads, no GEMM
+    if (mm_id_skip_slot(d_offset, first_row, num_rows)) {
+        return;
+    }
+#endif
 #endif
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;

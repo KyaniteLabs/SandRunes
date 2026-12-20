@@ -277,6 +277,7 @@ def check_formal(errors: list[str], skip_formal: bool) -> int | None:
         "tools/sandrune/verify_iq4_nl_sb4.py",
         "tools/sandrune/verify_q5_0_fp16.py",
         "tools/sandrune/verify_iq3_dp4a.py",
+        "tools/sandrune/verify_iq2xs_sign_add.py",
         "tools/sandrune/verify_mxfp4_sb16.py",
         "tools/sandrune/verify_batch3.py",
         "tools/sandrune/verify_gdn_chunk16.py",
@@ -287,6 +288,8 @@ def check_formal(errors: list[str], skip_formal: bool) -> int | None:
         "tools/sandrune/verify_chunked_soa_upload.py",
         "tools/sandrune/verify_dio_upload_bounds.py",
         "tools/sandrune/verify_suffix_drafting.py",
+        "tools/sandrune/verify_mo01_dynamic_k.py",
+        "tools/sandrune/verify_relu_sqr_fusion.py",
     ):
         extra = REPO / extra_rel
         if extra.name == "verify_agx_pipeline.py" and not all(
