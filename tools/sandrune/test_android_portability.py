@@ -921,6 +921,38 @@ def test_android_file_picker_and_kotlin_constructor_consistency() -> None:
     check(total_checked_calls >= 15, f"Expected >= 15 data class constructor calls checked, found {total_checked_calls}")
 
 
+def test_android_mesh_client_portability_contracts() -> None:
+    kt_src = (REPO_ROOT / "mobile/android/kotlin/tech/kyanitelabs/sandrune/SandruneMeshClient.kt").read_text(
+        encoding="utf-8"
+    )
+    # Thermal guard: optDouble non-numeric JSON returns NaN, which must never surface as a temperature.
+    check(
+        'hw.optDouble("thermal_c").takeIf { it.isFinite() }' in kt_src,
+        "SandruneMeshClient.kt must drop non-finite thermal_c values via takeIf { it.isFinite() }",
+    )
+    check("Double.NaN" in kt_src, "SandruneMeshClient.kt must document the NaN rejection")
+    # Node beacon discovery browses the _sandrune-node._tcp. service and resolves manifests.
+    check(
+        'const val NODE_SERVICE_TYPE = "_sandrune-node._tcp."' in kt_src,
+        "SandruneMeshClient.kt must browse _sandrune-node._tcp. beacons",
+    )
+    check("activeNodeListener" in kt_src, "SandruneMeshClient.kt must keep a distinct node-beacon discovery listener")
+    check(
+        "mgr.discoverServices(SandruneMeshValidator.NODE_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, nodeListener)" in kt_src,
+        "SandruneMeshClient.kt must register the node beacon discovery listener",
+    )
+    check(
+        "probeNodeManifest(host = canonHost, port = beaconPort)" in kt_src,
+        "SandruneMeshClient.kt must probe /v1/node/manifest for resolved beacons",
+    )
+    # streamChat fails closed on client-only nodes before opening any socket.
+    check(
+        "require(peer.role != NodeRole.CLIENT_ONLY) { \"Cannot send chat to client-only node: ${peer.name}\" }" in kt_src,
+        "SandruneMeshClient.kt streamChat must require a non-client-only peer",
+    )
+    check('CLIENT_ONLY("client-only")' in kt_src, "NodeRole must wire CLIENT_ONLY to the client-only manifest role")
+
+
 def main() -> int:
     tests = (
         test_android_vulkan_loader_ordering_and_guards,
@@ -934,6 +966,7 @@ def main() -> int:
         test_ssh_non_regression_and_hygiene,
         test_silicon_kernel_record_and_ui_lifecycle_contracts,
         test_android_file_picker_and_kotlin_constructor_consistency,
+        test_android_mesh_client_portability_contracts,
     )
     for fn in tests:
         fn()
@@ -975,6 +1008,9 @@ class TestAndroidPortability(unittest.TestCase):
 
     def test_android_file_picker_and_kotlin_constructor_consistency(self) -> None:
         test_android_file_picker_and_kotlin_constructor_consistency()
+
+    def test_android_mesh_client_portability_contracts(self) -> None:
+        test_android_mesh_client_portability_contracts()
 
     def test_android_mesh_ssrf_and_jni_env_mutex_parity(self) -> None:
         vec_path = REPO_ROOT / "tests" / "mesh_ssrf_vectors.json"

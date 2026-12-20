@@ -340,6 +340,22 @@ FAMILY_SAMPLING_PROFILES: dict[str, dict[str, SamplingSpec]] = {
             reasoning="on",
         ),
     },
+    "Cascade3": {
+        "thinking": SamplingSpec(
+            mode="thinking", temp=1.0, top_p=0.95, top_k=0, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.0,
+            source="nvidia/Nemotron-Labs-Cascade-3-30B-A3B README (NVIDIA official)",
+            notes="Official Thinking/SWE/Agentic mode; --top-k 0 and --min-p 0 override llama.cpp defaults",
+            reasoning="on",
+        ),
+        "instruct": SamplingSpec(
+            mode="instruct", temp=1.0, top_p=0.95, top_k=0, min_p=0.0,
+            presence_penalty=0.0, repeat_penalty=1.0,
+            source="nvidia/Nemotron-Labs-Cascade-3-30B-A3B README (NVIDIA official)",
+            notes="Official Non-thinking mode; disables reasoning via --reasoning off",
+            reasoning="off",
+        ),
+    },
 }
 
 VALID_SAMPLING_MODES = frozenset({"auto", "off", "thinking", "coding", "instruct", "default"})
@@ -371,6 +387,8 @@ def detect_sampling_family(family_or_name: str) -> str | None:
         return "MiniCPM5"
     if "lfm3" in norm:
         return "LFM3"
+    if "cascade3" in norm or "nemotroncascade" in norm:
+        return "Cascade3"
     return None
 
 
