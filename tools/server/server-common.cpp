@@ -1089,6 +1089,103 @@ json json_get_nested_values(const std::vector<std::string> & paths, const json &
     return result;
 }
 
+// chat-prompt-token-cache: bounded exact-match LRU over common_tokenize() results.
+// See the safety invariant on server_token_cache in server-common.h: only the exact
+// (vocab, add_special, parse_special, text) key is cached, so the ids are always bit-identical
+// to a fresh common_tokenize() call. No piece/prefix splitting is performed.
+
+std::string server_token_cache::make_key(const llama_vocab * vocab, bool add_special, bool parse_special, const std::string & text) {
+    std::string key;
+    key.reserve(sizeof(vocab) + 2 + text.size());
+    key.append(reinterpret_cast<const char *>(&vocab), sizeof(vocab));
+    key.push_back(add_special   ? 1 : 0);
+    key.push_back(parse_special ? 1 : 0);
+    key.append(text);
+    return key;
+}
+
+bool server_token_cache::find(const llama_vocab * vocab, bool add_special, bool parse_special, const std::string & text, std::vector<llama_token> & out) {
+    std::lock_guard<std::mutex> lock(mutex);
+
+    const auto it = index.find(make_key(vocab, add_special, parse_special, text));
+    if (it == index.end()) {
+        return false;
+    }
+
+    // refresh recency: move the entry to the MRU back
+    order.splice(order.end(), order, it->second);
+
+    out = it->second->tokens;
+    return true;
+}
+
+void server_token_cache::insert(const llama_vocab * vocab, bool add_special, bool parse_special, const std::string & text, const std::vector<llama_token> & tokens) {
+    const std::string key = make_key(vocab, add_special, parse_special, text);
+
+    // text bytes plus 4 bytes per cached id
+    const size_t bytes = key.size() + sizeof(llama_token) * tokens.size();
+
+    // a single entry over the per-entry, total-byte, or entry-count bound must not be
+    // retained (and must not flush existing entries)
+    if (max_entries == 0 || bytes > max_bytes || bytes > max_entry_bytes) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex);
+
+    const auto it_old = index.find(key);
+    if (it_old != index.end()) {
+        cur_bytes -= it_old->second->bytes;
+        order.erase(it_old->second);
+        index.erase(it_old);
+    }
+
+    order.push_back({ key, tokens, bytes });
+    index.emplace(key, std::prev(order.end()));
+    cur_bytes += bytes;
+
+    // evict LRU entries until within both bounds
+    while ((!order.empty()) && (order.size() > max_entries || cur_bytes > max_bytes)) {
+        const auto it_lru = order.begin();
+        index.erase(it_lru->key);
+        cur_bytes -= it_lru->bytes;
+        order.erase(it_lru);
+    }
+}
+
+void server_token_cache::clear() {
+    std::lock_guard<std::mutex> lock(mutex);
+    order.clear();
+    index.clear();
+    cur_bytes = 0;
+}
+
+size_t server_token_cache::n_entries() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return order.size();
+}
+
+size_t server_token_cache::n_bytes() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return cur_bytes;
+}
+
+server_token_cache & server_token_cache_default() {
+    static server_token_cache cache;
+    return cache;
+}
+
+std::vector<llama_token> common_tokenize_cached(server_token_cache & cache, const llama_vocab * vocab, const std::string & text, bool add_special, bool parse_special) {
+    std::vector<llama_token> res;
+    if (cache.find(vocab, add_special, parse_special, text, res)) {
+        return res;
+    }
+
+    res = common_tokenize(vocab, text, add_special, parse_special);
+    cache.insert(vocab, add_special, parse_special, text, res);
+    return res;
+}
+
 llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt, bool add_special, bool parse_special) {
     // If `add_bos` is true, we only add BOS, when json_prompt is a string,
     // or the first element of the json_prompt array is a string.
@@ -1102,10 +1199,10 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
 
                 llama_tokens p;
                 if (first) {
-                    p = common_tokenize(vocab, s, add_special, parse_special);
+                    p = common_tokenize_cached(server_token_cache_default(), vocab, s, add_special, parse_special);
                     first = false;
                 } else {
-                    p = common_tokenize(vocab, s, false, parse_special);
+                    p = common_tokenize_cached(server_token_cache_default(), vocab, s, false, parse_special);
                 }
 
                 prompt_tokens.insert(prompt_tokens.end(), p.begin(), p.end());
@@ -1119,7 +1216,7 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
         }
     } else {
         auto s = json_prompt.template get<std::string>();
-        prompt_tokens = common_tokenize(vocab, s, add_special, parse_special);
+        prompt_tokens = common_tokenize_cached(server_token_cache_default(), vocab, s, add_special, parse_special);
     }
 
     return prompt_tokens;
@@ -1579,7 +1676,7 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
     }
 
     if (files.empty()) {
-        return server_tokens(common_tokenize(vocab, prompt, add_special, parse_special), false);
+        return server_tokens(common_tokenize_cached(server_token_cache_default(), vocab, prompt, add_special, parse_special), false);
     }
 
     return process_mtmd_prompt(mctx, prompt, files, init_opt);
