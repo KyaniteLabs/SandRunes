@@ -18,9 +18,12 @@
 #include "llama-memory-recurrent.h"
 
 #include <cassert>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -1797,6 +1800,72 @@ void llm_graph_result::set_params(const llm_graph_params & params) {
 // llm_graph_context
 //
 
+// MO-01: parse the opt-in dynamic expert-k confidence gating configuration.
+// Fail-safe semantics: a blank/unset variable keeps the disabled default; a malformed
+// value warns and falls back to the default; out-of-range values clamp cleanly.
+static void parse_moe_k_conf_gate_env(float & out_thresh, int & out_k_min, int n_expert_used_cap) {
+    out_thresh = 0.0f;
+    out_k_min  = 1;
+
+    auto trim = [](const char * raw) {
+        std::string s(raw ? raw : "");
+        size_t a = 0;
+        while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) {
+            ++a;
+        }
+        size_t b = s.size();
+        while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) {
+            --b;
+        }
+        return s.substr(a, b - a);
+    };
+
+    if (const char * raw = std::getenv("SANDRUNE_MOE_K_CONF_THRESH")) {
+        const std::string tok = trim(raw);
+        if (!tok.empty()) {
+            char * endptr = nullptr;
+            errno = 0;
+            const float val = std::strtof(tok.c_str(), &endptr);
+            if (errno == ERANGE || endptr == tok.c_str() || *endptr != '\0' || !std::isfinite(val)) {
+                LLAMA_LOG_WARN("%s: SANDRUNE_MOE_K_CONF_THRESH invalid float \"%s\"; keeping gating disabled\n",
+                        __func__, tok.c_str());
+            } else if (val < 0.0f || val > 1.0f) {
+                const float clamped = std::min(std::max(val, 0.0f), 1.0f);
+                LLAMA_LOG_WARN("%s: SANDRUNE_MOE_K_CONF_THRESH %.6f out of range [0,1]; clamping to %.6f\n",
+                        __func__, (double) val, (double) clamped);
+                out_thresh = clamped;
+            } else {
+                out_thresh = val;
+            }
+        }
+    }
+
+    if (const char * raw = std::getenv("SANDRUNE_MOE_K_MIN")) {
+        const std::string tok = trim(raw);
+        if (!tok.empty()) {
+            char * endptr = nullptr;
+            errno = 0;
+            const long parsed = std::strtol(tok.c_str(), &endptr, 10);
+            if (errno == ERANGE || endptr == tok.c_str() || *endptr != '\0') {
+                LLAMA_LOG_WARN("%s: SANDRUNE_MOE_K_MIN invalid integer \"%s\"; using 1\n", __func__, tok.c_str());
+            } else if (parsed < 1) {
+                LLAMA_LOG_WARN("%s: SANDRUNE_MOE_K_MIN %ld < 1; clamping to 1\n", __func__, parsed);
+            } else if (parsed > n_expert_used_cap) {
+                LLAMA_LOG_WARN("%s: SANDRUNE_MOE_K_MIN %ld > n_expert_used %d; clamping\n",
+                        __func__, parsed, n_expert_used_cap);
+                out_k_min = n_expert_used_cap;
+            } else {
+                out_k_min = static_cast<int>(parsed);
+            }
+        }
+    }
+
+    if (out_thresh > 0.0f) {
+        LLAMA_LOG_INFO("%s: MO-01 dynamic expert-k gating active: conf_thresh=%.6f k_min=%d (weight masking; MUL_MAT_ID rows are not pruned)\n",
+                __func__, (double) out_thresh, out_k_min);
+    }
+}
+
 llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     model            (*params.model),
     hparams          (model.hparams),
@@ -1849,6 +1918,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     res              (params.res),
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
+        parse_moe_k_conf_gate_env(moe_k_conf_thresh, moe_k_min, static_cast<int>(n_expert_used));
         res->set_params(params);
     }
 
@@ -2637,6 +2707,50 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(weights, "ffn_moe_weights_norm", il);
 
         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+    }
+
+    // MO-01: opt-in dynamic per-token expert-k confidence gating.
+    // The selected experts are already in descending router-score order; keep them up through
+    // the first position where the cumulative normalized weight reaches moe_k_conf_thresh,
+    // always keeping at least moe_k_min experts (never more than n_expert_used), zero the
+    // trailing weights deterministically and renormalize the survivors when norm_w is active.
+    // Disabled (moe_k_conf_thresh <= 0) emits no extra graph nodes: default behavior is unchanged.
+    // NOTE: this masks the router weights only; the expert GEMMs (MUL_MAT_ID) still run for all
+    // n_expert_used experts, so this changes numerics, not the GEMM row count.
+    if (moe_k_conf_thresh > 0.0f && n_tokens > 0) {
+        constexpr float k_conf_eps = 6.103515625e-5f; // smallest positive F16 normal, keeps 0/0 finite
+        const int64_t k_min_eff = std::min<int64_t>(std::max<int64_t>(moe_k_min, 1), n_expert_used);
+
+        ggml_tensor * w2 = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens); // [n_expert_used, n_tokens]
+
+        // normalized weights, used only for the cumulative-threshold decision
+        ggml_tensor * wtot = ggml_sum_rows(ctx0, w2); // [1, n_tokens]
+        wtot = ggml_clamp(ctx0, wtot, k_conf_eps, INFINITY);
+        ggml_tensor * wn = ggml_div(ctx0, w2, wtot); // [n_expert_used, n_tokens]
+
+        // exclusive prefix sum: cumsum(wn) - wn
+        ggml_tensor * wcs = ggml_cumsum(ctx0, wn);   // inclusive prefix [n_expert_used, n_tokens]
+        ggml_tensor * wex = ggml_sub(ctx0, wcs, wn); // exclusive prefix
+
+        // keep where exclusive prefix < threshold <=> (threshold - exclusive prefix) > 0
+        ggml_tensor * keep = ggml_step(ctx0, ggml_scale_bias(ctx0, wex, -1.0f, moe_k_conf_thresh));
+
+        // always keep at least k_min experts: keep where index < k_min <=> (k_min - index) > 0
+        ggml_tensor * idx = ggml_arange(ctx0, 0.0f, static_cast<float>(n_expert_used), 1.0f); // [n_expert_used]
+        idx = ggml_reshape_2d(ctx0, idx, n_expert_used, 1);
+        ggml_tensor * keep_min = ggml_step(ctx0, ggml_scale_bias(ctx0, idx, -1.0f, static_cast<float>(k_min_eff)));
+
+        keep = ggml_clamp(ctx0, ggml_add(ctx0, keep, keep_min), 0.0f, 1.0f); // elementwise OR, bounded
+        cb(keep, "ffn_moe_k_conf_mask", il);
+
+        weights = ggml_mul(ctx0, w2, keep); // [n_expert_used, n_tokens]
+        if (norm_w) {
+            ggml_tensor * msum = ggml_sum_rows(ctx0, weights);
+            msum = ggml_clamp(ctx0, msum, k_conf_eps, INFINITY);
+            weights = ggml_div(ctx0, weights, msum);
+        }
+        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+        cb(weights, "ffn_moe_k_conf_weights", il);
     }
     if (is_v3) {
         GGML_ASSERT(weights->ne[0] == 1 && weights->ne[1] == n_expert_used && weights->ne[2] == n_tokens);

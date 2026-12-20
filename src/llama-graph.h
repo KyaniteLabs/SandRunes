@@ -1236,6 +1236,10 @@ struct llm_graph_context {
     bool                       kloop_probe_masked = false;
     const std::vector<float> * kloop_probe_mask   = nullptr;
 
+    // MO-01: opt-in dynamic per-token MoE expert-k confidence gating (disabled when <= 0)
+    float                      moe_k_conf_thresh  = 0.0f;
+    int                        moe_k_min          = 1;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     const llm_graph_cb & cb_func;
