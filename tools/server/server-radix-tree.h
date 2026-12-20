@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -46,7 +47,7 @@ public:
         uint64_t                              self_pins        = 0; // direct pins on this node
         uint64_t                              last_access_tick = 0;
         uint64_t                              hit_count        = 0;
-        std::unordered_map<token_t, node_id_t> children;    // keyed by first token of child edge
+        std::map<std::vector<token_t>, node_id_t> children; // keyed by full first block of child edge
 
         bool is_root() const { return parent == INVALID_NODE; }
         bool is_leaf() const { return children.empty(); }
@@ -137,7 +138,7 @@ public:
             cur_id = root_it->second;
             while (matched_blocks < n_blocks) {
                 const node & cur = nodes_.at(cur_id);
-                const token_t key = tokens[matched_blocks * block_size_];
+                const std::vector<token_t> key = make_block_key(tokens, matched_blocks);
                 const auto child_it = cur.children.find(key);
                 if (child_it == cur.children.end()) {
                     break;
@@ -192,7 +193,7 @@ public:
         size_t walked_blocks = 0;
         while (walked_blocks < matched_blocks) {
             node & parent = nodes_.at(walk_id);
-            const token_t key = tokens[walked_blocks * block_size_];
+            const std::vector<token_t> key = make_block_key(tokens, walked_blocks);
             const node_id_t child_id = parent.children.at(key);
             node & child = nodes_.at(child_id);
             const size_t edge_blocks = child.n_blocks();
@@ -238,13 +239,16 @@ public:
             leaf.last_access_tick = now_tick;
             leaf.hit_count        = 0;
 
-            const token_t   first_tok = leaf.tokens[0];
-            const node_id_t leaf_id   = leaf.id;
+            const std::vector<token_t> first_blk = make_block_key(leaf.tokens, 0);
+            const node_id_t leaf_id              = leaf.id;
+            const auto ins_child = nodes_.at(attach_parent_id).children.emplace(first_blk, leaf_id);
+            if (!ins_child.second) {
+                return insert_result{};
+            }
             for (const kv_block_id_t blk : leaf.kv_block_ids) {
                 live_block_ids_.insert(blk);
                 res.kv_block_ids.push_back(blk);
             }
-            nodes_.at(attach_parent_id).children.emplace(first_tok, leaf_id);
             nodes_.emplace(leaf_id, std::move(leaf));
 
             total_blocks_ += suffix_blocks;
@@ -287,7 +291,7 @@ public:
         size_t    matched_blocks = 0;
         while (matched_blocks < n_blocks) {
             const node & cur = nodes_.at(cur_id);
-            const auto child_it = cur.children.find(tokens[matched_blocks * block_size_]);
+            const auto child_it = cur.children.find(make_block_key(tokens, matched_blocks));
             if (child_it == cur.children.end()) {
                 break;
             }
@@ -406,12 +410,16 @@ public:
             }
             total_blocks_ -= victim.kv_block_ids.size();
 
-            if (victim.parent == INVALID_NODE || victim.tokens.empty()) {
+            if (victim.parent == INVALID_NODE || victim.tokens.size() < block_size_) {
                 continue;
             }
 
-            node & parent = nodes_.at(victim.parent);
-            parent.children.erase(victim.tokens[0]);
+            const auto parent_it = nodes_.find(victim.parent);
+            if (parent_it == nodes_.end()) {
+                continue;
+            }
+            node & parent = parent_it->second;
+            parent.children.erase(make_block_key(victim.tokens, 0));
 
             if (parent.is_root()) {
                 if (parent.children.empty() && parent.ref_count == 0) {
@@ -532,6 +540,15 @@ private:
         return id;
     }
 
+    std::vector<token_t> make_block_key(
+            const std::vector<token_t> & tokens,
+            size_t                       block_offset) const {
+        const size_t begin = block_offset * block_size_;
+        return std::vector<token_t>(
+                tokens.begin() + static_cast<ptrdiff_t>(begin),
+                tokens.begin() + static_cast<ptrdiff_t>(begin + block_size_));
+    }
+
     size_t count_matching_blocks(
             const std::vector<token_t> & query,
             size_t                       query_block_offset,
@@ -577,18 +594,18 @@ private:
         mid.last_access_tick = now_tick;
         mid.hit_count        = orig.hit_count;
 
-        const token_t   mid_first_tok  = mid.tokens[0];
-        const node_id_t mid_id         = mid.id;
+        const std::vector<token_t> mid_first_blk = make_block_key(mid.tokens, 0);
+        const node_id_t mid_id                   = mid.id;
 
         orig.tokens.erase(orig.tokens.begin(), orig.tokens.begin() + static_cast<ptrdiff_t>(split_tokens));
         orig.kv_block_ids.erase(orig.kv_block_ids.begin(),
                                 orig.kv_block_ids.begin() + static_cast<ptrdiff_t>(split_blocks));
         orig.parent = mid_id;
 
-        const token_t orig_suffix_first_tok = orig.tokens[0];
-        mid.children.emplace(orig_suffix_first_tok, child_id);
+        const std::vector<token_t> orig_suffix_first_blk = make_block_key(orig.tokens, 0);
+        mid.children.emplace(orig_suffix_first_blk, child_id);
 
-        nodes_.at(parent_id).children[mid_first_tok] = mid_id;
+        nodes_.at(parent_id).children[mid_first_blk] = mid_id;
         nodes_.emplace(mid_id, std::move(mid));
         return mid_id;
     }
@@ -611,7 +628,7 @@ private:
         merged_blocks.insert(merged_blocks.end(), parent.kv_block_ids.begin(), parent.kv_block_ids.end());
         merged_blocks.insert(merged_blocks.end(), child.kv_block_ids.begin(), child.kv_block_ids.end());
 
-        const token_t edge_key = parent.tokens[0];
+        const std::vector<token_t> edge_key = make_block_key(parent.tokens, 0);
         child.tokens           = std::move(merged_tokens);
         child.kv_block_ids     = std::move(merged_blocks);
         child.parent           = grandparent_id;
@@ -648,7 +665,7 @@ private:
         size_t matched_blocks = 0;
         while (matched_blocks < n_blocks) {
             node & cur = nodes_.at(cur_id);
-            const auto child_it = cur.children.find(tokens[matched_blocks * block_size_]);
+            const auto child_it = cur.children.find(make_block_key(tokens, matched_blocks));
             if (child_it == cur.children.end()) {
                 break;
             }
@@ -735,9 +752,9 @@ private:
 
         uint64_t child_ref_sum = 0;
         for (const auto & edge : cur.children) {
-            const token_t   edge_tok = edge.first;
-            const node_id_t child_id = edge.second;
-            if (child_id == INVALID_NODE) {
+            const std::vector<token_t> & edge_key = edge.first;
+            const node_id_t              child_id = edge.second;
+            if (child_id == INVALID_NODE || edge_key.size() != block_size_) {
                 return false;
             }
             const auto child_it = nodes_.find(child_id);
@@ -745,7 +762,8 @@ private:
                 return false;
             }
             const node & child = child_it->second;
-            if (child.tokens.empty() || child.tokens[0] != edge_tok) {
+            if (child.tokens.size() < block_size_ ||
+                !std::equal(edge_key.begin(), edge_key.end(), child.tokens.begin())) {
                 return false;
             }
             uint64_t child_ref = 0;

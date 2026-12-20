@@ -368,6 +368,172 @@ void test_eviction_lru_ordering_across_policies() {
     CHECK(tree.verify_invariants());
 }
 
+void test_intra_block_divergence_repro() {
+    server_radix_tree tree(4, 16);
+
+    const std::vector<server_radix_tree::token_t> seq_a = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const std::vector<server_radix_tree::token_t> seq_b = { 1, 2, 3, 4, 5, 60, 70, 80 };
+
+    const auto ins_a = tree.insert(seq_a, { 100, 101 });
+    CHECK(ins_a.ok);
+    CHECK(ins_a.inserted_blocks == 2);
+    CHECK(tree.verify_invariants());
+
+    const auto ins_b = tree.insert(seq_b, { 200, 201 });
+    CHECK(ins_b.ok);
+    CHECK(ins_b.reused_blocks == 1);
+    CHECK(ins_b.inserted_blocks == 1);
+    CHECK(ins_b.kv_block_ids == (std::vector<server_radix_tree::kv_block_id_t>{ 100, 201 }));
+    CHECK(tree.total_blocks() == 3);
+    CHECK(tree.verify_invariants());
+
+    const auto mb = tree.match_prefix(seq_b);
+    CHECK(mb.matched_tokens == 8);
+    CHECK(mb.kv_block_ids == (std::vector<server_radix_tree::kv_block_id_t>{ 100, 201 }));
+
+    const auto pa = tree.peek_prefix(seq_a);
+    CHECK(pa.matched_tokens == 8);
+    CHECK(pa.kv_block_ids == (std::vector<server_radix_tree::kv_block_id_t>{ 100, 101 }));
+    CHECK(tree.verify_invariants());
+
+    tree.set_max_blocks(0);
+    const auto freed = tree.evict_to_budget();
+    CHECK(freed.size() == 3);
+    const std::unordered_set<server_radix_tree::kv_block_id_t> freed_set(freed.begin(), freed.end());
+    CHECK(freed_set.count(100) == 1);
+    CHECK(freed_set.count(101) == 1);
+    CHECK(freed_set.count(201) == 1);
+    CHECK(tree.total_blocks() == 0);
+    CHECK(tree.node_count() == 0);
+    CHECK(tree.policy_count() == 0);
+    CHECK(tree.verify_invariants());
+
+    // Diverging inside block 0 directly under the policy root.
+    tree.set_max_blocks(16);
+    const std::vector<server_radix_tree::token_t> root_a = { 1, 2, 3, 4 };
+    const std::vector<server_radix_tree::token_t> root_b = { 1, 20, 30, 40 };
+    CHECK(tree.insert(root_a, { 300 }).ok);
+    CHECK(tree.insert(root_b, { 301 }).ok);
+    CHECK(tree.total_blocks() == 2);
+    CHECK(tree.peek_prefix(root_a).matched_tokens == 4);
+    CHECK(tree.peek_prefix(root_b).matched_tokens == 4);
+    CHECK(tree.verify_invariants());
+
+    tree.set_max_blocks(0);
+    const auto freed_root = tree.evict_to_budget();
+    CHECK(freed_root.size() == 2);
+    CHECK(tree.total_blocks() == 0);
+    CHECK(tree.node_count() == 0);
+    CHECK(tree.verify_invariants());
+}
+
+void test_fuzz_small_alphabet_1000_steps() {
+    const int32_t bs = 4;
+    const size_t  budget = 24;
+    server_radix_tree tree(bs, budget);
+
+    std::mt19937 rng(987654321u);
+    std::uniform_int_distribution<int> op_dist(0, 99);
+    std::uniform_int_distribution<int> fp_dist(0, 1);
+    std::uniform_int_distribution<int> len_blocks_dist(1, 5);
+    std::uniform_int_distribution<int> tail_tok_dist(0, bs - 1);
+    std::uniform_int_distribution<server_radix_tree::token_t> tok_dist(1, 3);
+
+    const std::vector<std::string> fps = { "sa0", "sa1" };
+    int64_t next_blk = 1;
+    std::vector<server_radix_tree::node_id_t> active_pins;
+    std::vector<server_radix_tree::node_id_t> known_nodes;
+
+    auto make_small_alpha_prompt = [&]() {
+        const size_t n_blocks = static_cast<size_t>(len_blocks_dist(rng));
+        const size_t tail     = static_cast<size_t>(tail_tok_dist(rng));
+        std::vector<server_radix_tree::token_t> toks(n_blocks * static_cast<size_t>(bs) + tail);
+        for (auto & t : toks) {
+            t = tok_dist(rng);
+        }
+        return toks;
+    };
+
+    for (int step = 0; step < 1000; ++step) {
+        const int op = op_dist(rng);
+        const std::string & fp = fps[static_cast<size_t>(fp_dist(rng))];
+
+        if (op < 45) {
+            const auto toks = make_small_alpha_prompt();
+            const size_t n_blocks = toks.size() / static_cast<size_t>(bs);
+            const auto blks = alloc_blocks(next_blk, n_blocks);
+            const auto ins = tree.insert(toks, blks, fp);
+            CHECK(ins.ok);
+            CHECK(ins.kv_block_ids.size() == n_blocks);
+            CHECK(ins.reused_blocks + ins.inserted_blocks == n_blocks);
+            CHECK(tree.peek_prefix(toks, fp).matched_tokens == n_blocks * static_cast<size_t>(bs));
+            if (ins.leaf_node != server_radix_tree::INVALID_NODE) {
+                known_nodes.push_back(ins.leaf_node);
+            }
+        } else if (op < 60) {
+            const auto toks = make_small_alpha_prompt();
+            const auto m = tree.match_prefix(toks, fp);
+            CHECK(m.matched_tokens == m.kv_block_ids.size() * static_cast<size_t>(bs));
+            if (m.matched_tokens == 0) {
+                CHECK(m.leaf_node == server_radix_tree::INVALID_NODE);
+            } else {
+                CHECK(m.leaf_node != server_radix_tree::INVALID_NODE);
+                CHECK(tree.get_node(m.leaf_node) != nullptr);
+                known_nodes.push_back(m.leaf_node);
+            }
+        } else if (op < 75) {
+            if (!known_nodes.empty()) {
+                std::uniform_int_distribution<size_t> idx_dist(0, known_nodes.size() - 1);
+                const auto nid = known_nodes[idx_dist(rng)];
+                const bool alive = (tree.get_node(nid) != nullptr);
+                const bool ok = tree.pin(nid);
+                CHECK(ok == alive);
+                if (ok) {
+                    active_pins.push_back(nid);
+                }
+            }
+        } else if (op < 87) {
+            if (!active_pins.empty()) {
+                std::uniform_int_distribution<size_t> idx_dist(0, active_pins.size() - 1);
+                const size_t idx = idx_dist(rng);
+                const auto nid = active_pins[idx];
+                active_pins[idx] = active_pins.back();
+                active_pins.pop_back();
+                CHECK(tree.unpin(nid));
+            }
+        } else {
+            const auto freed = tree.evict_to_budget();
+            if (tree.total_blocks() > budget) {
+                CHECK(tree.pinned_blocks() > 0);
+            }
+            for (const auto nid : active_pins) {
+                const auto * n = tree.get_node(nid);
+                CHECK(n != nullptr);
+                CHECK(n->ref_count > 0);
+            }
+            std::unordered_set<server_radix_tree::kv_block_id_t> unique_freed(freed.begin(), freed.end());
+            CHECK(unique_freed.size() == freed.size());
+        }
+
+        if (known_nodes.size() > 512) {
+            known_nodes.erase(known_nodes.begin(), known_nodes.begin() + 256);
+        }
+
+        CHECK(tree.verify_invariants());
+    }
+
+    for (const auto nid : active_pins) {
+        CHECK(tree.unpin(nid));
+    }
+    tree.set_max_blocks(0);
+    const auto final_freed = tree.evict_to_budget();
+    CHECK(tree.total_blocks() == 0);
+    CHECK(tree.node_count() == 0);
+    CHECK(tree.policy_count() == 0);
+    CHECK(tree.verify_invariants());
+    (void) final_freed;
+}
+
 void test_fuzz_2000_steps() {
     const int32_t bs = 16;
     const size_t  budget = 48;
@@ -505,6 +671,8 @@ int main() {
     test_policy_fingerprint_isolation();
     test_pin_unpin_cow_eviction();
     test_eviction_lru_ordering_across_policies();
+    test_intra_block_divergence_repro();
+    test_fuzz_small_alphabet_1000_steps();
     test_fuzz_2000_steps();
 
     if (g_failures > 0) {
