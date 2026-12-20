@@ -27444,6 +27444,16 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                             (op->src[0]->nb[2] % sb) != 0) {
                             return false;
                         }
+                    } else if (eff0 == vk_soa_layout::IQ4_NL_SB4) {
+                        // SB4 is k % 128 == 0 with k % 256 != 0 (e.g. k=896, 2688). The shared
+                        // else fallback below requires k % 256 == 0, which would reject exactly
+                        // the shapes this layout exists for; match ggml_vk_iq4_nl_shape_sb4_eligible.
+                        if ((op->src[0]->view_offs % sb) != 0 ||
+                            !ggml_vk_dim01_contiguous(op->src[0]) ||
+                            op->src[0]->ne[0] < 768 || (op->src[0]->ne[0] % 128) != 0 || (op->src[0]->ne[0] % 256) == 0 ||
+                            (op->src[0]->nb[2] % sb) != 0) {
+                            return false;
+                        }
                     } else {
                         const int64_t min_k = (eff0 == vk_soa_layout::Q1_0_SB8) ? 1024 : ((eff0 == vk_soa_layout::IQ4_XS_SB2 || eff0 == vk_soa_layout::MXFP4_SB16) ? 512 : 256);
                         const int64_t req_k = (eff0 == vk_soa_layout::Q1_0_SB8) ? 1024 : ((eff0 == vk_soa_layout::IQ4_XS_SB2 || eff0 == vk_soa_layout::MXFP4_SB16) ? 512 : 768);
@@ -27659,6 +27669,16 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                             (op->src[0]->ne[0] % 256) != 0 ||
                             ((op->src[0]->ne[0] * op->src[0]->ne[1]) % 1024) != 0 ||
                             (op->src[0]->nb[1] % 84u) != 0 || (op->src[0]->nb[2] % sb) != 0) {
+                            return false;
+                        }
+                    } else if (eff0 == vk_soa_layout::IQ4_NL_SB4) {
+                        // GET_ROWS twin of the MUL_MAT branch: admit SB4 (k % 128 == 0, k % 256 != 0)
+                        // instead of the k % 256 == 0 shared fallback below.
+                        if ((op->src[0]->view_offs % sb) != 0 ||
+                            (vk_tensor_offset(op->src[0]) + op->src[0]->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0 ||
+                            !ggml_vk_dim01_contiguous(op->src[0]) ||
+                            op->src[0]->ne[0] < 768 || (op->src[0]->ne[0] % 128) != 0 || (op->src[0]->ne[0] % 256) == 0 ||
+                            (op->src[0]->nb[1] % sb) != 0 || (op->src[0]->nb[2] % sb) != 0) {
                             return false;
                         }
                     } else {

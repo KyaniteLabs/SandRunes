@@ -15637,16 +15637,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, true,   72, 13, 2048));
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32,  4, 2, false, 202, 24,  512));
     }
-    // IQ4_NL_SB4 SoA (k % 128 == 0 && k % 256 != 0): the 4-block 72 B layout. k=768 and
-    // k=2688 must exercise every column regime, so n covers mul_mat_vec (n<=8),
-    // mul_mat_vecq, mul_mm and mul_mmq (n>=16).
-    for (int64_t k : {768, 2688}) {
-        for (int64_t n : {1, 4, 16, 64}) {
+    // IQ4_NL_SB4 SoA (k % 128 == 0 && k % 256 != 0): the 4-block 72 B layout. k=896 and
+    // k=2688 are both true SB4 shapes (896 % 256 == 128, 2688 % 256 == 128); k=768 would be
+    // 768 % 256 == 0 -> SB8, not SB4. n covers mul_mat_vec (n<=8), mul_mat_vecq, mul_mm and
+    // mul_mmq (n>=16).
+    for (int64_t k : {896, 2688}) {
+        for (int64_t n : {1, 2, 4, 8, 16, 64}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 1000, n, k, {1, 1}, {1, 1}));
         }
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 16, 4, true,  72, 13, k));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32,  4, 2, false, 202, 24, k));
     }
+    // GET_ROWS on true SB4 row lengths (896 % 256 == 128 and 2688 % 256 == 128).
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_IQ4_NL, 896, 64, 8, 1, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_IQ4_NL, 2688, 64, 8, 1, 1, false));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 64, 1,  512));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 64, 4, 1024));
     // permuted and broadcast src0/src1 for the 2 byte aligned types

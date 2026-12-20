@@ -29,10 +29,15 @@ Checks (all must pass):
   proof_7  Z3 model of the register/word disjunction (optional; skipped if z3 absent)
   proof_8  no block_iq4_nl_sb4* struct member is 16-byte aligned (uvec4/ivec4/vec4),
            which would round the std430 ArrayStride from 72 up to 80
+  proof_9  source-bound: ggml_backend_vk_device_supports_op explicitly ADMITS SB4
+           shapes in both the MUL_MAT(_ID) and GET_ROWS SoA blocks (ne[0] < 768,
+           ne[0] % 128 != 0, ne[0] % 256 == 0 -> reject), and the test-backend-ops
+           IQ4_NL_SB4 loop uses >= 2 true SB4 k values (no k=768) plus GET_ROWS.
 """
 
 import os
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -42,6 +47,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 SHADERS = os.path.join(REPO, "ggml", "src", "ggml-vulkan", "vulkan-shaders")
 HOST = os.path.join(REPO, "ggml", "src", "ggml-vulkan", "ggml-vulkan.cpp")
+TESTS = os.path.join(REPO, "tests", "test-backend-ops.cpp")
 
 SB4_STRIDE = 72
 SB4_QS_OFF = 0
@@ -334,6 +340,61 @@ def proof_7_z3():
     check("p7.stride_8_aligned", SB4_STRIDE % 8 == 0)
 
 
+def proof_9_supports_op_binding():
+    # Source-bound regression guard: the Vulkan host dispatch must explicitly ADMIT
+    # genuine SB4 shapes (ne[0] % 128 == 0 && ne[0] % 256 != 0, e.g. k=896/2688) in
+    # both the MUL_MAT(_ID) and GET_ROWS SoA blocks, instead of dropping them into the
+    # shared else branch, which requires ne[0] % 256 == 0 and would reject every SB4
+    # shape. A missing branch regresses llama-perplexity (attn_k/attn_v split to CPU).
+    def _read(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+
+    host = _read(HOST)
+    start = host.find("static bool ggml_backend_vk_device_supports_op(")
+    end = host.find("\n}\n", start)
+    check("p9.supports_op_located", start != -1 and end != -1 and (end - start) > 1000)
+    span = host[start:end] if start != -1 and end != -1 else ""
+
+    branch = "} else if (eff0 == vk_soa_layout::IQ4_NL_SB4) {"
+    bodies = []
+    pos = 0
+    while True:
+        p = span.find(branch, pos)
+        if p == -1:
+            break
+        stop = span.find("} else {", p)
+        bodies.append((p, span[p:stop]))
+        pos = p + 1
+    check("p9.sb4_branches_present", len(bodies) == 2, "found %d" % len(bodies))
+
+    req = ["op->src[0]->ne[0] < 768",
+           "(op->src[0]->ne[0] % 128) != 0",
+           "(op->src[0]->ne[0] % 256) == 0"]
+    for i, (_, body) in enumerate(bodies):
+        check("p9.branch_%d_rejects_non_sb4" % i, all(t in body for t in req))
+
+    mm_at = span.find("case GGML_OP_MUL_MAT:")
+    gr_at = span.find("case GGML_OP_GET_ROWS:")
+    check("p9.mm_and_getrows_cases_present", mm_at != -1 and gr_at != -1 and mm_at < gr_at)
+    if len(bodies) == 2 and mm_at != -1 and gr_at != -1:
+        mm_pos, gr_pos = bodies[0][0], bodies[1][0]
+        check("p9.mm_branch_in_mul_mat", mm_at < mm_pos < gr_at)
+        check("p9.getrows_branch_in_get_rows", gr_pos > gr_at)
+
+    tests = _read(TESTS)
+    idx = tests.find("IQ4_NL_SB4 SoA")
+    check("p9.test_section_present", idx != -1)
+    seg = tests[idx: idx + 2000] if idx != -1 else ""
+    m = re.search(r"for \(int64_t k : \{([^}]*)\}\)", seg)
+    kvals = [int(x) for x in re.findall(r"\d+", m.group(1))] if m else []
+    sb4 = [k for k in kvals if k >= 768 and (k % 128) == 0 and (k % 256) != 0]
+    check("p9.test_k_has_two_sb4", len(sb4) >= 2, "k=%s sb4=%s" % (kvals, sb4))
+    check("p9.test_k_all_true_sb4", len(sb4) == len(kvals) and len(kvals) >= 2, "k=%s" % kvals)
+    check("p9.test_no_768_as_sb4", 768 not in kvals)
+    check("p9.test_get_rows_896", "new test_get_rows(GGML_TYPE_IQ4_NL, 896," in tests)
+
+
 def main():
     proof_0_grounding()
     proof_1_std430_rule()
@@ -344,6 +405,7 @@ def main():
     proof_6_eligibility()
     proof_7_z3()
     proof_8_no_16b_member()
+    proof_9_supports_op_binding()
     total = len(PASS) + len(FAIL)
     for name in PASS:
         print("PASS %s" % name)
