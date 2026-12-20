@@ -171,10 +171,16 @@ jobs:
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
           cmake --build build-asan -j "$(nproc)" --target \
-            test-minicpm5-compounding-loop test-kv-cache test-server-component llama-server
+            test-minicpm5-compounding-loop test-kv-cache test-server-component \
+            test-llama-mmap test-server-prefix-cache test-speculative-policy \
+            test-moe-cache-policy llama-server
           ./build-asan/bin/test-kv-cache
           ./build-asan/bin/test-server-component
           ./build-asan/bin/test-minicpm5-compounding-loop
+          ./build-asan/bin/test-llama-mmap
+          ./build-asan/bin/test-server-prefix-cache models/ggml-vocab-llama-bpe.gguf
+          ./build-asan/bin/test-speculative-policy
+          ./build-asan/bin/test-moe-cache-policy
 
       - name: Live llama-server security & .kloop v3 regression (fail-closed)
         # Runs the offline, local-synthetic-GGUF live server tests against the freshly built

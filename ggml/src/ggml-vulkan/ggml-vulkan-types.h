@@ -998,6 +998,7 @@ struct vk_device_tunables {
     int8_t   l2_norm_subgroup_override    = -1;
     bool     disable_gdn_chunked          = false;
     bool     disable_gdn_chunk16          = false;
+    bool     disable_chunked_soa          = false;
     uint32_t keepalive_seconds            = 0u;
 };
 
@@ -2006,6 +2007,18 @@ struct ggml_backend_vk_buffer_context {
     std::condition_variable soa_cv;
     uint32_t soa_readers = 0; // Active host readers pinning PACKED ranges against unpack/overwrite
     std::map<size_t, vk_soa_range> soa_ranges; // [offset, end_offset) -> unified SoA layout + FSM state
+
+    // In-progress sequential AoS streaming of a base tensor's weight bytes (chunked upload).
+    // While a stream is active the device buffer holds PURE AoS bytes for the whole tensor and
+    // the tensor carries NONE provenance; only on the completing chunk is the tensor repacked
+    // in place into its SoA layout under a vk_soa_write_tx. A stream never marks a partially
+    // uploaded tensor SoA-ready, so no reader can ever observe mixed AoS/SoA bytes.
+    struct vk_soa_stream {
+        size_t        next_offset = 0; // AoS bytes received so far (sequential from 0)
+        size_t        total_bytes = 0; // ggml_nbytes(base)
+        vk_soa_layout layout      = vk_soa_layout::NONE;
+    };
+    std::map<size_t, vk_soa_stream> soa_streams; // base offset -> active sequential stream
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
         device(device),

@@ -390,6 +390,18 @@ struct llama_file::impl {
         return fp_win32_direct != INVALID_HANDLE_VALUE && alignment > 1;
     }
 
+    bool supports_direct_io_buffer(void * ptr, size_t len) const {
+        if (!has_direct_io()) {
+            return ptr != nullptr && len > 0;
+        }
+        if (ptr == nullptr) {
+            return false;
+        }
+        const uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
+        const uintptr_t aligned = (base + alignment - 1) & ~(static_cast<uintptr_t>(alignment) - 1);
+        return (aligned - base) + alignment <= len;
+    }
+
     ~impl() {
         if (fp_win32_direct != INVALID_HANDLE_VALUE) {
             CloseHandle(fp_win32_direct);
@@ -617,6 +629,34 @@ struct llama_file::impl {
         return fd != -1 && alignment > 1;
     }
 
+    bool supports_direct_io_buffer(void * ptr, size_t len) const {
+#ifdef __linux__
+        if (fd != -1 && alignment > 1) {
+            if (ptr == nullptr) {
+                return false;
+            }
+            const uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
+            const uintptr_t aligned = (base + alignment - 1) & ~(static_cast<uintptr_t>(alignment) - 1);
+            if ((aligned - base) + alignment > len) {
+                return false;
+            }
+            if (size < alignment) {
+                // file too small to issue a full aligned probe read
+                return true;
+            }
+            // Non-destructive O_DIRECT probe. pread() leaves the file offset
+            // unchanged, so tell()/lseek() state is preserved on any result.
+            errno = 0;
+            ssize_t ret = 0;
+            do {
+                ret = ::pread(fd, reinterpret_cast<void *>(aligned), alignment, 0);
+            } while (ret == -1 && errno == EINTR);
+            return ret >= 0;
+        }
+#endif
+        return ptr != nullptr && len > 0;
+    }
+
     ~impl() {
         if (fd != -1) {
             close(fd);
@@ -651,6 +691,7 @@ size_t llama_file::size() const { return pimpl->size; }
 
 size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
 bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
+bool llama_file::supports_direct_io_buffer(void * ptr, size_t len) const { return pimpl->supports_direct_io_buffer(ptr, len); }
 
 int llama_file::file_id() const {
 #ifdef _WIN32

@@ -51,14 +51,55 @@ CIRCUIT_BASE_TTL_S = 30.0
 CIRCUIT_MAX_TTL_S = 120.0
 PRIORITY_MAP = {"P0": 0, "P1": 1, "P2": 2}
 TOPOLOGY_CACHE_TTL_S = 5.0
+LAST_GOOD_TOPO_TTL_S = 30.0
 MAX_SSE_SUBSCRIBERS = 32
 MAX_STREAM_BYTES = 4 * 1024 * 1024
+MAX_INFERENCE_BODY_BYTES = 4 * 1024 * 1024
+MAX_CONTROL_BODY_BYTES = 512 * 1024
+MAX_ERROR_BODY_BYTES = 64 * 1024
 STREAM_DEADLINE_S = 300.0
 MAX_CONTROL_ENTRIES = 128
+ANTHROPIC_VERSION_DEFAULT = "2023-06-01"
+
+_ANTHROPIC_STOP_REASON_BY_FINISH = {
+    "stop": "end_turn",
+    "length": "max_tokens",
+    "tool_calls": "tool_use",
+    "tool_use": "tool_use",
+    "stop_sequence": "stop_sequence",
+}
 
 
 class _ClientDisconnected(Exception):
     """Internal signal when the downstream SSE client socket closes mid-stream."""
+
+
+class _NativeMessagesUnsupported(Exception):
+    """Selected backend returns 404/405 for native /v1/messages before first byte."""
+
+
+class _MessagesUpstreamError(Exception):
+    """Pass-through upstream HTTP error for native /v1/messages (not a fallback trigger)."""
+
+    def __init__(
+        self,
+        status: int,
+        headers: dict[str, str],
+        body: bytes,
+        *,
+        call_id: str = "",
+        node: str = "",
+        link_mode: str = "",
+        failover: str = "",
+    ) -> None:
+        super().__init__(f"upstream HTTP {status}")
+        self.status = int(status)
+        self.headers = dict(headers)
+        self.body = bytes(body)
+        self.call_id = call_id
+        self.node = node
+        self.link_mode = link_mode
+        self.failover = failover
 
 
 def _reject_json_constant(name: str) -> Any:
@@ -69,6 +110,19 @@ def _normalize_affinity_model(model: str) -> str:
     """Map placeholder model names to the generic KV-affinity bucket."""
     low = str(model or "").strip().lower()
     return "" if low in ("", "auto", "local", "default") else low
+
+
+def _node_model_match_rank(node: dict[str, Any], req_m: str) -> int:
+    """Return 2 on exact model match, 1 on substring match, 0 on mismatch."""
+    models_low = [str(m).lower() for m in (node.get("models") or [])]
+    active_low = str(node.get("active_model") or "").lower()
+    if req_m == active_low or req_m in models_low:
+        return 2
+    if any(req_m in m or m in req_m for m in models_low if m):
+        return 1
+    if active_low and (req_m in active_low or active_low in req_m):
+        return 1
+    return 0
 
 
 def _sanitize_text(value: Any, max_len: int = 160) -> str:
@@ -90,23 +144,121 @@ def _percentile(values: list[float], pct: float) -> float | None:
     return round(s[idx], 2)
 
 
-def compute_prefix_hash(messages: list[dict[str, Any]] | None) -> str:
-    """Stable SHA-256 prefix hash over system + first user message for KV-cache affinity."""
-    if not messages or not isinstance(messages, list):
+def _topology_has_serving(topo: dict[str, Any] | None) -> bool:
+    if not isinstance(topo, dict):
+        return False
+    nodes = topo.get("nodes")
+    if not isinstance(nodes, list):
+        return False
+    return any(
+        isinstance(n, dict) and n.get("role") == "serving" and n.get("online") for n in nodes
+    )
+
+
+def _affinity_value(value: Any, max_len: int) -> str:
+    if value is None:
         return ""
+    if isinstance(value, str):
+        return value[:max_len]
+    try:
+        encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    except (TypeError, ValueError):
+        encoded = str(value)
+    return encoded[:max_len]
+
+
+def compute_prefix_hash(
+    messages: list[dict[str, Any]] | None,
+    *,
+    system: Any = None,
+    tools: Any = None,
+) -> str:
+    """Stable SHA-256 prefix hash over system + first user message + tools for KV-cache affinity."""
     parts: list[str] = []
-    for msg in messages[:4]:
-        if not isinstance(msg, dict):
-            continue
-        role = str(msg.get("role") or "").strip().lower()
-        if role in ("system", "user"):
-            content = str(msg.get("content") or "")[:4096]
-            parts.append(f"{role}:{content}")
-            if role == "user":
-                break
+    if system is not None and system != "":
+        sys_s = _affinity_value(system, 8192)
+        if sys_s:
+            parts.append(f"system:{sys_s}")
+    if messages and isinstance(messages, list):
+        for msg in messages[:4]:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "").strip().lower()
+            if role in ("system", "user"):
+                content = _affinity_value(msg.get("content"), 4096)
+                parts.append(f"{role}:{content}")
+                if role == "user":
+                    break
+    if tools is not None and tools != []:
+        tools_s = _affinity_value(tools, 32768)
+        if tools_s:
+            parts.append(f"tools:{tools_s}")
     if not parts:
         return ""
     return hashlib.sha256("\n".join(parts).encode("utf-8", "replace")).hexdigest()[:24]
+
+
+def _merge_anthropic_usage(usage: Any, state: dict[str, int]) -> None:
+    """Fold Anthropic usage fields (including cache_read_input_tokens) into telemetry counters."""
+    if not isinstance(usage, dict):
+        return
+    mapping = (
+        ("input_tokens", "prompt_tokens"),
+        ("output_tokens", "completion_tokens"),
+        ("cache_read_input_tokens", "cached_tokens"),
+    )
+    for src, dst in mapping:
+        val = usage.get(src)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            state[dst] = max(state.get(dst, 0), val)
+
+
+def _capture_upstream_headers(resp: http.client.HTTPResponse) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for name in ("Content-Type", "anthropic-version", "anthropic-beta"):
+        val = resp.getheader(name)
+        if val:
+            out[name.lower()] = _sanitize_text(val, 160)
+    return out
+
+
+def _anthropic_stop_reason(finish_reason: str | None) -> str:
+    """Map an upstream OpenAI finish_reason to its Anthropic stop_reason verbatim-equivalent."""
+    return _ANTHROPIC_STOP_REASON_BY_FINISH.get(str(finish_reason or "").strip().lower(), "end_turn")
+
+
+def _anthropic_flat_text(content: Any) -> str:
+    """Flatten an Anthropic content field (plain string or content-block list) to text."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, dict) and isinstance(block.get("text"), str) and block.get("text"):
+            parts.append(str(block["text"]))
+    return "\n".join(parts)
+
+
+def anthropic_messages_to_openai(body: dict[str, Any]) -> list[dict[str, str]]:
+    """Translate an Anthropic /v1/messages body into OpenAI chat messages for
+    upstream mesh peers. System + first user text survive verbatim so the
+    KV-prefix affinity hash sees the same conversation the client sent."""
+    msgs: list[dict[str, str]] = []
+    sys_txt = _anthropic_flat_text(body.get("system"))
+    if sys_txt:
+        msgs.append({"role": "system", "content": sys_txt})
+    raw = body.get("messages")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("messages must be a non-empty array")
+    for m in raw:
+        if not isinstance(m, dict):
+            raise ValueError("each message must be an object")
+        role = str(m.get("role") or "").strip().lower()
+        if role not in ("user", "assistant"):
+            raise ValueError("message roles must be user or assistant")
+        msgs.append({"role": role, "content": _anthropic_flat_text(m.get("content"))})
+    return msgs
 
 
 class PriorityGate:
@@ -491,8 +643,6 @@ class MeshRouter:
             return None
         model_key = _normalize_affinity_model(model)
         keys = [(prefix_hash, model_key)]
-        if model_key:
-            keys.append((prefix_hash, ""))
         now = time.monotonic()
         with self._lock:
             for key in keys:
@@ -592,12 +742,11 @@ class MeshRouter:
             score -= 10.0
 
         req_m = requested_model.strip().lower()
-        models_low = [str(m).lower() for m in (node.get("models") or [])]
-        active_low = str(node.get("active_model") or "").lower()
         if req_m and req_m not in ("auto", "local", "default"):
-            if req_m == active_low or req_m in models_low:
+            match_rank = _node_model_match_rank(node, req_m)
+            if match_rank == 2:
                 score += 40.0
-            elif any(req_m in m or m in req_m for m in models_low if m):
+            elif match_rank == 1:
                 score += 20.0
 
         slots_tot = int(node.get("slots_total") or 0)
@@ -643,13 +792,18 @@ class MeshRouter:
         messages: list[dict[str, Any]] | None = None,
         requested_model: str = "",
         route: str = "default",
+        prefix_hash: str | None = None,
+        system: Any = None,
+        tools: Any = None,
     ) -> list[dict[str, Any]]:
-        prefix_hash = compute_prefix_hash(messages)
+        if prefix_hash is None:
+            prefix_hash = compute_prefix_hash(messages, system=system, tools=tools)
         prefix_nid = self.lookup_prefix_node(prefix_hash, requested_model)
         now = time.monotonic()
         scored: list[tuple[float, dict[str, Any]]] = []
         with self._lock:
             override_target = self.route_overrides.get(route.lower()) or self.route_overrides.get("default")
+        override_matched = False
         for node in nodes:
             sc = self.score_candidate(
                 node,
@@ -664,7 +818,16 @@ class MeshRouter:
                 override_target in ids or str(node.get("name") or "") == override_target
             ):
                 sc += 1000.0
+                override_matched = True
             scored.append((sc, node))
+        req_m = requested_model.strip().lower()
+        if req_m and req_m not in ("auto", "local", "default") and not override_matched:
+            exact = [pair for pair in scored if _node_model_match_rank(pair[1], req_m) == 2]
+            partial = [pair for pair in scored if _node_model_match_rank(pair[1], req_m) == 1]
+            if exact:
+                scored = exact
+            elif partial:
+                scored = partial
         scored.sort(key=lambda pair: -pair[0])
         return [n for _, n in scored]
 
@@ -735,6 +898,8 @@ class MeshRouter:
                 byte_cap = max(1, int(max_stream_bytes))
                 first_tok_ms: float | None = None
                 content_parts: list[str] = []
+                reasoning_parts: list[str] = []
+                upstream_finish = ""
                 stream_chunks = 0
                 stream_bytes = 0
                 prompt_toks = 0
@@ -758,7 +923,9 @@ class MeshRouter:
                         if quarantined:
                             raise ValueError("saved bearer token quarantined due to IP/scheme mismatch")
                     conn, from_pool = self.pool.acquire_ex(pinned, timeout_s=timeout_s)
-                    out_body = {**body, "model": model_use, "stream": True}
+                    stream_opts = dict(body["stream_options"]) if isinstance(body.get("stream_options"), dict) else {}
+                    stream_opts["include_usage"] = True
+                    out_body = {**body, "model": model_use, "stream": True, "stream_options": stream_opts}
                     raw_payload = json.dumps(out_body, ensure_ascii=True).encode("utf-8")
                     headers = {
                         "Content-Type": "application/json",
@@ -844,15 +1011,30 @@ class MeshRouter:
                                 cached_toks = int(pd.get("cached_tokens") or cached_toks)
                         choices = ev.get("choices")
                         if isinstance(choices, list) and choices:
-                            delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                            ch0 = choices[0] if isinstance(choices[0], dict) else {}
+                            fr = ch0.get("finish_reason")
+                            if isinstance(fr, str) and fr:
+                                upstream_finish = fr
+                            delta = ch0.get("delta") if isinstance(ch0, dict) else None
                             if isinstance(delta, dict):
                                 if first_tok_ms is None and (delta.get("content") or delta.get("reasoning_content")):
                                     first_tok_ms = (time.monotonic() - t0) * 1000.0
+                                has_tok = False
+                                r_txt = delta.get("reasoning_content")
+                                if isinstance(r_txt, str) and r_txt:
+                                    reasoning_parts.append(r_txt)
+                                    has_tok = True
+                                th_txt = delta.get("thinking")
+                                if isinstance(th_txt, str) and th_txt:
+                                    reasoning_parts.append(th_txt)
+                                    has_tok = True
                                 if delta.get("content"):
                                     if on_event is None:
                                         content_parts.append(str(delta["content"]))
-                                    stream_chunks += 1
+                                    has_tok = True
                                     emitted_any = True
+                                if has_tok:
+                                    stream_chunks += 1
                                 if on_event is not None:
                                     try:
                                         on_event(delta)
@@ -890,6 +1072,8 @@ class MeshRouter:
                         "link_mode": link_mode,
                         "failover": failover_tag,
                         "content": "".join(content_parts),
+                        "reasoning_content": "".join(reasoning_parts),
+                        "finish_reason": upstream_finish,
                         "usage": {
                             "prompt_tokens": prompt_toks,
                             "completion_tokens": comp_toks or eff_toks,
@@ -920,6 +1104,8 @@ class MeshRouter:
                         "link_mode": link_mode,
                         "failover": failover_tag,
                         "content": "",
+                        "reasoning_content": "".join(reasoning_parts),
+                        "finish_reason": upstream_finish,
                         "usage": {
                             "prompt_tokens": prompt_toks,
                             "completion_tokens": comp_toks or eff_toks,
@@ -941,6 +1127,422 @@ class MeshRouter:
                             pass
                     if conn is not None:
                         self.pool.discard(conn)
+            raise RuntimeError(f"all mesh candidates failed: {last_err}")
+        finally:
+            self.gate.release()
+
+    def stream_messages_routed(
+        self,
+        *,
+        nodes: list[dict[str, Any]],
+        body: dict[str, Any],
+        raw_body: bytes | None = None,
+        anthropic_version: str = ANTHROPIC_VERSION_DEFAULT,
+        anthropic_beta: str = "",
+        route: str = "auto",
+        priority: str = "P1",
+        client: str = "router",
+        on_stream_start: Callable[[dict[str, str], dict[str, str]], None] | None = None,
+        on_stream_chunk: Callable[[bytes], None] | None = None,
+        saved_path: Path | None = None,
+        timeout_s: float = 90.0,
+        trusted_only: bool = True,
+        max_stream_bytes: int = MAX_STREAM_BYTES,
+        stream_deadline_s: float = STREAM_DEADLINE_S,
+    ) -> dict[str, Any]:
+        """
+        Pass an Anthropic /v1/messages request through natively to a healthy mesh
+        peer's POST /v1/messages endpoint, preserving request fields, Anthropic
+        headers, SSE bytes and non-streaming JSON verbatim. Falls back to the
+        legacy OpenAI chat translation only via _NativeMessagesUnsupported when
+        the selected upstream answers HTTP 404/405 before first byte.
+        """
+        messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+        req_model = str(body.get("model") or "")
+        want_stream = bool(body.get("stream", False))
+        prompt_preview = ""
+        for msg in reversed(messages):
+            if isinstance(msg, dict) and str(msg.get("role") or "").lower() == "user":
+                prompt_preview = _anthropic_flat_text(msg.get("content"))[:96]
+                break
+        prefix_hash = compute_prefix_hash(
+            messages,
+            system=body.get("system"),
+            tools=body.get("tools"),
+        )
+        candidates = self.select_candidates(
+            [n for n in nodes if mesh.is_trusted_mesh_node(n)] if trusted_only else nodes,
+            messages=messages,
+            requested_model=req_model,
+            route=route,
+            prefix_hash=prefix_hash,
+        )
+        if not candidates:
+            raise RuntimeError("no healthy serving mesh nodes available")
+        if not self.gate.acquire(priority=priority, timeout_s=min(timeout_s, 30.0)):
+            raise RuntimeError("router concurrency queue timed out")
+        if isinstance(raw_body, (bytes, bytearray)) and len(raw_body) > 0:
+            raw_payload = bytes(raw_body)
+        else:
+            raw_payload = json.dumps(body, ensure_ascii=True).encode("utf-8")
+        try:
+            saved_by_id = {sp["id"]: sp for sp in mesh.load_saved_peers(saved_path)}
+            last_err = ""
+            last_upstream_error: _MessagesUpstreamError | None = None
+            primary_name = str(candidates[0].get("name") or candidates[0].get("host") or "")
+            for idx, cand in enumerate(candidates):
+                nid = str(cand.get("id") or "")
+                nname = str(cand.get("name") or cand.get("host") or "")
+                link_mode = str(cand.get("link_mode") or "unknown")
+                model_use = req_model if req_model and req_model != "auto" else (cand.get("active_model") or "local")
+                failover_tag = f"{primary_name}->{nname}" if idx > 0 else ""
+                call_id = self.hub.start_call(
+                    route=route,
+                    node_id=nid,
+                    node_name=nname,
+                    model=model_use,
+                    priority=priority,
+                    client=client,
+                    stream=want_stream,
+                    link_mode=link_mode,
+                    failover=failover_tag,
+                    prompt_preview=prompt_preview,
+                )
+                t0 = time.monotonic()
+                stream_deadline = t0 + max(0.05, float(stream_deadline_s))
+                byte_cap = max(1, int(max_stream_bytes))
+                first_tok_ms: float | None = None
+                stream_chunks = 0
+                stream_bytes = 0
+                usage_counts = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+                emitted_any = False
+                meta = {
+                    "call_id": call_id,
+                    "node": nname,
+                    "link_mode": link_mode,
+                    "failover": failover_tag,
+                }
+                conn: http.client.HTTPConnection | None = None
+                resp: http.client.HTTPResponse | None = None
+                pinned: dict[str, Any] | None = None
+                from_pool = False
+                try:
+                    pinned = mesh.resolve_and_pin_mesh_host(
+                        str(cand["host"]),
+                        int(cand["port"]),
+                        scheme=str(cand.get("scheme", "http")),
+                    )
+                    token = None
+                    sp = saved_by_id.get(nid)
+                    if sp and sp.get("token"):
+                        token, quarantined = mesh._token_allowed_for_pinned(sp, pinned)
+                        if quarantined:
+                            raise ValueError("saved bearer token quarantined due to IP/scheme mismatch")
+                    conn, from_pool = self.pool.acquire_ex(pinned, timeout_s=timeout_s)
+                    headers = {
+                        "Content-Type": "application/json",
+                        "Accept": "text/event-stream" if want_stream else "application/json",
+                        "Content-Length": str(len(raw_payload)),
+                        "Connection": "keep-alive",
+                    }
+                    if anthropic_version:
+                        headers["anthropic-version"] = _sanitize_text(anthropic_version, 64)
+                    if anthropic_beta:
+                        headers["anthropic-beta"] = _sanitize_text(anthropic_beta, 160)
+                    if pinned["pinned_ip"] != pinned["host"]:
+                        headers["Host"] = pinned["host_header"]
+                    if token:
+                        headers["Authorization"] = f"Bearer {token}"
+                    try:
+                        conn.request("POST", "/v1/messages", body=raw_payload, headers=headers)
+                        resp = conn.getresponse()
+                    except (OSError, http.client.HTTPException):
+                        if not from_pool:
+                            raise
+                        self.pool.discard(conn)
+                        conn = mesh.open_connection_for_pinned(pinned, timeout_s=timeout_s)
+                        from_pool = False
+                        conn.request("POST", "/v1/messages", body=raw_payload, headers=headers)
+                        resp = conn.getresponse()
+                    status_code = resp.status
+                    up_headers = _capture_upstream_headers(resp)
+                    if status_code in (404, 405):
+                        resp.close()
+                        resp = None
+                        self.pool.discard(conn)
+                        conn = None
+                        self.hub.finish_call(
+                            call_id,
+                            status=status_code,
+                            error="native_messages_unsupported",
+                        )
+                        raise _NativeMessagesUnsupported(
+                            f"mesh peer {nname} does not support native /v1/messages (HTTP {status_code})"
+                        )
+                    if status_code >= 400:
+                        err_body = b""
+                        has_body = bool(resp.chunked) or (resp.length is not None and resp.length > 0)
+                        if has_body:
+                            try:
+                                if conn.sock is not None:
+                                    conn.sock.settimeout(1.0)
+                            except OSError:
+                                pass
+                            try:
+                                err_body = resp.read(MAX_ERROR_BODY_BYTES)
+                            except (OSError, http.client.HTTPException):
+                                err_body = b""
+                        resp.close()
+                        resp = None
+                        self.pool.discard(conn)
+                        conn = None
+                        self.hub.finish_call(
+                            call_id,
+                            status=status_code,
+                            error=err_body[:120].decode("utf-8", "replace"),
+                        )
+                        up_err = _MessagesUpstreamError(
+                            status_code,
+                            up_headers,
+                            err_body,
+                            call_id=call_id,
+                            node=nname,
+                            link_mode=link_mode,
+                            failover=failover_tag,
+                        )
+                        if status_code >= 500:
+                            last_err = f"upstream HTTP {status_code}"
+                            self.record_failure(nid, last_err)
+                            last_upstream_error = up_err
+                            continue
+                        raise up_err
+                    if want_stream:
+                        started_stream = False
+                        saw_message_stop = False
+                        pending_event = ""
+                        while True:
+                            rem = stream_deadline - time.monotonic()
+                            if rem <= 0.0:
+                                raise OSError("stream deadline exceeded")
+                            if conn.sock is not None:
+                                try:
+                                    conn.sock.settimeout(min(float(timeout_s), max(0.05, rem)))
+                                except OSError:
+                                    pass
+                            line = resp.readline(65536)
+                            if not line:
+                                break
+                            stream_bytes += len(line)
+                            if stream_bytes > byte_cap:
+                                raise OSError("stream byte limit exceeded")
+                            if not started_stream:
+                                if on_stream_start is not None:
+                                    try:
+                                        on_stream_start(up_headers, meta)
+                                    except OSError as exc:
+                                        raise _ClientDisconnected(str(exc)) from exc
+                                started_stream = True
+                            if on_stream_chunk is not None:
+                                try:
+                                    on_stream_chunk(line)
+                                except OSError as exc:
+                                    raise _ClientDisconnected(str(exc)) from exc
+                                emitted_any = True
+                            text = line.decode("utf-8", "replace").strip()
+                            if text.startswith("event:"):
+                                pending_event = text[6:].strip()
+                                continue
+                            if text.startswith("data:"):
+                                data_s = text[5:].strip()
+                                try:
+                                    ev = json.loads(data_s)
+                                except ValueError:
+                                    ev = None
+                                if isinstance(ev, dict):
+                                    ev_type = str(ev.get("type") or pending_event or "").strip()
+                                    if ev_type == "message_start":
+                                        msg_obj = ev.get("message")
+                                        if isinstance(msg_obj, dict):
+                                            _merge_anthropic_usage(msg_obj.get("usage"), usage_counts)
+                                    elif ev_type == "message_delta":
+                                        _merge_anthropic_usage(ev.get("usage"), usage_counts)
+                                    elif ev_type == "content_block_delta":
+                                        delta = ev.get("delta")
+                                        if isinstance(delta, dict):
+                                            piece = delta.get("text") or delta.get("thinking") or delta.get("partial_json") or ""
+                                            if isinstance(piece, str) and piece:
+                                                if first_tok_ms is None:
+                                                    first_tok_ms = (time.monotonic() - t0) * 1000.0
+                                                stream_chunks += 1
+                                    elif ev_type == "message_stop":
+                                        saw_message_stop = True
+                                continue
+                            if text == "" and saw_message_stop:
+                                break
+                        if not started_stream:
+                            if on_stream_start is not None:
+                                try:
+                                    on_stream_start(up_headers, meta)
+                                except OSError as exc:
+                                    raise _ClientDisconnected(str(exc)) from exc
+                            started_stream = True
+                        mesh.drain_and_release_pooled_conn(
+                            self.pool,
+                            pinned,
+                            conn,
+                            resp,
+                            reusable=True,
+                        )
+                        conn = None
+                        resp = None
+                        lat_ms = (time.monotonic() - t0) * 1000.0
+                        prompt_toks = usage_counts["prompt_tokens"]
+                        comp_toks = usage_counts["completion_tokens"]
+                        cached_toks = usage_counts["cached_tokens"]
+                        eff_toks = comp_toks if comp_toks > 0 else stream_chunks
+                        tps = (eff_toks / max(0.001, (lat_ms - (first_tok_ms or 0.0)) / 1000.0)) if eff_toks > 0 else None
+                        self.record_success(nid, prefix_hash=prefix_hash, model=model_use)
+                        finished = self.hub.finish_call(
+                            call_id,
+                            status=200,
+                            ttft_ms=first_tok_ms,
+                            latency_ms=lat_ms,
+                            tok_per_sec=tps,
+                            prompt_tokens=prompt_toks,
+                            completion_tokens=eff_toks,
+                            cached_tokens=cached_toks,
+                        )
+                        return {
+                            "ok": True,
+                            "native": True,
+                            "streaming": True,
+                            "call_id": call_id,
+                            "node_id": nid,
+                            "node": nname,
+                            "model": model_use,
+                            "link_mode": link_mode,
+                            "failover": failover_tag,
+                            "usage": {
+                                "prompt_tokens": prompt_toks,
+                                "completion_tokens": comp_toks or eff_toks,
+                                "cached_tokens": cached_toks,
+                            },
+                            "telemetry": finished,
+                        }
+                    body_buf = bytearray()
+                    while True:
+                        rem = stream_deadline - time.monotonic()
+                        if rem <= 0.0:
+                            raise OSError("stream deadline exceeded")
+                        if conn.sock is not None:
+                            try:
+                                conn.sock.settimeout(min(float(timeout_s), max(0.05, rem)))
+                            except OSError:
+                                pass
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        body_buf.extend(chunk)
+                        if len(body_buf) > byte_cap:
+                            raise OSError("stream byte limit exceeded")
+                    out_body = bytes(body_buf)
+                    mesh.drain_and_release_pooled_conn(
+                        self.pool,
+                        pinned,
+                        conn,
+                        resp,
+                        reusable=True,
+                    )
+                    conn = None
+                    resp = None
+                    try:
+                        parsed = json.loads(out_body.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        _merge_anthropic_usage(parsed.get("usage"), usage_counts)
+                    lat_ms = (time.monotonic() - t0) * 1000.0
+                    prompt_toks = usage_counts["prompt_tokens"]
+                    comp_toks = usage_counts["completion_tokens"]
+                    cached_toks = usage_counts["cached_tokens"]
+                    self.record_success(nid, prefix_hash=prefix_hash, model=model_use)
+                    finished = self.hub.finish_call(
+                        call_id,
+                        status=200,
+                        latency_ms=lat_ms,
+                        prompt_tokens=prompt_toks,
+                        completion_tokens=comp_toks,
+                        cached_tokens=cached_toks,
+                    )
+                    return {
+                        "ok": True,
+                        "native": True,
+                        "streaming": False,
+                        "status": 200,
+                        "headers": up_headers,
+                        "body": out_body,
+                        "call_id": call_id,
+                        "node_id": nid,
+                        "node": nname,
+                        "model": model_use,
+                        "link_mode": link_mode,
+                        "failover": failover_tag,
+                        "usage": {
+                            "prompt_tokens": prompt_toks,
+                            "completion_tokens": comp_toks,
+                            "cached_tokens": cached_toks,
+                        },
+                        "telemetry": finished,
+                    }
+                except _NativeMessagesUnsupported:
+                    raise
+                except _MessagesUpstreamError:
+                    raise
+                except _ClientDisconnected:
+                    lat_ms = (time.monotonic() - t0) * 1000.0
+                    prompt_toks = usage_counts["prompt_tokens"]
+                    comp_toks = usage_counts["completion_tokens"]
+                    cached_toks = usage_counts["cached_tokens"]
+                    eff_toks = comp_toks if comp_toks > 0 else stream_chunks
+                    finished = self.hub.finish_call(
+                        call_id,
+                        status=499,
+                        ttft_ms=first_tok_ms,
+                        latency_ms=lat_ms,
+                        prompt_tokens=prompt_toks,
+                        completion_tokens=eff_toks,
+                        cached_tokens=cached_toks,
+                        error="client_disconnected",
+                    )
+                    return {
+                        "ok": False,
+                        "client_disconnected": True,
+                        "native": True,
+                        "streaming": want_stream,
+                        "call_id": call_id,
+                        "node_id": nid,
+                        "node": nname,
+                        "model": model_use,
+                        "link_mode": link_mode,
+                        "failover": failover_tag,
+                        "telemetry": finished,
+                    }
+                except (OSError, http.client.HTTPException, ValueError) as exc:
+                    last_err = _sanitize_text(exc, 120)
+                    self.record_failure(nid, last_err)
+                    self.hub.finish_call(call_id, status=502, error=last_err)
+                    if emitted_any:
+                        raise RuntimeError(f"stream interrupted on {nname}: {last_err}") from exc
+                finally:
+                    if resp is not None:
+                        try:
+                            resp.close()
+                        except OSError:
+                            pass
+                    if conn is not None:
+                        self.pool.discard(conn)
+            if last_upstream_error is not None:
+                raise last_upstream_error
             raise RuntimeError(f"all mesh candidates failed: {last_err}")
         finally:
             self.gate.release()
@@ -972,11 +1574,23 @@ class SandruneRouterHTTPServer(http.server.ThreadingHTTPServer):
         self._topology_lock = threading.Lock()
         self._topology_cache: dict[str, Any] | None = None
         self._topology_cache_at = 0.0
+        self._topology_last_good: dict[str, Any] | None = None
+        self._topology_last_good_at = 0.0
         self._shutdown_event = threading.Event()
         super().__init__(server_address, _RouterRequestHandler)
 
     def get_topology(self, refresh: bool = False) -> dict[str, Any]:
-        """Return a short-lived cached mesh topology (5s) to de-storm discovery."""
+        """Return a short-lived cached mesh topology (5s) to de-storm discovery.
+
+        The default 0.8s per-peer probe window can transiently mark a live
+        tailnet peer offline, so a fresh discovery that finds zero serving
+        online nodes while a recent snapshot still had healthy peers is
+        retried once and, if it still comes back empty, the last known-good
+        snapshot is served for up to LAST_GOOD_TOPO_TTL_S instead of failing
+        live inference with a spurious 503. The fallback stays bounded: past
+        the TTL (or after any control-plane invalidation) the honest empty
+        topology is returned again.
+        """
         now = time.monotonic()
         with self._topology_lock:
             if (
@@ -985,7 +1599,23 @@ class SandruneRouterHTTPServer(http.server.ThreadingHTTPServer):
                 and (now - self._topology_cache_at) < TOPOLOGY_CACHE_TTL_S
             ):
                 return self._topology_cache
+            last_good = self._topology_last_good
+            last_good_at = self._topology_last_good_at
         topo = mesh.discover_mesh_topology()
+        if (
+            not _topology_has_serving(topo)
+            and last_good is not None
+            and (time.monotonic() - last_good_at) <= LAST_GOOD_TOPO_TTL_S
+        ):
+            # Probable transient probe flap on a live peer: retry discovery
+            # once before trusting the empty result.
+            topo = mesh.discover_mesh_topology()
+        if _topology_has_serving(topo):
+            with self._topology_lock:
+                self._topology_last_good = topo
+                self._topology_last_good_at = time.monotonic()
+        elif last_good is not None and (time.monotonic() - last_good_at) <= LAST_GOOD_TOPO_TTL_S:
+            topo = last_good
         with self._topology_lock:
             self._topology_cache = topo
             self._topology_cache_at = time.monotonic()
@@ -995,6 +1625,10 @@ class SandruneRouterHTTPServer(http.server.ThreadingHTTPServer):
         with self._topology_lock:
             self._topology_cache = None
             self._topology_cache_at = 0.0
+            # A control-plane change (drain/override/circuit clear) must not be
+            # masked by a stale last-known-good snapshot.
+            self._topology_last_good = None
+            self._topology_last_good_at = 0.0
 
     def get_tailnet_dns_name(self) -> str | None:
         """Lazy-refresh the self Tailnet MagicDNS name (retry at most every 60s)."""
@@ -1036,6 +1670,26 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_bytes(
+        self,
+        code: int,
+        body: bytes,
+        *,
+        content_type: str = "application/json; charset=utf-8",
+        extra: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", _sanitize_text(content_type, 160) or "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if extra:
+            for k, v in extra.items():
+                self.send_header(_sanitize_text(k, 64), _sanitize_text(v, 160))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _check_auth(self) -> tuple[int, dict[str, Any]] | None:
         srv: SandruneRouterHTTPServer = self.server  # type: ignore[assignment]
         peer_ip = str(self.client_address[0] or "").split("%", 1)[0]
@@ -1050,9 +1704,12 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
         if srv.auth_throttle.is_throttled(peer_ip):
             return 403, {"error": "auth_throttled"}
         auth = (self.headers.get("Authorization") or "").strip()
-        if not auth.startswith("Bearer "):
-            return 401, {"error": "unauthorized"}
-        provided = auth[7:].strip()
+        if auth.startswith("Bearer "):
+            provided = auth[7:].strip()
+        else:
+            provided = (self.headers.get("x-api-key") or "").strip()
+            if not provided:
+                return 401, {"error": "unauthorized"}
         if not provided or not hmac.compare_digest(provided, srv.auth_token):
             srv.auth_throttle.record_failure(peer_ip)
             return 401, {"error": "unauthorized"}
@@ -1091,6 +1748,11 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             return 403, "forbidden_host"
         bound_host = str(srv.server_address[0]).strip().lower().strip("[]")
         allowed_hosts = {bound_host, "127.0.0.1", "::1", "localhost"} if bound_host in ("127.0.0.1", "::1", "localhost") else {bound_host}
+        peer_ip = str(self.client_address[0]).strip().lower().strip("[]") if getattr(self, "client_address", None) else ""
+        if peer_ip.startswith("::ffff:"):
+            peer_ip = peer_ip[7:]
+        if peer_ip in ("127.0.0.1", "::1", bound_host):
+            allowed_hosts.update({"127.0.0.1", "::1", "localhost"})
         if srv.tailnet_only:
             dns_name = srv.get_tailnet_dns_name()
             if dns_name:
@@ -1135,6 +1797,25 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             snap = srv.router.hub.snapshot_payload()
             snap["control"] = srv.router.control_state()
             self._send_json(200, snap)
+            return
+        if path == "/v1/mesh/status":
+            topo = dict(srv.get_topology())
+            nodes: list[dict[str, Any]] = list(topo.get("nodes") or [])
+            serving_online = any(
+                n.get("role") == "serving" and n.get("online") for n in nodes
+            )
+            default_model: str | None = None
+            for n in nodes:
+                if n.get("role") == "serving" and n.get("online") and n.get("active_model") is not None:
+                    default_model = n.get("active_model")
+                    break
+            self._send_json(200, {
+                "status": "ok",
+                "serving_online": serving_online,
+                "nodes": nodes,
+                "default_model": default_model,
+                "ts": topo.get("generated_at"),
+            })
             return
         if path == "/v1/models":
             topo = srv.get_topology()
@@ -1195,7 +1876,13 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid_content_length"})
             return
         length = int(raw_len)
-        if length <= 0 or length > 512 * 1024:
+        if path in ("/v1/messages", "/v1/chat/completions"):
+            body_limit = MAX_INFERENCE_BODY_BYTES
+        elif path == "/v1/mesh/control":
+            body_limit = MAX_CONTROL_BODY_BYTES
+        else:
+            body_limit = MAX_CONTROL_BODY_BYTES
+        if length <= 0 or length > body_limit:
             self._send_json(400, {"error": "invalid_body_size"})
             return
         try:
@@ -1296,17 +1983,339 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             }
             if res.get("failover"):
                 extra["X-Sandrune-Failover"] = _sanitize_text(res["failover"], 96)
+            msg: dict[str, Any] = {"role": "assistant", "content": res["content"]}
+            if res.get("reasoning_content"):
+                msg["reasoning_content"] = res["reasoning_content"]
             self._send_json(200, {
                 "id": res["call_id"],
                 "object": "chat.completion",
                 "model": res["model"],
                 "choices": [{
                     "index": 0,
-                    "message": {"role": "assistant", "content": res["content"]},
-                    "finish_reason": "stop",
+                    "message": msg,
+                    "finish_reason": res["finish_reason"] or "stop",
                 }],
                 "usage": res["usage"],
             }, extra=extra)
+            return
+        if path == "/v1/messages":
+            # Anthropic Messages API ingress: translate the request to the same
+            # OpenAI chat pipeline used by /v1/chat/completions (auth, 512 KiB
+            # body cap, origin checks, priority gate, keep-alive pooling and
+            # bounded drain all shared), then translate the response back.
+            # Prefix affinity hashes the translated system + messages.
+            def _anth_err(code: int, etype: str, message: str) -> None:
+                self._send_json(code, {"type": "error", "error": {"type": etype, "message": _sanitize_text(message, 200)}})
+
+            model = str(body.get("model") or "").strip()
+            if not model:
+                _anth_err(400, "invalid_request_error", "model is required")
+                return
+            max_tokens = body.get("max_tokens")
+            if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+                _anth_err(400, "invalid_request_error", "max_tokens must be a positive integer")
+                return
+            try:
+                openai_msgs = anthropic_messages_to_openai(body)
+            except ValueError as exc:
+                _anth_err(400, "invalid_request_error", str(exc))
+                return
+            openai_body: dict[str, Any] = {"model": model, "messages": openai_msgs, "max_tokens": int(max_tokens)}
+            for passthrough in ("temperature", "top_p"):
+                val = body.get(passthrough)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    openai_body[passthrough] = val
+            stop_seqs = body.get("stop_sequences")
+            if isinstance(stop_seqs, list) and stop_seqs and all(isinstance(s, str) and s for s in stop_seqs):
+                openai_body["stop"] = [str(s) for s in stop_seqs][:4]
+            if isinstance(body.get("chat_template_kwargs"), dict):
+                openai_body["chat_template_kwargs"] = dict(body["chat_template_kwargs"])
+            thinking = body.get("thinking")
+            if isinstance(thinking, dict):
+                openai_body["thinking"] = thinking
+                t_type = str(thinking.get("type") or "").strip().lower()
+                if t_type == "enabled":
+                    raw_budget = thinking.get("budget_tokens", 10000)
+                    budget = max(0, int(raw_budget)) if isinstance(raw_budget, int) and not isinstance(raw_budget, bool) else 10000
+                    openai_body["thinking_budget_tokens"] = budget
+                    openai_body["reasoning_budget_tokens"] = budget
+                elif t_type == "disabled":
+                    openai_body["thinking_budget_tokens"] = 0
+                    openai_body["reasoning_budget_tokens"] = 0
+                    ctk = dict(openai_body.get("chat_template_kwargs") or {})
+                    ctk["enable_thinking"] = False
+                    openai_body["chat_template_kwargs"] = ctk
+            output_cfg = body.get("output_config")
+            if isinstance(output_cfg, dict):
+                effort = output_cfg.get("effort")
+                if isinstance(effort, str) and effort.strip():
+                    openai_body["reasoning_effort"] = effort.strip()
+            topo = srv.get_topology()
+            route = self.headers.get("X-Mesh-Route") or "auto"
+            prio = self.headers.get("X-Mesh-Priority") or "P1"
+            client = self.headers.get("X-Mesh-Client") or "api"
+            anth_version = _sanitize_text(self.headers.get("anthropic-version") or ANTHROPIC_VERSION_DEFAULT, 32)
+            anth_beta_hdr = self.headers.get("anthropic-beta") or ""
+            anth_beta = _sanitize_text(anth_beta_hdr, 160) if anth_beta_hdr else ""
+            native_stream = {"started": False}
+
+            def _native_start(up_hdrs: dict[str, str], meta: dict[str, str]) -> None:
+                if native_stream["started"]:
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", up_hdrs.get("content-type") or "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                resp_ver = up_hdrs.get("anthropic-version") or anth_version
+                self.send_header("anthropic-version", _sanitize_text(resp_ver, 32))
+                resp_beta = up_hdrs.get("anthropic-beta") or anth_beta
+                if resp_beta:
+                    self.send_header("anthropic-beta", _sanitize_text(resp_beta, 160))
+                self.send_header("X-Sandrune-Node", _sanitize_text(meta.get("node", ""), 64))
+                self.send_header("X-Sandrune-Call-Id", _sanitize_text(meta.get("call_id", ""), 48))
+                self.send_header("X-Sandrune-Link", _sanitize_text(meta.get("link_mode", ""), 24))
+                if meta.get("failover"):
+                    self.send_header("X-Sandrune-Failover", _sanitize_text(meta["failover"], 96))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                native_stream["started"] = True
+
+            def _native_chunk(data: bytes) -> None:
+                self.wfile.write(data)
+                self.wfile.flush()
+
+            try:
+                native_res = srv.router.stream_messages_routed(
+                    nodes=topo["nodes"],
+                    body=body,
+                    raw_body=raw,
+                    anthropic_version=anth_version,
+                    anthropic_beta=anth_beta,
+                    route=route,
+                    priority=prio,
+                    client=client,
+                    on_stream_start=_native_start,
+                    on_stream_chunk=_native_chunk,
+                )
+            except _NativeMessagesUnsupported:
+                native_res = None
+            except _MessagesUpstreamError as exc:
+                extra_err = {
+                    "anthropic-version": _sanitize_text(exc.headers.get("anthropic-version") or anth_version, 32),
+                    "X-Sandrune-Node": _sanitize_text(exc.node, 64),
+                    "X-Sandrune-Call-Id": _sanitize_text(exc.call_id, 48),
+                    "X-Sandrune-Link": _sanitize_text(exc.link_mode, 24),
+                }
+                if exc.failover:
+                    extra_err["X-Sandrune-Failover"] = _sanitize_text(exc.failover, 96)
+                if exc.headers.get("anthropic-beta") or anth_beta:
+                    extra_err["anthropic-beta"] = _sanitize_text(
+                        exc.headers.get("anthropic-beta") or anth_beta, 160
+                    )
+                self._send_bytes(
+                    exc.status,
+                    exc.body,
+                    content_type=exc.headers.get("content-type") or "application/json; charset=utf-8",
+                    extra=extra_err,
+                )
+                return
+            except RuntimeError as exc:
+                if native_stream["started"]:
+                    try:
+                        frame = (
+                            "event: error\ndata: "
+                            + json.dumps(
+                                {"type": "error", "error": {"type": "api_error", "message": _sanitize_text(exc, 160)}},
+                                ensure_ascii=True,
+                            )
+                            + "\n\n"
+                        )
+                        self.wfile.write(frame.encode("utf-8"))
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                else:
+                    _anth_err(503, "api_error", _sanitize_text(exc, 160))
+                return
+            except OSError:
+                if not native_stream["started"]:
+                    _anth_err(503, "api_error", "stream_failed")
+                return
+            if native_res is not None:
+                if native_res.get("client_disconnected"):
+                    return
+                if native_res.get("streaming"):
+                    return
+                native_hdrs = native_res.get("headers") or {}
+                extra_native = {
+                    "anthropic-version": _sanitize_text(native_hdrs.get("anthropic-version") or anth_version, 32),
+                    "X-Sandrune-Node": _sanitize_text(native_res["node"], 64),
+                    "X-Sandrune-Call-Id": _sanitize_text(native_res["call_id"], 48),
+                    "X-Sandrune-Link": _sanitize_text(native_res["link_mode"], 24),
+                }
+                if native_hdrs.get("anthropic-beta") or anth_beta:
+                    extra_native["anthropic-beta"] = _sanitize_text(
+                        native_hdrs.get("anthropic-beta") or anth_beta, 160
+                    )
+                if native_res.get("failover"):
+                    extra_native["X-Sandrune-Failover"] = _sanitize_text(native_res["failover"], 96)
+                self._send_bytes(
+                    200,
+                    native_res["body"],
+                    content_type=native_hdrs.get("content-type") or "application/json; charset=utf-8",
+                    extra=extra_native,
+                )
+                return
+            if not bool(body.get("stream", False)):
+                try:
+                    res = srv.router.stream_chat_routed(
+                        nodes=topo["nodes"],
+                        body=openai_body,
+                        route=route,
+                        priority=prio,
+                        client=client,
+                    )
+                except RuntimeError as exc:
+                    _anth_err(503, "api_error", _sanitize_text(exc, 160))
+                    return
+                content_blocks: list[dict[str, Any]] = []
+                if res.get("reasoning_content"):
+                    content_blocks.append({"type": "thinking", "thinking": res["reasoning_content"]})
+                if res.get("content"):
+                    content_blocks.append({"type": "text", "text": res["content"]})
+                usage = res["usage"]
+                extra = {
+                    "anthropic-version": anth_version,
+                    "X-Sandrune-Node": _sanitize_text(res["node"], 64),
+                    "X-Sandrune-Call-Id": _sanitize_text(res["call_id"], 48),
+                    "X-Sandrune-Link": _sanitize_text(res["link_mode"], 24),
+                }
+                if res.get("failover"):
+                    extra["X-Sandrune-Failover"] = _sanitize_text(res["failover"], 96)
+                self._send_json(200, {
+                    "id": f"msg_{res['call_id']}",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": res["model"],
+                    "content": content_blocks,
+                    "stop_reason": _anthropic_stop_reason(res["finish_reason"]),
+                    "stop_sequence": None,
+                    "usage": {
+                        "input_tokens": int(usage.get("prompt_tokens") or 0),
+                        "output_tokens": int(usage.get("completion_tokens") or 0),
+                    },
+                }, extra=extra)
+                return
+            stream_state: dict[str, Any] = {"sent": False, "open_kind": "", "open_idx": 0, "next_idx": 0}
+            msg_id = f"msg_{int(time.time())}-{_sanitize_text(client, 24) or 'api'}"
+
+            def _sse(event_type: str, payload: dict[str, Any]) -> None:
+                self.wfile.write(
+                    f"event: {event_type}\ndata: ".encode("ascii")
+                    + json.dumps(payload, ensure_ascii=True, allow_nan=False).encode("utf-8")
+                    + b"\n\n"
+                )
+                self.wfile.flush()
+
+            def _ensure_sse_headers() -> None:
+                if stream_state["sent"]:
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("anthropic-version", anth_version)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                _sse("message_start", {
+                    "type": "message_start",
+                    "message": {
+                        "id": msg_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": model,
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 0, "output_tokens": 0},
+                    },
+                })
+                stream_state["sent"] = True
+
+            def _sse_close_open() -> None:
+                if stream_state["open_kind"]:
+                    _sse("content_block_stop", {"type": "content_block_stop", "index": stream_state["open_idx"]})
+                    stream_state["open_kind"] = ""
+
+            def _emit(delta: dict[str, Any]) -> None:
+                r_txt = delta.get("reasoning_content")
+                th_txt = delta.get("thinking")
+                c_txt = delta.get("content")
+                r_str = r_txt if isinstance(r_txt, str) else ""
+                th_str = th_txt if isinstance(th_txt, str) else ""
+                c_str = c_txt if isinstance(c_txt, str) else ""
+                if not (r_str or th_str or c_str):
+                    return
+                _ensure_sse_headers()
+                if r_str or th_str:
+                    if stream_state["open_kind"] != "thinking":
+                        _sse_close_open()
+                        idx = stream_state["next_idx"]
+                        stream_state["next_idx"] = idx + 1
+                        stream_state["open_kind"] = "thinking"
+                        stream_state["open_idx"] = idx
+                        _sse("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {"type": "thinking", "thinking": ""}})
+                    _sse("content_block_delta", {"type": "content_block_delta", "index": stream_state["open_idx"], "delta": {"type": "thinking_delta", "thinking": r_str + th_str}})
+                if c_str:
+                    if stream_state["open_kind"] != "text":
+                        _sse_close_open()
+                        idx = stream_state["next_idx"]
+                        stream_state["next_idx"] = idx + 1
+                        stream_state["open_kind"] = "text"
+                        stream_state["open_idx"] = idx
+                        _sse("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}})
+                    _sse("content_block_delta", {"type": "content_block_delta", "index": stream_state["open_idx"], "delta": {"type": "text_delta", "text": c_str}})
+
+            try:
+                stream_res = srv.router.stream_chat_routed(
+                    nodes=topo["nodes"],
+                    body=openai_body,
+                    route=route,
+                    priority=prio,
+                    client=client,
+                    on_event=_emit,
+                )
+            except RuntimeError as exc:
+                if not stream_state["sent"]:
+                    _anth_err(503, "api_error", _sanitize_text(exc, 160))
+                    return
+                try:
+                    _sse("error", {"type": "error", "error": {"type": "api_error", "message": _sanitize_text(exc, 160)}})
+                except OSError:
+                    pass
+                return
+            except OSError:
+                if not stream_state["sent"]:
+                    _anth_err(503, "api_error", "stream_failed")
+                return
+            if stream_res.get("client_disconnected"):
+                return
+            _ensure_sse_headers()
+            try:
+                _sse_close_open()
+                usage = stream_res["usage"]
+                _sse("message_delta", {
+                    "type": "message_delta",
+                    "delta": {
+                        "stop_reason": _anthropic_stop_reason(stream_res["finish_reason"]),
+                        "stop_sequence": None,
+                    },
+                    "usage": {
+                        "input_tokens": int(usage.get("prompt_tokens") or 0),
+                        "output_tokens": int(usage.get("completion_tokens") or 0),
+                    },
+                })
+                _sse("message_stop", {"type": "message_stop"})
+            except OSError:
+                return
             return
         self._send_json(404, {"error": "not_found"})
 

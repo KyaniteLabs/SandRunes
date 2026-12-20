@@ -857,6 +857,91 @@ def test_anthropic_thinking():
     assert res.body["type"] == "message"
 
 
+def test_anthropic_thinking_disabled():
+    """thinking.type=disabled maps to enable_thinking=false and yields no thinking blocks"""
+    global server
+    server.jinja = True
+    server.chat_template_file = '../../../models/templates/Qwen-Qwen3-0.6B.jinja'
+    server.start()
+
+    def count_tokens(extra):
+        res = server.make_request("POST", "/v1/messages/count_tokens", data={
+            "model": "test",
+            "messages": [{"role": "user", "content": "Hello"}],
+            **extra,
+        })
+        assert res.status_code == 200, res.body
+        return res.body["input_tokens"]
+
+    n_disabled = count_tokens({"thinking": {"type": "disabled"}})
+    n_kwargs = count_tokens({"chat_template_kwargs": {"enable_thinking": False}})
+    n_default = count_tokens({})
+
+    assert n_disabled == n_kwargs
+    assert n_disabled != n_default
+
+    res = server.make_request("POST", "/v1/messages", data={
+        "model": "test",
+        "max_tokens": 50,
+        "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": "Say hello"}],
+    })
+    assert res.status_code == 200, res.body
+    assert res.body["type"] == "message"
+    thinking_blocks = [b for b in res.body["content"] if b.get("type") == "thinking"]
+    assert len(thinking_blocks) == 0, f"Expected no thinking blocks, got: {res.body['content']}"
+
+
+def test_anthropic_thinking_enabled_preserves_enable_thinking_override():
+    """thinking.type=enabled preserves an explicit caller enable_thinking override"""
+    global server
+    server.jinja = True
+    server.chat_template_file = '../../../models/templates/Qwen-Qwen3-0.6B.jinja'
+    server.start()
+
+    def count_tokens(extra):
+        res = server.make_request("POST", "/v1/messages/count_tokens", data={
+            "model": "test",
+            "messages": [{"role": "user", "content": "Hello"}],
+            **extra,
+        })
+        assert res.status_code == 200, res.body
+        return res.body["input_tokens"]
+
+    n_explicit_false = count_tokens({"chat_template_kwargs": {"enable_thinking": False}})
+    n_enabled_override = count_tokens({
+        "thinking": {"type": "enabled", "budget_tokens": 64},
+        "chat_template_kwargs": {"enable_thinking": False},
+    })
+    assert n_enabled_override == n_explicit_false
+
+
+def test_anthropic_thinking_enabled_preserves_existing_template_kwargs():
+    """thinking.type=enabled keeps other caller chat_template_kwargs alongside injected enable_thinking"""
+    global server
+    server.jinja = True
+    server.chat_template_file = '../../../models/templates/openai-gpt-oss-120b.jinja'
+    server.start()
+
+    def count_tokens(extra):
+        res = server.make_request("POST", "/v1/messages/count_tokens", data={
+            "model": "test",
+            "messages": [{"role": "user", "content": "Hello"}],
+            **extra,
+        })
+        assert res.status_code == 200, res.body
+        return res.body["input_tokens"]
+
+    n_default = count_tokens({})
+    n_kwargs = count_tokens({"chat_template_kwargs": {"reasoning_effort": "low"}})
+    n_enabled = count_tokens({
+        "thinking": {"type": "enabled", "budget_tokens": 64},
+        "chat_template_kwargs": {"reasoning_effort": "low"},
+    })
+    assert n_kwargs != n_default
+    assert n_enabled == n_kwargs
+
+
 def test_anthropic_output_config_effort():
     """output_config.effort must reach the chat template, same as chat_template_kwargs.reasoning_effort"""
     global server

@@ -239,6 +239,7 @@ static vk_device_tunables ggml_vk_load_device_tunables() {
     t.l2_norm_subgroup_override = ggml_vk_parse_bool_env("GGML_VK_L2_NORM_SUBGROUP");
     t.disable_gdn_chunked       = ggml_vk_env_is_enabled("GGML_VK_DISABLE_GDN_CHUNKED", false);
     t.disable_gdn_chunk16       = ggml_vk_env_is_enabled("GGML_VK_DISABLE_GDN_CHUNK16", false);
+    t.disable_chunked_soa       = ggml_vk_env_is_enabled("GGML_VK_DISABLE_CHUNKED_SOA", false);
     if (const char * env = std::getenv("GGML_VK_KEEPALIVE")) {
         t.keepalive_seconds = static_cast<uint32_t>(ggml_vk_parse_env_u64(
             "GGML_VK_KEEPALIVE", env, 0u, 0u, 86400u));
@@ -22401,6 +22402,187 @@ struct vk_soa_write_tx {
     vk_soa_write_tx & operator=(const vk_soa_write_tx &) = delete;
 };
 
+// Result of tracking one AoS chunk against a base tensor's sequential upload stream.
+enum class vk_soa_stream_result : uint8_t {
+    NONE        = 0, // this write is not part of a sequential stream (any stale stream was cleared)
+    IN_PROGRESS = 1, // advanced an incomplete sequential stream; buffer stays pure AoS
+    COMPLETED   = 2, // this write completed the tensor; caller may repack in place
+};
+
+// Track sequential AoS weight-byte streaming for a base tensor. Chunked uploads
+// (1 MiB under -lm auto, ~64 MiB under --load-mode dio) arrive as many non-full-base
+// set_tensor_2d_async calls with contiguous offsets from 0; a single full-base write is
+// handled by the caller's normal repack path. Only a strictly sequential, gap-free run that
+// reaches exactly ggml_nbytes(base) returns COMPLETED. Any out-of-order, overlapping, foreign
+// or restarting write clears the stream and returns NONE, so the buffer is never left marked
+// SoA while holding partial bytes. Caller must not hold buf_ctx->soa_mutex.
+static vk_soa_stream_result ggml_vk_soa_stream_note(
+        ggml_backend_vk_buffer_context * buf_ctx, const ggml_tensor * tensor,
+        size_t offset, size_t size, vk_soa_layout layout) {
+    if (!buf_ctx || !tensor || layout == vk_soa_layout::NONE) {
+        return vk_soa_stream_result::NONE;
+    }
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    const size_t base_off = vk_tensor_offset(base);
+    const size_t total = ggml_nbytes(base);
+    if (total == 0 || size == 0 || size > total || offset > total || size > total - offset) {
+        std::lock_guard<std::mutex> lock(buf_ctx->soa_mutex);
+        buf_ctx->soa_streams.erase(base_off);
+        return vk_soa_stream_result::NONE;
+    }
+    std::lock_guard<std::mutex> lock(buf_ctx->soa_mutex);
+    auto it = buf_ctx->soa_streams.find(base_off);
+    if (offset == 0) {
+        if (size >= total) {
+            // A whole-tensor write from 0 is a full-base write; not a stream.
+            buf_ctx->soa_streams.erase(base_off);
+            return vk_soa_stream_result::NONE;
+        }
+        buf_ctx->soa_streams[base_off] = { size, total, layout };
+        return vk_soa_stream_result::IN_PROGRESS;
+    }
+    if (it == buf_ctx->soa_streams.end()) {
+        return vk_soa_stream_result::NONE;
+    }
+    auto & st = it->second;
+    if (st.layout != layout || st.total_bytes != total || st.next_offset != offset) {
+        buf_ctx->soa_streams.erase(it);
+        return vk_soa_stream_result::NONE;
+    }
+    st.next_offset = offset + size;
+    if (st.next_offset == total) {
+        buf_ctx->soa_streams.erase(base_off);
+        return vk_soa_stream_result::COMPLETED;
+    }
+    return vk_soa_stream_result::IN_PROGRESS;
+}
+
+// Erase every in-progress sequential stream whose byte span [st_off, st_off + st.total_bytes)
+// overlaps [start, end), except the stream keyed exactly at except_off. A stream only tracks
+// pure-AoS chunk bytes for one base tensor, so dropping a record whose bytes another write is
+// about to overwrite keeps the buffer from keeping a stream for bytes it no longer describes.
+// Uses the same lower_bound + prev idiom as the soa_ranges scan. Caller must NOT hold
+// buf_ctx->soa_mutex.
+static void ggml_vk_soa_stream_abort_range_except(
+        ggml_backend_vk_buffer_context * buf_ctx, size_t except_off, size_t start, size_t end) {
+    if (!buf_ctx || end <= start) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(buf_ctx->soa_mutex);
+    auto it = buf_ctx->soa_streams.lower_bound(start);
+    if (it != buf_ctx->soa_streams.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second.total_bytes > start) {
+            it = prev;
+        }
+    }
+    while (it != buf_ctx->soa_streams.end() && it->first < end) {
+        if (it->first == except_off) {
+            ++it;
+            continue;
+        }
+        it = buf_ctx->soa_streams.erase(it);
+    }
+}
+
+// Erase every in-progress sequential stream overlapping [start, end). Caller must NOT hold
+// buf_ctx->soa_mutex.
+static void ggml_vk_soa_stream_abort_range(
+        ggml_backend_vk_buffer_context * buf_ctx, size_t start, size_t end) {
+    ggml_vk_soa_stream_abort_range_except(buf_ctx, static_cast<size_t>(-1), start, end);
+}
+
+// Erase every in-progress sequential stream on this buffer. Caller must NOT hold buf_ctx->soa_mutex.
+static void ggml_vk_soa_stream_clear_all(ggml_backend_vk_buffer_context * buf_ctx) {
+    if (!buf_ctx) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(buf_ctx->soa_mutex);
+    buf_ctx->soa_streams.clear();
+}
+
+// Drop any in-progress sequential stream for this base tensor. The buffer holds pure AoS
+// bytes for an uncompleted stream, so clearing the tracking leaves a fully valid AoS tensor.
+static void ggml_vk_soa_stream_abort(ggml_backend_vk_buffer_context * buf_ctx, const ggml_tensor * tensor) {
+    if (!buf_ctx || !tensor) {
+        return;
+    }
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    const size_t base_off = vk_tensor_offset(base);
+    const size_t total = ggml_nbytes(base);
+    ggml_vk_soa_stream_abort_range(buf_ctx, base_off, base_off + total);
+}
+
+// Repack a fully staged (pure AoS) base tensor in place into its SoA layout, in bounded
+// windows so peak host RAM stays small (two windows, <= window_sb * sb_bytes each). All prior
+// writes to the buffer must already be complete; the caller synchronizes first. The
+// vk_soa_write_tx holds the range in WRITING (blocking readers) for the whole repack and only
+// commits PACKED on clean completion. If a window read/write fails, the already-packed prefix
+// is unpacked back to AoS before the transaction unwinds, so the tensor is never left with
+// mixed AoS/SoA bytes under NONE provenance.
+static void ggml_vk_soa_repack_streamed(
+        ggml_backend_vk_buffer_context * buf_ctx, const ggml_tensor * tensor, vk_soa_layout layout) {
+    if (!buf_ctx || !tensor || layout == vk_soa_layout::NONE) {
+        return;
+    }
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    const size_t sb = ggml_vk_soa_sb_bytes(layout);
+    const size_t total = ggml_nbytes(base);
+    if (sb == 0 || total == 0 || (total % sb) != 0) {
+        return; // leave AoS; never mark a tensor whose size is not a whole number of superblocks
+    }
+    const size_t base_off = vk_tensor_offset(base);
+    const size_t window_sb = 1024;
+    std::vector<uint8_t> aos(window_sb * sb);
+    std::vector<uint8_t> soa(window_sb * sb);
+    vk_buffer buf = buf_ctx->dev_buffer;
+
+    vk_soa_write_tx tx(buf_ctx, tensor, layout);
+    if (!tx.active) {
+        return;
+    }
+
+    size_t done = 0;
+    bool ok = true;
+    try {
+        while (done < total) {
+            const size_t n_sb = std::min(window_sb, (total - done) / sb);
+            const size_t span = n_sb * sb;
+            ggml_vk_buffer_read(buf, base_off + done, aos.data(), span);
+            ggml_vk_soa_pack(layout, soa.data(), aos.data(), n_sb);
+            ggml_vk_buffer_write(buf, base_off + done, soa.data(), span);
+            done += span;
+        }
+    } catch (...) {
+        ok = false;
+    }
+
+    if (ok) {
+        tx.commit();
+        return;
+    }
+
+    // Roll the packed prefix [0, done) back to AoS so the tensor is fully AoS again on unwind.
+    GGML_LOG_ERROR("ggml_vulkan: chunked SoA repack failed at %zu/%zu bytes; restoring AoS bytes\n", done, total);
+    try {
+        size_t rdone = 0;
+        while (rdone < done) {
+            const size_t n_sb = std::min(window_sb, (done - rdone) / sb);
+            const size_t span = n_sb * sb;
+            ggml_vk_buffer_read(buf, base_off + rdone, soa.data(), span);
+            ggml_vk_soa_unpack(layout, aos.data(), soa.data(), n_sb);
+            ggml_vk_buffer_write(buf, base_off + rdone, aos.data(), span);
+            rdone += span;
+        }
+    } catch (...) {
+        // Cannot restore AoS bytes: keep the range in WRITING so readers block instead of
+        // ever observing mixed AoS/SoA bytes. Clearing active stops the tx destructor from
+        // erasing the WRITING provenance, so the range stays fail-safe (never NONE-while-mixed).
+        GGML_LOG_ERROR("ggml_vulkan: chunked SoA repack rollback failed; leaving range WRITING\n");
+        tx.active = false;
+    }
+}
+
 // RAII guard for in-place partial writes/memsets against an existing PACKED SoA range.
 // Transitions overlapping ranges to WRITING while holding off readers/unpackers and
 // restores PACKED on explicit commit(), or erases provenance on unwind.
@@ -22576,6 +22758,9 @@ void ggml_backend_vk_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_ten
     const size_t write_start = vk_tensor_offset(tensor) + tensor->view_offs + offset;
     const uint32_t val32 = (uint32_t)value * 0x01010101;
     const vk_soa_layout soa_layout = ggml_vk_soa_base_layout(tensor);
+    // Non-streaming mutation: drop every sequential stream overlapping [write_start, write_start + size).
+    ggml_vk_soa_stream_abort(buf_ctx, tensor);
+    ggml_vk_soa_stream_abort_range(buf_ctx, write_start, write_start + size);
     if (soa_layout != vk_soa_layout::NONE) {
         const size_t sb = ggml_vk_soa_sb_bytes(soa_layout);
         if (!ggml_vk_soa_can_partial_write(tensor, soa_layout, offset, size, 1u, size)) {
@@ -22713,6 +22898,12 @@ void ggml_backend_vk_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_ten
     const bool full_base = ggml_vk_soa_is_full_base_write_2d(tensor, offset, size, n_copies, stride_tensor);
     const vk_soa_layout soa_elig = full_base ? ggml_vk_tensor_soa_eligible(tensor) : vk_soa_layout::NONE;
     const vk_soa_layout soa_live = ggml_vk_soa_base_layout(tensor);
+    // Non-streaming synchronous write: invalidate every sequential stream whose span these
+    // bytes overlap so a stale stream cannot keep claiming overwritten bytes as pure AoS.
+    ggml_vk_soa_stream_abort(buf_ctx, tensor);
+    ggml_vk_soa_stream_abort_range(buf_ctx,
+        vk_tensor_offset(tensor) + tensor->view_offs + offset,
+        vk_tensor_offset(tensor) + tensor->view_offs + offset + (n_copies - 1) * stride_tensor + size);
     if (full_base && soa_elig != vk_soa_layout::NONE) {
         if (soa_live != soa_elig) {
             const size_t base_start = vk_tensor_offset(tensor);
@@ -23002,6 +23193,8 @@ void ggml_backend_vk_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
         ctx->soa_ranges.clear();
         ctx->has_soa_ranges.store(false, std::memory_order_release);
     }
+    // Clearing the whole buffer invalidates every in-progress sequential stream on it.
+    ggml_vk_soa_stream_clear_all(ctx);
     ctx->soa_cv.notify_all();
     if (had_soa) {
         if (auto dev = ctx->device.lock()) {
@@ -23343,6 +23536,41 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
     const bool full_base = ggml_vk_soa_is_full_base_write_2d(tensor, offset, size, n_copies, stride_tensor);
     const vk_soa_layout soa_elig = full_base ? ggml_vk_tensor_soa_eligible(tensor) : vk_soa_layout::NONE;
     const vk_soa_layout soa_live = ggml_vk_soa_base_layout(tensor);
+
+    // Stream chunked sequential weight uploads into a deferred in-place SoA repack. While a
+    // stream is active the buffer holds pure AoS bytes and the tensor stays NONE provenance;
+    // any out-of-order, foreign or non-contiguous write clears the stream and leaves AoS intact.
+    // The stream is advanced only AFTER this chunk's write is submitted (see below), so a
+    // throwing write can never leave soa_streams pointing past bytes that were never queued.
+    vk_soa_stream_result stream_res = vk_soa_stream_result::NONE;
+    vk_soa_layout stream_layout = vk_soa_layout::NONE;
+    vk_soa_layout stream_elig = vk_soa_layout::NONE;
+    bool stream_eligible = false;
+    const size_t stream_write_start = vk_tensor_offset(tensor) + tensor->view_offs + offset;
+    const size_t stream_write_end   = stream_write_start + (n_copies - 1) * stride_tensor + size;
+    if (ctx->device->tunables.disable_chunked_soa || full_base ||
+        n_copies != 1 || stride_tensor != size || stride_data != size ||
+        tensor->view_src != nullptr || !ggml_is_contiguous(tensor) ||
+        soa_live != vk_soa_layout::NONE) {
+        // Non-streaming mutation: drop this tensor's stream and any OTHER stream whose span
+        // this write overlaps, so no stale stream survives for bytes overwritten in place.
+        ggml_vk_soa_stream_abort(buf_ctx, tensor);
+        ggml_vk_soa_stream_abort_range(buf_ctx, stream_write_start, stream_write_end);
+    } else {
+        stream_elig = ggml_vk_tensor_soa_eligible(tensor);
+        if (stream_elig != vk_soa_layout::NONE) {
+            stream_eligible = true;
+            // This write continues THIS tensor's stream; abort any OTHER overlapping stream
+            // keyed elsewhere so a foreign stream cannot keep claiming these bytes as AoS.
+            const ggml_tensor * stream_base = tensor->view_src ? tensor->view_src : tensor;
+            ggml_vk_soa_stream_abort_range_except(buf_ctx, vk_tensor_offset(stream_base),
+                                                  stream_write_start, stream_write_start + size);
+        } else {
+            ggml_vk_soa_stream_abort(buf_ctx, tensor);
+            ggml_vk_soa_stream_abort_range(buf_ctx, stream_write_start, stream_write_end);
+        }
+    }
+
     if (full_base && soa_elig != vk_soa_layout::NONE) {
         ggml_vk_synchronize(ctx);
         if (soa_live != soa_elig) {
@@ -23415,6 +23643,23 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
             }
         }
         ggml_vk_synchronize(ctx);
+    }
+
+    // Advance the sequential stream only now that this chunk's bytes are submitted. A throw
+    // in the write path above (and any early return) leaves soa_streams un-advanced, so no
+    // stream ever records bytes that were never queued.
+    if (stream_eligible) {
+        stream_res = ggml_vk_soa_stream_note(buf_ctx, tensor, offset, size, stream_elig);
+        if (stream_res != vk_soa_stream_result::NONE) {
+            stream_layout = stream_elig;
+        }
+    }
+
+    // The completing chunk of a sequential weight stream has just landed as AoS bytes; now
+    // that every chunk is submitted, repack the whole tensor in place into its SoA layout.
+    if (stream_res == vk_soa_stream_result::COMPLETED && stream_layout != vk_soa_layout::NONE) {
+        ggml_vk_synchronize(ctx);
+        ggml_vk_soa_repack_streamed(buf_ctx, tensor, stream_layout);
     }
 }
 
@@ -23530,6 +23775,12 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
 
     ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)dst_base_buf->context;
     vk_buffer dst_buf = dst_buf_ctx->dev_buffer;
+
+    // The copy overwrites dst's bytes through a non-streaming path; invalidate every
+    // sequential stream whose span those bytes overlap before any write is issued.
+    ggml_vk_soa_stream_abort_range(dst_buf_ctx,
+        vk_tensor_offset(dst) + dst->view_offs,
+        vk_tensor_offset(dst) + dst->view_offs + ggml_nbytes(dst));
 
     ggml_backend_buffer_t src_base_buf = src->view_src ? src->view_src->buffer : src->buffer;
     if (src_base_buf && ggml_backend_buffer_is_vk(src_base_buf)) {

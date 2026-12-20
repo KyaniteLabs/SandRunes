@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -126,9 +127,16 @@ def _as_int(value: Any) -> int:
     if isinstance(value, (int, float)):
         return int(value)
     if isinstance(value, str):
+        text = value.strip()
         try:
-            return int(float(value.strip()))
-        except ValueError:
+            parsed = float(text)
+        except (ValueError, OverflowError):
+            return 0
+        if not math.isfinite(parsed):
+            return 0
+        try:
+            return int(parsed)
+        except (ValueError, OverflowError):
             return 0
     return 0
 

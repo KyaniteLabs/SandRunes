@@ -332,6 +332,217 @@ void test_env_resolution() {
     }
 }
 
+void test_suffix_drafting() {
+    // Mechanism 4: bounded O(N) longest-suffix retrieval drafter (SP-04).
+
+    // 1. Exact block match: the 4-token tail [1,2,3,4] occurred earlier, draft its continuation.
+    {
+        const std::vector<int32_t> context = { 1, 2, 3, 4, 9, 9, 1, 2, 3, 4 };
+        common_speculative_suffix_config cfg;
+        cfg.max_history = 64;
+        cfg.max_match   = 8;
+        cfg.min_match   = 4;
+        cfg.n_draft     = 8;
+        size_t match_len = 0;
+        int64_t scan_cost = 0;
+        const auto draft = common_speculative_suffix_draft(context, cfg, &match_len, &scan_cost);
+        CHECK(match_len == 4);
+        CHECK(draft == (std::vector<int32_t>{ 9, 9, 1, 2, 3, 4 }));
+        CHECK(scan_cost >= 0);
+    }
+
+    // 2. Longest vs shorter: a longer tail match at a farther occurrence beats a shorter, nearer one.
+    {
+        const std::vector<int32_t> context = { 5, 6, 7, 8, 5, 6, 5, 6, 7, 8 };
+        common_speculative_suffix_config cfg;
+        cfg.max_history = 64;
+        cfg.max_match   = 8;
+        cfg.min_match   = 1;
+        cfg.n_draft     = 8;
+        size_t match_len = 0;
+        // [5,6] also occurs at 4..5 (nearer) but the length-4 match at 0..3 wins.
+        const auto draft = common_speculative_suffix_draft(context, cfg, &match_len);
+        CHECK(match_len == 4);
+        CHECK(draft == (std::vector<int32_t>{ 5, 6, 5, 6, 7, 8 }));
+    }
+
+    // 3. Tie-break recency: two equal-length occurrences, most recent wins (distinct continuations).
+    {
+        const std::vector<int32_t> context = { 1, 2, 3, 40, 1, 2, 3, 50, 1, 2, 3 };
+        common_speculative_suffix_config cfg;
+        cfg.max_history = 64;
+        cfg.max_match   = 8;
+        cfg.min_match   = 1;
+        cfg.n_draft     = 4;
+        size_t match_len = 0;
+        const auto draft = common_speculative_suffix_draft(context, cfg, &match_len);
+        CHECK(match_len == 3);
+        // More recent occurrence (ending at index 6) is followed by 50, not the older 40.
+        CHECK(draft == (std::vector<int32_t>{ 50, 1, 2, 3 }));
+    }
+
+    // 4. Bounded window truncation: occurrence outside max_history is invisible.
+    {
+        const std::vector<int32_t> context = { 1, 2, 3, 99, 99, 99, 99, 99, 99, 1, 2, 3 };
+        common_speculative_suffix_config small;
+        small.max_history = 4;
+        small.max_match   = 8;
+        small.min_match   = 3;
+        small.n_draft     = 4;
+        const auto draft_small = common_speculative_suffix_draft(context, small);
+        CHECK(draft_small.empty());
+
+        common_speculative_suffix_config wide = small;
+        wide.max_history = 64;
+        size_t match_len = 0;
+        const auto draft_wide = common_speculative_suffix_draft(context, wide, &match_len);
+        CHECK(match_len == 3);
+        CHECK(draft_wide == (std::vector<int32_t>{ 99, 99, 99, 99 }));
+    }
+
+    // 5. min_match gate: a length-2 match is accepted at min_match=2 and rejected at min_match=3.
+    {
+        const std::vector<int32_t> context = { 1, 2, 3, 4, 1, 2 };
+        common_speculative_suffix_config cfg;
+        cfg.max_history = 64;
+        cfg.max_match   = 8;
+        cfg.n_draft     = 4;
+
+        cfg.min_match = 2;
+        size_t match_len = 0;
+        const auto draft2 = common_speculative_suffix_draft(context, cfg, &match_len);
+        CHECK(match_len == 2);
+        CHECK(draft2 == (std::vector<int32_t>{ 3, 4, 1, 2 }));
+
+        cfg.min_match = 3;
+        CHECK(common_speculative_suffix_draft(context, cfg).empty());
+    }
+
+    // 6. Empty / degenerate inputs all return empty without touching out-of-range state.
+    {
+        common_speculative_suffix_config cfg;
+        cfg.max_history = 64;
+        cfg.max_match   = 8;
+        cfg.min_match   = 1;
+        cfg.n_draft     = 4;
+
+        CHECK(common_speculative_suffix_draft(std::vector<int32_t>{}, cfg).empty());
+        CHECK(common_speculative_suffix_draft(std::vector<int32_t>{ 7 }, cfg).empty());
+
+        // no earlier occurrence exists
+        CHECK(common_speculative_suffix_draft(std::vector<int32_t>{ 1, 2, 3, 4, 5 }, cfg).empty());
+
+        const std::vector<int32_t> ctx = { 1, 2, 3, 4, 1, 2, 3, 4 };
+
+        common_speculative_suffix_config no_draft = cfg;
+        no_draft.n_draft = 0;
+        CHECK(common_speculative_suffix_draft(ctx, no_draft).empty());
+
+        common_speculative_suffix_config no_match = cfg;
+        no_match.max_match = 0;
+        CHECK(common_speculative_suffix_draft(ctx, no_match).empty());
+
+        common_speculative_suffix_config no_window = cfg;
+        no_window.max_history = 0;
+        CHECK(common_speculative_suffix_draft(ctx, no_window).empty());
+
+        // min_match > max_match is refused gracefully (normalization cannot rescue it)
+        common_speculative_suffix_config inverted = cfg;
+        inverted.min_match = 6;
+        inverted.max_match = 4;
+        CHECK(common_speculative_suffix_draft(ctx, inverted).empty());
+    }
+
+    // 7. Code-edit rewrite simulation: a repeated call site drafts the tokens that followed it.
+    {
+        // "line" tokens [10,11,12,13] then a distinct body [50,51,52,53]; the line recurs at the tail.
+        const std::vector<int32_t> context = { 10, 11, 12, 13, 50, 51, 52, 53, 10, 11, 12, 13 };
+        common_speculative_suffix_config cfg;
+        cfg.max_history = 64;
+        cfg.max_match   = 16;
+        cfg.min_match   = 4;
+        cfg.n_draft     = 4;
+        size_t match_len = 0;
+        const auto draft = common_speculative_suffix_draft(context, cfg, &match_len);
+        CHECK(match_len == 4);
+        CHECK(draft == (std::vector<int32_t>{ 50, 51, 52, 53 }));
+    }
+
+    // 8. Bounded O(N) scan budget: total comparisons never exceed max_history * (max_match + 1),
+    //    independent of the total context length.
+    {
+        const int32_t H = 32;
+        const int32_t M = 8;
+        common_speculative_suffix_config cfg;
+        cfg.max_history = H;
+        cfg.max_match   = M;
+        cfg.min_match   = 1;
+        cfg.n_draft     = 8;
+
+        const int64_t budget = (int64_t) H * (M + 1);
+
+        // worst case: a long history with no suffix repeats at all
+        for (size_t n : { (size_t) (2 * H), (size_t) (8 * H) }) {
+            std::vector<int32_t> context(n);
+            for (size_t i = 0; i < n; ++i) {
+                context[i] = (int32_t) i; // all distinct -> no match
+            }
+            int64_t scan_cost = 0;
+            const auto draft = common_speculative_suffix_draft(context, cfg, nullptr, &scan_cost);
+            CHECK(draft.empty());
+            CHECK(scan_cost <= budget);
+        }
+
+        // matching history keeps the same bound
+        {
+            std::vector<int32_t> context;
+            for (int r = 0; r < 8; ++r) {
+                for (int32_t t = 0; t < 5; ++t) {
+                    context.push_back(t);
+                }
+            }
+            int64_t scan_cost = 0;
+            const auto draft = common_speculative_suffix_draft(context, cfg, nullptr, &scan_cost);
+            CHECK(!draft.empty());
+            CHECK(draft.size() <= (size_t) cfg.n_draft);
+            CHECK(scan_cost <= budget);
+        }
+    }
+}
+
+void test_live_suffix_retrieval_drafting() {
+    // End-to-end wiring: ngram-suffix drafts the continuation of the longest repeated tail.
+    common_params_speculative sparams;
+    sparams.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX };
+    sparams.ngram_suffix.max_history = 64;
+    sparams.ngram_suffix.max_match   = 8;
+    sparams.ngram_suffix.min_match   = 4;
+    sparams.ngram_suffix.n_draft     = 8;
+
+    common_speculative_ptr spec(common_speculative_init(sparams, 1));
+    CHECK(spec != nullptr);
+
+    // Effective context = prompt + id_last = [10,11,12,13,20,21,22,23,10,11,12,13]; the
+    // 4-token tail [10,11,12,13] last occurred at the head, followed by [20,21,22,23].
+    llama_tokens prompt = { 10, 11, 12, 13, 20, 21, 22, 23, 10, 11, 12 };
+    const llama_token id_last = 13;
+
+    llama_tokens out;
+    auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+    dp.drafting = true;
+    dp.n_max    = 8;
+    dp.pos0     = (llama_pos) prompt.size();
+    dp.id_last  = id_last;
+    dp.prompt   = &prompt;
+    dp.result   = &out;
+
+    common_speculative_draft(spec.get());
+
+    const llama_tokens expected = { 20, 21, 22, 23, 10, 11, 12, 13 };
+    CHECK(out == expected);
+    CHECK(!dp.drafting);
+}
+
 void test_live_speculative_verify_row_integration() {
     // Build a prompt where ngram-simple (size_n=3, size_m=12) deterministically matches a 12-token continuation.
     // Note: common_ngram_simple_draft ignores match_pos == 0, so prepend a leading token 0.
@@ -457,6 +668,8 @@ int main() {
     test_hybrid_arbitration();
     test_verify_row_budget_allocator();
     test_env_resolution();
+    test_suffix_drafting();
+    test_live_suffix_retrieval_drafting();
     test_live_speculative_verify_row_integration();
 
     if (g_failures != 0) {
