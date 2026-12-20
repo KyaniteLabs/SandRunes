@@ -66,7 +66,12 @@ struct block_iq4_nl_sb8_u32 {
     uint32_t  qs[32];
     float16_t d[8];
 };
+struct block_iq4_nl_sb4_u32 {
+    uint32_t  qs[16];
+    float16_t d[4];
+};
 layout (binding = 0) readonly buffer ASb8Iq4NlU32 { block_iq4_nl_sb8_u32 data_a_iq4_nl_sb8_u32[]; };
+layout (binding = 0) readonly buffer ASb4Iq4NlU32 { block_iq4_nl_sb4_u32 data_a_iq4_nl_sb4_u32[]; };
 #endif
 layout (binding = 1) readonly buffer B {block_q8_1_x4_packed128 data_b[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
@@ -129,7 +134,7 @@ layout (constant_id = 12) const uint Q6_K_SB8 = 0u;
 #elif defined(DATA_A_MXFP4)
 layout (constant_id = 12) const uint MXFP4_SB16 = 0u;
 #elif defined(DATA_A_IQ4_NL)
-layout (constant_id = 12) const uint IQ4_NL_SB8 = 0u;
+layout (constant_id = 12) const uint IQ4_NL_SOA = 0u; // 0 = AoS, 1 = SB8 (8-block), 2 = SB4 (4-block)
 #endif
 
 #define BK 32

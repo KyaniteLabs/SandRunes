@@ -258,6 +258,7 @@ def check_formal(errors: list[str], skip_formal: bool) -> int | None:
     for extra_rel in (
         "tools/sandrune/verify_fwht_kq.py",
         "tools/sandrune/verify_q4_0_sb8.py",
+        "tools/sandrune/verify_iq4_nl_sb4.py",
         "tools/sandrune/verify_q5_0_fp16.py",
         "tools/sandrune/verify_iq3_dp4a.py",
         "tools/sandrune/verify_mxfp4_sb16.py",

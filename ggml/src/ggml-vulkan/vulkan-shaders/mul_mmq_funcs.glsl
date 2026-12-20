@@ -254,16 +254,23 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 #endif
 
 #if defined(DATA_A_IQ4_NL)
-// 4-byte aligned SoA loads when IQ4_NL_SB8 != 0, else 2-byte AoS loads (18 bytes)
+// 4-byte aligned SoA loads when IQ4_NL_SOA != 0, else 2-byte AoS loads (18 bytes)
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
         uint32_t qs;
-        if (IQ4_NL_SB8 != 0u) {
+        if (IQ4_NL_SOA == 1u) {
             const uint sb = ib >> 3u;
             const uint bi = ib & 7u;
             qs = data_a_iq4_nl_sb8_u32[sb].qs[(bi << 2u) | iqs];
             if (iqs == 0) {
                 buf_a[buf_ib].dm = FLOAT_TYPE(data_a_iq4_nl_sb8_u32[sb].d[bi]);
+            }
+        } else if (IQ4_NL_SOA == 2u) {
+            const uint sb = ib >> 2u;
+            const uint bi = ib & 3u;
+            qs = data_a_iq4_nl_sb4_u32[sb].qs[(bi << 2u) | iqs];
+            if (iqs == 0) {
+                buf_a[buf_ib].dm = FLOAT_TYPE(data_a_iq4_nl_sb4_u32[sb].d[bi]);
             }
         } else {
             qs = pack32(u16vec2(data_a_packed16[ib].qs[iqs * 2],

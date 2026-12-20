@@ -121,12 +121,17 @@ struct block_iq4_xs_sb2_v1 {
 };
 layout (binding = 0) readonly buffer A_IQ4_SB2 { block_iq4_xs_sb2_v1 data_a_iq4_sb2_v1[]; };
 #elif defined(DATA_A_IQ4_NL)
-layout (constant_id = 17) const uint IQ4_NL_SB8 = 0u;
+layout (constant_id = 17) const uint IQ4_NL_SOA = 0u; // 0 = AoS, 1 = SB8 (8-block), 2 = SB4 (4-block)
 struct block_iq4_nl_sb8_u16 {
     uint16_t  qs[64];
     float16_t d[8];
 };
+struct block_iq4_nl_sb4_u16 {
+    uint16_t  qs[32];
+    float16_t d[4];
+};
 layout (binding = 0) readonly buffer A_IQ4_NL_SB8 { block_iq4_nl_sb8_u16 data_a_iq4_nl_sb8_u16[]; };
+layout (binding = 0) readonly buffer A_IQ4_NL_SB4 { block_iq4_nl_sb4_u16 data_a_iq4_nl_sb4_u16[]; };
 #elif defined(DATA_A_IQ3_XXS)
 layout (constant_id = 17) const uint IQ3_XXS_SB8 = 0u;
 layout (binding = 0) readonly buffer A_IQ3_XXS_SB8_U32 { uint32_t  data_a_iq3xxs_sb8_u32[]; };
