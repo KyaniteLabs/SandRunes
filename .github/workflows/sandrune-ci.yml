@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -142,7 +146,18 @@ jobs:
       - name: Install C++ build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build libcurl4-openssl-dev
+          sudo apt-get install -y cmake ninja-build libcurl4-openssl-dev ccache
+          ccache --set-config max_size=2G && ccache --set-config compiler_check=content
+
+      - name: Restore ccache
+        uses: actions/cache/00878b68dca5ec20027a4e0d98cc08dbb22e4b7f # v4.2.4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-asan-${{ runner.os }}-${{ github.sha }}
+          restore-keys: ccache-asan-${{ runner.os }}-
+
+      - name: Show ccache stats (before)
+        run: ccache -s || true
 
       - name: Run standalone Engram v2 & ThermalGate sanitizers (ASan/UBSan + TSan)
         run: |
@@ -169,11 +184,15 @@ jobs:
             -DLLAMA_BUILD_SERVER=ON \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-asan -j "$(nproc)" --target \
             test-minicpm5-compounding-loop test-kv-cache test-server-component \
             test-llama-mmap test-server-prefix-cache test-speculative-policy \
             test-moe-cache-policy llama-server
+
+      - name: Show ccache stats (after)
+        run: ccache -s || true
           ./build-asan/bin/test-kv-cache
           ./build-asan/bin/test-server-component
           ./build-asan/bin/test-minicpm5-compounding-loop
