@@ -387,7 +387,7 @@ void test_suffix_drafting() {
         common_speculative_suffix_config small;
         small.max_history = 4;
         small.max_match   = 8;
-        small.min_match   = 4;
+        small.min_match   = 3;
         small.n_draft     = 4;
         const auto draft_small = common_speculative_suffix_draft(context, small);
         CHECK(draft_small.empty());
