@@ -72,9 +72,13 @@ struct moe_cache_lru {
 
     std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
     uint32_t seen_gen = 0;
+    int32_t  last_planned_layer = -1; // layer corresponding to the current seen_gen state
     std::vector<int32_t> uniq;  // the distinct selected experts
     std::vector<int32_t> misses;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
+
+    // CRF >= 4.0 corresponds to class >= 2 (floor(log2(4.0)) == 2)
+    static constexpr float hot_crf_threshold = 4.0f;
 
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
@@ -100,10 +104,15 @@ struct moe_cache_lru {
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
+        seen_gen = 0;
+        last_planned_layer = -1;
         step_layer.assign(n_layer, 0);
         step_seen.assign((size_t) n_layer*n_expert, 0);
         step_gen = 1;
         ws_step  = 0;
+        ws_ema   = 0.0;
+        ws_ema_init = false;
+        n_filled = 0;
     }
 
     // move slot s to the most recently used end of list c
@@ -363,6 +372,326 @@ struct moe_cache_lru {
             fills.push_back({ e, s });
         }
         clock[il] += n_tokens;
+        last_planned_layer = il;
         return true;
+    }
+
+    // check whether a slot must be protected from speculative prefetch eviction
+    bool is_protected_for_prefetch(int32_t s, int32_t target_layer, int32_t active_layer,
+            const std::vector<int32_t> & candidates) const {
+        const int32_t key = key_of[s];
+        if (key < 0) {
+            return false; // free slot
+        }
+        // never evict established hot experts (class >= 2); check crf directly to avoid log2(0)
+        if (list_of[s] >= 2 || crf[key] >= hot_crf_threshold) {
+            return true;
+        }
+        const int32_t il = key_layer(key);
+        const int32_t e  = key_expert(key);
+        if (active_layer >= 0 && il == active_layer) {
+            if (last_planned_layer == active_layer) {
+                if (is_selected(active_layer, key)) {
+                    return true;
+                }
+            } else {
+                // fallback if active_layer is not the most recently planned layer
+                return true;
+            }
+        }
+        if (il == target_layer) {
+            for (int32_t c : candidates) {
+                if (c == e) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // pick a free slot first, else the LRU cold slot (class 0, then class 1) safe to evict
+    int32_t find_prefetch_victim(int32_t target_layer, int32_t active_layer,
+            const std::vector<int32_t> & candidates) const {
+        for (int32_t s = head[0]; s >= 0; s = next[s]) {
+            if (key_of[s] < 0) {
+                return s;
+            }
+        }
+        for (int c = 0; c < 2; ++c) {
+            for (int32_t s = head[c]; s >= 0; s = next[s]) {
+                if (!is_protected_for_prefetch(s, target_layer, active_layer, candidates)) {
+                    return s;
+                }
+            }
+        }
+        return -1;
+    }
+
+    // admit predicted experts for target_layer ONLY into free slots or cold slots (class < 2)
+    // without evicting active_layer experts, hot experts (class >= 2), or target candidates
+    // preserves slot_map <-> key_of bijection and does not mutate crf, last_use, or clock
+    bool plan_prefetch(int32_t target_layer, const std::vector<int32_t> & candidates,
+            int32_t active_layer, std::vector<fill> & fills) {
+        fills.clear();
+        if (target_layer < 0 || target_layer >= (int32_t) slot_map.size() ||
+                slot_map[target_layer] == nullptr || n_slots <= 0 || n_expert <= 0) {
+            return false;
+        }
+        if (candidates.empty()) {
+            return true;
+        }
+
+        int32_t * target_slots = slot_map[target_layer];
+        for (int32_t e : candidates) {
+            if (e < 0 || e >= n_expert) {
+                continue;
+            }
+            if (target_slots[e] < n_slots) {
+                continue; // already resident
+            }
+            const int32_t s = find_prefetch_victim(target_layer, active_layer, candidates);
+            if (s < 0) {
+                break; // no safe free or cold slot left
+            }
+            if (key_of[s] >= 0) {
+                const int32_t old_key = key_of[s];
+                slot_map[key_layer(old_key)][key_expert(old_key)] = empty;
+            } else {
+                n_filled++;
+            }
+            const int32_t new_key = make_key(target_layer, e);
+            key_of[s]       = new_key;
+            target_slots[e] = s;
+            // keep prefetched experts in class 0 MRU so wrong guesses recycle first
+            move(s, 0);
+            fills.push_back({ e, s });
+        }
+
+        // sort admitted fills by expert id so consecutive expert/slot uploads coalesce
+        std::sort(fills.begin(), fills.end(), [](const fill & a, const fill & b) {
+            return a.expert < b.expert;
+        });
+        return true;
+    }
+};
+
+// Bounded-memory Markov cross-layer routing predictor (MO-03).
+// Tracks exponentially decayed top-K transitions (layer l, src_expert) -> (layer l+1, dst_expert)
+// with fixed per-(layer, expert) capacity and deterministic tie-breaking.
+struct moe_cache_predictor {
+    static constexpr int32_t default_top_k          = 4;
+    static constexpr float   default_decay          = 0.875f;
+    static constexpr float   default_min_confidence = 0.35f;
+    static constexpr float   default_min_obs        = 1.5f;
+
+    struct entry {
+        int32_t expert = -1;
+        float   weight = 0.0f;
+    };
+
+    int32_t n_layer        = 0;
+    int32_t n_expert       = 0;
+    int32_t top_k          = default_top_k;
+    float   decay          = default_decay;
+    float   min_confidence = default_min_confidence;
+    float   min_obs        = default_min_obs;
+
+    std::vector<entry>    table;     // [n_layer * n_expert * top_k]
+    std::vector<float>    obs_total; // [n_layer * n_expert]
+    std::vector<uint32_t> seen;      // [n_expert] dedup scratch for observe()
+    uint32_t              seen_gen = 0;
+
+    void init(int32_t n_layer_in, int32_t n_expert_in,
+            int32_t top_k_in = default_top_k,
+            float decay_in = default_decay,
+            float min_confidence_in = default_min_confidence,
+            float min_obs_in = default_min_obs) {
+        GGML_ASSERT(n_layer_in >= 0 && n_expert_in >= 0 && top_k_in > 0);
+        n_layer        = n_layer_in;
+        n_expert       = n_expert_in;
+        top_k          = top_k_in;
+        decay          = std::clamp(decay_in, 0.0f, 1.0f);
+        min_confidence = std::clamp(min_confidence_in, 0.0f, 1.0f);
+        min_obs        = std::max(0.0f, min_obs_in);
+
+        const size_t n_rows = (size_t) n_layer * (size_t) n_expert;
+        table.assign(n_rows * (size_t) top_k, entry{});
+        obs_total.assign(n_rows, 0.0f);
+        seen.assign((size_t) n_expert, 0);
+        seen_gen = 0;
+    }
+
+    void reset() {
+        std::fill(table.begin(), table.end(), entry{});
+        std::fill(obs_total.begin(), obs_total.end(), 0.0f);
+        std::fill(seen.begin(), seen.end(), 0u);
+        seen_gen = 0;
+    }
+
+    bool empty() const {
+        return n_layer <= 1 || n_expert <= 0 || table.empty();
+    }
+
+    size_t row_index(int32_t layer_l, int32_t src_expert) const {
+        return (size_t) layer_l * (size_t) n_expert + (size_t) src_expert;
+    }
+
+    // record one transition observation from (layer_l, src_expert) to layer_l+1 dst_experts
+    void observe(int32_t layer_l, int32_t src_expert, const int32_t * dst_experts, size_t n_dst) {
+        if (layer_l < 0 || layer_l + 1 >= n_layer || src_expert < 0 || src_expert >= n_expert ||
+                dst_experts == nullptr || n_dst == 0 || table.empty()) {
+            return;
+        }
+
+        const size_t ridx = row_index(layer_l, src_expert);
+        entry * row = table.data() + ridx * (size_t) top_k;
+
+        // decay existing row weights and total observation count together so weight/total stays in [0, 1]
+        for (int32_t j = 0; j < top_k; ++j) {
+            if (row[j].expert >= 0) {
+                row[j].weight *= decay;
+            }
+        }
+        obs_total[ridx] = obs_total[ridx] * decay + 1.0f;
+
+        if (++seen_gen == 0) {
+            std::fill(seen.begin(), seen.end(), 0u);
+            seen_gen = 1;
+        }
+
+        for (size_t i = 0; i < n_dst; ++i) {
+            const int32_t d = dst_experts[i];
+            if (d < 0 || d >= n_expert) {
+                continue;
+            }
+            if (seen[d] == seen_gen) {
+                continue;
+            }
+            seen[d] = seen_gen;
+
+            int32_t hit_idx   = -1;
+            int32_t free_idx  = -1;
+            int32_t min_idx   = 0;
+            for (int32_t j = 0; j < top_k; ++j) {
+                if (row[j].expert == d) {
+                    hit_idx = j;
+                    break;
+                }
+                if (row[j].expert < 0 && free_idx < 0) {
+                    free_idx = j;
+                }
+                if (j > 0 && row[j].expert >= 0) {
+                    if (row[min_idx].expert < 0 ||
+                            row[j].weight < row[min_idx].weight ||
+                            (row[j].weight == row[min_idx].weight && row[j].expert > row[min_idx].expert)) {
+                        min_idx = j;
+                    }
+                }
+            }
+
+            if (hit_idx >= 0) {
+                row[hit_idx].weight += 1.0f;
+            } else if (free_idx >= 0) {
+                row[free_idx].expert = d;
+                row[free_idx].weight = 1.0f;
+            } else if (row[min_idx].weight <= 1.0f) {
+                // deterministic replacement when the weakest entry falls to or below a fresh observation
+                row[min_idx].expert = d;
+                row[min_idx].weight = 1.0f;
+            } else {
+                // decayed Misra-Gries decrement so regime shifts adapt without letting one-shot noise thrash
+                row[min_idx].weight -= 1.0f;
+            }
+        }
+    }
+
+    void observe(int32_t layer_l, int32_t src_expert, const std::vector<int32_t> & dst_experts) {
+        observe(layer_l, src_expert, dst_experts.data(), dst_experts.size());
+    }
+
+    // predict top expert IDs for layer_l + 1 given active_experts_l
+    // aggregates conditional probabilities via noisy-OR, filters by min_confidence,
+    // and breaks score ties deterministically by ascending expert ID
+    void predict_next_layer(int32_t layer_l, const std::vector<int32_t> & active_experts_l,
+            size_t max_prefetch, std::vector<int32_t> & out_candidates) const {
+        out_candidates.clear();
+        if (layer_l < 0 || layer_l + 1 >= n_layer || max_prefetch == 0 ||
+                active_experts_l.empty() || table.empty()) {
+            return;
+        }
+
+        struct cand {
+            int32_t expert;
+            float   score;
+        };
+        std::vector<cand> cands;
+        cands.reserve(active_experts_l.size() * (size_t) top_k);
+
+        for (size_t i = 0; i < active_experts_l.size(); ++i) {
+            const int32_t src = active_experts_l[i];
+            if (src < 0 || src >= n_expert) {
+                continue;
+            }
+            bool dup = false;
+            for (size_t prev_i = 0; prev_i < i; ++prev_i) {
+                if (active_experts_l[prev_i] == src) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+
+            const size_t ridx = row_index(layer_l, src);
+            const float total = obs_total[ridx];
+            if (total < min_obs || total <= 0.0f) {
+                continue;
+            }
+
+            const entry * row = table.data() + ridx * (size_t) top_k;
+            for (int32_t j = 0; j < top_k; ++j) {
+                const int32_t dst = row[j].expert;
+                if (dst < 0 || dst >= n_expert || row[j].weight <= 0.0f) {
+                    continue;
+                }
+                const float p = std::clamp(row[j].weight / total, 0.0f, 1.0f);
+                if (p <= 0.0f) {
+                    continue;
+                }
+                bool merged = false;
+                for (cand & c : cands) {
+                    if (c.expert == dst) {
+                        c.score = 1.0f - (1.0f - c.score) * (1.0f - p);
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    cands.push_back({ dst, p });
+                }
+            }
+        }
+
+        size_t keep = 0;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            if (cands[i].score >= min_confidence) {
+                cands[keep++] = cands[i];
+            }
+        }
+        cands.resize(keep);
+
+        std::sort(cands.begin(), cands.end(), [](const cand & a, const cand & b) {
+            if (a.score != b.score) {
+                return a.score > b.score;
+            }
+            return a.expert < b.expert;
+        });
+
+        const size_t n_out = std::min(max_prefetch, cands.size());
+        out_candidates.reserve(n_out);
+        for (size_t i = 0; i < n_out; ++i) {
+            out_candidates.push_back(cands[i].expert);
+        }
     }
 };

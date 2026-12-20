@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iomanip>
+#include <sstream>
 #include <vector>
 
 // host-side driver for moe_cache_lru: owns the per-layer slot_map storage and
@@ -52,6 +54,52 @@ struct lru_fixture {
                 if (s < n_slots && lru.key_of[s] != lru.make_key(il, e)) {
                     return false;
                 }
+            }
+        }
+        return true;
+    }
+
+    // full structural check: bijection, exact n_filled, and LRU doubly-linked list integrity
+    bool full_invariant() const {
+        if (!bijection()) {
+            return false;
+        }
+        int32_t occupied = 0;
+        for (int32_t s = 0; s < n_slots; ++s) {
+            if (lru.key_of[s] >= 0) {
+                occupied++;
+            }
+        }
+        if (occupied != lru.n_filled) {
+            return false;
+        }
+        std::vector<int> seen_list(n_slots, 0);
+        for (int c = 0; c < moe_cache_lru::n_class; ++c) {
+            int32_t prev = -1;
+            int32_t cur  = lru.head[c];
+            int32_t count = 0;
+            while (cur >= 0) {
+                if (cur >= n_slots || count >= n_slots) {
+                    return false;
+                }
+                if (lru.prev[cur] != prev || lru.list_of[cur] != c) {
+                    return false;
+                }
+                if (seen_list[cur]) {
+                    return false;
+                }
+                seen_list[cur] = 1;
+                prev = cur;
+                cur  = lru.next[cur];
+                count++;
+            }
+            if (prev != lru.tail[c]) {
+                return false;
+            }
+        }
+        for (int32_t s = 0; s < n_slots; ++s) {
+            if (!seen_list[s]) {
+                return false;
             }
         }
         return true;
@@ -419,6 +467,454 @@ static void check_multilayer_window_thrash(testing & t) {
     });
 }
 
+static void check_predictor_accuracy(testing & t) {
+    t.test("correlated cross-layer transitions predicted accurately", [&](testing & t) {
+        moe_cache_predictor pred;
+        pred.init(4, 32);
+        for (int step = 0; step < 8; ++step) {
+            pred.observe(0, 1, { 10, 11 });
+            pred.observe(0, 2, { 20, 21 });
+            pred.observe(1, 10, { 3, 4 });
+        }
+        std::vector<int32_t> out;
+        pred.predict_next_layer(0, { 1 }, 4, out);
+        t.assert_equal("two candidates for l0 e1", (size_t) 2, out.size());
+        t.assert_equal("first candidate", (int32_t) 10, out[0]);
+        t.assert_equal("second candidate", (int32_t) 11, out[1]);
+
+        pred.predict_next_layer(0, { 2 }, 1, out);
+        t.assert_equal("respects max_prefetch=1", (size_t) 1, out.size());
+        t.assert_equal("lowest id wins tie", (int32_t) 20, out[0]);
+
+        pred.predict_next_layer(1, { 10 }, 4, out);
+        t.assert_equal("layer 1 predicts layer 2", (size_t) 2, out.size());
+        t.assert_equal("l2 first candidate", (int32_t) 3, out[0]);
+        t.assert_equal("l2 second candidate", (int32_t) 4, out[1]);
+    });
+
+    t.test("uniform noise filtered by min_confidence threshold", [&](testing & t) {
+        moe_cache_predictor pred;
+        pred.init(2, 32, moe_cache_predictor::default_top_k,
+                moe_cache_predictor::default_decay, 0.35f, 1.5f);
+        for (int step = 0; step < 64; ++step) {
+            const int32_t d = step % 32;
+            pred.observe(0, 0, { d });
+        }
+        std::vector<int32_t> out;
+        pred.predict_next_layer(0, { 0 }, 4, out);
+        t.assert_equal("uniform noise produces zero confident predictions", (size_t) 0, out.size());
+    });
+
+    t.test("bounded capacity and regime shift adaptation", [&](testing & t) {
+        moe_cache_predictor pred;
+        pred.init(2, 32, 2);
+        const size_t expected_table_size = (size_t) 2 * 32 * 2;
+        for (int step = 0; step < 12; ++step) {
+            pred.observe(0, 3, { 4, 5 });
+        }
+        std::vector<int32_t> out;
+        pred.predict_next_layer(0, { 3 }, 2, out);
+        t.assert_equal("initial regime matches", (size_t) 2, out.size());
+        t.assert_equal("initial regime e0", (int32_t) 4, out[0]);
+        t.assert_equal("initial regime e1", (int32_t) 5, out[1]);
+
+        // shift to a new routing regime
+        for (int step = 0; step < 24; ++step) {
+            pred.observe(0, 3, { 18, 19 });
+        }
+        t.assert_equal("table size stays strictly bounded", expected_table_size, pred.table.size());
+        pred.predict_next_layer(0, { 3 }, 2, out);
+        t.assert_equal("adapted regime count", (size_t) 2, out.size());
+        t.assert_equal("adapted regime e0", (int32_t) 18, out[0]);
+        t.assert_equal("adapted regime e1", (int32_t) 19, out[1]);
+    });
+
+    t.test("duplicate aggregation boosts consensus score", [&](testing & t) {
+        moe_cache_predictor pred;
+        pred.init(2, 16, 4, 0.875f, 0.35f, 1.5f);
+        // src 0 predicts 7 (100% -> 1.0) and 8 (50%); src 1 predicts 8 (100%)
+        for (int i = 0; i < 10; ++i) {
+            pred.observe(0, 0, { 7, (i % 2 == 0) ? 8 : 9 });
+            pred.observe(0, 1, { 8 });
+        }
+        // Check noisy-OR consensus: src 3 -> 5 (p~0.6) and 6 (p~0.6), src 4 -> 6 (p~0.6)
+        for (int i = 0; i < 20; ++i) {
+            if (i % 5 < 3) {
+                pred.observe(0, 3, { 5, 6 });
+            } else {
+                pred.observe(0, 3, { 14 });
+            }
+            if (i % 5 < 3) {
+                pred.observe(0, 4, { 6 });
+            } else {
+                pred.observe(0, 4, { 15 });
+            }
+        }
+        std::vector<int32_t> out;
+        pred.predict_next_layer(0, { 3, 4, 3 }, 2, out);
+        t.assert_equal("consensus returns two experts", (size_t) 2, out.size());
+        t.assert_equal("consensus expert 6 ranks first", (int32_t) 6, out[0]);
+        t.assert_equal("single-source expert 5 ranks second", (int32_t) 5, out[1]);
+    });
+
+    t.test("boundary inputs and reset safety", [&](testing & t) {
+        moe_cache_predictor pred;
+        pred.init(2, 16);
+        std::vector<int32_t> out = { 1, 2 };
+        pred.observe(-1, 0, { 1 });
+        pred.observe(1, 0, { 1 }); // last layer has no next layer
+        pred.observe(0, -1, { 1 });
+        pred.observe(0, 16, { 1 });
+        pred.observe(0, 0, { -1, 16, 2, 2, 2 });
+        pred.observe(0, 0, { 2 });
+        pred.predict_next_layer(1, { 0 }, 4, out);
+        t.assert_equal("last layer predicts empty", (size_t) 0, out.size());
+        pred.predict_next_layer(0, { 0 }, 0, out);
+        t.assert_equal("max_prefetch=0 predicts empty", (size_t) 0, out.size());
+        pred.predict_next_layer(0, { 0 }, 4, out);
+        t.assert_equal("dedup dst expert predicted once", (size_t) 1, out.size());
+        t.assert_equal("valid dst expert id", (int32_t) 2, out[0]);
+        pred.reset();
+        pred.predict_next_layer(0, { 0 }, 4, out);
+        t.assert_equal("reset clears predictions", (size_t) 0, out.size());
+    });
+}
+
+static void check_prefetch_cold_only_invariant(testing & t) {
+    t.test("uses free slots first and leaves crf/clock untouched", [&](testing & t) {
+        lru_fixture f(2, 16, 6);
+        // warm layer 0 experts 0, 1 into class >= 2
+        for (int i = 0; i < 6; ++i) {
+            t.assert_true("warm ok", f.run(0, { 0, 1 }, 1, 2).ok);
+        }
+        const float   crf_before   = f.lru.crf[f.lru.make_key(1, 5)];
+        const int64_t clock_before = f.lru.clock[1];
+        const int64_t last_before  = f.lru.last_use[f.lru.make_key(1, 5)];
+
+        std::vector<moe_cache_lru::fill> pfills;
+        t.assert_true("plan_prefetch ok", f.lru.plan_prefetch(1, { 5, 6 }, 0, pfills));
+        t.assert_equal("two free-slot prefetches", (size_t) 2, pfills.size());
+        t.assert_true("expert 5 prefetched", f.resident(1, 5));
+        t.assert_true("expert 6 prefetched", f.resident(1, 6));
+        t.assert_equal("prefetched expert in class 0", (int8_t) 0, f.lru.list_of[f.maps[1][5]]);
+        t.assert_equal("crf untouched", crf_before, f.lru.crf[f.lru.make_key(1, 5)]);
+        t.assert_equal("clock untouched", clock_before, f.lru.clock[1]);
+        t.assert_equal("last_use untouched", last_before, f.lru.last_use[f.lru.make_key(1, 5)]);
+        t.assert_true("hot experts still resident", f.resident(0, 0) && f.resident(0, 1));
+        t.assert_true("full invariant", f.full_invariant());
+    });
+
+    t.test("never evicts hot (class >= 2) or active-layer experts", [&](testing & t) {
+        lru_fixture f(2, 16, 4);
+        // fill slots with 2 hot experts (layer 0: 0, 1) -> class >= 2
+        for (int i = 0; i < 6; ++i) {
+            t.assert_true("warm hot ok", f.run(0, { 0, 1 }, 1, 2).ok);
+        }
+        t.assert_true("0 is hot", f.lru.crf[f.lru.make_key(0, 0)] >= moe_cache_lru::hot_crf_threshold);
+        t.assert_true("1 is hot", f.lru.crf[f.lru.make_key(0, 1)] >= moe_cache_lru::hot_crf_threshold);
+
+        // fill remaining 2 slots with cold active-layer experts (layer 0: 2, 3) -> class 0
+        t.assert_true("active cold ok", f.run(0, { 0, 1, 2, 3 }, 1, 4).ok);
+        t.assert_equal("cache full", (int32_t) 4, f.lru.n_filled);
+
+        std::vector<moe_cache_lru::fill> pfills;
+        t.assert_true("plan_prefetch ok", f.lru.plan_prefetch(1, { 8, 9 }, 0, pfills));
+        t.assert_equal("zero evictions allowed", (size_t) 0, pfills.size());
+        t.assert_true("hot 0 kept", f.resident(0, 0));
+        t.assert_true("hot 1 kept", f.resident(0, 1));
+        t.assert_true("active cold 2 kept", f.resident(0, 2));
+        t.assert_true("active cold 3 kept", f.resident(0, 3));
+        t.assert_true("full invariant", f.full_invariant());
+    });
+
+    t.test("evicts cold class-0/1 non-active slots without touching hot or candidates", [&](testing & t) {
+        lru_fixture f(3, 16, 6);
+        // 2 hot experts in layer 0 (class >= 2)
+        for (int i = 0; i < 6; ++i) {
+            t.assert_true("warm hot ok", f.run(0, { 0, 1 }, 1, 2).ok);
+        }
+        // 2 cold experts in layer 2 (class 0)
+        t.assert_true("cold l2 ok", f.run(2, { 10, 11 }, 1, 2).ok);
+        // 2 active cold experts in layer 0 (class 0)
+        t.assert_true("active l0 ok", f.run(0, { 0, 1, 2, 3 }, 1, 4).ok);
+
+        std::vector<moe_cache_lru::fill> pfills;
+        // prefetch 3 candidates into layer 1: only 2 cold slots (layer 2: 10, 11) are evictable
+        t.assert_true("plan_prefetch ok", f.lru.plan_prefetch(1, { 7, 8, 9 }, 0, pfills));
+        t.assert_equal("exactly 2 cold slots reused", (size_t) 2, pfills.size());
+        t.assert_true("hot 0 kept", f.resident(0, 0));
+        t.assert_true("hot 1 kept", f.resident(0, 1));
+        t.assert_true("active cold 2 kept", f.resident(0, 2));
+        t.assert_true("active cold 3 kept", f.resident(0, 3));
+        t.assert_true("candidate 7 prefetched", f.resident(1, 7));
+        t.assert_true("candidate 8 prefetched", f.resident(1, 8));
+        t.assert_true("candidate 9 skipped safely", !f.resident(1, 9));
+        t.assert_true("full invariant", f.full_invariant());
+
+        // null slot_map target layer fails cleanly
+        f.lru.slot_map[2] = nullptr;
+        t.assert_true("null slot_map returns false", !f.lru.plan_prefetch(2, { 4 }, 0, pfills));
+    });
+
+    t.test("fallback protects all active_layer slots when not last_planned_layer", [&](testing & t) {
+        lru_fixture f(2, 16, 4);
+        // layer 0 has cold experts 0, 1; layer 1 has cold experts 2, 3
+        t.assert_true("l0 ok", f.run(0, { 0, 1 }, 1, 2).ok);
+        t.assert_true("l1 ok", f.run(1, { 2, 3 }, 1, 2).ok);
+        // last_planned_layer is 1, while active_layer passed is 0: all of layer 0 protected
+        std::vector<moe_cache_lru::fill> pfills;
+        t.assert_true("plan_prefetch ok", f.lru.plan_prefetch(1, { 5, 6 }, 0, pfills));
+        t.assert_equal("only layer 1 non-candidate cold slots reused", (size_t) 2, pfills.size());
+        t.assert_true("l0 e0 kept", f.resident(0, 0));
+        t.assert_true("l0 e1 kept", f.resident(0, 1));
+        t.assert_true("l1 e5 prefetched", f.resident(1, 5));
+        t.assert_true("l1 e6 prefetched", f.resident(1, 6));
+        t.assert_true("full invariant", f.full_invariant());
+    });
+}
+
+static void check_prefetch_bijection_fuzz(testing & t) {
+    t.test("1500 randomized steps with prefetch keep full invariant and protect hot/active", [&](testing & t) {
+        const int32_t n_layer  = 4;
+        const int32_t n_expert = 32;
+        const int32_t n_slots  = 12;
+
+        lru_fixture f(n_layer, n_expert, n_slots);
+        moe_cache_predictor pred;
+        pred.init(n_layer, n_expert);
+
+        uint32_t seed = 0x51a3c0deu;
+        auto next_u32 = [&]() {
+            seed = seed * 1664525u + 1013904223u;
+            return seed;
+        };
+
+        std::vector<int32_t> prev_uniq;
+        int32_t prev_layer = -1;
+        std::vector<int32_t> cands;
+        std::vector<moe_cache_lru::fill> pfills;
+        bool ok = true;
+
+        for (int step = 0; step < 1500 && ok; ++step) {
+            const int32_t il = step % n_layer;
+            const bool is_wide = (step % 97) == 0;
+            const int32_t n_tokens = is_wide ? 16 : (1 + (int32_t) (next_u32() % 4));
+            const int32_t n_used   = 1 + (int32_t) (next_u32() % 3);
+            std::vector<int32_t> ids;
+            ids.reserve((size_t) n_tokens * (size_t) n_used);
+            for (int32_t i = 0; i < n_tokens * n_used; ++i) {
+                // mix hot low experts with randomized cold experts
+                const uint32_t r = next_u32();
+                const int32_t e = ((r & 3u) == 0u) ? (int32_t) ((r >> 2) % 4) : (int32_t) ((r >> 5) % n_expert);
+                ids.push_back(e);
+            }
+
+            const auto r = f.run(il, ids, n_tokens, n_used, 4, (step % 5 == 0) ? 1 : 0);
+            if (!r.ok) {
+                continue;
+            }
+            if (!f.full_invariant()) {
+                ok = false;
+                break;
+            }
+
+            if (is_wide) {
+                prev_layer = -1;
+                prev_uniq.clear();
+                continue;
+            }
+
+            if (prev_layer >= 0 && prev_layer + 1 == il && !prev_uniq.empty()) {
+                for (int32_t src_e : prev_uniq) {
+                    pred.observe(prev_layer, src_e, f.lru.uniq);
+                }
+            }
+            prev_layer = il;
+            prev_uniq  = f.lru.uniq;
+
+            const int32_t next_il = il + 1;
+            if (next_il < n_layer) {
+                // snapshot hot experts and active-layer selected experts before prefetch
+                std::vector<int32_t> protected_keys;
+                for (int32_t s = 0; s < n_slots; ++s) {
+                    const int32_t key = f.lru.key_of[s];
+                    if (key < 0) {
+                        continue;
+                    }
+                    const bool is_hot = f.lru.list_of[s] >= 2 || f.lru.crf[key] >= moe_cache_lru::hot_crf_threshold;
+                    const bool is_active = f.lru.is_selected(il, key);
+                    if (is_hot || is_active) {
+                        protected_keys.push_back(key);
+                    }
+                }
+
+                pred.predict_next_layer(il, f.lru.uniq, 3, cands);
+                if (!f.lru.plan_prefetch(next_il, cands, il, pfills)) {
+                    ok = false;
+                    break;
+                }
+                if (!f.full_invariant()) {
+                    ok = false;
+                    break;
+                }
+                for (int32_t key : protected_keys) {
+                    if (!f.resident(f.lru.key_layer(key), f.lru.key_expert(key))) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        t.assert_true("all 1500 prefetch steps preserve full invariant and protect hot/active", ok);
+    });
+}
+
+static void check_prefetch_hit_rate_gain(testing & t) {
+    t.test("correlated MoE decode trace improves hit rate over no-prefetch baseline", [&](testing & t) {
+        const int32_t n_layer   = 4;
+        const int32_t n_expert  = 128;
+        const int32_t n_slots   = 16; // 4 hot (1/layer) + 12 cold working slots
+        const int32_t n_topics  = 24; // 24 topics >> 12 cold slots -> LRU misses on topic switches
+        const int32_t n_passes  = 3;  // episodic topics stay cold (class 0/1) while hot experts hit class >= 2
+        const int32_t n_used    = 2;
+        const int32_t n_steps   = n_topics * n_passes;
+
+        // 1 shared hot expert (id 0) plus 1 topic-specific correlated expert per layer
+        auto topic_experts = [&](int32_t topic, int32_t il) -> std::vector<int32_t> {
+            const int32_t cold_e = 1 + ((topic * 5 + il * 17) % (n_expert - 1));
+            return { 0, cold_e };
+        };
+
+        lru_fixture base_fix(n_layer, n_expert, n_slots);
+        lru_fixture pref_fix(n_layer, n_expert, n_slots);
+        moe_cache_predictor pred;
+        pred.init(n_layer, n_expert);
+
+        // warm the shared hot experts (0 per layer) so they reach class >= 2 before the trace
+        for (int32_t w = 0; w < 6; ++w) {
+            for (int32_t il = 0; il < n_layer; ++il) {
+                t.assert_true("warm base ok", base_fix.run(il, { 0 }, 1, 1).ok);
+                t.assert_true("warm pref ok", pref_fix.run(il, { 0 }, 1, 1).ok);
+            }
+        }
+
+        size_t base_hits = 0;
+        size_t pref_hits = 0;
+        size_t base_cold_hits = 0;
+        size_t pref_cold_hits = 0;
+        size_t cold_lookups = 0;
+        size_t total_lookups = 0;
+        size_t total_prefetched = 0;
+        bool hot_preserved = true;
+        std::vector<int32_t> cands;
+        std::vector<moe_cache_lru::fill> pfills;
+        std::vector<int32_t> prev_uniq;
+        int32_t prev_layer = -1;
+
+        for (int32_t step = 0; step < n_steps; ++step) {
+            // cycle through episodic topics so layer 0 predicts layers 1..3 ahead of demand
+            const int32_t topic = step % n_topics;
+            for (int32_t il = 0; il < n_layer; ++il) {
+                const auto ids = topic_experts(topic, il);
+                total_lookups += ids.size();
+                cold_lookups += 1;
+
+                const auto rb = base_fix.run(il, ids, 1, n_used);
+                t.assert_true("base ok", rb.ok && base_fix.bijection());
+                base_hits += rb.n_hit;
+                if (rb.n_hit > 0) {
+                    base_cold_hits += rb.n_hit - (base_fix.resident(il, 0) ? 1 : 0);
+                }
+
+                const auto rp = pref_fix.run(il, ids, 1, n_used);
+                t.assert_true("pref ok", rp.ok && pref_fix.bijection());
+                pref_hits += rp.n_hit;
+                if (rp.n_hit > 0) {
+                    pref_cold_hits += rp.n_hit - (pref_fix.resident(il, 0) ? 1 : 0);
+                }
+
+                if (prev_layer >= 0 && prev_layer + 1 == il && !prev_uniq.empty()) {
+                    for (int32_t src_e : prev_uniq) {
+                        pred.observe(prev_layer, src_e, pref_fix.lru.uniq);
+                    }
+                }
+                prev_layer = il;
+                prev_uniq  = pref_fix.lru.uniq;
+
+                if (il + 1 < n_layer) {
+                    // predict only from the topic-specific routing expert
+                    pred.predict_next_layer(il, pref_fix.lru.uniq, (size_t) n_used, cands);
+                    if (!cands.empty()) {
+                        t.assert_true("prefetch ok", pref_fix.lru.plan_prefetch(il + 1, cands, il, pfills));
+                        t.assert_true("prefetch bijection", pref_fix.bijection());
+                        total_prefetched += pfills.size();
+                        for (int32_t hl = 0; hl < n_layer; ++hl) {
+                            hot_preserved = hot_preserved && pref_fix.resident(hl, 0);
+                        }
+                    }
+                }
+            }
+        }
+
+        const double base_rate = 100.0 * (double) base_hits / (double) total_lookups;
+        const double pref_rate = 100.0 * (double) pref_hits / (double) total_lookups;
+        const double base_cold_rate = 100.0 * (double) base_cold_hits / (double) cold_lookups;
+        const double pref_cold_rate = 100.0 * (double) pref_cold_hits / (double) cold_lookups;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2)
+            << "MO-03 correlated trace: baseline=" << base_hits << "/" << total_lookups
+            << " (" << base_rate << "%, cold " << base_cold_hits << "/" << cold_lookups
+            << " = " << base_cold_rate << "%), prefetch=" << pref_hits << "/" << total_lookups
+            << " (" << pref_rate << "%, cold " << pref_cold_hits << "/" << cold_lookups
+            << " = " << pref_cold_rate << "%), admitted=" << total_prefetched;
+        t.out << "  " << oss.str() << "\n";
+
+        t.assert_true("all hot experts preserved during prefetch", hot_preserved);
+        t.assert_true("prefetch admitted candidates", total_prefetched > 0);
+        t.assert_true("prefetch strictly improves hit rate over baseline", pref_hits > base_hits);
+        t.assert_true("prefetch cold hit rate gain >= 20pp on correlated trace", (pref_cold_rate - base_cold_rate) >= 20.0);
+    });
+}
+
+static void check_prefetch_disabled_parity(testing & t) {
+    t.test("disabled prefetch is state-identical to legacy plan()", [&](testing & t) {
+        const int32_t n_layer  = 3;
+        const int32_t n_expert = 24;
+        const int32_t n_slots  = 10;
+        lru_fixture legacy(n_layer, n_expert, n_slots);
+        lru_fixture optin_off(n_layer, n_expert, n_slots);
+
+        uint32_t seed = 0xfeedfaceu;
+        bool identical = true;
+        for (int step = 0; step < 200 && identical; ++step) {
+            const int32_t il = step % n_layer;
+            seed = seed * 1664525u + 1013904223u;
+            const int32_t e0 = (int32_t) ((seed >> 4) % n_expert);
+            seed = seed * 1664525u + 1013904223u;
+            const int32_t e1 = (int32_t) ((seed >> 4) % n_expert);
+            const std::vector<int32_t> ids = { e0, e1 };
+
+            const auto rl = legacy.run(il, ids, 1, 2);
+            const auto ro = optin_off.run(il, ids, 1, 2);
+            // empty candidate list with prefetch disabled is a pure no-op
+            std::vector<moe_cache_lru::fill> pfills;
+            optin_off.lru.plan_prefetch(il + 1, {}, il, pfills);
+
+            identical = identical &&
+                pfills.empty() &&
+                rl.ok == ro.ok &&
+                rl.n_hit == ro.n_hit &&
+                rl.fills.size() == ro.fills.size() &&
+                legacy.maps == optin_off.maps &&
+                legacy.lru.key_of == optin_off.lru.key_of &&
+                legacy.lru.crf == optin_off.lru.crf &&
+                legacy.lru.last_use == optin_off.lru.last_use &&
+                legacy.lru.clock == optin_off.lru.clock;
+        }
+        t.assert_true("disabled prefetch matches legacy state identically", identical);
+    });
+}
+
 int main() {
     testing t;
     t.test("normal_decode", [&](testing & t) { check_normal_decode(t); });
@@ -427,5 +923,10 @@ int main() {
     t.test("multilayer_window_thrash", [&](testing & t) { check_multilayer_window_thrash(t); });
     t.test("wide_cold_prefill", [&](testing & t) { check_wide_cold_prefill(t); });
     t.test("edges", [&](testing & t) { check_edges(t); });
+    t.test("predictor_accuracy", [&](testing & t) { check_predictor_accuracy(t); });
+    t.test("prefetch_cold_only", [&](testing & t) { check_prefetch_cold_only_invariant(t); });
+    t.test("prefetch_bijection_fuzz", [&](testing & t) { check_prefetch_bijection_fuzz(t); });
+    t.test("prefetch_hit_rate_gain", [&](testing & t) { check_prefetch_hit_rate_gain(t); });
+    t.test("prefetch_disabled_parity", [&](testing & t) { check_prefetch_disabled_parity(t); });
     return t.summary();
 }
