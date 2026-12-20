@@ -112,6 +112,7 @@ class ServerProcess:
     spec_draft_n_max: int | None = None
     spec_draft_n_ubatch: int | None = None
     spec_draft_n_gpu_layer: int | None = None
+    spec_draft_adapt: bool | None = None
     spec_synth_len: float | None = None
     spec_synth_rates: List[float] | None = None
     no_ui: bool | None = None
@@ -278,6 +279,8 @@ class ServerProcess:
             server_args.extend(["--api-key", self.api_key])
         if self.spec_draft_n_max:
             server_args.extend(["--spec-draft-n-max", self.spec_draft_n_max])
+        if self.spec_draft_adapt:
+            server_args.append("--spec-draft-adapt")
         if self.spec_draft_n_min:
             server_args.extend(["--spec-draft-n-min", self.spec_draft_n_min])
         if self.spec_draft_n_ubatch:

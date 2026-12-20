@@ -202,6 +202,49 @@ struct common_speculative_impl {
     int64_t t_draft_us  = 0; // total time spent in generating drafts in this implementation in microseconds.
     int64_t t_accept_us = 0; // total time spent in accumulation of this implementation in microseconds.
 
+    // SP-01: per-seq rolling acceptance controller (opt-in, draft-simple and ngram-* only)
+    bool adaptive = false;
+    std::vector<common_speculative_adaptive_nmax> adaptive_ctl;
+    std::vector<int32_t> adaptive_n_offered; // tokens offered to the verifier in the current round
+
+    void adaptive_init(int32_t window) {
+        adaptive = true;
+        adaptive_ctl.assign(n_seq, common_speculative_adaptive_nmax(window));
+        adaptive_n_offered.assign(n_seq, 0);
+    }
+
+    void adaptive_reset(llama_seq_id seq_id) {
+        if (adaptive) {
+            adaptive_ctl[seq_id].reset();
+            adaptive_n_offered[seq_id] = 0;
+        }
+    }
+
+    // this round's draft cap in [floor, cap]; callers pass floor >= n_min so the cap never
+    // drops below a length the n_min post-check would discard anyway
+    int32_t adaptive_n_max(llama_seq_id seq_id, int32_t cap, int32_t floor) {
+        return adaptive_ctl[seq_id].n_max_effective(cap, floor);
+    }
+
+    // clip a produced draft to the controller's cap (and the per-seq remaining-context cap
+    // the caller applies anyway) and record what was offered for the verdict
+    void adaptive_clip(llama_seq_id seq_id, llama_tokens & result, int32_t cap, int32_t floor, int32_t dp_n_max) {
+        int32_t n = adaptive_n_max(seq_id, cap, floor);
+        if (dp_n_max > 0 && dp_n_max < n) {
+            n = dp_n_max;
+        }
+        if ((int32_t) result.size() > n) {
+            result.resize(n);
+        }
+        adaptive_n_offered[seq_id] = (int32_t) result.size();
+    }
+
+    // feed the verifier's verdict for the draft recorded by adaptive_clip / adaptive_n_offered
+    void adaptive_push(llama_seq_id seq_id, uint16_t n_accepted) {
+        adaptive_ctl[seq_id].push((int32_t) n_accepted, adaptive_n_offered[seq_id]);
+        adaptive_n_offered[seq_id] = 0;
+    }
+
     common_speculative_impl(common_speculative_type type, uint32_t n_seq, int32_t n_max) : type(type), n_seq(n_seq), n_max(n_max) {}
 
     virtual ~common_speculative_impl() = default;
@@ -397,6 +440,15 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
         int i = 0;
 
+        // SP-01: per-round cap from the rolling controller (opt-in); static n_max otherwise
+        std::vector<int32_t> n_max_round;
+        if (adaptive) {
+            n_max_round.resize(n_seq);
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                n_max_round[seq_id] = adaptive_n_max(seq_id, params.n_max, std::max(1, params.n_min));
+            }
+        }
+
         while (n_drafting > 0) {
             int i_batch = 0;
 
@@ -408,6 +460,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 }
 
                 auto * smpl = smpls[seq_id].get();
+
+                const int32_t n_max_seq = adaptive ? n_max_round[seq_id] : params.n_max;
 
                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_batch, true);
                 ++i_batch;
@@ -442,7 +496,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if ((params.n_max <= (int) result.size()) ||
+                if ((n_max_seq <= (int) result.size()) ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -475,10 +529,20 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 dp.result->clear();
             }
         }
+
+        if (adaptive) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (dparams[seq_id].drafting) {
+                    adaptive_n_offered[seq_id] = (int32_t) dparams[seq_id].result->size();
+                }
+            }
+        }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (adaptive && !is_other) {
+            adaptive_push(seq_id, n_accepted);
+        }
     }
 };
 
@@ -2578,11 +2642,16 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             }
 
             *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            if (adaptive) {
+                adaptive_clip(seq_id, *dp.result, params.size_m, 1, dp.n_max);
+            }
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (adaptive && !is_other) {
+            adaptive_push(seq_id, n_accepted);
+        }
     }
 };
 
@@ -2634,11 +2703,16 @@ struct common_speculative_impl_ngram_suffix : public common_speculative_impl {
             context.push_back(dp.id_last);
 
             *dp.result = common_speculative_suffix_draft(context, cfg);
+            if (adaptive) {
+                adaptive_clip(seq_id, *dp.result, params.n_draft, 1, dp.n_max);
+            }
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (adaptive && !is_other) {
+            adaptive_push(seq_id, n_accepted);
+        }
     }
 };
 
@@ -2963,6 +3037,9 @@ struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
             }
 
             common_ngram_map_draft(config[seq_id], *dp.prompt, dp.id_last, *dp.result);
+            if (adaptive) {
+                adaptive_clip(seq_id, *dp.result, n_max, 1, dp.n_max);
+            }
         }
     }
 
@@ -2971,6 +3048,10 @@ struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
 
         if (is_other) {
             return;
+        }
+
+        if (adaptive) {
+            adaptive_push(seq_id, n_accepted);
         }
 
         common_ngram_map_accept(config[seq_id], n_accepted);
@@ -3052,7 +3133,8 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
     void draft_one(
             llama_seq_id seq_id,
-            common_speculative_draft_params & dparams) {
+            common_speculative_draft_params & dparams,
+            int32_t n_max_round) {
         auto & sinfo = sinfos[seq_id];
         auto & result = *dparams.result;
 
@@ -3076,13 +3158,13 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             sinfo.i_last = cur_len - n;
         }
 
-        result.resize(n + params.n_max);
+        result.resize(n + n_max_round);
         for (size_t i = 0; i < n - 1; ++i) {
             result[i] = prompt.at(cur_len - n + 1 + i);
         }
         result[n - 1] = dparams.id_last;
 
-        for (int i = 0; i < params.n_max; ++i) {
+        for (int i = 0; i < n_max_round; ++i) {
             const llama_token token = mod.get(result.data() + i);
             if (token == common_ngram_mod::EMPTY) {
                 if (i < params.n_min) {
@@ -3120,13 +3202,24 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
                 continue;
             }
 
-            draft_one(seq_id, dp);
+            // SP-01: the per-round cap comes from the rolling controller when adaptive
+            const int32_t n_max_round = adaptive ? adaptive_n_max(seq_id, params.n_max, std::max(1, params.n_min)) : params.n_max;
+
+            draft_one(seq_id, dp, n_max_round);
+
+            if (adaptive) {
+                adaptive_n_offered[seq_id] = (int32_t) dp.result->size();
+            }
         }
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (is_other) {
             return;
+        }
+
+        if (adaptive) {
+            adaptive_push(seq_id, n_accepted);
         }
 
         auto & sinfo = sinfos[seq_id];
@@ -3292,11 +3385,16 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
             }
 
             draft_one(seq_id, dp);
+            if (adaptive) {
+                adaptive_clip(seq_id, *dp.result, n_draft, 1, dp.n_max);
+            }
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (adaptive && !is_other) {
+            adaptive_push(seq_id, n_accepted);
+        }
     }
 };
 
@@ -3979,6 +4077,32 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         return nullptr;
     }
 
+    // SP-01: opt-in adaptive confidence-gated draft length for the draft-simple and ngram-* drafters
+    if (params_eff.adaptive) {
+        int n_adapted = 0;
+        for (auto & impl : impls) {
+            switch (impl->type) {
+                case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+                case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+                case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX:
+                    impl->adaptive_init(params_eff.adaptive_window);
+                    n_adapted++;
+                    SPC_TRC("adaptive draft length enabled for %s (window=%d)\n",
+                            common_speculative_type_to_str(impl->type).c_str(), params_eff.adaptive_window);
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (n_adapted == 0) {
+            LOG_WRN("%s: --spec-draft-adapt has no effect: no draft-simple or ngram-* drafter is configured\n", __func__);
+        }
+    }
+
     // the n-gram drafters ignore p_min, and DSpark uses it as the cutoff of its confidence head
     const bool uses_p_min = std::any_of(impls.begin(), impls.end(), [](const auto & impl) {
         switch (impl->type) {
@@ -4079,6 +4203,7 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
+        impl->adaptive_reset(seq_id);
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
     }
