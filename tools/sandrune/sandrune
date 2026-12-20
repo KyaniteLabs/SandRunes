@@ -3578,6 +3578,18 @@ def _load_mesh_split_module():
     return _load_python_tool_module("sandrune_mesh_split", "mesh_split.py")
 
 
+def _warn_weak_token(flag: str, token: str | None) -> None:
+    if token is None:
+        return
+    clean = str(token).strip()
+    if clean and clean != "auto" and len(clean) < 16:
+        print(
+            f"WARNING: {flag} is shorter than 16 characters ({len(clean)} chars); "
+            f"use '{flag} auto' or a >=16-character secret.",
+            file=sys.stderr,
+        )
+
+
 def cmd_node(args):
     nmod = _load_mesh_node_module()
     mesh_mod = _load_mesh_module()
@@ -3619,6 +3631,7 @@ def cmd_node(args):
         if not ts_ip:
             raise SystemExit("ERROR: --tailnet requires an active Tailnet IPv4 (100.64.0.0/10)")
         bind_host = ts_ip
+    _warn_weak_token("--control-token", args.control_token)
     rc = nmod.serve_node(
         host=bind_host,
         port=args.port,
@@ -3628,7 +3641,7 @@ def cmd_node(args):
         allow_control=bool(args.allow_control),
         control_token=args.control_token,
         tailnet_only=bool(args.tailnet),
-        advertise_mdns=not bool(args.no_mdns),
+        advertise_mdns=False if args.no_mdns else None,
     )
     if rc != 0:
         raise SystemExit(rc)
@@ -3647,6 +3660,8 @@ def cmd_router(args):
     if tok == "auto":
         tok = mesh_mod.generate_share_token()
         print(f"Generated SandRunes router bearer token: {tok}", file=sys.stderr)
+    else:
+        _warn_weak_token("--auth-token", tok)
     rc = rmod.serve_router(
         host=bind_host,
         port=args.port,
@@ -3662,22 +3677,33 @@ def cmd_rpc(args):
 
     nmod = _load_mesh_node_module()
     mesh_mod = _load_mesh_module()
+    if isinstance(args.port, bool) or not isinstance(args.port, int) or not (1024 <= args.port <= 65535):
+        raise SystemExit(f"ERROR: invalid RPC --port {args.port!r} (must be 1024..65535)")
+    if args.threads is not None:
+        if isinstance(args.threads, bool) or not isinstance(args.threads, int) or not (1 <= args.threads <= 256):
+            raise SystemExit(f"ERROR: invalid RPC --threads {args.threads!r} (must be 1..256)")
+    clean_device: str | None = None
+    if args.device is not None and str(args.device).strip():
+        clean_device = str(args.device).strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:._-]{0,47}", clean_device):
+            raise SystemExit(f"ERROR: invalid RPC --device {args.device!r}")
     bind_host = args.host
     if args.tailnet and bind_host in ("127.0.0.1", "::1", "localhost"):
         ts_ip = mesh_mod.detect_local_tailnet_ip()
         if not ts_ip:
             raise SystemExit("ERROR: --tailnet requires an active Tailnet IPv4 (100.64.0.0/10)")
         bind_host = ts_ip
-    canon, transport = mesh_mod.classify_mesh_host(bind_host)
-    if transport not in ("loopback", "lan", "tailnet"):
-        raise SystemExit(f"ERROR: invalid RPC bind host {bind_host!r}")
+    try:
+        canon = mesh_mod.resolve_bind_host_ip(bind_host, tailnet_only=bool(args.tailnet))
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: invalid RPC bind host {bind_host!r}: {exc}")
     rpc_bin = nmod._find_rpc_server_bin() or "ggml-rpc-server"
     argv = [rpc_bin, "-H", canon, "-p", str(args.port)]
     if not args.no_cache:
         argv.append("-c")
-    if args.device:
-        argv.extend(["--device", str(args.device).strip()])
-    if args.threads:
+    if clean_device:
+        argv.extend(["--device", clean_device])
+    if args.threads is not None:
         argv.extend(["-t", str(int(args.threads))])
     if args.dry_run:
         print(" ".join(shlex.quote(a) for a in argv))
@@ -3952,6 +3978,7 @@ def cmd_ui(args):
                 host = ts_ip
             if not auth_token:
                 auth_token = "auto"
+        _warn_weak_token("--auth-token", auth_token)
         if args.port < 1 or args.port > 65535:
             raise SystemExit(f"ERROR: invalid --port {args.port} (must be 1..65535)")
         try:

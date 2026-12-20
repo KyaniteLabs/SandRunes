@@ -1439,8 +1439,7 @@ def build_fleet_records(vk: VulkanInfo, evolve: EvolveSummary) -> list[FleetReco
     return records
 
 
-def collect_mesh_snapshot(timeout_s: float = 0.6) -> dict[str, Any] | None:
-    """Best-effort lazy Tailnet + LAN beacon topology snapshot."""
+def _load_mesh_module() -> Any | None:
     for d in _code_mode_search_dirs():
         cand = d / "mesh.py"
         if cand.is_file():
@@ -1449,10 +1448,21 @@ def collect_mesh_snapshot(timeout_s: float = 0.6) -> dict[str, Any] | None:
                 if spec and spec.loader:
                     mod = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(mod)
-                    return mod.discover_mesh_topology(timeout_s=timeout_s, mdns_timeout_s=0.3)
+                    return mod
             except Exception:
                 return None
     return None
+
+
+def collect_mesh_snapshot(timeout_s: float = 0.6) -> dict[str, Any] | None:
+    """Best-effort lazy Tailnet + LAN beacon topology snapshot."""
+    mod = _load_mesh_module()
+    if mod is None:
+        return None
+    try:
+        return mod.discover_mesh_topology(timeout_s=timeout_s, mdns_timeout_s=0.3)
+    except Exception:
+        return None
 
 
 def _mesh_control_path() -> Path:
@@ -1504,13 +1514,14 @@ def _save_mesh_control_disabled(ids: set[str]) -> bool:
 
 
 def _sync_drain_remote(node_id: str, disabled: bool) -> list[str]:
-    """Best-effort 0.5s loopback POST of a drain toggle to the router and UI server control APIs.
+    """Best-effort 0.5s mesh-validated POST of a drain toggle to the router and UI server control APIs.
 
     Returns the labels of endpoints that accepted the change; connection errors are ignored.
     """
     import ipaddress
     import urllib.parse
 
+    mesh_mod = _load_mesh_module()
     body = json.dumps({"action": "drain", "node_id": node_id, "disabled": bool(disabled)}).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     targets = [
@@ -1522,15 +1533,25 @@ def _sync_drain_remote(node_id: str, disabled: bool) -> list[str]:
         conn: http.client.HTTPConnection | None = None
         try:
             parts = urllib.parse.urlsplit(base)
-            host = (parts.hostname or "").strip().lower()
-            if host and host != "localhost":
-                ip = ipaddress.ip_address(host.split("%", 1)[0])
-                if not (ip.is_loopback or ip.is_private):
-                    continue
-            elif not host:
+            scheme = (parts.scheme or "http").lower()
+            if scheme not in ("http", "https") or parts.username or parts.password or parts.query or parts.fragment:
                 continue
-            port = parts.port or 80
-            conn = http.client.HTTPConnection(host, port, timeout=0.5)
+            host = (parts.hostname or "").strip().lower()
+            if not host:
+                continue
+            port = parts.port or (443 if scheme == "https" else 80)
+            if not (1 <= port <= 65535):
+                continue
+            if mesh_mod is not None:
+                pinned_ip = mesh_mod.resolve_bind_host_ip(host)
+            elif host == "localhost":
+                pinned_ip = "127.0.0.1"
+            else:
+                ip = ipaddress.ip_address(host.split("%", 1)[0])
+                if not ip.is_loopback:
+                    continue
+                pinned_ip = str(ip)
+            conn = http.client.HTTPConnection(pinned_ip, port, timeout=0.5)
             conn.request("POST", parts.path.rstrip("/") + api_path, body, headers)
             resp = conn.getresponse()
             resp.read()

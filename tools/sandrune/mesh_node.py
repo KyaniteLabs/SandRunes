@@ -51,8 +51,8 @@ NODE_MAX_BODY_BYTES = 16 * 1024
 NODE_MANIFEST_CACHE_S = 5.0
 NODE_VALID_ROLE_MODES = ("auto", "client-only")
 NODE_VALID_KV_TYPES = ("auto", "f16", "q8_0", "q4_0")
-_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-_DEVICE_RE = re.compile(r"^[A-Za-z0-9:._-]{1,48}$")
+_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_DEVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._-]{0,47}$")
 _QUANT_RE = re.compile(
     r"(IQ[1-4]_[A-Z0-9_]+|Q[1-8]_[0-9A-Z_]+|MXFP4|BF16|F16|F32|TQ[12]_0)",
     re.IGNORECASE,
@@ -615,6 +615,7 @@ class NodeModelManager:
         self._models_dirs = list(models_dirs)
         self._bind_host = bind_host
         self._lock = threading.Lock()
+        self._op_lock = threading.RLock()
         self._procs: dict[int, dict[str, Any]] = {}
 
     def _resolve_model_path(self, model_name: str) -> Path:
@@ -655,13 +656,13 @@ class NodeModelManager:
         if ctx is not None and (isinstance(ctx, bool) or not isinstance(ctx, int) or not (512 <= ctx <= 1048576)):
             raise ValueError("ctx must be an integer in 512..1048576")
         bind = host or self._bind_host
-        canon_host, transport = mesh.classify_mesh_host(bind)
-        if transport not in ("loopback", "lan", "tailnet"):
-            raise ValueError("bind host must be loopback, lan, or tailnet")
+        canon_host = mesh.resolve_bind_host_ip(bind)
         resolved_path = self._resolve_model_path(model)
         clean_alias = _sanitize_text(alias or resolved_path.stem, 64)
         if not _ALIAS_RE.fullmatch(clean_alias):
-            clean_alias = re.sub(r"[^A-Za-z0-9._-]+", "-", clean_alias).strip("-")[:64] or "sandrune-model"
+            clean_alias = re.sub(r"[^A-Za-z0-9._-]+", "-", clean_alias).lstrip("._-").rstrip("-")[:64]
+            if not _ALIAS_RE.fullmatch(clean_alias):
+                clean_alias = "sandrune-model"
 
         cli_script = _HERE / "sandrune"
         if cli_script.is_file():
@@ -690,29 +691,32 @@ class NodeModelManager:
         if serve_token is not None and str(serve_token).strip():
             env["LLAMA_API_KEY"] = _reject_ctrl(str(serve_token).strip(), "serve_token")
 
-        with self._lock:
-            existing = self._procs.get(port)
-            if existing is not None and existing["proc"].poll() is None:
-                raise RuntimeError(f"managed model already running on port {port}")
-            proc = subprocess.Popen(
-                argv,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=env,
-                shell=False,
-                start_new_session=(os.name == "posix"),
-            )
-            self._procs[port] = {
-                "proc": proc,
-                "model": resolved_path.name,
-                "alias": clean_alias,
-                "started_at": time.time(),
-            }
+        with self._op_lock:
+            with self._lock:
+                existing = self._procs.get(port)
+                if existing is not None and existing["proc"].poll() is None:
+                    raise RuntimeError(f"managed model already running on port {port}")
+                proc = subprocess.Popen(
+                    argv,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    shell=False,
+                    start_new_session=(os.name == "posix"),
+                )
+                self._procs[port] = {
+                    "proc": proc,
+                    "model": resolved_path.name,
+                    "alias": clean_alias,
+                    "started_at": time.time(),
+                }
             # A CLI that dies immediately (bad flags, missing binary deps) must
             # surface as an error instead of a "started" response.
             time.sleep(0.15)
             if proc.poll() is not None:
-                self._procs.pop(port, None)
+                with self._lock:
+                    if self._procs.get(port, {}).get("proc") is proc:
+                        self._procs.pop(port, None)
                 raise RuntimeError(
                     f"managed model exited immediately on port {port} (code {proc.returncode})"
                 )
@@ -726,23 +730,24 @@ class NodeModelManager:
         }
 
     def stop_model(self, *, port: int | None = None) -> dict[str, Any]:
-        targets: list[tuple[int, dict[str, Any]]] = []
-        with self._lock:
-            if port is not None:
-                info = self._procs.pop(int(port), None)
-                if info is not None:
-                    targets.append((int(port), info))
-            else:
-                for p, info in list(self._procs.items()):
-                    targets.append((p, info))
-                self._procs.clear()
-        if not targets:
-            return {"ok": False, "action": "model_stop", "error": "no managed model running", "stopped": []}
-        stopped: list[dict[str, Any]] = []
-        for p, info in targets:
-            _terminate_pid_proc(info["proc"])
-            stopped.append({"port": p, "pid": info["proc"].pid, "model": info["model"]})
-        return {"ok": True, "action": "model_stop", "stopped": stopped}
+        with self._op_lock:
+            targets: list[tuple[int, dict[str, Any]]] = []
+            with self._lock:
+                if port is not None:
+                    info = self._procs.pop(int(port), None)
+                    if info is not None:
+                        targets.append((int(port), info))
+                else:
+                    for p, info in list(self._procs.items()):
+                        targets.append((p, info))
+                    self._procs.clear()
+            if not targets:
+                return {"ok": False, "action": "model_stop", "error": "no managed model running", "stopped": []}
+            stopped: list[dict[str, Any]] = []
+            for p, info in targets:
+                _terminate_pid_proc(info["proc"])
+                stopped.append({"port": p, "pid": info["proc"].pid, "model": info["model"]})
+            return {"ok": True, "action": "model_stop", "stopped": stopped}
 
     def swap_model(
         self,
@@ -755,34 +760,36 @@ class NodeModelManager:
         host: str | None = None,
         serve_token: str | None = None,
     ) -> dict[str, Any]:
-        prev_model: str | None = None
-        with self._lock:
-            old = self._procs.get(int(port))
-            if old is not None:
-                prev_model = old["model"]
-        # Validate target model BEFORE stopping the current server so a typo never causes downtime.
-        self._resolve_model_path(model)
-        if prev_model is not None:
-            self.stop_model(port=int(port))
-        started = self.start_model(
-            model=model,
-            port=int(port),
-            alias=alias,
-            ctx=ctx,
-            kv_type=kv_type,
-            host=host,
-            serve_token=serve_token,
-        )
-        started["action"] = "model_swap"
-        started["previous_model"] = prev_model
-        return started
+        with self._op_lock:
+            prev_model: str | None = None
+            with self._lock:
+                old = self._procs.get(int(port))
+                if old is not None:
+                    prev_model = old["model"]
+            # Validate target model BEFORE stopping the current server so a typo never causes downtime.
+            self._resolve_model_path(model)
+            if prev_model is not None:
+                self.stop_model(port=int(port))
+            started = self.start_model(
+                model=model,
+                port=int(port),
+                alias=alias,
+                ctx=ctx,
+                kv_type=kv_type,
+                host=host,
+                serve_token=serve_token,
+            )
+            started["action"] = "model_swap"
+            started["previous_model"] = prev_model
+            return started
 
     def stop_all(self) -> None:
-        with self._lock:
-            items = list(self._procs.values())
-            self._procs.clear()
-        for info in items:
-            _terminate_pid_proc(info["proc"])
+        with self._op_lock:
+            with self._lock:
+                items = list(self._procs.values())
+                self._procs.clear()
+            for info in items:
+                _terminate_pid_proc(info["proc"])
 
 
 class NodeRpcManager:
@@ -828,9 +835,7 @@ class NodeRpcManager:
         threads: int | None = None,
     ) -> dict[str, Any]:
         bind = host or self._default_bind_host
-        canon_host, transport = mesh.classify_mesh_host(bind)
-        if transport not in ("loopback", "lan", "tailnet"):
-            raise ValueError("RPC bind host must be loopback, lan, or tailnet")
+        canon_host = mesh.resolve_bind_host_ip(bind)
         target_port = int(port if port is not None else self._default_port)
         if not (1024 <= target_port <= 65535):
             raise ValueError("RPC port must be in 1024..65535")
@@ -899,6 +904,7 @@ class NodeState:
         config_path: Path | None = None,
     ) -> None:
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self.config = dict(config)
         self.config_path = config_path or node_config_path()
         self.models_dirs = _default_models_dirs(models_dir)
@@ -1012,16 +1018,39 @@ class NodeState:
         mode = str(role_mode or "").strip().lower()
         if mode not in NODE_VALID_ROLE_MODES:
             raise ValueError(f"role_mode must be one of {NODE_VALID_ROLE_MODES}")
-        with self._lock:
-            self.config["role_mode"] = mode
-            save_node_config(self.config, path=self.config_path)
-            self._hw_cache_at = 0.0
+        with self._lifecycle_lock:
+            with self._lock:
+                self.config["role_mode"] = mode
+                save_node_config(self.config, path=self.config_path)
+                self._hw_cache_at = 0.0
+            if mode == "client-only":
+                self.model_manager.stop_all()
+                self.rpc_manager.stop()
         manifest = self.build_manifest()
         return {"ok": True, "action": "set_role", "role_mode": mode, "role": manifest["role"]}
 
+    def start_model(self, **kwargs: Any) -> dict[str, Any]:
+        with self._lifecycle_lock:
+            if self.get_config_copy().get("role_mode") == "client-only":
+                raise PermissionError("Node is configured as client-only")
+            return self.model_manager.start_model(**kwargs)
+
+    def swap_model(self, **kwargs: Any) -> dict[str, Any]:
+        with self._lifecycle_lock:
+            if self.get_config_copy().get("role_mode") == "client-only":
+                raise PermissionError("Node is configured as client-only")
+            return self.model_manager.swap_model(**kwargs)
+
+    def start_rpc(self, **kwargs: Any) -> dict[str, Any]:
+        with self._lifecycle_lock:
+            if self.get_config_copy().get("role_mode") == "client-only":
+                raise PermissionError("Node is configured as client-only")
+            return self.rpc_manager.start(**kwargs)
+
     def shutdown(self) -> None:
-        self.model_manager.stop_all()
-        self.rpc_manager.stop()
+        with self._lifecycle_lock:
+            self.model_manager.stop_all()
+            self.rpc_manager.stop()
 
 
 class SandruneNodeServer(http.server.ThreadingHTTPServer):
@@ -1137,11 +1166,7 @@ class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
         if not isinstance(raw_host, str):
             raise ValueError("host must be a string")
         clean = _reject_ctrl(raw_host.strip(), "host")
-        if srv.tailnet_only:
-            _canon, transport = mesh.classify_mesh_host(clean)
-            if transport not in ("loopback", "tailnet"):
-                raise ValueError("tailnet-only beacon restricts host to loopback or Tailnet addresses")
-        return clean
+        return mesh.resolve_bind_host_ip(clean, tailnet_only=srv.tailnet_only)
 
     def _require_control_auth(self) -> tuple[int, dict[str, Any]] | None:
         srv: SandruneNodeServer = self.server  # type: ignore[assignment]
@@ -1239,18 +1264,6 @@ class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "invalid_role", "detail": _sanitize_text(exc, 160)})
             return
 
-        # Client-only nodes refuse every model and RPC server mutation.
-        if srv.node_state.get_config_copy().get("role_mode") == "client-only" and path in (
-            "/v1/node/model/start",
-            "/v1/node/model/swap",
-            "/v1/node/rpc/start",
-        ):
-            self._send_json(
-                403,
-                {"error": "client_only_node", "detail": "Node is configured as client-only"},
-            )
-            return
-
         try:
             if path == "/v1/node/model/start":
                 raw_p = body["port"] if "port" in body else 8080
@@ -1259,7 +1272,7 @@ class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
                 port_val = self._parse_opt_port(raw_p, 8080)
                 if port_val is None:
                     raise ValueError("port must be an integer in 1..65535")
-                res = srv.node_state.model_manager.start_model(
+                res = srv.node_state.start_model(
                     model=str(body.get("model", "")),
                     port=port_val,
                     alias=body.get("alias"),
@@ -1281,7 +1294,7 @@ class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
                 port_val = self._parse_opt_port(raw_p, 8080)
                 if port_val is None:
                     raise ValueError("port must be an integer in 1..65535")
-                res = srv.node_state.model_manager.swap_model(
+                res = srv.node_state.swap_model(
                     model=str(body.get("model", "")),
                     port=port_val,
                     alias=body.get("alias"),
@@ -1292,7 +1305,7 @@ class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
                 self._send_json(200, res)
             elif path == "/v1/node/rpc/start":
-                res = srv.node_state.rpc_manager.start(
+                res = srv.node_state.start_rpc(
                     host=self._validate_tailnet_host(body.get("host")),
                     port=self._parse_opt_port(body.get("port"), None),
                     use_cache=bool(body.get("use_cache", True)),
@@ -1305,6 +1318,8 @@ class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200 if res.get("ok") else 404, res)
             else:
                 self._send_json(404, {"error": "not_found"})
+        except PermissionError as exc:
+            self._send_json(403, {"error": "client_only_node", "detail": _sanitize_text(exc, 160)})
         except FileNotFoundError as exc:
             self._send_json(404, {"error": "model_not_found", "detail": _sanitize_text(exc, 160)})
         except ValueError as exc:
@@ -1440,11 +1455,11 @@ def serve_node(
     allow_control: bool = False,
     control_token: str | None = None,
     tailnet_only: bool = False,
-    advertise_mdns: bool = True,
+    advertise_mdns: bool | None = None,
 ) -> int:
-    canon_host, transport = mesh.classify_mesh_host(host)
-    if tailnet_only and transport not in ("loopback", "tailnet"):
-        raise ValueError(f"--tailnet beacon host must be Tailnet or loopback, got {host!r}")
+    canon_host = mesh.resolve_bind_host_ip(host, tailnet_only=tailnet_only)
+    if advertise_mdns is None:
+        advertise_mdns = not bool(tailnet_only)
     cfg = load_node_config()
     cfg["role_mode"] = role_mode if role_mode in NODE_VALID_ROLE_MODES else cfg["role_mode"]
     cfg["port"] = int(port)

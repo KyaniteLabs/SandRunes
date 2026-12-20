@@ -665,16 +665,21 @@ def parse_mdns_response(packet: bytes, service: str = MESH_MDNS_SERVICE) -> list
         if inst not in srvs:
             continue
         target_host, port = srvs[inst]
+        if target_host.endswith(".ts.net"):
+            continue
         txt = txts.get(inst, {})
         candidate_hosts = addrs.get(target_host, []) or [target_host]
-        # Prefer IPv4 LAN/Tailnet addresses over hostname when available
+        # Accept ONLY LAN addresses (RFC1918 / IPv6 ULA / *.local) from untrusted mDNS packets
         chosen_ep: dict[str, Any] | None = None
         for cand in candidate_hosts:
             try:
-                chosen_ep = validate_mesh_endpoint(cand, port)
-                break
+                ep = validate_mesh_endpoint(cand, port)
             except ValueError:
                 continue
+            if ep["transport"] != "lan":
+                continue
+            chosen_ep = ep
+            break
         if chosen_ep is None:
             continue
         node_name = _sanitize_text(txt.get("node") or inst.split(".")[0], 64) or chosen_ep["host"]
@@ -1199,8 +1204,16 @@ def resolve_and_pin_mesh_host(
     canon = ep["host"]
     norm_expected: str | None = None
     if expected_pinned_ip is not None and expected_pinned_ip.strip():
-        exp_host, _ = classify_mesh_host(expected_pinned_ip.strip())
+        exp_host, exp_transport = classify_mesh_host(expected_pinned_ip.strip())
         ipaddress.ip_address(exp_host)
+        if canon.endswith(".ts.net") and exp_transport != "tailnet":
+            raise ValueError(
+                f"mesh host {canon!r} expected_pinned_ip {exp_host!r} transport mismatch ({exp_transport!r} != 'tailnet')"
+            )
+        if canon.endswith(".local") and exp_transport != "lan":
+            raise ValueError(
+                f"mesh host {canon!r} expected_pinned_ip {exp_host!r} transport mismatch ({exp_transport!r} != 'lan')"
+            )
         norm_expected = exp_host
     if canon == "localhost":
         pinned_ip = "127.0.0.1"
@@ -1219,11 +1232,19 @@ def resolve_and_pin_mesh_host(
                 if not sockaddr or not isinstance(sockaddr[0], str):
                     continue
                 raw_ip = sockaddr[0].split("%", 1)[0]
-                resolved_ip, _ = classify_mesh_host(raw_ip)
+                resolved_ip, resolved_transport = classify_mesh_host(raw_ip)
                 try:
                     ipaddress.ip_address(resolved_ip)
                 except ValueError as exc:
                     raise ValueError(f"mesh host {canon!r} resolved to non-IP {resolved_ip!r}") from exc
+                if canon.endswith(".ts.net") and resolved_transport != "tailnet":
+                    raise ValueError(
+                        f"mesh host {canon!r} resolved to {resolved_ip!r} ({resolved_transport!r}), expected 'tailnet'"
+                    )
+                if canon.endswith(".local") and resolved_transport != "lan":
+                    raise ValueError(
+                        f"mesh host {canon!r} resolved to {resolved_ip!r} ({resolved_transport!r}), expected 'lan'"
+                    )
                 if resolved_ip not in validated_ips:
                     validated_ips.append(resolved_ip)
             if not validated_ips:
@@ -1251,6 +1272,33 @@ def resolve_and_pin_mesh_host(
         "pinned_ip": pinned_ip,
         "host_header": host_header,
     }
+
+
+def resolve_bind_host_ip(host: str, tailnet_only: bool = False) -> str:
+    """Validate and resolve a bind host to a numeric IP literal.
+
+    Rejects 0.0.0.0, ::, multicast, link-local (169.254.0.0/16, fe80::/10),
+    public IPs, and hostnames that resolve outside their permitted transport.
+    When `tailnet_only=True`, enforces `transport in ("loopback", "tailnet")`.
+    """
+    canon, transport = classify_mesh_host(host)
+    if tailnet_only and transport not in ("loopback", "tailnet"):
+        raise ValueError(f"tailnet-only bind host must be loopback or Tailnet, got {host!r}")
+    if canon == "localhost":
+        return "127.0.0.1"
+    try:
+        ipaddress.ip_address(canon)
+        return canon
+    except ValueError:
+        pinned = resolve_and_pin_mesh_host(canon, 80, scheme="http")
+        pinned_ip = str(pinned["pinned_ip"])
+        ipaddress.ip_address(pinned_ip)
+        _, pinned_transport = classify_mesh_host(pinned_ip)
+        if tailnet_only and pinned_transport not in ("loopback", "tailnet"):
+            raise ValueError(
+                f"tailnet-only bind host {host!r} resolved to disallowed IP {pinned_ip!r} ({pinned_transport!r})"
+            )
+        return pinned_ip
 
 
 def open_connection_for_pinned(
@@ -1387,6 +1435,12 @@ class PinnedConnectionPool:
         sock = conn.sock
         if sock is None:
             return True
+        if isinstance(sock, ssl.SSLSocket):
+            try:
+                if sock.pending() > 0:
+                    return True
+            except (OSError, ssl.SSLError):
+                return True
         try:
             readable, _, _ = select.select([sock], [], [], 0.0)
         except (OSError, ValueError):
@@ -1436,6 +1490,9 @@ class PinnedConnectionPool:
         if conn.sock is None or (last_resp is not None and not last_resp.isclosed()):
             self.discard(conn)
             return
+        if self._idle_socket_readable(conn):
+            self.discard(conn)
+            return
         key = self._key(pinned)
         now = time.monotonic()
         dropped: list[http.client.HTTPConnection] = []
@@ -1471,6 +1528,118 @@ class PinnedConnectionPool:
             self._buckets.clear()
         for conn in conns:
             self.discard(conn)
+
+
+def drain_and_release_pooled_conn(
+    pool: PinnedConnectionPool | None,
+    pinned: dict[str, Any] | None,
+    conn: http.client.HTTPConnection | None,
+    resp: http.client.HTTPResponse | None,
+    *,
+    reusable: bool = True,
+    max_drain_bytes: int = 4096,
+    drain_timeout_s: float = 0.25,
+) -> bool:
+    """Drain trailing HTTP/1.1 framing with a short timeout and pool or discard `conn`.
+
+    Checks `resp.isclosed()` BEFORE calling `resp.close()` so incomplete body drains
+    are never pooled. Returns True iff the connection was returned to `pool`.
+    """
+    if conn is None:
+        return False
+    clean = False
+    if pool is not None and reusable and resp is not None and pinned:
+        if not resp.will_close and conn.sock is not None:
+            if resp.isclosed():
+                clean = True
+            else:
+                try:
+                    conn.sock.settimeout(drain_timeout_s)
+                    leftover = resp.read(max_drain_bytes + 1)
+                    clean = (
+                        (not resp.will_close)
+                        and len(leftover) <= max_drain_bytes
+                        and resp.isclosed()
+                    )
+                except (OSError, http.client.HTTPException):
+                    clean = False
+    last_resp = getattr(conn, "_HTTPConnection__response", None)
+    clean = clean and (last_resp is None or last_resp.isclosed())
+    if resp is not None:
+        try:
+            resp.close()
+        except OSError:
+            clean = False
+    if clean and pool is not None and pinned is not None:
+        pool.release(pinned, conn)
+        return True
+    if pool is not None:
+        pool.discard(conn)
+    else:
+        try:
+            conn.close()
+        except OSError:
+            pass
+    return False
+
+
+class AuthFailureThrottle:
+    """Thread-safe monotonic per-IP auth failure throttle (callers return 403, never 429)."""
+
+    def __init__(
+        self,
+        *,
+        max_failures: int = 10,
+        window_s: float = 60.0,
+        max_ips: int = 512,
+    ) -> None:
+        self._max_failures = max(1, int(max_failures))
+        self._window_s = max(0.001, float(window_s))
+        self._max_ips = max(16, int(max_ips))
+        self._lock = threading.Lock()
+        self._failures: dict[str, list[float]] = {}
+
+    @staticmethod
+    def _ip_key(ip: str) -> str:
+        return str(ip or "").split("%", 1)[0].strip()
+
+    def record_failure(self, ip: str) -> None:
+        key = self._ip_key(ip)
+        if not key:
+            return
+        now = time.monotonic()
+        with self._lock:
+            hits = [t for t in self._failures.get(key, []) if (now - t) < self._window_s]
+            hits.append(now)
+            self._failures[key] = hits
+            if len(self._failures) > self._max_ips:
+                for stale in [k for k, v in self._failures.items() if not v or (now - v[-1]) >= self._window_s]:
+                    self._failures.pop(stale, None)
+                while len(self._failures) > self._max_ips:
+                    self._failures.pop(next(iter(self._failures)), None)
+
+    def is_throttled(self, ip: str) -> bool:
+        key = self._ip_key(ip)
+        if not key:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            hits = self._failures.get(key)
+            if not hits:
+                return False
+            recent = [t for t in hits if (now - t) < self._window_s]
+            if not recent:
+                self._failures.pop(key, None)
+                return False
+            self._failures[key] = recent
+            return len(recent) >= self._max_failures
+
+    def reset_ip(self, ip: str) -> None:
+        key = self._ip_key(ip)
+        if not key:
+            return
+        with self._lock:
+            self._failures.pop(key, None)
 
 
 def _http_post_json_pinned(
@@ -1851,15 +2020,21 @@ def _merge_host_entry(
         }
         hosts[key] = cur
     else:
-        if name and (cur["name"] == cur["host"] or source in ("saved", "beacon", "mdns")):
-            cur["name"] = name
-        if transport == "loopback":
-            cur["transport"] = "loopback"
+        untrusted_mdns_on_verified = source == "mdns" and bool(cur.get("tailnet_verified"))
+        if not untrusted_mdns_on_verified:
+            if name and (cur["name"] == cur["host"] or source in ("saved", "beacon", "mdns")):
+                cur["name"] = name
+            if transport == "loopback":
+                cur["transport"] = "loopback"
+            if online:
+                cur["online"] = True
+            if beacon_port is not None:
+                cur["beacon_port"] = beacon_port
+            if source in ("saved", "mdns"):
+                cur["source"] = source
         if is_self:
             cur["is_self"] = True
             cur["link_mode"] = "self"
-        if online:
-            cur["online"] = True
         if link_mode and link_mode != "unknown" and cur["link_mode"] in ("unknown", ""):
             cur["link_mode"] = link_mode
         if os_name and not cur["os"]:
@@ -1872,14 +2047,11 @@ def _merge_host_entry(
             cur["tx_bytes"] = tx_bytes
         if rx_bytes > cur["rx_bytes"]:
             cur["rx_bytes"] = rx_bytes
-        if beacon_port is not None:
-            cur["beacon_port"] = beacon_port
-        if source in ("saved", "mdns"):
-            cur["source"] = source
         if tailnet_verified:
             cur["tailnet_verified"] = True
     if serve_port is not None and serve_port not in cur["serve_ports"]:
-        cur["serve_ports"].append(serve_port)
+        if not (source == "mdns" and bool(cur.get("tailnet_verified"))):
+            cur["serve_ports"].append(serve_port)
     if saved_entry is not None:
         cur["saved_entries"].append(saved_entry)
     return cur
@@ -1985,6 +2157,8 @@ def discover_mesh_topology(
             target_h = bn["host"]
             ts_ip = bn.get("tailnet_ip")
             if ts_ip and ts_ip.lower() in hosts:
+                if hosts[ts_ip.lower()].get("tailnet_verified"):
+                    continue
                 target_h = ts_ip
             entry = _merge_host_entry(
                 hosts,
@@ -1995,16 +2169,19 @@ def discover_mesh_topology(
                 online=True,
                 beacon_port=bn["port"],
             )
-            entry["mdns_meta"] = {
-                "gpu": bn.get("gpu", ""),
-                "arch": bn.get("arch", ""),
-                "role": bn.get("role", ""),
-                "version": bn.get("version", ""),
-            }
+            if not entry.get("tailnet_verified"):
+                entry["mdns_meta"] = {
+                    "gpu": bn.get("gpu", ""),
+                    "arch": bn.get("arch", ""),
+                    "role": bn.get("role", ""),
+                    "version": bn.get("version", ""),
+                }
         for mp in discover_mdns_peers(timeout_s=mdns_timeout_s):
             target_h = mp["host"]
             ts_ip = mp.get("tailnet_ip")
             if ts_ip and ts_ip.lower() in hosts:
+                if hosts[ts_ip.lower()].get("tailnet_verified"):
+                    continue
                 target_h = ts_ip
             entry = _merge_host_entry(
                 hosts,
@@ -2015,7 +2192,7 @@ def discover_mesh_topology(
                 online=True,
                 serve_port=mp["port"],
             )
-            if not entry["mdns_meta"]:
+            if not entry.get("tailnet_verified") and not entry["mdns_meta"]:
                 entry["mdns_meta"] = {
                     "gpu": mp.get("gpu", ""),
                     "arch": mp.get("arch", ""),
@@ -2439,15 +2616,16 @@ def discover_mesh_peers(
             if ts_ip:
                 try:
                     ts_ep = validate_mesh_endpoint(ts_ip, int(item["port"]))
-                    _merge({
-                        **ts_ep,
-                        "name": item.get("name") or ts_ip,
-                        "gpu": item.get("gpu", ""),
-                        "arch": item.get("arch", ""),
-                        "advertised_model": item.get("advertised_model", ""),
-                        "auth_required": item.get("auth_required", False),
-                        "source": "mdns-tailnet",
-                    })
+                    if ts_ep["transport"] == "tailnet":
+                        _merge({
+                            **ts_ep,
+                            "name": item.get("name") or ts_ip,
+                            "gpu": item.get("gpu", ""),
+                            "arch": item.get("arch", ""),
+                            "advertised_model": item.get("advertised_model", ""),
+                            "auth_required": item.get("auth_required", False),
+                            "source": "mdns-tailnet",
+                        })
                 except ValueError:
                     pass
     if include_tailnet:
@@ -2505,8 +2683,9 @@ def detect_self_tailnet_dns() -> str | None:
 def is_trusted_mesh_node(node: dict[str, Any]) -> bool:
     """Return True for loopback, local, env, or saved peers, and verified Tailnet peers.
 
-    Fake LAN beacons (transport == "lan", source == "beacon") and LAN mDNS peers
-    (source in ("mdns", "mdns-tailnet")) MUST stay untrusted.
+    Fake LAN beacons (transport == "lan", source == "beacon"), unverified tailnet
+    claims (tailnet_verified != True), and LAN mDNS peers (source in ("mdns", "mdns-tailnet"))
+    MUST stay untrusted.
     """
     if node.get("is_local") is True:
         return True
@@ -2516,9 +2695,7 @@ def is_trusted_mesh_node(node: dict[str, Any]) -> bool:
     source = str(node.get("source") or "").lower()
     if source in ("saved", "env", "local"):
         return True
-    if node.get("tailnet_verified") is True:
-        return True
-    return transport == "tailnet" and source in ("tailnet", "beacon")
+    return node.get("tailnet_verified") is True
 
 
 def resolve_peer_for_chat(
