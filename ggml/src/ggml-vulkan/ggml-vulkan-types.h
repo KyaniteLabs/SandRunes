@@ -967,6 +967,8 @@ struct vk_device_tunables {
     bool     disable_iq4_nl_sb8           = false;
     bool     disable_iq4_nl_sb4           = false;
     bool     disable_mxfp4_sb16           = false;
+    bool     disable_iq2_xs_prefetch      = false; // Track 4 Lever #3 (Part A): iq2_xs f16 id matvec DEPTH=2 row prefetch
+    bool     disable_iq2_xs_shmem_grid    = false; // Track 4 Lever #3 (Part A): iq2_xs f16 id matvec shared-buffer grid (AGX_NO_IQ_SHMEM)
     int8_t   iq3_sb8_override             = -1;
     int8_t   q3_k_sb8_override            = -1;
     int8_t   q2_k_sb4_override            = -1;

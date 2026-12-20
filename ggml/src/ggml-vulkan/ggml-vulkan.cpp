@@ -160,6 +160,8 @@ static vk_device_tunables ggml_vk_load_device_tunables() {
     t.disable_iq4_nl_sb8     = ggml_vk_env_is_enabled("GGML_VK_DISABLE_IQ4_NL_SB8", false);
     t.disable_iq4_nl_sb4     = ggml_vk_env_is_enabled("GGML_VK_DISABLE_IQ4_NL_SB4", false);
     t.disable_mxfp4_sb16     = ggml_vk_env_is_enabled("GGML_VK_DISABLE_MXFP4_SB16", false);
+    t.disable_iq2_xs_prefetch   = ggml_vk_env_is_enabled("GGML_VK_DISABLE_IQ2_XS_PREFETCH", false);
+    t.disable_iq2_xs_shmem_grid = ggml_vk_env_is_enabled("GGML_VK_DISABLE_IQ2_XS_SHMEM_GRID", false);
     t.iq3_sb8_override       = ggml_vk_resolve_tribool_override("GGML_VK_FORCE_IQ3_SB8", "GGML_VK_DISABLE_IQ3_SB8");
     t.q3_k_sb8_override      = ggml_vk_resolve_tribool_override("GGML_VK_FORCE_Q3_K_SB8", "GGML_VK_DISABLE_Q3_K_SB8");
     t.q2_k_sb4_override      = ggml_vk_resolve_tribool_override("GGML_VK_FORCE_Q2_K_SB4", "GGML_VK_DISABLE_Q2_K_SB4");
@@ -7620,9 +7622,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const uint32_t rm_iq_id = (is_agx_sg || is_rdna2_iq_id) ? 8u : rm_iq;
             const uint32_t mult_iq_id = (is_agx_sg || is_rdna2_iq_id) ? 4u : 1u;
             const uint32_t wg_iq_id = wg_size_subgroup16 * mult_iq_id;
+            // Track 4 Lever #3 (Part A): iq2_xs id matvec spec-constant toggles (constant_id 3/4).
+            // 1 = optimised (default); the env flags set 0 to restore the pre-optimisation path.
+            const uint32_t iq2xs_shmem_grid = device->tunables.disable_iq2_xs_shmem_grid ? 0u : 1u;
+            const uint32_t iq2xs_prefetch   = device->tunables.disable_iq2_xs_prefetch   ? 0u : 1u;
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ1_M],   "mul_mat_vec_id_iq1_m_f32",   arr_dmmv_id_iq1_m_f32_f32_len[reduc16],   arr_dmmv_id_iq1_m_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {mult_iq_id*rm_iq_id, 1, 1}, {wg_iq_id, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ2_XXS], "mul_mat_vec_id_iq2_xxs_f32", arr_dmmv_id_iq2_xxs_f32_f32_len[reduc16], arr_dmmv_id_iq2_xxs_f32_f32_data[reduc16], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {mult_iq_id*rm_iq_id, 1, 1}, {wg_iq_id, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
-            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ2_XS],  "mul_mat_vec_id_iq2_xs_f32",  arr_dmmv_id_iq2_xs_f32_f32_len[reduc16],  arr_dmmv_id_iq2_xs_f32_f32_data[reduc16],  "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {mult_iq_id*rm_iq_id, 1, 1}, {wg_iq_id, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ2_XS],  "mul_mat_vec_id_iq2_xs_f32",  arr_dmmv_id_iq2_xs_f32_f32_len[reduc16],  arr_dmmv_id_iq2_xs_f32_f32_data[reduc16],  "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {mult_iq_id*rm_iq_id, 1, 1}, {wg_iq_id, rm_iq_id, 1u, iq2xs_shmem_grid, iq2xs_prefetch}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ2_S],   "mul_mat_vec_id_iq2_s_f32",   arr_dmmv_id_iq2_s_f32_f32_len[id_iq2s.active ? id_iq2s.red : reduc16],   arr_dmmv_id_iq2_s_f32_f32_data[id_iq2s.active ? id_iq2s.red : reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {id_iq2s.active ? id_iq2s.rows_wg : mult_iq_id*rm_iq_id, 1, 1}, {id_iq2s.active ? id_iq2s.wg : wg_iq_id, id_iq2s.active ? id_iq2s.nr : rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
         }
         if (w == DMMV_WG_SIZE_SUBGROUP && reduc16 == SHADER_REDUCTION_MODE_SUBGROUP) {
