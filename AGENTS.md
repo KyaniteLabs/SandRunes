@@ -156,6 +156,7 @@ ninja -C build-hk -j 4 && ninja -C build-hk install
 | `GGML_VK_ENABLE_MMID_BATCH` | auto on Honeykrisp | Forces `MMID_BATCH` on |
 | `GGML_VK_Q1_0_POPCNT` / `GGML_VK_DISABLE_Q1_0_POPCNT` | enabled (`1`) | Controls `Q1_0` Zero-`pcw` Bit-Plane Popcount path (`0` / `1` disables) |
 | `GGML_VK_DISABLE_Q1_0_SB8` | `0` | Disables 8-block Superblock SoA (`144 B`) repacking for `Q1_0` |
+| `GGML_VK_DISABLE_CHUNKED_SOA` | `0` | Disables deferred chunked-upload SoA repacking (streamed `1 MiB`/`64 MiB` weight chunks stay AoS) |
 | `GGML_VK_Q1_0_BITS` | `8` | Activation bit-plane count `B` (`4`, `6`, or `8`; `8` is Z3-proven bit-exact) |
 | `GGML_VK_Q1_0_LUT4` | `0` | Opt-in T-MAC 4-bit LUT TG-SRAM kernel (`2.31x` slower than Popcount on AGX) |
 | `GGML_VK_Q1_0_MM_MIN_N` | `9` (AGX) / `7` (other) | Minimum `n` threshold for `mul_mm_q1_0_pc.comp` |
