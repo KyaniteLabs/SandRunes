@@ -169,7 +169,7 @@ def check_call_sites() -> None:
         "ggml_pad(ctx0, cur, (int)(n_vocab - mtp_vocab_limit), 0, 0, 0)" not in qwen,
         f"{QWEN4EXP_CPP} no longer duplicates the pad-back sequence",
     )
-    require(f'std::getenv("QWEN4_MTP_VOCAB_IDS_PATH")' in qwen, f"{QWEN4EXP_CPP} keeps the QWEN4_MTP_VOCAB_IDS_PATH path")
+    require('std::getenv("QWEN4_MTP_VOCAB_IDS_PATH")' in qwen, f"{QWEN4EXP_CPP} keeps the QWEN4_MTP_VOCAB_IDS_PATH path")
 
     dflash = read(DFLASH_CPP)
     require(f'std::getenv("{ENV_NAME}")' in dflash, f"{DFLASH_CPP} keeps its selector-side {ENV_NAME} path")
