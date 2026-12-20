@@ -233,6 +233,7 @@ static vk_device_tunables ggml_vk_load_device_tunables() {
     t.disable_conv2d_split_k = ggml_vk_env_is_enabled("GGML_VK_DISABLE_CONV2D_SPLIT_K", false);
     t.disable_conv_halo      = ggml_vk_env_is_enabled("GGML_VK_DISABLE_CONV_HALO", false);
     t.disable_gdn_fusion     = ggml_vk_env_is_enabled("GGML_VK_DISABLE_GDN_FUSION", false);
+    t.disable_norm_fusion    = ggml_vk_env_is_enabled("GGML_VK_DISABLE_FUSE_NORM_PARITY", false);
     t.disable_graph_replay   = ggml_vk_env_is_enabled("GGML_VK_DISABLE_GRAPH_REPLAY", false);
     t.mm_wide_p16_override      = ggml_vk_parse_bool_env("GGML_VK_MM_WIDE_P16");
     t.l2_norm_subgroup_override = ggml_vk_parse_bool_env("GGML_VK_L2_NORM_SUBGROUP");
@@ -8121,6 +8122,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 
     ggml_vk_create_pipeline(device, device->pipeline_norm_f32, "norm_f32", norm_f32_len, norm_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_norm_mul_f32, "norm_mul_f32", norm_mul_f32_len, norm_mul_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_norm_mul_add_f32, "norm_mul_add_f32", norm_mul_add_f32_len, norm_mul_add_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_group_norm_f32, "group_norm_f32", group_norm_f32_len, group_norm_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
 
     const bool rms_subgroups = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD || ((ggml_vk_is_apple_agx_tuned(device->driver_id) || (ggml_vk_is_kosmickrisp_apple(device) && (!ggml_vk_is_apple_m4(device) || device->tunables.apple_m4_experimental)) || ggml_vk_is_moltenvk_apple(device)) && !device->tunables.agx_tuning_disabled)) && device->subgroup_arithmetic && device->subgroup_require_full_support;
@@ -8144,6 +8147,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
         ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_pre_add_f32[i], "rms_norm_pre_add_f32" + suffix, RMS_SHADER(rms_norm_pre_add_f32), "main", 5, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
         ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_sandwich_f32[i], "rms_norm_sandwich_f32" + suffix, RMS_SHADER(rms_norm_sandwich_f32), "main", 6, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
+        ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_scale_f32[i], "rms_norm_scale_f32" + suffix, RMS_SHADER(rms_norm_scale_f32), "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
     }
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_partials_f32, "rms_norm_mul_add_partials_f32", rms_norm_mul_add_partials_f32_len, rms_norm_mul_add_partials_f32_data, "main", 6, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_mul_partials_f32, "rms_norm_mul_add_mul_partials_f32", rms_norm_mul_add_partials_f32_len, rms_norm_mul_add_partials_f32_data, "main", 6, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 1}, 1, true);
@@ -19520,12 +19524,61 @@ void ggml_vk_silu_back(ggml_backend_vk_context * ctx, vk_context& subctx, const 
     ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_SILU_BACK, { (uint32_t)ggml_nelements(src0), 0, 0.0f, 0.0f, 0.0f, 0.0f });
 }
 
-void ggml_vk_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
-    float * op_params = (float *)dst->op_params;
-    vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, dst);
+void ggml_vk_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    ggml_tensor * norm = cgraph->nodes[node_idx];
+    const ggml_tensor * src0 = norm->src[0];
+
+    if (ctx->fused_norm_mode == NORM_FUSION_MUL || ctx->fused_norm_mode == NORM_FUSION_MUL_ADD) {
+        const bool with_add = ctx->fused_norm_mode == NORM_FUSION_MUL_ADD;
+        GGML_ASSERT(ctx->num_additional_fused_ops == (with_add ? 2 : 1));
+        ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+        ggml_tensor * dst = with_add ? cgraph->nodes[node_idx + 2] : mul;
+        const ggml_tensor * weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+        const ggml_tensor * bias = nullptr;
+        if (with_add) {
+            ggml_tensor * add = cgraph->nodes[node_idx + 2];
+            bias = add->src[0] == mul ? add->src[1] : add->src[0];
+        }
+        const float eps = ggml_get_op_params_f32(norm, 0);
+        vk_op_binary_push_constants pc = ggml_vk_norm_fuse_push_constants(src0, weight, bias, dst, eps);
+        init_pushconst_tensor_offsets(ctx, pc, src0, weight, bias, nullptr, dst);
+
+        std::array<uint32_t, 3> elements;
+        const uint32_t nr = ggml_nrows(src0);
+        if (nr > 262144) {
+            elements = { 512, 512, CEIL_DIV(nr, 262144) };
+        } else if (nr > 512) {
+            elements = { 512, CEIL_DIV(nr, 512), 1 };
+        } else {
+            elements = { nr, 1, 1 };
+        }
+
+        vk_pipeline pipeline = with_add ? ctx->device->pipeline_norm_mul_add_f32 : ctx->device->pipeline_norm_mul_f32;
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        if (with_add) {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                {
+                    ggml_vk_tensor_subbuffer(ctx, src0, true),
+                    ggml_vk_tensor_subbuffer(ctx, weight, true),
+                    ggml_vk_tensor_subbuffer(ctx, dst, true),
+                    ggml_vk_tensor_subbuffer(ctx, bias, true),
+                }, pc, elements);
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                {
+                    ggml_vk_tensor_subbuffer(ctx, src0, true),
+                    ggml_vk_tensor_subbuffer(ctx, weight, true),
+                    ggml_vk_tensor_subbuffer(ctx, dst, true),
+                }, pc, elements);
+        }
+        return;
+    }
+
+    float * op_params = (float *)norm->op_params;
+    vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, norm);
     p.param1 = op_params[0];
 
-    ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_NORM, std::move(p));
+    ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, norm, GGML_OP_NORM, std::move(p));
 }
 
 void ggml_vk_group_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
@@ -19611,6 +19664,30 @@ static void ggml_vk_rms_norm_finish(ggml_backend_vk_context * ctx, const ggml_te
 void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, float * op_params) {
     ggml_tensor * rms = cgraph->nodes[node_idx];
     const ggml_tensor * src0 = rms->src[0];
+
+    if (ctx->fused_rms_norm_mode == RMS_NORM_SCALE) {
+        GGML_ASSERT(ctx->num_additional_fused_ops == 1);
+        ggml_tensor * scale = cgraph->nodes[node_idx + 1];
+        const float s = ggml_get_op_params_f32(scale, 0);
+        vk_op_binary_push_constants pc = ggml_vk_rms_norm_push_constants(src0, src0, scale, op_params[0], 0);
+        pc.param2 = s;
+        init_pushconst_tensor_offsets(ctx, pc, src0, src0, nullptr, nullptr, scale);
+
+        vk_pipeline pipeline = ggml_vk_rms_norm_pipeline(ctx->device->pipeline_rms_norm_scale_f32, src0->ne[0]);
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            {
+                ggml_vk_tensor_subbuffer(ctx, src0, true),
+                ggml_vk_tensor_subbuffer(ctx, src0, true),
+                ggml_vk_tensor_subbuffer(ctx, scale, true),
+            }, pc, {
+                (uint32_t)src0->ne[1],
+                std::min((uint32_t)src0->ne[2], ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
+                std::min((uint32_t)src0->ne[3], ctx->device->properties.limits.maxComputeWorkGroupCount[2]),
+            });
+        ggml_vk_rms_norm_finish(ctx, src0);
+        return;
+    }
 
     if (ctx->fused_rms_norm_mode == RMS_NORM_PRE_ADD_MUL) {
         GGML_ASSERT(ctx->num_additional_fused_ops == 2);
@@ -21491,7 +21568,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_NORM:
-        ggml_vk_norm(ctx, compute_ctx, src0, node);
+        ggml_vk_norm(ctx, compute_ctx, cgraph, node_idx);
 
         break;
     case GGML_OP_GROUP_NORM:
@@ -24057,6 +24134,102 @@ static bool ggml_vk_can_fuse_rms_norm_sandwich(const ggml_backend_vk_context * c
     return true;
 }
 
+static bool ggml_vk_can_fuse_norm_fusion(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
+                                        int node_idx, bool with_add) {
+    const ggml_tensor * norm = cgraph->nodes[node_idx];
+    const ggml_tensor * mul  = cgraph->nodes[node_idx + 1];
+    if (norm->op != GGML_OP_NORM || mul->op != GGML_OP_MUL) {
+        return false;
+    }
+    if ((mul->src[0] != norm && mul->src[1] != norm) || norm->view_src != nullptr || mul->view_src != nullptr) {
+        return false;
+    }
+    const ggml_tensor * weight = (mul->src[0] == norm) ? mul->src[1] : mul->src[0];
+    const ggml_tensor * x      = norm->src[0];
+    if (weight == nullptr || x == nullptr || weight == norm || weight == mul) {
+        return false;
+    }
+    const ggml_tensor * dst  = mul;
+    const ggml_tensor * bias = nullptr;
+    if (with_add) {
+        const ggml_tensor * add = cgraph->nodes[node_idx + 2];
+        if (add->op != GGML_OP_ADD) {
+            return false;
+        }
+        if ((add->src[0] != mul && add->src[1] != mul) ||
+            (add->src[0] == mul && add->src[1] == mul)) {
+            return false;
+        }
+        bias = (add->src[0] == mul) ? add->src[1] : add->src[0];
+        if (bias == nullptr || bias == mul || bias == norm) {
+            return false;
+        }
+        dst = add;
+    }
+    if (x->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32 || weight->type != GGML_TYPE_F32 ||
+        mul->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (bias != nullptr && bias->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_are_same_shape(x, norm) || !ggml_are_same_shape(norm, mul)) {
+        return false;
+    }
+    if (with_add && !ggml_are_same_shape(mul, dst)) {
+        return false;
+    }
+    if (weight->ne[0] != x->ne[0] || !ggml_can_repeat(weight, x)) {
+        return false;
+    }
+    if (bias != nullptr && (bias->ne[0] != x->ne[0] || !ggml_can_repeat(bias, x))) {
+        return false;
+    }
+    if (!ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if (get_misalign_bytes(ctx, x) != 0 || get_misalign_bytes(ctx, weight) != 0 ||
+        get_misalign_bytes(ctx, dst) != 0) {
+        return false;
+    }
+    if (bias != nullptr && get_misalign_bytes(ctx, bias) != 0) {
+        return false;
+    }
+    return true;
+}
+
+static bool ggml_vk_can_fuse_rms_norm_scale(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
+                                            int node_idx) {
+    const ggml_tensor * rms   = cgraph->nodes[node_idx];
+    const ggml_tensor * scale = cgraph->nodes[node_idx + 1];
+    if (rms->op != GGML_OP_RMS_NORM || scale->op != GGML_OP_SCALE) {
+        return false;
+    }
+    if (scale->src[0] != rms || scale->src[1] != nullptr) {
+        return false;
+    }
+    if (rms->view_src != nullptr || scale->view_src != nullptr) {
+        return false;
+    }
+    const ggml_tensor * x = rms->src[0];
+    if (x == nullptr || x->type != GGML_TYPE_F32 || rms->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_are_same_shape(x, rms) || !ggml_are_same_shape(rms, scale)) {
+        return false;
+    }
+    if (!ggml_is_contiguous_rows(x) || !ggml_is_contiguous(scale)) {
+        return false;
+    }
+    if (ggml_get_op_params_f32(scale, 1) != 0.0f) {
+        return false;
+    }
+    if (get_misalign_bytes(ctx, x) != 0 || get_misalign_bytes(ctx, scale) != 0) {
+        return false;
+    }
+    return true;
+}
+
 bool ggml_vk_can_fuse_ssm_conv(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                       int node_idx, int num_extra) {
     const ggml_tensor * conv = cgraph->nodes[node_idx];
@@ -25719,6 +25892,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_gdn_prologue = false;
         ctx->fused_mul_fwht = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+        ctx->fused_norm_mode = NORM_FUSION_NONE;
         ctx->fused_fwht_scale_mode = FWHT_SCALE_NONE;
         ctx->fused_fwht_scale_tensor = nullptr;
         ctx->fused_mul_mat_vec_mode = FUSED_MMV_NONE;
@@ -25833,6 +26007,27 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_rms_norm_mode = RMS_NORM_VIEW_SET_ROWS;
                 fusion_string = "RMS_NORM_VIEW_SET_ROWS";
                 std::fill_n(op_srcs_fused_elementwise, 3, false);
+            } else if (!ctx->device->tunables.disable_norm_fusion &&
+                       ggml_can_fuse_subgraph(cgraph, i, norm_mul_add_pattern, { i + 2 }) &&
+                       ggml_vk_can_fuse_norm_fusion(ctx, cgraph, i, true)) {
+                ctx->num_additional_fused_ops = 2;
+                ctx->fused_norm_mode = NORM_FUSION_MUL_ADD;
+                fusion_string = "NORM_MUL_ADD";
+                std::fill_n(op_srcs_fused_elementwise, 3, true);
+            } else if (!ctx->device->tunables.disable_norm_fusion &&
+                       ggml_can_fuse_subgraph(cgraph, i, norm_mul_pattern, { i + 1 }) &&
+                       ggml_vk_can_fuse_norm_fusion(ctx, cgraph, i, false)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_norm_mode = NORM_FUSION_MUL;
+                fusion_string = "NORM_MUL";
+                std::fill_n(op_srcs_fused_elementwise, 2, true);
+            } else if (!ctx->device->tunables.disable_norm_fusion &&
+                       ggml_can_fuse_subgraph(cgraph, i, rms_norm_scale_pattern, { i + 1 }) &&
+                       ggml_vk_can_fuse_rms_norm_scale(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_rms_norm_mode = RMS_NORM_SCALE;
+                fusion_string = "RMS_NORM_SCALE";
+                std::fill_n(op_srcs_fused_elementwise, 2, true);
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
                 ctx->num_additional_fused_ops = 1;
                 ctx->fused_rms_norm_mode = RMS_NORM_MUL;
@@ -26058,6 +26253,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_gdn_prologue = false;
                 ctx->fused_mul_fwht = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+                ctx->fused_norm_mode = NORM_FUSION_NONE;
                 ctx->fused_fwht_scale_mode = FWHT_SCALE_NONE;
                 ctx->fused_fwht_scale_tensor = nullptr;
                 ctx->fused_mul_mat_vec_mode = FUSED_MMV_NONE;
@@ -26605,6 +26801,15 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(rms_norm_mul_add_pattern)) {
             continue;
         }
+        if (keep_pattern(norm_mul_add_pattern)) {
+            continue;
+        }
+        if (keep_pattern(norm_mul_pattern)) {
+            continue;
+        }
+        if (keep_pattern(rms_norm_scale_pattern)) {
+            continue;
+        }
         if (keep_pattern(rms_norm_mul_rope_view_set_rows_pattern)) {
             continue;
         }
@@ -26805,6 +27010,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(add_rms_norm_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_pattern, j) ||
+                match_pattern(norm_mul_add_pattern, j) ||
+                match_pattern(norm_mul_pattern, j) ||
+                match_pattern(rms_norm_scale_pattern, j) ||
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||

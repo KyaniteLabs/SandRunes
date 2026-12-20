@@ -1443,6 +1443,31 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     GGML_UNUSED(src3);
 }
 
+static vk_op_binary_push_constants ggml_vk_norm_fuse_push_constants(
+        const ggml_tensor * src0, const ggml_tensor * weight, const ggml_tensor * bias,
+        const ggml_tensor * dst, float eps) {
+    const uint32_t src0_type_size = ggml_type_size(src0->type);
+    const uint32_t weight_type_size = ggml_type_size(weight->type);
+    const ggml_tensor * third = bias ? bias : dst;
+    const uint32_t third_type_size = ggml_type_size(third->type);
+
+    vk_op_binary_push_constants pc {};
+    pc.ne = (uint32_t)ggml_nelements(src0);
+    pc.ne00 = (uint32_t)src0->ne[0]; pc.ne01 = (uint32_t)src0->ne[1]; pc.ne02 = (uint32_t)src0->ne[2]; pc.ne03 = (uint32_t)src0->ne[3];
+    pc.nb00 = (uint32_t)(src0->nb[0] / src0_type_size); pc.nb01 = (uint32_t)(src0->nb[1] / src0_type_size);
+    pc.nb02 = (uint32_t)(src0->nb[2] / src0_type_size); pc.nb03 = (uint32_t)(src0->nb[3] / src0_type_size);
+    pc.ne10 = (uint32_t)weight->ne[0]; pc.ne11 = (uint32_t)weight->ne[1]; pc.ne12 = (uint32_t)weight->ne[2]; pc.ne13 = (uint32_t)weight->ne[3];
+    pc.nb10 = (uint32_t)(weight->nb[0] / weight_type_size); pc.nb11 = (uint32_t)(weight->nb[1] / weight_type_size);
+    pc.nb12 = (uint32_t)(weight->nb[2] / weight_type_size); pc.nb13 = (uint32_t)(weight->nb[3] / weight_type_size);
+    pc.ne20 = (uint32_t)third->ne[0]; pc.ne21 = (uint32_t)third->ne[1]; pc.ne22 = (uint32_t)third->ne[2]; pc.ne23 = (uint32_t)third->ne[3];
+    pc.nb20 = (uint32_t)(third->nb[0] / third_type_size); pc.nb21 = (uint32_t)(third->nb[1] / third_type_size);
+    pc.nb22 = (uint32_t)(third->nb[2] / third_type_size); pc.nb23 = (uint32_t)(third->nb[3] / third_type_size);
+    pc.param1 = eps;
+    pc.param2 = 0.0f;
+    pc.param3 = 0;
+    return pc;
+}
+
 static vk_op_binary_push_constants ggml_vk_rms_norm_push_constants(
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
         float eps, uint32_t num_partials) {

@@ -266,6 +266,7 @@ def check_formal(errors: list[str], skip_formal: bool) -> int | None:
         "tools/sandrune/verify_gdn_chunk16.py",
         "tools/sandrune/verify_agx_pipeline.py",
         "tools/sandrune/verify_vk_fusion.py",
+        "tools/sandrune/verify_norm_fusion_parity.py",
         "tools/sandrune/verify_qwen4_1m_wins.py",
     ):
         extra = REPO / extra_rel

@@ -1379,6 +1379,306 @@ void run_negative_safety_tests(
     }
 }
 
+enum norm_fusion_test_kind {
+    NFT_NORM_MUL = 0,
+    NFT_NORM_MUL_SWAPPED = 1,
+    NFT_NORM_MUL_ADD = 2,
+    NFT_RMS_NORM_SCALE = 3,
+};
+
+const char * norm_fusion_probe_label(norm_fusion_test_kind kind) {
+    switch (kind) {
+        case NFT_NORM_MUL:
+        case NFT_NORM_MUL_SWAPPED:
+            return "NORM_MUL";
+        case NFT_NORM_MUL_ADD:
+            return "NORM_MUL_ADD";
+        case NFT_RMS_NORM_SCALE:
+            return "RMS_NORM_SCALE";
+    }
+    return "";
+}
+
+ggml_tensor * build_norm_fusion_graph(
+        ggml_context * ctx,
+        norm_fusion_test_kind kind,
+        ggml_tensor * x,
+        ggml_tensor * weight,
+        ggml_tensor * bias,
+        float eps,
+        float scale) {
+    ggml_tensor * n = nullptr;
+    switch (kind) {
+        case NFT_NORM_MUL:
+            n = ggml_norm(ctx, x, eps);
+            return ggml_mul(ctx, n, weight);
+        case NFT_NORM_MUL_SWAPPED:
+            n = ggml_norm(ctx, x, eps);
+            return ggml_mul(ctx, weight, n);
+        case NFT_NORM_MUL_ADD:
+            n = ggml_norm(ctx, x, eps);
+            return ggml_add(ctx, ggml_mul(ctx, n, weight), bias);
+        case NFT_RMS_NORM_SCALE:
+            n = ggml_rms_norm(ctx, x, eps);
+            return ggml_scale(ctx, n, scale);
+    }
+    return nullptr;
+}
+
+void run_norm_fusion_case(
+        ggml_backend_t vk,
+        ggml_backend_t cpu,
+        ggml_backend_buffer_type_t vk_buft,
+        ggml_backend_buffer_type_t cpu_buft,
+        const fusion_probe & probe,
+        bool expect_fused,
+        norm_fusion_test_kind kind,
+        int64_t ncols,
+        int64_t nrows,
+        int weight_mode,
+        bool constant_input,
+        float fill_value,
+        std::mt19937 & rng,
+        const char * label) {
+    const float eps = 1e-5f;
+    const float scale = 0.5f;
+    const int64_t nelem = ncols * nrows;
+
+    int64_t w_ne1 = 1;
+    if (weight_mode == 1) {
+        w_ne1 = nrows;
+    } else if (weight_mode == 2) {
+        w_ne1 = nrows / 2;
+        GGML_ASSERT(w_ne1 > 0);
+    }
+
+    std::vector<float> x_floats;
+    if (constant_input) {
+        x_floats.assign((size_t) nelem, fill_value);
+    } else {
+        x_floats = make_random_floats((size_t) nelem, 1.0f, rng);
+    }
+    auto w_floats = make_random_floats((size_t) (ncols * w_ne1), 0.5f, rng);
+    auto b_floats = make_random_floats((size_t) ncols, 0.25f, rng);
+
+    ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+
+    ggml_context_ptr ctx_c(ggml_init(params));
+    ggml_tensor * cx = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_F32, ncols, nrows);
+    ggml_tensor * cw = w_ne1 == 1 ? ggml_new_tensor_1d(ctx_c.get(), GGML_TYPE_F32, ncols)
+                                  : ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_F32, ncols, w_ne1);
+    ggml_tensor * cb = ggml_new_tensor_1d(ctx_c.get(), GGML_TYPE_F32, ncols);
+    ggml_tensor * cd = build_norm_fusion_graph(ctx_c.get(), kind, cx, cw, cb, eps, scale);
+    ggml_backend_buffer_ptr cbuf(alloc_ctx(ctx_c.get(), cpu_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+    ggml_backend_tensor_set(cx, x_floats.data(), 0, x_floats.size() * sizeof(float));
+    ggml_backend_tensor_set(cw, w_floats.data(), 0, w_floats.size() * sizeof(float));
+    ggml_backend_tensor_set(cb, b_floats.data(), 0, b_floats.size() * sizeof(float));
+    ggml_cgraph * gf_c = ggml_new_graph(ctx_c.get());
+    ggml_build_forward_expand(gf_c, cd);
+    GGML_ASSERT(ggml_backend_graph_compute(cpu, gf_c) == GGML_STATUS_SUCCESS);
+    std::vector<float> ref((size_t) nelem);
+    ggml_backend_tensor_get(cd, ref.data(), 0, ref.size() * sizeof(float));
+
+    ggml_context_ptr ctx_v(ggml_init(params));
+    ggml_tensor * vx = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, ncols, nrows);
+    ggml_tensor * vw = w_ne1 == 1 ? ggml_new_tensor_1d(ctx_v.get(), GGML_TYPE_F32, ncols)
+                                  : ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, ncols, w_ne1);
+    ggml_tensor * vb = ggml_new_tensor_1d(ctx_v.get(), GGML_TYPE_F32, ncols);
+    ggml_tensor * vd = build_norm_fusion_graph(ctx_v.get(), kind, vx, vw, vb, eps, scale);
+    ggml_backend_buffer_ptr vbuf(alloc_ctx(ctx_v.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+    ggml_backend_tensor_set(vx, x_floats.data(), 0, x_floats.size() * sizeof(float));
+    ggml_backend_tensor_set(vw, w_floats.data(), 0, w_floats.size() * sizeof(float));
+    ggml_backend_tensor_set(vb, b_floats.data(), 0, b_floats.size() * sizeof(float));
+    ggml_cgraph * gf_v = ggml_new_graph(ctx_v.get());
+    ggml_build_forward_expand(gf_v, vd);
+
+    probe.clear();
+    GGML_ASSERT(ggml_backend_graph_compute(vk, gf_v) == GGML_STATUS_SUCCESS);
+    const char * probe_label = norm_fusion_probe_label(kind);
+    const uint64_t hits = probe.count(probe_label);
+    if (expect_fused && hits != 1) {
+        std::fprintf(stderr, "FAIL [%s] expected %s=1, got %llu\n", label, probe_label, (unsigned long long) hits);
+        std::abort();
+    }
+    if (!expect_fused && hits != 0) {
+        std::fprintf(stderr, "FAIL [%s] expected %s=0, got %llu\n", label, probe_label, (unsigned long long) hits);
+        std::abort();
+    }
+
+    std::vector<float> got((size_t) nelem);
+    ggml_backend_tensor_get(vd, got.data(), 0, got.size() * sizeof(float));
+    check_vectors_close(got, ref, GGML_TYPE_F32, label);
+    std::printf("[PASS] NORM FUSION %s (%s %s hits=%llu)\n",
+        label, expect_fused ? "fused" : "unfused", probe_label, (unsigned long long) hits);
+}
+
+void run_norm_fusion_negative_tests(
+        ggml_backend_t vk,
+        ggml_backend_t cpu,
+        ggml_backend_buffer_type_t vk_buft,
+        ggml_backend_buffer_type_t cpu_buft,
+        const fusion_probe & probe,
+        std::mt19937 & rng) {
+    const int64_t ncols = 256;
+    const int64_t nrows = 4;
+    const int64_t nelem = ncols * nrows;
+    const float eps = 1e-5f;
+    ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+
+    // 1. Multi-consumer norm intermediate must refuse NORM_MUL / NORM_MUL_ADD.
+    {
+        auto x_floats = make_random_floats((size_t) nelem, 1.0f, rng);
+        auto w_floats = make_random_floats((size_t) ncols, 0.5f, rng);
+
+        ggml_context_ptr ctx_c(ggml_init(params));
+        ggml_tensor * cx = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_F32, ncols, nrows);
+        ggml_tensor * cw = ggml_new_tensor_1d(ctx_c.get(), GGML_TYPE_F32, ncols);
+        ggml_tensor * cn = ggml_norm(ctx_c.get(), cx, eps);
+        ggml_tensor * c0 = ggml_mul(ctx_c.get(), cn, cw);
+        ggml_tensor * c1 = ggml_scale(ctx_c.get(), cn, 0.5f);
+        ggml_backend_buffer_ptr cbuf(alloc_ctx(ctx_c.get(), cpu_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(cx, x_floats.data(), 0, x_floats.size() * sizeof(float));
+        ggml_backend_tensor_set(cw, w_floats.data(), 0, w_floats.size() * sizeof(float));
+        ggml_cgraph * gf_c = ggml_new_graph(ctx_c.get());
+        ggml_build_forward_expand(gf_c, c0);
+        ggml_build_forward_expand(gf_c, c1);
+        GGML_ASSERT(ggml_backend_graph_compute(cpu, gf_c) == GGML_STATUS_SUCCESS);
+        std::vector<float> ref0((size_t) nelem), ref1((size_t) nelem);
+        ggml_backend_tensor_get(c0, ref0.data(), 0, ref0.size() * sizeof(float));
+        ggml_backend_tensor_get(c1, ref1.data(), 0, ref1.size() * sizeof(float));
+
+        ggml_context_ptr ctx_v(ggml_init(params));
+        ggml_tensor * vx = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, ncols, nrows);
+        ggml_tensor * vw = ggml_new_tensor_1d(ctx_v.get(), GGML_TYPE_F32, ncols);
+        ggml_tensor * vn = ggml_norm(ctx_v.get(), vx, eps);
+        ggml_tensor * v0 = ggml_mul(ctx_v.get(), vn, vw);
+        ggml_tensor * v1 = ggml_scale(ctx_v.get(), vn, 0.5f);
+        ggml_backend_buffer_ptr vbuf(alloc_ctx(ctx_v.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(vx, x_floats.data(), 0, x_floats.size() * sizeof(float));
+        ggml_backend_tensor_set(vw, w_floats.data(), 0, w_floats.size() * sizeof(float));
+        ggml_cgraph * gf_v = ggml_new_graph(ctx_v.get());
+        ggml_build_forward_expand(gf_v, v0);
+        ggml_build_forward_expand(gf_v, v1);
+        probe.clear();
+        GGML_ASSERT(ggml_backend_graph_compute(vk, gf_v) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(probe.count("NORM_MUL") == 0);
+        GGML_ASSERT(probe.count("NORM_MUL_ADD") == 0);
+        std::vector<float> got0((size_t) nelem), got1((size_t) nelem);
+        ggml_backend_tensor_get(v0, got0.data(), 0, got0.size() * sizeof(float));
+        ggml_backend_tensor_get(v1, got1.data(), 0, got1.size() * sizeof(float));
+        check_vectors_close(got0, ref0, GGML_TYPE_F32, "neg_norm_mul_consumer_0");
+        check_vectors_close(got1, ref1, GGML_TYPE_F32, "neg_norm_mul_consumer_1");
+        std::printf("[PASS] NEG norm_mul_multi_consumer (hits=0)\n");
+    }
+
+    // 2. SCALE with a non-zero bias term must refuse RMS_NORM_SCALE.
+    {
+        auto x_floats = make_random_floats((size_t) nelem, 1.0f, rng);
+
+        ggml_context_ptr ctx_c(ggml_init(params));
+        ggml_tensor * cx = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_F32, ncols, nrows);
+        ggml_tensor * cr = ggml_rms_norm(ctx_c.get(), cx, eps);
+        ggml_tensor * cd = ggml_scale_bias(ctx_c.get(), cr, 0.5f, 0.25f);
+        ggml_backend_buffer_ptr cbuf(alloc_ctx(ctx_c.get(), cpu_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(cx, x_floats.data(), 0, x_floats.size() * sizeof(float));
+        ggml_cgraph * gf_c = ggml_new_graph(ctx_c.get());
+        ggml_build_forward_expand(gf_c, cd);
+        GGML_ASSERT(ggml_backend_graph_compute(cpu, gf_c) == GGML_STATUS_SUCCESS);
+        std::vector<float> ref((size_t) nelem);
+        ggml_backend_tensor_get(cd, ref.data(), 0, ref.size() * sizeof(float));
+
+        ggml_context_ptr ctx_v(ggml_init(params));
+        ggml_tensor * vx = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, ncols, nrows);
+        ggml_tensor * vr = ggml_rms_norm(ctx_v.get(), vx, eps);
+        ggml_tensor * vd = ggml_scale_bias(ctx_v.get(), vr, 0.5f, 0.25f);
+        ggml_backend_buffer_ptr vbuf(alloc_ctx(ctx_v.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(vx, x_floats.data(), 0, x_floats.size() * sizeof(float));
+        ggml_cgraph * gf_v = ggml_new_graph(ctx_v.get());
+        ggml_build_forward_expand(gf_v, vd);
+        probe.clear();
+        GGML_ASSERT(ggml_backend_graph_compute(vk, gf_v) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(probe.count("RMS_NORM_SCALE") == 0);
+        std::vector<float> got((size_t) nelem);
+        ggml_backend_tensor_get(vd, got.data(), 0, got.size() * sizeof(float));
+        check_vectors_close(got, ref, GGML_TYPE_F32, "neg_rms_norm_scale_bias");
+        std::printf("[PASS] NEG rms_norm_scale_bias (hits=0)\n");
+    }
+
+    // 3. Non-F32 weight dtype must refuse NORM_MUL.
+    {
+        auto x_floats = make_random_floats((size_t) nelem, 1.0f, rng);
+        auto w_floats = make_random_floats((size_t) ncols, 0.5f, rng);
+        std::vector<ggml_fp16_t> w_f16((size_t) ncols);
+        for (int64_t i = 0; i < ncols; ++i) {
+            w_f16[(size_t) i] = ggml_fp32_to_fp16(w_floats[(size_t) i]);
+        }
+
+        // CPU reference: LayerNorm only; the mixed F32 x F16 multiply is done in C.
+        ggml_context_ptr ctx_c(ggml_init(params));
+        ggml_tensor * cx = ggml_new_tensor_2d(ctx_c.get(), GGML_TYPE_F32, ncols, nrows);
+        ggml_tensor * cn = ggml_norm(ctx_c.get(), cx, eps);
+        ggml_backend_buffer_ptr cbuf(alloc_ctx(ctx_c.get(), cpu_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(cx, x_floats.data(), 0, x_floats.size() * sizeof(float));
+        ggml_cgraph * gf_c = ggml_new_graph(ctx_c.get());
+        ggml_build_forward_expand(gf_c, cn);
+        GGML_ASSERT(ggml_backend_graph_compute(cpu, gf_c) == GGML_STATUS_SUCCESS);
+        std::vector<float> norm_ref((size_t) nelem);
+        ggml_backend_tensor_get(cn, norm_ref.data(), 0, norm_ref.size() * sizeof(float));
+        std::vector<float> ref((size_t) nelem);
+        for (int64_t r = 0; r < nrows; ++r) {
+            for (int64_t c = 0; c < ncols; ++c) {
+                ref[(size_t) (r * ncols + c)] =
+                    norm_ref[(size_t) (r * ncols + c)] * ggml_fp16_to_fp32(w_f16[(size_t) c]);
+            }
+        }
+
+        ggml_context_ptr ctx_v(ggml_init(params));
+        ggml_tensor * vx = ggml_new_tensor_2d(ctx_v.get(), GGML_TYPE_F32, ncols, nrows);
+        ggml_tensor * vw = ggml_new_tensor_1d(ctx_v.get(), GGML_TYPE_F16, ncols);
+        ggml_tensor * vn = ggml_norm(ctx_v.get(), vx, eps);
+        ggml_tensor * vd = ggml_mul(ctx_v.get(), vn, vw);
+        ggml_backend_buffer_ptr vbuf(alloc_ctx(ctx_v.get(), vk_buft, GGML_BACKEND_BUFFER_USAGE_ANY));
+        ggml_backend_tensor_set(vx, x_floats.data(), 0, x_floats.size() * sizeof(float));
+        ggml_backend_tensor_set(vw, w_f16.data(), 0, w_f16.size() * sizeof(ggml_fp16_t));
+        ggml_cgraph * gf_v = ggml_new_graph(ctx_v.get());
+        ggml_build_forward_expand(gf_v, vd);
+        probe.clear();
+        GGML_ASSERT(ggml_backend_graph_compute(vk, gf_v) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(probe.count("NORM_MUL") == 0);
+        std::vector<float> got((size_t) nelem);
+        ggml_backend_tensor_get(vd, got.data(), 0, got.size() * sizeof(float));
+        check_vectors_close(got, ref, GGML_TYPE_F32, "neg_norm_mul_dtype");
+        std::printf("[PASS] NEG norm_mul_f16_weight (hits=0)\n");
+    }
+}
+
+void run_norm_fusion_tests(
+        ggml_backend_t vk,
+        ggml_backend_t cpu,
+        ggml_backend_buffer_type_t vk_buft,
+        ggml_backend_buffer_type_t cpu_buft,
+        const fusion_probe & probe,
+        bool expect_fused,
+        std::mt19937 & rng) {
+    run_norm_fusion_case(vk, cpu, vk_buft, cpu_buft, probe, expect_fused,
+        NFT_NORM_MUL, 320, 6, 0, false, 0.0f, rng, "norm_mul_bcast_320x6");
+    run_norm_fusion_case(vk, cpu, vk_buft, cpu_buft, probe, expect_fused,
+        NFT_NORM_MUL_SWAPPED, 1024, 3, 1, false, 0.0f, rng, "norm_mul_swapped_1024x3");
+    run_norm_fusion_case(vk, cpu, vk_buft, cpu_buft, probe, expect_fused,
+        NFT_NORM_MUL_ADD, 320, 6, 0, false, 0.0f, rng, "norm_mul_add_bcast_320x6");
+    run_norm_fusion_case(vk, cpu, vk_buft, cpu_buft, probe, expect_fused,
+        NFT_NORM_MUL_ADD, 1024, 4, 2, false, 0.0f, rng, "norm_mul_add_outer_bcast_1024x4");
+    run_norm_fusion_case(vk, cpu, vk_buft, cpu_buft, probe, expect_fused,
+        NFT_NORM_MUL_ADD, 256, 2, 0, true, 2.0f, rng, "norm_mul_add_zero_var_256x2");
+    run_norm_fusion_case(vk, cpu, vk_buft, cpu_buft, probe, expect_fused,
+        NFT_RMS_NORM_SCALE, 320, 6, 0, false, 0.0f, rng, "rms_norm_scale_320x6");
+    run_norm_fusion_case(vk, cpu, vk_buft, cpu_buft, probe, expect_fused,
+        NFT_RMS_NORM_SCALE, 1024, 3, 0, false, 0.0f, rng, "rms_norm_scale_1024x3");
+
+    run_norm_fusion_negative_tests(vk, cpu, vk_buft, cpu_buft, probe, rng);
+    std::printf("ALL NORM FUSION PARITY & SAFETY TESTS PASSED\n");
+}
+
 void run_bench(ggml_backend_t vk, ggml_backend_buffer_type_t vk_buft, const fusion_probe & probe, std::mt19937 & rng, const std::string & filter = "") {
     size_t free_mem = 0, total_mem = 0;
     ggml_backend_dev_memory(ggml_backend_get_device(vk), &free_mem, &total_mem);
@@ -1735,6 +2035,10 @@ int main(int argc, char ** argv) {
         run_negative_safety_tests(vk.get(), cpu.get(), vk_buft, cpu_buft, probe, rng,
                                   expected_fused_for(true, GGML_TYPE_Q4_0),
                                   expected_fused_for(false, GGML_TYPE_Q4_0));
+        const char * env_norm = std::getenv("GGML_VK_DISABLE_FUSE_NORM_PARITY");
+        const bool norm_fusion_disabled = env_norm != nullptr && std::strcmp(env_norm, "1") == 0;
+        run_norm_fusion_tests(vk.get(), cpu.get(), vk_buft, cpu_buft, probe,
+                              !disable_fusion && !norm_fusion_disabled, rng);
         std::printf("ALL VK FUSION PARITY & SAFETY TESTS PASSED\n");
     }
 
