@@ -1594,5 +1594,181 @@ class TestServeRecipesCli(unittest.TestCase):
         self.assertIn("unknown --device", bad.stderr)
 
 
+FAKE_QT_SCRIPT = r'''
+import os, sys
+from pathlib import Path
+role, argv = sys.argv[1], sys.argv[2:]
+with open(os.environ["FAKE_QT_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(role + " " + " ".join(argv) + "\n")
+pos, i = [], 0
+while i < len(argv):
+    a = argv[i]
+    if a in ("--imatrix", "-o", "-m", "-f", "-t", "-c", "--save-all-logits", "--kl-divergence-base"):
+        if a == "-o":
+            Path(argv[i + 1]).write_bytes(b"imatrix")
+        if a == "--save-all-logits":
+            Path(argv[i + 1]).write_bytes(b"logits")
+        i += 2
+        continue
+    if a.startswith("-"):
+        i += 1
+        continue
+    pos.append(a)
+    i += 1
+if role == "llama-quantize":
+    src = Path(pos[0]).read_bytes()
+    Path(pos[1]).write_bytes(src[: max(1, len(src) // 2)])
+elif role == "llama-perplexity":
+    if "--kl-divergence-base" in argv:
+        print("Mean    KLD: %10.6f ± 0.000100" % float(os.environ.get("FAKE_QT_KLD", "0.5")), file=sys.stderr)
+        print("Final estimate: PPL = 10.0500 +/- 0.0100", file=sys.stderr)
+    else:
+        print("Final estimate: PPL = 10.0000 +/- 0.0100", file=sys.stderr)
+'''
+
+
+class TestQt02QuantizeCli(unittest.TestCase):
+    """QT-02 opt-in `sandrune quantize`: imatrix calibration, size budget, fail-closed KLD gate."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._td = tempfile.TemporaryDirectory()
+        root = Path(cls._td.name)
+        cls.root = root
+        cls.model = root / "base.f16.gguf"
+        _write_synthetic_gguf(cls.model, meta=MUSE_SERVE_META, tensors=[("blk.0.attn_q.weight", (4096, 4096), 12)])
+        cls.data = root / "calib.txt"
+        cls.data.write_text("sand runes on honeykrisp\n" * 64, encoding="utf-8")
+        cls.log = root / "argv.log"
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        fake_py = root / "fake_llama.py"
+        fake_py.write_text(FAKE_QT_SCRIPT, encoding="utf-8")
+        for exe in ("llama-quantize", "llama-imatrix", "llama-perplexity"):
+            fake = bin_dir / exe
+            fake.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_py}" {exe} "$@"\n', encoding="utf-8")
+            fake.chmod(0o755)
+        cls.env = dict(os.environ, SANDRUNE_BIN_DIR=str(bin_dir), FAKE_QT_LOG=str(cls.log))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._td.cleanup()
+
+    def _quantize(self, name: str, *extra: str, kld: float | None = None) -> tuple[subprocess.CompletedProcess, Path]:
+        out = self.root / f"{name}.Q4_K_M.gguf"
+        self.log.write_text("", encoding="utf-8")
+        env = dict(self.env)
+        if kld is not None:
+            env["FAKE_QT_KLD"] = str(kld)
+        proc = subprocess.run(
+            [sys.executable, str(CLI_PATH), "quantize", str(self.model), str(out), *extra],
+            text=True, capture_output=True, env=env, check=False,
+        )
+        return proc, out
+
+    def _receipt(self, out: Path) -> dict:
+        return json.loads(Path(str(out) + ".qt02.json").read_text(encoding="utf-8"))
+
+    def _log(self, role: str) -> list[str]:
+        return [ln for ln in self.log.read_text(encoding="utf-8").splitlines() if ln.startswith(role + " ")]
+
+    def test_plain_quantize_has_no_gate_and_no_perplexity(self) -> None:
+        proc, out = self._quantize("plain")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(out.is_file())
+        self.assertIn("no gate", proc.stdout)
+        self.assertEqual(self._log("llama-perplexity"), [])
+        rec = self._receipt(out)
+        self.assertTrue(rec["accepted"])
+        self.assertIsNone(rec["quality_gate"])
+        self.assertIsNone(rec["track"])
+
+    def test_imatrix_calibration_runs_llama_imatrix(self) -> None:
+        proc, out = self._quantize("calib", "--imatrix-from", str(self.data), "--pure")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(Path(str(out) + ".imatrix").is_file())
+        self.assertEqual(len(self._log("llama-imatrix")), 1)
+        self.assertIn(f"--imatrix {out}.imatrix --pure", self._log("llama-quantize")[0])
+        self.assertEqual(self._receipt(out)["type"], "Q4_K_M")
+
+    def test_kld_gate_measures_base_and_quant_then_passes(self) -> None:
+        ledger = self.root / "ledger.jsonl"
+        proc, out = self._quantize("pass", "--kld-gate", "--eval-data", str(self.data), "--niah", "0.95",
+                                   "--ledger", str(ledger), "--track", "default", kld=0.01)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(out.is_file())
+        self.assertIn("gate PASS", proc.stdout)
+        ppl_runs = self._log("llama-perplexity")
+        self.assertEqual(len(ppl_runs), 2)
+        self.assertIn("--save-all-logits", ppl_runs[0])
+        self.assertIn("--kl-divergence-base", ppl_runs[1])
+        self.assertFalse(Path(str(out) + ".base.logits").exists())
+        rec = self._receipt(out)
+        gate = rec["quality_gate"]
+        self.assertEqual(gate["verdict"], "PASS")
+        self.assertEqual(gate["kld"], 0.01)
+        self.assertAlmostEqual(rec["measured"]["ppl_base"], 10.0)
+        self.assertAlmostEqual(gate["ppl_delta_pct"], 0.5)
+        self.assertEqual(gate["registry_version"], rc.QUALITY_GATE_REGISTRY_VERSION)
+        self.assertTrue(rec["accepted"])
+        rows = rc.load_abba_ledger(ledger)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["quant"], "Q4_K_M")
+        self.assertEqual(rows[0]["quality_gate"]["verdict"], "PASS")
+        self.assertEqual(rows[0]["model"], self.model.name)
+
+    def test_kld_gate_rejects_above_threshold_and_deletes_output(self) -> None:
+        proc, out = self._quantize("fail", "--kld-gate", "--eval-data", str(self.data), "--niah", "0.95", kld=0.5)
+        self.assertEqual(proc.returncode, 3)
+        self.assertFalse(out.exists())
+        self.assertIn("REJECTED (FAIL)", proc.stderr)
+        rec = self._receipt(out)
+        self.assertFalse(rec["accepted"])
+        self.assertEqual(rec["rejected"], "FAIL")
+        self.assertEqual(rec["quality_gate"]["failures"], ["kld"])
+
+    def test_kld_gate_keep_on_fail_retains_rejected_output(self) -> None:
+        proc, out = self._quantize("keep", "--kld-gate", "--kld", "0.9", "--ppl-delta-pct", "0.1",
+                                   "--niah", "0.95", "--keep-on-fail")
+        self.assertEqual(proc.returncode, 3)
+        self.assertTrue(out.is_file())
+        self.assertFalse(self._receipt(out)["accepted"])
+
+    def test_kld_gate_missing_niah_fails_closed(self) -> None:
+        proc, out = self._quantize("missing", "--kld-gate", "--eval-data", str(self.data), kld=0.001)
+        self.assertEqual(proc.returncode, 3)
+        rec = self._receipt(out)
+        self.assertEqual(rec["quality_gate"]["verdict"], "FAIL_MISSING_METRIC")
+        self.assertEqual(rec["quality_gate"]["missing"], ["niah"])
+        self.assertFalse(out.exists())
+
+    def test_kld_gate_unknown_track_is_refused(self) -> None:
+        proc, out = self._quantize("track", "--kld-gate", "--track", "no_such_track", "--kld", "0.01",
+                                   "--ppl-delta-pct", "0.1", "--niah", "0.95")
+        self.assertEqual(proc.returncode, 3)
+        rec = self._receipt(out)
+        self.assertEqual(rec["rejected"], "FAIL_UNKNOWN_TRACK")
+        self.assertEqual(self._log("llama-perplexity"), [])
+
+    def test_size_budget_rejects_oversized_output(self) -> None:
+        proc, out = self._quantize("size", "--max-size-gib", "1e-12")
+        self.assertEqual(proc.returncode, 3)
+        self.assertFalse(out.exists())
+        self.assertEqual(self._receipt(out)["rejected"], "FAIL_SIZE")
+
+    def test_refuses_in_place_and_existing_output(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(CLI_PATH), "quantize", str(self.model), str(self.model)],
+            text=True, capture_output=True, env=self.env, check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("must differ", proc.stderr)
+        proc, out = self._quantize("exists")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc, _ = self._quantize("exists")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("--overwrite", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
