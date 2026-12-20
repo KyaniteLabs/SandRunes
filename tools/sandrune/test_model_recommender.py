@@ -618,5 +618,27 @@ class TestModelRecommender(unittest.TestCase):
             self.assertFalse(cli_mod._is_addon_model(tmp / "goldflash-7b-Q4_K_M.gguf"))
 
 
+class ReasoningBudgetMessageTests(unittest.TestCase):
+    def test_to_cli_flags_emits_budget_message_only_when_set(self) -> None:
+        bare = mr.SamplingSpec("thinking", 1.0, 0.95, 0, 0.0, 0.0, 1.0, "test")
+        self.assertNotIn("--reasoning-budget-message", bare.to_cli_flags())
+        set_msg = mr.SamplingSpec("thinking", 1.0, 0.95, 0, 0.0, 0.0, 1.0, "test",
+            reasoning_budget_message="test-message")
+        flags = set_msg.to_cli_flags()
+        self.assertIn("--reasoning-budget-message", flags)
+        self.assertIn("test-message", flags)
+
+    def test_cascade3_thinking_profile_has_budget_message(self) -> None:
+        mc = mr.lookup_sampling_profile("Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS.gguf")
+        self.assertEqual(mc.reasoning_budget_message, "I will now respond with the required tool call or final answer.")
+        flags = mc.to_cli_flags()
+        self.assertIn("--reasoning-budget-message", flags)
+        self.assertIn("I will now respond with the required tool call or final answer.", flags)
+
+    def test_cascade3_sampling_params_remain_official(self) -> None:
+        mc = mr.lookup_sampling_profile("Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS.gguf")
+        self.assertEqual((mc.temp, mc.top_p, mc.top_k, mc.min_p), (1.0, 0.95, 0, 0.0))
+        self.assertEqual((mc.presence_penalty, mc.repeat_penalty), (0.0, 1.0))
+
 if __name__ == "__main__":
     unittest.main()
