@@ -198,7 +198,6 @@ _CLASS_RES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (cls, re.compile(pat)) for cls, pat in _CLASS_PATTERNS
 )
 _TENSOR_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
-_LAYER_PREFIX_RE = re.compile(r"^(.*?\\d+\.)")
 _MOE_EXPERT_RE = re.compile(r"(?:^|\.)ffn_(?:gate|up|down|gate_up)(?:_exps|\.\d+)\.weight$")
 
 _SPEC_KEYS = frozenset({"schema", "model", "device", "quality_track", "budget", "sensitivity", "tensors"})
@@ -284,14 +283,27 @@ def classify_tensor(name: str) -> str:
     return "other"
 
 
-def _ceiling_index(current_dtype: str) -> int:
-    """Highest ladder rung whose bpw does not exceed the current dtype's bpw."""
+def _reject_json_constant(token: str) -> Any:
+    raise QuantPlanError(ERROR_INVALID_SPEC, f"non-finite JSON constant {token!r} is not allowed")
+
+
+def _ceiling_index(current_dtype: str) -> int | None:
+    """Highest ladder rung whose bpw does not exceed the current dtype's bpw, or None if below the ladder."""
     cur_bpw = DTYPE_BPW[current_dtype]
-    best = 0
+    best: int | None = None
     for j, name in enumerate(CANDIDATE_DTYPES):
         if DTYPE_BPW[name] <= cur_bpw:
             best = j
     return best
+
+
+def _effective_dtype(tensor: "TensorInput", idx: int) -> str:
+    return tensor.pinned_dtype if tensor.pinned_dtype is not None else CANDIDATE_DTYPES[idx]
+
+
+def _dtype_sort_key(dtype: str) -> tuple[int, float, str]:
+    rank = CANDIDATE_DTYPES.index(dtype) if dtype in CANDIDATE_DTYPES else -1
+    return (rank, DTYPE_BPW[dtype], dtype)
 
 
 # --- Parsed input --------------------------------------------------------------------
@@ -309,6 +321,7 @@ class TensorInput:
     raw_sensitivity: float
     sensitivity: float
     weight: float
+    pinned_dtype: str | None = None
 
     @property
     def compressible(self) -> bool:
@@ -456,7 +469,7 @@ def parse_spec(
         raise QuantPlanError(ERROR_INVALID_SPEC, "spec.tensors must be a non-empty list")
 
     track = quality_track if quality_track is not None else spec.get("quality_track", "default")
-    if track not in rc.QUALITY_GATE_REGISTRY:
+    if not isinstance(track, str) or track not in rc.QUALITY_GATE_REGISTRY:
         raise QuantPlanError(
             ERROR_INVALID_SPEC,
             f"unknown quality_track {track!r} (registered: {', '.join(sorted(rc.QUALITY_GATE_REGISTRY))})",
@@ -487,7 +500,14 @@ def parse_spec(
         floor = CLASS_FLOOR[cls]
         lo = CANDIDATE_DTYPES.index(floor)
         hi = _ceiling_index(current_dtype)
-        lo = min(lo, hi)
+        pinned_dtype: str | None = None
+        if hi is None:
+            # Source dtype sits below the lowest ladder rung (e.g. iq2_xxs); never promote it.
+            lo = 0
+            hi = 0
+            pinned_dtype = current_dtype
+        else:
+            lo = min(lo, hi)
         if inline is not None:
             if name in table:
                 raise QuantPlanError(ERROR_INVALID_SPEC, f"tensor {name!r} sets sensitivity both inline and in the table")
@@ -495,9 +515,12 @@ def parse_spec(
         tensors.append(TensorInput(
             name=name, tensor_class=cls, shape=shape, n_params=n_params, current_dtype=current_dtype,
             lo_idx=lo, hi_idx=hi, floor=floor, raw_sensitivity=0.0, sensitivity=0.0, weight=0.0,
+            pinned_dtype=pinned_dtype,
         ))
 
     compressible = [t for t in tensors if t.compressible]
+    if not compressible:
+        raise QuantPlanError(ERROR_INVALID_SPEC, "spec must include at least one compressible tensor")
     if table:
         missing = sorted(t.name for t in compressible if t.name not in table)
         if missing:
@@ -507,6 +530,8 @@ def parse_spec(
             )
     raw_sens = {t.name: table.get(t.name, CLASS_PRIOR[t.tensor_class]) for t in compressible}
     mass = sum(t.n_params for t in compressible)
+    if mass <= 0:
+        raise QuantPlanError(ERROR_INVALID_SPEC, "spec must include at least one compressible tensor")
     mean = sum(t.n_params * raw_sens[t.name] for t in compressible) / mass
     if not mean > 0.0:
         raise QuantPlanError(ERROR_INVALID_SPEC, "sensitivity weights must not all be zero")
@@ -537,7 +562,7 @@ def load_spec(path: Path | str) -> dict[str, Any]:
     """Read a spec JSON file, failing closed on I/O or decode errors."""
     p = Path(path)
     try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
+        raw = json.loads(p.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
     except FileNotFoundError as exc:
         raise QuantPlanError(ERROR_INVALID_SPEC, f"spec file not found: {p}") from exc
     except OSError as exc:
@@ -564,7 +589,7 @@ def solve(tensors: tuple[TensorInput, ...], budget_bytes: float) -> tuple[list[i
     grows. Raises INFEASIBLE_BUDGET when even the floor plan exceeds the budget.
     """
     cur = [t.lo_idx for t in tensors]
-    total = sum(dtype_nbytes(t.n_params, CANDIDATE_DTYPES[cur[i]]) for i, t in enumerate(tensors))
+    total = sum(dtype_nbytes(t.n_params, _effective_dtype(t, cur[i])) for i, t in enumerate(tensors))
     if total > budget_bytes:
         floor_gib = total / GIB
         budget_gib = budget_bytes / GIB
@@ -581,7 +606,7 @@ def solve(tensors: tuple[TensorInput, ...], budget_bytes: float) -> tuple[list[i
     def push(i: int) -> None:
         t = tensors[i]
         j = cur[i]
-        if j >= t.hi_idx:
+        if t.pinned_dtype is not None or j >= t.hi_idx:
             return
         cost = dtype_nbytes(t.n_params, CANDIDATE_DTYPES[j + 1]) - dtype_nbytes(t.n_params, CANDIDATE_DTYPES[j])
         gain = t.weight * (KLD_PRIOR[CANDIDATE_DTYPES[j]] - KLD_PRIOR[CANDIDATE_DTYPES[j + 1]])
@@ -611,7 +636,7 @@ def _plan_bytes_and_kld(tensors: tuple[TensorInput, ...], indices: list[int], *,
     total = 0
     kld = 0.0
     for t, j in zip(tensors, indices):
-        dt = t.current_dtype if use_current else CANDIDATE_DTYPES[j]
+        dt = t.current_dtype if use_current else _effective_dtype(t, j)
         total += dtype_nbytes(t.n_params, dt)
         if t.compressible:
             kld += t.weight * KLD_PRIOR[dt]
@@ -643,36 +668,75 @@ def _template(name: str) -> str:
     return re.sub(r"\d+", r"\\d+", re.escape(name))
 
 
-def _common_prefix(items: list[str]) -> str:
-    prefix = items[0]
+def _tokenize_template(tmpl: str) -> tuple[str, ...]:
+    """Split a regex template into atomic units so prefix/suffix never split escapes."""
+    tokens: list[str] = []
+    i = 0
+    n = len(tmpl)
+    while i < n:
+        if tmpl[i] == "\\":
+            if tmpl.startswith(r"\d+", i):
+                tokens.append(r"\d+")
+                i += 3
+            elif i + 1 < n:
+                tokens.append(tmpl[i:i + 2])
+                i += 2
+            else:
+                tokens.append(tmpl[i])
+                i += 1
+        else:
+            tokens.append(tmpl[i])
+            i += 1
+    return tuple(tokens)
+
+
+def _common_prefix(items: list[tuple[str, ...]]) -> tuple[str, ...]:
+    prefix = list(items[0])
     for item in items[1:]:
-        while prefix and not item.startswith(prefix):
-            prefix = prefix[:-1]
-    return prefix
+        limit = min(len(prefix), len(item))
+        k = 0
+        while k < limit and prefix[k] == item[k]:
+            k += 1
+        del prefix[k:]
+        if not prefix:
+            break
+    return tuple(prefix)
 
 
-def _common_suffix(items: list[str], limit: int) -> str:
-    suffix = ""
+def _common_suffix(items: list[tuple[str, ...]], limit: int) -> tuple[str, ...]:
+    suffix: list[str] = []
     k = 0
     while k < limit:
-        ch = items[0][len(items[0]) - 1 - k]
-        if any(it[len(it) - 1 - k] != ch for it in items[1:]):
+        tok = items[0][len(items[0]) - 1 - k]
+        if any(it[len(it) - 1 - k] != tok for it in items[1:]):
             break
-        suffix = ch + suffix
+        suffix.append(tok)
         k += 1
-    return suffix
+    suffix.reverse()
+    return tuple(suffix)
 
 
 def _merge_regex(group: list[str]) -> str | None:
     """Merge templates into one regex core, or None when they share no usable prefix/suffix."""
     if len(group) == 1:
-        return group[0]
-    prefix = _common_prefix(group)
-    suffix = _common_suffix(group, min(len(g) for g in group) - len(prefix))
-    middles = [g[len(prefix):len(g) - len(suffix)] for g in group]
+        core = group[0]
+        try:
+            re.compile("^" + core + "$")
+        except re.error as exc:
+            raise QuantPlanError(ERROR_INVALID_SPEC, f"invalid regex template {core!r}: {exc}") from exc
+        return core
+    tokenized = [_tokenize_template(g) for g in group]
+    prefix = _common_prefix(tokenized)
+    suffix = _common_suffix(tokenized, min(len(t) for t in tokenized) - len(prefix))
+    middles = ["".join(t[len(prefix):len(t) - len(suffix)]) for t in tokenized]
     if not prefix or not suffix or any(not m for m in middles):
         return None
-    return prefix + "(?:" + "|".join(middles) + ")" + suffix
+    core = "".join(prefix) + "(?:" + "|".join(middles) + ")" + "".join(suffix)
+    try:
+        re.compile("^" + core + "$")
+    except re.error:
+        return None
+    return core
 
 
 def _coalesce_templates(templates: list[str]) -> list[tuple[str, list[str]]]:
@@ -687,11 +751,16 @@ def _coalesce_templates(templates: list[str]) -> list[tuple[str, list[str]]]:
 
 
 def _flag_entry(core: str, dtype: str, members: list[int], tensors: tuple[TensorInput, ...]) -> dict[str, Any]:
+    pattern = "^" + core + "$"
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        raise QuantPlanError(ERROR_INVALID_SPEC, f"invalid emitted regex {pattern!r}: {exc}") from exc
     names = sorted(tensors[i].name for i in members)
     return {
-        "regex": "^" + core + "$",
+        "regex": pattern,
         "dtype": dtype,
-        "flag": "^" + core + "$=" + dtype,
+        "flag": pattern + "=" + dtype,
         "classes": sorted({tensors[i].tensor_class for i in members}),
         "tensors": names,
         "n_params": sum(tensors[i].n_params for i in members),
@@ -710,13 +779,11 @@ def build_tensor_types(tensors: tuple[TensorInput, ...], indices: list[int]) -> 
     """
     by_dtype: dict[str, list[int]] = {}
     for i, j in enumerate(indices):
-        by_dtype.setdefault(CANDIDATE_DTYPES[j], []).append(i)
+        by_dtype.setdefault(_effective_dtype(tensors[i], j), []).append(i)
     template_counts = Counter(_template(t.name) for t in tensors)
     flags: list[dict[str, Any]] = []
-    for dtype in CANDIDATE_DTYPES:
-        idxs = sorted(by_dtype.get(dtype, []), key=lambda i: tensors[i].name)
-        if not idxs:
-            continue
+    for dtype in sorted(by_dtype, key=_dtype_sort_key):
+        idxs = sorted(by_dtype[dtype], key=lambda i: tensors[i].name)
         groups: dict[str, list[int]] = {}
         for i in idxs:
             groups.setdefault(_template(tensors[i].name), []).append(i)
@@ -744,16 +811,23 @@ def build_quantize_argv(flags: list[dict[str, Any]], tensors: tuple[TensorInput,
     """
     argv = ["llama-quantize"]
     for cls, option in (("token_embd", "--token-embedding-type"), ("output", "--output-tensor-type")):
-        dtypes = sorted({CANDIDATE_DTYPES[j] for t, j in zip(tensors, indices) if t.tensor_class == cls})
+        dtypes = sorted({_effective_dtype(t, j) for t, j in zip(tensors, indices) if t.tensor_class == cls})
         if len(dtypes) == 1:
             argv += [option, dtypes[0]]
     for flag in flags:
         argv += ["--tensor-type", flag["flag"]]
     dominant: dict[str, int] = {}
     for t, j in zip(tensors, indices):
-        dtype = CANDIDATE_DTYPES[j]
+        dtype = _effective_dtype(t, j)
         dominant[dtype] = dominant.get(dtype, 0) + t.n_params
-    base_dtype = max(CANDIDATE_DTYPES, key=lambda d: (dominant.get(d, 0), -CANDIDATE_DTYPES.index(d)))
+    base_dtype = max(
+        dominant,
+        key=lambda d: (
+            dominant[d],
+            -(CANDIDATE_DTYPES.index(d) if d in CANDIDATE_DTYPES else -1),
+            -DTYPE_BPW[d],
+        ),
+    )
     argv += ["<input.gguf>", "<output.gguf>", base_dtype]
     return argv
 
@@ -792,44 +866,77 @@ def build_model_spec(
     geo = _model_geometry(tensors)
     total_params = sum(t.n_params for t in tensors)
     output_bytes = sum(
-        dtype_nbytes(t.n_params, CANDIDATE_DTYPES[j])
+        dtype_nbytes(t.n_params, _effective_dtype(t, j))
         for t, j in zip(tensors, indices) if t.tensor_class == "output"
     )
-    active = overrides.pop("active_params_b", None)
-    if active is None:
+    active_raw = overrides.pop("active_params_b", None)
+    if active_raw is None:
         if geo["moe"]:
             raise QuantPlanError(
                 ERROR_INVALID_SPEC,
                 "model.active_params_b is required for MoE specs to estimate the decode roof (or set device: null)",
             )
         active = total_params / 1e9
-    n_embd = overrides.pop("n_embd", None) or geo["n_embd"]
-    vocab = overrides.pop("vocab", None) or geo["vocab"]
+    else:
+        active = _positive_float(active_raw, "model.active_params_b")
+    n_embd_raw = overrides.pop("n_embd", None)
+    n_embd = _positive_int(n_embd_raw, "model.n_embd") if n_embd_raw is not None else geo["n_embd"]
+    vocab_raw = overrides.pop("vocab", None)
+    vocab = _positive_int(vocab_raw, "model.vocab") if vocab_raw is not None else geo["vocab"]
     if n_embd is None or vocab is None:
         raise QuantPlanError(
             ERROR_INVALID_SPEC,
             "model.n_embd and model.vocab are required when the spec has no 2-D token_embd/output tensor",
         )
-    lm_head_gib = overrides.pop("lm_head_gib_estimate", None)
-    if lm_head_gib is None:
-        lm_head_gib = output_bytes / GIB
+    lm_head_gib_raw = overrides.pop("lm_head_gib_estimate", None)
+    lm_head_gib = (
+        _non_negative_float(lm_head_gib_raw, "model.lm_head_gib_estimate")
+        if lm_head_gib_raw is not None
+        else output_bytes / GIB
+    )
+    n_layers_raw = overrides.pop("n_layers", None)
+    n_layers = (
+        _positive_int(n_layers_raw, "model.n_layers")
+        if n_layers_raw is not None
+        else (geo["n_layers"] if geo["n_layers"] is not None else 1)
+    )
+    full_attn_frac_raw = overrides.pop("full_attn_frac", None)
+    full_attn_frac = (
+        _positive_float(full_attn_frac_raw, "model.full_attn_frac")
+        if full_attn_frac_raw is not None
+        else 1.0
+    )
+    n_kv_heads_raw = overrides.pop("n_kv_heads", None)
+    n_kv_heads = _positive_int(n_kv_heads_raw, "model.n_kv_heads") if n_kv_heads_raw is not None else 1
+    head_dim_raw = overrides.pop("head_dim", None)
+    head_dim = _positive_int(head_dim_raw, "model.head_dim") if head_dim_raw is not None else 64
+    swa_window_raw = overrides.pop("swa_window", None)
+    swa_window = _positive_int(swa_window_raw, "model.swa_window") if swa_window_raw is not None else None
+    act_mb_raw = overrides.pop("act_mb_per_token", None)
+    act_mb_per_token = _non_negative_float(act_mb_raw, "model.act_mb_per_token") if act_mb_raw is not None else 0.0
+    measured_tg_raw = overrides.pop("measured_tg_tps", None)
+    measured_tg_tps = (
+        _non_negative_float(measured_tg_raw, "model.measured_tg_tps")
+        if measured_tg_raw is not None
+        else None
+    )
     raw: dict[str, Any] = {
         "id": overrides.pop("id", None) or "quant_plan",
         "name": overrides.pop("name", None) or "quant_plan",
         "arch": overrides.pop("arch", None) or "unknown",
         "total_params_b": total_params / 1e9,
         "active_params_b": active,
-        "quant_gib": sum(dtype_nbytes(t.n_params, CANDIDATE_DTYPES[j]) for t, j in zip(tensors, indices)) / GIB,
-        "n_layers": overrides.pop("n_layers", None) or geo["n_layers"] or 1,
-        "full_attn_frac": overrides.pop("full_attn_frac", None) or 1.0,
-        "n_kv_heads": overrides.pop("n_kv_heads", None) or 1,
-        "head_dim": overrides.pop("head_dim", None) or 64,
-        "swa_window": overrides.pop("swa_window", None),
+        "quant_gib": sum(dtype_nbytes(t.n_params, _effective_dtype(t, j)) for t, j in zip(tensors, indices)) / GIB,
+        "n_layers": n_layers,
+        "full_attn_frac": full_attn_frac,
+        "n_kv_heads": n_kv_heads,
+        "head_dim": head_dim,
+        "swa_window": swa_window,
         "n_embd": n_embd,
         "vocab": vocab,
-        "act_mb_per_token": overrides.pop("act_mb_per_token", None) or 0.0,
+        "act_mb_per_token": act_mb_per_token,
         "lm_head_gib_estimate": lm_head_gib,
-        "measured_tg_tps": overrides.pop("measured_tg_tps", None),
+        "measured_tg_tps": measured_tg_tps,
         "measured_source": overrides.pop("measured_source", None) or "",
     }
     try:
@@ -885,14 +992,14 @@ def _class_summary(tensors: tuple[TensorInput, ...], indices: list[int]) -> list
     out = []
     for cls in sorted(by_class):
         members = by_class[cls]
-        dtypes = sorted({CANDIDATE_DTYPES[indices[i]] for i in members}, key=CANDIDATE_DTYPES.index)
+        dtypes = sorted({_effective_dtype(tensors[i], indices[i]) for i in members}, key=_dtype_sort_key)
         out.append({
             "class": cls,
             "floor": CLASS_FLOOR[cls],
             "dtypes": dtypes,
             "tensors": len(members),
             "n_params": sum(tensors[i].n_params for i in members),
-            "plan_bytes": sum(dtype_nbytes(tensors[i].n_params, CANDIDATE_DTYPES[indices[i]]) for i in members),
+            "plan_bytes": sum(dtype_nbytes(tensors[i].n_params, _effective_dtype(tensors[i], indices[i])) for i in members),
         })
     return out
 
@@ -948,7 +1055,7 @@ def plan_quant(
 
     tensor_rows = []
     for t, j in zip(tensors, indices):
-        dtype = CANDIDATE_DTYPES[j]
+        dtype = _effective_dtype(t, j)
         tensor_rows.append({
             "name": t.name,
             "class": t.tensor_class,
@@ -1123,16 +1230,28 @@ def main(argv: list[str] | None = None) -> int:
             quality_track=args.quality_track,
             device=args.device,
         )
+        output_json = json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False) if args.json else None
         if args.out:
-            atomic_write_json(Path(args.out), receipt)
+            try:
+                atomic_write_json(Path(args.out), receipt)
+            except (OSError, ValueError) as exc:
+                raise QuantPlanError(ERROR_INVALID_SPEC, f"cannot write receipt {args.out}: {exc}") from exc
     except QuantPlanError as exc:
         if args.json:
-            print(json.dumps(_error_payload(exc), indent=2, sort_keys=True))
+            print(json.dumps(_error_payload(exc), indent=2, sort_keys=True, allow_nan=False))
         else:
             print(f"ERROR [{exc.code}]: {exc.message}", file=sys.stderr)
         return 1
+    except ValueError as exc:
+        err = QuantPlanError(ERROR_INVALID_SPEC, f"cannot serialize receipt: {exc}")
+        if args.json:
+            print(json.dumps(_error_payload(err), indent=2, sort_keys=True, allow_nan=False))
+        else:
+            print(f"ERROR [{err.code}]: {err.message}", file=sys.stderr)
+        return 1
     if args.json:
-        print(json.dumps(receipt, indent=2, sort_keys=True))
+        assert output_json is not None
+        print(output_json)
     else:
         print(format_plan(receipt))
     return 0

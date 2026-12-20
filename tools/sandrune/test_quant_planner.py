@@ -386,6 +386,47 @@ class TestQuantPlannerFlags(unittest.TestCase):
             self.assertEqual(sorted(matches), sorted(flag["tensors"]))
         self.assertEqual(sum(f["bytes"] for f in flags), receipt["plan"]["total_bytes"])
 
+    def test_regex_coalescer_preserves_escape_boundaries(self) -> None:
+        pairs = [
+            ("blk.0.x1.weight", "blk.0.x-y.weight"),
+            ("blk.0.a-b.weight", "blk.0.a.b.weight"),
+        ]
+        for left, right in pairs:
+            with self.subTest(pair=(left, right)):
+                spec = {
+                    "schema": qp.QUANT_PLANNER_SCHEMA,
+                    "device": None,
+                    "tensors": [
+                        {"name": left, "shape": [256, 256], "dtype": "f16"},
+                        {"name": right, "shape": [256, 256], "dtype": "f16"},
+                    ],
+                }
+                receipt = qp.plan_quant(spec, max_model_gib=0.01)
+                flags = receipt["tensor_types"]
+                self.assertEqual(len(flags), 1)
+                pattern = re.compile(flags[0]["regex"])
+                self.assertIsNotNone(pattern.fullmatch(left))
+                self.assertIsNotNone(pattern.fullmatch(right))
+                self.assertIsNone(pattern.fullmatch("blk.0.other.weight"))
+                self.assertEqual(sorted(flags[0]["tensors"]), sorted([left, right]))
+
+    def test_iq2_xxs_source_is_never_up_quantized(self) -> None:
+        spec = _dense_spec(n_layers=1)
+        for t in spec["tensors"]:
+            if t["name"] == "blk.0.ffn_gate.weight":
+                t["dtype"] = "iq2_xxs"
+        receipt = qp.plan_quant(spec, max_model_gib=0.05)
+        rows = {row["name"]: row for row in receipt["tensors"]}
+        gate = rows["blk.0.ffn_gate.weight"]
+        self.assertEqual(gate["from"], "iq2_xxs")
+        self.assertEqual(gate["to"], "iq2_xxs")
+        self.assertTrue(gate["source_below_floor"])
+        self.assertEqual(gate["bytes_after"], qp.dtype_nbytes(gate["n_params"], "iq2_xxs"))
+        matched_flags = [f for f in receipt["tensor_types"] if "blk.0.ffn_gate.weight" in f["tensors"]]
+        self.assertEqual(len(matched_flags), 1)
+        self.assertEqual(matched_flags[0]["dtype"], "iq2_xxs")
+        self.assertIsNotNone(re.compile(matched_flags[0]["regex"]).fullmatch("blk.0.ffn_gate.weight"))
+
     def test_quantize_argv_shape(self) -> None:
         receipt = qp.plan_quant(_dense_spec(), max_model_gib=0.010)
         argv = receipt["quantize_argv"]
@@ -531,8 +572,18 @@ class TestQuantPlannerRejection(unittest.TestCase):
         self._reject(mutate(tensors={"name": "x"}))
         self._reject(mutate(tensors=["x"]))
         self._reject(mutate(quality_track="nope"))
+        self._reject(mutate(quality_track=["unhashable"]))
         self._reject(mutate(device=7))
         self._reject(mutate(model={"quant_gib": 1.0}))
+        self._reject(mutate(model={"act_mb_per_token": math.nan}), max_model_gib=0.05)
+        self._reject(mutate(model={"n_kv_heads": 0}), max_model_gib=0.05)
+        self._reject(mutate(model={"head_dim": 0}), max_model_gib=0.05)
+        self._reject(mutate(model={"full_attn_frac": 0.0}), max_model_gib=0.05)
+        all_norm = {
+            "schema": qp.QUANT_PLANNER_SCHEMA,
+            "tensors": [{"name": "blk.0.attn_norm.weight", "shape": [512], "dtype": "f16"}],
+        }
+        self._reject(all_norm, max_model_gib=0.01)
         self._reject(mutate(budget={}))
         self._reject(mutate(budget={"max_model_gib": 0}))
         self._reject(mutate(budget={"max_model_gib": -1.0}))
@@ -664,6 +715,18 @@ class TestQuantPlannerCli(unittest.TestCase):
             res_nobudget = self._run("--spec", str(spec_path), "--json")
             self.assertEqual(res_nobudget.returncode, 1)
             self.assertEqual(json.loads(res_nobudget.stdout)["error"]["code"], "INVALID_SPEC")
+            nan_spec = Path(tmp) / "nan.json"
+            nan_payload = _dense_spec(n_layers=1)
+            nan_payload["model"] = {"act_mb_per_token": 0.0}
+            nan_text = json.dumps(nan_payload).replace('"act_mb_per_token": 0.0', '"act_mb_per_token": NaN')
+            nan_spec.write_text(nan_text, encoding="utf-8")
+            res_nan = self._run("--spec", str(nan_spec), "--max-gib", "0.01", "--json")
+            self.assertEqual(res_nan.returncode, 1)
+            self.assertEqual(json.loads(res_nan.stdout)["error"]["code"], "INVALID_SPEC")
+            bad_out = spec_path / "receipt.json"
+            res_out = self._run("--spec", str(spec_path), "--max-gib", "0.01", "--json", "--out", str(bad_out))
+            self.assertEqual(res_out.returncode, 1)
+            self.assertEqual(json.loads(res_out.stdout)["error"]["code"], "INVALID_SPEC")
 
 
 if __name__ == "__main__":
