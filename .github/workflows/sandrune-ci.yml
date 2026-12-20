@@ -14,6 +14,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      cpp: ${{ steps.f.outputs.cpp }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Is any C/C++ or build input changed?
+        id: f
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --name-only "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/changed.txt
+          else
+            git diff --name-only "HEAD~1...HEAD" > /tmp/changed.txt || : > /tmp/changed.txt
+          fi
+          # everything that is not docs/markdown or pure Python/JSON tooling counts as a build input
+          if grep -v -E '^(docs/|[^/]+\.md$|tools/sandrune/.*\.(py|md|json|txt|sh)$|\.gitignore$)' /tmp/changed.txt | grep -q .; then echo "cpp=true" >> "$GITHUB_OUTPUT"; else echo "cpp=false" >> "$GITHUB_OUTPUT"; fi
+          cat /tmp/changed.txt
+
   verify:
     runs-on: ubuntu-latest
     steps:
@@ -137,6 +157,8 @@ jobs:
           EOF
 
   cpp-sanitizers:
+    needs: changes
+    if: needs.changes.outputs.cpp == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
