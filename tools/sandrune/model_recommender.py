@@ -217,6 +217,7 @@ class SamplingSpec:
     source: str
     notes: str = ""
     reasoning: str | None = None  # "on", "off", or None (family default)
+    reasoning_budget_message: str | None = None
 
     def to_cli_flags(self) -> list[str]:
         """Exact llama-cli / llama-server flags enforcing official manufacturer sampling."""
@@ -230,6 +231,8 @@ class SamplingSpec:
         ]
         if self.reasoning in ("on", "off", "auto"):
             flags.extend(["--reasoning", self.reasoning])
+        if self.reasoning_budget_message is not None:
+            flags.extend(["--reasoning-budget-message", self.reasoning_budget_message])
         return flags
 
 
@@ -347,6 +350,7 @@ FAMILY_SAMPLING_PROFILES: dict[str, dict[str, SamplingSpec]] = {
             source="nvidia/Nemotron-Labs-Cascade-3-30B-A3B README (NVIDIA official)",
             notes="Official Thinking/SWE/Agentic mode; --top-k 0 and --min-p 0 override llama.cpp defaults",
             reasoning="on",
+            reasoning_budget_message="I will now respond with the required tool call or final answer.",
         ),
         "instruct": SamplingSpec(
             mode="instruct", temp=1.0, top_p=0.95, top_k=0, min_p=0.0,

@@ -1695,6 +1695,15 @@ class _ReasoningFinishUpstream(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length)
+        if self.path.split("?", 1)[0] == "/v1/messages":
+            err = b'{"type":"error","error":{"type":"not_found_error","message":"not found"}}'
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(err)))
+            self.end_headers()
+            self.wfile.write(err)
+            self.wfile.flush()
+            return
         try:
             type(self).last_body = json.loads(raw.decode("utf-8"))
         except ValueError:
@@ -1978,6 +1987,436 @@ class TestMeshRouterAnthropicAndProbeResilience(unittest.TestCase):
         srv.invalidate_topology()
         self.assertIsNone(srv._topology_last_good)
         conn.close()
+
+
+def _make_native_messages_handler(native_status: int = 200):
+    class _NativeAnthropicUpstream(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        status_to_use = native_status
+        messages_calls = 0
+        oai_calls = 0
+        last_messages_body = None
+        last_messages_headers = {}
+        last_oai_body = None
+        last_sse_payload = b""
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: bytes, ctype: str, extra: dict[str, str] | None = None) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            if extra:
+                for k, v in extra.items():
+                    if v:
+                        self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(payload)
+            self.wfile.flush()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            path = self.path.split("?", 1)[0]
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            if path == "/v1/messages":
+                cls = type(self)
+                cls.messages_calls += 1
+                cls.last_messages_headers = dict(hdrs)
+                try:
+                    req_obj = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    req_obj = {}
+                cls.last_messages_body = req_obj
+                if cls.status_to_use in (400, 404, 405, 500):
+                    err = json.dumps({
+                        "type": "error",
+                        "error": {"type": "upstream_error", "message": f"status {cls.status_to_use}"},
+                    }).encode("utf-8")
+                    self._send(
+                        cls.status_to_use,
+                        err,
+                        "application/json",
+                        extra={"anthropic-version": hdrs.get("anthropic-version", "2023-06-01")},
+                    )
+                    return
+                model = str(req_obj.get("model") or "m")
+                resp_extra = {
+                    "anthropic-version": hdrs.get("anthropic-version", "2023-06-01"),
+                    "anthropic-beta": hdrs.get("anthropic-beta", ""),
+                }
+                if bool(req_obj.get("stream", False)):
+                    frames = [
+                        ("message_start", {
+                            "type": "message_start",
+                            "message": {
+                                "id": "msg_up_1", "type": "message", "role": "assistant",
+                                "model": model, "content": [], "stop_reason": None,
+                                "stop_sequence": None,
+                                "usage": {
+                                    "input_tokens": 17,
+                                    "output_tokens": 0,
+                                    "cache_read_input_tokens": 11,
+                                },
+                            },
+                        }),
+                        ("content_block_start", {
+                            "type": "content_block_start", "index": 0,
+                            "content_block": {"type": "thinking", "thinking": ""},
+                        }),
+                        ("content_block_delta", {
+                            "type": "content_block_delta", "index": 0,
+                            "delta": {"type": "thinking_delta", "thinking": "pondering"},
+                        }),
+                        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                        ("content_block_start", {
+                            "type": "content_block_start", "index": 1,
+                            "content_block": {
+                                "type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {},
+                            },
+                        }),
+                        ("content_block_delta", {
+                            "type": "content_block_delta", "index": 1,
+                            "delta": {"type": "input_json_delta", "partial_json": '{"q":'},
+                        }),
+                        ("content_block_delta", {
+                            "type": "content_block_delta", "index": 1,
+                            "delta": {"type": "input_json_delta", "partial_json": '"x"}'},
+                        }),
+                        ("content_block_stop", {"type": "content_block_stop", "index": 1}),
+                        ("message_delta", {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                            "usage": {"output_tokens": 9, "cache_read_input_tokens": 11},
+                        }),
+                        ("message_stop", {"type": "message_stop"}),
+                    ]
+                    payload = b"".join(
+                        f"event: {name}\ndata: {json.dumps(data, ensure_ascii=True)}\n\n".encode("utf-8")
+                        for name, data in frames
+                    )
+                    cls.last_sse_payload = payload
+                    self._send(200, payload, "text/event-stream", extra=resp_extra)
+                    return
+                out_obj = {
+                    "id": "msg_up_1", "type": "message", "role": "assistant", "model": model,
+                    "content": [
+                        {"type": "thinking", "thinking": "hmm"},
+                        {"type": "text", "text": "using tool"},
+                        {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"q": "x"}},
+                    ],
+                    "stop_reason": "tool_use", "stop_sequence": None,
+                    "usage": {
+                        "input_tokens": 23,
+                        "output_tokens": 7,
+                        "cache_read_input_tokens": 13,
+                    },
+                }
+                out = json.dumps(out_obj, ensure_ascii=True).encode("utf-8")
+                self._send(200, out, "application/json", extra=resp_extra)
+                return
+            if path == "/v1/chat/completions":
+                cls = type(self)
+                cls.oai_calls += 1
+                try:
+                    cls.last_oai_body = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    cls.last_oai_body = {}
+                ev = {
+                    "choices": [{"index": 0, "delta": {"content": "translated fallback"}}],
+                    "usage": {
+                        "prompt_tokens": 5,
+                        "completion_tokens": 2,
+                        "prompt_tokens_details": {"cached_tokens": 1},
+                    },
+                }
+                sse = b"data: " + json.dumps(ev).encode("utf-8") + b"\n\ndata: [DONE]\n\n"
+                self._send(200, sse, "text/event-stream")
+                return
+            self._send(404, b'{"error":"not_found"}', "application/json")
+
+    return _NativeAnthropicUpstream
+
+
+def _native_serving_node(port: int) -> dict:
+    return {
+        "id": "peer-a1b2c3d4e5f6", "node_id": "peer-a1b2c3d4e5f6", "name": "NativeNode",
+        "host": "127.0.0.1", "port": port, "scheme": "http", "role": "serving",
+        "status": "online", "online": True, "is_local": True, "transport": "loopback",
+        "source": "saved", "link_mode": "self", "models": ["cascade-3-30b-a3b"],
+        "active_model": "cascade-3-30b-a3b", "slots_total": 2, "slots_busy": 0,
+    }
+
+
+class TestMeshRouterNativeAnthropicMessagesPassthrough(unittest.TestCase):
+    """Native /v1/messages pass-through with narrow 404/405 OAI translation fallback."""
+
+    def _start_router(self) -> tuple[mesh_router.MeshRouter, mesh_router.SandruneRouterHTTPServer]:
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        srv = mesh_router.SandruneRouterHTTPServer(("127.0.0.1", 0), router, auth_token=None)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return router, srv
+
+    def _start_upstream(self, native_status: int = 200):
+        handler = _make_native_messages_handler(native_status)
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(up.shutdown)
+        self.addCleanup(up.server_close)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        return up, handler
+
+    def test_native_messages_non_stream_passthrough_preserves_anthropic_fields(self) -> None:
+        up, handler = self._start_upstream(200)
+        router, srv = self._start_router()
+        node = _native_serving_node(up.server_port)
+        topo = {"nodes": [node], "counts": {}, "tailscale": {"available": False}}
+        request_obj = {
+            "model": "cascade-3-30b-a3b",
+            "max_tokens": 128,
+            "system": [{"type": "text", "text": "You are terse."}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Use the tool"}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "hmm", "signature": "sig"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"q": "x"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"},
+                ]},
+            ],
+            "tools": [{
+                "name": "lookup",
+                "description": "Lookup a value",
+                "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
+            }],
+            "thinking": {"type": "enabled", "budget_tokens": 64},
+            "output_config": {"effort": "low"},
+            "chat_template_kwargs": {"enable_thinking": True},
+            "extra_params": {"custom": "kept"},
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "stream": False,
+        }
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+        self.addCleanup(conn.close)
+        with mock.patch.object(srv, "get_topology", return_value=topo):
+            conn.request("POST", "/v1/messages", body=json.dumps(request_obj), headers={
+                "Content-Type": "application/json",
+                "anthropic-version": "2023-06-01",
+                "anthropic-beta": "interleaved-thinking-2025-05-14",
+            })
+            resp = conn.getresponse()
+            raw = resp.read()
+            payload = json.loads(raw.decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertIn("application/json", resp.getheader("Content-Type", ""))
+            self.assertEqual(resp.getheader("anthropic-version"), "2023-06-01")
+            self.assertEqual(resp.getheader("anthropic-beta"), "interleaved-thinking-2025-05-14")
+            self.assertEqual(resp.getheader("X-Sandrune-Node"), "NativeNode")
+            self.assertEqual(payload["type"], "message")
+            self.assertEqual(payload["role"], "assistant")
+            block_types = [b["type"] for b in payload["content"]]
+            self.assertEqual(block_types, ["thinking", "text", "tool_use"])
+            self.assertEqual(payload["content"][2]["input"], {"q": "x"})
+            self.assertEqual(payload["usage"]["cache_read_input_tokens"], 13)
+            self.assertEqual(payload["usage"]["input_tokens"], 23)
+            self.assertEqual(payload["usage"]["output_tokens"], 7)
+        self.assertEqual(handler.messages_calls, 1)
+        self.assertEqual(handler.oai_calls, 0)
+        self.assertEqual(handler.last_messages_body, request_obj)
+        self.assertEqual(handler.last_messages_headers.get("anthropic-version"), "2023-06-01")
+        self.assertEqual(handler.last_messages_headers.get("anthropic-beta"), "interleaved-thinking-2025-05-14")
+        expected_hash = mesh_router.compute_prefix_hash(
+            request_obj["messages"],
+            system=request_obj["system"],
+            tools=request_obj["tools"],
+        )
+        self.assertEqual(router.lookup_prefix_node(expected_hash, request_obj["model"]), node["id"])
+        other_tools_hash = mesh_router.compute_prefix_hash(
+            request_obj["messages"],
+            system=request_obj["system"],
+            tools=[{"name": "other", "input_schema": {"type": "object"}}],
+        )
+        self.assertNotEqual(expected_hash, other_tools_hash)
+        self.assertNotEqual(
+            expected_hash,
+            mesh_router.compute_prefix_hash(request_obj["messages"], tools=request_obj["tools"]),
+        )
+
+    def test_native_messages_streaming_sse_passthrough_preserves_deltas_and_cache_usage(self) -> None:
+        up, handler = self._start_upstream(200)
+        _router, srv = self._start_router()
+        node = _native_serving_node(up.server_port)
+        topo = {"nodes": [node], "counts": {}, "tailscale": {"available": False}}
+        request_obj = {
+            "model": "cascade-3-30b-a3b",
+            "max_tokens": 128,
+            "stream": True,
+            "system": "You are terse.",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Use the tool"}]}],
+            "tools": [{"name": "lookup", "input_schema": {"type": "object"}}],
+            "thinking": {"type": "enabled", "budget_tokens": 64},
+            "output_config": {"effort": "low"},
+            "temperature": 0.1,
+            "top_p": 0.8,
+        }
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+        self.addCleanup(conn.close)
+        with mock.patch.object(srv, "get_topology", return_value=topo):
+            conn.request("POST", "/v1/messages", body=json.dumps(request_obj), headers={
+                "Content-Type": "application/json",
+                "anthropic-version": "2023-06-01",
+                "anthropic-beta": "interleaved-thinking-2025-05-14",
+            })
+            resp = conn.getresponse()
+            raw = resp.read()
+            self.assertEqual(resp.status, 200)
+            self.assertIn("text/event-stream", resp.getheader("Content-Type", ""))
+            self.assertEqual(resp.getheader("anthropic-version"), "2023-06-01")
+            self.assertEqual(resp.getheader("anthropic-beta"), "interleaved-thinking-2025-05-14")
+            self.assertEqual(resp.getheader("X-Sandrune-Node"), "NativeNode")
+        self.assertEqual(raw, handler.last_sse_payload)
+        frames = [f for f in raw.decode("utf-8").split("\n\n") if f.strip()]
+        names: list[str] = []
+        event_data: list[dict] = []
+        for frame in frames:
+            ev_name = ""
+            data_s = ""
+            for line in frame.splitlines():
+                if line.startswith("event: "):
+                    ev_name = line[len("event: "):].strip()
+                elif line.startswith("data: "):
+                    data_s = line[len("data: "):].strip()
+            names.append(ev_name)
+            event_data.append(json.loads(data_s))
+        self.assertEqual(names[0], "message_start")
+        self.assertEqual(names[-1], "message_stop")
+        start_usage = event_data[0]["message"]["usage"]
+        self.assertEqual(start_usage["cache_read_input_tokens"], 11)
+        thinking_deltas = [
+            p["delta"]["thinking"]
+            for name, p in zip(names, event_data)
+            if name == "content_block_delta" and p["delta"]["type"] == "thinking_delta"
+        ]
+        self.assertEqual(thinking_deltas, ["pondering"])
+        tool_starts = [
+            p["content_block"] for name, p in zip(names, event_data)
+            if name == "content_block_start" and p["content_block"]["type"] == "tool_use"
+        ]
+        self.assertEqual(len(tool_starts), 1)
+        self.assertEqual(tool_starts[0]["name"], "lookup")
+        self.assertEqual(tool_starts[0]["id"], "toolu_1")
+        json_deltas = [
+            p["delta"]["partial_json"]
+            for name, p in zip(names, event_data)
+            if name == "content_block_delta" and p["delta"]["type"] == "input_json_delta"
+        ]
+        self.assertEqual("".join(json_deltas), '{"q":"x"}')
+        msg_deltas = [p for name, p in zip(names, event_data) if name == "message_delta"]
+        self.assertEqual(len(msg_deltas), 1)
+        self.assertEqual(msg_deltas[0]["delta"]["stop_reason"], "tool_use")
+        self.assertEqual(msg_deltas[0]["usage"]["cache_read_input_tokens"], 11)
+        self.assertEqual(msg_deltas[0]["usage"]["output_tokens"], 9)
+        self.assertEqual(handler.messages_calls, 1)
+        self.assertEqual(handler.oai_calls, 0)
+        self.assertEqual(handler.last_messages_body, request_obj)
+        self.assertEqual(handler.last_messages_headers.get("anthropic-version"), "2023-06-01")
+        self.assertEqual(handler.last_messages_headers.get("anthropic-beta"), "interleaved-thinking-2025-05-14")
+
+    def test_native_messages_404_405_fallback_but_400_500_do_not_fall_back(self) -> None:
+        for status in (404, 405):
+            with self.subTest(fallback_status=status):
+                up, handler = self._start_upstream(status)
+                _router, srv = self._start_router()
+                node = _native_serving_node(up.server_port)
+                topo = {"nodes": [node], "counts": {}, "tailscale": {"available": False}}
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+                with mock.patch.object(srv, "get_topology", return_value=topo):
+                    conn.request("POST", "/v1/messages", body=json.dumps({
+                        "model": "cascade-3-30b-a3b", "max_tokens": 32,
+                        "messages": [{"role": "user", "content": "hello fallback"}],
+                    }), headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+                    resp = conn.getresponse()
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(payload["type"], "message")
+                    self.assertEqual(payload["role"], "assistant")
+                    self.assertEqual(payload["content"], [{"type": "text", "text": "translated fallback"}])
+                    self.assertEqual(handler.messages_calls, 1)
+                    self.assertEqual(handler.oai_calls, 1)
+                    self.assertEqual(handler.last_oai_body.get("messages"), [
+                        {"role": "user", "content": "hello fallback"},
+                    ])
+                    self.assertIs(handler.last_oai_body.get("stream"), True)
+                conn.close()
+        for status in (400, 500):
+            with self.subTest(error_status=status):
+                up, handler = self._start_upstream(status)
+                _router, srv = self._start_router()
+                node = _native_serving_node(up.server_port)
+                topo = {"nodes": [node], "counts": {}, "tailscale": {"available": False}}
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+                with mock.patch.object(srv, "get_topology", return_value=topo):
+                    conn.request("POST", "/v1/messages", body=json.dumps({
+                        "model": "cascade-3-30b-a3b", "max_tokens": 32,
+                        "messages": [{"role": "user", "content": "real error"}],
+                    }), headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+                    resp = conn.getresponse()
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.status, status)
+                    self.assertEqual(payload["error"]["message"], f"status {status}")
+                    self.assertEqual(handler.messages_calls, 1)
+                    self.assertEqual(handler.oai_calls, 0)
+                conn.close()
+
+    def test_inference_body_cap_4mib_and_control_body_cap_512kib(self) -> None:
+        _router, srv = self._start_router()
+
+        def _declared_post(path: str, length: int) -> tuple[int, dict]:
+            c = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+            try:
+                c.putrequest("POST", path)
+                c.putheader("Content-Type", "application/json")
+                c.putheader("Content-Length", str(length))
+                c.endheaders()
+                resp = c.getresponse()
+                body = resp.read()
+                return resp.status, json.loads(body.decode("utf-8"))
+            finally:
+                c.close()
+
+        for path in ("/v1/messages", "/v1/chat/completions"):
+            status, payload = _declared_post(path, mesh_router.MAX_INFERENCE_BODY_BYTES + 1)
+            self.assertEqual(status, 400)
+            self.assertEqual(payload.get("error"), "invalid_body_size")
+        status, payload = _declared_post("/v1/mesh/control", mesh_router.MAX_CONTROL_BODY_BYTES + 1)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload.get("error"), "invalid_body_size")
+
+        pad = "x" * (600 * 1024)
+        messages_body = json.dumps({
+            "model": "cascade-3-30b-a3b", "max_tokens": 8,
+            "messages": [{"role": "user", "content": pad}],
+        })
+        chat_body = json.dumps({
+            "model": "cascade-3-30b-a3b",
+            "messages": [{"role": "user", "content": pad}],
+        })
+        with mock.patch.object(srv, "get_topology", return_value={"nodes": []}):
+            for path, body in (("/v1/messages", messages_body), ("/v1/chat/completions", chat_body)):
+                c = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+                try:
+                    c.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+                    resp = c.getresponse()
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.status, 503)
+                    self.assertNotEqual(payload.get("error"), "invalid_body_size")
+                finally:
+                    c.close()
 
 
 class TestUIServerMeshHardening(unittest.TestCase):
@@ -3343,6 +3782,84 @@ class TestMeshCommandDeckPolish(unittest.TestCase):
             self.assertGreater(mdns, 0.0, name)
             self.assertLess(mdns, 0.05, name)
             self.assertLessEqual(mdns, 0.0101, name)
+
+
+class TestMeshRouterStatusEndpoint(unittest.TestCase):
+    """Focused regression: authenticated GET /v1/mesh/status payload shape and guard wiring."""
+
+    def test_authenticated_status_payload_shape(self) -> None:
+        tok = "sr_router_secret_token_0123456789"
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        srv = mesh_router.SandruneRouterHTTPServer(("127.0.0.1", 0), router, auth_token=tok)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        healthy = {
+            "nodes": [
+                {"id": "peer-aaaaaaaaaaaa", "node_id": "peer-aaaaaaaaaaaa", "name": "Beacon", "host": "127.0.0.1",
+                 "port": 8080, "scheme": "http", "role": "serving", "status": "online", "online": True,
+                 "is_local": True, "link_mode": "self", "active_model": "qwen-test"},
+            ],
+            "counts": {"serving": 1, "total": 1},
+            "tailscale": {"available": False},
+            "generated_at": 1700000000.0,
+        }
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        with mock.patch.object(mesh_router.mesh, "discover_mesh_topology", return_value=healthy):
+            conn.request("GET", "/v1/mesh/status", headers={"Authorization": f"Bearer {tok}"})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            payload = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(payload["status"], "ok")
+            self.assertEqual(payload["serving_online"], True)
+            self.assertEqual(len(payload["nodes"]), 1)
+            self.assertEqual(payload["default_model"], "qwen-test")
+            self.assertIn("ts", payload)
+            conn.close()
+
+    def test_unauthorized_status_returns_401(self) -> None:
+        tok = "sr_router_secret_token_0123456789"
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        srv = mesh_router.SandruneRouterHTTPServer(("127.0.0.1", 0), router, auth_token=tok)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        conn.request("GET", "/v1/mesh/status", headers={"Authorization": "Bearer bad-tok"})
+        r = conn.getresponse()
+        self.assertEqual(r.status, 401)
+        conn.close()
+
+    def test_empty_topology_status(self) -> None:
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        srv = mesh_router.SandruneRouterHTTPServer(("127.0.0.1", 0), router, auth_token=None)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        empty = {
+            "nodes": [],
+            "counts": {},
+            "tailscale": {"available": False},
+            "generated_at": 1700000001.0,
+        }
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        with mock.patch.object(mesh_router.mesh, "discover_mesh_topology", return_value=empty):
+            conn.request("GET", "/v1/mesh/status")
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            payload = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(payload["status"], "ok")
+            self.assertEqual(payload["serving_online"], False)
+            self.assertEqual(payload["nodes"], [])
+            self.assertEqual(payload["default_model"], None)
+            self.assertIn("ts", payload)
+            conn.close()
 
 
 if __name__ == "__main__":
