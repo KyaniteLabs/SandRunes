@@ -1770,6 +1770,25 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             snap["control"] = srv.router.control_state()
             self._send_json(200, snap)
             return
+        if path == "/v1/mesh/status":
+            topo = dict(srv.get_topology())
+            nodes: list[dict[str, Any]] = list(topo.get("nodes") or [])
+            serving_online = any(
+                n.get("role") == "serving" and n.get("online") for n in nodes
+            )
+            default_model: str | None = None
+            for n in nodes:
+                if n.get("role") == "serving" and n.get("online") and n.get("active_model") is not None:
+                    default_model = n.get("active_model")
+                    break
+            self._send_json(200, {
+                "status": "ok",
+                "serving_online": serving_online,
+                "nodes": nodes,
+                "default_model": default_model,
+                "ts": topo.get("generated_at"),
+            })
+            return
         if path == "/v1/models":
             topo = srv.get_topology()
             ids: list[str] = []
