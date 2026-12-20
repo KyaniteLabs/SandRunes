@@ -755,6 +755,44 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
         self.assertIn(".silicaAsciiFrame(", android_app)
         self.assertIn("containerColor = Color.Transparent", android_app)
 
+    def test_pass4_mobile_mesh_security_contracts(self) -> None:
+        ios_mesh = (IOS_DIR / "Sources/SandruneKit/Mesh/SandruneMesh.swift").read_text(encoding="ascii")
+        android_mesh = (ANDROID_DIR / "kotlin/tech/kyanitelabs/sandrune/SandruneMeshClient.kt").read_text(encoding="ascii")
+
+        # F-02 mobile parity: transport parity on DNS pinning + LAN-only mDNS/NSD discovery.
+        self.assertIn('canon.hasSuffix(".ts.net") && checked.transport != .tailnet', ios_mesh)
+        self.assertIn('canon.hasSuffix(".local") && checked.transport != .lan', ios_mesh)
+        self.assertIn("classified.transport == .lan", ios_mesh)
+        self.assertIn("vTransport == MeshTransport.TAILNET", android_mesh)
+        self.assertIn("vTransport == MeshTransport.LAN", android_mesh)
+        self.assertIn("if (transport != MeshTransport.LAN) return", android_mesh)
+
+        # F-05: bounded SSE line + total caps on iOS and Android; no unbounded bytes.lines/session.data/BufferedReader.readLine.
+        non_comment_ios = "\n".join(ln for ln in ios_mesh.splitlines() if not ln.strip().startswith("//"))
+        self.assertNotIn("bytes.lines", non_comment_ios)
+        self.assertNotIn("session.data(for:", non_comment_ios)
+        self.assertIn("maxSSELineBytes = 65_536", ios_mesh)
+        self.assertIn("maxSSETotalBytes = 4 * 1024 * 1024", ios_mesh)
+        self.assertIn("maxProbeBytes = 262_144", ios_mesh)
+        self.assertNotIn("BufferedReader", android_mesh)
+        self.assertIn("class BoundedInputStream", android_mesh)
+        self.assertIn("fun readBoundedLine(", android_mesh)
+
+        # F-10: iOS pinned HTTPS timeout + .waiting/.cancelled handling + TXT control-char/length sanitization.
+        self.assertIn("DispatchWorkItem", ios_mesh)
+        self.assertIn("case .waiting(let err):", ios_mesh)
+        self.assertIn("case .cancelled:", ios_mesh)
+        self.assertIn(".prefix(128)", ios_mesh)
+
+        # F-15: Android NSD node beacon probe offloaded to bounded background executor.
+        self.assertIn("ThreadPoolExecutor(", android_mesh)
+        self.assertIn("probeExecutor.execute", android_mesh)
+
+        # F-16: iOS fail-closed unknown role decode, httpShouldSetCookies = false, URLRequest token sanitization.
+        self.assertIn("DecodingError.dataCorruptedError", ios_mesh)
+        self.assertIn("cfg.httpShouldSetCookies = false", ios_mesh)
+        self.assertIn("sanitizeBearerToken(", ios_mesh)
+
 
 if __name__ == "__main__":
     os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")

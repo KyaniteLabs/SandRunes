@@ -1057,15 +1057,34 @@ def z3_prove_v06_iq4xs_and_dp4a_packed128():
 
 def z3_prove_mesh_split_conservation_and_ordering():
     """
-    Model 1.11: Prove tools/sandrune/mesh_split.py planner invariants:
+    Model 1.11: Prove tools/sandrune/mesh_split.py planner invariants bound directly
+    to live mesh_split constants, source formulas, and concrete plan_mesh_split() output:
       (a) tensor_split_arg parity: each "%.3f"-formatted layer fraction deviates from the
           exact rational c_i / n_layers by at most 5e-4 (decimal rounding), so the parsed
           comma list of k <= 8 used nodes sums to 1 within k * 5e-4.
       (b) Layer conservation: contiguous ranges derived from integer layer counts
           (sum == n_layers, each >= 1) cover every layer index in [0, n_layers) exactly once.
-      (c) Memory bounds: given the allocator's per-node budget guard (count * cost <= budget
-          and budget >= 0), mem_after_free_gib = budget - count * cost stays >= 0.
+      (c) Memory bounds: using live mesh_split._SAFE_PACK_RATIO, the allocator's per-node
+          budget guard (count * cost <= budget * _SAFE_PACK_RATIO) guarantees
+          mem_after_free_gib = budget - count * cost >= 0.
     """
+    import importlib.util
+    from fractions import Fraction
+
+    split_path = Path(__file__).resolve().parent / "mesh_split.py"
+    split_src = split_path.read_text(encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("_verify_mesh_split", str(split_path))
+    assert spec and spec.loader
+    mesh_split = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mesh_split)
+
+    # Bind directly to live mesh_split.py constants and ordering formulas.
+    assert 'ordered_for_llama = remote_allocs + coord_allocs' in split_src
+    assert 'ts_weights = [f"{a[\'tensor_split_weight\']:.3f}" for a in ordered_for_llama]' in split_src
+    assert 'trusted_only: bool = True' in split_src
+    pack_ratio = Fraction(str(mesh_split._SAFE_PACK_RATIO))
+    assert Fraction(0) < pack_ratio <= Fraction(1), f"Invalid _SAFE_PACK_RATIO: {pack_ratio}"
+
     # (a) 3-decimal tensor-split weight formatting bound (k up to 8 used nodes).
     for k in range(1, 9):
         s = Solver()
@@ -1128,19 +1147,70 @@ def z3_prove_mesh_split_conservation_and_ordering():
             assert s.check() == unsat, f"Overlapping ranges {i},{j}: {s.model()}"
             s.pop()
 
-    # (c) Budget-guarded allocations keep mem_after_free_gib >= 0.
+    # (c) Budget-guarded allocations using live _SAFE_PACK_RATIO keep mem_after_free_gib >= 0.
     s = Solver()
     budget = Real("budget")
     cost = Real("cost_per_layer")
     count = Int("count")
+    z3_pack = RealVal(pack_ratio.numerator) / RealVal(pack_ratio.denominator)
     s.add(budget >= 0, cost > 0, count >= 0)
-    s.add(ToReal(count) * cost <= budget)
+    s.add(ToReal(count) * cost <= budget * z3_pack)
     s.push()
     s.add(budget - ToReal(count) * cost < 0)
     assert s.check() == unsat, f"Negative mem_after_free counterexample: {s.model()}"
     s.pop()
 
-    print("[PASS] Z3 Model 1.11: mesh_split tensor_split_arg parity (|sum parsed - 1| <= k*5e-4, k<=8), exact contiguous layer cover, mem_after_free_gib >= 0")
+    # (d) Live execution witness against real mesh_split.plan_mesh_split() across all strategies.
+    live_nodes = [
+        {
+            "id": "peer-111111111111", "name": "Coord", "host": "127.0.0.1", "is_local": True,
+            "role": "serving", "status": "online", "safe_budget_gib": 28.0, "peak_bw_gbs": 400.0,
+            "transport": "loopback", "source": "local", "link_mode": "self",
+        },
+        {
+            "id": "peer-222222222222", "name": "PeerA", "host": "100.64.0.2", "is_local": False,
+            "role": "rpc-worker", "status": "online", "safe_budget_gib": 24.0, "peak_bw_gbs": 168.0,
+            "transport": "tailnet", "source": "tailnet", "tailnet_verified": True,
+            "link_mode": "direct", "latency_ms": 1.2,
+        },
+        {
+            "id": "peer-333333333333", "name": "PeerB", "host": "100.64.0.3", "is_local": False,
+            "role": "rpc-worker", "status": "online", "safe_budget_gib": 20.0, "peak_bw_gbs": 100.0,
+            "transport": "tailnet", "source": "tailnet", "tailnet_verified": True,
+            "link_mode": "direct", "latency_ms": 2.0,
+        },
+        {
+            "id": "peer-444444444444", "name": "UntrustedLan", "host": "192.168.1.99", "is_local": False,
+            "role": "rpc-worker", "status": "online", "safe_budget_gib": 128.0, "peak_bw_gbs": 900.0,
+            "transport": "lan", "source": "mdns", "tailnet_verified": False,
+            "link_mode": "lan", "latency_ms": 0.4,
+        },
+    ]
+    live_spec = mesh_split.estimate_model_requirements(
+        "formal-48G", weights_gib=48.0, n_layers=64, allow_fs_probe=False,
+    )
+    live_res = mesh_split.plan_mesh_split(live_nodes, live_spec, strategy="auto", allow_derp=False)
+    assert live_res["plans"], "live mesh_split produced no plans"
+    ex_map = {e["name"]: e["reason"] for e in live_res["excluded_nodes"]}
+    assert ex_map.get("UntrustedLan") == "untrusted_node", f"Untrusted mDNS node not excluded: {ex_map}"
+    for pl in live_res["plans"]:
+        allocs = pl["allocations"]
+        assert all(a["name"] != "UntrustedLan" for a in allocs)
+        assert sum(a["layer_count"] for a in allocs) == live_spec["n_layers"]
+        cursor = 0
+        for a in allocs:
+            assert a["layers_start"] == cursor
+            assert a["layers_end"] == cursor + a["layer_count"] - 1
+            assert a["mem_after_free_gib"] >= 0.0
+            cursor += a["layer_count"]
+        assert cursor == live_spec["n_layers"]
+        parsed_w = [float(x) for x in pl["tensor_split_arg"].split(",")]
+        assert abs(sum(parsed_w) - 1.0) <= len(parsed_w) * 5e-4 + 1e-9
+        remote_names = [a["name"] for a in allocs if not a["is_coordinator"]]
+        coord_names = [a["name"] for a in allocs if a["is_coordinator"]]
+        assert pl["tensor_split_order"] == remote_names + coord_names
+
+    print("[PASS] Z3 Model 1.11: live-bound mesh_split tensor_split_arg parity (|sum parsed - 1| <= k*5e-4, k<=8), exact contiguous layer cover, mem_after_free_gib >= 0, trusted_only enforced")
 
 
 def model_check_priority_gate_and_circuit_ttl():
@@ -1283,22 +1353,21 @@ def run_hypothesis_mesh_trust_fuzz():
         if is_local is True:
             node["is_local"] = True
         trusted = mesh.is_trusted_mesh_node(node)
-        # Security-critical leak row: LAN discovery peers stay untrusted unless independently
-        # verified, marked local, or sourced from an operator-owned saved/env entry.
+        # Security-critical leak rows: unverified LAN and unverified Tailnet claims stay
+        # untrusted unless independently verified, marked local, or from saved/env/local.
         if (
-            transport == "lan"
+            transport != "loopback"
             and is_local is not True
             and node.get("tailnet_verified") is not True
             and source not in ("saved", "env", "local")
         ):
-            assert trusted is False, f"Untrusted LAN peer leaked into auto-routing: {node}"
+            assert trusted is False, f"Untrusted peer leaked into auto-routing: {node}"
             return
         expected = (
             is_local is True
             or transport == "loopback"
             or source in ("saved", "env", "local")
             or node.get("tailnet_verified") is True
-            or (transport == "tailnet" and source in ("tailnet", "beacon"))
         )
         assert trusted == expected, (node, trusted, expected)
 

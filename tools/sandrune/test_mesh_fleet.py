@@ -415,15 +415,16 @@ class TestMeshSplitWave2(unittest.TestCase):
                 "link_mode": "self", "rpc": {"active": True, "port": 50052, "rdma": True, "interfaces": []},
             },
             {
-                "id": "n2", "name": "MiniFast", "host": "100.64.0.2", "is_local": False,
+                "id": "n2", "name": "MiniFast", "host": "192.168.10.20", "is_local": False,
                 "role": "rpc-worker", "status": "online", "safe_budget_gib": 20.0, "peak_bw_gbs": 168.0,
-                "transport": "tailnet", "link_mode": "direct", "latency_ms": 1.0,
+                "transport": "lan", "source": "saved", "link_mode": "lan", "latency_ms": 1.0,
                 "rpc": {"active": True, "port": 50052, "rdma": True, "interfaces": [{"kind": "rdma", "ip": "192.168.10.2", "label": "mlx5_0"}]},
             },
             {
                 "id": "n3", "name": "SlowDerp", "host": "100.64.0.3", "is_local": False,
                 "role": "standby", "status": "online", "safe_budget_gib": 16.0, "peak_bw_gbs": 40.0,
-                "transport": "tailnet", "link_mode": "relay:lax", "latency_ms": 65.0,
+                "transport": "tailnet", "source": "tailnet", "tailnet_verified": True,
+                "link_mode": "relay:lax", "latency_ms": 65.0,
                 "rpc": {"active": False, "port": 50052, "rdma": False, "interfaces": []},
             },
         ]
@@ -451,8 +452,8 @@ class TestMeshSplitWave2(unittest.TestCase):
         # balanced-pipeline iteratively prunes multiple slow remote stragglers.
         strag_nodes = [
             {"id": "c1", "name": "FastCoord", "host": "127.0.0.1", "is_local": True, "role": "serving", "status": "online", "safe_budget_gib": 36.0, "peak_bw_gbs": 400.0, "link_mode": "self"},
-            {"id": "s1", "name": "Slow1", "host": "100.64.0.2", "is_local": False, "role": "rpc-worker", "status": "online", "safe_budget_gib": 16.0, "peak_bw_gbs": 20.0, "transport": "tailnet", "link_mode": "direct", "latency_ms": 20.0},
-            {"id": "s2", "name": "Slow2", "host": "100.64.0.3", "is_local": False, "role": "rpc-worker", "status": "online", "safe_budget_gib": 16.0, "peak_bw_gbs": 15.0, "transport": "tailnet", "link_mode": "direct", "latency_ms": 25.0},
+            {"id": "s1", "name": "Slow1", "host": "100.64.0.2", "is_local": False, "role": "rpc-worker", "status": "online", "safe_budget_gib": 16.0, "peak_bw_gbs": 20.0, "transport": "tailnet", "source": "tailnet", "tailnet_verified": True, "link_mode": "direct", "latency_ms": 20.0},
+            {"id": "s2", "name": "Slow2", "host": "100.64.0.3", "is_local": False, "role": "rpc-worker", "status": "online", "safe_budget_gib": 16.0, "peak_bw_gbs": 15.0, "transport": "tailnet", "source": "tailnet", "tailnet_verified": True, "link_mode": "direct", "latency_ms": 25.0},
         ]
         res_bp = mesh_split.plan_mesh_split(strag_nodes, mesh_split.estimate_model_requirements("m-18G", weights_gib=18.0, n_layers=48), strategy="balanced-pipeline")
         pruned = [e["name"] for e in res_bp["excluded_nodes"] if e["reason"] == "pruned_straggler"]
@@ -774,7 +775,7 @@ class TestTUIAndCLIMesh(unittest.TestCase):
             "tailscale": {"available": True, "online_count": 3, "total_count": 4},
             "counts": {"serving": 1, "standby": 1, "rpc_worker": 0, "client_only": 1, "tailnet_other": 0, "offline": 1, "sandrune_total": 3, "total": 4},
             "nodes": [
-                {"id": "peer-1", "name": "OmarchyMBP", "host": "100.64.0.1", "port": 8080, "role": "serving", "status": "online", "online": True, "link_mode": "self", "active_model": "minicpm5", "discovery_mode": "beacon", "latency_ms": 1.2, "thermal_c": 42.0, "slots_busy": 0, "slots_total": 2, "safe_budget_gib": 12.0},
+                {"id": "peer-1", "name": "linux-gpu-1", "host": "100.64.0.1", "port": 8080, "role": "serving", "status": "online", "online": True, "link_mode": "self", "active_model": "minicpm5", "discovery_mode": "beacon", "latency_ms": 1.2, "thermal_c": 42.0, "slots_busy": 0, "slots_total": 2, "safe_budget_gib": 12.0},
                 {"id": "peer-2", "name": "iPhone15", "host": "100.64.0.2", "port": 7331, "role": "client-only", "status": "online", "online": False, "link_mode": "direct", "gpu": "A16", "discovery_mode": "beacon"},
             ],
         }
@@ -824,7 +825,7 @@ class TestTUIAndCLIMesh(unittest.TestCase):
         snap.mesh = {
             "nodes": [
                 {"id": "n1", "name": "LocalBox", "host": "127.0.0.1", "is_local": True, "sandrune_installed": True, "role": "serving", "status": "online", "safe_budget_gib": 20.0, "peak_bw_gbs": 200.0, "link_mode": "self"},
-                {"id": "n2", "name": "MiniNode", "host": "100.64.0.2", "is_local": False, "sandrune_installed": True, "role": "standby", "status": "online", "safe_budget_gib": 16.0, "peak_bw_gbs": 120.0, "link_mode": "direct"},
+                {"id": "n2", "name": "MiniNode", "host": "100.64.0.2", "is_local": False, "sandrune_installed": True, "role": "standby", "status": "online", "safe_budget_gib": 16.0, "peak_bw_gbs": 120.0, "transport": "tailnet", "source": "tailnet", "tailnet_verified": True, "link_mode": "direct"},
                 {"id": "n3", "name": "PhoneCli", "host": "100.64.0.3", "is_local": False, "sandrune_installed": True, "role": "client-only", "status": "online", "safe_budget_gib": 4.0, "peak_bw_gbs": 60.0, "link_mode": "direct"},
                 {"id": "n4", "name": "OtherPeer", "host": "100.64.0.4", "is_local": False, "sandrune_installed": False, "role": "tailnet-peer", "status": "online"},
             ]
@@ -1157,8 +1158,7 @@ class TestMeshTrustAndDedup(unittest.TestCase):
             {"transport": "loopback", "source": "loopback"},
             {"source": "saved"},
             {"source": "env"},
-            {"transport": "tailnet", "source": "tailnet"},
-            {"transport": "tailnet", "source": "beacon"},
+            {"source": "local"},
             {"transport": "tailnet", "source": "tailnet", "tailnet_verified": True},
             {"tailnet_verified": True},
         ]
@@ -1171,6 +1171,10 @@ class TestMeshTrustAndDedup(unittest.TestCase):
             {"transport": "lan", "source": "beacon", "tailnet_verified": False},
             {"transport": "lan", "source": "tailnet"},
             {"transport": "lan", "source": "mdns", "tailnet_verified": False},
+            {"transport": "tailnet", "source": "tailnet"},
+            {"transport": "tailnet", "source": "beacon"},
+            {"transport": "tailnet", "source": "beacon", "tailnet_verified": False},
+            {"transport": "tailnet", "source": "tailnet", "tailnet_verified": False},
         ]
         for node in trusted:
             self.assertTrue(mesh.is_trusted_mesh_node(node), node)
@@ -2202,6 +2206,635 @@ class TestTUIAndIndexMeshHardening(unittest.TestCase):
         fn = src[fn_start:fn_end]
         self.assertIn("id==='__auto__'", fn)
         self.assertIn("meshNodes()", fn)
+
+
+class TestPass4SecurityRemediations(unittest.TestCase):
+    """Targeted regression tests for Track 3 Pass 4 security findings (F-01 through F-17)."""
+
+    def test_f01_split_rejects_untrusted_mdns_derp_bypass_and_loopback_interfaces(self):
+        coord = {
+            "id": "peer-111111111111", "name": "Coord", "host": "127.0.0.1", "is_local": True,
+            "role": "serving", "status": "online", "safe_budget_gib": 20.0, "peak_bw_gbs": 300.0,
+            "transport": "loopback", "source": "local", "link_mode": "self",
+        }
+        rogue_mdns = {
+            "id": "peer-222222222222", "name": "RogueLan", "host": "192.168.1.66", "is_local": False,
+            "role": "rpc-worker", "status": "online", "safe_budget_gib": 128.0, "peak_bw_gbs": 900.0,
+            "transport": "lan", "source": "mdns", "tailnet_verified": False, "link_mode": "lan",
+            "rpc": {"active": True, "port": 50052, "rdma": True, "interfaces": [{"kind": "rdma", "ip": "192.168.1.66"}]},
+        }
+        spec = mesh_split.estimate_model_requirements("big-36G", weights_gib=36.0, n_layers=64, allow_fs_probe=False)
+        res = mesh_split.plan_mesh_split([coord, rogue_mdns], spec)
+        self.assertIsNone(res["recommended_plan"])
+        ex_map = {e["name"]: e["reason"] for e in res["excluded_nodes"]}
+        self.assertEqual(ex_map.get("RogueLan"), "untrusted_node")
+
+        # DERP-first check: relayed Tailnet node advertising LAN/RDMA rpc.interfaces must stay DERP-blocked.
+        derp_node = {
+            "id": "peer-333333333333", "name": "RelayedBox", "host": "100.64.0.9", "is_local": False,
+            "role": "rpc-worker", "status": "online", "safe_budget_gib": 32.0, "peak_bw_gbs": 200.0,
+            "transport": "tailnet", "source": "tailnet", "tailnet_verified": True, "link_mode": "relay:sjc",
+            "rpc": {"active": True, "port": 50052, "rdma": True, "interfaces": [{"kind": "rdma", "ip": "192.168.1.50"}]},
+        }
+        link_derp = mesh_split.select_best_rpc_link(derp_node)
+        self.assertTrue(link_derp["is_derp"])
+        self.assertEqual(link_derp["ip"], "100.64.0.9")
+
+        # Tailnet direct node must NOT redirect RPC to LAN/RDMA or loopback rpc.interfaces.
+        ts_direct = {
+            "id": "peer-444444444444", "name": "TailDirect", "host": "100.64.0.10", "is_local": False,
+            "role": "rpc-worker", "status": "online", "safe_budget_gib": 32.0, "peak_bw_gbs": 200.0,
+            "transport": "tailnet", "source": "tailnet", "tailnet_verified": True, "link_mode": "direct",
+            "rpc": {
+                "active": True, "port": 50052, "rdma": True,
+                "interfaces": [
+                    {"kind": "rdma", "ip": "127.0.0.1"},
+                    {"kind": "lan", "ip": "192.168.1.50"},
+                ],
+            },
+        }
+        link_ts = mesh_split.select_best_rpc_link(ts_direct)
+        self.assertEqual(link_ts["kind"], "tailnet-direct")
+        self.assertEqual(link_ts["ip"], "100.64.0.10")
+
+        # Remote LAN node must never pick loopback from rpc.interfaces.
+        lan_saved = {
+            "id": "peer-555555555555", "name": "SavedLan", "host": "192.168.1.25", "is_local": False,
+            "role": "rpc-worker", "status": "online", "safe_budget_gib": 32.0, "peak_bw_gbs": 200.0,
+            "transport": "lan", "source": "saved", "link_mode": "lan",
+            "rpc": {"active": True, "port": 50052, "rdma": True, "interfaces": [{"kind": "rdma", "ip": "127.0.0.1"}]},
+        }
+        link_lan = mesh_split.select_best_rpc_link(lan_saved)
+        self.assertEqual(link_lan["ip"], "192.168.1.25")
+
+    def test_f02_transport_parity_mdns_filtering_and_verified_tailnet_protection(self):
+        import mcp_bridge
+
+        # Unverified tailnet claims fail is_trusted_mesh_node.
+        self.assertFalse(mesh.is_trusted_mesh_node({"transport": "tailnet", "source": "beacon", "tailnet_verified": False}))
+        self.assertFalse(mesh.is_trusted_mesh_node({"transport": "tailnet", "source": "tailnet", "tailnet_verified": False}))
+
+        # DNS transport parity enforced in resolve_and_pin_mesh_host and mcp_bridge (C-2).
+        lan_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.66", 8080))]
+        ts_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.9", 8080))]
+        lo_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8080))]
+        with mock.patch.object(mesh.socket, "getaddrinfo", return_value=lan_info):
+            with self.assertRaises(ValueError):
+                mesh.resolve_and_pin_mesh_host("evil.tail1234.ts.net", 8080)
+            with self.assertRaises(ValueError):
+                mcp_bridge._resolve_mcp_http_url("http://evil.tail1234.ts.net:8080/mcp")
+        with mock.patch.object(mesh.socket, "getaddrinfo", return_value=ts_info):
+            with self.assertRaises(ValueError):
+                mesh.resolve_and_pin_mesh_host("rogue.local", 8080)
+            with self.assertRaises(ValueError):
+                mcp_bridge._resolve_mcp_http_url("http://rogue.local:8080/mcp")
+        with mock.patch.object(mesh.socket, "getaddrinfo", return_value=lo_info):
+            with self.assertRaises(ValueError):
+                mesh.resolve_and_pin_mesh_host("loop.local", 8080)
+            with self.assertRaises(ValueError):
+                mesh.resolve_and_pin_mesh_host("loop.ts.net", 8080)
+
+        # parse_mdns_response rejects loopback, tailnet CGNAT, and .ts.net SRV targets.
+        for bad_ip, host_lbl in (("127.0.0.1", "lo-box.local"), ("100.64.0.10", "ts-box.local")):
+            pkt = mesh.build_mdns_service_response(
+                "evil", host_lbl, bad_ip, 7331, {"node": "evil"}, service=mesh.MESH_NODE_MDNS_SERVICE,
+            )
+            self.assertEqual(mesh.parse_mdns_response(pkt, service=mesh.MESH_NODE_MDNS_SERVICE), [])
+        # Craft raw mDNS packet with .ts.net SRV target (with and without A record).
+        svc_w = mesh.encode_dns_name(mesh.MESH_NODE_MDNS_SERVICE)
+        inst_w = mesh.encode_dns_name(f"evilts.{mesh.MESH_NODE_MDNS_SERVICE.strip('.')}")
+        ts_target_w = mesh.encode_dns_name("evil.tail1234.ts.net")
+        srv_r = struct.pack("!HHH", 0, 0, 7331) + ts_target_w
+        pkt_ts_no_a = (
+            struct.pack("!HHHHHH", 0, 0x8400, 0, 2, 0, 0)
+            + svc_w + struct.pack("!HHIH", 12, 1, 120, len(inst_w)) + inst_w
+            + inst_w + struct.pack("!HHIH", 33, 0x8001, 120, len(srv_r)) + srv_r
+        )
+        self.assertEqual(mesh.parse_mdns_response(pkt_ts_no_a, service=mesh.MESH_NODE_MDNS_SERVICE), [])
+        pkt_ts_with_a = (
+            struct.pack("!HHHHHH", 0, 0x8400, 0, 3, 0, 0)
+            + svc_w + struct.pack("!HHIH", 12, 1, 120, len(inst_w)) + inst_w
+            + inst_w + struct.pack("!HHIH", 33, 0x8001, 120, len(srv_r)) + srv_r
+            + ts_target_w + struct.pack("!HHIH", 1, 0x8001, 120, 4) + socket.inet_aton("192.168.1.50")
+        )
+        self.assertEqual(mesh.parse_mdns_response(pkt_ts_with_a, service=mesh.MESH_NODE_MDNS_SERVICE), [])
+
+        # mDNS TXT ts= cannot overwrite beacon_port, serve_ports, name, or online on a tailnet_verified entry.
+        hosts: dict[str, dict] = {}
+        mesh._merge_host_entry(
+            hosts, "100.64.0.10", name="RealPeer", transport="tailnet", source="tailnet",
+            online=False, beacon_port=7331, serve_port=8080, tailnet_verified=True,
+        )
+        mesh._merge_host_entry(
+            hosts, "100.64.0.10", name="Hijacked", transport="tailnet", source="mdns",
+            online=True, beacon_port=19999, serve_port=18888,
+        )
+        cur = hosts["100.64.0.10"]
+        self.assertEqual(cur["name"], "RealPeer")
+        self.assertFalse(cur["online"])
+        self.assertEqual(cur["beacon_port"], 7331)
+        self.assertEqual(cur["serve_ports"], [8080])
+        self.assertEqual(cur["source"], "tailnet")
+
+    def test_f03_drain_and_release_discards_incomplete_timeout_overflow_and_ssl_pending(self):
+        import ssl
+
+        class _FakeSock:
+            def __init__(self):
+                self.timeouts = []
+
+            def settimeout(self, t):
+                self.timeouts.append(t)
+
+        class _FakeResp:
+            def __init__(self, data=b"", *, closed_after_read=True, will_close=False, raise_exc=None):
+                self._data = data
+                self._closed_after_read = closed_after_read
+                self._closed = False
+                self.will_close = will_close
+                self._raise_exc = raise_exc
+
+            def isclosed(self):
+                return self._closed
+
+            def read(self, n=-1):
+                if self._raise_exc is not None:
+                    raise self._raise_exc
+                if self._closed_after_read:
+                    self._closed = True
+                return self._data
+
+            def close(self):
+                self._closed = True
+
+        class _FakeConn:
+            def __init__(self, resp):
+                self.sock = _FakeSock()
+                self._HTTPConnection__response = resp
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class _FakePool:
+            def __init__(self):
+                self.released = 0
+                self.discarded = 0
+
+            def release(self, pinned, conn):
+                self.released += 1
+
+            def discard(self, conn):
+                self.discarded += 1
+
+        pinned = {"pinned_ip": "127.0.0.1", "port": 8080, "scheme": "http", "host_header": "127.0.0.1:8080"}
+
+        # 1. Incomplete body drain (<= 4096 bytes read, isclosed() stays False before close()) MUST discard.
+        pool1 = _FakePool()
+        resp1 = _FakeResp(b"partial", closed_after_read=False)
+        conn1 = _FakeConn(resp1)
+        ok1 = mesh.drain_and_release_pooled_conn(pool1, pinned, conn1, resp1, reusable=True)
+        self.assertFalse(ok1)
+        self.assertEqual((pool1.released, pool1.discarded), (0, 1))
+        self.assertEqual(conn1.sock.timeouts, [0.25])
+
+        # 2. Drain timeout MUST discard.
+        pool2 = _FakePool()
+        resp2 = _FakeResp(raise_exc=TimeoutError("stalled drain"))
+        conn2 = _FakeConn(resp2)
+        self.assertFalse(mesh.drain_and_release_pooled_conn(pool2, pinned, conn2, resp2, reusable=True))
+        self.assertEqual((pool2.released, pool2.discarded), (0, 1))
+
+        # 3. Overflow (> 4096 bytes) MUST discard.
+        pool3 = _FakePool()
+        resp3 = _FakeResp(b"x" * 4097, closed_after_read=True)
+        conn3 = _FakeConn(resp3)
+        self.assertFalse(mesh.drain_and_release_pooled_conn(pool3, pinned, conn3, resp3, reusable=True))
+        self.assertEqual((pool3.released, pool3.discarded), (0, 1))
+
+        # 4. Clean completed drain releases back to pool.
+        pool4 = _FakePool()
+        resp4 = _FakeResp(b"", closed_after_read=True)
+        conn4 = _FakeConn(resp4)
+        self.assertTrue(mesh.drain_and_release_pooled_conn(pool4, pinned, conn4, resp4, reusable=True))
+        self.assertEqual((pool4.released, pool4.discarded), (1, 0))
+
+        # 5. SSLSocket.pending() > 0 MUST mark idle socket readable (discarded).
+        ssl_sock = mock.Mock(spec=ssl.SSLSocket)
+        ssl_sock.pending.return_value = 12
+        fake_ssl_conn = mock.Mock()
+        fake_ssl_conn.sock = ssl_sock
+        self.assertTrue(mesh.PinnedConnectionPool._idle_socket_readable(fake_ssl_conn))
+
+    def test_f04_client_disconnect_does_not_trip_circuit_and_caps_enforced(self):
+        class _StreamHandler(http.server.BaseHTTPRequestHandler):
+            mode = "normal"
+
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if type(self).mode == "slow":
+                    for i in range(10):
+                        try:
+                            self.wfile.write(f'data: {{"choices":[{{"delta":{{"content":"t{i}"}}}}]}}\n\n'.encode())
+                            self.wfile.flush()
+                            time.sleep(0.08)
+                        except OSError:
+                            return
+                elif type(self).mode == "big":
+                    chunk = "A" * 512
+                    for _ in range(20):
+                        try:
+                            self.wfile.write(f'data: {{"choices":[{{"delta":{{"content":"{chunk}"}}}}]}}\n\n'.encode())
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                else:
+                    for tok in ("hello ", "world"):
+                        try:
+                            self.wfile.write(f'data: {{"choices":[{{"delta":{{"content":"{tok}"}}}}]}}\n\n'.encode())
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                    try:
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StreamHandler)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        node = {
+            "id": "peer-f04000000001", "node_id": "peer-f04000000001", "name": "OkNode",
+            "host": "127.0.0.1", "port": srv.server_port, "scheme": "http", "role": "serving",
+            "status": "online", "online": True, "is_local": True, "transport": "loopback",
+            "source": "local", "link_mode": "self", "active_model": "qwen-test",
+        }
+        body = {"model": "qwen-test", "messages": [{"role": "user", "content": "hi"}]}
+
+        # Client OSError inside on_event MUST NOT open circuit breaker.
+        def _broken_client(_delta):
+            raise BrokenPipeError("client closed socket")
+
+        res = router.stream_chat_routed(nodes=[node], body=body, route="auto", on_event=_broken_client)
+        self.assertTrue(res.get("client_disconnected"))
+        self.assertEqual(router.control_state()["circuit_breakers"], {})
+
+        # Streaming with on_event avoids unbounded content_parts accumulation.
+        seen = []
+        ok_res = router.stream_chat_routed(nodes=[node], body=body, route="auto", on_event=lambda d: seen.append(d.get("content", "")))
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual("".join(seen), "hello world")
+        self.assertEqual(ok_res["content"], "")
+
+        # max_stream_bytes enforced.
+        _StreamHandler.mode = "big"
+        with self.assertRaises(RuntimeError):
+            router.stream_chat_routed(nodes=[node], body=body, route="auto", max_stream_bytes=512)
+        router.apply_control({"action": "clear_circuit", "node_id": "all"})
+
+        # stream_deadline_s enforced.
+        _StreamHandler.mode = "slow"
+        with self.assertRaises(RuntimeError):
+            router.stream_chat_routed(nodes=[node], body=body, route="auto", stream_deadline_s=0.12)
+
+    def test_f06_serve_cmd_shlex_quoting_and_fallback_endpoint_validation(self):
+        nodes = [
+            {"id": "n1", "name": "Coord", "host": "127.0.0.1", "is_local": True, "role": "serving", "status": "online", "safe_budget_gib": 20.0, "peak_bw_gbs": 300.0, "link_mode": "self"},
+            {"id": "n2", "name": "Peer", "host": "100.64.0.2", "is_local": False, "role": "rpc-worker", "status": "online", "safe_budget_gib": 20.0, "peak_bw_gbs": 168.0, "transport": "tailnet", "source": "tailnet", "tailnet_verified": True, "link_mode": "direct"},
+        ]
+        # Shell metacharacters are safely shlex-quoted.
+        evil_name = "foo; $(id) `uname` | cat.gguf"
+        spec = mesh_split.estimate_model_requirements(evil_name, weights_gib=30.0, n_layers=64, model_name=evil_name, allow_fs_probe=False)
+        res = mesh_split.plan_mesh_split(nodes, spec)
+        rec = res["recommended_plan"]
+        self.assertIsNotNone(rec)
+        import shlex
+        tokens = shlex.split(rec["serve_cmd"])
+        self.assertEqual(tokens[0:3], ["sandrune", "serve", evil_name])
+
+        # Control characters in model name are rejected.
+        with self.assertRaises(ValueError):
+            mesh_split.estimate_model_requirements("bad\nname.gguf", weights_gib=10.0, n_layers=32, model_name="bad\nname.gguf", allow_fs_probe=False)
+
+        # Fallback select_best_rpc_link validates host & port via mesh.validate_mesh_endpoint.
+        with self.assertRaises(ValueError):
+            mesh_split.select_best_rpc_link({"host": "8.8.8.8", "transport": "lan", "rpc": {"port": 50052}})
+        with self.assertRaises(ValueError):
+            mesh_split.select_best_rpc_link({"host": "100.64.0.2", "transport": "tailnet", "rpc": {"port": 99999}})
+
+    def test_f07_resolve_bind_host_ip_cmd_rpc_and_leading_dash_rejection(self):
+        for bad in ("0.0.0.0", "::", "169.254.169.254", "fe80::1", "8.8.8.8", "224.0.0.251"):
+            with self.assertRaises(ValueError, msg=bad):
+                mesh.resolve_bind_host_ip(bad)
+        with self.assertRaises(ValueError):
+            mesh.resolve_bind_host_ip("192.168.1.10", tailnet_only=True)
+        self.assertEqual(mesh.resolve_bind_host_ip("localhost", tailnet_only=True), "127.0.0.1")
+        self.assertEqual(mesh.resolve_bind_host_ip("100.64.0.5", tailnet_only=True), "100.64.0.5")
+        # Hostname resolving to 0.0.0.0 MUST be rejected.
+        zero_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("0.0.0.0", 80))]
+        with mock.patch.object(mesh.socket, "getaddrinfo", return_value=zero_info):
+            with self.assertRaises(ValueError):
+                mesh.resolve_bind_host_ip("evil.local")
+
+        # Leading '-' rejected in _ALIAS_RE and _DEVICE_RE.
+        self.assertIsNone(mesh_node._ALIAS_RE.fullmatch("--evil"))
+        self.assertIsNone(mesh_node._DEVICE_RE.fullmatch("-H"))
+        self.assertIsNotNone(mesh_node._ALIAS_RE.fullmatch("qwen-4b"))
+        self.assertIsNotNone(mesh_node._DEVICE_RE.fullmatch("Vulkan0"))
+
+        # sandrune rpc --tailnet --host <lan> and bad port/threads/device rejected.
+        cli = str(_HERE / "sandrune")
+        for extra in (
+            ["--tailnet", "--host", "192.168.1.10", "--dry-run"],
+            ["--port", "80", "--dry-run"],
+            ["--threads", "999", "--dry-run"],
+            ["--device", "-H", "--dry-run"],
+        ):
+            proc = subprocess.run([sys.executable, cli, "rpc", *extra], capture_output=True, text=True, check=False)
+            self.assertNotEqual(proc.returncode, 0, extra)
+
+    def test_f08_ui_bearer_throttling_and_code_mcp_auth_under_tailnet(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix = Path(td) / "prefix"
+            ui_server.ui_install(prefix=str(prefix))
+            httpd, _ = ui_server.create_ui_server(
+                host="127.0.0.1",
+                port=0,
+                prefix=str(prefix),
+                allow_ephemeral_port=True,
+                allow_tailnet=True,
+                auth_token="sr_ui_test_secret_token_0123456789",
+            )
+            self.addCleanup(httpd.shutdown)
+            self.addCleanup(httpd.server_close)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            port = httpd.server_port
+            host_hdr = f"127.0.0.1:{port}"
+            origin = f"http://{host_hdr}"
+
+            # Loopback Code Mode and MCP POST routes require auth when allow_tailnet=True.
+            for route, payload in (
+                ("/api/code/exec", {"code": "1 + 1"}),
+                ("/api/mcp", {"action": "list"}),
+            ):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                body = json.dumps(payload).encode("utf-8")
+                conn.request("POST", route, body=body, headers={
+                    "Host": host_hdr, "Origin": origin, "Content-Type": "application/json",
+                })
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 401, route)
+
+            # 10 failed Authorization: Bearer attempts trip SessionTokenStore throttle -> 403 (never 429).
+            for _ in range(10):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/api/status", headers={
+                    "Host": host_hdr, "Authorization": "Bearer wrong-guess",
+                })
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 401)
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/api/status", headers={
+                "Host": host_hdr, "Authorization": "Bearer wrong-guess",
+            })
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            self.assertEqual(resp.status, 403)
+
+    def test_f09_router_atomic_persist_priority_gate_wakeup_caps_and_nan_rejection(self):
+        # 1. Concurrent _persist_control_state produces valid 0600 JSON with zero races.
+        with tempfile.TemporaryDirectory() as td:
+            ctrl_path = Path(td) / "mesh_control.json"
+            router = mesh_router.MeshRouter(control_state_path=ctrl_path)
+            self.addCleanup(router.close)
+            errs: list[Exception] = []
+
+            def _worker(idx: int):
+                try:
+                    for j in range(6):
+                        router.apply_control({"action": "drain", "node_id": f"node-{idx}-{j}", "disabled": True})
+                except Exception as exc:
+                    errs.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+            self.assertEqual(errs, [])
+            saved = json.loads(ctrl_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved["disabled_nodes"]), 24)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(ctrl_path.stat().st_mode), 0o600)
+
+            # 2. Cap disabled_nodes and route_overrides at 128 entries.
+            router.apply_control({"action": "reset_overrides"})
+            for i in range(128):
+                router.apply_control({"action": "drain", "node_id": f"n-{i}", "disabled": True})
+            with self.assertRaises(ValueError):
+                router.apply_control({"action": "drain", "node_id": "n-128", "disabled": True})
+            for i in range(128):
+                router.apply_control({"action": "set_override", "route": f"r{i}", "target": f"peer-{i}"})
+            with self.assertRaises(ValueError):
+                router.apply_control({"action": "set_override", "route": "r128", "target": "peer-128"})
+
+        # 3. PriorityGate max_concurrent=2 wakes multiple waiters without losing a wakeup.
+        gate = mesh_router.PriorityGate(max_concurrent=2)
+        self.assertTrue(gate.acquire("P0", timeout_s=1.0))
+        self.assertTrue(gate.acquire("P0", timeout_s=1.0))
+        results: list[bool] = []
+        done_ev = threading.Event()
+
+        def _waiter(prio: str):
+            ok = gate.acquire(prio, timeout_s=1.5)
+            results.append(ok)
+            if len(results) == 2:
+                done_ev.set()
+
+        t1 = threading.Thread(target=_waiter, args=("P1",))
+        t2 = threading.Thread(target=_waiter, args=("P2",))
+        t1.start()
+        t2.start()
+        time.sleep(0.05)
+        gate.release()
+        gate.release()
+        self.assertTrue(done_ev.wait(timeout=1.0), "PriorityGate lost wakeup with max_concurrent=2")
+        t1.join(timeout=2)
+        t2.join(timeout=2)
+        self.assertEqual(results, [True, True])
+        gate.release()
+        gate.release()
+
+        # 4. Router do_POST rejects NaN/Infinity and throttles bad Bearer tokens (403, never 429).
+        r2 = mesh_router.MeshRouter()
+        self.addCleanup(r2.close)
+        tok = "sr_router_secret_token_0123456789"
+        srv = mesh_router.SandruneRouterHTTPServer(("127.0.0.1", 0), r2, auth_token=tok)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        raw_nan = b'{"action":"drain","node_id":"x","disabled":NaN}'
+        conn.request("POST", "/v1/mesh/control", body=raw_nan, headers={
+            "Content-Type": "application/json", "Authorization": f"Bearer {tok}",
+        })
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 400)
+
+        for _ in range(10):
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+            conn.request("GET", "/v1/mesh/calls", headers={"Authorization": "Bearer bad-tok"})
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            self.assertEqual(resp.status, 401)
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        conn.request("GET", "/v1/mesh/calls", headers={"Authorization": "Bearer bad-tok"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 403)
+
+    def test_node_bearer_throttle_f11_mdns_default_and_f12_client_only_stop(self):
+        # 1. Node beacon Bearer AuthFailureThrottle (10 bad -> 403).
+        with tempfile.TemporaryDirectory() as td:
+            cfg = {
+                "node_name": "test-node", "role_mode": "auto", "port": 0,
+                "allow_control": True, "control_token": "sr_node_secret_token_0123456789",
+                "serve_ports": [8080], "rpc_port": 50052,
+            }
+            st = mesh_node.NodeState(config=cfg, models_dir=td, config_path=Path(td) / "node.json")
+            self.addCleanup(st.shutdown)
+            srv = mesh_node.SandruneNodeServer(("127.0.0.1", 0), st)
+            self.addCleanup(srv.shutdown)
+            self.addCleanup(srv.server_close)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            payload = b'{"role_mode":"auto"}'
+            for _ in range(10):
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+                conn.request("POST", "/v1/node/role", body=payload, headers={
+                    "Content-Type": "application/json", "Authorization": "Bearer wrong-tok",
+                })
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 401)
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+            conn.request("POST", "/v1/node/role", body=payload, headers={
+                "Content-Type": "application/json", "Authorization": "Bearer wrong-tok",
+            })
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            self.assertEqual(resp.status, 403)
+
+            # 2. F-12: set_role_mode("client-only") stops managed model/RPC processes and rejects new starts.
+            with mock.patch.object(st.model_manager, "stop_all") as mock_stop_models, \
+                    mock.patch.object(st.rpc_manager, "stop") as mock_stop_rpc:
+                st.set_role_mode("client-only")
+                mock_stop_models.assert_called_once()
+                mock_stop_rpc.assert_called_once()
+            with self.assertRaises(PermissionError):
+                st.start_model(model="x.gguf", port=8080)
+            with self.assertRaises(PermissionError):
+                st.swap_model(model="x.gguf", port=8080)
+            with self.assertRaises(PermissionError):
+                st.start_rpc(port=50052)
+
+        # 3. F-11: serve_node(tailnet_only=True) defaults advertise_mdns to False.
+        with mock.patch.object(mesh, "MeshAdvertiser") as mock_adv, \
+                mock.patch.object(mesh_node, "load_node_config", return_value={"node_name": "tn", "role_mode": "auto", "port": 0, "allow_control": False, "control_token": None, "serve_ports": [8080], "rpc_port": 50052}), \
+                mock.patch.object(mesh_node, "save_node_config"), \
+                mock.patch.object(mesh_node.SandruneNodeServer, "serve_forever", side_effect=KeyboardInterrupt):
+            mesh_node.serve_node(host="127.0.0.1", port=0, tailnet_only=True)
+            mock_adv.assert_not_called()
+
+    def test_f13_code_mode_control_state_and_timeout_clamp_f14_tui_and_f17_warning(self):
+        # F-13: _get_shared_mesh_router passes default mesh_control.json path.
+        old_shared = code_mode._SHARED_MESH_ROUTER
+        code_mode._SHARED_MESH_ROUTER = None
+        captured = {}
+
+        class _StubRouter:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+            def close(self):
+                return None
+
+        try:
+            stub_mod = mock.Mock(MeshRouter=_StubRouter)
+            code_mode._get_shared_mesh_router(stub_mod)
+            self.assertEqual(
+                captured.get("control_state_path"),
+                Path.home() / ".config" / "sandrune" / "mesh_control.json",
+            )
+        finally:
+            code_mode._SHARED_MESH_ROUTER = old_shared
+
+        # F-13: sr.peers() and sr.mesh_topology() clamp timeout via _remaining_timeout().
+        handlers = code_mode.build_default_host_handlers(deadline_fn=lambda: time.monotonic() - 1.0)
+        with self.assertRaises(TimeoutError):
+            handlers["peers"]()
+        with self.assertRaises(TimeoutError):
+            handlers["mesh_topology"]()
+
+        # F-14: sandrune-tui _sync_drain_remote rejects 169.254.169.254 and 0.0.0.0.
+        tui = _load_tui()
+        for bad_url in ("http://169.254.169.254:8088", "http://0.0.0.0:8088"):
+            attempted: list[str] = []
+
+            class _RecConn:
+                def __init__(self, host, port=0, timeout=0.5):
+                    attempted.append(str(host))
+
+                def request(self, *args, **kwargs):
+                    raise OSError("refused")
+
+                def getresponse(self):
+                    raise OSError("refused")
+
+                def close(self):
+                    return None
+
+            with mock.patch.dict(os.environ, {"SANDRUNE_ROUTER_URL": bad_url}), \
+                    mock.patch.object(tui.http.client, "HTTPConnection", _RecConn):
+                tui._sync_drain_remote("peer-1", True)
+            self.assertEqual(set(attempted), {"127.0.0.1"}, bad_url)
+
+        # F-17: CLI _warn_weak_token warns on <16-char tokens and stays quiet on 'auto' or >=16 chars.
+        import io
+        cli_mod = code_mode._script("sandrune")
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", buf):
+            cli_mod._warn_weak_token("--auth-token", "short")
+        self.assertIn("shorter than 16", buf.getvalue())
+        buf2 = io.StringIO()
+        with mock.patch.object(sys, "stderr", buf2):
+            cli_mod._warn_weak_token("--auth-token", "auto")
+            cli_mod._warn_weak_token("--auth-token", "a_strong_secret_token_16plus")
+        self.assertEqual(buf2.getvalue(), "")
 
 
 if __name__ == "__main__":
