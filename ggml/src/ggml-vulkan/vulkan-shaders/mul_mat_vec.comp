@@ -124,10 +124,8 @@ layout (binding = 0) readonly buffer ASb8Iq4NlV4 { block_iq4_nl_sb8_v4 data_a_iq
 layout (binding = 0) readonly buffer ASb8Iq4NlV2 { block_iq4_nl_sb8_v2 data_a_iq4_nl_sb8_v2[]; };
 layout (binding = 0) readonly buffer ASb8Iq4NlV1 { block_iq4_nl_sb8_v1 data_a_iq4_nl_sb8_v1[]; };
 #elif defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB4)
-struct block_iq4_nl_sb4_v4 {
-    uvec4     qs[4];
-    float16_t d[4];
-};
+// 72 B SoA superblock (qs[64] then d[4]). All members are 8-byte or narrower aligned so
+// std430 keeps the ArrayStride at exactly 72; a 16-byte uvec4 member would round it to 80.
 struct block_iq4_nl_sb4_v2 {
     uvec2     qs[8];
     float16_t d[4];
@@ -136,7 +134,6 @@ struct block_iq4_nl_sb4_v1 {
     uint      qs[16];
     float16_t d[4];
 };
-layout (binding = 0) readonly buffer ASb4Iq4NlV4 { block_iq4_nl_sb4_v4 data_a_iq4_nl_sb4[]; };
 layout (binding = 0) readonly buffer ASb4Iq4NlV2 { block_iq4_nl_sb4_v2 data_a_iq4_nl_sb4_v2[]; };
 layout (binding = 0) readonly buffer ASb4Iq4NlV1 { block_iq4_nl_sb4_v1 data_a_iq4_nl_sb4_v1[]; };
 #elif defined(DATA_A_MXFP4) && defined(MXFP4_SB16)
@@ -350,9 +347,6 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
     const uint bi = col_blk & 3u;
     const uint row_sb_stride = p.ncols >> 7u;
     const uint sb_base = (a_offset >> 2u) + first_row * row_sb_stride + (col_blk >> 2u);
-    #define SB_LOAD_V4(sb, qv, d) \
-        qv = data_a_iq4_nl_sb4[sb].qs[bi]; \
-        d = FLOAT_TYPE(data_a_iq4_nl_sb4[sb].d[bi]) * FLOAT_TYPE(128.0);
     #define SB_LOAD_V2(sb, qidx2, qv, d) \
         qv = data_a_iq4_nl_sb4_v2[sb].qs[qidx2]; \
         d = FLOAT_TYPE(data_a_iq4_nl_sb4_v2[sb].d[bi]) * FLOAT_TYPE(128.0);
@@ -379,9 +373,10 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         const f16vec2 bp14 = f16vec2(bv3.z, bv7.z), bp15 = f16vec2(bv3.w, bv7.w);
         uint sb = sb_base;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-            uvec4 qv;
-            FLOAT_TYPE d;
-            SB_LOAD_V4(sb, qv, d)
+            const uvec2 qv_lo = data_a_iq4_nl_sb4_v2[sb].qs[bi << 1u];
+            const uvec2 qv_hi = data_a_iq4_nl_sb4_v2[sb].qs[(bi << 1u) | 1u];
+            const uvec4 qv = uvec4(qv_lo.x, qv_lo.y, qv_hi.x, qv_hi.y);
+            const FLOAT_TYPE d = FLOAT_TYPE(data_a_iq4_nl_sb4_v2[sb].d[bi]) * FLOAT_TYPE(128.0);
             sb += row_sb_stride;
             const f16vec2 acc0 = fma(bp0, sh_agx_pair[qv.x & 0xFFu],
                                  fma(bp1, sh_agx_pair[(qv.x >> 8u) & 0xFFu],
@@ -482,7 +477,6 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             }
         }
     }
-    #undef SB_LOAD_V4
     #undef SB_LOAD_V2
     #undef SB_LOAD_V1
 #else

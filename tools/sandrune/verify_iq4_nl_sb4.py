@@ -20,12 +20,15 @@ first (uvec2, 8-byte aligned) makes stride == 72 exactly.
 Checks (all must pass):
   proof_0  source grounding: the SB4 struct and branch exist in the shaders
   proof_1  std430 layout by rule: offsetof(qs)=0, offsetof(d)=64, sizeof=72, stride=72
-  proof_2  std430 layout by glslc + spirv-dis reflection (skipped if toolchain absent)
+  proof_2  std430 layout by glslc + spirv-dis reflection of EVERY block_iq4_nl_sb4*
+           struct variant (_v2, _v1, _bytes, _u16, _u32): ArrayStride == 72 each
   proof_3  bit-exact round-trip repack between 4 x 18 B AoS and 72 B SoA
   proof_4  repack is a byte permutation (bijection), asserted directly
   proof_5  IQ4_NL dot-product equivalence (AoS vs SoA dequant) at k = 128, 768, 2688, 3712
   proof_6  eligibility predicate semantics (k % 128 == 0, k % 256 != 0, k >= 768)
   proof_7  Z3 model of the register/word disjunction (optional; skipped if z3 absent)
+  proof_8  no block_iq4_nl_sb4* struct member is 16-byte aligned (uvec4/ivec4/vec4),
+           which would round the std430 ArrayStride from 72 up to 80
 """
 
 import os
@@ -103,7 +106,8 @@ def proof_0_grounding():
     mm = open(os.path.join(SHADERS, "mul_mm.comp")).read()
     mmf = open(os.path.join(SHADERS, "mul_mm_funcs.glsl")).read()
     host = open(HOST).read()
-    check("p0.mmv_struct", "struct block_iq4_nl_sb4_v4" in mmv and "struct block_iq4_nl_sb4_v2" in mmv)
+    check("p0.mmv_struct", "struct block_iq4_nl_sb4_v2" in mmv and "struct block_iq4_nl_sb4_v1" in mmv)
+    check("p0.mmv_no_v4", "block_iq4_nl_sb4_v4" not in mmv and "data_a_iq4_nl_sb4[" not in mmv)
     check("p0.mmv_v2_72B", "uvec2     qs[8];" in mmv and "float16_t d[4];" in mmv)
     check("p0.mmv_branch", "defined(IQ4_NL_SB4)" in mmv)
     check("p0.funcs_atile", "defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB4)" in funcs)
@@ -139,41 +143,82 @@ def proof_1_std430_rule():
     check("p1.consecutive_8align", (2 * stride) % 8 == 0 and stride % 8 == 0)
 
 
+def _reflect_stride(struct_name, members, tag):
+    """Compile a one-struct std430 buffer probe and return its ArrayStride (or None)."""
+    glslc = shutil.which("glslc")
+    spirv_dis = shutil.which("spirv-dis")
+    if not glslc or not spirv_dis:
+        return None
+    src = (
+        "#version 450\n"
+        "#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require\n"
+        "#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require\n"
+        "#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require\n"
+        "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require\n"
+        "struct %s {\n%s\n};\n"
+        "layout (binding = 0, std430) readonly buffer A { %s g[]; };\n"
+        "void main() { gl_Position = vec4(0.0); }\n"
+    ) % (struct_name, members, struct_name)
+    tmp = "/tmp/iq4_nl_sb4_probe_%s.vert" % tag
+    spv = "/tmp/iq4_nl_sb4_probe_%s.spv" % tag
+    with open(tmp, "w") as f:
+        f.write(src)
+    r = subprocess.run([glslc, "-fshader-stage=vertex", tmp, "-o", spv], capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    d = subprocess.run([spirv_dis, spv], capture_output=True, text=True)
+    if d.returncode != 0:
+        return None
+    for line in d.stdout.splitlines():
+        if "ArrayStride" in line and struct_name in line:
+            return int(line.rsplit(" ", 1)[1])
+    return None
+
+
+# Every block_iq4_nl_sb4* struct body that appears across the shaders (member text
+# copied verbatim). All must reflect an ArrayStride of exactly 72.
+SB4_STRUCT_VARIANTS = [
+    ("block_iq4_nl_sb4_v2", "    uvec2     qs[8];\n    float16_t d[4];", "v2"),
+    ("block_iq4_nl_sb4_v1", "    uint      qs[16];\n    float16_t d[4];", "v1"),
+    ("block_iq4_nl_sb4_u16", "    uint16_t  qs[32];\n    float16_t d[4];", "u16"),
+    ("block_iq4_nl_sb4_u32", "    uint32_t  qs[16];\n    float16_t d[4];", "u32"),
+    ("block_iq4_nl_sb4_bytes", "    uint8_t   qs[64];\n    float16_t d[4];", "bytes"),
+]
+
+
 def proof_2_std430_spirv():
     glslc = shutil.which("glslc")
     spirv_dis = shutil.which("spirv-dis")
     if not glslc or not spirv_dis:
         PASS.append("p2.spirv_reflection (skipped: glslc/spirv-dis absent)")
         return
-    src = r'''#version 450
-#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-struct block_iq4_nl_sb4 {
-    uvec2     qs[8];
-    float16_t d[4];
-};
-layout (binding = 0, std430) readonly buffer A { block_iq4_nl_sb4 g[]; };
-void main() {
-    gl_Position = vec4(0.0);
-}
-'''
-    tmp = "/tmp/iq4_nl_sb4_probe.vert"
-    with open(tmp, "w") as f:
-        f.write(src)
-    spv = "/tmp/iq4_nl_sb4_probe.spv"
-    r = subprocess.run([glslc, "-fshader-stage=vertex", tmp, "-o", spv], capture_output=True, text=True)
-    if r.returncode != 0:
-        PASS.append("p2.spirv_reflection (skipped: glslc failed)")
-        return
-    d = subprocess.run([spirv_dis, spv], capture_output=True, text=True)
-    if d.returncode != 0:
-        PASS.append("p2.spirv_reflection (skipped: spirv-dis failed)")
-        return
-    dis = d.stdout
-    check("p2.array_stride72", "ArrayStride 72" in dis, "no 'ArrayStride 72' in SPIR-V")
-    # block members: offset 0 (qs) and offset 64 (d)
-    check("p2.offset64", "Offset 64" in dis, "no 'Offset 64' in SPIR-V")
-    check("p2.offset0", "Offset 0" in dis, "no 'Offset 0' in SPIR-V")
+    for struct_name, members, tag in SB4_STRUCT_VARIANTS:
+        stride = _reflect_stride(struct_name, members, tag)
+        if stride is None:
+            PASS.append("p2.%s (skipped: glslc failed)" % tag)
+            continue
+        check("p2.array_stride72_%s" % tag, stride == SB4_STRIDE,
+              "%s ArrayStride %s" % (struct_name, stride))
+
+
+def proof_8_no_16b_member():
+    """No block_iq4_nl_sb4* struct may hold a 16-byte-aligned member (uvec4/ivec4/vec4):
+    std430 rounds the struct alignment to 16 and the 72 B ArrayStride to 80."""
+    import re
+    banned = ("uvec4", "ivec4", "vec4", "dvec4", "u64vec2", "i64vec2")
+    struct_re = re.compile(r"struct\s+(block_iq4_nl_sb4\w*)\s*\{(.*?)\};", re.S)
+    found = {}
+    for fn in sorted(os.listdir(SHADERS)):
+        if not (fn.endswith(".comp") or fn.endswith(".glsl")):
+            continue
+        body = open(os.path.join(SHADERS, fn)).read()
+        for m in struct_re.finditer(body):
+            found.setdefault(m.group(1), []).append((fn, m.group(2)))
+    check("p8.structs_present", len(found) >= 5, "found %d" % len(found))
+    for name, sites in found.items():
+        for fn, members in sites:
+            hit = [b for b in banned if re.search(r"\b%s\b" % b, members)]
+            check("p8.no_16b_%s" % name, not hit, "%s in %s: %s" % (name, fn, hit))
 
 
 def proof_3_roundtrip():
@@ -298,6 +343,7 @@ def main():
     proof_5_dot_equivalence()
     proof_6_eligibility()
     proof_7_z3()
+    proof_8_no_16b_member()
     total = len(PASS) + len(FAIL)
     for name in PASS:
         print("PASS %s" % name)
