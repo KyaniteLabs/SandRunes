@@ -2106,6 +2106,205 @@ def _format_bench_on_label(
     return f"SANDRUNE ON ({dev_lbl} tuned Vulkan)"
 
 
+# --- QT-02: opt-in calibration + KLD gate (Tier 0) -----------------------------------
+
+QT02_SCHEMA = "sandrune.quantize_qt02.v1"
+_QT_PPL_RE = re.compile(r"Final estimate:\s*PPL\s*=\s*([0-9]+(?:\.[0-9]+)?)")
+_QT_KLD_RE = re.compile(r"Mean\s+KLD:\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?\d+)?)")
+
+
+def _qt_run(cmd: list[str], env: dict[str, str], what: str, timeout: float) -> subprocess.CompletedProcess:
+    try:
+        proc = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"ERROR: {what} timed out after {timeout:g}s")
+    except OSError as exc:
+        raise SystemExit(f"ERROR: {what} failed to start: {exc}")
+    if proc.returncode != 0:
+        tail = "\n".join((proc.stderr or proc.stdout or "").splitlines()[-20:])
+        raise SystemExit(f"ERROR: {what} exited {proc.returncode}:\n{tail}")
+    return proc
+
+
+def _qt_perplexity(bin_dir: Path, model: Path, *, data: Path, threads: int, ctx: int,
+                   timeout: float, extra: list[str]) -> tuple[float, float | None]:
+    """Run llama-perplexity once; return (PPL, mean KLD or None when not reported)."""
+    cmd = [str(bin_dir / _exe_name("llama-perplexity")), "-m", str(model), "-f", str(data),
+           "-t", str(threads), "-c", str(ctx), *extra]
+    proc = _qt_run(cmd, sandrune_env(bin_dir), f"llama-perplexity on {model.name}", timeout)
+    log = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    m_ppl = _QT_PPL_RE.search(log)
+    if not m_ppl:
+        raise SystemExit(f"ERROR: llama-perplexity on {model.name} printed no 'Final estimate: PPL' line")
+    m_kld = _QT_KLD_RE.search(log)
+    return float(m_ppl.group(1)), (float(m_kld.group(1)) if m_kld else None)
+
+
+def cmd_quantize(args):
+    """QT-02 opt-in lever: llama-quantize wrapper with imatrix calibration, a size budget,
+    and the pre-registered KLD/PPL/NIAH gate (roofline_ceiling.QUALITY_GATE_REGISTRY).
+
+    Without ``--kld-gate`` this is a plain quantize. With it the gate fails closed: an
+    unknown track, an unmeasured metric (FAIL_MISSING_METRIC), NaN, or any threshold
+    breach rejects the output (exit 3) and deletes it unless ``--keep-on-fail`` is set.
+    """
+    model_path = require_model_file(args.model)
+    out_path = Path(args.out).expanduser()
+    reject_control_chars(str(out_path), "--out")
+    if out_path.resolve() == model_path.resolve():
+        raise SystemExit("ERROR: --out must differ from the input model")
+    if out_path.exists() and not args.overwrite:
+        raise SystemExit(f"ERROR: --out already exists: {out_path} (pass --overwrite)")
+    qtype = str(args.type).upper()
+    if not re.fullmatch(r"[A-Z0-9_]+", qtype):
+        raise SystemExit("ERROR: --type must be a GGUF type name such as Q4_K_M")
+    if args.timeout <= 0 or args.ctx <= 0:
+        raise SystemExit("ERROR: --timeout and --ctx must be > 0")
+    if args.max_size_gib is not None and not (args.max_size_gib > 0):
+        raise SystemExit("ERROR: --max-size-gib must be > 0")
+    threads = args.threads if args.threads > 0 else (os.cpu_count() or 4)
+    bdir = find_sandrune_bin("llama-quantize")
+
+    imatrix: Path | None = None
+    if args.imatrix:
+        if args.imatrix_from:
+            raise SystemExit("ERROR: use either --imatrix or --imatrix-from")
+        imatrix = Path(args.imatrix).expanduser()
+        reject_control_chars(str(imatrix), "--imatrix")
+        if not imatrix.is_file():
+            raise SystemExit(f"ERROR: imatrix file not found: {imatrix}")
+    elif args.imatrix_from:
+        data = Path(args.imatrix_from).expanduser()
+        reject_control_chars(str(data), "--imatrix-from")
+        if not data.is_file():
+            raise SystemExit(f"ERROR: calibration data not found: {data}")
+        imatrix = out_path.with_name(out_path.name + ".imatrix")
+        ibdir = find_sandrune_bin("llama-imatrix")
+        _qt_run([str(ibdir / _exe_name("llama-imatrix")), "-m", str(model_path), "-f", str(data),
+                 "-o", str(imatrix), "-t", str(threads), "-c", str(args.ctx)],
+                sandrune_env(ibdir), "llama-imatrix calibration", args.timeout)
+        if not imatrix.is_file():
+            raise SystemExit(f"ERROR: llama-imatrix wrote no file to {imatrix}")
+        print(f"imatrix: {imatrix}", file=sys.stderr)
+
+    if out_path.exists():
+        out_path.unlink()
+    cmd = [str(bdir / _exe_name("llama-quantize"))]
+    if imatrix is not None:
+        cmd += ["--imatrix", str(imatrix)]
+    if args.pure:
+        cmd.append("--pure")
+    if args.leave_output_tensor:
+        cmd.append("--leave-output-tensor")
+    cmd += [str(model_path), str(out_path), qtype, str(threads)]
+    _qt_run(cmd, sandrune_env(bdir), f"llama-quantize {qtype}", args.timeout)
+    if not out_path.is_file():
+        raise SystemExit(f"ERROR: llama-quantize exited 0 but wrote no file to {out_path}")
+    base_bytes = model_path.stat().st_size
+    out_bytes = out_path.stat().st_size
+
+    receipt: dict = {
+        "schema": QT02_SCHEMA,
+        "model": str(model_path),
+        "out": str(out_path),
+        "type": qtype,
+        "imatrix": str(imatrix) if imatrix is not None else None,
+        "base_bytes": base_bytes,
+        "out_bytes": out_bytes,
+        "size_ratio": round(out_bytes / base_bytes, 4) if base_bytes else None,
+        "max_size_gib": args.max_size_gib,
+        "track": args.track if args.kld_gate else None,
+        "quality_gate": None,
+        "accepted": True,
+    }
+    rejected: str | None = None
+    if args.max_size_gib is not None and out_bytes > args.max_size_gib * 1024.0 ** 3:
+        rejected = "FAIL_SIZE"
+    gate: dict | None = None
+    kld = args.kld
+    ppl_delta_pct = args.ppl_delta_pct
+    if args.kld_gate and rejected is None:
+        if _roof is None:
+            raise SystemExit("ERROR: --kld-gate needs the roofline_ceiling module")
+        if kld is None or ppl_delta_pct is None:
+            if not args.eval_data:
+                raise SystemExit(
+                    "ERROR: --kld-gate needs measured metrics: pass --kld and --ppl-delta-pct, "
+                    "or --eval-data to run llama-perplexity on base + quant")
+            data = Path(args.eval_data).expanduser()
+            reject_control_chars(str(data), "--eval-data")
+            if not data.is_file():
+                raise SystemExit(f"ERROR: eval data not found: {data}")
+            pdir = find_sandrune_bin("llama-perplexity")
+            base_logits = out_path.with_name(out_path.name + ".base.logits")
+            try:
+                ppl_base, _ = _qt_perplexity(pdir, model_path, data=data, threads=threads, ctx=args.ctx,
+                                             timeout=args.timeout, extra=["--save-all-logits", str(base_logits)])
+                ppl_q, kld_q = _qt_perplexity(pdir, out_path, data=data, threads=threads, ctx=args.ctx,
+                                              timeout=args.timeout,
+                                              extra=["--kl-divergence-base", str(base_logits)])
+            finally:
+                if base_logits.exists():
+                    base_logits.unlink()
+            if ppl_base <= 0:
+                raise SystemExit("ERROR: base perplexity must be > 0")
+            receipt["measured"] = {"ppl_base": ppl_base, "ppl_quant": ppl_q}
+            if ppl_delta_pct is None:
+                ppl_delta_pct = (ppl_q - ppl_base) / ppl_base * 100.0
+            if kld is None:
+                kld = kld_q
+                if kld is None:
+                    raise SystemExit("ERROR: llama-perplexity reported no 'Mean KLD' line")
+        try:
+            gate = _roof.evaluate_quality_gate(args.track, kld=kld, ppl_delta_pct=ppl_delta_pct, niah=args.niah)
+        except _roof.RoofModelError as exc:
+            gate = {"track": args.track, "verdict": "FAIL_UNKNOWN_TRACK", "error": str(exc)}
+        if gate["verdict"] != "PASS":
+            rejected = gate["verdict"]
+        receipt["quality_gate"] = gate
+
+    if rejected is not None:
+        receipt["accepted"] = False
+        receipt["rejected"] = rejected
+    receipt_path = Path(args.receipt).expanduser() if args.receipt else out_path.with_name(out_path.name + ".qt02.json")
+    reject_control_chars(str(receipt_path), "--receipt")
+    receipt["receipt_path"] = str(receipt_path)
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    if args.ledger and gate is not None:
+        ledger = Path(args.ledger).expanduser()
+        reject_control_chars(str(ledger), "--ledger")
+        abba = _roof.build_abba_receipt(
+            receipt_id=f"qt02-{out_path.name}-{qtype}-{out_bytes}-{gate['verdict']}",
+            baseline_commit="unspecified", device="unspecified", driver="unspecified",
+            model=model_path.name, quant=qtype, context=int(args.ctx), kv_policy="n/a",
+            delta_tps=0.0, delta_kld=float(gate.get("kld") or 0.0),
+            delta_ram_gib=(out_bytes - base_bytes) / 1024.0 ** 3, delta_spills=0,
+            stacking_interaction="unknown",
+            config={"imatrix": receipt["imatrix"], "max_size_gib": args.max_size_gib},
+            receipt_path=str(receipt_path), quality_gate=gate,
+        )
+        try:
+            if all(str(e.get("id")) != abba["id"] for e in _roof.load_abba_ledger(ledger)):
+                _roof.append_abba_receipt(ledger, abba)
+        except _roof.RoofModelError as exc:
+            raise SystemExit(f"ERROR: ABBA ledger write failed: {exc}")
+
+    if rejected is not None:
+        if not args.keep_on_fail and out_path.exists():
+            out_path.unlink()
+        print(f"REJECTED ({rejected}): {qtype} {out_path.name} failed the {args.track} gate; receipt {receipt_path}",
+              file=sys.stderr)
+        for key in ("failures", "missing", "error"):
+            if gate and gate.get(key):
+                print(f"  {key}: {', '.join(map(str, gate[key])) if isinstance(gate[key], list) else gate[key]}",
+                      file=sys.stderr)
+        raise SystemExit(3)
+    status = "gate PASS" if gate is not None else "no gate (opt-in --kld-gate)"
+    print(f"{out_path} ({out_bytes / 1024.0 ** 2:.1f} MiB, {qtype}, {receipt['size_ratio']}x base, {status}); receipt {receipt_path}")
+
+
 def cmd_bench(args):
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     pp_arg = _parse_int_csv(args.pp, "--pp")
@@ -4611,6 +4810,30 @@ def main():
     pa.add_argument("--bw-gbs", type=float, default=None, help="Override sustained bandwidth in GB/s when recommending")
     pa.add_argument("--json", action="store_true", help="Emit machine-readable JSON when recommending")
     pa.set_defaults(fn=cmd_advise)
+
+    pq = sub.add_parser("quantize", help="QT-02 opt-in: llama-quantize wrapper with imatrix calibration and a fail-closed KLD gate")
+    pq.add_argument("model", help="Input F16/F32 GGUF model")
+    pq.add_argument("out", help="Output quantized GGUF path")
+    pq.add_argument("--type", default="Q4_K_M", help="GGUF quant type (default: Q4_K_M)")
+    pq.add_argument("--imatrix", default=None, help="Use an existing importance-matrix file")
+    pq.add_argument("--imatrix-from", default=None, metavar="DATA", help="Calibrate first: run llama-imatrix on DATA and use the result")
+    pq.add_argument("--pure", action="store_true", help="Pass --pure to llama-quantize")
+    pq.add_argument("--leave-output-tensor", action="store_true", help="Pass --leave-output-tensor to llama-quantize")
+    pq.add_argument("--threads", type=int, default=0, help="Threads for imatrix/quantize/perplexity (0 = all)")
+    pq.add_argument("--ctx", type=int, default=512, help="Context for imatrix/perplexity (default: 512)")
+    pq.add_argument("--timeout", type=float, default=3600.0, help="Per-tool timeout in seconds (default: 3600)")
+    pq.add_argument("--overwrite", action="store_true", help="Replace an existing --out file")
+    pq.add_argument("--max-size-gib", type=float, default=None, help="Reject when the output exceeds this many GiB")
+    pq.add_argument("--kld-gate", action="store_true", help="Opt-in: run the pre-registered KLD/PPL/NIAH gate (fail closed, exit 3 on reject)")
+    pq.add_argument("--track", default="default", help="QUALITY_GATE_REGISTRY track (default, qwen3_4b, minicpm5, muse_glimmer, cross_vendor)")
+    pq.add_argument("--eval-data", default=None, metavar="DATA", help="Text file for llama-perplexity on base + quant (KLD via --kl-divergence-base)")
+    pq.add_argument("--kld", type=float, default=None, help="Supply a measured mean KLD instead of running perplexity")
+    pq.add_argument("--ppl-delta-pct", type=float, default=None, help="Supply a measured perplexity delta %% instead of running perplexity")
+    pq.add_argument("--niah", type=float, default=None, help="Supply a measured NIAH retrieval accuracy (required: no NIAH tool exists)")
+    pq.add_argument("--receipt", default=None, help="Receipt JSON path (default: <out>.qt02.json)")
+    pq.add_argument("--ledger", default=None, help="Append an ABBA receipt to this JSONL ledger when --kld-gate is set")
+    pq.add_argument("--keep-on-fail", action="store_true", help="Keep the rejected output file")
+    pq.set_defaults(fn=cmd_quantize)
 
     pceil = sub.add_parser("ceiling", help="Exact GGUF tensor-level decode & speculative roofline ceiling")
     pceil.add_argument("model", help="GGUF model path")
