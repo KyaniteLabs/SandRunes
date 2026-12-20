@@ -19,6 +19,13 @@
 #include "types.glsl"
 #include "flash_attn_base.glsl"
 
+// Scores in base-2 units: the softmax scale and log2(e) fold into Q, so the
+// per-score exponential becomes a single exp2. Not used together with logit
+// softcap or the PROKV basis correction, which add scores in natural units.
+const bool USE_EXP2 = !LOGIT_SOFTCAP && !USE_PROKV;
+const float LOG2E = 1.4426950408889634f;
+const float LN2 = 0.6931471805599453f;
+
 layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
 layout (binding = 1) readonly buffer KU {uvec4 data_ku[];};
 layout (binding = 1) readonly buffer KF4 {FLOAT_TYPEV4 data_kf4[];};
@@ -257,7 +264,7 @@ void main() {
             if (r < 16) {
                 FLOAT_TYPEV4 val = FLOAT_TYPEV4(0);
                 if (d < HSK / 4 && row0 + r < N) {
-                    val = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (row0 + r) * p.nb01 / 4 + d] * p.scale);
+                    val = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (row0 + r) * p.nb01 / 4 + d] * (USE_EXP2 ? (p.scale * LOG2E) : p.scale));
                 }
                 fl_store_a(a_base + r * fl_astride, dv, val);
             }
@@ -279,9 +286,12 @@ void main() {
     float M = NEG_FLT_MAX_OVER_2;
     float L = 0;
 
-    float slope_v = 1.0;
+    float slope_v = USE_EXP2 ? LOG2E : 1.0;
     if (p.max_bias > 0.0f) {
         slope_v = float(perElemOpComputeSlope(0, 0, ACC_TYPE(0), iq2));
+        if (USE_EXP2) {
+            slope_v *= LOG2E;
+        }
     }
 
     const uint32_t k_offset = (ik2 * p.nb12 + ik3 * p.nb13) / FaBlockBytesK;
@@ -388,11 +398,11 @@ void main() {
         [[unroll]] for (uint32_t k = 1; k < FL_CPL; ++k) {
             mx = max(mx, s[k]);
         }
-        mx = fl_row_max(mx) + FATTN_KQ_MAX_OFFSET;
+        mx = fl_row_max(mx) + (USE_EXP2 ? (FATTN_KQ_MAX_OFFSET * LOG2E) : FATTN_KQ_MAX_OFFSET);
 
         if (subgroupAny(mx > M + FL_TAU)) {
             const float Mn = max(M, mx);
-            const float alpha = exp(M - Mn);
+            const float alpha = USE_EXP2 ? exp2(M - Mn) : exp(M - Mn);
             const bool o_empty = subgroupAll(M == NEG_FLT_MAX_OVER_2);
             M = Mn;
             L *= alpha;
@@ -405,7 +415,8 @@ void main() {
 
         fl_sg_barrier();
         [[unroll]] for (uint32_t v = 0; v < FL_CPL / 4; ++v) {
-            const vec4 pv = exp(vec4(s[v * 4], s[v * 4 + 1], s[v * 4 + 2], s[v * 4 + 3]) - M);
+            const vec4 sv_in = vec4(s[v * 4], s[v * 4 + 1], s[v * 4 + 2], s[v * 4 + 3]);
+            const vec4 pv = USE_EXP2 ? exp2(sv_in - M) : exp(sv_in - M);
             L += pv.x + pv.y + pv.z + pv.w;
             fl_store_a(a_base + lr * fl_astride, lc * (FL_CPL / 4) + v, FLOAT_TYPEV4(pv));
         }
@@ -442,17 +453,20 @@ void main() {
         if (myrow < N && lc == 0) {
             const uint32_t lm_offset = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (myrow + p.ne2 * iq3));
             data_o[lm_offset + iq2] = D_TYPE(L);
-            data_o[lm_offset + p.ne1 + iq2] = D_TYPE(M);
+            data_o[lm_offset + p.ne1 + iq2] = D_TYPE(USE_EXP2 ? M * LN2 : M);
         }
     } else {
         if ((p.mask_n_head_log2 & SINK_ENABLE_BIT) != 0) {
-            const float sink = float(perElemOpGetSink(0, 0u, ACC_TYPE(0), iq2));
+            float sink = float(perElemOpGetSink(0, 0u, ACC_TYPE(0), iq2));
+            if (USE_EXP2) {
+                sink *= LOG2E;
+            }
             float ms = 1.0f;
             float vs = 1.0f;
             if (sink > M) {
-                ms = exp(M - sink);
+                ms = USE_EXP2 ? exp2(M - sink) : exp(M - sink);
             } else {
-                vs = exp(sink - M);
+                vs = USE_EXP2 ? exp2(sink - M) : exp(sink - M);
             }
             L = L * ms + vs;
             oscale = ms;

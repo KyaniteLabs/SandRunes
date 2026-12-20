@@ -30,6 +30,13 @@
 #include "dequant_funcs_cm2.glsl"
 #endif
 
+// Scores in base-2 units: the softmax scale and log2(e) fold into Q, so the
+// per-score exponential becomes a single exp2. Not used together with logit
+// softcap or the PROKV basis correction, which add scores in natural units.
+const bool USE_EXP2 = !LOGIT_SOFTCAP && !USE_PROKV;
+const float LOG2E = 1.4426950408889634f;
+const float LN2 = 0.6931471805599453f;
+
 #ifdef GL_NV_cooperative_matrix_decode_vector
 #define FA_GATHER_BS 4u
 #else
@@ -264,7 +271,7 @@ ACC_TYPE replacePadding(const in uint32_t row, const in uint32_t col, const in A
 
 ACC_TYPE Exp(const in uint32_t row, const in uint32_t col, const in ACC_TYPE elem)
 {
-    return exp(elem);
+    return USE_EXP2 ? exp2(elem) : exp(elem);
 }
 
 ACC_TYPE Max(const in uint32_t row, const in uint32_t col, const in ACC_TYPE elem0, const in ACC_TYPE elem1)
@@ -377,7 +384,7 @@ void main() {
         coopMatLoadTensorNV(Q, data_q, q_offset, sliceTensorLayoutNV(tensorLayoutQ, i * Br, Br, 0, HSK_pad));
     }
 
-    Q *= Q_TYPE(p.scale);
+    Q *= Q_TYPE(USE_EXP2 ? (p.scale * LOG2E) : p.scale);
     Qf16 = coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseA>(Q);
 
     coopmat<O_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator> O = coopmat<O_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(0);
@@ -397,6 +404,9 @@ void main() {
     // ALiBi
     if (p.max_bias > 0.0f) {
         coopMatPerElementNV(slopeMat, slopeMat, perElemOpComputeSlope, iq2);
+    }
+    if (USE_EXP2) {
+        slopeMat *= coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(ACC_TYPE(LOG2E));
     }
 
     const uint32_t mo_stride = CEIL_DIV(KV, 16 * Bc);
@@ -541,7 +551,7 @@ void main() {
 
         coopMatReduceNV(rowmax, S, gl_CooperativeMatrixReduceRowNV, maxReduce);
 
-        rowmax += coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(FATTN_KQ_MAX_OFFSET);
+        rowmax += coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(USE_EXP2 ? (FATTN_KQ_MAX_OFFSET * LOG2E) : FATTN_KQ_MAX_OFFSET);
 
         coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> Mold = M;
 
@@ -602,6 +612,11 @@ void main() {
     if (p.k_num > 1) {
         coopmat<D_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator> O_D = coopmat<D_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(O);
 
+        // M is stored in base-2 units above; the split_k reduce reads natural-log M.
+        if (USE_EXP2) {
+            M *= coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(ACC_TYPE(LN2));
+        }
+
         if (p.gqa_ratio > 1 && GQA_TOK == 1) {
             // note: O and Q have swapped coord 1,2.
             uint32_t o_offset = HSV * p.ne1 * (split_k_index + p.k_num * (gqa_iq1 + p.ne2 * iq3));
@@ -635,16 +650,19 @@ void main() {
         // O, Ldiag, Mr all have the same type so all element locations match
         [[unroll]] for (uint32_t i = 0; i < Ldiag.length(); ++i) {
             ACC_TYPE sink = S[i];
+            if (USE_EXP2) {
+                sink *= ACC_TYPE(LOG2E);
+            }
 
             ACC_TYPE ms = ACC_TYPE(1.0f);
             ACC_TYPE vs = ACC_TYPE(1.0f);
 
             if (sink > Mr[i]) {
-                ms = exp(Mr[i] - sink);
+                ms = USE_EXP2 ? exp2(Mr[i] - sink) : exp(Mr[i] - sink);
 
                 O[i] *= O_TYPE(ms);
             } else {
-                vs = exp(sink - Mr[i]);
+                vs = USE_EXP2 ? exp2(sink - Mr[i]) : exp(sink - Mr[i]);
             }
 
             Ldiag[i] = Ldiag[i]*ms + vs;
