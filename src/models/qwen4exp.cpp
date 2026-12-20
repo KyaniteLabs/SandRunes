@@ -2,6 +2,7 @@
 #include "sandrune_io.hpp"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
+#include "llama-ple-cache.h"
 #include "ggml-qsa.h"
 #include "llama-memory-recurrent.h"
 
@@ -2306,10 +2307,12 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens &&
+               (model.ple_cache == nullptr || emb_buf != nullptr);
     }
 
-    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * rows    = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * emb_buf = nullptr;   // [ple_head_dim, ple_n_heads * n_tokens] when model.ple_cache is active
 
     const llama_model & model;
 
@@ -2318,6 +2321,8 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<int32_t>     seq_idx;
+    std::vector<uint8_t>     gather_scratch;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -2381,6 +2386,25 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    if (model.ple_cache != nullptr) {
+        GGML_ASSERT(emb_buf != nullptr);
+        const size_t row_bytes   = model.ple_cache->row_bytes();
+        const size_t total_bytes = idx.size() * row_bytes;
+        GGML_ASSERT(total_bytes == ggml_nbytes(emb_buf));
+        gather_scratch.resize(total_bytes);
+        if (!model.ple_cache->gather_rows(idx.data(), idx.size(), gather_scratch.data(), /*reject_out_of_range=*/ true)) {
+            throw std::runtime_error("llama_ple_cache: failed to gather PLE rows");
+        }
+        ggml_backend_tensor_set(emb_buf, gather_scratch.data(), 0, total_bytes);
+
+        seq_idx.resize(idx.size());
+        for (size_t i = 0; i < seq_idx.size(); ++i) {
+            seq_idx[i] = static_cast<int32_t>(i);
+        }
+        ggml_backend_tensor_set(rows, seq_idx.data(), 0, seq_idx.size() * ggml_element_size(rows));
+        return;
+    }
+
     {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
@@ -2438,10 +2462,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
     ggml_tensor * rows = ple_inp->rows;
+
+    ggml_tensor * emb_src = model.per_layer_tok_embd;
+    if (model.ple_cache != nullptr) {
+        ple_inp->emb_buf = ggml_new_tensor_2d(ctx0, model.per_layer_tok_embd->type,
+                                              hparams.ple_head_dim, n_heads * n_tokens);
+        ggml_set_input(ple_inp->emb_buf);
+        emb_src = ple_inp->emb_buf;
+    }
+
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    ggml_tensor * emb = ggml_get_rows(ctx0, emb_src, rows);
     if (model.per_layer_tok_embd_s) {
         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
     }

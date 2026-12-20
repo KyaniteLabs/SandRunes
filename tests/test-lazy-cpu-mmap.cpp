@@ -605,10 +605,11 @@ static void test_auto_lazy_with_no_mmap_gpu(testing & t, const split_model_files
     ggml_backend_dev_t devs[2] = { &gpu.dev, nullptr };
 
     llama_model_params mp = llama_model_default_params();
-    mp.devices      = devs;
-    mp.n_gpu_layers = 99;
-    mp.load_mode    = LLAMA_LOAD_MODE_AUTO;
-    mp.lazy_mode    = LLAMA_LAZY_MODE_AUTO;
+    mp.devices          = devs;
+    mp.n_gpu_layers     = 99;
+    mp.load_mode        = LLAMA_LOAD_MODE_AUTO;
+    mp.lazy_mode        = LLAMA_LAZY_MODE_AUTO;
+    mp.ple_memory_bytes = 0;
 
     llama_model * model = llama_model_load_from_file(large_files.split0.string().c_str(), mp);
     t.assert_true("model loads under -lm auto with !mmap_support GPU", model != nullptr);
@@ -657,10 +658,11 @@ static void test_gpu_never_hostptr_when_no_mmap_support(testing & t, const split
     for (llama_load_mode lm : { LLAMA_LOAD_MODE_AUTO, LLAMA_LOAD_MODE_MMAP }) {
         gpu.reset_counters();
         llama_model_params mp = llama_model_default_params();
-        mp.devices      = devs;
-        mp.n_gpu_layers = 99;
-        mp.load_mode    = lm;
-        mp.lazy_mode    = LLAMA_LAZY_MODE_AUTO;
+        mp.devices          = devs;
+        mp.n_gpu_layers     = 99;
+        mp.load_mode        = lm;
+        mp.lazy_mode        = LLAMA_LAZY_MODE_AUTO;
+        mp.ple_memory_bytes = 0;
 
         llama_model * model = llama_model_load_from_file(large_files.split0.string().c_str(), mp);
         t.assert_true("model loads with MockNoMmapHostPtrGPU", model != nullptr);
@@ -691,10 +693,11 @@ static void test_explicit_load_modes_keep_lazy_cpu(testing & t, const split_mode
     for (llama_load_mode lm : { LLAMA_LOAD_MODE_NONE, LLAMA_LOAD_MODE_DIRECT_IO }) {
         gpu.reset_counters();
         llama_model_params mp = llama_model_default_params();
-        mp.devices      = devs;
-        mp.n_gpu_layers = 99;
-        mp.load_mode    = lm;
-        mp.lazy_mode    = LLAMA_LAZY_MODE_AUTO;
+        mp.devices          = devs;
+        mp.n_gpu_layers     = 99;
+        mp.load_mode        = lm;
+        mp.lazy_mode        = LLAMA_LAZY_MODE_AUTO;
+        mp.ple_memory_bytes = 0;
 
         llama_model * model = llama_model_load_from_file(large_files.split0.string().c_str(), mp);
         t.assert_true("model loads under explicit non-mmap load_mode", model != nullptr);
@@ -719,11 +722,12 @@ static void test_fit_no_alloc_pass_consistent(testing & t, const split_model_fil
 
     // Mirror common/fit.cpp: no_alloc = true, load_mode = LLAMA_LOAD_MODE_NONE, lazy_mode = AUTO
     llama_model_params mp = llama_model_default_params();
-    mp.devices      = devs;
-    mp.n_gpu_layers = 99;
-    mp.no_alloc     = true;
-    mp.load_mode    = LLAMA_LOAD_MODE_NONE;
-    mp.lazy_mode    = LLAMA_LAZY_MODE_AUTO;
+    mp.devices          = devs;
+    mp.n_gpu_layers     = 99;
+    mp.no_alloc         = true;
+    mp.load_mode        = LLAMA_LOAD_MODE_NONE;
+    mp.lazy_mode        = LLAMA_LAZY_MODE_AUTO;
+    mp.ple_memory_bytes = 0;
 
     llama_model * model = llama_model_load_from_file(large_files.split0.string().c_str(), mp);
     t.assert_true("no_alloc fit pass succeeds", model != nullptr);
@@ -757,10 +761,11 @@ static void test_small_ple_modes(testing & t, const split_model_files & small_fi
     for (const auto & tc : cases) {
         gpu.reset_counters();
         llama_model_params mp = llama_model_default_params();
-        mp.devices      = devs;
-        mp.n_gpu_layers = 99;
-        mp.load_mode    = LLAMA_LOAD_MODE_AUTO;
-        mp.lazy_mode    = tc.mode;
+        mp.devices          = devs;
+        mp.n_gpu_layers     = 99;
+        mp.load_mode        = LLAMA_LOAD_MODE_AUTO;
+        mp.lazy_mode        = tc.mode;
+        mp.ple_memory_bytes = 0;
 
         llama_model * model = llama_model_load_from_file(small_files.split0.string().c_str(), mp);
         t.assert_true("small model loads", model != nullptr);
@@ -805,10 +810,11 @@ static void test_real_vulkan_device_if_available(testing & t, const split_model_
     for (llama_load_mode lm : { LLAMA_LOAD_MODE_AUTO, LLAMA_LOAD_MODE_NONE }) {
         ggml_backend_dev_t devs[2] = { vk_dev, nullptr };
         llama_model_params mp = llama_model_default_params();
-        mp.devices      = devs;
-        mp.n_gpu_layers = 99;
-        mp.load_mode    = lm;
-        mp.lazy_mode    = LLAMA_LAZY_MODE_AUTO;
+        mp.devices          = devs;
+        mp.n_gpu_layers     = 99;
+        mp.load_mode        = lm;
+        mp.lazy_mode        = LLAMA_LAZY_MODE_AUTO;
+        mp.ple_memory_bytes = 0;
 
         llama_model * model = llama_model_load_from_file(large_files.split0.string().c_str(), mp);
         t.assert_true("real Vulkan device loads split 4 GiB PLE model", model != nullptr);
@@ -835,10 +841,11 @@ static void test_tied_embd_lazy_not_unmapped_early(testing & t, const split_mode
     ggml_backend_dev_t devs[2] = { &gpu.dev, nullptr };
 
     llama_model_params mp = llama_model_default_params();
-    mp.devices      = devs;
-    mp.n_gpu_layers = 99;
-    mp.load_mode    = LLAMA_LOAD_MODE_AUTO;
-    mp.lazy_mode    = LLAMA_LAZY_MODE_AUTO;
+    mp.devices          = devs;
+    mp.n_gpu_layers     = 99;
+    mp.load_mode        = LLAMA_LOAD_MODE_AUTO;
+    mp.lazy_mode        = LLAMA_LAZY_MODE_AUTO;
+    mp.ple_memory_bytes = 0;
 
     llama_model * model = llama_model_load_from_file(tied_files.split0.string().c_str(), mp);
     t.assert_true("tied-embedding split 4 GiB PLE model loads under -lm auto", model != nullptr);

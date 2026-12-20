@@ -320,6 +320,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
 
         ml.lazy.mode = params.lazy_mode;
+        ml.lazy.ple_memory_bytes = params.ple_memory_bytes;
         ml.disable_uma_fadvise = params.disable_uma_fadvise;
 
         ml.print_info();

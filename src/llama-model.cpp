@@ -7,6 +7,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-ple-cache.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -1630,6 +1631,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    ple_cache.reset();
     engram_v2_rt.reset();
     for (auto * lora : loras) {
         delete lora;
@@ -1939,12 +1941,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         throw std::runtime_error(format("%s: no CPU backend found", __func__));
     }
 
+    // inform the loader whether this architecture consumes model.ple_cache so
+    // TENSOR_READ_LAZY PLE tables route to the bounded direct-I/O LRU cache (no mmap)
+    ml.lazy.ple_cache_supported = supports_ple_cache();
+    const bool use_direct_ple_cache = (ml.lazy.ple_memory_bytes > 0 && ml.lazy.ple_cache_supported);
+
     // Lazy tensors (TENSOR_READ_LAZY, e.g. split n-gram / PLE tables) always reside on
     // the CPU host backend (lazy_read::buft()), never on GPU devices. Only disable AUTO
-    // lazy mapping when the OS or CPU host backend itself cannot mmap-wrap buffers; GPU
-    // devices reporting !props.caps.mmap_support (such as Vulkan iGPUs under -lm auto)
-    // keep ml.use_mmap = false above and are barred from buffer_from_host_ptr below.
-    if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap) {
+    // lazy mapping when direct PLE caching is inactive and the OS or CPU host backend
+    // itself cannot mmap-wrap buffers; GPU devices reporting !props.caps.mmap_support
+    // (such as Vulkan iGPUs under -lm auto) keep ml.use_mmap = false above and are barred
+    // from buffer_from_host_ptr below.
+    if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap && !use_direct_ple_cache) {
         ggml_backend_dev_props cpu_props;
         ggml_backend_dev_get_props(cpu_dev, &cpu_props);
         if (!llama_mmap::SUPPORTED || !cpu_props.caps.mmap_support || !cpu_props.caps.buffer_from_host_ptr) {
@@ -2110,7 +2118,26 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.done_getting_tensors();
 
-    if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
+    if (per_layer_tok_embd && ml.lazy.is_direct(per_layer_tok_embd)) {
+        if (!ml.no_alloc) {
+            const auto * w = ml.get_weight(ggml_get_name(per_layer_tok_embd));
+            if (w == nullptr || w->idx >= ml.files.size()) {
+                throw std::runtime_error(format("llama_ple_cache: missing shard metadata for '%s'", per_layer_tok_embd->name));
+            }
+            GGML_ASSERT(per_layer_tok_embd->ne[2] == 1 && per_layer_tok_embd->ne[3] == 1);
+            const std::string & shard_path = ml.files.at(w->idx)->path();
+            const uint64_t data_offset = static_cast<uint64_t>(w->offs);
+            const uint64_t n_rows      = static_cast<uint64_t>(per_layer_tok_embd->ne[1]);
+            const size_t   row_bytes   = ggml_row_size(per_layer_tok_embd->type, per_layer_tok_embd->ne[0]);
+            ple_cache = std::make_shared<llama_ple_cache>(
+                    ggml_get_name(per_layer_tok_embd),
+                    shard_path,
+                    data_offset,
+                    n_rows,
+                    row_bytes,
+                    ml.lazy.ple_memory_bytes);
+        }
+    } else if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
 
         can_prefetch.insert(per_layer_tok_embd);
@@ -2167,7 +2194,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // never wrap mmap pointers into a device that reports !props.caps.mmap_support
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc && mmap_supported;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && mmap_supported && buffer_from_host_ptr_supported && is_default_buft) {
+        if (ctx_key.direct_ple) {
+            // metadata-only placeholder; rows are served on demand by llama_ple_cache (no mmap, no full alloc)
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0);
+            if (buf == nullptr) {
+                throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
+            }
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                t->buffer = buf;
+            }
+            bufs.emplace_back(buf);
+        } else if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && mmap_supported && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
@@ -2299,7 +2336,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (use_mmap_buffer) {
         for (auto & mapping : ml.mappings) {
-            pimpl->mappings.emplace_back(std::move(mapping));
+            if (mapping) {
+                pimpl->mappings.emplace_back(std::move(mapping));
+            }
         }
     }
 
@@ -3941,6 +3980,7 @@ llama_model_params llama_model_default_params() {
         /*.disable_uma_fadvise         =*/ false,
         /*.engram_path                 =*/ nullptr,
         /*.loop_adapter_path           =*/ nullptr,
+        /*.ple_memory_bytes            =*/ llama_ple_cache::DEFAULT_MEMORY_BYTES,
     };
 
     return result;

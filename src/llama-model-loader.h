@@ -90,17 +90,34 @@ struct llama_model_loader {
     struct lazy_read {
         // set by the caller before the create_tensor() calls
         enum llama_lazy_mode mode = LLAMA_LAZY_MODE_OFF;
+        // bounded direct-I/O cache cap for PLE tensors (0 = legacy unbounded mmap)
+        size_t ple_memory_bytes = 0;
+        // whether the active architecture consumes model.ple_cache in its graph builder
+        bool ple_cache_supported = false;
 
         // decide whether this tensor is read lazily
         // pass w to also record it, or nullptr to only ask
-        bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
+        // when out_is_direct is non-null, receives true if served via llama_ple_cache (no mmap)
+        bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w, bool * out_is_direct = nullptr);
 
         bool any() const {
             return !ranges.empty();
         }
 
+        bool any_direct() const {
+            return !direct_tensors.empty();
+        }
+
         bool has(const ggml_tensor * t) const {
             return tensors.count(ggml_get_name(t)) > 0;
+        }
+
+        bool is_direct(const ggml_tensor * t) const {
+            return direct_tensors.count(ggml_get_name(t)) > 0;
+        }
+
+        bool is_direct_name(const std::string & name) const {
+            return direct_tensors.count(name) > 0;
         }
 
         size_t count() const {
@@ -114,12 +131,21 @@ struct llama_model_loader {
             return it == ranges.end() ? none : it->second;
         }
 
+        const llama_mmap::ranges & direct_for_file(uint32_t idx) const {
+            static const llama_mmap::ranges none;
+
+            const auto it = direct_ranges.find(idx);
+            return it == direct_ranges.end() ? none : it->second;
+        }
+
         // lazy tensors are gathered on the host, so no offload setting applies to them
         static ggml_backend_buffer_type_t buft();
 
     private:
         std::map<uint32_t, llama_mmap::ranges> ranges;
         std::set<std::string>                  tensors;
+        std::map<uint32_t, llama_mmap::ranges> direct_ranges;
+        std::set<std::string>                  direct_tensors;
     } lazy;
 
     llama_files files;
@@ -157,16 +183,20 @@ struct llama_model_loader {
         }
     };
 
-    // lazy tensors need dedicated context
+    // lazy tensors need dedicated context; direct_ple tensors get a 0-byte dummy buffer
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
+        bool direct_ple;
     };
 
     struct ctx_key_comparator {
         bool operator()(const ctx_key & lhs, const ctx_key & rhs) const {
             if (lhs.lazy != rhs.lazy) {
                 return lhs.lazy < rhs.lazy;
+            }
+            if (lhs.direct_ple != rhs.direct_ple) {
+                return lhs.direct_ple < rhs.direct_ple;
             }
             return strcmp(ggml_backend_buft_name(lhs.buft), ggml_backend_buft_name(rhs.buft)) < 0;
         }

@@ -2719,6 +2719,50 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
     add_opt(common_arg(
+        {"--ple-memory"}, "SIZE",
+        "bounded direct-I/O LRU cache size for TENSOR_READ_LAZY per-layer embeddings (default: 64M; 0 = legacy unbounded mmap).\n"
+        "accepts suffixes B, K/KB/KiB, M/MB/MiB, G/GB/GiB, or a bare integer in MiB (e.g. 64, 64M, 128M, 0)",
+        [](common_params & params, const std::string & value) {
+            if (value.empty() || value[0] < '0' || value[0] > '9') {
+                throw std::invalid_argument("invalid value for --ple-memory (expected e.g. 64M, 128M, 64, or 0)");
+            }
+            size_t idx = 0;
+            uint64_t num = 0;
+            while (idx < value.size() && value[idx] >= '0' && value[idx] <= '9') {
+                const uint64_t digit = static_cast<uint64_t>(value[idx] - '0');
+                if (num > (UINT64_MAX - digit) / 10ull) {
+                    throw std::invalid_argument("value overflow for --ple-memory");
+                }
+                num = num * 10ull + digit;
+                ++idx;
+            }
+            std::string unit = value.substr(idx);
+            for (char & ch : unit) {
+                if (ch >= 'A' && ch <= 'Z') {
+                    ch = static_cast<char>(ch - 'A' + 'a');
+                }
+            }
+            uint64_t mult = 1024ull * 1024ull; // bare integer defaults to MiB
+            if (unit.empty()) {
+                mult = (num == 0) ? 1ull : (1024ull * 1024ull);
+            } else if (unit == "b") {
+                mult = 1ull;
+            } else if (unit == "k" || unit == "kb" || unit == "kib") {
+                mult = 1024ull;
+            } else if (unit == "m" || unit == "mb" || unit == "mib") {
+                mult = 1024ull * 1024ull;
+            } else if (unit == "g" || unit == "gb" || unit == "gib") {
+                mult = 1024ull * 1024ull * 1024ull;
+            } else {
+                throw std::invalid_argument("invalid unit for --ple-memory (expected B, K, M, G, or bare MiB integer)");
+            }
+            if (num > static_cast<uint64_t>(SIZE_MAX) / mult) {
+                throw std::invalid_argument("value overflow for --ple-memory");
+            }
+            params.ple_memory_bytes = static_cast<size_t>(num * mult);
+        }
+    ).set_env("SANDRUNE_PLE_MEMORY_MIB"));
+    add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"
         "- distribute: spread execution evenly over all nodes\n"

@@ -18,6 +18,7 @@
 struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
+class  llama_ple_cache;
 struct llama_model;
 
 // available models
@@ -1006,6 +1007,9 @@ struct llama_model {
     // optional owned Kyanite Engram v2 runtime (type-erased shared_ptr for RAII teardown)
     std::shared_ptr<void> engram_v2_rt;
 
+    // optional bounded direct-I/O LRU cache for TENSOR_READ_LAZY PLE tables (no mmap)
+    std::shared_ptr<llama_ple_cache> ple_cache;
+
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
@@ -1125,6 +1129,9 @@ struct llama_model {
 
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
+
+    // whether this architecture consumes model.ple_cache in its graph builder
+    virtual bool supports_ple_cache() const { return false; }
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 

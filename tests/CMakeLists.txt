@@ -391,8 +391,14 @@ if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior LINK ggml)
     target_include_directories(test-llama-mmap PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
     target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)
+
+    llama_build_and_test(test-ple-cache.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-ple-cache.cpp LABEL behavior LINK ggml)
+    target_include_directories(test-ple-cache PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+    target_compile_definitions(test-ple-cache PRIVATE LLAMA_BUILD)
 else()
     llama_build_and_test(test-llama-mmap.cpp LABEL behavior)
+    llama_build_and_test(test-ple-cache.cpp LABEL behavior)
+    target_include_directories(test-ple-cache PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
 endif()
 
 # host-side MoE expert-cache admission/eviction policy, extracted into an

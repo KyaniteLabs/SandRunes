@@ -532,6 +532,8 @@ struct common_params {
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
 
+    size_t ple_memory_bytes = 64ull * 1024ull * 1024ull; // bounded direct-I/O LRU cache cap for PLE tables (0 = legacy mmap)
+
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
 
