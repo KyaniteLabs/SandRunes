@@ -31,6 +31,7 @@ import json
 import math
 import os
 import re
+import secrets
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -85,9 +86,15 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _has_control_chars(val: str) -> bool:
+    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in val)
+
+
 def _strict_key_str(val: Any, name: str) -> str:
     if type(val) is not str:
         raise AutotuneDBError(f"{name} must be a str, got {type(val).__name__}")
+    if _has_control_chars(val):
+        raise AutotuneDBError(f"{name} must not contain control characters")
     stripped = val.strip()
     if not stripped:
         raise AutotuneDBError(f"{name} must be a non-empty str")
@@ -160,18 +167,32 @@ def db_key(
 _CONFIG_SCALARS = (str, int, float, bool)
 
 
-def _validate_config_value(val: Any, path: str) -> None:
+def _validate_config_value(val: Any, path: str, seen: set[int]) -> None:
     if type(val) in _CONFIG_SCALARS:
         return
     if isinstance(val, list):
-        for idx, item in enumerate(val):
-            _validate_config_value(item, f"{path}[{idx}]")
+        oid = id(val)
+        if oid in seen:
+            raise AutotuneDBError(f"{path} contains a circular reference")
+        seen.add(oid)
+        try:
+            for idx, item in enumerate(val):
+                _validate_config_value(item, f"{path}[{idx}]", seen)
+        finally:
+            seen.remove(oid)
         return
     if isinstance(val, dict):
-        for ckey, cval in val.items():
-            if type(ckey) is not str or not ckey.strip():
-                raise AutotuneDBError(f"{path} keys must be non-empty strings")
-            _validate_config_value(cval, f"{path}.{ckey}")
+        oid = id(val)
+        if oid in seen:
+            raise AutotuneDBError(f"{path} contains a circular reference")
+        seen.add(oid)
+        try:
+            for ckey, cval in val.items():
+                if type(ckey) is not str or not ckey.strip():
+                    raise AutotuneDBError(f"{path} keys must be non-empty strings")
+                _validate_config_value(cval, f"{path}.{ckey}", seen)
+        finally:
+            seen.remove(oid)
         return
     raise AutotuneDBError(f"{path} must be a JSON scalar, list, or object, got {type(val).__name__}")
 
@@ -181,10 +202,11 @@ def _validate_config(config: Any) -> Dict[str, Any]:
         raise AutotuneDBError(f"config must be an object, got {type(config).__name__}")
     if not config:
         raise AutotuneDBError("config must not be empty")
+    seen: set[int] = {id(config)}
     for ckey, cval in config.items():
         if type(ckey) is not str or not ckey.strip():
             raise AutotuneDBError("config keys must be non-empty strings")
-        _validate_config_value(cval, f"config.{ckey}")
+        _validate_config_value(cval, f"config.{ckey}", seen)
     env = config.get("env_overrides")
     if env is not None:
         if not isinstance(env, dict):
@@ -192,22 +214,28 @@ def _validate_config(config: Any) -> Dict[str, Any]:
         for ekey, eval_ in env.items():
             if type(ekey) is not str or not ekey.strip():
                 raise AutotuneDBError("config.env_overrides keys must be non-empty strings")
-            if "=" in ekey or "\0" in ekey:
+            if "=" in ekey or _has_control_chars(ekey):
                 raise AutotuneDBError(f"invalid env key {ekey!r}")
             if type(eval_) is not str:
                 raise AutotuneDBError(f"config.env_overrides[{ekey!r}] must be a str, got {type(eval_).__name__}")
+            if _has_control_chars(eval_):
+                raise AutotuneDBError(f"config.env_overrides[{ekey!r}] must not contain control characters")
     try:
         _assert_all_finite_json(config, "config")
     except AutotuneDBError:
         raise
     except ValueError as exc:
         raise AutotuneDBError(str(exc)) from exc
-    return config
+    return copy.deepcopy(dict(config))
 
 
 def _validate_timestamp(val: Any, name: str) -> str:
     if type(val) is not str or _TIMESTAMP_RE.fullmatch(val) is None:
         raise AutotuneDBError(f"{name} must match YYYY-MM-DDTHH:MM:SSZ, got {val!r}")
+    try:
+        datetime.strptime(val, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError as exc:
+        raise AutotuneDBError(f"{name} is not a valid UTC timestamp, got {val!r}") from exc
     return val
 
 
@@ -254,9 +282,12 @@ def _build_entry(
         raise AutotuneDBError("receipt_sha256 must be a 64-char lowercase hex string")
     b_us = _strict_positive_float(baseline_us, "baseline_us")
     c_us = _strict_positive_float(candidate_us, "candidate_us")
+    if c_us >= b_us:
+        raise AutotuneDBError("WIN entry must have candidate_us < baseline_us")
+    safe_config = _validate_config(config if type(config) is dict else (dict(config) if isinstance(config, Mapping) else config))
     entry: Dict[str, Any] = {
         "key": key_obj,
-        "config": _validate_config(dict(config)),
+        "config": safe_config,
         "verdict": canonical,
         "baseline_us": b_us,
         "candidate_us": c_us,
@@ -333,7 +364,11 @@ class ShapeSpecializedAutotuneDB:
         self.path = Path(path)
         self._entries: Dict[str, Dict[str, Any]] = {}
         self._save_seq = 0
-        if not self.path.is_file():
+        if self.path.is_symlink():
+            raise AutotuneDBCorruptError(f"{self.path}: refusing symlink database path")
+        if self.path.exists() and not self.path.is_file():
+            raise AutotuneDBCorruptError(f"{self.path}: database path is not a regular file")
+        if not self.path.exists():
             return
         try:
             text = self.path.read_text(encoding="utf-8")
@@ -350,7 +385,7 @@ class ShapeSpecializedAutotuneDB:
 
     def _quarantine_corrupt(self) -> None:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        quarantine = self.path.with_name(f"{self.path.name}.corrupt.{os.getpid()}.{stamp}")
+        quarantine = self.path.with_name(f"{self.path.name}.corrupt.{os.getpid()}.{stamp}.{secrets.token_hex(4)}")
         os.replace(self.path, quarantine)
         self._entries = {}
 
@@ -467,23 +502,39 @@ class ShapeSpecializedAutotuneDB:
         return {str(ekey): str(eval_) for ekey, eval_ in sorted(env.items())}
 
     def save(self) -> Path:
-        """Crash-atomic persist: tmp file + fsync + os.replace (+ best-effort dir fsync)."""
+        """Crash-atomic persist: O_NOFOLLOW|O_EXCL tmp file + fsync + os.replace (+ best-effort dir fsync)."""
+        if self.path.is_symlink():
+            raise AutotuneDBError(f"{self.path}: refusing to save to symlink")
+        if self.path.exists() and not self.path.is_file():
+            raise AutotuneDBError(f"{self.path}: refusing to save to non-file path")
         payload = {"schema": AUTOTUNE_DB_SCHEMA, "entries": self._entries}
         text = canonical_json_dumps(payload, indent=2) + "\n"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._save_seq += 1
-        tmp = self.path.with_name(f"{self.path.name}.tmp.{os.getpid()}.{self._save_seq}")
+        tmp = self.path.with_name(f"{self.path.name}.tmp.{os.getpid()}.{self._save_seq}.{secrets.token_hex(6)}")
+        fd: Optional[int] = None
+        created = False
         try:
-            with open(tmp, "w", encoding="ascii", newline="\n") as fh:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            created = True
+            fh = os.fdopen(fd, "w", encoding="ascii", newline="\n")
+            fd = None
+            with fh:
                 fh.write(text)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, self.path)
         except BaseException:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if created:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
             raise
         try:
             dir_fd = os.open(str(self.path.parent), os.O_RDONLY)

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools.sandrune.evolve.autotune_db import (
     ABBA_VERDICT_WIN,
@@ -341,6 +342,109 @@ class TestAutotuneDB(unittest.TestCase):
             self.assertEqual(db.lookup(_query(), allow_nearest=True)["status"], "miss")
             self.assertEqual(db.export_env_overrides(_query(), allow_nearest=True), {})
             self.assertFalse(db_key(**_query()) in db)
+
+    def test_symlink_save_and_load_refused_and_precreated_tmp_symlink_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = Path(tmp) / "victim.txt"
+            victim.write_text("KEEP", encoding="utf-8")
+
+            # Symlink at DB path refused on load and save.
+            link_path = Path(tmp) / "db_link.json"
+            os.symlink(victim, link_path)
+            with self.assertRaises(AutotuneDBCorruptError):
+                ShapeSpecializedAutotuneDB(link_path)
+            with self.assertRaises(AutotuneDBCorruptError):
+                ShapeSpecializedAutotuneDB(link_path, recover=True)
+
+            real_path = Path(tmp) / "db.json"
+            db = ShapeSpecializedAutotuneDB(real_path)
+            db.record(**_kwargs())
+            db.path = link_path
+            with self.assertRaises(AutotuneDBError):
+                db.save()
+            self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP")
+
+            # Directory at DB path refused on load and save.
+            dir_path = Path(tmp) / "db_dir"
+            dir_path.mkdir()
+            with self.assertRaises(AutotuneDBCorruptError):
+                ShapeSpecializedAutotuneDB(dir_path)
+            db.path = dir_path
+            with self.assertRaises(AutotuneDBError):
+                db.save()
+
+            # Pre-created tmp symlink must never be followed, overwritten, or unlinked.
+            db.path = real_path
+            fixed_hex = "deadbeef0102"
+            expected_tmp = real_path.with_name(f"{real_path.name}.tmp.{os.getpid()}.{db._save_seq + 1}.{fixed_hex}")
+            os.symlink(victim, expected_tmp)
+            with mock.patch("tools.sandrune.evolve.autotune_db.secrets.token_hex", return_value=fixed_hex):
+                with self.assertRaises(FileExistsError):
+                    db.save()
+            self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP")
+            self.assertTrue(expected_tmp.is_symlink())
+            self.assertFalse(real_path.exists())
+
+    def test_win_regression_guard_rejects_non_improving_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ShapeSpecializedAutotuneDB(Path(tmp) / "db.json")
+            for b_us, c_us in ((1000.0, 1000.0), (1000.0, 1050.0)):
+                with self.subTest(baseline_us=b_us, candidate_us=c_us):
+                    with self.assertRaises(AutotuneDBError):
+                        db.record(**_kwargs(baseline_us=b_us, candidate_us=c_us))
+            self.assertEqual(len(db), 0)
+
+    def test_caller_config_deepcopy_and_circular_config_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ShapeSpecializedAutotuneDB(Path(tmp) / "db.json")
+            caller_cfg = {
+                "tile_bm": 128,
+                "nested": {"list": [1, 2, 3]},
+                "env_overrides": {"K": "V"},
+            }
+            db.record(**_kwargs(config=caller_cfg))
+            caller_cfg["nested"]["list"].append(999)
+            caller_cfg["env_overrides"]["K"] = "MUTATED"
+            stored = db.lookup(_query())["entry"]["config"]
+            self.assertEqual(stored["nested"]["list"], [1, 2, 3])
+            self.assertEqual(stored["env_overrides"]["K"], "V")
+
+            # Circular dict and list must fail closed with AutotuneDBError, not RecursionError.
+            circ_dict = {"tile_bm": 128}
+            circ_dict["self"] = circ_dict
+            with self.assertRaises(AutotuneDBError):
+                db.record(**_kwargs(quant="q8_0", config=circ_dict))
+
+            circ_list = []
+            circ_list.append(circ_list)
+            with self.assertRaises(AutotuneDBError):
+                db.record(**_kwargs(quant="q6_K", config={"loop": circ_list}))
+
+    def test_control_chars_and_invalid_calendar_timestamp_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ShapeSpecializedAutotuneDB(Path(tmp) / "db.json")
+            for bad in ("a\x00b", "a\nb", "a\rb", "a\tb", "a\x7fb", "\x1b[31mred"):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(AutotuneDBError):
+                        db.record(**_kwargs(op=bad))
+                    with self.assertRaises(AutotuneDBError):
+                        db.record(**_kwargs(config={"env_overrides": {bad: "1"}}))
+                    with self.assertRaises(AutotuneDBError):
+                        db.record(**_kwargs(config={"env_overrides": {"KEY": bad}}))
+            for bad_ts in ("2026-02-30T00:00:00Z", "2026-13-01T00:00:00Z", "2026-01-01T25:00:00Z"):
+                with self.subTest(bad_ts=bad_ts):
+                    with self.assertRaises(AutotuneDBError):
+                        db.record(**_kwargs(recorded_at=bad_ts))
+
+    def test_quarantine_corrupt_uses_unique_suffix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "db.json"
+            path.write_text("{corrupt1", encoding="utf-8")
+            ShapeSpecializedAutotuneDB(path, recover=True)
+            path.write_text("{corrupt2", encoding="utf-8")
+            ShapeSpecializedAutotuneDB(path, recover=True)
+            quarantined = sorted(p.name for p in Path(tmp).iterdir() if ".corrupt." in p.name)
+            self.assertEqual(len(quarantined), 2)
 
 
 class TestAutotuneDBCLI(unittest.TestCase):
