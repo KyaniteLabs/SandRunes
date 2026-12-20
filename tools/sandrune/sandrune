@@ -127,6 +127,7 @@ SANDRUNE_OVERRIDE_VARS = (
     "SANDRUNE_PUSH_DESCRIPTORS",
     "SANDRUNE_PIPELINE_CACHE",
     "SANDRUNE_KV_POLICY",
+    "SANDRUNE_KV_AUTO_POLICY",
     "SANDRUNE_PRO_KV",
     "KYANITE_ENGRAM_PATH",
     "KYANITE_ENGRAM_VERIFY_SHA256",
@@ -192,6 +193,7 @@ SANDRUNE_OVERRIDE_VARS = (
     "GGML_VK_DISABLE_IQ4_NL_SB4",
     "GGML_VK_DISABLE_FUSE_RELU_SQR",
     "GGML_VK_DISABLE_FUSE_MOE_REDUCE",
+    "GGML_VK_ENABLE_FUSE_GDN_CACHE",
     "GGML_VK_FORCE_Q3_K_SB8",
     "GGML_VK_FORCE_Q4_0_SB8",
     "GGML_VK_FORCE_Q6_K_SB8",
@@ -2872,10 +2874,50 @@ def cmd_serve(args):
         kv_extra["ubatch"] = levers["ubatch"]
     if levers["parallel"] > 1:
         kv_extra["n_seq"] = levers["parallel"]
+    metal_device = _device_is_metal(vk, dev_sel)
+    # KV-16 opt-in per-request KV dtype auto-policy (SANDRUNE_KV_AUTO_POLICY=<json quality
+    # budget>): the full planner (q4_0/iq4_nl/SPH/SKVP, vendor + quality gated) replaces the
+    # f16-or-q8_0 default for --kv-type auto and prints the memory/quality tradeoff.
+    kv_auto_quality = None
+    if _roof is not None:
+        try:
+            kv_auto_quality = _roof.parse_kv_auto_policy_env(os.environ.get(_roof.KV_AUTO_POLICY_ENV))
+        except _roof.RoofModelError as exc:
+            raise SystemExit(f"ERROR: {exc}")
+        if kv_auto_quality is not None and args.kv_type != "auto":
+            print(
+                f"WARN: explicit --kv-type {args.kv_type} wins over {_roof.KV_AUTO_POLICY_ENV}; "
+                "auto-policy not applied",
+                file=sys.stderr,
+            )
+            kv_auto_quality = None
+    _kv_auto_plan: dict | None = None
     if _roof is not None:
         effective_kv_type, est_kv_gib, _kv_reason = _roof.recommend_serve_kv_type(
             meta, local_model_gb, args.ctx, safe_serve_budget, requested_kv=args.kv_type, **kv_extra,
         )
+        if kv_auto_quality is not None:
+            try:
+                _kv_auto_plan = _roof.plan_serve_kv_policy(
+                    meta, local_model_gb, args.ctx, safe_serve_budget,
+                    requested_kv="auto",
+                    vendor=_roof.deduce_kv_vendor(str(vk.get("driver") or vk.get("device") or "")),
+                    is_metal=metal_device,
+                    quality=kv_auto_quality,
+                    skv_artifact=levers["kv_policy"],
+                    ubatch=levers["ubatch"],
+                    n_seq=levers["parallel"],
+                )
+                _plan_type, _plan_gib = _roof.serve_kv_type_from_plan(_kv_auto_plan)
+            except _roof.RoofModelError as exc:
+                raise SystemExit(f"ERROR: {exc}")
+            print(_roof.format_serve_kv_policy_plan(_kv_auto_plan), file=sys.stderr)
+            print(
+                f"INFO: KV-16 auto-policy ({_roof.KV_AUTO_POLICY_ENV}): "
+                f"{effective_kv_type} -> {_plan_type} ({_kv_auto_plan['reason']})",
+                file=sys.stderr,
+            )
+            effective_kv_type, est_kv_gib = _plan_type, _plan_gib
         iogpu = _roof.get_macos_iogpu_wired_limit(total) if sys.platform == "darwin" else None
         if iogpu is not None:
             est_needed = local_model_gb + est_kv_gib + max(0.35, min(1.5, local_model_gb * 0.05))
@@ -2890,7 +2932,6 @@ def cmd_serve(args):
         effective_kv_type = "q8_0" if args.kv_type == "auto" else args.kv_type
 
     # KV-02/KV-16: guard SPH/SKVP off on Metal (no SPH KV kernel path there).
-    metal_device = _device_is_metal(vk, dev_sel)
     if metal_device and effective_kv_type in ("sph3_kv", "sph2_kv"):
         print(
             f"WARN: {effective_kv_type} KV has no SPH kernel path on Metal; falling back to f16",
@@ -2899,7 +2940,7 @@ def cmd_serve(args):
         effective_kv_type = "f16"
     # KV-02/KV-16: when a policy artifact is supplied, verify it and report the
     # predicted KV memory / quality tradeoff (fail closed only when a sidecar is present).
-    if _roof is not None and levers["kv_policy"] is not None:
+    if _roof is not None and levers["kv_policy"] is not None and _kv_auto_plan is None:
         try:
             _kv_plan = _roof.plan_serve_kv_policy(
                 meta, model_gb, args.ctx, safe_serve_budget,
@@ -4538,7 +4579,12 @@ def main():
     ps.add_argument("--port", type=int, default=8080)
     ps.add_argument("--cors-origins", default=None, help="Comma-separated allowed CORS origins passed to llama-server (default: 'localhost' for loopback binds, which enables the DNS-rebinding and CSRF guards; '*', the upstream default, disables them)")
     ps.add_argument("--ctx", type=int, default=16384)
-    ps.add_argument("--kv-type", default="auto", help="KV cache type (default: auto -- f16 when <=0.5 GiB, else q8_0)")
+    ps.add_argument(
+        "--kv-type", default="auto",
+        help="KV cache type (default: auto -- f16 when <=0.5 GiB, else q8_0; "
+             "set SANDRUNE_KV_AUTO_POLICY='{\"kld\":..,\"ppl_delta_pct\":..,\"niah\":..}' to auto-policy "
+             "q4_0/iq4_nl/SPH/SKVP behind that quality budget)",
+    )
     ps.add_argument("--mmproj", default=None, help="Optional multimodal projector GGUF")
     ps.add_argument("--parallel", "-np", type=int, default=1, help="Server slots 1..16 (default 1). --ctx is the TOTAL context, split across slots; fails closed if weights + KV do not fit")
     ps.add_argument("--batch-size", "-b", type=int, default=None, help="Logical batch size (default: 512 on AC, 256 on battery)")

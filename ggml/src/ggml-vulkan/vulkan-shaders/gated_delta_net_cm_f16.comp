@@ -406,10 +406,14 @@ void main() {
             coopMatStore(state[c], sh_stage_f32, sg * 256u, TM, COL);
             sg_shmem_barrier();
 
-            const uint dst_col_base = p.s_off + state_base + (v0 + c * TN + lc) * D + r_base + half_r * 8u;
+            const uint dst_col_base = state_base + (v0 + c * TN + lc) * D + r_base + half_r * 8u;
             const uint sh_col_base  = sg * 256u + lc * TM + half_r * 8u;
             [[unroll]] for (uint m = 0u; m < 8u; ++m) {
-                data_dst[dst_col_base + m] = sh_stage_f32[sh_col_base + m];
+#ifdef GDN_REPLAY
+                data_dst[p.s_off + dst_col_base + m] = sh_stage_f32[sh_col_base + m];
+#else
+                data_state_out[dst_col_base + m] = sh_stage_f32[sh_col_base + m];
+#endif
             }
             if (c + 1u < VT) {
                 sg_shmem_barrier();
