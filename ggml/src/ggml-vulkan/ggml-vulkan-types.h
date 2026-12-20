@@ -335,6 +335,7 @@ enum class vk_soa_layout : uint8_t {
     IQ3_S_SB8   = 9,
     Q3_K_SB8    = 10,
     Q2_K_SB4    = 11,
+    IQ4_NL_SB4  = 12,
 };
 
 enum class vk_soa_range_state : uint8_t {
@@ -903,6 +904,8 @@ static constexpr vk_soa_layout_traits ggml_vk_soa_layout_traits_for(vk_soa_layou
             return { GGML_TYPE_Q3_K, 880u, GGML_VK_TYPE_Q3_K_SB8, false, FUSED_MMV_LAYOUT_COUNT, "Q3_K_SB8" };
         case vk_soa_layout::Q2_K_SB4:
             return { GGML_TYPE_Q2_K, 336u, GGML_VK_TYPE_Q2_K_SB4, false, FUSED_MMV_LAYOUT_COUNT, "Q2_K_SB4" };
+        case vk_soa_layout::IQ4_NL_SB4:
+            return { GGML_TYPE_IQ4_NL, 72u, 0u, true, FUSED_MMV_LAYOUT_COUNT, "IQ4_NL_SB4" };
     }
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
@@ -921,6 +924,7 @@ static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::IQ3_XXS_SB8).sb_bytes
 static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::IQ3_S_SB8).sb_bytes == 880u);
 static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::Q3_K_SB8).sb_bytes == 880u);
 static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::Q2_K_SB4).sb_bytes == 336u);
+static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::IQ4_NL_SB4).sb_bytes == 72u);
 static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::Q1_0_SB8).mm_type_a == 141u);
 static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::Q8_0_SB8).mm_type_a == 142u);
 static_assert(ggml_vk_soa_layout_traits_for(vk_soa_layout::Q6_K_SB8).mm_type_a == 143u);
@@ -949,6 +953,7 @@ struct vk_device_tunables {
     int8_t   q6_k_sb8_override            = -1; // -1 unset, 0 disable, 1 force
     int8_t   q4_0_sb8_override            = -1;
     bool     disable_iq4_nl_sb8           = false;
+    bool     disable_iq4_nl_sb4           = false;
     bool     disable_mxfp4_sb16           = false;
     int8_t   iq3_sb8_override             = -1;
     int8_t   q3_k_sb8_override            = -1;
@@ -1187,6 +1192,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_iq4_nl_sb8;
     vk_pipeline pipeline_cpy_iq4_nl_sb8_f32;
 
+    vk_pipeline pipeline_get_rows_iq4_nl_sb4;
+    vk_pipeline pipeline_get_rows_iq4_nl_sb4_f32;
+    vk_pipeline pipeline_dequant_iq4_nl_sb4;
+    vk_pipeline pipeline_cpy_iq4_nl_sb4_f32;
+
     vk_pipeline pipeline_get_rows_mxfp4_sb16;
     vk_pipeline pipeline_get_rows_mxfp4_sb16_f32;
     vk_pipeline pipeline_dequant_mxfp4_sb16;
@@ -1265,6 +1275,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_iq4_nl_sb8_id_f32[DMMV_WG_SIZE_COUNT];
     vk_pipeline pipeline_dequant_mul_mat_vec_iq4_nl_sb8_q8_1_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_iq4_nl_sb8_id_q8_1_f32[DMMV_WG_SIZE_COUNT];
+
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq4_nl_sb4_f32_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq4_nl_sb4_f16_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq4_nl_sb4_id_f32[DMMV_WG_SIZE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq4_nl_sb4_q8_1_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq4_nl_sb4_id_q8_1_f32[DMMV_WG_SIZE_COUNT];
 
     vk_pipeline pipeline_dequant_mul_mat_vec_mxfp4_sb16_f32_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_mxfp4_sb16_f16_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];

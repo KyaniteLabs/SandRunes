@@ -10,6 +10,12 @@ struct block_iq4_nl_sb8_bytes {
     float16_t d[8];
 };
 layout (binding = 0) readonly buffer A { block_iq4_nl_sb8_bytes data_a[]; };
+#elif defined(IQ4_NL_SB4)
+struct block_iq4_nl_sb4_bytes {
+    uint8_t   qs[64];
+    float16_t d[4];
+};
+layout (binding = 0) readonly buffer A { block_iq4_nl_sb4_bytes data_a[]; };
 #else
 layout (binding = 0) readonly buffer A {block_iq4_nl data_a[];};
 #endif
@@ -34,6 +40,16 @@ void main() {
 #ifdef IQ4_NL_SB8
     const uint sb = ib >> 3u;
     const uint bi = ib & 7u;
+    const float d = float(data_a[sb].d[bi]);
+
+    [[unroll]] for (uint l = 0; l < 8; ++l) {
+        const uint q = uint(data_a[sb].qs[bi * 16u + q_idx + l]);
+        data_b[b_idx + l +  0] = D_TYPE(d * kvalues_iq4nl[q & 0xFu]);
+        data_b[b_idx + l + 16] = D_TYPE(d * kvalues_iq4nl[q >>  4u]);
+    }
+#elif defined(IQ4_NL_SB4)
+    const uint sb = ib >> 2u;
+    const uint bi = ib & 3u;
     const float d = float(data_a[sb].d[bi]);
 
     [[unroll]] for (uint l = 0; l < 8; ++l) {

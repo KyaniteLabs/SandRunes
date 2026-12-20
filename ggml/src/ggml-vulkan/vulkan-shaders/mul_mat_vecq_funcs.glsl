@@ -34,6 +34,16 @@ layout (binding = 0) readonly buffer ASb8Iq4NlV1 { block_iq4_nl_sb8_v1 data_a_iq
 FLOAT_TYPE get_dm(uint ib) {
     return FLOAT_TYPE(data_a_iq4_nl_sb8[ib >> 3u].d[ib & 7u]);
 }
+#elif defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB4)
+struct block_iq4_nl_sb4_v2 {
+    uvec2     qs[8];
+    float16_t d[4];
+};
+layout (binding = 0) readonly buffer ASb4Iq4NlV2 { block_iq4_nl_sb4_v2 data_a_iq4_nl_sb4[]; };
+
+FLOAT_TYPE get_dm(uint ib) {
+    return FLOAT_TYPE(data_a_iq4_nl_sb4[ib >> 2u].d[ib & 3u]);
+}
 #elif defined(DATA_A_MXFP4) && defined(MXFP4_SB16)
 struct block_mxfp4_sb16_v1 {
     uint    qs[64];
@@ -248,6 +258,13 @@ i32vec2 repack(uint ib, uint iqs) {
     const uint32_t vui = data_a_iq4_nl_sb8_v1[sb].qs[(bi << 2u) | iqs];
     return iq4nl_to_i8x8(vui);
 }
+#elif defined(IQ4_NL_SB4)
+i32vec2 repack(uint ib, uint iqs) {
+    const uint sb = ib >> 2u;
+    const uint bi = ib & 3u;
+    const uint32_t vui = data_a_iq4_nl_sb4[sb].qs[(bi << 1u) | (iqs >> 1u)][iqs & 1u];
+    return iq4nl_to_i8x8(vui);
+}
 #elif !defined(IQ4_NL_SB8)
 // 2-byte loads for IQ4_NL blocks (18 bytes)
 i32vec2 repack(uint ib, uint iqs) {
@@ -305,6 +322,34 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
     const i32vec2 qs_a1 = iq4nl_to_i8x8(t.qs.y);
     const i32vec2 qs_a2 = iq4nl_to_i8x8(t.qs.z);
     const i32vec2 qs_a3 = iq4nl_to_i8x8(t.qs.w);
+    q_sum += dotPacked4x8EXT(qs_a0.x, cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(qs_a0.y, cache_b_qs[4]);
+    q_sum += dotPacked4x8EXT(qs_a1.x, cache_b_qs[1]);
+    q_sum += dotPacked4x8EXT(qs_a1.y, cache_b_qs[5]);
+    q_sum += dotPacked4x8EXT(qs_a2.x, cache_b_qs[2]);
+    q_sum += dotPacked4x8EXT(qs_a2.y, cache_b_qs[6]);
+    q_sum += dotPacked4x8EXT(qs_a3.x, cache_b_qs[3]);
+    q_sum += dotPacked4x8EXT(qs_a3.y, cache_b_qs[7]);
+    return mul_q8_1(q_sum, t.dm, cache_b_ds, 1);
+}
+#elif defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB4)
+struct a_tile {
+    uvec2      qs[2];
+    FLOAT_TYPE dm;
+};
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    const uint sb = ib_a >> 2u;
+    const uint bi = ib_a & 3u;
+    return a_tile(uvec2[2](data_a_iq4_nl_sb4[sb].qs[bi << 1u], data_a_iq4_nl_sb4[sb].qs[(bi << 1u) | 1u]), FLOAT_TYPE(data_a_iq4_nl_sb4[sb].d[bi]));
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    int32_t q_sum = 0;
+    const i32vec2 qs_a0 = iq4nl_to_i8x8(t.qs[0].x);
+    const i32vec2 qs_a1 = iq4nl_to_i8x8(t.qs[0].y);
+    const i32vec2 qs_a2 = iq4nl_to_i8x8(t.qs[1].x);
+    const i32vec2 qs_a3 = iq4nl_to_i8x8(t.qs[1].y);
     q_sum += dotPacked4x8EXT(qs_a0.x, cache_b_qs[0]);
     q_sum += dotPacked4x8EXT(qs_a0.y, cache_b_qs[4]);
     q_sum += dotPacked4x8EXT(qs_a1.x, cache_b_qs[1]);
