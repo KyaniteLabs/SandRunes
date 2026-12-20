@@ -347,5 +347,45 @@ class ExportAndResilienceTests(unittest.TestCase):
             self.assertIn(th.HOME_PLACEHOLDER, blob)
 
 
+class NonFiniteUsageTests(unittest.TestCase):
+    def test_as_int_safely_returns_zero_for_non_finite_values(self) -> None:
+        self.assertEqual(th._as_int("1e999"), 0)
+        self.assertEqual(th._as_int("inf"), 0)
+        self.assertEqual(th._as_int("nan"), 0)
+        self.assertEqual(th._as_int("-inf"), 0)
+        self.assertEqual(th._as_int("not-a-number"), 0)
+        self.assertEqual(th._as_int(" 42 "), 42)
+        self.assertEqual(th._as_int(""), 0)
+        self.assertEqual(th._as_int(True), 0)
+        self.assertEqual(th._as_int(None), 0)
+
+    def test_parse_lines_survives_non_finite_usage(self) -> None:
+        lines = [
+            _session_line("sess-nonfinite"),
+            _message(
+                "assistant",
+                [{ "type": "text", "text": "partial answer"}],
+                usage={
+                    "input": "1e999",
+                    "output": "inf",
+                    "cacheRead": "nan",
+                    "cacheWrite": "0",
+                    "totalTokens": "0",
+                },
+                stop="stop",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = _write(tmpdir, "s.jsonl", lines)
+            summary, turns = th.summarize_file(path)
+            self.assertEqual(summary.session_id, "sess-nonfinite")
+            self.assertEqual(len(turns), 1)
+            self.assertEqual(turns[0].input_tokens, 0)
+            self.assertEqual(turns[0].output_tokens, 0)
+            self.assertEqual(turns[0].cache_read, 0)
+            self.assertEqual(turns[0].cache_write, 0)
+            self.assertEqual(turns[0].total_tokens, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
