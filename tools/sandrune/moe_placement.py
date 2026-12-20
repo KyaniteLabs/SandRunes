@@ -164,6 +164,10 @@ def _validate_trace(trace: object) -> list[LayerStats]:
             raise ValueError(f"{hits_ctx} must contain at least one expert entry")
         hits_values: list[int] = []
         for expert_key, raw_hits in hits_map.items():
+            if type(expert_key) is not str or not expert_key.strip():
+                raise ValueError(f"{hits_ctx} keys must be non-empty strings (got {expert_key!r})")
+            if any(ord(c) < 0x20 or ord(c) == 0x7F for c in expert_key):
+                raise ValueError(f"{hits_ctx} key must not contain control characters (got {expert_key!r})")
             hits_values.append(
                 _require_int(raw_hits, f"{hits_ctx}[{expert_key!r}]", min_value=0)
             )
@@ -171,14 +175,22 @@ def _validate_trace(trace: object) -> list[LayerStats]:
         expert_bytes = _require_int(
             _require_field(entry, "expert_bytes", ctx), f"{ctx}.expert_bytes", min_value=1
         )
+        try:
+            gini = _gini(hits_values)
+            top_expert_share = (max(hits_values) / total_hits) if total_hits > 0 else 0.0
+            density = total_hits / expert_bytes
+        except OverflowError as exc:
+            raise ValueError(f"{ctx}: numeric overflow computing layer statistics") from exc
+        if not (math.isfinite(gini) and math.isfinite(top_expert_share) and math.isfinite(density)):
+            raise ValueError(f"{ctx}: non-finite layer statistics")
         stats.append(
             LayerStats(
                 layer=layer,
                 hits=total_hits,
                 expert_bytes=expert_bytes,
-                gini=_gini(hits_values),
-                top_expert_share=(max(hits_values) / total_hits) if total_hits > 0 else 0.0,
-                density=total_hits / expert_bytes,
+                gini=gini,
+                top_expert_share=top_expert_share,
+                density=density,
             )
         )
     stats.sort(key=lambda s: s.layer)
@@ -245,8 +257,10 @@ def plan_from_trace(
     gpu_layers.sort()
     cpu_layers.sort()
 
-    gpu_expert_bytes = sum(s.expert_bytes for s in stats if s.layer in set(gpu_layers))
-    cpu_expert_bytes = sum(s.expert_bytes for s in stats if s.layer in set(cpu_layers))
+    gpu_set = set(gpu_layers)
+    cpu_set = set(cpu_layers)
+    gpu_expert_bytes = sum(s.expert_bytes for s in stats if s.layer in gpu_set)
+    cpu_expert_bytes = sum(s.expert_bytes for s in stats if s.layer in cpu_set)
     if ram is not None and cpu_expert_bytes > ram:
         raise ValueError(
             f"infeasible placement: offloaded expert bytes ({cpu_expert_bytes}) "
@@ -254,35 +268,59 @@ def plan_from_trace(
         )
 
     total_hits = sum(s.hits for s in stats)
-    gpu_hits = sum(s.hits for s in stats if s.layer in set(gpu_layers))
+    gpu_hits = sum(s.hits for s in stats if s.layer in gpu_set)
     cpu_hits = total_hits - gpu_hits
     total_expert_bytes = sum(s.expert_bytes for s in stats)
 
     headroom = vram - shared - gpu_expert_bytes
     if headroom < 0:
         raise RuntimeError("internal invariant violation: negative VRAM headroom")
-    moe_cache_mib = headroom // MIB_BYTES
+    moe_cache_mib = (headroom // MIB_BYTES) if cpu_layers else 0
     moe_cache_bytes = moe_cache_mib * MIB_BYTES
     if shared + gpu_expert_bytes + moe_cache_bytes > vram:
         raise RuntimeError("internal invariant violation: MoE cache exceeds VRAM budget")
 
-    gpu_hit_rate = (gpu_hits / total_hits) if total_hits > 0 else 0.0
-    cpu_share = (cpu_hits / total_hits) if total_hits > 0 else 1.0
+    try:
+        gpu_hit_rate = (gpu_hits / total_hits) if total_hits > 0 else 0.0
+        cpu_share = (cpu_hits / total_hits) if total_hits > 0 else 1.0
+    except OverflowError as exc:
+        raise ValueError("numeric overflow computing hit-rate shares") from exc
+    if not (math.isfinite(gpu_hit_rate) and math.isfinite(cpu_share)):
+        raise ValueError("non-finite hit-rate shares")
 
     # Roofline byte-seconds model of decode expert traffic. Each expert hit is
     # charged the layer's expert weight bytes at its resident bandwidth.
     gpu_bw_bps = gpu_bw * 1e9
     cpu_bw_bps = cpu_bw * 1e9
+    if not (math.isfinite(gpu_bw_bps) and math.isfinite(cpu_bw_bps)) or gpu_bw_bps <= 0.0 or cpu_bw_bps <= 0.0:
+        raise ValueError("bandwidth overflow or non-positive value when converting GB/s to B/s")
     uniform_time_s = 0.0
     placed_time_s = 0.0
     for entry in stats:
-        weight = float(entry.expert_bytes) * float(entry.hits)
+        try:
+            weight = float(entry.expert_bytes) * float(entry.hits)
+        except OverflowError as exc:
+            raise ValueError(
+                f"numeric overflow computing roofline weight for layer {entry.layer}"
+            ) from exc
+        if not math.isfinite(weight):
+            raise ValueError(
+                f"non-finite roofline weight for layer {entry.layer} (values too large)"
+            )
         uniform_time_s += weight / cpu_bw_bps
-        if entry.layer in set(gpu_layers):
+        if entry.layer in gpu_set:
             placed_time_s += weight / gpu_bw_bps
         else:
             placed_time_s += weight / cpu_bw_bps
+    uniform_offload_time_ms = uniform_time_s * 1000.0
+    placed_time_ms = placed_time_s * 1000.0
     predicted_speedup = (uniform_time_s / placed_time_s) if placed_time_s > 0.0 else 1.0
+    if not (
+        math.isfinite(uniform_offload_time_ms)
+        and math.isfinite(placed_time_ms)
+        and math.isfinite(predicted_speedup)
+    ):
+        raise ValueError("non-finite time or speedup estimate (values too large)")
 
     return PlacementPlan(
         schema=SCHEMA,
@@ -305,8 +343,8 @@ def plan_from_trace(
         moe_cache_mib=moe_cache_mib,
         moe_cache_cpu_share=cpu_share,
         gpu_hit_rate=gpu_hit_rate,
-        uniform_offload_time_ms=uniform_time_s * 1000.0,
-        placed_time_ms=placed_time_s * 1000.0,
+        uniform_offload_time_ms=uniform_offload_time_ms,
+        placed_time_ms=placed_time_ms,
         predicted_speedup=predicted_speedup,
     )
 
@@ -384,7 +422,13 @@ def _gib_to_bytes(value: object, name: str, *, min_value: float) -> int:
     result = _require_finite_float(value, name)
     if result < min_value:
         raise ValueError(f"{name} must be >= {min_value} (got {result!r})")
-    return int(round(result * GIB_BYTES))
+    scaled = result * GIB_BYTES
+    if not math.isfinite(scaled):
+        raise ValueError(f"{name} overflows when converted to bytes (got {result!r})")
+    try:
+        return int(round(scaled))
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"{name} overflows when converted to bytes (got {result!r})") from exc
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -427,12 +471,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             gpu_bw_gbps=_require_finite_float(args.gpu_bw_gbps, "--gpu-bw-gbps"),
             cpu_bw_gbps=_require_finite_float(args.cpu_bw_gbps, "--cpu-bw-gbps"),
         )
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
+    except (OSError, json.JSONDecodeError, ValueError, OverflowError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
     if args.json:
-        print(json.dumps(plan_to_dict(plan), indent=2, sort_keys=True))
+        try:
+            out = json.dumps(plan_to_dict(plan), indent=2, sort_keys=True, allow_nan=False)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(out)
         return 0
 
     doc = plan_to_dict(plan)

@@ -71,7 +71,8 @@ class TestMoEPlacementPlanning(unittest.TestCase):
             )
             headroom = plan.vram_budget_bytes - plan.shared_non_moe_bytes - plan.gpu_expert_bytes
             self.assertGreaterEqual(headroom, 0)
-            self.assertEqual(plan.moe_cache_mib, headroom // MIB)
+            expected_cache_mib = (headroom // MIB) if plan.cpu_layers else 0
+            self.assertEqual(plan.moe_cache_mib, expected_cache_mib)
 
     def test_full_fit_zero_offload(self) -> None:
         plan = _plan(
@@ -82,6 +83,8 @@ class TestMoEPlacementPlanning(unittest.TestCase):
         self.assertEqual(plan.cpu_layers, ())
         self.assertEqual(plan.gpu_layers, (0, 1, 2, 3))
         self.assertEqual(plan.gpu_expert_bytes, 400 * MIB)
+        self.assertEqual(plan.moe_cache_mib, 0)
+        self.assertEqual(plan.moe_cache_bytes, 0)
         self.assertEqual(mop.offload_overrides(plan.cpu_layers), [])
         self.assertNotIn("-ot", mop.build_cli_argv(plan))
         self.assertAlmostEqual(plan.gpu_hit_rate, 1.0)
@@ -175,6 +178,30 @@ class TestMoEPlacementFailClosed(unittest.TestCase):
         trace = {"layers": [{"layer": 0, "expert_hits": {"0": 5}, "expert_bytes": 0}]}
         with self.assertRaises(ValueError):
             _plan(trace)
+
+    def test_huge_int_overflow_rejected(self) -> None:
+        huge_weight_trace = {
+            "layers": [
+                {"layer": 0, "expert_hits": {"0": 10**200}, "expert_bytes": 10**200}
+            ]
+        }
+        with self.assertRaises(ValueError):
+            _plan(huge_weight_trace)
+
+        huge_bytes_trace = {
+            "layers": [
+                {"layer": 0, "expert_hits": {"0": 1}, "expert_bytes": 10**309}
+            ]
+        }
+        with self.assertRaises(ValueError):
+            _plan(huge_bytes_trace)
+
+    def test_empty_and_control_char_expert_keys_rejected(self) -> None:
+        for bad_key in ("", "   ", "0\x00", "0\n1", "0\r", "0\t", "0\x7f", "\x1b[31m"):
+            with self.subTest(bad_key=bad_key):
+                trace = {"layers": [{"layer": 0, "expert_hits": {bad_key: 5}, "expert_bytes": MIB}]}
+                with self.assertRaises(ValueError):
+                    _plan(trace)
 
 
 class TestMoEPlacementEstimates(unittest.TestCase):
@@ -283,6 +310,27 @@ class TestMoEPlacementCLI(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("ERROR", proc.stderr)
         self.assertNotIn("ERROR", proc.stdout)
+
+    def test_cli_vram_gib_overflow_exits_2_without_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_path = Path(tmp) / "trace.json"
+            trace_path.write_text(json.dumps(_skewed_trace()), encoding="ascii")
+            proc = subprocess.run(
+                [
+                    sys.executable, "-m", "tools.sandrune.moe_placement",
+                    "--trace", str(trace_path),
+                    "--vram-gib", "1e305",
+                    "--shared-gib", "1",
+                    "--json",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("ERROR", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
 
 
 if __name__ == "__main__":
