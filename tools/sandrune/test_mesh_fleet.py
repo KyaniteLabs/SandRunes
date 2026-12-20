@@ -3891,5 +3891,103 @@ class TestMeshRouterXApiKeyAuth(unittest.TestCase):
             conn.close()
 
 
+class TestMeshRouterStrictModelAndTunnelHost(unittest.TestCase):
+    """Explicit model routing must not be hijacked across models, and local reverse tunnels work."""
+
+    def test_explicit_model_not_hijacked_by_cross_model_prefix_or_slots(self) -> None:
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        node_qwen = {
+            "id": "peer-qwen4", "node_id": "peer-qwen4", "name": "mba",
+            "host": "100.97.231.117", "port": 46795, "scheme": "http",
+            "role": "serving", "status": "online", "online": True,
+            "is_local": False, "transport": "tailnet", "source": "saved",
+            "link_mode": "direct", "active_model": "qwen4-35b-a3b",
+            "models": ["qwen4-35b-a3b"], "slots_total": 4, "slots_busy": 0,
+        }
+        node_comp = {
+            "id": "peer-compaction", "node_id": "peer-compaction", "name": "xps",
+            "host": "100.74.110.12", "port": 8793, "scheme": "http",
+            "role": "serving", "status": "online", "online": True,
+            "is_local": True, "transport": "loopback", "source": "local",
+            "link_mode": "self", "active_model": "compaction",
+            "models": ["compaction"], "slots_total": 2, "slots_busy": 2,
+        }
+        msgs = [{"role": "user", "content": "ping"}]
+        ph = mesh_router.compute_prefix_hash(msgs)
+        router.record_success("peer-qwen4", prefix_hash=ph, model="qwen4-35b-a3b")
+
+        # Wildcard "auto" still hits warmed prefix, but explicit "compaction" must NOT.
+        self.assertEqual(router.lookup_prefix_node(ph, "auto"), "peer-qwen4")
+        self.assertEqual(router.lookup_prefix_node(ph, "qwen4-35b-a3b"), "peer-qwen4")
+        self.assertIsNone(router.lookup_prefix_node(ph, "compaction"))
+
+        # Even when node_comp has busy slots and node_qwen has warm prefix + free slots,
+        # an explicit model="compaction" request must strictly target node_comp only.
+        cands = router.select_candidates(
+            [node_qwen, node_comp],
+            messages=msgs,
+            requested_model="compaction",
+        )
+        self.assertEqual([n["id"] for n in cands], ["peer-compaction"])
+
+    def test_explicit_model_keeps_all_matching_nodes_for_failover(self) -> None:
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        n1 = {
+            "id": "peer-omarchy", "node_id": "peer-omarchy", "name": "omarchy",
+            "role": "serving", "status": "online", "online": True,
+            "active_model": "cascade-3-30b-a3b", "models": ["cascade-3-30b-a3b"],
+            "slots_total": 1, "slots_busy": 0, "latency_ms": 10.0,
+        }
+        n2 = {
+            "id": "peer-deck", "node_id": "peer-deck", "name": "deck",
+            "role": "serving", "status": "online", "online": True,
+            "active_model": "cascade-3-30b-a3b", "models": ["cascade-3-30b-a3b"],
+            "slots_total": 1, "slots_busy": 0, "latency_ms": 20.0,
+        }
+        n3 = {
+            "id": "peer-xps", "node_id": "peer-xps", "name": "xps",
+            "role": "serving", "status": "online", "online": True,
+            "active_model": "compaction", "models": ["compaction"],
+            "slots_total": 2, "slots_busy": 0, "is_local": True,
+        }
+        cands = router.select_candidates(
+            [n3, n2, n1],
+            messages=[{"role": "user", "content": "hi"}],
+            requested_model="cascade-3-30b-a3b",
+        )
+        self.assertEqual([n["id"] for n in cands], ["peer-omarchy", "peer-deck"])
+
+    def test_self_tunnel_loopback_host_allowed_only_for_local_peer(self) -> None:
+        class _FakeSrv:
+            server_address = ("100.74.110.12", 8088)
+            server_port = 8088
+            tailnet_only = True
+
+            def get_tailnet_dns_name(self) -> str:
+                return "simon-xps-17-9700.ts.net"
+
+        def _check(peer_ip: str, host_hdr: str):
+            handler = object.__new__(mesh_router._RouterRequestHandler)
+            handler.server = _FakeSrv()  # type: ignore[assignment]
+            handler.client_address = (peer_ip, 54321)
+            handler.headers = {"Host": host_hdr}  # type: ignore[assignment]
+            return handler._check_request_origin(is_post=False)
+
+        # Self-originated SSH reverse tunnel from bound tailnet IP accepts 127.0.0.1/localhost on exact port.
+        self.assertIsNone(_check("100.74.110.12", "127.0.0.1:8088"))
+        self.assertIsNone(_check("100.74.110.12", "localhost:8088"))
+        self.assertIsNone(_check("127.0.0.1", "127.0.0.1:8088"))
+        # Remote tailnet peer spoofing Host: 127.0.0.1:8088 is still rejected fail-closed.
+        self.assertEqual(_check("100.99.3.87", "127.0.0.1:8088"), (403, "forbidden_host"))
+        self.assertEqual(_check("100.99.3.87", "localhost:8088"), (403, "forbidden_host"))
+        # Remote tailnet peer with legitimate tailnet Host works.
+        self.assertIsNone(_check("100.99.3.87", "100.74.110.12:8088"))
+        # DNS rebinding host and wrong port remain rejected even from local peer.
+        self.assertEqual(_check("100.74.110.12", "evil.example:8088"), (403, "forbidden_host"))
+        self.assertEqual(_check("100.74.110.12", "127.0.0.1:9999"), (403, "forbidden_host"))
+
+
 if __name__ == "__main__":
     unittest.main()
