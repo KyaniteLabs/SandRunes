@@ -1475,10 +1475,10 @@ function meshTopoSvg(nodes,activeSet,ctrl){
  const otLbl=other.length?`Tailnet peers (no beacon): ${other.slice(0,5).map(x=>x.name).join(', ')}${other.length>5?' +'+(other.length-5):''}`:'No non-SandRunes Tailnet peers'
  return `<div class="mTopo"><svg viewBox="0 0 720 ${H}" role="img" aria-label="Live SandRunes mesh topology">${g}</svg><div class="caption" style="margin-top:6px">${esc(otLbl)}</div></div>`
 }
+function uiUnlockView(){
+ return `<div class="sheet"><div class="emptyBox"><b>Tailnet UI locked</b>Enter the bearer token printed by <code>sandrune ui serve --tailnet</code>.<div class="runnerHead" style="margin-top:10px"><input data-focus-id="ui-auth-tok" class="fieldInp" type="password" data-ui-auth="tok" value="${esc(state.uiAuthTok)}" placeholder="sr_ui_..." aria-label="UI unlock token" style="min-height:44px;flex:1"><button data-focus-id="action-ui-unlock" class="cta" data-action="ui-unlock">Unlock</button></div>${state.uiAuthMsg?`<p>${esc(state.uiAuthMsg)}</p>`:''}</div></div>`
+}
 function meshView(){
- if(state.uiAuthReq){
-  return `<div class="sheet"><div class="emptyBox"><b>Tailnet UI locked</b>Enter the bearer token printed by <code>sandrune ui serve --tailnet</code>.<div class="runnerHead" style="margin-top:10px"><input data-focus-id="ui-auth-tok" class="fieldInp" type="password" data-ui-auth="tok" value="${esc(state.uiAuthTok)}" placeholder="sr_ui_..." aria-label="UI unlock token" style="min-height:44px;flex:1"><button data-focus-id="action-ui-unlock" class="cta" data-action="ui-unlock">Unlock</button></div>${state.uiAuthMsg?`<p>${esc(state.uiAuthMsg)}</p>`:''}</div></div>`
- }
  const nodes=meshNodes(),t=state.meshTopo||{},c=t.counts||{},ts=t.tailscale||{},ctrl=state.meshCtrl||{}
  const calls=state.meshCalls||{},tot=calls.totals||t.kpi||{},act=Array.isArray(calls.active)?calls.active:[]
  const activeSet=new Set(act.map(x=>x.node_id))
@@ -1495,7 +1495,7 @@ function meshView(){
  })
  const selAv=sel&&Array.isArray(sel.available_models)?sel.available_models:[]
  if(selAv.length&&!selAv.some(m=>m.name===state.meshModelSel))state.meshModelSel=selAv[0].name
- const selRoleNext=sel&&sel.role_mode==='client-only'?'auto':'client-only'
+ const selRoleNext=sel&&(sel.role_mode==='client-only'||sel.role==='client-only')?'auto':'client-only'
  const isOvr=sel&&ctrl.route_overrides&&ctrl.route_overrides.default===sel.id
  const sd=state.splitData,rec=sd&&sd.recommended_plan
  return `<div class="sheet">
@@ -1623,18 +1623,31 @@ function evolveView(){
 }
 
 function activeMeshPeer(){
- return state.selectedPeerId?(state.meshPeers.find(p=>p.id===state.selectedPeerId)||null):null
+ const id=state.selectedPeerId
+ if(!id||id==='__auto__')return null
+ const nodes=meshNodes(),peers=Array.isArray(state.meshPeers)?state.meshPeers:[]
+ return peers.find(p=>p.id===id)||nodes.find(p=>p.id===id)||null
+}
+function autoServing(){
+ const ids=new Set(meshNodes().filter(n=>n.role==='serving'&&n.online&&!n.drained&&!(n.circuit&&!n.circuit.half_open)).map(n=>n.id))
+ ;(Array.isArray(state.meshPeers)?state.meshPeers:[]).forEach(p=>{if(p.online&&!p.is_local)ids.add(p.id)})
+ return ids.size
 }
 function cmHead(){
  const serveCmd=state.modelsData&&Array.isArray(state.modelsData.models)&&state.modelsData.models.length
   ?state.modelsData.models[0].serve_cmd
   :'sandrune serve ~/models/model.gguf --alias local-model --port 8080 --foreground --share'
  const needsServer=state.cmMode!=='exec'
+ const isAuto=state.selectedPeerId==='__auto__'
  const peer=activeMeshPeer()
- const peerReady=peer?!!peer.online:state.runnerOnline
- const statusTxt=peer
+ const fleet=isAuto||!!peer
+ const autoN=isAuto?autoServing():0
+ const peerReady=isAuto?autoN>0:(peer?!!peer.online:state.runnerOnline)
+ const statusTxt=isAuto
+  ?(autoN?`Fleet \xb7 Smart Fleet Router \xb7 ${autoN} serving`:'Smart Fleet Router \xb7 no serving nodes')
+  :(peer
   ?(peer.online?`Fleet \xb7 ${peer.name} [${peer.transport}]`:`Fleet offline \xb7 ${peer.name}`)
-  :(state.runnerOnline?'llama-server reachable':'llama-server offline')
+  :(state.runnerOnline?'llama-server reachable':'llama-server offline'))
  const peerOpts=meshNodes().filter(p=>p.role==='serving'&&!p.is_local).concat(state.meshPeers.filter(p=>!p.is_local&&!meshNodes().some(n=>n.id===p.id))).map(p=>{
   const mdl=p.active_model||(p.models&&p.models[0])||'no model'
   const lat=p.latency_ms!=null?` \xb7 ${p.latency_ms}ms`:''
@@ -1645,12 +1658,12 @@ function cmHead(){
  return `<div class="runnerHead">
    <span class="pill ${peerReady?'':'offline'}"><i></i>${esc(statusTxt)}</span>
    ${state.cmMode==='prompt'?`<label class="recCtl" style="text-transform:none;letter-spacing:0">node <select data-focus-id="mesh-peer" class="recSel" data-mesh="peer" aria-label="Inference node (local or fleet mesh peer)"><option value="" ${!state.selectedPeerId?'selected':''}>Local (${esc(state.runnerUrl.replace(/^https?:\/\//,''))})</option><option value="__auto__" ${state.selectedPeerId==='__auto__'?'selected':''}>Auto (Smart Fleet Router)</option>${peerOpts}</select></label>`:''}
-   ${!peer?`<label class="recCtl" style="text-transform:none;letter-spacing:0">endpoint <input data-focus-id="runner-url" class="fieldInp" data-runner="url" value="${esc(state.runnerUrl)}" placeholder="http://127.0.0.1:8080" aria-label="Local llama-server endpoint" style="min-height:44px;width:auto;min-width:160px;max-width:100%"></label>`:''}
-   <button data-focus-id="action-probe-runner" class="ghostBtn" data-action="probe-runner">${icon('refresh',14)}<span>${peer?'Refresh mesh':'Check endpoint'}</span></button>
+   ${!peer&&!isAuto?`<label class="recCtl" style="text-transform:none;letter-spacing:0">endpoint <input data-focus-id="runner-url" class="fieldInp" data-runner="url" value="${esc(state.runnerUrl)}" placeholder="http://127.0.0.1:8080" aria-label="Local llama-server endpoint" style="min-height:44px;width:auto;min-width:160px;max-width:100%"></label>`:''}
+   <button data-focus-id="action-probe-runner" class="ghostBtn" data-action="probe-runner">${icon('refresh',14)}<span>${fleet?'Refresh mesh':'Check endpoint'}</span></button>
   </div>
   ${state.cmMode==='prompt'?`<details class="sdkDrawer"><summary data-focus-id="mesh-add-summary"><span>+ Add Tailnet / LAN peer</span><span class="badge">${state.meshPeers.filter(p=>!p.is_local&&p.online).length} online</span></summary><div class="runnerHead" style="padding:10px 0 4px"><input data-focus-id="mesh-addr" class="fieldInp" data-mesh-in="addr" value="${esc(state.peerAddAddr)}" placeholder="100.x.y.z:8080 or box.ts.net:8080" aria-label="Tailnet or LAN peer address" style="min-height:44px;flex:1;min-width:180px"><input data-focus-id="mesh-name" class="fieldInp" data-mesh-in="name" value="${esc(state.peerAddName)}" placeholder="Label (e.g. M4 Air)" aria-label="Peer label" style="min-height:44px;width:150px"><button data-focus-id="action-mesh-add" class="ghostBtn" data-action="mesh-add">Save peer</button></div>${state.peerAddMsg?`<div class="caption">${esc(state.peerAddMsg)}</div>`:''}</details>
   <details class="sdkDrawer"><summary data-focus-id="mcp-summary"><span>MCP Bridge (host-mediated via Code Mode)</span><span class="badge">${state.mcpServers.length} configured</span></summary><div style="padding:10px 12px 12px">${state.mcpServers.length?state.mcpServers.map((s,i)=>`<div class="runnerHead" style="padding:6px 0;border-bottom:1px dashed var(--rule)"><span><strong>${esc(s.name)}</strong> <span class="badge">${esc(s.transport)}</span>${s.read_only?' <span class="badge">read-only</span>':''}${s.description?` <span class="caption">${esc(s.description)}</span>`:''}</span><button data-focus-id="mcp-rm-${i}" class="ghostBtn" data-action="mcp-remove" data-mcp-name="${esc(s.name)}">Remove</button></div>`).join(''):'<div class="caption">No MCP servers configured. Tools are discovered on demand via mcp.tools() with zero prompt bloat.</div>'}<div class="runnerHead" style="padding-top:10px"><input data-focus-id="mcp-name" class="fieldInp" data-mcp-in="name" value="${esc(state.mcpAddName)}" placeholder="HTTP server name" aria-label="MCP server name" style="min-height:44px;width:150px"><input data-focus-id="mcp-url" class="fieldInp" data-mcp-in="url" value="${esc(state.mcpAddUrl)}" placeholder="http://127.0.0.1:3000/mcp" aria-label="MCP HTTP endpoint" style="min-height:44px;flex:1;min-width:200px"><button data-focus-id="action-mcp-add" class="ghostBtn" data-action="mcp-add">Save HTTP MCP</button></div><div class="caption" style="margin-top:6px">Stdio MCP servers are CLI-only for security: <code>sandrune mcp add &lt;name&gt; --transport stdio --cmd '...'</code></div>${state.mcpMsg?`<div class="caption" style="margin-top:6px">${esc(state.mcpMsg)}</div>`:''}</div></details>`:''}
-  ${needsServer&&!peerReady?`<div class="emptyBox"><b>${peer?('Mesh peer '+esc(peer.name)+' is unreachable'):('No local llama-server detected at '+esc(state.runnerUrl))}</b>Start a local or shared fleet server, then click <strong>${peer?'Refresh mesh':'Check endpoint'}</strong>:<div class="cmdRow"><code>${esc(serveCmd)}</code><button data-focus-id="copy-endpoint" class="copyBtn" data-copy="${esc(serveCmd)}">${icon('copy',13)}<span>Copy serve</span></button></div></div>`:''}`
+  ${needsServer&&!peerReady?`<div class="emptyBox"><b>${peer?('Mesh peer '+esc(peer.name)+' is unreachable'):(isAuto?'Smart Fleet Router \xb7 no serving nodes online':('No local llama-server detected at '+esc(state.runnerUrl)))}</b>Start a local or shared fleet server, then click <strong>${fleet?'Refresh mesh':'Check endpoint'}</strong>:<div class="cmdRow"><code>${esc(serveCmd)}</code><button data-focus-id="copy-endpoint" class="copyBtn" data-copy="${esc(serveCmd)}">${icon('copy',13)}<span>Copy serve</span></button></div></div>`:''}`
 }
 function sdkDrawer(){
  const m=state.sdk
@@ -1931,7 +1944,7 @@ function paint(focusSel){
  updatePlateMode()
  renderBar()
  const navHtml=Object.entries(tabsMap).map(([k,v])=>`<button data-focus-id="ws-${k}" data-ws="${k}" aria-pressed="${state.ws===k}">${icon(k,16)}<span>${v}</span></button>`).join('')
- const bodyHtml=state.ws==='overview'?overviewView():state.ws==='models'?modelsView():state.ws==='mesh'?meshView():state.ws==='fleet'?fleetView():state.ws==='evolve'?evolveView():codeModeView()
+ const bodyHtml=state.uiAuthReq?uiUnlockView():state.ws==='overview'?overviewView():state.ws==='models'?modelsView():state.ws==='mesh'?meshView():state.ws==='fleet'?fleetView():state.ws==='evolve'?evolveView():codeModeView()
  const wsTag=(tabsMap[state.ws]||'Overview').toUpperCase()
  $('#stage').innerHTML=`<section class="machine">${asciiRail('SANDRUNES // '+wsTag,'GUI v6.0')}<nav class="tools" aria-label="Workspace">${navHtml}<span class="serial">OPT-IN <i></i> ASCII</span></nav>${bodyHtml}${asciiRail('','127.0.0.1 // LOCAL',true)}</section>`
  state.dispose.push(mountArt())
@@ -2071,6 +2084,13 @@ async function addMeshPeer(){
 }
 
 async function probeRunner(){
+ if(state.selectedPeerId==='__auto__'){
+  await refreshMeshTopo(true)
+  const n=autoServing()
+  if(!state.runnerBusy)state.runnerStats=n?'Smart Fleet Router \xb7 '+n+' serving':'Smart Fleet Router \xb7 no serving nodes'
+  paint()
+  return
+ }
  if(activeMeshPeer()){await refreshPeers(true);return}
  const generation=++state.probeGeneration
  const base=state.runnerUrl.replace(/\/+$/,'').replace(/\/v1$/,'')
@@ -2202,13 +2222,14 @@ async function sendPrompt(){
  state.runnerBusy=true
  state.runnerOutput=state.runnerTrace=state.traceMeta=''
  state.chatSteps=[]
- const peer=state.selectedPeerId&&Array.isArray(state.meshPeers)?(state.meshPeers.find(p=>p.id===state.selectedPeerId)||null):null
- state.runnerStats=peer?`Waiting for ${peer.name} [${peer.transport}]`:'Waiting for local llama-server'
+ const isAuto=state.selectedPeerId==='__auto__'
+ const peer=isAuto?null:(typeof activeMeshPeer==='function'?activeMeshPeer():null)
+ state.runnerStats=isAuto?'Routing via Smart Fleet Router...':(peer?`Waiting for ${peer.name} [${peer.transport}]`:'Waiting for local llama-server')
  paint()
  const start=performance.now()
  let chunks=0,thoughts=0,total=null,done=false,usedCode=false
  try{
-  const chatBody=state.selectedPeerId==='__auto__'
+  const chatBody=isAuto
    ?{peer_id:'__auto__',route:'auto',model:state.runnerModel||'local',system:state.runnerSystem,prompt:promptText}
    :(peer
     ?{peer_id:peer.id,model:state.runnerModel||peer.active_model||'local',system:state.runnerSystem,prompt:promptText}
@@ -2437,6 +2458,10 @@ studio.addEventListener('change',e=>{
   if(p){
    state.runnerModel=p.active_model||(p.models&&p.models[0])||''
    state.runnerStats=p.online?`Fleet \xb7 ${p.name} [${p.transport}] \xb7 ${state.runnerModel||'model'}`:`Fleet offline \xb7 ${p.name}`
+  }else if(e.target.value==='__auto__'){
+   const n=autoServing()
+   state.runnerModel=''
+   if(!state.runnerBusy)state.runnerStats=n?'Smart Fleet Router \xb7 '+n+' serving':'Smart Fleet Router \xb7 no serving nodes'
   }else{
    state.runnerModel=state.runnerModels[0]||''
    state.runnerStats=state.runnerOnline?('Connected \xb7 '+(state.runnerModel||'local model')):'Ready for local chat'

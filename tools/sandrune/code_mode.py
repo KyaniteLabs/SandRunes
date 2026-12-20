@@ -6,6 +6,7 @@ not a public or multi-tenant Python execution service.
 
 from __future__ import annotations
 
+import atexit
 import ast
 import contextvars
 import functools
@@ -18,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from typing import Callable
@@ -292,6 +294,21 @@ def _mesh_router_module():
     return module
 
 
+_SHARED_MESH_ROUTER_LOCK = threading.Lock()
+_SHARED_MESH_ROUTER = None
+
+
+def _get_shared_mesh_router(router_mod):
+    """Return one process-wide MeshRouter so circuit/prefix-affinity state survives across calls."""
+    global _SHARED_MESH_ROUTER
+    with _SHARED_MESH_ROUTER_LOCK:
+        if _SHARED_MESH_ROUTER is None:
+            router = router_mod.MeshRouter()
+            atexit.register(router.close)
+            _SHARED_MESH_ROUTER = router
+        return _SHARED_MESH_ROUTER
+
+
 def _strip_secrets(data):
     if isinstance(data, dict):
         return {k: _strip_secrets(v) for k, v in data.items() if k not in ("token", "control_token")}
@@ -318,54 +335,55 @@ def _complete_auto_routed(messages, model, max_tokens, temperature, timeout_val,
         timeout_s=min(2.0, timeout_val),
         mdns_timeout_s=0.35,
     )
-    router = router_mod.MeshRouter()
-    try:
-        candidates = router.select_candidates(
-            [n for n in (topo.get("nodes") or []) if mesh_mod.is_trusted_mesh_node(n)],
-            messages=messages,
-            requested_model=model or "",
-            route="auto",
-        )
-        if not candidates:
-            if server_url:
-                return _complete(server_url, messages, model, max_tokens, temperature, timeout_val)
-            raise RuntimeError("no healthy serving mesh nodes available")
-        saved_by_id = {sp["id"]: sp for sp in mesh_mod.load_saved_peers()}
-        last_err = ""
-        for cand in candidates:
-            nid = str(cand.get("id") or "")
-            nname = str(cand.get("name") or cand.get("host") or nid)
-            try:
-                pinned = mesh_mod.resolve_and_pin_mesh_host(
-                    str(cand["host"]),
-                    int(cand["port"]),
-                    scheme=str(cand.get("scheme", "http")),
-                )
-                token = None
-                sp = saved_by_id.get(nid)
-                if sp and sp.get("token"):
-                    token, quarantined = mesh_mod._token_allowed_for_pinned(sp, pinned)
-                    if quarantined:
-                        raise ValueError("saved bearer token quarantined due to IP/scheme mismatch")
-                req_model = model if (model and model not in ("auto", "default")) else (cand.get("active_model") or None)
-                return _complete(
-                    cand.get("base_url") or "",
-                    messages,
-                    req_model,
-                    max_tokens,
-                    temperature,
-                    timeout_val,
-                    allow_private_peer=True,
-                    bearer_token=token,
-                    pinned_peer=pinned,
-                )
-            except (OSError, ValueError, RuntimeError, http.client.HTTPException) as exc:
-                last_err = f"{nname}: {_error(exc)}"
-                router.record_failure(nid, last_err)
-                continue
-        raise RuntimeError(f"all serving mesh nodes failed ({last_err})")
-    finally:
-        router.close()
+    router = _get_shared_mesh_router(router_mod)
+    candidates = router.select_candidates(
+        [n for n in (topo.get("nodes") or []) if mesh_mod.is_trusted_mesh_node(n)],
+        messages=messages,
+        requested_model=model or "",
+        route="auto",
+    )
+    if not candidates:
+        if server_url:
+            return _complete(server_url, messages, model, max_tokens, temperature, timeout_val)
+        raise RuntimeError("no healthy serving mesh nodes available")
+    saved_by_id = {sp["id"]: sp for sp in mesh_mod.load_saved_peers()}
+    last_err = ""
+    for cand in candidates:
+        nid = str(cand.get("id") or "")
+        nname = str(cand.get("name") or cand.get("host") or nid)
+        try:
+            pinned = mesh_mod.resolve_and_pin_mesh_host(
+                str(cand["host"]),
+                int(cand["port"]),
+                scheme=str(cand.get("scheme", "http")),
+            )
+            token = None
+            sp = saved_by_id.get(nid)
+            if sp and sp.get("token"):
+                token, quarantined = mesh_mod._token_allowed_for_pinned(sp, pinned)
+                if quarantined:
+                    raise ValueError("saved bearer token quarantined due to IP/scheme mismatch")
+            req_model = model if (model and model not in ("auto", "default")) else (cand.get("active_model") or None)
+            result = _complete(
+                cand.get("base_url") or "",
+                messages,
+                req_model,
+                max_tokens,
+                temperature,
+                timeout_val,
+                allow_private_peer=True,
+                bearer_token=token,
+                pinned_peer=pinned,
+            )
+            router.record_success(
+                nid, prefix_hash=router_mod.compute_prefix_hash(messages), model=req_model or "",
+            )
+            return result
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as exc:
+            last_err = f"{nname}: {_error(exc)}"
+            router.record_failure(nid, last_err)
+            continue
+    raise RuntimeError(f"all serving mesh nodes failed ({last_err})")
 
 
 @functools.lru_cache(maxsize=1)
@@ -604,6 +622,7 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             n_ctx=ctx,
             kv_type=clean_kv,
             model_name=clean_model,
+            allow_fs_probe=False,
         )
         return _clean(_strip_secrets(smod.plan_mesh_split(
             nodes,

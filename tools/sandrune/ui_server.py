@@ -22,12 +22,14 @@ import http.cookies
 import http.server
 import importlib.machinery
 import importlib.util
+import inspect
 import ipaddress
 import json
 import math
 import os
 import re
 import secrets
+import select
 import shlex
 import socket
 import stat
@@ -458,6 +460,19 @@ def _is_loopback_bind_host(host: str) -> bool:
     return _is_loopback_peer(raw)
 
 
+def _peer_half_closed(sock: socket.socket | None) -> bool:
+    """True once the client FIN'd its side (EOF readable, nothing pending) so long polls can stop early."""
+    if sock is None:
+        return False
+    try:
+        readable, _, _ = select.select([sock], [], [], 0.0)
+        if not readable:
+            return False
+        return sock.recv(1, socket.MSG_PEEK) == b""
+    except (OSError, ValueError):
+        return True
+
+
 def _quote_display_path(disp_path: str) -> str:
     if disp_path == "~":
         return "~"
@@ -524,13 +539,44 @@ def sha256_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def _atomic_write_bytes(target: Path, payload: bytes) -> None:
-    try:
-        from . import sandrune_common as _sr_common
-    except ImportError:
-        import sandrune_common as _sr_common
+def _load_sandrune_common() -> Any:
+    """Resolve sandrune_common.py for both package and SourceFileLoader contexts.
 
-    _sr_common.atomic_write_bytes(target, payload, mode=0o644, refuse_symlink=True)
+    Script-loaded installs (test_ui_code_mode.py loads this file by path) have no
+    parent package and no tools dir on sys.path, so fall back to loading the
+    sibling module by file location instead of mutating sys.path globally.
+    """
+    global _SANDRUNE_COMMON_CACHE
+    if _SANDRUNE_COMMON_CACHE is not None:
+        return _SANDRUNE_COMMON_CACHE
+    _sr_common: Any = None
+    try:
+        from . import sandrune_common as _pk_common
+
+        _sr_common = _pk_common
+    except ImportError:
+        try:
+            import sandrune_common as _top_common
+
+            _sr_common = _top_common
+        except ImportError:
+            _sr_common = None
+    if _sr_common is None:
+        sibling = Path(__file__).resolve().parent / "sandrune_common.py"
+        spec = importlib.util.spec_from_file_location("_sandrune_common_sibling", sibling)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot locate sandrune_common.py next to {__file__}")
+        _sr_common = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_sr_common)
+    _SANDRUNE_COMMON_CACHE = _sr_common
+    return _sr_common
+
+
+_SANDRUNE_COMMON_CACHE: Any = None
+
+
+def _atomic_write_bytes(target: Path, payload: bytes) -> None:
+    _load_sandrune_common().atomic_write_bytes(target, payload, mode=0o644, refuse_symlink=True)
 
 
 UI_CSP_HEADER = (
@@ -791,11 +837,13 @@ class LiveProbeProvider:
         models_dir: str | None = None,
         cache_dir: Path | None = None,
         evolve_dir: Path | None = None,
+        control_state_path: Path | None = None,
     ) -> None:
         self.ui_meta = dict(ui_meta)
         self.models_dir = models_dir
         self.cache_dir = cache_dir
         self.evolve_dir = evolve_dir
+        self.control_state_path = control_state_path
         self._cached_vk: Any = None
         self._cached_vk_at: float = 0.0
         self._vk_lock = threading.Lock()
@@ -816,7 +864,12 @@ class LiveProbeProvider:
             if self._router is None:
                 rmod = _load_mesh_router_module()
                 if rmod is not None:
-                    self._router = rmod.MeshRouter()
+                    kwargs: dict[str, Any] = {}
+                    if self.control_state_path is not None and "control_state_path" in inspect.signature(
+                        rmod.MeshRouter.__init__
+                    ).parameters:
+                        kwargs["control_state_path"] = self.control_state_path
+                    self._router = rmod.MeshRouter(**kwargs)
             return self._router
 
     def _get_vulkan(self, tui: Any) -> Any:
@@ -1298,6 +1351,7 @@ class LiveProbeProvider:
             n_ctx=n_ctx,
             kv_type=kv_type,
             model_name=chosen_name,
+            allow_fs_probe=False,
         )
         ctrl = topo.get("control") or {}
         disabled = set(ctrl.get("disabled_nodes") or [])
@@ -1355,27 +1409,12 @@ class LiveProbeProvider:
         except ValueError as exc:
             return 400, {"error": "invalid_node_host", "detail": sanitize_text(exc)}
 
-        ctrl_token: str | None = None
-        for sp in mesh_mod.load_saved_peers():
-            sp_bport = sp.get("beacon_port")
-            sp_port_ok = (int(sp_bport) == bport) if sp_bport is not None else (int(sp.get("port", 8080)) == int(node.get("port", 8080)))
-            if (
-                sp["host"].lower() == str(node["host"]).lower()
-                and str(sp.get("scheme", "http")).lower() == str(node.get("scheme", "http")).lower()
-                and sp_port_ok
-            ):
-                tok, quarantined = mesh_mod._resolve_control_token_for_pinned(sp, pinned)
-                if quarantined:
-                    return 403, {"error": "token_quarantined", "detail": "Saved control token quarantined (IP/scheme mismatch)"}
-                if tok:
-                    ctrl_token = tok
-                    break
-        if not ctrl_token and node.get("is_local"):
-            nmod = _load_mesh_node_module()
-            if nmod is not None:
-                ncfg = nmod.load_node_config()
-                if ncfg.get("control_token"):
-                    ctrl_token = str(ncfg["control_token"])
+        bridge = _load_mesh_bridge_module()
+        ctrl_token, quarantined, token_err = bridge.resolve_control_token_for_node(
+            node, pinned, mesh_mod, node_mod=_load_mesh_node_module()
+        )
+        if quarantined:
+            return 403, {"error": "token_quarantined", "detail": "Saved control token quarantined (IP/scheme mismatch)"}
         if not ctrl_token:
             return 401, {"error": "control_token_required", "detail": "Save node --control-token with `sandrune peers --add` first"}
 
@@ -1426,6 +1465,7 @@ _mesh_import_lock = threading.Lock()
 _mesh_router_lock = threading.Lock()
 _mesh_split_lock = threading.Lock()
 _mesh_node_lock = threading.Lock()
+_mesh_bridge_lock = threading.Lock()
 _mcp_import_lock = threading.Lock()
 
 
@@ -1483,6 +1523,22 @@ def _load_mesh_node_module():
                     spec.loader.exec_module(module)
                     return module
         return None
+
+
+@functools.lru_cache(maxsize=1)
+def _load_mesh_bridge_module() -> Any:
+    """Load the sibling ui_mesh_bridge.py (session store + auto-route helpers); fail closed when absent."""
+    with _mesh_bridge_lock:
+        for directory in _code_mode_search_dirs():
+            path = Path(directory) / "ui_mesh_bridge.py"
+            if path.is_file():
+                spec = importlib.util.spec_from_file_location("_sandrune_ui_mesh_bridge", path)
+                if spec and spec.loader:
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[spec.name] = module
+                    spec.loader.exec_module(module)
+                    return module
+    raise RuntimeError("ui_mesh_bridge.py not found; reinstall the SandRunes python tools")
 
 
 @functools.lru_cache(maxsize=1)
@@ -1545,42 +1601,47 @@ class _SandruneUIHTTPServer(http.server.ThreadingHTTPServer):
         self.tailnet_dns_name: str | None = (
             mesh_mod.detect_self_tailnet_dns() if (self.allow_tailnet and mesh_mod is not None) else None
         )
-        self._session_lock = threading.Lock()
-        self._sessions: dict[str, float] = {}
+        self._tailnet_dns_lock = threading.Lock()
+        self._tailnet_dns_checked_at = time.monotonic()
+        self.token_store = _load_mesh_bridge_module().SessionTokenStore()
         self._shutdown_event = threading.Event()
         super().__init__(server_address, _SandruneUIRequestHandler)
 
-    def make_session_cookie(self) -> str:
-        tok = secrets.token_urlsafe(32)
+    def get_tailnet_dns_name(self) -> str | None:
+        """Return this host's MagicDNS name, re-detecting at most every 60s so a late Tailscale start is honored."""
+        if not self.allow_tailnet:
+            return None
+        if self.tailnet_dns_name is not None:
+            return self.tailnet_dns_name
         now = time.monotonic()
-        with self._session_lock:
-            expired = [k for k, exp in self._sessions.items() if exp <= now]
-            for k in expired:
-                self._sessions.pop(k, None)
-            while len(self._sessions) >= 64:
-                self._sessions.pop(next(iter(self._sessions)), None)
-            self._sessions[tok] = now + 43200.0
-        return tok
+        if now - self._tailnet_dns_checked_at < 60.0:
+            return None
+        with self._tailnet_dns_lock:
+            if self.tailnet_dns_name is not None:
+                return self.tailnet_dns_name
+            if time.monotonic() - self._tailnet_dns_checked_at < 60.0:
+                return None
+            self._tailnet_dns_checked_at = time.monotonic()
+            mesh_mod = _load_mesh_module()
+            if mesh_mod is None:
+                return None
+            try:
+                self.tailnet_dns_name = mesh_mod.detect_self_tailnet_dns()
+            except Exception as exc:
+                print(f"sandrune-ui: tailnet MagicDNS detection failed: {type(exc).__name__}", file=sys.stderr)
+                return None
+            return self.tailnet_dns_name
+
+    def make_session_cookie(self) -> str:
+        return self.token_store.make_cookie()
 
     def verify_session_cookie(self, value: str) -> bool:
-        clean = value.strip()
-        if not clean or not self.auth_token:
+        if not self.auth_token:
             return False
-        now = time.monotonic()
-        with self._session_lock:
-            expired = [k for k, exp in self._sessions.items() if exp <= now]
-            for k in expired:
-                self._sessions.pop(k, None)
-            return any(hmac.compare_digest(clean, active) for active in self._sessions)
+        return self.token_store.verify_cookie(value)
 
     def revoke_session_cookie(self, value: str) -> None:
-        clean = value.strip()
-        if not clean:
-            return
-        with self._session_lock:
-            for active in list(self._sessions):
-                if hmac.compare_digest(clean, active):
-                    self._sessions.pop(active, None)
+        self.token_store.revoke_cookie(value)
 
     def shutdown(self) -> None:
         self._shutdown_event.set()
@@ -1720,7 +1781,8 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         bound_host = str(srv.server_address[0]).strip().lower()
         if h == bound_host:
             return True
-        return bool(srv.tailnet_dns_name and h == srv.tailnet_dns_name)
+        dns_name = srv.get_tailnet_dns_name()
+        return bool(dns_name and h == dns_name)
 
     def _is_tailnet_authenticated(self) -> bool:
         srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
@@ -2148,6 +2210,15 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
         router = srv.provider.get_router()
         self.close_connection = True
+        sub: Any = None
+        if router is not None:
+            try:
+                sub = router.hub.subscribe()
+            except RuntimeError as exc:
+                if "too_many_sse_subscribers" not in str(exc):
+                    raise
+                self._send_json(503, {"error": "too_many_sse_subscribers"})
+                return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -2155,26 +2226,27 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Connection", "close")
         self.end_headers()
-        if router is None:
+        if router is None or sub is None:
             try:
                 self.wfile.write(b"event: snapshot\ndata: {}\n\n")
                 self.wfile.flush()
             except OSError:
                 return
             return
-        sub = router.hub.subscribe()
         try:
             snap = router.hub.snapshot_payload()
             snap["control"] = router.control_state()
             self.wfile.write(b"event: snapshot\ndata: " + json.dumps(snap, ensure_ascii=True).encode("ascii") + b"\n\n")
             self.wfile.flush()
-            while not srv._shutdown_event.is_set():
+            while not srv._shutdown_event.is_set() and not _peer_half_closed(self.connection):
                 try:
-                    ev_type, payload = sub.get(timeout=0.5)
+                    ev_type, payload = sub.get(timeout=5.0)
                     frame = f"event: {ev_type}\ndata: {json.dumps(payload, ensure_ascii=True)}\n\n".encode("ascii")
                     self.wfile.write(frame)
                     self.wfile.flush()
                 except _queue.Empty:
+                    if _peer_half_closed(self.connection):
+                        break
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
         except OSError:
@@ -2197,10 +2269,20 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         if not getattr(srv, "allow_tailnet", False) or not srv.auth_token:
             self._send_json(200, {"ok": True, "auth_required": False})
             return
+        peer_ip = str(self.client_address[0] or "")
+        if srv.token_store.is_throttled(peer_ip):
+            self.close_connection = True
+            self._send_json(
+                403,
+                {"error": "login_throttled", "detail": "Too many failed login attempts; wait 60s", "auth_required": True},
+            )
+            return
         tok = str(body.get("token") or "").strip()
         if not tok or not hmac.compare_digest(tok, srv.auth_token):
+            srv.token_store.record_failure(peer_ip)
             self._send_json(401, {"error": "invalid_token", "auth_required": True})
             return
+        srv.token_store.reset_ip(peer_ip)
         cookie = f"sr_ui_session={srv.make_session_cookie()}; HttpOnly; SameSite=Strict; Path=/"
         self._send_json(200, {"ok": True, "authenticated": True}, extra_headers={"Set-Cookie": cookie})
 
@@ -2416,15 +2498,41 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         resolved_peer: dict[str, Any] | None,
         target: urllib.parse.SplitResult,
         peer_token: str | None,
-    ) -> tuple[http.client.HTTPConnection, dict[str, str]]:
+        router: Any = None,
+        allow_pool: bool = True,
+    ) -> tuple[http.client.HTTPConnection, dict[str, str], Any, bool]:
+        """Open the chat upstream socket and build its request headers.
+
+        A pinned mesh peer borrows a keep-alive connection from the router pool when
+        ``acquire_ex`` is available (``allow_pool=False`` forces a fresh pinned socket for the
+        single stale-socket retry); without ``acquire_ex`` the pinned path stays unpooled. The
+        local path is never pooled. Returns ``(conn, headers, pool, reused)``: ``pool`` is the
+        lender the socket must be handed back to via release/discard, or ``None`` when the
+        caller owns the socket; ``reused`` marks a pooled socket that may have gone stale.
+        """
         req_headers = {"Content-Type": "application/json"}
-        if resolved_peer is not None:
+        pool: Any = None
+        reused = False
+        if resolved_peer:
             mesh_mod = _load_mesh_module()
             if mesh_mod is None:
                 raise RuntimeError("Mesh module unavailable")
             if resolved_peer.get("pinned_ip"):
                 pinned = resolved_peer
-                conn = mesh_mod.open_connection_for_pinned(pinned, timeout_s=60)
+                conn = None
+                acquire_ex = getattr(getattr(router, "pool", None), "acquire_ex", None)
+                if allow_pool and callable(acquire_ex):
+                    got = acquire_ex(pinned, timeout_s=60)
+                    if isinstance(got, tuple):
+                        conn = got[0] if got else None
+                        reused = bool(got[1]) if len(got) > 1 else True
+                    elif got is not None:
+                        conn = got
+                        reused = True
+                    if conn is not None:
+                        pool = router.pool
+                if conn is None:
+                    conn = mesh_mod.open_connection_for_pinned(pinned, timeout_s=60)
             else:
                 conn, pinned = mesh_mod.open_pinned_mesh_connection(
                     str(resolved_peer["host"]),
@@ -2440,7 +2548,43 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             conn = transport(target_host, target.port, timeout=60)
         if peer_token:
             req_headers["Authorization"] = f"Bearer {peer_token}"
-        return conn, req_headers
+        return conn, req_headers, pool, reused
+
+    @staticmethod
+    def _release_chat_upstream(
+        pool: Any,
+        pinned: dict[str, Any] | None,
+        conn: http.client.HTTPConnection | None,
+        response: http.client.HTTPResponse | None,
+        *,
+        reusable: bool,
+    ) -> bool:
+        """Close a finished chat exchange and hand a clean keep-alive socket back to the pool.
+
+        Only a fully consumed body (``reusable=True``) is drained, bounded to 4096 leftover
+        bytes; anything else is discarded so a half-read body never re-enters the pool.
+        """
+        if conn is None:
+            return False
+        clean = False
+        if pool is not None and reusable and response is not None and pinned:
+            try:
+                leftover = b"" if response.isclosed() or response.will_close else response.read(4097)
+                clean = (not response.will_close) and len(leftover) <= 4096
+            except (OSError, http.client.HTTPException):
+                clean = False
+        if response is not None:
+            response.close()
+        last_resp = getattr(conn, "_HTTPConnection__response", None)
+        clean = clean and (last_resp is None or last_resp.isclosed())
+        if pool is not None and pinned:
+            if clean:
+                pool.release(pinned, conn)
+                return True
+            pool.discard(conn)
+            return False
+        conn.close()
+        return False
 
     def _handle_chat_stream(self) -> None:
         if not self._peer_allowed():
@@ -2468,74 +2612,17 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             auto_code = _validate_code_bool(body.get("auto_code"), "auto_code")
             allow_chat = _validate_code_bool(body.get("allow_chat"), "allow_chat")
             allow_mcp = _validate_code_bool(body.get("allow_mcp"), "allow_mcp")
+            if (auto_code or allow_chat or allow_mcp) and not _is_loopback_peer(self.client_address[0]):
+                self.close_connection = True
+                self._send_json(
+                    403,
+                    {"error": "loopback_only", "detail": "Auto Code Mode and MCP execution require a loopback peer"},
+                )
+                return
             history_msgs = self._validate_chat_history_payload(body.get("history"))
             raw_peer_id = body.get("peer_id")
             raw_route = str(body.get("route") or "").strip().lower()
             model_name = _validate_code_model(body.get("model")) or "local"
-            local_url: str | None = None
-            auto_candidates: list[tuple[dict[str, Any], urllib.parse.SplitResult, str | None, str, str, str, str]] = []
-            auto_primary_name = ""
-            if raw_peer_id == "__auto__" or (raw_peer_id in (None, "") and raw_route == "auto"):
-                route_label = "auto"
-                if router is None:
-                    raise ValueError("Smart fleet router unavailable")
-                topo = srv.provider.get_mesh_topology(refresh=False)
-                cands = router.select_candidates(
-                    topo.get("nodes") or [],
-                    messages=history_msgs + [{"role": "user", "content": str(body.get("prompt") or "")}],
-                    requested_model=model_name,
-                    route="default",
-                )
-                if not cands:
-                    raise ValueError("No healthy serving mesh nodes available")
-                mesh_mod = _load_mesh_module()
-                if mesh_mod is None:
-                    raise ValueError("Mesh module unavailable")
-                saved_peers_cache = mesh_mod.load_saved_peers()
-                for cand in cands:
-                    if (auto_code or allow_chat or allow_mcp) and not mesh_mod.is_trusted_mesh_node(cand):
-                        continue
-                    try:
-                        rp = mesh_mod.resolve_and_pin_mesh_host(
-                            str(cand["host"]), int(cand["port"]), scheme=str(cand.get("scheme", "http"))
-                        )
-                    except (KeyError, TypeError, ValueError):
-                        continue
-                    cname = str(cand.get("name", rp["host"]))
-                    clink = str(cand.get("link_mode", "unknown"))
-                    rp["name"] = cname
-                    rp["link_mode"] = clink
-                    ctok: str | None = None
-                    for sp in saved_peers_cache:
-                        if sp["id"] == rp["id"] and sp.get("token"):
-                            tok_ok, quarantined = mesh_mod._token_allowed_for_pinned(sp, rp)
-                            if quarantined:
-                                ctok = None
-                                break
-                            ctok = tok_ok
-                            break
-                    cmodel = str(cand["active_model"]) if (model_name == "local" and cand.get("active_model")) else model_name
-                    auto_candidates.append((rp, urllib.parse.urlsplit(rp["base_url"]), ctok, str(cand.get("id") or rp["id"]), cname, clink, cmodel))
-                if not auto_candidates:
-                    raise ValueError("No eligible trusted serving mesh nodes available")
-                auto_primary_name = auto_candidates[0][4]
-                if len(cands) > 1 and cands[0].get("circuit") and cands[0]["circuit"].get("half_open"):
-                    failover_label = f"half-open->{auto_primary_name}"
-                resolved_peer, target, peer_token, _, _, _, model_name = auto_candidates[0]
-                url = resolved_peer["base_url"]
-            elif raw_peer_id not in (None, ""):
-                if not isinstance(raw_peer_id, str):
-                    raise ValueError("peer_id must be a string")
-                route_label = "peer"
-                resolved_peer = srv.provider.resolve_mesh_peer(
-                    raw_peer_id, trusted_only=(auto_code or allow_chat or allow_mcp)
-                )
-                url = resolved_peer["base_url"]
-                peer_token = resolved_peer.get("token")
-            else:
-                url = _validate_local_server_url(body.get("server_url"), CODE_DEFAULT_SERVER_URL)
-                local_url = url
-            target = urllib.parse.urlsplit(url)
             user_system = (
                 _validate_code_source(body["system"], "system")
                 if body.get("system") not in (None, "")
@@ -2574,6 +2661,66 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 messages.append({"role": "system", "content": user_system})
             messages.extend(history_msgs)
             messages.append({"role": "user", "content": prompt_text})
+            # Routing sees the exact request the upstream receives so KV-prefix affinity in
+            # select_candidates() and _finish_router_call() hashes the same message list.
+            try:
+                bridge_mod = _load_mesh_bridge_module()
+            except RuntimeError as exc:
+                raise _RequestError(503, "mesh_bridge_unavailable", sanitize_text(str(exc))) from exc
+            local_url: str | None = None
+            auto_candidates: list[Any] = []
+            auto_primary_name = ""
+            if raw_peer_id == "__auto__" or (raw_peer_id in (None, "") and raw_route == "auto"):
+                route_label = "auto"
+                if router is None:
+                    raise ValueError("Smart fleet router unavailable")
+                topo = srv.provider.get_mesh_topology(refresh=False)
+                cands = router.select_candidates(
+                    topo.get("nodes") or [],
+                    messages=messages,
+                    requested_model=model_name,
+                    route="default",
+                )
+                if not cands:
+                    raise ValueError("No healthy serving mesh nodes available")
+                mesh_mod = _load_mesh_module()
+                if mesh_mod is None:
+                    raise ValueError("Mesh module unavailable")
+                auto_candidates = bridge_mod.build_auto_route_candidates(
+                    cands, model_name=model_name, mesh_mod=mesh_mod,
+                    trusted_only=True,
+                )
+                if not auto_candidates:
+                    raise ValueError("No eligible trusted serving mesh nodes available")
+                auto_primary_name = auto_candidates[0].name
+                if len(cands) > 1 and cands[0].get("circuit") and cands[0]["circuit"].get("half_open"):
+                    failover_label = f"half-open->{auto_primary_name}"
+                url = auto_candidates[0].pinned["base_url"]
+            elif raw_peer_id not in (None, ""):
+                if not isinstance(raw_peer_id, str):
+                    raise ValueError("peer_id must be a string")
+                route_label = "peer"
+                resolved_peer = srv.provider.resolve_mesh_peer(
+                    raw_peer_id, trusted_only=(auto_code or allow_chat or allow_mcp)
+                )
+                url = resolved_peer["base_url"]
+                peer_token = resolved_peer.get("token")
+            else:
+                url = _validate_local_server_url(body.get("server_url"), CODE_DEFAULT_SERVER_URL)
+                local_url = url
+            target = urllib.parse.urlsplit(url)
+            node_id_tel = str(resolved_peer.get("id") if resolved_peer else "local")
+            node_name_tel = str(resolved_peer.get("name", resolved_peer.get("host")) if resolved_peer else "Local")
+            link_tel = str(resolved_peer.get("link_mode", "self") if resolved_peer else "self")
+            single_cand = bridge_mod.AutoRouteCandidate(
+                pinned=resolved_peer or {},
+                target=target,
+                token=peer_token,
+                node_id=node_id_tel,
+                name=node_name_tel,
+                link_mode=link_tel,
+                model=model_name,
+            )
         except _RequestError as exc:
             self._send_json(exc.status_code, exc.payload)
             return
@@ -2596,9 +2743,6 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         call_comp_toks = 0
         call_prompt_toks = 0
         call_cached_toks = 0
-        node_id_tel = str(resolved_peer.get("id") if resolved_peer else "local")
-        node_name_tel = str(resolved_peer.get("name", resolved_peer.get("host")) if resolved_peer else "Local")
-        link_tel = str(resolved_peer.get("link_mode", "self") if resolved_peer else "self")
         if router is not None:
             call_id = router.hub.start_call(
                 route=route_label,
@@ -2612,70 +2756,101 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 failover=failover_label,
                 prompt_preview=prompt_text[:96],
             )
+        # Routed (pinned peer / auto) calls share the fleet concurrency gate; the local path is ungated.
+        gate = getattr(router, "gate", None) if (router is not None and route_label != "local") else None
+        gate_held = False
+        if gate is not None:
+            gate_held = bool(gate.acquire(priority="P0", timeout_s=30.0))
+            if not gate_held:
+                if call_id is not None:
+                    router.hub.finish_call(call_id, status=503, error="router concurrency queue timed out")
+                    call_id = None
+                self.close_connection = True
+                self._send_json(503, {"error": "router_busy", "detail": "Smart fleet router concurrency queue timed out"})
+                return
         try:
             for turn_idx in range(1, turns_limit + 1):
                 turn_chunks: list[str] = []
-                cand_plan = (
+                cand_plan: list[Any] = (
                     auto_candidates
                     if (route_label == "auto" and not streaming and auto_candidates)
-                    else [(resolved_peer, target, peer_token, node_id_tel, node_name_tel, link_tel, model_name)]
+                    else [single_cand]
                 )
                 conn = None
                 response = None
+                pool: Any = None
+                pool_pinned: dict[str, Any] | None = None
                 last_fail_code = 502
                 last_fail_msg = "Expected llama-server SSE"
-                for c_idx, (c_rp, c_target, c_tok, c_nid, c_name, c_link, c_model) in enumerate(cand_plan):
+                for c_idx, cand in enumerate(cand_plan):
+                    c_pinned = cand.pinned or None
                     payload = json.dumps({
-                        "model": c_model,
+                        "model": cand.model,
                         "messages": messages, "temperature": 0.2, "stream": True,
                         "stream_options": {"include_usage": True},
                     })
-                    try:
-                        c_conn, c_headers = self._open_chat_upstream(c_rp, c_target, c_tok)
-                    except RuntimeError as exc:
-                        if route_label == "auto" and not streaming and c_idx + 1 < len(cand_plan):
-                            if router is not None:
-                                router.record_failure(c_nid, str(exc))
-                            continue
-                        if streaming:
-                            self._chat_event({"error": sanitize_text(str(exc))})
-                        else:
-                            self._send_json(500, {"error": "mesh_unavailable", "detail": sanitize_text(str(exc))})
-                        return
-                    except ValueError as exc:
-                        if streaming:
-                            self._chat_event({"error": sanitize_text(str(exc))})
-                        else:
-                            self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
-                        return
-                    try:
-                        c_conn.request("POST", "/v1/chat/completions", payload, c_headers)
-                        c_resp = c_conn.getresponse()
-                        if c_resp.status == 200 and c_resp.headers.get_content_type() == "text/event-stream":
-                            conn = c_conn
-                            response = c_resp
-                            resolved_peer, target, peer_token = c_rp, c_target, c_tok
-                            node_id_tel, node_name_tel, link_tel, model_name = c_nid, c_name, c_link, c_model
-                            if route_label == "auto" and c_idx > 0:
-                                failover_label = f"{auto_primary_name}->{c_name}"
+                    c_conn: http.client.HTTPConnection | None = None
+                    c_resp: http.client.HTTPResponse | None = None
+                    c_pool: Any = None
+                    c_reused = False
+                    c_failed = False
+                    for c_attempt in (1, 2):
+                        try:
+                            c_conn, c_headers, c_pool, c_reused = self._open_chat_upstream(
+                                c_pinned, cand.target, cand.token, router=router, allow_pool=(c_attempt == 1),
+                            )
+                        except RuntimeError as exc:
+                            if route_label == "auto" and not streaming and c_idx + 1 < len(cand_plan):
+                                if router is not None:
+                                    router.record_failure(cand.node_id, str(exc))
+                                c_failed = True
+                                break
+                            if streaming:
+                                self._chat_event({"error": sanitize_text(str(exc))})
+                            else:
+                                self._send_json(500, {"error": "mesh_unavailable", "detail": sanitize_text(str(exc))})
+                            return
+                        except ValueError as exc:
+                            if streaming:
+                                self._chat_event({"error": sanitize_text(str(exc))})
+                            else:
+                                self._send_json(400, {"error": "invalid_request", "detail": sanitize_text(str(exc))})
+                            return
+                        try:
+                            c_conn.request("POST", "/v1/chat/completions", payload, c_headers)
+                            c_resp = c_conn.getresponse()
                             break
-                        last_fail_msg = f"Expected llama-server SSE, got HTTP {c_resp.status}"
-                        last_fail_code = 502
-                        c_resp.close()
-                        c_conn.close()
-                        if c_resp.status >= 500 and router is not None:
-                            router.record_failure(c_nid, f"HTTP {c_resp.status}")
-                        if route_label == "auto" and not streaming and c_resp.status >= 500 and c_idx + 1 < len(cand_plan):
-                            continue
-                        break
-                    except (OSError, http.client.HTTPException) as exc:
-                        c_conn.close()
-                        if router is not None:
-                            router.record_failure(c_nid, type(exc).__name__)
-                        last_fail_msg = f"Upstream error ({type(exc).__name__})"
+                        except (OSError, http.client.HTTPException) as exc:
+                            # An idle pooled keep-alive socket may have been closed by the peer. Before any
+                            # response headers exist nothing reached the browser, so one fresh retry is safe.
+                            self._release_chat_upstream(c_pool, c_pinned, c_conn, None, reusable=False)
+                            c_conn, c_pool = None, None
+                            if c_reused and c_attempt == 1:
+                                continue
+                            if router is not None:
+                                router.record_failure(cand.node_id, type(exc).__name__)
+                            last_fail_msg = f"Upstream error ({type(exc).__name__})"
+                            c_failed = True
+                            break
+                    if c_failed:
                         if route_label == "auto" and not streaming and c_idx + 1 < len(cand_plan):
                             continue
                         break
+                    if c_resp.status == 200 and c_resp.headers.get_content_type() == "text/event-stream":
+                        conn, response, pool, pool_pinned = c_conn, c_resp, c_pool, c_pinned
+                        resolved_peer, target, peer_token = c_pinned, cand.target, cand.token
+                        node_id_tel, node_name_tel, link_tel, model_name = cand.node_id, cand.name, cand.link_mode, cand.model
+                        if route_label == "auto" and c_idx > 0:
+                            failover_label = f"{auto_primary_name}->{cand.name}"
+                        break
+                    last_fail_msg = f"Expected llama-server SSE, got HTTP {c_resp.status}"
+                    last_fail_code = 502
+                    self._release_chat_upstream(c_pool, c_pinned, c_conn, c_resp, reusable=False)
+                    if c_resp.status >= 500 and router is not None:
+                        router.record_failure(cand.node_id, f"HTTP {c_resp.status}")
+                    if route_label == "auto" and not streaming and c_resp.status >= 500 and c_idx + 1 < len(cand_plan):
+                        continue
+                    break
 
                 if conn is None or response is None:
                     if streaming:
@@ -2684,65 +2859,67 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                         self._send_json(last_fail_code, {"error": "upstream_error", "detail": last_fail_msg})
                     return
 
+                stream_ok = False
                 try:
-                    with response:
-                        if not streaming:
-                            self.close_connection = True
-                            self.send_response(200)
-                            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                            self.send_header("Cache-Control", "no-store")
-                            self.send_header("X-Content-Type-Options", "nosniff")
-                            self.send_header("X-Frame-Options", "DENY")
-                            self.send_header("Referrer-Policy", "no-referrer")
-                            self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
-                            self.send_header("Connection", "close")
-                            self.end_headers()
-                            streaming = True
-                            if auto_code and session_key is not None:
-                                self._chat_event({"auto_code": True, "session_id": session_key})
-                        while True:
-                            if time.monotonic() > stream_deadline:
-                                raise ValueError("Chat stream exceeded wall-clock deadline")
-                            line = response.readline(CODE_MAX_BODY_BYTES + 1)
-                            if not line or len(line) > CODE_MAX_BODY_BYTES:
-                                raise ValueError("Incomplete or oversized event")
-                            stream_bytes += len(line)
-                            if stream_bytes > max_stream_bytes:
-                                raise ValueError("Chat stream exceeded total byte cap")
-                            if not line.startswith(b"data:"):
-                                continue
-                            data = line[5:].strip()
-                            if data == b"[DONE]":
-                                break
-                            event = json.loads(data, parse_constant=_reject_json_constant)
-                            if not isinstance(event, dict) or "error" in event:
-                                raise ValueError("Invalid chat event")
-                            choices = event.get("choices")
-                            if not isinstance(choices, list):
-                                raise ValueError("Missing chat choices")
-                            delta = choices[0].get("delta", {}) if choices else {}
-                            # Forward text only, never raw tool calls or executable instructions.
-                            out = {k: delta[k] for k in ("reasoning_content", "content") if isinstance(delta.get(k), str)}
-                            if "content" in out:
-                                if call_ttft_ms is None:
-                                    call_ttft_ms = (time.monotonic() - call_t0) * 1000.0
-                                turn_chunks.append(out["content"])
-                                call_comp_toks += 1
-                            elif "reasoning_content" in out and call_ttft_ms is None:
+                    if not streaming:
+                        self.close_connection = True
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("X-Frame-Options", "DENY")
+                        self.send_header("Referrer-Policy", "no-referrer")
+                        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        streaming = True
+                        if auto_code and session_key is not None:
+                            self._chat_event({"auto_code": True, "session_id": session_key})
+                    while True:
+                        if time.monotonic() > stream_deadline:
+                            raise ValueError("Chat stream exceeded wall-clock deadline")
+                        line = response.readline(CODE_MAX_BODY_BYTES + 1)
+                        if not line or len(line) > CODE_MAX_BODY_BYTES:
+                            raise ValueError("Incomplete or oversized event")
+                        stream_bytes += len(line)
+                        if stream_bytes > max_stream_bytes:
+                            raise ValueError("Chat stream exceeded total byte cap")
+                        if not line.startswith(b"data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == b"[DONE]":
+                            stream_ok = True
+                            break
+                        event = json.loads(data, parse_constant=_reject_json_constant)
+                        if not isinstance(event, dict) or "error" in event:
+                            raise ValueError("Invalid chat event")
+                        choices = event.get("choices")
+                        if not isinstance(choices, list):
+                            raise ValueError("Missing chat choices")
+                        delta = choices[0].get("delta", {}) if choices else {}
+                        # Forward text only, never raw tool calls or executable instructions.
+                        out = {k: delta[k] for k in ("reasoning_content", "content") if isinstance(delta.get(k), str)}
+                        if "content" in out:
+                            if call_ttft_ms is None:
                                 call_ttft_ms = (time.monotonic() - call_t0) * 1000.0
-                            usage = event.get("usage") or {}
-                            if isinstance(usage.get("completion_tokens"), int):
-                                out["completion_tokens"] = usage["completion_tokens"]
-                                call_comp_toks = usage["completion_tokens"]
-                            if isinstance(usage.get("prompt_tokens"), int):
-                                call_prompt_toks = usage["prompt_tokens"]
-                            pdet = usage.get("prompt_tokens_details")
-                            if isinstance(pdet, dict) and isinstance(pdet.get("cached_tokens"), int):
-                                call_cached_toks = pdet["cached_tokens"]
-                            if out:
-                                self._chat_event(out)
+                            turn_chunks.append(out["content"])
+                            call_comp_toks += 1
+                        elif "reasoning_content" in out and call_ttft_ms is None:
+                            call_ttft_ms = (time.monotonic() - call_t0) * 1000.0
+                        usage = event.get("usage") or {}
+                        if isinstance(usage.get("completion_tokens"), int):
+                            out["completion_tokens"] = usage["completion_tokens"]
+                            call_comp_toks = usage["completion_tokens"]
+                        if isinstance(usage.get("prompt_tokens"), int):
+                            call_prompt_toks = usage["prompt_tokens"]
+                        pdet = usage.get("prompt_tokens_details")
+                        if isinstance(pdet, dict) and isinstance(pdet.get("cached_tokens"), int):
+                            call_cached_toks = pdet["cached_tokens"]
+                        if out:
+                            self._chat_event(out)
                 finally:
-                    conn.close()
+                    # Only a fully consumed body goes back to the pool (after a bounded leftover drain).
+                    self._release_chat_upstream(pool, pool_pinned, conn, response, reusable=stream_ok)
 
                 if not auto_code:
                     call_id = self._finish_router_call(
@@ -2826,6 +3003,14 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 messages.append({"role": "user", "content": obs_msg})
                 if turn_idx < turns_limit:
                     self._chat_event({"turn_reset": turn_idx + 1})
+            # Every upstream turn succeeded; close the ledger entry as 200 so finally: does not log a 502.
+            call_id = self._finish_router_call(
+                router, call_id, node_id_tel=node_id_tel, node_name_tel=node_name_tel,
+                model_name=model_name, link_tel=link_tel, failover_label=failover_label,
+                call_t0=call_t0, call_ttft_ms=call_ttft_ms,
+                call_prompt_toks=call_prompt_toks, call_comp_toks=call_comp_toks,
+                call_cached_toks=call_cached_toks, messages=messages,
+            )
             self._chat_event({"error": "maximum turns reached", "done": True, "used_code": steps_run > 0})
         except (OSError, http.client.HTTPException, ValueError, AttributeError, RecursionError) as exc:
             # Neither diagnostics nor logs may include transcript text.
@@ -2838,6 +3023,8 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             except OSError:
                 return  # Browser disconnected.
         finally:
+            if gate_held and gate is not None:
+                gate.release()
             if router is not None and call_id is not None:
                 router.hub.finish_call(call_id, status=502, error="stream ended or failed")
             if ephemeral_session and code_mod is not None and session_key is not None:
@@ -2904,6 +3091,7 @@ def create_ui_server(
     evolve_dir: Path | None = None,
     allow_tailnet: bool = False,
     auth_token: str | None = None,
+    control_state_path: Path | None = None,
 ) -> tuple[_SandruneUIHTTPServer, dict[str, Any]]:
     """Fail-closed constructor: requires verified opt-in UI installation before binding."""
     clean_host = validate_host(host)
@@ -2954,6 +3142,7 @@ def create_ui_server(
         models_dir=models_dir,
         cache_dir=cache_dir,
         evolve_dir=evolve_dir,
+        control_state_path=control_state_path,
     )
     httpd = _SandruneUIHTTPServer(
         (clean_host, clean_port),
@@ -2981,6 +3170,7 @@ def serve_ui(
         models_dir=models_dir,
         allow_tailnet=allow_tailnet,
         auth_token=auth_token,
+        control_state_path=Path.home() / ".config" / "sandrune" / "mesh_control.json",
     )
     bound_host, bound_port = httpd.server_address[:2]
     host_disp = f"[{bound_host}]" if ":" in str(bound_host) else str(bound_host)

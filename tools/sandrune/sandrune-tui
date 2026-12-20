@@ -1455,6 +1455,95 @@ def collect_mesh_snapshot(timeout_s: float = 0.6) -> dict[str, Any] | None:
     return None
 
 
+def _mesh_control_path() -> Path:
+    return Path.home() / ".config" / "sandrune" / "mesh_control.json"
+
+
+def _load_mesh_control_disabled() -> set[str]:
+    """Load the persisted drain set shared with MeshRouter (missing/corrupt file starts clean)."""
+    try:
+        with open(_mesh_control_path(), "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+    except (OSError, ValueError):
+        return set()
+    dn = saved.get("disabled_nodes") if isinstance(saved, dict) else None
+    if not isinstance(dn, list):
+        return set()
+    return {str(x) for x in dn if isinstance(x, str) and x}
+
+
+def _save_mesh_control_disabled(ids: set[str]) -> bool:
+    """Atomically persist the drain set (0600) while preserving other control keys (route_overrides)."""
+    path = _mesh_control_path()
+    saved: dict[str, Any] = {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            saved = loaded
+    except (OSError, ValueError):
+        pass
+    saved["disabled_nodes"] = sorted(ids)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(saved, fh, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def _sync_drain_remote(node_id: str, disabled: bool) -> list[str]:
+    """Best-effort 0.5s loopback POST of a drain toggle to the router and UI server control APIs.
+
+    Returns the labels of endpoints that accepted the change; connection errors are ignored.
+    """
+    import ipaddress
+    import urllib.parse
+
+    body = json.dumps({"action": "drain", "node_id": node_id, "disabled": bool(disabled)}).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    targets = [
+        ("router", os.environ.get("SANDRUNE_ROUTER_URL") or "http://127.0.0.1:8088", "/v1/mesh/control"),
+        ("ui", "http://127.0.0.1:8090", "/api/mesh/control"),
+    ]
+    synced: list[str] = []
+    for label, base, api_path in targets:
+        conn: http.client.HTTPConnection | None = None
+        try:
+            parts = urllib.parse.urlsplit(base)
+            host = (parts.hostname or "").strip().lower()
+            if host and host != "localhost":
+                ip = ipaddress.ip_address(host.split("%", 1)[0])
+                if not (ip.is_loopback or ip.is_private):
+                    continue
+            elif not host:
+                continue
+            port = parts.port or 80
+            conn = http.client.HTTPConnection(host, port, timeout=0.5)
+            conn.request("POST", parts.path.rstrip("/") + api_path, body, headers)
+            resp = conn.getresponse()
+            resp.read()
+            if 200 <= resp.status < 300:
+                synced.append(f"{label}:{port}")
+        except (OSError, ValueError, http.client.HTTPException):
+            continue
+        finally:
+            if conn is not None:
+                conn.close()
+    return synced
+
+
 def _filter_mesh_nodes(
     mesh_data: dict[str, Any] | None,
     role_filter: str = "all",
@@ -3219,7 +3308,9 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
     list_offset = 0
     status_msg = ""
     mesh_filter = "all"
-    drained_ids: set[str] = set()
+    drained_ids: set[str] = _load_mesh_control_disabled()
+    if view == "mesh" and snap.mesh is None:
+        snap.mesh = collect_mesh_snapshot(timeout_s=0.6)
 
     popup_title: str | None = None
     popup_body: str = ""
@@ -3232,7 +3323,9 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
         cm.poll_speech()
         now = time.monotonic()
         if not cm.listening and popup_title is None and (now - last_refresh) >= interval:
+            prev_mesh = snap.mesh
             snap = collect_snapshot(models_dir, cached_vulkan=snap.vulkan)
+            snap.mesh = collect_mesh_snapshot(timeout_s=0.6) if view == "mesh" else prev_mesh
             last_refresh = now
             if view == "models" and snap.models:
                 selected = min(selected, len(snap.models) - 1)
@@ -3322,6 +3415,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
                         stdscr, snap, selected, list_offset, status_msg,
                         view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct,
                         paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5),
+                        mesh_filter=mesh_filter, drained_ids=drained_ids,
                     )
                     draw_code_mode_overlay(stdscr, cm)
                     stdscr.refresh()
@@ -3373,12 +3467,16 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             if mnodes:
                 cur_n = mnodes[min(selected, len(mnodes) - 1)]
                 nid = str(cur_n.get("id") or "")
+                is_now_drained = nid not in drained_ids
                 if nid in drained_ids:
                     drained_ids.discard(nid)
-                    status_msg = f"enabled {cur_n.get('name')}"
                 elif nid:
                     drained_ids.add(nid)
-                    status_msg = f"drained {cur_n.get('name')}"
+                if nid:
+                    saved = _save_mesh_control_disabled(drained_ids)
+                    synced = bool(_sync_drain_remote(nid, is_now_drained))
+                    note = " (synced)" if synced else (" (saved locally)" if saved else " (not saved)")
+                    status_msg = ("drained " if is_now_drained else "enabled ") + f"{cur_n.get('name')}{note}"
         elif view == "mesh" and ch in (10, 13, curses.KEY_ENTER):
             mnodes = _filter_mesh_nodes(snap.mesh, mesh_filter)
             if mnodes:
@@ -3403,6 +3501,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
                     stdscr, snap, selected, list_offset, status_msg,
                     view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct,
                     paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5),
+                    mesh_filter=mesh_filter, drained_ids=drained_ids,
                 )
                 stdscr.refresh()
                 cm.manifest, cm.error = load_code_mode_manifest()
@@ -3448,9 +3547,9 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
             status_msg = "refreshing..."
             draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5), mesh_filter=mesh_filter, drained_ids=drained_ids)
             stdscr.refresh()
+            prev_mesh = snap.mesh
             snap = collect_snapshot(models_dir, cached_vulkan=None)
-            if view == "mesh":
-                snap.mesh = collect_mesh_snapshot(timeout_s=0.6)
+            snap.mesh = collect_mesh_snapshot(timeout_s=0.6) if view == "mesh" else prev_mesh
             last_refresh = time.monotonic()
             selected = 0
             cm.manifest = None
@@ -3472,7 +3571,7 @@ def _run_dashboard(stdscr, models_dir, interval, initial_view, theme, cm):
                 status_msg = ""
         elif ch in (ord("d"), ord("D")):
             status_msg = "running sandrune doctor..."
-            draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5))
+            draw_dashboard(stdscr, snap, selected, list_offset, status_msg, view=view, wave_mode=wave_mode, phase=phase, candidate_pct=candidate_pct, paused=wave_paused, previous=previous, blend=min(1.0, (phase - changed) / 1.5), mesh_filter=mesh_filter, drained_ids=drained_ids)
             stdscr.refresh()
             popup_title = "sandrune doctor"
             popup_body = run_sandrune_subcmd(snap.sandrune_cli, ["doctor"])
