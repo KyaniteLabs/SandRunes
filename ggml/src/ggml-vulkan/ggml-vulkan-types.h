@@ -1342,6 +1342,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_diag[3];
     vk_pipeline pipeline_clamp[3];
     vk_pipeline pipeline_sqr[3];
+    vk_pipeline pipeline_relu_sqr[3];
     vk_pipeline pipeline_sqrt[3];
     vk_pipeline pipeline_sin[3];
     vk_pipeline pipeline_cos[3];
@@ -1975,6 +1976,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     bool fused_scale_silu {};
+    bool fused_relu_sqr {};
     bool fused_ssm_conv_gate {};
     ssm_conv_state_fusion_mode fused_ssm_conv_state_mode {SSM_CONV_STATE_NONE};
     bool fused_gdn_prologue {};
