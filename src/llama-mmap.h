@@ -56,6 +56,14 @@ struct llama_mmap {
     size_t size() const;
     void * addr() const;
 
+    // Sandrune Zero-Bounce UMA: hint the kernel to drop its page-cache copy of
+    // [offset, offset + size) of this read-only file-backed mapping. Only the
+    // fragments still mapped by this object are touched; the mapping itself stays
+    // valid (later reads fault the pages back in from the file). Call before
+    // posix_fadvise(POSIX_FADV_DONTNEED): fadvise alone cannot evict pages the
+    // process still has mapped. No-op where madvise(MADV_DONTNEED) is unavailable.
+    void evict_range(size_t offset, size_t size);
+
     void unmap_fragment(size_t first, size_t last);
 
     static const bool SUPPORTED;

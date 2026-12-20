@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -218,6 +219,44 @@ static void check_mmap(testing & t, const std::filesystem::path & path) {
     }
 }
 
+// Sandrune Zero-Bounce UMA: evict_range() drops page-cache-backed pages of a read-only
+// file-backed mapping without invalidating it. The mapping must stay usable (later reads
+// fault back in from the file) and unaligned/oversized/out-of-range requests must be
+// clamped page-wise rather than crash.
+static void check_mmap_evict(testing & t, const std::filesystem::path & path) {
+    if (!llama_mmap::SUPPORTED) {
+        return;
+    }
+
+    llama_file file(path.string().c_str(), "rb");
+    llama_mmap mapping(&file, 0, false);
+    const auto * data = static_cast<const uint8_t *>(mapping.addr());
+    if (!t.assert_true("mapping has an address", data != nullptr)) {
+        return;
+    }
+
+    // unaligned offset and size: interior-aligned via align_range(), mapping stays valid
+    mapping.evict_range(1, test_io_size + 3);
+    t.assert_true("read after unaligned eviction", matches(data + 1, 1, test_io_size + 3));
+    t.assert_true("byte before unaligned eviction intact", matches(data, 0, 1));
+
+    // whole mapping
+    mapping.evict_range(0, mapping.size());
+    t.assert_true("first byte after whole eviction", matches(data, 0, 1));
+    t.assert_true("last bytes after whole eviction", matches(data + test_file_size - 31, test_file_size - 31, 31));
+
+    // zero size, past-the-end offset, and size overflow must be safe no-ops / clamped
+    mapping.evict_range(0, 0);
+    mapping.evict_range(mapping.size() + 4096, 4096);
+    mapping.evict_range(mapping.size() - 1, 8192); // clamped to the mapping
+    mapping.evict_range(mapping.size() - 1, std::numeric_limits<size_t>::max()); // overflow-safe clamp
+
+    // evicting an already-unmapped tail is a safe no-op
+    mapping.unmap_fragment(test_file_size - 2 * 1024 * 1024, test_file_size);
+    mapping.evict_range(0, mapping.size());
+    t.assert_true("read after eviction over unmap", matches(data, 0, 1));
+}
+
 int main() {
     testing t;
     temporary_file test_file;
@@ -228,5 +267,6 @@ int main() {
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
+    t.test("llama_mmap.evict_range", [&] (testing & t) { check_mmap_evict(t, test_file.path); });
     return t.summary();
 }
