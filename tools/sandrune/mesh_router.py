@@ -1684,9 +1684,12 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
         if srv.auth_throttle.is_throttled(peer_ip):
             return 403, {"error": "auth_throttled"}
         auth = (self.headers.get("Authorization") or "").strip()
-        if not auth.startswith("Bearer "):
-            return 401, {"error": "unauthorized"}
-        provided = auth[7:].strip()
+        if auth.startswith("Bearer "):
+            provided = auth[7:].strip()
+        else:
+            provided = (self.headers.get("x-api-key") or "").strip()
+            if not provided:
+                return 401, {"error": "unauthorized"}
         if not provided or not hmac.compare_digest(provided, srv.auth_token):
             srv.auth_throttle.record_failure(peer_ip)
             return 401, {"error": "unauthorized"}
