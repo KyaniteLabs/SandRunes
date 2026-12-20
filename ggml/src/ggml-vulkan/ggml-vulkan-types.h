@@ -1558,6 +1558,7 @@ struct vk_device_struct {
 
     bool disable_fusion;
     bool disable_moe_reduce_fusion;
+    bool enable_gdn_cache_fusion;
     bool disable_fwht_mul_fusion;
     bool disable_fwht_vec;
     bool disable_fwht_scale_fusion;
@@ -1986,6 +1987,9 @@ struct ggml_backend_vk_context {
     bool fused_ssm_conv_gate {};
     ssm_conv_state_fusion_mode fused_ssm_conv_state_mode {SSM_CONV_STATE_NONE};
     bool fused_gdn_prologue {};
+    // GATED_DELTA_NET + CPY (Metal GDN_CACHE): the trailing cpy's cache view receives the state
+    // snapshots directly from the gdn dispatch, so the cpy is elided. See ggml_vk_can_fuse_gdn_cache.
+    const ggml_tensor * gdn_cache_dst {};
     bool fused_mul_fwht {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     norm_fusion_mode fused_norm_mode {NORM_FUSION_NONE};
