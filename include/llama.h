@@ -370,6 +370,10 @@ extern "C" {
         // optional explicit paths replacing ambient env vars (NULL = fallback to env)
         const char * engram_path;       // overrides KYANITE_ENGRAM_PATH / LFM2_ENGRAM_ADAPTER
         const char * loop_adapter_path; // overrides LFM2_LOOP_ADAPTER / MINICPM5_LOOP_ADAPTER
+
+        // bounded direct-I/O LRU cache cap in bytes for TENSOR_READ_LAZY PLE tables
+        // (default: 64 MiB; 0 = legacy unbounded mmap)
+        size_t ple_memory_bytes;
     };
 
     struct llama_sampler_seq_config {

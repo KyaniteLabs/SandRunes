@@ -1299,7 +1299,11 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
     return ggml_backend_dev_buffer_type(cpu_dev);
 }
 
-bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
+bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w, bool * out_is_direct) {
+    if (out_is_direct) {
+        *out_is_direct = false;
+    }
+
     if (mode == LLAMA_LAZY_MODE_OFF) {
         return false;
     }
@@ -1308,6 +1312,22 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
     if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
         return false;
+    }
+
+    const bool use_direct = (ple_memory_bytes > 0 && ple_cache_supported);
+    if (use_direct) {
+        if (out_is_direct) {
+            *out_is_direct = true;
+        }
+        if (w) {
+            direct_ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
+            direct_tensors.insert(name);
+
+            LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) routed to bounded direct-I/O PLE cache (cap = %.2f MiB, no mmap)\n",
+                    __func__, name.c_str(), ggml_nbytes(t)/1024/1024,
+                    static_cast<double>(ple_memory_bytes) / (1024.0 * 1024.0));
+        }
+        return true;
     }
 
     if (!llama_mmap::SUPPORTED) {
@@ -1332,9 +1352,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
+    bool is_direct_ple = false;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
+        const ctx_key key { buft, is_lazy, is_direct_ple };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
@@ -1616,7 +1637,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     if (flags & TENSOR_READ_LAZY) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
-        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()), &is_direct_ple);
     }
 
     ggml_tensor t_meta = *cur;
@@ -1706,12 +1727,31 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 }
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
-    // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
+    // note: mmap-lazy reads also require mmap; direct-I/O PLE cache tensors do NOT require mmap
     if (use_mmap || lazy.any()) {
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
         for (uint32_t idx = 0; idx < files.size(); idx++) {
             const auto & file = files[idx];
+
+            // skip mmap completely for shards that only hold direct-cached PLE tensors
+            const auto & direct_r = lazy.direct_for_file(idx);
+            bool direct_only = !direct_r.empty();
+            if (direct_only) {
+                for (const auto & it : weights_map) {
+                    if (it.second.idx == idx && !lazy.is_direct_name(it.first)) {
+                        direct_only = false;
+                        break;
+                    }
+                }
+            }
+            if (direct_only) {
+                LLAMA_LOG_INFO("%s: skipping mmap for direct-cached PLE shard %s\n",
+                        __func__, file->path().c_str());
+                mappings.emplace_back(nullptr);
+                mmaps_used.emplace_back(0, 0);
+                continue;
+            }
 
             bool is_numa = false;
 
@@ -1726,8 +1766,13 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
 
             const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
 
+            llama_mmap::ranges combined_lazy = lazy.for_file(idx);
+            if (!direct_r.empty()) {
+                combined_lazy.insert(combined_lazy.end(), direct_r.begin(), direct_r.end());
+            }
+
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
-                    lazy.for_file(idx));
+                    combined_lazy);
             mmaps_used.emplace_back(mapping->size(), 0);
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
@@ -1787,6 +1832,9 @@ static mapping_ranges sub_ranges(const mapping_ranges & a, const mapping_ranges 
 
 std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_ranges(uint32_t idx, ggml_context * ctx) const {
     GGML_ASSERT(idx < mappings.size());
+    if (!mappings.at(idx)) {
+        return {};
+    }
 
     // data of this context, and data of the other contexts that share the same file
     // a weight that is mapped in several contexts (e.g. the token embedding) is not foreign data
@@ -1821,7 +1869,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
 }
 
 void llama_model_loader::unmap_weight(const llama_tensor_weight & w) const {
-    if (!use_mmap) { return; }
+    if (!use_mmap || !mappings.at(w.idx)) { return; }
     mappings.at(w.idx)->unmap_fragment(w.offs, w.offs + ggml_nbytes(w.tensor));
 }
 
@@ -1830,7 +1878,7 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
 
     const void * data = buf;
 
-    if (use_mmap) {
+    if (use_mmap && w.idx < mappings.size() && mappings.at(w.idx)) {
         data = (const uint8_t *) mappings.at(w.idx)->addr() + w.offs + offs;
     } else {
         GGML_ASSERT(buf != nullptr);
@@ -2032,6 +2080,11 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        if (lazy.is_direct(cur)) {
+            size_done += n_size;
+            continue;
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 
@@ -2244,13 +2297,21 @@ bool llama_model_loader::load_all_data(
         // (use_direct_io) and CPU-resident lookups reading straight from the mapping all skip it.
         if (uma_evict_ok && (use_mmap || lazy.any())) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
-                const auto & mmap_used = mmaps_used.at(idx);
                 auto & mapping = mappings.at(idx);
+                if (!mapping) {
+                    continue;
+                }
+                const auto & mmap_used = mmaps_used.at(idx);
                 if (mmap_used.first > 0) {
                     mapping->evict_range(0, mmap_used.first);
                 }
                 if (mmap_used.second != 0) {
                     mapping->evict_range(mmap_used.second, mapping->size() - mmap_used.second);
+                }
+                for (const auto & dr : lazy.direct_for_file(idx)) {
+                    if (dr.second > dr.first) {
+                        mapping->evict_range(dr.first, dr.second - dr.first);
+                    }
                 }
             }
         }
@@ -2258,11 +2319,19 @@ bool llama_model_loader::load_all_data(
         // unmap offloaded tensors and metadata (also release non-lazy file mappings when only lazy tensors used mmap)
         if (use_mmap || lazy.any()) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
-                const auto & mmap_used = mmaps_used.at(idx);
                 auto & mapping = mappings.at(idx);
+                if (!mapping) {
+                    continue;
+                }
+                const auto & mmap_used = mmaps_used.at(idx);
                 mapping->unmap_fragment(0, mmap_used.first);
                 if (mmap_used.second != 0) {
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
+                }
+                for (const auto & dr : lazy.direct_for_file(idx)) {
+                    if (dr.second > dr.first) {
+                        mapping->unmap_fragment(dr.first, dr.second);
+                    }
                 }
             }
         }
@@ -2288,6 +2357,15 @@ bool llama_model_loader::load_all_data(
                             if (rc != 0) {
                                 LLAMA_LOG_WARN("%s: posix_fadvise(POSIX_FADV_DONTNEED) failed on fd=%d off=%zu len=0: %s\n",
                                     __func__, fd, mu.second, strerror(rc));
+                            }
+                        }
+                        for (const auto & dr : lazy.direct_for_file(static_cast<uint32_t>(idx))) {
+                            if (dr.second > dr.first) {
+                                const int rc = posix_fadvise(fd, (off_t) dr.first, (off_t) (dr.second - dr.first), POSIX_FADV_DONTNEED);
+                                if (rc != 0) {
+                                    LLAMA_LOG_WARN("%s: posix_fadvise(POSIX_FADV_DONTNEED) failed on fd=%d off=%zu len=%zu: %s\n",
+                                        __func__, fd, dr.first, dr.second - dr.first, strerror(rc));
+                                }
                             }
                         }
                     } else {
