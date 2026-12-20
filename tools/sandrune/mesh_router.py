@@ -820,7 +820,9 @@ class MeshRouter:
                         if quarantined:
                             raise ValueError("saved bearer token quarantined due to IP/scheme mismatch")
                     conn, from_pool = self.pool.acquire_ex(pinned, timeout_s=timeout_s)
-                    out_body = {**body, "model": model_use, "stream": True}
+                    stream_opts = dict(body["stream_options"]) if isinstance(body.get("stream_options"), dict) else {}
+                    stream_opts["include_usage"] = True
+                    out_body = {**body, "model": model_use, "stream": True, "stream_options": stream_opts}
                     raw_payload = json.dumps(out_body, ensure_ascii=True).encode("utf-8")
                     headers = {
                         "Content-Type": "application/json",
@@ -914,17 +916,22 @@ class MeshRouter:
                             if isinstance(delta, dict):
                                 if first_tok_ms is None and (delta.get("content") or delta.get("reasoning_content")):
                                     first_tok_ms = (time.monotonic() - t0) * 1000.0
+                                has_tok = False
                                 r_txt = delta.get("reasoning_content")
                                 if isinstance(r_txt, str) and r_txt:
                                     reasoning_parts.append(r_txt)
+                                    has_tok = True
                                 th_txt = delta.get("thinking")
                                 if isinstance(th_txt, str) and th_txt:
                                     reasoning_parts.append(th_txt)
+                                    has_tok = True
                                 if delta.get("content"):
                                     if on_event is None:
                                         content_parts.append(str(delta["content"]))
-                                    stream_chunks += 1
+                                    has_tok = True
                                     emitted_any = True
+                                if has_tok:
+                                    stream_chunks += 1
                                 if on_event is not None:
                                     try:
                                         on_event(delta)
@@ -1449,8 +1456,28 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             stop_seqs = body.get("stop_sequences")
             if isinstance(stop_seqs, list) and stop_seqs and all(isinstance(s, str) and s for s in stop_seqs):
                 openai_body["stop"] = [str(s) for s in stop_seqs][:4]
-            if isinstance(body.get("thinking"), dict):
-                openai_body["thinking"] = body["thinking"]
+            if isinstance(body.get("chat_template_kwargs"), dict):
+                openai_body["chat_template_kwargs"] = dict(body["chat_template_kwargs"])
+            thinking = body.get("thinking")
+            if isinstance(thinking, dict):
+                openai_body["thinking"] = thinking
+                t_type = str(thinking.get("type") or "").strip().lower()
+                if t_type == "enabled":
+                    raw_budget = thinking.get("budget_tokens", 10000)
+                    budget = max(0, int(raw_budget)) if isinstance(raw_budget, int) and not isinstance(raw_budget, bool) else 10000
+                    openai_body["thinking_budget_tokens"] = budget
+                    openai_body["reasoning_budget_tokens"] = budget
+                elif t_type == "disabled":
+                    openai_body["thinking_budget_tokens"] = 0
+                    openai_body["reasoning_budget_tokens"] = 0
+                    ctk = dict(openai_body.get("chat_template_kwargs") or {})
+                    ctk["enable_thinking"] = False
+                    openai_body["chat_template_kwargs"] = ctk
+            output_cfg = body.get("output_config")
+            if isinstance(output_cfg, dict):
+                effort = output_cfg.get("effort")
+                if isinstance(effort, str) and effort.strip():
+                    openai_body["reasoning_effort"] = effort.strip()
             topo = srv.get_topology()
             route = self.headers.get("X-Mesh-Route") or "auto"
             prio = self.headers.get("X-Mesh-Priority") or "P1"

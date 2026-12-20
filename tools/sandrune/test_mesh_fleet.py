@@ -1777,6 +1777,7 @@ class TestMeshRouterAnthropicAndProbeResilience(unittest.TestCase):
                 "system": "You are terse.",
                 "messages": [{"role": "user", "content": [{"type": "text", "text": "Say HI"}]}],
                 "thinking": {"type": "enabled", "budget_tokens": 32},
+                "output_config": {"effort": "low"},
             })
             conn.request("POST", "/v1/messages", body=body, headers={
                 "Content-Type": "application/json", "anthropic-version": "2023-06-01",
@@ -1807,7 +1808,26 @@ class TestMeshRouterAnthropicAndProbeResilience(unittest.TestCase):
             ])
             self.assertEqual(up_body.get("max_tokens"), 64)
             self.assertEqual(up_body.get("thinking"), {"type": "enabled", "budget_tokens": 32})
+            self.assertEqual(up_body.get("thinking_budget_tokens"), 32)
+            self.assertEqual(up_body.get("reasoning_budget_tokens"), 32)
+            self.assertEqual(up_body.get("reasoning_effort"), "low")
+            self.assertEqual(up_body.get("stream_options"), {"include_usage": True})
             self.assertIs(up_body.get("stream"), True)
+
+            # Disabled thinking maps budget to 0 and disables enable_thinking.
+            conn.request("POST", "/v1/messages", body=json.dumps({
+                "model": "cascade-3-30b-a3b", "max_tokens": 32,
+                "messages": [{"role": "user", "content": "Say HI"}],
+                "thinking": {"type": "disabled"},
+            }), headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 200)
+            up_dis = _ReasoningFinishUpstream.last_body
+            self.assertEqual(up_dis.get("thinking_budget_tokens"), 0)
+            self.assertEqual(up_dis.get("reasoning_budget_tokens"), 0)
+            self.assertIs((up_dis.get("chat_template_kwargs") or {}).get("enable_thinking"), False)
+            self.assertEqual(up_dis.get("stream_options"), {"include_usage": True})
 
             # Anthropic-shaped validation errors fail closed.
             conn.request("POST", "/v1/messages", body=json.dumps({"model": "m", "messages": [
