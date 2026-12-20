@@ -187,6 +187,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX,   // bounded longest-suffix retrieval self-speculation (SP-04)
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -392,6 +393,14 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+// bounded longest-suffix retrieval drafter (SP-04)
+struct common_params_speculative_ngram_suffix {
+    int32_t max_history = 1024; // strictly bounded recent-token scan window
+    int32_t max_match   = 64;   // maximum suffix length considered
+    int32_t min_match   = 4;    // minimum suffix length worth drafting
+    int32_t n_draft     = 16;   // maximum number of continuation tokens to draft
+};
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -407,6 +416,8 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+
+    common_params_speculative_ngram_suffix ngram_suffix;
 
     // opt-in speculative policy controls (safe defaults preserve 100% legacy behavior)
     bool    hybrid_arbitration  = false; // arbitrate lookup (ngram-*) vs model (draft-*) drafters

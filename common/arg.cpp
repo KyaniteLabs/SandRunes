@@ -4438,6 +4438,47 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
     add_opt(common_arg(
+        {"--spec-ngram-suffix-max-history"}, "N",
+        string_format("bounded recent-token scan window for ngram-suffix speculative decoding (default: %d)", params.speculative.ngram_suffix.max_history),
+        [](common_params & params, int value) {
+            if (value < 1 || value > (1 << 20)) {
+                throw std::invalid_argument("ngram-suffix max history must be between 1 and 1048576 inclusive");
+            }
+            params.speculative.ngram_suffix.max_history = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-suffix-max-match"}, "N",
+        string_format("maximum suffix length for ngram-suffix speculative decoding (default: %d)", params.speculative.ngram_suffix.max_match),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("ngram-suffix max match must be between 1 and 1024 inclusive");
+            }
+            params.speculative.ngram_suffix.max_match = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-suffix-min-match"}, "N",
+        string_format("minimum suffix length to draft for ngram-suffix speculative decoding (default: %d)", params.speculative.ngram_suffix.min_match),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("ngram-suffix min match must be between 1 and 1024 inclusive");
+            }
+            params.speculative.ngram_suffix.min_match = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-suffix-n-draft"}, "N",
+        string_format("maximum continuation tokens to draft for ngram-suffix speculative decoding (default: %d)", params.speculative.ngram_suffix.n_draft),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 1024) {
+                throw std::invalid_argument("ngram-suffix n-draft must be between 0 and 1024 inclusive");
+            }
+            params.speculative.ngram_suffix.n_draft = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+
+    add_opt(common_arg(
         {"--spec-ngram-map-k-size-n"}, "N",
         string_format("ngram size N for ngram-map-k speculative decoding, length of lookup n-gram (default: %d)", params.speculative.ngram_map_k.size_n),
         [](common_params & params, int value) {
