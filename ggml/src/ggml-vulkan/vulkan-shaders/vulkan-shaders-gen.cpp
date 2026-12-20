@@ -1261,6 +1261,32 @@ void process_shaders() {
         string_to_spv("cpy_iq4_nl_sb8_f32",      "copy_from_quant.comp", {{"DATA_A_IQ4_NL", "1"}, {"IQ4_NL_SB8", "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
     }
     {
+        const std::map<std::string, std::string> iq4_nl_sb4_f32_b = {{"DATA_A_IQ4_NL", "1"}, {"IQ4_NL_SB4", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}};
+        const std::map<std::string, std::string> iq4_nl_sb4_f16_b = {{"DATA_A_IQ4_NL", "1"}, {"IQ4_NL_SB4", "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}};
+        string_to_spv("mul_mat_vec_iq4_nl_sb4_f32_f32", "mul_mat_vec.comp", merge_maps(base_dict, iq4_nl_sb4_f32_b));
+        string_to_spv("mul_mat_vec_iq4_nl_sb4_f16_f32", "mul_mat_vec.comp", merge_maps(base_dict, iq4_nl_sb4_f16_b));
+        string_to_spv("mul_mat_vec_iq4_nl_sb4_f32_f32_subgroup", "mul_mat_vec.comp", merge_maps(base_dict, merge_maps(iq4_nl_sb4_f32_b, {{"USE_SUBGROUP_ADD", "1"}})));
+        string_to_spv("mul_mat_vec_iq4_nl_sb4_f16_f32_subgroup", "mul_mat_vec.comp", merge_maps(base_dict, merge_maps(iq4_nl_sb4_f16_b, {{"USE_SUBGROUP_ADD", "1"}})));
+        string_to_spv("mul_mat_vec_iq4_nl_sb4_f32_f32_subgroup_no_shmem", "mul_mat_vec.comp", merge_maps(base_dict, merge_maps(iq4_nl_sb4_f32_b, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}})));
+        string_to_spv("mul_mat_vec_iq4_nl_sb4_f16_f32_subgroup_no_shmem", "mul_mat_vec.comp", merge_maps(base_dict, merge_maps(iq4_nl_sb4_f16_b, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}})));
+        string_to_spv("mul_mat_vec_id_iq4_nl_sb4_f32_f32", "mul_mat_vec.comp", merge_maps(base_dict, merge_maps(iq4_nl_sb4_f32_b, {{"MUL_MAT_ID", "1"}})));
+        string_to_spv("mul_mat_vec_id_iq4_nl_sb4_f32_f32_subgroup", "mul_mat_vec.comp", merge_maps(base_dict, merge_maps(iq4_nl_sb4_f32_b, {{"MUL_MAT_ID", "1"}, {"USE_SUBGROUP_ADD", "1"}})));
+        string_to_spv("mul_mat_vec_id_iq4_nl_sb4_f32_f32_subgroup_no_shmem", "mul_mat_vec.comp", merge_maps(base_dict, merge_maps(iq4_nl_sb4_f32_b, {{"MUL_MAT_ID", "1"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}})));
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+        const std::map<std::string, std::string> iq4_nl_sb4_q81 = {{"DATA_A_IQ4_NL", "1"}, {"IQ4_NL_SB4", "1"}, {"D_TYPE", "float"}, {"ACC_TYPE", "float"}};
+        string_to_spv("mul_mat_vec_iq4_nl_sb4_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, iq4_nl_sb4_q81));
+        string_to_spv("mul_mat_vec_iq4_nl_sb4_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, merge_maps(iq4_nl_sb4_q81, {{"USE_SUBGROUP_ADD", "1"}})));
+        string_to_spv("mul_mat_vec_iq4_nl_sb4_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, merge_maps(iq4_nl_sb4_q81, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}})));
+        string_to_spv("mul_mat_vec_id_iq4_nl_sb4_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, merge_maps(iq4_nl_sb4_q81, {{"MUL_MAT_ID", "1"}})));
+        string_to_spv("mul_mat_vec_id_iq4_nl_sb4_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, merge_maps(iq4_nl_sb4_q81, {{"MUL_MAT_ID", "1"}, {"USE_SUBGROUP_ADD", "1"}})));
+        string_to_spv("mul_mat_vec_id_iq4_nl_sb4_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, merge_maps(iq4_nl_sb4_q81, {{"MUL_MAT_ID", "1"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}})));
+#endif
+        string_to_spv("get_rows_iq4_nl_sb4",     "get_rows_quant.comp",  merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {"DATA_A_IQ4_NL", "1"}, {"IQ4_NL_SB4", "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float16_t"}}));
+        string_to_spv("get_rows_iq4_nl_sb4_f32", "get_rows_quant.comp",  merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {"DATA_A_IQ4_NL", "1"}, {"IQ4_NL_SB4", "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}}));
+        string_to_spv("dequant_iq4_nl_sb4",      "dequant_iq4_nl.comp",  merge_maps(base_dict, {{"DATA_A_IQ4_NL", "1"}, {"IQ4_NL_SB4", "1"}, {"D_TYPE", "float16_t"}}));
+        string_to_spv("cpy_iq4_nl_sb4_f32",      "copy_from_quant.comp", {{"DATA_A_IQ4_NL", "1"}, {"IQ4_NL_SB4", "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
+    }
+    {
         const std::map<std::string, std::string> mxfp4_sb16_f32_b = {{"DATA_A_MXFP4", "1"}, {"MXFP4_SB16", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}};
         const std::map<std::string, std::string> mxfp4_sb16_f16_b = {{"DATA_A_MXFP4", "1"}, {"MXFP4_SB16", "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}};
         string_to_spv("mul_mat_vec_mxfp4_sb16_f32_f32", "mul_mat_vec.comp", merge_maps(base_dict, mxfp4_sb16_f32_b));
@@ -1956,6 +1982,28 @@ void write_output_files() {
         if (basename(input_filepath) == "mul_mat_vec.comp") {
             src << "const void * arr_dmmv_iq4_nl_sb8_k8_" << btype << "_f32_data[3] = {mul_mat_vec_iq4_nl_sb8_k8_" << btype << "_f32_data, mul_mat_vec_iq4_nl_sb8_k8_" << btype << "_f32_subgroup_data, mul_mat_vec_iq4_nl_sb8_k8_" << btype << "_f32_subgroup_no_shmem_data};\n";
             src << "const uint64_t arr_dmmv_iq4_nl_sb8_k8_" << btype << "_f32_len[3] =  {mul_mat_vec_iq4_nl_sb8_k8_" << btype << "_f32_len,  mul_mat_vec_iq4_nl_sb8_k8_" << btype << "_f32_subgroup_len, mul_mat_vec_iq4_nl_sb8_k8_" << btype << "_f32_subgroup_no_shmem_len};\n";
+        }
+    }
+
+    for (const std::string& btype : btypes) {
+        if (btype == "f16") {
+            hdr << "extern const void * arr_dmmv_iq4_nl_sb4_" << btype << "_f32_data[3];\n";
+            hdr << "extern const uint64_t arr_dmmv_iq4_nl_sb4_" << btype << "_f32_len[3];\n";
+            if (basename(input_filepath) == "mul_mat_vec.comp") {
+                src << "const void * arr_dmmv_iq4_nl_sb4_" << btype << "_f32_data[3] = {mul_mat_vec_iq4_nl_sb4_" << btype << "_f32_data, mul_mat_vec_iq4_nl_sb4_" << btype << "_f32_subgroup_data, mul_mat_vec_iq4_nl_sb4_" << btype << "_f32_subgroup_no_shmem_data};\n";
+                src << "const uint64_t arr_dmmv_iq4_nl_sb4_" << btype << "_f32_len[3] =  {mul_mat_vec_iq4_nl_sb4_" << btype << "_f32_len,  mul_mat_vec_iq4_nl_sb4_" << btype << "_f32_subgroup_len, mul_mat_vec_iq4_nl_sb4_" << btype << "_f32_subgroup_no_shmem_len};\n";
+            }
+            continue;
+        }
+        hdr << "extern const void * arr_dmmv_iq4_nl_sb4_"   << btype << "_f32_data[3];\n";
+        hdr << "extern const uint64_t arr_dmmv_iq4_nl_sb4_" << btype << "_f32_len[3];\n";
+        hdr << "extern const void * arr_dmmv_id_iq4_nl_sb4_"   << btype << "_f32_data[3];\n";
+        hdr << "extern const uint64_t arr_dmmv_id_iq4_nl_sb4_" << btype << "_f32_len[3];\n";
+        if (basename(input_filepath) == "mul_mat_vec.comp") {
+            src << "const void * arr_dmmv_iq4_nl_sb4_"   << btype << "_f32_data[3] = {mul_mat_vec_iq4_nl_sb4_" << btype << "_f32_data, mul_mat_vec_iq4_nl_sb4_" << btype << "_f32_subgroup_data, mul_mat_vec_iq4_nl_sb4_" << btype << "_f32_subgroup_no_shmem_data};\n";
+            src << "const uint64_t arr_dmmv_iq4_nl_sb4_" << btype << "_f32_len[3] =  {mul_mat_vec_iq4_nl_sb4_" << btype << "_f32_len,  mul_mat_vec_iq4_nl_sb4_" << btype << "_f32_subgroup_len, mul_mat_vec_iq4_nl_sb4_" << btype << "_f32_subgroup_no_shmem_len};\n";
+            src << "const void * arr_dmmv_id_iq4_nl_sb4_"   << btype << "_f32_data[3] = {mul_mat_vec_id_iq4_nl_sb4_" << btype << "_f32_data, mul_mat_vec_id_iq4_nl_sb4_" << btype << "_f32_subgroup_data, mul_mat_vec_id_iq4_nl_sb4_" << btype << "_f32_subgroup_no_shmem_data};\n";
+            src << "const uint64_t arr_dmmv_id_iq4_nl_sb4_" << btype << "_f32_len[3] =  {mul_mat_vec_id_iq4_nl_sb4_" << btype << "_f32_len,  mul_mat_vec_id_iq4_nl_sb4_" << btype << "_f32_subgroup_len, mul_mat_vec_id_iq4_nl_sb4_" << btype << "_f32_subgroup_no_shmem_len};\n";
         }
     }
 

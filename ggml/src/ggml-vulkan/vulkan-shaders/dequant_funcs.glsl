@@ -758,6 +758,27 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     const uint vui = uint(data_a_iq4_nl_sb8_b[sb].qs[off]) | (uint(data_a_iq4_nl_sb8_b[sb].qs[off + 1u]) << 8u);
     return vec4(kvalues_iq4nl[vui & 0xFu], kvalues_iq4nl[(vui >> 4u) & 0xFu], kvalues_iq4nl[(vui >> 8u) & 0xFu], kvalues_iq4nl[vui >> 12u]);
 }
+#elif defined(IQ4_NL_SB4)
+struct block_iq4_nl_sb4_bytes {
+    uint8_t   qs[64];
+    float16_t d[4];
+};
+layout (binding = 0) readonly buffer ASb4Iq4NlBytes { block_iq4_nl_sb4_bytes data_a_iq4_nl_sb4_b[]; };
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib;
+    const uint sb  = idx >> 2u;
+    const uint bi  = idx & 3u;
+    const uint vui = uint(data_a_iq4_nl_sb4_b[sb].qs[bi * 16u + iqs]);
+    return vec2(kvalues_iq4nl[vui & 0xFu], kvalues_iq4nl[vui >> 4u]);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib;
+    const uint sb  = idx >> 2u;
+    const uint bi  = idx & 3u;
+    const uint off = bi * 16u + iqs;
+    const uint vui = uint(data_a_iq4_nl_sb4_b[sb].qs[off]) | (uint(data_a_iq4_nl_sb4_b[sb].qs[off + 1u]) << 8u);
+    return vec4(kvalues_iq4nl[vui & 0xFu], kvalues_iq4nl[(vui >> 4u) & 0xFu], kvalues_iq4nl[(vui >> 8u) & 0xFu], kvalues_iq4nl[vui >> 12u]);
+}
 #else
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint vui = uint(data_a[a_offset + ib].qs[iqs]);
@@ -907,6 +928,11 @@ vec2 get_dm(uint ib, uint a_offset) {
 vec2 get_dm(uint ib, uint a_offset) {
     const uint idx = a_offset + ib;
     return vec2(float(data_a_iq4_nl_sb8_b[idx >> 3u].d[idx & 7u]), 0);
+}
+#elif defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB4)
+vec2 get_dm(uint ib, uint a_offset) {
+    const uint idx = a_offset + ib;
+    return vec2(float(data_a_iq4_nl_sb4_b[idx >> 2u].d[idx & 3u]), 0);
 }
 #elif defined(DATA_A_IQ3_XXS) && defined(IQ3_XXS_SB8)
 vec2 get_dm(uint ib, uint a_offset) {

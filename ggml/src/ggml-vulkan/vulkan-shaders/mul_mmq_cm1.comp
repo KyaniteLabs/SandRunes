@@ -45,7 +45,12 @@ struct block_iq4_nl_sb8_u32 {
     uint32_t  qs[32];
     float16_t d[8];
 };
+struct block_iq4_nl_sb4_u32 {
+    uint32_t  qs[16];
+    float16_t d[4];
+};
 layout (binding = 0) readonly buffer ASb8Iq4NlU32 { block_iq4_nl_sb8_u32 data_a_iq4_nl_sb8_u32[]; };
+layout (binding = 0) readonly buffer ASb4Iq4NlU32 { block_iq4_nl_sb4_u32 data_a_iq4_nl_sb4_u32[]; };
 #elif defined(DATA_A_IQ4_XS)
 struct block_iq4_xs_sb2_v1 {
     uint32_t qs[64];
@@ -123,7 +128,7 @@ layout (constant_id = 11) const uint DEVICE_ARCH = 0; // vk_device_architecture 
 #if defined(DATA_A_Q4_0)
 layout (constant_id = 12) const uint Q4_0_SB8 = 0u;
 #elif defined(DATA_A_IQ4_NL)
-layout (constant_id = 12) const uint IQ4_NL_SB8 = 0u;
+layout (constant_id = 12) const uint IQ4_NL_SOA = 0u; // 0 = AoS, 1 = SB8 (8-block), 2 = SB4 (4-block)
 #elif defined(DATA_A_IQ4_XS)
 layout (constant_id = 12) const uint IQ4_XS_SB2 = 0u;
 #elif defined(DATA_A_Q6_K)

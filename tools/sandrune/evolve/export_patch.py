@@ -998,10 +998,18 @@ def _patch_mul_mat_vecq_comp(
 
     if needs_ku_patch or needs_hoist_spec:
         if needs_q8_hoist:
+            # The live shader gained an ``&& !defined(IQ4_NL_SB4)`` clause inside the
+            # DATA_A_IQ4_NL branch; match whichever form is present (SB4-aware or pre-SB4)
+            # and preserve that clause in the rewritten guard.
             old_hoist_if = "#if (defined(DATA_A_QUANT_LEGACY) && !(defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8))) || defined(DATA_A_MXFP4) || (defined(DATA_A_IQ4_NL) && !(defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8)))"
             new_hoist_if = "#if (defined(DATA_A_QUANT_LEGACY) && !defined(DATA_A_Q8_0) && !(defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8))) || defined(DATA_A_MXFP4) || (defined(DATA_A_IQ4_NL) && !(defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8)))"
-            if new_hoist_if not in src:
-                src = _replace_exact(src, old_hoist_if, new_hoist_if, 1, "MMVQ_USE_HOIST Q8_0 guard in mul_mat_vecq.comp")
+            old_hoist_if_sb4 = old_hoist_if[:-1] + " && !defined(IQ4_NL_SB4))"
+            new_hoist_if_sb4 = new_hoist_if[:-1] + " && !defined(IQ4_NL_SB4))"
+            if new_hoist_if not in src and new_hoist_if_sb4 not in src:
+                if old_hoist_if_sb4 in src:
+                    src = _replace_exact(src, old_hoist_if_sb4, new_hoist_if_sb4, 1, "MMVQ_USE_HOIST Q8_0 guard in mul_mat_vecq.comp")
+                else:
+                    src = _replace_exact(src, old_hoist_if, new_hoist_if, 1, "MMVQ_USE_HOIST Q8_0 guard in mul_mat_vecq.comp")
 
         ls_decl = "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;"
         ku_decl = "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;"
@@ -1016,43 +1024,34 @@ def _patch_mul_mat_vecq_comp(
             src = _replace_exact(src, hoist_decl, hoist_decl + "\n" + q8_hoist_decl, 1, "MMVQ_Q8_HOIST in mul_mat_vecq.comp")
 
         if needs_hoist_spec:
-            old_iter_hoist = (
-                "#if MMVQ_USE_HOIST\n"
-                "    // Load and unpack the weight block once per row, then reuse it for all columns.\n"
-                "#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))\n"
-                "    const bool hoist_a = (NUM_COLS > 1u);\n"
-                "#else\n"
-                "    const bool hoist_a = true;\n"
-                "#endif\n"
-                "    a_tile a_tiles[NUM_ROWS];\n"
-                "    if (hoist_a) {\n"
-                "        uint ibi = first_row*p.ncols;\n"
-                "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
-                "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
-                "            ibi += p.ncols;\n"
-                "            a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);\n"
-                "        }\n"
-                "    }\n"
-                "#endif"
+            # The live shader gained an ``|| (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB4))``
+            # clause on this per-row hoist guard. Match whichever guard form is present
+            # (SB4-aware or pre-SB4) and preserve that clause, so the export stays exact
+            # and idempotent on both the live shader and pre-SB4 fixture strings.
+            iter_guard_sb4 = (
+                "(defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB4))"
+            )
+            iter_guard_pre = (
+                "(defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))"
             )
             q8_hoist_branch = (
                 "#elif defined(DATA_A_Q8_0) && !defined(Q8_0_SB8)\n"
                 "    const bool hoist_a = (MMVQ_Q8_HOIST != 0u);\n"
             )
 
-            def _mk_iter_hoist(with_q8: bool) -> str:
+            def _mk_iter_hoist(with_q8: bool, guard: str = iter_guard_pre, allow: bool = True) -> str:
                 return (
                     "#if MMVQ_USE_HOIST\n"
                     "    // Load and unpack the weight block once per row, then reuse it for all columns.\n"
-                    "#if (defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)) || (defined(DATA_A_IQ4_NL) && defined(IQ4_NL_SB8) && !defined(IQ4_NL_SB8_K8))\n"
+                    "#if " + guard + "\n"
                     "    const bool hoist_a = (NUM_COLS > 1u);\n"
                     + (q8_hoist_branch if with_q8 else "")
                     + "#else\n"
                     "    const bool hoist_a = true;\n"
                     "#endif\n"
                     "    a_tile a_tiles[NUM_ROWS];\n"
-                    "    if (hoist_a && MMVQ_ALLOW_HOIST != 0u) {\n"
-                    "        uint ibi = first_row*p.ncols;\n"
+                    + ("    if (hoist_a && MMVQ_ALLOW_HOIST != 0u) {\n" if allow else "    if (hoist_a) {\n")
+                    + "        uint ibi = first_row*p.ncols;\n"
                     "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
                     "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
                     "            ibi += p.ncols;\n"
@@ -1062,16 +1061,32 @@ def _patch_mul_mat_vecq_comp(
                     "#endif"
                 )
 
-            iter_hoist_allow = _mk_iter_hoist(False)
-            iter_hoist_q8 = _mk_iter_hoist(True)
+            old_iter_hoist = _mk_iter_hoist(False, iter_guard_pre, False)
+            old_iter_hoist_sb4 = _mk_iter_hoist(False, iter_guard_sb4, False)
+            iter_hoist_allow = _mk_iter_hoist(False, iter_guard_pre, True)
+            iter_hoist_allow_sb4 = _mk_iter_hoist(False, iter_guard_sb4, True)
+            iter_hoist_q8 = _mk_iter_hoist(True, iter_guard_pre, True)
+            iter_hoist_q8_sb4 = _mk_iter_hoist(True, iter_guard_sb4, True)
             if needs_q8_hoist:
-                if iter_hoist_q8 not in src:
-                    if iter_hoist_allow in src:
+                if iter_hoist_q8 not in src and iter_hoist_q8_sb4 not in src:
+                    if iter_hoist_allow_sb4 in src:
+                        src = _replace_exact(src, iter_hoist_allow_sb4, iter_hoist_q8_sb4, 1, "iter hoist block Q8_0 upgrade in mul_mat_vecq.comp")
+                    elif iter_hoist_allow in src:
                         src = _replace_exact(src, iter_hoist_allow, iter_hoist_q8, 1, "iter hoist block Q8_0 upgrade in mul_mat_vecq.comp")
+                    elif old_iter_hoist_sb4 in src:
+                        src = _replace_exact(src, old_iter_hoist_sb4, iter_hoist_q8_sb4, 1, "iter hoist block in mul_mat_vecq.comp")
                     else:
                         src = _replace_exact(src, old_iter_hoist, iter_hoist_q8, 1, "iter hoist block in mul_mat_vecq.comp")
-            elif iter_hoist_allow not in src and iter_hoist_q8 not in src:
-                src = _replace_exact(src, old_iter_hoist, iter_hoist_allow, 1, "iter hoist block in mul_mat_vecq.comp")
+            elif (
+                iter_hoist_allow not in src
+                and iter_hoist_allow_sb4 not in src
+                and iter_hoist_q8 not in src
+                and iter_hoist_q8_sb4 not in src
+            ):
+                if old_iter_hoist_sb4 in src:
+                    src = _replace_exact(src, old_iter_hoist_sb4, iter_hoist_allow_sb4, 1, "iter hoist block in mul_mat_vecq.comp")
+                else:
+                    src = _replace_exact(src, old_iter_hoist, iter_hoist_allow, 1, "iter hoist block in mul_mat_vecq.comp")
 
             old_iter_dot = (
                 "#if MMVQ_USE_HOIST\n"

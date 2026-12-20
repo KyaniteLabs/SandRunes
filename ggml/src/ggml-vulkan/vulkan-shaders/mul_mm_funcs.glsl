@@ -456,11 +456,16 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
     FLOAT_TYPE d;
     uint vui;
-    if (IQ4_NL_SB8 != 0u) {
+    if (IQ4_NL_SOA == 1u) {
         const uint sb = ib >> 3u;
         const uint bi = ib & 7u;
         d = FLOAT_TYPE(data_a_iq4_nl_sb8_u16[sb].d[bi]);
         vui = uint(data_a_iq4_nl_sb8_u16[sb].qs[(bi << 3u) | iqs]);
+    } else if (IQ4_NL_SOA == 2u) {
+        const uint sb = ib >> 2u;
+        const uint bi = ib & 3u;
+        d = FLOAT_TYPE(data_a_iq4_nl_sb4_u16[sb].d[bi]);
+        vui = uint(data_a_iq4_nl_sb4_u16[sb].qs[(bi << 3u) | iqs]);
     } else {
         d = FLOAT_TYPE(data_a_packed16[ib].d);
         vui = uint(data_a_packed16[ib].qs[iqs]);
