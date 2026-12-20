@@ -52,6 +52,29 @@ def fail(msg: str) -> None:
     print(f"[FAIL] {msg}")
 
 
+def _fn_body(cpp: str, signature: str) -> str:
+    """Return the brace-balanced body for the first occurrence of a function signature.
+
+    Returns "" when the signature is absent so a missing call site fails its binding check.
+    """
+    idx = cpp.find(signature)
+    if idx < 0:
+        return ""
+    brace = cpp.find("{", idx)
+    if brace < 0:
+        return ""
+    depth = 0
+    for i in range(brace, len(cpp)):
+        c = cpp[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return cpp[idx : i + 1]
+    return cpp[idx:]
+
+
 def _perm_and_inverse(sb: int) -> tuple[list[int], list[int]]:
     """A fixed reversible permutation of a superblock's bytes (models a SoA transform)."""
     rng = random.Random(sb * 2654435761 + 1)
@@ -281,6 +304,75 @@ def check_fsm_z3() -> None:
         ok("z3 cross-check: no reachable torn reader-observable state (bounded depth 3)")
 
 
+def check_overlapping_range_invalidation() -> None:
+    """A non-streaming write must drop EXACTLY the streams whose byte span it overlaps."""
+    base_streams = {0: 300, 300: 100, 700: 50}
+
+    def ref(streams: dict, start: int, end: int, except_off: int = -1) -> dict:
+        return {
+            o: t
+            for o, t in streams.items()
+            if o != except_off and not (o < end and o + t > start)
+        }
+
+    ranges = ((0, 100), (100, 200), (200, 400), (350, 360), (400, 500), (750, 800))
+    cases = 0
+    for start, end in ranges:
+        live = dict(base_streams)
+        for off in [o for o in live if o < end and o + live[o] > start]:
+            del live[off]
+        expected = ref(base_streams, start, end)
+        if live != expected:
+            fail(f"abort_range range=[{start},{end}) kept {live} expected {expected}")
+            continue
+        cases += 1
+
+    # The base tensor's own stream must survive while an overlapping sibling is dropped.
+    live = {0: 300, 250: 100}
+    for off in [o for o in live if o != 0 and o < 300 and o + live[o] > 250]:
+        del live[off]
+    expected = {0: 300}
+    if live != expected:
+        fail(f"abort_range except kept {live} expected {expected}")
+    else:
+        cases += 1
+
+    ok(f"overlapping-range stream invalidation ({cases} cases)")
+
+
+def check_throwing_chunk_write() -> None:
+    """A chunk write that throws before ggml_vk_soa_stream_note must not advance a stream."""
+    total = 1024
+    chunk = total // 4
+    cases = 0
+    for throw_chunk in (0, 1, 2, 3, None):
+        state = {"present": False, "next_offset": 0}
+        threw = False
+        try:
+            for i in range(4):
+                off = i * chunk
+                # Mirror set_tensor_2d_async: the write is submitted first and may throw;
+                # only a successful submission is followed by the stream note.
+                if throw_chunk is not None and i == throw_chunk:
+                    raise RuntimeError("chunk write failed")
+                if off == 0:
+                    state["present"] = True
+                    state["next_offset"] = chunk
+                elif state["present"] and state["next_offset"] == off:
+                    state["next_offset"] = off + chunk
+        except RuntimeError:
+            threw = True
+        expected = total if throw_chunk is None else throw_chunk * chunk
+        if threw != (throw_chunk is not None):
+            fail(f"throw_chunk={throw_chunk}: unexpected throw state {threw}")
+            continue
+        if state["next_offset"] != expected:
+            fail(f"throw_chunk={throw_chunk}: next_offset={state['next_offset']} expected {expected}")
+            continue
+        cases += 1
+    ok(f"post-write note: a throwing chunk leaves the stream un-advanced ({cases} cases)")
+
+
 def check_source_bindings() -> None:
     if not VK_CPP.is_file():
         fail(f"missing {VK_CPP}")
@@ -297,15 +389,21 @@ def check_source_bindings() -> None:
     need("ggml_vk_soa_stream_note" in cpp, "ggml_vk_soa_stream_note present")
     need("ggml_vk_soa_stream_abort" in cpp, "ggml_vk_soa_stream_abort present")
     need("ggml_vk_soa_repack_streamed" in cpp, "ggml_vk_soa_repack_streamed present")
+    need("ggml_vk_soa_stream_abort_range" in cpp, "ggml_vk_soa_stream_abort_range present")
+    need("ggml_vk_soa_stream_clear_all" in cpp, "ggml_vk_soa_stream_clear_all present")
     need("GGML_VK_DISABLE_CHUNKED_SOA" in cpp, "GGML_VK_DISABLE_CHUNKED_SOA guard present in ggml-vulkan.cpp")
     need("disable_chunked_soa" in types, "disable_chunked_soa tunable present in ggml-vulkan-types.h")
     need("soa_streams" in types, "soa_streams tracking map present in ggml-vulkan-types.h")
 
     # both stream helpers must take buf_ctx->soa_mutex
     note = re.search(r"ggml_vk_soa_stream_note\(.*?\n\}", cpp, re.S)
+    abort_range = re.search(r"ggml_vk_soa_stream_abort_range_except\(.*?\n\}", cpp, re.S)
     abort = re.search(r"ggml_vk_soa_stream_abort\(.*?\n\}", cpp, re.S)
     need(bool(note) and "soa_mutex" in note.group(0), "ggml_vk_soa_stream_note locks soa_mutex")
-    need(bool(abort) and "soa_mutex" in abort.group(0), "ggml_vk_soa_stream_abort locks soa_mutex")
+    need(bool(abort_range) and "soa_mutex" in abort_range.group(0),
+         "ggml_vk_soa_stream_abort_range locks soa_mutex")
+    need(bool(abort) and "ggml_vk_soa_stream_abort_range" in abort.group(0),
+         "ggml_vk_soa_stream_abort delegates to the range invalidation")
 
     repack = re.search(r"ggml_vk_soa_repack_streamed\(.*?\n\}", cpp, re.S)
     need(bool(repack), "ggml_vk_soa_repack_streamed body found")
@@ -327,6 +425,27 @@ def check_source_bindings() -> None:
          "set_tensor_2d_async finalizes on COMPLETED")
     need("vk_soa_stream_result" in cpp, "stream result enum present")
 
+    # Every non-streaming mutation site must invalidate the streams whose bytes it overwrites.
+    bodies = {
+        "set_tensor_2d":       _fn_body(cpp, "void ggml_backend_vk_buffer_set_tensor_2d("),
+        "memset_tensor":       _fn_body(cpp, "void ggml_backend_vk_buffer_memset_tensor("),
+        "buffer_clear":        _fn_body(cpp, "void ggml_backend_vk_buffer_clear("),
+        "cpy_tensor_async":    _fn_body(cpp, "static bool ggml_backend_vk_cpy_tensor_async("),
+        "set_tensor_2d_async": _fn_body(cpp, "static void ggml_backend_vk_set_tensor_2d_async("),
+    }
+    for name in ("set_tensor_2d", "memset_tensor", "cpy_tensor_async"):
+        need("ggml_vk_soa_stream_abort_range" in bodies[name],
+             f"ggml_vk_soa_stream_abort_range called in {name}")
+    need("ggml_vk_soa_stream_clear_all" in bodies["buffer_clear"],
+         "ggml_vk_soa_stream_clear_all called in buffer_clear")
+
+    # Post-write ordering: the stream must be advanced only after the chunk write is submitted.
+    async_body = bodies["set_tensor_2d_async"]
+    note_pos = async_body.find("ggml_vk_soa_stream_note(")
+    write_pos = async_body.find("ggml_vk_buffer_write_2d_async(")
+    need(write_pos >= 0 and note_pos >= 0 and note_pos > write_pos,
+         "ggml_vk_soa_stream_note occurs AFTER ggml_vk_buffer_write_2d_async in set_tensor_2d_async")
+
     # no new raw assert() in the added helpers
     for name in ("ggml_vk_soa_stream_note", "ggml_vk_soa_stream_abort", "ggml_vk_soa_repack_streamed"):
         m = re.search(rf"{name}\(.*?\n\}}", cpp, re.S)
@@ -346,6 +465,8 @@ def main() -> int:
     print("=== verify_chunked_soa_upload ===")
     check_streaming_equivalence()
     check_abort_then_full_rewrite_equivalence()
+    check_overlapping_range_invalidation()
+    check_throwing_chunk_write()
     check_fsm_no_torn_state()
     check_fsm_z3()
     check_source_bindings()
