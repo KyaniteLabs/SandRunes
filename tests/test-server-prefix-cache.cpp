@@ -1,5 +1,6 @@
 #include "testing.h"
 
+#include "../tools/server/server-checkpoint-policy.h"
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-slot-sched.h"
 
@@ -269,6 +270,357 @@ static void test_prompt_cache_unlimited_and_accounting(testing & t) {
         t.assert_equal("state size includes data and checkpoints", (size_t) 126, state->size());
         t.assert_equal("cache size sums state sizes", (size_t) 126, cache.size());
         t.assert_equal("cache token count sums prompt tokens", (size_t) 4, cache.n_tokens());
+    }
+}
+
+//
+// server_checkpoint_policy: periodic hybrid state anchors + anchor-preserving eviction
+//
+
+struct simulated_prefill_config {
+    int32_t n_prompt               = 27648;
+    int32_t n_batch                = 2048;
+    int32_t n_ubatch               = 512;
+    int32_t n_ctx_checkpoints      = 32;
+    int32_t checkpoint_min_step    = 8192;
+    bool    checkpoints_enabled    = true;
+    bool    is_hybrid_or_recurrent = true;
+    bool    has_mtmd               = false;
+    int32_t n_swa                  = 0;
+};
+
+static server_prompt simulate_single_message_prefill(const simulated_prefill_config & cfg) {
+    llama_tokens all_tokens;
+    all_tokens.reserve(cfg.n_prompt);
+    for (int32_t i = 0; i < cfg.n_prompt; ++i) {
+        all_tokens.push_back(100 + (i % 10000));
+    }
+
+    server_prompt prompt;
+    prompt.tokens = server_tokens({}, false);
+
+    const int tail_guard_tokens = std::min(cfg.n_batch, 4 + cfg.n_ubatch);
+    const int checkpoint_offsets[] = {4 + cfg.n_ubatch, 4};
+
+    llama_pos mem_pos_min = -1;
+    llama_pos mem_pos_max = -1;
+
+    while (prompt.n_tokens() < cfg.n_prompt) {
+        const int64_t n_tokens_batch_start = prompt.n_tokens();
+        const int64_t last_ckpt_before_batch = prompt.checkpoints.empty()
+                ? -1
+                : prompt.checkpoints.back()->n_tokens;
+
+        const bool batch_start_will_ckpt = server_checkpoint_policy::should_checkpoint_batch_start(
+                cfg.checkpoints_enabled,
+                cfg.is_hybrid_or_recurrent,
+                cfg.n_ctx_checkpoints,
+                cfg.checkpoint_min_step,
+                cfg.has_mtmd,
+                /* is_done_prompt       = */ false,
+                /* is_user_start        = */ false,
+                /* is_last_user_message = */ false,
+                /* near_prompt_end      = */ false,
+                mem_pos_min,
+                n_tokens_batch_start,
+                last_ckpt_before_batch);
+        const int64_t effective_last_ckpt = batch_start_will_ckpt
+                ? n_tokens_batch_start
+                : last_ckpt_before_batch;
+
+        int32_t batch_count = 0;
+        while (prompt.n_tokens() < cfg.n_prompt && batch_count < cfg.n_batch) {
+            prompt.tokens.push_back(all_tokens[prompt.n_tokens()]);
+            ++batch_count;
+
+            if (cfg.checkpoints_enabled) {
+                bool should_break = false;
+                for (int offset : checkpoint_offsets) {
+                    const int n_last = std::min(cfg.n_batch, offset);
+                    if (cfg.n_prompt == prompt.n_tokens() + n_last) {
+                        should_break = true;
+                        break;
+                    }
+                }
+                if (should_break) {
+                    break;
+                }
+            }
+
+            if (server_checkpoint_policy::should_break_for_periodic_anchor(
+                    cfg.checkpoints_enabled,
+                    cfg.is_hybrid_or_recurrent,
+                    cfg.n_ctx_checkpoints,
+                    cfg.checkpoint_min_step,
+                    cfg.has_mtmd,
+                    prompt.n_tokens(),
+                    cfg.n_prompt,
+                    tail_guard_tokens,
+                    effective_last_ckpt)) {
+                break;
+            }
+        }
+
+        const int64_t n_tokens_cur   = batch_count;
+        const int64_t n_tokens_start = prompt.n_tokens() - n_tokens_cur;
+        const bool near_prompt_end   = cfg.n_prompt < prompt.n_tokens() + cfg.n_ubatch;
+        const bool is_done_prompt    = prompt.n_tokens() == cfg.n_prompt;
+        const int64_t last_ckpt_cur  = prompt.checkpoints.empty()
+                ? -1
+                : prompt.checkpoints.back()->n_tokens;
+
+        const bool do_ckpt = server_checkpoint_policy::should_checkpoint_batch_start(
+                cfg.checkpoints_enabled,
+                cfg.is_hybrid_or_recurrent && n_tokens_cur > 0,
+                cfg.n_ctx_checkpoints,
+                cfg.checkpoint_min_step,
+                cfg.has_mtmd,
+                is_done_prompt,
+                /* is_user_start        = */ false,
+                /* is_last_user_message = */ false,
+                near_prompt_end,
+                mem_pos_min,
+                n_tokens_start,
+                last_ckpt_cur);
+
+        if (do_ckpt && cfg.n_ctx_checkpoints > 0) {
+            for (auto it = prompt.checkpoints.begin(); it != prompt.checkpoints.end(); ) {
+                if ((*it)->n_tokens == n_tokens_start) {
+                    it = prompt.checkpoints.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            while (prompt.checkpoints.size() >= (size_t) cfg.n_ctx_checkpoints) {
+                const size_t evict_idx = server_checkpoint_policy::choose_checkpoint_eviction_index(
+                        prompt.checkpoints, n_tokens_start);
+                auto it_evict = prompt.checkpoints.begin();
+                std::advance(it_evict, evict_idx);
+                prompt.checkpoints.erase(it_evict);
+            }
+
+            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+            ckpt->id_task = 1;
+            ckpt->update_pos(n_tokens_start, mem_pos_min, mem_pos_max);
+            prompt.checkpoints.push_back(std::move(ckpt));
+        }
+
+        // advance simulated target memory state after llama_decode()
+        const llama_pos decoded_last = (llama_pos) prompt.n_tokens() - 1;
+        mem_pos_max = decoded_last;
+        if (cfg.is_hybrid_or_recurrent) {
+            // recurrent/hybrid live state holds only the latest recurrent position
+            mem_pos_min = decoded_last;
+        } else if (cfg.n_swa > 0) {
+            mem_pos_min = std::max<llama_pos>(0, decoded_last - cfg.n_swa + 1);
+        } else {
+            mem_pos_min = 0;
+        }
+    }
+
+    return prompt;
+}
+
+static std::vector<int64_t> checkpoint_token_positions(const server_prompt & prompt) {
+    std::vector<int64_t> out;
+    out.reserve(prompt.checkpoints.size());
+    for (const auto & ckpt : prompt.checkpoints) {
+        out.push_back(ckpt->n_tokens);
+    }
+    return out;
+}
+
+static void test_hybrid_27k_periodic_anchors_and_20k_reuse(testing & t) {
+    // Direct guard tests for should_create_periodic_anchor
+    t.assert_true("disabled for non-hybrid/non-recurrent",
+            !server_checkpoint_policy::should_create_periodic_anchor(false, 32, 8192, false, 8192, -1));
+    t.assert_true("disabled when n_ctx_checkpoints <= 0",
+            !server_checkpoint_policy::should_create_periodic_anchor(true, 0, 8192, false, 8192, -1));
+    t.assert_true("disabled when checkpoint_min_step <= 0 (no spam)",
+            !server_checkpoint_policy::should_create_periodic_anchor(true, 32, 0, false, 512, -1));
+    t.assert_true("disabled when has_mtmd is true",
+            !server_checkpoint_policy::should_create_periodic_anchor(true, 32, 8192, true, 8192, -1));
+    t.assert_true("disabled at token 0",
+            !server_checkpoint_policy::should_create_periodic_anchor(true, 32, 8192, false, 0, -1));
+    t.assert_true("disabled before first min_step boundary",
+            !server_checkpoint_policy::should_create_periodic_anchor(true, 32, 8192, false, 8191, -1));
+    t.assert_true("enabled at exact first 8K boundary",
+            server_checkpoint_policy::should_create_periodic_anchor(true, 32, 8192, false, 8192, -1));
+    t.assert_true("disabled before second 16K boundary",
+            !server_checkpoint_policy::should_create_periodic_anchor(true, 32, 8192, false, 16383, 8192));
+    t.assert_true("enabled at exact second 16K boundary",
+            server_checkpoint_policy::should_create_periodic_anchor(true, 32, 8192, false, 16384, 8192));
+
+    // 27K (27648 tokens = 27 * 1024) single-message hybrid prefill across aligned, unaligned, and oversized batches
+    const int32_t n_prompt_27k = 27 * 1024; // 27648
+    for (int32_t n_batch : {512, 2048, 3000, 16384}) {
+        simulated_prefill_config cfg;
+        cfg.n_prompt               = n_prompt_27k;
+        cfg.n_batch                = n_batch;
+        cfg.n_ubatch               = 512;
+        cfg.n_ctx_checkpoints      = 32;
+        cfg.checkpoint_min_step    = 8192;
+        cfg.checkpoints_enabled    = true;
+        cfg.is_hybrid_or_recurrent = true;
+
+        const server_prompt prompt = simulate_single_message_prefill(cfg);
+        const auto positions = checkpoint_token_positions(prompt);
+
+        // Expect 3 periodic mid-prompt anchors (8K, 16K, 24K) + 2 tail anchors
+        const std::vector<int64_t> expected = {
+            8192,
+            16384,
+            24576,
+            n_prompt_27k - std::min<int32_t>(n_batch, 4 + 512),
+            n_prompt_27k - std::min<int32_t>(n_batch, 4),
+        };
+        t.assert_true("27K hybrid prefill creates exact 8K/16K/24K periodic + tail anchors",
+                positions == expected);
+
+        // Live recurrent state sits at the end of the 27K prompt (pos_min = n_prompt_27k - 1).
+        // Suffix divergence at 20K (20480 tokens) must resume from the 16K (16384) anchor instead of token 0.
+        const llama_pos live_pos_min = n_prompt_27k - 1;
+        const auto reuse_20k = prompt.get_reuse(20 * 1024, /* has_new_tokens = */ true, /* n_swa = */ 0, live_pos_min);
+        t.assert_true("20K divergence restores 16K checkpoint", reuse_20k.ckpt != nullptr);
+        t.assert_equal("20K divergence checkpoint is 16K", (int64_t) 16384, reuse_20k.ckpt->n_tokens);
+        t.assert_equal("20K divergence resumes at n_past=16384", (int32_t) 16384, reuse_20k.n_past);
+        t.assert_equal("20K divergence resumes at pos_next=16384", (llama_pos) 16384, reuse_20k.pos_next);
+
+        // Suffix divergence at 10K resumes from 8K; at 25K resumes from 24K; at 4K falls back to token 0.
+        const auto reuse_10k = prompt.get_reuse(10 * 1024, true, 0, live_pos_min);
+        t.assert_true("10K divergence restores 8K checkpoint", reuse_10k.ckpt != nullptr);
+        t.assert_equal("10K divergence resumes at n_past=8192", (int32_t) 8192, reuse_10k.n_past);
+
+        const auto reuse_25k = prompt.get_reuse(25 * 1024, true, 0, live_pos_min);
+        t.assert_true("25K divergence restores 24K checkpoint", reuse_25k.ckpt != nullptr);
+        t.assert_equal("25K divergence resumes at n_past=24576", (int32_t) 24576, reuse_25k.n_past);
+
+        const auto reuse_4k = prompt.get_reuse(4 * 1024, true, 0, live_pos_min);
+        t.assert_true("4K divergence before first anchor has no checkpoint", reuse_4k.ckpt == nullptr);
+        t.assert_equal("4K divergence before first anchor starts from token 0", (int32_t) 0, reuse_4k.n_past);
+    }
+}
+
+static void test_non_recurrent_models_retain_existing_behavior(testing & t) {
+    const int32_t n_prompt_27k = 27 * 1024;
+
+    // 1. Pure-KV non-SWA attention model: checkpoints are disabled, zero checkpoints created,
+    //    and prefix divergence at 20K directly reuses all 20K live KV tokens.
+    {
+        simulated_prefill_config cfg;
+        cfg.n_prompt               = n_prompt_27k;
+        cfg.n_batch                = 2048;
+        cfg.n_ubatch               = 512;
+        cfg.n_ctx_checkpoints      = 32;
+        cfg.checkpoint_min_step    = 8192;
+        cfg.checkpoints_enabled    = false;
+        cfg.is_hybrid_or_recurrent = false;
+        cfg.n_swa                  = 0;
+
+        const server_prompt prompt = simulate_single_message_prefill(cfg);
+        t.assert_equal("pure-KV model creates zero checkpoints", (size_t) 0, prompt.checkpoints.size());
+
+        const auto reuse_20k = prompt.get_reuse(20 * 1024, /* has_new_tokens = */ true, /* n_swa = */ 0, /* pos_min = */ 0);
+        t.assert_true("pure-KV model reuses live KV without checkpoint", reuse_20k.ckpt == nullptr);
+        t.assert_equal("pure-KV model keeps full 20K prefix", (int32_t) (20 * 1024), reuse_20k.n_past);
+    }
+
+    // 2. Pure-attention SWA model (checkpoints_enabled = true, is_hybrid_or_recurrent = false):
+    //    no periodic mid-prompt checkpoints are added; only the two tail checkpoints remain.
+    {
+        simulated_prefill_config cfg;
+        cfg.n_prompt               = n_prompt_27k;
+        cfg.n_batch                = 2048;
+        cfg.n_ubatch               = 512;
+        cfg.n_ctx_checkpoints      = 32;
+        cfg.checkpoint_min_step    = 8192;
+        cfg.checkpoints_enabled    = true;
+        cfg.is_hybrid_or_recurrent = false;
+        cfg.n_swa                  = 1024;
+
+        const server_prompt prompt = simulate_single_message_prefill(cfg);
+        const auto positions = checkpoint_token_positions(prompt);
+        const std::vector<int64_t> expected_tail_only = {
+            n_prompt_27k - (4 + 512),
+            n_prompt_27k - 4,
+        };
+        t.assert_true("pure-attention SWA model creates only tail checkpoints",
+                positions == expected_tail_only);
+    }
+}
+
+static void test_checkpoint_eviction_preserves_anchor0_and_thins_evenly(testing & t) {
+    // Boundary cases for choose_checkpoint_eviction_index
+    t.assert_equal("empty list returns 0",
+            (size_t) 0, server_checkpoint_policy::choose_checkpoint_eviction_index(std::vector<int64_t>{}));
+    t.assert_equal("single-element cap=1 returns 0",
+            (size_t) 0, server_checkpoint_policy::choose_checkpoint_eviction_index(std::vector<int64_t>{8192}, 16384));
+    t.assert_equal("two-element cap=2 protects index 0 and evicts index 1",
+            (size_t) 1, server_checkpoint_policy::choose_checkpoint_eviction_index(std::vector<int64_t>{8192, 16384}, 24576));
+
+    // Clustered tail checkpoints (e.g. 26484, 26996) are evicted before widely spaced prefix anchors
+    {
+        const std::vector<int64_t> with_tail_cluster = {8192, 16384, 24576, 26484, 26996};
+        const size_t idx = server_checkpoint_policy::choose_checkpoint_eviction_index(with_tail_cluster, 32768);
+        t.assert_equal("clustered tail checkpoint is evicted first", (size_t) 3, idx);
+    }
+
+    // Tie-break on tightest adjacent gap when merged spans are equal:
+    // in [0, 12, 24, 48, 50, 72], i=1 (12 -> span 24, min_adj=12) and i=4 (50 -> span 24, min_adj=2)
+    // tie for the global minimum merged span (24 < 36 and 24 < 26), and i=4 wins on min_adj=2.
+    {
+        const std::vector<int64_t> tied_span = {0, 12, 24, 48, 50, 72};
+        const size_t idx = server_checkpoint_policy::choose_checkpoint_eviction_index(tied_span);
+        t.assert_equal("tie-breaker evicts tightest redundant pair", (size_t) 4, idx);
+    }
+
+    // Long hybrid prefill past n_ctx_checkpoints = 8 up to 128K + tail:
+    // Anchor 0 (8K) must survive every eviction and interior anchors must remain evenly spaced.
+    {
+        simulated_prefill_config cfg;
+        cfg.n_prompt               = 132 * 1024; // 135168 (> 16 * 8192 = 131072)
+        cfg.n_batch                = 2048;
+        cfg.n_ubatch               = 512;
+        cfg.n_ctx_checkpoints      = 8;
+        cfg.checkpoint_min_step    = 8192;
+        cfg.checkpoints_enabled    = true;
+        cfg.is_hybrid_or_recurrent = true;
+
+        const server_prompt prompt = simulate_single_message_prefill(cfg);
+        const auto positions = checkpoint_token_positions(prompt);
+
+        t.assert_equal("checkpoint count capped at n_ctx_checkpoints",
+                (size_t) cfg.n_ctx_checkpoints, positions.size());
+        t.assert_equal("anchor 0 (8K) is preserved after repeated evictions",
+                (int64_t) 8192, positions.front());
+
+        // Check interior thinning uniformity across [8K..132K]:
+        // With 8 anchors spanning ~124K after anchor 0, no gap should exceed 32K (4 * min_step),
+        // whereas FIFO eviction would have wiped everything below ~88K!
+        int64_t max_gap = 0;
+        int64_t min_interior_gap = std::numeric_limits<int64_t>::max();
+        for (size_t i = 0; i + 1 < positions.size(); ++i) {
+            t.assert_true("anchors remain strictly ascending", positions[i] < positions[i + 1]);
+            const int64_t gap = positions[i + 1] - positions[i];
+            max_gap = std::max(max_gap, gap);
+            if (i + 2 < positions.size()) {
+                min_interior_gap = std::min(min_interior_gap, gap);
+            }
+        }
+        t.assert_true("interior anchors stay evenly spread (max_gap <= 32K)",
+                max_gap <= 32768);
+        t.assert_true("interior min gap thinned above single step (>= 16K)",
+                min_interior_gap >= 16384);
+
+        // Early prefix divergence at 12K and 30K still hits preserved early anchors instead of token 0!
+        const llama_pos live_pos_min = cfg.n_prompt - 1;
+        const auto reuse_12k = prompt.get_reuse(12 * 1024, true, 0, live_pos_min);
+        t.assert_true("12K divergence after eviction still restores anchor 0 (8K)", reuse_12k.ckpt != nullptr);
+        t.assert_equal("12K divergence resumes from 8192", (int32_t) 8192, reuse_12k.n_past);
+
+        const auto reuse_30k = prompt.get_reuse(30 * 1024, true, 0, live_pos_min);
+        t.assert_true("30K divergence after eviction restores thinned early interior anchor",
+                reuse_30k.ckpt != nullptr && reuse_30k.n_past >= 24576);
     }
 }
 
@@ -590,6 +942,9 @@ int main(int argc, char ** argv) {
     t.test("slru_token_budget_promotion_cap", test_slru_token_budget_promotion_cap);
     t.test("slru_update_demotes_when_budget_shrinks", test_slru_update_demotes_when_budget_shrinks);
     t.test("prompt_cache_unlimited_and_accounting", test_prompt_cache_unlimited_and_accounting);
+    t.test("hybrid_27k_periodic_anchors_and_20k_reuse", test_hybrid_27k_periodic_anchors_and_20k_reuse);
+    t.test("non_recurrent_models_retain_existing_behavior", test_non_recurrent_models_retain_existing_behavior);
+    t.test("checkpoint_eviction_preserves_anchor0_and_thins_evenly", test_checkpoint_eviction_preserves_anchor0_and_thins_evenly);
 
     llama_backend_init();
 
