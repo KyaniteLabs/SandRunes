@@ -521,9 +521,15 @@ public final class SandruneMobileViewModel: ObservableObject {
         models.first(where: { $0.id == loadedModelID })
     }
 
+    /// Peers that can actually serve `/v1/chat/completions`; client-only node beacons stay visible in
+    /// `meshPeers` inventory but are never offered as a chat target.
+    public var chatEligibleMeshPeers: [SandruneMeshPeer] {
+        meshPeers.filter { $0.role != .clientOnly }
+    }
+
     public var selectedMeshPeer: SandruneMeshPeer? {
         guard let pid = selectedMeshPeerID else { return nil }
-        return meshPeers.first(where: { $0.id == pid })
+        return chatEligibleMeshPeers.first(where: { $0.id == pid })
     }
 
     public var hasActiveInferenceTarget: Bool {
@@ -644,6 +650,16 @@ public final class SandruneMobileViewModel: ObservableObject {
             existing.isSaved = existing.isSaved || peer.isSaved
             if existing.pinnedIP == nil, let pin = peer.pinnedIP {
                 existing.pinnedIP = pin
+            }
+            // Node-beacon (manifest-probed) peers are authoritative for the mesh-deck fields; plain
+            // inference discovery only carries the .serving default, so it must never clobber a role.
+            if let beaconPort = peer.beaconPort {
+                existing.beaconPort = beaconPort
+                existing.role = peer.role
+                existing.sandruneInstalled = peer.sandruneInstalled
+                existing.thermalC = peer.thermalC
+                existing.rpcActive = peer.rpcActive
+                existing.rdmaCapable = peer.rdmaCapable
             }
             meshPeers[idx] = existing
         } else {

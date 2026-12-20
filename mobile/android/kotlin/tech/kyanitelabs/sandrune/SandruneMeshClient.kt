@@ -55,7 +55,7 @@ data class MeshPeer(
     val id: String,
     val name: String,
     val host: String,
-    val port: Int = 8080,
+    val port: Int = SandruneMeshValidator.DEFAULT_INFERENCE_PORT,
     val scheme: String = "http",
     val transport: MeshTransport,
     val gpu: String = "",
@@ -89,6 +89,7 @@ object SandruneMeshValidator {
     const val SERVICE_TYPE = "_sandrune._tcp."
     const val NODE_SERVICE_TYPE = "_sandrune-node._tcp."
     const val DEFAULT_BEACON_PORT = 7331
+    const val DEFAULT_INFERENCE_PORT = 8080
     val LOCAL_DEVICE_ROLE = NodeRole.CLIENT_ONLY
     const val MAX_TXT_FIELD_LEN = 128
     const val MAX_SSE_TOTAL_BYTES = 4 * 1024 * 1024
@@ -372,6 +373,7 @@ private class PinnedSniSSLSocketFactory(
 class SandruneMeshClient(context: Context? = null) {
     private val nsdManager: NsdManager? = context?.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private var activeListener: NsdManager.DiscoveryListener? = null
+    private var activeNodeListener: NsdManager.DiscoveryListener? = null
 
     fun startLanDiscovery(onPeer: (MeshPeer) -> Unit) {
         val mgr = nsdManager ?: return
@@ -417,13 +419,64 @@ class SandruneMeshClient(context: Context? = null) {
         }
         activeListener = listener
         mgr.discoverServices(SandruneMeshValidator.SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+        // Second browser for SandRunes Node Beacons (_sandrune-node._tcp.): resolve -> classifyHost ->
+        // /v1/node/manifest, then emit a peer on the default inference port carrying the manifest deck fields.
+        val nodeListener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {}
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                @Suppress("DEPRECATION")
+                mgr.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
+                    override fun onServiceResolved(info: NsdServiceInfo) {
+                        val addr = info.host?.hostAddress?.substringBefore('%') ?: return
+                        val beaconPort = info.port
+                        if (beaconPort !in 1..65535) return
+                        val (canonHost, transport) = runCatching {
+                            SandruneMeshValidator.classifyHost(addr)
+                        }.getOrNull() ?: return
+                        val manifest = probeNodeManifest(host = canonHost, port = beaconPort) ?: return
+                        val attrs = info.attributes
+                        val model = SandruneMeshValidator.sanitizeTxtField(attrs["model"]?.toString(StandardCharsets.UTF_8))
+                        val fallbackName = SandruneMeshValidator.sanitizeTxtField(info.serviceName)
+                        onPeer(
+                            MeshPeer(
+                                id = SandruneMeshValidator.peerId(canonHost, SandruneMeshValidator.DEFAULT_INFERENCE_PORT),
+                                name = manifest.nodeName.ifEmpty { fallbackName }.ifEmpty { canonHost },
+                                host = canonHost,
+                                port = SandruneMeshValidator.DEFAULT_INFERENCE_PORT,
+                                scheme = "http",
+                                transport = transport,
+                                gpu = manifest.gpu,
+                                activeModel = model,
+                                pinnedIp = canonHost,
+                                role = manifest.role,
+                                sandruneInstalled = true,
+                                thermalC = manifest.thermalC,
+                                beaconPort = beaconPort,
+                                rpcActive = manifest.rpcActive,
+                                rdmaCapable = manifest.rdmaCapable
+                            )
+                        )
+                    }
+                })
+            }
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+            override fun onDiscoveryStopped(serviceType: String) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) { stopLanDiscovery() }
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) { stopLanDiscovery() }
+        }
+        activeNodeListener = nodeListener
+        mgr.discoverServices(SandruneMeshValidator.NODE_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, nodeListener)
     }
 
     fun stopLanDiscovery() {
         val mgr = nsdManager ?: return
-        val listener = activeListener ?: return
+        val listener = activeListener
+        val nodeListener = activeNodeListener
         activeListener = null
-        runCatching { mgr.stopServiceDiscovery(listener) }
+        activeNodeListener = null
+        listener?.let { runCatching { mgr.stopServiceDiscovery(it) } }
+        nodeListener?.let { runCatching { mgr.stopServiceDiscovery(it) } }
     }
 
     /**
@@ -481,7 +534,12 @@ class SandruneMeshClient(context: Context? = null) {
             val role = NodeRole.values().firstOrNull { it.wire == wireRole } ?: NodeRole.STANDBY
             val hw = obj.optJSONObject("hardware")
             val rpc = obj.optJSONObject("rpc")
-            val thermalVal = if (hw != null && hw.has("thermal_c") && !hw.isNull("thermal_c")) hw.optDouble("thermal_c") else null
+            val thermalVal = if (hw != null && hw.has("thermal_c") && !hw.isNull("thermal_c")) {
+                // optDouble returns NaN for non-numeric JSON; never surface Double.NaN as a temperature.
+                hw.optDouble("thermal_c").takeIf { it.isFinite() }
+            } else {
+                null
+            }
             NodeManifest(
                 nodeName = SandruneMeshValidator.sanitizeTxtField(obj.optString("node_name", pinned.canonicalHost)),
                 role = role,
@@ -510,6 +568,8 @@ class SandruneMeshClient(context: Context? = null) {
         maxTokens: Int = 512,
         onDelta: (String) -> Unit
     ): String {
+        // Fail closed: a client-only node has no inference server, so never open a chat stream to it.
+        require(peer.role != NodeRole.CLIENT_ONLY) { "Cannot send chat to client-only node: ${peer.name}" }
         require(maxTokens in 1..32768) { "Invalid maxTokens: $maxTokens" }
         val cleanToken = SandruneMeshValidator.validateToken(token)
         val pinned = SandruneMeshValidator.resolveAndPinEndpoint(
