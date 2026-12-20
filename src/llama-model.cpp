@@ -2209,6 +2209,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
+                // direct-cached PLE-only shards intentionally skip mmap (mappings[idx] == nullptr)
+                if (!ml.mappings.at(idx)) {
+                    continue;
+                }
                 // map the mmap regions that contain the tensors of this context
                 // this is important for metal with apple silicon: a backend buffer pins everything it
                 //     wraps, so the regions owned by the other contexts (lazy tensors read on demand

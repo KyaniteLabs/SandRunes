@@ -1878,7 +1878,7 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
 
     const void * data = buf;
 
-    if (use_mmap) {
+    if (use_mmap && w.idx < mappings.size() && mappings.at(w.idx)) {
         data = (const uint8_t *) mappings.at(w.idx)->addr() + w.offs + offs;
     } else {
         GGML_ASSERT(buf != nullptr);

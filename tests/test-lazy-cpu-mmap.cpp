@@ -889,6 +889,40 @@ int main() {
     t.test("small_ple_lazy_modes", [&](testing & t) {
         test_small_ple_modes(t, small_files);
     });
+    t.test("direct_ple_shard_mmap_no_null_deref", [&](testing & t) {
+        // Regression for real 2-shard Qwen4 models with default --ple-memory 64M and mmap enabled:
+        // shard 2 only holds per_layer_tok_embd so init_mappings() pushes nullptr for shard 2;
+        // load_tensors() must skip nullptr mappings when wrapping host_ptr mmap buffers.
+        llama_model_params mp = llama_model_default_params();
+        mp.n_gpu_layers       = 99;
+        mp.load_mode          = LLAMA_LOAD_MODE_MMAP;
+        mp.use_mmap           = true;
+        mp.lazy_mode          = LLAMA_LAZY_MODE_AUTO;
+        mp.ple_memory_bytes   = 64ULL * 1024ULL * 1024ULL;
+
+        llama_model * model = llama_model_load_from_file(small_files.split0.string().c_str(), mp);
+        t.assert_true("2-shard Qwen4 loads with direct PLE cache + mmap", model != nullptr);
+        if (!model) {
+            return;
+        }
+        t.assert_true("ple_cache initialized", model->ple_cache != nullptr);
+        t.assert_true("per_layer_tok_embd uses 0-byte placeholder (data == nullptr)",
+            model->per_layer_tok_embd != nullptr && model->per_layer_tok_embd->data == nullptr);
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 64;
+        cp.n_batch = 8;
+        llama_context * ctx = llama_init_from_model(model, cp);
+        t.assert_true("context initializes with direct PLE cache", ctx != nullptr);
+        if (ctx) {
+            llama_token toks[2] = { 1, 2 };
+            llama_batch batch = llama_batch_get_one(toks, 2);
+            const int rc = llama_decode(ctx, batch);
+            t.assert_equal("real llama_decode succeeds with direct PLE cache", 0, rc);
+            llama_free(ctx);
+        }
+        llama_model_free(model);
+    });
 
     if (!fs_supports_sparse_4gib(tmp.path)) {
         t.test("large_sparse_ple_skip", [](testing & t) {
