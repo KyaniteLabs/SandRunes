@@ -8354,6 +8354,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     CREATE_UNARY(scale)
     CREATE_UNARY(log)
     CREATE_UNARY(sqr)
+    CREATE_UNARY(relu_sqr)
     CREATE_UNARY(sqrt)
     CREATE_UNARY(sin)
     CREATE_UNARY(cos)
@@ -19875,6 +19876,14 @@ void ggml_vk_unary(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_UNARY, vk_op_unary_push_constants_init(src0, dst));
 }
 
+// Fused relu(x) followed by sqr: out = max(x, 0)^2 applied elementwise over the
+// whole tensor. Uses the dedicated relu_sqr pipeline (single rounding per element).
+void ggml_vk_relu_sqr(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+    ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_UNARY,
+                   vk_op_unary_push_constants_init(src0, dst),
+                   ctx->device->pipeline_relu_sqr[ggml_vk_float_type_idx(dst->type)]);
+}
+
 void ggml_vk_xielu(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     float * op_params = (float *)dst->op_params;
     vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, dst);
@@ -21517,6 +21526,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     case GGML_OP_UNARY:
         if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
             ggml_vk_topk_moe(ctx, compute_ctx, cgraph, node_idx);
+            break;
+        }
+        if (ctx->fused_relu_sqr) {
+            ggml_vk_relu_sqr(ctx, compute_ctx, src0, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
             break;
         }
         if (ctx->num_additional_fused_ops) {
@@ -23940,6 +23953,52 @@ static bool ggml_vk_can_fuse_unary_mul_pair(const struct ggml_cgraph * cgraph, i
            ggml_vk_can_fuse_unary_mul(cgraph, node_idx, node_idx + 1);
 }
 
+static bool ggml_vk_disable_fuse_relu_sqr() {
+    static const bool disabled = []() {
+        const char * env = getenv("GGML_VK_DISABLE_FUSE_RELU_SQR");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return disabled;
+}
+
+// Fuse the LLM_FFN_RELU_SQR activation pair: relu(x) followed by sqr(relu).
+// Both nodes are GGML_OP_UNARY over the same shape; sqr is the single output.
+static bool ggml_vk_can_fuse_relu_sqr(const struct ggml_cgraph * cgraph, int node_idx) {
+    if (ggml_vk_disable_fuse_relu_sqr()) {
+        return false;
+    }
+
+    const enum ggml_op ops[]     = { GGML_OP_UNARY, GGML_OP_UNARY };
+    const int           outputs[] = { node_idx + 1 };
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, 2, ops, outputs, 1)) {
+        return false;
+    }
+
+    const ggml_tensor * relu = cgraph->nodes[node_idx];
+    const ggml_tensor * sqr  = cgraph->nodes[node_idx + 1];
+
+    if (ggml_get_unary_op(relu) != GGML_UNARY_OP_RELU ||
+        ggml_get_unary_op(sqr)  != GGML_UNARY_OP_SQR) {
+        return false;
+    }
+    if (sqr->src[0] != relu) {
+        return false;
+    }
+    if (!ggml_vk_is_float_elementwise(relu) || !ggml_vk_is_float_elementwise(sqr)) {
+        return false;
+    }
+    if (relu->type != sqr->type || !ggml_are_same_shape(relu, sqr)) {
+        return false;
+    }
+    // ggml_unary guarantees contiguous rows; require it so the fused elementwise
+    // read/write stays a 1:1 index map with no cross-workgroup aliasing hazard.
+    if (!ggml_is_contiguous_rows(relu->src[0]) || !ggml_is_contiguous(sqr)) {
+        return false;
+    }
+
+    return true;
+}
+
 static bool ggml_vk_can_fuse_scale_silu(const struct ggml_cgraph * cgraph, int node_idx) {
     const ggml_tensor * scale = cgraph->nodes[node_idx];
     const ggml_tensor * silu  = cgraph->nodes[node_idx + 1];
@@ -25965,6 +26024,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
         ctx->fused_scale_silu = false;
+        ctx->fused_relu_sqr = false;
         ctx->fused_ssm_conv_gate = false;
         ctx->fused_ssm_conv_state_mode = SSM_CONV_STATE_NONE;
         ctx->fused_gdn_prologue = false;
@@ -26100,6 +26160,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                     case GGML_UNARY_OP_SILU:     fusion_string = "SILU_MUL";     break;
                     default:                     fusion_string = "SOFTPLUS_MUL"; break;
                 }
+                op_srcs_fused_elementwise[0] = true;
+                op_srcs_fused_elementwise[1] = true;
+            } else if (ggml_vk_can_fuse_relu_sqr(cgraph, i)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_relu_sqr = true;
+                fusion_string = "RELU_SQR";
                 op_srcs_fused_elementwise[0] = true;
                 op_srcs_fused_elementwise[1] = true;
             } else if (ggml_vk_can_fuse_ssm_conv_hist(ctx, cgraph, i)) {
@@ -26304,6 +26370,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_scale_silu = false;
+                ctx->fused_relu_sqr = false;
                 ctx->fused_ssm_conv_gate = false;
                 ctx->fused_ssm_conv_state_mode = SSM_CONV_STATE_NONE;
                 ctx->fused_gdn_prologue = false;
@@ -27072,6 +27139,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     is_src_of(graph->nodes[j], graph->nodes[c]) &&
                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_RMS_NORM && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_UNARY && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
+                    !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_UNARY && graph->nodes[j]->op == GGML_OP_UNARY && empty_or_scheduled_between(c+1, j)) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT && graph->nodes[j]->op == GGML_OP_ADD) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_ADD_ID) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_MUL) &&

@@ -74,6 +74,11 @@ float op_relu(float x) {
     return max(x, 0.0f);
 }
 
+float op_relu_sqr(float x) {
+    const float y = max(x, 0.0f);
+    return y * y;
+}
+
 float op_sigmoid(float x) {
     return 1.0f / (1.0f + exp(-x));
 }
