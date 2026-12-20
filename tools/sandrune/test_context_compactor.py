@@ -117,16 +117,18 @@ class TestCompactMessages(unittest.TestCase):
     def test_folding_under_tight_budget(self):
         msgs = [
             {"role": "system", "content": "policy"},
-            {"role": "user", "content": "q1"},
-            {"role": "assistant", "content": "a1"},
-            {"role": "user", "content": "q2"},
-            {"role": "tool", "content": "result2"},
-            {"role": "assistant", "content": "a2"},
-            {"role": "user", "content": "q3"},
+            {"role": "user", "content": "question one " * 2},
+            {"role": "assistant", "content": "answer one " * 2},
+            {"role": "user", "content": "question two " * 2},
+            {"role": "tool", "content": "result two " * 2},
+            {"role": "assistant", "content": "answer two " * 2},
+            {"role": "user", "content": "question three"},
             {"role": "assistant", "content": "final answer"},
         ]
         compacted, report = cc.compact_messages(msgs, max_chars=10, keep_recent_turns=1)
         self.assertEqual(report["folded_turns"], 6)
+        self.assertGreater(report["saved_chars"], 0)
+        self.assertFalse(report["within_budget"])
         summary = compacted[1]
         self.assertIn("[compacted 6 turns: roles=", summary["content"])
         self.assertIn("assistant", summary["content"])
@@ -184,27 +186,73 @@ class TestCompactMessages(unittest.TestCase):
         )
         self.assertEqual(report["folded_turns"], 2)
         self.assertIn("[compacted", compacted[0]["content"])
+        self.assertFalse(report["prefix_preserved"])
+
+    def test_unpaired_surrogate_does_not_crash(self):
+        payload = "bad\ud800surrogate " * 5
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "tool", "content": payload, "tool_call_id": "t1"},
+            {"role": "tool", "content": payload, "tool_call_id": "t2"},
+            {"role": "user", "content": "done"},
+        ]
+        compacted, report = cc.compact_messages(msgs, max_chars=10000, keep_recent_turns=1)
+        self.assertEqual(report["dedup_count"], 1)
+        self.assertLess(report["after_chars"], report["before_chars"])
+        self.assertTrue(report["within_budget"])
+        self.assertTrue(compacted[2]["content"].startswith("[dedup sha256:"))
+
+    def test_short_messages_never_inflated(self):
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "tool", "content": "ok", "tool_call_id": "t1"},
+            {"role": "tool", "content": "ok", "tool_call_id": "t2"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ok"},
+        ]
+        compacted, report = cc.compact_messages(
+            msgs, max_chars=1, keep_recent_turns=1, max_tool_chars=1
+        )
+        self.assertEqual(compacted, msgs)
+        self.assertEqual(report["after_chars"], report["before_chars"])
+        self.assertEqual(report["saved_chars"], 0)
+        self.assertEqual(report["dedup_count"], 0)
+        self.assertEqual(report["truncated_count"], 0)
+        self.assertEqual(report["folded_turns"], 0)
+        self.assertFalse(report["within_budget"])
+
+    def test_deepcopy_avoids_nested_aliasing(self):
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+        ]
+        compacted, _ = cc.compact_messages(msgs, max_chars=1000)
+        compacted[1]["content"][0]["text"] = "mutated"
+        self.assertEqual(msgs[1]["content"][0]["text"], "hello")
 
 
 class TestCLI(unittest.TestCase):
+    def _run_bytes(self, raw: bytes, max_chars: int, extra=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "msgs.json"
+            path.write_bytes(raw)
+            cmd = [
+                sys.executable, "-m", "tools.sandrune.context_compactor",
+                "--in", str(path), "--max-chars", str(max_chars),
+            ] + (extra or [])
+            return subprocess.run(
+                cmd, cwd=str(REPO), capture_output=True, text=True, timeout=30
+            )
+
     def _run(self, payload, max_chars, extra=None):
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as fh:
-            json.dump(payload, fh)
-            path = fh.name
-        cmd = [
-            sys.executable, "-m", "tools.sandrune.context_compactor",
-            "--in", path, "--max-chars", str(max_chars),
-        ] + (extra or [])
-        proc = subprocess.run(
-            cmd, cwd=str(REPO), capture_output=True, text=True, timeout=30
-        )
-        return proc
+        return self._run_bytes(json.dumps(payload).encode("utf-8"), max_chars, extra=extra)
 
     def test_cli_json_output(self):
+        payload = "duplicate tool payload " * 4
         msgs = [
             {"role": "system", "content": "sys"},
-            {"role": "tool", "content": "dup", "tool_call_id": "t1"},
-            {"role": "tool", "content": "dup", "tool_call_id": "t2"},
+            {"role": "tool", "content": payload, "tool_call_id": "t1"},
+            {"role": "tool", "content": payload, "tool_call_id": "t2"},
             {"role": "user", "content": "go"},
         ]
         proc = self._run(msgs, 100000, extra=["--json", "--keep-recent-turns", "1"])
@@ -214,6 +262,8 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(report["schema"], cc.SCHEMA)
         self.assertEqual(report["dedup_count"], 1)
         self.assertTrue(report["prefix_preserved"])
+        self.assertTrue(report["within_budget"])
+        self.assertGreater(report["saved_chars"], 0)
         self.assertEqual(len(data["messages"]), len(msgs))
 
     def test_cli_text_output_and_bad_input(self):
@@ -225,6 +275,12 @@ class TestCLI(unittest.TestCase):
         proc = self._run(msgs, 0)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("error:", proc.stderr)
+
+    def test_cli_invalid_utf8_exits_2(self):
+        proc = self._run_bytes(b"\xff\xfe\x00\x80", 100)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("error:", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
 
 
 if __name__ == "__main__":

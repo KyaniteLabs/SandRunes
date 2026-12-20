@@ -18,6 +18,7 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import sys
@@ -62,14 +63,16 @@ def compact_messages(
     if isinstance(max_tool_chars, bool) or not isinstance(max_tool_chars, int) or max_tool_chars <= 0:
         raise ValueError("max_tool_chars must be a positive integer")
 
-    working = [dict(m) for m in messages]
+    working = copy.deepcopy(messages)
     before_chars = _total_chars(working)
 
-    # Pinned prefix: leading contiguous system messages (never touched).
-    prefix_end = 0
-    if pin_system:
-        while prefix_end < len(working) and working[prefix_end].get("role") == "system":
-            prefix_end += 1
+    # Leading contiguous system messages (for truthful prefix_preserved reporting).
+    sys_end = 0
+    while sys_end < len(working) and working[sys_end].get("role") == "system":
+        sys_end += 1
+
+    # Pinned prefix: leading contiguous system messages (never touched when pinned).
+    prefix_end = sys_end if pin_system else 0
 
     recent_start = max(prefix_end, len(working) - keep_recent_turns)
     middle = list(range(prefix_end, recent_start))
@@ -84,12 +87,14 @@ def compact_messages(
         content = msg.get("content")
         if not isinstance(content, str):
             continue
-        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(content.encode("utf-8", errors="surrogatepass")).hexdigest()
         if digest in seen:
-            working[idx]["content"] = (
+            candidate = (
                 f"[dedup sha256:{digest[:12]} earlier_msg={seen[digest]} chars={len(content)}]"
             )
-            dedup_count += 1
+            if len(candidate) < len(content):
+                working[idx]["content"] = candidate
+                dedup_count += 1
         else:
             seen[digest] = idx
 
@@ -107,27 +112,33 @@ def compact_messages(
             tail = max_tool_chars // 2
             marker = f"[truncated {len(content) - max_tool_chars} chars]"
             if tail > 0:
-                working[idx]["content"] = content[:head] + marker + content[len(content) - tail:]
+                candidate = content[:head] + marker + content[len(content) - tail:]
             else:
-                working[idx]["content"] = content[:head] + marker
-            truncated_count += 1
+                candidate = content[:head] + marker
+            if len(candidate) < len(content):
+                working[idx]["content"] = candidate
+                truncated_count += 1
 
     # 3. Fold oldest middle turns into one compact summary if still over budget.
     folded_turns = 0
     if middle and _total_chars(working) > max_chars:
+        middle_chars = sum(_char_len(working[idx]) for idx in middle)
         roles = ",".join(sorted({str(working[idx].get("role", "?")) for idx in middle}))
-        summary = {"role": "system", "content": f"[compacted {len(middle)} turns: roles={roles}]"}
-        working[prefix_end:recent_start] = [summary]
-        folded_turns = len(middle)
+        summary_text = f"[compacted {len(middle)} turns: roles={roles}]"
+        if len(summary_text) < middle_chars:
+            summary = {"role": "system", "content": summary_text}
+            working[prefix_end:recent_start] = [summary]
+            folded_turns = len(middle)
 
     after_chars = _total_chars(working)
-    prefix_preserved = working[:prefix_end] == messages[:prefix_end]
+    prefix_preserved = working[:sys_end] == messages[:sys_end]
 
     report = {
         "schema": SCHEMA,
         "before_chars": before_chars,
         "after_chars": after_chars,
         "saved_chars": before_chars - after_chars,
+        "within_budget": after_chars <= max_chars,
         "dedup_count": dedup_count,
         "truncated_count": truncated_count,
         "folded_turns": folded_turns,
@@ -149,11 +160,8 @@ def _main(argv=None) -> int:
     try:
         with open(args.in_path, "r", encoding="utf-8") as fh:
             messages = json.load(fh)
-    except OSError as exc:
-        print(f"error: cannot read {args.in_path}: {exc}", file=sys.stderr)
-        return 2
-    except json.JSONDecodeError as exc:
-        print(f"error: invalid JSON in {args.in_path}: {exc}", file=sys.stderr)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"error: cannot load {args.in_path}: {exc}", file=sys.stderr)
         return 2
 
     try:
