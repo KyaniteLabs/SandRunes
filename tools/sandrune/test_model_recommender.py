@@ -372,6 +372,17 @@ class TestModelRecommender(unittest.TestCase):
         lfm3 = mr.lookup_sampling_profile("LFM3-1.7B-Q4_K_M.gguf")
         self.assertEqual((lfm3.temp, lfm3.top_k, lfm3.repeat_penalty), (0.1, 50, 1.1))
 
+        c3_think = mr.lookup_sampling_profile("Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS.gguf")
+        self.assertEqual(
+            (c3_think.temp, c3_think.top_p, c3_think.top_k, c3_think.min_p, c3_think.repeat_penalty, c3_think.reasoning),
+            (1.0, 0.95, 0, 0.0, 1.0, "on"),
+        )
+        c3_inst = mr.lookup_sampling_profile("Nemotron-Labs-Cascade-3-30B-A3B.gguf", mode="instruct")
+        self.assertEqual(
+            (c3_inst.temp, c3_inst.top_p, c3_inst.top_k, c3_inst.min_p, c3_inst.reasoning),
+            (1.0, 0.95, 0, 0.0, "off"),
+        )
+
         # 16 GiB UMA machine (Steam Deck) should include Qwen4-35B-A3B IQ2_XXS in top recommendations
         hw_16g = mr.build_hardware_profile(
             vk={"device": "AMD Custom GPU 0405 (RADV VANGOGH)", "driver": "Mesa RADV", "coopmat": False, "int_dot": True},
@@ -449,6 +460,20 @@ class TestModelRecommender(unittest.TestCase):
             )
             self.assertNotEqual(p_bad.returncode, 0)
 
+            # Cascade-3 dry-run applies official NVIDIA thinking sampling flags
+            c3_file = root / "Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS.gguf"
+            _write_minimal_gguf(c3_file, arch="nemotron_h_moe", size_pad=1024)
+            p_c3 = subprocess.run(
+                [sys.executable, str(cli), "serve", str(c3_file), "--alias", "c3", "--dry-run"],
+                env=env, capture_output=True, text=True, check=True, timeout=15,
+            )
+            self.assertIn('"--temp" "1"', p_c3.stdout)
+            self.assertIn('"--top-p" "0.95"', p_c3.stdout)
+            self.assertIn('"--top-k" "0"', p_c3.stdout)
+            self.assertIn('"--min-p" "0"', p_c3.stdout)
+            self.assertIn('"--repeat-penalty" "1"', p_c3.stdout)
+            self.assertIn('"--reasoning" "on"', p_c3.stdout)
+
     def test_sampling_normalization_modes_and_iq2_budget_edges(self) -> None:
         # Normalization handles underscores, dashes, dots, and mixed case
         self.assertEqual(mr.detect_sampling_family("Qwopus3_5-4B-Coder-MTP.gguf"), "Qwen3.5")
@@ -457,6 +482,8 @@ class TestModelRecommender(unittest.TestCase):
         self.assertEqual(mr.detect_sampling_family("Gemma_4_E4B.gguf"), "Gemma4")
         self.assertEqual(mr.detect_sampling_family("LFM-3-1.7B.gguf"), "LFM3")
         self.assertEqual(mr.detect_sampling_family("Bonsai-27B.gguf"), "Bonsai")
+        self.assertEqual(mr.detect_sampling_family("Cascade-3-30B-A3B-XS-IQ4NL-IQ2XS.gguf"), "Cascade3")
+        self.assertEqual(mr.detect_sampling_family("Nemotron-Labs-Cascade-3-30B-A3B.gguf"), "Cascade3")
 
         # mode="off" returns None; invalid mode raises ValueError; strict_mode rejects missing preset
         self.assertIsNone(mr.lookup_sampling_profile("Qwen4", mode="off"))
