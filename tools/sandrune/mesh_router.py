@@ -51,10 +51,20 @@ CIRCUIT_BASE_TTL_S = 30.0
 CIRCUIT_MAX_TTL_S = 120.0
 PRIORITY_MAP = {"P0": 0, "P1": 1, "P2": 2}
 TOPOLOGY_CACHE_TTL_S = 5.0
+LAST_GOOD_TOPO_TTL_S = 30.0
 MAX_SSE_SUBSCRIBERS = 32
 MAX_STREAM_BYTES = 4 * 1024 * 1024
 STREAM_DEADLINE_S = 300.0
 MAX_CONTROL_ENTRIES = 128
+ANTHROPIC_VERSION_DEFAULT = "2023-06-01"
+
+_ANTHROPIC_STOP_REASON_BY_FINISH = {
+    "stop": "end_turn",
+    "length": "max_tokens",
+    "tool_calls": "tool_use",
+    "tool_use": "tool_use",
+    "stop_sequence": "stop_sequence",
+}
 
 
 class _ClientDisconnected(Exception):
@@ -90,6 +100,17 @@ def _percentile(values: list[float], pct: float) -> float | None:
     return round(s[idx], 2)
 
 
+def _topology_has_serving(topo: dict[str, Any] | None) -> bool:
+    if not isinstance(topo, dict):
+        return False
+    nodes = topo.get("nodes")
+    if not isinstance(nodes, list):
+        return False
+    return any(
+        isinstance(n, dict) and n.get("role") == "serving" and n.get("online") for n in nodes
+    )
+
+
 def compute_prefix_hash(messages: list[dict[str, Any]] | None) -> str:
     """Stable SHA-256 prefix hash over system + first user message for KV-cache affinity."""
     if not messages or not isinstance(messages, list):
@@ -107,6 +128,45 @@ def compute_prefix_hash(messages: list[dict[str, Any]] | None) -> str:
     if not parts:
         return ""
     return hashlib.sha256("\n".join(parts).encode("utf-8", "replace")).hexdigest()[:24]
+
+
+def _anthropic_stop_reason(finish_reason: str | None) -> str:
+    """Map an upstream OpenAI finish_reason to its Anthropic stop_reason verbatim-equivalent."""
+    return _ANTHROPIC_STOP_REASON_BY_FINISH.get(str(finish_reason or "").strip().lower(), "end_turn")
+
+
+def _anthropic_flat_text(content: Any) -> str:
+    """Flatten an Anthropic content field (plain string or content-block list) to text."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, dict) and isinstance(block.get("text"), str) and block.get("text"):
+            parts.append(str(block["text"]))
+    return "\n".join(parts)
+
+
+def anthropic_messages_to_openai(body: dict[str, Any]) -> list[dict[str, str]]:
+    """Translate an Anthropic /v1/messages body into OpenAI chat messages for
+    upstream mesh peers. System + first user text survive verbatim so the
+    KV-prefix affinity hash sees the same conversation the client sent."""
+    msgs: list[dict[str, str]] = []
+    sys_txt = _anthropic_flat_text(body.get("system"))
+    if sys_txt:
+        msgs.append({"role": "system", "content": sys_txt})
+    raw = body.get("messages")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("messages must be a non-empty array")
+    for m in raw:
+        if not isinstance(m, dict):
+            raise ValueError("each message must be an object")
+        role = str(m.get("role") or "").strip().lower()
+        if role not in ("user", "assistant"):
+            raise ValueError("message roles must be user or assistant")
+        msgs.append({"role": role, "content": _anthropic_flat_text(m.get("content"))})
+    return msgs
 
 
 class PriorityGate:
@@ -735,6 +795,8 @@ class MeshRouter:
                 byte_cap = max(1, int(max_stream_bytes))
                 first_tok_ms: float | None = None
                 content_parts: list[str] = []
+                reasoning_parts: list[str] = []
+                upstream_finish = ""
                 stream_chunks = 0
                 stream_bytes = 0
                 prompt_toks = 0
@@ -844,10 +906,20 @@ class MeshRouter:
                                 cached_toks = int(pd.get("cached_tokens") or cached_toks)
                         choices = ev.get("choices")
                         if isinstance(choices, list) and choices:
-                            delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                            ch0 = choices[0] if isinstance(choices[0], dict) else {}
+                            fr = ch0.get("finish_reason")
+                            if isinstance(fr, str) and fr:
+                                upstream_finish = fr
+                            delta = ch0.get("delta") if isinstance(ch0, dict) else None
                             if isinstance(delta, dict):
                                 if first_tok_ms is None and (delta.get("content") or delta.get("reasoning_content")):
                                     first_tok_ms = (time.monotonic() - t0) * 1000.0
+                                r_txt = delta.get("reasoning_content")
+                                if isinstance(r_txt, str) and r_txt:
+                                    reasoning_parts.append(r_txt)
+                                th_txt = delta.get("thinking")
+                                if isinstance(th_txt, str) and th_txt:
+                                    reasoning_parts.append(th_txt)
                                 if delta.get("content"):
                                     if on_event is None:
                                         content_parts.append(str(delta["content"]))
@@ -890,6 +962,8 @@ class MeshRouter:
                         "link_mode": link_mode,
                         "failover": failover_tag,
                         "content": "".join(content_parts),
+                        "reasoning_content": "".join(reasoning_parts),
+                        "finish_reason": upstream_finish,
                         "usage": {
                             "prompt_tokens": prompt_toks,
                             "completion_tokens": comp_toks or eff_toks,
@@ -920,6 +994,8 @@ class MeshRouter:
                         "link_mode": link_mode,
                         "failover": failover_tag,
                         "content": "",
+                        "reasoning_content": "".join(reasoning_parts),
+                        "finish_reason": upstream_finish,
                         "usage": {
                             "prompt_tokens": prompt_toks,
                             "completion_tokens": comp_toks or eff_toks,
@@ -972,11 +1048,23 @@ class SandruneRouterHTTPServer(http.server.ThreadingHTTPServer):
         self._topology_lock = threading.Lock()
         self._topology_cache: dict[str, Any] | None = None
         self._topology_cache_at = 0.0
+        self._topology_last_good: dict[str, Any] | None = None
+        self._topology_last_good_at = 0.0
         self._shutdown_event = threading.Event()
         super().__init__(server_address, _RouterRequestHandler)
 
     def get_topology(self, refresh: bool = False) -> dict[str, Any]:
-        """Return a short-lived cached mesh topology (5s) to de-storm discovery."""
+        """Return a short-lived cached mesh topology (5s) to de-storm discovery.
+
+        The default 0.8s per-peer probe window can transiently mark a live
+        tailnet peer offline, so a fresh discovery that finds zero serving
+        online nodes while a recent snapshot still had healthy peers is
+        retried once and, if it still comes back empty, the last known-good
+        snapshot is served for up to LAST_GOOD_TOPO_TTL_S instead of failing
+        live inference with a spurious 503. The fallback stays bounded: past
+        the TTL (or after any control-plane invalidation) the honest empty
+        topology is returned again.
+        """
         now = time.monotonic()
         with self._topology_lock:
             if (
@@ -985,7 +1073,23 @@ class SandruneRouterHTTPServer(http.server.ThreadingHTTPServer):
                 and (now - self._topology_cache_at) < TOPOLOGY_CACHE_TTL_S
             ):
                 return self._topology_cache
+            last_good = self._topology_last_good
+            last_good_at = self._topology_last_good_at
         topo = mesh.discover_mesh_topology()
+        if (
+            not _topology_has_serving(topo)
+            and last_good is not None
+            and (time.monotonic() - last_good_at) <= LAST_GOOD_TOPO_TTL_S
+        ):
+            # Probable transient probe flap on a live peer: retry discovery
+            # once before trusting the empty result.
+            topo = mesh.discover_mesh_topology()
+        if _topology_has_serving(topo):
+            with self._topology_lock:
+                self._topology_last_good = topo
+                self._topology_last_good_at = time.monotonic()
+        elif last_good is not None and (time.monotonic() - last_good_at) <= LAST_GOOD_TOPO_TTL_S:
+            topo = last_good
         with self._topology_lock:
             self._topology_cache = topo
             self._topology_cache_at = time.monotonic()
@@ -995,6 +1099,10 @@ class SandruneRouterHTTPServer(http.server.ThreadingHTTPServer):
         with self._topology_lock:
             self._topology_cache = None
             self._topology_cache_at = 0.0
+            # A control-plane change (drain/override/circuit clear) must not be
+            # masked by a stale last-known-good snapshot.
+            self._topology_last_good = None
+            self._topology_last_good_at = 0.0
 
     def get_tailnet_dns_name(self) -> str | None:
         """Lazy-refresh the self Tailnet MagicDNS name (retry at most every 60s)."""
@@ -1296,17 +1404,209 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             }
             if res.get("failover"):
                 extra["X-Sandrune-Failover"] = _sanitize_text(res["failover"], 96)
+            msg: dict[str, Any] = {"role": "assistant", "content": res["content"]}
+            if res.get("reasoning_content"):
+                msg["reasoning_content"] = res["reasoning_content"]
             self._send_json(200, {
                 "id": res["call_id"],
                 "object": "chat.completion",
                 "model": res["model"],
                 "choices": [{
                     "index": 0,
-                    "message": {"role": "assistant", "content": res["content"]},
-                    "finish_reason": "stop",
+                    "message": msg,
+                    "finish_reason": res["finish_reason"] or "stop",
                 }],
                 "usage": res["usage"],
             }, extra=extra)
+            return
+        if path == "/v1/messages":
+            # Anthropic Messages API ingress: translate the request to the same
+            # OpenAI chat pipeline used by /v1/chat/completions (auth, 512 KiB
+            # body cap, origin checks, priority gate, keep-alive pooling and
+            # bounded drain all shared), then translate the response back.
+            # Prefix affinity hashes the translated system + messages.
+            def _anth_err(code: int, etype: str, message: str) -> None:
+                self._send_json(code, {"type": "error", "error": {"type": etype, "message": _sanitize_text(message, 200)}})
+
+            model = str(body.get("model") or "").strip()
+            if not model:
+                _anth_err(400, "invalid_request_error", "model is required")
+                return
+            max_tokens = body.get("max_tokens")
+            if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+                _anth_err(400, "invalid_request_error", "max_tokens must be a positive integer")
+                return
+            try:
+                openai_msgs = anthropic_messages_to_openai(body)
+            except ValueError as exc:
+                _anth_err(400, "invalid_request_error", str(exc))
+                return
+            openai_body: dict[str, Any] = {"model": model, "messages": openai_msgs, "max_tokens": int(max_tokens)}
+            for passthrough in ("temperature", "top_p"):
+                val = body.get(passthrough)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    openai_body[passthrough] = val
+            stop_seqs = body.get("stop_sequences")
+            if isinstance(stop_seqs, list) and stop_seqs and all(isinstance(s, str) and s for s in stop_seqs):
+                openai_body["stop"] = [str(s) for s in stop_seqs][:4]
+            if isinstance(body.get("thinking"), dict):
+                openai_body["thinking"] = body["thinking"]
+            topo = srv.get_topology()
+            route = self.headers.get("X-Mesh-Route") or "auto"
+            prio = self.headers.get("X-Mesh-Priority") or "P1"
+            client = self.headers.get("X-Mesh-Client") or "api"
+            anth_version = _sanitize_text(self.headers.get("anthropic-version") or ANTHROPIC_VERSION_DEFAULT, 32)
+            if not bool(body.get("stream", False)):
+                try:
+                    res = srv.router.stream_chat_routed(
+                        nodes=topo["nodes"],
+                        body=openai_body,
+                        route=route,
+                        priority=prio,
+                        client=client,
+                    )
+                except RuntimeError as exc:
+                    _anth_err(503, "api_error", _sanitize_text(exc, 160))
+                    return
+                content_blocks: list[dict[str, Any]] = []
+                if res.get("reasoning_content"):
+                    content_blocks.append({"type": "thinking", "thinking": res["reasoning_content"]})
+                if res.get("content"):
+                    content_blocks.append({"type": "text", "text": res["content"]})
+                usage = res["usage"]
+                extra = {
+                    "anthropic-version": anth_version,
+                    "X-Sandrune-Node": _sanitize_text(res["node"], 64),
+                    "X-Sandrune-Call-Id": _sanitize_text(res["call_id"], 48),
+                    "X-Sandrune-Link": _sanitize_text(res["link_mode"], 24),
+                }
+                if res.get("failover"):
+                    extra["X-Sandrune-Failover"] = _sanitize_text(res["failover"], 96)
+                self._send_json(200, {
+                    "id": f"msg_{res['call_id']}",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": res["model"],
+                    "content": content_blocks,
+                    "stop_reason": _anthropic_stop_reason(res["finish_reason"]),
+                    "stop_sequence": None,
+                    "usage": {
+                        "input_tokens": int(usage.get("prompt_tokens") or 0),
+                        "output_tokens": int(usage.get("completion_tokens") or 0),
+                    },
+                }, extra=extra)
+                return
+            stream_state: dict[str, Any] = {"sent": False, "open_kind": "", "open_idx": 0, "next_idx": 0}
+            msg_id = f"msg_{int(time.time())}-{_sanitize_text(client, 24) or 'api'}"
+
+            def _sse(event_type: str, payload: dict[str, Any]) -> None:
+                self.wfile.write(
+                    f"event: {event_type}\ndata: ".encode("ascii")
+                    + json.dumps(payload, ensure_ascii=True, allow_nan=False).encode("utf-8")
+                    + b"\n\n"
+                )
+                self.wfile.flush()
+
+            def _ensure_sse_headers() -> None:
+                if stream_state["sent"]:
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("anthropic-version", anth_version)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                _sse("message_start", {
+                    "type": "message_start",
+                    "message": {
+                        "id": msg_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": model,
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 0, "output_tokens": 0},
+                    },
+                })
+                stream_state["sent"] = True
+
+            def _sse_close_open() -> None:
+                if stream_state["open_kind"]:
+                    _sse("content_block_stop", {"type": "content_block_stop", "index": stream_state["open_idx"]})
+                    stream_state["open_kind"] = ""
+
+            def _emit(delta: dict[str, Any]) -> None:
+                r_txt = delta.get("reasoning_content")
+                th_txt = delta.get("thinking")
+                c_txt = delta.get("content")
+                r_str = r_txt if isinstance(r_txt, str) else ""
+                th_str = th_txt if isinstance(th_txt, str) else ""
+                c_str = c_txt if isinstance(c_txt, str) else ""
+                if not (r_str or th_str or c_str):
+                    return
+                _ensure_sse_headers()
+                if r_str or th_str:
+                    if stream_state["open_kind"] != "thinking":
+                        _sse_close_open()
+                        idx = stream_state["next_idx"]
+                        stream_state["next_idx"] = idx + 1
+                        stream_state["open_kind"] = "thinking"
+                        stream_state["open_idx"] = idx
+                        _sse("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {"type": "thinking", "thinking": ""}})
+                    _sse("content_block_delta", {"type": "content_block_delta", "index": stream_state["open_idx"], "delta": {"type": "thinking_delta", "thinking": r_str + th_str}})
+                if c_str:
+                    if stream_state["open_kind"] != "text":
+                        _sse_close_open()
+                        idx = stream_state["next_idx"]
+                        stream_state["next_idx"] = idx + 1
+                        stream_state["open_kind"] = "text"
+                        stream_state["open_idx"] = idx
+                        _sse("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}})
+                    _sse("content_block_delta", {"type": "content_block_delta", "index": stream_state["open_idx"], "delta": {"type": "text_delta", "text": c_str}})
+
+            try:
+                stream_res = srv.router.stream_chat_routed(
+                    nodes=topo["nodes"],
+                    body=openai_body,
+                    route=route,
+                    priority=prio,
+                    client=client,
+                    on_event=_emit,
+                )
+            except RuntimeError as exc:
+                if not stream_state["sent"]:
+                    _anth_err(503, "api_error", _sanitize_text(exc, 160))
+                    return
+                try:
+                    _sse("error", {"type": "error", "error": {"type": "api_error", "message": _sanitize_text(exc, 160)}})
+                except OSError:
+                    pass
+                return
+            except OSError:
+                if not stream_state["sent"]:
+                    _anth_err(503, "api_error", "stream_failed")
+                return
+            if stream_res.get("client_disconnected"):
+                return
+            _ensure_sse_headers()
+            try:
+                _sse_close_open()
+                usage = stream_res["usage"]
+                _sse("message_delta", {
+                    "type": "message_delta",
+                    "delta": {
+                        "stop_reason": _anthropic_stop_reason(stream_res["finish_reason"]),
+                        "stop_sequence": None,
+                    },
+                    "usage": {
+                        "input_tokens": int(usage.get("prompt_tokens") or 0),
+                        "output_tokens": int(usage.get("completion_tokens") or 0),
+                    },
+                })
+                _sse("message_stop", {"type": "message_stop"})
+            except OSError:
+                return
             return
         self._send_json(404, {"error": "not_found"})
 
