@@ -83,7 +83,7 @@ VK_DRIVER_FILES="$SANDRUNE_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
   ./build-sandrune/bin/test-backend-ops test -b Vulkan0 -o FLASH_ATTN_EXT
 ```
 
-### Run Formal Verification Suite (`14 / 14` Checks)
+### Run Formal Verification Suite (`17 / 17` Checks)
 
 ```bash
 uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py
@@ -218,6 +218,6 @@ Run every applicable gate and report exact pass counts:
 
 1. **Vulkan backend / shader change:** Run `test-backend-ops test -b Vulkan0` (both stock and `HK_ENABLE_COOPMAT=1` if touching matmul/MoE/FlashAttention) and confirm `0` failures (`25,721 / 25,721` on both backends).
 2. **Performance change:** Run `sandrune bench --coopmat --compare-stock` or `test-backend-ops perf` and report exact `us`, `GFLOPS`/`TFLOPS`, or `t/s` deltas. Check `SANDRUNE_PROF=1` for `0` register spills on AGX.
-3. **Pre-PR / formal / CLI / docs change:** Run `python3 tools/sandrune/preflight_check.py` (`verify_formal.py` `14 / 14` PASS, `pyflakes` 0, `PKGBUILD` OK, dash/ASCII/version/doc sync) and check `docs/sandrune/REVIEW-CHECKLIST.md` when reviewing Vulkan storage layouts, graph fusions, or FP16 scaling.
+3. **Pre-PR / formal / CLI / docs change:** Run `python3 tools/sandrune/preflight_check.py` (`verify_formal.py` `17 / 17` PASS, `pyflakes` 0, `PKGBUILD` OK, dash/ASCII/version/doc sync) and check `docs/sandrune/REVIEW-CHECKLIST.md` when reviewing Vulkan storage layouts, graph fusions, or FP16 scaling.
 4. **Model loader / UMA change:** Verify `0` duplicate page-cache pages with `mincore()` on a GGUF load.
 5. **Server / E2E change:** Verify `llama-server` HTTP + SSE + mid-stream cancel + `SIGTERM`, `/v1/embeddings` (`norm=1.0000`), and hostile `VkPipelineCache` recovery.

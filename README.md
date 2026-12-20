@@ -117,6 +117,6 @@ The [CLI setup guide](docs/sandrune/HARDWARE.md#additional-setup) shows how to i
 
 Found a slowdown? [Report it](https://github.com/KyaniteLabs/SandRunes/issues/new/choose) with the GPU, driver, OS, model filename, commit, command and both benchmark runs. Remove private paths before sharing.
 
-For patches, see [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) and the [review checklist](docs/sandrune/REVIEW-CHECKLIST.md). The [verification guide](docs/sandrune/HARDWARE.md#verification) covers the 14/14 core checks, additional verifiers and hardware tests.
+For patches, see [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) and the [review checklist](docs/sandrune/REVIEW-CHECKLIST.md). The [verification guide](docs/sandrune/HARDWARE.md#verification) covers the 17/17 core checks, additional verifiers and hardware tests.
 
 SandRunes builds on [llama.cpp](https://github.com/ggml-org/llama.cpp), [PrismML](https://github.com/PrismML-Eng/llama.cpp), [Mesa](https://gitlab.freedesktop.org/mesa/mesa) and [Asahi Linux](https://asahilinux.org/). [Credits and AI disclosure](docs/sandrune/HARDWARE.md#credits-and-ai-disclosure) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)

@@ -555,6 +555,67 @@ class TestIOSWorkflowSupplyChainAndASCII(unittest.TestCase):
         self.assertNotIn("return 0;\n    }\n}", body)
 
 
+class TestIOSMeshPortabilityContracts(unittest.TestCase):
+    """Mesh client portability: forward-compatible decode, streamed manifest cap, SNI pinning, roles."""
+
+    def _mesh_swift(self) -> str:
+        return (IOS_DIR / "Sources" / "SandruneKit" / "Mesh" / "SandruneMesh.swift").read_text(encoding="utf-8")
+
+    def test_manifest_forward_compatible_decode(self) -> None:
+        mesh_swift = self._mesh_swift()
+        self.assertIn("public init(from decoder: Decoder) throws", mesh_swift)
+        self.assertIn("private enum CodingKeys: String, CodingKey", mesh_swift)
+        self.assertIn("let c = try decoder.container(keyedBy: CodingKeys.self)", mesh_swift)
+        # New optional manifest fields must decode with defaults instead of failing the whole manifest.
+        self.assertGreaterEqual(mesh_swift.count("decodeIfPresent"), 10)
+        for token in (
+            "try c.decode(String.self, forKey: .host)",
+            "decodeIfPresent(Bool.self, forKey: .rpcActive) ?? false",
+            "decodeIfPresent(Bool.self, forKey: .rdmaCapable) ?? false",
+            "decodeIfPresent(Int.self, forKey: .beaconPort)",
+            "decodeIfPresent(Double.self, forKey: .thermalC)",
+        ):
+            self.assertIn(token, mesh_swift)
+
+    def test_probe_node_manifest_streams_under_cap_and_pins_sni(self) -> None:
+        mesh_swift = self._mesh_swift()
+        start = mesh_swift.index("static func probeNodeManifest")
+        probe = mesh_swift[start:]
+        probe = probe[: probe.index("static func", 20)]
+        # Streams bytes incrementally against a 256 KiB cap instead of buffering session.data(for:).
+        self.assertIn("session.bytes(for: req)", probe)
+        self.assertIn("262_144", probe)
+        self.assertNotIn("try await session.data(for:", probe)
+        self.assertNotIn("try? await session.data(for:", probe)
+        # Hostname HTTPS uses NWConnection with TLS SNI pinned to the canonical host.
+        self.assertIn("SandruneRemoteChatClient.sendPinnedHTTPSRequest(", probe)
+        self.assertIn("pinnedIP: resolved.pinnedIP", probe)
+        self.assertIn("sniHost: resolved.canonicalHost", probe)
+        self.assertIn("canImport(Network)", probe)
+        self.assertIn("canImport(Security)", probe)
+
+    def test_send_pinned_https_request_uses_nwconnection_sni(self) -> None:
+        mesh_swift = self._mesh_swift()
+        start = mesh_swift.index("static func sendPinnedHTTPSRequest(")
+        fn = mesh_swift[start:]
+        fn = fn[: fn.index("\n    static func", 20)] if "\n    static func" in fn[20:] else fn[:4000]
+        self.assertIn("NWConnection(", fn)
+        self.assertIn("sniHost.withCString", fn)
+        self.assertIn("sec_protocol_options_set_tls_server_name", fn)
+
+    def test_node_beacon_browsing_and_client_only_exclusion(self) -> None:
+        mesh_swift = self._mesh_swift()
+        self.assertIn('public static let nodeServiceType = "_sandrune-node._tcp"', mesh_swift)
+        self.assertIn("_sandrune-node._tcp", mesh_swift)
+        # generate() refuses client-only nodes before opening any socket.
+        gen_idx = mesh_swift.index("guard peer.role != .clientOnly else {")
+        self.assertIn("throw SandruneMeshError.peerUnavailable(\"client-only node:", mesh_swift[gen_idx : gen_idx + 220])
+        state_swift = (IOS_DIR / "Sources" / "SandruneKit" / "UI" / "SandruneMobileState.swift").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("meshPeers.filter { $0.role != .clientOnly }", state_swift)
+
+
 if __name__ == "__main__":
     # Honor PYTHONDONTWRITEBYTECODE cleanly when run directly.
     os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")

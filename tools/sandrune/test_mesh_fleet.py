@@ -18,8 +18,10 @@ import http.server
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
+import socket
 import stat
 import struct
 import subprocess
@@ -28,6 +30,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
@@ -727,7 +730,7 @@ class TestMeshRouterAndUIServer(unittest.TestCase):
                 fake_topo = {
                     "nodes": [
                         {"id": "peer-fail", "node_id": "peer-fail", "name": "FailA", "host": "127.0.0.1", "port": srv_a.server_port, "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": True, "link_mode": "self", "active_model": "qwen-test", "models": ["qwen-test"], "slots_total": 2, "slots_busy": 0},
-                        {"id": "peer-ok", "node_id": "peer-ok", "name": "OkB", "host": "127.0.0.1", "port": srv_b.server_port, "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": False, "transport": "lan", "link_mode": "direct", "active_model": "qwen-test", "models": ["qwen-test"], "slots_total": 2, "slots_busy": 0},
+                        {"id": "peer-ok", "node_id": "peer-ok", "name": "OkB", "host": "127.0.0.1", "port": srv_b.server_port, "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": False, "transport": "tailnet", "source": "tailnet", "tailnet_verified": True, "link_mode": "direct", "active_model": "qwen-test", "models": ["qwen-test"], "slots_total": 2, "slots_busy": 0},
                     ],
                     "counts": {"serving": 2, "total": 2},
                     "control": {"disabled_nodes": [], "circuit_breakers": {}, "route_overrides": {}},
@@ -876,6 +879,76 @@ class TestTUIAndCLIMesh(unittest.TestCase):
             )
             self.assertNotEqual(bad_res.returncode, 0)
 
+            # --device auto omits -dev entirely (RPC chain is only built for an explicit local device).
+            env_no_probe = dict(env)
+            env_no_probe["PATH"] = str(bin_dir)
+            auto_res = subprocess.run(
+                [
+                    sys.executable, cli, "serve", str(gguf),
+                    "--alias", "split-test",
+                    "--rpc-nodes", "100.64.0.2:50052",
+                    "--tensor-split", "0.6,0.4",
+                    "--foreground", "--dry-run",
+                ],
+                capture_output=True, text=True, timeout=15, env=env_no_probe,
+            )
+            self.assertEqual(auto_res.returncode, 0, auto_res.stderr)
+            self.assertNotIn('"-dev"', auto_res.stdout)
+
+            # Explicit --device chains RPC endpoints ahead of the local GPU.
+            dev_res = subprocess.run(
+                [
+                    sys.executable, cli, "serve", str(gguf),
+                    "--alias", "split-test",
+                    "--device", "Vulkan0",
+                    "--rpc-nodes", "100.64.0.2:50052",
+                    "--tensor-split", "0.6,0.4",
+                    "--foreground", "--dry-run",
+                ],
+                capture_output=True, text=True, timeout=15, env=env_no_probe,
+            )
+            self.assertEqual(dev_res.returncode, 0, dev_res.stderr)
+            self.assertIn('"-dev" "RPC0[100.64.0.2:50052],Vulkan0"', dev_res.stdout)
+
+            # --parallel 2 scales the local memory check by coord_share (the last tensor-split weight).
+            meminfo = Path("/proc/meminfo").read_text(encoding="utf-8")
+            match = re.search(r"^MemTotal:\s+(\d+)\s+kB", meminfo, re.MULTILINE)
+            self.assertIsNotNone(match, "cannot read MemTotal")
+            total_gib = int(match.group(1)) / (1024.0 * 1024.0)
+            budget_gib = max(1, min(int(total_gib * 0.75), int(total_gib - 4)))
+            model_gib = max(24, 20 * budget_gib)
+            big_gguf = root / "big.gguf"
+            with open(big_gguf, "wb") as fh:
+                fh.write(b"GGUF" + struct.pack("<IQQ", 3, 0, 0))
+                fh.truncate(model_gib * (1024 ** 3))
+            rpc_arg = "100.64.0.2:50052,100.64.0.3:50052"
+            scaled_res = subprocess.run(
+                [
+                    sys.executable, cli, "serve", str(big_gguf),
+                    "--alias", "coord-share",
+                    "--rpc-nodes", rpc_arg,
+                    "--tensor-split", "0.97,0.02,0.01",
+                    "--parallel", "2",
+                    "--foreground", "--dry-run",
+                ],
+                capture_output=True, text=True, timeout=20, env=env_no_probe,
+            )
+            self.assertEqual(scaled_res.returncode, 0, scaled_res.stderr)
+            self.assertIn("0.97,0.02,0.01", scaled_res.stdout)
+            # Without the split, the default 1/(n+1) share leaves a "local" model far past the safe budget.
+            unscaled_res = subprocess.run(
+                [
+                    sys.executable, cli, "serve", str(big_gguf),
+                    "--alias", "coord-share",
+                    "--rpc-nodes", rpc_arg,
+                    "--parallel", "2",
+                    "--foreground", "--dry-run",
+                ],
+                capture_output=True, text=True, timeout=20, env=env_no_probe,
+            )
+            self.assertNotEqual(unscaled_res.returncode, 0)
+            self.assertIn("> safe budget", unscaled_res.stderr)
+
 
 class TestMeshCodeModeAgent(unittest.TestCase):
     def test_sdk_mesh_topology_and_split_sandboxed(self) -> None:
@@ -1001,6 +1074,1134 @@ class TestMeshCodeModeAgent(unittest.TestCase):
             s_ok.server_close()
             t1.join(timeout=3)
             t2.join(timeout=3)
+
+
+class TestMeshSplitOrderingAndProbeSafety(unittest.TestCase):
+    """PR #164 deferral: [RPC0..RPCn, Local] tensor-split parity and zero fs probing."""
+
+    def _nodes(self):
+        return [
+            {"id": "peer-aaaaaaaaaaaa", "node_id": "peer-aaaaaaaaaaaa", "name": "Studio", "host": "127.0.0.1",
+             "port": 8080, "scheme": "http", "role": "serving", "status": "online", "online": True,
+             "is_local": True, "transport": "loopback", "source": "loopback", "link_mode": "self",
+             "safe_budget_gib": 28.0, "peak_bw_gbs": 400.0},
+            {"id": "peer-bbbbbbbbbbbb", "node_id": "peer-bbbbbbbbbbbb", "name": "MiniFast", "host": "100.64.0.2",
+             "port": 8080, "scheme": "http", "role": "rpc-worker", "status": "online", "online": True,
+             "is_local": False, "transport": "tailnet", "source": "tailnet", "tailnet_verified": True,
+             "link_mode": "direct", "safe_budget_gib": 20.0, "peak_bw_gbs": 168.0, "latency_ms": 1.0,
+             "active_model": "qwen-test"},
+            {"id": "peer-cccccccccccc", "node_id": "peer-cccccccccccc", "name": "Mini2", "host": "100.64.0.3",
+             "port": 8080, "scheme": "http", "role": "rpc-worker", "status": "online", "online": True,
+             "is_local": False, "transport": "tailnet", "source": "tailnet", "tailnet_verified": True,
+             "link_mode": "direct", "safe_budget_gib": 24.0, "peak_bw_gbs": 90.0, "latency_ms": 6.0},
+        ]
+
+    def test_tensor_split_arg_is_rpc_then_local_with_matching_order(self):
+        nodes = self._nodes()
+        spec = mesh_split.estimate_model_requirements(
+            "big", weights_gib=48.0, n_layers=64, model_name="big", allow_fs_probe=False,
+        )
+        res = mesh_split.plan_mesh_split(nodes, spec, strategy="auto", allow_derp=False)
+        rec = res["recommended_plan"]
+        self.assertIsNotNone(rec, res)
+        order = rec["tensor_split_order"]
+        remotes = [a["name"] for a in rec["allocations"] if not a["is_coordinator"]]
+        coords = [a["name"] for a in rec["allocations"] if a["is_coordinator"]]
+        # [RPC0, RPC1, ..., Local]: remote workers first in allocation order, coordinator last.
+        self.assertEqual(order, remotes + coords)
+        self.assertEqual(order[-1], "Studio")
+        self.assertEqual(len(order), rec["node_count"])
+        weights = [f"{a['tensor_split_weight']:.3f}" for a in rec["allocations"] if not a["is_coordinator"]]
+        weights += [f"{a['tensor_split_weight']:.3f}" for a in rec["allocations"] if a["is_coordinator"]]
+        self.assertEqual(rec["tensor_split_arg"].split(","), weights)
+        self.assertEqual(rec["rpc_arg"].split(","), [a["rpc_endpoint"] for a in rec["allocations"] if not a["is_coordinator"]])
+        # Layer conservation: contiguous ranges covering exactly n_layers.
+        covers = [(a["layers_start"], a["layers_end"], a["layer_count"]) for a in rec["allocations"]]
+        self.assertEqual(sum(c[2] for c in covers), spec["n_layers"])
+        self.assertEqual(covers[0][0], 0)
+        for (s0, e0, n0), (s1, _e1, _n1) in zip(covers, covers[1:]):
+            self.assertEqual(s1, e0 + 1)
+            self.assertEqual(n0, e0 - s0 + 1)
+        self.assertEqual(covers[-1][1], spec["n_layers"] - 1)
+        self.assertIn("--tensor-split " + rec["tensor_split_arg"], rec["serve_cmd"])
+
+    def test_estimate_requirements_never_probes_fs_when_disabled(self):
+        with mock.patch.object(Path, "is_file", side_effect=AssertionError("is_file must not be called")) as m_file, \
+                mock.patch.object(Path, "stat", side_effect=AssertionError("stat must not be called")) as m_stat:
+            spec = mesh_split.estimate_model_requirements(
+                "/definitely/not/a/model.gguf", weights_gib=8.0, model_name="/definitely/not/a/model.gguf",
+                allow_fs_probe=False,
+            )
+        self.assertFalse(m_file.called)
+        self.assertFalse(m_stat.called)
+        self.assertEqual(spec["name"], "/definitely/not/a/model.gguf")
+        self.assertEqual(spec["weights_gib"], 8.0)
+
+    def test_estimate_requirements_probe_uses_size_when_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "probe.gguf"
+            with open(path, "wb") as fh:
+                fh.write(b"GGUF" + b"\x00" * 4096)
+                fh.truncate(12 * 1024 * 1024)
+            spec = mesh_split.estimate_model_requirements(str(path), model_name=str(path), allow_fs_probe=True)
+        self.assertEqual(spec["name"], str(path))
+        self.assertGreater(spec["weights_gib"], 0.0)
+
+
+class TestMeshTrustAndDedup(unittest.TestCase):
+    """PR #164 deferral: trust matrix, self-dedup field preservation, router auto-routing."""
+
+    def test_is_trusted_mesh_node_matrix(self):
+        trusted = [
+            {"is_local": True},
+            {"transport": "loopback", "source": "loopback"},
+            {"source": "saved"},
+            {"source": "env"},
+            {"transport": "tailnet", "source": "tailnet"},
+            {"transport": "tailnet", "source": "beacon"},
+            {"transport": "tailnet", "source": "tailnet", "tailnet_verified": True},
+            {"tailnet_verified": True},
+        ]
+        untrusted = [
+            {},
+            {"transport": "lan", "source": "lan"},
+            {"transport": "lan", "source": "mdns"},
+            {"transport": "lan", "source": "mdns-tailnet"},
+            {"transport": "lan", "source": "beacon"},
+            {"transport": "lan", "source": "beacon", "tailnet_verified": False},
+            {"transport": "lan", "source": "tailnet"},
+            {"transport": "lan", "source": "mdns", "tailnet_verified": False},
+        ]
+        for node in trusted:
+            self.assertTrue(mesh.is_trusted_mesh_node(node), node)
+        for node in untrusted:
+            self.assertFalse(mesh.is_trusted_mesh_node(node), node)
+
+    def test_self_dedup_preserves_dns_bytes_and_tailnet_verified(self):
+        hosts: dict[str, dict] = {}
+        first = mesh._merge_host_entry(
+            hosts, "100.64.0.7", name="self", transport="tailnet", source="tailnet", is_self=True,
+            dns_name="box.ts.net", tx_bytes=1234, rx_bytes=5678, tailnet_verified=True,
+        )
+        again = mesh._merge_host_entry(
+            hosts, "100.64.0.7", transport="tailnet", source="beacon", tx_bytes=100, rx_bytes=200,
+        )
+        self.assertIs(first, again)
+        self.assertEqual(len(hosts), 1)
+        self.assertEqual(again["dns_name"], "box.ts.net")
+        self.assertEqual(again["tx_bytes"], 1234)
+        self.assertEqual(again["rx_bytes"], 5678)
+        self.assertTrue(again["tailnet_verified"])
+        self.assertTrue(again["is_self"])
+        lower = mesh._merge_host_entry(hosts, "100.64.0.7", dns_name="ignored.ts.net", tx_bytes=9999, rx_bytes=50)
+        self.assertEqual(lower["dns_name"], "box.ts.net")
+        self.assertEqual(lower["tx_bytes"], 9999)
+        self.assertEqual(lower["rx_bytes"], 5678)
+
+    def test_resolve_peer_for_chat_rejects_untrusted_lan_mdns(self):
+        peer = {"id": "peer-dddddddddddd", "node_id": "peer-dddddddddddd", "name": "LanMdns",
+                "host": "192.168.1.50", "port": 8080, "scheme": "http", "role": "serving",
+                "status": "online", "online": True, "transport": "lan", "source": "mdns",
+                "tailnet_verified": False, "link_mode": "lan"}
+        with self.assertRaises(ValueError):
+            mesh.resolve_peer_for_chat("peer-dddddddddddd", [peer], trusted_only=True)
+        resolved = mesh.resolve_peer_for_chat("peer-dddddddddddd", [peer], trusted_only=False)
+        self.assertEqual(resolved["host"], "192.168.1.50")
+
+    def test_bridge_auto_route_candidates_default_is_trusted_only(self):
+        bridge = ui_server._load_mesh_bridge_module()
+        cands = [
+            {"id": "peer-lan", "name": "LanMdns", "host": "192.168.1.50", "port": 8080, "scheme": "http",
+             "role": "serving", "status": "online", "online": True, "is_local": False, "transport": "lan",
+             "source": "mdns", "tailnet_verified": False, "link_mode": "lan"},
+            {"id": "peer-tail", "name": "Tail", "host": "100.64.0.2", "port": 8080, "scheme": "http",
+             "role": "serving", "status": "online", "online": True, "is_local": False, "transport": "tailnet",
+             "source": "tailnet", "tailnet_verified": True, "link_mode": "direct"},
+        ]
+        with mock.patch.object(mesh, "load_saved_peers", return_value=[]):
+            default_out = bridge.build_auto_route_candidates(cands, model_name="local", mesh_mod=mesh)
+            legacy_out = bridge.build_auto_route_candidates(
+                cands, model_name="local", mesh_mod=mesh, trusted_only=False,
+            )
+        self.assertEqual([c.name for c in default_out], ["Tail"])
+        self.assertEqual([c.name for c in legacy_out], ["LanMdns", "Tail"])
+
+    def test_router_auto_route_tailnet_trusted_but_lan_mdns_rejected(self):
+        class _TailNet(_MockSSEChatHandler):
+            label = "Tail"
+            posts = 0
+
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                type(self).posts += 1
+                super().do_POST()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TailNet)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        tailnet_node = {
+            "id": "peer-tttttttttttt", "node_id": "peer-tttttttttttt", "name": "Tail", "host": "127.0.0.1",
+            "port": srv.server_port, "scheme": "http", "role": "serving", "status": "online", "online": True,
+            "is_local": False, "transport": "tailnet", "source": "tailnet", "tailnet_verified": True,
+            "link_mode": "direct", "active_model": "qwen-test",
+        }
+        body = {"model": "qwen-test", "messages": [{"role": "user", "content": "tailnet please"}]}
+        res = router.stream_chat_routed(nodes=[tailnet_node], body=body, route="auto")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["node"], "Tail")
+        self.assertEqual(res["content"], "hi from Tail")
+        self.assertEqual(_TailNet.posts, 1)
+        for transport, source in (("lan", "mdns"), ("lan", "beacon")):
+            bad = dict(tailnet_node, id="peer-bbbbbbbbbbbb", name="Bad", transport=transport,
+                       source=source, tailnet_verified=False)
+            with self.assertRaises(RuntimeError):
+                router.stream_chat_routed(nodes=[bad], body=body, route="auto")
+        self.assertEqual(_TailNet.posts, 1)
+
+
+class TestMeshNodeControlAndLifecycle(unittest.TestCase):
+    """PR #164 deferral: node beacon control guards, bind-host self-probe, process-group stop."""
+
+    def test_node_rpc_status_probes_tailnet_bind_then_loopback(self):
+        mgr = mesh_node.NodeRpcManager(default_bind_host="100.64.0.1", default_port=50052)
+        calls = []
+
+        def fake_probe(host, port, timeout_s=0.25):
+            calls.append((host, int(port)))
+            return host == "127.0.0.1"
+
+        with mock.patch.object(mesh_node, "_tcp_port_open", side_effect=fake_probe):
+            status = mgr.status()
+        self.assertTrue(status["active"])
+        self.assertEqual([c[0] for c in calls], ["100.64.0.1", "127.0.0.1"])
+        self.assertTrue(all(c[1] == 50052 for c in calls))
+        calls.clear()
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        mgr._proc = proc
+        mgr._port = 50052
+        with mock.patch.object(mesh_node, "_tcp_port_open", side_effect=fake_probe):
+            status = mgr.status()
+        self.assertTrue(status["active"])
+        self.assertEqual(calls, [])
+        proc.poll.return_value = 1
+        mgr.status()
+        self.assertIsNone(mgr._proc)
+
+    def test_probe_local_llama_server_dedups_tailnet_bind_host(self):
+        seen = []
+
+        def fake_host_probe(host, port, *, managed, timeout_s):
+            seen.append(host)
+            if host == "100.64.0.1":
+                return None
+            return {"port": int(port), "status": "online", "managed": managed}
+
+        with mock.patch.object(mesh_node, "_probe_local_llama_server_on_host", side_effect=fake_host_probe):
+            info = mesh_node._probe_local_llama_server(8080, hosts=("100.64.0.1", "100.64.0.1", "127.0.0.1"))
+        self.assertEqual(seen, ["100.64.0.1", "127.0.0.1"])
+        self.assertIsNotNone(info)
+        self.assertEqual(info["port"], 8080)
+
+    def test_stop_model_kills_process_group_children(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            child_file = Path(tmp) / "child.pid"
+            grand_file = Path(tmp) / "grand.pid"
+            script = (
+                "sleep 300 & echo $! > %s; sleep 300 & echo $! > %s; wait" % (child_file, grand_file)
+            )
+            proc = subprocess.Popen(["sh", "-c", script], start_new_session=True)
+            self.addCleanup(proc.wait)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not (child_file.is_file() and grand_file.is_file()):
+                time.sleep(0.02)
+            child_pid = int(child_file.read_text().strip())
+            grand_pid = int(grand_file.read_text().strip())
+            manager = mesh_node.NodeModelManager([Path(tmp)])
+            manager._procs[7777] = {"proc": proc, "model": "x", "alias": "x", "started_at": time.time()}
+            result = manager.stop_model(port=7777)
+            self.assertEqual(result["stopped"][0]["pid"], proc.pid)
+
+            def gone(pid):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return True
+                except PermissionError:
+                    return False
+                return False
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not (gone(child_pid) and gone(grand_pid)):
+                time.sleep(0.05)
+            self.assertTrue(gone(child_pid), "spawned child survived stop_model")
+            self.assertTrue(gone(grand_pid), "spawned grandchild survived stop_model")
+
+    def test_render_systemd_unit_allow_control_and_other_modes(self):
+        free = mesh_node.render_systemd_unit(port=8080, allow_control=True)
+        self.assertNotIn("MemoryMax=128M", free)
+        self.assertIn("KillMode=control-group", free)
+        self.assertIn("--allow-control", free)
+        other = mesh_node.render_systemd_unit(port=8080, allow_control=False)
+        self.assertIn("MemoryMax=128M", other)
+        self.assertNotIn("KillMode=control-group", other)
+        self.assertNotIn("--allow-control", other)
+
+    def test_serve_node_clears_sticky_allow_control(self):
+        captured: dict = {}
+        sticky = {"node_name": "Beacon", "role_mode": "auto", "allow_control": True, "control_token": "tok",
+                  "serve_ports": [8080], "rpc_port": 50052}
+        fake_httpd = mock.Mock()
+        fake_httpd.server_address = ("127.0.0.1", 7331)
+
+        class _FakeServer:
+            def __init__(self, *args, **kwargs):
+                self.server_address = ("127.0.0.1", 7331)
+
+            def serve_forever(self, *args, **kwargs):
+                return
+
+            def server_close(self):
+                return
+
+        with mock.patch.object(mesh_node, "load_node_config", return_value=dict(sticky)), \
+                mock.patch.object(mesh_node, "save_node_config", side_effect=lambda cfg, **kw: captured.update(cfg)), \
+                mock.patch.object(mesh_node, "SandruneNodeServer", _FakeServer):
+            mesh_node.serve_node(host="127.0.0.1", port=7331, allow_control=False, advertise_mdns=False)
+        self.assertIn("allow_control", captured)
+        self.assertFalse(captured["allow_control"])
+        self.assertEqual(captured.get("control_token"), "tok")
+
+        captured.clear()
+        with mock.patch.object(mesh_node, "load_node_config", return_value=dict(sticky)), \
+                mock.patch.object(mesh_node, "save_node_config", side_effect=lambda cfg, **kw: captured.update(cfg)), \
+                mock.patch.object(mesh_node, "SandruneNodeServer", _FakeServer):
+            mesh_node.serve_node(host="127.0.0.1", port=7331, allow_control=True, advertise_mdns=False)
+        self.assertTrue(captured["allow_control"])
+
+    def test_node_beacon_post_origin_fetch_and_content_type_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "node.json"
+            token = "sr_ctrl_beacon_guard_tok"
+            cfg = {"node_name": "Beacon", "role_mode": "auto", "allow_control": True, "control_token": token,
+                   "serve_ports": [8080], "rpc_port": 50052}
+            with mock.patch.object(mesh_node, "save_node_config"), \
+                    mock.patch.object(mesh_node, "_scan_models_sanitized", return_value=([], 16.0)), \
+                    mock.patch.object(mesh_node, "_probe_mem_info", return_value=(32.0, 24.0, 20.0)), \
+                    mock.patch.object(mesh_node, "_probe_gpu_summary", return_value=("Apple M1", "vulkan", False, 68.3)), \
+                    mock.patch.object(mesh_node, "_probe_thermal_c", return_value=None), \
+                    mock.patch.object(mesh_node, "_probe_vram_info", return_value=(None, None)):
+                state = mesh_node.NodeState(config=cfg, models_dir=tmp, bind_host="127.0.0.1", config_path=conf)
+                httpd = mesh_node.SandruneNodeServer(("127.0.0.1", 0), state)
+                self.addCleanup(httpd.shutdown)
+                self.addCleanup(httpd.server_close)
+                port = httpd.server_address[1]
+                threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+                def post(extra_headers):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    body = json.dumps({"role_mode": "client-only"}).encode("utf-8")
+                    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token}
+                    headers.update(extra_headers)
+                    conn.request("POST", "/v1/node/role", body=body, headers=headers)
+                    resp = conn.getresponse()
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    conn.close()
+                    return resp.status, payload
+
+                status, payload = post({})
+                self.assertEqual((status, payload.get("ok")), (200, True))
+                self.assertEqual(payload.get("role_mode"), "client-only")
+                status, payload = post({"Origin": "http://evil.example"})
+                self.assertEqual((status, payload.get("error")), (403, "forbidden_origin"))
+                status, payload = post({"Sec-Fetch-Site": "cross-site"})
+                self.assertEqual((status, payload.get("error")), (403, "forbidden_cross_site"))
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                body = json.dumps({"role_mode": "auto"}).encode("utf-8")
+                conn.request("POST", "/v1/node/role", body=body, headers={
+                    "Content-Type": "text/plain", "Authorization": "Bearer " + token,
+                })
+                resp = conn.getresponse()
+                payload = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual((resp.status, payload.get("error")), (415, "unsupported_media_type"))
+
+
+class TestMeshRouterAdvanced(unittest.TestCase):
+    """PR #164 deferral: pool retry, 503 failover, affinity, TTL, SSE cap, drain, persistence."""
+
+    def test_stale_pooled_fin_retries_once_without_tripping_breaker(self):
+        class _Ok(_MockSSEChatHandler):
+            label = "OkPool"
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Ok)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        tmp_sock = socket.socket()
+        tmp_sock.bind(("127.0.0.1", 0))
+        dead_port = tmp_sock.getsockname()[1]
+        tmp_sock.close()
+        dead = http.client.HTTPConnection("127.0.0.1", dead_port, timeout=0.5)
+        self.addCleanup(dead.close)
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        node = {"id": "peer-eeeeeeeeeeee", "node_id": "peer-eeeeeeeeeeee", "name": "OkPool", "host": "127.0.0.1",
+                "port": srv.server_port, "scheme": "http", "role": "serving", "status": "online", "online": True,
+                "is_local": True, "link_mode": "self", "active_model": "qwen-test"}
+        real_acquire = router.pool.acquire_ex
+        real_open = mesh.open_connection_for_pinned
+        calls = {"acquire": 0, "open": 0}
+
+        def flaky_acquire(pinned_arg, timeout_s=30.0):
+            calls["acquire"] += 1
+            if calls["acquire"] == 1:
+                return dead, True
+            return real_acquire(pinned_arg, timeout_s=timeout_s)
+
+        def counting_open(pinned_arg, *args, **kwargs):
+            calls["open"] += 1
+            return real_open(pinned_arg, *args, **kwargs)
+
+        with mock.patch.object(router.pool, "acquire_ex", side_effect=flaky_acquire), \
+                mock.patch.object(mesh, "open_connection_for_pinned", side_effect=counting_open), \
+                mock.patch.object(router, "record_failure", wraps=router.record_failure) as rec_fail:
+            res = router.stream_chat_routed(
+                nodes=[node],
+                body={"model": "qwen-test", "messages": [{"role": "user", "content": "pool retry"}]},
+                route="auto",
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["node"], "OkPool")
+        self.assertEqual(calls["acquire"], 1)
+        self.assertEqual(calls["open"], 1)
+        self.assertEqual(rec_fail.call_count, 0)
+        self.assertEqual(router.control_state()["circuit_breakers"], {})
+
+    def test_http_503_without_content_length_fails_over_fast(self):
+        class _503NoLength(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(503)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b"down")
+                self.close_connection = True
+
+        class _Ok(_MockSSEChatHandler):
+            label = "OkB"
+
+        srv_a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _503NoLength)
+        srv_b = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Ok)
+        self.addCleanup(srv_a.shutdown)
+        self.addCleanup(srv_a.server_close)
+        self.addCleanup(srv_b.shutdown)
+        self.addCleanup(srv_b.server_close)
+        threading.Thread(target=srv_a.serve_forever, daemon=True).start()
+        threading.Thread(target=srv_b.serve_forever, daemon=True).start()
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        nodes = [
+            {"id": "peer-aaaaaaaaaaaa", "name": "FlakyA", "host": "127.0.0.1", "port": srv_a.server_port,
+             "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": True,
+             "link_mode": "self", "active_model": "qwen-test"},
+            {"id": "peer-bbbbbbbbbbbb", "name": "OkB", "host": "127.0.0.1", "port": srv_b.server_port,
+             "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": False,
+             "transport": "lan", "source": "saved", "link_mode": "direct", "active_model": "qwen-test"},
+        ]
+        t0 = time.monotonic()
+        res = router.stream_chat_routed(
+            nodes=nodes, body={"model": "qwen-test", "messages": [{"role": "user", "content": "fast failover"}]},
+            route="auto",
+        )
+        elapsed = time.monotonic() - t0
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["node"], "OkB")
+        self.assertEqual(res["failover"], "FlakyA->OkB")
+        self.assertLess(elapsed, 1.0)
+        self.assertIn("peer-aaaaaaaaaaaa", router.control_state()["circuit_breakers"])
+
+    def test_streaming_empty_fleet_returns_503_json(self):
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        r_srv = mesh_router.SandruneRouterHTTPServer(("127.0.0.1", 0), router, auth_token=None)
+        self.addCleanup(r_srv.shutdown)
+        self.addCleanup(r_srv.server_close)
+        threading.Thread(target=r_srv.serve_forever, daemon=True).start()
+        with mock.patch.object(r_srv, "get_topology", return_value={"nodes": []}):
+            conn = http.client.HTTPConnection("127.0.0.1", r_srv.server_port, timeout=5)
+            for stream_flag in (True, False):
+                body = json.dumps({"model": "m", "stream": stream_flag,
+                                   "messages": [{"role": "user", "content": "x"}]})
+                conn.request("POST", "/v1/chat/completions", body=body,
+                             headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                payload = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 503)
+                self.assertIn("application/json", resp.getheader("Content-Type", ""))
+                self.assertIn("no healthy serving mesh nodes", payload.get("error", ""))
+            conn.close()
+
+    def test_auto_model_prefix_affinity_on_turn_two(self):
+        class _PB(_MockSSEChatHandler):
+            label = "PB"
+
+        class _PC(_MockSSEChatHandler):
+            label = "PC"
+
+        srv_b = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PB)
+        srv_c = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PC)
+        self.addCleanup(srv_b.shutdown)
+        self.addCleanup(srv_b.server_close)
+        self.addCleanup(srv_c.shutdown)
+        self.addCleanup(srv_c.server_close)
+        threading.Thread(target=srv_b.serve_forever, daemon=True).start()
+        threading.Thread(target=srv_c.serve_forever, daemon=True).start()
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        node_b = {"id": "peer-bbbbbbbbbbbb", "node_id": "peer-bbbbbbbbbbbb", "name": "PB", "host": "127.0.0.1",
+                  "port": srv_b.server_port, "scheme": "http", "role": "serving", "status": "online",
+                  "online": True, "is_local": False, "transport": "lan", "source": "saved",
+                  "link_mode": "direct", "active_model": "qwen-test", "models": ["qwen-test"],
+                  "slots_total": 2, "slots_busy": 0}
+        node_c = {"id": "peer-cccccccccccc", "node_id": "peer-cccccccccccc", "name": "PC", "host": "127.0.0.1",
+                  "port": srv_c.server_port, "scheme": "http", "role": "serving", "status": "online",
+                  "online": True, "is_local": True, "link_mode": "self", "active_model": "qwen-test",
+                  "models": ["qwen-test"], "slots_total": 2, "slots_busy": 0}
+        messages = [
+            {"role": "system", "content": "You are a deterministic mesh test harness."},
+            {"role": "user", "content": "affinity turn one"},
+        ]
+        res1 = router.stream_chat_routed(
+            nodes=[node_b], body={"model": "auto", "messages": messages}, route="auto",
+        )
+        self.assertEqual(res1["node"], "PB")
+        ph = mesh_router.compute_prefix_hash(messages)
+        self.assertEqual(router.lookup_prefix_node(ph, "auto"), "peer-bbbbbbbbbbbb")
+        # A warmer local node C out-scores B on cold state, but B's KV-prefix affinity must win turn two.
+        res2 = router.stream_chat_routed(
+            nodes=[node_c, node_b], body={"model": "auto", "messages": messages}, route="auto",
+        )
+        self.assertEqual(res2["node"], "PB")
+
+    def test_backward_wall_clock_does_not_extend_open_circuit(self):
+        router = mesh_router.MeshRouter(circuit_base_ttl_s=30.0)
+        self.addCleanup(router.close)
+        router.record_failure("peer-ffffffffffff", "boom")
+        first = router.control_state()["circuit_breakers"]["peer-ffffffffffff"]
+        self.assertLessEqual(first["remaining_s"], 30.0)
+        self.assertGreater(first["remaining_s"], 20.0)
+        with mock.patch.object(mesh_router.time, "time", return_value=time.time() - 3600):
+            second = router.control_state()["circuit_breakers"]["peer-ffffffffffff"]
+        self.assertEqual(second["until"], first["until"])
+        self.assertLessEqual(second["remaining_s"], first["remaining_s"])
+        router.record_failure("peer-ffffffffffff", "boom")
+        third = router.control_state()["circuit_breakers"]["peer-ffffffffffff"]
+        self.assertLessEqual(third["remaining_s"], 60.0)
+        self.assertGreater(third["remaining_s"], first["remaining_s"])
+        for _ in range(5):
+            router.record_failure("peer-ffffffffffff", "boom")
+        capped = router.control_state()["circuit_breakers"]["peer-ffffffffffff"]
+        self.assertLessEqual(capped["remaining_s"], 120.0)
+
+    def test_sse_subscriber_cap_returns_503_before_headers(self):
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        subs = []
+        try:
+            for _ in range(mesh_router.MAX_SSE_SUBSCRIBERS):
+                subs.append(router.hub.subscribe())
+            with self.assertRaises(RuntimeError):
+                router.hub.subscribe()
+            r_srv = mesh_router.SandruneRouterHTTPServer(("127.0.0.1", 0), router, auth_token=None)
+            self.addCleanup(r_srv.shutdown)
+            self.addCleanup(r_srv.server_close)
+            threading.Thread(target=r_srv.serve_forever, daemon=True).start()
+            conn = http.client.HTTPConnection("127.0.0.1", r_srv.server_port, timeout=5)
+            conn.request("GET", "/v1/mesh/stream")
+            resp = conn.getresponse()
+            payload = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 503)
+            self.assertEqual(payload.get("error"), "too_many_sse_subscribers")
+            self.assertIn("application/json", resp.getheader("Content-Type", ""))
+            conn.close()
+        finally:
+            for sub in subs:
+                router.hub.unsubscribe(sub)
+
+    def test_drain_persists_across_standby_serving_via_node_id(self):
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        base = {"name": "Flip", "host": "100.64.0.9", "port": 8080, "scheme": "http", "status": "online",
+                "online": True, "is_local": False, "transport": "tailnet", "source": "tailnet",
+                "tailnet_verified": True, "link_mode": "direct", "active_model": "m"}
+        standby = dict(base, id="peer-111111111111", node_id="peer-111111111111", role="standby")
+        serving = dict(base, id="peer-111111111111", node_id="peer-111111111111", role="serving")
+        self.assertIsNotNone(router.score_candidate(serving))
+        res = router.apply_control({"action": "drain", "node_id": "peer-111111111111", "disabled": True})
+        self.assertEqual(res["control"]["disabled_nodes"], ["peer-111111111111"])
+        self.assertIsNone(router.score_candidate(standby))
+        self.assertIsNone(router.score_candidate(serving))
+        # Manifest refresh flips role but keeps node_id; the drain must survive the flip.
+        serving_new_id = dict(base, id="peer-222222222222", node_id="peer-111111111111", role="serving")
+        self.assertIsNone(router.score_candidate(serving_new_id))
+        router.apply_control({"action": "drain", "node_id": "peer-111111111111", "disabled": False})
+        self.assertIsNotNone(router.score_candidate(serving))
+        self.assertIsNotNone(router.score_candidate(serving_new_id))
+
+    def test_control_state_path_persists_0600_and_roundtrips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mesh_control.json"
+            router = mesh_router.MeshRouter(control_state_path=path)
+            try:
+                router.apply_control({"action": "drain", "node_id": "peer-333333333333", "disabled": True})
+                router.apply_control({"action": "set_override", "route": "default", "target": "peer-444444444444"})
+                self.assertTrue(path.is_file())
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            finally:
+                router.close()
+            loaded = mesh_router.MeshRouter(control_state_path=path)
+            try:
+                state = loaded.control_state()
+                self.assertEqual(state["disabled_nodes"], ["peer-333333333333"])
+                self.assertEqual(state["route_overrides"].get("default"), "peer-444444444444")
+            finally:
+                loaded.close()
+
+
+class TestUIServerMeshHardening(unittest.TestCase):
+    """PR #164 deferral: UI chat routing gate/pool, loopback-only agent paths, throttles."""
+
+    class _RecGate(mesh_router.PriorityGate):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.acquires = 0
+            self.releases = 0
+
+        def acquire(self, *args, **kwargs):
+            self.acquires += 1
+            return super().acquire(*args, **kwargs)
+
+        def release(self):
+            self.releases += 1
+            return super().release()
+
+    class _RecPool:
+        def __init__(self):
+            self._real = mesh.PinnedConnectionPool()
+            self.acquires = 0
+
+        def acquire_ex(self, pinned, timeout_s=30.0):
+            self.acquires += 1
+            return self._real.acquire_ex(pinned, timeout_s=timeout_s)
+
+        def release(self, pinned, conn):
+            return self._real.release(pinned, conn)
+
+        def discard(self, conn):
+            return self._real.discard(conn)
+
+        def close_all(self):
+            return self._real.close_all()
+
+    class _FakeRouter:
+        def __init__(self):
+            self._ranking = mesh_router.MeshRouter()
+            self.gate = TestUIServerMeshHardening._RecGate()
+            self.pool = TestUIServerMeshHardening._RecPool()
+            self.hub = mesh_router.MeshTelemetryHub()
+            self.successes = []
+            self.failures = []
+
+        def select_candidates(self, nodes, **kwargs):
+            return self._ranking.select_candidates(nodes, **kwargs)
+
+        def lookup_prefix_node(self, prefix_hash, model=""):
+            return self._ranking.lookup_prefix_node(prefix_hash, model)
+
+        def record_success(self, node_id, prefix_hash="", model=""):
+            self.successes.append((node_id, model))
+
+        def record_failure(self, node_id, error):
+            self.failures.append((node_id, error))
+
+        def control_state(self):
+            return {"disabled_nodes": [], "circuit_breakers": {}, "route_overrides": {}}
+
+        def close(self):
+            self._ranking.close()
+
+    def _fake_topo(self, nodes):
+        return {"nodes": nodes, "counts": {"serving": len(nodes), "total": len(nodes)},
+                "control": {"disabled_nodes": [], "circuit_breakers": {}, "route_overrides": {}}, "kpi": {}}
+
+    def _ui_server(self, td):
+        prefix = str(Path(td) / "ui")
+        ui_server.ui_install(prefix=prefix)
+        httpd, _ = ui_server.create_ui_server(host="127.0.0.1", port=0, prefix=prefix, allow_ephemeral_port=True)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd
+
+    def _ok_server(self, label="OkC"):
+        handler_cls = type("_OkLabeled", (_MockSSEChatHandler,), {"label": label})
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    def test_chat_stream_uses_router_pool_and_gate(self):
+        srv = self._ok_server()
+        with tempfile.TemporaryDirectory() as td:
+            httpd = self._ui_server(td)
+            fake_router = self._FakeRouter()
+            self.addCleanup(fake_router.close)
+            self.addCleanup(fake_router.pool.close_all)
+            topo = self._fake_topo([
+                {"id": "peer-ok", "node_id": "peer-ok", "name": "OkC", "host": "127.0.0.1", "port": srv.server_port,
+                 "scheme": "http", "role": "serving", "status": "online", "online": True, "is_local": True,
+                 "link_mode": "self", "active_model": "qwen-test", "models": ["qwen-test"],
+                 "slots_total": 2, "slots_busy": 0},
+            ])
+            with mock.patch.object(httpd.provider, "get_mesh_topology", return_value=topo), \
+                    mock.patch.object(httpd.provider, "get_router", return_value=fake_router):
+                conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=10)
+                body = json.dumps({"peer_id": "__auto__", "route": "auto", "model": "qwen-test", "prompt": "gate me"})
+                conn.request("POST", "/api/chat/stream", body=body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                text = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 200)
+                self.assertIn("hi from OkC", text)
+                conn.close()
+            self.assertGreaterEqual(fake_router.pool.acquires, 1)
+            self.assertEqual(fake_router.gate.acquires, 1)
+            self.assertEqual(fake_router.gate.releases, 1)
+            self.assertEqual(fake_router.failures, [])
+            self.assertEqual(fake_router.successes[0][0], "peer-ok")
+            self.assertEqual(fake_router.hub.recent_calls[0]["status"], 200)
+
+    def test_chat_stream_rejects_untrusted_lan_mdns_on_plain_auto(self):
+        with tempfile.TemporaryDirectory() as td:
+            httpd = self._ui_server(td)
+            class _Counting(_MockSSEChatHandler):
+                label = "LanMdns"
+                posts = 0
+
+            srv_mdns = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Counting)
+            self.addCleanup(srv_mdns.shutdown)
+            self.addCleanup(srv_mdns.server_close)
+            threading.Thread(target=srv_mdns.serve_forever, daemon=True).start()
+            topo = self._fake_topo([
+                {"id": "peer-dddddddddd", "node_id": "peer-dddddddddd", "name": "LanMdns", "host": "127.0.0.1",
+                 "port": srv_mdns.server_port, "scheme": "http", "role": "serving", "status": "online",
+                 "online": True, "is_local": False, "transport": "lan", "source": "mdns",
+                 "tailnet_verified": False, "link_mode": "direct", "active_model": "qwen-test",
+                 "models": ["qwen-test"], "slots_total": 2, "slots_busy": 0},
+            ])
+            with mock.patch.object(httpd.provider, "get_mesh_topology", return_value=topo):
+                conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=10)
+                body = json.dumps({"peer_id": "__auto__", "route": "auto", "model": "qwen-test", "prompt": "hi"})
+                conn.request("POST", "/api/chat/stream", body=body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                payload = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+            self.assertEqual(resp.status, 400)
+            self.assertIn("trusted", payload.get("detail", ""))
+            self.assertEqual(_Counting.posts, 0)
+
+    def test_chat_stream_skips_quarantined_token_candidate(self):
+        srv_x = self._ok_server(label="QuarantinedSrv")
+        srv_y = self._ok_server(label="OkY")
+        with tempfile.TemporaryDirectory() as td:
+            httpd = self._ui_server(td)
+            ui_nmesh = ui_server._load_mesh_module()
+            x_pid = mesh.make_peer_id("127.0.0.1", srv_x.server_port)
+            saved = [{"id": x_pid, "host": "127.0.0.1", "scheme": "https", "token": "sr_quarantined",
+                      "port": srv_x.server_port}]
+            x_posts = {"n": 0}
+            orig_do_post = srv_x.RequestHandlerClass.do_POST
+
+            def counting_do_post(self):
+                x_posts["n"] += 1
+                orig_do_post(self)
+
+            srv_x.RequestHandlerClass.do_POST = counting_do_post
+            topo = self._fake_topo([
+                {"id": "peer-xxxx", "node_id": "peer-xxxx", "name": "Quarantined", "host": "127.0.0.1",
+                 "port": srv_x.server_port, "scheme": "http", "role": "serving", "status": "online",
+                 "online": True, "is_local": True, "link_mode": "self", "active_model": "qwen-test",
+                 "models": ["qwen-test"], "slots_total": 2, "slots_busy": 0},
+                {"id": "peer-yyyy", "node_id": "peer-yyyy", "name": "OkY", "host": "127.0.0.1",
+                 "port": srv_y.server_port, "scheme": "http", "role": "serving", "status": "online",
+                 "online": True, "is_local": False, "transport": "tailnet", "source": "tailnet",
+                 "tailnet_verified": True, "link_mode": "direct", "active_model": "qwen-test",
+                 "models": ["qwen-test"], "slots_total": 2, "slots_busy": 0},
+            ])
+            with mock.patch.object(httpd.provider, "get_mesh_topology", return_value=topo), \
+                    mock.patch.object(ui_nmesh, "load_saved_peers", return_value=saved):
+                conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=10)
+                body = json.dumps({"peer_id": "__auto__", "route": "auto", "model": "qwen-test", "prompt": "hi"})
+                conn.request("POST", "/api/chat/stream", body=body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                text = resp.read().decode("utf-8")
+                conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertIn("hi from OkY", text)
+            self.assertEqual(x_posts["n"], 0)
+
+    def test_placements_rejects_pathlike_model(self):
+        with tempfile.TemporaryDirectory() as td:
+            httpd = self._ui_server(td)
+            with mock.patch.object(httpd.provider, "get_models", return_value={"models": []}), \
+                    mock.patch.object(httpd.provider, "get_mesh_topology", return_value={"nodes": []}):
+                conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=10)
+                conn.request("GET", "/api/mesh/placements?model=" + urllib.parse.quote("/etc/hosts"))
+                resp = conn.getresponse()
+                payload = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+            self.assertEqual(resp.status, 400)
+            self.assertIn("weights_gib", payload.get("error", ""))
+
+    def test_standby_saved_control_token_default_beacon_port(self):
+        bridge = ui_server._load_mesh_bridge_module()
+        pinned = mesh.resolve_and_pin_mesh_host("127.0.0.1", mesh.MESH_NODE_DEFAULT_PORT)
+        saved = [{"id": pinned["id"], "host": "127.0.0.1", "scheme": "http", "port": 7331,
+                  "control_token": "sr_tok_7331"}]
+        node = {"host": "127.0.0.1", "port": 8080, "scheme": "http", "is_local": False, "role": "standby"}
+        with mock.patch.object(mesh, "load_saved_peers", return_value=saved):
+            token, quarantined, err = bridge.resolve_control_token_for_node(node, pinned, mesh, None)
+        self.assertEqual((token, quarantined, err), ("sr_tok_7331", False, None))
+        quarantined_saved = [{"id": pinned["id"], "host": "127.0.0.1", "scheme": "http", "port": 7331,
+                              "pinned_ip": "10.9.9.9", "control_token": "sr_tok_bad"}]
+        with mock.patch.object(mesh, "load_saved_peers", return_value=quarantined_saved):
+            token, quarantined, err = bridge.resolve_control_token_for_node(node, pinned, mesh, None)
+        self.assertEqual((token, quarantined, err), (None, True, "token_quarantined"))
+
+    def test_login_throttle_returns_403_never_429(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix = str(Path(td) / "ui")
+            ui_server.ui_install(prefix=prefix)
+            httpd, _ = ui_server.create_ui_server(
+                host="127.0.0.1", port=0, prefix=prefix, allow_ephemeral_port=True,
+                allow_tailnet=True, auth_token="sr_ui_test_token",
+            )
+            self.addCleanup(httpd.shutdown)
+            self.addCleanup(httpd.server_close)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)
+            statuses = []
+            for i in range(12):
+                body = json.dumps({"token": "wrong-%d" % i})
+                conn.request("POST", "/api/auth/login", body=body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                resp.read()
+                statuses.append(resp.status)
+            conn.close()
+            self.assertNotIn(429, statuses)
+            self.assertEqual(statuses[:10], [401] * 10)
+            self.assertTrue(all(s == 403 for s in statuses[10:]), statuses)
+
+    def test_ui_sse_cap_returns_503(self):
+        with tempfile.TemporaryDirectory() as td:
+            httpd = self._ui_server(td)
+            router = httpd.provider.get_router()
+            self.addCleanup(router.close)
+            subs = []
+            try:
+                for _ in range(mesh_router.MAX_SSE_SUBSCRIBERS):
+                    subs.append(router.hub.subscribe())
+                conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)
+                conn.request("GET", "/api/mesh/stream")
+                resp = conn.getresponse()
+                payload = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(resp.status, 503)
+                self.assertEqual(payload.get("error"), "too_many_sse_subscribers")
+            finally:
+                for sub in subs:
+                    router.hub.unsubscribe(sub)
+
+    def test_tailnet_agent_paths_blocked_off_loopback(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix = str(Path(td) / "ui")
+            ui_server.ui_install(prefix=prefix)
+            httpd, _ = ui_server.create_ui_server(
+                host="127.0.0.1", port=0, prefix=prefix, allow_ephemeral_port=True,
+                allow_tailnet=True, auth_token="sr_ui_agent_tok",
+            )
+            self.addCleanup(httpd.shutdown)
+            self.addCleanup(httpd.server_close)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)
+            conn.request("POST", "/api/auth/login", body=json.dumps({"token": "sr_ui_agent_tok"}),
+                         headers={"Content-Type": "application/json"})
+            login = conn.getresponse()
+            login.read()
+            self.assertEqual(login.status, 200)
+            cookie = login.getheader("Set-Cookie", "").split(";", 1)[0]
+            self.assertTrue(cookie.startswith("sr_ui_session="))
+            with mock.patch.object(ui_server, "_is_loopback_peer", return_value=False):
+                for extra in ({"auto_code": True}, {"allow_chat": True}, {"allow_mcp": True}):
+                    body = json.dumps({"prompt": "hi", **extra})
+                    conn.request("POST", "/api/chat/stream", body=body,
+                                 headers={"Content-Type": "application/json", "Cookie": cookie})
+                    resp = conn.getresponse()
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.status, 403, (extra, payload))
+                    self.assertEqual(payload.get("error"), "loopback_only")
+            conn.close()
+
+    def test_max_turns_logs_status_200(self):
+        class _CodeSSE(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                code = "```python\nprint(sr.mesh_topology(include_mdns=False, include_tailnet=False)['counts']['total'])\n```"
+                chunk = {"choices": [{"index": 0, "delta": {"content": code}}]}
+                out = b"data: " + json.dumps(chunk).encode("utf-8") + b"\n\ndata: [DONE]\n\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CodeSSE)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as td:
+            httpd = self._ui_server(td)
+            router = mesh_router.MeshRouter()
+            self.addCleanup(router.close)
+            topo = self._fake_topo([
+                {"id": "peer-ok", "node_id": "peer-ok", "name": "CodeNode", "host": "127.0.0.1",
+                 "port": srv.server_port, "scheme": "http", "role": "serving", "status": "online",
+                 "online": True, "is_local": True, "link_mode": "self", "active_model": "qwen-test",
+                 "models": ["qwen-test"], "slots_total": 2, "slots_busy": 0},
+            ])
+            cm_mesh = code_mode._mesh_module()
+            with mock.patch.object(httpd.provider, "get_mesh_topology", return_value=topo), \
+                    mock.patch.object(httpd.provider, "get_router", return_value=router), \
+                    mock.patch.object(cm_mesh, "discover_mesh_topology", return_value={"nodes": [], "counts": {"total": 0}}):
+                conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=20)
+                body = json.dumps({"peer_id": "__auto__", "route": "auto", "model": "qwen-test",
+                                   "prompt": "write code", "auto_code": True, "max_turns": 1})
+                conn.request("POST", "/api/chat/stream", body=body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                text = resp.read().decode("utf-8")
+                conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertIn('"error": "maximum turns reached"', text)
+            self.assertIn('"done": true', text)
+            self.assertEqual(router.hub.recent_calls[0]["status"], 200)
+            self.assertEqual(router.hub.recent_calls[0]["error"], "")
+
+
+class _JsonChatHandler(http.server.BaseHTTPRequestHandler):
+    """Non-streaming OpenAI /v1/chat/completions stub for code_mode chat routing."""
+
+    protocol_version = "HTTP/1.1"
+    label = "J"
+    fail_mode = False
+    posts = 0
+
+    def log_message(self, format, *args):
+        return
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(length)
+        type(self).posts += 1
+        if type(self).fail_mode:
+            err = b"down"
+            self.send_response(503)
+            self.send_header("Content-Length", str(len(err)))
+            self.end_headers()
+            self.wfile.write(err)
+            return
+        out = json.dumps({
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant",
+                                                              "content": "json from " + type(self).label}}],
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+class TestCodeModeSharedRouterPersistence(unittest.TestCase):
+    """PR #164 deferral: sr.chat auto routing keeps one router across sandbox calls."""
+
+    def setUp(self):
+        self._old_shared = code_mode._SHARED_MESH_ROUTER
+        code_mode._SHARED_MESH_ROUTER = None
+
+    def tearDown(self):
+        shared = code_mode._SHARED_MESH_ROUTER
+        code_mode._SHARED_MESH_ROUTER = self._old_shared
+        if shared is not None and shared is not self._old_shared:
+            shared.close()
+
+    def test_shared_router_preserves_breakers_and_affinity(self):
+        r1 = code_mode._get_shared_mesh_router(mesh_router)
+        r1.record_failure("peer-cccccccccccc", "boom")
+        ph = mesh_router.compute_prefix_hash([{"role": "user", "content": "kv warm"}])
+        r1.record_success("peer-aaaaaaaaaaaa", prefix_hash=ph, model="qwen")
+        r2 = code_mode._get_shared_mesh_router(mesh_router)
+        self.assertIs(r1, r2)
+        state = r2.control_state()
+        self.assertIn("peer-cccccccccccc", state["circuit_breakers"])
+        self.assertEqual(r2.lookup_prefix_node(ph, "auto"), "peer-aaaaaaaaaaaa")
+
+    def test_execute_code_reuses_router_state_across_calls(self):
+        class _FailJ(_JsonChatHandler):
+            label = "JFail"
+            fail_mode = True
+
+        class _OkJ(_JsonChatHandler):
+            label = "JOk"
+            fail_mode = False
+
+        srv_f = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FailJ)
+        srv_o = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OkJ)
+        self.addCleanup(srv_f.shutdown)
+        self.addCleanup(srv_f.server_close)
+        self.addCleanup(srv_o.shutdown)
+        self.addCleanup(srv_o.server_close)
+        threading.Thread(target=srv_f.serve_forever, daemon=True).start()
+        threading.Thread(target=srv_o.serve_forever, daemon=True).start()
+        topo = {"nodes": [
+            {"id": "peer-ffffffffffff", "node_id": "peer-ffffffffffff", "name": "JFail", "host": "127.0.0.1",
+             "port": srv_f.server_port, "scheme": "http", "role": "serving", "status": "online", "online": True,
+             "is_local": True, "link_mode": "self", "active_model": "qwen-test", "models": ["qwen-test"],
+             "slots_total": 0, "slots_busy": 0},
+            {"id": "peer-oooooooooooo", "node_id": "peer-oooooooooooo", "name": "JOk", "host": "127.0.0.1",
+             "port": srv_o.server_port, "scheme": "http", "role": "serving", "status": "online", "online": True,
+             "is_local": False, "transport": "lan", "source": "saved", "link_mode": "direct",
+             "active_model": "qwen-test", "models": ["qwen-test"], "slots_total": 0, "slots_busy": 0},
+        ], "counts": {"serving": 2, "total": 2},
+            "control": {"disabled_nodes": [], "circuit_breakers": {}, "route_overrides": {}}, "kpi": {}}
+        cm_mesh = code_mode._mesh_module()
+        with mock.patch.object(cm_mesh, "discover_mesh_topology", return_value=topo), \
+                mock.patch.object(cm_mesh, "load_saved_peers", return_value=[]):
+            rep1 = code_mode.execute_code("print(sr.chat('hi', peer_id='auto'))", allow_chat=True, timeout_s=20)
+            rep2 = code_mode.execute_code("print(sr.chat('hi again', peer_id='auto'))", allow_chat=True, timeout_s=20)
+        self.assertTrue(rep1["ok"], rep1)
+        self.assertTrue(rep2["ok"], rep2)
+        self.assertIn("json from JOk", rep1["stdout"])
+        self.assertIn("json from JOk", rep2["stdout"])
+        self.assertEqual(_FailJ.posts, 1)
+        router = code_mode._get_shared_mesh_router(mesh_router)
+        self.assertIn("peer-ffffffffffff", router.control_state()["circuit_breakers"])
+
+    def test_execute_code_mesh_split_pathlike_model_fails_closed(self):
+        cm_mesh = code_mode._mesh_module()
+        with mock.patch.object(cm_mesh, "discover_mesh_topology", return_value={"nodes": []}):
+            rep = code_mode.execute_code("print(sr.mesh_split(model='/etc/hosts'))", timeout_s=25)
+        self.assertFalse(rep["ok"], rep)
+        self.assertIn("weights_gib", str(rep.get("error")))
+
+
+class TestTUIAndIndexMeshHardening(unittest.TestCase):
+    """PR #164 deferral: TUI control JSON persistence, drain sync, dashboard args, UI guards."""
+
+    def test_mesh_control_json_roundtrip_preserves_overrides_0600(self):
+        tui = _load_tui()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mesh_control.json"
+            path.write_text(json.dumps({
+                "disabled_nodes": ["peer-old"],
+                "route_overrides": {"default": "peer-aaaaaaaaaaaa"},
+                "circuit_breakers": {},
+            }), encoding="utf-8")
+            with mock.patch.object(tui, "_mesh_control_path", return_value=path):
+                self.assertEqual(tui._load_mesh_control_disabled(), {"peer-old"})
+                self.assertTrue(tui._save_mesh_control_disabled({"peer-new"}))
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["disabled_nodes"], ["peer-new"])
+                self.assertEqual(saved["route_overrides"], {"default": "peer-aaaaaaaaaaaa"})
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual(tui._load_mesh_control_disabled(), {"peer-new"})
+
+    def test_sync_drain_remote_rejects_public_hosts(self):
+        tui = _load_tui()
+        attempted = []
+
+        class _FakeConn:
+            def __init__(self, host, port=0, timeout=0.5):
+                attempted.append((str(host), int(port)))
+
+            def request(self, *args, **kwargs):
+                raise OSError("refused")
+
+            def getresponse(self):
+                raise OSError("refused")
+
+            def close(self):
+                return None
+
+        with mock.patch.dict(os.environ, {"SANDRUNE_ROUTER_URL": "http://8.8.8.8:8088"}), \
+                mock.patch.object(tui.http.client, "HTTPConnection", _FakeConn):
+            synced = tui._sync_drain_remote("peer-aaaaaaaaaaaa", True)
+        self.assertEqual(synced, [])
+        self.assertEqual({h for h, _p in attempted}, {"127.0.0.1"})
+
+    def test_refresh_preserves_mesh_snapshot_in_both_loops(self):
+        tui = _load_tui()
+        src = Path(tui.__file__).read_text(encoding="utf-8")
+        self.assertEqual(src.count("prev_mesh = snap.mesh"), 2)
+        self.assertEqual(src.count('if view == "mesh" else prev_mesh'), 2)
+
+    def test_every_draw_dashboard_call_passes_mesh_filter_and_drained_ids(self):
+        tui = _load_tui()
+        src = Path(tui.__file__).read_text(encoding="utf-8")
+        calls = []
+        for match in re.finditer(r"(?<!def )draw_dashboard\(", src):
+            start = match.end()
+            depth = 1
+            idx = start
+            while idx < len(src) and depth > 0:
+                ch = src[idx]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                idx += 1
+            calls.append(src[match.start():idx])
+        self.assertGreaterEqual(len(calls), 6)
+        for call in calls:
+            self.assertIn("mesh_filter=", call, call)
+            self.assertIn("drained_ids=", call, call)
+
+    def test_index_html_mesh_and_unlock_guards(self):
+        src = (Path(ui_server.__file__).resolve().parent / "ui_assets" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("state.uiAuthReq?uiUnlockView()", src)
+        self.assertIn("sel.role_mode==='client-only'||sel.role==='client-only'", src)
+        self.assertIn("typeof activeMeshPeer==='function'", src)
+        fn_start = src.index("function activeMeshPeer()")
+        fn_end = src.index("\nfunction ", fn_start + 1)
+        fn = src[fn_start:fn_end]
+        self.assertIn("id==='__auto__'", fn)
+        self.assertIn("meshNodes()", fn)
 
 
 if __name__ == "__main__":
