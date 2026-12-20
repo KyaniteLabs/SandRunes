@@ -1718,7 +1718,8 @@ static void ggml_compute_forward_mul_mat_id_scale(
         const int64_t i1 = ir % ne1;
         const int64_t i2 = ir / ne1;
         const int32_t expert = *(const int32_t *) ((const char *) ids->data + i1*ids->nb[0] + i2*ids->nb[1]);
-        if (expert < 0) {
+        // MO-01: a pruned slot is already zeroed, never index the scale tensor with it
+        if (expert < 0 || expert >= ne02) {
             continue;
         }
         float * dp = (float *) ((char *) dst->data + i1*nb1 + i2*nb2);
@@ -1844,9 +1845,9 @@ static void ggml_compute_forward_mul_mat_id(
             for (int id = 0; id < n_ids; ++id) {
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
-                assert(i02 == -1 || (i02 >= 0 && i02 < n_as));
-
-                if (i02 == -1) {
+                // MO-01: a pruned slot carries a negative sentinel id; any id outside
+                // [0, n_as) is a zero-output no-op and must never index src0.
+                if (i02 < 0 || i02 >= n_as) {
                     memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
                     continue;
                 }

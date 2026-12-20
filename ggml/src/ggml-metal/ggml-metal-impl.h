@@ -616,6 +616,7 @@ typedef struct {
 
 typedef struct {
     int32_t  ne0;
+    int32_t  ne02; // n_expert
     uint64_t nb1;
     uint64_t nb2;
     uint64_t nb21;

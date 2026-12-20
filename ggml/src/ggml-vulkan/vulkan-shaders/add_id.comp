@@ -37,7 +37,7 @@ void main() {
         const uint d0 = i1 * s1 + i2 * s2;
         const uint a0 = i1 * p.s01 + i2 * p.s02;
 
-        if (i11 == -1) { // skipped slot, add nothing
+        if (i11 < 0) { // MO-01: pruned slot, add nothing (never index data_b with it)
             for (uint i0 = gl_LocalInvocationID.x; i0 < p.ne0; i0 += BLOCK_SIZE) {
                 data_d[d0 + i0] = data_a[a0 + i0];
             }

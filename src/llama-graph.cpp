@@ -1861,7 +1861,7 @@ static void parse_moe_k_conf_gate_env(float & out_thresh, int & out_k_min, int n
     }
 
     if (out_thresh > 0.0f) {
-        LLAMA_LOG_INFO("%s: MO-01 dynamic expert-k gating active: conf_thresh=%.6f k_min=%d (weight masking; MUL_MAT_ID rows are not pruned)\n",
+        LLAMA_LOG_INFO("%s: MO-01 dynamic expert-k gating active: conf_thresh=%.6f k_min=%d (weight masking; MUL_MAT_ID pruned slots skipped)\n",
                 __func__, (double) out_thresh, out_k_min);
     }
 }
@@ -2709,14 +2709,22 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
     }
 
+    // MO-01: the ids that select the experts of the GEMMs. Stays null (and is bound to the
+    // final selected_experts further down, after the benchmark random-routing swap) unless
+    // gating is active, in which case the pruned slots carry the sentinel id -1 so that the
+    // MUL_MAT_ID kernels skip their expert weight reads and GEMM instead of computing and
+    // zeroing afterwards. selected_experts itself keeps the real ids: it still feeds
+    // ggml_get_rows (MoE cache slot map, post-exp-norm), which require in-range ids.
+    ggml_tensor * mm_ids_sel = nullptr;
+
     // MO-01: opt-in dynamic per-token expert-k confidence gating.
     // The selected experts are already in descending router-score order; keep them up through
     // the first position where the cumulative normalized weight reaches moe_k_conf_thresh,
     // always keeping at least moe_k_min experts (never more than n_expert_used), zero the
     // trailing weights deterministically and renormalize the survivors when norm_w is active.
     // Disabled (moe_k_conf_thresh <= 0) emits no extra graph nodes: default behavior is unchanged.
-    // NOTE: this masks the router weights only; the expert GEMMs (MUL_MAT_ID) still run for all
-    // n_expert_used experts, so this changes numerics, not the GEMM row count.
+    // NOTE: this masks the router weights and, via mm_ids_sel below, sentinelizes pruned
+    // slots to id -1 so the MUL_MAT_ID kernels skip their GEMM and write zero output.
     if (moe_k_conf_thresh > 0.0f && n_tokens > 0) {
         constexpr float k_conf_eps = 6.103515625e-5f; // smallest positive F16 normal, keeps 0/0 finite
         const int64_t k_min_eff = std::min<int64_t>(std::max<int64_t>(moe_k_min, 1), n_expert_used);
@@ -2742,6 +2750,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         keep = ggml_clamp(ctx0, ggml_add(ctx0, keep, keep_min), 0.0f, 1.0f); // elementwise OR, bounded
         cb(keep, "ffn_moe_k_conf_mask", il);
+
+        // MO-01 step 2: sentinelize the pruned slots to id -1, so the MUL_MAT_ID kernels take
+        // their zero-output no-op path (no expert weight reads, no GEMM) instead of running
+        // the GEMM and zeroing the weights afterwards. Exact by construction: keep is exactly
+        // 0.0 or 1.0, the router ids are small non-negative integers exactly representable in
+        // F32, so id*keep - (1 - keep) is exactly id for a kept slot and exactly -1 for a
+        // pruned one. The masked slots already get a zero weight below, so this changes the
+        // GEMM row count and never the numerics.
+        ggml_tensor * ids_f  = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);          // [n_expert_used, n_tokens]
+        ggml_tensor * masked = ggml_scale_bias(ctx0, keep, -1.0f, 1.0f);                 // 1 - keep
+        ggml_tensor * ids_s  = ggml_sub(ctx0, ggml_mul(ctx0, ids_f, keep), masked);      // id*keep - (1 - keep)
+        mm_ids_sel = ggml_cast(ctx0, ids_s, GGML_TYPE_I32);
+        cb(mm_ids_sel, "ffn_moe_k_conf_ids", il);
 
         weights = ggml_mul(ctx0, w2, keep); // [n_expert_used, n_tokens]
         if (norm_w) {
@@ -2963,9 +2984,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
+    // MO-01: the expert GEMMs read mm_ids_sel, so pruned slots are skipped by the kernels.
+    // In the MoE cache path the GEMMs are selected by the cache slots instead, and ids only
+    // feed ggml_add_id, which treats a negative id as "add no bias".
+    if (mm_ids_sel == nullptr) {
+        mm_ids_sel = selected_experts; // gating disabled: strict no-op, no extra graph nodes
+    }
     ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
-        moe_cache->build_experts(*this, cache, cur, selected_experts,
+        build_experts(cur, mm_ids_sel, nullptr, true) :
+        moe_cache->build_experts(*this, cache, cur, mm_ids_sel,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
                 }, &build_experts);
