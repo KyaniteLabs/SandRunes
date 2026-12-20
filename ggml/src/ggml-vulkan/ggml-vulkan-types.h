@@ -1334,6 +1334,8 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_add_id_f32;
 
+    vk_pipeline pipeline_moe_reduce_f32;
+
     vk_pipeline pipeline_concat_i8, pipeline_concat_i16, pipeline_concat_i32, pipeline_concat_i64;
     vk_pipeline pipeline_concat_transpose_i8, pipeline_concat_transpose_i16, pipeline_concat_transpose_i32;
     vk_pipeline pipeline_upscale_nearest_f32, pipeline_upscale_bilinear_f32, pipeline_upscale_bicubic_f32, pipeline_upscale_bilinear_antialias_f32;
@@ -1555,6 +1557,7 @@ struct vk_device_struct {
     ggml_backend_buffer_type buffer_type;
 
     bool disable_fusion;
+    bool disable_moe_reduce_fusion;
     bool disable_fwht_mul_fusion;
     bool disable_fwht_vec;
     bool disable_fwht_scale_fusion;
@@ -1979,6 +1982,7 @@ struct ggml_backend_vk_context {
     bool fused_hc_post_gate {};
     bool fused_scale_silu {};
     bool fused_relu_sqr {};
+    bool fused_moe_reduce {};
     bool fused_ssm_conv_gate {};
     ssm_conv_state_fusion_mode fused_ssm_conv_state_mode {SSM_CONV_STATE_NONE};
     bool fused_gdn_prologue {};

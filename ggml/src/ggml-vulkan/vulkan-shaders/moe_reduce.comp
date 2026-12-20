@@ -1,0 +1,41 @@
+#version 450
+
+// Fused MoE weighted expert reduction: dst[row, col] = sum_e experts[row, e, col] * weights[row, e].
+// Mirrors Metal's kernel_moe_reduce_f32 semantics. The host guarantees:
+//   data_a : experts, F32 contiguous, shape [ne0, n_expert_used, ne2]
+//   data_b : weights, F32 contiguous, shape [1, n_expert_used, ne2]
+//   data_d : dst,     F32 contiguous, shape [ne0, ne2]
+// One workgroup handles a whole token row; the columns are split over BLOCK_SIZE lanes.
+
+#define BLOCK_SIZE 64
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer A { float data_a[]; };
+layout (binding = 1) readonly  buffer B { float data_b[]; };
+layout (binding = 2) writeonly buffer D { float data_d[]; };
+
+layout (push_constant) uniform parameter {
+    uint ne0;
+    uint ne2;
+    uint n_expert_used;
+} p;
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint col = gl_WorkGroupID.y * BLOCK_SIZE + gl_LocalInvocationID.x;
+
+    if (row >= p.ne2 || col >= p.ne0) {
+        return;
+    }
+
+    const uint n_expert_used = p.n_expert_used;
+    const uint base = row * n_expert_used * p.ne0 + col;
+
+    float sum = 0.0f;
+    for (uint e = 0; e < n_expert_used; ++e) {
+        sum += data_a[base + e * p.ne0] * data_b[row * n_expert_used + e];
+    }
+
+    data_d[row * p.ne0 + col] = sum;
+}
