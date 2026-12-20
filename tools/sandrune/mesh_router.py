@@ -112,6 +112,19 @@ def _normalize_affinity_model(model: str) -> str:
     return "" if low in ("", "auto", "local", "default") else low
 
 
+def _node_model_match_rank(node: dict[str, Any], req_m: str) -> int:
+    """Return 2 on exact model match, 1 on substring match, 0 on mismatch."""
+    models_low = [str(m).lower() for m in (node.get("models") or [])]
+    active_low = str(node.get("active_model") or "").lower()
+    if req_m == active_low or req_m in models_low:
+        return 2
+    if any(req_m in m or m in req_m for m in models_low if m):
+        return 1
+    if active_low and (req_m in active_low or active_low in req_m):
+        return 1
+    return 0
+
+
 def _sanitize_text(value: Any, max_len: int = 160) -> str:
     if value is None:
         return ""
@@ -630,8 +643,6 @@ class MeshRouter:
             return None
         model_key = _normalize_affinity_model(model)
         keys = [(prefix_hash, model_key)]
-        if model_key:
-            keys.append((prefix_hash, ""))
         now = time.monotonic()
         with self._lock:
             for key in keys:
@@ -731,12 +742,11 @@ class MeshRouter:
             score -= 10.0
 
         req_m = requested_model.strip().lower()
-        models_low = [str(m).lower() for m in (node.get("models") or [])]
-        active_low = str(node.get("active_model") or "").lower()
         if req_m and req_m not in ("auto", "local", "default"):
-            if req_m == active_low or req_m in models_low:
+            match_rank = _node_model_match_rank(node, req_m)
+            if match_rank == 2:
                 score += 40.0
-            elif any(req_m in m or m in req_m for m in models_low if m):
+            elif match_rank == 1:
                 score += 20.0
 
         slots_tot = int(node.get("slots_total") or 0)
@@ -793,6 +803,7 @@ class MeshRouter:
         scored: list[tuple[float, dict[str, Any]]] = []
         with self._lock:
             override_target = self.route_overrides.get(route.lower()) or self.route_overrides.get("default")
+        override_matched = False
         for node in nodes:
             sc = self.score_candidate(
                 node,
@@ -807,7 +818,16 @@ class MeshRouter:
                 override_target in ids or str(node.get("name") or "") == override_target
             ):
                 sc += 1000.0
+                override_matched = True
             scored.append((sc, node))
+        req_m = requested_model.strip().lower()
+        if req_m and req_m not in ("auto", "local", "default") and not override_matched:
+            exact = [pair for pair in scored if _node_model_match_rank(pair[1], req_m) == 2]
+            partial = [pair for pair in scored if _node_model_match_rank(pair[1], req_m) == 1]
+            if exact:
+                scored = exact
+            elif partial:
+                scored = partial
         scored.sort(key=lambda pair: -pair[0])
         return [n for _, n in scored]
 
@@ -1684,9 +1704,12 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
         if srv.auth_throttle.is_throttled(peer_ip):
             return 403, {"error": "auth_throttled"}
         auth = (self.headers.get("Authorization") or "").strip()
-        if not auth.startswith("Bearer "):
-            return 401, {"error": "unauthorized"}
-        provided = auth[7:].strip()
+        if auth.startswith("Bearer "):
+            provided = auth[7:].strip()
+        else:
+            provided = (self.headers.get("x-api-key") or "").strip()
+            if not provided:
+                return 401, {"error": "unauthorized"}
         if not provided or not hmac.compare_digest(provided, srv.auth_token):
             srv.auth_throttle.record_failure(peer_ip)
             return 401, {"error": "unauthorized"}
@@ -1725,6 +1748,11 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             return 403, "forbidden_host"
         bound_host = str(srv.server_address[0]).strip().lower().strip("[]")
         allowed_hosts = {bound_host, "127.0.0.1", "::1", "localhost"} if bound_host in ("127.0.0.1", "::1", "localhost") else {bound_host}
+        peer_ip = str(self.client_address[0]).strip().lower().strip("[]") if getattr(self, "client_address", None) else ""
+        if peer_ip.startswith("::ffff:"):
+            peer_ip = peer_ip[7:]
+        if peer_ip in ("127.0.0.1", "::1", bound_host):
+            allowed_hosts.update({"127.0.0.1", "::1", "localhost"})
         if srv.tailnet_only:
             dns_name = srv.get_tailnet_dns_name()
             if dns_name:
