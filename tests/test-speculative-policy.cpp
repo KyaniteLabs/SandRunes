@@ -332,6 +332,50 @@ void test_env_resolution() {
     }
 }
 
+void test_adaptive_nmax() {
+    // SP-01: empty window starts at the configured cap
+    common_speculative_adaptive_nmax c(4);
+    CHECK(c.empty());
+    CHECK(c.n_max_effective(16, 1) == 16);
+    CHECK(c.n_max_effective(64, 48) == 64);
+
+    // all rejected -> floor, half accepted -> integer ceil in between
+    c.push(0, 8);
+    CHECK(c.n_max_effective(16, 1) == 1);
+    c.push(8, 8);
+    CHECK(c.n_max_effective(16, 1) == 9);
+
+    // full all-accepted window -> cap; eviction keeps the sums exact
+    c.push(8, 8);
+    c.push(8, 8);
+    CHECK(c.full());
+    CHECK(c.n_max_effective(16, 1) == 16);
+    c.push(0, 8);
+    CHECK(c.sum_accepted() == 24 && c.sum_drafted() == 32);
+    CHECK(c.n_max_effective(16, 1) == 13);
+
+    // clamping
+    CHECK(c.n_max_effective(0, 1) == 0);
+    CHECK(c.n_max_effective(5, 9) == 5);
+    CHECK(c.n_max_effective(-3, -2) == 0);
+
+    // zero-drafted rounds carry no information
+    common_speculative_adaptive_nmax z(2);
+    z.push(0, 0);
+    z.push(3, 0);
+    CHECK(z.empty());
+    CHECK(z.n_max_effective(16, 1) == 16);
+
+    // window bounds and defaults
+    CHECK(common_speculative_adaptive_nmax::clamp_window(0) == 1);
+    CHECK(common_speculative_adaptive_nmax::clamp_window(999) == 256);
+    CHECK(common_speculative_adaptive_nmax(-5).window == 1);
+
+    common_params_speculative params;
+    CHECK(!params.adaptive);
+    CHECK(params.adaptive_window == 16);
+}
+
 void test_suffix_drafting() {
     // Mechanism 4: bounded O(N) longest-suffix retrieval drafter (SP-04).
 
@@ -667,6 +711,7 @@ int main() {
     test_cumulative_confidence_early_stop();
     test_hybrid_arbitration();
     test_verify_row_budget_allocator();
+    test_adaptive_nmax();
     test_env_resolution();
     test_suffix_drafting();
     test_live_suffix_retrieval_drafting();
