@@ -3862,5 +3862,34 @@ class TestMeshRouterStatusEndpoint(unittest.TestCase):
             conn.close()
 
 
+class TestMeshRouterXApiKeyAuth(unittest.TestCase):
+    """Anthropic SDK and Pi clients authenticate via x-api-key header."""
+
+    def test_x_api_key_accepted_and_invalid_rejected(self) -> None:
+        tok = "sr_router_xapikey_secret_0123456789"
+        router = mesh_router.MeshRouter()
+        self.addCleanup(router.close)
+        srv = mesh_router.SandruneRouterHTTPServer(("127.0.0.1", 0), router, auth_token=tok)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        empty = {"nodes": [], "counts": {}, "tailscale": {"available": False}, "generated_at": 1700000002.0}
+        with mock.patch.object(mesh_router.mesh, "discover_mesh_topology", return_value=empty):
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+            conn.request("GET", "/v1/mesh/status", headers={"x-api-key": tok})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            r.read()
+            conn.close()
+
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+            conn.request("GET", "/v1/mesh/status", headers={"x-api-key": "wrong-token"})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 401)
+            r.read()
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
