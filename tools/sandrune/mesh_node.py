@@ -1067,6 +1067,7 @@ class SandruneNodeServer(http.server.ThreadingHTTPServer):
         self.address_family = socket.AF_INET6 if ":" in str(server_address[0]) else socket.AF_INET
         self.node_state = node_state
         self.tailnet_only = bool(tailnet_only)
+        self.auth_throttle = mesh.AuthFailureThrottle()
         self.tailnet_dns_name: str | None = mesh.detect_self_tailnet_dns() if self.tailnet_only else None
         self._dns_lock = threading.Lock()
         self._dns_probe_at = 0.0
@@ -1173,13 +1174,18 @@ class _NodeRequestHandler(http.server.BaseHTTPRequestHandler):
         cfg = srv.node_state.get_config_copy()
         if not cfg.get("allow_control") or not cfg.get("control_token"):
             return 403, {"error": "control_disabled", "detail": "Node control is disabled on this beacon"}
+        peer_ip = str(self.client_address[0] or "").split("%", 1)[0]
+        if srv.auth_throttle.is_throttled(peer_ip):
+            return 403, {"error": "auth_throttled", "detail": "Too many failed control token attempts"}
         auth_hdr = (self.headers.get("Authorization") or "").strip()
         if not auth_hdr.startswith("Bearer "):
             return 401, {"error": "unauthorized", "detail": "Bearer control token required"}
         provided = auth_hdr[7:].strip()
         expected = str(cfg["control_token"])
         if not provided or not hmac.compare_digest(provided, expected):
+            srv.auth_throttle.record_failure(peer_ip)
             return 401, {"error": "unauthorized", "detail": "Invalid control token"}
+        srv.auth_throttle.reset_ip(peer_ip)
         return None
 
     def _read_json_body(self) -> dict[str, Any]:

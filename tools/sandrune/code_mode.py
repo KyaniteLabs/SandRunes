@@ -303,7 +303,8 @@ def _get_shared_mesh_router(router_mod):
     global _SHARED_MESH_ROUTER
     with _SHARED_MESH_ROUTER_LOCK:
         if _SHARED_MESH_ROUTER is None:
-            router = router_mod.MeshRouter()
+            ctrl_path = Path.home() / ".config" / "sandrune" / "mesh_control.json"
+            router = router_mod.MeshRouter(control_state_path=ctrl_path)
             atexit.register(router.close)
             _SHARED_MESH_ROUTER = router
         return _SHARED_MESH_ROUTER
@@ -538,11 +539,12 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
         mesh_mod = _mesh_module()
         if mesh_mod is None:
             return {"peers": [], "count": 0}
+        eff_timeout = _remaining_timeout(float(timeout_s))
         discovered = mesh_mod.discover_mesh_peers(
             include_mdns=include_mdns,
             include_tailnet=include_tailnet,
             include_local=include_local,
-            timeout_s=float(timeout_s),
+            timeout_s=eff_timeout,
         )
         safe = [{k: v for k, v in p.items() if k != "token"} for p in discovered]
         return _clean({"peers": safe, "count": len(safe)})
@@ -562,12 +564,13 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
                            "tailnet_other": 0, "offline": 0, "sandrune_total": 0, "total": 0},
                 "nodes": [],
             }
+        eff_timeout = _remaining_timeout(float(timeout_s))
         topo = mesh_mod.discover_mesh_topology(
             include_mdns=include_mdns,
             include_tailnet=include_tailnet,
             include_local=include_local,
-            timeout_s=float(timeout_s),
-            mdns_timeout_s=min(0.4, float(timeout_s)),
+            timeout_s=eff_timeout,
+            mdns_timeout_s=min(0.4, eff_timeout),
         )
         return _clean(_strip_secrets(topo))
 

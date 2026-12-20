@@ -27,7 +27,6 @@ import http.server
 import itertools
 import json
 import math
-import os
 from pathlib import Path
 import queue
 import socket
@@ -41,6 +40,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import mesh  # noqa: E402
+import sandrune_common  # noqa: E402
 
 ROUTER_DEFAULT_PORT = 8088
 MAX_RECENT_CALLS = 500
@@ -52,6 +52,17 @@ CIRCUIT_MAX_TTL_S = 120.0
 PRIORITY_MAP = {"P0": 0, "P1": 1, "P2": 2}
 TOPOLOGY_CACHE_TTL_S = 5.0
 MAX_SSE_SUBSCRIBERS = 32
+MAX_STREAM_BYTES = 4 * 1024 * 1024
+STREAM_DEADLINE_S = 300.0
+MAX_CONTROL_ENTRIES = 128
+
+
+class _ClientDisconnected(Exception):
+    """Internal signal when the downstream SSE client socket closes mid-stream."""
+
+
+def _reject_json_constant(name: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {name} is not allowed")
 
 
 def _normalize_affinity_model(model: str) -> str:
@@ -121,6 +132,8 @@ class PriorityGate:
                 if self._active < self._max and self._waiters and self._waiters[0] == ticket:
                     heapq.heappop(self._waiters)
                     self._active += 1
+                    if self._active < self._max and self._waiters:
+                        self._cond.notify_all()
                     return True
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
@@ -129,6 +142,8 @@ class PriorityGate:
                         heapq.heapify(self._waiters)
                     except ValueError:
                         pass
+                    if self._active < self._max and self._waiters:
+                        self._cond.notify_all()
                     return False
                 self._cond.wait(timeout=rem)
 
@@ -351,6 +366,7 @@ class MeshRouter:
         self.pool = mesh.PinnedConnectionPool(idle_ttl_s=4.0, max_per_key=4, max_keys=64)
         self.gate = PriorityGate(max_concurrent=max_concurrent)
         self._lock = threading.Lock()
+        self._persist_lock = threading.Lock()
         self._circuit_base_ttl = max(1.0, float(circuit_base_ttl_s))
         self.disabled_nodes: set[str] = set()
         self.circuit_breakers: dict[str, dict[str, Any]] = {}
@@ -373,33 +389,47 @@ class MeshRouter:
             return
         dn = saved.get("disabled_nodes")
         if isinstance(dn, list):
-            self.disabled_nodes = {str(x) for x in dn if isinstance(x, str) and x}
+            clean_dn: list[str] = []
+            for x in dn:
+                if isinstance(x, str):
+                    cx = _sanitize_text(x, 64)
+                    if cx and cx not in clean_dn:
+                        clean_dn.append(cx)
+                if len(clean_dn) >= MAX_CONTROL_ENTRIES:
+                    break
+            self.disabled_nodes = set(clean_dn)
         ro = saved.get("route_overrides")
         if isinstance(ro, dict):
-            self.route_overrides = {
-                str(k): str(v) for k, v in ro.items() if isinstance(v, str) and v
-            }
+            clean_ro: dict[str, str] = {}
+            for k, v in ro.items():
+                if isinstance(k, str) and isinstance(v, str):
+                    ck = _sanitize_text(k, 32).lower()
+                    cv = _sanitize_text(v, 64)
+                    if ck and cv:
+                        clean_ro[ck] = cv
+                if len(clean_ro) >= MAX_CONTROL_ENTRIES:
+                    break
+            self.route_overrides = clean_ro
 
     def _persist_control_state(self) -> None:
         path = self._control_state_path
         if path is None:
             return
-        with self._lock:
-            payload = {
-                "disabled_nodes": sorted(self.disabled_nodes),
-                "route_overrides": dict(self.route_overrides),
-            }
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, sort_keys=True)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, path)
-        except OSError as exc:
-            print(f"WARN: could not persist mesh control state to {path}: {exc}", file=sys.stderr)
+        with self._persist_lock:
+            with self._lock:
+                payload = {
+                    "disabled_nodes": sorted(self.disabled_nodes),
+                    "route_overrides": dict(self.route_overrides),
+                }
+            try:
+                sandrune_common.atomic_write_json(
+                    path,
+                    payload,
+                    mode=0o600,
+                    refuse_symlink=True,
+                )
+            except (OSError, ValueError) as exc:
+                print(f"WARN: could not persist mesh control state to {path}: {exc}", file=sys.stderr)
 
     def control_state(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -481,15 +511,17 @@ class MeshRouter:
         action = str(payload.get("action") or "").strip().lower()
         with self._lock:
             if action == "drain":
-                nid = str(payload.get("node_id") or "").strip()
+                nid = _sanitize_text(payload.get("node_id") or "", 64)
                 if not nid:
                     raise ValueError("node_id is required for drain")
                 if bool(payload.get("disabled", True)):
+                    if nid not in self.disabled_nodes and len(self.disabled_nodes) >= MAX_CONTROL_ENTRIES:
+                        raise ValueError(f"disabled_nodes limit exceeded (max {MAX_CONTROL_ENTRIES})")
                     self.disabled_nodes.add(nid)
                 else:
                     self.disabled_nodes.discard(nid)
             elif action == "clear_circuit":
-                nid = str(payload.get("node_id") or "all").strip()
+                nid = _sanitize_text(payload.get("node_id") or "all", 64)
                 if nid == "all":
                     self.circuit_breakers.clear()
                 else:
@@ -502,6 +534,8 @@ class MeshRouter:
                 if target in ("", "auto", "none"):
                     self.route_overrides.pop(route, None)
                 else:
+                    if route not in self.route_overrides and len(self.route_overrides) >= MAX_CONTROL_ENTRIES:
+                        raise ValueError(f"route_overrides limit exceeded (max {MAX_CONTROL_ENTRIES})")
                     self.route_overrides[route] = _sanitize_text(target, 64)
             elif action == "reset_overrides":
                 self.disabled_nodes.clear()
@@ -646,6 +680,8 @@ class MeshRouter:
         saved_path: Path | None = None,
         timeout_s: float = 90.0,
         trusted_only: bool = True,
+        max_stream_bytes: int = MAX_STREAM_BYTES,
+        stream_deadline_s: float = STREAM_DEADLINE_S,
     ) -> dict[str, Any]:
         """
         Execute an OpenAI-compatible chat completion across ranked mesh candidates
@@ -695,15 +731,19 @@ class MeshRouter:
                     prompt_preview=prompt_preview,
                 )
                 t0 = time.monotonic()
+                stream_deadline = t0 + max(0.05, float(stream_deadline_s))
+                byte_cap = max(1, int(max_stream_bytes))
                 first_tok_ms: float | None = None
                 content_parts: list[str] = []
+                stream_chunks = 0
+                stream_bytes = 0
                 prompt_toks = 0
                 comp_toks = 0
                 cached_toks = 0
                 emitted_any = False
                 conn: http.client.HTTPConnection | None = None
+                resp: http.client.HTTPResponse | None = None
                 pinned: dict[str, Any] | None = None
-                reusable = False
                 from_pool = False
                 try:
                     pinned = mesh.resolve_and_pin_mesh_host(
@@ -746,8 +786,10 @@ class MeshRouter:
                     if resp.status >= 500:
                         # An unread 5xx without Content-Length can hang resp.read();
                         # close immediately and fail over to the next candidate.
+                        status_code = resp.status
                         resp.close()
-                        raise OSError(f"upstream HTTP {resp.status}")
+                        resp = None
+                        raise OSError(f"upstream HTTP {status_code}")
                     if resp.status >= 400:
                         err_txt = ""
                         has_body = bool(resp.chunked) or (resp.length is not None and resp.length > 0)
@@ -761,13 +803,26 @@ class MeshRouter:
                                 err_txt = resp.read(4096).decode("utf-8", "replace")
                             except (OSError, http.client.HTTPException):
                                 err_txt = ""
+                        status_code = resp.status
                         resp.close()
-                        self.hub.finish_call(call_id, status=resp.status, error=err_txt[:120])
-                        raise RuntimeError(f"mesh peer {nname} returned HTTP {resp.status}")
+                        resp = None
+                        self.hub.finish_call(call_id, status=status_code, error=err_txt[:120])
+                        raise RuntimeError(f"mesh peer {nname} returned HTTP {status_code}")
                     while True:
+                        rem = stream_deadline - time.monotonic()
+                        if rem <= 0.0:
+                            raise OSError("stream deadline exceeded")
+                        if conn.sock is not None:
+                            try:
+                                conn.sock.settimeout(min(float(timeout_s), max(0.05, rem)))
+                            except OSError:
+                                pass
                         line = resp.readline(65536)
                         if not line:
                             break
+                        stream_bytes += len(line)
+                        if stream_bytes > byte_cap:
+                            raise OSError("stream byte limit exceeded")
                         text = line.decode("utf-8", "replace").strip()
                         if not text.startswith("data:"):
                             continue
@@ -794,28 +849,26 @@ class MeshRouter:
                                 if first_tok_ms is None and (delta.get("content") or delta.get("reasoning_content")):
                                     first_tok_ms = (time.monotonic() - t0) * 1000.0
                                 if delta.get("content"):
-                                    content_parts.append(str(delta["content"]))
+                                    if on_event is None:
+                                        content_parts.append(str(delta["content"]))
+                                    stream_chunks += 1
                                     emitted_any = True
                                 if on_event is not None:
-                                    on_event(delta)
-                    drained_ok = True
-                    if not resp.will_close and not resp.isclosed():
-                        try:
-                            leftover = resp.read(4097)
-                            if len(leftover) > 4096:
-                                drained_ok = False
-                        except (OSError, http.client.HTTPException):
-                            drained_ok = False
-                    resp.close()
-                    last_resp = getattr(conn, "_HTTPConnection__response", None)
-                    reusable = (
-                        drained_ok
-                        and (not resp.will_close)
-                        and resp.isclosed()
-                        and (last_resp is None or last_resp.isclosed())
+                                    try:
+                                        on_event(delta)
+                                    except OSError as exc:
+                                        raise _ClientDisconnected(str(exc)) from exc
+                    mesh.drain_and_release_pooled_conn(
+                        self.pool,
+                        pinned,
+                        conn,
+                        resp,
+                        reusable=True,
                     )
+                    conn = None
+                    resp = None
                     lat_ms = (time.monotonic() - t0) * 1000.0
-                    eff_toks = comp_toks if comp_toks > 0 else len(content_parts)
+                    eff_toks = comp_toks if comp_toks > 0 else stream_chunks
                     tps = (eff_toks / max(0.001, (lat_ms - (first_tok_ms or 0.0)) / 1000.0)) if eff_toks > 0 else None
                     self.record_success(nid, prefix_hash=prefix_hash, model=model_use)
                     finished = self.hub.finish_call(
@@ -844,6 +897,36 @@ class MeshRouter:
                         },
                         "telemetry": finished,
                     }
+                except _ClientDisconnected:
+                    lat_ms = (time.monotonic() - t0) * 1000.0
+                    eff_toks = comp_toks if comp_toks > 0 else stream_chunks
+                    finished = self.hub.finish_call(
+                        call_id,
+                        status=499,
+                        ttft_ms=first_tok_ms,
+                        latency_ms=lat_ms,
+                        prompt_tokens=prompt_toks,
+                        completion_tokens=eff_toks,
+                        cached_tokens=cached_toks,
+                        error="client_disconnected",
+                    )
+                    return {
+                        "ok": False,
+                        "client_disconnected": True,
+                        "call_id": call_id,
+                        "node_id": nid,
+                        "node": nname,
+                        "model": model_use,
+                        "link_mode": link_mode,
+                        "failover": failover_tag,
+                        "content": "",
+                        "usage": {
+                            "prompt_tokens": prompt_toks,
+                            "completion_tokens": comp_toks or eff_toks,
+                            "cached_tokens": cached_toks,
+                        },
+                        "telemetry": finished,
+                    }
                 except (OSError, http.client.HTTPException, ValueError) as exc:
                     last_err = _sanitize_text(exc, 120)
                     self.record_failure(nid, last_err)
@@ -851,11 +934,13 @@ class MeshRouter:
                     if emitted_any:
                         raise RuntimeError(f"stream interrupted on {nname}: {last_err}") from exc
                 finally:
-                    if conn is not None and pinned is not None:
-                        if reusable:
-                            self.pool.release(pinned, conn)
-                        else:
-                            self.pool.discard(conn)
+                    if resp is not None:
+                        try:
+                            resp.close()
+                        except OSError:
+                            pass
+                    if conn is not None:
+                        self.pool.discard(conn)
             raise RuntimeError(f"all mesh candidates failed: {last_err}")
         finally:
             self.gate.release()
@@ -880,6 +965,7 @@ class SandruneRouterHTTPServer(http.server.ThreadingHTTPServer):
         self.router = router
         self.auth_token = auth_token
         self.tailnet_only = bool(tailnet_only)
+        self.auth_throttle = mesh.AuthFailureThrottle()
         self.tailnet_dns_name: str | None = mesh.detect_self_tailnet_dns() if self.tailnet_only else None
         self._dns_lock = threading.Lock()
         self._dns_probe_at = 0.0
@@ -950,21 +1036,33 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _authorized(self) -> bool:
+    def _check_auth(self) -> tuple[int, dict[str, Any]] | None:
         srv: SandruneRouterHTTPServer = self.server  # type: ignore[assignment]
         peer_ip = str(self.client_address[0] or "").split("%", 1)[0]
         try:
             _canon, transport = mesh.classify_mesh_host(peer_ip)
         except ValueError:
-            return False
+            return 403, {"error": "forbidden_peer"}
         if srv.tailnet_only and transport not in ("loopback", "tailnet"):
-            return False
+            return 403, {"error": "forbidden_peer"}
         if not srv.auth_token:
-            return transport == "loopback"
+            return None if transport == "loopback" else (401, {"error": "unauthorized"})
+        if srv.auth_throttle.is_throttled(peer_ip):
+            return 403, {"error": "auth_throttled"}
         auth = (self.headers.get("Authorization") or "").strip()
         if not auth.startswith("Bearer "):
-            return False
-        return hmac.compare_digest(auth[7:].strip(), srv.auth_token)
+            return 401, {"error": "unauthorized"}
+        provided = auth[7:].strip()
+        if not provided or not hmac.compare_digest(provided, srv.auth_token):
+            srv.auth_throttle.record_failure(peer_ip)
+            return 401, {"error": "unauthorized"}
+        srv.auth_throttle.reset_ip(peer_ip)
+        return None
+
+    def _authorized(self) -> bool:
+        err = self._check_auth()
+        self._last_auth_error = err
+        return err is None
 
     def _check_request_origin(self, *, is_post: bool) -> tuple[int, str] | None:
         srv: SandruneRouterHTTPServer = self.server  # type: ignore[assignment]
@@ -1020,7 +1118,8 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"status": "ok", "service": "sandrune-router"})
             return
         if not self._authorized():
-            self._send_json(401, {"error": "unauthorized"})
+            code, payload = self._last_auth_error or (401, {"error": "unauthorized"})
+            self._send_json(code, payload)
             return
         origin_err = self._check_request_origin(is_post=False)
         if origin_err is not None:
@@ -1082,7 +1181,8 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if not self._authorized():
-            self._send_json(401, {"error": "unauthorized"})
+            code, payload = self._last_auth_error or (401, {"error": "unauthorized"})
+            self._send_json(code, payload)
             return
         origin_err = self._check_request_origin(is_post=True)
         if origin_err is not None:
@@ -1099,7 +1199,11 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid_body_size"})
             return
         try:
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                self._send_json(400, {"error": "truncated_body"})
+                return
+            body = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
         except (OSError, ValueError):
             self._send_json(400, {"error": "invalid_json"})
             return
@@ -1143,7 +1247,7 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                     self.wfile.flush()
 
                 try:
-                    srv.router.stream_chat_routed(
+                    stream_res = srv.router.stream_chat_routed(
                         nodes=topo["nodes"],
                         body=body,
                         route=route,
@@ -1165,9 +1269,14 @@ class _RouterRequestHandler(http.server.BaseHTTPRequestHandler):
                     if not stream_state["sent"]:
                         self._send_json(503, {"error": "stream_failed"})
                     return
+                if stream_res.get("client_disconnected"):
+                    return
                 _ensure_sse_headers()
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
+                try:
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    return
                 return
             try:
                 res = srv.router.stream_chat_routed(
@@ -1209,9 +1318,7 @@ def serve_router(
     auth_token: str | None = None,
     tailnet_only: bool = False,
 ) -> int:
-    canon_host, transport = mesh.classify_mesh_host(host)
-    if tailnet_only and transport not in ("loopback", "tailnet"):
-        raise ValueError(f"--tailnet router host must be Tailnet or loopback, got {host!r}")
+    canon_host = mesh.resolve_bind_host_ip(host, tailnet_only=tailnet_only)
     tok = auth_token
     if tailnet_only and not tok:
         tok = mesh.generate_share_token()

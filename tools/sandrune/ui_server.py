@@ -1784,14 +1784,30 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         dns_name = srv.get_tailnet_dns_name()
         return bool(dns_name and h == dns_name)
 
-    def _is_tailnet_authenticated(self) -> bool:
+    def _check_tailnet_auth(self) -> tuple[int, dict[str, Any]] | None:
         srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
         if not getattr(srv, "allow_tailnet", False) or not srv.auth_token:
-            return True
+            return None
+        peer_ip = str(self.client_address[0] or "")
         auth_hdr = (self.headers.get("Authorization") or "").strip()
         if auth_hdr.startswith("Bearer "):
-            if hmac.compare_digest(auth_hdr[7:].strip(), srv.auth_token):
-                return True
+            if srv.token_store.is_throttled(peer_ip):
+                self.close_connection = True
+                return 403, {
+                    "error": "login_throttled",
+                    "detail": "Too many failed auth attempts; wait 60s",
+                    "auth_required": True,
+                }
+            provided = auth_hdr[7:].strip()
+            if provided and hmac.compare_digest(provided, srv.auth_token):
+                srv.token_store.reset_ip(peer_ip)
+                return None
+            srv.token_store.record_failure(peer_ip)
+            return 401, {
+                "error": "auth_required",
+                "auth_required": True,
+                "detail": "UI bearer token required",
+            }
         raw_cookie = self.headers.get("Cookie") or ""
         if raw_cookie:
             jar = http.cookies.SimpleCookie()
@@ -1799,10 +1815,24 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 jar.load(raw_cookie)
                 morsel = jar.get("sr_ui_session")
                 if morsel is not None and srv.verify_session_cookie(morsel.value):
-                    return True
+                    return None
             except http.cookies.CookieError:
                 pass
-        return False
+        if srv.token_store.is_throttled(peer_ip):
+            self.close_connection = True
+            return 403, {
+                "error": "login_throttled",
+                "detail": "Too many failed auth attempts; wait 60s",
+                "auth_required": True,
+            }
+        return 401, {
+            "error": "auth_required",
+            "auth_required": True,
+            "detail": "UI bearer token required",
+        }
+
+    def _is_tailnet_authenticated(self) -> bool:
+        return self._check_tailnet_auth() is None
 
     def _handle_read(self, head_only: bool = False) -> None:
         if not self._peer_allowed():
@@ -1829,13 +1859,11 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             except _RequestError as exc:
                 self._send_json(exc.status_code, exc.payload, head_only=head_only)
                 return
-            if route != "/api/health" and not self._is_tailnet_authenticated():
-                self._send_json(
-                    401,
-                    {"error": "auth_required", "auth_required": True, "detail": "UI bearer token required"},
-                    head_only=head_only,
-                )
-                return
+            if route != "/api/health":
+                auth_err = self._check_tailnet_auth()
+                if auth_err is not None:
+                    self._send_json(auth_err[0], auth_err[1], head_only=head_only)
+                    return
         srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
         try:
             if route in ("/", "/index.html"):
@@ -2063,6 +2091,9 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
         try:
             self._require_same_origin_json_post()
+            auth_err = self._check_tailnet_auth()
+            if auth_err is not None:
+                raise _RequestError(auth_err[0], auth_err[1]["error"], auth_err[1]["detail"])
             body = self._read_json_object(CODE_MAX_BODY_BYTES)
             if route == CODE_EXEC_ROUTE:
                 req = build_code_exec_request(body)
@@ -2317,8 +2348,9 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             self._require_same_origin_json_post()
-            if not self._is_tailnet_authenticated():
-                raise _RequestError(401, "auth_required", "UI bearer token required")
+            auth_err = self._check_tailnet_auth()
+            if auth_err is not None:
+                raise _RequestError(auth_err[0], auth_err[1]["error"], auth_err[1]["detail"])
             body = self._read_json_object(16 * 1024)
             srv: _SandruneUIHTTPServer = self.server  # type: ignore[assignment]
             code, payload = srv.provider.apply_mesh_control(body)
@@ -2335,8 +2367,9 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             self._require_same_origin_json_post()
-            if not self._is_tailnet_authenticated():
-                raise _RequestError(401, "auth_required", "UI bearer token required")
+            auth_err = self._check_tailnet_auth()
+            if auth_err is not None:
+                raise _RequestError(auth_err[0], auth_err[1]["error"], auth_err[1]["detail"])
             body = self._read_json_object(CODE_MAX_BODY_BYTES)
             _reject_unknown_fields(
                 body,
@@ -2385,6 +2418,9 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             self._require_same_origin_json_post()
+            auth_err = self._check_tailnet_auth()
+            if auth_err is not None:
+                raise _RequestError(auth_err[0], auth_err[1]["error"], auth_err[1]["detail"])
             body = self._read_json_object(CODE_MAX_BODY_BYTES)
             _reject_unknown_fields(
                 body,
@@ -2561,29 +2597,28 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
     ) -> bool:
         """Close a finished chat exchange and hand a clean keep-alive socket back to the pool.
 
-        Only a fully consumed body (``reusable=True``) is drained, bounded to 4096 leftover
-        bytes; anything else is discarded so a half-read body never re-enters the pool.
+        Delegates to mesh.drain_and_release_pooled_conn() so framing verification,
+        short drain timeout, and TLS pending-byte checks live in one choke point.
         """
+        mesh_mod = _load_mesh_module()
+        if mesh_mod is not None and hasattr(mesh_mod, "drain_and_release_pooled_conn"):
+            return bool(mesh_mod.drain_and_release_pooled_conn(
+                pool, pinned, conn, response, reusable=reusable
+            ))
         if conn is None:
             return False
-        clean = False
-        if pool is not None and reusable and response is not None and pinned:
-            try:
-                leftover = b"" if response.isclosed() or response.will_close else response.read(4097)
-                clean = (not response.will_close) and len(leftover) <= 4096
-            except (OSError, http.client.HTTPException):
-                clean = False
         if response is not None:
-            response.close()
-        last_resp = getattr(conn, "_HTTPConnection__response", None)
-        clean = clean and (last_resp is None or last_resp.isclosed())
-        if pool is not None and pinned:
-            if clean:
-                pool.release(pinned, conn)
-                return True
+            try:
+                response.close()
+            except OSError:
+                pass
+        if pool is not None:
             pool.discard(conn)
-            return False
-        conn.close()
+        else:
+            try:
+                conn.close()
+            except OSError:
+                pass
         return False
 
     def _handle_chat_stream(self) -> None:
@@ -2599,8 +2634,9 @@ class _SandruneUIRequestHandler(http.server.BaseHTTPRequestHandler):
         router = srv.provider.get_router()
         try:
             self._require_same_origin_json_post()
-            if not self._is_tailnet_authenticated():
-                raise _RequestError(401, "auth_required", "UI bearer token required")
+            auth_err = self._check_tailnet_auth()
+            if auth_err is not None:
+                raise _RequestError(auth_err[0], auth_err[1]["error"], auth_err[1]["detail"])
             body = self._read_json_object(CODE_MAX_BODY_BYTES)
             _reject_unknown_fields(
                 body,
@@ -3104,11 +3140,7 @@ def create_ui_server(
         mesh_mod = _load_mesh_module()
         if mesh_mod is None:
             raise RuntimeError("Mesh module required for --tailnet UI binding")
-        _canon, transport = mesh_mod.classify_mesh_host(clean_host)
-        if transport not in ("loopback", "tailnet"):
-            raise ValueError(
-                f"invalid --host {host!r}: --tailnet Web GUI only binds to Tailnet (100.64.0.0/10) or loopback addresses"
-            )
+        clean_host = mesh_mod.resolve_bind_host_ip(clean_host, tailnet_only=True)
         if auth_token == "auto":
             resolved_token = f"sr_ui_{secrets.token_urlsafe(24)}"
         elif auth_token is not None and str(auth_token).strip():
