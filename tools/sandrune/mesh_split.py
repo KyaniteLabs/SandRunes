@@ -18,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
 from typing import Any
 
@@ -41,6 +42,15 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         if math.isfinite(fv):
             return fv
     return default
+
+
+def _validate_model_name(name: Any) -> str:
+    text = str(name or "").strip()
+    if not text:
+        raise ValueError("model name must not be empty")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("model name must not contain control characters")
+    return text
 
 
 def estimate_model_requirements(
@@ -95,6 +105,7 @@ def estimate_model_requirements(
 
     if not name:
         name = f"model-{w_gib:.1f}GiB"
+    name = _validate_model_name(name)
 
     if n_layers is not None and int(n_layers) >= 1:
         layers = int(n_layers)
@@ -176,73 +187,91 @@ def select_best_rpc_link(
       LOCAL > RDMA (RoCEv2/TB5) > Thunderbolt > LAN Direct > Tailnet Direct > DERP.
     """
     rpc = node.get("rpc") if isinstance(node.get("rpc"), dict) else {}
-    rpc_port = int(rpc.get("port") or 50052)
+    raw_rpc_port = rpc.get("port")
+    if raw_rpc_port is None:
+        rpc_port = 50052
+    elif isinstance(raw_rpc_port, bool) or not isinstance(raw_rpc_port, int) or not (1 <= raw_rpc_port <= 65535):
+        raise ValueError(f"invalid RPC port {raw_rpc_port!r}")
+    else:
+        rpc_port = raw_rpc_port
+
     if is_coordinator or node.get("is_local"):
+        ep_local = mesh.validate_mesh_endpoint("127.0.0.1", rpc_port)
         return {
             "kind": "loopback",
             "label": "LOCAL",
-            "ip": "127.0.0.1",
-            "port": rpc_port,
-            "endpoint": f"127.0.0.1:{rpc_port}",
+            "ip": ep_local["host"],
+            "port": ep_local["port"],
+            "endpoint": f"{ep_local['host']}:{ep_local['port']}",
             "rdma": False,
             "rtt_ms": 0.0,
             "is_derp": False,
         }
 
     link_mode = str(node.get("link_mode") or "unknown").lower()
+    transport = str(node.get("transport") or "lan").lower()
     lat = _safe_float(node.get("latency_ms"), 0.0)
-    ifaces = rpc.get("interfaces") if isinstance(rpc.get("interfaces"), list) else []
-
-    for pref_kind, label, default_rtt, is_rdma in (
-        ("rdma", "RDMA", 0.08, True),
-        ("thunderbolt", "TB-BR", 0.15, bool(rpc.get("rdma"))),
-        ("lan", "LAN", 0.4, False),
-    ):
-        for iface in ifaces:
-            if not isinstance(iface, dict):
-                continue
-            if str(iface.get("kind", "")).lower() != pref_kind:
-                continue
-            ip = str(iface.get("ip", "")).strip()
-            if not ip:
-                continue
-            try:
-                ep = mesh.validate_mesh_endpoint(ip, rpc_port)
-            except ValueError:
-                continue
-            rtt = default_rtt if is_rdma else max(default_rtt, lat if lat > 0 else default_rtt)
-            fmt_ip = f"[{ep['host']}]" if ":" in ep["host"] else ep["host"]
-            return {
-                "kind": pref_kind,
-                "label": label,
-                "ip": ep["host"],
-                "port": rpc_port,
-                "endpoint": f"{fmt_ip}:{rpc_port}",
-                "rdma": is_rdma,
-                "rtt_ms": round(rtt, 2),
-                "is_derp": False,
-            }
-
     host = str(node.get("host") or "").strip()
-    fmt_host = f"[{host}]" if ":" in host else host
+    host_ep = mesh.validate_mesh_endpoint(host, rpc_port)
+    canon_host = host_ep["host"]
+    fmt_host = f"[{canon_host}]" if ":" in canon_host else canon_host
+
+    # Check DERP relay FIRST so a relayed peer's self-reported LAN/RDMA interfaces
+    # can never bypass allow_derp=False or hijack a local LAN address.
     is_derp = link_mode.startswith("relay:")
     if is_derp:
         return {
             "kind": "tailnet-relay",
             "label": "DERP",
-            "ip": host,
+            "ip": canon_host,
             "port": rpc_port,
             "endpoint": f"{fmt_host}:{rpc_port}",
             "rdma": False,
             "rtt_ms": round(max(25.0, lat if lat > 0 else 40.0), 2),
             "is_derp": True,
         }
-    transport = str(node.get("transport") or "lan").lower()
-    if transport == "tailnet":
+
+    # Only inspect peer-advertised LAN/RDMA/Thunderbolt interfaces for non-Tailnet peers.
+    if transport != "tailnet" and host_ep["transport"] != "tailnet":
+        ifaces = rpc.get("interfaces") if isinstance(rpc.get("interfaces"), list) else []
+        for pref_kind, label, default_rtt, is_rdma in (
+            ("rdma", "RDMA", 0.08, True),
+            ("thunderbolt", "TB-BR", 0.15, bool(rpc.get("rdma"))),
+            ("lan", "LAN", 0.4, False),
+        ):
+            for iface in ifaces:
+                if not isinstance(iface, dict):
+                    continue
+                if str(iface.get("kind", "")).lower() != pref_kind:
+                    continue
+                ip = str(iface.get("ip", "")).strip()
+                if not ip:
+                    continue
+                try:
+                    ep = mesh.validate_mesh_endpoint(ip, rpc_port)
+                except ValueError:
+                    continue
+                # Never allow a remote node's rpc.interfaces to target loopback or non-LAN ranges.
+                if ep["transport"] != "lan":
+                    continue
+                rtt = default_rtt if is_rdma else max(default_rtt, lat if lat > 0 else default_rtt)
+                fmt_ip = f"[{ep['host']}]" if ":" in ep["host"] else ep["host"]
+                return {
+                    "kind": pref_kind,
+                    "label": label,
+                    "ip": ep["host"],
+                    "port": rpc_port,
+                    "endpoint": f"{fmt_ip}:{rpc_port}",
+                    "rdma": is_rdma,
+                    "rtt_ms": round(rtt, 2),
+                    "is_derp": False,
+                }
+
+    if transport == "tailnet" or host_ep["transport"] == "tailnet":
         return {
             "kind": "tailnet-direct",
             "label": "TS-DIR",
-            "ip": host,
+            "ip": canon_host,
             "port": rpc_port,
             "endpoint": f"{fmt_host}:{rpc_port}",
             "rdma": bool(rpc.get("rdma")),
@@ -252,7 +281,7 @@ def select_best_rpc_link(
     return {
         "kind": "lan-direct",
         "label": "LAN",
-        "ip": host,
+        "ip": canon_host,
         "port": rpc_port,
         "endpoint": f"{fmt_host}:{rpc_port}",
         "rdma": bool(rpc.get("rdma")),
@@ -350,13 +379,17 @@ def _evaluate_plan(
     tensor_split_arg = ",".join(ts_weights)
     is_split = len(allocations) > 1
 
+    safe_model_name = _validate_model_name(model.get("name"))
     if is_split:
-        serve_cmd = (
-            f"sandrune serve {model['name']} --alias split "
-            f"--rpc-nodes {rpc_arg} --tensor-split {tensor_split_arg}"
-        )
+        serve_argv = [
+            "sandrune", "serve", safe_model_name,
+            "--alias", "split",
+            "--rpc-nodes", rpc_arg,
+            "--tensor-split", tensor_split_arg,
+        ]
     else:
-        serve_cmd = f"sandrune serve {model['name']}"
+        serve_argv = ["sandrune", "serve", safe_model_name]
+    serve_cmd = shlex.join(serve_argv)
 
     return {
         "plan_id": f"{strategy}-{used_nodes}n",
@@ -452,10 +485,14 @@ def plan_mesh_split(
     max_nodes: int = 4,
     include_standby: bool = True,
     disabled_ids: set[str] | None = None,
+    trusted_only: bool = True,
 ) -> dict[str, Any]:
     """
     Compute ranked ggml-rpc placement previews across discovered mesh nodes.
+    Enforces mesh.is_trusted_mesh_node() by default (trusted_only=True) so
+    untrusted LAN mDNS nodes are never auto-selected for unauthenticated ggml-rpc.
     """
+    _validate_model_name(model_spec.get("name"))
     strat = str(strategy or "auto").strip().lower()
     if strat not in SPLIT_STRATEGIES:
         strat = "auto"
@@ -488,6 +525,9 @@ def plan_mesh_split(
         if role == "standby" and not include_standby:
             excluded.append({"name": name, "reason": "standby_excluded"})
             continue
+        if trusted_only and not mesh.is_trusted_mesh_node(node):
+            excluded.append({"name": name, "reason": "untrusted_node"})
+            continue
         t_c = node.get("thermal_c")
         t_abt = node.get("thermal_abort_c")
         if isinstance(t_c, (int, float)) and isinstance(t_abt, (int, float)) and t_c >= t_abt:
@@ -498,7 +538,11 @@ def plan_mesh_split(
             excluded.append({"name": name, "reason": "unknown_or_low_memory"})
             continue
         is_coord = bool(node.get("is_local"))
-        link = select_best_rpc_link(node, is_coordinator=is_coord)
+        try:
+            link = select_best_rpc_link(node, is_coordinator=is_coord)
+        except ValueError:
+            excluded.append({"name": name, "reason": "invalid_endpoint"})
+            continue
         if link["is_derp"] and not allow_derp:
             derp_blocked_count += 1
             excluded.append({"name": name, "reason": "derp_relay_blocked"})
