@@ -129,6 +129,7 @@ SANDRUNE_OVERRIDE_VARS = (
     "SANDRUNE_KV_POLICY",
     "SANDRUNE_KV_AUTO_POLICY",
     "SANDRUNE_PRO_KV",
+    "SANDRUNE_SPEC_DRAFT_PLACE",
     "KYANITE_ENGRAM_PATH",
     "SANDRUNE_DRAFT_VOCAB_LIMIT",
     "KYANITE_ENGRAM_VERIFY_SHA256",
@@ -2424,6 +2425,76 @@ SERVE_CTX_CHECKPOINTS_MAX = 64
 SERVE_SPEC_N_MAX = 256
 
 
+SERVE_SPEC_DRAFT_PLACEMENTS = ("auto", "gpu", "second-gpu", "cpu")
+# Draft-side headroom over the drafter file: KV for the draft context plus compute buffers.
+SERVE_SPEC_DRAFT_FIT_FACTOR = 2
+# Largest drafter (MiB on disk) auto placement will run on CPU.
+SERVE_SPEC_DRAFT_CPU_MAX_MIB = 1024
+
+
+def _spec_draft_place_arg(args) -> str | None:
+    raw = getattr(args, "spec_draft_place", None)
+    if raw is None:
+        raw = os.environ.get("SANDRUNE_SPEC_DRAFT_PLACE", "").strip() or None
+    if raw is None:
+        return None
+    place = str(raw).strip().lower()
+    if place not in SERVE_SPEC_DRAFT_PLACEMENTS:
+        raise SystemExit(
+            f"ERROR: invalid --spec-draft-place {raw!r} (must be one of: {', '.join(SERVE_SPEC_DRAFT_PLACEMENTS)})"
+        )
+    return place
+
+
+def _place_spec_draft(place: str, vk: dict, dev_sel: str, draft_mib: int) -> dict:
+    """SP-07: resolve the opt-in draft placement into a concrete llama-server draft device.
+
+    Returns {"placement", "device", "reason", "draft_threads"}. `device` is the -devd token
+    (None = keep llama.cpp's default of following --device, "none" = CPU).
+    """
+    target_id = dev_sel if dev_sel not in ("auto", "CPU", "BLAS") else str(vk.get("selected_id") or "")
+    gpus = [d for d in vk.get("all_devices", []) if str(d.get("id", "")).startswith(("Vulkan", "MTL"))]
+    need_mib = draft_mib * SERVE_SPEC_DRAFT_FIT_FACTOR
+    second = [d for d in gpus if d["id"] != target_id]
+    second.sort(key=lambda d: int(d.get("free_mib") or 0), reverse=True)
+    second = second[0] if second else None
+    ncpu = os.cpu_count() or 1
+    cpu_threads = min(max(ncpu - 2, 1), 8)
+
+    def cpu_choice() -> dict:
+        return {"placement": "cpu", "device": "none", "draft_threads": cpu_threads,
+                "reason": f"draft on {cpu_threads} CPU threads, target keeps the GPU"}
+
+    if place == "gpu":
+        return {"placement": "gpu", "device": target_id or None, "draft_threads": None,
+                "reason": "draft shares the target device"}
+    if place == "second-gpu":
+        if second is None:
+            raise SystemExit(
+                "ERROR: --spec-draft-place second-gpu needs a second GPU; found "
+                f"{len(gpus)} ({', '.join(d['id'] for d in gpus) or 'none'})"
+            )
+        if need_mib > int(second.get("free_mib") or 0):
+            raise SystemExit(
+                f"ERROR: --spec-draft-place second-gpu: {second['id']} has {second['free_mib']} MiB free, "
+                f"drafter needs ~{need_mib} MiB ({draft_mib} MiB x{SERVE_SPEC_DRAFT_FIT_FACTOR} headroom)"
+            )
+        return {"placement": "second-gpu", "device": second["id"], "draft_threads": None,
+                "reason": f"draft on {second['id']} ({second['name']}), no contention with target verify"}
+    if place == "cpu":
+        return cpu_choice()
+    # auto
+    if second is not None and need_mib <= int(second.get("free_mib") or 0):
+        return {"placement": "second-gpu", "device": second["id"], "draft_threads": None,
+                "reason": f"auto: idle {second['id']} ({second['name']}) fits the drafter"}
+    if ncpu >= 4 and draft_mib <= SERVE_SPEC_DRAFT_CPU_MAX_MIB:
+        out = cpu_choice()
+        out["reason"] = "auto: no spare GPU, small drafter and >= 4 CPUs"
+        return out
+    return {"placement": "gpu", "device": target_id or None, "draft_threads": None,
+            "reason": "auto: no spare GPU and drafter too large for CPU"}
+
+
 def _serve_int(value, name: str, lo: int, hi: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not (lo <= value <= hi):
         raise SystemExit(f"ERROR: invalid {name} {value!r} (must be {lo}..{hi})")
@@ -2514,6 +2585,10 @@ def _validate_serve_levers(args, *, ctx: int, has_draft: bool, default_batch: in
         spec["--spec-draft-threads"] = str(_serve_int(d_thr, "--spec-draft-threads", 1, 64))
     if spec and not has_draft:
         raise SystemExit("ERROR: --spec-draft-* flags require --draft-model <drafter.gguf>")
+    place = _spec_draft_place_arg(args)
+    if place is not None and not has_draft:
+        raise SystemExit("ERROR: --spec-draft-place requires --draft-model <drafter.gguf>")
+    lv["spec_place"] = place
     lv["spec"] = spec
     return lv
 
@@ -3008,11 +3083,21 @@ def cmd_serve(args):
         exec_args.extend(["-dev", vk["selected_id"]])
     if mmproj_path:
         exec_args.extend(["--mmproj", str(mmproj_path)])
+    draft_dev = None
     if draft_path:
-        exec_args.extend([
-            "--model-draft", str(draft_path),
-            "-ngld", "0" if dev_sel in ("CPU", "BLAS") else "999",
-        ])
+        placement = None
+        if levers["spec_place"]:
+            draft_mib = max(1, draft_path.stat().st_size // (1024 * 1024))
+            placement = _place_spec_draft(levers["spec_place"], vk, dev_sel, draft_mib)
+            draft_dev = placement["device"]
+            if placement["draft_threads"] is not None and "--spec-draft-threads" not in levers["spec"]:
+                levers["spec"]["--spec-draft-threads"] = str(placement["draft_threads"])
+            print(f"Spec draft     : placement={placement['placement']} device={draft_dev or 'target'} ({placement['reason']})")
+        ngl_d = "0" if (dev_sel in ("CPU", "BLAS") or (placement and placement["placement"] == "cpu")) else "999"
+        draft_args = ["--model-draft", str(draft_path), "-ngld", ngl_d]
+        if draft_dev is not None:
+            draft_args.extend(["-devd", draft_dev])
+        exec_args.extend(draft_args)
     if spec_type:
         exec_args.extend(["--spec-type", spec_type])
     if args.moe_k is not None:
@@ -4604,6 +4689,9 @@ def main():
     ps.add_argument("--spec-draft-p-min", type=float, default=None, help="Min draft token probability 0..1 (requires --draft-model)")
     ps.add_argument("--spec-draft-ubatch", type=int, default=None, help="Draft context micro-batch (requires --draft-model)")
     ps.add_argument("--spec-draft-threads", type=int, default=None, help="Draft CPU threads (requires --draft-model)")
+    ps.add_argument("--spec-draft-place", default=None, choices=list(SERVE_SPEC_DRAFT_PLACEMENTS),
+                    help="Opt-in SP-07 draft placement: gpu (target device), second-gpu, cpu, auto "
+                         "(second-gpu if it fits, else cpu for small drafters); env SANDRUNE_SPEC_DRAFT_PLACE")
     ps.add_argument("--draft-model", "-md", default=None, help="Optional speculative / DFlash-2 draft model GGUF")
     ps.add_argument("--draft-vocab-limit", type=int, default=None, help="Optional lossless draft LM-head top-M vocab cap for every full-vocab drafter (DFlash-2, EAGLE-3, DSpark, Qwen4 MTP; SANDRUNE_DRAFT_VOCAB_LIMIT)")
     ps.add_argument("--spec-type", default=None, help="Optional speculative type override (default: inferred from draft GGUF metadata)")
