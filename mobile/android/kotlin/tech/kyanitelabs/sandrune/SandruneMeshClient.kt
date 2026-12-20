@@ -5,7 +5,8 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.Inet4Address
@@ -15,6 +16,10 @@ import java.net.Proxy
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
@@ -241,8 +246,17 @@ object SandruneMeshValidator {
                 val validated = mutableListOf<String>()
                 for (a in addrs) {
                     val rawIp = (a.hostAddress ?: continue).substringBefore('%')
-                    val (vIp, _) = classifyHost(rawIp)
+                    val (vIp, vTransport) = classifyHost(rawIp)
                     require(isIpLiteral(vIp)) { "Mesh host resolved to non-IP: $vIp" }
+                    if (canon.endsWith(".ts.net")) {
+                        require(vTransport == MeshTransport.TAILNET) {
+                            "Tailnet host $canon resolved to non-tailnet IP $vIp ($vTransport)"
+                        }
+                    } else if (canon.endsWith(".local")) {
+                        require(vTransport == MeshTransport.LAN) {
+                            "LAN host $canon resolved to non-lan IP $vIp ($vTransport)"
+                        }
+                    }
                     if (vIp !in validated) validated.add(vIp)
                 }
                 require(validated.isNotEmpty()) { "Mesh host resolved to no usable addresses: $canon" }
@@ -370,10 +384,71 @@ private class PinnedSniSSLSocketFactory(
         configureSni(delegate.createSocket(address, port, localAddress, localPort))
 }
 
+private class BoundedInputStream(
+    input: InputStream,
+    private val maxBytes: Long
+) : FilterInputStream(input) {
+    private var bytesRead: Long = 0L
+
+    override fun read(): Int {
+        val b = super.read()
+        if (b >= 0) {
+            bytesRead += 1L
+            if (bytesRead > maxBytes) {
+                throw IllegalStateException("SSE stream exceeded safety byte cap")
+            }
+        }
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val n = super.read(b, off, len)
+        if (n > 0) {
+            bytesRead += n.toLong()
+            if (bytesRead > maxBytes) {
+                throw IllegalStateException("SSE stream exceeded safety byte cap")
+            }
+        }
+        return n
+    }
+}
+
 class SandruneMeshClient(context: Context? = null) {
     private val nsdManager: NsdManager? = context?.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private var activeListener: NsdManager.DiscoveryListener? = null
     private var activeNodeListener: NsdManager.DiscoveryListener? = null
+    private val probeExecutor: ExecutorService = ThreadPoolExecutor(
+        2,
+        4,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(32),
+        ThreadPoolExecutor.DiscardPolicy()
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
+
+    private fun readBoundedLine(reader: InputStreamReader, maxChars: Int): String? {
+        val sb = StringBuilder()
+        var sawAny = false
+        while (true) {
+            val ch = reader.read()
+            if (ch < 0) {
+                return if (sawAny) sb.toString() else null
+            }
+            sawAny = true
+            if (ch == '\n'.code) {
+                if (sb.isNotEmpty() && sb[sb.length - 1] == '\r') {
+                    sb.setLength(sb.length - 1)
+                }
+                return sb.toString()
+            }
+            if (sb.length >= maxChars) {
+                throw IllegalStateException("SSE line exceeded safety cap")
+            }
+            sb.append(ch.toChar())
+        }
+    }
 
     fun startLanDiscovery(onPeer: (MeshPeer) -> Unit) {
         val mgr = nsdManager ?: return
@@ -391,6 +466,7 @@ class SandruneMeshClient(context: Context? = null) {
                         val (canonHost, transport) = runCatching {
                             SandruneMeshValidator.classifyHost(addr)
                         }.getOrNull() ?: return
+                        if (transport != MeshTransport.LAN) return
                         val attrs = info.attributes
                         fun attr(k: String): String =
                             SandruneMeshValidator.sanitizeTxtField(attrs[k]?.toString(StandardCharsets.UTF_8))
@@ -434,29 +510,32 @@ class SandruneMeshClient(context: Context? = null) {
                         val (canonHost, transport) = runCatching {
                             SandruneMeshValidator.classifyHost(addr)
                         }.getOrNull() ?: return
-                        val manifest = probeNodeManifest(host = canonHost, port = beaconPort) ?: return
+                        if (transport != MeshTransport.LAN) return
                         val attrs = info.attributes
                         val model = SandruneMeshValidator.sanitizeTxtField(attrs["model"]?.toString(StandardCharsets.UTF_8))
                         val fallbackName = SandruneMeshValidator.sanitizeTxtField(info.serviceName)
-                        onPeer(
-                            MeshPeer(
-                                id = SandruneMeshValidator.peerId(canonHost, SandruneMeshValidator.DEFAULT_INFERENCE_PORT),
-                                name = manifest.nodeName.ifEmpty { fallbackName }.ifEmpty { canonHost },
-                                host = canonHost,
-                                port = SandruneMeshValidator.DEFAULT_INFERENCE_PORT,
-                                scheme = "http",
-                                transport = transport,
-                                gpu = manifest.gpu,
-                                activeModel = model,
-                                pinnedIp = canonHost,
-                                role = manifest.role,
-                                sandruneInstalled = true,
-                                thermalC = manifest.thermalC,
-                                beaconPort = beaconPort,
-                                rpcActive = manifest.rpcActive,
-                                rdmaCapable = manifest.rdmaCapable
+                        probeExecutor.execute {
+                            val manifest = probeNodeManifest(host = canonHost, port = beaconPort) ?: return@execute
+                            onPeer(
+                                MeshPeer(
+                                    id = SandruneMeshValidator.peerId(canonHost, SandruneMeshValidator.DEFAULT_INFERENCE_PORT),
+                                    name = manifest.nodeName.ifEmpty { fallbackName }.ifEmpty { canonHost },
+                                    host = canonHost,
+                                    port = SandruneMeshValidator.DEFAULT_INFERENCE_PORT,
+                                    scheme = "http",
+                                    transport = transport,
+                                    gpu = manifest.gpu,
+                                    activeModel = model,
+                                    pinnedIp = canonHost,
+                                    role = manifest.role,
+                                    sandruneInstalled = true,
+                                    thermalC = manifest.thermalC,
+                                    beaconPort = beaconPort,
+                                    rpcActive = manifest.rpcActive,
+                                    rdmaCapable = manifest.rdmaCapable
+                                )
                             )
-                        )
+                        }
                     }
                 })
             }
@@ -616,21 +695,17 @@ class SandruneMeshClient(context: Context? = null) {
         }
         val payload = bodyObj.toString()
         val full = StringBuilder()
-        var totalBytes = 0
         try {
             conn.outputStream.use { it.write(payload.toByteArray(StandardCharsets.UTF_8)) }
             val code = conn.responseCode
             check(code == 200) { "Mesh peer returned HTTP $code" }
-            BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { reader ->
+            val bounded = BoundedInputStream(
+                conn.inputStream,
+                SandruneMeshValidator.MAX_SSE_TOTAL_BYTES.toLong()
+            )
+            InputStreamReader(bounded, StandardCharsets.UTF_8).use { reader ->
                 while (true) {
-                    val line = reader.readLine() ?: break
-                    if (line.length > SandruneMeshValidator.MAX_SSE_LINE_CHARS) {
-                        throw IllegalStateException("SSE line exceeded safety cap")
-                    }
-                    totalBytes += line.length + 1
-                    if (totalBytes > SandruneMeshValidator.MAX_SSE_TOTAL_BYTES) {
-                        throw IllegalStateException("SSE stream exceeded safety byte cap")
-                    }
+                    val line = readBoundedLine(reader, SandruneMeshValidator.MAX_SSE_LINE_CHARS) ?: break
                     if (!line.startsWith("data:")) continue
                     val data = line.substring(5).trim()
                     if (data == "[DONE]") break

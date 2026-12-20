@@ -90,7 +90,8 @@ public extension SandruneMeshValidator {
                 path: "/v1/node/manifest",
                 hostHeader: resolved.hostHeader ?? resolved.canonicalHost,
                 headers: ["Accept": "application/json"],
-                body: nil
+                body: nil,
+                timeoutSeconds: timeoutSeconds
             ), code == 200, body.count <= 262_144 else {
                 return nil
             }
@@ -248,7 +249,19 @@ public struct SandruneMeshPeer: Identifiable, Equatable, Codable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let host = try c.decode(String.self, forKey: .host).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let port = try c.decode(Int.self, forKey: .port)
-        let roleWire = try c.decodeIfPresent(String.self, forKey: .role) ?? SandruneNodeRole.serving.rawValue
+        let role: SandruneNodeRole
+        if let roleWire = try c.decodeIfPresent(String.self, forKey: .role) {
+            guard let parsedRole = SandruneNodeRole(rawValue: roleWire) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .role,
+                    in: c,
+                    debugDescription: "Unrecognized SandruneNodeRole: \(roleWire)"
+                )
+            }
+            role = parsedRole
+        } else {
+            role = .serving
+        }
         self.init(
             id: try c.decodeIfPresent(String.self, forKey: .id) ?? SandruneMeshValidator.peerID(host: host, port: port),
             name: try c.decode(String.self, forKey: .name),
@@ -264,7 +277,7 @@ public struct SandruneMeshPeer: Identifiable, Equatable, Codable, Sendable {
             authRequired: try c.decodeIfPresent(Bool.self, forKey: .authRequired) ?? false,
             isSaved: try c.decodeIfPresent(Bool.self, forKey: .isSaved) ?? false,
             pinnedIP: try c.decodeIfPresent(String.self, forKey: .pinnedIP),
-            role: SandruneNodeRole(rawValue: roleWire) ?? .serving,
+            role: role,
             linkMode: try c.decodeIfPresent(String.self, forKey: .linkMode) ?? "unknown",
             sandruneInstalled: try c.decodeIfPresent(Bool.self, forKey: .sandruneInstalled) ?? true,
             thermalC: try c.decodeIfPresent(Double.self, forKey: .thermalC),
@@ -635,6 +648,12 @@ public enum SandruneMeshValidator {
                         if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
                             let ipStr = String(cString: buf)
                             let checked = try classifyHost(ipStr)
+                            if canon.hasSuffix(".ts.net") && checked.transport != .tailnet {
+                                throw SandruneMeshError.forbiddenHost("\(canon) resolved to non-tailnet IP \(checked.host)")
+                            }
+                            if canon.hasSuffix(".local") && checked.transport != .lan {
+                                throw SandruneMeshError.forbiddenHost("\(canon) resolved to non-lan IP \(checked.host)")
+                            }
                             if !validatedIPs.contains(checked.host) {
                                 validatedIPs.append(checked.host)
                             }
@@ -646,6 +665,12 @@ public enum SandruneMeshValidator {
                         if inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
                             let ipStr = String(cString: buf)
                             let checked = try classifyHost(ipStr)
+                            if canon.hasSuffix(".ts.net") && checked.transport != .tailnet {
+                                throw SandruneMeshError.forbiddenHost("\(canon) resolved to non-tailnet IP \(checked.host)")
+                            }
+                            if canon.hasSuffix(".local") && checked.transport != .lan {
+                                throw SandruneMeshError.forbiddenHost("\(canon) resolved to non-lan IP \(checked.host)")
+                            }
                             if !validatedIPs.contains(checked.host) {
                                 validatedIPs.append(checked.host)
                             }
@@ -708,7 +733,11 @@ public enum SandruneMeshValidator {
     public static func parseTXTDictionary(_ raw: [String: String]) -> (node: String, gpu: String, model: String, authRequired: Bool, tailnetIP: String) {
         let clean: (String?) -> String = { val in
             guard let s = val else { return "" }
-            return s.trimmingCharacters(in: .whitespacesAndNewlines)
+            let filtered = s.unicodeScalars.filter { $0.value >= 32 && $0.value != 127 }
+            return String(String.UnicodeScalarView(filtered))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .prefix(128)
+                .description
         }
         return (
             node: clean(raw["node"]),
@@ -784,11 +813,16 @@ public struct SandruneSSEDelta: Equatable, Sendable {
 
 /// Ephemeral no-redirect URLSession client for probing and streaming chat from LAN/Tailnet peers.
 public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private static let maxProbeBytes = 262_144
+    private static let maxSSELineBytes = 65_536
+    private static let maxSSETotalBytes = 4 * 1024 * 1024
+
     private lazy var session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 120
         cfg.waitsForConnectivity = false
+        cfg.httpShouldSetCookies = false
         cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         cfg.urlCache = nil
         #if os(iOS) || os(macOS) || os(tvOS) || os(watchOS)
@@ -796,6 +830,32 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         #endif
         return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     }()
+
+    private static func sanitizeBearerToken(_ token: String?) throws -> String? {
+        guard let raw = token?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if raw.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) {
+            throw SandruneMeshError.invalidAddress("control characters in bearer token")
+        }
+        return raw
+    }
+
+    private func fetchBoundedData(for request: URLRequest, maxBytes: Int) async throws -> (Data, HTTPURLResponse) {
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw SandruneMeshError.invalidResponse("non-HTTP response")
+        }
+        var buffered = Data()
+        buffered.reserveCapacity(min(maxBytes, 16_384))
+        for try await byte in bytes {
+            buffered.append(byte)
+            if buffered.count > maxBytes {
+                throw SandruneMeshError.invalidResponse("response exceeded \(maxBytes) byte cap")
+            }
+        }
+        return (buffered, http)
+    }
 
     public override init() {
         super.init()
@@ -836,11 +896,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             healthReq.setValue(hostHeader, forHTTPHeaderField: "Host")
         }
         do {
-            let (_, resp) = try await session.data(for: healthReq)
-            guard let http = resp as? HTTPURLResponse else {
-                updated.isOnline = false
-                return updated
-            }
+            let (_, http) = try await fetchBoundedData(for: healthReq, maxBytes: Self.maxProbeBytes)
             updated.latencyMs = max(0.1, Date().timeIntervalSince(start) * 1000.0)
             if updated.pinnedIP == nil {
                 updated.pinnedIP = resolved.pinnedIP
@@ -862,11 +918,10 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             // Attach saved token only when peer is pinned to the verified IP (or literal IP/loopback).
             let pinVerified = (peer.pinnedIP == nil && resolved.pinnedIP == resolved.canonicalHost)
                 || (peer.pinnedIP == resolved.pinnedIP)
-            if pinVerified, let tok = token, !tok.isEmpty {
+            if pinVerified, let tok = try? Self.sanitizeBearerToken(token) {
                 modelsReq.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
             }
-            if let (mData, mResp) = try? await session.data(for: modelsReq),
-               let mHttp = mResp as? HTTPURLResponse,
+            if let (mData, mHttp) = try? await fetchBoundedData(for: modelsReq, maxBytes: Self.maxProbeBytes),
                mHttp.statusCode == 200,
                let obj = try? JSONSerialization.jsonObject(with: mData) as? [String: Any],
                let list = obj["data"] as? [[String: Any]] {
@@ -900,7 +955,8 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             path: "/health",
             hostHeader: hostHdr,
             headers: [:],
-            body: nil
+            body: nil,
+            timeoutSeconds: 2.5
         ) else {
             updated.isOnline = false
             updated.latencyMs = nil
@@ -919,7 +975,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         }
         updated.isOnline = true
         var mHeaders: [String: String] = ["Accept": "application/json"]
-        if peer.pinnedIP == resolved.pinnedIP, let tok = token, !tok.isEmpty {
+        if peer.pinnedIP == resolved.pinnedIP, let tok = try? Self.sanitizeBearerToken(token) {
             mHeaders["Authorization"] = "Bearer \(tok)"
         }
         if let (mCode, mData) = try? await SandruneRemoteChatClient.sendPinnedHTTPSRequest(
@@ -930,7 +986,8 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             path: "/v1/models",
             hostHeader: hostHdr,
             headers: mHeaders,
-            body: nil
+            body: nil,
+            timeoutSeconds: 2.5
         ), mCode == 200,
            let obj = try? JSONSerialization.jsonObject(with: mData) as? [String: Any],
            let list = obj["data"] as? [[String: Any]] {
@@ -955,7 +1012,8 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         path: String,
         hostHeader: String,
         headers: [String: String],
-        body: Data?
+        body: Data?,
+        timeoutSeconds: TimeInterval = 30.0
     ) async throws -> (statusCode: Int, body: Data) {
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
             throw SandruneMeshError.invalidAddress("invalid port \(port)")
@@ -990,12 +1048,21 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         return try await withCheckedThrowingContinuation { cont in
             var resumed = false
             var responseData = Data()
+            var timeoutWork: DispatchWorkItem?
             func finish(_ result: Result<(statusCode: Int, body: Data), Error>) {
                 guard !resumed else { return }
                 resumed = true
+                timeoutWork?.cancel()
+                timeoutWork = nil
+                conn.stateUpdateHandler = nil
                 conn.cancel()
                 cont.resume(with: result)
             }
+            let work = DispatchWorkItem {
+                finish(.failure(SandruneMeshError.peerUnavailable("pinned HTTPS request timed out")))
+            }
+            timeoutWork = work
+            queue.asyncAfter(deadline: .now() + max(0.5, timeoutSeconds), execute: work)
             func receiveMore() {
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, err in
                     if let data = data {
@@ -1039,8 +1106,12 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                             receiveMore()
                         }
                     })
+                case .waiting(let err):
+                    finish(.failure(err))
                 case .failed(let err):
                     finish(.failure(err))
+                case .cancelled:
+                    finish(.failure(SandruneMeshError.peerUnavailable("pinned HTTPS connection cancelled")))
                 default:
                     break
                 }
@@ -1087,6 +1158,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             "stream": true,
             "stream_options": ["include_usage": true],
         ]
+        let cleanToken = try Self.sanitizeBearerToken(token)
         let bodyData = try JSONSerialization.data(withJSONObject: payloadObj)
 
         if resolved.scheme == "https" && resolved.pinnedIP != resolved.canonicalHost {
@@ -1096,7 +1168,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                 "Content-Type": "application/json",
                 "Accept": "text/event-stream",
             ]
-            if let tok = token, !tok.isEmpty {
+            if let tok = cleanToken {
                 hdrs["Authorization"] = "Bearer \(tok)"
             }
             let (code, respBody) = try await SandruneRemoteChatClient.sendPinnedHTTPSRequest(
@@ -1107,7 +1179,8 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                 path: "/v1/chat/completions",
                 hostHeader: resolved.hostHeader ?? resolved.canonicalHost,
                 headers: hdrs,
-                body: bodyData
+                body: bodyData,
+                timeoutSeconds: 60.0
             )
             if code == 401 || code == 403 { throw SandruneMeshError.unauthorized }
             guard code == 200 else {
@@ -1147,7 +1220,7 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         if let hostHeader = resolved.hostHeader {
             req.setValue(hostHeader, forHTTPHeaderField: "Host")
         }
-        if let tok = token, !tok.isEmpty {
+        if let tok = cleanToken {
             req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
         }
         req.httpBody = bodyData
@@ -1169,9 +1242,53 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             throw SandruneMeshError.httpStatus(http.statusCode, HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
         }
 
-        for try await line in bytes.lines {
-            guard let delta = SandruneSSEDelta.parse(line: line) else { continue }
-            if delta.isDone { break }
+        var lineBuffer = Data()
+        lineBuffer.reserveCapacity(4096)
+        var totalBytes = 0
+        var done = false
+
+        func parseLineBuffer(_ rawLineData: Data) -> SandruneSSEDelta? {
+            let trimmed: Data = (rawLineData.last == 0x0D) ? rawLineData.dropLast() : rawLineData
+            guard let line = String(data: trimmed, encoding: .utf8) else { return nil }
+            return SandruneSSEDelta.parse(line: line)
+        }
+
+        for try await byte in bytes {
+            totalBytes += 1
+            if totalBytes > Self.maxSSETotalBytes {
+                throw SandruneMeshError.invalidResponse("SSE stream exceeded 4 MiB safety cap")
+            }
+            if byte == 0x0A {
+                if let delta = parseLineBuffer(lineBuffer) {
+                    lineBuffer.removeAll(keepingCapacity: true)
+                    if delta.isDone {
+                        done = true
+                        break
+                    }
+                    if let ct = delta.completionTokens {
+                        reportedCompletionTokens = ct
+                    }
+                    if !delta.content.isEmpty {
+                        if ttftSec == nil {
+                            ttftSec = max(0.001, Date().timeIntervalSince(t0))
+                        }
+                        accumulated += delta.content
+                        chunkCount += 1
+                        if let onToken = onToken {
+                            await onToken(accumulated)
+                        }
+                    }
+                } else {
+                    lineBuffer.removeAll(keepingCapacity: true)
+                }
+            } else {
+                lineBuffer.append(byte)
+                if lineBuffer.count > Self.maxSSELineBytes {
+                    throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
+                }
+            }
+        }
+        if !done && !lineBuffer.isEmpty, let delta = parseLineBuffer(lineBuffer), !delta.isDone {
             if let ct = delta.completionTokens {
                 reportedCompletionTokens = ct
             }
@@ -1330,7 +1447,8 @@ private final class BonjourServiceResolver: NSObject, NetServiceDelegate, @unche
         if (1...65535).contains(portNum), let addrs = sender.addresses {
             for addrData in addrs {
                 if let rawIP = Self.extractIP(from: addrData),
-                   let classified = try? SandruneMeshValidator.classifyHost(rawIP) {
+                   let classified = try? SandruneMeshValidator.classifyHost(rawIP),
+                   classified.transport == .lan {
                     if !validatedIPs.contains(where: { $0.0 == classified.host }) {
                         validatedIPs.append((classified.host, classified.transport))
                     }
