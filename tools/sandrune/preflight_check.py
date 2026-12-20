@@ -291,6 +291,7 @@ def check_formal(errors: list[str], skip_formal: bool) -> int | None:
         "tools/sandrune/verify_suffix_drafting.py",
         "tools/sandrune/verify_mo01_dynamic_k.py",
         "tools/sandrune/verify_relu_sqr_fusion.py",
+        "tools/sandrune/verify_recurrent_state_dtype.py",
     ):
         extra = REPO / extra_rel
         if extra.name == "verify_agx_pipeline.py" and not all(

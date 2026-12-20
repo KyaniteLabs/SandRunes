@@ -21,6 +21,10 @@ struct llama_memory_params {
     ggml_type type_k;
     ggml_type type_v;
 
+    // recurrent state cache
+    ggml_type type_r;
+    ggml_type type_s;
+
     // use full-size SWA cache
     bool swa_full;
 
