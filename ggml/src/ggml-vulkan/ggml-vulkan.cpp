@@ -27715,6 +27715,22 @@ void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total
     *total = 0;
     *free = 0;
 
+    // Opt-in GGML_VK_UMA_HEAP_MEMORY_PERCENT (1..100, default unset/0) lets Linux UMA
+    // workers expose up to that percentage of heap.size as the effective budget floor
+    // when VK_EXT_memory_budget reports a conservative budget. Never exceeds heap.size.
+    static const uint32_t uma_heap_memory_percent = []() -> uint32_t {
+        const char * env = getenv("GGML_VK_UMA_HEAP_MEMORY_PERCENT");
+        if (env == nullptr || env[0] == '\0') {
+            return 0u;
+        }
+        char * end = nullptr;
+        const long val = std::strtol(env, &end, 10);
+        if (end == env || *end != '\0' || val < 1 || val > 100) {
+            return 0u;
+        }
+        return (uint32_t) val;
+    }();
+
     for (uint32_t i = 0; i < memprops.memoryProperties.memoryHeapCount; ++i) {
         const vk::MemoryHeap & heap = memprops.memoryProperties.memoryHeaps[i];
 
@@ -27724,7 +27740,12 @@ void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total
             if (membudget_supported && i < budgetprops.heapUsage.size()) {
                 // Driver may report heapBudget > heap.size so we add a safeguard here
                 // See https://github.com/ggml-org/llama.cpp/issues/29277
-                const vk::DeviceSize budget = std::min(budgetprops.heapBudget[i], heap.size);
+                vk::DeviceSize budget = std::min(budgetprops.heapBudget[i], heap.size);
+                if (is_integrated_gpu && uma_heap_memory_percent > 0u) {
+                    const vk::DeviceSize pct = uma_heap_memory_percent;
+                    const vk::DeviceSize floor_budget = (heap.size / 100u) * pct + ((heap.size % 100u) * pct) / 100u;
+                    budget = std::min(heap.size, std::max(budget, floor_budget));
+                }
                 *free += budget > budgetprops.heapUsage[i] ? budget - budgetprops.heapUsage[i] : 0;
             } else {
                 *free += heap.size;
