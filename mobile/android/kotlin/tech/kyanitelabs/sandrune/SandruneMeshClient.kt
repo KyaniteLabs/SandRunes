@@ -20,6 +20,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
@@ -417,6 +418,9 @@ class SandruneMeshClient(context: Context? = null) {
     private val nsdManager: NsdManager? = context?.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private var activeListener: NsdManager.DiscoveryListener? = null
     private var activeNodeListener: NsdManager.DiscoveryListener? = null
+    // Monotonic generation fence: bumped on every start/stop so a manifest probe that
+    // resolves after discovery was torn down (or restarted) is dropped on completion.
+    private val discoveryGeneration = AtomicLong(0L)
     private val probeExecutor: ExecutorService = ThreadPoolExecutor(
         2,
         4,
@@ -443,7 +447,7 @@ class SandruneMeshClient(context: Context? = null) {
                 }
                 return sb.toString()
             }
-            if (sb.length >= maxChars) {
+            if (sb.length >= maxChars && ch != '\r'.code) {
                 throw IllegalStateException("SSE line exceeded safety cap")
             }
             sb.append(ch.toChar())
@@ -453,6 +457,7 @@ class SandruneMeshClient(context: Context? = null) {
     fun startLanDiscovery(onPeer: (MeshPeer) -> Unit) {
         val mgr = nsdManager ?: return
         stopLanDiscovery()
+        discoveryGeneration.incrementAndGet()
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {}
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
@@ -514,8 +519,11 @@ class SandruneMeshClient(context: Context? = null) {
                         val attrs = info.attributes
                         val model = SandruneMeshValidator.sanitizeTxtField(attrs["model"]?.toString(StandardCharsets.UTF_8))
                         val fallbackName = SandruneMeshValidator.sanitizeTxtField(info.serviceName)
+                        val gen = discoveryGeneration.get()
                         probeExecutor.execute {
+                            if (discoveryGeneration.get() != gen) return@execute
                             val manifest = probeNodeManifest(host = canonHost, port = beaconPort) ?: return@execute
+                            if (discoveryGeneration.get() != gen) return@execute
                             onPeer(
                                 MeshPeer(
                                     id = SandruneMeshValidator.peerId(canonHost, SandruneMeshValidator.DEFAULT_INFERENCE_PORT),
@@ -549,6 +557,7 @@ class SandruneMeshClient(context: Context? = null) {
     }
 
     fun stopLanDiscovery() {
+        discoveryGeneration.incrementAndGet()
         val mgr = nsdManager ?: return
         val listener = activeListener
         val nodeListener = activeNodeListener

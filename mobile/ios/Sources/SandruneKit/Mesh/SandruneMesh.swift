@@ -1004,6 +1004,119 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
     }
 
     #if canImport(Network) && canImport(Security)
+    /// Serialises one pinned-TLS HTTP exchange onto a single serial queue so that
+    /// connection callbacks, the timeout work item, and external task cancellation
+    /// all share one resume guard. Marked @unchecked Sendable because every mutation
+    /// is confined to the queue.
+    private final class PinnedHTTPSRequestController: @unchecked Sendable {
+        private let queue: DispatchQueue
+        private let conn: NWConnection
+        private var continuation: CheckedContinuation<(statusCode: Int, body: Data), Error>?
+        private var responseData = Data()
+        private var timeoutWork: DispatchWorkItem?
+        private var resumed = false
+
+        init(conn: NWConnection, queue: DispatchQueue) {
+            self.conn = conn
+            self.queue = queue
+        }
+
+        /// Always invoked on `queue`; the single idempotent resume point.
+        private func finishLocked(_ result: Result<(statusCode: Int, body: Data), Error>) {
+            guard !resumed else { return }
+            resumed = true
+            timeoutWork?.cancel()
+            timeoutWork = nil
+            conn.stateUpdateHandler = nil
+            conn.cancel()
+            let cont = continuation
+            continuation = nil
+            cont?.resume(with: result)
+        }
+
+        /// Cancels the exchange from any thread by hopping onto the serial queue.
+        func cancel() {
+            queue.async { [self] in
+                finishLocked(.failure(SandruneMeshError.peerUnavailable("pinned HTTPS request cancelled")))
+            }
+        }
+
+        func start(
+            continuation: CheckedContinuation<(statusCode: Int, body: Data), Error>,
+            request: Data,
+            timeoutSeconds: TimeInterval
+        ) {
+            queue.async { [self] in
+                if resumed {
+                    continuation.resume(throwing: SandruneMeshError.peerUnavailable("pinned HTTPS request cancelled"))
+                    return
+                }
+                self.continuation = continuation
+                let work = DispatchWorkItem { [self] in
+                    finishLocked(.failure(SandruneMeshError.peerUnavailable("pinned HTTPS request timed out")))
+                }
+                timeoutWork = work
+                queue.asyncAfter(deadline: .now() + max(0.5, timeoutSeconds), execute: work)
+                conn.stateUpdateHandler = { [self] state in
+                    switch state {
+                    case .ready:
+                        conn.send(content: request, completion: .contentProcessed { err in
+                            if let err = err {
+                                finishLocked(.failure(err))
+                            } else {
+                                receiveMoreLocked()
+                            }
+                        })
+                    case .waiting(let err):
+                        finishLocked(.failure(err))
+                    case .failed(let err):
+                        finishLocked(.failure(err))
+                    case .cancelled:
+                        finishLocked(.failure(SandruneMeshError.peerUnavailable("pinned HTTPS connection cancelled")))
+                    default:
+                        break
+                    }
+                }
+                conn.start(queue: queue)
+            }
+        }
+
+        /// Always invoked on `queue` (NWConnection receive callbacks run on the connection queue).
+        private func receiveMoreLocked() {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [self] data, _, isComplete, err in
+                if let data = data {
+                    responseData.append(data)
+                    if responseData.count > 4 * 1024 * 1024 {
+                        finishLocked(.failure(SandruneMeshError.invalidResponse("response exceeded 4 MiB cap")))
+                        return
+                    }
+                }
+                if let err = err {
+                    finishLocked(.failure(err))
+                    return
+                }
+                if isComplete {
+                    let sep = Data("\r\n\r\n".utf8)
+                    guard let range = responseData.range(of: sep),
+                          let hdrStr = String(data: responseData[..<range.lowerBound], encoding: .utf8),
+                          let firstLine = hdrStr.split(separator: "\r\n").first
+                    else {
+                        finishLocked(.failure(SandruneMeshError.invalidResponse("malformed HTTP response")))
+                        return
+                    }
+                    let parts = firstLine.split(separator: " ")
+                    guard parts.count >= 2, let code = Int(parts[1]) else {
+                        finishLocked(.failure(SandruneMeshError.invalidResponse("missing HTTP status")))
+                        return
+                    }
+                    finishLocked(.success((statusCode: code, body: Data(responseData[range.upperBound...]))))
+                } else {
+                    receiveMoreLocked()
+                }
+            }
+        }
+    }
+
     static func sendPinnedHTTPSRequest(
         pinnedIP: String,
         port: Int,
@@ -1045,78 +1158,13 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
         if let body = body { reqBuf.append(body) }
         let reqData = reqBuf
 
-        return try await withCheckedThrowingContinuation { cont in
-            var resumed = false
-            var responseData = Data()
-            var timeoutWork: DispatchWorkItem?
-            func finish(_ result: Result<(statusCode: Int, body: Data), Error>) {
-                guard !resumed else { return }
-                resumed = true
-                timeoutWork?.cancel()
-                timeoutWork = nil
-                conn.stateUpdateHandler = nil
-                conn.cancel()
-                cont.resume(with: result)
+        let controller = PinnedHTTPSRequestController(conn: conn, queue: queue)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                controller.start(continuation: cont, request: reqData, timeoutSeconds: timeoutSeconds)
             }
-            let work = DispatchWorkItem {
-                finish(.failure(SandruneMeshError.peerUnavailable("pinned HTTPS request timed out")))
-            }
-            timeoutWork = work
-            queue.asyncAfter(deadline: .now() + max(0.5, timeoutSeconds), execute: work)
-            func receiveMore() {
-                conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, err in
-                    if let data = data {
-                        responseData.append(data)
-                        if responseData.count > 4 * 1024 * 1024 {
-                            finish(.failure(SandruneMeshError.invalidResponse("response exceeded 4 MiB cap")))
-                            return
-                        }
-                    }
-                    if let err = err {
-                        finish(.failure(err))
-                        return
-                    }
-                    if isComplete {
-                        let sep = Data("\r\n\r\n".utf8)
-                        guard let range = responseData.range(of: sep),
-                              let hdrStr = String(data: responseData[..<range.lowerBound], encoding: .utf8),
-                              let firstLine = hdrStr.split(separator: "\r\n").first
-                        else {
-                            finish(.failure(SandruneMeshError.invalidResponse("malformed HTTP response")))
-                            return
-                        }
-                        let parts = firstLine.split(separator: " ")
-                        guard parts.count >= 2, let code = Int(parts[1]) else {
-                            finish(.failure(SandruneMeshError.invalidResponse("missing HTTP status")))
-                            return
-                        }
-                        finish(.success((statusCode: code, body: Data(responseData[range.upperBound...]))))
-                    } else {
-                        receiveMore()
-                    }
-                }
-            }
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    conn.send(content: reqData, completion: .contentProcessed { err in
-                        if let err = err {
-                            finish(.failure(err))
-                        } else {
-                            receiveMore()
-                        }
-                    })
-                case .waiting(let err):
-                    finish(.failure(err))
-                case .failed(let err):
-                    finish(.failure(err))
-                case .cancelled:
-                    finish(.failure(SandruneMeshError.peerUnavailable("pinned HTTPS connection cancelled")))
-                default:
-                    break
-                }
-            }
-            conn.start(queue: queue)
+        } onCancel: {
+            controller.cancel()
         }
     }
     #endif
@@ -1186,18 +1234,52 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
             guard code == 200 else {
                 throw SandruneMeshError.httpStatus(code, HTTPURLResponse.localizedString(forStatusCode: code))
             }
-            let text = String(data: respBody, encoding: .utf8) ?? ""
+            // Split the buffered body on raw UTF-8 bytes (0x0A), never on the Unicode "\n"
+            // grapheme: Swift String treats "\r\n" as one Character, so splitting the decoded
+            // text would merge CRLF-framed SSE events. A trailing 0x0D is stripped per line and
+            // excluded from the 64 KiB line cap; the whole body is capped at 4 MiB.
             var accumulated = ""
             var chunkCount = 0
             var reportedCompletionTokens: Int?
-            for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
-                guard let delta = SandruneSSEDelta.parse(line: String(rawLine)) else { continue }
-                if delta.isDone { break }
-                if let ct = delta.completionTokens { reportedCompletionTokens = ct }
-                if !delta.content.isEmpty {
-                    accumulated += delta.content
-                    chunkCount += 1
-                    if let onToken = onToken { await onToken(accumulated) }
+            var sseLine = Data()
+            var totalSSEBytes = 0
+            var sawDone = false
+            for byte in respBody {
+                totalSSEBytes += 1
+                if totalSSEBytes > Self.maxSSETotalBytes {
+                    throw SandruneMeshError.invalidResponse("SSE stream exceeded 4 MiB safety cap")
+                }
+                if byte == 0x0A {
+                    let trimmed: Data = (sseLine.last == 0x0D) ? sseLine.dropLast() : sseLine
+                    if let line = String(data: trimmed, encoding: .utf8),
+                       let delta = SandruneSSEDelta.parse(line: line) {
+                        if delta.isDone { sawDone = true; break }
+                        if let ct = delta.completionTokens { reportedCompletionTokens = ct }
+                        if !delta.content.isEmpty {
+                            accumulated += delta.content
+                            chunkCount += 1
+                            if let onToken = onToken { await onToken(accumulated) }
+                        }
+                    }
+                    sseLine.removeAll(keepingCapacity: true)
+                } else {
+                    sseLine.append(byte)
+                    let effectiveLen = (sseLine.last == 0x0D) ? sseLine.count - 1 : sseLine.count
+                    if effectiveLen > Self.maxSSELineBytes {
+                        throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
+                    }
+                }
+            }
+            if !sawDone && !sseLine.isEmpty {
+                let trimmed: Data = (sseLine.last == 0x0D) ? sseLine.dropLast() : sseLine
+                if let line = String(data: trimmed, encoding: .utf8),
+                   let delta = SandruneSSEDelta.parse(line: line), !delta.isDone {
+                    if let ct = delta.completionTokens { reportedCompletionTokens = ct }
+                    if !delta.content.isEmpty {
+                        accumulated += delta.content
+                        chunkCount += 1
+                        if let onToken = onToken { await onToken(accumulated) }
+                    }
                 }
             }
             let elapsedSec = max(0.001, Date().timeIntervalSince(t0))
@@ -1283,7 +1365,10 @@ public final class SandruneRemoteChatClient: NSObject, URLSessionTaskDelegate, @
                 }
             } else {
                 lineBuffer.append(byte)
-                if lineBuffer.count > Self.maxSSELineBytes {
+                // Exclude a trailing 0x0D from the cap so an exact-at-limit line passes under
+                // both LF and CRLF framing.
+                let effectiveLen = (lineBuffer.last == 0x0D) ? lineBuffer.count - 1 : lineBuffer.count
+                if effectiveLen > Self.maxSSELineBytes {
                     throw SandruneMeshError.invalidResponse("SSE line exceeded 64 KiB safety cap")
                 }
             }

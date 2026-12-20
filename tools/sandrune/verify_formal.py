@@ -1059,9 +1059,9 @@ def z3_prove_mesh_split_conservation_and_ordering():
     """
     Model 1.11: Prove tools/sandrune/mesh_split.py planner invariants bound directly
     to live mesh_split constants, source formulas, and concrete plan_mesh_split() output:
-      (a) tensor_split_arg parity: each "%.3f"-formatted layer fraction deviates from the
-          exact rational c_i / n_layers by at most 5e-4 (decimal rounding), so the parsed
-          comma list of k <= 8 used nodes sums to 1 within k * 5e-4.
+      (a) tensor_split_arg parity: the planner formats each raw layer fraction c_i / n_layers
+          to 3 decimals in a single rounding step, so each weight's error is at most 5e-4
+          and the parsed comma list of k <= 8 used nodes sums to 1 within k * 5e-4.
       (b) Layer conservation: contiguous ranges derived from integer layer counts
           (sum == n_layers, each >= 1) cover every layer index in [0, n_layers) exactly once.
       (c) Memory bounds: using live mesh_split._SAFE_PACK_RATIO, the allocator's per-node
@@ -1204,11 +1204,25 @@ def z3_prove_mesh_split_conservation_and_ordering():
             assert a["mem_after_free_gib"] >= 0.0
             cursor += a["layer_count"]
         assert cursor == live_spec["n_layers"]
+        ordered = [a for a in allocs if not a["is_coordinator"]] + [a for a in allocs if a["is_coordinator"]]
         parsed_w = [float(x) for x in pl["tensor_split_arg"].split(",")]
+        assert len(parsed_w) == len(ordered)
+        # Every individual weight is a single 3-decimal rounding of the raw layer fraction,
+        # so its error never exceeds 5e-4 (no double rounding through an intermediate field).
+        for token, alloc in zip(parsed_w, ordered):
+            raw_w = alloc["layer_count"] / live_spec["n_layers"]
+            assert abs(token - raw_w) <= 5e-4 + 1e-12, (token, raw_w, pl["strategy"])
         assert abs(sum(parsed_w) - 1.0) <= len(parsed_w) * 5e-4 + 1e-9
         remote_names = [a["name"] for a in allocs if not a["is_coordinator"]]
         coord_names = [a["name"] for a in allocs if a["is_coordinator"]]
         assert pl["tensor_split_order"] == remote_names + coord_names
+
+    # Single-rounding witness at 5/256: one rounding to 3 decimals stays within 5e-4,
+    # while the removed double-rounded (4-then-3) path breached the bound.
+    w_5_256 = 5 / 256
+    assert abs(float(f"{w_5_256:.3f}") - w_5_256) <= 5e-4
+    w_double_rounded = round(w_5_256, 4)
+    assert abs(float(f"{w_double_rounded:.3f}") - w_5_256) > 5e-4
 
     print("[PASS] Z3 Model 1.11: live-bound mesh_split tensor_split_arg parity (|sum parsed - 1| <= k*5e-4, k<=8), exact contiguous layer cover, mem_after_free_gib >= 0, trusted_only enforced")
 

@@ -545,6 +545,7 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             include_tailnet=include_tailnet,
             include_local=include_local,
             timeout_s=eff_timeout,
+            mdns_timeout_s=min(0.6, eff_timeout),
         )
         safe = [{k: v for k, v in p.items() if k != "token"} for p in discovered]
         return _clean({"peers": safe, "count": len(safe)})
@@ -570,7 +571,7 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             include_tailnet=include_tailnet,
             include_local=include_local,
             timeout_s=eff_timeout,
-            mdns_timeout_s=min(0.4, eff_timeout),
+            mdns_timeout_s=min(0.6, eff_timeout),
         )
         return _clean(_strip_secrets(topo))
 
@@ -598,12 +599,13 @@ def build_default_host_handlers(*, server_url: str | None = None, allow_chat: bo
             raise RuntimeError("SandRunes mesh split module unavailable")
         mesh_mod = _mesh_module()
         if mesh_mod is not None:
+            eff_probe = _remaining_timeout(2.0)
             topo = mesh_mod.discover_mesh_topology(
                 include_mdns=True,
                 include_tailnet=True,
                 include_local=True,
-                timeout_s=min(1.5, _remaining_timeout(2.0)),
-                mdns_timeout_s=0.35,
+                timeout_s=min(1.5, eff_probe),
+                mdns_timeout_s=min(0.35, eff_probe),
             )
             nodes = topo.get("nodes") or []
         else:

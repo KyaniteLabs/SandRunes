@@ -1551,7 +1551,10 @@ def _sync_drain_remote(node_id: str, disabled: bool) -> list[str]:
                 if not ip.is_loopback:
                     continue
                 pinned_ip = str(ip)
-            conn = http.client.HTTPConnection(pinned_ip, port, timeout=0.5)
+            if scheme == "https":
+                conn = http.client.HTTPSConnection(pinned_ip, port, timeout=0.5)
+            else:
+                conn = http.client.HTTPConnection(pinned_ip, port, timeout=0.5)
             conn.request("POST", parts.path.rstrip("/") + api_path, body, headers)
             resp = conn.getresponse()
             resp.read()

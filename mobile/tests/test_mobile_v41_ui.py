@@ -755,11 +755,11 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
         self.assertIn(".silicaAsciiFrame(", android_app)
         self.assertIn("containerColor = Color.Transparent", android_app)
 
-    def test_pass4_mobile_mesh_security_contracts(self) -> None:
+    def test_mobile_mesh_security_contracts(self) -> None:
         ios_mesh = (IOS_DIR / "Sources/SandruneKit/Mesh/SandruneMesh.swift").read_text(encoding="ascii")
         android_mesh = (ANDROID_DIR / "kotlin/tech/kyanitelabs/sandrune/SandruneMeshClient.kt").read_text(encoding="ascii")
 
-        # F-02 mobile parity: transport parity on DNS pinning + LAN-only mDNS/NSD discovery.
+        # Mobile parity: transport parity on DNS pinning + LAN-only mDNS/NSD discovery.
         self.assertIn('canon.hasSuffix(".ts.net") && checked.transport != .tailnet', ios_mesh)
         self.assertIn('canon.hasSuffix(".local") && checked.transport != .lan', ios_mesh)
         self.assertIn("classified.transport == .lan", ios_mesh)
@@ -767,7 +767,7 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
         self.assertIn("vTransport == MeshTransport.LAN", android_mesh)
         self.assertIn("if (transport != MeshTransport.LAN) return", android_mesh)
 
-        # F-05: bounded SSE line + total caps on iOS and Android; no unbounded bytes.lines/session.data/BufferedReader.readLine.
+        # Bounded SSE line + total caps on iOS and Android; no unbounded bytes.lines/session.data/BufferedReader.readLine.
         non_comment_ios = "\n".join(ln for ln in ios_mesh.splitlines() if not ln.strip().startswith("//"))
         self.assertNotIn("bytes.lines", non_comment_ios)
         self.assertNotIn("session.data(for:", non_comment_ios)
@@ -778,20 +778,38 @@ class TestBridgePreservationProjectRefsAndHygiene(unittest.TestCase):
         self.assertIn("class BoundedInputStream", android_mesh)
         self.assertIn("fun readBoundedLine(", android_mesh)
 
-        # F-10: iOS pinned HTTPS timeout + .waiting/.cancelled handling + TXT control-char/length sanitization.
+        # iOS pinned HTTPS: timeout + .waiting/.cancelled handling + TXT control-char/length sanitization.
         self.assertIn("DispatchWorkItem", ios_mesh)
         self.assertIn("case .waiting(let err):", ios_mesh)
         self.assertIn("case .cancelled:", ios_mesh)
         self.assertIn(".prefix(128)", ios_mesh)
 
-        # F-15: Android NSD node beacon probe offloaded to bounded background executor.
+        # Android NSD node beacon probe offloaded to bounded background executor.
         self.assertIn("ThreadPoolExecutor(", android_mesh)
         self.assertIn("probeExecutor.execute", android_mesh)
 
-        # F-16: iOS fail-closed unknown role decode, httpShouldSetCookies = false, URLRequest token sanitization.
+        # iOS fail-closed unknown role decode, httpShouldSetCookies = false, URLRequest token sanitization.
         self.assertIn("DecodingError.dataCorruptedError", ios_mesh)
         self.assertIn("cfg.httpShouldSetCookies = false", ios_mesh)
         self.assertIn("sanitizeBearerToken(", ios_mesh)
+
+        # iOS parses pinned-HTTPS SSE on raw UTF-8 bytes (0x0A) and strips 0x0D per line, so
+        # CRLF-framed events are never merged by String's "\r\n" grapheme clustering; a trailing
+        # CR is excluded from both the pinned and URLSession 64 KiB line caps.
+        self.assertIn("for byte in respBody", ios_mesh)
+        self.assertIn("(sseLine.last == 0x0D) ? sseLine.dropLast() : sseLine", ios_mesh)
+        self.assertIn("(sseLine.last == 0x0D) ? sseLine.count - 1 : sseLine.count", ios_mesh)
+        self.assertIn("(lineBuffer.last == 0x0D) ? lineBuffer.count - 1 : lineBuffer.count", ios_mesh)
+
+        # iOS cancels the pinned-TLS connection and timeout work item when the Swift Task is cancelled.
+        self.assertIn("withTaskCancellationHandler", ios_mesh)
+        self.assertIn("PinnedHTTPSRequestController", ios_mesh)
+
+        # Android excludes a trailing CR from the SSE line cap and fences stale manifest probes
+        # with a monotonic discovery generation so post-teardown completions are dropped.
+        self.assertIn("sb.length >= maxChars && ch != '\\r'.code", android_mesh)
+        self.assertIn("discoveryGeneration", android_mesh)
+        self.assertIn("if (discoveryGeneration.get() != gen) return@execute", android_mesh)
 
 
 if __name__ == "__main__":

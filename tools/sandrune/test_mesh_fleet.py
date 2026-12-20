@@ -2208,10 +2208,10 @@ class TestTUIAndIndexMeshHardening(unittest.TestCase):
         self.assertIn("meshNodes()", fn)
 
 
-class TestPass4SecurityRemediations(unittest.TestCase):
-    """Targeted regression tests for Track 3 Pass 4 security findings (F-01 through F-17)."""
+class TestMeshSecurityContracts(unittest.TestCase):
+    """Regression tests for mesh security contracts: transport parity, drain/caps, and controls."""
 
-    def test_f01_split_rejects_untrusted_mdns_derp_bypass_and_loopback_interfaces(self):
+    def test_split_rejects_untrusted_mdns_derp_bypass_and_loopback_interfaces(self):
         coord = {
             "id": "peer-111111111111", "name": "Coord", "host": "127.0.0.1", "is_local": True,
             "role": "serving", "status": "online", "safe_budget_gib": 20.0, "peak_bw_gbs": 300.0,
@@ -2267,14 +2267,14 @@ class TestPass4SecurityRemediations(unittest.TestCase):
         link_lan = mesh_split.select_best_rpc_link(lan_saved)
         self.assertEqual(link_lan["ip"], "192.168.1.25")
 
-    def test_f02_transport_parity_mdns_filtering_and_verified_tailnet_protection(self):
+    def test_transport_parity_mdns_filtering_and_verified_tailnet_protection(self):
         import mcp_bridge
 
         # Unverified tailnet claims fail is_trusted_mesh_node.
         self.assertFalse(mesh.is_trusted_mesh_node({"transport": "tailnet", "source": "beacon", "tailnet_verified": False}))
         self.assertFalse(mesh.is_trusted_mesh_node({"transport": "tailnet", "source": "tailnet", "tailnet_verified": False}))
 
-        # DNS transport parity enforced in resolve_and_pin_mesh_host and mcp_bridge (C-2).
+        # DNS transport parity enforced in resolve_and_pin_mesh_host and mcp_bridge.
         lan_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.66", 8080))]
         ts_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.9", 8080))]
         lo_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8080))]
@@ -2336,7 +2336,7 @@ class TestPass4SecurityRemediations(unittest.TestCase):
         self.assertEqual(cur["serve_ports"], [8080])
         self.assertEqual(cur["source"], "tailnet")
 
-    def test_f03_drain_and_release_discards_incomplete_timeout_overflow_and_ssl_pending(self):
+    def test_drain_and_release_discards_incomplete_timeout_overflow_and_ssl_pending(self):
         import ssl
 
         class _FakeSock:
@@ -2426,7 +2426,7 @@ class TestPass4SecurityRemediations(unittest.TestCase):
         fake_ssl_conn.sock = ssl_sock
         self.assertTrue(mesh.PinnedConnectionPool._idle_socket_readable(fake_ssl_conn))
 
-    def test_f04_client_disconnect_does_not_trip_circuit_and_caps_enforced(self):
+    def test_client_disconnect_does_not_trip_circuit_and_caps_enforced(self):
         class _StreamHandler(http.server.BaseHTTPRequestHandler):
             mode = "normal"
 
@@ -2510,7 +2510,7 @@ class TestPass4SecurityRemediations(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             router.stream_chat_routed(nodes=[node], body=body, route="auto", stream_deadline_s=0.12)
 
-    def test_f06_serve_cmd_shlex_quoting_and_fallback_endpoint_validation(self):
+    def test_serve_cmd_shlex_quoting_and_fallback_endpoint_validation(self):
         nodes = [
             {"id": "n1", "name": "Coord", "host": "127.0.0.1", "is_local": True, "role": "serving", "status": "online", "safe_budget_gib": 20.0, "peak_bw_gbs": 300.0, "link_mode": "self"},
             {"id": "n2", "name": "Peer", "host": "100.64.0.2", "is_local": False, "role": "rpc-worker", "status": "online", "safe_budget_gib": 20.0, "peak_bw_gbs": 168.0, "transport": "tailnet", "source": "tailnet", "tailnet_verified": True, "link_mode": "direct"},
@@ -2535,7 +2535,7 @@ class TestPass4SecurityRemediations(unittest.TestCase):
         with self.assertRaises(ValueError):
             mesh_split.select_best_rpc_link({"host": "100.64.0.2", "transport": "tailnet", "rpc": {"port": 99999}})
 
-    def test_f07_resolve_bind_host_ip_cmd_rpc_and_leading_dash_rejection(self):
+    def test_resolve_bind_host_ip_cmd_rpc_and_leading_dash_rejection(self):
         for bad in ("0.0.0.0", "::", "169.254.169.254", "fe80::1", "8.8.8.8", "224.0.0.251"):
             with self.assertRaises(ValueError, msg=bad):
                 mesh.resolve_bind_host_ip(bad)
@@ -2566,7 +2566,7 @@ class TestPass4SecurityRemediations(unittest.TestCase):
             proc = subprocess.run([sys.executable, cli, "rpc", *extra], capture_output=True, text=True, check=False)
             self.assertNotEqual(proc.returncode, 0, extra)
 
-    def test_f08_ui_bearer_throttling_and_code_mcp_auth_under_tailnet(self):
+    def test_ui_bearer_throttling_and_code_mcp_auth_under_tailnet(self):
         with tempfile.TemporaryDirectory() as td:
             prefix = Path(td) / "prefix"
             ui_server.ui_install(prefix=str(prefix))
@@ -2620,7 +2620,7 @@ class TestPass4SecurityRemediations(unittest.TestCase):
             conn.close()
             self.assertEqual(resp.status, 403)
 
-    def test_f09_router_atomic_persist_priority_gate_wakeup_caps_and_nan_rejection(self):
+    def test_router_atomic_persist_priority_gate_wakeup_caps_and_nan_rejection(self):
         # 1. Concurrent _persist_control_state produces valid 0600 JSON with zero races.
         with tempfile.TemporaryDirectory() as td:
             ctrl_path = Path(td) / "mesh_control.json"
@@ -2716,7 +2716,7 @@ class TestPass4SecurityRemediations(unittest.TestCase):
         conn.close()
         self.assertEqual(resp.status, 403)
 
-    def test_node_bearer_throttle_f11_mdns_default_and_f12_client_only_stop(self):
+    def test_node_bearer_throttle_mdns_default_and_client_only_stop(self):
         # 1. Node beacon Bearer AuthFailureThrottle (10 bad -> 403).
         with tempfile.TemporaryDirectory() as td:
             cfg = {
@@ -2749,7 +2749,7 @@ class TestPass4SecurityRemediations(unittest.TestCase):
             conn.close()
             self.assertEqual(resp.status, 403)
 
-            # 2. F-12: set_role_mode("client-only") stops managed model/RPC processes and rejects new starts.
+            # 2. set_role_mode("client-only") stops managed model/RPC processes and rejects new starts.
             with mock.patch.object(st.model_manager, "stop_all") as mock_stop_models, \
                     mock.patch.object(st.rpc_manager, "stop") as mock_stop_rpc:
                 st.set_role_mode("client-only")
@@ -2762,7 +2762,7 @@ class TestPass4SecurityRemediations(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 st.start_rpc(port=50052)
 
-        # 3. F-11: serve_node(tailnet_only=True) defaults advertise_mdns to False.
+        # 3. serve_node(tailnet_only=True) defaults advertise_mdns to False.
         with mock.patch.object(mesh, "MeshAdvertiser") as mock_adv, \
                 mock.patch.object(mesh_node, "load_node_config", return_value={"node_name": "tn", "role_mode": "auto", "port": 0, "allow_control": False, "control_token": None, "serve_ports": [8080], "rpc_port": 50052}), \
                 mock.patch.object(mesh_node, "save_node_config"), \
@@ -2770,8 +2770,8 @@ class TestPass4SecurityRemediations(unittest.TestCase):
             mesh_node.serve_node(host="127.0.0.1", port=0, tailnet_only=True)
             mock_adv.assert_not_called()
 
-    def test_f13_code_mode_control_state_and_timeout_clamp_f14_tui_and_f17_warning(self):
-        # F-13: _get_shared_mesh_router passes default mesh_control.json path.
+    def test_code_mode_control_state_and_timeout_clamp_tui_and_warning(self):
+        # Code Mode: _get_shared_mesh_router passes default mesh_control.json path.
         old_shared = code_mode._SHARED_MESH_ROUTER
         code_mode._SHARED_MESH_ROUTER = None
         captured = {}
@@ -2793,14 +2793,14 @@ class TestPass4SecurityRemediations(unittest.TestCase):
         finally:
             code_mode._SHARED_MESH_ROUTER = old_shared
 
-        # F-13: sr.peers() and sr.mesh_topology() clamp timeout via _remaining_timeout().
+        # Code Mode: sr.peers() and sr.mesh_topology() clamp timeout via _remaining_timeout().
         handlers = code_mode.build_default_host_handlers(deadline_fn=lambda: time.monotonic() - 1.0)
         with self.assertRaises(TimeoutError):
             handlers["peers"]()
         with self.assertRaises(TimeoutError):
             handlers["mesh_topology"]()
 
-        # F-14: sandrune-tui _sync_drain_remote rejects 169.254.169.254 and 0.0.0.0.
+        # sandrune-tui _sync_drain_remote rejects 169.254.169.254 and 0.0.0.0.
         tui = _load_tui()
         for bad_url in ("http://169.254.169.254:8088", "http://0.0.0.0:8088"):
             attempted: list[str] = []
@@ -2823,7 +2823,7 @@ class TestPass4SecurityRemediations(unittest.TestCase):
                 tui._sync_drain_remote("peer-1", True)
             self.assertEqual(set(attempted), {"127.0.0.1"}, bad_url)
 
-        # F-17: CLI _warn_weak_token warns on <16-char tokens and stays quiet on 'auto' or >=16 chars.
+        # CLI _warn_weak_token warns on <16-char tokens and stays quiet on 'auto' or >=16 chars.
         import io
         cli_mod = code_mode._script("sandrune")
         buf = io.StringIO()
@@ -2835,6 +2835,109 @@ class TestPass4SecurityRemediations(unittest.TestCase):
             cli_mod._warn_weak_token("--auth-token", "auto")
             cli_mod._warn_weak_token("--auth-token", "a_strong_secret_token_16plus")
         self.assertEqual(buf2.getvalue(), "")
+
+
+class TestMeshCommandDeckPolish(unittest.TestCase):
+    """Focused regressions: mDNS deadline clamping, TUI HTTPS drain, and tensor-split rounding."""
+
+    def test_code_mode_peers_and_topology_clamp_mdns_timeout_to_deadline(self):
+        captured: dict[str, dict] = {}
+
+        class _StubMesh:
+            @staticmethod
+            def discover_mesh_peers(**kwargs):
+                captured["peers"] = kwargs
+                return []
+
+            @staticmethod
+            def discover_mesh_topology(**kwargs):
+                captured["topology"] = kwargs
+                return {"nodes": [], "counts": {}, "tailscale": {"available": False}}
+
+        with mock.patch.object(code_mode, "_mesh_module", return_value=_StubMesh):
+            handlers = code_mode.build_default_host_handlers(
+                deadline_fn=lambda: time.monotonic() + 0.15,
+                chat_timeout_s=5.0,
+            )
+            handlers["peers"]()
+            handlers["mesh_topology"]()
+
+        for name in ("peers", "topology"):
+            self.assertIn(name, captured)
+            kwargs = captured[name]
+            self.assertIn("mdns_timeout_s", kwargs)
+            self.assertGreater(kwargs["mdns_timeout_s"], 0.0)
+            self.assertLessEqual(kwargs["mdns_timeout_s"], 0.15 + 0.02, name)
+            self.assertLessEqual(kwargs["mdns_timeout_s"], kwargs["timeout_s"] + 1e-9, name)
+
+    def test_tui_drain_uses_https_for_https_router_url_and_http_for_ui(self):
+        tui = _load_tui()
+        calls: list[tuple[str, int]] = []
+
+        class _RecHTTP:
+            def __init__(self, host, port=0, timeout=0.5):
+                calls.append(("http", port))
+
+            def request(self, *args, **kwargs):
+                raise OSError("refused")
+
+            def getresponse(self):
+                raise OSError("refused")
+
+            def close(self):
+                return None
+
+        class _RecHTTPS:
+            def __init__(self, host, port=0, timeout=0.5):
+                calls.append(("https", port))
+
+            def request(self, *args, **kwargs):
+                raise OSError("refused")
+
+            def getresponse(self):
+                raise OSError("refused")
+
+            def close(self):
+                return None
+
+        with mock.patch.dict(os.environ, {"SANDRUNE_ROUTER_URL": "https://127.0.0.1:8088"}), \
+                mock.patch.object(tui.http.client, "HTTPConnection", _RecHTTP), \
+                mock.patch.object(tui.http.client, "HTTPSConnection", _RecHTTPS):
+            tui._sync_drain_remote("peer-1", True)
+
+        self.assertIn(("https", 8088), calls)
+        self.assertIn(("http", 8090), calls)
+
+    def test_tensor_split_uses_single_rounding_from_raw_ratios(self):
+        nodes = [
+            {"id": "peer-aaaaaaaaaaaa", "node_id": "peer-aaaaaaaaaaaa", "name": "Studio", "host": "127.0.0.1",
+             "port": 8080, "scheme": "http", "role": "serving", "status": "online", "online": True,
+             "is_local": True, "transport": "loopback", "source": "loopback", "link_mode": "self",
+             "safe_budget_gib": 28.0, "peak_bw_gbs": 400.0},
+            {"id": "peer-bbbbbbbbbbbb", "node_id": "peer-bbbbbbbbbbbb", "name": "MiniFast", "host": "100.64.0.2",
+             "port": 8080, "scheme": "http", "role": "rpc-worker", "status": "online", "online": True,
+             "is_local": False, "transport": "tailnet", "source": "tailnet", "tailnet_verified": True,
+             "link_mode": "direct", "safe_budget_gib": 20.0, "peak_bw_gbs": 168.0, "latency_ms": 1.0},
+        ]
+        spec = mesh_split.estimate_model_requirements(
+            "big", weights_gib=40.0, n_layers=64, model_name="big", allow_fs_probe=False,
+        )
+        res = mesh_split.plan_mesh_split(nodes, spec, strategy="auto", allow_derp=False)
+        rec = res["recommended_plan"]
+        self.assertIsNotNone(rec, res)
+        ordered = ([a for a in rec["allocations"] if not a["is_coordinator"]]
+                   + [a for a in rec["allocations"] if a["is_coordinator"]])
+        tokens = [float(x) for x in rec["tensor_split_arg"].split(",")]
+        self.assertEqual(len(tokens), len(ordered))
+        for token, alloc in zip(tokens, ordered):
+            raw = alloc["layer_count"] / spec["n_layers"]
+            # The stored weight is the raw unrounded ratio, so the 3-decimal token is a single rounding.
+            self.assertEqual(alloc["tensor_split_weight"], raw)
+            self.assertLessEqual(abs(token - raw), 5e-4)
+        # 5/256: single rounding to 3 decimals stays within 5e-4; the removed 4-then-3 path did not.
+        w = 5 / 256
+        self.assertLessEqual(abs(float(f"{w:.3f}") - w), 5e-4)
+        self.assertGreater(abs(float(f"{round(w, 4):.3f}") - w), 5e-4)
 
 
 if __name__ == "__main__":

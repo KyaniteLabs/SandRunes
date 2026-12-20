@@ -346,7 +346,7 @@ def _evaluate_plan(
             "layers_start": start_l,
             "layers_end": end_l,
             "layer_count": count,
-            "tensor_split_weight": round(count / n_layers, 4),
+            "tensor_split_weight": count / n_layers,
             "mem_before_free_gib": round(budget, 2),
             "mem_delta_gib": delta_gib,
             "mem_after_free_gib": round(max(0.0, budget - delta_gib), 2),
