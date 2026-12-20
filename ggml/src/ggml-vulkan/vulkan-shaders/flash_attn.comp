@@ -37,7 +37,7 @@ const uint32_t mask_iters = (Bc * Br + WorkGroupSize - 1) / WorkGroupSize;
 #ifndef MMQ
 const bool Q_REG_CACHE = Q_IN_REGS;
 const bool V_PREFETCH = Q_IN_REGS;
-const bool USE_EXP2 = !LOGIT_SOFTCAP;
+const bool USE_EXP2 = !LOGIT_SOFTCAP && !USE_PROKV;
 #else
 const bool Q_REG_CACHE = false;
 const bool V_PREFETCH = false;
@@ -602,9 +602,17 @@ void main() {
             Lf[r] = eMf[r]*Lf[r];
         }
 
-        [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
-            [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                Of[r][d] = eMf[r] * Of[r][d];
+        // O only needs rescaling when a row max actually grew: eM == 1.0 for every
+        // other row, and 1.0 * x is exact, so a warp-uniform skip changes no bits.
+        bool any_rescale = false;
+        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+            any_rescale = any_rescale || (eMf[r] != 1.0f);
+        }
+        if (subgroupAny(any_rescale)) {
+            [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
+                [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                    Of[r][d] = eMf[r] * Of[r][d];
+                }
             }
         }
 
