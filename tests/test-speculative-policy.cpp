@@ -345,13 +345,20 @@ void test_adaptive_nmax() {
     c.push(8, 8);
     CHECK(c.n_max_effective(16, 1) == 9);
 
-    // full all-accepted window -> cap; eviction keeps the sums exact
+    // window fills: 0/8 + 3 x 8/8 -> 24/32 -> 1 + ceil(11.25)
     c.push(8, 8);
     c.push(8, 8);
     CHECK(c.full());
-    CHECK(c.n_max_effective(16, 1) == 16);
-    c.push(0, 8);
     CHECK(c.sum_accepted() == 24 && c.sum_drafted() == 32);
+    CHECK(c.n_max_effective(16, 1) == 13);
+
+    // evict the rejected round with another all-accepted one: 24/24 -> cap
+    c.push(8, 8);
+    CHECK(c.sum_accepted() == 32 && c.sum_drafted() == 32);
+    CHECK(c.n_max_effective(16, 1) == 16);
+
+    // and back down when a round is fully rejected: 24/32
+    c.push(0, 8);
     CHECK(c.n_max_effective(16, 1) == 13);
 
     // clamping
