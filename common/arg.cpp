@@ -4388,6 +4388,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
+        {"--spec-draft-adapt"},
+        {"--no-spec-draft-adapt"},
+        "enable adaptive confidence-gated draft length: a per-request rolling acceptance controller sets the per-round draft cap between n_min and n_max for draft-simple and ngram-* (default: disabled)",
+        [](common_params & params, bool value) {
+            params.speculative.adaptive = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_ADAPT"));
+    add_opt(common_arg(
+        {"--spec-draft-adapt-window"}, "N",
+        string_format("rolling window of draft rounds used by --spec-draft-adapt, 1..256 (default: %d)", params.speculative.adaptive_window),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 256) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.adaptive_window = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_ADAPT_WINDOW"));
+    add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},
         string_format("offload draft sampling to the backend (default: %s)",

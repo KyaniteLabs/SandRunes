@@ -267,6 +267,32 @@ def test_draft_token_probs():
     assert any(tok["logprob"] < -1e-4 for tok in probs_draft)
 
 
+def test_adaptive_draft_length_matches_greedy():
+    # SP-01: --spec-draft-adapt changes how long each round drafts, never the tokens
+    global server
+    request = {
+        "prompt": "I believe the meaning of life is",
+        "temperature": 0.0,
+        "top_k": 1,
+        "n_predict": 32,
+        "return_tokens": True,
+    }
+
+    server.start()
+    res_static = server.make_request("POST", "/completion", data=request)
+    server.stop()
+    assert res_static.status_code == 200
+    assert res_static.body["timings"]["draft_n"] > 0
+
+    server.spec_draft_adapt = True
+    server.start()
+    res_adapt = server.make_request("POST", "/completion", data=request)
+    server.stop()
+    assert res_adapt.status_code == 200
+    assert res_adapt.body["timings"]["draft_n"] > 0
+    assert res_adapt.body["tokens"] == res_static.body["tokens"]
+
+
 def test_mtp_draft_matches_target():
     # greedy tokens are identical with and without the MTP head of small-test, and the draft is actually used
     global server
