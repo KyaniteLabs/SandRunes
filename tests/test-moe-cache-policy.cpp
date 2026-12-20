@@ -345,11 +345,86 @@ static void check_edges(testing & t) {
     });
 }
 
+// cross-layer working set under n_tokens == 1: the per-layer distinct count is
+// always <= n_slots, so the old per-layer ws could never exceed n_slots; the fix
+// tracks the union of distinct keys demanded by both layers of a step, which a
+// cyclic Belady decode pushes above n_slots and so enables the anti-thrash path
+static void check_multilayer_window_thrash(testing & t) {
+    const int32_t n_layer  = 2;
+    const int32_t n_expert = 4096;
+    const int32_t n_slots  = 8;
+    const std::vector<int32_t> hot = {0, 1}; // hot experts of each layer
+    lru_fixture f(n_layer, n_expert, n_slots);
+    ref_lru baseline(n_slots); // keyed by make_key(il, e)
+
+    int32_t baseline_hot_resident = 0;
+    auto baseline_count_hot = [&]() {
+        int32_t n = 0;
+        for (int32_t il = 0; il < n_layer; ++il) {
+            for (int32_t e : hot) {
+                if (baseline.resident(f.lru.make_key(il, e))) {
+                    n++;
+                }
+            }
+        }
+        return n;
+    };
+
+    t.test("n_tokens==1 small working set keeps ws_ema <= n_slots", [&](testing & t) {
+        for (int32_t step = 0; step < 16; ++step) {
+            for (int32_t il = 0; il < n_layer; ++il) {
+                const auto r = f.run(il, hot, 1, (int32_t) hot.size());
+                t.assert_true("plan ok", r.ok);
+                for (int32_t e : hot) {
+                    baseline.access(f.lru.make_key(il, e));
+                }
+            }
+        }
+        t.assert_true("bijection", f.bijection());
+        t.assert_true("ws_ema within n_slots", f.lru.ws_ema <= (double) n_slots);
+    });
+
+    t.test("n_tokens==1 cyclic thrash raises ws_ema above n_slots", [&](testing & t) {
+        bool raised = false;
+        for (int32_t step = 0; step < 40; ++step) {
+            for (int32_t il = 0; il < n_layer; ++il) {
+                std::vector<int32_t> ids = hot; // hot reused every step
+                for (int32_t j = 0; j < 3; ++j) {
+                    ids.push_back(8 + (step*3 + j)*2 + il); // fresh cold keys, never reused
+                }
+                const auto r = f.run(il, ids, 1, (int32_t) ids.size());
+                t.assert_true("plan ok", r.ok);
+                for (int32_t e : ids) {
+                    baseline.access(f.lru.make_key(il, e));
+                }
+            }
+            if (f.lru.ws_ema > (double) n_slots) {
+                raised = true;
+            }
+        }
+        baseline_hot_resident = baseline_count_hot();
+        t.assert_true("bijection", f.bijection());
+        t.assert_true("ws_ema exceeded n_slots under n_tokens==1 thrash", raised);
+    });
+
+    t.test("anti-thrash keeps hot experts, pure LRU loses them", [&](testing & t) {
+        size_t hits = 0;
+        for (int32_t il = 0; il < n_layer; ++il) {
+            const auto r = f.run(il, hot, 1, (int32_t) hot.size());
+            hits += r.n_hit;
+        }
+        t.assert_equal("policy keeps all hot experts", (size_t) n_layer*hot.size(), hits);
+        t.assert_true("pure LRU keeps fewer hot experts than the policy",
+                baseline_hot_resident < n_layer*(int32_t) hot.size());
+    });
+}
+
 int main() {
     testing t;
     t.test("normal_decode", [&](testing & t) { check_normal_decode(t); });
     t.test("over_capacity", [&](testing & t) { check_over_capacity(t); });
     t.test("belady_thrash", [&](testing & t) { check_belady_thrash(t); });
+    t.test("multilayer_window_thrash", [&](testing & t) { check_multilayer_window_thrash(t); });
     t.test("wide_cold_prefill", [&](testing & t) { check_wide_cold_prefill(t); });
     t.test("edges", [&](testing & t) { check_edges(t); });
     return t.summary();

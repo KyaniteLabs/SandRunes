@@ -21,9 +21,9 @@
 // CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions
 // class = floor(log2(CRF)), at most n_class - 1; each slot is in the LRU list of the class, as of its last use
 // victim: an empty slot, or the least recently used slot of each list not in the current plan() with the max age/2^class
-// anti-thrash: during a wide prefill scan (n_tokens >= 16) or when the tracked working set
-// outgrows the cache (ws_ema > n_slots), victims are taken coldest-class-first so one-shot
-// cold misses recycle among cold class-0/1 slots instead of wiping established hot experts
+// anti-thrash: during a wide prefill scan (n_tokens >= 16) or when the per-step cross-layer
+// working set outgrows the cache (ws_ema > n_slots), victims are taken coldest-class-first so
+// one-shot cold misses recycle among cold class-0/1 slots instead of wiping established hot experts
 struct moe_cache_lru {
     static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
     static constexpr float crf_half_life = 128.0f; // tokens
@@ -54,10 +54,21 @@ struct moe_cache_lru {
     std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
     std::vector<int64_t> clock;    // [n_layer] tokens seen by the layer (as added by plan() for each ubatch)
 
-    // EMA of the per-step distinct working set, across all layers of this cache
-    // (plan() is called once per layer per ubatch, so this tracks the whole model)
+    // EMA of the working set demanded per step (ubatch): the union of the distinct
+    // experts selected by every layer of this cache within one step, which is the
+    // whole group's per-step footprint. plan() is called once per layer per ubatch,
+    // so a step is the run of plan() calls up to the next plan of an already-planned
+    // layer. A single layer's uniq is capped at n_slots by the check above, so only
+    // this cross-layer union can exceed n_slots and make the anti-thrash branch fire.
     double ws_ema      = 0.0;
     bool   ws_ema_init = false;
+
+    // cross-layer step bookkeeping: step_layer[il] == step_gen once layer il has been
+    // planned in the current step; a second plan of any layer starts the next step
+    std::vector<uint32_t> step_layer; // [n_layer]
+    std::vector<uint32_t> step_seen;  // [n_layer*n_expert] key demanded in this step
+    uint32_t step_gen = 1;
+    int32_t  ws_step  = 0;            // distinct keys demanded so far in this step
 
     std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
     uint32_t seen_gen = 0;
@@ -89,6 +100,10 @@ struct moe_cache_lru {
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
+        step_layer.assign(n_layer, 0);
+        step_seen.assign((size_t) n_layer*n_expert, 0);
+        step_gen = 1;
+        ws_step  = 0;
     }
 
     // move slot s to the most recently used end of list c
@@ -237,17 +252,35 @@ struct moe_cache_lru {
             return false;
         }
 
-        // update the working-set EMA with the distinct experts selected by this step
-        const double ws = (double) uniq.size();
-        if (!ws_ema_init) {
-            ws_ema      = ws;
-            ws_ema_init = true;
-        } else {
-            ws_ema += ws_ema_alpha*(ws - ws_ema);
+        // a new step (ubatch) starts when a layer is planned a second time: finalize
+        // the working set of the whole previous step into the EMA, then start fresh
+        if (step_layer[il] == step_gen) {
+            const double ws = (double) ws_step;
+            if (!ws_ema_init) {
+                ws_ema      = ws;
+                ws_ema_init = true;
+            } else {
+                ws_ema += ws_ema_alpha*(ws - ws_ema);
+            }
+            std::fill(step_layer.begin(), step_layer.end(), 0);
+            std::fill(step_seen.begin(), step_seen.end(), 0);
+            ws_step = 0;
+            if (++step_gen == 0) {
+                step_gen = 1;
+            }
+        }
+        step_layer[il] = step_gen;
+        for (int32_t e : uniq) {
+            const int32_t key = make_key(il, e);
+            if (step_seen[key] != step_gen) {
+                step_seen[key] = step_gen;
+                ws_step++;
+            }
         }
 
-        // a wide prefill scan, or a working set that no longer fits the cache, both thrash
-        // a pure LRU: protect the established hot experts from one-shot cold misses
+        // a wide prefill scan, or a per-step working set that no longer fits the
+        // cache, both thrash a pure LRU: protect the established hot experts from
+        // one-shot cold misses
         const bool anti_thrash =
             n_tokens >= wide_prefill_min_tokens || ws_ema > (double) n_slots;
 
