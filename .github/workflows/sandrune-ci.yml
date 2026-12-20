@@ -213,8 +213,6 @@ jobs:
             test-llama-mmap test-server-prefix-cache test-speculative-policy \
             test-moe-cache-policy llama-server
 
-      - name: Show ccache stats (after)
-        run: ccache -s || true
           ./build-asan/bin/test-kv-cache
           ./build-asan/bin/test-server-component
           ./build-asan/bin/test-minicpm5-compounding-loop
@@ -222,6 +220,9 @@ jobs:
           ./build-asan/bin/test-server-prefix-cache models/ggml-vocab-llama-bpe.gguf
           ./build-asan/bin/test-speculative-policy
           ./build-asan/bin/test-moe-cache-policy
+      - name: Show ccache stats (after)
+        run: ccache -s || true
+
 
       - name: Live llama-server security & .kloop v3 regression (fail-closed)
         # Runs the offline, local-synthetic-GGUF live server tests against the freshly built
