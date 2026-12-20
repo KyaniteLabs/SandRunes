@@ -4855,9 +4855,9 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                     const int32_t i02 =
                         *(const int32_t *) ((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
 
-                    GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
-
-                    if (i02 == -1) {
+                    // MO-01: a pruned slot carries a negative sentinel id; any id outside
+                    // [0, n_as) is a zero-output no-op and must never index src0.
+                    if (i02 < 0 || i02 >= n_as) {
                         memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
                         continue;
                     }

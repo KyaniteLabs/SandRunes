@@ -272,10 +272,12 @@ kernel void kernel_mul_mm_id_map0(
         if (i21 + tpitg < args.ne21) {
             device const int32_t * src2_i32 = (device const int32_t *) (src2 + (i21 + tpitg)*args.nb21);
 
-            // 0xFFFF marks a skipped slot, it never matches an expert since ne02 fits in a threadgroup
+            // 0xFFFF marks a skipped slot, it never matches an expert since ne02 fits in a threadgroup.
+            // MO-01: a negative sentinel id, or any id outside [0, ne02), is a zero-output no-op;
+            // the uint16_t truncation below must never alias it onto a valid expert.
             FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
                 const int32_t id = src2_i32[i20];
-                sids[tpitg*ne20 + i20] = id == -1 ? 0xFFFF : (uint16_t) id;
+                sids[tpitg*ne20 + i20] = (id < 0 || id >= FC_mul_mm_id_map0_ne02) ? 0xFFFF : (uint16_t) id;
             }
         }
 
@@ -402,7 +404,9 @@ kernel void kernel_mul_mm_id_zero(
 
     const int32_t id = ((device const int32_t *) (src2 + i21*args.nb21))[i20];
 
-    if (id != -1) {
+    // MO-01: a pruned slot carries a negative sentinel id; any id outside [0, ne02) is
+    // owned by no expert, so the matmul never writes that row and it is zeroed here.
+    if (id >= 0 && id < args.ne02) {
         return;
     }
 

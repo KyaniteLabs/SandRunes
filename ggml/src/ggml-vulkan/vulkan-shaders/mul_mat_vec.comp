@@ -1314,6 +1314,12 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 #endif
 
     get_offsets(a_offset, b_offset, d_offset);
+#ifdef MUL_MAT_ID
+    // MO-01: pruned slot (id < 0) -> zero row, no expert weight reads, no GEMM
+    if (mm_id_skip_slot(d_offset, first_row, num_rows)) {
+        return;
+    }
+#endif
     const bool is_aligned_nonquant =
         p.batch_stride_b % 4 == 0 && p.ncols % 4 == 0 &&
         a_offset % 4 == 0 && b_offset % 4 == 0 &&

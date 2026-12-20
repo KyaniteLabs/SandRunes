@@ -3641,7 +3641,9 @@ kernel void kernel_mul_mv_id(
 
     device char * dst_cur = dst + (i1*args.ne0 + i2*args.ne1*args.ne0)*sizeof(float);
 
-    if (i02 == -1) {
+    // MO-01: a pruned slot carries a negative sentinel id; any id outside [0, ne02)
+    // is a zero-output no-op that must never index src0s.
+    if (i02 < 0 || i02 >= args.ne02) {
         device float * dst_f32 = (device float *) dst_cur;
         const ushort nth = ntg.x*ntg.y*ntg.z;
         for (int i0 = tiitg; i0 < args.ne0; i0 += nth) {

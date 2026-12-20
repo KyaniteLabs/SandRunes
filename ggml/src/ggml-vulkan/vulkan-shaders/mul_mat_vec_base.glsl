@@ -43,7 +43,7 @@ layout (push_constant) uniform parameter
 
 #ifdef MUL_MAT_ID
 uint expert_id;
-bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
+bool expert_skip; // a negative id (MO-01 sentinel) skips the slot, the result row is zeroed
 #endif
 
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
@@ -67,7 +67,7 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
     }
 #else
     const int expert = data_ids[p.ids_offset + expert_i0 + cur_expert_i1 * p.nbi1];
-    expert_skip = expert == -1;
+    expert_skip = expert < 0;
     expert_id   = expert_skip ? 0 : uint(expert); // clamp, so that the offsets below stay in range
 #endif
 
@@ -103,7 +103,7 @@ void get_offsets_batch(out uint a_offset) {
     const uint gid = gl_WorkGroupID.y;
     const uint base = 1u + 6u * gid;
     const int expert = data_ids[base + 0u];
-    expert_skip = expert == -1;
+    expert_skip = expert < 0;
     expert_id   = expert_skip ? 0u : uint(expert);
     a_offset    = expert_id * (p.batch_stride_a / QUANT_K);
     batch_n_cols = uint(data_ids[base + 1u]);
@@ -361,3 +361,55 @@ uint mmv_row_groups(const uint num_blocks_per_row, const uint it_size, const uin
     }
     return 1;
 }
+
+#ifdef MUL_MAT_ID
+// MO-01: a pruned expert slot carries a negative sentinel id. It must contribute a zero
+// result row WITHOUT reading any expert weight and WITHOUT running the GEMM, so the
+// caller returns right after get_offsets() instead of falling through to reduce_result().
+// expert_skip is derived from gl_WorkGroupID.y only, so the branch is workgroup-uniform
+// and the early return cannot desynchronize the barriers of reduce_result().
+// The writing lane mirrors reduce_result(): one lane per row group, i.e. per subgroup
+// when the rows are split across subgroups (USE_SUBGROUP_ADD_NO_SHMEM), else lane 0.
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+#define MM_ID_SKIP_LANE() (gl_SubgroupInvocationID == 0u)
+#else
+#define MM_ID_SKIP_LANE() (gl_LocalInvocationID.x == 0u)
+#endif
+
+bool mm_id_skip_slot(const uint d_off, const uint f_row, const uint n_rows) {
+    if (!expert_skip) {
+        return false;
+    }
+    if (MM_ID_SKIP_LANE()) {
+        [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0u; n < n_rows; ++n) {
+                data_d[j*p.batch_stride_d + d_off + f_row + n] = D_TYPE(0);
+            }
+        }
+    }
+    return true;
+}
+
+#ifdef MUL_MAT_ID_BATCH
+bool mm_id_skip_slot_batch(const uint f_row, const uint n_rows) {
+    if (!expert_skip) {
+        return false;
+    }
+    if (MM_ID_SKIP_LANE()) {
+        const uint base = 1u + 6u * gl_WorkGroupID.y;
+        [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+            if (j < batch_n_cols) {
+                const uint pair   = uint(data_ids[base + 2u + j]);
+                const uint slot_c = pair & 0xFFFFu;
+                const uint tok_c  = pair >> 16u;
+                const uint d_off  = slot_c * p.stride_d + tok_c * p.batch_stride_d;
+                [[unroll]] for (uint n = 0u; n < n_rows; ++n) {
+                    data_d[d_off + f_row + n] = D_TYPE(0);
+                }
+            }
+        }
+    }
+    return true;
+}
+#endif // MUL_MAT_ID_BATCH
+#endif // MUL_MAT_ID
